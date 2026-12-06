@@ -13,8 +13,8 @@ use numenomics_core::result::ResultPayload;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_gpu::device::{
     BatchedDeviceBuffer, Bf16Mode, BufferDtype, DeviceKernelTarget, GpuError, PrecisionPolicy,
-    bf16_bits_to_f64, f64_to_bf16_bits, probe_device, round_f64_to_bf16_f64,
-    validate_cuda_launch_shape, validate_precision_contract,
+    bf16_bits_to_f64, f64_to_bf16_bits, probe_best_available_device, probe_device,
+    round_f64_to_bf16_f64, validate_precision_contract, validate_vulkan_launch_shape,
 };
 use numenomics_gpu::spatial_jit_km::{
     SpatialJitKmConfig, SpatialJitKmError, SpatialTier, anchor_log_density_ratio,
@@ -30,67 +30,119 @@ use numenomics_gpu::speculative_hmc::{
 // ============================================================================
 
 #[test]
-fn wgpu_hard_rejects_fp64_and_mixed_fp64_verify() {
-    let wgpu = probe_device(DeviceProfile::GpuWgpu);
-    assert!(!wgpu.capabilities.supports_fp64);
-    assert!(!wgpu.capabilities.supports_native_bf16);
-    assert!(wgpu.capabilities.supports_fp32);
+fn webgpu_hard_rejects_fp64_and_mixed_fp64_verify() {
+    let mut webgpu = probe_device(DeviceProfile::GpuWebGpu);
+    assert!(!webgpu.capabilities.supports_fp64);
+    assert!(!webgpu.capabilities.supports_native_bf16);
+    assert!(webgpu.capabilities.supports_fp32);
 
     assert_eq!(
-        validate_precision_contract(&wgpu, PrecisionPolicy::fp64()),
-        Err(GpuError::Fp64UnsupportedOnWgpu)
+        validate_precision_contract(&webgpu, PrecisionPolicy::fp64()),
+        Err(GpuError::Fp64UnsupportedOnWebGpu)
     );
     assert_eq!(
-        validate_precision_contract(&wgpu, PrecisionPolicy::mixed_bf16_native()),
-        Err(GpuError::Fp64UnsupportedOnWgpu)
+        validate_precision_contract(&webgpu, PrecisionPolicy::mixed_bf16_native()),
+        Err(GpuError::Fp64UnsupportedOnWebGpu)
     );
     assert_eq!(
-        validate_precision_contract(&wgpu, PrecisionPolicy::mixed_bf16_emulated()),
-        Err(GpuError::Fp64UnsupportedOnWgpu)
+        validate_precision_contract(&webgpu, PrecisionPolicy::mixed_bf16_emulated()),
+        Err(GpuError::Fp64UnsupportedOnWebGpu)
     );
     assert_eq!(
-        validate_precision_contract(&wgpu, PrecisionPolicy::mixed_fp32()),
-        Err(GpuError::Fp64UnsupportedOnWgpu)
+        validate_precision_contract(&webgpu, PrecisionPolicy::mixed_fp32()),
+        Err(GpuError::Fp64UnsupportedOnWebGpu)
     );
-    assert!(validate_precision_contract(&wgpu, PrecisionPolicy::fp32_approx()).is_ok());
+    assert!(validate_precision_contract(&webgpu, PrecisionPolicy::fp32_approx()).is_ok());
 
-    // Working buffer also enforces precision guard on GpuWgpu.
+    // Spoofing mutable capabilities flag cannot bypass WebGPU FP64 rejection.
+    webgpu.capabilities.supports_fp64 = true;
     assert_eq!(
-        BatchedDeviceBuffer::new(wgpu, 8, 4, BufferDtype::Fp64),
-        Err(GpuError::Fp64UnsupportedOnWgpu)
+        validate_precision_contract(&webgpu, PrecisionPolicy::fp64()),
+        Err(GpuError::Fp64UnsupportedOnWebGpu)
     );
-    assert!(BatchedDeviceBuffer::new(wgpu, 8, 4, BufferDtype::Fp32).is_ok());
+
+    // Working buffer also enforces precision guard on GpuWebGpu.
     assert_eq!(
-        DeviceKernelTarget::WgpuDraftOnly.execution_device().profile,
-        DeviceProfile::GpuWgpu
+        BatchedDeviceBuffer::new(ExecutionDevice::gpu_webgpu(), 8, 4, BufferDtype::Fp64),
+        Err(GpuError::Fp64UnsupportedOnWebGpu)
+    );
+    assert!(BatchedDeviceBuffer::new(ExecutionDevice::gpu_webgpu(), 8, 4, BufferDtype::Fp32).is_ok());
+    assert_eq!(
+        DeviceKernelTarget::WebGpuDraftOnly
+            .execution_device()
+            .profile,
+        DeviceProfile::GpuWebGpu
     );
 }
 
 #[test]
-fn cuda_cc75_rejects_native_bf16_while_cc80_accepts_it() {
-    let t4 = ExecutionDevice::gpu_cuda(7, 5);
-    assert!(t4.capabilities.supports_fp64);
-    assert!(!t4.capabilities.supports_native_bf16);
-
-    // CC 7.5 hard-rejects native BF16 hardware mode.
+fn vulkan_enforces_shader_f64_and_native_bf16_unbypassably() {
+    // Vulkan without SHADER_F64 rejects FP64 & mixed verify (even if spoofed).
+    let mut vk_no_f64 = ExecutionDevice::gpu_vulkan(false, false);
+    assert!(!vk_no_f64.capabilities.supports_fp64);
+    assert!(!vk_no_f64.capabilities.supports_native_bf16);
     assert_eq!(
-        validate_precision_contract(&t4, PrecisionPolicy::mixed_bf16_native()),
-        Err(GpuError::NativeBf16RequiresCc80 {
-            cc_major: 7,
-            cc_minor: 5
+        validate_precision_contract(&vk_no_f64, PrecisionPolicy::fp64()),
+        Err(GpuError::Fp64UnsupportedOnVulkan)
+    );
+    assert_eq!(
+        validate_precision_contract(&vk_no_f64, PrecisionPolicy::mixed_fp32()),
+        Err(GpuError::Fp64UnsupportedOnVulkan)
+    );
+    assert!(validate_precision_contract(&vk_no_f64, PrecisionPolicy::fp32_approx()).is_ok());
+    vk_no_f64.capabilities.supports_fp64 = true;
+    assert_eq!(
+        validate_precision_contract(&vk_no_f64, PrecisionPolicy::fp64()),
+        Err(GpuError::Fp64UnsupportedOnVulkan)
+    );
+
+    // Vulkan with SHADER_F64 but without native BF16 accepts FP64 & software-emulated BF16,
+    // and hard-rejects native BF16 (even if spoofed).
+    let mut vk_f64 = ExecutionDevice::gpu_vulkan(true, false);
+    assert!(vk_f64.capabilities.supports_fp64);
+    assert!(!vk_f64.capabilities.supports_native_bf16);
+    assert_eq!(
+        validate_precision_contract(&vk_f64, PrecisionPolicy::mixed_bf16_native()),
+        Err(GpuError::NativeBf16Unavailable {
+            device: DeviceProfile::GpuVulkan {
+                supports_shader_f64: true,
+                supports_bf16: false,
+            }
         })
     );
-    // CC 7.5 accepts explicit software BF16 emulation, FP32 draft, and FP64.
-    assert!(validate_precision_contract(&t4, PrecisionPolicy::mixed_bf16_emulated()).is_ok());
-    assert!(validate_precision_contract(&t4, PrecisionPolicy::mixed_fp32()).is_ok());
-    assert!(validate_precision_contract(&t4, PrecisionPolicy::fp64()).is_ok());
+    assert!(validate_precision_contract(&vk_f64, PrecisionPolicy::mixed_bf16_emulated()).is_ok());
+    assert!(validate_precision_contract(&vk_f64, PrecisionPolicy::mixed_fp32()).is_ok());
+    assert!(validate_precision_contract(&vk_f64, PrecisionPolicy::fp64()).is_ok());
+    vk_f64.capabilities.supports_native_bf16 = true;
+    assert_eq!(
+        validate_precision_contract(&vk_f64, PrecisionPolicy::mixed_bf16_native()),
+        Err(GpuError::NativeBf16Unavailable {
+            device: DeviceProfile::GpuVulkan {
+                supports_shader_f64: true,
+                supports_bf16: false,
+            }
+        })
+    );
 
-    // CC 8.0 (Ampere) accepts native BF16 hardware mode.
-    let a100 = ExecutionDevice::gpu_cuda(8, 0);
-    assert!(a100.capabilities.supports_fp64);
-    assert!(a100.capabilities.supports_native_bf16);
-    assert!(validate_precision_contract(&a100, PrecisionPolicy::mixed_bf16_native()).is_ok());
-    assert!(validate_precision_contract(&a100, PrecisionPolicy::fp64()).is_ok());
+    // Vulkan with both SHADER_F64 and native BF16 accepts native BF16 and FP64.
+    let vk_full = ExecutionDevice::gpu_vulkan(true, true);
+    assert!(vk_full.capabilities.supports_fp64);
+    assert!(vk_full.capabilities.supports_native_bf16);
+    assert!(validate_precision_contract(&vk_full, PrecisionPolicy::mixed_bf16_native()).is_ok());
+    assert!(validate_precision_contract(&vk_full, PrecisionPolicy::fp64()).is_ok());
+    assert_eq!(
+        DeviceKernelTarget::VulkanCompute {
+            adapter_index: 0,
+            supports_shader_f64: true,
+            supports_bf16: false,
+        }
+        .execution_device()
+        .profile,
+        DeviceProfile::GpuVulkan {
+            supports_shader_f64: true,
+            supports_bf16: false,
+        }
+    );
 }
 
 #[test]
@@ -289,18 +341,20 @@ fn paper02_auxiliary_anchor_ratio_nonzero_and_stationarity_on_correlated_gaussia
         assert!(r_direct.is_finite() && r_direct.abs() > 1e-6);
     }
 
-    // 2. Precision guard rejection when running Spatial-JIT KM on CUDA CC 7.5 with native BF16.
-    let cc75 = ExecutionDevice::gpu_cuda(7, 5);
+    // 2. Precision guard rejection when running Spatial-JIT KM on Vulkan without native BF16.
+    let vk_no_bf16 = ExecutionDevice::gpu_vulkan(true, false);
     let native_bf16_cfg = SpatialJitKmConfig {
         bf16_mode: Bf16Mode::NativeHardware,
         ..SpatialJitKmConfig::default()
     };
-    let err = run_spatial_jit_km(&target, &cc75, &native_bf16_cfg).unwrap_err();
+    let err = run_spatial_jit_km(&target, &vk_no_bf16, &native_bf16_cfg).unwrap_err();
     assert!(matches!(
         err,
-        SpatialJitKmError::Gpu(GpuError::NativeBf16RequiresCc80 {
-            cc_major: 7,
-            cc_minor: 5
+        SpatialJitKmError::Gpu(GpuError::NativeBf16Unavailable {
+            device: DeviceProfile::GpuVulkan {
+                supports_shader_f64: true,
+                supports_bf16: false,
+            }
         })
     ));
 
@@ -642,11 +696,11 @@ fn paper11_bit_for_bit_pathwise_equivalence_correlated_gaussian_and_student_t6()
 }
 
 #[test]
-fn paper11_rejects_wgpu_for_exact_fp64_verification() {
+fn paper11_rejects_webgpu_and_non_f64_vulkan_for_exact_fp64_verification() {
     let target = StandardNormal::new(2);
-    let wgpu = ExecutionDevice::gpu_wgpu();
+    let webgpu = ExecutionDevice::gpu_webgpu();
     let cfg = SpeculativeHmcConfig::default();
-    let err = run_speculative_hmc(&target, &wgpu, &cfg, |q, g| {
+    let err = run_speculative_hmc(&target, &webgpu, &cfg, |q, g| {
         for (dst, &x) in g.iter_mut().zip(q.iter()) {
             *dst = -x;
         }
@@ -654,7 +708,19 @@ fn paper11_rejects_wgpu_for_exact_fp64_verification() {
     .unwrap_err();
     assert!(matches!(
         err,
-        SpeculativeHmcError::Gpu(GpuError::Fp64UnsupportedOnWgpu)
+        SpeculativeHmcError::Gpu(GpuError::Fp64UnsupportedOnWebGpu)
+    ));
+
+    let vk_no_f64 = ExecutionDevice::gpu_vulkan(false, false);
+    let err_vk = run_speculative_hmc(&target, &vk_no_f64, &cfg, |q, g| {
+        for (dst, &x) in g.iter_mut().zip(q.iter()) {
+            *dst = -x;
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err_vk,
+        SpeculativeHmcError::Gpu(GpuError::Fp64UnsupportedOnVulkan)
     ));
 }
 
@@ -1141,9 +1207,9 @@ fn paper02_initial_state_validation_slice_checks_and_honest_bf16_provenance() {
         })
     ));
 
-    // 3. Honest BF16 provenance: even when requested with `NativeHardware` on CC 8.0,
-    // `spatial_jit_km.rs` uses the software rounding helper and MUST record `SoftwareEmulation`.
-    let a100 = ExecutionDevice::gpu_cuda(8, 0);
+    // 3. Honest BF16 provenance: even when requested with `NativeHardware` on a BF16-capable
+    // Vulkan device, `spatial_jit_km.rs` uses the software rounding helper and MUST record `SoftwareEmulation`.
+    let vk_full = ExecutionDevice::gpu_vulkan(true, true);
     let native_cfg = SpatialJitKmConfig {
         n_chains: 1,
         n_warmup: 2,
@@ -1152,7 +1218,7 @@ fn paper02_initial_state_validation_slice_checks_and_honest_bf16_provenance() {
         bf16_mode: Bf16Mode::NativeHardware,
         ..SpatialJitKmConfig::default()
     };
-    let out = run_spatial_jit_km(&target, &a100, &native_cfg).expect("cc 8.0 run");
+    let out = run_spatial_jit_km(&target, &vk_full, &native_cfg).expect("vulkan full run");
     let notes = out.result.provenance().notes.join(" ");
     assert!(
         notes.contains("bf16_mode=SoftwareEmulation"),
@@ -1165,45 +1231,112 @@ fn paper02_initial_state_validation_slice_checks_and_honest_bf16_provenance() {
 }
 
 #[test]
-fn cuda_cc75_spoofed_bf16_flag_rejected_and_checked_launch_dims() {
-    // P1: Unbypassable CC >= 8.0 check even when `supports_native_bf16` is forcibly set to `true`.
-    let mut spoofed_t4 = ExecutionDevice::gpu_cuda(7, 5);
-    spoofed_t4.capabilities.supports_native_bf16 = true;
+fn vulkan_spoofed_flags_rejected_and_checked_launch_dims() {
+    // Unbypassable SHADER_F64 & BF16 checks even when mutable capability flags are spoofed.
+    let mut spoofed_vk = ExecutionDevice::gpu_vulkan(true, false);
+    spoofed_vk.capabilities.supports_native_bf16 = true;
     assert_eq!(
-        validate_precision_contract(&spoofed_t4, PrecisionPolicy::mixed_bf16_native()),
-        Err(GpuError::NativeBf16RequiresCc80 {
-            cc_major: 7,
-            cc_minor: 5
+        validate_precision_contract(&spoofed_vk, PrecisionPolicy::mixed_bf16_native()),
+        Err(GpuError::NativeBf16Unavailable {
+            device: DeviceProfile::GpuVulkan {
+                supports_shader_f64: true,
+                supports_bf16: false,
+            }
         })
     );
 
-    // P0: Checked CUDA launch shape conversions (u32 bounds + 64-bit product > i32::MAX).
+    // Checked Vulkan launch shape conversions (u32 bounds + 64-bit product > i32::MAX).
     assert_eq!(
-        validate_cuda_launch_shape(0, 4, 0),
+        validate_vulkan_launch_shape(0, 4, 0),
         Err(GpuError::ZeroSizedBuffer {
             batch_size: 0,
             dim: 4
         })
     );
     assert!(matches!(
-        validate_cuda_launch_shape((u32::MAX as usize) + 1, 1, (u32::MAX as usize) + 1),
+        validate_vulkan_launch_shape((u32::MAX as usize) + 1, 1, (u32::MAX as usize) + 1),
         Err(GpuError::LaunchDimensionOverflow { .. })
     ));
     assert!(matches!(
-        validate_cuda_launch_shape(1, (u32::MAX as usize) + 1, (u32::MAX as usize) + 1),
+        validate_vulkan_launch_shape(1, (u32::MAX as usize) + 1, (u32::MAX as usize) + 1),
         Err(GpuError::LaunchDimensionOverflow { .. })
     ));
     // Product 100_000 * 30_000 = 3_000_000_000 exceeds signed i32::MAX (2_147_483_647)
-    // but fits cleanly in u64 / size_t offsets with both dims <= u32::MAX.
+    // but fits cleanly in u64 offsets with both dims <= u32::MAX.
     assert_eq!(
-        validate_cuda_launch_shape(100_000, 30_000, 3_000_000_000),
+        validate_vulkan_launch_shape(100_000, 30_000, 3_000_000_000),
         Ok((100_000, 30_000, 3_000_000_000_u64))
     );
     assert_eq!(
-        validate_cuda_launch_shape(10, 4, 39),
+        validate_vulkan_launch_shape(10, 4, 39),
         Err(GpuError::ShapeMismatch {
             expected: 40,
             actual: 39
         })
     );
+
+    // `probe_best_available_device` never panics (returns Vulkan or CPU fallback).
+    let best = probe_best_available_device();
+    assert!(matches!(
+        best.profile,
+        DeviceProfile::Cpu | DeviceProfile::GpuVulkan { .. }
+    ));
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_adapter_probing_and_compute_pipeline_roundtrip() {
+    use numenomics_gpu::device::vulkan::{
+        enumerate_vulkan_adapters, launch_batched_gaussian_logp_f32,
+        launch_batched_gaussian_logp_f64, probe_vulkan_adapter,
+    };
+
+    let adapters = enumerate_vulkan_adapters().expect("vulkan adapter enumeration must not fail");
+    if adapters.is_empty() {
+        // Headless CI without a Vulkan ICD must return a clean VulkanUnavailable error.
+        let err = probe_vulkan_adapter(0).unwrap_err();
+        assert!(matches!(err, GpuError::VulkanUnavailable { .. }));
+        let err_f32 = launch_batched_gaussian_logp_f32(0, &[0.0, 1.0], 1, 2).unwrap_err();
+        assert!(matches!(err_f32, GpuError::VulkanUnavailable { .. }));
+        return;
+    }
+
+    let info = probe_vulkan_adapter(0).expect("adapter 0");
+    assert_eq!(info.adapter_index, 0);
+
+    // Verify f32 batched Gaussian log-density kernel against analytical values.
+    let states_f32 = [0.0_f32, 0.0, 1.0, -2.0, 0.5, 0.5];
+    let out_f32 =
+        launch_batched_gaussian_logp_f32(0, &states_f32, 3, 2).expect("vulkan f32 compute");
+    assert_eq!(out_f32.len(), 3);
+    let half_ln_2pi = 0.5_f64 * (2.0 * core::f64::consts::PI).ln();
+    for (i, row) in states_f32.as_chunks::<2>().0.iter().enumerate() {
+        let sq = f64::from(row[0]) * f64::from(row[0]) + f64::from(row[1]) * f64::from(row[1]);
+        let expected = -2.0 * half_ln_2pi - 0.5 * sq;
+        assert!(
+            (f64::from(out_f32[i]) - expected).abs() < 1e-5,
+            "f32 row {i}: got {}, expected {expected}",
+            out_f32[i]
+        );
+    }
+
+    // Verify f64 path: either executes accurately with SHADER_F64 or hard-rejects cleanly.
+    let states_f64 = [0.0_f64, 0.0, 1.0, -2.0, 0.5, 0.5];
+    if info.supports_shader_f64 {
+        let out_f64 =
+            launch_batched_gaussian_logp_f64(0, &states_f64, 3, 2).expect("vulkan f64 compute");
+        assert_eq!(out_f64.len(), 3);
+        for (i, row) in states_f64.as_chunks::<2>().0.iter().enumerate() {
+            let sq = row[0] * row[0] + row[1] * row[1];
+            let expected = -2.0 * half_ln_2pi - 0.5 * sq;
+            assert!(
+                (out_f64[i] - expected).abs() < 1e-12,
+                "f64 row {i}: got {}, expected {expected}",
+                out_f64[i]
+            );
+        }
+    } else {
+        let err = launch_batched_gaussian_logp_f64(0, &states_f64, 3, 2).unwrap_err();
+        assert_eq!(err, GpuError::Fp64UnsupportedOnVulkan);
+    }
 }

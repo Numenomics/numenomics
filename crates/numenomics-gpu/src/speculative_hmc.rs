@@ -427,7 +427,7 @@ where
 {
     run_speculative_hmc_inner(
         oracle,
-        device,
+        *device,
         cfg,
         &surrogate_grad_log_density,
         None::<&fn(&[f64]) -> f64>,
@@ -456,7 +456,7 @@ where
 {
     run_speculative_hmc_inner(
         oracle,
-        device,
+        *device,
         cfg,
         &surrogate_grad_log_density,
         Some(&surrogate_log_density),
@@ -470,7 +470,7 @@ where
 )]
 fn run_speculative_hmc_inner<'o, O, F, P>(
     oracle: &'o O,
-    device: &ExecutionDevice,
+    device: ExecutionDevice,
     cfg: &SpeculativeHmcConfig,
     surrogate_grad_log_density: &F,
     surrogate_log_density: Option<&P>,
@@ -481,8 +481,8 @@ where
     F: Fn(&[f64], &mut [f64]),
     P: Fn(&[f64]) -> f64,
 {
-    // Exact scalar log_density verification requires FP64 (hard-rejected on GpuWgpu).
-    validate_precision_contract(device, PrecisionPolicy::fp64())?;
+    // Exact scalar log_density verification requires FP64 (hard-rejected on GpuWebGpu and Vulkan without SHADER_F64).
+    validate_precision_contract(&device, PrecisionPolicy::fp64())?;
 
     let descriptor = oracle.descriptor();
     let dim = descriptor.dim;
@@ -499,7 +499,7 @@ where
 
     let mut eval = oracle.acquire_evaluator()?;
     let mut proposal_slab =
-        BatchedDeviceBuffer::new(*device, max_window, dim, BufferDtype::Fp64)?;
+        BatchedDeviceBuffer::new(device, max_window, dim, BufferDtype::Fp64)?;
 
     let mut draws_col_major = vec![0.0; cfg.n_draws * cfg.n_chains * dim];
     let mut e_bfmi = vec![1.0; cfg.n_chains];
