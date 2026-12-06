@@ -3160,7 +3160,7 @@ pub struct FuzzFinding {
 /// Configuration for the coverage-guided Bayes-AFL fuzzer.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BayesAflConfig {
-    /// Target parameter dimension `D >= 2` (default `3`).
+    /// Target parameter dimension `D` in `[2, 12]` (default `3`).
     pub dim: usize,
     /// Root `Philox-4x32-10` deterministic seed (default `42`).
     pub seed: u64,
@@ -3426,8 +3426,56 @@ pub fn run_bayes_afl<S>(config: &BayesAflConfig, solver: S) -> BayesAflReport
 where
     S: Fn(&PushforwardProgram, &mut Substream) -> SolverOutput + Sync,
 {
+    if !(2..=12).contains(&config.dim) {
+        let reason = format!(
+            "invalid config: dim={} out of supported Tier-A range [2, 12]",
+            config.dim
+        );
+        let provenance = RunProvenance {
+            method_name: "bayes_afl".to_owned(),
+            oracle_name: format!("bayes_afl_tier_a_d{}", config.dim),
+            device_profile: if cfg!(target_arch = "wasm32") {
+                DeviceProfile::Wasm
+            } else {
+                DeviceProfile::Cpu
+            },
+            execution_precision: ExecutionPrecision::Fp64,
+            rng_spec: RNG_SPEC_ID.to_owned(),
+            root_seed: config.seed,
+            gil_bound: false,
+            notes: vec![
+                format!("generations={}", config.generations),
+                format!("population_size={}", config.population_size),
+                "hygiene_rejected=0".to_owned(),
+                "solvability_rejected=0".to_owned(),
+            ],
+        };
+        let payload = ResultPayload::AuditVerdict {
+            data: AuditVerdictArchive {
+                passed: false,
+                summary: format!("Bayes-AFL refused: {reason}"),
+                refusal_reasons: vec![reason],
+            },
+            diagnostics: AuditDiagnostics {
+                checks_run: 0,
+                checks_failed: 0,
+            },
+        };
+        let result = InferenceResult::new(provenance, GuaranteeLevel::Empirical, payload)
+            .unwrap_or_else(|e| unreachable!("Empirical AuditVerdict cannot fail validation: {e}"));
+        return BayesAflReport {
+            total_evaluated: 0,
+            hygiene_rejected: 0,
+            solvability_rejected: 0,
+            coverage_buckets: 0,
+            findings: Vec::new(),
+            corpus_size: 0,
+            result,
+        };
+    }
+
     let mut coord_rng = Substream::new(config.seed, PhaseDomain::Pilot, 0, 0);
-    let initial_seeds = make_initial_seeds(config.dim.max(2), &mut coord_rng);
+    let initial_seeds = make_initial_seeds(config.dim, &mut coord_rng);
 
     let mut total_evaluated = 0_usize;
     let mut hygiene_rejected = 0_usize;
@@ -3442,7 +3490,7 @@ where
         let candidates: Vec<PushforwardProgram> = if gen_idx == 0 {
             initial_seeds.clone()
         } else if corpus.is_empty() {
-            make_initial_seeds(config.dim.max(2), &mut coord_rng)
+            make_initial_seeds(config.dim, &mut coord_rng)
         } else {
             let energies: Vec<f64> = corpus
                 .iter()
@@ -3596,8 +3644,9 @@ where
         }
     }
 
-    let passed = findings.is_empty();
-    let refusal_reasons: Vec<String> = findings
+    let checks_run = total_evaluated.saturating_sub(hygiene_rejected);
+    let passed = checks_run > 0 && findings.is_empty();
+    let mut refusal_reasons: Vec<String> = findings
         .iter()
         .take(16)
         .map(|f| {
@@ -3613,15 +3662,24 @@ where
             )
         })
         .collect();
+    if checks_run == 0 {
+        refusal_reasons.push(format!(
+            "inconclusive: 0 of {total_evaluated} candidates passed hygiene (checks_run=0)"
+        ));
+    }
 
     let summary = if passed {
         format!(
-            "Bayes-AFL passed: 0 verified failures across {total_evaluated} candidates ({} coverage buckets)",
+            "Bayes-AFL passed: 0 verified failures across {checks_run} checked candidates ({total_evaluated} total, {} coverage buckets)",
             bucket_hits.len()
+        )
+    } else if checks_run == 0 {
+        format!(
+            "Bayes-AFL inconclusive: 0 of {total_evaluated} candidates passed hygiene (0 checks run)"
         )
     } else {
         format!(
-            "Bayes-AFL discovered {} verified failure(s) across {total_evaluated} candidates ({} coverage buckets)",
+            "Bayes-AFL discovered {} verified failure(s) across {checks_run} checked candidates ({total_evaluated} total, {} coverage buckets)",
             findings.len(),
             bucket_hits.len()
         )
@@ -3654,7 +3712,7 @@ where
             refusal_reasons,
         },
         diagnostics: AuditDiagnostics {
-            checks_run: total_evaluated.saturating_sub(hygiene_rejected),
+            checks_run,
             checks_failed: findings.len(),
         },
     };

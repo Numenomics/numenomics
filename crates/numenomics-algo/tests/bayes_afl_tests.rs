@@ -562,3 +562,34 @@ fn fuzzer_discovers_failures_shrinks_with_ddmin_and_is_deterministic() {
         "shrunk program must remain Red-Hygiene valid"
     );
 }
+
+#[test]
+fn out_of_range_dim_refuses_cleanly_and_never_passes_with_zero_checks() {
+    for invalid_dim in [0, 1, 13, 32] {
+        let cfg = BayesAflConfig {
+            dim: invalid_dim,
+            generations: 1,
+            population_size: 2,
+            ..BayesAflConfig::default()
+        };
+        let report = run_bayes_afl(&cfg, |_prog, _rng| {
+            panic!("solver must not be called for out-of-range dim={invalid_dim}")
+        });
+        assert_eq!(report.total_evaluated, 0);
+        match report.result.payload() {
+            ResultPayload::AuditVerdict { data, diagnostics } => {
+                assert!(
+                    !data.passed,
+                    "dim={invalid_dim} must not return passed=true with checks_run=0"
+                );
+                assert_eq!(diagnostics.checks_run, 0);
+                assert_eq!(diagnostics.checks_failed, 0);
+                assert!(
+                    !data.refusal_reasons.is_empty(),
+                    "dim={invalid_dim} must report refusal reason"
+                );
+            }
+            other => panic!("expected AuditVerdict payload, got {other:?}"),
+        }
+    }
+}

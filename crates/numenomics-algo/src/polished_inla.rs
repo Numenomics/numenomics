@@ -745,25 +745,21 @@ where
 
     #[cfg(feature = "parallel")]
     let (mut particles, mut log_weights) = {
-        let evaluated: Vec<(Vec<f64>, f64)> = (0..n_particles)
-            .into_par_iter()
-            .map_init(
+        let mut particles = vec![0.0; n_particles * dim];
+        let mut log_weights = vec![0.0; n_particles];
+        particles
+            .par_chunks_mut(dim)
+            .zip(log_weights.par_iter_mut())
+            .enumerate()
+            .try_for_each_init(
                 || (oracle.spawn_worker_evaluator(), InlaScratch::new(n_x, n_h)),
-                |(eval_res, scratch), i| {
+                |(eval_res, scratch), (i, (slot, lw_out))| -> Result<(), OracleError> {
                     let eval = eval_res.as_mut().map_err(|e| e.clone())?;
                     let mut rng = Substream::new(seed, PhaseDomain::Production, 0, i as u64);
-                    let mut slot = vec![0.0; dim];
-                    let lw = factor.draw_proposal(eval, config, &mut rng, scratch, &mut slot)?;
-                    Ok((slot, lw))
+                    *lw_out = factor.draw_proposal(eval, config, &mut rng, scratch, slot)?;
+                    Ok(())
                 },
-            )
-            .collect::<Result<Vec<_>, OracleError>>()?;
-        let mut particles = Vec::with_capacity(n_particles * dim);
-        let mut log_weights = Vec::with_capacity(n_particles);
-        for (slot, lw) in evaluated {
-            particles.extend_from_slice(&slot);
-            log_weights.push(lw);
-        }
+            )?;
         (particles, log_weights)
     };
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use faer::Mat;
 use numenomics_algo::compiler_reparam::{
     CompilerReparamConfig, DagNode, DistNode, FlattenedOracle, FlatteningBijection, ModelDag,
-    NonCenterRule, RidgeEdge, analyze_dag, fit_flattening_bijection,
+    NonCenterRule, ReparamPlan, RidgeEdge, analyze_dag, fit_flattening_bijection,
     run_compiler_reparam_nuts_local, run_compiler_reparam_nuts_parallel,
 };
 use numenomics_core::oracle::{
@@ -481,4 +481,411 @@ fn analyze_dag_is_node_order_invariant() {
     )
     .expect("valid regression DAG");
     assert_eq!(reg.dim(), 2);
+}
+
+#[test]
+fn s3_large_finite_log_scale_pullback_succeeds_and_overflow_returns_outside_support() {
+    let shift = 350.0_f64;
+    let dag = ModelDag::new(
+        "shifted_scale_funnel_2d",
+        2,
+        vec!["v".to_owned(), "x".to_owned()],
+        vec![
+            DagNode {
+                name: "v".to_owned(),
+                param_index: Some(0),
+                dist: DistNode::NormalFixed {
+                    loc: 0.0,
+                    scale: 1.0,
+                },
+            },
+            DagNode {
+                name: "x".to_owned(),
+                param_index: Some(1),
+                dist: DistNode::NormalScaleLocation {
+                    loc_parent: None,
+                    loc_offset: 0.0,
+                    scale_parent: 0,
+                    alpha: 1.0,
+                    beta: shift,
+                },
+            },
+        ],
+    )
+    .expect("valid shifted scale DAG");
+
+    let plan = ReparamPlan {
+        dim: 2,
+        non_center_rules: vec![NonCenterRule {
+            child: 1,
+            scale_parent: 0,
+            lambda: 1.0,
+            beta_shift: shift,
+            loc_parent: None,
+            loc_weight: 0.0,
+            loc_offset: 0.0,
+        }],
+        ridge_edges: Vec::new(),
+        scale_anchors: Vec::new(),
+        has_whitebox_structure: true,
+    };
+    let bij = Arc::new(
+        plan.to_analytical_bijection()
+            .expect("valid analytical bijection"),
+    );
+    let flat = FlattenedOracle::new(&dag, Arc::clone(&bij)).expect("flattened oracle");
+    let mut eval = flat.acquire_evaluator().expect("evaluator");
+
+    // At z = [0.0, 1.0], exponent = 350.0 > 300.0, yet exp(350.0) and exp(-350.0) are finite f64.
+    let z = [0.0, 1.0];
+    let theta = bij.forward(&z).expect("forward");
+    assert!(theta.iter().all(|x| x.is_finite()));
+    let z_rec = bij.inverse(&theta).expect("inverse");
+    assert!((z_rec[0] - z[0]).abs() < 1e-12);
+    assert!((z_rec[1] - z[1]).abs() < 1e-12);
+
+    let EvalOutcome::Finite(lp) = eval.log_density(&z).expect("log_density") else {
+        panic!("expected Finite log_density at representable log-scale 350.0");
+    };
+    assert!(lp.is_finite());
+
+    let mut grad = [0.0_f64; 2];
+    let EvalOutcome::Finite(lp_g) = eval
+        .log_density_grad(&z, &mut grad)
+        .expect("log_density_grad")
+    else {
+        panic!("expected Finite log_density_grad at representable log-scale 350.0");
+    };
+    assert!((lp - lp_g).abs() < 1e-12);
+    // Exact flattened density is N(0, I_2), so grad_z(z) = -z = [0.0, -1.0].
+    assert!(
+        (grad[0] - 0.0).abs() < 1e-12 && (grad[1] - (-1.0)).abs() < 1e-12,
+        "unexpected gradient at log-scale 350: {grad:?}"
+    );
+
+    // At z = [400.0, 1.0], exponent = 750.0 overflows f64 exp -> OutsideSupport.
+    let z_overflow = [400.0, 1.0];
+    assert!(matches!(
+        eval.log_density(&z_overflow).expect("overflow log_density"),
+        EvalOutcome::OutsideSupport
+    ));
+    assert!(matches!(
+        eval.log_density_grad(&z_overflow, &mut grad)
+            .expect("overflow log_density_grad"),
+        EvalOutcome::OutsideSupport
+    ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn s4_symmetric_whitening_is_permutation_equivariant() {
+    let build_correlated_dag = |perm: [usize; 3]| {
+        let mut names = vec![String::new(); 3];
+        names[perm[0]] = "a".to_owned();
+        names[perm[1]] = "b".to_owned();
+        names[perm[2]] = "c".to_owned();
+        ModelDag::new(
+            "correlated_3d",
+            3,
+            names,
+            vec![
+                DagNode {
+                    name: "a".to_owned(),
+                    param_index: Some(perm[0]),
+                    dist: DistNode::NormalFixed {
+                        loc: 0.4,
+                        scale: 2.0,
+                    },
+                },
+                DagNode {
+                    name: "b".to_owned(),
+                    param_index: Some(perm[1]),
+                    dist: DistNode::NormalFixed {
+                        loc: -0.8,
+                        scale: 1.5,
+                    },
+                },
+                DagNode {
+                    name: "c".to_owned(),
+                    param_index: Some(perm[2]),
+                    dist: DistNode::NormalFixed {
+                        loc: 1.1,
+                        scale: 0.9,
+                    },
+                },
+                DagNode {
+                    name: "obs1".to_owned(),
+                    param_index: None,
+                    dist: DistNode::LinearGaussianLikelihood {
+                        weights: vec![(perm[0], 2.5), (perm[1], -1.3), (perm[2], 0.7)],
+                        offset: 0.1,
+                        obs_value: 1.7,
+                        obs_scale: 0.25,
+                    },
+                },
+                DagNode {
+                    name: "obs2".to_owned(),
+                    param_index: None,
+                    dist: DistNode::LinearGaussianLikelihood {
+                        weights: vec![(perm[0], -0.4), (perm[1], 1.8), (perm[2], 2.1)],
+                        offset: -0.2,
+                        obs_value: -0.6,
+                        obs_scale: 0.35,
+                    },
+                },
+            ],
+        )
+        .expect("valid correlated 3D DAG")
+    };
+
+    let cfg = CompilerReparamConfig::default();
+    let model_id = build_correlated_dag([0, 1, 2]);
+    let (bij_id, diag_id) = fit_flattening_bijection(&model_id, None, &cfg).expect("fit id");
+    assert!(diag_id.affine_active, "expected affine whitening active");
+
+    // Verify symmetry and exact inverse A * A^{-1} = I.
+    let a = bij_id.aff_mat();
+    let a_inv = bij_id.aff_inv();
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!(
+                (a[(i, j)] - a[(j, i)]).abs() < 1e-12,
+                "aff_mat not symmetric"
+            );
+            assert!(
+                (a_inv[(i, j)] - a_inv[(j, i)]).abs() < 1e-12,
+                "aff_inv not symmetric"
+            );
+            let mut prod = 0.0;
+            for k in 0..3 {
+                prod += a[(i, k)] * a_inv[(k, j)];
+            }
+            let expected = if i == j { 1.0 } else { 0.0 };
+            assert!(
+                (prod - expected).abs() < 1e-11,
+                "A * A^-1 mismatch at ({i},{j}): {prod} vs {expected}"
+            );
+        }
+    }
+
+    // Permute parameter indices: old i -> new perm[i].
+    let perm = [2, 0, 1];
+    let model_perm = build_correlated_dag(perm);
+    let (bij_perm, diag_perm) =
+        fit_flattening_bijection(&model_perm, None, &cfg).expect("fit perm");
+    assert!(diag_perm.affine_active);
+
+    for i in 0..3 {
+        assert!(
+            (bij_perm.loc()[perm[i]] - bij_id.loc()[i]).abs() < 1e-5,
+            "loc not permutation-equivariant at {i}"
+        );
+        for j in 0..3 {
+            let lhs = bij_perm.aff_mat()[(perm[i], perm[j])];
+            let rhs = bij_id.aff_mat()[(i, j)];
+            assert!(
+                (lhs - rhs).abs() < 1e-5,
+                "aff_mat not permutation-equivariant at ({i},{j}): perm={lhs}, orig={rhs}"
+            );
+            let lhs_inv = bij_perm.aff_inv()[(perm[i], perm[j])];
+            let rhs_inv = bij_id.aff_inv()[(i, j)];
+            assert!(
+                (lhs_inv - rhs_inv).abs() < 1e-5,
+                "aff_inv not permutation-equivariant at ({i},{j}): perm={lhs_inv}, orig={rhs_inv}"
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn s7_invalid_reparam_rule_graphs_rejected_by_constructors_and_plan() {
+    let eye3 = {
+        let mut m = Mat::zeros(3, 3);
+        for i in 0..3 {
+            m[(i, i)] = 1.0;
+        }
+        m
+    };
+
+    // 1. Duplicate non-centering child.
+    let dup_nc = vec![
+        NonCenterRule {
+            child: 1,
+            scale_parent: 0,
+            lambda: 0.5,
+            beta_shift: 0.0,
+            loc_parent: None,
+            loc_weight: 0.0,
+            loc_offset: 0.0,
+        },
+        NonCenterRule {
+            child: 1,
+            scale_parent: 0,
+            lambda: 0.5,
+            beta_shift: 0.0,
+            loc_parent: None,
+            loc_weight: 0.0,
+            loc_offset: 0.0,
+        },
+    ];
+    assert!(
+        FlatteningBijection::new(
+            3,
+            dup_nc.clone(),
+            Vec::new(),
+            vec![0.0; 3],
+            eye3.clone(),
+            false
+        )
+        .is_err()
+    );
+    let dup_plan = ReparamPlan {
+        dim: 3,
+        non_center_rules: dup_nc,
+        ridge_edges: Vec::new(),
+        scale_anchors: Vec::new(),
+        has_whitebox_structure: true,
+    };
+    assert!(dup_plan.to_analytical_bijection().is_err());
+
+    // 2. Non-centering child used as scale_parent of another rule.
+    let chain_scale_nc = vec![
+        NonCenterRule {
+            child: 1,
+            scale_parent: 0,
+            lambda: 0.5,
+            beta_shift: 0.0,
+            loc_parent: None,
+            loc_weight: 0.0,
+            loc_offset: 0.0,
+        },
+        NonCenterRule {
+            child: 2,
+            scale_parent: 1,
+            lambda: 0.5,
+            beta_shift: 0.0,
+            loc_parent: None,
+            loc_weight: 0.0,
+            loc_offset: 0.0,
+        },
+    ];
+    assert!(
+        FlatteningBijection::new(
+            3,
+            chain_scale_nc.clone(),
+            Vec::new(),
+            vec![0.0; 3],
+            eye3.clone(),
+            false
+        )
+        .is_err()
+    );
+    let chain_scale_plan = ReparamPlan {
+        dim: 3,
+        non_center_rules: chain_scale_nc,
+        ridge_edges: Vec::new(),
+        scale_anchors: Vec::new(),
+        has_whitebox_structure: true,
+    };
+    assert!(chain_scale_plan.to_analytical_bijection().is_err());
+
+    // 3. Non-centering child used as loc_parent of another rule.
+    let chain_loc_nc = vec![
+        NonCenterRule {
+            child: 1,
+            scale_parent: 0,
+            lambda: 0.5,
+            beta_shift: 0.0,
+            loc_parent: None,
+            loc_weight: 0.0,
+            loc_offset: 0.0,
+        },
+        NonCenterRule {
+            child: 2,
+            scale_parent: 0,
+            lambda: 0.5,
+            beta_shift: 0.0,
+            loc_parent: Some(1),
+            loc_weight: 1.0,
+            loc_offset: 0.0,
+        },
+    ];
+    assert!(
+        FlatteningBijection::new(
+            3,
+            chain_loc_nc.clone(),
+            Vec::new(),
+            vec![0.0; 3],
+            eye3.clone(),
+            false
+        )
+        .is_err()
+    );
+    let chain_loc_plan = ReparamPlan {
+        dim: 3,
+        non_center_rules: chain_loc_nc,
+        ridge_edges: Vec::new(),
+        scale_anchors: Vec::new(),
+        has_whitebox_structure: true,
+    };
+    assert!(chain_loc_plan.to_analytical_bijection().is_err());
+
+    // 4. Duplicate ridge child and ridge child used as ridge parent.
+    let dup_ridge = vec![
+        RidgeEdge {
+            parent: 0,
+            child: 1,
+            quad_coeff: 0.5,
+            offset: 0.0,
+        },
+        RidgeEdge {
+            parent: 2,
+            child: 1,
+            quad_coeff: 0.2,
+            offset: 0.0,
+        },
+    ];
+    assert!(
+        FlatteningBijection::new(3, Vec::new(), dup_ridge, vec![0.0; 3], eye3.clone(), false)
+            .is_err()
+    );
+
+    let chain_ridge = vec![
+        RidgeEdge {
+            parent: 0,
+            child: 1,
+            quad_coeff: 0.5,
+            offset: 0.0,
+        },
+        RidgeEdge {
+            parent: 1,
+            child: 2,
+            quad_coeff: 0.2,
+            offset: 0.0,
+        },
+    ];
+    assert!(
+        FlatteningBijection::new(
+            3,
+            Vec::new(),
+            chain_ridge,
+            vec![0.0; 3],
+            eye3.clone(),
+            false
+        )
+        .is_err()
+    );
+
+    // 5. Non-finite rule parameter rejected.
+    let nan_nc = vec![NonCenterRule {
+        child: 1,
+        scale_parent: 0,
+        lambda: f64::NAN,
+        beta_shift: 0.0,
+        loc_parent: None,
+        loc_weight: 0.0,
+        loc_offset: 0.0,
+    }];
+    assert!(FlatteningBijection::new(3, nan_nc, Vec::new(), vec![0.0; 3], eye3, false).is_err());
 }

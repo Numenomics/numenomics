@@ -758,3 +758,276 @@ fn layer4_hodge_model_comparison_exact_curl_fault_localization_and_validation() 
         .is_err()
     );
 }
+
+#[test]
+fn regression_s1_imh_resamples_from_weighted_cloud_and_reports_truthful_diagnostics() {
+    let oracle = StandardNormal::new(1);
+    let device = ExecutionDevice::cpu();
+    let plan = InferencePlan::absolute_evidence(1024, 2027);
+    let shifted_prop = GaussianProposal {
+        mean: vec![5.0],
+        scale: vec![0.5],
+    };
+    let cfg = AegisConfig {
+        defensive_t_scale_mult: 2.5,
+        defensive_mix_weight: 0.5,
+        n_heal_particles: 2048,
+        imh_polish_steps: 1,
+        ..Default::default()
+    };
+
+    let run_loc = plan.prepare(&oracle, &device).expect("prepare local");
+    let run_par = plan
+        .prepare_parallel(&oracle, &device)
+        .expect("prepare parallel");
+    let out_loc = run_aegis_tractable_local(run_loc, &shifted_prop, &[0.0], None, &cfg)
+        .expect("local imh polish");
+    let out_par = run_aegis_tractable_parallel(run_par, &shifted_prop, &[0.0], None, &cfg)
+        .expect("parallel imh polish");
+
+    assert!(matches!(
+        out_loc.action,
+        SelfHealingAction::DefensiveImhPolished { .. }
+    ));
+    assert_eq!(out_loc.action, out_par.action);
+    assert_eq!(out_loc.final_diagnostics, out_par.final_diagnostics);
+
+    // Truthful diagnostics reflect pre-resampling defensive IS repair, NOT a fake ESS/N == 1.0!
+    assert!(
+        out_loc.final_diagnostics.ess_ratio < 0.95,
+        "expected truthful pre-resampling ESS ratio < 0.95, got {}",
+        out_loc.final_diagnostics.ess_ratio
+    );
+
+    match (out_loc.result.payload(), out_par.result.payload()) {
+        (
+            ResultPayload::WeightedParticles { data: d_loc, .. },
+            ResultPayload::WeightedParticles { data: d_par, .. },
+        ) => {
+            // Exact bit-for-bit local vs parallel parity.
+            assert_eq!(d_loc.particles.as_ref(), d_par.particles.as_ref());
+            assert_eq!(d_loc.log_weights.as_ref(), d_par.log_weights.as_ref());
+            assert_eq!(d_loc.log_evidence_est, d_par.log_evidence_est);
+
+            // Output log-weights are uniform 0.0 (unweighted resampled+rejuvenated draws).
+            assert!(d_loc.log_weights.iter().all(|&w| w == 0.0));
+
+            // Pre-resampling defensive IS log-evidence is preserved (StandardNormal log Z = 0).
+            let log_z = d_loc
+                .log_evidence_est
+                .expect("pre-resampling log_evidence_est preserved");
+            assert!(log_z.abs() < 0.25, "expected log Z ~ 0.0, got {log_z}");
+
+            // After just 1 IMH step, mean must already target N(0, 1) (not shifted ~4.8!).
+            let n_f = f64::from(u32::try_from(d_loc.n_particles).expect("n_particles fits u32"));
+            let mean: f64 = d_loc.particles.iter().sum::<f64>() / n_f;
+            assert!(
+                mean.abs() < 0.35,
+                "expected IMH mean near 0.0 after resampling + 1 step, got {mean}"
+            );
+        }
+        _ => panic!("expected WeightedParticles payload"),
+    }
+}
+
+#[test]
+fn regression_s2_likelihood_tempering_requires_prior_separation_and_preserves_prior_scale() {
+    let oracle = StandardNormal::new(1);
+    let device = ExecutionDevice::cpu();
+    let plan = InferencePlan::absolute_evidence(2048, 2028);
+    let prop = GaussianProposal {
+        mean: vec![0.0],
+        scale: vec![1.2],
+    };
+    let unit_norm = PriorDensity::isotropic_normal(1, 0.0, 1.0);
+
+    // 1. Tempering with prior_shift = None MUST be rejected with DomainError.
+    let cfg_temp = AegisConfig {
+        tempered_eta: Some(0.5),
+        ..Default::default()
+    };
+    let err_loc = run_aegis_tractable_local(
+        plan.prepare(&oracle, &device).expect("prepare"),
+        &prop,
+        &[0.0],
+        None,
+        &cfg_temp,
+    )
+    .expect_err("tempering without prior_shift must fail locally");
+    assert!(matches!(err_loc, OracleError::DomainError { .. }));
+
+    let err_par = run_aegis_tractable_parallel(
+        plan.prepare_parallel(&oracle, &device)
+            .expect("prepare par"),
+        &prop,
+        &[0.0],
+        None,
+        &cfg_temp,
+    )
+    .expect_err("tempering without prior_shift must fail in parallel");
+    assert!(matches!(err_par, OracleError::DomainError { .. }));
+
+    // Invalid eta values (<= 0 or NaN) must be rejected.
+    for bad_eta in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+        let bad_cfg = AegisConfig {
+            tempered_eta: Some(bad_eta),
+            ..Default::default()
+        };
+        let err = run_aegis_tractable_local(
+            plan.prepare(&oracle, &device).expect("prepare"),
+            &prop,
+            &[0.0],
+            Some((&unit_norm, &unit_norm)),
+            &bad_cfg,
+        )
+        .expect_err("invalid eta must fail");
+        assert!(matches!(err, OracleError::DomainError { .. }));
+    }
+
+    // 2. Flat likelihood (oracle = N(0, 1) prior) with eta = 0.5 and prior_shift = (N(0,1), N(0,1)):
+    //    only the likelihood (0) is tempered, so target remains N(0, 1) with second moment ~ 1.0!
+    let out = run_aegis_tractable_local(
+        plan.prepare(&oracle, &device).expect("prepare"),
+        &prop,
+        &[0.0],
+        Some((&unit_norm, &unit_norm)),
+        &cfg_temp,
+    )
+    .expect("tempered run with prior_shift");
+    match out.result.payload() {
+        ResultPayload::WeightedParticles { data, .. } => {
+            let max_lw = data
+                .log_weights
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let ws: Vec<f64> = data
+                .log_weights
+                .iter()
+                .map(|&lw| {
+                    if lw.is_finite() {
+                        (lw - max_lw).exp()
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let w_sum: f64 = ws.iter().sum();
+            let second_moment: f64 = data
+                .particles
+                .iter()
+                .zip(ws.iter())
+                .map(|(&x, &w)| (w / w_sum) * x * x)
+                .sum();
+            assert!(
+                (second_moment - 1.0).abs() < 0.15,
+                "expected unit-normal second moment ~ 1.0 under flat likelihood + eta=0.5, got {second_moment}"
+            );
+        }
+        _ => panic!("expected WeightedParticles payload"),
+    }
+}
+
+#[test]
+fn regression_s8_nonfinite_observations_and_summaries_fail_ood_and_sbi_certification() {
+    let mut rng = Substream::new(99, PhaseDomain::Pilot, 0, 0);
+    let n_ref = 32;
+    let d_s = 2;
+    let mut y_ref = vec![0.0; n_ref * d_s];
+    rng.fill_normal_f64(&mut y_ref);
+    let y_nan = [f64::NAN, 0.0];
+    let y_ok = [0.1, -0.1];
+
+    // 1. All three OOD metrics reject non-finite y_obs or y_ref with NonFiniteOutput.
+    assert!(matches!(
+        summary_mmd_score(&y_ref, n_ref, d_s, &y_nan),
+        Err(OracleError::NonFiniteOutput { .. })
+    ));
+    assert!(matches!(
+        summary_mahalanobis(&y_ref, n_ref, d_s, &y_nan),
+        Err(OracleError::NonFiniteOutput { .. })
+    ));
+    assert!(matches!(
+        energy_distance_point(&y_ref, n_ref, d_s, &y_nan),
+        Err(OracleError::NonFiniteOutput { .. })
+    ));
+
+    let mut y_ref_nan = y_ref.clone();
+    y_ref_nan[3] = f64::INFINITY;
+    assert!(matches!(
+        summary_mmd_score(&y_ref_nan, n_ref, d_s, &y_ok),
+        Err(OracleError::NonFiniteOutput { .. })
+    ));
+    assert!(matches!(
+        summary_mahalanobis(&y_ref_nan, n_ref, d_s, &y_ok),
+        Err(OracleError::NonFiniteOutput { .. })
+    ));
+    assert!(matches!(
+        energy_distance_point(&y_ref_nan, n_ref, d_s, &y_ok),
+        Err(OracleError::NonFiniteOutput { .. })
+    ));
+
+    // 2. compute_local_diagnostics rejects NaN observation even with finite y_sim & tied weights.
+    let lw_tied = vec![0.0_f64; 256];
+    let config = AegisConfig::default();
+    let (diag_nan_obs, _) =
+        compute_local_diagnostics(&lw_tied, Some(&y_nan), Some((&y_ref, n_ref, d_s)), &config);
+    assert!(!diag_nan_obs.certified_local);
+    assert_eq!(diag_nan_obs.tier, 2);
+    assert_eq!(diag_nan_obs.status, "nonfinite_summary");
+    assert!(diag_nan_obs.ood_score.is_infinite());
+
+    // Non-finite simulated predictive summaries also fail certification.
+    let (diag_nan_sim, _) = compute_local_diagnostics(
+        &lw_tied,
+        Some(&y_ok),
+        Some((&y_ref_nan, n_ref, d_s)),
+        &config,
+    );
+    assert!(!diag_nan_sim.certified_local);
+    assert_eq!(diag_nan_sim.tier, 2);
+    assert_eq!(diag_nan_sim.status, "nonfinite_summary");
+    assert!(diag_nan_sim.ood_score.is_infinite());
+
+    // When (Some(obs), Some(sim)) is supplied and all OOD metrics fail (e.g., n_sim < 2),
+    // ood_score must NOT default to 0.0 — it must be +inf and fail certification.
+    let (diag_fail_ood, _) = compute_local_diagnostics(
+        &lw_tied,
+        Some(&y_ok),
+        Some((&y_ref[..d_s], 1, d_s)),
+        &config,
+    );
+    assert!(!diag_fail_ood.certified_local);
+    assert!(diag_fail_ood.ood_score.is_infinite());
+
+    // 3. End-to-end SBI run with NaN observation refuses honestly via AuditVerdict.
+    let sim_oracle = PureGaussianSimulator {
+        dim: 2,
+        sigma_y: 0.5,
+    };
+    let device = ExecutionDevice::cpu();
+    let plan = InferencePlan::sbi(256, 778);
+    let ref_prior = PriorDensity::isotropic_normal(2, 0.0, 2.0);
+    let prop = GaussianProposal::isotropic(2, 0.0, 0.5);
+    let out_nan = run_aegis_sbi(
+        plan.prepare_simulator(&sim_oracle, &device)
+            .expect("prepare sbi"),
+        &prop,
+        &y_nan,
+        &ref_prior,
+        &ref_prior,
+        &config,
+    )
+    .expect("sbi nan obs refusal");
+    assert!(!out_nan.final_diagnostics.certified_local);
+    assert_eq!(out_nan.final_diagnostics.status, "nonfinite_summary");
+    assert!(out_nan.final_diagnostics.ood_score.is_infinite());
+    assert!(matches!(
+        out_nan.action,
+        SelfHealingAction::RefusedSimulatorOod { .. }
+    ));
+    assert!(matches!(
+        out_nan.result.payload(),
+        ResultPayload::AuditVerdict { data, .. } if !data.passed
+    ));
+}

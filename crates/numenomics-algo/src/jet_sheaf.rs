@@ -688,6 +688,11 @@ where
     let desc = oracle.descriptor();
     let plan = run.method();
     let dim = desc.dim;
+    if dim == 0 {
+        return Err(OracleError::DomainError {
+            message: "Paper 01 Jet-Sheaf Atlas requires dim >= 1".to_owned(),
+        });
+    }
     let n_particles = plan.n_draws;
     let seed = plan.seed;
 
@@ -697,9 +702,13 @@ where
 
     #[cfg(feature = "parallel")]
     let (particles, log_weights) = {
-        let evaluated: Vec<(Vec<f64>, f64)> = (0..n_particles)
-            .into_par_iter()
-            .map_init(
+        let mut particles = vec![0.0; n_particles * dim];
+        let mut log_weights = vec![0.0; n_particles];
+        particles
+            .par_chunks_mut(dim)
+            .zip(log_weights.par_iter_mut())
+            .enumerate()
+            .try_for_each_init(
                 || {
                     (
                         oracle.spawn_worker_evaluator(),
@@ -707,13 +716,12 @@ where
                         vec![0.0; dim],
                     )
                 },
-                |(eval_res, scratch, fd_scratch), i| {
+                |(eval_res, scratch, fd_scratch), (i, (slot, lw_out))| -> Result<(), OracleError> {
                     let eval = eval_res.as_mut().map_err(|e| e.clone())?;
-                    let mut slot = vec![0.0; dim];
                     let mut jet_fn = |ev: &mut O::WorkerEvaluator, th: &[f64], dir: &[f64]| {
                         eval_jet(ev, th, dir, fd_scratch)
                     };
-                    let log_w = eval_jet_sheaf_particle(
+                    *lw_out = eval_jet_sheaf_particle(
                         eval,
                         dim,
                         seed,
@@ -723,18 +731,11 @@ where
                         config,
                         &mut jet_fn,
                         scratch,
-                        &mut slot,
+                        slot,
                     )?;
-                    Ok((slot, log_w))
+                    Ok(())
                 },
-            )
-            .collect::<Result<Vec<_>, OracleError>>()?;
-        let mut particles = Vec::with_capacity(n_particles * dim);
-        let mut log_weights = Vec::with_capacity(n_particles);
-        for (slot, lw) in evaluated {
-            particles.extend_from_slice(&slot);
-            log_weights.push(lw);
-        }
+            )?;
         (particles, log_weights)
     };
 

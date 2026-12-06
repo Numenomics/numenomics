@@ -1,6 +1,6 @@
 # numenomics
 
-`numenomics` is a native Rust Bayesian inference engine with multi-core CPU parallelism (Rayon + SIMD via `faer`), vendor-neutral Vulkan GPU compute (`wgpu`), and bindings for Stan, Python, R, Julia, C, and WebAssembly. Bring your own log-density or simulator oracle—in Rust, Stan (via BridgeStan), Python, R, or Julia—and run NUTS, importance sampling, adaptive local charts, Laplace/INLA polishing, unbiased coupled HMC, or certified bounds. Deterministic `Philox-4x32-10` substreams guarantee bit-identical results across single-threaded and multi-threaded runs.
+`numenomics` is a native Rust Bayesian inference engine with multi-core CPU parallelism (Rayon + SIMD via `faer`), vendor-neutral Vulkan GPU compute (`wgpu`), and bindings for Stan, Python, R, Julia, C, and WebAssembly. Bring your own custom Rust `DensityOracle`/`SyncOracle`/`SimulatorOracle`, any Julia `LogDensityProblems.jl` model, or any Stan model compiled with BridgeStan—and invoke the engine from Rust, Python, R (built-in golden targets and BridgeStan entry points), Julia, C, or WebAssembly to run NUTS, importance sampling, adaptive local charts, Laplace/INLA polishing, unbiased coupled HMC, or certified bounds. Deterministic `Philox-4x32-10` substreams guarantee bit-identical results across single-threaded and multi-threaded runs.
 
 ## Rust Quickstart
 
@@ -131,7 +131,12 @@ cargo run -p numenomics-engine --example algorithms_tour
 
 ## Stan (via BridgeStan)
 
-Load any BridgeStan 2.9+ compiled shared library (`.so` / `.dylib` / `.dll`). Non-`STAN_THREADS` libraries automatically isolate evaluations in a `numenomics-stan-worker` process pool.
+Load any BridgeStan 2.9+ compiled shared library (`.so` / `.dylib` / `.dll`). Non-`STAN_THREADS` libraries automatically isolate evaluations in a `numenomics-stan-worker` process pool. First build the worker helper binary and either place it on `PATH` or point `NUMENOMICS_STAN_WORKER` to it:
+
+```bash
+cargo build --release -p numenomics-stan --bin numenomics-stan-worker
+export NUMENOMICS_STAN_WORKER="$PWD/target/release/numenomics-stan-worker"
+```
 
 **Rust:**
 

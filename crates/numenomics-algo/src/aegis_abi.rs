@@ -1767,6 +1767,12 @@ pub fn summary_mmd_score(
             message: "summary_mmd_score requires at least 2 reference simulations".to_owned(),
         });
     }
+    if y_obs.iter().any(|x| !x.is_finite()) || y_ref.iter().any(|x| !x.is_finite()) {
+        return Err(OracleError::NonFiniteOutput {
+            detail: "summary_mmd_score received non-finite observation or reference summary"
+                .to_owned(),
+        });
+    }
     let n_f = n_ref as f64;
     let mut mean = vec![0.0; data_dim];
     for i in 0..n_ref {
@@ -1869,6 +1875,12 @@ pub fn summary_mahalanobis(
             message: "summary_mahalanobis requires at least 2 reference simulations".to_owned(),
         });
     }
+    if y_obs.iter().any(|x| !x.is_finite()) || y_ref.iter().any(|x| !x.is_finite()) {
+        return Err(OracleError::NonFiniteOutput {
+            detail: "summary_mahalanobis received non-finite observation or reference summary"
+                .to_owned(),
+        });
+    }
     let n_f = n_ref as f64;
     let mut mean = vec![0.0; data_dim];
     for i in 0..n_ref {
@@ -1935,6 +1947,12 @@ pub fn energy_distance_point(
             message: "energy_distance_point requires at least 2 reference simulations".to_owned(),
         });
     }
+    if y_obs.iter().any(|x| !x.is_finite()) || y_ref.iter().any(|x| !x.is_finite()) {
+        return Err(OracleError::NonFiniteOutput {
+            detail: "energy_distance_point received non-finite observation or reference summary"
+                .to_owned(),
+        });
+    }
     let n_f = n_ref as f64;
     let mut sum_qy = 0.0;
     for i in 0..n_ref {
@@ -1994,16 +2012,28 @@ pub fn compute_local_diagnostics(
     let hz = compute_hz_psis(log_weights, config.tied_weights_policy);
     let (_, raw_ess, max_raw_w, n_finite, has_invalid) = raw_weights_and_ess(log_weights);
 
+    let has_nonfinite_summary = y_obs.is_some_and(|obs| obs.iter().any(|x| !x.is_finite()))
+        || y_sim.is_some_and(|(sim_flat, _, _)| sim_flat.iter().any(|x| !x.is_finite()));
+
     // Optional OOD diagnostics when observed and simulated summaries are provided.
-    let (ood_mmd, ood_mahalanobis, ood_energy, ood_score) = match (y_obs, y_sim) {
-        (Some(obs), Some((sim_flat, n_sim, data_dim))) if n_sim >= 2 && data_dim > 0 => {
-            let mmd = summary_mmd_score(sim_flat, n_sim, data_dim, obs).ok();
-            let mahal = summary_mahalanobis(sim_flat, n_sim, data_dim, obs).ok();
-            let energy = energy_distance_point(sim_flat, n_sim, data_dim, obs).ok();
-            let score = mahal.or(energy).or(mmd).unwrap_or(0.0);
-            (mmd, mahal, energy, score)
+    let (ood_mmd, ood_mahalanobis, ood_energy, ood_score) = if has_nonfinite_summary {
+        (None, None, None, f64::INFINITY)
+    } else {
+        match (y_obs, y_sim) {
+            (Some(obs), Some((sim_flat, n_sim, data_dim))) if n_sim >= 2 && data_dim > 0 => {
+                let mmd = summary_mmd_score(sim_flat, n_sim, data_dim, obs).ok();
+                let mahal = summary_mahalanobis(sim_flat, n_sim, data_dim, obs).ok();
+                let energy = energy_distance_point(sim_flat, n_sim, data_dim, obs).ok();
+                let score = mahal
+                    .filter(|v| v.is_finite())
+                    .or_else(|| energy.filter(|v| v.is_finite()))
+                    .or_else(|| mmd.filter(|v| v.is_finite()))
+                    .unwrap_or(f64::INFINITY);
+                (mmd, mahal, energy, score)
+            }
+            (Some(_), Some(_)) => (None, None, None, f64::INFINITY),
+            _ => (None, None, None, 0.0),
         }
-        _ => (None, None, None, 0.0),
     };
 
     let make_fail = |status: &str, k_hat: f64| -> AegisDiagnostics {
@@ -2030,6 +2060,10 @@ pub fn compute_local_diagnostics(
             tier: 2,
         }
     };
+
+    if has_nonfinite_summary {
+        return (make_fail("nonfinite_summary", f64::INFINITY), hz);
+    }
 
     if m_total == 0 {
         return (make_fail("empty", f64::INFINITY), hz);
@@ -2759,23 +2793,44 @@ fn eval_tractable_log_weight<E: DensityEvaluator>(
     prior_shift: Option<(&PriorDensity, &PriorDensity)>,
     eta: f64,
 ) -> Result<f64, OracleError> {
+    if !eta.is_finite() || eta <= 0.0 || eta > 1.0 {
+        return Err(OracleError::DomainError {
+            message: format!("tempered_eta must lie in (0, 1], got {eta}"),
+        });
+    }
+    let is_tempered = (eta - 1.0).abs() > 1e-12;
+    if is_tempered && prior_shift.is_none() {
+        return Err(OracleError::DomainError {
+            message: format!(
+                "likelihood tempering (tempered_eta={eta} != 1.0) requires prior_shift (pi_ref, pi_new) so the prior is not tempered alongside the likelihood"
+            ),
+        });
+    }
     let log_p = match eval.log_density(theta) {
         Ok(EvalOutcome::Finite(lp)) if lp.is_finite() => lp,
         Ok(EvalOutcome::OutsideSupport | EvalOutcome::Finite(_))
         | Err(OracleError::DomainError { .. }) => return Ok(f64::NEG_INFINITY),
         Err(fatal) => return Err(fatal),
     };
-    let shift = if let Some((pi_ref, pi_new)) = prior_shift {
+    let log_target = if let Some((pi_ref, pi_new)) = prior_shift {
         let lp_new = pi_new.log_pdf(theta)?;
         if lp_new.is_infinite() && lp_new.is_sign_negative() {
             return Ok(f64::NEG_INFINITY);
         }
         let lp_ref = pi_ref.log_pdf(theta)?;
-        lp_new - lp_ref
+        if !lp_ref.is_finite() {
+            return Ok(f64::NEG_INFINITY);
+        }
+        if is_tempered {
+            let log_lik = log_p - lp_ref;
+            eta * log_lik + lp_new
+        } else {
+            log_p + (lp_new - lp_ref)
+        }
     } else {
-        0.0
+        log_p
     };
-    Ok(eta * log_p + shift - log_q)
+    Ok(log_target - log_q)
 }
 
 /// Build a defensive heavy-tailed Student-`t` component anchored at the robust center/spread
@@ -2829,10 +2884,87 @@ fn build_defensive_student_t(
     }
 }
 
-/// Evaluate one Tier-2 defensive mixture particle `i` (with optional independent MH polish steps).
-/// Returns `(log_weight, imh_accepts, imh_trials)`.
+/// Sample one draw from the Tier-2 defensive mixture `(1 - mix_w) * q_phi + mix_w * defensive_t`
+/// and return its exact mixture log-density `log q_mix(out)`.
+fn sample_defensive_mixture<P: AmortizedProposal>(
+    proposal: &P,
+    defensive_t: &StudentTProposal,
+    y_obs: &[f64],
+    mix_w: f64,
+    rng: &mut Substream,
+    out: &mut [f64],
+) -> Result<f64, OracleError> {
+    let log_w_def = mix_w.ln();
+    let log_w_q = (1.0 - mix_w).ln();
+    if rng.uniform_f64() < mix_w {
+        defensive_t.sample(y_obs, rng, out)?;
+    } else {
+        proposal.sample(y_obs, rng, out)?;
+    }
+    let lq_phi = proposal.log_density(out, y_obs)?;
+    let lq_t = defensive_t.log_density(out, y_obs)?;
+    Ok(log_add_exp(log_w_q + lq_phi, log_w_def + lq_t))
+}
+
+/// Evaluate one Tier-2 defensive mixture importance-sampling particle `i`.
+/// Returns its exact importance log-weight `log p_target(x_i) - log q_mix(x_i)`.
 #[allow(clippy::too_many_arguments)]
-fn eval_defensive_particle<E: DensityEvaluator, P: AmortizedProposal>(
+fn eval_defensive_is_particle<E: DensityEvaluator, P: AmortizedProposal>(
+    eval: &mut E,
+    proposal: &P,
+    defensive_t: &StudentTProposal,
+    y_obs: &[f64],
+    prior_shift: Option<(&PriorDensity, &PriorDensity)>,
+    eta: f64,
+    mix_w: f64,
+    seed: u64,
+    particle_idx: usize,
+    slot: &mut [f64],
+) -> Result<f64, OracleError> {
+    let mut rng = Substream::new(seed, PhaseDomain::Resampling, 1, particle_idx as u64);
+    let log_q0 = sample_defensive_mixture(proposal, defensive_t, y_obs, mix_w, &mut rng, slot)?;
+    eval_tractable_log_weight(eval, slot, log_q0, prior_shift, eta)
+}
+
+/// Deterministic systematic resampling from normalized importance weights `raw_w`.
+/// Returns ancestor indices of length `n_out` drawn using a single `Philox-4x32-10` substream.
+#[allow(clippy::cast_precision_loss)]
+fn systematic_resample_indices(raw_w: &[f64], n_out: usize, seed: u64) -> Vec<usize> {
+    let n = raw_w.len();
+    if n == 0 || n_out == 0 {
+        return Vec::new();
+    }
+    let last_pos = raw_w
+        .iter()
+        .rposition(|&w| w > 0.0 && w.is_finite())
+        .unwrap_or(0);
+    let mut rng = Substream::new(seed, PhaseDomain::Resampling, 3, 0);
+    let u0 = rng.uniform_f64_half_open();
+    let inv_n = 1.0 / (n_out as f64);
+    let mut indices = Vec::with_capacity(n_out);
+    let mut cdf = raw_w[0];
+    let mut idx = 0usize;
+    for i in 0..n_out {
+        let target = (u0 + (i as f64)) * inv_n;
+        while cdf < target && idx + 1 < n {
+            idx += 1;
+            cdf += raw_w[idx];
+        }
+        if raw_w[idx] > 0.0 && raw_w[idx].is_finite() {
+            indices.push(idx);
+        } else {
+            indices.push(last_pos);
+        }
+    }
+    indices
+}
+
+/// Run `imh_steps` independent MH rejuvenation transitions targeting the exact posterior
+/// starting from a systematically resampled particle `(slot, init_lw)`.
+/// Returns `(post_lw, imh_accepts, imh_trials)` where `post_lw` is `0.0` (unweighted)
+/// if the final state is within support, or `-inf` otherwise.
+#[allow(clippy::too_many_arguments)]
+fn rejuvenate_defensive_imh_particle<E: DensityEvaluator, P: AmortizedProposal>(
     eval: &mut E,
     proposal: &P,
     defensive_t: &StudentTProposal,
@@ -2844,40 +2976,23 @@ fn eval_defensive_particle<E: DensityEvaluator, P: AmortizedProposal>(
     seed: u64,
     particle_idx: usize,
     slot: &mut [f64],
+    init_lw: f64,
 ) -> Result<(f64, u64, u64), OracleError> {
     let dim = slot.len();
-    let log_w_def = mix_w.ln();
-    let log_w_q = (1.0 - mix_w).ln();
-
-    let eval_mix_log_q = |x: &[f64]| -> Result<f64, OracleError> {
-        let lq_phi = proposal.log_density(x, y_obs)?;
-        let lq_t = defensive_t.log_density(x, y_obs)?;
-        Ok(log_add_exp(log_w_q + lq_phi, log_w_def + lq_t))
-    };
-
-    let sample_mix = |rng: &mut Substream, out: &mut [f64]| -> Result<f64, OracleError> {
-        if rng.uniform_f64() < mix_w {
-            defensive_t.sample(y_obs, rng, out)?;
-        } else {
-            proposal.sample(y_obs, rng, out)?;
-        }
-        eval_mix_log_q(out)
-    };
-
-    let mut rng = Substream::new(seed, PhaseDomain::Resampling, 1, particle_idx as u64);
-    let log_q0 = sample_mix(&mut rng, slot)?;
-    let mut curr_lw = eval_tractable_log_weight(eval, slot, log_q0, prior_shift, eta)?;
-
-    if imh_steps == 0 {
-        return Ok((curr_lw, 0, 0));
-    }
-
+    let mut curr_lw = init_lw;
     let mut prop_buf = vec![0.0; dim];
     let mut accepts = 0u64;
     let mut trials = 0u64;
     let mut imh_rng = Substream::new(seed, PhaseDomain::Resampling, 2, particle_idx as u64);
     for _ in 0..imh_steps {
-        let log_q_prop = sample_mix(&mut imh_rng, &mut prop_buf)?;
+        let log_q_prop = sample_defensive_mixture(
+            proposal,
+            defensive_t,
+            y_obs,
+            mix_w,
+            &mut imh_rng,
+            &mut prop_buf,
+        )?;
         let prop_lw = eval_tractable_log_weight(eval, &prop_buf, log_q_prop, prior_shift, eta)?;
         trials += 1;
         let accept = if !curr_lw.is_finite() && prop_lw.is_finite() {
@@ -2894,14 +3009,29 @@ fn eval_defensive_particle<E: DensityEvaluator, P: AmortizedProposal>(
             accepts += 1;
         }
     }
-    // After IMH transitions targeting the posterior, particles carry uniform weight 0.0
-    // (or -inf if still outside support).
     let post_lw = if curr_lw.is_finite() {
         0.0
     } else {
         f64::NEG_INFINITY
     };
     Ok((post_lw, accepts, trials))
+}
+
+/// Compute importance-sampling log-evidence estimate when permitted.
+#[allow(clippy::cast_precision_loss)]
+fn estimate_is_log_evidence(
+    desc: &OracleDescriptor,
+    log_weights: &[f64],
+    can_est_evidence: bool,
+) -> Option<f64> {
+    let n_particles = log_weights.len();
+    if can_est_evidence && can_report_evidence(desc) && n_particles > 0 {
+        let lse = log_sum_exp(log_weights);
+        if lse.is_finite() {
+            return Some(lse - (n_particles as f64).ln());
+        }
+    }
+    None
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
@@ -2915,19 +3045,9 @@ fn assemble_tractable_output(
     final_diagnostics: AegisDiagnostics,
     hz: &HzPsisResult,
     action: SelfHealingAction,
-    can_est_evidence: bool,
+    log_evidence_est: Option<f64>,
 ) -> Result<AegisRunOutput, OracleError> {
     let n_particles = log_weights.len();
-    let log_evidence_est = if can_est_evidence && can_report_evidence(desc) {
-        let lse = log_sum_exp(&log_weights);
-        if lse.is_finite() && n_particles > 0 {
-            Some(lse - (n_particles as f64).ln())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     let archive = WeightedParticlesArchive {
         n_particles,
@@ -3008,6 +3128,13 @@ where
             message: format!("tempered_eta must lie in (0, 1], got {eta}"),
         });
     }
+    if (eta - 1.0).abs() > 1e-12 && prior_shift.is_none() {
+        return Err(OracleError::DomainError {
+            message: format!(
+                "likelihood tempering (tempered_eta={eta} != 1.0) requires prior_shift (pi_ref, pi_new) so the prior is not tempered alongside the likelihood"
+            ),
+        });
+    }
 
     let mut eval = oracle.acquire_evaluator()?;
     let n_particles = plan.n_draws;
@@ -3034,6 +3161,7 @@ where
 
     if init_diag.certified_local {
         let final_diag = init_diag.clone();
+        let log_evidence_est = estimate_is_log_evidence(&desc, &log_weights, can_est_ev);
         return assemble_tractable_output(
             &desc,
             *run.device(),
@@ -3044,11 +3172,11 @@ where
             final_diag,
             &init_hz,
             SelfHealingAction::CertifiedFastPath,
-            can_est_ev,
+            log_evidence_est,
         );
     }
 
-    // Tier 2 self-healing: defensive heavy-tailed Student-t mixture augmentation + optional IMH.
+    // Tier 2 self-healing: defensive heavy-tailed Student-t mixture IS cloud first.
     let defensive_t = build_defensive_student_t(&particles, n_particles, dim, &log_weights, config);
     let mix_w = config.defensive_mix_weight.clamp(0.05, 0.95);
     let n_heal = if config.n_heal_particles > 0 {
@@ -3058,12 +3186,70 @@ where
     };
     let mut heal_particles = vec![0.0; n_heal * dim];
     let mut heal_lw = Vec::with_capacity(n_heal);
-    let mut total_accepts = 0u64;
-    let mut total_trials = 0u64;
 
     for i in 0..n_heal {
         let slot = &mut heal_particles[i * dim..(i + 1) * dim];
-        let (lw, acc, tr) = eval_defensive_particle(
+        let lw = eval_defensive_is_particle(
+            &mut eval,
+            proposal,
+            &defensive_t,
+            y_obs,
+            prior_shift,
+            eta,
+            mix_w,
+            plan.seed,
+            i,
+            slot,
+        )?;
+        heal_lw.push(lw);
+    }
+
+    // Diagnostics and log-evidence reflect the exact pre-resampling defensive IS repair.
+    let (defensive_diag, defensive_hz) = compute_local_diagnostics(&heal_lw, None, None, config);
+    let defensive_log_evidence_est = estimate_is_log_evidence(&desc, &heal_lw, can_est_ev);
+
+    if config.imh_polish_steps == 0 {
+        let action = SelfHealingAction::DefensiveMixtureAugmented {
+            initial_k_hat: init_diag.k_hat,
+            healed_k_hat: defensive_diag.k_hat,
+            initial_ess_ratio: init_diag.ess_ratio,
+            healed_ess_ratio: defensive_diag.ess_ratio,
+        };
+        return assemble_tractable_output(
+            &desc,
+            *run.device(),
+            plan,
+            heal_particles,
+            heal_lw,
+            init_diag,
+            defensive_diag,
+            &defensive_hz,
+            action,
+            defensive_log_evidence_est,
+        );
+    }
+
+    // Systematic resampling from the weighted defensive cloud before IMH rejuvenation.
+    let (raw_w, _, _, n_finite, has_invalid) = raw_weights_and_ess(&heal_lw);
+    let (mut imh_particles, resampled_lw) = if n_finite > 0 && !has_invalid && n_heal > 0 {
+        let anc = systematic_resample_indices(&raw_w, n_heal, plan.seed);
+        let mut rp = Vec::with_capacity(n_heal * dim);
+        let mut rlw = Vec::with_capacity(n_heal);
+        for &idx in &anc {
+            rp.extend_from_slice(&heal_particles[idx * dim..(idx + 1) * dim]);
+            rlw.push(heal_lw[idx]);
+        }
+        (rp, rlw)
+    } else {
+        (heal_particles, heal_lw)
+    };
+
+    let mut imh_lw = Vec::with_capacity(n_heal);
+    let mut total_accepts = 0u64;
+    let mut total_trials = 0u64;
+    for (i, &init_lw) in resampled_lw.iter().enumerate() {
+        let slot = &mut imh_particles[i * dim..(i + 1) * dim];
+        let (post_lw, acc, tr) = rejuvenate_defensive_imh_particle(
             &mut eval,
             proposal,
             &defensive_t,
@@ -3075,44 +3261,35 @@ where
             plan.seed,
             i,
             slot,
+            init_lw,
         )?;
-        heal_lw.push(lw);
+        imh_lw.push(post_lw);
         total_accepts += acc;
         total_trials += tr;
     }
 
-    let (final_diag, final_hz) = compute_local_diagnostics(&heal_lw, None, None, config);
-    let action = if config.imh_polish_steps > 0 {
-        let rate = if total_trials > 0 {
-            (total_accepts as f64) / (total_trials as f64)
-        } else {
-            0.0
-        };
-        SelfHealingAction::DefensiveImhPolished {
-            initial_k_hat: init_diag.k_hat,
-            healed_k_hat: final_diag.k_hat,
-            imh_accept_rate: rate,
-        }
+    let rate = if total_trials > 0 {
+        (total_accepts as f64) / (total_trials as f64)
     } else {
-        SelfHealingAction::DefensiveMixtureAugmented {
-            initial_k_hat: init_diag.k_hat,
-            healed_k_hat: final_diag.k_hat,
-            initial_ess_ratio: init_diag.ess_ratio,
-            healed_ess_ratio: final_diag.ess_ratio,
-        }
+        0.0
+    };
+    let action = SelfHealingAction::DefensiveImhPolished {
+        initial_k_hat: init_diag.k_hat,
+        healed_k_hat: defensive_diag.k_hat,
+        imh_accept_rate: rate,
     };
 
     assemble_tractable_output(
         &desc,
         *run.device(),
         plan,
-        heal_particles,
-        heal_lw,
+        imh_particles,
+        imh_lw,
         init_diag,
-        final_diag,
-        &final_hz,
+        defensive_diag,
+        &defensive_hz,
         action,
-        can_est_ev && config.imh_polish_steps == 0,
+        defensive_log_evidence_est,
     )
 }
 
@@ -3155,6 +3332,13 @@ where
     if !eta.is_finite() || eta <= 0.0 || eta > 1.0 {
         return Err(OracleError::DomainError {
             message: format!("tempered_eta must lie in (0, 1], got {eta}"),
+        });
+    }
+    if (eta - 1.0).abs() > 1e-12 && prior_shift.is_none() {
+        return Err(OracleError::DomainError {
+            message: format!(
+                "likelihood tempering (tempered_eta={eta} != 1.0) requires prior_shift (pi_ref, pi_new) so the prior is not tempered alongside the likelihood"
+            ),
         });
     }
 
@@ -3220,6 +3404,7 @@ where
 
     if init_diag.certified_local {
         let final_diag = init_diag.clone();
+        let log_evidence_est = estimate_is_log_evidence(&desc, &log_weights, can_est_ev);
         return assemble_tractable_output(
             &desc,
             *run.device(),
@@ -3230,7 +3415,7 @@ where
             final_diag,
             &init_hz,
             SelfHealingAction::CertifiedFastPath,
-            can_est_ev,
+            log_evidence_est,
         );
     }
 
@@ -3243,15 +3428,113 @@ where
     };
 
     #[cfg(feature = "parallel")]
-    let (heal_particles, heal_lw, total_accepts, total_trials) = {
-        let evaluated: Vec<(Vec<f64>, f64, u64, u64)> = (0..n_heal)
+    let (heal_particles, heal_lw) = {
+        let evaluated: Vec<(Vec<f64>, f64)> = (0..n_heal)
             .into_par_iter()
             .map_init(
                 || oracle.spawn_worker_evaluator(),
                 |eval_res, i| {
                     let eval = eval_res.as_mut().map_err(|e| e.clone())?;
                     let mut slot = vec![0.0; dim];
-                    let (lw, acc, tr) = eval_defensive_particle(
+                    let lw = eval_defensive_is_particle(
+                        eval,
+                        proposal,
+                        &defensive_t,
+                        y_obs,
+                        prior_shift,
+                        eta,
+                        mix_w,
+                        seed,
+                        i,
+                        &mut slot,
+                    )?;
+                    Ok((slot, lw))
+                },
+            )
+            .collect::<Result<Vec<_>, OracleError>>()?;
+        let mut heal_particles = Vec::with_capacity(n_heal * dim);
+        let mut heal_lw = Vec::with_capacity(n_heal);
+        for (slot, lw) in evaluated {
+            heal_particles.extend_from_slice(&slot);
+            heal_lw.push(lw);
+        }
+        (heal_particles, heal_lw)
+    };
+
+    #[cfg(not(feature = "parallel"))]
+    let (heal_particles, heal_lw) = {
+        let mut eval = oracle.spawn_worker_evaluator()?;
+        let mut heal_particles = vec![0.0; n_heal * dim];
+        let mut heal_lw = Vec::with_capacity(n_heal);
+        for i in 0..n_heal {
+            let slot = &mut heal_particles[i * dim..(i + 1) * dim];
+            let lw = eval_defensive_is_particle(
+                &mut eval,
+                proposal,
+                &defensive_t,
+                y_obs,
+                prior_shift,
+                eta,
+                mix_w,
+                seed,
+                i,
+                slot,
+            )?;
+            heal_lw.push(lw);
+        }
+        (heal_particles, heal_lw)
+    };
+
+    // Diagnostics and log-evidence reflect the exact pre-resampling defensive IS repair.
+    let (defensive_diag, defensive_hz) = compute_local_diagnostics(&heal_lw, None, None, config);
+    let defensive_log_evidence_est = estimate_is_log_evidence(&desc, &heal_lw, can_est_ev);
+
+    if config.imh_polish_steps == 0 {
+        let action = SelfHealingAction::DefensiveMixtureAugmented {
+            initial_k_hat: init_diag.k_hat,
+            healed_k_hat: defensive_diag.k_hat,
+            initial_ess_ratio: init_diag.ess_ratio,
+            healed_ess_ratio: defensive_diag.ess_ratio,
+        };
+        return assemble_tractable_output(
+            &desc,
+            *run.device(),
+            plan,
+            heal_particles,
+            heal_lw,
+            init_diag,
+            defensive_diag,
+            &defensive_hz,
+            action,
+            defensive_log_evidence_est,
+        );
+    }
+
+    // Systematic resampling from the weighted defensive cloud before IMH rejuvenation.
+    let (raw_w, _, _, n_finite, has_invalid) = raw_weights_and_ess(&heal_lw);
+    let (resampled_particles, resampled_lw) = if n_finite > 0 && !has_invalid && n_heal > 0 {
+        let anc = systematic_resample_indices(&raw_w, n_heal, seed);
+        let mut rp = Vec::with_capacity(n_heal * dim);
+        let mut rlw = Vec::with_capacity(n_heal);
+        for &idx in &anc {
+            rp.extend_from_slice(&heal_particles[idx * dim..(idx + 1) * dim]);
+            rlw.push(heal_lw[idx]);
+        }
+        (rp, rlw)
+    } else {
+        (heal_particles, heal_lw)
+    };
+
+    #[cfg(feature = "parallel")]
+    let (imh_particles, imh_lw, total_accepts, total_trials) = {
+        let evaluated: Vec<(Vec<f64>, f64, u64, u64)> = (0..n_heal)
+            .into_par_iter()
+            .map_init(
+                || oracle.spawn_worker_evaluator(),
+                |eval_res, i| {
+                    let eval = eval_res.as_mut().map_err(|e| e.clone())?;
+                    let mut slot = resampled_particles[i * dim..(i + 1) * dim].to_vec();
+                    let (post_lw, acc, tr) = rejuvenate_defensive_imh_particle(
                         eval,
                         proposal,
                         &defensive_t,
@@ -3263,34 +3546,35 @@ where
                         seed,
                         i,
                         &mut slot,
+                        resampled_lw[i],
                     )?;
-                    Ok((slot, lw, acc, tr))
+                    Ok((slot, post_lw, acc, tr))
                 },
             )
             .collect::<Result<Vec<_>, OracleError>>()?;
-        let mut heal_particles = Vec::with_capacity(n_heal * dim);
-        let mut heal_lw = Vec::with_capacity(n_heal);
+        let mut imh_particles = Vec::with_capacity(n_heal * dim);
+        let mut imh_lw = Vec::with_capacity(n_heal);
         let mut total_accepts = 0u64;
         let mut total_trials = 0u64;
-        for (slot, lw, acc, tr) in evaluated {
-            heal_particles.extend_from_slice(&slot);
-            heal_lw.push(lw);
+        for (slot, post_lw, acc, tr) in evaluated {
+            imh_particles.extend_from_slice(&slot);
+            imh_lw.push(post_lw);
             total_accepts += acc;
             total_trials += tr;
         }
-        (heal_particles, heal_lw, total_accepts, total_trials)
+        (imh_particles, imh_lw, total_accepts, total_trials)
     };
 
     #[cfg(not(feature = "parallel"))]
-    let (heal_particles, heal_lw, total_accepts, total_trials) = {
+    let (imh_particles, imh_lw, total_accepts, total_trials) = {
         let mut eval = oracle.spawn_worker_evaluator()?;
-        let mut heal_particles = vec![0.0; n_heal * dim];
-        let mut heal_lw = Vec::with_capacity(n_heal);
+        let mut imh_particles = resampled_particles;
+        let mut imh_lw = Vec::with_capacity(n_heal);
         let mut total_accepts = 0u64;
         let mut total_trials = 0u64;
-        for i in 0..n_heal {
-            let slot = &mut heal_particles[i * dim..(i + 1) * dim];
-            let (lw, acc, tr) = eval_defensive_particle(
+        for (i, &init_lw) in resampled_lw.iter().enumerate() {
+            let slot = &mut imh_particles[i * dim..(i + 1) * dim];
+            let (post_lw, acc, tr) = rejuvenate_defensive_imh_particle(
                 &mut eval,
                 proposal,
                 &defensive_t,
@@ -3302,46 +3586,37 @@ where
                 seed,
                 i,
                 slot,
+                init_lw,
             )?;
-            heal_lw.push(lw);
+            imh_lw.push(post_lw);
             total_accepts += acc;
             total_trials += tr;
         }
-        (heal_particles, heal_lw, total_accepts, total_trials)
+        (imh_particles, imh_lw, total_accepts, total_trials)
     };
 
-    let (final_diag, final_hz) = compute_local_diagnostics(&heal_lw, None, None, config);
-    let action = if config.imh_polish_steps > 0 {
-        let rate = if total_trials > 0 {
-            (total_accepts as f64) / (total_trials as f64)
-        } else {
-            0.0
-        };
-        SelfHealingAction::DefensiveImhPolished {
-            initial_k_hat: init_diag.k_hat,
-            healed_k_hat: final_diag.k_hat,
-            imh_accept_rate: rate,
-        }
+    let rate = if total_trials > 0 {
+        (total_accepts as f64) / (total_trials as f64)
     } else {
-        SelfHealingAction::DefensiveMixtureAugmented {
-            initial_k_hat: init_diag.k_hat,
-            healed_k_hat: final_diag.k_hat,
-            initial_ess_ratio: init_diag.ess_ratio,
-            healed_ess_ratio: final_diag.ess_ratio,
-        }
+        0.0
+    };
+    let action = SelfHealingAction::DefensiveImhPolished {
+        initial_k_hat: init_diag.k_hat,
+        healed_k_hat: defensive_diag.k_hat,
+        imh_accept_rate: rate,
     };
 
     assemble_tractable_output(
         &desc,
         *run.device(),
         plan,
-        heal_particles,
-        heal_lw,
+        imh_particles,
+        imh_lw,
         init_diag,
-        final_diag,
-        &final_hz,
+        defensive_diag,
+        &defensive_hz,
         action,
-        can_est_ev && config.imh_polish_steps == 0,
+        defensive_log_evidence_est,
     )
 }
 

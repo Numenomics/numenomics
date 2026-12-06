@@ -16,7 +16,8 @@
 //! 2. **Pass 2a (`T_flat`)**: Unit-Jacobian (`log |det J| = 0`) triangular quadratic ridge
 //!    straightening `u_child = w_child + q * u_parent^2 + offset`.
 //! 3. **Pass 2b (`T_aff`)**: Geometry-assisted local mode + central finite-difference Hessian
-//!    affine whitening `w = loc + L * z` via `faer` stabilized Cholesky.
+//!    permutation-equivariant symmetric affine whitening `w = loc + P^{-1/2} * z` via `faer`
+//!    self-adjoint eigendecomposition.
 //! 4. **Pass 3 (Do-No-Harm Gate)**: 3-gradient score-discrepancy probe `rho_aff` at
 //!    `z in {0, +1/sqrt(d), -1/sqrt(d)}` disables `T_aff` whenever `rho_aff > rho_aff_max`,
 //!    preventing MAP-inflation regressions.
@@ -29,7 +30,7 @@
 
 use std::sync::Arc;
 
-use faer::Mat;
+use faer::{Mat, Side};
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
@@ -47,14 +48,8 @@ use numenomics_diag::rhat::rank_split_rhat;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{
-    HALF_LN_2PI, dot, invert_precision_chol, make_provenance, solve_lower_in_place,
-    stabilized_cholesky,
-};
+use crate::math::{HALF_LN_2PI, dot, make_provenance, solve_lower_in_place};
 use crate::nuts::{NutsChainOutput, NutsConfig, run_nuts_chain};
-
-/// Maximum magnitude of `log_scale` before returning `EvalOutcome::OutsideSupport` to avoid overflow.
-const MAX_ABS_LOG_SCALE: f64 = 300.0;
 
 // ---------------------------------------------------------------------------
 // 1. White-Box Hierarchical DAG IR (`ModelDag`, `DagNode`, `DistNode`)
@@ -563,22 +558,29 @@ impl ModelDag {
                     let i = node.param_index.unwrap_or(0);
                     let mu = *loc_offset + loc_parent.map_or(0.0, |(m, w)| w * theta[m]);
                     let log_s = *alpha * theta[*scale_parent] + *beta;
-                    if !log_s.is_finite() || log_s.abs() > MAX_ABS_LOG_SCALE {
+                    if !log_s.is_finite() {
                         return Ok(EvalOutcome::OutsideSupport);
                     }
                     let inv_s = (-log_s).exp();
-                    let r = (theta[i] - mu) * inv_s;
-                    if !r.is_finite() {
+                    if !inv_s.is_finite() || inv_s <= 0.0 {
                         return Ok(EvalOutcome::OutsideSupport);
                     }
-                    lp += -HALF_LN_2PI - log_s - 0.5 * r * r;
+                    let r = (theta[i] - mu) * inv_s;
+                    let r2 = r * r;
+                    if !r.is_finite() || !r2.is_finite() {
+                        return Ok(EvalOutcome::OutsideSupport);
+                    }
+                    lp += -HALF_LN_2PI - log_s - 0.5 * r2;
                     if let Some(g) = grad_out.as_deref_mut() {
                         let d_lp_dx = -r * inv_s;
+                        if !d_lp_dx.is_finite() {
+                            return Ok(EvalOutcome::OutsideSupport);
+                        }
                         g[i] += d_lp_dx;
                         if let Some((m, w)) = *loc_parent {
                             g[m] += -d_lp_dx * w;
                         }
-                        g[*scale_parent] += *alpha * (r * r - 1.0);
+                        g[*scale_parent] += *alpha * (r2 - 1.0);
                     }
                 }
                 DistNode::NormalQuadraticRidge {
@@ -782,22 +784,23 @@ impl ReparamPlan {
         }
     }
 
-    /// Construct the pure analytical [`FlatteningBijection`] (`T_nc o T_flat` with identity affine layer).
-    #[must_use]
-    pub fn to_analytical_bijection(&self) -> FlatteningBijection {
+    /// Construct and validate the pure analytical [`FlatteningBijection`] (`T_nc o T_flat` with identity affine layer).
+    ///
+    /// # Errors
+    /// Returns [`OracleError`] if the plan contains invalid, duplicate, cyclic, or non-finite rules.
+    pub fn to_analytical_bijection(&self) -> Result<FlatteningBijection, OracleError> {
         let mut eye = Mat::zeros(self.dim, self.dim);
         for i in 0..self.dim {
             eye[(i, i)] = 1.0;
         }
-        FlatteningBijection {
-            dim: self.dim,
-            non_center_rules: self.non_center_rules.clone(),
-            ridge_edges: self.ridge_edges.clone(),
-            loc: vec![0.0; self.dim],
-            chol_l: eye,
-            aff_active: false,
-            aff_log_abs_det: 0.0,
-        }
+        FlatteningBijection::new(
+            self.dim,
+            self.non_center_rules.clone(),
+            self.ridge_edges.clone(),
+            vec![0.0; self.dim],
+            eye,
+            false,
+        )
     }
 }
 
@@ -986,7 +989,97 @@ pub fn analyze_dag(dag: &ModelDag) -> ReparamPlan {
 // 3. Explicit Invertible Triangular Flattening Bijection (`FlatteningBijection`)
 // ---------------------------------------------------------------------------
 
-/// Frozen, smooth, invertible triangular diffeomorphism `theta = (T_nc o T_flat o T_aff)(z)`.
+/// Validate the analytical reparameterization rule graph (`non_center_rules` and `ridge_edges`).
+///
+/// Enforces:
+/// - In-bounds indices and no self-loops.
+/// - Finite rule parameters (`lambda`, `beta_shift`, `loc_offset`, `loc_weight`, `quad_coeff`, `offset`).
+/// - Unique `child` indices within `non_center_rules` and within `ridge_edges`.
+/// - Depth-1 acyclicity: no `non_center_rules` child may be used as a `scale_parent` or `loc_parent`,
+///   and no `ridge_edges` child may be used as a `parent`.
+fn validate_reparam_rules(
+    dim: usize,
+    non_center_rules: &[NonCenterRule],
+    ridge_edges: &[RidgeEdge],
+) -> Result<(), OracleError> {
+    let mut nc_is_child = vec![false; dim];
+    for rule in non_center_rules {
+        if rule.child >= dim || rule.scale_parent >= dim || rule.child == rule.scale_parent {
+            return Err(OracleError::DomainError {
+                message: "invalid NonCenterRule indices".to_owned(),
+            });
+        }
+        if let Some(lp) = rule.loc_parent
+            && (lp >= dim || lp == rule.child)
+        {
+            return Err(OracleError::DomainError {
+                message: "invalid NonCenterRule loc_parent index".to_owned(),
+            });
+        }
+        if !rule.lambda.is_finite()
+            || !rule.beta_shift.is_finite()
+            || !rule.loc_offset.is_finite()
+            || !rule.loc_weight.is_finite()
+        {
+            return Err(OracleError::DomainError {
+                message: "NonCenterRule parameters must be finite".to_owned(),
+            });
+        }
+        if nc_is_child[rule.child] {
+            return Err(OracleError::DomainError {
+                message: format!("duplicate NonCenterRule child index {}", rule.child),
+            });
+        }
+        nc_is_child[rule.child] = true;
+    }
+    for rule in non_center_rules {
+        if nc_is_child[rule.scale_parent] {
+            return Err(OracleError::DomainError {
+                message: format!(
+                    "NonCenterRule scale_parent {} is also a non-centering child",
+                    rule.scale_parent
+                ),
+            });
+        }
+        if let Some(lp) = rule.loc_parent
+            && nc_is_child[lp]
+        {
+            return Err(OracleError::DomainError {
+                message: format!("NonCenterRule loc_parent {lp} is also a non-centering child"),
+            });
+        }
+    }
+
+    let mut ridge_is_child = vec![false; dim];
+    for edge in ridge_edges {
+        if edge.parent >= dim || edge.child >= dim || edge.parent == edge.child {
+            return Err(OracleError::DomainError {
+                message: "invalid RidgeEdge indices".to_owned(),
+            });
+        }
+        if !edge.quad_coeff.is_finite() || !edge.offset.is_finite() {
+            return Err(OracleError::DomainError {
+                message: "RidgeEdge parameters must be finite".to_owned(),
+            });
+        }
+        if ridge_is_child[edge.child] {
+            return Err(OracleError::DomainError {
+                message: format!("duplicate RidgeEdge child index {}", edge.child),
+            });
+        }
+        ridge_is_child[edge.child] = true;
+    }
+    for edge in ridge_edges {
+        if ridge_is_child[edge.parent] {
+            return Err(OracleError::DomainError {
+                message: format!("RidgeEdge parent {} is also a ridge child", edge.parent),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Frozen, smooth, invertible diffeomorphism `theta = (T_nc o T_flat o T_aff)(z)`.
 ///
 /// Supports exact `O(d)` / `O(d^2)` `forward`, `inverse`, `log_abs_det_jacobian`, and
 /// reverse-mode gradient pullback `grad_z log p_z(z) = J_T(z)^T grad_theta log p(T(z)) + grad_z log |det J_T(z)|`.
@@ -996,7 +1089,8 @@ pub struct FlatteningBijection {
     non_center_rules: Vec<NonCenterRule>,
     ridge_edges: Vec<RidgeEdge>,
     loc: Vec<f64>,
-    chol_l: Mat<f64>,
+    aff_mat: Mat<f64>,
+    aff_inv: Mat<f64>,
     aff_active: bool,
     aff_log_abs_det: f64,
 }
@@ -1014,17 +1108,19 @@ impl FlatteningBijection {
             non_center_rules: Vec::new(),
             ridge_edges: Vec::new(),
             loc: vec![0.0; dim],
-            chol_l: eye,
+            aff_mat: eye.clone(),
+            aff_inv: eye,
             aff_active: false,
             aff_log_abs_det: 0.0,
         }
     }
 
-    /// Construct and validate a [`FlatteningBijection`] from its three composed layers.
+    /// Construct and validate a [`FlatteningBijection`] from its three composed layers,
+    /// using a lower-triangular affine factor `chol_l` when `aff_active` is `true`.
     ///
     /// # Errors
     /// Returns [`OracleError`] if dimensions mismatch, `chol_l` has non-positive or non-finite
-    /// diagonal entries, or rule indices are out of bounds.
+    /// entries, `loc` is non-finite, or the reparameterization rule graph is invalid.
     #[allow(clippy::too_many_lines)]
     pub fn new(
         dim: usize,
@@ -1040,6 +1136,11 @@ impl FlatteningBijection {
                 actual: loc.len(),
             });
         }
+        if loc.iter().any(|x| !x.is_finite()) {
+            return Err(OracleError::DomainError {
+                message: "loc entries must be finite".to_owned(),
+            });
+        }
         if chol_l.nrows() != dim || chol_l.ncols() != dim {
             return Err(OracleError::DomainError {
                 message: format!(
@@ -1049,47 +1150,139 @@ impl FlatteningBijection {
                 ),
             });
         }
+        let mut aff_mat = chol_l;
+        let mut aff_inv = Mat::zeros(dim, dim);
         let mut aff_log_abs_det = 0.0_f64;
         if aff_active {
             for i in 0..dim {
-                let d = chol_l[(i, i)];
+                let d = aff_mat[(i, i)];
                 if !d.is_finite() || d <= 0.0 {
                     return Err(OracleError::DomainError {
                         message: format!("chol_l diagonal ({i},{i}) must be finite > 0, got {d}"),
                     });
                 }
                 aff_log_abs_det += d.ln();
+                for j in 0..=i {
+                    let v = aff_mat[(i, j)];
+                    if !v.is_finite() {
+                        return Err(OracleError::DomainError {
+                            message: format!("chol_l entry ({i},{j}) must be finite, got {v}"),
+                        });
+                    }
+                }
+                for j in (i + 1)..dim {
+                    aff_mat[(i, j)] = 0.0;
+                }
+            }
+            let mut col = vec![0.0_f64; dim];
+            for j in 0..dim {
+                col.fill(0.0);
+                col[j] = 1.0;
+                solve_lower_in_place(&aff_mat, &mut col);
+                for (i, &val) in col.iter().enumerate() {
+                    if !val.is_finite() {
+                        return Err(OracleError::DomainError {
+                            message: format!("chol_l inverse entry ({i},{j}) is not finite"),
+                        });
+                    }
+                    aff_inv[(i, j)] = val;
+                }
+            }
+        } else {
+            for i in 0..dim {
+                for j in 0..dim {
+                    aff_mat[(i, j)] = if i == j { 1.0 } else { 0.0 };
+                }
+                aff_inv[(i, i)] = 1.0;
             }
         }
-        for rule in &non_center_rules {
-            if rule.child >= dim || rule.scale_parent >= dim || rule.child == rule.scale_parent {
-                return Err(OracleError::DomainError {
-                    message: "invalid NonCenterRule indices".to_owned(),
-                });
-            }
-            if let Some(lp) = rule.loc_parent
-                && (lp >= dim || lp == rule.child)
-            {
-                return Err(OracleError::DomainError {
-                    message: "invalid NonCenterRule loc_parent index".to_owned(),
-                });
-            }
-        }
-        for edge in &ridge_edges {
-            if edge.parent >= dim || edge.child >= dim || edge.parent == edge.child {
-                return Err(OracleError::DomainError {
-                    message: "invalid RidgeEdge indices".to_owned(),
-                });
-            }
-        }
+        validate_reparam_rules(dim, &non_center_rules, &ridge_edges)?;
         Ok(Self {
             dim,
             non_center_rules,
             ridge_edges,
             loc,
-            chol_l,
+            aff_mat,
+            aff_inv,
             aff_active,
             aff_log_abs_det,
+        })
+    }
+
+    /// Construct and validate a [`FlatteningBijection`] using a symmetric affine whitening matrix
+    /// `aff_mat` (e.g. `P^{-1/2}`), its inverse `aff_inv` (`P^{1/2}`), and `aff_log_abs_det = log |det aff_mat|`.
+    ///
+    /// # Errors
+    /// Returns [`OracleError`] if dimensions mismatch, matrices or parameters are non-finite,
+    /// or the reparameterization rule graph is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_symmetric_whitening(
+        dim: usize,
+        non_center_rules: Vec<NonCenterRule>,
+        ridge_edges: Vec<RidgeEdge>,
+        loc: Vec<f64>,
+        aff_mat: Mat<f64>,
+        aff_inv: Mat<f64>,
+        aff_log_abs_det: f64,
+        aff_active: bool,
+    ) -> Result<Self, OracleError> {
+        if loc.len() != dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: dim,
+                actual: loc.len(),
+            });
+        }
+        if loc.iter().any(|x| !x.is_finite()) {
+            return Err(OracleError::DomainError {
+                message: "loc entries must be finite".to_owned(),
+            });
+        }
+        if aff_mat.nrows() != dim || aff_mat.ncols() != dim {
+            return Err(OracleError::DomainError {
+                message: format!(
+                    "aff_mat must be {dim}x{dim}, got {}x{}",
+                    aff_mat.nrows(),
+                    aff_mat.ncols()
+                ),
+            });
+        }
+        if aff_inv.nrows() != dim || aff_inv.ncols() != dim {
+            return Err(OracleError::DomainError {
+                message: format!(
+                    "aff_inv must be {dim}x{dim}, got {}x{}",
+                    aff_inv.nrows(),
+                    aff_inv.ncols()
+                ),
+            });
+        }
+        if !aff_log_abs_det.is_finite() {
+            return Err(OracleError::DomainError {
+                message: format!("aff_log_abs_det must be finite, got {aff_log_abs_det}"),
+            });
+        }
+        if aff_active {
+            for i in 0..dim {
+                for j in 0..dim {
+                    if !aff_mat[(i, j)].is_finite() || !aff_inv[(i, j)].is_finite() {
+                        return Err(OracleError::DomainError {
+                            message: format!(
+                                "affine whitening matrices must be finite at ({i},{j})"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        validate_reparam_rules(dim, &non_center_rules, &ridge_edges)?;
+        Ok(Self {
+            dim,
+            non_center_rules,
+            ridge_edges,
+            loc,
+            aff_mat,
+            aff_inv,
+            aff_active,
+            aff_log_abs_det: if aff_active { aff_log_abs_det } else { 0.0 },
         })
     }
 
@@ -1117,10 +1310,25 @@ impl FlatteningBijection {
         &self.loc
     }
 
-    /// Pass-2b lower-triangular Cholesky whitening factor `L`.
+    /// Pass-2b affine forward whitening matrix `A` (`w = loc + A * z`).
+    ///
+    /// When fitted via [`fit_flattening_bijection`], `A = P^{-1/2}` is the permutation-equivariant
+    /// symmetric inverse square root of the local precision matrix.
+    #[must_use]
+    pub const fn aff_mat(&self) -> &Mat<f64> {
+        &self.aff_mat
+    }
+
+    /// Pass-2b affine inverse whitening matrix `A^{-1}` (`z = A^{-1} * (w - loc)`).
+    #[must_use]
+    pub const fn aff_inv(&self) -> &Mat<f64> {
+        &self.aff_inv
+    }
+
+    /// Alias for [`Self::aff_mat`] returning the Pass-2b affine forward matrix.
     #[must_use]
     pub const fn chol_l(&self) -> &Mat<f64> {
-        &self.chol_l
+        &self.aff_mat
     }
 
     /// Whether Pass-2b affine whitening is active.
@@ -1154,12 +1362,12 @@ impl FlatteningBijection {
             });
         }
 
-        // Layer 1: T_aff (z -> w = loc + L * z)
+        // Layer 1: T_aff (z -> w = loc + A * z)
         if self.aff_active {
             for (i, w_slot) in w_buf.iter_mut().enumerate().take(self.dim) {
                 let mut acc = self.loc[i];
-                for (j, &zj) in z.iter().enumerate().take(i + 1) {
-                    acc += self.chol_l[(i, j)] * zj;
+                for (j, &zj) in z.iter().enumerate() {
+                    acc += self.aff_mat[(i, j)] * zj;
                 }
                 *w_slot = acc;
             }
@@ -1179,19 +1387,30 @@ impl FlatteningBijection {
         let mut nc_log_det = 0.0_f64;
         for rule in &self.non_center_rules {
             let exponent = rule.lambda * u_buf[rule.scale_parent] + rule.beta_shift;
-            if !exponent.is_finite() || exponent.abs() > MAX_ABS_LOG_SCALE {
+            if !exponent.is_finite() {
                 return Ok(f64::NAN);
             }
             let scale = exponent.exp();
+            if !scale.is_finite() || scale <= 0.0 {
+                return Ok(f64::NAN);
+            }
             let loc_shift = rule.loc_offset
                 + rule
                     .loc_parent
                     .map_or(0.0, |lp| rule.loc_weight * u_buf[lp]);
-            theta_out[rule.child] = loc_shift + scale * u_buf[rule.child];
+            let mapped = loc_shift + scale * u_buf[rule.child];
+            if !mapped.is_finite() {
+                return Ok(f64::NAN);
+            }
+            theta_out[rule.child] = mapped;
             nc_log_det += exponent;
         }
 
-        Ok(self.aff_log_abs_det + nc_log_det)
+        let total_log_det = self.aff_log_abs_det + nc_log_det;
+        if !total_log_det.is_finite() {
+            return Ok(f64::NAN);
+        }
+        Ok(total_log_det)
     }
 
     /// Zero-allocation reverse-mode gradient pullback given precomputed `u_buf` and `grad_theta`.
@@ -1211,9 +1430,9 @@ impl FlatteningBijection {
             let g_i = grad_theta[rule.child];
             let exponent = rule.lambda * u_buf[rule.scale_parent] + rule.beta_shift;
             let scale = exponent.exp();
-            g_work[rule.child] = g_i * scale;
-            g_work[rule.scale_parent] +=
-                g_i * rule.lambda * scale * u_buf[rule.child] + rule.lambda;
+            let g_scaled = g_i * scale;
+            g_work[rule.child] = g_scaled;
+            g_work[rule.scale_parent] += g_scaled * rule.lambda * u_buf[rule.child] + rule.lambda;
             if let Some(lp) = rule.loc_parent {
                 g_work[lp] += g_i * rule.loc_weight;
             }
@@ -1225,12 +1444,12 @@ impl FlatteningBijection {
             g_work[edge.parent] += 2.0 * edge.quad_coeff * u_buf[edge.parent] * g_c;
         }
 
-        // Reverse through Layer 1: T_aff (grad_z = L^T * g_w)
+        // Reverse through Layer 1: T_aff (grad_z = A^T * g_w)
         if self.aff_active {
             for (j, gz_slot) in grad_z_out.iter_mut().enumerate() {
                 let mut acc = 0.0_f64;
-                for (i, &gw_i) in g_work.iter().enumerate().skip(j) {
-                    acc += self.chol_l[(i, j)] * gw_i;
+                for (i, &gw_i) in g_work.iter().enumerate() {
+                    acc += self.aff_mat[(i, j)] * gw_i;
                 }
                 *gz_slot = acc;
             }
@@ -1258,8 +1477,8 @@ impl FlatteningBijection {
         if self.aff_active {
             for (i, theta_slot) in theta_out.iter_mut().enumerate().take(self.dim) {
                 let mut acc = self.loc[i];
-                for (j, &zj) in z.iter().enumerate().take(i + 1) {
-                    acc += self.chol_l[(i, j)] * zj;
+                for (j, &zj) in z.iter().enumerate() {
+                    acc += self.aff_mat[(i, j)] * zj;
                 }
                 *theta_slot = acc;
             }
@@ -1294,10 +1513,11 @@ impl FlatteningBijection {
         Ok(theta)
     }
 
-    /// Exact closed-form inverse map `z = T^{-1}(theta)` written into `z_out` with zero heap allocations.
+    /// Exact closed-form inverse map `z = T^{-1}(theta)` written into `z_out`.
     ///
     /// # Errors
-    /// Returns [`OracleError::DimensionMismatch`] if slice lengths do not match `self.dim()`.
+    /// Returns [`OracleError::DimensionMismatch`] if slice lengths do not match `self.dim()`,
+    /// or [`OracleError::DomainError`] if an inverse non-centering scale or coordinate is not representable.
     pub fn inverse_into(&self, theta: &[f64], z_out: &mut [f64]) -> Result<(), OracleError> {
         if theta.len() != self.dim || z_out.len() != self.dim {
             return Err(OracleError::DimensionMismatch {
@@ -1313,24 +1533,54 @@ impl FlatteningBijection {
         z_out.copy_from_slice(theta);
         for rule in &self.non_center_rules {
             let exponent = rule.lambda * theta[rule.scale_parent] + rule.beta_shift;
-            let inv_scale = (-exponent).exp();
+            if !exponent.is_finite() {
+                return Err(OracleError::DomainError {
+                    message: "non-finite exponent in inverse non-centering".to_owned(),
+                });
+            }
             let loc_shift = rule.loc_offset
                 + rule
                     .loc_parent
                     .map_or(0.0, |lp| rule.loc_weight * theta[lp]);
-            z_out[rule.child] = (theta[rule.child] - loc_shift) * inv_scale;
+            let diff = theta[rule.child] - loc_shift;
+            let inv_scale = (-exponent).exp();
+            let u_val = if inv_scale.is_finite() && inv_scale > 0.0 {
+                diff * inv_scale
+            } else {
+                let scale = exponent.exp();
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err(OracleError::DomainError {
+                        message: "unrepresentable scale in inverse non-centering".to_owned(),
+                    });
+                }
+                diff / scale
+            };
+            if !u_val.is_finite() {
+                return Err(OracleError::DomainError {
+                    message: "non-finite coordinate in inverse non-centering".to_owned(),
+                });
+            }
+            z_out[rule.child] = u_val;
         }
         // Inverse Layer 2: T_flat^{-1} (u -> w)
         for edge in self.ridge_edges.iter().rev() {
             let up = z_out[edge.parent];
             z_out[edge.child] -= edge.quad_coeff * up * up + edge.offset;
         }
-        // Inverse Layer 1: T_aff^{-1} (w -> z = L^{-1} (w - loc))
+        // Inverse Layer 1: T_aff^{-1} (w -> z = A^{-1} (w - loc))
         if self.aff_active {
-            for (z_slot, &loc_i) in z_out.iter_mut().zip(self.loc.iter()) {
-                *z_slot -= loc_i;
+            let w_shifted: Vec<f64> = z_out
+                .iter()
+                .zip(self.loc.iter())
+                .map(|(&w, &loc_i)| w - loc_i)
+                .collect();
+            for (i, z_slot) in z_out.iter_mut().enumerate() {
+                let mut acc = 0.0_f64;
+                for (j, &ws_j) in w_shifted.iter().enumerate() {
+                    acc += self.aff_inv[(i, j)] * ws_j;
+                }
+                *z_slot = acc;
             }
-            solve_lower_in_place(&self.chol_l, z_out);
         }
         Ok(())
     }
@@ -1796,47 +2046,9 @@ fn lbfgs_mode_find<E: GradEvaluator>(
     Ok(x)
 }
 
-/// Estimate the largest eigenvalue of a symmetric PSD matrix via deterministic power iteration.
-#[allow(clippy::cast_precision_loss)]
-fn power_iter_max_eigenvalue(mat: &Mat<f64>) -> f64 {
-    let n = mat.nrows();
-    if n == 0 {
-        return 1.0;
-    }
-    let mut v = vec![0.0_f64; n];
-    for (i, slot) in v.iter_mut().enumerate() {
-        *slot = 1.0 + 0.13 * ((i + 1) as f64 / (n as f64));
-    }
-    let norm0 = dot(&v, &v).sqrt().max(1e-12);
-    for slot in &mut v {
-        *slot /= norm0;
-    }
-
-    let mut mv = vec![0.0_f64; n];
-    let mut rayleigh = 1.0_f64;
-    for _ in 0..24 {
-        for (i, mv_i) in mv.iter_mut().enumerate() {
-            let mut acc = 0.0_f64;
-            for (j, &vj) in v.iter().enumerate() {
-                acc += mat[(i, j)] * vj;
-            }
-            *mv_i = acc;
-        }
-        rayleigh = dot(&v, &mv).abs();
-        let nrm = dot(&mv, &mv).sqrt();
-        if !nrm.is_finite() || nrm <= 1e-15 {
-            break;
-        }
-        for (vi, &mvi) in v.iter_mut().zip(mv.iter()) {
-            *vi = mvi / nrm;
-        }
-    }
-    rayleigh.max(1e-12)
-}
-
 /// Fit a frozen [`FlatteningBijection`] via white-box analytical passes (`ReparamPlan`)
-/// composed with geometry-assisted local mode + Hessian `faer` Cholesky affine whitening
-/// and Paper 07's Pass-3 Do-No-Harm empirical gate.
+/// composed with geometry-assisted local mode + Hessian `faer` symmetric inverse-square-root
+/// affine whitening (`P^{-1/2}`) and Paper 07's Pass-3 Do-No-Harm empirical gate.
 ///
 /// # Errors
 /// Returns [`OracleError`] if evaluator acquisition or evaluation fails fatally.
@@ -1983,13 +2195,14 @@ fn fit_flattening_bijection_with_eval<E: GradEvaluator>(
         }
     }
 
-    // Factorize P via faer stabilized Cholesky and invert to get L_cov (Sigma = L_cov L_cov^T).
-    let Some((l_prec, _)) = stabilized_cholesky(&prec) else {
+    // Factorize P via faer self-adjoint eigendecomposition to form the permutation-equivariant
+    // symmetric inverse square root A = P^{-1/2} = U Lambda^{-1/2} U^T and inverse A^{-1} = P^{1/2}.
+    let Ok(evd) = prec.self_adjoint_eigen(Side::Lower) else {
         let diag = CompilerDiagnostics {
             n_non_center_rules: n_nc,
             n_ridge_edges: n_ridge,
             affine_active: false,
-            affine_gate_reason: "cholesky_failed".to_owned(),
+            affine_gate_reason: "eigen_failed".to_owned(),
             rho_aff: f64::INFINITY,
             kappa_before: 1.0,
             kappa_after: 1.0,
@@ -1999,12 +2212,24 @@ fn fit_flattening_bijection_with_eval<E: GradEvaluator>(
         };
         return Ok(((*base_bijection).clone(), diag));
     };
-    let Some((cov, l_cov)) = invert_precision_chol(&l_prec) else {
+    let u = evd.U();
+    let s = evd.S();
+    let mut lam_max = f64::NEG_INFINITY;
+    let mut eig_finite = true;
+    for k in 0..dim {
+        let sk = s[k];
+        if !sk.is_finite() {
+            eig_finite = false;
+            break;
+        }
+        lam_max = lam_max.max(sk);
+    }
+    if !eig_finite || !lam_max.is_finite() || lam_max <= 0.0 {
         let diag = CompilerDiagnostics {
             n_non_center_rules: n_nc,
             n_ridge_edges: n_ridge,
             affine_active: false,
-            affine_gate_reason: "precision_invert_failed".to_owned(),
+            affine_gate_reason: "precision_non_positive".to_owned(),
             rho_aff: f64::INFINITY,
             kappa_before: 1.0,
             kappa_after: 1.0,
@@ -2013,18 +2238,44 @@ fn fit_flattening_bijection_with_eval<E: GradEvaluator>(
             imh_accepts: 0,
         };
         return Ok(((*base_bijection).clone(), diag));
-    };
+    }
 
-    let lambda_max = power_iter_max_eigenvalue(&prec);
-    let inv_lambda_min = power_iter_max_eigenvalue(&cov);
-    let kappa_before = (lambda_max * inv_lambda_min).max(1.0);
+    let eig_floor = (1e-8_f64).max(1e-10 * lam_max);
+    let mut aff_mat = Mat::zeros(dim, dim);
+    let mut aff_inv = Mat::zeros(dim, dim);
+    let mut aff_log_abs_det = 0.0_f64;
+    let mut lam_min = f64::INFINITY;
+    for k in 0..dim {
+        let lam = s[k].max(eig_floor);
+        lam_min = lam_min.min(lam);
+        let sqrt_lam = lam.sqrt();
+        let inv_sqrt_lam = 1.0 / sqrt_lam;
+        aff_log_abs_det -= 0.5 * lam.ln();
+        for i in 0..dim {
+            let u_ik = u[(i, k)];
+            for j in i..dim {
+                let prod = u_ik * u[(j, k)];
+                aff_mat[(i, j)] += inv_sqrt_lam * prod;
+                aff_inv[(i, j)] += sqrt_lam * prod;
+            }
+        }
+    }
+    for i in 0..dim {
+        for j in (i + 1)..dim {
+            aff_mat[(j, i)] = aff_mat[(i, j)];
+            aff_inv[(j, i)] = aff_inv[(i, j)];
+        }
+    }
+    let kappa_before = (lam_max / lam_min).max(1.0);
 
-    let cand_bijection = Arc::new(FlatteningBijection::new(
+    let cand_bijection = Arc::new(FlatteningBijection::from_symmetric_whitening(
         dim,
         nc_rules,
         ridge_edges,
         w_star.clone(),
-        l_cov,
+        aff_mat,
+        aff_inv,
+        aff_log_abs_det,
         true,
     )?);
 

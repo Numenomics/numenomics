@@ -481,8 +481,21 @@ fn main() -> io::Result<()> {
             }
         };
 
-        if let Err(WorkerError::Io(e)) = finish_and_write_binary_frame(&mut writer, &mut tx_buf) {
-            return Err(e);
+        match finish_and_write_binary_frame(&mut writer, &mut tx_buf) {
+            Ok(()) => {}
+            Err(WorkerError::Io(e)) => return Err(e),
+            Err(e) => {
+                // Non-I/O framing failure (e.g. response payload exceeded
+                // MAX_BINARY_FRAME_BYTES). Send a bounded protocol error frame so
+                // the parent does not hang waiting for a reply, or close the pipe
+                // if emitting the error frame itself fails.
+                let msg: String = e.to_string().chars().take(1024).collect();
+                if encode_protocol_error(&mut tx_buf, &msg).is_err()
+                    || finish_and_write_binary_frame(&mut writer, &mut tx_buf).is_err()
+                {
+                    break;
+                }
+            }
         }
         if should_exit {
             break;
