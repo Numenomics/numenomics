@@ -2171,55 +2171,29 @@ pub fn energy_distance_point(
         });
     }
 
-    let mut coord_min = y_obs.to_vec();
-    let mut coord_max = y_obs.to_vec();
-    for i in 0..n_ref {
-        let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
-        for c in 0..data_dim {
-            if ri[c] < coord_min[c] {
-                coord_min[c] = ri[c];
-            }
-            if ri[c] > coord_max[c] {
-                coord_max[c] = ri[c];
-            }
+    // Find the largest coordinate magnitude across y_obs and y_ref so a single exact
+    // power-of-two scaling (with zero anchor shift, avoiding any pre-DD shift rounding) maps
+    // every coordinate into [-2, 2] without losing precision.
+    let mut ref_mag = 0.0_f64;
+    for &v in y_obs {
+        let av = v.abs();
+        if av > ref_mag {
+            ref_mag = av;
         }
     }
-
-    // Choose per-coordinate shift anchor without overflow or precision loss:
-    // keep 0.0 whenever 0 lies in [min, max] (zero shift error), else shift by coord_min.
-    let mut anchor = vec![0.0_f64; data_dim];
-    let mut ref_mag = 0.0_f64;
-    for c in 0..data_dim {
-        let span = coord_max[c] - coord_min[c];
-        if coord_min[c] <= 0.0 && coord_max[c] >= 0.0 {
-            anchor[c] = 0.0;
-            let m = coord_min[c].abs().max(coord_max[c].abs());
-            if m > ref_mag {
-                ref_mag = m;
-            }
-        } else {
-            anchor[c] = coord_min[c];
-            if span > ref_mag {
-                ref_mag = span;
-            }
+    for &v in y_ref {
+        let av = v.abs();
+        if av > ref_mag {
+            ref_mag = av;
         }
     }
     if ref_mag == 0.0 {
         return Ok(0.0);
     }
 
-    // Exact power-of-two scaling exponent k so scaled coordinates have magnitude <= ~2 and
-    // suffer zero scaling rounding error.
     let k = binary_exponent_pos(ref_mag);
-    let s_obs: Vec<f64> = (0..data_dim)
-        .map(|c| scale_pow2(y_obs[c] - anchor[c], -k))
-        .collect();
-    let mut s_ref = vec![0.0_f64; n_ref * data_dim];
-    for i in 0..n_ref {
-        for c in 0..data_dim {
-            s_ref[i * data_dim + c] = scale_pow2(y_ref[i * data_dim + c] - anchor[c], -k);
-        }
-    }
+    let s_obs: Vec<f64> = y_obs.iter().map(|&v| scale_pow2(v, -k)).collect();
+    let s_ref: Vec<f64> = y_ref.iter().map(|&v| scale_pow2(v, -k)).collect();
 
     let n_f = n_ref as f64;
     let mut sum_qy = (0.0_f64, 0.0_f64);

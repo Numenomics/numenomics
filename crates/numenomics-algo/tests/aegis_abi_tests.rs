@@ -1242,17 +1242,25 @@ fn regression_s8_and_s15_r3_energy_common_scaling_and_hodge_softmax_overflow() {
         "expected exact 2*ulp subnormal energy {expected_tiny:e}, got {ed_tiny:e}"
     );
 
-    // S8 R5 & R6: both near-MAX exact energy distances (obs = [0], ref = [-0.91*MAX, -MAX/2]
-    // and [-(0.91*MAX).next_down().next_down(), -MAX/2]) must stay finite and exact (= f64::MAX).
+    // S8 R5, R6 & R7: near-MAX exact energy distances must equal exact f64::MAX without overflow.
     for a in [0.91 * f64::MAX, (0.91 * f64::MAX).next_down().next_down()] {
         let near_max_ref = [-a, -f64::MAX / 2.0];
         let ed_near_max =
             energy_distance_point(&near_max_ref, 2, 1, &[0.0]).expect("energy near max");
-        assert!(
-            ed_near_max.is_finite() && ed_near_max > 0.999_999_999 * f64::MAX,
-            "expected finite energy == f64::MAX for a={a:e}, got {ed_near_max:e}"
+        assert_eq!(
+            ed_near_max,
+            f64::MAX,
+            "expected exact f64::MAX for a={a:e}, got {ed_near_max:e}"
         );
     }
+    let pos_max_ref = [0.75 * 2.0_f64.powi(970), f64::MAX / 2.0];
+    let ed_pos_max =
+        energy_distance_point(&pos_max_ref, 2, 1, &[f64::MAX]).expect("energy pos max");
+    assert_eq!(
+        ed_pos_max,
+        f64::MAX,
+        "expected exact f64::MAX for y_obs=[MAX], y_ref=[0.75*2^970, MAX/2], got {ed_pos_max:e}"
+    );
 
     // S15 R4: edges (0,1,-1e16) and (0,2,1e16) with priors [1, 0, -1e16] must preserve the
     // +1.0 logit difference via compensated summation (~[0.731, 0.0, 0.269]), NOT [0.5, 0, 0.5].
