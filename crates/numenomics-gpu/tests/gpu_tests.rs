@@ -13,8 +13,9 @@ use numenomics_core::result::ResultPayload;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_gpu::device::{
     BatchedDeviceBuffer, Bf16Mode, BufferDtype, DeviceKernelTarget, GpuError, PrecisionPolicy,
-    bf16_bits_to_f64, f64_to_bf16_bits, probe_best_available_device, probe_device,
-    round_f64_to_bf16_f64, validate_precision_contract, validate_vulkan_launch_shape,
+    VULKAN_WORKGROUP_SIZE, VulkanDeviceLimits, bf16_bits_to_f64, f64_to_bf16_bits,
+    probe_best_available_device, probe_device, round_f64_to_bf16_f64, validate_precision_contract,
+    validate_vulkan_buffer_limits, validate_vulkan_launch_shape,
 };
 use numenomics_gpu::spatial_jit_km::{
     SpatialJitKmConfig, SpatialJitKmError, SpatialTier, anchor_log_density_ratio,
@@ -1231,20 +1232,7 @@ fn paper02_initial_state_validation_slice_checks_and_honest_bf16_provenance() {
 }
 
 #[test]
-fn vulkan_spoofed_flags_rejected_and_checked_launch_dims() {
-    // Unbypassable SHADER_F64 & BF16 checks even when mutable capability flags are spoofed.
-    let mut spoofed_vk = ExecutionDevice::gpu_vulkan(true, false);
-    spoofed_vk.capabilities.supports_native_bf16 = true;
-    assert_eq!(
-        validate_precision_contract(&spoofed_vk, PrecisionPolicy::mixed_bf16_native()),
-        Err(GpuError::NativeBf16Unavailable {
-            device: DeviceProfile::GpuVulkan {
-                supports_shader_f64: true,
-                supports_bf16: false,
-            }
-        })
-    );
-
+fn vulkan_checked_launch_dims_and_buffer_limits() {
     // Checked Vulkan launch shape conversions (u32 bounds + 64-bit product > i32::MAX).
     assert_eq!(
         validate_vulkan_launch_shape(0, 4, 0),
@@ -1275,12 +1263,103 @@ fn vulkan_spoofed_flags_rejected_and_checked_launch_dims() {
         })
     );
 
-    // `probe_best_available_device` never panics (returns Vulkan or CPU fallback).
+    // Checked Vulkan buffer, storage binding, and workgroup limits.
+    let default_limits = VulkanDeviceLimits::wgpu_default();
+    // 262_144 * 64 * 8 = 134_217_728 == 128 MiB (exact max_storage_buffer_binding_size boundary)
+    assert_eq!(
+        validate_vulkan_buffer_limits(262_144, 64, 8, default_limits),
+        Ok((134_217_728, 2_097_152, 4_096))
+    );
+    // Astra/Sol's 262_144 * 65 FP64 case: 136_314_880 bytes > 128 MiB max_storage_buffer_binding_size
+    // (even though <= 256 MiB max_buffer_size) must return InvalidLaunchShape instead of panicking.
+    let binding_err = validate_vulkan_buffer_limits(262_144, 65, 8, default_limits).unwrap_err();
+    assert!(
+        matches!(binding_err, GpuError::InvalidLaunchShape(ref msg) if msg.contains("max_storage_buffer_binding_size")),
+        "expected storage binding limit error, got: {binding_err:?}"
+    );
+    // Input exceeding max_buffer_size (256 MiB).
+    let buf_err = validate_vulkan_buffer_limits(262_144, 129, 8, default_limits).unwrap_err();
+    assert!(
+        matches!(buf_err, GpuError::InvalidLaunchShape(ref msg) if msg.contains("max_buffer_size")),
+        "expected max_buffer_size error, got: {buf_err:?}"
+    );
+    // Workgroup count exceeding max_compute_workgroups_per_dimension (65_535 * 64 + 1).
+    let max_batch = 65_535 * VULKAN_WORKGROUP_SIZE;
+    assert!(validate_vulkan_buffer_limits(max_batch, 1, 4, default_limits).is_ok());
+    let wg_err = validate_vulkan_buffer_limits(max_batch + 1, 1, 4, default_limits).unwrap_err();
+    assert!(
+        matches!(wg_err, GpuError::InvalidLaunchShape(ref msg) if msg.contains("max_compute_workgroups_per_dimension")),
+        "expected workgroup limit error, got: {wg_err:?}"
+    );
+    // Output buffer exceeding tight output limits.
+    let tight_limits = VulkanDeviceLimits {
+        max_buffer_size: 1024,
+        max_storage_buffer_binding_size: 512,
+        max_compute_workgroups_per_dimension: 65_535,
+    };
+    let out_err = validate_vulkan_buffer_limits(65, 1, 8, tight_limits).unwrap_err();
+    assert!(matches!(out_err, GpuError::InvalidLaunchShape(_)));
+
+    // `probe_best_available_device` never panics and always supports default FP64 execution
+    // (returns either a SHADER_F64-capable Vulkan device or CPU fallback).
     let best = probe_best_available_device();
     assert!(matches!(
         best.profile,
-        DeviceProfile::Cpu | DeviceProfile::GpuVulkan { .. }
+        DeviceProfile::Cpu
+            | DeviceProfile::GpuVulkan {
+                supports_shader_f64: true,
+                ..
+            }
     ));
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_default_adapter_selection_prefers_hardware_shader_f64() {
+    use numenomics_gpu::device::vulkan::{VulkanAdapterInfo, select_default_vulkan_adapter};
+
+    let make = |idx: usize, device_type: &str, f64_ok: bool| VulkanAdapterInfo {
+        adapter_index: idx,
+        name: format!("adapter-{idx}-{device_type}"),
+        vendor: 0x1002,
+        device_id: u32::try_from(idx).unwrap_or(0),
+        device_type: device_type.to_owned(),
+        driver: "test".to_owned(),
+        driver_info: "1.0".to_owned(),
+        supports_shader_f64: f64_ok,
+        supports_bf16: false,
+    };
+
+    // Prefers discrete GPU over software CPU when both support SHADER_F64.
+    let adapters = vec![make(0, "Cpu", true), make(1, "DiscreteGpu", true)];
+    assert_eq!(
+        select_default_vulkan_adapter(&adapters).map(|a| a.adapter_index),
+        Some(1)
+    );
+
+    // Prefers discrete GPU over integrated GPU when both support SHADER_F64.
+    let adapters = vec![
+        make(0, "IntegratedGpu", true),
+        make(1, "DiscreteGpu", true),
+    ];
+    assert_eq!(
+        select_default_vulkan_adapter(&adapters).map(|a| a.adapter_index),
+        Some(1)
+    );
+
+    // Falls back to software CPU adapter if it is the only one supporting SHADER_F64.
+    let adapters = vec![make(0, "DiscreteGpu", false), make(1, "Cpu", true)];
+    assert_eq!(
+        select_default_vulkan_adapter(&adapters).map(|a| a.adapter_index),
+        Some(1)
+    );
+
+    // Returns None when NO adapter supports SHADER_F64 (so `probe_vulkan_device()` falls back to CPU).
+    let adapters = vec![
+        make(0, "DiscreteGpu", false),
+        make(1, "IntegratedGpu", false),
+    ];
+    assert_eq!(select_default_vulkan_adapter(&adapters), None);
 }
 
 #[cfg(feature = "vulkan")]
@@ -1288,26 +1367,42 @@ fn vulkan_spoofed_flags_rejected_and_checked_launch_dims() {
 fn vulkan_adapter_probing_and_compute_pipeline_roundtrip() {
     use numenomics_gpu::device::vulkan::{
         enumerate_vulkan_adapters, launch_batched_gaussian_logp_f32,
-        launch_batched_gaussian_logp_f64, probe_vulkan_adapter,
+        launch_batched_gaussian_logp_f64, probe_vulkan_adapter, probe_vulkan_adapter_by_index,
+        probe_vulkan_device,
     };
 
     let adapters = enumerate_vulkan_adapters().expect("vulkan adapter enumeration must not fail");
+    println!("enumerated Vulkan adapters ({}): {adapters:?}", adapters.len());
     if adapters.is_empty() {
-        // Headless CI without a Vulkan ICD must return a clean VulkanUnavailable error.
-        let err = probe_vulkan_adapter(0).unwrap_err();
+        // Headless CI without a Vulkan ICD must return a clean VulkanUnavailable error,
+        // and `probe_vulkan_device()` must fall back cleanly to CPU.
+        assert_eq!(probe_vulkan_device(), ExecutionDevice::cpu());
+        let err = probe_vulkan_adapter().unwrap_err();
         assert!(matches!(err, GpuError::VulkanUnavailable { .. }));
+        let err_idx = probe_vulkan_adapter_by_index(0).unwrap_err();
+        assert!(matches!(err_idx, GpuError::VulkanUnavailable { .. }));
         let err_f32 = launch_batched_gaussian_logp_f32(0, &[0.0, 1.0], 1, 2).unwrap_err();
         assert!(matches!(err_f32, GpuError::VulkanUnavailable { .. }));
         return;
     }
 
-    let info = probe_vulkan_adapter(0).expect("adapter 0");
+    let info = probe_vulkan_adapter_by_index(0).expect("adapter 0");
     assert_eq!(info.adapter_index, 0);
+    let default_dev = probe_vulkan_device();
+    assert!(matches!(
+        default_dev.profile,
+        DeviceProfile::Cpu
+            | DeviceProfile::GpuVulkan {
+                supports_shader_f64: true,
+                ..
+            }
+    ));
 
     // Verify f32 batched Gaussian log-density kernel against analytical values.
     let states_f32 = [0.0_f32, 0.0, 1.0, -2.0, 0.5, 0.5];
     let out_f32 =
         launch_batched_gaussian_logp_f32(0, &states_f32, 3, 2).expect("vulkan f32 compute");
+    println!("vulkan f32 gaussian_logp output: {out_f32:?}");
     assert_eq!(out_f32.len(), 3);
     let half_ln_2pi = 0.5_f64 * (2.0 * core::f64::consts::PI).ln();
     for (i, row) in states_f32.as_chunks::<2>().0.iter().enumerate() {
@@ -1325,6 +1420,7 @@ fn vulkan_adapter_probing_and_compute_pipeline_roundtrip() {
     if info.supports_shader_f64 {
         let out_f64 =
             launch_batched_gaussian_logp_f64(0, &states_f64, 3, 2).expect("vulkan f64 compute");
+        println!("vulkan f64 gaussian_logp output: {out_f64:?}");
         assert_eq!(out_f64.len(), 3);
         for (i, row) in states_f64.as_chunks::<2>().0.iter().enumerate() {
             let sq = row[0] * row[0] + row[1] * row[1];

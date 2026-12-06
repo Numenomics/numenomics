@@ -72,7 +72,7 @@ num-dual = "0.16.0"
 clarabel = { version = "0.11", default-features = false }
 
 # GPU compute (Layer 2 — never depended on by Layer 0/1, WASM, or CRAN R builds)
-wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "wgsl", "spirv"] }
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "vulkan-portability", "wgsl", "spirv"] }
 
 # Dynamic C ABI loading & serialization
 libloading = "0.8"
