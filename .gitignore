@@ -1,0 +1,48 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Python / maturin
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# R / rextendr
+*.Rproj.user
+.Rhistory
+.RData
+.Ruserdata
+bindings/r/src/rust/target/
+bindings/r/src/vendor/
+bindings/r/src/*.o
+bindings/r/src/*.so
+bindings/r/src/*.dll
+
+# Julia
+bindings/julia/Manifest.toml
+
+# WASM / JS
+pkg/
+node_modules/
+
+# Stan / BridgeStan artifacts
+*.hpp
+*_model.so
+*_model.dylib
+*_model.dll
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
