@@ -35,6 +35,31 @@ pub struct Interval {
     pub hi: f64,
 }
 
+/// Conservative ULP safety margin applied outward to platform `f64::exp` and `f64::ln`.
+///
+/// Rust's `std` delegates `f64::exp` and `f64::ln` to the platform `libm`, which on standard
+/// targets (glibc, musl, macOS, Windows UCRT, WASM/musl) is accurate to `< 1 ULP`
+/// (typically `<= 0.51 ULP`) without a formal language-level ULP guarantee. Stepping 8 ULPs
+/// outward provides a wide portable safety buffer, supplemented by the caller-supplied
+/// additive `transcendental_error_envelope` applied outward to BOTH lower and upper cell masses.
+const TRANSCENDENTAL_ULP_MARGIN: u32 = 8;
+
+#[inline]
+fn step_down_ulps(mut x: f64, steps: u32) -> f64 {
+    for _ in 0..steps {
+        x = x.next_down();
+    }
+    x
+}
+
+#[inline]
+fn step_up_ulps(mut x: f64, steps: u32) -> f64 {
+    for _ in 0..steps {
+        x = x.next_up();
+    }
+    x
+}
+
 impl Interval {
     /// Construct a validated finite interval `[lo, hi]` with `lo <= hi`.
     #[must_use]
@@ -104,24 +129,55 @@ impl Interval {
         Self { lo, hi }
     }
 
-    /// Conservative outward-rounded lower bound on `exp(x)` (2 ULPs downward, clamped `>= 0`).
+    /// Conservative outward-rounded lower bound on `exp(x)` ([`TRANSCENDENTAL_ULP_MARGIN`] ULPs
+    /// downward, clamped `>= 0`).
     #[inline]
     #[must_use]
     pub fn exp_lower(x: f64) -> f64 {
         if !x.is_finite() {
             return if x.is_sign_negative() { 0.0 } else { f64::INFINITY };
         }
-        x.exp().next_down().next_down().max(0.0)
+        step_down_ulps(x.exp(), TRANSCENDENTAL_ULP_MARGIN).max(0.0)
     }
 
-    /// Conservative outward-rounded upper bound on `exp(x)` (2 ULPs upward).
+    /// Conservative outward-rounded upper bound on `exp(x)` ([`TRANSCENDENTAL_ULP_MARGIN`] ULPs
+    /// upward).
     #[inline]
     #[must_use]
     pub fn exp_upper(x: f64) -> f64 {
         if !x.is_finite() {
             return if x.is_sign_negative() { 0.0 } else { f64::INFINITY };
         }
-        x.exp().next_up().next_up()
+        step_up_ulps(x.exp(), TRANSCENDENTAL_ULP_MARGIN)
+    }
+
+    /// Conservative outward-rounded lower bound on `ln(x)` for `x > 0`
+    /// ([`TRANSCENDENTAL_ULP_MARGIN`] ULPs downward).
+    #[inline]
+    #[must_use]
+    pub fn ln_lower(x: f64) -> f64 {
+        if !x.is_finite() || x <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        step_down_ulps(x.ln(), TRANSCENDENTAL_ULP_MARGIN)
+    }
+
+    /// Conservative outward-rounded upper bound on `ln(x)` for `x > 0`
+    /// ([`TRANSCENDENTAL_ULP_MARGIN`] ULPs upward).
+    #[inline]
+    #[must_use]
+    pub fn ln_upper(x: f64) -> f64 {
+        if !x.is_finite() {
+            return if x.is_sign_positive() {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        if x <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        step_up_ulps(x.ln(), TRANSCENDENTAL_ULP_MARGIN)
     }
 }
 
@@ -304,6 +360,9 @@ pub enum UncertifiedReason {
     NonPsdGramMatrix,
     /// Exact-dyadic dual polynomial residual exceeds the certified tolerance.
     ResidualExceedsMargin,
+    /// Stein operator does not define a normalizable polynomial-potential density on `R`
+    /// (requires constant `p_1 > 0`, odd `deg(p_0) >= 1`, and strictly negative leading `p_0`).
+    UnnormalizableSteinOperator,
     /// Missing or invalid problem assumptions.
     MissingAssumptions {
         /// Human-readable detail.
@@ -356,6 +415,12 @@ pub trait IntervalBoundTarget: core::fmt::Debug + Send + Sync {
 
     /// Ambient dimension `d` of the target domain.
     fn dim(&self) -> usize;
+
+    /// Exact point evaluation of `log_target(x)` for rejection sampling and slope estimation.
+    ///
+    /// Returns `None` if `x` is outside the target support, dimension-mismatched, or non-finite.
+    /// Must NEVER approximate `log_target(x)` by taking the midpoint of a wide interval enclosure.
+    fn eval_log_density_point(&self, x: &[f64]) -> Option<f64>;
 
     /// Sound outward-rounded enclosure `[lo, hi]` of `log_target(x)` for all `x` in
     /// `[cell_lower, cell_upper]`.
@@ -421,6 +486,27 @@ impl IntervalBoundTarget for QuadraticLogTarget {
         self.linear.len()
     }
 
+    fn eval_log_density_point(&self, x: &[f64]) -> Option<f64> {
+        let d = self.linear.len();
+        if d == 0
+            || self.quad_prec.len() != d
+            || x.len() != d
+            || !self.const_term.is_finite()
+        {
+            return None;
+        }
+        let mut acc = self.const_term;
+        for (j, &xj) in x.iter().enumerate().take(d) {
+            let q = self.quad_prec[j];
+            let b = self.linear[j];
+            if !q.is_finite() || q < 0.0 || !b.is_finite() || !xj.is_finite() {
+                return None;
+            }
+            acc += b * xj - 0.5 * q * (xj * xj);
+        }
+        if acc.is_finite() { Some(acc) } else { None }
+    }
+
     fn log_target_interval(&self, cell_lower: &[f64], cell_upper: &[f64]) -> Option<Interval> {
         let d = self.linear.len();
         if d == 0
@@ -440,7 +526,13 @@ impl IntervalBoundTarget for QuadraticLogTarget {
             }
             let x_iv = Interval::new(cell_lower[j], cell_upper[j])?;
             let lin_iv = Interval::point(b).mul(x_iv);
-            let quad_iv = Interval::point(0.5 * q).mul(x_iv.sq());
+            // Outward-rounded 0.5 * q so subnormal q = 2^-1074 never underflows its upper bound to 0.
+            let half_q_raw = Interval::point(0.5).mul(Interval::point(q));
+            let half_q = Interval {
+                lo: half_q_raw.lo.max(0.0),
+                hi: half_q_raw.hi,
+            };
+            let quad_iv = half_q.mul(x_iv.sq());
             acc = acc.add(lin_iv.sub(quad_iv));
         }
         if acc.lo.is_finite() && acc.hi.is_finite() {
@@ -450,12 +542,112 @@ impl IntervalBoundTarget for QuadraticLogTarget {
         }
     }
 
-    fn exterior_tail_upper_bound(&self, _domain_lower: &[f64], _domain_upper: &[f64]) -> Option<f64> {
-        if self.exterior_tail_bound.is_finite() && self.exterior_tail_bound >= 0.0 {
-            Some(self.exterior_tail_bound)
-        } else {
-            None
+    fn exterior_tail_upper_bound(&self, domain_lower: &[f64], domain_upper: &[f64]) -> Option<f64> {
+        // Compute a genuine outward-rounded analytical Gaussian exterior tail upper bound
+        // for the supplied domain box B = prod_j [L_j, U_j] via coordinate-wise Mills ratio
+        // and union bound:
+        //   int_{R^d \ B} exp(c_0 + sum_j (b_j x_j - 0.5 q_j x_j^2)) dx
+        //     <= C * sum_j (prod_{k != j} sqrt(2*pi / q_k)) *
+        //        (exp(-0.5 q_j r_{j,lo}^2) / (q_j r_{j,lo}) + exp(-0.5 q_j r_{j,hi}^2) / (q_j r_{j,hi}))
+        // where mu_j = b_j / q_j, r_{j,lo} = mu_j - L_j > 0, r_{j,hi} = U_j - mu_j > 0,
+        // and C = exp(c_0 + sum_k b_k^2 / (2 q_k)).
+        let d = self.linear.len();
+        if d == 0
+            || self.quad_prec.len() != d
+            || domain_lower.len() != d
+            || domain_upper.len() != d
+            || !self.const_term.is_finite()
+        {
+            return None;
         }
+        for j in 0..d {
+            let q = self.quad_prec[j];
+            let b = self.linear[j];
+            let lo = domain_lower[j];
+            let hi = domain_upper[j];
+            if !q.is_finite() || q < 0.0 || !b.is_finite() || !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                return None;
+            }
+            // Non-positive precision means the quadratic is not integrable on R^d.
+            if q == 0.0 {
+                return Some(f64::INFINITY);
+            }
+        }
+
+        let two_pi_hi = (2.0 * core::f64::consts::PI).next_up();
+        let mut log_c_hi = self.const_term;
+        let mut log_z_axis_hi = Vec::with_capacity(d);
+        let mut r_lo_vec = Vec::with_capacity(d);
+        let mut r_hi_vec = Vec::with_capacity(d);
+
+        for j in 0..d {
+            let q = self.quad_prec[j];
+            let b = self.linear[j];
+            let lo = domain_lower[j];
+            let hi = domain_upper[j];
+
+            // Outward enclosure of mode mu_j = b_j / q_j.
+            let mu_lo = (b / q).next_down();
+            let mu_hi = (b / q).next_up();
+            if !mu_lo.is_finite() || !mu_hi.is_finite() {
+                return Some(f64::INFINITY);
+            }
+
+            // Conservative lower bounds on distances from mode to box walls.
+            let r_lo = (mu_lo - lo).next_down();
+            let r_hi = (hi - mu_hi).next_down();
+            if r_lo <= 0.0 || r_hi <= 0.0 {
+                // Box does not strictly contain the mode -> Mills ratio bound does not apply.
+                return Some(f64::INFINITY);
+            }
+            r_lo_vec.push(r_lo);
+            r_hi_vec.push(r_hi);
+
+            // Peak log-density contribution b_j^2 / (2 q_j).
+            let b_sq_hi = Interval::point(b).sq().hi;
+            let two_q_lo = (2.0 * q).next_down();
+            if two_q_lo <= 0.0 {
+                return Some(f64::INFINITY);
+            }
+            let peak_j_hi = (b_sq_hi / two_q_lo).next_up();
+            log_c_hi = (log_c_hi + peak_j_hi).next_up();
+
+            // Upper bound on log(sqrt(2*pi / q_j)) = 0.5 * ln(2*pi / q_j).
+            let ratio_hi = (two_pi_hi / q).next_up();
+            let log_z_j = (0.5 * Interval::ln_upper(ratio_hi)).next_up();
+            log_z_axis_hi.push(log_z_j);
+        }
+
+        let mut total_tail = 0.0_f64;
+        for j in 0..d {
+            let q = self.quad_prec[j];
+            let half_q_lo = Interval::point(0.5).mul(Interval::point(q)).lo.max(0.0);
+
+            let mut log_other_z_hi = log_c_hi;
+            for (k, &lz) in log_z_axis_hi.iter().enumerate() {
+                if k != j {
+                    log_other_z_hi = (log_other_z_hi + lz).next_up();
+                }
+            }
+
+            for r in [r_lo_vec[j], r_hi_vec[j]] {
+                let r_sq_lo = Interval::point(r).sq().lo;
+                let exp_arg_lo = (half_q_lo * r_sq_lo).next_down().max(0.0);
+                let qr_lo = (q * r).next_down();
+                if qr_lo <= 0.0 || !qr_lo.is_finite() {
+                    return Some(f64::INFINITY);
+                }
+                let log_qr_lo = Interval::ln_lower(qr_lo);
+                // log(C * prod_{k!=j} Z_k * exp(-0.5 q r^2) / (q r))
+                let log_side_hi = ((log_other_z_hi - exp_arg_lo).next_up() - log_qr_lo).next_up();
+                let side_hi = Interval::exp_upper(log_side_hi);
+                if !side_hi.is_finite() {
+                    return Some(f64::INFINITY);
+                }
+                total_tail = (total_tail + side_hi).next_up();
+            }
+        }
+        Some(total_tail)
     }
 
     fn log_target_minus_affine_upper(
@@ -490,9 +682,14 @@ impl IntervalBoundTarget for QuadraticLogTarget {
                 return None;
             }
             let diff_lin = Interval::point(b).sub(Interval::point(a));
+            let half_q_raw = Interval::point(0.5).mul(Interval::point(q));
+            let half_q = Interval {
+                lo: half_q_raw.lo.max(0.0),
+                hi: half_q_raw.hi,
+            };
             let eval_at = |x: f64| -> Interval {
                 let t1 = diff_lin.mul(Interval::point(x));
-                let t2 = Interval::point(0.5 * q).mul(Interval::point(x).sq());
+                let t2 = half_q.mul(Interval::point(x).sq());
                 t1.sub(t2)
             };
             let mut term_hi = eval_at(lo).hi.max(eval_at(hi).hi);
@@ -711,7 +908,7 @@ fn crown_cell_mass_bounds(
         ));
     }
 
-    let mut vol = Interval::point(1.0);
+    let mut log_vol = Interval::point(0.0);
     let mut lin_max = Interval::point(cell.linear_intercept);
 
     for j in 0..dim {
@@ -724,12 +921,23 @@ fn crown_cell_mass_bounds(
             ));
         }
         let width = Interval::point(hi).sub(Interval::point(lo));
-        if width.lo < 0.0 {
+        if width.hi <= 0.0 {
             return Err(CertVerifyError::new(
                 UncertifiedReason::OverlappingOrInvalidCell,
             ));
         }
-        vol = vol.mul(width);
+        let log_w = Interval {
+            lo: Interval::ln_lower(width.lo),
+            hi: Interval::ln_upper(width.hi),
+        };
+        log_vol = Interval {
+            lo: if log_vol.lo.is_finite() && log_w.lo.is_finite() {
+                (log_vol.lo + log_w.lo).next_down()
+            } else {
+                f64::NEG_INFINITY
+            },
+            hi: (log_vol.hi + log_w.hi).next_up(),
+        };
 
         // Max of slope * x on [lo, hi] occurs at hi if slope >= 0 else lo.
         let corner = if slope >= 0.0 { hi } else { lo };
@@ -750,17 +958,24 @@ fn crown_cell_mass_bounds(
         return Err(CertVerifyError::new(UncertifiedReason::BoundViolation));
     }
 
-    // Sound lower enclosure of log_target(x) on this cell -> lower bound on integral mass.
+    // Sound lower enclosure of log_target(x) on this cell -> lower bound on integral mass
+    // computed in log-space with outward transcendental envelope applied to BOTH bounds.
     let log_iv = target
         .log_target_interval(&cell.lower, &cell.upper)
         .ok_or_else(|| CertVerifyError::new(UncertifiedReason::NonFiniteInput))?;
-    let density_lo = Interval::exp_lower(log_iv.lo);
-    let mass_lo = (density_lo * vol.lo).next_down().max(0.0);
+    let log_mass_lo = if log_vol.lo.is_finite() {
+        (log_iv.lo + log_vol.lo).next_down()
+    } else {
+        f64::NEG_INFINITY
+    };
+    let mass_lo = (Interval::exp_lower(log_mass_lo) - transcendental_env)
+        .next_down()
+        .max(0.0);
 
-    // Sound upper bound on integral mass: exp(max_{cell}(a_k^T x + c_k)) * vol(cell) + env.
-    let density_hi = Interval::exp_upper(lin_max.hi);
-    let mass_hi = (density_hi * vol.hi).next_up();
-    let mass_hi = (mass_hi + transcendental_env).next_up();
+    // Sound upper bound on integral mass in log-space:
+    // exp(max_{cell}(a_k^T x + c_k) + ln(vol(cell))) + env.
+    let log_mass_hi = (lin_max.hi + log_vol.hi).next_up();
+    let mass_hi = (Interval::exp_upper(log_mass_hi) + transcendental_env).next_up();
     if !mass_lo.is_finite() || !mass_hi.is_finite() {
         return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
     }
@@ -1451,6 +1666,43 @@ fn check_nonconstant_residuals(
     Ok((max_res, error_margin))
 }
 
+/// Verify that the Stein operator `(A g)(x) = p_1(x) g'(x) + p_0(x) g(x)` defines a strictly
+/// normalizable polynomial-potential density `p(x) \propto exp((1 / p_1) * int p_0(x) dx)` on `R`
+/// satisfying the boundary condition `lim_{|x|->inf} g(x) p(x) = 0` for every polynomial `g`:
+/// - `p_1(x)` must be a strictly positive constant polynomial (`deg(p_1) == 0`, `p_1[0] > 0`),
+/// - `p_0(x)` must have odd degree `>= 1` and strictly negative leading coefficient (`< 0.0`).
+fn validate_normalizable_stein_operator(p0: &[f64], p1: &[f64]) -> Result<(), CertVerifyError> {
+    if p0.is_empty() || p1.is_empty() {
+        return Err(CertVerifyError::new(
+            UncertifiedReason::UnnormalizableSteinOperator,
+        ));
+    }
+    if p0.iter().any(|c| !c.is_finite()) || p1.iter().any(|c| !c.is_finite()) {
+        return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
+    }
+
+    let mut deg_p1 = p1.len() - 1;
+    while deg_p1 > 0 && p1[deg_p1] == 0.0 {
+        deg_p1 -= 1;
+    }
+    if deg_p1 != 0 || p1[0] <= 0.0 {
+        return Err(CertVerifyError::new(
+            UncertifiedReason::UnnormalizableSteinOperator,
+        ));
+    }
+
+    let mut deg_p0 = p0.len() - 1;
+    while deg_p0 > 0 && p0[deg_p0] == 0.0 {
+        deg_p0 -= 1;
+    }
+    if deg_p0 == 0 || deg_p0.is_multiple_of(2) || p0[deg_p0] >= 0.0 {
+        return Err(CertVerifyError::new(
+            UncertifiedReason::UnnormalizableSteinOperator,
+        ));
+    }
+    Ok(())
+}
+
 impl SteinSosVerifier {
     /// Verifier identifier stamped into minted certificates.
     pub const VERIFIER_ID: &'static str = "numenomics-core::cert::SteinSosVerifier/v2";
@@ -1506,6 +1758,9 @@ impl SteinSosVerifier {
                 },
             ));
         }
+
+        // Enforce normalizable polynomial-potential target & Stein boundary condition on R.
+        validate_normalizable_stein_operator(&target.stein_p0, &target.stein_p1)?;
 
         let h_poly = poly_from_f64(&target.observable_poly)?;
         let p0_poly = poly_from_f64(&target.stein_p0)?;

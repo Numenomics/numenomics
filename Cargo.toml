@@ -24,7 +24,7 @@ members = [
 
     # Layer 2 — Inference algorithms, GPU kernels, and BridgeStan adapter (+ `numenomics-stan-worker` bin)
     "crates/numenomics-algo",
-    # "crates/numenomics-gpu",
+    "crates/numenomics-gpu",
     "crates/numenomics-stan",
 
     # Layer 3 — Native orchestration facade

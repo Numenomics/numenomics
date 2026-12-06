@@ -8,8 +8,12 @@
 mod math;
 
 pub mod coalescence;
+pub mod crown_os;
+pub mod fep_graph;
+pub mod genbayes;
 pub mod importance;
 pub mod jet_sheaf;
 pub mod levy_curl;
 pub mod nuts;
 pub mod polished_inla;
+pub mod stein_sos;

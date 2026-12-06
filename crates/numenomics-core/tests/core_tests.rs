@@ -534,17 +534,64 @@ fn philox_substreams_are_deterministic_and_independent_across_phases() {
 // 4. Sealed Certificate Verifiers (CROWN-OS* & Stein-SOS)
 // ============================================================================
 
+/// Compactly-supported constant log-density target for testing `CrownOsVerifier` partition and
+/// tamper checks independently of `QuadraticLogTarget`'s Gaussian exterior tail bound.
+#[derive(Debug)]
+struct ConstantBoxTarget {
+    digest: [u8; 32],
+    dim: usize,
+    log_val: f64,
+    exterior_tail: f64,
+}
+
+impl numenomics_core::cert::IntervalBoundTarget for ConstantBoxTarget {
+    fn target_digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn eval_log_density_point(&self, x: &[f64]) -> Option<f64> {
+        if x.len() == self.dim && x.iter().all(|v| v.is_finite()) {
+            Some(self.log_val)
+        } else {
+            None
+        }
+    }
+
+    fn log_target_interval(
+        &self,
+        cell_lower: &[f64],
+        cell_upper: &[f64],
+    ) -> Option<numenomics_core::cert::Interval> {
+        if cell_lower.len() == self.dim && cell_upper.len() == self.dim {
+            Some(numenomics_core::cert::Interval::point(self.log_val))
+        } else {
+            None
+        }
+    }
+
+    fn exterior_tail_upper_bound(
+        &self,
+        _domain_lower: &[f64],
+        _domain_upper: &[f64],
+    ) -> Option<f64> {
+        Some(self.exterior_tail)
+    }
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn crown_os_verifier_mints_valid_and_rejects_tampered() {
     let digest = [0xAB_u8; 32];
     // Constant log_target(x) = 0.0 => exp(log_target(x)) = 1.0 on [0, 1]^2, exact mass = 1.0.
-    let model = Arc::new(QuadraticLogTarget {
-        target_digest: digest,
-        const_term: 0.0,
-        linear: vec![0.0, 0.0],
-        quad_prec: vec![0.0, 0.0],
-        exterior_tail_bound: 0.04,
+    let model = Arc::new(ConstantBoxTarget {
+        digest,
+        dim: 2,
+        log_val: 0.0,
+        exterior_tail: 0.04,
     });
     let target = CrownOsTargetSpec {
         domain_lower: vec![0.0, 0.0],
@@ -656,6 +703,123 @@ fn crown_os_verifier_mints_valid_and_rejects_tampered() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn crown_os_quadratic_tail_bound_subnormal_q_and_log_space_mass_regressions() {
+    use numenomics_core::cert::IntervalBoundTarget;
+
+    // Regression 1 (P0): QuadraticLogTarget on [-0.1, 0.1] MUST compute a genuine box-bound
+    // Gaussian tail ceiling and NEVER certify [0.199, 0.210] for true integral sqrt(2*pi) = 2.50663!
+    let digest = [0x51_u8; 32];
+    let gauss = Arc::new(QuadraticLogTarget {
+        target_digest: digest,
+        const_term: 0.0,
+        linear: vec![0.0],
+        quad_prec: vec![1.0],
+        exterior_tail_bound: 0.01,
+    });
+    let tail_small = gauss
+        .exterior_tail_upper_bound(&[-0.1], &[0.1])
+        .expect("tail bound on [-0.1, 0.1] should be Some");
+    assert!(
+        tail_small > 2.3,
+        "exterior tail on [-0.1, 0.1] must enclose true tail ~2.307, got {tail_small}"
+    );
+    // Box not containing mode 0.0 -> infinite exterior tail!
+    let tail_off_mode = gauss
+        .exterior_tail_upper_bound(&[1.0], &[2.0])
+        .expect("off-mode box should return Some(INFINITY)");
+    assert!(tail_off_mode.is_infinite());
+
+    let forged_small_box = UnverifiedProofArtifact {
+        target_digest: digest,
+        claimed_lower: 0.199,
+        claimed_upper: 0.210,
+        proof_kind: ProofKind::CrownOs,
+        proof_inputs: ProofInputs::CrownOs(CrownOsProofArtifact {
+            domain_lower: vec![-0.1],
+            domain_upper: vec![0.1],
+            cells: vec![CrownOsCell {
+                lower: vec![-0.1],
+                upper: vec![0.1],
+                linear_slope: vec![0.0],
+                linear_intercept: 1e-6,
+                claimed_cell_mass_upper: 0.2001,
+            }],
+            exterior_tail_ceiling: 0.01,
+            transcendental_error_envelope: 1e-9,
+        }),
+    };
+    let spec_small = CrownOsTargetSpec {
+        domain_lower: vec![-0.1],
+        domain_upper: vec![0.1],
+        target: gauss,
+    };
+    let err = verify_proof_artifact(&forged_small_box, &VerificationTarget::CrownOs(&spec_small))
+        .unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::BoundViolation);
+
+    // Regression 2 (P0): Subnormal q = 2^-1074 at x = 1e154 must NOT round 0.5*q to 0 before enclosing!
+    let q_subnormal = f64::from_bits(1); // 2^-1074
+    let subnormal_target = QuadraticLogTarget {
+        target_digest: [0x52; 32],
+        const_term: 0.0,
+        linear: vec![0.0],
+        quad_prec: vec![q_subnormal],
+        exterior_tail_bound: 0.0,
+    };
+    let x = 1e154_f64;
+    let iv = subnormal_target
+        .log_target_interval(&[x], &[x])
+        .expect("subnormal quadratic interval should be finite");
+    // True value: -0.5 * 2^-1074 * 1e308 ≈ -2.4703282292062327e-16
+    let true_log_term = -2.470_328_229_206_232_7e-16_f64;
+    assert!(
+        iv.lo <= true_log_term && iv.hi >= true_log_term,
+        "interval [{}, {}] failed to enclose true log term {true_log_term}",
+        iv.lo,
+        iv.hi
+    );
+
+    // Regression 3 (P2): Log-space cell mass handles high log-density (720) on tiny width (e^-100).
+    let log_space_digest = [0x53; 32];
+    let hi_density = Arc::new(ConstantBoxTarget {
+        digest: log_space_digest,
+        dim: 1,
+        log_val: 720.0,
+        exterior_tail: 0.0,
+    });
+    let width = (-100.0_f64).exp();
+    let true_mass = 620.0_f64.exp();
+    let hi_spec = CrownOsTargetSpec {
+        domain_lower: vec![0.0],
+        domain_upper: vec![width],
+        target: hi_density,
+    };
+    let hi_artifact = UnverifiedProofArtifact {
+        target_digest: log_space_digest,
+        claimed_lower: true_mass * 0.99,
+        claimed_upper: true_mass * 1.01,
+        proof_kind: ProofKind::CrownOs,
+        proof_inputs: ProofInputs::CrownOs(CrownOsProofArtifact {
+            domain_lower: vec![0.0],
+            domain_upper: vec![width],
+            cells: vec![CrownOsCell {
+                lower: vec![0.0],
+                upper: vec![width],
+                linear_slope: vec![0.0],
+                linear_intercept: 720.0 + 1e-9,
+                claimed_cell_mass_upper: true_mass * 1.005,
+            }],
+            exterior_tail_ceiling: 0.0,
+            transcendental_error_envelope: 0.0,
+        }),
+    };
+    let cert = verify_proof_artifact(&hi_artifact, &VerificationTarget::CrownOs(&hi_spec))
+        .expect("log-space cell mass should certify exp(720) * exp(-100) without overflow");
+    assert!(cert.verified_lower() <= true_mass && true_mass <= cert.verified_upper());
+}
+
+#[test]
 fn stein_sos_verifier_mints_valid_and_rejects_tampered() {
     let digest = [0xCD_u8; 32];
     // Standard normal Stein operator: (A g)(x) = 1 * g'(x) + (-x) * g(x).
@@ -738,6 +902,63 @@ fn stein_sos_verifier_mints_valid_and_rejects_tampered() {
         SteinSosVerifier.verify(&non_tri, &target),
         GuaranteeLevel::Uncertified {
             reason: UncertifiedReason::NonPsdGramMatrix
+        }
+    );
+}
+
+#[test]
+fn stein_sos_verifier_rejects_unnormalizable_stein_operators() {
+    let digest = [0xCE_u8; 32];
+    // Astra's exact P0 counterexample: p_1(x) = 1, p_0(x) = +x => p(x) = exp(+x^2/2) (divergent!).
+    // Algebraic identity: h(x) - (-1) = x^2 + 1 = A(x) holds identically, yet E[x^2] = -1 is impossible!
+    let bad_target = SteinSosTargetSpec {
+        target_digest: digest,
+        observable_poly: vec![0.0, 0.0, 1.0],
+        stein_p0: vec![0.0, 1.0],
+        stein_p1: vec![1.0],
+        abs_moment_bounds: vec![],
+    };
+    let forged_artifact = UnverifiedProofArtifact {
+        target_digest: digest,
+        claimed_lower: -1.1,
+        claimed_upper: -0.9,
+        proof_kind: ProofKind::SteinSos,
+        proof_inputs: ProofInputs::SteinSos(SteinSosProofArtifact {
+            lower_proof: SteinSosSideProof {
+                g_coeffs: vec![0.0, 1.0],
+                gram_dim: 1,
+                gram_cholesky_lower: vec![0.0],
+            },
+            upper_proof: SteinSosSideProof {
+                g_coeffs: vec![0.0, -1.0],
+                gram_dim: 1,
+                gram_cholesky_lower: vec![0.0],
+            },
+            tolerance: 1e-12,
+        }),
+    };
+    let err = verify_proof_artifact(&forged_artifact, &VerificationTarget::SteinSos(&bad_target))
+        .unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::UnnormalizableSteinOperator);
+
+    // Even-degree p_0(x) = -x^2 => V(x) = x^3/3 diverges to -inf as x -> -inf -> rejected!
+    let mut even_deg = bad_target.clone();
+    even_deg.stein_p0 = vec![0.0, 0.0, -1.0];
+    assert_eq!(
+        SteinSosVerifier.verify(&forged_artifact, &even_deg),
+        GuaranteeLevel::Uncertified {
+            reason: UncertifiedReason::UnnormalizableSteinOperator
+        }
+    );
+
+    // Non-constant p_1(x) = 1 + x -> rejected!
+    let mut non_const_p1 = bad_target;
+    non_const_p1.stein_p0 = vec![0.0, -1.0];
+    non_const_p1.stein_p1 = vec![1.0, 1.0];
+    assert_eq!(
+        SteinSosVerifier.verify(&forged_artifact, &non_const_p1),
+        GuaranteeLevel::Uncertified {
+            reason: UncertifiedReason::UnnormalizableSteinOperator
         }
     );
 }

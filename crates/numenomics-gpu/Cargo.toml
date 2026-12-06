@@ -1,0 +1,22 @@
+[package]
+name = "numenomics-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+cuda = ["dep:cudarc", "cudarc/cuda-12000"]
+
+[dependencies]
+numenomics-core = { path = "../numenomics-core" }
+numenomics-diag = { path = "../numenomics-diag" }
+cudarc = { workspace = true, optional = true }
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
