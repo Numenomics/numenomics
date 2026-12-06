@@ -1,0 +1,12 @@
+//! Layer 0 (`numenomics-core`): WASM-clean core traits, bound plan validation,
+//! portable `Philox-4x32-10` RNG, type-paired results, sealed pure-Rust certificate
+//! verifiers, and exact-truth golden targets.
+//!
+//! Zero OS threads, filesystem, sockets, `libloading`, GPU runtimes, BLAS/LAPACK, or `std::time`.
+
+pub mod cert;
+pub mod golden;
+pub mod oracle;
+pub mod plan;
+pub mod result;
+pub mod rng;

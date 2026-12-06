@@ -1,0 +1,891 @@
+use std::sync::Arc;
+
+use numenomics_core::cert::{
+    CertificateVerifier, CrownOsCell, CrownOsProofArtifact, CrownOsTargetSpec, CrownOsVerifier,
+    GuaranteeLevel, ProofInputs, ProofKind, SteinSosProofArtifact, SteinSosTargetSpec,
+    SteinSosVerifier, UncertifiedReason, UnverifiedProofArtifact, VerificationTarget,
+    verify_proof_artifact,
+};
+use numenomics_core::golden::{
+    CorrelatedGaussian, NealsFunnel, Rosenbrock2D, StandardNormal, StudentT,
+};
+use numenomics_core::oracle::{
+    BatchLogDensityEvaluator, CapabilitySet, CoordinateSpace, DensityEvaluator, DensityOracle,
+    DensitySemantics, DerivativeSource, EvalOutcome, ExecutionAffinity, GradEvaluator,
+    HessianEvaluator, HvpEvaluator, Jet4, LocalOracle, NormalizationProvenance, OracleDescriptor,
+    OracleError, OracleKind, ReferenceMeasure, SimulatorEvaluator, SimulatorOracle,
+    SimulatorSemantics, SyncOracle, TaylorJet4Evaluator, jet4_from_derivatives,
+    jet4_to_derivatives,
+};
+use numenomics_core::plan::{
+    DeviceProfile, ExecutionDevice, ExecutionPrecision, InferencePlan, LowPrecision,
+    PlanValidationError, PreparedParallelRun, PreparedRun,
+};
+use numenomics_core::result::{
+    CertificateDiagnostics, ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultError,
+    ResultPayload, RhatStatus, RunProvenance,
+};
+use numenomics_core::rng::{PhaseDomain, Philox4x32, RNG_SPEC_ID, Substream};
+
+// ============================================================================
+// 1. Borrowed-slice local oracle compile-pass & execution fixture (ZERO E0521!)
+// ============================================================================
+
+struct BorrowedSliceGaussian<'d> {
+    mean: &'d [f64],
+}
+
+struct BorrowedSliceGaussianEval<'a> {
+    mean: &'a [f64],
+}
+
+impl LocalOracle for BorrowedSliceGaussian<'_> {
+    fn descriptor(&self) -> OracleDescriptor {
+        OracleDescriptor {
+            name: "BorrowedSliceGaussian".to_owned(),
+            dim: self.mean.len(),
+            kind: OracleKind::Density(DensitySemantics::exact_lebesgue()),
+            affinity: ExecutionAffinity::CallerThreadOnly,
+            capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
+            grad_source: Some(DerivativeSource::Analytical),
+            hessian_source: None,
+            param_names: vec![],
+        }
+    }
+}
+
+impl DensityOracle for BorrowedSliceGaussian<'_> {
+    type Evaluator<'a>
+        = BorrowedSliceGaussianEval<'a>
+    where
+        Self: 'a;
+
+    fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+        Ok(BorrowedSliceGaussianEval { mean: self.mean })
+    }
+}
+
+impl DensityEvaluator for BorrowedSliceGaussianEval<'_> {
+    fn dim(&self) -> usize {
+        self.mean.len()
+    }
+
+    fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+        let sq: f64 = theta
+            .iter()
+            .zip(self.mean.iter())
+            .map(|(x, m)| (x - m) * (x - m))
+            .sum();
+        Ok(EvalOutcome::Finite(-0.5 * sq))
+    }
+}
+
+impl GradEvaluator for BorrowedSliceGaussianEval<'_> {
+    fn log_density_grad(
+        &mut self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        let mut sq = 0.0;
+        for ((g, &x), &m) in grad_out.iter_mut().zip(theta.iter()).zip(self.mean.iter()) {
+            let d = x - m;
+            *g = -d;
+            sq += d * d;
+        }
+        Ok(EvalOutcome::Finite(-0.5 * sq))
+    }
+}
+
+/// Concrete-lifetime local kernel (NO HRTB -> ZERO E0521 on borrowed-slice oracles).
+#[allow(clippy::needless_pass_by_value)]
+fn run_local_grad_step<'o, O>(
+    run: PreparedRun<'o, O, InferencePlan>,
+    theta: &[f64],
+) -> Result<(f64, Vec<f64>), OracleError>
+where
+    O: DensityOracle,
+    O::Evaluator<'o>: GradEvaluator,
+{
+    let mut eval = run.oracle().acquire_evaluator()?;
+    let mut grad = vec![0.0; eval.dim()];
+    let EvalOutcome::Finite(lp) = eval.log_density_grad(theta, &mut grad)? else {
+        return Err(OracleError::DomainError {
+            message: "outside support".to_owned(),
+        });
+    };
+    Ok((lp, grad))
+}
+
+/// Reborrow variant `'o: 'run` for multi-phase execution on `&'run PreparedRun<'o, O, M>`.
+fn run_local_grad_step_borrowed<'o, 'run, O>(
+    run: &'run PreparedRun<'o, O, InferencePlan>,
+    theta: &[f64],
+) -> Result<(f64, Vec<f64>), OracleError>
+where
+    'o: 'run,
+    O: DensityOracle,
+    O::Evaluator<'run>: GradEvaluator,
+{
+    let mut eval = run.oracle().acquire_evaluator()?;
+    let mut grad = vec![0.0; eval.dim()];
+    let EvalOutcome::Finite(lp) = eval.log_density_grad(theta, &mut grad)? else {
+        return Err(OracleError::DomainError {
+            message: "outside support".to_owned(),
+        });
+    };
+    Ok((lp, grad))
+}
+
+/// Parallel worker kernel bounding `O::WorkerEvaluator: GradEvaluator`.
+#[allow(clippy::needless_pass_by_value)]
+fn run_parallel_grad_step<O>(
+    run: PreparedParallelRun<'_, O, InferencePlan>,
+    theta: &[f64],
+) -> Result<(f64, Vec<f64>), OracleError>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator,
+{
+    let mut eval = run.oracle().spawn_worker_evaluator()?;
+    let mut grad = vec![0.0; eval.dim()];
+    let EvalOutcome::Finite(lp) = eval.log_density_grad(theta, &mut grad)? else {
+        return Err(OracleError::DomainError {
+            message: "outside support".to_owned(),
+        });
+    };
+    Ok((lp, grad))
+}
+
+#[test]
+fn borrowed_slice_local_oracle_compiles_and_runs_without_e0521() {
+    let local_mean = vec![1.0, -2.0, 3.5];
+    let oracle = BorrowedSliceGaussian { mean: &local_mean };
+    let plan = InferencePlan::nuts(2, 100, 200, 42);
+    let device = ExecutionDevice::cpu();
+
+    let prepared = plan.prepare(&oracle, &device).expect("local prepare");
+    let (lp1, g1) = run_local_grad_step_borrowed(&prepared, &[2.0, -2.0, 3.5]).unwrap();
+    assert!((lp1 - (-0.5)).abs() < 1e-12);
+    assert_eq!(g1, vec![-1.0, 0.0, 0.0]);
+
+    let (lp2, g2) = run_local_grad_step(prepared, &[1.0, -2.0, 3.5]).unwrap();
+    assert!(lp2.abs() < 1e-12);
+    assert_eq!(g2, vec![0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn sync_oracle_parallel_prepare_and_worker_eval() {
+    let target = StandardNormal::new(3);
+    let plan = InferencePlan::nuts(4, 100, 200, 7);
+    let prepared = plan
+        .prepare_parallel(&target, &ExecutionDevice::cpu())
+        .expect("parallel prepare");
+    let (lp, grad) = run_parallel_grad_step(prepared, &[1.0, -1.0, 0.0]).unwrap();
+    assert!(lp.is_finite());
+    assert_eq!(grad, vec![-1.0, 1.0, 0.0]);
+}
+
+// ============================================================================
+// 2. Non-bypassable Plan Validation Gates
+// ============================================================================
+
+struct CustomDescriptorOracle {
+    desc: OracleDescriptor,
+}
+
+struct DummyEval(usize);
+
+impl LocalOracle for CustomDescriptorOracle {
+    fn descriptor(&self) -> OracleDescriptor {
+        self.desc.clone()
+    }
+}
+
+impl DensityOracle for CustomDescriptorOracle {
+    type Evaluator<'a> = DummyEval;
+
+    fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+        Ok(DummyEval(self.desc.dim))
+    }
+}
+
+impl SyncOracle for CustomDescriptorOracle {
+    type WorkerEvaluator = DummyEval;
+
+    fn spawn_worker_evaluator(&self) -> Result<Self::WorkerEvaluator, OracleError> {
+        Ok(DummyEval(self.desc.dim))
+    }
+}
+
+impl DensityEvaluator for DummyEval {
+    fn dim(&self) -> usize {
+        self.0
+    }
+
+    fn log_density(&mut self, _theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+        Ok(EvalOutcome::Finite(0.0))
+    }
+}
+
+struct PureSimulatorOracle;
+struct PureSimEval;
+
+impl LocalOracle for PureSimulatorOracle {
+    fn descriptor(&self) -> OracleDescriptor {
+        OracleDescriptor {
+            name: "PureSim".to_owned(),
+            dim: 2,
+            kind: OracleKind::SimulatorOnly(SimulatorSemantics {
+                param_dim: 2,
+                data_dim: 4,
+                supports_conditioning: true,
+            }),
+            affinity: ExecutionAffinity::CallerThreadOnly,
+            capabilities: CapabilitySet::SIMULATOR | CapabilitySet::CONDITIONABLE,
+            grad_source: None,
+            hessian_source: None,
+            param_names: vec![],
+        }
+    }
+}
+
+impl SimulatorOracle for PureSimulatorOracle {
+    type Simulator<'a> = PureSimEval;
+    type Conditioned = Vec<f64>;
+
+    fn acquire_simulator(&self) -> Result<Self::Simulator<'_>, OracleError> {
+        Ok(PureSimEval)
+    }
+
+    fn condition_on(&self, y_obs: &[f64]) -> Result<Self::Conditioned, OracleError> {
+        Ok(y_obs.to_vec())
+    }
+}
+
+impl SimulatorEvaluator for PureSimEval {
+    fn param_dim(&self) -> usize {
+        2
+    }
+
+    fn data_dim(&self) -> usize {
+        4
+    }
+
+    fn sample_prior(
+        &mut self,
+        substream: &mut Substream,
+        theta_out: &mut [f64],
+    ) -> Result<(), OracleError> {
+        substream.fill_normal_f64(theta_out);
+        Ok(())
+    }
+
+    fn simulate_data(
+        &mut self,
+        theta: &[f64],
+        substream: &mut Substream,
+        y_out: &mut [f64],
+    ) -> Result<(), OracleError> {
+        for (i, y) in y_out.iter_mut().enumerate() {
+            *y = theta[i % theta.len()] + substream.normal_f64();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn plan_rejects_fp64_on_gpu_wgpu() {
+    let target = StandardNormal::new(2);
+    let plan = InferencePlan::nuts(2, 50, 100, 1);
+    let err = plan
+        .prepare(&target, &ExecutionDevice::gpu_wgpu())
+        .unwrap_err();
+    assert_eq!(
+        err,
+        PlanValidationError::Fp64UnsupportedOnDevice {
+            device: DeviceProfile::GpuWgpu
+        }
+    );
+}
+
+#[test]
+fn plan_rejects_bf16_on_cuda_cc75_and_accepts_cc80() {
+    let target = StandardNormal::new(2);
+    let plan = InferencePlan::nuts(2, 50, 100, 1).with_precision(
+        ExecutionPrecision::MixedDraftFp64Verify {
+            draft: LowPrecision::Bf16,
+        },
+    );
+
+    let err = plan
+        .prepare(&target, &ExecutionDevice::gpu_cuda(7, 5))
+        .unwrap_err();
+    assert_eq!(
+        err,
+        PlanValidationError::Bf16RequiresCc80 {
+            cc_major: 7,
+            cc_minor: 5
+        }
+    );
+
+    assert!(
+        plan.prepare(&target, &ExecutionDevice::gpu_cuda(8, 0))
+            .is_ok()
+    );
+}
+
+#[test]
+fn plan_rejects_counting_measure_on_nuts() {
+    let discrete = CustomDescriptorOracle {
+        desc: OracleDescriptor {
+            name: "DiscretePoisson".to_owned(),
+            dim: 2,
+            kind: OracleKind::Density(DensitySemantics {
+                reference_measure: ReferenceMeasure::Counting,
+                coordinate_space: CoordinateSpace::UnconstrainedEuclidean,
+                normalization: NormalizationProvenance::Exact,
+                includes_jacobian: true,
+            }),
+            affinity: ExecutionAffinity::ConcurrentWorkers,
+            capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
+            grad_source: Some(DerivativeSource::Analytical),
+            hessian_source: None,
+            param_names: vec![],
+        },
+    };
+    let plan = InferencePlan::nuts(2, 10, 20, 1);
+    let err = plan.prepare(&discrete, &ExecutionDevice::cpu()).unwrap_err();
+    assert_eq!(
+        err,
+        PlanValidationError::IncompatibleReferenceMeasure {
+            required: ReferenceMeasure::Lebesgue,
+            actual: ReferenceMeasure::Counting,
+        }
+    );
+}
+
+#[test]
+fn plan_rejects_absolute_evidence_on_unknown_and_unnormalized() {
+    let plan = InferencePlan::absolute_evidence(100, 1);
+
+    for norm in [
+        NormalizationProvenance::Unknown,
+        NormalizationProvenance::Unnormalized,
+    ] {
+        let oracle = CustomDescriptorOracle {
+            desc: OracleDescriptor {
+                name: "UnnormTarget".to_owned(),
+                dim: 2,
+                kind: OracleKind::Density(DensitySemantics {
+                    reference_measure: ReferenceMeasure::Lebesgue,
+                    coordinate_space: CoordinateSpace::UnconstrainedEuclidean,
+                    normalization: norm,
+                    includes_jacobian: true,
+                }),
+                affinity: ExecutionAffinity::ConcurrentWorkers,
+                capabilities: CapabilitySet::LOG_DENSITY,
+                grad_source: None,
+                hessian_source: None,
+                param_names: vec![],
+            },
+        };
+        let err = plan.prepare(&oracle, &ExecutionDevice::cpu()).unwrap_err();
+        assert!(matches!(
+            err,
+            PlanValidationError::IncompatibleDensitySemantics { .. }
+        ));
+    }
+
+    // Exact normalization succeeds!
+    assert!(
+        plan.prepare(&StandardNormal::new(2), &ExecutionDevice::cpu())
+            .is_ok()
+    );
+}
+
+#[test]
+fn plan_rejects_density_on_simulator_only_and_accepts_sbi() {
+    let sim = PureSimulatorOracle;
+    let nuts = InferencePlan::nuts(2, 10, 20, 1);
+    let err = nuts
+        .check_compatibility(&sim.descriptor(), &ExecutionDevice::cpu())
+        .unwrap_err();
+    assert_eq!(err, PlanValidationError::DensityOracleRequired);
+
+    let sbi = InferencePlan::sbi(100, 42);
+    let prepared = sbi
+        .prepare_simulator(&sim, &ExecutionDevice::cpu())
+        .expect("sbi prepare");
+    let mut s = prepared.oracle().acquire_simulator().unwrap();
+    let mut rng = Substream::new(42, PhaseDomain::Production, 0, 0);
+    let mut theta = [0.0; 2];
+    let mut y = [0.0; 4];
+    s.sample_prior(&mut rng, &mut theta).unwrap();
+    s.simulate_data(&theta, &mut rng, &mut y).unwrap();
+    assert!(y.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn prepare_parallel_rejects_caller_thread_only_and_serialized() {
+    let plan = InferencePlan::nuts(4, 10, 20, 1);
+    for affinity in [
+        ExecutionAffinity::CallerThreadOnly,
+        ExecutionAffinity::AnyThreadSerialized,
+    ] {
+        let oracle = CustomDescriptorOracle {
+            desc: OracleDescriptor {
+                name: "NonConcurrent".to_owned(),
+                dim: 2,
+                kind: OracleKind::Density(DensitySemantics::exact_lebesgue()),
+                affinity,
+                capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
+                grad_source: Some(DerivativeSource::Analytical),
+                hessian_source: None,
+                param_names: vec![],
+            },
+        };
+        let err = plan
+            .prepare_parallel(&oracle, &ExecutionDevice::cpu())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PlanValidationError::AffinityViolation {
+                required: ExecutionAffinity::ConcurrentWorkers,
+                actual: affinity,
+            }
+        );
+    }
+}
+
+// ============================================================================
+// 3. Philox-4x32-10 Reference Test Vectors & PhaseDomain Independence
+// ============================================================================
+
+#[test]
+fn philox4x32_10_salmon_2011_reference_vectors() {
+    // Random123 kat_vectors for philox4x32_10:
+    // 1. All zeros
+    assert_eq!(
+        Philox4x32::block([0, 0, 0, 0], [0, 0]),
+        [0x6627_e8d5, 0xe169_c58d, 0xbc57_ac4c, 0x9b00_dbd8]
+    );
+    // 2. All 0xffffffff
+    assert_eq!(
+        Philox4x32::block([0xffff_ffff; 4], [0xffff_ffff; 2]),
+        [0x408f_276d, 0x41c8_3b0e, 0xa20b_c7c6, 0x6d54_51fd]
+    );
+    // 3. Digits of pi
+    assert_eq!(
+        Philox4x32::block(
+            [0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344],
+            [0xa409_3822, 0x299f_31d0]
+        ),
+        [0xd16c_fe09, 0x94fd_cceb, 0x5001_e420, 0x2412_6ea1]
+    );
+}
+
+#[test]
+fn philox_substreams_are_deterministic_and_independent_across_phases() {
+    let phases = [
+        PhaseDomain::Pilot,
+        PhaseDomain::Production,
+        PhaseDomain::Resampling,
+        PhaseDomain::CoupledPair,
+        PhaseDomain::StanModelConstruction,
+        PhaseDomain::StanGeneratedQuantities,
+    ];
+    let mut first_words = Vec::new();
+    for &phase in &phases {
+        let mut s1 = Substream::new(12345, phase, 0, 0);
+        let mut s2 = Substream::new(12345, phase, 0, 0);
+        let w1 = s1.next_u64();
+        let w2 = s2.next_u64();
+        assert_eq!(w1, w2, "same address must be bit-identical");
+        first_words.push(w1);
+    }
+    // All 6 phase domains produce distinct outputs.
+    for i in 0..first_words.len() {
+        for j in (i + 1)..first_words.len() {
+            assert_ne!(first_words[i], first_words[j]);
+        }
+    }
+
+    // Check open-interval uniforms and standard normal moments.
+    let mut rng = Substream::new(99, PhaseDomain::Production, 1, 0);
+    let n = 10_000;
+    let mut sum = 0.0;
+    let mut sum_sq = 0.0;
+    for _ in 0..n {
+        let u = rng.uniform_f64();
+        assert!(u > 0.0 && u < 1.0);
+        let z = rng.normal_f64();
+        assert!(z.is_finite());
+        sum += z;
+        sum_sq += z * z;
+    }
+    let mean = sum / f64::from(n);
+    let var = sum_sq / f64::from(n) - mean * mean;
+    assert!(mean.abs() < 0.05, "normal mean={mean}");
+    assert!((var - 1.0).abs() < 0.08, "normal var={var}");
+}
+
+// ============================================================================
+// 4. Sealed Certificate Verifiers (CROWN-OS* & Stein-SOS)
+// ============================================================================
+
+#[test]
+fn crown_os_verifier_mints_valid_and_rejects_tampered() {
+    let digest = [0xAB_u8; 32];
+    let target = CrownOsTargetSpec {
+        target_digest: digest,
+        domain_lower: vec![0.0, 0.0],
+        domain_upper: vec![1.0, 1.0],
+        min_mass_lower: 0.0,
+    };
+
+    // Split [0, 1]^2 into two disjoint halves: [0, 0.5] x [0, 1] and [0.5, 1] x [0, 1].
+    // Constant density upper bound 1.0 on each cell => volume 0.5, mass upper 0.51 (with headroom).
+    let valid_artifact = UnverifiedProofArtifact {
+        target_digest: digest,
+        claimed_lower: 0.0,
+        claimed_upper: 1.15,
+        proof_kind: ProofKind::CrownOs,
+        proof_inputs: ProofInputs::CrownOs(CrownOsProofArtifact {
+            domain_lower: vec![0.0, 0.0],
+            domain_upper: vec![1.0, 1.0],
+            cells: vec![
+                CrownOsCell {
+                    lower: vec![0.0, 0.0],
+                    upper: vec![0.5, 1.0],
+                    linear_slope: vec![0.0, 0.0],
+                    linear_intercept: 1.0,
+                    claimed_cell_mass_upper: 0.52,
+                },
+                CrownOsCell {
+                    lower: vec![0.5, 0.0],
+                    upper: vec![1.0, 1.0],
+                    linear_slope: vec![0.0, 0.0],
+                    linear_intercept: 1.0,
+                    claimed_cell_mass_upper: 0.52,
+                },
+            ],
+            exterior_tail_ceiling: 0.05,
+            transcendental_error_envelope: 1e-6,
+        }),
+    };
+
+    // JSON round-trip yields UnverifiedProofArtifact, then verify_proof_artifact mints VerifiedCertificate.
+    let json = serde_json::to_string(&valid_artifact).unwrap();
+    let roundtrip: UnverifiedProofArtifact = serde_json::from_str(&json).unwrap();
+    let cert = verify_proof_artifact(&roundtrip, &VerificationTarget::CrownOs(&target))
+        .expect("valid CROWN-OS* artifact should mint VerifiedCertificate");
+    assert_eq!(cert.verifier_id(), CrownOsVerifier::VERIFIER_ID);
+    assert!(cert.verified_upper() <= 1.15);
+
+    // Tamper 1: drop second cell -> UncoveredDomainPartition
+    let mut uncovered = valid_artifact.clone();
+    if let ProofInputs::CrownOs(ref mut p) = uncovered.proof_inputs {
+        p.cells.pop();
+    }
+    let err = verify_proof_artifact(&uncovered, &VerificationTarget::CrownOs(&target)).unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::UncoveredDomainPartition);
+
+    // Tamper 2: understate claimed_upper -> BoundViolation
+    let mut understated = valid_artifact.clone();
+    understated.claimed_upper = 0.8;
+    let err =
+        verify_proof_artifact(&understated, &VerificationTarget::CrownOs(&target)).unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::BoundViolation);
+
+    // Tamper 3: overlapping cells -> OverlappingOrInvalidCell
+    let mut overlapping = valid_artifact.clone();
+    if let ProofInputs::CrownOs(ref mut p) = overlapping.proof_inputs {
+        p.cells[1].lower[0] = 0.25;
+    }
+    let err =
+        verify_proof_artifact(&overlapping, &VerificationTarget::CrownOs(&target)).unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::OverlappingOrInvalidCell);
+
+    // Tamper 4: wrong target digest -> TargetDigestMismatch
+    let mut bad_digest = valid_artifact;
+    bad_digest.target_digest = [0x00_u8; 32];
+    assert_eq!(
+        CrownOsVerifier.verify(&bad_digest, &target),
+        GuaranteeLevel::Uncertified {
+            reason: UncertifiedReason::TargetDigestMismatch
+        }
+    );
+}
+
+#[test]
+fn stein_sos_verifier_mints_valid_and_rejects_tampered() {
+    let digest = [0xCD_u8; 32];
+    // L = [[1, 0], [2, 1]] => G = L L^T = [[1, 2], [2, 5]]
+    // m(x)^T G m(x) = G_00 + (G_01 + G_10) x + G_11 x^2 = 1 + 4x + 5x^2.
+    let target = SteinSosTargetSpec {
+        target_digest: digest,
+        target_poly_coeffs: vec![1.0, 4.0, 5.0],
+    };
+
+    let valid_artifact = UnverifiedProofArtifact {
+        target_digest: digest,
+        claimed_lower: 0.99,
+        claimed_upper: 1.01,
+        proof_kind: ProofKind::SteinSos,
+        proof_inputs: ProofInputs::SteinSos(SteinSosProofArtifact {
+            gram_dim: 2,
+            gram_cholesky_lower: vec![1.0, 0.0, 2.0, 1.0],
+            dual_poly_coeffs: vec![1.0, 4.0, 5.0],
+            tolerance: 1e-12,
+            verified_lower_candidate: 1.0,
+            verified_upper_candidate: 1.0,
+        }),
+    };
+
+    let cert = verify_proof_artifact(&valid_artifact, &VerificationTarget::SteinSos(&target))
+        .expect("valid Stein-SOS proof should mint VerifiedCertificate");
+    assert_eq!(cert.verifier_id(), SteinSosVerifier::VERIFIER_ID);
+    assert_eq!(cert.residual_margin(), 0.0);
+
+    // Tamper 1: perturb a single Gram entry by 1e-6 -> ResidualExceedsMargin
+    let mut perturbed = valid_artifact.clone();
+    if let ProofInputs::SteinSos(ref mut p) = perturbed.proof_inputs {
+        p.gram_cholesky_lower[3] += 1e-6;
+    }
+    let err = verify_proof_artifact(&perturbed, &VerificationTarget::SteinSos(&target)).unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::ResidualExceedsMargin);
+
+    // Tamper 2: negative diagonal in L (non-PSD factor) -> NonPsdGramMatrix
+    let mut bad_psd = valid_artifact.clone();
+    if let ProofInputs::SteinSos(ref mut p) = bad_psd.proof_inputs {
+        p.gram_cholesky_lower[0] = -1.0;
+    }
+    let err = verify_proof_artifact(&bad_psd, &VerificationTarget::SteinSos(&target)).unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::NonPsdGramMatrix);
+
+    // Tamper 3: non-zero upper triangle in L -> NonPsdGramMatrix
+    let mut non_tri = valid_artifact;
+    if let ProofInputs::SteinSos(ref mut p) = non_tri.proof_inputs {
+        p.gram_cholesky_lower[1] = 0.5;
+    }
+    assert_eq!(
+        SteinSosVerifier.verify(&non_tri, &target),
+        GuaranteeLevel::Uncertified {
+            reason: UncertifiedReason::NonPsdGramMatrix
+        }
+    );
+}
+
+// ============================================================================
+// 5. Type-paired InferenceResult & Column-major ChainDrawsArchive
+// ============================================================================
+
+#[test]
+fn inference_result_enforces_guarantee_and_archive_layout() {
+    // 2 draws x 2 chains x 2 params = 8 elements in column-major order.
+    let buf: Arc<[f64]> = Arc::from([1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]);
+    let archive = ChainDrawsArchive::new(2, 2, 2, vec!["a".into(), "b".into()], buf, None).unwrap();
+    assert_eq!(archive.get(0, 0, 0), Some(1.0));
+    assert_eq!(archive.get(1, 0, 0), Some(2.0));
+    assert_eq!(archive.get(0, 1, 0), Some(3.0));
+    assert_eq!(archive.get(1, 1, 1), Some(40.0));
+
+    // Wrong length rejected.
+    let bad = ChainDrawsArchive::new(2, 2, 2, vec![], Arc::from([1.0, 2.0]), None);
+    assert!(matches!(bad, Err(ResultError::BufferLengthMismatch { .. })));
+
+    // Mint a real VerifiedCertificate and verify InferenceResult rejects pairing it with ChainDraws.
+    let digest = [1_u8; 32];
+    let target = SteinSosTargetSpec {
+        target_digest: digest,
+        target_poly_coeffs: vec![1.0],
+    };
+    let artifact = UnverifiedProofArtifact {
+        target_digest: digest,
+        claimed_lower: 0.9,
+        claimed_upper: 1.1,
+        proof_kind: ProofKind::SteinSos,
+        proof_inputs: ProofInputs::SteinSos(SteinSosProofArtifact {
+            gram_dim: 1,
+            gram_cholesky_lower: vec![1.0],
+            dual_poly_coeffs: vec![1.0],
+            tolerance: 1e-12,
+            verified_lower_candidate: 1.0,
+            verified_upper_candidate: 1.0,
+        }),
+    };
+    let cert = verify_proof_artifact(&artifact, &VerificationTarget::SteinSos(&target)).unwrap();
+
+    let prov = RunProvenance {
+        method_name: "Stein-SOS".to_owned(),
+        oracle_name: "Test".to_owned(),
+        device_profile: DeviceProfile::Cpu,
+        execution_precision: ExecutionPrecision::Fp64,
+        rng_spec: RNG_SPEC_ID.to_owned(),
+        root_seed: 1,
+        gil_bound: false,
+        notes: vec![],
+    };
+
+    // Certified + CertifiedBound enclosing [verified_lower, verified_upper] succeeds.
+    let ok_res = InferenceResult::new(
+        prov.clone(),
+        GuaranteeLevel::Certified(Box::new(cert.clone())),
+        ResultPayload::CertifiedBound {
+            lower: 0.9,
+            upper: 1.1,
+            diagnostics: CertificateDiagnostics {
+                verifier_id: cert.verifier_id().to_owned(),
+                residual_margin: 0.0,
+                coverage_ratio: 1.0,
+            },
+        },
+    );
+    assert!(ok_res.is_ok());
+
+    // Certified + ChainDraws is rejected!
+    let bad_res = InferenceResult::new(
+        prov,
+        GuaranteeLevel::Certified(Box::new(cert)),
+        ResultPayload::ChainDraws {
+            data: archive,
+            diagnostics: ChainDiagnostics {
+                split_rank_rhat: vec![1.0, 1.0],
+                rhat_status: vec![RhatStatus::Finite, RhatStatus::Finite],
+                ess_bulk: vec![100.0, 100.0],
+                ess_tail: vec![100.0, 100.0],
+                mcse: vec![0.01, 0.01],
+                e_bfmi: vec![1.0, 1.0],
+                n_divergent: 0,
+            },
+        },
+    );
+    assert!(matches!(
+        bad_res,
+        Err(ResultError::GuaranteePayloadMismatch { .. })
+    ));
+}
+
+// ============================================================================
+// 6. Golden Targets & Jet4 Factorial Convention
+// ============================================================================
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn golden_targets_gradients_and_jets_match_finite_differences() {
+    let eps = 1e-6;
+
+    // StandardNormal: grad, hvp, hessian, batch, jet4
+    let sn = StandardNormal::new(2);
+    let mut ev = sn.acquire_evaluator().unwrap();
+    let theta = [1.5, -0.5];
+    let mut g = [0.0; 2];
+    let mut h = [0.0; 4];
+    let mut hvp = [0.0; 2];
+    let EvalOutcome::Finite(lp) = ev.log_density_hessian(&theta, &mut g, &mut h).unwrap() else {
+        panic!("expected finite");
+    };
+    assert!(lp.is_finite());
+    assert_eq!(g, [-1.5, 0.5]);
+    assert_eq!(h, [-1.0, 0.0, 0.0, -1.0]);
+    ev.log_density_hvp(&theta, &[2.0, -3.0], &mut hvp).unwrap();
+    assert_eq!(hvp, [-2.0, 3.0]);
+
+    let mut jet: Jet4 = [0.0; 5];
+    ev.log_density_jet4_affine(&theta, &[1.0, 2.0], &mut jet)
+        .unwrap();
+    assert!((jet[0] - lp).abs() < 1e-12);
+    assert!((jet[1] - (-0.5)).abs() < 1e-12); // -(1.5*1 + (-0.5)*2) = -0.5
+    assert!((jet[2] - (-2.5)).abs() < 1e-12); // -0.5 * (1^2 + 2^2) = -2.5
+    let raw = jet4_to_derivatives(jet);
+    assert!((raw[2] - (-5.0)).abs() < 1e-12);
+    assert_eq!(jet4_from_derivatives(raw), jet);
+
+    let mut batch_out = [EvalOutcome::OutsideSupport; 2];
+    ev.log_density_batch(&[1.5, -0.5, 0.0, 0.0], 2, &mut batch_out)
+        .unwrap();
+    assert_eq!(batch_out[0], EvalOutcome::Finite(lp));
+
+    // CorrelatedGaussian
+    let cg = CorrelatedGaussian::bivariate([0.5, -0.5], 0.7).unwrap();
+    let mut cge = cg.acquire_evaluator().unwrap();
+    let mut cg_g = [0.0; 2];
+    cge.log_density_grad(&[1.0, 0.2], &mut cg_g).unwrap();
+    for j in 0..2 {
+        let mut tp = [1.0, 0.2];
+        let mut tm = [1.0, 0.2];
+        tp[j] += eps;
+        tm[j] -= eps;
+        let EvalOutcome::Finite(fp) = cge.log_density(&tp).unwrap() else {
+            panic!();
+        };
+        let EvalOutcome::Finite(fm) = cge.log_density(&tm).unwrap() else {
+            panic!();
+        };
+        let fd = (fp - fm) / (2.0 * eps);
+        assert!((cg_g[j] - fd).abs() < 1e-7);
+    }
+
+    // StudentT (df = 6.0 and df = 2.5)
+    for df in [6.0, 2.5] {
+        let st = StudentT::new(2, df).unwrap();
+        let mut ste = st.acquire_evaluator().unwrap();
+        let mut st_g = [0.0; 2];
+        ste.log_density_grad(&[1.2, -0.8], &mut st_g).unwrap();
+        for j in 0..2 {
+            let mut tp = [1.2, -0.8];
+            let mut tm = [1.2, -0.8];
+            tp[j] += eps;
+            tm[j] -= eps;
+            let EvalOutcome::Finite(fp) = ste.log_density(&tp).unwrap() else {
+                panic!();
+            };
+            let EvalOutcome::Finite(fm) = ste.log_density(&tm).unwrap() else {
+                panic!();
+            };
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!((st_g[j] - fd).abs() < 1e-7);
+        }
+    }
+
+    // Rosenbrock2D
+    let rb = Rosenbrock2D::default();
+    let mut rbe = rb.acquire_evaluator().unwrap();
+    let mut rb_g = [0.0; 2];
+    rbe.log_density_grad(&[0.7, 0.6], &mut rb_g).unwrap();
+    for j in 0..2 {
+        let mut tp = [0.7, 0.6];
+        let mut tm = [0.7, 0.6];
+        tp[j] += eps;
+        tm[j] -= eps;
+        let EvalOutcome::Finite(fp) = rbe.log_density(&tp).unwrap() else {
+            panic!();
+        };
+        let EvalOutcome::Finite(fm) = rbe.log_density(&tm).unwrap() else {
+            panic!();
+        };
+        let fd = (fp - fm) / (2.0 * eps);
+        assert!((rb_g[j] - fd).abs() < 1e-6);
+    }
+
+    // NealsFunnel
+    let nf = NealsFunnel::new(4).unwrap();
+    let mut nfe = nf.acquire_evaluator().unwrap();
+    let pt = [-0.5, 0.3, -0.2, 0.7];
+    let mut nf_g = [0.0; 4];
+    nfe.log_density_grad(&pt, &mut nf_g).unwrap();
+    for j in 0..4 {
+        let mut tp = pt;
+        let mut tm = pt;
+        tp[j] += eps;
+        tm[j] -= eps;
+        let EvalOutcome::Finite(fp) = nfe.log_density(&tp).unwrap() else {
+            panic!();
+        };
+        let EvalOutcome::Finite(fm) = nfe.log_density(&tm).unwrap() else {
+            panic!();
+        };
+        let fd = (fp - fm) / (2.0 * eps);
+        assert!((nf_g[j] - fd).abs() < 1e-6);
+    }
+}
