@@ -1,6 +1,6 @@
 //! Non-bypassable bound plan validation (`PreparedRun` / `PreparedParallelRun`).
 //!
-//! Validation lives in WASM-clean `numenomics-core` so Rust, FFI/Julia, Python, R,
+//! Validation lives in pure-Rust `numenomics-core` (portable to `wasm32`) so Rust, FFI/Julia, Python, R,
 //! and browser WASM callers all pass through the exact same gate. There is no split
 //! `execute(&ValidatedPlan, separate_oracle)` API: `PreparedRun` binds `&'o O`,
 //! `ExecutionDevice`, and method config `M` privately.

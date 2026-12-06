@@ -13,7 +13,7 @@
 //!   designated reference vertex, shared-draw covariance, and cycle-closure `\chi^2` residual.
 //! - Sherman–Morrison leave-one-edge-out (LOEO) outlier / silent mode-drop localization.
 //!
-//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+//! Native Rust core (optional `default-features = false` for `wasm32` with zero OS threads, I/O, or `std::time`).
 
 use core::fmt;
 use std::collections::{HashSet, VecDeque};

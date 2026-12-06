@@ -5,10 +5,12 @@
 # workspace-wide metadata, MSRV, and verified 2026 dependency versions.
 #
 # Portability promise:
+# - Native Rust core with SIMD (`faer`/`pulp`) + Rayon multi-core parallelism by default
+#   (`numenomics-algo` enables `parallel = ["dep:rayon", "faer/rayon"]` by default).
 # - Layer 0 (`numenomics-core`), Layer 1 (`numenomics-diag`), and Layer 2a
-#   (`numenomics-algo`, default features) target `wasm32-unknown-unknown` WITH `std`
-#   (browser WebAssembly) and forbid OS threads, filesystem, sockets, `libloading`,
-#   GPU runtimes, and `std::time`. We do NOT claim untested `no_std + alloc`.
+#   (`numenomics-algo` with `default-features = false`) optionally compile cleanly for
+#   `wasm32-unknown-unknown` WITH `std` (zero OS threads, filesystem, sockets, `libloading`,
+#   GPU runtimes, or `std::time`). We do NOT claim untested `no_std + alloc`.
 # - `clarabel` SDP support requires BLAS/LAPACK (`sdp-openblas` / `sdp-accelerate`)
 #   and is therefore gated behind an optional native candidate-solver feature,
 #   never included in default features, WASM builds, or CRAN offline bundles.

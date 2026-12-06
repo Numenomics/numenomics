@@ -1,4 +1,4 @@
-//! Shared WASM-clean numerical, linear-algebra, and provenance utilities.
+//! Shared numerical, linear-algebra, and provenance utilities (native Rust; portable to `wasm32`).
 
 use core::f64::consts::PI;
 

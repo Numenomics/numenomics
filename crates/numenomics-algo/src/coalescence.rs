@@ -6,18 +6,21 @@
 //! equality coalescence (`x == y`), and preserves explicit censoring status if `max_steps` is
 //! reached (never silently discarding unfinished pairs).
 //!
-//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+//! Native Rust core (SIMD + Rayon parallel by default; optional `default-features = false`
+//! for `wasm32-unknown-unknown` with zero OS threads, I/O, or `std::time`).
 
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::{
-    DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError,
+    DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError, SyncOracle,
 };
-use numenomics_core::plan::{ExecutionDevice, InferencePlan, PreparedRun};
+use numenomics_core::plan::{ExecutionDevice, InferencePlan, PreparedParallelRun, PreparedRun};
 use numenomics_core::result::{
     CompletionStatus, InferenceResult, ResumablePairState, ResultPayload, SignedReplicateArchive,
     UnbiasedDiagnostics,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{dot, make_provenance};
@@ -779,6 +782,75 @@ where
             &observable,
         )?);
     }
+
+    assemble_coalescence_result(&desc, run.device(), plan, config, &outputs)
+}
+
+/// Run Paper 10 Coalescence Unbiased HMC replicates concurrently via `rayon` (when the `parallel`
+/// feature is enabled, falling back to deterministic single-threaded execution when disabled)
+/// over a validated [`PreparedParallelRun`].
+///
+/// Produces **bit-identical** replicate estimates, meeting times, and diagnostics compared to
+/// [`run_coalescence_local`] regardless of thread count.
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid configuration, worker evaluator failure, or fatal evaluation error.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::needless_pass_by_value
+)]
+pub fn run_coalescence_parallel<O, F>(
+    run: PreparedParallelRun<'_, O, InferencePlan>,
+    config: &CoalescenceConfig,
+    observable: F,
+) -> Result<InferenceResult, OracleError>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator,
+    F: Fn(&[f64]) -> f64 + Sync,
+{
+    if config.lag == 0 || config.window_end < config.window_start {
+        return Err(OracleError::DomainError {
+            message: "Coalescence requires lag >= 1 and window_end >= window_start".to_owned(),
+        });
+    }
+
+    let oracle = run.oracle();
+    let desc = oracle.descriptor();
+    let plan = run.method();
+    let dim = desc.dim;
+    let n_replicates = plan.n_draws;
+    let seed = plan.seed;
+
+    #[cfg(feature = "parallel")]
+    let outputs: Vec<CoalescenceReplicateOutcome> = (0..n_replicates)
+        .into_par_iter()
+        .map_init(
+            || oracle.spawn_worker_evaluator(),
+            |eval_res, r| {
+                let eval = eval_res.as_mut().map_err(|e| e.clone())?;
+                run_coalescence_replicate(eval, dim, r as u32, seed, config, &observable)
+            },
+        )
+        .collect::<Result<Vec<_>, OracleError>>()?;
+
+    #[cfg(not(feature = "parallel"))]
+    let outputs: Vec<CoalescenceReplicateOutcome> = {
+        let mut eval = oracle.spawn_worker_evaluator()?;
+        let mut out = Vec::with_capacity(n_replicates);
+        for r in 0..n_replicates {
+            out.push(run_coalescence_replicate(
+                &mut eval,
+                dim,
+                r as u32,
+                seed,
+                config,
+                &observable,
+            )?);
+        }
+        out
+    };
 
     assemble_coalescence_result(&desc, run.device(), plan, config, &outputs)
 }

@@ -9,7 +9,7 @@
 //! returns [`ResultPayload::AuditVerdict`] with structured refusal reasons whenever root finding,
 //! MBAR convergence, PSIS tail diagnostics, or SPD curvature checks fail.
 //!
-//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+//! Native Rust core (optional `default-features = false` for `wasm32` with zero OS threads, I/O, or `std::time`).
 
 use std::collections::VecDeque;
 use std::sync::Arc;

@@ -1,19 +1,24 @@
 //! Multinomial No-U-Turn Sampler (NUTS) with dual-averaging step-size adaptation,
 //! Welford diagonal mass-matrix adaptation, and `Philox-4x32-10` substreams.
 //!
-//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+//! Native Rust core (SIMD + Rayon parallel by default; optional `default-features = false`
+//! for `wasm32-unknown-unknown` with zero OS threads, I/O, or `std::time`).
 
 use std::sync::Arc;
 
 use numenomics_core::cert::GuaranteeLevel;
-use numenomics_core::oracle::{DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError};
+use numenomics_core::oracle::{
+    DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError, SyncOracle,
+};
 use numenomics_core::plan::{
-    ExecutionDevice, InferencePlan, NutsExecutionToken, NutsPlan, PreparedRun,
+    ExecutionDevice, InferencePlan, NutsExecutionToken, NutsPlan, PreparedParallelRun, PreparedRun,
 };
 use numenomics_core::result::{ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{log_add_exp, make_provenance};
@@ -1033,6 +1038,124 @@ where
         )?;
         chains.push(out);
     }
+
+    assemble_nuts_result(&desc, run.device(), &plan, &chains)
+}
+
+/// Run multinomial NUTS chains concurrently via `rayon` (when the `parallel` feature is enabled,
+/// falling back to deterministic single-threaded execution when disabled) over a validated
+/// [`PreparedParallelRun<'_, O, InferencePlan>`].
+///
+/// Produces **bit-identical** draws and diagnostics compared to [`run_nuts_local_with_config`]
+/// regardless of thread count, because each chain uses its own `Philox-4x32-10` substream
+/// keyed by `(seed, phase, chain_id, step)` and results are assembled in deterministic
+/// chain-index order.
+///
+/// # Errors
+/// Returns [`OracleError`] if spawning a worker evaluator or running any chain fails.
+#[allow(clippy::cast_possible_truncation, clippy::needless_pass_by_value)]
+pub fn run_nuts_parallel<O>(
+    run: PreparedParallelRun<'_, O, InferencePlan>,
+    config: &NutsConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator,
+{
+    let token = run.try_nuts_token().map_err(|e| OracleError::DomainError {
+        message: e.to_string(),
+    })?;
+    let oracle = run.oracle();
+    let desc = oracle.descriptor();
+    let plan = run.method();
+    let dim = desc.dim;
+    let n_chains = plan.n_chains;
+    let n_warmup = plan.n_warmup;
+    let n_draws = plan.n_draws;
+    let seed = plan.seed;
+
+    #[cfg(feature = "parallel")]
+    let chains: Vec<NutsChainOutput> = (0..n_chains)
+        .into_par_iter()
+        .map(|c| {
+            let mut eval = oracle.spawn_worker_evaluator()?;
+            run_nuts_chain(token, &mut eval, dim, c as u32, n_warmup, n_draws, seed, config)
+        })
+        .collect::<Result<Vec<_>, OracleError>>()?;
+
+    #[cfg(not(feature = "parallel"))]
+    let chains: Vec<NutsChainOutput> = {
+        let mut eval = oracle.spawn_worker_evaluator()?;
+        let mut out = Vec::with_capacity(n_chains);
+        for c in 0..n_chains {
+            out.push(run_nuts_chain(
+                token,
+                &mut eval,
+                dim,
+                c as u32,
+                n_warmup,
+                n_draws,
+                seed,
+                config,
+            )?);
+        }
+        out
+    };
+
+    assemble_nuts_result(&desc, run.device(), plan, &chains)
+}
+
+/// Run multinomial NUTS chains concurrently via `rayon` (with deterministic single-threaded
+/// fallback when `parallel` is disabled) over a typed [`PreparedParallelRun<'_, O, NutsPlan>`].
+///
+/// # Errors
+/// Returns [`OracleError`] if spawning a worker evaluator or running any chain fails.
+#[allow(clippy::cast_possible_truncation, clippy::needless_pass_by_value)]
+pub fn run_nuts_plan_parallel<O>(
+    run: PreparedParallelRun<'_, O, NutsPlan>,
+    config: &NutsConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator,
+{
+    let token = run.nuts_token();
+    let oracle = run.oracle();
+    let desc = oracle.descriptor();
+    let plan = run.method().to_inference_plan();
+    let dim = desc.dim;
+    let n_chains = plan.n_chains;
+    let n_warmup = plan.n_warmup;
+    let n_draws = plan.n_draws;
+    let seed = plan.seed;
+
+    #[cfg(feature = "parallel")]
+    let chains: Vec<NutsChainOutput> = (0..n_chains)
+        .into_par_iter()
+        .map(|c| {
+            let mut eval = oracle.spawn_worker_evaluator()?;
+            run_nuts_chain(token, &mut eval, dim, c as u32, n_warmup, n_draws, seed, config)
+        })
+        .collect::<Result<Vec<_>, OracleError>>()?;
+
+    #[cfg(not(feature = "parallel"))]
+    let chains: Vec<NutsChainOutput> = {
+        let mut eval = oracle.spawn_worker_evaluator()?;
+        let mut out = Vec::with_capacity(n_chains);
+        for c in 0..n_chains {
+            out.push(run_nuts_chain(
+                token,
+                &mut eval,
+                dim,
+                c as u32,
+                n_warmup,
+                n_draws,
+                seed,
+                config,
+            )?);
+        }
+        out
+    };
 
     assemble_nuts_result(&desc, run.device(), &plan, &chains)
 }

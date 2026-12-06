@@ -7,7 +7,8 @@
 //! to mint a sealed [`GuaranteeLevel::Certified`] certificate, and draws exact i.i.d.
 //! box-truncated tilted-proposal rejection samples using `Philox-4x32-10`.
 //!
-//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+//! Native Rust core (SIMD + Rayon parallel by default; optional `default-features = false`
+//! for `wasm32-unknown-unknown` with zero OS threads, I/O, or `std::time`).
 
 use numenomics_core::cert::{
     CrownOsCell, CrownOsProofArtifact, CrownOsTargetSpec, CrownOsVerifier, GuaranteeLevel,
@@ -20,6 +21,8 @@ use numenomics_core::result::{
     CertificateDiagnostics, InferenceResult, ResultPayload, RunProvenance,
 };
 use numenomics_core::rng::{PhaseDomain, RNG_SPEC_ID, Substream};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::log_sum_exp;
@@ -284,6 +287,44 @@ fn build_cell_state(
     })
 }
 
+/// Evaluate a single exact rejection-sampling proposal indexed by `proposal_idx`.
+///
+/// Returns `Some(x)` if accepted, or `None` if rejected or outside target support.
+fn eval_rejection_proposal(
+    target: &dyn IntervalBoundTarget,
+    cells: &[BspCellState],
+    cdf: &[f64],
+    dim: usize,
+    seed: u64,
+    proposal_idx: usize,
+) -> Option<Vec<f64>> {
+    let mut rng = Substream::new(seed, PhaseDomain::Production, 0, proposal_idx as u64);
+
+    let u_cell = rng.uniform_f64();
+    let cell_idx = cdf
+        .partition_point(|&p| p < u_cell)
+        .min(cells.len().saturating_sub(1));
+    let cell = &cells[cell_idx];
+
+    let mut x_buf = vec![0.0; dim];
+    let mut linear_env = cell.linear_intercept;
+    for (j, x_slot) in x_buf.iter_mut().enumerate().take(dim) {
+        let u_j = rng.uniform_f64();
+        let xj = sample_tilted_1d(cell.lower[j], cell.upper[j], cell.linear_slope[j], u_j);
+        *x_slot = xj;
+        linear_env += cell.linear_slope[j] * xj;
+    }
+
+    let log_p = eval_point_log_target(target, &x_buf)?;
+    let log_alpha = (log_p - linear_env).min(0.0);
+    let u_acc = rng.uniform_f64();
+    if u_acc.ln() <= log_alpha {
+        Some(x_buf)
+    } else {
+        None
+    }
+}
+
 /// Execute Paper 05 CROWN-OS\*: adaptive guillotine BSP refinement, independent certification via
 /// [`CrownOsVerifier`], and exact box-truncated tilted-proposal i.i.d. rejection sampling.
 ///
@@ -388,20 +429,51 @@ pub fn run_crown_os(
         let mut right_lo = parent.lower.clone();
         right_lo[split_axis] = mid;
 
-        let left_cell = build_cell_state(
-            spec.target.as_ref(),
-            parent.lower.clone(),
-            left_hi,
-            config.transcendental_error_envelope,
-            config.use_tilted_envelopes,
-        )?;
-        let right_cell = build_cell_state(
-            spec.target.as_ref(),
-            right_lo,
-            parent.upper.clone(),
-            config.transcendental_error_envelope,
-            config.use_tilted_envelopes,
-        )?;
+        let left_lo = parent.lower.clone();
+        let right_hi = parent.upper.clone();
+
+        #[cfg(feature = "parallel")]
+        let (left_cell, right_cell) = {
+            let (left_res, right_res) = rayon::join(
+                || {
+                    build_cell_state(
+                        spec.target.as_ref(),
+                        left_lo,
+                        left_hi,
+                        config.transcendental_error_envelope,
+                        config.use_tilted_envelopes,
+                    )
+                },
+                || {
+                    build_cell_state(
+                        spec.target.as_ref(),
+                        right_lo,
+                        right_hi,
+                        config.transcendental_error_envelope,
+                        config.use_tilted_envelopes,
+                    )
+                },
+            );
+            (left_res?, right_res?)
+        };
+
+        #[cfg(not(feature = "parallel"))]
+        let (left_cell, right_cell) = (
+            build_cell_state(
+                spec.target.as_ref(),
+                left_lo,
+                left_hi,
+                config.transcendental_error_envelope,
+                config.use_tilted_envelopes,
+            )?,
+            build_cell_state(
+                spec.target.as_ref(),
+                right_lo,
+                right_hi,
+                config.transcendental_error_envelope,
+                config.use_tilted_envelopes,
+            )?,
+        );
 
         cells[worst_idx] = left_cell;
         cells.push(right_cell);
@@ -479,36 +551,62 @@ pub fn run_crown_os(
         }
 
         accepted_samples = Vec::with_capacity(config.n_exact_samples * dim);
-        let mut x_buf = vec![0.0; dim];
 
-        while n_accepted < config.n_exact_samples && n_proposals < config.max_rejection_proposals {
-            let mut rng =
-                Substream::new(config.seed, PhaseDomain::Production, 0, n_proposals as u64);
-            n_proposals += 1;
+        #[cfg(feature = "parallel")]
+        {
+            while n_accepted < config.n_exact_samples
+                && n_proposals < config.max_rejection_proposals
+            {
+                let remaining_needed = config.n_exact_samples - n_accepted;
+                let remaining_budget = config.max_rejection_proposals - n_proposals;
+                let batch_len = remaining_needed.min(remaining_budget);
+                let batch_start = n_proposals;
 
-            let u_cell = rng.uniform_f64();
-            let cell_idx = cdf
-                .partition_point(|&p| p < u_cell)
-                .min(cells.len().saturating_sub(1));
-            let cell = &cells[cell_idx];
+                let batch_results: Vec<Option<Vec<f64>>> = (0..batch_len)
+                    .into_par_iter()
+                    .map(|offset| {
+                        eval_rejection_proposal(
+                            spec.target.as_ref(),
+                            &cells,
+                            &cdf,
+                            dim,
+                            config.seed,
+                            batch_start + offset,
+                        )
+                    })
+                    .collect();
 
-            let mut linear_env = cell.linear_intercept;
-            for (j, x_slot) in x_buf.iter_mut().enumerate().take(dim) {
-                let u_j = rng.uniform_f64();
-                let xj =
-                    sample_tilted_1d(cell.lower[j], cell.upper[j], cell.linear_slope[j], u_j);
-                *x_slot = xj;
-                linear_env += cell.linear_slope[j] * xj;
+                for res in batch_results {
+                    n_proposals += 1;
+                    if let Some(sample) = res {
+                        accepted_samples.extend_from_slice(&sample);
+                        n_accepted += 1;
+                        if n_accepted == config.n_exact_samples {
+                            break;
+                        }
+                    }
+                }
             }
+        }
 
-            let Some(log_p) = eval_point_log_target(spec.target.as_ref(), &x_buf) else {
-                continue;
-            };
-            let log_alpha = (log_p - linear_env).min(0.0);
-            let u_acc = rng.uniform_f64();
-            if u_acc.ln() <= log_alpha {
-                accepted_samples.extend_from_slice(&x_buf);
-                n_accepted += 1;
+        #[cfg(not(feature = "parallel"))]
+        {
+            while n_accepted < config.n_exact_samples
+                && n_proposals < config.max_rejection_proposals
+            {
+                let prop_idx = n_proposals;
+                n_proposals += 1;
+                if let Some(sample) = eval_rejection_proposal(
+                    spec.target.as_ref(),
+                    &cells,
+                    &cdf,
+                    dim,
+                    config.seed,
+                    prop_idx,
+                ) {
+                    accepted_samples.extend_from_slice(&sample);
+                    n_accepted += 1;
+                }
             }
         }
     }

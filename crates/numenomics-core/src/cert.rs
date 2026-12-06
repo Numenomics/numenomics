@@ -1,4 +1,4 @@
-//! Sealed independent certificate verification (Layer 0 — pure Rust, BLAS-free, WASM-clean).
+//! Sealed independent certificate verification (Layer 0 — native pure Rust, BLAS-free, portable to wasm32).
 //!
 //! Co-locates the module-private [`CertificateSeal`], serializable [`UnverifiedProofArtifact`],
 //! sealed [`VerifiedCertificate`] (NO `Deserialize`, ZERO public constructor), [`GuaranteeLevel`],
@@ -1186,7 +1186,7 @@ impl CertificateVerifier for CrownOsVerifier {
 
 /// Exact dyadic rational `sign * mag * 2^exp` where `mag` is a base-`2^32` unsigned big integer.
 ///
-/// Pure Rust, zero dependencies, WASM-clean. Every finite IEEE-754 `f64` converts to an
+/// Pure Rust, zero dependencies, portable to `wasm32`. Every finite IEEE-754 `f64` converts to an
 /// exact [`Dyadic`] with zero rounding error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Dyadic {

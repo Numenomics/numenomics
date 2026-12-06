@@ -1,16 +1,21 @@
 [package]
 name = "numenomics-algo"
-description = "WASM-clean probabilistic inference algorithms for Numenomics (NUTS, SNIS, Papers 01, 04, 08, 10)"
+description = "Native Rust probabilistic inference algorithms for Numenomics (SIMD + Rayon parallel by default; optional wasm32 via default-features = false)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon", "faer/rayon"]
+
 [dependencies]
 faer.workspace = true
 numenomics-core = { path = "../numenomics-core" }
 numenomics-diag = { path = "../numenomics-diag" }
+rayon = { workspace = true, optional = true }
 serde.workspace = true
 
 [lints]

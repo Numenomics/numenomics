@@ -1,6 +1,6 @@
 [package]
 name = "numenomics-diag"
-description = "WASM-clean empirical statistical diagnostics (uncapped rank-normalized split-Rhat, bulk/tail ESS, Paper 14 HZ-PSIS, straggler telemetry) for Numenomics"
+description = "Native pure-Rust empirical statistical diagnostics (uncapped rank-normalized split-Rhat, bulk/tail ESS, Paper 14 HZ-PSIS, straggler telemetry) for Numenomics (portable to wasm32)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

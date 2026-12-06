@@ -1,6 +1,6 @@
 [package]
 name = "numenomics-core"
-description = "WASM-clean core traits, bound plan validation, Philox-4x32-10 RNG, typed results, and sealed certificate verifiers for Numenomics"
+description = "Native pure-Rust core traits, bound plan validation, Philox-4x32-10 RNG, typed results, and sealed certificate verifiers for Numenomics (portable to wasm32)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

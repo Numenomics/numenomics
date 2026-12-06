@@ -5,7 +5,8 @@
 //! fallback), collapses each ray onto a truncated radial Student-`t` proposal with exact
 //! closed-form normalizer, and produces importance-weighted particles with Paper 14 `HzPsis`.
 //!
-//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+//! Native Rust core (SIMD + Rayon parallel by default; optional `default-features = false`
+//! for `wasm32-unknown-unknown` with zero OS threads, I/O, or `std::time`).
 
 use core::f64::consts::PI;
 use std::sync::Arc;
@@ -14,13 +15,15 @@ use faer::Mat;
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{
-    DensityEvaluator, DensityOracle, DerivativeSource, EvalOutcome, Jet4, OracleError,
-    TaylorJet4Evaluator,
+    DensityEvaluator, DensityOracle, DerivativeSource, EvalOutcome, Jet4, OracleDescriptor,
+    OracleError, SyncOracle, TaylorJet4Evaluator,
 };
-use numenomics_core::plan::{InferencePlan, PreparedRun};
+use numenomics_core::plan::{ExecutionDevice, InferencePlan, PreparedParallelRun, PreparedRun};
 use numenomics_core::result::{InferenceResult, ResultPayload, WeightedParticlesArchive};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{
@@ -331,13 +334,45 @@ fn estimate_chart_chol<E: DensityEvaluator>(
     Ok((eye, 0.0))
 }
 
-/// Compile user-supplied (or default origin) charts into Mahalanobis charts with `faer` Cholesky.
-fn compile_charts<E: DensityEvaluator>(
+/// Compile a single [`AffineChartSpec`] into a [`CompiledChart`].
+fn compile_single_chart<E: DensityEvaluator>(
     eval: &mut E,
     dim: usize,
-    config: &JetSheafConfig,
-) -> Result<Vec<CompiledChart>, OracleError> {
-    let specs: Vec<AffineChartSpec> = if config.charts.is_empty() {
+    spec: &AffineChartSpec,
+    sum_w: f64,
+    fd_step: f64,
+) -> Result<CompiledChart, OracleError> {
+    if spec.center.len() != dim {
+        return Err(OracleError::DimensionMismatch {
+            expected: dim,
+            actual: spec.center.len(),
+        });
+    }
+    let (chol_l, log_det_l) = if let Some(ref scales) = spec.diag_scale {
+        if scales.len() != dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: dim,
+                actual: scales.len(),
+            });
+        }
+        let l = Mat::from_fn(dim, dim, |i, j| if i == j { scales[i].max(1e-4) } else { 0.0 });
+        let ld: f64 = scales.iter().map(|s| s.max(1e-4).ln()).sum();
+        (l, ld)
+    } else {
+        estimate_chart_chol(eval, &spec.center, fd_step)?
+    };
+    let log_weight = (spec.weight.max(1e-12) / sum_w).ln();
+    Ok(CompiledChart {
+        center: spec.center.clone(),
+        chol_l,
+        log_det_l,
+        log_weight,
+    })
+}
+
+/// Resolve chart specs (defaulting to a single chart at the origin if empty).
+fn resolve_chart_specs(dim: usize, config: &JetSheafConfig) -> Vec<AffineChartSpec> {
+    if config.charts.is_empty() {
         vec![AffineChartSpec {
             center: vec![0.0; dim],
             diag_scale: None,
@@ -345,157 +380,194 @@ fn compile_charts<E: DensityEvaluator>(
         }]
     } else {
         config.charts.clone()
-    };
+    }
+}
 
+/// Compile user-supplied (or default origin) charts into Mahalanobis charts with `faer` Cholesky.
+fn compile_charts<E: DensityEvaluator>(
+    eval: &mut E,
+    dim: usize,
+    config: &JetSheafConfig,
+) -> Result<Vec<CompiledChart>, OracleError> {
+    let specs = resolve_chart_specs(dim, config);
     let sum_w: f64 = specs.iter().map(|s| s.weight.max(1e-12)).sum();
     let mut compiled = Vec::with_capacity(specs.len());
-
     for spec in &specs {
-        if spec.center.len() != dim {
-            return Err(OracleError::DimensionMismatch {
-                expected: dim,
-                actual: spec.center.len(),
-            });
-        }
-        let (chol_l, log_det_l) = if let Some(ref scales) = spec.diag_scale {
-            if scales.len() != dim {
-                return Err(OracleError::DimensionMismatch {
-                    expected: dim,
-                    actual: scales.len(),
-                });
-            }
-            let l = Mat::from_fn(dim, dim, |i, j| if i == j { scales[i].max(1e-4) } else { 0.0 });
-            let ld: f64 = scales.iter().map(|s| s.max(1e-4).ln()).sum();
-            (l, ld)
-        } else {
-            estimate_chart_chol(eval, &spec.center, config.fd_step)?
-        };
-        let log_weight = (spec.weight.max(1e-12) / sum_w).ln();
-        compiled.push(CompiledChart {
-            center: spec.center.clone(),
-            chol_l,
-            log_det_l,
-            log_weight,
-        });
+        compiled.push(compile_single_chart(eval, dim, spec, sum_w, config.fd_step)?);
     }
     Ok(compiled)
 }
 
-/// Core Paper 01 Jet-Sheaf execution parameterized by a jet provider closure.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-fn execute_jet_sheaf_core<O, E, F>(
-    run: &PreparedRun<'_, O, InferencePlan>,
+/// Compile charts in parallel across `SyncOracle` workers (with deterministic sequential fallback).
+fn compile_charts_parallel<O: SyncOracle>(
+    oracle: &O,
+    dim: usize,
     config: &JetSheafConfig,
+) -> Result<Vec<CompiledChart>, OracleError> {
+    let specs = resolve_chart_specs(dim, config);
+    let sum_w: f64 = specs.iter().map(|s| s.weight.max(1e-12)).sum();
+
+    #[cfg(feature = "parallel")]
+    {
+        specs
+            .par_iter()
+            .map_init(
+                || oracle.spawn_worker_evaluator(),
+                |eval_res, spec| {
+                    let eval = eval_res.as_mut().map_err(|e| e.clone())?;
+                    compile_single_chart(eval, dim, spec, sum_w, config.fd_step)
+                },
+            )
+            .collect()
+    }
+
+    #[cfg(not(feature = "parallel"))]
+    {
+        let mut eval = oracle.spawn_worker_evaluator()?;
+        let mut compiled = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            compiled.push(compile_single_chart(
+                &mut eval,
+                dim,
+                spec,
+                sum_w,
+                config.fd_step,
+            )?);
+        }
+        Ok(compiled)
+    }
+}
+
+/// Reusable per-worker scratch buffers for Paper 01 ray evaluations.
+struct JetSheafScratch {
+    u: Vec<f64>,
+    ray_dir: Vec<f64>,
+    y: Vec<f64>,
+    pou_logits: Vec<f64>,
+}
+
+impl JetSheafScratch {
+    fn new(dim: usize, n_charts: usize) -> Self {
+        Self {
+            u: vec![0.0; dim],
+            ray_dir: vec![0.0; dim],
+            y: vec![0.0; dim],
+            pou_logits: vec![0.0; n_charts],
+        }
+    }
+}
+
+/// Evaluate a single Paper 01 Jet-Sheaf particle `particle_idx` into `slot` and return its log-weight.
+#[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+fn eval_jet_sheaf_particle<E, F>(
     eval: &mut E,
-    derivative_source: DerivativeSource,
-    mut eval_jet: F,
-) -> Result<InferenceResult, OracleError>
+    dim: usize,
+    seed: u64,
+    particle_idx: usize,
+    charts: &[CompiledChart],
+    log_area: f64,
+    config: &JetSheafConfig,
+    eval_jet: &mut F,
+    scratch: &mut JetSheafScratch,
+    slot: &mut [f64],
+) -> Result<f64, OracleError>
 where
-    O: DensityOracle,
     E: DensityEvaluator,
     F: FnMut(&mut E, &[f64], &[f64]) -> Result<EvalOutcome<Jet4>, OracleError>,
 {
-    let desc = run.oracle().descriptor();
-    let plan = run.method();
-    let dim = desc.dim;
-    let n_particles = plan.n_draws;
-
-    let charts = compile_charts(eval, dim, config)?;
     let n_charts = charts.len();
-    let log_area = log_sphere_area(dim);
+    let mut rng = Substream::new(seed, PhaseDomain::Production, 0, particle_idx as u64);
 
-    let mut particles = vec![0.0; n_particles * dim];
-    let mut log_weights = Vec::with_capacity(n_particles);
-
-    let mut u = vec![0.0; dim];
-    let mut ray_dir = vec![0.0; dim];
-    let mut y = vec![0.0; dim];
-    let mut pou_logits = vec![0.0; n_charts];
-
-    for i in 0..n_particles {
-        let mut rng = Substream::new(plan.seed, PhaseDomain::Production, 0, i as u64);
-
-        // 1. Sample chart index c ~ Categorical(w_c).
-        let c_idx = if n_charts == 1 {
-            0
-        } else {
-            let u_cat = rng.uniform_f64();
-            let mut acc = 0.0;
-            let mut chosen = n_charts - 1;
-            for (idx, ch) in charts.iter().enumerate() {
-                acc += ch.log_weight.exp();
-                if u_cat <= acc {
-                    chosen = idx;
-                    break;
-                }
+    // 1. Sample chart index c ~ Categorical(w_c).
+    let c_idx = if n_charts == 1 {
+        0
+    } else {
+        let u_cat = rng.uniform_f64();
+        let mut acc = 0.0;
+        let mut chosen = n_charts - 1;
+        for (idx, ch) in charts.iter().enumerate() {
+            acc += ch.log_weight.exp();
+            if u_cat <= acc {
+                chosen = idx;
+                break;
             }
-            chosen
-        };
-        let chart = &charts[c_idx];
-
-        // 2. Sample unit direction u on S^{d-1} and map to chart ray v = L_c * u.
-        let mut norm_sq = 0.0;
-        for ui in &mut u {
-            let z = rng.normal_f64();
-            *ui = z;
-            norm_sq += z * z;
         }
-        let inv_norm = 1.0 / norm_sq.sqrt().max(1e-12);
-        for ui in &mut u {
-            *ui *= inv_norm;
-        }
-        chart.map_direction(&u, &mut ray_dir);
+        chosen
+    };
+    let chart = &charts[c_idx];
 
-        // 3. Evaluate 4th-order directional Taylor jet along ray_dir from chart.center.
-        let (r_loc, r_scale) = match eval_jet(eval, &chart.center, &ray_dir)? {
-            EvalOutcome::Finite(jet) => {
-                collapse_radial_jet(jet, dim, config.min_radial_scale, config.max_radial_scale)
-            }
-            EvalOutcome::OutsideSupport => (
-                ((dim.saturating_sub(1)) as f64).max(1.0).sqrt(),
-                1.0_f64.clamp(config.min_radial_scale, config.max_radial_scale),
-            ),
-        };
-
-        // 4. Sample radial distance r > 0 from truncated Student-t(3, r_loc, r_scale).
-        let (r, log_q_r) = sample_truncated_t3(r_loc, r_scale, &mut rng);
-
-        // 5. Construct theta = center + r * L_c * u.
-        for j in 0..dim {
-            y[j] = r * u[j];
-        }
-        let slot = &mut particles[i * dim..(i + 1) * dim];
-        chart.map_from_whitened(&y, slot);
-
-        // Exact chart proposal log-density:
-        // log q_c(theta) = log q_r(r | u) - log A_{d-1} - (d - 1)*ln(r) - log|det L_c|.
-        let log_q_c =
-            log_q_r - log_area - ((dim.saturating_sub(1)) as f64) * r.ln() - chart.log_det_l;
-
-        // Partition-of-Unity log-weight log(psi_c(theta)) - log(w_c).
-        let log_pou_ratio = if n_charts == 1 {
-            0.0
-        } else {
-            for (k, ch) in charts.iter().enumerate() {
-                pou_logits[k] = ch.log_weight - 0.5 * ch.mahalanobis_sq(slot);
-            }
-            let lse_pou = log_sum_exp(&pou_logits);
-            (pou_logits[c_idx] - lse_pou) - chart.log_weight
-        };
-
-        let log_w = match eval.log_density(slot) {
-            Ok(EvalOutcome::Finite(log_p)) if log_p.is_finite() => {
-                log_pou_ratio + log_p - log_q_c
-            }
-            Ok(EvalOutcome::OutsideSupport | EvalOutcome::Finite(_))
-            | Err(OracleError::DomainError { .. }) => f64::NEG_INFINITY,
-            Err(fatal) => return Err(fatal),
-        };
-        log_weights.push(log_w);
+    // 2. Sample unit direction u on S^{d-1} and map to chart ray v = L_c * u.
+    let mut norm_sq = 0.0;
+    for ui in &mut scratch.u {
+        let z = rng.normal_f64();
+        *ui = z;
+        norm_sq += z * z;
     }
+    let inv_norm = 1.0 / norm_sq.sqrt().max(1e-12);
+    for ui in &mut scratch.u {
+        *ui *= inv_norm;
+    }
+    chart.map_direction(&scratch.u, &mut scratch.ray_dir);
 
+    // 3. Evaluate 4th-order directional Taylor jet along ray_dir from chart.center.
+    let (r_loc, r_scale) = match eval_jet(eval, &chart.center, &scratch.ray_dir)? {
+        EvalOutcome::Finite(jet) => {
+            collapse_radial_jet(jet, dim, config.min_radial_scale, config.max_radial_scale)
+        }
+        EvalOutcome::OutsideSupport => (
+            ((dim.saturating_sub(1)) as f64).max(1.0).sqrt(),
+            1.0_f64.clamp(config.min_radial_scale, config.max_radial_scale),
+        ),
+    };
+
+    // 4. Sample radial distance r > 0 from truncated Student-t(3, r_loc, r_scale).
+    let (r, log_q_r) = sample_truncated_t3(r_loc, r_scale, &mut rng);
+
+    // 5. Construct theta = center + r * L_c * u.
+    for j in 0..dim {
+        scratch.y[j] = r * scratch.u[j];
+    }
+    chart.map_from_whitened(&scratch.y, slot);
+
+    // Exact chart proposal log-density:
+    // log q_c(theta) = log q_r(r | u) - log A_{d-1} - (d - 1)*ln(r) - log|det L_c|.
+    let log_q_c =
+        log_q_r - log_area - ((dim.saturating_sub(1)) as f64) * r.ln() - chart.log_det_l;
+
+    // Partition-of-Unity log-weight log(psi_c(theta)) - log(w_c).
+    let log_pou_ratio = if n_charts == 1 {
+        0.0
+    } else {
+        for (k, ch) in charts.iter().enumerate() {
+            scratch.pou_logits[k] = ch.log_weight - 0.5 * ch.mahalanobis_sq(slot);
+        }
+        let lse_pou = log_sum_exp(&scratch.pou_logits);
+        (scratch.pou_logits[c_idx] - lse_pou) - chart.log_weight
+    };
+
+    match eval.log_density(slot) {
+        Ok(EvalOutcome::Finite(log_p)) if log_p.is_finite() => Ok(log_pou_ratio + log_p - log_q_c),
+        Ok(EvalOutcome::OutsideSupport | EvalOutcome::Finite(_))
+        | Err(OracleError::DomainError { .. }) => Ok(f64::NEG_INFINITY),
+        Err(fatal) => Err(fatal),
+    }
+}
+
+/// Assemble the final Paper 01 [`InferenceResult`] from evaluated particles and log-weights.
+#[allow(clippy::cast_precision_loss)]
+fn assemble_jet_sheaf_result(
+    desc: &OracleDescriptor,
+    device: ExecutionDevice,
+    plan: &InferencePlan,
+    n_charts: usize,
+    derivative_source: DerivativeSource,
+    particles: Vec<f64>,
+    log_weights: Vec<f64>,
+) -> Result<InferenceResult, OracleError> {
+    let dim = desc.dim;
+    let n_particles = log_weights.len();
     let hz = compute_hz_psis(&log_weights, TiedWeightsPolicy::Sentinel(-0.5));
-    let report_evidence = can_report_evidence(&desc);
+    let report_evidence = can_report_evidence(desc);
     let log_evidence_est = if report_evidence {
         let lse = log_sum_exp(&log_weights);
         if lse.is_finite() {
@@ -521,7 +593,7 @@ where
         format!("derivative_source={derivative_source:?}"),
         format!("evidence_reported={report_evidence}"),
     ];
-    let provenance = make_provenance("Jet-Sheaf Atlas", &desc, run.device(), plan, notes);
+    let provenance = make_provenance("Jet-Sheaf Atlas", desc, &device, plan, notes);
 
     InferenceResult::new(
         provenance,
@@ -534,6 +606,166 @@ where
     .map_err(|e| OracleError::BackendFailure {
         message: e.to_string(),
     })
+}
+
+/// Core Paper 01 Jet-Sheaf execution parameterized by a jet provider closure.
+fn execute_jet_sheaf_core<O, E, F>(
+    run: &PreparedRun<'_, O, InferencePlan>,
+    config: &JetSheafConfig,
+    eval: &mut E,
+    derivative_source: DerivativeSource,
+    mut eval_jet: F,
+) -> Result<InferenceResult, OracleError>
+where
+    O: DensityOracle,
+    E: DensityEvaluator,
+    F: FnMut(&mut E, &[f64], &[f64]) -> Result<EvalOutcome<Jet4>, OracleError>,
+{
+    let desc = run.oracle().descriptor();
+    let plan = run.method();
+    let dim = desc.dim;
+    let n_particles = plan.n_draws;
+
+    let charts = compile_charts(eval, dim, config)?;
+    let n_charts = charts.len();
+    let log_area = log_sphere_area(dim);
+
+    let mut particles = vec![0.0; n_particles * dim];
+    let mut log_weights = Vec::with_capacity(n_particles);
+    let mut scratch = JetSheafScratch::new(dim, n_charts);
+
+    for i in 0..n_particles {
+        let slot = &mut particles[i * dim..(i + 1) * dim];
+        let log_w = eval_jet_sheaf_particle(
+            eval,
+            dim,
+            plan.seed,
+            i,
+            &charts,
+            log_area,
+            config,
+            &mut eval_jet,
+            &mut scratch,
+            slot,
+        )?;
+        log_weights.push(log_w);
+    }
+
+    assemble_jet_sheaf_result(
+        &desc,
+        *run.device(),
+        plan,
+        n_charts,
+        derivative_source,
+        particles,
+        log_weights,
+    )
+}
+
+/// Parallel core Paper 01 Jet-Sheaf execution over a validated [`PreparedParallelRun`].
+fn execute_jet_sheaf_parallel_core<O, F>(
+    run: &PreparedParallelRun<'_, O, InferencePlan>,
+    config: &JetSheafConfig,
+    derivative_source: DerivativeSource,
+    eval_jet: F,
+) -> Result<InferenceResult, OracleError>
+where
+    O: SyncOracle,
+    F: Fn(&mut O::WorkerEvaluator, &[f64], &[f64], &mut [f64]) -> Result<EvalOutcome<Jet4>, OracleError>
+        + Sync,
+{
+    let oracle = run.oracle();
+    let desc = oracle.descriptor();
+    let plan = run.method();
+    let dim = desc.dim;
+    let n_particles = plan.n_draws;
+    let seed = plan.seed;
+
+    let charts = compile_charts_parallel(oracle, dim, config)?;
+    let n_charts = charts.len();
+    let log_area = log_sphere_area(dim);
+
+    #[cfg(feature = "parallel")]
+    let (particles, log_weights) = {
+        let evaluated: Vec<(Vec<f64>, f64)> = (0..n_particles)
+            .into_par_iter()
+            .map_init(
+                || {
+                    (
+                        oracle.spawn_worker_evaluator(),
+                        JetSheafScratch::new(dim, n_charts),
+                        vec![0.0; dim],
+                    )
+                },
+                |(eval_res, scratch, fd_scratch), i| {
+                    let eval = eval_res.as_mut().map_err(|e| e.clone())?;
+                    let mut slot = vec![0.0; dim];
+                    let mut jet_fn = |ev: &mut O::WorkerEvaluator, th: &[f64], dir: &[f64]| {
+                        eval_jet(ev, th, dir, fd_scratch)
+                    };
+                    let log_w = eval_jet_sheaf_particle(
+                        eval,
+                        dim,
+                        seed,
+                        i,
+                        &charts,
+                        log_area,
+                        config,
+                        &mut jet_fn,
+                        scratch,
+                        &mut slot,
+                    )?;
+                    Ok((slot, log_w))
+                },
+            )
+            .collect::<Result<Vec<_>, OracleError>>()?;
+        let mut particles = Vec::with_capacity(n_particles * dim);
+        let mut log_weights = Vec::with_capacity(n_particles);
+        for (slot, lw) in evaluated {
+            particles.extend_from_slice(&slot);
+            log_weights.push(lw);
+        }
+        (particles, log_weights)
+    };
+
+    #[cfg(not(feature = "parallel"))]
+    let (particles, log_weights) = {
+        let mut eval = oracle.spawn_worker_evaluator()?;
+        let mut scratch = JetSheafScratch::new(dim, n_charts);
+        let mut fd_scratch = vec![0.0; dim];
+        let mut particles = vec![0.0; n_particles * dim];
+        let mut log_weights = Vec::with_capacity(n_particles);
+        for i in 0..n_particles {
+            let slot = &mut particles[i * dim..(i + 1) * dim];
+            let mut jet_fn = |ev: &mut O::WorkerEvaluator, th: &[f64], dir: &[f64]| {
+                eval_jet(ev, th, dir, &mut fd_scratch)
+            };
+            let log_w = eval_jet_sheaf_particle(
+                &mut eval,
+                dim,
+                seed,
+                i,
+                &charts,
+                log_area,
+                config,
+                &mut jet_fn,
+                &mut scratch,
+                slot,
+            )?;
+            log_weights.push(log_w);
+        }
+        (particles, log_weights)
+    };
+
+    assemble_jet_sheaf_result(
+        &desc,
+        *run.device(),
+        plan,
+        n_charts,
+        derivative_source,
+        particles,
+        log_weights,
+    )
 }
 
 /// Run Paper 01 Jet-Sheaf Atlas using exact `TaylorJet4Evaluator` directional jets.
@@ -558,6 +790,37 @@ where
         .grad_source
         .unwrap_or(DerivativeSource::ExactAd);
     execute_jet_sheaf_core(&run, config, &mut eval, source, |ev, theta, dir| {
+        let mut jet = [0.0; 5];
+        match ev.log_density_jet4_affine(theta, dir, &mut jet)? {
+            EvalOutcome::Finite(()) => Ok(EvalOutcome::Finite(jet)),
+            EvalOutcome::OutsideSupport => Ok(EvalOutcome::OutsideSupport),
+        }
+    })
+}
+
+/// Run Paper 01 Jet-Sheaf Atlas concurrently via `rayon` (with deterministic single-threaded
+/// fallback when `parallel` is disabled) using exact `TaylorJet4Evaluator` directional jets.
+///
+/// Produces **bit-identical** particles, log-weights, and diagnostics compared to
+/// [`run_jet_sheaf_local`].
+///
+/// # Errors
+/// Returns [`OracleError`] on evaluator failure or dimension mismatch.
+#[allow(clippy::needless_pass_by_value)]
+pub fn run_jet_sheaf_parallel<O>(
+    run: PreparedParallelRun<'_, O, InferencePlan>,
+    config: &JetSheafConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: TaylorJet4Evaluator,
+{
+    let source = run
+        .oracle()
+        .descriptor()
+        .grad_source
+        .unwrap_or(DerivativeSource::ExactAd);
+    execute_jet_sheaf_parallel_core(&run, config, source, |ev, theta, dir, _fd_scratch| {
         let mut jet = [0.0; 5];
         match ev.log_density_jet4_affine(theta, dir, &mut jet)? {
             EvalOutcome::Finite(()) => Ok(EvalOutcome::Finite(jet)),
@@ -592,6 +855,33 @@ where
         &mut eval,
         DerivativeSource::FiniteDifference,
         |ev, theta, dir| fd_jet4_affine(ev, theta, dir, h, &mut scratch),
+    )
+}
+
+/// Run Paper 01 Jet-Sheaf Atlas concurrently via `rayon` (with deterministic single-threaded
+/// fallback when `parallel` is disabled) using the 5-point central finite-difference `Jet4`
+/// fallback.
+///
+/// Produces **bit-identical** particles, log-weights, and diagnostics compared to
+/// [`run_jet_sheaf_fd_fallback`].
+///
+/// # Errors
+/// Returns [`OracleError`] on evaluator failure or dimension mismatch.
+#[allow(clippy::needless_pass_by_value)]
+pub fn run_jet_sheaf_fd_fallback_parallel<O>(
+    run: PreparedParallelRun<'_, O, InferencePlan>,
+    config: &JetSheafConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: DensityEvaluator,
+{
+    let h = config.fd_step.max(1e-5);
+    execute_jet_sheaf_parallel_core(
+        &run,
+        config,
+        DerivativeSource::FiniteDifference,
+        |ev, theta, dir, fd_scratch| fd_jet4_affine(ev, theta, dir, h, fd_scratch),
     )
 }
 

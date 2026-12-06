@@ -1,4 +1,4 @@
-//! Phase 2 WASM-clean algorithm integration tests covering Papers 05, 06, 09, and 13.
+//! Phase 2 algorithm integration tests covering Papers 05, 06, 09, and 13.
 
 #![allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 

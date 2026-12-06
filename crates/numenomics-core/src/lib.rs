@@ -1,4 +1,4 @@
-//! Layer 0 (`numenomics-core`): WASM-clean core traits, bound plan validation,
+//! Layer 0 (`numenomics-core`): Native pure-Rust core traits, bound plan validation,
 //! portable `Philox-4x32-10` RNG, type-paired results, sealed pure-Rust certificate
 //! verifiers, and exact-truth golden targets.
 //!

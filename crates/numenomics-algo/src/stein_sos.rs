@@ -1,6 +1,6 @@
 //! Paper 09: Stein-Constrained Lasserre Moment-SOS Certified Bounds.
 //!
-//! Pure-Rust, BLAS-free, WASM-clean candidate builder for 1D polynomial objectives `h(x)` under
+//! Pure-Rust, BLAS-free candidate builder (portable to `wasm32`) for 1D polynomial objectives `h(x)` under
 //! polynomial-potential targets with Stein operator `(A g)(x) = p_1(x) g'(x) + p_0(x) g(x)`.
 //!
 //! Constructs lower and upper dual Stein-SOS certificates `(g_lo, L_lo)` and `(g_hi, L_hi)`
@@ -9,7 +9,7 @@
 //! through [`numenomics_core::cert::verify_to_guarantee`] (`SteinSosVerifier`) so ONLY
 //! exact-dyadic verified identities mint [`GuaranteeLevel::Certified`].
 //!
-//! 100% WASM-clean (`std` only; zero OS threads, I/O, BLAS/LAPACK, or `std::time`).
+//! Native Rust core (optional `default-features = false` for `wasm32` with zero OS threads, I/O, BLAS/LAPACK, or `std::time`).
 
 use faer::{Mat, Side};
 use numenomics_core::cert::{
