@@ -1121,4 +1121,46 @@ fn s3_and_s13_r3_log_magnitude_extreme_scales_and_log_space_lik_precision() {
         "expected lambda == 0.5 for equal extreme precisions, got {}",
         plan.non_center_rules[0].lambda
     );
+
+    // S3 R4: log_s = 1e308 with unit residual has finite density AND finite gradient
+    // (child derivative underflows cleanly to 0.0 via log_abs_d = -inf).
+    let dag_huge_scale = ModelDag::new(
+        "huge_pos_log_scale",
+        2,
+        vec!["v".to_owned(), "x".to_owned()],
+        vec![
+            DagNode {
+                name: "v".to_owned(),
+                param_index: Some(0),
+                dist: DistNode::NormalFixed {
+                    loc: 0.0,
+                    scale: 1.0,
+                },
+            },
+            DagNode {
+                name: "x".to_owned(),
+                param_index: Some(1),
+                dist: DistNode::NormalScaleLocation {
+                    loc_parent: None,
+                    loc_offset: 0.0,
+                    scale_parent: 0,
+                    alpha: 1.0,
+                    beta: 1e308_f64,
+                },
+            },
+        ],
+    )
+    .expect("valid huge_pos_log_scale DAG");
+    let mut ev_huge = dag_huge_scale.acquire_evaluator().expect("eval huge");
+    let mut g_huge = [0.0_f64; 2];
+    let EvalOutcome::Finite(lp_huge) = ev_huge
+        .log_density_grad(&[0.0, 1.0], &mut g_huge)
+        .expect("eval huge grad")
+    else {
+        panic!("expected Finite log_density_grad at log_s = 1e308 with unit residual");
+    };
+    assert!(lp_huge.is_finite());
+    assert!(g_huge.iter().all(|g| g.is_finite()));
+    assert!((g_huge[0] - (-1.0)).abs() < 1e-12);
+    assert_eq!(g_huge[1], 0.0);
 }

@@ -595,7 +595,7 @@ impl ModelDag {
                         (r2, d_lp_dx_opt)
                     } else {
                         let log_abs_r = diff.abs().ln() - log_s;
-                        if !log_abs_r.is_finite() {
+                        if log_abs_r.is_nan() {
                             return Ok(EvalOutcome::OutsideSupport);
                         }
                         let abs_r = log_abs_r.exp();
@@ -604,8 +604,11 @@ impl ModelDag {
                             return Ok(EvalOutcome::OutsideSupport);
                         }
                         let d_lp_dx_opt = if grad_out.is_some() {
+                            // `log_abs_d` may round to `-inf` for huge positive `log_s` (e.g.
+                            // `log_s = 1e308`), which exponentiates cleanly to the exact 0.0
+                            // floating-point derivative. Reject only `NaN` or overflowing `exp`.
                             let log_abs_d = log_abs_r - log_s;
-                            if !log_abs_d.is_finite() {
+                            if log_abs_d.is_nan() {
                                 return Ok(EvalOutcome::OutsideSupport);
                             }
                             let abs_d = log_abs_d.exp();

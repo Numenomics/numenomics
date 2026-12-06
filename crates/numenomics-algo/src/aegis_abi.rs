@@ -238,31 +238,53 @@ fn weighted_mean_and_sd(
     Some((mean, sd))
 }
 
-/// Compute `(a1 + b1) - (a2 + b2)` for finite inputs without spurious overflow of `a1 + b1`
-/// or `a2 + b2`.
+/// Exact error-free transformation `a + b = s + e` (Knuth `TwoSum`).
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    let e = (a - (s - bb)) + (b - bb);
+    (s, e)
+}
+
+/// Compute `(a1 + b1) - (a2 + b2)` for finite inputs using Shewchuk `grow_expansion` exact
+/// compensated summation over the 4 signed terms `[a1, b1, -a2, -b2]`, with exact power-of-two
+/// scaling (`0.125` / `8.0`) when magnitudes exceed `1e300` to prevent intermediate overflow.
 fn shifted_logit_diff(a1: f64, b1: f64, a2: f64, b2: f64) -> f64 {
-    let h1 = 0.5 * a1 + 0.5 * b1;
-    let h2 = 0.5 * a2 + 0.5 * b2;
-    let hd = h1 - h2;
-    if !hd.is_finite() {
-        return if h1 > h2 {
-            f64::INFINITY
-        } else {
-            f64::NEG_INFINITY
-        };
+    let terms = [a1, b1, -a2, -b2];
+    let max_abs = terms.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if max_abs == 0.0 {
+        return 0.0;
     }
-    if hd.abs() > 500.0 {
-        return 2.0 * hd;
-    }
-    let da = a1 - a2;
-    let db = b1 - b2;
-    if da.is_finite() && db.is_finite() {
-        let direct = da + db;
-        if direct.is_finite() {
-            return direct;
+    let (scale, unscale) = if max_abs > 1e300 {
+        (0.125_f64, 8.0_f64)
+    } else {
+        (1.0_f64, 1.0_f64)
+    };
+    let mut exp = [0.0_f64; 4];
+    let mut len = 0usize;
+    for raw in terms {
+        let mut q = raw * scale;
+        let mut out_len = 0usize;
+        for i in 0..len {
+            let (s, e) = two_sum(q, exp[i]);
+            q = s;
+            if e != 0.0 {
+                exp[out_len] = e;
+                out_len += 1;
+            }
         }
+        if q != 0.0 {
+            exp[out_len] = q;
+            out_len += 1;
+        }
+        len = out_len;
     }
-    2.0 * hd
+    let mut total = 0.0_f64;
+    for &v in &exp[..len] {
+        total += v;
+    }
+    total * unscale
 }
 
 /// Compute `softmax(potentials + log_priors)` stably without forming overflowing `s_i + lp_i`
@@ -2069,8 +2091,11 @@ pub fn energy_distance_point(
         });
     }
 
-    // Center and scale all points into [-1, 1]^d using overflow-free half-spans so neither
-    // individual distances nor their sums can overflow before the final rescaling.
+    // Normalize all points into a common bounded domain before accumulating sums.
+    // Prefer full-span shifting from `coord_min` whenever every coordinate span is finite so
+    // tiny subnormal ranges (e.g. `f64::MIN_POSITIVE` vs `next_up()`) are never erased by halving;
+    // fall back to overflow-free half-center/half-span scaling only when a coordinate span exceeds
+    // `f64::MAX`.
     let mut coord_min = y_obs.to_vec();
     let mut coord_max = y_obs.to_vec();
     for i in 0..n_ref {
@@ -2084,26 +2109,44 @@ pub fn energy_distance_point(
             }
         }
     }
-    let mut center = vec![0.0_f64; data_dim];
-    let mut half_scale = 0.0_f64;
+    let mut span_overflowed = false;
+    let mut max_full_span = 0.0_f64;
     for c in 0..data_dim {
-        center[c] = 0.5 * coord_min[c] + 0.5 * coord_max[c];
-        let hs = 0.5 * coord_max[c] - 0.5 * coord_min[c];
-        if hs > half_scale {
-            half_scale = hs;
+        let span = coord_max[c] - coord_min[c];
+        if !span.is_finite() {
+            span_overflowed = true;
+            break;
+        }
+        if span > max_full_span {
+            max_full_span = span;
         }
     }
-    if half_scale == 0.0 {
+
+    let (anchor, scale) = if span_overflowed {
+        let mut center = vec![0.0_f64; data_dim];
+        let mut half_scale = 0.0_f64;
+        for c in 0..data_dim {
+            center[c] = 0.5 * coord_min[c] + 0.5 * coord_max[c];
+            let hs = 0.5 * coord_max[c] - 0.5 * coord_min[c];
+            if hs > half_scale {
+                half_scale = hs;
+            }
+        }
+        (center, half_scale)
+    } else {
+        (coord_min, max_full_span)
+    };
+    if scale == 0.0 {
         return Ok(0.0);
     }
 
     let s_obs: Vec<f64> = (0..data_dim)
-        .map(|c| (y_obs[c] - center[c]) / half_scale)
+        .map(|c| (y_obs[c] - anchor[c]) / scale)
         .collect();
     let mut s_ref = vec![0.0_f64; n_ref * data_dim];
     for i in 0..n_ref {
         for c in 0..data_dim {
-            s_ref[i * data_dim + c] = (y_ref[i * data_dim + c] - center[c]) / half_scale;
+            s_ref[i * data_dim + c] = (y_ref[i * data_dim + c] - anchor[c]) / scale;
         }
     }
 
@@ -2123,7 +2166,7 @@ pub fn energy_distance_point(
     }
     let e_qy = sum_qy / n_f;
     let mean_pairwise_yy = sum_pairwise_yy / (n_f * (n_f - 1.0));
-    Ok((2.0 * e_qy - mean_pairwise_yy).max(0.0) * half_scale)
+    Ok((2.0 * e_qy - mean_pairwise_yy).max(0.0) * scale)
 }
 
 /// Evaluate Aegis-ABI Layer 2 joint local certificate on raw importance log-weights and

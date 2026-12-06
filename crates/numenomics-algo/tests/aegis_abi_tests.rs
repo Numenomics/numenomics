@@ -1229,4 +1229,38 @@ fn regression_s8_and_s15_r3_energy_common_scaling_and_hodge_softmax_overflow() {
         "expected [0.0, 1.0], got {:?}",
         res.posterior_model_probs
     );
+
+    // S8 R4: tiny subnormal span between f64::MIN_POSITIVE and its next representable float
+    // must NOT be erased by halving endpoints before subtraction.
+    let tiny_obs = [f64::MIN_POSITIVE];
+    let next_f = f64::MIN_POSITIVE.next_up();
+    let tiny_ref = [next_f, next_f];
+    let ed_tiny = energy_distance_point(&tiny_ref, 2, 1, &tiny_obs).expect("energy tiny span");
+    let expected_tiny = 2.0 * f64::from_bits(1);
+    assert_eq!(
+        ed_tiny, expected_tiny,
+        "expected exact 2*ulp subnormal energy {expected_tiny:e}, got {ed_tiny:e}"
+    );
+
+    // S15 R4: edges (0,1,-1e16) and (0,2,1e16) with priors [1, 0, -1e16] must preserve the
+    // +1.0 logit difference via compensated summation (~[0.731, 0.0, 0.269]), NOT [0.5, 0, 0.5].
+    let edges_r4 = vec![
+        HodgeEdge::new(0, 1, -1e16_f64),
+        HodgeEdge::new(0, 2, 1e16_f64),
+    ];
+    let cfg_r4 = HodgeConfig {
+        log_model_priors: Some(vec![1.0, 0.0, -1e16_f64]),
+        allow_bridges: true,
+        ..Default::default()
+    };
+    let res_r4 = solve_hodge_model_comparison(3, &edges_r4, &cfg_r4).expect("hodge cancel");
+    let p0_expected = 1.0 / (1.0 + (-1.0_f64).exp());
+    let p2_expected = 1.0 - p0_expected;
+    assert!(
+        (res_r4.posterior_model_probs[0] - p0_expected).abs() < 1e-6
+            && res_r4.posterior_model_probs[1] < 1e-12
+            && (res_r4.posterior_model_probs[2] - p2_expected).abs() < 1e-6,
+        "expected ~[{p0_expected:.6}, 0.0, {p2_expected:.6}], got {:?}",
+        res_r4.posterior_model_probs
+    );
 }
