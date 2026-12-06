@@ -1191,6 +1191,7 @@ fn regression_s1_r2_max_shifted_normalization_and_zero_mass_cloud_refuses_imh() 
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn regression_s8_and_s15_r3_energy_common_scaling_and_hodge_softmax_overflow() {
     // S8 R3 (1): y_ref = [-1, 1, -1, 1] and y_obs = [6e307] must return finite ~1.2e308, not inf.
     let y_ref = [-1.0_f64, 1.0_f64, -1.0_f64, 1.0_f64];
@@ -1260,6 +1261,16 @@ fn regression_s8_and_s15_r3_energy_common_scaling_and_hodge_softmax_overflow() {
         ed_pos_max,
         f64::MAX,
         "expected exact f64::MAX for y_obs=[MAX], y_ref=[0.75*2^970, MAX/2], got {ed_pos_max:e}"
+    );
+
+    // S8 R8: translation invariance with huge x = 2^550 and unit gap in coordinate 1.
+    let x_big = 2.0_f64.powi(550);
+    let trans_obs = [x_big, 0.0];
+    let trans_ref = [x_big, 1.0, x_big.next_up(), 1.0];
+    let ed_trans = energy_distance_point(&trans_ref, 2, 2, &trans_obs).expect("energy translation");
+    assert!(
+        (ed_trans - 1.0).abs() < 1e-12,
+        "expected translation-invariant energy == 1.0, got {ed_trans:e}"
     );
 
     // S15 R4: edges (0,1,-1e16) and (0,2,1e16) with priors [1, 0, -1e16] must preserve the

@@ -2067,12 +2067,6 @@ fn dd_add(lhs: (f64, f64), rhs: (f64, f64)) -> (f64, f64) {
     two_sum(mid_sum, mid_err + lo_err)
 }
 
-/// Double-double subtraction `(a_hi, a_lo) - (b_hi, b_lo)`.
-#[inline]
-fn dd_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
-    dd_add(a, (-b.0, -b.1))
-}
-
 /// Double-double division by a finite nonzero `f64` scalar `b`.
 #[inline]
 fn dd_div_f64(a: (f64, f64), b: f64) -> (f64, f64) {
@@ -2110,43 +2104,139 @@ fn binary_exponent_pos(x: f64) -> i32 {
     }
 }
 
-/// Double-double Euclidean distance `||a - b||_2` on power-of-two-scaled points.
+/// Exact coordinate difference `a - b = (hi + lo) * 2^shift` for finite `a, b`, using
+/// power-of-two pre-halving only when `max(|a|, |b|) > 1e300` so intermediate sums never overflow.
 #[inline]
-fn dd_l2_diff(a: &[f64], b: &[f64]) -> (f64, f64) {
-    if a.len() == 1 {
-        let (hi, lo) = two_sum(a[0], -b[0]);
-        return if hi < 0.0 || (hi == 0.0 && lo < 0.0) {
-            (-hi, -lo)
-        } else {
-            (hi, lo)
-        };
+fn dd_coord_diff(a: f64, b: f64) -> (f64, f64, i32) {
+    if a.abs().max(b.abs()) > 1e300 {
+        let (hi, lo) = two_sum(0.5 * a, -0.5 * b);
+        (hi, lo, 1)
+    } else {
+        let (hi, lo) = two_sum(a, -b);
+        (hi, lo, 0)
     }
+}
+
+/// Scale-free double-double Euclidean distance `||a - b||_2 = (r_hi + r_lo) * 2^k_pair` with
+/// `r_hi` normalized to `[1, 2 * sqrt(d)]` (or `(0, 0, 0)` when `a == b`). Translation-invariant
+/// and immune to intermediate squaring overflow or underflow.
+fn dd_l2_diff_scaled(a: &[f64], b: &[f64]) -> (f64, f64, i32) {
+    if a.len() == 1 {
+        let (mut hi, mut lo, shift) = dd_coord_diff(a[0], b[0]);
+        if hi == 0.0 && lo == 0.0 {
+            return (0.0, 0.0, 0);
+        }
+        if hi < 0.0 || (hi == 0.0 && lo < 0.0) {
+            hi = -hi;
+            lo = -lo;
+        }
+        let k = binary_exponent_pos(hi);
+        return (scale_pow2(hi, -k), scale_pow2(lo, -k), k + shift);
+    }
+
+    let mut k_max: Option<i32> = None;
+    for (&ai, &bi) in a.iter().zip(b.iter()) {
+        let (hi, _, shift) = dd_coord_diff(ai, bi);
+        let ahi = hi.abs();
+        if ahi > 0.0 {
+            let k = binary_exponent_pos(ahi) + shift;
+            k_max = Some(k_max.map_or(k, |cur| cur.max(k)));
+        }
+    }
+    let Some(k_pair) = k_max else {
+        return (0.0, 0.0, 0);
+    };
+
     let mut sq = (0.0_f64, 0.0_f64);
     for (&ai, &bi) in a.iter().zip(b.iter()) {
-        let (d_hi, d_lo) = two_sum(ai, -bi);
-        let (p_hi, p_lo) = two_prod(d_hi, d_hi);
-        let term = two_sum(p_hi, 2.0 * d_hi * d_lo + p_lo);
+        let (d_hi, d_lo, shift) = dd_coord_diff(ai, bi);
+        if d_hi == 0.0 && d_lo == 0.0 {
+            continue;
+        }
+        let s_hi = scale_pow2(d_hi, shift - k_pair);
+        let s_lo = scale_pow2(d_lo, shift - k_pair);
+        let (p_hi, p_lo) = two_prod(s_hi, s_hi);
+        let term = dd_add((p_hi, p_lo), (2.0 * s_hi * s_lo, 0.0));
         sq = dd_add(sq, term);
     }
     if sq.0 <= 0.0 {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0);
     }
-    let r = sq.0.sqrt();
-    let (r2_hi, r2_lo) = two_prod(r, r);
-    let rem = (sq.0 - r2_hi) - r2_lo + sq.1;
-    two_sum(r, rem / (2.0 * r))
+    let root = sq.0.sqrt();
+    let (sq_est_hi, sq_est_lo) = two_prod(root, root);
+    let rem = (sq.0 - sq_est_hi) - sq_est_lo + sq.1;
+    let (r_hi, r_lo) = two_sum(root, rem / (2.0 * root));
+    (r_hi, r_lo, k_pair)
+}
+
+/// Shewchuk `grow_expansion` into a dynamic non-overlapping expansion buffer.
+fn grow_expansion(exp: &mut Vec<f64>, val: f64) {
+    if val == 0.0 {
+        return;
+    }
+    let mut q = val;
+    let mut write_idx = 0usize;
+    for read_idx in 0..exp.len() {
+        let (s, e) = two_sum(q, exp[read_idx]);
+        q = s;
+        if e != 0.0 {
+            exp[write_idx] = e;
+            write_idx += 1;
+        }
+    }
+    exp.truncate(write_idx);
+    if q != 0.0 {
+        exp.push(q);
+    }
+}
+
+/// Shewchuk `compress` pass reducing an expansion so its leading two components capture
+/// full double-double precision even after massive cancellation.
+fn compress_expansion(exp: &mut Vec<f64>) {
+    if exp.len() <= 1 {
+        return;
+    }
+    // Top-down pass.
+    let n = exp.len();
+    let mut q = exp[n - 1];
+    let mut bottom = n - 1;
+    for i in (0..(n - 1)).rev() {
+        let (s, e) = two_sum(q, exp[i]);
+        if e == 0.0 {
+            q = s;
+        } else {
+            exp[bottom] = s;
+            bottom -= 1;
+            q = e;
+        }
+    }
+    exp[bottom] = q;
+
+    // Bottom-up pass.
+    let mut top = 0usize;
+    let mut q = exp[bottom];
+    for i in (bottom + 1)..n {
+        let (s, e) = two_sum(exp[i], q);
+        if e != 0.0 {
+            exp[top] = e;
+            top += 1;
+        }
+        q = s;
+    }
+    exp[top] = q;
+    exp.truncate(top + 1);
 }
 
 /// Energy distance between point observation `y_obs` and empirical reference cloud `y_ref`:
 /// `E_dist(y_obs, Y) = 2 * E[||y_obs - Y||_2] - E[||Y - Y'||_2]`.
 ///
-/// Uses exact power-of-two scaling and double-double (`~106`-bit) accumulation for both means
-/// and their difference before a single final power-of-two rescaling, avoiding sum overflow,
-/// subnormal span erasure, and boundary rounding into `+inf` near `f64::MAX`.
+/// Uses translation-invariant pairwise double-double distances, a global power-of-two span scale,
+/// and exact Shewchuk expansion accumulation of `(n - 1) * sum d(y, r_i) - sum_{i<j} d(r_i, r_j)`
+/// before a single final division and power-of-two rescaling.
 ///
 /// # Errors
 /// Returns [`OracleError`] on dimension mismatch or insufficient reference samples (`n_ref < 2`).
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 pub fn energy_distance_point(
     y_ref: &[f64],
     n_ref: usize,
@@ -2171,53 +2261,91 @@ pub fn energy_distance_point(
         });
     }
 
-    // Find the largest coordinate magnitude across y_obs and y_ref so a single exact
-    // power-of-two scaling (with zero anchor shift, avoiding any pre-DD shift rounding) maps
-    // every coordinate into [-2, 2] without losing precision.
-    let mut ref_mag = 0.0_f64;
-    for &v in y_obs {
-        let av = v.abs();
-        if av > ref_mag {
-            ref_mag = av;
+    // Choose global scaling exponent from coordinate spans (translation-invariant).
+    let mut coord_min = y_obs.to_vec();
+    let mut coord_max = y_obs.to_vec();
+    for i in 0..n_ref {
+        let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
+        for c in 0..data_dim {
+            if ri[c] < coord_min[c] {
+                coord_min[c] = ri[c];
+            }
+            if ri[c] > coord_max[c] {
+                coord_max[c] = ri[c];
+            }
         }
     }
-    for &v in y_ref {
-        let av = v.abs();
-        if av > ref_mag {
-            ref_mag = av;
+    let mut k_global_opt: Option<i32> = None;
+    for c in 0..data_dim {
+        let span = coord_max[c] - coord_min[c];
+        let k_c = if span.is_finite() {
+            if span > 0.0 {
+                Some(binary_exponent_pos(span))
+            } else {
+                None
+            }
+        } else {
+            let hs = 0.5 * coord_max[c] - 0.5 * coord_min[c];
+            Some(binary_exponent_pos(hs) + 1)
+        };
+        if let Some(kc) = k_c {
+            k_global_opt = Some(k_global_opt.map_or(kc, |cur| cur.max(kc)));
         }
     }
-    if ref_mag == 0.0 {
+    let Some(k_global) = k_global_opt else {
         return Ok(0.0);
-    }
+    };
 
-    let k = binary_exponent_pos(ref_mag);
-    let s_obs: Vec<f64> = y_obs.iter().map(|&v| scale_pow2(v, -k)).collect();
-    let s_ref: Vec<f64> = y_ref.iter().map(|&v| scale_pow2(v, -k)).collect();
-
+    // Accumulate (n - 1) * sum_i d(y_obs, r_i) - sum_{i < j} d(r_i, r_j) in exact Shewchuk
+    // expansion form scaled by 2^{-k_global} so large canceling terms never erase small gaps.
     let n_f = n_ref as f64;
-    let mut sum_qy = (0.0_f64, 0.0_f64);
+    let nm1 = (n_ref - 1) as f64;
+    let mut exp = Vec::with_capacity(16);
     for i in 0..n_ref {
-        let ri = &s_ref[i * data_dim..(i + 1) * data_dim];
-        sum_qy = dd_add(sum_qy, dd_l2_diff(&s_obs, ri));
+        let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
+        let (r_hi, r_lo, k_pair) = dd_l2_diff_scaled(y_obs, ri);
+        if r_hi == 0.0 && r_lo == 0.0 {
+            continue;
+        }
+        let delta_k = k_pair - k_global;
+        let (p_hi, p_lo) = two_prod(r_hi, nm1);
+        grow_expansion(&mut exp, scale_pow2(p_hi, delta_k));
+        grow_expansion(&mut exp, scale_pow2(p_lo, delta_k));
+        grow_expansion(&mut exp, scale_pow2(r_lo * nm1, delta_k));
     }
-    let mut sum_pairwise_yy = (0.0_f64, 0.0_f64);
     for i in 0..n_ref {
-        let ri = &s_ref[i * data_dim..(i + 1) * data_dim];
+        let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
         for j in (i + 1)..n_ref {
-            let rj = &s_ref[j * data_dim..(j + 1) * data_dim];
-            let d = dd_l2_diff(ri, rj);
-            sum_pairwise_yy = dd_add(sum_pairwise_yy, (2.0 * d.0, 2.0 * d.1));
+            let rj = &y_ref[j * data_dim..(j + 1) * data_dim];
+            let (r_hi, r_lo, k_pair) = dd_l2_diff_scaled(ri, rj);
+            if r_hi == 0.0 && r_lo == 0.0 {
+                continue;
+            }
+            let delta_k = k_pair - k_global;
+            grow_expansion(&mut exp, -scale_pow2(r_hi, delta_k));
+            grow_expansion(&mut exp, -scale_pow2(r_lo, delta_k));
         }
     }
-    let two_e_qy = dd_div_f64((2.0 * sum_qy.0, 2.0 * sum_qy.1), n_f);
-    let mean_pairwise_yy = dd_div_f64(sum_pairwise_yy, n_f * (n_f - 1.0));
-    let diff = dd_sub(two_e_qy, mean_pairwise_yy);
-    let diff_f64 = diff.0 + diff.1;
-    if diff_f64 <= 0.0 {
+
+    compress_expansion(&mut exp);
+    if exp.is_empty() {
         return Ok(0.0);
     }
-    Ok(scale_pow2(diff_f64, k))
+    let hi = exp[exp.len() - 1];
+    let lo = if exp.len() >= 2 {
+        exp[exp.len() - 2]
+    } else {
+        0.0
+    };
+    if hi < 0.0 || (hi == 0.0 && lo <= 0.0) {
+        return Ok(0.0);
+    }
+    let scaled_ed = dd_div_f64((hi, lo), 0.5 * n_f * nm1);
+    let val = scaled_ed.0 + scaled_ed.1;
+    if val <= 0.0 {
+        return Ok(0.0);
+    }
+    Ok(scale_pow2(val, k_global))
 }
 
 /// Evaluate Aegis-ABI Layer 2 joint local certificate on raw importance log-weights and
