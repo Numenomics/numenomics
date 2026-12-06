@@ -7,7 +7,7 @@ The probabilistic inference domain of `numenomics`: turning statistical models a
 ### Model Representation & Capabilities
 
 **Oracle**:
-A mathematical evaluation target defined over a declared coordinate space that supplies log-density values and, optionally, higher-order, batched, pointwise, structural, or generative queries. Baseline Oracles (`LocalOracle`) require only caller-thread execution; `SyncOracle` refines `LocalOracle` for adapters proven safe across OS worker threads.
+A mathematical evaluation target represented under the minimal `LocalOracle` base handle (`!Send`, `!Sync` allowed) and split cleanly by mathematical contract into **`DensityOracle`** (supplies `log_density` over a declared coordinate space and reference measure, plus optional higher-order, batched, pointwise, or structural queries), **`SimulatorOracle`** (likelihood-free prior/data simulation and conditioning for Paper 12 / SBI with **no fake `log_density`**), and **`TractableSimulatorOracle`** (implementing both). **`SyncOracle`** refines `DensityOracle` with `Send + Sync` and `WorkerEvaluator: Send + 'static` exclusively for adapters proven safe across OS worker threads.
 _Avoid_: Model, target function, likelihood, posterior object
 
 **Capability Tier**:
@@ -15,7 +15,7 @@ A formally declared class of mathematical queries an Oracle can answer, such as 
 _Avoid_: Feature flag, trait level, backend capability
 
 **Execution Affinity**:
-The threading contract declared by an Oracle (`CallerThreadOnly`, `AnyThreadSerialized`, or `ConcurrentWorkers`) specifying which OS threads may legally invoke its evaluator.
+The threading contract declared by an Oracle (`CallerThreadOnly`, `AnyThreadSerialized`, or `ConcurrentWorkers`) specifying which OS threads may legally invoke its evaluator and release its context. `CallerThreadOnly` FFI adapters enforce registration-thread OS `ThreadId` identity on both evaluation and release; independent parallel dispatch requires **both** `SyncOracle` **and** `ConcurrentWorkers`.
 _Avoid_: Thread safety flag, mutex mode, parallel flag
 
 **Density Semantics**:
@@ -36,9 +36,9 @@ _Avoid_: Model suite, comparison DAG, model registry
 
 ### Execution, Precision & Randomness
 
-**Inference Plan**:
-An immutable specification pairing an inference algorithm, its required Capability Tiers and Density Semantics, an `ExecutionPrecision`, an `ExecutionTarget`, and a deterministic root seed. Only a validated `ValidatedPlan` produced by `numenomics-core` may execute.
-_Avoid_: Job config, sampler settings, run spec
+**Inference Plan & Prepared Run**:
+An immutable specification pairing an inference algorithm, its required Capability Tiers, `OracleKind`, `ReferenceMeasure`, `DensitySemantics`, `ExecutionPrecision`, and a deterministic root seed. Calling `prepare(oracle, device)` (or `prepare_parallel(oracle, device)`) in `numenomics-core` validates all contracts and binds the actual Oracle reference, probed device handle, and method configuration into an opaque **`PreparedRun`** (or **`PreparedParallelRun`**), making validate-A-run-B mismatches unrepresentable.
+_Avoid_: Job config, sampler settings, run spec, unbound validated plan
 
 **Execution Target**:
 The hardware and concurrency environment chosen to execute an Inference Plan, such as caller-thread CPU, multi-core CPU, browser WebAssembly (`wasm32` with `std`), or a capability-probed GPU device.
@@ -49,7 +49,7 @@ The floating-point arithmetic policy governing numerical execution (`Fp64`, `Mix
 _Avoid_: Dtype, float mode, exact mode, accuracy setting
 
 **Guarantee Level**:
-The epistemic status attached to an Inference Result (`Empirical`, `ExactReplay`, `Certified`, or `Uncertified`), decoupled from `ExecutionPrecision`. `Certified` is issued only by an independent verifier checking explicit mathematical assumptions and replayable proof inputs.
+The live epistemic status attached to an Inference Result (`Empirical`, `ExactReplay`, `Certified(Box<VerifiedCertificate>)`, or `Uncertified`), decoupled from `ExecutionPrecision`. `VerifiedCertificate` has private fields and does **not** implement `Deserialize`: deserialized bytes always yield an `UnverifiedProofArtifact` that can only promote to `Certified` after `CertificateVerifier::verify(...)` checks it against the actual target and claimed endpoints.
 _Avoid_: Exactness flag, verified float, precision level
 
 **Substream**:
@@ -67,17 +67,17 @@ _Avoid_: Coupling convergence, chain merge, mixing
 ### Outputs, Diagnostics & Certification
 
 **Inference Result**:
-The canonical, self-describing result returned by executing a `ValidatedPlan`, carrying immutable provenance, a `GuaranteeLevel`, a payload-appropriate `DiagnosticReport`, and a strictly typed `ResultPayload` (`ChainDraws`, `WeightedParticles`, `SignedUnbiasedEstimate`, `CertifiedBound`, `ModelGraphEvidence`, or `AuditVerdict`).
+The canonical, private-field, self-describing result returned by executing a `PreparedRun` (or `PreparedParallelRun`), constructed only via checked constructors with read-only getters. Carries immutable provenance, a `GuaranteeLevel`, and a strictly type-paired `ResultPayload` (`ChainDraws`, `WeightedParticles`, `SignedUnbiasedEstimate`, `CertifiedBound`, `ModelGraphEvidence`, or `AuditVerdict`) embedding its matched diagnostics directly inside each variant so impossible payload/diagnostic pairs are unrepresentable.
 _Avoid_: Fit object, trace, output blob, generic sample buffer
 
-**Diagnostic Report**:
-A structured mathematical summary attached to an Inference Result whose metrics are type-restricted to match the `ResultPayload` (for example, split rank-$\hat{R}$ and uncapped ESS for `ChainDraws`, Tail Concentration Index for `WeightedParticles`, meeting times and censoring status for `SignedUnbiasedEstimate`).
-_Avoid_: Summary stats, health check, metrics report
+**Paired Diagnostics**:
+The structured mathematical summary embedded directly inside each `ResultPayload` variant (for example, `ChainDiagnostics` with split rank-$\hat{R}$ and uncapped ESS inside `ChainDraws`, `ImportanceDiagnostics` with Tail Concentration Index inside `WeightedParticles`, `CoupledSignedDiagnostics` inside `SignedUnbiasedEstimate`), preventing mismatched payload/diagnostic pairings at the type level.
+_Avoid_: Summary stats, health check, untyped metrics report
 
 **Tail Concentration Index**:
 The estimated Pareto tail shape parameter—distinguishing exact Pareto-oracle concentration bounds from fitted finite-sample diagnostics (`k_2nd`, heuristic `k_safe`, and Fisher buffer) and preserving distinct tied-weight outcomes across consumers.
 _Avoid_: k-hat score, PSIS score, weight metric
 
-**Certificate**:
-A mathematically verifiable proof artifact emitted by an independent verifier (such as outward-rounded interval coverage for CROWN-OS\* or exact-dyadic PSD Gram verification for Stein-SOS) carrying explicit assumptions, verified bounds, and replayable proof inputs.
+**Certificate & Proof Artifact**:
+A mathematically verifiable proof split strictly into two types: **`UnverifiedProofArtifact`** (serializable/deserializable wire representation carrying replayable proof inputs, target digest, and claimed endpoints) and sealed **`VerifiedCertificate`** (non-deserializable proof witness emitted exclusively by an independent `CertificateVerifier::verify(...)`—such as outward-rounded interval coverage for CROWN-OS\* or exact-dyadic PSD Gram verification for Stein-SOS—after validating against the actual target and claimed endpoints).
 _Avoid_: Confidence interval, error bar, credible interval, diagnostic pass
