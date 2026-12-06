@@ -2058,15 +2058,6 @@ fn two_prod(a: f64, b: f64) -> (f64, f64) {
     (p, e)
 }
 
-/// Double-double addition `(a_hi, a_lo) + (b_hi, b_lo)`.
-#[inline]
-fn dd_add(lhs: (f64, f64), rhs: (f64, f64)) -> (f64, f64) {
-    let (hi_sum, hi_err) = two_sum(lhs.0, rhs.0);
-    let (lo_sum, lo_err) = two_sum(lhs.1, rhs.1);
-    let (mid_sum, mid_err) = two_sum(hi_sum, hi_err + lo_sum);
-    two_sum(mid_sum, mid_err + lo_err)
-}
-
 /// Double-double division by a finite nonzero `f64` scalar `b`.
 #[inline]
 fn dd_div_f64(a: (f64, f64), b: f64) -> (f64, f64) {
@@ -2104,139 +2095,261 @@ fn binary_exponent_pos(x: f64) -> i32 {
     }
 }
 
-/// Exact coordinate difference `a - b = (hi + lo) * 2^shift` for finite `a, b`, using
-/// power-of-two pre-halving only when `max(|a|, |b|) > 1e300` so intermediate sums never overflow.
+/// Unbounded-exponent normalized floating-point value `m * 2^e` with `|m| in [1, 2)` (or `m == 0, e == 0`).
+/// Eliminates intermediate overflow and underflow across arbitrary exponent separations.
+#[derive(Clone, Copy, Debug)]
+struct ScaledFloat {
+    m: f64,
+    e: i32,
+}
+
+const SF_ZERO: ScaledFloat = ScaledFloat { m: 0.0, e: 0 };
+
 #[inline]
-fn dd_coord_diff(a: f64, b: f64) -> (f64, f64, i32) {
-    if a.abs().max(b.abs()) > 1e300 {
-        let (hi, lo) = two_sum(0.5 * a, -0.5 * b);
-        (hi, lo, 1)
+fn sf_norm(m: f64, e: i32) -> ScaledFloat {
+    if m == 0.0 {
+        return SF_ZERO;
+    }
+    let k = binary_exponent_pos(m.abs());
+    ScaledFloat {
+        m: scale_pow2(m, -k),
+        e: e + k,
+    }
+}
+
+#[inline]
+fn sf_from_f64(x: f64) -> ScaledFloat {
+    sf_norm(x, 0)
+}
+
+#[inline]
+fn sf_neg(x: ScaledFloat) -> ScaledFloat {
+    if x.m == 0.0 {
+        SF_ZERO
     } else {
-        let (hi, lo) = two_sum(a, -b);
-        (hi, lo, 0)
+        ScaledFloat { m: -x.m, e: x.e }
     }
 }
 
-/// Scale-free double-double Euclidean distance `||a - b||_2 = (r_hi + r_lo) * 2^k_pair` with
-/// `r_hi` normalized to `[1, 2 * sqrt(d)]` (or `(0, 0, 0)` when `a == b`). Translation-invariant
-/// and immune to intermediate squaring overflow or underflow.
-fn dd_l2_diff_scaled(a: &[f64], b: &[f64]) -> (f64, f64, i32) {
-    if a.len() == 1 {
-        let (mut hi, mut lo, shift) = dd_coord_diff(a[0], b[0]);
-        if hi == 0.0 && lo == 0.0 {
-            return (0.0, 0.0, 0);
-        }
-        if hi < 0.0 || (hi == 0.0 && lo < 0.0) {
-            hi = -hi;
-            lo = -lo;
-        }
-        let k = binary_exponent_pos(hi);
-        return (scale_pow2(hi, -k), scale_pow2(lo, -k), k + shift);
+/// Exact error-free sum `a + b = big + small` in unbounded-exponent `ScaledFloat` form.
+#[inline]
+fn sf_two_sum(mut a: ScaledFloat, mut b: ScaledFloat) -> (ScaledFloat, ScaledFloat) {
+    if a.m == 0.0 {
+        return (b, SF_ZERO);
     }
-
-    let mut k_max: Option<i32> = None;
-    for (&ai, &bi) in a.iter().zip(b.iter()) {
-        let (hi, _, shift) = dd_coord_diff(ai, bi);
-        let ahi = hi.abs();
-        if ahi > 0.0 {
-            let k = binary_exponent_pos(ahi) + shift;
-            k_max = Some(k_max.map_or(k, |cur| cur.max(k)));
-        }
+    if b.m == 0.0 {
+        return (a, SF_ZERO);
     }
-    let Some(k_pair) = k_max else {
-        return (0.0, 0.0, 0);
-    };
-
-    let mut sq = (0.0_f64, 0.0_f64);
-    for (&ai, &bi) in a.iter().zip(b.iter()) {
-        let (d_hi, d_lo, shift) = dd_coord_diff(ai, bi);
-        if d_hi == 0.0 && d_lo == 0.0 {
-            continue;
-        }
-        let s_hi = scale_pow2(d_hi, shift - k_pair);
-        let s_lo = scale_pow2(d_lo, shift - k_pair);
-        let (p_hi, p_lo) = two_prod(s_hi, s_hi);
-        let term = dd_add((p_hi, p_lo), (2.0 * s_hi * s_lo, 0.0));
-        sq = dd_add(sq, term);
+    if b.e > a.e {
+        std::mem::swap(&mut a, &mut b);
     }
-    if sq.0 <= 0.0 {
-        return (0.0, 0.0, 0);
+    let diff_e = a.e - b.e;
+    if diff_e > 55 {
+        return (a, b);
     }
-    let root = sq.0.sqrt();
-    let (sq_est_hi, sq_est_lo) = two_prod(root, root);
-    let rem = (sq.0 - sq_est_hi) - sq_est_lo + sq.1;
-    let (r_hi, r_lo) = two_sum(root, rem / (2.0 * root));
-    (r_hi, r_lo, k_pair)
+    let b_aligned = scale_pow2(b.m, -diff_e);
+    let (sum_m, err_m) = two_sum(a.m, b_aligned);
+    (sf_norm(sum_m, a.e), sf_norm(err_m, a.e))
 }
 
-/// Shewchuk `grow_expansion` into a dynamic non-overlapping expansion buffer.
-fn grow_expansion(exp: &mut Vec<f64>, val: f64) {
-    if val == 0.0 {
+/// Exact error-free product `a * b = hi + lo` in unbounded-exponent `ScaledFloat` form.
+#[inline]
+fn sf_mul_exact(a: ScaledFloat, b: ScaledFloat) -> (ScaledFloat, ScaledFloat) {
+    if a.m == 0.0 || b.m == 0.0 {
+        return (SF_ZERO, SF_ZERO);
+    }
+    let (p_hi, p_lo) = two_prod(a.m, b.m);
+    let exp = a.e + b.e;
+    (sf_norm(p_hi, exp), sf_norm(p_lo, exp))
+}
+
+#[inline]
+fn sf_div_approx(num: ScaledFloat, den: ScaledFloat) -> ScaledFloat {
+    if num.m == 0.0 {
+        return SF_ZERO;
+    }
+    sf_norm(num.m / den.m, num.e - den.e)
+}
+
+/// Unbounded-exponent Shewchuk `grow_expansion` keeping terms non-overlapping in increasing exponent order.
+fn sf_grow_expansion(exp: &mut Vec<ScaledFloat>, val: ScaledFloat) {
+    if val.m == 0.0 {
         return;
     }
     let mut q = val;
     let mut write_idx = 0usize;
     for read_idx in 0..exp.len() {
-        let (s, e) = two_sum(q, exp[read_idx]);
-        q = s;
-        if e != 0.0 {
-            exp[write_idx] = e;
+        let (big, small) = sf_two_sum(q, exp[read_idx]);
+        q = big;
+        if small.m != 0.0 {
+            exp[write_idx] = small;
             write_idx += 1;
         }
     }
     exp.truncate(write_idx);
-    if q != 0.0 {
+    if q.m != 0.0 {
         exp.push(q);
     }
 }
 
-/// Shewchuk `compress` pass reducing an expansion so its leading two components capture
-/// full double-double precision even after massive cancellation.
-fn compress_expansion(exp: &mut Vec<f64>) {
+/// Unbounded-exponent Shewchuk `compress` pass so leading entries capture full precision
+/// even after arbitrary-scale cancellation.
+fn sf_compress(exp: &mut Vec<ScaledFloat>) {
     if exp.len() <= 1 {
         return;
     }
-    // Top-down pass.
     let n = exp.len();
     let mut q = exp[n - 1];
     let mut bottom = n - 1;
     for i in (0..(n - 1)).rev() {
-        let (s, e) = two_sum(q, exp[i]);
-        if e == 0.0 {
-            q = s;
+        let (big, small) = sf_two_sum(q, exp[i]);
+        if small.m == 0.0 {
+            q = big;
         } else {
-            exp[bottom] = s;
+            exp[bottom] = big;
             bottom -= 1;
-            q = e;
+            q = small;
         }
     }
     exp[bottom] = q;
 
-    // Bottom-up pass.
     let mut top = 0usize;
     let mut q = exp[bottom];
     for i in (bottom + 1)..n {
-        let (s, e) = two_sum(exp[i], q);
-        if e != 0.0 {
-            exp[top] = e;
+        let (big, small) = sf_two_sum(exp[i], q);
+        if small.m != 0.0 {
+            exp[top] = small;
             top += 1;
         }
-        q = s;
+        q = big;
     }
-    exp[top] = q;
-    exp.truncate(top + 1);
+    if q.m == 0.0 {
+        exp.truncate(top);
+    } else {
+        exp[top] = q;
+        exp.truncate(top + 1);
+    }
+}
+
+/// Unbounded-exponent Euclidean distance `||a - b||_2` returned as a compressed `ScaledFloat`
+/// expansion. Preserves arbitrarily small squared residuals (e.g. `sqrt(L^2 + 1) = L + 1/(2L)`)
+/// and arbitrarily wide 1D coordinate separations (e.g. `2^700 - 2^-400`) without underflow.
+fn sf_l2_diff(a: &[f64], b: &[f64]) -> Vec<ScaledFloat> {
+    if a.len() == 1 {
+        let (mut hi, mut lo) = sf_two_sum(sf_from_f64(a[0]), sf_neg(sf_from_f64(b[0])));
+        if hi.m == 0.0 && lo.m == 0.0 {
+            return Vec::new();
+        }
+        if hi.m < 0.0 || (hi.m == 0.0 && lo.m < 0.0) {
+            hi = sf_neg(hi);
+            lo = sf_neg(lo);
+        }
+        let mut out = Vec::with_capacity(2);
+        if lo.m != 0.0 {
+            out.push(lo);
+        }
+        if hi.m != 0.0 {
+            out.push(hi);
+        }
+        return out;
+    }
+
+    let mut sq_exp = Vec::with_capacity(a.len() * 2);
+    for (&ai, &bi) in a.iter().zip(b.iter()) {
+        let (d_hi, d_lo) = sf_two_sum(sf_from_f64(ai), sf_neg(sf_from_f64(bi)));
+        if d_hi.m == 0.0 && d_lo.m == 0.0 {
+            continue;
+        }
+        let (p0, p1) = sf_mul_exact(d_hi, d_hi);
+        sf_grow_expansion(&mut sq_exp, p0);
+        sf_grow_expansion(&mut sq_exp, p1);
+        if d_lo.m != 0.0 {
+            let (c0, c1) = sf_mul_exact(d_hi, d_lo);
+            if c0.m != 0.0 {
+                sf_grow_expansion(
+                    &mut sq_exp,
+                    ScaledFloat {
+                        m: c0.m,
+                        e: c0.e + 1,
+                    },
+                );
+            }
+            if c1.m != 0.0 {
+                sf_grow_expansion(
+                    &mut sq_exp,
+                    ScaledFloat {
+                        m: c1.m,
+                        e: c1.e + 1,
+                    },
+                );
+            }
+            let (q0, q1) = sf_mul_exact(d_lo, d_lo);
+            sf_grow_expansion(&mut sq_exp, q0);
+            sf_grow_expansion(&mut sq_exp, q1);
+        }
+    }
+    sf_compress(&mut sq_exp);
+    let Some(&lead) = sq_exp.last() else {
+        return Vec::new();
+    };
+    if lead.m <= 0.0 {
+        return Vec::new();
+    }
+
+    // Initial 53-bit root r0 at exponent k = floor(lead.e / 2).
+    let k = lead.e.div_euclid(2);
+    let m_scaled = if lead.e.rem_euclid(2) == 1 {
+        2.0 * lead.m
+    } else {
+        lead.m
+    };
+    let r0 = sf_norm(m_scaled.sqrt(), k);
+
+    // Exact residual rem_exp = sq_exp - r0^2 preserves arbitrarily tiny orthogonal terms.
+    let mut rem_exp = sq_exp;
+    let (r0_sq_hi, r0_sq_lo) = sf_mul_exact(r0, r0);
+    sf_grow_expansion(&mut rem_exp, sf_neg(r0_sq_hi));
+    sf_grow_expansion(&mut rem_exp, sf_neg(r0_sq_lo));
+    sf_compress(&mut rem_exp);
+
+    let mut r_exp = vec![r0];
+    let Some(&rem1) = rem_exp.last() else {
+        return r_exp;
+    };
+    let two_r0 = ScaledFloat {
+        m: r0.m,
+        e: r0.e + 1,
+    };
+    let d1 = sf_div_approx(rem1, two_r0);
+    sf_grow_expansion(&mut r_exp, d1);
+
+    // Second Newton correction: rem2 = rem_exp - 2*r0*d1 - d1^2, d2 = rem2 / (2*r0).
+    let (cross_hi, cross_lo) = sf_mul_exact(two_r0, d1);
+    sf_grow_expansion(&mut rem_exp, sf_neg(cross_hi));
+    sf_grow_expansion(&mut rem_exp, sf_neg(cross_lo));
+    let (d1_sq_hi, d1_sq_lo) = sf_mul_exact(d1, d1);
+    sf_grow_expansion(&mut rem_exp, sf_neg(d1_sq_hi));
+    sf_grow_expansion(&mut rem_exp, sf_neg(d1_sq_lo));
+    sf_compress(&mut rem_exp);
+    if let Some(&rem2) = rem_exp.last() {
+        let d2 = sf_div_approx(rem2, two_r0);
+        sf_grow_expansion(&mut r_exp, d2);
+    }
+    sf_compress(&mut r_exp);
+    r_exp
 }
 
 /// Energy distance between point observation `y_obs` and empirical reference cloud `y_ref`:
 /// `E_dist(y_obs, Y) = 2 * E[||y_obs - Y||_2] - E[||Y - Y'||_2]`.
 ///
-/// Uses translation-invariant pairwise double-double distances, a global power-of-two span scale,
-/// and exact Shewchuk expansion accumulation of `(n - 1) * sum d(y, r_i) - sum_{i<j} d(r_i, r_j)`
-/// before a single final division and power-of-two rescaling.
+/// Uses unbounded-exponent `ScaledFloat` pairwise norms and Shewchuk expansion accumulation of
+/// `(n - 1) * sum d(y, r_i) - sum_{i<j} d(r_i, r_j)` before a single final division, preserving
+/// translation invariance, exact `f64::MAX` boundaries, subnormal spans, and arbitrary-scale
+/// cancellation without underflow or overflow.
 ///
 /// # Errors
 /// Returns [`OracleError`] on dimension mismatch or insufficient reference samples (`n_ref < 2`).
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[allow(clippy::cast_precision_loss)]
 pub fn energy_distance_point(
     y_ref: &[f64],
     n_ref: usize,
@@ -2261,91 +2374,54 @@ pub fn energy_distance_point(
         });
     }
 
-    // Choose global scaling exponent from coordinate spans (translation-invariant).
-    let mut coord_min = y_obs.to_vec();
-    let mut coord_max = y_obs.to_vec();
-    for i in 0..n_ref {
-        let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
-        for c in 0..data_dim {
-            if ri[c] < coord_min[c] {
-                coord_min[c] = ri[c];
-            }
-            if ri[c] > coord_max[c] {
-                coord_max[c] = ri[c];
-            }
-        }
-    }
-    let mut k_global_opt: Option<i32> = None;
-    for c in 0..data_dim {
-        let span = coord_max[c] - coord_min[c];
-        let k_c = if span.is_finite() {
-            if span > 0.0 {
-                Some(binary_exponent_pos(span))
-            } else {
-                None
-            }
-        } else {
-            let hs = 0.5 * coord_max[c] - 0.5 * coord_min[c];
-            Some(binary_exponent_pos(hs) + 1)
-        };
-        if let Some(kc) = k_c {
-            k_global_opt = Some(k_global_opt.map_or(kc, |cur| cur.max(kc)));
-        }
-    }
-    let Some(k_global) = k_global_opt else {
-        return Ok(0.0);
-    };
-
-    // Accumulate (n - 1) * sum_i d(y_obs, r_i) - sum_{i < j} d(r_i, r_j) in exact Shewchuk
-    // expansion form scaled by 2^{-k_global} so large canceling terms never erase small gaps.
     let n_f = n_ref as f64;
     let nm1 = (n_ref - 1) as f64;
+    let nm1_sf = sf_from_f64(nm1);
     let mut exp = Vec::with_capacity(16);
+
     for i in 0..n_ref {
         let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
-        let (r_hi, r_lo, k_pair) = dd_l2_diff_scaled(y_obs, ri);
-        if r_hi == 0.0 && r_lo == 0.0 {
-            continue;
+        for term in sf_l2_diff(y_obs, ri) {
+            let (p_hi, p_lo) = sf_mul_exact(term, nm1_sf);
+            sf_grow_expansion(&mut exp, p_hi);
+            sf_grow_expansion(&mut exp, p_lo);
         }
-        let delta_k = k_pair - k_global;
-        let (p_hi, p_lo) = two_prod(r_hi, nm1);
-        grow_expansion(&mut exp, scale_pow2(p_hi, delta_k));
-        grow_expansion(&mut exp, scale_pow2(p_lo, delta_k));
-        grow_expansion(&mut exp, scale_pow2(r_lo * nm1, delta_k));
     }
     for i in 0..n_ref {
         let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
         for j in (i + 1)..n_ref {
             let rj = &y_ref[j * data_dim..(j + 1) * data_dim];
-            let (r_hi, r_lo, k_pair) = dd_l2_diff_scaled(ri, rj);
-            if r_hi == 0.0 && r_lo == 0.0 {
-                continue;
+            for term in sf_l2_diff(ri, rj) {
+                sf_grow_expansion(&mut exp, sf_neg(term));
             }
-            let delta_k = k_pair - k_global;
-            grow_expansion(&mut exp, -scale_pow2(r_hi, delta_k));
-            grow_expansion(&mut exp, -scale_pow2(r_lo, delta_k));
         }
     }
 
-    compress_expansion(&mut exp);
-    if exp.is_empty() {
+    sf_compress(&mut exp);
+    let Some(&hi) = exp.last() else {
         return Ok(0.0);
-    }
-    let hi = exp[exp.len() - 1];
+    };
     let lo = if exp.len() >= 2 {
         exp[exp.len() - 2]
     } else {
-        0.0
+        SF_ZERO
     };
-    if hi < 0.0 || (hi == 0.0 && lo <= 0.0) {
+    if hi.m < 0.0 || (hi.m == 0.0 && lo.m <= 0.0) {
         return Ok(0.0);
     }
-    let scaled_ed = dd_div_f64((hi, lo), 0.5 * n_f * nm1);
-    let val = scaled_ed.0 + scaled_ed.1;
+
+    let denom_sf = sf_from_f64(0.5 * n_f * nm1);
+    let lo_aligned = if lo.m != 0.0 && hi.e - lo.e <= 106 {
+        scale_pow2(lo.m, lo.e - hi.e)
+    } else {
+        0.0
+    };
+    let (q_hi, q_lo) = dd_div_f64((hi.m, lo_aligned), denom_sf.m);
+    let val = q_hi + q_lo;
     if val <= 0.0 {
         return Ok(0.0);
     }
-    Ok(scale_pow2(val, k_global))
+    Ok(scale_pow2(val, hi.e - denom_sf.e))
 }
 
 /// Evaluate Aegis-ABI Layer 2 joint local certificate on raw importance log-weights and

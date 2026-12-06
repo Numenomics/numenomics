@@ -1273,6 +1273,26 @@ fn regression_s8_and_s15_r3_energy_common_scaling_and_hodge_softmax_overflow() {
         "expected translation-invariant energy == 1.0, got {ed_trans:e}"
     );
 
+    // S8 R9 (1): obs = [0], ref = [2^-400, 2^700] => exact energy = 2^-399 (1100-bit exponent gap).
+    let wide_ref = [2.0_f64.powi(-400), 2.0_f64.powi(700)];
+    let ed_wide = energy_distance_point(&wide_ref, 2, 1, &[0.0]).expect("energy wide gap");
+    assert_eq!(
+        ed_wide,
+        2.0_f64.powi(-399),
+        "expected exact 2^-399, got {ed_wide:e}"
+    );
+
+    // S8 R9 (2): obs = [0, 1], ref = [[-L, 0], [L, 0]] for L = 2^550 => exact energy = 2^-550.
+    let l_big = 2.0_f64.powi(550);
+    let ortho_ref = [-l_big, 0.0, l_big, 0.0];
+    let ed_ortho =
+        energy_distance_point(&ortho_ref, 2, 2, &[0.0, 1.0]).expect("energy ortho residual");
+    assert_eq!(
+        ed_ortho,
+        2.0_f64.powi(-550),
+        "expected exact 2^-550, got {ed_ortho:e}"
+    );
+
     // S15 R4: edges (0,1,-1e16) and (0,2,1e16) with priors [1, 0, -1e16] must preserve the
     // +1.0 logit difference via compensated summation (~[0.731, 0.0, 0.269]), NOT [0.5, 0, 0.5].
     let edges_r4 = vec![
