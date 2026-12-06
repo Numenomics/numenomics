@@ -989,3 +989,136 @@ fn s3_and_s13_r2_subnormal_scale_at_mean_and_extreme_beta_log_space_prior_fracti
     assert!(matches!(res, EvalOutcome::Finite(lp) if lp.is_finite()));
     assert!(gz.iter().all(|g| g.is_finite()));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn s3_and_s13_r3_log_magnitude_extreme_scales_and_log_space_lik_precision() {
+    // S3 R3 (1): log_s = -745 with tiny residual diff = f64::from_bits(1) (~4.94e-324):
+    // log-magnitude residual avoids subnormal scale quantization shift (~1.03).
+    let dag_745 = ModelDag::new(
+        "extreme_745",
+        2,
+        vec!["v".to_owned(), "x".to_owned()],
+        vec![
+            DagNode {
+                name: "v".to_owned(),
+                param_index: Some(0),
+                dist: DistNode::NormalFixed {
+                    loc: 0.0,
+                    scale: 1.0,
+                },
+            },
+            DagNode {
+                name: "x".to_owned(),
+                param_index: Some(1),
+                dist: DistNode::NormalScaleLocation {
+                    loc_parent: None,
+                    loc_offset: 0.0,
+                    scale_parent: 0,
+                    alpha: 1.0,
+                    beta: -745.0,
+                },
+            },
+        ],
+    )
+    .expect("valid dag_745");
+    let mut ev_745 = dag_745.acquire_evaluator().expect("eval 745");
+    let tiny = f64::from_bits(1);
+    let EvalOutcome::Finite(lp_745) = ev_745.log_density(&[0.0, tiny]).expect("eval 745") else {
+        panic!("expected Finite log_density at log_s=-745 with tiny residual");
+    };
+    let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    let exact_r = (tiny.ln() - (-745.0)).exp();
+    let exact_lp = (-half_ln_2pi) + (-half_ln_2pi - (-745.0) - 0.5 * exact_r * exact_r);
+    assert!(
+        (lp_745 - exact_lp).abs() < 1e-11,
+        "expected exact lp={exact_lp}, got {lp_745} (err={})",
+        (lp_745 - exact_lp).abs()
+    );
+
+    // S3 R3 (2): log_s = -746 at exact mean theta[child] == mu has exact finite lp and grad.
+    let dag_746 = ModelDag::new(
+        "extreme_746",
+        2,
+        vec!["v".to_owned(), "x".to_owned()],
+        vec![
+            DagNode {
+                name: "v".to_owned(),
+                param_index: Some(0),
+                dist: DistNode::NormalFixed {
+                    loc: 0.0,
+                    scale: 1.0,
+                },
+            },
+            DagNode {
+                name: "x".to_owned(),
+                param_index: Some(1),
+                dist: DistNode::NormalScaleLocation {
+                    loc_parent: None,
+                    loc_offset: 2.0,
+                    scale_parent: 0,
+                    alpha: 1.0,
+                    beta: -746.0,
+                },
+            },
+        ],
+    )
+    .expect("valid dag_746");
+    let mut ev_746 = dag_746.acquire_evaluator().expect("eval 746");
+    let mut grad_746 = [0.0_f64; 2];
+    let EvalOutcome::Finite(lp_746) = ev_746
+        .log_density_grad(&[0.0, 2.0], &mut grad_746)
+        .expect("eval 746 at mean")
+    else {
+        panic!("expected Finite log_density_grad at log_s=-746, theta[child]==mu");
+    };
+    assert!((lp_746 - (-2.0 * half_ln_2pi + 746.0)).abs() < 1e-11);
+    assert!((grad_746[0] - (-1.0)).abs() < 1e-12);
+    assert!(grad_746[1].abs() < 1e-12);
+
+    // S13 R3: beta = -400, c_k = 0, and one observation at obs_scale = exp(-400) => equal
+    // prior and likelihood precisions => frac_prior = 0.5 => lambda = 0.5 for alpha = 1.
+    let dag_equal_prec = ModelDag::new(
+        "equal_extreme_prec",
+        2,
+        vec!["v".to_owned(), "x".to_owned()],
+        vec![
+            DagNode {
+                name: "v".to_owned(),
+                param_index: Some(0),
+                dist: DistNode::NormalFixed {
+                    loc: 0.0,
+                    scale: 1.0,
+                },
+            },
+            DagNode {
+                name: "x".to_owned(),
+                param_index: Some(1),
+                dist: DistNode::NormalScaleLocation {
+                    loc_parent: None,
+                    loc_offset: 0.0,
+                    scale_parent: 0,
+                    alpha: 1.0,
+                    beta: -400.0,
+                },
+            },
+            DagNode {
+                name: "y_obs".to_owned(),
+                param_index: None,
+                dist: DistNode::NormalObservation {
+                    target_node: 1,
+                    obs_value: 0.0,
+                    obs_scale: (-400.0_f64).exp(),
+                },
+            },
+        ],
+    )
+    .expect("valid equal_extreme_prec DAG");
+    let plan = analyze_dag(&dag_equal_prec);
+    assert_eq!(plan.non_center_rules.len(), 1);
+    assert!(
+        (plan.non_center_rules[0].lambda - 0.5).abs() < 1e-12,
+        "expected lambda == 0.5 for equal extreme precisions, got {}",
+        plan.non_center_rules[0].lambda
+    );
+}

@@ -238,45 +238,102 @@ fn weighted_mean_and_sd(
     Some((mean, sd))
 }
 
-/// Compute `softmax(potentials + log_priors)` stably.
-fn softmax_with_prior(potentials: &[f64], log_priors: Option<&[f64]>) -> Vec<f64> {
-    let k = potentials.len();
-    if k == 0 {
-        return Vec::new();
+/// Compute `(a1 + b1) - (a2 + b2)` for finite inputs without spurious overflow of `a1 + b1`
+/// or `a2 + b2`.
+fn shifted_logit_diff(a1: f64, b1: f64, a2: f64, b2: f64) -> f64 {
+    let h1 = 0.5 * a1 + 0.5 * b1;
+    let h2 = 0.5 * a2 + 0.5 * b2;
+    let hd = h1 - h2;
+    if !hd.is_finite() {
+        return if h1 > h2 {
+            f64::INFINITY
+        } else {
+            f64::NEG_INFINITY
+        };
     }
-    let mut logits = Vec::with_capacity(k);
-    for (i, &s) in potentials.iter().enumerate() {
-        let lp = log_priors.map_or(0.0, |p| p[i]);
-        logits.push(s + lp);
+    if hd.abs() > 500.0 {
+        return 2.0 * hd;
     }
-    let max_logit = logits
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .fold(f64::NEG_INFINITY, f64::max);
-    if !max_logit.is_finite() {
-        return vec![0.0; k];
-    }
-    let mut sum_exp = 0.0;
-    for &v in &logits {
-        if v.is_finite() {
-            sum_exp += (v - max_logit).exp();
+    let da = a1 - a2;
+    let db = b1 - b2;
+    if da.is_finite() && db.is_finite() {
+        let direct = da + db;
+        if direct.is_finite() {
+            return direct;
         }
     }
+    2.0 * hd
+}
+
+/// Compute `softmax(potentials + log_priors)` stably without forming overflowing `s_i + lp_i`
+/// sums. Returns an error if any potential/prior is non-finite or normalization fails.
+fn softmax_with_prior(
+    potentials: &[f64],
+    log_priors: Option<&[f64]>,
+) -> Result<Vec<f64>, OracleError> {
+    let k = potentials.len();
+    if k == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(lp) = log_priors
+        && lp.len() != k
+    {
+        return Err(OracleError::DimensionMismatch {
+            expected: k,
+            actual: lp.len(),
+        });
+    }
+    if potentials.iter().any(|v| !v.is_finite()) {
+        return Err(OracleError::NonFiniteOutput {
+            detail: "softmax_with_prior received non-finite model potentials".to_owned(),
+        });
+    }
+    if let Some(lp) = log_priors
+        && lp.iter().any(|v| !v.is_finite())
+    {
+        return Err(OracleError::NonFiniteOutput {
+            detail: "softmax_with_prior received non-finite log_priors".to_owned(),
+        });
+    }
+
+    let prior_at = |i: usize| log_priors.map_or(0.0, |p| p[i]);
+    let mut best_idx = 0usize;
+    for i in 1..k {
+        if shifted_logit_diff(
+            potentials[i],
+            prior_at(i),
+            potentials[best_idx],
+            prior_at(best_idx),
+        ) > 0.0
+        {
+            best_idx = i;
+        }
+    }
+
+    let a_best = potentials[best_idx];
+    let b_best = prior_at(best_idx);
+    let mut exps = Vec::with_capacity(k);
+    let mut sum_exp = 0.0_f64;
+    for (i, &pot_i) in potentials.iter().enumerate() {
+        let w = if i == best_idx {
+            1.0
+        } else {
+            let d = shifted_logit_diff(pot_i, prior_at(i), a_best, b_best).min(0.0);
+            d.exp()
+        };
+        exps.push(w);
+        sum_exp += w;
+    }
     if !sum_exp.is_finite() || sum_exp <= 0.0 {
-        return vec![0.0; k];
+        return Err(OracleError::NonFiniteOutput {
+            detail: "softmax_with_prior failed to normalize model probabilities".to_owned(),
+        });
     }
     let inv_sum = 1.0 / sum_exp;
-    logits
-        .into_iter()
-        .map(|v| {
-            if v.is_finite() {
-                (v - max_logit).exp() * inv_sum
-            } else {
-                0.0
-            }
-        })
-        .collect()
+    for w in &mut exps {
+        *w *= inv_sum;
+    }
+    Ok(exps)
 }
 
 /// Median of a non-empty slice (clones and sorts).
@@ -1968,31 +2025,22 @@ pub fn summary_mahalanobis(
     Ok(diff_scale * scaled_dist)
 }
 
-/// Overflow-safe Euclidean distance `||a - b||_2` using max-abs scaling.
-fn scaled_l2_diff(a: &[f64], b: &[f64]) -> f64 {
-    let mut scale = 0.0_f64;
-    for (&ai, &bi) in a.iter().zip(b.iter()) {
-        let ad = (ai - bi).abs();
-        if !ad.is_finite() {
-            return f64::INFINITY;
-        }
-        if ad > scale {
-            scale = ad;
-        }
-    }
-    if scale == 0.0 {
-        return 0.0;
-    }
+/// Euclidean distance `||a - b||_2` on points already normalized into `[-1, 1]^d`.
+#[inline]
+fn unit_l2_diff(a: &[f64], b: &[f64]) -> f64 {
     let mut sum_sq = 0.0_f64;
     for (&ai, &bi) in a.iter().zip(b.iter()) {
-        let s = (ai - bi) / scale;
-        sum_sq += s * s;
+        let d = ai - bi;
+        sum_sq += d * d;
     }
-    scale * sum_sq.sqrt()
+    sum_sq.sqrt()
 }
 
 /// Energy distance between point observation `y_obs` and empirical reference cloud `y_ref`:
 /// `E_dist(y_obs, Y) = 2 * E[||y_obs - Y||_2] - E[||Y - Y'||_2]`.
+///
+/// Computes both means and their difference in a common bounding-box scaled domain `[-1, 1]^d`
+/// before rescaling once at the end, avoiding spurious sum overflow or `inf - inf` cancellation.
 ///
 /// # Errors
 /// Returns [`OracleError`] on dimension mismatch or insufficient reference samples (`n_ref < 2`).
@@ -2020,23 +2068,62 @@ pub fn energy_distance_point(
                 .to_owned(),
         });
     }
-    let n_f = n_ref as f64;
-    let mut sum_qy = 0.0;
+
+    // Center and scale all points into [-1, 1]^d using overflow-free half-spans so neither
+    // individual distances nor their sums can overflow before the final rescaling.
+    let mut coord_min = y_obs.to_vec();
+    let mut coord_max = y_obs.to_vec();
     for i in 0..n_ref {
         let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
-        sum_qy += scaled_l2_diff(y_obs, ri);
+        for c in 0..data_dim {
+            if ri[c] < coord_min[c] {
+                coord_min[c] = ri[c];
+            }
+            if ri[c] > coord_max[c] {
+                coord_max[c] = ri[c];
+            }
+        }
     }
-    let mut sum_pairwise_yy = 0.0;
+    let mut center = vec![0.0_f64; data_dim];
+    let mut half_scale = 0.0_f64;
+    for c in 0..data_dim {
+        center[c] = 0.5 * coord_min[c] + 0.5 * coord_max[c];
+        let hs = 0.5 * coord_max[c] - 0.5 * coord_min[c];
+        if hs > half_scale {
+            half_scale = hs;
+        }
+    }
+    if half_scale == 0.0 {
+        return Ok(0.0);
+    }
+
+    let s_obs: Vec<f64> = (0..data_dim)
+        .map(|c| (y_obs[c] - center[c]) / half_scale)
+        .collect();
+    let mut s_ref = vec![0.0_f64; n_ref * data_dim];
     for i in 0..n_ref {
-        let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
+        for c in 0..data_dim {
+            s_ref[i * data_dim + c] = (y_ref[i * data_dim + c] - center[c]) / half_scale;
+        }
+    }
+
+    let n_f = n_ref as f64;
+    let mut sum_qy = 0.0_f64;
+    for i in 0..n_ref {
+        let ri = &s_ref[i * data_dim..(i + 1) * data_dim];
+        sum_qy += unit_l2_diff(&s_obs, ri);
+    }
+    let mut sum_pairwise_yy = 0.0_f64;
+    for i in 0..n_ref {
+        let ri = &s_ref[i * data_dim..(i + 1) * data_dim];
         for j in (i + 1)..n_ref {
-            let rj = &y_ref[j * data_dim..(j + 1) * data_dim];
-            sum_pairwise_yy += 2.0 * scaled_l2_diff(ri, rj);
+            let rj = &s_ref[j * data_dim..(j + 1) * data_dim];
+            sum_pairwise_yy += 2.0 * unit_l2_diff(ri, rj);
         }
     }
     let e_qy = sum_qy / n_f;
     let mean_pairwise_yy = sum_pairwise_yy / (n_f * (n_f - 1.0));
-    Ok((2.0 * e_qy - mean_pairwise_yy).max(0.0))
+    Ok((2.0 * e_qy - mean_pairwise_yy).max(0.0) * half_scale)
 }
 
 /// Evaluate Aegis-ABI Layer 2 joint local certificate on raw importance log-weights and
@@ -4411,7 +4498,8 @@ pub fn solve_hodge_model_comparison(
         None
     };
 
-    let posterior_model_probs = softmax_with_prior(&potentials, config.log_model_priors.as_deref());
+    let posterior_model_probs =
+        softmax_with_prior(&potentials, config.log_model_priors.as_deref())?;
 
     let vertex_ids: Vec<String> = if config.model_names.len() == k_models {
         config.model_names.clone()

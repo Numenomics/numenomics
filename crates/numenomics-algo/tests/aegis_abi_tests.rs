@@ -1189,3 +1189,44 @@ fn regression_s1_r2_max_shifted_normalization_and_zero_mass_cloud_refuses_imh() 
     assert_eq!(out_loc.action, out_par.action);
     assert_eq!(out_loc.final_diagnostics, out_par.final_diagnostics);
 }
+
+#[test]
+fn regression_s8_and_s15_r3_energy_common_scaling_and_hodge_softmax_overflow() {
+    // S8 R3 (1): y_ref = [-1, 1, -1, 1] and y_obs = [6e307] must return finite ~1.2e308, not inf.
+    let y_ref = [-1.0_f64, 1.0_f64, -1.0_f64, 1.0_f64];
+    let y_obs = [6e307_f64];
+    let ed = energy_distance_point(&y_ref, 4, 1, &y_obs).expect("energy 6e307");
+    assert!(ed.is_finite(), "expected finite energy ~1.2e308, got {ed}");
+    let rel_err = (ed - 1.2e308_f64).abs() / 1.2e308_f64;
+    assert!(
+        rel_err < 1e-6,
+        "expected energy ~1.2e308, got {ed:e} (rel_err={rel_err:e})"
+    );
+
+    // S8 R3 (2): huge reference spread [-1e308, 1e308, -1e308, 1e308] and y_obs = [1e308]
+    // must NOT overflow both sums and collapse to 0.0 via (inf - inf).max(0.0).
+    let y_ref_huge = [-1e308_f64, 1e308_f64, -1e308_f64, 1e308_f64];
+    let y_obs_huge = [1e308_f64];
+    let ed_huge = energy_distance_point(&y_ref_huge, 4, 1, &y_obs_huge).expect("energy huge");
+    let expected_huge = (2.0 / 3.0) * 1e308_f64;
+    assert!(ed_huge.is_finite(), "expected finite energy, got {ed_huge}");
+    assert!(
+        (ed_huge - expected_huge).abs() / expected_huge < 1e-6,
+        "expected {expected_huge:e}, got {ed_huge:e}"
+    );
+
+    // S15 R3: two-model Hodge graph with delta = 1e308 and log_model_priors = [0, 1.5e308]
+    // must return posterior_model_probs = [0.0, 1.0], NOT [1.0, 0.0].
+    let edges = vec![HodgeEdge::new(0, 1, 1e308_f64)];
+    let hodge_cfg = HodgeConfig {
+        log_model_priors: Some(vec![0.0, 1.5e308_f64]),
+        allow_bridges: true,
+        ..Default::default()
+    };
+    let res = solve_hodge_model_comparison(2, &edges, &hodge_cfg).expect("hodge extreme prior");
+    assert!(
+        res.posterior_model_probs[0] < 1e-12 && (res.posterior_model_probs[1] - 1.0).abs() < 1e-12,
+        "expected [0.0, 1.0], got {:?}",
+        res.posterior_model_probs
+    );
+}

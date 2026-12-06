@@ -48,7 +48,7 @@ use numenomics_diag::rhat::rank_split_rhat;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{HALF_LN_2PI, dot, make_provenance, solve_lower_in_place};
+use crate::math::{HALF_LN_2PI, dot, log_add_exp, make_provenance, solve_lower_in_place};
 use crate::nuts::{NutsChainOutput, NutsConfig, run_nuts_chain};
 
 // ---------------------------------------------------------------------------
@@ -565,29 +565,61 @@ impl ModelDag {
                     if !diff.is_finite() {
                         return Ok(EvalOutcome::OutsideSupport);
                     }
-                    let inv_s = (-log_s).exp();
-                    let (r, scale_opt) = if inv_s.is_finite() && inv_s > 0.0 {
-                        (diff * inv_s, None)
-                    } else {
-                        let scale = log_s.exp();
-                        if !scale.is_finite() || scale <= 0.0 {
-                            return Ok(EvalOutcome::OutsideSupport);
+                    if diff == 0.0 {
+                        lp += -HALF_LN_2PI - log_s;
+                        if let Some(g) = grad_out.as_deref_mut() {
+                            g[*scale_parent] += -*alpha;
                         }
-                        (diff / scale, Some(scale))
-                    };
-                    let r2 = r * r;
-                    if !r.is_finite() || !r2.is_finite() {
-                        return Ok(EvalOutcome::OutsideSupport);
+                        continue;
                     }
-                    lp += -HALF_LN_2PI - log_s - 0.5 * r2;
-                    if let Some(g) = grad_out.as_deref_mut() {
-                        let d_lp_dx = match scale_opt {
-                            None => -r * inv_s,
-                            Some(scale) => -r / scale,
-                        };
-                        if !d_lp_dx.is_finite() {
+                    // Fast path when inv_s = exp(-log_s) is a well-conditioned normal f64;
+                    // extreme scales (including subnormal scales like log_s = -745) compute
+                    // the signed residual and derivative from log magnitudes without subnormal
+                    // quantization error.
+                    let inv_s = (-log_s).exp();
+                    let (r2, d_lp_dx_opt) = if (1e-300..=1e300).contains(&inv_s) {
+                        let r = diff * inv_s;
+                        let r2 = r * r;
+                        if !r.is_finite() || !r2.is_finite() {
                             return Ok(EvalOutcome::OutsideSupport);
                         }
+                        let d_lp_dx_opt = if grad_out.is_some() {
+                            let d = -r * inv_s;
+                            if !d.is_finite() {
+                                return Ok(EvalOutcome::OutsideSupport);
+                            }
+                            Some(d)
+                        } else {
+                            None
+                        };
+                        (r2, d_lp_dx_opt)
+                    } else {
+                        let log_abs_r = diff.abs().ln() - log_s;
+                        if !log_abs_r.is_finite() {
+                            return Ok(EvalOutcome::OutsideSupport);
+                        }
+                        let abs_r = log_abs_r.exp();
+                        let r2 = abs_r * abs_r;
+                        if !abs_r.is_finite() || !r2.is_finite() {
+                            return Ok(EvalOutcome::OutsideSupport);
+                        }
+                        let d_lp_dx_opt = if grad_out.is_some() {
+                            let log_abs_d = log_abs_r - log_s;
+                            if !log_abs_d.is_finite() {
+                                return Ok(EvalOutcome::OutsideSupport);
+                            }
+                            let abs_d = log_abs_d.exp();
+                            if !abs_d.is_finite() {
+                                return Ok(EvalOutcome::OutsideSupport);
+                            }
+                            Some(-diff.signum() * abs_d)
+                        } else {
+                            None
+                        };
+                        (r2, d_lp_dx_opt)
+                    };
+                    lp += -HALF_LN_2PI - log_s - 0.5 * r2;
+                    if let (Some(g), Some(d_lp_dx)) = (grad_out.as_deref_mut(), d_lp_dx_opt) {
                         g[i] += d_lp_dx;
                         if let Some((m, w)) = *loc_parent {
                             let dg_m = -d_lp_dx * w;
@@ -837,10 +869,11 @@ impl ReparamPlan {
 pub fn analyze_dag(dag: &ModelDag) -> ReparamPlan {
     let dim = dag.dim;
 
-    // Collect fixed prior centers (order-invariant scale anchors) and direct observation precisions.
+    // Collect fixed prior centers (order-invariant scale anchors) and direct observation
+    // log-precisions in log space so extreme observation scales never underflow/overflow.
     let mut prior_centers = vec![0.0_f64; dim];
     let mut prior_scales = vec![None::<f64>; dim];
-    let mut lik_prec = vec![0.0_f64; dim];
+    let mut log_lik_prec = vec![f64::NEG_INFINITY; dim];
 
     for node in &dag.nodes {
         match &node.dist {
@@ -855,19 +888,25 @@ pub fn analyze_dag(dag: &ModelDag) -> ReparamPlan {
                 obs_scale,
                 ..
             } => {
-                lik_prec[*target_node] += 1.0 / (obs_scale * obs_scale);
+                let log_inv_var = -2.0 * obs_scale.ln();
+                log_lik_prec[*target_node] = log_add_exp(log_lik_prec[*target_node], log_inv_var);
             }
             DistNode::LinearGaussianLikelihood {
                 weights, obs_scale, ..
             } => {
-                let inv_var = 1.0 / (obs_scale * obs_scale);
+                let log_inv_var = -2.0 * obs_scale.ln();
                 for &(j, w) in weights {
-                    lik_prec[j] += w * w * inv_var;
+                    if w != 0.0 {
+                        let log_term = 2.0 * w.abs().ln() + log_inv_var;
+                        log_lik_prec[j] = log_add_exp(log_lik_prec[j], log_term);
+                    }
                 }
             }
             DistNode::NormalScaleLocation { .. } | DistNode::NormalQuadraticRidge { .. } => {}
         }
     }
+
+    let log_eps_prec = (1e-15_f64).ln();
 
     // Pass 1: Detect scale-location hierarchical funnel couplings.
     let mut raw_nc: Vec<NonCenterRule> = Vec::new();
@@ -894,11 +933,10 @@ pub fn analyze_dag(dag: &ModelDag) -> ReparamPlan {
             {
                 continue;
             }
-            let b_i = lik_prec[child];
-            // Compute prior_prec / (prior_prec + b_i + 1e-15) stably in log space
-            // via the logistic sigmoid so extreme beta/alpha never produce inf / inf = NaN.
+            // Compute prior_prec / (prior_prec + lik_prec + 1e-15) purely in log space
+            // via the logistic sigmoid so extreme beta/alpha/obs_scale never overflow.
             let log_prior_prec = -2.0 * (*beta + *alpha * c_k);
-            let log_other_prec = (b_i + 1e-15).ln();
+            let log_other_prec = log_add_exp(log_lik_prec[child], log_eps_prec);
             let log_ratio = log_other_prec - log_prior_prec;
             let frac_prior = if !log_ratio.is_finite() {
                 if log_ratio.is_sign_negative() {
