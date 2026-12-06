@@ -240,6 +240,7 @@ pub(crate) fn can_report_evidence(desc: &OracleDescriptor) -> bool {
 
 /// Build a canonical [`RunProvenance`] from a bound plan, oracle descriptor, and device.
 #[must_use]
+#[allow(clippy::trivially_copy_pass_by_ref)]
 pub(crate) fn make_provenance(
     method_name: &str,
     desc: &OracleDescriptor,

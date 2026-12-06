@@ -341,15 +341,15 @@ pub fn run_coalescence_demo_json(
     }
 }
 
-/// Pure-Rust helper verifying that preparing an `Fp64` NUTS plan against `ExecutionDevice::gpu_wgpu()`
+/// Pure-Rust helper verifying that preparing an `Fp64` NUTS plan against `ExecutionDevice::gpu_webgpu()`
 /// returns the exact same [`PlanValidationError::Fp64UnsupportedOnDevice`] in WASM as on native Rust.
 ///
 /// # Errors
-/// Always returns `Err(PlanValidationError::Fp64UnsupportedOnDevice { device: DeviceProfile::GpuWgpu })`.
-pub fn check_wgpu_fp64_rejected_error() -> Result<(), PlanValidationError> {
+/// Always returns `Err(PlanValidationError::Fp64UnsupportedOnDevice { device: DeviceProfile::GpuWebGpu })`.
+pub fn check_webgpu_fp64_rejected_error() -> Result<(), PlanValidationError> {
     let target = StandardNormal::new(2);
     let plan = InferencePlan::nuts(2, 10, 10, 42);
-    let _prepared = plan.prepare(&target, &ExecutionDevice::gpu_wgpu())?;
+    let _prepared = plan.prepare(&target, &ExecutionDevice::gpu_webgpu())?;
     Ok(())
 }
 
@@ -426,18 +426,18 @@ pub fn run_coalescence_demo(
 }
 
 /// Explicit invalid-plan rejection check proving WASM receives the exact same
-/// `PlanValidationError::Fp64UnsupportedOnDevice` as native Rust when requesting `Fp64` on `GpuWgpu`.
+/// `PlanValidationError::Fp64UnsupportedOnDevice` as native Rust when requesting `Fp64` on `GpuWebGpu`.
 ///
 /// Returns `Ok(error_message)` when the invalid plan is properly rejected, or `Err` if it unexpectedly succeeded.
 ///
 /// # Errors
-/// Returns `Err` only if `GpuWgpu` + `Fp64` was unexpectedly accepted.
+/// Returns `Err` only if `GpuWebGpu` + `Fp64` was unexpectedly accepted.
 #[wasm_bindgen]
-pub fn check_wgpu_fp64_rejected() -> Result<String, JsValue> {
-    match check_wgpu_fp64_rejected_error() {
+pub fn check_webgpu_fp64_rejected() -> Result<String, JsValue> {
+    match check_webgpu_fp64_rejected_error() {
         Err(err) => Ok(err.to_string()),
         Ok(()) => Err(JsValue::from_str(
-            "expected Fp64UnsupportedOnDevice on GpuWgpu, but plan was accepted",
+            "expected Fp64UnsupportedOnDevice on GpuWebGpu, but plan was accepted",
         )),
     }
 }
@@ -474,12 +474,12 @@ mod tests {
     }
 
     #[test]
-    fn wasm_rejects_wgpu_fp64_identically_to_native() {
-        let err = check_wgpu_fp64_rejected_error().unwrap_err();
+    fn wasm_rejects_webgpu_fp64_identically_to_native() {
+        let err = check_webgpu_fp64_rejected_error().unwrap_err();
         assert_eq!(
             err,
             PlanValidationError::Fp64UnsupportedOnDevice {
-                device: DeviceProfile::GpuWgpu,
+                device: DeviceProfile::GpuWebGpu,
             }
         );
     }

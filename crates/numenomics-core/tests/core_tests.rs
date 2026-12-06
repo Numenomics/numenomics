@@ -295,44 +295,70 @@ impl SimulatorEvaluator for PureSimEval {
 }
 
 #[test]
-fn plan_rejects_fp64_on_gpu_wgpu() {
+fn plan_rejects_fp64_on_gpu_webgpu_even_if_spoofed() {
     let target = StandardNormal::new(2);
     let plan = InferencePlan::nuts(2, 50, 100, 1);
-    let err = plan
-        .prepare(&target, &ExecutionDevice::gpu_wgpu())
-        .unwrap_err();
+    let mut webgpu = ExecutionDevice::gpu_webgpu();
+    let err = plan.prepare(&target, &webgpu).unwrap_err();
     assert_eq!(
         err,
         PlanValidationError::Fp64UnsupportedOnDevice {
-            device: DeviceProfile::GpuWgpu
+            device: DeviceProfile::GpuWebGpu
+        }
+    );
+
+    // Spoofing mutable capabilities flag cannot bypass WebGPU FP64 rejection.
+    webgpu.capabilities.supports_fp64 = true;
+    let err_spoofed = plan.prepare(&target, &webgpu).unwrap_err();
+    assert_eq!(
+        err_spoofed,
+        PlanValidationError::Fp64UnsupportedOnDevice {
+            device: DeviceProfile::GpuWebGpu
         }
     );
 }
 
 #[test]
-fn plan_rejects_bf16_on_cuda_cc75_and_accepts_cc80() {
+fn plan_enforces_vulkan_shader_f64_and_bf16_unbypassably() {
     let target = StandardNormal::new(2);
-    let plan = InferencePlan::nuts(2, 50, 100, 1).with_precision(
+    let fp64_plan = InferencePlan::nuts(2, 50, 100, 1);
+    let bf16_plan = InferencePlan::nuts(2, 50, 100, 1).with_precision(
         ExecutionPrecision::MixedDraftFp64Verify {
             draft: LowPrecision::Bf16,
         },
     );
 
-    let err = plan
-        .prepare(&target, &ExecutionDevice::gpu_cuda(7, 5))
-        .unwrap_err();
+    // Vulkan without SHADER_F64 rejects FP64 even if capabilities.supports_fp64 is spoofed.
+    let mut vk_no_f64 = ExecutionDevice::gpu_vulkan(false, false);
+    vk_no_f64.capabilities.supports_fp64 = true;
     assert_eq!(
-        err,
-        PlanValidationError::Bf16RequiresCc80 {
-            cc_major: 7,
-            cc_minor: 5
+        fp64_plan.prepare(&target, &vk_no_f64).unwrap_err(),
+        PlanValidationError::Fp64UnsupportedOnDevice {
+            device: DeviceProfile::GpuVulkan {
+                supports_shader_f64: false,
+                supports_bf16: false,
+            }
         }
     );
 
-    assert!(
-        plan.prepare(&target, &ExecutionDevice::gpu_cuda(8, 0))
-            .is_ok()
+    // Vulkan with SHADER_F64 but without BF16 accepts FP64 and rejects BF16 even if spoofed.
+    let mut vk_f64_no_bf16 = ExecutionDevice::gpu_vulkan(true, false);
+    assert!(fp64_plan.prepare(&target, &vk_f64_no_bf16).is_ok());
+    vk_f64_no_bf16.capabilities.supports_native_bf16 = true;
+    assert_eq!(
+        bf16_plan.prepare(&target, &vk_f64_no_bf16).unwrap_err(),
+        PlanValidationError::Bf16UnsupportedOnDevice {
+            device: DeviceProfile::GpuVulkan {
+                supports_shader_f64: true,
+                supports_bf16: false,
+            }
+        }
     );
+
+    // Vulkan with both SHADER_F64 and BF16 accepts both.
+    let vk_full = ExecutionDevice::gpu_vulkan(true, true);
+    assert!(fp64_plan.prepare(&target, &vk_full).is_ok());
+    assert!(bf16_plan.prepare(&target, &vk_full).is_ok());
 }
 
 #[test]

@@ -17,7 +17,7 @@ use crate::oracle::{
 /// Low-precision draft arithmetic format for mixed-precision verification methods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LowPrecision {
-    /// IEEE-754 / Brain Floating Point 16-bit (requires CUDA CC >= 8.0 on NVIDIA GPUs).
+    /// IEEE-754 / Brain Floating Point 16-bit (requires probed hardware BF16 or software emulation).
     Bf16,
     /// IEEE-754 32-bit float.
     Fp32,
@@ -48,15 +48,15 @@ pub enum DeviceProfile {
     Cpu,
     /// Browser WebAssembly (`wasm32-unknown-unknown` with `std`).
     Wasm,
-    /// NVIDIA CUDA GPU with probed compute capability `(cc_major, cc_minor)`.
-    GpuCuda {
-        /// Major compute capability version (e.g. `7` for Turing, `8` for Ampere).
-        cc_major: u32,
-        /// Minor compute capability version (e.g. `5` for CC 7.5, `0` for CC 8.0).
-        cc_minor: u32,
+    /// Vendor-neutral Vulkan GPU (`wgpu` + `Backends::VULKAN`) with probed shader capabilities.
+    GpuVulkan {
+        /// Whether the Vulkan adapter advertises `wgpu::Features::SHADER_F64`.
+        supports_shader_f64: bool,
+        /// Whether the Vulkan adapter advertises native hardware BF16 compute support.
+        supports_bf16: bool,
     },
-    /// WebGPU / Vulkan / Metal (`WGSL`) GPU target (no `f64` support).
-    GpuWgpu,
+    /// Browser WebGPU (`WGSL`) GPU target (never supports `f64`).
+    GpuWebGpu,
 }
 
 /// Individually probed floating-point capabilities of an [`ExecutionDevice`].
@@ -64,7 +64,7 @@ pub enum DeviceProfile {
 pub struct TargetCapabilities {
     /// Whether native IEEE-754 `f64` arithmetic is supported.
     pub supports_fp64: bool,
-    /// Whether native hardware `bf16` arithmetic is supported (CUDA CC >= 8.0 only).
+    /// Whether native hardware `bf16` arithmetic is supported.
     pub supports_native_bf16: bool,
     /// Whether IEEE-754 `f32` arithmetic is supported.
     pub supports_fp32: bool,
@@ -80,12 +80,15 @@ impl TargetCapabilities {
                 supports_native_bf16: false,
                 supports_fp32: true,
             },
-            DeviceProfile::GpuCuda { cc_major, .. } => Self {
-                supports_fp64: cc_major >= 6,
-                supports_native_bf16: cc_major >= 8,
+            DeviceProfile::GpuVulkan {
+                supports_shader_f64,
+                supports_bf16,
+            } => Self {
+                supports_fp64: supports_shader_f64,
+                supports_native_bf16: supports_bf16,
                 supports_fp32: true,
             },
-            DeviceProfile::GpuWgpu => Self {
+            DeviceProfile::GpuWebGpu => Self {
                 supports_fp64: false,
                 supports_native_bf16: false,
                 supports_fp32: true,
@@ -125,16 +128,19 @@ impl ExecutionDevice {
         Self::from_profile(DeviceProfile::Wasm)
     }
 
-    /// NVIDIA CUDA device with explicit compute capability `(cc_major, cc_minor)`.
+    /// Vendor-neutral Vulkan GPU device with probed `SHADER_F64` and `bf16` support.
     #[must_use]
-    pub const fn gpu_cuda(cc_major: u32, cc_minor: u32) -> Self {
-        Self::from_profile(DeviceProfile::GpuCuda { cc_major, cc_minor })
+    pub const fn gpu_vulkan(supports_shader_f64: bool, supports_bf16: bool) -> Self {
+        Self::from_profile(DeviceProfile::GpuVulkan {
+            supports_shader_f64,
+            supports_bf16,
+        })
     }
 
-    /// WebGPU / WGSL device (`supports_fp64 == false`).
+    /// Browser WebGPU / WGSL device (`supports_fp64 == false`).
     #[must_use]
-    pub const fn gpu_wgpu() -> Self {
-        Self::from_profile(DeviceProfile::GpuWgpu)
+    pub const fn gpu_webgpu() -> Self {
+        Self::from_profile(DeviceProfile::GpuWebGpu)
     }
 }
 
@@ -202,13 +208,11 @@ pub enum PlanValidationError {
         /// Device that rejected FP64.
         device: DeviceProfile,
     },
-    /// Native CUDA `bf16` requested on a GPU below Compute Capability 8.0 (Ampere).
-    #[error("CUDA BF16 requires Compute Capability >= 8.0, but device is CC {cc_major}.{cc_minor}")]
-    Bf16RequiresCc80 {
-        /// Probed major CC.
-        cc_major: u32,
-        /// Probed minor CC.
-        cc_minor: u32,
+    /// Native hardware `bf16` requested on a device that does not advertise BF16 support.
+    #[error("native hardware BF16 is unsupported on device {device:?}")]
+    Bf16UnsupportedOnDevice {
+        /// Device that rejected native BF16.
+        device: DeviceProfile,
     },
     /// Mixed precision mode is unsupported on the target device.
     #[error("mixed precision with draft {draft:?} is unsupported on device {device:?}")]
@@ -359,7 +363,7 @@ impl InferencePlan {
         descriptor: &OracleDescriptor,
         device: &ExecutionDevice,
     ) -> Result<(), PlanValidationError> {
-        self.validate_common(descriptor, device)
+        self.validate_common(descriptor, *device)
     }
 
     /// Validate and bind this plan to a caller-thread `DensityOracle` and `ExecutionDevice`.
@@ -376,7 +380,7 @@ impl InferencePlan {
         if descriptor.kind.is_simulator_only() {
             return Err(PlanValidationError::DensityOracleRequired);
         }
-        self.validate_common(&descriptor, device)?;
+        self.validate_common(&descriptor, *device)?;
         Ok(PreparedRun {
             oracle,
             device: *device,
@@ -407,7 +411,7 @@ impl InferencePlan {
                 actual: descriptor.affinity,
             });
         }
-        self.validate_common(&descriptor, device)?;
+        self.validate_common(&descriptor, *device)?;
         Ok(PreparedParallelRun {
             oracle,
             device: *device,
@@ -429,7 +433,7 @@ impl InferencePlan {
         if descriptor.kind.simulator_semantics().is_none() {
             return Err(PlanValidationError::SimulatorOracleRequired);
         }
-        self.validate_common(&descriptor, device)?;
+        self.validate_common(&descriptor, *device)?;
         Ok(PreparedRun {
             oracle,
             device: *device,
@@ -440,7 +444,7 @@ impl InferencePlan {
     fn validate_common(
         &self,
         descriptor: &OracleDescriptor,
-        device: &ExecutionDevice,
+        device: ExecutionDevice,
     ) -> Result<(), PlanValidationError> {
         if self.n_chains == 0 || self.n_draws == 0 {
             return Err(PlanValidationError::InvalidPlanParameter {
@@ -545,38 +549,67 @@ impl InferencePlan {
 
 fn validate_precision_on_device(
     precision: ExecutionPrecision,
-    device: &ExecutionDevice,
+    device: ExecutionDevice,
 ) -> Result<(), PlanValidationError> {
     match precision {
-        ExecutionPrecision::Fp64 => {
-            if !device.capabilities.supports_fp64 {
+        ExecutionPrecision::Fp64 => match device.profile {
+            DeviceProfile::GpuWebGpu => {
                 return Err(PlanValidationError::Fp64UnsupportedOnDevice {
                     device: device.profile,
                 });
             }
-        }
-        ExecutionPrecision::MixedDraftFp64Verify { draft } => match device.profile {
-            DeviceProfile::Cpu | DeviceProfile::Wasm => {
-                // Emulated deterministic bf16/fp32 draft + native f64 verify is allowed.
+            DeviceProfile::GpuVulkan {
+                supports_shader_f64,
+                ..
+            } => {
+                if !supports_shader_f64 || !device.capabilities.supports_fp64 {
+                    return Err(PlanValidationError::Fp64UnsupportedOnDevice {
+                        device: device.profile,
+                    });
+                }
             }
-            DeviceProfile::GpuCuda { cc_major, cc_minor } => {
+            DeviceProfile::Cpu | DeviceProfile::Wasm => {
                 if !device.capabilities.supports_fp64 {
                     return Err(PlanValidationError::Fp64UnsupportedOnDevice {
                         device: device.profile,
                     });
                 }
-                if draft == LowPrecision::Bf16 && !device.capabilities.supports_native_bf16 {
-                    return Err(PlanValidationError::Bf16RequiresCc80 { cc_major, cc_minor });
+            }
+        },
+        ExecutionPrecision::MixedDraftFp64Verify { draft } => match device.profile {
+            DeviceProfile::Cpu | DeviceProfile::Wasm => {
+                // Emulated deterministic bf16/fp32 draft + native f64 verify is allowed.
+                if !device.capabilities.supports_fp64 {
+                    return Err(PlanValidationError::Fp64UnsupportedOnDevice {
+                        device: device.profile,
+                    });
                 }
             }
-            DeviceProfile::GpuWgpu => {
+            DeviceProfile::GpuVulkan {
+                supports_shader_f64,
+                supports_bf16,
+            } => {
+                if !supports_shader_f64 || !device.capabilities.supports_fp64 {
+                    return Err(PlanValidationError::Fp64UnsupportedOnDevice {
+                        device: device.profile,
+                    });
+                }
+                if draft == LowPrecision::Bf16
+                    && (!supports_bf16 || !device.capabilities.supports_native_bf16)
+                {
+                    return Err(PlanValidationError::Bf16UnsupportedOnDevice {
+                        device: device.profile,
+                    });
+                }
+            }
+            DeviceProfile::GpuWebGpu => {
                 if draft == LowPrecision::Bf16 {
                     return Err(PlanValidationError::MixedPrecisionUnsupportedOnDevice {
                         device: device.profile,
                         draft,
                     });
                 }
-                // Pure WGPU lacks f64 for on-device verify.
+                // Pure WebGPU lacks f64 for on-device verify.
                 return Err(PlanValidationError::Fp64UnsupportedOnDevice {
                     device: device.profile,
                 });
@@ -658,7 +691,7 @@ impl NutsPlan {
         let plan = self.to_inference_plan();
         let descriptor = oracle.descriptor();
         validate_nuts_oracle_descriptor(&descriptor)?;
-        plan.validate_common(&descriptor, device)?;
+        plan.validate_common(&descriptor, *device)?;
         Ok(PreparedRun {
             oracle,
             device: *device,
@@ -685,7 +718,7 @@ impl NutsPlan {
                 actual: descriptor.affinity,
             });
         }
-        plan.validate_common(&descriptor, device)?;
+        plan.validate_common(&descriptor, *device)?;
         Ok(PreparedParallelRun {
             oracle,
             device: *device,

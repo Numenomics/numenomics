@@ -1,9 +1,10 @@
-//! GPU device probing, ADR-0002 precision guards, IEEE-754 BF16 rounding,
-//! and host-orchestrated `[batch, dim]` working buffer pools.
+//! Vendor-neutral Vulkan (`wgpu`) GPU device probing, ADR-0002 precision guards,
+//! IEEE-754 BF16 rounding, and host-orchestrated `[batch, dim]` working buffer pools.
 //!
 //! Explicitly separates:
-//! - **Path A (Device-Compiled Models)**: [`DeviceKernelTarget`] (CUDA NVRTC / PTX
-//!   kernels behind `#[cfg(feature = "cuda")]`, CPU reference target by default).
+//! - **Path A (Device-Compiled Models)**: [`DeviceKernelTarget`] (vendor-neutral Vulkan
+//!   compute pipelines behind `#[cfg(feature = "vulkan")]` via `wgpu` + `Backends::VULKAN`
+//!   + `Features::SHADER_F64`, CPU reference target by default).
 //! - **Path B (Host-Orchestrated Batched Execution)**: [`BatchedDeviceBuffer`]
 //!   managing contiguous row-major `[batch, dim]` `fp64` / `fp32` / emulated-`bf16`
 //!   working storage completely independent of [`numenomics_core::result::ChainDrawsArchive`]'s
@@ -16,30 +17,15 @@ use thiserror::Error;
 /// Errors raised by GPU device probing, precision-contract guards, or working buffers.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum GpuError {
-    /// `ExecutionPrecision::Fp64` (or FP64 endpoint verification) is hard-rejected on `GpuWgpu`.
-    #[error("FP64 execution is unsupported on WebGPU/WGSL (GpuWgpu)")]
-    Fp64UnsupportedOnWgpu,
-    /// CUDA device below Compute Capability 6.0 lacks FP64 support.
-    #[error("CUDA FP64 requires Compute Capability >= 6.0, got CC {cc_major}.{cc_minor}")]
-    Fp64UnsupportedOnCuda {
-        /// Probed CUDA major compute capability.
-        cc_major: u32,
-        /// Probed CUDA minor compute capability.
-        cc_minor: u32,
-    },
-    /// Native hardware `bf16` execution is hard-rejected on CUDA CC < 8.0 (e.g. CC 7.5 T4).
+    /// `ExecutionPrecision::Fp64` (or FP64 endpoint verification) is hard-rejected on `GpuWebGpu`.
+    #[error("FP64 execution is unsupported on browser WebGPU/WGSL (GpuWebGpu)")]
+    Fp64UnsupportedOnWebGpu,
+    /// Vulkan adapter does not advertise `wgpu::Features::SHADER_F64`.
+    #[error("Vulkan device lacks SHADER_F64 support required for FP64 execution/verification")]
+    Fp64UnsupportedOnVulkan,
+    /// Native hardware `bf16` requested on a device without native BF16 hardware support.
     #[error(
-        "native hardware BF16 requires CUDA Compute Capability >= 8.0, got CC {cc_major}.{cc_minor} (select Bf16Mode::SoftwareEmulation or LowPrecision::Fp32 instead)"
-    )]
-    NativeBf16RequiresCc80 {
-        /// Probed CUDA major compute capability.
-        cc_major: u32,
-        /// Probed CUDA minor compute capability.
-        cc_minor: u32,
-    },
-    /// Native hardware `bf16` requested on a non-CUDA device without native BF16 hardware.
-    #[error(
-        "native hardware BF16 is unavailable on {device:?} (select Bf16Mode::SoftwareEmulation)"
+        "native hardware BF16 is unavailable on {device:?} (select Bf16Mode::SoftwareEmulation or LowPrecision::Fp32 instead)"
     )]
     NativeBf16Unavailable {
         /// Target device profile.
@@ -69,25 +55,34 @@ pub enum GpuError {
         /// Requested parameter dimension.
         dim: usize,
     },
-    /// CUDA kernel launch dimension exceeds `u32::MAX` or overflows 64-bit element indexing.
-    #[error("CUDA launch dimension overflow: {detail}")]
+    /// Vulkan dispatch dimension exceeds `u32::MAX` or overflows 64-bit element/byte indexing.
+    #[error("Vulkan launch dimension overflow: {detail}")]
     LaunchDimensionOverflow {
         /// Human-readable description of the overflowing dimension or product.
         detail: String,
     },
-    /// CUDA driver or NVRTC compilation/launch error (behind `cuda` feature).
-    #[error("CUDA driver/NVRTC error: {message}")]
-    CudaDriverError {
-        /// Diagnostic message from `cudarc`.
+    /// Vulkan launch exceeds device buffer, storage binding, or workgroup dispatch limits.
+    #[error("invalid Vulkan launch shape: {0}")]
+    InvalidLaunchShape(String),
+    /// No Vulkan ICD or compatible Vulkan adapter is available on the host.
+    #[error("Vulkan compute backend unavailable: {message}")]
+    VulkanUnavailable {
+        /// Diagnostic message describing why Vulkan could not be initialized.
+        message: String,
+    },
+    /// Vulkan compute pipeline creation, dispatch, or readback failure.
+    #[error("Vulkan compute error: {message}")]
+    VulkanComputeError {
+        /// Diagnostic message from `wgpu`.
         message: String,
     },
 }
 
-/// Controls whether `bf16` arithmetic requires native GPU hardware (CUDA CC >= 8.0)
+/// Controls whether `bf16` arithmetic requires native GPU hardware support
 /// or may use deterministic IEEE-754 software emulation ([`round_f64_to_bf16_f64`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Bf16Mode {
-    /// Requires probed hardware `bf16` support (CUDA Compute Capability >= 8.0).
+    /// Requires probed native hardware `bf16` support on the target device.
     NativeHardware,
     /// Uses bit-exact deterministic IEEE-754 round-to-nearest-even software emulation.
     SoftwareEmulation,
@@ -113,7 +108,7 @@ impl PrecisionPolicy {
     }
 
     /// Mixed-precision policy with native hardware `bf16` draft and `f64` state/verify.
-    /// Hard-rejected on CUDA CC < 8.0 (e.g. CC 7.5 T4) and non-BF16 devices.
+    /// Hard-rejected on devices that do not advertise native hardware BF16 support.
     #[must_use]
     pub const fn mixed_bf16_native() -> Self {
         Self {
@@ -146,7 +141,7 @@ impl PrecisionPolicy {
         }
     }
 
-    /// Approximate `f32` execution policy (valid on all devices including `GpuWgpu`).
+    /// Approximate `f32` execution policy (valid on all devices including `GpuWebGpu`).
     #[must_use]
     pub const fn fp32_approx() -> Self {
         Self {
@@ -158,11 +153,14 @@ impl PrecisionPolicy {
 
 /// Enforce all ADR-0002 hardware precision guards on `device`.
 ///
-/// - `ExecutionPrecision::Fp64` is hard-rejected on `DeviceProfile::GpuWgpu`.
-/// - `MixedDraftFp64Verify` is hard-rejected on `DeviceProfile::GpuWgpu` (lacks `f64` verify).
+/// - `ExecutionPrecision::Fp64` is hard-rejected on `DeviceProfile::GpuWebGpu`
+///   and on `DeviceProfile::GpuVulkan { supports_shader_f64: false, .. }` (unbypassable
+///   even if `device.capabilities` flags are mutated).
+/// - `MixedDraftFp64Verify` is hard-rejected on `DeviceProfile::GpuWebGpu` (lacks `f64` verify)
+///   and on Vulkan devices lacking `SHADER_F64`.
 /// - `MixedDraftFp64Verify { draft: Bf16 }` with `Bf16Mode::NativeHardware` is hard-rejected
-///   on CUDA CC < 8.0 (e.g. CC 7.5 T4) and on CPU/WASM; callers must explicitly opt into
-///   `Bf16Mode::SoftwareEmulation` or `LowPrecision::Fp32`.
+///   on Vulkan devices with `supports_bf16 == false` and on CPU/WASM; callers must explicitly
+///   opt into `Bf16Mode::SoftwareEmulation` or `LowPrecision::Fp32`.
 ///
 /// # Errors
 /// Returns [`GpuError`] if `device` violates any hardware precision requirement of `policy`.
@@ -172,27 +170,35 @@ pub const fn validate_precision_contract(
 ) -> Result<(), GpuError> {
     match policy.execution_precision {
         ExecutionPrecision::Fp64 => match device.profile {
-            DeviceProfile::GpuWgpu => Err(GpuError::Fp64UnsupportedOnWgpu),
-            DeviceProfile::GpuCuda { cc_major, cc_minor } => {
-                if cc_major >= 6 && device.capabilities.supports_fp64 {
+            DeviceProfile::GpuWebGpu => Err(GpuError::Fp64UnsupportedOnWebGpu),
+            DeviceProfile::GpuVulkan {
+                supports_shader_f64,
+                ..
+            } => {
+                if supports_shader_f64 && device.capabilities.supports_fp64 {
                     Ok(())
                 } else {
-                    Err(GpuError::Fp64UnsupportedOnCuda { cc_major, cc_minor })
+                    Err(GpuError::Fp64UnsupportedOnVulkan)
                 }
             }
             DeviceProfile::Cpu | DeviceProfile::Wasm => Ok(()),
         },
         ExecutionPrecision::MixedDraftFp64Verify { draft } => match device.profile {
-            DeviceProfile::GpuWgpu => Err(GpuError::Fp64UnsupportedOnWgpu),
-            DeviceProfile::GpuCuda { cc_major, cc_minor } => {
-                if cc_major < 6 || !device.capabilities.supports_fp64 {
-                    return Err(GpuError::Fp64UnsupportedOnCuda { cc_major, cc_minor });
+            DeviceProfile::GpuWebGpu => Err(GpuError::Fp64UnsupportedOnWebGpu),
+            DeviceProfile::GpuVulkan {
+                supports_shader_f64,
+                supports_bf16,
+            } => {
+                if !supports_shader_f64 || !device.capabilities.supports_fp64 {
+                    return Err(GpuError::Fp64UnsupportedOnVulkan);
                 }
                 if matches!(draft, LowPrecision::Bf16)
                     && matches!(policy.bf16_mode, Bf16Mode::NativeHardware)
-                    && (cc_major < 8 || !device.capabilities.supports_native_bf16)
+                    && (!supports_bf16 || !device.capabilities.supports_native_bf16)
                 {
-                    return Err(GpuError::NativeBf16RequiresCc80 { cc_major, cc_minor });
+                    return Err(GpuError::NativeBf16Unavailable {
+                        device: device.profile,
+                    });
                 }
                 Ok(())
             }
@@ -216,17 +222,17 @@ pub const fn validate_precision_contract(
 pub enum DeviceKernelTarget {
     /// Deterministic CPU reference execution of device-compiled kernel logic.
     CpuReference,
-    /// NVIDIA CUDA NVRTC / PTX kernel target.
-    CudaNvrtc {
-        /// Zero-based CUDA device ordinal.
-        device_ordinal: usize,
-        /// Probed CUDA major compute capability.
-        cc_major: u32,
-        /// Probed CUDA minor compute capability.
-        cc_minor: u32,
+    /// Vendor-neutral Vulkan compute target (`wgpu` + `Backends::VULKAN`).
+    VulkanCompute {
+        /// Zero-based Vulkan adapter index from `enumerate_vulkan_adapters`.
+        adapter_index: usize,
+        /// Whether the Vulkan adapter advertises `wgpu::Features::SHADER_F64`.
+        supports_shader_f64: bool,
+        /// Whether the Vulkan adapter advertises native hardware BF16 support.
+        supports_bf16: bool,
     },
-    /// WebGPU / WGSL target (strictly `fp32`-only draft; never `fp64`).
-    WgpuDraftOnly,
+    /// Browser WebGPU / WGSL target (strictly `fp32`-only draft; never `fp64`).
+    WebGpuDraftOnly,
 }
 
 impl DeviceKernelTarget {
@@ -235,10 +241,12 @@ impl DeviceKernelTarget {
     pub const fn execution_device(self) -> ExecutionDevice {
         match self {
             Self::CpuReference => ExecutionDevice::cpu(),
-            Self::CudaNvrtc {
-                cc_major, cc_minor, ..
-            } => ExecutionDevice::gpu_cuda(cc_major, cc_minor),
-            Self::WgpuDraftOnly => ExecutionDevice::gpu_wgpu(),
+            Self::VulkanCompute {
+                supports_shader_f64,
+                supports_bf16,
+                ..
+            } => ExecutionDevice::gpu_vulkan(supports_shader_f64, supports_bf16),
+            Self::WebGpuDraftOnly => ExecutionDevice::gpu_webgpu(),
         }
     }
 }
@@ -260,17 +268,19 @@ pub const fn probe_device(profile: DeviceProfile) -> ExecutionDevice {
 
 /// Probe the best available execution device on the current host.
 ///
-/// When compiled with the `cuda` feature and a CUDA driver/device is present, returns
-/// the probed CUDA device; otherwise falls back cleanly to [`ExecutionDevice::cpu()`].
+/// When compiled with the `vulkan` feature and a `SHADER_F64`-capable Vulkan adapter is
+/// present (preferring discrete/integrated GPU over software), returns that Vulkan device;
+/// otherwise falls back cleanly to [`ExecutionDevice::cpu()`].
 #[must_use]
 pub fn probe_best_available_device() -> ExecutionDevice {
-    #[cfg(feature = "cuda")]
+    #[cfg(feature = "vulkan")]
     {
-        if let Ok(dev) = cuda::probe_cuda_device(0) {
-            return dev;
-        }
+        vulkan::probe_vulkan_device()
     }
-    ExecutionDevice::cpu()
+    #[cfg(not(feature = "vulkan"))]
+    {
+        ExecutionDevice::cpu()
+    }
 }
 
 // ============================================================================
@@ -373,7 +383,7 @@ pub const fn round_f64_to_low_precision(x: f64, draft: LowPrecision) -> f64 {
 /// Element storage format for a [`BatchedDeviceBuffer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BufferDtype {
-    /// IEEE-754 64-bit floating-point storage (rejected on `GpuWgpu`).
+    /// IEEE-754 64-bit floating-point storage (rejected on `GpuWebGpu` and Vulkan without `SHADER_F64`).
     Fp64,
     /// IEEE-754 32-bit floating-point storage.
     Fp32,
@@ -392,7 +402,8 @@ enum BackingStorage {
 ///
 /// Completely decoupled from [`numenomics_core::result::ChainDrawsArchive`]'s column-major
 /// `[n_draws, n_chains, n_params]` archive layout. Enforces device precision guards at
-/// construction time (e.g. rejecting [`BufferDtype::Fp64`] on [`DeviceProfile::GpuWgpu`]).
+/// construction time (e.g. rejecting [`BufferDtype::Fp64`] on [`DeviceProfile::GpuWebGpu`]
+/// or Vulkan devices lacking `SHADER_F64`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BatchedDeviceBuffer {
     device: ExecutionDevice,
@@ -567,16 +578,43 @@ impl BatchedDeviceBuffer {
 }
 
 // ============================================================================
-// Checked CUDA Launch Shape Validation & Optional NVRTC Kernel Launcher
+// Checked Vulkan Launch Shape Validation & Optional wgpu Compute Backend
 // ============================================================================
 
-/// Validate batched CUDA kernel launch dimensions `(batch_size, dim)` and flat buffer
+/// Workgroup size (`@workgroup_size(64)`) used by `numenomics-gpu` Vulkan compute shaders.
+pub const VULKAN_WORKGROUP_SIZE: u32 = 64;
+
+/// Relevant Vulkan device limits for validating compute buffer allocations and dispatches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VulkanDeviceLimits {
+    /// Maximum buffer size in bytes (`wgpu::Limits::max_buffer_size`).
+    pub max_buffer_size: u64,
+    /// Maximum storage buffer binding size in bytes (`wgpu::Limits::max_storage_buffer_binding_size`).
+    pub max_storage_buffer_binding_size: u64,
+    /// Maximum compute workgroups per dimension (`wgpu::Limits::max_compute_workgroups_per_dimension`).
+    pub max_compute_workgroups_per_dimension: u32,
+}
+
+impl VulkanDeviceLimits {
+    /// Baseline `wgpu::Limits::default()` limits (256 MiB max buffer, 128 MiB max storage binding,
+    /// 65,535 max workgroups per dimension).
+    #[must_use]
+    pub const fn wgpu_default() -> Self {
+        Self {
+            max_buffer_size: 256 * 1024 * 1024,
+            max_storage_buffer_binding_size: 128 * 1024 * 1024,
+            max_compute_workgroups_per_dimension: 65_535,
+        }
+    }
+}
+
+/// Validate batched Vulkan kernel launch dimensions `(batch_size, dim)` and flat buffer
 /// length `states_len` using checked `usize`, `u64`, and `u32` conversions.
 ///
 /// Guarantees:
 /// - `batch_size >= 1` and `dim >= 1`
 /// - `batch_size <= u32::MAX` and `dim <= u32::MAX`
-/// - `batch_size * dim` does not overflow `usize` or `u64`
+/// - `batch_size * dim` does not overflow `usize`
 /// - `states_len == batch_size * dim`
 ///
 /// Returns `(batch_size_u32, dim_u32, total_elems_u64)`.
@@ -584,7 +622,7 @@ impl BatchedDeviceBuffer {
 /// # Errors
 /// Returns [`GpuError::ZeroSizedBuffer`], [`GpuError::LaunchDimensionOverflow`], or
 /// [`GpuError::ShapeMismatch`].
-pub fn validate_cuda_launch_shape(
+pub fn validate_vulkan_launch_shape(
     batch_size: usize,
     dim: usize,
     states_len: usize,
@@ -605,11 +643,8 @@ pub fn validate_cuda_launch_shape(
             .ok_or_else(|| GpuError::LaunchDimensionOverflow {
                 detail: format!("batch_size * dim ({batch_size} * {dim}) overflows usize"),
             })?;
-    let expected_u64 = u64::from(batch_u32)
-        .checked_mul(u64::from(dim_u32))
-        .ok_or_else(|| GpuError::LaunchDimensionOverflow {
-            detail: format!("batch_size * dim ({batch_size} * {dim}) overflows u64"),
-        })?;
+    // `u32::MAX * u32::MAX < u64::MAX`, so widening to `u64` cannot overflow.
+    let expected_u64 = u64::from(batch_u32) * u64::from(dim_u32);
     if states_len != expected_usize {
         return Err(GpuError::ShapeMismatch {
             expected: expected_usize,
@@ -619,181 +654,680 @@ pub fn validate_cuda_launch_shape(
     Ok((batch_u32, dim_u32, expected_u64))
 }
 
-#[cfg(feature = "cuda")]
-pub mod cuda {
-    //! Optional CUDA driver probing and NVRTC batched log-density kernel launcher via `cudarc`.
+/// Validate input/output storage buffer byte sizes and compute workgroup count against
+/// Vulkan device limits before allocating buffers or dispatching.
+///
+/// Checks:
+/// - `batch_size * dim * elem_bytes` against `limits.max_buffer_size` and
+///   `limits.max_storage_buffer_binding_size`
+/// - `batch_size * elem_bytes` against `limits.max_buffer_size` and
+///   `limits.max_storage_buffer_binding_size`
+/// - `batch_size.div_ceil(VULKAN_WORKGROUP_SIZE)` against
+///   `limits.max_compute_workgroups_per_dimension`
+///
+/// Returns `(input_bytes, output_bytes, workgroup_count)`.
+///
+/// # Errors
+/// Returns [`GpuError::InvalidLaunchShape`] if any byte size overflows `u64` or exceeds
+/// device buffer, binding, or workgroup limits.
+pub fn validate_vulkan_buffer_limits(
+    batch_size: u32,
+    dim: u32,
+    elem_bytes: u64,
+    limits: VulkanDeviceLimits,
+) -> Result<(u64, u64, u32), GpuError> {
+    let total_elems = u64::from(batch_size) * u64::from(dim);
+    let input_bytes = total_elems.checked_mul(elem_bytes).ok_or_else(|| {
+        GpuError::InvalidLaunchShape(format!(
+            "input buffer byte size overflows u64 ({batch_size} * {dim} * {elem_bytes})"
+        ))
+    })?;
+    let output_bytes = u64::from(batch_size)
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| {
+            GpuError::InvalidLaunchShape(format!(
+                "output buffer byte size overflows u64 ({batch_size} * {elem_bytes})"
+            ))
+        })?;
 
-    use std::sync::Arc;
-
-    use cudarc::driver::{CudaContext, LaunchConfig, PushKernelArg};
-    use cudarc::nvrtc::compile_ptx;
-    use numenomics_core::plan::ExecutionDevice;
-
-    use super::{DeviceKernelTarget, GpuError, validate_cuda_launch_shape};
-
-    /// CUDA C source for batched isotropic Gaussian and 2D Rosenbrock FP64 log-density evaluation.
-    ///
-    /// Uses unsigned 64-bit (`unsigned long long` / `size_t`) thread indices and row offsets
-    /// `(size_t)idx * (size_t)dim` so signed 32-bit `idx * dim` overflow is impossible.
-    const BATCHED_LOGP_KERNEL_SRC: &str = r#"
-extern "C" __global__ void gaussian_logp_batch(
-    const double* states,
-    double* out_lp,
-    unsigned long long n_states,
-    unsigned long long dim
-) {
-    unsigned long long idx = (unsigned long long)blockIdx.x * (unsigned long long)blockDim.x
-        + (unsigned long long)threadIdx.x;
-    if (idx >= n_states) return;
-    const double half_ln_2pi = 0.91893853320467274178;
-    double sq = 0.0;
-    size_t base = (size_t)idx * (size_t)dim;
-    for (size_t d = 0; d < (size_t)dim; ++d) {
-        double x = states[base + d];
-        sq += x * x;
+    let max_binding = limits.max_storage_buffer_binding_size;
+    if input_bytes > limits.max_buffer_size {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "input buffer size {input_bytes} bytes ({batch_size} x {dim} x {elem_bytes}B) exceeds max_buffer_size ({} bytes)",
+            limits.max_buffer_size
+        )));
     }
-    out_lp[idx] = -((double)dim) * half_ln_2pi - 0.5 * sq;
+    if input_bytes > max_binding {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "input buffer size {input_bytes} bytes ({batch_size} x {dim} x {elem_bytes}B) exceeds max_storage_buffer_binding_size ({max_binding} bytes)"
+        )));
+    }
+    if output_bytes > limits.max_buffer_size {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "output buffer size {output_bytes} bytes ({batch_size} x {elem_bytes}B) exceeds max_buffer_size ({} bytes)",
+            limits.max_buffer_size
+        )));
+    }
+    if output_bytes > max_binding {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "output buffer size {output_bytes} bytes ({batch_size} x {elem_bytes}B) exceeds max_storage_buffer_binding_size ({max_binding} bytes)"
+        )));
+    }
+
+    let workgroups = batch_size.div_ceil(VULKAN_WORKGROUP_SIZE);
+    if workgroups > limits.max_compute_workgroups_per_dimension {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "workgroup count {workgroups} (batch_size={batch_size}, workgroup_size={VULKAN_WORKGROUP_SIZE}) exceeds max_compute_workgroups_per_dimension ({})",
+            limits.max_compute_workgroups_per_dimension
+        )));
+    }
+
+    Ok((input_bytes, output_bytes, workgroups))
 }
 
-extern "C" __global__ void rosenbrock2d_logp_batch(
-    const double* states,
-    double* out_lp,
-    unsigned long long n_states,
-    double a,
-    double b
-) {
-    unsigned long long idx = (unsigned long long)blockIdx.x * (unsigned long long)blockDim.x
-        + (unsigned long long)threadIdx.x;
-    if (idx >= n_states) return;
-    size_t base = (size_t)idx * (size_t)2;
-    double x = states[base];
-    double y = states[base + 1];
-    double t1 = a - x;
-    double t2 = y - x * x;
-    out_lp[idx] = -(t1 * t1 + b * t2 * t2);
-}
-"#;
+#[cfg(feature = "vulkan")]
+pub mod vulkan {
+    //! Optional vendor-neutral Vulkan adapter probing and compute pipeline launcher via `wgpu`.
+    //!
+    //! Targets `wgpu::Backends::VULKAN` across AMD, Intel, NVIDIA, Lavapipe, and `MoltenVK`
+    //! without any vendor-specific SDK or async runtime dependency.
 
-    /// Panic-safe wrapper around `CudaContext::new(ordinal)` because `cudarc`'s dynamic loader
-    /// can panic when `libcuda.so` / `nvcuda.dll` is absent on the host.
-    fn new_cuda_context_safe(ordinal: usize) -> Result<Arc<CudaContext>, GpuError> {
-        match std::panic::catch_unwind(|| CudaContext::new(ordinal)) {
-            Ok(Ok(ctx)) => Ok(ctx),
-            Ok(Err(e)) => Err(GpuError::CudaDriverError {
-                message: e.to_string(),
-            }),
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use numenomics_core::plan::ExecutionDevice;
+    use serde::{Deserialize, Serialize};
+
+    use super::{
+        DeviceKernelTarget, GpuError, PrecisionPolicy, VULKAN_WORKGROUP_SIZE, VulkanDeviceLimits,
+        validate_precision_contract, validate_vulkan_buffer_limits, validate_vulkan_launch_shape,
+    };
+
+    impl From<&wgpu::Limits> for VulkanDeviceLimits {
+        fn from(limits: &wgpu::Limits) -> Self {
+            Self {
+                max_buffer_size: limits.max_buffer_size,
+                max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+                max_compute_workgroups_per_dimension: limits.max_compute_workgroups_per_dimension,
+            }
+        }
+    }
+
+    /// WGSL `f32` batched isotropic standard Gaussian log-density draft compute shader.
+    const BATCHED_GAUSSIAN_LOGP_F32_WGSL: &str = r"
+struct Params {
+    n_states: u32,
+    dim: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> states: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_lp: array<f32>;
+
+@compute @workgroup_size(64)
+fn gaussian_logp_batch_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= params.n_states) {
+        return;
+    }
+    let half_ln_2pi: f32 = 0.9189385332f;
+    var sq: f32 = 0.0f;
+    let base = idx * params.dim;
+    for (var d: u32 = 0u; d < params.dim; d = d + 1u) {
+        let x = states[base + d];
+        sq = sq + x * x;
+    }
+    out_lp[idx] = -f32(params.dim) * half_ln_2pi - 0.5f * sq;
+}
+";
+
+    /// WGSL `f64` batched isotropic standard Gaussian log-density compute shader
+    /// using `wgpu`'s native `SHADER_F64` (`enable wgpu_f64;`) extension on Vulkan.
+    const BATCHED_GAUSSIAN_LOGP_F64_WGSL: &str = r"
+enable wgpu_f64;
+
+struct Params {
+    n_states: u32,
+    dim: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> states: array<f64>;
+@group(0) @binding(2) var<storage, read_write> out_lp: array<f64>;
+
+@compute @workgroup_size(64)
+fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= params.n_states) {
+        return;
+    }
+    let half_ln_2pi: f64 = 0.91893853320467274178lf;
+    var sq: f64 = 0.0lf;
+    let base = idx * params.dim;
+    for (var d: u32 = 0u; d < params.dim; d = d + 1u) {
+        let x = states[base + d];
+        sq = sq + x * x;
+    }
+    out_lp[idx] = -f64(params.dim) * half_ln_2pi - 0.5lf * sq;
+}
+";
+
+    /// Metadata and probed capabilities for a vendor-neutral Vulkan adapter.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct VulkanAdapterInfo {
+        /// Zero-based index among enumerated Vulkan adapters.
+        pub adapter_index: usize,
+        /// Human-readable adapter name reported by the Vulkan ICD.
+        pub name: String,
+        /// PCI vendor ID (e.g. AMD `0x1002`, Intel `0x8086`, NVIDIA `0x10DE`, Lavapipe `0x10005`).
+        pub vendor: u32,
+        /// PCI device ID.
+        pub device_id: u32,
+        /// Adapter device class (`DiscreteGpu`, `IntegratedGpu`, `Cpu`, `VirtualGpu`, `Other`).
+        pub device_type: String,
+        /// Vulkan driver name.
+        pub driver: String,
+        /// Vulkan driver version/info string.
+        pub driver_info: String,
+        /// Whether `wgpu::Features::SHADER_F64` is advertised by the adapter.
+        pub supports_shader_f64: bool,
+        /// Whether native hardware BF16 compute is advertised by the adapter.
+        pub supports_bf16: bool,
+    }
+
+    impl VulkanAdapterInfo {
+        /// Convert this adapter metadata into its corresponding [`ExecutionDevice`].
+        #[must_use]
+        pub const fn execution_device(&self) -> ExecutionDevice {
+            ExecutionDevice::gpu_vulkan(self.supports_shader_f64, self.supports_bf16)
+        }
+    }
+
+    /// Minimal `std`-only future blocker (zero tokio / pollster bloat).
+    struct CondvarWaker {
+        ready: Mutex<bool>,
+        condvar: Condvar,
+    }
+
+    impl Wake for CondvarWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            if let Ok(mut guard) = self.ready.lock() {
+                *guard = true;
+                self.condvar.notify_one();
+            }
+        }
+    }
+
+    fn block_on_std<F: Future>(fut: F) -> F::Output {
+        let signal = Arc::new(CondvarWaker {
+            ready: Mutex::new(false),
+            condvar: Condvar::new(),
+        });
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut cx = Context::from_waker(&waker);
+        let mut pinned = pin!(fut);
+        loop {
+            match pinned.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => {
+                    if let Ok(mut guard) = signal.ready.lock() {
+                        while !*guard {
+                            match signal.condvar.wait(guard) {
+                                Ok(g) => guard = g,
+                                Err(poisoned) => guard = poisoned.into_inner(),
+                            }
+                        }
+                        *guard = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Panic-safe wrapper around `wgpu::Instance::new` targeting `Backends::VULKAN`.
+    fn create_vulkan_instance_safe() -> Result<wgpu::Instance, GpuError> {
+        let res = std::panic::catch_unwind(|| {
+            wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            })
+        });
+        match res {
+            Ok(instance) => Ok(instance),
             Err(payload) => {
                 let message = payload
                     .downcast_ref::<&str>()
                     .map(|s| (*s).to_owned())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| {
-                        "CUDA driver library unavailable (panic during dynamic load)".to_owned()
+                        "Vulkan instance initialization panicked (ICD unavailable)".to_owned()
                     });
-                Err(GpuError::CudaDriverError { message })
+                Err(GpuError::VulkanUnavailable { message })
             }
         }
     }
 
-    fn checked_compute_capability(ctx: &CudaContext) -> Result<(u32, u32), GpuError> {
-        let (cc_major, cc_minor) = ctx.compute_capability().map_err(|e| {
-            GpuError::CudaDriverError {
-                message: e.to_string(),
+    fn enumerate_raw_vulkan_adapters() -> Result<Vec<wgpu::Adapter>, GpuError> {
+        let instance = create_vulkan_instance_safe()?;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on_std(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+        }));
+        match res {
+            Ok(adapters) => Ok(adapters
+                .into_iter()
+                .filter(|a| a.get_info().backend == wgpu::Backend::Vulkan)
+                .collect()),
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| {
+                        "Vulkan adapter enumeration panicked (ICD unavailable)".to_owned()
+                    });
+                Err(GpuError::VulkanUnavailable { message })
             }
-        })?;
-        let major = u32::try_from(cc_major).map_err(|_| GpuError::CudaDriverError {
-            message: format!("negative CUDA compute capability major version: {cc_major}"),
-        })?;
-        let minor = u32::try_from(cc_minor).map_err(|_| GpuError::CudaDriverError {
-            message: format!("negative CUDA compute capability minor version: {cc_minor}"),
-        })?;
-        Ok((major, minor))
+        }
     }
 
-    /// Probe CUDA device `ordinal` via `cudarc` and return its [`ExecutionDevice`].
-    ///
-    /// # Errors
-    /// Returns [`GpuError::CudaDriverError`] if the CUDA driver or device is unavailable.
-    pub fn probe_cuda_device(ordinal: usize) -> Result<ExecutionDevice, GpuError> {
-        let ctx = new_cuda_context_safe(ordinal)?;
-        let (cc_major, cc_minor) = checked_compute_capability(&ctx)?;
-        Ok(ExecutionDevice::gpu_cuda(cc_major, cc_minor))
+    fn adapter_to_info(adapter_index: usize, adapter: &wgpu::Adapter) -> VulkanAdapterInfo {
+        let info = adapter.get_info();
+        let features = adapter.features();
+        let supports_shader_f64 = features.contains(wgpu::Features::SHADER_F64);
+        // `wgpu` 31 does not yet expose a portable hardware BF16 compute feature flag;
+        // report `false` honestly so callers use `Bf16Mode::SoftwareEmulation` or `Fp32`.
+        let supports_bf16 = false;
+        VulkanAdapterInfo {
+            adapter_index,
+            name: info.name,
+            vendor: info.vendor,
+            device_id: info.device,
+            device_type: format!("{:?}", info.device_type),
+            driver: info.driver,
+            driver_info: info.driver_info,
+            supports_shader_f64,
+            supports_bf16,
+        }
     }
 
-    /// Probe CUDA device `ordinal` as a Path A [`DeviceKernelTarget::CudaNvrtc`].
+    fn acquire_vulkan_adapter(adapter_index: usize) -> Result<wgpu::Adapter, GpuError> {
+        let mut adapters = enumerate_raw_vulkan_adapters()?;
+        if adapter_index >= adapters.len() {
+            return Err(GpuError::VulkanUnavailable {
+                message: format!(
+                    "no Vulkan adapter at index {adapter_index} (found {} Vulkan adapters)",
+                    adapters.len()
+                ),
+            });
+        }
+        Ok(adapters.swap_remove(adapter_index))
+    }
+
+    fn adapter_device_type_rank(device_type: &str) -> u8 {
+        match device_type {
+            "DiscreteGpu" => 0,
+            "IntegratedGpu" => 1,
+            "VirtualGpu" | "Other" => 2,
+            "Cpu" => 3,
+            _ => 4,
+        }
+    }
+
+    /// Select the preferred default Vulkan adapter from `adapters`.
+    ///
+    /// Prefers the first adapter supporting `SHADER_F64`, ranking discrete GPUs before
+    /// integrated GPUs and hardware devices before software (`Cpu`) adapters. Returns `None`
+    /// if no adapter advertises `SHADER_F64`.
+    #[must_use]
+    pub fn select_default_vulkan_adapter(
+        adapters: &[VulkanAdapterInfo],
+    ) -> Option<&VulkanAdapterInfo> {
+        adapters
+            .iter()
+            .filter(|a| a.supports_shader_f64)
+            .min_by_key(|a| (adapter_device_type_rank(&a.device_type), a.adapter_index))
+    }
+
+    /// Enumerate all available vendor-neutral Vulkan adapters on the host.
+    ///
+    /// Returns an empty `Vec` if no Vulkan ICD is installed (or [`GpuError::VulkanUnavailable`]
+    /// if the Vulkan loader panics).
     ///
     /// # Errors
-    /// Returns [`GpuError::CudaDriverError`] if the CUDA driver or device is unavailable.
-    pub fn probe_cuda_kernel_target(ordinal: usize) -> Result<DeviceKernelTarget, GpuError> {
-        let ctx = new_cuda_context_safe(ordinal)?;
-        let (cc_major, cc_minor) = checked_compute_capability(&ctx)?;
-        Ok(DeviceKernelTarget::CudaNvrtc {
-            device_ordinal: ordinal,
-            cc_major,
-            cc_minor,
+    /// Returns [`GpuError::VulkanUnavailable`] if Vulkan loader initialization panics.
+    pub fn enumerate_vulkan_adapters() -> Result<Vec<VulkanAdapterInfo>, GpuError> {
+        let adapters = enumerate_raw_vulkan_adapters()?;
+        Ok(adapters
+            .iter()
+            .enumerate()
+            .map(|(idx, adapter)| adapter_to_info(idx, adapter))
+            .collect())
+    }
+
+    /// Probe the default Vulkan adapter, preferring discrete/integrated GPUs over software
+    /// among adapters that advertise `wgpu::Features::SHADER_F64`.
+    ///
+    /// For explicit FP32-only adapter selection by index, use
+    /// [`enumerate_vulkan_adapters`] and [`probe_vulkan_adapter_by_index`].
+    ///
+    /// # Errors
+    /// Returns [`GpuError::VulkanUnavailable`] if no Vulkan adapters are available,
+    /// or [`GpuError::Fp64UnsupportedOnVulkan`] if Vulkan adapters exist but none
+    /// advertise `wgpu::Features::SHADER_F64`.
+    pub fn probe_vulkan_adapter() -> Result<VulkanAdapterInfo, GpuError> {
+        let adapters = enumerate_vulkan_adapters()?;
+        if adapters.is_empty() {
+            return Err(GpuError::VulkanUnavailable {
+                message: "no Vulkan adapters available on host".to_owned(),
+            });
+        }
+        select_default_vulkan_adapter(&adapters)
+            .cloned()
+            .ok_or(GpuError::Fp64UnsupportedOnVulkan)
+    }
+
+    /// Probe Vulkan adapter `adapter_index` explicitly (including FP32-only adapters) and
+    /// return its [`VulkanAdapterInfo`].
+    ///
+    /// # Errors
+    /// Returns [`GpuError::VulkanUnavailable`] if no Vulkan adapter exists at `adapter_index`.
+    pub fn probe_vulkan_adapter_by_index(
+        adapter_index: usize,
+    ) -> Result<VulkanAdapterInfo, GpuError> {
+        let adapter = acquire_vulkan_adapter(adapter_index)?;
+        Ok(adapter_to_info(adapter_index, &adapter))
+    }
+
+    /// Probe the default `SHADER_F64`-capable Vulkan [`ExecutionDevice`], falling back
+    /// cleanly to [`ExecutionDevice::cpu()`] if no Vulkan ICD is present or no Vulkan
+    /// adapter supports `wgpu::Features::SHADER_F64`.
+    #[must_use]
+    pub fn probe_vulkan_device() -> ExecutionDevice {
+        probe_vulkan_adapter().map_or_else(|_| ExecutionDevice::cpu(), |info| info.execution_device())
+    }
+
+    /// Probe Vulkan adapter `adapter_index` as a Path A [`DeviceKernelTarget::VulkanCompute`].
+    ///
+    /// # Errors
+    /// Returns [`GpuError::VulkanUnavailable`] if no Vulkan adapter exists at `adapter_index`.
+    pub fn probe_vulkan_kernel_target(
+        adapter_index: usize,
+    ) -> Result<DeviceKernelTarget, GpuError> {
+        let info = probe_vulkan_adapter_by_index(adapter_index)?;
+        Ok(DeviceKernelTarget::VulkanCompute {
+            adapter_index,
+            supports_shader_f64: info.supports_shader_f64,
+            supports_bf16: info.supports_bf16,
         })
     }
 
-    /// Launch an NVRTC-compiled FP64 batched standard Gaussian log-density kernel on CUDA.
+    struct ComputeDispatchSpec<'a> {
+        required_features: wgpu::Features,
+        shader_src: &'a str,
+        entry_point: &'a str,
+        n_states_u32: u32,
+        dim_u32: u32,
+        elem_bytes: u64,
+        input_bytes: &'a [u8],
+    }
+
+    fn readback_staging_buffer(
+        device: &wgpu::Device,
+        staging_buf: &wgpu::Buffer,
+    ) -> Result<Vec<u8>, GpuError> {
+        let slice = staging_buf.slice(..);
+        let map_result: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
+            Arc::new(Mutex::new(None));
+        let map_result_cb = Arc::clone(&map_result);
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            if let Ok(mut slot) = map_result_cb.lock() {
+                *slot = Some(res);
+            }
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| GpuError::VulkanComputeError {
+                message: format!("device poll failed: {e}"),
+            })?;
+
+        let status = map_result
+            .lock()
+            .map_err(|_| GpuError::VulkanComputeError {
+                message: "staging buffer callback lock poisoned".to_owned(),
+            })?
+            .take()
+            .ok_or_else(|| GpuError::VulkanComputeError {
+                message: "staging buffer map callback did not complete".to_owned(),
+            })?;
+        status.map_err(|e| GpuError::VulkanComputeError {
+            message: format!("staging buffer map failed: {e}"),
+        })?;
+
+        let bytes = {
+            let view = slice
+                .get_mapped_range()
+                .map_err(|e| GpuError::VulkanComputeError {
+                    message: format!("staging buffer get_mapped_range failed: {e}"),
+                })?;
+            view.to_vec()
+        };
+        staging_buf.unmap();
+        Ok(bytes)
+    }
+
+    fn run_vulkan_compute_pipeline(
+        adapter: &wgpu::Adapter,
+        spec: &ComputeDispatchSpec<'_>,
+    ) -> Result<Vec<u8>, GpuError> {
+        let (device, queue) = block_on_std(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("numenomics-vulkan-device"),
+            required_features: spec.required_features,
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            ..wgpu::DeviceDescriptor::default()
+        }))
+        .map_err(|e| GpuError::VulkanComputeError {
+            message: format!("request_device failed: {e}"),
+        })?;
+
+        let device_limits = VulkanDeviceLimits::from(&device.limits());
+        let (input_byte_len, out_byte_len, workgroups) = validate_vulkan_buffer_limits(
+            spec.n_states_u32,
+            spec.dim_u32,
+            spec.elem_bytes,
+            device_limits,
+        )?;
+        debug_assert_eq!(
+            u64::try_from(spec.input_bytes.len()).ok(),
+            Some(input_byte_len)
+        );
+
+        let mut params_bytes = [0_u8; 16];
+        params_bytes[0..4].copy_from_slice(&spec.n_states_u32.to_ne_bytes());
+        params_bytes[4..8].copy_from_slice(&spec.dim_u32.to_ne_bytes());
+
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("numenomics-params-uniform"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let states_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("numenomics-states-storage"),
+            size: input_byte_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("numenomics-out-storage"),
+            size: out_byte_len,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("numenomics-out-staging"),
+            size: out_byte_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        queue.write_buffer(&params_buf, 0, &params_bytes);
+        queue.write_buffer(&states_buf, 0, spec.input_bytes);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("numenomics-batched-logp-shader"),
+            source: wgpu::ShaderSource::Wgsl(spec.shader_src.into()),
+        });
+
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("numenomics-batched-logp-pipeline"),
+            layout: None,
+            module: &shader,
+            entry_point: Some(spec.entry_point),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let bind_group_layout = pipeline.get_bind_group_layout(0);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("numenomics-batched-logp-bind-group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: states_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("numenomics-batched-logp-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("numenomics-batched-logp-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            debug_assert_eq!(workgroups, spec.n_states_u32.div_ceil(VULKAN_WORKGROUP_SIZE));
+            pass.dispatch_workgroups(workgroups, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out_buf, 0, &staging_buf, 0, out_byte_len);
+        queue.submit(Some(encoder.finish()));
+
+        readback_staging_buffer(&device, &staging_buf)
+    }
+
+    /// Launch a WGSL `f32` batched standard Gaussian log-density draft compute kernel on Vulkan.
     ///
     /// # Errors
-    /// Returns [`GpuError`] on shape mismatch, dimension overflow, or CUDA driver/NVRTC failure.
-    pub fn launch_batched_gaussian_logp(
-        ordinal: usize,
+    /// Returns [`GpuError::ZeroSizedBuffer`], [`GpuError::LaunchDimensionOverflow`],
+    /// [`GpuError::InvalidLaunchShape`], [`GpuError::ShapeMismatch`],
+    /// [`GpuError::VulkanUnavailable`], or [`GpuError::VulkanComputeError`].
+    pub fn launch_batched_gaussian_logp_f32(
+        adapter_index: usize,
+        states_flat: &[f32],
+        n_states: usize,
+        dim: usize,
+    ) -> Result<Vec<f32>, GpuError> {
+        let (n_u32, dim_u32, _total_u64) =
+            validate_vulkan_launch_shape(n_states, dim, states_flat.len())?;
+        let default_limits = VulkanDeviceLimits::from(&wgpu::Limits::default());
+        let _ = validate_vulkan_buffer_limits(n_u32, dim_u32, 4, default_limits)?;
+
+        let adapter = acquire_vulkan_adapter(adapter_index)?;
+        let mut input_bytes = Vec::with_capacity(states_flat.len() * 4);
+        for &x in states_flat {
+            input_bytes.extend_from_slice(&x.to_ne_bytes());
+        }
+
+        let raw = run_vulkan_compute_pipeline(
+            &adapter,
+            &ComputeDispatchSpec {
+                required_features: wgpu::Features::empty(),
+                shader_src: BATCHED_GAUSSIAN_LOGP_F32_WGSL,
+                entry_point: "gaussian_logp_batch_f32",
+                n_states_u32: n_u32,
+                dim_u32,
+                elem_bytes: 4,
+                input_bytes: &input_bytes,
+            },
+        )?;
+
+        let mut out = Vec::with_capacity(n_states);
+        for &chunk in raw.as_chunks::<4>().0 {
+            out.push(f32::from_ne_bytes(chunk));
+        }
+        Ok(out)
+    }
+
+    /// Launch a validated `SHADER_F64` (`f64`) batched standard Gaussian log-density kernel on Vulkan.
+    ///
+    /// Enforces [`validate_precision_contract`] with [`PrecisionPolicy::fp64()`] against the
+    /// probed Vulkan adapter, hard-rejecting adapters without `wgpu::Features::SHADER_F64`.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::Fp64UnsupportedOnVulkan`] if the adapter lacks `SHADER_F64`,
+    /// [`GpuError::InvalidLaunchShape`] if buffer or workgroup limits are exceeded,
+    /// [`GpuError::VulkanUnavailable`] if no Vulkan adapter is available, or shape/compute errors.
+    pub fn launch_batched_gaussian_logp_f64(
+        adapter_index: usize,
         states_flat: &[f64],
         n_states: usize,
         dim: usize,
     ) -> Result<Vec<f64>, GpuError> {
         let (n_u32, dim_u32, _total_u64) =
-            validate_cuda_launch_shape(n_states, dim, states_flat.len())?;
+            validate_vulkan_launch_shape(n_states, dim, states_flat.len())?;
+        let default_limits = VulkanDeviceLimits::from(&wgpu::Limits::default());
+        let _ = validate_vulkan_buffer_limits(n_u32, dim_u32, 8, default_limits)?;
 
-        let ctx = new_cuda_context_safe(ordinal)?;
-        let stream = ctx.default_stream();
-        let ptx = compile_ptx(BATCHED_LOGP_KERNEL_SRC).map_err(|e| GpuError::CudaDriverError {
-            message: e.to_string(),
-        })?;
-        let module = ctx.load_module(ptx).map_err(|e| GpuError::CudaDriverError {
-            message: e.to_string(),
-        })?;
-        let func = module
-            .load_function("gaussian_logp_batch")
-            .map_err(|e| GpuError::CudaDriverError {
-                message: e.to_string(),
-            })?;
+        let adapter = acquire_vulkan_adapter(adapter_index)?;
+        let info = adapter_to_info(adapter_index, &adapter);
+        validate_precision_contract(&info.execution_device(), PrecisionPolicy::fp64())?;
 
-        let d_states = stream
-            .clone_htod(states_flat)
-            .map_err(|e| GpuError::CudaDriverError {
-                message: e.to_string(),
-            })?;
-        let mut d_out = stream
-            .alloc_zeros::<f64>(n_states)
-            .map_err(|e| GpuError::CudaDriverError {
-                message: e.to_string(),
-            })?;
-
-        let n_u64 = u64::from(n_u32);
-        let d_u64 = u64::from(dim_u32);
-        let cfg = LaunchConfig::for_num_elems(n_u32);
-        let mut builder = stream.launch_builder(&func);
-        builder.arg(&d_states);
-        builder.arg(&mut d_out);
-        builder.arg(&n_u64);
-        builder.arg(&d_u64);
-        // SAFETY: `validate_cuda_launch_shape` verified `n_states` and `dim` fit in `u32`,
-        // `n_states * dim` fits in `usize` and `u64`, `d_states` has length `n_states * dim`,
-        // and `d_out` has length `n_states`; the kernel computes 64-bit unsigned offsets
-        // `(size_t)idx * (size_t)dim` and guards `idx < n_states`.
-        unsafe {
-            builder.launch(cfg).map_err(|e| GpuError::CudaDriverError {
-                message: e.to_string(),
-            })?;
+        let mut input_bytes = Vec::with_capacity(states_flat.len() * 8);
+        for &x in states_flat {
+            input_bytes.extend_from_slice(&x.to_ne_bytes());
         }
 
-        stream
-            .clone_dtoh(&d_out)
-            .map_err(|e| GpuError::CudaDriverError {
-                message: e.to_string(),
-            })
+        let raw = run_vulkan_compute_pipeline(
+            &adapter,
+            &ComputeDispatchSpec {
+                required_features: wgpu::Features::SHADER_F64,
+                shader_src: BATCHED_GAUSSIAN_LOGP_F64_WGSL,
+                entry_point: "gaussian_logp_batch_f64",
+                n_states_u32: n_u32,
+                dim_u32,
+                elem_bytes: 8,
+                input_bytes: &input_bytes,
+            },
+        )?;
+
+        let mut out = Vec::with_capacity(n_states);
+        for &chunk in raw.as_chunks::<8>().0 {
+            out.push(f64::from_ne_bytes(chunk));
+        }
+        Ok(out)
     }
 }

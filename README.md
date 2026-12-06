@@ -25,7 +25,7 @@ flowchart TD
 
     subgraph L2["Layer 2: Inference Modules, GPU Kernels & Stan Bridge"]
         ALGO["numenomics-algo (NUTS + Papers 01, 03-10, 13; opt-in sdp-solver)"]
-        GPU["numenomics-gpu (CubeCL CUDA/WGPU + cudarc: Papers 02, 04, 05, 10-12)"]
+        GPU["numenomics-gpu (Vendor-neutral Vulkan via wgpu + SHADER_F64: Papers 02, 04, 05, 10-12)"]
         STAN["numenomics-stan (BridgeStan C ABI + upstream guards + numenomics-stan-worker bin)"]
     end
 
@@ -77,7 +77,7 @@ flowchart TD
 | **Phase 0** | Foundation, CI & R Binding Gate | `numenomics-core` traits (`DensityOracle`/`SyncOracle`/`SimulatorOracle`/erased), bound `PreparedRun`/`PreparedParallelRun`, `Philox-4x32-10`, type-paired result & `numenomics-core::cert` sealed certificate/verifier seam; borrowed-oracle compile-pass fixture (`rustc 1.99`); `numenomics-stan` + `numenomics-stan-worker` parity gate; golden exact targets; measured CRAN gate (`extendr` vs `savvy`); Linux/macOS/Windows (MSVC + Rtools GNU) + `wasm32` CI. |
 | **Phase 1A** | Narrow End-to-End Vertical Slice | One native Rust target + one caller-thread foreign callback; NUTS (`ChainDraws`) + one weighted estimator (`WeightedParticles`) + Paper 14 diagnostics (`TailIndexOutcome`); ABI counterexample compile/type checks for Paper 10 (`SignedUnbiasedEstimate`) and Paper 09 (`CertifiedBound`). |
 | **Phase 1B** | Full CPU/WASM MVP & Bridges | **Paper 14** (`HZ-PSIS` + uncapped ESS/rank-$\hat{R}$), **Paper 01** (Jet-Sheaf Atlas — affine first, curved Taylor-path), **Paper 04** (Lévy Curl-Transport), **Paper 08** (Polished Black-Box INLA), **Paper 10** (Coalescence Unbiased HMC), plus `numenomics-ffi` (Julia), `numenomics-py`, `numenomics-r`, and `numenomics-wasm`. |
-| **Phase 2** | GPU, Certified Bounds & Multi-Model | `numenomics-gpu` (`cubecl` CUDA/WGPU + `cudarc` + `dlpark 0.9.1`), **Paper 11** (Speculative Parallel-in-Time HMC), **Paper 02** (Spatial-JIT Krylov–Magnus, CUDA CC $\ge 8.0$ for `bf16`), **Paper 05** (CROWN-OS\* + `numenomics-core::cert` pure-Rust verifier), **Paper 06** (FEP Model Graph), **Paper 09** (Stein-SOS + `numenomics-core::cert` pure-Rust dyadic verifier), **Paper 13** (Single-Pass GenBayes MBAR). |
+| **Phase 2** | GPU, Certified Bounds & Multi-Model | `numenomics-gpu` (vendor-neutral Vulkan via `wgpu` + `SHADER_F64` + `dlpark 0.9.1`), **Paper 11** (Speculative Parallel-in-Time HMC), **Paper 02** (Spatial-JIT Krylov–Magnus, probed `bf16` or deterministic software emulation), **Paper 05** (CROWN-OS\* + `numenomics-core::cert` pure-Rust verifier), **Paper 06** (FEP Model Graph), **Paper 09** (Stein-SOS + `numenomics-core::cert` pure-Rust dyadic verifier), **Paper 13** (Single-Pass GenBayes MBAR). |
 | **Phase 3** | White-Box IR, Fuzzing & Amortized | **Paper 07** (Compiler-Pass Reparameterization), **Paper 03** (Bayes-AFL verification harness integrated into nightly CI), **Paper 12** (Aegis-ABI Amortized Exact Inference — tractable-likelihood and simulator-only modes). |
 
 ---
