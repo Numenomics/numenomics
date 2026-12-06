@@ -2,17 +2,24 @@
 status: proposed
 ---
 
-# Acyclic Crate Layering and WASM Seam
+# Strictly Downward Crate Layering and Browser-WASM Seam
 
-The `numenomics` workspace enforces a strict five-layer acyclic crate DAG where **Layer 0 (`numenomics-core`)**, **Layer 1 (`numenomics-diag`)**, and **Layer 2a (`numenomics-algo`, default features)** are pure Rust with zero OS I/O, zero thread spawning, zero dynamic library loading, and zero GPU dependencies, compiling natively to `wasm32-unknown-unknown` with `+simd128`. Native concurrency (`rayon`), BridgeStan dynamic loading (`numenomics-stan`), GPU kernels (`numenomics-gpu`), and foreign language bindings (`numenomics-ffi`, `numenomics-py`, `numenomics-r`) live exclusively above or beside that seam.
+The `numenomics` workspace enforces a **strictly downward, five-layer acyclic crate DAG with zero lateral dependencies**. **Layer 0 (`numenomics-core`)** owns all shared Oracle traits (`LocalOracle`, `SyncOracle`, erased evaluators), non-bypassable plan validation (`InferencePlan::validate`), `Philox-4x32-10` RNG, `DensitySemantics`, `ExecutionPrecision`, `GuaranteeLevel`, and all shared result/diagnostic/provenance **value types**. **Layer 1 (`numenomics-diag`)** owns diagnostic **computation** (Paper 14 `HZ-PSIS`, rank-$\hat{R}$, uncapped ESS) and pure-Rust **independent certificate verifiers** (Papers 05 & 09), depending only on Layer 0. **Layer 2** holds `numenomics-algo`, `numenomics-gpu`, and **`numenomics-stan`** (strictly below `numenomics-engine` in Layer 3, eliminating any lateral edge). **Layer 0, Layer 1, and Layer 2a (`numenomics-algo`, default features)** target **browser WebAssembly (`wasm32-unknown-unknown` with `std` and `+simd128`)**—explicitly forbidding OS threads, filesystem, sockets, `libloading`, GPU runtimes, BLAS/LAPACK, and `std::time` without claiming untested `no_std + alloc`.
 
 ## Considered Options
 
-- **Single monolithic `numenomics` crate with `#[cfg(not(target_arch = "wasm32"))]` everywhere:** Rejected. Conditional compilation spreads OS/GPU/FFI assumptions across algorithm files, breaks compile-time verification of WASM cleanliness, and forces R CRAN vendoring and browser builds to pull in `cubecl`/`cudarc`/`pyo3` dependency trees.
-- **Require multi-threaded `wasm-bindgen-rayon` as the default browser target:** Rejected. Multi-threaded WASM requires nightly Rust (`-Z build-std`), `SharedArrayBuffer`, and strict COOP/COEP HTTP headers that break embedding on standard static documentation hosts and notebooks. Single-threaded `+simd128` works on stable Rust everywhere; multi-threaded WASM remains an opt-in build profile.
+- **Place `numenomics-stan` in Layer 3 alongside `numenomics-engine` with a lateral `engine -> stan` edge, and place certificate value types in `numenomics-diag`:** Rejected. A lateral `engine -> stan` edge violates strict downward layering, and placing result/certificate value types in `numenomics-diag` creates an ownership conflict with `numenomics-core` owning `InferenceResult`. Moving shared value types into `numenomics-core` (Layer 0), computation/verifiers into `numenomics-diag` (Layer 1), and `numenomics-stan` into Layer 2 restores a clean, strictly downward DAG.
+- **Claim `no_std + alloc` portability on Layer 0 without compiling or testing a `no_std` target:** Rejected. Browser WebAssembly (`wasm32-unknown-unknown`) supports `std` cleanly while still rejecting OS threads, filesystem I/O, sockets, and dynamic loading. Promising `wasm32-unknown-unknown` with `std` (and testing it on every PR) is honest and verifiable; true `no_std + alloc` can only be advertised if an actual `no_std` embedded target is added to CI.
+- **Keep plan validation only in Layer 3 (`numenomics-engine`):** Rejected. Because `numenomics-wasm` and pure-Rust callers invoke `numenomics-algo` directly without Layer 3, keeping validation in `numenomics-engine` makes it bypassable. Placing `InferencePlan::validate -> ValidatedPlan` in Layer 0 (`numenomics-core`) guarantees identical validation across Rust, FFI, Python, R, and WASM.
+- **Require multi-threaded `wasm-bindgen-rayon` as the default browser build:** Rejected. Multi-threaded WASM requires nightly Rust (`-Z build-std`), `SharedArrayBuffer`, and COOP/COEP headers that break static hosting; single-threaded `wasm32-unknown-unknown` + `simd128` works on stable Rust everywhere.
 
 ## Consequences
 
-- **Zero-server browser visualizations:** `numenomics-wasm` links directly against `numenomics-core`, `numenomics-diag`, and `numenomics-algo`, running real NUTS, Paper 01/04 samplers, and Paper 14 `HZ-PSIS` diagnostics in the browser using the exact same Rust implementations as native CPU.
-- **Minimal CRAN and wheel dependency closures:** `numenomics-r` depends on `numenomics-engine` without `numenomics-gpu` by default, keeping the CRAN `vendor.tar.xz` tarball small and fast to compile offline.
-- **CI-enforced seam integrity:** Every pull request runs `cargo check --target wasm32-unknown-unknown` on `core`, `diag`, `algo`, and `wasm`, catching accidental OS or GPU dependency leaks immediately.
+- **Zero lateral arrows in the workspace DAG:** Every crate in Layer $k$ depends strictly on crates in Layers $< k$:
+  - Layer 0: `numenomics-core`
+  - Layer 1: `numenomics-diag` -> `core`
+  - Layer 2: `numenomics-algo` -> `diag`, `core`; `numenomics-gpu` -> `core`; `numenomics-stan` -> `core`
+  - Layer 3: `numenomics-engine` -> `algo`, optional `gpu`, optional `stan`, `diag`, `core`
+  - Layer 4: `numenomics-ffi` / `numenomics-py` / `numenomics-r` -> `engine`; `numenomics-wasm` -> `algo`, `diag`, `core`
+- **Minimal closures for WASM and CRAN:** `numenomics-wasm` links only `core`, `diag`, and `algo` (default features); `numenomics-r` links `engine` without `numenomics-gpu` or optional `clarabel` BLAS/LAPACK features, keeping CRAN offline bundles lean.
+- **CI-enforced seam integrity:** Every PR runs `cargo check --target wasm32-unknown-unknown` on `core`, `diag`, `algo`, and `wasm`, plus a workspace dependency-tree check verifying zero upward/lateral edges and zero BLAS/GPU leaks into default/WASM/R builds.

@@ -1,40 +1,40 @@
 # numenomics
 
-**A Rust-core probabilistic inference engine for state-of-the-art Bayesian sampling, marginal likelihood estimation, certified inference, and finite-sample diagnostics—on CPU, GPU, and WebAssembly, with first-class Stan, Python, R, and Julia bridges.**
+**A Rust-core probabilistic inference engine for state-of-the-art Bayesian sampling, marginal likelihood estimation, independently verified bounds, and finite-sample diagnostics—on CPU, GPU, and WebAssembly, with first-class Stan, Python, R, and Julia bridges.**
 
-> **What `numenomics` is NOT:** `numenomics` is **not** a new probabilistic programming language (PPL). Keep writing your models in **Stan**, **JAX**, **PyTorch**, **Julia (`LogDensityProblems.jl`)**, or **Rust**. `numenomics` plugs directly into them via narrow, capability-stratified **Bridges** and runs next-generation inference algorithms at native speed.
+> **What `numenomics` is NOT:** `numenomics` is **not** a new probabilistic programming language (PPL). Keep writing your models in **Stan**, **JAX**, **PyTorch**, **Julia (`LogDensityProblems.jl`)**, or **Rust**. `numenomics` plugs directly into them via narrow, thread-affinity-safe, capability-stratified **Bridges** and runs next-generation inference algorithms at native speed.
 
 ---
 
 ## Architecture Overview
 
-`numenomics` is organized as a strictly acyclic five-layer Rust workspace. A pure, WASM-clean numerical core sits at the base; CPU/GPU inference algorithms and diagnostics build on it; ecosystem Bridges and language bindings sit cleanly at the outer seams.
+`numenomics` is organized as a strictly acyclic five-layer Rust workspace with **zero lateral dependencies**. A pure, browser-WASM-clean (`wasm32-unknown-unknown` with `std`) core sits at Layer 0, owning all shared Oracle traits, non-bypassable plan validation, `Philox-4x32-10` RNG, and shared result/diagnostic/provenance value types. Diagnostic computation and pure-Rust certificate verifiers sit at Layer 1; CPU/GPU inference algorithms and the BridgeStan adapter sit strictly below the native orchestrator in Layer 2; language bindings sit cleanly at Layer 4.
 
 ```mermaid
 flowchart TD
     subgraph L4["Layer 4: Language & Browser Leaf Bindings"]
-        PY["numenomics-py (PyO3 / maturin / DLPack / ArviZ)"]
-        R["numenomics-r (extendr / CRAN / posterior / cmdstanr)"]
-        FFI["numenomics-ffi (Panic-safe C ABI -> Julia JLL & C/C++)"]
+        PY["numenomics-py (PyO3 0.30 / maturin / dlpark 0.9 / ArviZ)"]
+        R["numenomics-r (extendr provisional / Phase 0 CRAN gate vs savvy)"]
+        FFI["numenomics-ffi (C ABI + runtime trampolines + Arrow C Data -> Julia JLL & C/C++)"]
         WASM["numenomics-wasm (wasm-bindgen + simd128)"]
     end
 
-    subgraph L3["Layer 3: Orchestration & Model Bridges"]
-        ENG["numenomics-engine (Plan validation, Execution, Provenance)"]
-        STAN["numenomics-stan (BridgeStan C ABI + STAN_THREADS guard)"]
+    subgraph L3["Layer 3: Native Orchestration"]
+        ENG["numenomics-engine (Rayon pool, Execution dispatch, Provenance, Process pool manager)"]
     end
 
-    subgraph L2["Layer 2: Inference Modules (CPU & GPU)"]
-        ALGO["numenomics-algo (NUTS + Papers 01, 03-10, 13)"]
+    subgraph L2["Layer 2: Inference Modules, GPU Kernels & Stan Bridge"]
+        ALGO["numenomics-algo (NUTS + Papers 01, 03-10, 13; opt-in sdp-solver)"]
         GPU["numenomics-gpu (CubeCL CUDA/WGPU + cudarc: Papers 02, 04, 05, 10-12)"]
+        STAN["numenomics-stan (BridgeStan C ABI + upstream guards + numenomics-stan-worker bin)"]
     end
 
-    subgraph L1["Layer 1: Diagnostics & Certification"]
-        DIAG["numenomics-diag (Paper 14 HZ-PSIS, rank-Rhat, uncapped ESS)"]
+    subgraph L1["Layer 1: Diagnostics & Independent Verifiers"]
+        DIAG["numenomics-diag (Paper 14 HZ-PSIS, rank-Rhat, uncapped ESS, Pure-Rust Verifiers)"]
     end
 
-    subgraph L0["Layer 0: WASM-Clean Core"]
-        CORE["numenomics-core (Oracle traits, PrecisionPolicy, Substream RNG, faer/pulp)"]
+    subgraph L0["Layer 0: WASM-Clean Core (std, No OS/IO/Threads)"]
+        CORE["numenomics-core (LocalOracle/SyncOracle, ValidatedPlan, Philox RNG, Result value types, faer/pulp)"]
     end
 
     PY --> ENG
@@ -48,11 +48,12 @@ flowchart TD
     ENG --> GPU
     ENG --> STAN
     ENG --> DIAG
-    STAN --> CORE
+    ENG --> CORE
 
     ALGO --> DIAG
     ALGO --> CORE
     GPU --> CORE
+    STAN --> CORE
     DIAG --> CORE
 ```
 
@@ -60,10 +61,12 @@ flowchart TD
 
 ## Key Design Pillars
 
-- **Capability-Stratified Oracles**: Models expose only the mathematical queries they support (`LogDensity`, `Grad`, `Hvp`, `Batch`, `MixedPrecision`, `TaylorJet`, `PointwiseLogLik`, `WhiteBoxGraph`, `ModelGraph`, `Simulator`). Algorithms statically and dynamically validate requirements before execution.
-- **Hard Precision Contracts**: `Fp64Exact`, `MixedDraftFp64Verify`, and `Fp32Approx` are enforced at plan validation. Exact algorithms refuse to run on `fp32`-only GPU targets (like WGSL/WebGPU) instead of silently truncating.
-- **First-Class Stan Adoption**: Direct BridgeStan 2.9.0 C ABI loading via `libloading`, automatic `STAN_THREADS=true` inspection with safe process-pool fallback, `DensitySemantics` checks (`propto` / `jacobian`), and zero-copy `posterior::draws_array` / ArviZ export.
-- **Deterministic Counter-Based RNG**: Splittable `Substream` hierarchy gives bit-identical random streams across single-core CPU, `rayon` threads, WebAssembly, and `cubecl` GPU warps—enabling effortless coupled-chain sharing.
+- **Caller-Thread Baseline & Thread Affinity**: `LocalOracle` (`!Send`, `!Sync` allowed) is the universal baseline; `SyncOracle` (`Send + Sync`) is reserved strictly for adapters proven OS-thread-safe. R callbacks run exclusively on R's main OS thread; Julia callbacks default to a Julia-owned calling task; Python callbacks are never assumed GIL-free without explicit C-ABI proof.
+- **Non-Bypassable WASM-Clean Validation**: `InferencePlan::validate` lives in `numenomics-core` and returns an opaque `ValidatedPlan`. Pure Rust, FFI, Python, R, and browser WASM callers all pass through the exact same capability, affinity, density-semantics, and precision gate.
+- **Decoupled Precision & Independent Certification**: `ExecutionPrecision` (`Fp64`, `MixedDraftFp64Verify`, `Fp32Approx`) is strictly separate from `GuaranteeLevel` (`Empirical`, `ExactReplay`, `Certified`, `Uncertified`). Floating-point `Fp64` execution never self-certifies Papers 05 or 09; pure-Rust independent verifiers inspect explicit assumptions and replayable proofs.
+- **Typed Result Payloads & Provenance-Aware Densities**: `InferenceResult` carries a typed `ResultPayload` (`ChainDraws`, `WeightedParticles`, `SignedUnbiasedEstimate`, `CertifiedBound`, `ModelGraphEvidence`, `AuditVerdict`), preventing chain ESS or rank-$\hat{R}$ from ever being misapplied to particles, signed Glynn–Rhee terms, or bounds. `DensitySemantics` tracks reference measure, coordinate space, normalization provenance, and Jacobian inclusion.
+- **Hardened Stan Adoption**: `numenomics-stan` consumes **BridgeStan-compiled libraries** (distinct from standalone CmdStan executables), preserves upstream ABI version checks, `STAN_THREADS=true` enforcement, and `bridgestan#111` keep-loaded unload safety, and ships a dedicated `numenomics-stan-worker` binary with full handshake verification for non-`STAN_THREADS` isolation.
+- **Single Portable `Philox-4x32-10` RNG**: One test-vector-pinned counter-based algorithm across CPU, WASM, and GPU with separate phase domains for pilot, production, resampling, coupled pairs, model construction, and generated quantities.
 
 ---
 
@@ -71,24 +74,25 @@ flowchart TD
 
 | Phase | Milestone | Scope |
 | :--- | :--- | :--- |
-| **Phase 0** | Foundation & CI Skeleton | `numenomics-core` traits, `Substream` RNG, `PrecisionPolicy` guards, `numenomics-stan` BridgeStan adapter, golden exact targets, Linux/macOS/Windows + `wasm32` CI. |
-| **Phase 1** | MVP Vertical Slice | **Paper 14** (`HZ-PSIS` + uncapped ESS/rank-$\hat{R}$), baseline **NUTS/HMC**, **Paper 01** (Jet-Sheaf Atlas), **Paper 04** (Lévy Curl-Transport), **Paper 08** (Polished Black-Box INLA), **Paper 10** (Coalescence Unbiased HMC), plus `numenomics-ffi` (Julia), `numenomics-py`, `numenomics-r`, and `numenomics-wasm` vertical slices. |
-| **Phase 2** | GPU, Certified Bounds & Multi-Model | `numenomics-gpu` (`cubecl` CUDA/WGPU + `dlpark`), **Paper 11** (Speculative Parallel-in-Time HMC), **Paper 02** (Spatial-JIT Krylov–Magnus), **Paper 05** (CROWN-OS\* Exact Sampling), **Paper 06** (FEP Model Graph), **Paper 09** (Stein-SOS via `clarabel`), **Paper 13** (Single-Pass GenBayes MBAR). |
-| **Phase 3** | White-Box IR, Fuzzing & Amortized | **Paper 07** (Compiler-Pass Reparameterization), **Paper 03** (Bayes-AFL adversarial fuzzer integrated into CI), **Paper 12** (Aegis-ABI Amortized Exact Inference). |
+| **Phase 0** | Foundation, CI & R Binding Gate | `numenomics-core` traits (`LocalOracle`/`SyncOracle`/erased), `ValidatedPlan`, `Philox-4x32-10`, result value types; `numenomics-stan` + `numenomics-stan-worker` parity gate; golden exact targets; measured CRAN gate (`extendr` vs `savvy`); Linux/macOS/Windows (MSVC + Rtools GNU) + `wasm32` CI. |
+| **Phase 1A** | Narrow End-to-End Vertical Slice | One native Rust target + one caller-thread foreign callback; NUTS (`ChainDraws`) + one weighted estimator (`WeightedParticles`) + Paper 14 diagnostics (`TailIndexOutcome`); ABI counterexample compile/type checks for Paper 10 (`SignedUnbiasedEstimate`) and Paper 09 (`CertifiedBound`). |
+| **Phase 1B** | Full CPU/WASM MVP & Bridges | **Paper 14** (`HZ-PSIS` + uncapped ESS/rank-$\hat{R}$), **Paper 01** (Jet-Sheaf Atlas — affine first, curved Taylor-path), **Paper 04** (Lévy Curl-Transport), **Paper 08** (Polished Black-Box INLA), **Paper 10** (Coalescence Unbiased HMC), plus `numenomics-ffi` (Julia), `numenomics-py`, `numenomics-r`, and `numenomics-wasm`. |
+| **Phase 2** | GPU, Certified Bounds & Multi-Model | `numenomics-gpu` (`cubecl` CUDA/WGPU + `cudarc` + `dlpark 0.9.1`), **Paper 11** (Speculative Parallel-in-Time HMC), **Paper 02** (Spatial-JIT Krylov–Magnus, CUDA CC $\ge 8.0$ for `bf16`), **Paper 05** (CROWN-OS\* + pure-Rust verifier), **Paper 06** (FEP Model Graph), **Paper 09** (Stein-SOS + pure-Rust dyadic verifier), **Paper 13** (Single-Pass GenBayes MBAR). |
+| **Phase 3** | White-Box IR, Fuzzing & Amortized | **Paper 07** (Compiler-Pass Reparameterization), **Paper 03** (Bayes-AFL verification harness integrated into nightly CI), **Paper 12** (Aegis-ABI Amortized Exact Inference — tractable-likelihood and simulator-only modes). |
 
 ---
 
 ## Documentation
 
-- [VISION.md](VISION.md) — Strategic goals, non-goals, target users, and numerical guarantees.
+- [VISION.md](VISION.md) — Strategic goals, non-goals, target users, and numerical/correctness guarantees.
 - [GLOSSARY.md](GLOSSARY.md) — Canonical domain vocabulary.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Full deep-module technical architecture, crate DAG, trait seams, compute/precision model, bridges, 14-paper roadmap, and verification contract.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Full deep-module technical architecture, strictly downward crate DAG, trait & erased seams, compute/precision/verification model, C ABI & bridges, 14-paper roadmap, Phase 1A vertical slice walkthrough, and claim-matched verification plan.
 - [docs/adr/](docs/adr/) — Architectural Decision Records:
-  - [ADR-0001: No-PPL Strategy and Capability-Stratified Oracles](docs/adr/0001-no-ppl-capability-oracles.md)
-  - [ADR-0002: Compute Backends and Non-Bypassable Precision Contracts](docs/adr/0002-compute-backend-and-precision-contract.md)
-  - [ADR-0003: Stan and C-ABI Bridge Architecture](docs/adr/0003-stan-and-ffi-bridge-architecture.md)
-  - [ADR-0004: R, Python, and Julia Language Binding Strategy](docs/adr/0004-r-python-julia-binding-strategy.md)
-  - [ADR-0005: Acyclic Crate Layering and WASM Seam](docs/adr/0005-crate-layering-and-wasm-boundary.md)
+  - [ADR-0001: No-PPL Strategy, Caller-Thread Baseline, and Capability-Stratified Oracles](docs/adr/0001-no-ppl-capability-oracles.md)
+  - [ADR-0002: Compute Backends, Precision vs Certification, and Portable Philox RNG](docs/adr/0002-compute-backend-and-precision-contract.md)
+  - [ADR-0003: Hardened BridgeStan and Runtime-Safe C-ABI Bridge Architecture](docs/adr/0003-stan-and-ffi-bridge-architecture.md)
+  - [ADR-0004: R, Python, and Julia Language Binding Strategy (with Phase 0 CRAN Gate)](docs/adr/0004-r-python-julia-binding-strategy.md)
+  - [ADR-0005: Strictly Downward Crate Layering and Browser-WASM Seam](docs/adr/0005-crate-layering-and-wasm-boundary.md)
 
 ## License
 

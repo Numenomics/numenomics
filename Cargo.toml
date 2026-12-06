@@ -3,25 +3,34 @@
 # Phase 0 populates `crates/*` and `bindings/*` after architecture sign-off.
 # Keeping `members = []` here keeps the repository manifest valid while pinning
 # workspace-wide metadata, MSRV, and verified 2026 dependency versions.
+#
+# Portability promise:
+# - Layer 0 (`numenomics-core`), Layer 1 (`numenomics-diag`), and Layer 2a
+#   (`numenomics-algo`, default features) target `wasm32-unknown-unknown` WITH `std`
+#   (browser WebAssembly) and forbid OS threads, filesystem, sockets, `libloading`,
+#   GPU runtimes, and `std::time`. We do NOT claim untested `no_std + alloc`.
+# - `clarabel` SDP support requires BLAS/LAPACK (`sdp-openblas` / `sdp-accelerate`)
+#   and is therefore gated behind an optional native candidate-solver feature,
+#   never included in default features, WASM builds, or CRAN offline bundles.
 
 [workspace]
 resolver = "3"
 members = [
-    # Layer 0 — WASM-clean pure core (Phase 0)
+    # Layer 0 — WASM-clean (`std`) core: traits, validation, Philox RNG, result value types
     # "crates/numenomics-core",
 
-    # Layer 1 — Diagnostics & certification (Phase 1)
+    # Layer 1 — Diagnostics & pure-Rust independent certificate verifiers
     # "crates/numenomics-diag",
 
-    # Layer 2 — Inference algorithms & GPU kernels (Phase 1..3)
+    # Layer 2 — Inference algorithms, GPU kernels, and BridgeStan adapter (+ `numenomics-stan-worker` bin)
     # "crates/numenomics-algo",
     # "crates/numenomics-gpu",
-
-    # Layer 3 — Ecosystem bridges & native orchestrator (Phase 0..1)
     # "crates/numenomics-stan",
+
+    # Layer 3 — Native orchestration facade
     # "crates/numenomics-engine",
 
-    # Layer 4 — Foreign language & browser leaf bindings (Phase 1)
+    # Layer 4 — Foreign language & browser leaf bindings
     # "bindings/numenomics-ffi",
     # "bindings/numenomics-py",
     # "bindings/numenomics-r",
@@ -31,7 +40,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.89"
 license = "BSD-3-Clause"
 repository = "https://github.com/Numenomics/numenomics"
 homepage = "https://github.com/Numenomics/numenomics"
@@ -41,23 +50,28 @@ categories = ["science", "mathematics", "algorithms"]
 
 [workspace.dependencies]
 # CPU linear algebra, SIMD, parallelism
-faer = { version = "0.24.4", default-features = false }
+# Explicit `faer` features keep Layer 0 free of `rayon`, `npy`, and `rand` while
+# enabling dense/sparse decompositions (`std`, `linalg`, `sparse-linalg`).
+faer = { version = "0.24.4", default-features = false, features = ["std", "linalg", "sparse-linalg"] }
 pulp = "0.22.3"
 rayon = "1.12.0"
 nalgebra = "0.35.0"
 ndarray = "0.17.2"
 
-# Deterministic RNG & special functions
+# Special functions & distributions (Philox-4x32-10 lives directly in `numenomics-core`)
 rand = "0.10.4"
-rand_chacha = "0.10.0"
 rand_distr = "0.6.0"
 statrs = "0.19.1"
 
-# Forward-mode Taylor / dual numbers & conic optimization
+# Forward-mode Taylor / dual numbers & optional native SDP candidate solver
 num-dual = "0.16.0"
-clarabel = "0.11"
+# Note: Paper 09 SDP candidate solves require a platform BLAS/LAPACK feature
+# (`sdp-openblas`, `sdp-accelerate`, `sdp-mkl`, or `sdp-netlib`) enabled strictly
+# behind an opt-in native feature (`sdp-solver`). The Paper 09 certificate
+# verifier is pure Rust and never depends on `clarabel`.
+clarabel = { version = "0.11", default-features = false }
 
-# GPU compute (Layer 2 — never depended on by Layer 0/1 or WASM)
+# GPU compute (Layer 2 — never depended on by Layer 0/1, WASM, or CRAN R builds)
 cubecl = "0.11.4"
 cudarc = "0.19.10"
 
@@ -71,7 +85,7 @@ thiserror = "2"
 # Language bindings (Layer 4 leaf crates)
 pyo3 = "0.30.1"
 numpy = "0.30.0"
-dlpark = "0.5"
+dlpark = { version = "0.9.1", features = ["pyo3"] }
 arrow = "60.1.0"
 extendr-api = "0.8"
 wasm-bindgen = "0.2"
