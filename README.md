@@ -8,7 +8,7 @@
 
 ## Architecture Overview
 
-`numenomics` is organized as a strictly acyclic five-layer Rust workspace with **zero lateral dependencies**. A pure, browser-WASM-clean (`wasm32-unknown-unknown` with `std`) core sits at Layer 0, owning all shared Oracle traits, non-bypassable plan validation, `Philox-4x32-10` RNG, shared result/diagnostic/provenance value types, and **`numenomics-core::cert`** (co-locating module-private/`pub(crate)` `CertificateSeal`, sealed `VerifiedCertificate`, and the pure-Rust BLAS-free proof verifiers `CrownOsVerifier`, `SteinSosVerifier`, and `verify_proof_artifact(...)`). Empirical statistical diagnostics (`rank_split_rhat`, `bulk_tail_ess`, Paper 14 `HzPsis`, straggler telemetry; optionally re-exporting `numenomics_core::cert::*`) sit at Layer 1; CPU/GPU inference algorithms and the BridgeStan adapter sit strictly below the native orchestrator in Layer 2; language bindings sit cleanly at Layer 4.
+`numenomics` is a **native Rust** workspace organized into five strictly acyclic layers with **zero lateral dependencies**. On desktop and server targets (`x86_64` / `aarch64`), the entire engine compiles to native machine code with SIMD linear algebra (`faer`/`pulp`), Rayon multi-threading (`numenomics-engine`), vendor-neutral Vulkan GPU compute (`numenomics-gpu`), and native C ABI / Python / R / Julia bridges. Because Layer 0 (`numenomics-core`), Layer 1 (`numenomics-diag`), and default Layer 2a (`numenomics-algo`) keep OS I/O, threads, and GPU drivers strictly out of the core math traits, those crates *also* compile cleanly to `wasm32-unknown-unknown` for the optional browser binding (`numenomics-wasm`). Layer 0 owns all shared Oracle traits, non-bypassable plan validation, `Philox-4x32-10` RNG, shared result/diagnostic/provenance value types, and **`numenomics-core::cert`** (co-locating module-private/`pub(crate)` `CertificateSeal`, sealed `VerifiedCertificate`, and the pure-Rust BLAS-free proof verifiers `CrownOsVerifier`, `SteinSosVerifier`, and `verify_proof_artifact(...)`). Empirical statistical diagnostics (`rank_split_rhat`, `bulk_tail_ess`, Paper 14 `HzPsis`, straggler telemetry; optionally re-exports `numenomics_core::cert::*`) sit at Layer 1; CPU/GPU inference algorithms and the BridgeStan adapter sit strictly below the native orchestrator in Layer 2; language bindings sit cleanly at Layer 4.
 
 ```mermaid
 flowchart TD
@@ -33,7 +33,7 @@ flowchart TD
         DIAG["numenomics-diag (Paper 14 HzPsis, rank_split_rhat, bulk_tail_ess, straggler telemetry; re-exports core::cert)"]
     end
 
-    subgraph L0["Layer 0: WASM-Clean Core (std, No OS/IO/Threads/GPU/BLAS)"]
+    subgraph L0["Layer 0: Pure-Math Rust Core (Native SIMD; also portable to wasm32)"]
         CORE["numenomics-core (Density/Sync/Simulator Oracles, PreparedRun, Philox RNG, Result value types, cert verifiers: CrownOsVerifier & SteinSosVerifier, faer/pulp)"]
     end
 
@@ -96,4 +96,4 @@ flowchart TD
 
 ## License
 
-Licensed under the [BSD 3-Clause License](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE).

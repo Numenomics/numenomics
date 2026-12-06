@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Rust-core probabilistic inference engine with zero-copy read-only NumPy views and BridgeStan support"
 readme = "../../README.md"
 requires-python = ">=3.10"
-license = { text = "BSD-3-Clause" }
+license = { text = "Apache-2.0" }
 authors = [{ name = "Maximilian Scholz" }]
 dependencies = [
     "numpy>=1.26",

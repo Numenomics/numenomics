@@ -11,7 +11,7 @@ Description: High-performance probabilistic inference engine backed by a Rust co
     Levy Curl-Transport, Paper 08 Polished INLA, Paper 10 Coalescence Unbiased HMC,
     and Paper 14 HZ-PSIS diagnostics) with BridgeStan shared-library support and
     interrupt-safe R callback trampolines.
-License: BSD_3_clause + file LICENSE
+License: Apache License (>= 2)
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 RoxygenNote: 7.3.2
