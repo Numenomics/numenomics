@@ -16,7 +16,7 @@ use numenomics_core::oracle::{
 use numenomics_core::plan::{ExecutionDevice, InferencePlan, PlanValidationError};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_stan::abi::{
-    BridgeStanAbiVersion, BridgeStanError, BridgeStanLibrary, parse_model_info,
+    BridgeStanAbiVersion, BridgeStanError, BridgeStanLibrary, BridgeStanModel, parse_model_info,
 };
 use numenomics_stan::oracle::{
     BridgeStanConfig, BridgeStanOracle, ConstantAttestation, NonThreadedPolicy,
@@ -40,6 +40,7 @@ const WORKER_BIN: &str = env!("CARGO_BIN_EXE_numenomics-stan-worker");
 const MOCK_BRIDGESTAN_C: &str = r#"
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -62,6 +63,9 @@ const MOCK_BRIDGESTAN_C: &str = r#"
 #endif
 #ifndef MOCK_CHECK_SERIALIZED
 #define MOCK_CHECK_SERIALIZED 0
+#endif
+#ifndef MOCK_PRINT_STDOUT
+#define MOCK_PRINT_STDOUT 0
 #endif
 
 const int bs_major_version = MOCK_MAJOR;
@@ -217,6 +221,10 @@ int bs_log_density(const bs_model* m, bool propto, bool jacobian,
 #if MOCK_CHECK_SERIALIZED
     if (enter_ad(error_msg) != 0) return -1;
 #endif
+#if MOCK_PRINT_STDOUT
+    printf("STAN PRINT NOISE: {invalid json framing line 1\nSTAN PRINT NOISE: line 2\n");
+    fflush(stdout);
+#endif
     *lp = eval_lp(m, propto, jacobian, theta_unc);
 #if MOCK_CHECK_SERIALIZED
     leave_ad();
@@ -229,6 +237,10 @@ int bs_log_density_gradient(const bs_model* m, bool propto, bool jacobian,
                             char** error_msg) {
 #if MOCK_CHECK_SERIALIZED
     if (enter_ad(error_msg) != 0) return -1;
+#endif
+#if MOCK_PRINT_STDOUT
+    printf("STAN GRAD PRINT NOISE: not json!\n");
+    fflush(stdout);
 #endif
     *val = eval_lp(m, propto, jacobian, theta_unc);
     grad[0] = -m->data_scale * (theta_unc[0] - m->td_offset[0]);
@@ -339,6 +351,7 @@ struct MockLibs {
     _dir: PathBuf,
     threaded_ad: PathBuf,
     nonthreaded_fd: PathBuf,
+    nonthreaded_noisy_stdout: PathBuf,
     bad_abi: PathBuf,
 }
 
@@ -356,6 +369,7 @@ fn mock_libs() -> &'static MockLibs {
         let ext = std::env::consts::DLL_EXTENSION;
         let threaded_ad = dir.join(format!("libmock_threaded_ad.{ext}"));
         let nonthreaded_fd = dir.join(format!("libmock_nonthreaded_fd.{ext}"));
+        let nonthreaded_noisy_stdout = dir.join(format!("libmock_nonthreaded_noisy_stdout.{ext}"));
         let bad_abi = dir.join(format!("libmock_bad_abi.{ext}"));
 
         compile_mock(
@@ -384,6 +398,19 @@ fn mock_libs() -> &'static MockLibs {
         );
         compile_mock(
             &src_path,
+            &nonthreaded_noisy_stdout,
+            &[
+                "-DMOCK_MAJOR=2",
+                "-DMOCK_MINOR=9",
+                "-DMOCK_PATCH=0",
+                "-DMOCK_STAN_THREADS=0",
+                "-DMOCK_AD_HESSIAN=0",
+                "-DMOCK_CHECK_SERIALIZED=0",
+                "-DMOCK_PRINT_STDOUT=1",
+            ],
+        );
+        compile_mock(
+            &src_path,
             &bad_abi,
             &[
                 "-DMOCK_MAJOR=1",
@@ -399,6 +426,7 @@ fn mock_libs() -> &'static MockLibs {
             _dir: dir,
             threaded_ad,
             nonthreaded_fd,
+            nonthreaded_noisy_stdout,
             bad_abi,
         }
     })
@@ -937,4 +965,134 @@ fn propto_false_defaults_to_unknown_and_requires_attestation_for_absolute_eviden
             }),
     );
     assert!(matches!(invalid, Err(BridgeStanError::InvalidConfig(_))));
+}
+
+#[test]
+fn param_constrain_rejects_rng_from_different_dso() {
+    let libs = mock_libs();
+    let lib_a = BridgeStanLibrary::open(&libs.threaded_ad).expect("open lib A");
+    let lib_b = BridgeStanLibrary::open(&libs.nonthreaded_fd).expect("open lib B");
+    assert_ne!(
+        lib_a.library_id(),
+        lib_b.library_id(),
+        "distinct DSOs must receive distinct library_id values"
+    );
+
+    let model_a = BridgeStanModel::new(&lib_a, None, 11).expect("construct model A");
+    let model_b = BridgeStanModel::new(&lib_b, None, 22).expect("construct model B");
+    let mut rng_b = model_b.new_rng(33).expect("construct rng B");
+
+    let theta = [0.25, -0.5];
+    let mut out = [0.0; 4];
+    let err = model_a
+        .param_constrain(&theta, true, true, Some(&mut rng_b), &mut out)
+        .expect_err("passing RNG from a different DSO must return LibraryMismatch");
+    assert!(
+        matches!(
+            err,
+            BridgeStanError::LibraryMismatch {
+                model_library_id,
+                rng_library_id,
+            } if model_library_id == lib_a.library_id() && rng_library_id == lib_b.library_id()
+        ),
+        "expected LibraryMismatch, got {err:?}"
+    );
+}
+
+#[test]
+fn worker_protocol_survives_stan_stdout_print_noise() {
+    let libs = mock_libs();
+    let cfg = BridgeStanConfig::new(&libs.nonthreaded_noisy_stdout)
+        .with_non_threaded_policy(NonThreadedPolicy::WorkerProcessPool(StanPoolConfig {
+            worker_binary: Some(PathBuf::from(WORKER_BIN)),
+            ..StanPoolConfig::default()
+        }))
+        .with_model_construction_seed(12345);
+    let oracle = BridgeStanOracle::open(cfg).expect("open noisy-stdout worker oracle");
+    assert!(oracle.is_worker_pool());
+
+    let mut eval = oracle.spawn_worker_evaluator().expect("spawn worker evaluator");
+    let theta = [0.3, -0.4];
+    for _ in 0..5 {
+        let lp = eval.log_density(&theta).expect("log_density must survive stdout noise");
+        assert!(matches!(lp, EvalOutcome::Finite(v) if v.is_finite()));
+
+        let mut grad = [0.0; 2];
+        let lp_grad = eval
+            .log_density_grad(&theta, &mut grad)
+            .expect("log_density_grad must survive stdout noise");
+        assert!(matches!(lp_grad, EvalOutcome::Finite(v) if v.is_finite()));
+        assert!(grad.iter().all(|g| g.is_finite()));
+    }
+}
+
+#[test]
+fn consecutive_gq_constrain_calls_advance_rng_state() {
+    let libs = mock_libs();
+    let theta = [0.5, -0.25];
+
+    // 1. In-process evaluator: persistent BridgeStanRng must advance state across calls.
+    let inproc_oracle = BridgeStanOracle::open(
+        BridgeStanConfig::new(&libs.threaded_ad).with_gq_seed(777),
+    )
+    .expect("open in-process oracle");
+    let mut inproc_eval = inproc_oracle.acquire_evaluator().expect("acquire in-process evaluator");
+    let mut out1 = [0.0; 4];
+    let mut out2 = [0.0; 4];
+    let mut out3 = [0.0; 4];
+    inproc_eval
+        .constrain(&theta, true, true, None, &mut out1)
+        .expect("gq draw 1");
+    inproc_eval
+        .constrain(&theta, true, true, None, &mut out2)
+        .expect("gq draw 2");
+    inproc_eval
+        .constrain(&theta, true, true, None, &mut out3)
+        .expect("gq draw 3");
+    assert_ne!(
+        out1[3].to_bits(),
+        out2[3].to_bits(),
+        "consecutive in-process GQ draws must not repeat identical RNG output"
+    );
+    assert_ne!(
+        out2[3].to_bits(),
+        out3[3].to_bits(),
+        "consecutive in-process GQ draws must keep advancing PRNG state"
+    );
+
+    // 2. Worker-pool evaluator: consecutive GQ draws must also advance seed/PRNG state.
+    let worker_oracle = BridgeStanOracle::open(
+        BridgeStanConfig::new(&libs.nonthreaded_fd)
+            .with_non_threaded_policy(NonThreadedPolicy::WorkerProcessPool(StanPoolConfig {
+                worker_binary: Some(PathBuf::from(WORKER_BIN)),
+                ..StanPoolConfig::default()
+            }))
+            .with_gq_seed(777),
+    )
+    .expect("open worker oracle");
+    let mut worker_eval = worker_oracle
+        .spawn_worker_evaluator()
+        .expect("spawn worker evaluator");
+    let mut w1 = [0.0; 4];
+    let mut w2 = [0.0; 4];
+    let mut w3 = [0.0; 4];
+    worker_eval
+        .constrain(&theta, true, true, None, &mut w1)
+        .expect("worker gq draw 1");
+    worker_eval
+        .constrain(&theta, true, true, None, &mut w2)
+        .expect("worker gq draw 2");
+    worker_eval
+        .constrain(&theta, true, true, None, &mut w3)
+        .expect("worker gq draw 3");
+    assert_ne!(
+        w1[3].to_bits(),
+        w2[3].to_bits(),
+        "consecutive worker GQ draws must not repeat identical RNG output"
+    );
+    assert_ne!(
+        w2[3].to_bits(),
+        w3[3].to_bits(),
+        "consecutive worker GQ draws must keep advancing PRNG state"
+    );
 }

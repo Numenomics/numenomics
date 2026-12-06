@@ -186,17 +186,19 @@ impl Substream {
         (bits53 as f64) * SCALE
     }
 
-    /// Draw a 53-bit uniform `f64` strictly in the open interval `(0.0, 1.0)`.
+    /// Draw a uniform `f64` strictly in the open interval `(0.0, 1.0)`.
     ///
-    /// Centered at half-ULP: `(((bits53 as f64) + 0.5) * 2^-53)`, so `ln(u)` is always finite.
+    /// Uses 52 bits centered at half-ULP: `(((bits52 as f64) + 0.5) * 2^-52)`.
+    /// Every value in `[0, 2^52 - 1]` plus `0.5` is **exact** in IEEE-754 `f64`, so the result
+    /// lies strictly in `[2^-53, 1.0 - 2^-53]` and can NEVER round to `0.0` or `1.0`.
     #[inline]
     #[allow(clippy::cast_precision_loss)]
     pub fn uniform_f64(&mut self) -> f64 {
-        const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
+        const SCALE: f64 = 1.0 / ((1_u64 << 52) as f64);
         let w0 = u64::from(self.next_u32());
         let w1 = u64::from(self.next_u32());
-        let bits53 = (w0 << 21) | (w1 >> 11);
-        ((bits53 as f64) + 0.5) * SCALE
+        let bits52 = (w0 << 20) | (w1 >> 12);
+        ((bits52 as f64) + 0.5) * SCALE
     }
 
     /// Draw a standard normal `N(0, 1)` variate using the Box–Muller transform.

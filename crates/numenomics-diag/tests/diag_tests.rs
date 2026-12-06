@@ -195,7 +195,10 @@ fn diag_reexports_core_cert_verifiers() {
     let digest = [0x42_u8; 32];
     let target = numenomics_diag::SteinSosTargetSpec {
         target_digest: digest,
-        target_poly_coeffs: vec![4.0],
+        observable_poly: vec![1.0],
+        stein_p0: vec![0.0, -1.0],
+        stein_p1: vec![1.0],
+        abs_moment_bounds: vec![],
     };
     let artifact = numenomics_diag::UnverifiedProofArtifact {
         target_digest: digest,
@@ -204,12 +207,17 @@ fn diag_reexports_core_cert_verifiers() {
         proof_kind: numenomics_diag::ProofKind::SteinSos,
         proof_inputs: numenomics_diag::ProofInputs::SteinSos(
             numenomics_diag::SteinSosProofArtifact {
-                gram_dim: 1,
-                gram_cholesky_lower: vec![2.0],
-                dual_poly_coeffs: vec![4.0],
+                lower_proof: numenomics_diag::SteinSosSideProof {
+                    g_coeffs: vec![0.0],
+                    gram_dim: 1,
+                    gram_cholesky_lower: vec![0.0],
+                },
+                upper_proof: numenomics_diag::SteinSosSideProof {
+                    g_coeffs: vec![0.0],
+                    gram_dim: 1,
+                    gram_cholesky_lower: vec![0.0],
+                },
                 tolerance: 1e-12,
-                verified_lower_candidate: 0.5,
-                verified_upper_candidate: 1.5,
             },
         ),
     };
@@ -219,4 +227,89 @@ fn diag_reexports_core_cert_verifiers() {
     )
     .expect("re-exported verifier should mint certificate");
     assert_eq!(cert.verifier_id(), numenomics_diag::SteinSosVerifier::VERIFIER_ID);
+}
+
+#[test]
+fn hz_psis_five_distinct_weights_no_panic_and_accepts_neg_inf_zero_weights() {
+    // Regression for psis.rs:311 panic on 5 distinct finite weights.
+    let five = [-5.0, -4.0, -3.0, -2.0, -1.0];
+    let res5 = compute_hz_psis(&five, TiedWeightsPolicy::Undefined);
+    assert_eq!(res5.smoothed_log_weights.len(), 5);
+    assert!(res5.ess_is > 0.0 && res5.ess_is <= 5.0);
+
+    // Regression for psis.rs:261: legitimate zero-weight particles (-inf) must be accepted.
+    let mut rng = Substream::new(777, PhaseDomain::Production, 0, 0);
+    let mut lw: Vec<f64> = (0..400).map(|_| 0.25 * rng.normal_f64()).collect();
+    for x in lw.iter_mut().take(40) {
+        *x = f64::NEG_INFINITY;
+    }
+    let res_zero = compute_hz_psis(&lw, TiedWeightsPolicy::Undefined);
+    assert!(
+        matches!(res_zero.tail_index, TailIndexOutcome::Finite(k) if k.is_finite() && k < 0.5),
+        "expected finite light-tail k with zero-weight particles, got {:?}",
+        res_zero.tail_index
+    );
+    assert_eq!(res_zero.quality, TailIndexQuality::Good);
+}
+
+#[test]
+fn ess_never_exceeds_total_sample_size_on_alternating_chains() {
+    // Strongly negatively-autocorrelated alternating chains (+1, -1, +1, -1, ...).
+    let n_chains = 4;
+    let n_draws = 200;
+    let chains: Vec<Vec<f64>> = (0..n_chains)
+        .map(|c| {
+            (0..n_draws)
+                .map(|i| {
+                    let sign = if (i + c) % 2 == 0 { 1.0 } else { -1.0 };
+                    sign * (1.0 + 1e-3 * f64::from(i))
+                })
+                .collect()
+        })
+        .collect();
+    let refs: Vec<&[f64]> = chains.iter().map(Vec::as_slice).collect();
+    let ess = bulk_tail_ess(&refs);
+    let max_samples = f64::from(n_chains * n_draws);
+    assert!(
+        ess.ess_bulk <= max_samples,
+        "ess_bulk {} exceeded total samples {}",
+        ess.ess_bulk,
+        max_samples
+    );
+    assert!(
+        ess.ess_tail <= max_samples,
+        "ess_tail {} exceeded total samples {}",
+        ess.ess_tail,
+        max_samples
+    );
+}
+
+#[test]
+fn rank_split_rhat_handles_extreme_finite_max_inputs_without_overflow() {
+    // Median is negative (~ -0.5 * f64::MAX), so `f64::MAX - med` would overflow to +Inf
+    // without the scale-safe `|x/2 - med/2|` folded subtraction.
+    let c1 = vec![
+        -f64::MAX,
+        -0.5 * f64::MAX,
+        -0.25 * f64::MAX,
+        f64::MAX,
+        -f64::MAX,
+        -0.5 * f64::MAX,
+        -0.25 * f64::MAX,
+        f64::MAX,
+    ];
+    let c2 = vec![
+        -0.5 * f64::MAX,
+        -f64::MAX,
+        f64::MAX,
+        -0.25 * f64::MAX,
+        -0.5 * f64::MAX,
+        -f64::MAX,
+        f64::MAX,
+        -0.25 * f64::MAX,
+    ];
+    let res = rank_split_rhat(&[&c1, &c2]);
+    assert_eq!(res.status, RhatStatus::Finite);
+    assert!(res.value.is_finite(), "expected finite Rhat, got {}", res.value);
+    assert!(res.rhat_folded.is_finite(), "folded Rhat overflowed: {}", res.rhat_folded);
 }

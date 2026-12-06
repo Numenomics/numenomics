@@ -36,6 +36,9 @@ export NumenomicsOracleHandle,
 # ============================================================================
 
 const _LIB_PATH = Ref{String}("")
+const _LIB_LOCK = ReentrantLock()
+const _LIB_HANDLE = Ref{Ptr{Cvoid}}(C_NULL)
+const _SYM_CACHE = Dict{Symbol, Ptr{Cvoid}}()
 
 function libnumenomics()::String
     if !isempty(_LIB_PATH[])
@@ -61,13 +64,41 @@ function libnumenomics()::String
     return "$(prefix)numenomics_ffi"
 end
 
+function _lib_handle()::Ptr{Cvoid}
+    h = _LIB_HANDLE[]
+    if h != C_NULL
+        return h
+    end
+    return lock(_LIB_LOCK) do
+        if _LIB_HANDLE[] == C_NULL
+            _LIB_HANDLE[] = Libdl.dlopen(libnumenomics())
+        end
+        return _LIB_HANDLE[]
+    end
+end
+
+function _dlsym(sym::Symbol)::Ptr{Cvoid}
+    return lock(_LIB_LOCK) do
+        ptr = get(_SYM_CACHE, sym, C_NULL)
+        if ptr == C_NULL
+            ptr = Libdl.dlsym(_lib_handle(), sym)
+            _SYM_CACHE[sym] = ptr
+        end
+        return ptr
+    end
+end
+
 """
     set_library_path!(path::AbstractString)
 
 Override the shared library path used for `libnumenomics_ffi`.
 """
 function set_library_path!(path::AbstractString)
-    _LIB_PATH[] = String(path)
+    lock(_LIB_LOCK) do
+        _LIB_PATH[] = String(path)
+        _LIB_HANDLE[] = C_NULL
+        empty!(_SYM_CACHE)
+    end
     return _LIB_PATH[]
 end
 
@@ -145,10 +176,9 @@ function _consume_error(err_ptr::Ptr{Cvoid})::String
     if err_ptr == C_NULL
         return "unknown numenomics error"
     end
-    lib = libnumenomics()
-    msg_ptr = ccall((:numenomics_error_message, lib), Cstring, (Ptr{Cvoid},), err_ptr)
+    msg_ptr = ccall(_dlsym(:numenomics_error_message), Cstring, (Ptr{Cvoid},), err_ptr)
     msg = msg_ptr == C_NULL ? "unknown numenomics error" : unsafe_string(msg_ptr)
-    ccall((:numenomics_error_free, lib), Cvoid, (Ptr{Cvoid},), err_ptr)
+    ccall(_dlsym(:numenomics_error_free), Cvoid, (Ptr{Cvoid},), err_ptr)
     return msg
 end
 
@@ -178,22 +208,26 @@ mutable struct NumenomicsReadOnlyArray <: AbstractArray{Float64, 3}
     view::Ref{NumenomicsBufferView}
     dims::NTuple{3, Int}
     strides_elems::NTuple{3, Int}
+    lock::ReentrantLock
     closed::Bool
 
     function NumenomicsReadOnlyArray(raw::NumenomicsBufferView)
         dims = (Int(raw.shape[1]), Int(raw.shape[2]), Int(raw.shape[3]))
         st = (Int(raw.strides[1]), Int(raw.strides[2]), Int(raw.strides[3]))
-        arr = new(Ref(raw), dims, st, false)
+        arr = new(Ref(raw), dims, st, ReentrantLock(), false)
         finalizer(_finalize_readonly_array!, arr)
         return arr
     end
 end
 
 function _finalize_readonly_array!(arr::NumenomicsReadOnlyArray)
-    if !arr.closed
-        arr.closed = true
-        lib = libnumenomics()
-        ccall((:numenomics_buffer_view_release, lib), Cvoid, (Ref{NumenomicsBufferView},), arr.view)
+    lock(arr.lock) do
+        if !arr.closed
+            arr.closed = true
+            GC.@preserve arr begin
+                ccall(_dlsym(:numenomics_buffer_view_release), Cvoid, (Ref{NumenomicsBufferView},), arr.view)
+            end
+        end
     end
     return nothing
 end
@@ -203,12 +237,16 @@ Base.size(arr::NumenomicsReadOnlyArray) = arr.dims
 Base.IndexStyle(::Type{NumenomicsReadOnlyArray}) = IndexCartesian()
 
 @inline function Base.getindex(arr::NumenomicsReadOnlyArray, i::Int, j::Int, k::Int)::Float64
-    arr.closed && error("NumenomicsReadOnlyArray has already been released")
     @boundscheck checkbounds(arr, i, j, k)
     offset = (i - 1) * arr.strides_elems[1] +
              (j - 1) * arr.strides_elems[2] +
              (k - 1) * arr.strides_elems[3]
-    return unsafe_load(arr.view[].ptr, offset + 1)
+    return lock(arr.lock) do
+        arr.closed && error("NumenomicsReadOnlyArray has already been released")
+        GC.@preserve arr begin
+            return unsafe_load(arr.view[].ptr, offset + 1)
+        end
+    end
 end
 
 function Base.setindex!(::NumenomicsReadOnlyArray, _, _...)
@@ -221,19 +259,24 @@ end
 Allocate a fresh mutable Julia `Array{Float64, 3}` containing a copy of `view`.
 """
 function copy_draws(view::NumenomicsReadOnlyArray)::Array{Float64, 3}
-    view.closed && error("NumenomicsReadOnlyArray has already been released")
-    out = Array{Float64, 3}(undef, view.dims)
-    GC.@preserve view out begin
-        total = prod(view.dims)
-        if total > 0 && view.strides_elems == (1, view.dims[1], view.dims[1] * view.dims[2])
-            unsafe_copyto!(pointer(out), view.view[].ptr, total)
-        else
-            @inbounds for k in 1:view.dims[3], j in 1:view.dims[2], i in 1:view.dims[1]
-                out[i, j, k] = view[i, j, k]
+    return lock(view.lock) do
+        view.closed && error("NumenomicsReadOnlyArray has already been released")
+        out = Array{Float64, 3}(undef, view.dims)
+        GC.@preserve view out begin
+            total = prod(view.dims)
+            if total > 0 && view.strides_elems == (1, view.dims[1], view.dims[1] * view.dims[2])
+                unsafe_copyto!(pointer(out), view.view[].ptr, total)
+            else
+                ptr = view.view[].ptr
+                st1, st2, st3 = view.strides_elems
+                @inbounds for k in 1:view.dims[3], j in 1:view.dims[2], i in 1:view.dims[1]
+                    offset = (i - 1) * st1 + (j - 1) * st2 + (k - 1) * st3
+                    out[i, j, k] = unsafe_load(ptr, offset + 1)
+                end
             end
         end
+        return out
     end
-    return out
 end
 
 # ============================================================================
@@ -351,6 +394,15 @@ function _cb_log_density_grad(
             unsafe_store!(err_written, Csize_t(0))
             return NUMENOMICS_EVAL_OUTSIDE_SUPPORT
         end
+        if length(g) != d
+            _write_err_buf(
+                "LogDensityProblems.logdensity_and_gradient returned gradient of length $(length(g)), expected $(d)",
+                err_buf,
+                err_buf_len,
+                err_written,
+            )
+            return NUMENOMICS_EVAL_HOST_EXCEPTION
+        end
         unsafe_store!(out_lp, lp)
         @inbounds for i in 1:d
             unsafe_store!(out_grad, Float64(g[i]), i)
@@ -387,16 +439,25 @@ end
 
 function Base.close(h::NumenomicsOracleHandle)
     if !h.closed && h.ptr != C_NULL
-        h.closed = true
         err_ref = Ref{Ptr{Cvoid}}(C_NULL)
-        lib = libnumenomics()
-        status = ccall(
-            (:numenomics_oracle_free, lib),
-            Cint,
-            (Ptr{Cvoid}, Ref{Ptr{Cvoid}}),
-            h.ptr,
-            err_ref,
-        )
+        status = GC.@preserve h begin
+            ccall(
+                _dlsym(:numenomics_oracle_free),
+                Cint,
+                (Ptr{Cvoid}, Ref{Ptr{Cvoid}}),
+                h.ptr,
+                err_ref,
+            )
+        end
+        if status == NUMENOMICS_ERR_WRONG_THREAD
+            # Do NOT zero or close the live handle on wrong-thread rejection;
+            # keep `h.ptr` intact so the registering owner OS thread can still free it.
+            if err_ref[] != C_NULL
+                _consume_error(err_ref[])
+            end
+            return nothing
+        end
+        h.closed = true
         h.ptr = C_NULL
         if status != NUMENOMICS_OK && err_ref[] != C_NULL
             _consume_error(err_ref[])
@@ -425,8 +486,9 @@ end
 function Base.close(r::NumenomicsResultHandle)
     if !r.closed && r.ptr != C_NULL
         r.closed = true
-        lib = libnumenomics()
-        ccall((:numenomics_result_free, lib), Cvoid, (Ptr{Cvoid},), r.ptr)
+        GC.@preserve r begin
+            ccall(_dlsym(:numenomics_result_free), Cvoid, (Ptr{Cvoid},), r.ptr)
+        end
         r.ptr = C_NULL
     end
     return nothing
@@ -491,9 +553,8 @@ function register_logdensity_oracle(
             C_NULL,
             C_NULL,
         ))
-        lib = libnumenomics()
         status = ccall(
-            (:numenomics_oracle_register, lib),
+            _dlsym(:numenomics_oracle_register),
             Cint,
             (Ref{NumenomicsOracleVTable}, Ref{Ptr{Cvoid}}, Ref{Ptr{Cvoid}}),
             vtable,
@@ -526,10 +587,9 @@ function run_nuts(
     oracle.closed && error("NumenomicsOracleHandle is closed")
     res_ref = Ref{Ptr{Cvoid}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
-    lib = libnumenomics()
     GC.@preserve oracle begin
         status = ccall(
-            (:numenomics_run_nuts, lib),
+            _dlsym(:numenomics_run_nuts),
             Cint,
             (Ptr{Cvoid}, Csize_t, Csize_t, Csize_t, UInt64, Ref{Ptr{Cvoid}}, Ref{Ptr{Cvoid}}),
             oracle.ptr,
@@ -556,10 +616,9 @@ function run_importance(
     oracle.closed && error("NumenomicsOracleHandle is closed")
     res_ref = Ref{Ptr{Cvoid}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
-    lib = libnumenomics()
     GC.@preserve oracle begin
         status = ccall(
-            (:numenomics_run_importance, lib),
+            _dlsym(:numenomics_run_importance),
             Cint,
             (Ptr{Cvoid}, Csize_t, UInt64, Ref{Ptr{Cvoid}}, Ref{Ptr{Cvoid}}),
             oracle.ptr,
@@ -583,16 +642,17 @@ function draws_view(res::NumenomicsResultHandle)::NumenomicsReadOnlyArray
     res.closed && error("NumenomicsResultHandle is closed")
     view_ref = Ref(NumenomicsBufferView(C_NULL, (Csize_t(0), Csize_t(0), Csize_t(0)), (Csize_t(0), Csize_t(0), Csize_t(0)), C_NULL, C_NULL))
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
-    lib = libnumenomics()
-    status = ccall(
-        (:numenomics_result_draws_view, lib),
-        Cint,
-        (Ptr{Cvoid}, Ref{NumenomicsBufferView}, Ref{Ptr{Cvoid}}),
-        res.ptr,
-        view_ref,
-        err_ref,
-    )
-    _check_status(status, err_ref)
+    GC.@preserve res begin
+        status = ccall(
+            _dlsym(:numenomics_result_draws_view),
+            Cint,
+            (Ptr{Cvoid}, Ref{NumenomicsBufferView}, Ref{Ptr{Cvoid}}),
+            res.ptr,
+            view_ref,
+            err_ref,
+        )
+        _check_status(status, err_ref)
+    end
     return NumenomicsReadOnlyArray(view_ref[])
 end
 
@@ -605,18 +665,19 @@ function diagnostics_dict(res::NumenomicsResultHandle)::Dict{String, Any}
     res.closed && error("NumenomicsResultHandle is closed")
     json_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
-    lib = libnumenomics()
-    status = ccall(
-        (:numenomics_result_diagnostics_json, lib),
-        Cint,
-        (Ptr{Cvoid}, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
-        res.ptr,
-        json_ref,
-        err_ref,
-    )
-    _check_status(status, err_ref)
+    GC.@preserve res begin
+        status = ccall(
+            _dlsym(:numenomics_result_diagnostics_json),
+            Cint,
+            (Ptr{Cvoid}, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            res.ptr,
+            json_ref,
+            err_ref,
+        )
+        _check_status(status, err_ref)
+    end
     str = unsafe_string(json_ref[])
-    ccall((:numenomics_string_free, lib), Cvoid, (Ptr{Cchar},), json_ref[])
+    ccall(_dlsym(:numenomics_string_free), Cvoid, (Ptr{Cchar},), json_ref[])
     return Dict{String, Any}(JSON3.read(str))
 end
 

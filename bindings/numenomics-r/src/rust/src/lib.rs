@@ -7,6 +7,8 @@
 //! All R callbacks execute strictly on R's main OS thread (`ExecutionAffinity::CallerThreadOnly`)
 //! via the C-side `R_ToplevelExec` interrupt trampoline in `src/numenomics_interrupt_trampoline.c`.
 
+use std::ffi::{c_int, c_void};
+
 use extendr_api::prelude::*;
 use numenomics_core::golden::{CorrelatedGaussian, NealsFunnel, Rosenbrock2D, StandardNormal, StudentT};
 use numenomics_core::oracle::{ExecutionAffinity, LocalOracle};
@@ -15,6 +17,67 @@ use numenomics_core::result::{InferenceResult, ResultPayload};
 use numenomics_engine::{
     BridgeStanConfig, BridgeStanOracle, NutsConfig, run_nuts_local_with_config, run_nuts_parallel,
 };
+
+/// Status codes returned by `src/numenomics_interrupt_trampoline.c`.
+pub const NUMENOMICS_R_EVAL_OK: c_int = 0;
+pub const NUMENOMICS_R_EVAL_ERROR: c_int = -2;
+pub const NUMENOMICS_R_EVAL_INTERRUPTED: c_int = -3;
+
+/// C-side `R_ToplevelExec` + `R_tryCatchError` trampoline symbols compiled from
+/// `src/numenomics_interrupt_trampoline.c` during `R CMD INSTALL` (`--features r-runtime`).
+#[cfg(feature = "r-runtime")]
+unsafe extern "C" {
+    pub fn numenomics_r_check_interrupt_safe() -> c_int;
+    pub fn numenomics_r_eval_protected(
+        fn_sexp: *mut c_void,
+        theta: *const f64,
+        dim: usize,
+        out_lp: *mut f64,
+        out_grad: *mut f64,
+        err_buf: *mut u8,
+        err_buf_len: usize,
+        err_written: *mut usize,
+    ) -> c_int;
+    pub fn numenomics_r_finalize_pending_interrupt();
+}
+
+/// Safe Rust wrapper around `numenomics_r_check_interrupt_safe()`.
+#[cfg(feature = "r-runtime")]
+#[must_use]
+pub fn check_r_interrupt_safe() -> bool {
+    // SAFETY: Executes `R_CheckUserInterrupt()` inside `R_ToplevelExec()` on R's main thread.
+    unsafe { numenomics_r_check_interrupt_safe() != 0 }
+}
+
+/// Safe Rust wrapper around `numenomics_r_eval_protected()`.
+///
+/// # Safety
+/// Must be called on R's main OS thread with a rooted `fn_sexp` (`SEXP`) closure.
+#[cfg(feature = "r-runtime")]
+pub unsafe fn eval_r_callback_protected(
+    fn_sexp: *mut c_void,
+    theta: &[f64],
+    out_lp: &mut f64,
+    out_grad: Option<&mut [f64]>,
+    err_buf: &mut [u8],
+) -> (c_int, usize) {
+    let grad_ptr = out_grad.map_or(std::ptr::null_mut(), |g| g.as_mut_ptr());
+    let mut err_written = 0_usize;
+    // SAFETY: Caller guarantees R main thread and valid rooted `fn_sexp`; slices are valid.
+    let status = unsafe {
+        numenomics_r_eval_protected(
+            fn_sexp,
+            theta.as_ptr(),
+            theta.len(),
+            out_lp,
+            grad_ptr,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+            &raw mut err_written,
+        )
+    };
+    (status, err_written)
+}
 
 fn chain_result_to_r_list(res: &InferenceResult) -> extendr_api::Result<List> {
     let ResultPayload::ChainDraws { data, diagnostics } = res.payload() else {

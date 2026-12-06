@@ -188,8 +188,9 @@ fn ess_from_split_chains(split: &[Vec<f64>]) -> f64 {
         }
     }
 
-    let tau_hat = (-1.0 + 2.0 * p_hat.iter().sum::<f64>()).max(1.0 / (m_f * n_f));
-    let ess = (m_f * n_f) / tau_hat;
+    let total_samples = m_f * n_f;
+    let tau_hat = (-1.0 + 2.0 * p_hat.iter().sum::<f64>()).max(1.0);
+    let ess = (total_samples / tau_hat).min(total_samples);
     if ess.is_finite() && ess > 0.0 {
         ess
     } else {

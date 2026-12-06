@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::abi::{
     BridgeStanAbiVersion, BridgeStanBuildFlags, BridgeStanError, BridgeStanLibrary,
-    BridgeStanModel,
+    BridgeStanModel, BridgeStanRng,
 };
 use crate::sha256::sha256_file_hex;
 use crate::worker::{
@@ -408,6 +408,7 @@ impl BridgeStanOracle {
                 model: Arc::clone(model),
                 propto: self.propto,
                 jacobian: self.jacobian,
+                gq_rng: None,
             },
             OracleBackend::WorkerPool {
                 worker_binary,
@@ -422,6 +423,7 @@ impl BridgeStanOracle {
             dim: self.descriptor.dim,
             constrained_dim: self.constrained_dim,
             gq_seed,
+            gq_draw_index: 0,
             inner,
         })
     }
@@ -454,6 +456,9 @@ enum EvaluatorBackend {
         model: Arc<BridgeStanModel>,
         propto: bool,
         jacobian: bool,
+        /// Persistent per-evaluator `bs_rng*` initialized once from `gq_seed` so
+        /// consecutive GQ draws without an explicit `Substream` advance PRNG state.
+        gq_rng: Option<BridgeStanRng>,
     },
     Worker(Box<WorkerClient>),
 }
@@ -466,6 +471,7 @@ pub struct BridgeStanEvaluator {
     dim: usize,
     constrained_dim: usize,
     gq_seed: u32,
+    gq_draw_index: u32,
     inner: EvaluatorBackend,
 }
 
@@ -556,6 +562,7 @@ impl DensityEvaluator for BridgeStanEvaluator {
                 model,
                 propto,
                 jacobian,
+                ..
             } => {
                 let lp = model
                     .log_density(theta, *propto, *jacobian)
@@ -578,24 +585,42 @@ impl DensityEvaluator for BridgeStanEvaluator {
         out: &mut [f64],
     ) -> Result<(), OracleError> {
         check_len(theta_unc.len(), self.dim)?;
-        let gq_seed = if include_gq {
-            let seed = substream.map_or(self.gq_seed, Substream::next_u32);
-            Some(seed)
-        } else {
-            None
-        };
 
         match &mut self.inner {
-            EvaluatorBackend::InProcess { model, .. } => {
-                let mut rng = match gq_seed {
-                    Some(seed) => Some(model.new_rng(seed).map_err(map_bs_error)?),
-                    None => None,
-                };
-                model
-                    .param_constrain(theta_unc, include_tp, include_gq, rng.as_mut(), out)
-                    .map_err(map_bs_error)
+            EvaluatorBackend::InProcess { model, gq_rng, .. } => {
+                if !include_gq {
+                    return model
+                        .param_constrain(theta_unc, include_tp, false, None, out)
+                        .map_err(map_bs_error);
+                }
+                if let Some(sub) = substream {
+                    let seed = sub.next_u32();
+                    let mut one_shot = model.new_rng(seed).map_err(map_bs_error)?;
+                    model
+                        .param_constrain(theta_unc, include_tp, true, Some(&mut one_shot), out)
+                        .map_err(map_bs_error)
+                } else {
+                    if gq_rng.is_none() {
+                        *gq_rng = Some(model.new_rng(self.gq_seed).map_err(map_bs_error)?);
+                    }
+                    model
+                        .param_constrain(theta_unc, include_tp, true, gq_rng.as_mut(), out)
+                        .map_err(map_bs_error)
+                }
             }
             EvaluatorBackend::Worker(client) => {
+                let gq_seed = if include_gq {
+                    let seed = if let Some(sub) = substream {
+                        sub.next_u32()
+                    } else {
+                        let s = self.gq_seed.wrapping_add(self.gq_draw_index);
+                        self.gq_draw_index = self.gq_draw_index.wrapping_add(1);
+                        s
+                    };
+                    Some(seed)
+                } else {
+                    None
+                };
                 let vals = client
                     .constrain(theta_unc, include_tp, include_gq, gq_seed)
                     .map_err(OracleError::from)?;
@@ -625,6 +650,7 @@ impl GradEvaluator for BridgeStanEvaluator {
                 model,
                 propto,
                 jacobian,
+                ..
             } => {
                 let lp = model
                     .log_density_gradient(theta, *propto, *jacobian, grad_out)
@@ -670,6 +696,7 @@ impl HvpEvaluator for BridgeStanEvaluator {
                 model,
                 propto,
                 jacobian,
+                ..
             } => {
                 let lp = model
                     .log_density_hvp(theta, v, *propto, *jacobian, hvp_out)
@@ -720,6 +747,7 @@ impl HessianEvaluator for BridgeStanEvaluator {
                 model,
                 propto,
                 jacobian,
+                ..
             } => {
                 let lp = model
                     .log_density_hessian(theta, *propto, *jacobian, grad_out, hessian_out)
@@ -774,6 +802,7 @@ impl BatchLogDensityEvaluator for BridgeStanEvaluator {
                 model,
                 propto,
                 jacobian,
+                ..
             } => {
                 for (i, slot) in lps_out.iter_mut().enumerate() {
                     let start = i * self.dim;

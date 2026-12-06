@@ -1,7 +1,7 @@
 /*
  * numenomics_interrupt_trampoline.c
  *
- * C-side R_ToplevelExec / R_UnwindProtect interrupt protection trampoline for
+ * C-side R_ToplevelExec + R_tryCatchError interrupt protection trampoline for
  * R callbacks invoked from Rust (ARCHITECTURE.md §3.1, §5.2, §5.4; ADR-0003/0004).
  *
  * WHY THIS EXISTS:
@@ -13,20 +13,25 @@
  * CONTRACT:
  * 1. Every R callback invoked from Rust MUST execute on R's main OS thread
  *    (`ExecutionAffinity::CallerThreadOnly`) via `numenomics_r_eval_protected()`.
- * 2. `R_ToplevelExec()` catches ALL nonlocal R exits — both `Rf_error()` AND
- *    `R_CheckUserInterrupt()` — converting them into a plain C return code
- *    (`NUMENOMICS_R_EVAL_INTERRUPTED` / `NUMENOMICS_R_EVAL_ERROR`) WITHOUT
- *    ever `longjmp`ing across live Rust stack frames.
- * 3. If an R unwind/interrupt occurred, the C wrapper records `pending_unwind`
- *    and returns `NUMENOMICS_R_EVAL_INTERRUPTED` to Rust. Rust cleanly drops all
- *    samplers, scratch buffers, and `Arc` handles, then returns to the outermost
- *    C/R `.Call` boundary, which calls `numenomics_r_finalize_unwind()` (or
- *    `R_ContinueUnwind` when using `R_UnwindProtect`) ONLY AFTER every Rust
- *    stack frame has exited!
+ * 2. Inside `R_ToplevelExec()`, we wrap user evaluation in `R_tryCatchError()`:
+ *    - R `error` conditions (`stop()` / `Rf_error()`) are caught by the error
+ *      handler, which records `payload.had_error = 1` and copies the condition
+ *      message without longjmping out of `R_ToplevelExec()`.
+ *    - User interrupts (`SIGINT` / `R_CheckUserInterrupt()`) bypass
+ *      `R_tryCatchError()` and jump to `R_ToplevelExec()`, leaving
+ *      `payload.completed == 0 && payload.had_error == 0`.
+ *    - Crucially, we NEVER re-call `R_CheckUserInterrupt()` after `R_ToplevelExec()`
+ *      returns (R already cleared `R_interrupts_pending` when taking the jump).
+ * 3. Instead, we propagate structured status (`NUMENOMICS_R_EVAL_INTERRUPTED` or
+ *    `NUMENOMICS_R_EVAL_ERROR`) cleanly back to Rust. Rust drops all samplers,
+ *    scratch buffers, and `Arc` handles, then returns to the outermost C/R `.Call`
+ *    boundary, which calls `numenomics_r_finalize_pending_interrupt()` to invoke
+ *    `Rf_onintr()` / `Rf_error()` ONLY AFTER every Rust stack frame has unwound!
  */
 
 #include <R.h>
 #include <Rinternals.h>
+#include <R_ext/Utils.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -35,7 +40,7 @@
 #define NUMENOMICS_R_EVAL_ERROR       -2
 #define NUMENOMICS_R_EVAL_INTERRUPTED -3
 
-/* Callback payload passed through R_ToplevelExec / R_UnwindProtect. */
+/* Callback payload passed through R_ToplevelExec + R_tryCatchError. */
 typedef struct {
     SEXP fn;               /* Rooted R closure: function(theta_vec) -> numeric */
     const double *theta;   /* Read-only input vector of length `dim` */
@@ -43,12 +48,30 @@ typedef struct {
     double out_lp;         /* Scalar log-density output */
     double *out_grad;      /* Optional gradient buffer (NULL for log_density only) */
     int completed;         /* Set to 1 iff R evaluation returned normally */
-    int had_error;         /* Set to 1 if R error/interrupt occurred */
+    int had_error;         /* Set to 1 iff R_tryCatchError caught an R error condition */
     char err_msg[512];     /* Captured diagnostic message */
 } NumenomicsREvalPayload;
 
-/* Pending interrupt flag checked after all Rust stack frames have returned. */
+/* Deferred unwind state raised ONLY after all Rust stack frames have unwound. */
 static volatile int g_numenomics_r_pending_interrupt = 0;
+static volatile int g_numenomics_r_pending_error = 0;
+static char g_numenomics_r_pending_error_msg[512] = {0};
+
+static void copy_cstr_bounded(char *dst, size_t dst_cap, const char *src) {
+    if (dst == NULL || dst_cap == 0) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strlen(src);
+    if (len >= dst_cap) {
+        len = dst_cap - 1;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
 
 /*
  * Check whether R has a pending user interrupt without longjmping across Rust frames.
@@ -60,6 +83,9 @@ static void check_interrupt_inner(void *unused) {
 }
 
 int numenomics_r_check_interrupt_safe(void) {
+    if (g_numenomics_r_pending_interrupt) {
+        return 1;
+    }
     if (!R_ToplevelExec(check_interrupt_inner, NULL)) {
         g_numenomics_r_pending_interrupt = 1;
         return 1;
@@ -68,10 +94,12 @@ int numenomics_r_check_interrupt_safe(void) {
 }
 
 /*
- * Inner R evaluation executed inside R_ToplevelExec (so neither Rf_error nor
- * R_CheckUserInterrupt can longjmp past the C boundary into Rust).
+ * Body executed inside R_tryCatchError: invokes the user R closure and validates
+ * its numeric return value. Any `stop()` / `Rf_error()` is intercepted by
+ * `eval_error_handler`; any `SIGINT` / `R_CheckUserInterrupt()` unwinds directly
+ * to the enclosing `R_ToplevelExec`.
  */
-static void eval_r_callback_inner(void *data) {
+static SEXP eval_call_body(void *data) {
     NumenomicsREvalPayload *p = (NumenomicsREvalPayload *)data;
 
     /* Cooperative interrupt check before invoking user R code. */
@@ -102,15 +130,40 @@ static void eval_r_callback_inner(void *data) {
 
     p->completed = 1;
     UNPROTECT(3);
+    return R_NilValue;
+}
+
+/*
+ * Handler invoked by R_tryCatchError when an R error condition is raised.
+ * Records `had_error = 1` and captures the condition message without longjmping.
+ */
+static SEXP eval_error_handler(SEXP cond, void *data) {
+    NumenomicsREvalPayload *p = (NumenomicsREvalPayload *)data;
+    p->had_error = 1;
+
+    SEXP msg_call = PROTECT(Rf_lang2(Rf_install("conditionMessage"), cond));
+    SEXP msg_sexp = PROTECT(Rf_eval(msg_call, R_BaseEnv));
+    if (Rf_isString(msg_sexp) && Rf_xlength(msg_sexp) >= 1) {
+        copy_cstr_bounded(p->err_msg, sizeof(p->err_msg), CHAR(STRING_ELT(msg_sexp, 0)));
+    } else {
+        copy_cstr_bounded(p->err_msg, sizeof(p->err_msg), "R error condition caught at C trampoline");
+    }
+    UNPROTECT(2);
+    return R_NilValue;
+}
+
+static void eval_r_callback_inner(void *data) {
+    (void)R_tryCatchError(eval_call_body, data, eval_error_handler, data);
 }
 
 /*
  * Protected entry point callable from Rust (`extern "C"`).
  *
  * Guarantees:
- * - ZERO `longjmp` across live Rust frames (catches both `Rf_error` and
- *   `R_CheckUserInterrupt` via `R_ToplevelExec`).
- * - Writes error details into `err_buf` and returns a negative status code on failure.
+ * - ZERO `longjmp` across live Rust frames (catches both `Rf_error` via
+ *   `R_tryCatchError` and `R_CheckUserInterrupt` via `R_ToplevelExec`).
+ * - NEVER re-checks an interrupt that R already consumed during the jump.
+ * - Writes diagnostic details into `err_buf` and returns a structured status code.
  */
 int numenomics_r_eval_protected(
     SEXP fn,
@@ -130,7 +183,7 @@ int numenomics_r_eval_protected(
     payload.out_grad = out_grad;
 
     Rboolean ok = R_ToplevelExec(eval_r_callback_inner, &payload);
-    if (ok && payload.completed) {
+    if (ok && payload.completed && !payload.had_error) {
         *out_lp = payload.out_lp;
         if (err_written != NULL) {
             *err_written = 0;
@@ -138,11 +191,29 @@ int numenomics_r_eval_protected(
         return NUMENOMICS_R_EVAL_OK;
     }
 
-    /* Check if an interrupt triggered the nonlocal exit. */
-    int interrupted = numenomics_r_check_interrupt_safe();
-    const char *msg = interrupted
-        ? "R user interrupt (SIGINT) caught safely at C trampoline"
-        : "R error condition caught safely at C trampoline";
+    int status;
+    const char *msg;
+    if (payload.had_error) {
+        status = NUMENOMICS_R_EVAL_ERROR;
+        msg = payload.err_msg[0] != '\0'
+            ? payload.err_msg
+            : "R error condition caught safely at C trampoline";
+        g_numenomics_r_pending_error = 1;
+        copy_cstr_bounded(
+            g_numenomics_r_pending_error_msg,
+            sizeof(g_numenomics_r_pending_error_msg),
+            msg
+        );
+    } else {
+        /*
+         * R_ToplevelExec caught a nonlocal exit that bypassed R_tryCatchError
+         * (user interrupt / SIGINT). Do NOT re-call R_CheckUserInterrupt() here
+         * because R already cleared its pending flag when taking the jump.
+         */
+        status = NUMENOMICS_R_EVAL_INTERRUPTED;
+        msg = "R user interrupt (SIGINT) caught safely at C trampoline";
+        g_numenomics_r_pending_interrupt = 1;
+    }
 
     if (err_buf != NULL && err_buf_len > 0) {
         size_t len = strlen(msg);
@@ -157,11 +228,7 @@ int numenomics_r_eval_protected(
         *err_written = 0;
     }
 
-    if (interrupted) {
-        g_numenomics_r_pending_interrupt = 1;
-        return NUMENOMICS_R_EVAL_INTERRUPTED;
-    }
-    return NUMENOMICS_R_EVAL_ERROR;
+    return status;
 }
 
 /*
@@ -171,7 +238,16 @@ int numenomics_r_eval_protected(
 void numenomics_r_finalize_pending_interrupt(void) {
     if (g_numenomics_r_pending_interrupt) {
         g_numenomics_r_pending_interrupt = 0;
+        g_numenomics_r_pending_error = 0;
         /* Now safe to unwind to R's top-level REPL: zero Rust frames are on the stack. */
-        R_CheckUserInterrupt();
+        Rf_onintr();
+    }
+    if (g_numenomics_r_pending_error) {
+        char local_msg[512];
+        g_numenomics_r_pending_error = 0;
+        copy_cstr_bounded(local_msg, sizeof(local_msg), g_numenomics_r_pending_error_msg);
+        g_numenomics_r_pending_error_msg[0] = '\0';
+        /* Zero Rust frames remain on the stack; safe to signal R error. */
+        Rf_error("%s", local_msg[0] != '\0' ? local_msg : "numenomics R callback failed");
     }
 }

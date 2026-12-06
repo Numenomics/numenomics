@@ -18,10 +18,11 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 use numenomics_core::oracle::CapabilitySet;
 use numenomics_ffi::{
-    NUMENOMICS_ABI_VERSION, NUMENOMICS_AFFINITY_CALLER_THREAD_ONLY,
-    NUMENOMICS_AFFINITY_CONCURRENT_WORKERS, NUMENOMICS_ERR_MALFORMED_VTABLE,
-    NUMENOMICS_ERR_RETAIN_FAILED, NUMENOMICS_ERR_WRONG_THREAD, NUMENOMICS_EVAL_OK,
-    NUMENOMICS_MEASURE_LEBESGUE, NUMENOMICS_NORM_EXACT, NUMENOMICS_OK, NumenomicsBufferView,
+    NUMENOMICS_ABI_VERSION, NUMENOMICS_AFFINITY_ANY_THREAD_SERIALIZED,
+    NUMENOMICS_AFFINITY_CALLER_THREAD_ONLY, NUMENOMICS_AFFINITY_CONCURRENT_WORKERS,
+    NUMENOMICS_ERR_MALFORMED_VTABLE, NUMENOMICS_ERR_RETAIN_FAILED, NUMENOMICS_ERR_WRONG_THREAD,
+    NUMENOMICS_EVAL_OK, NUMENOMICS_MEASURE_LEBESGUE, NUMENOMICS_NORM_EXACT,
+    NUMENOMICS_NORM_UNNORMALIZED, NUMENOMICS_OK, NumenomicsBufferView,
     NumenomicsError, NumenomicsOracle, NumenomicsOracleVTable, NumenomicsResult,
     buffer_view_from_arc, numenomics_buffer_view_release, numenomics_error_code,
     numenomics_error_free, numenomics_error_message, numenomics_oracle_free,
@@ -495,5 +496,176 @@ fn wrong_thread_eval_and_free_return_wrong_thread() {
     let ok_status = unsafe { numenomics_oracle_free(oracle, &raw mut err) };
     assert_eq!(ok_status, NUMENOMICS_OK);
     assert!(err.is_null());
+    assert_eq!(ctx.release_calls.load(Ordering::SeqCst), 1);
+}
+
+struct SerializedStressContext {
+    in_flight: AtomicUsize,
+    overlap_detected: AtomicUsize,
+    total_calls: AtomicUsize,
+    release_calls: AtomicUsize,
+}
+
+unsafe extern "C" fn serialized_release(ctx: *mut c_void) {
+    // SAFETY: Test passes a valid `SerializedStressContext` pointer.
+    let c = unsafe { &*ctx.cast::<SerializedStressContext>() };
+    let prev = c.in_flight.fetch_add(1, Ordering::SeqCst);
+    if prev != 0 {
+        c.overlap_detected.fetch_add(1, Ordering::SeqCst);
+    }
+    c.release_calls.fetch_add(1, Ordering::SeqCst);
+    c.in_flight.fetch_sub(1, Ordering::SeqCst);
+}
+
+unsafe extern "C" fn serialized_log_density(
+    ctx: *mut c_void,
+    theta: *const f64,
+    dim: usize,
+    out_lp: *mut f64,
+    _err_buf: *mut u8,
+    _err_buf_len: usize,
+    err_written: *mut usize,
+) -> c_int {
+    // SAFETY: Test passes valid pointers matching `dim`.
+    let c = unsafe { &*ctx.cast::<SerializedStressContext>() };
+    let prev = c.in_flight.fetch_add(1, Ordering::SeqCst);
+    if prev != 0 {
+        c.overlap_detected.fetch_add(1, Ordering::SeqCst);
+    }
+    c.total_calls.fetch_add(1, Ordering::SeqCst);
+    // Widen any potential race window across concurrent OS threads.
+    std::hint::spin_loop();
+    std::thread::yield_now();
+    // SAFETY: `theta` has length `dim`.
+    let x = unsafe { std::slice::from_raw_parts(theta, dim) };
+    let lp = -0.5 * x.iter().map(|v| v * v).sum::<f64>();
+    // SAFETY: Output pointers are valid.
+    unsafe {
+        *out_lp = lp;
+        *err_written = 0;
+    }
+    c.in_flight.fetch_sub(1, Ordering::SeqCst);
+    NUMENOMICS_EVAL_OK
+}
+
+unsafe extern "C" fn serialized_log_density_grad(
+    ctx: *mut c_void,
+    theta: *const f64,
+    dim: usize,
+    out_lp: *mut f64,
+    out_grad: *mut f64,
+    _err_buf: *mut u8,
+    _err_buf_len: usize,
+    err_written: *mut usize,
+) -> c_int {
+    // SAFETY: Test passes valid pointers matching `dim`.
+    let c = unsafe { &*ctx.cast::<SerializedStressContext>() };
+    let prev = c.in_flight.fetch_add(1, Ordering::SeqCst);
+    if prev != 0 {
+        c.overlap_detected.fetch_add(1, Ordering::SeqCst);
+    }
+    c.total_calls.fetch_add(1, Ordering::SeqCst);
+    // Widen any potential race window across concurrent OS threads.
+    std::hint::spin_loop();
+    std::thread::yield_now();
+    // SAFETY: `theta` has length `dim`.
+    let x = unsafe { std::slice::from_raw_parts(theta, dim) };
+    // SAFETY: `out_grad` has length `dim`.
+    let g = unsafe { std::slice::from_raw_parts_mut(out_grad, dim) };
+    let mut sq = 0.0;
+    for i in 0..dim {
+        sq += x[i] * x[i];
+        g[i] = -x[i];
+    }
+    // SAFETY: Output pointers are valid.
+    unsafe {
+        *out_lp = -0.5 * sq;
+        *err_written = 0;
+    }
+    c.in_flight.fetch_sub(1, Ordering::SeqCst);
+    NUMENOMICS_EVAL_OK
+}
+
+#[test]
+fn any_thread_serialized_prevents_concurrent_callback_overlap_across_four_threads() {
+    let mut ctx = Box::new(SerializedStressContext {
+        in_flight: AtomicUsize::new(0),
+        overlap_detected: AtomicUsize::new(0),
+        total_calls: AtomicUsize::new(0),
+        release_calls: AtomicUsize::new(0),
+    });
+
+    let vtable = NumenomicsOracleVTable {
+        struct_size: size_of::<NumenomicsOracleVTable>(),
+        abi_version: NUMENOMICS_ABI_VERSION,
+        affinity: NUMENOMICS_AFFINITY_ANY_THREAD_SERIALIZED,
+        capabilities: (CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD).bits(),
+        dim: 2,
+        normalization: NUMENOMICS_NORM_UNNORMALIZED,
+        reference_measure: NUMENOMICS_MEASURE_LEBESGUE,
+        context: (&raw mut *ctx).cast::<c_void>(),
+        retain_context: None,
+        release_context: Some(serialized_release),
+        log_density: Some(serialized_log_density),
+        log_density_grad: Some(serialized_log_density_grad),
+        log_density_hvp: None,
+        log_density_hessian: None,
+    };
+
+    let mut oracle: *mut NumenomicsOracle = ptr::null_mut();
+    let mut err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid vtable and out pointers.
+    let status =
+        unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
+    assert_eq!(status, NUMENOMICS_OK);
+    assert!(err.is_null());
+
+    let oracle_addr = oracle as usize;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::with_capacity(4);
+    for tid in 0..4_u64 {
+        let b = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let shared_oracle = oracle_addr as *const NumenomicsOracle;
+            b.wait();
+            let mut res: *mut NumenomicsResult = ptr::null_mut();
+            let mut t_err: *mut NumenomicsError = ptr::null_mut();
+            let rc = if tid % 2 == 0 {
+                // SAFETY: `AnyThreadSerialized` oracle is safe to invoke concurrently across OS threads.
+                unsafe {
+                    numenomics_run_nuts(shared_oracle, 1, 15, 20, 100 + tid, &raw mut res, &raw mut t_err)
+                }
+            } else {
+                // SAFETY: `AnyThreadSerialized` oracle is safe to invoke concurrently across OS threads.
+                unsafe {
+                    numenomics_run_importance(shared_oracle, 64, 200 + tid, &raw mut res, &raw mut t_err)
+                }
+            };
+            assert_eq!(rc, NUMENOMICS_OK, "thread {tid} run failed");
+            assert!(t_err.is_null());
+            assert!(!res.is_null());
+            // SAFETY: Valid result handle returned above.
+            unsafe { numenomics_result_free(res) };
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+
+    // SAFETY: All worker threads finished using `oracle`.
+    let free_rc = unsafe { numenomics_oracle_free(oracle, &raw mut err) };
+    assert_eq!(free_rc, NUMENOMICS_OK);
+    assert!(err.is_null());
+
+    assert_eq!(
+        ctx.overlap_detected.load(Ordering::SeqCst),
+        0,
+        "AnyThreadSerialized MUST guarantee zero overlapping callback entries"
+    );
+    assert!(
+        ctx.total_calls.load(Ordering::SeqCst) > 100,
+        "expected substantial callback traffic across 4 threads"
+    );
     assert_eq!(ctx.release_calls.load(Ordering::SeqCst), 1);
 }

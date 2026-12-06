@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::{DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError};
-use numenomics_core::plan::{ExecutionDevice, InferencePlan, PreparedRun};
+use numenomics_core::plan::{
+    ExecutionDevice, InferencePlan, NutsExecutionToken, NutsPlan, PreparedRun,
+};
 use numenomics_core::result::{ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::ess::bulk_tail_ess;
@@ -672,12 +674,15 @@ fn initialize_chain<E: GradEvaluator>(
 /// Execute a single NUTS chain using `PhaseDomain::Pilot` for warmup and
 /// `PhaseDomain::Production` for post-warmup draws.
 ///
-/// This helper is directly callable by `numenomics-engine` (Layer 3) across parallel
-/// worker evaluators spawned from `PreparedParallelRun`.
+/// Requires a sealed [`NutsExecutionToken`] minted by `PreparedRun` / `PreparedParallelRun`
+/// so callers cannot bypass `prepare` validation or forge self-declared measure/capability flags.
 ///
 /// # Errors
-/// Returns [`OracleError`] on fatal evaluator failure or if no finite starting state is found.
+/// Returns [`OracleError`] on invalid `NutsConfig` (e.g. `max_tree_depth == 0`), fatal evaluator
+/// failure, or if no finite starting state is found.
+#[allow(clippy::too_many_arguments)]
 pub fn run_nuts_chain<E: GradEvaluator>(
+    _token: NutsExecutionToken,
     eval: &mut E,
     dim: usize,
     chain_id: u32,
@@ -686,6 +691,28 @@ pub fn run_nuts_chain<E: GradEvaluator>(
     seed: u64,
     config: &NutsConfig,
 ) -> Result<NutsChainOutput, OracleError> {
+    if config.max_tree_depth == 0 {
+        return Err(OracleError::DomainError {
+            message: "NutsConfig::max_tree_depth must be >= 1".to_owned(),
+        });
+    }
+    if !config.target_accept.is_finite() || config.target_accept <= 0.0 || config.target_accept >= 1.0
+    {
+        return Err(OracleError::DomainError {
+            message: format!(
+                "NutsConfig::target_accept must lie in (0, 1), got {}",
+                config.target_accept
+            ),
+        });
+    }
+    if !config.max_delta_h.is_finite() || config.max_delta_h <= 0.0 {
+        return Err(OracleError::DomainError {
+            message: format!(
+                "NutsConfig::max_delta_h must be finite and > 0, got {}",
+                config.max_delta_h
+            ),
+        });
+    }
     let mut init_rng = Substream::new(seed, PhaseDomain::Pilot, chain_id, 0);
     let (mut theta, mut lp, mut grad) = initialize_chain(eval, dim, &mut init_rng)?;
 
@@ -946,6 +973,9 @@ where
     O: DensityOracle,
     O::Evaluator<'o>: GradEvaluator,
 {
+    let token = run.try_nuts_token().map_err(|e| OracleError::DomainError {
+        message: e.to_string(),
+    })?;
     let oracle = run.oracle();
     let desc = oracle.descriptor();
     let plan = run.method();
@@ -954,6 +984,7 @@ where
     let mut chains = Vec::with_capacity(plan.n_chains);
     for c in 0..plan.n_chains {
         let out = run_nuts_chain(
+            token,
             &mut eval,
             desc.dim,
             c as u32,
@@ -966,4 +997,42 @@ where
     }
 
     assemble_nuts_result(&desc, run.device(), plan, &chains)
+}
+
+/// Run multinomial NUTS locally over a typed [`PreparedRun<'_, O, NutsPlan>`].
+///
+/// # Errors
+/// Returns [`OracleError`] if configuration is invalid or evaluator execution fails.
+#[allow(clippy::cast_possible_truncation, clippy::needless_pass_by_value)]
+pub fn run_nuts_plan_local<'o, O>(
+    run: PreparedRun<'o, O, NutsPlan>,
+    config: &NutsConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: DensityOracle,
+    O::Evaluator<'o>: GradEvaluator,
+{
+    let token = run.nuts_token();
+    let oracle = run.oracle();
+    let desc = oracle.descriptor();
+    let nuts_plan = run.method();
+    let plan = nuts_plan.to_inference_plan();
+    let mut eval = oracle.acquire_evaluator()?;
+
+    let mut chains = Vec::with_capacity(plan.n_chains);
+    for c in 0..plan.n_chains {
+        let out = run_nuts_chain(
+            token,
+            &mut eval,
+            desc.dim,
+            c as u32,
+            plan.n_warmup,
+            plan.n_draws,
+            plan.seed,
+            config,
+        )?;
+        chains.push(out);
+    }
+
+    assemble_nuts_result(&desc, run.device(), &plan, &chains)
 }

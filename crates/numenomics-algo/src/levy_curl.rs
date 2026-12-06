@@ -96,6 +96,43 @@ impl FittedTransportPlan {
                 message: "invalid annealing schedule lengths in FittedTransportPlan".to_owned(),
             });
         }
+        if self.betas.iter().any(|b| !b.is_finite()) {
+            return Err(OracleError::DomainError {
+                message: "annealing schedule betas must all be finite".to_owned(),
+            });
+        }
+        #[allow(clippy::float_cmp)]
+        if self.betas[0] != 0.0 || *self.betas.last().unwrap_or(&f64::NAN) != 1.0 {
+            return Err(OracleError::DomainError {
+                message: format!(
+                    "annealing schedule must start at 0.0 and end at 1.0, got [{}, .., {}]",
+                    self.betas[0],
+                    self.betas.last().copied().unwrap_or(f64::NAN)
+                ),
+            });
+        }
+        for w in self.betas.windows(2) {
+            if w[1] < w[0] {
+                return Err(OracleError::DomainError {
+                    message: format!(
+                        "annealing schedule must be non-decreasing, found {} -> {}",
+                        w[0], w[1]
+                    ),
+                });
+            }
+        }
+        if self.step_sizes.iter().any(|&s| !s.is_finite() || s <= 0.0) {
+            return Err(OracleError::DomainError {
+                message: "all step_sizes in FittedTransportPlan must be finite and > 0".to_owned(),
+            });
+        }
+        if self.base_scale.iter().any(|&s| !s.is_finite() || s <= 0.0)
+            || self.base_mean.iter().any(|m| !m.is_finite())
+        {
+            return Err(OracleError::DomainError {
+                message: "base_mean must be finite and base_scale must be finite and > 0".to_owned(),
+            });
+        }
         for i in 0..dim {
             if self.curl_matrix[i * dim + i].abs() > 1e-12 {
                 return Err(OracleError::DomainError {
@@ -404,7 +441,12 @@ where
                     }
                 };
 
-                // Exact AIS incremental log-weight: (beta_t - beta_{t-1}) * (log p(x) - log pi_0(x)).
+                // Exact Metropolis-adjusted AIS (Neal 2001) incremental log-weight:
+                // Because the subsequent transition kernel at step `t` is Metropolis-Hastings
+                // adjusted to be strictly `pi_{beta_curr}`-invariant (conditioned on the independent
+                // auxiliary subordinator `S > 0`), the exact AIS weight increment is
+                // `log pi_{beta_curr}(x) - log pi_{beta_prev}(x) = (beta_curr - beta_prev) * (log p(x) - log pi_0(x))`
+                // with no additional forward/backward transport kernel ratio needed.
                 lw_pair[side] += d_beta * (lp_tgt_curr - lp0_curr);
 
                 // Skip transition after final beta_T = 1 weight accumulation (or apply invariant kernel).
@@ -420,15 +462,22 @@ where
                 }
                 n_proposed += 1;
 
-                let Ok(EvalOutcome::Finite((lp_prop, _, _))) = annealed_logp_grad(
+                // Propagate fatal errors (`BackendFailure`, `Cancelled`, `DimensionMismatch`, etc.)
+                // immediately; only treat `OutsideSupport` / `DomainError` / `NonFiniteOutput` as MH rejection.
+                let lp_prop = match annealed_logp_grad(
                     &mut eval,
                     &x_prop,
                     beta_curr,
                     &fitted.base_mean,
                     &fitted.base_scale,
                     &mut grad_prop,
-                ) else {
-                    continue;
+                ) {
+                    Ok(EvalOutcome::Finite((lp, _, _))) => lp,
+                    Ok(EvalOutcome::OutsideSupport)
+                    | Err(OracleError::DomainError { .. } | OracleError::NonFiniteOutput { .. }) => {
+                        continue;
+                    }
+                    Err(fatal) => return Err(fatal),
                 };
 
                 compute_curl_drift(&grad_prop, &fitted.curl_matrix, h, &mut drift_prop);

@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use numenomics_core::cert::{
     CertificateVerifier, CrownOsCell, CrownOsProofArtifact, CrownOsTargetSpec, CrownOsVerifier,
-    GuaranteeLevel, ProofInputs, ProofKind, SteinSosProofArtifact, SteinSosTargetSpec,
-    SteinSosVerifier, UncertifiedReason, UnverifiedProofArtifact, VerificationTarget,
-    verify_proof_artifact,
+    GuaranteeLevel, ProofInputs, ProofKind, QuadraticLogTarget, SteinSosProofArtifact,
+    SteinSosSideProof, SteinSosTargetSpec, SteinSosVerifier, UncertifiedReason,
+    UnverifiedProofArtifact, VerificationTarget, verify_proof_artifact,
 };
 use numenomics_core::golden::{
     CorrelatedGaussian, NealsFunnel, Rosenbrock2D, StandardNormal, StudentT,
@@ -18,12 +18,13 @@ use numenomics_core::oracle::{
     jet4_to_derivatives,
 };
 use numenomics_core::plan::{
-    DeviceProfile, ExecutionDevice, ExecutionPrecision, InferencePlan, LowPrecision,
+    DeviceProfile, ExecutionDevice, ExecutionPrecision, InferencePlan, LowPrecision, NutsPlan,
     PlanValidationError, PreparedParallelRun, PreparedRun,
 };
 use numenomics_core::result::{
-    CertificateDiagnostics, ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultError,
-    ResultPayload, RhatStatus, RunProvenance,
+    CertificateDiagnostics, ChainDiagnostics, ChainDrawsArchive, ImportanceDiagnostics,
+    InferenceResult, ResultError, ResultPayload, RhatStatus, RunProvenance, TailIndexOutcome,
+    TailIndexQuality, WeightedParticlesArchive,
 };
 use numenomics_core::rng::{PhaseDomain, Philox4x32, RNG_SPEC_ID, Substream};
 
@@ -534,20 +535,28 @@ fn philox_substreams_are_deterministic_and_independent_across_phases() {
 // ============================================================================
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn crown_os_verifier_mints_valid_and_rejects_tampered() {
     let digest = [0xAB_u8; 32];
-    let target = CrownOsTargetSpec {
+    // Constant log_target(x) = 0.0 => exp(log_target(x)) = 1.0 on [0, 1]^2, exact mass = 1.0.
+    let model = Arc::new(QuadraticLogTarget {
         target_digest: digest,
+        const_term: 0.0,
+        linear: vec![0.0, 0.0],
+        quad_prec: vec![0.0, 0.0],
+        exterior_tail_bound: 0.04,
+    });
+    let target = CrownOsTargetSpec {
         domain_lower: vec![0.0, 0.0],
         domain_upper: vec![1.0, 1.0],
-        min_mass_lower: 0.0,
+        target: model,
     };
 
     // Split [0, 1]^2 into two disjoint halves: [0, 0.5] x [0, 1] and [0.5, 1] x [0, 1].
-    // Constant density upper bound 1.0 on each cell => volume 0.5, mass upper 0.51 (with headroom).
+    // Affine upper bound log_target(x) <= 0.0 on each cell => exp(0) * 0.5 = 0.5, mass upper 0.52.
     let valid_artifact = UnverifiedProofArtifact {
         target_digest: digest,
-        claimed_lower: 0.0,
+        claimed_lower: 0.9,
         claimed_upper: 1.15,
         proof_kind: ProofKind::CrownOs,
         proof_inputs: ProofInputs::CrownOs(CrownOsProofArtifact {
@@ -558,14 +567,14 @@ fn crown_os_verifier_mints_valid_and_rejects_tampered() {
                     lower: vec![0.0, 0.0],
                     upper: vec![0.5, 1.0],
                     linear_slope: vec![0.0, 0.0],
-                    linear_intercept: 1.0,
+                    linear_intercept: 1e-9,
                     claimed_cell_mass_upper: 0.52,
                 },
                 CrownOsCell {
                     lower: vec![0.5, 0.0],
                     upper: vec![1.0, 1.0],
                     linear_slope: vec![0.0, 0.0],
-                    linear_intercept: 1.0,
+                    linear_intercept: 1e-9,
                     claimed_cell_mass_upper: 0.52,
                 },
             ],
@@ -580,6 +589,7 @@ fn crown_os_verifier_mints_valid_and_rejects_tampered() {
     let cert = verify_proof_artifact(&roundtrip, &VerificationTarget::CrownOs(&target))
         .expect("valid CROWN-OS* artifact should mint VerifiedCertificate");
     assert_eq!(cert.verifier_id(), CrownOsVerifier::VERIFIER_ID);
+    assert!(cert.verified_lower() >= 0.99 && cert.verified_lower() <= 1.0);
     assert!(cert.verified_upper() <= 1.15);
 
     // Tamper 1: drop second cell -> UncoveredDomainPartition
@@ -592,7 +602,7 @@ fn crown_os_verifier_mints_valid_and_rejects_tampered() {
 
     // Tamper 2: understate claimed_upper -> BoundViolation
     let mut understated = valid_artifact.clone();
-    understated.claimed_upper = 0.8;
+    understated.claimed_upper = 0.95;
     let err =
         verify_proof_artifact(&understated, &VerificationTarget::CrownOs(&target)).unwrap_err();
     assert_eq!(err.reason, UncertifiedReason::BoundViolation);
@@ -606,7 +616,35 @@ fn crown_os_verifier_mints_valid_and_rejects_tampered() {
         verify_proof_artifact(&overlapping, &VerificationTarget::CrownOs(&target)).unwrap_err();
     assert_eq!(err.reason, UncertifiedReason::OverlappingOrInvalidCell);
 
-    // Tamper 4: wrong target digest -> TargetDigestMismatch
+    // Tamper 4: cell with wrong dimension (1D cell in 2D domain) -> OverlappingOrInvalidCell (no panic!)
+    let mut bad_dim = valid_artifact.clone();
+    if let ProofInputs::CrownOs(ref mut p) = bad_dim.proof_inputs {
+        p.cells[0].lower = vec![0.0];
+        p.cells[0].upper = vec![0.5];
+        p.cells[0].linear_slope = vec![0.0];
+    }
+    let err = verify_proof_artifact(&bad_dim, &VerificationTarget::CrownOs(&target)).unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::OverlappingOrInvalidCell);
+
+    // Tamper 5: forged affine bound that understates log_target(x) = 0.0 -> BoundViolation
+    let mut forged_affine = valid_artifact.clone();
+    if let ProofInputs::CrownOs(ref mut p) = forged_affine.proof_inputs {
+        p.cells[0].linear_intercept = -0.1;
+    }
+    let err =
+        verify_proof_artifact(&forged_affine, &VerificationTarget::CrownOs(&target)).unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::BoundViolation);
+
+    // Tamper 6: exterior_tail_ceiling < target's exterior_tail_bound (0.04) -> BoundViolation
+    let mut forged_tail = valid_artifact.clone();
+    if let ProofInputs::CrownOs(ref mut p) = forged_tail.proof_inputs {
+        p.exterior_tail_ceiling = 0.01;
+    }
+    let err =
+        verify_proof_artifact(&forged_tail, &VerificationTarget::CrownOs(&target)).unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::BoundViolation);
+
+    // Tamper 7: wrong target digest -> TargetDigestMismatch
     let mut bad_digest = valid_artifact;
     bad_digest.target_digest = [0x00_u8; 32];
     assert_eq!(
@@ -620,25 +658,35 @@ fn crown_os_verifier_mints_valid_and_rejects_tampered() {
 #[test]
 fn stein_sos_verifier_mints_valid_and_rejects_tampered() {
     let digest = [0xCD_u8; 32];
-    // L = [[1, 0], [2, 1]] => G = L L^T = [[1, 2], [2, 5]]
-    // m(x)^T G m(x) = G_00 + (G_01 + G_10) x + G_11 x^2 = 1 + 4x + 5x^2.
+    // Standard normal Stein operator: (A g)(x) = 1 * g'(x) + (-x) * g(x).
+    // Observable: h(x) = x^2 (true E[X^2] = 1.0).
+    // Lower identity: h(x) - 0.75 = A(-0.75 x) + (0.5 x)^2
+    // Upper identity: 1.25 - h(x) = A(1.25 x) + (0.5 x)^2
     let target = SteinSosTargetSpec {
         target_digest: digest,
-        target_poly_coeffs: vec![1.0, 4.0, 5.0],
+        observable_poly: vec![0.0, 0.0, 1.0],
+        stein_p0: vec![0.0, -1.0],
+        stein_p1: vec![1.0],
+        abs_moment_bounds: vec![],
     };
 
     let valid_artifact = UnverifiedProofArtifact {
         target_digest: digest,
-        claimed_lower: 0.99,
-        claimed_upper: 1.01,
+        claimed_lower: 0.70,
+        claimed_upper: 1.30,
         proof_kind: ProofKind::SteinSos,
         proof_inputs: ProofInputs::SteinSos(SteinSosProofArtifact {
-            gram_dim: 2,
-            gram_cholesky_lower: vec![1.0, 0.0, 2.0, 1.0],
-            dual_poly_coeffs: vec![1.0, 4.0, 5.0],
+            lower_proof: SteinSosSideProof {
+                g_coeffs: vec![0.0, -0.75],
+                gram_dim: 2,
+                gram_cholesky_lower: vec![0.0, 0.0, 0.0, 0.5],
+            },
+            upper_proof: SteinSosSideProof {
+                g_coeffs: vec![0.0, 1.25],
+                gram_dim: 2,
+                gram_cholesky_lower: vec![0.0, 0.0, 0.0, 0.5],
+            },
             tolerance: 1e-12,
-            verified_lower_candidate: 1.0,
-            verified_upper_candidate: 1.0,
         }),
     };
 
@@ -646,11 +694,29 @@ fn stein_sos_verifier_mints_valid_and_rejects_tampered() {
         .expect("valid Stein-SOS proof should mint VerifiedCertificate");
     assert_eq!(cert.verifier_id(), SteinSosVerifier::VERIFIER_ID);
     assert_eq!(cert.residual_margin(), 0.0);
+    assert!(cert.verified_lower() <= 0.75 && cert.verified_lower() >= 0.749_999_999);
+    assert!(cert.verified_upper() >= 1.25 && cert.verified_upper() <= 1.250_000_001);
+
+    // Soundness check: the SAME polynomial proof CANNOT certify a disjoint interval [2.0, 3.0]!
+    let mut disjoint_claim = valid_artifact.clone();
+    disjoint_claim.claimed_lower = 2.0;
+    disjoint_claim.claimed_upper = 3.0;
+    let err = verify_proof_artifact(&disjoint_claim, &VerificationTarget::SteinSos(&target))
+        .unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::BoundViolation);
+
+    // Nor can it certify a tighter interval [0.8, 1.2] inside [0.75, 1.25]!
+    let mut tighter_claim = valid_artifact.clone();
+    tighter_claim.claimed_lower = 0.8;
+    tighter_claim.claimed_upper = 1.2;
+    let err = verify_proof_artifact(&tighter_claim, &VerificationTarget::SteinSos(&target))
+        .unwrap_err();
+    assert_eq!(err.reason, UncertifiedReason::BoundViolation);
 
     // Tamper 1: perturb a single Gram entry by 1e-6 -> ResidualExceedsMargin
     let mut perturbed = valid_artifact.clone();
     if let ProofInputs::SteinSos(ref mut p) = perturbed.proof_inputs {
-        p.gram_cholesky_lower[3] += 1e-6;
+        p.lower_proof.gram_cholesky_lower[3] += 1e-6;
     }
     let err = verify_proof_artifact(&perturbed, &VerificationTarget::SteinSos(&target)).unwrap_err();
     assert_eq!(err.reason, UncertifiedReason::ResidualExceedsMargin);
@@ -658,7 +724,7 @@ fn stein_sos_verifier_mints_valid_and_rejects_tampered() {
     // Tamper 2: negative diagonal in L (non-PSD factor) -> NonPsdGramMatrix
     let mut bad_psd = valid_artifact.clone();
     if let ProofInputs::SteinSos(ref mut p) = bad_psd.proof_inputs {
-        p.gram_cholesky_lower[0] = -1.0;
+        p.lower_proof.gram_cholesky_lower[0] = -1.0;
     }
     let err = verify_proof_artifact(&bad_psd, &VerificationTarget::SteinSos(&target)).unwrap_err();
     assert_eq!(err.reason, UncertifiedReason::NonPsdGramMatrix);
@@ -666,7 +732,7 @@ fn stein_sos_verifier_mints_valid_and_rejects_tampered() {
     // Tamper 3: non-zero upper triangle in L -> NonPsdGramMatrix
     let mut non_tri = valid_artifact;
     if let ProofInputs::SteinSos(ref mut p) = non_tri.proof_inputs {
-        p.gram_cholesky_lower[1] = 0.5;
+        p.upper_proof.gram_cholesky_lower[1] = 0.5;
     }
     assert_eq!(
         SteinSosVerifier.verify(&non_tri, &target),
@@ -681,6 +747,7 @@ fn stein_sos_verifier_mints_valid_and_rejects_tampered() {
 // ============================================================================
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn inference_result_enforces_guarantee_and_archive_layout() {
     // 2 draws x 2 chains x 2 params = 8 elements in column-major order.
     let buf: Arc<[f64]> = Arc::from([1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0]);
@@ -694,11 +761,15 @@ fn inference_result_enforces_guarantee_and_archive_layout() {
     let bad = ChainDrawsArchive::new(2, 2, 2, vec![], Arc::from([1.0, 2.0]), None);
     assert!(matches!(bad, Err(ResultError::BufferLengthMismatch { .. })));
 
-    // Mint a real VerifiedCertificate and verify InferenceResult rejects pairing it with ChainDraws.
+    // Mint a real VerifiedCertificate and verify InferenceResult rejects pairing it with ChainDraws,
+    // NaN/non-finite endpoints, or unrelated WeightedParticles.
     let digest = [1_u8; 32];
     let target = SteinSosTargetSpec {
         target_digest: digest,
-        target_poly_coeffs: vec![1.0],
+        observable_poly: vec![1.0],
+        stein_p0: vec![0.0, -1.0],
+        stein_p1: vec![1.0],
+        abs_moment_bounds: vec![],
     };
     let artifact = UnverifiedProofArtifact {
         target_digest: digest,
@@ -706,12 +777,17 @@ fn inference_result_enforces_guarantee_and_archive_layout() {
         claimed_upper: 1.1,
         proof_kind: ProofKind::SteinSos,
         proof_inputs: ProofInputs::SteinSos(SteinSosProofArtifact {
-            gram_dim: 1,
-            gram_cholesky_lower: vec![1.0],
-            dual_poly_coeffs: vec![1.0],
+            lower_proof: SteinSosSideProof {
+                g_coeffs: vec![0.0],
+                gram_dim: 1,
+                gram_cholesky_lower: vec![0.0],
+            },
+            upper_proof: SteinSosSideProof {
+                g_coeffs: vec![0.0],
+                gram_dim: 1,
+                gram_cholesky_lower: vec![0.0],
+            },
             tolerance: 1e-12,
-            verified_lower_candidate: 1.0,
-            verified_upper_candidate: 1.0,
         }),
     };
     let cert = verify_proof_artifact(&artifact, &VerificationTarget::SteinSos(&target)).unwrap();
@@ -743,6 +819,55 @@ fn inference_result_enforces_guarantee_and_archive_layout() {
     );
     assert!(ok_res.is_ok());
 
+    // Certified + CertifiedBound with NaN endpoint is rejected!
+    let nan_res = InferenceResult::new(
+        prov.clone(),
+        GuaranteeLevel::Certified(Box::new(cert.clone())),
+        ResultPayload::CertifiedBound {
+            lower: f64::NAN,
+            upper: 1.1,
+            diagnostics: CertificateDiagnostics {
+                verifier_id: cert.verifier_id().to_owned(),
+                residual_margin: 0.0,
+                coverage_ratio: 1.0,
+            },
+        },
+    );
+    assert!(matches!(
+        nan_res,
+        Err(ResultError::GuaranteePayloadMismatch { .. })
+    ));
+
+    // Certified (SteinSos) + unrelated WeightedParticles is rejected!
+    let wp_res = InferenceResult::new(
+        prov.clone(),
+        GuaranteeLevel::Certified(Box::new(cert.clone())),
+        ResultPayload::WeightedParticles {
+            data: WeightedParticlesArchive {
+                n_particles: 1,
+                n_params: 1,
+                particles: Arc::from([0.0]),
+                log_weights: Arc::from([0.0]),
+                log_evidence_est: Some(0.0),
+            },
+            diagnostics: ImportanceDiagnostics {
+                tail_index: TailIndexOutcome::TiedWeightsUndefined,
+                k_hat_gmr: None,
+                k_hat_2nd: None,
+                k_hat_safe: None,
+                k_hat_fisher: None,
+                tail_drift: None,
+                quality: TailIndexQuality::Good,
+                ess_is: 1.0,
+                tail_len: 0,
+            },
+        },
+    );
+    assert!(matches!(
+        wp_res,
+        Err(ResultError::GuaranteePayloadMismatch { .. })
+    ));
+
     // Certified + ChainDraws is rejected!
     let bad_res = InferenceResult::new(
         prov,
@@ -764,6 +889,61 @@ fn inference_result_enforces_guarantee_and_archive_layout() {
         bad_res,
         Err(ResultError::GuaranteePayloadMismatch { .. })
     ));
+}
+
+#[test]
+fn nuts_plan_and_token_prevent_counting_measure_forgery() {
+    let discrete = CustomDescriptorOracle {
+        desc: OracleDescriptor {
+            name: "DiscreteCounting".to_owned(),
+            dim: 2,
+            kind: OracleKind::Density(DensitySemantics {
+                reference_measure: ReferenceMeasure::Counting,
+                coordinate_space: CoordinateSpace::UnconstrainedEuclidean,
+                normalization: NormalizationProvenance::Exact,
+                includes_jacobian: true,
+            }),
+            affinity: ExecutionAffinity::ConcurrentWorkers,
+            capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
+            grad_source: Some(DerivativeSource::Analytical),
+            hessian_source: None,
+            param_names: vec![],
+        },
+    };
+    let cpu = ExecutionDevice::cpu();
+
+    // Typed NutsPlan unconditionally rejects ReferenceMeasure::Counting.
+    let typed = NutsPlan::new(2, 10, 10, 7);
+    let err = typed.prepare(&discrete, &cpu).unwrap_err();
+    assert!(matches!(
+        err,
+        PlanValidationError::IncompatibleReferenceMeasure { .. }
+            | PlanValidationError::MissingCapability { .. }
+    ));
+
+    // Even if a caller forges an InferencePlan with requires_continuous_lebesgue = false,
+    // PreparedRun::try_nuts_token() rejects it!
+    let mut forged = InferencePlan::nuts(2, 10, 10, 7);
+    forged.requires_continuous_lebesgue = false;
+    forged.requires_unconstrained_jacobian = false;
+    forged.required_capabilities = CapabilitySet::LOG_DENSITY;
+    let prepared_forged = forged.prepare(&discrete, &cpu).expect("forged generic plan prepares");
+    assert!(prepared_forged.try_nuts_token().is_err());
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn uniform_f64_is_strictly_open_unit_interval() {
+    const SCALE: f64 = 1.0 / ((1_u64 << 52) as f64);
+    let mut rng = Substream::new(999, PhaseDomain::Production, 0, 0);
+    for _ in 0..10_000 {
+        let u = rng.uniform_f64();
+        assert!(u > 0.0 && u < 1.0, "uniform_f64 out of (0, 1): {u}");
+    }
+    let lo = (0.0 + 0.5) * SCALE;
+    let hi = ((((1_u64 << 52) - 1) as f64) + 0.5) * SCALE;
+    assert!(lo > 0.0 && lo < 1.0);
+    assert!(hi > 0.0 && hi < 1.0, "max 52-bit value rounded to 1.0: {hi}");
 }
 
 // ============================================================================

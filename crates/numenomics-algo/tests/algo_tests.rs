@@ -10,14 +10,17 @@ use numenomics_algo::coalescence::{
     CoalescenceConfig, glynn_rhee_from_stored_path, run_coalescence_local,
     run_coalescence_traced_replicate,
 };
-use numenomics_algo::importance::{ImportanceConfig, ProposalDist, run_importance_local};
+use numenomics_algo::importance::{
+    ImportanceConfig, ProposalDist, run_importance_defensive, run_importance_local,
+};
 use numenomics_algo::jet_sheaf::{
     AffineChartSpec, JetSheafConfig, run_jet_sheaf_fd_fallback, run_jet_sheaf_local,
 };
 use numenomics_algo::levy_curl::{
-    LevyCurlConfig, fit_levy_curl_plan, run_levy_curl_with_plan, summarize_levy_curl_evidence,
+    FittedTransportPlan, LevyCurlConfig, fit_levy_curl_plan, run_levy_curl_with_plan,
+    summarize_levy_curl_evidence,
 };
-use numenomics_algo::nuts::run_nuts_local;
+use numenomics_algo::nuts::{NutsConfig, run_nuts_local, run_nuts_local_with_config};
 use numenomics_algo::polished_inla::{
     PartitionMode, PolishedInlaConfig, run_polished_inla_hessian, run_polished_inla_local,
 };
@@ -520,14 +523,15 @@ fn paper10_coalescence_exact_meeting_unbiased_mean_and_streaming_stored_equivale
     assert_eq!(data.completion_status, CompletionStatus::AllMet);
     assert!(diagnostics.all_met);
     assert_eq!(diagnostics.n_censored, 0);
+    let mean = diagnostics.estimate_mean.expect("AllMet must have Some(estimate_mean)");
+    let se = diagnostics.replicate_se.expect("AllMet with 64 replicates must have Some(replicate_se)");
     assert!(
-        diagnostics.estimate_mean.abs() < 3.5 * diagnostics.replicate_se + 0.05,
-        "mean={}, se={}",
-        diagnostics.estimate_mean,
-        diagnostics.replicate_se
+        mean.abs() < 3.5 * se + 0.05,
+        "mean={mean}, se={se}"
     );
 
-    // 6c. Verify explicit censoring honesty when max_steps is too small to meet.
+    // 6c. Verify explicit censoring honesty when max_steps is too small to meet:
+    // MUST preserve ResumablePairState and NEVER emit a biased unbiased-mean/SE!
     let tiny_cfg = CoalescenceConfig {
         lag: 2,
         window_start: 2,
@@ -552,5 +556,167 @@ fn paper10_coalescence_exact_meeting_unbiased_mean_and_streaming_stored_equivale
         CompletionStatus::CensoredWithResumableState { unfinished_pairs } if unfinished_pairs > 0
     ));
     assert!(!c_diag.all_met);
-    assert_eq!(c_data.replicates.len(), 6); // unfinished pairs are NEVER silently discarded
+    assert_eq!(c_data.replicates.len(), 6);
+    assert!(c_diag.estimate_mean.is_none(), "censored run must NOT emit biased estimate_mean");
+    assert!(c_diag.replicate_se.is_none(), "censored run must NOT emit biased replicate_se");
+    assert_eq!(
+        c_data.resumable_states.len(),
+        c_diag.n_censored,
+        "every censored pair must preserve its ResumablePairState"
+    );
+    for st in &c_data.resumable_states {
+        assert_eq!(st.x.len(), 2);
+        assert_eq!(st.y.len(), 2);
+        assert!(st.step >= tiny_cfg.lag);
+        assert_eq!(st.next_substream_step, (st.step + 3) as u64);
+    }
+}
+
+#[test]
+fn polished_inla_imh_polish_resets_weights_uniform_and_preserves_pre_polish_evidence() {
+    let target = CorrelatedGaussian::bivariate([0.5, -0.5], 0.6).unwrap();
+    let plan = InferencePlan::weighted_importance(120, 42);
+    let cfg = PolishedInlaConfig {
+        // Force IMH polish to trigger unconditionally so we verify post-polish uniform weights.
+        polish_k_threshold: -10.0,
+        ..PolishedInlaConfig::default()
+    };
+    let prepared = plan.prepare(&target, &ExecutionDevice::cpu()).unwrap();
+    let res = run_polished_inla_local(prepared, &cfg).unwrap();
+    let ResultPayload::WeightedParticles { data, .. } = res.payload() else {
+        panic!("expected WeightedParticles");
+    };
+    assert!(
+        data.log_weights.iter().all(|&lw| lw == 0.0),
+        "post-IMH-polish log_weights must be uniform 0.0"
+    );
+    assert!(
+        data.log_evidence_est.is_some_and(f64::is_finite),
+        "pre-polish IS log_evidence_est must be preserved"
+    );
+}
+
+struct FailingProposalOracle;
+struct FailingProposalEval {
+    calls: usize,
+}
+impl DensityEvaluator for FailingProposalEval {
+    fn dim(&self) -> usize {
+        2
+    }
+    fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+        let lp = -0.5 * theta.iter().map(|x| x * x).sum::<f64>();
+        Ok(EvalOutcome::Finite(lp))
+    }
+}
+impl GradEvaluator for FailingProposalEval {
+    fn log_density_grad(
+        &mut self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        self.calls += 1;
+        if self.calls == 2 {
+            return Err(OracleError::BackendFailure {
+                message: "injected fatal backend failure".to_owned(),
+            });
+        }
+        for (g, &x) in grad_out.iter_mut().zip(theta.iter()) {
+            *g = -x;
+        }
+        let lp = -0.5 * theta.iter().map(|x| x * x).sum::<f64>();
+        Ok(EvalOutcome::Finite(lp))
+    }
+}
+impl LocalOracle for FailingProposalOracle {
+    fn descriptor(&self) -> OracleDescriptor {
+        StandardNormal::new(2).descriptor()
+    }
+}
+impl DensityOracle for FailingProposalOracle {
+    type Evaluator<'a> = FailingProposalEval;
+    fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+        Ok(FailingProposalEval { calls: 0 })
+    }
+}
+
+struct KnownRelativeOracle(StandardNormal);
+impl LocalOracle for KnownRelativeOracle {
+    fn descriptor(&self) -> OracleDescriptor {
+        let mut d = self.0.descriptor();
+        if let OracleKind::Density(ref mut semantics) = d.kind {
+            semantics.normalization =
+                numenomics_core::oracle::NormalizationProvenance::KnownRelative {
+                    ref_id: "test-family".to_owned(),
+                };
+        }
+        d
+    }
+}
+impl DensityOracle for KnownRelativeOracle {
+    type Evaluator<'a> = <StandardNormal as DensityOracle>::Evaluator<'a>;
+    fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+        self.0.acquire_evaluator()
+    }
+}
+
+#[test]
+fn levy_curl_rejects_invalid_schedule_and_propagates_backend_failure() {
+    let target = StandardNormal::new(2);
+    let plan = InferencePlan::nuts(1, 0, 8, 123);
+    let prepared = plan.prepare(&target, &ExecutionDevice::cpu()).unwrap();
+
+    // Invalid schedule [0.0, 0.0] must be rejected with DomainError.
+    let bad_plan = FittedTransportPlan {
+        dim: 2,
+        alpha: 1.85,
+        betas: vec![0.0, 0.0],
+        step_sizes: vec![0.2],
+        curl_matrix: vec![0.0; 4],
+        base_mean: vec![0.0, 0.0],
+        base_scale: vec![1.0, 1.0],
+    };
+    let err = run_levy_curl_with_plan(prepared, &bad_plan).unwrap_err();
+    assert!(matches!(err, OracleError::DomainError { .. }));
+
+    // BackendFailure inside proposal evaluation must propagate immediately (never swallowed).
+    let valid_plan = FittedTransportPlan {
+        dim: 2,
+        alpha: 2.0,
+        betas: vec![0.0, 0.5, 1.0],
+        step_sizes: vec![0.2, 0.2],
+        curl_matrix: vec![0.0; 4],
+        base_mean: vec![0.0, 0.0],
+        base_scale: vec![1.0, 1.0],
+    };
+    let failing = FailingProposalOracle;
+    let prep_fail = plan.prepare(&failing, &ExecutionDevice::cpu()).unwrap();
+    let err = run_levy_curl_with_plan(prep_fail, &valid_plan).unwrap_err();
+    assert!(matches!(err, OracleError::BackendFailure { .. }));
+}
+
+#[test]
+fn nuts_rejects_zero_max_tree_depth_and_known_relative_omits_absolute_evidence() {
+    let target = StandardNormal::new(2);
+    let plan = InferencePlan::nuts(1, 5, 5, 7);
+    let prepared = plan.prepare(&target, &ExecutionDevice::cpu()).unwrap();
+    let bad_cfg = NutsConfig {
+        max_tree_depth: 0,
+        ..NutsConfig::default()
+    };
+    let err = run_nuts_local_with_config(prepared, &bad_cfg).unwrap_err();
+    assert!(matches!(err, OracleError::DomainError { .. }));
+
+    // KnownRelative normalization provenance must NOT populate absolute log_evidence_est!
+    let rel_oracle = KnownRelativeOracle(StandardNormal::new(2));
+    let is_plan = InferencePlan::weighted_importance(40, 11);
+    let prep_rel = is_plan.prepare(&rel_oracle, &ExecutionDevice::cpu()).unwrap();
+    let res_rel = run_importance_defensive(prep_rel).unwrap();
+    let ResultPayload::WeightedParticles { data, .. } = res_rel.payload() else {
+        panic!("expected WeightedParticles");
+    };
+    assert!(
+        data.log_evidence_est.is_none(),
+        "KnownRelative oracle must NOT populate absolute log_evidence_est"
+    );
 }

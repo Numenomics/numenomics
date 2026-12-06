@@ -14,7 +14,8 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::plan::{ExecutionDevice, InferencePlan, PreparedRun};
 use numenomics_core::result::{
-    CompletionStatus, InferenceResult, ResultPayload, SignedReplicateArchive, UnbiasedDiagnostics,
+    CompletionStatus, InferenceResult, ResumablePairState, ResultPayload, SignedReplicateArchive,
+    UnbiasedDiagnostics,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
 use serde::{Deserialize, Serialize};
@@ -66,13 +67,26 @@ impl Default for CoalescenceConfig {
     }
 }
 
+/// Outcome of a single `L`-lag coupled replicate.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoalescenceReplicateOutcome {
+    /// Unbiased signed Glynn–Rhee replicate value (`Some` iff the pair met before `max_steps`).
+    pub estimate: Option<f64>,
+    /// Exact meeting time `tau`, or `None` if censored at `max_steps`.
+    pub meeting_time: Option<u64>,
+    /// Resumable pair state (`Some` iff the pair was censored at `max_steps`).
+    pub resumable: Option<ResumablePairState>,
+}
+
 /// Resumable trace output of a single coupled replicate (used to verify streaming == stored-path).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoupledReplicateTrace {
-    /// Streaming Glynn–Rhee signed replicate value.
+    /// Streaming Glynn–Rhee signed replicate value (partial if `meeting_time.is_none()`).
     pub streaming_estimate: f64,
     /// Exact meeting time `tau` (step index `s >= lag` where `X_s == Y_{s - lag}`), or `None` if censored.
     pub meeting_time: Option<u64>,
+    /// Resumable pair state populated when `meeting_time.is_none()`.
+    pub resumable: Option<ResumablePairState>,
     /// Stored trajectory `X_0, X_1, ..., X_T`.
     pub x_path: Vec<Vec<f64>>,
     /// Stored trajectory `Y_0, Y_1, ..., Y_{T - lag}`.
@@ -521,9 +535,23 @@ where
         }
     }
 
+    let resumable = if meeting_time.is_none() {
+        Some(ResumablePairState {
+            replicate_id,
+            x: x.theta,
+            y: y.theta,
+            step: s,
+            partial_estimate: estimate,
+            next_substream_step: (s + 3) as u64,
+        })
+    } else {
+        None
+    };
+
     Ok(CoupledReplicateTrace {
         streaming_estimate: estimate,
         meeting_time,
+        resumable,
         x_path,
         y_path,
     })
@@ -576,7 +604,7 @@ pub fn run_coalescence_replicate<E, F>(
     seed: u64,
     config: &CoalescenceConfig,
     observable: &F,
-) -> Result<(f64, Option<u64>), OracleError>
+) -> Result<CoalescenceReplicateOutcome, OracleError>
 where
     E: GradEvaluator,
     F: Fn(&[f64]) -> f64,
@@ -587,11 +615,24 @@ where
         });
     }
     let trace = run_single_replicate(eval, dim, replicate_id, seed, config, observable, false)?;
-    Ok((trace.streaming_estimate, trace.meeting_time))
+    let estimate = if trace.meeting_time.is_some() {
+        Some(trace.streaming_estimate)
+    } else {
+        None
+    };
+    Ok(CoalescenceReplicateOutcome {
+        estimate,
+        meeting_time: trace.meeting_time,
+        resumable: trace.resumable,
+    })
 }
 
-/// Assemble per-replicate `(streaming_estimate, meeting_time)` tuples in deterministic
-/// replicate-index order into a canonical [`InferenceResult`].
+/// Assemble per-replicate [`CoalescenceReplicateOutcome`]s in deterministic replicate-index order
+/// into a canonical [`InferenceResult`].
+///
+/// Whenever any replicate is censored (`meeting_time.is_none()`), its [`ResumablePairState`] is
+/// preserved in [`SignedReplicateArchive::resumable_states`] and `estimate_mean` / `replicate_se`
+/// are set to `None` so truncated pairs are NEVER folded into an unbiased summary.
 ///
 /// # Errors
 /// Returns [`OracleError::BackendFailure`] if result construction fails.
@@ -601,35 +642,45 @@ pub fn assemble_coalescence_result(
     device: &ExecutionDevice,
     plan: &InferencePlan,
     config: &CoalescenceConfig,
-    replicate_outputs: &[(f64, Option<u64>)],
+    replicate_outputs: &[CoalescenceReplicateOutcome],
 ) -> Result<InferenceResult, OracleError> {
     let n_replicates = replicate_outputs.len();
     let mut replicates = Vec::with_capacity(n_replicates);
     let mut meeting_times = Vec::with_capacity(n_replicates);
+    let mut resumable_states = Vec::new();
     let mut n_censored = 0_usize;
     let mut max_meeting_time: Option<u64> = None;
 
-    for &(est, tau_opt) in replicate_outputs {
-        replicates.push(est);
-        if let Some(tau) = tau_opt {
+    for out in replicate_outputs {
+        if let (Some(est), Some(tau)) = (out.estimate, out.meeting_time) {
+            replicates.push(est);
             max_meeting_time = Some(max_meeting_time.map_or(tau, |cur| cur.max(tau)));
         } else {
+            replicates.push(f64::NAN);
             n_censored += 1;
+            if let Some(ref st) = out.resumable {
+                resumable_states.push(st.clone());
+            }
         }
-        meeting_times.push(tau_opt);
+        meeting_times.push(out.meeting_time);
     }
 
-    let n_f = n_replicates as f64;
-    let estimate_mean = replicates.iter().sum::<f64>() / n_f;
-    let replicate_se = if n_replicates > 1 {
-        let var = replicates
-            .iter()
-            .map(|&v| (v - estimate_mean) * (v - estimate_mean))
-            .sum::<f64>()
-            / (n_f - 1.0);
-        (var / n_f).sqrt()
+    let (estimate_mean, replicate_se) = if n_censored == 0 && n_replicates > 0 {
+        let n_f = n_replicates as f64;
+        let mean = replicates.iter().sum::<f64>() / n_f;
+        let se = if n_replicates > 1 {
+            let var = replicates
+                .iter()
+                .map(|&v| (v - mean) * (v - mean))
+                .sum::<f64>()
+                / (n_f - 1.0);
+            Some((var / n_f).sqrt())
+        } else {
+            None
+        };
+        (Some(mean), se)
     } else {
-        f64::NAN
+        (None, None)
     };
 
     let completion_status = if n_censored == 0 {
@@ -648,6 +699,7 @@ pub fn assemble_coalescence_result(
         replicates,
         meeting_times,
         completion_status,
+        resumable_states,
     };
 
     let diagnostics = UnbiasedDiagnostics {

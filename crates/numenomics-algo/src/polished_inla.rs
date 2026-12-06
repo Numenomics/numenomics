@@ -420,6 +420,19 @@ where
         TailIndexOutcome::TiedWeightsUndefined => false,
     } || hz.quality == TailIndexQuality::Fail && hz.k_hat.is_some();
 
+    // Compute pre-polish IS log-evidence BEFORE IMH polish resets weights to uniform.
+    let report_evidence = can_report_evidence(&desc);
+    let log_evidence_est = if report_evidence {
+        let lse = log_sum_exp(&log_weights);
+        if lse.is_finite() {
+            Some(lse - (n_particles as f64).ln())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut imh_accept_rate = None;
     if needs_polish && n_particles > 0 {
         let mut cur_theta = vec![0.0; dim];
@@ -451,20 +464,11 @@ where
             }
             particles[i * dim..(i + 1) * dim].copy_from_slice(&cur_theta);
         }
+        // IMH polish replaces particles with unweighted MCMC draws; reset log-weights to uniform 0.0
+        // while preserving the pre-polish IS `log_evidence_est` separately.
+        log_weights.fill(0.0);
         imh_accept_rate = Some((accepted as f64) / (n_particles as f64));
     }
-
-    let report_evidence = can_report_evidence(&desc);
-    let log_evidence_est = if report_evidence {
-        let lse = log_sum_exp(&log_weights);
-        if lse.is_finite() {
-            Some(lse - (n_particles as f64).ln())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     let mut notes = vec![
         "algorithm=Paper08-PolishedBlackBoxINLA".to_owned(),

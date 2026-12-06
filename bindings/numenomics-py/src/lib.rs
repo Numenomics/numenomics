@@ -113,6 +113,16 @@ fn arc_2d_to_readonly_numpy<'py>(
     n_rows: usize,
     n_cols: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let expected = n_rows
+        .checked_mul(n_cols)
+        .ok_or_else(|| PyValueError::new_err("2D array shape overflow"))?;
+    if arc.len() != expected {
+        return Err(PyValueError::new_err(format!(
+            "2D buffer length {} does not match shape [{n_rows}, {n_cols}]",
+            arc.len()
+        )));
+    }
+
     let data_ptr = arc.as_ptr() as *mut c_void;
     let capsule = PyCapsule::new_with_value(py, arc, c"numenomics.arc_f64")?;
 

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::cert::GuaranteeLevel;
+use crate::cert::{CrownOsVerifier, GuaranteeLevel};
 use crate::plan::{DeviceProfile, ExecutionPrecision};
 
 /// Error returned when constructing an archive or [`InferenceResult`] with inconsistent invariants.
@@ -263,6 +263,23 @@ pub enum CompletionStatus {
     },
 }
 
+/// Resumable state for a Paper 10 coupled pair that hit `max_steps` before coalescing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ResumablePairState {
+    /// Zero-based replicate index.
+    pub replicate_id: u32,
+    /// Current state of the leading chain `X_s`.
+    pub x: Vec<f64>,
+    /// Current state of the lagging chain `Y_{s - lag}`.
+    pub y: Vec<f64>,
+    /// Coupled step index `s` reached before censoring.
+    pub step: usize,
+    /// Partial Glynn–Rhee streaming sum accumulated up to `step`.
+    pub partial_estimate: f64,
+    /// Next `Philox-4x32-10` substream step index to resume from.
+    pub next_substream_step: u64,
+}
+
 /// Lagged coupled-chain signed replicate archive (Paper 10).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SignedReplicateArchive {
@@ -274,21 +291,24 @@ pub struct SignedReplicateArchive {
     pub window_start: usize,
     /// Averaging window end `m`.
     pub window_end: usize,
-    /// Signed Glynn–Rhee replicate values.
+    /// Signed Glynn–Rhee replicate values (`f64::NAN` for censored pairs).
     pub replicates: Vec<f64>,
     /// Meeting time `tau_r` for each replicate (`None` if censored).
     pub meeting_times: Vec<Option<u64>>,
     /// Explicit completion / censoring status.
     pub completion_status: CompletionStatus,
+    /// Resumable states for any censored pairs that hit `max_steps` without coalescing.
+    #[serde(default)]
+    pub resumable_states: Vec<ResumablePairState>,
 }
 
 /// Diagnostics for signed unbiased coupled-chain estimates (Paper 10).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UnbiasedDiagnostics {
-    /// Mean across signed replicates.
-    pub estimate_mean: f64,
-    /// Standard error across replicates.
-    pub replicate_se: f64,
+    /// Unbiased mean across signed replicates (`None` whenever any replicate is censored).
+    pub estimate_mean: Option<f64>,
+    /// Standard error across replicates (`None` whenever any replicate is censored or `n < 2`).
+    pub replicate_se: Option<f64>,
     /// Maximum observed meeting time across met pairs.
     pub max_meeting_time: Option<u64>,
     /// Number of censored (unfinished) pairs.
@@ -426,8 +446,27 @@ impl InferenceResult {
         payload: ResultPayload,
     ) -> Result<Self, ResultError> {
         if let GuaranteeLevel::Certified(ref cert) = guarantee {
+            if !cert.verified_lower().is_finite()
+                || !cert.verified_upper().is_finite()
+                || cert.verified_lower() > cert.verified_upper()
+            {
+                return Err(ResultError::GuaranteePayloadMismatch {
+                    detail: "verified certificate has non-finite or inverted endpoints".to_owned(),
+                });
+            }
             match &payload {
-                ResultPayload::CertifiedBound { lower, upper, .. } => {
+                ResultPayload::CertifiedBound {
+                    lower,
+                    upper,
+                    diagnostics,
+                } => {
+                    if !lower.is_finite() || !upper.is_finite() || *lower > *upper {
+                        return Err(ResultError::GuaranteePayloadMismatch {
+                            detail: format!(
+                                "CertifiedBound endpoints [{lower}, {upper}] must be finite with lower <= upper"
+                            ),
+                        });
+                    }
                     if *lower > cert.verified_lower() || *upper < cert.verified_upper() {
                         return Err(ResultError::GuaranteePayloadMismatch {
                             detail: format!(
@@ -437,16 +476,52 @@ impl InferenceResult {
                             ),
                         });
                     }
+                    if diagnostics.verifier_id != cert.verifier_id() {
+                        return Err(ResultError::GuaranteePayloadMismatch {
+                            detail: format!(
+                                "CertificateDiagnostics verifier_id '{}' does not match certificate '{}'",
+                                diagnostics.verifier_id,
+                                cert.verifier_id()
+                            ),
+                        });
+                    }
                 }
-                ResultPayload::WeightedParticles { .. } => {
-                    // Paper 05 CROWN-OS* may attach a verified mass/proposal certificate.
+                ResultPayload::WeightedParticles { data, .. } => {
+                    if cert.verifier_id() != CrownOsVerifier::VERIFIER_ID {
+                        return Err(ResultError::GuaranteePayloadMismatch {
+                            detail: format!(
+                                "WeightedParticles may only pair with a {} certificate, got '{}'",
+                                CrownOsVerifier::VERIFIER_ID,
+                                cert.verifier_id()
+                            ),
+                        });
+                    }
+                    let Some(log_z) = data.log_evidence_est else {
+                        return Err(ResultError::GuaranteePayloadMismatch {
+                            detail: "WeightedParticles with GuaranteeLevel::Certified requires finite log_evidence_est matching the verified mass bounds".to_owned(),
+                        });
+                    };
+                    let z = log_z.exp();
+                    if !log_z.is_finite()
+                        || !z.is_finite()
+                        || z < cert.verified_lower()
+                        || z > cert.verified_upper()
+                    {
+                        return Err(ResultError::GuaranteePayloadMismatch {
+                            detail: format!(
+                                "WeightedParticles evidence exp({log_z}) = {z} does not lie within verified [{}, {}]",
+                                cert.verified_lower(),
+                                cert.verified_upper()
+                            ),
+                        });
+                    }
                 }
                 ResultPayload::ChainDraws { .. }
                 | ResultPayload::SignedUnbiasedEstimate { .. }
                 | ResultPayload::ModelGraphEvidence { .. }
                 | ResultPayload::AuditVerdict { .. } => {
                     return Err(ResultError::GuaranteePayloadMismatch {
-                        detail: "GuaranteeLevel::Certified is only valid for CertifiedBound or WeightedParticles"
+                        detail: "GuaranteeLevel::Certified is only valid for CertifiedBound or matching CROWN-OS* WeightedParticles"
                             .to_owned(),
                     });
                 }

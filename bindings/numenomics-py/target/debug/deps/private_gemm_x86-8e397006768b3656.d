@@ -1,0 +1,10 @@
+/home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/deps/private_gemm_x86-8e397006768b3656.d: /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/private-gemm-x86-0.1.22/src/lib.rs /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/private-gemm-x86-0.1.22/src/cache.rs /home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/private-gemm-x86-176167913ffaaa7f/out/asm.rs /home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/private-gemm-x86-176167913ffaaa7f/out/asm.s
+
+/home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/deps/libprivate_gemm_x86-8e397006768b3656.rmeta: /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/private-gemm-x86-0.1.22/src/lib.rs /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/private-gemm-x86-0.1.22/src/cache.rs /home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/private-gemm-x86-176167913ffaaa7f/out/asm.rs /home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/private-gemm-x86-176167913ffaaa7f/out/asm.s
+
+/home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/private-gemm-x86-0.1.22/src/lib.rs:
+/home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/private-gemm-x86-0.1.22/src/cache.rs:
+/home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/private-gemm-x86-176167913ffaaa7f/out/asm.rs:
+/home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/private-gemm-x86-176167913ffaaa7f/out/asm.s:
+
+# env-dep:OUT_DIR=/home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/private-gemm-x86-176167913ffaaa7f/out

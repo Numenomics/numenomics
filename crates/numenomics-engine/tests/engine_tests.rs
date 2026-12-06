@@ -159,11 +159,11 @@ fn coalescence_bit_identical_local_vs_parallel() {
     assert_eq!(d_loc.meeting_times, d_par.meeting_times);
     assert_eq!(d_loc.completion_status, d_par.completion_status);
     assert_eq!(
-        diag_loc.estimate_mean.to_bits(),
-        diag_par.estimate_mean.to_bits()
+        diag_loc.estimate_mean.map(f64::to_bits),
+        diag_par.estimate_mean.map(f64::to_bits)
     );
     assert_eq!(
-        diag_loc.replicate_se.to_bits(),
-        diag_par.replicate_se.to_bits()
+        diag_loc.replicate_se.map(f64::to_bits),
+        diag_par.replicate_se.map(f64::to_bits)
     );
 }

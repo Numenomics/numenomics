@@ -1,0 +1,12 @@
+/home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/deps/thiserror-0e357d9144d9d547.d: /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs /home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/thiserror-542833d8b278b91a/out/private.rs
+
+/home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/deps/libthiserror-0e357d9144d9d547.rmeta: /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs /home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs /home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/thiserror-542833d8b278b91a/out/private.rs
+
+/home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs:
+/home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs:
+/home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs:
+/home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs:
+/home/m0hawk/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs:
+/home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/thiserror-542833d8b278b91a/out/private.rs:
+
+# env-dep:OUT_DIR=/home/m0hawk/.t3/worktrees/numenomics/t3-528b4d80-b7712c1dcf797cea/numenomics/bindings/numenomics-py/target/debug/build/thiserror-542833d8b278b91a/out

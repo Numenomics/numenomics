@@ -5,6 +5,8 @@
 //! and the pure-Rust independent verifiers [`CrownOsVerifier`] (Paper 05) and
 //! [`SteinSosVerifier`] (Paper 09).
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -24,6 +26,105 @@ pub enum ProofKind {
     SteinSos,
 }
 
+/// Outward-rounded closed IEEE-754 interval `[lo, hi]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Interval {
+    /// Guaranteed lower bound.
+    pub lo: f64,
+    /// Guaranteed upper bound.
+    pub hi: f64,
+}
+
+impl Interval {
+    /// Construct a validated finite interval `[lo, hi]` with `lo <= hi`.
+    #[must_use]
+    pub fn new(lo: f64, hi: f64) -> Option<Self> {
+        if lo.is_finite() && hi.is_finite() && lo <= hi {
+            Some(Self { lo, hi })
+        } else {
+            None
+        }
+    }
+
+    /// Construct a degenerate point interval `[x, x]`.
+    #[inline]
+    #[must_use]
+    pub const fn point(x: f64) -> Self {
+        Self { lo: x, hi: x }
+    }
+
+    /// Outward-rounded interval addition.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn add(self, rhs: Self) -> Self {
+        Self {
+            lo: (self.lo + rhs.lo).next_down(),
+            hi: (self.hi + rhs.hi).next_up(),
+        }
+    }
+
+    /// Outward-rounded interval subtraction.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn sub(self, rhs: Self) -> Self {
+        Self {
+            lo: (self.lo - rhs.hi).next_down(),
+            hi: (self.hi - rhs.lo).next_up(),
+        }
+    }
+
+    /// Outward-rounded interval multiplication.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn mul(self, rhs: Self) -> Self {
+        let p1 = self.lo * rhs.lo;
+        let p2 = self.lo * rhs.hi;
+        let p3 = self.hi * rhs.lo;
+        let p4 = self.hi * rhs.hi;
+        let lo = p1.min(p2).min(p3).min(p4).next_down();
+        let hi = p1.max(p2).max(p3).max(p4).next_up();
+        Self { lo, hi }
+    }
+
+    /// Outward-rounded interval square `[min x^2, max x^2]`.
+    #[inline]
+    #[must_use]
+    pub fn sq(self) -> Self {
+        let a = self.lo * self.lo;
+        let b = self.hi * self.hi;
+        let hi = a.max(b).next_up();
+        let lo = if self.lo <= 0.0 && self.hi >= 0.0 {
+            0.0
+        } else {
+            a.min(b).next_down().max(0.0)
+        };
+        Self { lo, hi }
+    }
+
+    /// Conservative outward-rounded lower bound on `exp(x)` (2 ULPs downward, clamped `>= 0`).
+    #[inline]
+    #[must_use]
+    pub fn exp_lower(x: f64) -> f64 {
+        if !x.is_finite() {
+            return if x.is_sign_negative() { 0.0 } else { f64::INFINITY };
+        }
+        x.exp().next_down().next_down().max(0.0)
+    }
+
+    /// Conservative outward-rounded upper bound on `exp(x)` (2 ULPs upward).
+    #[inline]
+    #[must_use]
+    pub fn exp_upper(x: f64) -> f64 {
+        if !x.is_finite() {
+            return if x.is_sign_negative() { 0.0 } else { f64::INFINITY };
+        }
+        x.exp().next_up().next_up()
+    }
+}
+
 /// Single box cell in a CROWN-OS* domain partition (Paper 05).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CrownOsCell {
@@ -31,11 +132,11 @@ pub struct CrownOsCell {
     pub lower: Vec<f64>,
     /// Upper coordinates of the box cell in `R^d`.
     pub upper: Vec<f64>,
-    /// Linear upper-bound slope vector `a` on the cell (`a^T x + b` bounds target density/mass integrand).
+    /// Linear upper-bound slope vector `a_k` on the cell (`log_target(x) <= a_k^T x + c_k`).
     pub linear_slope: Vec<f64>,
-    /// Linear upper-bound intercept `b` on the cell.
+    /// Linear upper-bound intercept `c_k` on the cell.
     pub linear_intercept: f64,
-    /// Claimed upper bound on the integral mass over this cell.
+    /// Claimed upper bound on the integral mass `int_{cell} exp(log_target(x)) dx`.
     pub claimed_cell_mass_upper: f64,
 }
 
@@ -48,27 +149,37 @@ pub struct CrownOsProofArtifact {
     pub domain_upper: Vec<f64>,
     /// Disjoint box partition cells covering `B`.
     pub cells: Vec<CrownOsCell>,
-    /// Justified global exterior tail ceiling on `R^d \ B`.
+    /// Claimed global exterior tail ceiling on `R^d \ B`.
     pub exterior_tail_ceiling: f64,
     /// Non-negative certified transcendental error envelope added outward per cell.
     pub transcendental_error_envelope: f64,
 }
 
+/// Single-sided Stein-SOS polynomial certificate `(g, L)` for Paper 09.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SteinSosSideProof {
+    /// Test polynomial coefficients `g(x) = sum_k g_k x^k`.
+    pub g_coeffs: Vec<f64>,
+    /// Monomial basis size `m` (`Q = L * L^T` is `m x m`, degree `2*(m-1)`).
+    pub gram_dim: usize,
+    /// Row-major `gram_dim x gram_dim` lower-triangular Cholesky factor `L` with `L_{ii} >= 0`.
+    pub gram_cholesky_lower: Vec<f64>,
+}
+
 /// Untrusted proof artifact for Paper 09 (`Stein-SOS`).
+///
+/// Contains NO artifact-chosen `[lower, upper]` bound candidates: [`SteinSosVerifier`] computes
+/// the certified lower and upper endpoints directly from the verified polynomial identities:
+/// - Lower: `h(x) - c_lo = (A g_lo)(x) + m(x)^T (L_lo L_lo^T) m(x)`
+/// - Upper: `c_hi - h(x) = (A g_hi)(x) + m(x)^T (L_hi L_hi^T) m(x)`
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SteinSosProofArtifact {
-    /// Monomial basis size `m` (so `G` is `m x m` and reconstructed polynomial has degree `2*(m-1)`).
-    pub gram_dim: usize,
-    /// Row-major `gram_dim x gram_dim` lower-triangular Cholesky factor `L` such that `G = L * L^T`.
-    pub gram_cholesky_lower: Vec<f64>,
-    /// Claimed SOS polynomial coefficients `c_k = sum_{i+j=k} G_{ij}` (length `2 * gram_dim - 1`).
-    pub dual_poly_coeffs: Vec<f64>,
-    /// Certified maximum allowed `L_inf` residual between reconstructed `G` polynomial and target polynomial.
+    /// Lower-bound Stein-SOS proof `(g_lo, L_lo)`.
+    pub lower_proof: SteinSosSideProof,
+    /// Upper-bound Stein-SOS proof `(g_hi, L_hi)`.
+    pub upper_proof: SteinSosSideProof,
+    /// Maximum allowed `L_inf` residual on non-constant (`k >= 1`) polynomial coefficients.
     pub tolerance: f64,
-    /// Certified lower moment bound offset (outward-rounded).
-    pub verified_lower_candidate: f64,
-    /// Certified upper moment bound offset (outward-rounded).
-    pub verified_upper_candidate: f64,
 }
 
 /// Variant payload inside [`UnverifiedProofArtifact`].
@@ -185,9 +296,9 @@ pub enum UncertifiedReason {
     InvalidEndpointOrder,
     /// Box partition does not completely cover the declared domain box.
     UncoveredDomainPartition,
-    /// A box cell is degenerate, lies outside the domain, or overlaps another cell.
+    /// A box cell is degenerate, dimension-mismatched, outside the domain, or overlaps another cell.
     OverlappingOrInvalidCell,
-    /// Computed outward-rounded bound violates the claimed upper/lower bound.
+    /// Computed outward-rounded bound violates the claimed upper/lower bound or target envelope.
     BoundViolation,
     /// Gram factor is malformed, non-lower-triangular, or fails PSD check.
     NonPsdGramMatrix,
@@ -234,17 +345,191 @@ pub enum GuaranteeLevel {
     },
 }
 
-/// Target specification supplied to [`CrownOsVerifier`].
+/// Verifier-trusted target representation for Paper 05 (`CROWN-OS*`).
+///
+/// Supplies sound outward-rounded interval enclosures of `log_target(x)` on any axis-aligned
+/// box cell `[cell_lower, cell_upper]`, plus a verifier-trusted upper bound on the exterior
+/// integral mass `int_{R^d \ B} exp(log_target(x)) dx`.
+pub trait IntervalBoundTarget: core::fmt::Debug + Send + Sync {
+    /// Expected canonical 32-byte digest of this target.
+    fn target_digest(&self) -> [u8; 32];
+
+    /// Ambient dimension `d` of the target domain.
+    fn dim(&self) -> usize;
+
+    /// Sound outward-rounded enclosure `[lo, hi]` of `log_target(x)` for all `x` in
+    /// `[cell_lower, cell_upper]`.
+    fn log_target_interval(&self, cell_lower: &[f64], cell_upper: &[f64]) -> Option<Interval>;
+
+    /// Verifier-trusted upper bound on `int_{R^d \ B} exp(log_target(x)) dx` outside `B`.
+    fn exterior_tail_upper_bound(&self, domain_lower: &[f64], domain_upper: &[f64]) -> Option<f64>;
+
+    /// Sound outward-rounded upper bound on `sup_{x in cell} (log_target(x) - (slope^T x + intercept))`.
+    ///
+    /// Default implementation uses `log_target_interval(cell).hi - inf_{x in cell}(slope^T x + intercept)`,
+    /// which is always sound; structured algebraic targets may override with a tighter enclosure.
+    fn log_target_minus_affine_upper(
+        &self,
+        cell_lower: &[f64],
+        cell_upper: &[f64],
+        slope: &[f64],
+        intercept: f64,
+    ) -> Option<f64> {
+        let log_iv = self.log_target_interval(cell_lower, cell_upper)?;
+        let mut aff_min = Interval::point(intercept);
+        for j in 0..cell_lower.len() {
+            let s = slope[j];
+            let corner = if s >= 0.0 {
+                cell_lower[j]
+            } else {
+                cell_upper[j]
+            };
+            aff_min = aff_min.add(Interval::point(s).mul(Interval::point(corner)));
+        }
+        let diff = log_iv.sub(aff_min);
+        if diff.hi.is_finite() {
+            Some(diff.hi)
+        } else {
+            None
+        }
+    }
+}
+
+/// Built-in verifier-trusted diagonal quadratic log-target:
+/// `log_target(x) = const_term + sum_j (linear[j] * x_j - 0.5 * quad_prec[j] * x_j^2)`
+/// with `quad_prec[j] >= 0.0` (concave quadratic / Gaussian log-density family).
 #[derive(Clone, Debug, PartialEq)]
-pub struct CrownOsTargetSpec {
+pub struct QuadraticLogTarget {
     /// Expected 32-byte target digest.
     pub target_digest: [u8; 32],
+    /// Constant log-density term `c_0`.
+    pub const_term: f64,
+    /// Linear coefficients `b_j` (length `d`).
+    pub linear: Vec<f64>,
+    /// Non-negative diagonal quadratic precisions `q_j >= 0` (length `d`).
+    pub quad_prec: Vec<f64>,
+    /// Verifier-trusted upper bound on exterior integral mass `int_{R^d \ B} exp(log_target(x)) dx`.
+    pub exterior_tail_bound: f64,
+}
+
+impl IntervalBoundTarget for QuadraticLogTarget {
+    fn target_digest(&self) -> [u8; 32] {
+        self.target_digest
+    }
+
+    fn dim(&self) -> usize {
+        self.linear.len()
+    }
+
+    fn log_target_interval(&self, cell_lower: &[f64], cell_upper: &[f64]) -> Option<Interval> {
+        let d = self.linear.len();
+        if d == 0
+            || self.quad_prec.len() != d
+            || cell_lower.len() != d
+            || cell_upper.len() != d
+            || !self.const_term.is_finite()
+        {
+            return None;
+        }
+        let mut acc = Interval::point(self.const_term);
+        for j in 0..d {
+            let q = self.quad_prec[j];
+            let b = self.linear[j];
+            if !q.is_finite() || q < 0.0 || !b.is_finite() {
+                return None;
+            }
+            let x_iv = Interval::new(cell_lower[j], cell_upper[j])?;
+            let lin_iv = Interval::point(b).mul(x_iv);
+            let quad_iv = Interval::point(0.5 * q).mul(x_iv.sq());
+            acc = acc.add(lin_iv.sub(quad_iv));
+        }
+        if acc.lo.is_finite() && acc.hi.is_finite() {
+            Some(acc)
+        } else {
+            None
+        }
+    }
+
+    fn exterior_tail_upper_bound(&self, _domain_lower: &[f64], _domain_upper: &[f64]) -> Option<f64> {
+        if self.exterior_tail_bound.is_finite() && self.exterior_tail_bound >= 0.0 {
+            Some(self.exterior_tail_bound)
+        } else {
+            None
+        }
+    }
+
+    fn log_target_minus_affine_upper(
+        &self,
+        cell_lower: &[f64],
+        cell_upper: &[f64],
+        slope: &[f64],
+        intercept: f64,
+    ) -> Option<f64> {
+        // Exact concave maximization of:
+        //   (const_term - intercept) + sum_j [ (b_j - slope_j) x_j - 0.5 q_j x_j^2 ]
+        // over x_j in [lo_j, hi_j], computed with outward-rounded interval arithmetic.
+        let d = self.linear.len();
+        if d == 0
+            || self.quad_prec.len() != d
+            || cell_lower.len() != d
+            || cell_upper.len() != d
+            || slope.len() != d
+            || !self.const_term.is_finite()
+            || !intercept.is_finite()
+        {
+            return None;
+        }
+        let mut upper = Interval::point(self.const_term).sub(Interval::point(intercept));
+        for j in 0..d {
+            let q = self.quad_prec[j];
+            let b = self.linear[j];
+            let a = slope[j];
+            let lo = cell_lower[j];
+            let hi = cell_upper[j];
+            if !q.is_finite() || q < 0.0 || !b.is_finite() || !a.is_finite() {
+                return None;
+            }
+            let diff_lin = Interval::point(b).sub(Interval::point(a));
+            let eval_at = |x: f64| -> Interval {
+                let t1 = diff_lin.mul(Interval::point(x));
+                let t2 = Interval::point(0.5 * q).mul(Interval::point(x).sq());
+                t1.sub(t2)
+            };
+            let mut term_hi = eval_at(lo).hi.max(eval_at(hi).hi);
+            if q > 0.0 {
+                // Stationary point x* = (b - a) / q; if in [lo, hi], value is (b - a)^2 / (2 q).
+                let x_star_lo = (diff_lin.lo / q).next_down();
+                let x_star_hi = (diff_lin.hi / q).next_up();
+                if x_star_hi >= lo && x_star_lo <= hi {
+                    let num_sq = diff_lin.sq().hi;
+                    let denom_lo = (2.0 * q).next_down();
+                    if denom_lo > 0.0 {
+                        let peak_hi = (num_sq / denom_lo).next_up();
+                        term_hi = term_hi.max(peak_hi);
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            upper = upper.add(Interval::point(term_hi));
+        }
+        if upper.hi.is_finite() {
+            Some(upper.hi)
+        } else {
+            None
+        }
+    }
+}
+
+/// Target specification supplied to [`CrownOsVerifier`].
+#[derive(Clone, Debug)]
+pub struct CrownOsTargetSpec {
     /// Expected domain box lower corner.
     pub domain_lower: Vec<f64>,
     /// Expected domain box upper corner.
     pub domain_upper: Vec<f64>,
-    /// Known lower bound on total mass (e.g. `0.0`).
-    pub min_mass_lower: f64,
+    /// Verifier-trusted target representation evaluated via outward-rounded interval arithmetic.
+    pub target: Arc<dyn IntervalBoundTarget>,
 }
 
 /// Target specification supplied to [`SteinSosVerifier`].
@@ -252,12 +537,19 @@ pub struct CrownOsTargetSpec {
 pub struct SteinSosTargetSpec {
     /// Expected 32-byte target digest.
     pub target_digest: [u8; 32],
-    /// Target polynomial coefficients that the SOS Gram form `m(x)^T G m(x)` must match.
-    pub target_poly_coeffs: Vec<f64>,
+    /// Observable polynomial `h(x) = sum_k h_k x^k` whose expectation `E[h(X)]` is bounded.
+    pub observable_poly: Vec<f64>,
+    /// Polynomial `p_0(x)` of Stein operator `(A g)(x) = p_1(x) g'(x) + p_0(x) g(x)`.
+    pub stein_p0: Vec<f64>,
+    /// Polynomial `p_1(x)` of Stein operator `(A g)(x) = p_1(x) g'(x) + p_0(x) g(x)`.
+    pub stein_p1: Vec<f64>,
+    /// Optional certified upper bounds `M_k >= E[|X|^k]` for `k = 1, 2, ...` (`abs_moment_bounds[k - 1]`).
+    /// When empty, non-constant (`k >= 1`) polynomial residuals must be **exact zero** in dyadic arithmetic.
+    pub abs_moment_bounds: Vec<f64>,
 }
 
 /// Unified target specification for [`verify_proof_artifact`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum VerificationTarget<'a> {
     /// Paper 05 target specification.
     CrownOs(&'a CrownOsTargetSpec),
@@ -294,59 +586,120 @@ pub struct CrownOsVerifier;
 pub struct SteinSosVerifier;
 
 // ============================================================================
-// Outward-rounded interval helpers (pure Rust, using IEEE-754 next_down/next_up)
+// Paper 05 (CROWN-OS*) exact partition & interval helpers
 // ============================================================================
 
-#[derive(Clone, Copy, Debug)]
-struct Interval {
-    lo: f64,
-    hi: f64,
-}
-
-impl Interval {
-    #[inline]
-    fn point(x: f64) -> Self {
-        Self { lo: x, hi: x }
-    }
-
-    #[inline]
-    fn add(self, rhs: Self) -> Self {
-        Self {
-            lo: (self.lo + rhs.lo).next_down(),
-            hi: (self.hi + rhs.hi).next_up(),
+fn boxes_overlap_strictly(a_lo: &[f64], a_hi: &[f64], b_lo: &[f64], b_hi: &[f64]) -> bool {
+    debug_assert_eq!(a_lo.len(), a_hi.len());
+    debug_assert_eq!(a_lo.len(), b_lo.len());
+    debug_assert_eq!(a_lo.len(), b_hi.len());
+    for j in 0..a_lo.len() {
+        let overlap_lo = a_lo[j].max(b_lo[j]);
+        let overlap_hi = a_hi[j].min(b_hi[j]);
+        if overlap_lo >= overlap_hi {
+            return false;
         }
     }
-
-    #[inline]
-    fn sub(self, rhs: Self) -> Self {
-        Self {
-            lo: (self.lo - rhs.hi).next_down(),
-            hi: (self.hi - rhs.lo).next_up(),
-        }
-    }
-
-    #[inline]
-    fn mul(self, rhs: Self) -> Self {
-        let p1 = self.lo * rhs.lo;
-        let p2 = self.lo * rhs.hi;
-        let p3 = self.hi * rhs.lo;
-        let p4 = self.hi * rhs.hi;
-        let lo = p1.min(p2).min(p3).min(p4).next_down();
-        let hi = p1.max(p2).max(p3).max(p4).next_up();
-        Self { lo, hi }
-    }
+    true
 }
 
-/// Compute an outward-rounded upper bound on the integral of `max(0, a^T x + b)` over `[lo, hi]`.
+/// Exact recursive axis-aligned BSP coverage verification.
 ///
-/// Using linear upper bound `u_max = max_{x in box} (a^T x + b)` (outward-rounded up)
-/// multiplied by outward-rounded box volume, plus `transcendental_error_envelope`.
-fn crown_cell_mass_upper_bound(
+/// Given pairwise-disjoint cells contained inside `[box_lo, box_hi]`, returns `true` iff
+/// the union of `cells` covers `[box_lo, box_hi]` with zero holes (up to measure-zero boundaries).
+/// Eliminates all volume-sum cheating.
+fn verify_exact_box_coverage(
+    box_lo: &[f64],
+    box_hi: &[f64],
+    cells: &[&CrownOsCell],
+    node_budget: &mut usize,
+) -> bool {
+    if *node_budget == 0 || cells.is_empty() {
+        return false;
+    }
+    *node_budget -= 1;
+
+    let dim = box_lo.len();
+
+    // Base case: any single cell completely covers [box_lo, box_hi].
+    for c in cells {
+        if (0..dim).all(|j| c.lower[j] <= box_lo[j] && c.upper[j] >= box_hi[j]) {
+            return true;
+        }
+    }
+
+    // Find a splitting hyperplane x_j = split strictly inside (box_lo[j], box_hi[j])
+    // from the face coordinates of `cells`. Prefer a guillotine cut (one that splits no cell).
+    let mut best_cut: Option<(usize, f64, bool)> = None;
+    for j in 0..dim {
+        let mut coords: Vec<f64> = Vec::with_capacity(cells.len() * 2);
+        for c in cells {
+            if c.lower[j] > box_lo[j] && c.lower[j] < box_hi[j] {
+                coords.push(c.lower[j]);
+            }
+            if c.upper[j] > box_lo[j] && c.upper[j] < box_hi[j] {
+                coords.push(c.upper[j]);
+            }
+        }
+        if coords.is_empty() {
+            continue;
+        }
+        coords.sort_by(f64::total_cmp);
+        coords.dedup_by(|a, b| a.to_bits() == b.to_bits());
+
+        // Check for a guillotine cut (no cell strictly straddles `s`).
+        let mut found_guillotine = None;
+        for &s in &coords {
+            let straddles = cells.iter().any(|c| c.lower[j] < s && c.upper[j] > s);
+            if !straddles {
+                found_guillotine = Some(s);
+                break;
+            }
+        }
+        if let Some(s) = found_guillotine {
+            best_cut = Some((j, s, true));
+            break;
+        }
+        if best_cut.is_none() {
+            let mid = coords[coords.len() / 2];
+            best_cut = Some((j, mid, false));
+        }
+    }
+
+    let Some((split_dim, split_val, _)) = best_cut else {
+        // No internal face coordinate exists, yet no single cell covers the box -> hole!
+        return false;
+    };
+
+    let mut left_hi = box_hi.to_vec();
+    left_hi[split_dim] = split_val;
+    let mut right_lo = box_lo.to_vec();
+    right_lo[split_dim] = split_val;
+
+    let left_cells: Vec<&CrownOsCell> = cells
+        .iter()
+        .copied()
+        .filter(|c| boxes_overlap_strictly(box_lo, &left_hi, &c.lower, &c.upper))
+        .collect();
+    let right_cells: Vec<&CrownOsCell> = cells
+        .iter()
+        .copied()
+        .filter(|c| boxes_overlap_strictly(&right_lo, box_hi, &c.lower, &c.upper))
+        .collect();
+
+    verify_exact_box_coverage(box_lo, &left_hi, &left_cells, node_budget)
+        && verify_exact_box_coverage(&right_lo, box_hi, &right_cells, node_budget)
+}
+
+/// Compute outward-rounded lower and upper bounds on `int_{cell} exp(log_target(x)) dx`
+/// after proving `log_target(x) <= a_k^T x + c_k` on `cell` against the verifier-trusted `target`.
+fn crown_cell_mass_bounds(
     cell: &CrownOsCell,
+    dim: usize,
     transcendental_env: f64,
-) -> Result<(Interval, f64), CertVerifyError> {
-    let dim = cell.lower.len();
-    if dim == 0
+    target: &dyn IntervalBoundTarget,
+) -> Result<(f64, f64), CertVerifyError> {
+    if cell.lower.len() != dim
         || cell.upper.len() != dim
         || cell.linear_slope.len() != dim
         || !cell.linear_intercept.is_finite()
@@ -384,31 +737,51 @@ fn crown_cell_mass_upper_bound(
         lin_max = lin_max.add(term);
     }
 
-    let density_hi = lin_max.hi.max(0.0);
+    // Prove log_target(x) <= a_k^T x + c_k on this cell using the verifier-trusted target.
+    let diff_upper = target
+        .log_target_minus_affine_upper(
+            &cell.lower,
+            &cell.upper,
+            &cell.linear_slope,
+            cell.linear_intercept,
+        )
+        .ok_or_else(|| CertVerifyError::new(UncertifiedReason::NonFiniteInput))?;
+    if !diff_upper.is_finite() || diff_upper > 0.0 {
+        return Err(CertVerifyError::new(UncertifiedReason::BoundViolation));
+    }
+
+    // Sound lower enclosure of log_target(x) on this cell -> lower bound on integral mass.
+    let log_iv = target
+        .log_target_interval(&cell.lower, &cell.upper)
+        .ok_or_else(|| CertVerifyError::new(UncertifiedReason::NonFiniteInput))?;
+    let density_lo = Interval::exp_lower(log_iv.lo);
+    let mass_lo = (density_lo * vol.lo).next_down().max(0.0);
+
+    // Sound upper bound on integral mass: exp(max_{cell}(a_k^T x + c_k)) * vol(cell) + env.
+    let density_hi = Interval::exp_upper(lin_max.hi);
     let mass_hi = (density_hi * vol.hi).next_up();
     let mass_hi = (mass_hi + transcendental_env).next_up();
-    if !mass_hi.is_finite() {
+    if !mass_lo.is_finite() || !mass_hi.is_finite() {
         return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
     }
-    Ok((vol, mass_hi))
-}
-
-fn boxes_overlap_strictly(a_lo: &[f64], a_hi: &[f64], b_lo: &[f64], b_hi: &[f64]) -> bool {
-    for j in 0..a_lo.len() {
-        let overlap_lo = a_lo[j].max(b_lo[j]);
-        let overlap_hi = a_hi[j].min(b_hi[j]);
-        if overlap_lo >= overlap_hi {
-            return false;
-        }
-    }
-    true
+    Ok((mass_lo, mass_hi))
 }
 
 impl CrownOsVerifier {
     /// Verifier identifier stamped into minted certificates.
-    pub const VERIFIER_ID: &'static str = "numenomics-core::cert::CrownOsVerifier/v1";
+    pub const VERIFIER_ID: &'static str = "numenomics-core::cert::CrownOsVerifier/v2";
 
-    /// Verify a Paper 05 `CROWN-OS*` proof artifact against `target`.
+    /// Verify a Paper 05 `CROWN-OS*` proof artifact against a verifier-trusted `target`.
+    ///
+    /// Checks:
+    /// 1. Target digest and proof kind match.
+    /// 2. Every cell has exact dimension `dim == domain.lower.len() == domain.upper.len()`,
+    ///    is contained in `domain`, and cells are pairwise disjoint.
+    /// 3. Exact recursive BSP partition coverage over `domain` (no holes, no volume-sum cheating).
+    /// 4. On every cell, `log_target(x) <= a_k^T x + c_k` is proven via outward-rounded interval
+    ///    arithmetic against `target.target`.
+    /// 5. Global `exterior_tail_ceiling >= target.target.exterior_tail_upper_bound(...)`.
+    /// 6. Outward-rounded lower and upper integral bounds are enclosed by `[claimed_lower, claimed_upper]`.
     ///
     /// # Errors
     /// Returns [`CertVerifyError`] if any partition, interval, bound, or digest check fails.
@@ -418,7 +791,8 @@ impl CrownOsVerifier {
         artifact: &UnverifiedProofArtifact,
         target: &CrownOsTargetSpec,
     ) -> Result<VerifiedCertificate, CertVerifyError> {
-        if artifact.target_digest != target.target_digest {
+        let expected_digest = target.target.target_digest();
+        if artifact.target_digest != expected_digest {
             return Err(CertVerifyError::new(
                 UncertifiedReason::TargetDigestMismatch,
             ));
@@ -434,7 +808,6 @@ impl CrownOsVerifier {
             || !artifact.claimed_upper.is_finite()
             || !proof.exterior_tail_ceiling.is_finite()
             || !proof.transcendental_error_envelope.is_finite()
-            || !target.min_mass_lower.is_finite()
         {
             return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
         }
@@ -454,6 +827,7 @@ impl CrownOsVerifier {
 
         let dim = target.domain_lower.len();
         if dim == 0
+            || dim != target.target.dim()
             || target.domain_upper.len() != dim
             || proof.domain_lower != target.domain_lower
             || proof.domain_upper != target.domain_upper
@@ -464,8 +838,6 @@ impl CrownOsVerifier {
             ));
         }
 
-        // Compute outward-rounded enclosure of the target domain box volume.
-        let mut domain_vol = Interval::point(1.0);
         for j in 0..dim {
             let lo = target.domain_lower[j];
             let hi = target.domain_upper[j];
@@ -474,17 +846,20 @@ impl CrownOsVerifier {
                     UncertifiedReason::UncoveredDomainPartition,
                 ));
             }
-            domain_vol = domain_vol.mul(Interval::point(hi).sub(Interval::point(lo)));
         }
 
-        // Check every cell lies inside the domain, cells are pairwise disjoint, and accumulate
-        // both total covered volume and outward-rounded mass upper bound.
-        let mut covered_vol = Interval::point(0.0);
+        // Check every cell's dimensions, containment in domain, pairwise disjointness,
+        // target-proven affine upper bound, and accumulate outward-rounded lower & upper mass bounds.
+        let mut total_mass_lo = 0.0_f64;
         let mut total_mass_hi = 0.0_f64;
 
         for (i, cell) in proof.cells.iter().enumerate() {
-            let (cell_vol, computed_cell_upper) =
-                crown_cell_mass_upper_bound(cell, proof.transcendental_error_envelope)?;
+            let (computed_cell_lower, computed_cell_upper) = crown_cell_mass_bounds(
+                cell,
+                dim,
+                proof.transcendental_error_envelope,
+                target.target.as_ref(),
+            )?;
 
             // Check containment in domain box.
             for j in 0..dim {
@@ -510,25 +885,50 @@ impl CrownOsVerifier {
                 return Err(CertVerifyError::new(UncertifiedReason::BoundViolation));
             }
 
-            covered_vol = covered_vol.add(cell_vol);
+            total_mass_lo = (total_mass_lo + computed_cell_lower).next_down().max(0.0);
             total_mass_hi = (total_mass_hi + cell.claimed_cell_mass_upper).next_up();
         }
 
-        // Disjoint cells inside domain B cover B iff sum(vol(cell)) == vol(B).
-        // With outward-rounded intervals, require covered_vol.hi >= domain_vol.lo AND
-        // covered_vol.lo <= domain_vol.hi, and additionally require covered_vol.hi >= domain_vol.lo
-        // with tight gap (if a cell is missing, covered_vol.hi < domain_vol.lo!).
-        if covered_vol.hi < domain_vol.lo || covered_vol.lo > domain_vol.hi {
+        // Exact disjoint partition coverage via recursive BSP subdivision (zero volume-sum cheating).
+        let cell_refs: Vec<&CrownOsCell> = proof.cells.iter().collect();
+        let mut node_budget = 100_000_usize;
+        if !verify_exact_box_coverage(
+            &target.domain_lower,
+            &target.domain_upper,
+            &cell_refs,
+            &mut node_budget,
+        ) {
             return Err(CertVerifyError::new(
                 UncertifiedReason::UncoveredDomainPartition,
             ));
         }
 
+        // Check global exterior tail ceiling against the verifier-trusted target.
+        let required_tail = target
+            .target
+            .exterior_tail_upper_bound(&target.domain_lower, &target.domain_upper)
+            .ok_or_else(|| {
+                CertVerifyError::new(UncertifiedReason::MissingAssumptions {
+                    detail: "target did not supply a finite exterior tail upper bound".to_owned(),
+                })
+            })?;
+        if !required_tail.is_finite() || required_tail < 0.0 {
+            return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
+        }
+        if proof.exterior_tail_ceiling < required_tail {
+            return Err(CertVerifyError::new(UncertifiedReason::BoundViolation));
+        }
+
         // Add exterior tail ceiling with outward rounding.
         let verified_upper = (total_mass_hi + proof.exterior_tail_ceiling).next_up();
-        let verified_lower = target.min_mass_lower;
-        if !verified_upper.is_finite() {
+        let verified_lower = total_mass_lo;
+        if !verified_lower.is_finite() || !verified_upper.is_finite() {
             return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
+        }
+        if verified_lower > verified_upper {
+            return Err(CertVerifyError::new(
+                UncertifiedReason::InvalidEndpointOrder,
+            ));
         }
 
         // Claimed interval must enclose the verified interval:
@@ -588,6 +988,27 @@ impl Dyadic {
             neg: false,
             limbs: Vec::new(),
             exp: 0,
+        }
+    }
+
+    fn from_u64(v: u64) -> Self {
+        if v == 0 {
+            return Self::zero();
+        }
+        let tz = v.trailing_zeros();
+        let m = v >> tz;
+        #[allow(clippy::cast_possible_truncation)]
+        let lo = m as u32;
+        let hi = (m >> 32) as u32;
+        let mut limbs = vec![lo];
+        if hi != 0 {
+            limbs.push(hi);
+        }
+        #[allow(clippy::cast_possible_wrap)]
+        Self {
+            neg: false,
+            limbs,
+            exp: tz as i32,
         }
     }
 
@@ -800,7 +1221,6 @@ impl Dyadic {
         if self.is_zero() {
             return 0.0;
         }
-        // Convert top limbs to f64 and round upward.
         let mut val = 0.0_f64;
         for &limb in self.limbs.iter().rev() {
             val = (val * 4_294_967_296.0 + f64::from(limb)).next_up();
@@ -810,6 +1230,46 @@ impl Dyadic {
             scaled
         } else {
             f64::INFINITY
+        }
+    }
+
+    /// Outward-rounded lower bound on `|self|` as `f64`.
+    #[allow(clippy::cast_precision_loss)]
+    fn abs_to_f64_lower(&self) -> f64 {
+        if self.is_zero() {
+            return 0.0;
+        }
+        let mut val = 0.0_f64;
+        for &limb in self.limbs.iter().rev() {
+            val = (val * 4_294_967_296.0 + f64::from(limb)).next_down().max(0.0);
+        }
+        let scaled = ldexp_lower(val, self.exp);
+        if scaled.is_finite() {
+            scaled.max(0.0)
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// Outward-rounded lower bound on signed `self` as `f64`.
+    fn to_f64_lower(&self) -> f64 {
+        if self.is_zero() {
+            0.0
+        } else if self.neg {
+            -self.abs_to_f64_upper()
+        } else {
+            self.abs_to_f64_lower()
+        }
+    }
+
+    /// Outward-rounded upper bound on signed `self` as `f64`.
+    fn to_f64_upper(&self) -> f64 {
+        if self.is_zero() {
+            0.0
+        } else if self.neg {
+            -self.abs_to_f64_lower()
+        } else {
+            self.abs_to_f64_upper()
         }
     }
 }
@@ -827,20 +1287,188 @@ fn ldexp_upper(mut x: f64, mut exp: i32) -> f64 {
     (x * factor).next_up()
 }
 
+fn ldexp_lower(mut x: f64, mut exp: i32) -> f64 {
+    while exp > 1000 {
+        x = (x * f64::from_bits(0x7E70_0000_0000_0000)).next_down().max(0.0); // 2^1000
+        exp -= 1000;
+    }
+    while exp < -1000 {
+        x = (x * f64::from_bits(0x0170_0000_0000_0000)).next_down().max(0.0); // 2^-1000
+        exp += 1000;
+    }
+    let factor = 2.0_f64.powi(exp);
+    (x * factor).next_down().max(0.0)
+}
+
+fn poly_from_f64(coeffs: &[f64]) -> Result<Vec<Dyadic>, CertVerifyError> {
+    let mut out = Vec::with_capacity(coeffs.len());
+    for &c in coeffs {
+        let d = Dyadic::from_f64_exact(c)
+            .ok_or_else(|| CertVerifyError::new(UncertifiedReason::NonFiniteInput))?;
+        out.push(d);
+    }
+    Ok(out)
+}
+
+fn poly_mul_exact(a: &[Dyadic], b: &[Dyadic]) -> Vec<Dyadic> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![Dyadic::zero(); a.len() + b.len() - 1];
+    for (i, ai) in a.iter().enumerate() {
+        if ai.is_zero() {
+            continue;
+        }
+        for (j, bj) in b.iter().enumerate() {
+            if bj.is_zero() {
+                continue;
+            }
+            let prod = ai.mul_exact(bj);
+            out[i + j] = out[i + j].add_exact(&prod);
+        }
+    }
+    out
+}
+
+fn poly_deriv_exact(g: &[Dyadic]) -> Vec<Dyadic> {
+    if g.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(g.len() - 1);
+    for (k, gk) in g.iter().enumerate().skip(1) {
+        let factor = Dyadic::from_u64(k as u64);
+        out.push(gk.mul_exact(&factor));
+    }
+    out
+}
+
+fn poly_add_exact(lhs: &[Dyadic], rhs: &[Dyadic]) -> Vec<Dyadic> {
+    let len = lhs.len().max(rhs.len());
+    let mut out = Vec::with_capacity(len);
+    for k in 0..len {
+        let sum = match (lhs.get(k), rhs.get(k)) {
+            (Some(a), Some(b)) => a.add_exact(b),
+            (Some(a), None) => a.clone(),
+            (None, Some(b)) => b.clone(),
+            (None, None) => Dyadic::zero(),
+        };
+        out.push(sum);
+    }
+    out
+}
+
+fn poly_sub_exact(a: &[Dyadic], b: &[Dyadic]) -> Vec<Dyadic> {
+    let n = a.len().max(b.len());
+    let mut out = Vec::with_capacity(n);
+    for k in 0..n {
+        let zero = Dyadic::zero();
+        let av = a.get(k).unwrap_or(&zero);
+        let bv = b.get(k).unwrap_or(&zero);
+        out.push(av.sub_exact(bv));
+    }
+    out
+}
+
+/// Validate `L` is lower-triangular with non-negative diagonal and reconstruct exact
+/// `s(x) = m(x)^T (L L^T) m(x)` polynomial coefficients in exact dyadic arithmetic.
+fn reconstruct_sos_poly_exact(side: &SteinSosSideProof) -> Result<Vec<Dyadic>, CertVerifyError> {
+    let m = side.gram_dim;
+    if m == 0 || side.gram_cholesky_lower.len() != m * m {
+        return Err(CertVerifyError::new(UncertifiedReason::NonPsdGramMatrix));
+    }
+
+    let mut l_dyadic = Vec::with_capacity(m * m);
+    for i in 0..m {
+        for j in 0..m {
+            let val = side.gram_cholesky_lower[i * m + j];
+            if !val.is_finite() {
+                return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
+            }
+            if j > i && val != 0.0 {
+                return Err(CertVerifyError::new(UncertifiedReason::NonPsdGramMatrix));
+            }
+            if i == j && val < 0.0 {
+                return Err(CertVerifyError::new(UncertifiedReason::NonPsdGramMatrix));
+            }
+            let d = Dyadic::from_f64_exact(val)
+                .ok_or_else(|| CertVerifyError::new(UncertifiedReason::NonFiniteInput))?;
+            l_dyadic.push(d);
+        }
+    }
+
+    let poly_len = 2 * m - 1;
+    let mut recon = vec![Dyadic::zero(); poly_len];
+    for i in 0..m {
+        for j in 0..m {
+            let k_max = i.min(j);
+            let mut g_ij = Dyadic::zero();
+            for k in 0..=k_max {
+                let prod = l_dyadic[i * m + k].mul_exact(&l_dyadic[j * m + k]);
+                g_ij = g_ij.add_exact(&prod);
+            }
+            recon[i + j] = recon[i + j].add_exact(&g_ij);
+        }
+    }
+    Ok(recon)
+}
+
+/// Check non-constant (`k >= 1`) polynomial residuals against `tolerance` and optional
+/// `abs_moment_bounds`, returning `(max_coeff_residual, moment_error_margin)`.
+fn check_nonconstant_residuals(
+    diff_poly: &[Dyadic],
+    tolerance: f64,
+    abs_moment_bounds: &[f64],
+) -> Result<(f64, f64), CertVerifyError> {
+    let mut max_res = 0.0_f64;
+    let mut error_margin = 0.0_f64;
+
+    for (k, coeff) in diff_poly.iter().enumerate().skip(1) {
+        if coeff.is_zero() {
+            continue;
+        }
+        let r_k = coeff.abs_to_f64_upper();
+        if !r_k.is_finite() || r_k > tolerance {
+            return Err(CertVerifyError::new(
+                UncertifiedReason::ResidualExceedsMargin,
+            ));
+        }
+        // A non-zero degree-k residual on R requires a certified moment bound M_k >= E[|X|^k].
+        let m_k = abs_moment_bounds
+            .get(k - 1)
+            .copied()
+            .ok_or_else(|| CertVerifyError::new(UncertifiedReason::ResidualExceedsMargin))?;
+        if !m_k.is_finite() || m_k < 0.0 {
+            return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
+        }
+        max_res = max_res.max(r_k);
+        let contrib = (r_k * m_k).next_up();
+        error_margin = (error_margin + contrib).next_up();
+    }
+
+    if !error_margin.is_finite() {
+        return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
+    }
+    Ok((max_res, error_margin))
+}
+
 impl SteinSosVerifier {
     /// Verifier identifier stamped into minted certificates.
-    pub const VERIFIER_ID: &'static str = "numenomics-core::cert::SteinSosVerifier/v1";
+    pub const VERIFIER_ID: &'static str = "numenomics-core::cert::SteinSosVerifier/v2";
 
     /// Verify a Paper 09 `Stein-SOS` proof artifact against `target`.
     ///
-    /// Reconstructs the PSD Gram matrix `G = L * L^T` in **exact dyadic arithmetic**,
-    /// computes the exact polynomial coefficients `c_k = sum_{i+j=k} G_{ij}`, and checks
-    /// that the `L_inf` dual residual against both `dual_poly_coeffs` and `target.target_poly_coeffs`
-    /// is within `proof.tolerance`, and that claimed moment bounds enclose the verified interval.
+    /// Computes the certified lower and upper moment bounds **directly** from the exact-dyadic
+    /// polynomial identities:
+    /// - `c_lo = [h(x) - (A g_lo)(x) - m(x)^T (L_lo L_lo^T) m(x)]_0`
+    /// - `c_hi = [h(x) + (A g_hi)(x) + m(x)^T (L_hi L_hi^T) m(x)]_0`
+    ///
+    /// Here `(A g)(x) = p_1(x) g'(x) + p_0(x) g(x)` and all non-constant (`k >= 1`) residuals
+    /// are verified in exact dyadic arithmetic. Never copies artifact-chosen interval endpoints.
     ///
     /// # Errors
-    /// Returns [`CertVerifyError`] if Gram reconstruction fails PSD checks, the exact-dyadic
-    /// residual exceeds `tolerance`, or endpoints/digests mismatch.
+    /// Returns [`CertVerifyError`] if Gram reconstruction fails PSD checks, any non-constant
+    /// exact-dyadic residual exceeds `tolerance` (or lacks moment bounds), or claimed endpoints
+    /// do not enclose the computed `[verified_lower, verified_upper]`.
     #[allow(clippy::too_many_lines)]
     pub fn verify_result(
         &self,
@@ -862,94 +1490,76 @@ impl SteinSosVerifier {
         if !artifact.claimed_lower.is_finite()
             || !artifact.claimed_upper.is_finite()
             || !proof.tolerance.is_finite()
-            || !proof.verified_lower_candidate.is_finite()
-            || !proof.verified_upper_candidate.is_finite()
             || proof.tolerance < 0.0
         {
             return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
         }
-        if artifact.claimed_lower > artifact.claimed_upper
-            || proof.verified_lower_candidate > proof.verified_upper_candidate
-        {
+        if artifact.claimed_lower > artifact.claimed_upper {
+            return Err(CertVerifyError::new(
+                UncertifiedReason::InvalidEndpointOrder,
+            ));
+        }
+        if target.observable_poly.is_empty() {
+            return Err(CertVerifyError::new(
+                UncertifiedReason::MissingAssumptions {
+                    detail: "observable_poly must be non-empty".to_owned(),
+                },
+            ));
+        }
+
+        let h_poly = poly_from_f64(&target.observable_poly)?;
+        let p0_poly = poly_from_f64(&target.stein_p0)?;
+        let p1_poly = poly_from_f64(&target.stein_p1)?;
+
+        // 1. Verify lower-bound identity: h(x) - (A g_lo)(x) - s_lo(x) = c_lo (+ residual).
+        let g_lo = poly_from_f64(&proof.lower_proof.g_coeffs)?;
+        let s_lo = reconstruct_sos_poly_exact(&proof.lower_proof)?;
+        let ag_lo = poly_add_exact(
+            &poly_mul_exact(&p1_poly, &poly_deriv_exact(&g_lo)),
+            &poly_mul_exact(&p0_poly, &g_lo),
+        );
+        let diff_lo = poly_sub_exact(&poly_sub_exact(&h_poly, &ag_lo), &s_lo);
+        let (max_res_lo, margin_lo) =
+            check_nonconstant_residuals(&diff_lo, proof.tolerance, &target.abs_moment_bounds)?;
+        let c_lo_raw = diff_lo.first().map_or(0.0, Dyadic::to_f64_lower);
+        let verified_lower = if margin_lo > 0.0 {
+            (c_lo_raw - margin_lo).next_down()
+        } else {
+            c_lo_raw
+        };
+
+        // 2. Verify upper-bound identity: h(x) + (A g_hi)(x) + s_hi(x) = c_hi (+ residual).
+        let g_hi = poly_from_f64(&proof.upper_proof.g_coeffs)?;
+        let s_hi = reconstruct_sos_poly_exact(&proof.upper_proof)?;
+        let ag_hi = poly_add_exact(
+            &poly_mul_exact(&p1_poly, &poly_deriv_exact(&g_hi)),
+            &poly_mul_exact(&p0_poly, &g_hi),
+        );
+        let diff_hi = poly_add_exact(&poly_add_exact(&h_poly, &ag_hi), &s_hi);
+        let (max_res_hi, margin_hi) =
+            check_nonconstant_residuals(&diff_hi, proof.tolerance, &target.abs_moment_bounds)?;
+        let c_hi_raw = diff_hi.first().map_or(0.0, Dyadic::to_f64_upper);
+        let verified_upper = if margin_hi > 0.0 {
+            (c_hi_raw + margin_hi).next_up()
+        } else {
+            c_hi_raw
+        };
+
+        if !verified_lower.is_finite() || !verified_upper.is_finite() {
+            return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
+        }
+        if verified_lower > verified_upper {
             return Err(CertVerifyError::new(
                 UncertifiedReason::InvalidEndpointOrder,
             ));
         }
 
-        let m = proof.gram_dim;
-        if m == 0 || proof.gram_cholesky_lower.len() != m * m {
-            return Err(CertVerifyError::new(UncertifiedReason::NonPsdGramMatrix));
-        }
-        let poly_len = 2 * m - 1;
-        if proof.dual_poly_coeffs.len() != poly_len || target.target_poly_coeffs.len() != poly_len {
-            return Err(CertVerifyError::new(
-                UncertifiedReason::ResidualExceedsMargin,
-            ));
-        }
-
-        // Validate lower-triangular structure of L and non-negative diagonal (PSD factor).
-        let mut l_dyadic = Vec::with_capacity(m * m);
-        for i in 0..m {
-            for j in 0..m {
-                let val = proof.gram_cholesky_lower[i * m + j];
-                if !val.is_finite() {
-                    return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
-                }
-                if j > i && val != 0.0 {
-                    return Err(CertVerifyError::new(UncertifiedReason::NonPsdGramMatrix));
-                }
-                if i == j && val < 0.0 {
-                    return Err(CertVerifyError::new(UncertifiedReason::NonPsdGramMatrix));
-                }
-                let d = Dyadic::from_f64_exact(val)
-                    .ok_or_else(|| CertVerifyError::new(UncertifiedReason::NonFiniteInput))?;
-                l_dyadic.push(d);
-            }
-        }
-
-        // Reconstruct G = L * L^T and accumulate polynomial coefficients c_k = sum_{i+j=k} G_{ij}
-        // in exact dyadic arithmetic.
-        let mut recon = vec![Dyadic::zero(); poly_len];
-        for i in 0..m {
-            for j in 0..m {
-                let k_max = i.min(j);
-                let mut g_ij = Dyadic::zero();
-                for k in 0..=k_max {
-                    let prod = l_dyadic[i * m + k].mul_exact(&l_dyadic[j * m + k]);
-                    g_ij = g_ij.add_exact(&prod);
-                }
-                recon[i + j] = recon[i + j].add_exact(&g_ij);
-            }
-        }
-
-        // Compute exact L_inf residual against both claimed dual_poly_coeffs and target_poly_coeffs.
-        let mut max_residual = 0.0_f64;
-        for (idx, r_dyadic) in recon.iter().enumerate() {
-            let dual_d = Dyadic::from_f64_exact(proof.dual_poly_coeffs[idx])
-                .ok_or_else(|| CertVerifyError::new(UncertifiedReason::NonFiniteInput))?;
-            let target_d = Dyadic::from_f64_exact(target.target_poly_coeffs[idx])
-                .ok_or_else(|| CertVerifyError::new(UncertifiedReason::NonFiniteInput))?;
-
-            let diff_dual = r_dyadic.sub_exact(&dual_d).abs_to_f64_upper();
-            let diff_target = r_dyadic.sub_exact(&target_d).abs_to_f64_upper();
-            max_residual = max_residual.max(diff_dual).max(diff_target);
-        }
-
-        if max_residual > proof.tolerance {
-            return Err(CertVerifyError::new(
-                UncertifiedReason::ResidualExceedsMargin,
-            ));
-        }
-
-        // Outward-round moment endpoints by the verified residual margin.
-        let verified_lower = (proof.verified_lower_candidate - max_residual).next_down();
-        let verified_upper = (proof.verified_upper_candidate + max_residual).next_up();
-
-        // Claimed endpoints must lie outward of (enclose) the verified endpoints.
+        // Claimed endpoints must enclose the verifier-computed [verified_lower, verified_upper].
         if artifact.claimed_lower > verified_lower || verified_upper > artifact.claimed_upper {
             return Err(CertVerifyError::new(UncertifiedReason::BoundViolation));
         }
 
+        let max_residual = max_res_lo.max(max_res_hi);
         Ok(VerifiedCertificate::mint(
             artifact.target_digest,
             verified_lower,

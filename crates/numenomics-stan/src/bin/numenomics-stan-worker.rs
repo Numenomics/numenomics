@@ -88,10 +88,44 @@ fn handle_handshake(
     ))
 }
 
-fn write_response(out: &mut BufWriter<io::StdoutLock<'_>>, resp: &WorkerResponse) -> io::Result<()> {
+fn write_response<W: Write>(out: &mut BufWriter<W>, resp: &WorkerResponse) -> io::Result<()> {
     serde_json::to_writer(&mut *out, resp).map_err(io::Error::other)?;
     out.write_all(b"\n")?;
     out.flush()
+}
+
+/// Duplicate fd 1 (`stdout`) as the dedicated JSON-lines protocol stream and redirect
+/// fd 1 to fd 2 (`stderr`) BEFORE loading or evaluating any Stan model.
+///
+/// This ensures any Stan `print(...)` writing to C `stdout` goes safely to `stderr`
+/// and can never corrupt JSON-lines protocol framing.
+#[cfg(unix)]
+fn claim_protocol_stdout() -> io::Result<std::fs::File> {
+    use std::os::unix::io::FromRawFd;
+
+    unsafe extern "C" {
+        fn dup(oldfd: std::ffi::c_int) -> std::ffi::c_int;
+        fn dup2(oldfd: std::ffi::c_int, newfd: std::ffi::c_int) -> std::ffi::c_int;
+        fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    // SAFETY: fd 1 (`stdout`) and fd 2 (`stderr`) are standard POSIX descriptors.
+    let proto_fd = unsafe { dup(1) };
+    if proto_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `proto_fd` holds the original protocol pipe; redirecting fd 1 -> fd 2
+    // routes any Stan `print(...)` output to `stderr`.
+    if unsafe { dup2(2, 1) } < 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: `proto_fd` was returned by `dup(1)` above.
+        unsafe {
+            close(proto_fd);
+        }
+        return Err(err);
+    }
+    // SAFETY: `proto_fd` is a valid, uniquely owned file descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(proto_fd) })
 }
 
 fn handle_request(state: &mut Option<ActiveModel>, req: WorkerRequest) -> (WorkerResponse, bool) {
@@ -306,10 +340,18 @@ fn dispatch_eval(active: &ActiveModel, req: WorkerRequest) -> WorkerResponse {
 }
 
 fn main() -> io::Result<()> {
-    let stdin = io::stdin();
+    #[cfg(unix)]
+    let proto_out = claim_protocol_stdout()?;
+    #[cfg(unix)]
+    let mut writer = BufWriter::new(proto_out);
+
+    #[cfg(not(unix))]
     let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
+    #[cfg(not(unix))]
     let mut writer = BufWriter::new(stdout.lock());
+
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
 
     let mut state: Option<ActiveModel> = None;
     let mut line = String::new();

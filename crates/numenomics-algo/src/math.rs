@@ -228,15 +228,14 @@ pub(crate) fn invert_precision_chol(l_prec: &Mat<f64>) -> Option<(Mat<f64>, Mat<
     Some((cov, l_cov))
 }
 
-/// Returns `true` iff the Oracle's normalization provenance permits reporting an evidence estimate.
+/// Returns `true` iff the Oracle's normalization provenance permits reporting an **absolute**
+/// evidence estimate (`NormalizationProvenance::Exact` ONLY; `KnownRelative` is kept distinct
+/// and never labeled as absolute evidence).
 #[must_use]
 pub(crate) fn can_report_evidence(desc: &OracleDescriptor) -> bool {
-    desc.kind.density_semantics().is_some_and(|sem| {
-        matches!(
-            sem.normalization,
-            NormalizationProvenance::Exact | NormalizationProvenance::KnownRelative { .. }
-        )
-    })
+    desc.kind
+        .density_semantics()
+        .is_some_and(|sem| sem.normalization == NormalizationProvenance::Exact)
 }
 
 /// Build a canonical [`RunProvenance`] from a bound plan, oracle descriptor, and device.

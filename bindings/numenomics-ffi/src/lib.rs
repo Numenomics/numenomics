@@ -14,7 +14,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
 
 use numenomics_core::oracle::{
@@ -303,16 +303,29 @@ struct FfiContextGuard {
     release_context: ReleaseContextFn,
     owner_thread: ThreadId,
     affinity: ExecutionAffinity,
+    /// Present iff `affinity == ExecutionAffinity::AnyThreadSerialized`; serializes
+    /// every foreign callback invocation and `release_context` across OS threads.
+    serialize_lock: Option<Mutex<()>>,
+}
+
+impl FfiContextGuard {
+    fn lock_if_serialized(&self) -> Option<MutexGuard<'_, ()>> {
+        self.serialize_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
 }
 
 // SAFETY: `FfiContextGuard` is only shared across threads when `affinity != CallerThreadOnly`
 // (or when `CallerThreadOnly`, every evaluation and free checks `owner_thread` before touching `context`).
+// When `affinity == AnyThreadSerialized`, every foreign callback and `release_context` acquires `serialize_lock`.
 unsafe impl Send for FfiContextGuard {}
 // SAFETY: Same invariant as `Send` above.
 unsafe impl Sync for FfiContextGuard {}
 
 impl Drop for FfiContextGuard {
     fn drop(&mut self) {
+        let _ser_guard = self.lock_if_serialized();
         // SAFETY: `release_context` was validated non-null at registration, and `retain_context`
         // (if present) succeeded before this guard was constructed.
         unsafe {
@@ -416,6 +429,7 @@ impl DensityEvaluator for FfiEvaluator {
         let mut lp = f64::NAN;
         let mut err_buf = [0_u8; 512];
         let mut err_written = 0_usize;
+        let ser_guard = self.inner.guard.lock_if_serialized();
         // SAFETY: `theta` has length `dim`, `out_lp` and `err_written` are valid writable pointers,
         // `err_buf` has length 512, and `context` is retained by `self.inner.guard`.
         let status = unsafe {
@@ -429,6 +443,7 @@ impl DensityEvaluator for FfiEvaluator {
                 &raw mut err_written,
             )
         };
+        drop(ser_guard);
         map_eval_status(status, lp, &err_buf, err_written)
     }
 }
@@ -460,6 +475,7 @@ impl GradEvaluator for FfiEvaluator {
         let mut lp = f64::NAN;
         let mut err_buf = [0_u8; 512];
         let mut err_written = 0_usize;
+        let ser_guard = self.inner.guard.lock_if_serialized();
         // SAFETY: `theta` and `grad_out` both have length `dim`, output pointers are valid,
         // and `context` is retained by `self.inner.guard`.
         let status = unsafe {
@@ -474,6 +490,7 @@ impl GradEvaluator for FfiEvaluator {
                 &raw mut err_written,
             )
         };
+        drop(ser_guard);
         let outcome = map_eval_status(status, lp, &err_buf, err_written)?;
         if matches!(outcome, EvalOutcome::Finite(_)) && grad_out.iter().any(|g| !g.is_finite()) {
             return Err(OracleError::NonFiniteOutput {
@@ -684,11 +701,13 @@ fn validate_and_register_vtable(
     }
 
     let owner_thread = std::thread::current().id();
+    let serialize_lock = (affinity == ExecutionAffinity::AnyThreadSerialized).then(|| Mutex::new(()));
     let guard = Arc::new(FfiContextGuard {
         context: vtable.context,
         release_context,
         owner_thread,
         affinity,
+        serialize_lock,
     });
 
     let descriptor = OracleDescriptor {

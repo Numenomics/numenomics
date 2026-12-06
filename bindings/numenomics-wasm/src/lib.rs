@@ -98,21 +98,31 @@ fn serialize_weighted_result(res: &InferenceResult) -> Result<String, String> {
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
+    if !max_lw.is_finite() {
+        return Err(
+            "all importance weights have zero mass (cannot compute weighted means)".to_owned(),
+        );
+    }
     let mut weighted_means = vec![0.0; d];
-    if max_lw.is_finite() {
-        let mut sum_w = 0.0;
-        for i in 0..n {
-            let w = (data.log_weights[i] - max_lw).exp();
-            sum_w += w;
-            for (j, mean_j) in weighted_means.iter_mut().enumerate().take(d) {
-                *mean_j += w * data.particles[i * d + j];
-            }
+    let mut sum_w = 0.0;
+    for i in 0..n {
+        let lw = data.log_weights[i];
+        if !lw.is_finite() {
+            continue;
         }
-        if sum_w > 0.0 {
-            for m in &mut weighted_means {
-                *m /= sum_w;
-            }
+        let w = (lw - max_lw).exp();
+        sum_w += w;
+        for (j, mean_j) in weighted_means.iter_mut().enumerate().take(d) {
+            *mean_j += w * data.particles[i * d + j];
         }
+    }
+    if sum_w <= 0.0 || !sum_w.is_finite() {
+        return Err(
+            "all importance weights have zero mass (cannot compute weighted means)".to_owned(),
+        );
+    }
+    for m in &mut weighted_means {
+        *m /= sum_w;
     }
 
     let payload = WeightedJsonResponse {
@@ -472,5 +482,54 @@ mod tests {
                 device: DeviceProfile::GpuWgpu,
             }
         );
+    }
+
+    #[test]
+    fn wasm_weighted_result_rejects_all_zero_mass_weights() {
+        use std::sync::Arc;
+        use numenomics_core::cert::GuaranteeLevel;
+        use numenomics_core::plan::DeviceProfile;
+        use numenomics_core::result::{
+            TailIndexOutcome, TailIndexQuality, WeightedParticlesArchive,
+        };
+        use numenomics_core::rng::RNG_SPEC_ID;
+
+        let prov = RunProvenance {
+            method_name: "IS".to_owned(),
+            oracle_name: "ZeroMass".to_owned(),
+            device_profile: DeviceProfile::Wasm,
+            execution_precision: ExecutionPrecision::Fp64,
+            rng_spec: RNG_SPEC_ID.to_owned(),
+            root_seed: 1,
+            gil_bound: false,
+            notes: vec![],
+        };
+        let res = InferenceResult::new(
+            prov,
+            GuaranteeLevel::Empirical,
+            ResultPayload::WeightedParticles {
+                data: WeightedParticlesArchive {
+                    n_particles: 3,
+                    n_params: 2,
+                    particles: Arc::from([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                    log_weights: Arc::from([f64::NEG_INFINITY; 3]),
+                    log_evidence_est: None,
+                },
+                diagnostics: ImportanceDiagnostics {
+                    tail_index: TailIndexOutcome::TiedWeightsUndefined,
+                    k_hat_gmr: None,
+                    k_hat_2nd: None,
+                    k_hat_safe: None,
+                    k_hat_fisher: None,
+                    tail_drift: None,
+                    quality: TailIndexQuality::Fail,
+                    ess_is: 0.0,
+                    tail_len: 0,
+                },
+            },
+        )
+        .unwrap();
+        let err = serialize_weighted_result(&res).unwrap_err();
+        assert!(err.contains("zero mass"), "unexpected error: {err}");
     }
 }

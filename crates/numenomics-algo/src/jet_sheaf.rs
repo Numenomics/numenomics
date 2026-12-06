@@ -122,12 +122,12 @@ fn student_t3_cdf(x: f64) -> f64 {
 
 /// Exact log-PDF of Student-`t(df = 3, loc, scale)`.
 #[inline]
-fn student_t3_log_pdf(x: f64, loc: f64, scale: f64) -> f64 {
+pub(crate) fn student_t3_log_pdf(x: f64, loc: f64, scale: f64) -> f64 {
     // lgamma(2) - lgamma(1.5) - 0.5 * ln(3*pi) = 0 - ln(0.5*sqrt(pi)) - 0.5*ln(3*pi)
-    // = ln(2 / (pi * sqrt(3)))
-    const LOG_C3: f64 = -0.999_583_647_352_946_6; // (2.0 / (PI * 3.0_f64.sqrt())).ln()
+    // = ln(2 / (pi * sqrt(3))) = -1.0008888496235095
+    let log_c3 = (2.0 / (PI * 3.0_f64.sqrt())).ln();
     let z = (x - loc) / scale;
-    LOG_C3 - scale.ln() - 2.0 * (z * z / 3.0).ln_1p()
+    log_c3 - scale.ln() - 2.0 * (z * z / 3.0).ln_1p()
 }
 
 /// Sample `r > 0` from Student-`t(df = 3, loc, scale)` truncated to `(0, +inf)`,
@@ -593,4 +593,20 @@ where
         DerivativeSource::FiniteDifference,
         |ev, theta, dir| fd_jet4_affine(ev, theta, dir, h, &mut scratch),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn student_t3_log_pdf_normalizer_is_exact() {
+        let exact_log_c3 = (2.0 / (PI * 3.0_f64.sqrt())).ln();
+        let got = student_t3_log_pdf(0.0, 0.0, 1.0);
+        assert!(
+            (got - exact_log_c3).abs() < 1e-15,
+            "expected {exact_log_c3}, got {got}"
+        );
+        assert!((got - (-1.000_888_849_623_509_5)).abs() < 1e-15);
+    }
 }

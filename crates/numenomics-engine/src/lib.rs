@@ -15,8 +15,9 @@ pub use numenomics_diag as diag;
 pub use numenomics_stan as stan;
 
 pub use numenomics_algo::coalescence::{
-    CoalescenceConfig, CoupledReplicateTrace, assemble_coalescence_result, run_coalescence_local,
-    run_coalescence_replicate, run_coalescence_traced_replicate,
+    CoalescenceConfig, CoalescenceReplicateOutcome, CoupledReplicateTrace,
+    assemble_coalescence_result, run_coalescence_local, run_coalescence_replicate,
+    run_coalescence_traced_replicate,
 };
 pub use numenomics_algo::importance::{
     ImportanceConfig, ProposalDist, run_importance_defensive, run_importance_local,
@@ -30,7 +31,7 @@ pub use numenomics_algo::levy_curl::{
 };
 pub use numenomics_algo::nuts::{
     NutsChainOutput, NutsConfig, assemble_nuts_result, run_nuts_chain, run_nuts_local,
-    run_nuts_local_with_config,
+    run_nuts_local_with_config, run_nuts_plan_local,
 };
 pub use numenomics_algo::polished_inla::{
     PartitionMode, PolishedInlaConfig, run_polished_inla_local,
@@ -41,11 +42,12 @@ pub use numenomics_core::oracle::{
     LocalOracle, OracleDescriptor, OracleError, SyncOracle,
 };
 pub use numenomics_core::plan::{
-    ExecutionDevice, ExecutionPrecision, InferencePlan, PlanValidationError, PreparedParallelRun,
-    PreparedRun,
+    ExecutionDevice, ExecutionPrecision, InferencePlan, NutsExecutionToken, NutsPlan,
+    PlanValidationError, PreparedParallelRun, PreparedRun,
 };
 pub use numenomics_core::result::{
-    ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload, RunProvenance,
+    ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResumablePairState, ResultPayload,
+    RunProvenance,
 };
 pub use numenomics_stan::{
     BridgeStanConfig, BridgeStanError, BridgeStanOracle, ConstantAttestation, NonThreadedPolicy,
@@ -72,6 +74,9 @@ where
     O: SyncOracle,
     O::WorkerEvaluator: GradEvaluator,
 {
+    let token = run.try_nuts_token().map_err(|e| OracleError::DomainError {
+        message: e.to_string(),
+    })?;
     let oracle = run.oracle();
     let desc = oracle.descriptor();
     let plan = run.method();
@@ -85,7 +90,7 @@ where
         .into_par_iter()
         .map(|c| {
             let mut eval = oracle.spawn_worker_evaluator()?;
-            run_nuts_chain(&mut eval, dim, c as u32, n_warmup, n_draws, seed, config)
+            run_nuts_chain(token, &mut eval, dim, c as u32, n_warmup, n_draws, seed, config)
         })
         .collect::<Result<Vec<_>, OracleError>>()?;
 
@@ -125,7 +130,7 @@ where
     let n_replicates = plan.n_draws;
     let seed = plan.seed;
 
-    let outputs: Vec<(f64, Option<u64>)> = (0..n_replicates)
+    let outputs: Vec<CoalescenceReplicateOutcome> = (0..n_replicates)
         .into_par_iter()
         .map(|r| {
             let mut eval = oracle.spawn_worker_evaluator()?;

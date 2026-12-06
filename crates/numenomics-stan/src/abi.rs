@@ -7,6 +7,7 @@ use std::fmt;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use libloading::Library;
@@ -28,6 +29,12 @@ pub(crate) fn lock_global_stan_ad() -> MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+/// Monotonic process-unique identifier assigned to each loaded [`BridgeStanLibrary`].
+///
+/// Prevents passing a [`BridgeStanRng`] created by one DSO into a [`BridgeStanModel`]
+/// loaded from a different DSO (whose C++ `bs_rng` ABI/layout may differ).
+static NEXT_LIBRARY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Process-global keep-loaded library cache (`bridgestan#111`).
 ///
@@ -152,6 +159,16 @@ pub enum BridgeStanError {
     /// Invalid configuration (e.g., attesting `Exact` normalization when `propto = true`).
     #[error("invalid BridgeStan configuration: {0}")]
     InvalidConfig(String),
+    /// `BridgeStanRng` was constructed from a different shared library than `BridgeStanModel`.
+    #[error(
+        "BridgeStan DSO mismatch: model belongs to library_id={model_library_id}, rng belongs to library_id={rng_library_id}"
+    )]
+    LibraryMismatch {
+        /// Unique ID of the model's loaded `BridgeStanLibrary`.
+        model_library_id: u64,
+        /// Unique ID of the RNG's loaded `BridgeStanLibrary`.
+        rng_library_id: u64,
+    },
     /// Worker process / IPC error.
     #[error("BridgeStan worker error: {0}")]
     Worker(String),
@@ -250,6 +267,7 @@ struct BridgeStanSymbols {
 pub struct BridgeStanLibrary {
     /// Kept mapped forever to avoid `bridgestan#111` unload deadlocks.
     lib: ManuallyDrop<Library>,
+    library_id: u64,
     symbols: BridgeStanSymbols,
     abi_version: BridgeStanAbiVersion,
     path: PathBuf,
@@ -258,6 +276,7 @@ pub struct BridgeStanLibrary {
 impl fmt::Debug for BridgeStanLibrary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BridgeStanLibrary")
+            .field("library_id", &self.library_id)
             .field("path", &self.path)
             .field("abi_version", &self.abi_version)
             .finish_non_exhaustive()
@@ -450,8 +469,11 @@ impl BridgeStanLibrary {
         // SAFETY: Exact BridgeStan 2.9 C ABI signature.
         let bs_rng_destruct = unsafe { load_symbol(&library, b"bs_rng_destruct\0") }?;
 
+        let library_id = NEXT_LIBRARY_ID.fetch_add(1, Ordering::Relaxed);
+
         Ok(Self {
             lib: library,
+            library_id,
             symbols: BridgeStanSymbols {
                 bs_model_construct,
                 bs_model_destruct,
@@ -476,6 +498,12 @@ impl BridgeStanLibrary {
         })
     }
 
+    /// Return the process-unique identifier for this loaded `BridgeStan` shared library.
+    #[must_use]
+    pub const fn library_id(&self) -> u64 {
+        self.library_id
+    }
+
     /// Return the verified `BridgeStan` ABI version.
     #[must_use]
     pub const fn abi_version(&self) -> BridgeStanAbiVersion {
@@ -494,6 +522,7 @@ impl BridgeStanLibrary {
 /// Calls `bs_rng_destruct` deterministically on drop.
 pub struct BridgeStanRng {
     lib: Arc<BridgeStanLibrary>,
+    library_id: u64,
     ptr: NonNull<BsRng>,
     serialized_global_ad: bool,
 }
@@ -501,6 +530,7 @@ pub struct BridgeStanRng {
 impl fmt::Debug for BridgeStanRng {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BridgeStanRng")
+            .field("library_id", &self.library_id)
             .field("serialized_global_ad", &self.serialized_global_ad)
             .finish_non_exhaustive()
     }
@@ -529,11 +559,19 @@ impl BridgeStanRng {
         let Some(ptr) = NonNull::new(raw) else {
             return Err(BridgeStanError::ConstructFailed(err.message()));
         };
+        let library_id = lib.library_id();
         Ok(Self {
             lib,
+            library_id,
             ptr,
             serialized_global_ad,
         })
+    }
+
+    /// Return the process-unique ID of the `BridgeStanLibrary` that created this RNG.
+    #[must_use]
+    pub const fn library_id(&self) -> u64 {
+        self.library_id
     }
 
     /// Raw `bs_rng*` pointer for `bs_param_constrain`.
@@ -559,6 +597,7 @@ impl Drop for BridgeStanRng {
 ///   construction, EVERY evaluation call, and `bs_model_destruct`.
 pub struct BridgeStanModel {
     lib: Arc<BridgeStanLibrary>,
+    library_id: u64,
     ptr: NonNull<BsModel>,
     build_flags: BridgeStanBuildFlags,
     model_name: String,
@@ -675,6 +714,7 @@ impl BridgeStanModel {
 
             Ok(Self {
                 lib: Arc::clone(lib),
+                library_id: lib.library_id(),
                 ptr,
                 build_flags,
                 model_name,
@@ -703,6 +743,12 @@ impl BridgeStanModel {
     #[must_use]
     pub fn library(&self) -> &Arc<BridgeStanLibrary> {
         &self.lib
+    }
+
+    /// Process-unique identifier of the underlying [`BridgeStanLibrary`].
+    #[must_use]
+    pub const fn library_id(&self) -> u64 {
+        self.library_id
     }
 
     /// Parsed build flags from `bs_model_info()`.
@@ -980,6 +1026,14 @@ impl BridgeStanModel {
             return Err(BridgeStanError::InvalidConfig(
                 "bs_rng is required when include_gq == true".to_owned(),
             ));
+        }
+        if let Some(r) = rng.as_ref()
+            && r.library_id() != self.library_id()
+        {
+            return Err(BridgeStanError::LibraryMismatch {
+                model_library_id: self.library_id(),
+                rng_library_id: r.library_id(),
+            });
         }
 
         let _guard = self.needs_global_lock().then(lock_global_stan_ad);

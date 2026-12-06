@@ -589,6 +589,147 @@ fn validate_precision_on_device(
     Ok(())
 }
 
+/// Sealed proof token attesting that a bound Oracle + device passed all NUTS validation gates
+/// (`DensityOracle`, `ReferenceMeasure::Lebesgue`, `UnconstrainedEuclidean` + `includes_jacobian`,
+/// `CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD`, and device precision checks).
+///
+/// Constructible ONLY via [`PreparedRun`] or [`PreparedParallelRun`]; prevents any unvalidated
+/// public bypass of `prepare` or self-declared requirement forgery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NutsExecutionToken(());
+
+/// Typed NUTS plan specification that unconditionally enforces
+/// `ReferenceMeasure::Lebesgue`, `CoordinateSpace::UnconstrainedEuclidean`,
+/// `includes_jacobian == true`, and `CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD`.
+///
+/// Unlike a raw [`InferencePlan`] with mutable requirement flags, callers cannot forge
+/// requirements to run NUTS on `ReferenceMeasure::Counting` or gradient-free oracles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NutsPlan {
+    /// Requested floating-point execution precision.
+    pub execution_precision: ExecutionPrecision,
+    /// Number of Markov chains (`>= 1`).
+    pub n_chains: usize,
+    /// Number of warmup transitions.
+    pub n_warmup: usize,
+    /// Number of post-warmup production draws (`>= 1`).
+    pub n_draws: usize,
+    /// Root seed for `Philox-4x32-10`.
+    pub seed: u64,
+}
+
+impl NutsPlan {
+    /// Construct a standard `Fp64` typed NUTS plan.
+    #[must_use]
+    pub const fn new(n_chains: usize, n_warmup: usize, n_draws: usize, seed: u64) -> Self {
+        Self {
+            execution_precision: ExecutionPrecision::Fp64,
+            n_chains,
+            n_warmup,
+            n_draws,
+            seed,
+        }
+    }
+
+    /// Override `execution_precision` using builder style.
+    #[must_use]
+    pub const fn with_precision(mut self, precision: ExecutionPrecision) -> Self {
+        self.execution_precision = precision;
+        self
+    }
+
+    /// Convert into the equivalent canonical [`InferencePlan`].
+    #[must_use]
+    pub fn to_inference_plan(&self) -> InferencePlan {
+        InferencePlan::nuts(self.n_chains, self.n_warmup, self.n_draws, self.seed)
+            .with_precision(self.execution_precision)
+    }
+
+    /// Validate and bind this typed NUTS plan to a caller-thread `DensityOracle` and `ExecutionDevice`.
+    ///
+    /// # Errors
+    /// Returns [`PlanValidationError`] if any NUTS measure, coordinate, Jacobian, capability,
+    /// or device-precision gate fails.
+    pub fn prepare<'o, O: DensityOracle + ?Sized>(
+        &self,
+        oracle: &'o O,
+        device: &ExecutionDevice,
+    ) -> Result<PreparedRun<'o, O, Self>, PlanValidationError> {
+        let plan = self.to_inference_plan();
+        let descriptor = oracle.descriptor();
+        validate_nuts_oracle_descriptor(&descriptor)?;
+        plan.validate_common(&descriptor, device)?;
+        Ok(PreparedRun {
+            oracle,
+            device: *device,
+            method: self.clone(),
+        })
+    }
+
+    /// Validate and bind this typed NUTS plan for parallel execution on a `SyncOracle`.
+    ///
+    /// # Errors
+    /// Returns [`PlanValidationError`] if affinity is not `ConcurrentWorkers` or any NUTS
+    /// validation gate fails.
+    pub fn prepare_parallel<'o, O: SyncOracle + ?Sized>(
+        &self,
+        oracle: &'o O,
+        device: &ExecutionDevice,
+    ) -> Result<PreparedParallelRun<'o, O, Self>, PlanValidationError> {
+        let plan = self.to_inference_plan();
+        let descriptor = oracle.descriptor();
+        validate_nuts_oracle_descriptor(&descriptor)?;
+        if descriptor.affinity != ExecutionAffinity::ConcurrentWorkers {
+            return Err(PlanValidationError::AffinityViolation {
+                required: ExecutionAffinity::ConcurrentWorkers,
+                actual: descriptor.affinity,
+            });
+        }
+        plan.validate_common(&descriptor, device)?;
+        Ok(PreparedParallelRun {
+            oracle,
+            device: *device,
+            method: self.clone(),
+        })
+    }
+}
+
+fn validate_nuts_oracle_descriptor(descriptor: &OracleDescriptor) -> Result<(), PlanValidationError> {
+    if descriptor.kind.is_simulator_only() {
+        return Err(PlanValidationError::DensityOracleRequired);
+    }
+    let required = CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD;
+    if !descriptor.capabilities.contains(required) {
+        return Err(PlanValidationError::MissingCapability {
+            required,
+            actual: descriptor.capabilities,
+        });
+    }
+    let Some(semantics) = descriptor.kind.density_semantics() else {
+        return Err(PlanValidationError::DensityOracleRequired);
+    };
+    if semantics.reference_measure != ReferenceMeasure::Lebesgue {
+        return Err(PlanValidationError::IncompatibleReferenceMeasure {
+            required: ReferenceMeasure::Lebesgue,
+            actual: semantics.reference_measure.clone(),
+        });
+    }
+    if semantics.coordinate_space != CoordinateSpace::UnconstrainedEuclidean {
+        return Err(PlanValidationError::IncompatibleDensitySemantics {
+            detail: format!(
+                "NUTS requires UnconstrainedEuclidean coordinate space, got {:?}",
+                semantics.coordinate_space
+            ),
+        });
+    }
+    if !semantics.includes_jacobian {
+        return Err(PlanValidationError::IncompatibleDensitySemantics {
+            detail: "NUTS requires includes_jacobian == true".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Opaque, private-field bound plan for caller-thread / local execution.
 ///
 /// Binds the actual validated oracle handle `&'o O`, probed [`ExecutionDevice`],
@@ -627,6 +768,31 @@ impl<'o, O: LocalOracle + ?Sized, M> PreparedRun<'o, O, M> {
     #[must_use]
     pub const fn method(&self) -> &M {
         &self.method
+    }
+}
+
+impl<O: LocalOracle + ?Sized> PreparedRun<'_, O, NutsPlan> {
+    /// Mint a sealed [`NutsExecutionToken`] from this typed, validated NUTS run.
+    #[must_use]
+    pub const fn nuts_token(&self) -> NutsExecutionToken {
+        NutsExecutionToken(())
+    }
+}
+
+impl<O: LocalOracle + ?Sized> PreparedRun<'_, O, InferencePlan> {
+    /// Verify that the bound Oracle unconditionally satisfies NUTS requirements (`Lebesgue`,
+    /// `UnconstrainedEuclidean` + `includes_jacobian`, `LOG_DENSITY | GRAD`) and mint a
+    /// sealed [`NutsExecutionToken`].
+    ///
+    /// Prevents callers from forging self-declared requirements on `InferencePlan` to run NUTS
+    /// on `ReferenceMeasure::Counting` or gradient-free oracles.
+    ///
+    /// # Errors
+    /// Returns [`PlanValidationError`] if the bound Oracle violates any NUTS requirement.
+    pub fn try_nuts_token(&self) -> Result<NutsExecutionToken, PlanValidationError> {
+        let descriptor = self.oracle.descriptor();
+        validate_nuts_oracle_descriptor(&descriptor)?;
+        Ok(NutsExecutionToken(()))
     }
 }
 
@@ -670,6 +836,28 @@ impl<'o, O: SyncOracle + ?Sized, M> PreparedParallelRun<'o, O, M> {
     #[must_use]
     pub const fn method(&self) -> &M {
         &self.method
+    }
+}
+
+impl<O: SyncOracle + ?Sized> PreparedParallelRun<'_, O, NutsPlan> {
+    /// Mint a sealed [`NutsExecutionToken`] from this typed, validated parallel NUTS run.
+    #[must_use]
+    pub const fn nuts_token(&self) -> NutsExecutionToken {
+        NutsExecutionToken(())
+    }
+}
+
+impl<O: SyncOracle + ?Sized> PreparedParallelRun<'_, O, InferencePlan> {
+    /// Verify that the bound `SyncOracle` unconditionally satisfies NUTS requirements (`Lebesgue`,
+    /// `UnconstrainedEuclidean` + `includes_jacobian`, `LOG_DENSITY | GRAD`) and mint a
+    /// sealed [`NutsExecutionToken`].
+    ///
+    /// # Errors
+    /// Returns [`PlanValidationError`] if the bound Oracle violates any NUTS requirement.
+    pub fn try_nuts_token(&self) -> Result<NutsExecutionToken, PlanValidationError> {
+        let descriptor = self.oracle.descriptor();
+        validate_nuts_oracle_descriptor(&descriptor)?;
+        Ok(NutsExecutionToken(()))
     }
 }
 

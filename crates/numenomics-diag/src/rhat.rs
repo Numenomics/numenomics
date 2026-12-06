@@ -137,9 +137,12 @@ pub fn rank_split_rhat(chains: &[&[f64]]) -> RhatResult {
     let bulk_chains: Vec<Vec<f64>> = (0..m).map(|i| z_bulk[i * s..(i + 1) * s].to_vec()).collect();
     let rhat_bulk = split_rhat_raw(&bulk_chains);
 
-    // 2. Folded rank-normalized split-Rhat on |x - median(x)|
+    // 2. Folded rank-normalized split-Rhat on |x - median(x)|.
+    // Scale both terms by 0.5 before subtracting so extreme finite inputs (f64::MAX / -f64::MAX)
+    // never overflow to INFINITY; rank order is strictly preserved under positive scaling.
     let med = median(&flat);
-    let folded_flat: Vec<f64> = flat.iter().map(|&x| (x - med).abs()).collect();
+    let half_med = med * 0.5;
+    let folded_flat: Vec<f64> = flat.iter().map(|&x| (x * 0.5 - half_med).abs()).collect();
     let z_folded = rank_normalize(&folded_flat);
     let folded_chains: Vec<Vec<f64>> = (0..m)
         .map(|i| z_folded[i * s..(i + 1) * s].to_vec())

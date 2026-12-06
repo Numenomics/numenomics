@@ -13,6 +13,11 @@ repository = "https://github.com/Numenomics/numenomics"
 name = "numenomics_r"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+# Enable when linking against libR + `src/numenomics_interrupt_trampoline.c` via `R CMD INSTALL`.
+r-runtime = []
+
 [dependencies]
 numenomics-core = { path = "../../../../crates/numenomics-core" }
 numenomics-diag = { path = "../../../../crates/numenomics-diag" }

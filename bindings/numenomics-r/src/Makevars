@@ -1,0 +1,16 @@
+TARGET_DIR = ./rust/target
+LIBDIR = $(TARGET_DIR)/release
+STATLIB = $(LIBDIR)/libnumenomics_r.a
+PKG_LIBS = -L$(LIBDIR) -lnumenomics_r
+
+OBJECTS = entrypoint.o numenomics_interrupt_trampoline.o
+
+all: $(SHLIB)
+
+$(SHLIB): $(STATLIB) $(OBJECTS)
+
+$(STATLIB):
+	cargo build --release --manifest-path=rust/Cargo.toml --target-dir=$(TARGET_DIR) --features r-runtime
+
+clean:
+	rm -Rf $(SHLIB) $(STATLIB) $(OBJECTS) $(TARGET_DIR)
