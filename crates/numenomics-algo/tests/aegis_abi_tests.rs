@@ -1242,6 +1242,14 @@ fn regression_s8_and_s15_r3_energy_common_scaling_and_hodge_softmax_overflow() {
         "expected exact 2*ulp subnormal energy {expected_tiny:e}, got {ed_tiny:e}"
     );
 
+    // S8 R5: near-MAX exact energy distance (obs = [0], ref = [-0.91*MAX, -MAX/2]) stays finite.
+    let near_max_ref = [-0.91 * f64::MAX, -f64::MAX / 2.0];
+    let ed_near_max = energy_distance_point(&near_max_ref, 2, 1, &[0.0]).expect("energy near max");
+    assert!(
+        ed_near_max.is_finite() && ed_near_max > 0.99 * f64::MAX,
+        "expected finite energy near f64::MAX, got {ed_near_max:e}"
+    );
+
     // S15 R4: edges (0,1,-1e16) and (0,2,1e16) with priors [1, 0, -1e16] must preserve the
     // +1.0 logit difference via compensated summation (~[0.731, 0.0, 0.269]), NOT [0.5, 0, 0.5].
     let edges_r4 = vec![

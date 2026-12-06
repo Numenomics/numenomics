@@ -247,9 +247,11 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
     (s, e)
 }
 
-/// Compute `(a1 + b1) - (a2 + b2)` for finite inputs using Shewchuk `grow_expansion` exact
-/// compensated summation over the 4 signed terms `[a1, b1, -a2, -b2]`, with exact power-of-two
-/// scaling (`0.125` / `8.0`) when magnitudes exceed `1e300` to prevent intermediate overflow.
+/// Compute `(a1 + b1) - (a2 + b2)` for finite inputs using Shewchuk `grow_expansion`
+/// compensated summation over the 4 signed terms `[a1, b1, -a2, -b2]`, scaling by the
+/// power-of-two factor `0.125` / `8.0` when magnitudes exceed `1e300` to prevent intermediate
+/// overflow (exact for all normal terms; subnormal terms may underflow to zero, which cannot
+/// affect softmax probabilities at `> 1e300` logit scale).
 fn shifted_logit_diff(a1: f64, b1: f64, a2: f64, b2: f64) -> f64 {
     let terms = [a1, b1, -a2, -b2];
     let max_abs = terms.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
@@ -2092,10 +2094,9 @@ pub fn energy_distance_point(
     }
 
     // Normalize all points into a common bounded domain before accumulating sums.
-    // Prefer full-span shifting from `coord_min` whenever every coordinate span is finite so
-    // tiny subnormal ranges (e.g. `f64::MIN_POSITIVE` vs `next_up()`) are never erased by halving;
-    // fall back to overflow-free half-center/half-span scaling only when a coordinate span exceeds
-    // `f64::MAX`.
+    // Use centered half-span normalization for normal and large spans (overflow-free up to
+    // f64::MAX), and fall back to full-span shifting from `coord_min` only when spans are tiny
+    // (`< 1e-300`) so halving never loses subnormal precision.
     let mut coord_min = y_obs.to_vec();
     let mut coord_max = y_obs.to_vec();
     for i in 0..n_ref {
@@ -2122,7 +2123,9 @@ pub fn energy_distance_point(
         }
     }
 
-    let (anchor, scale) = if span_overflowed {
+    let (anchor, scale) = if !span_overflowed && max_full_span < 1e-300 {
+        (coord_min, max_full_span)
+    } else {
         let mut center = vec![0.0_f64; data_dim];
         let mut half_scale = 0.0_f64;
         for c in 0..data_dim {
@@ -2133,8 +2136,6 @@ pub fn energy_distance_point(
             }
         }
         (center, half_scale)
-    } else {
-        (coord_min, max_full_span)
     };
     if scale == 0.0 {
         return Ok(0.0);
