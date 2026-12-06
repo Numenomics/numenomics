@@ -1,0 +1,21 @@
+[package]
+name = "numenomics-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+numenomics-core = { path = "../../crates/numenomics-core" }
+numenomics-diag = { path = "../../crates/numenomics-diag" }
+numenomics-algo = { path = "../../crates/numenomics-algo" }
+numenomics-engine = { path = "../../crates/numenomics-engine" }
+libc.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

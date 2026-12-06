@@ -1,0 +1,563 @@
+//! Paper 08: Polished Black-Box INLA (Laplace/Schur Marginalization + Defensive Student-`t`
+//! Quadrature + Paper 14 `HzPsis` with `TiedWeightsPolicy::Undefined` + Delayed-Acceptance IMH Polish).
+//!
+//! Uses `faer` Cholesky for conditional latent precision factorization and Schur-complement
+//! marginal precision, stamps derivative provenance honestly, and triggers fresh-proposal
+//! IMH polish whenever `k_hat >= 0.7`.
+//!
+//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+
+use std::sync::Arc;
+
+use faer::Mat;
+use numenomics_core::cert::GuaranteeLevel;
+use numenomics_core::oracle::{
+    DensityOracle, DerivativeSource, EvalOutcome, GradEvaluator, HessianEvaluator, OracleError,
+};
+use numenomics_core::plan::{InferencePlan, PreparedRun};
+use numenomics_core::result::{
+    InferenceResult, ResultPayload, TailIndexOutcome, TailIndexQuality, WeightedParticlesArchive,
+};
+use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
+use serde::{Deserialize, Serialize};
+
+use crate::math::{
+    can_report_evidence, chol_mvt_log_density, invert_precision_chol, log_sum_exp,
+    make_provenance, sample_chi2, solve_chol_vec, stabilized_cholesky,
+};
+
+/// How Paper 08 partitions parameters into latent Gaussian block `x` and hyperparameter block `phi`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartitionMode {
+    /// Explicit user-supplied index partition covering `0..dim` disjointly.
+    UserSupplied {
+        /// Indices of latent parameters `x`.
+        latent_indices: Vec<usize>,
+        /// Indices of hyperparameters `phi`.
+        hyper_indices: Vec<usize>,
+    },
+    /// Explicitly costed finite-difference Hessian coupling heuristic.
+    ///
+    /// Probes the joint Hessian at the mode and assigns up to `max_hyper_dim` coordinates
+    /// with the strongest off-diagonal coupling energy to `hyper_indices`.
+    FiniteDiffHeuristic {
+        /// Maximum number of hyperparameters to select (clamped to `[1, dim - 1]`).
+        max_hyper_dim: usize,
+    },
+}
+
+/// Configuration for Paper 08 Polished Black-Box INLA.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PolishedInlaConfig {
+    /// Latent vs hyperparameter index partition strategy.
+    pub partition: PartitionMode,
+    /// Degrees of freedom for the defensive Student-`t` hyperparameter proposal (default `5.0`).
+    pub hyper_df: f64,
+    /// Degrees of freedom for the defensive Student-`t` conditional latent proposal (default `7.0`).
+    pub latent_df: f64,
+    /// Finite-difference step size when `HessianEvaluator` is unavailable (default `1e-4`).
+    pub fd_step: f64,
+    /// Maximum Newton / gradient ascent iterations for mode finding (default `40`).
+    pub max_opt_iters: usize,
+    /// Pareto `k_hat` threshold triggering delayed-acceptance IMH polish (default `0.7`).
+    pub polish_k_threshold: f64,
+}
+
+impl Default for PolishedInlaConfig {
+    fn default() -> Self {
+        Self {
+            partition: PartitionMode::FiniteDiffHeuristic { max_hyper_dim: 1 },
+            hyper_df: 5.0,
+            latent_df: 7.0,
+            fd_step: 1e-4,
+            max_opt_iters: 40,
+            polish_k_threshold: 0.7,
+        }
+    }
+}
+
+/// Validate that `latent` and `hyper` form a disjoint partition of `0..dim` with both non-empty.
+fn validate_partition(
+    dim: usize,
+    latent: &[usize],
+    hyper: &[usize],
+) -> Result<(), OracleError> {
+    if latent.is_empty() || hyper.is_empty() || latent.len() + hyper.len() != dim {
+        return Err(OracleError::DomainError {
+            message: format!(
+                "INLA partition must be non-empty and cover 0..{dim}; got latent={}, hyper={}",
+                latent.len(),
+                hyper.len()
+            ),
+        });
+    }
+    let mut seen = vec![false; dim];
+    for &idx in latent.iter().chain(hyper.iter()) {
+        if idx >= dim || seen[idx] {
+            return Err(OracleError::DomainError {
+                message: format!("invalid or duplicate index {idx} in INLA partition for dim={dim}"),
+            });
+        }
+        seen[idx] = true;
+    }
+    Ok(())
+}
+
+/// Choose latent vs hyperparameter partition from Hessian off-diagonal coupling energy.
+fn heuristic_partition_from_precision(prec: &Mat<f64>, max_hyper_dim: usize) -> (Vec<usize>, Vec<usize>) {
+    let dim = prec.nrows();
+    let n_hyper = max_hyper_dim.clamp(1, dim.saturating_sub(1));
+    let mut scores: Vec<(usize, f64)> = (0..dim)
+        .map(|i| {
+            let mut coupling = 0.0;
+            let diag_i = prec[(i, i)].abs().max(1e-8);
+            for j in 0..dim {
+                if i != j {
+                    let diag_j = prec[(j, j)].abs().max(1e-8);
+                    let norm_off = prec[(i, j)].abs() / (diag_i * diag_j).sqrt();
+                    coupling += norm_off * norm_off;
+                }
+            }
+            (i, coupling)
+        })
+        .collect();
+    // Sort descending by coupling energy; break ties deterministically by index.
+    scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut hyper: Vec<usize> = scores.iter().take(n_hyper).map(|&(i, _)| i).collect();
+    let mut latent: Vec<usize> = scores.iter().skip(n_hyper).map(|&(i, _)| i).collect();
+    hyper.sort_unstable();
+    latent.sort_unstable();
+    (latent, hyper)
+}
+
+/// Locate the joint MAP/mode via damped gradient ascent with backtracking line search.
+fn find_joint_mode<E: GradEvaluator>(
+    eval: &mut E,
+    dim: usize,
+    max_iters: usize,
+) -> Result<Vec<f64>, OracleError> {
+    let mut theta = vec![0.0; dim];
+    let mut grad = vec![0.0; dim];
+    let mut cur_lp = match eval.log_density_grad(&theta, &mut grad)? {
+        EvalOutcome::Finite(lp) if lp.is_finite() => lp,
+        _ => {
+            return Err(OracleError::DomainError {
+                message: "initial origin point is outside support in Polished INLA".to_owned(),
+            });
+        }
+    };
+
+    let mut candidate = vec![0.0; dim];
+    let mut cand_grad = vec![0.0; dim];
+    let mut step = 0.25_f64;
+
+    for _ in 0..max_iters {
+        let gnorm: f64 = grad.iter().map(|&g| g * g).sum::<f64>().sqrt();
+        if gnorm < 1e-7 {
+            break;
+        }
+        let inv_scale = if gnorm > 10.0 { 10.0 / gnorm } else { 1.0 };
+        let mut accepted = false;
+        let mut s = step;
+        for _ in 0..10 {
+            for i in 0..dim {
+                candidate[i] = theta[i] + s * inv_scale * grad[i];
+            }
+            if let Ok(EvalOutcome::Finite(lp_c)) = eval.log_density_grad(&candidate, &mut cand_grad)
+                && lp_c.is_finite()
+                && lp_c >= cur_lp
+            {
+                theta.copy_from_slice(&candidate);
+                grad.copy_from_slice(&cand_grad);
+                cur_lp = lp_c;
+                step = (s * 1.25).min(1.0);
+                accepted = true;
+                break;
+            }
+            s *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    Ok(theta)
+}
+
+/// Approximate negative Hessian `-H(theta)` via central finite differences of the gradient.
+fn fd_neg_hessian<E: GradEvaluator>(
+    eval: &mut E,
+    theta: &[f64],
+    h: f64,
+) -> Result<Mat<f64>, OracleError> {
+    let d = theta.len();
+    let mut prec = Mat::zeros(d, d);
+    let mut pt = theta.to_vec();
+    let mut gp = vec![0.0; d];
+    let mut gm = vec![0.0; d];
+
+    for j in 0..d {
+        pt[j] = theta[j] + h;
+        let ok_p = matches!(eval.log_density_grad(&pt, &mut gp)?, EvalOutcome::Finite(_));
+        pt[j] = theta[j] - h;
+        let ok_m = matches!(eval.log_density_grad(&pt, &mut gm)?, EvalOutcome::Finite(_));
+        pt[j] = theta[j];
+        if ok_p && ok_m {
+            for i in 0..d {
+                prec[(i, j)] = -(gp[i] - gm[i]) / (2.0 * h);
+            }
+        } else {
+            prec[(j, j)] = 1.0;
+        }
+    }
+    // Symmetrize.
+    for i in 0..d {
+        for j in (i + 1)..d {
+            let avg = f64::midpoint(prec[(i, j)], prec[(j, i)]);
+            prec[(i, j)] = avg;
+            prec[(j, i)] = avg;
+        }
+    }
+    Ok(prec)
+}
+
+/// Sample a multivariate Student-`t(df, mean, L L^T)` vector and return its exact log-density.
+fn sample_chol_mvt(
+    mean: &[f64],
+    chol_l: &Mat<f64>,
+    df: f64,
+    rng: &mut Substream,
+    out: &mut [f64],
+) -> f64 {
+    let d = mean.len();
+    let chi2 = sample_chi2(df, rng);
+    let scale = (df / chi2).sqrt();
+    let mut z = vec![0.0; d];
+    rng.fill_normal_f64(&mut z);
+    for i in 0..d {
+        let mut acc = mean[i];
+        for j in 0..=i {
+            acc += chol_l[(i, j)] * (scale * z[j]);
+        }
+        out[i] = acc;
+    }
+    chol_mvt_log_density(out, mean, chol_l, df)
+}
+
+/// Core Paper 08 Polished Black-Box INLA implementation parameterized by a negative-Hessian provider.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines, clippy::similar_names)]
+fn execute_polished_inla_core<O, E, H>(
+    run: &PreparedRun<'_, O, InferencePlan>,
+    config: &PolishedInlaConfig,
+    eval: &mut E,
+    hessian_source: DerivativeSource,
+    mut eval_neg_hessian: H,
+) -> Result<InferenceResult, OracleError>
+where
+    O: DensityOracle,
+    E: GradEvaluator,
+    H: FnMut(&mut E, &[f64]) -> Result<Mat<f64>, OracleError>,
+{
+    let desc = run.oracle().descriptor();
+    let plan = run.method();
+    let dim = desc.dim;
+    if dim < 2 {
+        return Err(OracleError::DomainError {
+            message: format!("Paper 08 Polished INLA requires dim >= 2, got {dim}"),
+        });
+    }
+
+    // 1. Find joint mode theta_hat and joint negative Hessian P = -H(theta_hat).
+    let mode = find_joint_mode(eval, dim, config.max_opt_iters)?;
+    let prec_full = eval_neg_hessian(eval, &mode)?;
+
+    // 2. Partition into latent x and hyperparameter phi indices.
+    let (latent_idx, hyper_idx, partition_label) = match &config.partition {
+        PartitionMode::UserSupplied {
+            latent_indices,
+            hyper_indices,
+        } => {
+            validate_partition(dim, latent_indices, hyper_indices)?;
+            (latent_indices.clone(), hyper_indices.clone(), "UserSupplied")
+        }
+        PartitionMode::FiniteDiffHeuristic { max_hyper_dim } => {
+            let (lat, hyp) = heuristic_partition_from_precision(&prec_full, *max_hyper_dim);
+            validate_partition(dim, &lat, &hyp)?;
+            (lat, hyp, "FiniteDiffHeuristic")
+        }
+    };
+
+    let n_x = latent_idx.len();
+    let n_h = hyper_idx.len();
+
+    // 3. Extract blocks P_xx, P_xh, P_hh and compute faer Cholesky + Schur complement.
+    let mut p_xx = Mat::zeros(n_x, n_x);
+    let mut p_xh = Mat::zeros(n_x, n_h);
+    let mut p_hh = Mat::zeros(n_h, n_h);
+
+    for (r, &ir) in latent_idx.iter().enumerate() {
+        for (c, &ic) in latent_idx.iter().enumerate() {
+            p_xx[(r, c)] = prec_full[(ir, ic)];
+        }
+        for (c, &jc) in hyper_idx.iter().enumerate() {
+            p_xh[(r, c)] = prec_full[(ir, jc)];
+        }
+    }
+    for (r, &ir) in hyper_idx.iter().enumerate() {
+        for (c, &ic) in hyper_idx.iter().enumerate() {
+            p_hh[(r, c)] = prec_full[(ir, ic)];
+        }
+    }
+
+    let (l_pxx, log_det_pxx) = stabilized_cholesky(&p_xx).ok_or_else(|| OracleError::DomainError {
+        message: "failed faer Cholesky factorization of conditional latent precision P_xx".to_owned(),
+    })?;
+    let (_cov_xx, l_cov_xx) =
+        invert_precision_chol(&l_pxx).ok_or_else(|| OracleError::DomainError {
+            message: "failed to invert conditional latent precision P_xx".to_owned(),
+        })?;
+
+    // Compute M = P_xx^{-1} P_xh (n_x x n_h) and Schur complement S_hh = P_hh - P_hx M.
+    let mut schur_map = Mat::zeros(n_x, n_h);
+    let mut col_buf = vec![0.0; n_x];
+    for c in 0..n_h {
+        for r in 0..n_x {
+            col_buf[r] = p_xh[(r, c)];
+        }
+        let sol = solve_chol_vec(&l_pxx, &col_buf);
+        for r in 0..n_x {
+            schur_map[(r, c)] = sol[r];
+        }
+    }
+
+    let mut p_marg_hh = p_hh.clone();
+    for i in 0..n_h {
+        for j in 0..n_h {
+            let mut dot_val = 0.0;
+            for r in 0..n_x {
+                dot_val += p_xh[(r, i)] * schur_map[(r, j)];
+            }
+            p_marg_hh[(i, j)] -= dot_val;
+        }
+    }
+    // Symmetrize Schur complement.
+    for i in 0..n_h {
+        for j in (i + 1)..n_h {
+            let avg = f64::midpoint(p_marg_hh[(i, j)], p_marg_hh[(j, i)]);
+            p_marg_hh[(i, j)] = avg;
+            p_marg_hh[(j, i)] = avg;
+        }
+    }
+
+    let (l_phh, _log_det_phh) =
+        stabilized_cholesky(&p_marg_hh).ok_or_else(|| OracleError::DomainError {
+            message: "failed faer Cholesky factorization of Schur marginal precision".to_owned(),
+        })?;
+    let (_cov_hh, l_cov_hh) =
+        invert_precision_chol(&l_phh).ok_or_else(|| OracleError::DomainError {
+            message: "failed to invert Schur marginal precision".to_owned(),
+        })?;
+
+    let mode_x: Vec<f64> = latent_idx.iter().map(|&i| mode[i]).collect();
+    let mode_h: Vec<f64> = hyper_idx.iter().map(|&i| mode[i]).collect();
+
+    // Closure to draw one joint proposal (x, phi) and evaluate its exact target & proposal log-densities.
+    let draw_inla_proposal =
+        |eval_ref: &mut E, rng: &mut Substream, theta_out: &mut [f64]| -> Result<f64, OracleError> {
+            let mut phi = vec![0.0; n_h];
+            let log_q_h = sample_chol_mvt(&mode_h, &l_cov_hh, config.hyper_df, rng, &mut phi);
+
+            // Conditional latent mode via Schur linear shift: x_hat(phi) = mode_x - M * (phi - mode_h).
+            let mut cond_mean_x = mode_x.clone();
+            for r in 0..n_x {
+                let mut shift = 0.0;
+                for c in 0..n_h {
+                    shift += schur_map[(r, c)] * (phi[c] - mode_h[c]);
+                }
+                cond_mean_x[r] -= shift;
+            }
+
+            let mut x_draw = vec![0.0; n_x];
+            let log_q_x = sample_chol_mvt(&cond_mean_x, &l_cov_xx, config.latent_df, rng, &mut x_draw);
+
+            for (r, &ir) in latent_idx.iter().enumerate() {
+                theta_out[ir] = x_draw[r];
+            }
+            for (c, &ic) in hyper_idx.iter().enumerate() {
+                theta_out[ic] = phi[c];
+            }
+
+            let log_q_joint = log_q_h + log_q_x;
+            match eval_ref.log_density(theta_out) {
+                Ok(EvalOutcome::Finite(lp)) if lp.is_finite() => Ok(lp - log_q_joint),
+                Ok(EvalOutcome::OutsideSupport | EvalOutcome::Finite(_))
+                | Err(OracleError::DomainError { .. }) => Ok(f64::NEG_INFINITY),
+                Err(fatal) => Err(fatal),
+            }
+        };
+
+    // 4. Production importance draws in `PhaseDomain::Production`.
+    let n_particles = plan.n_draws;
+    let mut particles = vec![0.0; n_particles * dim];
+    let mut log_weights = Vec::with_capacity(n_particles);
+
+    for i in 0..n_particles {
+        let mut rng = Substream::new(plan.seed, PhaseDomain::Production, 0, i as u64);
+        let slot = &mut particles[i * dim..(i + 1) * dim];
+        let lw = draw_inla_proposal(eval, &mut rng, slot)?;
+        log_weights.push(lw);
+    }
+
+    // 5. Paper 14 HzPsis with Paper 08's mandatory `TiedWeightsPolicy::Undefined`!
+    let hz = compute_hz_psis(&log_weights, TiedWeightsPolicy::Undefined);
+
+    // 6. Delayed-acceptance IMH polish when k_hat >= polish_k_threshold (default 0.7) or Fail.
+    let needs_polish = match hz.tail_index {
+        TailIndexOutcome::Finite(k) | TailIndexOutcome::TiedWeightsSentinel(k) => {
+            k >= config.polish_k_threshold
+        }
+        TailIndexOutcome::TiedWeightsUndefined => false,
+    } || hz.quality == TailIndexQuality::Fail && hz.k_hat.is_some();
+
+    let mut imh_accept_rate = None;
+    if needs_polish && n_particles > 0 {
+        let mut cur_theta = vec![0.0; dim];
+        let mut prop_theta = vec![0.0; dim];
+        // Initialize from highest-weight production particle.
+        let best_idx = log_weights
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(idx, _)| idx);
+        cur_theta.copy_from_slice(&particles[best_idx * dim..(best_idx + 1) * dim]);
+        let mut cur_lw = log_weights[best_idx];
+
+        let mut accepted = 0_usize;
+        for i in 0..n_particles {
+            let mut rng = Substream::new(plan.seed, PhaseDomain::Resampling, 0, i as u64);
+            let prop_lw = draw_inla_proposal(eval, &mut rng, &mut prop_theta)?;
+            let log_alpha = if cur_lw.is_finite() {
+                (prop_lw - cur_lw).min(0.0)
+            } else if prop_lw.is_finite() {
+                0.0
+            } else {
+                f64::NEG_INFINITY
+            };
+            if log_alpha.is_finite() && rng.uniform_f64().ln() < log_alpha {
+                cur_theta.copy_from_slice(&prop_theta);
+                cur_lw = prop_lw;
+                accepted += 1;
+            }
+            particles[i * dim..(i + 1) * dim].copy_from_slice(&cur_theta);
+        }
+        imh_accept_rate = Some((accepted as f64) / (n_particles as f64));
+    }
+
+    let report_evidence = can_report_evidence(&desc);
+    let log_evidence_est = if report_evidence {
+        let lse = log_sum_exp(&log_weights);
+        if lse.is_finite() {
+            Some(lse - (n_particles as f64).ln())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut notes = vec![
+        "algorithm=Paper08-PolishedBlackBoxINLA".to_owned(),
+        format!("partition_mode={partition_label}"),
+        format!("n_latent={n_x},n_hyper={n_h}"),
+        format!("hessian_source={hessian_source:?}"),
+        format!("laplace_log_det_pxx={log_det_pxx:.6}"),
+        format!("imh_polish_triggered={needs_polish}"),
+        format!("evidence_reported={report_evidence}"),
+    ];
+    if let Some(rate) = imh_accept_rate {
+        notes.push(format!("imh_accept_rate={rate:.4}"));
+    }
+
+    let archive = WeightedParticlesArchive {
+        n_particles,
+        n_params: dim,
+        particles: Arc::from(particles),
+        log_weights: Arc::from(log_weights),
+        log_evidence_est,
+    };
+    let provenance = make_provenance("Polished Black-Box INLA", &desc, run.device(), plan, notes);
+
+    InferenceResult::new(
+        provenance,
+        GuaranteeLevel::Empirical,
+        ResultPayload::WeightedParticles {
+            data: archive,
+            diagnostics: hz.to_importance_diagnostics(),
+        },
+    )
+    .map_err(|e| OracleError::BackendFailure {
+        message: e.to_string(),
+    })
+}
+
+/// Run Paper 08 Polished Black-Box INLA using exact/oracle `HessianEvaluator`.
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid partition, Cholesky failure, or evaluator failure.
+#[allow(clippy::needless_pass_by_value)]
+pub fn run_polished_inla_hessian<'o, O>(
+    run: PreparedRun<'o, O, InferencePlan>,
+    config: &PolishedInlaConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: DensityOracle,
+    O::Evaluator<'o>: HessianEvaluator,
+{
+    let dim = run.oracle().descriptor().dim;
+    let source = run
+        .oracle()
+        .descriptor()
+        .hessian_source
+        .unwrap_or(DerivativeSource::ExactAd);
+    let mut eval = run.oracle().acquire_evaluator()?;
+    let mut grad_buf = vec![0.0; dim];
+    let mut hess_buf = vec![0.0; dim * dim];
+
+    execute_polished_inla_core(&run, config, &mut eval, source, |ev, theta| {
+        match ev.log_density_hessian(theta, &mut grad_buf, &mut hess_buf)? {
+            EvalOutcome::Finite(_) => {
+                let prec = Mat::from_fn(dim, dim, |i, j| -hess_buf[i * dim + j]);
+                Ok(prec)
+            }
+            EvalOutcome::OutsideSupport => Err(OracleError::DomainError {
+                message: "mode outside support during Hessian evaluation".to_owned(),
+            }),
+        }
+    })
+}
+
+/// Run Paper 08 Polished Black-Box INLA using `GradEvaluator` with explicitly stamped
+/// finite-difference Hessian approximation (`DerivativeSource::FiniteDifference`).
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid partition, Cholesky failure, or evaluator failure.
+#[allow(clippy::needless_pass_by_value)]
+pub fn run_polished_inla_local<'o, O>(
+    run: PreparedRun<'o, O, InferencePlan>,
+    config: &PolishedInlaConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: DensityOracle,
+    O::Evaluator<'o>: GradEvaluator,
+{
+    let mut eval = run.oracle().acquire_evaluator()?;
+    let h = config.fd_step.max(1e-6);
+    execute_polished_inla_core(
+        &run,
+        config,
+        &mut eval,
+        DerivativeSource::FiniteDifference,
+        |ev, theta| fd_neg_hessian(ev, theta, h),
+    )
+}

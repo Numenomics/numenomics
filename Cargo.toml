@@ -23,18 +23,18 @@ members = [
     "crates/numenomics-diag",
 
     # Layer 2 — Inference algorithms, GPU kernels, and BridgeStan adapter (+ `numenomics-stan-worker` bin)
-    # "crates/numenomics-algo",
+    "crates/numenomics-algo",
     # "crates/numenomics-gpu",
-    # "crates/numenomics-stan",
+    "crates/numenomics-stan",
 
     # Layer 3 — Native orchestration facade
-    # "crates/numenomics-engine",
+    "crates/numenomics-engine",
 
     # Layer 4 — Foreign language & browser leaf bindings
-    # "bindings/numenomics-ffi",
-    # "bindings/numenomics-py",
-    # "bindings/numenomics-r",
-    # "bindings/numenomics-wasm",
+    "bindings/numenomics-ffi",
+    # "bindings/numenomics-py",   # standalone maturin/pyo3 leaf (requires libpython)
+    # "bindings/numenomics-r",    # standalone extendr/R leaf (requires libR)
+    "bindings/numenomics-wasm",
 ]
 
 [workspace.package]

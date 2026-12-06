@@ -1,0 +1,6 @@
+# Generated for numenomics R package
+useDynLib(numenomics, .registration = TRUE)
+export(numenomics_sample_golden)
+export(numenomics_sample_stan)
+importFrom(jsonlite, fromJSON)
+importFrom(posterior, as_draws_array)

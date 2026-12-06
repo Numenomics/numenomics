@@ -1,0 +1,17 @@
+[package]
+name = "numenomics-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+numenomics-core = { path = "../numenomics-core" }
+numenomics-diag = { path = "../numenomics-diag" }
+numenomics-algo = { path = "../numenomics-algo" }
+numenomics-stan = { path = "../numenomics-stan" }
+rayon.workspace = true
+
+[lints]
+workspace = true

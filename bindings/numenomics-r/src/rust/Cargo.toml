@@ -1,0 +1,23 @@
+[package]
+name = "numenomics-r"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "BSD-3-Clause"
+repository = "https://github.com/Numenomics/numenomics"
+
+# Standalone workspace so root `cargo test --workspace` does not require libR.
+[workspace]
+
+[lib]
+name = "numenomics_r"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+numenomics-core = { path = "../../../../crates/numenomics-core" }
+numenomics-diag = { path = "../../../../crates/numenomics-diag" }
+numenomics-algo = { path = "../../../../crates/numenomics-algo" }
+numenomics-stan = { path = "../../../../crates/numenomics-stan" }
+numenomics-engine = { path = "../../../../crates/numenomics-engine" }
+extendr-api = "0.8"
+serde_json = "1"

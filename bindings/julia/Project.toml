@@ -1,0 +1,14 @@
+name = "Numenomics"
+uuid = "b7c2d64e-8f5a-4e21-9b3e-6f1a2d4c8e90"
+authors = ["Maximilian Scholz"]
+version = "0.1.0"
+
+[deps]
+JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
+Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
+
+[compat]
+julia = "1.10"
+JSON3 = "1"
+LogDensityProblems = "2"

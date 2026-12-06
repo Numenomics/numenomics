@@ -1,0 +1,596 @@
+//! Paper 01: Jet-Sheaf Atlas (Affine-Chart Radial Taylor Collapse).
+//!
+//! Builds a Partition-of-Unity atlas of local Mahalanobis charts, evaluates 4th-order
+//! directional Taylor jets along rays (`TaylorJet4Evaluator` or honest finite-difference
+//! fallback), collapses each ray onto a truncated radial Student-`t` proposal with exact
+//! closed-form normalizer, and produces importance-weighted particles with Paper 14 `HzPsis`.
+//!
+//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+
+use core::f64::consts::PI;
+use std::sync::Arc;
+
+use faer::Mat;
+use numenomics_core::cert::GuaranteeLevel;
+use numenomics_core::golden::lgamma_pos;
+use numenomics_core::oracle::{
+    DensityEvaluator, DensityOracle, DerivativeSource, EvalOutcome, Jet4, OracleError,
+    TaylorJet4Evaluator,
+};
+use numenomics_core::plan::{InferencePlan, PreparedRun};
+use numenomics_core::result::{InferenceResult, ResultPayload, WeightedParticlesArchive};
+use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
+use serde::{Deserialize, Serialize};
+
+use crate::math::{
+    can_report_evidence, invert_precision_chol, log_sum_exp, make_provenance, sample_chi2,
+    stabilized_cholesky,
+};
+
+/// A single affine Mahalanobis chart in the Jet-Sheaf Atlas.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AffineChartSpec {
+    /// Chart center `mu_c` in `R^d`.
+    pub center: Vec<f64>,
+    /// Optional diagonal precision scales (if `None`, estimated locally via finite differences).
+    pub diag_scale: Option<Vec<f64>>,
+    /// Positive chart selection weight `w_c > 0` (normalized internally).
+    pub weight: f64,
+}
+
+/// Configuration for Paper 01 Jet-Sheaf Atlas.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JetSheafConfig {
+    /// Affine chart specifications. If empty, a single chart at the origin is constructed.
+    pub charts: Vec<AffineChartSpec>,
+    /// Finite-difference step size `h` used when `TaylorJet4` is unavailable (default `1e-2`).
+    pub fd_step: f64,
+    /// Minimum radial proposal scale (default `0.15`).
+    pub min_radial_scale: f64,
+    /// Maximum radial proposal scale (default `8.0`).
+    pub max_radial_scale: f64,
+}
+
+impl Default for JetSheafConfig {
+    fn default() -> Self {
+        Self {
+            charts: Vec::new(),
+            fd_step: 1e-2,
+            min_radial_scale: 0.15,
+            max_radial_scale: 8.0,
+        }
+    }
+}
+
+/// Internal compiled affine chart with lower Cholesky `L` of covariance `Sigma = L L^T`.
+#[derive(Clone, Debug)]
+struct CompiledChart {
+    center: Vec<f64>,
+    chol_l: Mat<f64>,
+    log_det_l: f64,
+    log_weight: f64,
+}
+
+impl CompiledChart {
+    /// Compute squared Mahalanobis distance `||L^{-1}(theta - center)||^2`.
+    fn mahalanobis_sq(&self, theta: &[f64]) -> f64 {
+        let d = self.center.len();
+        let mut z = vec![0.0; d];
+        for i in 0..d {
+            let mut s = theta[i] - self.center[i];
+            for (j, &zj) in z.iter().enumerate().take(i) {
+                s -= self.chol_l[(i, j)] * zj;
+            }
+            z[i] = s / self.chol_l[(i, i)];
+        }
+        z.iter().map(|&zi| zi * zi).sum()
+    }
+
+    /// Map whitened vector `y` to `theta = center + L * y`.
+    fn map_from_whitened(&self, y: &[f64], out: &mut [f64]) {
+        let d = self.center.len();
+        for (i, dst) in out.iter_mut().enumerate().take(d) {
+            let mut acc = self.center[i];
+            for (j, &yj) in y.iter().enumerate().take(i + 1) {
+                acc += self.chol_l[(i, j)] * yj;
+            }
+            *dst = acc;
+        }
+    }
+
+    /// Map direction `u` to ray direction `v = L * u`.
+    fn map_direction(&self, u: &[f64], out: &mut [f64]) {
+        let d = self.center.len();
+        for (i, dst) in out.iter_mut().enumerate().take(d) {
+            let mut acc = 0.0;
+            for (j, &uj) in u.iter().enumerate().take(i + 1) {
+                acc += self.chol_l[(i, j)] * uj;
+            }
+            *dst = acc;
+        }
+    }
+}
+
+/// Exact CDF of Student-`t(df = 3)` in closed elementary form:
+/// `F(x) = 0.5 + (1/pi) * ( (x/sqrt(3)) / (1 + x^2/3) + atan(x/sqrt(3)) )`.
+#[inline]
+fn student_t3_cdf(x: f64) -> f64 {
+    let s = x / 3.0_f64.sqrt();
+    0.5 + (s / (1.0 + s * s) + s.atan()) / PI
+}
+
+/// Exact log-PDF of Student-`t(df = 3, loc, scale)`.
+#[inline]
+fn student_t3_log_pdf(x: f64, loc: f64, scale: f64) -> f64 {
+    // lgamma(2) - lgamma(1.5) - 0.5 * ln(3*pi) = 0 - ln(0.5*sqrt(pi)) - 0.5*ln(3*pi)
+    // = ln(2 / (pi * sqrt(3)))
+    const LOG_C3: f64 = -0.999_583_647_352_946_6; // (2.0 / (PI * 3.0_f64.sqrt())).ln()
+    let z = (x - loc) / scale;
+    LOG_C3 - scale.ln() - 2.0 * (z * z / 3.0).ln_1p()
+}
+
+/// Sample `r > 0` from Student-`t(df = 3, loc, scale)` truncated to `(0, +inf)`,
+/// returning `(r, log_pdf_truncated(r))` using the exact elementary normalizer.
+fn sample_truncated_t3(loc: f64, scale: f64, rng: &mut Substream) -> (f64, f64) {
+    let log_z_pos = (1.0 - student_t3_cdf(-loc / scale)).max(1e-12).ln();
+    for _ in 0..256 {
+        let z = rng.normal_f64();
+        let chi2 = sample_chi2(3.0, rng);
+        let t = z * (3.0 / chi2).sqrt();
+        let r = loc + scale * t;
+        if r > 1e-12 && r.is_finite() {
+            let log_pdf = student_t3_log_pdf(r, loc, scale) - log_z_pos;
+            return (r, log_pdf);
+        }
+    }
+    // Fallback: positive half-t centered at loc.max(scale).
+    let z = rng.normal_f64().abs();
+    let chi2 = sample_chi2(3.0, rng);
+    let r = (loc.max(0.0) + scale * z * (3.0 / chi2).sqrt()).max(1e-8);
+    let log_pdf = student_t3_log_pdf(r, loc, scale) - log_z_pos;
+    (r, log_pdf)
+}
+
+/// Log surface area of the unit sphere `S^{d-1}`: `ln(2) + (d/2)*ln(pi) - lgamma(d/2)`.
+#[allow(clippy::cast_precision_loss)]
+fn log_sphere_area(dim: usize) -> f64 {
+    let half_d = 0.5 * (dim as f64);
+    2.0_f64.ln() + half_d * PI.ln() - lgamma_pos(half_d)
+}
+
+/// Collapse a 4th-order directional Taylor jet `c[0..5]` (factorial convention:
+/// `g(r) = c0 + c1*r + c2*r^2 + c3*r^3 + c4*r^4`) into a radial Student-`t(3)` mode and scale
+/// for the polar integrand `r^{d-1} exp(g(r))`.
+#[allow(clippy::cast_precision_loss)]
+fn collapse_radial_jet(jet: Jet4, dim: usize, min_scale: f64, max_scale: f64) -> (f64, f64) {
+    let dm1 = (dim.saturating_sub(1)) as f64;
+    let c1 = jet[1];
+    let c2 = jet[2];
+    let c3 = jet[3];
+    // Clamp positive quartic term so the collapsed radial surrogate stays proper.
+    let c4 = jet[4].min(0.0);
+
+    // Quadratic radial mode r* solving (d-1)/r + c1 + 2*c2*r = 0.
+    let mut r = if c2 < -1e-6 {
+        let neg_2c2 = -2.0 * c2;
+        let disc = (c1 * c1 + 4.0 * neg_2c2 * dm1).max(0.0);
+        ((c1 + disc.sqrt()) / (2.0 * neg_2c2)).max(0.1)
+    } else {
+        (dm1.max(1.0)).sqrt()
+    };
+
+    // Refine with up to 6 damped Newton steps on h(r) = (d-1)*ln(r) + c1*r + c2*r^2 + c3*r^3 + c4*r^4.
+    for _ in 0..6 {
+        let h1 = dm1 / r + c1 + 2.0 * c2 * r + 3.0 * c3 * r * r + 4.0 * c4 * r * r * r;
+        let h2 = -dm1 / (r * r) + 2.0 * c2 + 6.0 * c3 * r + 12.0 * c4 * r * r;
+        if !h1.is_finite() || !h2.is_finite() || h2 >= -1e-6 {
+            break;
+        }
+        let step = (-h1 / h2).clamp(-0.5 * r, r);
+        let r_next = (r + step).max(1e-3);
+        r = r_next;
+        if step.abs() < 1e-6 {
+            break;
+        }
+    }
+
+    let h2 = -dm1 / (r * r) + 2.0 * c2 + 6.0 * c3 * r + 12.0 * c4 * r * r;
+    let scale = if h2.is_finite() && h2 < -1e-6 {
+        (-1.0 / h2).sqrt().clamp(min_scale, max_scale)
+    } else {
+        1.0_f64.clamp(min_scale, max_scale)
+    };
+    (r.clamp(0.05, 50.0), scale)
+}
+
+/// 5-point central finite-difference 4th-order directional Taylor jet fallback
+/// returning factorial coefficients `c[k] = (1/k!) d^k/dt^k f(theta + t*dir)|_{t=0}`.
+fn fd_jet4_affine<E: DensityEvaluator>(
+    eval: &mut E,
+    theta: &[f64],
+    dir: &[f64],
+    h: f64,
+    scratch: &mut [f64],
+) -> Result<EvalOutcome<Jet4>, OracleError> {
+    let mut vals = [0.0_f64; 5];
+    let offsets = [-2.0 * h, -h, 0.0, h, 2.0 * h];
+    for (idx, &t) in offsets.iter().enumerate() {
+        for i in 0..theta.len() {
+            scratch[i] = theta[i] + t * dir[i];
+        }
+        match eval.log_density(scratch)? {
+            EvalOutcome::Finite(v) if v.is_finite() => vals[idx] = v,
+            EvalOutcome::OutsideSupport | EvalOutcome::Finite(_) => {
+                return Ok(EvalOutcome::OutsideSupport);
+            }
+        }
+    }
+    let fm2 = vals[0];
+    let fm1 = vals[1];
+    let f0 = vals[2];
+    let fp1 = vals[3];
+    let fp2 = vals[4];
+
+    // Standard 5-point central stencils:
+    let d1 = (fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * h);
+    let d2 = (-fm2 + 16.0 * fm1 - 30.0 * f0 + 16.0 * fp1 - fp2) / (12.0 * h * h);
+    let d3 = (-fm2 + 2.0 * fm1 - 2.0 * fp1 + fp2) / (2.0 * h * h * h);
+    let d4 = (fm2 - 4.0 * fm1 + 6.0 * f0 - 4.0 * fp1 + fp2) / (h * h * h * h);
+
+    // Convert raw derivatives to factorial Taylor coefficients c[k] = d^k / k!.
+    Ok(EvalOutcome::Finite([
+        f0,
+        d1,
+        d2 * 0.5,
+        d3 / 6.0,
+        d4 / 24.0,
+    ]))
+}
+
+/// Estimate local negative Hessian precision at `center` via central finite differences
+/// and factorize its inverse covariance with `faer` Cholesky.
+fn estimate_chart_chol<E: DensityEvaluator>(
+    eval: &mut E,
+    center: &[f64],
+    h: f64,
+) -> Result<(Mat<f64>, f64), OracleError> {
+    let d = center.len();
+    let f0 = match eval.log_density(center)? {
+        EvalOutcome::Finite(v) if v.is_finite() => v,
+        _ => {
+            let eye = Mat::from_fn(d, d, |i, j| if i == j { 1.0 } else { 0.0 });
+            return Ok((eye, 0.0));
+        }
+    };
+
+    let mut prec = Mat::zeros(d, d);
+    let mut pt = center.to_vec();
+    // Diagonal second derivatives.
+    for i in 0..d {
+        pt[i] = center[i] + h;
+        let fp = eval.log_density(&pt)?;
+        pt[i] = center[i] - h;
+        let fm = eval.log_density(&pt)?;
+        pt[i] = center[i];
+        let diag = match (fp, fm) {
+            (EvalOutcome::Finite(vp), EvalOutcome::Finite(vm)) => {
+                let d2 = (vp - 2.0 * f0 + vm) / (h * h);
+                (-d2).clamp(1e-2, 1e4)
+            }
+            _ => 1.0,
+        };
+        prec[(i, i)] = diag;
+    }
+
+    // Off-diagonal second derivatives for small/moderate dimensions.
+    if d <= 16 {
+        for i in 0..d {
+            for j in (i + 1)..d {
+                pt[i] = center[i] + h;
+                pt[j] = center[j] + h;
+                let fpp = eval.log_density(&pt)?;
+                pt[j] = center[j] - h;
+                let fpm = eval.log_density(&pt)?;
+                pt[i] = center[i] - h;
+                let fmm = eval.log_density(&pt)?;
+                pt[j] = center[j] + h;
+                let fmp = eval.log_density(&pt)?;
+                pt[i] = center[i];
+                pt[j] = center[j];
+                if let (
+                    EvalOutcome::Finite(vpp),
+                    EvalOutcome::Finite(vpm),
+                    EvalOutcome::Finite(vmp),
+                    EvalOutcome::Finite(vmm),
+                ) = (fpp, fpm, fmp, fmm)
+                {
+                    let neg_hij = -(vpp - vpm - vmp + vmm) / (4.0 * h * h);
+                    if neg_hij.is_finite() {
+                        prec[(i, j)] = neg_hij;
+                        prec[(j, i)] = neg_hij;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((l_prec, _)) = stabilized_cholesky(&prec)
+        && let Some((_cov, l_cov)) = invert_precision_chol(&l_prec)
+    {
+        let mut log_det_l = 0.0;
+        for i in 0..d {
+            log_det_l += l_cov[(i, i)].ln();
+        }
+        if log_det_l.is_finite() {
+            return Ok((l_cov, log_det_l));
+        }
+    }
+
+    let eye = Mat::from_fn(d, d, |i, j| if i == j { 1.0 } else { 0.0 });
+    Ok((eye, 0.0))
+}
+
+/// Compile user-supplied (or default origin) charts into Mahalanobis charts with `faer` Cholesky.
+fn compile_charts<E: DensityEvaluator>(
+    eval: &mut E,
+    dim: usize,
+    config: &JetSheafConfig,
+) -> Result<Vec<CompiledChart>, OracleError> {
+    let specs: Vec<AffineChartSpec> = if config.charts.is_empty() {
+        vec![AffineChartSpec {
+            center: vec![0.0; dim],
+            diag_scale: None,
+            weight: 1.0,
+        }]
+    } else {
+        config.charts.clone()
+    };
+
+    let sum_w: f64 = specs.iter().map(|s| s.weight.max(1e-12)).sum();
+    let mut compiled = Vec::with_capacity(specs.len());
+
+    for spec in &specs {
+        if spec.center.len() != dim {
+            return Err(OracleError::DimensionMismatch {
+                expected: dim,
+                actual: spec.center.len(),
+            });
+        }
+        let (chol_l, log_det_l) = if let Some(ref scales) = spec.diag_scale {
+            if scales.len() != dim {
+                return Err(OracleError::DimensionMismatch {
+                    expected: dim,
+                    actual: scales.len(),
+                });
+            }
+            let l = Mat::from_fn(dim, dim, |i, j| if i == j { scales[i].max(1e-4) } else { 0.0 });
+            let ld: f64 = scales.iter().map(|s| s.max(1e-4).ln()).sum();
+            (l, ld)
+        } else {
+            estimate_chart_chol(eval, &spec.center, config.fd_step)?
+        };
+        let log_weight = (spec.weight.max(1e-12) / sum_w).ln();
+        compiled.push(CompiledChart {
+            center: spec.center.clone(),
+            chol_l,
+            log_det_l,
+            log_weight,
+        });
+    }
+    Ok(compiled)
+}
+
+/// Core Paper 01 Jet-Sheaf execution parameterized by a jet provider closure.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn execute_jet_sheaf_core<O, E, F>(
+    run: &PreparedRun<'_, O, InferencePlan>,
+    config: &JetSheafConfig,
+    eval: &mut E,
+    derivative_source: DerivativeSource,
+    mut eval_jet: F,
+) -> Result<InferenceResult, OracleError>
+where
+    O: DensityOracle,
+    E: DensityEvaluator,
+    F: FnMut(&mut E, &[f64], &[f64]) -> Result<EvalOutcome<Jet4>, OracleError>,
+{
+    let desc = run.oracle().descriptor();
+    let plan = run.method();
+    let dim = desc.dim;
+    let n_particles = plan.n_draws;
+
+    let charts = compile_charts(eval, dim, config)?;
+    let n_charts = charts.len();
+    let log_area = log_sphere_area(dim);
+
+    let mut particles = vec![0.0; n_particles * dim];
+    let mut log_weights = Vec::with_capacity(n_particles);
+
+    let mut u = vec![0.0; dim];
+    let mut ray_dir = vec![0.0; dim];
+    let mut y = vec![0.0; dim];
+    let mut pou_logits = vec![0.0; n_charts];
+
+    for i in 0..n_particles {
+        let mut rng = Substream::new(plan.seed, PhaseDomain::Production, 0, i as u64);
+
+        // 1. Sample chart index c ~ Categorical(w_c).
+        let c_idx = if n_charts == 1 {
+            0
+        } else {
+            let u_cat = rng.uniform_f64();
+            let mut acc = 0.0;
+            let mut chosen = n_charts - 1;
+            for (idx, ch) in charts.iter().enumerate() {
+                acc += ch.log_weight.exp();
+                if u_cat <= acc {
+                    chosen = idx;
+                    break;
+                }
+            }
+            chosen
+        };
+        let chart = &charts[c_idx];
+
+        // 2. Sample unit direction u on S^{d-1} and map to chart ray v = L_c * u.
+        let mut norm_sq = 0.0;
+        for ui in &mut u {
+            let z = rng.normal_f64();
+            *ui = z;
+            norm_sq += z * z;
+        }
+        let inv_norm = 1.0 / norm_sq.sqrt().max(1e-12);
+        for ui in &mut u {
+            *ui *= inv_norm;
+        }
+        chart.map_direction(&u, &mut ray_dir);
+
+        // 3. Evaluate 4th-order directional Taylor jet along ray_dir from chart.center.
+        let (r_loc, r_scale) = match eval_jet(eval, &chart.center, &ray_dir)? {
+            EvalOutcome::Finite(jet) => {
+                collapse_radial_jet(jet, dim, config.min_radial_scale, config.max_radial_scale)
+            }
+            EvalOutcome::OutsideSupport => (
+                ((dim.saturating_sub(1)) as f64).max(1.0).sqrt(),
+                1.0_f64.clamp(config.min_radial_scale, config.max_radial_scale),
+            ),
+        };
+
+        // 4. Sample radial distance r > 0 from truncated Student-t(3, r_loc, r_scale).
+        let (r, log_q_r) = sample_truncated_t3(r_loc, r_scale, &mut rng);
+
+        // 5. Construct theta = center + r * L_c * u.
+        for j in 0..dim {
+            y[j] = r * u[j];
+        }
+        let slot = &mut particles[i * dim..(i + 1) * dim];
+        chart.map_from_whitened(&y, slot);
+
+        // Exact chart proposal log-density:
+        // log q_c(theta) = log q_r(r | u) - log A_{d-1} - (d - 1)*ln(r) - log|det L_c|.
+        let log_q_c =
+            log_q_r - log_area - ((dim.saturating_sub(1)) as f64) * r.ln() - chart.log_det_l;
+
+        // Partition-of-Unity log-weight log(psi_c(theta)) - log(w_c).
+        let log_pou_ratio = if n_charts == 1 {
+            0.0
+        } else {
+            for (k, ch) in charts.iter().enumerate() {
+                pou_logits[k] = ch.log_weight - 0.5 * ch.mahalanobis_sq(slot);
+            }
+            let lse_pou = log_sum_exp(&pou_logits);
+            (pou_logits[c_idx] - lse_pou) - chart.log_weight
+        };
+
+        let log_w = match eval.log_density(slot) {
+            Ok(EvalOutcome::Finite(log_p)) if log_p.is_finite() => {
+                log_pou_ratio + log_p - log_q_c
+            }
+            Ok(EvalOutcome::OutsideSupport | EvalOutcome::Finite(_))
+            | Err(OracleError::DomainError { .. }) => f64::NEG_INFINITY,
+            Err(fatal) => return Err(fatal),
+        };
+        log_weights.push(log_w);
+    }
+
+    let hz = compute_hz_psis(&log_weights, TiedWeightsPolicy::Sentinel(-0.5));
+    let report_evidence = can_report_evidence(&desc);
+    let log_evidence_est = if report_evidence {
+        let lse = log_sum_exp(&log_weights);
+        if lse.is_finite() {
+            Some(lse - (n_particles as f64).ln())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let archive = WeightedParticlesArchive {
+        n_particles,
+        n_params: dim,
+        particles: Arc::from(particles),
+        log_weights: Arc::from(log_weights),
+        log_evidence_est,
+    };
+
+    let notes = vec![
+        "algorithm=Paper01-JetSheafAtlas".to_owned(),
+        format!("n_charts={n_charts}"),
+        format!("derivative_source={derivative_source:?}"),
+        format!("evidence_reported={report_evidence}"),
+    ];
+    let provenance = make_provenance("Jet-Sheaf Atlas", &desc, run.device(), plan, notes);
+
+    InferenceResult::new(
+        provenance,
+        GuaranteeLevel::Empirical,
+        ResultPayload::WeightedParticles {
+            data: archive,
+            diagnostics: hz.to_importance_diagnostics(),
+        },
+    )
+    .map_err(|e| OracleError::BackendFailure {
+        message: e.to_string(),
+    })
+}
+
+/// Run Paper 01 Jet-Sheaf Atlas using exact `TaylorJet4Evaluator` directional jets.
+///
+/// Records the Oracle's analytical/AD `DerivativeSource` honestly in `RunProvenance::notes`.
+///
+/// # Errors
+/// Returns [`OracleError`] on evaluator failure or dimension mismatch.
+#[allow(clippy::needless_pass_by_value)]
+pub fn run_jet_sheaf_local<'o, O>(
+    run: PreparedRun<'o, O, InferencePlan>,
+    config: &JetSheafConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: DensityOracle,
+    O::Evaluator<'o>: TaylorJet4Evaluator,
+{
+    let mut eval = run.oracle().acquire_evaluator()?;
+    let source = run
+        .oracle()
+        .descriptor()
+        .grad_source
+        .unwrap_or(DerivativeSource::ExactAd);
+    execute_jet_sheaf_core(&run, config, &mut eval, source, |ev, theta, dir| {
+        let mut jet = [0.0; 5];
+        match ev.log_density_jet4_affine(theta, dir, &mut jet)? {
+            EvalOutcome::Finite(()) => Ok(EvalOutcome::Finite(jet)),
+            EvalOutcome::OutsideSupport => Ok(EvalOutcome::OutsideSupport),
+        }
+    })
+}
+
+/// Run Paper 01 Jet-Sheaf Atlas using a 5-point central finite-difference `Jet4` fallback
+/// for Oracles that do not implement `TaylorJet4Evaluator`.
+///
+/// Explicitly stamps `DerivativeSource::FiniteDifference` in `RunProvenance::notes`.
+///
+/// # Errors
+/// Returns [`OracleError`] on evaluator failure or dimension mismatch.
+#[allow(clippy::needless_pass_by_value)]
+pub fn run_jet_sheaf_fd_fallback<'o, O>(
+    run: PreparedRun<'o, O, InferencePlan>,
+    config: &JetSheafConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: DensityOracle,
+    O::Evaluator<'o>: DensityEvaluator,
+{
+    let dim = run.oracle().descriptor().dim;
+    let mut eval = run.oracle().acquire_evaluator()?;
+    let h = config.fd_step.max(1e-5);
+    let mut scratch = vec![0.0; dim];
+    execute_jet_sheaf_core(
+        &run,
+        config,
+        &mut eval,
+        DerivativeSource::FiniteDifference,
+        |ev, theta, dir| fd_jet4_affine(ev, theta, dir, h, &mut scratch),
+    )
+}

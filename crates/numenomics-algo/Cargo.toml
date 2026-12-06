@@ -1,0 +1,17 @@
+[package]
+name = "numenomics-algo"
+description = "WASM-clean probabilistic inference algorithms for Numenomics (NUTS, SNIS, Papers 01, 04, 08, 10)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+faer.workspace = true
+numenomics-core = { path = "../numenomics-core" }
+numenomics-diag = { path = "../numenomics-diag" }
+serde.workspace = true
+
+[lints]
+workspace = true

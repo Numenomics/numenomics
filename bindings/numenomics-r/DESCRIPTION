@@ -1,0 +1,25 @@
+Package: numenomics
+Title: Rust-Core Probabilistic Inference Engine with BridgeStan Support
+Version: 0.1.0
+Authors@R: person(
+    "Maximilian", "Scholz",
+    role = c("aut", "cre"),
+    email = "max@numenomics.org"
+  )
+Description: High-performance probabilistic inference engine backed by a Rust core
+    (NUTS, Self-Normalized Importance Sampling, Paper 01 Jet-Sheaf Atlas, Paper 04
+    Levy Curl-Transport, Paper 08 Polished INLA, Paper 10 Coalescence Unbiased HMC,
+    and Paper 14 HZ-PSIS diagnostics) with BridgeStan shared-library support and
+    interrupt-safe R callback trampolines.
+License: BSD_3_clause + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.2
+SystemRequirements: Cargo (rustc >= 1.89)
+Imports:
+    posterior,
+    jsonlite
+Suggests:
+    cmdstanr,
+    testthat (>= 3.0.0)
+Config/testthat/edition: 3
