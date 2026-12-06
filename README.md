@@ -16,7 +16,7 @@ Benchmarked on Google Colab CPU against JAX and peer samplers on the [`apin`](ht
 | **Jet-Sheaf Atlas** (`numenomics-algo`) | `1.000` | `0.222` | **5.9 ms** | **1,216×** |
 | **Native Multi-Chain NUTS** (`numenomics-algo`) | `0.833` | `0.167` | **38 ms** | Beats `nutpie` on frontier |
 
-All native builds enable SIMD linear algebra (`faer` + `pulp`) and Rayon multi-core parallelism (`parallel` feature) by default, with deterministic `Philox-4x32-10` substreams guaranteeing **bit-for-bit identical results** between single-threaded and multi-threaded runs.
+All native builds enable SIMD linear algebra (`faer` + `pulp`) and Rayon multi-core parallelism (`parallel` feature) by default, with deterministic `Philox-4x32-10` substreams guaranteeing **bit-for-bit identical results** for successful runs with deterministic oracles across single-threaded and multi-threaded execution.
 
 ---
 
@@ -27,16 +27,13 @@ All native builds enable SIMD linear algebra (`faer` + `pulp`) and Rayon multi-c
 Add `numenomics-engine` to your `Cargo.toml`, implement `SyncOracle` (or `DensityOracle` for caller-thread-only foreign models), and run multi-core NUTS or any included algorithm:
 
 ```rust
-use numenomics_engine::{
-    ExecutionDevice, ExecutionPrecision, NutsConfig, NutsPlan,
-    run_nuts_plan_parallel,
-};
-use numenomics_algo::golden::StandardNormal;
+use numenomics_engine::core::golden::StandardNormal;
+use numenomics_engine::{ExecutionDevice, NutsConfig, NutsPlan, run_nuts_plan_parallel};
 
 let oracle = StandardNormal::new(8);
-let plan = NutsPlan::new(4, 250, 500, 42, ExecutionPrecision::Fp64);
-let prepared = plan.prepare_parallel(&oracle, ExecutionDevice::Cpu { num_threads: 4 })?;
-let result = run_nuts_plan_parallel(&prepared, &NutsConfig::default())?;
+let plan = NutsPlan::new(4, 250, 500, 42);
+let prepared = plan.prepare_parallel(&oracle, &ExecutionDevice::cpu())?;
+let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 ```
 
 ### Python (PyO3 + BridgeStan)
@@ -53,7 +50,7 @@ res = numenomics.run_stan_nuts("path/to/model_model.so", data_json="data.json", 
 
 # Or benchmark directly on built-in exact-truth targets
 draws = numenomics.run_nuts_golden("neals_funnel", dim=10, n_chains=4, n_draws=1000, seed=42)
-sheaf = numenomics.run_jet_sheaf_golden("rosenbrock", dim=2, n_particles=1024, seed=42)
+sheaf = numenomics.run_jet_sheaf_golden("standard_normal", dim=4, n_particles=1024, seed=42)
 ```
 
 Exported NumPy arrays are zero-copy read-only views (`WRITEABLE = False`).
@@ -61,13 +58,13 @@ Exported NumPy arrays are zero-copy read-only views (`WRITEABLE = False`).
 ### R (`posterior::draws_array`)
 
 ```r
-res <- numenomics_nuts_golden("correlated_gaussian", dim = 8L, n_chains = 4L, n_draws = 1000L)
+res <- numenomics::numenomics_sample_golden("standard_normal", dim = 8L, n_chains = 4L, n_draws = 1000L)
 posterior::summarise_draws(res$draws)
 ```
 
 ### Julia & C/C++
 
-Build `numenomics-ffi` for the stable C ABI (`bindings/numenomics-ffi/include/numenomics.h`) and load `bindings/julia/Numenomics.jl`.
+Build `numenomics-ffi` for the stable C ABI (`bindings/numenomics-ffi/include/numenomics.h`) and load `bindings/julia/src/Numenomics.jl`.
 
 ### Vendor-Neutral GPU (Vulkan via `wgpu`)
 
@@ -100,8 +97,8 @@ cargo check -p numenomics-wasm --target wasm32-unknown-unknown
 | **Stein-SOS Certificates** | `numenomics-algo` + `core::cert` | Dyadic certificate verification for expectation bounds |
 | **FEP Model Graph** | `numenomics-algo` | Multi-model free-energy perturbation evidence graph |
 | **Single-Pass GenBayes MBAR** | `numenomics-algo` | Generalized Bayes multi-state Bennett acceptance ratio |
-| **Speculative Parallel-in-Time HMC** | `numenomics-gpu` | Vulkan GPU parallel-in-time speculative leapfrog verification |
-| **Spatial-JIT Krylov–Magnus** | `numenomics-gpu` | Vulkan GPU exponential-integrator Hamiltonian dynamics |
+| **Speculative Parallel-in-Time HMC** | `numenomics-gpu` | Parallel-in-time speculative leapfrog verification over batch evaluators (plus standalone Vulkan Gaussian compute kernels under `--features vulkan`) |
+| **Spatial-JIT Krylov–Magnus** | `numenomics-gpu` | Exponential-integrator Hamiltonian dynamics over HVP evaluators with mixed-precision draft verification |
 | **HZ-PSIS, Rank-$\hat{R}$, Bulk/Tail ESS** | `numenomics-diag` | Pareto-smoothed importance sampling tail index & finite-sample chain diagnostics |
 
 ---

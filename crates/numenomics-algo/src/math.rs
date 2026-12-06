@@ -2,7 +2,9 @@
 
 use core::f64::consts::PI;
 
-use faer::{Mat, Side};
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{LltRegularization, cholesky_in_place, cholesky_in_place_scratch};
+use faer::{Mat, Par, Spec};
 use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{NormalizationProvenance, OracleDescriptor};
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
@@ -145,7 +147,7 @@ pub(crate) fn stabilized_cholesky(a: &Mat<f64>) -> Option<(Mat<f64>, f64)> {
     }
     let mut jitter = 0.0;
     for attempt in 0..10 {
-        let candidate = if attempt == 0 {
+        let mut candidate = if attempt == 0 {
             a.clone()
         } else {
             let mut m = a.clone();
@@ -154,19 +156,27 @@ pub(crate) fn stabilized_cholesky(a: &Mat<f64>) -> Option<(Mat<f64>, f64)> {
             }
             m
         };
-        if let Ok(llt) = candidate.llt(Side::Lower) {
-            let l_ref = llt.L();
+        let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(n, Par::Seq, Spec::default()));
+        if cholesky_in_place(
+            candidate.as_mut(),
+            LltRegularization::default(),
+            Par::Seq,
+            MemStack::new(&mut mem),
+            Spec::default(),
+        )
+        .is_ok()
+        {
             let mut l_mat = Mat::zeros(n, n);
             let mut log_det = 0.0;
             for i in 0..n {
-                let diag = l_ref[(i, i)];
+                let diag = candidate[(i, i)];
                 if !diag.is_finite() || diag <= 0.0 {
                     log_det = f64::NAN;
                     break;
                 }
                 log_det += 2.0 * diag.ln();
                 for j in 0..=i {
-                    l_mat[(i, j)] = l_ref[(i, j)];
+                    l_mat[(i, j)] = candidate[(i, j)];
                 }
             }
             if log_det.is_finite() {
