@@ -250,8 +250,9 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 /// Compute `(a1 + b1) - (a2 + b2)` for finite inputs using Shewchuk `grow_expansion`
 /// compensated summation over the 4 signed terms `[a1, b1, -a2, -b2]`, scaling by the
 /// power-of-two factor `0.125` / `8.0` when magnitudes exceed `1e300` to prevent intermediate
-/// overflow (exact for all normal terms; subnormal terms may underflow to zero, which cannot
-/// affect softmax probabilities at `> 1e300` logit scale).
+/// overflow (exact whenever the scaled inputs remain normal; inputs whose scaled value
+/// becomes subnormal can round, including to zero, which cannot affect softmax probabilities
+/// at `> 1e300` logit scale).
 fn shifted_logit_diff(a1: f64, b1: f64, a2: f64, b2: f64) -> f64 {
     let terms = [a1, b1, -a2, -b2];
     let max_abs = terms.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
@@ -2049,22 +2050,99 @@ pub fn summary_mahalanobis(
     Ok(diff_scale * scaled_dist)
 }
 
-/// Euclidean distance `||a - b||_2` on points already normalized into `[-1, 1]^d`.
+/// Exact error-free transformation `a * b = p + e` using IEEE-754 FMA.
 #[inline]
-fn unit_l2_diff(a: &[f64], b: &[f64]) -> f64 {
-    let mut sum_sq = 0.0_f64;
-    for (&ai, &bi) in a.iter().zip(b.iter()) {
-        let d = ai - bi;
-        sum_sq += d * d;
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let e = a.mul_add(b, -p);
+    (p, e)
+}
+
+/// Double-double addition `(a_hi, a_lo) + (b_hi, b_lo)`.
+#[inline]
+fn dd_add(lhs: (f64, f64), rhs: (f64, f64)) -> (f64, f64) {
+    let (hi_sum, hi_err) = two_sum(lhs.0, rhs.0);
+    let (lo_sum, lo_err) = two_sum(lhs.1, rhs.1);
+    let (mid_sum, mid_err) = two_sum(hi_sum, hi_err + lo_sum);
+    two_sum(mid_sum, mid_err + lo_err)
+}
+
+/// Double-double subtraction `(a_hi, a_lo) - (b_hi, b_lo)`.
+#[inline]
+fn dd_sub(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    dd_add(a, (-b.0, -b.1))
+}
+
+/// Double-double division by a finite nonzero `f64` scalar `b`.
+#[inline]
+fn dd_div_f64(a: (f64, f64), b: f64) -> (f64, f64) {
+    let q1 = a.0 / b;
+    let (p_hi, p_lo) = two_prod(q1, b);
+    let rem = (a.0 - p_hi) - p_lo + a.1;
+    let q2 = rem / b;
+    two_sum(q1, q2)
+}
+
+/// Scale `x` by an exact power of two `2^exp` in safe normal steps so neither intermediate
+/// factors nor subnormal inputs overflow/underflow prematurely.
+#[inline]
+fn scale_pow2(mut x: f64, mut exp: i32) -> f64 {
+    while exp > 512 {
+        x *= 2.0_f64.powi(512);
+        exp -= 512;
     }
-    sum_sq.sqrt()
+    while exp < -512 {
+        x *= 2.0_f64.powi(-512);
+        exp += 512;
+    }
+    x * 2.0_f64.powi(exp)
+}
+
+/// Binary exponent `k` such that `x in [2^k, 2^(k+1))` for finite `x > 0`.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn binary_exponent_pos(x: f64) -> i32 {
+    if x < f64::MIN_POSITIVE {
+        let boosted = x * 2.0_f64.powi(54);
+        ((boosted.to_bits() >> 52) as i32) - 1023 - 54
+    } else {
+        ((x.to_bits() >> 52) as i32) - 1023
+    }
+}
+
+/// Double-double Euclidean distance `||a - b||_2` on power-of-two-scaled points.
+#[inline]
+fn dd_l2_diff(a: &[f64], b: &[f64]) -> (f64, f64) {
+    if a.len() == 1 {
+        let (hi, lo) = two_sum(a[0], -b[0]);
+        return if hi < 0.0 || (hi == 0.0 && lo < 0.0) {
+            (-hi, -lo)
+        } else {
+            (hi, lo)
+        };
+    }
+    let mut sq = (0.0_f64, 0.0_f64);
+    for (&ai, &bi) in a.iter().zip(b.iter()) {
+        let (d_hi, d_lo) = two_sum(ai, -bi);
+        let (p_hi, p_lo) = two_prod(d_hi, d_hi);
+        let term = two_sum(p_hi, 2.0 * d_hi * d_lo + p_lo);
+        sq = dd_add(sq, term);
+    }
+    if sq.0 <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let r = sq.0.sqrt();
+    let (r2_hi, r2_lo) = two_prod(r, r);
+    let rem = (sq.0 - r2_hi) - r2_lo + sq.1;
+    two_sum(r, rem / (2.0 * r))
 }
 
 /// Energy distance between point observation `y_obs` and empirical reference cloud `y_ref`:
 /// `E_dist(y_obs, Y) = 2 * E[||y_obs - Y||_2] - E[||Y - Y'||_2]`.
 ///
-/// Computes both means and their difference in a common bounding-box scaled domain `[-1, 1]^d`
-/// before rescaling once at the end, avoiding spurious sum overflow or `inf - inf` cancellation.
+/// Uses exact power-of-two scaling and double-double (`~106`-bit) accumulation for both means
+/// and their difference before a single final power-of-two rescaling, avoiding sum overflow,
+/// subnormal span erasure, and boundary rounding into `+inf` near `f64::MAX`.
 ///
 /// # Errors
 /// Returns [`OracleError`] on dimension mismatch or insufficient reference samples (`n_ref < 2`).
@@ -2093,10 +2171,6 @@ pub fn energy_distance_point(
         });
     }
 
-    // Normalize all points into a common bounded domain before accumulating sums.
-    // Use centered half-span normalization for normal and large spans (overflow-free up to
-    // f64::MAX), and fall back to full-span shifting from `coord_min` only when spans are tiny
-    // (`< 1e-300`) so halving never loses subnormal precision.
     let mut coord_min = y_obs.to_vec();
     let mut coord_max = y_obs.to_vec();
     for i in 0..n_ref {
@@ -2110,64 +2184,66 @@ pub fn energy_distance_point(
             }
         }
     }
-    let mut span_overflowed = false;
-    let mut max_full_span = 0.0_f64;
+
+    // Choose per-coordinate shift anchor without overflow or precision loss:
+    // keep 0.0 whenever 0 lies in [min, max] (zero shift error), else shift by coord_min.
+    let mut anchor = vec![0.0_f64; data_dim];
+    let mut ref_mag = 0.0_f64;
     for c in 0..data_dim {
         let span = coord_max[c] - coord_min[c];
-        if !span.is_finite() {
-            span_overflowed = true;
-            break;
-        }
-        if span > max_full_span {
-            max_full_span = span;
-        }
-    }
-
-    let (anchor, scale) = if !span_overflowed && max_full_span < 1e-300 {
-        (coord_min, max_full_span)
-    } else {
-        let mut center = vec![0.0_f64; data_dim];
-        let mut half_scale = 0.0_f64;
-        for c in 0..data_dim {
-            center[c] = 0.5 * coord_min[c] + 0.5 * coord_max[c];
-            let hs = 0.5 * coord_max[c] - 0.5 * coord_min[c];
-            if hs > half_scale {
-                half_scale = hs;
+        if coord_min[c] <= 0.0 && coord_max[c] >= 0.0 {
+            anchor[c] = 0.0;
+            let m = coord_min[c].abs().max(coord_max[c].abs());
+            if m > ref_mag {
+                ref_mag = m;
+            }
+        } else {
+            anchor[c] = coord_min[c];
+            if span > ref_mag {
+                ref_mag = span;
             }
         }
-        (center, half_scale)
-    };
-    if scale == 0.0 {
+    }
+    if ref_mag == 0.0 {
         return Ok(0.0);
     }
 
+    // Exact power-of-two scaling exponent k so scaled coordinates have magnitude <= ~2 and
+    // suffer zero scaling rounding error.
+    let k = binary_exponent_pos(ref_mag);
     let s_obs: Vec<f64> = (0..data_dim)
-        .map(|c| (y_obs[c] - anchor[c]) / scale)
+        .map(|c| scale_pow2(y_obs[c] - anchor[c], -k))
         .collect();
     let mut s_ref = vec![0.0_f64; n_ref * data_dim];
     for i in 0..n_ref {
         for c in 0..data_dim {
-            s_ref[i * data_dim + c] = (y_ref[i * data_dim + c] - anchor[c]) / scale;
+            s_ref[i * data_dim + c] = scale_pow2(y_ref[i * data_dim + c] - anchor[c], -k);
         }
     }
 
     let n_f = n_ref as f64;
-    let mut sum_qy = 0.0_f64;
+    let mut sum_qy = (0.0_f64, 0.0_f64);
     for i in 0..n_ref {
         let ri = &s_ref[i * data_dim..(i + 1) * data_dim];
-        sum_qy += unit_l2_diff(&s_obs, ri);
+        sum_qy = dd_add(sum_qy, dd_l2_diff(&s_obs, ri));
     }
-    let mut sum_pairwise_yy = 0.0_f64;
+    let mut sum_pairwise_yy = (0.0_f64, 0.0_f64);
     for i in 0..n_ref {
         let ri = &s_ref[i * data_dim..(i + 1) * data_dim];
         for j in (i + 1)..n_ref {
             let rj = &s_ref[j * data_dim..(j + 1) * data_dim];
-            sum_pairwise_yy += 2.0 * unit_l2_diff(ri, rj);
+            let d = dd_l2_diff(ri, rj);
+            sum_pairwise_yy = dd_add(sum_pairwise_yy, (2.0 * d.0, 2.0 * d.1));
         }
     }
-    let e_qy = sum_qy / n_f;
-    let mean_pairwise_yy = sum_pairwise_yy / (n_f * (n_f - 1.0));
-    Ok((2.0 * e_qy - mean_pairwise_yy).max(0.0) * scale)
+    let two_e_qy = dd_div_f64((2.0 * sum_qy.0, 2.0 * sum_qy.1), n_f);
+    let mean_pairwise_yy = dd_div_f64(sum_pairwise_yy, n_f * (n_f - 1.0));
+    let diff = dd_sub(two_e_qy, mean_pairwise_yy);
+    let diff_f64 = diff.0 + diff.1;
+    if diff_f64 <= 0.0 {
+        return Ok(0.0);
+    }
+    Ok(scale_pow2(diff_f64, k))
 }
 
 /// Evaluate Aegis-ABI Layer 2 joint local certificate on raw importance log-weights and
