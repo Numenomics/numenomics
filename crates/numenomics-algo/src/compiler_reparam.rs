@@ -561,26 +561,46 @@ impl ModelDag {
                     if !log_s.is_finite() {
                         return Ok(EvalOutcome::OutsideSupport);
                     }
-                    let inv_s = (-log_s).exp();
-                    if !inv_s.is_finite() || inv_s <= 0.0 {
+                    let diff = theta[i] - mu;
+                    if !diff.is_finite() {
                         return Ok(EvalOutcome::OutsideSupport);
                     }
-                    let r = (theta[i] - mu) * inv_s;
+                    let inv_s = (-log_s).exp();
+                    let (r, scale_opt) = if inv_s.is_finite() && inv_s > 0.0 {
+                        (diff * inv_s, None)
+                    } else {
+                        let scale = log_s.exp();
+                        if !scale.is_finite() || scale <= 0.0 {
+                            return Ok(EvalOutcome::OutsideSupport);
+                        }
+                        (diff / scale, Some(scale))
+                    };
                     let r2 = r * r;
                     if !r.is_finite() || !r2.is_finite() {
                         return Ok(EvalOutcome::OutsideSupport);
                     }
                     lp += -HALF_LN_2PI - log_s - 0.5 * r2;
                     if let Some(g) = grad_out.as_deref_mut() {
-                        let d_lp_dx = -r * inv_s;
+                        let d_lp_dx = match scale_opt {
+                            None => -r * inv_s,
+                            Some(scale) => -r / scale,
+                        };
                         if !d_lp_dx.is_finite() {
                             return Ok(EvalOutcome::OutsideSupport);
                         }
                         g[i] += d_lp_dx;
                         if let Some((m, w)) = *loc_parent {
-                            g[m] += -d_lp_dx * w;
+                            let dg_m = -d_lp_dx * w;
+                            if !dg_m.is_finite() {
+                                return Ok(EvalOutcome::OutsideSupport);
+                            }
+                            g[m] += dg_m;
                         }
-                        g[*scale_parent] += *alpha * (r2 - 1.0);
+                        let dg_s = *alpha * (r2 - 1.0);
+                        if !dg_s.is_finite() {
+                            return Ok(EvalOutcome::OutsideSupport);
+                        }
+                        g[*scale_parent] += dg_s;
                     }
                 }
                 DistNode::NormalQuadraticRidge {
@@ -874,10 +894,25 @@ pub fn analyze_dag(dag: &ModelDag) -> ReparamPlan {
             {
                 continue;
             }
-            let a_i = (-2.0 * *beta).exp();
-            let prior_prec_at_ck = a_i * (-2.0 * *alpha * c_k).exp();
             let b_i = lik_prec[child];
-            let frac_prior = prior_prec_at_ck / (prior_prec_at_ck + b_i + 1e-15);
+            // Compute prior_prec / (prior_prec + b_i + 1e-15) stably in log space
+            // via the logistic sigmoid so extreme beta/alpha never produce inf / inf = NaN.
+            let log_prior_prec = -2.0 * (*beta + *alpha * c_k);
+            let log_other_prec = (b_i + 1e-15).ln();
+            let log_ratio = log_other_prec - log_prior_prec;
+            let frac_prior = if !log_ratio.is_finite() {
+                if log_ratio.is_sign_negative() {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else if log_ratio >= 0.0 {
+                let e = (-log_ratio).exp();
+                e / (1.0 + e)
+            } else {
+                let e = log_ratio.exp();
+                1.0 / (1.0 + e)
+            };
 
             // Data-rich child stays centered (Paper 07 threshold 0.08).
             if frac_prior < 0.08 {
@@ -1210,13 +1245,12 @@ impl FlatteningBijection {
     }
 
     /// Construct and validate a [`FlatteningBijection`] using a symmetric affine whitening matrix
-    /// `aff_mat` (e.g. `P^{-1/2}`), its inverse `aff_inv` (`P^{1/2}`), and `aff_log_abs_det = log |det aff_mat|`.
+    /// `aff_mat` (`P^{-1/2}`), its inverse `aff_inv` (`P^{1/2}`), and `aff_log_abs_det = log |det aff_mat|`.
     ///
-    /// # Errors
-    /// Returns [`OracleError`] if dimensions mismatch, matrices or parameters are non-finite,
-    /// or the reparameterization rule graph is invalid.
+    /// Kept crate-private to the validated eigendecomposition path so external callers cannot supply
+    /// inconsistent or singular `(aff_mat, aff_inv, aff_log_abs_det)` triples.
     #[allow(clippy::too_many_arguments)]
-    pub fn from_symmetric_whitening(
+    fn from_symmetric_whitening(
         dim: usize,
         non_center_rules: Vec<NonCenterRule>,
         ridge_edges: Vec<RidgeEdge>,

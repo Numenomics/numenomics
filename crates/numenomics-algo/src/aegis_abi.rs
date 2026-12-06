@@ -158,13 +158,13 @@ fn raw_weights_and_ess(log_weights: &[f64]) -> (Vec<f64>, f64, f64, usize, bool)
     if sum_exp <= 0.0 || !sum_exp.is_finite() {
         return (vec![0.0; n], 0.0, 0.0, n_finite, false);
     }
-    let lse = max_lw + sum_exp.ln();
+    let inv_sum = 1.0 / sum_exp;
     let mut w = vec![0.0; n];
     let mut sum_sq = 0.0;
     let mut peak_w = 0.0_f64;
     for (dst, &lw) in w.iter_mut().zip(log_weights.iter()) {
         if lw.is_finite() {
-            let wi = (lw - lse).exp();
+            let wi = (lw - max_lw).exp() * inv_sum;
             *dst = wi;
             sum_sq += wi * wi;
             if wi > peak_w {
@@ -249,11 +249,34 @@ fn softmax_with_prior(potentials: &[f64], log_priors: Option<&[f64]>) -> Vec<f64
         let lp = log_priors.map_or(0.0, |p| p[i]);
         logits.push(s + lp);
     }
-    let lse = log_sum_exp(&logits);
-    if !lse.is_finite() {
+    let max_logit = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !max_logit.is_finite() {
         return vec![0.0; k];
     }
-    logits.into_iter().map(|v| (v - lse).exp()).collect()
+    let mut sum_exp = 0.0;
+    for &v in &logits {
+        if v.is_finite() {
+            sum_exp += (v - max_logit).exp();
+        }
+    }
+    if !sum_exp.is_finite() || sum_exp <= 0.0 {
+        return vec![0.0; k];
+    }
+    let inv_sum = 1.0 / sum_exp;
+    logits
+        .into_iter()
+        .map(|v| {
+            if v.is_finite() {
+                (v - max_logit).exp() * inv_sum
+            } else {
+                0.0
+            }
+        })
+        .collect()
 }
 
 /// Median of a non-empty slice (clones and sorts).
@@ -1891,7 +1914,7 @@ pub fn summary_mahalanobis(
     for m in &mut mean {
         *m /= n_f;
     }
-    let mut cov = Mat::zeros(data_dim, data_dim);
+    let mut cov = Mat::<f64>::zeros(data_dim, data_dim);
     let denom = (n_ref - 1) as f64;
     for i in 0..n_ref {
         let row = &y_ref[i * data_dim..(i + 1) * data_dim];
@@ -1906,22 +1929,66 @@ pub fn summary_mahalanobis(
     }
     for r in 0..data_dim {
         cov[(r, r)] += 1e-6;
+        for c in 0..data_dim {
+            if !cov[(r, c)].is_finite() {
+                return Err(OracleError::NonFiniteOutput {
+                    detail: "summary_mahalanobis sample covariance overflowed to non-finite"
+                        .to_owned(),
+                });
+            }
+        }
     }
     let diff: Vec<f64> = (0..data_dim).map(|j| y_obs[j] - mean[j]).collect();
-    if let Some((l_chol, _)) = stabilized_cholesky(&cov) {
-        let sol = solve_chol_vec(&l_chol, &diff);
-        let d2: f64 = diff.iter().zip(sol.iter()).map(|(&a, &b)| a * b).sum();
-        Ok(d2.max(0.0).sqrt())
+    let diff_scale = diff.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+    if !diff_scale.is_finite() {
+        return Ok(f64::INFINITY);
+    }
+    if diff_scale == 0.0 {
+        return Ok(0.0);
+    }
+    let scaled_diff: Vec<f64> = diff.iter().map(|&d| d / diff_scale).collect();
+    let scaled_dist = if let Some((l_chol, _)) = stabilized_cholesky(&cov) {
+        let sol = solve_chol_vec(&l_chol, &scaled_diff);
+        let d2: f64 = scaled_diff
+            .iter()
+            .zip(sol.iter())
+            .map(|(&a, &b)| a * b)
+            .sum();
+        d2.max(0.0).sqrt()
     } else {
         // Fallback to diagonal standardized distance if covariance is severely degenerate.
         let d2: f64 = (0..data_dim)
             .map(|j| {
                 let v = cov[(j, j)].max(1e-6);
-                diff[j] * diff[j] / v
+                scaled_diff[j] * scaled_diff[j] / v
             })
             .sum();
-        Ok(d2.max(0.0).sqrt())
+        d2.max(0.0).sqrt()
+    };
+    Ok(diff_scale * scaled_dist)
+}
+
+/// Overflow-safe Euclidean distance `||a - b||_2` using max-abs scaling.
+fn scaled_l2_diff(a: &[f64], b: &[f64]) -> f64 {
+    let mut scale = 0.0_f64;
+    for (&ai, &bi) in a.iter().zip(b.iter()) {
+        let ad = (ai - bi).abs();
+        if !ad.is_finite() {
+            return f64::INFINITY;
+        }
+        if ad > scale {
+            scale = ad;
+        }
     }
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for (&ai, &bi) in a.iter().zip(b.iter()) {
+        let s = (ai - bi) / scale;
+        sum_sq += s * s;
+    }
+    scale * sum_sq.sqrt()
 }
 
 /// Energy distance between point observation `y_obs` and empirical reference cloud `y_ref`:
@@ -1957,30 +2024,14 @@ pub fn energy_distance_point(
     let mut sum_qy = 0.0;
     for i in 0..n_ref {
         let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
-        let d2: f64 = y_obs
-            .iter()
-            .zip(ri.iter())
-            .map(|(&a, &b)| {
-                let d = a - b;
-                d * d
-            })
-            .sum();
-        sum_qy += d2.sqrt();
+        sum_qy += scaled_l2_diff(y_obs, ri);
     }
     let mut sum_pairwise_yy = 0.0;
     for i in 0..n_ref {
         let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
         for j in (i + 1)..n_ref {
             let rj = &y_ref[j * data_dim..(j + 1) * data_dim];
-            let d2: f64 = ri
-                .iter()
-                .zip(rj.iter())
-                .map(|(&a, &b)| {
-                    let d = a - b;
-                    d * d
-                })
-                .sum();
-            sum_pairwise_yy += 2.0 * d2.sqrt();
+            sum_pairwise_yy += 2.0 * scaled_l2_diff(ri, rj);
         }
     }
     let e_qy = sum_qy / n_f;
@@ -2024,11 +2075,15 @@ pub fn compute_local_diagnostics(
                 let mmd = summary_mmd_score(sim_flat, n_sim, data_dim, obs).ok();
                 let mahal = summary_mahalanobis(sim_flat, n_sim, data_dim, obs).ok();
                 let energy = energy_distance_point(sim_flat, n_sim, data_dim, obs).ok();
-                let score = mahal
-                    .filter(|v| v.is_finite())
-                    .or_else(|| energy.filter(|v| v.is_finite()))
-                    .or_else(|| mmd.filter(|v| v.is_finite()))
-                    .unwrap_or(f64::INFINITY);
+                // Never fall back to bounded RBF MMD when Mahalanobis/Energy overflow or fail.
+                let score = match (mahal, energy, mmd) {
+                    (Some(mh), Some(en), Some(mm))
+                        if mh.is_finite() && en.is_finite() && mm.is_finite() =>
+                    {
+                        mh
+                    }
+                    _ => f64::INFINITY,
+                };
                 (mmd, mahal, energy, score)
             }
             (Some(_), Some(_)) => (None, None, None, f64::INFINITY),
@@ -2926,29 +2981,44 @@ fn eval_defensive_is_particle<E: DensityEvaluator, P: AmortizedProposal>(
     eval_tractable_log_weight(eval, slot, log_q0, prior_shift, eta)
 }
 
-/// Deterministic systematic resampling from normalized importance weights `raw_w`.
-/// Returns ancestor indices of length `n_out` drawn using a single `Philox-4x32-10` substream.
+/// Deterministic systematic resampling from non-negative importance weights `raw_w`.
+/// Normalizes by the finite positive weight sum internally and returns `None` if `raw_w`
+/// has no positive finite mass.
 #[allow(clippy::cast_precision_loss)]
-fn systematic_resample_indices(raw_w: &[f64], n_out: usize, seed: u64) -> Vec<usize> {
+fn systematic_resample_indices(raw_w: &[f64], n_out: usize, seed: u64) -> Option<Vec<usize>> {
     let n = raw_w.len();
     if n == 0 || n_out == 0 {
-        return Vec::new();
+        return None;
     }
-    let last_pos = raw_w
-        .iter()
-        .rposition(|&w| w > 0.0 && w.is_finite())
-        .unwrap_or(0);
+    let mut total_w = 0.0_f64;
+    let mut last_pos = None;
+    for (idx, &w) in raw_w.iter().enumerate() {
+        if w.is_finite() && w > 0.0 {
+            total_w += w;
+            last_pos = Some(idx);
+        }
+    }
+    let last_pos = last_pos?;
+    if !total_w.is_finite() || total_w <= 0.0 {
+        return None;
+    }
     let mut rng = Substream::new(seed, PhaseDomain::Resampling, 3, 0);
     let u0 = rng.uniform_f64_half_open();
-    let inv_n = 1.0 / (n_out as f64);
+    let step = total_w / (n_out as f64);
     let mut indices = Vec::with_capacity(n_out);
-    let mut cdf = raw_w[0];
+    let mut cdf = if raw_w[0].is_finite() && raw_w[0] > 0.0 {
+        raw_w[0]
+    } else {
+        0.0
+    };
     let mut idx = 0usize;
     for i in 0..n_out {
-        let target = (u0 + (i as f64)) * inv_n;
+        let target = (u0 + (i as f64)) * step;
         while cdf < target && idx + 1 < n {
             idx += 1;
-            cdf += raw_w[idx];
+            if raw_w[idx].is_finite() && raw_w[idx] > 0.0 {
+                cdf += raw_w[idx];
+            }
         }
         if raw_w[idx] > 0.0 && raw_w[idx].is_finite() {
             indices.push(idx);
@@ -2956,7 +3026,7 @@ fn systematic_resample_indices(raw_w: &[f64], n_out: usize, seed: u64) -> Vec<us
             indices.push(last_pos);
         }
     }
-    indices
+    Some(indices)
 }
 
 /// Run `imh_steps` independent MH rejuvenation transitions targeting the exact posterior
@@ -3208,7 +3278,14 @@ where
     let (defensive_diag, defensive_hz) = compute_local_diagnostics(&heal_lw, None, None, config);
     let defensive_log_evidence_est = estimate_is_log_evidence(&desc, &heal_lw, can_est_ev);
 
-    if config.imh_polish_steps == 0 {
+    let (raw_w, _, _, n_finite, has_invalid) = raw_weights_and_ess(&heal_lw);
+    let resampled_anc = if config.imh_polish_steps > 0 && n_finite > 0 && !has_invalid {
+        systematic_resample_indices(&raw_w, n_heal, plan.seed)
+    } else {
+        None
+    };
+
+    let Some(anc) = resampled_anc else {
         let action = SelfHealingAction::DefensiveMixtureAugmented {
             initial_k_hat: init_diag.k_hat,
             healed_k_hat: defensive_diag.k_hat,
@@ -3227,22 +3304,15 @@ where
             action,
             defensive_log_evidence_est,
         );
-    }
+    };
 
     // Systematic resampling from the weighted defensive cloud before IMH rejuvenation.
-    let (raw_w, _, _, n_finite, has_invalid) = raw_weights_and_ess(&heal_lw);
-    let (mut imh_particles, resampled_lw) = if n_finite > 0 && !has_invalid && n_heal > 0 {
-        let anc = systematic_resample_indices(&raw_w, n_heal, plan.seed);
-        let mut rp = Vec::with_capacity(n_heal * dim);
-        let mut rlw = Vec::with_capacity(n_heal);
-        for &idx in &anc {
-            rp.extend_from_slice(&heal_particles[idx * dim..(idx + 1) * dim]);
-            rlw.push(heal_lw[idx]);
-        }
-        (rp, rlw)
-    } else {
-        (heal_particles, heal_lw)
-    };
+    let mut imh_particles = Vec::with_capacity(n_heal * dim);
+    let mut resampled_lw = Vec::with_capacity(n_heal);
+    for &idx in &anc {
+        imh_particles.extend_from_slice(&heal_particles[idx * dim..(idx + 1) * dim]);
+        resampled_lw.push(heal_lw[idx]);
+    }
 
     let mut imh_lw = Vec::with_capacity(n_heal);
     let mut total_accepts = 0u64;
@@ -3489,7 +3559,14 @@ where
     let (defensive_diag, defensive_hz) = compute_local_diagnostics(&heal_lw, None, None, config);
     let defensive_log_evidence_est = estimate_is_log_evidence(&desc, &heal_lw, can_est_ev);
 
-    if config.imh_polish_steps == 0 {
+    let (raw_w, _, _, n_finite, has_invalid) = raw_weights_and_ess(&heal_lw);
+    let resampled_anc = if config.imh_polish_steps > 0 && n_finite > 0 && !has_invalid {
+        systematic_resample_indices(&raw_w, n_heal, seed)
+    } else {
+        None
+    };
+
+    let Some(anc) = resampled_anc else {
         let action = SelfHealingAction::DefensiveMixtureAugmented {
             initial_k_hat: init_diag.k_hat,
             healed_k_hat: defensive_diag.k_hat,
@@ -3508,22 +3585,15 @@ where
             action,
             defensive_log_evidence_est,
         );
-    }
+    };
 
     // Systematic resampling from the weighted defensive cloud before IMH rejuvenation.
-    let (raw_w, _, _, n_finite, has_invalid) = raw_weights_and_ess(&heal_lw);
-    let (resampled_particles, resampled_lw) = if n_finite > 0 && !has_invalid && n_heal > 0 {
-        let anc = systematic_resample_indices(&raw_w, n_heal, seed);
-        let mut rp = Vec::with_capacity(n_heal * dim);
-        let mut rlw = Vec::with_capacity(n_heal);
-        for &idx in &anc {
-            rp.extend_from_slice(&heal_particles[idx * dim..(idx + 1) * dim]);
-            rlw.push(heal_lw[idx]);
-        }
-        (rp, rlw)
-    } else {
-        (heal_particles, heal_lw)
-    };
+    let mut resampled_particles = Vec::with_capacity(n_heal * dim);
+    let mut resampled_lw = Vec::with_capacity(n_heal);
+    for &idx in &anc {
+        resampled_particles.extend_from_slice(&heal_particles[idx * dim..(idx + 1) * dim]);
+        resampled_lw.push(heal_lw[idx]);
+    }
 
     #[cfg(feature = "parallel")]
     let (imh_particles, imh_lw, total_accepts, total_trials) = {

@@ -889,3 +889,103 @@ fn s7_invalid_reparam_rule_graphs_rejected_by_constructors_and_plan() {
     }];
     assert!(FlatteningBijection::new(3, nan_nc, Vec::new(), vec![0.0; 3], eye3, false).is_err());
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn s3_and_s13_r2_subnormal_scale_at_mean_and_extreme_beta_log_space_prior_fraction() {
+    // S3 R2: log_s = -710.0 has overflowing exp(-log_s) = +inf, yet scale = exp(-710) > 0 is
+    // positive finite and at theta[child] = mu the residual, log-density, and gradient are finite.
+    let dag_subnormal = ModelDag::new(
+        "subnormal_scale_funnel",
+        2,
+        vec!["v".to_owned(), "x".to_owned()],
+        vec![
+            DagNode {
+                name: "v".to_owned(),
+                param_index: Some(0),
+                dist: DistNode::NormalFixed {
+                    loc: 0.0,
+                    scale: 1.0,
+                },
+            },
+            DagNode {
+                name: "x".to_owned(),
+                param_index: Some(1),
+                dist: DistNode::NormalScaleLocation {
+                    loc_parent: None,
+                    loc_offset: 1.5,
+                    scale_parent: 0,
+                    alpha: 1.0,
+                    beta: -710.0,
+                },
+            },
+        ],
+    )
+    .expect("valid subnormal scale DAG");
+    let mut ev = dag_subnormal.acquire_evaluator().expect("evaluator");
+    let mut grad = vec![0.0; 2];
+    let out_at_mu = ev
+        .log_density_grad(&[0.0, 1.5], &mut grad)
+        .expect("eval at theta[child] == mu");
+    let EvalOutcome::Finite(lp) = out_at_mu else {
+        panic!("expected Finite at log_s=-710, theta[child]=mu, got {out_at_mu:?}");
+    };
+    assert!(lp.is_finite(), "expected finite lp at log_s=-710, x=mu");
+    assert!(
+        grad.iter().all(|g| g.is_finite()),
+        "expected finite grad at log_s=-710, x=mu, got {grad:?}"
+    );
+    assert!((grad[1]).abs() < 1e-12);
+    assert!((grad[0] - (-1.0)).abs() < 1e-12);
+    // Off-mean at log_s = -710 genuinely overflows residual -> OutsideSupport.
+    assert!(matches!(
+        ev.log_density_grad(&[0.0, 2.5], &mut grad).expect("eval"),
+        EvalOutcome::OutsideSupport
+    ));
+
+    // S13 R2: beta = -400 with standard-normal scale parent and no child observations must
+    // compute frac_prior in log space (not inf / inf = NaN) and produce a valid analytical bijection.
+    let dag_extreme_beta = ModelDag::new(
+        "extreme_beta_funnel",
+        2,
+        vec!["v".to_owned(), "x".to_owned()],
+        vec![
+            DagNode {
+                name: "v".to_owned(),
+                param_index: Some(0),
+                dist: DistNode::NormalFixed {
+                    loc: 0.0,
+                    scale: 1.0,
+                },
+            },
+            DagNode {
+                name: "x".to_owned(),
+                param_index: Some(1),
+                dist: DistNode::NormalScaleLocation {
+                    loc_parent: None,
+                    loc_offset: 0.0,
+                    scale_parent: 0,
+                    alpha: 1.0,
+                    beta: -400.0,
+                },
+            },
+        ],
+    )
+    .expect("valid extreme beta DAG");
+    let plan = analyze_dag(&dag_extreme_beta);
+    assert_eq!(plan.non_center_rules.len(), 1);
+    assert!(plan.non_center_rules[0].lambda.is_finite());
+    assert!((plan.non_center_rules[0].lambda - 1.0).abs() < 1e-12);
+    assert!((plan.non_center_rules[0].beta_shift - (-400.0)).abs() < 1e-12);
+    let bij = plan
+        .to_analytical_bijection()
+        .expect("plan with beta=-400 must construct valid analytical bijection");
+    let flattened = FlattenedOracle::new(&dag_extreme_beta, Arc::new(bij)).expect("flattened");
+    let mut z_eval = flattened.acquire_evaluator().expect("eval");
+    let mut gz = [0.0_f64; 2];
+    let res = z_eval
+        .log_density_grad(&[0.0, 0.5], &mut gz)
+        .expect("flattened eval");
+    assert!(matches!(res, EvalOutcome::Finite(lp) if lp.is_finite()));
+    assert!(gz.iter().all(|g| g.is_finite()));
+}

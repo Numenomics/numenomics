@@ -12,8 +12,9 @@ use numenomics_algo::aegis_abi::{
 };
 use numenomics_core::golden::StandardNormal;
 use numenomics_core::oracle::{
-    CapabilitySet, ExecutionAffinity, LocalOracle, OracleDescriptor, OracleError, OracleKind,
-    SimulatorEvaluator, SimulatorOracle, SimulatorSemantics, SyncSimulatorOracle,
+    CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, EvalOutcome,
+    ExecutionAffinity, LocalOracle, OracleDescriptor, OracleError, OracleKind, SimulatorEvaluator,
+    SimulatorOracle, SimulatorSemantics, SyncOracle, SyncSimulatorOracle,
 };
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
@@ -929,6 +930,7 @@ fn regression_s2_likelihood_tempering_requires_prior_separation_and_preserves_pr
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn regression_s8_nonfinite_observations_and_summaries_fail_ood_and_sbi_certification() {
     let mut rng = Substream::new(99, PhaseDomain::Pilot, 0, 0);
     let n_ref = 32;
@@ -1030,4 +1032,160 @@ fn regression_s8_nonfinite_observations_and_summaries_fail_ood_and_sbi_certifica
         out_nan.result.payload(),
         ResultPayload::AuditVerdict { data, .. } if !data.passed
     ));
+
+    // 4. Extreme-scale finite observation (y_ref = [-1, 1], y_obs = [1e200] or [1e308]):
+    //    must NOT drop overflowing Mahalanobis/Energy to fall back to bounded RBF MMD (~1.0 < 5.0).
+    let y_ref_1d = [-1.0_f64, 1.0_f64];
+    for extreme in [1e200_f64, 1e308_f64] {
+        let y_ext = [extreme];
+        let mahal = summary_mahalanobis(&y_ref_1d, 2, 1, &y_ext).expect("mahalanobis");
+        let energy = energy_distance_point(&y_ref_1d, 2, 1, &y_ext).expect("energy");
+        assert!(
+            mahal > 1e100,
+            "expected huge/infinite mahalanobis for y_obs={extreme:e}, got {mahal}"
+        );
+        assert!(
+            energy > 1e100,
+            "expected huge/infinite energy for y_obs={extreme:e}, got {energy}"
+        );
+        let (diag_ext, _) =
+            compute_local_diagnostics(&lw_tied, Some(&y_ext), Some((&y_ref_1d, 2, 1)), &config);
+        assert!(
+            !diag_ext.certified_local,
+            "extreme observation y_obs={extreme:e} must fail OOD certification (got ood_score={})",
+            diag_ext.ood_score
+        );
+        assert_eq!(diag_ext.tier, 2);
+        assert!(
+            diag_ext.ood_score > config.ood_threshold,
+            "expected ood_score > {}, got {}",
+            config.ood_threshold,
+            diag_ext.ood_score
+        );
+    }
+}
+
+/// Oracle that always returns a constant huge negative log-density (-1e20) or -inf (all-zero mass)
+/// to test max-shifted normalization and invalid-cloud IMH guarding (Sol R2 S1).
+#[derive(Clone, Debug)]
+struct ConstantLogDensityOracle {
+    dim: usize,
+    value: f64,
+}
+
+#[derive(Clone, Debug)]
+struct ConstantLogDensityEval {
+    dim: usize,
+    value: f64,
+}
+
+impl DensityEvaluator for ConstantLogDensityEval {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn log_density(&mut self, _theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+        if self.value.is_finite() {
+            Ok(EvalOutcome::Finite(self.value))
+        } else {
+            Ok(EvalOutcome::OutsideSupport)
+        }
+    }
+}
+
+impl LocalOracle for ConstantLogDensityOracle {
+    fn descriptor(&self) -> OracleDescriptor {
+        OracleDescriptor {
+            name: "constant_log_density".to_owned(),
+            dim: self.dim,
+            param_names: (0..self.dim).map(|i| format!("x_{i}")).collect(),
+            kind: OracleKind::Density(DensitySemantics::exact_lebesgue()),
+            capabilities: CapabilitySet::LOG_DENSITY,
+            grad_source: None,
+            hessian_source: None,
+            affinity: ExecutionAffinity::ConcurrentWorkers,
+        }
+    }
+}
+
+impl DensityOracle for ConstantLogDensityOracle {
+    type Evaluator<'a> = ConstantLogDensityEval;
+
+    fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+        Ok(ConstantLogDensityEval {
+            dim: self.dim,
+            value: self.value,
+        })
+    }
+}
+
+impl SyncOracle for ConstantLogDensityOracle {
+    type WorkerEvaluator = ConstantLogDensityEval;
+
+    fn spawn_worker_evaluator(&self) -> Result<Self::WorkerEvaluator, OracleError> {
+        Ok(ConstantLogDensityEval {
+            dim: self.dim,
+            value: self.value,
+        })
+    }
+}
+
+#[test]
+fn regression_s1_r2_max_shifted_normalization_and_zero_mass_cloud_refuses_imh() {
+    let device = ExecutionDevice::cpu();
+    let cfg = AegisConfig {
+        imh_polish_steps: 2,
+        n_heal_particles: 64,
+        ..Default::default()
+    };
+
+    // 1. Massive constant negative log-weights (-1e20): max-shifted normalization must yield
+    //    uniform weights summing to 1.0 (raw_ess == N, NOT 1.0 or collapsed to ancestor 0).
+    let huge_neg_lw = vec![-1e20_f64; 64];
+    let (diag_neg, _) = compute_local_diagnostics(&huge_neg_lw, None, None, &cfg);
+    assert!(
+        (diag_neg.raw_ess - 64.0).abs() < 1e-6,
+        "expected raw_ess == 64.0 for [-1e20; 64], got {}",
+        diag_neg.raw_ess
+    );
+    assert!(
+        (diag_neg.max_raw_weight - (1.0 / 64.0)).abs() < 1e-12,
+        "expected max_raw_weight == 1/64, got {}",
+        diag_neg.max_raw_weight
+    );
+
+    // 2. All-outside-support target (-inf everywhere): Tier-2 IMH must NOT run or claim
+    //    DefensiveImhPolished on a zero-mass cloud — retain weighted failure diagnostics.
+    let zero_mass_oracle = ConstantLogDensityOracle {
+        dim: 1,
+        value: f64::NEG_INFINITY,
+    };
+    let prop = GaussianProposal::isotropic(1, 0.0, 1.0);
+    let plan = InferencePlan::weighted_importance(64, 3030);
+    let out_loc = run_aegis_tractable_local(
+        plan.prepare(&zero_mass_oracle, &device).expect("prepare"),
+        &prop,
+        &[0.0],
+        None,
+        &cfg,
+    )
+    .expect("zero-mass local run");
+    let out_par = run_aegis_tractable_parallel(
+        plan.prepare_parallel(&zero_mass_oracle, &device)
+            .expect("prepare par"),
+        &prop,
+        &[0.0],
+        None,
+        &cfg,
+    )
+    .expect("zero-mass parallel run");
+
+    assert!(!out_loc.final_diagnostics.certified_local);
+    assert_eq!(out_loc.final_diagnostics.status, "all_zero");
+    assert!(matches!(
+        out_loc.action,
+        SelfHealingAction::DefensiveMixtureAugmented { .. }
+    ));
+    assert_eq!(out_loc.action, out_par.action);
+    assert_eq!(out_loc.final_diagnostics, out_par.final_diagnostics);
 }
