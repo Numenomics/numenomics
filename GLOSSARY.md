@@ -49,7 +49,7 @@ The floating-point arithmetic policy governing numerical execution (`Fp64`, `Mix
 _Avoid_: Dtype, float mode, exact mode, accuracy setting
 
 **Guarantee Level**:
-The live epistemic status attached to an Inference Result (`Empirical`, `ExactReplay`, `Certified(Box<VerifiedCertificate>)`, or `Uncertified`), decoupled from `ExecutionPrecision`. `VerifiedCertificate` has private fields and does **not** implement `Deserialize`: deserialized bytes always yield an `UnverifiedProofArtifact` that can only promote to `Certified` after `CertificateVerifier::verify(...)` checks it against the actual target and claimed endpoints.
+The live epistemic status attached to an Inference Result (`Empirical`, `ExactReplay`, `Certified(Box<VerifiedCertificate>)`, or `Uncertified`), decoupled from `ExecutionPrecision`. `VerifiedCertificate` has private fields (including a module-private/`pub(crate)` `CertificateSeal`), exposes **zero** public constructor accepting a boolean/success flag, and does **not** implement `Deserialize`: deserialized bytes always yield an `UnverifiedProofArtifact` that can only promote to `Certified` via the co-located pure-Rust verifiers in `numenomics-core::cert` (`CrownOsVerifier`, `SteinSosVerifier`, `verify_proof_artifact(...)`) after checking the actual target and claimed endpoints.
 _Avoid_: Exactness flag, verified float, precision level
 
 **Substream**:
@@ -79,5 +79,5 @@ The estimated Pareto tail shape parameter—distinguishing exact Pareto-oracle c
 _Avoid_: k-hat score, PSIS score, weight metric
 
 **Certificate & Proof Artifact**:
-A mathematically verifiable proof split strictly into two types: **`UnverifiedProofArtifact`** (serializable/deserializable wire representation carrying replayable proof inputs, target digest, and claimed endpoints) and sealed **`VerifiedCertificate`** (non-deserializable proof witness emitted exclusively by an independent `CertificateVerifier::verify(...)`—such as outward-rounded interval coverage for CROWN-OS\* or exact-dyadic PSD Gram verification for Stein-SOS—after validating against the actual target and claimed endpoints).
+A mathematically verifiable proof split strictly into two types co-located inside `numenomics-core::cert` alongside module-private/`pub(crate)` `CertificateSeal` and the pure-Rust, BLAS-free proof verifiers (`CrownOsVerifier`, `SteinSosVerifier`, `verify_proof_artifact(...)`; optionally re-exported by `numenomics-diag` for ergonomics): **`UnverifiedProofArtifact`** (serializable/deserializable wire representation carrying replayable proof inputs, target digest, and claimed endpoints) and sealed **`VerifiedCertificate`** (non-deserializable proof witness with zero public constructor accepting a boolean/success flag, emitted exclusively by `numenomics-core::cert` verifiers—outward-rounded interval coverage for CROWN-OS\* or exact-dyadic PSD Gram verification for Stein-SOS—after validating against the actual target and claimed endpoints).
 _Avoid_: Confidence interval, error bar, credible interval, diagnostic pass

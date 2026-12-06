@@ -16,10 +16,10 @@
 [workspace]
 resolver = "3"
 members = [
-    # Layer 0 — WASM-clean (`std`) core: traits, validation, Philox RNG, result value types
+    # Layer 0 — WASM-clean (`std`) core: traits, validation, Philox RNG, result value types, pure-Rust cert verifiers
     # "crates/numenomics-core",
 
-    # Layer 1 — Diagnostics & pure-Rust independent certificate verifiers
+    # Layer 1 — Empirical statistical diagnostics (Paper 14 HzPsis, rank_split_rhat, bulk_tail_ess, straggler telemetry; re-exports core::cert)
     # "crates/numenomics-diag",
 
     # Layer 2 — Inference algorithms, GPU kernels, and BridgeStan adapter (+ `numenomics-stan-worker` bin)
@@ -68,7 +68,7 @@ num-dual = "0.16.0"
 # Note: Paper 09 SDP candidate solves require a platform BLAS/LAPACK feature
 # (`sdp-openblas`, `sdp-accelerate`, `sdp-mkl`, or `sdp-netlib`) enabled strictly
 # behind an opt-in native feature (`sdp-solver`). The Paper 09 certificate
-# verifier is pure Rust and never depends on `clarabel`.
+# verifier lives in `numenomics-core::cert` (pure Rust) and never depends on `clarabel`.
 clarabel = { version = "0.11", default-features = false }
 
 # GPU compute (Layer 2 — never depended on by Layer 0/1, WASM, or CRAN R builds)

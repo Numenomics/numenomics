@@ -13,7 +13,7 @@ Probabilistic inference systems routinely decay into shallow wrapper soup: thin 
 1. **Deep modules behind narrow seams.** Each inference method (NUTS, Jet-Sheaf Atlas, Lévy Curl-Transport, Polished INLA, Coalescence HMC, Speculative HMC, Spatial-JIT Krylov–Magnus, CROWN-OS\*, FEP Model Graph, Stein-SOS, GenBayes MBAR) is a deep module whose external interface takes a bound `PreparedRun` (or `PreparedParallelRun`)—already binding the validated Oracle handle, probed device, and method config—and returns a typed `InferenceResult`, hiding integrators, preconditioners, scratch buffers, and diagnostic synthesis inside its implementation.
 2. **Caller-thread safety by default & honest problem separation.** `LocalOracle` (`!Send`, `!Sync` allowed) is the minimal base handle, split cleanly into `DensityOracle` (requiring `log_density`), `SimulatorOracle` (likelihood-free generative models for Paper 12 / SBI with **no fake `log_density`**), and `TractableSimulatorOracle` (implementing both). Independent parallel worker dispatch requires **both** `SyncOracle: DensityOracle + Send + Sync` (or `SyncSimulatorOracle`) **and** `ExecutionAffinity::ConcurrentWorkers`.
 3. **Non-bypassable bound validation.** Plan validation lives in WASM-clean `numenomics-core` (`Plan::prepare(oracle, device) -> PreparedRun<'o, O, M>` / `prepare_parallel -> PreparedParallelRun<'o, O, M>`). There is no split `execute(&ValidatedPlan, separate_oracle)` API—validating Oracle A and executing against Oracle B is impossible by construction, and Rust, FFI/Julia, Python, R, and browser WASM callers all pass through the exact same gate.
-4. **Honest precision and sealed independent certification.** `ExecutionPrecision` (`Fp64`, `MixedDraftFp64Verify`, `Fp32Approx`) is strictly decoupled from `GuaranteeLevel` (`Empirical`, `ExactReplay`, `Certified(Box<VerifiedCertificate>)`, `Uncertified`). Floating-point `Fp64` execution never self-certifies mathematical bounds, and deserialized bytes yield an `UnverifiedProofArtifact` that can **only** promote to `VerifiedCertificate` via `CertificateVerifier::verify(...)` against the actual target and claimed endpoints.
+4. **Honest precision and sealed independent certification.** `ExecutionPrecision` (`Fp64`, `MixedDraftFp64Verify`, `Fp32Approx`) is strictly decoupled from `GuaranteeLevel` (`Empirical`, `ExactReplay`, `Certified(Box<VerifiedCertificate>)`, `Uncertified`). Floating-point `Fp64` execution never self-certifies mathematical bounds, and deserialized bytes yield an `UnverifiedProofArtifact` that can **only** promote to `VerifiedCertificate` via the crate-sealed pure-Rust verifiers co-located in `numenomics-core::cert` (`CrownOsVerifier`, `SteinSosVerifier`, `verify_proof_artifact(...)`) checking the actual target and claimed endpoints.
 5. **The interface is the test surface.** Verification suites match each test to its mathematical claim across the public `DensityOracle`/`SyncOracle`/`SimulatorOracle` -> `PreparedRun` -> `InferenceResult` seam.
 
 ---
@@ -23,8 +23,8 @@ Probabilistic inference systems routinely decay into shallow wrapper soup: thin 
 The workspace is strictly layered into five acyclic tiers (`Layer 0` through `Layer 4`). **Every dependency points strictly downward; zero lateral edges and zero upward imports are permitted.**
 
 Crucially:
-- **Layer 0 (`numenomics-core`)** owns all shared traits (`LocalOracle`, `DensityOracle`, `SyncOracle`, `SimulatorOracle`, `TractableSimulatorOracle`), non-bypassable bound validation (`PreparedRun` / `PreparedParallelRun`), `Philox-4x32-10` RNG, and all shared result, diagnostic, sealed certificate, and provenance **value types**.
-- **Layer 1 (`numenomics-diag`)** owns diagnostic **computation** (Paper 14 `HZ-PSIS`, rank-$\hat{R}$, uncapped ESS) and pure-Rust **independent certificate verifiers** (Papers 05 & 09).
+- **Layer 0 (`numenomics-core`)** owns all shared traits (`LocalOracle`, `DensityOracle`, `SyncOracle`, `SimulatorOracle`, `TractableSimulatorOracle`), non-bypassable bound validation (`PreparedRun` / `PreparedParallelRun`), `Philox-4x32-10` RNG, all shared result, diagnostic, and provenance **value types**, AND the **`numenomics-core::cert`** module co-locating module-private/`pub(crate)` `CertificateSeal`, `UnverifiedProofArtifact`, sealed `VerifiedCertificate`, and the pure-Rust, BLAS-free independent certificate verifiers (`CrownOsVerifier`, `SteinSosVerifier`, `verify_proof_artifact(...)`)—with **zero** public constructor accepting a boolean/success flag.
+- **Layer 1 (`numenomics-diag`)** owns empirical statistical diagnostic **computation** (`rank_split_rhat`, `bulk_tail_ess`, Paper 14 `HzPsis`, straggler telemetry) and may re-export `numenomics_core::cert::*` for ergonomics.
 - **Layer 2** holds `numenomics-algo`, `numenomics-gpu`, and **`numenomics-stan`** (strictly below `numenomics-engine` in Layer 3, eliminating any lateral edge).
 
 ```mermaid
@@ -46,12 +46,12 @@ flowchart TD
         STAN["numenomics-stan (BridgeStan 2.9+ C ABI + upstream guards + numenomics-stan-worker bin)"]
     end
 
-    subgraph L1["Layer 1: Diagnostics & Independent Verifiers"]
-        DIAG["numenomics-diag (Paper 14 HZ-PSIS, rank-Rhat, uncapped ESS, Paper 05 & 09 Pure-Rust Verifiers)"]
+    subgraph L1["Layer 1: Empirical Statistical Diagnostics"]
+        DIAG["numenomics-diag (Paper 14 HzPsis, rank_split_rhat, bulk_tail_ess, straggler telemetry; re-exports core::cert)"]
     end
 
     subgraph L0["Layer 0: Browser-WASM-Clean Core (std, Zero OS/IO/Threads/GPU/BLAS)"]
-        CORE["numenomics-core (Density/Sync/Simulator Oracles, Erased traits, PreparedRun, Philox RNG, DensitySemantics, Result value types, faer/pulp)"]
+        CORE["numenomics-core (Density/Sync/Simulator Oracles, Erased traits, PreparedRun, Philox RNG, DensitySemantics, Result value types, cert verifiers: CrownOsVerifier & SteinSosVerifier, faer/pulp)"]
     end
 
     PY --> ENG
@@ -78,8 +78,8 @@ flowchart TD
 
 | Layer | Crates | Allowed Dependencies & Constraints | `wasm32-unknown-unknown` (`std`)? |
 | :--- | :--- | :--- | :--- |
-| **Layer 0** | `numenomics-core` | Pure Rust + `std` (`faer` with `["std", "linalg", "sparse-linalg"]`, `pulp`, `serde`, `thiserror`). **Zero** OS threads, filesystem, sockets, `libloading`, GPU, BLAS/LAPACK, or `std::time`. We target browser WASM (`wasm32-unknown-unknown` with `std`) and do **not** claim untested `no_std + alloc`. | **Mandatory** |
-| **Layer 1** | `numenomics-diag` | Depends strictly on `numenomics-core`. Pure deterministic `f64` & exact-dyadic/interval post-processing and independent verification. Zero BLAS/LAPACK. | **Mandatory** |
+| **Layer 0** | `numenomics-core` | Pure Rust + `std` (`faer` with `["std", "linalg", "sparse-linalg"]`, `pulp`, `serde`, `thiserror`). Owns Oracle traits, bound `PreparedRun`, `Philox-4x32-10`, result/diagnostic/provenance value types, and `numenomics-core::cert` (sealed `VerifiedCertificate` + pure-Rust BLAS-free `CrownOsVerifier`, `SteinSosVerifier`, `verify_proof_artifact`). **Zero** OS threads, filesystem, sockets, `libloading`, GPU, BLAS/LAPACK, or `std::time`. We target browser WASM (`wasm32-unknown-unknown` with `std`) and do **not** claim untested `no_std + alloc`. | **Mandatory** |
+| **Layer 1** | `numenomics-diag` | Depends strictly on `numenomics-core`. Pure deterministic `f64` empirical statistical diagnostics (`rank_split_rhat`, `bulk_tail_ess`, Paper 14 `HzPsis`, straggler telemetry); may re-export `numenomics_core::cert::*` for ergonomics. Zero BLAS/LAPACK. | **Mandatory** |
 | **Layer 2a** | `numenomics-algo` | Depends strictly on `numenomics-core`, `numenomics-diag`. Default features are single-threaded, BLAS-free, and WASM-clean. Opt-in Cargo features: `parallel` (`rayon`), `dual` (`num-dual`), and native-only `sdp-solver` (`clarabel` + platform BLAS/LAPACK for Paper 09 candidate solves). | **Mandatory (default features)** |
 | **Layer 2b** | `numenomics-gpu` | Depends strictly on `numenomics-core`, `cubecl`, optional `cudarc`, optional `burn` (Phase 3 `amortized`). Never imported by `core`, `diag`, `algo`, `stan`, `wasm`, or CRAN `r`. | Never |
 | **Layer 2c** | `numenomics-stan` | Depends strictly on `numenomics-core`, `libloading`, IPC primitives. Also builds the dedicated `numenomics-stan-worker` helper binary. Sits strictly below `numenomics-engine`. | Never |
@@ -416,7 +416,7 @@ Every public execution entry point—generic Rust kernels in `numenomics-algo`, 
 
 `prepare` / `prepare_parallel` checks and returns `PlanValidationError`:
 1. **Problem kind (`DensityOracle` vs `SimulatorOracle`):** Density/evidence plans reject `OracleKind::SimulatorOnly` statically (trait bound `O: DensityOracle`) and dynamically (`PlanValidationError::DensityOracleRequired`). Simulator plans require `SimulatorOracle` / `CapabilitySet::SIMULATOR`.
-2. **Capabilities:** `oracle.capabilities.contains(required)` (`PlanValidationError::MissingCapability`). *(Note: FFI vtable integrity—null pointers, truncated `struct_size`, unsupported `abi_version`, failed `retain_context`—is rejected earlier at oracle registration with `OracleError::MalformedVTable` / `NUMENOMICS_ERR_MALFORMED_VTABLE`, so no invalid FFI oracle handle can ever reach `prepare`.)*
+2. **Capabilities:** `oracle.capabilities.contains(required)` (`PlanValidationError::MissingCapability`). *(Note: FFI registration failures are rejected earlier at `numenomics_oracle_create`, so no invalid FFI oracle handle can ever reach `prepare`: malformed vtable metadata or missing required/advertised callback pointers fail with `OracleError::MalformedVTable` / `NUMENOMICS_ERR_MALFORMED_VTABLE`, while a failing `retain_context` callback fails with `OracleError::RetainFailed` / `NUMENOMICS_ERR_RETAIN_FAILED` without calling `release_context`.)*
 3. **Thread affinity & concurrency:** `prepare_parallel` requires **BOTH** `O: SyncOracle` **AND** `oracle.affinity == ExecutionAffinity::ConcurrentWorkers`, rejecting both `CallerThreadOnly` and `AnyThreadSerialized` with `PlanValidationError::AffinityViolation`.
 4. **Reference measure & density semantics:** Continuous Euclidean samplers (NUTS/HMC, Papers 01, 02, 04, 07, 08, 10, 11, 13) require `ReferenceMeasure::Lebesgue` (explicitly rejecting `ReferenceMeasure::Counting`, `ProductMixed`, or `Custom` with `PlanValidationError::IncompatibleReferenceMeasure`), plus the coordinate space, Jacobian, and `NormalizationProvenance` required by the requested output (`PlanValidationError::IncompatibleDensitySemantics`).
 5. **Execution precision × hardware capability:** `self.execution_precision` is supported by the individually probed `ExecutionDevice` capabilities (e.g., `Fp64` rejected on `GpuWgpu`; `MixedDraftFp64Verify { draft: Bf16 }` on CUDA rejected if `cuda_cc < (8, 0)`).
@@ -503,9 +503,11 @@ Hardware capabilities are probed individually into `TargetCapabilities`:
 
 ### 4.3 Decoupled `ExecutionPrecision` vs `GuaranteeLevel` & Sealed Independent Verifiers
 
-Floating-point `f64` execution—whether on CPU or CUDA—does **not** establish the mathematical guarantees of Paper 05 (CROWN-OS\*) or Paper 09 (Stein-SOS), and **deserializing untrusted bytes MUST NEVER fabricate `GuaranteeLevel::Certified`**. `numenomics-core` therefore decouples **how arithmetic runs** from **what epistemic guarantee the result carries**, and seals `VerifiedCertificate` behind `CertificateVerifier::verify(...)`:
+Floating-point `f64` execution—whether on CPU or CUDA—does **not** establish the mathematical guarantees of Paper 05 (CROWN-OS\*) or Paper 09 (Stein-SOS), and **deserializing untrusted bytes MUST NEVER fabricate `GuaranteeLevel::Certified`**. `numenomics-core` therefore decouples **how arithmetic runs** from **what epistemic guarantee the result carries**, and co-locates `CertificateSeal`, `UnverifiedProofArtifact`, sealed `VerifiedCertificate`, and the pure-Rust BLAS-free proof verifiers (`CrownOsVerifier`, `SteinSosVerifier`, `verify_proof_artifact(...)`) directly inside **`numenomics-core::cert`** so Rust crate/module visibility statically enforces unforgeable certification with **zero** public constructor accepting a boolean or success flag:
 
 ```rust
+// Module: `numenomics_core::cert` (Layer 0 — pure Rust, BLAS-free, WASM-clean)
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LowPrecision {
     Bf16,
@@ -525,6 +527,12 @@ pub enum ExecutionPrecision {
     Fp32Approx,
 }
 
+/// Module-private (or `pub(crate)`) unforgeable witness token living in `numenomics_core::cert`.
+/// ZERO public constructor (and ZERO constructor accepting a boolean/success flag).
+/// Only the pure-Rust proof verifiers co-located inside `numenomics_core::cert` can mint it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CertificateSeal(());
+
 /// Wire/disk representation of a proof artifact (implements `Serialize + Deserialize`).
 /// Deserializing bytes ALWAYS yields an `UnverifiedProofArtifact` — NEVER `VerifiedCertificate`!
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -536,9 +544,11 @@ pub struct UnverifiedProofArtifact {
     pub proof_inputs: ProofInputs,
 }
 
-/// Sealed, private-field verified certificate. Intentionally DOES NOT implement `Deserialize`!
-/// Constructible ONLY via a sealed verifier witness issued inside `CertificateVerifier::verify`
-/// after checking the proof inputs against the actual target and claimed endpoints.
+/// Sealed, private-field verified certificate. Intentionally DOES NOT implement `Deserialize`
+/// and exposes ZERO public constructors (never constructible from a boolean/success flag).
+/// Constructible ONLY inside `numenomics_core::cert` by `CrownOsVerifier`, `SteinSosVerifier`,
+/// or `verify_proof_artifact(...)` after all proof checks succeed against the actual target
+/// and claimed endpoints.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedCertificate {
     target_digest: [u8; 32],
@@ -546,10 +556,29 @@ pub struct VerifiedCertificate {
     verified_upper: f64,
     verifier_id: &'static str,
     artifact: UnverifiedProofArtifact,
-    _seal: CertificateSeal, // private crate-sealed token
+    _seal: CertificateSeal, // module-private / `pub(crate)` token — inaccessible outside `core`
 }
 
 impl VerifiedCertificate {
+    /// Module-private constructor callable ONLY by co-located verifiers in `numenomics_core::cert`.
+    fn mint(
+        target_digest: [u8; 32],
+        verified_lower: f64,
+        verified_upper: f64,
+        verifier_id: &'static str,
+        artifact: UnverifiedProofArtifact,
+        seal: CertificateSeal,
+    ) -> Self {
+        Self {
+            target_digest,
+            verified_lower,
+            verified_upper,
+            verifier_id,
+            artifact,
+            _seal: seal,
+        }
+    }
+
     pub fn verified_lower(&self) -> f64 { self.verified_lower }
     pub fn verified_upper(&self) -> f64 { self.verified_upper }
     pub fn verifier_id(&self) -> &'static str { self.verifier_id }
@@ -559,7 +588,7 @@ impl VerifiedCertificate {
 
 /// Live epistemic status attached to every `InferenceResult`.
 /// Intentionally DOES NOT implement `Deserialize` into `Certified`: deserialized wire
-/// payloads carry `UnverifiedProofArtifact` until verified by `CertificateVerifier::verify`.
+/// payloads carry `UnverifiedProofArtifact` until verified inside `numenomics_core::cert`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GuaranteeLevel {
     /// Standard Monte Carlo / numerical estimate backed by empirical diagnostics.
@@ -567,14 +596,15 @@ pub enum GuaranteeLevel {
     /// Deterministic replayable trajectory or exact-invariance MH transition under stated
     /// `ExecutionPrecision` (e.g., NUTS, Paper 02 with reverse tier + anchor check, Paper 11).
     ExactReplay,
-    /// Issued EXCLUSIVELY by an independent pure-Rust `CertificateVerifier::verify(...)`
-    /// checking explicit assumptions, replayable proof inputs, actual target, and endpoints.
+    /// Issued EXCLUSIVELY by the co-located pure-Rust verifiers in `numenomics_core::cert`
+    /// (`CrownOsVerifier`, `SteinSosVerifier`, `verify_proof_artifact(...)`) checking
+    /// explicit assumptions, replayable proof inputs, actual target, and endpoints.
     Certified(Box<VerifiedCertificate>),
     /// Verification was requested/applicable but failed, was skipped, or lacked assumptions.
     Uncertified { reason: UncertifiedReason },
 }
 
-pub trait CertificateVerifier {
+pub trait CertificateVerifier: private::Sealed {
     type TargetSpec;
 
     /// Independently checks `artifact` against the actual `target` and claimed endpoints.
@@ -586,6 +616,18 @@ pub trait CertificateVerifier {
         target: &Self::TargetSpec,
     ) -> GuaranteeLevel;
 }
+
+/// Pure-Rust, BLAS-free Paper 05 verifier co-located in `numenomics_core::cert`.
+pub struct CrownOsVerifier;
+/// Pure-Rust, BLAS-free Paper 09 verifier co-located in `numenomics_core::cert`.
+pub struct SteinSosVerifier;
+
+/// Unified entry point in `numenomics_core::cert` dispatching `artifact` to `CrownOsVerifier`
+/// or `SteinSosVerifier` against the actual `target` specification.
+pub fn verify_proof_artifact(
+    artifact: &UnverifiedProofArtifact,
+    target: &VerificationTarget<'_>,
+) -> GuaranteeLevel { /* ... */ }
 ```
 
 #### `ExecutionTarget` × `ExecutionPrecision` Enforcement Matrix
@@ -599,14 +641,15 @@ pub trait CertificateVerifier {
 | `GpuCuda` (CC $\ge 8.0$) | **Allowed** (native `f64`) | **Allowed** (`f32` + `f64`) | **Allowed** (native `bf16` + `f64`) | **Allowed** (stamped) |
 | `GpuWgpu` (Vulkan/Metal/WGSL) | **HARD REJECTED** (`Fp64Unsupported`) | **Split-device only** (WGPU `f32` draft + CPU `f64` verify) | **HARD REJECTED** | **Allowed** (stamped) |
 
-#### Independent Pure-Rust Certificate Verifier Seam (`numenomics-diag`)
+#### Independent Pure-Rust Certificate Verifier Seam (`numenomics-core::cert`)
 
-Candidate generation (CPU, GPU, or optional `clarabel` SDP) is strictly separated from verification:
+Candidate generation (CPU, GPU, or optional `clarabel` SDP) is strictly separated from verification, AND the pure-Rust proof verifiers are **co-located in `numenomics-core::cert`** alongside `CertificateSeal`, `UnverifiedProofArtifact`, and `VerifiedCertificate`. Under Rust's crate-visibility rules, placing verifiers in a downstream crate (`numenomics-diag`) would make `core`'s private `CertificateSeal` inaccessible unless `core` leaked a forgeable public constructor. Co-locating them inside `numenomics-core::cert` (with module-private/`pub(crate)` `CertificateSeal` and **zero** public constructor accepting a boolean or success flag) makes unverified certification statically unrepresentable across the entire workspace while keeping Layer 0 100% pure Rust, BLAS-free, and browser-WASM-clean. Empirical statistical diagnostics (`rank_split_rhat`, `bulk_tail_ess`, Paper 14 `HzPsis`, straggler telemetry) stay in `numenomics-diag`, which may `pub use numenomics_core::cert::*;` for ergonomics:
 
-- **Paper 05 Verifier (`CrownOsVerifier: CertificateVerifier`)**: Pure Rust, BLAS-free, runnable on CPU and WASM. Independently verifies against the actual target specification and claimed bounds: (1) disjoint/complete partition coverage over the bounded domain and ancestor-box hierarchy consistency, (2) outward-rounded interval arithmetic (`next_down`/`next_up` or directed-rounding emulation) on every primitive op, (3) explicit certified error envelopes for transcendental functions (`exp`, `log`, `erfcx`, `log_ndtr`, `ndtri`), and (4) validity of the justified exterior global ceiling on $\mathbb{R}^d \setminus \bigcup B_i$.
-- **Paper 09 Verifier (`SteinSosVerifier: CertificateVerifier`)**: Pure Rust, BLAS-free, runnable on CPU and WASM. Independently reconstructs PSD Gram matrices from solver factors ($G = L L^\top$ with certified positive-semidefinite eigenvalue/Cholesky margin), accumulates the dual polynomial residual in **exact dyadic arithmetic** (arbitrary-precision integer mantissa $\times 2^e$), verifies the target polynomial/potential/domain match, and checks that claimed moment lower/upper endpoints lie strictly outward of the verified interval.
-- **Candidate-Solver Isolation**: `clarabel` SDP solves require a platform BLAS/LAPACK backend (`sdp-openblas`, `sdp-accelerate`, `sdp-mkl`, or `sdp-netlib`). That dependency lives exclusively behind the opt-in native feature `numenomics-algo/sdp-solver`—never in default features, WASM, or CRAN R bundles. Any `UnverifiedProofArtifact` produced by a native solver can be verified independently on any platform (including browser WASM) by `SteinSosVerifier::verify`.
-- **Untrusted Deserialization & Failure Honesty**: Persisted/transmitted JSON or binary files deserialize ONLY into `UnverifiedProofArtifact` (never `GuaranteeLevel::Certified`). If any verifier check fails, the target digest mismatches, or an assumption is missing, `verify(...)` MUST return `GuaranteeLevel::Uncertified { reason }` (never silently downgrading to a pass).
+- **Paper 05 Verifier (`numenomics_core::cert::CrownOsVerifier`)**: Pure Rust, BLAS-free, runnable on CPU and WASM. Independently verifies against the actual target specification and claimed bounds: (1) disjoint/complete partition coverage over the bounded domain and ancestor-box hierarchy consistency, (2) outward-rounded interval arithmetic (`next_down`/`next_up` or directed-rounding emulation) on every primitive op, (3) explicit certified error envelopes for transcendental functions (`exp`, `log`, `erfcx`, `log_ndtr`, `ndtri`), and (4) validity of the justified exterior global ceiling on $\mathbb{R}^d \setminus \bigcup B_i$.
+- **Paper 09 Verifier (`numenomics_core::cert::SteinSosVerifier`)**: Pure Rust, BLAS-free, runnable on CPU and WASM. Independently reconstructs PSD Gram matrices from solver factors ($G = L L^\top$ with certified positive-semidefinite eigenvalue/Cholesky margin), accumulates the dual polynomial residual in **exact dyadic arithmetic** (arbitrary-precision integer mantissa $\times 2^e$), verifies the target polynomial/potential/domain match, and checks that claimed moment lower/upper endpoints lie strictly outward of the verified interval.
+- **Unified Entry Point (`numenomics_core::cert::verify_proof_artifact(...)`)**: Dispatches any `UnverifiedProofArtifact` to `CrownOsVerifier` or `SteinSosVerifier` against the actual `VerificationTarget`, minting `VerifiedCertificate` exclusively via module-private `CertificateSeal(())` once all checks pass.
+- **Candidate-Solver Isolation**: `clarabel` SDP solves require a platform BLAS/LAPACK backend (`sdp-openblas`, `sdp-accelerate`, `sdp-mkl`, or `sdp-netlib`). That dependency lives exclusively behind the opt-in native feature `numenomics-algo/sdp-solver`—never in default features, `numenomics-core`, WASM, or CRAN R bundles. Any `UnverifiedProofArtifact` produced by a native solver can be verified independently on any platform (including browser WASM) by `numenomics_core::cert::SteinSosVerifier::verify` / `verify_proof_artifact(...)`.
+- **Untrusted Deserialization & Failure Honesty**: Persisted/transmitted JSON or binary files deserialize ONLY into `UnverifiedProofArtifact` (never `GuaranteeLevel::Certified`). If any verifier check fails, the target digest mismatches, or an assumption is missing, `verify(...)` / `verify_proof_artifact(...)` MUST return `GuaranteeLevel::Uncertified { reason }` (never silently downgrading to a pass).
 
 ### 4.4 Single Portable Counter-Based `Philox-4x32-10` RNG
 
@@ -804,9 +847,9 @@ Built with **`wasm-bindgen 0.2`** targeting **`wasm32-unknown-unknown` with `std
 | **Paper 10: Coalescence Unbiased HMC** | `numenomics-algo` (+ `gpu` Ph. 2) | `GRAD`, `BATCH_GRAD`, observable $h(\theta)$, lag $L$, window $[k, m]$ | `Fp64` / `ExactReplay` | `SignedUnbiasedEstimate` | **1B** (CPU); **2** (CUDA) | Accept observable $h$, lag, and averaging window. Return signed replicate estimates, meeting times $\tau_r$, and completion status. On step cap or cancellation, **preserve resumable pair state or report explicit censoring**—NEVER discard unfinished pairs! Test exact meeting, post-meeting coalescence, and streaming vs stored-path equality. |
 | **Paper 11: Speculative Parallel-in-Time HMC** | `numenomics-gpu` + `algo` | Frozen surrogate `DraftOracle` (`GRAD`) + target **`BATCH_LOG_DENSITY`** (exact target grad NOT required!) | `Fp64` or `MixedDraftFp64Verify` / `ExactReplay` | `ChainDraws` | **2** | Principal kernel uses frozen surrogate gradient + batched exact scalar log-densities (mixed precision is optional!). Distinct `BATCH_LOG_DENSITY` capability avoids rejecting gradient-free exact targets. Test committed trajectory parity against sequential surrogate-proposal HMC with identical step-indexed `Philox` randomness, including first disagreement. |
 | **Paper 02: Spatial-JIT Krylov–Magnus HMC** | `numenomics-gpu` + `algo` | `GRAD`, `HVP`, deterministic low-p force (`bf16`/`fp32`) | `MixedDraftFp64Verify` (CUDA CC $\ge 8.0$ for `bf16`) / `ExactReplay` | `ChainDraws` | **2** | Deterministic low-precision force evaluation + IEEE-754 `f64` state & endpoint evaluations + **reverse tier-membership check** + **auxiliary-anchor proposal-density ratio** in MH acceptance (FP64 energy check alone is incomplete!). Test guard-boundary and reverse-map fixtures. |
-| **Paper 05: CROWN-OS\* Exact Sampling** | `numenomics-algo` + `gpu` + `diag` verifier | `BOX_BOUND_PROBLEM`: factored base (tilted box masses + exact tail sampler) + box likelihood bounds + **justified global exterior ceiling** | `Fp64` / **`Certified`** (via `CrownOsVerifier`) or `Uncertified` | `WeightedParticles` / `CertifiedBound` | **2** | A DAG or box-bound callback alone cannot cover $\mathbb{R}^d$! Require factored base, box bounds, and exterior ceiling. Ship supported primitive subset + pure-Rust outward-rounded interval/coverage/transcendental verifier before arbitrary graph imports. |
+| **Paper 05: CROWN-OS\* Exact Sampling** | `numenomics-algo` + `gpu` + `numenomics-core::cert` verifier | `BOX_BOUND_PROBLEM`: factored base (tilted box masses + exact tail sampler) + box likelihood bounds + **justified global exterior ceiling** | `Fp64` / **`Certified`** (via `CrownOsVerifier`) or `Uncertified` | `WeightedParticles` / `CertifiedBound` | **2** | A DAG or box-bound callback alone cannot cover $\mathbb{R}^d$! Require factored base, box bounds, and exterior ceiling. Ship supported primitive subset + pure-Rust outward-rounded interval/coverage/transcendental verifier in `numenomics-core::cert` before arbitrary graph imports. |
 | **Paper 06: FEP Model Graph** | `numenomics-algo` | `MODEL_GRAPH`: multi-target Oracles + edges with explicit `CoordinateMap` + normalized conditional pseudo-priors + reference vertex | `Fp64` / `Empirical` | `ModelGraphEvidence` | **2** | Multi-target problem (matching param names NEVER imply matching coordinates/measures!). Require explicit coordinate correspondence & normalized conditional pseudo-priors for private coords. Preserve endpoint draw & chain identity for cross-edge shared-draw covariance; identify reference vertex. |
-| **Paper 09: Stein-SOS Certified Moments** | `numenomics-algo` (`sdp-solver` opt-in) + `diag` verifier | `POLYNOMIAL_MOMENT_PROBLEM`: polynomial objective $p(\theta)$, potential/transfer, domain, boundary/compactification assumptions (absolute normalization NOT required) | `Fp64` / **`Certified`** (via `SteinSosVerifier`) or `Uncertified` | `CertifiedBound` | **2** | Candidate SDP solve via optional native `clarabel` (BLAS/LAPACK isolated behind `sdp-solver`). Independent pure-Rust `SteinSosVerifier` reconstructs PSD Gram matrices, accumulates dual polynomial residual in **exact dyadic arithmetic**, rounds endpoints outward, and returns replayable proof inputs. Unbounded targets require explicit compactification or tail arguments. |
+| **Paper 09: Stein-SOS Certified Moments** | `numenomics-algo` (`sdp-solver` opt-in) + `numenomics-core::cert` verifier | `POLYNOMIAL_MOMENT_PROBLEM`: polynomial objective $p(\theta)$, potential/transfer, domain, boundary/compactification assumptions (absolute normalization NOT required) | `Fp64` / **`Certified`** (via `SteinSosVerifier`) or `Uncertified` | `CertifiedBound` | **2** | Candidate SDP solve via optional native `clarabel` (BLAS/LAPACK isolated behind `sdp-solver`). Independent pure-Rust `SteinSosVerifier` in `numenomics-core::cert` reconstructs PSD Gram matrices, accumulates dual polynomial residual in **exact dyadic arithmetic**, rounds endpoints outward, and returns replayable proof inputs. Unbounded targets require explicit compactification or tail arguments. |
 | **Paper 13: Single-Pass GenBayes MBAR** | `numenomics-algo` | `SPLIT_PRIOR_LIK`, `POINTWISE_LOG_LIK`, `POINTWISE_SCORES`, optional `POINTWISE_CURVATURE` (HC2) + obs order / cluster IDs | `Fp64` / `Empirical` | `WeightedParticles` / `AuditVerdict` | **2** | Stan `log_lik` GQ provides values only, not $\nabla_\theta \ell_i$ or HC2 individual curvatures/leverages. Prior/likelihood split guarantees tempering scales ONLY likelihood (leaving prior & Jacobian untempered). Carry obs order/cluster IDs for Bartlett-HAC/CR1; return structured refusal in `AuditVerdict` if root or PD-covariance check fails. |
 | **Paper 07: Compiler-Pass Reparameterization** | `numenomics-algo` | `WHITEBOX_DAG` taint + numeric `HESSIAN` probes + selected 3rd/4th derivatives (or explicit Hessian-only fallback) | `Fp64` / `ExactReplay` | `ChainDraws` (with reparam provenance) | **3** | Full pass requires graph taint + Hessian probes + selected 3rd/4th derivatives. Record exact passes executed in `ProvenanceRecord`; freeze fitted triangular bijection before sampling; test inverse & log-Jacobian parity. Stamp Hessian-only affine whitening separately (`ReparamPass::AffineHessianWhitening`). |
 | **Paper 03: Bayes-AFL Adversarial Fuzzer** | `numenomics-algo` (verification harness) | Generated invertible transform AST + iid truth draws + latent responsibilities + solver telemetry (solver sees `GRAD` + `BATCH_GRAD`) | `Fp64` / `Empirical` | `AuditVerdict` | **3** | Lives in verification/audit harness. Retains solvability gate; commits frozen shrunk regression fixtures for ordinary PR CI and runs live coverage-guided fuzzing nightly. |
@@ -815,7 +858,7 @@ Built with **`wasm-bindgen 0.2`** targeting **`wasm32-unknown-unknown` with `std
 ### 6.2 Phased Delivery Plan
 
 - **Phase 0 — Foundation, Parity Gates & R Binding Benchmark**:
-  - Implement `numenomics-core` (`LocalOracle`, `DensityOracle`, `SyncOracle`, `SimulatorOracle`, `TractableSimulatorOracle`, `ErasedDensityEvaluator`, `ErasedSimulatorEvaluator`, `ExecutionAffinity`, `OracleKind`, `DensitySemantics`, `ExecutionPrecision`, `UnverifiedProofArtifact`, sealed `VerifiedCertificate`, `GuaranteeLevel`, bound `PreparedRun` / `PreparedParallelRun`, `Philox-4x32-10` with pinned test vectors, type-paired `InferenceResult` & `ResultPayload` value types, `faer`/`pulp` helpers), verified against the borrowed-slice local oracle compile-pass fixture (`rustc 1.99` zero `E0521`).
+  - Implement `numenomics-core` (`LocalOracle`, `DensityOracle`, `SyncOracle`, `SimulatorOracle`, `TractableSimulatorOracle`, `ErasedDensityEvaluator`, `ErasedSimulatorEvaluator`, `ExecutionAffinity`, `OracleKind`, `DensitySemantics`, `ExecutionPrecision`, `numenomics-core::cert` with module-private/`pub(crate)` `CertificateSeal`, `UnverifiedProofArtifact`, sealed `VerifiedCertificate`, `GuaranteeLevel`, and `verify_proof_artifact(...)` seam, bound `PreparedRun` / `PreparedParallelRun`, `Philox-4x32-10` with pinned test vectors, type-paired `InferenceResult` & `ResultPayload` value types, `faer`/`pulp` helpers), verified against the borrowed-slice local oracle compile-pass fixture (`rustc 1.99` zero `E0521`).
   - Implement `numenomics-stan` + `numenomics-stan-worker` with all upstream protections (strict `KEY=VALUE` `STAN_THREADS`/`BRIDGESTAN_AD_HESSIAN` parsing, process-global AD lock for opt-in in-process non-`STAN_THREADS`, keep-loaded unload safety) and pass the random-`transformed data` parity gate (scalar vs batch vs restarted worker).
   - Run the **measured Phase 0 CRAN gate** comparing `extendr` vs `savvy` on the standalone R-only engine manifest (tarball size vs 10 MB, offline `-j2` build time, peak RAM, Windows Rtools GNU target).
   - Stand up CI across Linux, macOS, Windows MSVC, Windows Rtools GNU, and `wasm32-unknown-unknown` (`std` + `+simd128`).
@@ -824,7 +867,7 @@ Built with **`wasm-bindgen 0.2`** targeting **`wasm32-unknown-unknown` with `std
 - **Phase 1B — Full CPU/WASM MVP & Language Bridges**:
   - Complete Papers 14, 01 (affine charts first, then curved Taylor-path), 04, 08 (supplied partition / higher-order / costed FD heuristic), and 10, plus `numenomics-ffi` (`Numenomics.jl`), `numenomics-py`, `numenomics-r`, and `numenomics-wasm`.
 - **Phase 2 — GPU Compute, Independent Verifiers, Multi-Model & GenBayes**:
-  - Stand up `numenomics-gpu` (`cubecl 0.11.4` + `cudarc 0.19.10` + `dlpark 0.9.1`), Papers 11, 02 (CUDA CC $\ge 8.0$ `bf16`), 05 (+ `CrownOsVerifier`), 06, 09 (+ `SteinSosVerifier` + opt-in `sdp-solver`), and 13.
+  - Stand up `numenomics-gpu` (`cubecl 0.11.4` + `cudarc 0.19.10` + `dlpark 0.9.1`), Papers 11, 02 (CUDA CC $\ge 8.0$ `bf16`), 05 (+ `numenomics-core::cert::CrownOsVerifier`), 06, 09 (+ `numenomics-core::cert::SteinSosVerifier` + opt-in `numenomics-algo/sdp-solver`), and 13.
 - **Phase 3 — White-Box IR, Adversarial Fuzzing & Amortized Inference**:
   - Implement Papers 07, 03 (integrated into nightly CI), and 12 (behind `numenomics-gpu/amortized`).
 
@@ -887,7 +930,7 @@ Before freezing the Layer 0 and Layer 4 ABIs, Phase 1A implements and exercises 
 2. **Counterexample B — Paper 09 (`ResultPayload::CertifiedBound { data, diagnostics }` + Sealed `VerifiedCertificate`)**:
    - Proves `ExecutionPrecision::Fp64` is cleanly decoupled from `GuaranteeLevel::Certified`, works with `NormalizationProvenance::Unnormalized` / `Unknown`, and cannot be forged via deserialization.
    - Candidate solver produces an `UnverifiedProofArtifact` (holding target digest, claimed lower/upper endpoints, Gram factors, dual polynomial coefficients, domain spec, and boundary assumptions). Serializing and deserializing this artifact ALWAYS yields `UnverifiedProofArtifact` (never `GuaranteeLevel::Certified`!).
-   - Pure-Rust `SteinSosVerifier::verify(&artifact, &target_spec)` (zero `clarabel`, zero BLAS/LAPACK) replays PSD Gram reconstruction + exact-dyadic dual residual against the actual target and claimed endpoints, returning `GuaranteeLevel::Certified(Box<VerifiedCertificate>)` on a valid proof, and `GuaranteeLevel::Uncertified { reason: ResidualExceedsMargin | TargetMismatch }` when a test deliberately perturbs a single Gram entry by $10^{-6}$ or swaps the target spec.
+   - Pure-Rust `numenomics_core::cert::SteinSosVerifier::verify(&artifact, &target_spec)` / `verify_proof_artifact(...)` (co-located in `numenomics-core::cert` with module-private `CertificateSeal`, zero `clarabel`, zero BLAS/LAPACK) replays PSD Gram reconstruction + exact-dyadic dual residual against the actual target and claimed endpoints, returning `GuaranteeLevel::Certified(Box<VerifiedCertificate>)` on a valid proof, and `GuaranteeLevel::Uncertified { reason: ResidualExceedsMargin | TargetMismatch }` when a test deliberately perturbs a single Gram entry by $10^{-6}$ or swaps the target spec.
 
 ---
 
@@ -896,7 +939,7 @@ Before freezing the Layer 0 and Layer 4 ABIs, Phase 1A implements and exercises 
 Verification matches each test directly to its mathematical claim rather than applying one uniform check to heterogeneous algorithms:
 
 1. **Exact-Truth Golden Suite & Compile-Pass/Fail Trait Fixtures (Every PR)**:
-   - **Trait Ergonomics & Borrowed-Oracle Compile Fixture (Mandatory)**: Compiles a non-`'static` borrowed-slice local oracle (`BorrowedSliceGaussian<'d> { mean: &'d [f64] }` borrowing a local stack `Vec<f64>`) through `NutsPlan::prepare` -> `run_nuts_local` / `run_nuts_local_borrowed` (proving **zero `rustc E0521`** on Rust 1.99+), a parallel `SyncOracle` (`OwnedGaussian`) through `prepare_parallel` -> `run_nuts_parallel`, a pure `SimulatorOracle` through `SbiPlan::prepare_simulator` (with compile-fail `trybuild` test proving `NutsPlan::prepare` rejects pure `SimulatorOracle` statically!), and a `trybuild` test proving `GuaranteeLevel::Certified` cannot be constructed via `serde::Deserialize` or mismatched with `ResultPayload`.
+   - **Trait Ergonomics & Borrowed-Oracle Compile Fixture (Mandatory)**: Compiles a non-`'static` borrowed-slice local oracle (`BorrowedSliceGaussian<'d> { mean: &'d [f64] }` borrowing a local stack `Vec<f64>`) through `NutsPlan::prepare` -> `run_nuts_local` / `run_nuts_local_borrowed` (proving **zero `rustc E0521`** on Rust 1.99+), a parallel `SyncOracle` (`OwnedGaussian`) through `prepare_parallel` -> `run_nuts_parallel`, a pure `SimulatorOracle` through `SbiPlan::prepare_simulator` (with compile-fail `trybuild` test proving `NutsPlan::prepare` rejects pure `SimulatorOracle` statically!), and a `trybuild` test proving external crates (including `numenomics-diag` and `numenomics-algo`) cannot construct `CertificateSeal` or `VerifiedCertificate` directly, nor forge `GuaranteeLevel::Certified` via `serde::Deserialize` or mismatch it with `ResultPayload`.
    - Analytic reference targets: Isotropic Gaussian ($d \in \{2, 20, 100\}$), 2D Separated Bimodal Mixture, **Student-$t_6$** (finite 4th moment -> valid covariance MCSE checks), **Heavy-Tailed Student-$t_{2.5}$** (finite variance, **infinite 4th moment** -> tested via **quantiles and CDF KS bounds**, NEVER Gaussian MCSE bounds on sample covariance!), Neal's Funnel ($d = 10$), Rosenbrock Banana, and Eight Schools (via BridgeStan when Stan toolchain is present).
    - Verifies Paper 14 `TailIndexOutcome` diagnostics (both fitted `k_2nd`/heuristic `k_safe`/Fisher buffer and tied-weight Paper 08 undefined vs Paper 14 sentinel behavior).
 2. **Claim-Matched Algorithm Verification (Nightly & Release)**:
@@ -904,7 +947,7 @@ Verification matches each test directly to its mathematical claim rather than ap
    - **Paper 01 (Curved Charts)**: Exact comparison of all 5 Taylor coefficients ($k=0..4$) against an analytic reference on a curved chart.
    - **Paper 02 (Spatial-JIT)**: Guard-boundary transition tests and reverse tier-membership / auxiliary-anchor proposal-ratio parity fixtures.
    - **Paper 05 (CROWN-OS\*)**: Verified containment tests (true mass / target density strictly inside certified interval), exterior global ceiling soundness, and rejection of corrupted box partitions or swapped target specs as `Uncertified`.
-   - **Paper 09 (Stein-SOS)**: Independent pure-Rust proof replay via `SteinSosVerifier::verify(&artifact, &target)` verifying valid certificates (`Certified(VerifiedCertificate)`), untrusted-deserialization confinement (`Deserialize -> UnverifiedProofArtifact`), and rejection of deliberately perturbed Gram/residual artifacts or mismatched targets/endpoints (`Uncertified`), runnable on CPU and WASM without `clarabel`.
+   - **Paper 09 (Stein-SOS)**: Independent pure-Rust proof replay via `numenomics_core::cert::SteinSosVerifier::verify(&artifact, &target)` / `verify_proof_artifact(...)` verifying valid certificates (`Certified(VerifiedCertificate)`), untrusted-deserialization confinement (`Deserialize -> UnverifiedProofArtifact`), and rejection of deliberately perturbed Gram/residual artifacts or mismatched targets/endpoints (`Uncertified`), runnable on CPU and WASM without `clarabel`.
    - **Paper 10 (Coalescence HMC)**: Replicate-mean unbiasedness test against exact analytic expectations, exact meeting & continued post-meeting coalescence test, streaming vs stored-path equality test, and non-censoring cap test.
    - **Paper 11 (Speculative HMC)**: Exact pathwise equivalence against sequential surrogate-proposal HMC under identical step-indexed `Philox-4x32-10` draws, explicitly testing the first draft/exact disagreement without requiring exact target gradients.
 3. **Deterministic `Philox-4x32-10` Replay & Concurrency Invariance (Every PR)**:
@@ -912,7 +955,7 @@ Verification matches each test directly to its mathematical claim rather than ap
    - Asserts identical uniform streams under varying worker counts (`n_threads = 1` vs `8`) and varying batch boundaries (`batch_size = 1` vs `16` vs `64`), plus isolated phase domains (pilot vs production vs resampling vs Stan model construction vs Stan GQ).
 4. **Non-Bypassable Negative Validation & Registration Rejection Tests (Every PR)**:
    - **Plan Preparation Rejections (`PlanValidationError` — identical across Rust, FFI, and WASM)**: `Fp64` on `GpuWgpu`, `Bf16` on CUDA CC $< 8.0$, `CallerThreadOnly` or `AnyThreadSerialized` on `prepare_parallel`, incompatible `ReferenceMeasure` (e.g. `Counting` for continuous NUTS/HMC), density/evidence plan on `OracleKind::SimulatorOnly`, absolute evidence on `NormalizationProvenance::Unknown`, and missing capability bits.
-   - **Registration-Time FFI VTable Rejections (`OracleError::MalformedVTable` / `NUMENOMICS_ERR_MALFORMED_VTABLE` & `RetainFailed`)**: null vtable pointer, truncated `struct_size` (proving no out-of-bounds read past `struct_size` under ASan/Miri!), unsupported `abi_version`, `None` function pointer for `release_context` or any advertised capability bit, and failing `retain_context` (confirming `release_context` is NOT invoked when `retain` fails).
+   - **Registration-Time FFI VTable & Retain Rejections (`OracleError::MalformedVTable` / `NUMENOMICS_ERR_MALFORMED_VTABLE` & `OracleError::RetainFailed` / `NUMENOMICS_ERR_RETAIN_FAILED`)**: null vtable pointer, truncated `struct_size` (proving no out-of-bounds read past `struct_size` under ASan/Miri!), unsupported `abi_version`, and `None` function pointer for `release_context` or any advertised capability bit (all mapping to `MalformedVTable` / `NUMENOMICS_ERR_MALFORMED_VTABLE`), plus failing `retain_context` (mapping to `RetainFailed` / `NUMENOMICS_ERR_RETAIN_FAILED` and confirming `release_context` is NOT invoked when `retain` fails).
 5. **Failure Taxonomy, BridgeStan Parity & FFI/Runtime Safety Audits (Every PR)**:
    - Explicitly tests all evaluation outcomes: `OutsideSupport` ($-\infty$), recoverable `DomainError`, `NonFiniteOutput` (`NaN`/`+inf`), `AffinityViolation`, and fatal `BackendFailure` / `Cancelled`.
    - **BridgeStan Safety & Parity Gate**:
@@ -930,5 +973,5 @@ Verification matches each test directly to its mathematical claim rather than ap
 | `aarch64-apple-darwin` | Every PR | Native NEON SIMD tests, `maturin` wheel & R package offline build |
 | `x86_64-pc-windows-msvc` | Every PR | Native MSVC build, Python wheel, Windows named-pipe `numenomics-stan-worker` tests |
 | `x86_64-pc-windows-gnu` (Rtools) | Every PR | **CRAN-required Windows Rtools GNU target** build & `R CMD check` for `numenomics-r` |
-| `wasm32-unknown-unknown` (`std`) | Every PR | `cargo check --target wasm32-unknown-unknown` on `core`, `diag`, `algo` (default), `wasm` (`+simd128`) + headless `wasm-bindgen-test` (including validation parity & pure-Rust `CertificateVerifier` tests) |
+| `wasm32-unknown-unknown` (`std`) | Every PR | `cargo check --target wasm32-unknown-unknown` on `core`, `diag`, `algo` (default), `wasm` (`+simd128`) + headless `wasm-bindgen-test` (including validation parity & `numenomics-core::cert` pure-Rust verifier tests) |
 | `CUDA (NVIDIA CC >= 8.0 runner)` | Nightly & GPU PRs | `numenomics-gpu` `cubecl-cuda` `Fp64` & `MixedDraftFp64Verify { Bf16 }`, CC $< 8.0$ rejection unit tests, DLPack stream/event/cancellation interop, claim-matched verification |

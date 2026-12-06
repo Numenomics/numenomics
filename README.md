@@ -8,7 +8,7 @@
 
 ## Architecture Overview
 
-`numenomics` is organized as a strictly acyclic five-layer Rust workspace with **zero lateral dependencies**. A pure, browser-WASM-clean (`wasm32-unknown-unknown` with `std`) core sits at Layer 0, owning all shared Oracle traits, non-bypassable plan validation, `Philox-4x32-10` RNG, and shared result/diagnostic/provenance value types. Diagnostic computation and pure-Rust certificate verifiers sit at Layer 1; CPU/GPU inference algorithms and the BridgeStan adapter sit strictly below the native orchestrator in Layer 2; language bindings sit cleanly at Layer 4.
+`numenomics` is organized as a strictly acyclic five-layer Rust workspace with **zero lateral dependencies**. A pure, browser-WASM-clean (`wasm32-unknown-unknown` with `std`) core sits at Layer 0, owning all shared Oracle traits, non-bypassable plan validation, `Philox-4x32-10` RNG, shared result/diagnostic/provenance value types, and **`numenomics-core::cert`** (co-locating module-private/`pub(crate)` `CertificateSeal`, sealed `VerifiedCertificate`, and the pure-Rust BLAS-free proof verifiers `CrownOsVerifier`, `SteinSosVerifier`, and `verify_proof_artifact(...)`). Empirical statistical diagnostics (`rank_split_rhat`, `bulk_tail_ess`, Paper 14 `HzPsis`, straggler telemetry; optionally re-exporting `numenomics_core::cert::*`) sit at Layer 1; CPU/GPU inference algorithms and the BridgeStan adapter sit strictly below the native orchestrator in Layer 2; language bindings sit cleanly at Layer 4.
 
 ```mermaid
 flowchart TD
@@ -29,12 +29,12 @@ flowchart TD
         STAN["numenomics-stan (BridgeStan C ABI + upstream guards + numenomics-stan-worker bin)"]
     end
 
-    subgraph L1["Layer 1: Diagnostics & Independent Verifiers"]
-        DIAG["numenomics-diag (Paper 14 HZ-PSIS, rank-Rhat, uncapped ESS, Pure-Rust Verifiers)"]
+    subgraph L1["Layer 1: Empirical Statistical Diagnostics"]
+        DIAG["numenomics-diag (Paper 14 HzPsis, rank_split_rhat, bulk_tail_ess, straggler telemetry; re-exports core::cert)"]
     end
 
-    subgraph L0["Layer 0: WASM-Clean Core (std, No OS/IO/Threads)"]
-        CORE["numenomics-core (Density/Sync/Simulator Oracles, PreparedRun, Philox RNG, Result value types, faer/pulp)"]
+    subgraph L0["Layer 0: WASM-Clean Core (std, No OS/IO/Threads/GPU/BLAS)"]
+        CORE["numenomics-core (Density/Sync/Simulator Oracles, PreparedRun, Philox RNG, Result value types, cert verifiers: CrownOsVerifier & SteinSosVerifier, faer/pulp)"]
     end
 
     PY --> ENG
@@ -63,7 +63,7 @@ flowchart TD
 
 - **Caller-Thread Baseline, Density vs Simulator Split & Thread Affinity**: `LocalOracle` (`!Send`, `!Sync` allowed) splits cleanly into `DensityOracle` (requires `log_density`), `SimulatorOracle` (likelihood-free Paper 12 / SBI with no fake `log_density`), and `TractableSimulatorOracle`. Parallel dispatch requires **both** `SyncOracle` (`Send + Sync`) **and** `ConcurrentWorkers`. R callbacks run exclusively on R's main OS thread inside a C-side interrupt-safe wrapper (`R_ToplevelExec`/`R_UnwindProtect`); Julia callbacks default to a Julia-owned calling task; `CallerThreadOnly` FFI handles enforce registration OS `ThreadId` on eval and release.
 - **Non-Bypassable Bound WASM-Clean Validation**: `Plan::prepare(oracle, device)` / `prepare_parallel` lives in `numenomics-core` and binds the validated oracle, probed device, and method config into an opaque `PreparedRun` / `PreparedParallelRun` (preventing validate-A-run-B swaps). Pure Rust, FFI, Python, R, and browser WASM callers all pass through the exact same gate.
-- **Decoupled Precision & Sealed Independent Certification**: `ExecutionPrecision` (`Fp64`, `MixedDraftFp64Verify`, `Fp32Approx`) is strictly separate from `GuaranteeLevel` (`Empirical`, `ExactReplay`, `Certified(Box<VerifiedCertificate>)`, `Uncertified`). Floating-point `Fp64` execution never self-certifies Papers 05 or 09, and deserialized proof bytes always yield `UnverifiedProofArtifact` until verified by `CertificateVerifier::verify(...)`.
+- **Decoupled Precision & Sealed Independent Certification**: `ExecutionPrecision` (`Fp64`, `MixedDraftFp64Verify`, `Fp32Approx`) is strictly separate from `GuaranteeLevel` (`Empirical`, `ExactReplay`, `Certified(Box<VerifiedCertificate>)`, `Uncertified`). Floating-point `Fp64` execution never self-certifies Papers 05 or 09, and deserialized proof bytes always yield `UnverifiedProofArtifact` until verified by the crate-sealed pure-Rust verifiers co-located in `numenomics-core::cert` (`CrownOsVerifier`, `SteinSosVerifier`, `verify_proof_artifact(...)`) with zero public constructor accepting a boolean/success flag.
 - **Type-Paired Result Payloads, Immutable Views & Provenance-Aware Densities**: `InferenceResult` embeds matched diagnostics directly inside each `ResultPayload` variant (`ChainDraws`, `WeightedParticles`, `SignedUnbiasedEstimate`, `CertifiedBound`, `ModelGraphEvidence`, `AuditVerdict`) behind private fields and checked constructors. Exported zero-copy views enforce strict immutability (`WRITEABLE = False` in Python; read-only `NumenomicsReadOnlyArray` + `copy_draws` in Julia). `DensitySemantics` tracks reference measure (explicitly rejecting `Counting` for continuous NUTS/HMC), coordinate space, normalization provenance, and Jacobian inclusion.
 - **Hardened Stan Adoption**: `numenomics-stan` consumes **BridgeStan-compiled libraries** (distinct from standalone CmdStan executables), parses `bs_model_info()` strictly as `KEY=VALUE` lines (`STAN_THREADS == "true"`, `BRIDGESTAN_AD_HESSIAN == "true"`), preserves `bridgestan#111` keep-loaded unload safety, and isolates non-`STAN_THREADS` libraries via `numenomics-stan-worker` child processes (or a process-global static AD lock for opt-in in-process use).
 - **Single Portable `Philox-4x32-10` RNG**: One test-vector-pinned counter-based algorithm across CPU, WASM, and GPU with separate phase domains for pilot, production, resampling, coupled pairs, model construction, and generated quantities.
@@ -74,10 +74,10 @@ flowchart TD
 
 | Phase | Milestone | Scope |
 | :--- | :--- | :--- |
-| **Phase 0** | Foundation, CI & R Binding Gate | `numenomics-core` traits (`DensityOracle`/`SyncOracle`/`SimulatorOracle`/erased), bound `PreparedRun`/`PreparedParallelRun`, `Philox-4x32-10`, type-paired result & sealed certificate types; borrowed-oracle compile-pass fixture (`rustc 1.99`); `numenomics-stan` + `numenomics-stan-worker` parity gate; golden exact targets; measured CRAN gate (`extendr` vs `savvy`); Linux/macOS/Windows (MSVC + Rtools GNU) + `wasm32` CI. |
+| **Phase 0** | Foundation, CI & R Binding Gate | `numenomics-core` traits (`DensityOracle`/`SyncOracle`/`SimulatorOracle`/erased), bound `PreparedRun`/`PreparedParallelRun`, `Philox-4x32-10`, type-paired result & `numenomics-core::cert` sealed certificate/verifier seam; borrowed-oracle compile-pass fixture (`rustc 1.99`); `numenomics-stan` + `numenomics-stan-worker` parity gate; golden exact targets; measured CRAN gate (`extendr` vs `savvy`); Linux/macOS/Windows (MSVC + Rtools GNU) + `wasm32` CI. |
 | **Phase 1A** | Narrow End-to-End Vertical Slice | One native Rust target + one caller-thread foreign callback; NUTS (`ChainDraws`) + one weighted estimator (`WeightedParticles`) + Paper 14 diagnostics (`TailIndexOutcome`); ABI counterexample compile/type checks for Paper 10 (`SignedUnbiasedEstimate`) and Paper 09 (`CertifiedBound`). |
 | **Phase 1B** | Full CPU/WASM MVP & Bridges | **Paper 14** (`HZ-PSIS` + uncapped ESS/rank-$\hat{R}$), **Paper 01** (Jet-Sheaf Atlas — affine first, curved Taylor-path), **Paper 04** (Lévy Curl-Transport), **Paper 08** (Polished Black-Box INLA), **Paper 10** (Coalescence Unbiased HMC), plus `numenomics-ffi` (Julia), `numenomics-py`, `numenomics-r`, and `numenomics-wasm`. |
-| **Phase 2** | GPU, Certified Bounds & Multi-Model | `numenomics-gpu` (`cubecl` CUDA/WGPU + `cudarc` + `dlpark 0.9.1`), **Paper 11** (Speculative Parallel-in-Time HMC), **Paper 02** (Spatial-JIT Krylov–Magnus, CUDA CC $\ge 8.0$ for `bf16`), **Paper 05** (CROWN-OS\* + pure-Rust verifier), **Paper 06** (FEP Model Graph), **Paper 09** (Stein-SOS + pure-Rust dyadic verifier), **Paper 13** (Single-Pass GenBayes MBAR). |
+| **Phase 2** | GPU, Certified Bounds & Multi-Model | `numenomics-gpu` (`cubecl` CUDA/WGPU + `cudarc` + `dlpark 0.9.1`), **Paper 11** (Speculative Parallel-in-Time HMC), **Paper 02** (Spatial-JIT Krylov–Magnus, CUDA CC $\ge 8.0$ for `bf16`), **Paper 05** (CROWN-OS\* + `numenomics-core::cert` pure-Rust verifier), **Paper 06** (FEP Model Graph), **Paper 09** (Stein-SOS + `numenomics-core::cert` pure-Rust dyadic verifier), **Paper 13** (Single-Pass GenBayes MBAR). |
 | **Phase 3** | White-Box IR, Fuzzing & Amortized | **Paper 07** (Compiler-Pass Reparameterization), **Paper 03** (Bayes-AFL verification harness integrated into nightly CI), **Paper 12** (Aegis-ABI Amortized Exact Inference — tractable-likelihood and simulator-only modes). |
 
 ---
