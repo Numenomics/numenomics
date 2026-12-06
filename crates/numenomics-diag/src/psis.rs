@@ -86,17 +86,26 @@ pub fn classify_tail_index(k: f64) -> TailIndexQuality {
     }
 }
 
+/// Fitted Zhang–Stephens GPD parameters (both unshrunk and WIP-shrunk shape sharing the
+/// identical scale parameter `sigma`).
+struct GpdFit {
+    k_raw: f64,
+    k_wip: f64,
+    sigma: f64,
+}
+
 /// Scale-equivariant Zhang & Stephens (2009) empirical-Bayes GPD fit on sorted non-negative
 /// exceedances `x_sorted`, matching `psis_theory.py::gpdfit_zhang_stephens`.
 ///
-/// Normalizes `x_sorted` by `x_max` before fitting so multiplying inputs by any `c > 0`
-/// leaves `k_hat` invariant and scales `sigma_hat` by `c`.
+/// Computes both the unshrunk (`k_raw`) and weakly-informative-prior shrunk (`k_wip`) shape
+/// estimates in a single grid pass. Normalizes `x_sorted` by `x_max` before fitting so
+/// multiplying inputs by any `c > 0` leaves `k_hat` invariant and scales `sigma_hat` by `c`.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn fit_gpd_zhang_stephens(x_sorted: &[f64], wip: bool) -> Option<(f64, f64)> {
+fn fit_gpd_zhang_stephens(x_sorted: &[f64]) -> Option<GpdFit> {
     let n = x_sorted.len();
     if n < 5 {
         return None;
@@ -152,8 +161,11 @@ fn fit_gpd_zhang_stephens(x_sorted: &[f64], wip: bool) -> Option<(f64, f64)> {
     }
 
     if theta_grid.is_empty() {
-        let k_fb = if wip { 0.5 } else { 0.0 };
-        return Some((k_fb, x_25 * x_max));
+        return Some(GpdFit {
+            k_raw: 0.0,
+            k_wip: 0.5,
+            sigma: x_25 * x_max,
+        });
     }
 
     let max_l = l_theta.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -185,21 +197,23 @@ fn fit_gpd_zhang_stephens(x_sorted: &[f64], wip: bool) -> Option<(f64, f64)> {
         let arg = (-theta_hat * xi).max(-1.0 + 1e-300);
         sum_log += arg.ln_1p();
     }
-    let mut k_hat = sum_log / n_f;
+    let k_raw = sum_log / n_f;
     let sigma_norm = if theta_hat.abs() > 1e-12 {
-        -k_hat / theta_hat
+        -k_raw / theta_hat
     } else {
         mean_xn
     };
 
-    if wip {
-        // Weakly informative shrinkage toward 0.5 with prior weight 10 (Vehtari et al. 2024).
-        k_hat = (n_f * k_hat + 10.0 * 0.5) / (n_f + 10.0);
-    }
+    // Weakly informative shrinkage toward 0.5 with prior weight 10 (Vehtari et al. 2024).
+    let k_wip = (n_f * k_raw + 10.0 * 0.5) / (n_f + 10.0);
 
-    let sigma_hat = sigma_norm * x_max;
-    if k_hat.is_finite() && sigma_hat.is_finite() && sigma_hat > 0.0 {
-        Some((k_hat, sigma_hat))
+    let sigma = sigma_norm * x_max;
+    if k_raw.is_finite() && k_wip.is_finite() && sigma.is_finite() && sigma > 0.0 {
+        Some(GpdFit {
+            k_raw,
+            k_wip,
+            sigma,
+        })
     } else {
         None
     }
@@ -278,9 +292,10 @@ fn tied_result(
     tail_len: usize,
 ) -> HzPsisResult {
     let (tail_index, quality) = match policy {
-        TiedWeightsPolicy::Undefined => {
-            (TailIndexOutcome::TiedWeightsUndefined, TailIndexQuality::Fail)
-        }
+        TiedWeightsPolicy::Undefined => (
+            TailIndexOutcome::TiedWeightsUndefined,
+            TailIndexQuality::Fail,
+        ),
         TiedWeightsPolicy::Sentinel(val) => (
             TailIndexOutcome::TiedWeightsSentinel(val),
             classify_tail_index(val),
@@ -317,7 +332,11 @@ fn tied_result(
 pub fn compute_hz_psis(log_weights: &[f64], policy: TiedWeightsPolicy) -> HzPsisResult {
     let s = log_weights.len();
     // Reject NaN or +infinity, while permitting legitimate zero-weight particles (-infinity).
-    if s < 5 || log_weights.iter().any(|&w| w.is_nan() || w == f64::INFINITY) {
+    if s < 5
+        || log_weights
+            .iter()
+            .any(|&w| w.is_nan() || w == f64::INFINITY)
+    {
         let (norm_lw, ess_is) = normalize_log_weights_and_ess(log_weights);
         return empty_fail_result(norm_lw, ess_is, 0);
     }
@@ -360,13 +379,16 @@ pub fn compute_hz_psis(log_weights: &[f64], policy: TiedWeightsPolicy) -> HzPsis
         })
         .collect();
 
-    // Sort indices by scaled linear weight ascending (stable mergesort matches np.argsort(..., kind="mergesort")).
+    // Partition at `threshold_idx` in O(S) and sort only the top `m` indices in O(M log M).
+    // Tie-breaking by original index `(w_scaled[i], i)` matches stable mergesort bit-for-bit.
     let mut order: Vec<usize> = (0..s).collect();
-    order.sort_by(|&a, &b| w_scaled[a].total_cmp(&w_scaled[b]));
-
     let threshold_idx = s - m - 1;
+    let cmp_stable =
+        |&a: &usize, &b: &usize| w_scaled[a].total_cmp(&w_scaled[b]).then_with(|| a.cmp(&b));
+    order.select_nth_unstable_by(threshold_idx, cmp_stable);
     let u = w_scaled[order[threshold_idx]];
-    let tail_indices = &order[s - m..];
+    let tail_indices = &mut order[s - m..];
+    tail_indices.sort_unstable_by(cmp_stable);
     let tail: Vec<f64> = tail_indices.iter().map(|&idx| w_scaled[idx]).collect();
     let exceedances: Vec<f64> = tail.iter().map(|&w| w - u).collect();
 
@@ -375,13 +397,15 @@ pub fn compute_hz_psis(log_weights: &[f64], policy: TiedWeightsPolicy) -> HzPsis
         return tied_result(policy, norm_lw, ess_is, m);
     }
 
-    // Paper 14 Algorithm 2: both WIP-shrunk (k_std) and unshrunk (k_raw, sig_raw) Zhang–Stephens fits.
-    let Some((k_std, sigma_std)) = fit_gpd_zhang_stephens(&exceedances, true) else {
+    // Paper 14 Algorithm 2: single Zhang–Stephens fit yielding both WIP-shrunk (`k_std`)
+    // and unshrunk (`k_raw`) shapes with shared scale `sigma_std == sig_raw`.
+    let Some(gpd) = fit_gpd_zhang_stephens(&exceedances) else {
         return empty_fail_result(norm_lw, ess_is, m);
     };
-    let Some((k_raw, sig_raw)) = fit_gpd_zhang_stephens(&exceedances, false) else {
-        return empty_fail_result(norm_lw, ess_is, m);
-    };
+    let k_std = gpd.k_wip;
+    let sigma_std = gpd.sigma;
+    let k_raw = gpd.k_raw;
+    let sig_raw = gpd.sigma;
 
     // GPD moment ratio on fitted log-spacings:
     // T_j = log1p(max((k_raw / sig_raw) * exc_j, 0.0)), k_gmr = M2 / (2 * M1).
@@ -406,12 +430,12 @@ pub fn compute_hz_psis(log_weights: &[f64], policy: TiedWeightsPolicy) -> HzPsis
         k_raw
     };
 
-    // Nested inner threshold M_in = max(20, M // 2) strictly inside the POT tail (wip = false).
+    // Nested inner threshold M_in = max(20, M // 2) strictly inside the POT tail (unshrunk).
     let m_in = (m / 2).max(20);
     let k_in = if m_in + 2 < m {
         let u_in = tail[m - m_in - 1];
         let inner_exc: Vec<f64> = tail[m - m_in..].iter().map(|&w| w - u_in).collect();
-        fit_gpd_zhang_stephens(&inner_exc, false).map_or(k_raw, |(ki, _)| ki)
+        fit_gpd_zhang_stephens(&inner_exc).map_or(k_raw, |fit| fit.k_raw)
     } else {
         k_raw
     };

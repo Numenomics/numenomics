@@ -16,8 +16,328 @@ use thiserror::Error;
 use crate::abi::{BridgeStanAbiVersion, BridgeStanBuildFlags, BridgeStanError};
 use crate::sha256::{sha256_file_hex, sha256_hex};
 
-/// Current JSON-lines IPC protocol version between parent and `numenomics-stan-worker`.
-pub const WORKER_PROTOCOL_VERSION: u32 = 1;
+/// Current IPC protocol version between parent and `numenomics-stan-worker`.
+///
+/// Protocol v2 uses JSON-lines for the one-time startup handshake and compact
+/// little-endian binary framing (prefixed by [`BINARY_FRAME_SYNC`]) for all
+/// post-handshake evaluation requests and responses.
+pub const WORKER_PROTOCOL_VERSION: u32 = 2;
+
+/// 8-byte binary frame sync marker with non-ASCII bytes (`0x00`, `0xFF`) so arbitrary
+/// printable ASCII Stan `print(...)` stdout noise can never collide with a frame header.
+pub const BINARY_FRAME_SYNC: [u8; 8] = [0x00, 0xFF, b'N', b'M', b'X', b'B', b'1', 0x0A];
+
+/// Maximum binary frame payload size (256 MiB) accepted by client and worker.
+const MAX_BINARY_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// Binary request/response opcode constants shared between parent client and worker binary.
+pub mod wire_op {
+    /// Request: scalar `log_density`.
+    pub const REQ_LOG_DENSITY: u8 = 1;
+    /// Request: `log_density` + gradient.
+    pub const REQ_LOG_DENSITY_GRAD: u8 = 2;
+    /// Request: `log_density` + gradient + Hessian.
+    pub const REQ_LOG_DENSITY_HESSIAN: u8 = 3;
+    /// Request: `log_density` + Hessian-vector product.
+    pub const REQ_LOG_DENSITY_HVP: u8 = 4;
+    /// Request: batched scalar `log_density`.
+    pub const REQ_LOG_DENSITY_BATCH: u8 = 5;
+    /// Request: unconstrained -> constrained transform.
+    pub const REQ_CONSTRAIN: u8 = 6;
+    /// Request: constrained -> unconstrained transform.
+    pub const REQ_UNCONSTRAIN: u8 = 7;
+    /// Request: graceful shutdown.
+    pub const REQ_SHUTDOWN: u8 = 8;
+
+    /// Response: scalar `log_density`.
+    pub const RESP_LOG_DENSITY: u8 = 1;
+    /// Response: `log_density` + gradient.
+    pub const RESP_LOG_DENSITY_GRAD: u8 = 2;
+    /// Response: `log_density` + gradient + Hessian.
+    pub const RESP_LOG_DENSITY_HESSIAN: u8 = 3;
+    /// Response: `log_density` + Hessian-vector product.
+    pub const RESP_LOG_DENSITY_HVP: u8 = 4;
+    /// Response: batched scalar `log_density`.
+    pub const RESP_LOG_DENSITY_BATCH: u8 = 5;
+    /// Response: constrained vector.
+    pub const RESP_CONSTRAIN: u8 = 6;
+    /// Response: unconstrained vector.
+    pub const RESP_UNCONSTRAIN: u8 = 7;
+    /// Response: graceful shutdown acknowledgement.
+    pub const RESP_SHUTDOWN_ACK: u8 = 8;
+    /// Response: recoverable Stan model domain error.
+    pub const RESP_DOMAIN_ERROR: u8 = 9;
+    /// Response: fatal worker/protocol error.
+    pub const RESP_ERROR: u8 = 10;
+
+    /// Outcome tag: finite valid evaluation.
+    pub const OUTCOME_FINITE: u8 = 0;
+    /// Outcome tag: outside target support (`-inf`).
+    pub const OUTCOME_OUTSIDE_SUPPORT: u8 = 1;
+    /// Outcome tag: non-finite numerical output (`NaN` or `+inf`).
+    pub const OUTCOME_NON_FINITE: u8 = 2;
+}
+
+/// Begin a new binary frame in `buf` with [`BINARY_FRAME_SYNC`], a 4-byte length placeholder,
+/// and `opcode`.
+pub fn begin_binary_frame(buf: &mut Vec<u8>, opcode: u8) {
+    buf.clear();
+    buf.extend_from_slice(&BINARY_FRAME_SYNC);
+    buf.extend_from_slice(&[0_u8; 4]);
+    buf.push(opcode);
+}
+
+/// Append a length-prefixed `f64` slice in raw little-endian IEEE-754 bytes.
+///
+/// # Errors
+/// Returns [`WorkerError::RemoteError`] if `xs.len()` exceeds `u32::MAX`.
+pub fn push_f64_slice(buf: &mut Vec<u8>, xs: &[f64]) -> Result<(), WorkerError> {
+    let count = u32::try_from(xs.len())
+        .map_err(|_| WorkerError::RemoteError("f64 slice length exceeds u32::MAX".to_owned()))?;
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf.reserve(xs.len().saturating_mul(8));
+    for &x in xs {
+        buf.extend_from_slice(&x.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Append a length-prefixed UTF-8 string.
+///
+/// # Errors
+/// Returns [`WorkerError::RemoteError`] if `s.len()` exceeds `u32::MAX`.
+pub fn push_str(buf: &mut Vec<u8>, s: &str) -> Result<(), WorkerError> {
+    let len = u32::try_from(s.len())
+        .map_err(|_| WorkerError::RemoteError("string length exceeds u32::MAX".to_owned()))?;
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+/// Patch the 4-byte payload length header in `buf`, write the complete frame to `writer`,
+/// and flush.
+///
+/// # Errors
+/// Returns [`WorkerError::Io`] on write/flush failure or [`WorkerError::RemoteError`] if the
+/// payload exceeds [`MAX_BINARY_FRAME_BYTES`].
+pub fn finish_and_write_binary_frame<W: Write>(
+    writer: &mut W,
+    buf: &mut [u8],
+) -> Result<(), WorkerError> {
+    let header_len = BINARY_FRAME_SYNC.len() + 4;
+    if buf.len() < header_len {
+        return Err(WorkerError::RemoteError(
+            "binary frame buffer missing header".to_owned(),
+        ));
+    }
+    let payload_len = buf.len() - header_len;
+    if payload_len > MAX_BINARY_FRAME_BYTES {
+        return Err(WorkerError::RemoteError(format!(
+            "binary frame payload size {payload_len} exceeds max {MAX_BINARY_FRAME_BYTES}"
+        )));
+    }
+    let len_u32 = u32::try_from(payload_len).map_err(|_| {
+        WorkerError::RemoteError("binary frame payload exceeds u32::MAX".to_owned())
+    })?;
+    buf[BINARY_FRAME_SYNC.len()..header_len].copy_from_slice(&len_u32.to_le_bytes());
+    writer.write_all(buf)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Scan `reader` past any non-protocol stdout noise until [`BINARY_FRAME_SYNC`], then read
+/// the length-prefixed payload into `payload_out`.
+///
+/// Returns `Ok(true)` when a frame was read, or `Ok(false)` on clean EOF before the next sync
+/// marker.
+///
+/// # Errors
+/// Returns [`WorkerError::Io`], [`WorkerError::UnexpectedEof`], or [`WorkerError::RemoteError`].
+pub fn read_binary_frame<R: BufRead>(
+    reader: &mut R,
+    payload_out: &mut Vec<u8>,
+) -> Result<bool, WorkerError> {
+    let mut matched = 0_usize;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return if matched == 0 {
+                Ok(false)
+            } else {
+                Err(WorkerError::UnexpectedEof)
+            };
+        }
+
+        let mut consumed = 0_usize;
+        if matched == 0 {
+            if let Some(pos) = buf.iter().position(|&b| b == BINARY_FRAME_SYNC[0]) {
+                consumed = pos + 1;
+                matched = 1;
+            } else {
+                let len = buf.len();
+                reader.consume(len);
+                continue;
+            }
+        }
+
+        while consumed < buf.len() && matched < BINARY_FRAME_SYNC.len() {
+            let b = buf[consumed];
+            consumed += 1;
+            if b == BINARY_FRAME_SYNC[matched] {
+                matched += 1;
+            } else {
+                // All 8 bytes of BINARY_FRAME_SYNC are distinct, so fallback is 1 iff b == sync[0].
+                matched = usize::from(b == BINARY_FRAME_SYNC[0]);
+            }
+        }
+        reader.consume(consumed);
+        if matched == BINARY_FRAME_SYNC.len() {
+            break;
+        }
+    }
+
+    let mut len_bytes = [0_u8; 4];
+    match reader.read_exact(&mut len_bytes) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(WorkerError::UnexpectedEof);
+        }
+        Err(e) => return Err(WorkerError::Io(e)),
+    }
+    let payload_len = usize::try_from(u32::from_le_bytes(len_bytes))
+        .map_err(|_| WorkerError::RemoteError("binary frame length overflow".to_owned()))?;
+    if payload_len == 0 || payload_len > MAX_BINARY_FRAME_BYTES {
+        return Err(WorkerError::RemoteError(format!(
+            "invalid binary frame payload length: {payload_len}"
+        )));
+    }
+    payload_out.resize(payload_len, 0);
+    match reader.read_exact(payload_out) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(WorkerError::UnexpectedEof),
+        Err(e) => Err(WorkerError::Io(e)),
+    }
+}
+
+/// Zero-copy cursor for decoding compact little-endian binary frame payloads.
+#[derive(Clone, Debug)]
+pub struct BinaryCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinaryCursor<'a> {
+    /// Create a cursor over a binary frame payload.
+    #[must_use]
+    pub const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    /// Read a single `u8`.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::RemoteError`] if the payload is truncated.
+    pub fn read_u8(&mut self) -> Result<u8, WorkerError> {
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| WorkerError::RemoteError("truncated binary frame (u8)".to_owned()))?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    /// Read a little-endian `u32`.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::RemoteError`] if the payload is truncated.
+    pub fn read_u32(&mut self) -> Result<u32, WorkerError> {
+        let end = self.pos.checked_add(4).ok_or_else(|| {
+            WorkerError::RemoteError("binary frame cursor overflow (u32)".to_owned())
+        })?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| WorkerError::RemoteError("truncated binary frame (u32)".to_owned()))?;
+        self.pos = end;
+        let arr: [u8; 4] = slice
+            .try_into()
+            .map_err(|_| WorkerError::RemoteError("truncated binary frame (u32)".to_owned()))?;
+        Ok(u32::from_le_bytes(arr))
+    }
+
+    /// Read a little-endian IEEE-754 `f64`.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::RemoteError`] if the payload is truncated.
+    pub fn read_f64(&mut self) -> Result<f64, WorkerError> {
+        let end = self.pos.checked_add(8).ok_or_else(|| {
+            WorkerError::RemoteError("binary frame cursor overflow (f64)".to_owned())
+        })?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| WorkerError::RemoteError("truncated binary frame (f64)".to_owned()))?;
+        self.pos = end;
+        let arr: [u8; 8] = slice
+            .try_into()
+            .map_err(|_| WorkerError::RemoteError("truncated binary frame (f64)".to_owned()))?;
+        Ok(f64::from_le_bytes(arr))
+    }
+
+    /// Read a length-prefixed `f64` vector into a reusable `out` buffer.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::RemoteError`] if the payload is truncated.
+    pub fn read_f64_into(&mut self, out: &mut Vec<f64>) -> Result<(), WorkerError> {
+        let count = usize::try_from(self.read_u32()?)
+            .map_err(|_| WorkerError::RemoteError("binary frame f64 count overflow".to_owned()))?;
+        let byte_len = count.checked_mul(8).ok_or_else(|| {
+            WorkerError::RemoteError("binary frame f64 byte length overflow".to_owned())
+        })?;
+        let end = self.pos.checked_add(byte_len).ok_or_else(|| {
+            WorkerError::RemoteError("binary frame cursor overflow (f64 slice)".to_owned())
+        })?;
+        let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
+            WorkerError::RemoteError("truncated binary frame (f64 slice)".to_owned())
+        })?;
+        self.pos = end;
+        out.clear();
+        out.reserve(count);
+        for &chunk in slice.as_chunks::<8>().0 {
+            out.push(f64::from_le_bytes(chunk));
+        }
+        Ok(())
+    }
+
+    /// Read a length-prefixed `f64` vector.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::RemoteError`] if the payload is truncated.
+    pub fn read_f64_vec(&mut self) -> Result<Vec<f64>, WorkerError> {
+        let mut out = Vec::new();
+        self.read_f64_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Read a length-prefixed UTF-8 string.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::RemoteError`] if the payload is truncated or invalid UTF-8.
+    pub fn read_string(&mut self) -> Result<String, WorkerError> {
+        let len = usize::try_from(self.read_u32()?).map_err(|_| {
+            WorkerError::RemoteError("binary frame string length overflow".to_owned())
+        })?;
+        let end = self.pos.checked_add(len).ok_or_else(|| {
+            WorkerError::RemoteError("binary frame cursor overflow (string)".to_owned())
+        })?;
+        let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
+            WorkerError::RemoteError("truncated binary frame (string)".to_owned())
+        })?;
+        self.pos = end;
+        String::from_utf8(slice.to_vec())
+            .map_err(|_| WorkerError::RemoteError("invalid UTF-8 in binary frame".to_owned()))
+    }
+}
 
 /// Environment variable overriding the `numenomics-stan-worker` binary path.
 pub const WORKER_BIN_ENV_VAR: &str = "NUMENOMICS_STAN_WORKER";
@@ -41,7 +361,9 @@ pub struct StanPoolConfig {
 #[derive(Debug, Error)]
 pub enum WorkerError {
     /// Could not locate `numenomics-stan-worker` via config, env var, search dirs, or `PATH`.
-    #[error("numenomics-stan-worker binary not found (checked config, {WORKER_BIN_ENV_VAR}, search dirs, and PATH)")]
+    #[error(
+        "numenomics-stan-worker binary not found (checked config, {WORKER_BIN_ENV_VAR}, search dirs, and PATH)"
+    )]
     BinaryNotFound,
     /// Failed to spawn or communicate with the worker process.
     #[error("worker process I/O error: {0}")]
@@ -401,7 +723,8 @@ pub struct WorkerClient {
     child: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
-    line_buf: String,
+    tx_buf: Vec<u8>,
+    rx_buf: Vec<u8>,
 }
 
 impl fmt::Debug for WorkerClient {
@@ -409,7 +732,10 @@ impl fmt::Debug for WorkerClient {
         f.debug_struct("WorkerClient")
             .field("worker_binary", &self.worker_binary)
             .field("pid", &self.child.id())
-            .field("model_construction_seed", &self.handshake.model_construction_seed)
+            .field(
+                "model_construction_seed",
+                &self.handshake.model_construction_seed,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -432,12 +758,16 @@ impl WorkerClient {
         let Some(stdin_raw) = child.stdin.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(WorkerError::RemoteError("missing child stdin pipe".to_owned()));
+            return Err(WorkerError::RemoteError(
+                "missing child stdin pipe".to_owned(),
+            ));
         };
         let Some(stdout_raw) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(WorkerError::RemoteError("missing child stdout pipe".to_owned()));
+            return Err(WorkerError::RemoteError(
+                "missing child stdout pipe".to_owned(),
+            ));
         };
 
         let mut stdin = BufWriter::new(stdin_raw);
@@ -486,7 +816,8 @@ impl WorkerClient {
             child,
             stdin,
             stdout,
-            line_buf,
+            tx_buf: Vec::with_capacity(256),
+            rx_buf: Vec::with_capacity(256),
         })
     }
 
@@ -516,11 +847,16 @@ impl WorkerClient {
         Ok(())
     }
 
-    fn round_trip(&mut self, req: &WorkerRequest) -> Result<WorkerResponse, WorkerError> {
-        let resp = send_recv(&mut self.stdin, &mut self.stdout, &mut self.line_buf, req)?;
-        match resp {
-            WorkerResponse::DomainError { message } => Err(WorkerError::DomainError(message)),
-            WorkerResponse::Error { message } => Err(WorkerError::RemoteError(message)),
+    fn send_binary_and_recv(&mut self) -> Result<u8, WorkerError> {
+        finish_and_write_binary_frame(&mut self.stdin, &mut self.tx_buf)?;
+        if !read_binary_frame(&mut self.stdout, &mut self.rx_buf)? {
+            return Err(WorkerError::UnexpectedEof);
+        }
+        let mut cursor = BinaryCursor::new(&self.rx_buf);
+        let op = cursor.read_u8()?;
+        match op {
+            wire_op::RESP_DOMAIN_ERROR => Err(WorkerError::DomainError(cursor.read_string()?)),
+            wire_op::RESP_ERROR => Err(WorkerError::RemoteError(cursor.read_string()?)),
             other => Ok(other),
         }
     }
@@ -530,14 +866,16 @@ impl WorkerClient {
     /// # Errors
     /// Returns [`WorkerError`] on IPC or evaluation error.
     pub fn log_density(&mut self, theta: &[f64]) -> Result<WireEvalOutcome<f64>, WorkerError> {
-        match self.round_trip(&WorkerRequest::LogDensity {
-            theta_bits: encode_f64_bits(theta),
-        })? {
-            WorkerResponse::LogDensity(out) => Ok(out.map(f64::from_bits)),
-            other => Err(WorkerError::RemoteError(format!(
-                "unexpected response to LogDensity: {other:?}"
-            ))),
+        begin_binary_frame(&mut self.tx_buf, wire_op::REQ_LOG_DENSITY);
+        push_f64_slice(&mut self.tx_buf, theta)?;
+        let op = self.send_binary_and_recv()?;
+        if op != wire_op::RESP_LOG_DENSITY {
+            return Err(WorkerError::RemoteError(format!(
+                "unexpected binary opcode {op} for LogDensity"
+            )));
         }
+        let mut cur = BinaryCursor::new(&self.rx_buf[1..]);
+        decode_scalar_outcome(&mut cur)
     }
 
     /// Evaluate `log_density` and gradient in the isolated worker process.
@@ -548,16 +886,16 @@ impl WorkerClient {
         &mut self,
         theta: &[f64],
     ) -> Result<WireEvalOutcome<(f64, Vec<f64>)>, WorkerError> {
-        match self.round_trip(&WorkerRequest::LogDensityGrad {
-            theta_bits: encode_f64_bits(theta),
-        })? {
-            WorkerResponse::LogDensityGrad(out) => {
-                Ok(out.map(|(lp, g)| (f64::from_bits(lp), decode_f64_bits(&g))))
-            }
-            other => Err(WorkerError::RemoteError(format!(
-                "unexpected response to LogDensityGrad: {other:?}"
-            ))),
+        begin_binary_frame(&mut self.tx_buf, wire_op::REQ_LOG_DENSITY_GRAD);
+        push_f64_slice(&mut self.tx_buf, theta)?;
+        let op = self.send_binary_and_recv()?;
+        if op != wire_op::RESP_LOG_DENSITY_GRAD {
+            return Err(WorkerError::RemoteError(format!(
+                "unexpected binary opcode {op} for LogDensityGrad"
+            )));
         }
+        let mut cur = BinaryCursor::new(&self.rx_buf[1..]);
+        decode_vec_outcome(&mut cur)
     }
 
     /// Evaluate `log_density`, gradient, and Hessian in the isolated worker process.
@@ -568,18 +906,28 @@ impl WorkerClient {
         &mut self,
         theta: &[f64],
     ) -> Result<WireEvalOutcome<HessianEvalPayload>, WorkerError> {
-        match self.round_trip(&WorkerRequest::LogDensityHessian {
-            theta_bits: encode_f64_bits(theta),
-        })? {
-            WorkerResponse::LogDensityHessian(out) => Ok(out.map(|(lp, g, h)| {
-                (
-                    f64::from_bits(lp),
-                    decode_f64_bits(&g),
-                    decode_f64_bits(&h),
-                )
-            })),
-            other => Err(WorkerError::RemoteError(format!(
-                "unexpected response to LogDensityHessian: {other:?}"
+        begin_binary_frame(&mut self.tx_buf, wire_op::REQ_LOG_DENSITY_HESSIAN);
+        push_f64_slice(&mut self.tx_buf, theta)?;
+        let op = self.send_binary_and_recv()?;
+        if op != wire_op::RESP_LOG_DENSITY_HESSIAN {
+            return Err(WorkerError::RemoteError(format!(
+                "unexpected binary opcode {op} for LogDensityHessian"
+            )));
+        }
+        let mut cur = BinaryCursor::new(&self.rx_buf[1..]);
+        match cur.read_u8()? {
+            wire_op::OUTCOME_FINITE => {
+                let lp = cur.read_f64()?;
+                let grad = cur.read_f64_vec()?;
+                let hess = cur.read_f64_vec()?;
+                Ok(WireEvalOutcome::Finite((lp, grad, hess)))
+            }
+            wire_op::OUTCOME_OUTSIDE_SUPPORT => Ok(WireEvalOutcome::OutsideSupport),
+            wire_op::OUTCOME_NON_FINITE => Ok(WireEvalOutcome::NonFiniteOutput {
+                detail: cur.read_string()?,
+            }),
+            tag => Err(WorkerError::RemoteError(format!(
+                "invalid binary outcome tag {tag}"
             ))),
         }
     }
@@ -593,17 +941,17 @@ impl WorkerClient {
         theta: &[f64],
         v: &[f64],
     ) -> Result<WireEvalOutcome<(f64, Vec<f64>)>, WorkerError> {
-        match self.round_trip(&WorkerRequest::LogDensityHvp {
-            theta_bits: encode_f64_bits(theta),
-            v_bits: encode_f64_bits(v),
-        })? {
-            WorkerResponse::LogDensityHvp(out) => {
-                Ok(out.map(|(lp, hvp)| (f64::from_bits(lp), decode_f64_bits(&hvp))))
-            }
-            other => Err(WorkerError::RemoteError(format!(
-                "unexpected response to LogDensityHvp: {other:?}"
-            ))),
+        begin_binary_frame(&mut self.tx_buf, wire_op::REQ_LOG_DENSITY_HVP);
+        push_f64_slice(&mut self.tx_buf, theta)?;
+        push_f64_slice(&mut self.tx_buf, v)?;
+        let op = self.send_binary_and_recv()?;
+        if op != wire_op::RESP_LOG_DENSITY_HVP {
+            return Err(WorkerError::RemoteError(format!(
+                "unexpected binary opcode {op} for LogDensityHvp"
+            )));
         }
+        let mut cur = BinaryCursor::new(&self.rx_buf[1..]);
+        decode_vec_outcome(&mut cur)
     }
 
     /// Evaluate a batch of `n_states` packed unconstrained points in the isolated worker process.
@@ -615,17 +963,25 @@ impl WorkerClient {
         states_flat: &[f64],
         n_states: usize,
     ) -> Result<Vec<WireEvalOutcome<f64>>, WorkerError> {
-        match self.round_trip(&WorkerRequest::LogDensityBatch {
-            states_flat_bits: encode_f64_bits(states_flat),
-            n_states,
-        })? {
-            WorkerResponse::LogDensityBatch(outs) => {
-                Ok(outs.into_iter().map(|o| o.map(f64::from_bits)).collect())
-            }
-            other => Err(WorkerError::RemoteError(format!(
-                "unexpected response to LogDensityBatch: {other:?}"
-            ))),
+        let n_u32 = u32::try_from(n_states)
+            .map_err(|_| WorkerError::RemoteError("n_states exceeds u32::MAX".to_owned()))?;
+        begin_binary_frame(&mut self.tx_buf, wire_op::REQ_LOG_DENSITY_BATCH);
+        self.tx_buf.extend_from_slice(&n_u32.to_le_bytes());
+        push_f64_slice(&mut self.tx_buf, states_flat)?;
+        let op = self.send_binary_and_recv()?;
+        if op != wire_op::RESP_LOG_DENSITY_BATCH {
+            return Err(WorkerError::RemoteError(format!(
+                "unexpected binary opcode {op} for LogDensityBatch"
+            )));
         }
+        let mut cur = BinaryCursor::new(&self.rx_buf[1..]);
+        let count = usize::try_from(cur.read_u32()?)
+            .map_err(|_| WorkerError::RemoteError("batch response count overflow".to_owned()))?;
+        let mut outs = Vec::with_capacity(count);
+        for _ in 0..count {
+            outs.push(decode_scalar_outcome(&mut cur)?);
+        }
+        Ok(outs)
     }
 
     /// Evaluate `bs_param_constrain` in the isolated worker process.
@@ -639,17 +995,21 @@ impl WorkerClient {
         include_gq: bool,
         gq_seed: Option<u32>,
     ) -> Result<Vec<f64>, WorkerError> {
-        match self.round_trip(&WorkerRequest::Constrain {
-            theta_unc_bits: encode_f64_bits(theta_unc),
-            include_tp,
-            include_gq,
-            gq_seed,
-        })? {
-            WorkerResponse::Constrain(vals) => Ok(decode_f64_bits(&vals)),
-            other => Err(WorkerError::RemoteError(format!(
-                "unexpected response to Constrain: {other:?}"
-            ))),
+        let flags =
+            u8::from(include_tp) | (u8::from(include_gq) << 1) | (u8::from(gq_seed.is_some()) << 2);
+        begin_binary_frame(&mut self.tx_buf, wire_op::REQ_CONSTRAIN);
+        self.tx_buf.push(flags);
+        self.tx_buf
+            .extend_from_slice(&gq_seed.unwrap_or(0).to_le_bytes());
+        push_f64_slice(&mut self.tx_buf, theta_unc)?;
+        let op = self.send_binary_and_recv()?;
+        if op != wire_op::RESP_CONSTRAIN {
+            return Err(WorkerError::RemoteError(format!(
+                "unexpected binary opcode {op} for Constrain"
+            )));
         }
+        let mut cur = BinaryCursor::new(&self.rx_buf[1..]);
+        cur.read_f64_vec()
     }
 
     /// Evaluate `bs_param_unconstrain` in the isolated worker process.
@@ -657,25 +1017,55 @@ impl WorkerClient {
     /// # Errors
     /// Returns [`WorkerError`] on IPC or evaluation error.
     pub fn unconstrain(&mut self, theta: &[f64]) -> Result<Vec<f64>, WorkerError> {
-        match self.round_trip(&WorkerRequest::Unconstrain {
-            theta_bits: encode_f64_bits(theta),
-        })? {
-            WorkerResponse::Unconstrain(vals) => Ok(decode_f64_bits(&vals)),
-            other => Err(WorkerError::RemoteError(format!(
-                "unexpected response to Unconstrain: {other:?}"
-            ))),
+        begin_binary_frame(&mut self.tx_buf, wire_op::REQ_UNCONSTRAIN);
+        push_f64_slice(&mut self.tx_buf, theta)?;
+        let op = self.send_binary_and_recv()?;
+        if op != wire_op::RESP_UNCONSTRAIN {
+            return Err(WorkerError::RemoteError(format!(
+                "unexpected binary opcode {op} for Unconstrain"
+            )));
         }
+        let mut cur = BinaryCursor::new(&self.rx_buf[1..]);
+        cur.read_f64_vec()
     }
 
     fn terminate_child(&mut self) {
-        let _ = send_recv(
-            &mut self.stdin,
-            &mut self.stdout,
-            &mut self.line_buf,
-            &WorkerRequest::Shutdown,
-        );
+        begin_binary_frame(&mut self.tx_buf, wire_op::REQ_SHUTDOWN);
+        let _ = self.send_binary_and_recv();
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+fn decode_scalar_outcome(cur: &mut BinaryCursor<'_>) -> Result<WireEvalOutcome<f64>, WorkerError> {
+    match cur.read_u8()? {
+        wire_op::OUTCOME_FINITE => Ok(WireEvalOutcome::Finite(cur.read_f64()?)),
+        wire_op::OUTCOME_OUTSIDE_SUPPORT => Ok(WireEvalOutcome::OutsideSupport),
+        wire_op::OUTCOME_NON_FINITE => Ok(WireEvalOutcome::NonFiniteOutput {
+            detail: cur.read_string()?,
+        }),
+        tag => Err(WorkerError::RemoteError(format!(
+            "invalid binary outcome tag {tag}"
+        ))),
+    }
+}
+
+fn decode_vec_outcome(
+    cur: &mut BinaryCursor<'_>,
+) -> Result<WireEvalOutcome<(f64, Vec<f64>)>, WorkerError> {
+    match cur.read_u8()? {
+        wire_op::OUTCOME_FINITE => {
+            let lp = cur.read_f64()?;
+            let vec = cur.read_f64_vec()?;
+            Ok(WireEvalOutcome::Finite((lp, vec)))
+        }
+        wire_op::OUTCOME_OUTSIDE_SUPPORT => Ok(WireEvalOutcome::OutsideSupport),
+        wire_op::OUTCOME_NON_FINITE => Ok(WireEvalOutcome::NonFiniteOutput {
+            detail: cur.read_string()?,
+        }),
+        tag => Err(WorkerError::RemoteError(format!(
+            "invalid binary outcome tag {tag}"
+        ))),
     }
 }
 

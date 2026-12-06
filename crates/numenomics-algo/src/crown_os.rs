@@ -10,6 +10,9 @@
 //! Native Rust core (SIMD + Rayon parallel by default; optional `default-features = false`
 //! for `wasm32-unknown-unknown` with zero OS threads, I/O, or `std::time`).
 
+use core::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use numenomics_core::cert::{
     CrownOsCell, CrownOsProofArtifact, CrownOsTargetSpec, CrownOsVerifier, GuaranteeLevel,
     Interval, IntervalBoundTarget, ProofInputs, ProofKind, UnverifiedProofArtifact,
@@ -85,6 +88,30 @@ pub struct CrownOsRunOutput {
     pub n_cells: usize,
 }
 
+/// Total-ordered wrapper around non-negative cell mass gap for deterministic `BinaryHeap` ordering.
+#[derive(Clone, Copy, Debug)]
+struct OrderedGap(f64);
+
+impl PartialEq for OrderedGap {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for OrderedGap {}
+
+impl PartialOrd for OrderedGap {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedGap {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct BspCellState {
     lower: Vec<f64>,
@@ -105,11 +132,7 @@ fn eval_point_log_target(target: &dyn IntervalBoundTarget, x: &[f64]) -> Option<
 }
 
 /// Estimate local slope `a_k` at the midpoint of `[lower, upper]` via central finite differences.
-fn estimate_cell_slope(
-    target: &dyn IntervalBoundTarget,
-    lower: &[f64],
-    upper: &[f64],
-) -> Vec<f64> {
+fn estimate_cell_slope(target: &dyn IntervalBoundTarget, lower: &[f64], upper: &[f64]) -> Vec<f64> {
     let d = lower.len();
     let mut mid: Vec<f64> = (0..d).map(|j| f64::midpoint(lower[j], upper[j])).collect();
     let mut slope = vec![0.0; d];
@@ -250,11 +273,12 @@ fn build_cell_state(
         log_tilted_mass += log_tilted_1d_integral(lo, hi, a);
     }
 
-    let log_iv = target
-        .log_target_interval(&lower, &upper)
-        .ok_or_else(|| OracleError::NonFiniteOutput {
-            detail: "IntervalBoundTarget returned non-finite log_target_interval".to_owned(),
-        })?;
+    let log_iv =
+        target
+            .log_target_interval(&lower, &upper)
+            .ok_or_else(|| OracleError::NonFiniteOutput {
+                detail: "IntervalBoundTarget returned non-finite log_target_interval".to_owned(),
+            })?;
     let log_mass_lo = if log_vol.lo.is_finite() {
         (log_iv.lo + log_vol.lo).next_down()
     } else {
@@ -383,27 +407,26 @@ pub fn run_crown_os(
         config.transcendental_error_envelope,
         config.use_tilted_envelopes,
     )?;
-    let mut cells = vec![root_cell];
+    let mut total_lo = root_cell.mass_lo;
+    let mut total_hi = exterior_tail + root_cell.mass_hi;
+    let mut heap = BinaryHeap::with_capacity(config.max_cells);
+    heap.push((
+        OrderedGap((root_cell.mass_hi - root_cell.mass_lo).max(0.0)),
+        Reverse(0_usize),
+    ));
+    let mut cells = Vec::with_capacity(config.max_cells);
+    cells.push(root_cell);
 
     // Adaptive guillotine BSP refinement: always split the cell with largest (mass_hi - mass_lo)
-    // along the coordinate maximizing slope-weighted width `(hi - lo) * (1 + |slope_j|)`.
+    // (breaking ties deterministically by smallest cell index) along the coordinate maximizing
+    // slope-weighted width `(hi - lo) * (1 + |slope_j|)`.
     while cells.len() < config.max_cells {
-        let mut total_lo = 0.0_f64;
-        let mut total_hi = exterior_tail;
-        let mut worst_idx = 0_usize;
-        let mut worst_gap = -1.0_f64;
-        for (idx, c) in cells.iter().enumerate() {
-            total_lo += c.mass_lo;
-            total_hi += c.mass_hi;
-            let gap = (c.mass_hi - c.mass_lo).max(0.0);
-            if gap > worst_gap {
-                worst_gap = gap;
-                worst_idx = idx;
-            }
-        }
         if total_hi > 0.0 && (total_hi - total_lo) / total_hi <= config.target_relative_gap {
             break;
         }
+        let Some((OrderedGap(worst_gap), Reverse(worst_idx))) = heap.pop() else {
+            break;
+        };
         if worst_gap <= 0.0 {
             break;
         }
@@ -475,8 +498,18 @@ pub fn run_crown_os(
             )?,
         );
 
+        total_lo =
+            (total_lo - cells[worst_idx].mass_lo + left_cell.mass_lo + right_cell.mass_lo).max(0.0);
+        total_hi = (total_hi - cells[worst_idx].mass_hi + left_cell.mass_hi + right_cell.mass_hi)
+            .max(exterior_tail);
+
+        let left_gap = (left_cell.mass_hi - left_cell.mass_lo).max(0.0);
+        let right_gap = (right_cell.mass_hi - right_cell.mass_lo).max(0.0);
         cells[worst_idx] = left_cell;
+        let right_idx = cells.len();
         cells.push(right_cell);
+        heap.push((OrderedGap(left_gap), Reverse(worst_idx)));
+        heap.push((OrderedGap(right_gap), Reverse(right_idx)));
     }
 
     // Build CrownOsProofArtifact with outward-rounded totals.

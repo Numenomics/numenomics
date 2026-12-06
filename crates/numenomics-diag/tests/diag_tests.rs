@@ -121,10 +121,7 @@ fn hz_psis_distinguishes_finite_variance_heavy_tails_and_tied_weights() {
     let TailIndexOutcome::Finite(k_light) = res_light.tail_index else {
         panic!("expected finite tail index for light weights");
     };
-    assert!(
-        k_light < 0.5,
-        "expected light-tail k < 0.5, got {k_light}"
-    );
+    assert!(k_light < 0.5, "expected light-tail k < 0.5, got {k_light}");
     assert_eq!(res_light.quality, TailIndexQuality::Good);
     assert!(res_light.k_hat_gmr.is_some());
     assert!(res_light.k_hat_2nd.is_some());
@@ -134,9 +131,7 @@ fn hz_psis_distinguishes_finite_variance_heavy_tails_and_tied_weights() {
     assert!(res_light.ess_is > 1000.0);
 
     // 2. Heavy-tailed Pareto weights: w ~ Pareto(alpha = 1 / 1.1) => log w = 1.1 * Exp(1).
-    let heavy_lw: Vec<f64> = (0..n)
-        .map(|_| -1.1 * rng.uniform_f64().ln())
-        .collect();
+    let heavy_lw: Vec<f64> = (0..n).map(|_| -1.1 * rng.uniform_f64().ln()).collect();
     let res_heavy = compute_hz_psis(&heavy_lw, TiedWeightsPolicy::Undefined);
     let TailIndexOutcome::Finite(k_heavy) = res_heavy.tail_index else {
         panic!("expected finite tail index for heavy weights");
@@ -226,7 +221,10 @@ fn diag_reexports_core_cert_verifiers() {
         &numenomics_diag::VerificationTarget::SteinSos(&target),
     )
     .expect("re-exported verifier should mint certificate");
-    assert_eq!(cert.verifier_id(), numenomics_diag::SteinSosVerifier::VERIFIER_ID);
+    assert_eq!(
+        cert.verifier_id(),
+        numenomics_diag::SteinSosVerifier::VERIFIER_ID
+    );
 }
 
 #[test]
@@ -310,6 +308,14 @@ fn rank_split_rhat_handles_extreme_finite_max_inputs_without_overflow() {
     ];
     let res = rank_split_rhat(&[&c1, &c2]);
     assert_eq!(res.status, RhatStatus::Finite);
-    assert!(res.value.is_finite(), "expected finite Rhat, got {}", res.value);
-    assert!(res.rhat_folded.is_finite(), "folded Rhat overflowed: {}", res.rhat_folded);
+    assert!(
+        res.value.is_finite(),
+        "expected finite Rhat, got {}",
+        res.value
+    );
+    assert!(
+        res.rhat_folded.is_finite(),
+        "folded Rhat overflowed: {}",
+        res.rhat_folded
+    );
 }

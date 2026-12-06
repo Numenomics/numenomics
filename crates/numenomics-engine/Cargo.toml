@@ -6,11 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+vulkan = ["numenomics-gpu/vulkan"]
+
 [dependencies]
 numenomics-core = { path = "../numenomics-core" }
 numenomics-diag = { path = "../numenomics-diag" }
 numenomics-algo = { path = "../numenomics-algo" }
+numenomics-gpu = { path = "../numenomics-gpu" }
 numenomics-stan = { path = "../numenomics-stan" }
+
+[dev-dependencies]
 rayon.workspace = true
 
 [lints]

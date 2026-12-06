@@ -381,7 +381,9 @@ fn plan_rejects_counting_measure_on_nuts() {
         },
     };
     let plan = InferencePlan::nuts(2, 10, 20, 1);
-    let err = plan.prepare(&discrete, &ExecutionDevice::cpu()).unwrap_err();
+    let err = plan
+        .prepare(&discrete, &ExecutionDevice::cpu())
+        .unwrap_err();
     assert_eq!(
         err,
         PlanValidationError::IncompatibleReferenceMeasure {
@@ -891,16 +893,16 @@ fn stein_sos_verifier_mints_valid_and_rejects_tampered() {
     let mut disjoint_claim = valid_artifact.clone();
     disjoint_claim.claimed_lower = 2.0;
     disjoint_claim.claimed_upper = 3.0;
-    let err = verify_proof_artifact(&disjoint_claim, &VerificationTarget::SteinSos(&target))
-        .unwrap_err();
+    let err =
+        verify_proof_artifact(&disjoint_claim, &VerificationTarget::SteinSos(&target)).unwrap_err();
     assert_eq!(err.reason, UncertifiedReason::BoundViolation);
 
     // Nor can it certify a tighter interval [0.8, 1.2] inside [0.75, 1.25]!
     let mut tighter_claim = valid_artifact.clone();
     tighter_claim.claimed_lower = 0.8;
     tighter_claim.claimed_upper = 1.2;
-    let err = verify_proof_artifact(&tighter_claim, &VerificationTarget::SteinSos(&target))
-        .unwrap_err();
+    let err =
+        verify_proof_artifact(&tighter_claim, &VerificationTarget::SteinSos(&target)).unwrap_err();
     assert_eq!(err.reason, UncertifiedReason::BoundViolation);
 
     // Tamper 1: perturb a single Gram entry by 1e-6 -> ResidualExceedsMargin
@@ -908,7 +910,8 @@ fn stein_sos_verifier_mints_valid_and_rejects_tampered() {
     if let ProofInputs::SteinSos(ref mut p) = perturbed.proof_inputs {
         p.lower_proof.gram_cholesky_lower[3] += 1e-6;
     }
-    let err = verify_proof_artifact(&perturbed, &VerificationTarget::SteinSos(&target)).unwrap_err();
+    let err =
+        verify_proof_artifact(&perturbed, &VerificationTarget::SteinSos(&target)).unwrap_err();
     assert_eq!(err.reason, UncertifiedReason::ResidualExceedsMargin);
 
     // Tamper 2: negative diagonal in L (non-PSD factor) -> NonPsdGramMatrix
@@ -1174,7 +1177,9 @@ fn nuts_plan_and_token_prevent_counting_measure_forgery() {
     forged.requires_continuous_lebesgue = false;
     forged.requires_unconstrained_jacobian = false;
     forged.required_capabilities = CapabilitySet::LOG_DENSITY;
-    let prepared_forged = forged.prepare(&discrete, &cpu).expect("forged generic plan prepares");
+    let prepared_forged = forged
+        .prepare(&discrete, &cpu)
+        .expect("forged generic plan prepares");
     assert!(prepared_forged.try_nuts_token().is_err());
 }
 
@@ -1190,7 +1195,10 @@ fn uniform_f64_is_strictly_open_unit_interval() {
     let lo = (0.0 + 0.5) * SCALE;
     let hi = ((((1_u64 << 52) - 1) as f64) + 0.5) * SCALE;
     assert!(lo > 0.0 && lo < 1.0);
-    assert!(hi > 0.0 && hi < 1.0, "max 52-bit value rounded to 1.0: {hi}");
+    assert!(
+        hi > 0.0 && hi < 1.0,
+        "max 52-bit value rounded to 1.0: {hi}"
+    );
 }
 
 // ============================================================================

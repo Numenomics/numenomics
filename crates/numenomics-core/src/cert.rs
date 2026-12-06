@@ -135,7 +135,11 @@ impl Interval {
     #[must_use]
     pub fn exp_lower(x: f64) -> f64 {
         if !x.is_finite() {
-            return if x.is_sign_negative() { 0.0 } else { f64::INFINITY };
+            return if x.is_sign_negative() {
+                0.0
+            } else {
+                f64::INFINITY
+            };
         }
         step_down_ulps(x.exp(), TRANSCENDENTAL_ULP_MARGIN).max(0.0)
     }
@@ -146,7 +150,11 @@ impl Interval {
     #[must_use]
     pub fn exp_upper(x: f64) -> f64 {
         if !x.is_finite() {
-            return if x.is_sign_negative() { 0.0 } else { f64::INFINITY };
+            return if x.is_sign_negative() {
+                0.0
+            } else {
+                f64::INFINITY
+            };
         }
         step_up_ulps(x.exp(), TRANSCENDENTAL_ULP_MARGIN)
     }
@@ -488,11 +496,7 @@ impl IntervalBoundTarget for QuadraticLogTarget {
 
     fn eval_log_density_point(&self, x: &[f64]) -> Option<f64> {
         let d = self.linear.len();
-        if d == 0
-            || self.quad_prec.len() != d
-            || x.len() != d
-            || !self.const_term.is_finite()
-        {
+        if d == 0 || self.quad_prec.len() != d || x.len() != d || !self.const_term.is_finite() {
             return None;
         }
         let mut acc = self.const_term;
@@ -565,7 +569,13 @@ impl IntervalBoundTarget for QuadraticLogTarget {
             let b = self.linear[j];
             let lo = domain_lower[j];
             let hi = domain_upper[j];
-            if !q.is_finite() || q < 0.0 || !b.is_finite() || !lo.is_finite() || !hi.is_finite() || lo >= hi {
+            if !q.is_finite()
+                || q < 0.0
+                || !b.is_finite()
+                || !lo.is_finite()
+                || !hi.is_finite()
+                || lo >= hi
+            {
                 return None;
             }
             // Non-positive precision means the quadratic is not integrable on R^d.
@@ -1456,7 +1466,9 @@ impl Dyadic {
         }
         let mut val = 0.0_f64;
         for &limb in self.limbs.iter().rev() {
-            val = (val * 4_294_967_296.0 + f64::from(limb)).next_down().max(0.0);
+            val = (val * 4_294_967_296.0 + f64::from(limb))
+                .next_down()
+                .max(0.0);
         }
         let scaled = ldexp_lower(val, self.exp);
         if scaled.is_finite() {
@@ -1504,11 +1516,15 @@ fn ldexp_upper(mut x: f64, mut exp: i32) -> f64 {
 
 fn ldexp_lower(mut x: f64, mut exp: i32) -> f64 {
     while exp > 1000 {
-        x = (x * f64::from_bits(0x7E70_0000_0000_0000)).next_down().max(0.0); // 2^1000
+        x = (x * f64::from_bits(0x7E70_0000_0000_0000))
+            .next_down()
+            .max(0.0); // 2^1000
         exp -= 1000;
     }
     while exp < -1000 {
-        x = (x * f64::from_bits(0x0170_0000_0000_0000)).next_down().max(0.0); // 2^-1000
+        x = (x * f64::from_bits(0x0170_0000_0000_0000))
+            .next_down()
+            .max(0.0); // 2^-1000
         exp += 1000;
     }
     let factor = 2.0_f64.powi(exp);

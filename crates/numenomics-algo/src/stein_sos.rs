@@ -26,7 +26,7 @@ use numenomics_core::result::{
 use numenomics_core::rng::RNG_SPEC_ID;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{solve_chol_vec, stabilized_cholesky};
+use crate::math::{solve_chol_in_place, solve_chol_vec, stabilized_cholesky};
 
 /// Configuration for Paper 09 pure-Rust Stein-SOS moment-bound certification.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,10 +154,7 @@ fn try_exact_stein_solve(
                 }
             }
         }
-        let max_res = rem
-            .iter()
-            .skip(1)
-            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let max_res = rem.iter().skip(1).fold(0.0_f64, |acc, &v| acc.max(v.abs()));
         if max_res <= 1e-12 {
             return Some((g, max_res));
         }
@@ -248,21 +245,21 @@ fn reconstruct_sos_f64(l: &[f64], m: usize) -> Vec<f64> {
     s
 }
 
-/// Project symmetric matrix `A` onto the PSD cone `\mathbb{S}_+^m` using `faer` eigendecomposition.
-fn project_psd(a: &Mat<f64>) -> Mat<f64> {
+/// Project symmetric matrix `A` onto the PSD cone `\mathbb{S}_+^m` in-place into `out`,
+/// reusing scratch matrix `sym` across ADMM iterations.
+fn project_psd_in_place(a: &Mat<f64>, sym: &mut Mat<f64>, out: &mut Mat<f64>) {
     let m = a.nrows();
-    let mut sym = Mat::zeros(m, m);
     for i in 0..m {
         for j in 0..m {
             sym[(i, j)] = f64::midpoint(a[(i, j)], a[(j, i)]);
+            out[(i, j)] = 0.0;
         }
     }
     let Ok(evd) = sym.self_adjoint_eigen(Side::Lower) else {
-        return Mat::zeros(m, m);
+        return;
     };
     let u = evd.U();
     let s = evd.S();
-    let mut out = Mat::zeros(m, m);
     for k in 0..m {
         let lam = s[k].max(0.0);
         if lam == 0.0 {
@@ -274,7 +271,6 @@ fn project_psd(a: &Mat<f64>) -> Mat<f64> {
             }
         }
     }
-    out
 }
 
 /// Solve single-sided lower-bound Stein-SOS dual problem for observable `target_poly`:
@@ -295,7 +291,8 @@ fn solve_single_side(
     let max_g_deg_fast = deg_h.saturating_sub(stein_shift).max(1) + 2;
     if let Some((g_exact, _)) = try_exact_stein_solve(p0, p1, target_poly, max_g_deg_fast) {
         let ag = apply_stein_poly(p0, p1, &g_exact, deg_h + stein_shift + 4);
-        let c_val = target_poly.first().copied().unwrap_or(0.0) - ag.first().copied().unwrap_or(0.0);
+        let c_val =
+            target_poly.first().copied().unwrap_or(0.0) - ag.first().copied().unwrap_or(0.0);
         return Ok((
             SteinSosSideProof {
                 g_coeffs: g_exact,
@@ -373,10 +370,9 @@ fn solve_single_side(
             }
         }
     }
-    let (sys_chol, _) =
-        stabilized_cholesky(&sys).ok_or_else(|| OracleError::NonFiniteOutput {
-            detail: "failed to factorize Stein-SOS ADMM linear system".to_owned(),
-        })?;
+    let (sys_chol, _) = stabilized_cholesky(&sys).ok_or_else(|| OracleError::NonFiniteOutput {
+        detail: "failed to factorize Stein-SOS ADMM linear system".to_owned(),
+    })?;
 
     let mut et_b = vec![0.0; n_vars];
     for r in 0..n_eq {
@@ -390,36 +386,37 @@ fn solve_single_side(
     let mut q_mat: Mat<f64> = Mat::zeros(m, m);
     let mut g_vec = vec![0.0; g_len];
 
+    // Preallocate reusable ADMM scratch vectors and matrices (zero allocations per iteration).
+    let mut base_rhs = vec![0.0; n_vars];
+    for i in 0..n_vars {
+        base_rhs[i] = mu * et_b[i] - c_obj[i];
+    }
+    let mut rhs = vec![0.0; n_vars];
+    let mut q_plus_y: Mat<f64> = Mat::zeros(m, m);
+    let mut sym: Mat<f64> = Mat::zeros(m, m);
+
     for _ in 0..config.admm_iters {
-        let mut rhs = vec![0.0; n_vars];
-        for i in 0..n_vars {
-            rhs[i] = mu * et_b[i] - c_obj[i];
-        }
+        rhs.copy_from_slice(&base_rhs);
         for (idx, &(i, j)) in pair_of.iter().enumerate() {
             let diff = z_mat[(i, j)] - y_mat[(i, j)];
             let scaled = if i == j { diff } else { sqrt2 * diff };
             rhs[idx] += rho * scaled;
         }
-        let x_sol = solve_chol_vec(&sys_chol, &rhs);
+        solve_chol_in_place(&sys_chol, &mut rhs);
 
         for (idx, &(i, j)) in pair_of.iter().enumerate() {
-            let val = if i == j {
-                x_sol[idx]
-            } else {
-                x_sol[idx] / sqrt2
-            };
+            let val = if i == j { rhs[idx] } else { rhs[idx] / sqrt2 };
             q_mat[(i, j)] = val;
             q_mat[(j, i)] = val;
         }
-        g_vec.copy_from_slice(&x_sol[n_q..n_vars]);
+        g_vec.copy_from_slice(&rhs[n_q..n_vars]);
 
-        let mut q_plus_y = Mat::zeros(m, m);
         for i in 0..m {
             for j in 0..m {
                 q_plus_y[(i, j)] = q_mat[(i, j)] + y_mat[(i, j)];
             }
         }
-        z_mat = project_psd(&q_plus_y);
+        project_psd_in_place(&q_plus_y, &mut sym, &mut z_mat);
 
         for i in 0..m {
             for j in 0..m {
@@ -489,8 +486,12 @@ pub fn run_stein_sos(
     }
 
     // Lower bound: h(x) - (A g_lo)(x) - s_lo(x) = c_lo.
-    let (lower_proof, c_lo_est) =
-        solve_single_side(&spec.stein_p0, &spec.stein_p1, &spec.observable_poly, config)?;
+    let (lower_proof, c_lo_est) = solve_single_side(
+        &spec.stein_p0,
+        &spec.stein_p1,
+        &spec.observable_poly,
+        config,
+    )?;
 
     // Upper bound: h(x) + (A g_hi)(x) + s_hi(x) = c_hi
     // <=> (-h)(x) - (A g_hi)(x) - s_hi(x) = -c_hi.
@@ -563,7 +564,10 @@ pub fn run_stein_sos(
 
     let provenance = RunProvenance {
         method_name: "Stein-SOS".to_owned(),
-        oracle_name: format!("SteinSosTarget(deg_h={})", poly_degree(&spec.observable_poly)),
+        oracle_name: format!(
+            "SteinSosTarget(deg_h={})",
+            poly_degree(&spec.observable_poly)
+        ),
         device_profile: config.device.profile,
         execution_precision: ExecutionPrecision::Fp64,
         rng_spec: RNG_SPEC_ID.to_owned(),

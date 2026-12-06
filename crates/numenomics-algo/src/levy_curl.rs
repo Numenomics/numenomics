@@ -23,9 +23,7 @@ use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{
-    can_report_evidence, diag_gaussian_log_density, log_sum_exp, make_provenance,
-};
+use crate::math::{can_report_evidence, diag_gaussian_log_density, log_sum_exp, make_provenance};
 
 /// Configuration for Paper 04 Lévy-Curl Transport pilot fitting and execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -135,7 +133,8 @@ impl FittedTransportPlan {
             || self.base_mean.iter().any(|m| !m.is_finite())
         {
             return Err(OracleError::DomainError {
-                message: "base_mean must be finite and base_scale must be finite and > 0".to_owned(),
+                message: "base_mean must be finite and base_scale must be finite and > 0"
+                    .to_owned(),
             });
         }
         for i in 0..dim {
@@ -211,29 +210,26 @@ fn sample_positive_stable_subordinator(alpha: f64, rng: &mut Substream) -> f64 {
     }
 }
 
-/// Evaluate annealed log-density `log pi_beta(x) = (1 - beta) * log pi_0(x) + beta * log p(x)`
-/// and its gradient `grad_out`.
-fn annealed_logp_grad<E: GradEvaluator>(
-    eval: &mut E,
+/// Combine cached target `(lp_target, grad_target)` with fresh base Gaussian `(lp0, g0)`
+/// at annealing temperature `beta`, writing annealed gradient into `grad_out` and returning
+/// `(lp_beta, lp0)`.
+fn combine_annealed(
     x: &[f64],
     beta: f64,
     base_mean: &[f64],
     base_scale: &[f64],
+    lp_target: f64,
+    grad_target: &[f64],
     grad_out: &mut [f64],
-) -> Result<EvalOutcome<(f64, f64, f64)>, OracleError> {
+) -> (f64, f64) {
     let lp0 = diag_gaussian_log_density(x, base_mean, base_scale);
-    let lp_target = match eval.log_density_grad(x, grad_out)? {
-        EvalOutcome::Finite(v) if v.is_finite() && grad_out.iter().all(|g| g.is_finite()) => v,
-        EvalOutcome::OutsideSupport | EvalOutcome::Finite(_) => {
-            return Ok(EvalOutcome::OutsideSupport);
-        }
-    };
     let lp_beta = (1.0 - beta) * lp0 + beta * lp_target;
+    let one_minus_beta = 1.0 - beta;
     for i in 0..x.len() {
         let g0 = -(x[i] - base_mean[i]) / (base_scale[i] * base_scale[i]);
-        grad_out[i] = (1.0 - beta) * g0 + beta * grad_out[i];
+        grad_out[i] = one_minus_beta * g0 + beta * grad_target[i];
     }
-    Ok(EvalOutcome::Finite((lp_beta, lp0, lp_target)))
+    (lp_beta, lp0)
 }
 
 /// Compute curl-augmented drift `(0.5 * h^2 * I + h * J) * grad` into `drift_out`.
@@ -260,7 +256,10 @@ fn fit_levy_curl_plan_with_eval<E: GradEvaluator>(
 ) -> Result<FittedTransportPlan, OracleError> {
     if !config.alpha.is_finite() || config.alpha <= 1.0 || config.alpha > 2.0 {
         return Err(OracleError::DomainError {
-            message: format!("Levy-Curl alpha must lie in (1.0, 2.0], got {}", config.alpha),
+            message: format!(
+                "Levy-Curl alpha must lie in (1.0, 2.0], got {}",
+                config.alpha
+            ),
         });
     }
     let n_steps = config.n_steps.max(2);
@@ -375,6 +374,8 @@ where
 struct LevyPairScratch {
     z0: Vec<f64>,
     z_step: Vec<f64>,
+    grad_tgt_curr: [Vec<f64>; 2],
+    grad_tgt_prop: Vec<f64>,
     grad_cur: Vec<f64>,
     grad_prop: Vec<f64>,
     drift_cur: Vec<f64>,
@@ -387,6 +388,8 @@ impl LevyPairScratch {
         Self {
             z0: vec![0.0; dim],
             z_step: vec![0.0; dim],
+            grad_tgt_curr: [vec![0.0; dim], vec![0.0; dim]],
+            grad_tgt_prop: vec![0.0; dim],
             grad_cur: vec![0.0; dim],
             grad_prop: vec![0.0; dim],
             drift_cur: vec![0.0; dim],
@@ -396,16 +399,20 @@ impl LevyPairScratch {
     }
 }
 
-/// Output of a single antithetic particle pair in Paper 04.
-struct LevyPairOutput {
-    states: [Vec<f64>; 2],
+/// Scalar statistics returned by a single antithetic particle pair in Paper 04.
+#[derive(Clone, Copy, Debug)]
+struct LevyPairStats {
     log_weights: [f64; 2],
     n_accepted: u64,
     n_proposed: u64,
 }
 
-/// Propagate a single antithetic particle pair `pair_idx` through the frozen transport plan.
-#[allow(clippy::similar_names)]
+/// Propagate a single antithetic particle pair `pair_idx` through the frozen transport plan,
+/// writing final states directly into `pair_particles` (`[x_pos (dim), x_neg (dim)]`).
+///
+/// Caches `(lp_target, grad_target)` across annealing steps so accepted proposals reuse their
+/// target evaluation at step `t + 1` and rejected proposals reuse `x_curr`'s cached evaluation.
+#[allow(clippy::similar_names, clippy::too_many_lines)]
 fn run_levy_curl_pair<E: GradEvaluator>(
     eval: &mut E,
     dim: usize,
@@ -413,15 +420,15 @@ fn run_levy_curl_pair<E: GradEvaluator>(
     pair_idx: usize,
     fitted: &FittedTransportPlan,
     scratch: &mut LevyPairScratch,
-) -> Result<LevyPairOutput, OracleError> {
+    pair_particles: &mut [f64],
+) -> Result<LevyPairStats, OracleError> {
     let n_steps = fitted.step_sizes.len();
     let mut prod_rng = Substream::new(seed, PhaseDomain::Production, 0, pair_idx as u64);
     let mut pair_rng = Substream::new(seed, PhaseDomain::Resampling, 0, pair_idx as u64);
 
     // Antithetic base draws x0^{(+)} = mu_0 + sigma_0 * z0, x0^{(-)} = mu_0 - sigma_0 * z0.
     prod_rng.fill_normal_f64(&mut scratch.z0);
-    let mut x_pos = vec![0.0; dim];
-    let mut x_neg = vec![0.0; dim];
+    let (x_pos, x_neg) = pair_particles.split_at_mut(dim);
     for d in 0..dim {
         x_pos[d] = fitted.base_mean[d] + fitted.base_scale[d] * scratch.z0[d];
         x_neg[d] = fitted.base_mean[d] - fitted.base_scale[d] * scratch.z0[d];
@@ -429,6 +436,7 @@ fn run_levy_curl_pair<E: GradEvaluator>(
 
     let mut states = [x_pos, x_neg];
     let mut lw_pair = [0.0_f64; 2];
+    let mut cached_lp_tgt = [0.0_f64; 2];
     let mut n_accepted = 0_u64;
     let mut n_proposed = 0_u64;
 
@@ -449,21 +457,34 @@ fn run_levy_curl_pair<E: GradEvaluator>(
             }
             let sign = if side == 0 { 1.0 } else { -1.0 };
 
-            // Evaluate current annealed log-density & gradient at beta_curr.
-            let (lp_curr, lp0_curr, lp_tgt_curr) = match annealed_logp_grad(
-                eval,
+            // Evaluate target log-density & gradient once at t == 1; reuse cached value for t > 1.
+            let lp_tgt_curr = if t == 1 {
+                match eval.log_density_grad(x_curr, &mut scratch.grad_tgt_curr[side])? {
+                    EvalOutcome::Finite(v)
+                        if v.is_finite()
+                            && scratch.grad_tgt_curr[side].iter().all(|g| g.is_finite()) =>
+                    {
+                        cached_lp_tgt[side] = v;
+                        v
+                    }
+                    EvalOutcome::OutsideSupport | EvalOutcome::Finite(_) => {
+                        lw_pair[side] = f64::NEG_INFINITY;
+                        continue;
+                    }
+                }
+            } else {
+                cached_lp_tgt[side]
+            };
+
+            let (lp_curr, lp0_curr) = combine_annealed(
                 x_curr,
                 beta_curr,
                 &fitted.base_mean,
                 &fitted.base_scale,
+                lp_tgt_curr,
+                &scratch.grad_tgt_curr[side],
                 &mut scratch.grad_cur,
-            )? {
-                EvalOutcome::Finite(vals) => vals,
-                EvalOutcome::OutsideSupport => {
-                    lw_pair[side] = f64::NEG_INFINITY;
-                    continue;
-                }
-            };
+            );
 
             // Exact Metropolis-adjusted AIS (Neal 2001) incremental log-weight.
             lw_pair[side] += d_beta * (lp_tgt_curr - lp0_curr);
@@ -475,28 +496,42 @@ fn run_levy_curl_pair<E: GradEvaluator>(
 
             // Subordinated Lévy-Curl proposal conditioned on S:
             // x' = x + (0.5*h^2 I + h J) grad log pi_beta(x) + h * (sign * z_step).
-            compute_curl_drift(&scratch.grad_cur, &fitted.curl_matrix, h, &mut scratch.drift_cur);
+            compute_curl_drift(
+                &scratch.grad_cur,
+                &fitted.curl_matrix,
+                h,
+                &mut scratch.drift_cur,
+            );
             for (d, &xc) in x_curr.iter().enumerate().take(dim) {
                 scratch.x_prop[d] = xc + scratch.drift_cur[d] + h * sign * scratch.z_step[d];
             }
             n_proposed += 1;
 
             // Propagate fatal errors immediately; treat OutsideSupport/DomainError/NonFiniteOutput as MH rejection.
-            let lp_prop = match annealed_logp_grad(
-                eval,
-                &scratch.x_prop,
-                beta_curr,
-                &fitted.base_mean,
-                &fitted.base_scale,
-                &mut scratch.grad_prop,
-            ) {
-                Ok(EvalOutcome::Finite((lp, _, _))) => lp,
-                Ok(EvalOutcome::OutsideSupport)
+            let lp_tgt_prop = match eval
+                .log_density_grad(&scratch.x_prop, &mut scratch.grad_tgt_prop)
+            {
+                Ok(EvalOutcome::Finite(v))
+                    if v.is_finite() && scratch.grad_tgt_prop.iter().all(|g| g.is_finite()) =>
+                {
+                    v
+                }
+                Ok(EvalOutcome::OutsideSupport | EvalOutcome::Finite(_))
                 | Err(OracleError::DomainError { .. } | OracleError::NonFiniteOutput { .. }) => {
                     continue;
                 }
                 Err(fatal) => return Err(fatal),
             };
+
+            let (lp_prop, _) = combine_annealed(
+                &scratch.x_prop,
+                beta_curr,
+                &fitted.base_mean,
+                &fitted.base_scale,
+                lp_tgt_prop,
+                &scratch.grad_tgt_prop,
+                &mut scratch.grad_prop,
+            );
 
             compute_curl_drift(
                 &scratch.grad_prop,
@@ -521,13 +556,14 @@ fn run_levy_curl_pair<E: GradEvaluator>(
 
             if log_alpha.is_finite() && u_mh[side].ln() < log_alpha.min(0.0) {
                 x_curr.copy_from_slice(&scratch.x_prop);
+                cached_lp_tgt[side] = lp_tgt_prop;
+                scratch.grad_tgt_curr[side].copy_from_slice(&scratch.grad_tgt_prop);
                 n_accepted += 1;
             }
         }
     }
 
-    Ok(LevyPairOutput {
-        states,
+    Ok(LevyPairStats {
         log_weights: lw_pair,
         n_accepted,
         n_proposed,
@@ -541,21 +577,19 @@ fn assemble_levy_curl_result(
     device: ExecutionDevice,
     plan: &InferencePlan,
     fitted: &FittedTransportPlan,
-    pair_outputs: Vec<LevyPairOutput>,
+    particles: Vec<f64>,
+    pair_stats: &[LevyPairStats],
 ) -> Result<InferenceResult, OracleError> {
     let dim = desc.dim;
-    let n_pairs = pair_outputs.len();
+    let n_pairs = pair_stats.len();
     let n_particles = n_pairs * 2;
     let n_steps = fitted.step_sizes.len();
 
-    let mut particles = Vec::with_capacity(n_particles * dim);
     let mut log_weights = Vec::with_capacity(n_particles);
     let mut n_accepted = 0_u64;
     let mut n_proposed = 0_u64;
 
-    for pair in pair_outputs {
-        particles.extend_from_slice(&pair.states[0]);
-        particles.extend_from_slice(&pair.states[1]);
+    for pair in pair_stats {
         log_weights.push(pair.log_weights[0]);
         log_weights.push(pair.log_weights[1]);
         n_accepted += pair.n_accepted;
@@ -647,20 +681,23 @@ where
     let mut eval = oracle.acquire_evaluator()?;
     let n_pairs = n_particles / 2;
     let mut scratch = LevyPairScratch::new(dim);
-    let mut pair_outputs = Vec::with_capacity(n_pairs);
+    let mut particles = vec![0.0; n_particles * dim];
+    let mut pair_stats = Vec::with_capacity(n_pairs);
 
     for pair_idx in 0..n_pairs {
-        pair_outputs.push(run_levy_curl_pair(
+        let pair_slot = &mut particles[pair_idx * 2 * dim..(pair_idx + 1) * 2 * dim];
+        pair_stats.push(run_levy_curl_pair(
             &mut eval,
             dim,
             plan.seed,
             pair_idx,
             fitted,
             &mut scratch,
+            pair_slot,
         )?);
     }
 
-    assemble_levy_curl_result(&desc, *run.device(), plan, fitted, pair_outputs)
+    assemble_levy_curl_result(&desc, *run.device(), plan, fitted, particles, &pair_stats)
 }
 
 /// Execute Paper 04 Lévy-Curl Transport concurrently via `rayon` (with deterministic
@@ -698,25 +735,41 @@ where
 
     let n_pairs = n_particles / 2;
     let seed = plan.seed;
+    let mut particles = vec![0.0; n_particles * dim];
 
     #[cfg(feature = "parallel")]
-    let pair_outputs: Vec<LevyPairOutput> = (0..n_pairs)
-        .into_par_iter()
-        .map_init(
-            || (oracle.spawn_worker_evaluator(), LevyPairScratch::new(dim)),
-            |(eval_res, scratch), pair_idx| {
-                let eval = eval_res.as_mut().map_err(|e| e.clone())?;
-                run_levy_curl_pair(eval, dim, seed, pair_idx, fitted, scratch)
-            },
-        )
-        .collect::<Result<Vec<_>, OracleError>>()?;
+    let pair_stats: Vec<LevyPairStats> = if dim == 0 {
+        (0..n_pairs)
+            .into_par_iter()
+            .map_init(
+                || (oracle.spawn_worker_evaluator(), LevyPairScratch::new(0)),
+                |(eval_res, scratch), pair_idx| {
+                    let eval = eval_res.as_mut().map_err(|e| e.clone())?;
+                    run_levy_curl_pair(eval, 0, seed, pair_idx, fitted, scratch, &mut [])
+                },
+            )
+            .collect::<Result<Vec<_>, OracleError>>()?
+    } else {
+        particles
+            .par_chunks_mut(2 * dim)
+            .enumerate()
+            .map_init(
+                || (oracle.spawn_worker_evaluator(), LevyPairScratch::new(dim)),
+                |(eval_res, scratch), (pair_idx, pair_slot)| {
+                    let eval = eval_res.as_mut().map_err(|e| e.clone())?;
+                    run_levy_curl_pair(eval, dim, seed, pair_idx, fitted, scratch, pair_slot)
+                },
+            )
+            .collect::<Result<Vec<_>, OracleError>>()?
+    };
 
     #[cfg(not(feature = "parallel"))]
-    let pair_outputs: Vec<LevyPairOutput> = {
+    let pair_stats: Vec<LevyPairStats> = {
         let mut eval = oracle.spawn_worker_evaluator()?;
         let mut scratch = LevyPairScratch::new(dim);
         let mut out = Vec::with_capacity(n_pairs);
         for pair_idx in 0..n_pairs {
+            let pair_slot = &mut particles[pair_idx * 2 * dim..(pair_idx + 1) * 2 * dim];
             out.push(run_levy_curl_pair(
                 &mut eval,
                 dim,
@@ -724,12 +777,13 @@ where
                 pair_idx,
                 fitted,
                 &mut scratch,
+                pair_slot,
             )?);
         }
         out
     };
 
-    assemble_levy_curl_result(&desc, *run.device(), plan, fitted, pair_outputs)
+    assemble_levy_curl_result(&desc, *run.device(), plan, fitted, particles, &pair_stats)
 }
 
 /// Convenience entry point: fits [`FittedTransportPlan`] in `PhaseDomain::Pilot`, freezes it,

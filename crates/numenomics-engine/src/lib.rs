@@ -1,24 +1,49 @@
 //! Layer 3 (`numenomics-engine`): Native multi-core execution engine facade.
 //!
 //! Re-exports the native Rayon-parallel and caller-thread execution entry points from
-//! `numenomics-algo` alongside Layer 0–2 types (`core`, `diag`, `algo`, `stan`).
-//! All parallel entry points operate over [`numenomics_core::plan::PreparedParallelRun`]
-//! and guarantee bit-identical outputs across `n_threads = 1` and `n_threads = N` via
-//! index-keyed `Philox-4x32-10` substreams and deterministic index-ordered assembly.
+//! `numenomics-algo` and `numenomics-gpu` alongside Layer 0–2 types (`core`, `diag`,
+//! `algo`, `gpu`, `stan`). All parallel entry points operate over
+//! [`numenomics_core::plan::PreparedParallelRun`] and guarantee bit-identical outputs
+//! across `n_threads = 1` and `n_threads = N` via index-keyed `Philox-4x32-10`
+//! substreams and deterministic index-ordered assembly.
 //!
-//! Depends strictly downward on Layers 0–2 (`core`, `diag`, `algo`, `stan`).
+//! Depends strictly downward on Layers 0–2 (`core`, `diag`, `algo`, `gpu`, `stan`).
 
 pub use numenomics_algo as algo;
 pub use numenomics_core as core;
 pub use numenomics_diag as diag;
+pub use numenomics_gpu as gpu;
 pub use numenomics_stan as stan;
 
+pub use numenomics_algo::aegis_abi::{
+    AegisConfig, AegisDiagnostics, AegisRunOutput, AmortizedPosterior, AmortizedProposal,
+    HodgeConfig, HodgeEdge, HodgeResult, PriorDensity, SelfHealingAction, run_aegis_sbi,
+    run_aegis_sbi_parallel, run_aegis_tractable_local, run_aegis_tractable_parallel,
+    solve_hodge_model_comparison,
+};
+pub use numenomics_algo::bayes_afl::{
+    BayesAflConfig, BayesAflReport, DiffeoLayer, PushforwardProgram, run_bayes_afl,
+    shrink_failing_program,
+};
 pub use numenomics_algo::coalescence::{
     CoalescenceConfig, CoalescenceReplicateOutcome, CoupledReplicateTrace,
     assemble_coalescence_result, run_coalescence_local, run_coalescence_parallel,
     run_coalescence_replicate, run_coalescence_traced_replicate,
 };
+pub use numenomics_algo::compiler_reparam::{
+    CompilerReparamConfig, FlattenedOracle, FlatteningBijection, ModelDag, ReparamPlan,
+    analyze_dag, fit_flattening_bijection, run_compiler_reparam_nuts_local,
+    run_compiler_reparam_nuts_parallel,
+};
 pub use numenomics_algo::crown_os::{CrownOsConfig, CrownOsRunOutput, run_crown_os};
+pub use numenomics_algo::fep_graph::{
+    FepEdgeSpec, FepGraphConfig, FepGraphRunOutput, FepVertexSpec, reconcile_fep_graph,
+    run_fep_graph,
+};
+pub use numenomics_algo::genbayes::{
+    CalibrationCriterion, GenBayesConfig, GenBayesReferenceData, GenBayesRunOutput, GenBayesStatus,
+    PointwiseEval, PointwiseLogLikOracle, SandwichMeatMode, run_genbayes,
+};
 pub use numenomics_algo::importance::{
     ImportanceConfig, ProposalDist, run_importance_defensive, run_importance_defensive_parallel,
     run_importance_local, run_importance_parallel,
@@ -40,18 +65,30 @@ pub use numenomics_algo::polished_inla::{
     PartitionMode, PolishedInlaConfig, run_polished_inla_hessian,
     run_polished_inla_hessian_parallel, run_polished_inla_local, run_polished_inla_parallel,
 };
+pub use numenomics_algo::stein_sos::{SteinSosConfig, SteinSosRunOutput, run_stein_sos};
 pub use numenomics_core::cert::GuaranteeLevel;
 pub use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, EvalOutcome, ExecutionAffinity, GradEvaluator,
-    LocalOracle, OracleDescriptor, OracleError, SyncOracle,
+    LocalOracle, OracleDescriptor, OracleError, SimulatorEvaluator, SimulatorOracle, SyncOracle,
+    SyncSimulatorOracle,
 };
 pub use numenomics_core::plan::{
     ExecutionDevice, ExecutionPrecision, InferencePlan, NutsExecutionToken, NutsPlan,
     PlanValidationError, PreparedParallelRun, PreparedRun,
 };
 pub use numenomics_core::result::{
-    ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResumablePairState, ResultPayload,
+    ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload, ResumablePairState,
     RunProvenance,
+};
+pub use numenomics_diag::ess::{EssResult, bulk_tail_ess};
+pub use numenomics_diag::psis::{HzPsisResult, TiedWeightsPolicy, compute_hz_psis};
+pub use numenomics_diag::rhat::{RhatResult, rank_split_rhat};
+pub use numenomics_gpu::spatial_jit_km::{
+    SpatialJitKmConfig, SpatialJitKmOutput, run_spatial_jit_km,
+};
+pub use numenomics_gpu::speculative_hmc::{
+    SpeculativeHmcConfig, SpeculativeHmcOutput, run_sequential_surrogate_hmc, run_speculative_hmc,
+    run_speculative_hmc_coupled,
 };
 pub use numenomics_stan::{
     BridgeStanConfig, BridgeStanError, BridgeStanOracle, ConstantAttestation, NonThreadedPolicy,

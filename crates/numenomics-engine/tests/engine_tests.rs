@@ -57,18 +57,25 @@ fn nuts_bit_identical_local_vs_rayon_1_vs_rayon_4() {
         run_nuts_parallel(prepared, &config).expect("run parallel 4")
     });
 
-    let (ResultPayload::ChainDraws {
-        data: d_loc,
-        diagnostics: diag_loc,
-    },
-    ResultPayload::ChainDraws {
-        data: d_p1,
-        diagnostics: diag_p1,
-    },
-    ResultPayload::ChainDraws {
-        data: d_p4,
-        diagnostics: diag_p4,
-    }) = (res_local.payload(), res_par_1.payload(), res_par_4.payload()) else {
+    let (
+        ResultPayload::ChainDraws {
+            data: d_loc,
+            diagnostics: diag_loc,
+        },
+        ResultPayload::ChainDraws {
+            data: d_p1,
+            diagnostics: diag_p1,
+        },
+        ResultPayload::ChainDraws {
+            data: d_p4,
+            diagnostics: diag_p4,
+        },
+    ) = (
+        res_local.payload(),
+        res_par_1.payload(),
+        res_par_4.payload(),
+    )
+    else {
         panic!("expected ChainDraws payloads");
     };
 

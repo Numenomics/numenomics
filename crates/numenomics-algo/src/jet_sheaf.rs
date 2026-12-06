@@ -76,10 +76,9 @@ struct CompiledChart {
 }
 
 impl CompiledChart {
-    /// Compute squared Mahalanobis distance `||L^{-1}(theta - center)||^2`.
-    fn mahalanobis_sq(&self, theta: &[f64]) -> f64 {
+    /// Compute squared Mahalanobis distance `||L^{-1}(theta - center)||^2` using scratch `z`.
+    fn mahalanobis_sq(&self, theta: &[f64], z: &mut [f64]) -> f64 {
         let d = self.center.len();
-        let mut z = vec![0.0; d];
         for i in 0..d {
             let mut s = theta[i] - self.center[i];
             for (j, &zj) in z.iter().enumerate().take(i) {
@@ -87,7 +86,7 @@ impl CompiledChart {
             }
             z[i] = s / self.chol_l[(i, i)];
         }
-        z.iter().map(|&zi| zi * zi).sum()
+        z[..d].iter().map(|&zi| zi * zi).sum()
     }
 
     /// Map whitened vector `y` to `theta = center + L * y`.
@@ -242,13 +241,7 @@ fn fd_jet4_affine<E: DensityEvaluator>(
     let d4 = (fm2 - 4.0 * fm1 + 6.0 * f0 - 4.0 * fp1 + fp2) / (h * h * h * h);
 
     // Convert raw derivatives to factorial Taylor coefficients c[k] = d^k / k!.
-    Ok(EvalOutcome::Finite([
-        f0,
-        d1,
-        d2 * 0.5,
-        d3 / 6.0,
-        d4 / 24.0,
-    ]))
+    Ok(EvalOutcome::Finite([f0, d1, d2 * 0.5, d3 / 6.0, d4 / 24.0]))
 }
 
 /// Estimate local negative Hessian precision at `center` via central finite differences
@@ -355,7 +348,11 @@ fn compile_single_chart<E: DensityEvaluator>(
                 actual: scales.len(),
             });
         }
-        let l = Mat::from_fn(dim, dim, |i, j| if i == j { scales[i].max(1e-4) } else { 0.0 });
+        let l = Mat::from_fn(
+            dim,
+            dim,
+            |i, j| if i == j { scales[i].max(1e-4) } else { 0.0 },
+        );
         let ld: f64 = scales.iter().map(|s| s.max(1e-4).ln()).sum();
         (l, ld)
     } else {
@@ -393,7 +390,13 @@ fn compile_charts<E: DensityEvaluator>(
     let sum_w: f64 = specs.iter().map(|s| s.weight.max(1e-12)).sum();
     let mut compiled = Vec::with_capacity(specs.len());
     for spec in &specs {
-        compiled.push(compile_single_chart(eval, dim, spec, sum_w, config.fd_step)?);
+        compiled.push(compile_single_chart(
+            eval,
+            dim,
+            spec,
+            sum_w,
+            config.fd_step,
+        )?);
     }
     Ok(compiled)
 }
@@ -443,6 +446,7 @@ struct JetSheafScratch {
     u: Vec<f64>,
     ray_dir: Vec<f64>,
     y: Vec<f64>,
+    maha_z: Vec<f64>,
     pou_logits: Vec<f64>,
 }
 
@@ -452,6 +456,7 @@ impl JetSheafScratch {
             u: vec![0.0; dim],
             ray_dir: vec![0.0; dim],
             y: vec![0.0; dim],
+            maha_z: vec![0.0; dim],
             pou_logits: vec![0.0; n_charts],
         }
     }
@@ -531,15 +536,15 @@ where
 
     // Exact chart proposal log-density:
     // log q_c(theta) = log q_r(r | u) - log A_{d-1} - (d - 1)*ln(r) - log|det L_c|.
-    let log_q_c =
-        log_q_r - log_area - ((dim.saturating_sub(1)) as f64) * r.ln() - chart.log_det_l;
+    let log_q_c = log_q_r - log_area - ((dim.saturating_sub(1)) as f64) * r.ln() - chart.log_det_l;
 
     // Partition-of-Unity log-weight log(psi_c(theta)) - log(w_c).
     let log_pou_ratio = if n_charts == 1 {
         0.0
     } else {
         for (k, ch) in charts.iter().enumerate() {
-            scratch.pou_logits[k] = ch.log_weight - 0.5 * ch.mahalanobis_sq(slot);
+            scratch.pou_logits[k] =
+                ch.log_weight - 0.5 * ch.mahalanobis_sq(slot, &mut scratch.maha_z);
         }
         let lse_pou = log_sum_exp(&scratch.pou_logits);
         (scratch.pou_logits[c_idx] - lse_pou) - chart.log_weight
@@ -671,7 +676,12 @@ fn execute_jet_sheaf_parallel_core<O, F>(
 ) -> Result<InferenceResult, OracleError>
 where
     O: SyncOracle,
-    F: Fn(&mut O::WorkerEvaluator, &[f64], &[f64], &mut [f64]) -> Result<EvalOutcome<Jet4>, OracleError>
+    F: Fn(
+            &mut O::WorkerEvaluator,
+            &[f64],
+            &[f64],
+            &mut [f64],
+        ) -> Result<EvalOutcome<Jet4>, OracleError>
         + Sync,
 {
     let oracle = run.oracle();

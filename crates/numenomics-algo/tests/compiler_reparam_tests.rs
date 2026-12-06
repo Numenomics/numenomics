@@ -1,0 +1,484 @@
+//! Integration and mathematical correctness tests for Paper 07:
+//! White-Box Compiler-Pass Reparameterization and Local Flattening for HMC/NUTS.
+
+#![allow(clippy::cast_precision_loss)]
+
+use std::sync::Arc;
+
+use faer::Mat;
+use numenomics_algo::compiler_reparam::{
+    CompilerReparamConfig, DagNode, DistNode, FlattenedOracle, FlatteningBijection, ModelDag,
+    NonCenterRule, RidgeEdge, analyze_dag, fit_flattening_bijection,
+    run_compiler_reparam_nuts_local, run_compiler_reparam_nuts_parallel,
+};
+use numenomics_core::oracle::{
+    CapabilitySet, DensityEvaluator, DensityOracle, EvalOutcome, GradEvaluator, LocalOracle,
+};
+use numenomics_core::plan::{ExecutionDevice, InferencePlan};
+use numenomics_core::result::ResultPayload;
+
+/// Compute `log |det(A)|` for a dense `n x n` row-major matrix via Gaussian elimination with partial pivoting.
+fn log_abs_det_dense(mut a: Vec<Vec<f64>>) -> f64 {
+    let n = a.len();
+    let mut log_det = 0.0_f64;
+    for k in 0..n {
+        let mut pivot_row = k;
+        let mut max_val = a[k][k].abs();
+        for (i, row) in a.iter().enumerate().skip(k + 1) {
+            let v = row[k].abs();
+            if v > max_val {
+                max_val = v;
+                pivot_row = i;
+            }
+        }
+        assert!(max_val > 1e-14, "singular Jacobian matrix at column {k}");
+        if pivot_row != k {
+            a.swap(k, pivot_row);
+        }
+        let diag = a[k][k];
+        log_det += diag.abs().ln();
+        for i in (k + 1)..n {
+            let factor = a[i][k] / diag;
+            let (top, bot) = a.split_at_mut(i);
+            for (a_ij, &a_kj) in bot[0].iter_mut().zip(&top[k]).skip(k + 1) {
+                *a_ij -= factor * a_kj;
+            }
+        }
+    }
+    log_det
+}
+
+/// Build a non-trivial 4D bijection combining ALL three layers:
+/// 1. Pass-1 analytical non-centering (`x_2`, `x_3` scale-coupled to `x_0`, `x_3` loc-coupled to `x_1`)
+/// 2. Pass-2a quadratic ridge straightening (`x_1 += 0.35 * x_0^2 - 0.2`)
+/// 3. Pass-2b dense lower-triangular affine whitening (`w = loc + L * z`)
+fn build_full_three_layer_bijection() -> FlatteningBijection {
+    let dim = 4;
+    let nc_rules = vec![
+        NonCenterRule {
+            child: 2,
+            scale_parent: 0,
+            lambda: 0.5,
+            beta_shift: -0.15,
+            loc_parent: None,
+            loc_weight: 0.0,
+            loc_offset: 0.25,
+        },
+        NonCenterRule {
+            child: 3,
+            scale_parent: 0,
+            lambda: 0.85,
+            beta_shift: 0.1,
+            loc_parent: Some(1),
+            loc_weight: 1.2,
+            loc_offset: -0.4,
+        },
+    ];
+    let ridge_edges = vec![RidgeEdge {
+        parent: 0,
+        child: 1,
+        quad_coeff: 0.35,
+        offset: -0.2,
+    }];
+    let loc = vec![0.3, -0.7, 0.5, -0.2];
+    let mut chol_l = Mat::zeros(dim, dim);
+    chol_l[(0, 0)] = 1.4;
+    chol_l[(1, 0)] = -0.35;
+    chol_l[(1, 1)] = 0.85;
+    chol_l[(2, 0)] = 0.2;
+    chol_l[(2, 1)] = 0.45;
+    chol_l[(2, 2)] = 1.15;
+    chol_l[(3, 0)] = -0.15;
+    chol_l[(3, 1)] = 0.25;
+    chol_l[(3, 2)] = -0.3;
+    chol_l[(3, 3)] = 0.95;
+
+    FlatteningBijection::new(dim, nc_rules, ridge_edges, loc, chol_l, true)
+        .expect("valid 3-layer bijection")
+}
+
+#[test]
+fn bijection_exact_invertibility_roundtrip() {
+    let bij = build_full_three_layer_bijection();
+    let test_points: [[f64; 4]; 3] = [
+        [0.4, -1.1, 0.75, -0.6],
+        [-1.3, 0.8, -0.25, 1.4],
+        [0.0, 0.0, 0.0, 0.0],
+    ];
+
+    for z in &test_points {
+        let theta = bij.forward(z).expect("forward");
+        let z_rec = bij.inverse(&theta).expect("inverse");
+        for (i, (&zi, &zri)) in z.iter().zip(z_rec.iter()).enumerate() {
+            assert!(
+                (zi - zri).abs() < 1e-12,
+                "inverse(forward(z))[{i}] mismatch: {zi} vs {zri}"
+            );
+        }
+
+        let theta_rec = bij.forward(&z_rec).expect("forward roundtrip");
+        for (i, (&ti, &tri)) in theta.iter().zip(theta_rec.iter()).enumerate() {
+            assert!(
+                (ti - tri).abs() < 1e-12,
+                "forward(inverse(theta))[{i}] mismatch: {ti} vs {tri}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bijection_log_abs_det_jacobian_matches_finite_differences() {
+    let bij = build_full_three_layer_bijection();
+    let z = [0.45, -0.8, 0.65, -0.35];
+    let analytic = bij.log_abs_det_jacobian(&z).expect("analytic log_det");
+
+    let dim = bij.dim();
+    let eps = 1e-6;
+    let mut jac = vec![vec![0.0; dim]; dim];
+    for j in 0..dim {
+        let mut zp = z;
+        let mut zm = z;
+        zp[j] += eps;
+        zm[j] -= eps;
+        let tp = bij.forward(&zp).expect("forward +eps");
+        let tm = bij.forward(&zm).expect("forward -eps");
+        for i in 0..dim {
+            jac[i][j] = (tp[i] - tm[i]) / (2.0 * eps);
+        }
+    }
+
+    let numeric = log_abs_det_dense(jac);
+    assert!(
+        (analytic - numeric).abs() < 1e-6,
+        "log|det J_T(z)| mismatch: analytic={analytic:.10}, numeric={numeric:.10}"
+    );
+}
+
+#[test]
+fn flattened_oracle_gradient_matches_finite_differences() {
+    let funnel = ModelDag::neals_funnel(4);
+    let bij = Arc::new(build_full_three_layer_bijection());
+    let flat_oracle = FlattenedOracle::new(&funnel, bij).expect("valid flattened oracle");
+    let mut eval = flat_oracle.acquire_evaluator().expect("acquire evaluator");
+
+    let z = [0.35, -0.9, 0.55, -0.4];
+    let mut grad = vec![0.0; 4];
+    let EvalOutcome::Finite(lp0) = eval.log_density_grad(&z, &mut grad).expect("grad eval") else {
+        panic!("expected finite log_density_grad");
+    };
+    assert!(lp0.is_finite());
+
+    let eps = 1e-6;
+    for j in 0..4 {
+        let mut zp = z;
+        let mut zm = z;
+        zp[j] += eps;
+        zm[j] -= eps;
+        let EvalOutcome::Finite(lpp) = eval.log_density(&zp).expect("lp +eps") else {
+            panic!("expected finite lp +eps");
+        };
+        let EvalOutcome::Finite(lpm) = eval.log_density(&zm).expect("lp -eps") else {
+            panic!("expected finite lp -eps");
+        };
+        let fd = (lpp - lpm) / (2.0 * eps);
+        assert!(
+            (grad[j] - fd).abs() < 1e-6,
+            "FlattenedOracle grad[{j}] mismatch: analytic={:.10}, fd={fd:.10}",
+            grad[j]
+        );
+    }
+
+    // Also verify ModelDag::eight_schools and ModelDag::rosenbrock_2d after full fit_flattening_bijection.
+    for dag in [ModelDag::eight_schools(), ModelDag::rosenbrock_2d()] {
+        let plan = analyze_dag(&dag);
+        let cfg = CompilerReparamConfig::default();
+        let (fitted_bij, _diag) =
+            fit_flattening_bijection(&dag, Some(&plan), &cfg).expect("fit bijection");
+        let flat = FlattenedOracle::new(&dag, Arc::new(fitted_bij)).expect("flattened oracle");
+        let mut ev = flat.acquire_evaluator().expect("evaluator");
+        let dim = dag.dim();
+        let z_pt: Vec<f64> = (0..dim)
+            .map(|i| 0.25 * ((i as f64) - 0.5 * (dim as f64)) / (dim as f64))
+            .collect();
+        let mut g_ana = vec![0.0; dim];
+        let EvalOutcome::Finite(_) = ev.log_density_grad(&z_pt, &mut g_ana).expect("grad") else {
+            panic!("expected finite grad for {}", dag.name());
+        };
+        for j in 0..dim {
+            let mut zp = z_pt.clone();
+            let mut zm = z_pt.clone();
+            zp[j] += eps;
+            zm[j] -= eps;
+            let EvalOutcome::Finite(lpp) = ev.log_density(&zp).expect("lp+") else {
+                panic!("expected finite lp+");
+            };
+            let EvalOutcome::Finite(lpm) = ev.log_density(&zm).expect("lp-") else {
+                panic!("expected finite lp-");
+            };
+            let fd = (lpp - lpm) / (2.0 * eps);
+            assert!(
+                (g_ana[j] - fd).abs() < 1e-6,
+                "{}: FlattenedOracle grad[{j}] mismatch: analytic={:.10}, fd={fd:.10}",
+                dag.name(),
+                g_ana[j]
+            );
+        }
+    }
+}
+
+#[test]
+fn neals_funnel_10d_auto_detection_zero_divergences_and_accurate_variance() {
+    let dag = ModelDag::neals_funnel(10);
+    let desc = dag.descriptor();
+    assert!(
+        desc.capabilities.contains(
+            CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD | CapabilitySet::WHITEBOX_DAG
+        ),
+        "ModelDag must advertise LOG_DENSITY | GRAD | WHITEBOX_DAG"
+    );
+
+    let reparam_plan = analyze_dag(&dag);
+    assert!(reparam_plan.has_whitebox_structure);
+    assert_eq!(reparam_plan.non_center_rules.len(), 9);
+    assert_eq!(reparam_plan.scale_anchors.len(), 1);
+    assert_eq!(reparam_plan.scale_anchors[0].parent_index, 0);
+    assert_eq!(reparam_plan.scale_anchors[0].child_count, 9);
+
+    let device = ExecutionDevice::cpu();
+    let plan = InferencePlan::nuts(4, 250, 400, 0x0707_1337_CAFE_0001);
+    let prepared = plan.prepare(&dag, &device).expect("prepare funnel");
+    let config = CompilerReparamConfig::default();
+
+    let result = run_compiler_reparam_nuts_local(prepared, Some(&reparam_plan), &config)
+        .expect("reparam NUTS on Neal's funnel 10D");
+
+    // Provenance notes must record compiler reparameterization metadata.
+    let notes = &result.provenance().notes;
+    assert!(
+        notes.iter().any(|n| n == "reparam_nc_rules=9"),
+        "expected reparam_nc_rules=9 in notes: {notes:?}"
+    );
+    assert!(
+        notes.iter().any(|n| n == "reparam_aff_active=true"),
+        "expected reparam_aff_active=true in notes: {notes:?}"
+    );
+
+    let ResultPayload::ChainDraws { data, diagnostics } = result.payload() else {
+        panic!("expected ChainDraws payload");
+    };
+
+    assert_eq!(
+        diagnostics.n_divergent, 0,
+        "compiler-reparameterized Neal's funnel 10D should have 0 divergences"
+    );
+
+    // True marginal of v = theta[0] is Normal(0, 3^2 = 9).
+    let n_total = data.n_draws() * data.n_chains();
+    let v_draws = &data.draws_unconstrained()[0..n_total];
+    let v_mean: f64 = v_draws.iter().sum::<f64>() / (n_total as f64);
+    let v_var: f64 = v_draws
+        .iter()
+        .map(|&v| (v - v_mean) * (v - v_mean))
+        .sum::<f64>()
+        / ((n_total - 1) as f64);
+
+    assert!(
+        v_mean.abs() < 0.6,
+        "Neal's funnel v mean should be near 0.0, got {v_mean:.4}"
+    );
+    assert!(
+        (v_var - 9.0).abs() < 2.2,
+        "Neal's funnel v variance should be near 9.0, got {v_var:.4}"
+    );
+}
+
+#[test]
+fn rosenbrock_2d_ridge_straightening_and_recovery() {
+    let dag = ModelDag::rosenbrock_2d();
+    let reparam_plan = analyze_dag(&dag);
+    assert!(reparam_plan.has_whitebox_structure);
+    assert_eq!(reparam_plan.ridge_edges.len(), 1);
+    assert_eq!(reparam_plan.ridge_edges[0].parent, 0);
+    assert_eq!(reparam_plan.ridge_edges[0].child, 1);
+
+    let config = CompilerReparamConfig::default();
+    let (_bij, reparam_diag) =
+        fit_flattening_bijection(&dag, Some(&reparam_plan), &config).expect("fit rosenbrock");
+    assert!(
+        reparam_diag.rho_aff < 1e-4,
+        "Rosenbrock 2D should flatten to exact N(0, I_2), got rho_aff={}",
+        reparam_diag.rho_aff
+    );
+
+    let device = ExecutionDevice::cpu();
+    let plan = InferencePlan::nuts(4, 150, 300, 0x0707_BEEF_0002);
+    let prepared = plan.prepare(&dag, &device).expect("prepare rosenbrock");
+    let result = run_compiler_reparam_nuts_local(prepared, Some(&reparam_plan), &config)
+        .expect("reparam NUTS on Rosenbrock 2D");
+
+    let ResultPayload::ChainDraws { data, diagnostics } = result.payload() else {
+        panic!("expected ChainDraws payload");
+    };
+    assert_eq!(diagnostics.n_divergent, 0);
+
+    let n_total = data.n_draws() * data.n_chains();
+    let x0_mean: f64 =
+        data.draws_unconstrained()[0..n_total].iter().sum::<f64>() / (n_total as f64);
+    let x1_mean: f64 = data.draws_unconstrained()[n_total..2 * n_total]
+        .iter()
+        .sum::<f64>()
+        / (n_total as f64);
+    assert!(
+        (x0_mean - 1.0).abs() < 0.25,
+        "Rosenbrock E[x0] should be near 1.0, got {x0_mean:.4}"
+    );
+    assert!(
+        (x1_mean - 2.0).abs() < 0.5,
+        "Rosenbrock E[x1] should be near 2.0, got {x1_mean:.4}"
+    );
+}
+
+#[test]
+fn local_vs_parallel_bit_identical_parity_with_and_without_imh() {
+    let dag = ModelDag::neals_funnel(6);
+    let reparam_plan = analyze_dag(&dag);
+    let device = ExecutionDevice::cpu();
+    let plan = InferencePlan::nuts(4, 80, 100, 0x0707_D00D_F00D_1234);
+
+    for enable_imh in [false, true] {
+        let config = CompilerReparamConfig {
+            enable_imh_interleave: enable_imh,
+            ..CompilerReparamConfig::default()
+        };
+
+        let local_run = plan.prepare(&dag, &device).expect("prepare local");
+        let par_run = plan
+            .prepare_parallel(&dag, &device)
+            .expect("prepare parallel");
+
+        let res_local = run_compiler_reparam_nuts_local(local_run, Some(&reparam_plan), &config)
+            .expect("local run");
+        let res_par = run_compiler_reparam_nuts_parallel(par_run, Some(&reparam_plan), &config)
+            .expect("parallel run");
+
+        if enable_imh {
+            assert!(
+                res_local
+                    .provenance()
+                    .notes
+                    .iter()
+                    .any(|n| n.starts_with("reparam_imh_accept_rate=")),
+                "expected audited IMH acceptance note when enable_imh_interleave=true"
+            );
+        }
+
+        let (
+            ResultPayload::ChainDraws {
+                data: d_loc,
+                diagnostics: diag_loc,
+            },
+            ResultPayload::ChainDraws {
+                data: d_par,
+                diagnostics: diag_par,
+            },
+        ) = (res_local.payload(), res_par.payload())
+        else {
+            panic!("expected ChainDraws payloads");
+        };
+
+        assert_eq!(
+            d_loc.draws_unconstrained().len(),
+            d_par.draws_unconstrained().len()
+        );
+        for (i, (&a, &b)) in d_loc
+            .draws_unconstrained()
+            .iter()
+            .zip(d_par.draws_unconstrained().iter())
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "enable_imh={enable_imh}: draw bit mismatch at index {i}: {a} vs {b}"
+            );
+        }
+        assert_eq!(diag_loc.n_divergent, diag_par.n_divergent);
+        for (i, (&a, &b)) in diag_loc
+            .ess_bulk
+            .iter()
+            .zip(diag_par.ess_bulk.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "enable_imh={enable_imh}: ess_bulk bit mismatch at param {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn analyze_dag_is_node_order_invariant() {
+    let forward_dag = ModelDag::neals_funnel(5);
+    let mut reversed_nodes: Vec<DagNode> = forward_dag.nodes().to_vec();
+    reversed_nodes.reverse();
+    let reversed_dag = ModelDag::new(
+        "neals_funnel_5d_rev",
+        forward_dag.dim(),
+        forward_dag.param_names().to_vec(),
+        reversed_nodes,
+    )
+    .expect("valid reversed DAG");
+
+    let plan_fwd = analyze_dag(&forward_dag);
+    let plan_rev = analyze_dag(&reversed_dag);
+    assert_eq!(plan_fwd, plan_rev);
+
+    // Also verify Eight Schools detects all 8 hierarchical school children with loc_parent = mu (0).
+    let schools = ModelDag::eight_schools();
+    let schools_plan = analyze_dag(&schools);
+    assert_eq!(schools_plan.non_center_rules.len(), 8);
+    assert!(
+        schools_plan
+            .non_center_rules
+            .iter()
+            .all(|r| r.scale_parent == 1 && r.loc_parent == Some(0))
+    );
+    // Verify custom LinearGaussianLikelihood node constructs cleanly.
+    let reg = ModelDag::new(
+        "tiny_linreg",
+        2,
+        vec!["b0".to_owned(), "b1".to_owned()],
+        vec![
+            DagNode {
+                name: "b0".to_owned(),
+                param_index: Some(0),
+                dist: DistNode::NormalFixed {
+                    loc: 0.0,
+                    scale: 2.0,
+                },
+            },
+            DagNode {
+                name: "b1".to_owned(),
+                param_index: Some(1),
+                dist: DistNode::NormalFixed {
+                    loc: 0.0,
+                    scale: 2.0,
+                },
+            },
+            DagNode {
+                name: "y0".to_owned(),
+                param_index: None,
+                dist: DistNode::LinearGaussianLikelihood {
+                    weights: vec![(0, 1.0), (1, 0.5)],
+                    offset: 0.0,
+                    obs_value: 1.2,
+                    obs_scale: 0.5,
+                },
+            },
+        ],
+    )
+    .expect("valid regression DAG");
+    assert_eq!(reg.dim(), 2);
+}

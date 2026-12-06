@@ -68,12 +68,7 @@ impl Philox4x32 {
         let lo1 = prod1 as u32;
         let hi1 = (prod1 >> 32) as u32;
 
-        [
-            hi1 ^ ctr[1] ^ key[0],
-            lo1,
-            hi0 ^ ctr[3] ^ key[1],
-            lo0,
-        ]
+        [hi1 ^ ctr[1] ^ key[0], lo1, hi0 ^ ctr[3] ^ key[1], lo0]
     }
 
     /// Advance the 64-bit key by the two Weyl constants.

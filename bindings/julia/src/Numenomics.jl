@@ -3,7 +3,7 @@
 
 Julia interface to the Rust `numenomics-ffi` C ABI (`libnumenomics_ffi`).
 
-Safety contracts (per `ARCHITECTURE.md` §5.2 & ADR-0004):
+Safety contracts:
 - `LogDensityProblems.jl` models default to `ExecutionAffinity::CallerThreadOnly`
   and run strictly on the registering OS thread.
 - All `@cfunction` callbacks wrap user evaluation in `try/catch` trampolines so

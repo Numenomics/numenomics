@@ -80,69 +80,84 @@ fn fft_radix2(re: &mut [f64], im: &mut [f64], inverse: bool) {
     }
 }
 
-/// Compute autocovariance sequence `acov[0..n]` of a centered chain using `O(N log N)` FFT.
-#[allow(clippy::cast_precision_loss)]
-fn autocovariance_fft(chain: &[f64]) -> Vec<f64> {
-    let n = chain.len();
-    let n_f = n as f64;
-    let mean = chain.iter().sum::<f64>() / n_f;
-    let fft_len = (2 * n).next_power_of_two();
-
-    let mut re = vec![0.0; fft_len];
-    let mut im = vec![0.0; fft_len];
-    for (i, &x) in chain.iter().enumerate() {
-        re[i] = x - mean;
-    }
-
-    fft_radix2(&mut re, &mut im, false);
-    for i in 0..fft_len {
-        re[i] = re[i] * re[i] + im[i] * im[i];
-        im[i] = 0.0;
-    }
-    fft_radix2(&mut re, &mut im, true);
-
-    // Unbiased lag-0 variance scaling matches Vehtari et al. (2021) / Stan convention:
-    // acov[t] = (1 / n) * sum_{i=0}^{n-1-t} (x_i - mu)(x_{i+t} - mu),
-    // with chain variance s_m^2 = (n / (n - 1)) * acov[0].
-    re.truncate(n);
-    for x in &mut re {
-        *x /= n_f;
-    }
-    re
+/// Reusable FFT and split-chain scratch buffers for [`ess_from_split_chains`].
+struct EssScratch {
+    re: Vec<f64>,
+    im: Vec<f64>,
+    means: Vec<f64>,
+    vars: Vec<f64>,
+    sum_acov: Vec<f64>,
+    rho_hat: Vec<f64>,
+    p_hat: Vec<f64>,
 }
 
-/// Core split-chain Geyer Initial Positive Sequence ESS on equal-length chains.
+impl EssScratch {
+    fn new(m: usize, n: usize) -> Self {
+        let fft_len = (2 * n).next_power_of_two();
+        Self {
+            re: vec![0.0; fft_len],
+            im: vec![0.0; fft_len],
+            means: Vec::with_capacity(m),
+            vars: Vec::with_capacity(m),
+            sum_acov: vec![0.0; n],
+            rho_hat: Vec::with_capacity(n),
+            p_hat: Vec::with_capacity(n / 2),
+        }
+    }
+}
+
+/// Core split-chain Geyer Initial Positive Sequence ESS on flat row-major split chains
+/// (`m` chains of length `n`, stored contiguously as `flat[c * n..(c + 1) * n]`).
 #[allow(
     clippy::cast_precision_loss,
     clippy::float_cmp,
     clippy::many_single_char_names
 )]
-fn ess_from_split_chains(split: &[Vec<f64>]) -> f64 {
-    let m = split.len();
-    let n = split[0].len();
+fn ess_from_split_chains(flat: &[f64], m: usize, n: usize, scratch: &mut EssScratch) -> f64 {
     if m == 0 || n < 2 {
         return 0.0;
     }
+    debug_assert_eq!(flat.len(), m * n);
     let m_f = m as f64;
     let n_f = n as f64;
+    let fft_len = scratch.re.len();
 
-    let mut means = Vec::with_capacity(m);
-    let mut acovs = Vec::with_capacity(m);
-    let mut vars = Vec::with_capacity(m);
+    scratch.means.clear();
+    scratch.vars.clear();
+    scratch.sum_acov.fill(0.0);
 
-    for ch in split {
+    for ch in flat.chunks_exact(n) {
         let mean = ch.iter().sum::<f64>() / n_f;
-        let acov = autocovariance_fft(ch);
-        let var = acov[0] * (n_f / (n_f - 1.0));
-        means.push(mean);
-        vars.push(var);
-        acovs.push(acov);
+        for (dst, &x) in scratch.re[..n].iter_mut().zip(ch.iter()) {
+            *dst = x - mean;
+        }
+        scratch.re[n..fft_len].fill(0.0);
+        scratch.im[..fft_len].fill(0.0);
+
+        fft_radix2(&mut scratch.re, &mut scratch.im, false);
+        for i in 0..fft_len {
+            scratch.re[i] = scratch.re[i] * scratch.re[i] + scratch.im[i] * scratch.im[i];
+            scratch.im[i] = 0.0;
+        }
+        fft_radix2(&mut scratch.re, &mut scratch.im, true);
+
+        // Unbiased lag-0 variance scaling matches Vehtari et al. (2021) / Stan convention:
+        // acov[t] = (1 / n) * sum_{i=0}^{n-1-t} (x_i - mu)(x_{i+t} - mu),
+        // with chain variance s_m^2 = (n / (n - 1)) * acov[0].
+        let acov0 = scratch.re[0] / n_f;
+        let var = acov0 * (n_f / (n_f - 1.0));
+        scratch.means.push(mean);
+        scratch.vars.push(var);
+        for t in 1..n {
+            scratch.sum_acov[t] += scratch.re[t] / n_f;
+        }
     }
 
-    let grand_mean = means.iter().sum::<f64>() / m_f;
-    let w = vars.iter().sum::<f64>() / m_f;
+    let grand_mean = scratch.means.iter().sum::<f64>() / m_f;
+    let w = scratch.vars.iter().sum::<f64>() / m_f;
     let b = if m > 1 {
-        n_f * means
+        n_f * scratch
+            .means
             .iter()
             .map(|&mu| (mu - grand_mean) * (mu - grand_mean))
             .sum::<f64>()
@@ -157,39 +172,39 @@ fn ess_from_split_chains(split: &[Vec<f64>]) -> f64 {
     }
 
     // Combined autocorrelation rho_hat[t] = 1 - (W - mean_m(acov_m[t])) / var_plus.
-    let mut rho_hat = Vec::with_capacity(n);
-    rho_hat.push(1.0);
+    scratch.rho_hat.clear();
+    scratch.rho_hat.push(1.0);
     for t in 1..n {
-        let mean_acov_t = acovs.iter().map(|a| a[t]).sum::<f64>() / m_f;
+        let mean_acov_t = scratch.sum_acov[t] / m_f;
         let rho_t = 1.0 - (w - mean_acov_t) / var_plus;
-        rho_hat.push(rho_t);
+        scratch.rho_hat.push(rho_t);
     }
 
     // Geyer's Initial Positive Sequence (IPS) + monotone sequence.
-    let mut p_hat = Vec::new();
+    scratch.p_hat.clear();
     let mut t = 0;
     while t + 1 < n {
-        let pair_sum = rho_hat[t] + rho_hat[t + 1];
+        let pair_sum = scratch.rho_hat[t] + scratch.rho_hat[t + 1];
         if pair_sum <= 0.0 {
             break;
         }
-        p_hat.push(pair_sum);
+        scratch.p_hat.push(pair_sum);
         t += 2;
     }
 
-    if p_hat.is_empty() {
+    if scratch.p_hat.is_empty() {
         return m_f * n_f;
     }
 
     // Enforce monotone decreasing pairs (Geyer IMS).
-    for i in 1..p_hat.len() {
-        if p_hat[i] > p_hat[i - 1] {
-            p_hat[i] = p_hat[i - 1];
+    for i in 1..scratch.p_hat.len() {
+        if scratch.p_hat[i] > scratch.p_hat[i - 1] {
+            scratch.p_hat[i] = scratch.p_hat[i - 1];
         }
     }
 
     let total_samples = m_f * n_f;
-    let tau_hat = (-1.0 + 2.0 * p_hat.iter().sum::<f64>()).max(1.0);
+    let tau_hat = (-1.0 + 2.0 * scratch.p_hat.iter().sum::<f64>()).max(1.0);
     let ess = (total_samples / tau_hat).min(total_samples);
     if ess.is_finite() && ess > 0.0 {
         ess
@@ -198,15 +213,13 @@ fn ess_from_split_chains(split: &[Vec<f64>]) -> f64 {
     }
 }
 
-/// Compute quantile `q in [0, 1]` via linear interpolation on sorted values.
+/// Compute quantile `q in [0, 1]` via linear interpolation on already-sorted values.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn quantile(values: &[f64], q: f64) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
+fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     let n = sorted.len();
     if n == 1 {
         return sorted[0];
@@ -256,36 +269,28 @@ pub fn bulk_tail_ess(chains: &[&[f64]]) -> EssResult {
         flat.extend_from_slice(&ch[second_start..]);
     }
 
-    // Bulk ESS: rank-normalized draws
+    let mut scratch = EssScratch::new(m, half);
+
+    // Bulk ESS: rank-normalized draws (flat layout, zero Vec<Vec<f64>> copies)
     let z = rank_normalize(&flat);
-    let bulk_split: Vec<Vec<f64>> = (0..m)
-        .map(|i| z[i * half..(i + 1) * half].to_vec())
-        .collect();
-    let ess_bulk = ess_from_split_chains(&bulk_split);
+    let ess_bulk = ess_from_split_chains(&z, m, half, &mut scratch);
 
-    // Tail ESS: min(ESS(I(x <= q05)), ESS(I(x <= q95)))
-    let q05 = quantile(&flat, 0.05);
-    let q95 = quantile(&flat, 0.95);
+    // Tail ESS: sort once for both q05 and q95, reusing a single flat indicator buffer.
+    let mut sorted = flat.clone();
+    sorted.sort_by(f64::total_cmp);
+    let q05 = quantile_sorted(&sorted, 0.05);
+    let q95 = quantile_sorted(&sorted, 0.95);
 
-    let ind05: Vec<Vec<f64>> = (0..m)
-        .map(|i| {
-            flat[i * half..(i + 1) * half]
-                .iter()
-                .map(|&x| if x <= q05 { 1.0 } else { 0.0 })
-                .collect()
-        })
-        .collect();
-    let ind95: Vec<Vec<f64>> = (0..m)
-        .map(|i| {
-            flat[i * half..(i + 1) * half]
-                .iter()
-                .map(|&x| if x <= q95 { 1.0 } else { 0.0 })
-                .collect()
-        })
-        .collect();
+    let mut indicator = sorted;
+    for (dst, &x) in indicator.iter_mut().zip(flat.iter()) {
+        *dst = if x <= q05 { 1.0 } else { 0.0 };
+    }
+    let ess_q05 = ess_from_split_chains(&indicator, m, half, &mut scratch);
 
-    let ess_q05 = ess_from_split_chains(&ind05);
-    let ess_q95 = ess_from_split_chains(&ind95);
+    for (dst, &x) in indicator.iter_mut().zip(flat.iter()) {
+        *dst = if x <= q95 { 1.0 } else { 0.0 };
+    }
+    let ess_q95 = ess_from_split_chains(&indicator, m, half, &mut scratch);
     let ess_tail = ess_q05.min(ess_q95);
 
     EssResult { ess_bulk, ess_tail }

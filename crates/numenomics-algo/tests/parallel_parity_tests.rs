@@ -162,8 +162,7 @@ fn snis_local_vs_parallel_bit_identical() {
     let plan = InferencePlan::absolute_evidence(512, 2026);
     let config = ImportanceConfig::new(ProposalDist::isotropic_student_t(4, 1.4, 5.0));
 
-    let res_local =
-        run_importance_local(plan.prepare(&target, &device).unwrap(), &config).unwrap();
+    let res_local = run_importance_local(plan.prepare(&target, &device).unwrap(), &config).unwrap();
     let res_par =
         run_importance_parallel(plan.prepare_parallel(&target, &device).unwrap(), &config).unwrap();
 
@@ -193,8 +192,7 @@ fn jet_sheaf_local_vs_parallel_bit_identical() {
         ..JetSheafConfig::default()
     };
 
-    let res_local =
-        run_jet_sheaf_local(plan.prepare(&target, &device).unwrap(), &config).unwrap();
+    let res_local = run_jet_sheaf_local(plan.prepare(&target, &device).unwrap(), &config).unwrap();
     let res_par =
         run_jet_sheaf_parallel(plan.prepare_parallel(&target, &device).unwrap(), &config).unwrap();
     assert_weighted_particles_bit_identical(&res_local, &res_par, "Jet-Sheaf exact");
@@ -314,11 +312,9 @@ fn polished_inla_local_vs_parallel_bit_identical() {
     };
     let res_local =
         run_polished_inla_local(plan.prepare(&target, &device).unwrap(), &config_fd).unwrap();
-    let res_par = run_polished_inla_parallel(
-        plan.prepare_parallel(&target, &device).unwrap(),
-        &config_fd,
-    )
-    .unwrap();
+    let res_par =
+        run_polished_inla_parallel(plan.prepare_parallel(&target, &device).unwrap(), &config_fd)
+            .unwrap();
     assert_weighted_particles_bit_identical(&res_local, &res_par, "Polished INLA FD");
 
     // 2. Exact Hessian path + forced IMH polish (`polish_k_threshold = -10.0`).

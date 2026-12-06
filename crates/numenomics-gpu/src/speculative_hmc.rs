@@ -17,9 +17,7 @@ use numenomics_core::oracle::{
     BatchLogDensityEvaluator, DensityEvaluator, DensityOracle, EvalOutcome, OracleError,
 };
 use numenomics_core::plan::{ExecutionDevice, ExecutionPrecision};
-use numenomics_core::result::{
-    ChainDrawsArchive, InferenceResult, ResultPayload, RunProvenance,
-};
+use numenomics_core::result::{ChainDrawsArchive, InferenceResult, ResultPayload, RunProvenance};
 use numenomics_core::rng::{PhaseDomain, RNG_SPEC_ID, Substream};
 use numenomics_diag::straggler::{StragglerError, StragglerTelemetry};
 use serde::{Deserialize, Serialize};
@@ -199,6 +197,8 @@ fn kinetic_energy(p: &[f64], inv_mass: &[f64]) -> f64 {
 
 /// Time-reversible, volume-preserving surrogate leapfrog integrator `Phi_tilde_{L, eps}(q, p)`.
 ///
+/// Fuses adjacent Velocity Verlet half-steps so `n_leapfrog` steps require `n_leapfrog + 1`
+/// surrogate gradient evaluations instead of `2 * n_leapfrog`.
 /// `surrogate_grad_log_density` writes `nabla log p_tilde(q) = -nabla U_tilde(q)`.
 #[allow(clippy::too_many_arguments)]
 fn surrogate_leapfrog<F>(
@@ -217,18 +217,28 @@ fn surrogate_leapfrog<F>(
     let dim = q_init.len();
     q_out.copy_from_slice(q_init);
     p_out.copy_from_slice(p_init);
+    if n_leapfrog == 0 {
+        return;
+    }
 
-    for _ in 0..n_leapfrog {
-        surrogate_grad_log_density(q_out, grad_scratch);
-        for i in 0..dim {
-            p_out[i] += 0.5 * step_size * grad_scratch[i];
-        }
+    let half_step = 0.5 * step_size;
+    surrogate_grad_log_density(q_out, grad_scratch);
+    for i in 0..dim {
+        p_out[i] += half_step * grad_scratch[i];
+    }
+
+    for step_idx in 0..n_leapfrog {
         for i in 0..dim {
             q_out[i] += step_size * inv_mass[i] * p_out[i];
         }
         surrogate_grad_log_density(q_out, grad_scratch);
+        let p_step = if step_idx + 1 < n_leapfrog {
+            step_size
+        } else {
+            half_step
+        };
         for i in 0..dim {
-            p_out[i] += 0.5 * step_size * grad_scratch[i];
+            p_out[i] += p_step * grad_scratch[i];
         }
     }
 }
@@ -287,7 +297,8 @@ fn exact_mh_accept(
                     divergent: true,
                 };
             };
-            let divergent = !neg_delta_h.is_finite() || neg_delta_h.abs() > DIVERGENCE_DELTA_H_THRESHOLD;
+            let divergent =
+                !neg_delta_h.is_finite() || neg_delta_h.abs() > DIVERGENCE_DELTA_H_THRESHOLD;
             let log_alpha = neg_delta_h.min(0.0);
             let accepted_lp = if log_u < log_alpha {
                 Some(lp_prop)
@@ -348,10 +359,7 @@ fn compute_variable_window_straggler_telemetry(
     }
 
     let mean_prefix_survival = sum_survival / (max_window as f64);
-    let full_completed = batch_observations
-        .iter()
-        .filter(|&&(c, w)| c >= w)
-        .count();
+    let full_completed = batch_observations.iter().filter(|&&(c, w)| c >= w).count();
     let full_completion_rate = (full_completed as f64) / n_units_f;
 
     let min_completed_steps = batch_observations
@@ -498,8 +506,7 @@ where
     let max_window = cfg.lookahead_k.min(total_steps_per_chain);
 
     let mut eval = oracle.acquire_evaluator()?;
-    let mut proposal_slab =
-        BatchedDeviceBuffer::new(device, max_window, dim, BufferDtype::Fp64)?;
+    let mut proposal_slab = BatchedDeviceBuffer::new(device, max_window, dim, BufferDtype::Fp64)?;
 
     let mut draws_col_major = vec![0.0; cfg.n_draws * cfg.n_chains * dim];
     let mut e_bfmi = vec![1.0; cfg.n_chains];
@@ -579,8 +586,7 @@ where
 
                 let a_draft = if let Some(surr_lp_fn) = surrogate_log_density {
                     let lp_tilde_prop = surr_lp_fn(&q_prop_scratch);
-                    if let Some(neg_delta_h) =
-                        compute_neg_delta_h(lp_tilde, k0, lp_tilde_prop, k1)
+                    if let Some(neg_delta_h) = compute_neg_delta_h(lp_tilde, k0, lp_tilde_prop, k1)
                     {
                         let log_alpha_draft = neg_delta_h.min(0.0);
                         let acc = log_u < log_alpha_draft;
@@ -604,12 +610,18 @@ where
             // If the batch returns an error (e.g. an unreachable speculative suffix row past the
             // first disagreement triggers a domain/numerical error), fall back to prefix-only
             // row-by-row evaluation so unreachable suffix rows never abort a valid run.
-            let slab_slice = proposal_slab.as_f64_slice().ok_or(GpuError::ShapeMismatch {
-                expected: max_window * dim,
-                actual: 0,
-            })?;
+            let slab_slice = proposal_slab
+                .as_f64_slice()
+                .ok_or(GpuError::ShapeMismatch {
+                    expected: max_window * dim,
+                    actual: 0,
+                })?;
             let batch_ok = eval
-                .log_density_batch(&slab_slice[..k_active * dim], k_active, &mut lps_out[..k_active])
+                .log_density_batch(
+                    &slab_slice[..k_active * dim],
+                    k_active,
+                    &mut lps_out[..k_active],
+                )
                 .is_ok();
             n_batches += 1;
             if batch_ok {
@@ -631,13 +643,8 @@ where
                     single_lp_out[0]
                 };
 
-                let decision = exact_mh_accept(
-                    lp_curr,
-                    k0_buf[j],
-                    row_outcome,
-                    k1_buf[j],
-                    log_u_buf[j],
-                );
+                let decision =
+                    exact_mh_accept(lp_curr, k0_buf[j], row_outcome, k1_buf[j], log_u_buf[j]);
                 let a_exact = if let Some(new_lp) = decision.accepted_lp {
                     proposal_slab.read_row_f64(j, &mut q)?;
                     lp_curr = new_lp;
@@ -678,7 +685,8 @@ where
             // Score every batch that committed at least one post-warmup draw against its
             // actual post-warmup window `w_post` (no fabricated 1-step observations).
             if batch_origin + committed_in_batch > cfg.n_warmup {
-                let post_committed = (batch_origin + committed_in_batch) - cfg.n_warmup.max(batch_origin);
+                let post_committed =
+                    (batch_origin + committed_in_batch) - cfg.n_warmup.max(batch_origin);
                 let post_window = (batch_origin + k_active) - cfg.n_warmup.max(batch_origin);
                 batch_observations.push((post_committed, post_window));
             }
@@ -857,9 +865,8 @@ where
                 }
                 let draw_idx = step - cfg.n_warmup;
                 for (param_idx, &val) in q.iter().enumerate() {
-                    let idx = draw_idx
-                        + chain_idx * cfg.n_draws
-                        + param_idx * cfg.n_draws * cfg.n_chains;
+                    let idx =
+                        draw_idx + chain_idx * cfg.n_draws + param_idx * cfg.n_draws * cfg.n_chains;
                     draws_col_major[idx] = val;
                 }
                 let k_final = if accepted { k1 } else { k0 };

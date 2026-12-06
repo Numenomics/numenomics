@@ -520,7 +520,8 @@ impl InferencePlan {
                 OutputRequest::RelativeEvidence => {
                     if !matches!(
                         semantics.normalization,
-                        NormalizationProvenance::Exact | NormalizationProvenance::KnownRelative { .. }
+                        NormalizationProvenance::Exact
+                            | NormalizationProvenance::KnownRelative { .. }
                     ) {
                         return Err(PlanValidationError::IncompatibleDensitySemantics {
                             detail: format!(
@@ -727,7 +728,9 @@ impl NutsPlan {
     }
 }
 
-fn validate_nuts_oracle_descriptor(descriptor: &OracleDescriptor) -> Result<(), PlanValidationError> {
+fn validate_nuts_oracle_descriptor(
+    descriptor: &OracleDescriptor,
+) -> Result<(), PlanValidationError> {
     if descriptor.kind.is_simulator_only() {
         return Err(PlanValidationError::DensityOracleRequired);
     }
@@ -894,7 +897,7 @@ impl<O: SyncOracle + ?Sized> PreparedParallelRun<'_, O, InferencePlan> {
     }
 }
 
-/// Helper alias matching `ARCHITECTURE.md` prose (`OracleKind` check on erased descriptors).
+/// Helper alias for checking whether an [`OracleKind`] supports density evaluation.
 #[must_use]
 pub const fn is_density_kind(kind: &OracleKind) -> bool {
     !kind.is_simulator_only()

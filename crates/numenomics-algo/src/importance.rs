@@ -19,8 +19,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{
-    can_report_evidence, diag_gaussian_log_density, diag_mvt_log_density, log_sum_exp,
-    make_provenance, sample_chi2,
+    can_report_evidence, diag_gaussian_log_norm, log_sum_exp, make_provenance, mvt_log_norm,
+    sample_chi2,
 };
 
 /// Proposal distribution for Self-Normalized Importance Sampling.
@@ -112,22 +112,89 @@ impl ProposalDist {
         }
         Ok(())
     }
+}
+
+/// Precomputed proposal parameters avoiding per-particle `ln`, `lgamma`, and scale division.
+enum CompiledProposal<'a> {
+    Gaussian {
+        mean: &'a [f64],
+        scale: &'a [f64],
+        inv_scale: Vec<f64>,
+        log_norm: f64,
+    },
+    StudentT {
+        mean: &'a [f64],
+        scale: &'a [f64],
+        inv_scale: Vec<f64>,
+        df: f64,
+        half_df_plus_d: f64,
+        inv_df: f64,
+        log_norm: f64,
+    },
+}
+
+impl<'a> CompiledProposal<'a> {
+    #[allow(clippy::cast_precision_loss)]
+    fn compile(proposal: &'a ProposalDist) -> Self {
+        match proposal {
+            ProposalDist::Gaussian { mean, scale } => Self::Gaussian {
+                mean,
+                scale,
+                inv_scale: scale.iter().map(|&s| 1.0 / s).collect(),
+                log_norm: diag_gaussian_log_norm(scale),
+            },
+            ProposalDist::StudentT { mean, scale, df } => {
+                let d = mean.len();
+                let log_det_scale: f64 = scale.iter().map(|&s| s.ln()).sum();
+                Self::StudentT {
+                    mean,
+                    scale,
+                    inv_scale: scale.iter().map(|&s| 1.0 / s).collect(),
+                    df: *df,
+                    half_df_plus_d: f64::midpoint(*df, d as f64),
+                    inv_df: 1.0 / *df,
+                    log_norm: mvt_log_norm(d, *df, log_det_scale),
+                }
+            }
+        }
+    }
 
     fn sample_and_log_q(&self, rng: &mut Substream, out: &mut [f64]) -> f64 {
         match self {
-            Self::Gaussian { mean, scale } => {
+            Self::Gaussian {
+                mean,
+                scale,
+                inv_scale,
+                log_norm,
+            } => {
+                let mut quad = 0.0;
                 for i in 0..out.len() {
-                    out[i] = mean[i] + scale[i] * rng.normal_f64();
+                    let xi = mean[i] + scale[i] * rng.normal_f64();
+                    out[i] = xi;
+                    let z = (xi - mean[i]) * inv_scale[i];
+                    quad += z * z;
                 }
-                diag_gaussian_log_density(out, mean, scale)
+                log_norm - 0.5 * quad
             }
-            Self::StudentT { mean, scale, df } => {
+            Self::StudentT {
+                mean,
+                scale,
+                inv_scale,
+                df,
+                half_df_plus_d,
+                inv_df,
+                log_norm,
+            } => {
                 let chi2 = sample_chi2(*df, rng);
                 let inv_sqrt_v = (*df / chi2).sqrt();
+                let mut quad = 0.0;
                 for i in 0..out.len() {
-                    out[i] = mean[i] + scale[i] * rng.normal_f64() * inv_sqrt_v;
+                    let xi = mean[i] + scale[i] * rng.normal_f64() * inv_sqrt_v;
+                    out[i] = xi;
+                    let z = (xi - mean[i]) * inv_scale[i];
+                    quad += z * z;
                 }
-                diag_mvt_log_density(out, mean, scale, *df)
+                log_norm - half_df_plus_d * (quad * inv_df).ln_1p()
             }
         }
     }
@@ -210,7 +277,7 @@ fn eval_importance_particle<E: DensityEvaluator>(
     eval: &mut E,
     seed: u64,
     particle_idx: usize,
-    proposal: &ProposalDist,
+    proposal: &CompiledProposal<'_>,
     slot: &mut [f64],
 ) -> Result<f64, OracleError> {
     let mut rng = Substream::new(seed, PhaseDomain::Production, 0, particle_idx as u64);
@@ -246,13 +313,14 @@ where
     config.proposal.validate(dim)?;
 
     let mut eval = oracle.acquire_evaluator()?;
+    let compiled = CompiledProposal::compile(&config.proposal);
     let n_particles = plan.n_draws;
     let mut particles = vec![0.0; n_particles * dim];
     let mut log_weights = Vec::with_capacity(n_particles);
 
     for i in 0..n_particles {
         let slot = &mut particles[i * dim..(i + 1) * dim];
-        let log_w = eval_importance_particle(&mut eval, plan.seed, i, &config.proposal, slot)?;
+        let log_w = eval_importance_particle(&mut eval, plan.seed, i, &compiled, slot)?;
         log_weights.push(log_w);
     }
 
@@ -286,6 +354,7 @@ where
 
     let n_particles = plan.n_draws;
     let seed = plan.seed;
+    let compiled = CompiledProposal::compile(&config.proposal);
 
     #[cfg(feature = "parallel")]
     let (particles, log_weights) = {
@@ -296,7 +365,7 @@ where
                 |eval_res, i| {
                     let eval = eval_res.as_mut().map_err(|e| e.clone())?;
                     let mut slot = vec![0.0; dim];
-                    let log_w = eval_importance_particle(eval, seed, i, &config.proposal, &mut slot)?;
+                    let log_w = eval_importance_particle(eval, seed, i, &compiled, &mut slot)?;
                     Ok((slot, log_w))
                 },
             )
@@ -317,7 +386,7 @@ where
         let mut log_weights = Vec::with_capacity(n_particles);
         for i in 0..n_particles {
             let slot = &mut particles[i * dim..(i + 1) * dim];
-            let log_w = eval_importance_particle(&mut eval, seed, i, &config.proposal, slot)?;
+            let log_w = eval_importance_particle(&mut eval, seed, i, &compiled, slot)?;
             log_weights.push(log_w);
         }
         (particles, log_weights)

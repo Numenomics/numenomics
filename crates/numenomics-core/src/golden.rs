@@ -592,9 +592,7 @@ impl LocalOracle for Rosenbrock2D {
             dim: 2,
             kind: OracleKind::Density(DensitySemantics::unnormalized_lebesgue()),
             affinity: ExecutionAffinity::ConcurrentWorkers,
-            capabilities: CapabilitySet::LOG_DENSITY
-                | CapabilitySet::GRAD
-                | CapabilitySet::HESSIAN,
+            capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD | CapabilitySet::HESSIAN,
             grad_source: Some(DerivativeSource::Analytical),
             hessian_source: Some(DerivativeSource::Analytical),
             param_names: vec!["x".to_owned(), "y".to_owned()],

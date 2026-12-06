@@ -1,42 +1,173 @@
 # numenomics
 
-**A native Rust probabilistic inference engine for Bayesian sampling, marginal likelihood estimation, certified bounds, and finite-sample diagnostics — with multi-core CPU parallelism by default, vendor-neutral Vulkan GPU compute, and Stan, Python, R, Julia, and WebAssembly bindings.**
+`numenomics` is a native Rust Bayesian inference engine with multi-core CPU parallelism (Rayon + SIMD via `faer`), vendor-neutral Vulkan GPU compute (`wgpu`), and bindings for Stan, Python, R, Julia, C, and WebAssembly. Bring your own log-density or simulator oracle—in Rust, Stan (via BridgeStan), Python, R, or Julia—and run NUTS, importance sampling, adaptive local charts, Laplace/INLA polishing, unbiased coupled HMC, or certified bounds. Deterministic `Philox-4x32-10` substreams guarantee bit-identical results across single-threaded and multi-threaded runs.
 
-`numenomics` is **not** a new probabilistic programming language. Keep writing models in **Stan** (via BridgeStan), **Python**, **R**, **Julia**, or **Rust** — `numenomics` plugs into your log-density or simulator oracle and runs modern inference algorithms at native machine speed.
+## Rust Quickstart
 
----
+Add `numenomics-engine` to your `Cargo.toml`.
 
-## Measured Performance
-
-Benchmarked on Google Colab CPU against JAX and peer samplers on the [`apin`](https://github.com/Numenomics/apin) exact-truth benchmark suite:
-
-| Method | Core Accuracy ($S_{\text{std}}$) | Frontier Accuracy ($S_{\text{std}}$) | Median Wall Time | Speedup vs JAX |
-| :--- | :---: | :---: | :---: | :---: |
-| **Polished Black-Box INLA** (`numenomics-algo`) | `1.000` | — | **4.6 ms** | **271×** |
-| **Jet-Sheaf Atlas** (`numenomics-algo`) | `1.000` | `0.222` | **5.9 ms** | **1,216×** |
-| **Native Multi-Chain NUTS** (`numenomics-algo`) | `0.833` | `0.167` | **38 ms** | Beats `nutpie` on frontier |
-
-All native builds enable SIMD linear algebra (`faer` + `pulp`) and Rayon multi-core parallelism (`parallel` feature) by default, with deterministic `Philox-4x32-10` substreams guaranteeing **bit-for-bit identical results** for successful runs with deterministic oracles across single-threaded and multi-threaded execution.
-
----
-
-## Quickstart
-
-### Rust
-
-Add `numenomics-engine` to your `Cargo.toml`, implement `SyncOracle` (or `DensityOracle` for caller-thread-only foreign models), and run multi-core NUTS or any included algorithm:
+### 1. Multi-chain NUTS on a built-in target
 
 ```rust
 use numenomics_engine::core::golden::StandardNormal;
-use numenomics_engine::{ExecutionDevice, NutsConfig, NutsPlan, run_nuts_plan_parallel};
+use numenomics_engine::{
+    ExecutionDevice, NutsConfig, NutsPlan, ResultPayload, run_nuts_plan_parallel,
+};
 
-let oracle = StandardNormal::new(8);
-let plan = NutsPlan::new(4, 250, 500, 42);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let oracle = StandardNormal::new(8);
+    let plan = NutsPlan::new(4, 250, 500, 42);
+    let prepared = plan.prepare_parallel(&oracle, &ExecutionDevice::cpu())?;
+    let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
+
+    if let ResultPayload::ChainDraws { data, diagnostics } = result.payload() {
+        println!(
+            "chains={}, draws={}, max_rhat={:.4}, divergent={}",
+            data.n_chains(),
+            data.n_draws(),
+            diagnostics.split_rank_rhat.iter().copied().fold(0.0_f64, f64::max),
+            diagnostics.n_divergent,
+        );
+    }
+    Ok(())
+}
+```
+
+### 2. Custom `SyncOracle` (2D Bayesian linear regression)
+
+Implement `LocalOracle`, `DensityOracle`, `SyncOracle`, `DensityEvaluator`, and `GradEvaluator` to sample your own model in parallel and inspect posterior means, split-$\hat{R}$, and bulk/tail ESS. See the full runnable example at [crates/numenomics-engine/examples/nuts_custom_oracle.rs](crates/numenomics-engine/examples/nuts_custom_oracle.rs):
+
+```rust
+use std::sync::Arc;
+use numenomics_engine::core::oracle::{DensitySemantics, DerivativeSource, OracleKind};
+use numenomics_engine::{
+    CapabilitySet, DensityEvaluator, DensityOracle, EvalOutcome, ExecutionAffinity,
+    ExecutionDevice, GradEvaluator, LocalOracle, NutsConfig, NutsPlan, OracleDescriptor,
+    OracleError, ResultPayload, SyncOracle, run_nuts_plan_parallel,
+};
+
+#[derive(Clone, Debug)]
+struct BayesianLinearRegression {
+    data: Arc<[(f64, f64)]>,
+    sigma: f64,
+    prior_sd: f64,
+}
+
+// Implement `LocalOracle`, `DensityOracle`, `SyncOracle` on `BayesianLinearRegression`,
+// and `DensityEvaluator` + `GradEvaluator` on `RegressionEvaluator`.
+
+let plan = NutsPlan::new(4, 200, 400, 42);
 let prepared = plan.prepare_parallel(&oracle, &ExecutionDevice::cpu())?;
+let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
+
+if let ResultPayload::ChainDraws { data, diagnostics } = result.payload() {
+    for (p, name) in data.param_names().iter().enumerate() {
+        println!(
+            "{name}: rhat={:.4}, ess_bulk={:.1}, ess_tail={:.1}",
+            diagnostics.split_rank_rhat[p],
+            diagnostics.ess_bulk[p],
+            diagnostics.ess_tail[p],
+        );
+    }
+}
+```
+
+Run it directly:
+
+```bash
+cargo run -p numenomics-engine --example nuts_custom_oracle
+```
+
+### 3. Alternative inference algorithms
+
+`numenomics-engine` exposes Jet-Sheaf Atlas, Polished Black-Box INLA, Coalescence Unbiased HMC, Importance Sampling (with HZ-PSIS), and CROWN-OS\* certified bounds under the same `InferencePlan` gate. See [crates/numenomics-engine/examples/algorithms_tour.rs](crates/numenomics-engine/examples/algorithms_tour.rs):
+
+```rust
+use numenomics_engine::core::golden::CorrelatedGaussian;
+use numenomics_engine::{
+    CoalescenceConfig, ExecutionDevice, ImportanceConfig, InferencePlan, JetSheafConfig,
+    PolishedInlaConfig, ProposalDist, run_coalescence_parallel, run_importance_parallel,
+    run_jet_sheaf_fd_fallback_parallel, run_polished_inla_parallel,
+};
+
+let oracle = CorrelatedGaussian::bivariate([0.0, 0.0], 0.7)?;
+let device = ExecutionDevice::cpu();
+
+// Importance Sampling + HZ-PSIS
+let is_res = run_importance_parallel(
+    InferencePlan::weighted_importance(1024, 42).prepare_parallel(&oracle, &device)?,
+    &ImportanceConfig::new(ProposalDist::isotropic_student_t(2, 1.5, 5.0)),
+)?;
+
+// Jet-Sheaf Atlas (local Taylor charts + RQMC)
+let js_res = run_jet_sheaf_fd_fallback_parallel(
+    InferencePlan::weighted_importance(512, 42).prepare_parallel(&oracle, &device)?,
+    &JetSheafConfig::default(),
+)?;
+
+// Polished Black-Box INLA
+let inla_res = run_polished_inla_parallel(
+    InferencePlan::weighted_importance(512, 42).prepare_parallel(&oracle, &device)?,
+    &PolishedInlaConfig::default(),
+)?;
+
+// Coalescence Unbiased HMC (coupled chains for E[theta_0 * theta_1])
+let coal_res = run_coalescence_parallel(
+    InferencePlan::nuts(1, 0, 16, 42).prepare_parallel(&oracle, &device)?,
+    &CoalescenceConfig::default(),
+    |theta| theta[0] * theta[1],
+)?;
+```
+
+For certified box-domain bounds and exact i.i.d. rejection draws, use `run_crown_os(&spec, &CrownOsConfig::default())` from `numenomics_engine::algo::crown_os`.
+
+Run the tour:
+
+```bash
+cargo run -p numenomics-engine --example algorithms_tour
+```
+
+---
+
+## Stan (via BridgeStan)
+
+Load any BridgeStan 2.9+ compiled shared library (`.so` / `.dylib` / `.dll`). Non-`STAN_THREADS` libraries automatically isolate evaluations in a `numenomics-stan-worker` process pool.
+
+**Rust:**
+
+```rust
+use numenomics_engine::{
+    BridgeStanConfig, BridgeStanOracle, ExecutionDevice, NutsConfig, NutsPlan,
+    run_nuts_plan_parallel,
+};
+
+let config = BridgeStanConfig::new("path/to/model_model.so")
+    .with_data_json(r#"{"N": 10, "y": [0, 1, 0, 0, 1, 0, 0, 0, 0, 1]}"#);
+let oracle = BridgeStanOracle::open(config)?;
+let prepared = NutsPlan::new(4, 250, 500, 42).prepare_parallel(&oracle, &ExecutionDevice::cpu())?;
 let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 ```
 
-### Python (PyO3 + BridgeStan)
+**Python:**
+
+```python
+import numenomics
+
+res = numenomics.run_stan_nuts(
+    "path/to/model_model.so",
+    data_json="data.json",
+    n_chains=4,
+    n_warmup=250,
+    n_draws=500,
+    seed=42,
+)
+```
+
+---
+
+## Python
+
+Build and install the PyO3 extension:
 
 ```bash
 cd bindings/numenomics-py && maturin develop --release
@@ -45,38 +176,69 @@ cd bindings/numenomics-py && maturin develop --release
 ```python
 import numenomics
 
-# Run multi-chain parallel NUTS on a BridgeStan-compiled Stan model
-res = numenomics.run_stan_nuts("path/to/model_model.so", data_json="data.json", n_chains=4, n_draws=1000)
+# Sample a BridgeStan-compiled Stan model
+stan_res = numenomics.run_stan_nuts("path/to/model_model.so", data_json="data.json", n_chains=4, n_draws=1000)
 
-# Or benchmark directly on built-in exact-truth targets
-draws = numenomics.run_nuts_golden("neals_funnel", dim=10, n_chains=4, n_draws=1000, seed=42)
-sheaf = numenomics.run_jet_sheaf_golden("standard_normal", dim=4, n_particles=1024, seed=42)
+# Or run directly on built-in benchmark targets
+nuts_res = numenomics.run_nuts_golden("neals_funnel", dim=10, n_chains=4, n_draws=1000, seed=42)
+sheaf_res = numenomics.run_jet_sheaf_golden("standard_normal", dim=4, n_particles=1024, seed=42)
 ```
 
 Exported NumPy arrays are zero-copy read-only views (`WRITEABLE = False`).
 
-### R (`posterior::draws_array`)
+---
+
+## R
+
+Results convert directly to `posterior::draws_array`:
 
 ```r
+# Built-in target
 res <- numenomics::numenomics_sample_golden("standard_normal", dim = 8L, n_chains = 4L, n_draws = 1000L)
 posterior::summarise_draws(res$draws)
+
+# BridgeStan-compiled Stan model
+stan_res <- numenomics::numenomics_sample_stan(
+  "path/to/model_model.so",
+  data_json = "data.json",
+  n_chains = 4L,
+  n_warmup = 250L,
+  n_draws = 1000L,
+  seed = 42
+)
+posterior::summarise_draws(stan_res$draws)
 ```
 
-### Julia & C/C++
+---
 
-Build `numenomics-ffi` for the stable C ABI (`bindings/numenomics-ffi/include/numenomics.h`) and load `bindings/julia/src/Numenomics.jl`.
+## Julia & C ABI
 
-### Vendor-Neutral GPU (Vulkan via `wgpu`)
+Build `libnumenomics_ffi` (`cargo build --release -p numenomics-ffi`; C header at [bindings/numenomics-ffi/include/numenomics.h](bindings/numenomics-ffi/include/numenomics.h)) and load [bindings/julia/src/Numenomics.jl](bindings/julia/src/Numenomics.jl):
 
-GPU kernels target **Vulkan** (`wgpu` + `SHADER_F64` + `vulkan-portability` for macOS MoltenVK) across NVIDIA, AMD, Intel, and Apple hardware — no CUDA lock-in:
+```julia
+include("bindings/julia/src/Numenomics.jl")
+using .Numenomics
+
+# Wrap any LogDensityProblems.jl-compatible model
+oracle = register_logdensity_oracle(model)
+res = run_nuts(oracle; n_chains=4, n_warmup=250, n_draws=500, seed=42)
+
+# Zero-copy read-only [n_draws, n_chains, n_params] view (or copy_draws(view) for a mutable Array)
+draws = draws_view(res)
+diag = diagnostics_dict(res)
+```
+
+---
+
+## Vulkan GPU & WebAssembly
+
+GPU kernels target Vulkan via `wgpu` (`SHADER_F64` + `vulkan-portability` for macOS MoltenVK) across NVIDIA, AMD, Intel, and Apple hardware:
 
 ```bash
 cargo test -p numenomics-gpu --features vulkan
 ```
 
-### Browser WebAssembly
-
-The pure-math crates (`numenomics-core`, `numenomics-diag`, and `numenomics-algo` with `default-features = false`) compile cleanly to `wasm32-unknown-unknown`:
+Pure-math crates (`numenomics-core`, `numenomics-diag`, and `numenomics-algo` with `--no-default-features`) compile to `wasm32-unknown-unknown`:
 
 ```bash
 cargo check -p numenomics-wasm --target wasm32-unknown-unknown
@@ -84,36 +246,35 @@ cargo check -p numenomics-wasm --target wasm32-unknown-unknown
 
 ---
 
-## Included Algorithms & Diagnostics
+## Algorithms & Diagnostics
 
 | Algorithm / Module | Crate | Purpose |
 | :--- | :--- | :--- |
 | **Multi-Chain NUTS** | `numenomics-algo` | Adaptive Hamiltonian Monte Carlo with step-size & mass-matrix adaptation |
-| **Jet-Sheaf Atlas** | `numenomics-algo` | Partition-of-unity local charts with RQMC radial Halley proposals & unbiased evidence |
+| **Jet-Sheaf Atlas** | `numenomics-algo` | Partition-of-unity local charts with 4th-order Taylor jets & radial Student-$t$ proposals |
+| **Spatial-JIT Krylov–Magnus** | `numenomics-gpu` | Exponential-integrator Hamiltonian dynamics over HVP evaluators |
+| **Bayes-AFL** | `numenomics-algo` | Coverage-guided pushforward diffeomorphism fuzzer & `ddmin` shrinker for Bayesian samplers |
 | **Lévy-Curl Transport** | `numenomics-algo` | Annealed heavy-tailed $\alpha$-stable transport with divergence-free curl gauge |
-| **Polished Black-Box INLA** | `numenomics-algo` | Laplace/Schur approximation with importance & IMH polishing |
-| **Coalescence Unbiased HMC** | `numenomics-algo` | Coupled $L$-lag HMC + reflection-maximal MALA with Glynn–Rhee unbiased estimation |
-| **CROWN-OS\* Certified Sampler** | `numenomics-algo` + `core::cert` | Adaptive branch-and-bound exact i.i.d. sampling with independently verified evidence bounds |
-| **Stein-SOS Certificates** | `numenomics-algo` + `core::cert` | Dyadic certificate verification for expectation bounds |
+| **CROWN-OS\* Certified Sampler** | `numenomics-algo` + `core::cert` | Adaptive branch-and-bound exact i.i.d. sampling with verified evidence bounds |
 | **FEP Model Graph** | `numenomics-algo` | Multi-model free-energy perturbation evidence graph |
+| **Compiler-Pass Reparameterization** | `numenomics-algo` | White-box DAG funnel/ridge detection & invertible triangular flattening for HMC/NUTS |
+| **Polished Black-Box INLA** | `numenomics-algo` | Laplace/Schur approximation with importance & IMH polishing |
+| **Stein-SOS Certificates** | `numenomics-algo` + `core::cert` | Dyadic certificate verification for expectation bounds |
+| **Coalescence Unbiased HMC** | `numenomics-algo` | Coupled $L$-lag HMC + reflection-maximal MALA with Glynn–Rhee unbiased estimation |
+| **Speculative Parallel-in-Time HMC** | `numenomics-gpu` | Parallel-in-time speculative leapfrog verification + Vulkan compute kernels |
+| **Aegis-ABI** | `numenomics-algo` | Prior-disentangled amortized inference, local certification, self-healing calibration & Hodge model comparison |
 | **Single-Pass GenBayes MBAR** | `numenomics-algo` | Generalized Bayes multi-state Bennett acceptance ratio |
-| **Speculative Parallel-in-Time HMC** | `numenomics-gpu` | Parallel-in-time speculative leapfrog verification over batch evaluators (plus standalone Vulkan Gaussian compute kernels under `--features vulkan`) |
-| **Spatial-JIT Krylov–Magnus** | `numenomics-gpu` | Exponential-integrator Hamiltonian dynamics over HVP evaluators with mixed-precision draft verification |
 | **HZ-PSIS, Rank-$\hat{R}$, Bulk/Tail ESS** | `numenomics-diag` | Pareto-smoothed importance sampling tail index & finite-sample chain diagnostics |
 
----
+## Workspace Crates
 
-## Workspace Layout
-
-- `crates/numenomics-core` — Oracle traits (`DensityOracle`, `SyncOracle`, `SimulatorOracle`), bound plan validation (`PreparedRun` / `PreparedParallelRun`), `Philox-4x32-10` RNG, result types, and sealed pure-Rust certificate verifiers (`numenomics-core::cert`).
+- `crates/numenomics-core` — Oracle traits (`DensityOracle`, `SyncOracle`, `SimulatorOracle`), plan validation (`PreparedRun` / `PreparedParallelRun`), `Philox-4x32-10` RNG, result types, and pure-Rust certificate verifiers (`numenomics-core::cert`).
 - `crates/numenomics-diag` — Empirical convergence and tail diagnostics (`HzPsis`, rank-normalized split-$\hat{R}$, bulk/tail ESS).
-- `crates/numenomics-algo` — Native Rayon-parallel CPU inference algorithms (`default = ["parallel"]`; opt-out with `default-features = false` for `wasm32`).
-- `crates/numenomics-gpu` — Vendor-neutral Vulkan (`wgpu` + `SHADER_F64`) compute kernels with automatic CPU fallback.
-- `crates/numenomics-stan` — BridgeStan C ABI adapter + process-isolated `numenomics-stan-worker` for non-thread-safe Stan libraries.
-- `crates/numenomics-engine` — Unified native Rust facade.
+- `crates/numenomics-algo` — Native Rayon-parallel CPU inference algorithms (`default = ["parallel"]`; opt-out with `--no-default-features` for `wasm32`).
+- `crates/numenomics-gpu` — Vulkan (`wgpu` + `SHADER_F64`) compute kernels with automatic CPU fallback.
+- `crates/numenomics-stan` — BridgeStan C ABI adapter + process-isolated `numenomics-stan-worker`.
+- `crates/numenomics-engine` — Unified native Rust facade and runnable examples.
 - `bindings/` — Language bindings for Python (`numenomics-py`), R (`numenomics-r`), C/Julia (`numenomics-ffi`, `julia/Numenomics.jl`), and WebAssembly (`numenomics-wasm`).
-
----
 
 ## Build & Test
 
@@ -128,8 +289,6 @@ cargo check -p numenomics-wasm --target wasm32-unknown-unknown
 # Vulkan GPU backend
 cargo test -p numenomics-gpu --features vulkan
 ```
-
-See [ARCHITECTURE.md](ARCHITECTURE.md), [GLOSSARY.md](GLOSSARY.md), and [docs/adr/](docs/adr/) for design internals and ADRs.
 
 ## License
 

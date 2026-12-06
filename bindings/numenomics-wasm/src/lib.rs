@@ -9,7 +9,9 @@ use numenomics_algo::coalescence::{CoalescenceConfig, run_coalescence_local};
 use numenomics_algo::importance::{ImportanceConfig, ProposalDist, run_importance_local};
 use numenomics_algo::jet_sheaf::{JetSheafConfig, run_jet_sheaf_fd_fallback, run_jet_sheaf_local};
 use numenomics_algo::nuts::run_nuts_local;
-use numenomics_core::golden::{CorrelatedGaussian, NealsFunnel, Rosenbrock2D, StandardNormal, StudentT};
+use numenomics_core::golden::{
+    CorrelatedGaussian, NealsFunnel, Rosenbrock2D, StandardNormal, StudentT,
+};
 use numenomics_core::oracle::{CapabilitySet, DensityOracle, GradEvaluator, OracleError};
 use numenomics_core::plan::{
     ExecutionDevice, ExecutionPrecision, InferencePlan, OutputRequest, PlanValidationError,
@@ -154,10 +156,7 @@ fn serialize_coalescence_result(res: &InferenceResult) -> Result<String, String>
     serde_json::to_string(&payload).map_err(|e| e.to_string())
 }
 
-fn run_nuts_for_oracle<'o, O>(
-    oracle: &'o O,
-    plan: &InferencePlan,
-) -> Result<String, String>
+fn run_nuts_for_oracle<'o, O>(oracle: &'o O, plan: &InferencePlan) -> Result<String, String>
 where
     O: DensityOracle,
     O::Evaluator<'o>: GradEvaluator,
@@ -195,7 +194,8 @@ pub fn validate_and_run_nuts_json(
             if dim != 2 {
                 return Err("correlated_gaussian demo requires dim == 2".to_owned());
             }
-            let target = CorrelatedGaussian::bivariate([0.0, 0.0], 0.7).map_err(|e| e.to_string())?;
+            let target =
+                CorrelatedGaussian::bivariate([0.0, 0.0], 0.7).map_err(|e| e.to_string())?;
             run_nuts_for_oracle(&target, &plan)
         }
         "student_t" => {
@@ -486,13 +486,13 @@ mod tests {
 
     #[test]
     fn wasm_weighted_result_rejects_all_zero_mass_weights() {
-        use std::sync::Arc;
         use numenomics_core::cert::GuaranteeLevel;
         use numenomics_core::plan::DeviceProfile;
         use numenomics_core::result::{
             TailIndexOutcome, TailIndexQuality, WeightedParticlesArchive,
         };
         use numenomics_core::rng::RNG_SPEC_ID;
+        use std::sync::Arc;
 
         let prov = RunProvenance {
             method_name: "IS".to_owned(),

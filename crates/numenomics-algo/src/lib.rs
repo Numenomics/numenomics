@@ -9,7 +9,10 @@
 
 mod math;
 
+pub mod aegis_abi;
+pub mod bayes_afl;
 pub mod coalescence;
+pub mod compiler_reparam;
 pub mod crown_os;
 pub mod fep_graph;
 pub mod genbayes;

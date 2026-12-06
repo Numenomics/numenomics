@@ -267,7 +267,9 @@ fn snis_recovers_exact_log_evidence_of_standard_normal_3d_with_hz_psis() {
     let ResultPayload::WeightedParticles { data, diagnostics } = res.payload() else {
         panic!("expected WeightedParticles");
     };
-    let log_z = data.log_evidence_est.expect("Exact target must report log Z");
+    let log_z = data
+        .log_evidence_est
+        .expect("Exact target must report log Z");
     // True log Z of StandardNormal(3) is exactly 0.0.
     assert!(log_z.abs() < 0.06, "expected log Z ~ 0.0, got {log_z}");
     assert!(matches!(diagnostics.tail_index, TailIndexOutcome::Finite(k) if k < 0.5));
@@ -307,7 +309,10 @@ fn paper01_jet_sheaf_recovers_standard_normal_and_rosenbrock() {
     for (i, &m) in means.iter().enumerate() {
         assert!(m.abs() < 0.15, "StandardNormal jet-sheaf mean[{i}]={m}");
     }
-    assert!(matches!(diagnostics.tail_index, TailIndexOutcome::Finite(_)));
+    assert!(matches!(
+        diagnostics.tail_index,
+        TailIndexOutcome::Finite(_)
+    ));
     let log_z = data.log_evidence_est.expect("Exact target reports log Z");
     assert!(log_z.abs() < 0.15, "StandardNormal jet-sheaf log Z={log_z}");
 
@@ -324,11 +329,13 @@ fn paper01_jet_sheaf_recovers_standard_normal_and_rosenbrock() {
         ..JetSheafConfig::default()
     };
     let rb_res = run_jet_sheaf_fd_fallback(rb_prepared, &rb_cfg).unwrap();
-    assert!(rb_res
-        .provenance()
-        .notes
-        .iter()
-        .any(|n| n.contains("FiniteDifference")));
+    assert!(
+        rb_res
+            .provenance()
+            .notes
+            .iter()
+            .any(|n| n.contains("FiniteDifference"))
+    );
     let ResultPayload::WeightedParticles {
         data: rb_data,
         diagnostics: rb_diag,
@@ -400,17 +407,16 @@ fn paper08_polished_inla_4d_correlated_gaussian_with_supplied_partition() {
     // P = [[2.0, -0.4, 0.0, -0.3], [-0.4, 2.0, -0.4, -0.2], [0.0, -0.4, 2.0, -0.3], [-0.3, -0.2, -0.3, 1.5]]
     let mean = vec![0.5, -0.5, 0.25, 1.0];
     let prec = vec![
-        2.0, -0.4, 0.0, -0.3,
-        -0.4, 2.0, -0.4, -0.2,
-        0.0, -0.4, 2.0, -0.3,
-        -0.3, -0.2, -0.3, 1.5,
+        2.0, -0.4, 0.0, -0.3, -0.4, 2.0, -0.4, -0.2, 0.0, -0.4, 2.0, -0.3, -0.3, -0.2, -0.3, 1.5,
     ];
     // Compute exact log_det_prec via Cholesky check (approx 2.288; exact value only shifts log Z).
     let target = CorrelatedGaussian::from_precision(mean.clone(), prec, 2.288).unwrap();
     let plan = InferencePlan {
         method_name: "Polished-INLA".to_owned(),
         output_request: OutputRequest::WeightedImportance,
-        required_capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD | CapabilitySet::HESSIAN,
+        required_capabilities: CapabilitySet::LOG_DENSITY
+            | CapabilitySet::GRAD
+            | CapabilitySet::HESSIAN,
         execution_precision: ExecutionPrecision::Fp64,
         requires_continuous_lebesgue: true,
         requires_unconstrained_jacobian: true,
@@ -453,11 +459,13 @@ fn paper08_polished_inla_4d_correlated_gaussian_with_supplied_partition() {
     let fd_prepared = fd_plan.prepare(&target, &ExecutionDevice::cpu()).unwrap();
     let fd_cfg = PolishedInlaConfig::default();
     let fd_res = run_polished_inla_local(fd_prepared, &fd_cfg).unwrap();
-    assert!(fd_res
-        .provenance()
-        .notes
-        .iter()
-        .any(|n| n.contains("FiniteDiffHeuristic")));
+    assert!(
+        fd_res
+            .provenance()
+            .notes
+            .iter()
+            .any(|n| n.contains("FiniteDiffHeuristic"))
+    );
 }
 
 // ============================================================================
@@ -465,6 +473,7 @@ fn paper08_polished_inla_4d_correlated_gaussian_with_supplied_partition() {
 // ============================================================================
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn paper10_coalescence_exact_meeting_unbiased_mean_and_streaming_stored_equivalence() {
     let target = StandardNormal::new(2);
     let plan = InferencePlan {
@@ -523,12 +532,13 @@ fn paper10_coalescence_exact_meeting_unbiased_mean_and_streaming_stored_equivale
     assert_eq!(data.completion_status, CompletionStatus::AllMet);
     assert!(diagnostics.all_met);
     assert_eq!(diagnostics.n_censored, 0);
-    let mean = diagnostics.estimate_mean.expect("AllMet must have Some(estimate_mean)");
-    let se = diagnostics.replicate_se.expect("AllMet with 64 replicates must have Some(replicate_se)");
-    assert!(
-        mean.abs() < 3.5 * se + 0.05,
-        "mean={mean}, se={se}"
-    );
+    let mean = diagnostics
+        .estimate_mean
+        .expect("AllMet must have Some(estimate_mean)");
+    let se = diagnostics
+        .replicate_se
+        .expect("AllMet with 64 replicates must have Some(replicate_se)");
+    assert!(mean.abs() < 3.5 * se + 0.05, "mean={mean}, se={se}");
 
     // 6c. Verify explicit censoring honesty when max_steps is too small to meet:
     // MUST preserve ResumablePairState and NEVER emit a biased unbiased-mean/SE!
@@ -542,7 +552,9 @@ fn paper10_coalescence_exact_meeting_unbiased_mean_and_streaming_stored_equivale
     };
     let mut small_plan = plan;
     small_plan.n_draws = 6;
-    let prepared_cens = small_plan.prepare(&target, &ExecutionDevice::cpu()).unwrap();
+    let prepared_cens = small_plan
+        .prepare(&target, &ExecutionDevice::cpu())
+        .unwrap();
     let cens_res = run_coalescence_local(prepared_cens, &tiny_cfg, |x| x[0]).unwrap();
     let ResultPayload::SignedUnbiasedEstimate {
         data: c_data,
@@ -557,8 +569,14 @@ fn paper10_coalescence_exact_meeting_unbiased_mean_and_streaming_stored_equivale
     ));
     assert!(!c_diag.all_met);
     assert_eq!(c_data.replicates.len(), 6);
-    assert!(c_diag.estimate_mean.is_none(), "censored run must NOT emit biased estimate_mean");
-    assert!(c_diag.replicate_se.is_none(), "censored run must NOT emit biased replicate_se");
+    assert!(
+        c_diag.estimate_mean.is_none(),
+        "censored run must NOT emit biased estimate_mean"
+    );
+    assert!(
+        c_diag.replicate_se.is_none(),
+        "censored run must NOT emit biased replicate_se"
+    );
     assert_eq!(
         c_data.resumable_states.len(),
         c_diag.n_censored,
@@ -710,7 +728,9 @@ fn nuts_rejects_zero_max_tree_depth_and_known_relative_omits_absolute_evidence()
     // KnownRelative normalization provenance must NOT populate absolute log_evidence_est!
     let rel_oracle = KnownRelativeOracle(StandardNormal::new(2));
     let is_plan = InferencePlan::weighted_importance(40, 11);
-    let prep_rel = is_plan.prepare(&rel_oracle, &ExecutionDevice::cpu()).unwrap();
+    let prep_rel = is_plan
+        .prepare(&rel_oracle, &ExecutionDevice::cpu())
+        .unwrap();
     let res_rel = run_importance_defensive(prep_rel).unwrap();
     let ResultPayload::WeightedParticles { data, .. } = res_rel.payload() else {
         panic!("expected WeightedParticles");

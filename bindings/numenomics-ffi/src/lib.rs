@@ -1,6 +1,6 @@
 //! Layer 4 (`numenomics-ffi`): Panic-safe C ABI for Julia, C/C++, and foreign host runtimes.
 //!
-//! Implements the complete C ABI safety contract from `ARCHITECTURE.md` §5.2:
+//! Implements the complete C ABI safety contract:
 //! - Nullable function pointer slots (`Option<unsafe extern "C" fn(...)>`) in `NumenomicsOracleVTable`
 //! - Strict sized-prefix reading (`struct_size` before `abi_version` and versioned fields)
 //! - `retain_context` invoked before handle creation; failure returns `NUMENOMICS_ERR_RETAIN_FAILED`
@@ -212,8 +212,9 @@ pub struct NumenomicsError {
 fn write_error(out_err: *mut *mut NumenomicsError, code: c_int, msg: impl Into<String>) -> c_int {
     if !out_err.is_null() {
         let raw_msg = msg.into().replace('\0', " ");
-        let cstr = CString::new(raw_msg)
-            .unwrap_or_else(|_| CString::new("numenomics error").expect("static string has no NUL"));
+        let cstr = CString::new(raw_msg).unwrap_or_else(|_| {
+            CString::new("numenomics error").expect("static string has no NUL")
+        });
         let boxed = Box::new(NumenomicsError {
             code,
             message: cstr,
@@ -382,7 +383,12 @@ fn decode_err_buf(err_buf: &[u8], err_written: usize) -> String {
     String::from_utf8_lossy(trimmed).into_owned()
 }
 
-fn map_eval_status(status: c_int, lp: f64, err_buf: &[u8], err_written: usize) -> Result<EvalOutcome<f64>, OracleError> {
+fn map_eval_status(
+    status: c_int,
+    lp: f64,
+    err_buf: &[u8],
+    err_written: usize,
+) -> Result<EvalOutcome<f64>, OracleError> {
     match status {
         NUMENOMICS_EVAL_OK => {
             if lp.is_finite() {
@@ -669,7 +675,8 @@ fn validate_and_register_vtable(
     }
     let Some(log_density) = vtable.log_density else {
         return Err(OracleError::MalformedVTable {
-            detail: "LOG_DENSITY capability advertised, but log_density callback is null".to_owned(),
+            detail: "LOG_DENSITY capability advertised, but log_density callback is null"
+                .to_owned(),
         });
     };
 
@@ -701,7 +708,8 @@ fn validate_and_register_vtable(
     }
 
     let owner_thread = std::thread::current().id();
-    let serialize_lock = (affinity == ExecutionAffinity::AnyThreadSerialized).then(|| Mutex::new(()));
+    let serialize_lock =
+        (affinity == ExecutionAffinity::AnyThreadSerialized).then(|| Mutex::new(()));
     let guard = Arc::new(FfiContextGuard {
         context: vtable.context,
         release_context,
@@ -726,7 +734,8 @@ fn validate_and_register_vtable(
         } else {
             None
         },
-        hessian_source: if caps.contains(CapabilitySet::HESSIAN) || caps.contains(CapabilitySet::HVP)
+        hessian_source: if caps.contains(CapabilitySet::HESSIAN)
+            || caps.contains(CapabilitySet::HVP)
         {
             Some(DerivativeSource::ExactAd)
         } else {
@@ -985,19 +994,18 @@ pub unsafe extern "C" fn numenomics_run_nuts(
         let plan = InferencePlan::nuts(n_chains, n_warmup, n_draws, seed);
         let config = NutsConfig::default();
 
-        let inference_result = if inner.guard.affinity == ExecutionAffinity::ConcurrentWorkers
-            && n_chains > 1
-        {
-            match plan.prepare_parallel(&adapter, &device) {
-                Ok(prepared) => run_nuts_parallel(prepared, &config),
-                Err(e) => return write_error(out_err, plan_error_code(&e), e.to_string()),
-            }
-        } else {
-            match plan.prepare(&adapter, &device) {
-                Ok(prepared) => run_nuts_local_with_config(prepared, &config),
-                Err(e) => return write_error(out_err, plan_error_code(&e), e.to_string()),
-            }
-        };
+        let inference_result =
+            if inner.guard.affinity == ExecutionAffinity::ConcurrentWorkers && n_chains > 1 {
+                match plan.prepare_parallel(&adapter, &device) {
+                    Ok(prepared) => run_nuts_parallel(prepared, &config),
+                    Err(e) => return write_error(out_err, plan_error_code(&e), e.to_string()),
+                }
+            } else {
+                match plan.prepare(&adapter, &device) {
+                    Ok(prepared) => run_nuts_local_with_config(prepared, &config),
+                    Err(e) => return write_error(out_err, plan_error_code(&e), e.to_string()),
+                }
+            };
 
         match inference_result {
             Ok(result) => {

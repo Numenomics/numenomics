@@ -7,9 +7,10 @@ use std::path::Path;
 use numenomics_stan::abi::{BridgeStanError, BridgeStanLibrary, BridgeStanModel};
 use numenomics_stan::sha256::sha256_file_hex;
 use numenomics_stan::worker::{
-    WORKER_PROTOCOL_VERSION, WireEvalOutcome, WorkerHandshakeRequest, WorkerHandshakeResponse,
-    WorkerRequest, WorkerResponse, compute_data_json_sha256, compute_param_names_hash,
-    decode_f64_bits, encode_f64_bits,
+    BinaryCursor, WORKER_PROTOCOL_VERSION, WorkerError, WorkerHandshakeRequest,
+    WorkerHandshakeResponse, WorkerRequest, WorkerResponse, begin_binary_frame,
+    compute_data_json_sha256, compute_param_names_hash, finish_and_write_binary_frame,
+    push_f64_slice, push_str, read_binary_frame, wire_op,
 };
 
 struct ActiveModel {
@@ -18,14 +19,22 @@ struct ActiveModel {
     jacobian: bool,
 }
 
-fn classify_lp(lp: f64) -> WireEvalOutcome<u64> {
-    if lp.is_finite() {
-        WireEvalOutcome::Finite(lp.to_bits())
-    } else if lp == f64::NEG_INFINITY {
-        WireEvalOutcome::OutsideSupport
-    } else {
-        WireEvalOutcome::NonFiniteOutput {
-            detail: format!("log_density returned non-finite value {lp}"),
+struct WorkerScratch {
+    theta: Vec<f64>,
+    v: Vec<f64>,
+    grad: Vec<f64>,
+    hess: Vec<f64>,
+    out: Vec<f64>,
+}
+
+impl WorkerScratch {
+    fn new(dim: usize) -> Self {
+        Self {
+            theta: Vec::with_capacity(dim),
+            v: Vec::with_capacity(dim),
+            grad: vec![0.0_f64; dim],
+            hess: Vec::new(),
+            out: Vec::with_capacity(dim),
         }
     }
 }
@@ -34,12 +43,38 @@ fn all_finite(xs: &[f64]) -> bool {
     xs.iter().all(|x| x.is_finite())
 }
 
-fn map_eval_error(err: BridgeStanError) -> WorkerResponse {
+fn encode_eval_error(tx_buf: &mut Vec<u8>, err: BridgeStanError) -> Result<(), WorkerError> {
     match err {
-        BridgeStanError::EvaluationFailed(message) => WorkerResponse::DomainError { message },
-        other => WorkerResponse::Error {
-            message: other.to_string(),
-        },
+        BridgeStanError::EvaluationFailed(message) => {
+            begin_binary_frame(tx_buf, wire_op::RESP_DOMAIN_ERROR);
+            push_str(tx_buf, &message)
+        }
+        other => {
+            begin_binary_frame(tx_buf, wire_op::RESP_ERROR);
+            push_str(tx_buf, &other.to_string())
+        }
+    }
+}
+
+fn encode_protocol_error(tx_buf: &mut Vec<u8>, message: &str) -> Result<(), WorkerError> {
+    begin_binary_frame(tx_buf, wire_op::RESP_ERROR);
+    push_str(tx_buf, message)
+}
+
+fn encode_scalar_lp_outcome(tx_buf: &mut Vec<u8>, lp: f64) -> Result<(), WorkerError> {
+    if lp.is_finite() {
+        tx_buf.push(wire_op::OUTCOME_FINITE);
+        tx_buf.extend_from_slice(&lp.to_le_bytes());
+        Ok(())
+    } else if lp == f64::NEG_INFINITY {
+        tx_buf.push(wire_op::OUTCOME_OUTSIDE_SUPPORT);
+        Ok(())
+    } else {
+        tx_buf.push(wire_op::OUTCOME_NON_FINITE);
+        push_str(
+            tx_buf,
+            &format!("log_density returned non-finite value {lp}"),
+        )
     }
 }
 
@@ -88,17 +123,17 @@ fn handle_handshake(
     ))
 }
 
-fn write_response<W: Write>(out: &mut BufWriter<W>, resp: &WorkerResponse) -> io::Result<()> {
+fn write_json_response<W: Write>(out: &mut BufWriter<W>, resp: &WorkerResponse) -> io::Result<()> {
     serde_json::to_writer(&mut *out, resp).map_err(io::Error::other)?;
     out.write_all(b"\n")?;
     out.flush()
 }
 
-/// Duplicate fd 1 (`stdout`) as the dedicated JSON-lines protocol stream and redirect
+/// Duplicate fd 1 (`stdout`) as the dedicated protocol stream and redirect
 /// fd 1 to fd 2 (`stderr`) BEFORE loading or evaluating any Stan model.
 ///
 /// This ensures any Stan `print(...)` writing to C `stdout` goes safely to `stderr`
-/// and can never corrupt JSON-lines protocol framing.
+/// and can never corrupt protocol framing.
 #[cfg(unix)]
 fn claim_protocol_stdout() -> io::Result<std::fs::File> {
     use std::os::unix::io::FromRawFd;
@@ -128,215 +163,234 @@ fn claim_protocol_stdout() -> io::Result<std::fs::File> {
     Ok(unsafe { std::fs::File::from_raw_fd(proto_fd) })
 }
 
-fn handle_request(state: &mut Option<ActiveModel>, req: WorkerRequest) -> (WorkerResponse, bool) {
-    match req {
-        WorkerRequest::Handshake(hs) => match handle_handshake(&hs) {
-            Ok((active, ack)) => {
-                *state = Some(active);
-                (WorkerResponse::HandshakeAck(ack), false)
-            }
-            Err(message) => (WorkerResponse::Error { message }, false),
-        },
-        WorkerRequest::Shutdown => (WorkerResponse::ShutdownAck, true),
-        other => {
-            let Some(active) = state.as_ref() else {
-                return (
-                    WorkerResponse::Error {
-                        message: "worker received evaluation request before handshake".to_owned(),
-                    },
-                    false,
-                );
-            };
-            let resp = dispatch_eval(active, other);
-            (resp, false)
-        }
-    }
-}
-
 #[allow(clippy::too_many_lines)]
-fn dispatch_eval(active: &ActiveModel, req: WorkerRequest) -> WorkerResponse {
+fn dispatch_binary_request(
+    active: &ActiveModel,
+    scratch: &mut WorkerScratch,
+    payload: &[u8],
+    tx_buf: &mut Vec<u8>,
+) -> Result<bool, WorkerError> {
     let dim = active.model.unc_dim();
-    match req {
-        WorkerRequest::LogDensity { theta_bits } => {
-            let theta = decode_f64_bits(&theta_bits);
-            match active.model.log_density(&theta, active.propto, active.jacobian) {
-                Ok(lp) => WorkerResponse::LogDensity(classify_lp(lp)),
-                Err(e) => map_eval_error(e),
-            }
+    let mut cur = BinaryCursor::new(payload);
+    let op = cur.read_u8()?;
+
+    match op {
+        wire_op::REQ_SHUTDOWN => {
+            begin_binary_frame(tx_buf, wire_op::RESP_SHUTDOWN_ACK);
+            return Ok(true);
         }
-        WorkerRequest::LogDensityGrad { theta_bits } => {
-            let theta = decode_f64_bits(&theta_bits);
-            let mut grad = vec![0.0_f64; dim];
+        wire_op::REQ_LOG_DENSITY => {
+            cur.read_f64_into(&mut scratch.theta)?;
             match active
                 .model
-                .log_density_gradient(&theta, active.propto, active.jacobian, &mut grad)
+                .log_density(&scratch.theta, active.propto, active.jacobian)
             {
-                Ok(lp) => match classify_lp(lp) {
-                    WireEvalOutcome::Finite(v) => {
-                        if all_finite(&grad) {
-                            WorkerResponse::LogDensityGrad(WireEvalOutcome::Finite((
-                                v,
-                                encode_f64_bits(&grad),
-                            )))
-                        } else {
-                            WorkerResponse::LogDensityGrad(WireEvalOutcome::NonFiniteOutput {
-                                detail: "gradient contains non-finite values".to_owned(),
-                            })
-                        }
-                    }
-                    WireEvalOutcome::OutsideSupport => {
-                        WorkerResponse::LogDensityGrad(WireEvalOutcome::OutsideSupport)
-                    }
-                    WireEvalOutcome::NonFiniteOutput { detail } => {
-                        WorkerResponse::LogDensityGrad(WireEvalOutcome::NonFiniteOutput { detail })
-                    }
-                },
-                Err(e) => map_eval_error(e),
+                Ok(lp) => {
+                    begin_binary_frame(tx_buf, wire_op::RESP_LOG_DENSITY);
+                    encode_scalar_lp_outcome(tx_buf, lp)?;
+                }
+                Err(e) => encode_eval_error(tx_buf, e)?,
             }
         }
-        WorkerRequest::LogDensityHessian { theta_bits } => {
-            let theta = decode_f64_bits(&theta_bits);
-            let mut grad = vec![0.0_f64; dim];
-            let mut hess = vec![0.0_f64; dim.saturating_mul(dim)];
-            match active.model.log_density_hessian(
-                &theta,
+        wire_op::REQ_LOG_DENSITY_GRAD => {
+            cur.read_f64_into(&mut scratch.theta)?;
+            scratch.grad.resize(dim, 0.0);
+            match active.model.log_density_gradient(
+                &scratch.theta,
                 active.propto,
                 active.jacobian,
-                &mut grad,
-                &mut hess,
+                &mut scratch.grad,
             ) {
-                Ok(lp) => match classify_lp(lp) {
-                    WireEvalOutcome::Finite(v) => {
-                        if all_finite(&grad) && all_finite(&hess) {
-                            WorkerResponse::LogDensityHessian(WireEvalOutcome::Finite((
-                                v,
-                                encode_f64_bits(&grad),
-                                encode_f64_bits(&hess),
-                            )))
+                Ok(lp) => {
+                    begin_binary_frame(tx_buf, wire_op::RESP_LOG_DENSITY_GRAD);
+                    if lp.is_finite() {
+                        if all_finite(&scratch.grad) {
+                            tx_buf.push(wire_op::OUTCOME_FINITE);
+                            tx_buf.extend_from_slice(&lp.to_le_bytes());
+                            push_f64_slice(tx_buf, &scratch.grad)?;
                         } else {
-                            WorkerResponse::LogDensityHessian(WireEvalOutcome::NonFiniteOutput {
-                                detail: "gradient or hessian contains non-finite values".to_owned(),
-                            })
+                            tx_buf.push(wire_op::OUTCOME_NON_FINITE);
+                            push_str(tx_buf, "gradient contains non-finite values")?;
                         }
+                    } else if lp == f64::NEG_INFINITY {
+                        tx_buf.push(wire_op::OUTCOME_OUTSIDE_SUPPORT);
+                    } else {
+                        tx_buf.push(wire_op::OUTCOME_NON_FINITE);
+                        push_str(
+                            tx_buf,
+                            &format!("log_density returned non-finite value {lp}"),
+                        )?;
                     }
-                    WireEvalOutcome::OutsideSupport => {
-                        WorkerResponse::LogDensityHessian(WireEvalOutcome::OutsideSupport)
-                    }
-                    WireEvalOutcome::NonFiniteOutput { detail } => {
-                        WorkerResponse::LogDensityHessian(WireEvalOutcome::NonFiniteOutput {
-                            detail,
-                        })
-                    }
-                },
-                Err(e) => map_eval_error(e),
+                }
+                Err(e) => encode_eval_error(tx_buf, e)?,
             }
         }
-        WorkerRequest::LogDensityHvp { theta_bits, v_bits } => {
-            let theta = decode_f64_bits(&theta_bits);
-            let v = decode_f64_bits(&v_bits);
-            let mut hvp = vec![0.0_f64; dim];
-            match active
-                .model
-                .log_density_hvp(&theta, &v, active.propto, active.jacobian, &mut hvp)
-            {
-                Ok(lp) => match classify_lp(lp) {
-                    WireEvalOutcome::Finite(val) => {
-                        if all_finite(&hvp) {
-                            WorkerResponse::LogDensityHvp(WireEvalOutcome::Finite((
-                                val,
-                                encode_f64_bits(&hvp),
-                            )))
+        wire_op::REQ_LOG_DENSITY_HESSIAN => {
+            cur.read_f64_into(&mut scratch.theta)?;
+            scratch.grad.resize(dim, 0.0);
+            scratch.hess.resize(dim.saturating_mul(dim), 0.0);
+            match active.model.log_density_hessian(
+                &scratch.theta,
+                active.propto,
+                active.jacobian,
+                &mut scratch.grad,
+                &mut scratch.hess,
+            ) {
+                Ok(lp) => {
+                    begin_binary_frame(tx_buf, wire_op::RESP_LOG_DENSITY_HESSIAN);
+                    if lp.is_finite() {
+                        if all_finite(&scratch.grad) && all_finite(&scratch.hess) {
+                            tx_buf.push(wire_op::OUTCOME_FINITE);
+                            tx_buf.extend_from_slice(&lp.to_le_bytes());
+                            push_f64_slice(tx_buf, &scratch.grad)?;
+                            push_f64_slice(tx_buf, &scratch.hess)?;
                         } else {
-                            WorkerResponse::LogDensityHvp(WireEvalOutcome::NonFiniteOutput {
-                                detail: "hvp contains non-finite values".to_owned(),
-                            })
+                            tx_buf.push(wire_op::OUTCOME_NON_FINITE);
+                            push_str(tx_buf, "gradient or hessian contains non-finite values")?;
                         }
+                    } else if lp == f64::NEG_INFINITY {
+                        tx_buf.push(wire_op::OUTCOME_OUTSIDE_SUPPORT);
+                    } else {
+                        tx_buf.push(wire_op::OUTCOME_NON_FINITE);
+                        push_str(
+                            tx_buf,
+                            &format!("log_density returned non-finite value {lp}"),
+                        )?;
                     }
-                    WireEvalOutcome::OutsideSupport => {
-                        WorkerResponse::LogDensityHvp(WireEvalOutcome::OutsideSupport)
-                    }
-                    WireEvalOutcome::NonFiniteOutput { detail } => {
-                        WorkerResponse::LogDensityHvp(WireEvalOutcome::NonFiniteOutput { detail })
-                    }
-                },
-                Err(e) => map_eval_error(e),
+                }
+                Err(e) => encode_eval_error(tx_buf, e)?,
             }
         }
-        WorkerRequest::LogDensityBatch {
-            states_flat_bits,
-            n_states,
-        } => {
-            let states_flat = decode_f64_bits(&states_flat_bits);
-            if states_flat.len() != n_states.saturating_mul(dim) {
-                return WorkerResponse::Error {
-                    message: format!(
-                        "batch states_flat len {} != n_states ({n_states}) * dim ({dim})",
-                        states_flat.len()
-                    ),
-                };
+        wire_op::REQ_LOG_DENSITY_HVP => {
+            cur.read_f64_into(&mut scratch.theta)?;
+            cur.read_f64_into(&mut scratch.v)?;
+            scratch.grad.resize(dim, 0.0);
+            match active.model.log_density_hvp(
+                &scratch.theta,
+                &scratch.v,
+                active.propto,
+                active.jacobian,
+                &mut scratch.grad,
+            ) {
+                Ok(lp) => {
+                    begin_binary_frame(tx_buf, wire_op::RESP_LOG_DENSITY_HVP);
+                    if lp.is_finite() {
+                        if all_finite(&scratch.grad) {
+                            tx_buf.push(wire_op::OUTCOME_FINITE);
+                            tx_buf.extend_from_slice(&lp.to_le_bytes());
+                            push_f64_slice(tx_buf, &scratch.grad)?;
+                        } else {
+                            tx_buf.push(wire_op::OUTCOME_NON_FINITE);
+                            push_str(tx_buf, "hvp contains non-finite values")?;
+                        }
+                    } else if lp == f64::NEG_INFINITY {
+                        tx_buf.push(wire_op::OUTCOME_OUTSIDE_SUPPORT);
+                    } else {
+                        tx_buf.push(wire_op::OUTCOME_NON_FINITE);
+                        push_str(
+                            tx_buf,
+                            &format!("log_density returned non-finite value {lp}"),
+                        )?;
+                    }
+                }
+                Err(e) => encode_eval_error(tx_buf, e)?,
             }
-            let mut outcomes = Vec::with_capacity(n_states);
+        }
+        wire_op::REQ_LOG_DENSITY_BATCH => {
+            let n_states_u32 = cur.read_u32()?;
+            let n_states = usize::try_from(n_states_u32)
+                .map_err(|_| WorkerError::RemoteError("batch n_states overflow".to_owned()))?;
+            cur.read_f64_into(&mut scratch.theta)?;
+            if scratch.theta.len() != n_states.saturating_mul(dim) {
+                let msg = format!(
+                    "batch states_flat len {} != n_states ({n_states}) * dim ({dim})",
+                    scratch.theta.len()
+                );
+                encode_protocol_error(tx_buf, &msg)?;
+                return Ok(false);
+            }
+            begin_binary_frame(tx_buf, wire_op::RESP_LOG_DENSITY_BATCH);
+            tx_buf.extend_from_slice(&n_states_u32.to_le_bytes());
             for i in 0..n_states {
                 let start = i * dim;
-                let theta = &states_flat[start..start + dim];
+                let theta = &scratch.theta[start..start + dim];
                 match active
                     .model
                     .log_density(theta, active.propto, active.jacobian)
                 {
-                    Ok(lp) => outcomes.push(classify_lp(lp)),
-                    Err(e) => return map_eval_error(e),
+                    Ok(lp) => encode_scalar_lp_outcome(tx_buf, lp)?,
+                    Err(e) => {
+                        encode_eval_error(tx_buf, e)?;
+                        return Ok(false);
+                    }
                 }
             }
-            WorkerResponse::LogDensityBatch(outcomes)
         }
-        WorkerRequest::Constrain {
-            theta_unc_bits,
-            include_tp,
-            include_gq,
-            gq_seed,
-        } => {
-            let theta_unc = decode_f64_bits(&theta_unc_bits);
+        wire_op::REQ_CONSTRAIN => {
+            let flags = cur.read_u8()?;
+            let gq_seed_raw = cur.read_u32()?;
+            let include_tp = (flags & 1) != 0;
+            let include_gq = (flags & 2) != 0;
+            let gq_seed = ((flags & 4) != 0).then_some(gq_seed_raw);
+            cur.read_f64_into(&mut scratch.theta)?;
+
             let out_len = match active.model.param_num(include_tp, include_gq) {
                 Ok(n) => n,
-                Err(e) => return map_eval_error(e),
+                Err(e) => {
+                    encode_eval_error(tx_buf, e)?;
+                    return Ok(false);
+                }
             };
-            let mut out = vec![0.0_f64; out_len];
+            scratch.out.resize(out_len, 0.0);
             let mut rng = if include_gq {
                 let Some(seed) = gq_seed else {
-                    return WorkerResponse::Error {
-                        message: "include_gq == true requires gq_seed".to_owned(),
-                    };
+                    encode_protocol_error(tx_buf, "include_gq == true requires gq_seed")?;
+                    return Ok(false);
                 };
                 match active.model.new_rng(seed) {
                     Ok(r) => Some(r),
-                    Err(e) => return map_eval_error(e),
+                    Err(e) => {
+                        encode_eval_error(tx_buf, e)?;
+                        return Ok(false);
+                    }
                 }
             } else {
                 None
             };
             match active.model.param_constrain(
-                &theta_unc,
+                &scratch.theta,
                 include_tp,
                 include_gq,
                 rng.as_mut(),
-                &mut out,
+                &mut scratch.out,
             ) {
-                Ok(()) => WorkerResponse::Constrain(encode_f64_bits(&out)),
-                Err(e) => map_eval_error(e),
+                Ok(()) => {
+                    begin_binary_frame(tx_buf, wire_op::RESP_CONSTRAIN);
+                    push_f64_slice(tx_buf, &scratch.out)?;
+                }
+                Err(e) => encode_eval_error(tx_buf, e)?,
             }
         }
-        WorkerRequest::Unconstrain { theta_bits } => {
-            let theta = decode_f64_bits(&theta_bits);
-            let mut out = vec![0.0_f64; dim];
-            match active.model.param_unconstrain(&theta, &mut out) {
-                Ok(()) => WorkerResponse::Unconstrain(encode_f64_bits(&out)),
-                Err(e) => map_eval_error(e),
+        wire_op::REQ_UNCONSTRAIN => {
+            cur.read_f64_into(&mut scratch.theta)?;
+            scratch.out.resize(dim, 0.0);
+            match active
+                .model
+                .param_unconstrain(&scratch.theta, &mut scratch.out)
+            {
+                Ok(()) => {
+                    begin_binary_frame(tx_buf, wire_op::RESP_UNCONSTRAIN);
+                    push_f64_slice(tx_buf, &scratch.out)?;
+                }
+                Err(e) => encode_eval_error(tx_buf, e)?,
             }
         }
-        WorkerRequest::Handshake(_) | WorkerRequest::Shutdown => WorkerResponse::Error {
-            message: "unreachable control request in dispatch_eval".to_owned(),
-        },
+        other => {
+            encode_protocol_error(tx_buf, &format!("unknown binary request opcode {other}"))?;
+        }
     }
+
+    Ok(false)
 }
 
 fn main() -> io::Result<()> {
@@ -353,29 +407,83 @@ fn main() -> io::Result<()> {
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
 
-    let mut state: Option<ActiveModel> = None;
+    // 1. One-time JSON-lines startup handshake.
     let mut line = String::new();
-
-    loop {
+    let active = loop {
         line.clear();
         let n = reader.read_line(&mut line)?;
         if n == 0 {
-            break;
+            return Ok(());
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let (resp, should_exit) = match serde_json::from_str::<WorkerRequest>(trimmed) {
-            Ok(req) => handle_request(&mut state, req),
-            Err(e) => (
-                WorkerResponse::Error {
-                    message: format!("invalid JSON request: {e}"),
-                },
-                false,
-            ),
+        match serde_json::from_str::<WorkerRequest>(trimmed) {
+            Ok(WorkerRequest::Handshake(hs)) => match handle_handshake(&hs) {
+                Ok((active, ack)) => {
+                    write_json_response(&mut writer, &WorkerResponse::HandshakeAck(ack))?;
+                    break active;
+                }
+                Err(message) => {
+                    write_json_response(&mut writer, &WorkerResponse::Error { message })?;
+                    return Ok(());
+                }
+            },
+            Ok(WorkerRequest::Shutdown) => {
+                write_json_response(&mut writer, &WorkerResponse::ShutdownAck)?;
+                return Ok(());
+            }
+            Ok(_) => {
+                write_json_response(
+                    &mut writer,
+                    &WorkerResponse::Error {
+                        message: "worker received evaluation request before handshake".to_owned(),
+                    },
+                )?;
+                return Ok(());
+            }
+            Err(e) => {
+                write_json_response(
+                    &mut writer,
+                    &WorkerResponse::Error {
+                        message: format!("invalid JSON handshake request: {e}"),
+                    },
+                )?;
+                return Ok(());
+            }
+        }
+    };
+
+    // 2. Compact binary framed hot-path evaluation loop.
+    let mut scratch = WorkerScratch::new(active.model.unc_dim());
+    let mut rx_buf = Vec::with_capacity(256);
+    let mut tx_buf = Vec::with_capacity(256);
+
+    loop {
+        match read_binary_frame(&mut reader, &mut rx_buf) {
+            Ok(true) => {}
+            Ok(false) | Err(WorkerError::UnexpectedEof) => break,
+            Err(WorkerError::Io(e)) => return Err(e),
+            Err(e) => {
+                let _ = encode_protocol_error(&mut tx_buf, &e.to_string());
+                let _ = finish_and_write_binary_frame(&mut writer, &mut tx_buf);
+                break;
+            }
+        }
+
+        let should_exit = match dispatch_binary_request(&active, &mut scratch, &rx_buf, &mut tx_buf)
+        {
+            Ok(exit) => exit,
+            Err(e) => {
+                let _ = encode_protocol_error(&mut tx_buf, &e.to_string());
+                false
+            }
         };
-        write_response(&mut writer, &resp)?;
+
+        if let Err(WorkerError::Io(e)) = finish_and_write_binary_frame(&mut writer, &mut tx_buf) {
+            return Err(e);
+        }
         if should_exit {
             break;
         }

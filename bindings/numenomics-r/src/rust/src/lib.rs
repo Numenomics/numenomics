@@ -7,7 +7,9 @@
 //! All R callbacks execute strictly on R's main OS thread (`ExecutionAffinity::CallerThreadOnly`)
 //! via the C-side `R_ToplevelExec` interrupt trampoline in `src/numenomics_interrupt_trampoline.c`.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_int;
+#[cfg(feature = "r-runtime")]
+use std::ffi::c_void;
 
 use extendr_api::prelude::*;
 use numenomics_core::golden::{CorrelatedGaussian, NealsFunnel, Rosenbrock2D, StandardNormal, StudentT};

@@ -27,8 +27,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{
-    can_report_evidence, chol_mvt_log_density, invert_precision_chol, log_sum_exp,
-    make_provenance, sample_chi2, solve_chol_vec, stabilized_cholesky,
+    can_report_evidence, dot, log_sum_exp, make_provenance, mvt_log_norm, sample_chi2,
+    solve_chol_in_place, solve_upper_transpose_in_place, stabilized_cholesky,
 };
 
 /// How Paper 08 partitions parameters into latent Gaussian block `x` and hyperparameter block `phi`.
@@ -82,11 +82,7 @@ impl Default for PolishedInlaConfig {
 }
 
 /// Validate that `latent` and `hyper` form a disjoint partition of `0..dim` with both non-empty.
-fn validate_partition(
-    dim: usize,
-    latent: &[usize],
-    hyper: &[usize],
-) -> Result<(), OracleError> {
+fn validate_partition(dim: usize, latent: &[usize], hyper: &[usize]) -> Result<(), OracleError> {
     if latent.is_empty() || hyper.is_empty() || latent.len() + hyper.len() != dim {
         return Err(OracleError::DomainError {
             message: format!(
@@ -100,7 +96,9 @@ fn validate_partition(
     for &idx in latent.iter().chain(hyper.iter()) {
         if idx >= dim || seen[idx] {
             return Err(OracleError::DomainError {
-                message: format!("invalid or duplicate index {idx} in INLA partition for dim={dim}"),
+                message: format!(
+                    "invalid or duplicate index {idx} in INLA partition for dim={dim}"
+                ),
             });
         }
         seen[idx] = true;
@@ -109,7 +107,10 @@ fn validate_partition(
 }
 
 /// Choose latent vs hyperparameter partition from Hessian off-diagonal coupling energy.
-fn heuristic_partition_from_precision(prec: &Mat<f64>, max_hyper_dim: usize) -> (Vec<usize>, Vec<usize>) {
+fn heuristic_partition_from_precision(
+    prec: &Mat<f64>,
+    max_hyper_dim: usize,
+) -> (Vec<usize>, Vec<usize>) {
     let dim = prec.nrows();
     let n_hyper = max_hyper_dim.clamp(1, dim.saturating_sub(1));
     let mut scores: Vec<(usize, f64)> = (0..dim)
@@ -291,6 +292,25 @@ where
     }
 }
 
+/// Reusable per-worker scratch buffers for Paper 08 INLA proposal draws.
+struct InlaScratch {
+    phi: Vec<f64>,
+    cond_mean_x: Vec<f64>,
+    x_draw: Vec<f64>,
+    z_buf: Vec<f64>,
+}
+
+impl InlaScratch {
+    fn new(n_x: usize, n_h: usize) -> Self {
+        Self {
+            phi: vec![0.0; n_h],
+            cond_mean_x: vec![0.0; n_x],
+            x_draw: vec![0.0; n_x],
+            z_buf: vec![0.0; n_x.max(n_h)],
+        }
+    }
+}
+
 /// Precomputed Laplace / Schur-complement conditional and marginal proposal factors.
 struct InlaLaplaceFactor {
     latent_idx: Vec<usize>,
@@ -298,8 +318,10 @@ struct InlaLaplaceFactor {
     partition_label: &'static str,
     mode_x: Vec<f64>,
     mode_h: Vec<f64>,
-    l_cov_xx: Mat<f64>,
-    l_cov_hh: Mat<f64>,
+    l_pxx: Mat<f64>,
+    l_phh: Mat<f64>,
+    log_norm_x: f64,
+    log_norm_h: f64,
     schur_map: Mat<f64>,
     log_det_pxx: f64,
 }
@@ -320,7 +342,11 @@ impl InlaLaplaceFactor {
                 hyper_indices,
             } => {
                 validate_partition(dim, latent_indices, hyper_indices)?;
-                (latent_indices.clone(), hyper_indices.clone(), "UserSupplied")
+                (
+                    latent_indices.clone(),
+                    hyper_indices.clone(),
+                    "UserSupplied",
+                )
             }
             PartitionMode::FiniteDiffHeuristic { max_hyper_dim } => {
                 let (lat, hyp) = heuristic_partition_from_precision(prec_full, *max_hyper_dim);
@@ -355,10 +381,6 @@ impl InlaLaplaceFactor {
                 message: "failed faer Cholesky factorization of conditional latent precision P_xx"
                     .to_owned(),
             })?;
-        let (_cov_xx, l_cov_xx) =
-            invert_precision_chol(&l_pxx).ok_or_else(|| OracleError::DomainError {
-                message: "failed to invert conditional latent precision P_xx".to_owned(),
-            })?;
 
         let mut schur_map = Mat::zeros(n_x, n_h);
         let mut col_buf = vec![0.0; n_x];
@@ -366,9 +388,9 @@ impl InlaLaplaceFactor {
             for r in 0..n_x {
                 col_buf[r] = p_xh[(r, c)];
             }
-            let sol = solve_chol_vec(&l_pxx, &col_buf);
+            solve_chol_in_place(&l_pxx, &mut col_buf);
             for r in 0..n_x {
-                schur_map[(r, c)] = sol[r];
+                schur_map[(r, c)] = col_buf[r];
             }
         }
 
@@ -390,15 +412,15 @@ impl InlaLaplaceFactor {
             }
         }
 
-        let (l_phh, _log_det_phh) =
+        let (l_phh, log_det_phh) =
             stabilized_cholesky(&p_marg_hh).ok_or_else(|| OracleError::DomainError {
                 message: "failed faer Cholesky factorization of Schur marginal precision"
                     .to_owned(),
             })?;
-        let (_cov_hh, l_cov_hh) =
-            invert_precision_chol(&l_phh).ok_or_else(|| OracleError::DomainError {
-                message: "failed to invert Schur marginal precision".to_owned(),
-            })?;
+
+        // Since Sigma = (L_prec L_prec^T)^{-1}, log|det L_cov| = -log|det L_prec| = -0.5 * log_det_P.
+        let log_norm_x = mvt_log_norm(n_x, config.latent_df, -0.5 * log_det_pxx);
+        let log_norm_h = mvt_log_norm(n_h, config.hyper_df, -0.5 * log_det_phh);
 
         let mode_x: Vec<f64> = latent_idx.iter().map(|&i| mode[i]).collect();
         let mode_h: Vec<f64> = hyper_idx.iter().map(|&i| mode[i]).collect();
@@ -409,50 +431,61 @@ impl InlaLaplaceFactor {
             partition_label,
             mode_x,
             mode_h,
-            l_cov_xx,
-            l_cov_hh,
+            l_pxx,
+            l_phh,
+            log_norm_x,
+            log_norm_h,
             schur_map,
             log_det_pxx,
         })
     }
 
-    /// Draw one joint proposal `(x, phi)` and return its exact importance log-weight.
+    /// Draw one joint proposal `(x, phi)` using reusable `scratch` and return its exact importance log-weight.
     fn draw_proposal<E: DensityEvaluator>(
         &self,
         eval: &mut E,
         config: &PolishedInlaConfig,
         rng: &mut Substream,
+        scratch: &mut InlaScratch,
         theta_out: &mut [f64],
     ) -> Result<f64, OracleError> {
         let n_x = self.latent_idx.len();
         let n_h = self.hyper_idx.len();
-        let mut phi = vec![0.0; n_h];
-        let log_q_h = sample_chol_mvt(&self.mode_h, &self.l_cov_hh, config.hyper_df, rng, &mut phi);
+        let log_q_h = sample_prec_chol_mvt(
+            &self.mode_h,
+            &self.l_phh,
+            config.hyper_df,
+            self.log_norm_h,
+            rng,
+            &mut scratch.z_buf,
+            &mut scratch.phi,
+        );
 
         // Conditional latent mode via Schur linear shift: x_hat(phi) = mode_x - M * (phi - mode_h).
-        let mut cond_mean_x = self.mode_x.clone();
-        for (r, mean_r) in cond_mean_x.iter_mut().enumerate().take(n_x) {
+        scratch.cond_mean_x.copy_from_slice(&self.mode_x);
+        for (r, mean_r) in scratch.cond_mean_x.iter_mut().enumerate().take(n_x) {
             let mut shift = 0.0;
-            for (c, &phi_c) in phi.iter().enumerate().take(n_h) {
+            for (c, &phi_c) in scratch.phi.iter().enumerate().take(n_h) {
                 shift += self.schur_map[(r, c)] * (phi_c - self.mode_h[c]);
             }
             *mean_r -= shift;
         }
 
-        let mut x_draw = vec![0.0; n_x];
-        let log_q_x = sample_chol_mvt(
-            &cond_mean_x,
-            &self.l_cov_xx,
+        let log_q_x = sample_prec_chol_mvt(
+            &scratch.cond_mean_x,
+            &self.l_pxx,
             config.latent_df,
+            self.log_norm_x,
             rng,
-            &mut x_draw,
+            &mut scratch.z_buf,
+            &mut scratch.x_draw,
         );
 
         for (r, &ir) in self.latent_idx.iter().enumerate() {
-            theta_out[ir] = x_draw[r];
+            theta_out[ir] = scratch.x_draw[r];
         }
         for (c, &ic) in self.hyper_idx.iter().enumerate() {
-            theta_out[ic] = phi[c];
+            theta_out[ic] = scratch.phi[c];
         }
 
         let log_q_joint = log_q_h + log_q_x;
@@ -522,27 +555,32 @@ fn assemble_polished_inla_result(
     })
 }
 
-/// Sample a multivariate Student-`t(df, mean, L L^T)` vector and return its exact log-density.
-fn sample_chol_mvt(
+/// Sample a multivariate Student-`t(df, mean, (L_prec L_prec^T)^{-1})` vector directly from
+/// precision Cholesky `L_prec` (zero matrix inversion, zero allocations) and return its exact log-density.
+#[allow(clippy::cast_precision_loss)]
+fn sample_prec_chol_mvt(
     mean: &[f64],
-    chol_l: &Mat<f64>,
+    l_prec: &Mat<f64>,
     df: f64,
+    log_norm: f64,
     rng: &mut Substream,
+    z_buf: &mut [f64],
     out: &mut [f64],
 ) -> f64 {
     let d = mean.len();
     let chi2 = sample_chi2(df, rng);
     let scale = (df / chi2).sqrt();
-    let mut z = vec![0.0; d];
-    rng.fill_normal_f64(&mut z);
+    let z = &mut z_buf[..d];
+    rng.fill_normal_f64(z);
+    let z_norm_sq = dot(z, z);
+    // Solve L_prec^T u = z in-place so Cov(u) = (L_prec L_prec^T)^{-1} = P^{-1}.
+    solve_upper_transpose_in_place(l_prec, z);
     for i in 0..d {
-        let mut acc = mean[i];
-        for j in 0..=i {
-            acc += chol_l[(i, j)] * (scale * z[j]);
-        }
-        out[i] = acc;
+        out[i] = mean[i] + scale * z[i];
     }
-    chol_mvt_log_density(out, mean, chol_l, df)
+    // ||L_prec^T (out - mean)||^2 / df = (scale^2 * ||z_orig||^2) / df = z_norm_sq / chi2.
+    let half_df_plus_d = f64::midpoint(df, d as f64);
+    log_norm - half_df_plus_d * (z_norm_sq / chi2).ln_1p()
 }
 
 /// Core Paper 08 Polished Black-Box INLA implementation parameterized by a negative-Hessian provider.
@@ -579,11 +617,12 @@ where
     let n_particles = plan.n_draws;
     let mut particles = vec![0.0; n_particles * dim];
     let mut log_weights = Vec::with_capacity(n_particles);
+    let mut scratch = InlaScratch::new(factor.latent_idx.len(), factor.hyper_idx.len());
 
     for i in 0..n_particles {
         let mut rng = Substream::new(plan.seed, PhaseDomain::Production, 0, i as u64);
         let slot = &mut particles[i * dim..(i + 1) * dim];
-        let lw = factor.draw_proposal(eval, config, &mut rng, slot)?;
+        let lw = factor.draw_proposal(eval, config, &mut rng, &mut scratch, slot)?;
         log_weights.push(lw);
     }
 
@@ -627,7 +666,8 @@ where
         let mut accepted = 0_usize;
         for i in 0..n_particles {
             let mut rng = Substream::new(plan.seed, PhaseDomain::Resampling, 0, i as u64);
-            let prop_lw = factor.draw_proposal(eval, config, &mut rng, &mut prop_theta)?;
+            let prop_lw =
+                factor.draw_proposal(eval, config, &mut rng, &mut scratch, &mut prop_theta)?;
             let log_alpha = if cur_lw.is_finite() {
                 (prop_lw - cur_lw).min(0.0)
             } else if prop_lw.is_finite() {
@@ -700,18 +740,20 @@ where
     // 4. Production importance draws in `PhaseDomain::Production`.
     let n_particles = plan.n_draws;
     let seed = plan.seed;
+    let n_x = factor.latent_idx.len();
+    let n_h = factor.hyper_idx.len();
 
     #[cfg(feature = "parallel")]
     let (mut particles, mut log_weights) = {
         let evaluated: Vec<(Vec<f64>, f64)> = (0..n_particles)
             .into_par_iter()
             .map_init(
-                || oracle.spawn_worker_evaluator(),
-                |eval_res, i| {
+                || (oracle.spawn_worker_evaluator(), InlaScratch::new(n_x, n_h)),
+                |(eval_res, scratch), i| {
                     let eval = eval_res.as_mut().map_err(|e| e.clone())?;
                     let mut rng = Substream::new(seed, PhaseDomain::Production, 0, i as u64);
                     let mut slot = vec![0.0; dim];
-                    let lw = factor.draw_proposal(eval, config, &mut rng, &mut slot)?;
+                    let lw = factor.draw_proposal(eval, config, &mut rng, scratch, &mut slot)?;
                     Ok((slot, lw))
                 },
             )
@@ -728,12 +770,13 @@ where
     #[cfg(not(feature = "parallel"))]
     let (mut particles, mut log_weights) = {
         let mut eval = oracle.spawn_worker_evaluator()?;
+        let mut scratch = InlaScratch::new(n_x, n_h);
         let mut particles = vec![0.0; n_particles * dim];
         let mut log_weights = Vec::with_capacity(n_particles);
         for i in 0..n_particles {
             let mut rng = Substream::new(seed, PhaseDomain::Production, 0, i as u64);
             let slot = &mut particles[i * dim..(i + 1) * dim];
-            let lw = factor.draw_proposal(&mut eval, config, &mut rng, slot)?;
+            let lw = factor.draw_proposal(&mut eval, config, &mut rng, &mut scratch, slot)?;
             log_weights.push(lw);
         }
         (particles, log_weights)
@@ -778,12 +821,13 @@ where
         let proposals: Vec<(Vec<f64>, f64, f64)> = (0..n_particles)
             .into_par_iter()
             .map_init(
-                || oracle.spawn_worker_evaluator(),
-                |eval_res, i| {
+                || (oracle.spawn_worker_evaluator(), InlaScratch::new(n_x, n_h)),
+                |(eval_res, scratch), i| {
                     let eval = eval_res.as_mut().map_err(|e| e.clone())?;
                     let mut rng = Substream::new(seed, PhaseDomain::Resampling, 0, i as u64);
                     let mut prop_theta = vec![0.0; dim];
-                    let prop_lw = factor.draw_proposal(eval, config, &mut rng, &mut prop_theta)?;
+                    let prop_lw =
+                        factor.draw_proposal(eval, config, &mut rng, scratch, &mut prop_theta)?;
                     let u_acc = rng.uniform_f64();
                     Ok((prop_theta, prop_lw, u_acc))
                 },
@@ -793,11 +837,18 @@ where
         #[cfg(not(feature = "parallel"))]
         let proposals: Vec<(Vec<f64>, f64, f64)> = {
             let mut eval = oracle.spawn_worker_evaluator()?;
+            let mut scratch = InlaScratch::new(n_x, n_h);
             let mut out = Vec::with_capacity(n_particles);
             for i in 0..n_particles {
                 let mut rng = Substream::new(seed, PhaseDomain::Resampling, 0, i as u64);
                 let mut prop_theta = vec![0.0; dim];
-                let prop_lw = factor.draw_proposal(&mut eval, config, &mut rng, &mut prop_theta)?;
+                let prop_lw = factor.draw_proposal(
+                    &mut eval,
+                    config,
+                    &mut rng,
+                    &mut scratch,
+                    &mut prop_theta,
+                )?;
                 let u_acc = rng.uniform_f64();
                 out.push((prop_theta, prop_lw, u_acc));
             }
