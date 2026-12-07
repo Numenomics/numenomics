@@ -2233,8 +2233,8 @@ fn sf_compress(exp: &mut Vec<ScaledFloat>) {
 
 /// Reusable adaptive arbitrary-precision square-root state for `||a - b||_2` in unbounded-exponent
 /// `ScaledFloat` expansion form. Maintains the exact invariant `rem_exp == sq_exp - r_exp^2`
-/// using O(1) reusable scratch buffers so `energy_distance_point` streams all pairs with O(1)
-/// auxiliary memory instead of O(n^2) storage.
+/// using scratch buffers constant in `n_ref` (proportional to `data_dim`) so `energy_distance_point`
+/// streams all pairs without `O(n_ref^2)` storage.
 struct SfSqrtState {
     r_exp: Vec<ScaledFloat>,
     rem_exp: Vec<ScaledFloat>,
@@ -2422,10 +2422,11 @@ impl SfSqrtState {
 /// Energy distance between point observation `y_obs` and empirical reference cloud `y_ref`:
 /// `E_dist(y_obs, Y) = 2 * E[||y_obs - Y||_2] - E[||Y - Y'||_2]`.
 ///
-/// Streams unbounded-exponent `ScaledFloat` pairwise norms in O(1) auxiliary memory into a
-/// Shewchuk expansion accumulator for `(n - 1) * sum d(y, r_i) - sum_{i<j} d(r_i, r_j)`. Only
-/// re-streams at higher Newton precision when the rigorous residual error bound is not yet
-/// below 1/128 ULP of a positive result (or below half a subnormal ULP).
+/// Streams unbounded-exponent `ScaledFloat` pairwise norms in auxiliary memory constant in
+/// `n_ref` (proportional to `data_dim`) into a Shewchuk expansion accumulator for
+/// `(n - 1) * sum d(y, r_i) - sum_{i<j} d(r_i, r_j)`. Only re-streams at higher Newton precision
+/// when the rigorous residual error bound is not yet below 1/128 ULP of a positive result (or
+/// below half a subnormal ULP).
 ///
 /// # Errors
 /// Returns [`OracleError`] on dimension mismatch or insufficient reference samples (`n_ref < 2`).
@@ -2464,8 +2465,9 @@ pub fn energy_distance_point(
     let denom_sf = sf_from_f64(0.5 * n_f * nm1);
     let qy_err_shift = nm1_sf.e + 1;
 
-    let total_terms = n_ref.saturating_add(n_ref.saturating_mul(n_ref - 1) / 2);
-    let term_count_bits = (usize::BITS - total_terms.leading_zeros()) as i32;
+    let n_u128 = n_ref as u128;
+    let total_terms = n_u128 + n_u128 * (n_u128 - 1) / 2;
+    let term_count_bits = (u128::BITS - total_terms.leading_zeros()) as i32;
     let floor_target_e = denom_sf.e - term_count_bits - 1085;
 
     let mut norm = SfSqrtState::new(data_dim);
