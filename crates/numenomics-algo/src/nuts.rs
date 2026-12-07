@@ -484,8 +484,7 @@ impl PairedMetricAdapter {
                     for (t, row) in pos_hist.iter().enumerate() {
                         val_buf[t] = row[j];
                     }
-                    if let Some((lo, hi)) =
-                        robust_winsorize_bounds_with_leverage(&mut val_buf, 0.5)
+                    if let Some((lo, hi)) = robust_winsorize_bounds_with_leverage(&mut val_buf, 0.5)
                     {
                         let mut mean = 0.0_f64;
                         for v in &mut val_buf {
@@ -1079,11 +1078,8 @@ impl LowRankDiagMetric {
                 n3 += finite_zero(t3);
             }
             let mut nt = 0.0_f64;
-            for (((xi, &ui), &si), ti) in x_rem
-                .iter_mut()
-                .zip(u_rem)
-                .zip(s_rem)
-                .zip(t_rem.iter_mut())
+            for (((xi, &ui), &si), ti) in
+                x_rem.iter_mut().zip(u_rem).zip(s_rem).zip(t_rem.iter_mut())
             {
                 let xv = *xi + drift * ui;
                 *xi = xv;
@@ -1316,11 +1312,7 @@ impl LowRankDiagMetric {
             let mut nt = 0.0_f64;
             let mut fsq_t = 0.0_f64;
             let mut dfu_t = 0.0_f64;
-            for (((&si, &gi), &ui), fi) in s_rem
-                .iter()
-                .zip(g_rem)
-                .zip(u_rem)
-                .zip(f_rem.iter_mut())
+            for (((&si, &gi), &ui), fi) in s_rem.iter().zip(g_rem).zip(u_rem).zip(f_rem.iter_mut())
             {
                 nt += finite_zero(gi);
                 let fv = si * gi;
@@ -1422,7 +1414,11 @@ impl LowRankDiagMetric {
                 acc_blk[j] = s_blk[j] * g_blk[j];
             }
             for m in 0..rank {
-                axpy_slice(acc_blk, coeff[m], &basis_flat[m * dim + start..m * dim + end]);
+                axpy_slice(
+                    acc_blk,
+                    coeff[m],
+                    &basis_flat[m * dim + start..m * dim + end],
+                );
             }
             let f_blk = &mut force[start..end];
             let u_blk = &vel[start..end];
@@ -1657,8 +1653,7 @@ impl LowRankDiagMetric {
             let mut val_buf = Vec::new();
             let mut dev_buf = Vec::new();
             for j in 0..dim {
-                if mean_q[j].is_finite()
-                    && (!m2_q[j].is_finite() || max_sq_q[j] > thresh * m2_q[j])
+                if mean_q[j].is_finite() && (!m2_q[j].is_finite() || max_sq_q[j] > thresh * m2_q[j])
                 {
                     if val_buf.is_empty() {
                         val_buf.resize(n, 0.0_f64);
@@ -1828,11 +1823,7 @@ impl LowRankDiagMetric {
         let mut kept_delta: Vec<f64> = Vec::with_capacity(k_cand);
         for (m, u) in candidates.into_iter().enumerate() {
             let raw_lam = if has_grads {
-                if v_w[m].is_finite()
-                    && v_w[m] > 1e-15
-                    && v_g[m].is_finite()
-                    && v_g[m] > 1e-15
-                {
+                if v_w[m].is_finite() && v_w[m] > 1e-15 && v_g[m].is_finite() && v_g[m] > 1e-15 {
                     let ratio_w = v_w[m] / bulk_w;
                     let ratio_g = bulk_g / v_g[m];
                     // Require directional Fisher coherence: both global spread and inverse
@@ -2041,12 +2032,7 @@ fn dot3_slice(basis: &[f64], v0: &[f64], v1: &[f64], v2: &[f64]) -> (f64, f64, f
     let (a_chunks, a_rem) = v0.as_chunks::<4>();
     let (b_chunks, b_rem) = v1.as_chunks::<4>();
     let (c_chunks, c_rem) = v2.as_chunks::<4>();
-    for (((xu, xa), xb), xc) in u_chunks
-        .iter()
-        .zip(a_chunks)
-        .zip(b_chunks)
-        .zip(c_chunks)
-    {
+    for (((xu, xa), xb), xc) in u_chunks.iter().zip(a_chunks).zip(b_chunks).zip(c_chunks) {
         a0 += xu[0] * xa[0];
         a1 += xu[1] * xa[1];
         a2 += xu[2] * xa[2];
@@ -2607,12 +2593,8 @@ fn no_u_turn(
         let (p_lo_c, p_lo_r) = p_lo.as_chunks::<4>();
         let (p_hi_c, p_hi_r) = p_hi.as_chunks::<4>();
         let (d_c, d_r) = diag.as_chunks::<4>();
-        for ((((xqm, xqp), xpm), xpp), xd) in q_lo_c
-            .iter()
-            .zip(q_hi_c)
-            .zip(p_lo_c)
-            .zip(p_hi_c)
-            .zip(d_c)
+        for ((((xqm, xqp), xpm), xpp), xd) in
+            q_lo_c.iter().zip(q_hi_c).zip(p_lo_c).zip(p_hi_c).zip(d_c)
         {
             let dq0 = xqp[0] - xqm[0];
             let dq1 = xqp[1] - xqm[1];
@@ -2633,12 +2615,8 @@ fn no_u_turn(
         }
         let mut dmt = 0.0_f64;
         let mut dpt = 0.0_f64;
-        for ((((&qmi, &qpi), &pmi), &ppi), &di) in q_lo_r
-            .iter()
-            .zip(q_hi_r)
-            .zip(p_lo_r)
-            .zip(p_hi_r)
-            .zip(d_r)
+        for ((((&qmi, &qpi), &pmi), &ppi), &di) in
+            q_lo_r.iter().zip(q_hi_r).zip(p_lo_r).zip(p_hi_r).zip(d_r)
         {
             let dq = qpi - qmi;
             let scaled = dq * di;
@@ -5015,7 +4993,8 @@ mod tests {
             iso_pos.push(q);
             iso_grad.push(g);
         }
-        let iso_fitted = LowRankDiagMetric::fit_from_history(&iso_pos, &iso_grad, &vec![1.0; iso_dim]);
+        let iso_fitted =
+            LowRankDiagMetric::fit_from_history(&iso_pos, &iso_grad, &vec![1.0; iso_dim]);
         assert_eq!(
             iso_fitted.rank(),
             0,
@@ -5057,10 +5036,9 @@ mod tests {
         let mut diag_series = Vec::with_capacity(n_chains);
         for c in 0..u32::try_from(n_chains).unwrap() {
             let mut eval = EquicorrelatedGaussian::new(dim, rho);
-            let out = run_nuts_chain_core(
-                &mut eval, dim, c, n_warmup, n_draws, seed, &diag_cfg, &[],
-            )
-            .expect("diagonal Fisher NUTS must succeed");
+            let out =
+                run_nuts_chain_core(&mut eval, dim, c, n_warmup, n_draws, seed, &diag_cfg, &[])
+                    .expect("diagonal Fisher NUTS must succeed");
             diag_evals += eval.eval_count;
             diag_series.push(mode_series(&out.draws));
         }
@@ -5070,10 +5048,8 @@ mod tests {
         let mut lr_series = Vec::with_capacity(n_chains);
         for c in 0..u32::try_from(n_chains).unwrap() {
             let mut eval = EquicorrelatedGaussian::new(dim, rho);
-            let out = run_nuts_chain_core(
-                &mut eval, dim, c, n_warmup, n_draws, seed, &lr_cfg, &[],
-            )
-            .expect("low-rank Fisher NUTS must succeed");
+            let out = run_nuts_chain_core(&mut eval, dim, c, n_warmup, n_draws, seed, &lr_cfg, &[])
+                .expect("low-rank Fisher NUTS must succeed");
             lr_evals += eval.eval_count;
             lr_divergent += out.n_divergent;
             lr_series.push(mode_series(&out.draws));
@@ -5211,7 +5187,11 @@ mod tests {
 
         // Exact log_det_inv_mass = sum ln(D_j) + sum ln(lambda_m).
         let expected_log_det: f64 = diag.iter().map(|&d| d.ln()).sum::<f64>()
-            + metric.eig_delta.iter().map(|&d| (1.0 + d).ln()).sum::<f64>();
+            + metric
+                .eig_delta
+                .iter()
+                .map(|&d| (1.0 + d).ln())
+                .sum::<f64>();
         assert!((metric.log_det_inv_mass() - expected_log_det).abs() < 1e-12);
 
         // Exact inverse: S_lr * S_lr^{-1} = I and S_lr^{-1} * S_lr = I to < 1e-12.
@@ -5300,7 +5280,9 @@ mod tests {
         let min_im = inv_mass.iter().copied().fold(f64::INFINITY, f64::min);
         let max_im = inv_mass.iter().copied().fold(0.0_f64, f64::max);
         assert!(
-            inv_mass.iter().all(|&v| v.is_finite() && v > 0.05 && v < 100.0),
+            inv_mass
+                .iter()
+                .all(|&v| v.is_finite() && v > 0.05 && v < 100.0),
             "Cauchy inv_mass must stay finite, bounded, and well below 1e3 clamp: {inv_mass:?}"
         );
         assert!(
@@ -5312,7 +5294,10 @@ mod tests {
         let fitted =
             LowRankDiagMetric::fit_from_history(adapter.pos_hist(), adapter.grad_hist(), &inv_mass);
         assert!(
-            fitted.inv_mass_diag.iter().all(|&v| v.is_finite() && v < 100.0),
+            fitted
+                .inv_mass_diag
+                .iter()
+                .all(|&v| v.is_finite() && v < 100.0),
             "fitted Cauchy inv_mass_diag exploded: {:?}",
             fitted.inv_mass_diag
         );
@@ -5324,7 +5309,11 @@ mod tests {
         };
         let out = run_nuts_chain_core(&mut eval, dim, 0, 300, 100, 2026_0703, &cfg, &[])
             .expect("LowRankFisher NUTS on 10D Cauchy must succeed");
-        let min_end = out.inv_mass_diag.iter().copied().fold(f64::INFINITY, f64::min);
+        let min_end = out
+            .inv_mass_diag
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
         let max_end = out.inv_mass_diag.iter().copied().fold(0.0_f64, f64::max);
         assert!(
             out.inv_mass_diag
@@ -5352,8 +5341,11 @@ mod tests {
         let base_var = 1.0 - rho;
         let lam_spike = 1.0 + (dim as f64) * rho / base_var; // clamped to LOW_RANK_EIG_MAX=20.0
         let ones_unit = vec![1.0 / (dim as f64).sqrt(); dim];
-        let pretrained =
-            LowRankDiagMetric::from_parts(&vec![base_var; dim], vec![ones_unit], &[lam_spike - 1.0]);
+        let pretrained = LowRankDiagMetric::from_parts(
+            &vec![base_var; dim],
+            vec![ones_unit],
+            &[lam_spike - 1.0],
+        );
         let initial_theta = vec![0.25; dim];
         let cfg = NutsConfig {
             enable_walnuts_microstep: true,
@@ -5398,7 +5390,14 @@ mod tests {
     fn tiled_low_rank_301d_and_all_finite_edge_cases() {
         // Verify branchless SIMD all_finite across all IEEE-754 edge cases & remainders.
         assert!(all_finite(&[]));
-        assert!(all_finite(&[0.0, -0.0, f64::MAX, f64::MIN, f64::MIN_POSITIVE, 1e-320]));
+        assert!(all_finite(&[
+            0.0,
+            -0.0,
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            1e-320
+        ]));
         for &bad in &[f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
             for len in 1..=11 {
                 for pos in 0..len {
@@ -5489,6 +5488,9 @@ mod tests {
         let ref_m = dot_slice(&dq, &tmp);
         metric.apply_inv_mass(&pp, &mut back);
         let ref_p = dot_slice(&dq, &back);
-        assert_eq!(no_u_turn(&qm, &qp, &pm, &pp, &metric), ref_m >= 0.0 && ref_p >= 0.0);
+        assert_eq!(
+            no_u_turn(&qm, &qp, &pm, &pp, &metric),
+            ref_m >= 0.0 && ref_p >= 0.0
+        );
     }
 }

@@ -47,10 +47,9 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::{InferenceResult, ResultPayload};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_engine::{
-    CascadeConfig, CascadeRoute, MamsConfig, MetricAdaptation, NutsConfig,
-    SparseGaussianMrfOracle, SparseLogisticSubsampleOracle, SparsePrecisionCholeskyOracle,
-    StickyZigZagConfig, run_cascade_parallel, run_mams_parallel, run_nuts_parallel,
-    run_sticky_zigzag,
+    CascadeConfig, CascadeRoute, MamsConfig, MetricAdaptation, NutsConfig, SparseGaussianMrfOracle,
+    SparseLogisticSubsampleOracle, SparsePrecisionCholeskyOracle, StickyZigZagConfig,
+    run_cascade_parallel, run_mams_parallel, run_nuts_parallel, run_sticky_zigzag,
 };
 
 // ============================================================================
@@ -178,7 +177,11 @@ fn summarize_chain_result(
                 mean_z_err,
                 max_z_err,
                 sd_rel_err,
-                if max_rhat.is_finite() { max_rhat } else { f64::NAN },
+                if max_rhat.is_finite() {
+                    max_rhat
+                } else {
+                    f64::NAN
+                },
                 if min_ess.is_finite() { min_ess } else { 0.0 },
                 ess_per_s,
                 diagnostics.n_divergent,
@@ -188,10 +191,7 @@ fn summarize_chain_result(
     }
 }
 
-fn compute_classification_metrics(
-    truth_active: &[bool],
-    pred_active: &[bool],
-) -> (f64, f64, f64) {
+fn compute_classification_metrics(truth_active: &[bool], pred_active: &[bool]) -> (f64, f64, f64) {
     let mut tp = 0_usize;
     let mut fp = 0_usize;
     let mut fn_cnt = 0_usize;
@@ -414,8 +414,8 @@ impl GradEvaluator for SasAr1Eval {
             let x = theta[i];
             let one_p_x2 = 1.0 + x * x;
             let inv_sqrt = one_p_x2.sqrt().recip();
-            let g_i = (-py_i * self.cosh_buf[i] + self.tanh_buf[i]) * self.tau * inv_sqrt
-                - x / one_p_x2;
+            let g_i =
+                (-py_i * self.cosh_buf[i] + self.tanh_buf[i]) * self.tau * inv_sqrt - x / one_p_x2;
             if !g_i.is_finite() {
                 return Ok(EvalOutcome::OutsideSupport);
             }
@@ -607,7 +607,9 @@ impl SyncOracle for EquicorrGaussianOracle {
 // ============================================================================
 
 fn run_benchmark_1_sas(rows: &mut Vec<ChainBenchRow>) {
-    println!("\n=== 1. arXiv:2510.21598 Sec 4.2 Sinh-Arcsinh (eps=0.3, tau=0.7, AR(1) rho=0.5) ===");
+    println!(
+        "\n=== 1. arXiv:2510.21598 Sec 4.2 Sinh-Arcsinh (eps=0.3, tau=0.7, AR(1) rho=0.5) ==="
+    );
     println!(
         "{:>6} | {:<22} | {:>9} | {:>9} | {:>7} | {:>7} | {:>7} | {:>8} | {:>9} | {:>4}",
         "Dim", "Method", "wall_ms", "evals", "z_err", "sd_err", "maxRhat", "minESS", "ESS/s", "div"
@@ -809,7 +811,9 @@ fn run_benchmark_2_corr500(rows: &mut Vec<ChainBenchRow>) {
 }
 
 fn run_benchmark_3_mrf(rows: &mut Vec<PdmpBenchRow>) {
-    println!("\n=== 3. Bierkens et al. (2023) Sec 4.2 Sparse MRF Image Denoising (StickyZigZag) ===");
+    println!(
+        "\n=== 3. Bierkens et al. (2023) Sec 4.2 Sparse MRF Image Denoising (StickyZigZag) ==="
+    );
     println!(
         "{:<16} | {:>7} | {:>9} | {:>10} | {:>7} | {:>7} | {:>7} | {:>8} | {:>5}",
         "Grid", "Dim", "wall_ms", "events", "F1", "Prec", "Rec", "bg_rmse", "viol"
@@ -1176,13 +1180,17 @@ fn main() {
                     only_filter = Some(args[i + 1].clone());
                     i += 2;
                 } else {
-                    eprintln!("Error: --only requires a section name (sas|corr500|mrf|logistic|cholesky)");
+                    eprintln!(
+                        "Error: --only requires a section name (sas|corr500|mrf|logistic|cholesky)"
+                    );
                     std::process::exit(2);
                 }
             }
             other => {
                 eprintln!("Unknown argument: {other}");
-                eprintln!("Usage: highd_scale_bench [--json-out <path>] [--only <sas|corr500|mrf|logistic|cholesky>]");
+                eprintln!(
+                    "Usage: highd_scale_bench [--json-out <path>] [--only <sas|corr500|mrf|logistic|cholesky>]"
+                );
                 std::process::exit(2);
             }
         }

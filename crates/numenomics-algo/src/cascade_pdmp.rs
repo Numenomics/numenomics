@@ -616,6 +616,9 @@ struct RefDistTracker<'a> {
     sum_a2: f64,
     sum_ab: f64,
     sum_b2: f64,
+    err_a2: f64,
+    err_ab: f64,
+    err_b2: f64,
     updates_since_anchor: u32,
 }
 
@@ -626,6 +629,7 @@ impl<'a> RefDistTracker<'a> {
         let mut b = Vec::with_capacity(d);
         let mut sum_a2 = 0.0_f64;
         let mut sum_ab = 0.0_f64;
+        let mut sum_abs_ab = 0.0_f64;
         let mut sum_b2 = 0.0_f64;
         for k in 0..d {
             let inv_sk = inv_s[k];
@@ -634,9 +638,12 @@ impl<'a> RefDistTracker<'a> {
             a.push(ak);
             b.push(bk);
             sum_a2 += ak * ak;
-            sum_ab += ak * bk;
+            let ab = ak * bk;
+            sum_ab += ab;
+            sum_abs_ab += ab.abs();
             sum_b2 += bk * bk;
         }
+        let gamma_d = ((d as f64) + 4.0) * f64::EPSILON;
         Self {
             x_ref,
             inv_s,
@@ -646,6 +653,9 @@ impl<'a> RefDistTracker<'a> {
             sum_a2,
             sum_ab,
             sum_b2,
+            err_a2: gamma_d * sum_a2,
+            err_ab: gamma_d * sum_abs_ab,
+            err_b2: gamma_d * sum_b2,
             updates_since_anchor: 0,
         }
     }
@@ -653,14 +663,17 @@ impl<'a> RefDistTracker<'a> {
     #[inline]
     fn query_upper(&self, t_now: f64) -> Option<f64> {
         let dt = t_now - self.t_anchor;
+        let adt = dt.abs();
+        let dt2 = dt * dt;
         let raw = self.sum_a2 + dt * (2.0 * self.sum_ab + dt * self.sum_b2);
-        // Absolute rounding-error cushion proportional to the uncancelled quadratic scale
-        // `sum_a2 + dt^2 * sum_b2` guarantees `query_upper(t_now) >= exact_dist_sq` even under
-        // complete binary64 cancellation (e.g. `sum_a2 + 2*dt*sum_ab + dt^2*sum_b2 == 0` when
-        // exact squared distance is `2^-64`).
-        let scale = self.sum_a2 + dt * dt * self.sum_b2;
-        let err_bound = (16.0 * (f64::from(self.updates_since_anchor) + 4.0) * f64::EPSILON) * scale;
-        let upper = raw.max(0.0) + err_bound;
+        // Conservative Higham forward-error bound covering both initial O(d) summation error
+        // (e.g. small terms absorbed into a 2^54 outlier) and incremental update / quadratic
+        // evaluation rounding errors, guaranteeing `upper >= exact_dist_sq` in O(1) time.
+        let quad_round = 8.0
+            * f64::EPSILON
+            * (self.sum_a2.abs() + 2.0 * adt * self.sum_ab.abs() + dt2 * self.sum_b2.abs());
+        let total_err = self.err_a2 + 2.0 * adt * self.err_ab + dt2 * self.err_b2 + quad_round;
+        let upper = raw.max(0.0) + total_err;
         upper.is_finite().then_some(upper)
     }
 
@@ -668,19 +681,33 @@ impl<'a> RefDistTracker<'a> {
     fn update_coord(&mut self, k: usize, t_now: f64, xk: f64, vk: f64) {
         let old_a = self.a[k];
         let old_b = self.b[k];
-        self.sum_a2 -= old_a * old_a;
-        self.sum_ab -= old_a * old_b;
-        self.sum_b2 -= old_b * old_b;
+        let old_a2 = old_a * old_a;
+        let old_ab = old_a * old_b;
+        let old_b2 = old_b * old_b;
+        self.sum_a2 -= old_a2;
+        self.sum_ab -= old_ab;
+        self.sum_b2 -= old_b2;
 
         let dt = t_now - self.t_anchor;
         let inv_sk = self.inv_s[k];
         let new_b = vk * inv_sk;
-        let new_a = (xk - self.x_ref[k]) * inv_sk - new_b * dt;
+        let shift = (xk - self.x_ref[k]) * inv_sk;
+        let new_a = shift - new_b * dt;
+        let new_a2 = new_a * new_a;
+        let new_ab = new_a * new_b;
+        let new_b2 = new_b * new_b;
         self.a[k] = new_a;
         self.b[k] = new_b;
-        self.sum_a2 += new_a * new_a;
-        self.sum_ab += new_a * new_b;
-        self.sum_b2 += new_b * new_b;
+        self.sum_a2 += new_a2;
+        self.sum_ab += new_ab;
+        self.sum_b2 += new_b2;
+
+        let a_mag = shift.abs() + (new_b * dt).abs();
+        self.err_a2 += 4.0 * f64::EPSILON * (self.sum_a2.abs() + old_a2 + new_a2)
+            + 8.0 * f64::EPSILON * a_mag * a_mag;
+        self.err_ab += 4.0 * f64::EPSILON * (self.sum_ab.abs() + old_ab.abs() + new_ab.abs())
+            + 8.0 * f64::EPSILON * a_mag * new_b.abs();
+        self.err_b2 += 4.0 * f64::EPSILON * (self.sum_b2.abs() + old_b2 + new_b2);
         self.updates_since_anchor += 1;
     }
 
@@ -698,6 +725,7 @@ impl<'a> RefDistTracker<'a> {
         let d = self.a.len();
         let mut sa2 = 0.0_f64;
         let mut sab = 0.0_f64;
+        let mut s_abs_ab = 0.0_f64;
         let mut sb2 = 0.0_f64;
         for k in 0..d {
             let pos_k = x[k] + v[k] * (t_now - last_t[k]);
@@ -707,12 +735,18 @@ impl<'a> RefDistTracker<'a> {
             self.a[k] = ak;
             self.b[k] = bk;
             sa2 += ak * ak;
-            sab += ak * bk;
+            let ab = ak * bk;
+            sab += ab;
+            s_abs_ab += ab.abs();
             sb2 += bk * bk;
         }
+        let gamma_d = ((d as f64) + 4.0) * f64::EPSILON;
         self.sum_a2 = sa2;
         self.sum_ab = sab;
         self.sum_b2 = sb2;
+        self.err_a2 = gamma_d * sa2;
+        self.err_ab = gamma_d * s_abs_ab;
+        self.err_b2 = gamma_d * sb2;
     }
 }
 
@@ -850,11 +884,7 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
     };
 
     if let Some(ref signs) = config.init_sign {
-        assert_eq!(
-            signs.len(),
-            d,
-            "init_sign length must equal oracle.dim()"
-        );
+        assert_eq!(signs.len(), d, "init_sign length must equal oracle.dim()");
     }
 
     let mut v = vec![0.0; d];
@@ -1208,10 +1238,16 @@ impl SparseGaussianMrfOracle {
             d,
             "observations length must equal rows * cols"
         );
-        assert!(noise_sd.is_finite() && noise_sd > 0.0, "noise_sd must be positive");
+        assert!(
+            noise_sd.is_finite() && noise_sd > 0.0,
+            "noise_sd must be positive"
+        );
         assert!(c1.is_finite() && c1 >= 0.0, "c1 must be non-negative");
         assert!(c2.is_finite() && c2 >= 0.0, "c2 must be non-negative");
-        assert!(kappa.is_finite() && kappa >= 0.0, "kappa must be non-negative");
+        assert!(
+            kappa.is_finite() && kappa >= 0.0,
+            "kappa must be non-negative"
+        );
 
         let inv_noise_var = 1.0 / (noise_sd * noise_sd);
         let mut neg_inv_noise_obs = observations;
@@ -1293,7 +1329,11 @@ impl SparseGaussianMrfOracle {
     /// Panics if `kappas.len() != self.dim()` or any entry is negative/non-finite.
     #[must_use]
     pub fn with_per_pixel_kappa(mut self, kappas: Vec<f64>) -> Self {
-        assert_eq!(kappas.len(), self.dim(), "kappas length must equal grid size");
+        assert_eq!(
+            kappas.len(),
+            self.dim(),
+            "kappas length must equal grid size"
+        );
         assert!(
             kappas.iter().all(|&k| k.is_finite() && k >= 0.0),
             "all kappas must be finite and non-negative"
@@ -1470,8 +1510,14 @@ impl SparseLogisticSubsampleOracle {
         kappa: f64,
     ) -> Self {
         assert_eq!(rows.len(), labels.len(), "rows and labels length mismatch");
-        assert!(prior_sd.is_finite() && prior_sd > 0.0, "prior_sd must be positive");
-        assert!(kappa.is_finite() && kappa >= 0.0, "kappa must be non-negative");
+        assert!(
+            prior_sd.is_finite() && prior_sd > 0.0,
+            "prior_sd must be positive"
+        );
+        assert!(
+            kappa.is_finite() && kappa >= 0.0,
+            "kappa must be non-negative"
+        );
 
         let n_obs = rows.len();
         let total_nnz: usize = rows.iter().map(Vec::len).sum();
@@ -2206,7 +2252,10 @@ impl SparsePrecisionCholeskyOracle {
     #[inline]
     #[must_use]
     pub fn lower_tri_index(p: usize, row: usize, col: usize) -> usize {
-        assert!(row < p && col <= row, "invalid lower-triangular entry ({row}, {col}) for p={p}");
+        assert!(
+            row < p && col <= row,
+            "invalid lower-triangular entry ({row}, {col}) for p={p}"
+        );
         let col_offset = col * p - col * (col.saturating_sub(1)) / 2;
         col_offset + (row - col)
     }
@@ -2219,7 +2268,10 @@ impl SparsePrecisionCholeskyOracle {
     #[must_use]
     pub fn lower_tri_coords(p: usize, idx: usize) -> (usize, usize) {
         let total = p * (p + 1) / 2;
-        assert!(idx < total, "lower-triangular index {idx} out of bounds for p={p}");
+        assert!(
+            idx < total,
+            "lower-triangular index {idx} out of bounds for p={p}"
+        );
         let mut offset = 0;
         for col in 0..p {
             let len = p - col;
@@ -2238,18 +2290,18 @@ impl SparsePrecisionCholeskyOracle {
     /// Panics if `p == 0`, `n_obs == 0`, `scatter.len() != p * p`, `prior_sd <= 0.0`,
     /// or `kappa < 0.0`.
     #[must_use]
-    pub fn new(
-        p: usize,
-        n_obs: usize,
-        scatter: Vec<f64>,
-        prior_sd: f64,
-        kappa: f64,
-    ) -> Self {
+    pub fn new(p: usize, n_obs: usize, scatter: Vec<f64>, prior_sd: f64, kappa: f64) -> Self {
         assert!(p > 0, "matrix dimension p must be positive");
         assert!(n_obs > 0, "n_obs must be positive");
         assert_eq!(scatter.len(), p * p, "scatter length must equal p * p");
-        assert!(prior_sd.is_finite() && prior_sd > 0.0, "prior_sd must be positive");
-        assert!(kappa.is_finite() && kappa >= 0.0, "kappa must be non-negative");
+        assert!(
+            prior_sd.is_finite() && prior_sd > 0.0,
+            "prior_sd must be positive"
+        );
+        assert!(
+            kappa.is_finite() && kappa >= 0.0,
+            "kappa must be non-negative"
+        );
 
         let d = p * (p + 1) / 2;
         let inv_prior_var = 1.0 / (prior_sd * prior_sd);
@@ -2552,7 +2604,10 @@ impl LocalFactorOracle for SparsePrecisionCholeskyOracle {
             let ratio = vc * inv_xjj;
             let a_bar = -self.n_obs * ratio;
             let b_bar = self.n_obs * ratio * ratio;
-            (LinearRateBound::new(a_lin + a_bar, b_lin + b_bar), x_jj / vc)
+            (
+                LinearRateBound::new(a_lin + a_bar, b_lin + b_bar),
+                x_jj / vc,
+            )
         } else if vc < 0.0 {
             let w = -vc;
             let ratio = w * inv_xjj;
@@ -2684,7 +2739,10 @@ mod tests {
             let sd_hat = res.posterior_sd[0];
 
             assert_eq!(res.n_bound_violations, 0, "vel_scale={vel_scale}");
-            assert_eq!(res.n_thin_rejects, 0, "exact linear bound should have zero rejects");
+            assert_eq!(
+                res.n_thin_rejects, 0,
+                "exact linear bound should have zero rejects"
+            );
             assert!(
                 (p_hat - p_true).abs() < 0.015,
                 "vel_scale={vel_scale}: p_hat={p_hat:.4} vs p_true={p_true:.4}"
@@ -2824,8 +2882,14 @@ mod tests {
         }
 
         let oracle = SparseLogisticSubsampleOracle::new(d, &rows, &labels, 2.0, 0.03);
-        assert!(oracle.col_nnz(0) > 64, "continuous columns must use subsampling");
-        assert!(oracle.col_nnz(8) <= 64, "categorical columns must use exact sparse path");
+        assert!(
+            oracle.col_nnz(0) > 64,
+            "continuous columns must use subsampling"
+        );
+        assert!(
+            oracle.col_nnz(8) <= 64,
+            "categorical columns must use exact sparse path"
+        );
 
         let cfg = StickyZigZagConfig {
             total_time: 160.0,
@@ -2839,7 +2903,10 @@ mod tests {
         };
 
         let res = run_sticky_zigzag(&oracle, &cfg);
-        assert_eq!(res.n_bound_violations, 0, "logistic thinning bound must never be violated");
+        assert_eq!(
+            res.n_bound_violations, 0,
+            "logistic thinning bound must never be violated"
+        );
 
         // Strong signals must be included with correct sign.
         assert!(
@@ -2925,7 +2992,10 @@ mod tests {
         };
 
         let res = run_sticky_zigzag(&oracle, &cfg);
-        assert_eq!(res.n_bound_violations, 0, "Cholesky barrier bound must never be violated");
+        assert_eq!(
+            res.n_bound_violations, 0,
+            "Cholesky barrier bound must never be violated"
+        );
 
         // Diagonal entries must never stick and must accurately estimate ~2.0.
         for j in 0..p {
@@ -3017,9 +3087,21 @@ mod tests {
         }
 
         // Unreachable branches must return +inf.
-        assert!(LinearRateBound::new(-1.0, 0.0).sample_time(0.5).is_infinite());
-        assert!(LinearRateBound::new(-1.0, -2.0).sample_time(0.5).is_infinite());
-        assert!(LinearRateBound::new(2.0, -1.0).sample_time(2.5).is_infinite()); // max integral = 2.0 < 2.5
+        assert!(
+            LinearRateBound::new(-1.0, 0.0)
+                .sample_time(0.5)
+                .is_infinite()
+        );
+        assert!(
+            LinearRateBound::new(-1.0, -2.0)
+                .sample_time(0.5)
+                .is_infinite()
+        );
+        assert!(
+            LinearRateBound::new(2.0, -1.0)
+                .sample_time(2.5)
+                .is_infinite()
+        ); // max integral = 2.0 < 2.5
     }
 
     #[test]
@@ -3115,8 +3197,8 @@ mod tests {
                 res_map.posterior_mean[j]
             );
         }
-        let avg_null_inc: f64 = (3..d).map(|j| res_map.inclusion_probs[j]).sum::<f64>()
-            / ((d - 3) as f64);
+        let avg_null_inc: f64 =
+            (3..d).map(|j| res_map.inclusion_probs[j]).sum::<f64>() / ((d - 3) as f64);
         assert!(
             avg_null_inc < 0.15,
             "average null inclusion prob {avg_null_inc:.4} should stay low"
@@ -3158,6 +3240,25 @@ mod tests {
             "RefDistTracker upper bound {upper:e} must dominate exact squared distance {exact:e}"
         );
 
+        // 2a-bis. High-d absorption counterexample: d = 2,049, x_0 = 2^27, x_{1..} = 1, v = 1,
+        //         flipping coordinate 1 at t = 1 must still strictly dominate the exact squared norm.
+        let d_abs = 2049_usize;
+        let xref_abs = vec![0.0; d_abs];
+        let invs_abs = vec![1.0; d_abs];
+        let mut x_abs = vec![1.0; d_abs];
+        x_abs[0] = (1_u64 << 27) as f64;
+        let v_abs = vec![1.0; d_abs];
+        let mut tr_abs = RefDistTracker::new(&xref_abs, &invs_abs, &x_abs, &v_abs);
+        tr_abs.update_coord(1, 1.0, 2.0, -1.0);
+        let upper_abs = tr_abs
+            .query_upper(1.0)
+            .expect("RefDistTracker must remain finite");
+        let exact_abs = ((1_u64 << 27) as f64 + 1.0).powi(2) + 4.0 * ((d_abs - 1) as f64);
+        assert!(
+            upper_abs >= exact_abs,
+            "RefDistTracker upper {upper_abs:.1} must dominate absorbed exact squared distance {exact_abs:.1}"
+        );
+
         // 2b. Simultaneous HitZero on two coupled adjacent pixels initialized at +1 with v = -1
         //     must stick BOTH pixels at t = 1.0 (neighbor rescheduling must not discard HitZero).
         let sim_mrf = SparseGaussianMrfOracle::new(1, 2, vec![0.0, 0.0], 1e6, 0.0, 1.0, 0.001)
@@ -3181,9 +3282,11 @@ mod tests {
 
         // 3. Duplicate sparse columns in SparseLogisticSubsampleOracle must canonicalize cleanly with 0 violations.
         let rows: Vec<Vec<(usize, f64)>> = vec![vec![(0, 1.0), (0, 1.0)]; 34];
-        let labels: Vec<f64> = (0..34).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
-        let log_oracle =
-            SparseLogisticSubsampleOracle::new(1, &rows, &labels, 1.0, 0.0).with_preconditioning(false);
+        let labels: Vec<f64> = (0..34)
+            .map(|i| if i % 2 == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let log_oracle = SparseLogisticSubsampleOracle::new(1, &rows, &labels, 1.0, 0.0)
+            .with_preconditioning(false);
         let state = LazyCoordState {
             x: &[0.1],
             v: &[1.0],

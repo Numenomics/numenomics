@@ -2685,7 +2685,8 @@ fn ffi_run_mams_and_cascade_mams_flag() {
     let mut err: *mut NumenomicsError = ptr::null_mut();
 
     // SAFETY: `vtable`, `oracle`, and `err` are valid stack pointers.
-    let rc_reg = unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
+    let rc_reg =
+        unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
     assert_eq!(rc_reg, NUMENOMICS_OK);
     assert!(!oracle.is_null());
 
@@ -2710,7 +2711,10 @@ fn ffi_run_mams_and_cascade_mams_flag() {
     assert!(!summary_mams.is_null());
     // SAFETY: `summary_mams` is a NUL-terminated string allocated by numenomics-ffi.
     let mams_json = unsafe { CStr::from_ptr(summary_mams).to_string_lossy().into_owned() };
-    assert!(mams_json.contains("\"method\":\"MAMS\""), "summary={mams_json}");
+    assert!(
+        mams_json.contains("\"method\":\"MAMS\""),
+        "summary={mams_json}"
+    );
     // SAFETY: Free pointers allocated by numenomics-ffi.
     unsafe {
         numenomics_string_free(summary_mams);
@@ -2868,38 +2872,69 @@ int main(void) {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 2. If the cdylib is present next to the test binary, compile, link, and execute the live C11 binary!
+    // 2. Locate (or build) the cdylib and compile, link, and execute the live C11 binary!
     let exe = std::env::current_exe().expect("current_exe");
     let target_profile_dir = exe
         .parent()
         .and_then(|p| p.parent())
         .expect("target profile dir");
-    let lib_so = target_profile_dir.join("libnumenomics_ffi.so");
-    if lib_so.is_file() {
-        let bin_path = tmp_dir.join("mams_smoke");
-        let link = Command::new("cc")
-            .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
-            .arg(format!("-I{}", include_dir.display()))
-            .arg(&c_path)
-            .arg("-o")
-            .arg(&bin_path)
-            .arg(format!("-L{}", target_profile_dir.display()))
-            .arg(format!("-Wl,-rpath,{}", target_profile_dir.display()))
-            .arg("-lnumenomics_ffi")
-            .output()
-            .expect("link C11 mams smoke");
-        assert!(
-            link.status.success(),
-            "C11 link failed:\nstderr: {}",
-            String::from_utf8_lossy(&link.stderr)
-        );
-        let run = Command::new(&bin_path).output().expect("run C11 mams smoke");
-        assert!(
-            run.status.success(),
-            "C11 live MAMS FFI call failed with code {:?}:\nstderr: {}",
-            run.status.code(),
-            String::from_utf8_lossy(&run.stderr)
-        );
-    }
+    let lib_name = if cfg!(target_os = "macos") {
+        "libnumenomics_ffi.dylib"
+    } else {
+        "libnumenomics_ffi.so"
+    };
+    let find_lib_dir = |base: &std::path::Path| -> Option<PathBuf> {
+        if base.join(lib_name).is_file() {
+            return Some(base.to_path_buf());
+        }
+        let deps = base.join("deps");
+        if deps.join(lib_name).is_file() {
+            return Some(deps);
+        }
+        None
+    };
+    let lib_dir = find_lib_dir(target_profile_dir).unwrap_or_else(|| {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let mut cmd = Command::new(cargo);
+        cmd.args(["build", "-p", "numenomics-ffi", "--lib"]);
+        if target_profile_dir
+            .file_name()
+            .is_some_and(|n| n == "release")
+        {
+            cmd.arg("--release");
+        }
+        let status = cmd
+            .current_dir(&manifest_dir)
+            .status()
+            .expect("build numenomics-ffi cdylib");
+        assert!(status.success(), "cargo build -p numenomics-ffi failed");
+        find_lib_dir(target_profile_dir).expect("cdylib must exist after cargo build")
+    });
+    let bin_path = tmp_dir.join("mams_smoke");
+    let link = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg(format!("-I{}", include_dir.display()))
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .arg(format!("-L{}", lib_dir.display()))
+        .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
+        .arg("-lnumenomics_ffi")
+        .output()
+        .expect("link C11 mams smoke");
+    assert!(
+        link.status.success(),
+        "C11 link failed:\nstderr: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run C11 mams smoke");
+    assert!(
+        run.status.success(),
+        "C11 live MAMS FFI call failed with code {:?}:\nstderr: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

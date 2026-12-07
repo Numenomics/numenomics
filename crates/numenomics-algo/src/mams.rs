@@ -27,9 +27,7 @@ use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::{
     DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError, SyncOracle,
 };
-use numenomics_core::plan::{
-    ExecutionDevice, InferencePlan, PreparedParallelRun, PreparedRun,
-};
+use numenomics_core::plan::{ExecutionDevice, InferencePlan, PreparedParallelRun, PreparedRun};
 use numenomics_core::result::{
     ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload,
 };
@@ -109,7 +107,11 @@ impl MamsConfig {
     ///
     /// When `self.n_leapfrog_steps == 0`, computes `clamp(round(1.5 * dim^{1/4}), 4, 24)`.
     #[must_use]
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
     pub fn effective_n_leapfrog(&self, dim: usize) -> usize {
         if self.n_leapfrog_steps > 0 {
             return self.n_leapfrog_steps;
@@ -135,9 +137,7 @@ impl MamsConfig {
     }
 
     fn validate(&self) -> Result<(), OracleError> {
-        if !self.target_accept.is_finite()
-            || self.target_accept <= 0.0
-            || self.target_accept >= 1.0
+        if !self.target_accept.is_finite() || self.target_accept <= 0.0 || self.target_accept >= 1.0
         {
             return Err(OracleError::DomainError {
                 message: format!(
@@ -508,8 +508,7 @@ fn isokinetic_kick_from_stats(
             }
             let scale_perp = s_prime / perp_norm;
             for i in 0..dim {
-                u[i] = scale_perp * (u[i] - cos_angle * unit_force[i])
-                    + c_prime * unit_force[i];
+                u[i] = scale_perp * (u[i] - cos_angle * unit_force[i]) + c_prime * unit_force[i];
             }
             log_d
         };
@@ -857,12 +856,7 @@ fn integrate_isokinetic_trajectory<E: GradEvaluator>(
         } else {
             drift_edge
         };
-        if !metric.drift_and_whiten_forward(
-            &mut ws.x_prop,
-            &ws.u_prop,
-            drift,
-            &mut ws.theta_prop,
-        ) {
+        if !metric.drift_and_whiten_forward(&mut ws.x_prop, &ws.u_prop, drift, &mut ws.theta_prop) {
             return Ok(TrajectoryOutcome::Divergent);
         }
     }
@@ -954,7 +948,11 @@ fn integrate_leapfrog_1d<E: GradEvaluator>(
             }
             Err(fatal) => return Err(fatal),
         }
-        let kick = if step + 1 < n_leapfrog { eps } else { 0.5 * eps };
+        let kick = if step + 1 < n_leapfrog {
+            eps
+        } else {
+            0.5 * eps
+        };
         p += kick * (scale * ws.grad_prop[0]);
     }
 
@@ -1313,7 +1311,11 @@ fn find_reasonable_step_size<E: GradEvaluator>(
                 lp_prop, log_jac, ..
             } => {
                 let la = (lp_prop - lp_cur) + log_jac;
-                Ok(if la.is_finite() { la } else { f64::NEG_INFINITY })
+                Ok(if la.is_finite() {
+                    la
+                } else {
+                    f64::NEG_INFINITY
+                })
             }
             TrajectoryOutcome::OutsideSupport | TrajectoryOutcome::Divergent => {
                 Ok(f64::NEG_INFINITY)
@@ -1727,15 +1729,15 @@ fn run_mams_warmup_internal<E: GradEvaluator>(
                     );
                     grad_log_spread =
                         compute_grad_log_spread(adapter.grad_hist(), &metric, &mut ws.force_x);
-                    r_eff = compute_whitened_rms_radius(adapter.pos_hist(), &metric, &mut ws.x_prop);
+                    r_eff =
+                        compute_whitened_rms_radius(adapter.pos_hist(), &metric, &mut ws.x_prop);
                     has_slow_spread = true;
                     if step + 1 == slow_end && config.refresh_rate == 0.0 {
                         refresh_rate = adapt_refresh_rate(r_eff, dim);
                     }
                     adapter.reset();
                     sync_whitened_position(&mut ws.x_cur, &ws.theta_cur, &metric);
-                    let raw_ratio =
-                        metric_scale_ratio(old_log_det, metric.log_det_inv_mass(), dim);
+                    let raw_ratio = metric_scale_ratio(old_log_det, metric.log_det_inv_mass(), dim);
                     if (0.4..=2.5).contains(&raw_ratio) {
                         eps = (eps * raw_ratio).clamp(1e-6, 50.0);
                         da.soft_recenter(eps);
@@ -1985,7 +1987,14 @@ pub(crate) fn run_mams_chain_with_metric_and_hook<E, H>(
 ) -> Result<MamsChainOutput, OracleError>
 where
     E: GradEvaluator,
-    H: FnMut(usize, &mut E, &mut [f64], &mut f64, &mut [f64], &mut Substream) -> Result<bool, OracleError>,
+    H: FnMut(
+        usize,
+        &mut E,
+        &mut [f64],
+        &mut f64,
+        &mut [f64],
+        &mut Substream,
+    ) -> Result<bool, OracleError>,
 {
     let dim = eval.dim();
     if dim == 0 {
@@ -2449,7 +2458,9 @@ where
         let mut out = Vec::with_capacity(n_chains);
         for c in 0..n_chains {
             let init = default_chain_start(dim, seed, c as u32);
-            out.push(run_mams_chain(&mut eval, &init, &chain_cfg, seed, c as u32)?);
+            out.push(run_mams_chain(
+                &mut eval, &init, &chain_cfg, seed, c as u32,
+            )?);
         }
         out
     };
@@ -2752,9 +2763,18 @@ mod tests {
         ws2.u_cur.copy_from_slice(&u0_2d);
         let mut evals = 0_u64;
         let TrajectoryOutcome::Valid {
-            log_jac: fwd_jac_2d, ..
-        } = integrate_isokinetic_trajectory(&mut target_2d, &metric_2d, 0.7, 5, false, &mut ws2, &mut evals)
-            .expect("2D forward")
+            log_jac: fwd_jac_2d,
+            ..
+        } = integrate_isokinetic_trajectory(
+            &mut target_2d,
+            &metric_2d,
+            0.7,
+            5,
+            false,
+            &mut ws2,
+            &mut evals,
+        )
+        .expect("2D forward")
         else {
             panic!("expected valid 2D forward");
         };
@@ -2763,9 +2783,18 @@ mod tests {
         ws2.x_cur.copy_from_slice(&x_l);
         ws2.u_cur.copy_from_slice(&u_l_neg);
         let TrajectoryOutcome::Valid {
-            log_jac: rev_jac_2d, ..
-        } = integrate_isokinetic_trajectory(&mut target_2d, &metric_2d, 0.7, 5, false, &mut ws2, &mut evals)
-            .expect("2D backward")
+            log_jac: rev_jac_2d,
+            ..
+        } = integrate_isokinetic_trajectory(
+            &mut target_2d,
+            &metric_2d,
+            0.7,
+            5,
+            false,
+            &mut ws2,
+            &mut evals,
+        )
+        .expect("2D backward")
         else {
             panic!("expected valid 2D backward");
         };
@@ -2790,7 +2819,8 @@ mod tests {
             .log_density_grad(&ws1.theta_cur, &mut ws1.grad_cur)
             .expect("init 1D");
         let TrajectoryOutcome::Valid {
-            log_jac: fwd_kin_1d, ..
+            log_jac: fwd_kin_1d,
+            ..
         } = integrate_leapfrog_1d(&mut target_1d, &metric_1d, 0.4, 6, &mut ws1, &mut evals)
             .expect("1D forward")
         else {
@@ -2800,7 +2830,8 @@ mod tests {
         ws1.u_cur[0] = -ws1.u_prop[0];
         ws1.grad_cur[0] = ws1.grad_prop[0];
         let TrajectoryOutcome::Valid {
-            log_jac: rev_kin_1d, ..
+            log_jac: rev_kin_1d,
+            ..
         } = integrate_leapfrog_1d(&mut target_1d, &metric_1d, 0.4, 6, &mut ws1, &mut evals)
             .expect("1D backward")
         else {
@@ -3010,14 +3041,8 @@ mod tests {
             .map(|&x| (x - mean) * (x - mean))
             .sum::<f64>()
             / (n_f - 1.0);
-        assert!(
-            (mean - 2.5).abs() / 1.4 < 0.08,
-            "1D mean {mean:.4} vs 2.5"
-        );
-        assert!(
-            (var - 1.96).abs() / 1.96 < 0.10,
-            "1D var {var:.4} vs 1.96"
-        );
+        assert!((mean - 2.5).abs() / 1.4 < 0.08, "1D mean {mean:.4} vs 2.5");
+        assert!((var - 1.96).abs() / 1.96 < 0.10, "1D var {var:.4} vs 1.96");
     }
 
     #[test]
@@ -3234,10 +3259,10 @@ mod tests {
         // (plus a second orthogonal basis direction with heterogeneous diagonal D).
         let mut rng = Substream::new(2026_0801, PhaseDomain::Pilot, 0, 0);
         let u1 = vec![1.0 / (dim as f64).sqrt(); dim];
-        let u2: Vec<f64> = (0..dim).map(|j| if j % 2 == 0 { 1.0 } else { -1.0 }).collect();
-        let diag: Vec<f64> = (0..dim)
-            .map(|j| 0.1 * (1.0 + 0.05 * (j as f64)))
+        let u2: Vec<f64> = (0..dim)
+            .map(|j| if j % 2 == 0 { 1.0 } else { -1.0 })
             .collect();
+        let diag: Vec<f64> = (0..dim).map(|j| 0.1 * (1.0 + 0.05 * (j as f64))).collect();
         let metric = LowRankDiagMetric::from_parts(&diag, vec![u1, u2], &[15.0, -0.4]);
         assert!(!metric.is_diagonal());
         assert_eq!(metric.rank(), 2);
@@ -3256,8 +3281,16 @@ mod tests {
 
         let TrajectoryOutcome::Valid {
             log_jac: fwd_jac, ..
-        } = integrate_isokinetic_trajectory(&mut target, &metric, 0.65, 6, false, &mut ws, &mut evals)
-            .expect("low-rank forward must succeed")
+        } = integrate_isokinetic_trajectory(
+            &mut target,
+            &metric,
+            0.65,
+            6,
+            false,
+            &mut ws,
+            &mut evals,
+        )
+        .expect("low-rank forward must succeed")
         else {
             panic!("expected Valid forward trajectory");
         };
@@ -3269,8 +3302,16 @@ mod tests {
 
         let TrajectoryOutcome::Valid {
             log_jac: rev_jac, ..
-        } = integrate_isokinetic_trajectory(&mut target, &metric, 0.65, 6, false, &mut ws, &mut evals)
-            .expect("low-rank backward must succeed")
+        } = integrate_isokinetic_trajectory(
+            &mut target,
+            &metric,
+            0.65,
+            6,
+            false,
+            &mut ws,
+            &mut evals,
+        )
+        .expect("low-rank backward must succeed")
         else {
             panic!("expected Valid backward trajectory");
         };
@@ -3288,8 +3329,14 @@ mod tests {
             .map(|(&a, &b)| (a + b).abs())
             .fold(0.0_f64, f64::max);
         let jac_err = (fwd_jac + rev_jac).abs();
-        assert!(pos_err < 1e-11, "LowRank-MAMS pos reversibility err {pos_err:e}");
-        assert!(vel_err < 1e-11, "LowRank-MAMS vel reversibility err {vel_err:e}");
+        assert!(
+            pos_err < 1e-11,
+            "LowRank-MAMS pos reversibility err {pos_err:e}"
+        );
+        assert!(
+            vel_err < 1e-11,
+            "LowRank-MAMS vel reversibility err {vel_err:e}"
+        );
         assert!(jac_err < 1e-11, "LowRank-MAMS Jacobian err {jac_err:e}");
     }
 
@@ -3299,10 +3346,10 @@ mod tests {
         let rho = 0.90_f64;
         let mut target = EquicorrelatedGaussianEval { dim, rho };
         let u1 = vec![1.0 / (dim as f64).sqrt(); dim];
-        let u2: Vec<f64> = (0..dim).map(|j| if j % 2 == 0 { 1.0 } else { -1.0 }).collect();
-        let diag: Vec<f64> = (0..dim)
-            .map(|j| 0.1 * (1.0 + 0.05 * (j as f64)))
+        let u2: Vec<f64> = (0..dim)
+            .map(|j| if j % 2 == 0 { 1.0 } else { -1.0 })
             .collect();
+        let diag: Vec<f64> = (0..dim).map(|j| 0.1 * (1.0 + 0.05 * (j as f64))).collect();
         let metric = LowRankDiagMetric::from_parts(&diag, vec![u1, u2], &[15.0, -0.4]);
 
         // 1. Exact detailed balance via `run_mams_chain_with_metric` at large step size eps = 1.8
@@ -3412,7 +3459,9 @@ mod tests {
         let min_im = inv_mass.iter().copied().fold(f64::INFINITY, f64::min);
         let max_im = inv_mass.iter().copied().fold(0.0_f64, f64::max);
         assert!(
-            inv_mass.iter().all(|&v| v.is_finite() && v > 0.05 && v < 250.0),
+            inv_mass
+                .iter()
+                .all(|&v| v.is_finite() && v > 0.05 && v < 250.0),
             "10D Cauchy MAMS inv_mass must remain finite, bounded, and not clamped to 1e3: {inv_mass:?}"
         );
         assert!(
@@ -3579,7 +3628,10 @@ mod tests {
         for step in 0..n_steps {
             match eval_and_kick(eval, metric, eps, ws, eval_count)? {
                 KickStep::Valid(lj) => log_jac += lj,
-                other => panic!("unexpected DKD kick outcome: {:?}", matches!(other, KickStep::Valid(_))),
+                other => panic!(
+                    "unexpected DKD kick outcome: {:?}",
+                    matches!(other, KickStep::Valid(_))
+                ),
             }
             let drift = if step + 1 < n_steps { eps } else { half_eps };
             for j in 0..dim {
@@ -3695,15 +3747,24 @@ mod tests {
             let jac_err = (jac_mn2 + jac_rev).abs();
             assert!(pos_err < 1e-11, "MN2 pos reversibility error {pos_err:e}");
             assert!(vel_err < 1e-11, "MN2 vel reversibility error {vel_err:e}");
-            assert!(jac_err < 1e-11, "MN2 Jacobian reciprocity error {jac_err:e}");
+            assert!(
+                jac_err < 1e-11,
+                "MN2 Jacobian reciprocity error {jac_err:e}"
+            );
 
             // 3. Reference DKD trajectory from identical (x0, u0) at identical grad cost.
             ws.x_cur.copy_from_slice(&x0);
             ws.u_cur.copy_from_slice(&u0);
             let mut dkd_evals = 0_u64;
-            let (lp_dkd, jac_dkd) =
-                reference_dkd_trajectory(&mut target, &metric, eps, n_grad_steps, &mut ws, &mut dkd_evals)
-                    .expect("DKD reference must succeed");
+            let (lp_dkd, jac_dkd) = reference_dkd_trajectory(
+                &mut target,
+                &metric,
+                eps,
+                n_grad_steps,
+                &mut ws,
+                &mut dkd_evals,
+            )
+            .expect("DKD reference must succeed");
             assert_eq!(dkd_evals, mn2_evals);
 
             let de_dkd = ((lp_dkd - lp0) + jac_dkd).abs();
@@ -3833,7 +3894,9 @@ mod tests {
 
         let kept = (cfg.n_draws - burn) as f64;
         for (j, &true_sd) in aniso_stds.iter().enumerate() {
-            let col: Vec<f64> = (burn..cfg.n_draws).map(|i| out.draws[i * dim + j]).collect();
+            let col: Vec<f64> = (burn..cfg.n_draws)
+                .map(|i| out.draws[i * dim + j])
+                .collect();
             let mean: f64 = col.iter().sum::<f64>() / kept;
             let var: f64 = col.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (kept - 1.0);
             let true_mean = aniso_target.means[j];
@@ -3844,7 +3907,10 @@ mod tests {
 
             assert!(mean_z < 0.06, "dim {j}: mean z-err {mean_z:.4}");
             assert!(var_rel < 0.08, "dim {j}: var rel err {var_rel:.4}");
-            assert!(ess > 1000.0, "dim {j}: expected high ESS with L-jittering, got {ess:.1}");
+            assert!(
+                ess > 1000.0,
+                "dim {j}: expected high ESS with L-jittering, got {ess:.1}"
+            );
         }
     }
 
@@ -3886,8 +3952,16 @@ mod tests {
 
             let TrajectoryOutcome::Valid {
                 log_jac: fwd_jac, ..
-            } = integrate_isokinetic_trajectory(&mut target, metric, 0.35, 6, false, &mut ws, &mut evals)
-                .expect("301D forward")
+            } = integrate_isokinetic_trajectory(
+                &mut target,
+                metric,
+                0.35,
+                6,
+                false,
+                &mut ws,
+                &mut evals,
+            )
+            .expect("301D forward")
             else {
                 panic!("expected Valid 301D forward");
             };
@@ -3899,8 +3973,16 @@ mod tests {
 
             let TrajectoryOutcome::Valid {
                 log_jac: rev_jac, ..
-            } = integrate_isokinetic_trajectory(&mut target, metric, 0.35, 6, false, &mut ws, &mut evals)
-                .expect("301D backward")
+            } = integrate_isokinetic_trajectory(
+                &mut target,
+                metric,
+                0.35,
+                6,
+                false,
+                &mut ws,
+                &mut evals,
+            )
+            .expect("301D backward")
             else {
                 panic!("expected Valid 301D backward");
             };
@@ -3947,14 +4029,8 @@ mod tests {
         force20[1] = 0.8;
         u20[0] = -0.8;
         u20[1] = 0.6;
-        let log_j20 = isokinetic_kick_from_stats(
-            &mut u20,
-            &force20,
-            &mut unit20,
-            1.0,
-            0.0,
-            50.0 * 19.0,
-        );
+        let log_j20 =
+            isokinetic_kick_from_stats(&mut u20, &force20, &mut unit20, 1.0, 0.0, 50.0 * 19.0);
         assert!(
             log_j20.is_nan(),
             "vectorized delta=50 kick must also return NaN (divergent), got {log_j20}"

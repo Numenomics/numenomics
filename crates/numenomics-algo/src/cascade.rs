@@ -390,11 +390,8 @@ impl<'a> DefensiveMixture<'a> {
         let eps = &mut scratch.eps_all[..d];
         Self::sample_whitened_eps(rng, eps);
         let (q, cauchy_sum) = Self::q_and_cauchy_from_eps(eps);
-        let terms = self.eval_5comp_from_q_and_cauchy_sum(
-            self.chart_log_pi_minus_det[0],
-            q,
-            cauchy_sum,
-        );
+        let terms =
+            self.eval_5comp_from_q_and_cauchy_sum(self.chart_log_pi_minus_det[0], q, cauchy_sum);
         let log_q = log_sum_exp(&terms);
         chart
             .scale
@@ -506,11 +503,8 @@ impl<'a> DefensiveMixture<'a> {
         Self::sample_whitened_eps(rng, &mut eps);
 
         let (q, cauchy_sum) = Self::q_and_cauchy_from_eps(&eps);
-        let terms = self.eval_5comp_from_q_and_cauchy_sum(
-            self.chart_log_pi_minus_det[0],
-            q,
-            cauchy_sum,
-        );
+        let terms =
+            self.eval_5comp_from_q_and_cauchy_sum(self.chart_log_pi_minus_det[0], q, cauchy_sum);
         let log_q = log_sum_exp(&terms);
 
         if matches!(chart.scale.op, AffineOperator::Identity) {
@@ -1775,11 +1769,8 @@ fn smc_hmc_step<E: GradEvaluator>(
                     return Ok(false);
                 }
             }
-            ch.scale.apply_linear_into(
-                &scratch.w_cur,
-                &mut scratch.q_cur,
-                &mut scratch.vjp_coeffs,
-            );
+            ch.scale
+                .apply_linear_into(&scratch.w_cur, &mut scratch.q_cur, &mut scratch.vjp_coeffs);
             for i in 0..d {
                 scratch.q_cur[i] += ch.center[i];
                 if !scratch.q_cur[i].is_finite() {
@@ -1891,7 +1882,11 @@ fn smc_hmc_step<E: GradEvaluator>(
             return Ok(false);
         };
         lp_t_new = lpt;
-        let p_step = if step + 1 == n_leapfrog { half_eps } else { eps };
+        let p_step = if step + 1 == n_leapfrog {
+            half_eps
+        } else {
+            eps
+        };
         if pure_target {
             for i in 0..d {
                 let g = scratch.g_t_new[i];
@@ -2367,8 +2362,7 @@ fn smc_reweight_and_select_ancestors(
 
     #[cfg(not(feature = "parallel"))]
     let log_g: Vec<f64> = {
-        let mut scratch =
-            DefensiveMixtureScratch::new(q0.transform.dim, q0.transform.charts.len());
+        let mut scratch = DefensiveMixtureScratch::new(q0.transform.dim, q0.transform.charts.len());
         let mut out = Vec::with_capacity(k_pool);
         for p in pool {
             if p.lp.is_finite() {
@@ -3281,7 +3275,27 @@ fn global_q0_imh_step<E: GradEvaluator>(
 /// `+w_max (mod 1)`. Preserves genuine non-reversible clockwise flow and exact global balance
 /// `sum_i w_i P_{ij} = w_j` with zero self-rejection (`P_{ii} = 0`) whenever `max_k w_k <= 0.5`.
 fn suwa_todo_select_from(log_weights: &[f64], cur_idx: usize, rng: &mut Substream) -> usize {
-    suwa_todo_select_from_with_tie_break(log_weights, cur_idx, rng, |a, b| a.cmp(&b))
+    let p = log_weights.len();
+    if p <= 1 || cur_idx >= p {
+        return cur_idx.min(p.saturating_sub(1));
+    }
+    // Use exchangeable random tie-break keys when callers pass weights without state keys,
+    // so tied weights preserve exact global balance even when the current state is placed at
+    // slot 0, while strictly distinct weights remain in canonical non-reversible descending order.
+    let mut tie_stack = [0.0_f64; 16];
+    let mut tie_heap;
+    let tie_keys: &mut [f64] = if p <= 16 {
+        &mut tie_stack[..p]
+    } else {
+        tie_heap = vec![0.0_f64; p];
+        &mut tie_heap
+    };
+    for slot in tie_keys.iter_mut() {
+        *slot = rng.uniform_f64();
+    }
+    suwa_todo_select_from_with_tie_break(log_weights, cur_idx, rng, |a, b| {
+        tie_keys[a].total_cmp(&tie_keys[b])
+    })
 }
 
 fn suwa_todo_select_from_with_tie_break<F>(
@@ -3309,7 +3323,11 @@ where
     let mut order_heap;
     let mut cum_heap;
     let (w, order, cum): (&mut [f64], &mut [usize], &mut [f64]) = if p <= 16 {
-        (&mut w_stack[..p], &mut order_stack[..p], &mut cum_stack[..=p])
+        (
+            &mut w_stack[..p],
+            &mut order_stack[..p],
+            &mut cum_stack[..=p],
+        )
     } else {
         w_heap = vec![0.0_f64; p];
         order_heap = vec![0_usize; p];
@@ -3410,13 +3428,7 @@ pub fn run_suwa_todo_pool_chain<E: GradEvaluator>(
     seed: u64,
 ) -> Result<(NutsChainOutput, Vec<f64>, usize, usize), OracleError> {
     run_suwa_todo_pool_chain_with_progress(
-        eval_inner,
-        transform,
-        chain_idx,
-        n_warmup,
-        n_draws,
-        seed,
-        None,
+        eval_inner, transform, chain_idx, n_warmup, n_draws, seed, None,
     )
 }
 
@@ -3634,6 +3646,7 @@ fn run_flattened_nuts_chain_with_progress<E: GradEvaluator>(
     let use_teleport = transform.charts.len() >= 2;
     let q0 = (enable_global_imh && !transform.charts.is_empty())
         .then(|| DefensiveMixture::new(transform));
+    let imh_cadence = if dim >= 256 { 16 } else { 4 };
     // When Phase 1 already applied a full dense d x d SPD Hessian whitening at a unimodal
     // mode, all linear off-diagonal correlations are already factored out; use diagonal
     // Fisher scaling so noisy low-rank sample perturbations cannot tilt along curved ridges.
@@ -3659,8 +3672,8 @@ fn run_flattened_nuts_chain_with_progress<E: GradEvaluator>(
         chain_nuts_cfg,
         &[z0.as_slice(), ch.center.as_slice()],
         |step, ev, z_cur, lp_cur, grad_cur, rng| {
-            if (step + 1) % 4 == 0 {
-                let move_idx = (step + 1) / 4;
+            if (step + 1).is_multiple_of(imh_cadence) {
+                let move_idx = (step + 1) / imh_cadence;
                 match (use_teleport, q0.as_ref()) {
                     (true, Some(mix)) => {
                         if move_idx % 2 == 1 {
@@ -3678,14 +3691,8 @@ fn run_flattened_nuts_chain_with_progress<E: GradEvaluator>(
                         }
                     }
                     (true, None) => {
-                        let _ = mode_teleport_step(
-                            ev,
-                            transform,
-                            z_cur,
-                            lp_cur,
-                            Some(grad_cur),
-                            rng,
-                        )?;
+                        let _ =
+                            mode_teleport_step(ev, transform, z_cur, lp_cur, Some(grad_cur), rng)?;
                     }
                     (false, Some(mix)) => {
                         let _ = global_q0_imh_step(ev, mix, z_cur, lp_cur, Some(grad_cur), rng)?;
@@ -3813,6 +3820,7 @@ fn run_flattened_mams_chain_with_imh<E: GradEvaluator>(
                 ..MamsConfig::default()
             };
             let prod_cfg = warmup.production_config(&base_prod);
+            let imh_cadence = if dim >= 256 { 16 } else { 4 };
             let z_chain = run_mams_chain_with_metric_and_hook(
                 &mut flat,
                 &warmup.theta,
@@ -3824,10 +3832,10 @@ fn run_flattened_mams_chain_with_imh<E: GradEvaluator>(
                 chain_id,
                 |draw_idx, ev, z_cur, lp_cur, _grad_cur, move_rng| {
                     let drawn = draw_idx + 1;
-                    if !drawn.is_multiple_of(4) {
+                    if !drawn.is_multiple_of(imh_cadence) {
                         return Ok(false);
                     }
-                    let move_idx = drawn / 4;
+                    let move_idx = drawn / imh_cadence;
                     match (use_teleport, q0.as_ref()) {
                         (true, Some(mix)) => {
                             if move_idx % 2 == 1 {
@@ -4180,7 +4188,8 @@ impl<'a> EmpiricalBridgeProposal<'a> {
             {
                 *dst = zi - ci;
             }
-            comp.scale.solve_into(&scratch.diff[..d], &mut scratch.eps[..d]);
+            comp.scale
+                .solve_into(&scratch.diff[..d], &mut scratch.eps[..d]);
             let q: f64 = scratch.eps[..d].iter().map(|&e| e * e).sum();
             scratch
                 .terms
@@ -4762,7 +4771,8 @@ fn assemble_cascade_chain_outcome(
             while d0 < n_draws {
                 let d_end = (d0 + tile).min(n_draws);
                 for p in p0..p_end {
-                    let dst = &mut col_major[p * chain_stride + c_off + d0..p * chain_stride + c_off + d_end];
+                    let dst = &mut col_major
+                        [p * chain_stride + c_off + d0..p * chain_stride + c_off + d_end];
                     for (local_d, slot) in dst.iter_mut().enumerate() {
                         *slot = src[(d0 + local_d) * n_params + p];
                     }
@@ -5623,10 +5633,7 @@ fn execute_highd_warmup_and_route_local<E: GradEvaluator>(
         warmups.push(ws);
     }
 
-    let max_div = warmups
-        .iter()
-        .map(|w| w.div_rate)
-        .fold(0.0_f64, f64::max);
+    let max_div = warmups.iter().map(|w| w.div_rate).fold(0.0_f64, f64::max);
     let min_acc = warmups
         .iter()
         .map(|w| w.accept_rate)
@@ -5635,10 +5642,7 @@ fn execute_highd_warmup_and_route_local<E: GradEvaluator>(
         .iter()
         .map(|w| w.grad_log_spread)
         .fold(0.0_f64, f64::max);
-    let n_smooth = warmups
-        .iter()
-        .filter(|w| w.is_smooth_for_mams())
-        .count();
+    let n_smooth = warmups.iter().filter(|w| w.is_smooth_for_mams()).count();
     let all_smooth = n_smooth == n_chains;
     let selected_route = if all_smooth {
         CascadeRoute::MicrocanonicalMams
@@ -5656,14 +5660,8 @@ fn execute_highd_warmup_and_route_local<E: GradEvaluator>(
     let mut z_chains = Vec::with_capacity(n_chains);
     for (c, ws) in warmups.into_iter().enumerate() {
         let (ch, z_draws, evs, nf) = if all_smooth {
-            let res = run_highd_mams_prod_from_warmup(
-                eval,
-                &transform,
-                c,
-                plan.n_draws,
-                plan.seed,
-                &ws,
-            )?;
+            let res =
+                run_highd_mams_prod_from_warmup(eval, &transform, c, plan.n_draws, plan.seed, &ws)?;
             prog.phase3_tick(plan.n_draws, total_work, selected_route, res.0.n_divergent);
             res
         } else {
@@ -5935,10 +5933,7 @@ where
         warmups.push(ws);
     }
 
-    let max_div = warmups
-        .iter()
-        .map(|w| w.div_rate)
-        .fold(0.0_f64, f64::max);
+    let max_div = warmups.iter().map(|w| w.div_rate).fold(0.0_f64, f64::max);
     let min_acc = warmups
         .iter()
         .map(|w| w.accept_rate)
@@ -5947,10 +5942,7 @@ where
         .iter()
         .map(|w| w.grad_log_spread)
         .fold(0.0_f64, f64::max);
-    let n_smooth = warmups
-        .iter()
-        .filter(|w| w.is_smooth_for_mams())
-        .count();
+    let n_smooth = warmups.iter().filter(|w| w.is_smooth_for_mams()).count();
     let all_smooth = n_smooth == n_chains;
     let selected_route = if all_smooth {
         CascadeRoute::MicrocanonicalMams
@@ -6152,7 +6144,11 @@ where
         (gate, route)
     };
     prog.phase2_done(&gate, route);
-    let enable_global_imh = gate.min_eff >= 0.02 && !gate.shell_flagged;
+    // Keep global q_0 IMH active on high-D fast paths (where the pilot gate was skipped)
+    // as well as low-D routes with sufficient overlap, preserving Harris ergodicity on forced
+    // high-D and short-warmup routes too.
+    let enable_global_imh =
+        skip_gate_route.is_some() || (gate.min_eff >= 0.02 && !gate.shell_flagged);
 
     // Phase 3: Fresh Production Execution.
     let outcome = match route {
@@ -6252,7 +6248,13 @@ where
             if smc_plan.complete {
                 let mut flat = FlattenedEvaluator::new(&mut eval, &transform);
                 let (particles, log_weights, log_z_hat, min_stage_ess_frac) =
-                    run_tempered_smc_prod_local(&mut flat, &transform, plan, &smc_plan, Some(&prog))?;
+                    run_tempered_smc_prod_local(
+                        &mut flat,
+                        &transform,
+                        plan,
+                        &smc_plan,
+                        Some(&prog),
+                    )?;
                 total_evals += flat.eval_count();
                 total_nonfinite += flat.n_nonfinite();
                 let total_steps = smc_plan.ladder.len().saturating_sub(1);
@@ -6327,7 +6329,12 @@ where
                     plan.seed,
                     enable_global_imh,
                 )?;
-                prog.phase3_tick(plan.n_warmup + plan.n_draws, total_work, route, ch.n_divergent);
+                prog.phase3_tick(
+                    plan.n_warmup + plan.n_draws,
+                    total_work,
+                    route,
+                    ch.n_divergent,
+                );
                 total_evals += evs;
                 total_nonfinite += nf;
                 chains.push(ch);
@@ -6494,7 +6501,11 @@ where
         (gate, route)
     };
     prog.phase2_done(&gate, route);
-    let enable_global_imh = gate.min_eff >= 0.02 && !gate.shell_flagged;
+    // Keep global q_0 IMH active on high-D fast paths (where the pilot gate was skipped)
+    // as well as low-D routes with sufficient overlap, preserving Harris ergodicity on forced
+    // high-D and short-warmup routes too.
+    let enable_global_imh =
+        skip_gate_route.is_some() || (gate.min_eff >= 0.02 && !gate.shell_flagged);
 
     let outcome = match route {
         CascadeRoute::Tier0DefensiveIS => {
@@ -6513,28 +6524,30 @@ where
                     .par_chunks_mut(chunk_particles * d)
                     .zip(log_weights.par_chunks_mut(chunk_particles))
                     .enumerate()
-                    .map(|(w_idx, (p_chunk, lw_chunk))| -> Result<(usize, usize), OracleError> {
-                        let base_idx = w_idx * chunk_particles;
-                        let mut worker = oracle.spawn_worker_evaluator()?;
-                        let mut flat = FlattenedEvaluator::new(&mut worker, &transform);
-                        let mut z_buf = vec![0.0_f64; d];
-                        let mut q0_scratch =
-                            DefensiveMixtureScratch::new(d, transform.charts.len());
-                        for (local_i, lw_slot) in lw_chunk.iter_mut().enumerate() {
-                            let theta_slot = &mut p_chunk[local_i * d..(local_i + 1) * d];
-                            *lw_slot = run_tier0_particle_into(
-                                &mut flat,
-                                &q0,
-                                prod_key,
-                                (base_idx + local_i) as u64,
-                                &mut z_buf,
-                                theta_slot,
-                                &mut q0_scratch,
-                            )?;
-                            prog.phase3_tick(1, m_prod, route, 0);
-                        }
-                        Ok((flat.eval_count(), flat.n_nonfinite()))
-                    })
+                    .map(
+                        |(w_idx, (p_chunk, lw_chunk))| -> Result<(usize, usize), OracleError> {
+                            let base_idx = w_idx * chunk_particles;
+                            let mut worker = oracle.spawn_worker_evaluator()?;
+                            let mut flat = FlattenedEvaluator::new(&mut worker, &transform);
+                            let mut z_buf = vec![0.0_f64; d];
+                            let mut q0_scratch =
+                                DefensiveMixtureScratch::new(d, transform.charts.len());
+                            for (local_i, lw_slot) in lw_chunk.iter_mut().enumerate() {
+                                let theta_slot = &mut p_chunk[local_i * d..(local_i + 1) * d];
+                                *lw_slot = run_tier0_particle_into(
+                                    &mut flat,
+                                    &q0,
+                                    prod_key,
+                                    (base_idx + local_i) as u64,
+                                    &mut z_buf,
+                                    theta_slot,
+                                    &mut q0_scratch,
+                                )?;
+                                prog.phase3_tick(1, m_prod, route, 0);
+                            }
+                            Ok((flat.eval_count(), flat.n_nonfinite()))
+                        },
+                    )
                     .collect::<Result<Vec<_>, OracleError>>()?;
                 for (evs, nf) in counts {
                     total_evals += evs;
@@ -6603,30 +6616,32 @@ where
                     .par_chunks_mut(chunk_particles * d)
                     .zip(log_weights.par_chunks_mut(chunk_particles))
                     .enumerate()
-                    .map(|(w_idx, (p_chunk, lw_chunk))| -> Result<(usize, usize), OracleError> {
-                        let base_idx = w_idx * chunk_particles;
-                        let mut worker = oracle.spawn_worker_evaluator()?;
-                        let mut flat = FlattenedEvaluator::new(&mut worker, &transform);
-                        let mut u_buf = vec![0.0_f64; d];
-                        let mut scratch = vec![0.0_f64; d];
-                        for (local_i, lw_slot) in lw_chunk.iter_mut().enumerate() {
-                            let theta_slot = &mut p_chunk[local_i * d..(local_i + 1) * d];
-                            *lw_slot = sample_tier1_radial_particle_into(
-                                &mut flat,
-                                d,
-                                prod_key,
-                                STAGE_TIER1_PROD,
-                                (base_idx + local_i) as u64,
-                                f0_zero,
-                                &center_zero,
-                                &mut u_buf,
-                                &mut scratch,
-                                theta_slot,
-                            )?;
-                            prog.phase3_tick(1, m_prod, route, 0);
-                        }
-                        Ok((flat.eval_count(), flat.n_nonfinite()))
-                    })
+                    .map(
+                        |(w_idx, (p_chunk, lw_chunk))| -> Result<(usize, usize), OracleError> {
+                            let base_idx = w_idx * chunk_particles;
+                            let mut worker = oracle.spawn_worker_evaluator()?;
+                            let mut flat = FlattenedEvaluator::new(&mut worker, &transform);
+                            let mut u_buf = vec![0.0_f64; d];
+                            let mut scratch = vec![0.0_f64; d];
+                            for (local_i, lw_slot) in lw_chunk.iter_mut().enumerate() {
+                                let theta_slot = &mut p_chunk[local_i * d..(local_i + 1) * d];
+                                *lw_slot = sample_tier1_radial_particle_into(
+                                    &mut flat,
+                                    d,
+                                    prod_key,
+                                    STAGE_TIER1_PROD,
+                                    (base_idx + local_i) as u64,
+                                    f0_zero,
+                                    &center_zero,
+                                    &mut u_buf,
+                                    &mut scratch,
+                                    theta_slot,
+                                )?;
+                                prog.phase3_tick(1, m_prod, route, 0);
+                            }
+                            Ok((flat.eval_count(), flat.n_nonfinite()))
+                        },
+                    )
                     .collect::<Result<Vec<_>, OracleError>>()?;
                 for (evs, nf) in counts {
                     total_evals += evs;
@@ -7369,6 +7384,34 @@ mod tests {
         let mut rng = Substream::new(2026, PhaseDomain::Production, 11, 0);
         let mut state = 0_usize;
         let mut counts = vec![0_usize; w_mc.len()];
+        // 2b. Verify tied weights `(0.4, 0.4, 0.2)` with current state always placed at slot 0
+        //     preserve exact global balance (light state receives ~0.20 stationary mass, never 0).
+        {
+            let w_tie = [0.4_f64, 0.4, 0.2];
+            let mut tie_rng = Substream::new(2026, PhaseDomain::Production, 12, 0);
+            let mut cur = 0_usize;
+            let mut tie_counts = [0_usize; 3];
+            let n_tie = 30_000_usize;
+            for _ in 0..n_tie {
+                let pool_idx = [cur, (cur + 1) % 3, (cur + 2) % 3];
+                let lw_tie = [
+                    w_tie[pool_idx[0]].ln(),
+                    w_tie[pool_idx[1]].ln(),
+                    w_tie[pool_idx[2]].ln(),
+                ];
+                let chosen = suwa_todo_select(&lw_tie, &mut tie_rng);
+                cur = pool_idx[chosen];
+                tie_counts[cur] += 1;
+            }
+            for k in 0..3 {
+                let emp = (tie_counts[k] as f64) / (n_tie as f64);
+                assert!(
+                    (emp - w_tie[k]).abs() < 0.02,
+                    "tied-weight suwa_todo_select violated global balance at state {k}: emp={emp:.4} vs true={:.4}",
+                    w_tie[k]
+                );
+            }
+        }
         let n_steps = 40_000_usize;
         for _ in 0..n_steps {
             // Rotate current state to slot 0 so we directly exercise public `suwa_todo_select`.
@@ -7512,8 +7555,7 @@ mod tests {
         assert!(
             !gate.tier0_passed,
             "shell_inconclusive == true must prevent false Tier-0 pass (k_hat_safe={}, min_eff={})",
-            gate.k_hat_safe,
-            gate.min_eff
+            gate.k_hat_safe, gate.min_eff
         );
     }
 
@@ -7529,8 +7571,7 @@ mod tests {
         let mu_b = 1.1_f64;
         let sd_b = 1.1_f64;
         let true_mean_0 = p0 * mu_a + p1 * mu_b;
-        let true_var_0 = p0 * (mu_a * mu_a + sd_a * sd_a)
-            + p1 * (mu_b * mu_b + sd_b * sd_b)
+        let true_var_0 = p0 * (mu_a * mu_a + sd_a * sd_a) + p1 * (mu_b * mu_b + sd_b * sd_b)
             - true_mean_0 * true_mean_0;
         let true_mean_1 = 0.3_f64;
         let true_var_1 = 1.21_f64;
@@ -7569,15 +7610,7 @@ mod tests {
                         .expect("mams + global IMH")
                 } else {
                     run_flattened_nuts_chain_with_progress(
-                        &mut eval,
-                        &tf,
-                        c,
-                        200,
-                        n_draws,
-                        4242,
-                        &nuts_cfg,
-                        true,
-                        None,
+                        &mut eval, &tf, c, 200, n_draws, 4242, &nuts_cfg, true, None,
                     )
                     .expect("nuts + global IMH")
                 };
@@ -7806,8 +7839,7 @@ mod tests {
         );
 
         let (particles_theta, log_weights, log_z_hat, min_stage_ess_frac) =
-            run_tempered_smc_prod_local(&mut flat, &tf, &plan, &smc_plan, None)
-                .expect("smc prod");
+            run_tempered_smc_prod_local(&mut flat, &tf, &plan, &smc_plan, None).expect("smc prod");
 
         // Verify Waste-Free M = N, P = 3 retention.
         assert_eq!(
@@ -7928,15 +7960,16 @@ mod tests {
             EvalOutcome::Finite(-0.5 * r2)
         });
         let mut g_flat = FlattenedEvaluator::new(&mut g_eval, &tf);
-        let gate_default = evaluate_routing_gate(&mut g_flat, &tf, &plan, &CascadeConfig::default())
-            .expect("default gate");
+        let gate_default =
+            evaluate_routing_gate(&mut g_flat, &tf, &plan, &CascadeConfig::default())
+                .expect("default gate");
         assert_eq!(gate_default.m_gate, 256, "expected default M_gate = 256");
         let small_cfg = CascadeConfig {
             max_evals: 400,
             ..CascadeConfig::default()
         };
-        let gate_capped = evaluate_routing_gate(&mut g_flat, &tf, &plan, &small_cfg)
-            .expect("capped gate");
+        let gate_capped =
+            evaluate_routing_gate(&mut g_flat, &tf, &plan, &small_cfg).expect("capped gate");
         assert_eq!(
             gate_capped.m_gate, 100,
             "expected small max_evals=400 to cap m_gate to 100"
@@ -7944,7 +7977,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     fn test_highd_warmup_and_route_smooth_selects_mams() {
         // Smooth 260D correlated/anisotropic Gaussian with analytic means:
         // pairs (2k, 2k+1) with rho = 0.5, mean = (+0.5 / -0.5, +1.0 / 0.0), scales in [0.5, 2.0].
@@ -8016,7 +8049,8 @@ mod tests {
 
         // Verify bit-identity between local and parallel AutoWarmupGate.
         let out_par = run_cascade_parallel(
-            plan.prepare_parallel(&oracle, &device).expect("prepare parallel"),
+            plan.prepare_parallel(&oracle, &device)
+                .expect("prepare parallel"),
             &cfg,
         )
         .expect("high-d auto warmup gate parallel");
@@ -8049,7 +8083,9 @@ mod tests {
         };
         let short_plan = test_plan(1, 50, 40, 2026_0904);
         let out_forced = run_cascade_local(
-            short_plan.prepare(&oracle, &device).expect("prepare forced"),
+            short_plan
+                .prepare(&oracle, &device)
+                .expect("prepare forced"),
             &force_nuts_cfg,
         )
         .expect("forced nuts");

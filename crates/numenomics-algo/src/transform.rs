@@ -1275,12 +1275,8 @@ impl FrozenTransform {
                 );
                 &ws.g_u
             };
-            self.affine.vjp_into(
-                g_u_ref,
-                g_z_out,
-                &mut ws.dplr_scratch,
-                &mut ws.dplr_coeffs,
-            );
+            self.affine
+                .vjp_into(g_u_ref, g_z_out, &mut ws.dplr_scratch, &mut ws.dplr_coeffs);
             return;
         }
 
@@ -3398,11 +3394,12 @@ fn discover_funnel_transform_highd<E: GradEvaluator>(
     let step_k = s_k.max(0.5);
     let neck_shift = (5.0 * step_k).min(20.0 / avg_alpha.abs().max(1e-6));
     let mut pt_neck = scout.center.clone();
-    pt_neck[k] = c_k + if avg_alpha > 0.0 {
-        -neck_shift
-    } else {
-        neck_shift
-    };
+    pt_neck[k] = c_k
+        + if avg_alpha > 0.0 {
+            -neck_shift
+        } else {
+            neck_shift
+        };
     let mut child_cond_modes = scout.center.clone();
     if eval.eval_count.saturating_sub(start_evals) < max_budget
         && let EvalOutcome::Finite(_) = eval.eval_grad(&pt_neck, &mut g_base)?
@@ -3785,13 +3782,9 @@ fn lbfgs_ascent_u<E: GradEvaluator>(
             for ((xn, &xj), &dj) in x_new.iter_mut().zip(x.iter()).zip(dir.iter()) {
                 *xn = xj + step * dj;
             }
-            if let EvalOutcome::Finite(f_new) = eval_pulled_back_u_with_scratch(
-                eval,
-                funnel,
-                &x_new,
-                &mut g_new,
-                &mut f_scratch,
-            )? && f_new >= fx + 1e-4 * step * dg
+            if let EvalOutcome::Finite(f_new) =
+                eval_pulled_back_u_with_scratch(eval, funnel, &x_new, &mut g_new, &mut f_scratch)?
+                && f_new >= fx + 1e-4 * step * dg
             {
                 for j in 0..d {
                     s_buf[j] = x_new[j] - x[j];
@@ -4388,13 +4381,7 @@ fn compute_rho_aff<E: GradEvaluator>(
         let g_u_ref: &[f64] = if funnel.is_identity() {
             &g_theta
         } else {
-            funnel.vjp_with_jacobian_cached_into(
-                u_ref,
-                &g_theta,
-                &sig_cache,
-                &mut adj,
-                &mut g_u,
-            );
+            funnel.vjp_with_jacobian_cached_into(u_ref, &g_theta, &sig_cache, &mut adj, &mut g_u);
             &g_u
         };
         affine.vjp_into(g_u_ref, &mut g_w, &mut aff_scratch, &mut aff_coeffs);
@@ -4833,7 +4820,14 @@ fn run_basin_audit<E: GradEvaluator>(
             for i in 0..dim {
                 w[i] = sign * w_base[i];
             }
-            forward_host_into(host_k, &w, &mut z, kept_modes, chart_affines, &mut aff_coeffs);
+            forward_host_into(
+                host_k,
+                &w,
+                &mut z,
+                kept_modes,
+                chart_affines,
+                &mut aff_coeffs,
+            );
             if min_whitened_dist(
                 &z,
                 kept_modes,
@@ -4936,14 +4930,8 @@ fn run_basin_audit<E: GradEvaluator>(
             }
 
             // Did not return within 8 trust-radius steps: refine via L-BFGS to convergence.
-            let (mu_new, lp_new, conv_new, dprec_new) = lbfgs_ascent_u(
-                eval,
-                funnel,
-                &z,
-                max_lbfgs_iters,
-                init_grad_inf,
-                phase1_cap,
-            )?;
+            let (mu_new, lp_new, conv_new, dprec_new) =
+                lbfgs_ascent_u(eval, funnel, &z, max_lbfgs_iters, init_grad_inf, phase1_cap)?;
             if !lp_new.is_finite() || !conv_new {
                 continue;
             }
@@ -6168,12 +6156,11 @@ mod tests {
                 kept_modes.len()
             );
             let found_mu1 = kept_modes.iter().any(|m| {
-                let d_sq: f64 = m
-                    .0
-                    .iter()
-                    .zip(mu1.iter())
-                    .map(|(&a, &b)| (a - b) * (a - b))
-                    .sum();
+                let d_sq: f64 =
+                    m.0.iter()
+                        .zip(mu1.iter())
+                        .map(|(&a, &b)| (a - b) * (a - b))
+                        .sum();
                 d_sq.sqrt() < 0.25
             });
             assert!(found_mu1, "basin audit did not locate Mode 1 near mu1");
