@@ -465,6 +465,7 @@ fn paper14_algorithm1_sol_regressions_small_s_shift_invariance_creg_and_zeta_dom
     let res_small = compute_hz_psis(&small_lw, TiedWeightsPolicy::Undefined);
     assert_eq!(res_small.tail_len, 0);
     assert!(res_small.k_hat.is_none());
+    assert_eq!(res_small.quality, TailIndexQuality::Fail);
     assert_eq!(res_small.delta_used, 0.5);
     let max_small = small_lw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let sum_small: f64 = small_lw.iter().map(|&x| (x - max_small).exp()).sum();
@@ -472,6 +473,15 @@ fn paper14_algorithm1_sol_regressions_small_s_shift_invariance_creg_and_zeta_dom
         let expected = (raw - max_small) - sum_small.ln();
         assert!((got - expected).abs() < 1e-13);
     }
+
+    // P1 (tied small-S): 10 identical weights with Sentinel(0.0) must still fail on invalid M < 5
+    // rather than returning Good through the exact-tie fast path.
+    let small_tied = vec![-1.25; 10];
+    let res_small_tied = compute_hz_psis(&small_tied, TiedWeightsPolicy::Sentinel(0.0));
+    assert_eq!(res_small_tied.tail_len, 0);
+    assert!(res_small_tied.k_hat.is_none());
+    assert_eq!(res_small_tied.quality, TailIndexQuality::Fail);
+    assert_eq!(res_small_tied.delta_used, 0.5);
 
     // P2a: Exact shift invariance of the ENTIRE smoothed_log_weights vector under shift -2^52.
     let spaced_25: Vec<f64> = (0_u32..25).map(|i| 0.5 * f64::from(i)).collect();

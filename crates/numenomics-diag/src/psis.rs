@@ -669,17 +669,18 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
         return empty_fail_result(norm_lw, ess_is, 0);
     }
 
-    // Exact tied-weights detection.
-    if is_exact_constant(log_weights) {
-        return tied_result(policy, norm_lw, ess_is, 0);
-    }
-
     // Standard tail length M = min(floor(0.2 * S), floor(3 * sqrt(S))) (Paper 14 Algorithm 1 Step 1).
-    // Require 5 <= M < S without clamping small S up to 5 (so S in 6..=24 returns raw weights).
+    // Require 5 <= M < S without clamping small S up to 5 (so S < 25 always returns raw weights
+    // with Fail quality, even if weights are tied).
     let s_f = s as f64;
     let m = ((0.2 * s_f).floor() as usize).min((3.0 * s_f.sqrt()).floor() as usize);
     if m < 5 || m >= s {
         return empty_fail_result(norm_lw, ess_is, 0);
+    }
+
+    // Exact tied-weights detection.
+    if is_exact_constant(log_weights) {
+        return tied_result(policy, norm_lw, ess_is, 0);
     }
 
     // Convert to overflow-free scaled linear weights w_i = exp(lw_i - max_lw) in [0, 1].
