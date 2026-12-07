@@ -155,8 +155,11 @@ By Lemma 2, the partial bijection $\Psi_{+h} : D_{+h} \to D_{-h}$ with inverse $
 For any finite contiguous orbit segment (block) $\mathcal{B} = (z_a, z_{a+1}, \dots, z_b)$ of length $2^r$ ($r \ge 0$), define:
 - Its canonical weight $W(\mathcal{B}) := \sum_{i=a}^b e^{-H(z_i)}$ (with unnormalized Gibbs density $\tilde{\pi}(z) = e^{-H(z)}$).
 - Its **energy diameter** $\operatorname{diam}_H(\mathcal{B}) := \max_{z \in \mathcal{B}} H(z) - \min_{z \in \mathcal{B}} H(z)$.
-- The **generalized no-U-turn predicate** (`no_u_turn`):
-  $$\mathrm{NUT}(\mathcal{B}) :\Longleftrightarrow (q_b - q_a)^\top M^{-1} p_a \ge 0 \;\land\; (q_b - q_a)^\top M^{-1} p_b \ge 0.$$
+- The **generalized momentum-sum no-U-turn predicate** (`no_u_turn_rho` / `check_merged_no_u_turn`): with cumulative momentum sum $\rho(\mathcal{B}) := \sum_{i=a}^b p_i$,
+  $$\mathrm{NUT}_0(\mathcal{B}) :\Longleftrightarrow \rho(\mathcal{B})^\top M^{-1} p_a \ge 0 \;\land\; \rho(\mathcal{B})^\top M^{-1} p_b \ge 0,$$
+  and for a dyadic merge $\mathcal{B} = \mathcal{B}_L \sqcup \mathcal{B}_R$ of subtrees of size $\ge 2$ (with $p_{L,-}, p_{L,+}$ and $p_{R,-}, p_{R,+}$), the full-plus-cross-boundary predicate
+  $$\mathrm{NUT}(\mathcal{B}) :\Longleftrightarrow \mathrm{NUT}_0(\mathcal{B}) \;\land\; \mathrm{NUT}_0(\mathcal{B}_L \sqcup \{z_{R,-}\}) \;\land\; \mathrm{NUT}_0(\{z_{L,+}\} \sqcup \mathcal{B}_R).$$
+  Because reversal $R(\mathcal{B}) = (R(z_b), \dots, R(z_a))$ sends $(\rho, p_a, p_b) \mapsto (-\rho, -p_b, -p_a)$ and swaps $\mathcal{B}_L \sqcup \{z_{R,-}\}$ with $\{z_{L,+}\} \sqcup \mathcal{B}_R$, $\mathrm{NUT}(R(\mathcal{B})) = \mathrm{NUT}(\mathcal{B})$ identically.
   (Note that $\mathrm{NUT}$ depends only on the ordered endpoints $(z_a, z_b)$ of $\mathcal{B}$, and under momentum reversal $R$ the reversed block $\tilde{\mathcal{B}} = (R(z_b), \dots, R(z_a))$ satisfies $\mathrm{NUT}(\tilde{\mathcal{B}}) \iff \mathrm{NUT}(\mathcal{B})$ identically.)
 - The **internal-edge admissibility predicate** for any adjacent pair $(z_i, z_{i+1})$:
   $$E(z_i, z_{i+1}) :\Longleftrightarrow z_i \in D_{+h} \;\land\; z_{i+1} = \Psi_{+h}(z_i) \;\land\; |H(z_{i+1}) - H(z_i)| \le \Delta_{\max}.$$

@@ -53,14 +53,18 @@ use crate::math::{
     HALF_LN_2PI, can_report_evidence, dot, log_sum_exp, make_provenance, sample_chi2,
 };
 use crate::nuts::{
-    MetricAdaptation, NutsChainOutput, NutsConfig, run_nuts_chain_with_pretrained_metric_and_hook,
-    run_nuts_chain_with_progress_and_hook,
+    LowRankDiagMetric, MetricAdaptation, NutsChainOutput, NutsConfig, PooledChainState,
+    SlowWindowAction, adjust_step_size_after_metric_update, apply_chain_rescue,
+    build_pooled_warmup_windows, clamp_pooled_step_sizes_after_refresh, healthy_geometric_mean_eps,
+    init_pooled_chain, pool_metric_across_chains, pooled_warmup_bounds, rescue_plan_for_barrier,
+    run_nuts_chain_with_pretrained_metric_and_hook, run_nuts_chain_with_progress_and_hook,
+    run_pooled_production, run_pooled_warmup_window,
 };
 use crate::transform::{
-    AffineOperator, FlattenedEvaluator, FrozenTransform, FunnelTransform, Phase1Options,
-    STAGE_BRIDGE, STAGE_GATE_PILOT, STAGE_NUTS, STAGE_SMC_PILOT, STAGE_SMC_PROD, STAGE_TIER0_PROD,
-    STAGE_TIER1_PILOT, STAGE_TIER1_PROD, TransformWorkspace, build_frozen_transform,
-    stage_chain_id,
+    AffineOperator, AffineWhitening, FlattenedEvaluator, FrozenTransform, FunnelTransform,
+    Phase1Options, STAGE_BRIDGE, STAGE_GATE_PILOT, STAGE_NUTS, STAGE_SMC_PILOT, STAGE_SMC_PROD,
+    STAGE_TIER0_PROD, STAGE_TIER1_PROD, TransformWorkspace, build_frozen_transform,
+    fit_funnel_from_warmup_draws, stage_chain_id,
 };
 
 // ============================================================================
@@ -134,6 +138,9 @@ pub struct CascadeConfig {
     /// (default [`HighDPolicy::NutsOnly`]).
     #[serde(default)]
     pub highd_policy: HighDPolicy,
+    /// Opt-in Stage-1 warmup funnel non-centering refit from pooled warmup draws (default `false`).
+    #[serde(default)]
+    pub enable_warmup_funnel: bool,
 }
 
 impl Default for CascadeConfig {
@@ -142,11 +149,11 @@ impl Default for CascadeConfig {
             force_route: None,
             enable_funnel_transform: true,
             enable_quadratic_shear: true,
-            enable_tier1_radial: true,
+            enable_tier1_radial: false,
             max_evals: 0,
             nuts: NutsConfig {
-                metric_adaptation: MetricAdaptation::LowRankFisher,
-                enable_walnuts_microstep: true,
+                metric_adaptation: MetricAdaptation::BlockDiagLowRankFisher,
+                enable_walnuts_microstep: false,
                 walnuts_delta_h: 4.0,
                 walnuts_max_halvings: 2,
                 ..NutsConfig::default()
@@ -155,6 +162,7 @@ impl Default for CascadeConfig {
             enable_delayed_acceptance: false,
             enable_mams_highd: false,
             highd_policy: HighDPolicy::NutsOnly,
+            enable_warmup_funnel: false,
         }
     }
 }
@@ -1179,76 +1187,6 @@ pub fn evaluate_routing_gate<E: GradEvaluator>(
     })
 }
 
-/// Fast deterministic multi-direction outer-mode check in flattened `z`-space.
-///
-/// Probes 16 unit directions on `S^{d-1}` (8 antithetic pairs `+/- u`) at radii
-/// `r = [2.0, 4.5, 7.5]` (at most 48 scalar `log_density` evaluations, respecting `max_evals`).
-/// Returns `true` if log-density rises significantly between an inner and outer radius along
-/// any ray (`lp(r_outer) > lp(r_inner) + 1.0`, or `OutsideSupport` -> `Finite`), signaling a
-/// saddle / hidden second mode missed by single-chart Phase 1.
-fn detect_outer_mode_along_rays<E: GradEvaluator>(
-    eval: &mut FlattenedEvaluator<'_, E>,
-    transform: &FrozenTransform,
-    seed: u64,
-    max_evals: usize,
-) -> Result<bool, OracleError> {
-    const RADII: [f64; 3] = [2.0, 4.5, 7.5];
-    const N_PAIRS: usize = 8; // 8 antithetic pairs = 16 rays on S^{d-1}
-    let d = transform.dim;
-    let center = &transform.charts[0].center;
-    let mut rng = Substream::new(
-        seed,
-        PhaseDomain::Pilot,
-        stage_chain_id(STAGE_TIER1_PILOT, 1),
-        0,
-    );
-    let mut z = vec![0.0; d];
-    let mut u = vec![0.0; d];
-
-    for _ in 0..N_PAIRS {
-        let mut norm_sq = 0.0;
-        for ui in &mut u {
-            let g = rng.normal_f64();
-            *ui = g;
-            norm_sq += g * g;
-        }
-        let inv_n = norm_sq.sqrt().max(1e-12).recip();
-        for ui in &mut u {
-            *ui *= inv_n;
-        }
-
-        for sign in [1.0_f64, -1.0_f64] {
-            let mut lps = [f64::NEG_INFINITY; 3];
-            let mut n_done = 0_usize;
-            for (ri, &r) in RADII.iter().enumerate() {
-                if max_evals > 0 && transform.phase1_evals + eval.eval_count() >= max_evals {
-                    // Budget exhausted before completing the outer-mode check: fail closed
-                    // (block Tier 1 conservatively rather than claiming no outer mode exists).
-                    return Ok(true);
-                }
-                for j in 0..d {
-                    z[j] = center[j] + sign * r * u[j];
-                }
-                lps[ri] = match eval.log_density(&z)? {
-                    EvalOutcome::Finite(lp) if lp.is_finite() => lp,
-                    EvalOutcome::Finite(_) | EvalOutcome::OutsideSupport => f64::NEG_INFINITY,
-                };
-                n_done = ri + 1;
-            }
-            for inner in 0..n_done {
-                for outer in (inner + 1)..n_done {
-                    if lps[outer].is_finite()
-                        && (!lps[inner].is_finite() || lps[outer] > lps[inner] + 1.0)
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// Deterministic production particle count for Route B (`Tier1RadialJetPoU`),
 /// shared identically between `run_cascade_local` and `run_cascade_parallel`.
 fn tier1_prod_particles(gate: &RoutingGate, config: &CascadeConfig) -> usize {
@@ -1279,17 +1217,19 @@ const fn resolve_highd_fast_route(config: &CascadeConfig) -> CascadeRoute {
     }
 }
 
-/// Select Phase 3 route from `gate`, `transform`, and `config` (running optional `STAGE_TIER1_PILOT`
-/// when `K == 1` and Tier-0 fails).
+/// Select Phase 3 route from `gate`, `transform`, and `config`.
+///
+/// `Tier1RadialJetPoU` and `SuwaTodoPool` are retired from automatic routing and remain
+/// callable exclusively via explicit `config.force_route = Some(...)`.
 ///
 /// # Errors
 /// Propagates any fatal [`OracleError`].
 #[allow(clippy::cast_precision_loss)]
 pub fn select_cascade_route<E: GradEvaluator>(
-    eval: &mut FlattenedEvaluator<'_, E>,
+    _eval: &mut FlattenedEvaluator<'_, E>,
     transform: &FrozenTransform,
     gate: &RoutingGate,
-    plan: &InferencePlan,
+    _plan: &InferencePlan,
     config: &CascadeConfig,
 ) -> Result<CascadeRoute, OracleError> {
     if let Some(forced) = config.force_route {
@@ -1302,66 +1242,8 @@ pub fn select_cascade_route<E: GradEvaluator>(
     if gate.tier0_passed {
         return Ok(CascadeRoute::Tier0DefensiveIS);
     }
-    // Route F: Non-reversible Suwa-Todo Pool MCMC on borderline IS overlap (zero gradients).
-    // Keep AbsoluteEvidence on TemperedSmc / FlattenedNuts+Bridge for dedicated log Z estimation.
-    if plan.output_request != OutputRequest::AbsoluteEvidence
-        && !transform.charts.is_empty()
-        && transform.dim <= 64
-        && !gate.shell_flagged
-        && !gate.shell_inconclusive
-        && gate.k_hat_safe.is_finite()
-        && gate.k_hat_safe >= 0.50
-        && gate.k_hat_safe < 0.85
-        && gate.min_eff >= 0.03
-    {
-        return Ok(CascadeRoute::SuwaTodoPool);
-    }
-    if transform.charts.len() >= 2 || gate.shell_flagged {
+    if transform.charts.len() >= 2 || (gate.shell_flagged && transform.dim <= 16) {
         return Ok(CascadeRoute::TemperedSmc);
-    }
-    // Optional Route B (`Tier1RadialJetPoU`) on unimodal localized failure.
-    if config.enable_tier1_radial
-        && transform.charts.len() == 1
-        && transform.mode_converged
-        && transform.dim <= 32
-    {
-        let pilot_n = 64_usize;
-        let center_zero = vec![0.0; transform.dim];
-        let f0_zero = match eval.log_density(&center_zero)? {
-            EvalOutcome::Finite(v) if v.is_finite() => Some(v),
-            _ => None,
-        };
-        let pilot_key = Philox4x32::derive_phase_key(plan.seed, PhaseDomain::Pilot);
-        let mut lws = Vec::with_capacity(pilot_n);
-        let mut u_buf = vec![0.0; transform.dim];
-        let mut scratch = vec![0.0; transform.dim];
-        let mut theta_buf = vec![0.0; transform.dim];
-        for i in 0..pilot_n {
-            let lw = sample_tier1_radial_particle_into(
-                eval,
-                transform.dim,
-                pilot_key,
-                STAGE_TIER1_PILOT,
-                i as u64,
-                f0_zero,
-                &center_zero,
-                &mut u_buf,
-                &mut scratch,
-                &mut theta_buf,
-            )?;
-            lws.push(lw);
-        }
-        let hz_t1 = compute_hz_psis(&lws, TiedWeightsPolicy::Undefined);
-        let k_hat_safe_t1 = hz_t1.k_hat_safe.unwrap_or(f64::INFINITY);
-        let ess_raw = kish_ess(&lws);
-        let ess_smooth = kish_ess(&hz_t1.smoothed_log_weights);
-        let eff = ess_raw.min(ess_smooth) / (pilot_n as f64);
-        if k_hat_safe_t1.is_finite() && k_hat_safe_t1 < 0.50 && eff >= 0.15 {
-            if detect_outer_mode_along_rays(eval, transform, plan.seed, config.max_evals)? {
-                return Ok(CascadeRoute::TemperedSmc);
-            }
-            return Ok(CascadeRoute::Tier1RadialJetPoU);
-        }
     }
     Ok(if config.enable_mams_highd {
         CascadeRoute::MicrocanonicalMams
@@ -1688,6 +1570,7 @@ fn smc_hmc_step<E: GradEvaluator>(
     cached_q0_lp: &mut Option<f64>,
     beta: f64,
     eps: f64,
+    diag_scale: Option<&[f64]>,
     n_leapfrog: usize,
     rng: &mut Substream,
     scratch: &mut SmcScratch,
@@ -1868,17 +1751,33 @@ fn smc_hmc_step<E: GradEvaluator>(
     let mut lp_t_new = *lp_target;
     let mut log_q1 = log_q0;
 
-    // Half step momentum.
+    // Half step momentum (with optional frozen per-stage diagonal momentum preconditioning `s`).
     let half_eps = 0.5 * eps;
-    for i in 0..d {
-        scratch.p[i] += half_eps * scratch.g_cur[i];
+    let s_opt = diag_scale.filter(|s| s.len() == d);
+    if let Some(s) = s_opt {
+        for i in 0..d {
+            scratch.p[i] += half_eps * s[i] * scratch.g_cur[i];
+        }
+    } else {
+        for i in 0..d {
+            scratch.p[i] += half_eps * scratch.g_cur[i];
+        }
     }
 
     for step in 0..n_leapfrog {
-        for i in 0..d {
-            scratch.q_cur[i] += eps * scratch.p[i];
-            if !scratch.q_cur[i].is_finite() {
-                return Ok(false);
+        if let Some(s) = s_opt {
+            for i in 0..d {
+                scratch.q_cur[i] += eps * s[i] * scratch.p[i];
+                if !scratch.q_cur[i].is_finite() {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for i in 0..d {
+                scratch.q_cur[i] += eps * scratch.p[i];
+                if !scratch.q_cur[i].is_finite() {
+                    return Ok(false);
+                }
             }
         }
         let EvalOutcome::Finite(lpt) =
@@ -1898,7 +1797,8 @@ fn smc_hmc_step<E: GradEvaluator>(
                 if !g.is_finite() {
                     return Ok(false);
                 }
-                scratch.p[i] += p_step * g;
+                let si = s_opt.map_or(1.0, |s| s[i]);
+                scratch.p[i] += p_step * si * g;
             }
         } else {
             log_q1 = q0.log_density_and_grad_with_scratch(
@@ -1912,7 +1812,8 @@ fn smc_hmc_step<E: GradEvaluator>(
                 if !g.is_finite() {
                     return Ok(false);
                 }
-                scratch.p[i] += p_step * g;
+                let si = s_opt.map_or(1.0, |s| s[i]);
+                scratch.p[i] += p_step * si * g;
             }
         }
     }
@@ -2093,6 +1994,10 @@ pub struct SmcPlan {
     pub ladder: Vec<f64>,
     /// Frozen HMC step size per transition `t = 1..ladder.len()`.
     pub step_sizes: Vec<f64>,
+    /// Frozen per-stage diagonal momentum scales `s_j in [0.05, 20.0]` (`M^{-1} = diag(s^2)`)
+    /// estimated strictly on the independent pilot particles (unit `1.0` for multi-chart targets
+    /// which already use exact auxiliary-chart whitening).
+    pub stage_scales: Vec<Vec<f64>>,
     /// Number of fresh production SMC ancestors `M = N` (each generating `P = 3` waste-free states).
     pub n_prod: usize,
     /// Whether the pilot ladder reached `beta = 1.0` within `t_max` stages without cliff-jumping.
@@ -2163,8 +2068,11 @@ pub fn run_smc_pilot_local<E: GradEvaluator>(
 
     let mut ladder = vec![0.0_f64];
     let mut step_sizes = Vec::new();
+    let mut stage_scales: Vec<Vec<f64>> = Vec::new();
     let mut beta = 0.0_f64;
     let mut eps = (0.5 / (d as f64).powf(0.25)).clamp(0.05, 0.5);
+    let mut min_pilot_ess_frac = 1.0_f64;
+    let mut last_acc_rate = 1.0_f64;
     let mut smc_scratch = SmcScratch::new(d, transform.charts.len());
     let mut next_z: Vec<Vec<f64>> = vec![vec![0.0; d]; n_pilot];
     let mut next_lp = vec![f64::NEG_INFINITY; n_pilot];
@@ -2204,6 +2112,8 @@ pub fn run_smc_pilot_local<E: GradEvaluator>(
                 }
             })
             .collect();
+        let stage_ess_frac = kish_ess(&log_g) / (n_pilot as f64);
+        min_pilot_ess_frac = min_pilot_ess_frac.min(stage_ess_frac);
 
         let mut resamp_rng = Substream::new(
             plan.seed,
@@ -2228,6 +2138,54 @@ pub fn run_smc_pilot_local<E: GradEvaluator>(
         core::mem::swap(&mut p_lp, &mut next_lp);
         core::mem::swap(&mut p_grad, &mut next_grad);
 
+        // Estimate frozen per-stage diagonal momentum scale `s_j` strictly on pilot particles
+        // (shrunk toward 1.0, clamped to [0.05, 20.0]). Multi-chart targets already use exact
+        // auxiliary-chart whitening in `smc_hmc_step`, so keep unit scale there.
+        let stage_scale = if transform.charts.len() >= 2 {
+            vec![1.0_f64; d]
+        } else {
+            let mut mean = vec![0.0_f64; d];
+            let mut n_fin = 0_usize;
+            for i in 0..n_pilot {
+                if p_lp[i].is_finite() && p_z[i].iter().all(|v| v.is_finite()) {
+                    for j in 0..d {
+                        mean[j] += p_z[i][j];
+                    }
+                    n_fin += 1;
+                }
+            }
+            if n_fin >= 8 {
+                let nf = n_fin as f64;
+                for m in &mut mean {
+                    *m /= nf;
+                }
+                let mut var = vec![0.0_f64; d];
+                for i in 0..n_pilot {
+                    if p_lp[i].is_finite() && p_z[i].iter().all(|v| v.is_finite()) {
+                        for j in 0..d {
+                            let dj = p_z[i][j] - mean[j];
+                            var[j] += dj * dj;
+                        }
+                    }
+                }
+                let denom = (nf - 1.0).max(1.0);
+                let shrink_w = nf / (nf + 16.0);
+                let mut sc = Vec::with_capacity(d);
+                for vj in var {
+                    let s_raw = (vj / denom).max(0.0).sqrt();
+                    let s_shrunk = if s_raw.is_finite() && s_raw > 0.0 {
+                        (shrink_w * s_raw + (1.0 - shrink_w)).clamp(0.05, 20.0)
+                    } else {
+                        1.0
+                    };
+                    sc.push(s_shrunk);
+                }
+                sc
+            } else {
+                vec![1.0_f64; d]
+            }
+        };
+
         let mut accepts = 0_usize;
         let step_chain_id = stage_chain_id(STAGE_SMC_PILOT, t as u32);
         for i in 0..n_pilot {
@@ -2245,6 +2203,7 @@ pub fn run_smc_pilot_local<E: GradEvaluator>(
                 &mut cached_q0_lp,
                 next_beta,
                 eps,
+                Some(&stage_scale),
                 3,
                 &mut m_rng,
                 &mut smc_scratch,
@@ -2253,7 +2212,9 @@ pub fn run_smc_pilot_local<E: GradEvaluator>(
             }
         }
         let acc_rate = (accepts as f64) / (n_pilot as f64);
+        last_acc_rate = acc_rate;
         step_sizes.push(eps);
+        stage_scales.push(stage_scale);
         if acc_rate > 0.75 {
             eps = (eps * 1.3).min(1.0);
         } else if acc_rate < 0.45 {
@@ -2263,7 +2224,74 @@ pub fn run_smc_pilot_local<E: GradEvaluator>(
         ladder.push(beta);
     }
 
-    let complete = beta >= 1.0 - 1e-12;
+    // Verify pilot diversity strictly in Phase 2 before committing to production SMC:
+    // require median coordinate spread > 1e-6 AND at least max(4, n_pilot / 16) distinct
+    // surviving particle states at beta = 1.0, otherwise escalate cleanly to FlattenedNuts
+    // prior to drawing any production particles (zero bias).
+    let mut coord_spreads: Vec<f64> = Vec::with_capacity(d);
+    for j in 0..d {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for (i, z) in p_z.iter().enumerate() {
+            if p_lp[i].is_finite() {
+                let v = z[j];
+                if v.is_finite() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+        }
+        if lo.is_finite() && hi.is_finite() {
+            coord_spreads.push(hi - lo);
+        } else {
+            coord_spreads.push(0.0);
+        }
+    }
+    coord_spreads.sort_by(f64::total_cmp);
+    let median_spread = if coord_spreads.is_empty() {
+        0.0
+    } else {
+        let mid = coord_spreads.len() / 2;
+        if coord_spreads.len() % 2 == 1 {
+            coord_spreads[mid]
+        } else {
+            f64::midpoint(coord_spreads[mid - 1], coord_spreads[mid])
+        }
+    };
+    let mut alive_indices: Vec<usize> = (0..n_pilot)
+        .filter(|&i| p_lp[i].is_finite() && p_z[i].iter().all(|v| v.is_finite()))
+        .collect();
+    alive_indices.sort_by(|&a, &b| {
+        for (xa, xb) in p_z[a].iter().zip(p_z[b].iter()) {
+            let ord = xa.to_bits().cmp(&xb.to_bits());
+            if ord != core::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        core::cmp::Ordering::Equal
+    });
+    let mut n_distinct_states = 0_usize;
+    let mut prev_idx: Option<usize> = None;
+    for idx in alive_indices {
+        let same_as_prev = prev_idx.is_some_and(|p| {
+            p_z[p]
+                .iter()
+                .zip(p_z[idx].iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        });
+        if !same_as_prev {
+            n_distinct_states += 1;
+            prev_idx = Some(idx);
+        }
+    }
+    let min_distinct_states = 4_usize.max(n_pilot / 16);
+    let pilot_spread_ok = median_spread.is_finite()
+        && median_spread > 1e-6
+        && n_distinct_states >= min_distinct_states;
+    let complete = beta >= 1.0 - 1e-12
+        && min_pilot_ess_frac >= 0.15
+        && last_acc_rate >= 0.10
+        && pilot_spread_ok;
     let n_prod = {
         let requested = plan.n_draws.saturating_mul(plan.n_chains.max(1));
         let base = if requested > 2000 {
@@ -2287,6 +2315,7 @@ pub fn run_smc_pilot_local<E: GradEvaluator>(
     Ok(SmcPlan {
         ladder,
         step_sizes,
+        stage_scales,
         n_prod,
         complete,
     })
@@ -2507,6 +2536,7 @@ pub fn mutate_smc_prod_particle<E: GradEvaluator>(
         particle_idx,
         beta_t,
         eps_t,
+        None,
         &mut smc_scratch,
     )
 }
@@ -2521,6 +2551,7 @@ fn mutate_smc_prod_particle_with_key<E: GradEvaluator>(
     particle_idx: u64,
     beta_t: f64,
     eps_t: f64,
+    diag_scale: Option<&[f64]>,
     smc_scratch: &mut SmcScratch,
 ) -> Result<(), OracleError> {
     if !particle.lp.is_finite() {
@@ -2542,6 +2573,7 @@ fn mutate_smc_prod_particle_with_key<E: GradEvaluator>(
             &mut cached_q0_lp,
             beta_t,
             eps_t,
+            diag_scale,
             3,
             &mut m_rng,
             smc_scratch,
@@ -2564,6 +2596,7 @@ fn mutate_smc_prod_triplet_with_key<E: GradEvaluator>(
     particle_idx: u64,
     beta_t: f64,
     eps_t: f64,
+    diag_scale: Option<&[f64]>,
     smc_scratch: &mut SmcScratch,
 ) -> Result<(), OracleError> {
     out_triplet[0].clone_from(ancestor);
@@ -2587,6 +2620,7 @@ fn mutate_smc_prod_triplet_with_key<E: GradEvaluator>(
         &mut cached_q0_lp,
         beta_t,
         eps_t,
+        diag_scale,
         3,
         &mut m_rng,
         smc_scratch,
@@ -2602,6 +2636,7 @@ fn mutate_smc_prod_triplet_with_key<E: GradEvaluator>(
         &mut cached_q0_lp,
         beta_t,
         eps_t,
+        diag_scale,
         3,
         &mut m_rng,
         smc_scratch,
@@ -2657,6 +2692,7 @@ fn run_tempered_smc_prod_local<E: GradEvaluator>(
         let beta_prev = smc_plan.ladder[t - 1];
         let beta_t = smc_plan.ladder[t];
         let eps_t = smc_plan.step_sizes[t - 1];
+        let scale_t = smc_plan.stage_scales.get(t - 1).map(Vec::as_slice);
 
         let (log_z_inc, stage_ess_frac) = smc_prod_reweight_and_resample_waste_free(
             &smc_pool,
@@ -2690,6 +2726,7 @@ fn run_tempered_smc_prod_local<E: GradEvaluator>(
                 i as u64,
                 beta_t,
                 eps_t,
+                scale_t,
                 &mut smc_scratch,
             )?;
             if let Some(p) = prog {
@@ -3639,6 +3676,822 @@ pub fn run_flattened_nuts_chain<E: GradEvaluator>(
     )
 }
 
+#[inline]
+fn affine_is_identity(affine: &AffineWhitening) -> bool {
+    matches!(affine.op, AffineOperator::Identity) && affine.shift.iter().all(|&s| s == 0.0)
+}
+
+/// Build deterministic `z`-space initialization candidates for chain `chain_idx`:
+/// 1. Mapped Phase-1 Pathfinder typical-set starts (rotated by `chain_idx`),
+/// 2. Overdispersed `chart.center + 0.5 * N(0, I)` draw,
+/// 3. Exact `chart.center`.
+#[allow(clippy::cast_possible_truncation)]
+fn build_nuts_init_candidates(
+    transform: &FrozenTransform,
+    chain_idx: usize,
+    seed: u64,
+) -> Vec<Vec<f64>> {
+    let dim = transform.dim;
+    let chain_id = stage_chain_id(STAGE_NUTS, chain_idx as u32);
+    let mut candidates: Vec<Vec<f64>> = Vec::with_capacity(transform.pathfinder_starts.len() + 2);
+    if !transform.pathfinder_starts.is_empty() {
+        let n_pf = transform.pathfinder_starts.len();
+        for k in 0..n_pf {
+            let idx = (chain_idx + k) % n_pf;
+            if let Some(z_pf) = transform.physical_to_z(&transform.pathfinder_starts[idx]) {
+                candidates.push(z_pf);
+            }
+        }
+    }
+    if !transform.charts.is_empty() {
+        let mut init_rng = Substream::new(seed, PhaseDomain::Pilot, chain_id, u64::MAX - 1);
+        let ch = &transform.charts[chain_idx % transform.charts.len()];
+        let mut z0 = vec![0.0; dim];
+        for j in 0..dim {
+            z0[j] = ch.center[j] + 0.5 * init_rng.normal_f64();
+        }
+        candidates.push(z0);
+        candidates.push(ch.center.clone());
+    }
+    candidates
+}
+
+/// Do-No-Harm Geometry Gate for `FlattenedNuts`: when Phase 2 proved that MAP dense whitening
+/// or quadratic shear failed on a unimodal target, reset affine/shear to identity (and drop an
+/// actively harmful funnel) so NUTS's pooled Fisher metric learns exact typical-set geometry.
+fn maybe_do_no_harm_mcmc_transform(
+    transform: &FrozenTransform,
+    gate: &RoutingGate,
+    gate_ran: bool,
+) -> Option<FrozenTransform> {
+    let bad_map_geom = !gate.tier0_passed
+        && gate_ran
+        && transform.charts.len() == 1
+        && (transform.affine.has_dense_whitening() || !transform.shear.is_identity())
+        && (gate.min_eff < 0.05 || gate.shell_flagged || gate.k_hat_safe > 0.7);
+    if bad_map_geom {
+        let drop_funnel =
+            !transform.funnel.is_identity() && (gate.min_eff < 0.01 && gate.shell_flagged);
+        Some(transform.with_identity_geometry_for_mcmc(drop_funnel))
+    } else {
+        None
+    }
+}
+
+/// Shared production hook for Route D (`FlattenedNuts`): exact involutive mode-teleportation
+/// and/or global `q_0` IMH jumps at fixed `imh_cadence`.
+#[allow(clippy::too_many_arguments)]
+fn nuts_production_jump_hook<E: GradEvaluator>(
+    step: usize,
+    imh_cadence: usize,
+    use_teleport: bool,
+    q0: Option<&DefensiveMixture<'_>>,
+    transform: &FrozenTransform,
+    ev: &mut FlattenedEvaluator<'_, E>,
+    z_cur: &mut [f64],
+    lp_cur: &mut f64,
+    grad_cur: &mut [f64],
+    rng: &mut Substream,
+) -> Result<(), OracleError> {
+    if (step + 1).is_multiple_of(imh_cadence) {
+        let move_idx = (step + 1) / imh_cadence;
+        match (use_teleport, q0) {
+            (true, Some(mix)) => {
+                if move_idx % 2 == 1 {
+                    let _ = mode_teleport_step(ev, transform, z_cur, lp_cur, Some(grad_cur), rng)?;
+                } else {
+                    let _ = global_q0_imh_step(ev, mix, z_cur, lp_cur, Some(grad_cur), rng)?;
+                }
+            }
+            (true, None) => {
+                let _ = mode_teleport_step(ev, transform, z_cur, lp_cur, Some(grad_cur), rng)?;
+            }
+            (false, Some(mix)) => {
+                let _ = global_q0_imh_step(ev, mix, z_cur, lp_cur, Some(grad_cur), rng)?;
+            }
+            (false, None) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Map a `z`-space `NutsChainOutput` back to physical `theta`-space via `transform.forward_into`.
+fn map_z_chain_to_theta(
+    z_chain: NutsChainOutput,
+    transform: &FrozenTransform,
+    n_draws: usize,
+) -> (NutsChainOutput, Vec<f64>) {
+    let dim = transform.dim;
+    let mut theta_draws = Vec::with_capacity(z_chain.draws.len());
+    let mut fwd_ws = TransformWorkspace::new(transform);
+    for d_idx in 0..n_draws {
+        let z_slice = &z_chain.draws[d_idx * dim..(d_idx + 1) * dim];
+        let _ = transform.forward_into(z_slice, &mut fwd_ws);
+        theta_draws.extend_from_slice(fwd_ws.theta());
+    }
+    let theta_chain = NutsChainOutput {
+        draws: theta_draws,
+        energies: z_chain.energies,
+        n_divergent: z_chain.n_divergent,
+        final_step_size: z_chain.final_step_size,
+        inv_mass_diag: z_chain.inv_mass_diag,
+    };
+    (theta_chain, z_chain.draws)
+}
+
+/// Pool all chains' buffered `(pos, grad)` warmup histories in deterministic `0..states.len()` order.
+fn collect_pooled_warmup_histories(states: &[PooledChainState]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let total: usize = states.iter().map(|s| s.adapter_histories().0.len()).sum();
+    let mut pos = Vec::with_capacity(total);
+    let mut grad = Vec::with_capacity(total);
+    for state in states {
+        let (ph, gh) = state.adapter_histories();
+        pos.extend(ph.iter().cloned());
+        grad.extend(gh.iter().cloned());
+    }
+    (pos, grad)
+}
+
+/// Output bundle returned by synchronized pooled `FlattenedNuts` runners.
+struct PooledFlattenedNutsOutput {
+    chains: Vec<NutsChainOutput>,
+    z_chains: Vec<Vec<f64>>,
+    mcmc_transform: FrozenTransform,
+    warmup_funnel_applied: bool,
+    evals: usize,
+    nonfin: usize,
+}
+
+/// Snapshot of a healthy donor chain and jittered proposal for one rescued chain.
+struct RescueDonorSnapshot {
+    donor_theta: Vec<f64>,
+    donor_lp: f64,
+    donor_grad: Vec<f64>,
+    proposed_theta: Vec<f64>,
+}
+
+/// Evaluated chain state after warmup-only coordinate reparameterization (`u = funnel.inverse(theta)`).
+struct RemappedChainState {
+    u: Vec<f64>,
+    lp_u: f64,
+    grad_u: Vec<f64>,
+}
+
+/// Synchronized multi-chain pooled Route D (`FlattenedNuts`) runner for sequential / WASM execution.
+///
+/// Bit-identical to [`run_pooled_flattened_nuts_parallel`].
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
+fn run_pooled_flattened_nuts_local<E: GradEvaluator>(
+    eval_inner: &mut E,
+    initial_transform: FrozenTransform,
+    n_chains: usize,
+    n_warmup: usize,
+    n_draws: usize,
+    seed: u64,
+    config: &CascadeConfig,
+    enable_global_imh: bool,
+    prog: Option<&progress::CascadeProgress>,
+) -> Result<PooledFlattenedNutsOutput, OracleError> {
+    let n_chains = n_chains.max(1);
+    let dim = initial_transform.dim;
+    let total_work = n_chains * (n_warmup + n_draws);
+    let mut mcmc_transform = initial_transform;
+    let mut evals = 0_usize;
+    let mut nonfin = 0_usize;
+
+    // 1. Deterministic chain initialization (Pathfinder starts -> jittered center -> center).
+    let mut states: Vec<PooledChainState> = Vec::with_capacity(n_chains);
+    for c in 0..n_chains {
+        let chain_id = stage_chain_id(STAGE_NUTS, c as u32);
+        let cand_owned = build_nuts_init_candidates(&mcmc_transform, c, seed);
+        let cand_refs: Vec<&[f64]> = cand_owned.iter().map(Vec::as_slice).collect();
+        let mut flat = FlattenedEvaluator::new(eval_inner, &mcmc_transform);
+        let st = init_pooled_chain(&mut flat, dim, chain_id, seed, &config.nuts, &cand_refs)?;
+        evals += flat.eval_count();
+        nonfin += flat.n_nonfinite();
+        states.push(st);
+    }
+
+    // 2. Synchronized pooled warmup across expanding windows.
+    let (slow_start, slow_end, early_depth_end) =
+        pooled_warmup_bounds(n_warmup, config.nuts.adapt_mass_matrix);
+    let windows = build_pooled_warmup_windows(n_warmup, config.nuts.adapt_mass_matrix);
+    let mut metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
+    let mut warmup_funnel_checked = false;
+    let mut warmup_funnel_applied = false;
+
+    for (w_idx, &(start_step, end_step, action, allow_rescue)) in windows.iter().enumerate() {
+        let barrier_idx = w_idx as u64;
+        for state in &mut states {
+            let mut flat = FlattenedEvaluator::new(eval_inner, &mcmc_transform);
+            run_pooled_warmup_window(
+                state,
+                &mut flat,
+                &metric,
+                start_step,
+                end_step,
+                slow_start,
+                slow_end,
+                early_depth_end,
+                seed,
+                &config.nuts,
+                |is_draw, divergent| {
+                    if let Some(p) = prog {
+                        p.phase3_tick(
+                            1,
+                            total_work,
+                            CascadeRoute::FlattenedNuts,
+                            u64::from(is_draw && divergent),
+                        );
+                    }
+                },
+            )?;
+            evals += flat.eval_count();
+            nonfin += flat.n_nonfinite();
+        }
+
+        // Warmup-only outlier-chain rescue at early/mid barriers.
+        if allow_rescue && n_chains >= 2 {
+            let rescue_plan = rescue_plan_for_barrier(&states, &metric, seed, barrier_idx);
+            if rescue_plan.iter().any(Option::is_some) {
+                let healthy_eps = healthy_geometric_mean_eps(&states, &rescue_plan);
+                let donor_snapshots: Vec<Option<RescueDonorSnapshot>> = rescue_plan
+                    .into_iter()
+                    .map(|opt| {
+                        opt.map(|(donor_idx, proposed_theta)| {
+                            let d_st = &states[donor_idx];
+                            RescueDonorSnapshot {
+                                donor_theta: d_st.theta.clone(),
+                                donor_lp: d_st.lp,
+                                donor_grad: d_st.grad.clone(),
+                                proposed_theta,
+                            }
+                        })
+                    })
+                    .collect();
+                for (state, snap_opt) in states.iter_mut().zip(donor_snapshots) {
+                    if let Some(snap) = snap_opt {
+                        let mut flat = FlattenedEvaluator::new(eval_inner, &mcmc_transform);
+                        apply_chain_rescue(
+                            state,
+                            &snap.donor_theta,
+                            snap.donor_lp,
+                            &snap.donor_grad,
+                            &snap.proposed_theta,
+                            healthy_eps,
+                            &mut flat,
+                        )?;
+                        evals += flat.eval_count();
+                        nonfin += flat.n_nonfinite();
+                    }
+                }
+            }
+        }
+
+        // Optional Stage-1 warmup funnel non-centering refit on pure identity z == theta.
+        if config.enable_warmup_funnel
+            && !warmup_funnel_checked
+            && action != SlowWindowAction::None
+            && end_step < n_warmup
+            && mcmc_transform.funnel.is_identity()
+            && affine_is_identity(&mcmc_transform.affine)
+            && mcmc_transform.shear.is_identity()
+            && mcmc_transform.charts.len() == 1
+        {
+            let total_samples: usize = states.iter().map(|s| s.adapter_histories().0.len()).sum();
+            if total_samples >= 48 {
+                warmup_funnel_checked = true;
+                let (pooled_pos, pooled_grad) = collect_pooled_warmup_histories(&states);
+                let fitted_funnel = fit_funnel_from_warmup_draws(&pooled_pos, &pooled_grad, dim);
+                if !fitted_funnel.is_identity() {
+                    let mut cand_tf = mcmc_transform.clone();
+                    cand_tf.funnel = fitted_funnel;
+                    let mut mapped_states: Vec<Option<RemappedChainState>> =
+                        Vec::with_capacity(n_chains);
+                    for state in &states {
+                        let u = cand_tf.funnel.inverse(&state.theta);
+                        if !u.iter().all(|v| v.is_finite()) {
+                            mapped_states.push(None);
+                            continue;
+                        }
+                        let mut new_grad = vec![0.0; dim];
+                        let mut flat = FlattenedEvaluator::new(eval_inner, &cand_tf);
+                        let eval_res = flat.log_density_grad(&u, &mut new_grad)?;
+                        evals += flat.eval_count();
+                        nonfin += flat.n_nonfinite();
+                        match eval_res {
+                            EvalOutcome::Finite(lp_u)
+                                if lp_u.is_finite() && new_grad.iter().all(|v| v.is_finite()) =>
+                            {
+                                mapped_states.push(Some(RemappedChainState {
+                                    u,
+                                    lp_u,
+                                    grad_u: new_grad,
+                                }));
+                            }
+                            _ => mapped_states.push(None),
+                        }
+                    }
+                    if mapped_states.iter().all(Option::is_some) {
+                        mcmc_transform = cand_tf;
+                        warmup_funnel_applied = true;
+                        metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
+                        let funnel_barrier = barrier_idx ^ 0x4655_4E4E_454C_0000_u64;
+                        for (state, mapped) in states.iter_mut().zip(mapped_states) {
+                            let remapped = mapped.expect("verified all Some");
+                            state.theta = remapped.u;
+                            state.lp = remapped.lp_u;
+                            state.grad = remapped.grad_u;
+                            state.reset_adapter_after_reparam();
+                            let mut flat = FlattenedEvaluator::new(eval_inner, &mcmc_transform);
+                            adjust_step_size_after_metric_update(
+                                state,
+                                &mut flat,
+                                &metric,
+                                1.0,
+                                true,
+                                seed,
+                                funnel_barrier,
+                                &config.nuts,
+                            )?;
+                            evals += flat.eval_count();
+                            nonfin += flat.n_nonfinite();
+                        }
+                        clamp_pooled_step_sizes_after_refresh(&mut states);
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Pooled metric adaptation & per-chain step-size adjustment.
+        if action != SlowWindowAction::None && config.nuts.adapt_mass_matrix {
+            let (scale_ratio, structure_changed) =
+                pool_metric_across_chains(&mut states, &mut metric, action, &config.nuts);
+            for state in &mut states {
+                let mut flat = FlattenedEvaluator::new(eval_inner, &mcmc_transform);
+                adjust_step_size_after_metric_update(
+                    state,
+                    &mut flat,
+                    &metric,
+                    scale_ratio,
+                    structure_changed,
+                    seed,
+                    barrier_idx,
+                    &config.nuts,
+                )?;
+                evals += flat.eval_count();
+                nonfin += flat.n_nonfinite();
+            }
+            if structure_changed {
+                clamp_pooled_step_sizes_after_refresh(&mut states);
+            }
+        }
+    }
+
+    // 3. Frozen-metric independent production sampling.
+    let use_teleport = mcmc_transform.charts.len() >= 2;
+    let q0 = (enable_global_imh && !warmup_funnel_applied && !mcmc_transform.charts.is_empty())
+        .then(|| DefensiveMixture::new(&mcmc_transform));
+    let imh_cadence = if use_teleport {
+        4
+    } else if dim >= 32 {
+        64
+    } else {
+        8
+    };
+
+    let mut chains = Vec::with_capacity(n_chains);
+    let mut z_chains = Vec::with_capacity(n_chains);
+    for state in &mut states {
+        let mut flat = FlattenedEvaluator::new(eval_inner, &mcmc_transform);
+        let z_chain = run_pooled_production(
+            state,
+            &mut flat,
+            &metric,
+            n_draws,
+            seed,
+            &config.nuts,
+            |step, ev, z_cur, lp_cur, grad_cur, rng| {
+                nuts_production_jump_hook(
+                    step,
+                    imh_cadence,
+                    use_teleport,
+                    q0.as_ref(),
+                    &mcmc_transform,
+                    ev,
+                    z_cur,
+                    lp_cur,
+                    grad_cur,
+                    rng,
+                )
+            },
+            |is_draw, divergent| {
+                if let Some(p) = prog {
+                    p.phase3_tick(
+                        1,
+                        total_work,
+                        CascadeRoute::FlattenedNuts,
+                        u64::from(is_draw && divergent),
+                    );
+                }
+            },
+        )?;
+        evals += flat.eval_count();
+        nonfin += flat.n_nonfinite();
+        let (theta_chain, z_draws) = map_z_chain_to_theta(z_chain, &mcmc_transform, n_draws);
+        chains.push(theta_chain);
+        z_chains.push(z_draws);
+    }
+
+    Ok(PooledFlattenedNutsOutput {
+        chains,
+        z_chains,
+        mcmc_transform,
+        warmup_funnel_applied,
+        evals,
+        nonfin,
+    })
+}
+
+/// Synchronized multi-chain pooled Route D (`FlattenedNuts`) runner for Rayon parallel execution.
+///
+/// Guarantees **bit-identical** outputs to [`run_pooled_flattened_nuts_local`].
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
+fn run_pooled_flattened_nuts_parallel<O>(
+    oracle: &O,
+    lead_eval: &mut O::WorkerEvaluator,
+    initial_transform: FrozenTransform,
+    n_chains: usize,
+    n_warmup: usize,
+    n_draws: usize,
+    seed: u64,
+    config: &CascadeConfig,
+    enable_global_imh: bool,
+    prog: Option<&progress::CascadeProgress>,
+) -> Result<PooledFlattenedNutsOutput, OracleError>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator,
+{
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = oracle;
+        run_pooled_flattened_nuts_local(
+            lead_eval,
+            initial_transform,
+            n_chains,
+            n_warmup,
+            n_draws,
+            seed,
+            config,
+            enable_global_imh,
+            prog,
+        )
+    }
+
+    #[cfg(feature = "parallel")]
+    {
+        let _ = lead_eval;
+        let n_chains = n_chains.max(1);
+        let dim = initial_transform.dim;
+        let total_work = n_chains * (n_warmup + n_draws);
+        let mut mcmc_transform = initial_transform;
+        let mut evals = 0_usize;
+        let mut nonfin = 0_usize;
+
+        // Spawn one persistent worker evaluator per chain so Rayon never respawns across barriers.
+        let mut workers: Vec<O::WorkerEvaluator> = Vec::with_capacity(n_chains);
+        for _ in 0..n_chains {
+            workers.push(oracle.spawn_worker_evaluator()?);
+        }
+
+        // 1. Parallel deterministic chain initialization.
+        let init_out: Vec<(PooledChainState, usize, usize)> = workers
+            .par_iter_mut()
+            .enumerate()
+            .map(|(c, worker)| {
+                let chain_id = stage_chain_id(STAGE_NUTS, c as u32);
+                let cand_owned = build_nuts_init_candidates(&mcmc_transform, c, seed);
+                let cand_refs: Vec<&[f64]> = cand_owned.iter().map(Vec::as_slice).collect();
+                let mut flat = FlattenedEvaluator::new(worker, &mcmc_transform);
+                let st =
+                    init_pooled_chain(&mut flat, dim, chain_id, seed, &config.nuts, &cand_refs)?;
+                Ok((st, flat.eval_count(), flat.n_nonfinite()))
+            })
+            .collect::<Result<Vec<_>, OracleError>>()?;
+        let mut states: Vec<PooledChainState> = Vec::with_capacity(n_chains);
+        for (st, ev, nf) in init_out {
+            evals += ev;
+            nonfin += nf;
+            states.push(st);
+        }
+
+        // 2. Synchronized pooled warmup across expanding windows.
+        let (slow_start, slow_end, early_depth_end) =
+            pooled_warmup_bounds(n_warmup, config.nuts.adapt_mass_matrix);
+        let windows = build_pooled_warmup_windows(n_warmup, config.nuts.adapt_mass_matrix);
+        let mut metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
+        let mut warmup_funnel_checked = false;
+        let mut warmup_funnel_applied = false;
+
+        for (w_idx, &(start_step, end_step, action, allow_rescue)) in windows.iter().enumerate() {
+            let barrier_idx = w_idx as u64;
+            let win_counts: Vec<(usize, usize)> = states
+                .par_iter_mut()
+                .zip(workers.par_iter_mut())
+                .map(|(state, worker)| {
+                    let mut flat = FlattenedEvaluator::new(worker, &mcmc_transform);
+                    run_pooled_warmup_window(
+                        state,
+                        &mut flat,
+                        &metric,
+                        start_step,
+                        end_step,
+                        slow_start,
+                        slow_end,
+                        early_depth_end,
+                        seed,
+                        &config.nuts,
+                        |is_draw, divergent| {
+                            if let Some(p) = prog {
+                                p.phase3_tick(
+                                    1,
+                                    total_work,
+                                    CascadeRoute::FlattenedNuts,
+                                    u64::from(is_draw && divergent),
+                                );
+                            }
+                        },
+                    )?;
+                    Ok((flat.eval_count(), flat.n_nonfinite()))
+                })
+                .collect::<Result<Vec<_>, OracleError>>()?;
+            for (ev, nf) in win_counts {
+                evals += ev;
+                nonfin += nf;
+            }
+
+            // Warmup-only outlier-chain rescue at early/mid barriers.
+            if allow_rescue && n_chains >= 2 {
+                let rescue_plan = rescue_plan_for_barrier(&states, &metric, seed, barrier_idx);
+                if rescue_plan.iter().any(Option::is_some) {
+                    let healthy_eps = healthy_geometric_mean_eps(&states, &rescue_plan);
+                    let donor_snapshots: Vec<Option<RescueDonorSnapshot>> = rescue_plan
+                        .into_iter()
+                        .map(|opt| {
+                            opt.map(|(donor_idx, proposed_theta)| {
+                                let d_st = &states[donor_idx];
+                                RescueDonorSnapshot {
+                                    donor_theta: d_st.theta.clone(),
+                                    donor_lp: d_st.lp,
+                                    donor_grad: d_st.grad.clone(),
+                                    proposed_theta,
+                                }
+                            })
+                        })
+                        .collect();
+                    let rescue_counts: Vec<(usize, usize)> = states
+                        .par_iter_mut()
+                        .zip(workers.par_iter_mut())
+                        .zip(donor_snapshots.into_par_iter())
+                        .map(|((state, worker), snap_opt)| {
+                            if let Some(snap) = snap_opt {
+                                let mut flat = FlattenedEvaluator::new(worker, &mcmc_transform);
+                                apply_chain_rescue(
+                                    state,
+                                    &snap.donor_theta,
+                                    snap.donor_lp,
+                                    &snap.donor_grad,
+                                    &snap.proposed_theta,
+                                    healthy_eps,
+                                    &mut flat,
+                                )?;
+                                Ok((flat.eval_count(), flat.n_nonfinite()))
+                            } else {
+                                Ok((0, 0))
+                            }
+                        })
+                        .collect::<Result<Vec<_>, OracleError>>()?;
+                    for (ev, nf) in rescue_counts {
+                        evals += ev;
+                        nonfin += nf;
+                    }
+                }
+            }
+
+            // Optional Stage-1 warmup funnel non-centering refit on pure identity z == theta.
+            if config.enable_warmup_funnel
+                && !warmup_funnel_checked
+                && action != SlowWindowAction::None
+                && end_step < n_warmup
+                && mcmc_transform.funnel.is_identity()
+                && affine_is_identity(&mcmc_transform.affine)
+                && mcmc_transform.shear.is_identity()
+                && mcmc_transform.charts.len() == 1
+            {
+                let total_samples: usize =
+                    states.iter().map(|s| s.adapter_histories().0.len()).sum();
+                if total_samples >= 48 {
+                    warmup_funnel_checked = true;
+                    let (pooled_pos, pooled_grad) = collect_pooled_warmup_histories(&states);
+                    let fitted_funnel =
+                        fit_funnel_from_warmup_draws(&pooled_pos, &pooled_grad, dim);
+                    if !fitted_funnel.is_identity() {
+                        let mut cand_tf = mcmc_transform.clone();
+                        cand_tf.funnel = fitted_funnel;
+                        let mapped_out: Vec<(Option<RemappedChainState>, usize, usize)> = states
+                            .par_iter()
+                            .zip(workers.par_iter_mut())
+                            .map(|(state, worker)| {
+                                let u = cand_tf.funnel.inverse(&state.theta);
+                                if !u.iter().all(|v| v.is_finite()) {
+                                    return Ok((None, 0, 0));
+                                }
+                                let mut new_grad = vec![0.0; dim];
+                                let mut flat = FlattenedEvaluator::new(worker, &cand_tf);
+                                let eval_res = flat.log_density_grad(&u, &mut new_grad)?;
+                                let ev = flat.eval_count();
+                                let nf = flat.n_nonfinite();
+                                let mapped = match eval_res {
+                                    EvalOutcome::Finite(lp_u)
+                                        if lp_u.is_finite()
+                                            && new_grad.iter().all(|v| v.is_finite()) =>
+                                    {
+                                        Some(RemappedChainState {
+                                            u,
+                                            lp_u,
+                                            grad_u: new_grad,
+                                        })
+                                    }
+                                    _ => None,
+                                };
+                                Ok((mapped, ev, nf))
+                            })
+                            .collect::<Result<Vec<_>, OracleError>>()?;
+                        let mut mapped_states = Vec::with_capacity(n_chains);
+                        for (m, ev, nf) in mapped_out {
+                            evals += ev;
+                            nonfin += nf;
+                            mapped_states.push(m);
+                        }
+                        if mapped_states.iter().all(Option::is_some) {
+                            mcmc_transform = cand_tf;
+                            warmup_funnel_applied = true;
+                            metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
+                            let funnel_barrier = barrier_idx ^ 0x4655_4E4E_454C_0000_u64;
+                            let adj_counts: Vec<(usize, usize)> = states
+                                .par_iter_mut()
+                                .zip(workers.par_iter_mut())
+                                .zip(mapped_states.into_par_iter())
+                                .map(|((state, worker), mapped)| {
+                                    let remapped = mapped.expect("verified all Some");
+                                    state.theta = remapped.u;
+                                    state.lp = remapped.lp_u;
+                                    state.grad = remapped.grad_u;
+                                    state.reset_adapter_after_reparam();
+                                    let mut flat = FlattenedEvaluator::new(worker, &mcmc_transform);
+                                    adjust_step_size_after_metric_update(
+                                        state,
+                                        &mut flat,
+                                        &metric,
+                                        1.0,
+                                        true,
+                                        seed,
+                                        funnel_barrier,
+                                        &config.nuts,
+                                    )?;
+                                    Ok((flat.eval_count(), flat.n_nonfinite()))
+                                })
+                                .collect::<Result<Vec<_>, OracleError>>()?;
+                            for (ev, nf) in adj_counts {
+                                evals += ev;
+                                nonfin += nf;
+                            }
+                            clamp_pooled_step_sizes_after_refresh(&mut states);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Pooled metric adaptation & parallel per-chain step-size adjustment.
+            if action != SlowWindowAction::None && config.nuts.adapt_mass_matrix {
+                let (scale_ratio, structure_changed) =
+                    pool_metric_across_chains(&mut states, &mut metric, action, &config.nuts);
+                let adj_counts: Vec<(usize, usize)> = states
+                    .par_iter_mut()
+                    .zip(workers.par_iter_mut())
+                    .map(|(state, worker)| {
+                        let mut flat = FlattenedEvaluator::new(worker, &mcmc_transform);
+                        adjust_step_size_after_metric_update(
+                            state,
+                            &mut flat,
+                            &metric,
+                            scale_ratio,
+                            structure_changed,
+                            seed,
+                            barrier_idx,
+                            &config.nuts,
+                        )?;
+                        Ok((flat.eval_count(), flat.n_nonfinite()))
+                    })
+                    .collect::<Result<Vec<_>, OracleError>>()?;
+                for (ev, nf) in adj_counts {
+                    evals += ev;
+                    nonfin += nf;
+                }
+                if structure_changed {
+                    clamp_pooled_step_sizes_after_refresh(&mut states);
+                }
+            }
+        }
+
+        // 3. Frozen-metric parallel independent production sampling.
+        let use_teleport = mcmc_transform.charts.len() >= 2;
+        let q0 = (enable_global_imh && !warmup_funnel_applied && !mcmc_transform.charts.is_empty())
+            .then(|| DefensiveMixture::new(&mcmc_transform));
+        let imh_cadence = if use_teleport {
+            4
+        } else if dim >= 32 {
+            64
+        } else {
+            8
+        };
+
+        let prod_out: Vec<(NutsChainOutput, Vec<f64>, usize, usize)> = states
+            .par_iter_mut()
+            .zip(workers.par_iter_mut())
+            .map(|(state, worker)| {
+                let mut flat = FlattenedEvaluator::new(worker, &mcmc_transform);
+                let z_chain = run_pooled_production(
+                    state,
+                    &mut flat,
+                    &metric,
+                    n_draws,
+                    seed,
+                    &config.nuts,
+                    |step, ev, z_cur, lp_cur, grad_cur, rng| {
+                        nuts_production_jump_hook(
+                            step,
+                            imh_cadence,
+                            use_teleport,
+                            q0.as_ref(),
+                            &mcmc_transform,
+                            ev,
+                            z_cur,
+                            lp_cur,
+                            grad_cur,
+                            rng,
+                        )
+                    },
+                    |is_draw, divergent| {
+                        if let Some(p) = prog {
+                            p.phase3_tick(
+                                1,
+                                total_work,
+                                CascadeRoute::FlattenedNuts,
+                                u64::from(is_draw && divergent),
+                            );
+                        }
+                    },
+                )?;
+                let ev = flat.eval_count();
+                let nf = flat.n_nonfinite();
+                let (theta_chain, z_draws) =
+                    map_z_chain_to_theta(z_chain, &mcmc_transform, n_draws);
+                Ok((theta_chain, z_draws, ev, nf))
+            })
+            .collect::<Result<Vec<_>, OracleError>>()?;
+
+        let mut chains = Vec::with_capacity(n_chains);
+        let mut z_chains = Vec::with_capacity(n_chains);
+        for (ch, z_draws, ev, nf) in prod_out {
+            evals += ev;
+            nonfin += nf;
+            chains.push(ch);
+            z_chains.push(z_draws);
+        }
+
+        Ok(PooledFlattenedNutsOutput {
+            chains,
+            z_chains,
+            mcmc_transform,
+            warmup_funnel_applied,
+            evals,
+            nonfin,
+        })
+    }
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
 fn run_flattened_nuts_chain_with_progress<E: GradEvaluator>(
     eval_inner: &mut E,
@@ -3653,35 +4506,19 @@ fn run_flattened_nuts_chain_with_progress<E: GradEvaluator>(
 ) -> Result<(NutsChainOutput, Vec<f64>, usize, usize), OracleError> {
     let dim = transform.dim;
     let chain_id = stage_chain_id(STAGE_NUTS, chain_idx as u32);
-    // Overdispersed start in z-space around chart center.
-    let mut init_rng = Substream::new(seed, PhaseDomain::Pilot, chain_id, u64::MAX - 1);
-    let ch = &transform.charts[chain_idx % transform.charts.len()];
-    let mut z0 = vec![0.0; dim];
-    for j in 0..dim {
-        z0[j] = ch.center[j] + 0.5 * init_rng.normal_f64();
-    }
+    let cand_owned = build_nuts_init_candidates(transform, chain_idx, seed);
+    let cand_refs: Vec<&[f64]> = cand_owned.iter().map(Vec::as_slice).collect();
 
     let mut flat = FlattenedEvaluator::new(eval_inner, transform);
-    // Try overdispersed start first, then fall back to the selected chart center before random
-    // zero-centered retries so narrow bounded targets where Phase 1 found a valid center never fail.
     let use_teleport = transform.charts.len() >= 2;
     let q0 = (enable_global_imh && !transform.charts.is_empty())
         .then(|| DefensiveMixture::new(transform));
-    let imh_cadence = if dim >= 256 { 16 } else { 4 };
-    // When Phase 1 already applied a full dense d x d SPD Hessian whitening at a unimodal
-    // mode, all linear off-diagonal correlations are already factored out; use diagonal
-    // Fisher scaling so noisy low-rank sample perturbations cannot tilt along curved ridges.
-    let effective_nuts_cfg;
-    let chain_nuts_cfg = if transform.affine.has_dense_whitening()
-        && nuts_config.metric_adaptation == crate::nuts::MetricAdaptation::LowRankFisher
-    {
-        effective_nuts_cfg = NutsConfig {
-            metric_adaptation: crate::nuts::MetricAdaptation::FisherGeometricMean,
-            ..nuts_config.clone()
-        };
-        &effective_nuts_cfg
+    let imh_cadence = if use_teleport {
+        4
+    } else if dim >= 32 {
+        64
     } else {
-        nuts_config
+        8
     };
     let z_chain = run_nuts_chain_with_progress_and_hook(
         &mut flat,
@@ -3690,38 +4527,21 @@ fn run_flattened_nuts_chain_with_progress<E: GradEvaluator>(
         n_warmup,
         n_draws,
         seed,
-        chain_nuts_cfg,
-        &[z0.as_slice(), ch.center.as_slice()],
+        nuts_config,
+        &cand_refs,
         |step, ev, z_cur, lp_cur, grad_cur, rng| {
-            if (step + 1).is_multiple_of(imh_cadence) {
-                let move_idx = (step + 1) / imh_cadence;
-                match (use_teleport, q0.as_ref()) {
-                    (true, Some(mix)) => {
-                        if move_idx % 2 == 1 {
-                            let _ = mode_teleport_step(
-                                ev,
-                                transform,
-                                z_cur,
-                                lp_cur,
-                                Some(grad_cur),
-                                rng,
-                            )?;
-                        } else {
-                            let _ =
-                                global_q0_imh_step(ev, mix, z_cur, lp_cur, Some(grad_cur), rng)?;
-                        }
-                    }
-                    (true, None) => {
-                        let _ =
-                            mode_teleport_step(ev, transform, z_cur, lp_cur, Some(grad_cur), rng)?;
-                    }
-                    (false, Some(mix)) => {
-                        let _ = global_q0_imh_step(ev, mix, z_cur, lp_cur, Some(grad_cur), rng)?;
-                    }
-                    (false, None) => {}
-                }
-            }
-            Ok(())
+            nuts_production_jump_hook(
+                step,
+                imh_cadence,
+                use_teleport,
+                q0.as_ref(),
+                transform,
+                ev,
+                z_cur,
+                lp_cur,
+                grad_cur,
+                rng,
+            )
         },
         |is_draw, divergent| {
             if let Some((p, total_work)) = prog {
@@ -3736,25 +4556,8 @@ fn run_flattened_nuts_chain_with_progress<E: GradEvaluator>(
     )?;
     let evals = flat.eval_count();
     let nonfin = flat.n_nonfinite();
-
-    // Map post-warmup draws back to original theta-space via theta = T(z).
-    let mut theta_draws = Vec::with_capacity(z_chain.draws.len());
-    let mut fwd_ws = TransformWorkspace::new(transform);
-    for d_idx in 0..n_draws {
-        let z_slice = &z_chain.draws[d_idx * dim..(d_idx + 1) * dim];
-        let _ = transform.forward_into(z_slice, &mut fwd_ws);
-        theta_draws.extend_from_slice(fwd_ws.theta());
-    }
-
-    let theta_chain = NutsChainOutput {
-        draws: theta_draws,
-        energies: z_chain.energies,
-        n_divergent: z_chain.n_divergent,
-        final_step_size: z_chain.final_step_size,
-        inv_mass_diag: z_chain.inv_mass_diag,
-    };
-
-    Ok((theta_chain, z_chain.draws, evals, nonfin))
+    let (theta_chain, z_draws) = map_z_chain_to_theta(z_chain, transform, n_draws);
+    Ok((theta_chain, z_draws, evals, nonfin))
 }
 
 /// Run a single Route E (`MicrocanonicalMams`) chain in flattened `z`-space and map draws
@@ -3841,7 +4644,13 @@ fn run_flattened_mams_chain_with_imh<E: GradEvaluator>(
                 ..MamsConfig::default()
             };
             let prod_cfg = warmup.production_config(&base_prod);
-            let imh_cadence = if dim >= 256 { 16 } else { 4 };
+            let imh_cadence = if use_teleport {
+                4
+            } else if dim >= 32 {
+                64
+            } else {
+                8
+            };
             let z_chain = run_mams_chain_with_metric_and_hook(
                 &mut flat,
                 &warmup.theta,
@@ -3969,11 +4778,235 @@ impl BridgeScale {
     }
 }
 
+/// Numerically stable `ln(cosh(u))` avoiding overflow for arbitrary finite `u`.
+#[inline]
+fn ln_cosh(u: f64) -> f64 {
+    let a = u.abs();
+    a + (-2.0 * a).exp().ln_1p() - core::f64::consts::LN_2
+}
+
+/// Optional per-coordinate sinh-arcsinh normalizing warp for [`EmpiricalBridgeProposal`]:
+/// `y_k = sinh(delta_k * asinh((z_k - mu_k) / s_k) - eps_k)` on skewed coordinates
+/// (`|skew_k| > 0.35`, `|eps_k| <= 0.8`, `delta_k in [0.6, 1.5]`), identity elsewhere.
+struct SinhArcsinhWarp {
+    mu: Vec<f64>,
+    sd: Vec<f64>,
+    log_sd: Vec<f64>,
+    eps: Vec<f64>,
+    delta: Vec<f64>,
+    log_delta: Vec<f64>,
+    active: Vec<bool>,
+}
+
+impl SinhArcsinhWarp {
+    #[allow(clippy::cast_precision_loss)]
+    fn sample_skew_shifted_sinh(scaled_asinh: &[f64], eps: f64) -> f64 {
+        let m = scaled_asinh.len() as f64;
+        if m < 4.0 {
+            return 0.0;
+        }
+        let mut mean = 0.0;
+        for &a in scaled_asinh {
+            let y = (a - eps).sinh();
+            if !y.is_finite() {
+                return 0.0;
+            }
+            mean += y;
+        }
+        mean /= m;
+        let mut m2 = 0.0;
+        let mut m3 = 0.0;
+        for &a in scaled_asinh {
+            let d = (a - eps).sinh() - mean;
+            let d2 = d * d;
+            m2 += d2;
+            m3 += d2 * d;
+        }
+        let var = m2 / m;
+        if !var.is_finite() || var <= 1e-18 {
+            return 0.0;
+        }
+        (m3 / m) / (var * var.sqrt())
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn fit(draws: &[&[f64]], d: usize) -> Option<Self> {
+        let m = draws.len();
+        if m < 64 {
+            return None;
+        }
+        let m_f = m as f64;
+        let denom = (m_f - 1.0).max(1.0);
+
+        let mut mu = vec![0.0; d];
+        let mut sd = vec![1.0; d];
+        let mut log_sd = vec![0.0; d];
+        let mut eps = vec![0.0; d];
+        let mut delta = vec![1.0; d];
+        let mut log_delta = vec![0.0; d];
+        let mut active = vec![false; d];
+        let mut scaled_asinh = Vec::with_capacity(m);
+
+        for k in 0..d {
+            let mut mean = 0.0;
+            for z in draws {
+                mean += z[k];
+            }
+            mean /= m_f;
+            let mut m2 = 0.0;
+            let mut m3 = 0.0;
+            let mut m4 = 0.0;
+            for z in draws {
+                let diff = z[k] - mean;
+                let d2 = diff * diff;
+                m2 += d2;
+                m3 += d2 * diff;
+                m4 += d2 * d2;
+            }
+            let var = m2 / denom;
+            if !var.is_finite() || var <= 1e-10 {
+                continue;
+            }
+            let s = var.sqrt().clamp(1e-4, 1e6);
+            let var_pop = m2 / m_f;
+            let sd_pop = var_pop.sqrt();
+            if sd_pop <= 1e-9 || !sd_pop.is_finite() {
+                continue;
+            }
+            let skew = (m3 / m_f) / (var_pop * sd_pop);
+            if !skew.is_finite() || skew.abs() <= 0.35 {
+                continue;
+            }
+            let excess_kurt = ((m4 / m_f) / (var_pop * var_pop)) - 3.0;
+            let kurt_clamped = if excess_kurt.is_finite() {
+                excess_kurt.clamp(-2.0, 6.0)
+            } else {
+                0.0
+            };
+            let delta_k = (1.0 / (1.0 + 0.15 * kurt_clamped)).clamp(0.6, 1.5);
+
+            scaled_asinh.clear();
+            for z in draws {
+                scaled_asinh.push(delta_k * ((z[k] - mean) / s).asinh());
+            }
+            let s0 = Self::sample_skew_shifted_sinh(&scaled_asinh, 0.0);
+            let eps_k = if !s0.is_finite() || s0.abs() <= 1e-3 {
+                0.0
+            } else if s0 > 0.0 {
+                if Self::sample_skew_shifted_sinh(&scaled_asinh, 0.8) >= 0.0 {
+                    0.8
+                } else {
+                    let mut lo = 0.0_f64;
+                    let mut hi = 0.8_f64;
+                    for _ in 0..10 {
+                        let mid = f64::midpoint(lo, hi);
+                        if Self::sample_skew_shifted_sinh(&scaled_asinh, mid) > 0.0 {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    f64::midpoint(lo, hi)
+                }
+            } else if Self::sample_skew_shifted_sinh(&scaled_asinh, -0.8) <= 0.0 {
+                -0.8
+            } else {
+                let mut lo = -0.8_f64;
+                let mut hi = 0.0_f64;
+                for _ in 0..10 {
+                    let mid = f64::midpoint(lo, hi);
+                    if Self::sample_skew_shifted_sinh(&scaled_asinh, mid) > 0.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                f64::midpoint(lo, hi)
+            };
+            let eps_k = eps_k.clamp(-0.8, 0.8);
+            if eps_k.abs() > 1e-3 || (delta_k - 1.0).abs() > 1e-3 {
+                mu[k] = mean;
+                sd[k] = s;
+                log_sd[k] = s.ln();
+                eps[k] = eps_k;
+                delta[k] = delta_k;
+                log_delta[k] = delta_k.ln();
+                active[k] = true;
+            }
+        }
+
+        if active.iter().any(|&a| a) {
+            Some(Self {
+                mu,
+                sd,
+                log_sd,
+                eps,
+                delta,
+                log_delta,
+                active,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Forward normalizing map `z -> y` returning `log |det dy/dz|` (or `-inf` on overflow).
+    fn forward_into(&self, z: &[f64], y_out: &mut [f64]) -> f64 {
+        let mut log_jac = 0.0_f64;
+        for k in 0..self.active.len() {
+            if self.active[k] {
+                let x = (z[k] - self.mu[k]) / self.sd[k];
+                let u = self.delta[k] * x.asinh() - self.eps[k];
+                let y = u.sinh();
+                if !y.is_finite() {
+                    return f64::NEG_INFINITY;
+                }
+                y_out[k] = y;
+                log_jac += ln_cosh(u) + self.log_delta[k] - x.hypot(1.0).ln() - self.log_sd[k];
+            } else {
+                y_out[k] = z[k];
+            }
+        }
+        if log_jac.is_finite() {
+            log_jac
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+
+    /// Exact inverse map `y -> z` returning `log |det dy/dz|` (or `-inf` on overflow).
+    fn inverse_into(&self, y: &[f64], z_out: &mut [f64]) -> f64 {
+        let mut log_jac = 0.0_f64;
+        for k in 0..self.active.len() {
+            if self.active[k] {
+                let u = y[k].asinh();
+                let a = (u + self.eps[k]) / self.delta[k];
+                let x = a.sinh();
+                let z = self.mu[k] + self.sd[k] * x;
+                if !z.is_finite() || !x.is_finite() {
+                    return f64::NEG_INFINITY;
+                }
+                z_out[k] = z;
+                log_jac += ln_cosh(u) + self.log_delta[k] - x.hypot(1.0).ln() - self.log_sd[k];
+            } else {
+                z_out[k] = y[k];
+            }
+        }
+        if log_jac.is_finite() {
+            log_jac
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+}
+
 /// Single component of the split-sample empirical bridge proposal `q_emp(z)`:
-/// `0.75 * N(mu, L L^T) + 0.20 * t_7(mu, 1.15 * L) + 0.05 * t_{1.5}(mu, 1.50 * L)`.
+/// `0.75 * N(mu, L L^T) + 0.20 * t_7(mu, 1.15 * L) + 0.05 * t_{1.5}(mu, 1.50 * L)`
+/// optionally composed with a per-coordinate [`SinhArcsinhWarp`] on skewed coordinates.
 struct BridgeComponent {
     center: Vec<f64>,
     scale: BridgeScale,
+    warp: Option<SinhArcsinhWarp>,
     weight: f64,
     log_w_minus_det: f64,
 }
@@ -4008,12 +5041,34 @@ impl<'a> EmpiricalBridgeProposal<'a> {
     const T15_DF: f64 = 1.5;
     const T15_SCALE: f64 = 1.50;
 
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     fn fit_component(draws: &[&[f64]], d: usize, weight: f64) -> BridgeComponent {
-        let m = draws.len();
+        let mut warp = SinhArcsinhWarp::fit(draws, d);
+        let mut warped_storage: Vec<Vec<f64>> = Vec::new();
+        if let Some(ref w) = warp {
+            warped_storage.reserve(draws.len());
+            let mut all_ok = true;
+            for &z in draws {
+                let mut y = vec![0.0; d];
+                let lj = w.forward_into(z, &mut y);
+                if !lj.is_finite() || !y.iter().all(|v| v.is_finite()) {
+                    all_ok = false;
+                    break;
+                }
+                warped_storage.push(y);
+            }
+            if !all_ok {
+                warp = None;
+                warped_storage.clear();
+            }
+        }
+        let warped_refs: Vec<&[f64]> = warped_storage.iter().map(Vec::as_slice).collect();
+        let fit_slice: &[&[f64]] = if warp.is_some() { &warped_refs } else { draws };
+
+        let m = fit_slice.len();
         let m_f = m as f64;
         let mut center = vec![0.0; d];
-        for z in draws {
+        for z in fit_slice {
             for j in 0..d {
                 center[j] += z[j];
             }
@@ -4024,7 +5079,7 @@ impl<'a> EmpiricalBridgeProposal<'a> {
 
         let denom = (m_f - 1.0).max(1.0);
         let mut var = vec![0.0; d];
-        for z in draws {
+        for z in fit_slice {
             for j in 0..d {
                 let dj = z[j] - center[j];
                 var[j] += dj * dj;
@@ -4044,7 +5099,7 @@ impl<'a> EmpiricalBridgeProposal<'a> {
         let scale = if d <= 32 && m >= 2 * d + 16 {
             let lambda = ((d as f64) / m_f).clamp(0.05, 0.5);
             let mut cov = vec![0.0; d * d];
-            for z in draws {
+            for z in fit_slice {
                 for i in 0..d {
                     let di = z[i] - center[i];
                     for j in 0..=i {
@@ -4112,6 +5167,7 @@ impl<'a> EmpiricalBridgeProposal<'a> {
         BridgeComponent {
             center,
             scale,
+            warp,
             weight,
             log_w_minus_det,
         }
@@ -4202,27 +5258,34 @@ impl<'a> EmpiricalBridgeProposal<'a> {
         let d = self.dim;
         scratch.terms.clear();
         for comp in &self.components {
-            for ((dst, &zi), &ci) in scratch.diff[..d]
+            let (y_ref, log_jac): (&[f64], f64) = if let Some(ref w) = comp.warp {
+                let lj = w.forward_into(&z[..d], &mut scratch.warped[..d]);
+                if !lj.is_finite() {
+                    scratch.terms.push(f64::NEG_INFINITY);
+                    continue;
+                }
+                (&scratch.warped[..d], lj)
+            } else {
+                (&z[..d], 0.0)
+            };
+            for ((dst, &yi), &ci) in scratch.diff[..d]
                 .iter_mut()
-                .zip(z[..d].iter())
+                .zip(y_ref.iter())
                 .zip(comp.center[..d].iter())
             {
-                *dst = zi - ci;
+                *dst = yi - ci;
             }
             comp.scale
                 .solve_into(&scratch.diff[..d], &mut scratch.eps[..d]);
             let q: f64 = scratch.eps[..d].iter().map(|&e| e * e).sum();
+            let base = comp.log_w_minus_det + log_jac;
+            scratch.terms.push(base + self.log_norm_gauss_w - 0.5 * q);
             scratch
                 .terms
-                .push(comp.log_w_minus_det + self.log_norm_gauss_w - 0.5 * q);
-            scratch.terms.push(
-                comp.log_w_minus_det + self.log_norm_t7_w
-                    - self.half_nu7_d * (q / self.nu7_s2).ln_1p(),
-            );
-            scratch.terms.push(
-                comp.log_w_minus_det + self.log_norm_t15_w
-                    - self.half_nu15_d * (q / self.nu15_s2).ln_1p(),
-            );
+                .push(base + self.log_norm_t7_w - self.half_nu7_d * (q / self.nu7_s2).ln_1p());
+            scratch
+                .terms
+                .push(base + self.log_norm_t15_w - self.half_nu15_d * (q / self.nu15_s2).ln_1p());
         }
         log_sum_exp(&scratch.terms)
     }
@@ -4289,19 +5352,31 @@ impl<'a> EmpiricalBridgeProposal<'a> {
             }
         }
 
-        comp.scale.apply_into(eps, z_out);
-        for (dst, &c) in z_out[..d].iter_mut().zip(comp.center[..d].iter()) {
-            *dst += c;
-        }
+        let log_jac = if let Some(ref w) = comp.warp {
+            comp.scale.apply_into(eps, &mut scratch.warped[..d]);
+            for (dst, &c) in scratch.warped[..d].iter_mut().zip(comp.center[..d].iter()) {
+                *dst += c;
+            }
+            let lj = w.inverse_into(&scratch.warped[..d], &mut z_out[..d]);
+            if !lj.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            lj
+        } else {
+            comp.scale.apply_into(eps, z_out);
+            for (dst, &c) in z_out[..d].iter_mut().zip(comp.center[..d].iter()) {
+                *dst += c;
+            }
+            0.0
+        };
 
         let log_emp = if self.components.len() == 1 {
             let q: f64 = eps.iter().map(|&e| e * e).sum();
+            let base = comp.log_w_minus_det + log_jac;
             let terms = [
-                comp.log_w_minus_det + self.log_norm_gauss_w - 0.5 * q,
-                comp.log_w_minus_det + self.log_norm_t7_w
-                    - self.half_nu7_d * (q / self.nu7_s2).ln_1p(),
-                comp.log_w_minus_det + self.log_norm_t15_w
-                    - self.half_nu15_d * (q / self.nu15_s2).ln_1p(),
+                base + self.log_norm_gauss_w - 0.5 * q,
+                base + self.log_norm_t7_w - self.half_nu7_d * (q / self.nu7_s2).ln_1p(),
+                base + self.log_norm_t15_w - self.half_nu15_d * (q / self.nu15_s2).ln_1p(),
             ];
             log_sum_exp(&terms)
         } else {
@@ -4321,6 +5396,7 @@ impl<'a> EmpiricalBridgeProposal<'a> {
 struct BridgeScratch {
     diff: Vec<f64>,
     eps: Vec<f64>,
+    warped: Vec<f64>,
     terms: Vec<f64>,
     q0_scratch: DefensiveMixtureScratch,
 }
@@ -4330,6 +5406,7 @@ impl BridgeScratch {
         Self {
             diff: vec![0.0; dim],
             eps: vec![0.0; dim],
+            warped: vec![0.0; dim],
             terms: Vec::with_capacity(n_components * 3),
             q0_scratch: DefensiveMixtureScratch::new(dim, n_charts),
         }
@@ -5542,7 +6619,7 @@ fn run_highd_nuts_prod_from_warmup<E: GradEvaluator>(
     Ok((theta_chain, z_chain.draws, evals, nonfin))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn execute_flattened_nuts_local<E: GradEvaluator>(
     eval: &mut E,
     desc: &OracleDescriptor,
@@ -5550,7 +6627,8 @@ fn execute_flattened_nuts_local<E: GradEvaluator>(
     plan: &InferencePlan,
     config: &CascadeConfig,
     gate: RoutingGate,
-    transform: FrozenTransform,
+    gate_ran: bool,
+    mut transform: FrozenTransform,
     enable_global_imh: bool,
     prog: &progress::CascadeProgress,
     total_evals: &mut usize,
@@ -5559,13 +6637,24 @@ fn execute_flattened_nuts_local<E: GradEvaluator>(
 ) -> Result<CascadeOutcome, OracleError> {
     let n_chains = plan.n_chains.max(1);
     let total_work = n_chains * (plan.n_warmup + plan.n_draws);
-    let mut chains = Vec::with_capacity(n_chains);
-    let mut z_chains = Vec::with_capacity(n_chains);
-    for c in 0..n_chains {
-        let (ch, z_draws, evs, nf) = if config.enable_delayed_acceptance {
-            let res = run_delayed_acceptance_chain(
+    let mut notes: Vec<String> = extra_notes.to_vec();
+
+    let (do_no_harm_used, initial_mcmc_tf) =
+        if let Some(id_tf) = maybe_do_no_harm_mcmc_transform(&transform, &gate, gate_ran) {
+            notes.push("do_no_harm_identity_geom=true".to_owned());
+            (true, id_tf)
+        } else {
+            (false, transform.clone())
+        };
+    let effective_imh = enable_global_imh && !do_no_harm_used;
+
+    let (chains, z_chains, mcmc_transform) = if config.enable_delayed_acceptance {
+        let mut chains = Vec::with_capacity(n_chains);
+        let mut z_chains = Vec::with_capacity(n_chains);
+        for c in 0..n_chains {
+            let (ch, z_draws, evs, nf) = run_delayed_acceptance_chain(
                 eval,
-                &transform,
+                &initial_mcmc_tf,
                 c,
                 plan.n_warmup,
                 plan.n_draws,
@@ -5575,32 +6664,39 @@ fn execute_flattened_nuts_local<E: GradEvaluator>(
                 plan.n_warmup + plan.n_draws,
                 total_work,
                 CascadeRoute::FlattenedNuts,
-                res.0.n_divergent,
+                ch.n_divergent,
             );
-            res
-        } else {
-            run_flattened_nuts_chain_with_progress(
-                eval,
-                &transform,
-                c,
-                plan.n_warmup,
-                plan.n_draws,
-                plan.seed,
-                &config.nuts,
-                enable_global_imh,
-                Some((prog, total_work)),
-            )?
-        };
-        *total_evals += evs;
-        *total_nonfinite += nf;
-        chains.push(ch);
-        z_chains.push(z_draws);
-    }
+            *total_evals += evs;
+            *total_nonfinite += nf;
+            chains.push(ch);
+            z_chains.push(z_draws);
+        }
+        (chains, z_chains, initial_mcmc_tf)
+    } else {
+        let pooled = run_pooled_flattened_nuts_local(
+            eval,
+            initial_mcmc_tf,
+            n_chains,
+            plan.n_warmup,
+            plan.n_draws,
+            plan.seed,
+            config,
+            effective_imh,
+            Some(prog),
+        )?;
+        *total_evals += pooled.evals;
+        *total_nonfinite += pooled.nonfin;
+        if pooled.warmup_funnel_applied {
+            transform.funnel = pooled.mcmc_transform.funnel.clone();
+            notes.push("warmup_funnel_refit=true".to_owned());
+        }
+        (pooled.chains, pooled.z_chains, pooled.mcmc_transform)
+    };
 
     let (companion_log_evidence, bridge_se_log_z) =
         if plan.output_request == OutputRequest::AbsoluteEvidence && can_report_evidence(desc) {
-            let mut flat = FlattenedEvaluator::new(eval, &transform);
-            let (ev, se) = run_split_half_bridge(&mut flat, &transform, &z_chains, plan.seed)?;
+            let mut flat = FlattenedEvaluator::new(eval, &mcmc_transform);
+            let (ev, se) = run_split_half_bridge(&mut flat, &mcmc_transform, &z_chains, plan.seed)?;
             *total_evals += flat.eval_count();
             *total_nonfinite += flat.n_nonfinite();
             (ev, se)
@@ -5619,7 +6715,7 @@ fn execute_flattened_nuts_local<E: GradEvaluator>(
         companion_log_evidence,
         *total_nonfinite,
         *total_evals,
-        extra_notes,
+        &notes,
     )?;
     out.bridge_se_log_z = bridge_se_log_z;
     Ok(out)
@@ -5748,7 +6844,8 @@ fn execute_flattened_nuts_parallel<O>(
     plan: &InferencePlan,
     config: &CascadeConfig,
     gate: RoutingGate,
-    transform: FrozenTransform,
+    gate_ran: bool,
+    mut transform: FrozenTransform,
     enable_global_imh: bool,
     prog: &progress::CascadeProgress,
     total_evals: &mut usize,
@@ -5761,12 +6858,23 @@ where
 {
     let n_chains = plan.n_chains.max(1);
     let total_work = n_chains * (plan.n_warmup + plan.n_draws);
-    #[cfg(feature = "parallel")]
-    let chain_outputs: Vec<(NutsChainOutput, Vec<f64>, usize, usize)> =
-        if config.enable_delayed_acceptance && n_chains == 1 {
+    let mut notes: Vec<String> = extra_notes.to_vec();
+
+    let (do_no_harm_used, initial_mcmc_tf) =
+        if let Some(id_tf) = maybe_do_no_harm_mcmc_transform(&transform, &gate, gate_ran) {
+            notes.push("do_no_harm_identity_geom=true".to_owned());
+            (true, id_tf)
+        } else {
+            (false, transform.clone())
+        };
+    let effective_imh = enable_global_imh && !do_no_harm_used;
+
+    let (chains, z_chains, mcmc_transform) = if config.enable_delayed_acceptance {
+        #[cfg(feature = "parallel")]
+        let chain_outputs: Vec<(NutsChainOutput, Vec<f64>, usize, usize)> = if n_chains == 1 {
             let out = run_delayed_acceptance_chain_speculative(
                 oracle,
-                &transform,
+                &initial_mcmc_tf,
                 0,
                 plan.n_warmup,
                 plan.n_draws,
@@ -5785,49 +6893,33 @@ where
                 .into_par_iter()
                 .map(|c| {
                     let mut worker = oracle.spawn_worker_evaluator()?;
-                    let out = if config.enable_delayed_acceptance {
-                        let res = run_delayed_acceptance_chain(
-                            &mut worker,
-                            &transform,
-                            c,
-                            plan.n_warmup,
-                            plan.n_draws,
-                            plan.seed,
-                        )?;
-                        prog.phase3_tick(
-                            plan.n_warmup + plan.n_draws,
-                            total_work,
-                            CascadeRoute::FlattenedNuts,
-                            res.0.n_divergent,
-                        );
-                        res
-                    } else {
-                        run_flattened_nuts_chain_with_progress(
-                            &mut worker,
-                            &transform,
-                            c,
-                            plan.n_warmup,
-                            plan.n_draws,
-                            plan.seed,
-                            &config.nuts,
-                            enable_global_imh,
-                            Some((prog, total_work)),
-                        )?
-                    };
-                    Ok(out)
+                    let res = run_delayed_acceptance_chain(
+                        &mut worker,
+                        &initial_mcmc_tf,
+                        c,
+                        plan.n_warmup,
+                        plan.n_draws,
+                        plan.seed,
+                    )?;
+                    prog.phase3_tick(
+                        plan.n_warmup + plan.n_draws,
+                        total_work,
+                        CascadeRoute::FlattenedNuts,
+                        res.0.n_divergent,
+                    );
+                    Ok(res)
                 })
                 .collect::<Result<Vec<_>, OracleError>>()?
         };
 
-    #[cfg(not(feature = "parallel"))]
-    let chain_outputs: Vec<(NutsChainOutput, Vec<f64>, usize, usize)> = {
-        let _ = oracle;
-        let mut out = Vec::with_capacity(n_chains);
-        for c in 0..n_chains {
-            let res = if config.enable_delayed_acceptance {
+        #[cfg(not(feature = "parallel"))]
+        let chain_outputs: Vec<(NutsChainOutput, Vec<f64>, usize, usize)> = {
+            let _ = oracle;
+            let mut out = Vec::with_capacity(n_chains);
+            for c in 0..n_chains {
                 let res = run_delayed_acceptance_chain(
                     lead_eval,
-                    &transform,
+                    &initial_mcmc_tf,
                     c,
                     plan.n_warmup,
                     plan.n_draws,
@@ -5839,38 +6931,46 @@ where
                     CascadeRoute::FlattenedNuts,
                     res.0.n_divergent,
                 );
-                res
-            } else {
-                run_flattened_nuts_chain_with_progress(
-                    lead_eval,
-                    &transform,
-                    c,
-                    plan.n_warmup,
-                    plan.n_draws,
-                    plan.seed,
-                    &config.nuts,
-                    enable_global_imh,
-                    Some((prog, total_work)),
-                )?
-            };
-            out.push(res);
-        }
-        out
-    };
+                out.push(res);
+            }
+            out
+        };
 
-    let mut chains = Vec::with_capacity(n_chains);
-    let mut z_chains = Vec::with_capacity(n_chains);
-    for (ch, z_draws, evs, nf) in chain_outputs {
-        *total_evals += evs;
-        *total_nonfinite += nf;
-        chains.push(ch);
-        z_chains.push(z_draws);
-    }
+        let mut chains = Vec::with_capacity(n_chains);
+        let mut z_chains = Vec::with_capacity(n_chains);
+        for (ch, z_draws, evs, nf) in chain_outputs {
+            *total_evals += evs;
+            *total_nonfinite += nf;
+            chains.push(ch);
+            z_chains.push(z_draws);
+        }
+        (chains, z_chains, initial_mcmc_tf)
+    } else {
+        let pooled = run_pooled_flattened_nuts_parallel(
+            oracle,
+            lead_eval,
+            initial_mcmc_tf,
+            n_chains,
+            plan.n_warmup,
+            plan.n_draws,
+            plan.seed,
+            config,
+            effective_imh,
+            Some(prog),
+        )?;
+        *total_evals += pooled.evals;
+        *total_nonfinite += pooled.nonfin;
+        if pooled.warmup_funnel_applied {
+            transform.funnel = pooled.mcmc_transform.funnel.clone();
+            notes.push("warmup_funnel_refit=true".to_owned());
+        }
+        (pooled.chains, pooled.z_chains, pooled.mcmc_transform)
+    };
 
     let (companion_log_evidence, bridge_se_log_z) =
         if plan.output_request == OutputRequest::AbsoluteEvidence && can_report_evidence(desc) {
-            let mut flat = FlattenedEvaluator::new(lead_eval, &transform);
-            let (ev, se) = run_split_half_bridge(&mut flat, &transform, &z_chains, plan.seed)?;
+            let mut flat = FlattenedEvaluator::new(lead_eval, &mcmc_transform);
+            let (ev, se) = run_split_half_bridge(&mut flat, &mcmc_transform, &z_chains, plan.seed)?;
             *total_evals += flat.eval_count();
             *total_nonfinite += flat.n_nonfinite();
             (ev, se)
@@ -5889,7 +6989,7 @@ where
         companion_log_evidence,
         *total_nonfinite,
         *total_evals,
-        extra_notes,
+        &notes,
     )?;
     out.bridge_se_log_z = bridge_se_log_z;
     Ok(out)
@@ -6165,11 +7265,10 @@ where
         (gate, route)
     };
     prog.phase2_done(&gate, route);
-    // Keep global q_0 IMH active on high-D fast paths (where the pilot gate was skipped)
-    // as well as low-D routes with sufficient overlap, preserving Harris ergodicity on forced
-    // high-D and short-warmup routes too.
-    let enable_global_imh =
-        skip_gate_route.is_some() || (gate.min_eff >= 0.02 && !gate.shell_flagged);
+    // Only enable global q_0 IMH when Phase 2 verified non-degenerate overlap (skip blind
+    // ~0%-acceptance IMH proposals on dim >= 256 fast paths where the pilot gate was skipped).
+    let gate_ran = skip_gate_route.is_none();
+    let enable_global_imh = gate_ran && gate.min_eff >= 0.02 && !gate.shell_flagged;
 
     // Phase 3: Fresh Production Execution.
     let outcome = match route {
@@ -6312,6 +7411,7 @@ where
                     plan,
                     config,
                     gate,
+                    gate_ran,
                     transform,
                     enable_global_imh,
                     &prog,
@@ -6328,6 +7428,7 @@ where
             plan,
             config,
             gate,
+            gate_ran,
             transform,
             enable_global_imh,
             &prog,
@@ -6522,11 +7623,10 @@ where
         (gate, route)
     };
     prog.phase2_done(&gate, route);
-    // Keep global q_0 IMH active on high-D fast paths (where the pilot gate was skipped)
-    // as well as low-D routes with sufficient overlap, preserving Harris ergodicity on forced
-    // high-D and short-warmup routes too.
-    let enable_global_imh =
-        skip_gate_route.is_some() || (gate.min_eff >= 0.02 && !gate.shell_flagged);
+    // Only enable global q_0 IMH when Phase 2 verified non-degenerate overlap (skip blind
+    // ~0%-acceptance IMH proposals on dim >= 256 fast paths where the pilot gate was skipped).
+    let gate_ran = skip_gate_route.is_none();
+    let enable_global_imh = gate_ran && gate.min_eff >= 0.02 && !gate.shell_flagged;
 
     let outcome = match route {
         CascadeRoute::Tier0DefensiveIS => {
@@ -6822,6 +7922,7 @@ where
                     let beta_prev = smc_plan.ladder[t - 1];
                     let beta_t = smc_plan.ladder[t];
                     let eps_t = smc_plan.step_sizes[t - 1];
+                    let scale_t = smc_plan.stage_scales.get(t - 1).map(Vec::as_slice);
 
                     let (log_z_inc, stage_ess_frac) = smc_prod_reweight_and_resample_waste_free(
                         &smc_pool,
@@ -6879,6 +7980,7 @@ where
                                             (base_idx + local_i) as u64,
                                             beta_t,
                                             eps_t,
+                                            scale_t,
                                             smc_scratch,
                                         ) {
                                             res = Err(e);
@@ -6912,6 +8014,7 @@ where
                                 i as u64,
                                 beta_t,
                                 eps_t,
+                                scale_t,
                                 &mut local_smc_scratch,
                             )?;
                             prog.phase3_tick(1, total_work, route, 0);
@@ -6961,6 +8064,7 @@ where
                     plan,
                     config,
                     gate,
+                    gate_ran,
                     transform,
                     enable_global_imh,
                     &prog,
@@ -6978,6 +8082,7 @@ where
             plan,
             config,
             gate,
+            gate_ran,
             transform,
             enable_global_imh,
             &prog,
@@ -7326,6 +8431,8 @@ mod tests {
                 weight: 1.0,
                 mode_lp: 0.0,
             }],
+            pathfinder_starts: Vec::new(),
+            pathfinder_diag_scale: None,
             mode_converged: true,
             phase1_evals: 0,
             phase1_nonfinite: 0,
@@ -7842,6 +8949,8 @@ mod tests {
                     mode_lp: log_norm2,
                 },
             ],
+            pathfinder_starts: Vec::new(),
+            pathfinder_diag_scale: None,
             mode_converged: true,
             phase1_evals: 0,
             phase1_nonfinite: 0,
@@ -8115,5 +9224,260 @@ mod tests {
         )
         .expect("forced nuts");
         assert_eq!(out_forced.route, CascadeRoute::FlattenedNuts);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn test_sinh_arcsinh_warp_exact_inverse_jacobian_and_bridge_consistency() {
+        let mut rng = Substream::new(2026_1207, PhaseDomain::Pilot, 1, 0);
+        let m = 256_usize;
+        let mut raw_draws: Vec<Vec<f64>> = Vec::with_capacity(m);
+        for _ in 0..m {
+            let g0 = rng.normal_f64();
+            let g1 = rng.normal_f64();
+            // Coord 0 is strongly right-skewed (log-normal), coord 1 is symmetric Gaussian.
+            raw_draws.push(vec![(0.65 * g0).exp(), g1]);
+        }
+        let refs: Vec<&[f64]> = raw_draws.iter().map(Vec::as_slice).collect();
+        let warp = SinhArcsinhWarp::fit(&refs, 2).expect("warp should activate on skewed coord 0");
+        assert!(warp.active[0], "coord 0 must activate sinh-arcsinh warp");
+        assert!(
+            warp.eps[0].abs() <= 0.8 + 1e-12 && (0.6..=1.5).contains(&warp.delta[0]),
+            "warp params out of bounds: eps={}, delta={}",
+            warp.eps[0],
+            warp.delta[0]
+        );
+        assert!(
+            !warp.active[1],
+            "symmetric Gaussian coord 1 should remain identity"
+        );
+
+        // Verify exact inverse round-trip and finite-difference log-Jacobian.
+        let z_test = [2.35_f64, -0.75_f64];
+        let mut y_buf = [0.0_f64; 2];
+        let mut z_rt = [0.0_f64; 2];
+        let lj_fwd = warp.forward_into(&z_test, &mut y_buf);
+        let lj_inv = warp.inverse_into(&y_buf, &mut z_rt);
+        assert!(
+            (z_rt[0] - z_test[0]).abs() < 1e-12 && (z_rt[1] - z_test[1]).abs() < 1e-12,
+            "warp round-trip mismatch: {z_rt:?} vs {z_test:?}"
+        );
+        assert!(
+            (lj_fwd - lj_inv).abs() < 1e-12,
+            "forward vs inverse log-Jacobian mismatch: {lj_fwd} vs {lj_inv}"
+        );
+
+        let h = 1e-6;
+        let mut y_p = [0.0_f64; 2];
+        let mut y_m = [0.0_f64; 2];
+        let _ = warp.forward_into(&[z_test[0] + h, z_test[1]], &mut y_p);
+        let _ = warp.forward_into(&[z_test[0] - h, z_test[1]], &mut y_m);
+        let fd_log_jac = ((y_p[0] - y_m[0]) / (2.0 * h)).abs().ln();
+        assert!(
+            (lj_fwd - fd_log_jac).abs() < 1e-7,
+            "analytic log-Jacobian {lj_fwd} vs FD {fd_log_jac}"
+        );
+
+        // Verify EmpiricalBridgeProposal sample_and_log_density_into == log_density_with_scratch.
+        let tf = identity_transform(2);
+        let q_bridge = EmpiricalBridgeProposal::fit(&refs, &tf);
+        let mut scratch = BridgeScratch::new(2, q_bridge.components.len(), tf.charts.len());
+        let mut sample_rng = Substream::new(2026_1208, PhaseDomain::Production, 2, 0);
+        let mut z_out = [0.0_f64; 2];
+        for _ in 0..32 {
+            let lq_samp =
+                q_bridge.sample_and_log_density_into(&mut sample_rng, &mut z_out, &mut scratch);
+            if lq_samp.is_finite() {
+                let lq_eval = q_bridge.log_density_with_scratch(&z_out, &mut scratch);
+                assert!(
+                    (lq_samp - lq_eval).abs() < 1e-11,
+                    "bridge sample vs eval log_density mismatch: {lq_samp} vs {lq_eval}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn test_pooled_flattened_nuts_local_vs_parallel_bit_identical_and_do_no_harm() {
+        // 4D correlated/anisotropic funnel-like target exercising pooled warmup, barrier rescue,
+        // Pathfinder starts, and local-vs-parallel bit-identity.
+        let oracle = TestClosureOracle {
+            name: "pooled_nuts_4d",
+            dim: 4,
+            f: |x: &[f64], g: Option<&mut [f64]>| -> EvalOutcome<f64> {
+                let v = x[0];
+                let s = (0.35 * v).exp();
+                let inv_v = 1.0 / (s * s);
+                let mut lp = -0.5 * (v / 2.0).powi(2);
+                let mut dv = -v / 4.0;
+                for &xi in &x[1..4] {
+                    lp += -0.35 * v - 0.5 * xi * xi * inv_v;
+                    dv += -0.35 + 0.35 * xi * xi * inv_v;
+                }
+                if let Some(grad) = g {
+                    grad[0] = dv;
+                    for j in 1..4 {
+                        grad[j] = -x[j] * inv_v;
+                    }
+                }
+                EvalOutcome::Finite(lp)
+            },
+        };
+
+        let device = ExecutionDevice::cpu();
+        let plan = test_plan(4, 120, 80, 2026_1209);
+        for enable_warmup_funnel in [false, true] {
+            let cfg = CascadeConfig {
+                force_route: Some(CascadeRoute::FlattenedNuts),
+                enable_funnel_transform: !enable_warmup_funnel,
+                enable_warmup_funnel,
+                ..CascadeConfig::default()
+            };
+            let out_loc =
+                run_cascade_local(plan.prepare(&oracle, &device).expect("prep loc"), &cfg)
+                    .expect("pooled nuts local");
+            let out_par = run_cascade_parallel(
+                plan.prepare_parallel(&oracle, &device).expect("prep par"),
+                &cfg,
+            )
+            .expect("pooled nuts parallel");
+            assert_eq!(out_loc.route, CascadeRoute::FlattenedNuts);
+            assert_eq!(out_par.route, CascadeRoute::FlattenedNuts);
+            assert_eq!(out_loc.eval_count, out_par.eval_count);
+            if let (
+                ResultPayload::ChainDraws { data: d_loc, .. },
+                ResultPayload::ChainDraws { data: d_par, .. },
+            ) = (out_loc.result.payload(), out_par.result.payload())
+            {
+                let a = d_loc.draws_unconstrained();
+                let b = d_par.draws_unconstrained();
+                assert_eq!(a.len(), b.len());
+                for (idx, (&xa, &xb)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(
+                        xa.to_bits(),
+                        xb.to_bits(),
+                        "pooled FlattenedNuts (warmup_funnel={enable_warmup_funnel}) bit mismatch at {idx}"
+                    );
+                }
+            } else {
+                panic!("expected ChainDraws payload");
+            }
+        }
+
+        // Verify Do-No-Harm Geometry Gate unit logic: triggers on failed dense whitening,
+        // leaves Tier-0-passing transforms untouched.
+        let mut tf_dense = identity_transform(2);
+        tf_dense.affine = AffineWhitening {
+            dim: 2,
+            shift: vec![0.0, 0.0],
+            op: AffineOperator::DenseSpd {
+                s_mat: vec![1.0, 0.0, 0.0, 1.0],
+                s_inv: vec![1.0, 0.0, 0.0, 1.0],
+                log_det: 0.0,
+            },
+        };
+        let bad_gate = RoutingGate {
+            m_gate: 256,
+            k_hat: 0.9,
+            k_hat_safe: 0.95,
+            ess_raw: 5.0,
+            ess_smooth: 5.0,
+            min_eff: 5.0 / 256.0,
+            shell_max_excess: 5.0,
+            shell_flagged: true,
+            shell_inconclusive: false,
+            tier0_passed: false,
+            m_prod: 1024,
+        };
+        let gated = maybe_do_no_harm_mcmc_transform(&tf_dense, &bad_gate, true)
+            .expect("do-no-harm gate must trigger on failed dense whitening");
+        assert!(matches!(gated.affine.op, AffineOperator::Identity));
+        let good_gate = RoutingGate {
+            tier0_passed: true,
+            ..bad_gate
+        };
+        assert!(
+            maybe_do_no_harm_mcmc_transform(&tf_dense, &good_gate, true).is_none(),
+            "do-no-harm gate must NOT trigger when Tier-0 passed"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn test_smc_stage_scales_and_bit_identical_parallel_parity() {
+        let d = 3_usize;
+        let sigmas = [0.25_f64, 1.0_f64, 3.0_f64];
+        let oracle = TestClosureOracle {
+            name: "aniso_smc_3d",
+            dim: d,
+            f: move |x: &[f64], g: Option<&mut [f64]>| -> EvalOutcome<f64> {
+                let mut lp = 0.0;
+                for j in 0..d {
+                    let s = sigmas[j];
+                    let z = x[j] / s;
+                    lp += -HALF_LN_2PI - s.ln() - 0.5 * z * z;
+                }
+                if let Some(grad) = g {
+                    for j in 0..d {
+                        let s = sigmas[j];
+                        grad[j] = -x[j] / (s * s);
+                    }
+                }
+                EvalOutcome::Finite(lp)
+            },
+        };
+        let tf = identity_transform(d);
+        let plan = test_plan(2, 50, 128, 2026_1210);
+        let cfg = CascadeConfig {
+            force_route: Some(CascadeRoute::TemperedSmc),
+            ..CascadeConfig::default()
+        };
+        let mut raw = oracle.acquire_evaluator().expect("eval");
+        let mut flat = FlattenedEvaluator::new(&mut raw, &tf);
+        let smc_plan = run_smc_pilot_local(&mut flat, &tf, &plan, &cfg).expect("smc pilot");
+        assert!(smc_plan.complete, "anisotropic 3D SMC pilot must complete");
+        assert_eq!(
+            smc_plan.stage_scales.len(),
+            smc_plan.ladder.len() - 1,
+            "stage_scales must align 1-to-1 with ladder transitions"
+        );
+        for sc in &smc_plan.stage_scales {
+            assert_eq!(sc.len(), d);
+            for &v in sc {
+                assert!(
+                    (0.05..=20.0).contains(&v),
+                    "stage scale {v} outside [0.05, 20.0]"
+                );
+            }
+        }
+
+        // Verify local vs parallel bit-identity on forced TemperedSmc with stage_scales.
+        let device = ExecutionDevice::cpu();
+        let out_loc = run_cascade_local(plan.prepare(&oracle, &device).expect("prep loc"), &cfg)
+            .expect("smc local");
+        let out_par = run_cascade_parallel(
+            plan.prepare_parallel(&oracle, &device).expect("prep par"),
+            &cfg,
+        )
+        .expect("smc parallel");
+        assert_eq!(out_loc.route, CascadeRoute::TemperedSmc);
+        assert_eq!(out_par.route, CascadeRoute::TemperedSmc);
+        if let (
+            ResultPayload::WeightedParticles { data: a, .. },
+            ResultPayload::WeightedParticles { data: b, .. },
+        ) = (out_loc.result.payload(), out_par.result.payload())
+        {
+            assert_eq!(a.particles.len(), b.particles.len());
+            for (i, (&xa, &xb)) in a.particles.iter().zip(b.particles.iter()).enumerate() {
+                assert_eq!(
+                    xa.to_bits(),
+                    xb.to_bits(),
+                    "TemperedSmc local vs parallel bit mismatch at {i}"
+                );
+            }
+        } else {
+            panic!("expected WeightedParticles payload");
+        }
     }
 }

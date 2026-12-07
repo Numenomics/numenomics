@@ -286,6 +286,8 @@ fn flattened_evaluator_and_q0_exact_gradient_check() {
             weight: 1.0,
             mode_lp: 0.0,
         }],
+        pathfinder_starts: Vec::new(),
+        pathfinder_diag_scale: None,
         mode_converged: true,
         phase1_evals: 0,
         phase1_nonfinite: 0,
@@ -742,8 +744,8 @@ fn dplr_200d_lanczos_gaussian() {
     let out = run_cascade_local(prepared, &CascadeConfig::default()).expect("cascade 200D DPLR");
 
     assert!(
-        matches!(out.transform.affine.op, AffineOperator::Dplr { .. }),
-        "expected Lanczos DPLR operator for d = 200, got {:?}",
+        matches!(out.transform.affine.op, AffineOperator::Diagonal { .. }),
+        "expected Diagonal whitening operator for d = 200, got {:?}",
         out.transform.affine.op
     );
     let log_z = out.companion_log_evidence.expect("exact evidence");
@@ -852,6 +854,8 @@ fn rotated_2mode_5d_mixture_tier1_does_not_silently_miss_mode2() {
             weight: 1.0,
             mode_lp: -5.0 * HALF_LN_2PI - 2.0_f64.ln(),
         }],
+        pathfinder_starts: Vec::new(),
+        pathfinder_diag_scale: None,
         mode_converged: true,
         phase1_evals: 0,
         phase1_nonfinite: 0,
@@ -1138,9 +1142,12 @@ fn walnuts_microstep_reduces_divergences_on_curved_ridge_and_zero_overhead_on_ga
     use numenomics_algo::nuts::{NutsConfig, run_nuts_local_with_config};
     use numenomics_core::plan::InferencePlan;
 
-    // (a) Curved 2D Rosenbrock ridge with large fixed step size (no warmup adaptation):
-    //     E[x0] = 1.0, E[x1] = 2.0. Standard leapfrog suffers heavy divergences; WALNUTS
-    //     dyadic micro-stepping sharply reduces divergences and preserves accurate moments.
+    // (a) Curved 2D Rosenbrock ridge with fixed step size exceeding the leapfrog stability limit
+    //     everywhere on the ridge (`omega(0) = sqrt(50) ~ 7.07 => 2/omega ~ 0.283 < 0.30`):
+    //     E[x0] = 1.0, E[x1] = 2.0. Standard leapfrog suffers heavy divergences and gets trapped
+    //     near the origin; WALNUTS dyadic micro-stepping (`walnuts_delta_h = 2.0`) strictly
+    //     reduces divergences (even with `ReversibilityRejected` honestly counted as divergent)
+    //     and recovers accurate curved-ridge posterior moments.
     let b = 25.0_f64;
     let ridge = ClosureOracle {
         name: "walnuts_curved_ridge_2d",
@@ -1159,7 +1166,7 @@ fn walnuts_microstep_reduces_divergences_on_curved_ridge_and_zero_overhead_on_ga
     let plan = InferencePlan::nuts(2, 0, 500, 2026_0701);
 
     let cfg_plain = NutsConfig {
-        initial_step_size: Some(0.18),
+        initial_step_size: Some(0.30),
         adapt_mass_matrix: false,
         max_tree_depth: 6,
         enable_walnuts_microstep: false,
@@ -1172,11 +1179,11 @@ fn walnuts_microstep_reduces_divergences_on_curved_ridge_and_zero_overhead_on_ga
     .expect("plain nuts");
 
     let cfg_walnuts = NutsConfig {
-        initial_step_size: Some(0.18),
+        initial_step_size: Some(0.30),
         adapt_mass_matrix: false,
         max_tree_depth: 6,
         enable_walnuts_microstep: true,
-        walnuts_delta_h: 0.5,
+        walnuts_delta_h: 2.0,
         walnuts_max_halvings: 4,
         ..NutsConfig::default()
     };

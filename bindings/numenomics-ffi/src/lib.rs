@@ -26,6 +26,7 @@ use numenomics_algo::cascade_pde::{
 use numenomics_algo::cascade_sbi::{
     CascadeDeepSetSbi, CascadeSbiAuto, CascadeSbiAutoConfig, DeepSetConfig,
 };
+use numenomics_algo::nuts::{MetricAdaptation, SymplecticIntegrator};
 use numenomics_core::oracle::{
     CapabilitySet, CoordinateSpace, DensityEvaluator, DensityOracle, DensitySemantics,
     DerivativeSource, EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle,
@@ -1377,6 +1378,12 @@ pub const NUMENOMICS_CASCADE_FLAG_NO_WALNUTS: u32 = 1 << 6;
 pub const NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS: u32 = 1 << 7;
 /// `numenomics_run_cascade` mode flag: use exact Metropolis-Adjusted Microcanonical Sampler (MAMS) in flattened `z`-space (`1 << 8`).
 pub const NUMENOMICS_CASCADE_FLAG_MAMS: u32 = 1 << 8;
+/// `numenomics_run_cascade` mode flag: use 2nd-order Omelyan MN2 symplectic integrator in Route D NUTS (`1 << 9`).
+pub const NUMENOMICS_CASCADE_FLAG_MN2: u32 = 1 << 9;
+/// `numenomics_run_cascade` mode flag: use `BlockDiagLowRankFisher` metric adaptation in Route D NUTS (`1 << 10`).
+pub const NUMENOMICS_CASCADE_FLAG_BDLR: u32 = 1 << 10;
+/// `numenomics_run_cascade` mode flag: enable Stage-1 warmup funnel non-centering refit (`1 << 11`).
+pub const NUMENOMICS_CASCADE_FLAG_WARMUP_FUNNEL: u32 = 1 << 11;
 
 fn build_cascade_plan_and_config(
     n_chains: usize,
@@ -1415,6 +1422,15 @@ fn build_cascade_plan_and_config(
     };
     if (mode_flags & NUMENOMICS_CASCADE_FLAG_NO_WALNUTS) != 0 {
         config.nuts.enable_walnuts_microstep = false;
+    }
+    if (mode_flags & NUMENOMICS_CASCADE_FLAG_MN2) != 0 {
+        config.nuts.integrator = SymplecticIntegrator::OmelyanMn2;
+    }
+    if (mode_flags & NUMENOMICS_CASCADE_FLAG_BDLR) != 0 {
+        config.nuts.metric_adaptation = MetricAdaptation::BlockDiagLowRankFisher;
+    }
+    if (mode_flags & NUMENOMICS_CASCADE_FLAG_WARMUP_FUNNEL) != 0 {
+        config.enable_warmup_funnel = true;
     }
     if (mode_flags & NUMENOMICS_CASCADE_FORCE_NUTS) != 0 {
         config.force_route = Some(CascadeRoute::FlattenedNuts);

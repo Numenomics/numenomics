@@ -1861,6 +1861,8 @@ const RQS_BOUND: f64 = 5.0;
 const LEGACY_RQS_BINS: usize = 8;
 /// Legacy v0.1.x RQS tail boundary used when deserializing payloads without explicit `rqs_bound`.
 const LEGACY_RQS_BOUND: f64 = 5.0;
+/// Maximum supported RQS tail boundary `B` to keep spline knot geometry well-conditioned in binary64.
+const RQS_MAX_BOUND: f64 = 1.0e6;
 /// Minimum spline bin width.
 const RQS_MIN_BIN_WIDTH: f64 = 1e-3;
 /// Minimum spline bin height.
@@ -2012,11 +2014,11 @@ fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
     let d0 = kn.derivs[k];
     let d1 = kn.derivs[k + 1];
 
-    let dy = y - kn.y_knots[k];
+    let dy_u = ((y - kn.y_knots[k]) / h).clamp(0.0, 1.0);
     let r = d1 + d0 - 2.0 * s;
-    let a = h * (s - d0) + dy * r;
-    let b = h * d0 - dy * r;
-    let c = -s * dy;
+    let a = (s - d0) + dy_u * r;
+    let b = d0 - dy_u * r;
+    let c = -s * dy_u;
     let disc = (b * b - 4.0 * a * c).max(0.0).sqrt();
     let xi = ((2.0 * c) / (-b - disc)).clamp(0.0, 1.0);
     let x = kn.x_knots[k] + w * xi;
@@ -2722,12 +2724,17 @@ impl TryFrom<CascadeFlowWire> for CascadeFlow {
                         );
                     }
                     let per_dim = first.l_out.out_dim / n_tr;
-                    if !(per_dim + 1).is_multiple_of(3) {
+                    let Some(per_dim_plus_one) = per_dim.checked_add(1) else {
+                        return Err(format!(
+                            "CascadeFlow block 0 RQS output width {per_dim} overflows 3K-1"
+                        ));
+                    };
+                    if !per_dim_plus_one.is_multiple_of(3) {
                         return Err(format!(
                             "CascadeFlow block 0 RQS output width {per_dim} is not 3K-1"
                         ));
                     }
-                    (per_dim + 1) / 3
+                    per_dim_plus_one / 3
                 } else {
                     LEGACY_RQS_BINS
                 }
@@ -2746,7 +2753,12 @@ impl TryFrom<CascadeFlowWire> for CascadeFlow {
             }
             let min_span = (rqs_bins as f64) * RQS_MIN_BIN_WIDTH.max(RQS_MIN_BIN_HEIGHT);
             let span = 2.0 * rqs_bound;
-            if !rqs_bound.is_finite() || !span.is_finite() || rqs_bound <= 0.0 || span <= min_span {
+            if !rqs_bound.is_finite()
+                || !span.is_finite()
+                || rqs_bound <= 0.0
+                || rqs_bound > RQS_MAX_BOUND
+                || span <= min_span
+            {
                 return Err(format!(
                     "CascadeFlow rqs_bound={rqs_bound} invalid for rqs_bins={rqs_bins}"
                 ));
@@ -4529,8 +4541,8 @@ enum AutoCandidateSpec {
 }
 
 enum AutoCandidateFitted {
-    Flow(CascadeFlow, f64),
-    Mdn(Box<CascadeMdn>, f64),
+    Flow(CascadeFlow),
+    Mdn(Box<CascadeMdn>),
 }
 
 impl CascadeSbiAuto {
@@ -4731,7 +4743,7 @@ impl CascadeSbiAuto {
         let fit_one = |spec: &AutoCandidateSpec| -> Result<AutoCandidateFitted, OracleError> {
             match spec {
                 AutoCandidateSpec::Flow(cfg, init_seed, use_rot, h_drop) => {
-                    let (f, s) = CascadeFlow::fit_with_seeds(
+                    let (f, _) = CascadeFlow::fit_with_seeds(
                         train_y,
                         n_train,
                         d_y,
@@ -4744,11 +4756,10 @@ impl CascadeSbiAuto {
                         *use_rot,
                         *h_drop,
                     )?;
-                    let vnll = s.best_val_nll + f.log_det_sd_th();
-                    Ok(AutoCandidateFitted::Flow(f, vnll))
+                    Ok(AutoCandidateFitted::Flow(f))
                 }
                 AutoCandidateSpec::Mdn(cfg, init_seed, h_drop) => {
-                    let (m, s) = CascadeMdn::fit_with_seeds(
+                    let (m, _) = CascadeMdn::fit_with_seeds(
                         train_y,
                         n_train,
                         d_y,
@@ -4760,8 +4771,7 @@ impl CascadeSbiAuto {
                         4,
                         *h_drop,
                     )?;
-                    let vnll = s.best_val_nll + m.log_det_sd_th();
-                    Ok(AutoCandidateFitted::Mdn(Box::new(m), vnll))
+                    Ok(AutoCandidateFitted::Mdn(Box::new(m)))
                 }
             }
         };
@@ -4775,33 +4785,44 @@ impl CascadeSbiAuto {
 
         let mut cand_flows: Vec<CascadeFlow> = Vec::new();
         let mut cand_mdns: Vec<CascadeMdn> = Vec::new();
-        let mut best_flow_nll = f64::INFINITY;
-        let mut best_mdn_nll = f64::INFINITY;
         for res in fitted_results {
             match res? {
-                AutoCandidateFitted::Flow(f, vnll) => {
-                    if vnll < best_flow_nll {
-                        best_flow_nll = vnll;
-                    }
+                AutoCandidateFitted::Flow(f) => {
                     cand_flows.push(f);
                 }
-                AutoCandidateFitted::Mdn(m, vnll) => {
-                    if vnll < best_mdn_nll {
-                        best_mdn_nll = vnll;
-                    }
+                AutoCandidateFitted::Mdn(m) => {
                     cand_mdns.push(*m);
                 }
             }
         }
 
-        // Compute exact held-out per-sample unstandardized log-density matrix L[m, i] on val split.
+        // Compute exact held-out per-sample unstandardized log-density matrix L[m, i] on val split,
+        // and derive per-family validation NLL summaries from those exact same held-out scores
+        // using overflow-safe per-row scaling.
         let n_cf = cand_flows.len();
+        let inv_n_val = 1.0 / (n_val as f64);
         let mut val_lps: Vec<Vec<f64>> = Vec::with_capacity(n_cf + cand_mdns.len());
+        let mut best_flow_nll = f64::INFINITY;
         for f in &cand_flows {
-            val_lps.push(f.log_density_pairs(train_y, train_theta, &val_indices));
+            let row = f.log_density_pairs(train_y, train_theta, &val_indices);
+            if row.len() == n_val && row.iter().all(|v| v.is_finite()) {
+                let vnll: f64 = row.iter().map(|&lp| -lp * inv_n_val).sum();
+                if vnll.is_finite() && vnll < best_flow_nll {
+                    best_flow_nll = vnll;
+                }
+            }
+            val_lps.push(row);
         }
+        let mut best_mdn_nll = f64::INFINITY;
         for m in &cand_mdns {
-            val_lps.push(m.log_density_pairs(train_y, train_theta, &val_indices));
+            let row = m.log_density_pairs(train_y, train_theta, &val_indices);
+            if row.len() == n_val && row.iter().all(|v| v.is_finite()) {
+                let vnll: f64 = row.iter().map(|&lp| -lp * inv_n_val).sum();
+                if vnll.is_finite() && vnll < best_mdn_nll {
+                    best_mdn_nll = vnll;
+                }
+            }
+            val_lps.push(row);
         }
 
         let (weights_all, ens_val_nll) = optimize_ensemble_weights(&val_lps, 0.02, 3);
