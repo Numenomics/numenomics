@@ -117,9 +117,27 @@ impl CompiledChart {
 /// Exact CDF of Student-`t(df = 3)` in closed elementary form:
 /// `F(x) = 0.5 + (1/pi) * ( (x/sqrt(3)) / (1 + x^2/3) + atan(x/sqrt(3)) )`.
 #[inline]
-fn student_t3_cdf(x: f64) -> f64 {
+pub(crate) fn student_t3_cdf(x: f64) -> f64 {
     let s = x / 3.0_f64.sqrt();
     0.5 + (s / (1.0 + s * s) + s.atan()) / PI
+}
+
+/// Exact survival function `1 - F(x)` of Student-`t(df = 3)` without tail cancellation.
+#[inline]
+pub(crate) fn student_t3_sf(x: f64) -> f64 {
+    if x <= 0.0 {
+        return (1.0 - student_t3_cdf(x)).clamp(0.5, 1.0);
+    }
+    let s = x / 3.0_f64.sqrt();
+    if s > 100.0 {
+        let inv_s = 1.0 / s;
+        let inv_s2 = inv_s * inv_s;
+        let inv_s3 = inv_s2 * inv_s;
+        let series = (2.0 / 3.0) * inv_s3 - (4.0 / 5.0) * inv_s3 * inv_s2
+            + (6.0 / 7.0) * inv_s3 * inv_s2 * inv_s2;
+        return (series / PI).clamp(0.0, 0.5);
+    }
+    (((1.0 / s).atan() - s / (1.0 + s * s)) / PI).clamp(0.0, 0.5)
 }
 
 /// Exact log-PDF of Student-`t(df = 3, loc, scale)`.
@@ -133,30 +151,35 @@ pub(crate) fn student_t3_log_pdf(x: f64, loc: f64, scale: f64) -> f64 {
 }
 
 /// Sample `r > 0` from Student-`t(df = 3, loc, scale)` truncated to `(0, +inf)`,
-/// returning `(r, log_pdf_truncated(r))` using the exact elementary normalizer.
-fn sample_truncated_t3(loc: f64, scale: f64, rng: &mut Substream) -> (f64, f64) {
-    let log_z_pos = (1.0 - student_t3_cdf(-loc / scale)).max(1e-12).ln();
-    for _ in 0..256 {
+/// returning `(r, log_pdf_truncated(r))` via exact uncapped rejection sampling.
+///
+/// Because radial mode `loc > 0`, the acceptance probability `P(R > 0) = student_t3_sf(-loc / scale)`
+/// is at least `0.5`, and the sampling law equals the returned continuous log-PDF identically
+/// with no tail clamping or radius floor.
+pub(crate) fn sample_truncated_t3(loc: f64, scale: f64, rng: &mut Substream) -> (f64, f64) {
+    debug_assert!(loc > 0.0 && loc.is_finite());
+    debug_assert!(scale > 0.0 && scale.is_finite());
+    let a = -loc / scale;
+    let sf0 = student_t3_sf(a);
+    let log_z_pos = sf0.ln();
+    loop {
         let z = rng.normal_f64();
         let chi2 = sample_chi2(3.0, rng);
-        let t = z * (3.0 / chi2).sqrt();
+        if chi2 <= 0.0 || !chi2.is_finite() {
+            continue;
+        }
+        let t = z / (chi2 / 3.0).sqrt();
         let r = loc + scale * t;
-        if r > 1e-12 && r.is_finite() {
+        if r > 0.0 && r.is_finite() {
             let log_pdf = student_t3_log_pdf(r, loc, scale) - log_z_pos;
             return (r, log_pdf);
         }
     }
-    // Fallback: positive half-t centered at loc.max(scale).
-    let z = rng.normal_f64().abs();
-    let chi2 = sample_chi2(3.0, rng);
-    let r = (loc.max(0.0) + scale * z * (3.0 / chi2).sqrt()).max(1e-8);
-    let log_pdf = student_t3_log_pdf(r, loc, scale) - log_z_pos;
-    (r, log_pdf)
 }
 
 /// Log surface area of the unit sphere `S^{d-1}`: `ln(2) + (d/2)*ln(pi) - lgamma(d/2)`.
 #[allow(clippy::cast_precision_loss)]
-fn log_sphere_area(dim: usize) -> f64 {
+pub(crate) fn log_sphere_area(dim: usize) -> f64 {
     let half_d = 0.5 * (dim as f64);
     2.0_f64.ln() + half_d * PI.ln() - lgamma_pos(half_d)
 }
@@ -165,7 +188,12 @@ fn log_sphere_area(dim: usize) -> f64 {
 /// `g(r) = c0 + c1*r + c2*r^2 + c3*r^3 + c4*r^4`) into a radial Student-`t(3)` mode and scale
 /// for the polar integrand `r^{d-1} exp(g(r))`.
 #[allow(clippy::cast_precision_loss)]
-fn collapse_radial_jet(jet: Jet4, dim: usize, min_scale: f64, max_scale: f64) -> (f64, f64) {
+pub(crate) fn collapse_radial_jet(
+    jet: Jet4,
+    dim: usize,
+    min_scale: f64,
+    max_scale: f64,
+) -> (f64, f64) {
     let dm1 = (dim.saturating_sub(1)) as f64;
     let c1 = jet[1];
     let c2 = jet[2];
@@ -208,7 +236,7 @@ fn collapse_radial_jet(jet: Jet4, dim: usize, min_scale: f64, max_scale: f64) ->
 
 /// 5-point central finite-difference 4th-order directional Taylor jet fallback
 /// returning factorial coefficients `c[k] = (1/k!) d^k/dt^k f(theta + t*dir)|_{t=0}`.
-fn fd_jet4_affine<E: DensityEvaluator>(
+pub(crate) fn fd_jet4_affine<E: DensityEvaluator>(
     eval: &mut E,
     theta: &[f64],
     dir: &[f64],
@@ -613,6 +641,22 @@ fn assemble_jet_sheaf_result(
     })
 }
 
+fn validate_jet_sheaf_config(config: &JetSheafConfig) -> Result<(), OracleError> {
+    if !config.min_radial_scale.is_finite()
+        || !config.max_radial_scale.is_finite()
+        || config.min_radial_scale <= 0.0
+        || config.min_radial_scale > config.max_radial_scale
+    {
+        return Err(OracleError::DomainError {
+            message: format!(
+                "JetSheafConfig radial scale bounds must be finite, positive, and ordered (got [{}, {}])",
+                config.min_radial_scale, config.max_radial_scale
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Core Paper 01 Jet-Sheaf execution parameterized by a jet provider closure.
 fn execute_jet_sheaf_core<O, E, F>(
     run: &PreparedRun<'_, O, InferencePlan>,
@@ -626,6 +670,7 @@ where
     E: DensityEvaluator,
     F: FnMut(&mut E, &[f64], &[f64]) -> Result<EvalOutcome<Jet4>, OracleError>,
 {
+    validate_jet_sheaf_config(config)?;
     let desc = run.oracle().descriptor();
     let plan = run.method();
     let dim = desc.dim;
@@ -684,6 +729,7 @@ where
         ) -> Result<EvalOutcome<Jet4>, OracleError>
         + Sync,
 {
+    validate_jet_sheaf_config(config)?;
     let oracle = run.oracle();
     let desc = oracle.descriptor();
     let plan = run.method();

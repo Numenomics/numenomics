@@ -25,6 +25,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::math::{log_add_exp, make_provenance};
 
+/// Diagonal mass-matrix adaptation estimator used during NUTS warmup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MetricAdaptation {
+    /// Classic Stan Welford position-variance estimator.
+    #[default]
+    WelfordPosition,
+    /// Expanding-window geometric mean of position variance and inverse score variance
+    /// (`nutpie` / Fisher adaptation), regularized in log-space.
+    FisherGeometricMean,
+}
+
 /// Configuration parameters for Multinomial NUTS.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NutsConfig {
@@ -38,6 +49,10 @@ pub struct NutsConfig {
     pub initial_step_size: Option<f64>,
     /// Whether to adapt a diagonal inverse mass matrix during warmup (default `true`).
     pub adapt_mass_matrix: bool,
+    /// Diagonal metric adaptation estimator (default `WelfordPosition` for backward compatibility;
+    /// Cascade uses `FisherGeometricMean`).
+    #[serde(default)]
+    pub metric_adaptation: MetricAdaptation,
 }
 
 impl Default for NutsConfig {
@@ -48,6 +63,7 @@ impl Default for NutsConfig {
             max_delta_h: 1000.0,
             initial_step_size: None,
             adapt_mass_matrix: true,
+            metric_adaptation: MetricAdaptation::WelfordPosition,
         }
     }
 }
@@ -153,6 +169,12 @@ impl WelfordDiag {
         }
     }
 
+    fn reset(&mut self) {
+        self.n = 0;
+        self.mean.fill(0.0);
+        self.m2.fill(0.0);
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn push(&mut self, x: &[f64]) {
         self.n += 1;
@@ -183,6 +205,148 @@ impl WelfordDiag {
             })
             .collect()
     }
+}
+
+/// Paired `(z, grad)` diagonal metric accumulator for Fisher geometric-mean
+/// (`sqrt(v_z / v_g)`) adaptation with log-space shrinkage.
+#[derive(Clone, Debug)]
+struct PairedMetricAdapter {
+    pos: WelfordDiag,
+    score: WelfordDiag,
+    n_distinct: usize,
+    last_pos: Option<Vec<f64>>,
+}
+
+impl PairedMetricAdapter {
+    fn new(dim: usize) -> Self {
+        Self {
+            pos: WelfordDiag::new(dim),
+            score: WelfordDiag::new(dim),
+            n_distinct: 0,
+            last_pos: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pos.reset();
+        self.score.reset();
+        self.n_distinct = 0;
+        self.last_pos = None;
+    }
+
+    /// Accumulate a paired `(z, grad)` sample strictly on non-divergent steps with all-finite
+    /// position and gradient vectors.
+    fn push(&mut self, z: &[f64], grad: &[f64], divergent: bool) {
+        if divergent || !z.iter().all(|v| v.is_finite()) || !grad.iter().all(|g| g.is_finite()) {
+            return;
+        }
+        let is_distinct = match &self.last_pos {
+            None => true,
+            Some(prev) => prev
+                .iter()
+                .zip(z.iter())
+                .any(|(&a, &b)| (a - b).abs() > 0.0),
+        };
+        if is_distinct {
+            self.n_distinct += 1;
+            self.last_pos = Some(z.to_vec());
+        }
+        self.pos.push(z);
+        self.score.push(grad);
+    }
+
+    /// Estimate updated diagonal inverse mass matrix `M^{-1}` via Fisher geometric mean
+    /// (`sqrt(v_z / v_g)`), shrinking in log-space (`w = n / (n + 5)` toward `0`, regularizing
+    /// `v_z, v_g` toward `1.0`), clamping `log(m_j^{-1}) in [-ln(10^3), +ln(10^3)]`, and retaining
+    /// `prev[j]` on any failure.
+    #[allow(clippy::cast_precision_loss)]
+    fn estimate_fisher_inv_mass(&self, prev: &[f64]) -> Vec<f64> {
+        let dim = prev.len();
+        if self.n_distinct < 10 || self.pos.n < 10 {
+            return prev.to_vec();
+        }
+        let n_f = self.pos.n as f64;
+        let denom = n_f - 1.0;
+        let w = n_f / (n_f + 5.0);
+        let max_log = 1_000.0_f64.ln();
+
+        let mut out = prev.to_vec();
+        for (j, slot) in out.iter_mut().enumerate().take(dim) {
+            let v_z = self.pos.m2[j] / denom;
+            let v_g = self.score.m2[j] / denom;
+            if v_z.is_finite() && v_z > 0.0 && v_g.is_finite() && v_g > 0.0 {
+                let log_var_pos = w * v_z.ln();
+                let log_var_score = w * v_g.ln();
+                let log_inv_m = (0.5 * (log_var_pos - log_var_score)).clamp(-max_log, max_log);
+                let val = log_inv_m.exp();
+                if val.is_finite() && val > 0.0 {
+                    *slot = val;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Schedule action at the end of a warmup step `step` (0-indexed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlowWindowAction {
+    /// Continue accumulating without installing.
+    None,
+    /// Install an intermediate metric refresh (every `<= 100` draws) without clearing accumulator.
+    RefreshKeep,
+    /// Install metric at window boundary and reset accumulator for the next expanding window.
+    InstallAndReset,
+}
+
+/// Build Stan/`nutpie`-style expanding slow adaptation schedule (25-50-100-200 draws,
+/// refreshing every `<= 100` draws, discarding initial fast transient, ending with a
+/// terminal step-size-only freeze window).
+fn build_warmup_schedule(
+    n_warmup: usize,
+    adapt_mass: bool,
+) -> (usize, usize, Vec<SlowWindowAction>) {
+    let mut actions = vec![SlowWindowAction::None; n_warmup];
+    if !adapt_mass || n_warmup < 40 {
+        return (n_warmup, n_warmup, actions);
+    }
+    let init_fast = ((n_warmup * 15) / 100).clamp(15, 75);
+    let term_fast = ((n_warmup * 15) / 100).clamp(15, 50);
+    if init_fast + term_fast + 20 > n_warmup {
+        let slow_start = (n_warmup * 15) / 100;
+        let slow_end = (n_warmup * 85) / 100;
+        if slow_end > slow_start + 10 {
+            actions[slow_end - 1] = SlowWindowAction::InstallAndReset;
+            return (slow_start, slow_end, actions);
+        }
+        return (n_warmup, n_warmup, actions);
+    }
+
+    let slow_start = init_fast;
+    let slow_end = n_warmup - term_fast;
+    let mut cursor = slow_start;
+    let mut win_len = 25_usize;
+
+    while cursor < slow_end {
+        let remaining = slow_end - cursor;
+        let actual_len = if remaining < win_len + 25 {
+            remaining
+        } else {
+            win_len
+        };
+        let end = cursor + actual_len;
+        // Refresh every <= 100 draws inside long windows.
+        let mut refresh = cursor + 100;
+        while refresh < end {
+            actions[refresh - 1] = SlowWindowAction::RefreshKeep;
+            refresh += 100;
+        }
+        actions[end - 1] = SlowWindowAction::InstallAndReset;
+        cursor = end;
+        win_len = (win_len * 2).min(200);
+    }
+
+    (slow_start, slow_end, actions)
 }
 
 /// Kinetic energy `0.5 * sum_i inv_mass[i] * p[i]^2`.
@@ -746,6 +910,23 @@ pub fn run_nuts_chain<E: GradEvaluator>(
     seed: u64,
     config: &NutsConfig,
 ) -> Result<NutsChainOutput, OracleError> {
+    run_nuts_chain_core(eval, dim, chain_id, n_warmup, n_draws, seed, config, &[])
+}
+
+/// Crate-internal NUTS chain execution used by both [`run_nuts_chain`] and Cascade's
+/// `FlattenedNuts` route (which validates its own `PreparedRun` and supports ordered
+/// initial-point candidates such as `[overdispersed_z0, chart_center]`).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn run_nuts_chain_core<E: GradEvaluator>(
+    eval: &mut E,
+    dim: usize,
+    chain_id: u32,
+    n_warmup: usize,
+    n_draws: usize,
+    seed: u64,
+    config: &NutsConfig,
+    init_candidates: &[&[f64]],
+) -> Result<NutsChainOutput, OracleError> {
     if config.max_tree_depth == 0 {
         return Err(OracleError::DomainError {
             message: "NutsConfig::max_tree_depth must be >= 1".to_owned(),
@@ -771,7 +952,22 @@ pub fn run_nuts_chain<E: GradEvaluator>(
         });
     }
     let mut init_rng = Substream::new(seed, PhaseDomain::Pilot, chain_id, 0);
-    let (mut theta, mut lp, mut grad) = initialize_chain(eval, dim, &mut init_rng)?;
+    let mut found_init: Option<(Vec<f64>, f64, Vec<f64>)> = None;
+    for &q0 in init_candidates {
+        let mut g0 = vec![0.0; dim];
+        match eval.log_density_grad(q0, &mut g0) {
+            Ok(EvalOutcome::Finite(lp0)) if lp0.is_finite() && g0.iter().all(|g| g.is_finite()) => {
+                found_init = Some((q0.to_vec(), lp0, g0));
+                break;
+            }
+            Ok(_) | Err(OracleError::DomainError { .. } | OracleError::NonFiniteOutput { .. }) => {}
+            Err(fatal) => return Err(fatal),
+        }
+    }
+    let (mut theta, mut lp, mut grad) = match found_init {
+        Some(init) => init,
+        None => initialize_chain(eval, dim, &mut init_rng)?,
+    };
 
     let mut inv_mass = vec![1.0; dim];
     let mut ws = NutsWorkspace::new(dim, config.max_tree_depth);
@@ -785,46 +981,116 @@ pub fn run_nuts_chain<E: GradEvaluator>(
     let mut da = DualAveraging::new(initial_eps, config.target_accept);
     let mut eps = initial_eps;
 
-    // Warmup window boundaries: fast initial (15%), slow mass-matrix (70%), fast terminal (15%).
-    let mass_start = (n_warmup * 15) / 100;
-    let mass_end = (n_warmup * 85) / 100;
-    let use_mass_adapt = config.adapt_mass_matrix && n_warmup >= 40 && mass_end > mass_start + 5;
-    let mut welford = WelfordDiag::new(dim);
+    match config.metric_adaptation {
+        MetricAdaptation::WelfordPosition => {
+            // Exact legacy schedule: fast initial (15%), slow mass-matrix (70%), fast terminal (15%).
+            let mass_start = (n_warmup * 15) / 100;
+            let mass_end = (n_warmup * 85) / 100;
+            let use_mass_adapt =
+                config.adapt_mass_matrix && n_warmup >= 40 && mass_end > mass_start + 5;
+            let mut welford = WelfordDiag::new(dim);
 
-    for step in 0..n_warmup {
-        let mut step_rng = Substream::new(seed, PhaseDomain::Pilot, chain_id, (step + 1) as u64);
-        let (accept_stat, _div, _energy) = nuts_transition(
-            eval,
-            &mut theta,
-            &mut lp,
-            &mut grad,
-            &inv_mass,
-            eps,
-            config,
-            &mut step_rng,
-            &mut ws,
-        )?;
+            for step in 0..n_warmup {
+                let mut step_rng =
+                    Substream::new(seed, PhaseDomain::Pilot, chain_id, (step + 1) as u64);
+                let (accept_stat, _div, _energy) = nuts_transition(
+                    eval,
+                    &mut theta,
+                    &mut lp,
+                    &mut grad,
+                    &inv_mass,
+                    eps,
+                    config,
+                    &mut step_rng,
+                    &mut ws,
+                )?;
 
-        if use_mass_adapt && step >= mass_start && step < mass_end {
-            welford.push(&theta);
+                if use_mass_adapt && step >= mass_start && step < mass_end {
+                    welford.push(&theta);
+                }
+
+                eps = da.update(accept_stat);
+
+                if use_mass_adapt && step + 1 == mass_end {
+                    inv_mass = welford.regularized_variance();
+                    ws.update_inv_mass(&inv_mass);
+                    let refreshed_eps = find_reasonable_step_size(
+                        eval,
+                        &theta,
+                        lp,
+                        &grad,
+                        &inv_mass,
+                        &mut step_rng,
+                        &mut ws,
+                    )?;
+                    da.reset(refreshed_eps);
+                    eps = refreshed_eps;
+                }
+            }
         }
+        MetricAdaptation::FisherGeometricMean => {
+            // Expanding slow adaptation windows (25-50-100-200 draws, refreshing every <= 100 draws),
+            // discarding initial fast transient and ending with a terminal step-size-only freeze window.
+            let (slow_start, slow_end, schedule) =
+                build_warmup_schedule(n_warmup, config.adapt_mass_matrix);
+            let mut adapter = PairedMetricAdapter::new(dim);
 
-        eps = da.update(accept_stat);
+            for (step, &action) in schedule.iter().enumerate().take(n_warmup) {
+                let mut step_rng =
+                    Substream::new(seed, PhaseDomain::Pilot, chain_id, (step + 1) as u64);
+                let (accept_stat, divergent, _energy) = nuts_transition(
+                    eval,
+                    &mut theta,
+                    &mut lp,
+                    &mut grad,
+                    &inv_mass,
+                    eps,
+                    config,
+                    &mut step_rng,
+                    &mut ws,
+                )?;
 
-        if use_mass_adapt && step + 1 == mass_end {
-            inv_mass = welford.regularized_variance();
-            ws.update_inv_mass(&inv_mass);
-            let refreshed_eps = find_reasonable_step_size(
-                eval,
-                &theta,
-                lp,
-                &grad,
-                &inv_mass,
-                &mut step_rng,
-                &mut ws,
-            )?;
-            da.reset(refreshed_eps);
-            eps = refreshed_eps;
+                if step >= slow_start && step < slow_end {
+                    adapter.push(&theta, &grad, divergent);
+                }
+
+                eps = da.update(accept_stat);
+
+                match action {
+                    SlowWindowAction::None => {}
+                    SlowWindowAction::RefreshKeep => {
+                        inv_mass = adapter.estimate_fisher_inv_mass(&inv_mass);
+                        ws.update_inv_mass(&inv_mass);
+                        let refreshed_eps = find_reasonable_step_size(
+                            eval,
+                            &theta,
+                            lp,
+                            &grad,
+                            &inv_mass,
+                            &mut step_rng,
+                            &mut ws,
+                        )?;
+                        da.reset(refreshed_eps);
+                        eps = refreshed_eps;
+                    }
+                    SlowWindowAction::InstallAndReset => {
+                        inv_mass = adapter.estimate_fisher_inv_mass(&inv_mass);
+                        ws.update_inv_mass(&inv_mass);
+                        adapter.reset();
+                        let refreshed_eps = find_reasonable_step_size(
+                            eval,
+                            &theta,
+                            lp,
+                            &grad,
+                            &inv_mass,
+                            &mut step_rng,
+                            &mut ws,
+                        )?;
+                        da.reset(refreshed_eps);
+                        eps = refreshed_eps;
+                    }
+                }
+            }
         }
     }
 
