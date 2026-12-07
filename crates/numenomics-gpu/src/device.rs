@@ -266,6 +266,62 @@ pub const fn probe_device(profile: DeviceProfile) -> ExecutionDevice {
     ExecutionDevice::from_profile(profile)
 }
 
+/// Probed report for vendor-neutral Vulkan compute availability on the host.
+///
+/// Always constructible without panicking regardless of whether the `vulkan` feature
+/// is enabled or whether a Vulkan ICD is installed on the host.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VulkanProbeReport {
+    /// `true` if at least one Vulkan adapter was enumerated via `wgpu::Backends::VULKAN`.
+    pub vulkan_available: bool,
+    /// Human-readable adapter name reported by the Vulkan ICD (empty when unavailable).
+    pub adapter_name: String,
+    /// Adapter device class (`DiscreteGpu`, `IntegratedGpu`, `VirtualGpu`, `Cpu`, `Other`, or `None`).
+    pub device_type: String,
+    /// Vulkan driver name reported by the ICD (empty when unavailable).
+    pub driver: String,
+    /// Whether the selected Vulkan adapter advertises `wgpu::Features::SHADER_F64`.
+    pub shader_f64: bool,
+    /// Maximum storage/general buffer size in bytes reported by the adapter (`0` when unavailable).
+    pub max_buffer_size: u64,
+    /// Compute backend identifier (always `"Vulkan"`).
+    pub backend: String,
+}
+
+impl VulkanProbeReport {
+    /// Clean report when no Vulkan ICD is available or the `vulkan` feature is disabled.
+    #[must_use]
+    pub fn unavailable() -> Self {
+        Self {
+            vulkan_available: false,
+            adapter_name: String::new(),
+            device_type: "None".to_owned(),
+            driver: String::new(),
+            shader_f64: false,
+            max_buffer_size: 0,
+            backend: "Vulkan".to_owned(),
+        }
+    }
+}
+
+/// Probe host Vulkan adapter availability and capabilities without panicking.
+///
+/// Prefers a `SHADER_F64`-capable hardware Vulkan adapter when available; if Vulkan
+/// adapters exist without `SHADER_F64`, reports the first adapter with `shader_f64: false`.
+/// Returns an unavailable report (`vulkan_available: false`, `backend: "Vulkan"`) if no
+/// Vulkan ICD is installed or the `vulkan` crate feature is disabled.
+#[must_use]
+pub fn probe_vulkan_adapter() -> VulkanProbeReport {
+    #[cfg(feature = "vulkan")]
+    {
+        vulkan::probe_vulkan_adapter_report()
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        VulkanProbeReport::unavailable()
+    }
+}
+
 /// Probe the best available execution device on the current host.
 ///
 /// When compiled with the `vulkan` feature and a `SHADER_F64`-capable Vulkan adapter is
@@ -582,6 +638,13 @@ impl BatchedDeviceBuffer {
 /// Workgroup size (`@workgroup_size(64)`) used by `numenomics-gpu` Vulkan compute shaders.
 pub const VULKAN_WORKGROUP_SIZE: u32 = 64;
 
+/// High-occupancy workgroup size (`@workgroup_size(256)`) for coalesced row reductions on wide dims.
+pub const VULKAN_REDUCTION_WORKGROUP_SIZE_256: u32 = 256;
+
+/// Dimension threshold at or above which batched row reductions switch from 1-thread-per-row
+/// to 1-workgroup-per-row coalesced tree reduction.
+pub const VULKAN_COALESCED_DIM_THRESHOLD: u32 = 32;
+
 /// Relevant Vulkan device limits for validating compute buffer allocations and dispatches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VulkanDeviceLimits {
@@ -722,6 +785,40 @@ pub fn validate_vulkan_buffer_limits(
     Ok((input_bytes, output_bytes, workgroups))
 }
 
+/// Validate a coalesced workgroup-per-row reduction launch (`1 workgroup per batch row`)
+/// against Vulkan device buffer, binding, and per-axis workgroup limits (`<= 65535`).
+///
+/// Returns `(input_bytes, output_bytes, workgroups_x)` where `workgroups_x == batch_size`.
+///
+/// # Errors
+/// Returns [`GpuError::ZeroSizedBuffer`], [`GpuError::LaunchDimensionOverflow`], or
+/// [`GpuError::InvalidLaunchShape`].
+pub fn validate_coalesced_reduction_launch(
+    batch_size: usize,
+    dim: usize,
+    elem_bytes: u64,
+    limits: VulkanDeviceLimits,
+) -> Result<(u64, u64, u32), GpuError> {
+    if batch_size == 0 || dim == 0 {
+        return Err(GpuError::ZeroSizedBuffer { batch_size, dim });
+    }
+    let batch_u32 = u32::try_from(batch_size).map_err(|_| GpuError::LaunchDimensionOverflow {
+        detail: format!("batch_size={batch_size} exceeds u32::MAX ({})", u32::MAX),
+    })?;
+    let dim_u32 = u32::try_from(dim).map_err(|_| GpuError::LaunchDimensionOverflow {
+        detail: format!("dim={dim} exceeds u32::MAX ({})", u32::MAX),
+    })?;
+    let (input_bytes, output_bytes, _) =
+        validate_vulkan_buffer_limits(batch_u32, dim_u32, elem_bytes, limits)?;
+    if batch_u32 > limits.max_compute_workgroups_per_dimension {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "coalesced workgroup count {batch_u32} exceeds max_compute_workgroups_per_dimension ({})",
+            limits.max_compute_workgroups_per_dimension
+        )));
+    }
+    Ok((input_bytes, output_bytes, batch_u32))
+}
+
 #[cfg(feature = "vulkan")]
 pub mod vulkan {
     //! Optional vendor-neutral Vulkan adapter probing and compute pipeline launcher via `wgpu`.
@@ -732,6 +829,7 @@ pub mod vulkan {
     use std::collections::HashMap;
     use std::fmt;
     use std::future::Future;
+    use std::ops::{Deref, DerefMut};
     use std::pin::pin;
     use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
     use std::task::{Context, Poll, Wake, Waker};
@@ -740,7 +838,8 @@ pub mod vulkan {
     use serde::{Deserialize, Serialize};
 
     use super::{
-        DeviceKernelTarget, GpuError, PrecisionPolicy, VULKAN_WORKGROUP_SIZE, VulkanDeviceLimits,
+        DeviceKernelTarget, GpuError, PrecisionPolicy, VULKAN_COALESCED_DIM_THRESHOLD,
+        VULKAN_REDUCTION_WORKGROUP_SIZE_256, VulkanDeviceLimits, VulkanProbeReport,
         validate_precision_contract, validate_vulkan_buffer_limits, validate_vulkan_launch_shape,
     };
 
@@ -754,8 +853,30 @@ pub mod vulkan {
         }
     }
 
+    /// Zero-copy view of a native-endian `&[f64]` slice as `&[u8]` for `wgpu::Queue::write_buffer`.
+    #[inline]
+    pub(crate) fn f64_slice_as_ne_bytes(slice: &[f64]) -> &[u8] {
+        // SAFETY: `f64` has no padding bytes and every byte pattern is valid for `u8`.
+        // Alignment of `u8` (1) <= alignment of `f64` (8), and `slice.len() * 8` cannot
+        // overflow `isize::MAX` because `slice` is already a valid Rust slice.
+        unsafe {
+            std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+        }
+    }
+
+    /// Zero-copy view of a native-endian `&[f32]` slice as `&[u8]` for `wgpu::Queue::write_buffer`.
+    #[inline]
+    pub(crate) fn f32_slice_as_ne_bytes(slice: &[f32]) -> &[u8] {
+        // SAFETY: `f32` has no padding bytes and every byte pattern is valid for `u8`.
+        // Alignment of `u8` (1) <= alignment of `f32` (4), and `slice.len() * 4` cannot
+        // overflow `isize::MAX` because `slice` is already a valid Rust slice.
+        unsafe {
+            std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+        }
+    }
+
     /// WGSL `f32` batched isotropic standard Gaussian log-density draft compute shader.
-    const BATCHED_GAUSSIAN_LOGP_F32_WGSL: &str = r"
+    pub(super) const BATCHED_GAUSSIAN_LOGP_F32_WGSL: &str = r"
 struct Params {
     n_states: u32,
     dim: u32,
@@ -785,8 +906,8 @@ fn gaussian_logp_batch_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
 ";
 
     /// WGSL `f64` batched isotropic standard Gaussian log-density compute shader
-    /// using `wgpu`'s native `SHADER_F64` (`enable wgpu_f64;`) extension on Vulkan.
-    const BATCHED_GAUSSIAN_LOGP_F64_WGSL: &str = r"
+    /// (1 thread per row, optimal for small `dim < 32` or `n_states > 65535`).
+    pub(super) const BATCHED_GAUSSIAN_LOGP_F64_WGSL: &str = r"
 enable wgpu_f64;
 
 struct Params {
@@ -814,6 +935,137 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
         sq = sq + x * x;
     }
     out_lp[idx] = -f64(params.dim) * half_ln_2pi - 0.5lf * sq;
+}
+";
+
+    /// Vectorized 4-way unrolled WGSL `f64` batched Gaussian log-density compute shader
+    /// (`@workgroup_size(64)`, zero `var<workgroup>` arrays for Vulkan 1.3 `spirv-val`
+    /// compatibility under Naga `gfx-rs/wgpu#7696`).
+    pub(super) const BATCHED_GAUSSIAN_LOGP_F64_COALESCED_WGSL: &str = r"
+enable wgpu_f64;
+
+struct Params {
+    n_states: u32,
+    dim: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> states: array<f64>;
+@group(0) @binding(2) var<storage, read_write> out_lp: array<f64>;
+
+@compute @workgroup_size(64)
+fn gaussian_logp_batch_f64_coalesced(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    if (row >= params.n_states) {
+        return;
+    }
+    let base = row * params.dim;
+    var acc0: f64 = 0.0lf;
+    var acc1: f64 = 0.0lf;
+    var acc2: f64 = 0.0lf;
+    var acc3: f64 = 0.0lf;
+    var d: u32 = 0u;
+    while (d + 4u <= params.dim) {
+        let x0 = states[base + d];
+        let x1 = states[base + d + 1u];
+        let x2 = states[base + d + 2u];
+        let x3 = states[base + d + 3u];
+        acc0 = acc0 + x0 * x0;
+        acc1 = acc1 + x1 * x1;
+        acc2 = acc2 + x2 * x2;
+        acc3 = acc3 + x3 * x3;
+        d = d + 4u;
+    }
+    var sq: f64 = (acc0 + acc1) + (acc2 + acc3);
+    while (d < params.dim) {
+        let x = states[base + d];
+        sq = sq + x * x;
+        d = d + 1u;
+    }
+    let half_ln_2pi: f64 = 0.91893853320467274178lf;
+    out_lp[row] = -f64(params.dim) * half_ln_2pi - 0.5lf * sq;
+}
+";
+
+    /// Batched row-reduction WGSL `f64` helper (`@workgroup_size(64)`, zero `var<workgroup>`
+    /// arrays for Vulkan 1.3 `spirv-val` compatibility) supporting `mode == 0` (sum),
+    /// `mode == 1` (squared norm), and `mode == 2` (dot product).
+    pub const COALESCED_ROW_REDUCE_F64_WG64_WGSL: &str = r"
+enable wgpu_f64;
+
+struct ReduceParams {
+    batch_size: u32,
+    dim: u32,
+    mode: u32,
+    _pad: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: ReduceParams;
+@group(0) @binding(1) var<storage, read> lhs: array<f64>;
+@group(0) @binding(2) var<storage, read> rhs: array<f64>;
+@group(0) @binding(3) var<storage, read_write> out_vals: array<f64>;
+
+@compute @workgroup_size(64)
+fn coalesced_row_reduce_f64_wg64(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    if (row >= params.batch_size) {
+        return;
+    }
+    let base = row * params.dim;
+    var acc: f64 = 0.0lf;
+    for (var d: u32 = 0u; d < params.dim; d = d + 1u) {
+        let a = lhs[base + d];
+        if (params.mode == 0u) {
+            acc = acc + a;
+        } else if (params.mode == 1u) {
+            acc = acc + a * a;
+        } else {
+            acc = acc + a * rhs[base + d];
+        }
+    }
+    out_vals[row] = acc;
+}
+";
+
+    /// High-occupancy batched row-reduction WGSL `f64` helper (`@workgroup_size(256)`, zero
+    /// `var<workgroup>` arrays for Vulkan 1.3 `spirv-val` compatibility) for wide `[batch, dim]`
+    /// reductions and dot products (`dim >= 256`).
+    pub const COALESCED_ROW_REDUCE_F64_WG256_WGSL: &str = r"
+enable wgpu_f64;
+
+struct ReduceParams {
+    batch_size: u32,
+    dim: u32,
+    mode: u32,
+    _pad: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: ReduceParams;
+@group(0) @binding(1) var<storage, read> lhs: array<f64>;
+@group(0) @binding(2) var<storage, read> rhs: array<f64>;
+@group(0) @binding(3) var<storage, read_write> out_vals: array<f64>;
+
+@compute @workgroup_size(256)
+fn coalesced_row_reduce_f64_wg256(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    if (row >= params.batch_size) {
+        return;
+    }
+    let base = row * params.dim;
+    var acc: f64 = 0.0lf;
+    for (var d: u32 = 0u; d < params.dim; d = d + 1u) {
+        let a = lhs[base + d];
+        if (params.mode == 0u) {
+            acc = acc + a;
+        } else if (params.mode == 1u) {
+            acc = acc + a * a;
+        } else {
+            acc = acc + a * rhs[base + d];
+        }
+    }
+    out_vals[row] = acc;
 }
 ";
 
@@ -867,7 +1119,7 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    fn block_on_std<F: Future>(fut: F) -> F::Output {
+    pub(crate) fn block_on_std<F: Future>(fut: F) -> F::Output {
         let signal = Arc::new(CondvarWaker {
             ready: Mutex::new(false),
             condvar: Condvar::new(),
@@ -956,6 +1208,34 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
             driver_info: info.driver_info,
             supports_shader_f64,
             supports_bf16,
+        }
+    }
+
+    /// Build a [`VulkanProbeReport`] safely without panicking even if no Vulkan ICD is installed.
+    #[must_use]
+    pub(crate) fn probe_vulkan_adapter_report() -> VulkanProbeReport {
+        let Ok(raw_adapters) = enumerate_raw_vulkan_adapters() else {
+            return VulkanProbeReport::unavailable();
+        };
+        if raw_adapters.is_empty() {
+            return VulkanProbeReport::unavailable();
+        }
+        let infos: Vec<VulkanAdapterInfo> = raw_adapters
+            .iter()
+            .enumerate()
+            .map(|(idx, a)| adapter_to_info(idx, a))
+            .collect();
+        let chosen_idx = select_default_vulkan_adapter(&infos).map_or(0, |best| best.adapter_index);
+        let chosen_info = &infos[chosen_idx];
+        let max_buffer_size = raw_adapters[chosen_idx].limits().max_buffer_size;
+        VulkanProbeReport {
+            vulkan_available: true,
+            adapter_name: chosen_info.name.clone(),
+            device_type: chosen_info.device_type.clone(),
+            driver: chosen_info.driver.clone(),
+            shader_f64: chosen_info.supports_shader_f64,
+            max_buffer_size,
+            backend: "Vulkan".to_owned(),
         }
     }
 
@@ -1071,7 +1351,7 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
         })
     }
 
-    fn readback_staging_buffer<T>(
+    pub(crate) fn readback_staging_buffer<T>(
         device: &wgpu::Device,
         staging_buf: &wgpu::Buffer,
         byte_len: u64,
@@ -1117,7 +1397,7 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
         Ok(decoded)
     }
 
-    fn compile_pipeline(
+    pub(crate) fn compile_pipeline(
         device: &wgpu::Device,
         shader_label: &str,
         pipeline_label: &str,
@@ -1140,26 +1420,266 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
         (pipeline, layout)
     }
 
-    /// Persistent Vulkan compute context caching `wgpu::Device`, `wgpu::Queue`, compiled
-    /// `f32`/`f64` compute pipelines, bind-group layouts, and grow-on-demand GPU/host buffers.
-    pub struct VulkanComputeContext {
-        adapter_info: VulkanAdapterInfo,
-        device: wgpu::Device,
-        queue: wgpu::Queue,
-        limits: VulkanDeviceLimits,
-        pipeline_f32: wgpu::ComputePipeline,
-        bind_group_layout_f32: wgpu::BindGroupLayout,
-        pipeline_f64: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
+    /// Per-dispatch reusable GPU buffer slot managed by [`VulkanScratchPool`].
+    ///
+    /// Buffers grow geometrically on demand and stay resident on the Vulkan device across
+    /// repeated batched dispatches, avoiding per-call allocation and deallocation overhead.
+    pub struct VulkanScratchSlot {
         params_buf: wgpu::Buffer,
         states_buf: Option<wgpu::Buffer>,
         states_capacity: u64,
+        aux_buf: Option<wgpu::Buffer>,
+        aux_capacity: u64,
         out_buf: Option<wgpu::Buffer>,
         out_capacity: u64,
         staging_buf: Option<wgpu::Buffer>,
         staging_capacity: u64,
         bind_group_f32: Option<wgpu::BindGroup>,
         bind_group_f64: Option<wgpu::BindGroup>,
-        host_input_scratch: Vec<u8>,
+        bind_group_f64_coalesced: Option<wgpu::BindGroup>,
+        bind_group_reduce64: Option<wgpu::BindGroup>,
+        bind_group_reduce256: Option<wgpu::BindGroup>,
+    }
+
+    impl fmt::Debug for VulkanScratchSlot {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("VulkanScratchSlot")
+                .field("states_capacity", &self.states_capacity)
+                .field("aux_capacity", &self.aux_capacity)
+                .field("out_capacity", &self.out_capacity)
+                .field("staging_capacity", &self.staging_capacity)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl VulkanScratchSlot {
+        fn new(device: &wgpu::Device) -> Self {
+            let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("numenomics-scratch-params-uniform"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            Self {
+                params_buf,
+                states_buf: None,
+                states_capacity: 0,
+                aux_buf: None,
+                aux_capacity: 0,
+                out_buf: None,
+                out_capacity: 0,
+                staging_buf: None,
+                staging_capacity: 0,
+                bind_group_f32: None,
+                bind_group_f64: None,
+                bind_group_f64_coalesced: None,
+                bind_group_reduce64: None,
+                bind_group_reduce256: None,
+            }
+        }
+
+        fn ensure_buffers(
+            &mut self,
+            device: &wgpu::Device,
+            limits: VulkanDeviceLimits,
+            input_byte_len: u64,
+            aux_byte_len: u64,
+            out_byte_len: u64,
+        ) {
+            let max_storage = limits
+                .max_buffer_size
+                .min(limits.max_storage_buffer_binding_size);
+            let mut storage_reallocated = false;
+
+            if self.states_buf.is_none() || self.states_capacity < input_byte_len {
+                let new_cap = input_byte_len
+                    .max(self.states_capacity.saturating_mul(2))
+                    .min(max_storage)
+                    .max(16);
+                self.states_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("numenomics-scratch-states-storage"),
+                    size: new_cap,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.states_capacity = new_cap;
+                storage_reallocated = true;
+            }
+
+            if aux_byte_len > 0 && (self.aux_buf.is_none() || self.aux_capacity < aux_byte_len) {
+                let new_cap = aux_byte_len
+                    .max(self.aux_capacity.saturating_mul(2))
+                    .min(max_storage)
+                    .max(16);
+                self.aux_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("numenomics-scratch-aux-storage"),
+                    size: new_cap,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.aux_capacity = new_cap;
+                storage_reallocated = true;
+            }
+
+            if self.out_buf.is_none() || self.out_capacity < out_byte_len {
+                let new_cap = out_byte_len
+                    .max(self.out_capacity.saturating_mul(2))
+                    .min(max_storage)
+                    .max(16);
+                self.out_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("numenomics-scratch-out-storage"),
+                    size: new_cap,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }));
+                self.out_capacity = new_cap;
+                storage_reallocated = true;
+            }
+
+            if self.staging_buf.is_none() || self.staging_capacity < out_byte_len {
+                let new_cap = out_byte_len
+                    .max(self.staging_capacity.saturating_mul(2))
+                    .min(limits.max_buffer_size)
+                    .max(16);
+                self.staging_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("numenomics-scratch-out-staging"),
+                    size: new_cap,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.staging_capacity = new_cap;
+            }
+
+            if storage_reallocated {
+                self.bind_group_f32 = None;
+                self.bind_group_f64 = None;
+                self.bind_group_f64_coalesced = None;
+                self.bind_group_reduce64 = None;
+                self.bind_group_reduce256 = None;
+            }
+        }
+    }
+
+    /// Reusable pool of [`VulkanScratchSlot`] storage & staging buffers.
+    ///
+    /// Acquires and returns buffer slots under a brief lock (never held across GPU command
+    /// submission or `device.poll`), enabling concurrent host threads to overlap staging,
+    /// queue submission, and readback over shared `Arc<wgpu::Device>` / `Arc<wgpu::Queue>`.
+    pub struct VulkanScratchPool {
+        device: Arc<wgpu::Device>,
+        slots: Mutex<Vec<VulkanScratchSlot>>,
+        max_cached_slots: usize,
+    }
+
+    impl fmt::Debug for VulkanScratchPool {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let idle = self.slots.lock().map(|g| g.len()).unwrap_or_default();
+            f.debug_struct("VulkanScratchPool")
+                .field("idle_slots", &idle)
+                .field("max_cached_slots", &self.max_cached_slots)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl VulkanScratchPool {
+        /// Create a reusable scratch buffer pool backed by `device`.
+        #[must_use]
+        pub fn new(device: Arc<wgpu::Device>, max_cached_slots: usize) -> Self {
+            Self {
+                device,
+                slots: Mutex::new(Vec::new()),
+                max_cached_slots: max_cached_slots.max(1),
+            }
+        }
+
+        /// Acquire a reusable [`VulkanScratchSlot`] (allocating a new one only if all pooled
+        /// slots are currently checked out by concurrent dispatches).
+        #[must_use]
+        pub fn acquire(&self) -> VulkanScratchGuard<'_> {
+            let slot = self
+                .slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop()
+                .unwrap_or_else(|| VulkanScratchSlot::new(&self.device));
+            VulkanScratchGuard {
+                pool: self,
+                slot: Some(slot),
+            }
+        }
+
+        /// Number of currently idle pooled slots ready for immediate reuse.
+        #[must_use]
+        pub fn idle_slot_count(&self) -> usize {
+            self.slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+        }
+
+        fn release(&self, slot: VulkanScratchSlot) {
+            let mut guard = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.len() < self.max_cached_slots {
+                guard.push(slot);
+            }
+        }
+    }
+
+    /// RAII checkout guard returning a [`VulkanScratchSlot`] to its [`VulkanScratchPool`] on drop.
+    pub struct VulkanScratchGuard<'a> {
+        pool: &'a VulkanScratchPool,
+        slot: Option<VulkanScratchSlot>,
+    }
+
+    impl fmt::Debug for VulkanScratchGuard<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("VulkanScratchGuard")
+                .field("slot", &self.slot)
+                .finish()
+        }
+    }
+
+    impl Deref for VulkanScratchGuard<'_> {
+        type Target = VulkanScratchSlot;
+
+        fn deref(&self) -> &Self::Target {
+            self.slot.as_ref().expect("VulkanScratchGuard slot present")
+        }
+    }
+
+    impl DerefMut for VulkanScratchGuard<'_> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.slot.as_mut().expect("VulkanScratchGuard slot present")
+        }
+    }
+
+    impl Drop for VulkanScratchGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(slot) = self.slot.take() {
+                self.pool.release(slot);
+            }
+        }
+    }
+
+    struct ShaderF64Pipelines {
+        gaussian_flat: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+        gaussian_coalesced: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+        row_reduce_wg64: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+        row_reduce_wg256: (wgpu::ComputePipeline, wgpu::BindGroupLayout),
+    }
+
+    /// Persistent, lock-free-submission Vulkan compute context sharing `Arc<wgpu::Device>` and
+    /// `Arc<wgpu::Queue>` directly, compiled `f32`/`f64` compute pipelines (including coalesced
+    /// workgroup reductions), and a reusable [`VulkanScratchPool`] of storage/staging buffers.
+    pub struct VulkanComputeContext {
+        adapter_info: VulkanAdapterInfo,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        limits: VulkanDeviceLimits,
+        pipeline_f32: wgpu::ComputePipeline,
+        bind_group_layout_f32: wgpu::BindGroupLayout,
+        pipelines_f64: Option<ShaderF64Pipelines>,
+        scratch_pool: VulkanScratchPool,
     }
 
     impl fmt::Debug for VulkanComputeContext {
@@ -1167,17 +1687,16 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
             f.debug_struct("VulkanComputeContext")
                 .field("adapter_info", &self.adapter_info)
                 .field("limits", &self.limits)
-                .field("has_f64_pipeline", &self.pipeline_f64.is_some())
-                .field("states_capacity", &self.states_capacity)
-                .field("out_capacity", &self.out_capacity)
-                .field("staging_capacity", &self.staging_capacity)
+                .field("has_f64_pipelines", &self.pipelines_f64.is_some())
+                .field("scratch_pool", &self.scratch_pool)
                 .finish_non_exhaustive()
         }
     }
 
     impl VulkanComputeContext {
         /// Create a persistent Vulkan compute context for `adapter_index`, compiling the `f32`
-        /// pipeline and (when `SHADER_F64` is supported) the `f64` pipeline once.
+        /// pipeline and (when `SHADER_F64` is supported) the `f64` flat + coalesced reduction
+        /// pipelines once.
         ///
         /// # Errors
         /// Returns [`GpuError::VulkanUnavailable`] if no Vulkan adapter exists at `adapter_index`,
@@ -1190,20 +1709,24 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else {
                 wgpu::Features::empty()
             };
+            let adapter_limits = adapter.limits();
 
-            let (device, queue) = block_on_std(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("numenomics-vulkan-device"),
-                required_features,
-                required_limits: wgpu::Limits::default(),
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-                ..wgpu::DeviceDescriptor::default()
-            }))
-            .map_err(|e| GpuError::VulkanComputeError {
-                message: format!("request_device failed: {e}"),
-            })?;
+            let (device_raw, queue_raw) =
+                block_on_std(adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("numenomics-vulkan-device"),
+                    required_features,
+                    required_limits: adapter_limits,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                    ..wgpu::DeviceDescriptor::default()
+                }))
+                .map_err(|e| GpuError::VulkanComputeError {
+                    message: format!("request_device failed: {e}"),
+                })?;
 
+            let device = Arc::new(device_raw);
+            let queue = Arc::new(queue_raw);
             let limits = VulkanDeviceLimits::from(&device.limits());
             let (pipeline_f32, bind_group_layout_f32) = compile_pipeline(
                 &device,
@@ -1212,24 +1735,42 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
                 BATCHED_GAUSSIAN_LOGP_F32_WGSL,
                 "gaussian_logp_batch_f32",
             );
-            let pipeline_f64 = if adapter_info.supports_shader_f64 {
-                Some(compile_pipeline(
-                    &device,
-                    "numenomics-batched-logp-f64-shader",
-                    "numenomics-batched-logp-f64-pipeline",
-                    BATCHED_GAUSSIAN_LOGP_F64_WGSL,
-                    "gaussian_logp_batch_f64",
-                ))
+            let pipelines_f64 = if adapter_info.supports_shader_f64 {
+                Some(ShaderF64Pipelines {
+                    gaussian_flat: compile_pipeline(
+                        &device,
+                        "numenomics-batched-logp-f64-shader",
+                        "numenomics-batched-logp-f64-pipeline",
+                        BATCHED_GAUSSIAN_LOGP_F64_WGSL,
+                        "gaussian_logp_batch_f64",
+                    ),
+                    gaussian_coalesced: compile_pipeline(
+                        &device,
+                        "numenomics-batched-logp-f64-coalesced-shader",
+                        "numenomics-batched-logp-f64-coalesced-pipeline",
+                        BATCHED_GAUSSIAN_LOGP_F64_COALESCED_WGSL,
+                        "gaussian_logp_batch_f64_coalesced",
+                    ),
+                    row_reduce_wg64: compile_pipeline(
+                        &device,
+                        "numenomics-row-reduce-f64-wg64-shader",
+                        "numenomics-row-reduce-f64-wg64-pipeline",
+                        COALESCED_ROW_REDUCE_F64_WG64_WGSL,
+                        "coalesced_row_reduce_f64_wg64",
+                    ),
+                    row_reduce_wg256: compile_pipeline(
+                        &device,
+                        "numenomics-row-reduce-f64-wg256-shader",
+                        "numenomics-row-reduce-f64-wg256-pipeline",
+                        COALESCED_ROW_REDUCE_F64_WG256_WGSL,
+                        "coalesced_row_reduce_f64_wg256",
+                    ),
+                })
             } else {
                 None
             };
 
-            let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("numenomics-params-uniform"),
-                size: 16,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let scratch_pool = VulkanScratchPool::new(Arc::clone(&device), 8);
 
             Ok(Self {
                 adapter_info,
@@ -1238,17 +1779,8 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
                 limits,
                 pipeline_f32,
                 bind_group_layout_f32,
-                pipeline_f64,
-                params_buf,
-                states_buf: None,
-                states_capacity: 0,
-                out_buf: None,
-                out_capacity: 0,
-                staging_buf: None,
-                staging_capacity: 0,
-                bind_group_f32: None,
-                bind_group_f64: None,
-                host_input_scratch: Vec::new(),
+                pipelines_f64,
+                scratch_pool,
             })
         }
 
@@ -1258,147 +1790,150 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
             &self.adapter_info
         }
 
+        /// Shared `Arc<wgpu::Device>` (thread-safe, no outer `Mutex`).
+        #[must_use]
+        pub const fn device(&self) -> &Arc<wgpu::Device> {
+            &self.device
+        }
+
+        /// Shared `Arc<wgpu::Queue>` (thread-safe, no outer `Mutex`).
+        #[must_use]
+        pub const fn queue(&self) -> &Arc<wgpu::Queue> {
+            &self.queue
+        }
+
+        /// Reusable storage/staging buffer pool backing this context.
+        #[must_use]
+        pub const fn scratch_pool(&self) -> &VulkanScratchPool {
+            &self.scratch_pool
+        }
+
         /// Active Vulkan device buffer and dispatch limits.
         #[must_use]
         pub const fn limits(&self) -> VulkanDeviceLimits {
             self.limits
         }
 
-        fn ensure_buffers(&mut self, input_byte_len: u64, out_byte_len: u64) {
-            let max_storage = self
-                .limits
-                .max_buffer_size
-                .min(self.limits.max_storage_buffer_binding_size);
-            let mut storage_reallocated = false;
-
-            if self.states_buf.is_none() || self.states_capacity < input_byte_len {
-                let new_cap = input_byte_len
-                    .max(self.states_capacity.saturating_mul(2))
-                    .min(max_storage);
-                self.states_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("numenomics-states-storage"),
-                    size: new_cap,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-                self.states_capacity = new_cap;
-                storage_reallocated = true;
-            }
-
-            if self.out_buf.is_none() || self.out_capacity < out_byte_len {
-                let new_cap = out_byte_len
-                    .max(self.out_capacity.saturating_mul(2))
-                    .min(max_storage);
-                self.out_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("numenomics-out-storage"),
-                    size: new_cap,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                }));
-                self.out_capacity = new_cap;
-                storage_reallocated = true;
-            }
-
-            if self.staging_buf.is_none() || self.staging_capacity < out_byte_len {
-                let new_cap = out_byte_len
-                    .max(self.staging_capacity.saturating_mul(2))
-                    .min(self.limits.max_buffer_size);
-                self.staging_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("numenomics-out-staging"),
-                    size: new_cap,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-                self.staging_capacity = new_cap;
-            }
-
-            if storage_reallocated {
-                self.bind_group_f32 = None;
-                self.bind_group_f64 = None;
-            }
+        /// Whether `SHADER_F64` pipelines are compiled and active on this context.
+        #[must_use]
+        pub const fn supports_shader_f64(&self) -> bool {
+            self.pipelines_f64.is_some()
         }
 
         #[allow(clippy::too_many_lines)]
-        fn dispatch_cached<T>(
-            &mut self,
+        fn dispatch_gaussian<T>(
+            &self,
             use_f64: bool,
+            input_bytes: &[u8],
             n_states_u32: u32,
             dim_u32: u32,
             elem_bytes: u64,
             decode: impl FnOnce(&[u8]) -> T,
         ) -> Result<T, GpuError> {
-            let (input_byte_len, out_byte_len, workgroups) =
+            let (input_byte_len, out_byte_len, flat_workgroups) =
                 validate_vulkan_buffer_limits(n_states_u32, dim_u32, elem_bytes, self.limits)?;
-            debug_assert_eq!(
-                u64::try_from(self.host_input_scratch.len()).ok(),
-                Some(input_byte_len)
-            );
+            debug_assert_eq!(u64::try_from(input_bytes.len()).ok(), Some(input_byte_len));
 
-            self.ensure_buffers(input_byte_len, out_byte_len);
+            let use_coalesced = use_f64
+                && dim_u32 >= VULKAN_COALESCED_DIM_THRESHOLD
+                && n_states_u32 <= self.limits.max_compute_workgroups_per_dimension;
+
+            let mut slot = self.scratch_pool.acquire();
+            slot.ensure_buffers(&self.device, self.limits, input_byte_len, 0, out_byte_len);
 
             let mut params_bytes = [0_u8; 16];
             params_bytes[0..4].copy_from_slice(&n_states_u32.to_ne_bytes());
             params_bytes[4..8].copy_from_slice(&dim_u32.to_ne_bytes());
 
+            let slot_mut = &mut *slot;
             let states_buf =
-                self.states_buf
+                slot_mut
+                    .states_buf
                     .as_ref()
                     .ok_or_else(|| GpuError::VulkanComputeError {
                         message: "states storage buffer uninitialized".to_owned(),
                     })?;
-            let out_buf = self
-                .out_buf
-                .as_ref()
-                .ok_or_else(|| GpuError::VulkanComputeError {
-                    message: "output storage buffer uninitialized".to_owned(),
-                })?;
+            let out_buf =
+                slot_mut
+                    .out_buf
+                    .as_ref()
+                    .ok_or_else(|| GpuError::VulkanComputeError {
+                        message: "output storage buffer uninitialized".to_owned(),
+                    })?;
             let staging_buf =
-                self.staging_buf
+                slot_mut
+                    .staging_buf
                     .as_ref()
                     .ok_or_else(|| GpuError::VulkanComputeError {
                         message: "staging buffer uninitialized".to_owned(),
                     })?;
 
-            self.queue.write_buffer(&self.params_buf, 0, &params_bytes);
             self.queue
-                .write_buffer(states_buf, 0, &self.host_input_scratch);
+                .write_buffer(&slot_mut.params_buf, 0, &params_bytes);
+            self.queue.write_buffer(states_buf, 0, input_bytes);
 
-            let (pipeline, bind_group) = if use_f64 {
-                let (pipeline_f64, layout_f64) = self
-                    .pipeline_f64
+            let (pipeline, bind_group, workgroups) = if use_f64 {
+                let f64_pipes = self
+                    .pipelines_f64
                     .as_ref()
                     .ok_or(GpuError::Fp64UnsupportedOnVulkan)?;
-                let bg = self.bind_group_f64.get_or_insert_with(|| {
-                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("numenomics-batched-logp-f64-bind-group"),
-                        layout: layout_f64,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: self.params_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: states_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: out_buf.as_entire_binding(),
-                            },
-                        ],
-                    })
-                });
-                (pipeline_f64, &*bg)
+                if use_coalesced {
+                    let (pipeline_c, layout_c) = &f64_pipes.gaussian_coalesced;
+                    let bg = slot_mut.bind_group_f64_coalesced.get_or_insert_with(|| {
+                        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("numenomics-batched-logp-f64-coalesced-bg"),
+                            layout: layout_c,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: slot_mut.params_buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: states_buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: out_buf.as_entire_binding(),
+                                },
+                            ],
+                        })
+                    });
+                    (pipeline_c, &*bg, flat_workgroups)
+                } else {
+                    let (pipeline_f64, layout_f64) = &f64_pipes.gaussian_flat;
+                    let bg = slot_mut.bind_group_f64.get_or_insert_with(|| {
+                        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("numenomics-batched-logp-f64-bind-group"),
+                            layout: layout_f64,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: slot_mut.params_buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: states_buf.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: out_buf.as_entire_binding(),
+                                },
+                            ],
+                        })
+                    });
+                    (pipeline_f64, &*bg, flat_workgroups)
+                }
             } else {
                 let layout_f32 = &self.bind_group_layout_f32;
-                let bg = self.bind_group_f32.get_or_insert_with(|| {
+                let bg = slot_mut.bind_group_f32.get_or_insert_with(|| {
                     self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("numenomics-batched-logp-f32-bind-group"),
                         layout: layout_f32,
                         entries: &[
                             wgpu::BindGroupEntry {
                                 binding: 0,
-                                resource: self.params_buf.as_entire_binding(),
+                                resource: slot_mut.params_buf.as_entire_binding(),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
@@ -1411,7 +1946,7 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
                         ],
                     })
                 });
-                (&self.pipeline_f32, &*bg)
+                (&self.pipeline_f32, &*bg, flat_workgroups)
             };
 
             let mut encoder = self
@@ -1426,13 +1961,259 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
                 });
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, bind_group, &[]);
-                debug_assert_eq!(workgroups, n_states_u32.div_ceil(VULKAN_WORKGROUP_SIZE));
                 pass.dispatch_workgroups(workgroups, 1, 1);
             }
             encoder.copy_buffer_to_buffer(out_buf, 0, staging_buf, 0, out_byte_len);
             self.queue.submit(Some(encoder.finish()));
 
             readback_staging_buffer(&self.device, staging_buf, out_byte_len, decode)
+        }
+
+        #[allow(clippy::too_many_lines)]
+        fn dispatch_coalesced_row_reduce_f64(
+            &self,
+            lhs_flat: &[f64],
+            rhs_flat: &[f64],
+            batch_size: usize,
+            dim: usize,
+            mode: u32,
+            out: &mut [f64],
+        ) -> Result<(), GpuError> {
+            validate_precision_contract(
+                &self.adapter_info.execution_device(),
+                PrecisionPolicy::fp64(),
+            )?;
+            let (batch_u32, dim_u32, _) =
+                validate_vulkan_launch_shape(batch_size, dim, lhs_flat.len())?;
+            if rhs_flat.len() != lhs_flat.len() {
+                return Err(GpuError::ShapeMismatch {
+                    expected: lhs_flat.len(),
+                    actual: rhs_flat.len(),
+                });
+            }
+            if out.len() != batch_size {
+                return Err(GpuError::ShapeMismatch {
+                    expected: batch_size,
+                    actual: out.len(),
+                });
+            }
+            let (input_byte_len, out_byte_len, _) =
+                validate_vulkan_buffer_limits(batch_u32, dim_u32, 8, self.limits)?;
+            let wg_size = if dim_u32 >= super::VULKAN_REDUCTION_WORKGROUP_SIZE_256 {
+                super::VULKAN_REDUCTION_WORKGROUP_SIZE_256
+            } else {
+                super::VULKAN_WORKGROUP_SIZE
+            };
+            let workgroups_x = batch_u32.div_ceil(wg_size);
+            if workgroups_x > self.limits.max_compute_workgroups_per_dimension {
+                return Err(GpuError::InvalidLaunchShape(format!(
+                    "row reduction workgroup count {workgroups_x} (batch_size={batch_u32}, workgroup_size={wg_size}) exceeds max_compute_workgroups_per_dimension ({})",
+                    self.limits.max_compute_workgroups_per_dimension
+                )));
+            }
+            let f64_pipes = self
+                .pipelines_f64
+                .as_ref()
+                .ok_or(GpuError::Fp64UnsupportedOnVulkan)?;
+
+            let mut slot = self.scratch_pool.acquire();
+            slot.ensure_buffers(
+                &self.device,
+                self.limits,
+                input_byte_len,
+                input_byte_len,
+                out_byte_len,
+            );
+            let slot_mut = &mut *slot;
+
+            let mut params_bytes = [0_u8; 16];
+            params_bytes[0..4].copy_from_slice(&batch_u32.to_ne_bytes());
+            params_bytes[4..8].copy_from_slice(&dim_u32.to_ne_bytes());
+            params_bytes[8..12].copy_from_slice(&mode.to_ne_bytes());
+
+            let lhs_buf =
+                slot_mut
+                    .states_buf
+                    .as_ref()
+                    .ok_or_else(|| GpuError::VulkanComputeError {
+                        message: "lhs storage buffer uninitialized".to_owned(),
+                    })?;
+            let rhs_buf =
+                slot_mut
+                    .aux_buf
+                    .as_ref()
+                    .ok_or_else(|| GpuError::VulkanComputeError {
+                        message: "rhs storage buffer uninitialized".to_owned(),
+                    })?;
+            let out_buf =
+                slot_mut
+                    .out_buf
+                    .as_ref()
+                    .ok_or_else(|| GpuError::VulkanComputeError {
+                        message: "output storage buffer uninitialized".to_owned(),
+                    })?;
+            let staging_buf =
+                slot_mut
+                    .staging_buf
+                    .as_ref()
+                    .ok_or_else(|| GpuError::VulkanComputeError {
+                        message: "staging buffer uninitialized".to_owned(),
+                    })?;
+
+            self.queue
+                .write_buffer(&slot_mut.params_buf, 0, &params_bytes);
+            self.queue
+                .write_buffer(lhs_buf, 0, f64_slice_as_ne_bytes(lhs_flat));
+            self.queue
+                .write_buffer(rhs_buf, 0, f64_slice_as_ne_bytes(rhs_flat));
+
+            let use_wg256 = dim_u32 >= VULKAN_REDUCTION_WORKGROUP_SIZE_256;
+            let (pipeline, bind_group) = if use_wg256 {
+                let (pipe, layout) = &f64_pipes.row_reduce_wg256;
+                let bg = slot_mut.bind_group_reduce256.get_or_insert_with(|| {
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("numenomics-row-reduce-f64-wg256-bg"),
+                        layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: slot_mut.params_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: lhs_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: rhs_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: out_buf.as_entire_binding(),
+                            },
+                        ],
+                    })
+                });
+                (pipe, &*bg)
+            } else {
+                let (pipe, layout) = &f64_pipes.row_reduce_wg64;
+                let bg = slot_mut.bind_group_reduce64.get_or_insert_with(|| {
+                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("numenomics-row-reduce-f64-wg64-bg"),
+                        layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: slot_mut.params_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: lhs_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: rhs_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: out_buf.as_entire_binding(),
+                            },
+                        ],
+                    })
+                });
+                (pipe, &*bg)
+            };
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("numenomics-row-reduce-f64-encoder"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("numenomics-row-reduce-f64-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind_group, &[]);
+                pass.dispatch_workgroups(workgroups_x, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(out_buf, 0, staging_buf, 0, out_byte_len);
+            self.queue.submit(Some(encoder.finish()));
+
+            readback_staging_buffer(&self.device, staging_buf, out_byte_len, |raw| {
+                for (dst, &chunk) in out.iter_mut().zip(raw.as_chunks::<8>().0.iter()) {
+                    *dst = f64::from_ne_bytes(chunk);
+                }
+            })
+        }
+
+        /// Launch the coalesced `SHADER_F64` batched row sum (`out[i] = sum_j a[i, j]`).
+        ///
+        /// # Errors
+        /// Returns [`GpuError`] if `SHADER_F64` is unsupported or launch limits are exceeded.
+        pub fn launch_batched_row_sum_f64(
+            &self,
+            a_flat: &[f64],
+            batch_size: usize,
+            dim: usize,
+            out: &mut [f64],
+        ) -> Result<(), GpuError> {
+            self.dispatch_coalesced_row_reduce_f64(a_flat, a_flat, batch_size, dim, 0, out)
+        }
+
+        /// Launch the coalesced `SHADER_F64` batched row dot product
+        /// (`out[i] = sum_j a[i, j] * b[i, j]`).
+        ///
+        /// # Errors
+        /// Returns [`GpuError`] if `SHADER_F64` is unsupported or launch limits are exceeded.
+        pub fn launch_batched_row_dot_f64(
+            &self,
+            a_flat: &[f64],
+            b_flat: &[f64],
+            batch_size: usize,
+            dim: usize,
+            out: &mut [f64],
+        ) -> Result<(), GpuError> {
+            self.dispatch_coalesced_row_reduce_f64(a_flat, b_flat, batch_size, dim, 2, out)
+        }
+
+        /// Launch the cached WGSL `f32` batched standard Gaussian log-density kernel on Vulkan,
+        /// writing results directly into `out`.
+        ///
+        /// # Errors
+        /// Returns [`GpuError::ZeroSizedBuffer`], [`GpuError::LaunchDimensionOverflow`],
+        /// [`GpuError::InvalidLaunchShape`], [`GpuError::ShapeMismatch`], or
+        /// [`GpuError::VulkanComputeError`].
+        pub fn launch_batched_gaussian_logp_f32_into(
+            &self,
+            states_flat: &[f32],
+            n_states: usize,
+            dim: usize,
+            out: &mut [f32],
+        ) -> Result<(), GpuError> {
+            let (n_u32, dim_u32, _total_u64) =
+                validate_vulkan_launch_shape(n_states, dim, states_flat.len())?;
+            if out.len() != n_states {
+                return Err(GpuError::ShapeMismatch {
+                    expected: n_states,
+                    actual: out.len(),
+                });
+            }
+            let _ = validate_vulkan_buffer_limits(n_u32, dim_u32, 4, self.limits)?;
+
+            self.dispatch_gaussian(
+                false,
+                f32_slice_as_ne_bytes(states_flat),
+                n_u32,
+                dim_u32,
+                4,
+                |raw| {
+                    for (dst, &chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0.iter()) {
+                        *dst = f32::from_ne_bytes(chunk);
+                    }
+                },
+            )
         }
 
         /// Launch the cached WGSL `f32` batched standard Gaussian log-density kernel on Vulkan.
@@ -1442,28 +2223,56 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
         /// [`GpuError::InvalidLaunchShape`], [`GpuError::ShapeMismatch`], or
         /// [`GpuError::VulkanComputeError`].
         pub fn launch_batched_gaussian_logp_f32(
-            &mut self,
+            &self,
             states_flat: &[f32],
             n_states: usize,
             dim: usize,
         ) -> Result<Vec<f32>, GpuError> {
+            let mut out = vec![0.0_f32; n_states];
+            self.launch_batched_gaussian_logp_f32_into(states_flat, n_states, dim, &mut out)?;
+            Ok(out)
+        }
+
+        /// Launch the cached `SHADER_F64` (`f64`) batched standard Gaussian log-density kernel
+        /// on Vulkan, writing results directly into `out`.
+        ///
+        /// # Errors
+        /// Returns [`GpuError::Fp64UnsupportedOnVulkan`] if the adapter lacks `SHADER_F64`,
+        /// [`GpuError::InvalidLaunchShape`] if buffer or workgroup limits are exceeded, or
+        /// shape/compute errors.
+        pub fn launch_batched_gaussian_logp_f64_into(
+            &self,
+            states_flat: &[f64],
+            n_states: usize,
+            dim: usize,
+            out: &mut [f64],
+        ) -> Result<(), GpuError> {
             let (n_u32, dim_u32, _total_u64) =
                 validate_vulkan_launch_shape(n_states, dim, states_flat.len())?;
-            let _ = validate_vulkan_buffer_limits(n_u32, dim_u32, 4, self.limits)?;
-
-            self.host_input_scratch.clear();
-            self.host_input_scratch.reserve(states_flat.len() * 4);
-            for &x in states_flat {
-                self.host_input_scratch.extend_from_slice(&x.to_ne_bytes());
+            if out.len() != n_states {
+                return Err(GpuError::ShapeMismatch {
+                    expected: n_states,
+                    actual: out.len(),
+                });
             }
+            let _ = validate_vulkan_buffer_limits(n_u32, dim_u32, 8, self.limits)?;
+            validate_precision_contract(
+                &self.adapter_info.execution_device(),
+                PrecisionPolicy::fp64(),
+            )?;
 
-            self.dispatch_cached(false, n_u32, dim_u32, 4, |raw| {
-                let mut out = Vec::with_capacity(n_states);
-                for &chunk in raw.as_chunks::<4>().0 {
-                    out.push(f32::from_ne_bytes(chunk));
-                }
-                out
-            })
+            self.dispatch_gaussian(
+                true,
+                f64_slice_as_ne_bytes(states_flat),
+                n_u32,
+                dim_u32,
+                8,
+                |raw| {
+                    for (dst, &chunk) in out.iter_mut().zip(raw.as_chunks::<8>().0.iter()) {
+                        *dst = f64::from_ne_bytes(chunk);
+                    }
+                },
+            )
         }
 
         /// Launch the cached `SHADER_F64` (`f64`) batched standard Gaussian log-density kernel
@@ -1474,58 +2283,46 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
         /// [`GpuError::InvalidLaunchShape`] if buffer or workgroup limits are exceeded, or
         /// shape/compute errors.
         pub fn launch_batched_gaussian_logp_f64(
-            &mut self,
+            &self,
             states_flat: &[f64],
             n_states: usize,
             dim: usize,
         ) -> Result<Vec<f64>, GpuError> {
-            let (n_u32, dim_u32, _total_u64) =
-                validate_vulkan_launch_shape(n_states, dim, states_flat.len())?;
-            let _ = validate_vulkan_buffer_limits(n_u32, dim_u32, 8, self.limits)?;
-            validate_precision_contract(
-                &self.adapter_info.execution_device(),
-                PrecisionPolicy::fp64(),
-            )?;
-
-            self.host_input_scratch.clear();
-            self.host_input_scratch.reserve(states_flat.len() * 8);
-            for &x in states_flat {
-                self.host_input_scratch.extend_from_slice(&x.to_ne_bytes());
-            }
-
-            self.dispatch_cached(true, n_u32, dim_u32, 8, |raw| {
-                let mut out = Vec::with_capacity(n_states);
-                for &chunk in raw.as_chunks::<8>().0 {
-                    out.push(f64::from_ne_bytes(chunk));
-                }
-                out
-            })
+            let mut out = vec![0.0_f64; n_states];
+            self.launch_batched_gaussian_logp_f64_into(states_flat, n_states, dim, &mut out)?;
+            Ok(out)
         }
     }
 
-    static VULKAN_CONTEXT_CACHE: OnceLock<Mutex<HashMap<usize, VulkanComputeContext>>> =
+    static VULKAN_CONTEXT_CACHE: OnceLock<Mutex<HashMap<usize, Arc<VulkanComputeContext>>>> =
         OnceLock::new();
 
-    fn with_cached_context<T>(
+    /// Acquire a shared `Arc<VulkanComputeContext>` for `adapter_index` without holding any
+    /// global mutex across subsequent GPU submissions or readbacks.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::VulkanUnavailable`] or [`GpuError::VulkanComputeError`].
+    pub fn get_or_init_vulkan_context(
         adapter_index: usize,
-        f: impl FnOnce(&mut VulkanComputeContext) -> Result<T, GpuError>,
-    ) -> Result<T, GpuError> {
+    ) -> Result<Arc<VulkanComputeContext>, GpuError> {
         let cache = VULKAN_CONTEXT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        let ctx = match guard.entry(adapter_index) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let fresh = VulkanComputeContext::new(adapter_index)?;
-                entry.insert(fresh)
+        {
+            let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = guard.get(&adapter_index) {
+                return Ok(Arc::clone(existing));
             }
-        };
-        f(ctx)
+        }
+        let fresh = Arc::new(VulkanComputeContext::new(adapter_index)?);
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(Arc::clone(
+            guard.entry(adapter_index).or_insert_with(|| fresh),
+        ))
     }
 
     /// Launch a WGSL `f32` batched standard Gaussian log-density draft compute kernel on Vulkan.
     ///
-    /// Reuses a process-wide cached [`VulkanComputeContext`] per `adapter_index` to avoid
-    /// per-call device creation, shader compilation, and buffer allocation overhead.
+    /// Reuses a process-wide cached `Arc<VulkanComputeContext>` per `adapter_index` without
+    /// serializing concurrent dispatches behind a global mutex.
     ///
     /// # Errors
     /// Returns [`GpuError::ZeroSizedBuffer`], [`GpuError::LaunchDimensionOverflow`],
@@ -1537,21 +2334,16 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
         n_states: usize,
         dim: usize,
     ) -> Result<Vec<f32>, GpuError> {
-        let (n_u32, dim_u32, _total_u64) =
-            validate_vulkan_launch_shape(n_states, dim, states_flat.len())?;
-        let default_limits = VulkanDeviceLimits::from(&wgpu::Limits::default());
-        let _ = validate_vulkan_buffer_limits(n_u32, dim_u32, 4, default_limits)?;
-
-        with_cached_context(adapter_index, |ctx| {
-            ctx.launch_batched_gaussian_logp_f32(states_flat, n_states, dim)
-        })
+        let _ = validate_vulkan_launch_shape(n_states, dim, states_flat.len())?;
+        let ctx = get_or_init_vulkan_context(adapter_index)?;
+        ctx.launch_batched_gaussian_logp_f32(states_flat, n_states, dim)
     }
 
     /// Launch a validated `SHADER_F64` (`f64`) batched standard Gaussian log-density kernel on Vulkan.
     ///
     /// Enforces [`validate_precision_contract`] with [`PrecisionPolicy::fp64()`] against the
     /// probed Vulkan adapter, hard-rejecting adapters without `wgpu::Features::SHADER_F64`,
-    /// and reuses a process-wide cached [`VulkanComputeContext`] per `adapter_index`.
+    /// and reuses a process-wide cached `Arc<VulkanComputeContext>` per `adapter_index`.
     ///
     /// # Errors
     /// Returns [`GpuError::Fp64UnsupportedOnVulkan`] if the adapter lacks `SHADER_F64`,
@@ -1563,13 +2355,42 @@ fn gaussian_logp_batch_f64(@builtin(global_invocation_id) gid: vec3<u32>) {
         n_states: usize,
         dim: usize,
     ) -> Result<Vec<f64>, GpuError> {
-        let (n_u32, dim_u32, _total_u64) =
-            validate_vulkan_launch_shape(n_states, dim, states_flat.len())?;
-        let default_limits = VulkanDeviceLimits::from(&wgpu::Limits::default());
-        let _ = validate_vulkan_buffer_limits(n_u32, dim_u32, 8, default_limits)?;
+        let _ = validate_vulkan_launch_shape(n_states, dim, states_flat.len())?;
+        let ctx = get_or_init_vulkan_context(adapter_index)?;
+        ctx.launch_batched_gaussian_logp_f64(states_flat, n_states, dim)
+    }
 
-        with_cached_context(adapter_index, |ctx| {
-            ctx.launch_batched_gaussian_logp_f64(states_flat, n_states, dim)
-        })
+    /// Returns `(name, wgsl_source, requires_f64)` for every WGSL compute shader in `device::vulkan`.
+    /// Used by host-side Naga + SPIR-V validation tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn wgsl_shader_sources() -> &'static [(&'static str, &'static str, bool)] {
+        &[
+            (
+                "BATCHED_GAUSSIAN_LOGP_F32_WGSL",
+                BATCHED_GAUSSIAN_LOGP_F32_WGSL,
+                false,
+            ),
+            (
+                "BATCHED_GAUSSIAN_LOGP_F64_WGSL",
+                BATCHED_GAUSSIAN_LOGP_F64_WGSL,
+                true,
+            ),
+            (
+                "BATCHED_GAUSSIAN_LOGP_F64_COALESCED_WGSL",
+                BATCHED_GAUSSIAN_LOGP_F64_COALESCED_WGSL,
+                true,
+            ),
+            (
+                "COALESCED_ROW_REDUCE_F64_WG64_WGSL",
+                COALESCED_ROW_REDUCE_F64_WG64_WGSL,
+                true,
+            ),
+            (
+                "COALESCED_ROW_REDUCE_F64_WG256_WGSL",
+                COALESCED_ROW_REDUCE_F64_WG256_WGSL,
+                true,
+            ),
+        ]
     }
 }

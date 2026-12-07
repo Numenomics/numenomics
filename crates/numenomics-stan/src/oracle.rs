@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use numenomics_core::oracle::{
     BatchLogDensityEvaluator, CapabilitySet, CoordinateSpace, DensityEvaluator, DensityOracle,
-    DensitySemantics, DerivativeSource, EvalOutcome, ExecutionAffinity, GradEvaluator,
+    DensitySemantics, DerivativeSource, EvalError, EvalOutcome, ExecutionAffinity, GradEvaluator,
     HessianEvaluator, HvpEvaluator, LocalOracle, NormalizationProvenance, OracleDescriptor,
     OracleError, OracleKind, ReferenceMeasure, SyncOracle,
 };
@@ -889,5 +889,127 @@ fn map_bs_error(err: BridgeStanError) -> OracleError {
         other => OracleError::BackendFailure {
             message: other.to_string(),
         },
+    }
+}
+
+/// Translates recoverable Stan domain rejections (`OracleError::DomainError` and
+/// `OracleError::Eval(EvalError::DomainError | EvalError::OutsideSupport)`) into
+/// [`EvalOutcome::OutsideSupport`] while propagating all fatal errors unchanged.
+#[inline]
+fn translate_stan_domain_result(
+    res: Result<EvalOutcome<f64>, OracleError>,
+) -> Result<EvalOutcome<f64>, OracleError> {
+    match res {
+        Err(
+            OracleError::DomainError { .. }
+            | OracleError::Eval(EvalError::DomainError { .. } | EvalError::OutsideSupport),
+        ) => Ok(EvalOutcome::OutsideSupport),
+        other => other,
+    }
+}
+
+/// Adapter wrapping a [`DensityOracle`] (such as [`BridgeStanOracle`]) so that recoverable
+/// Stan domain rejections (`OracleError::DomainError`) are mapped to
+/// [`EvalOutcome::OutsideSupport`], while fatal errors (`WrongThread`, `Cancelled`,
+/// `BackendFailure`, `DimensionMismatch`, `NonFiniteOutput`) still propagate cleanly.
+#[derive(Debug)]
+pub struct StanDomainAdapter<O> {
+    inner: O,
+}
+
+impl<O> StanDomainAdapter<O> {
+    /// Wrap `inner` in a [`StanDomainAdapter`].
+    #[must_use]
+    pub const fn new(inner: O) -> Self {
+        Self { inner }
+    }
+}
+
+/// Evaluator wrapper produced by [`StanDomainAdapter`].
+#[derive(Debug)]
+pub struct StanDomainEvaluator<E> {
+    inner: E,
+}
+
+impl<O: LocalOracle> LocalOracle for StanDomainAdapter<O> {
+    fn descriptor(&self) -> OracleDescriptor {
+        self.inner.descriptor()
+    }
+}
+
+impl<O: DensityOracle> DensityOracle for StanDomainAdapter<O> {
+    type Evaluator<'a>
+        = StanDomainEvaluator<O::Evaluator<'a>>
+    where
+        Self: 'a;
+
+    fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+        Ok(StanDomainEvaluator {
+            inner: self.inner.acquire_evaluator()?,
+        })
+    }
+}
+
+impl<O: SyncOracle> SyncOracle for StanDomainAdapter<O> {
+    type WorkerEvaluator = StanDomainEvaluator<O::WorkerEvaluator>;
+
+    fn spawn_worker_evaluator(&self) -> Result<Self::WorkerEvaluator, OracleError> {
+        Ok(StanDomainEvaluator {
+            inner: self.inner.spawn_worker_evaluator()?,
+        })
+    }
+}
+
+impl<E: DensityEvaluator> DensityEvaluator for StanDomainEvaluator<E> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+        translate_stan_domain_result(self.inner.log_density(theta))
+    }
+
+    fn constrain(
+        &mut self,
+        theta_unc: &[f64],
+        include_tp: bool,
+        include_gq: bool,
+        substream: Option<&mut Substream>,
+        out: &mut [f64],
+    ) -> Result<(), OracleError> {
+        self.inner
+            .constrain(theta_unc, include_tp, include_gq, substream, out)
+    }
+}
+
+impl<E: GradEvaluator> GradEvaluator for StanDomainEvaluator<E> {
+    fn log_density_grad(
+        &mut self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        translate_stan_domain_result(self.inner.log_density_grad(theta, grad_out))
+    }
+}
+
+impl<E: HvpEvaluator> HvpEvaluator for StanDomainEvaluator<E> {
+    fn log_density_hvp(
+        &mut self,
+        theta: &[f64],
+        v: &[f64],
+        hvp_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        translate_stan_domain_result(self.inner.log_density_hvp(theta, v, hvp_out))
+    }
+}
+
+impl<E: HessianEvaluator> HessianEvaluator for StanDomainEvaluator<E> {
+    fn log_density_hessian(
+        &mut self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+        hessian_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        translate_stan_domain_result(self.inner.log_density_hessian(theta, grad_out, hessian_out))
     }
 }

@@ -67,17 +67,23 @@ extern "C" {
 #define NUMENOMICS_EVAL_INTERRUPTED    -3
 
 /* Cascade mode bitmask flags (matches bindings/numenomics-ffi/src/lib.rs) */
-#define NUMENOMICS_CASCADE_FORCE_NUTS       (1u << 0)
-#define NUMENOMICS_CASCADE_DISABLE_FUNNEL   (1u << 1)
-#define NUMENOMICS_CASCADE_REQUEST_EVIDENCE (1u << 2)
+#define NUMENOMICS_CASCADE_FORCE_NUTS          (1u << 0)
+#define NUMENOMICS_CASCADE_DISABLE_FUNNEL      (1u << 1)
+#define NUMENOMICS_CASCADE_REQUEST_EVIDENCE    (1u << 2)
+#define NUMENOMICS_CASCADE_FLAG_PROGRESS        (1u << 4)
+#define NUMENOMICS_CASCADE_FLAG_DELAYED_ACCEPT  (1u << 5)
+#define NUMENOMICS_CASCADE_FLAG_NO_WALNUTS      (1u << 6)
+#define NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS (1u << 7)
 
 /* ========================================================================= */
 /* Opaque Handles                                                            */
 /* ========================================================================= */
 
-typedef struct NumenomicsOracle NumenomicsOracle;
-typedef struct NumenomicsResult NumenomicsResult;
-typedef struct NumenomicsError  NumenomicsError;
+typedef struct NumenomicsOracle    NumenomicsOracle;
+typedef struct NumenomicsResult    NumenomicsResult;
+typedef struct NumenomicsError     NumenomicsError;
+typedef struct NumenomicsSbiModel  NumenomicsSbiModel;
+typedef struct NumenomicsPdeSolver NumenomicsPdeSolver;
 
 /* ========================================================================= */
 /* Callback Function Pointer Types                                           */
@@ -132,6 +138,68 @@ typedef int (*NumenomicsLogDensityHessianFn)(
 );
 
 typedef void (*NumenomicsBufferReleaseFn)(void *owner);
+
+/* Cascade Audit oracle callback (nullable; returns 0 on finite value+grad, non-zero otherwise) */
+typedef int (*NumenomicsAuditOracleFn)(
+    const double *theta,
+    size_t dim,
+    double *out_lp,
+    double *out_grad,
+    void *ctx
+);
+
+/* Cascade Audit batched oracle callback (nullable; returns 0 on batch completion with -inf in
+ * out_lps[i] for out-of-support rows; returns non-zero on fatal/budget abort) */
+typedef int (*NumenomicsAuditOracleBatchFn)(
+    const double *thetas,
+    size_t n_points,
+    size_t dim,
+    double *out_lps,
+    double *out_grads,
+    void *ctx
+);
+
+/* Cascade PDE boundary callback (returns 0 on success, non-zero on error/non-finite) */
+typedef int (*NumenomicsPdeBoundaryFn)(
+    const double *x,
+    size_t dim,
+    double *out_val,
+    void *ctx
+);
+
+/* Cascade PDE batched boundary callback (returns 0 on success, non-zero on error/non-finite) */
+typedef int (*NumenomicsPdeBoundaryBatchFn)(
+    const double *xs,
+    size_t n_points,
+    size_t dim,
+    double *out_vals,
+    void *ctx
+);
+
+/* Cascade Opt callbacks (returns 0 on success, non-zero on invalid/out-of-domain) */
+typedef int (*NumenomicsOptEvalFn)(
+    const double *x,
+    size_t dim,
+    double *out_f,
+    void *ctx
+);
+
+typedef int (*NumenomicsOptGradFn)(
+    const double *x,
+    size_t dim,
+    double *out_f,
+    double *out_grad,
+    void *ctx
+);
+
+typedef int (*NumenomicsOptIntervalFn)(
+    const double *lo,
+    const double *hi,
+    size_t dim,
+    double *out_lo,
+    double *out_hi,
+    void *ctx
+);
 
 /* ========================================================================= */
 /* Structs                                                                   */
@@ -218,6 +286,253 @@ int numenomics_run_cascade(
     uint32_t mode_flags,
     NumenomicsResult **out_result,
     char **out_summary_json,
+    NumenomicsError **out_err
+);
+
+int numenomics_run_cascade_stan(
+    const char *library_path,
+    const char *data_json_path, /* nullable -> empty data */
+    size_t n_chains,
+    size_t n_warmup,
+    size_t n_draws,
+    size_t max_evals,
+    uint64_t seed,
+    uint32_t mode_flags,
+    NumenomicsResult **out_result,
+    char **out_summary_json,
+    NumenomicsError **out_err
+);
+
+/* ========================================================================= */
+/* Simulation-Based Inference (Native Rust CascadeMdn Mixture-NPE)           */
+/* ========================================================================= */
+
+int numenomics_sbi_mdn_fit_and_sample(
+    const double *train_y,
+    size_t n_train,
+    size_t d_y,
+    const double *train_theta,
+    size_t d_theta,
+    const double *eval_y,
+    size_t n_eval,
+    size_t n_components,
+    size_t hidden_dim,
+    size_t max_epochs,
+    size_t n_samples_per_eval,
+    uint64_t seed,
+    double *out_samples, /* [n_eval, n_samples_per_eval, d_theta] row-major */
+    double *out_log_q,   /* nullable; [n_eval, n_samples_per_eval] */
+    char **out_summary_json,
+    NumenomicsError **out_err
+);
+
+int numenomics_sbi_auto_fit(
+    const double *train_y,
+    size_t n_train,
+    size_t d_y,
+    const double *train_theta,
+    size_t d_theta,
+    size_t n_components,
+    size_t n_flow_blocks,
+    size_t hidden_dim,
+    size_t max_epochs,
+    uint64_t seed,
+    NumenomicsSbiModel **out_model,
+    char **out_summary_json,
+    NumenomicsError **out_err
+);
+
+int numenomics_sbi_model_sample(
+    const NumenomicsSbiModel *model,
+    const double *eval_y,
+    size_t n_eval,
+    size_t n_samples_per_eval,
+    uint64_t seed,
+    double *out_samples, /* [n_eval, n_samples_per_eval, d_theta] row-major */
+    double *out_log_q,   /* nullable; [n_eval, n_samples_per_eval] */
+    NumenomicsError **out_err
+);
+
+void numenomics_sbi_model_free(NumenomicsSbiModel *model);
+
+int numenomics_sbi_auto_fit_and_sample(
+    const double *train_y,
+    size_t n_train,
+    size_t d_y,
+    const double *train_theta,
+    size_t d_theta,
+    const double *eval_y,
+    size_t n_eval,
+    size_t n_components,
+    size_t n_flow_blocks,
+    size_t hidden_dim,
+    size_t max_epochs,
+    size_t n_samples_per_eval,
+    uint64_t seed,
+    double *out_samples, /* [n_eval, n_samples_per_eval, d_theta] row-major */
+    double *out_log_q,   /* nullable; [n_eval, n_samples_per_eval] */
+    char **out_summary_json,
+    NumenomicsError **out_err
+);
+
+int numenomics_sbi_deepset_fit_and_sample(
+    const double *train_sets_flat,
+    const size_t *train_set_lens,
+    size_t n_train_sets,
+    size_t d_x,
+    const double *train_theta,
+    size_t d_theta,
+    const double *eval_set,
+    size_t eval_set_len,
+    size_t embed_dim,
+    size_t summary_dim,
+    size_t hidden_dim,
+    size_t n_components,
+    size_t max_epochs,
+    size_t n_samples,
+    uint64_t seed,
+    double *out_samples, /* [n_samples, d_theta] row-major */
+    double *out_log_q,   /* nullable; [n_samples] */
+    char **out_summary_json,
+    NumenomicsError **out_err
+);
+
+/* ========================================================================= */
+/* Vendor-Neutral Vulkan GPU Probe & Batched Cascade JSON Execution          */
+/* ========================================================================= */
+
+int numenomics_vulkan_probe_json(
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+int numenomics_run_vulkan_cascade_json(
+    const char *spec_json,
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+int numenomics_run_vulkan_cascade_raw(
+    const char *spec_json,
+    double *out_draws,           /* [n_draws * dim] row-major, or NULL if draws_cap == 0 */
+    size_t draws_cap,
+    double *out_log_weights,     /* [n_draws], or NULL if weights_cap == 0 */
+    size_t weights_cap,
+    char **out_summary_json,
+    NumenomicsError **out_err
+);
+
+/* ========================================================================= */
+/* Cascade Audit & Harlequin #08 Stein Control Variates                      */
+/* ========================================================================= */
+
+int numenomics_audit_probes_json(
+    const double *draws,
+    const double *scores,        /* nullable; [n_draws * dim] row-major */
+    const double *log_weights,   /* nullable; [n_draws] */
+    size_t n_draws,
+    size_t dim,
+    NumenomicsAuditOracleFn oracle_fn, /* nullable */
+    void *oracle_ctx,
+    const char *config_json,     /* nullable -> CascadeAuditConfig::default() */
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+int numenomics_audit_probes_batch_json(
+    const double *draws,
+    const double *scores,        /* nullable; [n_draws * dim] row-major */
+    const double *log_weights,   /* nullable; [n_draws] */
+    size_t n_draws,
+    size_t dim,
+    NumenomicsAuditOracleBatchFn oracle_batch_fn, /* nullable */
+    void *oracle_ctx,
+    const char *config_json,     /* nullable -> CascadeAuditConfig::default() */
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+int numenomics_audit_calibrate_json(
+    const char *clean_probes_json,
+    double target_fpr,
+    char **out_calibration_json,
+    NumenomicsError **out_err
+);
+
+int numenomics_audit_score_json(
+    const char *calibration_json,
+    const char *probes_json,
+    double *out_score,
+    int *out_flagged,
+    NumenomicsError **out_err
+);
+
+int numenomics_stein_cv_mean(
+    const double *draws,
+    const double *scores,
+    const double *log_weights,   /* nullable; [n_draws] */
+    size_t n_draws,
+    size_t dim,
+    double *out_mean,            /* [dim] */
+    NumenomicsError **out_err
+);
+
+/* ========================================================================= */
+/* Cascade PDE (Structure Probes, Closed-Form Propagators & QMC Fallbacks)   */
+/* ========================================================================= */
+
+/*
+ * Caller MUST keep `boundary_fn` and `boundary_ctx` valid for the entire
+ * lifetime of `*out_solver` (until `numenomics_pde_solver_free`), as QMC and
+ * quadrature paths invoke `boundary_fn` during `numenomics_pde_eval_batch`.
+ */
+int numenomics_pde_fit(
+    const char *spec_json,
+    NumenomicsPdeBoundaryFn boundary_fn,
+    void *boundary_ctx,
+    NumenomicsPdeSolver **out_solver,
+    char **out_summary_json,     /* nullable */
+    NumenomicsError **out_err
+);
+
+/*
+ * Batched variant of `numenomics_pde_fit`, returning the same
+ * `NumenomicsPdeSolver*` handle (compatible with `numenomics_pde_eval_batch`
+ * and `numenomics_pde_solver_free`). Caller MUST keep `boundary_batch_fn` and
+ * `boundary_ctx` valid for the lifetime of `*out_solver`.
+ */
+int numenomics_pde_fit_batch(
+    const char *spec_json,
+    NumenomicsPdeBoundaryBatchFn boundary_batch_fn,
+    void *boundary_ctx,
+    NumenomicsPdeSolver **out_solver,
+    char **out_summary_json,     /* nullable */
+    NumenomicsError **out_err
+);
+
+int numenomics_pde_eval_batch(
+    const NumenomicsPdeSolver *solver,
+    const double *xs,            /* [n_queries * dim] row-major */
+    const double *ts,            /* [n_queries] */
+    size_t n_queries,
+    double *out_vals,            /* [n_queries] */
+    NumenomicsError **out_err
+);
+
+void numenomics_pde_solver_free(NumenomicsPdeSolver *solver);
+
+/* ========================================================================= */
+/* Cascade Certified Global Optimization                                     */
+/* ========================================================================= */
+
+int numenomics_opt_minimize(
+    const char *config_json,
+    NumenomicsOptEvalFn eval_fn,
+    NumenomicsOptGradFn grad_fn,         /* nullable */
+    NumenomicsOptIntervalFn interval_fn, /* nullable */
+    void *ctx,
+    double *out_best_x,                  /* nullable; [dim] */
+    char **out_result_json,              /* nullable */
     NumenomicsError **out_err
 );
 

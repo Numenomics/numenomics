@@ -23,7 +23,8 @@ pub use abi::{
 };
 pub use oracle::{
     BridgeStanConfig, BridgeStanEvaluator, BridgeStanOracle, ConstantAttestation,
-    NonThreadedPolicy, gq_seed_from_root, model_construction_seed_from_root,
+    NonThreadedPolicy, StanDomainAdapter, StanDomainEvaluator, gq_seed_from_root,
+    model_construction_seed_from_root,
 };
 pub use worker::{
     StanPoolConfig, WORKER_BIN_ENV_VAR, WORKER_PROTOCOL_VERSION, WorkerClient, WorkerError,
