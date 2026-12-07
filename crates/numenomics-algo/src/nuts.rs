@@ -4200,8 +4200,56 @@ pub fn run_nuts_chain_with_pretrained_metric<E: GradEvaluator>(
     config: &NutsConfig,
     seed: u64,
     chain_id: u32,
-    mut on_step: impl FnMut(bool, bool),
+    on_step: impl FnMut(bool, bool),
 ) -> Result<NutsChainOutput, OracleError> {
+    run_nuts_chain_with_pretrained_metric_and_hook(
+        eval,
+        initial_theta,
+        pretrained_metric,
+        initial_eps,
+        n_retune_warmup,
+        n_draws,
+        config,
+        seed,
+        chain_id,
+        |_, _, _, _, _, _| Ok(()),
+        on_step,
+    )
+}
+
+/// Variant of [`run_nuts_chain_with_pretrained_metric`] supporting an exact per-draw post-transition
+/// hook (e.g., global `q_0` IMH cadence for guaranteed Harris ergodicity across disconnected
+/// support components).
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid `NutsConfig`, dimension mismatch, fatal evaluator failure,
+/// or if `initial_theta` is non-finite / outside support.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn run_nuts_chain_with_pretrained_metric_and_hook<E, H, F>(
+    eval: &mut E,
+    initial_theta: &[f64],
+    pretrained_metric: LowRankDiagMetric,
+    initial_eps: f64,
+    n_retune_warmup: usize,
+    n_draws: usize,
+    config: &NutsConfig,
+    seed: u64,
+    chain_id: u32,
+    mut on_post_draw: H,
+    mut on_step: F,
+) -> Result<NutsChainOutput, OracleError>
+where
+    E: GradEvaluator,
+    H: FnMut(
+        usize,
+        &mut E,
+        &mut [f64],
+        &mut f64,
+        &mut [f64],
+        &mut Substream,
+    ) -> Result<(), OracleError>,
+    F: FnMut(bool, bool),
+{
     let dim = eval.dim();
     if dim == 0 {
         return Err(OracleError::DomainError {
@@ -4340,6 +4388,9 @@ pub fn run_nuts_chain_with_pretrained_metric<E: GradEvaluator>(
         if divergent {
             n_divergent += 1;
         }
+        let mut hook_rng =
+            Substream::from_phase_key(prod_key, chain_id, (step as u64) | (1_u64 << 62));
+        on_post_draw(step, eval, &mut theta, &mut lp, &mut grad, &mut hook_rng)?;
         draws.extend_from_slice(&theta);
         energies.push(energy);
         on_step(true, divergent);

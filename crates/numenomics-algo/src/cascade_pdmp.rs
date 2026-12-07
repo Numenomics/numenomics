@@ -524,6 +524,16 @@ impl IndexedEventHeap {
     }
 
     #[inline]
+    fn is_pending_hit_zero_at(&self, coord: usize, t_now: f64) -> bool {
+        let p = self.pos[coord];
+        if p == NOT_IN_HEAP {
+            return false;
+        }
+        let entry = self.entries[p as usize];
+        entry.kind == EventKind::HitZero && entry.time <= t_now
+    }
+
+    #[inline]
     fn pop(&mut self) -> Option<HeapEntry> {
         if self.entries.is_empty() {
             return None;
@@ -641,7 +651,7 @@ impl<'a> RefDistTracker<'a> {
     }
 
     #[inline]
-    fn query_upper(&self, t_now: f64) -> f64 {
+    fn query_upper(&self, t_now: f64) -> Option<f64> {
         let dt = t_now - self.t_anchor;
         let raw = self.sum_a2 + dt * (2.0 * self.sum_ab + dt * self.sum_b2);
         // Absolute rounding-error cushion proportional to the uncancelled quadratic scale
@@ -650,7 +660,8 @@ impl<'a> RefDistTracker<'a> {
         // exact squared distance is `2^-64`).
         let scale = self.sum_a2 + dt * dt * self.sum_b2;
         let err_bound = (16.0 * (f64::from(self.updates_since_anchor) + 4.0) * f64::EPSILON) * scale;
-        raw.max(0.0) + err_bound
+        let upper = raw.max(0.0) + err_bound;
+        upper.is_finite().then_some(upper)
     }
 
     #[inline]
@@ -675,7 +686,11 @@ impl<'a> RefDistTracker<'a> {
 
     #[inline]
     fn maybe_reanchor(&mut self, t_now: f64, x: &[f64], v: &[f64], last_t: &[f64]) {
-        if self.updates_since_anchor < 2048 && (t_now - self.t_anchor) < 0.5 {
+        // Amortize the O(d) re-anchor strictly over >= max(d, 2048) local coordinate updates
+        // so event cost stays O(1) amortized even when only a few coordinates are active in
+        // very high dimension (no clock-driven O(d) full-vector scans).
+        let threshold = (self.a.len().max(2048)).min(u32::MAX as usize) as u32;
+        if self.updates_since_anchor < threshold {
             return;
         }
         self.t_anchor = t_now;
@@ -908,7 +923,7 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
     let mut next_snap_idx = 0_usize;
 
     // Initial schedule for all coordinates at t = 0.0.
-    let init_ref_dist_sq = ref_tracker.as_ref().map(|tr| tr.query_upper(0.0));
+    let init_ref_dist_sq = ref_tracker.as_ref().and_then(|tr| tr.query_upper(0.0));
     for k in 0..d {
         schedule_coord(
             oracle,
@@ -1022,7 +1037,7 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
                 tr.update_coord(i, t_now, x[i], v[i]);
             }
             tr.maybe_reanchor(t_now, &x, &v, &last_t);
-            Some(tr.query_upper(t_now))
+            tr.query_upper(t_now)
         } else {
             None
         };
@@ -1050,6 +1065,12 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
         if velocity_changed {
             for &j in nbrs_i {
                 if j == i {
+                    continue;
+                }
+                // Preserve simultaneous HitZero events at `t_now`: advancing `j` to `t_now`
+                // places `x[j] == 0.0` while `v[j] != 0.0`, and rescheduling `j` would miss
+                // `x * v < 0` and let `j` fly past zero without sticking.
+                if heap.is_pending_hit_zero_at(j, t_now) {
                     continue;
                 }
                 if !clique_neighbors && v[j] != 0.0 {
@@ -1960,39 +1981,6 @@ impl SparseLogisticSubsampleOracle {
         }
         dot
     }
-
-    #[inline]
-    fn scaled_ref_dist_sq(&self, state: &LazyCoordState<'_>) -> f64 {
-        let d = self.dim;
-        let t_now = state.t_now;
-        let xs = &state.x[..d];
-        let vs = &state.v[..d];
-        let lts = &state.last_t[..d];
-        let xref = &self.x_ref[..d];
-        let inv_s = &self.inv_vel_scales[..d];
-        let mut sum0 = 0.0_f64;
-        let mut sum1 = 0.0_f64;
-        let mut sum2 = 0.0_f64;
-        let mut sum3 = 0.0_f64;
-        let chunks = d / 4;
-        for c in 0..chunks {
-            let k = c * 4;
-            let u0 = (xs[k] + vs[k] * (t_now - lts[k]) - xref[k]) * inv_s[k];
-            let u1 = (xs[k + 1] + vs[k + 1] * (t_now - lts[k + 1]) - xref[k + 1]) * inv_s[k + 1];
-            let u2 = (xs[k + 2] + vs[k + 2] * (t_now - lts[k + 2]) - xref[k + 2]) * inv_s[k + 2];
-            let u3 = (xs[k + 3] + vs[k + 3] * (t_now - lts[k + 3]) - xref[k + 3]) * inv_s[k + 3];
-            sum0 += u0 * u0;
-            sum1 += u1 * u1;
-            sum2 += u2 * u2;
-            sum3 += u3 * u3;
-        }
-        let mut total = (sum0 + sum1) + (sum2 + sum3);
-        for k in (chunks * 4)..d {
-            let uk = (xs[k] + vs[k] * (t_now - lts[k]) - xref[k]) * inv_s[k];
-            total += uk * uk;
-        }
-        total
-    }
 }
 
 impl LocalFactorOracle for SparseLogisticSubsampleOracle {
@@ -2124,29 +2112,26 @@ impl LocalFactorOracle for SparseLogisticSubsampleOracle {
             )
         };
 
-        let u_norm_sq = state
-            .scaled_ref_dist_sq()
-            .unwrap_or_else(|| self.scaled_ref_dist_sq(state));
-        let lip2 = self.col_vel_lip[coord];
-        let lip_err = lip2 * u_norm_sq.sqrt();
         let b_prior = vj * vj * self.inv_prior_var;
-
-        if lip_err < cap_dir {
-            let slope_extra = lip2 * self.col_slope_ratio[coord];
-            let a_lip = abs_v * (base_drift + lip_err);
-            let b_lip = b_prior + abs_v * slope_extra;
-            let horizon = if slope_extra > 0.0 {
-                ((cap_dir - lip_err) / slope_extra).max(1e-6)
-            } else {
-                f64::INFINITY
-            };
-            (LinearRateBound::new(a_lip, b_lip), horizon)
-        } else {
-            (
-                LinearRateBound::new(abs_v * (base_drift + cap_dir), b_prior),
-                f64::INFINITY,
-            )
+        if let Some(u_norm_sq) = state.scaled_ref_dist_sq() {
+            let lip2 = self.col_vel_lip[coord];
+            let lip_err = lip2 * u_norm_sq.sqrt();
+            if lip_err < cap_dir {
+                let slope_extra = lip2 * self.col_slope_ratio[coord];
+                let a_lip = abs_v * (base_drift + lip_err);
+                let b_lip = b_prior + abs_v * slope_extra;
+                let horizon = if slope_extra > 0.0 {
+                    ((cap_dir - lip_err) / slope_extra).max(1e-6)
+                } else {
+                    f64::INFINITY
+                };
+                return (LinearRateBound::new(a_lip, b_lip), horizon);
+            }
         }
+        (
+            LinearRateBound::new(abs_v * (base_drift + cap_dir), b_prior),
+            f64::INFINITY,
+        )
     }
 
     fn event_bound_lazy(&self, coord: usize, state: &LazyCoordState<'_>) -> LinearRateBound {
@@ -3164,11 +3149,34 @@ mod tests {
         let inv_s = vec![1.0];
         let a0 = -0.25 + 2.0_f64.powi(-32);
         let tracker = RefDistTracker::new(&x_ref, &inv_s, &[a0], &[1.0]);
-        let upper = tracker.query_upper(0.25);
+        let upper = tracker
+            .query_upper(0.25)
+            .expect("RefDistTracker must produce finite upper bound");
         let exact = 2.0_f64.powi(-64);
         assert!(
             upper >= exact,
             "RefDistTracker upper bound {upper:e} must dominate exact squared distance {exact:e}"
+        );
+
+        // 2b. Simultaneous HitZero on two coupled adjacent pixels initialized at +1 with v = -1
+        //     must stick BOTH pixels at t = 1.0 (neighbor rescheduling must not discard HitZero).
+        let sim_mrf = SparseGaussianMrfOracle::new(1, 2, vec![0.0, 0.0], 1e6, 0.0, 1.0, 0.001)
+            .with_preconditioning(false);
+        let sim_cfg = StickyZigZagConfig {
+            total_time: 2.0,
+            burnin_time: 0.0,
+            max_events: 100,
+            seed: 777,
+            chain_id: 0,
+            n_snapshots: 1,
+            init_x: Some(vec![1.0, 1.0]),
+            init_sign: Some(vec![-1.0, -1.0]),
+        };
+        let sim_res = run_sticky_zigzag(&sim_mrf, &sim_cfg);
+        assert!(
+            sim_res.n_stick_events >= 2,
+            "both simultaneously arriving coupled pixels must stick at zero, got n_stick_events={}",
+            sim_res.n_stick_events
         );
 
         // 3. Duplicate sparse columns in SparseLogisticSubsampleOracle must canonicalize cleanly with 0 violations.

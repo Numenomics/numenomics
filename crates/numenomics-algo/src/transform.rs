@@ -3161,15 +3161,32 @@ fn discover_funnel_transform_highd<E: GradEvaluator>(
     // =========================================================================
     // Stage 3 (19 grad evals): Hub exclusion + R_f = 3 matched forward-diff 5-point stencil.
     // =========================================================================
-    let runner_up = if ranked[0] == k { ranked[1] } else { ranked[0] };
-    let third_score = ranked.get(2).map_or(0.0, |&idx| scores[idx]);
-    let hub_suspect = if scores[runner_up] > 15.0 * median_score
-        && scores[runner_up] > 5.0 * third_score
-        && scores[runner_up] > 0.5
-    {
-        Some(runner_up)
-    } else {
-        None
+    // Select the top two non-parent coordinates from strictly ordered `top_cands`.
+    let mut non_parent_scores = [0.0_f64; 2];
+    let mut runner_up = None;
+    let mut np_count = 0_usize;
+    for &idx in cands {
+        if idx == k {
+            continue;
+        }
+        if np_count == 0 {
+            runner_up = Some(idx);
+        }
+        if np_count < 2 {
+            non_parent_scores[np_count] = scores[idx];
+            np_count += 1;
+        }
+    }
+    let third_score = non_parent_scores[1];
+    let hub_suspect = match runner_up {
+        Some(ru)
+            if scores[ru] > 15.0 * median_score
+                && scores[ru] > 5.0 * third_score
+                && scores[ru] > 0.5 =>
+        {
+            Some(ru)
+        }
+        _ => None,
     };
 
     if eval.eval_count.saturating_sub(start_evals) + 19 > max_budget {

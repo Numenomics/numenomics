@@ -2751,3 +2751,155 @@ fn ffi_run_mams_and_cascade_mams_flag() {
         numenomics_oracle_free(oracle, &raw mut err);
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn c11_header_mams_abi_and_live_c_call_smoke() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("include");
+    let c_src = r#"
+#include <stdio.h>
+#include <string.h>
+#include "numenomics.h"
+
+static int std_gauss_2d_lp(
+    void *ctx, const double *theta, size_t dim, double *out_lp,
+    uint8_t *err_buf, size_t err_buf_len, size_t *err_written
+) {
+    (void)ctx; (void)err_buf; (void)err_buf_len; (void)err_written;
+    double s = 0.0;
+    for (size_t i = 0; i < dim; ++i) s += theta[i] * theta[i];
+    *out_lp = -0.5 * s;
+    return NUMENOMICS_EVAL_OK;
+}
+
+static int std_gauss_2d_lpg(
+    void *ctx, const double *theta, size_t dim, double *out_lp, double *out_grad,
+    uint8_t *err_buf, size_t err_buf_len, size_t *err_written
+) {
+    (void)ctx; (void)err_buf; (void)err_buf_len; (void)err_written;
+    double s = 0.0;
+    for (size_t i = 0; i < dim; ++i) {
+        s += theta[i] * theta[i];
+        out_grad[i] = -theta[i];
+    }
+    *out_lp = -0.5 * s;
+    return NUMENOMICS_EVAL_OK;
+}
+
+static int noop_retain(void *ctx) { (void)ctx; return 0; }
+static void noop_release(void *ctx) { (void)ctx; }
+
+int main(void) {
+    int (*mams_fn)(
+        const NumenomicsOracle *, size_t, size_t, size_t, uint64_t,
+        NumenomicsResult **, char **, NumenomicsError **
+    ) = &numenomics_run_mams;
+    (void)mams_fn;
+
+    int dummy_ctx = 0;
+    NumenomicsOracleVTable vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.struct_size = sizeof(vt);
+    vt.abi_version = NUMENOMICS_ABI_VERSION;
+    vt.affinity = NUMENOMICS_AFFINITY_CONCURRENT_WORKERS;
+    vt.capabilities = NUMENOMICS_CAP_LOG_DENSITY | NUMENOMICS_CAP_GRAD;
+    vt.dim = 2;
+    vt.normalization = NUMENOMICS_NORM_EXACT;
+    vt.reference_measure = NUMENOMICS_MEASURE_LEBESGUE;
+    vt.context = &dummy_ctx;
+    vt.retain_context = noop_retain;
+    vt.release_context = noop_release;
+    vt.log_density = std_gauss_2d_lp;
+    vt.log_density_grad = std_gauss_2d_lpg;
+
+    NumenomicsOracle *oracle = NULL;
+    NumenomicsError *err = NULL;
+    int rc = numenomics_oracle_register(&vt, &oracle, &err);
+    if (rc != NUMENOMICS_OK || !oracle || err) return 10;
+
+    NumenomicsResult *res = NULL;
+    char *summary = NULL;
+    rc = numenomics_run_mams(oracle, 2, 40, 40, 20261207ULL, &res, &summary, &err);
+    if (rc != NUMENOMICS_OK || !res || !summary || err) return 20;
+    if (!strstr(summary, "\"method\":\"MAMS\"")) return 21;
+    numenomics_string_free(summary);
+    numenomics_result_free(res);
+
+    res = NULL;
+    summary = NULL;
+    rc = numenomics_run_cascade(
+        oracle, 2, 40, 40, 0, 20261208ULL, NUMENOMICS_CASCADE_FLAG_MAMS,
+        &res, &summary, &err
+    );
+    if (rc != NUMENOMICS_OK || !res || !summary || err) return 30;
+    if (!strstr(summary, "\"route\":\"MicrocanonicalMams\"")) return 31;
+    numenomics_string_free(summary);
+    numenomics_result_free(res);
+
+    rc = numenomics_oracle_free(oracle, &err);
+    if (rc != NUMENOMICS_OK || err) return 40;
+    return 0;
+}
+"#;
+
+    let tmp_dir = std::env::temp_dir().join(format!("numenomics_c11_mams_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let c_path = tmp_dir.join("mams_smoke.c");
+    std::fs::write(&c_path, c_src).expect("write C smoke source");
+
+    // 1. Always verify strict C11 header signature compilation against numenomics.h.
+    let cc_check = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+        .arg(format!("-I{}", include_dir.display()))
+        .arg(&c_path)
+        .output();
+    let Ok(out) = cc_check else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "C11 header signature check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. If the cdylib is present next to the test binary, compile, link, and execute the live C11 binary!
+    let exe = std::env::current_exe().expect("current_exe");
+    let target_profile_dir = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("target profile dir");
+    let lib_so = target_profile_dir.join("libnumenomics_ffi.so");
+    if lib_so.is_file() {
+        let bin_path = tmp_dir.join("mams_smoke");
+        let link = Command::new("cc")
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+            .arg(format!("-I{}", include_dir.display()))
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .arg(format!("-L{}", target_profile_dir.display()))
+            .arg(format!("-Wl,-rpath,{}", target_profile_dir.display()))
+            .arg("-lnumenomics_ffi")
+            .output()
+            .expect("link C11 mams smoke");
+        assert!(
+            link.status.success(),
+            "C11 link failed:\nstderr: {}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = Command::new(&bin_path).output().expect("run C11 mams smoke");
+        assert!(
+            run.status.success(),
+            "C11 live MAMS FFI call failed with code {:?}:\nstderr: {}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

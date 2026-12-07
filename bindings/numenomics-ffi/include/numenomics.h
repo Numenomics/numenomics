@@ -276,6 +276,7 @@ int numenomics_run_mams(
     size_t n_draws,
     uint64_t seed,
     NumenomicsResult **out_result,
+    char **out_summary_json,
     NumenomicsError **out_err
 );
 

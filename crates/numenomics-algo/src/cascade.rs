@@ -53,7 +53,7 @@ use crate::math::{
     HALF_LN_2PI, can_report_evidence, dot, log_sum_exp, make_provenance, sample_chi2,
 };
 use crate::nuts::{
-    MetricAdaptation, NutsChainOutput, NutsConfig, run_nuts_chain_with_pretrained_metric,
+    MetricAdaptation, NutsChainOutput, NutsConfig, run_nuts_chain_with_pretrained_metric_and_hook,
     run_nuts_chain_with_progress_and_hook,
 };
 use crate::transform::{
@@ -2330,109 +2330,11 @@ pub fn init_smc_prod_particle<E: GradEvaluator>(
     Ok(SmcParticle { z, lp, grad })
 }
 
-/// Deterministic incremental reweighting, pre-resampling `log Z` increment computation, and
-/// chart-sorted systematic resampling for `STAGE_SMC_PROD` step `step_idx`.
-///
-/// # Errors
-/// Returns [`OracleError::DomainError`] if all particles have zero / non-finite incremental weight.
-#[allow(clippy::cast_precision_loss)]
-pub fn smc_prod_reweight_and_resample(
-    particles: &mut [SmcParticle],
-    q0: &DefensiveMixture<'_>,
-    seed: u64,
-    step_idx: usize,
-    total_steps: usize,
-    beta_prev: f64,
-    beta_t: f64,
-) -> Result<f64, OracleError> {
-    let n_prod = particles.len();
-    let db = beta_t - beta_prev;
-    let ln_n = (n_prod as f64).ln();
-
-    // 1. Compute log G_i = (beta_t - beta_{t-1}) * (l_tilde(z_i) - log q_0(z_i)).
-    #[cfg(feature = "parallel")]
-    let log_g: Vec<f64> = particles
-        .par_iter()
-        .map_init(
-            || DefensiveMixtureScratch::new(q0.transform.dim, q0.transform.charts.len()),
-            |scratch, p| {
-                if p.lp.is_finite() {
-                    let lq = q0.log_density_with_scratch(&p.z, scratch);
-                    if lq.is_finite() {
-                        db * (p.lp - lq)
-                    } else {
-                        f64::NEG_INFINITY
-                    }
-                } else {
-                    f64::NEG_INFINITY
-                }
-            },
-        )
-        .collect();
-
-    #[cfg(not(feature = "parallel"))]
-    let log_g: Vec<f64> = {
-        let mut scratch =
-            DefensiveMixtureScratch::new(q0.transform.dim, q0.transform.charts.len());
-        particles
-            .iter()
-            .map(|p| {
-                if p.lp.is_finite() {
-                    let lq = q0.log_density_with_scratch(&p.z, &mut scratch);
-                    if lq.is_finite() {
-                        db * (p.lp - lq)
-                    } else {
-                        f64::NEG_INFINITY
-                    }
-                } else {
-                    f64::NEG_INFINITY
-                }
-            })
-            .collect()
-    };
-
-    // 2. Accumulate log Z_hat BEFORE resampling; fail explicitly on zero total weight.
-    let lse_g = log_sum_exp(&log_g);
-    if !lse_g.is_finite() {
-        return Err(OracleError::DomainError {
-            message: format!(
-                "Tempered SMC production step {step_idx}/{total_steps} (beta={beta_t:.4}) has zero total incremental weight (all particles outside support or non-finite)"
-            ),
-        });
-    }
-    let log_z_inc = lse_g - ln_n;
-
-    // 3. Chart-sorted systematic resampling in deterministic order.
-    let mut resamp_rng = Substream::new(
-        seed,
-        PhaseDomain::Resampling,
-        stage_chain_id(STAGE_SMC_PROD, step_idx as u32),
-        0,
-    );
-    let idx = chart_sorted_resample_indices_from_positions(
-        n_prod,
-        |i| &particles[i].z,
-        &log_g,
-        n_prod,
-        q0,
-        &mut resamp_rng,
-    );
-    let old = particles.to_vec();
-    for (i, &src) in idx.iter().enumerate() {
-        particles[i].clone_from(&old[src]);
-    }
-
-    Ok(log_z_inc)
-}
-
-/// Waste-Free SMC (`M = N, P = 3`) reweight and chart-sorted systematic resampling:
-/// computes exact incremental weights `log G_j` across all `pool.len()` retained states
-/// (`N` at `step_idx == 1`, `3 * N` at `step_idx >= 2`), returns `(log_z_inc, stage_ess_frac)`,
-/// and populates `ancestors_out` with `n_ancestors` resampled ancestors.
+/// Shared incremental reweight, extinction check, and chart-sorted systematic resampling routine
+/// parameterized by `n_ancestors` (used by both standard and waste-free `M = N, P = 3` SMC).
 #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
-fn smc_prod_reweight_and_resample_waste_free(
+fn smc_reweight_and_select_ancestors(
     pool: &[SmcParticle],
-    ancestors_out: &mut Vec<SmcParticle>,
     n_ancestors: usize,
     q0: &DefensiveMixture<'_>,
     seed: u64,
@@ -2440,7 +2342,7 @@ fn smc_prod_reweight_and_resample_waste_free(
     total_steps: usize,
     beta_prev: f64,
     beta_t: f64,
-) -> Result<(f64, f64), OracleError> {
+) -> Result<(f64, f64, Vec<usize>), OracleError> {
     let k_pool = pool.len();
     let db = beta_t - beta_prev;
     #[cfg(feature = "parallel")]
@@ -2509,6 +2411,66 @@ fn smc_prod_reweight_and_resample_waste_free(
         q0,
         &mut resamp_rng,
     );
+    Ok((log_z_inc, stage_ess_frac, idx))
+}
+
+/// Deterministic incremental reweighting, pre-resampling `log Z` increment computation, and
+/// chart-sorted systematic resampling for `STAGE_SMC_PROD` step `step_idx`.
+///
+/// # Errors
+/// Returns [`OracleError::DomainError`] if all particles have zero / non-finite incremental weight.
+pub fn smc_prod_reweight_and_resample(
+    particles: &mut [SmcParticle],
+    q0: &DefensiveMixture<'_>,
+    seed: u64,
+    step_idx: usize,
+    total_steps: usize,
+    beta_prev: f64,
+    beta_t: f64,
+) -> Result<f64, OracleError> {
+    let (log_z_inc, _stage_ess_frac, idx) = smc_reweight_and_select_ancestors(
+        particles,
+        particles.len(),
+        q0,
+        seed,
+        step_idx,
+        total_steps,
+        beta_prev,
+        beta_t,
+    )?;
+    let old = particles.to_vec();
+    for (i, &src) in idx.iter().enumerate() {
+        particles[i].clone_from(&old[src]);
+    }
+    Ok(log_z_inc)
+}
+
+/// Waste-Free SMC (`M = N, P = 3`) reweight and chart-sorted systematic resampling:
+/// computes exact incremental weights `log G_j` across all `pool.len()` retained states
+/// (`N` at `step_idx == 1`, `3 * N` at `step_idx >= 2`), returns `(log_z_inc, stage_ess_frac)`,
+/// and populates `ancestors_out` with `n_ancestors` resampled ancestors.
+#[allow(clippy::too_many_arguments)]
+fn smc_prod_reweight_and_resample_waste_free(
+    pool: &[SmcParticle],
+    ancestors_out: &mut Vec<SmcParticle>,
+    n_ancestors: usize,
+    q0: &DefensiveMixture<'_>,
+    seed: u64,
+    step_idx: usize,
+    total_steps: usize,
+    beta_prev: f64,
+    beta_t: f64,
+) -> Result<(f64, f64), OracleError> {
+    let (log_z_inc, stage_ess_frac, idx) = smc_reweight_and_select_ancestors(
+        pool,
+        n_ancestors,
+        q0,
+        seed,
+        step_idx,
+        total_steps,
+        beta_prev,
+        beta_t,
+    )?;
     if ancestors_out.len() == n_ancestors {
         for (i, &src) in idx.iter().enumerate() {
             ancestors_out[i].clone_from(&pool[src]);
@@ -2516,7 +2478,6 @@ fn smc_prod_reweight_and_resample_waste_free(
     } else {
         *ancestors_out = idx.iter().map(|&src| pool[src].clone()).collect();
     }
-
     Ok((log_z_inc, stage_ess_frac))
 }
 
@@ -3314,17 +3275,24 @@ fn global_q0_imh_step<E: GradEvaluator>(
 /// Non-reversible Suwa–Todo (2010) geometric weight-allocation selection from a pool of `P`
 /// candidates with unnormalized importance `log_weights`, given current state at `cur_idx`.
 ///
-/// Applies a uniform random Fisher–Yates permutation of the pool (so the cyclic ordering is
-/// strictly independent of which slot holds the current state), rotates the maximum-weight
-/// candidate to slot `0`, and performs the exact cumulative-shift transition by `+w_max (mod 1)`.
-/// Satisfies exact global balance `sum_i w_i P_{ij} = w_j` with zero self-rejection (`P_{ii} = 0`)
-/// whenever `max_k w_k <= 0.5`.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+/// Orders the pool into a canonical deterministic cycle (descending weight placing `w_max` at
+/// slot `0`, breaking exact weight ties via `tie_cmp` which must depend only on the candidate
+/// states/values and NOT on `cur_idx`), then performs the exact cumulative-shift transition by
+/// `+w_max (mod 1)`. Preserves genuine non-reversible clockwise flow and exact global balance
+/// `sum_i w_i P_{ij} = w_j` with zero self-rejection (`P_{ii} = 0`) whenever `max_k w_k <= 0.5`.
 fn suwa_todo_select_from(log_weights: &[f64], cur_idx: usize, rng: &mut Substream) -> usize {
+    suwa_todo_select_from_with_tie_break(log_weights, cur_idx, rng, |a, b| a.cmp(&b))
+}
+
+fn suwa_todo_select_from_with_tie_break<F>(
+    log_weights: &[f64],
+    cur_idx: usize,
+    rng: &mut Substream,
+    mut tie_cmp: F,
+) -> usize
+where
+    F: FnMut(usize, usize) -> core::cmp::Ordering,
+{
     let p = log_weights.len();
     if p <= 1 || cur_idx >= p {
         return cur_idx.min(p.saturating_sub(1));
@@ -3367,27 +3335,17 @@ fn suwa_todo_select_from(log_weights: &[f64], cur_idx: usize, rng: &mut Substrea
         *wi *= inv_sum_w;
     }
 
-    // 1. Uniform random Fisher-Yates permutation so ordering never leaks cur_idx.
+    // 1. Canonical non-reversible cyclic order: descending weight (placing `w_max` at slot 0),
+    //    breaking exact weight ties deterministically via `tie_cmp` (independent of `cur_idx`).
+    //    Unlike uniform random shuffling (which pairs every cycle with its reversal and collapses
+    //    to a reversible kernel), a canonical pool-invariant order preserves genuine Suwa-Todo
+    //    non-reversible clockwise flow and exact global balance.
     for (i, slot) in order.iter_mut().enumerate() {
         *slot = i;
     }
-    for i in (1..p).rev() {
-        let j = ((rng.uniform_f64() * ((i + 1) as f64)).floor() as usize).min(i);
-        order.swap(i, j);
-    }
+    order.sort_by(|&a, &b| w[b].total_cmp(&w[a]).then_with(|| tie_cmp(a, b)));
 
-    // 2. Rotate the maximum-weight candidate in the permuted tuple to slot 0.
-    let mut max_pos = 0_usize;
-    let mut max_w = w[order[0]];
-    for (pos, &orig) in order.iter().enumerate().skip(1) {
-        if w[orig] > max_w {
-            max_w = w[orig];
-            max_pos = pos;
-        }
-    }
-    order.rotate_left(max_pos);
-
-    // 3. Locate current state in the Suwa-Todo cyclic order and build cumulative intervals.
+    // 2. Locate current state in the canonical Suwa-Todo cyclic order and build cumulative intervals.
     let mut cur_rank = 0_usize;
     cum[0] = 0.0_f64;
     let mut acc = 0.0_f64;
@@ -3559,7 +3517,17 @@ fn run_suwa_todo_pool_chain_with_progress<E: GradEvaluator>(
             };
         }
 
-        let chosen = suwa_todo_select(&log_w, rng);
+        // Use a strictly state-dependent tie-breaker (lexicographic candidate position) so the
+        // canonical cyclic order depends ONLY on the unordered candidate pool, never on slot 0.
+        let chosen = suwa_todo_select_from_with_tie_break(&log_w, 0, rng, |a, b| {
+            for (&xa, &xb) in cand_z[a].iter().zip(cand_z[b].iter()) {
+                let ord = xa.total_cmp(&xb);
+                if ord != core::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            core::cmp::Ordering::Equal
+        });
         if chosen != 0 && cand_lp[chosen].is_finite() && cand_lq[chosen].is_finite() {
             z_cur.copy_from_slice(&cand_z[chosen]);
             *lp_cur = cand_lp[chosen];
@@ -5426,6 +5394,10 @@ fn run_highd_mams_prod_from_warmup<E: GradEvaluator>(
         ..MamsConfig::default()
     };
     let prod_cfg = warmup.production_config(&base_cfg);
+    // Compose an exact global q_0 IMH move at a fixed positive cadence (every 16th draw)
+    // independent of the skipped high-D pilot gate, guaranteeing Harris ergodicity even across
+    // disconnected support gaps wider than MAMS's frozen drift length at <0.5% eval overhead.
+    let q0 = (!transform.charts.is_empty()).then(|| DefensiveMixture::new(transform));
     let z_chain = run_mams_chain_with_metric_and_hook(
         &mut flat,
         &warmup.theta,
@@ -5435,7 +5407,14 @@ fn run_highd_mams_prod_from_warmup<E: GradEvaluator>(
         &prod_cfg,
         seed,
         chain_id,
-        |_, _, _, _, _, _| Ok(false),
+        |draw_idx, ev, z_cur, lp_cur, _grad_cur, move_rng| {
+            if (draw_idx + 1).is_multiple_of(16)
+                && let Some(mix) = q0.as_ref()
+            {
+                return global_q0_imh_step(ev, mix, z_cur, lp_cur, None, move_rng);
+            }
+            Ok(false)
+        },
     )?;
     let evals = flat.eval_count();
     let nonfin = flat.n_nonfinite();
@@ -5480,7 +5459,10 @@ fn run_highd_nuts_prod_from_warmup<E: GradEvaluator>(
     // momentum units (`||p|| ~ sqrt(d - 1)`) so the retune window starts on-scale.
     let nuts_init_eps =
         (warmup.step_size / ((dim.saturating_sub(1).max(1)) as f64).sqrt()).clamp(1e-7, 10.0);
-    let z_chain = run_nuts_chain_with_pretrained_metric(
+    // Compose exact global q_0 IMH at a fixed positive cadence (every 16th draw) so the
+    // high-D NUTS handoff also preserves global Harris ergodicity across disconnected support.
+    let q0 = (!transform.charts.is_empty()).then(|| DefensiveMixture::new(transform));
+    let z_chain = run_nuts_chain_with_pretrained_metric_and_hook(
         &mut flat,
         &warmup.theta,
         warmup.metric,
@@ -5490,6 +5472,14 @@ fn run_highd_nuts_prod_from_warmup<E: GradEvaluator>(
         nuts_config,
         handoff_seed,
         chain_id,
+        |draw_idx, ev, z_cur, lp_cur, grad_cur, move_rng| {
+            if (draw_idx + 1).is_multiple_of(16)
+                && let Some(mix) = q0.as_ref()
+            {
+                let _ = global_q0_imh_step(ev, mix, z_cur, lp_cur, Some(grad_cur), move_rng)?;
+            }
+            Ok(())
+        },
         |is_draw, divergent| {
             if let Some((p, total_work)) = prog {
                 p.phase3_tick(
