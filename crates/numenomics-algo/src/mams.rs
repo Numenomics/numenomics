@@ -1700,7 +1700,12 @@ fn run_mams_warmup_internal<E: GradEvaluator>(
                 }
             }
 
-            eps = da.update(accept_prob);
+            if step < diag_start {
+                eps = da.update(accept_prob);
+                if step + 1 == diag_start {
+                    eps = da.final_step_size();
+                }
+            }
 
             match action {
                 SlowWindowAction::None => {}

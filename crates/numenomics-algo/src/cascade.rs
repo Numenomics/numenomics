@@ -8040,7 +8040,8 @@ mod tests {
         assert_eq!(
             out_local.route,
             CascadeRoute::MicrocanonicalMams,
-            "smooth 260D Gaussian must certify is_smooth_for_mams() and route to MicrocanonicalMams"
+            "smooth 260D Gaussian must certify is_smooth_for_mams() and route to MicrocanonicalMams; notes={:?}",
+            out_local.result.provenance().notes
         );
         assert_eq!(out_local.gate.m_gate, 0, "high-D must skip IS pilot gate");
         assert!(
