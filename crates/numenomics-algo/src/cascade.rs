@@ -3274,28 +3274,35 @@ fn global_q0_imh_step<E: GradEvaluator>(
 /// states/values and NOT on `cur_idx`), then performs the exact cumulative-shift transition by
 /// `+w_max (mod 1)`. Preserves genuine non-reversible clockwise flow and exact global balance
 /// `sum_i w_i P_{ij} = w_j` with zero self-rejection (`P_{ii} = 0`) whenever `max_k w_k <= 0.5`.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn suwa_todo_select_from(log_weights: &[f64], cur_idx: usize, rng: &mut Substream) -> usize {
     let p = log_weights.len();
     if p <= 1 || cur_idx >= p {
         return cur_idx.min(p.saturating_sub(1));
     }
-    // Use exchangeable random tie-break keys when callers pass weights without state keys,
-    // so tied weights preserve exact global balance even when the current state is placed at
-    // slot 0, while strictly distinct weights remain in canonical non-reversible descending order.
-    let mut tie_stack = [0.0_f64; 16];
-    let mut tie_heap;
-    let tie_keys: &mut [f64] = if p <= 16 {
-        &mut tie_stack[..p]
+    // Assign strictly unique integer ranks via a uniform Fisher-Yates permutation so exact
+    // weight ties can NEVER collide or leak slot-index bias, preserving exact global balance
+    // while strictly distinct weights remain in canonical non-reversible descending order.
+    let mut rank_stack = [0_usize; 16];
+    let mut rank_heap;
+    let ranks: &mut [usize] = if p <= 16 {
+        &mut rank_stack[..p]
     } else {
-        tie_heap = vec![0.0_f64; p];
-        &mut tie_heap
+        rank_heap = vec![0_usize; p];
+        &mut rank_heap
     };
-    for slot in tie_keys.iter_mut() {
-        *slot = rng.uniform_f64();
+    for (i, slot) in ranks.iter_mut().enumerate() {
+        *slot = i;
     }
-    suwa_todo_select_from_with_tie_break(log_weights, cur_idx, rng, |a, b| {
-        tie_keys[a].total_cmp(&tie_keys[b])
-    })
+    for i in (1..p).rev() {
+        let j = ((rng.uniform_f64() * ((i + 1) as f64)).floor() as usize).min(i);
+        ranks.swap(i, j);
+    }
+    suwa_todo_select_from_with_tie_break(log_weights, cur_idx, rng, |a, b| ranks[a].cmp(&ranks[b]))
 }
 
 fn suwa_todo_select_from_with_tie_break<F>(

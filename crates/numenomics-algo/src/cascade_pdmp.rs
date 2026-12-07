@@ -631,17 +631,24 @@ impl<'a> RefDistTracker<'a> {
         let mut sum_ab = 0.0_f64;
         let mut sum_abs_ab = 0.0_f64;
         let mut sum_b2 = 0.0_f64;
+        let mut init_err_a2 = 0.0_f64;
+        let mut init_err_ab = 0.0_f64;
         for k in 0..d {
             let inv_sk = inv_s[k];
             let ak = (x[k] - x_ref[k]) * inv_sk;
             let bk = v[k] * inv_sk;
             a.push(ak);
             b.push(bk);
-            sum_a2 += ak * ak;
+            let a2 = ak * ak;
+            sum_a2 += a2;
             let ab = ak * bk;
             sum_ab += ab;
             sum_abs_ab += ab.abs();
             sum_b2 += bk * bk;
+            let x_scale = (x[k].abs() + x_ref[k].abs()) * inv_sk;
+            let eps_a = 4.0 * f64::EPSILON * x_scale;
+            init_err_a2 += 2.0 * ak.abs() * eps_a + eps_a * eps_a;
+            init_err_ab += eps_a * bk.abs();
         }
         let gamma_d = ((d as f64) + 4.0) * f64::EPSILON;
         Self {
@@ -653,8 +660,8 @@ impl<'a> RefDistTracker<'a> {
             sum_a2,
             sum_ab,
             sum_b2,
-            err_a2: gamma_d * sum_a2,
-            err_ab: gamma_d * sum_abs_ab,
+            err_a2: gamma_d * sum_a2 + init_err_a2,
+            err_ab: gamma_d * sum_abs_ab + init_err_ab,
             err_b2: gamma_d * sum_b2,
             updates_since_anchor: 0,
         }
@@ -702,11 +709,13 @@ impl<'a> RefDistTracker<'a> {
         self.sum_ab += new_ab;
         self.sum_b2 += new_b2;
 
-        let a_mag = shift.abs() + (new_b * dt).abs();
+        let a_mag = (xk.abs() + self.x_ref[k].abs()) * inv_sk + (new_b * dt).abs();
+        let eps_a = 4.0 * f64::EPSILON * a_mag;
         self.err_a2 += 4.0 * f64::EPSILON * (self.sum_a2.abs() + old_a2 + new_a2)
-            + 8.0 * f64::EPSILON * a_mag * a_mag;
+            + 2.0 * new_a.abs() * eps_a
+            + eps_a * eps_a;
         self.err_ab += 4.0 * f64::EPSILON * (self.sum_ab.abs() + old_ab.abs() + new_ab.abs())
-            + 8.0 * f64::EPSILON * a_mag * new_b.abs();
+            + eps_a * new_b.abs();
         self.err_b2 += 4.0 * f64::EPSILON * (self.sum_b2.abs() + old_b2 + new_b2);
         self.updates_since_anchor += 1;
     }
@@ -720,6 +729,10 @@ impl<'a> RefDistTracker<'a> {
         if self.updates_since_anchor < threshold {
             return;
         }
+        self.reanchor_now(t_now, x, v, last_t);
+    }
+
+    fn reanchor_now(&mut self, t_now: f64, x: &[f64], v: &[f64], last_t: &[f64]) {
         self.t_anchor = t_now;
         self.updates_since_anchor = 0;
         let d = self.a.len();
@@ -727,10 +740,15 @@ impl<'a> RefDistTracker<'a> {
         let mut sab = 0.0_f64;
         let mut s_abs_ab = 0.0_f64;
         let mut sb2 = 0.0_f64;
+        let mut pos_err_a2 = 0.0_f64;
+        let mut pos_err_ab = 0.0_f64;
         for k in 0..d {
-            let pos_k = x[k] + v[k] * (t_now - last_t[k]);
             let inv_sk = self.inv_s[k];
-            let ak = (pos_k - self.x_ref[k]) * inv_sk;
+            let drift = v[k] * (t_now - last_t[k]);
+            // Subtract x_ref before adding drift so large equal offsets (x_k = x_ref_k = 2^54)
+            // cancel exactly instead of absorbing small drift increments, and bound residual
+            // binary64 error against `(|x_k| + |x_ref_k| + |drift|) * inv_sk`.
+            let ak = ((x[k] - self.x_ref[k]) + drift) * inv_sk;
             let bk = v[k] * inv_sk;
             self.a[k] = ak;
             self.b[k] = bk;
@@ -739,13 +757,17 @@ impl<'a> RefDistTracker<'a> {
             sab += ab;
             s_abs_ab += ab.abs();
             sb2 += bk * bk;
+            let x_scale = (x[k].abs() + self.x_ref[k].abs() + drift.abs()) * inv_sk;
+            let eps_a = 4.0 * f64::EPSILON * x_scale;
+            pos_err_a2 += 2.0 * ak.abs() * eps_a + eps_a * eps_a;
+            pos_err_ab += eps_a * bk.abs();
         }
         let gamma_d = ((d as f64) + 4.0) * f64::EPSILON;
         self.sum_a2 = sa2;
         self.sum_ab = sab;
         self.sum_b2 = sb2;
-        self.err_a2 = gamma_d * sa2;
-        self.err_ab = gamma_d * s_abs_ab;
+        self.err_a2 = gamma_d * sa2 + pos_err_a2;
+        self.err_ab = gamma_d * s_abs_ab + pos_err_ab;
         self.err_b2 = gamma_d * sb2;
     }
 }
@@ -3257,6 +3279,24 @@ mod tests {
         assert!(
             upper_abs >= exact_abs,
             "RefDistTracker upper {upper_abs:.1} must dominate absorbed exact squared distance {exact_abs:.1}"
+        );
+
+        // 2a-ter. Re-anchoring cancellation counterexample: x = x_ref = 2^54, v = inv_s = 1,
+        //         last_t = 0, re-anchored at t = 1, queried at t = 3 (exact = 9, LazyCoordState = 16).
+        let big = (1_u64 << 54) as f64;
+        let xref_big = [big];
+        let invs_big = [1.0];
+        let x_big = [big];
+        let v_big = [1.0];
+        let lt_big = [0.0];
+        let mut tr_big = RefDistTracker::new(&xref_big, &invs_big, &x_big, &v_big);
+        tr_big.reanchor_now(1.0, &x_big, &v_big, &lt_big);
+        let upper_big = tr_big
+            .query_upper(3.0)
+            .expect("re-anchored RefDistTracker must remain finite");
+        assert!(
+            upper_big >= 16.0,
+            "re-anchored RefDistTracker upper {upper_big} must dominate both exact 9.0 and LazyCoordState 16.0"
         );
 
         // 2b. Simultaneous HitZero on two coupled adjacent pixels initialized at +1 with v = -1
