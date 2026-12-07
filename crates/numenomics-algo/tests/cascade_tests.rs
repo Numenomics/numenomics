@@ -270,7 +270,7 @@ fn flattened_evaluator_and_q0_exact_gradient_check() {
         dim: 5,
         free_indices: vec![3, 4],
         basis: vec![vec![inv_s2, inv_s2], vec![-inv_s2, inv_s2]],
-        coeffs: vec![(1, 0, 0.35)],
+        coeffs: vec![(1, 0, 0, 0.35)],
         rho_before: 0.5,
         rho_after: 0.1,
     };
@@ -935,7 +935,7 @@ fn rosenbrock_5pair_10d_unimodal_charting_and_accuracy() {
     };
 
     let device = ExecutionDevice::cpu();
-    let plan = cascade_plan(4, 300, 400, 42, false);
+    let plan = cascade_plan(4, 300, 400, 42, true);
     let out = run_cascade_local(
         plan.prepare(&oracle_pairs, &device).expect("prepare"),
         &CascadeConfig::default(),
@@ -949,27 +949,53 @@ fn rosenbrock_5pair_10d_unimodal_charting_and_accuracy() {
         "expected unimodal K=1 chart on 5-pair 10D Rosenbrock, got {}",
         out.transform.charts.len()
     );
-    assert_eq!(
-        out.route,
-        CascadeRoute::FlattenedNuts,
-        "expected FlattenedNuts on 5-pair 10D Rosenbrock, got {:?}",
-        out.route
+    assert!(
+        out.transform.shear.is_active(),
+        "expected full lower-triangular T_qtm shear to activate on 5-pair 10D Rosenbrock (rho_before={}, rho_after={})",
+        out.transform.shear.rho_before,
+        out.transform.shear.rho_after
+    );
+    assert!(
+        out.transform.shear.rho_after <= 0.75 * out.transform.shear.rho_before,
+        "expected >= 25% reduction in rho_aff: before={}, after={}",
+        out.transform.shear.rho_before,
+        out.transform.shear.rho_after
     );
 
+    let true_sd1 = (6.0 + 1.0 / (2.0 * b5)).sqrt();
+    let true_log_z = 5.0 * (HALF_LN_2PI + 0.5 * (PI / b5).ln());
     let mut max_z_err = 0.0_f64;
+    let mut max_sd_rel = 0.0_f64;
     for k in 0..5 {
         let m0 = posterior_expectation(&out.result, |th| th[2 * k]);
         let m1 = posterior_expectation(&out.result, |th| th[2 * k + 1]);
-        max_z_err = max_z_err.max((m0 - 1.0).abs()).max((m1 - 2.0).abs() / 2.45);
+        let v0 = posterior_expectation(&out.result, |th| (th[2 * k] - m0).powi(2));
+        let v1 = posterior_expectation(&out.result, |th| (th[2 * k + 1] - m1).powi(2));
+        max_z_err = max_z_err
+            .max((m0 - 1.0).abs())
+            .max((m1 - 2.0).abs() / true_sd1);
+        max_sd_rel = max_sd_rel
+            .max((v0.sqrt() - 1.0).abs())
+            .max((v1.sqrt() - true_sd1).abs() / true_sd1);
     }
+    let log_z = out
+        .companion_log_evidence
+        .expect("expected resolved finite log_z on 5-pair 10D Rosenbrock");
+    let log_z_err = (log_z - true_log_z).abs();
     assert!(
-        max_z_err < 0.25,
-        "expected tight mean z-error (< 0.25) on 5-pair 10D Rosenbrock, got {max_z_err:.4}; result_diag={:?}, notes={:?}",
-        match out.result.payload() {
-            ResultPayload::ChainDraws { diagnostics, .. } => format!("{diagnostics:?}"),
-            _ => "other".to_owned(),
-        },
+        max_z_err < 0.08,
+        "expected tight mean z-error (< 0.08) on 5-pair 10D Rosenbrock, got {max_z_err:.4}; route={:?}, notes={:?}",
+        out.route,
         out.result.provenance().notes
+    );
+    assert!(
+        max_sd_rel < 0.10,
+        "expected tight SD relative error (< 0.10) on 5-pair 10D Rosenbrock, got {max_sd_rel:.4}; route={:?}",
+        out.route
+    );
+    assert!(
+        log_z_err < 0.15,
+        "expected |log_Z_err| < 0.15 nats on 5-pair 10D Rosenbrock, got {log_z_err:.4} (est={log_z:.4}, true={true_log_z:.4})"
     );
     if let ResultPayload::ChainDraws { diagnostics, .. } = out.result.payload() {
         assert_eq!(
@@ -977,6 +1003,134 @@ fn rosenbrock_5pair_10d_unimodal_charting_and_accuracy() {
             "expected zero divergences on flattened 5-pair 10D Rosenbrock"
         );
     }
+}
+
+#[test]
+fn rosenbrock_5pair_10d_rotated_unimodal_charting_and_accuracy() {
+    // Orthogonal rotation Q = H2 * H1 in SO(10) mixing all 5 Rosenbrock pairs across all 10 dims.
+    let v1 = [1.0_f64, -0.7, 0.4, -1.1, 0.8, -0.3, 0.9, -0.6, 0.5, -0.2];
+    let v2 = [-0.5_f64, 0.9, -0.8, 0.3, 1.2, -0.4, -0.7, 0.6, -1.0, 0.5];
+    let householder = |v: &[f64; 10]| -> [[f64; 10]; 10] {
+        let n2: f64 = v.iter().map(|x| x * x).sum();
+        let mut h = [[0.0_f64; 10]; 10];
+        for i in 0..10 {
+            for j in 0..10 {
+                h[i][j] = (if i == j { 1.0 } else { 0.0 }) - 2.0 * v[i] * v[j] / n2;
+            }
+        }
+        h
+    };
+    let h1 = householder(&v1);
+    let h2 = householder(&v2);
+    let mut q_mat = [[0.0_f64; 10]; 10];
+    for i in 0..10 {
+        for j in 0..10 {
+            let mut s = 0.0;
+            for k in 0..10 {
+                s += h2[i][k] * h1[k][j];
+            }
+            q_mat[i][j] = s;
+        }
+    }
+
+    let b5 = 50.0_f64;
+    let oracle_rot = ClosureOracle {
+        name: "rosenbrock_5pair_10d_rotated",
+        dim: 10,
+        f: move |th: &[f64], g: &mut [f64]| {
+            // u = Q^T * th
+            let mut u = [0.0_f64; 10];
+            for j in 0..10 {
+                let mut acc = 0.0;
+                for i in 0..10 {
+                    acc += q_mat[i][j] * th[i];
+                }
+                u[j] = acc;
+            }
+            let mut lp = 0.0;
+            let mut gu = [0.0_f64; 10];
+            for k in 0..5 {
+                let x0 = u[2 * k];
+                let x1 = u[2 * k + 1];
+                let r = x1 - x0 * x0;
+                lp += -0.5 * (x0 - 1.0).powi(2) - b5 * r * r;
+                gu[2 * k] = -(x0 - 1.0) + 4.0 * b5 * x0 * r;
+                gu[2 * k + 1] = -2.0 * b5 * r;
+            }
+            // g = Q * gu
+            for i in 0..10 {
+                let mut acc = 0.0;
+                for j in 0..10 {
+                    acc += q_mat[i][j] * gu[j];
+                }
+                g[i] = acc;
+            }
+            EvalOutcome::Finite(lp)
+        },
+    };
+
+    let device = ExecutionDevice::cpu();
+    let plan = cascade_plan(4, 300, 400, 142, true);
+    let out = run_cascade_local(
+        plan.prepare(&oracle_rot, &device).expect("prepare rotated"),
+        &CascadeConfig::default(),
+    )
+    .expect("cascade rotated 5pair rosenbrock");
+
+    assert_eq!(
+        out.transform.charts.len(),
+        1,
+        "expected unimodal K=1 chart on rotated 5-pair 10D Rosenbrock, got {}",
+        out.transform.charts.len()
+    );
+    assert!(
+        out.transform.shear.is_active(),
+        "expected rotation-invariant T_qtm shear to activate on rotated 5-pair 10D Rosenbrock (rho_before={}, rho_after={})",
+        out.transform.shear.rho_before,
+        out.transform.shear.rho_after
+    );
+
+    let true_sd1 = (6.0 + 1.0 / (2.0 * b5)).sqrt();
+    let true_log_z = 5.0 * (HALF_LN_2PI + 0.5 * (PI / b5).ln());
+    let mut max_z_err = 0.0_f64;
+    let mut max_sd_rel = 0.0_f64;
+    for k in 0..5 {
+        let idx0 = 2 * k;
+        let idx1 = 2 * k + 1;
+        let proj = |th: &[f64], col: usize| -> f64 {
+            let mut acc = 0.0;
+            for i in 0..10 {
+                acc += q_mat[i][col] * th[i];
+            }
+            acc
+        };
+        let m0 = posterior_expectation(&out.result, |th| proj(th, idx0));
+        let m1 = posterior_expectation(&out.result, |th| proj(th, idx1));
+        let v0 = posterior_expectation(&out.result, |th| (proj(th, idx0) - m0).powi(2));
+        let v1 = posterior_expectation(&out.result, |th| (proj(th, idx1) - m1).powi(2));
+        max_z_err = max_z_err
+            .max((m0 - 1.0).abs())
+            .max((m1 - 2.0).abs() / true_sd1);
+        max_sd_rel = max_sd_rel
+            .max((v0.sqrt() - 1.0).abs())
+            .max((v1.sqrt() - true_sd1).abs() / true_sd1);
+    }
+    let log_z = out
+        .companion_log_evidence
+        .expect("expected resolved finite log_z on rotated 5-pair 10D Rosenbrock");
+    let log_z_err = (log_z - true_log_z).abs();
+    assert!(
+        max_z_err < 0.08,
+        "expected mean z-error < 0.08 on rotated 5-pair 10D Rosenbrock, got {max_z_err:.4}"
+    );
+    assert!(
+        max_sd_rel < 0.10,
+        "expected SD rel error < 0.10 on rotated 5-pair 10D Rosenbrock, got {max_sd_rel:.4}"
+    );
+    assert!(
+        log_z_err < 0.15,
+        "expected |log_Z_err| < 0.15 nats on rotated 5-pair 10D Rosenbrock, got {log_z_err:.4} (est={log_z:.4}, true={true_log_z:.4})"
+    );
 }
 
 #[test]
@@ -1753,5 +1907,151 @@ fn feasible_start_finder_recovers_20d_and_300d_hard_wall_gaussians() {
     assert!(
         (mean0 - mu_dual).abs() < 0.35 && (mean1 - mu_dual).abs() < 0.35,
         "20D dual-wall: expected E[theta[0..2]] near {mu_dual}, got ({mean0:.4}, {mean1:.4})"
+    );
+}
+
+// ============================================================================
+// 14. Blind 100D Gaussian Evidence Verification (Isotropic, Ill-Cond, AR(1))
+// ============================================================================
+
+#[test]
+fn blind_evidence_100d_gaussian_isotropic_illcond_correlated() {
+    const D: usize = 100;
+    let device = ExecutionDevice::cpu();
+
+    // (a) & (b) 100D shifted isotropic Gaussian (unnormalized: true log Z = 100 * 0.5*ln(2*pi) != 0).
+    let mu_iso: Vec<f64> = (0..D)
+        .map(|i| if i % 2 == 0 { 0.5 } else { -0.5 })
+        .collect();
+    let true_log_z_iso = (D as f64) * HALF_LN_2PI;
+    let mu_iso_c = mu_iso.clone();
+    let oracle_iso = ClosureOracle {
+        name: "blind_100d_iso",
+        dim: D,
+        f: move |th: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for i in 0..D {
+                let d = th[i] - mu_iso_c[i];
+                lp -= 0.5 * d * d;
+                g[i] = -d;
+            }
+            EvalOutcome::Finite(lp)
+        },
+    };
+
+    // (a) Auto-routed 100D isotropic Gaussian.
+    let plan_iso_auto = cascade_plan(4, 200, 300, 2026_1101, true);
+    let out_iso_auto = run_cascade_local(
+        plan_iso_auto
+            .prepare(&oracle_iso, &device)
+            .expect("prepare iso auto"),
+        &CascadeConfig::default(),
+    )
+    .expect("cascade 100D iso auto");
+    let log_z_iso_auto = out_iso_auto
+        .companion_log_evidence
+        .expect("expected finite log_z on 100D iso auto");
+    let err_iso_auto = (log_z_iso_auto - true_log_z_iso).abs();
+    assert!(
+        err_iso_auto < 0.15,
+        "100D iso auto |log_Z_err| = {err_iso_auto:.4} >= 0.15 (est={log_z_iso_auto:.4}, true={true_log_z_iso:.4})"
+    );
+
+    // (b) Forced FlattenedNuts 100D isotropic Gaussian (bridge sampling).
+    let plan_iso_nuts = cascade_plan(4, 200, 300, 2026_1102, true);
+    let cfg_nuts = CascadeConfig {
+        force_route: Some(CascadeRoute::FlattenedNuts),
+        ..CascadeConfig::default()
+    };
+    let out_iso_nuts = run_cascade_local(
+        plan_iso_nuts
+            .prepare(&oracle_iso, &device)
+            .expect("prepare iso nuts"),
+        &cfg_nuts,
+    )
+    .expect("cascade 100D iso nuts");
+    assert_eq!(out_iso_nuts.route, CascadeRoute::FlattenedNuts);
+    let log_z_iso_nuts = out_iso_nuts
+        .companion_log_evidence
+        .expect("expected finite log_z on 100D iso forced FlattenedNuts");
+    let err_iso_nuts = (log_z_iso_nuts - true_log_z_iso).abs();
+    assert!(
+        err_iso_nuts < 0.15,
+        "100D iso forced FlattenedNuts |log_Z_err| = {err_iso_nuts:.4} >= 0.15 (est={log_z_iso_nuts:.4}, true={true_log_z_iso:.4})"
+    );
+
+    // (c) 100D ill-conditioned Gaussian (kappa = 1e4: SDs geometrically spaced from 0.05 to 5.0).
+    let scales: Vec<f64> = (0..D)
+        .map(|i| {
+            let t = (i as f64) / ((D - 1) as f64);
+            (0.05_f64.ln() * (1.0 - t) + 5.0_f64.ln() * t).exp()
+        })
+        .collect();
+    let inv_vars: Vec<f64> = scales.iter().map(|&s| 1.0 / (s * s)).collect();
+    let true_log_z_ill = (D as f64) * HALF_LN_2PI + scales.iter().map(|s| s.ln()).sum::<f64>();
+    let oracle_ill = ClosureOracle {
+        name: "blind_100d_illcond_k1e4",
+        dim: D,
+        f: move |th: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for i in 0..D {
+                lp -= 0.5 * th[i] * th[i] * inv_vars[i];
+                g[i] = -th[i] * inv_vars[i];
+            }
+            EvalOutcome::Finite(lp)
+        },
+    };
+    let plan_ill = cascade_plan(4, 200, 300, 2026_1103, true);
+    let out_ill = run_cascade_local(
+        plan_ill.prepare(&oracle_ill, &device).expect("prepare ill"),
+        &CascadeConfig::default(),
+    )
+    .expect("cascade 100D ill-cond");
+    let log_z_ill = out_ill
+        .companion_log_evidence
+        .expect("expected finite log_z on 100D ill-cond");
+    let err_ill = (log_z_ill - true_log_z_ill).abs();
+    assert!(
+        err_ill < 0.15,
+        "100D ill-cond (kappa=1e4) |log_Z_err| = {err_ill:.4} >= 0.15 (est={log_z_ill:.4}, true={true_log_z_ill:.4})"
+    );
+
+    // (d) 100D correlated AR(1) Gaussian (rho = 0.8):
+    //     x_0 ~ N(0, 1), x_i | x_{i-1} ~ N(rho * x_{i-1}, 1 - rho^2).
+    //     Exact log det(Sigma) = (D - 1) * ln(1 - rho^2).
+    let rho = 0.8_f64;
+    let one_minus_rho2 = 1.0 - rho * rho;
+    let inv_cond_var = 1.0 / one_minus_rho2;
+    let true_log_z_ar1 = (D as f64) * HALF_LN_2PI + 0.5 * ((D - 1) as f64) * one_minus_rho2.ln();
+    let oracle_ar1 = ClosureOracle {
+        name: "blind_100d_ar1_rho08",
+        dim: D,
+        f: move |th: &[f64], g: &mut [f64]| {
+            g.fill(0.0);
+            let mut lp = -0.5 * th[0] * th[0];
+            g[0] = -th[0];
+            for i in 1..D {
+                let diff = th[i] - rho * th[i - 1];
+                lp -= 0.5 * diff * diff * inv_cond_var;
+                let force = diff * inv_cond_var;
+                g[i] -= force;
+                g[i - 1] += rho * force;
+            }
+            EvalOutcome::Finite(lp)
+        },
+    };
+    let plan_ar1 = cascade_plan(4, 200, 300, 2026_1104, true);
+    let out_ar1 = run_cascade_local(
+        plan_ar1.prepare(&oracle_ar1, &device).expect("prepare ar1"),
+        &CascadeConfig::default(),
+    )
+    .expect("cascade 100D ar1");
+    let log_z_ar1 = out_ar1
+        .companion_log_evidence
+        .expect("expected finite log_z on 100D AR(1)");
+    let err_ar1 = (log_z_ar1 - true_log_z_ar1).abs();
+    assert!(
+        err_ar1 < 0.15,
+        "100D AR(1) (rho=0.8) |log_Z_err| = {err_ar1:.4} >= 0.15 (est={log_z_ar1:.4}, true={true_log_z_ar1:.4})"
     );
 }

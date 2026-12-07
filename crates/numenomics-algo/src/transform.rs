@@ -929,18 +929,21 @@ impl AffineWhitening {
 // T_qtm: Mode-Centered Ridge-Aligned Low-Rank Quadratic Shear on U_free
 // ============================================================================
 
-/// Volume-preserving (`log|det DT_qtm| == 0`) quadratic shear on post-affine `U_free`:
-/// `w_free = z_free + Q_free * delta(Q_free^T z_free)` where `delta_c = sum_{p < c} q_{cp} v_p^2`.
+/// Volume-preserving (`log|det DT_qtm| == 0`) full strictly-lower-triangular quadratic shear on
+/// post-affine `U_free`:
+/// `w_free = z_free + Q_free * delta(Q_free^T z_free)` where
+/// `delta_c = sum_{0 <= p <= q < c} C_{c,p,q} v_p v_q`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuadraticShear {
     /// Ambient dimension `d`.
     pub dim: usize,
     /// Indices of `U_free = {0..d} \ (C U P_scale U P_loc)`.
     pub free_indices: Vec<usize>,
-    /// Orthonormal ridge-aligned basis columns `Q_free` (`r <= 12` vectors of length `|U_free|`).
+    /// Orthonormal ridge-aligned basis columns `Q_free` (`r <= 16` vectors of length `|U_free|`).
     pub basis: Vec<Vec<f64>>,
-    /// Strictly lower-triangular shear entries `(c, p, q_cp)` with `0 <= p < c < r`.
-    pub coeffs: Vec<(usize, usize, f64)>,
+    /// Strictly lower-triangular shear entries `(c, p, q, coeff)` with `0 <= p <= q < c < r`,
+    /// contributing `coeff * v_p * v_q` to `delta_c`.
+    pub coeffs: Vec<(usize, usize, usize, f64)>,
     /// Baseline score-nonlinearity `rho_aff(T_aff)` before shear.
     pub rho_before: f64,
     /// Post-shear score-nonlinearity `rho_aff(T_aff o T_qtm)`.
@@ -968,6 +971,13 @@ impl QuadraticShear {
         self.coeffs.is_empty()
     }
 
+    /// Returns `true` if shear is active (has at least one nonzero quadratic term).
+    #[inline]
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.is_identity()
+    }
+
     /// Forward map `z -> w = T_qtm(z)` written in-place into `w_out` with zero heap allocations.
     pub fn forward_into(&self, z: &[f64], w_out: &mut [f64]) {
         w_out.copy_from_slice(z);
@@ -993,8 +1003,8 @@ impl QuadraticShear {
             }
             v[col] = acc;
         }
-        for &(c, p, q_cp) in &self.coeffs {
-            delta[c] += q_cp * v[p] * v[p];
+        for &(c, p, q, coeff) in &self.coeffs {
+            delta[c] += coeff * v[p] * v[q];
         }
         for (col, q) in self.basis.iter().enumerate() {
             let dc = delta[col];
@@ -1032,9 +1042,9 @@ impl QuadraticShear {
         let mut v = y.clone();
         for c in 0..r {
             let mut s = 0.0;
-            for &(cc, p, q_cp) in &self.coeffs {
+            for &(cc, p, q, coeff) in &self.coeffs {
                 if cc == c {
-                    s += q_cp * v[p] * v[p];
+                    s += coeff * v[p] * v[q];
                 }
             }
             v[c] = y[c] - s;
@@ -1082,8 +1092,10 @@ impl QuadraticShear {
             v[col] = av;
             g_y[col] = ag;
         }
-        for &(c, p, q_cp) in &self.coeffs {
-            adj_v[p] += 2.0 * q_cp * v[p] * g_y[c];
+        for &(c, p, q, coeff) in &self.coeffs {
+            let g_c_val = coeff * g_y[c];
+            adj_v[p] += g_c_val * v[q];
+            adj_v[q] += g_c_val * v[p];
         }
         for (col, q) in self.basis.iter().enumerate() {
             let a = adj_v[col];
@@ -4494,39 +4506,86 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
         }
     }
 
-    // 2. Generate M_val >= 64 (and >= 4 * r_cap) fixed held-out physical validation points spanning 1sigma-3sigma shells.
+    // 2. Generate M_val >= 64 (and >= 4 * r_cap) fixed held-out physical validation points in
+    // antithetic pairs (+z, -z) spanning 1sigma-3sigma shells.
+    // Exact parity decomposition on quadratic ridges log p(w) = -0.5||Pw||^2 - 0.5||Cw - Q(Pw)||^2:
+    //   r_odd(z)  = 0.5 * (r(+z) - r(-z)) = -(DQ(Pz))^T Q(Pz)  in P  (identically 0 in C!)
+    //   r_even(z) = 0.5 * (r(+z) + r(-z)) = Q(Pz) + (DQ(Pz))^T (Cz)  -> (I - P_P) r_even in C!
     let r_cap = n_free.min(16);
     let m_val = 64_usize.max(4 * r_cap);
+    let n_pairs = m_val / 2;
     let mut val_physical: Vec<Vec<f64>> = Vec::with_capacity(m_val);
     let mut residuals: Vec<Vec<f64>> = Vec::with_capacity(m_val);
+    let mut odd_residuals: Vec<Vec<f64>> = Vec::with_capacity(n_pairs);
+    let mut even_residuals: Vec<Vec<f64>> = Vec::with_capacity(n_pairs);
     let mut g_theta = vec![0.0; d];
 
-    for m in 0..m_val {
-        if eval_cap.is_some_and(|cap| eval.eval_count >= cap) {
+    for pair_idx in 0..n_pairs {
+        if eval_cap.is_some_and(|cap| eval.eval_count.saturating_add(2) > cap) {
             return Ok(QuadraticShear::identity(d));
         }
-        let mut z = vec![0.0; d];
+        let mut z_pos = vec![0.0; d];
+        let mut z_neg = vec![0.0; d];
         let mut norm_sq = 0.0;
         for &idx in &free_indices {
             let v = rng.normal_f64();
-            z[idx] = v;
+            z_pos[idx] = v;
             norm_sq += v * v;
         }
-        let shell_r = 1.0 + 2.0 * ((m as f64) + 0.5) / (m_val as f64);
+        let shell_r = 1.0 + 2.0 * ((pair_idx as f64) + 0.5) / (n_pairs as f64);
         let scale = shell_r * (n_free as f64).sqrt() / norm_sq.sqrt().max(1e-12);
         for &idx in &free_indices {
-            z[idx] *= scale;
+            z_pos[idx] *= scale;
+            z_neg[idx] = -z_pos[idx];
         }
-        let u = affine.forward(&z);
-        let (theta, _) = funnel.forward(&u);
-        if let EvalOutcome::Finite(_) = eval.eval_grad(&theta, &mut g_theta)? {
-            let g_u = funnel.vjp_with_jacobian(&u, &theta, &g_theta);
+
+        let mut res_pos: Option<Vec<f64>> = None;
+        let u_pos = affine.forward(&z_pos);
+        let (theta_pos, _) = funnel.forward(&u_pos);
+        if let EvalOutcome::Finite(_) = eval.eval_grad(&theta_pos, &mut g_theta)? {
+            let g_u = funnel.vjp_with_jacobian(&u_pos, &theta_pos, &g_theta);
             let g_z = affine.vjp(&g_u);
             if g_z.iter().all(|g| g.is_finite()) {
-                let res: Vec<f64> = free_indices.iter().map(|&idx| g_z[idx] + z[idx]).collect();
-                residuals.push(res);
-                val_physical.push(theta);
+                let res: Vec<f64> = free_indices
+                    .iter()
+                    .map(|&idx| g_z[idx] + z_pos[idx])
+                    .collect();
+                residuals.push(res.clone());
+                val_physical.push(theta_pos);
+                res_pos = Some(res);
             }
+        }
+
+        let mut res_neg: Option<Vec<f64>> = None;
+        let u_neg = affine.forward(&z_neg);
+        let (theta_neg, _) = funnel.forward(&u_neg);
+        if let EvalOutcome::Finite(_) = eval.eval_grad(&theta_neg, &mut g_theta)? {
+            let g_u = funnel.vjp_with_jacobian(&u_neg, &theta_neg, &g_theta);
+            let g_z = affine.vjp(&g_u);
+            if g_z.iter().all(|g| g.is_finite()) {
+                let res: Vec<f64> = free_indices
+                    .iter()
+                    .map(|&idx| g_z[idx] + z_neg[idx])
+                    .collect();
+                residuals.push(res.clone());
+                val_physical.push(theta_neg);
+                res_neg = Some(res);
+            }
+        }
+
+        if let (Some(rp), Some(rm)) = (res_pos, res_neg) {
+            let ro: Vec<f64> = rp
+                .iter()
+                .zip(rm.iter())
+                .map(|(&a, &b)| 0.5 * (a - b))
+                .collect();
+            let re: Vec<f64> = rp
+                .iter()
+                .zip(rm.iter())
+                .map(|(&a, &b)| f64::midpoint(a, b))
+                .collect();
+            odd_residuals.push(ro);
+            even_residuals.push(re);
         }
     }
     if val_physical.len() < 16 {
@@ -4542,42 +4601,135 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
         return Ok(QuadraticShear::identity(d));
     }
 
-    // 3. Ridge-aligned Q_free: top r <= 16 eigenvectors of residual covariance sum_m r_m r_m^T.
-    let mut cov: Mat<f64> = Mat::zeros(n_free, n_free);
-    for res in &residuals {
-        let r_norm = dot(res, res).sqrt().max(1e-12);
-        let w = 1.0 / (1.0 + r_norm);
-        for i in 0..n_free {
-            for j in 0..=i {
-                let v = w * res[i] * res[j];
-                cov[(i, j)] += v;
-                if i != j {
-                    cov[(j, i)] += v;
+    // 3. Ridge-aligned Q_free: first attempt exact antithetic parity separation
+    //    (P = span(r_odd), C = span((I - P_P) r_even)) to eliminate Davis-Kahan mixing between
+    //    predictors and curved children; fall back to total residual covariance EVD otherwise.
+    let build_weighted_cov = |vecs: &[Vec<f64>]| -> Mat<f64> {
+        let mut cov: Mat<f64> = Mat::zeros(n_free, n_free);
+        for res in vecs {
+            let r_norm = dot(res, res).sqrt().max(1e-12);
+            let w = 1.0 / (1.0 + r_norm);
+            for i in 0..n_free {
+                for j in 0..=i {
+                    let v = w * res[i] * res[j];
+                    cov[(i, j)] += v;
+                    if i != j {
+                        cov[(j, i)] += v;
+                    }
+                }
+            }
+        }
+        cov
+    };
+
+    let mut raw_basis: Vec<Vec<f64>> = Vec::with_capacity(r_cap);
+    if odd_residuals.len() >= 8 {
+        let cov_odd = build_weighted_cov(&odd_residuals);
+        if let Ok(evd_odd) = cov_odd.self_adjoint_eigen(Side::Lower) {
+            let s_odd = evd_odd.S().column_vector();
+            let eig_odd: Vec<f64> = (0..n_free).map(|i| s_odd[i]).collect();
+            let u_odd = evd_odd.U();
+            let mut order_odd: Vec<usize> = (0..n_free).collect();
+            order_odd.sort_by(|&a, &b| eig_odd[b].total_cmp(&eig_odd[a]));
+            let lam_max = eig_odd[order_odd[0]];
+            if lam_max > 1e-12 {
+                let k_odd = order_odd
+                    .iter()
+                    .take_while(|&&idx| eig_odd[idx] > 1e-6 * lam_max)
+                    .count();
+                if k_odd >= 1 && k_odd < n_free && k_odd < r_cap {
+                    let mut q_p: Vec<Vec<f64>> = Vec::with_capacity(k_odd);
+                    for &col in &order_odd[..k_odd] {
+                        let mut q: Vec<f64> = (0..n_free).map(|i| u_odd[(i, col)]).collect();
+                        let qn = dot(&q, &q).sqrt();
+                        if qn > 1e-12 {
+                            for x in &mut q {
+                                *x /= qn;
+                            }
+                            q_p.push(q);
+                        }
+                    }
+                    // Project r_even onto P^\perp to isolate pure curved child directions C.
+                    let even_perp: Vec<Vec<f64>> = even_residuals
+                        .iter()
+                        .map(|re| {
+                            let mut v = re.clone();
+                            for qp in &q_p {
+                                let proj = dot(&v, qp);
+                                for (x, &q_i) in v.iter_mut().zip(qp.iter()) {
+                                    *x -= proj * q_i;
+                                }
+                            }
+                            v
+                        })
+                        .collect();
+                    let cov_even = build_weighted_cov(&even_perp);
+                    if let Ok(evd_even) = cov_even.self_adjoint_eigen(Side::Lower) {
+                        let s_even = evd_even.S().column_vector();
+                        let eig_even: Vec<f64> = (0..n_free).map(|i| s_even[i]).collect();
+                        let u_even = evd_even.U();
+                        let mut order_even: Vec<usize> = (0..n_free).collect();
+                        order_even.sort_by(|&a, &b| eig_even[b].total_cmp(&eig_even[a]));
+                        let lam_e_max = eig_even[order_even[0]];
+                        if lam_e_max > 1e-12 {
+                            let max_c = r_cap - q_p.len();
+                            let mut q_c: Vec<Vec<f64>> = Vec::with_capacity(max_c);
+                            for &col in &order_even {
+                                if q_c.len() >= max_c || eig_even[col] <= 1e-6 * lam_e_max {
+                                    break;
+                                }
+                                let mut q: Vec<f64> =
+                                    (0..n_free).map(|i| u_even[(i, col)]).collect();
+                                // Modified Gram-Schmidt against q_p and existing q_c.
+                                for prev in q_p.iter().chain(q_c.iter()) {
+                                    let proj = dot(&q, prev);
+                                    for (x, &p_i) in q.iter_mut().zip(prev.iter()) {
+                                        *x -= proj * p_i;
+                                    }
+                                }
+                                let qn = dot(&q, &q).sqrt();
+                                if qn > 1e-6 {
+                                    for x in &mut q {
+                                        *x /= qn;
+                                    }
+                                    q_c.push(q);
+                                }
+                            }
+                            if !q_c.is_empty() {
+                                raw_basis.extend(q_p);
+                                raw_basis.extend(q_c);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    let Ok(evd) = cov.self_adjoint_eigen(Side::Lower) else {
-        return Ok(QuadraticShear::identity(d));
-    };
-    let s_vec = evd.S().column_vector();
-    let eig_vals: Vec<f64> = (0..n_free).map(|i| s_vec[i]).collect();
-    let u_mat = evd.U();
 
-    let r = r_cap;
-    let mut order_eigs: Vec<usize> = (0..n_free).collect();
-    order_eigs.sort_by(|&a, &b| eig_vals[b].total_cmp(&eig_vals[a]));
-    order_eigs.truncate(r);
+    // Fallback: top r <= 16 eigenvectors of total residual covariance sum_m w_m r_m r_m^T.
+    if raw_basis.len() < 2 {
+        raw_basis.clear();
+        let cov = build_weighted_cov(&residuals);
+        let Ok(evd) = cov.self_adjoint_eigen(Side::Lower) else {
+            return Ok(QuadraticShear::identity(d));
+        };
+        let s_vec = evd.S().column_vector();
+        let eig_vals: Vec<f64> = (0..n_free).map(|i| s_vec[i]).collect();
+        let u_mat = evd.U();
 
-    let mut raw_basis: Vec<Vec<f64>> = Vec::with_capacity(r);
-    for &col in &order_eigs {
-        let mut q: Vec<f64> = (0..n_free).map(|i| u_mat[(i, col)]).collect();
-        let qn = dot(&q, &q).sqrt();
-        if qn > 1e-12 {
-            for x in &mut q {
-                *x /= qn;
+        let mut order_eigs: Vec<usize> = (0..n_free).collect();
+        order_eigs.sort_by(|&a, &b| eig_vals[b].total_cmp(&eig_vals[a]));
+        order_eigs.truncate(r_cap);
+
+        for &col in &order_eigs {
+            let mut q: Vec<f64> = (0..n_free).map(|i| u_mat[(i, col)]).collect();
+            let qn = dot(&q, &q).sqrt();
+            if qn > 1e-12 {
+                for x in &mut q {
+                    *x /= qn;
+                }
+                raw_basis.push(q);
             }
-            raw_basis.push(q);
         }
     }
     let r = raw_basis.len();
@@ -4610,6 +4762,8 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
 
     let h = 1e-3;
     let mut c_mat = vec![vec![0.0; r]; r];
+    let mut gp_cache: Vec<Vec<f64>> = Vec::with_capacity(r);
+    let mut gm_cache: Vec<Vec<f64>> = Vec::with_capacity(r);
     for p in 0..r {
         let mut zp = vec![0.0; d];
         let mut zm = vec![0.0; d];
@@ -4631,6 +4785,8 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
             }
             c_mat[c][p] = 0.5 * proj;
         }
+        gp_cache.push(gp);
+        gm_cache.push(gm);
     }
 
     // Order basis vectors so strongest driving predictors `p` precede curved children `c`:
@@ -4646,15 +4802,74 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
     });
 
     let basis: Vec<Vec<f64>> = perm.iter().map(|&idx| raw_basis[idx].clone()).collect();
-    let mut coeffs: Vec<(usize, usize, f64)> = Vec::new();
+    let mut coeffs: Vec<(usize, usize, usize, f64)> = Vec::new();
     for new_c in 1..r {
         for new_p in 0..new_c {
             let val = c_mat[perm[new_c]][perm[new_p]];
             if val.is_finite() && val.abs() > 1e-4 {
-                coeffs.push((new_c, new_p, val));
+                coeffs.push((new_c, new_p, new_p, val));
             }
         }
     }
+
+    // Identify active driving predictors in the sorted basis and probe symmetric 2nd-order mixed
+    // derivatives C_{c,p,q} = d^3/(dv_p dv_q dv_c) l_tilde(0) for rotation-invariant cross-terms
+    // v_p * v_q (0 <= p < q < c).
+    let active_preds: Vec<usize> = (0..r)
+        .filter(|&new_p| {
+            let orig_p = perm[new_p];
+            let out_s: f64 = (new_p + 1..r)
+                .map(|new_c| c_mat[perm[new_c]][orig_p].abs())
+                .sum();
+            out_s > 1e-3
+        })
+        .collect();
+
+    if (2..=10).contains(&active_preds.len()) {
+        let mut zpp = vec![0.0; d];
+        let mut zmm = vec![0.0; d];
+        let inv_2h2 = 0.5 / (h * h);
+        'cross_pairs: for (idx_a, &new_p) in active_preds.iter().enumerate() {
+            let orig_p = perm[new_p];
+            let qp = &raw_basis[orig_p];
+            let gp_p = &gp_cache[orig_p];
+            let gm_p = &gm_cache[orig_p];
+            for &new_q in &active_preds[idx_a + 1..] {
+                if new_q + 1 >= r {
+                    continue;
+                }
+                let orig_q = perm[new_q];
+                let qq = &raw_basis[orig_q];
+                let gp_q = &gp_cache[orig_q];
+                let gm_q = &gm_cache[orig_q];
+
+                zpp.fill(0.0);
+                zmm.fill(0.0);
+                for (&idx, (&qp_i, &qq_i)) in free_indices.iter().zip(qp.iter().zip(qq.iter())) {
+                    let step = h * (qp_i + qq_i);
+                    zpp[idx] = step;
+                    zmm[idx] = -step;
+                }
+                let (Some(gpp), Some(gmm)) = (eval_grad_z(&zpp)?, eval_grad_z(&zmm)?) else {
+                    break 'cross_pairs;
+                };
+                for new_c in (new_q + 1)..r {
+                    let mut val = 0.0;
+                    for (&idx, &qc_i) in free_indices.iter().zip(basis[new_c].iter()) {
+                        let d2g_i =
+                            (gpp[idx] + gmm[idx] - gp_p[idx] - gm_p[idx] - gp_q[idx] - gm_q[idx]
+                                + 2.0 * g0[idx])
+                                * inv_2h2;
+                        val += qc_i * d2g_i;
+                    }
+                    if val.is_finite() && val.abs() > 1e-4 {
+                        coeffs.push((new_c, new_p, new_q, val));
+                    }
+                }
+            }
+        }
+    }
+
     if coeffs.is_empty() {
         return Ok(QuadraticShear::identity(d));
     }
@@ -6201,6 +6416,185 @@ mod tests {
         assert!(
             near_mu0 && near_mu1,
             "expected charts covering both mu0 (found={near_mu0}) and mu1 (found={near_mu1})"
+        );
+    }
+
+    #[test]
+    fn quadratic_shear_full_lower_triangular_roundtrip_and_vjp_exact() {
+        // 4D orthonormal basis (Householder reflection) on free_indices = [0, 1, 2, 3]
+        // with diagonal AND off-diagonal cross-terms across multiple rows c = 1, 2, 3.
+        let v_h = [0.5_f64, -0.3, 0.7, -0.4];
+        let v_n2: f64 = v_h.iter().map(|x| x * x).sum();
+        let mut basis = vec![vec![0.0_f64; 4]; 4];
+        for col in 0..4 {
+            for row in 0..4 {
+                let d = if row == col { 1.0 } else { 0.0 };
+                basis[col][row] = d - 2.0 * v_h[row] * v_h[col] / v_n2;
+            }
+        }
+        let shear = QuadraticShear {
+            dim: 5,
+            free_indices: vec![0, 2, 3, 4],
+            basis,
+            coeffs: vec![
+                (1, 0, 0, 0.42),
+                (2, 0, 0, -0.31),
+                (2, 0, 1, 0.67),
+                (2, 1, 1, 0.25),
+                (3, 0, 1, -0.55),
+                (3, 0, 2, 0.38),
+                (3, 1, 2, -0.44),
+                (3, 2, 2, 0.19),
+            ],
+            rho_before: 0.8,
+            rho_after: 0.01,
+        };
+        assert!(shear.is_active());
+        assert!(!shear.is_identity());
+
+        let z = [0.65_f64, -1.2, -0.48, 0.91, -0.33];
+        let w = shear.forward(&z);
+        let z_rt = shear.inverse(&w);
+        for j in 0..5 {
+            assert!(
+                (z[j] - z_rt[j]).abs() < 1e-12,
+                "roundtrip mismatch at {j}: {} vs {}",
+                z[j],
+                z_rt[j]
+            );
+        }
+
+        // Exact VJP check against central finite differences.
+        let g_w = [0.7_f64, -0.5, 1.1, -0.8, 0.4];
+        let g_z = shear.vjp(&z, &g_w);
+        let eps = 1e-6;
+        for j in 0..5 {
+            let mut zp = z;
+            let mut zm = z;
+            zp[j] += eps;
+            zm[j] -= eps;
+            let wp = shear.forward(&zp);
+            let wm = shear.forward(&zm);
+            let fp: f64 = wp.iter().zip(g_w.iter()).map(|(a, b)| a * b).sum();
+            let fm: f64 = wm.iter().zip(g_w.iter()).map(|(a, b)| a * b).sum();
+            let fd = (fp - fm) / (2.0 * eps);
+            assert!(
+                (g_z[j] - fd).abs() < 1e-8,
+                "VJP mismatch at {j}: analytic={} vs fd={fd}",
+                g_z[j]
+            );
+        }
+    }
+
+    struct Rotated3dParabola {
+        alpha: f64,
+    }
+
+    impl DensityEvaluator for Rotated3dParabola {
+        fn dim(&self) -> usize {
+            3
+        }
+        fn log_density(&mut self, th: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+            let inv_s2 = 2.0_f64.sqrt().recip();
+            let x1 = inv_s2 * (th[0] + th[1]);
+            let r = th[2] - self.alpha * x1 * x1;
+            Ok(EvalOutcome::Finite(
+                -0.5 * th[0] * th[0] - 0.5 * th[1] * th[1] - 0.5 * r * r,
+            ))
+        }
+    }
+
+    impl GradEvaluator for Rotated3dParabola {
+        fn log_density_grad(
+            &mut self,
+            th: &[f64],
+            g: &mut [f64],
+        ) -> Result<EvalOutcome<f64>, OracleError> {
+            let inv_s2 = 2.0_f64.sqrt().recip();
+            let x1 = inv_s2 * (th[0] + th[1]);
+            let r = th[2] - self.alpha * x1 * x1;
+            let dr_dx = -2.0 * self.alpha * x1 * inv_s2;
+            g[0] = -th[0] - r * dr_dx;
+            g[1] = -th[1] - r * dr_dx;
+            g[2] = -r;
+            Ok(EvalOutcome::Finite(
+                -0.5 * th[0] * th[0] - 0.5 * th[1] * th[1] - 0.5 * r * r,
+            ))
+        }
+    }
+
+    #[test]
+    fn quadratic_shear_recovers_exact_rotated_3d_parabola() {
+        let mut target = Rotated3dParabola { alpha: 3.0 };
+        let mut eval = CountingEval::new(&mut target);
+        let funnel = FunnelTransform::identity(3);
+        let affine = AffineWhitening::identity(3);
+        let shear = try_fit_quadratic_shear(&mut eval, &funnel, &affine, 42, None)
+            .expect("try_fit_quadratic_shear");
+        assert!(
+            shear.is_active(),
+            "expected shear active on rotated 3D parabola"
+        );
+        assert!(
+            shear.rho_after < 1e-3,
+            "expected near-exact flattening (rho_after < 1e-3), got {}",
+            shear.rho_after
+        );
+    }
+
+    struct Rosenbrock5Pair10d {
+        b: f64,
+    }
+
+    impl DensityEvaluator for Rosenbrock5Pair10d {
+        fn dim(&self) -> usize {
+            10
+        }
+        fn log_density(&mut self, th: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+            let mut lp = 0.0;
+            for k in 0..5 {
+                let x0 = th[2 * k];
+                let x1 = th[2 * k + 1];
+                let r = x1 - x0 * x0;
+                lp += -0.5 * (x0 - 1.0).powi(2) - self.b * r * r;
+            }
+            Ok(EvalOutcome::Finite(lp))
+        }
+    }
+
+    impl GradEvaluator for Rosenbrock5Pair10d {
+        fn log_density_grad(
+            &mut self,
+            th: &[f64],
+            g: &mut [f64],
+        ) -> Result<EvalOutcome<f64>, OracleError> {
+            let mut lp = 0.0;
+            for k in 0..5 {
+                let x0 = th[2 * k];
+                let x1 = th[2 * k + 1];
+                let r = x1 - x0 * x0;
+                lp += -0.5 * (x0 - 1.0).powi(2) - self.b * r * r;
+                g[2 * k] = -(x0 - 1.0) + 4.0 * self.b * x0 * r;
+                g[2 * k + 1] = -2.0 * self.b * r;
+            }
+            Ok(EvalOutcome::Finite(lp))
+        }
+    }
+
+    #[test]
+    fn quadratic_shear_recovers_5pair_10d_rosenbrock() {
+        let mut target = Rosenbrock5Pair10d { b: 50.0 };
+        let desc = make_desc(10);
+        let tf = build_frozen_transform(&mut target, &desc, 42, &Phase1Options::default())
+            .expect("build_frozen_transform");
+        assert!(
+            tf.shear.is_active(),
+            "expected shear active on 5-pair 10D Rosenbrock"
+        );
+        assert!(
+            tf.shear.rho_after < 1e-3,
+            "expected near-exact flattening (rho_after < 1e-3) on 5-pair 10D Rosenbrock, got {}",
+            tf.shear.rho_after
         );
     }
 }
