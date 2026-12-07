@@ -1526,6 +1526,7 @@ impl CascadeMdn {
     }
 
     /// Batched GEMM evaluation of exact unstandardized `log q(theta[idx] | y[idx])` for indexed pairs.
+    #[allow(clippy::too_many_lines)]
     fn log_density_pairs(&self, all_y: &[f64], all_theta: &[f64], indices: &[usize]) -> Vec<f64> {
         let n = indices.len();
         if n == 0 {
@@ -1850,18 +1851,29 @@ impl CascadeMdn {
 /// Clamp scale for affine coupling log-scales `s_k = FLOW_LOG_SCALE_BOUND * tanh(s_raw / FLOW_LOG_SCALE_BOUND)`.
 const FLOW_LOG_SCALE_BOUND: f64 = 2.0;
 
-/// Number of bins `K` for 1D Rational-Quadratic Spline (RQS) coupling (Durkan et al. 2019).
+/// Number of bins `K` for newly trained 1D Rational-Quadratic Spline (RQS) coupling (Durkan et al. 2019).
 const RQS_BINS: usize = 10;
-/// Tail boundary `B` for RQS coupling (`[-B, B]` with linear identity tails outside).
+/// Maximum supported RQS bin count for stack-resident spline evaluation (supports legacy 8-bin, current 10-bin, up to 16-bin).
+const RQS_MAX_BINS: usize = 16;
+/// Tail boundary `B` for newly trained RQS coupling (`[-B, B]` with linear identity tails outside).
 const RQS_BOUND: f64 = 5.0;
+/// Legacy v0.1.x RQS bin count used when deserializing payloads without explicit `rqs_bins`.
+const LEGACY_RQS_BINS: usize = 8;
+/// Legacy v0.1.x RQS tail boundary used when deserializing payloads without explicit `rqs_bound`.
+const LEGACY_RQS_BOUND: f64 = 3.5;
 /// Minimum spline bin width.
 const RQS_MIN_BIN_WIDTH: f64 = 1e-3;
 /// Minimum spline bin height.
 const RQS_MIN_BIN_HEIGHT: f64 = 1e-3;
 /// Minimum knot derivative.
 const RQS_MIN_DERIVATIVE: f64 = 1e-3;
-/// Raw MLP outputs per transformed coordinate for RQS: `K` width logits + `K` height logits + `K - 1` interior derivative logits.
-const RQS_PARAMS_PER_DIM: usize = 3 * RQS_BINS - 1;
+/// Raw MLP outputs per transformed coordinate for a given RQS bin count `k`: `3k - 1`.
+#[inline]
+const fn rqs_params_per_dim(n_bins: usize) -> usize {
+    3 * n_bins - 1
+}
+/// Raw MLP outputs per transformed coordinate for newly trained RQS flows.
+const RQS_PARAMS_PER_DIM: usize = rqs_params_per_dim(RQS_BINS);
 
 const fn default_use_rqs() -> bool {
     true
@@ -1874,27 +1886,27 @@ fn rqs_sp_offset() -> f64 {
 
 /// Unpacked stack-resident 1D Rational-Quadratic Spline knot parameters.
 struct RqsKnots {
-    p_w: [f64; RQS_BINS],
-    p_h: [f64; RQS_BINS],
-    widths: [f64; RQS_BINS],
-    heights: [f64; RQS_BINS],
-    x_knots: [f64; RQS_BINS + 1],
-    y_knots: [f64; RQS_BINS + 1],
-    derivs: [f64; RQS_BINS + 1],
+    p_w: [f64; RQS_MAX_BINS],
+    p_h: [f64; RQS_MAX_BINS],
+    widths: [f64; RQS_MAX_BINS],
+    heights: [f64; RQS_MAX_BINS],
+    x_knots: [f64; RQS_MAX_BINS + 1],
+    y_knots: [f64; RQS_MAX_BINS + 1],
+    derivs: [f64; RQS_MAX_BINS + 1],
 }
 
-fn rqs_unpack_knots(raw: &[f64]) -> RqsKnots {
-    let raw_w = &raw[0..RQS_BINS];
-    let raw_h = &raw[RQS_BINS..2 * RQS_BINS];
-    let raw_d = &raw[2 * RQS_BINS..RQS_PARAMS_PER_DIM];
+fn rqs_unpack_knots_with(raw: &[f64], n_bins: usize, bound: f64) -> RqsKnots {
+    let raw_w = &raw[0..n_bins];
+    let raw_h = &raw[n_bins..2 * n_bins];
+    let raw_d = &raw[2 * n_bins..rqs_params_per_dim(n_bins)];
 
     let max_w = raw_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let max_h = raw_h.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let mut p_w = [0.0; RQS_BINS];
-    let mut p_h = [0.0; RQS_BINS];
+    let mut p_w = [0.0; RQS_MAX_BINS];
+    let mut p_h = [0.0; RQS_MAX_BINS];
     let mut sum_w = 0.0;
     let mut sum_h = 0.0;
-    for i in 0..RQS_BINS {
+    for i in 0..n_bins {
         let ew = (raw_w[i] - max_w).exp();
         let eh = (raw_h[i] - max_h).exp();
         p_w[i] = ew;
@@ -1904,16 +1916,16 @@ fn rqs_unpack_knots(raw: &[f64]) -> RqsKnots {
     }
     let inv_sw = 1.0 / sum_w;
     let inv_sh = 1.0 / sum_h;
-    let w_avail = 2.0 * RQS_BOUND - (RQS_BINS as f64) * RQS_MIN_BIN_WIDTH;
-    let h_avail = 2.0 * RQS_BOUND - (RQS_BINS as f64) * RQS_MIN_BIN_HEIGHT;
+    let w_avail = 2.0 * bound - (n_bins as f64) * RQS_MIN_BIN_WIDTH;
+    let h_avail = 2.0 * bound - (n_bins as f64) * RQS_MIN_BIN_HEIGHT;
 
-    let mut widths = [0.0; RQS_BINS];
-    let mut heights = [0.0; RQS_BINS];
-    let mut x_knots = [0.0; RQS_BINS + 1];
-    let mut y_knots = [0.0; RQS_BINS + 1];
-    x_knots[0] = -RQS_BOUND;
-    y_knots[0] = -RQS_BOUND;
-    for i in 0..RQS_BINS {
+    let mut widths = [0.0; RQS_MAX_BINS];
+    let mut heights = [0.0; RQS_MAX_BINS];
+    let mut x_knots = [0.0; RQS_MAX_BINS + 1];
+    let mut y_knots = [0.0; RQS_MAX_BINS + 1];
+    x_knots[0] = -bound;
+    y_knots[0] = -bound;
+    for i in 0..n_bins {
         p_w[i] *= inv_sw;
         p_h[i] *= inv_sh;
         widths[i] = RQS_MIN_BIN_WIDTH + w_avail * p_w[i];
@@ -1921,12 +1933,12 @@ fn rqs_unpack_knots(raw: &[f64]) -> RqsKnots {
         x_knots[i + 1] = x_knots[i] + widths[i];
         y_knots[i + 1] = y_knots[i] + heights[i];
     }
-    x_knots[RQS_BINS] = RQS_BOUND;
-    y_knots[RQS_BINS] = RQS_BOUND;
+    x_knots[n_bins] = bound;
+    y_knots[n_bins] = bound;
 
     let c_sp = rqs_sp_offset();
-    let mut derivs = [1.0; RQS_BINS + 1];
-    for m in 1..RQS_BINS {
+    let mut derivs = [1.0; RQS_MAX_BINS + 1];
+    for m in 1..n_bins {
         derivs[m] = RQS_MIN_DERIVATIVE + softplus(raw_d[m - 1] + c_sp);
     }
 
@@ -1942,9 +1954,9 @@ fn rqs_unpack_knots(raw: &[f64]) -> RqsKnots {
 }
 
 #[inline]
-fn rqs_find_bin(val: f64, knots: &[f64; RQS_BINS + 1]) -> usize {
+fn rqs_find_bin(val: f64, knots: &[f64], n_bins: usize) -> usize {
     let mut lo = 0_usize;
-    let mut hi = RQS_BINS - 1;
+    let mut hi = n_bins - 1;
     while lo < hi {
         let mid = usize::midpoint(lo, hi + 1);
         if val >= knots[mid] {
@@ -1956,13 +1968,13 @@ fn rqs_find_bin(val: f64, knots: &[f64; RQS_BINS + 1]) -> usize {
     lo
 }
 
-/// Forward 1D monotonic RQS transform `x -> (y, log |dy/dx|)` with identity tails outside `[-B, B]`.
-fn rqs_forward_1d(x: f64, raw: &[f64]) -> (f64, f64) {
-    if !(-RQS_BOUND..RQS_BOUND).contains(&x) {
+/// Forward 1D monotonic RQS transform `x -> (y, log |dy/dx|)` with identity tails outside `[-bound, bound]`.
+fn rqs_forward_1d_with(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
+    if !(-bound..bound).contains(&x) {
         return (x, 0.0);
     }
-    let kn = rqs_unpack_knots(raw);
-    let k = rqs_find_bin(x, &kn.x_knots);
+    let kn = rqs_unpack_knots_with(raw, n_bins, bound);
+    let k = rqs_find_bin(x, &kn.x_knots, n_bins);
     let w = kn.widths[k];
     let h = kn.heights[k];
     let s = h / w;
@@ -1982,13 +1994,18 @@ fn rqs_forward_1d(x: f64, raw: &[f64]) -> (f64, f64) {
     (y, log_deriv)
 }
 
+#[cfg(test)]
+fn rqs_forward_1d(x: f64, raw: &[f64]) -> (f64, f64) {
+    rqs_forward_1d_with(x, raw, RQS_BINS, RQS_BOUND)
+}
+
 /// Exact analytic inverse 1D monotonic RQS transform `y -> (x, log |dy/dx|)` via the quadratic formula.
-fn rqs_inverse_1d(y: f64, raw: &[f64]) -> (f64, f64) {
-    if !(-RQS_BOUND..RQS_BOUND).contains(&y) {
+fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
+    if !(-bound..bound).contains(&y) {
         return (y, 0.0);
     }
-    let kn = rqs_unpack_knots(raw);
-    let k = rqs_find_bin(y, &kn.y_knots);
+    let kn = rqs_unpack_knots_with(raw, n_bins, bound);
+    let k = rqs_find_bin(y, &kn.y_knots, n_bins);
     let w = kn.widths[k];
     let h = kn.heights[k];
     let s = h / w;
@@ -2012,15 +2029,29 @@ fn rqs_inverse_1d(y: f64, raw: &[f64]) -> (f64, f64) {
     (x, log_deriv)
 }
 
-/// Exact reverse-mode derivative of 1D RQS w.r.t. `x` (returned) and `raw[0..RQS_PARAMS_PER_DIM]`
+#[cfg(test)]
+fn rqs_inverse_1d(y: f64, raw: &[f64]) -> (f64, f64) {
+    rqs_inverse_1d_with(y, raw, RQS_BINS, RQS_BOUND)
+}
+
+/// Exact reverse-mode derivative of 1D RQS w.r.t. `x` (returned) and `raw[0..3*n_bins-1]`
 /// (written into `d_raw`), given upstream `gy = dL/dy` and `g_ld = dL/d(log |dy/dx|)`.
-fn rqs_backward_1d(x: f64, raw: &[f64], gy: f64, g_ld: f64, d_raw: &mut [f64]) -> f64 {
-    if !(-RQS_BOUND..RQS_BOUND).contains(&x) {
-        d_raw[..RQS_PARAMS_PER_DIM].fill(0.0);
+fn rqs_backward_1d_with(
+    x: f64,
+    raw: &[f64],
+    n_bins: usize,
+    bound: f64,
+    gy: f64,
+    g_ld: f64,
+    d_raw: &mut [f64],
+) -> f64 {
+    let n_params = rqs_params_per_dim(n_bins);
+    if !(-bound..bound).contains(&x) {
+        d_raw[..n_params].fill(0.0);
         return gy;
     }
-    let kn = rqs_unpack_knots(raw);
-    let k = rqs_find_bin(x, &kn.x_knots);
+    let kn = rqs_unpack_knots_with(raw, n_bins, bound);
+    let k = rqs_find_bin(x, &kn.x_knots, n_bins);
     let w = kn.widths[k];
     let h = kn.heights[k];
     let s = h / w;
@@ -2071,10 +2102,10 @@ fn rqs_backward_1d(x: f64, raw: &[f64], gy: f64, g_ld: f64, d_raw: &mut [f64]) -
     let bar_wk = -bar_s * (h / (w * w)) - bar_xi * (xi / w);
 
     // 6. Softmax pullback for widths and heights.
-    let w_avail = 2.0 * RQS_BOUND - (RQS_BINS as f64) * RQS_MIN_BIN_WIDTH;
-    let h_avail = 2.0 * RQS_BOUND - (RQS_BINS as f64) * RQS_MIN_BIN_HEIGHT;
-    let mut bar_pw = [0.0; RQS_BINS];
-    let mut bar_ph = [0.0; RQS_BINS];
+    let w_avail = 2.0 * bound - (n_bins as f64) * RQS_MIN_BIN_WIDTH;
+    let h_avail = 2.0 * bound - (n_bins as f64) * RQS_MIN_BIN_HEIGHT;
+    let mut bar_pw = [0.0; RQS_MAX_BINS];
+    let mut bar_ph = [0.0; RQS_MAX_BINS];
     for j in 0..k {
         bar_pw[j] = w_avail * bar_xk;
         bar_ph[j] = h_avail * bar_yk;
@@ -2084,28 +2115,33 @@ fn rqs_backward_1d(x: f64, raw: &[f64], gy: f64, g_ld: f64, d_raw: &mut [f64]) -
 
     let mut dot_w = 0.0;
     let mut dot_h = 0.0;
-    for j in 0..RQS_BINS {
+    for j in 0..n_bins {
         dot_w += kn.p_w[j] * bar_pw[j];
         dot_h += kn.p_h[j] * bar_ph[j];
     }
-    for j in 0..RQS_BINS {
+    for j in 0..n_bins {
         d_raw[j] = kn.p_w[j] * (bar_pw[j] - dot_w);
-        d_raw[RQS_BINS + j] = kn.p_h[j] * (bar_ph[j] - dot_h);
+        d_raw[n_bins + j] = kn.p_h[j] * (bar_ph[j] - dot_h);
     }
 
     // 7. Softplus pullback for interior knot derivatives d_1 .. d_{K-1}.
-    let raw_d = &raw[2 * RQS_BINS..RQS_PARAMS_PER_DIM];
-    let d_raw_d = &mut d_raw[2 * RQS_BINS..RQS_PARAMS_PER_DIM];
+    let raw_d = &raw[2 * n_bins..n_params];
+    let d_raw_d = &mut d_raw[2 * n_bins..n_params];
     d_raw_d.fill(0.0);
     let c_sp = rqs_sp_offset();
     if k >= 1 {
         d_raw_d[k - 1] += bar_d0 * sigmoid(raw_d[k - 1] + c_sp);
     }
-    if k + 1 < RQS_BINS {
+    if k + 1 < n_bins {
         d_raw_d[k] += bar_d1 * sigmoid(raw_d[k] + c_sp);
     }
 
     dx
+}
+
+#[cfg(test)]
+fn rqs_backward_1d(x: f64, raw: &[f64], gy: f64, g_ld: f64, d_raw: &mut [f64]) -> f64 {
+    rqs_backward_1d_with(x, raw, RQS_BINS, RQS_BOUND, gy, g_ld, d_raw)
 }
 
 /// Hyperparameters for training [`CascadeFlow`].
@@ -2583,12 +2619,146 @@ impl FlowBatchScratch {
     }
 }
 
+#[derive(Deserialize)]
+struct CascadeFlowWire {
+    d_y: usize,
+    d_theta: usize,
+    n_blocks: usize,
+    hidden_dim: usize,
+    #[serde(default)]
+    use_rqs: bool,
+    #[serde(default)]
+    rqs_bins: Option<usize>,
+    #[serde(default)]
+    rqs_bound: Option<f64>,
+    mu_y: Vec<f64>,
+    sd_y: Vec<f64>,
+    mu_th: Vec<f64>,
+    sd_th: Vec<f64>,
+    log_det_sd_th: f64,
+    blocks: Vec<CouplingBlock>,
+}
+
+impl TryFrom<CascadeFlowWire> for CascadeFlow {
+    type Error = String;
+
+    #[allow(clippy::too_many_lines)]
+    fn try_from(wire: CascadeFlowWire) -> Result<Self, Self::Error> {
+        if wire.d_y == 0 || wire.d_theta == 0 || wire.hidden_dim == 0 {
+            return Err("CascadeFlow dimensions must be positive".to_owned());
+        }
+        if wire.blocks.len() != wire.n_blocks {
+            return Err(format!(
+                "CascadeFlow block count mismatch: n_blocks={}, blocks.len()={}",
+                wire.n_blocks,
+                wire.blocks.len()
+            ));
+        }
+        if wire.mu_y.len() != wire.d_y
+            || wire.sd_y.len() != wire.d_y
+            || wire.mu_th.len() != wire.d_theta
+            || wire.sd_th.len() != wire.d_theta
+        {
+            return Err("CascadeFlow standardization vector length mismatch".to_owned());
+        }
+        if !wire.mu_y.iter().all(|v| v.is_finite())
+            || !wire.mu_th.iter().all(|v| v.is_finite())
+            || !wire.sd_y.iter().all(|v| v.is_finite() && *v > 0.0)
+            || !wire.sd_th.iter().all(|v| v.is_finite() && *v > 0.0)
+            || !wire.log_det_sd_th.is_finite()
+        {
+            return Err(
+                "CascadeFlow standardization parameters must be finite and positive".to_owned(),
+            );
+        }
+        let rqs_bins = wire.rqs_bins.unwrap_or(LEGACY_RQS_BINS);
+        let rqs_bound = wire.rqs_bound.unwrap_or(LEGACY_RQS_BOUND);
+        if wire.use_rqs {
+            if !(2..=RQS_MAX_BINS).contains(&rqs_bins) {
+                return Err(format!(
+                    "CascadeFlow rqs_bins={rqs_bins} out of supported range 2..={RQS_MAX_BINS}"
+                ));
+            }
+            let min_span = (rqs_bins as f64) * RQS_MIN_BIN_WIDTH.max(RQS_MIN_BIN_HEIGHT);
+            if !rqs_bound.is_finite() || rqs_bound <= 0.0 || 2.0 * rqs_bound <= min_span {
+                return Err(format!(
+                    "CascadeFlow rqs_bound={rqs_bound} invalid for rqs_bins={rqs_bins}"
+                ));
+            }
+        }
+        let d_ctx = 2 * wire.d_y;
+        let h = wire.hidden_dim;
+        for (b_idx, blk) in wire.blocks.iter().enumerate() {
+            if blk.trans_idx.is_empty()
+                || blk.fixed_idx.iter().any(|&i| i >= wire.d_theta)
+                || blk.trans_idx.iter().any(|&i| i >= wire.d_theta)
+            {
+                return Err(format!(
+                    "CascadeFlow block {b_idx} has invalid coupling indices"
+                ));
+            }
+            if !blk.rot.is_empty() && blk.rot.len() != wire.d_theta * wire.d_theta {
+                return Err(format!(
+                    "CascadeFlow block {b_idx} rotation length mismatch: {}",
+                    blk.rot.len()
+                ));
+            }
+            let expected_in = blk.fixed_idx.len() + d_ctx;
+            if blk.l0.in_dim != expected_in
+                || blk.l0.out_dim != h
+                || blk.l0.w.len() != expected_in * h
+                || blk.l0.b.len() != h
+            {
+                return Err(format!("CascadeFlow block {b_idx} l0 shape mismatch"));
+            }
+            if blk.l1.in_dim != h
+                || blk.l1.out_dim != h
+                || blk.l1.w.len() != h * h
+                || blk.l1.b.len() != h
+            {
+                return Err(format!("CascadeFlow block {b_idx} l1 shape mismatch"));
+            }
+            let expected_out = if wire.use_rqs {
+                rqs_params_per_dim(rqs_bins) * blk.trans_idx.len()
+            } else {
+                2 * blk.trans_idx.len()
+            };
+            if blk.l_out.in_dim != h
+                || blk.l_out.out_dim != expected_out
+                || blk.l_out.w.len() != h * expected_out
+                || blk.l_out.b.len() != expected_out
+            {
+                return Err(format!(
+                    "CascadeFlow block {b_idx} l_out shape mismatch: expected out_dim={expected_out}, got {}",
+                    blk.l_out.out_dim
+                ));
+            }
+        }
+        Ok(Self {
+            d_y: wire.d_y,
+            d_theta: wire.d_theta,
+            n_blocks: wire.n_blocks,
+            hidden_dim: wire.hidden_dim,
+            use_rqs: wire.use_rqs,
+            rqs_bins,
+            rqs_bound,
+            mu_y: wire.mu_y,
+            sd_y: wire.sd_y,
+            mu_th: wire.mu_th,
+            sd_th: wire.sd_th,
+            log_det_sd_th: wire.log_det_sd_th,
+            blocks: wire.blocks,
+        })
+    }
+}
+
 /// Fitted conditional `RealNVP` affine coupling normalizing flow (`CascadeFlow`).
 ///
 /// Maps standardized parameters `theta_std` bijectively to `z ~ N(0, I)` conditioned on
 /// context features `x = [y_std, signed_log1p(y_std)]` with exact analytic forward, inverse,
 /// and log-det Jacobian. 100% WASM-clean.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "CascadeFlowWire")]
 pub struct CascadeFlow {
     d_y: usize,
     d_theta: usize,
@@ -2596,6 +2766,8 @@ pub struct CascadeFlow {
     hidden_dim: usize,
     #[serde(default)]
     use_rqs: bool,
+    rqs_bins: usize,
+    rqs_bound: f64,
     mu_y: Vec<f64>,
     sd_y: Vec<f64>,
     mu_th: Vec<f64>,
@@ -2732,9 +2904,11 @@ impl CascadeFlow {
 
             let n_tr = blk.trans_idx.len();
             if self.use_rqs {
+                let stride = rqs_params_per_dim(self.rqs_bins);
                 for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                    let raw = &cache.out[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                    let (y_val, ld) = rqs_forward_1d(cache.u_in[ti], raw);
+                    let raw = &cache.out[k * stride..(k + 1) * stride];
+                    let (y_val, ld) =
+                        rqs_forward_1d_with(cache.u_in[ti], raw, self.rqs_bins, self.rqs_bound);
                     ws.u_cur[ti] = y_val;
                     log_det += ld;
                 }
@@ -2816,10 +2990,15 @@ impl CascadeFlow {
                     let u_cur_row = &mut bws.u_cur[row * d..(row + 1) * d];
                     let mut ld = 0.0;
                     if self.use_rqs {
+                        let stride = rqs_params_per_dim(self.rqs_bins);
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                            let raw =
-                                &out_row[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                            let (y_val, ld_k) = rqs_forward_1d(u_in_row[ti], raw);
+                            let raw = &out_row[k * stride..(k + 1) * stride];
+                            let (y_val, ld_k) = rqs_forward_1d_with(
+                                u_in_row[ti],
+                                raw,
+                                self.rqs_bins,
+                                self.rqs_bound,
+                            );
                             u_cur_row[ti] = y_val;
                             ld += ld_k;
                         }
@@ -2954,9 +3133,11 @@ impl CascadeFlow {
                 let u_cur_row = &mut bws.u_cur[row * d..(row + 1) * d];
                 let mut ld = 0.0;
                 if self.use_rqs {
+                    let stride = rqs_params_per_dim(self.rqs_bins);
                     for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                        let raw = &out_row[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                        let (y_val, ld_k) = rqs_forward_1d(u_in_row[ti], raw);
+                        let raw = &out_row[k * stride..(k + 1) * stride];
+                        let (y_val, ld_k) =
+                            rqs_forward_1d_with(u_in_row[ti], raw, self.rqs_bins, self.rqs_bound);
                         u_cur_row[ti] = y_val;
                         ld += ld_k;
                     }
@@ -3012,12 +3193,20 @@ impl CascadeFlow {
                 let du_row = &bws.du[row * d..(row + 1) * d];
                 let du_prev_row = &mut bws.du_prev[row * d..(row + 1) * d];
                 if self.use_rqs {
+                    let stride = rqs_params_per_dim(self.rqs_bins);
                     for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                        let off = k * RQS_PARAMS_PER_DIM;
-                        let raw = &out_row[off..off + RQS_PARAMS_PER_DIM];
-                        let d_raw = &mut d_out_row[off..off + RQS_PARAMS_PER_DIM];
-                        du_prev_row[ti] =
-                            rqs_backward_1d(u_in_row[ti], raw, du_row[ti], -1.0, d_raw);
+                        let off = k * stride;
+                        let raw = &out_row[off..off + stride];
+                        let d_raw = &mut d_out_row[off..off + stride];
+                        du_prev_row[ti] = rqs_backward_1d_with(
+                            u_in_row[ti],
+                            raw,
+                            self.rqs_bins,
+                            self.rqs_bound,
+                            du_row[ti],
+                            -1.0,
+                            d_raw,
+                        );
                     }
                 } else {
                     for (k, &ti) in blk.trans_idx.iter().enumerate() {
@@ -3238,6 +3427,8 @@ impl CascadeFlow {
             n_blocks,
             hidden_dim: hidden,
             use_rqs,
+            rqs_bins: RQS_BINS,
+            rqs_bound: RQS_BOUND,
             mu_y,
             sd_y,
             mu_th,
@@ -3566,10 +3757,15 @@ impl CascadeFlow {
                     let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
                     let mut ld = 0.0;
                     if self.use_rqs {
+                        let stride = rqs_params_per_dim(self.rqs_bins);
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                            let raw =
-                                &out_row[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                            let (y_val, ld_k) = rqs_forward_1d(u_in_row[ti], raw);
+                            let raw = &out_row[k * stride..(k + 1) * stride];
+                            let (y_val, ld_k) = rqs_forward_1d_with(
+                                u_in_row[ti],
+                                raw,
+                                self.rqs_bins,
+                                self.rqs_bound,
+                            );
                             u_cur_row[ti] = y_val;
                             ld += ld_k;
                         }
@@ -3596,6 +3792,7 @@ impl CascadeFlow {
     }
 
     /// Batched GEMM evaluation of exact unstandardized `log q(theta[idx] | y[idx])` for indexed pairs.
+    #[allow(clippy::too_many_lines)]
     fn log_density_pairs(&self, all_y: &[f64], all_theta: &[f64], indices: &[usize]) -> Vec<f64> {
         let n = indices.len();
         if n == 0 {
@@ -3669,10 +3866,15 @@ impl CascadeFlow {
                     let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
                     let mut ld = 0.0;
                     if self.use_rqs {
+                        let stride = rqs_params_per_dim(self.rqs_bins);
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                            let raw =
-                                &out_row[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                            let (y_val, ld_k) = rqs_forward_1d(u_in_row[ti], raw);
+                            let raw = &out_row[k * stride..(k + 1) * stride];
+                            let (y_val, ld_k) = rqs_forward_1d_with(
+                                u_in_row[ti],
+                                raw,
+                                self.rqs_bins,
+                                self.rqs_bound,
+                            );
                             u_cur_row[ti] = y_val;
                             ld += ld_k;
                         }
@@ -3738,9 +3940,11 @@ impl CascadeFlow {
 
             let n_tr = blk.trans_idx.len();
             if self.use_rqs {
+                let stride = rqs_params_per_dim(self.rqs_bins);
                 for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                    let raw = &cache.out[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                    let (x_val, ld) = rqs_inverse_1d(ws.u_cur[ti], raw);
+                    let raw = &cache.out[k * stride..(k + 1) * stride];
+                    let (x_val, ld) =
+                        rqs_inverse_1d_with(ws.u_cur[ti], raw, self.rqs_bins, self.rqs_bound);
                     ws.u_cur[ti] = x_val;
                     log_det += ld;
                 }
@@ -3826,10 +4030,15 @@ impl CascadeFlow {
                     let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
                     let mut ld = 0.0;
                     if self.use_rqs {
+                        let stride = rqs_params_per_dim(self.rqs_bins);
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                            let raw =
-                                &out_row[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                            let (x_val, ld_k) = rqs_inverse_1d(u_cur_row[ti], raw);
+                            let raw = &out_row[k * stride..(k + 1) * stride];
+                            let (x_val, ld_k) = rqs_inverse_1d_with(
+                                u_cur_row[ti],
+                                raw,
+                                self.rqs_bins,
+                                self.rqs_bound,
+                            );
                             u_cur_row[ti] = x_val;
                             ld += ld_k;
                         }
@@ -4085,6 +4294,23 @@ fn optimize_ensemble_weights(
         return (vec![0.0; m_tot], f64::INFINITY);
     }
 
+    // Track the exact best single candidate on these same validation rows so pruning
+    // or finite EM iterations can never return a mixture worse than the best single member.
+    let mut best_single_m = 0_usize;
+    let mut best_single_nll = f64::INFINITY;
+    for (m, row) in log_densities.iter().enumerate() {
+        if valid[m] {
+            let single_nll = -row.iter().sum::<f64>() / (n_val as f64);
+            if single_nll.is_finite() && single_nll < best_single_nll {
+                best_single_nll = single_nll;
+                best_single_m = m;
+            }
+        }
+    }
+    if !best_single_nll.is_finite() {
+        return (vec![0.0; m_tot], f64::INFINITY);
+    }
+
     let mut w: Vec<f64> = valid
         .iter()
         .map(|&ok| if ok { 1.0 / (n_valid as f64) } else { 0.0 })
@@ -4176,7 +4402,7 @@ fn optimize_ensemble_weights(
         }
     }
 
-    // Evaluate exact held-out ensemble NLL.
+    // Evaluate exact held-out ensemble NLL and guard against returning a mixture worse than the best single candidate.
     let log_w: Vec<f64> = w
         .iter()
         .map(|&wm| if wm > 0.0 { wm.ln() } else { f64::NEG_INFINITY })
@@ -4193,7 +4419,13 @@ fn optimize_ensemble_weights(
         }
         nll_sum -= log_sum_exp(&terms);
     }
-    (w, nll_sum / (n_val as f64))
+    let ens_nll = nll_sum / (n_val as f64);
+    if !ens_nll.is_finite() || best_single_nll <= ens_nll {
+        w.fill(0.0);
+        w[best_single_m] = 1.0;
+        return (w, best_single_nll);
+    }
+    (w, ens_nll)
 }
 
 /// Automatically selected or validation-weighted ensemble conditional density estimator.
@@ -4329,6 +4561,12 @@ impl CascadeSbiAuto {
             let (flow, flow_sum) = flow_res?;
             let mdn_val_nll = mdn_sum.best_val_nll + mdn.log_det_sd_th();
             let flow_val_nll = flow_sum.best_val_nll + flow.log_det_sd_th();
+            if !flow_val_nll.is_finite() && !mdn_val_nll.is_finite() {
+                return Err(OracleError::DomainError {
+                    message: "CascadeSbiAuto::fit: no candidate produced a finite validation NLL"
+                        .to_owned(),
+                });
+            }
             let choose_flow = flow_val_nll.is_finite()
                 && (!mdn_val_nll.is_finite() || flow_val_nll < mdn_val_nll);
             let (model, selected_model, best_val_nll) = if choose_flow {
@@ -4508,22 +4746,40 @@ impl CascadeSbiAuto {
 
         let total_active = active_flows.len() + active_mdns.len();
         let dominant_is_flow = flow_weight_sum >= mdn_weight_sum;
+        if !ens_val_nll.is_finite() || total_active == 0 {
+            return Err(OracleError::DomainError {
+                message:
+                    "CascadeSbiAuto::fit: no candidate produced finite validation log-densities"
+                        .to_owned(),
+            });
+        }
 
-        let model = if total_active == 1 {
-            if let Some(f) = active_flows.into_iter().next() {
-                Self::Flow(Box::new(f))
-            } else if let Some(m) = active_mdns.into_iter().next() {
-                Self::Mdn(Box::new(m))
-            } else {
-                unreachable!("at least one candidate survives ensemble pruning")
+        let model = match total_active.cmp(&1) {
+            std::cmp::Ordering::Less => {
+                return Err(OracleError::DomainError {
+                    message:
+                        "CascadeSbiAuto::fit: no candidate produced finite validation log-densities"
+                            .to_owned(),
+                });
             }
-        } else {
-            Self::Ensemble {
+            std::cmp::Ordering::Equal => {
+                if let Some(f) = active_flows.into_iter().next() {
+                    Self::Flow(Box::new(f))
+                } else if let Some(m) = active_mdns.into_iter().next() {
+                    Self::Mdn(Box::new(m))
+                } else {
+                    return Err(OracleError::DomainError {
+                        message: "CascadeSbiAuto::fit: no candidate produced finite validation log-densities"
+                            .to_owned(),
+                    });
+                }
+            }
+            std::cmp::Ordering::Greater => Self::Ensemble {
                 weights: active_weights,
                 flows: active_flows,
                 mdns: active_mdns,
                 dominant_is_flow,
-            }
+            },
         };
 
         let selected_model = model.selected_model_name().to_owned();
@@ -6467,6 +6723,8 @@ mod tests {
             n_blocks: 3,
             hidden_dim: hidden,
             use_rqs: true,
+            rqs_bins: RQS_BINS,
+            rqs_bound: RQS_BOUND,
             mu_y: vec![0.0; d_y],
             sd_y: vec![1.0; d_y],
             mu_th: vec![0.0; d_th],
@@ -6885,5 +7143,145 @@ mod tests {
         let (_, ds_sum) = CascadeDeepSetSbi::fit(&sets, d_x, &train_th_sets, d_theta, &ds_cfg)
             .expect("DeepSet fit with n_sets=5 must not panic");
         assert_eq!(ds_sum.n_train, n_sets);
+    }
+
+    #[test]
+    fn legacy_8bin_rqs_flow_deserializes_and_runs_inference_and_rejects_bad_head_shape() {
+        let d_y = 2_usize;
+        let d_theta = 2_usize;
+        let hidden = 8_usize;
+        let d_ctx = 2 * d_y;
+        let mut rng = Substream::new(777, PhaseDomain::Pilot, 0, 0);
+        let legacy_stride = rqs_params_per_dim(LEGACY_RQS_BINS);
+        assert_eq!(legacy_stride, 23);
+
+        let mut blocks = Vec::new();
+        for b in 0..2 {
+            let (fixed_idx, trans_idx) = build_coupling_mask(d_theta, b);
+            let in_dim = fixed_idx.len() + d_ctx;
+            let out_dim = legacy_stride * trans_idx.len();
+            blocks.push(CouplingBlock {
+                fixed_idx,
+                trans_idx,
+                rot: Vec::new(),
+                l0: LinearLayer::new_xavier(in_dim, hidden, 1.0, &mut rng),
+                l1: LinearLayer::new_xavier(hidden, hidden, 0.5, &mut rng),
+                l_out: LinearLayer::new_xavier(hidden, out_dim, 0.05, &mut rng),
+            });
+        }
+
+        // Legacy payload omits `rqs_bins` and `rqs_bound` (v0.1.x 8-bin / 3.5-bound wire format).
+        let legacy_json = serde_json::json!({
+            "d_y": d_y,
+            "d_theta": d_theta,
+            "n_blocks": 2,
+            "hidden_dim": hidden,
+            "use_rqs": true,
+            "mu_y": vec![0.0; d_y],
+            "sd_y": vec![1.0; d_y],
+            "mu_th": vec![0.0; d_theta],
+            "sd_th": vec![1.0; d_theta],
+            "log_det_sd_th": 0.0,
+            "blocks": blocks,
+        });
+        let flow: CascadeFlow = serde_json::from_value(legacy_json)
+            .expect("legacy 8-bin RQS flow must deserialize cleanly");
+        assert_eq!(flow.rqs_bins, LEGACY_RQS_BINS);
+        assert!((flow.rqs_bound - LEGACY_RQS_BOUND).abs() < 1e-12);
+
+        let y = [0.2, -0.3];
+        let th = [0.4, -0.5];
+        let lq = flow.log_density(&y, &th).expect("legacy log_density");
+        assert!(lq.is_finite());
+        let (draws, draw_lqs) = flow.sample(&y, 16, 42).expect("legacy sample");
+        assert_eq!(draws.len(), 16 * d_theta);
+        assert!(draw_lqs.iter().all(|v| v.is_finite()));
+        for i in 0..16 {
+            let lq_check = flow
+                .log_density(&y, &draws[i * d_theta..(i + 1) * d_theta])
+                .expect("round-trip log_density");
+            assert!(
+                (lq_check - draw_lqs[i]).abs() < 1e-9,
+                "legacy 8-bin forward/inverse log_q mismatch: {lq_check} vs {}",
+                draw_lqs[i]
+            );
+        }
+
+        // A mismatched head width (e.g. claiming 10 bins with 23-output head) must fail on deserialize.
+        let bad_json = serde_json::json!({
+            "d_y": d_y,
+            "d_theta": d_theta,
+            "n_blocks": 2,
+            "hidden_dim": hidden,
+            "use_rqs": true,
+            "rqs_bins": 10,
+            "rqs_bound": 5.0,
+            "mu_y": vec![0.0; d_y],
+            "sd_y": vec![1.0; d_y],
+            "mu_th": vec![0.0; d_theta],
+            "sd_th": vec![1.0; d_theta],
+            "log_det_sd_th": 0.0,
+            "blocks": blocks,
+        });
+        assert!(
+            serde_json::from_value::<CascadeFlow>(bad_json).is_err(),
+            "mismatched RQS head shape must be rejected on deserialize"
+        );
+    }
+
+    #[test]
+    fn sbi_auto_fit_rejects_overflow_non_finite_candidates_and_never_worsens_val_nll() {
+        // N6 regression: 20 finite 1e308 targets trigger standardization overflow -> must return Err,
+        // never an empty Ensemble.
+        let n_overflow = 20_usize;
+        let train_y = vec![0.0_f64; n_overflow];
+        let train_theta_big = vec![1e308_f64; n_overflow];
+        let cfg = CascadeSbiAutoConfig {
+            max_epochs: 2,
+            hidden_dim: 8,
+            n_flow_blocks: 2,
+            n_components: 2,
+            seed: 40,
+        };
+        let err = CascadeSbiAuto::fit(&train_y, n_overflow, 1, &train_theta_big, 1, &cfg);
+        assert!(
+            err.is_err(),
+            "all non-finite candidates must return Err, not an empty Ensemble"
+        );
+
+        // N7 regression: constant observations, targets i/20, seed 40, 2 epochs -> returned model
+        // validation NLL must be <= best single candidate NLL on the exact same validation split.
+        let train_theta_lin: Vec<f64> = (0..n_overflow).map(|i| (i as f64) / 20.0).collect();
+        let (model, summary) =
+            CascadeSbiAuto::fit(&train_y, n_overflow, 1, &train_theta_lin, 1, &cfg)
+                .expect("valid small fit succeeds");
+        assert!(summary.best_val_nll.is_finite());
+        let (_, val_indices) = build_train_val_split(
+            n_overflow,
+            CascadeFlowConfig::default().val_fraction,
+            cfg.seed,
+        );
+        let mut model_nll = 0.0;
+        for &idx in &val_indices {
+            model_nll -= model
+                .log_density(&train_y[idx..=idx], &train_theta_lin[idx..=idx])
+                .expect("valid model log_density");
+        }
+        model_nll /= val_indices.len() as f64;
+        assert!(
+            (model_nll - summary.best_val_nll).abs() < 1e-9,
+            "summary.best_val_nll ({}) must match evaluated model val NLL ({model_nll})",
+            summary.best_val_nll
+        );
+        assert!(
+            model_nll <= summary.flow_val_nll.min(summary.mdn_val_nll) + 1e-9,
+            "returned model val NLL ({model_nll}) must not exceed best single candidate ({})",
+            summary.flow_val_nll.min(summary.mdn_val_nll)
+        );
+        // Also verify directly on optimize_ensemble_weights that a suboptimal mixture falls back.
+        let lps = vec![vec![-1.0, -1.0, -1.0, -1.0], vec![-1.2, -1.2, -1.2, -1.2]];
+        let (w, best_nll) = optimize_ensemble_weights(&lps, 0.02, 3);
+        assert!(best_nll <= 1.0 + 1e-12);
+        assert!((w[0] - 1.0).abs() < 1e-12);
     }
 }

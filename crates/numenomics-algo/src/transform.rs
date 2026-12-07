@@ -929,6 +929,29 @@ impl AffineWhitening {
 // T_qtm: Mode-Centered Ridge-Aligned Low-Rank Quadratic Shear on U_free
 // ============================================================================
 
+type ShearCoeffList = Vec<(usize, usize, usize, f64)>;
+
+fn deserialize_shear_coeffs<'de, D>(deserializer: D) -> Result<ShearCoeffList, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ShearCoeffWire {
+        Quad(usize, usize, usize, f64),
+        LegacyDiag(usize, usize, f64),
+    }
+
+    let raw = Vec::<ShearCoeffWire>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .map(|entry| match entry {
+            ShearCoeffWire::Quad(c, p, q, a) => (c, p, q, a),
+            ShearCoeffWire::LegacyDiag(c, p, a) => (c, p, p, a),
+        })
+        .collect())
+}
+
 /// Volume-preserving (`log|det DT_qtm| == 0`) full strictly-lower-triangular quadratic shear on
 /// post-affine `U_free`:
 /// `w_free = z_free + Q_free * delta(Q_free^T z_free)` where
@@ -942,7 +965,8 @@ pub struct QuadraticShear {
     /// Orthonormal ridge-aligned basis columns `Q_free` (`r <= 16` vectors of length `|U_free|`).
     pub basis: Vec<Vec<f64>>,
     /// Strictly lower-triangular shear entries `(c, p, q, coeff)` with `0 <= p <= q < c < r`,
-    /// contributing `coeff * v_p * v_q` to `delta_c`.
+    /// contributing `coeff * v_p * v_q` to `delta_c`. Also accepts legacy `(c, p, coeff)` triples.
+    #[serde(deserialize_with = "deserialize_shear_coeffs")]
     pub coeffs: Vec<(usize, usize, usize, f64)>,
     /// Baseline score-nonlinearity `rho_aff(T_aff)` before shear.
     pub rho_before: f64,
@@ -6521,6 +6545,24 @@ mod tests {
                 -0.5 * th[0] * th[0] - 0.5 * th[1] * th[1] - 0.5 * r * r,
             ))
         }
+    }
+
+    #[test]
+    fn quadratic_shear_deserializes_legacy_3tuple_format() {
+        let legacy_json = r#"{
+            "dim": 2,
+            "free_indices": [0, 1],
+            "basis": [[1.0, 0.0], [0.0, 1.0]],
+            "coeffs": [[1, 0, 0.75]],
+            "rho_before": 0.9,
+            "rho_after": 0.1
+        }"#;
+        let shear: QuadraticShear = serde_json::from_str(legacy_json)
+            .expect("legacy 3-tuple QuadraticShear must deserialize");
+        assert_eq!(shear.coeffs, vec![(1, 0, 0, 0.75)]);
+        assert!(shear.is_active());
+        let w = shear.forward(&[2.0, 1.0]);
+        assert!((w[0] - 2.0).abs() < 1e-12 && (w[1] - 4.0).abs() < 1e-12);
     }
 
     #[test]

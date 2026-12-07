@@ -254,6 +254,27 @@ struct Objective<'a, O: OptOracle + ?Sized> {
     exhausted: bool,
 }
 
+#[inline]
+fn upper_gap(best_f: f64, lower_bound: f64) -> f64 {
+    if !(best_f.is_finite() && lower_bound.is_finite()) {
+        return f64::INFINITY;
+    }
+    if best_f <= lower_bound {
+        return 0.0;
+    }
+    // Knuth TwoSum error-free transformation: `best_f - lower_bound == s + err` in exact real
+    // arithmetic (when `s` is finite), so stepping up by 1 ULP iff `err > 0` yields a strictly
+    // sound IEEE-754 upward-rounded optimality gap.
+    let b_neg = -lower_bound;
+    let s = best_f + b_neg;
+    if !s.is_finite() {
+        return f64::INFINITY;
+    }
+    let bb = s - best_f;
+    let err = (best_f - (s - bb)) + (b_neg - bb);
+    if err > 0.0 { s.next_up() } else { s }
+}
+
 impl<O: OptOracle + ?Sized> Objective<'_, O> {
     fn dim(&self) -> usize {
         self.lo.len()
@@ -264,7 +285,10 @@ impl<O: OptOracle + ?Sized> Objective<'_, O> {
     }
 
     fn gap_reached(&self) -> bool {
-        self.lower_bound.is_finite() && self.best_f - self.lower_bound <= self.target_gap
+        self.target_gap.is_finite()
+            && self.best_f.is_finite()
+            && self.lower_bound.is_finite()
+            && upper_gap(self.best_f, self.lower_bound) <= self.target_gap
     }
 
     fn check(&self) -> R<()> {
@@ -361,7 +385,7 @@ impl<O: OptOracle + ?Sized> Objective<'_, O> {
         }
         self.n_interval += 1;
         match self.oracle.eval_interval(lo, hi) {
-            Some((l, u)) if !l.is_nan() && l < f64::INFINITY => {
+            Some((l, u)) if !l.is_nan() && l < f64::INFINITY && (u.is_nan() || u >= l) => {
                 Some((l, if u.is_nan() { f64::INFINITY } else { u }))
             }
             _ => None,
@@ -1591,7 +1615,11 @@ impl BranchAndBound {
                 self.pruned_lb = self.pruned_lb.min(b);
                 continue;
             }
-            if obj.best_f - top.lb <= obj.target_gap {
+            if obj.target_gap.is_finite()
+                && obj.best_f.is_finite()
+                && top.lb.is_finite()
+                && upper_gap(obj.best_f, top.lb) <= obj.target_gap
+            {
                 break;
             }
             let Some(node) = self.heap.pop() else {
@@ -1824,22 +1852,24 @@ pub fn cascade_minimize<O: OptOracle + ?Sized>(
     let mut best_x = obj.best_x.clone();
     obj.clip(&mut best_x);
     let best_f = obj.best_f;
-    let lower_bound = if obj.lower_bound.is_finite() {
+    let lower_bound = if obj.lower_bound.is_finite() && best_f.is_finite() {
         obj.lower_bound.min(best_f.next_down().next_down())
+    } else if obj.lower_bound.is_finite() {
+        obj.lower_bound
     } else {
         f64::NEG_INFINITY
     };
-    let gap = if lower_bound.is_finite() {
-        best_f - lower_bound
-    } else {
-        f64::INFINITY
-    };
+    let gap = upper_gap(best_f, lower_bound);
+    let certified = best_f.is_finite()
+        && lower_bound.is_finite()
+        && config.target_gap.is_finite()
+        && gap <= config.target_gap;
     Ok(CascadeOptResult {
         best_x,
         best_f,
         lower_bound,
         gap,
-        certified: gap <= config.target_gap,
+        certified,
         n_evals: obj.n_evals,
         n_interval_evals: obj.n_interval,
         used_exact_gradient: obj.mode == GradMode::Exact,
@@ -2219,5 +2249,61 @@ mod tests {
         );
         assert!(res_seed.certified && res_seed.gap <= 1e-6, "{res_seed:?}");
         assert_eq!(res_seed.n_evals, 1);
+    }
+
+    #[test]
+    fn upward_rounded_gap_and_inverted_interval_soundness() {
+        struct LinOracle;
+        impl OptOracle for LinOracle {
+            fn eval_f(&mut self, x: &[f64]) -> f64 {
+                x[0]
+            }
+            fn eval_interval(&mut self, lo: &[f64], hi: &[f64]) -> Option<(f64, f64)> {
+                Some((lo[0], hi[0]))
+            }
+        }
+        struct InvertedOracle;
+        impl OptOracle for InvertedOracle {
+            fn eval_f(&mut self, x: &[f64]) -> f64 {
+                x[0]
+            }
+            fn eval_interval(&mut self, _lo: &[f64], _hi: &[f64]) -> Option<(f64, f64)> {
+                Some((1.0, 0.0))
+            }
+        }
+
+        // Upward-rounded gap: f(x) = x on [-2^-55, 1], initial_x = 1, target_gap = 1.0
+        // has true gap 1 + 2^-55 > 1.0 and must NOT certify; infinite target_gap with missing
+        // bound must also not certify.
+        let tiny_neg = -2.0_f64.powi(-55);
+        let mut cfg_gap = CascadeOptConfig::new(vec![tiny_neg], vec![1.0], 1);
+        cfg_gap.has_interval_oracle = true;
+        cfg_gap.max_interval_evals = 1;
+        cfg_gap.initial_x = Some(vec![1.0]);
+        cfg_gap.target_gap = 1.0;
+        let res_gap = cascade_minimize(&mut LinOracle, &cfg_gap).unwrap();
+        assert!(
+            !res_gap.certified && res_gap.gap > 1.0,
+            "downward-rounded gap falsely certified: {res_gap:?}"
+        );
+
+        let mut cfg_inf_gap = CascadeOptConfig::new(vec![0.0], vec![1.0], 10);
+        cfg_inf_gap.target_gap = f64::INFINITY;
+        let res_inf_gap = cascade_minimize(&mut LinOracle, &cfg_inf_gap).unwrap();
+        assert!(
+            !res_inf_gap.certified,
+            "infinite target_gap certified missing bound: {res_inf_gap:?}"
+        );
+
+        // Inverted interval (upper < lower) must reject the entire enclosure.
+        let mut cfg_inv = CascadeOptConfig::new(vec![0.0], vec![1.0], 1);
+        cfg_inv.has_interval_oracle = true;
+        cfg_inv.initial_x = Some(vec![1.0]);
+        cfg_inv.target_gap = 1e-8;
+        let res_inv = cascade_minimize(&mut InvertedOracle, &cfg_inv).unwrap();
+        assert!(
+            !res_inv.certified && !res_inv.lower_bound.is_finite(),
+            "inverted interval falsely certified: {res_inv:?}"
+        );
     }
 }

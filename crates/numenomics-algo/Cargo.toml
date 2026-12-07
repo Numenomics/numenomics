@@ -18,5 +18,8 @@ numenomics-diag = { path = "../numenomics-diag" }
 rayon = { workspace = true, optional = true }
 serde.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
