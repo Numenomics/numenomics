@@ -105,7 +105,9 @@ impl Default for HzPsisConfig {
 /// Analytic continuation of the Hurwitz zeta function `zeta(s, a)` for `s > 0`, `s != 1`, `a > 0`.
 ///
 /// Uses the Euler–Maclaurin summation identity (DLMF 25.11.43) with `N = 12` direct terms and
-/// 7 Bernoulli correction terms (`B_2..B_14`), matching `psis_theory.py::hurwitz_zeta`.
+/// 7 Bernoulli correction terms (`B_2..B_14`), matching `psis_theory.py::hurwitz_zeta`. Evaluates
+/// the integral power `(N + a)^(1 - s)` directly and accumulates the Euler–Maclaurin correction
+/// magnitudes in log space to avoid spurious underflow or `inf * 0` `NaN`s on extreme `(s, a)`.
 /// Returns `f64::NAN` for out-of-domain inputs (`s <= 0`, `s == 1`, `a <= 0`, or non-finite).
 #[must_use]
 pub fn hurwitz_zeta(s: f64, a: f64) -> f64 {
@@ -121,21 +123,38 @@ pub fn hurwitz_zeta(s: f64, a: f64) -> f64 {
     }
     #[allow(clippy::cast_precision_loss)]
     let na = a + (N as f64);
-    let inv_na2 = 1.0 / (na * na);
-    let base_pow = na.powf(-s);
-    let integral_term = (na * base_pow) / (s - 1.0);
-    let half_term = 0.5 * base_pow;
+    if !na.is_finite() {
+        return finite_sum;
+    }
+    let integral_term = na.powf(1.0 - s) / (s - 1.0);
+    let half_term = 0.5 * na.powf(-s);
 
+    // Accumulate Bernoulli correction terms in log space:
+    //   |T_r| = |c_r| * (s / na) * na^(-s) * prod_{j=1}^{r-1} ((s + 2j - 1) / na) * ((s + 2j) / na)
+    let ln_na = na.ln();
+    let mut log_mag = s.ln() - (s + 1.0) * ln_na;
     let mut em_sum = 0.0;
-    let mut poch = s;
-    let mut power = base_pow / na;
     for (r_idx, &c_r) in BERN_OVER_FACT.iter().enumerate() {
-        em_sum += c_r * poch * power;
+        if !log_mag.is_nan() {
+            let term = c_r * log_mag.exp();
+            if term != 0.0 {
+                em_sum += term;
+            }
+        }
         if r_idx + 1 < BERN_OVER_FACT.len() {
             #[allow(clippy::cast_precision_loss)]
             let r = (r_idx + 1) as f64;
-            poch *= (s + (2.0 * r - 1.0)) * (s + 2.0 * r);
-            power *= inv_na2;
+            let log_f1 = if s > 1e100 {
+                s.ln() - ln_na
+            } else {
+                (s + (2.0 * r - 1.0)).ln() - ln_na
+            };
+            let log_f2 = if s > 1e100 {
+                s.ln() - ln_na
+            } else {
+                (s + (2.0 * r)).ln() - ln_na
+            };
+            log_mag += log_f1 + log_f2;
         }
     }
     finite_sum + integral_term + half_term + em_sum
@@ -229,6 +248,25 @@ pub fn hurwitz_zero_offset_fast(k: f64) -> Option<f64> {
     Some(((1.0 - k) * g).clamp(1e-14, 0.5))
 }
 
+/// Numerically stable `SNR^2 / (1 + SNR^2)` for `SNR = num / den` (`num >= 0`, `den > 0`),
+/// computed as `(num / hypot(num, den))^2` so extreme `c_reg` never overflows `SNR^2` into `NaN`.
+#[inline]
+fn stable_snr_blend(num: f64, den: f64) -> f64 {
+    let num = num.max(0.0);
+    if num == 0.0 {
+        return 0.0;
+    }
+    if den <= 0.0 {
+        return 1.0;
+    }
+    let h = num.hypot(den);
+    if !h.is_finite() || h == 0.0 {
+        return if num >= den { 1.0 } else { 0.0 };
+    }
+    let r = num / h;
+    r * r
+}
+
 /// Compute Paper 14 Algorithm 1's SE-regularized Hurwitz-zeta plotting-position offset
 /// `delta_reg(k_hat, M)` and effective GPD evaluation shape `k_eval = min(k_hat, k_eval_cap)`.
 ///
@@ -261,11 +299,15 @@ pub fn hz_psis_offset(
         hurwitz_zero_offset_fast(k_eff)
     }
     .unwrap_or(0.5);
-    let snr = (1.0 - k_hat).max(0.0) / (c_reg * se_k);
-    let lam = (snr * snr) / (1.0 + snr * snr);
+    let lam = stable_snr_blend((1.0 - k_hat).max(0.0), c_reg * se_k);
     let delta_reg = (0.5 * (1.0 - lam) + lam * d_star).clamp(1e-14, 0.5);
     let k_eval = k_hat.min(k_eval_cap);
     (delta_reg, k_eval)
+}
+
+/// Legacy default for `HzPsisResult::delta_used` when deserializing pre-Algorithm-1 JSON.
+const fn default_delta_used() -> f64 {
+    0.5
 }
 
 /// Consumer policy when all importance weights (or upper-tail exceedances) are tied.
@@ -304,6 +346,7 @@ pub struct HzPsisResult {
     pub tail_len: usize,
     /// Plotting-position offset `delta` applied in Paper 14 Algorithm 1 (`delta_reg` on
     /// `0 < k_hat < 1` under `SeReg`, or `0.5` for midpoint / boundary / tied fallbacks).
+    #[serde(default = "default_delta_used")]
     pub delta_used: f64,
     /// Pareto-smoothed normalized log-weights (same length as input).
     pub smoothed_log_weights: Vec<f64>,
@@ -631,15 +674,13 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
         return tied_result(policy, norm_lw, ess_is, 0);
     }
 
-    // Standard tail length M = min(floor(0.2 * S), floor(3 * sqrt(S))).
-    // Require 5 <= M < S (matching psis_theory.py: `S < 5 or M < 5 or M >= S`).
-    // For S == 5, S - 1 == 4 < 5, so return cleanly without panicking.
-    if s < 6 {
+    // Standard tail length M = min(floor(0.2 * S), floor(3 * sqrt(S))) (Paper 14 Algorithm 1 Step 1).
+    // Require 5 <= M < S without clamping small S up to 5 (so S in 6..=24 returns raw weights).
+    let s_f = s as f64;
+    let m = ((0.2 * s_f).floor() as usize).min((3.0 * s_f.sqrt()).floor() as usize);
+    if m < 5 || m >= s {
         return empty_fail_result(norm_lw, ess_is, 0);
     }
-    let s_f = s as f64;
-    let m_raw = ((0.2 * s_f).floor() as usize).min((3.0 * s_f.sqrt()).floor() as usize);
-    let m = m_raw.clamp(5, s - 1);
 
     // Convert to overflow-free scaled linear weights w_i = exp(lw_i - max_lw) in [0, 1].
     // Legitimate zero-weight particles (lw_i == -inf) map cleanly to w_i == 0.0.
@@ -725,8 +766,18 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
     let se_std = (1.0 + k_std.max(0.0)) / m_f.sqrt();
     let k_fisher = k_std + z_alpha * se_std;
 
-    // Paper 14 Algorithm 1 tail smoothing.
-    let mut smoothed_raw = log_weights.to_vec();
+    // Paper 14 Algorithm 1 tail smoothing in max-shifted log space (never adding `max_lw` back
+    // before normalization, preserving exact shift invariance even for shifts like `-2^52`).
+    let mut smoothed_shifted: Vec<f64> = log_weights
+        .iter()
+        .map(|&lw| {
+            if lw.is_finite() {
+                lw - max_lw
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
+        .collect();
     let w_max = tail[m - 1];
     let c_reg = if config.c_reg.is_finite() && config.c_reg > 0.0 {
         config.c_reg
@@ -745,8 +796,8 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
             let one_minus_p = (((m - 1 - rank_0) as f64) + 0.5) / m_f;
             let q_gpd = gpd_quantile_from_tail_prob(one_minus_p, k_std, sigma_std);
             let w_new = (u + q_gpd).min(w_max);
-            smoothed_raw[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
-                w_new.ln() + max_lw
+            smoothed_shifted[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
+                w_new.ln()
             } else {
                 f64::NEG_INFINITY
             };
@@ -759,8 +810,8 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
                     let one_minus_p = (((m - 1 - rank_0) as f64) + 0.5) / m_f;
                     let q_gpd = gpd_quantile_from_tail_prob(one_minus_p, k_std, sigma_std);
                     let w_new = (u + q_gpd).min(w_max);
-                    smoothed_raw[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
-                        w_new.ln() + max_lw
+                    smoothed_shifted[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
+                        w_new.ln()
                     } else {
                         f64::NEG_INFINITY
                     };
@@ -778,8 +829,8 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
                     if config.truncate_max {
                         w_new = w_new.min(w_max);
                     }
-                    smoothed_raw[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
-                        w_new.ln() + max_lw
+                    smoothed_shifted[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
+                        w_new.ln()
                     } else {
                         f64::NEG_INFINITY
                     };
@@ -806,8 +857,8 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
                     if config.truncate_max {
                         w_new = w_new.min(w_max);
                     }
-                    smoothed_raw[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
-                        w_new.ln() + max_lw
+                    smoothed_shifted[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
+                        w_new.ln()
                     } else {
                         f64::NEG_INFINITY
                     };
@@ -816,8 +867,7 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
             }
             HzPsisMode::Analytic => {
                 let se_k = (1.0 + k_std) / m_f.sqrt();
-                let snr = (1.0 - k_std).max(0.0) / (c_reg * se_k);
-                let lam = (snr * snr) / (1.0 + snr * snr);
+                let lam = stable_snr_blend((1.0 - k_std).max(0.0), c_reg * se_k);
                 let k_eval = k_std.min(k_eval_cap);
                 let mut q_mid = Vec::with_capacity(m);
                 let mut sum_q = 0.0;
@@ -839,8 +889,8 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
                     if config.truncate_max {
                         w_new = w_new.min(w_max);
                     }
-                    smoothed_raw[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
-                        w_new.ln() + max_lw
+                    smoothed_shifted[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
+                        w_new.ln()
                     } else {
                         f64::NEG_INFINITY
                     };
@@ -849,7 +899,7 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
             }
         }
     };
-    let (smoothed_log_weights, _) = normalize_log_weights_and_ess(&smoothed_raw);
+    let (smoothed_log_weights, _) = normalize_log_weights_and_ess(&smoothed_shifted);
 
     let quality = classify_tail_index(k_std);
 
