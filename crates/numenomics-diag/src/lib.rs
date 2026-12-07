@@ -5,6 +5,7 @@
 
 pub use numenomics_core::cert::*;
 
+pub mod cascade_audit;
 pub mod ess;
 pub mod psis;
 pub mod rhat;

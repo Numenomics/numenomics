@@ -9,12 +9,18 @@ repository.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+vulkan = ["numenomics-gpu/vulkan"]
+
 [dependencies]
 numenomics-core = { path = "../../crates/numenomics-core" }
 numenomics-diag = { path = "../../crates/numenomics-diag" }
 numenomics-algo = { path = "../../crates/numenomics-algo" }
 numenomics-engine = { path = "../../crates/numenomics-engine" }
+numenomics-gpu = { path = "../../crates/numenomics-gpu" }
 libc.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [lints]

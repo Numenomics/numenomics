@@ -11,7 +11,10 @@
 
 use core::f64::consts::PI;
 
-use numenomics_algo::cascade::{CascadeConfig, CascadeRoute, DefensiveMixture, run_cascade_local};
+use numenomics_algo::cascade::{
+    CascadeConfig, CascadeRoute, DefensiveMixture, RoutingGate, run_cascade_local,
+    select_cascade_route,
+};
 use numenomics_algo::transform::{
     AffineOperator, AffineWhitening, FlattenedEvaluator, FrozenTransform, FunnelChild,
     FunnelTransform, LocalChart, QuadraticShear,
@@ -790,5 +793,941 @@ fn rosenbrock_10d_quadratic_shear() {
         "expected >= 25% reduction in rho_aff: before={}, after={}",
         out.transform.shear.rho_before,
         out.transform.shear.rho_after
+    );
+}
+
+// ============================================================================
+// 9. Rotated 2-Mode 5D Mixture: Tier-1 Outer-Mode Ray Check (Bayes-AFL Regression)
+// ============================================================================
+
+#[test]
+fn rotated_2mode_5d_mixture_tier1_does_not_silently_miss_mode2() {
+    // Orthogonal rotation Q in R^5 (Householder reflection I - 2 v v^T) applied to a
+    // 2-mode 5D Gaussian mixture separated by 6.0 sigma along the first rotated axis:
+    // mode 1 at 0, mode 2 at 6.0 * q_0.
+    let v = [0.5_f64, -0.4, 0.3, -0.6, 0.360_555_127_546_398_96];
+    let v_norm2: f64 = v.iter().map(|x| x * x).sum();
+    let mut mu2 = [0.0_f64; 5];
+    for i in 0..5 {
+        let q_i0 = (if i == 0 { 1.0 } else { 0.0 }) - 2.0 * v[i] * v[0] / v_norm2;
+        mu2[i] = 6.0 * q_i0;
+    }
+
+    let oracle = ClosureOracle {
+        name: "rotated_2mode_5d",
+        dim: 5,
+        f: move |th: &[f64], g: &mut [f64]| {
+            let mut q1 = 0.0;
+            let mut q2 = 0.0;
+            for i in 0..5 {
+                let d1 = th[i];
+                let d2 = th[i] - mu2[i];
+                q1 += d1 * d1;
+                q2 += d2 * d2;
+            }
+            let log_half = -(2.0_f64.ln());
+            let lp1 = log_half - 5.0 * HALF_LN_2PI - 0.5 * q1;
+            let lp2 = log_half - 5.0 * HALF_LN_2PI - 0.5 * q2;
+            let m = lp1.max(lp2);
+            let total_lp = m + ((lp1 - m).exp() + (lp2 - m).exp()).ln();
+            let r1 = (lp1 - total_lp).exp();
+            let r2 = (lp2 - total_lp).exp();
+            for i in 0..5 {
+                g[i] = r1 * (-th[i]) + r2 * (-(th[i] - mu2[i]));
+            }
+            EvalOutcome::Finite(total_lp)
+        },
+    };
+
+    // 1. Direct unit check of the exact Bayes-AFL silent-failure condition:
+    // single chart centered on mode 1 (0.0), Tier-0 failed, shell_flagged = false.
+    let single_chart_transform = FrozenTransform {
+        dim: 5,
+        funnel: FunnelTransform::identity(5),
+        affine: AffineWhitening::identity(5),
+        shear: QuadraticShear::identity(5),
+        charts: vec![LocalChart {
+            center: vec![0.0; 5],
+            scale: AffineWhitening::identity(5),
+            weight: 1.0,
+            mode_lp: -5.0 * HALF_LN_2PI - 2.0_f64.ln(),
+        }],
+        mode_converged: true,
+        phase1_evals: 0,
+        phase1_nonfinite: 0,
+    };
+    let forced_tier0_fail_gate = RoutingGate {
+        m_gate: 128,
+        k_hat: 0.75,
+        ess_raw: 12.0,
+        ess_smooth: 12.0,
+        min_eff: 12.0 / 128.0,
+        shell_max_excess: 1.0,
+        shell_flagged: false,
+        tier0_passed: false,
+        m_prod: 1024,
+    };
+    let plan = cascade_plan(4, 200, 300, 2026, false);
+    let cfg = CascadeConfig::default();
+    let mut raw_eval = oracle.acquire_evaluator().expect("acquire");
+    let mut flat = FlattenedEvaluator::new(&mut raw_eval, &single_chart_transform);
+    let selected = select_cascade_route(
+        &mut flat,
+        &single_chart_transform,
+        &forced_tier0_fail_gate,
+        &plan,
+        &cfg,
+    )
+    .expect("select route");
+    assert_ne!(
+        selected,
+        CascadeRoute::Tier1RadialJetPoU,
+        "Tier1RadialJetPoU must reject single-chart rotated 2-mode 5D mixture"
+    );
+
+    // 2. End-to-end Cascade run must not silently miss mode 2.
+    let device = ExecutionDevice::cpu();
+    let prepared = plan.prepare(&oracle, &device).expect("prepare");
+    let out = run_cascade_local(prepared, &cfg).expect("cascade rotated 2mode");
+    assert_ne!(
+        out.route,
+        CascadeRoute::Tier1RadialJetPoU,
+        "end-to-end Cascade must not route rotated 2-mode 5D mixture to Tier1RadialJetPoU"
+    );
+    let mode2_mass = posterior_expectation(&out.result, |th| {
+        let d1: f64 = th.iter().map(|x| x * x).sum();
+        let d2: f64 = th
+            .iter()
+            .zip(mu2.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum();
+        if d2 < d1 { 1.0 } else { 0.0 }
+    });
+    assert!(
+        mode2_mass > 0.20 && mode2_mass < 0.80,
+        "expected balanced mode 2 mass (~0.50), got {mode2_mass:.4} via route {:?}",
+        out.route
+    );
+}
+
+#[test]
+fn rosenbrock_5pair_10d_unimodal_charting_and_accuracy() {
+    // 5-pair 10D Rosenbrock (b = 50.0): exact E[x_{2k}] = 1.0 (SD = 1.0),
+    // E[x_{2k+1}] = E[x_{2k}^2] = 2.0 (SD = sqrt(2 + 4 + 1/(2*50)) ~ 2.45).
+    let b5 = 50.0_f64;
+    let oracle_pairs = ClosureOracle {
+        name: "rosenbrock_5pair_10d",
+        dim: 10,
+        f: move |th: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for k in 0..5 {
+                let x0 = th[2 * k];
+                let x1 = th[2 * k + 1];
+                let r = x1 - x0 * x0;
+                lp += -0.5 * (x0 - 1.0).powi(2) - b5 * r * r;
+                g[2 * k] = -(x0 - 1.0) + 4.0 * b5 * x0 * r;
+                g[2 * k + 1] = -2.0 * b5 * r;
+            }
+            EvalOutcome::Finite(lp)
+        },
+    };
+
+    let device = ExecutionDevice::cpu();
+    let plan = cascade_plan(4, 300, 400, 42, false);
+    let out = run_cascade_local(
+        plan.prepare(&oracle_pairs, &device).expect("prepare"),
+        &CascadeConfig::default(),
+    )
+    .expect("cascade 5pair rosenbrock");
+
+    // Unconverged L-BFGS iterates along curved ridges must NEVER spawn spurious charts.
+    assert_eq!(
+        out.transform.charts.len(),
+        1,
+        "expected unimodal K=1 chart on 5-pair 10D Rosenbrock, got {}",
+        out.transform.charts.len()
+    );
+    assert_eq!(
+        out.route,
+        CascadeRoute::FlattenedNuts,
+        "expected FlattenedNuts on 5-pair 10D Rosenbrock, got {:?}",
+        out.route
+    );
+
+    let mut max_z_err = 0.0_f64;
+    for k in 0..5 {
+        let m0 = posterior_expectation(&out.result, |th| th[2 * k]);
+        let m1 = posterior_expectation(&out.result, |th| th[2 * k + 1]);
+        max_z_err = max_z_err.max((m0 - 1.0).abs()).max((m1 - 2.0).abs() / 2.45);
+    }
+    assert!(
+        max_z_err < 0.25,
+        "expected tight mean z-error (< 0.25) on 5-pair 10D Rosenbrock, got {max_z_err:.4}"
+    );
+    if let ResultPayload::ChainDraws { diagnostics, .. } = out.result.payload() {
+        assert_eq!(
+            diagnostics.n_divergent, 0,
+            "expected zero divergences on flattened 5-pair 10D Rosenbrock"
+        );
+    }
+}
+
+#[test]
+fn walnuts_microstep_reduces_divergences_on_curved_ridge_and_zero_overhead_on_gaussian() {
+    use numenomics_algo::nuts::{NutsConfig, run_nuts_local_with_config};
+    use numenomics_core::plan::InferencePlan;
+
+    // (a) Curved 2D Rosenbrock ridge with large fixed step size (no warmup adaptation):
+    //     E[x0] = 1.0, E[x1] = 2.0. Standard leapfrog suffers heavy divergences; WALNUTS
+    //     dyadic micro-stepping sharply reduces divergences and preserves accurate moments.
+    let b = 25.0_f64;
+    let ridge = ClosureOracle {
+        name: "walnuts_curved_ridge_2d",
+        dim: 2,
+        f: move |th: &[f64], g: &mut [f64]| {
+            let x0 = th[0];
+            let x1 = th[1];
+            let r = x1 - x0 * x0;
+            g[0] = -(x0 - 1.0) + 4.0 * b * x0 * r;
+            g[1] = -2.0 * b * r;
+            EvalOutcome::Finite(-0.5 * (x0 - 1.0).powi(2) - b * r * r)
+        },
+    };
+
+    let device = ExecutionDevice::cpu();
+    let plan = InferencePlan::nuts(2, 0, 500, 2026_0701);
+
+    let cfg_plain = NutsConfig {
+        initial_step_size: Some(0.18),
+        adapt_mass_matrix: false,
+        max_tree_depth: 6,
+        enable_walnuts_microstep: false,
+        ..NutsConfig::default()
+    };
+    let res_plain = run_nuts_local_with_config(
+        plan.prepare(&ridge, &device).expect("prepare plain"),
+        &cfg_plain,
+    )
+    .expect("plain nuts");
+
+    let cfg_walnuts = NutsConfig {
+        initial_step_size: Some(0.18),
+        adapt_mass_matrix: false,
+        max_tree_depth: 6,
+        enable_walnuts_microstep: true,
+        walnuts_delta_h: 0.5,
+        walnuts_max_halvings: 4,
+        ..NutsConfig::default()
+    };
+    let res_walnuts = run_nuts_local_with_config(
+        plan.prepare(&ridge, &device).expect("prepare walnuts"),
+        &cfg_walnuts,
+    )
+    .expect("walnuts nuts");
+
+    let div_plain = match res_plain.payload() {
+        ResultPayload::ChainDraws { diagnostics, .. } => diagnostics.n_divergent,
+        _ => panic!("expected ChainDraws"),
+    };
+    let div_walnuts = match res_walnuts.payload() {
+        ResultPayload::ChainDraws { diagnostics, .. } => diagnostics.n_divergent,
+        _ => panic!("expected ChainDraws"),
+    };
+    assert!(
+        div_walnuts < div_plain || div_walnuts == 0,
+        "expected WALNUTS to reduce divergences on curved ridge: plain={div_plain}, walnuts={div_walnuts}"
+    );
+    let m0 = posterior_expectation(&res_walnuts, |th| th[0]);
+    let m1 = posterior_expectation(&res_walnuts, |th| th[1]);
+    assert!(
+        (m0 - 1.0).abs() < 0.35 && (m1 - 2.0).abs() < 0.85,
+        "WALNUTS moments drifted on curved ridge: m0={m0:.3} (true 1.0), m1={m1:.3} (true 2.0)"
+    );
+
+    // (b) Standard 4D Gaussian with well-behaved step size: zero extra oracle calls / zero regression.
+    let gauss = ClosureOracle {
+        name: "walnuts_std_gauss_4d",
+        dim: 4,
+        f: |th: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for j in 0..4 {
+                lp -= 0.5 * th[j] * th[j];
+                g[j] = -th[j];
+            }
+            EvalOutcome::Finite(lp)
+        },
+    };
+    let g_plan = InferencePlan::nuts(2, 100, 200, 2026_0702);
+    let g_res = run_nuts_local_with_config(
+        g_plan.prepare(&gauss, &device).expect("prepare gauss"),
+        &NutsConfig {
+            enable_walnuts_microstep: true,
+            ..NutsConfig::default()
+        },
+    )
+    .expect("walnuts gauss");
+    if let ResultPayload::ChainDraws { diagnostics, .. } = g_res.payload() {
+        assert_eq!(diagnostics.n_divergent, 0);
+    }
+    let gm0 = posterior_expectation(&g_res, |th| th[0]);
+    assert!(gm0.abs() < 0.25, "Gaussian mean error: {gm0:.4}");
+}
+
+#[test]
+fn delayed_acceptance_hmc_exact_moments_and_low_evals_per_draw() {
+    // Non-Gaussian 4D Student-t(df=5) shifted at mu = [1.0, -0.5, 0.5, -1.0]:
+    // Exact E[theta] = mu, Var[theta_j] = df / (df - 2) = 5/3 = 1.6667.
+    let mu = [1.0_f64, -0.5, 0.5, -1.0];
+    let df = 5.0_f64;
+    let oracle = ClosureOracle {
+        name: "student_t5_4d_da_hmc",
+        dim: 4,
+        f: move |th: &[f64], g: &mut [f64]| {
+            let mut q = 0.0;
+            for j in 0..4 {
+                let d = th[j] - mu[j];
+                q += d * d;
+            }
+            let coef = -(df + 4.0) / (df + q);
+            for j in 0..4 {
+                g[j] = coef * (th[j] - mu[j]);
+            }
+            EvalOutcome::Finite(-0.5 * (df + 4.0) * (1.0 + q / df).ln())
+        },
+    };
+
+    let device = ExecutionDevice::cpu();
+    let plan = cascade_plan(2, 200, 600, 2026_0703, false);
+
+    let cfg_da = CascadeConfig {
+        force_route: Some(CascadeRoute::FlattenedNuts),
+        enable_delayed_acceptance: true,
+        ..CascadeConfig::default()
+    };
+    let out_da = run_cascade_local(plan.prepare(&oracle, &device).expect("prepare da"), &cfg_da)
+        .expect("run da-hmc");
+
+    let cfg_nuts = CascadeConfig {
+        force_route: Some(CascadeRoute::FlattenedNuts),
+        enable_delayed_acceptance: false,
+        ..CascadeConfig::default()
+    };
+    let out_nuts = run_cascade_local(
+        plan.prepare(&oracle, &device).expect("prepare nuts"),
+        &cfg_nuts,
+    )
+    .expect("run nuts");
+
+    // Verify exact moment recovery on non-Gaussian Student-t target.
+    for (j, &mj) in mu.iter().enumerate() {
+        let est = posterior_expectation(&out_da.result, |th| th[j]);
+        assert!(
+            (est - mj).abs() < 0.25,
+            "DA-HMC mean mismatch on dim {j}: got {est:.4}, expected {mj:.4}"
+        );
+    }
+
+    // Verify dramatically fewer oracle evaluations than full leapfrog NUTS.
+    assert!(
+        out_da.eval_count < out_nuts.eval_count / 2,
+        "expected DA-HMC to use < 50% of NUTS oracle evals: da={}, nuts={}",
+        out_da.eval_count,
+        out_nuts.eval_count
+    );
+}
+
+#[test]
+fn three_level_nested_funnel_dag_discovery_and_exact_pullback() {
+    use numenomics_algo::transform::{Phase1Options, build_frozen_transform};
+
+    // Synthetic 3-level nested funnel (d = 7):
+    // Level 0: hyper_sd = theta[0] ~ N(0, 1.5^2)
+    // Level 1: group_sd_0 = theta[1], group_sd_1 = theta[2] ~ N(0, exp(0.5 * theta[0])^2)
+    // Level 2: theta[3], theta[4] ~ N(0, exp(0.5 * theta[1])^2)
+    //          theta[5], theta[6] ~ N(0, exp(0.5 * theta[2])^2)
+    let oracle = ClosureOracle {
+        name: "three_level_nested_funnel_7d",
+        dim: 7,
+        f: |th: &[f64], g: &mut [f64]| {
+            g.fill(0.0);
+            let h = th[0];
+            let mut lp = -0.5 * (h / 1.5).powi(2);
+            g[0] += -h / 2.25;
+
+            let exp_mh = (-h).exp();
+            for j in 1..=2 {
+                let gj = th[j];
+                lp += -0.5 * h - 0.5 * gj * gj * exp_mh;
+                g[0] += -0.5 + 0.5 * gj * gj * exp_mh;
+                g[j] += -gj * exp_mh;
+            }
+            for (parent_j, leaves) in [(1_usize, [3_usize, 4]), (2_usize, [5_usize, 6])] {
+                let pj = th[parent_j];
+                let exp_mp = (-pj).exp();
+                for &leaf in &leaves {
+                    let x = th[leaf];
+                    lp += -0.5 * pj - 0.5 * x * x * exp_mp;
+                    g[parent_j] += -0.5 + 0.5 * x * x * exp_mp;
+                    g[leaf] += -x * exp_mp;
+                }
+            }
+            EvalOutcome::Finite(lp)
+        },
+    };
+
+    let desc = oracle.descriptor();
+    let mut eval = oracle.acquire_evaluator().expect("eval");
+    let transform = build_frozen_transform(&mut eval, &desc, 2026_0704, &Phase1Options::default())
+        .expect("build 3-level funnel transform");
+
+    // Verify 3-level hierarchy discovered (at least one child whose parent is itself a child!).
+    let child_set: std::collections::HashSet<usize> = transform
+        .funnel
+        .children
+        .iter()
+        .map(|c| c.child_idx)
+        .collect();
+    let has_depth2 = transform
+        .funnel
+        .children
+        .iter()
+        .any(|c| child_set.contains(&c.parent_idx));
+    assert!(
+        has_depth2,
+        "expected 3-level nested funnel DAG (parent that is itself a child), got children={:?}",
+        transform
+            .funnel
+            .children
+            .iter()
+            .map(|c| (c.parent_idx, c.child_idx))
+            .collect::<Vec<_>>()
+    );
+
+    // Verify strict topological order (every parent appears before its child) & exact forward/inverse/VJP.
+    let mut pos = [0_usize; 7];
+    for (p, &idx) in transform.funnel.order.iter().enumerate() {
+        pos[idx] = p;
+    }
+    for ch in &transform.funnel.children {
+        assert!(
+            pos[ch.parent_idx] < pos[ch.child_idx],
+            "DAG topological violation: parent {} at {} >= child {} at {}",
+            ch.parent_idx,
+            pos[ch.parent_idx],
+            ch.child_idx,
+            pos[ch.child_idx]
+        );
+    }
+
+    let u = [0.3, -0.4, 0.2, 0.5, -0.1, 0.6, -0.3];
+    let (th, log_det) = transform.funnel.forward(&u);
+    let u_rec = transform.funnel.inverse(&th);
+    for j in 0..7 {
+        assert!(
+            (u[j] - u_rec[j]).abs() < 1e-11,
+            "3-level funnel inverse mismatch at {j}: {} vs {}",
+            u[j],
+            u_rec[j]
+        );
+    }
+    assert!(log_det.is_finite());
+
+    // Finite-difference check of VJP + log-det Jacobian gradient.
+    let g_theta = [0.7, -0.3, 0.4, 0.2, -0.5, 0.1, 0.8];
+    let g_u = transform.funnel.vjp_with_jacobian(&u, &th, &g_theta);
+    let eps = 1e-6;
+    for j in 0..7 {
+        let mut up = u;
+        let mut um = u;
+        up[j] += eps;
+        um[j] -= eps;
+        let (th_p, ld_p) = transform.funnel.forward(&up);
+        let (th_m, ld_m) = transform.funnel.forward(&um);
+        let fp: f64 = th_p
+            .iter()
+            .zip(g_theta.iter())
+            .map(|(a, b)| a * b)
+            .sum::<f64>()
+            + ld_p;
+        let fm: f64 = th_m
+            .iter()
+            .zip(g_theta.iter())
+            .map(|(a, b)| a * b)
+            .sum::<f64>()
+            + ld_m;
+        let fd = (fp - fm) / (2.0 * eps);
+        assert!(
+            (g_u[j] - fd).abs() < 1e-5,
+            "3-level funnel VJP mismatch at {j}: analytic={} vs fd={fd}",
+            g_u[j]
+        );
+    }
+}
+
+#[test]
+fn high_d_256d_fast_path_routes_directly_to_flattened_nuts_and_recovers_moments() {
+    // 256D anisotropic correlated-pair Gaussian:
+    // Diagonal variances spanning [0.25, 4.0] with gentle pair correlation rho = 0.3.
+    const DIM: usize = 256;
+    let oracle = ClosureOracle {
+        name: "anisotropic_gauss_256d",
+        dim: DIM,
+        f: |th: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            let rho = 0.3_f64;
+            let inv_det = 1.0 / (1.0 - rho * rho);
+            for k in 0..(DIM / 2) {
+                let i = 2 * k;
+                let j = 2 * k + 1;
+                let mu_i = if k % 2 == 0 { 0.5 } else { -0.5 };
+                let mu_j = if k % 3 == 0 { 1.0 } else { 0.0 };
+                let s_i = 0.5 + 1.5 * ((k % 8) as f64) / 7.0;
+                let s_j = 0.5 + 1.5 * (((k + 3) % 8) as f64) / 7.0;
+                let xi = (th[i] - mu_i) / s_i;
+                let xj = (th[j] - mu_j) / s_j;
+                lp += -0.5 * inv_det * (xi * xi - 2.0 * rho * xi * xj + xj * xj);
+                g[i] = -inv_det * (xi - rho * xj) / s_i;
+                g[j] = -inv_det * (xj - rho * xi) / s_j;
+            }
+            EvalOutcome::Finite(lp)
+        },
+    };
+
+    let device = ExecutionDevice::cpu();
+    let plan = cascade_plan(2, 150, 200, 2026_0705, false);
+    let out = run_cascade_local(
+        plan.prepare(&oracle, &device).expect("prepare 256d"),
+        &CascadeConfig::default(),
+    )
+    .expect("run 256d cascade");
+
+    assert_eq!(out.route, CascadeRoute::FlattenedNuts);
+    assert_eq!(
+        out.gate.m_gate, 0,
+        "expected high-D fast path to skip IS pilot gate"
+    );
+    assert!(
+        out.transform.phase1_evals < 150,
+        "expected O(d) fast Phase 1 (< 150 evals), got {}",
+        out.transform.phase1_evals
+    );
+    let m0 = posterior_expectation(&out.result, |th| th[0]);
+    let m1 = posterior_expectation(&out.result, |th| th[1]);
+    assert!(
+        (m0 - 0.5).abs() < 0.30 && (m1 - 1.0).abs() < 0.35,
+        "256D mean recovery error: m0={m0:.3} (true 0.5), m1={m1:.3} (true 1.0)"
+    );
+}
+
+// ============================================================================
+// 10. Exact WALNUTS Reversibility: Counterexample & 500+ Involution Fuzz Test
+// ============================================================================
+
+#[test]
+fn walnuts_exact_reversibility_counterexample_rejected() {
+    use numenomics_algo::nuts::{NutsConfig, WalnutsProbeOutcome, walnuts_step_probe};
+
+    // Exact reviewer counterexample: 1D standard Gaussian, q = 5.0, p = -1.0, eps = 3.75, tol = 4.0.
+    // Forward selects k = 2 (4 quarter-steps), while reverse from (q_end, -p_end) accepts j = 0
+    // (1 full step) returning ~2.977 != 5.0. Must be caught and returned as ReversibilityRejected!
+    let oracle = ClosureOracle {
+        name: "std_gauss_1d_counterexample",
+        dim: 1,
+        f: |q: &[f64], g: &mut [f64]| {
+            g[0] = -q[0];
+            EvalOutcome::Finite(-0.5 * q[0] * q[0])
+        },
+    };
+    let mut eval = oracle.acquire_evaluator().expect("acquire");
+    let cfg = NutsConfig {
+        enable_walnuts_microstep: true,
+        walnuts_delta_h: 4.0,
+        walnuts_max_halvings: 4,
+        ..NutsConfig::default()
+    };
+    let outcome = walnuts_step_probe(&mut eval, &[5.0], &[-1.0], &[1.0], 3.75, &cfg)
+        .expect("walnuts_step_probe");
+    assert_eq!(
+        outcome,
+        WalnutsProbeOutcome::ReversibilityRejected,
+        "expected exact backward j=0 check to reject reviewer counterexample, got {outcome:?}"
+    );
+}
+
+#[test]
+fn walnuts_exact_involution_fuzz_gauss_rosenbrock_funnel() {
+    use numenomics_algo::nuts::{NutsConfig, WalnutsProbeOutcome, walnuts_step_probe};
+    use numenomics_core::rng::{PhaseDomain, Substream};
+
+    type OracleFn = dyn Fn(&[f64], &mut [f64]) -> EvalOutcome<f64>;
+
+    let cfg = NutsConfig {
+        enable_walnuts_microstep: true,
+        walnuts_delta_h: 1.5,
+        walnuts_max_halvings: 4,
+        ..NutsConfig::default()
+    };
+
+    // Helper: run `n_trials` random (q, p, eps) pairs and verify exact involution whenever Accepted.
+    let check_oracle = |oracle: &OracleFn,
+                        dim: usize,
+                        seed: u64,
+                        q_scale: f64,
+                        eps_lo: f64,
+                        eps_hi: f64,
+                        n_trials: usize| {
+        let wrapped = ClosureOracle {
+            name: "walnuts_fuzz",
+            dim,
+            f: oracle,
+        };
+        let mut eval = wrapped.acquire_evaluator().expect("acquire");
+        let inv_mass = vec![1.0; dim];
+        let mut rng = Substream::new(seed, PhaseDomain::Pilot, 0, 0);
+        let mut n_accepted = 0_usize;
+        let mut n_micro_accepted = 0_usize;
+
+        for trial in 0..n_trials {
+            let q: Vec<f64> = (0..dim).map(|_| rng.normal_f64() * q_scale).collect();
+            let p: Vec<f64> = (0..dim).map(|_| rng.normal_f64() * 1.5).collect();
+            let eps = eps_lo + (eps_hi - eps_lo) * rng.uniform_f64();
+
+            let fwd = walnuts_step_probe(&mut eval, &q, &p, &inv_mass, eps, &cfg).expect("fwd");
+            if let WalnutsProbeOutcome::Accepted {
+                theta: q1,
+                p: p1,
+                halvings: k_fwd,
+                ..
+            } = fwd
+            {
+                n_accepted += 1;
+                if k_fwd >= 1 {
+                    n_micro_accepted += 1;
+                }
+                let p1_neg: Vec<f64> = p1.iter().map(|&v| -v).collect();
+                let rev =
+                    walnuts_step_probe(&mut eval, &q1, &p1_neg, &inv_mass, eps, &cfg).expect("rev");
+                match rev {
+                    WalnutsProbeOutcome::Accepted {
+                        theta: q2,
+                        p: p2,
+                        halvings: k_rev,
+                        ..
+                    } => {
+                        assert_eq!(
+                            k_rev, k_fwd,
+                            "trial {trial}: halving mismatch k_rev={k_rev} != k_fwd={k_fwd}, q={q:?}, p={p:?}, eps={eps}"
+                        );
+                        let q_err: f64 = q2
+                            .iter()
+                            .zip(q.iter())
+                            .map(|(a, b)| (a - b) * (a - b))
+                            .sum::<f64>()
+                            .sqrt();
+                        let p_err: f64 = p2
+                            .iter()
+                            .zip(p.iter())
+                            .map(|(a, b)| (a + b) * (a + b))
+                            .sum::<f64>()
+                            .sqrt();
+                        assert!(
+                            q_err < 1e-9 && p_err < 1e-9,
+                            "trial {trial}: involution error q_err={q_err:.3e}, p_err={p_err:.3e}, k={k_fwd}"
+                        );
+                    }
+                    other => {
+                        panic!(
+                            "trial {trial}: forward accepted (k={k_fwd}) but reverse returned {other:?} (q={q:?}, p={p:?}, eps={eps})"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            n_accepted > 100 && n_micro_accepted > 5,
+            "fuzz test did not exercise micro-stepping sufficiently: accepted={n_accepted}, micro={n_micro_accepted}"
+        );
+    };
+
+    // 1. 1D standard Gaussian (200 trials, large eps up to 4.0 to exercise k = 1..4)
+    check_oracle(
+        &|q, g| {
+            g[0] = -q[0];
+            EvalOutcome::Finite(-0.5 * q[0] * q[0])
+        },
+        1,
+        2026_0901,
+        2.5,
+        0.5,
+        4.0,
+        200,
+    );
+
+    // 2. 2D Rosenbrock (200 trials)
+    check_oracle(
+        &|q, g| {
+            let x0 = q[0];
+            let x1 = q[1];
+            let r = x1 - x0 * x0;
+            g[0] = -(x0 - 1.0) + 20.0 * x0 * r;
+            g[1] = -10.0 * r;
+            EvalOutcome::Finite(-0.5 * (x0 - 1.0).powi(2) - 5.0 * r * r)
+        },
+        2,
+        2026_0902,
+        1.2,
+        0.05,
+        0.6,
+        200,
+    );
+
+    // 3. 2D Neal's funnel (200 trials)
+    check_oracle(
+        &|q, g| {
+            let v = q[0];
+            let x = q[1];
+            if v.abs() > 25.0 {
+                return EvalOutcome::OutsideSupport;
+            }
+            let inv_var = (-v).exp();
+            g[0] = -v / 9.0 - 0.5 + 0.5 * x * x * inv_var;
+            g[1] = -x * inv_var;
+            EvalOutcome::Finite(-0.5 * v * v / 9.0 - 0.5 * v - 0.5 * x * x * inv_var)
+        },
+        2,
+        2026_0903,
+        1.5,
+        0.05,
+        0.8,
+        200,
+    );
+}
+
+// ============================================================================
+// 11. Bridge Sampling 100D FlattenedNuts Accuracy & Zero-Overlap Rejection Gate
+// ============================================================================
+
+#[test]
+fn bridge_sampling_100d_forced_flattened_nuts_accurate_log_z() {
+    let d = 100_usize;
+    let scales: Vec<f64> = (0..d)
+        .map(|i| {
+            let t = (i as f64) / ((d - 1) as f64);
+            (0.05_f64.ln() * (1.0 - t) + 20.0_f64.ln() * t).exp()
+        })
+        .collect();
+    let inv_vars: Vec<f64> = scales.iter().map(|&s| 1.0 / (s * s)).collect();
+    let log_norm: f64 = -(d as f64) * HALF_LN_2PI - scales.iter().map(|s| s.ln()).sum::<f64>();
+
+    let oracle = ClosureOracle {
+        name: "ill_cond_100d_forced_nuts",
+        dim: d,
+        f: move |th: &[f64], g: &mut [f64]| {
+            let mut lp = log_norm;
+            for i in 0..d {
+                lp -= 0.5 * th[i] * th[i] * inv_vars[i];
+                g[i] = -th[i] * inv_vars[i];
+            }
+            EvalOutcome::Finite(lp)
+        },
+    };
+
+    let plan = cascade_plan(4, 200, 300, 2026_0910, true);
+    let device = ExecutionDevice::cpu();
+    let prepared = plan.prepare(&oracle, &device).expect("prepare");
+    let cfg = CascadeConfig {
+        force_route: Some(CascadeRoute::FlattenedNuts),
+        ..CascadeConfig::default()
+    };
+    let out = run_cascade_local(prepared, &cfg).expect("cascade 100D forced FlattenedNuts");
+
+    assert_eq!(out.route, CascadeRoute::FlattenedNuts);
+    let log_z = out
+        .companion_log_evidence
+        .expect("expected resolved finite log_z on 100D ill-conditioned Gaussian");
+    assert!(
+        log_z.abs() < 0.5,
+        "expected |log_z - 0.0| < 0.5 on 100D FlattenedNuts bridge, got {log_z:.4} (se={:?})",
+        out.bridge_se_log_z
+    );
+    if let Some(se) = out.bridge_se_log_z {
+        assert!(se.is_finite() && se <= 1.0, "unexpected bridge SE: {se}");
+    }
+}
+
+#[test]
+fn bridge_sampling_zero_overlap_returns_none() {
+    use numenomics_algo::cascade::estimate_bridge_log_z_from_ratios;
+
+    // 1. Direct ratio test: completely separated p and q distributions (l1 ~ +500, l2 ~ -500)
+    //    must never emit a hallucinated finite log Z.
+    let l1: Vec<f64> = (0..128_i32).map(|i| 500.0 + f64::from(i) * 0.01).collect();
+    let l2: Vec<f64> = (0..128_i32).map(|i| -500.0 - f64::from(i) * 0.01).collect();
+    let (log_z, _se) = estimate_bridge_log_z_from_ratios(&l1, &l2);
+    assert!(
+        log_z.is_none(),
+        "expected None on zero-overlap bridge ratios, got {log_z:?}"
+    );
+
+    // 2. Spike-dominated / degenerate weight overlap (1 draw carries all mass -> ess_q ~ 1 < 12).
+    let mut l1_deg = vec![0.0; 128];
+    let mut l2_deg = vec![-100.0; 128];
+    l1_deg[0] = -100.0;
+    l2_deg[0] = 0.0;
+    let (log_z_deg, _se_deg) = estimate_bridge_log_z_from_ratios(&l1_deg, &l2_deg);
+    assert!(
+        log_z_deg.is_none(),
+        "expected None on degenerate single-draw overlap, got {log_z_deg:?}"
+    );
+}
+
+// ============================================================================
+// 12. Involutive Mode-Teleportation Jumps in FlattenedNuts (Separated 4D 2-Mode)
+// ============================================================================
+
+#[test]
+fn flattened_nuts_mode_teleportation_mixes_separated_4d_2mode_mixture() {
+    // Separated 2-mode 4D Gaussian mixture: 0.5 * N(-6 e_0, I_4) + 0.5 * N(+6 e_0, I_4).
+    // Separation is 12 sigma (barrier ~ -18 nats), which pure local NUTS cannot cross.
+    let oracle = ClosureOracle {
+        name: "separated_2mode_4d",
+        dim: 4,
+        f: |th: &[f64], g: &mut [f64]| {
+            let tail_q = th[1] * th[1] + th[2] * th[2] + th[3] * th[3];
+            let d_neg = th[0] + 6.0;
+            let d_pos = th[0] - 6.0;
+            let log_half = -(2.0_f64.ln());
+            let lp_neg = log_half - 4.0 * HALF_LN_2PI - 0.5 * (d_neg * d_neg + tail_q);
+            let lp_pos = log_half - 4.0 * HALF_LN_2PI - 0.5 * (d_pos * d_pos + tail_q);
+            let m = lp_neg.max(lp_pos);
+            let total_lp = m + ((lp_neg - m).exp() + (lp_pos - m).exp()).ln();
+            let r_neg = (lp_neg - total_lp).exp();
+            let r_pos = (lp_pos - total_lp).exp();
+            g[0] = r_neg * (-d_neg) + r_pos * (-d_pos);
+            g[1] = -th[1];
+            g[2] = -th[2];
+            g[3] = -th[3];
+            EvalOutcome::Finite(total_lp)
+        },
+    };
+
+    // Single chain starting in one mode, forced FlattenedNuts: without mode teleportation,
+    // mode probability would be stuck at 0.0 or 1.0! With involutive mode-teleportation jumps,
+    // even a single chain (and 4 chains) mixes cleanly across both modes (~0.50 +/- 0.08).
+    let plan = cascade_plan(2, 200, 500, 2026_0920, false);
+    let device = ExecutionDevice::cpu();
+    let prepared = plan.prepare(&oracle, &device).expect("prepare");
+    let cfg = CascadeConfig {
+        force_route: Some(CascadeRoute::FlattenedNuts),
+        ..CascadeConfig::default()
+    };
+    let out = run_cascade_local(prepared, &cfg).expect("cascade separated 2-mode 4D");
+
+    assert_eq!(out.route, CascadeRoute::FlattenedNuts);
+    assert!(
+        out.transform.charts.len() >= 2,
+        "expected Phase 1C to discover >= 2 charts, got {}",
+        out.transform.charts.len()
+    );
+
+    let p_pos = posterior_expectation(&out.result, |th| if th[0] > 0.0 { 1.0 } else { 0.0 });
+    assert!(
+        (p_pos - 0.50).abs() <= 0.08,
+        "expected mode probability within +/- 0.08 of 0.50 via mode teleportation, got {p_pos:.4}"
+    );
+}
+
+// ============================================================================
+// 13. General Black-Box Feasible-Start Finder (Hard-Wall 20D & 300D Gaussians)
+// ============================================================================
+
+#[test]
+fn feasible_start_finder_recovers_20d_and_300d_hard_wall_gaussians() {
+    // Hard-wall Gaussian: theta[2] >= -1.5 returns OutsideSupport (so [0; d] and tight
+    // origin probes fail). True mode is at mu[2] = -4.5, mu[j != 2] = 0.0 with sigma = 0.5
+    // along coord 2 (wall is 6 sigma away -> virtually exact N(-4.5, 0.25)) and unit
+    // variance on all other coordinates.
+    let run_hard_wall = |dim: usize, seed: u64, n_warmup: usize, n_draws: usize| {
+        let mu2 = -4.5_f64;
+        let sd2 = 0.5_f64;
+        let inv_var2 = 1.0 / (sd2 * sd2);
+        let oracle = ClosureOracle {
+            name: "hard_wall_gaussian",
+            dim,
+            f: move |th: &[f64], g: &mut [f64]| {
+                if th[2] >= -1.5 {
+                    return EvalOutcome::OutsideSupport;
+                }
+                let mut lp = 0.0;
+                for j in 0..dim {
+                    if j == 2 {
+                        let diff = th[j] - mu2;
+                        lp -= 0.5 * diff * diff * inv_var2;
+                        g[j] = -diff * inv_var2;
+                    } else {
+                        lp -= 0.5 * th[j] * th[j];
+                        g[j] = -th[j];
+                    }
+                }
+                EvalOutcome::Finite(lp)
+            },
+        };
+        let plan = cascade_plan(2, n_warmup, n_draws, seed, false);
+        let device = ExecutionDevice::cpu();
+        let prepared = plan.prepare(&oracle, &device).expect("prepare");
+        let out = run_cascade_local(prepared, &CascadeConfig::default())
+            .expect("cascade hard-wall Gaussian");
+
+        let mean2 = posterior_expectation(&out.result, |th| th[2]);
+        let mean0 = posterior_expectation(&out.result, |th| th[0]);
+        assert!(
+            (mean2 - mu2).abs() < 0.25,
+            "dim={dim}: expected E[theta[2]] near {mu2}, got {mean2:.4}"
+        );
+        assert!(
+            mean0.abs() < 0.35,
+            "dim={dim}: expected E[theta[0]] near 0.0, got {mean0:.4}"
+        );
+    };
+
+    // 20D hard-wall Gaussian (full Phase 1 path).
+    run_hard_wall(20, 2026_1001, 150, 250);
+
+    // 300D hard-wall Gaussian (dim >= 256 fast path; origin probes have spread <= 0.274,
+    // so the coordinate-axis ray fallback is guaranteed to trigger).
+    run_hard_wall(300, 2026_1002, 100, 150);
+
+    // 20D dual-wall Gaussian (theta[0] >= -2.5 || theta[1] >= -2.5 => OutsideSupport):
+    // no single coordinate-axis ray can satisfy both walls, exercising the expanding-scale
+    // isotropic Gaussian fallback stage.
+    let dim_dual = 20;
+    let mu_dual = -5.0_f64;
+    let oracle_dual = ClosureOracle {
+        name: "dual_wall_20d_gaussian",
+        dim: dim_dual,
+        f: move |th: &[f64], g: &mut [f64]| {
+            if th[0] >= -2.5 || th[1] >= -2.5 {
+                return EvalOutcome::OutsideSupport;
+            }
+            let mut lp = 0.0;
+            for j in 0..dim_dual {
+                let mu_j = if j < 2 { mu_dual } else { 0.0 };
+                let diff = th[j] - mu_j;
+                lp -= 0.5 * diff * diff;
+                g[j] = -diff;
+            }
+            EvalOutcome::Finite(lp)
+        },
+    };
+    let plan_dual = cascade_plan(2, 150, 250, 2026_1003, false);
+    let device = ExecutionDevice::cpu();
+    let prepared_dual = plan_dual.prepare(&oracle_dual, &device).expect("prepare");
+    let out_dual = run_cascade_local(prepared_dual, &CascadeConfig::default())
+        .expect("cascade 20D dual-wall Gaussian");
+    let mean0 = posterior_expectation(&out_dual.result, |th| th[0]);
+    let mean1 = posterior_expectation(&out_dual.result, |th| th[1]);
+    assert!(
+        (mean0 - mu_dual).abs() < 0.35 && (mean1 - mu_dual).abs() < 0.35,
+        "20D dual-wall: expected E[theta[0..2]] near {mu_dual}, got ({mean0:.4}, {mean1:.4})"
     );
 }

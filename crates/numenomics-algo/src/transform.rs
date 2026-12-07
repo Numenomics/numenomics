@@ -298,6 +298,69 @@ impl FunnelTransform {
         u
     }
 
+    /// Forward map `u -> theta` in-place, caching `(sig, d_log_sig)` per child for zero-recompute VJP.
+    pub fn forward_into(
+        &self,
+        u: &[f64],
+        theta_out: &mut [f64],
+        sig_cache: &mut Vec<(f64, f64)>,
+    ) -> f64 {
+        theta_out.copy_from_slice(u);
+        if self.is_identity() {
+            return 0.0;
+        }
+        if sig_cache.len() < self.children.len() {
+            sig_cache.resize(self.children.len(), (1.0, 0.0));
+        }
+        let mut log_det = 0.0;
+        for &i in &self.order {
+            if let Some(slot) = self.child_slot[i] {
+                let ch = &self.children[slot];
+                let theta_k = theta_out[ch.parent_idx];
+                let (log_sig, d_log_sig) = ch.log_sigma_and_deriv(theta_k);
+                let sig = log_sig.exp();
+                sig_cache[slot] = (sig, d_log_sig);
+                let mut mu_hat = ch.loc_offset;
+                for &(a, w, a_star) in &ch.loc_parents {
+                    mu_hat += w * (theta_out[a] - a_star);
+                }
+                theta_out[i] = mu_hat + sig * u[i];
+                log_det += log_sig;
+            }
+        }
+        log_det
+    }
+
+    /// Reverse-topological VJP adjoint in-place using cached `(sig, d_log_sig)` from [`Self::forward_into`].
+    pub fn vjp_with_jacobian_cached_into(
+        &self,
+        u: &[f64],
+        g_theta: &[f64],
+        sig_cache: &[(f64, f64)],
+        adj: &mut [f64],
+        g_u_out: &mut [f64],
+    ) {
+        if self.is_identity() {
+            g_u_out.copy_from_slice(g_theta);
+            return;
+        }
+        adj.copy_from_slice(g_theta);
+        for &i in self.order.iter().rev() {
+            if let Some(slot) = self.child_slot[i] {
+                let ch = &self.children[slot];
+                let (sig, d_log_sig) = sig_cache[slot];
+                let adj_i = adj[i];
+                g_u_out[i] = adj_i * sig;
+                adj[ch.parent_idx] += adj_i * (d_log_sig * sig * u[i]) + d_log_sig;
+                for &(a, w, _) in &ch.loc_parents {
+                    adj[a] += adj_i * w;
+                }
+            } else {
+                g_u_out[i] = adj[i];
+            }
+        }
+    }
+
     /// Reverse-topological VJP adjoint: given `(u, theta = T_nc(u), g_theta = grad_theta l_u)`,
     /// computes `g_u = DT_nc(u)^T g_theta + grad_u log|det DT_nc(u)|`.
     #[must_use]
@@ -363,8 +426,8 @@ pub enum AffineOperator {
         bulk: f64,
         /// Retained Ritz eigenvalues `lambda_k` (length `k`).
         ritz_vals: Vec<f64>,
-        /// Retained Ritz vectors `V_k` stored as `k` vectors of length `d`.
-        ritz_vecs: Vec<Vec<f64>>,
+        /// Retained Ritz vectors `V_k` flattened row-major (`k * d`, vector `j` at `j*d..(j+1)*d`).
+        ritz_vecs: Vec<f64>,
         /// Exact `k x k` Gram-corrected `log|det S|`.
         log_det: f64,
     },
@@ -404,22 +467,21 @@ impl AffineWhitening {
         }
     }
 
-    /// Forward map `w -> u = shift + S w`.
-    #[must_use]
-    pub fn forward(&self, w: &[f64]) -> Vec<f64> {
+    /// Forward map `w -> u = shift + S w` written in-place into `u_out`.
+    pub fn forward_into(&self, w: &[f64], u_out: &mut [f64], coeffs: &mut Vec<f64>) {
         let d = self.dim;
         match &self.op {
-            AffineOperator::Identity => w.to_vec(),
+            AffineOperator::Identity => u_out.copy_from_slice(w),
             AffineOperator::Diagonal { scale, .. } => {
-                (0..d).map(|i| self.shift[i] + scale[i] * w[i]).collect()
+                for i in 0..d {
+                    u_out[i] = self.shift[i] + scale[i] * w[i];
+                }
             }
             AffineOperator::DenseSpd { s_mat, .. } => {
-                let mut u = self.shift.clone();
                 for i in 0..d {
                     let row = &s_mat[i * d..(i + 1) * d];
-                    u[i] += dot(row, w);
+                    u_out[i] = self.shift[i] + dot(row, w);
                 }
-                u
             }
             AffineOperator::Dplr {
                 d_inv_sqrt,
@@ -430,22 +492,36 @@ impl AffineWhitening {
             } => {
                 let b_inv_sqrt = bulk.sqrt().recip();
                 let k = ritz_vals.len();
-                let mut coeffs = vec![0.0; k];
+                coeffs.resize(k, 0.0);
                 for j in 0..k {
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
                     let delta = ritz_vals[j].sqrt().recip() - b_inv_sqrt;
-                    coeffs[j] = delta * dot(&ritz_vecs[j], w);
+                    coeffs[j] = delta * dot(rv, w);
                 }
-                let mut u = Vec::with_capacity(d);
                 for i in 0..d {
-                    let mut v = b_inv_sqrt * w[i];
-                    for j in 0..k {
-                        v += ritz_vecs[j][i] * coeffs[j];
-                    }
-                    u.push(self.shift[i] + d_inv_sqrt[i] * v);
+                    u_out[i] = b_inv_sqrt * w[i];
                 }
-                u
+                for j in 0..k {
+                    let cj = coeffs[j];
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
+                    for i in 0..d {
+                        u_out[i] += cj * rv[i];
+                    }
+                }
+                for i in 0..d {
+                    u_out[i] = self.shift[i] + d_inv_sqrt[i] * u_out[i];
+                }
             }
         }
+    }
+
+    /// Forward map `w -> u = shift + S w`.
+    #[must_use]
+    pub fn forward(&self, w: &[f64]) -> Vec<f64> {
+        let mut u = vec![0.0; self.dim];
+        let mut coeffs = Vec::new();
+        self.forward_into(w, &mut u, &mut coeffs);
+        u
     }
 
     /// Inverse map `u -> w = S^{-1} (u - shift)`.
@@ -481,37 +557,45 @@ impl AffineWhitening {
                 let k = ritz_vals.len();
                 let mut coeffs = vec![0.0; k];
                 for j in 0..k {
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
                     let delta = ritz_vals[j].sqrt() - b_sqrt;
-                    coeffs[j] = delta * dot(&ritz_vecs[j], &y);
+                    coeffs[j] = delta * dot(rv, &y);
                 }
-                let mut w = Vec::with_capacity(d);
-                for i in 0..d {
-                    let mut v = b_sqrt * y[i];
-                    for j in 0..k {
-                        v += ritz_vecs[j][i] * coeffs[j];
+                let mut w: Vec<f64> = (0..d).map(|i| b_sqrt * y[i]).collect();
+                for j in 0..k {
+                    let cj = coeffs[j];
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
+                    for i in 0..d {
+                        w[i] += cj * rv[i];
                     }
-                    w.push(v);
                 }
                 w
             }
         }
     }
 
-    /// Adjoint VJP `g_u -> g_w = S^T g_u`.
-    #[must_use]
-    pub fn vjp(&self, g_u: &[f64]) -> Vec<f64> {
+    /// Adjoint VJP `g_u -> g_w = S^T g_u` written in-place into `g_w_out`.
+    pub fn vjp_into(
+        &self,
+        g_u: &[f64],
+        g_w_out: &mut [f64],
+        y_scratch: &mut [f64],
+        coeffs: &mut Vec<f64>,
+    ) {
         let d = self.dim;
         match &self.op {
-            AffineOperator::Identity => g_u.to_vec(),
-            AffineOperator::Diagonal { scale, .. } => (0..d).map(|i| scale[i] * g_u[i]).collect(),
+            AffineOperator::Identity => g_w_out.copy_from_slice(g_u),
+            AffineOperator::Diagonal { scale, .. } => {
+                for i in 0..d {
+                    g_w_out[i] = scale[i] * g_u[i];
+                }
+            }
             AffineOperator::DenseSpd { s_mat, .. } => {
                 // S is symmetric, so S^T = S.
-                let mut g_w = vec![0.0; d];
                 for i in 0..d {
                     let row = &s_mat[i * d..(i + 1) * d];
-                    g_w[i] = dot(row, g_u);
+                    g_w_out[i] = dot(row, g_u);
                 }
-                g_w
             }
             AffineOperator::Dplr {
                 d_inv_sqrt,
@@ -521,23 +605,85 @@ impl AffineWhitening {
                 ..
             } => {
                 // S^T g = [b^{-1/2} I + V_k (Lambda_k^{-1/2} - b^{-1/2} I_k) V_k^T] (D^{-1/2} g)
-                let y: Vec<f64> = (0..d).map(|i| d_inv_sqrt[i] * g_u[i]).collect();
+                for i in 0..d {
+                    y_scratch[i] = d_inv_sqrt[i] * g_u[i];
+                }
                 let b_inv_sqrt = bulk.sqrt().recip();
                 let k = ritz_vals.len();
-                let mut coeffs = vec![0.0; k];
+                coeffs.resize(k, 0.0);
                 for j in 0..k {
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
                     let delta = ritz_vals[j].sqrt().recip() - b_inv_sqrt;
-                    coeffs[j] = delta * dot(&ritz_vecs[j], &y);
+                    coeffs[j] = delta * dot(rv, &y_scratch[..d]);
                 }
-                let mut g_w = Vec::with_capacity(d);
                 for i in 0..d {
-                    let mut v = b_inv_sqrt * y[i];
-                    for j in 0..k {
-                        v += ritz_vecs[j][i] * coeffs[j];
-                    }
-                    g_w.push(v);
+                    g_w_out[i] = b_inv_sqrt * y_scratch[i];
                 }
-                g_w
+                for j in 0..k {
+                    let cj = coeffs[j];
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
+                    for i in 0..d {
+                        g_w_out[i] += cj * rv[i];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adjoint VJP `g_u -> g_w = S^T g_u`.
+    #[must_use]
+    pub fn vjp(&self, g_u: &[f64]) -> Vec<f64> {
+        let mut g_w = vec![0.0; self.dim];
+        let mut y_scratch = vec![0.0; self.dim];
+        let mut coeffs = Vec::new();
+        self.vjp_into(g_u, &mut g_w, &mut y_scratch, &mut coeffs);
+        g_w
+    }
+
+    /// Apply linear factor `S * eps` without shift, written in-place into `out`.
+    pub fn apply_linear_into(&self, eps: &[f64], out: &mut [f64], coeffs: &mut Vec<f64>) {
+        let d = self.dim;
+        match &self.op {
+            AffineOperator::Identity => out.copy_from_slice(eps),
+            AffineOperator::Diagonal { scale, .. } => {
+                for i in 0..d {
+                    out[i] = scale[i] * eps[i];
+                }
+            }
+            AffineOperator::DenseSpd { s_mat, .. } => {
+                for i in 0..d {
+                    let row = &s_mat[i * d..(i + 1) * d];
+                    out[i] = dot(row, eps);
+                }
+            }
+            AffineOperator::Dplr {
+                d_inv_sqrt,
+                bulk,
+                ritz_vals,
+                ritz_vecs,
+                ..
+            } => {
+                let b_inv_sqrt = bulk.sqrt().recip();
+                let k = ritz_vals.len();
+                coeffs.resize(k, 0.0);
+                for j in 0..k {
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
+                    let delta = ritz_vals[j].sqrt().recip() - b_inv_sqrt;
+                    coeffs[j] = delta * dot(rv, eps);
+                }
+                for i in 0..d {
+                    out[i] = b_inv_sqrt * eps[i];
+                }
+                for j in 0..k {
+                    let cj = coeffs[j];
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
+                    for i in 0..d {
+                        out[i] += cj * rv[i];
+                    }
+                }
+                for i in 0..d {
+                    out[i] *= d_inv_sqrt[i];
+                }
             }
         }
     }
@@ -545,39 +691,92 @@ impl AffineWhitening {
     /// Apply linear factor `S` without shift (for sampling `L * eps` in `q_0(z)`).
     #[must_use]
     pub fn apply_linear(&self, eps: &[f64]) -> Vec<f64> {
-        let mut out = self.forward(eps);
-        for (o, &s) in out.iter_mut().zip(self.shift.iter()) {
-            *o -= s;
-        }
+        let mut out = vec![0.0; self.dim];
+        let mut coeffs = Vec::new();
+        self.apply_linear_into(eps, &mut out, &mut coeffs);
         out
+    }
+
+    /// Solve `S^{-1} delta` without shift, written in-place into `out`.
+    pub fn solve_linear_into(
+        &self,
+        delta: &[f64],
+        out: &mut [f64],
+        y_scratch: &mut [f64],
+        coeffs: &mut Vec<f64>,
+    ) {
+        let d = self.dim;
+        match &self.op {
+            AffineOperator::Identity => out.copy_from_slice(delta),
+            AffineOperator::Diagonal { scale, .. } => {
+                for i in 0..d {
+                    out[i] = delta[i] / scale[i];
+                }
+            }
+            AffineOperator::DenseSpd { s_inv, .. } => {
+                for i in 0..d {
+                    let row = &s_inv[i * d..(i + 1) * d];
+                    out[i] = dot(row, delta);
+                }
+            }
+            AffineOperator::Dplr {
+                d_inv_sqrt,
+                bulk,
+                ritz_vals,
+                ritz_vecs,
+                ..
+            } => {
+                for i in 0..d {
+                    y_scratch[i] = delta[i] / d_inv_sqrt[i];
+                }
+                let b_sqrt = bulk.sqrt();
+                let k = ritz_vals.len();
+                coeffs.resize(k, 0.0);
+                for j in 0..k {
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
+                    let delta_j = ritz_vals[j].sqrt() - b_sqrt;
+                    coeffs[j] = delta_j * dot(rv, &y_scratch[..d]);
+                }
+                for i in 0..d {
+                    out[i] = b_sqrt * y_scratch[i];
+                }
+                for j in 0..k {
+                    let cj = coeffs[j];
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
+                    for i in 0..d {
+                        out[i] += cj * rv[i];
+                    }
+                }
+            }
+        }
     }
 
     /// Solve `S^{-1} delta` without shift (for computing Mahalanobis distance in `q_0(z)`).
     #[must_use]
     pub fn solve_linear(&self, delta: &[f64]) -> Vec<f64> {
-        let shifted: Vec<f64> = delta
-            .iter()
-            .zip(self.shift.iter())
-            .map(|(&x, &s)| x + s)
-            .collect();
-        self.inverse(&shifted)
+        let mut out = vec![0.0; self.dim];
+        let mut y_scratch = vec![0.0; self.dim];
+        let mut coeffs = Vec::new();
+        self.solve_linear_into(delta, &mut out, &mut y_scratch, &mut coeffs);
+        out
     }
 
-    /// Apply `S^{-T} g` without shift (for exact gradient `grad_z log q_0(z)`).
-    #[must_use]
-    pub fn solve_linear_transpose(&self, g: &[f64]) -> Vec<f64> {
+    /// Apply `S^{-T} g` without shift, written in-place into `out`.
+    pub fn solve_linear_transpose_into(&self, g: &[f64], out: &mut [f64], coeffs: &mut Vec<f64>) {
         let d = self.dim;
         match &self.op {
-            AffineOperator::Identity => g.to_vec(),
-            AffineOperator::Diagonal { scale, .. } => (0..d).map(|i| g[i] / scale[i]).collect(),
+            AffineOperator::Identity => out.copy_from_slice(g),
+            AffineOperator::Diagonal { scale, .. } => {
+                for i in 0..d {
+                    out[i] = g[i] / scale[i];
+                }
+            }
             AffineOperator::DenseSpd { s_inv, .. } => {
                 // S^{-1} is symmetric.
-                let mut out = vec![0.0; d];
                 for i in 0..d {
                     let row = &s_inv[i * d..(i + 1) * d];
                     out[i] = dot(row, g);
                 }
-                out
             }
             AffineOperator::Dplr {
                 d_inv_sqrt,
@@ -589,22 +788,36 @@ impl AffineWhitening {
                 // S^{-T} g = D^{1/2} [b^{1/2} I + V_k (Lambda_k^{1/2} - b^{1/2} I_k) V_k^T] g
                 let b_sqrt = bulk.sqrt();
                 let k = ritz_vals.len();
-                let mut coeffs = vec![0.0; k];
+                coeffs.resize(k, 0.0);
                 for j in 0..k {
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
                     let delta = ritz_vals[j].sqrt() - b_sqrt;
-                    coeffs[j] = delta * dot(&ritz_vecs[j], g);
+                    coeffs[j] = delta * dot(rv, g);
                 }
-                let mut out = Vec::with_capacity(d);
                 for i in 0..d {
-                    let mut v = b_sqrt * g[i];
-                    for j in 0..k {
-                        v += ritz_vecs[j][i] * coeffs[j];
-                    }
-                    out.push(v / d_inv_sqrt[i]);
+                    out[i] = b_sqrt * g[i];
                 }
-                out
+                for j in 0..k {
+                    let cj = coeffs[j];
+                    let rv = &ritz_vecs[j * d..(j + 1) * d];
+                    for i in 0..d {
+                        out[i] += cj * rv[i];
+                    }
+                }
+                for i in 0..d {
+                    out[i] /= d_inv_sqrt[i];
+                }
             }
         }
+    }
+
+    /// Apply `S^{-T} g` without shift (for exact gradient `grad_z log q_0(z)`).
+    #[must_use]
+    pub fn solve_linear_transpose(&self, g: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0; self.dim];
+        let mut coeffs = Vec::new();
+        self.solve_linear_transpose_into(g, &mut out, &mut coeffs);
+        out
     }
 }
 
@@ -620,7 +833,7 @@ pub struct QuadraticShear {
     pub dim: usize,
     /// Indices of `U_free = {0..d} \ (C U P_scale U P_loc)`.
     pub free_indices: Vec<usize>,
-    /// Orthonormal ridge-aligned basis columns `Q_free` (`r <= 4` vectors of length `|U_free|`).
+    /// Orthonormal ridge-aligned basis columns `Q_free` (`r <= 12` vectors of length `|U_free|`).
     pub basis: Vec<Vec<f64>>,
     /// Strictly lower-triangular shear entries `(c, p, q_cp)` with `0 <= p < c < r`.
     pub coeffs: Vec<(usize, usize, f64)>,
@@ -651,14 +864,24 @@ impl QuadraticShear {
         self.coeffs.is_empty()
     }
 
-    /// Forward map `z -> w = T_qtm(z)` (`log|det DT_qtm| == 0`).
-    #[must_use]
-    pub fn forward(&self, z: &[f64]) -> Vec<f64> {
+    /// Forward map `z -> w = T_qtm(z)` written in-place into `w_out` with zero heap allocations.
+    pub fn forward_into(&self, z: &[f64], w_out: &mut [f64]) {
+        w_out.copy_from_slice(z);
         if self.is_identity() {
-            return z.to_vec();
+            return;
         }
         let r = self.basis.len();
-        let mut v = vec![0.0; r];
+        let mut v_stack = [0.0_f64; 16];
+        let mut delta_stack = [0.0_f64; 16];
+        let mut v_heap;
+        let mut delta_heap;
+        let (v, delta): (&mut [f64], &mut [f64]) = if r <= 16 {
+            (&mut v_stack[..r], &mut delta_stack[..r])
+        } else {
+            v_heap = vec![0.0; r];
+            delta_heap = vec![0.0; r];
+            (&mut v_heap, &mut delta_heap)
+        };
         for (col, q) in self.basis.iter().enumerate() {
             let mut acc = 0.0;
             for (&idx, &q_i) in self.free_indices.iter().zip(q.iter()) {
@@ -666,19 +889,24 @@ impl QuadraticShear {
             }
             v[col] = acc;
         }
-        let mut delta = vec![0.0; r];
         for &(c, p, q_cp) in &self.coeffs {
             delta[c] += q_cp * v[p] * v[p];
         }
-        let mut w = z.to_vec();
         for (col, q) in self.basis.iter().enumerate() {
             let dc = delta[col];
             if dc != 0.0 {
                 for (&idx, &q_i) in self.free_indices.iter().zip(q.iter()) {
-                    w[idx] += q_i * dc;
+                    w_out[idx] += q_i * dc;
                 }
             }
         }
+    }
+
+    /// Forward map `z -> w = T_qtm(z)` (`log|det DT_qtm| == 0`).
+    #[must_use]
+    pub fn forward(&self, z: &[f64]) -> Vec<f64> {
+        let mut w = vec![0.0; self.dim];
+        self.forward_into(z, &mut w);
         w
     }
 
@@ -719,15 +947,27 @@ impl QuadraticShear {
         z
     }
 
-    /// Exact VJP `g_w -> g_z = DT_qtm(z)^T g_w`.
-    #[must_use]
-    pub fn vjp(&self, z: &[f64], g_w: &[f64]) -> Vec<f64> {
+    /// Exact VJP `g_w -> g_z = DT_qtm(z)^T g_w` written in-place into `g_z_out` with zero heap allocations.
+    pub fn vjp_into(&self, z: &[f64], g_w: &[f64], g_z_out: &mut [f64]) {
+        g_z_out.copy_from_slice(g_w);
         if self.is_identity() {
-            return g_w.to_vec();
+            return;
         }
         let r = self.basis.len();
-        let mut v = vec![0.0; r];
-        let mut g_y = vec![0.0; r];
+        let mut v_stack = [0.0_f64; 16];
+        let mut gy_stack = [0.0_f64; 16];
+        let mut adj_stack = [0.0_f64; 16];
+        let mut v_heap;
+        let mut gy_heap;
+        let mut adj_heap;
+        let (v, g_y, adj_v): (&mut [f64], &mut [f64], &mut [f64]) = if r <= 16 {
+            (&mut v_stack[..r], &mut gy_stack[..r], &mut adj_stack[..r])
+        } else {
+            v_heap = vec![0.0; r];
+            gy_heap = vec![0.0; r];
+            adj_heap = vec![0.0; r];
+            (&mut v_heap, &mut gy_heap, &mut adj_heap)
+        };
         for (col, q) in self.basis.iter().enumerate() {
             let mut av = 0.0;
             let mut ag = 0.0;
@@ -738,19 +978,24 @@ impl QuadraticShear {
             v[col] = av;
             g_y[col] = ag;
         }
-        let mut adj_v = vec![0.0; r];
         for &(c, p, q_cp) in &self.coeffs {
             adj_v[p] += 2.0 * q_cp * v[p] * g_y[c];
         }
-        let mut g_z = g_w.to_vec();
         for (col, q) in self.basis.iter().enumerate() {
             let a = adj_v[col];
             if a != 0.0 {
                 for (&idx, &q_i) in self.free_indices.iter().zip(q.iter()) {
-                    g_z[idx] += q_i * a;
+                    g_z_out[idx] += q_i * a;
                 }
             }
         }
+    }
+
+    /// Exact VJP `g_w -> g_z = DT_qtm(z)^T g_w`.
+    #[must_use]
+    pub fn vjp(&self, z: &[f64], g_w: &[f64]) -> Vec<f64> {
+        let mut g_z = vec![0.0; self.dim];
+        self.vjp_into(z, g_w, &mut g_z);
         g_z
     }
 }
@@ -794,7 +1039,118 @@ pub struct FrozenTransform {
     pub phase1_nonfinite: usize,
 }
 
+/// Reusable scratch workspace for allocation-free [`FrozenTransform::forward_into`] and
+/// [`FrozenTransform::vjp_into`] evaluations.
+#[derive(Clone, Debug, Default)]
+pub struct TransformWorkspace {
+    w: Vec<f64>,
+    u: Vec<f64>,
+    theta: Vec<f64>,
+    g_u: Vec<f64>,
+    g_w: Vec<f64>,
+    adj: Vec<f64>,
+    funnel_sig_cache: Vec<(f64, f64)>,
+    dplr_scratch: Vec<f64>,
+    dplr_coeffs: Vec<f64>,
+}
+
+impl TransformWorkspace {
+    /// Allocate a workspace sized for `transform`.
+    #[must_use]
+    pub fn new(transform: &FrozenTransform) -> Self {
+        let d = transform.dim;
+        let n_children = transform.funnel.children.len();
+        let k_dplr = match &transform.affine.op {
+            AffineOperator::Dplr { ritz_vals, .. } => ritz_vals.len(),
+            _ => 0,
+        };
+        Self {
+            w: vec![0.0; d],
+            u: vec![0.0; d],
+            theta: vec![0.0; d],
+            g_u: vec![0.0; d],
+            g_w: vec![0.0; d],
+            adj: vec![0.0; d],
+            funnel_sig_cache: vec![(1.0, 0.0); n_children],
+            dplr_scratch: vec![0.0; d],
+            dplr_coeffs: vec![0.0; k_dplr],
+        }
+    }
+
+    /// Borrow the most recently computed `theta = T(z)`.
+    #[inline]
+    #[must_use]
+    pub fn theta(&self) -> &[f64] {
+        &self.theta
+    }
+}
+
 impl FrozenTransform {
+    /// Allocation-free forward map `z -> ws.theta = T(z)`, returning `log|det DT(z)|`.
+    /// Also populates intermediates (`ws.w`, `ws.u`, `ws.funnel_sig_cache`) for [`Self::vjp_into`].
+    pub fn forward_into(&self, z: &[f64], ws: &mut TransformWorkspace) -> f64 {
+        let w_ref: &[f64] = if self.shear.is_identity() {
+            z
+        } else {
+            self.shear.forward_into(z, &mut ws.w);
+            &ws.w
+        };
+        let u_ref: &[f64] = if matches!(self.affine.op, AffineOperator::Identity) {
+            w_ref
+        } else {
+            self.affine
+                .forward_into(w_ref, &mut ws.u, &mut ws.dplr_coeffs);
+            &ws.u
+        };
+        let log_det_nc = self
+            .funnel
+            .forward_into(u_ref, &mut ws.theta, &mut ws.funnel_sig_cache);
+        log_det_nc + self.affine.log_det()
+    }
+
+    /// Allocation-free reverse-mode VJP using intermediates populated by [`Self::forward_into`].
+    pub fn vjp_into(
+        &self,
+        z: &[f64],
+        g_theta: &[f64],
+        g_z_out: &mut [f64],
+        ws: &mut TransformWorkspace,
+    ) {
+        let u_ref: &[f64] = if matches!(self.affine.op, AffineOperator::Identity) {
+            if self.shear.is_identity() { z } else { &ws.w }
+        } else {
+            &ws.u
+        };
+        let g_u_ref: &[f64] = if self.funnel.is_identity() {
+            g_theta
+        } else {
+            self.funnel.vjp_with_jacobian_cached_into(
+                u_ref,
+                g_theta,
+                &ws.funnel_sig_cache,
+                &mut ws.adj,
+                &mut ws.g_u,
+            );
+            &ws.g_u
+        };
+        let g_w_ref: &[f64] = if matches!(self.affine.op, AffineOperator::Identity) {
+            g_u_ref
+        } else {
+            self.affine.vjp_into(
+                g_u_ref,
+                &mut ws.g_w,
+                &mut ws.dplr_scratch,
+                &mut ws.dplr_coeffs,
+            );
+            &ws.g_w
+        };
+        if self.shear.is_identity() {
+            g_z_out.copy_from_slice(g_w_ref);
+        } else {
+            self.shear.vjp_into(z, g_w_ref, g_z_out);
+        }
+    }
+
     /// Forward map `z -> (theta, log|det DT(z)|)`.
     #[must_use]
     pub fn forward(&self, z: &[f64]) -> (Vec<f64>, f64) {
@@ -849,6 +1205,7 @@ impl FrozenTransform {
 pub struct FlattenedEvaluator<'a, E> {
     inner: &'a mut E,
     transform: &'a FrozenTransform,
+    ws: TransformWorkspace,
     grad_buf: Vec<f64>,
     eval_count: usize,
     n_nonfinite: usize,
@@ -871,10 +1228,35 @@ impl<'a, E: GradEvaluator> FlattenedEvaluator<'a, E> {
         Self {
             inner,
             transform,
+            ws: TransformWorkspace::new(transform),
             grad_buf: vec![0.0; dim],
             eval_count: 0,
             n_nonfinite: 0,
         }
+    }
+
+    /// Wrap a `GradEvaluator` with a frozen `FrozenTransform` reusing caller-provided scratch buffers.
+    #[must_use]
+    pub const fn new_with_scratch(
+        inner: &'a mut E,
+        transform: &'a FrozenTransform,
+        ws: TransformWorkspace,
+        grad_buf: Vec<f64>,
+    ) -> Self {
+        Self {
+            inner,
+            transform,
+            ws,
+            grad_buf,
+            eval_count: 0,
+            n_nonfinite: 0,
+        }
+    }
+
+    /// Reclaim the scratch workspace, gradient buffer, and evaluation counters for worker reuse.
+    #[must_use]
+    pub fn into_scratch(self) -> (TransformWorkspace, Vec<f64>, usize, usize) {
+        (self.ws, self.grad_buf, self.eval_count, self.n_nonfinite)
     }
 
     /// Number of underlying oracle evaluations made through this wrapper.
@@ -889,6 +1271,36 @@ impl<'a, E: GradEvaluator> FlattenedEvaluator<'a, E> {
     #[must_use]
     pub const fn n_nonfinite(&self) -> usize {
         self.n_nonfinite
+    }
+
+    /// Reset evaluation counters (used when reusing a worker `FlattenedEvaluator` across particles).
+    #[inline]
+    pub fn reset_counters(&mut self) {
+        self.eval_count = 0;
+        self.n_nonfinite = 0;
+    }
+
+    /// Borrow the transformed `theta = T(z)` computed by the most recent `log_density` or
+    /// `log_density_grad` call.
+    #[inline]
+    #[must_use]
+    pub fn last_theta(&self) -> &[f64] {
+        self.ws.theta()
+    }
+
+    /// Evaluate pulled-back `l_tilde(z)` and write `theta = T(z)` into `theta_out` in a single
+    /// forward pass (eliminating redundant `transform.forward(&z)` in Tier-0 / Tier-1).
+    ///
+    /// # Errors
+    /// Propagates any fatal [`OracleError`].
+    pub fn log_density_with_theta(
+        &mut self,
+        z: &[f64],
+        theta_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        let res = self.log_density(z)?;
+        theta_out.copy_from_slice(self.ws.theta());
+        Ok(res)
     }
 }
 
@@ -908,13 +1320,13 @@ impl<E: GradEvaluator> DensityEvaluator for FlattenedEvaluator<'_, E> {
             self.n_nonfinite += 1;
             return Ok(EvalOutcome::OutsideSupport);
         }
-        let (theta, log_det) = self.transform.forward(z);
-        if !log_det.is_finite() || !theta.iter().all(|v| v.is_finite()) {
+        let log_det = self.transform.forward_into(z, &mut self.ws);
+        if !log_det.is_finite() || !self.ws.theta.iter().all(|v| v.is_finite()) {
             self.n_nonfinite += 1;
             return Ok(EvalOutcome::OutsideSupport);
         }
         self.eval_count += 1;
-        match self.inner.log_density(&theta)? {
+        match self.inner.log_density(&self.ws.theta)? {
             EvalOutcome::Finite(lp) if lp.is_finite() => {
                 let total = lp + log_det;
                 if total.is_finite() {
@@ -950,22 +1362,23 @@ impl<E: GradEvaluator> GradEvaluator for FlattenedEvaluator<'_, E> {
             self.n_nonfinite += 1;
             return Ok(EvalOutcome::OutsideSupport);
         }
-        let (_w, u, theta, log_det) = self.transform.forward_detailed(z);
-        if !log_det.is_finite() || !theta.iter().all(|v| v.is_finite()) {
+        let log_det = self.transform.forward_into(z, &mut self.ws);
+        if !log_det.is_finite() || !self.ws.theta.iter().all(|v| v.is_finite()) {
             self.n_nonfinite += 1;
             return Ok(EvalOutcome::OutsideSupport);
         }
         self.eval_count += 1;
-        match self.inner.log_density_grad(&theta, &mut self.grad_buf)? {
+        match self
+            .inner
+            .log_density_grad(&self.ws.theta, &mut self.grad_buf)?
+        {
             EvalOutcome::Finite(lp)
                 if lp.is_finite() && self.grad_buf.iter().all(|g| g.is_finite()) =>
             {
                 let total = lp + log_det;
-                let g_z = self
-                    .transform
-                    .vjp_with_jacobian(z, &u, &theta, &self.grad_buf);
-                if total.is_finite() && g_z.iter().all(|g| g.is_finite()) {
-                    grad_out.copy_from_slice(&g_z);
+                self.transform
+                    .vjp_into(z, &self.grad_buf, grad_out, &mut self.ws);
+                if total.is_finite() && grad_out.iter().all(|g| g.is_finite()) {
                     Ok(EvalOutcome::Finite(total))
                 } else {
                     self.n_nonfinite += 1;
@@ -1016,6 +1429,57 @@ struct ScoutSummary {
     init_grad_inf: f64,
 }
 
+/// Model-agnostic fallback feasible-start finder invoked ONLY when the initial origin-centered
+/// scout finds zero finite points (e.g., hard-wall domain constraints or shifted priors).
+///
+/// 1. Coordinate-axis rays `±c * e_j` for `c in [1.0, 3.0, 6.0, 12.0]`, scanning `j = 0..dim`
+///    in deterministic order and stopping immediately on the first finite point (`O(d)` evals).
+/// 2. Expanding-scale isotropic Gaussian draws (`sigma in [1.0, 3.0, 8.0, 20.0]`, 16 draws each)
+///    from a disjoint Philox substream.
+fn find_feasible_start_fallback<E: GradEvaluator>(
+    eval: &mut CountingEval<'_, E>,
+    dim: usize,
+    seed: u64,
+    theta_out: &mut [f64],
+    grad_out: &mut [f64],
+) -> Result<Option<f64>, OracleError> {
+    // 1. Coordinate-axis rays ±c * e_j for c in [1.0, 3.0, 6.0, 12.0].
+    theta_out.fill(0.0);
+    for &c in &[1.0_f64, 3.0, 6.0, 12.0] {
+        for j in 0..dim {
+            theta_out[j] = c;
+            if let EvalOutcome::Finite(v) = eval.eval_grad(theta_out, grad_out)? {
+                return Ok(Some(v));
+            }
+            theta_out[j] = -c;
+            if let EvalOutcome::Finite(v) = eval.eval_grad(theta_out, grad_out)? {
+                return Ok(Some(v));
+            }
+            theta_out[j] = 0.0;
+        }
+    }
+
+    // 2. Expanding-scale isotropic Gaussian draws (16 draws per sigma).
+    let mut rng = Substream::new(
+        seed,
+        PhaseDomain::Pilot,
+        stage_chain_id(STAGE_SCOUT, 0x000F_0000),
+        0,
+    );
+    for &sigma in &[1.0_f64, 3.0, 8.0, 20.0] {
+        for _ in 0..16 {
+            for x in theta_out.iter_mut() {
+                *x = rng.normal_f64() * sigma;
+            }
+            if let EvalOutcome::Finite(v) = eval.eval_grad(theta_out, grad_out)? {
+                return Ok(Some(v));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 /// Phase 1A: Bounded typical-set scout (`STAGE_SCOUT`, 2-4 starts, <= 8 trust-region steps).
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn run_typical_set_scout<E: GradEvaluator>(
@@ -1036,42 +1500,17 @@ fn run_typical_set_scout<E: GradEvaluator>(
     let mut cand = vec![0.0; dim];
     let mut cand_grad = vec![0.0; dim];
 
-    for s in 0..n_starts {
-        let mut rng = Substream::new(
-            seed,
-            PhaseDomain::Pilot,
-            stage_chain_id(STAGE_SCOUT, s as u32),
-            0,
-        );
-        // Find a finite overdispersed start.
-        let mut theta = vec![0.0; dim];
-        let mut lp = f64::NEG_INFINITY;
-        let mut found = false;
-        for attempt in 0..16 {
-            let spread = if s == 0 && attempt == 0 {
-                0.0
-            } else if attempt < 4 {
-                1.5 / ((dim as f64) / 10.0).sqrt().max(1.0)
-            } else {
-                0.25 / ((dim as f64) / 10.0).sqrt().max(1.0)
-            };
-            for x in &mut theta {
-                *x = rng.normal_f64() * spread;
-            }
-            if let EvalOutcome::Finite(v) = eval.eval_grad(&theta, &mut grad)? {
-                lp = v;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            continue;
-        }
-        if s == 0 {
+    let mut record_and_ascend = |eval: &mut CountingEval<'_, E>,
+                                 theta: &mut [f64],
+                                 grad: &mut [f64],
+                                 mut lp: f64,
+                                 record_init_grad: bool|
+     -> Result<(), OracleError> {
+        if record_init_grad {
             init_grad_inf = grad.iter().map(|g| g.abs()).fold(1.0_f64, f64::max);
         }
 
-        visited.push(theta.clone());
+        visited.push(theta.to_vec());
         visited_lps.push(lp);
         for j in 0..dim {
             let ag = grad[j].abs();
@@ -1085,7 +1524,7 @@ fn run_typical_set_scout<E: GradEvaluator>(
         // Up to 8 trust-region-capped ascent steps (never collapsing into a degenerate funnel neck).
         let mut trust_radius = 1.0_f64;
         for _step in 0..8 {
-            let g_norm = dot(&grad, &grad).sqrt();
+            let g_norm = dot(grad, grad).sqrt();
             if g_norm < 1e-6 || !g_norm.is_finite() {
                 break;
             }
@@ -1108,7 +1547,7 @@ fn run_typical_set_scout<E: GradEvaluator>(
                 alpha *= 0.35;
             }
             if accepted {
-                visited.push(theta.clone());
+                visited.push(theta.to_vec());
                 visited_lps.push(lp);
                 for j in 0..dim {
                     let ag = grad[j].abs();
@@ -1126,7 +1565,54 @@ fn run_typical_set_scout<E: GradEvaluator>(
                 }
             }
         }
-        starts_out.push(theta);
+        starts_out.push(theta.to_vec());
+        Ok(())
+    };
+
+    let mut any_found = false;
+    for s in 0..n_starts {
+        let mut rng = Substream::new(
+            seed,
+            PhaseDomain::Pilot,
+            stage_chain_id(STAGE_SCOUT, s as u32),
+            0,
+        );
+        // Find a finite overdispersed start.
+        let mut theta = vec![0.0; dim];
+        let mut lp = f64::NEG_INFINITY;
+        let mut found = false;
+        for attempt in 0..16 {
+            let spread = if s == 0 && attempt == 0 {
+                // Tiny deterministic jitter off exact [0.0; d] for d <= 64 so symmetric origin
+                // saddles never falsely report g_norm == 0 -> converged = true.
+                if dim <= 64 { 1e-2 } else { 0.0 }
+            } else if attempt < 4 {
+                1.5 / ((dim as f64) / 10.0).sqrt().max(1.0)
+            } else {
+                0.25 / ((dim as f64) / 10.0).sqrt().max(1.0)
+            };
+            for x in &mut theta {
+                *x = rng.normal_f64() * spread;
+            }
+            if let EvalOutcome::Finite(v) = eval.eval_grad(&theta, &mut grad)? {
+                lp = v;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            continue;
+        }
+        any_found = true;
+        record_and_ascend(eval, &mut theta, &mut grad, lp, s == 0)?;
+    }
+
+    // Fallback: ONLY when the initial scout found zero finite points.
+    if !any_found {
+        let mut theta = vec![0.0; dim];
+        if let Some(lp) = find_feasible_start_fallback(eval, dim, seed, &mut theta, &mut grad)? {
+            record_and_ascend(eval, &mut theta, &mut grad, lp, true)?;
+        }
     }
 
     if visited.is_empty() {
@@ -1708,6 +2194,216 @@ fn discover_funnel_transform<E: GradEvaluator>(
         return Ok(FunnelTransform::identity(d));
     }
 
+    // Rebuild parent_of after hub demotion.
+    let mut parent_of_post: Vec<Option<usize>> = vec![None; d];
+    for e in &selected {
+        parent_of_post[e.child] = Some(e.parent);
+    }
+
+    // Pass 2 (3-level nested funnel DAG discovery, e.g. hyper_sd -> group_sd_j -> theta_jk):
+    // Probe newly discovered Pass-1 children as candidate parents of unassigned coordinates
+    // while reserving >= 40% of funnel_budget for Laplace anchor fitting & location discovery.
+    let pass2_eval_cap = (funnel_budget * 3) / 5;
+    let mut probed_parents = vec![false; d];
+    for &(k, _, _) in &parent_stencils {
+        probed_parents[k] = true;
+    }
+    let mut pass2_candidates: Vec<usize> = selected
+        .iter()
+        .map(|e| e.child)
+        .filter(|&c| !probed_parents[c])
+        .collect();
+    pass2_candidates.sort_unstable();
+    pass2_candidates.dedup();
+    pass2_candidates.truncate(8);
+
+    if !pass2_candidates.is_empty()
+        && eval.eval_count.saturating_sub(start_evals) + 8 <= pass2_eval_cap
+    {
+        let mut pass2_prescreen: Vec<(usize, f64, f64)> = Vec::new();
+        for &k in &pass2_candidates {
+            if eval.eval_count.saturating_sub(start_evals) + 4 > pass2_eval_cap {
+                break;
+            }
+            let eff_scale = scout.scales[k].clamp(0.5, 5.0);
+            let mut p_plus = vec![0.0; d];
+            let mut p_minus = vec![0.0; d];
+            let mut ok = true;
+            for (sign, target) in [(1.5_f64, &mut p_plus), (-1.5_f64, &mut p_minus)] {
+                let h = 1e-4;
+                for j in 0..d {
+                    let vj = if j == k { 0.0 } else { base_rad[j] };
+                    pt[j] = scout.center[j] + h * vj;
+                }
+                pt[k] = scout.center[k] + sign * eff_scale;
+                let rp = eval.eval_grad(&pt, &mut g_p)?;
+                for j in 0..d {
+                    let vj = if j == k { 0.0 } else { base_rad[j] };
+                    pt[j] = scout.center[j] - h * vj;
+                }
+                pt[k] = scout.center[k] + sign * eff_scale;
+                let rm = eval.eval_grad(&pt, &mut g_m)?;
+                if matches!((rp, rm), (EvalOutcome::Finite(_), EvalOutcome::Finite(_))) {
+                    for j in 0..d {
+                        if j != k {
+                            target[j] = (-(g_p[j] - g_m[j]) / (2.0 * h)) * base_rad[j];
+                        }
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let mut max_delta = 0.0_f64;
+            for i in 0..d {
+                if i == k || parent_of_post[i].is_some() || demoted[i] {
+                    continue;
+                }
+                if p_plus[i] > 0.0 && p_minus[i] > 0.0 {
+                    let delta = (p_plus[i].ln() - p_minus[i].ln()).abs();
+                    if delta.is_finite() && delta > max_delta {
+                        max_delta = delta;
+                    }
+                }
+            }
+            if max_delta > 1.2 {
+                pass2_prescreen.push((k, max_delta, eff_scale));
+            }
+        }
+
+        pass2_prescreen.sort_by(|a, b| b.1.total_cmp(&a.1));
+        pass2_prescreen.truncate(2);
+
+        let mut pass2_stencils: Vec<(usize, [f64; 5], Vec<[f64; 5]>)> = Vec::new();
+        for &(k, _, eff_scale) in &pass2_prescreen {
+            let used = eval.eval_count.saturating_sub(start_evals);
+            let exact_this = false;
+            let est_cost = 40;
+            if used + est_cost > pass2_eval_cap {
+                break;
+            }
+            let ts = [-2.0_f64, -1.0, 0.0, 1.0, 2.0];
+            let mut xs = [0.0; 5];
+            let mut p_table = vec![[0.0; 5]; d];
+            let mut ok = true;
+            for (m, &t) in ts.iter().enumerate() {
+                let mut st = scout.center.clone();
+                st[k] += t * eff_scale;
+                xs[m] = st[k];
+                let mut probe_rng = Substream::new(
+                    seed,
+                    PhaseDomain::Pilot,
+                    stage_chain_id(STAGE_FUNNEL, (d + k) as u32 + 1),
+                    0,
+                );
+                if let Some(prec) = estimate_diag_precision_at(
+                    eval,
+                    &st,
+                    &scout.scales,
+                    &mut probe_rng,
+                    exact_this,
+                )? {
+                    for i in 0..d {
+                        p_table[i][m] = prec[i];
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                pass2_stencils.push((k, xs, p_table));
+            }
+        }
+
+        if !pass2_stencils.is_empty() {
+            let all_stencils_sensitivity = |p_idx: usize, c_idx: usize| -> f64 {
+                for (k, _xs, p_table) in parent_stencils.iter().chain(pass2_stencils.iter()) {
+                    if *k == p_idx {
+                        let ym = p_table[c_idx][0];
+                        let yp = p_table[c_idx][4];
+                        if ym > 0.0 && yp > 0.0 {
+                            return (yp.ln() - ym.ln()).abs() * 0.25;
+                        }
+                    }
+                }
+                0.0
+            };
+
+            let mut pass2_edges: Vec<CandidateEdge> = Vec::new();
+            for &(k, ref xs, ref p_table) in &pass2_stencils {
+                for i in 0..d {
+                    if i == k || parent_of_post[i].is_some() || demoted[i] {
+                        continue;
+                    }
+                    let ys = &p_table[i];
+                    if ys.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                        continue;
+                    }
+                    let strictly_inc = ys.windows(2).all(|w| w[1] > w[0]);
+                    let strictly_dec = ys.windows(2).all(|w| w[1] < w[0]);
+                    if !strictly_inc && !strictly_dec {
+                        continue;
+                    }
+                    let log_p_m2 = ys[0].ln();
+                    let log_p_0 = ys[2].ln();
+                    let log_p_p2 = ys[4].ln();
+                    let delta = log_p_p2 - log_p_m2;
+                    if delta.abs() <= 1.5 {
+                        continue;
+                    }
+                    if log_p_p2 + log_p_m2 - 2.0 * log_p_0 < -0.35 * delta.abs() {
+                        continue;
+                    }
+                    let Some((alpha, log_a, log_b, r2)) = fit_precision_exp_plus_const(xs, ys)
+                    else {
+                        continue;
+                    };
+                    if r2 < 0.90 || !alpha.is_finite() || alpha.abs() < 1e-4 {
+                        continue;
+                    }
+                    let fwd_sens = delta.abs() * 0.25;
+                    let rev_sens = all_stencils_sensitivity(i, k);
+                    if fwd_sens <= 3.0 * rev_sens {
+                        continue;
+                    }
+                    pass2_edges.push(CandidateEdge {
+                        parent: k,
+                        child: i,
+                        alpha,
+                        log_a,
+                        log_b,
+                        r2,
+                        strength: fwd_sens,
+                    });
+                }
+            }
+
+            pass2_edges.sort_by(|a, b| b.strength.total_cmp(&a.strength));
+            for edge in pass2_edges {
+                if parent_of_post[edge.child].is_some() {
+                    continue;
+                }
+                let mut cur = Some(edge.parent);
+                let mut creates_cycle = false;
+                while let Some(node) = cur {
+                    if node == edge.child {
+                        creates_cycle = true;
+                        break;
+                    }
+                    cur = parent_of_post[node];
+                }
+                if !creates_cycle {
+                    parent_of_post[edge.child] = Some(edge.parent);
+                    selected.push(edge);
+                }
+            }
+        }
+    }
+
     // Partition into R = {0..d} \ C strictly before C, topological sort within C.
     let mut is_child = vec![false; d];
     for e in &selected {
@@ -2105,7 +2801,7 @@ fn eval_pulled_back_u_lp<E: GradEvaluator>(
 }
 
 /// Compact L-BFGS ascent on `l_tilde_u(u)` with two-loop recursion and Armijo backtracking.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 fn lbfgs_ascent_u<E: GradEvaluator>(
     eval: &mut CountingEval<'_, E>,
     funnel: &FunnelTransform,
@@ -2135,11 +2831,83 @@ fn lbfgs_ascent_u<E: GradEvaluator>(
     let grad_tol = 1e-4 * init_grad_inf.max(1.0);
     let mut x_new = vec![0.0; d];
     let mut g_new = vec![0.0; d];
+    let mut probe_v = vec![0.0; d];
+    let mut saddle_escapes = 0_usize;
 
     for _iter in 0..max_iters {
         let g_inf = g.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         if g_inf < grad_tol {
-            converged = true;
+            // Verify negative-semidefinite directional curvature along up to 4 probe directions
+            // so symmetric saddles / local minima are rejected or escaped rather than marked converged.
+            let mut escape_dir_found = false;
+            let mut is_saddle = false;
+            let n_probes = if d == 1 { 1 } else { 4 };
+            let h_probe = 1e-3_f64;
+            for p_idx in 0..n_probes {
+                if eval_cap.is_some_and(|cap| eval.eval_count >= cap) {
+                    break;
+                }
+                probe_v.fill(0.0);
+                match p_idx {
+                    0 => probe_v[0] = 1.0,
+                    1 => probe_v[1.min(d - 1)] = 1.0,
+                    2 => {
+                        let inv = 1.0 / (d as f64).sqrt();
+                        probe_v.fill(inv);
+                    }
+                    _ => {
+                        let inv = 1.0 / (d as f64).sqrt();
+                        for (j, vj) in probe_v.iter_mut().enumerate() {
+                            *vj = if j.is_multiple_of(2) { inv } else { -inv };
+                        }
+                    }
+                }
+                for j in 0..d {
+                    x_new[j] = x[j] + h_probe * probe_v[j];
+                }
+                if let EvalOutcome::Finite(_) =
+                    eval_pulled_back_u(eval, funnel, &x_new, &mut g_new)?
+                {
+                    let mut dg_v = 0.0;
+                    for j in 0..d {
+                        dg_v += (g_new[j] - g[j]) * probe_v[j];
+                    }
+                    let curv = dg_v / h_probe;
+                    if curv.is_finite() && curv > 1e-3 {
+                        is_saddle = true;
+                        if saddle_escapes < 2 {
+                            // Perturb along +/- probe_v to escape the saddle toward higher log-density.
+                            for &sign in &[0.25_f64, -0.25_f64] {
+                                if eval_cap.is_some_and(|cap| eval.eval_count >= cap) {
+                                    break;
+                                }
+                                for j in 0..d {
+                                    x_new[j] = x[j] + sign * probe_v[j];
+                                }
+                                if let EvalOutcome::Finite(lp_esc) =
+                                    eval_pulled_back_u(eval, funnel, &x_new, &mut g_new)?
+                                    && lp_esc > fx
+                                {
+                                    x.copy_from_slice(&x_new);
+                                    g.copy_from_slice(&g_new);
+                                    fx = lp_esc;
+                                    s_hist.clear();
+                                    y_hist.clear();
+                                    rho_hist.clear();
+                                    saddle_escapes += 1;
+                                    escape_dir_found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if escape_dir_found {
+                continue;
+            }
+            converged = !is_saddle;
             break;
         }
 
@@ -2344,16 +3112,41 @@ fn build_dense_whitening<E: GradEvaluator>(
         log_det -= 0.5 * lam.ln();
     }
 
+    // Reconstruct S = U diag(lam^{-1/2}) U^T and S^{-1} = U diag(lam^{1/2}) U^T via BLAS-3 matmul
+    // (Par::Seq guarantees identical SIMD reduction across 1-thread and N-thread Rayon).
+    let mut u_scaled_s = Mat::zeros(d, d);
+    let mut u_scaled_inv = Mat::zeros(d, d);
+    for k in 0..d {
+        let ls = lam_inv_sqrt[k];
+        let li = lam_sqrt[k];
+        for i in 0..d {
+            let uik = u_mat[(i, k)];
+            u_scaled_s[(i, k)] = uik * ls;
+            u_scaled_inv[(i, k)] = uik * li;
+        }
+    }
+    let mut s_faer = Mat::zeros(d, d);
+    let mut s_inv_faer = Mat::zeros(d, d);
+    faer::linalg::matmul::matmul(
+        s_faer.as_mut(),
+        faer::Accum::Replace,
+        u_scaled_s.as_ref(),
+        u_mat.transpose(),
+        1.0,
+        faer::Par::Seq,
+    );
+    faer::linalg::matmul::matmul(
+        s_inv_faer.as_mut(),
+        faer::Accum::Replace,
+        u_scaled_inv.as_ref(),
+        u_mat.transpose(),
+        1.0,
+        faer::Par::Seq,
+    );
     for i in 0..d {
         for j in 0..=i {
-            let mut acc_s = 0.0;
-            let mut acc_inv = 0.0;
-            for k in 0..d {
-                let uik = u_mat[(i, k)];
-                let ujk = u_mat[(j, k)];
-                acc_s += uik * lam_inv_sqrt[k] * ujk;
-                acc_inv += uik * lam_sqrt[k] * ujk;
-            }
+            let acc_s = f64::midpoint(s_faer[(i, j)], s_faer[(j, i)]);
+            let acc_inv = f64::midpoint(s_inv_faer[(i, j)], s_inv_faer[(j, i)]);
             s_mat[i * d + j] = acc_s;
             s_mat[j * d + i] = acc_s;
             s_inv[i * d + j] = acc_inv;
@@ -2646,6 +3439,11 @@ fn build_lanczos_dplr_whitening<E: GradEvaluator>(
 
     let log_det = log_det_d_inv_sqrt + ((d - k) as f64) * b_inv_sqrt.ln() + log_det_mk;
 
+    let mut ritz_vecs_flat = Vec::with_capacity(k * d);
+    for rv in &ritz_vecs {
+        ritz_vecs_flat.extend_from_slice(rv);
+    }
+
     Ok(AffineWhitening {
         dim: d,
         shift: center.to_vec(),
@@ -2653,7 +3451,7 @@ fn build_lanczos_dplr_whitening<E: GradEvaluator>(
             d_inv_sqrt,
             bulk,
             ritz_vals,
-            ritz_vecs,
+            ritz_vecs: ritz_vecs_flat,
             log_det,
         },
     })
@@ -2800,8 +3598,9 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
         }
     }
 
-    // 2. Generate M_val = 32 fixed held-out physical validation points spanning 1sigma-3sigma shells.
-    let m_val = 32_usize;
+    // 2. Generate M_val >= 64 (and >= 4 * r_cap) fixed held-out physical validation points spanning 1sigma-3sigma shells.
+    let r_cap = n_free.min(16);
+    let m_val = 64_usize.max(4 * r_cap);
     let mut val_physical: Vec<Vec<f64>> = Vec::with_capacity(m_val);
     let mut residuals: Vec<Vec<f64>> = Vec::with_capacity(m_val);
     let mut g_theta = vec![0.0; d];
@@ -2847,7 +3646,7 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
         return Ok(QuadraticShear::identity(d));
     }
 
-    // 3. Ridge-aligned Q_free: top r <= 4 eigenvectors of residual covariance sum_m r_m r_m^T.
+    // 3. Ridge-aligned Q_free: top r <= 16 eigenvectors of residual covariance sum_m r_m r_m^T.
     let mut cov: Mat<f64> = Mat::zeros(n_free, n_free);
     for res in &residuals {
         let r_norm = dot(res, res).sqrt().max(1e-12);
@@ -2869,7 +3668,7 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
     let eig_vals: Vec<f64> = (0..n_free).map(|i| s_vec[i]).collect();
     let u_mat = evd.U();
 
-    let r = n_free.min(4);
+    let r = r_cap;
     let mut order_eigs: Vec<usize> = (0..n_free).collect();
     order_eigs.sort_by(|&a, &b| eig_vals[b].total_cmp(&eig_vals[a]));
     order_eigs.truncate(r);
@@ -3017,6 +3816,66 @@ pub fn build_frozen_transform<E: GradEvaluator>(
         None
     };
 
+    // Zero-Overhead High-D Fast Path (dim >= 256):
+    // Avoid O(d^2) finite-difference sweeps, dense d x d matrix factorizations, and multi-chart
+    // searches. Run a single bounded O(d) L-BFGS warm-start + diagonal scale estimate and let
+    // Route D (FlattenedNuts with FisherGeometricMean diagonal adaptation) refine the metric.
+    if dim >= 256 {
+        let funnel = FunnelTransform::identity(dim);
+        let (mu1, lp1, mode_converged, lbfgs_dprec) = lbfgs_ascent_u(
+            &mut eval,
+            &funnel,
+            &scout.center,
+            25,
+            scout.init_grad_inf,
+            phase1_cap,
+        )?;
+        let (center_pt, mode_lp, mut diag_prec) = if lp1.is_finite() {
+            (mu1, lp1, lbfgs_dprec)
+        } else {
+            let lp0 = match eval_pulled_back_u_lp(&mut eval, &funnel, &scout.center)? {
+                EvalOutcome::Finite(v) => v,
+                EvalOutcome::OutsideSupport => 0.0,
+            };
+            (scout.center.clone(), lp0, scout.diag_prec_est.clone())
+        };
+        // Fast O(d) Rademacher diagonal curvature polish (8 grad evals) when within budget.
+        if phase1_cap.is_none_or(|cap| eval.eval_count.saturating_add(8) <= cap) {
+            let mut rad_rng =
+                Substream::new(seed, PhaseDomain::Pilot, stage_chain_id(STAGE_WHITEN, 0), 0);
+            if let Some(rad_prec) = estimate_diag_precision_at(
+                &mut eval,
+                &center_pt,
+                &scout.scales,
+                &mut rad_rng,
+                false,
+            )? {
+                for j in 0..dim {
+                    if rad_prec[j].is_finite() && rad_prec[j] > 1e-6 {
+                        diag_prec[j] = rad_prec[j].clamp(1e-6, 1e6);
+                    }
+                }
+            }
+        }
+        let affine = build_diagonal_whitening(&center_pt, &diag_prec);
+        let chart = LocalChart {
+            center: vec![0.0; dim],
+            scale: AffineWhitening::identity(dim),
+            weight: 1.0,
+            mode_lp: mode_lp + affine.log_det(),
+        };
+        return Ok(FrozenTransform {
+            dim,
+            funnel,
+            affine,
+            shear: QuadraticShear::identity(dim),
+            charts: vec![chart],
+            mode_converged,
+            phase1_evals: eval.eval_count,
+            phase1_nonfinite: eval.n_nonfinite,
+        });
+    }
+
     // Phase 1B: Black-box funnel non-centering (T_nc), charged against a single shared budget.
     let funnel = if options.enable_funnel_transform {
         let default_funnel_budget = (64 * dim).clamp(384, 1536);
@@ -3032,9 +3891,10 @@ pub fn build_frozen_transform<E: GradEvaluator>(
     // Phase 1C: Pulled-back multi-start L-BFGS charting (STAGE_CHART).
     let mut start_points: Vec<Vec<f64>> =
         scout.starts.iter().map(|th| funnel.inverse(th)).collect();
-    // Ensure at least 4 overdispersed starts for low/moderate dim so multimodal targets are found.
+    // Ensure overdispersed antithetic starts around both origin and u_center so isolated
+    // opposite-quadrant modes (e.g. symmetric 4-mode mixtures) are reliably discovered.
     let target_starts = if dim <= 32 {
-        6
+        8
     } else if dim <= 128 {
         4
     } else {
@@ -3042,16 +3902,45 @@ pub fn build_frozen_transform<E: GradEvaluator>(
     };
     let mut chart_rng = Substream::new(seed, PhaseDomain::Pilot, stage_chain_id(STAGE_CHART, 0), 0);
     let u_center = funnel.inverse(&scout.center);
+    let mut pair_idx = 0_usize;
     while start_points.len() < target_starts {
-        let idx = start_points.len();
-        let spread = if idx.is_multiple_of(2) { 3.0 } else { 6.0 };
-        let pt: Vec<f64> = (0..dim)
-            .map(|j| u_center[j] + chart_rng.normal_f64() * scout.scales[j].max(0.5) * spread)
+        let around_origin = pair_idx.is_multiple_of(2);
+        let spread = if pair_idx < 2 { 3.5 } else { 6.0 };
+        let delta: Vec<f64> = (0..dim)
+            .map(|j| chart_rng.normal_f64() * scout.scales[j].max(0.5) * spread)
             .collect();
-        start_points.push(pt);
+        let pt_pos: Vec<f64> = (0..dim)
+            .map(|j| {
+                if around_origin {
+                    delta[j]
+                } else {
+                    u_center[j] + delta[j]
+                }
+            })
+            .collect();
+        start_points.push(pt_pos);
+        if start_points.len() < target_starts {
+            let pt_neg: Vec<f64> = (0..dim)
+                .map(|j| {
+                    if around_origin {
+                        -delta[j]
+                    } else {
+                        u_center[j] - delta[j]
+                    }
+                })
+                .collect();
+            start_points.push(pt_neg);
+        }
+        pair_idx += 1;
     }
 
-    let max_lbfgs_iters = if dim <= 64 { 50 } else { 30 };
+    let max_lbfgs_iters = if dim <= 32 {
+        80
+    } else if dim <= 64 {
+        50
+    } else {
+        30
+    };
     let mut raw_modes: Vec<(Vec<f64>, f64, bool, Vec<f64>)> = Vec::new();
     for sp in &start_points {
         let (mu, lp, conv, dprec) = lbfgs_ascent_u(
@@ -3060,18 +3949,25 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             sp,
             max_lbfgs_iters,
             scout.init_grad_inf,
-            None,
+            phase1_cap,
         )?;
         if lp.is_finite() {
             raw_modes.push((mu, lp, conv, dprec));
         }
     }
 
-    // Check if multiple distinct basins were discovered; if so, expand up to 12 starts.
+    // Check if multiple distinct converged basins were discovered; if so, expand with
+    // reflections of discovered modes plus antithetic spread starts around origin & u_center.
     if raw_modes.len() >= 2 && dim <= 64 {
         let mut has_separated = false;
         'outer: for i in 0..raw_modes.len() {
+            if !raw_modes[i].2 {
+                continue;
+            }
             for j in (i + 1)..raw_modes.len() {
+                if !raw_modes[j].2 {
+                    continue;
+                }
                 let d_sq: f64 = raw_modes[i]
                     .0
                     .iter()
@@ -3086,20 +3982,63 @@ pub fn build_frozen_transform<E: GradEvaluator>(
         }
         let within_cap = phase1_cap.is_none_or(|cap| eval.eval_count < cap);
         if has_separated && within_cap {
-            for extra in 0..6 {
+            let mut extra_starts: Vec<Vec<f64>> = Vec::with_capacity(8);
+            // First, add origin-reflected probes `-mu` of distinct converged modes to catch
+            // opposite-quadrant symmetric basins.
+            for m in raw_modes.iter().filter(|m| m.2).take(4) {
+                let reflected: Vec<f64> = m.0.iter().map(|&v| -v).collect();
+                let already_near = raw_modes.iter().any(|existing| {
+                    let d_sq: f64 = existing
+                        .0
+                        .iter()
+                        .zip(reflected.iter())
+                        .map(|(&a, &b)| (a - b) * (a - b))
+                        .sum();
+                    d_sq.sqrt() < 1.5
+                });
+                if !already_near {
+                    extra_starts.push(reflected);
+                }
+            }
+            let mut extra_pair = 0_usize;
+            while extra_starts.len() < 8 {
+                let around_origin = extra_pair.is_multiple_of(2);
+                let spread = 3.5 + (extra_pair as f64) * 1.5;
+                let delta: Vec<f64> = (0..dim)
+                    .map(|j| chart_rng.normal_f64() * scout.scales[j].max(0.5) * spread)
+                    .collect();
+                let pt_pos: Vec<f64> = (0..dim)
+                    .map(|j| {
+                        if around_origin {
+                            delta[j]
+                        } else {
+                            u_center[j] + delta[j]
+                        }
+                    })
+                    .collect();
+                extra_starts.push(pt_pos);
+                if extra_starts.len() < 8 {
+                    let pt_neg: Vec<f64> = (0..dim)
+                        .map(|j| {
+                            if around_origin {
+                                -delta[j]
+                            } else {
+                                u_center[j] - delta[j]
+                            }
+                        })
+                        .collect();
+                    extra_starts.push(pt_neg);
+                }
+                extra_pair += 1;
+            }
+            for pt in &extra_starts {
                 if phase1_cap.is_some_and(|cap| eval.eval_count >= cap) {
                     break;
                 }
-                let spread = 3.0 + f64::from(extra);
-                let pt: Vec<f64> = (0..dim)
-                    .map(|j| {
-                        u_center[j] + chart_rng.normal_f64() * scout.scales[j].max(0.5) * spread
-                    })
-                    .collect();
                 let (mu, lp, conv, dprec) = lbfgs_ascent_u(
                     &mut eval,
                     &funnel,
-                    &pt,
+                    pt,
                     max_lbfgs_iters,
                     scout.init_grad_inf,
                     phase1_cap,
@@ -3136,13 +4075,21 @@ pub fn build_frozen_transform<E: GradEvaluator>(
         });
     }
 
-    // Sort modes descending by log-density and merge basins within d_M < 1.5 iff
-    // 5-point chord valley barrier <= 0.35 nats.
+    // Sort modes descending by log-density. Only converged stationary points (`conv == true`)
+    // may create multiple charts; if no L-BFGS run converged, keep only the single highest-lp
+    // point (`K = 1`, `mode_converged = false`) so unconverged iterates along a curved ridge
+    // never spawn spurious multimodal charts.
     raw_modes.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let best_lp = raw_modes[0].1;
+    let any_converged = raw_modes.iter().any(|m| m.2);
+    let candidate_modes: Vec<(Vec<f64>, f64, bool, Vec<f64>)> = if any_converged {
+        raw_modes.into_iter().filter(|m| m.2).collect()
+    } else {
+        raw_modes.into_iter().take(1).collect()
+    };
+    let best_lp = candidate_modes[0].1;
 
     let mut kept_modes: Vec<(Vec<f64>, f64, bool, Vec<f64>)> = Vec::new();
-    for mode in raw_modes {
+    for mode in candidate_modes {
         if best_lp - mode.1 > 25.0 {
             continue;
         }

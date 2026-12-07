@@ -1464,3 +1464,722 @@ fn vulkan_adapter_probing_and_compute_pipeline_roundtrip() {
         assert_eq!(err, GpuError::Fp64UnsupportedOnVulkan);
     }
 }
+
+// ============================================================================
+// 5. Vulkan Probe Report, Coalesced Reduction Limits & Batched GPU Cascade Tests
+// ============================================================================
+
+#[test]
+fn probe_vulkan_adapter_report_never_panics_and_reports_vulkan_backend() {
+    use numenomics_gpu::device::{
+        VulkanProbeReport, probe_vulkan_adapter, validate_coalesced_reduction_launch,
+    };
+
+    let report: VulkanProbeReport = probe_vulkan_adapter();
+    assert_eq!(report.backend, "Vulkan");
+    if report.vulkan_available {
+        assert_ne!(report.adapter_name, "");
+        assert!(report.max_buffer_size > 0);
+    } else {
+        assert!(!report.shader_f64);
+        assert_eq!(report.max_buffer_size, 0);
+        assert_eq!(report.device_type, "None");
+    }
+
+    // Coalesced reduction launch dimension validation (<= 65535 per workgroup axis).
+    let limits = VulkanDeviceLimits::wgpu_default();
+    assert_eq!(
+        validate_coalesced_reduction_launch(1024, 64, 8, limits),
+        Ok((1024 * 64 * 8, 1024 * 8, 1024))
+    );
+    let too_many_wg = validate_coalesced_reduction_launch(65_536, 4, 8, limits).unwrap_err();
+    assert!(
+        matches!(too_many_wg, GpuError::InvalidLaunchShape(ref msg) if msg.contains("max_compute_workgroups_per_dimension")),
+        "expected coalesced workgroup axis limit error, got: {too_many_wg:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn vulkan_cascade_reproduces_exact_gaussian_posterior_and_single_readback_hmc() {
+    use numenomics_gpu::cascade_vulkan::{
+        DefensiveProposal, VulkanCascadeConfig, VulkanCascadeEngine, VulkanCascadeTarget,
+        eval_defensive_log_density_cpu, eval_target_log_density_and_grad_cpu,
+    };
+
+    let dim = 8;
+    let mean = vec![1.5, -0.75, 0.25, 2.0, -1.0, 0.5, -0.25, 1.0];
+    let inv_diag_var = vec![1.0, 2.0, 0.5, 4.0, 1.0, 2.0, 1.5, 0.8];
+    let target = VulkanCascadeTarget::Gaussian {
+        mean: mean.clone(),
+        inv_diag_var: inv_diag_var.clone(),
+    };
+    let proposal = DefensiveProposal::single_isotropic(mean.clone(), 1.2).expect("proposal");
+
+    let cfg = VulkanCascadeConfig {
+        n_particles: 4096,
+        n_chains: 16,
+        n_hmc_steps: 4,
+        n_leapfrog: 8,
+        step_size: 0.12,
+        seed: 2026,
+        prefer_vulkan: true,
+        adapter_index: None,
+    };
+    let engine = VulkanCascadeEngine::new(cfg.clone()).expect("engine");
+    let res = engine.run_cascade(&target, &proposal).expect("cascade run");
+
+    assert_eq!(res.n_particles, 4096);
+    assert_eq!(res.dim, dim);
+    if engine.is_vulkan_active() {
+        assert_eq!(res.hmc_stage_readbacks, cfg.n_hmc_steps);
+    } else {
+        assert_eq!(res.hmc_stage_readbacks, 0);
+    }
+    assert!(
+        res.hmc_accept_rate > 0.70,
+        "expected high HMC acceptance rate on Gaussian, got {}",
+        res.hmc_accept_rate
+    );
+    // Exact normalized Gaussian has log Z = 0.0.
+    assert!(
+        res.log_evidence.abs() < 0.08,
+        "expected log_evidence ~ 0.0, got {}",
+        res.log_evidence
+    );
+    assert!(
+        res.ess > 400.0,
+        "expected healthy ESS on 8D Gaussian, got {}",
+        res.ess
+    );
+    for j in 0..dim {
+        let true_var = 1.0 / inv_diag_var[j];
+        assert!(
+            (res.posterior_mean[j] - mean[j]).abs() < 0.12,
+            "dim {j}: mean {} vs true {}",
+            res.posterior_mean[j],
+            mean[j]
+        );
+        assert!(
+            (res.posterior_var[j] - true_var).abs() < 0.25 * true_var + 0.08,
+            "dim {j}: var {} vs true {true_var}",
+            res.posterior_var[j]
+        );
+    }
+
+    // Deterministic reproducibility check.
+    let res2 = engine
+        .run_cascade(&target, &proposal)
+        .expect("second cascade run");
+    assert_eq!(res.log_evidence.to_bits(), res2.log_evidence.to_bits());
+    assert_eq!(res.posterior_mean, res2.posterior_mean);
+
+    // If a live Vulkan SHADER_F64 ICD is present on this host, verify <= 1e-12 parity with CPU FP64!
+    if engine.is_vulkan_active() {
+        let particles = engine
+            .generate_defensive_proposals(&proposal)
+            .expect("proposals");
+        let vk_logq = engine
+            .eval_defensive_log_density(&proposal, &particles)
+            .expect("vk logq");
+        let cpu_logq = eval_defensive_log_density_cpu(
+            &proposal,
+            particles.as_f64_slice().expect("f64"),
+            particles.batch_size(),
+        )
+        .expect("cpu logq");
+        for (i, (&a, &b)) in vk_logq.iter().zip(cpu_logq.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-12,
+                "defensive logq parity mismatch at {i}: vk={a}, cpu={b}"
+            );
+        }
+
+        let (vk_lp, vk_grad) = engine
+            .eval_target_log_density_and_grad(&target, &particles)
+            .expect("vk target");
+        let (cpu_lp, cpu_grad) = eval_target_log_density_and_grad_cpu(
+            &target,
+            particles.as_f64_slice().expect("f64"),
+            particles.batch_size(),
+        )
+        .expect("cpu target");
+        for (i, (&a, &b)) in vk_lp.iter().zip(cpu_lp.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-12,
+                "gaussian lp parity mismatch at {i}: vk={a}, cpu={b}"
+            );
+        }
+        for (i, (&a, &b)) in vk_grad.iter().zip(cpu_grad.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-12,
+                "gaussian grad parity mismatch at {i}: vk={a}, cpu={b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vulkan_cascade_reproduces_bimodal_64d_posterior() {
+    use numenomics_gpu::cascade_vulkan::{
+        DefensiveProposal, DefensiveProposalChart, VulkanCascadeConfig, VulkanCascadeEngine,
+        VulkanCascadeTarget,
+    };
+
+    let dim = 64;
+    let mut mode_a = vec![0.0_f64; dim];
+    let mut mode_b = vec![0.0_f64; dim];
+    mode_a[0] = 2.0;
+    mode_b[0] = -2.0;
+    let sigma = 0.5_f64;
+
+    let target = VulkanCascadeTarget::BimodalMixture {
+        mode_a: mode_a.clone(),
+        mode_b: mode_b.clone(),
+        sigma_a: sigma,
+        sigma_b: sigma,
+        weight_a: 0.5,
+    };
+    let proposal = DefensiveProposal::new(vec![
+        DefensiveProposalChart {
+            weight: 0.5,
+            center: mode_a,
+            diag_scale: vec![sigma; dim],
+            chol_lower: None,
+        },
+        DefensiveProposalChart {
+            weight: 0.5,
+            center: mode_b,
+            diag_scale: vec![sigma; dim],
+            chol_lower: None,
+        },
+    ])
+    .expect("two-chart proposal");
+
+    let cfg = VulkanCascadeConfig {
+        n_particles: 4096,
+        n_chains: 12,
+        n_hmc_steps: 3,
+        n_leapfrog: 6,
+        step_size: 0.08,
+        seed: 777,
+        prefer_vulkan: true,
+        adapter_index: None,
+    };
+    let engine = VulkanCascadeEngine::new(cfg).expect("engine");
+    let res = engine
+        .run_cascade(&target, &proposal)
+        .expect("bimodal 64D cascade");
+
+    assert_eq!(res.dim, 64);
+    assert_eq!(
+        res.hmc_stage_readbacks,
+        if engine.is_vulkan_active() { 3 } else { 0 }
+    );
+    assert!(
+        res.log_evidence.abs() < 0.12,
+        "expected bimodal 64D log_evidence ~ 0.0, got {}",
+        res.log_evidence
+    );
+    assert!(
+        res.ess > 500.0,
+        "expected high ESS on 64D bimodal mixture, got {}",
+        res.ess
+    );
+    // Symmetric mixture mean is 0 along all 64 dimensions; variance on dim 0 is 2^2 + 0.5^2 = 4.25.
+    assert!(
+        res.posterior_mean[0].abs() < 0.25,
+        "expected bimodal dim 0 mean ~ 0.0, got {}",
+        res.posterior_mean[0]
+    );
+    assert!(
+        (res.posterior_var[0] - 4.25).abs() < 0.35,
+        "expected bimodal dim 0 var ~ 4.25, got {}",
+        res.posterior_var[0]
+    );
+    for j in 1..dim {
+        assert!(
+            res.posterior_mean[j].abs() < 0.15,
+            "dim {j} mean {} too far from 0",
+            res.posterior_mean[j]
+        );
+        assert!(
+            (res.posterior_var[j] - 0.25).abs() < 0.12,
+            "dim {j} var {} too far from 0.25",
+            res.posterior_var[j]
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn vulkan_cascade_reproduces_blr_and_affine_posteriors_with_exact_gradients() {
+    use numenomics_gpu::cascade_vulkan::{
+        DefensiveProposal, VulkanCascadeConfig, VulkanCascadeEngine, VulkanCascadeTarget,
+        eval_target_log_density_and_grad_cpu,
+    };
+
+    // Synthetic 3D Bayesian Logistic Regression dataset with clear separation.
+    let dim = 3;
+    let n_obs = 24;
+    let true_beta = [1.2_f64, -0.9, 0.7];
+    let mut rng = Substream::new(9001, PhaseDomain::Pilot, 0, 0);
+    let mut x_flat = Vec::with_capacity(n_obs * dim);
+    let mut y = Vec::with_capacity(n_obs);
+    for _ in 0..n_obs {
+        let mut eta = 0.0;
+        for &tb in &true_beta {
+            let xij = rng.normal_f64();
+            x_flat.push(xij);
+            eta += xij * tb;
+        }
+        let prob = 1.0 / (1.0 + (-eta).exp());
+        y.push(if rng.uniform_f64() < prob { 1.0 } else { 0.0 });
+    }
+
+    let blr = VulkanCascadeTarget::BayesianLogisticRegression {
+        x_flat,
+        y,
+        n_obs,
+        dim,
+        prior_precision: 0.5,
+    };
+
+    // Verify analytical BLR gradient against central finite differences.
+    let test_pt = [0.4_f64, -0.3, 0.2];
+    let (_lp0, grad0) = eval_target_log_density_and_grad_cpu(&blr, &test_pt, 1).expect("blr eval");
+    let eps = 1e-6;
+    for j in 0..dim {
+        let mut p_plus = test_pt;
+        let mut p_minus = test_pt;
+        p_plus[j] += eps;
+        p_minus[j] -= eps;
+        let (lp_plus, _) = eval_target_log_density_and_grad_cpu(&blr, &p_plus, 1).expect("plus");
+        let (lp_minus, _) = eval_target_log_density_and_grad_cpu(&blr, &p_minus, 1).expect("minus");
+        let fd = (lp_plus[0] - lp_minus[0]) / (2.0 * eps);
+        assert!(
+            (grad0[j] - fd).abs() < 1e-7,
+            "BLR grad[{j}]={} vs fd={fd}",
+            grad0[j]
+        );
+    }
+
+    let proposal = DefensiveProposal::single_isotropic(vec![0.0; dim], 1.5).expect("proposal");
+    let cfg = VulkanCascadeConfig {
+        n_particles: 4096,
+        n_chains: 12,
+        n_hmc_steps: 4,
+        n_leapfrog: 8,
+        step_size: 0.1,
+        seed: 31415,
+        prefer_vulkan: true,
+        adapter_index: None,
+    };
+    let engine = VulkanCascadeEngine::new(cfg).expect("engine");
+    let res = engine.run_cascade(&blr, &proposal).expect("blr cascade");
+
+    assert!(res.log_evidence.is_finite());
+    assert!(res.ess > 50.0, "expected BLR ESS > 50, got {}", res.ess);
+    assert_eq!(
+        res.hmc_stage_readbacks,
+        if engine.is_vulkan_active() { 4 } else { 0 }
+    );
+    assert!(
+        res.hmc_accept_rate > 0.65,
+        "expected BLR HMC accept rate > 0.65, got {}",
+        res.hmc_accept_rate
+    );
+    // Posterior mean should recover the signs of true_beta = [+1.2, -0.9, +0.7].
+    assert!(
+        res.posterior_mean[0] > 0.0,
+        "expected beta[0] > 0, got {}",
+        res.posterior_mean[0]
+    );
+    assert!(
+        res.posterior_mean[1] < 0.0,
+        "expected beta[1] < 0, got {}",
+        res.posterior_mean[1]
+    );
+    assert!(
+        res.posterior_mean[2] > 0.0,
+        "expected beta[2] > 0, got {}",
+        res.posterior_mean[2]
+    );
+
+    // Also verify AffineGaussian gradient against central finite differences.
+    let affine = VulkanCascadeTarget::AffineGaussian {
+        mean: vec![0.5, -0.5],
+        precision_chol_lower: vec![2.0, 0.0, 0.6, 1.5],
+        dim: 2,
+    };
+    let pt2 = [1.1_f64, -0.2];
+    let (_alp, agrad) = eval_target_log_density_and_grad_cpu(&affine, &pt2, 1).expect("affine");
+    for j in 0..2 {
+        let mut pp = pt2;
+        let mut pm = pt2;
+        pp[j] += eps;
+        pm[j] -= eps;
+        let (lpp, _) = eval_target_log_density_and_grad_cpu(&affine, &pp, 1).expect("pp");
+        let (lpm, _) = eval_target_log_density_and_grad_cpu(&affine, &pm, 1).expect("pm");
+        let fd = (lpp[0] - lpm[0]) / (2.0 * eps);
+        assert!(
+            (agrad[j] - fd).abs() < 1e-7,
+            "Affine grad[{j}]={} vs fd={fd}",
+            agrad[j]
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn vulkan_cascade_cholesky_chart_solves_correlated_64d_blr() {
+    use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
+    use numenomics_gpu::cascade_vulkan::{
+        DefensiveProposal, DefensiveProposalChart, VulkanCascadeConfig, VulkanCascadeEngine,
+        VulkanCascadeTarget, eval_defensive_log_density_cpu,
+    };
+
+    // Helper: dense lower-triangular Cholesky factorization of SPD matrix A (row-major [d*d]).
+    fn cholesky_lower(a: &[f64], d: usize) -> Vec<f64> {
+        let mut l = vec![0.0_f64; d * d];
+        for i in 0..d {
+            for j in 0..=i {
+                let mut sum = a[i * d + j];
+                for k in 0..j {
+                    sum -= l[i * d + k] * l[j * d + k];
+                }
+                if i == j {
+                    assert!(sum > 0.0, "matrix not SPD at diag {i}: sum={sum}");
+                    l[i * d + j] = sum.sqrt();
+                } else {
+                    l[i * d + j] = sum / l[j * d + j];
+                }
+            }
+        }
+        l
+    }
+
+    // Helper: solve (L L^T) x = b given lower-triangular L.
+    fn cholesky_solve(chol: &[f64], rhs: &[f64], dim: usize) -> Vec<f64> {
+        let mut fwd = vec![0.0_f64; dim];
+        for i in 0..dim {
+            let mut acc = rhs[i];
+            for j in 0..i {
+                acc -= chol[i * dim + j] * fwd[j];
+            }
+            fwd[i] = acc / chol[i * dim + i];
+        }
+        let mut sol = vec![0.0_f64; dim];
+        for i in (0..dim).rev() {
+            let mut acc = fwd[i];
+            for j in (i + 1)..dim {
+                acc -= chol[j * dim + i] * sol[j];
+            }
+            sol[i] = acc / chol[i * dim + i];
+        }
+        sol
+    }
+
+    // Helper: invert lower-triangular L -> L_inv, then compute Sigma = L_inv^T * L_inv and its
+    // lower-triangular Cholesky factor L_cov so L_cov * L_cov^T = (L * L^T)^{-1}.
+    fn precision_chol_to_cov_chol(l_prec: &[f64], d: usize) -> Vec<f64> {
+        let mut l_inv = vec![0.0_f64; d * d];
+        for j in 0..d {
+            l_inv[j * d + j] = 1.0 / l_prec[j * d + j];
+            for i in (j + 1)..d {
+                let mut s = 0.0;
+                for k in j..i {
+                    s += l_prec[i * d + k] * l_inv[k * d + j];
+                }
+                l_inv[i * d + j] = -s / l_prec[i * d + i];
+            }
+        }
+        let mut cov = vec![0.0_f64; d * d];
+        for i in 0..d {
+            for j in 0..=i {
+                let mut s = 0.0;
+                let k_start = i.max(j);
+                for k in k_start..d {
+                    s += l_inv[k * d + i] * l_inv[k * d + j];
+                }
+                cov[i * d + j] = s;
+                cov[j * d + i] = s;
+            }
+        }
+        cholesky_lower(&cov, d)
+    }
+
+    // 1. Construct correlated 64D Bayesian Logistic Regression (equicorrelated rho = 0.7).
+    let dim = 64_usize;
+    let n_obs = 1024_usize;
+    let rho = 0.7_f64;
+    let sqrt_rho = rho.sqrt();
+    let sqrt_one_minus_rho = (1.0 - rho).sqrt();
+    let prior_precision = 2.0_f64;
+
+    let mut rng = Substream::new(20_260_503, PhaseDomain::Pilot, 0, 0);
+    let true_beta: Vec<f64> = (0..dim)
+        .map(|j| if j % 2 == 0 { 0.15 } else { -0.15 })
+        .collect();
+    let mut x_flat = Vec::with_capacity(n_obs * dim);
+    let mut y = Vec::with_capacity(n_obs);
+    for _ in 0..n_obs {
+        let common = rng.normal_f64();
+        let mut eta = 0.0;
+        for &tb in &true_beta {
+            let xij = sqrt_rho * common + sqrt_one_minus_rho * rng.normal_f64();
+            x_flat.push(xij);
+            eta += xij * tb;
+        }
+        let prob = 1.0 / (1.0 + (-eta).exp());
+        y.push(if rng.uniform_f64() < prob { 1.0 } else { 0.0 });
+    }
+
+    // 2. Compute exact Laplace approximation (beta_map, L_cov) via Newton-Raphson.
+    let mut beta_map = vec![0.0_f64; dim];
+    let mut neg_hess = vec![0.0_f64; dim * dim];
+    for _ in 0..12 {
+        let mut grad = vec![0.0_f64; dim];
+        for j in 0..dim {
+            grad[j] = -prior_precision * beta_map[j];
+        }
+        neg_hess.fill(0.0);
+        for j in 0..dim {
+            neg_hess[j * dim + j] = prior_precision;
+        }
+        for n in 0..n_obs {
+            let row = &x_flat[n * dim..(n + 1) * dim];
+            let mut eta = 0.0;
+            for j in 0..dim {
+                eta += row[j] * beta_map[j];
+            }
+            let p = 1.0 / (1.0 + (-eta).exp());
+            let w = p * (1.0 - p);
+            let resid = y[n] - p;
+            for i in 0..dim {
+                grad[i] += resid * row[i];
+                let wi = w * row[i];
+                let off = i * dim;
+                for j in 0..=i {
+                    neg_hess[off + j] += wi * row[j];
+                }
+            }
+        }
+        for i in 0..dim {
+            for j in 0..i {
+                neg_hess[j * dim + i] = neg_hess[i * dim + j];
+            }
+        }
+        let l_prec = cholesky_lower(&neg_hess, dim);
+        let step = cholesky_solve(&l_prec, &grad, dim);
+        let max_step = step.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        for j in 0..dim {
+            beta_map[j] += step[j];
+        }
+        if max_step < 1e-11 {
+            break;
+        }
+    }
+    let l_prec = cholesky_lower(&neg_hess, dim);
+    let l_cov = precision_chol_to_cov_chol(&l_prec, dim);
+
+    let blr = VulkanCascadeTarget::BayesianLogisticRegression {
+        x_flat,
+        y,
+        n_obs,
+        dim,
+        prior_precision,
+    };
+
+    let proposal = DefensiveProposal::new(vec![DefensiveProposalChart {
+        weight: 1.0,
+        center: beta_map.clone(),
+        diag_scale: Vec::new(),
+        chol_lower: Some(l_cov),
+    }])
+    .expect("Laplace-Cholesky proposal");
+    assert!(proposal.has_cholesky());
+    assert!(proposal.chol_lower_inv(0).is_some());
+
+    let cfg = VulkanCascadeConfig {
+        n_particles: 16_384,
+        n_chains: 0,
+        n_hmc_steps: 0,
+        n_leapfrog: 0,
+        step_size: 0.1,
+        seed: 20_260_503,
+        prefer_vulkan: true,
+        adapter_index: None,
+    };
+    let engine = VulkanCascadeEngine::new(cfg).expect("engine");
+    let res = engine
+        .run_cascade(&blr, &proposal)
+        .expect("64D BLR cascade");
+
+    let psis = compute_hz_psis(&res.log_weights, TiedWeightsPolicy::Undefined);
+    let k_hat = psis.k_hat.expect("finite PSIS k_hat");
+
+    assert!(
+        k_hat < 0.5,
+        "expected Laplace-Cholesky 64D correlated BLR k_hat < 0.5, got {k_hat} (backend={})",
+        res.backend_used
+    );
+    assert!(
+        res.ess > 6_000.0,
+        "expected Laplace-Cholesky 64D correlated BLR ESS > 6000 / 16384, got {} (backend={})",
+        res.ess,
+        res.backend_used
+    );
+    assert!(res.log_evidence.is_finite());
+
+    // If Vulkan SHADER_F64 is active on this host, verify <= 1e-11 parity against CPU FP64!
+    if engine.is_vulkan_active() {
+        let particles = engine
+            .generate_defensive_proposals(&proposal)
+            .expect("proposals");
+        let vk_logq = engine
+            .eval_defensive_log_density(&proposal, &particles)
+            .expect("vk cholesky logq");
+        let cpu_logq = eval_defensive_log_density_cpu(
+            &proposal,
+            particles.as_f64_slice().expect("f64"),
+            particles.batch_size(),
+        )
+        .expect("cpu cholesky logq");
+        for (i, (&a, &b)) in vk_logq.iter().zip(cpu_logq.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-11,
+                "Cholesky defensive logq parity mismatch at {i}: vk={a}, cpu={b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vulkan_cascade_default_n_hmc_steps_is_zero_and_affine_cpu_readbacks_zero() {
+    use numenomics_gpu::cascade_vulkan::{
+        DefensiveProposal, VulkanCascadeConfig, VulkanCascadeEngine, VulkanCascadeTarget,
+    };
+
+    let default_cfg = VulkanCascadeConfig::default();
+    assert_eq!(default_cfg.n_hmc_steps, 0);
+
+    let affine = VulkanCascadeTarget::AffineGaussian {
+        mean: vec![0.2, -0.3],
+        precision_chol_lower: vec![1.0, 0.0, -0.5, 1.2],
+        dim: 2,
+    };
+    assert!(!affine.supports_vulkan_kernel());
+
+    let proposal = DefensiveProposal::single_isotropic(vec![0.2, -0.3], 1.2).expect("proposal");
+    let cfg = VulkanCascadeConfig {
+        n_particles: 128,
+        n_chains: 4,
+        n_hmc_steps: 2,
+        n_leapfrog: 4,
+        step_size: 0.15,
+        seed: 99,
+        prefer_vulkan: true,
+        adapter_index: None,
+    };
+    let engine = VulkanCascadeEngine::new(cfg).expect("engine");
+    let res = engine.run_cascade(&affine, &proposal).expect("affine run");
+    assert_eq!(res.hmc_stage_readbacks, 0);
+    assert_ne!(res.backend_used, "Vulkan(SHADER_F64)");
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn all_wgsl_shaders_parse_validate_and_compile_to_spirv() {
+    use wgpu::naga::back::spv;
+    use wgpu::naga::front::wgsl;
+    use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    let mut shaders = Vec::new();
+    shaders.extend_from_slice(numenomics_gpu::device::vulkan::wgsl_shader_sources());
+    shaders.extend_from_slice(numenomics_gpu::cascade_vulkan::wgsl_shader_sources());
+    assert_eq!(shaders.len(), 10, "expected all 10 WGSL shaders");
+
+    for (name, src, requires_f64) in shaders {
+        let module = wgsl::parse_str(src).unwrap_or_else(|err| {
+            panic!("WGSL parse failed for {name}: {}", err.emit_to_string(src))
+        });
+        let caps = if requires_f64 {
+            Capabilities::FLOAT64
+        } else {
+            Capabilities::empty()
+        };
+        let info = Validator::new(ValidationFlags::all(), caps)
+            .validate(&module)
+            .unwrap_or_else(|err| panic!("Naga validation failed for {name}: {err:?}"));
+        let spv_options = spv::Options {
+            lang_version: (1, 3),
+            flags: spv::WriterFlags::ADJUST_COORDINATE_SPACE | spv::WriterFlags::FORCE_POINT_SIZE,
+            zero_initialize_workgroup_memory: spv::ZeroInitializeWorkgroupMemoryMode::Polyfill,
+            ..spv::Options::default()
+        };
+        let words = spv::write_vec(&module, &info, &spv_options, None)
+            .unwrap_or_else(|err| panic!("SPIR-V codegen failed for {name}: {err:?}"));
+        assert!(
+            !words.is_empty(),
+            "SPIR-V output was empty for shader {name}"
+        );
+        // Static SPIR-V structural check (runs even without external spirv-val):
+        // forbid Workgroup/Function-scoped OpTypeArray (Naga gfx-rs/wgpu#7696 ArrayStride bug).
+        let mut cursor = 5_usize; // skip 5-word SPIR-V header
+        let mut array_stride_ids = std::collections::HashSet::new();
+        let mut ptr_to_array_in_bad_class = Vec::new();
+        while cursor < words.len() {
+            let hdr = words[cursor];
+            let wc = (hdr >> 16) as usize;
+            let op = (hdr & 0xffff) as u16;
+            assert!(
+                wc >= 1 && cursor + wc <= words.len(),
+                "malformed SPIR-V instruction in {name}"
+            );
+            // OpDecorate = 71, Decoration::ArrayStride = 6
+            if op == 71 && wc >= 4 && words[cursor + 2] == 6 {
+                array_stride_ids.insert(words[cursor + 1]);
+            }
+            // OpTypePointer = 32: [id, storage_class, pointee_type]
+            // StorageClass::Workgroup = 4, StorageClass::Function = 7
+            if op == 32 && wc >= 4 && (words[cursor + 2] == 4 || words[cursor + 2] == 7) {
+                ptr_to_array_in_bad_class.push((words[cursor + 2], words[cursor + 3]));
+            }
+            cursor += wc;
+        }
+        for (sc, pointee) in ptr_to_array_in_bad_class {
+            assert!(
+                !array_stride_ids.contains(&pointee),
+                "shader {name} emits forbidden ArrayStride on storage class {sc} (type id {pointee})"
+            );
+        }
+        match std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.3", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                use std::io::Write;
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                child
+                    .stdin
+                    .take()
+                    .expect("stdin")
+                    .write_all(&bytes)
+                    .expect("write spirv");
+                let out = child.wait_with_output().expect("wait spirv-val");
+                assert!(
+                    out.status.success(),
+                    "spirv-val --target-env vulkan1.3 failed for {name}:\nstdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to spawn spirv-val for {name}: {err}"),
+        }
+    }
+}

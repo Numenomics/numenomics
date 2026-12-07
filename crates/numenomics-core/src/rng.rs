@@ -126,8 +126,20 @@ impl Substream {
     /// Construct a new substream at `(root_seed, phase, chain_id, step_idx)` with `subdraw_lane = 0`.
     #[must_use]
     pub const fn new(root_seed: u64, phase: PhaseDomain, chain_id: u32, step_idx: u64) -> Self {
+        Self::from_phase_key(
+            Philox4x32::derive_phase_key(root_seed, phase),
+            chain_id,
+            step_idx,
+        )
+    }
+
+    /// Construct a new substream from a pre-derived phase key (hoisting `derive_phase_key`
+    /// out of tight particle/step loops). Bit-identical to [`Self::new`].
+    #[inline]
+    #[must_use]
+    pub const fn from_phase_key(key: [u32; 2], chain_id: u32, step_idx: u64) -> Self {
         Self {
-            key: Philox4x32::derive_phase_key(root_seed, phase),
+            key,
             chain_id,
             step_idx,
             subdraw_lane: 0,

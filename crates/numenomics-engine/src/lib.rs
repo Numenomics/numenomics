@@ -33,6 +33,9 @@ pub use numenomics_algo::cascade::{
     run_flattened_nuts_chain, run_smc_pilot_local, run_tier0_particle, run_tier1_particle,
     select_cascade_route, smc_prod_reweight_and_resample, validate_cascade_run,
 };
+pub use numenomics_algo::cascade_sbi::{
+    CascadeMdn, CascadeMdnConfig, CascadeMdnSummary, MAX_MDN_COMPONENTS,
+};
 pub use numenomics_algo::coalescence::{
     CoalescenceConfig, CoalescenceReplicateOutcome, CoupledReplicateTrace,
     assemble_coalescence_result, run_coalescence_local, run_coalescence_parallel,
@@ -109,5 +112,5 @@ pub use numenomics_gpu::speculative_hmc::{
 };
 pub use numenomics_stan::{
     BridgeStanConfig, BridgeStanError, BridgeStanOracle, ConstantAttestation, NonThreadedPolicy,
-    StanPoolConfig,
+    StanDomainAdapter, StanDomainEvaluator, StanPoolConfig,
 };

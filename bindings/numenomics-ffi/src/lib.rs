@@ -10,13 +10,22 @@
 //! - Run-owned `NumenomicsError*` out-parameter
 //! - Immutable, independently ref-counted `NumenomicsBufferView` backed by a per-view `Arc<[f64]>` clone
 
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
+use std::time::Instant;
 
+use numenomics_algo::cascade_opt::{CascadeOptConfig, OptOracle, cascade_minimize};
+use numenomics_algo::cascade_pde::{
+    CascadePdeSolver, CascadePdeSpec, PdeBoundary, PdeKind, PdeMethod,
+};
+use numenomics_algo::cascade_sbi::{
+    CascadeDeepSetSbi, CascadeSbiAuto, CascadeSbiAutoConfig, DeepSetConfig,
+};
 use numenomics_core::oracle::{
     CapabilitySet, CoordinateSpace, DensityEvaluator, DensityOracle, DensitySemantics,
     DerivativeSource, EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle,
@@ -27,10 +36,24 @@ use numenomics_core::plan::{
     ExecutionDevice, ExecutionPrecision, InferencePlan, OutputRequest, PlanValidationError,
 };
 use numenomics_core::result::{InferenceResult, ResultPayload};
-use numenomics_engine::{
-    CascadeConfig, CascadeRoute, NutsConfig, run_cascade_local, run_cascade_parallel,
-    run_importance_defensive, run_nuts_local_with_config, run_nuts_parallel,
+use numenomics_diag::cascade_audit::{
+    AuditInput, AuditProbes, BasinSource, CascadeAuditCalibration, CascadeAuditConfig, N_PROBES,
+    compute_probes, stein_control_variate_mean,
 };
+pub use numenomics_engine::stan::{StanDomainAdapter, StanDomainEvaluator};
+use numenomics_engine::stan::{gq_seed_from_root, model_construction_seed_from_root};
+use numenomics_engine::{
+    BridgeStanConfig, BridgeStanOracle, CascadeConfig, CascadeMdn, CascadeMdnConfig,
+    CascadeOutcome, CascadeRoute, ConstantAttestation, NonThreadedPolicy, NutsConfig,
+    run_cascade_local, run_cascade_parallel, run_importance_defensive, run_nuts_local_with_config,
+    run_nuts_parallel,
+};
+use numenomics_gpu::cascade_vulkan::{
+    DefensiveProposal, DefensiveProposalChart, VulkanCascadeConfig, VulkanCascadeEngine,
+    VulkanCascadeTarget,
+};
+use numenomics_gpu::device::probe_vulkan_adapter;
+use serde::{Deserialize, Serialize};
 
 // ============================================================================
 // ABI Version & Status Constants
@@ -154,6 +177,78 @@ pub type LogDensityHessianFn = unsafe extern "C" fn(
     err_buf: *mut u8,
     err_buf_len: usize,
     err_written: *mut usize,
+) -> c_int;
+
+/// Callback for [`numenomics_audit_probes_json`]: evaluates `log p(theta)` and `grad log p(theta)`.
+///
+/// Returns `0` on finite value and gradient, non-zero if out of support or invalid.
+pub type NumenomicsAuditOracleFn = unsafe extern "C" fn(
+    theta: *const f64,
+    dim: usize,
+    out_lp: *mut f64,
+    out_grad: *mut f64,
+    ctx: *mut c_void,
+) -> c_int;
+
+/// Batched callback for [`numenomics_audit_probes_batch_json`]: evaluates `n_points` row-major
+/// points `thetas` (`n_points * dim`), writing `n_points` log-densities into `out_lps` (`-inf`
+/// for individual out-of-support rows) and `n_points * dim` gradients into `out_grads`.
+///
+/// Returns `0` on batch completion, non-zero on fatal or budget abort.
+pub type NumenomicsAuditOracleBatchFn = unsafe extern "C" fn(
+    thetas: *const f64,
+    n_points: usize,
+    dim: usize,
+    out_lps: *mut f64,
+    out_grads: *mut f64,
+    ctx: *mut c_void,
+) -> c_int;
+
+/// Callback for [`numenomics_pde_fit`]: evaluates boundary data `g(x)`.
+///
+/// Returns `0` on success, non-zero on error or non-finite output.
+pub type NumenomicsPdeBoundaryFn =
+    unsafe extern "C" fn(x: *const f64, dim: usize, out_val: *mut f64, ctx: *mut c_void) -> c_int;
+
+/// Batched callback for [`numenomics_pde_fit_batch`]: evaluates boundary data `g` on `n_points`
+/// row-major points `xs` (`n_points * dim`), writing `n_points` values into `out_vals`.
+///
+/// Returns `0` on success, non-zero on error or non-finite output.
+pub type NumenomicsPdeBoundaryBatchFn = unsafe extern "C" fn(
+    xs: *const f64,
+    n_points: usize,
+    dim: usize,
+    out_vals: *mut f64,
+    ctx: *mut c_void,
+) -> c_int;
+
+/// Objective value callback for [`numenomics_opt_minimize`]: evaluates `f(x)`.
+///
+/// Returns `0` on success, non-zero if invalid or outside domain.
+pub type NumenomicsOptEvalFn =
+    unsafe extern "C" fn(x: *const f64, dim: usize, out_f: *mut f64, ctx: *mut c_void) -> c_int;
+
+/// Objective value + gradient callback for [`numenomics_opt_minimize`].
+///
+/// Returns `0` on success, non-zero if invalid or outside domain.
+pub type NumenomicsOptGradFn = unsafe extern "C" fn(
+    x: *const f64,
+    dim: usize,
+    out_f: *mut f64,
+    out_grad: *mut f64,
+    ctx: *mut c_void,
+) -> c_int;
+
+/// Interval enclosure callback for [`numenomics_opt_minimize`]: bounds `f` over `[lo, hi]`.
+///
+/// Returns `0` on success, non-zero if unsupported or invalid.
+pub type NumenomicsOptIntervalFn = unsafe extern "C" fn(
+    lo: *const f64,
+    hi: *const f64,
+    dim: usize,
+    out_lo: *mut f64,
+    out_hi: *mut f64,
+    ctx: *mut c_void,
 ) -> c_int;
 
 /// Minimal header read before accessing versioned fields of [`NumenomicsOracleVTable`].
@@ -371,9 +466,22 @@ pub struct NumenomicsOracle {
 
 /// Local / worker evaluator cloning `Arc<FfiContextGuard>` so the foreign context
 /// stays retained for the full lifetime of every active evaluation or run.
+///
+/// Holds a reusable `err_buf` initialized once at evaluator creation to avoid a 512-byte
+/// stack `memset` on every foreign callback invocation.
 #[derive(Debug)]
 struct FfiEvaluator {
     inner: Arc<FfiOracleInner>,
+    err_buf: [u8; 512],
+}
+
+impl FfiEvaluator {
+    fn new(inner: Arc<FfiOracleInner>) -> Self {
+        Self {
+            inner,
+            err_buf: [0_u8; 512],
+        }
+    }
 }
 
 fn decode_err_buf(err_buf: &[u8], err_written: usize) -> String {
@@ -436,7 +544,6 @@ impl DensityEvaluator for FfiEvaluator {
             });
         }
         let mut lp = f64::NAN;
-        let mut err_buf = [0_u8; 512];
         let mut err_written = 0_usize;
         let ser_guard = self.inner.guard.lock_if_serialized();
         // SAFETY: `theta` has length `dim`, `out_lp` and `err_written` are valid writable pointers,
@@ -447,13 +554,18 @@ impl DensityEvaluator for FfiEvaluator {
                 theta.as_ptr(),
                 theta.len(),
                 &raw mut lp,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
+                self.err_buf.as_mut_ptr(),
+                self.err_buf.len(),
                 &raw mut err_written,
             )
         };
         drop(ser_guard);
-        map_eval_status(status, lp, &err_buf, err_written)
+        let res = map_eval_status(status, lp, &self.err_buf, err_written);
+        if status != NUMENOMICS_EVAL_OK && status != NUMENOMICS_EVAL_OUTSIDE_SUPPORT {
+            let n = err_written.min(self.err_buf.len());
+            self.err_buf[..n].fill(0);
+        }
+        res
     }
 }
 
@@ -482,7 +594,6 @@ impl GradEvaluator for FfiEvaluator {
             .log_density_grad
             .ok_or(OracleError::UnsupportedCapability(CapabilitySet::GRAD))?;
         let mut lp = f64::NAN;
-        let mut err_buf = [0_u8; 512];
         let mut err_written = 0_usize;
         let ser_guard = self.inner.guard.lock_if_serialized();
         // SAFETY: `theta` and `grad_out` both have length `dim`, output pointers are valid,
@@ -494,13 +605,18 @@ impl GradEvaluator for FfiEvaluator {
                 dim,
                 &raw mut lp,
                 grad_out.as_mut_ptr(),
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
+                self.err_buf.as_mut_ptr(),
+                self.err_buf.len(),
                 &raw mut err_written,
             )
         };
         drop(ser_guard);
-        let outcome = map_eval_status(status, lp, &err_buf, err_written)?;
+        let outcome = map_eval_status(status, lp, &self.err_buf, err_written);
+        if status != NUMENOMICS_EVAL_OK && status != NUMENOMICS_EVAL_OUTSIDE_SUPPORT {
+            let n = err_written.min(self.err_buf.len());
+            self.err_buf[..n].fill(0);
+        }
+        let outcome = outcome?;
         if matches!(outcome, EvalOutcome::Finite(_)) && grad_out.iter().any(|g| !g.is_finite()) {
             return Err(OracleError::NonFiniteOutput {
                 detail: "foreign callback returned non-finite gradient element".to_owned(),
@@ -526,9 +642,7 @@ impl DensityOracle for FfiDensityOracle {
 
     fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
         self.inner.check_thread_affinity()?;
-        Ok(FfiEvaluator {
-            inner: Arc::clone(&self.inner),
-        })
+        Ok(FfiEvaluator::new(Arc::clone(&self.inner)))
     }
 }
 
@@ -542,9 +656,7 @@ impl SyncOracle for FfiDensityOracle {
                     .to_owned(),
             });
         }
-        Ok(FfiEvaluator {
-            inner: Arc::clone(&self.inner),
-        })
+        Ok(FfiEvaluator::new(Arc::clone(&self.inner)))
     }
 }
 
@@ -1097,6 +1209,114 @@ pub const NUMENOMICS_CASCADE_FORCE_NUTS: u32 = 1 << 0;
 pub const NUMENOMICS_CASCADE_DISABLE_FUNNEL: u32 = 1 << 1;
 /// `numenomics_run_cascade` mode flag: request absolute log-evidence (`OutputRequest::AbsoluteEvidence`).
 pub const NUMENOMICS_CASCADE_REQUEST_EVIDENCE: u32 = 1 << 2;
+/// `numenomics_run_cascade` mode flag: enable live ANSI progress indicator on `stderr`.
+pub const NUMENOMICS_CASCADE_FLAG_PROGRESS: u32 = 1 << 4;
+/// `numenomics_run_cascade` mode flag: enable exact Christen-Fox Delayed-Acceptance HMC in Route D.
+pub const NUMENOMICS_CASCADE_FLAG_DELAYED_ACCEPT: u32 = 1 << 5;
+/// `numenomics_run_cascade` mode flag: disable WALNUTS dyadic micro-stepping in Route D NUTS.
+pub const NUMENOMICS_CASCADE_FLAG_NO_WALNUTS: u32 = 1 << 6;
+/// `numenomics_run_cascade_stan` mode flag: caller explicitly attests exact normalization constants (`1 << 7`).
+pub const NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS: u32 = 1 << 7;
+
+fn build_cascade_plan_and_config(
+    n_chains: usize,
+    n_warmup: usize,
+    n_draws: usize,
+    max_evals: usize,
+    seed: u64,
+    mode_flags: u32,
+) -> (InferencePlan, CascadeConfig) {
+    let request_evidence = (mode_flags & NUMENOMICS_CASCADE_REQUEST_EVIDENCE) != 0;
+    let plan = if request_evidence {
+        InferencePlan {
+            method_name: "Numenomics Cascade".to_owned(),
+            output_request: OutputRequest::AbsoluteEvidence,
+            required_capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
+            execution_precision: ExecutionPrecision::Fp64,
+            requires_continuous_lebesgue: true,
+            requires_unconstrained_jacobian: true,
+            n_chains: n_chains.max(1),
+            n_warmup,
+            n_draws: n_draws.max(1),
+            seed,
+        }
+    } else {
+        let mut p = InferencePlan::nuts(n_chains.max(1), n_warmup, n_draws.max(1), seed);
+        "Numenomics Cascade".clone_into(&mut p.method_name);
+        p
+    };
+
+    let mut config = CascadeConfig {
+        enable_funnel_transform: (mode_flags & NUMENOMICS_CASCADE_DISABLE_FUNNEL) == 0,
+        max_evals,
+        show_progress: (mode_flags & NUMENOMICS_CASCADE_FLAG_PROGRESS) != 0,
+        enable_delayed_acceptance: (mode_flags & NUMENOMICS_CASCADE_FLAG_DELAYED_ACCEPT) != 0,
+        ..CascadeConfig::default()
+    };
+    if (mode_flags & NUMENOMICS_CASCADE_FLAG_NO_WALNUTS) != 0 {
+        config.nuts.enable_walnuts_microstep = false;
+    }
+    if (mode_flags & NUMENOMICS_CASCADE_FORCE_NUTS) != 0 {
+        config.force_route = Some(CascadeRoute::FlattenedNuts);
+    }
+    (plan, config)
+}
+
+unsafe fn write_cascade_outcome(
+    outcome: CascadeOutcome,
+    out_result: *mut *mut NumenomicsResult,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    if !out_summary_json.is_null() {
+        let mut buf = Vec::with_capacity(512);
+        let write_res = (|| -> Result<(), serde_json::Error> {
+            use std::io::Write as _;
+            buf.extend_from_slice(b"{\"route\":");
+            serde_json::to_writer(&mut buf, &outcome.route)?;
+            buf.extend_from_slice(b",\"log_evidence\":");
+            serde_json::to_writer(&mut buf, &outcome.companion_log_evidence)?;
+            buf.extend_from_slice(b",\"companion_log_evidence\":");
+            serde_json::to_writer(&mut buf, &outcome.companion_log_evidence)?;
+            let _ = write!(
+                &mut buf,
+                ",\"eval_count\":{},\"n_nonfinite\":{},\"n_charts\":{},\"shear_active\":{}",
+                outcome.eval_count,
+                outcome.n_nonfinite,
+                outcome.transform.charts.len(),
+                !outcome.transform.shear.is_identity(),
+            );
+            buf.extend_from_slice(b",\"gate\":");
+            serde_json::to_writer(&mut buf, &outcome.gate)?;
+            buf.extend_from_slice(b",\"recovered_funnel\":");
+            serde_json::to_writer(&mut buf, &outcome.recovered_funnel)?;
+            buf.push(b'}');
+            buf.push(0);
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+        }
+        match CString::from_vec_with_nul(buf) {
+            Ok(cstr) => {
+                // SAFETY: `out_summary_json` is non-null and writable per caller contract.
+                unsafe {
+                    *out_summary_json = cstr.into_raw();
+                }
+            }
+            Err(e) => {
+                return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+            }
+        }
+    }
+    // SAFETY: `out_result` is non-null and writable per caller contract.
+    unsafe {
+        *out_result = Box::into_raw(Box::new(NumenomicsResult {
+            result: outcome.result,
+        }));
+    }
+    NUMENOMICS_OK
+}
 
 /// Run `Numenomics Cascade` on a registered [`NumenomicsOracle`].
 ///
@@ -1108,7 +1328,7 @@ pub const NUMENOMICS_CASCADE_REQUEST_EVIDENCE: u32 = 1 << 2;
 /// `oracle` must be a valid handle from [`numenomics_oracle_register`]; `out_result`,
 /// `out_summary_json` (if non-null), and `out_err` (if non-null) must be valid writable pointers.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn numenomics_run_cascade(
     oracle: *const NumenomicsOracle,
     n_chains: usize,
@@ -1150,34 +1370,8 @@ pub unsafe extern "C" fn numenomics_run_cascade(
             inner: Arc::clone(&inner),
         };
         let device = ExecutionDevice::cpu();
-        let request_evidence = (mode_flags & NUMENOMICS_CASCADE_REQUEST_EVIDENCE) != 0;
-        let plan = if request_evidence {
-            InferencePlan {
-                method_name: "Numenomics Cascade".to_owned(),
-                output_request: OutputRequest::AbsoluteEvidence,
-                required_capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
-                execution_precision: ExecutionPrecision::Fp64,
-                requires_continuous_lebesgue: true,
-                requires_unconstrained_jacobian: true,
-                n_chains: n_chains.max(1),
-                n_warmup,
-                n_draws: n_draws.max(1),
-                seed,
-            }
-        } else {
-            let mut p = InferencePlan::nuts(n_chains.max(1), n_warmup, n_draws.max(1), seed);
-            "Numenomics Cascade".clone_into(&mut p.method_name);
-            p
-        };
-
-        let mut config = CascadeConfig {
-            enable_funnel_transform: (mode_flags & NUMENOMICS_CASCADE_DISABLE_FUNNEL) == 0,
-            max_evals,
-            ..CascadeConfig::default()
-        };
-        if (mode_flags & NUMENOMICS_CASCADE_FORCE_NUTS) != 0 {
-            config.force_route = Some(CascadeRoute::FlattenedNuts);
-        }
+        let (plan, config) =
+            build_cascade_plan_and_config(n_chains, n_warmup, n_draws, max_evals, seed, mode_flags);
 
         let outcome_res = if inner.guard.affinity == ExecutionAffinity::ConcurrentWorkers {
             match plan.prepare_parallel(&adapter, &device) {
@@ -1193,37 +1387,8 @@ pub unsafe extern "C" fn numenomics_run_cascade(
 
         match outcome_res {
             Ok(outcome) => {
-                let summary_val = serde_json::json!({
-                    "route": outcome.route,
-                    "log_evidence": outcome.companion_log_evidence,
-                    "companion_log_evidence": outcome.companion_log_evidence,
-                    "eval_count": outcome.eval_count,
-                    "n_nonfinite": outcome.n_nonfinite,
-                    "n_charts": outcome.transform.charts.len(),
-                    "shear_active": !outcome.transform.shear.is_identity(),
-                    "gate": outcome.gate,
-                    "recovered_funnel": outcome.recovered_funnel,
-                });
-                if !out_summary_json.is_null() {
-                    match CString::new(summary_val.to_string()) {
-                        Ok(cstr) => {
-                            // SAFETY: `out_summary_json` is non-null and writable.
-                            unsafe {
-                                *out_summary_json = cstr.into_raw();
-                            }
-                        }
-                        Err(e) => {
-                            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
-                        }
-                    }
-                }
-                // SAFETY: `out_result` is non-null and writable.
-                unsafe {
-                    *out_result = Box::into_raw(Box::new(NumenomicsResult {
-                        result: outcome.result,
-                    }));
-                }
-                NUMENOMICS_OK
+                // SAFETY: `out_result` is non-null and writable; `out_summary_json` / `out_err` are checked.
+                unsafe { write_cascade_outcome(outcome, out_result, out_summary_json, out_err) }
             }
             Err(e) => write_error(out_err, oracle_error_code(&e), e.to_string()),
         }
@@ -1233,6 +1398,1275 @@ pub unsafe extern "C" fn numenomics_run_cascade(
             out_err,
             NUMENOMICS_ERR_PANIC,
             "panic in numenomics_run_cascade",
+        )
+    })
+}
+
+/// Run `Numenomics Cascade` directly on a compiled `BridgeStan` shared library in pure Rust
+/// with zero Python/foreign callback overhead.
+///
+/// Uses `NonThreadedPolicy::ProcessGlobalLock` for non-`STAN_THREADS` libraries (dispatched
+/// via `run_cascade_local`) and concurrent per-worker evaluators via `run_cascade_parallel`
+/// when the library was compiled with `STAN_THREADS=true`.
+///
+/// # Safety
+/// `library_path` must be a valid NUL-terminated UTF-8 C string; `data_json_path` must be null
+/// or a valid NUL-terminated UTF-8 C string (JSON file path or JSON literal); `out_result`,
+/// `out_summary_json` (if non-null), and `out_err` (if non-null) must be valid writable pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_run_cascade_stan(
+    library_path: *const c_char,
+    data_json_path: *const c_char,
+    n_chains: usize,
+    n_warmup: usize,
+    n_draws: usize,
+    max_evals: usize,
+    seed: u64,
+    mode_flags: u32,
+    out_result: *mut *mut NumenomicsResult,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if library_path.is_null() || out_result.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "library_path or out_result pointer is null",
+            );
+        }
+        // SAFETY: `out_result` is non-null.
+        unsafe {
+            *out_result = ptr::null_mut();
+        }
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+
+        // SAFETY: `library_path` is a non-null NUL-terminated C string per caller contract.
+        let lib_path = match unsafe { CStr::from_ptr(library_path) }.to_str() {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "library_path must not be empty",
+                );
+            }
+            Err(e) => {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    format!("library_path is not valid UTF-8: {e}"),
+                );
+            }
+        };
+
+        let data_json = if data_json_path.is_null() {
+            None
+        } else {
+            // SAFETY: `data_json_path` is a non-null NUL-terminated C string per caller contract.
+            match unsafe { CStr::from_ptr(data_json_path) }.to_str() {
+                Ok(s) if !s.is_empty() => Some(s.to_owned()),
+                Ok(_) => None,
+                Err(e) => {
+                    return write_error(
+                        out_err,
+                        NUMENOMICS_ERR_INVALID_ARG,
+                        format!("data_json_path is not valid UTF-8: {e}"),
+                    );
+                }
+            }
+        };
+
+        let request_evidence = (mode_flags & NUMENOMICS_CASCADE_REQUEST_EVIDENCE) != 0;
+        let exact_constants = (mode_flags & NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS) != 0;
+        let mut bs_cfg = BridgeStanConfig::new(lib_path)
+            .with_model_construction_seed(model_construction_seed_from_root(seed))
+            .with_gq_seed(gq_seed_from_root(seed, 0))
+            .with_propto(!(request_evidence || exact_constants))
+            .with_jacobian(true)
+            .with_non_threaded_policy(NonThreadedPolicy::ProcessGlobalLock);
+        if let Some(dj) = data_json {
+            bs_cfg = bs_cfg.with_data_json(dj);
+        }
+        if exact_constants {
+            bs_cfg = bs_cfg.with_attested_normalization(ConstantAttestation::Exact {
+                justification: "Caller explicitly passed NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS via numenomics_run_cascade_stan (propto=false)".to_owned(),
+            });
+        }
+
+        let oracle = match BridgeStanOracle::open(bs_cfg) {
+            Ok(o) => StanDomainAdapter::new(o),
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        };
+
+        let device = ExecutionDevice::cpu();
+        let (plan, config) =
+            build_cascade_plan_and_config(n_chains, n_warmup, n_draws, max_evals, seed, mode_flags);
+
+        let outcome_res = if oracle.descriptor().affinity == ExecutionAffinity::ConcurrentWorkers {
+            match plan.prepare_parallel(&oracle, &device) {
+                Ok(prepared) => run_cascade_parallel(prepared, &config),
+                Err(e) => return write_error(out_err, plan_error_code(&e), e.to_string()),
+            }
+        } else {
+            match plan.prepare(&oracle, &device) {
+                Ok(prepared) => run_cascade_local(prepared, &config),
+                Err(e) => return write_error(out_err, plan_error_code(&e), e.to_string()),
+            }
+        };
+
+        match outcome_res {
+            Ok(outcome) => {
+                // SAFETY: `out_result` is non-null and writable; `out_summary_json` / `out_err` are checked.
+                unsafe { write_cascade_outcome(outcome, out_result, out_summary_json, out_err) }
+            }
+            Err(e) => write_error(out_err, oracle_error_code(&e), e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_run_cascade_stan",
+        )
+    })
+}
+
+/// Fit a native Rust `CascadeMdn` Mixture Density Network on `(train_y, train_theta)` and
+/// deterministically sample `n_samples_per_eval` posterior draws for each of `n_eval` observations.
+///
+/// Writes samples row-major `[n_eval, n_samples_per_eval, d_theta]` into `out_samples`,
+/// optional log proposal densities `[n_eval, n_samples_per_eval]` into `out_log_q` (if non-null),
+/// and an optional NUL-terminated JSON summary into `out_summary_json` (if non-null; caller frees
+/// via [`numenomics_string_free`]).
+///
+/// # Safety
+/// - `train_y` must point to `n_train * d_y` readable `double`s.
+/// - `train_theta` must point to `n_train * d_theta` readable `double`s.
+/// - `eval_y` must point to `n_eval * d_y` readable `double`s.
+/// - `out_samples` must point to `n_eval * n_samples_per_eval * d_theta` writable `double`s.
+/// - `out_log_q`, if non-null, must point to `n_eval * n_samples_per_eval` writable `double`s.
+/// - `out_summary_json` and `out_err`, if non-null, must be valid writable pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub unsafe extern "C" fn numenomics_sbi_mdn_fit_and_sample(
+    train_y: *const f64,
+    n_train: usize,
+    d_y: usize,
+    train_theta: *const f64,
+    d_theta: usize,
+    eval_y: *const f64,
+    n_eval: usize,
+    n_components: usize,
+    hidden_dim: usize,
+    max_epochs: usize,
+    n_samples_per_eval: usize,
+    seed: u64,
+    out_samples: *mut f64,
+    out_log_q: *mut f64,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+        if train_y.is_null()
+            || train_theta.is_null()
+            || (n_eval > 0 && eval_y.is_null())
+            || (n_eval > 0 && n_samples_per_eval > 0 && out_samples.is_null())
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_sbi_mdn_fit_and_sample",
+            );
+        }
+        let Some(train_y_len) = n_train.checked_mul(d_y) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_train * d_y overflow",
+            );
+        };
+        let Some(train_th_len) = n_train.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_train * d_theta overflow",
+            );
+        };
+        let Some(eval_y_len) = n_eval.checked_mul(d_y) else {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval * d_y overflow");
+        };
+        let Some(total_draws) = n_eval.checked_mul(n_samples_per_eval) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_eval * n_samples_per_eval overflow",
+            );
+        };
+        let Some(out_samples_len) = total_draws.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "out_samples length overflow",
+            );
+        };
+
+        // SAFETY: Caller guarantees `train_y` points to `train_y_len` readable `f64`s.
+        let train_y_slice = unsafe { std::slice::from_raw_parts(train_y, train_y_len) };
+        // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
+        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
+        let eval_y_slice = if eval_y_len == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `eval_y` points to `eval_y_len` readable `f64`s.
+            unsafe { std::slice::from_raw_parts(eval_y, eval_y_len) }
+        };
+
+        let mut cfg = CascadeMdnConfig {
+            seed,
+            ..CascadeMdnConfig::default()
+        };
+        if n_components > 0 {
+            cfg.n_components = n_components;
+        }
+        if hidden_dim > 0 {
+            cfg.hidden_dim = hidden_dim;
+        }
+        if max_epochs > 0 {
+            cfg.max_epochs = max_epochs;
+        }
+
+        let (mdn, summary) =
+            match CascadeMdn::fit(train_y_slice, n_train, d_y, train_th_slice, d_theta, &cfg) {
+                Ok(pair) => pair,
+                Err(e) => return write_error(out_err, oracle_error_code(&e), e.to_string()),
+            };
+
+        if total_draws > 0 {
+            let (samples, log_q) =
+                match mdn.sample_eval_batch(eval_y_slice, n_eval, n_samples_per_eval, seed) {
+                    Ok(pair) => pair,
+                    Err(e) => return write_error(out_err, oracle_error_code(&e), e.to_string()),
+                };
+            // SAFETY: `out_samples` is non-null with capacity `out_samples_len`.
+            unsafe {
+                ptr::copy_nonoverlapping(samples.as_ptr(), out_samples, out_samples_len);
+            }
+            if !out_log_q.is_null() {
+                // SAFETY: `out_log_q` is non-null with capacity `total_draws`.
+                unsafe {
+                    ptr::copy_nonoverlapping(log_q.as_ptr(), out_log_q, total_draws);
+                }
+            }
+        }
+
+        if !out_summary_json.is_null() {
+            let mut buf = Vec::with_capacity(256);
+            if let Err(e) = serde_json::to_writer(&mut buf, &summary) {
+                return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+            }
+            buf.push(0);
+            match CString::from_vec_with_nul(buf) {
+                Ok(cstr) => {
+                    // SAFETY: `out_summary_json` is non-null and writable.
+                    unsafe {
+                        *out_summary_json = cstr.into_raw();
+                    }
+                }
+                Err(e) => {
+                    return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+                }
+            }
+        }
+
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_sbi_mdn_fit_and_sample",
+        )
+    })
+}
+
+/// Opaque frozen Rust `CascadeSbiAuto` neural posterior model handle.
+///
+/// Created once by [`numenomics_sbi_auto_fit`], sampled repeatedly via
+/// [`numenomics_sbi_model_sample`], and released via [`numenomics_sbi_model_free`].
+#[derive(Debug)]
+pub struct NumenomicsSbiModel {
+    model: CascadeSbiAuto,
+    d_y: usize,
+    d_theta: usize,
+}
+
+/// Fit `CascadeSbiAuto` (`CascadeMdn` vs `CascadeFlow`, selected by held-out validation NLL)
+/// once on `(train_y, train_theta)` and return a frozen opaque [`NumenomicsSbiModel`] handle.
+///
+/// Caller owns `*out_model` and must free it with [`numenomics_sbi_model_free`].
+/// If `out_summary_json` is non-null, receives a NUL-terminated JSON summary (caller frees
+/// via [`numenomics_string_free`]).
+///
+/// # Safety
+/// - `train_y` must point to `n_train * d_y` readable `double`s.
+/// - `train_theta` must point to `n_train * d_theta` readable `double`s.
+/// - `out_model` must be a valid non-null writable pointer.
+/// - `out_summary_json` and `out_err`, if non-null, must be valid writable pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_sbi_auto_fit(
+    train_y: *const f64,
+    n_train: usize,
+    d_y: usize,
+    train_theta: *const f64,
+    d_theta: usize,
+    n_components: usize,
+    n_flow_blocks: usize,
+    hidden_dim: usize,
+    max_epochs: usize,
+    seed: u64,
+    out_model: *mut *mut NumenomicsSbiModel,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_model.is_null() {
+            // SAFETY: `out_model` is non-null.
+            unsafe {
+                *out_model = ptr::null_mut();
+            }
+        }
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+        if train_y.is_null() || train_theta.is_null() || out_model.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_sbi_auto_fit",
+            );
+        }
+        let Some(train_y_len) = n_train.checked_mul(d_y) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_train * d_y overflow",
+            );
+        };
+        let Some(train_th_len) = n_train.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_train * d_theta overflow",
+            );
+        };
+
+        // SAFETY: Caller guarantees `train_y` points to `train_y_len` readable `f64`s.
+        let train_y_slice = unsafe { std::slice::from_raw_parts(train_y, train_y_len) };
+        // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
+        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
+
+        let mut cfg = CascadeSbiAutoConfig {
+            seed,
+            ..CascadeSbiAutoConfig::default()
+        };
+        if n_components > 0 {
+            cfg.n_components = n_components;
+        }
+        if n_flow_blocks > 0 {
+            cfg.n_flow_blocks = n_flow_blocks;
+        }
+        if hidden_dim > 0 {
+            cfg.hidden_dim = hidden_dim;
+        }
+        if max_epochs > 0 {
+            cfg.max_epochs = max_epochs;
+        }
+
+        let (model, summary) =
+            match CascadeSbiAuto::fit(train_y_slice, n_train, d_y, train_th_slice, d_theta, &cfg) {
+                Ok(pair) => pair,
+                Err(e) => return write_error(out_err, oracle_error_code(&e), e.to_string()),
+            };
+
+        if !out_summary_json.is_null() {
+            let mut buf = Vec::with_capacity(256);
+            if let Err(e) = serde_json::to_writer(&mut buf, &summary) {
+                return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+            }
+            buf.push(0);
+            match CString::from_vec_with_nul(buf) {
+                Ok(cstr) => {
+                    // SAFETY: `out_summary_json` is non-null and writable.
+                    unsafe {
+                        *out_summary_json = cstr.into_raw();
+                    }
+                }
+                Err(e) => {
+                    return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+                }
+            }
+        }
+
+        let handle = Box::new(NumenomicsSbiModel {
+            model,
+            d_y,
+            d_theta,
+        });
+        // SAFETY: `out_model` is non-null and writable.
+        unsafe {
+            *out_model = Box::into_raw(handle);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_sbi_auto_fit",
+        )
+    })
+}
+
+/// Draw `n_samples_per_eval` posterior samples for each of `n_eval` conditioning rows in `eval_y`
+/// (`[n_eval, d_y]` row-major) from a frozen [`NumenomicsSbiModel`] without retraining.
+///
+/// Writes `[n_eval, n_samples_per_eval, d_theta]` row-major into `out_samples`, and optionally
+/// `[n_eval, n_samples_per_eval]` log proposal densities into `out_log_q` (if non-null).
+///
+/// # Safety
+/// - `model` must be a valid non-null handle returned by [`numenomics_sbi_auto_fit`] and not yet freed.
+/// - `eval_y` must point to `n_eval * d_y` readable `double`s (when `n_eval > 0`).
+/// - `out_samples` must point to `n_eval * n_samples_per_eval * d_theta` writable `double`s
+///   (when `n_eval > 0 && n_samples_per_eval > 0`).
+/// - `out_log_q`, if non-null, must point to `n_eval * n_samples_per_eval` writable `double`s.
+/// - `out_err`, if non-null, must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_sbi_model_sample(
+    model: *const NumenomicsSbiModel,
+    eval_y: *const f64,
+    n_eval: usize,
+    n_samples_per_eval: usize,
+    seed: u64,
+    out_samples: *mut f64,
+    out_log_q: *mut f64,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if model.is_null()
+            || (n_eval > 0 && eval_y.is_null())
+            || (n_eval > 0 && n_samples_per_eval > 0 && out_samples.is_null())
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_sbi_model_sample",
+            );
+        }
+        // SAFETY: `model` is non-null and points to a live `NumenomicsSbiModel`.
+        let handle = unsafe { &*model };
+
+        let Some(eval_y_len) = n_eval.checked_mul(handle.d_y) else {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval * d_y overflow");
+        };
+        let Some(total_draws) = n_eval.checked_mul(n_samples_per_eval) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_eval * n_samples_per_eval overflow",
+            );
+        };
+        let Some(out_samples_len) = total_draws.checked_mul(handle.d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "out_samples length overflow",
+            );
+        };
+
+        if total_draws == 0 {
+            return NUMENOMICS_OK;
+        }
+
+        // SAFETY: Caller guarantees `eval_y` points to `eval_y_len` readable `f64`s.
+        let eval_y_slice = unsafe { std::slice::from_raw_parts(eval_y, eval_y_len) };
+        let (samples, log_q) =
+            match handle
+                .model
+                .sample_eval_batch(eval_y_slice, n_eval, n_samples_per_eval, seed)
+            {
+                Ok(pair) => pair,
+                Err(e) => return write_error(out_err, oracle_error_code(&e), e.to_string()),
+            };
+
+        // SAFETY: `out_samples` is non-null with capacity `out_samples_len`.
+        unsafe {
+            ptr::copy_nonoverlapping(samples.as_ptr(), out_samples, out_samples_len);
+        }
+        if !out_log_q.is_null() {
+            // SAFETY: `out_log_q` is non-null with capacity `total_draws`.
+            unsafe {
+                ptr::copy_nonoverlapping(log_q.as_ptr(), out_log_q, total_draws);
+            }
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_sbi_model_sample",
+        )
+    })
+}
+
+/// Free a [`NumenomicsSbiModel`] handle returned by [`numenomics_sbi_auto_fit`].
+/// Passing a null pointer is a safe no-op.
+///
+/// # Safety
+/// `model` must be null or a valid handle returned by [`numenomics_sbi_auto_fit`] and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_sbi_model_free(model: *mut NumenomicsSbiModel) {
+    if !model.is_null() {
+        // SAFETY: `model` was allocated via `Box::into_raw` in `numenomics_sbi_auto_fit`.
+        unsafe {
+            drop(Box::from_raw(model));
+        }
+    }
+}
+
+/// Fit both `CascadeMdn` and `CascadeFlow` on `(train_y, train_theta)`, auto-select the better
+/// model by held-out validation NLL, and sample `n_samples_per_eval` posterior draws for each
+/// of `n_eval` observations.
+///
+/// # Safety
+/// - `train_y` must point to `n_train * d_y` readable `double`s.
+/// - `train_theta` must point to `n_train * d_theta` readable `double`s.
+/// - `eval_y` must point to `n_eval * d_y` readable `double`s (when `n_eval > 0`).
+/// - `out_samples` must point to `n_eval * n_samples_per_eval * d_theta` writable `double`s.
+/// - `out_log_q`, if non-null, must point to `n_eval * n_samples_per_eval` writable `double`s.
+/// - `out_summary_json` and `out_err`, if non-null, must be valid writable pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub unsafe extern "C" fn numenomics_sbi_auto_fit_and_sample(
+    train_y: *const f64,
+    n_train: usize,
+    d_y: usize,
+    train_theta: *const f64,
+    d_theta: usize,
+    eval_y: *const f64,
+    n_eval: usize,
+    n_components: usize,
+    n_flow_blocks: usize,
+    hidden_dim: usize,
+    max_epochs: usize,
+    n_samples_per_eval: usize,
+    seed: u64,
+    out_samples: *mut f64,
+    out_log_q: *mut f64,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+        if train_y.is_null()
+            || train_theta.is_null()
+            || (n_eval > 0 && eval_y.is_null())
+            || (n_eval > 0 && n_samples_per_eval > 0 && out_samples.is_null())
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_sbi_auto_fit_and_sample",
+            );
+        }
+        let Some(train_y_len) = n_train.checked_mul(d_y) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_train * d_y overflow",
+            );
+        };
+        let Some(train_th_len) = n_train.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_train * d_theta overflow",
+            );
+        };
+        let Some(eval_y_len) = n_eval.checked_mul(d_y) else {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval * d_y overflow");
+        };
+        let Some(total_draws) = n_eval.checked_mul(n_samples_per_eval) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_eval * n_samples_per_eval overflow",
+            );
+        };
+        let Some(out_samples_len) = total_draws.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "out_samples length overflow",
+            );
+        };
+
+        // SAFETY: Caller guarantees `train_y` points to `train_y_len` readable `f64`s.
+        let train_y_slice = unsafe { std::slice::from_raw_parts(train_y, train_y_len) };
+        // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
+        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
+        let eval_y_slice = if eval_y_len == 0 {
+            &[]
+        } else {
+            // SAFETY: Caller guarantees `eval_y` points to `eval_y_len` readable `f64`s.
+            unsafe { std::slice::from_raw_parts(eval_y, eval_y_len) }
+        };
+
+        let mut cfg = CascadeSbiAutoConfig {
+            seed,
+            ..CascadeSbiAutoConfig::default()
+        };
+        if n_components > 0 {
+            cfg.n_components = n_components;
+        }
+        if n_flow_blocks > 0 {
+            cfg.n_flow_blocks = n_flow_blocks;
+        }
+        if hidden_dim > 0 {
+            cfg.hidden_dim = hidden_dim;
+        }
+        if max_epochs > 0 {
+            cfg.max_epochs = max_epochs;
+        }
+
+        let (model, summary) =
+            match CascadeSbiAuto::fit(train_y_slice, n_train, d_y, train_th_slice, d_theta, &cfg) {
+                Ok(pair) => pair,
+                Err(e) => return write_error(out_err, oracle_error_code(&e), e.to_string()),
+            };
+
+        if total_draws > 0 {
+            let (samples, log_q) =
+                match model.sample_eval_batch(eval_y_slice, n_eval, n_samples_per_eval, seed) {
+                    Ok(pair) => pair,
+                    Err(e) => return write_error(out_err, oracle_error_code(&e), e.to_string()),
+                };
+            // SAFETY: `out_samples` is non-null with capacity `out_samples_len`.
+            unsafe {
+                ptr::copy_nonoverlapping(samples.as_ptr(), out_samples, out_samples_len);
+            }
+            if !out_log_q.is_null() {
+                // SAFETY: `out_log_q` is non-null with capacity `total_draws`.
+                unsafe {
+                    ptr::copy_nonoverlapping(log_q.as_ptr(), out_log_q, total_draws);
+                }
+            }
+        }
+
+        if !out_summary_json.is_null() {
+            let mut buf = Vec::with_capacity(256);
+            if let Err(e) = serde_json::to_writer(&mut buf, &summary) {
+                return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+            }
+            buf.push(0);
+            match CString::from_vec_with_nul(buf) {
+                Ok(cstr) => {
+                    // SAFETY: `out_summary_json` is non-null and writable.
+                    unsafe {
+                        *out_summary_json = cstr.into_raw();
+                    }
+                }
+                Err(e) => {
+                    return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+                }
+            }
+        }
+
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_sbi_auto_fit_and_sample",
+        )
+    })
+}
+
+/// Fit a permutation-invariant `DeepSetEncoder` + MDN posterior head on variable-`N` exchangeable
+/// observation sets and sample `n_samples` posterior draws for `eval_set`.
+///
+/// # Safety
+/// - `train_set_lens` must point to `n_train_sets` readable `size_t` values (each >= 1).
+/// - `train_sets_flat` must point to `sum(train_set_lens) * d_x` readable `double`s.
+/// - `train_theta` must point to `n_train_sets * d_theta` readable `double`s.
+/// - `eval_set` must point to `eval_set_len * d_x` readable `double`s (when `n_samples > 0`).
+/// - `out_samples` must point to `n_samples * d_theta` writable `double`s (when `n_samples > 0`).
+/// - `out_log_q`, if non-null, must point to `n_samples` writable `double`s.
+/// - `out_summary_json` and `out_err`, if non-null, must be valid writable pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub unsafe extern "C" fn numenomics_sbi_deepset_fit_and_sample(
+    train_sets_flat: *const f64,
+    train_set_lens: *const usize,
+    n_train_sets: usize,
+    d_x: usize,
+    train_theta: *const f64,
+    d_theta: usize,
+    eval_set: *const f64,
+    eval_set_len: usize,
+    embed_dim: usize,
+    summary_dim: usize,
+    hidden_dim: usize,
+    n_components: usize,
+    max_epochs: usize,
+    n_samples: usize,
+    seed: u64,
+    out_samples: *mut f64,
+    out_log_q: *mut f64,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+        if train_sets_flat.is_null()
+            || train_set_lens.is_null()
+            || train_theta.is_null()
+            || (n_samples > 0 && (eval_set.is_null() || out_samples.is_null()))
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_sbi_deepset_fit_and_sample",
+            );
+        }
+        // SAFETY: Caller guarantees `train_set_lens` points to `n_train_sets` readable `usize`s.
+        let lens = unsafe { std::slice::from_raw_parts(train_set_lens, n_train_sets) };
+        let mut total_obs = 0_usize;
+        for &l in lens {
+            let Some(next) = total_obs.checked_add(l) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "train_set_lens sum overflow",
+                );
+            };
+            total_obs = next;
+        }
+        let Some(total_x_len) = total_obs.checked_mul(d_x) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "total_obs * d_x overflow",
+            );
+        };
+        let Some(train_th_len) = n_train_sets.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_train_sets * d_theta overflow",
+            );
+        };
+        let Some(eval_x_len) = eval_set_len.checked_mul(d_x) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "eval_set_len * d_x overflow",
+            );
+        };
+        let Some(out_samples_len) = n_samples.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_samples * d_theta overflow",
+            );
+        };
+
+        // SAFETY: Caller guarantees `train_sets_flat` points to `total_x_len` readable `f64`s.
+        let flat_x = unsafe { std::slice::from_raw_parts(train_sets_flat, total_x_len) };
+        // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
+        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
+
+        let mut set_slices: Vec<&[f64]> = Vec::with_capacity(n_train_sets);
+        let mut off = 0_usize;
+        for &l in lens {
+            let n_el = l * d_x;
+            set_slices.push(&flat_x[off..off + n_el]);
+            off += n_el;
+        }
+
+        let mut cfg = DeepSetConfig {
+            seed,
+            ..DeepSetConfig::default()
+        };
+        if embed_dim > 0 {
+            cfg.embed_dim = embed_dim;
+        }
+        if summary_dim > 0 {
+            cfg.summary_dim = summary_dim;
+        }
+        if hidden_dim > 0 {
+            cfg.hidden_dim = hidden_dim;
+        }
+        if n_components > 0 {
+            cfg.n_components = n_components;
+        }
+        if max_epochs > 0 {
+            cfg.max_epochs = max_epochs;
+        }
+
+        let (model, summary) =
+            match CascadeDeepSetSbi::fit(&set_slices, d_x, train_th_slice, d_theta, &cfg) {
+                Ok(pair) => pair,
+                Err(e) => return write_error(out_err, oracle_error_code(&e), e.to_string()),
+            };
+
+        if n_samples > 0 {
+            // SAFETY: Caller guarantees `eval_set` points to `eval_x_len` readable `f64`s.
+            let eval_slice = unsafe { std::slice::from_raw_parts(eval_set, eval_x_len) };
+            let (samples, log_q) = match model.sample(eval_slice, eval_set_len, n_samples, seed) {
+                Ok(pair) => pair,
+                Err(e) => return write_error(out_err, oracle_error_code(&e), e.to_string()),
+            };
+            // SAFETY: `out_samples` is non-null with capacity `out_samples_len`.
+            unsafe {
+                ptr::copy_nonoverlapping(samples.as_ptr(), out_samples, out_samples_len);
+            }
+            if !out_log_q.is_null() {
+                // SAFETY: `out_log_q` is non-null with capacity `n_samples`.
+                unsafe {
+                    ptr::copy_nonoverlapping(log_q.as_ptr(), out_log_q, n_samples);
+                }
+            }
+        }
+
+        if !out_summary_json.is_null() {
+            let mut buf = Vec::with_capacity(256);
+            if let Err(e) = serde_json::to_writer(&mut buf, &summary) {
+                return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+            }
+            buf.push(0);
+            match CString::from_vec_with_nul(buf) {
+                Ok(cstr) => {
+                    // SAFETY: `out_summary_json` is non-null and writable.
+                    unsafe {
+                        *out_summary_json = cstr.into_raw();
+                    }
+                }
+                Err(e) => {
+                    return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+                }
+            }
+        }
+
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_sbi_deepset_fit_and_sample",
+        )
+    })
+}
+
+#[derive(Serialize)]
+struct VulkanProbeJson {
+    vulkan_available: bool,
+    adapter_name: String,
+    backend: String,
+    shader_f64_supported: bool,
+    device_type: String,
+    driver: String,
+    max_buffer_size: u64,
+    device_label: String,
+}
+
+/// Probe host vendor-neutral Vulkan compute availability (`wgpu` `SHADER_F64`) and return a
+/// NUL-terminated JSON report in `out_json` (caller frees via [`numenomics_string_free`]).
+///
+/// # Safety
+/// `out_json` and `out_err` (if non-null) must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_vulkan_probe_json(
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "out_json pointer is null in numenomics_vulkan_probe_json",
+            );
+        }
+        // SAFETY: `out_json` is non-null.
+        unsafe {
+            *out_json = ptr::null_mut();
+        }
+        let report = probe_vulkan_adapter();
+        let device_label = if report.vulkan_available && report.shader_f64 {
+            format!("vulkan:gpu:{}", report.adapter_name)
+        } else {
+            "cpu:fp64".to_owned()
+        };
+        let payload = VulkanProbeJson {
+            vulkan_available: report.vulkan_available,
+            adapter_name: report.adapter_name,
+            backend: report.backend,
+            shader_f64_supported: report.shader_f64,
+            device_type: report.device_type,
+            driver: report.driver,
+            max_buffer_size: report.max_buffer_size,
+            device_label,
+        };
+        let mut buf = Vec::with_capacity(256);
+        if let Err(e) = serde_json::to_writer(&mut buf, &payload) {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+        }
+        buf.push(0);
+        match CString::from_vec_with_nul(buf) {
+            Ok(cstr) => {
+                // SAFETY: `out_json` is non-null and writable.
+                unsafe {
+                    *out_json = cstr.into_raw();
+                }
+                NUMENOMICS_OK
+            }
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_vulkan_probe_json",
+        )
+    })
+}
+
+#[derive(Deserialize)]
+struct VulkanCascadeJsonSpec {
+    target: VulkanCascadeTarget,
+    #[serde(default)]
+    proposal_charts: Option<Vec<DefensiveProposalChart>>,
+    #[serde(default)]
+    config: VulkanCascadeConfig,
+}
+
+#[derive(Serialize)]
+struct VulkanCascadeJsonResult {
+    draws: Vec<f64>,
+    log_weights: Vec<f64>,
+    log_z_hat: f64,
+    ess: f64,
+    posterior_mean: Vec<f64>,
+    posterior_var: Vec<f64>,
+    hmc_accept_rate: f64,
+    device_label: String,
+    backend_used: String,
+    elapsed_ms: f64,
+}
+
+/// Run batched vendor-neutral Vulkan (`wgpu` `SHADER_F64`) / CPU FP64 Cascade from a JSON
+/// specification and write a NUL-terminated JSON result into `out_json` (caller frees via
+/// [`numenomics_string_free`]).
+///
+/// # Safety
+/// `spec_json` must be a valid NUL-terminated UTF-8 C string; `out_json` and `out_err` (if
+/// non-null) must be valid writable pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_lines)]
+pub unsafe extern "C" fn numenomics_run_vulkan_cascade_json(
+    spec_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if spec_json.is_null() || out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "spec_json or out_json pointer is null in numenomics_run_vulkan_cascade_json",
+            );
+        }
+        // SAFETY: `out_json` is non-null.
+        unsafe {
+            *out_json = ptr::null_mut();
+        }
+        // SAFETY: `spec_json` is a non-null NUL-terminated C string per caller contract.
+        let spec_str = match unsafe { CStr::from_ptr(spec_json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let spec: VulkanCascadeJsonSpec = match serde_json::from_str(spec_str) {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+
+        let t0 = Instant::now();
+        let dim = spec.target.dim();
+        let proposal = match spec.proposal_charts {
+            Some(charts) => match DefensiveProposal::new(charts) {
+                Ok(p) => p,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+            },
+            None => match DefensiveProposal::single_isotropic(vec![0.0; dim], 1.5) {
+                Ok(p) => p,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+            },
+        };
+
+        let engine = match VulkanCascadeEngine::new(spec.config) {
+            Ok(e) => e,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        };
+        let batch_res = match engine.run_cascade(&spec.target, &proposal) {
+            Ok(r) => r,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let device_label = if batch_res.backend_used == "Vulkan(SHADER_F64)" {
+            format!("vulkan:gpu:{}", batch_res.adapter_report.adapter_name)
+        } else if batch_res.backend_used.starts_with("Mixed(") {
+            format!(
+                "mixed:vulkan:{}+cpu:fp64",
+                batch_res.adapter_report.adapter_name
+            )
+        } else {
+            "cpu:fp64".to_owned()
+        };
+        let payload = VulkanCascadeJsonResult {
+            draws: batch_res.draws,
+            log_weights: batch_res.log_weights,
+            log_z_hat: batch_res.log_evidence,
+            ess: batch_res.ess,
+            posterior_mean: batch_res.posterior_mean,
+            posterior_var: batch_res.posterior_var,
+            hmc_accept_rate: batch_res.hmc_accept_rate,
+            device_label,
+            backend_used: batch_res.backend_used,
+            elapsed_ms,
+        };
+
+        let mut buf = Vec::with_capacity(1024);
+        if let Err(e) = serde_json::to_writer(&mut buf, &payload) {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+        }
+        buf.push(0);
+        match CString::from_vec_with_nul(buf) {
+            Ok(cstr) => {
+                // SAFETY: `out_json` is non-null and writable.
+                unsafe {
+                    *out_json = cstr.into_raw();
+                }
+                NUMENOMICS_OK
+            }
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_run_vulkan_cascade_json",
+        )
+    })
+}
+
+#[derive(Serialize)]
+struct VulkanCascadeSummaryJsonResult {
+    n_draws: usize,
+    dim: usize,
+    log_z_hat: f64,
+    ess: f64,
+    posterior_mean: Vec<f64>,
+    posterior_var: Vec<f64>,
+    hmc_accept_rate: f64,
+    device_label: String,
+    backend_used: String,
+    elapsed_ms: f64,
+}
+
+/// Run batched vendor-neutral Vulkan (`wgpu` `SHADER_F64`) / CPU FP64 Cascade from a JSON
+/// specification, writing `draws` (`[n_draws * dim]`) and `log_weights` (`[n_draws]`) directly
+/// into caller-provided binary `f64` buffers and returning compact scalar diagnostics in
+/// `out_summary_json` (caller frees via [`numenomics_string_free`]).
+///
+/// Either `out_draws` or `out_log_weights` may be null only when its corresponding capacity
+/// (`draws_cap` or `weights_cap`) is `0`, in which case that array is omitted.
+///
+/// # Safety
+/// `spec_json` must be a valid NUL-terminated UTF-8 C string; `out_draws` (if non-null) must be
+/// writable for `draws_cap` `f64`s; `out_log_weights` (if non-null) must be writable for
+/// `weights_cap` `f64`s; `out_summary_json` and `out_err` (if non-null) must be valid writable
+/// pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_lines)]
+pub unsafe extern "C" fn numenomics_run_vulkan_cascade_raw(
+    spec_json: *const c_char,
+    out_draws: *mut f64,
+    draws_cap: usize,
+    out_log_weights: *mut f64,
+    weights_cap: usize,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if spec_json.is_null() || out_summary_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "spec_json or out_summary_json pointer is null in numenomics_run_vulkan_cascade_raw",
+            );
+        }
+        if (draws_cap > 0 && out_draws.is_null()) || (weights_cap > 0 && out_log_weights.is_null())
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "non-zero buffer capacity paired with null output pointer in numenomics_run_vulkan_cascade_raw",
+            );
+        }
+        // SAFETY: `out_summary_json` is non-null.
+        unsafe {
+            *out_summary_json = ptr::null_mut();
+        }
+        // SAFETY: `spec_json` is a non-null NUL-terminated C string per caller contract.
+        let spec_str = match unsafe { CStr::from_ptr(spec_json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let spec: VulkanCascadeJsonSpec = match serde_json::from_str(spec_str) {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+
+        let t0 = Instant::now();
+        let dim = spec.target.dim();
+        let proposal = match spec.proposal_charts {
+            Some(charts) => match DefensiveProposal::new(charts) {
+                Ok(p) => p,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+            },
+            None => match DefensiveProposal::single_isotropic(vec![0.0; dim], 1.5) {
+                Ok(p) => p,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+            },
+        };
+
+        let engine = match VulkanCascadeEngine::new(spec.config) {
+            Ok(e) => e,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        };
+        let batch_res = match engine.run_cascade(&spec.target, &proposal) {
+            Ok(r) => r,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        };
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        if !out_draws.is_null() {
+            if draws_cap < batch_res.draws.len() {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    format!(
+                        "draws_cap ({draws_cap}) smaller than required draws length ({})",
+                        batch_res.draws.len()
+                    ),
+                );
+            }
+            // SAFETY: `out_draws` is non-null and writable for at least `batch_res.draws.len()` f64s.
+            unsafe {
+                std::slice::from_raw_parts_mut(out_draws, batch_res.draws.len())
+                    .copy_from_slice(&batch_res.draws);
+            }
+        }
+        if !out_log_weights.is_null() {
+            if weights_cap < batch_res.log_weights.len() {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    format!(
+                        "weights_cap ({weights_cap}) smaller than required log_weights length ({})",
+                        batch_res.log_weights.len()
+                    ),
+                );
+            }
+            // SAFETY: `out_log_weights` is non-null and writable for at least `batch_res.log_weights.len()` f64s.
+            unsafe {
+                std::slice::from_raw_parts_mut(out_log_weights, batch_res.log_weights.len())
+                    .copy_from_slice(&batch_res.log_weights);
+            }
+        }
+
+        let device_label = if batch_res.backend_used == "Vulkan(SHADER_F64)" {
+            format!("vulkan:gpu:{}", batch_res.adapter_report.adapter_name)
+        } else if batch_res.backend_used.starts_with("Mixed(") {
+            format!(
+                "mixed:vulkan:{}+cpu:fp64",
+                batch_res.adapter_report.adapter_name
+            )
+        } else {
+            "cpu:fp64".to_owned()
+        };
+        let n_draws = batch_res.draws.len().checked_div(dim).unwrap_or(0);
+        let summary = VulkanCascadeSummaryJsonResult {
+            n_draws,
+            dim,
+            log_z_hat: batch_res.log_evidence,
+            ess: batch_res.ess,
+            posterior_mean: batch_res.posterior_mean,
+            posterior_var: batch_res.posterior_var,
+            hmc_accept_rate: batch_res.hmc_accept_rate,
+            device_label,
+            backend_used: batch_res.backend_used,
+            elapsed_ms,
+        };
+        write_json_cstring(&summary, out_summary_json, out_err)
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_run_vulkan_cascade_raw",
         )
     })
 }
@@ -1464,6 +2898,1334 @@ pub unsafe extern "C" fn numenomics_result_diagnostics_json(
             out_err,
             NUMENOMICS_ERR_PANIC,
             "panic in numenomics_result_diagnostics_json",
+        )
+    })
+}
+
+// ============================================================================
+// Helper: JSON Serialization to Heap C String
+// ============================================================================
+
+fn write_json_cstring<T: Serialize>(
+    value: &T,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    let mut buf = Vec::with_capacity(256);
+    if let Err(e) = serde_json::to_writer(&mut buf, value) {
+        return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+    }
+    buf.push(0);
+    match CString::from_vec_with_nul(buf) {
+        Ok(cstr) => {
+            // SAFETY: Caller verified `out_json` is non-null and writable.
+            unsafe {
+                *out_json = cstr.into_raw();
+            }
+            NUMENOMICS_OK
+        }
+        Err(e) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+    }
+}
+
+// ============================================================================
+// Cascade Audit & Harlequin #08 Stein Control Variates
+// ============================================================================
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct AuditConfigJson {
+    n_boot: usize,
+    ascent_steps: usize,
+    n_scouts: usize,
+    n_is_per_basin: usize,
+    seed: u64,
+}
+
+impl Default for AuditConfigJson {
+    fn default() -> Self {
+        let d = CascadeAuditConfig::default();
+        Self {
+            n_boot: d.n_boot,
+            ascent_steps: d.ascent_steps,
+            n_scouts: d.n_scouts,
+            n_is_per_basin: d.n_is_per_basin,
+            seed: d.seed,
+        }
+    }
+}
+
+impl From<AuditConfigJson> for CascadeAuditConfig {
+    fn from(c: AuditConfigJson) -> Self {
+        Self {
+            n_boot: c.n_boot,
+            ascent_steps: c.ascent_steps,
+            n_scouts: c.n_scouts,
+            n_is_per_basin: c.n_is_per_basin,
+            seed: c.seed,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProbeRowJson {
+    Struct(AuditProbes),
+    Array([f64; N_PROBES]),
+}
+
+impl From<ProbeRowJson> for AuditProbes {
+    fn from(row: ProbeRowJson) -> Self {
+        match row {
+            ProbeRowJson::Struct(p) => p,
+            ProbeRowJson::Array(a) => Self::from_array(a),
+        }
+    }
+}
+
+/// Compute the 5 raw Cascade audit probes (`weight_health`, `near_duplicates`, `ksd`,
+/// `stein_moments`, `basin_mass`) and write them as a NUL-terminated JSON object into
+/// `out_json` (caller frees via [`numenomics_string_free`]).
+///
+/// - `scores` is nullable: when non-null, must point to `n_draws * dim` row-major `double`s;
+///   when null and `oracle_fn` is provided, scores are evaluated via `oracle_fn`; otherwise
+///   zero scores are used.
+/// - `log_weights` is nullable (when non-null, length `n_draws`).
+/// - `oracle_fn` is nullable (uses `BasinSource::Oracle` when provided, else `BasinSource::Skip`).
+/// - `config_json` is nullable (defaults to `CascadeAuditConfig::default()`).
+///
+/// # Safety
+/// - `draws` must point to `n_draws * dim` readable `double`s when `n_draws > 0`.
+/// - `scores`, if non-null, must point to `n_draws * dim` readable `double`s.
+/// - `log_weights`, if non-null, must point to `n_draws` readable `double`s.
+/// - `config_json`, if non-null, must be a valid NUL-terminated UTF-8 C string.
+/// - `out_json` must be a valid non-null writable pointer; `out_err`, if non-null, must be writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub unsafe extern "C" fn numenomics_audit_probes_json(
+    draws: *const f64,
+    scores: *const f64,
+    log_weights: *const f64,
+    n_draws: usize,
+    dim: usize,
+    oracle_fn: Option<NumenomicsAuditOracleFn>,
+    oracle_ctx: *mut c_void,
+    config_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "out_json pointer is null in numenomics_audit_probes_json",
+            );
+        }
+        // SAFETY: `out_json` is non-null.
+        unsafe {
+            *out_json = ptr::null_mut();
+        }
+        if dim == 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "dim must be positive in numenomics_audit_probes_json",
+            );
+        }
+        let Some(nd) = n_draws.checked_mul(dim) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_draws * dim overflow in numenomics_audit_probes_json",
+            );
+        };
+        if n_draws > 0 && draws.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "draws pointer is null with n_draws > 0 in numenomics_audit_probes_json",
+            );
+        }
+
+        let config: CascadeAuditConfig = if config_json.is_null() {
+            CascadeAuditConfig::default()
+        } else {
+            // SAFETY: `config_json` is a non-null NUL-terminated C string per caller contract.
+            let cfg_str = match unsafe { CStr::from_ptr(config_json) }.to_str() {
+                Ok(s) => s,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+            };
+            if cfg_str.trim().is_empty() {
+                CascadeAuditConfig::default()
+            } else {
+                match serde_json::from_str::<AuditConfigJson>(cfg_str) {
+                    Ok(c) => c.into(),
+                    Err(e) => {
+                        return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+                    }
+                }
+            }
+        };
+
+        let draws_slice: &[f64] = if n_draws == 0 {
+            &[]
+        } else {
+            // SAFETY: `draws` is non-null and has length `nd = n_draws * dim`.
+            unsafe { std::slice::from_raw_parts(draws, nd) }
+        };
+        let lw_opt: Option<&[f64]> = if log_weights.is_null() {
+            None
+        } else if n_draws == 0 {
+            Some(&[])
+        } else {
+            // SAFETY: `log_weights` is non-null and has length `n_draws`.
+            Some(unsafe { std::slice::from_raw_parts(log_weights, n_draws) })
+        };
+
+        // Check whether input is a short-circuit anomaly before spending oracle calls on scores.
+        let invalid_lw = lw_opt.is_some_and(|lw| {
+            lw.iter().any(|&v| v.is_nan() || v == f64::INFINITY)
+                || !lw.iter().any(|v| v.is_finite())
+        });
+        let short_circuit =
+            n_draws == 0 || invalid_lw || draws_slice.iter().any(|v| !v.is_finite());
+
+        let owned_scores: Vec<f64>;
+        let scores_slice: &[f64] = if !scores.is_null() {
+            if n_draws == 0 {
+                &[]
+            } else {
+                // SAFETY: `scores` is non-null and has length `nd = n_draws * dim`.
+                unsafe { std::slice::from_raw_parts(scores, nd) }
+            }
+        } else if !short_circuit && let Some(cb) = oracle_fn {
+            let mut s = vec![0.0_f64; nd];
+            let mut grad = vec![0.0_f64; dim];
+            for i in 0..n_draws {
+                let row = &draws_slice[i * dim..(i + 1) * dim];
+                let mut lp = f64::NAN;
+                grad.fill(0.0);
+                // SAFETY: `row` and `grad` have length `dim`, `lp` is valid writable, `oracle_ctx` is caller-provided.
+                let status = unsafe {
+                    cb(
+                        row.as_ptr(),
+                        dim,
+                        &raw mut lp,
+                        grad.as_mut_ptr(),
+                        oracle_ctx,
+                    )
+                };
+                if status != 0 {
+                    return write_error(
+                        out_err,
+                        NUMENOMICS_ERR_ORACLE_EVAL,
+                        format!(
+                            "audit oracle callback returned error status {status} during score acquisition"
+                        ),
+                    );
+                }
+                for j in 0..dim {
+                    s[i * dim + j] = if grad[j].is_finite() { grad[j] } else { 0.0 };
+                }
+            }
+            owned_scores = s;
+            &owned_scores
+        } else {
+            owned_scores = vec![0.0_f64; nd];
+            &owned_scores
+        };
+
+        let input = AuditInput {
+            draws: draws_slice,
+            scores: scores_slice,
+            log_weights: lw_opt,
+            n: n_draws,
+            dim,
+        };
+
+        let mut fatal_status: Option<c_int> = None;
+        let probes_res = if let Some(cb) = oracle_fn {
+            let mut grad_buf = vec![0.0_f64; dim];
+            let mut oracle_closure = |theta: &[f64]| -> Option<(f64, Vec<f64>)> {
+                if fatal_status.is_some() {
+                    return None;
+                }
+                let mut lp = f64::NAN;
+                if grad_buf.len() == theta.len() {
+                    grad_buf.fill(0.0);
+                } else {
+                    grad_buf.resize(theta.len(), 0.0);
+                }
+                // SAFETY: `theta` and `grad_buf` have length `theta.len()`, `lp` is valid writable.
+                let status = unsafe {
+                    cb(
+                        theta.as_ptr(),
+                        theta.len(),
+                        &raw mut lp,
+                        grad_buf.as_mut_ptr(),
+                        oracle_ctx,
+                    )
+                };
+                if status != 0 {
+                    fatal_status = Some(status);
+                    return None;
+                }
+                if lp.is_finite() && grad_buf.iter().all(|g| g.is_finite()) {
+                    Some((lp, grad_buf.clone()))
+                } else {
+                    None
+                }
+            };
+            compute_probes(&input, BasinSource::Oracle(&mut oracle_closure), &config)
+        } else {
+            compute_probes(&input, BasinSource::Skip, &config)
+        };
+
+        if let Some(status) = fatal_status {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_ORACLE_EVAL,
+                format!("audit oracle callback returned error status {status} during basin census"),
+            );
+        }
+
+        match probes_res {
+            Ok(probes) => write_json_cstring(&probes, out_json, out_err),
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_audit_probes_json",
+        )
+    })
+}
+
+/// Compute the 5 raw Cascade audit probes using a batched oracle callback
+/// ([`NumenomicsAuditOracleBatchFn`]) and write them as a NUL-terminated JSON object into
+/// `out_json` (caller frees via [`numenomics_string_free`]).
+///
+/// - `scores` is nullable: when non-null, must point to `n_draws * dim` row-major `double`s;
+///   when null and `oracle_batch_fn` is provided, all `n_draws` scores are evaluated in a single
+///   batch call; otherwise zero scores are used.
+/// - `log_weights` is nullable (when non-null, length `n_draws`).
+/// - `oracle_batch_fn` is nullable (uses `BasinSource::BatchOracle` when provided, else `BasinSource::Skip`).
+/// - `config_json` is nullable (defaults to `CascadeAuditConfig::default()`).
+///
+/// # Safety
+/// - `draws` must point to `n_draws * dim` readable `double`s when `n_draws > 0`.
+/// - `scores`, if non-null, must point to `n_draws * dim` readable `double`s.
+/// - `log_weights`, if non-null, must point to `n_draws` readable `double`s.
+/// - `config_json`, if non-null, must be a valid NUL-terminated UTF-8 C string.
+/// - `out_json` must be a valid non-null writable pointer; `out_err`, if non-null, must be writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub unsafe extern "C" fn numenomics_audit_probes_batch_json(
+    draws: *const f64,
+    scores: *const f64,
+    log_weights: *const f64,
+    n_draws: usize,
+    dim: usize,
+    oracle_batch_fn: Option<NumenomicsAuditOracleBatchFn>,
+    oracle_ctx: *mut c_void,
+    config_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "out_json pointer is null in numenomics_audit_probes_batch_json",
+            );
+        }
+        // SAFETY: `out_json` is non-null.
+        unsafe {
+            *out_json = ptr::null_mut();
+        }
+        if dim == 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "dim must be positive in numenomics_audit_probes_batch_json",
+            );
+        }
+        let Some(nd) = n_draws.checked_mul(dim) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_draws * dim overflow in numenomics_audit_probes_batch_json",
+            );
+        };
+        if n_draws > 0 && draws.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "draws pointer is null with n_draws > 0 in numenomics_audit_probes_batch_json",
+            );
+        }
+
+        let config: CascadeAuditConfig = if config_json.is_null() {
+            CascadeAuditConfig::default()
+        } else {
+            // SAFETY: `config_json` is a non-null NUL-terminated C string per caller contract.
+            let cfg_str = match unsafe { CStr::from_ptr(config_json) }.to_str() {
+                Ok(s) => s,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+            };
+            if cfg_str.trim().is_empty() {
+                CascadeAuditConfig::default()
+            } else {
+                match serde_json::from_str::<AuditConfigJson>(cfg_str) {
+                    Ok(c) => c.into(),
+                    Err(e) => {
+                        return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+                    }
+                }
+            }
+        };
+
+        let draws_slice: &[f64] = if n_draws == 0 {
+            &[]
+        } else {
+            // SAFETY: `draws` is non-null and has length `nd = n_draws * dim`.
+            unsafe { std::slice::from_raw_parts(draws, nd) }
+        };
+        let lw_opt: Option<&[f64]> = if log_weights.is_null() {
+            None
+        } else if n_draws == 0 {
+            Some(&[])
+        } else {
+            // SAFETY: `log_weights` is non-null and has length `n_draws`.
+            Some(unsafe { std::slice::from_raw_parts(log_weights, n_draws) })
+        };
+
+        // Check whether input is a short-circuit anomaly before spending oracle calls on scores.
+        let invalid_lw = lw_opt.is_some_and(|lw| {
+            lw.iter().any(|&v| v.is_nan() || v == f64::INFINITY)
+                || !lw.iter().any(|v| v.is_finite())
+        });
+        let short_circuit =
+            n_draws == 0 || invalid_lw || draws_slice.iter().any(|v| !v.is_finite());
+
+        let owned_scores: Vec<f64>;
+        let scores_slice: &[f64] = if !scores.is_null() {
+            if n_draws == 0 {
+                &[]
+            } else {
+                // SAFETY: `scores` is non-null and has length `nd = n_draws * dim`.
+                unsafe { std::slice::from_raw_parts(scores, nd) }
+            }
+        } else if !short_circuit && let Some(cb) = oracle_batch_fn {
+            let mut lps = vec![f64::NEG_INFINITY; n_draws];
+            let mut s = vec![0.0_f64; nd];
+            // SAFETY: `draws_slice` has length `n_draws * dim`, `lps` has length `n_draws`,
+            // `s` has length `n_draws * dim`, and `oracle_ctx` is caller-provided.
+            let status = unsafe {
+                cb(
+                    draws_slice.as_ptr(),
+                    n_draws,
+                    dim,
+                    lps.as_mut_ptr(),
+                    s.as_mut_ptr(),
+                    oracle_ctx,
+                )
+            };
+            if status != 0 {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_ORACLE_EVAL,
+                    format!(
+                        "audit batch oracle callback returned error status {status} during score acquisition"
+                    ),
+                );
+            }
+            for i in 0..n_draws {
+                let row = &mut s[i * dim..(i + 1) * dim];
+                if lps[i].is_finite() {
+                    for v in row.iter_mut() {
+                        if !v.is_finite() {
+                            *v = 0.0;
+                        }
+                    }
+                } else {
+                    row.fill(0.0);
+                }
+            }
+            owned_scores = s;
+            &owned_scores
+        } else {
+            owned_scores = vec![0.0_f64; nd];
+            &owned_scores
+        };
+
+        let input = AuditInput {
+            draws: draws_slice,
+            scores: scores_slice,
+            log_weights: lw_opt,
+            n: n_draws,
+            dim,
+        };
+
+        let mut fatal_status: Option<c_int> = None;
+        let probes_res = if let Some(cb) = oracle_batch_fn {
+            let mut batch_closure = |thetas: &[f64],
+                                     n_points: usize,
+                                     out_lps: &mut [f64],
+                                     out_grads: &mut [f64]|
+             -> bool {
+                if fatal_status.is_some() {
+                    return false;
+                }
+                if n_points == 0 {
+                    return true;
+                }
+                // SAFETY: `thetas` and `out_grads` have length `n_points * dim`,
+                // `out_lps` has length `n_points`, `oracle_ctx` is caller-provided.
+                let status = unsafe {
+                    cb(
+                        thetas.as_ptr(),
+                        n_points,
+                        dim,
+                        out_lps.as_mut_ptr(),
+                        out_grads.as_mut_ptr(),
+                        oracle_ctx,
+                    )
+                };
+                if status != 0 {
+                    fatal_status = Some(status);
+                    return false;
+                }
+                true
+            };
+            compute_probes(
+                &input,
+                BasinSource::BatchOracle(&mut batch_closure),
+                &config,
+            )
+        } else {
+            compute_probes(&input, BasinSource::Skip, &config)
+        };
+
+        if let Some(status) = fatal_status {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_ORACLE_EVAL,
+                format!(
+                    "audit batch oracle callback returned error status {status} during basin census"
+                ),
+            );
+        }
+
+        match probes_res {
+            Ok(probes) => write_json_cstring(&probes, out_json, out_err),
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_audit_probes_batch_json",
+        )
+    })
+}
+
+/// Fit a conformal leave-one-out [`CascadeAuditCalibration`] from a JSON array of clean probe rows
+/// (either objects matching `AuditProbes` or 5-element arrays) and write the serialized calibration
+/// into `out_calibration_json` (caller frees via [`numenomics_string_free`]).
+///
+/// # Safety
+/// - `clean_probes_json` must be a valid NUL-terminated UTF-8 C string.
+/// - `out_calibration_json` must be a valid non-null writable pointer.
+/// - `out_err`, if non-null, must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_audit_calibrate_json(
+    clean_probes_json: *const c_char,
+    target_fpr: f64,
+    out_calibration_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_calibration_json.is_null() {
+            // SAFETY: `out_calibration_json` is non-null.
+            unsafe {
+                *out_calibration_json = ptr::null_mut();
+            }
+        }
+        if clean_probes_json.is_null() || out_calibration_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "clean_probes_json or out_calibration_json is null in numenomics_audit_calibrate_json",
+            );
+        }
+        // SAFETY: `clean_probes_json` is a non-null NUL-terminated C string per caller contract.
+        let s = match unsafe { CStr::from_ptr(clean_probes_json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let raw_rows: Vec<ProbeRowJson> = match serde_json::from_str(s) {
+            Ok(v) => v,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let rows: Vec<AuditProbes> = raw_rows.into_iter().map(AuditProbes::from).collect();
+        match CascadeAuditCalibration::fit(&rows, target_fpr) {
+            Ok(cal) => write_json_cstring(&cal, out_calibration_json, out_err),
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_audit_calibrate_json",
+        )
+    })
+}
+
+/// Score a single probe vector against a frozen [`CascadeAuditCalibration`] JSON object.
+///
+/// Writes the fused score into `out_score` (if non-null) and `1` (flagged) or `0` (clean) into
+/// `out_flagged` (if non-null).
+///
+/// # Safety
+/// - `calibration_json` and `probes_json` must be valid NUL-terminated UTF-8 C strings.
+/// - `out_score`, `out_flagged`, and `out_err`, if non-null, must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_audit_score_json(
+    calibration_json: *const c_char,
+    probes_json: *const c_char,
+    out_score: *mut f64,
+    out_flagged: *mut c_int,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if calibration_json.is_null() || probes_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "calibration_json or probes_json is null in numenomics_audit_score_json",
+            );
+        }
+        // SAFETY: `calibration_json` is a non-null NUL-terminated C string per caller contract.
+        let cal_str = match unsafe { CStr::from_ptr(calibration_json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        // SAFETY: `probes_json` is a non-null NUL-terminated C string per caller contract.
+        let probes_str = match unsafe { CStr::from_ptr(probes_json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let cal: CascadeAuditCalibration = match serde_json::from_str(cal_str) {
+            Ok(c) => c,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let probes: AuditProbes = match serde_json::from_str::<ProbeRowJson>(probes_str) {
+            Ok(p) => p.into(),
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let score = cal.score_probes(&probes);
+        let flagged = c_int::from(score > cal.threshold);
+        if !out_score.is_null() {
+            // SAFETY: `out_score` is non-null and writable.
+            unsafe {
+                *out_score = score;
+            }
+        }
+        if !out_flagged.is_null() {
+            // SAFETY: `out_flagged` is non-null and writable.
+            unsafe {
+                *out_flagged = flagged;
+            }
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_audit_score_json",
+        )
+    })
+}
+
+/// Harlequin `#08`: 2-fold cross-fitted ridge-regularized first-order Stein control-variate
+/// posterior mean estimator.
+///
+/// Writes `dim` doubles into `out_mean`. `log_weights` is nullable (uniform weights when null).
+///
+/// # Safety
+/// - `draws` and `scores` must point to `n_draws * dim` readable `double`s when `n_draws > 0`.
+/// - `log_weights`, if non-null, must point to `n_draws` readable `double`s.
+/// - `out_mean` must point to `dim` writable `double`s.
+/// - `out_err`, if non-null, must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_stein_cv_mean(
+    draws: *const f64,
+    scores: *const f64,
+    log_weights: *const f64,
+    n_draws: usize,
+    dim: usize,
+    out_mean: *mut f64,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if dim == 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "dim must be positive in numenomics_stein_cv_mean",
+            );
+        }
+        if out_mean.is_null() || (n_draws > 0 && (draws.is_null() || scores.is_null())) {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required pointer is null in numenomics_stein_cv_mean",
+            );
+        }
+        let Some(nd) = n_draws.checked_mul(dim) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_draws * dim overflow in numenomics_stein_cv_mean",
+            );
+        };
+        let (draws_slice, scores_slice): (&[f64], &[f64]) = if n_draws == 0 {
+            (&[], &[])
+        } else {
+            // SAFETY: `draws` and `scores` are non-null and have length `nd = n_draws * dim`.
+            unsafe {
+                (
+                    std::slice::from_raw_parts(draws, nd),
+                    std::slice::from_raw_parts(scores, nd),
+                )
+            }
+        };
+        let lw_opt: Option<&[f64]> = if log_weights.is_null() {
+            None
+        } else if n_draws == 0 {
+            Some(&[])
+        } else {
+            // SAFETY: `log_weights` is non-null and has length `n_draws`.
+            Some(unsafe { std::slice::from_raw_parts(log_weights, n_draws) })
+        };
+        let mean = stein_control_variate_mean(draws_slice, scores_slice, lw_opt, n_draws, dim);
+        // SAFETY: `out_mean` is non-null with capacity `dim`.
+        unsafe {
+            ptr::copy_nonoverlapping(mean.as_ptr(), out_mean, dim);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_stein_cv_mean",
+        )
+    })
+}
+
+// ============================================================================
+// Cascade PDE (Opaque Solver Handle + Batch Evaluation)
+// ============================================================================
+
+struct FfiPdeBoundary {
+    func: NumenomicsPdeBoundaryFn,
+    ctx: *mut c_void,
+    last_err: Arc<AtomicI32>,
+}
+
+impl FfiPdeBoundary {
+    fn eval(&self, x: &[f64]) -> f64 {
+        if self.last_err.load(Ordering::Relaxed) != 0 {
+            return f64::NAN;
+        }
+        let mut val = f64::NAN;
+        // SAFETY: `x` has length `x.len()`, `val` is valid writable, and caller guarantees
+        // `func` and `ctx` remain valid for the lifetime of `NumenomicsPdeSolver`.
+        let status = unsafe { (self.func)(x.as_ptr(), x.len(), &raw mut val, self.ctx) };
+        if status == 0 {
+            val
+        } else {
+            let _ = self
+                .last_err
+                .compare_exchange(0, status, Ordering::Relaxed, Ordering::Relaxed);
+            f64::NAN
+        }
+    }
+}
+
+impl PdeBoundary for FfiPdeBoundary {
+    fn eval_batch(&mut self, xs: &[f64], n_points: usize, dim: usize, out_vals: &mut [f64]) {
+        for i in 0..n_points {
+            out_vals[i] = self.eval(&xs[i * dim..(i + 1) * dim]);
+        }
+    }
+}
+
+// SAFETY: Access to `FfiPdeBoundary` is serialized by the `Mutex` inside `NumenomicsPdeSolver`.
+unsafe impl Send for FfiPdeBoundary {}
+
+struct FfiPdeBoundaryBatch {
+    func: NumenomicsPdeBoundaryBatchFn,
+    ctx: *mut c_void,
+    last_err: Arc<AtomicI32>,
+}
+
+impl PdeBoundary for FfiPdeBoundaryBatch {
+    fn eval_batch(&mut self, xs: &[f64], n_points: usize, dim: usize, out_vals: &mut [f64]) {
+        if n_points == 0 {
+            return;
+        }
+        out_vals[..n_points].fill(f64::NAN);
+        if self.last_err.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        // SAFETY: `xs` has length `n_points * dim`, `out_vals` has length `n_points`, and caller
+        // guarantees `func` and `ctx` remain valid for the lifetime of `NumenomicsPdeSolver`.
+        let status =
+            unsafe { (self.func)(xs.as_ptr(), n_points, dim, out_vals.as_mut_ptr(), self.ctx) };
+        if status != 0 {
+            let _ = self
+                .last_err
+                .compare_exchange(0, status, Ordering::Relaxed, Ordering::Relaxed);
+            out_vals[..n_points].fill(f64::NAN);
+        }
+    }
+}
+
+// SAFETY: Access to `FfiPdeBoundaryBatch` is serialized by the `Mutex` inside `NumenomicsPdeSolver`.
+unsafe impl Send for FfiPdeBoundaryBatch {}
+
+type BoxedPdeBoundary = Box<dyn PdeBoundary + Send>;
+
+/// Opaque C-ABI handle owning a fitted [`CascadePdeSolver`].
+pub struct NumenomicsPdeSolver {
+    dim: usize,
+    last_err: Arc<AtomicI32>,
+    inner: Mutex<CascadePdeSolver<BoxedPdeBoundary>>,
+}
+
+impl std::fmt::Debug for NumenomicsPdeSolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NumenomicsPdeSolver")
+            .field("dim", &self.dim)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize)]
+struct PdeFitSummaryJson {
+    kind: PdeKind,
+    dim: usize,
+    method: PdeMethod,
+    quadratic_rel_resid: f64,
+    is_quadratic: bool,
+    n_boundary_evals: usize,
+}
+
+/// Fit a [`NumenomicsPdeSolver`] from a JSON [`CascadePdeSpec`] and a boundary data callback.
+///
+/// Caller MUST keep `boundary_fn` and `boundary_ctx` valid for the entire lifetime of `*out_solver`
+/// (until [`numenomics_pde_solver_free`]), as QMC and quadrature paths invoke `boundary_fn` during
+/// [`numenomics_pde_eval_batch`].
+///
+/// If `out_summary_json` is non-null, writes a NUL-terminated JSON summary (caller frees via
+/// [`numenomics_string_free`]).
+///
+/// # Safety
+/// - `spec_json` must be a valid NUL-terminated UTF-8 C string.
+/// - `boundary_fn` must be a valid non-null function pointer that does not unwind.
+/// - `out_solver` must be a valid non-null writable pointer.
+/// - `out_summary_json` and `out_err`, if non-null, must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_pde_fit(
+    spec_json: *const c_char,
+    boundary_fn: Option<NumenomicsPdeBoundaryFn>,
+    boundary_ctx: *mut c_void,
+    out_solver: *mut *mut NumenomicsPdeSolver,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_solver.is_null() {
+            // SAFETY: `out_solver` is non-null.
+            unsafe {
+                *out_solver = ptr::null_mut();
+            }
+        }
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+        let Some(bfn) = boundary_fn else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "boundary_fn is null in numenomics_pde_fit",
+            );
+        };
+        if spec_json.is_null() || out_solver.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "spec_json or out_solver is null in numenomics_pde_fit",
+            );
+        }
+        // SAFETY: `spec_json` is a non-null NUL-terminated C string per caller contract.
+        let spec_str = match unsafe { CStr::from_ptr(spec_json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let spec: CascadePdeSpec = match serde_json::from_str(spec_str) {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let dim = spec.dim;
+        let last_err = Arc::new(AtomicI32::new(0));
+        let closure: BoxedPdeBoundary = Box::new(FfiPdeBoundary {
+            func: bfn,
+            ctx: boundary_ctx,
+            last_err: Arc::clone(&last_err),
+        });
+        let solver = match CascadePdeSolver::fit(spec, closure) {
+            Ok(s) => s,
+            Err(e) => {
+                let cb_err = last_err.load(Ordering::Relaxed);
+                let code = if cb_err != 0 {
+                    NUMENOMICS_ERR_ORACLE_EVAL
+                } else {
+                    NUMENOMICS_ERR_INVALID_ARG
+                };
+                return write_error(out_err, code, e.to_string());
+            }
+        };
+        let cb_err = last_err.load(Ordering::Relaxed);
+        if cb_err != 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_ORACLE_EVAL,
+                format!("PDE boundary callback returned error status {cb_err} during fit"),
+            );
+        }
+
+        if !out_summary_json.is_null() {
+            let summary = PdeFitSummaryJson {
+                kind: solver.spec().kind,
+                dim: solver.spec().dim,
+                method: solver.method(),
+                quadratic_rel_resid: solver.quadratic_probe().rel_resid,
+                is_quadratic: solver.quadratic_probe().is_quadratic(),
+                n_boundary_evals: solver.n_boundary_evals(),
+            };
+            let rc = write_json_cstring(&summary, out_summary_json, out_err);
+            if rc != NUMENOMICS_OK {
+                return rc;
+            }
+        }
+
+        let handle = Box::new(NumenomicsPdeSolver {
+            dim,
+            last_err,
+            inner: Mutex::new(solver),
+        });
+        // SAFETY: `out_solver` is non-null and writable.
+        unsafe {
+            *out_solver = Box::into_raw(handle);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(out_err, NUMENOMICS_ERR_PANIC, "panic in numenomics_pde_fit")
+    })
+}
+
+/// Fit a [`NumenomicsPdeSolver`] from a JSON [`CascadePdeSpec`] and a batched boundary data
+/// callback ([`NumenomicsPdeBoundaryBatchFn`]).
+///
+/// Returns the exact same [`NumenomicsPdeSolver`] handle type as [`numenomics_pde_fit`]
+/// (compatible with [`numenomics_pde_eval_batch`] and [`numenomics_pde_solver_free`]).
+///
+/// Caller MUST keep `boundary_batch_fn` and `boundary_ctx` valid for the entire lifetime of
+/// `*out_solver` (until [`numenomics_pde_solver_free`]), as QMC and quadrature paths invoke
+/// `boundary_batch_fn` during [`numenomics_pde_eval_batch`].
+///
+/// If `out_summary_json` is non-null, writes a NUL-terminated JSON summary (caller frees via
+/// [`numenomics_string_free`]).
+///
+/// # Safety
+/// - `spec_json` must be a valid NUL-terminated UTF-8 C string.
+/// - `boundary_batch_fn` must be a valid non-null function pointer that does not unwind.
+/// - `out_solver` must be a valid non-null writable pointer.
+/// - `out_summary_json` and `out_err`, if non-null, must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_pde_fit_batch(
+    spec_json: *const c_char,
+    boundary_batch_fn: Option<NumenomicsPdeBoundaryBatchFn>,
+    boundary_ctx: *mut c_void,
+    out_solver: *mut *mut NumenomicsPdeSolver,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_solver.is_null() {
+            // SAFETY: `out_solver` is non-null.
+            unsafe {
+                *out_solver = ptr::null_mut();
+            }
+        }
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+        let Some(bfn) = boundary_batch_fn else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "boundary_batch_fn is null in numenomics_pde_fit_batch",
+            );
+        };
+        if spec_json.is_null() || out_solver.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "spec_json or out_solver is null in numenomics_pde_fit_batch",
+            );
+        }
+        // SAFETY: `spec_json` is a non-null NUL-terminated C string per caller contract.
+        let spec_str = match unsafe { CStr::from_ptr(spec_json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let spec: CascadePdeSpec = match serde_json::from_str(spec_str) {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let dim = spec.dim;
+        let last_err = Arc::new(AtomicI32::new(0));
+        let boundary: BoxedPdeBoundary = Box::new(FfiPdeBoundaryBatch {
+            func: bfn,
+            ctx: boundary_ctx,
+            last_err: Arc::clone(&last_err),
+        });
+        let solver = match CascadePdeSolver::fit(spec, boundary) {
+            Ok(s) => s,
+            Err(e) => {
+                let cb_err = last_err.load(Ordering::Relaxed);
+                let code = if cb_err != 0 {
+                    NUMENOMICS_ERR_ORACLE_EVAL
+                } else {
+                    NUMENOMICS_ERR_INVALID_ARG
+                };
+                return write_error(out_err, code, e.to_string());
+            }
+        };
+        let cb_err = last_err.load(Ordering::Relaxed);
+        if cb_err != 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_ORACLE_EVAL,
+                format!("PDE boundary batch callback returned error status {cb_err} during fit"),
+            );
+        }
+
+        if !out_summary_json.is_null() {
+            let summary = PdeFitSummaryJson {
+                kind: solver.spec().kind,
+                dim: solver.spec().dim,
+                method: solver.method(),
+                quadratic_rel_resid: solver.quadratic_probe().rel_resid,
+                is_quadratic: solver.quadratic_probe().is_quadratic(),
+                n_boundary_evals: solver.n_boundary_evals(),
+            };
+            let rc = write_json_cstring(&summary, out_summary_json, out_err);
+            if rc != NUMENOMICS_OK {
+                return rc;
+            }
+        }
+
+        let handle = Box::new(NumenomicsPdeSolver {
+            dim,
+            last_err,
+            inner: Mutex::new(solver),
+        });
+        // SAFETY: `out_solver` is non-null and writable.
+        unsafe {
+            *out_solver = Box::into_raw(handle);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_pde_fit_batch",
+        )
+    })
+}
+
+/// Evaluate a fitted [`NumenomicsPdeSolver`] on a batch of `n_queries` space-time points `(xs, ts)`.
+///
+/// `xs` is row-major `[n_queries, dim]`, `ts` has length `n_queries`, and `out_vals` receives
+/// `n_queries` solution values.
+///
+/// # Safety
+/// - `solver` must be a valid non-null handle returned by [`numenomics_pde_fit`] and not yet freed.
+/// - `xs` must point to `n_queries * dim` readable `double`s when `n_queries > 0`.
+/// - `ts` must point to `n_queries` readable `double`s when `n_queries > 0`.
+/// - `out_vals` must point to `n_queries` writable `double`s when `n_queries > 0`.
+/// - `out_err`, if non-null, must be a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_pde_eval_batch(
+    solver: *const NumenomicsPdeSolver,
+    xs: *const f64,
+    ts: *const f64,
+    n_queries: usize,
+    out_vals: *mut f64,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if solver.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "solver pointer is null in numenomics_pde_eval_batch",
+            );
+        }
+        if n_queries == 0 {
+            return NUMENOMICS_OK;
+        }
+        if xs.is_null() || ts.is_null() || out_vals.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "xs, ts, or out_vals is null in numenomics_pde_eval_batch",
+            );
+        }
+        // SAFETY: `solver` is a valid non-null handle created by `numenomics_pde_fit`.
+        let handle = unsafe { &*solver };
+        let Some(xs_len) = n_queries.checked_mul(handle.dim) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_queries * dim overflow in numenomics_pde_eval_batch",
+            );
+        };
+        // SAFETY: `xs` has length `xs_len` and `ts` has length `n_queries`.
+        let (xs_slice, ts_slice) = unsafe {
+            (
+                std::slice::from_raw_parts(xs, xs_len),
+                std::slice::from_raw_parts(ts, n_queries),
+            )
+        };
+        let mut guard = handle
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        handle.last_err.store(0, Ordering::Relaxed);
+        let vals = guard.evaluate_batch(xs_slice, ts_slice);
+        let cb_err = handle.last_err.load(Ordering::Relaxed);
+        if cb_err != 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_ORACLE_EVAL,
+                format!("PDE boundary callback returned error status {cb_err} during eval_batch"),
+            );
+        }
+        // SAFETY: `out_vals` is non-null with capacity `n_queries`.
+        unsafe {
+            ptr::copy_nonoverlapping(vals.as_ptr(), out_vals, n_queries);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_pde_eval_batch",
+        )
+    })
+}
+
+/// Free a [`NumenomicsPdeSolver`] handle returned by [`numenomics_pde_fit`]. Safe to call with `NULL`.
+///
+/// # Safety
+/// `solver` must be null or a valid handle returned by [`numenomics_pde_fit`] and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_pde_solver_free(solver: *mut NumenomicsPdeSolver) {
+    if !solver.is_null() {
+        // SAFETY: `solver` was allocated via `Box::into_raw` in `numenomics_pde_fit`.
+        unsafe {
+            drop(Box::from_raw(solver));
+        }
+    }
+}
+
+// ============================================================================
+// Cascade Certified Global Optimization
+// ============================================================================
+
+struct FfiOptOracle {
+    eval_fn: NumenomicsOptEvalFn,
+    grad_fn: Option<NumenomicsOptGradFn>,
+    interval_fn: Option<NumenomicsOptIntervalFn>,
+    ctx: *mut c_void,
+}
+
+impl OptOracle for FfiOptOracle {
+    fn eval_f(&mut self, x: &[f64]) -> f64 {
+        let mut f = f64::INFINITY;
+        // SAFETY: `x` has length `x.len()`, `f` is valid writable, `ctx` is caller-provided.
+        let status = unsafe { (self.eval_fn)(x.as_ptr(), x.len(), &raw mut f, self.ctx) };
+        if status == 0 && f.is_finite() {
+            f
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    fn eval_grad(&mut self, x: &[f64], grad: &mut [f64]) -> Option<f64> {
+        let gfn = self.grad_fn?;
+        let mut f = f64::INFINITY;
+        // SAFETY: `x` and `grad` have length `x.len()`, `f` is valid writable, `ctx` is caller-provided.
+        let status = unsafe { gfn(x.as_ptr(), x.len(), &raw mut f, grad.as_mut_ptr(), self.ctx) };
+        if status == 0 {
+            Some(f)
+        } else {
+            Some(f64::INFINITY)
+        }
+    }
+
+    fn eval_interval(&mut self, lo: &[f64], hi: &[f64]) -> Option<(f64, f64)> {
+        let ifn = self.interval_fn?;
+        let mut out_lo = f64::NEG_INFINITY;
+        let mut out_hi = f64::INFINITY;
+        // SAFETY: `lo` and `hi` have length `lo.len()`, `out_lo` and `out_hi` are valid writable.
+        let status = unsafe {
+            ifn(
+                lo.as_ptr(),
+                hi.as_ptr(),
+                lo.len(),
+                &raw mut out_lo,
+                &raw mut out_hi,
+                self.ctx,
+            )
+        };
+        if status == 0 {
+            Some((out_lo, out_hi))
+        } else {
+            None
+        }
+    }
+}
+
+/// Run Cascade certified global minimization over the box specified in `config_json`.
+///
+/// - `eval_fn` is required.
+/// - `grad_fn` is nullable (falls back to finite differences when null).
+/// - `interval_fn` is nullable (automatically enables interval B&B when non-null).
+/// - `out_best_x` is nullable (if non-null, receives `dim` coordinates of `best_x`).
+/// - `out_result_json` is nullable (if non-null, receives a NUL-terminated JSON object with
+///   `best_x`, `best_f`, `lower_bound`, `gap`, `certified`, `n_evals`, `n_interval_evals`,
+///   `used_exact_gradient`; caller frees via [`numenomics_string_free`]).
+///
+/// # Safety
+/// - `config_json` must be a valid NUL-terminated UTF-8 C string.
+/// - `eval_fn` must be a valid non-null function pointer that does not unwind.
+/// - `grad_fn` and `interval_fn`, if non-null, must be valid function pointers that do not unwind.
+/// - `out_best_x`, if non-null, must point to `dim` writable `double`s.
+/// - `out_result_json` and `out_err`, if non-null, must be valid writable pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_opt_minimize(
+    config_json: *const c_char,
+    eval_fn: Option<NumenomicsOptEvalFn>,
+    grad_fn: Option<NumenomicsOptGradFn>,
+    interval_fn: Option<NumenomicsOptIntervalFn>,
+    ctx: *mut c_void,
+    out_best_x: *mut f64,
+    out_result_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_result_json.is_null() {
+            // SAFETY: `out_result_json` is non-null.
+            unsafe {
+                *out_result_json = ptr::null_mut();
+            }
+        }
+        let Some(efn) = eval_fn else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "eval_fn is null in numenomics_opt_minimize",
+            );
+        };
+        if config_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "config_json is null in numenomics_opt_minimize",
+            );
+        }
+        // SAFETY: `config_json` is a non-null NUL-terminated C string per caller contract.
+        let cfg_str = match unsafe { CStr::from_ptr(config_json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let mut config: CascadeOptConfig = match serde_json::from_str(cfg_str) {
+            Ok(c) => c,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        config.has_interval_oracle = interval_fn.is_some();
+
+        let mut oracle = FfiOptOracle {
+            eval_fn: efn,
+            grad_fn,
+            interval_fn,
+            ctx,
+        };
+        let opt_res = match cascade_minimize(&mut oracle, &config) {
+            Ok(r) => r,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+
+        if !out_best_x.is_null() {
+            // SAFETY: `out_best_x` is non-null with capacity `config.dim == opt_res.best_x.len()`.
+            unsafe {
+                ptr::copy_nonoverlapping(opt_res.best_x.as_ptr(), out_best_x, opt_res.best_x.len());
+            }
+        }
+        if !out_result_json.is_null() {
+            return write_json_cstring(&opt_res, out_result_json, out_err);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_opt_minimize",
         )
     })
 }

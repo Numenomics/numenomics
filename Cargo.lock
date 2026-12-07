@@ -959,6 +959,8 @@ dependencies = [
  "numenomics-core",
  "numenomics-diag",
  "numenomics-engine",
+ "numenomics-gpu",
+ "serde",
  "serde_json",
 ]
 
