@@ -2231,10 +2231,10 @@ fn sf_compress(exp: &mut Vec<ScaledFloat>) {
     }
 }
 
-/// Adaptive arbitrary-precision square-root state for `||a - b||_2` in unbounded-exponent
-/// `ScaledFloat` expansion form. Maintains the exact invariant `rem_exp == sq_exp - r_exp^2`,
-/// enabling rigorous error bounds and ~51 bits of additional precision per Newton step whenever
-/// catastrophic cancellation occurs across irrational norms.
+/// Reusable adaptive arbitrary-precision square-root state for `||a - b||_2` in unbounded-exponent
+/// `ScaledFloat` expansion form. Maintains the exact invariant `rem_exp == sq_exp - r_exp^2`
+/// using O(1) reusable scratch buffers so `energy_distance_point` streams all pairs with O(1)
+/// auxiliary memory instead of O(n^2) storage.
 struct SfSqrtState {
     r_exp: Vec<ScaledFloat>,
     rem_exp: Vec<ScaledFloat>,
@@ -2243,55 +2243,61 @@ struct SfSqrtState {
 }
 
 impl SfSqrtState {
-    /// Construct initial norm state (exact for 1D, ~150-bit initial root for multi-D).
+    fn new(data_dim: usize) -> Self {
+        Self {
+            r_exp: Vec::with_capacity(8),
+            rem_exp: Vec::with_capacity(data_dim.saturating_mul(2).max(8)),
+            r0: SF_ZERO,
+            two_r0: SF_ZERO,
+        }
+    }
+
+    /// Populate this reusable state from `||a - b||_2` (exact for 1D, ~150-bit initial root for
+    /// multi-D), then refine until `err_exponent() + err_shift <= target` if requested.
     #[allow(clippy::too_many_lines)]
-    fn from_diff(a: &[f64], b: &[f64]) -> Self {
+    fn eval_diff(&mut self, a: &[f64], b: &[f64], target_err_e: Option<i32>, err_shift: i32) {
+        self.r_exp.clear();
+        self.rem_exp.clear();
+        self.r0 = SF_ZERO;
+        self.two_r0 = SF_ZERO;
+
         if a.len() == 1 {
             let (mut hi, mut lo) = sf_two_sum(sf_from_f64(a[0]), sf_neg(sf_from_f64(b[0])));
             if hi.m == 0.0 && lo.m == 0.0 {
-                return Self {
-                    r_exp: Vec::new(),
-                    rem_exp: Vec::new(),
-                    r0: SF_ZERO,
-                    two_r0: SF_ZERO,
-                };
+                return;
             }
             if hi.m < 0.0 || (hi.m == 0.0 && lo.m < 0.0) {
                 hi = sf_neg(hi);
                 lo = sf_neg(lo);
             }
-            let mut r_exp = Vec::with_capacity(2);
             if lo.m != 0.0 {
-                r_exp.push(lo);
+                self.r_exp.push(lo);
             }
             if hi.m != 0.0 {
-                r_exp.push(hi);
+                self.r_exp.push(hi);
             }
-            return Self {
-                r_exp,
-                rem_exp: Vec::new(),
-                r0: hi,
-                two_r0: ScaledFloat {
-                    m: hi.m,
-                    e: hi.e + 1,
-                },
+            self.r0 = hi;
+            self.two_r0 = ScaledFloat {
+                m: hi.m,
+                e: hi.e + 1,
             };
+            return;
         }
 
-        let mut sq_exp = Vec::with_capacity(a.len() * 2);
+        // Accumulate sq_exp directly inside `self.rem_exp` (zero extra Vec allocation).
         for (&ai, &bi) in a.iter().zip(b.iter()) {
             let (d_hi, d_lo) = sf_two_sum(sf_from_f64(ai), sf_neg(sf_from_f64(bi)));
             if d_hi.m == 0.0 && d_lo.m == 0.0 {
                 continue;
             }
             let (p0, p1) = sf_mul_exact(d_hi, d_hi);
-            sf_grow_expansion(&mut sq_exp, p0);
-            sf_grow_expansion(&mut sq_exp, p1);
+            sf_grow_expansion(&mut self.rem_exp, p0);
+            sf_grow_expansion(&mut self.rem_exp, p1);
             if d_lo.m != 0.0 {
                 let (c0, c1) = sf_mul_exact(d_hi, d_lo);
                 if c0.m != 0.0 {
                     sf_grow_expansion(
-                        &mut sq_exp,
+                        &mut self.rem_exp,
                         ScaledFloat {
                             m: c0.m,
                             e: c0.e + 1,
@@ -2300,7 +2306,7 @@ impl SfSqrtState {
                 }
                 if c1.m != 0.0 {
                     sf_grow_expansion(
-                        &mut sq_exp,
+                        &mut self.rem_exp,
                         ScaledFloat {
                             m: c1.m,
                             e: c1.e + 1,
@@ -2308,26 +2314,17 @@ impl SfSqrtState {
                     );
                 }
                 let (q0, q1) = sf_mul_exact(d_lo, d_lo);
-                sf_grow_expansion(&mut sq_exp, q0);
-                sf_grow_expansion(&mut sq_exp, q1);
+                sf_grow_expansion(&mut self.rem_exp, q0);
+                sf_grow_expansion(&mut self.rem_exp, q1);
             }
         }
-        sf_compress(&mut sq_exp);
-        let Some(&lead) = sq_exp.last() else {
-            return Self {
-                r_exp: Vec::new(),
-                rem_exp: Vec::new(),
-                r0: SF_ZERO,
-                two_r0: SF_ZERO,
-            };
+        sf_compress(&mut self.rem_exp);
+        let Some(&lead) = self.rem_exp.last() else {
+            return;
         };
         if lead.m <= 0.0 {
-            return Self {
-                r_exp: Vec::new(),
-                rem_exp: Vec::new(),
-                r0: SF_ZERO,
-                two_r0: SF_ZERO,
-            };
+            self.rem_exp.clear();
+            return;
         }
 
         let k = lead.e.div_euclid(2);
@@ -2337,27 +2334,33 @@ impl SfSqrtState {
             lead.m
         };
         let r0 = sf_norm(m_scaled.sqrt(), k);
-        let two_r0 = ScaledFloat {
+        self.r0 = r0;
+        self.two_r0 = ScaledFloat {
             m: r0.m,
             e: r0.e + 1,
         };
 
-        let mut rem_exp = sq_exp;
         let (r0_sq_hi, r0_sq_lo) = sf_mul_exact(r0, r0);
-        sf_grow_expansion(&mut rem_exp, sf_neg(r0_sq_hi));
-        sf_grow_expansion(&mut rem_exp, sf_neg(r0_sq_lo));
-        sf_compress(&mut rem_exp);
+        sf_grow_expansion(&mut self.rem_exp, sf_neg(r0_sq_hi));
+        sf_grow_expansion(&mut self.rem_exp, sf_neg(r0_sq_lo));
+        sf_compress(&mut self.rem_exp);
+        self.r_exp.push(r0);
 
-        let mut state = Self {
-            r_exp: vec![r0],
-            rem_exp,
-            r0,
-            two_r0,
-        };
-        // Two initial Newton steps (~150 bits) handle normal inputs with zero adaptive rounds.
-        state.refine_one_step();
-        state.refine_one_step();
-        state
+        // Two initial Newton steps (~150 bits) handle normal inputs in a single streaming pass.
+        self.refine_one_step();
+        self.refine_one_step();
+
+        if let Some(target_e) = target_err_e {
+            for _ in 0..64 {
+                let Some(err_e) = self.err_exponent() else {
+                    break;
+                };
+                if err_e + err_shift <= target_e {
+                    break;
+                }
+                self.refine_one_step();
+            }
+        }
     }
 
     /// Upper-bound binary exponent of `|sqrt(S) - r| <= |S - r^2| / r0`, or `None` if exact.
@@ -2419,11 +2422,10 @@ impl SfSqrtState {
 /// Energy distance between point observation `y_obs` and empirical reference cloud `y_ref`:
 /// `E_dist(y_obs, Y) = 2 * E[||y_obs - Y||_2] - E[||Y - Y'||_2]`.
 ///
-/// Uses unbounded-exponent `ScaledFloat` pairwise norms with adaptive Newton refinement and
-/// Shewchuk expansion accumulation of `(n - 1) * sum d(y, r_i) - sum_{i<j} d(r_i, r_j)` until
-/// all discarded norm residuals are provably below 1/128 ULP of the rounded result (or below
-/// half a subnormal ULP), preserving translation invariance, exact `f64::MAX` boundaries,
-/// subnormal spans, and arbitrary-scale irrational-norm cancellation.
+/// Streams unbounded-exponent `ScaledFloat` pairwise norms in O(1) auxiliary memory into a
+/// Shewchuk expansion accumulator for `(n - 1) * sum d(y, r_i) - sum_{i<j} d(r_i, r_j)`. Only
+/// re-streams at higher Newton precision when the rigorous residual error bound is not yet
+/// below 1/128 ULP of a positive result (or below half a subnormal ULP).
 ///
 /// # Errors
 /// Returns [`OracleError`] on dimension mismatch or insufficient reference samples (`n_ref < 2`).
@@ -2460,47 +2462,44 @@ pub fn energy_distance_point(
     let nm1 = (n_ref - 1) as f64;
     let nm1_sf = sf_from_f64(nm1);
     let denom_sf = sf_from_f64(0.5 * n_f * nm1);
+    let qy_err_shift = nm1_sf.e + 1;
 
-    let mut qy_norms = Vec::with_capacity(n_ref);
-    for i in 0..n_ref {
-        let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
-        qy_norms.push(SfSqrtState::from_diff(y_obs, ri));
-    }
-    let n_pairs = n_ref * (n_ref - 1) / 2;
-    let mut yy_norms = Vec::with_capacity(n_pairs);
-    for i in 0..n_ref {
-        let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
-        for j in (i + 1)..n_ref {
-            let rj = &y_ref[j * data_dim..(j + 1) * data_dim];
-            yy_norms.push(SfSqrtState::from_diff(ri, rj));
-        }
-    }
-
-    let total_terms = n_ref + n_pairs;
+    let total_terms = n_ref.saturating_add(n_ref.saturating_mul(n_ref - 1) / 2);
     let term_count_bits = (usize::BITS - total_terms.leading_zeros()) as i32;
-    let mut exp = Vec::with_capacity(16);
+    let floor_target_e = denom_sf.e - term_count_bits - 1085;
 
-    for _round in 0..64 {
+    let mut norm = SfSqrtState::new(data_dim);
+    let mut exp = Vec::with_capacity(16);
+    let mut target_err_e: Option<i32> = None;
+
+    for _pass in 0..16 {
         exp.clear();
         let mut max_term_err_e: Option<i32> = None;
 
-        for norm in &qy_norms {
+        for i in 0..n_ref {
+            let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
+            norm.eval_diff(y_obs, ri, target_err_e, qy_err_shift);
             for &term in &norm.r_exp {
                 let (p_hi, p_lo) = sf_mul_exact(term, nm1_sf);
                 sf_grow_expansion(&mut exp, p_hi);
                 sf_grow_expansion(&mut exp, p_lo);
             }
             if let Some(err_e) = norm.err_exponent() {
-                let weighted_e = err_e + nm1_sf.e + 1;
+                let weighted_e = err_e + qy_err_shift;
                 max_term_err_e = Some(max_term_err_e.map_or(weighted_e, |cur| cur.max(weighted_e)));
             }
         }
-        for norm in &yy_norms {
-            for &term in &norm.r_exp {
-                sf_grow_expansion(&mut exp, sf_neg(term));
-            }
-            if let Some(err_e) = norm.err_exponent() {
-                max_term_err_e = Some(max_term_err_e.map_or(err_e, |cur| cur.max(err_e)));
+        for i in 0..n_ref {
+            let ri = &y_ref[i * data_dim..(i + 1) * data_dim];
+            for j in (i + 1)..n_ref {
+                let rj = &y_ref[j * data_dim..(j + 1) * data_dim];
+                norm.eval_diff(ri, rj, target_err_e, 0);
+                for &term in &norm.r_exp {
+                    sf_grow_expansion(&mut exp, sf_neg(term));
+                }
+                if let Some(err_e) = norm.err_exponent() {
+                    max_term_err_e = Some(max_term_err_e.map_or(err_e, |cur| cur.max(err_e)));
+                }
             }
         }
 
@@ -2523,22 +2522,19 @@ pub fn energy_distance_point(
             break;
         }
 
-        // Refine norms whose individual error bound is within 64 bits of the worst active error.
-        let refine_cutoff = worst_e - 64;
-        for norm in &mut qy_norms {
-            if let Some(err_e) = norm.err_exponent()
-                && err_e + nm1_sf.e + 1 >= refine_cutoff
-            {
-                norm.refine_one_step();
-            }
+        // Tighten per-term target error by at least 512 bits (or directly to hi.e - 64 if smaller)
+        // and re-stream in O(1) memory.
+        let mut next_target = worst_e - 512;
+        if let Some(&hi) = exp.last()
+            && hi.m > 0.0
+        {
+            next_target = next_target.min(hi.e - 64 - term_count_bits - 1);
         }
-        for norm in &mut yy_norms {
-            if let Some(err_e) = norm.err_exponent()
-                && err_e >= refine_cutoff
-            {
-                norm.refine_one_step();
-            }
+        next_target = next_target.max(floor_target_e);
+        if target_err_e == Some(next_target) {
+            break;
         }
+        target_err_e = Some(next_target);
     }
 
     let Some(&hi) = exp.last() else {
