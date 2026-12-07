@@ -8028,7 +8028,7 @@ mod tests {
         };
 
         let device = ExecutionDevice::cpu();
-        let plan = test_plan(2, 150, 150, 2026_0903);
+        let plan = test_plan(2, 250, 150, 2026_0903);
         assert_eq!(CascadeConfig::default().highd_policy, HighDPolicy::NutsOnly);
         let cfg = CascadeConfig {
             highd_policy: HighDPolicy::AutoWarmupGate,

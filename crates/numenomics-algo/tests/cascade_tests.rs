@@ -1301,7 +1301,7 @@ fn high_d_256d_fast_path_routes_directly_to_flattened_nuts_and_recovers_moments(
     };
 
     let device = ExecutionDevice::cpu();
-    let plan = cascade_plan(2, 150, 200, 2026_0705, false);
+    let plan = cascade_plan(2, 250, 200, 2026_0705, false);
     // Default HighDPolicy::NutsOnly routes directly to FlattenedNuts with O(d) fast Phase 1.
     let out_nuts = run_cascade_local(
         plan.prepare(&oracle, &device).expect("prepare 256d nuts"),
