@@ -23,10 +23,13 @@ use numenomics_core::oracle::{
     NormalizationProvenance, OracleDescriptor, OracleError, OracleKind, ReferenceMeasure,
     SyncOracle,
 };
-use numenomics_core::plan::{ExecutionDevice, InferencePlan, PlanValidationError};
+use numenomics_core::plan::{
+    ExecutionDevice, ExecutionPrecision, InferencePlan, OutputRequest, PlanValidationError,
+};
 use numenomics_core::result::{InferenceResult, ResultPayload};
 use numenomics_engine::{
-    NutsConfig, run_importance_defensive, run_nuts_local_with_config, run_nuts_parallel,
+    CascadeConfig, CascadeRoute, NutsConfig, run_cascade_local, run_cascade_parallel,
+    run_importance_defensive, run_nuts_local_with_config, run_nuts_parallel,
 };
 
 // ============================================================================
@@ -1088,6 +1091,152 @@ pub unsafe extern "C" fn numenomics_run_importance(
     })
 }
 
+/// `numenomics_run_cascade` mode flag: force Route D (`FlattenedNuts`).
+pub const NUMENOMICS_CASCADE_FORCE_NUTS: u32 = 1 << 0;
+/// `numenomics_run_cascade` mode flag: disable Phase 1B funnel non-centering `T_nc`.
+pub const NUMENOMICS_CASCADE_DISABLE_FUNNEL: u32 = 1 << 1;
+/// `numenomics_run_cascade` mode flag: request absolute log-evidence (`OutputRequest::AbsoluteEvidence`).
+pub const NUMENOMICS_CASCADE_REQUEST_EVIDENCE: u32 = 1 << 2;
+
+/// Run `Numenomics Cascade` on a registered [`NumenomicsOracle`].
+///
+/// Automatically dispatches to `run_cascade_parallel` when `affinity == ConcurrentWorkers`,
+/// or `run_cascade_local` on the caller thread otherwise. Writes a NUL-terminated JSON summary
+/// to `out_summary_json` (if non-null; caller frees via [`numenomics_string_free`]).
+///
+/// # Safety
+/// `oracle` must be a valid handle from [`numenomics_oracle_register`]; `out_result`,
+/// `out_summary_json` (if non-null), and `out_err` (if non-null) must be valid writable pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub unsafe extern "C" fn numenomics_run_cascade(
+    oracle: *const NumenomicsOracle,
+    n_chains: usize,
+    n_warmup: usize,
+    n_draws: usize,
+    max_evals: usize,
+    seed: u64,
+    mode_flags: u32,
+    out_result: *mut *mut NumenomicsResult,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if oracle.is_null() || out_result.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "oracle or out_result pointer is null",
+            );
+        }
+        // SAFETY: `out_result` is non-null.
+        unsafe {
+            *out_result = ptr::null_mut();
+        }
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+        // SAFETY: `oracle` is a valid registered handle.
+        let inner = Arc::clone(unsafe { &(*oracle).inner });
+        if let Err(e) = inner.check_thread_affinity() {
+            return write_error(out_err, oracle_error_code(&e), e.to_string());
+        }
+
+        let adapter = FfiDensityOracle {
+            inner: Arc::clone(&inner),
+        };
+        let device = ExecutionDevice::cpu();
+        let request_evidence = (mode_flags & NUMENOMICS_CASCADE_REQUEST_EVIDENCE) != 0;
+        let plan = if request_evidence {
+            InferencePlan {
+                method_name: "Numenomics Cascade".to_owned(),
+                output_request: OutputRequest::AbsoluteEvidence,
+                required_capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
+                execution_precision: ExecutionPrecision::Fp64,
+                requires_continuous_lebesgue: true,
+                requires_unconstrained_jacobian: true,
+                n_chains: n_chains.max(1),
+                n_warmup,
+                n_draws: n_draws.max(1),
+                seed,
+            }
+        } else {
+            let mut p = InferencePlan::nuts(n_chains.max(1), n_warmup, n_draws.max(1), seed);
+            "Numenomics Cascade".clone_into(&mut p.method_name);
+            p
+        };
+
+        let mut config = CascadeConfig {
+            enable_funnel_transform: (mode_flags & NUMENOMICS_CASCADE_DISABLE_FUNNEL) == 0,
+            max_evals,
+            ..CascadeConfig::default()
+        };
+        if (mode_flags & NUMENOMICS_CASCADE_FORCE_NUTS) != 0 {
+            config.force_route = Some(CascadeRoute::FlattenedNuts);
+        }
+
+        let outcome_res = if inner.guard.affinity == ExecutionAffinity::ConcurrentWorkers {
+            match plan.prepare_parallel(&adapter, &device) {
+                Ok(prepared) => run_cascade_parallel(prepared, &config),
+                Err(e) => return write_error(out_err, plan_error_code(&e), e.to_string()),
+            }
+        } else {
+            match plan.prepare(&adapter, &device) {
+                Ok(prepared) => run_cascade_local(prepared, &config),
+                Err(e) => return write_error(out_err, plan_error_code(&e), e.to_string()),
+            }
+        };
+
+        match outcome_res {
+            Ok(outcome) => {
+                let summary_val = serde_json::json!({
+                    "route": outcome.route,
+                    "log_evidence": outcome.companion_log_evidence,
+                    "companion_log_evidence": outcome.companion_log_evidence,
+                    "eval_count": outcome.eval_count,
+                    "n_nonfinite": outcome.n_nonfinite,
+                    "n_charts": outcome.transform.charts.len(),
+                    "shear_active": !outcome.transform.shear.is_identity(),
+                    "gate": outcome.gate,
+                    "recovered_funnel": outcome.recovered_funnel,
+                });
+                if !out_summary_json.is_null() {
+                    match CString::new(summary_val.to_string()) {
+                        Ok(cstr) => {
+                            // SAFETY: `out_summary_json` is non-null and writable.
+                            unsafe {
+                                *out_summary_json = cstr.into_raw();
+                            }
+                        }
+                        Err(e) => {
+                            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+                        }
+                    }
+                }
+                // SAFETY: `out_result` is non-null and writable.
+                unsafe {
+                    *out_result = Box::into_raw(Box::new(NumenomicsResult {
+                        result: outcome.result,
+                    }));
+                }
+                NUMENOMICS_OK
+            }
+            Err(e) => write_error(out_err, oracle_error_code(&e), e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_run_cascade",
+        )
+    })
+}
+
 /// Free a [`NumenomicsResult`] handle. Any exported [`NumenomicsBufferView`] remains valid
 /// until released via [`numenomics_buffer_view_release`].
 ///
@@ -1142,10 +1291,29 @@ pub unsafe extern "C" fn numenomics_result_draws_view(
                 }
                 NUMENOMICS_OK
             }
+            ResultPayload::WeightedParticles { data, .. } => {
+                let n_particles = data.n_particles;
+                let n_params = data.n_params;
+                // Transpose row-major [n_particles, n_params] to column-major [n_particles, 1, n_params].
+                let mut col_major = vec![0.0_f64; n_particles * n_params];
+                for i in 0..n_particles {
+                    for p in 0..n_params {
+                        col_major[i + p * n_particles] = data.particles[i * n_params + p];
+                    }
+                }
+                let shape = [n_particles, 1, n_params];
+                let strides = [1, n_particles, n_particles];
+                let view = buffer_view_from_arc(Arc::from(col_major), shape, strides);
+                // SAFETY: `out_view` is non-null and writable.
+                unsafe {
+                    *out_view = view;
+                }
+                NUMENOMICS_OK
+            }
             _ => write_error(
                 out_err,
                 NUMENOMICS_ERR_RESULT_KIND,
-                "result payload is not ChainDraws",
+                "result payload is neither ChainDraws nor WeightedParticles",
             ),
         }
     }));
@@ -1154,6 +1322,57 @@ pub unsafe extern "C" fn numenomics_result_draws_view(
             out_err,
             NUMENOMICS_ERR_PANIC,
             "panic in numenomics_result_draws_view",
+        )
+    })
+}
+
+/// Export a read-only zero-copy [`NumenomicsBufferView`] of a `WeightedParticles` result's
+/// `log_weights` buffer (`shape = [n_particles, 1, 1]`).
+///
+/// # Safety
+/// `result` must be a valid handle from `numenomics_run_*`; `out_view` and `out_err`
+/// (if non-null) must be valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_result_weights_view(
+    result: *const NumenomicsResult,
+    out_view: *mut NumenomicsBufferView,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if result.is_null() || out_view.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "result or out_view pointer is null",
+            );
+        }
+        // SAFETY: `result` is a valid non-null handle.
+        let res_ref = unsafe { &*result };
+        match res_ref.result.payload() {
+            ResultPayload::WeightedParticles { data, .. } => {
+                let n = data.n_particles;
+                let shape = [n, 1, 1];
+                let strides = [1, n, n];
+                let view = buffer_view_from_arc(Arc::clone(&data.log_weights), shape, strides);
+                // SAFETY: `out_view` is non-null and writable.
+                unsafe {
+                    *out_view = view;
+                }
+                NUMENOMICS_OK
+            }
+            _ => write_error(
+                out_err,
+                NUMENOMICS_ERR_RESULT_KIND,
+                "result payload is not WeightedParticles",
+            ),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_result_weights_view",
         )
     })
 }

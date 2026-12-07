@@ -25,6 +25,14 @@ pub use numenomics_algo::bayes_afl::{
     BayesAflConfig, BayesAflReport, DiffeoLayer, PushforwardProgram, run_bayes_afl,
     shrink_failing_program,
 };
+pub use numenomics_algo::cascade::{
+    CascadeConfig, CascadeOutcome, CascadeRoute, DefensiveMixture, RoutingGate, SmcParticle,
+    SmcPlan, assemble_cascade_nuts_outcome, assemble_weighted_outcome, evaluate_routing_gate,
+    finalize_smc_particles, init_smc_prod_particle, mutate_smc_prod_particle,
+    run_cascade_bridge_local, run_cascade_local, run_cascade_parallel, run_cascade_smc_local,
+    run_flattened_nuts_chain, run_smc_pilot_local, run_tier0_particle, run_tier1_particle,
+    select_cascade_route, smc_prod_reweight_and_resample, validate_cascade_run,
+};
 pub use numenomics_algo::coalescence::{
     CoalescenceConfig, CoalescenceReplicateOutcome, CoupledReplicateTrace,
     assemble_coalescence_result, run_coalescence_local, run_coalescence_parallel,
@@ -58,14 +66,19 @@ pub use numenomics_algo::levy_curl::{
     run_levy_curl_with_plan, run_levy_curl_with_plan_parallel, summarize_levy_curl_evidence,
 };
 pub use numenomics_algo::nuts::{
-    NutsChainOutput, NutsConfig, assemble_nuts_result, run_nuts_chain, run_nuts_local,
-    run_nuts_local_with_config, run_nuts_parallel, run_nuts_plan_local, run_nuts_plan_parallel,
+    MetricAdaptation, NutsChainOutput, NutsConfig, assemble_nuts_result, run_nuts_chain,
+    run_nuts_local, run_nuts_local_with_config, run_nuts_parallel, run_nuts_plan_local,
+    run_nuts_plan_parallel,
 };
 pub use numenomics_algo::polished_inla::{
     PartitionMode, PolishedInlaConfig, run_polished_inla_hessian,
     run_polished_inla_hessian_parallel, run_polished_inla_local, run_polished_inla_parallel,
 };
 pub use numenomics_algo::stein_sos::{SteinSosConfig, SteinSosRunOutput, run_stein_sos};
+pub use numenomics_algo::transform::{
+    AffineOperator, AffineWhitening, FlattenedEvaluator, FrozenTransform, FunnelChild,
+    FunnelTransform, LocalChart, Phase1Options, QuadraticShear, build_frozen_transform,
+};
 pub use numenomics_core::cert::GuaranteeLevel;
 pub use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, EvalOutcome, ExecutionAffinity, GradEvaluator,

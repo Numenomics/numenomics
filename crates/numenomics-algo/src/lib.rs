@@ -11,6 +11,7 @@ mod math;
 
 pub mod aegis_abi;
 pub mod bayes_afl;
+pub mod cascade;
 pub mod coalescence;
 pub mod compiler_reparam;
 pub mod crown_os;
@@ -22,3 +23,4 @@ pub mod levy_curl;
 pub mod nuts;
 pub mod polished_inla;
 pub mod stein_sos;
+pub mod transform;

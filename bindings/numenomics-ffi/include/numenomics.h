@@ -66,6 +66,11 @@ extern "C" {
 #define NUMENOMICS_EVAL_HOST_EXCEPTION -2
 #define NUMENOMICS_EVAL_INTERRUPTED    -3
 
+/* Cascade mode bitmask flags (matches bindings/numenomics-ffi/src/lib.rs) */
+#define NUMENOMICS_CASCADE_FORCE_NUTS       (1u << 0)
+#define NUMENOMICS_CASCADE_DISABLE_FUNNEL   (1u << 1)
+#define NUMENOMICS_CASCADE_REQUEST_EVIDENCE (1u << 2)
+
 /* ========================================================================= */
 /* Opaque Handles                                                            */
 /* ========================================================================= */
@@ -203,6 +208,19 @@ int numenomics_run_importance(
     NumenomicsError **out_err
 );
 
+int numenomics_run_cascade(
+    const NumenomicsOracle *oracle,
+    size_t n_chains,
+    size_t n_warmup,
+    size_t n_draws,
+    size_t max_evals,
+    uint64_t seed,
+    uint32_t mode_flags,
+    NumenomicsResult **out_result,
+    char **out_summary_json,
+    NumenomicsError **out_err
+);
+
 /* ========================================================================= */
 /* Result Inspection & Read-Only Buffer Views                                */
 /* ========================================================================= */
@@ -210,6 +228,12 @@ int numenomics_run_importance(
 void numenomics_result_free(NumenomicsResult *result);
 
 int numenomics_result_draws_view(
+    const NumenomicsResult *result,
+    NumenomicsBufferView *out_view,
+    NumenomicsError **out_err
+);
+
+int numenomics_result_weights_view(
     const NumenomicsResult *result,
     NumenomicsBufferView *out_view,
     NumenomicsError **out_err
