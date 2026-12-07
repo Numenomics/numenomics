@@ -1,17 +1,12 @@
 # Numenomics Cargo Workspace Manifest
 #
-# Phase 0 populates `crates/*` and `bindings/*` after architecture sign-off.
-# Keeping `members = []` here keeps the repository manifest valid while pinning
-# workspace-wide metadata, MSRV, and verified 2026 dependency versions.
-#
-# Portability promise:
+# Portability:
+# - Native Rust core with SIMD (`faer`) + Rayon multi-core parallelism by default
+#   (`numenomics-algo` enables `parallel = ["dep:rayon", "faer/rayon"]` by default).
 # - Layer 0 (`numenomics-core`), Layer 1 (`numenomics-diag`), and Layer 2a
-#   (`numenomics-algo`, default features) target `wasm32-unknown-unknown` WITH `std`
-#   (browser WebAssembly) and forbid OS threads, filesystem, sockets, `libloading`,
-#   GPU runtimes, and `std::time`. We do NOT claim untested `no_std + alloc`.
-# - `clarabel` SDP support requires BLAS/LAPACK (`sdp-openblas` / `sdp-accelerate`)
-#   and is therefore gated behind an optional native candidate-solver feature,
-#   never included in default features, WASM builds, or CRAN offline bundles.
+#   (`numenomics-algo` with `default-features = false`) optionally compile cleanly for
+#   `wasm32-unknown-unknown` with `std` (zero OS threads, filesystem, sockets, `libloading`,
+#   GPU runtimes, or `std::time`).
 
 [workspace]
 resolver = "3"
@@ -49,27 +44,11 @@ keywords = ["bayesian", "mcmc", "inference", "stan", "statistics"]
 categories = ["science", "mathematics", "algorithms"]
 
 [workspace.dependencies]
-# CPU linear algebra, SIMD, parallelism
+# CPU linear algebra & parallelism
 # Explicit `faer` features keep Layer 0 free of `rayon`, `npy`, and `rand` while
 # enabling dense/sparse decompositions (`std`, `linalg`, `sparse-linalg`).
 faer = { version = "0.24.4", default-features = false, features = ["std", "linalg", "sparse-linalg"] }
-pulp = "0.22.3"
 rayon = "1.12.0"
-nalgebra = "0.35.0"
-ndarray = "0.17.2"
-
-# Special functions & distributions (Philox-4x32-10 lives directly in `numenomics-core`)
-rand = "0.10.4"
-rand_distr = "0.6.0"
-statrs = "0.19.1"
-
-# Forward-mode Taylor / dual numbers & optional native SDP candidate solver
-num-dual = "0.16.0"
-# Note: Paper 09 SDP candidate solves require a platform BLAS/LAPACK feature
-# (`sdp-openblas`, `sdp-accelerate`, `sdp-mkl`, or `sdp-netlib`) enabled strictly
-# behind an opt-in native feature (`sdp-solver`). The Paper 09 certificate
-# verifier lives in `numenomics-core::cert` (pure Rust) and never depends on `clarabel`.
-clarabel = { version = "0.11", default-features = false }
 
 # GPU compute (Layer 2 — never depended on by Layer 0/1, WASM, or CRAN R builds)
 wgpu = { version = "31.0.1", default-features = false, features = ["std", "vulkan", "vulkan-portability", "wgsl", "spirv"] }
@@ -81,13 +60,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 
-# Language bindings (Layer 4 leaf crates)
-pyo3 = "0.30.1"
-numpy = "0.30.0"
-dlpark = { version = "0.9.1", features = ["pyo3"] }
-arrow = "60.1.0"
-extendr-api = "0.8"
+# Browser WebAssembly binding
 wasm-bindgen = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

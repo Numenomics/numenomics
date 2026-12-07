@@ -13,7 +13,7 @@
 //!   designated reference vertex, shared-draw covariance, and cycle-closure `\chi^2` residual.
 //! - Sherman–Morrison leave-one-edge-out (LOEO) outlier / silent mode-drop localization.
 //!
-//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+//! Native Rust core (optional `default-features = false` for `wasm32` with zero OS threads, I/O, or `std::time`).
 
 use core::fmt;
 use std::collections::{HashSet, VecDeque};
@@ -167,8 +167,7 @@ pub struct FepEdgeDiagnostics {
 }
 
 /// Boxed target log-density callback used by [`FepVertexSpec`].
-pub type FepLogDensityFn<'a> =
-    Box<dyn FnMut(&[f64]) -> Result<EvalOutcome<f64>, OracleError> + 'a>;
+pub type FepLogDensityFn<'a> = Box<dyn FnMut(&[f64]) -> Result<EvalOutcome<f64>, OracleError> + 'a>;
 
 /// Vertex specification combining target metadata, density semantics, endpoint posterior draws,
 /// and a log-density evaluator.
@@ -244,14 +243,15 @@ impl<'a> FepVertexSpec<'a> {
                 actual: draws.len(),
             });
         }
-        let density_semantics = desc
-            .kind
-            .density_semantics()
-            .cloned()
-            .ok_or_else(|| OracleError::DomainError {
-                message: "FepVertexSpec::from_oracle requires a DensityOracle with DensitySemantics"
-                    .to_owned(),
-            })?;
+        let density_semantics =
+            desc.kind
+                .density_semantics()
+                .cloned()
+                .ok_or_else(|| OracleError::DomainError {
+                    message:
+                        "FepVertexSpec::from_oracle requires a DensityOracle with DensitySemantics"
+                            .to_owned(),
+                })?;
         let mut eval = oracle.acquire_evaluator()?;
         Ok(Self {
             id: id.into(),
@@ -1211,7 +1211,10 @@ fn validate_fep_inputs(
             }
             if !seen.insert(name.as_str()) {
                 return Err(FepError::InvalidInput {
-                    message: format!("vertex '{}' contains duplicate parameter name '{name}'", v.id),
+                    message: format!(
+                        "vertex '{}' contains duplicate parameter name '{name}'",
+                        v.id
+                    ),
                 });
             }
         }
@@ -1326,7 +1329,9 @@ pub fn run_fep_graph(
         }
 
         let equal_dim = p_u.is_empty() && p_v.is_empty();
-        if !equal_dim && vertices[edge.u].density_semantics.reference_measure != ReferenceMeasure::Lebesgue {
+        if !equal_dim
+            && vertices[edge.u].density_semantics.reference_measure != ReferenceMeasure::Lebesgue
+        {
             return Err(FepError::IncompatibleSemantics {
                 detail: "trans-dimensional Student-t lifting requires ReferenceMeasure::Lebesgue"
                     .to_owned(),

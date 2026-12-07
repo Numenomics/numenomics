@@ -1,13 +1,18 @@
-//! Layer 2a (`numenomics-algo`): WASM-clean probabilistic inference algorithms for Numenomics.
+//! Layer 2a (`numenomics-algo`): Native Rust probabilistic inference algorithms for Numenomics.
 //!
-//! Zero OS threads, filesystem, sockets, `libloading`, GPU runtimes, BLAS/LAPACK, or `std::time`.
-//! Every entry point accepts a bound [`numenomics_core::plan::PreparedRun`] using concrete
-//! lifetime bounds (no HRTB `E0521`) and returns a type-paired
-//! [`numenomics_core::result::InferenceResult`].
+//! SIMD + Rayon multi-core parallel by default (`parallel = ["dep:rayon", "faer/rayon"]`),
+//! with an optional single-threaded `wasm32-unknown-unknown` build via `default-features = false`
+//! (zero OS threads, filesystem, sockets, `libloading`, GPU runtimes, BLAS/LAPACK, or `std::time`).
+//! Every entry point accepts a bound [`numenomics_core::plan::PreparedRun`] or
+//! [`numenomics_core::plan::PreparedParallelRun`] using concrete lifetime bounds (no HRTB `E0521`)
+//! and returns a type-paired [`numenomics_core::result::InferenceResult`].
 
 mod math;
 
+pub mod aegis_abi;
+pub mod bayes_afl;
 pub mod coalescence;
+pub mod compiler_reparam;
 pub mod crown_os;
 pub mod fep_graph;
 pub mod genbayes;

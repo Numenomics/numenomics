@@ -1,7 +1,10 @@
 use numenomics_core::result::{RhatStatus, TailIndexOutcome, TailIndexQuality};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::ess::bulk_tail_ess;
-use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
+use numenomics_diag::psis::{
+    HzPsisConfig, HzPsisMode, TiedWeightsPolicy, compute_hz_psis, compute_hz_psis_with_config,
+    hurwitz_zero_offset, hurwitz_zero_offset_fast, hurwitz_zeta, hz_psis_offset,
+};
 use numenomics_diag::rhat::rank_split_rhat;
 use numenomics_diag::straggler::{StragglerError, compute_straggler_telemetry};
 
@@ -121,10 +124,7 @@ fn hz_psis_distinguishes_finite_variance_heavy_tails_and_tied_weights() {
     let TailIndexOutcome::Finite(k_light) = res_light.tail_index else {
         panic!("expected finite tail index for light weights");
     };
-    assert!(
-        k_light < 0.5,
-        "expected light-tail k < 0.5, got {k_light}"
-    );
+    assert!(k_light < 0.5, "expected light-tail k < 0.5, got {k_light}");
     assert_eq!(res_light.quality, TailIndexQuality::Good);
     assert!(res_light.k_hat_gmr.is_some());
     assert!(res_light.k_hat_2nd.is_some());
@@ -134,9 +134,7 @@ fn hz_psis_distinguishes_finite_variance_heavy_tails_and_tied_weights() {
     assert!(res_light.ess_is > 1000.0);
 
     // 2. Heavy-tailed Pareto weights: w ~ Pareto(alpha = 1 / 1.1) => log w = 1.1 * Exp(1).
-    let heavy_lw: Vec<f64> = (0..n)
-        .map(|_| -1.1 * rng.uniform_f64().ln())
-        .collect();
+    let heavy_lw: Vec<f64> = (0..n).map(|_| -1.1 * rng.uniform_f64().ln()).collect();
     let res_heavy = compute_hz_psis(&heavy_lw, TiedWeightsPolicy::Undefined);
     let TailIndexOutcome::Finite(k_heavy) = res_heavy.tail_index else {
         panic!("expected finite tail index for heavy weights");
@@ -226,7 +224,10 @@ fn diag_reexports_core_cert_verifiers() {
         &numenomics_diag::VerificationTarget::SteinSos(&target),
     )
     .expect("re-exported verifier should mint certificate");
-    assert_eq!(cert.verifier_id(), numenomics_diag::SteinSosVerifier::VERIFIER_ID);
+    assert_eq!(
+        cert.verifier_id(),
+        numenomics_diag::SteinSosVerifier::VERIFIER_ID
+    );
 }
 
 #[test]
@@ -310,6 +311,247 @@ fn rank_split_rhat_handles_extreme_finite_max_inputs_without_overflow() {
     ];
     let res = rank_split_rhat(&[&c1, &c2]);
     assert_eq!(res.status, RhatStatus::Finite);
-    assert!(res.value.is_finite(), "expected finite Rhat, got {}", res.value);
-    assert!(res.rhat_folded.is_finite(), "folded Rhat overflowed: {}", res.rhat_folded);
+    assert!(
+        res.value.is_finite(),
+        "expected finite Rhat, got {}",
+        res.value
+    );
+    assert!(
+        res.rhat_folded.is_finite(),
+        "folded Rhat overflowed: {}",
+        res.rhat_folded
+    );
+}
+
+#[test]
+fn paper14_hurwitz_zeta_and_zero_offset_match_exact_identities() {
+    // 1. Exact Hurwitz zeta identities:
+    //    zeta(2, 1) = pi^2 / 6
+    let z2 = hurwitz_zeta(2.0, 1.0);
+    let pi2_6 = std::f64::consts::PI * std::f64::consts::PI / 6.0;
+    assert!(
+        (z2 - pi2_6).abs() < 1e-13,
+        "zeta(2, 1)={z2}, expected {pi2_6}"
+    );
+    //    zeta(0.5, 0.5) = (sqrt(2) - 1) * zeta(0.5) ~= -0.6048986434216305
+    let z_half = hurwitz_zeta(0.5, 0.5);
+    assert!(
+        (z_half - (-0.604_898_643_421_630_5)).abs() < 1e-12,
+        "zeta(0.5, 0.5)={z_half}"
+    );
+    //    Out-of-domain inputs return NaN.
+    assert!(hurwitz_zeta(1.0, 0.5).is_nan());
+    assert!(hurwitz_zeta(0.0, 0.5).is_nan());
+    assert!(hurwitz_zeta(0.5, 0.0).is_nan());
+    assert!(hurwitz_zeta(f64::NAN, 0.5).is_nan());
+
+    // 2. Exact root delta*(k) solving zeta(k, delta*) = 0 and Chebyshev approximation bound <= 7.5e-5.
+    let ks = [0.0, 0.02, 0.1, 0.25, 0.5, 0.7, 0.85, 0.95, 0.99, 0.998];
+    let mut prev_delta = 1.0_f64;
+    for &k in &ks {
+        let d_exact = hurwitz_zero_offset(k).expect("valid k in [0, 1)");
+        let d_fast = hurwitz_zero_offset_fast(k).expect("valid k in [0, 1)");
+        assert!(d_exact > 0.0 && d_exact <= 0.5);
+        assert!(
+            d_exact <= prev_delta,
+            "delta*(k) must be decreasing: k={k}, prev={prev_delta}, curr={d_exact}"
+        );
+        prev_delta = d_exact;
+        if k > 0.0 {
+            let resid = hurwitz_zeta(k, d_exact).abs();
+            assert!(resid < 1e-12, "zeta({k}, {d_exact}) residual={resid:e}");
+        } else {
+            assert_eq!(d_exact, 0.5);
+            assert_eq!(d_fast, 0.5);
+        }
+        assert!(
+            (d_fast - d_exact).abs() <= 7.5e-5,
+            "Chebyshev error exceeded 7.5e-5 at k={k}: exact={d_exact}, fast={d_fast}"
+        );
+    }
+    assert!(hurwitz_zero_offset(-0.1).is_none());
+    assert!(hurwitz_zero_offset(1.0).is_none());
+    assert!(hurwitz_zero_offset_fast(1.0).is_none());
+}
+
+#[test]
+fn paper14_algorithm1_uses_hurwitz_delta_reg_and_differs_from_midpoint_psis() {
+    // Pareto(1, k=0.65) draws: 0 < k_hat < 1 triggers Paper 14 Algorithm 1 delta_reg < 0.5.
+    let mut rng = Substream::new(1414, PhaseDomain::Production, 0, 0);
+    let n = 4000;
+    let lw: Vec<f64> = (0..n).map(|_| -0.65 * rng.uniform_f64().ln()).collect();
+
+    let res_hz = compute_hz_psis(&lw, TiedWeightsPolicy::Undefined);
+    let res_mid = compute_hz_psis_with_config(
+        &lw,
+        &HzPsisConfig {
+            mode: HzPsisMode::StandardMidpoint,
+            ..HzPsisConfig::default()
+        },
+    );
+    let res_pure = compute_hz_psis_with_config(
+        &lw,
+        &HzPsisConfig {
+            mode: HzPsisMode::PureOffset { k_cap: 0.92 },
+            exact_offset: true,
+            ..HzPsisConfig::default()
+        },
+    );
+    let res_analytic = compute_hz_psis_with_config(
+        &lw,
+        &HzPsisConfig {
+            mode: HzPsisMode::Analytic,
+            ..HzPsisConfig::default()
+        },
+    );
+
+    let k_hat = res_hz.k_hat.expect("finite k_hat");
+    assert!(k_hat > 0.3 && k_hat < 0.95, "unexpected k_hat={k_hat}");
+
+    let (expected_delta, _) = hz_psis_offset(k_hat, res_hz.tail_len, 1.5, 0.96, false);
+    assert!((res_hz.delta_used - expected_delta).abs() < 1e-14);
+    assert!(
+        res_hz.delta_used < 0.45,
+        "expected Hurwitz-zeta delta_reg strictly below 0.5, got {}",
+        res_hz.delta_used
+    );
+    assert_eq!(res_mid.delta_used, 0.5);
+    assert!(res_pure.delta_used < res_hz.delta_used);
+    assert_eq!(res_analytic.delta_used, 0.5);
+
+    // Top smoothed weight under uncapped HZ-PSIS (delta_reg < 0.5) must strictly exceed
+    // standard midpoint capped PSIS, eliminating negative Hurwitz-zeta bias.
+    let max_idx = lw
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .expect("non-empty")
+        .0;
+    assert!(
+        res_hz.smoothed_log_weights[max_idx] > res_mid.smoothed_log_weights[max_idx],
+        "expected HZ-PSIS top log-weight ({}) > midpoint capped ({})",
+        res_hz.smoothed_log_weights[max_idx],
+        res_mid.smoothed_log_weights[max_idx]
+    );
+
+    // All modes produce properly normalized log-weights summing to 1.
+    for res in [&res_hz, &res_mid, &res_pure, &res_analytic] {
+        let w_sum: f64 = res.smoothed_log_weights.iter().map(|&w| w.exp()).sum();
+        assert!(
+            (w_sum - 1.0).abs() < 1e-10,
+            "smoothed weights must sum to 1, got {w_sum}"
+        );
+    }
+
+    // Shift invariance (scale equivariance of linear weights) even at huge offset -1e20.
+    let lw_shifted: Vec<f64> = lw.iter().map(|&x| x - 1e6).collect();
+    let res_shifted = compute_hz_psis(&lw_shifted, TiedWeightsPolicy::Undefined);
+    assert!((res_shifted.k_hat.unwrap() - k_hat).abs() < 1e-10);
+    assert!((res_shifted.delta_used - res_hz.delta_used).abs() < 1e-10);
+    assert!((res_shifted.ess_is - res_hz.ess_is).abs() < 1e-8);
+
+    // Boundary k_hat >= 1.0 falls back to capped midpoint (delta_used == 0.5) per Algorithm 1 Step 4.
+    let heavy_lw: Vec<f64> = (0..n).map(|_| -1.35 * rng.uniform_f64().ln()).collect();
+    let res_heavy = compute_hz_psis(&heavy_lw, TiedWeightsPolicy::Undefined);
+    assert!(res_heavy.k_hat.unwrap() >= 1.0);
+    assert_eq!(res_heavy.delta_used, 0.5);
+}
+
+#[test]
+fn paper14_algorithm1_sol_regressions_small_s_shift_invariance_creg_and_zeta_domain() {
+    // P1: S = 10 has scheduled M = floor(0.2 * 10) = 2 < 5 => must NOT clamp M to 5;
+    // return normalized raw weights through the fallback with tail_len == 0 and k_hat == None.
+    let small_lw: Vec<f64> = (0_u32..10).map(|i| 0.5 * f64::from(i)).collect();
+    let res_small = compute_hz_psis(&small_lw, TiedWeightsPolicy::Undefined);
+    assert_eq!(res_small.tail_len, 0);
+    assert!(res_small.k_hat.is_none());
+    assert_eq!(res_small.quality, TailIndexQuality::Fail);
+    assert_eq!(res_small.delta_used, 0.5);
+    let max_small = small_lw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let sum_small: f64 = small_lw.iter().map(|&x| (x - max_small).exp()).sum();
+    for (&got, &raw) in res_small.smoothed_log_weights.iter().zip(small_lw.iter()) {
+        let expected = (raw - max_small) - sum_small.ln();
+        assert!((got - expected).abs() < 1e-13);
+    }
+
+    // P1 (tied small-S): 10 identical weights with Sentinel(0.0) must still fail on invalid M < 5
+    // rather than returning Good through the exact-tie fast path.
+    let small_tied = vec![-1.25; 10];
+    let res_small_tied = compute_hz_psis(&small_tied, TiedWeightsPolicy::Sentinel(0.0));
+    assert_eq!(res_small_tied.tail_len, 0);
+    assert!(res_small_tied.k_hat.is_none());
+    assert_eq!(res_small_tied.quality, TailIndexQuality::Fail);
+    assert_eq!(res_small_tied.delta_used, 0.5);
+
+    // P2a: Exact shift invariance of the ENTIRE smoothed_log_weights vector under shift -2^52.
+    let spaced_25: Vec<f64> = (0_u32..25).map(|i| 0.5 * f64::from(i)).collect();
+    let shift = -(2.0_f64.powi(52));
+    let shifted_25: Vec<f64> = spaced_25.iter().map(|&x| x + shift).collect();
+    let base_25 = compute_hz_psis(&spaced_25, TiedWeightsPolicy::Undefined);
+    let sh_25 = compute_hz_psis(&shifted_25, TiedWeightsPolicy::Undefined);
+    assert_eq!(base_25.tail_len, 5);
+    assert_eq!(sh_25.tail_len, 5);
+    for (i, (&a, &b)) in base_25
+        .smoothed_log_weights
+        .iter()
+        .zip(sh_25.smoothed_log_weights.iter())
+        .enumerate()
+    {
+        assert!(
+            (a - b).abs() < 1e-12,
+            "shift invariance broken at idx {i}: base={a}, shifted={b}"
+        );
+    }
+
+    // P2b: Tiny c_reg = 1e-200 must NOT overflow SNR^2 into NaN in SeReg or Analytic modes.
+    let mut rng = Substream::new(2027, PhaseDomain::Production, 0, 0);
+    let lw: Vec<f64> = (0..400).map(|_| -0.65 * rng.uniform_f64().ln()).collect();
+    for mode in [HzPsisMode::SeReg, HzPsisMode::Analytic] {
+        let res = compute_hz_psis_with_config(
+            &lw,
+            &HzPsisConfig {
+                mode,
+                c_reg: 1e-200,
+                ..HzPsisConfig::default()
+            },
+        );
+        assert!(res.delta_used.is_finite());
+        assert!(
+            res.smoothed_log_weights.iter().all(|w| w.is_finite()),
+            "mode={mode:?} produced non-finite smoothed log-weights for c_reg=1e-200"
+        );
+        let w_sum: f64 = res.smoothed_log_weights.iter().map(|&w| w.exp()).sum();
+        assert!((w_sum - 1.0).abs() < 1e-10);
+    }
+
+    // P2c: Legacy JSON serialized without `delta_used` must deserialize with default 0.5.
+    let legacy_json = r#"{
+        "tail_index": {"Finite": 0.2},
+        "k_hat": 0.2,
+        "sigma_hat": 0.1,
+        "k_hat_gmr": 0.2,
+        "tail_drift": 0.0,
+        "k_hat_2nd": 0.2,
+        "k_hat_safe": 0.3,
+        "k_hat_fisher": 0.3,
+        "quality": "Good",
+        "ess_is": 100.0,
+        "tail_len": 20,
+        "smoothed_log_weights": [0.0]
+    }"#;
+    let parsed: numenomics_diag::psis::HzPsisResult =
+        serde_json::from_str(legacy_json).expect("legacy HzPsisResult JSON must deserialize");
+    assert_eq!(parsed.delta_used, 0.5);
+
+    // P2d: hurwitz_zeta on extreme valid domain points (2, 1e180) and (1e30, 1).
+    let z_large_a = hurwitz_zeta(2.0, 1e180);
+    assert!(
+        z_large_a.is_finite() && ((z_large_a - 1e-180).abs() / 1e-180) < 1e-12,
+        "expected zeta(2, 1e180) == 1e-180, got {z_large_a:e}"
+    );
+    let z_large_s = hurwitz_zeta(1e30, 1.0);
+    assert!(
+        z_large_s.is_finite() && (z_large_s - 1.0).abs() < 1e-12,
+        "expected zeta(1e30, 1) == 1.0, got {z_large_s:e}"
+    );
 }

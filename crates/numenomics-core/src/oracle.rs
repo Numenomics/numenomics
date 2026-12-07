@@ -446,13 +446,7 @@ pub fn jet4_from_derivatives(derivs: [f64; 5]) -> Jet4 {
 #[inline]
 #[must_use]
 pub fn jet4_to_derivatives(jet: Jet4) -> [f64; 5] {
-    [
-        jet[0],
-        jet[1],
-        jet[2] * 2.0,
-        jet[3] * 6.0,
-        jet[4] * 24.0,
-    ]
+    [jet[0], jet[1], jet[2] * 2.0, jet[3] * 6.0, jet[4] * 24.0]
 }
 
 /// Curved 4th-order Taylor path `gamma(t) = sum_{k=0}^4 coeffs[k] * t^k` in `R^d`

@@ -358,10 +358,7 @@ struct MockLibs {
 fn mock_libs() -> &'static MockLibs {
     static LIBS: OnceLock<MockLibs> = OnceLock::new();
     LIBS.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!(
-            "numenomics_stan_mock_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("numenomics_stan_mock_{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create temp dir for mock BridgeStan libs");
         let src_path = dir.join("mock_bridgestan.c");
         std::fs::write(&src_path, MOCK_BRIDGESTAN_C).expect("write mock C source");
@@ -433,20 +430,38 @@ fn mock_libs() -> &'static MockLibs {
 }
 
 fn compile_mock(src: &Path, out: &Path, defines: &[&str]) {
-    let status = Command::new("cc")
-        .arg("-shared")
-        .arg("-fPIC")
-        .arg("-O2")
-        .args(defines)
-        .arg(src)
-        .arg("-o")
-        .arg(out)
-        .arg("-lm")
-        .status()
-        .expect("invoke C compiler `cc`");
-    assert!(
-        status.success(),
-        "failed to compile mock BridgeStan shared library {}",
+    let compilers: &[&str] = if cfg!(windows) {
+        &["gcc", "clang", "cc"]
+    } else {
+        &["cc", "gcc", "clang"]
+    };
+    let mut last_err = None;
+    for compiler in compilers {
+        let mut cmd = Command::new(compiler);
+        cmd.arg("-shared").arg("-O2");
+        if !cfg!(windows) {
+            cmd.arg("-fPIC");
+        } else if *compiler == "gcc" {
+            cmd.arg("-Wl,--export-all-symbols");
+        }
+        cmd.args(defines).arg(src).arg("-o").arg(out);
+        if !cfg!(windows) {
+            cmd.arg("-lm");
+        }
+        match cmd.status() {
+            Ok(status) => {
+                assert!(
+                    status.success(),
+                    "failed to compile mock BridgeStan shared library {} with `{compiler}`",
+                    out.display()
+                );
+                return;
+            }
+            Err(err) => last_err = Some((compiler, err)),
+        }
+    }
+    panic!(
+        "failed to invoke any C compiler ({compilers:?}) to build {}: {last_err:?}",
         out.display()
     );
 }
@@ -658,7 +673,10 @@ fn non_threaded_worker_pool_scalar_batch_and_restart_parity() {
     assert!(worker_oracle.is_worker_pool());
     let desc = worker_oracle.descriptor();
     assert_eq!(desc.affinity, ExecutionAffinity::ConcurrentWorkers);
-    assert_eq!(desc.hessian_source, Some(DerivativeSource::FiniteDifference));
+    assert_eq!(
+        desc.hessian_source,
+        Some(DerivativeSource::FiniteDifference)
+    );
 
     // 2. Open reference in-process oracle (ProcessGlobalLock) with IDENTICAL model_construction_seed.
     let ref_oracle = BridgeStanOracle::open(
@@ -705,7 +723,10 @@ fn non_threaded_worker_pool_scalar_batch_and_restart_parity() {
     for pt in &points {
         let lp_ref = ref_eval.log_density(pt).expect("ref scalar");
         let lp_wrk = worker_eval.log_density(pt).expect("worker scalar");
-        assert_eq!(lp_ref, lp_wrk, "scalar worker must match in-process bit-for-bit");
+        assert_eq!(
+            lp_ref, lp_wrk,
+            "scalar worker must match in-process bit-for-bit"
+        );
         expected_lps.push(lp_ref);
 
         let mut g_ref = [0.0; 2];
@@ -733,7 +754,10 @@ fn non_threaded_worker_pool_scalar_batch_and_restart_parity() {
     let pid_before = worker_eval.worker_pid().expect("worker pid before restart");
     worker_eval.restart_worker().expect("restart worker");
     let pid_after = worker_eval.worker_pid().expect("worker pid after restart");
-    assert_ne!(pid_before, pid_after, "restart must spawn a new worker OS process");
+    assert_ne!(
+        pid_before, pid_after,
+        "restart must spawn a new worker OS process"
+    );
 
     let mut restarted_batch = vec![EvalOutcome::OutsideSupport; points.len()];
     worker_eval
@@ -801,9 +825,8 @@ fn worker_handshake_mismatch_is_rejected() {
     ));
 
     // 3. Valid handshake succeeds, and direct verify_handshake rejects protocol_version mismatch.
-    let mut good_client =
-        WorkerClient::spawn(PathBuf::from(WORKER_BIN), valid_handshake.clone())
-            .expect("valid worker handshake");
+    let mut good_client = WorkerClient::spawn(PathBuf::from(WORKER_BIN), valid_handshake.clone())
+        .expect("valid worker handshake");
     let mut wrong_proto = good_client.handshake_ack().clone();
     wrong_proto.protocol_version = 999;
     assert!(matches!(
@@ -897,10 +920,8 @@ fn propto_false_defaults_to_unknown_and_requires_attestation_for_absolute_eviden
     let cpu = ExecutionDevice::cpu();
 
     // 1. propto = true -> Unnormalized -> rejected by AbsoluteEvidence.
-    let unnorm = BridgeStanOracle::open(
-        BridgeStanConfig::new(&libs.threaded_ad).with_propto(true),
-    )
-    .expect("open propto=true");
+    let unnorm = BridgeStanOracle::open(BridgeStanConfig::new(&libs.threaded_ad).with_propto(true))
+        .expect("open propto=true");
     assert_eq!(
         unnorm
             .descriptor()
@@ -916,10 +937,9 @@ fn propto_false_defaults_to_unknown_and_requires_attestation_for_absolute_eviden
     ));
 
     // 2. propto = false WITHOUT attestation -> Unknown -> rejected by AbsoluteEvidence!
-    let unattested = BridgeStanOracle::open(
-        BridgeStanConfig::new(&libs.threaded_ad).with_propto(false),
-    )
-    .expect("open propto=false unattested");
+    let unattested =
+        BridgeStanOracle::open(BridgeStanConfig::new(&libs.threaded_ad).with_propto(false))
+            .expect("open propto=false unattested");
     assert_eq!(
         unattested
             .descriptor()
@@ -1011,10 +1031,14 @@ fn worker_protocol_survives_stan_stdout_print_noise() {
     let oracle = BridgeStanOracle::open(cfg).expect("open noisy-stdout worker oracle");
     assert!(oracle.is_worker_pool());
 
-    let mut eval = oracle.spawn_worker_evaluator().expect("spawn worker evaluator");
+    let mut eval = oracle
+        .spawn_worker_evaluator()
+        .expect("spawn worker evaluator");
     let theta = [0.3, -0.4];
     for _ in 0..5 {
-        let lp = eval.log_density(&theta).expect("log_density must survive stdout noise");
+        let lp = eval
+            .log_density(&theta)
+            .expect("log_density must survive stdout noise");
         assert!(matches!(lp, EvalOutcome::Finite(v) if v.is_finite()));
 
         let mut grad = [0.0; 2];
@@ -1032,11 +1056,12 @@ fn consecutive_gq_constrain_calls_advance_rng_state() {
     let theta = [0.5, -0.25];
 
     // 1. In-process evaluator: persistent BridgeStanRng must advance state across calls.
-    let inproc_oracle = BridgeStanOracle::open(
-        BridgeStanConfig::new(&libs.threaded_ad).with_gq_seed(777),
-    )
-    .expect("open in-process oracle");
-    let mut inproc_eval = inproc_oracle.acquire_evaluator().expect("acquire in-process evaluator");
+    let inproc_oracle =
+        BridgeStanOracle::open(BridgeStanConfig::new(&libs.threaded_ad).with_gq_seed(777))
+            .expect("open in-process oracle");
+    let mut inproc_eval = inproc_oracle
+        .acquire_evaluator()
+        .expect("acquire in-process evaluator");
     let mut out1 = [0.0; 4];
     let mut out2 = [0.0; 4];
     let mut out3 = [0.0; 4];

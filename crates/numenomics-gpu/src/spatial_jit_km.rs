@@ -15,14 +15,17 @@
 use std::sync::Arc;
 
 use numenomics_core::cert::GuaranteeLevel;
-use numenomics_core::oracle::{DensityOracle, EvalOutcome, GradEvaluator, HvpEvaluator, OracleError};
+use numenomics_core::oracle::{
+    DensityOracle, EvalOutcome, GradEvaluator, HvpEvaluator, OracleError,
+};
 use numenomics_core::plan::{ExecutionDevice, ExecutionPrecision, LowPrecision};
 use numenomics_core::result::{
-    ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload, RunProvenance,
+    ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload, RhatStatus, RunProvenance,
 };
 use numenomics_core::rng::{PhaseDomain, RNG_SPEC_ID, Substream};
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -359,6 +362,101 @@ fn eval_grad_u_fp64<E: GradEvaluator>(
     }
 }
 
+/// Reusable per-chain scratch buffers eliminating per-step allocations in curvature probes
+/// and leapfrog integrators.
+struct SpatialJitScratch {
+    q_quant: Vec<f64>,
+    grad_u: Vec<f64>,
+    g_tilde: Vec<f64>,
+    u: Vec<f64>,
+    v: Vec<f64>,
+    hvp_logp: Vec<f64>,
+}
+
+impl SpatialJitScratch {
+    fn new(dim: usize) -> Self {
+        Self {
+            q_quant: vec![0.0; dim],
+            grad_u: vec![0.0; dim],
+            g_tilde: vec![0.0; dim],
+            u: vec![0.0; dim],
+            v: vec![0.0; dim],
+            hvp_logp: vec![0.0; dim],
+        }
+    }
+}
+
+/// Position-only 1-HVP Rayleigh-quotient curvature proxy `sigma_curv(q)` (Paper 02 Eq. 3),
+/// reusing caller-provided scratch buffers.
+fn eval_curvature_proxy_with_scratch<E: HvpEvaluator>(
+    eval: &mut E,
+    q: &[f64],
+    s: &[f64],
+    draft: LowPrecision,
+    scratch: &mut SpatialJitScratch,
+) -> Result<f64, OracleError> {
+    let dim = q.len();
+    if !eval_grad_u_low_precision(eval, q, draft, &mut scratch.q_quant, &mut scratch.grad_u)? {
+        return Ok(f64::INFINITY);
+    }
+
+    let mut norm_sq = 0.0;
+    for ((&s_i, &g_i), gt_slot) in s
+        .iter()
+        .zip(&scratch.grad_u)
+        .zip(&mut scratch.g_tilde)
+        .take(dim)
+    {
+        let gt = s_i * g_i;
+        *gt_slot = gt;
+        norm_sq += gt * gt;
+    }
+    if !norm_sq.is_finite() {
+        return Ok(f64::INFINITY);
+    }
+
+    let denom = (norm_sq + 1e-12).sqrt();
+    if norm_sq <= 1e-24 {
+        // Near a mode where gradient vanishes, probe along e_0 so curvature is still measured.
+        scratch.u.fill(0.0);
+        scratch.v.fill(0.0);
+        scratch.u[0] = 1.0;
+        scratch.v[0] = s[0];
+    } else {
+        for ((&gt_i, &s_i), (u_slot, v_slot)) in scratch
+            .g_tilde
+            .iter()
+            .zip(s)
+            .zip(scratch.u.iter_mut().zip(&mut scratch.v))
+            .take(dim)
+        {
+            let ui = gt_i / denom;
+            *u_slot = ui;
+            *v_slot = s_i * ui;
+        }
+    }
+
+    match eval.log_density_hvp(&scratch.q_quant, &scratch.v, &mut scratch.hvp_logp)? {
+        EvalOutcome::Finite(lp) if lp.is_finite() => {
+            let mut rayleigh = 0.0;
+            for ((&u_i, &s_i), &hvp_i) in scratch.u.iter().zip(s).zip(&scratch.hvp_logp).take(dim) {
+                // H_U * v = -hvp_logp
+                let hv_u = -hvp_i;
+                if !hv_u.is_finite() {
+                    return Ok(f64::INFINITY);
+                }
+                rayleigh += u_i * (s_i * hv_u);
+            }
+            if rayleigh.is_finite() {
+                Ok(rayleigh.abs())
+            } else {
+                Ok(f64::INFINITY)
+            }
+        }
+        EvalOutcome::Finite(_) | EvalOutcome::OutsideSupport => Ok(f64::INFINITY),
+    }
+}
+
 /// Position-only 1-HVP Rayleigh-quotient curvature proxy `sigma_curv(q)` (Paper 02 Eq. 3).
 ///
 /// Strictly independent of momentum `p`, hence strictly `F`-invariant (`sigma(q) == sigma(F(z)_q)`).
@@ -391,63 +489,19 @@ pub fn eval_curvature_proxy<E: HvpEvaluator>(
             actual: s.len(),
         });
     }
-    let mut q_quant = vec![0.0; dim];
-    let mut grad_u = vec![0.0; dim];
-    if !eval_grad_u_low_precision(eval, q, draft, &mut q_quant, &mut grad_u)? {
-        return Ok(f64::INFINITY);
-    }
-
-    let mut norm_sq = 0.0;
-    let mut g_tilde = vec![0.0; dim];
-    for i in 0..dim {
-        let gt = s[i] * grad_u[i];
-        g_tilde[i] = gt;
-        norm_sq += gt * gt;
-    }
-    if !norm_sq.is_finite() {
-        return Ok(f64::INFINITY);
-    }
-
-    let denom = (norm_sq + 1e-12).sqrt();
-    let mut u = vec![0.0; dim];
-    let mut v = vec![0.0; dim];
-    if norm_sq <= 1e-24 {
-        // Near a mode where gradient vanishes, probe along e_0 so curvature is still measured.
-        u[0] = 1.0;
-        v[0] = s[0];
-    } else {
-        for i in 0..dim {
-            u[i] = g_tilde[i] / denom;
-            v[i] = s[i] * u[i];
-        }
-    }
-
-    let mut hvp_logp = vec![0.0; dim];
-    match eval.log_density_hvp(&q_quant, &v, &mut hvp_logp)? {
-        EvalOutcome::Finite(lp) if lp.is_finite() => {
-            let mut rayleigh = 0.0;
-            for i in 0..dim {
-                // H_U * v = -hvp_logp
-                let hv_u = -hvp_logp[i];
-                if !hv_u.is_finite() {
-                    return Ok(f64::INFINITY);
-                }
-                rayleigh += u[i] * (s[i] * hv_u);
-            }
-            if rayleigh.is_finite() {
-                Ok(rayleigh.abs())
-            } else {
-                Ok(f64::INFINITY)
-            }
-        }
-        EvalOutcome::Finite(_) | EvalOutcome::OutsideSupport => Ok(f64::INFINITY),
-    }
+    let mut scratch = SpatialJitScratch::new(dim);
+    eval_curvature_proxy_with_scratch(eval, q, s, draft, &mut scratch)
 }
 
 type PhaseState = (Vec<f64>, Vec<f64>);
 type TierAdmission = (Vec<f64>, Vec<f64>, f64, f64);
 
 /// Tier 1: Mixed-precision velocity Verlet (`bf16`/`fp32` forces, strict `fp64` canonical state).
+///
+/// Reuses the endpoint gradient of step `k` as the opening gradient of step `k + 1`
+/// (`n_steps + 1` gradient evaluations instead of `2 * n_steps`) while preserving exact
+/// half-step rounding and time-reversibility.
+#[allow(clippy::too_many_arguments)]
 fn integrate_leapfrog_mixed<E: GradEvaluator>(
     eval: &mut E,
     q_init: &[f64],
@@ -456,28 +510,31 @@ fn integrate_leapfrog_mixed<E: GradEvaluator>(
     h: f64,
     n_steps: usize,
     draft: LowPrecision,
+    scratch: &mut SpatialJitScratch,
 ) -> Result<Option<PhaseState>, OracleError> {
     let dim = q_init.len();
     let mut q = q_init.to_vec();
     let mut p = p_init.to_vec();
-    let mut q_quant = vec![0.0; dim];
-    let mut grad_u = vec![0.0; dim];
+    if n_steps == 0 {
+        return Ok(Some((q, p)));
+    }
+
+    if !eval_grad_u_low_precision(eval, &q, draft, &mut scratch.q_quant, &mut scratch.grad_u)? {
+        return Ok(None);
+    }
 
     for _ in 0..n_steps {
-        if !eval_grad_u_low_precision(eval, &q, draft, &mut q_quant, &mut grad_u)? {
-            return Ok(None);
-        }
-        for i in 0..dim {
-            p[i] -= 0.5 * h * grad_u[i];
+        for (p_i, &g_i) in p.iter_mut().zip(&scratch.grad_u).take(dim) {
+            *p_i -= 0.5 * h * g_i;
         }
         for i in 0..dim {
             q[i] += h * (s[i] * s[i]) * p[i];
         }
-        if !eval_grad_u_low_precision(eval, &q, draft, &mut q_quant, &mut grad_u)? {
+        if !eval_grad_u_low_precision(eval, &q, draft, &mut scratch.q_quant, &mut scratch.grad_u)? {
             return Ok(None);
         }
-        for i in 0..dim {
-            p[i] -= 0.5 * h * grad_u[i];
+        for (p_i, &g_i) in p.iter_mut().zip(&scratch.grad_u).take(dim) {
+            *p_i -= 0.5 * h * g_i;
         }
         if !all_finite(&q) || !all_finite(&p) {
             return Ok(None);
@@ -487,6 +544,11 @@ fn integrate_leapfrog_mixed<E: GradEvaluator>(
 }
 
 /// Tier 2: Full `fp64` velocity Verlet integrator.
+///
+/// Reuses the endpoint gradient of step `k` as the opening gradient of step `k + 1`
+/// (`n_steps + 1` gradient evaluations instead of `2 * n_steps`) while preserving exact
+/// half-step rounding and time-reversibility.
+#[allow(clippy::too_many_arguments)]
 fn integrate_leapfrog_fp64<E: GradEvaluator>(
     eval: &mut E,
     q_init: &[f64],
@@ -494,27 +556,31 @@ fn integrate_leapfrog_fp64<E: GradEvaluator>(
     s: &[f64],
     h: f64,
     n_steps: usize,
+    scratch: &mut SpatialJitScratch,
 ) -> Result<Option<PhaseState>, OracleError> {
     let dim = q_init.len();
     let mut q = q_init.to_vec();
     let mut p = p_init.to_vec();
-    let mut grad_u = vec![0.0; dim];
+    if n_steps == 0 {
+        return Ok(Some((q, p)));
+    }
+
+    if !eval_grad_u_fp64(eval, &q, &mut scratch.grad_u)? {
+        return Ok(None);
+    }
 
     for _ in 0..n_steps {
-        if !eval_grad_u_fp64(eval, &q, &mut grad_u)? {
-            return Ok(None);
-        }
-        for i in 0..dim {
-            p[i] -= 0.5 * h * grad_u[i];
+        for (p_i, &g_i) in p.iter_mut().zip(&scratch.grad_u).take(dim) {
+            *p_i -= 0.5 * h * g_i;
         }
         for i in 0..dim {
             q[i] += h * (s[i] * s[i]) * p[i];
         }
-        if !eval_grad_u_fp64(eval, &q, &mut grad_u)? {
+        if !eval_grad_u_fp64(eval, &q, &mut scratch.grad_u)? {
             return Ok(None);
         }
-        for i in 0..dim {
-            p[i] -= 0.5 * h * grad_u[i];
+        for (p_i, &g_i) in p.iter_mut().zip(&scratch.grad_u).take(dim) {
+            *p_i -= 0.5 * h * g_i;
         }
         if !all_finite(&q) || !all_finite(&p) {
             return Ok(None);
@@ -722,7 +788,8 @@ impl LanczosModalOperator {
             }
 
             let mut w = vec![0.0; dim];
-            if let EvalOutcome::Finite(lp) = eval.log_density_hvp(anchor, &sv_scratch, &mut hv_scratch)?
+            if let EvalOutcome::Finite(lp) =
+                eval.log_density_hvp(anchor, &sv_scratch, &mut hv_scratch)?
                 && lp.is_finite()
             {
                 for i in 0..dim {
@@ -941,6 +1008,7 @@ fn integrate_krylov_magnus<E: HvpEvaluator>(
 }
 
 /// Check whether phase-space state `(q, p)` is admitted into Tier 1 (`F_1`).
+#[allow(clippy::too_many_arguments)]
 fn check_tier1_admission<E: HvpEvaluator>(
     eval: &mut E,
     q: &[f64],
@@ -949,19 +1017,28 @@ fn check_tier1_admission<E: HvpEvaluator>(
     sigma0: f64,
     s: &[f64],
     cfg: &SpatialJitKmConfig,
+    scratch: &mut SpatialJitScratch,
 ) -> Result<Option<TierAdmission>, OracleError> {
     if sigma0 > cfg.tau_1 {
         return Ok(None);
     }
-    let Some((q1, p1)) =
-        integrate_leapfrog_mixed(eval, q, p, s, cfg.h_fast, cfg.n_fast, cfg.draft_precision)?
+    let Some((q1, p1)) = integrate_leapfrog_mixed(
+        eval,
+        q,
+        p,
+        s,
+        cfg.h_fast,
+        cfg.n_fast,
+        cfg.draft_precision,
+        scratch,
+    )?
     else {
         return Ok(None);
     };
     let Some(h1) = eval_hamiltonian_fp64(eval, &q1, &p1, s)? else {
         return Ok(None);
     };
-    let sigma1 = eval_curvature_proxy(eval, &q1, s, cfg.draft_precision)?;
+    let sigma1 = eval_curvature_proxy_with_scratch(eval, &q1, s, cfg.draft_precision, scratch)?;
     if sigma1 <= cfg.tau_1 && (h1 - h0).abs() <= cfg.delta_h_1 {
         Ok(Some((q1, p1, h1, sigma1)))
     } else {
@@ -970,6 +1047,7 @@ fn check_tier1_admission<E: HvpEvaluator>(
 }
 
 /// Check whether phase-space state `(q, p)` is admitted into Tier 2 (`F_2`, assuming `not F_1`).
+#[allow(clippy::too_many_arguments)]
 fn check_tier2_admission<E: HvpEvaluator>(
     eval: &mut E,
     q: &[f64],
@@ -978,17 +1056,19 @@ fn check_tier2_admission<E: HvpEvaluator>(
     sigma0: f64,
     s: &[f64],
     cfg: &SpatialJitKmConfig,
+    scratch: &mut SpatialJitScratch,
 ) -> Result<Option<TierAdmission>, OracleError> {
     if sigma0 > cfg.tau_2 {
         return Ok(None);
     }
-    let Some((q2, p2)) = integrate_leapfrog_fp64(eval, q, p, s, cfg.h_mid, cfg.n_mid)? else {
+    let Some((q2, p2)) = integrate_leapfrog_fp64(eval, q, p, s, cfg.h_mid, cfg.n_mid, scratch)?
+    else {
         return Ok(None);
     };
     let Some(h2) = eval_hamiltonian_fp64(eval, &q2, &p2, s)? else {
         return Ok(None);
     };
-    let sigma2 = eval_curvature_proxy(eval, &q2, s, cfg.draft_precision)?;
+    let sigma2 = eval_curvature_proxy_with_scratch(eval, &q2, s, cfg.draft_precision, scratch)?;
     if sigma2 <= cfg.tau_2 && (h2 - h0).abs() <= cfg.delta_h_2 {
         Ok(Some((q2, p2, h2, sigma2)))
     } else {
@@ -1007,7 +1087,6 @@ fn check_tier2_admission<E: HvpEvaluator>(
 ///
 /// # Errors
 /// Returns [`OracleError`] on fatal target evaluation failures.
-#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 pub fn spatial_jit_km_step<E: HvpEvaluator>(
     eval: &mut E,
     q: &[f64],
@@ -1035,6 +1114,21 @@ pub fn spatial_jit_km_step<E: HvpEvaluator>(
             actual: s.len(),
         });
     }
+    let mut scratch = SpatialJitScratch::new(dim);
+    spatial_jit_km_step_with_scratch(eval, q, p, s, cfg, substream, &mut scratch)
+}
+
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn spatial_jit_km_step_with_scratch<E: HvpEvaluator>(
+    eval: &mut E,
+    q: &[f64],
+    p: &[f64],
+    s: &[f64],
+    cfg: &SpatialJitKmConfig,
+    substream: &mut Substream,
+    scratch: &mut SpatialJitScratch,
+) -> Result<SpatialJitStepOutcome, OracleError> {
+    let dim = q.len();
     let Some(h0) = eval_hamiltonian_fp64(eval, q, p, s)? else {
         // Current state outside support/non-finite: bounce momentum and refresh.
         let mut p_next = vec![0.0; dim];
@@ -1054,16 +1148,16 @@ pub fn spatial_jit_km_step<E: HvpEvaluator>(
         });
     };
 
-    let sigma0 = eval_curvature_proxy(eval, q, s, cfg.draft_precision)?;
+    let sigma0 = eval_curvature_proxy_with_scratch(eval, q, s, cfg.draft_precision, scratch)?;
 
     // 1. Try Tier 1 (F_1: low-precision force / fp64-state leapfrog)
     let (forward_tier, reverse_tier, q_prop, p_prop, log_anchor_ratio, log_accept_ratio) =
         if let Some((q1, p1, h1, sigma1)) =
-            check_tier1_admission(eval, q, p, h0, sigma0, s, cfg)?
+            check_tier1_admission(eval, q, p, h0, sigma0, s, cfg, scratch)?
         {
             let neg_p1: Vec<f64> = p1.iter().map(|&x| -x).collect();
             let rev_in_t1 = if cfg.strict_tier1_reverse_check {
-                check_tier1_admission(eval, &q1, &neg_p1, h1, sigma1, s, cfg)?.is_some()
+                check_tier1_admission(eval, &q1, &neg_p1, h1, sigma1, s, cfg, scratch)?.is_some()
             } else {
                 true
             };
@@ -1079,7 +1173,9 @@ pub fn spatial_jit_km_step<E: HvpEvaluator>(
             } else {
                 // Rare floating-point bf16-cell boundary mismatch: reject immediately.
                 let rev_tier =
-                    if check_tier2_admission(eval, &q1, &neg_p1, h1, sigma1, s, cfg)?.is_some() {
+                    if check_tier2_admission(eval, &q1, &neg_p1, h1, sigma1, s, cfg, scratch)?
+                        .is_some()
+                    {
                         SpatialTier::Tier2MidFp64
                     } else {
                         SpatialTier::Tier3StiffKrylovMagnus
@@ -1094,34 +1190,31 @@ pub fn spatial_jit_km_step<E: HvpEvaluator>(
                 )
             }
         } else if let Some((q2, p2, h2, sigma2)) =
-            check_tier2_admission(eval, q, p, h0, sigma0, s, cfg)?
+            check_tier2_admission(eval, q, p, h0, sigma0, s, cfg, scratch)?
         {
             // 2. Tier 2 (F_2: fp64 leapfrog) — re-verify BOTH exclusion from Tier 1 AND
             // Tier 2 admission (`delta_h_rev <= delta_h_2`, `sigma_rev <= tau_2`) so
             // floating-point boundary mismatches that escalate to Tier 3 are strictly rejected.
             let neg_p2: Vec<f64> = p2.iter().map(|&x| -x).collect();
-            let rev_tier =
-                if check_tier1_admission(eval, &q2, &neg_p2, h2, sigma2, s, cfg)?.is_some() {
-                    SpatialTier::Tier1FastMixed
-                } else if check_tier2_admission(eval, &q2, &neg_p2, h2, sigma2, s, cfg)?.is_some()
-                {
-                    SpatialTier::Tier2MidFp64
-                } else {
-                    SpatialTier::Tier3StiffKrylovMagnus
-                };
+            let rev_tier = if check_tier1_admission(
+                eval, &q2, &neg_p2, h2, sigma2, s, cfg, scratch,
+            )?
+            .is_some()
+            {
+                SpatialTier::Tier1FastMixed
+            } else if check_tier2_admission(eval, &q2, &neg_p2, h2, sigma2, s, cfg, scratch)?
+                .is_some()
+            {
+                SpatialTier::Tier2MidFp64
+            } else {
+                SpatialTier::Tier3StiffKrylovMagnus
+            };
             let log_alpha = if rev_tier == SpatialTier::Tier2MidFp64 {
                 clamp_log_accept_ratio(h0 - h2)
             } else {
                 f64::NEG_INFINITY
             };
-            (
-                SpatialTier::Tier2MidFp64,
-                rev_tier,
-                q2,
-                p2,
-                0.0,
-                log_alpha,
-            )
+            (SpatialTier::Tier2MidFp64, rev_tier, q2, p2, 0.0, log_alpha)
         } else {
             // 3. Tier 3 (S: Auxiliary-anchor Shifted Krylov-Magnus in fp64)
             let c_a = 0.5 * (cfg.n_stiff as f64) * cfg.h_stiff;
@@ -1142,25 +1235,22 @@ pub fn spatial_jit_km_step<E: HvpEvaluator>(
                 cfg.krylov_rank,
             )? && let Some(hs) = eval_hamiltonian_fp64(eval, &qs, &ps, s)?
             {
-                let log_r = anchor_log_density_ratio(
-                    &anchor,
-                    q,
-                    p,
-                    &qs,
-                    &ps,
-                    s,
-                    c_a,
-                    cfg.anchor_sigma,
-                );
+                let log_r =
+                    anchor_log_density_ratio(&anchor, q, p, &qs, &ps, s, c_a, cfg.anchor_sigma);
                 let neg_ps: Vec<f64> = ps.iter().map(|&x| -x).collect();
-                let sigma_s = eval_curvature_proxy(eval, &qs, s, cfg.draft_precision)?;
+                let sigma_s =
+                    eval_curvature_proxy_with_scratch(eval, &qs, s, cfg.draft_precision, scratch)?;
 
                 // Reverse tier-membership check: w_s MUST belong to S (neither F_1 nor F_2).
                 let rev_tier =
-                    if check_tier1_admission(eval, &qs, &neg_ps, hs, sigma_s, s, cfg)?.is_some() {
-                        SpatialTier::Tier1FastMixed
-                    } else if check_tier2_admission(eval, &qs, &neg_ps, hs, sigma_s, s, cfg)?
+                    if check_tier1_admission(eval, &qs, &neg_ps, hs, sigma_s, s, cfg, scratch)?
                         .is_some()
+                    {
+                        SpatialTier::Tier1FastMixed
+                    } else if check_tier2_admission(
+                        eval, &qs, &neg_ps, hs, sigma_s, s, cfg, scratch,
+                    )?
+                    .is_some()
                     {
                         SpatialTier::Tier2MidFp64
                     } else {
@@ -1251,15 +1341,13 @@ where
     let dim = descriptor.dim;
     cfg.validate(dim)?;
 
-    let s = cfg
-        .inv_mass_sqrt
-        .clone()
-        .unwrap_or_else(|| vec![1.0; dim]);
+    let s = cfg.inv_mass_sqrt.clone().unwrap_or_else(|| vec![1.0; dim]);
 
     let mut eval = oracle.acquire_evaluator()?;
     let mut draws_col_major = vec![0.0; cfg.n_draws * cfg.n_chains * dim];
     let mut telemetry = SpatialJitKmTelemetry::default();
     let mut e_bfmi = vec![1.0; cfg.n_chains];
+    let mut scratch = SpatialJitScratch::new(dim);
 
     for chain_idx in 0..cfg.n_chains {
         let mut init_stream = Substream::new(cfg.seed, PhaseDomain::Pilot, chain_idx as u32, 0);
@@ -1280,8 +1368,7 @@ where
 
         // Validate that the initial position lies inside target support with finite
         // log-density and gradient before running warmup or recording any draws.
-        let mut init_grad = vec![0.0; dim];
-        if !eval_grad_u_fp64(&mut eval, &q, &mut init_grad)?
+        if !eval_grad_u_fp64(&mut eval, &q, &mut scratch.grad_u)?
             || eval_hamiltonian_fp64(&mut eval, &q, &p, &s)?.is_none()
         {
             return Err(SpatialJitKmError::InitialStateOutsideSupport {
@@ -1291,9 +1378,21 @@ where
 
         // Warmup phase (isolated PhaseDomain::Pilot).
         for w in 0..cfg.n_warmup {
-            let mut step_stream =
-                Substream::new(cfg.seed, PhaseDomain::Pilot, chain_idx as u32, (w + 1) as u64);
-            let outcome = spatial_jit_km_step(&mut eval, &q, &p, &s, cfg, &mut step_stream)?;
+            let mut step_stream = Substream::new(
+                cfg.seed,
+                PhaseDomain::Pilot,
+                chain_idx as u32,
+                (w + 1) as u64,
+            );
+            let outcome = spatial_jit_km_step_with_scratch(
+                &mut eval,
+                &q,
+                &p,
+                &s,
+                cfg,
+                &mut step_stream,
+                &mut scratch,
+            )?;
             q = outcome.q_next;
             p = outcome.p_next;
         }
@@ -1301,9 +1400,21 @@ where
         // Production phase (isolated PhaseDomain::Production).
         let mut energies = Vec::with_capacity(cfg.n_draws);
         for d in 0..cfg.n_draws {
-            let mut step_stream =
-                Substream::new(cfg.seed, PhaseDomain::Production, chain_idx as u32, d as u64);
-            let outcome = spatial_jit_km_step(&mut eval, &q, &p, &s, cfg, &mut step_stream)?;
+            let mut step_stream = Substream::new(
+                cfg.seed,
+                PhaseDomain::Production,
+                chain_idx as u32,
+                d as u64,
+            );
+            let outcome = spatial_jit_km_step_with_scratch(
+                &mut eval,
+                &q,
+                &p,
+                &s,
+                cfg,
+                &mut step_stream,
+                &mut scratch,
+            )?;
             q = outcome.q_next;
             p = outcome.p_next;
 
@@ -1333,7 +1444,8 @@ where
         e_bfmi[chain_idx] = compute_e_bfmi(&energies);
     }
 
-    let diagnostics = compute_chain_diagnostics(&draws_col_major, cfg.n_draws, cfg.n_chains, dim, e_bfmi, 0);
+    let diagnostics =
+        compute_chain_diagnostics(&draws_col_major, cfg.n_draws, cfg.n_chains, dim, e_bfmi, 0);
 
     let archive = ChainDrawsArchive::new(
         cfg.n_draws,
@@ -1416,46 +1528,59 @@ pub(crate) fn compute_chain_diagnostics(
     e_bfmi: Vec<f64>,
     n_divergent: u64,
 ) -> ChainDiagnostics {
+    let per_param: Vec<(f64, RhatStatus, f64, f64, f64)> = (0..n_params)
+        .into_par_iter()
+        .map(|p| {
+            let param_offset = p * n_draws * n_chains;
+            let chain_slices: Vec<&[f64]> = (0..n_chains)
+                .map(|c| {
+                    let start = param_offset + c * n_draws;
+                    &draws_col_major[start..start + n_draws]
+                })
+                .collect();
+
+            let rhat = rank_split_rhat(&chain_slices);
+            let ess = bulk_tail_ess(&chain_slices);
+
+            let total_n = (n_draws * n_chains) as f64;
+            let param_slice = &draws_col_major[param_offset..param_offset + n_draws * n_chains];
+            let mean = param_slice.iter().sum::<f64>() / total_n;
+            let var = if n_draws * n_chains > 1 {
+                param_slice
+                    .iter()
+                    .map(|&x| (x - mean) * (x - mean))
+                    .sum::<f64>()
+                    / (total_n - 1.0)
+            } else {
+                0.0
+            };
+            let param_mcse = if ess.ess_bulk > 0.0 && var.is_finite() {
+                (var / ess.ess_bulk).sqrt()
+            } else {
+                f64::NAN
+            };
+
+            (
+                rhat.value,
+                rhat.status,
+                ess.ess_bulk,
+                ess.ess_tail,
+                param_mcse,
+            )
+        })
+        .collect();
+
     let mut split_rank_rhat = Vec::with_capacity(n_params);
     let mut rhat_status = Vec::with_capacity(n_params);
     let mut ess_bulk = Vec::with_capacity(n_params);
     let mut ess_tail = Vec::with_capacity(n_params);
     let mut mcse = Vec::with_capacity(n_params);
 
-    for p in 0..n_params {
-        let param_offset = p * n_draws * n_chains;
-        let chain_slices: Vec<&[f64]> = (0..n_chains)
-            .map(|c| {
-                let start = param_offset + c * n_draws;
-                &draws_col_major[start..start + n_draws]
-            })
-            .collect();
-
-        let rhat = rank_split_rhat(&chain_slices);
-        let ess = bulk_tail_ess(&chain_slices);
-
-        let total_n = (n_draws * n_chains) as f64;
-        let param_slice = &draws_col_major[param_offset..param_offset + n_draws * n_chains];
-        let mean = param_slice.iter().sum::<f64>() / total_n;
-        let var = if n_draws * n_chains > 1 {
-            param_slice
-                .iter()
-                .map(|&x| (x - mean) * (x - mean))
-                .sum::<f64>()
-                / (total_n - 1.0)
-        } else {
-            0.0
-        };
-        let param_mcse = if ess.ess_bulk > 0.0 && var.is_finite() {
-            (var / ess.ess_bulk).sqrt()
-        } else {
-            f64::NAN
-        };
-
-        split_rank_rhat.push(rhat.value);
-        rhat_status.push(rhat.status);
-        ess_bulk.push(ess.ess_bulk);
-        ess_tail.push(ess.ess_tail);
+    for (rhat_val, status, bulk, tail, param_mcse) in per_param {
+        split_rank_rhat.push(rhat_val);
+        rhat_status.push(status);
+        ess_bulk.push(bulk);
+        ess_tail.push(tail);
         mcse.push(param_mcse);
     }
 

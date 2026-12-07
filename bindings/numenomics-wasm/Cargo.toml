@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 numenomics-core = { path = "../../crates/numenomics-core" }
 numenomics-diag = { path = "../../crates/numenomics-diag" }
-numenomics-algo = { path = "../../crates/numenomics-algo" }
+numenomics-algo = { path = "../../crates/numenomics-algo", default-features = false }
 wasm-bindgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true

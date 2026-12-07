@@ -1,4 +1,4 @@
-//! Phase 2 WASM-clean algorithm integration tests covering Papers 05, 06, 09, and 13.
+//! Phase 2 algorithm integration tests covering Papers 05, 06, 09, and 13.
 
 #![allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 
@@ -93,7 +93,11 @@ fn crown_os_2d_quadratic_certifies_integral_and_draws_exact_samples() {
 
     // Exact i.i.d. rejection draws must match analytical mean (0.5, -0.3).
     assert_eq!(out.n_accepted, 2000);
-    assert!(out.acceptance_rate > 0.1, "acceptance rate too low: {}", out.acceptance_rate);
+    assert!(
+        out.acceptance_rate > 0.1,
+        "acceptance rate too low: {}",
+        out.acceptance_rate
+    );
     let mut sum0 = 0.0;
     let mut sum1 = 0.0;
     for i in 0..out.n_accepted {
@@ -260,7 +264,9 @@ fn fep_graph_dimension_lifting_preserves_exact_log_evidence_ratio() {
             n_draws,
             density_semantics: DensitySemantics::exact_lebesgue(),
             log_density: Box::new(move |theta: &[f64]| {
-                Ok(EvalOutcome::Finite(-half_ln_2pi - 0.5 * theta[0] * theta[0]))
+                Ok(EvalOutcome::Finite(
+                    -half_ln_2pi - 0.5 * theta[0] * theta[0],
+                ))
             }),
         },
         FepVertexSpec {
@@ -271,7 +277,8 @@ fn fep_graph_dimension_lifting_preserves_exact_log_evidence_ratio() {
             density_semantics: DensitySemantics::exact_lebesgue(),
             log_density: Box::new(move |theta: &[f64]| {
                 Ok(EvalOutcome::Finite(
-                    1.25 - 2.0 * half_ln_2pi - f64::midpoint(theta[0] * theta[0], theta[1] * theta[1]),
+                    1.25 - 2.0 * half_ln_2pi
+                        - f64::midpoint(theta[0] * theta[0], theta[1] * theta[1]),
                 ))
             }),
         },
@@ -308,8 +315,8 @@ fn stein_sos_certifies_gaussian_second_and_fourth_moments() {
         stein_p1: vec![1.0],
         abs_moment_bounds: Vec::new(), // empty => demands exact-zero dyadic residuals!
     };
-    let out = run_stein_sos(&spec_x2, &SteinSosConfig::default())
-        .expect("Stein-SOS run should succeed");
+    let out =
+        run_stein_sos(&spec_x2, &SteinSosConfig::default()).expect("Stein-SOS run should succeed");
 
     let GuaranteeLevel::Certified(cert) = out.result.guarantee() else {
         panic!(
@@ -390,7 +397,11 @@ impl PointwiseLogLikOracle for MisspecifiedGaussianOracle {
             let r = yi - th;
             log_liks.push(-0.5 * r * r * inv_v);
             scores.push(r * inv_v);
-            obs_neg_h.push(if self.degenerate_zero_curvature { 0.0 } else { inv_v });
+            obs_neg_h.push(if self.degenerate_zero_curvature {
+                0.0
+            } else {
+                inv_v
+            });
         }
         let total_h = if self.degenerate_zero_curvature {
             0.0
@@ -508,8 +519,10 @@ fn genbayes_recovers_misspecified_gaussian_weight_and_refuses_degenerate_curvatu
     assert_eq!(deg_out.status, GenBayesStatus::SingularCovariance);
     assert!(deg_out.calibrated_particles.is_none());
 
-    let ResultPayload::AuditVerdict { data: deg_data, diagnostics: deg_diag } =
-        deg_out.audit_result.payload()
+    let ResultPayload::AuditVerdict {
+        data: deg_data,
+        diagnostics: deg_diag,
+    } = deg_out.audit_result.payload()
     else {
         panic!("expected ResultPayload::AuditVerdict on degenerate input");
     };
@@ -554,7 +567,11 @@ impl IntervalBoundTarget for WideEnclosureUniformTarget {
         }
     }
 
-    fn exterior_tail_upper_bound(&self, _domain_lower: &[f64], _domain_upper: &[f64]) -> Option<f64> {
+    fn exterior_tail_upper_bound(
+        &self,
+        _domain_lower: &[f64],
+        _domain_upper: &[f64],
+    ) -> Option<f64> {
         Some(0.0)
     }
 }
@@ -575,7 +592,10 @@ fn crown_os_rejection_uses_exact_point_evaluator_not_interval_midpoint() {
         ..CrownOsConfig::default()
     };
     let out = run_crown_os(&spec, &config).expect("CROWN-OS* should succeed");
-    assert!(matches!(out.evidence_result.guarantee(), GuaranteeLevel::Certified(_)));
+    assert!(matches!(
+        out.evidence_result.guarantee(),
+        GuaranteeLevel::Certified(_)
+    ));
     assert_eq!(out.n_accepted, 10_000);
     let mean = out.accepted_samples.iter().sum::<f64>() / (out.n_accepted as f64);
     // Previously this returned ~0.5815 (exp(x) bias from interval midpoint); must now be ~0.5!
@@ -749,7 +769,9 @@ fn fep_graph_enforces_semantics_validates_inputs_and_routes_proportional_to_tier
                 },
                 ..DensitySemantics::exact_lebesgue()
             },
-            log_density: Box::new(move |t: &[f64]| Ok(EvalOutcome::Finite(-half_ln_2pi - 0.5 * t[0] * t[0]))),
+            log_density: Box::new(move |t: &[f64]| {
+                Ok(EvalOutcome::Finite(-half_ln_2pi - 0.5 * t[0] * t[0]))
+            }),
         },
         FepVertexSpec {
             id: "B".to_owned(),
@@ -762,7 +784,9 @@ fn fep_graph_enforces_semantics_validates_inputs_and_routes_proportional_to_tier
                 },
                 ..DensitySemantics::exact_lebesgue()
             },
-            log_density: Box::new(move |t: &[f64]| Ok(EvalOutcome::Finite(-half_ln_2pi - 0.5 * t[0] * t[0]))),
+            log_density: Box::new(move |t: &[f64]| {
+                Ok(EvalOutcome::Finite(-half_ln_2pi - 0.5 * t[0] * t[0]))
+            }),
         },
     ];
     let sem_err = run_fep_graph(
@@ -791,8 +815,12 @@ fn fep_graph_enforces_semantics_validates_inputs_and_routes_proportional_to_tier
         lift_df: 0.0,
         ..FepGraphConfig::default()
     };
-    let df_err = run_fep_graph(&mut mismatched_rel, &[FepEdgeSpec { u: 0, v: 1 }], &bad_df_cfg)
-        .expect_err("lift_df <= 0 MUST be rejected");
+    let df_err = run_fep_graph(
+        &mut mismatched_rel,
+        &[FepEdgeSpec { u: 0, v: 1 }],
+        &bad_df_cfg,
+    )
+    .expect_err("lift_df <= 0 MUST be rejected");
     assert!(matches!(df_err, FepError::InvalidInput { .. }));
 
     let dup_draws: Vec<f64> = (0..200).map(|_| rng.normal_f64()).collect();
@@ -830,7 +858,9 @@ fn fep_graph_enforces_semantics_validates_inputs_and_routes_proportional_to_tier
             draws: &draws,
             n_draws: 100,
             density_semantics: DensitySemantics::exact_lebesgue(),
-            log_density: Box::new(move |t: &[f64]| Ok(EvalOutcome::Finite(-half_ln_2pi - 0.5 * t[0] * t[0]))),
+            log_density: Box::new(move |t: &[f64]| {
+                Ok(EvalOutcome::Finite(-half_ln_2pi - 0.5 * t[0] * t[0]))
+            }),
         },
         FepVertexSpec {
             id: "P1".to_owned(),
@@ -923,10 +953,16 @@ fn genbayes_p1_regressions_mbar_identifiability_uniform_psis_hc2_hac_and_nan_gua
     let sum_y2: f64 = y_well.iter().map(|&v| v * v).sum();
     let n_draws = 800_usize;
     let mut draw_rng = Substream::new(602, PhaseDomain::Production, 0, 0);
-    let mut draws_well: Vec<f64> = (0..n_draws).map(|_| post_sd * draw_rng.normal_f64()).collect();
+    let mut draws_well: Vec<f64> = (0..n_draws)
+        .map(|_| post_sd * draw_rng.normal_f64())
+        .collect();
     // Standardize draws so empirical posterior variance equals exact 1/post_prec => R(1.0) == 1.0!
     let d_mean = draws_well.iter().sum::<f64>() / (n_draws as f64);
-    let d_var = draws_well.iter().map(|&v| (v - d_mean).powi(2)).sum::<f64>() / (n_draws as f64);
+    let d_var = draws_well
+        .iter()
+        .map(|&v| (v - d_mean).powi(2))
+        .sum::<f64>()
+        / (n_draws as f64);
     let d_scale = ((1.0 / post_prec) / d_var).sqrt();
     for th in &mut draws_well {
         *th = (*th - d_mean) * d_scale;

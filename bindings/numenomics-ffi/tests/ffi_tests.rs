@@ -22,11 +22,11 @@ use numenomics_ffi::{
     NUMENOMICS_AFFINITY_CALLER_THREAD_ONLY, NUMENOMICS_AFFINITY_CONCURRENT_WORKERS,
     NUMENOMICS_ERR_MALFORMED_VTABLE, NUMENOMICS_ERR_RETAIN_FAILED, NUMENOMICS_ERR_WRONG_THREAD,
     NUMENOMICS_EVAL_OK, NUMENOMICS_MEASURE_LEBESGUE, NUMENOMICS_NORM_EXACT,
-    NUMENOMICS_NORM_UNNORMALIZED, NUMENOMICS_OK, NumenomicsBufferView,
-    NumenomicsError, NumenomicsOracle, NumenomicsOracleVTable, NumenomicsResult,
-    buffer_view_from_arc, numenomics_buffer_view_release, numenomics_error_code,
-    numenomics_error_free, numenomics_error_message, numenomics_oracle_free,
-    numenomics_oracle_register, numenomics_result_diagnostics_json, numenomics_result_draws_strong_count,
+    NUMENOMICS_NORM_UNNORMALIZED, NUMENOMICS_OK, NumenomicsBufferView, NumenomicsError,
+    NumenomicsOracle, NumenomicsOracleVTable, NumenomicsResult, buffer_view_from_arc,
+    numenomics_buffer_view_release, numenomics_error_code, numenomics_error_free,
+    numenomics_error_message, numenomics_oracle_free, numenomics_oracle_register,
+    numenomics_result_diagnostics_json, numenomics_result_draws_strong_count,
     numenomics_result_draws_view, numenomics_result_free, numenomics_run_importance,
     numenomics_run_nuts, numenomics_string_free,
 };
@@ -155,7 +155,8 @@ fn end_to_end_foreign_callback_nuts_and_importance() {
     let mut oracle: *mut NumenomicsOracle = ptr::null_mut();
     let mut err: *mut NumenomicsError = ptr::null_mut();
     // SAFETY: Valid pointers for registration.
-    let status = unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
+    let status =
+        unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
     assert_eq!(status, NUMENOMICS_OK);
     assert!(err.is_null());
     assert!(!oracle.is_null());
@@ -165,17 +166,8 @@ fn end_to_end_foreign_callback_nuts_and_importance() {
     // Run NUTS (2 chains, 80 warmup, 120 draws)
     let mut nuts_res: *mut NumenomicsResult = ptr::null_mut();
     // SAFETY: Valid oracle and output pointers.
-    let status = unsafe {
-        numenomics_run_nuts(
-            oracle,
-            2,
-            80,
-            120,
-            42,
-            &raw mut nuts_res,
-            &raw mut err,
-        )
-    };
+    let status =
+        unsafe { numenomics_run_nuts(oracle, 2, 80, 120, 42, &raw mut nuts_res, &raw mut err) };
     assert_eq!(status, NUMENOMICS_OK);
     assert!(err.is_null());
     assert!(!nuts_res.is_null());
@@ -226,7 +218,8 @@ fn end_to_end_foreign_callback_nuts_and_importance() {
     // Run Importance Sampling
     let mut is_res: *mut NumenomicsResult = ptr::null_mut();
     // SAFETY: Valid oracle and output pointers.
-    let status = unsafe { numenomics_run_importance(oracle, 400, 99, &raw mut is_res, &raw mut err) };
+    let status =
+        unsafe { numenomics_run_importance(oracle, 400, 99, &raw mut is_res, &raw mut err) };
     assert_eq!(status, NUMENOMICS_OK);
     assert!(!is_res.is_null());
 
@@ -309,8 +302,14 @@ fn buffer_view_outlives_result_free_and_arc_drops_once() {
     // Both views must still be completely valid and readable!
     // SAFETY: Both views own independent Arc clones.
     unsafe {
-        assert_eq!(std::slice::from_raw_parts(view1.ptr, 60), expected.as_slice());
-        assert_eq!(std::slice::from_raw_parts(view2.ptr, 60), expected.as_slice());
+        assert_eq!(
+            std::slice::from_raw_parts(view1.ptr, 60),
+            expected.as_slice()
+        );
+        assert_eq!(
+            std::slice::from_raw_parts(view2.ptr, 60),
+            expected.as_slice()
+        );
     }
 
     // Release view1; view2 must remain valid.
@@ -319,7 +318,10 @@ fn buffer_view_outlives_result_free_and_arc_drops_once() {
         numenomics_buffer_view_release(&raw mut view1);
         assert!(view1.ptr.is_null());
         assert!(view1.owner.is_null());
-        assert_eq!(std::slice::from_raw_parts(view2.ptr, 60), expected.as_slice());
+        assert_eq!(
+            std::slice::from_raw_parts(view2.ptr, 60),
+            expected.as_slice()
+        );
         // Release view2 (and verify double-release is a safe no-op).
         numenomics_buffer_view_release(&raw mut view2);
         numenomics_buffer_view_release(&raw mut view2);
@@ -464,8 +466,9 @@ fn wrong_thread_eval_and_free_return_wrong_thread() {
 
         // 1. Wrong-thread NUTS evaluation must fail with NUMENOMICS_ERR_WRONG_THREAD.
         // SAFETY: Testing runtime wrong-thread rejection; oracle remains live on main thread.
-        let eval_status =
-            unsafe { numenomics_run_nuts(foreign_oracle, 1, 5, 5, 1, &raw mut res, &raw mut t_err) };
+        let eval_status = unsafe {
+            numenomics_run_nuts(foreign_oracle, 1, 5, 5, 1, &raw mut res, &raw mut t_err)
+        };
         assert_eq!(eval_status, NUMENOMICS_ERR_WRONG_THREAD);
         assert!(res.is_null());
         let (code, _) = read_and_free_error(t_err);
@@ -473,8 +476,9 @@ fn wrong_thread_eval_and_free_return_wrong_thread() {
 
         // 2. Wrong-thread Importance evaluation must also fail with NUMENOMICS_ERR_WRONG_THREAD.
         // SAFETY: Testing runtime wrong-thread rejection.
-        let is_status =
-            unsafe { numenomics_run_importance(foreign_oracle, 10, 1, &raw mut res, &raw mut t_err) };
+        let is_status = unsafe {
+            numenomics_run_importance(foreign_oracle, 10, 1, &raw mut res, &raw mut t_err)
+        };
         assert_eq!(is_status, NUMENOMICS_ERR_WRONG_THREAD);
         read_and_free_error(t_err);
 
@@ -633,12 +637,26 @@ fn any_thread_serialized_prevents_concurrent_callback_overlap_across_four_thread
             let rc = if tid % 2 == 0 {
                 // SAFETY: `AnyThreadSerialized` oracle is safe to invoke concurrently across OS threads.
                 unsafe {
-                    numenomics_run_nuts(shared_oracle, 1, 15, 20, 100 + tid, &raw mut res, &raw mut t_err)
+                    numenomics_run_nuts(
+                        shared_oracle,
+                        1,
+                        15,
+                        20,
+                        100 + tid,
+                        &raw mut res,
+                        &raw mut t_err,
+                    )
                 }
             } else {
                 // SAFETY: `AnyThreadSerialized` oracle is safe to invoke concurrently across OS threads.
                 unsafe {
-                    numenomics_run_importance(shared_oracle, 64, 200 + tid, &raw mut res, &raw mut t_err)
+                    numenomics_run_importance(
+                        shared_oracle,
+                        64,
+                        200 + tid,
+                        &raw mut res,
+                        &raw mut t_err,
+                    )
                 }
             };
             assert_eq!(rc, NUMENOMICS_OK, "thread {tid} run failed");

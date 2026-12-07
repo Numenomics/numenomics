@@ -1,8 +1,12 @@
-//! Shared WASM-clean numerical, linear-algebra, and provenance utilities.
+//! Shared numerical, linear-algebra, and provenance utilities (native Rust; portable to `wasm32`).
 
 use core::f64::consts::PI;
 
-use faer::{Mat, Side};
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::{Mat, Par, Spec};
 use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{NormalizationProvenance, OracleDescriptor};
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
@@ -79,6 +83,24 @@ pub(crate) fn sample_chi2(df: f64, rng: &mut Substream) -> f64 {
     2.0 * sample_gamma(0.5 * df, rng)
 }
 
+/// Precomputed Gaussian log-normalizer `-d * 0.5 * ln(2 * pi) - sum_i ln(scale_i)`.
+#[must_use]
+pub(crate) fn diag_gaussian_log_norm(scale: &[f64]) -> f64 {
+    scale.iter().map(|&si| -HALF_LN_2PI - si.ln()).sum()
+}
+
+/// Precomputed multivariate Student-`t(df, mean, Sigma)` log-normalizer given `log|det L|`
+/// where `Sigma = L L^T` (or `-log|det L_prec|` when `Sigma = (L_prec L_prec^T)^{-1}`).
+#[allow(clippy::cast_precision_loss)]
+#[must_use]
+pub(crate) fn mvt_log_norm(dim: usize, df: f64, log_det_l_cov: f64) -> f64 {
+    let d_f = dim as f64;
+    lgamma_pos(f64::midpoint(df, d_f))
+        - lgamma_pos(0.5 * df)
+        - 0.5 * d_f * (df * PI).ln()
+        - log_det_l_cov
+}
+
 /// Exact log-density of multivariate Gaussian `N(mean, diag(scale^2))`.
 #[must_use]
 pub(crate) fn diag_gaussian_log_density(x: &[f64], mean: &[f64], scale: &[f64]) -> f64 {
@@ -91,7 +113,7 @@ pub(crate) fn diag_gaussian_log_density(x: &[f64], mean: &[f64], scale: &[f64]) 
 }
 
 /// Exact log-density of multivariate Student-`t(df, mean, diag(scale^2))` (elliptical multivariate `t`).
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, dead_code)]
 #[must_use]
 pub(crate) fn diag_mvt_log_density(x: &[f64], mean: &[f64], scale: &[f64], df: f64) -> f64 {
     let d = x.len() as f64;
@@ -145,7 +167,7 @@ pub(crate) fn stabilized_cholesky(a: &Mat<f64>) -> Option<(Mat<f64>, f64)> {
     }
     let mut jitter = 0.0;
     for attempt in 0..10 {
-        let candidate = if attempt == 0 {
+        let mut candidate = if attempt == 0 {
             a.clone()
         } else {
             let mut m = a.clone();
@@ -154,19 +176,31 @@ pub(crate) fn stabilized_cholesky(a: &Mat<f64>) -> Option<(Mat<f64>, f64)> {
             }
             m
         };
-        if let Ok(llt) = candidate.llt(Side::Lower) {
-            let l_ref = llt.L();
+        let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+            n,
+            Par::Seq,
+            Spec::default(),
+        ));
+        if cholesky_in_place(
+            candidate.as_mut(),
+            LltRegularization::default(),
+            Par::Seq,
+            MemStack::new(&mut mem),
+            Spec::default(),
+        )
+        .is_ok()
+        {
             let mut l_mat = Mat::zeros(n, n);
             let mut log_det = 0.0;
             for i in 0..n {
-                let diag = l_ref[(i, i)];
+                let diag = candidate[(i, i)];
                 if !diag.is_finite() || diag <= 0.0 {
                     log_det = f64::NAN;
                     break;
                 }
                 log_det += 2.0 * diag.ln();
                 for j in 0..=i {
-                    l_mat[(i, j)] = l_ref[(i, j)];
+                    l_mat[(i, j)] = candidate[(i, j)];
                 }
             }
             if log_det.is_finite() {
@@ -178,27 +212,44 @@ pub(crate) fn stabilized_cholesky(a: &Mat<f64>) -> Option<(Mat<f64>, f64)> {
     None
 }
 
+/// Solve lower-triangular `L y = b` in-place (overwriting `buf` with `y`).
+#[allow(clippy::many_single_char_names)]
+pub(crate) fn solve_lower_in_place(l: &Mat<f64>, buf: &mut [f64]) {
+    let n = buf.len();
+    for i in 0..n {
+        let mut s = buf[i];
+        for j in 0..i {
+            s -= l[(i, j)] * buf[j];
+        }
+        buf[i] = s / l[(i, i)];
+    }
+}
+
+/// Solve upper-triangular transpose `L^T x = y` in-place (overwriting `buf` with `x`).
+#[allow(clippy::many_single_char_names)]
+pub(crate) fn solve_upper_transpose_in_place(l: &Mat<f64>, buf: &mut [f64]) {
+    let n = buf.len();
+    for i in (0..n).rev() {
+        let mut s = buf[i];
+        for j in (i + 1)..n {
+            s -= l[(j, i)] * buf[j];
+        }
+        buf[i] = s / l[(i, i)];
+    }
+}
+
+/// Solve `L L^T x = b` in-place given lower-triangular Cholesky factor `L` (overwriting `buf` with `x`).
+#[inline]
+pub(crate) fn solve_chol_in_place(l: &Mat<f64>, buf: &mut [f64]) {
+    solve_lower_in_place(l, buf);
+    solve_upper_transpose_in_place(l, buf);
+}
+
 /// Solve `L L^T x = b` given lower-triangular Cholesky factor `L`.
 #[must_use]
-#[allow(clippy::many_single_char_names)]
 pub(crate) fn solve_chol_vec(l: &Mat<f64>, b: &[f64]) -> Vec<f64> {
-    let n = b.len();
-    let mut y = vec![0.0; n];
-    for i in 0..n {
-        let mut s = b[i];
-        for j in 0..i {
-            s -= l[(i, j)] * y[j];
-        }
-        y[i] = s / l[(i, i)];
-    }
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut s = y[i];
-        for j in (i + 1)..n {
-            s -= l[(j, i)] * x[j];
-        }
-        x[i] = s / l[(i, i)];
-    }
+    let mut x = b.to_vec();
+    solve_chol_in_place(l, &mut x);
     x
 }
 
@@ -207,13 +258,13 @@ pub(crate) fn solve_chol_vec(l: &Mat<f64>, b: &[f64]) -> Vec<f64> {
 pub(crate) fn invert_precision_chol(l_prec: &Mat<f64>) -> Option<(Mat<f64>, Mat<f64>)> {
     let n = l_prec.nrows();
     let mut cov = Mat::zeros(n, n);
-    let mut e = vec![0.0; n];
+    let mut col_buf = vec![0.0; n];
     for col in 0..n {
-        e.fill(0.0);
-        e[col] = 1.0;
-        let sol = solve_chol_vec(l_prec, &e);
+        col_buf.fill(0.0);
+        col_buf[col] = 1.0;
+        solve_chol_in_place(l_prec, &mut col_buf);
         for row in 0..n {
-            cov[(row, col)] = sol[row];
+            cov[(row, col)] = col_buf[row];
         }
     }
     // Symmetrize numerically.

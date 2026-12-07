@@ -239,7 +239,8 @@ impl BridgeStanOracle {
     /// Returns [`BridgeStanError`] if the library cannot be loaded, ABI version mismatches,
     /// configuration is invalid, or worker discovery/handshake fails.
     pub fn open(config: BridgeStanConfig) -> Result<Self, BridgeStanError> {
-        let normalization = resolve_normalization(config.propto, config.normalization_attestation.as_ref())?;
+        let normalization =
+            resolve_normalization(config.propto, config.normalization_attestation.as_ref())?;
         let canonical_path = std::fs::canonicalize(&config.library_path)
             .unwrap_or_else(|_| config.library_path.clone());
 
@@ -292,8 +293,9 @@ impl BridgeStanOracle {
                     };
 
                     // Verify handshake eagerly at open time so broken workers fail fast.
-                    let _probe_worker = WorkerClient::spawn(worker_binary.clone(), handshake.clone())
-                        .map_err(|e| BridgeStanError::Worker(e.to_string()))?;
+                    let _probe_worker =
+                        WorkerClient::spawn(worker_binary.clone(), handshake.clone())
+                            .map_err(|e| BridgeStanError::Worker(e.to_string()))?;
 
                     (
                         OracleBackend::WorkerPool {
@@ -481,7 +483,10 @@ impl fmt::Debug for BridgeStanEvaluator {
             .field("dim", &self.dim)
             .field("constrained_dim", &self.constrained_dim)
             .field("gq_seed", &self.gq_seed)
-            .field("is_worker", &matches!(self.inner, EvaluatorBackend::Worker(_)))
+            .field(
+                "is_worker",
+                &matches!(self.inner, EvaluatorBackend::Worker(_)),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -734,11 +739,12 @@ impl HessianEvaluator for BridgeStanEvaluator {
         grad_out: &mut [f64],
         hessian_out: &mut [f64],
     ) -> Result<EvalOutcome<f64>, OracleError> {
-        let hess_len = self.dim.checked_mul(self.dim).ok_or_else(|| {
-            OracleError::BackendFailure {
-                message: "dim * dim overflow".to_owned(),
-            }
-        })?;
+        let hess_len =
+            self.dim
+                .checked_mul(self.dim)
+                .ok_or_else(|| OracleError::BackendFailure {
+                    message: "dim * dim overflow".to_owned(),
+                })?;
         check_len(theta.len(), self.dim)?;
         check_len(grad_out.len(), self.dim)?;
         check_len(hessian_out.len(), hess_len)?;
@@ -789,11 +795,12 @@ impl BatchLogDensityEvaluator for BridgeStanEvaluator {
         n_states: usize,
         lps_out: &mut [EvalOutcome<f64>],
     ) -> Result<(), OracleError> {
-        let expected_flat = n_states.checked_mul(self.dim).ok_or_else(|| {
-            OracleError::BackendFailure {
-                message: "n_states * dim overflow".to_owned(),
-            }
-        })?;
+        let expected_flat =
+            n_states
+                .checked_mul(self.dim)
+                .ok_or_else(|| OracleError::BackendFailure {
+                    message: "n_states * dim overflow".to_owned(),
+                })?;
         check_len(states_flat.len(), expected_flat)?;
         check_len(lps_out.len(), n_states)?;
 

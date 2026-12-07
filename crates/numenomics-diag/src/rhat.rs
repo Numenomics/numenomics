@@ -23,35 +23,22 @@ pub struct RhatResult {
     pub status: RhatStatus,
 }
 
-/// Split each chain in half (dropping the middle draw if odd length) into `2 * M` chains of length `S`.
-fn split_chains<'a>(chains: &'a [&'a [f64]]) -> Vec<&'a [f64]> {
-    let n = chains[0].len();
-    let half = n / 2;
-    let second_start = n - half;
-    let mut out = Vec::with_capacity(chains.len() * 2);
-    for chain in chains {
-        out.push(&chain[..half]);
-        out.push(&chain[second_start..]);
-    }
-    out
-}
-
-/// Classic split-`Rhat` on already-transformed equal-length split chains.
+/// Classic split-`Rhat` on flat row-major equal-length split chains
+/// (`m` chains of length `n`, stored contiguously as `flat[c * n..(c + 1) * n]`).
 #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
-fn split_rhat_raw(split: &[Vec<f64>]) -> f64 {
-    let m = split.len();
-    let n = split[0].len();
+fn split_rhat_raw(flat: &[f64], m: usize, n: usize) -> f64 {
+    debug_assert_eq!(flat.len(), m * n);
     let m_f = m as f64;
     let n_f = n as f64;
 
     let mut chain_means = Vec::with_capacity(m);
-    let mut chain_vars = Vec::with_capacity(m);
+    let mut sum_vars = 0.0;
 
-    for ch in split {
+    for ch in flat.chunks_exact(n) {
         let mean = ch.iter().sum::<f64>() / n_f;
         let var = ch.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n_f - 1.0);
         chain_means.push(mean);
-        chain_vars.push(var);
+        sum_vars += var;
     }
 
     let grand_mean = chain_means.iter().sum::<f64>() / m_f;
@@ -61,7 +48,7 @@ fn split_rhat_raw(split: &[Vec<f64>]) -> f64 {
             .map(|&mu| (mu - grand_mean) * (mu - grand_mean))
             .sum::<f64>()
         / (m_f - 1.0);
-    let w = chain_vars.iter().sum::<f64>() / m_f;
+    let w = sum_vars / m_f;
 
     if w == 0.0 {
         if b == 0.0 {
@@ -122,32 +109,32 @@ pub fn rank_split_rhat(chains: &[&[f64]]) -> RhatResult {
         };
     }
 
-    let splits = split_chains(chains);
-    let m = splits.len();
-    let s = splits[0].len();
+    let n = chains[0].len();
+    let half = n / 2;
+    let second_start = n - half;
+    let m = chains.len() * 2;
 
-    // Flatten split draws for global rank normalization.
-    let mut flat = Vec::with_capacity(m * s);
-    for ch in &splits {
-        flat.extend_from_slice(ch);
+    // Flatten split draws directly for global rank normalization (dropping middle draw if odd).
+    let mut flat = Vec::with_capacity(m * half);
+    for ch in chains {
+        flat.extend_from_slice(&ch[..half]);
+        flat.extend_from_slice(&ch[second_start..]);
     }
 
-    // 1. Bulk rank-normalized split-Rhat
+    // 1. Bulk rank-normalized split-Rhat (flat layout, zero Vec<Vec<f64>> copies)
     let z_bulk = rank_normalize(&flat);
-    let bulk_chains: Vec<Vec<f64>> = (0..m).map(|i| z_bulk[i * s..(i + 1) * s].to_vec()).collect();
-    let rhat_bulk = split_rhat_raw(&bulk_chains);
+    let rhat_bulk = split_rhat_raw(&z_bulk, m, half);
 
     // 2. Folded rank-normalized split-Rhat on |x - median(x)|.
     // Scale both terms by 0.5 before subtracting so extreme finite inputs (f64::MAX / -f64::MAX)
     // never overflow to INFINITY; rank order is strictly preserved under positive scaling.
     let med = median(&flat);
     let half_med = med * 0.5;
-    let folded_flat: Vec<f64> = flat.iter().map(|&x| (x * 0.5 - half_med).abs()).collect();
-    let z_folded = rank_normalize(&folded_flat);
-    let folded_chains: Vec<Vec<f64>> = (0..m)
-        .map(|i| z_folded[i * s..(i + 1) * s].to_vec())
-        .collect();
-    let rhat_folded = split_rhat_raw(&folded_chains);
+    for x in &mut flat {
+        *x = (*x * 0.5 - half_med).abs();
+    }
+    let z_folded = rank_normalize(&flat);
+    let rhat_folded = split_rhat_raw(&z_folded, m, half);
 
     let value = if rhat_bulk.is_infinite() || rhat_folded.is_infinite() {
         f64::INFINITY

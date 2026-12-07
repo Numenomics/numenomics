@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A new push to a pull request cancels its older run. Push runs on main share
+# one non-cancelling group so every merged run completes and saves caches.
+# A manual dispatch gets its own group.
+concurrency:
+  group: ci-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  # Separate from Build & test so a format or lint error fails quickly
+  # instead of after the full test run.
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy (workspace)
+        run: cargo clippy --locked --workspace --all-targets
+      - name: Clippy (numenomics-gpu vulkan)
+        run: cargo clippy --locked -p numenomics-gpu --features vulkan --all-targets
+
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d92bbbb03544f480ed5c7ba4b54020e4ed2c4f65 # 1.89.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check MSRV
+        run: cargo check --locked --workspace --all-targets
+
+  build-test:
+    name: Build & test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Test numenomics-algo (no default features)
+        run: cargo test --locked -p numenomics-algo --no-default-features
+      - name: Test numenomics-gpu (vulkan)
+        run: cargo test --locked -p numenomics-gpu --features vulkan
+      - name: Run example (nuts_custom_oracle)
+        run: cargo run --locked -p numenomics-engine --example nuts_custom_oracle
+      - name: Run example (algorithms_tour)
+        run: cargo run --locked -p numenomics-engine --example algorithms_tour
+
+  wasm:
+    name: WASM
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Install wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check core and diag (wasm32)
+        run: cargo check --locked --target wasm32-unknown-unknown -p numenomics-core -p numenomics-diag
+      - name: Check algo without default features (wasm32)
+        run: cargo check --locked --target wasm32-unknown-unknown -p numenomics-algo --no-default-features
+      - name: Check numenomics-wasm (wasm32)
+        run: cargo check --locked --target wasm32-unknown-unknown -p numenomics-wasm
+
+  # Standalone binding manifests are excluded from the root workspace so root
+  # commands do not require libpython or libR, and do not track their own Cargo.lock.
+  bindings:
+    name: Bindings
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            bindings/numenomics-py -> bindings/numenomics-py/target
+            bindings/numenomics-r/src/rust -> bindings/numenomics-r/src/rust/target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check Python binding (numenomics-py)
+        run: cargo check --manifest-path bindings/numenomics-py/Cargo.toml
+      - name: Check R binding (numenomics-r)
+        run: cargo check --manifest-path bindings/numenomics-r/src/rust/Cargo.toml
+
+  # The ruleset requires this job by its name, `Check`, so adding, splitting
+  # or renaming the jobs above needs no ruleset change. Add every new job to
+  # `needs`. It runs with always() and fails unless every job succeeded:
+  # GitHub reports a skipped required check as passing, so a cancelled or
+  # skipped job must still fail this one.
+  check:
+    name: Check
+    if: ${{ always() }}
+    needs: [lint, msrv, build-test, wasm, bindings]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success")' > /dev/null

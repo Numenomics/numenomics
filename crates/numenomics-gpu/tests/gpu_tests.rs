@@ -67,7 +67,9 @@ fn webgpu_hard_rejects_fp64_and_mixed_fp64_verify() {
         BatchedDeviceBuffer::new(ExecutionDevice::gpu_webgpu(), 8, 4, BufferDtype::Fp64),
         Err(GpuError::Fp64UnsupportedOnWebGpu)
     );
-    assert!(BatchedDeviceBuffer::new(ExecutionDevice::gpu_webgpu(), 8, 4, BufferDtype::Fp32).is_ok());
+    assert!(
+        BatchedDeviceBuffer::new(ExecutionDevice::gpu_webgpu(), 8, 4, BufferDtype::Fp32).is_ok()
+    );
     assert_eq!(
         DeviceKernelTarget::WebGpuDraftOnly
             .execution_device()
@@ -158,7 +160,10 @@ fn bf16_round_to_nearest_even_is_bit_exact() {
     let half_ulp = 2.0_f64.powi(-8);
 
     // 1.0 has even LSB (0): 1.0 + half_ulp ties to even -> 1.0.
-    assert_eq!(round_f64_to_bf16_f64(1.0 + half_ulp).to_bits(), 1.0_f64.to_bits());
+    assert_eq!(
+        round_f64_to_bf16_f64(1.0 + half_ulp).to_bits(),
+        1.0_f64.to_bits()
+    );
     // Strictly above half_ulp (even by 1 f64 ULP = 2^-52, avoiding f32 double-rounding!): rounds up to 1.0 + ulp.
     assert_eq!(
         round_f64_to_bf16_f64(1.0 + half_ulp + 2.0_f64.powi(-52)).to_bits(),
@@ -187,9 +192,8 @@ fn bf16_round_to_nearest_even_is_bit_exact() {
     assert_eq!(bf16_bits_to_f64(0x3F80).to_bits(), 1.0_f64.to_bits());
 
     // BatchedDeviceBuffer EmulatedBf16 matches round_f64_to_bf16_f64 bit-for-bit.
-    let mut buf =
-        BatchedDeviceBuffer::new(ExecutionDevice::cpu(), 2, 3, BufferDtype::EmulatedBf16)
-            .expect("emulated bf16 buffer");
+    let mut buf = BatchedDeviceBuffer::new(ExecutionDevice::cpu(), 2, 3, BufferDtype::EmulatedBf16)
+        .expect("emulated bf16 buffer");
     let row = [1.0 + half_ulp, 1.0 + ulp + half_ulp, -core::f64::consts::PI];
     buf.write_row_f64(1, &row).expect("write row");
     let mut out = [0.0; 3];
@@ -318,9 +322,15 @@ fn paper02_auxiliary_anchor_ratio_nonzero_and_stationarity_on_correlated_gaussia
     {
         let mut eval = target.acquire_evaluator().expect("eval");
         let mut sub = Substream::new(99, PhaseDomain::Production, 0, 0);
-        let outcome =
-            spatial_jit_km_step(&mut eval, &[1.0, -0.5], &[1.2, -0.7], &[1.0, 1.0], &tier3_cfg, &mut sub)
-                .expect("tier3 step");
+        let outcome = spatial_jit_km_step(
+            &mut eval,
+            &[1.0, -0.5],
+            &[1.2, -0.7],
+            &[1.0, 1.0],
+            &tier3_cfg,
+            &mut sub,
+        )
+        .expect("tier3 step");
         assert_eq!(outcome.forward_tier, SpatialTier::Tier3StiffKrylovMagnus);
         assert!(outcome.reverse_tier_matched);
         assert!(
@@ -546,7 +556,12 @@ fn paper11_bit_for_bit_pathwise_equivalence_correlated_gaussian_and_student_t6()
     let gauss = ScalarOnlyBatchOracle {
         inner: CorrelatedGaussian::bivariate([1.0, -0.5], 0.75).expect("bivariate"),
     };
-    assert!(!gauss.descriptor().capabilities.contains(CapabilitySet::GRAD));
+    assert!(
+        !gauss
+            .descriptor()
+            .capabilities
+            .contains(CapabilitySet::GRAD)
+    );
     assert!(
         gauss
             .descriptor()
@@ -605,7 +620,9 @@ fn paper11_bit_for_bit_pathwise_equivalence_correlated_gaussian_and_student_t6()
 
     // Assert 100% BIT-FOR-BIT pathwise equivalence on every single committed draw!
     let (
-        ResultPayload::ChainDraws { data: spec_data, .. },
+        ResultPayload::ChainDraws {
+            data: spec_data, ..
+        },
         ResultPayload::ChainDraws { data: seq_data, .. },
         ResultPayload::ChainDraws {
             data: coupled_data, ..
@@ -948,8 +965,8 @@ fn paper11_unreachable_suffix_error_does_not_abort_valid_run() {
 
     let spec = run_speculative_hmc(&oracle, &device, &cfg, surr_grad)
         .expect("unreachable suffix error must not abort speculative run");
-    let seq = run_sequential_surrogate_hmc(&oracle, &device, &cfg, surr_grad)
-        .expect("sequential run");
+    let seq =
+        run_sequential_surrogate_hmc(&oracle, &device, &cfg, surr_grad).expect("sequential run");
 
     let (
         ResultPayload::ChainDraws { data: spec_d, .. },
@@ -969,6 +986,7 @@ fn paper11_unreachable_suffix_error_does_not_abort_valid_run() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn paper11_telemetry_short_window_allocation_and_divergence_tracking() {
     let target = StandardNormal::new(1);
     let device = ExecutionDevice::cpu();
@@ -990,7 +1008,10 @@ fn paper11_telemetry_short_window_allocation_and_divergence_tracking() {
     };
     let out_short = run_speculative_hmc(&target, &device, &huge_k_cfg, exact_grad)
         .expect("short run with huge lookahead_k must not over-allocate");
-    assert_eq!(out_short.telemetry.prefix_survival.planned_steps_per_unit, 1);
+    assert_eq!(
+        out_short.telemetry.prefix_survival.planned_steps_per_unit,
+        1
+    );
     assert_eq!(out_short.telemetry.prefix_survival.n_units, 1);
 
     // 2. Short terminal batch scored against its actual window (not full K=8).
@@ -1033,7 +1054,13 @@ fn paper11_telemetry_short_window_allocation_and_divergence_tracking() {
     };
     let out_straddle = run_speculative_hmc(&target, &device, &straddle_cfg, exact_grad)
         .expect("straddle batch run");
-    assert_eq!(out_straddle.telemetry.prefix_survival.planned_steps_per_unit, 2);
+    assert_eq!(
+        out_straddle
+            .telemetry
+            .prefix_survival
+            .planned_steps_per_unit,
+        2
+    );
     assert_eq!(out_straddle.telemetry.prefix_survival.n_units, 1);
 
     // 4. Divergence tracking: unstable huge step triggers |delta_h| > 1000 -> n_divergent > 0.
@@ -1048,7 +1075,8 @@ fn paper11_telemetry_short_window_allocation_and_divergence_tracking() {
         mass_diag: None,
         initial_positions: Some(vec![vec![1.0]]),
     };
-    let out_div_spec = run_speculative_hmc(&target, &device, &div_cfg, exact_grad).expect("div spec");
+    let out_div_spec =
+        run_speculative_hmc(&target, &device, &div_cfg, exact_grad).expect("div spec");
     let out_div_seq =
         run_sequential_surrogate_hmc(&target, &device, &div_cfg, exact_grad).expect("div seq");
     let (
@@ -1338,10 +1366,7 @@ fn vulkan_default_adapter_selection_prefers_hardware_shader_f64() {
     );
 
     // Prefers discrete GPU over integrated GPU when both support SHADER_F64.
-    let adapters = vec![
-        make(0, "IntegratedGpu", true),
-        make(1, "DiscreteGpu", true),
-    ];
+    let adapters = vec![make(0, "IntegratedGpu", true), make(1, "DiscreteGpu", true)];
     assert_eq!(
         select_default_vulkan_adapter(&adapters).map(|a| a.adapter_index),
         Some(1)
@@ -1372,7 +1397,10 @@ fn vulkan_adapter_probing_and_compute_pipeline_roundtrip() {
     };
 
     let adapters = enumerate_vulkan_adapters().expect("vulkan adapter enumeration must not fail");
-    println!("enumerated Vulkan adapters ({}): {adapters:?}", adapters.len());
+    println!(
+        "enumerated Vulkan adapters ({}): {adapters:?}",
+        adapters.len()
+    );
     if adapters.is_empty() {
         // Headless CI without a Vulkan ICD must return a clean VulkanUnavailable error,
         // and `probe_vulkan_device()` must fall back cleanly to CPU.

@@ -1,7 +1,7 @@
 /*
  * numenomics.h — C ABI header for libnumenomics_ffi (ABI v1)
  *
- * Strictly matches `bindings/numenomics-ffi/src/lib.rs` and `ARCHITECTURE.md` §5.2.
+ * Strictly matches `bindings/numenomics-ffi/src/lib.rs`.
  *
  * Safety contracts:
  * - Foreign callbacks MUST NOT unwind / throw / longjmp across `extern "C"`.

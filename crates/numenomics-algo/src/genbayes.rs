@@ -9,7 +9,7 @@
 //! returns [`ResultPayload::AuditVerdict`] with structured refusal reasons whenever root finding,
 //! MBAR convergence, PSIS tail diagnostics, or SPD curvature checks fail.
 //!
-//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+//! Native Rust core (optional `default-features = false` for `wasm32` with zero OS threads, I/O, or `std::time`).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -734,9 +734,7 @@ fn compute_meat_matrix(
                 return Err("ClusterCr1::cluster_ids length does not match n_obs".to_owned());
             }
             if n_obs <= dim {
-                return Err(format!(
-                    "ClusterCr1 requires n_obs ({n_obs}) > dim ({dim})"
-                ));
+                return Err(format!("ClusterCr1 requires n_obs ({n_obs}) > dim ({dim})"));
             }
             let mut unique_ids: Vec<usize> = cluster_ids.clone();
             unique_ids.sort_unstable();
@@ -878,8 +876,7 @@ fn evaluate_at_weight<O: PointwiseLogLikOracle>(
     let mut h_tot = Mat::zeros(d, d);
     for a in 0..d {
         for b in 0..d {
-            h_tot[(a, b)] =
-                w * pw.total_neg_hessian[a * d + b] + pw.prior_precision[a * d + b];
+            h_tot[(a, b)] = w * pw.total_neg_hessian[a * d + b] + pw.prior_precision[a * d + b];
         }
     }
     let Some((chol_h, _)) = strict_spd_cholesky(&h_tot, config.min_corr_eig_ratio) else {
@@ -895,14 +892,8 @@ fn evaluate_at_weight<O: PointwiseLogLikOracle>(
     };
     let h_tot_inv = invert_from_chol(&chol_h);
 
-    let j_mat = match compute_meat_matrix(
-        &pw,
-        d,
-        oracle.n_obs(),
-        w,
-        &h_tot_inv,
-        &config.meat_mode,
-    ) {
+    let j_mat = match compute_meat_matrix(&pw, d, oracle.n_obs(), w, &h_tot_inv, &config.meat_mode)
+    {
         Ok(m) => m,
         Err(msg) => {
             return Ok(PointEvalOutcome {
@@ -962,7 +953,9 @@ fn evaluate_at_weight<O: PointwiseLogLikOracle>(
                     spd_ok: false,
                     smoothed_log_weights,
                     hz_diag,
-                    failure_detail: Some("sandwich covariance is non-PD for Determinant criterion".to_owned()),
+                    failure_detail: Some(
+                        "sandwich covariance is non-PD for Determinant criterion".to_owned(),
+                    ),
                 });
             };
             ((log_det_sand - log_det_post) / (d as f64)).exp()
@@ -977,7 +970,9 @@ fn evaluate_at_weight<O: PointwiseLogLikOracle>(
             spd_ok: false,
             smoothed_log_weights,
             hz_diag,
-            failure_detail: Some(format!("non-positive or non-finite calibration ratio {ratio}")),
+            failure_detail: Some(format!(
+                "non-positive or non-finite calibration ratio {ratio}"
+            )),
         });
     }
 
@@ -994,7 +989,14 @@ fn evaluate_at_weight<O: PointwiseLogLikOracle>(
 
 /// Brent's root finder for `f(x) = 0` on bracket `[a, b]` with `f(a) * f(b) <= 0`.
 #[allow(clippy::many_single_char_names)]
-fn brent_root<F>(mut a: f64, mut b: f64, mut fa: f64, mut fb: f64, tol: f64, mut f: F) -> Option<f64>
+fn brent_root<F>(
+    mut a: f64,
+    mut b: f64,
+    mut fa: f64,
+    mut fb: f64,
+    tol: f64,
+    mut f: F,
+) -> Option<f64>
 where
     F: FnMut(f64) -> Option<f64>,
 {
@@ -1303,8 +1305,9 @@ pub fn run_genbayes<O: PointwiseLogLikOracle>(
         .filter(|pt| pt.spd_ok && pt.ratio.is_some())
         .collect();
     if valid_points.is_empty() {
-        let detail = first_spd_error
-            .unwrap_or_else(|| "non-PD or singular covariance/curvature on all grid points".to_owned());
+        let detail = first_spd_error.unwrap_or_else(|| {
+            "non-PD or singular covariance/curvature on all grid points".to_owned()
+        });
         return make_audit_output(
             GenBayesStatus::SingularCovariance,
             false,
@@ -1453,7 +1456,10 @@ pub fn run_genbayes<O: PointwiseLogLikOracle>(
             config.equation_residual_tol
         ));
     }
-    if final_eval.k_hat.is_none_or(|k| k >= config.psis_k_threshold) {
+    if final_eval
+        .k_hat
+        .is_none_or(|k| k >= config.psis_k_threshold)
+    {
         status = GenBayesStatus::PsisFailed;
         refusal_reasons.push(format!(
             "psis_failed: k_hat = {:?} >= {:.2}",
@@ -1515,7 +1521,9 @@ pub fn run_genbayes<O: PointwiseLogLikOracle>(
     make_audit_output(
         GenBayesStatus::CalibratedInterior,
         true,
-        format!("Calibrated interior learning rate w_hat={w_hat:.6} (R={r_hat:.6}, |R-1|={eq_res:.2e})"),
+        format!(
+            "Calibrated interior learning rate w_hat={w_hat:.6} (R={r_hat:.6}, |R-1|={eq_res:.2e})"
+        ),
         Vec::new(),
         4,
         0,

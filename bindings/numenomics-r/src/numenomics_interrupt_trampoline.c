@@ -2,7 +2,7 @@
  * numenomics_interrupt_trampoline.c
  *
  * C-side R_ToplevelExec + R_tryCatchError interrupt protection trampoline for
- * R callbacks invoked from Rust (ARCHITECTURE.md §3.1, §5.2, §5.4; ADR-0003/0004).
+ * R callbacks invoked from Rust.
  *
  * WHY THIS EXISTS:
  * `R_tryCatchError()` catches ONLY R `error` conditions and does NOT catch user

@@ -377,7 +377,9 @@ impl BridgeStanLibrary {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(Arc::clone(
-            guard.entry(cache_key).or_insert_with(|| Arc::clone(&loaded)),
+            guard
+                .entry(cache_key)
+                .or_insert_with(|| Arc::clone(&loaded)),
         ))
     }
 
@@ -449,17 +451,17 @@ impl BridgeStanLibrary {
         let bs_log_density_gradient =
             unsafe { load_symbol(&library, b"bs_log_density_gradient\0") }?;
         // SAFETY: Exact BridgeStan 2.9 C ABI signature.
-        let bs_log_density_hessian =
-            unsafe { load_symbol(&library, b"bs_log_density_hessian\0") }?;
+        let bs_log_density_hessian = unsafe { load_symbol(&library, b"bs_log_density_hessian\0") }?;
         // Upstream BridgeStan 2.9 exports `bs_log_density_hessian_vector_product`;
         // fall back to `bs_log_density_hvp` if a test library uses the short alias.
         // SAFETY: Exact BridgeStan 2.9 C ABI signature.
         let bs_log_density_hvp =
-            unsafe { load_symbol(&library, b"bs_log_density_hessian_vector_product\0") }
-                .or_else(|_| {
+            unsafe { load_symbol(&library, b"bs_log_density_hessian_vector_product\0") }.or_else(
+                |_| {
                     // SAFETY: Exact BridgeStan 2.9 HVP signature under alias `bs_log_density_hvp`.
                     unsafe { load_symbol(&library, b"bs_log_density_hvp\0") }
-                })?;
+                },
+            )?;
         // SAFETY: Exact BridgeStan 2.9 C ABI signature.
         let bs_param_constrain = unsafe { load_symbol(&library, b"bs_param_constrain\0") }?;
         // SAFETY: Exact BridgeStan 2.9 C ABI signature.
@@ -782,10 +784,10 @@ impl BridgeStanModel {
     pub fn param_num(&self, include_tp: bool, include_gq: bool) -> Result<usize, BridgeStanError> {
         let _guard = self.needs_global_lock().then(lock_global_stan_ad);
         // SAFETY: `self.ptr` is a valid `bs_model*`.
-        let n = unsafe { (self.lib.symbols.bs_param_num)(self.ptr.as_ptr(), include_tp, include_gq) };
-        usize::try_from(n).map_err(|_| {
-            BridgeStanError::InvalidDimension(format!("negative bs_param_num: {n}"))
-        })
+        let n =
+            unsafe { (self.lib.symbols.bs_param_num)(self.ptr.as_ptr(), include_tp, include_gq) };
+        usize::try_from(n)
+            .map_err(|_| BridgeStanError::InvalidDimension(format!("negative bs_param_num: {n}")))
     }
 
     /// Unconstrained parameter names.
@@ -805,9 +807,8 @@ impl BridgeStanModel {
     ) -> Result<Vec<String>, BridgeStanError> {
         let _guard = self.needs_global_lock().then(lock_global_stan_ad);
         // SAFETY: `self.ptr` is a valid `bs_model*`.
-        let ptr = unsafe {
-            (self.lib.symbols.bs_param_names)(self.ptr.as_ptr(), include_tp, include_gq)
-        };
+        let ptr =
+            unsafe { (self.lib.symbols.bs_param_names)(self.ptr.as_ptr(), include_tp, include_gq) };
         if ptr.is_null() {
             return Ok(Vec::new());
         }

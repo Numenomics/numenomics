@@ -1,19 +1,26 @@
 //! Multinomial No-U-Turn Sampler (NUTS) with dual-averaging step-size adaptation,
 //! Welford diagonal mass-matrix adaptation, and `Philox-4x32-10` substreams.
 //!
-//! 100% WASM-clean (`std` only; zero OS threads, I/O, or `std::time`).
+//! Native Rust core (SIMD + Rayon parallel by default; optional `default-features = false`
+//! for `wasm32-unknown-unknown` with zero OS threads, I/O, or `std::time`).
 
 use std::sync::Arc;
 
 use numenomics_core::cert::GuaranteeLevel;
-use numenomics_core::oracle::{DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError};
-use numenomics_core::plan::{
-    ExecutionDevice, InferencePlan, NutsExecutionToken, NutsPlan, PreparedRun,
+use numenomics_core::oracle::{
+    DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError, SyncOracle,
 };
-use numenomics_core::result::{ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload};
+use numenomics_core::plan::{
+    ExecutionDevice, InferencePlan, NutsExecutionToken, NutsPlan, PreparedParallelRun, PreparedRun,
+};
+use numenomics_core::result::{
+    ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload,
+};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::math::{log_add_exp, make_provenance};
@@ -210,125 +217,7 @@ fn no_u_turn(
     dot_minus >= 0.0 && dot_plus >= 0.0
 }
 
-/// Outcome of a single leapfrog step.
-enum LeapfrogOutcome {
-    Finite {
-        theta: Vec<f64>,
-        p: Vec<f64>,
-        lp: f64,
-        grad: Vec<f64>,
-    },
-    Divergent,
-}
-
-/// Execute one symplectic leapfrog step with step size `eps` (signed by direction `dir`).
-fn leapfrog_step<E: GradEvaluator>(
-    eval: &mut E,
-    theta: &[f64],
-    p: &[f64],
-    grad: &[f64],
-    inv_mass: &[f64],
-    eps: f64,
-) -> Result<LeapfrogOutcome, OracleError> {
-    let dim = theta.len();
-    let mut p_half = Vec::with_capacity(dim);
-    let mut theta_new = Vec::with_capacity(dim);
-    for i in 0..dim {
-        let ph = p[i] + 0.5 * eps * grad[i];
-        let qn = theta[i] + eps * inv_mass[i] * ph;
-        if !ph.is_finite() || !qn.is_finite() {
-            return Ok(LeapfrogOutcome::Divergent);
-        }
-        p_half.push(ph);
-        theta_new.push(qn);
-    }
-
-    let mut grad_new = vec![0.0; dim];
-    match eval.log_density_grad(&theta_new, &mut grad_new) {
-        Ok(EvalOutcome::Finite(lp_new)) => {
-            if !lp_new.is_finite() || grad_new.iter().any(|g| !g.is_finite()) {
-                return Ok(LeapfrogOutcome::Divergent);
-            }
-            let mut p_new = Vec::with_capacity(dim);
-            for i in 0..dim {
-                let pn = p_half[i] + 0.5 * eps * grad_new[i];
-                if !pn.is_finite() {
-                    return Ok(LeapfrogOutcome::Divergent);
-                }
-                p_new.push(pn);
-            }
-            Ok(LeapfrogOutcome::Finite {
-                theta: theta_new,
-                p: p_new,
-                lp: lp_new,
-                grad: grad_new,
-            })
-        }
-        Ok(EvalOutcome::OutsideSupport)
-        | Err(OracleError::DomainError { .. } | OracleError::NonFiniteOutput { .. }) => {
-            Ok(LeapfrogOutcome::Divergent)
-        }
-        Err(fatal) => Err(fatal),
-    }
-}
-
-/// Heuristic initial step-size search (Hoffman & Gelman 2014, Algorithm 4).
-fn find_reasonable_step_size<E: GradEvaluator>(
-    eval: &mut E,
-    theta: &[f64],
-    lp: f64,
-    grad: &[f64],
-    inv_mass: &[f64],
-    rng: &mut Substream,
-) -> Result<f64, OracleError> {
-    let dim = theta.len();
-    let mut p = Vec::with_capacity(dim);
-    for &mi in inv_mass {
-        p.push(rng.normal_f64() / mi.sqrt());
-    }
-    let h0 = -lp + kinetic_energy(&p, inv_mass);
-
-    let mut eps = 1.0_f64;
-    let first_log_accept = match leapfrog_step(eval, theta, &p, grad, inv_mass, eps)? {
-        LeapfrogOutcome::Finite {
-            p: p1, lp: lp1, ..
-        } => {
-            let h1 = -lp1 + kinetic_energy(&p1, inv_mass);
-            h0 - h1
-        }
-        LeapfrogOutcome::Divergent => f64::NEG_INFINITY,
-    };
-
-    let target = -(2.0_f64.ln());
-    let direction: f64 = if first_log_accept > target { 1.0 } else { -1.0 };
-
-    for _ in 0..30 {
-        let next_eps = if direction > 0.0 {
-            eps * 2.0
-        } else {
-            eps * 0.5
-        };
-        if !(1e-6..=10.0).contains(&next_eps) {
-            break;
-        }
-        eps = next_eps;
-        let log_accept = match leapfrog_step(eval, theta, &p, grad, inv_mass, eps)? {
-            LeapfrogOutcome::Finite {
-                p: p1, lp: lp1, ..
-            } => {
-                let h1 = -lp1 + kinetic_energy(&p1, inv_mass);
-                h0 - h1
-            }
-            LeapfrogOutcome::Divergent => f64::NEG_INFINITY,
-        };
-        if (direction > 0.0 && log_accept <= target) || (direction < 0.0 && log_accept >= target) {
-            break;
-        }
-    }
-    Ok(eps.clamp(1e-5, 2.0))
-}
-
-/// Subtree returned by recursive multinomial NUTS tree construction.
+/// Subtree buffers for recursive multinomial NUTS tree construction (reused across steps).
 struct SubTree {
     theta_minus: Vec<f64>,
     p_minus: Vec<f64>,
@@ -347,12 +236,204 @@ struct SubTree {
     n_alpha: usize,
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn build_tree<E: GradEvaluator>(
+impl SubTree {
+    fn new(dim: usize) -> Self {
+        Self {
+            theta_minus: vec![0.0; dim],
+            p_minus: vec![0.0; dim],
+            grad_minus: vec![0.0; dim],
+            theta_plus: vec![0.0; dim],
+            p_plus: vec![0.0; dim],
+            grad_plus: vec![0.0; dim],
+            theta_prop: vec![0.0; dim],
+            lp_prop: f64::NEG_INFINITY,
+            grad_prop: vec![0.0; dim],
+            energy_prop: f64::INFINITY,
+            log_sum_weight: f64::NEG_INFINITY,
+            valid: false,
+            divergent: false,
+            sum_alpha: 0.0,
+            n_alpha: 0,
+        }
+    }
+}
+
+/// Reusable per-chain NUTS scratch buffers eliminating per-leapfrog and per-draw heap allocations.
+struct NutsWorkspace {
+    p0: Vec<f64>,
+    p_half: Vec<f64>,
+    theta_new: Vec<f64>,
+    grad_new: Vec<f64>,
+    p_new: Vec<f64>,
+    sqrt_inv_mass: Vec<f64>,
+    theta_minus: Vec<f64>,
+    p_minus: Vec<f64>,
+    grad_minus: Vec<f64>,
+    theta_plus: Vec<f64>,
+    p_plus: Vec<f64>,
+    grad_plus: Vec<f64>,
+    start_theta: Vec<f64>,
+    start_p: Vec<f64>,
+    start_grad: Vec<f64>,
+    cur_sub: SubTree,
+    first_stack: Vec<SubTree>,
+}
+
+impl NutsWorkspace {
+    fn new(dim: usize, max_tree_depth: usize) -> Self {
+        Self {
+            p0: vec![0.0; dim],
+            p_half: vec![0.0; dim],
+            theta_new: vec![0.0; dim],
+            grad_new: vec![0.0; dim],
+            p_new: vec![0.0; dim],
+            sqrt_inv_mass: vec![1.0; dim],
+            theta_minus: vec![0.0; dim],
+            p_minus: vec![0.0; dim],
+            grad_minus: vec![0.0; dim],
+            theta_plus: vec![0.0; dim],
+            p_plus: vec![0.0; dim],
+            grad_plus: vec![0.0; dim],
+            start_theta: vec![0.0; dim],
+            start_p: vec![0.0; dim],
+            start_grad: vec![0.0; dim],
+            cur_sub: SubTree::new(dim),
+            first_stack: (0..max_tree_depth).map(|_| SubTree::new(dim)).collect(),
+        }
+    }
+
+    fn update_inv_mass(&mut self, inv_mass: &[f64]) {
+        for (dst, &mi) in self.sqrt_inv_mass.iter_mut().zip(inv_mass.iter()) {
+            *dst = mi.sqrt();
+        }
+    }
+}
+
+/// Execute one symplectic leapfrog step in-place with step size `eps` (signed by direction `dir`).
+///
+/// Returns `Ok(Some(lp_new))` on a finite step, or `Ok(None)` on divergence/outside-support.
+#[allow(clippy::too_many_arguments)]
+fn leapfrog_step_in_place<E: GradEvaluator>(
     eval: &mut E,
     theta: &[f64],
     p: &[f64],
     grad: &[f64],
+    inv_mass: &[f64],
+    eps: f64,
+    p_half: &mut [f64],
+    theta_new: &mut [f64],
+    grad_new: &mut [f64],
+    p_new: &mut [f64],
+) -> Result<Option<f64>, OracleError> {
+    let dim = theta.len();
+    let half_eps = 0.5 * eps;
+    for i in 0..dim {
+        let ph = p[i] + half_eps * grad[i];
+        p_half[i] = ph;
+        theta_new[i] = theta[i] + eps * inv_mass[i] * ph;
+    }
+    if p_half.iter().any(|x| !x.is_finite()) || theta_new.iter().any(|x| !x.is_finite()) {
+        return Ok(None);
+    }
+
+    match eval.log_density_grad(theta_new, grad_new) {
+        Ok(EvalOutcome::Finite(lp_new)) => {
+            if !lp_new.is_finite() || grad_new.iter().any(|g| !g.is_finite()) {
+                return Ok(None);
+            }
+            for i in 0..dim {
+                p_new[i] = p_half[i] + half_eps * grad_new[i];
+            }
+            if p_new.iter().any(|x| !x.is_finite()) {
+                return Ok(None);
+            }
+            Ok(Some(lp_new))
+        }
+        Ok(EvalOutcome::OutsideSupport)
+        | Err(OracleError::DomainError { .. } | OracleError::NonFiniteOutput { .. }) => Ok(None),
+        Err(fatal) => Err(fatal),
+    }
+}
+
+/// Heuristic initial step-size search (Hoffman & Gelman 2014, Algorithm 4).
+fn find_reasonable_step_size<E: GradEvaluator>(
+    eval: &mut E,
+    theta: &[f64],
+    lp: f64,
+    grad: &[f64],
+    inv_mass: &[f64],
+    rng: &mut Substream,
+    ws: &mut NutsWorkspace,
+) -> Result<f64, OracleError> {
+    for (p_slot, &sqrt_mi) in ws.p0.iter_mut().zip(ws.sqrt_inv_mass.iter()) {
+        *p_slot = rng.normal_f64() / sqrt_mi;
+    }
+    let h0 = -lp + kinetic_energy(&ws.p0, inv_mass);
+
+    let mut eps = 1.0_f64;
+    let first_log_accept = match leapfrog_step_in_place(
+        eval,
+        theta,
+        &ws.p0,
+        grad,
+        inv_mass,
+        eps,
+        &mut ws.p_half,
+        &mut ws.theta_new,
+        &mut ws.grad_new,
+        &mut ws.p_new,
+    )? {
+        Some(lp1) => {
+            let h1 = -lp1 + kinetic_energy(&ws.p_new, inv_mass);
+            h0 - h1
+        }
+        None => f64::NEG_INFINITY,
+    };
+
+    let target = -(2.0_f64.ln());
+    let direction: f64 = if first_log_accept > target { 1.0 } else { -1.0 };
+
+    for _ in 0..30 {
+        let next_eps = if direction > 0.0 {
+            eps * 2.0
+        } else {
+            eps * 0.5
+        };
+        if !(1e-6..=10.0).contains(&next_eps) {
+            break;
+        }
+        eps = next_eps;
+        let log_accept = match leapfrog_step_in_place(
+            eval,
+            theta,
+            &ws.p0,
+            grad,
+            inv_mass,
+            eps,
+            &mut ws.p_half,
+            &mut ws.theta_new,
+            &mut ws.grad_new,
+            &mut ws.p_new,
+        )? {
+            Some(lp1) => {
+                let h1 = -lp1 + kinetic_energy(&ws.p_new, inv_mass);
+                h0 - h1
+            }
+            None => f64::NEG_INFINITY,
+        };
+        if (direction > 0.0 && log_accept <= target) || (direction < 0.0 && log_accept >= target) {
+            break;
+        }
+    }
+    Ok(eps.clamp(1e-5, 2.0))
+}
+
+/// Recursively build a multinomial NUTS subtree into `ws.cur_sub` starting from `ws.start_*`.
+///
+/// Uses `ws.first_stack[0..depth]` for intermediate subtrees with zero heap allocations.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_tree<E: GradEvaluator>(
+    eval: &mut E,
     inv_mass: &[f64],
     dir: f64,
     depth: usize,
@@ -360,71 +441,73 @@ fn build_tree<E: GradEvaluator>(
     h0: f64,
     max_delta_h: f64,
     rng: &mut Substream,
-) -> Result<SubTree, OracleError> {
+    ws: &mut NutsWorkspace,
+) -> Result<(), OracleError> {
     if depth == 0 {
-        return match leapfrog_step(eval, theta, p, grad, inv_mass, dir * eps)? {
-            LeapfrogOutcome::Finite {
-                theta: q1,
-                p: p1,
-                lp: lp1,
-                grad: g1,
-            } => {
-                let h1 = -lp1 + kinetic_energy(&p1, inv_mass);
-                let delta_h = h1 - h0;
-                let divergent = !delta_h.is_finite() || delta_h > max_delta_h;
-                let log_w = if divergent {
-                    f64::NEG_INFINITY
-                } else {
-                    -delta_h
-                };
-                let alpha = if divergent {
-                    0.0
-                } else {
-                    (-delta_h).exp().min(1.0)
-                };
-                Ok(SubTree {
-                    theta_minus: q1.clone(),
-                    p_minus: p1.clone(),
-                    grad_minus: g1.clone(),
-                    theta_plus: q1.clone(),
-                    p_plus: p1,
-                    grad_plus: g1.clone(),
-                    theta_prop: q1,
-                    lp_prop: lp1,
-                    grad_prop: g1,
-                    energy_prop: h1,
-                    log_sum_weight: log_w,
-                    valid: !divergent,
-                    divergent,
-                    sum_alpha: alpha,
-                    n_alpha: 1,
-                })
-            }
-            LeapfrogOutcome::Divergent => Ok(SubTree {
-                theta_minus: theta.to_vec(),
-                p_minus: p.to_vec(),
-                grad_minus: grad.to_vec(),
-                theta_plus: theta.to_vec(),
-                p_plus: p.to_vec(),
-                grad_plus: grad.to_vec(),
-                theta_prop: theta.to_vec(),
-                lp_prop: f64::NEG_INFINITY,
-                grad_prop: grad.to_vec(),
-                energy_prop: f64::INFINITY,
-                log_sum_weight: f64::NEG_INFINITY,
-                valid: false,
-                divergent: true,
-                sum_alpha: 0.0,
-                n_alpha: 1,
-            }),
-        };
+        if let Some(lp1) = leapfrog_step_in_place(
+            eval,
+            &ws.start_theta,
+            &ws.start_p,
+            &ws.start_grad,
+            inv_mass,
+            dir * eps,
+            &mut ws.p_half,
+            &mut ws.theta_new,
+            &mut ws.grad_new,
+            &mut ws.p_new,
+        )? {
+            let h1 = -lp1 + kinetic_energy(&ws.p_new, inv_mass);
+            let delta_h = h1 - h0;
+            let divergent = !delta_h.is_finite() || delta_h > max_delta_h;
+            let log_w = if divergent {
+                f64::NEG_INFINITY
+            } else {
+                -delta_h
+            };
+            let alpha = if divergent {
+                0.0
+            } else {
+                (-delta_h).exp().min(1.0)
+            };
+            let sub = &mut ws.cur_sub;
+            sub.theta_minus.copy_from_slice(&ws.theta_new);
+            sub.p_minus.copy_from_slice(&ws.p_new);
+            sub.grad_minus.copy_from_slice(&ws.grad_new);
+            sub.theta_plus.copy_from_slice(&ws.theta_new);
+            sub.p_plus.copy_from_slice(&ws.p_new);
+            sub.grad_plus.copy_from_slice(&ws.grad_new);
+            sub.theta_prop.copy_from_slice(&ws.theta_new);
+            sub.grad_prop.copy_from_slice(&ws.grad_new);
+            sub.lp_prop = lp1;
+            sub.energy_prop = h1;
+            sub.log_sum_weight = log_w;
+            sub.valid = !divergent;
+            sub.divergent = divergent;
+            sub.sum_alpha = alpha;
+            sub.n_alpha = 1;
+        } else {
+            let sub = &mut ws.cur_sub;
+            sub.theta_minus.copy_from_slice(&ws.start_theta);
+            sub.p_minus.copy_from_slice(&ws.start_p);
+            sub.grad_minus.copy_from_slice(&ws.start_grad);
+            sub.theta_plus.copy_from_slice(&ws.start_theta);
+            sub.p_plus.copy_from_slice(&ws.start_p);
+            sub.grad_plus.copy_from_slice(&ws.start_grad);
+            sub.theta_prop.copy_from_slice(&ws.start_theta);
+            sub.grad_prop.copy_from_slice(&ws.start_grad);
+            sub.lp_prop = f64::NEG_INFINITY;
+            sub.energy_prop = f64::INFINITY;
+            sub.log_sum_weight = f64::NEG_INFINITY;
+            sub.valid = false;
+            sub.divergent = true;
+            sub.sum_alpha = 0.0;
+            sub.n_alpha = 1;
+        }
+        return Ok(());
     }
 
-    let first = build_tree(
+    build_tree(
         eval,
-        theta,
-        p,
-        grad,
         inv_mass,
         dir,
         depth - 1,
@@ -432,41 +515,41 @@ fn build_tree<E: GradEvaluator>(
         h0,
         max_delta_h,
         rng,
+        ws,
     )?;
-
-    if !first.valid {
-        return Ok(first);
+    if !ws.cur_sub.valid {
+        return Ok(());
     }
 
-    let second = if dir < 0.0 {
-        build_tree(
-            eval,
-            &first.theta_minus,
-            &first.p_minus,
-            &first.grad_minus,
-            inv_mass,
-            dir,
-            depth - 1,
-            eps,
-            h0,
-            max_delta_h,
-            rng,
-        )?
-    } else {
-        build_tree(
-            eval,
-            &first.theta_plus,
-            &first.p_plus,
-            &first.grad_plus,
-            inv_mass,
-            dir,
-            depth - 1,
-            eps,
-            h0,
-            max_delta_h,
-            rng,
-        )?
-    };
+    // Save `first` subtree into `first_stack[depth - 1]` via O(1) pointer swap.
+    core::mem::swap(&mut ws.cur_sub, &mut ws.first_stack[depth - 1]);
+    {
+        let first = &ws.first_stack[depth - 1];
+        if dir < 0.0 {
+            ws.start_theta.copy_from_slice(&first.theta_minus);
+            ws.start_p.copy_from_slice(&first.p_minus);
+            ws.start_grad.copy_from_slice(&first.grad_minus);
+        } else {
+            ws.start_theta.copy_from_slice(&first.theta_plus);
+            ws.start_p.copy_from_slice(&first.p_plus);
+            ws.start_grad.copy_from_slice(&first.grad_plus);
+        }
+    }
+
+    build_tree(
+        eval,
+        inv_mass,
+        dir,
+        depth - 1,
+        eps,
+        h0,
+        max_delta_h,
+        rng,
+        ws,
+    )?;
+
+    let first = &mut ws.first_stack[depth - 1];
+    let second = &mut ws.cur_sub;
 
     let combined_log_w = log_add_exp(first.log_sum_weight, second.log_sum_weight);
     let choose_second = if second.valid && combined_log_w.is_finite() {
@@ -476,65 +559,40 @@ fn build_tree<E: GradEvaluator>(
         false
     };
 
-    let (theta_prop, lp_prop, grad_prop, energy_prop) = if choose_second {
-        (
-            second.theta_prop,
-            second.lp_prop,
-            second.grad_prop,
-            second.energy_prop,
-        )
+    if !choose_second {
+        core::mem::swap(&mut second.theta_prop, &mut first.theta_prop);
+        core::mem::swap(&mut second.grad_prop, &mut first.grad_prop);
+        second.lp_prop = first.lp_prop;
+        second.energy_prop = first.energy_prop;
+    }
+
+    if dir < 0.0 {
+        core::mem::swap(&mut second.theta_plus, &mut first.theta_plus);
+        core::mem::swap(&mut second.p_plus, &mut first.p_plus);
+        core::mem::swap(&mut second.grad_plus, &mut first.grad_plus);
     } else {
-        (
-            first.theta_prop,
-            first.lp_prop,
-            first.grad_prop,
-            first.energy_prop,
-        )
-    };
+        core::mem::swap(&mut second.theta_minus, &mut first.theta_minus);
+        core::mem::swap(&mut second.p_minus, &mut first.p_minus);
+        core::mem::swap(&mut second.grad_minus, &mut first.grad_minus);
+    }
 
-    let (theta_minus, p_minus, grad_minus, theta_plus, p_plus, grad_plus) = if dir < 0.0 {
-        (
-            second.theta_minus,
-            second.p_minus,
-            second.grad_minus,
-            first.theta_plus,
-            first.p_plus,
-            first.grad_plus,
-        )
-    } else {
-        (
-            first.theta_minus,
-            first.p_minus,
-            first.grad_minus,
-            second.theta_plus,
-            second.p_plus,
-            second.grad_plus,
-        )
-    };
+    let turning = !no_u_turn(
+        &second.theta_minus,
+        &second.theta_plus,
+        &second.p_minus,
+        &second.p_plus,
+        inv_mass,
+    );
+    second.valid = second.valid && !turning;
+    second.log_sum_weight = combined_log_w;
+    second.divergent = first.divergent || second.divergent;
+    second.sum_alpha += first.sum_alpha;
+    second.n_alpha += first.n_alpha;
 
-    let turning = !no_u_turn(&theta_minus, &theta_plus, &p_minus, &p_plus, inv_mass);
-    let valid = second.valid && !turning;
-
-    Ok(SubTree {
-        theta_minus,
-        p_minus,
-        grad_minus,
-        theta_plus,
-        p_plus,
-        grad_plus,
-        theta_prop,
-        lp_prop,
-        grad_prop,
-        energy_prop,
-        log_sum_weight: combined_log_w,
-        valid,
-        divergent: first.divergent || second.divergent,
-        sum_alpha: first.sum_alpha + second.sum_alpha,
-        n_alpha: first.n_alpha + second.n_alpha,
-    })
+    Ok(())
 }
 
-/// Execute a single multinomial NUTS transition from `(theta, lp, grad)`.
+/// Execute a single multinomial NUTS transition from `(theta, lp, grad)` using reusable `ws`.
 /// Returns `(accept_stat, divergent, new_energy)`.
 #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
 fn nuts_transition<E: GradEvaluator>(
@@ -546,20 +604,19 @@ fn nuts_transition<E: GradEvaluator>(
     eps: f64,
     config: &NutsConfig,
     rng: &mut Substream,
+    ws: &mut NutsWorkspace,
 ) -> Result<(f64, bool, f64), OracleError> {
-    let dim = theta.len();
-    let mut p0 = Vec::with_capacity(dim);
-    for &mi in inv_mass {
-        p0.push(rng.normal_f64() / mi.sqrt());
+    for (p_slot, &sqrt_mi) in ws.p0.iter_mut().zip(ws.sqrt_inv_mass.iter()) {
+        *p_slot = rng.normal_f64() / sqrt_mi;
     }
-    let h0 = -(*lp) + kinetic_energy(&p0, inv_mass);
+    let h0 = -(*lp) + kinetic_energy(&ws.p0, inv_mass);
 
-    let mut theta_minus = theta.clone();
-    let mut p_minus = p0.clone();
-    let mut grad_minus = grad.clone();
-    let mut theta_plus = theta.clone();
-    let mut p_plus = p0;
-    let mut grad_plus = grad.clone();
+    ws.theta_minus.copy_from_slice(theta);
+    ws.p_minus.copy_from_slice(&ws.p0);
+    ws.grad_minus.copy_from_slice(grad);
+    ws.theta_plus.copy_from_slice(theta);
+    ws.p_plus.copy_from_slice(&ws.p0);
+    ws.grad_plus.copy_from_slice(grad);
 
     let mut log_sum_w = 0.0_f64; // log(exp(H0 - H0)) = 0.0
     let mut current_energy = h0;
@@ -569,67 +626,67 @@ fn nuts_transition<E: GradEvaluator>(
 
     for depth in 0..config.max_tree_depth {
         let dir = if rng.uniform_f64() < 0.5 { -1.0 } else { 1.0 };
-        let sub = if dir < 0.0 {
-            build_tree(
-                eval,
-                &theta_minus,
-                &p_minus,
-                &grad_minus,
-                inv_mass,
-                dir,
-                depth,
-                eps,
-                h0,
-                config.max_delta_h,
-                rng,
-            )?
+        if dir < 0.0 {
+            ws.start_theta.copy_from_slice(&ws.theta_minus);
+            ws.start_p.copy_from_slice(&ws.p_minus);
+            ws.start_grad.copy_from_slice(&ws.grad_minus);
         } else {
-            build_tree(
-                eval,
-                &theta_plus,
-                &p_plus,
-                &grad_plus,
-                inv_mass,
-                dir,
-                depth,
-                eps,
-                h0,
-                config.max_delta_h,
-                rng,
-            )?
-        };
+            ws.start_theta.copy_from_slice(&ws.theta_plus);
+            ws.start_p.copy_from_slice(&ws.p_plus);
+            ws.start_grad.copy_from_slice(&ws.grad_plus);
+        }
 
-        sum_alpha += sub.sum_alpha;
-        n_alpha += sub.n_alpha;
-        if sub.divergent {
+        build_tree(
+            eval,
+            inv_mass,
+            dir,
+            depth,
+            eps,
+            h0,
+            config.max_delta_h,
+            rng,
+            ws,
+        )?;
+
+        sum_alpha += ws.cur_sub.sum_alpha;
+        n_alpha += ws.cur_sub.n_alpha;
+        if ws.cur_sub.divergent {
             any_divergent = true;
         }
 
-        if sub.valid {
+        if ws.cur_sub.valid {
             // Biased progressive multinomial selection (Betancourt 2017):
             // accept proposal from new subtree with probability min(1, w_sub / w_main).
-            let accept_prob = (sub.log_sum_weight - log_sum_w).exp().min(1.0);
+            let accept_prob = (ws.cur_sub.log_sum_weight - log_sum_w).exp().min(1.0);
             if rng.uniform_f64() < accept_prob {
-                *theta = sub.theta_prop;
-                *lp = sub.lp_prop;
-                *grad = sub.grad_prop;
-                current_energy = sub.energy_prop;
+                core::mem::swap(theta, &mut ws.cur_sub.theta_prop);
+                *lp = ws.cur_sub.lp_prop;
+                core::mem::swap(grad, &mut ws.cur_sub.grad_prop);
+                current_energy = ws.cur_sub.energy_prop;
             }
         }
 
         if dir < 0.0 {
-            theta_minus = sub.theta_minus;
-            p_minus = sub.p_minus;
-            grad_minus = sub.grad_minus;
+            core::mem::swap(&mut ws.theta_minus, &mut ws.cur_sub.theta_minus);
+            core::mem::swap(&mut ws.p_minus, &mut ws.cur_sub.p_minus);
+            core::mem::swap(&mut ws.grad_minus, &mut ws.cur_sub.grad_minus);
         } else {
-            theta_plus = sub.theta_plus;
-            p_plus = sub.p_plus;
-            grad_plus = sub.grad_plus;
+            core::mem::swap(&mut ws.theta_plus, &mut ws.cur_sub.theta_plus);
+            core::mem::swap(&mut ws.p_plus, &mut ws.cur_sub.p_plus);
+            core::mem::swap(&mut ws.grad_plus, &mut ws.cur_sub.grad_plus);
         }
 
-        log_sum_w = log_add_exp(log_sum_w, sub.log_sum_weight);
+        log_sum_w = log_add_exp(log_sum_w, ws.cur_sub.log_sum_weight);
 
-        if !sub.valid || !no_u_turn(&theta_minus, &theta_plus, &p_minus, &p_plus, inv_mass) {
+        if !ws.cur_sub.valid
+            || !no_u_turn(
+                &ws.theta_minus,
+                &ws.theta_plus,
+                &ws.p_minus,
+                &ws.p_plus,
+                inv_mass,
+            )
+        {
             break;
         }
     }
@@ -656,9 +713,7 @@ fn initialize_chain<E: GradEvaluator>(
             *x = rng.normal_f64() * scale;
         }
         match eval.log_density_grad(&theta, &mut grad) {
-            Ok(EvalOutcome::Finite(lp))
-                if lp.is_finite() && grad.iter().all(|g| g.is_finite()) =>
-            {
+            Ok(EvalOutcome::Finite(lp)) if lp.is_finite() && grad.iter().all(|g| g.is_finite()) => {
                 return Ok((theta, lp, grad));
             }
             Ok(EvalOutcome::OutsideSupport | EvalOutcome::Finite(_))
@@ -680,7 +735,7 @@ fn initialize_chain<E: GradEvaluator>(
 /// # Errors
 /// Returns [`OracleError`] on invalid `NutsConfig` (e.g. `max_tree_depth == 0`), fatal evaluator
 /// failure, or if no finite starting state is found.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn run_nuts_chain<E: GradEvaluator>(
     _token: NutsExecutionToken,
     eval: &mut E,
@@ -696,7 +751,9 @@ pub fn run_nuts_chain<E: GradEvaluator>(
             message: "NutsConfig::max_tree_depth must be >= 1".to_owned(),
         });
     }
-    if !config.target_accept.is_finite() || config.target_accept <= 0.0 || config.target_accept >= 1.0
+    if !config.target_accept.is_finite()
+        || config.target_accept <= 0.0
+        || config.target_accept >= 1.0
     {
         return Err(OracleError::DomainError {
             message: format!(
@@ -717,9 +774,12 @@ pub fn run_nuts_chain<E: GradEvaluator>(
     let (mut theta, mut lp, mut grad) = initialize_chain(eval, dim, &mut init_rng)?;
 
     let mut inv_mass = vec![1.0; dim];
+    let mut ws = NutsWorkspace::new(dim, config.max_tree_depth);
     let initial_eps = match config.initial_step_size {
         Some(eps) => eps,
-        None => find_reasonable_step_size(eval, &theta, lp, &grad, &inv_mass, &mut init_rng)?,
+        None => {
+            find_reasonable_step_size(eval, &theta, lp, &grad, &inv_mass, &mut init_rng, &mut ws)?
+        }
     };
 
     let mut da = DualAveraging::new(initial_eps, config.target_accept);
@@ -733,8 +793,17 @@ pub fn run_nuts_chain<E: GradEvaluator>(
 
     for step in 0..n_warmup {
         let mut step_rng = Substream::new(seed, PhaseDomain::Pilot, chain_id, (step + 1) as u64);
-        let (accept_stat, _div, _energy) =
-            nuts_transition(eval, &mut theta, &mut lp, &mut grad, &inv_mass, eps, config, &mut step_rng)?;
+        let (accept_stat, _div, _energy) = nuts_transition(
+            eval,
+            &mut theta,
+            &mut lp,
+            &mut grad,
+            &inv_mass,
+            eps,
+            config,
+            &mut step_rng,
+            &mut ws,
+        )?;
 
         if use_mass_adapt && step >= mass_start && step < mass_end {
             welford.push(&theta);
@@ -744,8 +813,16 @@ pub fn run_nuts_chain<E: GradEvaluator>(
 
         if use_mass_adapt && step + 1 == mass_end {
             inv_mass = welford.regularized_variance();
-            let refreshed_eps =
-                find_reasonable_step_size(eval, &theta, lp, &grad, &inv_mass, &mut step_rng)?;
+            ws.update_inv_mass(&inv_mass);
+            let refreshed_eps = find_reasonable_step_size(
+                eval,
+                &theta,
+                lp,
+                &grad,
+                &inv_mass,
+                &mut step_rng,
+                &mut ws,
+            )?;
             da.reset(refreshed_eps);
             eps = refreshed_eps;
         }
@@ -772,6 +849,7 @@ pub fn run_nuts_chain<E: GradEvaluator>(
             final_eps,
             config,
             &mut step_rng,
+            &mut ws,
         )?;
         if divergent {
             n_divergent += 1;
@@ -827,10 +905,7 @@ pub fn assemble_nuts_result(
     let n_draws = plan.n_draws;
     let n_params = desc.dim;
 
-    // Pack into canonical column-major [n_draws, n_chains, n_params]:
-    // idx = draw + chain * n_draws + param * n_draws * n_chains
-    let total = n_draws * n_chains * n_params;
-    let mut col_major = vec![0.0; total];
+    // Validate chain draw buffers before cache-friendly packing.
     for (c, ch) in chains.iter().enumerate() {
         if ch.draws.len() != n_draws * n_params {
             return Err(OracleError::BackendFailure {
@@ -841,23 +916,25 @@ pub fn assemble_nuts_result(
                 ),
             });
         }
-        for d in 0..n_draws {
-            for p in 0..n_params {
-                let src = d * n_params + p;
-                let dst = d + c * n_draws + p * n_draws * n_chains;
-                col_major[dst] = ch.draws[src];
+    }
+
+    // Pack into canonical column-major [n_draws, n_chains, n_params] with sequential writes:
+    // idx = draw + chain * n_draws + param * n_draws * n_chains
+    let total = n_draws * n_chains * n_params;
+    let mut col_major = vec![0.0; total];
+    for p in 0..n_params {
+        let param_base = p * n_draws * n_chains;
+        for (c, ch) in chains.iter().enumerate() {
+            let dst_slice =
+                &mut col_major[param_base + c * n_draws..param_base + (c + 1) * n_draws];
+            for (d, dst_slot) in dst_slice.iter_mut().enumerate() {
+                *dst_slot = ch.draws[d * n_params + p];
             }
         }
     }
 
-    // Compute per-parameter rank-split-Rhat, bulk/tail ESS, and MCSE.
-    let mut split_rank_rhat = Vec::with_capacity(n_params);
-    let mut rhat_status = Vec::with_capacity(n_params);
-    let mut ess_bulk = Vec::with_capacity(n_params);
-    let mut ess_tail = Vec::with_capacity(n_params);
-    let mut mcse = Vec::with_capacity(n_params);
-
-    for p in 0..n_params {
+    // Compute per-parameter rank-split-Rhat, bulk/tail ESS, and MCSE (parallelized across params).
+    let compute_param_diag = |p: usize| {
         let param_base = p * n_draws * n_chains;
         let chain_slices: Vec<&[f64]> = (0..n_chains)
             .map(|c| {
@@ -888,10 +965,34 @@ pub fn assemble_nuts_result(
             f64::NAN
         };
 
-        split_rank_rhat.push(rhat.value);
-        rhat_status.push(rhat.status);
-        ess_bulk.push(ess.ess_bulk);
-        ess_tail.push(ess.ess_tail);
+        (
+            rhat.value,
+            rhat.status,
+            ess.ess_bulk,
+            ess.ess_tail,
+            param_mcse,
+        )
+    };
+
+    #[cfg(feature = "parallel")]
+    let param_diags: Vec<_> = (0..n_params)
+        .into_par_iter()
+        .map(compute_param_diag)
+        .collect();
+    #[cfg(not(feature = "parallel"))]
+    let param_diags: Vec<_> = (0..n_params).map(compute_param_diag).collect();
+
+    let mut split_rank_rhat = Vec::with_capacity(n_params);
+    let mut rhat_status = Vec::with_capacity(n_params);
+    let mut ess_bulk = Vec::with_capacity(n_params);
+    let mut ess_tail = Vec::with_capacity(n_params);
+    let mut mcse = Vec::with_capacity(n_params);
+
+    for (rhat_val, status, bulk, tail, param_mcse) in param_diags {
+        split_rank_rhat.push(rhat_val);
+        rhat_status.push(status);
+        ess_bulk.push(bulk);
+        ess_tail.push(tail);
         mcse.push(param_mcse);
     }
 
@@ -1033,6 +1134,114 @@ where
         )?;
         chains.push(out);
     }
+
+    assemble_nuts_result(&desc, run.device(), &plan, &chains)
+}
+
+/// Run multinomial NUTS chains concurrently via `rayon` (when the `parallel` feature is enabled,
+/// falling back to deterministic single-threaded execution when disabled) over a validated
+/// [`PreparedParallelRun<'_, O, InferencePlan>`].
+///
+/// Produces **bit-identical** draws and diagnostics compared to [`run_nuts_local_with_config`]
+/// regardless of thread count, because each chain uses its own `Philox-4x32-10` substream
+/// keyed by `(seed, phase, chain_id, step)` and results are assembled in deterministic
+/// chain-index order.
+///
+/// # Errors
+/// Returns [`OracleError`] if spawning a worker evaluator or running any chain fails.
+#[allow(clippy::cast_possible_truncation, clippy::needless_pass_by_value)]
+pub fn run_nuts_parallel<O>(
+    run: PreparedParallelRun<'_, O, InferencePlan>,
+    config: &NutsConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator,
+{
+    let token = run.try_nuts_token().map_err(|e| OracleError::DomainError {
+        message: e.to_string(),
+    })?;
+    let oracle = run.oracle();
+    let desc = oracle.descriptor();
+    let plan = run.method();
+    let dim = desc.dim;
+    let n_chains = plan.n_chains;
+    let n_warmup = plan.n_warmup;
+    let n_draws = plan.n_draws;
+    let seed = plan.seed;
+
+    #[cfg(feature = "parallel")]
+    let chains: Vec<NutsChainOutput> = (0..n_chains)
+        .into_par_iter()
+        .map(|c| {
+            let mut eval = oracle.spawn_worker_evaluator()?;
+            run_nuts_chain(
+                token, &mut eval, dim, c as u32, n_warmup, n_draws, seed, config,
+            )
+        })
+        .collect::<Result<Vec<_>, OracleError>>()?;
+
+    #[cfg(not(feature = "parallel"))]
+    let chains: Vec<NutsChainOutput> = {
+        let mut eval = oracle.spawn_worker_evaluator()?;
+        let mut out = Vec::with_capacity(n_chains);
+        for c in 0..n_chains {
+            out.push(run_nuts_chain(
+                token, &mut eval, dim, c as u32, n_warmup, n_draws, seed, config,
+            )?);
+        }
+        out
+    };
+
+    assemble_nuts_result(&desc, run.device(), plan, &chains)
+}
+
+/// Run multinomial NUTS chains concurrently via `rayon` (with deterministic single-threaded
+/// fallback when `parallel` is disabled) over a typed [`PreparedParallelRun<'_, O, NutsPlan>`].
+///
+/// # Errors
+/// Returns [`OracleError`] if spawning a worker evaluator or running any chain fails.
+#[allow(clippy::cast_possible_truncation, clippy::needless_pass_by_value)]
+pub fn run_nuts_plan_parallel<O>(
+    run: PreparedParallelRun<'_, O, NutsPlan>,
+    config: &NutsConfig,
+) -> Result<InferenceResult, OracleError>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator,
+{
+    let token = run.nuts_token();
+    let oracle = run.oracle();
+    let desc = oracle.descriptor();
+    let plan = run.method().to_inference_plan();
+    let dim = desc.dim;
+    let n_chains = plan.n_chains;
+    let n_warmup = plan.n_warmup;
+    let n_draws = plan.n_draws;
+    let seed = plan.seed;
+
+    #[cfg(feature = "parallel")]
+    let chains: Vec<NutsChainOutput> = (0..n_chains)
+        .into_par_iter()
+        .map(|c| {
+            let mut eval = oracle.spawn_worker_evaluator()?;
+            run_nuts_chain(
+                token, &mut eval, dim, c as u32, n_warmup, n_draws, seed, config,
+            )
+        })
+        .collect::<Result<Vec<_>, OracleError>>()?;
+
+    #[cfg(not(feature = "parallel"))]
+    let chains: Vec<NutsChainOutput> = {
+        let mut eval = oracle.spawn_worker_evaluator()?;
+        let mut out = Vec::with_capacity(n_chains);
+        for c in 0..n_chains {
+            out.push(run_nuts_chain(
+                token, &mut eval, dim, c as u32, n_warmup, n_draws, seed, config,
+            )?);
+        }
+        out
+    };
 
     assemble_nuts_result(&desc, run.device(), &plan, &chains)
 }

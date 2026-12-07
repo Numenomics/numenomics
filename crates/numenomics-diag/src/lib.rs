@@ -1,4 +1,4 @@
-//! Layer 1 (`numenomics-diag`): WASM-clean empirical statistical diagnostics.
+//! Layer 1 (`numenomics-diag`): Native pure-Rust empirical statistical diagnostics (portable to `wasm32`).
 //!
 //! Depends strictly on Layer 0 (`numenomics-core`). Re-exports `numenomics_core::cert::*`
 //! for ergonomic access alongside empirical diagnostics.
