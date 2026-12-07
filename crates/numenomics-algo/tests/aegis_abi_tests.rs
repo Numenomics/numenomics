@@ -1293,6 +1293,17 @@ fn regression_s8_and_s15_r3_energy_common_scaling_and_hodge_softmax_overflow() {
         "expected exact 2^-550, got {ed_ortho:e}"
     );
 
+    // S8 R10: irrational leading norm sqrt(2)*L cancellation with L = 2^550, obs = [1, -1],
+    // ref = [[-L, -L], [L, L]] => exact energy = 2 / (L * sqrt(2)) = sqrt(2) * 2^-550.
+    let diag_ref = [-l_big, -l_big, l_big, l_big];
+    let ed_diag =
+        energy_distance_point(&diag_ref, 2, 2, &[1.0, -1.0]).expect("energy irrational cancel");
+    let expected_diag = std::f64::consts::SQRT_2 * 2.0_f64.powi(-550);
+    assert!(
+        (ed_diag - expected_diag).abs() <= 4.0 * expected_diag * f64::EPSILON,
+        "expected {expected_diag:.17e}, got {ed_diag:.17e}"
+    );
+
     // S15 R4: edges (0,1,-1e16) and (0,2,1e16) with priors [1, 0, -1e16] must preserve the
     // +1.0 logit difference via compensated summation (~[0.731, 0.0, 0.269]), NOT [0.5, 0, 0.5].
     let edges_r4 = vec![
