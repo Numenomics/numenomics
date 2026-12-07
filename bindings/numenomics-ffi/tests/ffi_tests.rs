@@ -2762,6 +2762,13 @@ fn c11_header_mams_abi_and_live_c_call_smoke() {
     use std::path::PathBuf;
     use std::process::Command;
 
+    struct TmpDirGuard(PathBuf);
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let include_dir = manifest_dir.join("include");
     let c_src = r#"
@@ -2852,17 +2859,21 @@ int main(void) {
 
     let tmp_dir = std::env::temp_dir().join(format!("numenomics_c11_mams_{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let _guard = TmpDirGuard(tmp_dir.clone());
     let c_path = tmp_dir.join("mams_smoke.c");
     std::fs::write(&c_path, c_src).expect("write C smoke source");
 
-    // 1. Always verify strict C11 header signature compilation against numenomics.h.
+    // 1. Verify strict C11 header signature compilation against numenomics.h.
+    //    On Unix this is mandatory and must fail loudly if `cc` cannot be launched.
     let cc_check = Command::new("cc")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
         .arg(format!("-I{}", include_dir.display()))
         .arg(&c_path)
         .output();
+    #[cfg(unix)]
+    let out = cc_check.expect("failed to launch C compiler `cc` for C11 header check");
+    #[cfg(not(unix))]
     let Ok(out) = cc_check else {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return;
     };
     assert!(
@@ -2872,43 +2883,79 @@ int main(void) {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 2. On Unix, rebuild the cdylib for the active target/profile directory (fast no-op when
-    //    fresh, guarantees we never link a stale `.so`/`.dylib`), link, and execute the live C11 binary.
+    // 2. On Unix, build the cdylib in an isolated target directory and link the exact
+    //    `cdylib` path reported by Cargo's `compiler-artifact` JSON output (immune to
+    //    stale libraries and `CARGO_BUILD_TARGET` path layout differences).
     #[cfg(unix)]
     {
-        let exe = std::env::current_exe().expect("current_exe");
-        let target_profile_dir = exe
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("target profile dir");
-        let lib_name = if cfg!(target_os = "macos") {
-            "libnumenomics_ffi.dylib"
-        } else {
-            "libnumenomics_ffi.so"
-        };
+        let isolated_target = tmp_dir.join("target");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
         let mut cmd = Command::new(cargo);
-        cmd.args(["build", "-p", "numenomics-ffi", "--lib"]);
-        if let Some(target_root) = target_profile_dir.parent() {
-            cmd.arg("--target-dir").arg(target_root);
-        }
-        if target_profile_dir
-            .file_name()
-            .is_some_and(|n| n == "release")
-        {
+        cmd.args([
+            "build",
+            "-p",
+            "numenomics-ffi",
+            "--lib",
+            "--message-format=json",
+        ])
+        .arg("--target-dir")
+        .arg(&isolated_target);
+        if cfg!(not(debug_assertions)) {
             cmd.arg("--release");
         }
-        let status = cmd
+        let build_out = cmd
             .current_dir(&manifest_dir)
-            .status()
+            .output()
             .expect("build numenomics-ffi cdylib");
-        assert!(status.success(), "cargo build -p numenomics-ffi failed");
-        let lib_file = target_profile_dir.join(lib_name);
+        assert!(
+            build_out.status.success(),
+            "cargo build -p numenomics-ffi failed:\nstderr: {}",
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+
+        let cdylib_ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let mut lib_file: Option<std::path::PathBuf> = None;
+        for line in String::from_utf8_lossy(&build_out.stdout).lines() {
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if msg.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+                continue;
+            }
+            let target = msg.get("target");
+            let is_ffi = target.and_then(|t| t.get("name")).and_then(|v| v.as_str())
+                == Some("numenomics_ffi");
+            let has_cdylib = target
+                .and_then(|t| t.get("crate_types"))
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("cdylib")));
+            if is_ffi
+                && has_cdylib
+                && let Some(filenames) = msg.get("filenames").and_then(|v| v.as_array())
+            {
+                for f in filenames {
+                    if let Some(s) = f.as_str() {
+                        let p = PathBuf::from(s);
+                        if p.extension().and_then(|e| e.to_str()) == Some(cdylib_ext) {
+                            lib_file = Some(p);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let lib_file =
+            lib_file.expect("cargo compiler-artifact did not report numenomics_ffi cdylib");
         assert!(
             lib_file.is_file(),
-            "freshly built cdylib missing at {}",
+            "reported cdylib missing at {}",
             lib_file.display()
         );
+        let lib_dir = lib_file.parent().expect("cdylib parent dir");
         let bin_path = tmp_dir.join("mams_smoke");
         let link = Command::new("cc")
             .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
@@ -2917,7 +2964,7 @@ int main(void) {
             .arg("-o")
             .arg(&bin_path)
             .arg(&lib_file)
-            .arg(format!("-Wl,-rpath,{}", target_profile_dir.display()))
+            .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
             .output()
             .expect("link C11 mams smoke");
         assert!(
@@ -2935,5 +2982,4 @@ int main(void) {
             String::from_utf8_lossy(&run.stderr)
         );
     }
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

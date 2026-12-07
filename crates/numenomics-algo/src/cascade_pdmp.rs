@@ -579,10 +579,10 @@ impl LazyStats {
         x: &mut [f64],
         v: &[f64],
         last_t: &mut [f64],
-    ) {
+    ) -> bool {
         let t_prev = last_t[k];
         if t_now <= t_prev {
-            return;
+            return false;
         }
         let vk = v[k];
         let x_old = x[k];
@@ -602,6 +602,7 @@ impl LazyStats {
 
         x[k] = x_new;
         last_t[k] = t_now;
+        vk != 0.0
     }
 }
 
@@ -1031,11 +1032,20 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
         current_time = t_now;
         n_events += 1;
 
-        // Synchronize coordinate i and its direct neighbors to t_now.
-        stats.advance_coord(i, t_now, &mut x, &v, &mut last_t);
+        // Synchronize coordinate i and its direct neighbors to t_now, updating RefDistTracker
+        // on every stored position advance so accumulated binary64 rounding stays bounded.
+        if stats.advance_coord(i, t_now, &mut x, &v, &mut last_t)
+            && let Some(ref mut tr) = ref_tracker
+        {
+            tr.update_coord(i, t_now, x[i], v[i]);
+        }
         let nbrs_i = oracle.neighbors(i);
         for &m in nbrs_i {
-            stats.advance_coord(m, t_now, &mut x, &v, &mut last_t);
+            if stats.advance_coord(m, t_now, &mut x, &v, &mut last_t)
+                && let Some(ref mut tr) = ref_tracker
+            {
+                tr.update_coord(m, t_now, x[m], v[m]);
+            }
         }
 
         let mut velocity_changed = false;
@@ -1084,7 +1094,7 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
             }
         }
 
-        let cur_ref_dist_sq = if let Some(ref mut tr) = ref_tracker {
+        let mut cur_ref_dist_sq = if let Some(ref mut tr) = ref_tracker {
             if velocity_changed {
                 tr.update_coord(i, t_now, x[i], v[i]);
             }
@@ -1125,10 +1135,24 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
                 if heap.is_pending_hit_zero_at(j, t_now) {
                     continue;
                 }
+                let mut nbr_advanced = false;
                 if !clique_neighbors && v[j] != 0.0 {
                     for &m in oracle.neighbors(j) {
-                        stats.advance_coord(m, t_now, &mut x, &v, &mut last_t);
+                        if stats.advance_coord(m, t_now, &mut x, &v, &mut last_t) {
+                            if let Some(ref mut tr) = ref_tracker {
+                                tr.update_coord(m, t_now, x[m], v[m]);
+                            }
+                            nbr_advanced = true;
+                        }
                     }
+                }
+                if nbr_advanced {
+                    cur_ref_dist_sq = if let Some(ref mut tr) = ref_tracker {
+                        tr.maybe_reanchor(t_now, &x, &v, &last_t);
+                        tr.query_upper(t_now)
+                    } else {
+                        None
+                    };
                 }
                 schedule_coord(
                     oracle,
@@ -3281,14 +3305,15 @@ mod tests {
             "RefDistTracker upper {upper_abs:.1} must dominate absorbed exact squared distance {exact_abs:.1}"
         );
 
-        // 2a-ter. Re-anchoring cancellation counterexample: x = x_ref = 2^54, v = inv_s = 1,
-        //         last_t = 0, re-anchored at t = 1, queried at t = 3 (exact = 9, LazyCoordState = 16).
+        // 2a-ter. Re-anchoring and repeated no-velocity-change advance rounding counterexample:
+        //         x = x_ref = 2^54, v = inv_s = 1, last_t = 0, re-anchored at t = 1, queried at
+        //         t = 3 (exact = 9, LazyCoordState = 16), then repeatedly advanced at t = 3, 6, ..., 300.
         let big = (1_u64 << 54) as f64;
         let xref_big = [big];
         let invs_big = [1.0];
-        let x_big = [big];
+        let mut x_big = [big];
         let v_big = [1.0];
-        let lt_big = [0.0];
+        let mut lt_big = [0.0];
         let mut tr_big = RefDistTracker::new(&xref_big, &invs_big, &x_big, &v_big);
         tr_big.reanchor_now(1.0, &x_big, &v_big, &lt_big);
         let upper_big = tr_big
@@ -3297,6 +3322,21 @@ mod tests {
         assert!(
             upper_big >= 16.0,
             "re-anchored RefDistTracker upper {upper_big} must dominate both exact 9.0 and LazyCoordState 16.0"
+        );
+        let mut stats_big = LazyStats::new(1, 0.0, 300.0);
+        for step in 1..=100_u32 {
+            let t = 3.0 * f64::from(step);
+            if stats_big.advance_coord(0, t, &mut x_big, &v_big, &mut lt_big) {
+                tr_big.update_coord(0, t, x_big[0], v_big[0]);
+            }
+        }
+        let lazy_sq = (x_big[0] - xref_big[0]).powi(2);
+        let upper_300 = tr_big
+            .query_upper(300.0)
+            .expect("RefDistTracker must remain finite after repeated advances");
+        assert!(
+            upper_300 >= lazy_sq && lazy_sq >= 160_000.0,
+            "RefDistTracker upper {upper_300} must dominate accumulated lazy squared distance {lazy_sq}"
         );
 
         // 2b. Simultaneous HitZero on two coupled adjacent pixels initialized at +1 with v = -1

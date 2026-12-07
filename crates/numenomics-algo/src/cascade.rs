@@ -3274,19 +3274,28 @@ fn global_q0_imh_step<E: GradEvaluator>(
 /// states/values and NOT on `cur_idx`), then performs the exact cumulative-shift transition by
 /// `+w_max (mod 1)`. Preserves genuine non-reversible clockwise flow and exact global balance
 /// `sum_i w_i P_{ij} = w_j` with zero self-rejection (`P_{ii} = 0`) whenever `max_k w_k <= 0.5`.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn uniform_index_exact(rng: &mut Substream, bound: usize) -> usize {
+    debug_assert!(bound > 0);
+    let bound_u64 = bound as u64;
+    let threshold = bound_u64.wrapping_neg() % bound_u64;
+    loop {
+        let r = rng.next_u64();
+        if r >= threshold {
+            return (r % bound_u64) as usize;
+        }
+    }
+}
+
 fn suwa_todo_select_from(log_weights: &[f64], cur_idx: usize, rng: &mut Substream) -> usize {
     let p = log_weights.len();
     if p <= 1 || cur_idx >= p {
         return cur_idx.min(p.saturating_sub(1));
     }
-    // Assign strictly unique integer ranks via a uniform Fisher-Yates permutation so exact
-    // weight ties can NEVER collide or leak slot-index bias, preserving exact global balance
-    // while strictly distinct weights remain in canonical non-reversible descending order.
+    // Assign strictly unique integer ranks via an exact unbiased Fisher-Yates permutation
+    // (rejection sampling on u64) so exact weight ties can NEVER collide or carry modulo/grid
+    // bias, preserving exact global balance while strictly distinct weights remain canonical.
     let mut rank_stack = [0_usize; 16];
     let mut rank_heap;
     let ranks: &mut [usize] = if p <= 16 {
@@ -3299,7 +3308,7 @@ fn suwa_todo_select_from(log_weights: &[f64], cur_idx: usize, rng: &mut Substrea
         *slot = i;
     }
     for i in (1..p).rev() {
-        let j = ((rng.uniform_f64() * ((i + 1) as f64)).floor() as usize).min(i);
+        let j = uniform_index_exact(rng, i + 1);
         ranks.swap(i, j);
     }
     suwa_todo_select_from_with_tie_break(log_weights, cur_idx, rng, |a, b| ranks[a].cmp(&ranks[b]))
