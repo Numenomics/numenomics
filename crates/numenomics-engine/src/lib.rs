@@ -26,12 +26,18 @@ pub use numenomics_algo::bayes_afl::{
     shrink_failing_program,
 };
 pub use numenomics_algo::cascade::{
-    CascadeConfig, CascadeOutcome, CascadeRoute, DefensiveMixture, RoutingGate, SmcParticle,
-    SmcPlan, assemble_cascade_nuts_outcome, assemble_weighted_outcome, evaluate_routing_gate,
-    finalize_smc_particles, init_smc_prod_particle, mutate_smc_prod_particle,
-    run_cascade_bridge_local, run_cascade_local, run_cascade_parallel, run_cascade_smc_local,
-    run_flattened_nuts_chain, run_smc_pilot_local, run_tier0_particle, run_tier1_particle,
-    select_cascade_route, smc_prod_reweight_and_resample, validate_cascade_run,
+    CascadeConfig, CascadeOutcome, CascadeRoute, DefensiveMixture, HighDPolicy, RoutingGate,
+    SmcParticle, SmcPlan, assemble_cascade_nuts_outcome, assemble_weighted_outcome,
+    evaluate_routing_gate, finalize_smc_particles, init_smc_prod_particle,
+    mutate_smc_prod_particle, run_cascade_bridge_local, run_cascade_local, run_cascade_parallel,
+    run_cascade_smc_local, run_flattened_mams_chain, run_flattened_nuts_chain, run_smc_pilot_local,
+    run_tier0_particle, run_tier1_particle, select_cascade_route, smc_prod_reweight_and_resample,
+    validate_cascade_run,
+};
+pub use numenomics_algo::cascade_pdmp::{
+    LazyCoordState, LinearRateBound, LocalFactorOracle, SparseGaussianMrfOracle,
+    SparseLogisticSubsampleOracle, SparsePrecisionCholeskyOracle, StickyZigZagConfig,
+    StickyZigZagResult, run_sticky_zigzag,
 };
 pub use numenomics_algo::cascade_sbi::{
     CascadeMdn, CascadeMdnConfig, CascadeMdnSummary, MAX_MDN_COMPONENTS,
@@ -68,10 +74,15 @@ pub use numenomics_algo::levy_curl::{
     fit_levy_curl_plan_parallel, run_levy_curl_local, run_levy_curl_parallel,
     run_levy_curl_with_plan, run_levy_curl_with_plan_parallel, summarize_levy_curl_evidence,
 };
+pub use numenomics_algo::mams::{
+    MamsChainOutput, MamsConfig, MamsWarmupState, MamsWorkspace, assemble_mams_result,
+    run_mams_chain, run_mams_chain_fixed, run_mams_chain_with_metric, run_mams_local,
+    run_mams_parallel, run_mams_warmup,
+};
 pub use numenomics_algo::nuts::{
-    MetricAdaptation, NutsChainOutput, NutsConfig, assemble_nuts_result, run_nuts_chain,
-    run_nuts_local, run_nuts_local_with_config, run_nuts_parallel, run_nuts_plan_local,
-    run_nuts_plan_parallel,
+    LowRankDiagMetric, MetricAdaptation, NutsChainOutput, NutsConfig, assemble_nuts_result,
+    run_nuts_chain, run_nuts_chain_with_pretrained_metric, run_nuts_local,
+    run_nuts_local_with_config, run_nuts_parallel, run_nuts_plan_local, run_nuts_plan_parallel,
 };
 pub use numenomics_algo::polished_inla::{
     PartitionMode, PolishedInlaConfig, run_polished_inla_hessian,

@@ -44,9 +44,9 @@ pub use numenomics_engine::stan::{StanDomainAdapter, StanDomainEvaluator};
 use numenomics_engine::stan::{gq_seed_from_root, model_construction_seed_from_root};
 use numenomics_engine::{
     BridgeStanConfig, BridgeStanOracle, CascadeConfig, CascadeMdn, CascadeMdnConfig,
-    CascadeOutcome, CascadeRoute, ConstantAttestation, NonThreadedPolicy, NutsConfig,
-    run_cascade_local, run_cascade_parallel, run_importance_defensive, run_nuts_local_with_config,
-    run_nuts_parallel,
+    CascadeOutcome, CascadeRoute, ConstantAttestation, MamsConfig, NonThreadedPolicy, NutsConfig,
+    run_cascade_local, run_cascade_parallel, run_importance_defensive, run_mams_local,
+    run_mams_parallel, run_nuts_local_with_config, run_nuts_parallel,
 };
 use numenomics_gpu::cascade_vulkan::{
     DefensiveProposal, DefensiveProposalChart, VulkanCascadeConfig, VulkanCascadeEngine,
@@ -1142,6 +1142,164 @@ pub unsafe extern "C" fn numenomics_run_nuts(
     })
 }
 
+/// Run exact Metropolis-Adjusted Microcanonical Sampler (MAMS) on a registered [`NumenomicsOracle`].
+///
+/// Automatically dispatches to `run_mams_parallel` when `affinity == ConcurrentWorkers` and
+/// `n_chains > 1`, or `run_mams_local` on the caller thread otherwise. Writes a NUL-terminated
+/// JSON summary to `out_summary_json` (if non-null; caller frees via [`numenomics_string_free`]).
+///
+/// # Safety
+/// `oracle` must be a valid handle from [`numenomics_oracle_register`]; `out_result`,
+/// `out_summary_json` (if non-null), and `out_err` (if non-null) must be valid writable pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub unsafe extern "C" fn numenomics_run_mams(
+    oracle: *const NumenomicsOracle,
+    n_chains: usize,
+    n_warmup: usize,
+    n_draws: usize,
+    seed: u64,
+    out_result: *mut *mut NumenomicsResult,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if oracle.is_null() || out_result.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "oracle or out_result pointer is null",
+            );
+        }
+        // SAFETY: `out_result` is non-null.
+        unsafe {
+            *out_result = ptr::null_mut();
+        }
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+        // SAFETY: `oracle` is a valid registered handle.
+        let inner = Arc::clone(unsafe { &(*oracle).inner });
+        if let Err(e) = inner.check_thread_affinity() {
+            return write_error(out_err, oracle_error_code(&e), e.to_string());
+        }
+
+        let adapter = FfiDensityOracle {
+            inner: Arc::clone(&inner),
+        };
+        let device = ExecutionDevice::cpu();
+        let mut plan = InferencePlan::nuts(n_chains, n_warmup, n_draws, seed);
+        "MAMS".clone_into(&mut plan.method_name);
+        let config = MamsConfig {
+            n_warmup,
+            n_draws,
+            ..MamsConfig::default()
+        };
+
+        let inference_result =
+            if inner.guard.affinity == ExecutionAffinity::ConcurrentWorkers && n_chains > 1 {
+                match plan.prepare_parallel(&adapter, &device) {
+                    Ok(prepared) => run_mams_parallel(prepared, &config),
+                    Err(e) => return write_error(out_err, plan_error_code(&e), e.to_string()),
+                }
+            } else {
+                match plan.prepare(&adapter, &device) {
+                    Ok(prepared) => run_mams_local(prepared, &config),
+                    Err(e) => return write_error(out_err, plan_error_code(&e), e.to_string()),
+                }
+            };
+
+        match inference_result {
+            Ok(result) => {
+                if !out_summary_json.is_null() {
+                    let (n_div, max_rhat, min_ess_bulk, min_ess_tail) = match result.payload() {
+                        ResultPayload::ChainDraws { diagnostics, .. } => {
+                            let max_r = diagnostics
+                                .split_rank_rhat
+                                .iter()
+                                .copied()
+                                .filter(|v| v.is_finite())
+                                .fold(f64::NEG_INFINITY, f64::max);
+                            let min_b = diagnostics
+                                .ess_bulk
+                                .iter()
+                                .copied()
+                                .filter(|v| v.is_finite())
+                                .fold(f64::INFINITY, f64::min);
+                            let min_t = diagnostics
+                                .ess_tail
+                                .iter()
+                                .copied()
+                                .filter(|v| v.is_finite())
+                                .fold(f64::INFINITY, f64::min);
+                            (
+                                diagnostics.n_divergent,
+                                if max_r.is_finite() { Some(max_r) } else { None },
+                                if min_b.is_finite() { Some(min_b) } else { None },
+                                if min_t.is_finite() { Some(min_t) } else { None },
+                            )
+                        }
+                        _ => (0, None, None, None),
+                    };
+                    let eval_count = result
+                        .provenance()
+                        .notes
+                        .iter()
+                        .find_map(|s| s.strip_prefix("eval_count="))
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let mean_accept_rate = result
+                        .provenance()
+                        .notes
+                        .iter()
+                        .find_map(|s| s.strip_prefix("mean_accept_rate="))
+                        .and_then(|v| v.parse::<f64>().ok());
+                    let summary = serde_json::json!({
+                        "method": "MAMS",
+                        "n_chains": n_chains,
+                        "n_warmup": n_warmup,
+                        "n_draws": n_draws,
+                        "n_divergent": n_div,
+                        "max_rhat": max_rhat,
+                        "min_ess_bulk": min_ess_bulk,
+                        "min_ess_tail": min_ess_tail,
+                        "eval_count": eval_count,
+                        "mean_accept_rate": mean_accept_rate,
+                    });
+                    match CString::new(summary.to_string()) {
+                        Ok(cstr) => {
+                            // SAFETY: `out_summary_json` is non-null and writable per caller contract.
+                            unsafe {
+                                *out_summary_json = cstr.into_raw();
+                            }
+                        }
+                        Err(e) => {
+                            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string());
+                        }
+                    }
+                }
+                // SAFETY: `out_result` is non-null and writable.
+                unsafe {
+                    *out_result = Box::into_raw(Box::new(NumenomicsResult { result }));
+                }
+                NUMENOMICS_OK
+            }
+            Err(e) => write_error(out_err, oracle_error_code(&e), e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_run_mams",
+        )
+    })
+}
+
 /// Run Self-Normalized Importance Sampling (defensive Student-`t` proposal + Paper 14 `HzPsis`)
 /// on a registered [`NumenomicsOracle`].
 ///
@@ -1217,6 +1375,8 @@ pub const NUMENOMICS_CASCADE_FLAG_DELAYED_ACCEPT: u32 = 1 << 5;
 pub const NUMENOMICS_CASCADE_FLAG_NO_WALNUTS: u32 = 1 << 6;
 /// `numenomics_run_cascade_stan` mode flag: caller explicitly attests exact normalization constants (`1 << 7`).
 pub const NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS: u32 = 1 << 7;
+/// `numenomics_run_cascade` mode flag: use exact Metropolis-Adjusted Microcanonical Sampler (MAMS) in flattened `z`-space (`1 << 8`).
+pub const NUMENOMICS_CASCADE_FLAG_MAMS: u32 = 1 << 8;
 
 fn build_cascade_plan_and_config(
     n_chains: usize,
@@ -1258,6 +1418,10 @@ fn build_cascade_plan_and_config(
     }
     if (mode_flags & NUMENOMICS_CASCADE_FORCE_NUTS) != 0 {
         config.force_route = Some(CascadeRoute::FlattenedNuts);
+    }
+    if (mode_flags & NUMENOMICS_CASCADE_FLAG_MAMS) != 0 {
+        config.enable_mams_highd = true;
+        config.force_route = Some(CascadeRoute::MicrocanonicalMams);
     }
     (plan, config)
 }

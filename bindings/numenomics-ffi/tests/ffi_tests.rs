@@ -2672,3 +2672,82 @@ fn pde_boundary_callback_error_propagates_in_fit_and_eval_batch() {
         numenomics_pde_solver_free(solver);
     }
 }
+
+#[test]
+fn ffi_run_mams_and_cascade_mams_flag() {
+    use numenomics_ffi::{
+        NUMENOMICS_CASCADE_FLAG_MAMS, numenomics_run_cascade, numenomics_run_mams,
+    };
+
+    let mut ctx = ForeignGaussianCtx::new([1.5, -0.75]);
+    let vtable = make_valid_vtable(&mut ctx, NUMENOMICS_AFFINITY_CONCURRENT_WORKERS);
+    let mut oracle: *mut NumenomicsOracle = ptr::null_mut();
+    let mut err: *mut NumenomicsError = ptr::null_mut();
+
+    // SAFETY: `vtable`, `oracle`, and `err` are valid stack pointers.
+    let rc_reg = unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
+    assert_eq!(rc_reg, NUMENOMICS_OK);
+    assert!(!oracle.is_null());
+
+    // 1. Direct `numenomics_run_mams`
+    let mut res_mams: *mut NumenomicsResult = ptr::null_mut();
+    let mut summary_mams: *mut c_char = ptr::null_mut();
+    // SAFETY: `oracle` is valid and all out pointers are writable.
+    let rc_mams = unsafe {
+        numenomics_run_mams(
+            oracle,
+            2,
+            150,
+            200,
+            2026_1207,
+            &raw mut res_mams,
+            &raw mut summary_mams,
+            &raw mut err,
+        )
+    };
+    assert_eq!(rc_mams, NUMENOMICS_OK);
+    assert!(!res_mams.is_null());
+    assert!(!summary_mams.is_null());
+    // SAFETY: `summary_mams` is a NUL-terminated string allocated by numenomics-ffi.
+    let mams_json = unsafe { CStr::from_ptr(summary_mams).to_string_lossy().into_owned() };
+    assert!(mams_json.contains("\"method\":\"MAMS\""), "summary={mams_json}");
+    // SAFETY: Free pointers allocated by numenomics-ffi.
+    unsafe {
+        numenomics_string_free(summary_mams);
+        numenomics_result_free(res_mams);
+    }
+
+    // 2. `numenomics_run_cascade` with `NUMENOMICS_CASCADE_FLAG_MAMS`
+    let mut res_casc: *mut NumenomicsResult = ptr::null_mut();
+    let mut summary_casc: *mut c_char = ptr::null_mut();
+    // SAFETY: `oracle` is valid and all out pointers are writable.
+    let rc_casc = unsafe {
+        numenomics_run_cascade(
+            oracle,
+            2,
+            150,
+            200,
+            0,
+            2026_1208,
+            NUMENOMICS_CASCADE_FLAG_MAMS,
+            &raw mut res_casc,
+            &raw mut summary_casc,
+            &raw mut err,
+        )
+    };
+    assert_eq!(rc_casc, NUMENOMICS_OK);
+    assert!(!res_casc.is_null());
+    assert!(!summary_casc.is_null());
+    // SAFETY: `summary_casc` is a NUL-terminated string allocated by numenomics-ffi.
+    let casc_json = unsafe { CStr::from_ptr(summary_casc).to_string_lossy().into_owned() };
+    assert!(
+        casc_json.contains("\"route\":\"MicrocanonicalMams\""),
+        "cascade summary={casc_json}"
+    );
+    // SAFETY: Free pointers allocated by numenomics-ffi.
+    unsafe {
+        numenomics_string_free(summary_casc);
+        numenomics_result_free(res_casc);
+        numenomics_oracle_free(oracle, &raw mut err);
+    }
+}

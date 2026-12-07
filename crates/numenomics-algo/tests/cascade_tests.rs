@@ -859,11 +859,13 @@ fn rotated_2mode_5d_mixture_tier1_does_not_silently_miss_mode2() {
     let forced_tier0_fail_gate = RoutingGate {
         m_gate: 128,
         k_hat: 0.75,
+        k_hat_safe: 0.75,
         ess_raw: 12.0,
         ess_smooth: 12.0,
         min_eff: 12.0 / 128.0,
         shell_max_excess: 1.0,
         shell_flagged: false,
+        shell_inconclusive: false,
         tier0_passed: false,
         m_prod: 1024,
     };
@@ -962,7 +964,12 @@ fn rosenbrock_5pair_10d_unimodal_charting_and_accuracy() {
     }
     assert!(
         max_z_err < 0.25,
-        "expected tight mean z-error (< 0.25) on 5-pair 10D Rosenbrock, got {max_z_err:.4}"
+        "expected tight mean z-error (< 0.25) on 5-pair 10D Rosenbrock, got {max_z_err:.4}; result_diag={:?}, notes={:?}",
+        match out.result.payload() {
+            ResultPayload::ChainDraws { diagnostics, .. } => format!("{diagnostics:?}"),
+            _ => "other".to_owned(),
+        },
+        out.result.provenance().notes
     );
     if let ResultPayload::ChainDraws { diagnostics, .. } = out.result.payload() {
         assert_eq!(
@@ -1301,7 +1308,12 @@ fn high_d_256d_fast_path_routes_directly_to_flattened_nuts_and_recovers_moments(
     )
     .expect("run 256d cascade");
 
-    assert_eq!(out.route, CascadeRoute::FlattenedNuts);
+    assert_eq!(
+        out.route,
+        CascadeRoute::MicrocanonicalMams,
+        "256D expected MicrocanonicalMams; notes={:?}",
+        out.result.provenance().notes
+    );
     assert_eq!(
         out.gate.m_gate, 0,
         "expected high-D fast path to skip IS pilot gate"
@@ -1317,6 +1329,18 @@ fn high_d_256d_fast_path_routes_directly_to_flattened_nuts_and_recovers_moments(
         (m0 - 0.5).abs() < 0.30 && (m1 - 1.0).abs() < 0.35,
         "256D mean recovery error: m0={m0:.3} (true 0.5), m1={m1:.3} (true 1.0)"
     );
+
+    // Explicit NutsOnly override still routes directly to FlattenedNuts.
+    let nuts_cfg = CascadeConfig {
+        highd_policy: numenomics_algo::cascade::HighDPolicy::NutsOnly,
+        ..CascadeConfig::default()
+    };
+    let out_nuts = run_cascade_local(
+        plan.prepare(&oracle, &device).expect("prepare 256d nuts"),
+        &nuts_cfg,
+    )
+    .expect("run 256d nuts cascade");
+    assert_eq!(out_nuts.route, CascadeRoute::FlattenedNuts);
 }
 
 // ============================================================================
