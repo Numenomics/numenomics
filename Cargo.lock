@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-algo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "faer",
  "numenomics-core",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-diag"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "numenomics-core",
  "serde",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "numenomics-algo",
  "numenomics-core",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "numenomics-algo",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-gpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "numenomics-core",
  "numenomics-diag",
@@ -978,7 +978,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-stan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libloading",
  "numenomics-core",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "numenomics-algo",
  "numenomics-core",

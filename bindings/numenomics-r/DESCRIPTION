@@ -1,6 +1,6 @@
 Package: numenomics
 Title: Rust-Core Probabilistic Inference Engine with BridgeStan Support
-Version: 0.1.0
+Version: 0.2.0
 Authors@R: person(
     "Maximilian", "Scholz",
     role = c("aut", "cre"),

@@ -88,12 +88,14 @@ pub enum CascadeRoute {
 /// [`CascadeConfig::force_route`] is `None`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HighDPolicy {
-    /// Always route `dim >= 256` directly to `FlattenedNuts`.
+    /// Always route `dim >= 256` directly to `FlattenedNuts` with `LowRankFisher` metric
+    /// adaptation and global `q_0` IMH (default: avoids wasted MAMS warmup on stiff/nonsmooth
+    /// high-dimensional Stan posteriors while retaining the `O(d)` Phase 1 fast path).
+    #[default]
     NutsOnly,
-    /// Zero-waste warmup-and-route (default when `n_warmup >= 100`): run fast MAMS warmup
+    /// Zero-waste warmup-and-route (opt-in when `n_warmup >= 100`): run fast MAMS warmup
     /// fitting `LowRankDiagMetric`, then route smooth targets to frozen `MicrocanonicalMams`
     /// and multiscale/nonsmooth targets to pre-trained WALNUTS (`n_retune_warmup = 35`).
-    #[default]
     AutoWarmupGate,
     /// Always route `dim >= 256` directly to `MicrocanonicalMams`.
     ForceMams,
@@ -129,7 +131,7 @@ pub struct CascadeConfig {
     #[serde(default)]
     pub enable_mams_highd: bool,
     /// Automatic high-dimensional (`dim >= 256`) routing policy when `force_route` is `None`
-    /// (default [`HighDPolicy::AutoWarmupGate`]).
+    /// (default [`HighDPolicy::NutsOnly`]).
     #[serde(default)]
     pub highd_policy: HighDPolicy,
 }
@@ -152,7 +154,7 @@ impl Default for CascadeConfig {
             show_progress: false,
             enable_delayed_acceptance: false,
             enable_mams_highd: false,
-            highd_policy: HighDPolicy::AutoWarmupGate,
+            highd_policy: HighDPolicy::NutsOnly,
         }
     }
 }
@@ -8027,8 +8029,11 @@ mod tests {
 
         let device = ExecutionDevice::cpu();
         let plan = test_plan(2, 150, 150, 2026_0903);
-        let cfg = CascadeConfig::default();
-        assert_eq!(cfg.highd_policy, HighDPolicy::AutoWarmupGate);
+        assert_eq!(CascadeConfig::default().highd_policy, HighDPolicy::NutsOnly);
+        let cfg = CascadeConfig {
+            highd_policy: HighDPolicy::AutoWarmupGate,
+            ..CascadeConfig::default()
+        };
 
         let out_local = run_cascade_local(plan.prepare(&oracle, &device).expect("prepare"), &cfg)
             .expect("high-d auto warmup gate local");

@@ -1302,45 +1302,45 @@ fn high_d_256d_fast_path_routes_directly_to_flattened_nuts_and_recovers_moments(
 
     let device = ExecutionDevice::cpu();
     let plan = cascade_plan(2, 150, 200, 2026_0705, false);
-    let out = run_cascade_local(
-        plan.prepare(&oracle, &device).expect("prepare 256d"),
+    // Default HighDPolicy::NutsOnly routes directly to FlattenedNuts with O(d) fast Phase 1.
+    let out_nuts = run_cascade_local(
+        plan.prepare(&oracle, &device).expect("prepare 256d nuts"),
         &CascadeConfig::default(),
     )
-    .expect("run 256d cascade");
-
+    .expect("run 256d nuts cascade");
+    assert_eq!(out_nuts.route, CascadeRoute::FlattenedNuts);
     assert_eq!(
-        out.route,
-        CascadeRoute::MicrocanonicalMams,
-        "256D expected MicrocanonicalMams; notes={:?}",
-        out.result.provenance().notes
-    );
-    assert_eq!(
-        out.gate.m_gate, 0,
+        out_nuts.gate.m_gate, 0,
         "expected high-D fast path to skip IS pilot gate"
     );
     assert!(
-        out.transform.phase1_evals < 150,
+        out_nuts.transform.phase1_evals < 150,
         "expected O(d) fast Phase 1 (< 150 evals), got {}",
-        out.transform.phase1_evals
+        out_nuts.transform.phase1_evals
     );
-    let m0 = posterior_expectation(&out.result, |th| th[0]);
-    let m1 = posterior_expectation(&out.result, |th| th[1]);
+    let m0 = posterior_expectation(&out_nuts.result, |th| th[0]);
+    let m1 = posterior_expectation(&out_nuts.result, |th| th[1]);
     assert!(
         (m0 - 0.5).abs() < 0.30 && (m1 - 1.0).abs() < 0.35,
         "256D mean recovery error: m0={m0:.3} (true 0.5), m1={m1:.3} (true 1.0)"
     );
 
-    // Explicit NutsOnly override still routes directly to FlattenedNuts.
-    let nuts_cfg = CascadeConfig {
-        highd_policy: numenomics_algo::cascade::HighDPolicy::NutsOnly,
+    // Opt-in AutoWarmupGate routes smooth 256D targets to MicrocanonicalMams.
+    let auto_cfg = CascadeConfig {
+        highd_policy: numenomics_algo::cascade::HighDPolicy::AutoWarmupGate,
         ..CascadeConfig::default()
     };
-    let out_nuts = run_cascade_local(
-        plan.prepare(&oracle, &device).expect("prepare 256d nuts"),
-        &nuts_cfg,
+    let out = run_cascade_local(
+        plan.prepare(&oracle, &device).expect("prepare 256d auto"),
+        &auto_cfg,
     )
-    .expect("run 256d nuts cascade");
-    assert_eq!(out_nuts.route, CascadeRoute::FlattenedNuts);
+    .expect("run 256d auto cascade");
+    assert_eq!(
+        out.route,
+        CascadeRoute::MicrocanonicalMams,
+        "256D AutoWarmupGate expected MicrocanonicalMams; notes={:?}",
+        out.result.provenance().notes
+    );
 }
 
 // ============================================================================

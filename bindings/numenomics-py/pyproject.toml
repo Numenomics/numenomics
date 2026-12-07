@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "numenomics"
-version = "0.1.0"
+version = "0.2.0"
 description = "Rust-core probabilistic inference engine with zero-copy read-only NumPy views and BridgeStan support"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
