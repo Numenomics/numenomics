@@ -1860,7 +1860,7 @@ const RQS_BOUND: f64 = 5.0;
 /// Legacy v0.1.x RQS bin count used when deserializing payloads without explicit `rqs_bins`.
 const LEGACY_RQS_BINS: usize = 8;
 /// Legacy v0.1.x RQS tail boundary used when deserializing payloads without explicit `rqs_bound`.
-const LEGACY_RQS_BOUND: f64 = 3.5;
+const LEGACY_RQS_BOUND: f64 = 5.0;
 /// Minimum spline bin width.
 const RQS_MIN_BIN_WIDTH: f64 = 1e-3;
 /// Minimum spline bin height.
@@ -2619,6 +2619,14 @@ impl FlowBatchScratch {
     }
 }
 
+const fn default_inferred_rqs_bins() -> usize {
+    usize::MAX
+}
+
+const fn default_legacy_rqs_bound() -> f64 {
+    LEGACY_RQS_BOUND
+}
+
 #[derive(Deserialize)]
 struct CascadeFlowWire {
     d_y: usize,
@@ -2627,16 +2635,48 @@ struct CascadeFlowWire {
     hidden_dim: usize,
     #[serde(default)]
     use_rqs: bool,
-    #[serde(default)]
-    rqs_bins: Option<usize>,
-    #[serde(default)]
-    rqs_bound: Option<f64>,
+    #[serde(default = "default_inferred_rqs_bins")]
+    rqs_bins: usize,
+    #[serde(default = "default_legacy_rqs_bound")]
+    rqs_bound: f64,
     mu_y: Vec<f64>,
     sd_y: Vec<f64>,
     mu_th: Vec<f64>,
     sd_th: Vec<f64>,
     log_det_sd_th: f64,
     blocks: Vec<CouplingBlock>,
+}
+
+fn validate_orthogonal_rotation(rot: &[f64], d: usize, b_idx: usize) -> Result<(), String> {
+    if rot.is_empty() {
+        return Ok(());
+    }
+    if rot.len() != d * d {
+        return Err(format!(
+            "CascadeFlow block {b_idx} rotation length mismatch: {}",
+            rot.len()
+        ));
+    }
+    if !rot.iter().all(|v| v.is_finite()) {
+        return Err(format!(
+            "CascadeFlow block {b_idx} rotation contains non-finite entries"
+        ));
+    }
+    for i in 0..d {
+        for j in 0..d {
+            let mut dot = 0.0;
+            for k in 0..d {
+                dot += rot[k * d + i] * rot[k * d + j];
+            }
+            let target = if i == j { 1.0 } else { 0.0 };
+            if !dot.is_finite() || (dot - target).abs() > 1e-6 {
+                return Err(format!(
+                    "CascadeFlow block {b_idx} rotation is not orthogonal: (Q^T Q)[{i},{j}]={dot}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl TryFrom<CascadeFlowWire> for CascadeFlow {
@@ -2671,8 +2711,33 @@ impl TryFrom<CascadeFlowWire> for CascadeFlow {
                 "CascadeFlow standardization parameters must be finite and positive".to_owned(),
             );
         }
-        let rqs_bins = wire.rqs_bins.unwrap_or(LEGACY_RQS_BINS);
-        let rqs_bound = wire.rqs_bound.unwrap_or(LEGACY_RQS_BOUND);
+        let rqs_bins = if wire.rqs_bins == usize::MAX {
+            if wire.use_rqs {
+                if let Some(first) = wire.blocks.first() {
+                    let n_tr = first.trans_idx.len();
+                    if n_tr == 0 || !first.l_out.out_dim.is_multiple_of(n_tr) {
+                        return Err(
+                            "CascadeFlow block 0 l_out.out_dim is not divisible by trans_idx.len()"
+                                .to_owned(),
+                        );
+                    }
+                    let per_dim = first.l_out.out_dim / n_tr;
+                    if !(per_dim + 1).is_multiple_of(3) {
+                        return Err(format!(
+                            "CascadeFlow block 0 RQS output width {per_dim} is not 3K-1"
+                        ));
+                    }
+                    (per_dim + 1) / 3
+                } else {
+                    LEGACY_RQS_BINS
+                }
+            } else {
+                RQS_BINS
+            }
+        } else {
+            wire.rqs_bins
+        };
+        let rqs_bound = wire.rqs_bound;
         if wire.use_rqs {
             if !(2..=RQS_MAX_BINS).contains(&rqs_bins) {
                 return Err(format!(
@@ -2680,7 +2745,8 @@ impl TryFrom<CascadeFlowWire> for CascadeFlow {
                 ));
             }
             let min_span = (rqs_bins as f64) * RQS_MIN_BIN_WIDTH.max(RQS_MIN_BIN_HEIGHT);
-            if !rqs_bound.is_finite() || rqs_bound <= 0.0 || 2.0 * rqs_bound <= min_span {
+            let span = 2.0 * rqs_bound;
+            if !rqs_bound.is_finite() || !span.is_finite() || rqs_bound <= 0.0 || span <= min_span {
                 return Err(format!(
                     "CascadeFlow rqs_bound={rqs_bound} invalid for rqs_bins={rqs_bins}"
                 ));
@@ -2697,26 +2763,29 @@ impl TryFrom<CascadeFlowWire> for CascadeFlow {
                     "CascadeFlow block {b_idx} has invalid coupling indices"
                 ));
             }
-            if !blk.rot.is_empty() && blk.rot.len() != wire.d_theta * wire.d_theta {
-                return Err(format!(
-                    "CascadeFlow block {b_idx} rotation length mismatch: {}",
-                    blk.rot.len()
-                ));
-            }
+            validate_orthogonal_rotation(&blk.rot, wire.d_theta, b_idx)?;
             let expected_in = blk.fixed_idx.len() + d_ctx;
             if blk.l0.in_dim != expected_in
                 || blk.l0.out_dim != h
                 || blk.l0.w.len() != expected_in * h
                 || blk.l0.b.len() != h
+                || !blk.l0.w.iter().all(|v| v.is_finite())
+                || !blk.l0.b.iter().all(|v| v.is_finite())
             {
-                return Err(format!("CascadeFlow block {b_idx} l0 shape mismatch"));
+                return Err(format!(
+                    "CascadeFlow block {b_idx} l0 shape or values invalid"
+                ));
             }
             if blk.l1.in_dim != h
                 || blk.l1.out_dim != h
                 || blk.l1.w.len() != h * h
                 || blk.l1.b.len() != h
+                || !blk.l1.w.iter().all(|v| v.is_finite())
+                || !blk.l1.b.iter().all(|v| v.is_finite())
             {
-                return Err(format!("CascadeFlow block {b_idx} l1 shape mismatch"));
+                return Err(format!(
+                    "CascadeFlow block {b_idx} l1 shape or values invalid"
+                ));
             }
             let expected_out = if wire.use_rqs {
                 rqs_params_per_dim(rqs_bins) * blk.trans_idx.len()
@@ -2727,9 +2796,11 @@ impl TryFrom<CascadeFlowWire> for CascadeFlow {
                 || blk.l_out.out_dim != expected_out
                 || blk.l_out.w.len() != h * expected_out
                 || blk.l_out.b.len() != expected_out
+                || !blk.l_out.w.iter().all(|v| v.is_finite())
+                || !blk.l_out.b.iter().all(|v| v.is_finite())
             {
                 return Err(format!(
-                    "CascadeFlow block {b_idx} l_out shape mismatch: expected out_dim={expected_out}, got {}",
+                    "CascadeFlow block {b_idx} l_out shape or values invalid: expected out_dim={expected_out}, got {}",
                     blk.l_out.out_dim
                 ));
             }
@@ -4296,11 +4367,13 @@ fn optimize_ensemble_weights(
 
     // Track the exact best single candidate on these same validation rows so pruning
     // or finite EM iterations can never return a mixture worse than the best single member.
+    // Multiply by `1 / n_val` per term to avoid overflow when individual log-densities are huge.
+    let inv_n = 1.0 / (n_val as f64);
     let mut best_single_m = 0_usize;
     let mut best_single_nll = f64::INFINITY;
     for (m, row) in log_densities.iter().enumerate() {
         if valid[m] {
-            let single_nll = -row.iter().sum::<f64>() / (n_val as f64);
+            let single_nll: f64 = row.iter().map(|&lp| -lp * inv_n).sum();
             if single_nll.is_finite() && single_nll < best_single_nll {
                 best_single_nll = single_nll;
                 best_single_m = m;
@@ -4408,7 +4481,7 @@ fn optimize_ensemble_weights(
         .map(|&wm| if wm > 0.0 { wm.ln() } else { f64::NEG_INFINITY })
         .collect();
     let mut terms = vec![f64::NEG_INFINITY; m_tot];
-    let mut nll_sum = 0.0;
+    let mut ens_nll = 0.0;
     for i in 0..n_val {
         for m in 0..m_tot {
             terms[m] = if w[m] > 0.0 {
@@ -4417,9 +4490,8 @@ fn optimize_ensemble_weights(
                 f64::NEG_INFINITY
             };
         }
-        nll_sum -= log_sum_exp(&terms);
+        ens_nll -= log_sum_exp(&terms) * inv_n;
     }
-    let ens_nll = nll_sum / (n_val as f64);
     if !ens_nll.is_finite() || best_single_nll <= ens_nll {
         w.fill(0.0);
         w[best_single_m] = 1.0;
@@ -4557,13 +4629,26 @@ impl CascadeSbiAuto {
                     0.0,
                 ),
             );
-            let (mdn, mdn_sum) = mdn_res?;
-            let (flow, flow_sum) = flow_res?;
-            let mdn_val_nll = mdn_sum.best_val_nll + mdn.log_det_sd_th();
-            let flow_val_nll = flow_sum.best_val_nll + flow.log_det_sd_th();
+            let (mdn, _mdn_sum) = mdn_res?;
+            let (flow, _flow_sum) = flow_res?;
+            let all_indices: Vec<usize> = (0..n_train).collect();
+            let inv_n = 1.0 / (n_train as f64);
+            let mdn_lps = mdn.log_density_pairs(train_y, train_theta, &all_indices);
+            let flow_lps = flow.log_density_pairs(train_y, train_theta, &all_indices);
+            let mdn_val_nll = if mdn_lps.len() == n_train && mdn_lps.iter().all(|v| v.is_finite()) {
+                mdn_lps.iter().map(|&lp| -lp * inv_n).sum::<f64>()
+            } else {
+                f64::INFINITY
+            };
+            let flow_val_nll =
+                if flow_lps.len() == n_train && flow_lps.iter().all(|v| v.is_finite()) {
+                    flow_lps.iter().map(|&lp| -lp * inv_n).sum::<f64>()
+                } else {
+                    f64::INFINITY
+                };
             if !flow_val_nll.is_finite() && !mdn_val_nll.is_finite() {
                 return Err(OracleError::DomainError {
-                    message: "CascadeSbiAuto::fit: no candidate produced a finite validation NLL"
+                    message: "CascadeSbiAuto::fit: no candidate produced finite log-densities"
                         .to_owned(),
                 });
             }
@@ -7146,6 +7231,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn legacy_8bin_rqs_flow_deserializes_and_runs_inference_and_rejects_bad_head_shape() {
         let d_y = 2_usize;
         let d_theta = 2_usize;
@@ -7227,6 +7313,82 @@ mod tests {
             serde_json::from_value::<CascadeFlow>(bad_json).is_err(),
             "mismatched RQS head shape must be rejected on deserialize"
         );
+
+        // Overflowing rqs_bound (2 * 1e308 = inf) must be rejected on deserialize.
+        let bad_bound = serde_json::json!({
+            "d_y": d_y,
+            "d_theta": d_theta,
+            "n_blocks": 2,
+            "hidden_dim": hidden,
+            "use_rqs": true,
+            "rqs_bins": 8,
+            "rqs_bound": 1e308,
+            "mu_y": vec![0.0; d_y],
+            "sd_y": vec![1.0; d_y],
+            "mu_th": vec![0.0; d_theta],
+            "sd_th": vec![1.0; d_theta],
+            "log_det_sd_th": 0.0,
+            "blocks": blocks,
+        });
+        assert!(
+            serde_json::from_value::<CascadeFlow>(bad_bound).is_err(),
+            "overflowing rqs_bound=1e308 must be rejected on deserialize"
+        );
+
+        // Zero / non-orthogonal rotation matrix must be rejected on deserialize.
+        let mut bad_rot_blocks = blocks.clone();
+        bad_rot_blocks[0].rot = vec![0.0; d_theta * d_theta];
+        let bad_rot = serde_json::json!({
+            "d_y": d_y,
+            "d_theta": d_theta,
+            "n_blocks": 2,
+            "hidden_dim": hidden,
+            "use_rqs": true,
+            "rqs_bins": 8,
+            "rqs_bound": 5.0,
+            "mu_y": vec![0.0; d_y],
+            "sd_y": vec![1.0; d_y],
+            "mu_th": vec![0.0; d_theta],
+            "sd_th": vec![1.0; d_theta],
+            "log_det_sd_th": 0.0,
+            "blocks": bad_rot_blocks,
+        });
+        assert!(
+            serde_json::from_value::<CascadeFlow>(bad_rot).is_err(),
+            "non-orthogonal rotation matrix must be rejected on deserialize"
+        );
+
+        // Metadata-free 10-bin payload (omitted rqs_bins & rqs_bound) must infer 10 bins and 5.0 bound.
+        let mut blocks10 = Vec::new();
+        for b in 0..2 {
+            let (fixed_idx, trans_idx) = build_coupling_mask(d_theta, b);
+            blocks10.push(CouplingBlock::new(
+                fixed_idx, trans_idx, d_theta, b, d_ctx, hidden, true, false, &mut rng,
+            ));
+        }
+        let meta_free_10 = serde_json::json!({
+            "d_y": d_y,
+            "d_theta": d_theta,
+            "n_blocks": 2,
+            "hidden_dim": hidden,
+            "use_rqs": true,
+            "mu_y": vec![0.0; d_y],
+            "sd_y": vec![1.0; d_y],
+            "mu_th": vec![0.0; d_theta],
+            "sd_th": vec![1.0; d_theta],
+            "log_det_sd_th": 0.0,
+            "blocks": blocks10,
+        });
+        let flow10: CascadeFlow = serde_json::from_value(meta_free_10)
+            .expect("metadata-free 10-bin RQS flow must deserialize cleanly");
+        assert_eq!(flow10.rqs_bins, 10);
+        assert!((flow10.rqs_bound - 5.0).abs() < 1e-12);
+        assert!(
+            flow10
+                .log_density(&y, &th)
+                .expect("10-bin log_density")
+                .is_finite()
+        );
     }
 
     #[test]
@@ -7278,10 +7440,25 @@ mod tests {
             "returned model val NLL ({model_nll}) must not exceed best single candidate ({})",
             summary.flow_val_nll.min(summary.mdn_val_nll)
         );
-        // Also verify directly on optimize_ensemble_weights that a suboptimal mixture falls back.
+        // N6 regression (n_val == 0 small-data path): 4 observations of 1e308 and zero targets must
+        // return Err instead of succeeding with 0 training loss and NaN/-inf log_density.
+        let small_y_big = vec![1e308_f64; 4];
+        let small_th_zero = vec![0.0_f64; 4];
+        assert!(
+            CascadeSbiAuto::fit(&small_y_big, 4, 1, &small_th_zero, 1, &cfg).is_err(),
+            "n_val == 0 with 1e308 obs must return Err"
+        );
+
+        // Also verify directly on optimize_ensemble_weights that a suboptimal mixture falls back
+        // and that summing large finite log-densities near -7.2e307 does not overflow.
         let lps = vec![vec![-1.0, -1.0, -1.0, -1.0], vec![-1.2, -1.2, -1.2, -1.2]];
         let (w, best_nll) = optimize_ensemble_weights(&lps, 0.02, 3);
         assert!(best_nll <= 1.0 + 1e-12);
         assert!((w[0] - 1.0).abs() < 1e-12);
+
+        let huge_lps = vec![vec![-7.2e307; 4], vec![-7.5e307; 4]];
+        let (w_huge, huge_nll) = optimize_ensemble_weights(&huge_lps, 0.02, 3);
+        assert!(huge_nll.is_finite() && (huge_nll - 7.2e307).abs() < 1e300);
+        assert!((w_huge[0] - 1.0).abs() < 1e-12);
     }
 }

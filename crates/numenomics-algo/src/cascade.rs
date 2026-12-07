@@ -1062,6 +1062,7 @@ pub fn evaluate_routing_gate<E: GradEvaluator>(
     let mut z_buf = vec![0.0; d];
     let mut q0_scratch = DefensiveMixtureScratch::new(d, n_charts);
 
+    let pilot_nonfin_before = eval.n_nonfinite();
     for i in 0..m_gate {
         let mut rng = Substream::from_phase_key(pilot_key, gate_chain_id, i as u64);
         let log_q = q0.sample_and_log_density_into(&mut rng, &mut z_buf, &mut q0_scratch);
@@ -1071,6 +1072,7 @@ pub fn evaluate_routing_gate<E: GradEvaluator>(
         };
         log_weights.push(lw);
     }
+    let pilot_nonfinite = eval.n_nonfinite().saturating_sub(pilot_nonfin_before);
 
     let hz = compute_hz_psis(&log_weights, TiedWeightsPolicy::Undefined);
     let k_hat = hz.k_hat.unwrap_or(f64::INFINITY);
@@ -1147,6 +1149,7 @@ pub fn evaluate_routing_gate<E: GradEvaluator>(
     let tier0_passed = k_hat_safe.is_finite()
         && k_hat_safe < 0.50
         && min_eff >= 0.15
+        && pilot_nonfinite == 0
         && !shell_flagged
         && !shell_inconclusive;
 

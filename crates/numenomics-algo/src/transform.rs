@@ -155,6 +155,10 @@ impl<'a, E: GradEvaluator> CountingEval<'a, E> {
                 }
             }
             Ok(EvalOutcome::OutsideSupport) => Ok(EvalOutcome::OutsideSupport),
+            Err(OracleError::DomainError { .. } | OracleError::NonFiniteOutput { .. }) => {
+                self.n_nonfinite += 1;
+                Ok(EvalOutcome::OutsideSupport)
+            }
             Err(e) => Err(e),
         }
     }
@@ -167,7 +171,8 @@ impl<'a, E: GradEvaluator> CountingEval<'a, E> {
         self.eval_count += 1;
         match self.inner.log_density(theta) {
             Ok(EvalOutcome::Finite(lp)) if lp.is_finite() => Ok(EvalOutcome::Finite(lp)),
-            Ok(EvalOutcome::Finite(_)) => {
+            Ok(EvalOutcome::Finite(_))
+            | Err(OracleError::DomainError { .. } | OracleError::NonFiniteOutput { .. }) => {
                 self.n_nonfinite += 1;
                 Ok(EvalOutcome::OutsideSupport)
             }
@@ -942,6 +947,10 @@ where
         LegacyDiag(usize, usize, f64),
     }
 
+    if !deserializer.is_human_readable() {
+        return Vec::<(usize, usize, usize, f64)>::deserialize(deserializer);
+    }
+
     let raw = Vec::<ShearCoeffWire>::deserialize(deserializer)?;
     Ok(raw
         .into_iter()
@@ -1518,8 +1527,8 @@ impl<E: GradEvaluator> DensityEvaluator for FlattenedEvaluator<'_, E> {
             return Ok(EvalOutcome::OutsideSupport);
         }
         self.eval_count += 1;
-        match self.inner.log_density(&self.ws.theta)? {
-            EvalOutcome::Finite(lp) if lp.is_finite() => {
+        match self.inner.log_density(&self.ws.theta) {
+            Ok(EvalOutcome::Finite(lp)) if lp.is_finite() => {
                 let total = lp + log_det;
                 if total.is_finite() {
                     Ok(EvalOutcome::Finite(total))
@@ -1528,11 +1537,13 @@ impl<E: GradEvaluator> DensityEvaluator for FlattenedEvaluator<'_, E> {
                     Ok(EvalOutcome::OutsideSupport)
                 }
             }
-            EvalOutcome::Finite(_) => {
+            Ok(EvalOutcome::Finite(_))
+            | Err(OracleError::DomainError { .. } | OracleError::NonFiniteOutput { .. }) => {
                 self.n_nonfinite += 1;
                 Ok(EvalOutcome::OutsideSupport)
             }
-            EvalOutcome::OutsideSupport => Ok(EvalOutcome::OutsideSupport),
+            Ok(EvalOutcome::OutsideSupport) => Ok(EvalOutcome::OutsideSupport),
+            Err(e) => Err(e),
         }
     }
 }
@@ -1562,9 +1573,9 @@ impl<E: GradEvaluator> GradEvaluator for FlattenedEvaluator<'_, E> {
         self.eval_count += 1;
         match self
             .inner
-            .log_density_grad(&self.ws.theta, &mut self.grad_buf)?
+            .log_density_grad(&self.ws.theta, &mut self.grad_buf)
         {
-            EvalOutcome::Finite(lp)
+            Ok(EvalOutcome::Finite(lp))
                 if lp.is_finite() && self.grad_buf.iter().all(|g| g.is_finite()) =>
             {
                 let total = lp + log_det;
@@ -1577,11 +1588,13 @@ impl<E: GradEvaluator> GradEvaluator for FlattenedEvaluator<'_, E> {
                     Ok(EvalOutcome::OutsideSupport)
                 }
             }
-            EvalOutcome::Finite(_) => {
+            Ok(EvalOutcome::Finite(_))
+            | Err(OracleError::DomainError { .. } | OracleError::NonFiniteOutput { .. }) => {
                 self.n_nonfinite += 1;
                 Ok(EvalOutcome::OutsideSupport)
             }
-            EvalOutcome::OutsideSupport => Ok(EvalOutcome::OutsideSupport),
+            Ok(EvalOutcome::OutsideSupport) => Ok(EvalOutcome::OutsideSupport),
+            Err(e) => Err(e),
         }
     }
 }
