@@ -81,7 +81,11 @@ pub use numenomics_core::result::{
     RunProvenance,
 };
 pub use numenomics_diag::ess::{EssResult, bulk_tail_ess};
-pub use numenomics_diag::psis::{HzPsisResult, TiedWeightsPolicy, compute_hz_psis};
+pub use numenomics_diag::psis::{
+    HzPsisConfig, HzPsisMode, HzPsisResult, TiedWeightsPolicy, compute_hz_psis,
+    compute_hz_psis_with_config, hurwitz_zero_offset, hurwitz_zero_offset_fast, hurwitz_zeta,
+    hz_psis_offset,
+};
 pub use numenomics_diag::rhat::{RhatResult, rank_split_rhat};
 pub use numenomics_gpu::spatial_jit_km::{
     SpatialJitKmConfig, SpatialJitKmOutput, run_spatial_jit_km,
