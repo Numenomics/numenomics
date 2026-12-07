@@ -652,11 +652,11 @@ const LR_TILE: usize = 256;
 #[derive(Clone, Debug, PartialEq)]
 pub struct LowRankDiagMetric {
     /// Diagonal inverse mass `D` (strictly positive).
-    pub inv_mass_diag: Vec<f64>,
+    inv_mass_diag: Vec<f64>,
     /// Up to `k <= 8` orthonormal rank-1 directions `u_m` in whitened coordinates.
-    pub basis: Vec<Vec<f64>>,
+    basis: Vec<Vec<f64>>,
     /// Bounded eigenvalue adjustments `lambda_m - 1.0` (`lambda_m in [0.05, 20.0]`).
-    pub eig_delta: Vec<f64>,
+    eig_delta: Vec<f64>,
     /// Flat row-major `[k * d]` contiguous copy of `basis` for cache-local SIMD hot paths.
     basis_flat: Vec<f64>,
     /// Precomputed `D^{1/2}` (`inv_mass_diag[i].sqrt()`).
@@ -793,8 +793,11 @@ impl LowRankDiagMetric {
     }
 
     /// Update diagonal entries in-place and clear any low-rank basis terms.
+    ///
+    /// # Panics
+    /// Panics if `inv_mass_diag.len() != self.dim()`.
     pub fn update_diagonal(&mut self, inv_mass_diag: &[f64]) {
-        debug_assert_eq!(self.inv_mass_diag.len(), inv_mass_diag.len());
+        assert_eq!(self.inv_mass_diag.len(), inv_mass_diag.len());
         for (((dst_d, dst_s), dst_m), &v) in self
             .inv_mass_diag
             .iter_mut()
@@ -824,6 +827,27 @@ impl LowRankDiagMetric {
     #[must_use]
     pub fn dim(&self) -> usize {
         self.inv_mass_diag.len()
+    }
+
+    /// Read-only view of the strictly positive diagonal inverse mass `D`.
+    #[inline]
+    #[must_use]
+    pub fn inv_mass_diag(&self) -> &[f64] {
+        &self.inv_mass_diag
+    }
+
+    /// Read-only view of the orthonormal whitened low-rank basis directions `{u_m}`.
+    #[inline]
+    #[must_use]
+    pub fn basis(&self) -> &[Vec<f64>] {
+        &self.basis
+    }
+
+    /// Read-only view of the bounded eigenvalue adjustments `lambda_m - 1.0`.
+    #[inline]
+    #[must_use]
+    pub fn eig_delta(&self) -> &[f64] {
+        &self.eig_delta
     }
 
     /// Diagonal whitening scales `D^{1/2}` (`inv_mass_diag[j].sqrt()`).
@@ -4232,21 +4256,23 @@ pub fn run_nuts_chain_with_pretrained_metric<E: GradEvaluator>(
     }
 
     let mut init_rng = Substream::new(seed, PhaseDomain::Pilot, chain_id, 0);
-    let mut found_init: Option<(Vec<f64>, f64, Vec<f64>)> = None;
-    if initial_theta.iter().all(|v| v.is_finite()) {
-        let mut g0 = vec![0.0; dim];
-        match eval.log_density_grad(initial_theta, &mut g0) {
-            Ok(EvalOutcome::Finite(lp0)) if lp0.is_finite() && g0.iter().all(|g| g.is_finite()) => {
-                found_init = Some((initial_theta.to_vec(), lp0, g0));
-            }
-            Ok(_) | Err(OracleError::DomainError { .. } | OracleError::NonFiniteOutput { .. }) => {}
-            Err(fatal) => return Err(fatal),
-        }
+    if !initial_theta.iter().all(|v| v.is_finite()) {
+        return Err(OracleError::DomainError {
+            message: "pretrained-metric NUTS handoff received non-finite initial_theta".to_owned(),
+        });
     }
-    let (mut theta, mut lp, mut grad) = match found_init {
-        Some(init) => init,
-        None => initialize_chain(eval, dim, &mut init_rng)?,
+    let mut grad = vec![0.0; dim];
+    let lp0 = match eval.log_density_grad(initial_theta, &mut grad)? {
+        EvalOutcome::Finite(v) if v.is_finite() && grad.iter().all(|g| g.is_finite()) => v,
+        _ => {
+            return Err(OracleError::DomainError {
+                message: "pretrained-metric NUTS handoff initial_theta has non-finite log-density or gradient"
+                    .to_owned(),
+            });
+        }
     };
+    let mut theta = initial_theta.to_vec();
+    let mut lp = lp0;
 
     let metric = pretrained_metric;
     let mut ws = NutsWorkspace::new(dim, config.max_tree_depth);

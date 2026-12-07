@@ -19,10 +19,11 @@
 //!    balance at the sticky hyperplane `x_i = 0` requires the unsticking rate `r_unstick = s_i * kappa_i`,
 //!    preserving the exact invariant measure `mu` for arbitrary positive preconditioners `s_i > 0`.
 //! 2. **Fully-local lazy event engine**: coordinates advance lazily between events using a
-//!    generation-stamped `BinaryHeap<Reverse<ScheduledEvent>>`. When coordinate `i` changes velocity
-//!    (reflection, hit-zero stick, or unstick), only `i` and `oracle.neighbors(i)` are rescheduled in
-//!    `O(deg(i) log d)` time, and continuous-time posterior inclusion probabilities, means, and
-//!    second moments are accumulated analytically via exact piecewise-linear path integration.
+//!    4-ary indexed min-heap (`IndexedEventHeap`, zero stale entries or compactions). When
+//!    coordinate `i` changes velocity (reflection, hit-zero stick, or unstick), only `i` and
+//!    `oracle.neighbors(i)` are rescheduled in `O(deg(i) log_4 d)` time, and continuous-time
+//!    posterior inclusion probabilities, means, and second moments are accumulated analytically
+//!    via exact piecewise-linear path integration.
 //!
 //! Includes three high-dimensional production oracles from Bierkens et al. (2023):
 //! - [`SparseGaussianMrfOracle`] (Sec. 4.2): spatially structured sparse image denoising on 2D grids.
@@ -97,7 +98,7 @@ impl LinearRateBound {
         let a = self.a;
         let b = self.b;
 
-        if b.abs() <= 1e-15 {
+        if b == 0.0 {
             if a > 0.0 {
                 return exp1_draw / a;
             }
@@ -105,10 +106,19 @@ impl LinearRateBound {
         }
 
         if b > 0.0 {
-            if a >= 0.0 {
-                // Cancellation-free Citardauq root of 0.5*b*tau^2 + a*tau - E = 0.
-                let disc = (a * a + 2.0 * b * exp1_draw).sqrt();
-                (2.0 * exp1_draw) / (a + disc)
+            if a == 0.0 {
+                (2.0 * exp1_draw / b).sqrt()
+            } else if a > 0.0 {
+                // Overflow-free & cancellation-free Citardauq root of 0.5*b*tau^2 + a*tau - E = 0.
+                // Using hypot(a, sqrt(2*b*E)) avoids overflow in a*a even for a ~ 1e200.
+                let two_b_e = 2.0 * b * exp1_draw;
+                if two_b_e.is_finite() {
+                    let disc = a.hypot(two_b_e.sqrt());
+                    (2.0 * exp1_draw) / (a + disc)
+                } else {
+                    // 2*b*E overflowed -> scale by sqrt(b) safely: tau ~ sqrt(2*E / b).
+                    (2.0 * exp1_draw / b).sqrt()
+                }
             } else {
                 // Rate is 0 on [0, -a / b], then increases linearly with slope b.
                 (-a / b) + (2.0 * exp1_draw / b).sqrt()
@@ -118,11 +128,13 @@ impl LinearRateBound {
             if a <= 0.0 {
                 return f64::INFINITY;
             }
-            let disc_sq = a * a + 2.0 * b * exp1_draw;
-            if disc_sq <= 0.0 {
+            // Overflow-free check for 2 * (-b) * E < a^2 without squaring a.
+            let ratio = ((2.0 * (-b)) * (exp1_draw / a)) / a;
+            if !ratio.is_finite() || ratio >= 1.0 {
                 return f64::INFINITY;
             }
-            (2.0 * exp1_draw) / (a + disc_sq.sqrt())
+            let disc = a * (1.0 - ratio).sqrt();
+            (2.0 * exp1_draw) / (a + disc)
         }
     }
 }
@@ -198,9 +210,10 @@ pub trait LocalFactorOracle {
     /// current time for `coord` and all `m` in `neighbors(coord)`.
     fn partial_deriv(&self, coord: usize, x: &[f64]) -> f64;
 
-    /// Affine upper bound `\bar{\lambda}_{coord}(s) = max(0, a + b * s)` on
-    /// `\lambda_{coord}(s) = max(0, v_{coord} * \partial_{coord} U(x + s * v))` for `s >= 0`
-    /// (up to [`Self::bound_horizon`]).
+    /// Affine upper bound `\bar{\lambda}_{coord}(s) = max(0, a + b * s)` dominating the realized
+    /// positive reflection rate `max(0, v_{coord} * g_hat_{coord}(x + s * v, xi))` almost surely
+    /// for `s in [0, bound_horizon]` (for exact oracles `g_hat == \partial U`; for subsampled
+    /// oracles, the envelope must dominate every realization of [`Self::eval_partial_deriv_lazy`]).
     fn event_bound(&self, coord: usize, x: &[f64], v: &[f64]) -> LinearRateBound;
 
     /// Sticky unsticking parameter `kappa_i >= 0` for coordinate `coord`.
@@ -272,8 +285,15 @@ pub trait LocalFactorOracle {
         None
     }
 
-    /// Evaluate the exact or unbiased subsampled partial derivative at `t_now` using lazy state
-    /// access and deterministic `Substream` randomness.
+    /// Evaluate the exact or unbiased subsampled partial derivative `g_hat_{coord}(x, xi)` at
+    /// `t_now` using lazy state access and deterministic `Substream` randomness.
+    ///
+    /// **Exactness contract for randomized/subsampled oracles:**
+    /// 1. `E[g_hat_{coord}(x, xi)] = \partial_{coord} U(x)` (unbiased),
+    /// 2. The law of `g_hat_{coord}(x, xi)` is independent of the velocity sign `sgn(v_{coord})`,
+    /// 3. The bound returned by [`Self::event_bound_lazy`] dominates the **realized** positive
+    ///    rate `max(0, v_{coord} * g_hat_{coord}(x, xi))` almost surely (e.g., via control-variate
+    ///    Lipschitz bounds as in [`SparseLogisticSubsampleOracle`]).
     ///
     /// Defaults to calling [`Self::partial_deriv`] on the synchronized local neighborhood.
     fn eval_partial_deriv_lazy(
@@ -624,14 +644,13 @@ impl<'a> RefDistTracker<'a> {
     fn query_upper(&self, t_now: f64) -> f64 {
         let dt = t_now - self.t_anchor;
         let raw = self.sum_a2 + dt * (2.0 * self.sum_ab + dt * self.sum_b2);
-        if raw <= 0.0 {
-            0.0
-        } else if self.updates_since_anchor == 0 {
-            raw
-        } else {
-            // Tiny relative cushion guarantees tracked norm >= exact norm under FP rounding.
-            raw * (1.0 + 1e-11)
-        }
+        // Absolute rounding-error cushion proportional to the uncancelled quadratic scale
+        // `sum_a2 + dt^2 * sum_b2` guarantees `query_upper(t_now) >= exact_dist_sq` even under
+        // complete binary64 cancellation (e.g. `sum_a2 + 2*dt*sum_ab + dt^2*sum_b2 == 0` when
+        // exact squared distance is `2^-64`).
+        let scale = self.sum_a2 + dt * dt * self.sum_b2;
+        let err_bound = (16.0 * (f64::from(self.updates_since_anchor) + 4.0) * f64::EPSILON) * scale;
+        raw.max(0.0) + err_bound
     }
 
     #[inline]
@@ -916,6 +935,7 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
     let mut n_thin_rejects = 0_u64;
     let mut n_bound_violations = 0_u64;
     let mut current_time = 0.0_f64;
+    let mut hit_max_events = false;
     let clique_neighbors = oracle.neighbors_are_clique();
 
     while let Some(ev) = heap.pop() {
@@ -923,6 +943,7 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
             break;
         }
         if n_events >= config.max_events {
+            hit_max_events = true;
             break;
         }
 
@@ -1057,7 +1078,7 @@ pub fn run_sticky_zigzag<O: LocalFactorOracle>(
         }
     }
 
-    let final_time = if n_events >= config.max_events {
+    let final_time = if hit_max_events {
         current_time
     } else {
         config.total_time
@@ -1439,14 +1460,33 @@ impl SparseLogisticSubsampleOracle {
         let mut row_l2 = Vec::with_capacity(n_obs);
 
         row_offsets.push(0);
+        let mut canon_row: Vec<(usize, f64)> = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            let mut norm_sq = 0.0;
+            canon_row.clear();
             for &(col, val) in row {
                 assert!(col < dim, "column index {col} out of bounds for dim {dim}");
+                assert!(val.is_finite(), "sparse logistic entry must be finite");
                 if val != 0.0 {
-                    row_entries.push((col, val));
-                    col_rows[col].push((i, val));
-                    norm_sq += val * val;
+                    canon_row.push((col, val));
+                }
+            }
+            // Canonicalize each row by sorting and merging duplicate column entries so
+            // row L2 norms, column indices, and dot products share identical coefficients.
+            canon_row.sort_unstable_by_key(|&(col, _)| col);
+            let mut norm_sq = 0.0;
+            let mut idx = 0_usize;
+            while idx < canon_row.len() {
+                let col = canon_row[idx].0;
+                let mut merged_val = canon_row[idx].1;
+                idx += 1;
+                while idx < canon_row.len() && canon_row[idx].0 == col {
+                    merged_val += canon_row[idx].1;
+                    idx += 1;
+                }
+                if merged_val != 0.0 {
+                    row_entries.push((col, merged_val));
+                    col_rows[col].push((i, merged_val));
+                    norm_sq += merged_val * merged_val;
                 }
             }
             row_offsets.push(row_entries.len());
@@ -2415,7 +2455,10 @@ impl LocalFactorOracle for SparsePrecisionCholeskyOracle {
         }
         let prior_grad = (x[coord] - self.prior_mean[coord]) * self.inv_prior_var;
         if row == col {
-            let x_jj = x[coord].max(1e-12);
+            let x_jj = x[coord];
+            if x_jj <= 0.0 {
+                return f64::NEG_INFINITY;
+            }
             quad_grad + prior_grad - self.n_obs / x_jj
         } else {
             quad_grad + prior_grad
@@ -2444,7 +2487,10 @@ impl LocalFactorOracle for SparsePrecisionCholeskyOracle {
         if vc == 0.0 {
             return f64::INFINITY;
         }
-        let x_jj = x[coord].max(1e-12);
+        let x_jj = x[coord];
+        if x_jj <= 0.0 {
+            return 0.0;
+        }
         if vc > 0.0 {
             x_jj / vc
         } else {
@@ -2508,7 +2554,14 @@ impl LocalFactorOracle for SparsePrecisionCholeskyOracle {
             return (LinearRateBound::new(a_lin, b_lin), f64::INFINITY);
         }
 
-        let x_jj = x[coord].max(1e-12);
+        let x_jj = x[coord];
+        if x_jj <= 0.0 {
+            return if vc < 0.0 {
+                (LinearRateBound::new(f64::INFINITY, 0.0), 0.0)
+            } else {
+                (LinearRateBound::new(a_lin, b_lin), 0.0)
+            };
+        }
         let inv_xjj = 1.0 / x_jj;
         if vc > 0.0 {
             let ratio = vc * inv_xjj;
@@ -3082,6 +3135,91 @@ mod tests {
         assert!(
             avg_null_inc < 0.15,
             "average null inclusion prob {avg_null_inc:.4} should stay low"
+        );
+    }
+
+    #[test]
+    fn test_pdmp_adversarial_edge_cases_from_audit() {
+        // 1. Small positive slope b = 1e-16 and large a = 1e200 must never discard hazards or overflow.
+        let t_small_b = LinearRateBound::new(0.0, 1e-16).sample_time(1.0);
+        assert!(
+            t_small_b.is_finite() && (t_small_b - 2e16_f64.sqrt()).abs() / 2e16_f64.sqrt() < 1e-12,
+            "b=1e-16 must invert to sqrt(2e16), got {t_small_b}"
+        );
+        let t_huge_a = LinearRateBound::new(1e200, 1.0).sample_time(1.0);
+        assert!(
+            t_huge_a.is_finite() && t_huge_a > 0.0 && (t_huge_a - 1e-200).abs() <= 1e-210,
+            "a=1e200 must not overflow a*a, got {t_huge_a}"
+        );
+        let t_huge_neg_b = LinearRateBound::new(1e200, -1.0).sample_time(1.0);
+        assert!(
+            t_huge_neg_b.is_finite()
+                && t_huge_neg_b > 0.0
+                && (t_huge_neg_b - 1e-200).abs() <= 1e-210,
+            "a=1e200, b=-1 must not overflow a*a, got {t_huge_neg_b}"
+        );
+
+        // 2. RefDistTracker must never under-bound under binary64 cancellation (a = -1/4 + 2^-32, b = 1, dt = 1/4).
+        let x_ref = vec![0.0];
+        let inv_s = vec![1.0];
+        let a0 = -0.25 + 2.0_f64.powi(-32);
+        let tracker = RefDistTracker::new(&x_ref, &inv_s, &[a0], &[1.0]);
+        let upper = tracker.query_upper(0.25);
+        let exact = 2.0_f64.powi(-64);
+        assert!(
+            upper >= exact,
+            "RefDistTracker upper bound {upper:e} must dominate exact squared distance {exact:e}"
+        );
+
+        // 3. Duplicate sparse columns in SparseLogisticSubsampleOracle must canonicalize cleanly with 0 violations.
+        let rows: Vec<Vec<(usize, f64)>> = vec![vec![(0, 1.0), (0, 1.0)]; 34];
+        let labels: Vec<f64> = (0..34).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+        let log_oracle =
+            SparseLogisticSubsampleOracle::new(1, &rows, &labels, 1.0, 0.0).with_preconditioning(false);
+        let state = LazyCoordState {
+            x: &[0.1],
+            v: &[1.0],
+            last_t: &[0.0],
+            t_now: 0.0,
+            scaled_ref_dist_sq: Some(0.01),
+        };
+        let bound = log_oracle.event_bound_lazy(0, &state).eval(0.0);
+        let exact_rate = log_oracle.partial_deriv(0, &[0.1]).max(0.0);
+        assert!(
+            bound >= exact_rate - 1e-12,
+            "canonicalized duplicate-column bound {bound} must dominate exact rate {exact_rate}"
+        );
+
+        // 4. Cholesky positive diagonal wall near x = 1e-14 must keep horizon strictly before zero
+        //    and reflect with strictly positive diagonal throughout.
+        let chol = SparsePrecisionCholeskyOracle::new(1, 10, vec![1.0], 1.0, 0.0);
+        let x_tiny = [1e-14_f64];
+        let v_neg = [-1.0_f64];
+        let h = chol.bound_horizon(0, &x_tiny, &v_neg);
+        assert!(
+            h > 0.0 && h < 1e-14,
+            "Cholesky horizon at x=1e-14 with v=-1 must stay strictly < 1e-14, got {h:e}"
+        );
+        let d_tiny = chol.partial_deriv(0, &x_tiny);
+        assert!(
+            d_tiny < -1e14,
+            "Cholesky wall gradient at x=1e-14 must remain -n_obs/x, got {d_tiny:e}"
+        );
+        let cfg = StickyZigZagConfig {
+            total_time: 1.0,
+            burnin_time: 0.0,
+            max_events: 50_000,
+            seed: 4242,
+            chain_id: 0,
+            n_snapshots: 20,
+            init_x: Some(vec![1e-14]),
+            init_sign: Some(vec![-1.0]),
+        };
+        let res = run_sticky_zigzag(&chol, &cfg);
+        assert_eq!(res.n_bound_violations, 0);
+        assert!(
+            res.snapshots.iter().all(|s| s[0] > 0.0),
+            "Cholesky diagonal must stay strictly positive across all snapshots"
         );
     }
 }

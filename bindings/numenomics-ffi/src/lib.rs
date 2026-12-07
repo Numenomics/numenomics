@@ -1418,8 +1418,7 @@ fn build_cascade_plan_and_config(
     }
     if (mode_flags & NUMENOMICS_CASCADE_FORCE_NUTS) != 0 {
         config.force_route = Some(CascadeRoute::FlattenedNuts);
-    }
-    if (mode_flags & NUMENOMICS_CASCADE_FLAG_MAMS) != 0 {
+    } else if (mode_flags & NUMENOMICS_CASCADE_FLAG_MAMS) != 0 {
         config.enable_mams_highd = true;
         config.force_route = Some(CascadeRoute::MicrocanonicalMams);
     }

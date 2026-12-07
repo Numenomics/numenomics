@@ -74,6 +74,7 @@ extern "C" {
 #define NUMENOMICS_CASCADE_FLAG_DELAYED_ACCEPT  (1u << 5)
 #define NUMENOMICS_CASCADE_FLAG_NO_WALNUTS      (1u << 6)
 #define NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS (1u << 7)
+#define NUMENOMICS_CASCADE_FLAG_MAMS            (1u << 8)
 
 /* ========================================================================= */
 /* Opaque Handles                                                            */
@@ -259,6 +260,16 @@ int numenomics_oracle_free(
 /* ========================================================================= */
 
 int numenomics_run_nuts(
+    const NumenomicsOracle *oracle,
+    size_t n_chains,
+    size_t n_warmup,
+    size_t n_draws,
+    uint64_t seed,
+    NumenomicsResult **out_result,
+    NumenomicsError **out_err
+);
+
+int numenomics_run_mams(
     const NumenomicsOracle *oracle,
     size_t n_chains,
     size_t n_warmup,

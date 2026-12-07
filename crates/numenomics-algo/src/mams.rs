@@ -49,6 +49,15 @@ use crate::nuts::{
 /// Energy-error threshold above which a finite-evaluation transition is flagged divergent.
 const MAX_DELTA_E: f64 = 1000.0;
 
+/// Maximum rapidity `|eta|` permitted at either endpoint of an isokinetic velocity kick.
+///
+/// Since time reversal maps `(eta_start, eta_end) <-> (-eta_end, -eta_start)`, rejecting
+/// `|eta_start| > MAX_KICK_RAPIDITY || |eta_end| > MAX_KICK_RAPIDITY` is strictly symmetric
+/// (exact involution) and guarantees `sech(|eta|) >= 2.25e-7`, preventing binary64 rounding
+/// of the outgoing velocity onto `+/- e` that would erase the perpendicular component needed
+/// for exact time reversal.
+const MAX_KICK_RAPIDITY: f64 = 16.0;
+
 /// Omelyan–Mryglod–Folk minimal-norm 2nd-order splitting constant (`lambda_c`).
 const LAMBDA_MN2: f64 = 0.193_183_327_503_783_6;
 
@@ -473,39 +482,36 @@ fn isokinetic_kick_from_stats(
             }
             let a_half = 0.25 * sum_plus_sq;
             let b_half = 0.25 * sum_minus_sq;
-            if b_half == 0.0 {
-                u.copy_from_slice(unit_force);
-                delta
-            } else if a_half == 0.0 {
-                for i in 0..dim {
-                    u[i] = -unit_force[i];
-                }
-                -delta
-            } else {
-                let log_d = log_add_exp(a_half.ln() + delta, b_half.ln() - delta);
-                let eta_prime = 0.5 * (a_half / b_half).ln() + delta;
-                let c_prime = eta_prime.tanh();
-                let s_prime = 1.0 / eta_prime.cosh();
-                let mut perp_sq = 0.0_f64;
-                for i in 0..dim {
-                    let pj = u[i] - cos_angle * unit_force[i];
-                    perp_sq += pj * pj;
-                }
-                let perp_norm = perp_sq.sqrt();
-                if perp_norm > 0.0 {
-                    let scale_perp = s_prime / perp_norm;
-                    for i in 0..dim {
-                        u[i] = scale_perp * (u[i] - cos_angle * unit_force[i])
-                            + c_prime * unit_force[i];
-                    }
-                } else {
-                    let sign = if c_prime >= 0.0 { 1.0 } else { -1.0 };
-                    for i in 0..dim {
-                        u[i] = sign * unit_force[i];
-                    }
-                }
-                log_d
+            if a_half <= 0.0 || b_half <= 0.0 {
+                return f64::NAN;
             }
+            let eta_start = 0.5 * (a_half / b_half).ln();
+            let eta_prime = eta_start + delta;
+            if !eta_start.is_finite()
+                || !eta_prime.is_finite()
+                || eta_start.abs() > MAX_KICK_RAPIDITY
+                || eta_prime.abs() > MAX_KICK_RAPIDITY
+            {
+                return f64::NAN;
+            }
+            let log_d = log_add_exp(a_half.ln() + delta, b_half.ln() - delta);
+            let c_prime = eta_prime.tanh();
+            let s_prime = 1.0 / eta_prime.cosh();
+            let mut perp_sq = 0.0_f64;
+            for i in 0..dim {
+                let pj = u[i] - cos_angle * unit_force[i];
+                perp_sq += pj * pj;
+            }
+            let perp_norm = perp_sq.sqrt();
+            if !perp_norm.is_finite() || perp_norm <= 0.0 {
+                return f64::NAN;
+            }
+            let scale_perp = s_prime / perp_norm;
+            for i in 0..dim {
+                u[i] = scale_perp * (u[i] - cos_angle * unit_force[i])
+                    + c_prime * unit_force[i];
+            }
+            log_d
         };
         let u_norm = norm_sq_slice(u).sqrt();
         if !u_norm.is_finite() || u_norm == 0.0 {
@@ -627,56 +633,49 @@ fn isokinetic_kick_from_stats(
         let b_half = 0.25 * (((sm0 + sm1) + (sm2 + sm3)) + smt);
         let perp_norm = (((pp0 + pp1) + (pp2 + pp3)) + ppt).sqrt();
 
-        if b_half == 0.0 {
-            u.copy_from_slice(unit_force);
-            (delta, norm_sq_slice(u))
-        } else if a_half == 0.0 {
-            for i in 0..dim {
-                u[i] = -unit_force[i];
-            }
-            (-delta, norm_sq_slice(u))
-        } else {
-            let log_d = log_add_exp(a_half.ln() + delta, b_half.ln() - delta);
-            let eta_prime = 0.5 * (a_half / b_half).ln() + delta;
-            let c_prime = eta_prime.tanh();
-            let s_prime = 1.0 / eta_prime.cosh();
-            if perp_norm > 0.0 {
-                let scale_perp = s_prime / perp_norm;
-                let mut s0 = 0.0_f64;
-                let mut s1 = 0.0_f64;
-                let mut s2 = 0.0_f64;
-                let mut s3 = 0.0_f64;
-                let (u_c, u_r) = u.as_chunks_mut::<4>();
-                let (e_c, e_r) = unit_force.as_chunks::<4>();
-                for (xu, xe) in u_c.iter_mut().zip(e_c) {
-                    let v0 = scale_perp * (xu[0] - cos_angle * xe[0]) + c_prime * xe[0];
-                    let v1 = scale_perp * (xu[1] - cos_angle * xe[1]) + c_prime * xe[1];
-                    let v2 = scale_perp * (xu[2] - cos_angle * xe[2]) + c_prime * xe[2];
-                    let v3 = scale_perp * (xu[3] - cos_angle * xe[3]) + c_prime * xe[3];
-                    xu[0] = v0;
-                    xu[1] = v1;
-                    xu[2] = v2;
-                    xu[3] = v3;
-                    s0 += v0 * v0;
-                    s1 += v1 * v1;
-                    s2 += v2 * v2;
-                    s3 += v3 * v3;
-                }
-                let mut st = 0.0_f64;
-                for (uj, &ej) in u_r.iter_mut().zip(e_r) {
-                    let v = scale_perp * (*uj - cos_angle * ej) + c_prime * ej;
-                    *uj = v;
-                    st += v * v;
-                }
-                (log_d, ((s0 + s1) + (s2 + s3)) + st)
-            } else {
-                let sign = if c_prime >= 0.0 { 1.0 } else { -1.0 };
-                for i in 0..dim {
-                    u[i] = sign * unit_force[i];
-                }
-                (log_d, norm_sq_slice(u))
-            }
+        if a_half <= 0.0 || b_half <= 0.0 || !perp_norm.is_finite() || perp_norm <= 0.0 {
+            return f64::NAN;
         }
+        let eta_start = 0.5 * (a_half / b_half).ln();
+        let eta_prime = eta_start + delta;
+        if !eta_start.is_finite()
+            || !eta_prime.is_finite()
+            || eta_start.abs() > MAX_KICK_RAPIDITY
+            || eta_prime.abs() > MAX_KICK_RAPIDITY
+        {
+            return f64::NAN;
+        }
+        let log_d = log_add_exp(a_half.ln() + delta, b_half.ln() - delta);
+        let c_prime = eta_prime.tanh();
+        let s_prime = 1.0 / eta_prime.cosh();
+        let scale_perp = s_prime / perp_norm;
+        let mut s0 = 0.0_f64;
+        let mut s1 = 0.0_f64;
+        let mut s2 = 0.0_f64;
+        let mut s3 = 0.0_f64;
+        let (u_c, u_r) = u.as_chunks_mut::<4>();
+        let (e_c, e_r) = unit_force.as_chunks::<4>();
+        for (xu, xe) in u_c.iter_mut().zip(e_c) {
+            let v0 = scale_perp * (xu[0] - cos_angle * xe[0]) + c_prime * xe[0];
+            let v1 = scale_perp * (xu[1] - cos_angle * xe[1]) + c_prime * xe[1];
+            let v2 = scale_perp * (xu[2] - cos_angle * xe[2]) + c_prime * xe[2];
+            let v3 = scale_perp * (xu[3] - cos_angle * xe[3]) + c_prime * xe[3];
+            xu[0] = v0;
+            xu[1] = v1;
+            xu[2] = v2;
+            xu[3] = v3;
+            s0 += v0 * v0;
+            s1 += v1 * v1;
+            s2 += v2 * v2;
+            s3 += v3 * v3;
+        }
+        let mut st = 0.0_f64;
+        for (uj, &ej) in u_r.iter_mut().zip(e_r) {
+            let v = scale_perp * (*uj - cos_angle * ej) + c_prime * ej;
+            *uj = v;
+            st += v * v;
+        }
+        (log_d, ((s0 + s1) + (s2 + s3)) + st)
     };
 
     // Renormalize u onto S^{d-1} to suppress floating-point drift.
@@ -1653,11 +1652,13 @@ fn run_mams_warmup_internal<E: GradEvaluator>(
             // metric-adaptation phase (prior fast-window steps skip endpoint gradient evaluation).
             if step == slow_start && dim >= 2 {
                 eval_count += 1;
-                if let Ok(EvalOutcome::Finite(lp_sync)) =
-                    eval.log_density_grad(&ws.theta_cur, &mut ws.grad_cur)
+                if let EvalOutcome::Finite(lp_sync) =
+                    eval.log_density_grad(&ws.theta_cur, &mut ws.grad_prop)?
                     && lp_sync.is_finite()
+                    && all_finite(&ws.grad_prop)
                 {
                     lp_cur = lp_sync;
+                    ws.grad_cur.copy_from_slice(&ws.grad_prop);
                 }
             }
 
@@ -1784,11 +1785,13 @@ fn run_mams_warmup_internal<E: GradEvaluator>(
 
     if sync_final_grad && dim >= 2 && config.n_warmup > 0 {
         eval_count += 1;
-        if let Ok(EvalOutcome::Finite(lp_sync)) =
-            eval.log_density_grad(&ws.theta_cur, &mut ws.grad_cur)
+        if let EvalOutcome::Finite(lp_sync) =
+            eval.log_density_grad(&ws.theta_cur, &mut ws.grad_prop)?
             && lp_sync.is_finite()
+            && all_finite(&ws.grad_prop)
         {
             lp_cur = lp_sync;
+            ws.grad_cur.copy_from_slice(&ws.grad_prop);
         }
     }
 
@@ -1940,6 +1943,50 @@ pub fn run_mams_chain_with_metric<E: GradEvaluator>(
     seed: u64,
     chain_id: u32,
 ) -> Result<MamsChainOutput, OracleError> {
+    run_mams_chain_with_metric_and_hook(
+        eval,
+        initial_theta,
+        None,
+        metric,
+        step_size,
+        config,
+        seed,
+        chain_id,
+        |_, _, _, _, _, _| Ok(false),
+    )
+}
+
+/// Run a single MAMS production chain with an externally supplied [`LowRankDiagMetric`],
+/// optional pre-evaluated `(lp, grad)` from warmup, and an exact post-draw hook (e.g., global
+/// `q_0` IMH or involutive mode teleportation) preserving velocity persistence and full
+/// low-rank metric + `(L, refresh_rate)` across the entire production run.
+///
+/// The post-draw hook returns `Ok(true)` if it modified `theta_cur` / `lp_cur`, in which case
+/// the whitened position `x_cur = S_lr^{-1} theta_cur` is resynchronized automatically.
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid parameters, dimension mismatch, fatal evaluator failure,
+/// or if `initial_theta` is non-finite / outside support.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss
+)]
+pub(crate) fn run_mams_chain_with_metric_and_hook<E, H>(
+    eval: &mut E,
+    initial_theta: &[f64],
+    initial_lp_grad: Option<(f64, &[f64])>,
+    metric: &LowRankDiagMetric,
+    step_size: f64,
+    config: &MamsConfig,
+    seed: u64,
+    chain_id: u32,
+    mut on_post_draw: H,
+) -> Result<MamsChainOutput, OracleError>
+where
+    E: GradEvaluator,
+    H: FnMut(usize, &mut E, &mut [f64], &mut f64, &mut [f64], &mut Substream) -> Result<bool, OracleError>,
+{
     let dim = eval.dim();
     if dim == 0 {
         return Err(OracleError::DomainError {
@@ -1968,15 +2015,39 @@ pub fn run_mams_chain_with_metric<E: GradEvaluator>(
     let n_leapfrog = config.effective_n_leapfrog(dim);
     let refresh_rate = config.effective_refresh_rate(dim);
 
-    let pilot_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Pilot);
     let prod_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Production);
-    let mut init_rng = Substream::from_phase_key(pilot_key, chain_id, 0);
+    // Draw initial production velocity from an independent Production counter (`u64::MAX`,
+    // disjoint from draw indices `0..n_draws` and disjoint from all Pilot streams).
+    let mut init_rng = Substream::from_phase_key(prod_key, chain_id, u64::MAX);
 
     let mut ws = MamsWorkspace::new(dim);
     let mut eval_count = 0_u64;
 
-    let mut lp_cur =
-        initialize_state(eval, initial_theta, &mut init_rng, &mut ws, &mut eval_count)?;
+    let mut lp_cur = if !all_finite(initial_theta) {
+        return Err(OracleError::DomainError {
+            message: "MAMS production handoff received non-finite initial_theta".to_owned(),
+        });
+    } else if let Some((lp0, grad0)) = initial_lp_grad
+        && grad0.len() == dim
+        && lp0.is_finite()
+        && all_finite(grad0)
+    {
+        ws.theta_cur.copy_from_slice(initial_theta);
+        ws.grad_cur.copy_from_slice(grad0);
+        lp0
+    } else {
+        ws.theta_cur.copy_from_slice(initial_theta);
+        eval_count += 1;
+        match eval.log_density_grad(&ws.theta_cur, &mut ws.grad_cur)? {
+            EvalOutcome::Finite(lp0) if lp0.is_finite() && all_finite(&ws.grad_cur) => lp0,
+            _ => {
+                return Err(OracleError::DomainError {
+                    message: "MAMS production handoff initial_theta has non-finite log-density or gradient"
+                        .to_owned(),
+                });
+            }
+        }
+    };
     sync_whitened_position(&mut ws.x_cur, &ws.theta_cur, metric);
 
     if dim == 1 {
@@ -2010,6 +2081,18 @@ pub fn run_mams_chain_with_metric<E: GradEvaluator>(
         }
         if divergent {
             n_divergent += 1;
+        }
+        let mut hook_rng =
+            Substream::from_phase_key(prod_key, chain_id, (draw_idx as u64) | (1_u64 << 62));
+        if on_post_draw(
+            draw_idx,
+            eval,
+            &mut ws.theta_cur,
+            &mut lp_cur,
+            &mut ws.grad_cur,
+            &mut hook_rng,
+        )? {
+            sync_whitened_position(&mut ws.x_cur, &ws.theta_cur, metric);
         }
         draws[draw_idx * dim..(draw_idx + 1) * dim].copy_from_slice(&ws.theta_cur);
         log_densities[draw_idx] = lp_cur;
@@ -2255,7 +2338,7 @@ pub fn assemble_mams_result(
             chains.iter().map(|c| c.step_size).collect::<Vec<_>>()
         ),
     ];
-    let method_name = if plan.method_name.is_empty() {
+    let method_name = if plan.method_name.is_empty() || plan.method_name == "NUTS" {
         "MAMS"
     } else {
         &plan.method_name
@@ -3325,7 +3408,7 @@ mod tests {
         let warmup = run_mams_warmup(&mut target, &init, &cfg, 2026_0804, 0)
             .expect("MAMS warmup on 10D multivariate Cauchy must succeed");
 
-        let inv_mass = &warmup.metric.inv_mass_diag;
+        let inv_mass = warmup.metric.inv_mass_diag();
         let min_im = inv_mass.iter().copied().fold(f64::INFINITY, f64::min);
         let max_im = inv_mass.iter().copied().fold(0.0_f64, f64::max);
         assert!(
@@ -3840,5 +3923,41 @@ mod tests {
             assert!(vel_err < 1e-11, "301D vel_err={vel_err:e}");
             assert!(jac_err < 1e-11, "301D jac_err={jac_err:e}");
         }
+    }
+
+    #[test]
+    fn test_large_kick_pole_collapse_is_reversibly_rejected() {
+        // Exact audit counterexample: d = 2, e = (0.6, 0.8), u = (-0.8, 0.6), delta = 50.
+        // Without the symmetric rapidity guard, u rounds onto +e in binary64, erasing
+        // the perpendicular velocity needed for exact time reversal.
+        let force = [0.6_f64, 0.8];
+        let mut u = [-0.8_f64, 0.6];
+        let mut unit_force = [0.0_f64; 2];
+        let log_j = isokinetic_kick_from_stats(&mut u, &force, &mut unit_force, 1.0, 0.0, 50.0);
+        assert!(
+            log_j.is_nan(),
+            "delta=50 kick that would collapse u onto +/-e must return NaN (divergent), got {log_j}"
+        );
+
+        // Same check on the vectorized d >= 16 branch (d = 20).
+        let mut force20 = vec![0.0_f64; 20];
+        let mut u20 = vec![0.0_f64; 20];
+        let mut unit20 = vec![0.0_f64; 20];
+        force20[0] = 0.6;
+        force20[1] = 0.8;
+        u20[0] = -0.8;
+        u20[1] = 0.6;
+        let log_j20 = isokinetic_kick_from_stats(
+            &mut u20,
+            &force20,
+            &mut unit20,
+            1.0,
+            0.0,
+            50.0 * 19.0,
+        );
+        assert!(
+            log_j20.is_nan(),
+            "vectorized delta=50 kick must also return NaN (divergent), got {log_j20}"
+        );
     }
 }

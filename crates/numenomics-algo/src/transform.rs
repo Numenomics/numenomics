@@ -3038,20 +3038,43 @@ fn discover_funnel_transform_highd<E: GradEvaluator>(
         return Ok(FunnelTransform::identity(d));
     }
 
-    // Rank coordinates descending by score and compute median score.
+    // True O(d) selection for the median and top-3 parent candidates (no O(d log d) full sort).
     let mut ranked: Vec<usize> = (0..d).collect();
-    ranked.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    let mid = d / 2;
+    let (_, &mut med_hi_idx, _) =
+        ranked.select_nth_unstable_by(mid, |&a, &b| scores[b].total_cmp(&scores[a]));
     let median_score = if d.is_multiple_of(2) {
-        f64::midpoint(scores[ranked[d / 2 - 1]], scores[ranked[d / 2]])
+        let mut med_lo = f64::INFINITY;
+        for &idx in &ranked[..mid] {
+            if scores[idx] < med_lo {
+                med_lo = scores[idx];
+            }
+        }
+        f64::midpoint(med_lo, scores[med_hi_idx])
     } else {
-        scores[ranked[d / 2]]
+        scores[med_hi_idx]
     };
 
     // =========================================================================
     // Stage 2 (4 grad evals): top_m <= 3 candidates, shared Rademacher pair on cands[0].
     // =========================================================================
     let top_m = d.min(3);
-    let cands = &ranked[..top_m];
+    let mut top_cands = [0_usize; 3];
+    let mut top_scores = [f64::NEG_INFINITY; 3];
+    for (idx, &sc) in scores.iter().enumerate() {
+        for slot in 0..top_m {
+            if sc > top_scores[slot] {
+                for shift in (slot + 1..top_m).rev() {
+                    top_scores[shift] = top_scores[shift - 1];
+                    top_cands[shift] = top_cands[shift - 1];
+                }
+                top_scores[slot] = sc;
+                top_cands[slot] = idx;
+                break;
+            }
+        }
+    }
+    let cands = &top_cands[..top_m];
     let mut rad_s2 = vec![0.0_f64; d];
     for x in &mut rad_s2 {
         *x = if rng.uniform_f64() < 0.5 { 1.0 } else { -1.0 };
@@ -5016,8 +5039,8 @@ pub fn build_frozen_transform<E: GradEvaluator>(
     if dim >= 256 {
         let funnel = if options.enable_funnel_transform {
             let highd_budget = match phase1_cap {
-                Some(cap) => 40_usize.min(cap.saturating_sub(eval.eval_count)),
-                None => 40,
+                Some(cap) => 48_usize.min(cap.saturating_sub(eval.eval_count)),
+                None => 48,
             };
             discover_funnel_transform_highd(&mut eval, &scout, seed, highd_budget)?
         } else {
@@ -5369,8 +5392,18 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             scout.init_grad_inf,
             phase1_cap,
         )?;
+        // Re-sort modes and cached chart whitenings by descending log-density in case Phase 1D
+        // discovered a higher-density mode.
+        if kept_modes.len() > 1 {
+            let mut paired: Vec<_> = kept_modes.into_iter().zip(chart_affines).collect();
+            paired.sort_by(|a, b| b.0.1.total_cmp(&a.0.1));
+            let (modes_sorted, affs_sorted): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
+            kept_modes = modes_sorted;
+            chart_affines = affs_sorted;
+        }
     }
 
+    let mode_converged = kept_modes[0].2;
     let k_charts = kept_modes.len();
 
     if k_charts == 1 {

@@ -46,7 +46,7 @@ use crate::jet_sheaf::{
     collapse_radial_jet, fd_jet4_affine_with_f0, log_sphere_area, sample_truncated_t3,
 };
 use crate::mams::{
-    MamsConfig, MamsWarmupState, run_mams_chain, run_mams_chain_fixed, run_mams_chain_with_metric,
+    MamsConfig, MamsWarmupState, run_mams_chain, run_mams_chain_with_metric_and_hook,
     run_mams_warmup,
 };
 use crate::math::{
@@ -1223,7 +1223,9 @@ fn detect_outer_mode_along_rays<E: GradEvaluator>(
             let mut n_done = 0_usize;
             for (ri, &r) in RADII.iter().enumerate() {
                 if max_evals > 0 && transform.phase1_evals + eval.eval_count() >= max_evals {
-                    return Ok(false);
+                    // Budget exhausted before completing the outer-mode check: fail closed
+                    // (block Tier 1 conservatively rather than claiming no outer mode exists).
+                    return Ok(true);
                 }
                 for j in 0..d {
                     z[j] = center[j] + sign * r * u[j];
@@ -1259,6 +1261,25 @@ fn tier1_prod_particles(gate: &RoutingGate, config: &CascadeConfig) -> usize {
     gate.m_prod.min(cap)
 }
 
+/// Resolve the non-forced high-dimensional (`dim >= 256`) fast-path route cleanly.
+/// Explicit [`HighDPolicy::NutsOnly`] always selects [`CascadeRoute::FlattenedNuts`];
+/// [`HighDPolicy::ForceMams`] always selects [`CascadeRoute::MicrocanonicalMams`];
+/// [`HighDPolicy::AutoWarmupGate`] honors the legacy `enable_mams_highd` toggle when set.
+#[inline]
+const fn resolve_highd_fast_route(config: &CascadeConfig) -> CascadeRoute {
+    match config.highd_policy {
+        HighDPolicy::NutsOnly => CascadeRoute::FlattenedNuts,
+        HighDPolicy::ForceMams => CascadeRoute::MicrocanonicalMams,
+        HighDPolicy::AutoWarmupGate => {
+            if config.enable_mams_highd {
+                CascadeRoute::MicrocanonicalMams
+            } else {
+                CascadeRoute::FlattenedNuts
+            }
+        }
+    }
+}
+
 /// Select Phase 3 route from `gate`, `transform`, and `config` (running optional `STAGE_TIER1_PILOT`
 /// when `K == 1` and Tier-0 fails).
 ///
@@ -1275,15 +1296,9 @@ pub fn select_cascade_route<E: GradEvaluator>(
     if let Some(forced) = config.force_route {
         return Ok(forced);
     }
-    // Zero-overhead High-D fast path: for dim >= 256 route directly to MAMS (if opted in) or FlattenedNuts.
+    // Zero-overhead High-D fast path: for dim >= 256 route via `resolve_highd_fast_route`.
     if transform.dim >= 256 {
-        return Ok(
-            if config.enable_mams_highd || config.highd_policy == HighDPolicy::ForceMams {
-                CascadeRoute::MicrocanonicalMams
-            } else {
-                CascadeRoute::FlattenedNuts
-            },
-        );
+        return Ok(resolve_highd_fast_route(config));
     }
     if gate.tier0_passed {
         return Ok(CascadeRoute::Tier0DefensiveIS);
@@ -2298,8 +2313,19 @@ pub fn init_smc_prod_particle<E: GradEvaluator>(
     let z = q0.sample(&mut rng);
     let mut grad = vec![0.0; dim];
     let lp = match eval.log_density_grad(&z, &mut grad)? {
-        EvalOutcome::Finite(v) => v,
-        EvalOutcome::OutsideSupport => f64::NEG_INFINITY,
+        EvalOutcome::Finite(v) if v.is_finite() => v,
+        EvalOutcome::Finite(_) | EvalOutcome::OutsideSupport => {
+            // Decouple scalar importance weight from gradient overflow: if the scalar density
+            // itself is finite, retain its exact weight for unbiased evidence estimation while
+            // leaving `grad` non-finite so gradient-based mutation rejects cleanly.
+            match eval.log_density(&z)? {
+                EvalOutcome::Finite(v) if v.is_finite() => {
+                    grad.fill(f64::NAN);
+                    v
+                }
+                EvalOutcome::Finite(_) | EvalOutcome::OutsideSupport => f64::NEG_INFINITY,
+            }
+        }
     };
     Ok(SmcParticle { z, lp, grad })
 }
@@ -2461,9 +2487,9 @@ fn smc_prod_reweight_and_resample_waste_free(
     let log_z_inc = if lse_g.is_finite() && k_pool > 0 {
         lse_g - (k_pool as f64).ln()
     } else {
-        return Err(OracleError::BackendFailure {
+        return Err(OracleError::DomainError {
             message: format!(
-                "TemperedSmc: all {k_pool} states have non-finite incremental weights at step {step_idx}/{total_steps} (beta={beta_t:.4})"
+                "TemperedSmc: all {k_pool} states have zero/non-finite incremental weights (Z_hat = 0 extinction) at step {step_idx}/{total_steps} (beta={beta_t:.4})"
             ),
         });
     };
@@ -3803,110 +3829,62 @@ fn run_flattened_mams_chain_with_imh<E: GradEvaluator>(
                 z_chain.scales,
             )
         } else {
-            // Run warmup + first draw to freeze adapted step size & diagonal scales, then
-            // interleave exact global q_0 IMH (and/or involutive mode teleportation) every 4th
-            // production draw as a strictly pi_tilde-invariant convex kernel mixture.
+            // Run full MAMS warmup once (freezing LowRankDiagMetric + adapted (L, refresh_rate)),
+            // then run a single continuous production chain with an exact post-draw hook for
+            // global q_0 IMH / involutive mode teleportation — preserving full low-rank metric,
+            // trajectory length, refresh rate, and velocity persistence with zero restart jitter.
             let warm_cfg = MamsConfig {
                 n_warmup,
-                n_draws: 1,
+                n_draws,
                 ..MamsConfig::default()
             };
-            let warm = run_mams_chain(&mut flat, &start_z, &warm_cfg, seed, chain_id)?;
-            let frozen_scales = warm.scales;
-            let frozen_step = warm.step_size;
-            let mut total_div = warm.n_divergent;
-
-            let mut z_draws = Vec::with_capacity(n_draws * dim);
-            let mut log_densities = Vec::with_capacity(n_draws);
-            z_draws.extend_from_slice(&warm.draws[..dim]);
-            log_densities.push(warm.log_densities[0]);
-
-            let mut z_cur = warm.draws[..dim].to_vec();
-            let mut drawn = 1_usize;
-            let mut block_idx = 0_u64;
-            let prod_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Production);
-
-            while drawn < n_draws {
-                let next_boundary = ((drawn / 4) + 1) * 4;
-                let chunk = (next_boundary - drawn).min(n_draws - drawn);
-                block_idx += 1;
-                let block_seed =
-                    seed.wrapping_add(block_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                let seg_cfg = MamsConfig {
-                    n_warmup: 0,
-                    n_draws: chunk,
-                    ..MamsConfig::default()
-                };
-                let seg = run_mams_chain_fixed(
-                    &mut flat,
-                    &z_cur,
-                    &frozen_scales,
-                    frozen_step,
-                    &seg_cfg,
-                    block_seed,
-                    chain_id,
-                )?;
-                total_div += seg.n_divergent;
-                z_draws.extend_from_slice(&seg.draws);
-                log_densities.extend_from_slice(&seg.log_densities);
-                z_cur.copy_from_slice(&seg.draws[(chunk - 1) * dim..chunk * dim]);
-                let mut lp_cur = seg.log_densities[chunk - 1];
-                drawn += chunk;
-
-                if drawn.is_multiple_of(4) {
+            let warmup = run_mams_warmup(&mut flat, &start_z, &warm_cfg, seed, chain_id)?;
+            let base_prod = MamsConfig {
+                n_warmup: 0,
+                n_draws,
+                ..MamsConfig::default()
+            };
+            let prod_cfg = warmup.production_config(&base_prod);
+            let z_chain = run_mams_chain_with_metric_and_hook(
+                &mut flat,
+                &warmup.theta,
+                Some((warmup.lp, &warmup.grad)),
+                &warmup.metric,
+                warmup.step_size,
+                &prod_cfg,
+                seed,
+                chain_id,
+                |draw_idx, ev, z_cur, lp_cur, _grad_cur, move_rng| {
+                    let drawn = draw_idx + 1;
+                    if !drawn.is_multiple_of(4) {
+                        return Ok(false);
+                    }
                     let move_idx = drawn / 4;
-                    let mut move_rng = Substream::from_phase_key(
-                        prod_key,
-                        chain_id,
-                        (drawn as u64) | (1_u64 << 62),
-                    );
-                    let moved = match (use_teleport, q0.as_ref()) {
+                    match (use_teleport, q0.as_ref()) {
                         (true, Some(mix)) => {
                             if move_idx % 2 == 1 {
-                                mode_teleport_step(
-                                    &mut flat,
-                                    transform,
-                                    &mut z_cur,
-                                    &mut lp_cur,
-                                    None,
-                                    &mut move_rng,
-                                )?
+                                mode_teleport_step(ev, transform, z_cur, lp_cur, None, move_rng)
                             } else {
-                                global_q0_imh_step(
-                                    &mut flat,
-                                    mix,
-                                    &mut z_cur,
-                                    &mut lp_cur,
-                                    None,
-                                    &mut move_rng,
-                                )?
+                                global_q0_imh_step(ev, mix, z_cur, lp_cur, None, move_rng)
                             }
                         }
-                        (true, None) => mode_teleport_step(
-                            &mut flat,
-                            transform,
-                            &mut z_cur,
-                            &mut lp_cur,
-                            None,
-                            &mut move_rng,
-                        )?,
-                        (false, Some(mix)) => global_q0_imh_step(
-                            &mut flat,
-                            mix,
-                            &mut z_cur,
-                            &mut lp_cur,
-                            None,
-                            &mut move_rng,
-                        )?,
-                        (false, None) => false,
-                    };
-                    if moved {
-                        z_draws[(drawn - 1) * dim..drawn * dim].copy_from_slice(&z_cur);
-                        log_densities[drawn - 1] = lp_cur;
+                        (true, None) => {
+                            mode_teleport_step(ev, transform, z_cur, lp_cur, None, move_rng)
+                        }
+                        (false, Some(mix)) => {
+                            global_q0_imh_step(ev, mix, z_cur, lp_cur, None, move_rng)
+                        }
+                        (false, None) => Ok(false),
                     }
-                }
-            }
-            (z_draws, log_densities, total_div, frozen_step, frozen_scales)
+                },
+            )?;
+            (
+                z_chain.draws,
+                z_chain.log_densities,
+                z_chain.n_divergent,
+                z_chain.step_size,
+                z_chain.scales,
+            )
         };
 
     let evals = flat.eval_count();
@@ -4374,10 +4352,50 @@ impl BridgeScratch {
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 #[must_use]
 pub fn estimate_bridge_log_z_from_ratios(l1: &[f64], l2: &[f64]) -> (Option<f64>, Option<f64>) {
+    estimate_bridge_log_z_from_ratios_with_chains(l1, &[l1.len()], l2)
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[must_use]
+fn estimate_bridge_log_z_from_ratios_with_chains(
+    l1: &[f64],
+    chain_lens: &[usize],
+    l2: &[f64],
+) -> (Option<f64>, Option<f64>) {
     const MAX_ITER: usize = 200;
     const TOL: f64 = 1e-6;
 
-    let finite_l1: Vec<f64> = l1.iter().copied().filter(|v| v.is_finite()).collect();
+    // Preserve per-chain boundaries while filtering non-finite held-out ratios so lag
+    // autocorrelations are computed strictly within each independent chain.
+    let mut finite_l1 = Vec::with_capacity(l1.len());
+    let mut finite_chain_lens = Vec::with_capacity(chain_lens.len());
+    let mut cursor = 0_usize;
+    for &len in chain_lens {
+        let end = (cursor + len).min(l1.len());
+        let mut kept = 0_usize;
+        for &v in &l1[cursor..end] {
+            if v.is_finite() {
+                finite_l1.push(v);
+                kept += 1;
+            }
+        }
+        if kept > 0 {
+            finite_chain_lens.push(kept);
+        }
+        cursor = end;
+    }
+    if cursor < l1.len() {
+        let mut kept = 0_usize;
+        for &v in &l1[cursor..] {
+            if v.is_finite() {
+                finite_l1.push(v);
+                kept += 1;
+            }
+        }
+        if kept > 0 {
+            finite_chain_lens.push(kept);
+        }
+    }
     let n_finite_l2 = l2.iter().filter(|v| v.is_finite()).count();
     if finite_l1.len() < 16 || n_finite_l2 < 16 || l2.len() < 16 {
         return (None, None);
@@ -4462,18 +4480,29 @@ pub fn estimate_bridge_log_z_from_ratios(l1: &[f64], l2: &[f64]) -> (Option<f64>
         .map(|&lf| n1_f * (lf - lse_f1).exp())
         .collect();
     let var_u1 = u1.iter().map(|&u| (u - 1.0) * (u - 1.0)).sum::<f64>() / n1_f;
-    let tau_f1 = if var_u1 > 1e-15 && u1.len() >= 8 {
-        let max_lag = (u1.len() / 4).min(25);
+    let max_chain_len = finite_chain_lens.iter().copied().max().unwrap_or(0);
+    let tau_f1 = if var_u1 > 1e-15 && max_chain_len >= 8 {
+        let max_lag = (max_chain_len / 4).min(25);
         let mut sum_rho = 0.0;
         for lag in 1..=max_lag {
-            let n_pairs = u1.len() - lag;
-            let cov: f64 = u1[..n_pairs]
-                .iter()
-                .zip(u1[lag..].iter())
-                .map(|(&a, &b)| (a - 1.0) * (b - 1.0))
-                .sum::<f64>()
-                / n1_f;
-            let rho = cov / var_u1;
+            let mut cov_sum = 0.0;
+            let mut total_pairs = 0_usize;
+            let mut offset = 0_usize;
+            for &clen in &finite_chain_lens {
+                if clen > lag {
+                    let seg = &u1[offset..offset + clen];
+                    let pairs = clen - lag;
+                    for i in 0..pairs {
+                        cov_sum += (seg[i] - 1.0) * (seg[i + lag] - 1.0);
+                    }
+                    total_pairs += pairs;
+                }
+                offset += clen;
+            }
+            if total_pairs == 0 {
+                break;
+            }
+            let rho = (cov_sum / n1_f) / var_u1;
             if !rho.is_finite() || rho <= 0.0 {
                 break;
             }
@@ -4513,9 +4542,10 @@ pub fn estimate_bridge_log_z_from_ratios(l1: &[f64], l2: &[f64]) -> (Option<f64>
 fn select_bridge_held_out_draws<'a>(
     eval_z_per_chain: &[Vec<&'a [f64]>],
     max_bridge: usize,
-) -> Vec<&'a [f64]> {
+) -> (Vec<&'a [f64]>, Vec<usize>) {
     let n_chains_eval = eval_z_per_chain.len();
     let mut selected: Vec<&'a [f64]> = Vec::with_capacity(max_bridge);
+    let mut chain_lens: Vec<usize> = Vec::with_capacity(n_chains_eval.min(max_bridge));
     if n_chains_eval > max_bridge {
         for k in 0..max_bridge {
             let c_idx = if max_bridge <= 1 {
@@ -4525,8 +4555,9 @@ fn select_bridge_held_out_draws<'a>(
                     as usize
             };
             selected.push(eval_z_per_chain[c_idx][0]);
+            chain_lens.push(1);
         }
-        return selected;
+        return (selected, chain_lens);
     }
     let mut quotas = vec![0_usize; n_chains_eval];
     let mut remaining = max_bridge;
@@ -4558,6 +4589,7 @@ fn select_bridge_held_out_draws<'a>(
         }
         if target >= chain_eval.len() {
             selected.extend_from_slice(chain_eval);
+            chain_lens.push(chain_eval.len());
         } else {
             let len = chain_eval.len();
             for k in 0..target {
@@ -4568,9 +4600,10 @@ fn select_bridge_held_out_draws<'a>(
                 };
                 selected.push(chain_eval[idx]);
             }
+            chain_lens.push(target);
         }
     }
-    selected
+    (selected, chain_lens)
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -4607,22 +4640,34 @@ fn run_split_half_bridge<E: GradEvaluator>(
 
     let q_bridge = EmpiricalBridgeProposal::fit(&fit_z, transform);
     let max_bridge = 1024_usize.min(total_eval);
-    let selected = select_bridge_held_out_draws(&eval_z_per_chain, max_bridge);
+    let (selected, selected_chain_lens) =
+        select_bridge_held_out_draws(&eval_z_per_chain, max_bridge);
     let n1 = selected.len();
     let n2 = n1;
     let mut bridge_scratch =
         BridgeScratch::new(d, q_bridge.components.len(), transform.charts.len());
 
-    // Evaluate log r_1 = l_tilde(z) - log q_bridge(z) on held-out posterior draws.
+    // Evaluate log r_1 = l_tilde(z) - log q_bridge(z) on held-out posterior draws, keeping
+    // per-chain segment boundaries exact for within-chain autocorrelation estimation.
     let mut l1 = Vec::with_capacity(n1);
-    for z in &selected {
-        let lq = q_bridge.log_density_with_scratch(z, &mut bridge_scratch);
-        if let EvalOutcome::Finite(lp) = eval.log_density(z)?
-            && lp.is_finite()
-            && lq.is_finite()
-        {
-            l1.push(lp - lq);
+    let mut l1_chain_lens = Vec::with_capacity(selected_chain_lens.len());
+    let mut sel_offset = 0_usize;
+    for &clen in &selected_chain_lens {
+        let mut kept = 0_usize;
+        for z in &selected[sel_offset..sel_offset + clen] {
+            let lq = q_bridge.log_density_with_scratch(z, &mut bridge_scratch);
+            if let EvalOutcome::Finite(lp) = eval.log_density(z)?
+                && lp.is_finite()
+                && lq.is_finite()
+            {
+                l1.push(lp - lq);
+                kept += 1;
+            }
         }
+        if kept > 0 {
+            l1_chain_lens.push(kept);
+        }
+        sel_offset += clen;
     }
 
     // Draw fresh proposal samples on STAGE_BRIDGE and evaluate log r_2 = l_tilde(z) - log q_bridge(z).
@@ -4640,7 +4685,11 @@ fn run_split_half_bridge<E: GradEvaluator>(
         l2.push(val);
     }
 
-    Ok(estimate_bridge_log_z_from_ratios(&l1, &l2))
+    Ok(estimate_bridge_log_z_from_ratios_with_chains(
+        &l1,
+        &l1_chain_lens,
+        &l2,
+    ))
 }
 
 /// Compute E-BFMI for one chain's Hamiltonian energies.
@@ -5377,14 +5426,16 @@ fn run_highd_mams_prod_from_warmup<E: GradEvaluator>(
         ..MamsConfig::default()
     };
     let prod_cfg = warmup.production_config(&base_cfg);
-    let z_chain = run_mams_chain_with_metric(
+    let z_chain = run_mams_chain_with_metric_and_hook(
         &mut flat,
         &warmup.theta,
+        Some((warmup.lp, &warmup.grad)),
         &warmup.metric,
         warmup.step_size,
         &prod_cfg,
         seed,
         chain_id,
+        |_, _, _, _, _, _| Ok(false),
     )?;
     let evals = flat.eval_count();
     let nonfin = flat.n_nonfinite();
@@ -5406,7 +5457,11 @@ fn run_highd_mams_prod_from_warmup<E: GradEvaluator>(
     Ok((theta_chain, z_chain.draws, evals, nonfin))
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments
+)]
 fn run_highd_nuts_prod_from_warmup<E: GradEvaluator>(
     eval_inner: &mut E,
     transform: &FrozenTransform,
@@ -5421,11 +5476,15 @@ fn run_highd_nuts_prod_from_warmup<E: GradEvaluator>(
     let chain_id = stage_chain_id(STAGE_NUTS, chain_idx as u32);
     let mut flat = FlattenedEvaluator::new(eval_inner, transform);
     let handoff_seed = seed.wrapping_add(HIGHD_NUTS_SEED_SALT);
+    // Convert MAMS unit-sphere arc-length step size (`||u|| = 1`) into NUTS Euclidean
+    // momentum units (`||p|| ~ sqrt(d - 1)`) so the retune window starts on-scale.
+    let nuts_init_eps =
+        (warmup.step_size / ((dim.saturating_sub(1).max(1)) as f64).sqrt()).clamp(1e-7, 10.0);
     let z_chain = run_nuts_chain_with_pretrained_metric(
         &mut flat,
         &warmup.theta,
         warmup.metric,
-        warmup.step_size,
+        nuts_init_eps,
         HIGHD_NUTS_RETUNE_WARMUP,
         n_draws,
         nuts_config,
@@ -6085,13 +6144,7 @@ where
     // directly to MicrocanonicalMams (if opted in / forced) or FlattenedNuts.
     let skip_gate_route = if transform.dim >= 256 {
         match config.force_route {
-            None => Some(
-                if config.enable_mams_highd || config.highd_policy == HighDPolicy::ForceMams {
-                    CascadeRoute::MicrocanonicalMams
-                } else {
-                    CascadeRoute::FlattenedNuts
-                },
-            ),
+            None => Some(resolve_highd_fast_route(config)),
             Some(r @ (CascadeRoute::FlattenedNuts | CascadeRoute::MicrocanonicalMams)) => Some(r),
             _ => None,
         }
@@ -6433,13 +6486,7 @@ where
 
     let skip_gate_route = if transform.dim >= 256 {
         match config.force_route {
-            None => Some(
-                if config.enable_mams_highd || config.highd_policy == HighDPolicy::ForceMams {
-                    CascadeRoute::MicrocanonicalMams
-                } else {
-                    CascadeRoute::FlattenedNuts
-                },
-            ),
+            None => Some(resolve_highd_fast_route(config)),
             Some(r @ (CascadeRoute::FlattenedNuts | CascadeRoute::MicrocanonicalMams)) => Some(r),
             _ => None,
         }
