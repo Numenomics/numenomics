@@ -321,9 +321,11 @@ fn test_cap_end_to_end_block_csir_prior_shift_and_self_distillation() {
     let mut chi2_before_sum = 0.0;
     let mut exact_draws: Vec<Vec<f64>> = Vec::with_capacity(n_steps);
 
+    let mut cached_lp: Option<f64> = None;
     for step_idx in 0..n_steps {
         let res = block_csir_step(
             &state,
+            cached_lp,
             k_cand,
             &cap,
             ctx,
@@ -339,6 +341,7 @@ fn test_cap_end_to_end_block_csir_prior_shift_and_self_distillation() {
         )
         .expect("block csir");
         state = res.next_state;
+        cached_lp = res.next_log_target;
         z_hat_sum += res.log_evidence_est.exp();
         chi2_before_sum += res.chi2_hat;
         if step_idx >= 30 {
@@ -388,6 +391,7 @@ fn test_cap_end_to_end_block_csir_prior_shift_and_self_distillation() {
     for _ in 0..100 {
         let res = block_csir_step(
             &state,
+            cached_lp,
             k_cand,
             &cap,
             ctx,
@@ -403,6 +407,7 @@ fn test_cap_end_to_end_block_csir_prior_shift_and_self_distillation() {
         )
         .expect("block csir after distill");
         state = res.next_state;
+        cached_lp = res.next_log_target;
         chi2_after_sum += res.chi2_hat;
     }
     let chi2_after = chi2_after_sum / 100.0;
@@ -805,4 +810,171 @@ fn test_lc2st_catches_miscalibrated_and_passes_calibrated() {
             && res_miscal.statistic > res_cal.statistic * 5.0,
         "LC2ST failed to catch a miscalibrated posterior: cal={res_cal:?}, miscal={res_miscal:?}"
     );
+}
+
+// ============================================================================
+// 8. Formalization Upgrades: F-1 (Discrete CSIR + Incumbent Cache) & F-4 (Strict lambda + Prior)
+// ============================================================================
+
+#[test]
+fn test_f1_sqrt_alloc_integer_step_and_incumbent_caching() {
+    use numenomics_sbi::sqrt_alloc_integer_step;
+
+    // F-1: Lean `sqrt_alloc_integer_step` says m -> m+1 helps iff ab > m*(m+1).
+    // For ab = 1.2 (chi2 = 0.0, c_ratio = 0.6, cached): sqrt(1.2) = 1.095 -> ceil gives m=2,
+    // but exact discrete optimum is m=1 (K=2) because 1.2 <= 1*2 = 2.
+    assert_eq!(sqrt_alloc_integer_step(0.0, 0.6, true), 2);
+    // For (C=0.2, chi2=0.2): cached ab = 2 * 1.2 * 0.2 = 0.48 -> m=1 (K=2);
+    // uncached ab = 2 * 1.2 * 1.2 = 2.88 > 1*2 = 2 -> m=2 (K=3).
+    assert_eq!(sqrt_alloc_integer_step(0.2, 0.2, true), 2);
+    assert_eq!(sqrt_alloc_integer_step(0.2, 0.2, false), 3);
+
+    // Verify exact discrete optimality against brute-force search over m in 1..=200.
+    for &(chi2, c_ratio, cached) in &[
+        (0.0, 0.6, true),
+        (0.2, 0.2, false),
+        (0.5, 1.0, true),
+        (1.0, 0.5, false),
+        (2.0, 2.0, true),
+        (4.0, 10.0, false),
+    ] {
+        let a = if cached { c_ratio } else { c_ratio + 1.0 };
+        let b = 2.0 * (1.0 + chi2);
+        let obj = |m: usize| (a + m as f64) * (1.0 + b / m as f64);
+        let k_opt = sqrt_alloc_integer_step(chi2, c_ratio, cached);
+        let m_opt = k_opt - 1;
+        for m in 1..=200 {
+            assert!(
+                obj(m_opt) <= obj(m) + 1e-12,
+                "sqrt_alloc_integer_step({chi2}, {c_ratio}, {cached}) = {k_opt} suboptimal vs m={m}"
+            );
+        }
+    }
+
+    // Incumbent caching: bit-identical transitions with strictly K-1 target evaluations per step.
+    let prop =
+        StudentTDefensiveProposal::isotropic(2, 1.5, 5.0, ProposalScope::Global).expect("prop");
+    let ctx = ProposalContext::global(&[]);
+    let log_t = |x: &[f64]| -0.5 * (x[0] * x[0] + x[1] * x[1]);
+
+    let mut rng_uncached = Substream::new(901, PhaseDomain::Production, 0, 0);
+    let mut rng_cached = Substream::new(901, PhaseDomain::Production, 0, 0);
+    let mut s_uncached = vec![0.3, -0.4];
+    let mut s_cached = vec![0.3, -0.4];
+    let mut cached_lp = Some(log_t(&s_cached));
+    let mut evals_uncached = 0usize;
+    let mut evals_cached = 0usize;
+    let k = 4usize;
+
+    for _ in 0..20 {
+        let r_u = block_csir_step(
+            &s_uncached,
+            None,
+            k,
+            &prop,
+            ctx,
+            |x| {
+                evals_uncached += 1;
+                Ok(EvalOutcome::Finite(log_t(x)))
+            },
+            &mut rng_uncached,
+        )
+        .expect("uncached csir");
+        let r_c = block_csir_step(
+            &s_cached,
+            cached_lp,
+            k,
+            &prop,
+            ctx,
+            |x| {
+                evals_cached += 1;
+                Ok(EvalOutcome::Finite(log_t(x)))
+            },
+            &mut rng_cached,
+        )
+        .expect("cached csir");
+
+        assert_eq!(r_u.next_state, r_c.next_state);
+        assert_eq!(r_u.rb_mean, r_c.rb_mean);
+        assert_eq!(
+            r_u.log_evidence_est.to_bits(),
+            r_c.log_evidence_est.to_bits()
+        );
+        s_uncached = r_u.next_state;
+        s_cached = r_c.next_state;
+        cached_lp = r_c.next_log_target;
+    }
+    assert_eq!(evals_uncached, 20 * k);
+    assert_eq!(evals_cached, 20 * (k - 1));
+}
+
+#[test]
+fn test_f4_strict_defensive_lambda_and_prior_defensive() {
+    use numenomics_sbi::{PriorDefensiveProposal, PriorMarginal};
+
+    // F-4A: defensive_lambda <= 0.0 or >= 1.0 MUST be rejected.
+    for &bad_lam in &[0.0, -0.05, 1.0, 1.5, f64::NAN, f64::INFINITY] {
+        let cfg = CapConfig {
+            defensive_lambda: bad_lam,
+            ..CapConfig::default()
+        };
+        assert!(
+            CapBlockProposal::new(cfg, 0).is_err(),
+            "CapBlockProposal::new should reject defensive_lambda = {bad_lam}"
+        );
+    }
+
+    // F-4B: PriorDefensiveProposal on constrained support [0, 1] x (0, inf) yields
+    // zero out-of-support defensive draws and obeys Lean's `cap_weight_bounded_likelihood`
+    // w(theta) <= L_max / lambda!
+    let prior = PriorDefensiveProposal::new(
+        vec![
+            PriorMarginal::Uniform { lo: 0.0, hi: 1.0 },
+            PriorMarginal::HalfNormal { scale: 1.0 },
+        ],
+        ProposalScope::Block {
+            block_id: 0,
+            dim: 2,
+        },
+    )
+    .expect("prior");
+
+    let mut rng = Substream::new(902, PhaseDomain::Production, 0, 0);
+    let prior_draws = prior
+        .sample(500, ProposalContext::block(0, &[], &[]), &mut rng)
+        .expect("prior sample");
+    for d in &prior_draws {
+        assert!(
+            (0.0..=1.0).contains(&d[0]),
+            "Uniform draw out of support: {}",
+            d[0]
+        );
+        assert!(d[1] >= 0.0, "HalfNormal draw out of support: {}", d[1]);
+        assert!(prior.eval_log_prob(d).is_some_and(f64::is_finite));
+    }
+
+    let lam = 0.2;
+    let cfg = CapConfig {
+        item_dim: 1,
+        hyper_dim: 0,
+        param_dim: 2,
+        defensive_lambda: lam,
+        ..CapConfig::default()
+    };
+    let cap = CapBlockProposal::with_prior_defensive(cfg, 0, prior.clone()).expect("cap prior");
+    let items = vec![vec![0.5], vec![0.4]];
+
+    // Bounded likelihood L(theta) <= L_max = 1.0 (e.g., exp(-0.5 * ((theta0 - 0.5)^2 + theta1^2))).
+    let l_max = 1.0_f64;
+    for d in &prior_draws {
+        let log_lik = -0.5 * ((d[0] - 0.5).powi(2) + d[1].powi(2));
+        let log_prior = prior.eval_log_prob(d).expect("prior lp");
+        let log_q = cap.log_prob_block(d, &items, &[]).expect("cap lp");
+        let weight = (log_prior + log_lik - log_q).exp();
+        assert!(
+            weight <= l_max / lam + 1e-12,
+            "cap_weight_bounded_likelihood violated: w={weight} > {}",
+            l_max / lam
+        );
+    }
 }

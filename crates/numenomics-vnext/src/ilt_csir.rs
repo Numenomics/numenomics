@@ -33,7 +33,7 @@ use numenomics_sbi::{ExternalProposalAdapter, ProposalContext, SbiError, block_c
 use serde::{Deserialize, Serialize};
 
 use crate::error::VNextError;
-use crate::laws::{optimal_sir_k, should_use_block_sir, target_rhat};
+use crate::laws::{optimal_sir_k_with_cache, should_use_block_sir, target_rhat};
 use crate::linalg;
 use crate::num::{bulk_ess, split_rhat, van_der_corput};
 use crate::par::par_map;
@@ -730,6 +730,9 @@ struct ChainState<'a> {
     hmc_blocks: Vec<usize>,
     chi2: Vec<f64>,
     ks: Vec<usize>,
+    /// Cached per-block incumbent target log-density from the previous CSIR step (`F-1`).
+    /// Valid whenever `phi` did not change (e.g. HMC rejected the proposal).
+    incumbent_lp: Vec<Option<f64>>,
     da: DualAveraging,
     metric: Metric,
     warm_u: Vec<Vec<f64>>,
@@ -795,6 +798,7 @@ impl<'a> ChainState<'a> {
             hmc_blocks,
             chi2: vec![1.0; nb],
             ks: vec![2usize; nb],
+            incumbent_lp: vec![None; nb],
             da: DualAveraging::new(1.0 / (du.max(1) as f64).powf(0.25), HMC_OPTIMAL_ACCEPT),
             metric: Metric::identity(du),
             warm_u: Vec::new(),
@@ -826,6 +830,7 @@ impl<'a> ChainState<'a> {
             hmc_blocks,
             chi2,
             ks,
+            incumbent_lp,
             da,
             metric,
             warm_u,
@@ -899,7 +904,8 @@ impl<'a> ChainState<'a> {
                 eps,
                 hmc_blocks,
             };
-            let mut u: Vec<f64> = phi_of(theta);
+            let prev_phi = phi_of(theta);
+            let mut u: Vec<f64> = prev_phi.clone();
             for &i in hmc_blocks.iter() {
                 u.extend_from_slice(&eps[i]);
             }
@@ -924,6 +930,15 @@ impl<'a> ChainState<'a> {
                 out.n_nonfinite += 1;
             }
             let phi = u[..dp].to_vec();
+            let phi_unchanged = prev_phi
+                .iter()
+                .zip(&phi)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+            if !phi_unchanged {
+                for lp_slot in incumbent_lp.iter_mut() {
+                    *lp_slot = None;
+                }
+            }
             *theta = pot.theta(&u);
             // Scales at the new phi (fixed during the CSIR sweep below).
             let sc_now = scales_at(anchors, &phi);
@@ -951,7 +966,13 @@ impl<'a> ChainState<'a> {
                     CSIR_PROPOSAL_DOF,
                 ));
                 let c_phi = l as f64 * s.grad_cost;
-                ks[i] = optimal_sir_k(chi2[i], c_phi / (nb as f64 * b.cost)).max(2);
+                let cached = incumbent_lp[i];
+                ks[i] = optimal_sir_k_with_cache(
+                    chi2[i],
+                    c_phi / (nb as f64 * b.cost),
+                    cached.is_some(),
+                )
+                .max(2);
                 let incumbent = x_of(theta, i);
                 let th_ref: &[f64] = theta;
                 let mut crng = sampling::stream(
@@ -963,6 +984,7 @@ impl<'a> ChainState<'a> {
                 );
                 let res = block_csir_step(
                     &incumbent,
+                    cached,
                     ks[i],
                     &prop,
                     ProposalContext::block(i, &[], &phi),
@@ -981,6 +1003,7 @@ impl<'a> ChainState<'a> {
                         // Exponential smoothing over iterations (running estimate of chi^2_i).
                         chi2[i] = 0.9 * chi2[i] + 0.1 * r.chi2_hat;
                     }
+                    incumbent_lp[i] = r.next_log_target;
                     for (k, &c) in b.coords.iter().enumerate() {
                         theta[c] = r.next_state[k];
                     }

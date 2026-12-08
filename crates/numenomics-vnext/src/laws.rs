@@ -338,11 +338,22 @@ pub fn select_width_and_kernel(
     })
 }
 
-/// Square-Root Allocation Law for Block Conditional SIR:
-/// `K_i* = 1 + ceil(sqrt(2 (1 + chi2_i) C_i))`, `C_i = c_phi / (N c_block,i)`.
+/// Exact discrete Square-Root Allocation Law for Block Conditional SIR (`F-1`,
+/// Lean theorem `SbiCalibration.sqrt_alloc_integer_step`):
 ///
-/// Derivation: the incumbent-retention autocorrelation is `rho_1 ~ (1 + chi2)/(K + chi2)`;
-/// minimizing `(c_phi / N + K c_block) / (1 - rho_1)` over `K` gives the square-root law.
+/// Minimizes `(a + m) * (1 + 2 (1 + chi2) / m)` over integer `m = K - 1 >= 1`, with
+/// `a = c_outer_per_block` when the incumbent target log-density is cached (`incumbent_cached`)
+/// and `a = c_outer_per_block + 1` when uncached.
+/// Delegates to `numenomics_sbi::sqrt_alloc_integer_step` (one definition workspace-wide).
+pub fn optimal_sir_k_with_cache(
+    chi2: f64,
+    c_outer_per_block: f64,
+    incumbent_cached: bool,
+) -> usize {
+    numenomics_sbi::sqrt_alloc_integer_step(chi2, c_outer_per_block, incumbent_cached)
+}
+
+/// Square-Root Allocation Law for Block Conditional SIR (cached-incumbent exact discrete optimum).
 /// Delegates to `numenomics_sbi::square_root_allocation_k` (one definition workspace-wide).
 pub fn optimal_sir_k(chi2: f64, c_outer_per_block: f64) -> usize {
     numenomics_sbi::square_root_allocation_k(chi2, c_outer_per_block)

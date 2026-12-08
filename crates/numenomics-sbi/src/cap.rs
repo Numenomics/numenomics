@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
 use crate::adapter::{
-    ExternalProposalAdapter, ProposalContext, ProposalScope, StudentTDefensiveProposal,
+    DefensiveComponent, ExternalProposalAdapter, PriorDefensiveProposal, ProposalContext,
+    ProposalScope, StudentTDefensiveProposal,
 };
 use crate::nn::{
     AdamState, Linear, RQS_MAX_BINS, ResMlp, ResMlpCache, ResMlpGrads, ln_gamma, log_add_exp,
@@ -1039,13 +1040,14 @@ impl CapHeadGrads {
 
 /// Compositional Amortised Block Proposal (`CAP`) combining a permutation-invariant
 /// [`DeepSetEncoder`], an exact normalized density head ([`StudentTMixtureHead`] or
-/// [`RqsCouplingHead`]), and a full-support defensive Student-$t$ mixture component.
+/// [`RqsCouplingHead`]), and a full-support defensive mixture component (either heavy-tailed
+/// Student-$t$ or the exact block prior [`PriorDefensiveProposal`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CapBlockProposal {
     config: CapConfig,
     encoder: DeepSetEncoder,
     head: CapHead,
-    defensive: StudentTDefensiveProposal,
+    defensive: DefensiveComponent,
     block_id: usize,
 }
 
@@ -1064,17 +1066,66 @@ pub struct CapBlockExample<'a> {
 }
 
 impl CapBlockProposal {
-    /// Construct an untrained [`CapBlockProposal`] from `config`.
+    /// Construct an untrained [`CapBlockProposal`] from `config` using the default isotropic
+    /// [`StudentTDefensiveProposal`] defensive component.
     ///
     /// # Errors
-    /// Returns [`SbiError::InvalidConfig`] if any configuration parameter is invalid.
+    /// Returns [`SbiError::InvalidConfig`] if `defensive_lambda` is not strictly in `(0, 1)`
+    /// (`F-4`: required for the Lean-proved `C / lambda` finite-variance bound) or any other
+    /// configuration parameter is invalid.
     pub fn new(config: CapConfig, block_id: usize) -> Result<Self, SbiError> {
-        if !(0.0..1.0).contains(&config.defensive_lambda) || !config.defensive_lambda.is_finite() {
+        let defensive = StudentTDefensiveProposal::isotropic(
+            config.param_dim,
+            config.defensive_scale,
+            config.defensive_df,
+            ProposalScope::Block {
+                block_id,
+                dim: config.param_dim,
+            },
+        )?;
+        Self::with_defensive(config, block_id, DefensiveComponent::StudentT(defensive))
+    }
+
+    /// Construct an untrained [`CapBlockProposal`] using the exact IR block prior as its
+    /// defensive component (`F-4`), unlocking Lean's `cap_weight_bounded_likelihood`
+    /// (`w <= L_max / lambda`) and eliminating out-of-support defensive draws.
+    ///
+    /// # Errors
+    /// Returns [`SbiError::InvalidConfig`] or [`SbiError::DimensionMismatch`] if `config` or
+    /// `prior` is invalid.
+    pub fn with_prior_defensive(
+        config: CapConfig,
+        block_id: usize,
+        prior: PriorDefensiveProposal,
+    ) -> Result<Self, SbiError> {
+        Self::with_defensive(config, block_id, DefensiveComponent::Prior(prior))
+    }
+
+    /// Construct an untrained [`CapBlockProposal`] with an explicit [`DefensiveComponent`].
+    ///
+    /// # Errors
+    /// Returns [`SbiError::InvalidConfig`] if `defensive_lambda` is not strictly in `(0, 1)`,
+    /// or [`SbiError::DimensionMismatch`] if `defensive.dim() != config.param_dim`.
+    pub fn with_defensive(
+        config: CapConfig,
+        block_id: usize,
+        defensive: DefensiveComponent,
+    ) -> Result<Self, SbiError> {
+        if !config.defensive_lambda.is_finite()
+            || config.defensive_lambda <= 0.0
+            || config.defensive_lambda >= 1.0
+        {
             return Err(SbiError::InvalidConfig {
                 detail: format!(
-                    "defensive_lambda must be in [0, 1), got {}",
+                    "defensive_lambda must be strictly in (0, 1), got {}",
                     config.defensive_lambda
                 ),
+            });
+        }
+        if defensive.dim() != config.param_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: config.param_dim,
+                actual: defensive.dim(),
             });
         }
         let mut rng = Substream::new(config.seed, PhaseDomain::Pilot, 0, 0);
@@ -1112,15 +1163,6 @@ impl CapBlockProposal {
                 &mut rng,
             )?),
         };
-        let defensive = StudentTDefensiveProposal::isotropic(
-            config.param_dim,
-            config.defensive_scale,
-            config.defensive_df,
-            ProposalScope::Block {
-                block_id,
-                dim: config.param_dim,
-            },
-        )?;
         Ok(Self {
             config,
             encoder,
@@ -1128,6 +1170,12 @@ impl CapBlockProposal {
             defensive,
             block_id,
         })
+    }
+
+    /// Reference to the defensive mixture component (`StudentT` or `Prior`).
+    #[must_use]
+    pub const fn defensive(&self) -> &DefensiveComponent {
+        &self.defensive
     }
 
     /// Reference to the underlying [`DeepSetEncoder`].
@@ -1205,14 +1253,11 @@ impl CapBlockProposal {
     ) -> Result<f64, SbiError> {
         let lp_neural = self.log_prob_neural(theta, items, hyperparams)?;
         let lam = self.config.defensive_lambda;
-        if lam <= 0.0 {
-            return Ok(lp_neural);
-        }
         let lp_def =
             self.defensive
                 .eval_log_prob(theta)
                 .ok_or_else(|| SbiError::NumericalFailure {
-                    detail: "defensive Student-t evaluation failed".to_owned(),
+                    detail: "defensive component evaluation failed".to_owned(),
                 })?;
         Ok(log_add_exp((1.0 - lam).ln() + lp_neural, lam.ln() + lp_def))
     }
@@ -1503,22 +1548,46 @@ fn unpack_flat_items(flat: &[f64], item_dim: usize) -> Result<Vec<Vec<f64>>, Sbi
 // Exact Block Conditional SIR + Square-Root Allocation Law
 // ============================================================================
 
-/// Zero-magic-number **Square-Root Allocation Law** for Block Conditional SIR:
+/// Exact discrete **Square-Root Allocation Law** for Block Conditional SIR (`F-1`,
+/// Lean theorem `SbiCalibration.sqrt_alloc_integer_step`):
 ///
-/// `K_i* = 1 + ceil(sqrt(2 * (1 + chi2_hat) * c_ratio))`
-/// where `c_ratio = c_phi / (N * c_{block,i})`.
+/// Minimizes `(a + m) * (1 + 2 * (1 + chi2) / m)` over integer fresh-candidate counts `m >= 1`,
+/// where `a = c_ratio` when the incumbent target log-density is cached (`incumbent_cached = true`)
+/// and `a = c_ratio + 1` when the incumbent must be re-evaluated (`incumbent_cached = false`).
 ///
-/// Always returns at least `2` so at least 1 fresh candidate competes with the incumbent.
+/// Going from `m` to `m + 1` fresh candidates improves total cost×IAT iff `ab > m * (m + 1)`
+/// with `ab = 2 * (1 + chi2) * a`. Always returns `K = 1 + m >= 2`.
 #[must_use]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub fn square_root_allocation_k(chi2_hat: f64, c_ratio: f64) -> usize {
-    if !chi2_hat.is_finite() || !c_ratio.is_finite() || c_ratio <= 0.0 {
+pub fn sqrt_alloc_integer_step(chi2_hat: f64, c_ratio: f64, incumbent_cached: bool) -> usize {
+    if !chi2_hat.is_finite() || !c_ratio.is_finite() || c_ratio < 0.0 {
+        return 2;
+    }
+    let a_cost = if incumbent_cached {
+        c_ratio
+    } else {
+        c_ratio + 1.0
+    };
+    if a_cost <= 0.0 {
         return 2;
     }
     let chi2 = chi2_hat.max(0.0);
-    let inner = 2.0 * (1.0 + chi2) * c_ratio;
-    let k_extra = inner.sqrt().ceil().max(1.0) as usize;
-    1 + k_extra
+    let ab = 2.0 * (1.0 + chi2) * a_cost;
+    let mut m = ab.sqrt().floor().max(1.0) as usize;
+    if ab > (m as f64) * ((m + 1) as f64) {
+        m += 1;
+    }
+    1 + m
+}
+
+/// Zero-magic-number **Square-Root Allocation Law** for Block Conditional SIR
+/// (cached-incumbent exact discrete optimum via [`sqrt_alloc_integer_step`]).
+///
+/// `c_ratio = c_phi / (N * c_{block,i})`. Always returns at least `2` so at least 1 fresh
+/// candidate competes with the incumbent.
+#[must_use]
+pub fn square_root_allocation_k(chi2_hat: f64, c_ratio: f64) -> usize {
+    sqrt_alloc_integer_step(chi2_hat, c_ratio, true)
 }
 
 /// Output of one exact $\pi$-invariant Block Conditional SIR step ([`block_csir_step`]).
@@ -1526,6 +1595,10 @@ pub fn square_root_allocation_k(chi2_hat: f64, c_ratio: f64) -> usize {
 pub struct BlockCsirResult {
     /// Next block state `theta_next` drawn from the exact Conditional SIR kernel.
     pub next_state: Vec<f64>,
+    /// Exact unnormalized target log-density `log pi(next_state)` of the chosen candidate,
+    /// ready to be passed as `incumbent_log_target` on the next CSIR step if global `phi` is
+    /// unchanged (`F-1` incumbent caching).
+    pub next_log_target: Option<f64>,
     /// Rao-Blackwellized first-moment expectation `sum_{k=1}^K w_bar_k * theta^{(k)}`.
     pub rb_mean: Vec<f64>,
     /// Rao-Blackwellized second-moment expectation `sum_{k=1}^K w_bar_k * (theta^{(k)})^2`.
@@ -1545,13 +1618,19 @@ pub struct BlockCsirResult {
 ///
 /// Competes the incumbent `incumbent` against `k_candidates - 1` fresh draws from `proposal`,
 /// evaluates exact unnormalized target log-densities via `log_target`, returns the next state,
-/// Rao-Blackwellized moments, unbiased block evidence `log Z_hat_i` (strictly from fresh draws),
-/// and estimated `chi2_hat`.
+/// its cached target log-density (`next_log_target`), Rao-Blackwellized moments, unbiased block
+/// evidence `log Z_hat_i` (strictly from fresh draws), and estimated `chi2_hat`.
+///
+/// When `incumbent_log_target` is `Some(lp_inc)` (e.g., global hyperparameters `phi` did not
+/// change since the previous CSIR step), `log_target` is NOT re-evaluated on `incumbent`,
+/// reducing target evaluations from `K` to `K - 1` (`F-1`).
 ///
 /// # Errors
 /// Returns [`SbiError`] if `k_candidates < 2`, dimensions mismatch, or proposal lacks `log_prob`.
+#[allow(clippy::too_many_lines)]
 pub fn block_csir_step<P, F>(
     incumbent: &[f64],
+    incumbent_log_target: Option<f64>,
     k_candidates: usize,
     proposal: &P,
     context: ProposalContext<'_>,
@@ -1583,17 +1662,32 @@ where
     candidates.extend(fresh);
 
     let mut log_weights = Vec::with_capacity(k_candidates);
-    for cand in &candidates {
+    let mut cand_log_targets: Vec<Option<f64>> = Vec::with_capacity(k_candidates);
+    for (idx, cand) in candidates.iter().enumerate() {
         let lp_q = proposal
             .log_prob(cand, context)
             .ok_or_else(|| SbiError::InvalidConfig {
                 detail: "block_csir_step requires a proposal with exact log_prob".to_owned(),
             })?;
-        let lw = match log_target(cand)? {
-            EvalOutcome::Finite(lp_t) => lp_t - lp_q,
-            EvalOutcome::OutsideSupport => f64::NEG_INFINITY,
+        let target_outcome = if idx == 0 {
+            if let Some(lp_cached) = incumbent_log_target {
+                if lp_cached.is_finite() {
+                    EvalOutcome::Finite(lp_cached)
+                } else {
+                    EvalOutcome::OutsideSupport
+                }
+            } else {
+                log_target(cand)?
+            }
+        } else {
+            log_target(cand)?
+        };
+        let (lw, cached_lp) = match target_outcome {
+            EvalOutcome::Finite(lp_t) => (lp_t - lp_q, Some(lp_t)),
+            EvalOutcome::OutsideSupport => (f64::NEG_INFINITY, None),
         };
         log_weights.push(lw);
+        cand_log_targets.push(cached_lp);
     }
 
     // Unbiased evidence Z_hat = (1 / n_fresh) * sum_{k=1..K} exp(lw_k) using ONLY fresh draws!
@@ -1653,6 +1747,7 @@ where
 
     Ok(BlockCsirResult {
         next_state: candidates[chosen].clone(),
+        next_log_target: cand_log_targets[chosen],
         rb_mean,
         rb_second_moment,
         log_evidence_est,

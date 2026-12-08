@@ -420,22 +420,41 @@ pub struct WienerTrial {
     pub boundary: Boundary,
 }
 
-/// Drift-independent sufficient statistics of one person's trials at fixed `(a, ndt, w)`:
-/// `sum_j ln f_j = log_c + v * b - v^2 * t_sum / 2` for every drift `v`.
+/// One observed trial with per-trial boundary separation, non-decision time, starting bias,
+/// and linear drift scaling `v_j = drift_scale * v` (matching Lean `GirsanovWiener`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TrialVaryingWienerTrial {
+    /// Response time.
+    pub rt: f64,
+    /// Boundary reached.
+    pub boundary: Boundary,
+    /// Trial-specific boundary separation `a_j > 0`.
+    pub a: f64,
+    /// Trial-specific non-decision time `ndt_j < rt`.
+    pub ndt: f64,
+    /// Trial-specific relative starting point `w_j in (0, 1)`.
+    pub w: f64,
+    /// Linear drift scaling `c_j` so trial `j` has drift `v_j = c_j * v` (`1.0` for unscaled).
+    pub drift_scale: f64,
+}
+
+/// Drift-independent sufficient statistics of one person's trials at fixed or trial-varying
+/// `(a_j, ndt_j, w_j, c_j)`:
+/// `sum_j ln f_j = log_c + v * b - v^2 * t_sum / 2` for every shared drift `v`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WienerSeriesCache {
     /// Drift-independent constant (all series work lives here).
     pub log_c: f64,
-    /// Linear drift coefficient `sum_upper a (1 - w) - sum_lower a w`.
+    /// Linear drift coefficient `sum_j c_j * beta_j`.
     pub b: f64,
-    /// Total decision time `sum_j (rt_j - ndt)`.
+    /// Scaled total decision time `sum_j c_j^2 * (rt_j - ndt_j)`.
     pub t_sum: f64,
     /// Number of series evaluations performed (exactly one per trial, at construction).
     pub series_evaluations: usize,
 }
 
 impl WienerSeriesCache {
-    /// Evaluate the series once per trial at `(a, ndt, w)`.
+    /// Evaluate the series once per trial at fixed `(a, ndt, w)`.
     #[must_use]
     pub fn new(trials: &[WienerTrial], a: f64, ndt: f64, w: f64) -> Self {
         let mut log_c = 0.0;
@@ -448,6 +467,33 @@ impl WienerSeriesCache {
             log_c += al;
             b += be;
             t_sum += ga;
+        }
+        Self {
+            log_c,
+            b,
+            t_sum,
+            series_evaluations: trials.len(),
+        }
+    }
+
+    /// Evaluate the series once per trial with per-trial `(a_j, ndt_j, w_j, drift_scale_j)`,
+    /// collapsing heterogeneous condition trials into the exact same 3-scalar sufficient
+    /// statistic with zero extra Navarro–Fuss series calls (Lean `GirsanovWiener.cache_sufficient`).
+    #[must_use]
+    pub fn new_trial_varying(trials: &[TrialVaryingWienerTrial]) -> Self {
+        let mut log_c = 0.0;
+        let mut b = 0.0;
+        let mut t_sum = 0.0;
+        for tr in trials {
+            let t = tr.rt - tr.ndt;
+            let (al, be, ga) = drift_quadratic(&t, &tr.a, &tr.w, tr.boundary).unwrap_or((
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+            ));
+            log_c += al;
+            b += tr.drift_scale * be;
+            t_sum += tr.drift_scale * tr.drift_scale * ga;
         }
         Self {
             log_c,
@@ -519,6 +565,38 @@ impl DriftCollapse {
     }
 }
 
+/// Generalized exact Girsanov additive-drift Gaussian elimination over any
+/// [`WienerSeriesCache`] (fixed or trial-varying) and an arbitrary slice of
+/// [`GaussianLink`] observations on `u1`, with zero extra Navarro–Fuss series calls.
+#[must_use]
+pub fn collapse_wiener_drift_general(
+    cache: WienerSeriesCache,
+    prior: DriftPrior,
+    links: &[GaussianLink],
+) -> DriftCollapse {
+    let DriftPrior { alpha1, tau1 } = prior;
+    let mut q = cache.t_sum + 1.0 / (tau1 * tau1);
+    let mut h = cache.b - alpha1 * cache.t_sum;
+    let mut k0 = cache.log_c + alpha1 * cache.b
+        - 0.5 * alpha1 * alpha1 * cache.t_sum
+        - tau1.ln()
+        - HALF_LN_2PI;
+    for l in links {
+        let s2 = l.sigma * l.sigma;
+        let r = l.y - l.m;
+        q += l.beta1 * l.beta1 / s2;
+        h += l.beta1 * r / s2;
+        k0 += -0.5 * r * r / s2 - l.sigma.ln() - HALF_LN_2PI;
+    }
+    let log_marginal = k0 + 0.5 * h * h / q + HALF_LN_2PI - 0.5 * q.ln();
+    DriftCollapse {
+        log_marginal,
+        q,
+        h,
+        cache,
+    }
+}
+
 /// Exact Girsanov additive-drift Gaussian elimination for one person.
 ///
 /// Integrates `u1` out of
@@ -533,27 +611,7 @@ pub fn collapse_wiener_drift_person(
     link: Option<GaussianLink>,
 ) -> DriftCollapse {
     let cache = WienerSeriesCache::new(trials, a, ndt, w);
-    let DriftPrior { alpha1, tau1 } = prior;
-    let mut q = cache.t_sum + 1.0 / (tau1 * tau1);
-    let mut h = cache.b - alpha1 * cache.t_sum;
-    let mut k0 = cache.log_c + alpha1 * cache.b
-        - 0.5 * alpha1 * alpha1 * cache.t_sum
-        - tau1.ln()
-        - HALF_LN_2PI;
-    if let Some(l) = link {
-        let s2 = l.sigma * l.sigma;
-        let r = l.y - l.m;
-        q += l.beta1 * l.beta1 / s2;
-        h += l.beta1 * r / s2;
-        k0 += -0.5 * r * r / s2 - l.sigma.ln() - HALF_LN_2PI;
-    }
-    let log_marginal = k0 + 0.5 * h * h / q + HALF_LN_2PI - 0.5 * q.ln();
-    DriftCollapse {
-        log_marginal,
-        q,
-        h,
-        cache,
-    }
+    collapse_wiener_drift_general(cache, prior, link.as_slice())
 }
 
 /// Exponential-drift integration with **zero** extra series calls: integrates

@@ -723,3 +723,304 @@ fn sticky_bps_coupled_gaussian_spike_and_slab() {
         );
     }
 }
+
+// ============================================================================
+// 11. Formalization Upgrades: F-5, F-6, F-7, F-8, F-3, & Per-Coord Sparse Ising
+// ============================================================================
+
+#[test]
+fn test_f6_f7_f8_half_ln_2pi_and_realized_work_ratio() {
+    use numenomics_cert_pdmp::cert_core::assess_cost_admission;
+    use numenomics_cert_pdmp::enclosure::{HALF_LN_2PI, HALF_LN_2PI_IV};
+
+    // F-6: unified nearest-f64 constant matching numenomics-ir (0x3fed67f1c864beb5)
+    assert_eq!(HALF_LN_2PI.to_bits(), 0x3fed_67f1_c864_beb5_u64);
+    assert_eq!(HALF_LN_2PI_IV.lo.next_up(), HALF_LN_2PI_IV.hi);
+    assert_eq!(HALF_LN_2PI_IV.hi, HALF_LN_2PI);
+
+    // F-8: Clamped h* == root_r reports realized_work_ratio >= optimal_work_ratio
+    let root_enc = ResidualEnclosure::QuadraticTaylor {
+        center: vec![0.0, 0.0],
+        const_term: 0.0,
+        linear: vec![0.0, 0.0],
+        quad_diag: vec![0.0, 0.0],
+        remainder: Interval {
+            lo: -1e-6,
+            hi: 1e-6,
+        },
+    };
+    let cfg_clamped = CertifiedCoreConfig {
+        target_eps: 0.5, // very loose => raw h* >> root_r => clamped!
+        cell_cost: 100.0,
+        eval_cost: 1.0,
+        enclosure_order: 2,
+        ..Default::default()
+    };
+    let adm_clamped = assess_cost_admission(&[-1.0, -1.0], &[1.0, 1.0], &root_enc, &cfg_clamped);
+    assert!((adm_clamped.optimal_h - adm_clamped.root_scale_r).abs() < 1e-12);
+    assert!(
+        adm_clamped.realized_work_ratio > adm_clamped.optimal_work_ratio,
+        "clamped h* = R should have realized_work_ratio ({}) > optimal_work_ratio ({})",
+        adm_clamped.realized_work_ratio,
+        adm_clamped.optimal_work_ratio
+    );
+
+    // Interior h* < root_r matches 2p / d_c
+    let cfg_interior = CertifiedCoreConfig {
+        target_eps: 1e-9, // tight => interior minimum
+        cell_cost: 10.0,
+        eval_cost: 1.0,
+        enclosure_order: 2,
+        ..Default::default()
+    };
+    let adm_int = assess_cost_admission(&[-1.0, -1.0], &[1.0, 1.0], &root_enc, &cfg_interior);
+    assert!(adm_int.optimal_h < adm_int.root_scale_r);
+    assert!(
+        (adm_int.realized_work_ratio - adm_int.optimal_work_ratio).abs() < 1e-9,
+        "interior realized_work_ratio ({}) should match 2p/d_c ({})",
+        adm_int.realized_work_ratio,
+        adm_int.optimal_work_ratio
+    );
+}
+
+#[derive(Debug)]
+struct FailingPointTarget;
+
+impl ResidualEnclosureTarget for FailingPointTarget {
+    fn target_digest(&self) -> [u8; 32] {
+        [0xFE; 32]
+    }
+    fn dim(&self) -> usize {
+        1
+    }
+    fn reference_measure(&self) -> ReferenceMeasureKind {
+        ReferenceMeasureKind::StandardNormal
+    }
+    fn eval_log_residual(&self, _z: &[f64]) -> Option<f64> {
+        None // Simulate target evaluation failure inside certified box!
+    }
+    fn residual_enclosure(&self, _cell_lo: &[f64], _cell_hi: &[f64]) -> Option<ResidualEnclosure> {
+        Some(ResidualEnclosure::Constant(Interval { lo: -0.1, hi: 0.1 }))
+    }
+    fn exterior_tail_upper_bound(&self, _domain_lo: &[f64], _domain_hi: &[f64]) -> Option<f64> {
+        Some(1e-4)
+    }
+}
+
+#[test]
+fn test_f5_non_silent_failed_point_eval_refuses() {
+    let cfg = CertifiedCoreConfig {
+        max_cells: 8,
+        n_strat_samples: 32,
+        claim_scope: ClaimScope::BoxConditional,
+        ..Default::default()
+    };
+    let outcome = run_certified_core(&FailingPointTarget, &[-2.0], &[2.0], &cfg);
+    match outcome {
+        CertifiedCoreOutcome::Refused {
+            reason: RefusalReason::InvalidTarget { .. },
+            ..
+        } => {}
+        other => panic!("F-5 expected Refused(InvalidTarget), got {other:?}"),
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_f3_theorem_a_multi_method_and_full_space_t1_restoration() {
+    use numenomics_cert_pdmp::cert_core::{
+        CellMethod, ExactRestorerSpec, TheoremAConfig, certify_with_exact_restoration,
+        run_theorem_a_stratified, verify_core_proof,
+    };
+
+    // Use the exact quadratic target (residual = -0.25 * z^2) + non-quadratic smooth target
+    #[derive(Debug)]
+    struct Smooth1dTarget;
+    impl ResidualEnclosureTarget for Smooth1dTarget {
+        fn target_digest(&self) -> [u8; 32] {
+            [0xA3; 32]
+        }
+        fn dim(&self) -> usize {
+            1
+        }
+        fn reference_measure(&self) -> ReferenceMeasureKind {
+            ReferenceMeasureKind::StandardNormal
+        }
+        fn eval_log_residual(&self, z: &[f64]) -> Option<f64> {
+            Some(0.3 * z[0].sin())
+        }
+        fn residual_enclosure(
+            &self,
+            cell_lo: &[f64],
+            cell_hi: &[f64],
+        ) -> Option<ResidualEnclosure> {
+            let mid = f64::midpoint(cell_lo[0], cell_hi[0]);
+            let h = 0.5 * (cell_hi[0] - cell_lo[0]);
+            let c0 = 0.3 * mid.sin();
+            let c1 = 0.3 * mid.cos();
+            let c2 = -0.3 * mid.sin();
+            let rem_bound = 0.3 * h.powi(3) / 6.0;
+            Some(ResidualEnclosure::QuadraticTaylor {
+                center: vec![mid],
+                const_term: c0,
+                linear: vec![c1],
+                quad_diag: vec![c2],
+                remainder: Interval {
+                    lo: -rem_bound,
+                    hi: rem_bound,
+                },
+            })
+        }
+        fn exterior_tail_upper_bound(&self, domain_lo: &[f64], domain_hi: &[f64]) -> Option<f64> {
+            let r = domain_lo[0].abs().min(domain_hi[0].abs());
+            Some((0.3_f64).exp() * (-0.5 * r * r).exp())
+        }
+    }
+
+    let cfg = CertifiedCoreConfig {
+        max_cells: 16,
+        target_relative_gap: 1e-4,
+        n_strat_samples: 256,
+        claim_scope: ClaimScope::FullSpace,
+        seed: 77,
+        ..Default::default()
+    };
+    let CertifiedCoreOutcome::Certified(ok) =
+        run_certified_core(&Smooth1dTarget, &[-5.0], &[5.0], &cfg)
+    else {
+        panic!("Smooth1dTarget should certify");
+    };
+    let verified = verify_core_proof(&ok.proof, &Smooth1dTarget).expect("verify proof");
+    assert!(verified.verified_tv_bound <= ok.tv_cert.tv_bound + 1e-12);
+
+    // Theorem A stochastic (antithetic quadratic IS)
+    let ta_cfg = TheoremAConfig {
+        eval_cost: 1.0,
+        total_eval_budget: 256,
+        allow_deterministic_quadrature: false,
+        seed: 78,
+    };
+    let ta_est = run_theorem_a_stratified(&Smooth1dTarget, &ok.proof.cells, &ta_cfg)
+        .expect("theorem A stochastic");
+    assert!(
+        ta_est
+            .cell_plans
+            .iter()
+            .any(|p| p.method == CellMethod::AntitheticQuadraticIS),
+        "expected AntitheticQuadraticIS on tilted quadratic cells"
+    );
+    assert!(
+        ta_est.z_hat >= ok.z_lo - 1e-3 && ta_est.z_hat <= ok.z_hi + 1e-3,
+        "Theorem A z_hat={} outside [{}, {}]",
+        ta_est.z_hat,
+        ok.z_lo,
+        ok.z_hi
+    );
+
+    // Theorem A with deterministic Gauss-Legendre enabled
+    let ta_gl_cfg = TheoremAConfig {
+        allow_deterministic_quadrature: true,
+        ..ta_cfg
+    };
+    let ta_gl = run_theorem_a_stratified(&Smooth1dTarget, &ok.proof.cells, &ta_gl_cfg)
+        .expect("theorem A GL");
+    assert!(
+        ta_gl
+            .cell_plans
+            .iter()
+            .any(|p| matches!(p.method, CellMethod::DeterministicGaussLegendre { .. })),
+        "expected DeterministicGaussLegendre on low-d smooth cells"
+    );
+    assert!(ta_gl.z_hat >= ok.z_lo - 1e-3 && ta_gl.z_hat <= ok.z_hi + 1e-3);
+
+    // Full-space T1 restoration (Lean `CertTv.tv_restoration`)
+    let full_cert = certify_with_exact_restoration(
+        &ok,
+        vec![
+            ExactRestorerSpec {
+                name: "wiener_drift_collapse".to_owned(),
+                restored_dim: 4,
+            },
+            ExactRestorerSpec {
+                name: "gaussian_schur_block".to_owned(),
+                restored_dim: 12,
+            },
+        ],
+    );
+    assert_eq!(full_cert.core_dim, 1);
+    assert_eq!(full_cert.restored_dim, 16);
+    assert_eq!(full_cert.full_dim, 17);
+    assert_eq!(full_cert.tv_cert.tv_bound, ok.tv_cert.tv_bound);
+}
+
+#[test]
+fn test_sparse_graph_ising_per_coord_vel_scale_invariance() {
+    use numenomics_cert_pdmp::spdmp::{SparseGraphIsingOracle, SpdmpOracle};
+
+    // 3-node star graph: node 0 connected to nodes 1 and 2 (degrees: [2, 1, 1]).
+    // Slab precision tau = 1.0, slab_coupling = 0.0 (exact product slab, Ising mask coupled!).
+    // Lean `ising_face_flux_balance_engine` proves stationary face weight
+    //   w(S) = kappa_0^{|S|} * exp(h*|S| + J*edges(S))
+    // is invariant to arbitrary per-coordinate velocity scales s_i > 0!
+    let adj = vec![vec![1, 2], vec![0], vec![0]];
+    let kappa_0 = 0.8;
+    let ising_h = 0.2;
+    let ising_j = 0.5;
+
+    // Exact Ising inclusion probabilities by enumerating all 2^3 = 8 masks:
+    // Note: slab density at 0 is phi(0) = 1/sqrt(2*pi); weight per active coord is
+    // kappa_0 * exp(h) * sqrt(2*pi) (since release rate is s_i * kappa_i and hitting flux
+    // of N(0,1) is 2 * (1/2) * s_i * phi(0) = s_i / sqrt(2*pi)).
+    let sqrt_2pi = (2.0 * core::f64::consts::PI).sqrt();
+    let mut z_mask = 0.0;
+    let mut exact_p = [0.0_f64; 3];
+    for mask in 0_u8..8 {
+        let g = [
+            usize::from((mask & 1) != 0),
+            usize::from((mask & 2) != 0),
+            usize::from((mask & 4) != 0),
+        ];
+        let n_active = (g[0] + g[1] + g[2]) as f64;
+        let edges = (g[0] * g[1] + g[0] * g[2]) as f64;
+        let w = (kappa_0 * sqrt_2pi).powf(n_active) * (ising_h * n_active + ising_j * edges).exp();
+        z_mask += w;
+        for i in 0..3 {
+            if g[i] == 1 {
+                exact_p[i] += w;
+            }
+        }
+    }
+    for p in &mut exact_p {
+        *p /= z_mask;
+    }
+
+    // Heterogeneous per-coordinate velocity scales [0.5, 1.7, 2.3] (non-uniform!).
+    let oracle = SparseGraphIsingOracle::new(adj, 1.0, 0.0, kappa_0, ising_h, ising_j)
+        .with_vel_scales(vec![0.5, 1.7, 2.3]);
+    let cfg = SpdmpConfig {
+        total_time: 12_000.0,
+        burnin_time: 500.0,
+        max_events: 2_000_000,
+        seed: 2026,
+        track_moments: true,
+        record_trace: false,
+        ..Default::default()
+    };
+    let res = run_sequential_sticky_zigzag(&oracle, &cfg);
+    assert_eq!(res.n_thinning_violations, 0);
+    for i in 0..3 {
+        assert!(
+            (res.inclusion_probs[i] - exact_p[i]).abs() < 0.035,
+            "SparseGraphIsingOracle coord {i}: sim={} exact={}",
+            res.inclusion_probs[i],
+            exact_p[i]
+        );
+    }
+
+    // Also verify curvature preconditioning helper on ImplicitIsingLatticeOracle
+    let lat = ImplicitIsingLatticeOracle::new(3, 3, 1.0, 0.5, 0.5, 0.0, 0.2)
+        .with_curvature_preconditioning();
+    // Corner (deg 2): 1/sqrt(1 + 1) = 1/sqrt(2); Center (deg 4): 1/sqrt(1 + 2) = 1/sqrt(3)
+    assert!((lat.velocity_scale(0) - 1.0 / 2.0_f64.sqrt()).abs() < 1e-12);
+    assert!((lat.velocity_scale(4) - 1.0 / 3.0_f64.sqrt()).abs() < 1e-12);
+}

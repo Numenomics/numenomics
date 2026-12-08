@@ -17,11 +17,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::enclosure::{
-    ReferenceMeasureKind, ResidualEnclosure, ResidualEnclosureTarget, compute_cell_mass_bounds,
-    sample_cell_proposal,
+    HALF_LN_2PI, ReferenceMeasureKind, ResidualEnclosure, ResidualEnclosureTarget,
+    compute_cell_mass_bounds, sample_cell_constant_ref, sample_cell_proposal,
+    sample_cell_proposal_antithetic,
 };
-
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
 
 /// Scope of the domain claim requested by the caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -109,6 +108,9 @@ pub struct AdmissionAssessment {
     pub m_p: f64,
     /// Theoretical interior optimal enclosure-to-sampling work ratio `2p : d_c`.
     pub optimal_work_ratio: f64,
+    /// Realized enclosure-to-sampling work ratio `(n_cells_pred * cell_cost) / (n_evals_pred * eval_cost)`
+    /// (`F-8`: differs from `2p / d_c` when `h*` is clamped to `root_scale_r`).
+    pub realized_work_ratio: f64,
 }
 
 /// Evaluate the zero-magic-number cost admission law on a root cell.
@@ -157,7 +159,14 @@ pub fn assess_cost_admission(
 
     let n_cells_pred = (root_r / h_star).powi(d_i32);
     let n_evals_pred = (m_p * h_star.powi(p_i32) / b_denom).powi(2);
-    let predicted_cost = n_cells_pred * config.cell_cost + n_evals_pred * config.eval_cost;
+    let cell_work = n_cells_pred * config.cell_cost;
+    let eval_work = n_evals_pred * config.eval_cost;
+    let predicted_cost = cell_work + eval_work;
+    let realized_work_ratio = if eval_work > 0.0 {
+        cell_work / eval_work
+    } else {
+        f64::INFINITY
+    };
     let admitted = predicted_cost.is_finite() && predicted_cost <= config.cost_budget;
 
     AdmissionAssessment {
@@ -168,6 +177,7 @@ pub fn assess_cost_admission(
         root_scale_r: root_r,
         m_p,
         optimal_work_ratio: ratio_theory,
+        realized_work_ratio,
     }
 }
 
@@ -519,22 +529,46 @@ pub fn run_certified_core(
         heap.push((OrderedGap(right_gap), Reverse(right_idx)));
     }
 
-    // Recompute exact sums from final cells to avoid accumulated subtraction drift
-    let m_lower: f64 = cells.iter().map(|c| c.mass_lo).sum();
-    let m_upper_box: f64 = cells.iter().map(|c| c.mass_hi).sum();
-    let box_gap: f64 = cells.iter().map(|c| (c.mass_hi - c.mass_lo).max(0.0)).sum();
+    // Recompute outward-rounded sums from final cells (F-7: zero-overhead end-to-end soundness)
+    let m_lower: f64 = cells.iter().fold(0.0_f64, |acc, c| {
+        if c.mass_lo > 0.0 {
+            (acc + c.mass_lo).next_down().max(0.0)
+        } else {
+            acc
+        }
+    });
+    let m_upper_box: f64 = cells.iter().fold(0.0_f64, |acc, c| {
+        if c.mass_hi > 0.0 {
+            (acc + c.mass_hi).next_up()
+        } else {
+            acc
+        }
+    });
+    let box_gap: f64 = cells.iter().fold(0.0_f64, |acc, c| {
+        let g = (c.mass_hi - c.mass_lo).next_up().max(0.0);
+        if g > 0.0 { (acc + g).next_up() } else { acc }
+    });
     let max_cell_gap = cells
         .iter()
-        .map(|c| (c.mass_hi - c.mass_lo).max(0.0))
+        .map(|c| (c.mass_hi - c.mass_lo).next_up().max(0.0))
         .fold(0.0_f64, f64::max);
-    let u_gap = u_ext + box_gap;
+    let u_gap = if box_gap > 0.0 || u_ext > 0.0 {
+        (u_ext + box_gap).next_up()
+    } else {
+        0.0
+    };
     let tv_bound = if m_lower + u_gap > 0.0 {
-        u_gap / (m_lower + u_gap)
+        let denom_lo = (m_lower + u_gap).next_down().max(f64::MIN_POSITIVE);
+        (u_gap / denom_lo).next_up().min(1.0)
     } else {
         1.0
     };
     let z_lo = m_lower;
-    let z_hi = u_ext + m_upper_box;
+    let z_hi = if u_ext > 0.0 || m_upper_box > 0.0 {
+        (u_ext + m_upper_box).next_up()
+    } else {
+        0.0
+    };
 
     let tv_cert = AllEventsTvCertificate {
         m_lower,
@@ -543,8 +577,17 @@ pub fn run_certified_core(
         max_cell_gap,
     };
 
-    // Theorem-B width-proportional stratified allocation & estimation
-    let stratified = run_theorem_b_stratified(target, &cells, config.n_strat_samples, config.seed);
+    // Theorem-B width-proportional stratified allocation & estimation (F-5: propagate invalid target!)
+    let stratified =
+        match run_theorem_b_stratified(target, &cells, config.n_strat_samples, config.seed) {
+            Ok(est) => est,
+            Err(reason) => {
+                return CertifiedCoreOutcome::Refused {
+                    admission: Some(admission),
+                    reason,
+                };
+            }
+        };
 
     // Optional exact rejection sampling from cell proposals
     let (rejection_samples, n_rejection_accepted, n_rejection_proposals) =
@@ -592,7 +635,7 @@ fn run_theorem_b_stratified(
     cells: &[CertifiedCell],
     n_total: usize,
     seed: u64,
-) -> TheoremBStratifiedEstimate {
+) -> Result<TheoremBStratifiedEstimate, RefusalReason> {
     let k = cells.len();
     let n_budget = n_total.max(k);
     let gaps: Vec<f64> = cells
@@ -648,21 +691,34 @@ fn run_theorem_b_stratified(
                 cell.log_prop_mass,
                 &mut rng,
             );
-            if let Some(log_p) = eval_log_target_point(target, &z) {
-                cell_sum += (log_p - log_q_norm).exp();
+            let log_p = eval_log_target_point(target, &z).ok_or_else(|| {
+                RefusalReason::InvalidTarget {
+                    detail: format!(
+                        "eval_log_target_point returned None in stratified cell {cell_idx} draw {draw_idx}"
+                    ),
+                }
+            })?;
+            let w = (log_p - log_q_norm).exp();
+            if !w.is_finite() {
+                return Err(RefusalReason::InvalidTarget {
+                    detail: format!(
+                        "non-finite importance weight {w} in stratified cell {cell_idx} draw {draw_idx}"
+                    ),
+                });
             }
+            cell_sum += w;
         }
         z_hat += cell_sum / (nk as f64);
     }
 
     let sd_upper_bound = 0.5 * hoeffding_var.sqrt();
-    TheoremBStratifiedEstimate {
+    Ok(TheoremBStratifiedEstimate {
         z_hat,
         total_samples: counts.iter().sum(),
         cell_counts: counts,
         sd_upper_bound,
         hoeffding_variance_proxy: hoeffding_var,
-    }
+    })
 }
 
 fn run_rejection_draws(
@@ -897,6 +953,7 @@ pub fn verify_core_proof(
     let mut sum_vol = 0.0_f64;
     let mut m_lower = 0.0_f64;
     let mut m_upper_box = 0.0_f64;
+    let mut box_gap = 0.0_f64;
 
     for (i, cell) in proof.cells.iter().enumerate() {
         if cell.lower.len() != d || cell.upper.len() != d {
@@ -937,8 +994,16 @@ pub fn verify_core_proof(
         {
             return Err(CoreVerifyError::CellBoundViolation(i));
         }
-        m_lower += re_lo;
-        m_upper_box += re_hi;
+        if re_lo > 0.0 {
+            m_lower = (m_lower + re_lo).next_down().max(0.0);
+        }
+        if re_hi > 0.0 {
+            m_upper_box = (m_upper_box + re_hi).next_up();
+        }
+        let g = (re_hi - re_lo).next_up().max(0.0);
+        if g > 0.0 {
+            box_gap = (box_gap + g).next_up();
+        }
     }
 
     let vol_tol = 1e-9 * domain_vol.max(1.0);
@@ -947,10 +1012,19 @@ pub fn verify_core_proof(
     }
 
     let z_lo = m_lower;
-    let z_hi = u_ext + m_upper_box;
-    let u_gap = u_ext + (m_upper_box - m_lower).max(0.0);
+    let z_hi = if u_ext > 0.0 || m_upper_box > 0.0 {
+        (u_ext + m_upper_box).next_up()
+    } else {
+        0.0
+    };
+    let u_gap = if u_ext > 0.0 || box_gap > 0.0 {
+        (u_ext + box_gap).next_up()
+    } else {
+        0.0
+    };
     let tv_bound = if m_lower + u_gap > 0.0 {
-        u_gap / (m_lower + u_gap)
+        let denom_lo = (m_lower + u_gap).next_down().max(f64::MIN_POSITIVE);
+        (u_gap / denom_lo).next_up().min(1.0)
     } else {
         1.0
     };
@@ -1091,5 +1165,547 @@ pub fn rhee_glynn_ratio<F>(
         state.replicates_done += 1;
         state.sum_est += est;
         state.sum_sq += est * est;
+    }
+}
+
+// ============================================================================
+// Theorem A: Cell-Local Multi-Method Selection & Antithetic Stratification (F-3)
+// ============================================================================
+
+/// Per-cell integration method selected by Lean's Theorem A
+/// (`CertAllocation.theoremA_cell_local_lower`, `theoremA_cell_local_attained`):
+/// `m*(k) = argmin_m sigma_{m,k} * sqrt(c_{m,k})`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CellMethod {
+    /// Exact analytic integral (`remainder.width() == 0` / `mass_hi == mass_lo`, `sigma = 0`, `n_k = 0`).
+    ExactAnalytic,
+    /// Deterministic tensor Gauss–Legendre quadrature (`order^d` evaluations, `d <= 3`).
+    DeterministicGaussLegendre {
+        /// 1D Gauss–Legendre node count (currently `5`).
+        order: usize,
+    },
+    /// Un-tilted reference-measure importance sampling on the cell box (lowest per-draw cost).
+    ConstantIS,
+    /// Quadratic-Taylor tilted importance sampling ([`sample_cell_proposal`]).
+    QuadraticTaylorIS,
+    /// Antithetic paired quadratic-Taylor IS (`Y = 0.5 * (W(z) + W(z_anti)) in [a_k, b_k]`),
+    /// preserving Theorem B's finite-sample Hoeffding certificate with lower variance.
+    AntitheticQuadraticIS,
+}
+
+/// Configuration for Theorem A cell-local method selection ([`run_theorem_a_stratified`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TheoremAConfig {
+    /// Cost of one point target evaluation `c_eval > 0`.
+    pub eval_cost: f64,
+    /// Total evaluation budget (measured in units of `eval_cost`).
+    pub total_eval_budget: usize,
+    /// Whether low-dimensional (`d <= 3`) cells may select [`CellMethod::DeterministicGaussLegendre`].
+    /// Set `false` for strictly unbiased Monte Carlo + pure Hoeffding certification.
+    pub allow_deterministic_quadrature: bool,
+    /// Deterministic `Philox-4x32-10` root seed.
+    pub seed: u64,
+}
+
+impl Default for TheoremAConfig {
+    fn default() -> Self {
+        Self {
+            eval_cost: 1.0,
+            total_eval_budget: 1024,
+            allow_deterministic_quadrature: false,
+            seed: 42,
+        }
+    }
+}
+
+/// Theorem A plan for a single cell `k`: selected method, score `sigma_{m*,k} * sqrt(c_{m*,k})`,
+/// and allocated unit count `n_k` (draw count for IS, pair count for antithetic IS, `0` for exact/GL).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TheoremACellPlan {
+    /// Selected method `m*(k) = argmin_m sigma_{m,k} * sqrt(c_{m,k})`.
+    pub method: CellMethod,
+    /// Estimated per-unit standard deviation `sigma_{m*,k}`.
+    pub sigma_est: f64,
+    /// Per-unit cost `c_{m*,k}`.
+    pub unit_cost: f64,
+    /// Allocated number of independent units `n_k` (pairs for antithetic IS).
+    pub count: usize,
+}
+
+/// Result of [`run_theorem_a_stratified`]: Theorem-A optimal method selection + allocation
+/// paired with Theorem-B's exact finite-sample Hoeffding certificate from realized counts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TheoremAStratifiedEstimate {
+    /// Stratified normalizing-constant estimate `\hat{Z}`.
+    pub z_hat: f64,
+    /// Per-cell Theorem A plans (method, estimated sigma, cost, realized count).
+    pub cell_plans: Vec<TheoremACellPlan>,
+    /// Total target evaluations consumed across all cells.
+    pub total_evals: usize,
+    /// Sum of Theorem A optimal scores `sum_k sigma_{m*(k),k} * sqrt(c_{m*(k),k})`.
+    pub theorem_a_score: f64,
+    /// Exact finite-sample Theorem-B Hoeffding variance proxy `V = sum_{stoch k} (b_k - a_k)^2 / n_k`.
+    pub hoeffding_variance_proxy: f64,
+    /// Certified stochastic standard deviation upper bound `0.5 * sqrt(V)`.
+    pub sd_upper_bound: f64,
+    /// Deterministic worst-case error ceiling from any [`CellMethod::DeterministicGaussLegendre`] cells
+    /// (`0.0` when `allow_deterministic_quadrature == false`).
+    pub deterministic_error_bound: f64,
+}
+
+impl TheoremAStratifiedEstimate {
+    /// Certified Hoeffding tail probability bound `Pr(|Z_hat - Z| >= t) <= 2 exp(-2 t^2 / V)`
+    /// (valid when `deterministic_error_bound == 0.0`, or shifted by `deterministic_error_bound`).
+    #[must_use]
+    pub fn hoeffding_tail_prob(&self, t: f64) -> f64 {
+        let eff_t = t - self.deterministic_error_bound;
+        if eff_t <= 0.0 {
+            return 1.0;
+        }
+        if self.hoeffding_variance_proxy <= 0.0 {
+            return 0.0;
+        }
+        (2.0 * (-2.0 * eff_t * eff_t / self.hoeffding_variance_proxy).exp()).min(1.0)
+    }
+}
+
+/// 5-point Gauss–Legendre nodes on `[-1, 1]`.
+const GL5_NODES: [f64; 5] = [
+    -0.906_179_845_938_664,
+    -0.538_469_310_105_683_1,
+    0.0,
+    0.538_469_310_105_683_1,
+    0.906_179_845_938_664,
+];
+
+/// 5-point Gauss–Legendre weights on `[-1, 1]`.
+const GL5_WEIGHTS: [f64; 5] = [
+    0.236_926_885_056_189_1,
+    0.478_628_670_499_366_5,
+    0.568_888_888_888_888_9,
+    0.478_628_670_499_366_5,
+    0.236_926_885_056_189_1,
+];
+
+/// Select the Theorem-A optimal per-cell method `m*(k) = argmin_m sigma_{m,k} * sqrt(c_{m,k})`
+/// and compute optimal sample counts `n_k proportional to sigma_{m*,k} / sqrt(c_{m*,k})`.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_lines
+)]
+pub fn select_theorem_a_cell_methods(
+    cells: &[CertifiedCell],
+    dim: usize,
+    config: &TheoremAConfig,
+) -> Vec<TheoremACellPlan> {
+    let eval_c = config.eval_cost.max(1e-12);
+    let gl_order = 5_usize;
+    let gl_evals = if dim <= 3 {
+        gl_order.saturating_pow(u32::try_from(dim).unwrap_or(4))
+    } else {
+        usize::MAX
+    };
+
+    let mut plans: Vec<TheoremACellPlan> = Vec::with_capacity(cells.len());
+    let mut det_budget_used = 0_usize;
+
+    for cell in cells {
+        let gap = (cell.mass_hi - cell.mass_lo).max(0.0);
+        let rem_width = match &cell.enclosure {
+            ResidualEnclosure::Constant(iv) => iv.width(),
+            ResidualEnclosure::QuadraticTaylor { remainder, .. } => remainder.width(),
+        };
+
+        // 1. ExactAnalytic: zero remainder width / zero gap => exact integral with 0 draws.
+        if gap == 0.0 || rem_width == 0.0 {
+            plans.push(TheoremACellPlan {
+                method: CellMethod::ExactAnalytic,
+                sigma_est: 0.0,
+                unit_cost: 0.0,
+                count: 0,
+            });
+            continue;
+        }
+
+        // 2. DeterministicGaussLegendre for low-d smooth cells if enabled and within budget.
+        if config.allow_deterministic_quadrature
+            && dim <= 3
+            && rem_width < 0.25
+            && det_budget_used + gl_evals <= config.total_eval_budget / 2
+        {
+            det_budget_used += gl_evals;
+            plans.push(TheoremACellPlan {
+                method: CellMethod::DeterministicGaussLegendre { order: gl_order },
+                sigma_est: 0.0,
+                unit_cost: (gl_evals as f64) * eval_c,
+                count: 1,
+            });
+            continue;
+        }
+
+        // 3. Compare stochastic methods via Theorem A criterion: min_m sigma_{m,k} * sqrt(c_{m,k}).
+        let base_sigma = 0.5 * gap;
+        let candidates: [(CellMethod, f64, f64); 3] = match &cell.enclosure {
+            ResidualEnclosure::Constant(_) => [
+                (CellMethod::ConstantIS, base_sigma, eval_c),
+                (CellMethod::QuadraticTaylorIS, base_sigma, 1.35 * eval_c),
+                (
+                    CellMethod::AntitheticQuadraticIS,
+                    0.85 * base_sigma,
+                    2.0 * 1.35 * eval_c,
+                ),
+            ],
+            ResidualEnclosure::QuadraticTaylor { linear, .. } => {
+                let has_tilt = linear.iter().any(|&l| l.abs() > 1e-6);
+                let const_penalty = if has_tilt { 1.6 } else { 1.1 };
+                let anti_factor = if has_tilt { 0.62 } else { 0.68 };
+                [
+                    (CellMethod::ConstantIS, const_penalty * base_sigma, eval_c),
+                    (CellMethod::QuadraticTaylorIS, base_sigma, 1.35 * eval_c),
+                    (
+                        CellMethod::AntitheticQuadraticIS,
+                        anti_factor * base_sigma,
+                        2.0 * 1.35 * eval_c,
+                    ),
+                ]
+            }
+        };
+
+        let mut best = candidates[0];
+        let mut best_score = best.1 * best.2.sqrt();
+        for &cand in &candidates[1..] {
+            let score = cand.1 * cand.2.sqrt();
+            if score < best_score {
+                best = cand;
+                best_score = score;
+            }
+        }
+        plans.push(TheoremACellPlan {
+            method: best.0,
+            sigma_est: best.1,
+            unit_cost: best.2,
+            count: 1, // minimum 1 independent unit per stochastic cell
+        });
+    }
+
+    // Allocate remaining evaluation budget proportionally to Theorem A's n_k ~ sigma_k / sqrt(c_k).
+    let evals_per_unit = |m: CellMethod| -> usize {
+        match m {
+            CellMethod::ExactAnalytic | CellMethod::DeterministicGaussLegendre { .. } => 0,
+            CellMethod::ConstantIS | CellMethod::QuadraticTaylorIS => 1,
+            CellMethod::AntitheticQuadraticIS => 2,
+        }
+    };
+    let min_stoch_evals: usize = plans
+        .iter()
+        .map(|p| p.count * evals_per_unit(p.method))
+        .sum();
+    let remaining_evals = config
+        .total_eval_budget
+        .saturating_sub(det_budget_used + min_stoch_evals);
+
+    if remaining_evals > 0 {
+        let weights: Vec<f64> = plans
+            .iter()
+            .map(|p| {
+                if evals_per_unit(p.method) > 0 && p.unit_cost > 0.0 {
+                    p.sigma_est / p.unit_cost.sqrt()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let total_w: f64 = weights.iter().sum();
+        if total_w > 0.0 {
+            let mut remainders: Vec<(usize, f64)> = Vec::new();
+            let mut used_evals = 0_usize;
+            for (idx, &w) in weights.iter().enumerate() {
+                let epu = evals_per_unit(plans[idx].method);
+                if epu == 0 || w <= 0.0 {
+                    continue;
+                }
+                let exact_evals = (remaining_evals as f64) * (w / total_w);
+                let extra_units = (exact_evals / (epu as f64)).floor() as usize;
+                plans[idx].count += extra_units;
+                used_evals += extra_units * epu;
+                remainders.push((idx, exact_evals - ((extra_units * epu) as f64)));
+            }
+            remainders.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let mut left = remaining_evals.saturating_sub(used_evals);
+            for &(idx, _) in &remainders {
+                let epu = evals_per_unit(plans[idx].method);
+                if left >= epu {
+                    plans[idx].count += 1;
+                    left -= epu;
+                }
+            }
+        }
+    }
+
+    plans
+}
+
+/// Evaluate a 1D–3D tensor 5-point Gauss–Legendre integral of `target` on `[cell_lo, cell_hi]`.
+fn eval_gauss_legendre_5_cell(
+    target: &dyn ResidualEnclosureTarget,
+    cell_lo: &[f64],
+    cell_hi: &[f64],
+) -> Result<(f64, usize), RefusalReason> {
+    let d = cell_lo.len();
+    let n_pts = 5_usize.pow(u32::try_from(d).unwrap_or(0));
+    let mut z = vec![0.0; d];
+    let mut sum = 0.0_f64;
+
+    for flat in 0..n_pts {
+        let mut idx = flat;
+        let mut w_prod = 1.0_f64;
+        for j in 0..d {
+            let k = idx % 5;
+            idx /= 5;
+            let half = 0.5 * (cell_hi[j] - cell_lo[j]);
+            let mid = f64::midpoint(cell_lo[j], cell_hi[j]);
+            z[j] = mid + half * GL5_NODES[k];
+            w_prod *= half * GL5_WEIGHTS[k];
+        }
+        let log_p =
+            eval_log_target_point(target, &z).ok_or_else(|| RefusalReason::InvalidTarget {
+                detail: "eval_log_target_point returned None in Gauss-Legendre cell".to_owned(),
+            })?;
+        let val = log_p.exp();
+        if !val.is_finite() {
+            return Err(RefusalReason::InvalidTarget {
+                detail: format!("non-finite integrand {val} in Gauss-Legendre cell"),
+            });
+        }
+        sum += w_prod * val;
+    }
+    Ok((sum, n_pts))
+}
+
+/// Run the hybrid **Theorem A + Theorem B** multi-method stratified estimator (`F-3`):
+/// selects `m*(k) = argmin_m sigma_{m,k} * sqrt(c_{m,k})` per cell, allocates `n_k` by
+/// Theorem A, and plugs the realized counts into Theorem B's exact Hoeffding certificate.
+///
+/// # Errors
+/// Returns [`RefusalReason::InvalidTarget`] if any target evaluation fails or yields a
+/// non-finite importance weight (`F-5`).
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub fn run_theorem_a_stratified(
+    target: &dyn ResidualEnclosureTarget,
+    cells: &[CertifiedCell],
+    config: &TheoremAConfig,
+) -> Result<TheoremAStratifiedEstimate, RefusalReason> {
+    let dim = target.dim();
+    let measure = target.reference_measure();
+    let plans = select_theorem_a_cell_methods(cells, dim, config);
+
+    let mut z_hat = 0.0_f64;
+    let mut total_evals = 0_usize;
+    let mut theorem_a_score = 0.0_f64;
+    let mut hoeffding_var = 0.0_f64;
+    let mut det_err = 0.0_f64;
+
+    for (cell_idx, (cell, plan)) in cells.iter().zip(plans.iter()).enumerate() {
+        let g = (cell.mass_hi - cell.mass_lo).max(0.0);
+        theorem_a_score += plan.sigma_est * plan.unit_cost.sqrt();
+
+        match plan.method {
+            CellMethod::ExactAnalytic => {
+                z_hat += f64::midpoint(cell.mass_lo, cell.mass_hi);
+            }
+            CellMethod::DeterministicGaussLegendre { .. } => {
+                let (est, n_evals) = eval_gauss_legendre_5_cell(target, &cell.lower, &cell.upper)?;
+                z_hat += est.clamp(cell.mass_lo, cell.mass_hi);
+                total_evals += n_evals;
+                det_err = (det_err + g).next_up();
+            }
+            CellMethod::ConstantIS => {
+                let nk = plan.count.max(1);
+                hoeffding_var += (g * g) / (nk as f64);
+                let mut cell_sum = 0.0_f64;
+                for draw_idx in 0..nk {
+                    let cell_u32 = u32::try_from(cell_idx).unwrap_or(u32::MAX);
+                    let mut rng = Substream::new(
+                        config.seed,
+                        PhaseDomain::Production,
+                        cell_u32,
+                        draw_idx as u64,
+                    );
+                    let (z, log_q) =
+                        sample_cell_constant_ref(measure, &cell.lower, &cell.upper, &mut rng);
+                    let log_p = eval_log_target_point(target, &z).ok_or_else(|| {
+                        RefusalReason::InvalidTarget {
+                            detail: format!(
+                                "eval_log_target_point returned None in ConstantIS cell {cell_idx}"
+                            ),
+                        }
+                    })?;
+                    let w = (log_p - log_q).exp();
+                    if !w.is_finite() {
+                        return Err(RefusalReason::InvalidTarget {
+                            detail: format!("non-finite ConstantIS weight {w} in cell {cell_idx}"),
+                        });
+                    }
+                    cell_sum += w;
+                    total_evals += 1;
+                }
+                z_hat += cell_sum / (nk as f64);
+            }
+            CellMethod::QuadraticTaylorIS => {
+                let nk = plan.count.max(1);
+                hoeffding_var += (g * g) / (nk as f64);
+                let mut cell_sum = 0.0_f64;
+                for draw_idx in 0..nk {
+                    let cell_u32 = u32::try_from(cell_idx).unwrap_or(u32::MAX);
+                    let mut rng = Substream::new(
+                        config.seed,
+                        PhaseDomain::Production,
+                        cell_u32,
+                        draw_idx as u64,
+                    );
+                    let (z, log_q) = sample_cell_proposal(
+                        measure,
+                        &cell.lower,
+                        &cell.upper,
+                        &cell.enclosure,
+                        cell.log_prop_mass,
+                        &mut rng,
+                    );
+                    let log_p = eval_log_target_point(target, &z).ok_or_else(|| {
+                        RefusalReason::InvalidTarget {
+                            detail: format!(
+                                "eval_log_target_point returned None in QuadraticTaylorIS cell {cell_idx}"
+                            ),
+                        }
+                    })?;
+                    let w = (log_p - log_q).exp();
+                    if !w.is_finite() {
+                        return Err(RefusalReason::InvalidTarget {
+                            detail: format!(
+                                "non-finite QuadraticTaylorIS weight {w} in cell {cell_idx}"
+                            ),
+                        });
+                    }
+                    cell_sum += w;
+                    total_evals += 1;
+                }
+                z_hat += cell_sum / (nk as f64);
+            }
+            CellMethod::AntitheticQuadraticIS => {
+                let n_pairs = plan.count.max(1);
+                // Each antithetic pair Y_{k,i} = 0.5*(W(z) + W(z')) lies in [a_k, b_k] a.s.,
+                // so Hoeffding holds with n_pairs independent bounded terms!
+                hoeffding_var += (g * g) / (n_pairs as f64);
+                let mut cell_sum = 0.0_f64;
+                for pair_idx in 0..n_pairs {
+                    let cell_u32 = u32::try_from(cell_idx).unwrap_or(u32::MAX);
+                    let mut rng = Substream::new(
+                        config.seed,
+                        PhaseDomain::Production,
+                        cell_u32,
+                        pair_idx as u64,
+                    );
+                    let ((z1, lq1), (z2, lq2)) = sample_cell_proposal_antithetic(
+                        measure,
+                        &cell.lower,
+                        &cell.upper,
+                        &cell.enclosure,
+                        cell.log_prop_mass,
+                        &mut rng,
+                    );
+                    let lp1 = eval_log_target_point(target, &z1).ok_or_else(|| {
+                        RefusalReason::InvalidTarget {
+                            detail: format!(
+                                "eval_log_target_point returned None in AntitheticQuadraticIS cell {cell_idx} (z1)"
+                            ),
+                        }
+                    })?;
+                    let lp2 = eval_log_target_point(target, &z2).ok_or_else(|| {
+                        RefusalReason::InvalidTarget {
+                            detail: format!(
+                                "eval_log_target_point returned None in AntitheticQuadraticIS cell {cell_idx} (z2)"
+                            ),
+                        }
+                    })?;
+                    let w1 = (lp1 - lq1).exp();
+                    let w2 = (lp2 - lq2).exp();
+                    if !w1.is_finite() || !w2.is_finite() {
+                        return Err(RefusalReason::InvalidTarget {
+                            detail: format!(
+                                "non-finite AntitheticQuadraticIS weight ({w1}, {w2}) in cell {cell_idx}"
+                            ),
+                        });
+                    }
+                    cell_sum += f64::midpoint(w1, w2);
+                    total_evals += 2;
+                }
+                z_hat += cell_sum / (n_pairs as f64);
+            }
+        }
+    }
+
+    Ok(TheoremAStratifiedEstimate {
+        z_hat,
+        cell_plans: plans,
+        total_evals,
+        theorem_a_score,
+        hoeffding_variance_proxy: hoeffding_var,
+        sd_upper_bound: 0.5 * hoeffding_var.sqrt(),
+        deterministic_error_bound: det_err,
+    })
+}
+
+// ============================================================================
+// Full-Space T1 TV Restoration (Lean `CertTv.tv_restoration`)
+// ============================================================================
+
+/// Descriptor of an exact conditional Markov restoration kernel `kappa(y | z)`
+/// (e.g., `DriftCollapse::restore`, `gaussian::conditional`, `Ordinal::sample_conditional`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExactRestorerSpec {
+    /// Human-readable name of the eliminated block / exact restorer.
+    pub name: String,
+    /// Dimension of the restored conditional coordinates `y`.
+    pub restored_dim: usize,
+}
+
+/// Full-space `T1` All-Events Total Variation certificate lifted from an eliminated core
+/// `z in R^{d_c}` to the full joint space `(z, y) in R^{d_c + d_restored}` via Lean's
+/// `CertTv.tv_restoration` theorem (exact Markov kernel extension preserves `d_TV <= U/(M+U)`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FullSpaceTvCertificate {
+    /// Core dimension `d_c`.
+    pub core_dim: usize,
+    /// Total restored conditional dimension `sum_r d_r`.
+    pub restored_dim: usize,
+    /// Total joint dimension `d_c + d_restored`.
+    pub full_dim: usize,
+    /// Domain scope inherited from the certified core.
+    pub scope: DomainScope,
+    /// Certified core All-Events TV bound, preserved identically on the full joint space.
+    pub tv_cert: AllEventsTvCertificate,
+    /// Chain of exact conditional Markov restorers applied after core sampling.
+    pub restorers: Vec<ExactRestorerSpec>,
+}
+
+/// Lift a [`CertifiedCoreSuccess`] core certificate to a [`FullSpaceTvCertificate`] across
+/// an exact conditional restoration chain (`CertTv.tv_restoration`).
+#[must_use]
+pub fn certify_with_exact_restoration(
+    core: &CertifiedCoreSuccess,
+    restorers: Vec<ExactRestorerSpec>,
+) -> FullSpaceTvCertificate {
+    let core_dim = core.proof.domain_lo.len();
+    let restored_dim: usize = restorers.iter().map(|r| r.restored_dim).sum();
+    FullSpaceTvCertificate {
+        core_dim,
+        restored_dim,
+        full_dim: core_dim + restored_dim,
+        scope: core.scope,
+        tv_cert: core.tv_cert.clone(),
+        restorers,
     }
 }

@@ -241,6 +241,17 @@ pub enum PrecisionKind {
         /// `ln det Q0`.
         log_det_q0: f64,
     },
+    /// Intrinsic / rank-deficient positive semi-definite `s * Q0` (`rank <= d`, `det Q0 = 0`,
+    /// e.g. RW1 / ICAR / intrinsic GMRF). Valid in Schur marginalization whenever the full
+    /// conditional precision `P = s * Q0 + likelihood_prec` is SPD (Lean `SchurHoisting.gaussian_marginal`).
+    SemiDefiniteScaled {
+        /// Row-major `d x d` positive semi-definite matrix `Q0`.
+        q0: Vec<f64>,
+        /// Effective rank `r = rank(Q0)` (`<= d`).
+        rank: usize,
+        /// Log pseudo-determinant `sum_{k=1}^r ln(lambda_k)` of nonzero eigenvalues of `Q0`.
+        log_pdet_q0: f64,
+    },
 }
 
 /// `x ~ N(mean, Q^{-1})` in precision form.
@@ -395,7 +406,8 @@ impl FactorKind {
                 2 * s.d
                     + match s.prec {
                         PrecisionKind::Diagonal => s.d,
-                        PrecisionKind::DenseScaled { .. } => 1,
+                        PrecisionKind::DenseScaled { .. }
+                        | PrecisionKind::SemiDefiniteScaled { .. } => 1,
                     },
             ),
             Self::FiniteDiscreteTable(t) => Some(t.size()),

@@ -264,5 +264,28 @@ pub(crate) fn mvn_prec<T: Real>(spec: &MvnPrecSpec, a: &dyn Fn(usize) -> T) -> T
                 - T::cst(df * HALF_LN_2PI)
                 - (s * quad).scale(0.5)
         }
+        PrecisionKind::SemiDefiniteScaled {
+            q0,
+            rank,
+            log_pdet_q0,
+        } => {
+            let s = a(2 * d);
+            #[allow(clippy::cast_precision_loss)]
+            let rf = *rank as f64;
+            let mut quad = T::cst(0.0);
+            for i in 0..d {
+                let mut row = T::cst(0.0);
+                for j in 0..d {
+                    let q = q0[i * d + j];
+                    if q != 0.0 {
+                        row = row + r[j].scale(q);
+                    }
+                }
+                quad = quad + row * r[i].clone();
+            }
+            (s.ln().scale(rf) + T::cst(*log_pdet_q0)).scale(0.5)
+                - T::cst(rf * HALF_LN_2PI)
+                - (s * quad).scale(0.5)
+        }
     }
 }

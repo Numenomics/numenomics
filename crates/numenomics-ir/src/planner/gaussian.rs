@@ -277,6 +277,37 @@ pub(crate) fn assemble<T: Real>(
                             - T::cst(dmf * HALF_LN_2PI)
                             - quad0.scale(0.5);
                     }
+                    PrecisionKind::SemiDefiniteScaled {
+                        q0,
+                        rank,
+                        log_pdet_q0,
+                    } => {
+                        let s = arg(2 * dm);
+                        #[allow(clippy::cast_precision_loss)]
+                        let rf = *rank as f64;
+                        let mut quad0 = T::cst(0.0);
+                        for i in 0..dm {
+                            for j in 0..dm {
+                                let qij = q0[i * dm + j];
+                                if qij == 0.0 {
+                                    continue;
+                                }
+                                let sq = s.scale(qij);
+                                quad0 = quad0 + sq.clone() * r0[i].clone() * r0[j].clone();
+                                for (k, ck) in &terms[i] {
+                                    q.b[*k] =
+                                        q.b[*k].clone() - sq.clone() * ck.clone() * r0[j].clone();
+                                    for (l, cl) in &terms[j] {
+                                        q.p[k * d + l] = q.p[k * d + l].clone()
+                                            + sq.clone() * ck.clone() * cl.clone();
+                                    }
+                                }
+                            }
+                        }
+                        q.c = q.c.clone() + (s.ln().scale(rf) + T::cst(*log_pdet_q0)).scale(0.5)
+                            - T::cst(rf * HALF_LN_2PI)
+                            - quad0.scale(0.5);
+                    }
                 }
             }
         }

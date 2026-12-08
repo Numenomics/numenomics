@@ -30,9 +30,9 @@ pub(crate) mod nn;
 pub mod tailflow;
 
 pub use adapter::{
-    AmortizationDecision, DefensiveMixtureAdapter, ExternalProposalAdapter, ProposalContext,
-    ProposalScope, SbiAmortizedResult, SbiEvidenceTier, StudentTDefensiveProposal,
-    should_stop_training, should_train_amortizer,
+    AmortizationDecision, DefensiveComponent, DefensiveMixtureAdapter, ExternalProposalAdapter,
+    PriorDefensiveProposal, PriorMarginal, ProposalContext, ProposalScope, SbiAmortizedResult,
+    SbiEvidenceTier, StudentTDefensiveProposal, should_stop_training, should_train_amortizer,
 };
 pub use calibration::{
     CalibrationReport, Lc2stConfig, Lc2stResult, Lc2stTest, NonconformityScore,
@@ -40,7 +40,8 @@ pub use calibration::{
 };
 pub use cap::{
     BlockCsirResult, CapBlockProposal, CapConfig, CapHeadKind, CapTrainingSummary, DeepSetEncoder,
-    RqsCouplingHead, StudentTMixtureHead, block_csir_step, square_root_allocation_k,
+    RqsCouplingHead, StudentTMixtureHead, block_csir_step, sqrt_alloc_integer_step,
+    square_root_allocation_k,
 };
 pub use tailflow::{
     BaseDistribution, CoupledControlVariateEstimate, MultiFidelityConfig, NeymanAllocation,

@@ -272,3 +272,89 @@ fn cached_log_drift_integration_matches_brute_force() {
         );
     }
 }
+
+#[test]
+fn trial_varying_wiener_collapse_and_multiple_links_match_quadrature() {
+    use numenomics_ir::wiener::{TrialVaryingWienerTrial, collapse_wiener_drift_general};
+
+    let trials = vec![
+        TrialVaryingWienerTrial {
+            rt: 0.72,
+            boundary: Boundary::Upper,
+            a: 1.4,
+            ndt: 0.20,
+            w: 0.48,
+            drift_scale: 1.0,
+        },
+        TrialVaryingWienerTrial {
+            rt: 0.95,
+            boundary: Boundary::Lower,
+            a: 1.8,
+            ndt: 0.25,
+            w: 0.55,
+            drift_scale: -0.75,
+        },
+        TrialVaryingWienerTrial {
+            rt: 0.61,
+            boundary: Boundary::Upper,
+            a: 1.2,
+            ndt: 0.18,
+            w: 0.42,
+            drift_scale: 1.5,
+        },
+    ];
+    let prior = DriftPrior {
+        alpha1: 0.4,
+        tau1: 0.7,
+    };
+    let links = vec![
+        GaussianLink {
+            y: 1.2,
+            m: 0.1,
+            beta1: 0.8,
+            sigma: 0.5,
+        },
+        GaussianLink {
+            y: -0.4,
+            m: 0.2,
+            beta1: -0.6,
+            sigma: 0.9,
+        },
+    ];
+
+    let cache = WienerSeriesCache::new_trial_varying(&trials);
+    assert_eq!(cache.series_evaluations, trials.len());
+    let col = collapse_wiener_drift_general(cache, prior, &links);
+
+    // Direct numerical integration over u1 calling wiener_lpdf_boundary per trial
+    let half_ln_2pi = special::HALF_LN_2PI;
+    let joint_tv = |u: f64| -> f64 {
+        let mut s = -0.5 * (u / prior.tau1).powi(2) - prior.tau1.ln() - half_ln_2pi;
+        for tr in &trials {
+            let v = tr.drift_scale * (prior.alpha1 + u);
+            s += numenomics_ir::wiener::wiener_lpdf_boundary(
+                tr.rt,
+                tr.a,
+                tr.ndt,
+                tr.w,
+                v,
+                tr.boundary,
+            );
+        }
+        for l in &links {
+            let r = l.y - l.m - l.beta1 * u;
+            s += -0.5 * (r / l.sigma).powi(2) - l.sigma.ln() - half_ln_2pi;
+        }
+        s
+    };
+    let mean = col.cond_mean();
+    let sd = col.cond_var().sqrt();
+    let peak = joint_tv(mean);
+    let integral = special::integrate_peak(|u| (joint_tv(u) - peak).exp(), mean, sd, 1e-14);
+    assert_rel(
+        col.log_marginal,
+        peak + integral.ln(),
+        1e-10,
+        "trial-varying multi-link collapse",
+    );
+}

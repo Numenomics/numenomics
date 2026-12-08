@@ -21,8 +21,14 @@ const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 /// `1 / sqrt(2)` in `f64`.
 const FRAC_1_SQRT_2: f64 = core::f64::consts::FRAC_1_SQRT_2;
 
-/// `0.5 * ln(2 * pi)` in `f64`.
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+/// `0.5 * ln(2 * pi)` in `f64` (nearest IEEE-754 double `0x3fed67f1c864beb5`, matching `numenomics-ir`).
+pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
+
+/// 1-ULP outward-rounded enclosure of `0.5 * ln(2 * pi)` (`F-6` & `F-7`).
+pub const HALF_LN_2PI_IV: Interval = Interval {
+    lo: 0.918_938_533_204_672_7,
+    hi: 0.918_938_533_204_672_8,
+};
 
 #[inline]
 fn step_down_ulps(mut x: f64, steps: u32) -> f64 {
@@ -686,59 +692,87 @@ pub fn sample_truncated_normal_1d(mu: f64, sigma: f64, lo: f64, hi: f64, u: f64)
     (mu + sigma * z_draw).clamp(lo, hi)
 }
 
+/// Outward-rounded enclosure of `ln(int_{lo}^{hi} exp(a * x) dx)` for interval slope `a in a_iv`.
+#[must_use]
+pub fn log_tilted_1d_integral_interval(lo: f64, hi: f64, a_iv: Interval) -> Interval {
+    let a_mid = a_iv.midpoint();
+    let da = a_iv.sub(Interval::point(a_mid));
+    let x_iv = Interval::point(lo).hull(Interval::point(hi));
+    log_tilted_1d_integral(lo, hi, a_mid).add(da.mul(x_iv))
+}
+
+/// Outward-rounded enclosure of
+/// `ln(int_{lo}^{hi} (1 / sqrt(2*pi)) * exp(-0.5 * z^2 + alpha * z + 0.5 * beta * z^2) dz)`
+/// with interval-carried `alpha_iv` and `beta_iv` (`F-7`).
+///
+/// Requires `tau = 1.0 - beta >= 0.0` (concave or linear combined exponent).
+#[must_use]
+pub fn log_tilted_gaussian_1d_integral_interval(
+    lo: f64,
+    hi: f64,
+    alpha_iv: Interval,
+    beta_iv: Interval,
+) -> Interval {
+    let tau_iv = Interval::point(1.0).sub(beta_iv);
+    if tau_iv.lo <= 1e-14 {
+        // Linear/flat exponent: int exp(alpha * z - 0.5 * tau * z^2) dz / sqrt(2*pi)
+        let z_iv = Interval::point(lo).hull(Interval::point(hi));
+        let rem = Interval::point(-0.5).mul(tau_iv).mul(z_iv.sq());
+        let tilted = log_tilted_1d_integral_interval(lo, hi, alpha_iv);
+        return tilted.sub(HALF_LN_2PI_IV).add(rem);
+    }
+    let sqrt_tau = tau_iv
+        .sqrt()
+        .unwrap_or_else(|| Interval::point(tau_iv.lo.max(0.0).sqrt()));
+    // Peak term: alpha^2 / (2 * tau)
+    let peak = alpha_iv
+        .sq()
+        .div(tau_iv.mul(Interval::point(2.0)))
+        .unwrap_or(Interval::point(0.0));
+    let mu_iv = alpha_iv
+        .div(tau_iv)
+        .unwrap_or_else(|| Interval::point(alpha_iv.midpoint() / tau_iv.midpoint()));
+    let a_iv = sqrt_tau.mul(Interval::point(lo).sub(mu_iv));
+    let b_iv = sqrt_tau.mul(Interval::point(hi).sub(mu_iv));
+    // Monotonicity of Phi(b) - Phi(a): decreasing in a, increasing in b.
+    let mass_lo = if a_iv.hi < b_iv.lo {
+        norm_cdf_diff_interval(a_iv.hi, b_iv.lo).lo.max(0.0)
+    } else {
+        0.0
+    };
+    let mass_hi = norm_cdf_diff_interval(a_iv.lo, b_iv.hi).hi;
+    let log_mass = if mass_lo > 0.0 {
+        Interval {
+            lo: Interval::ln_lower(mass_lo),
+            hi: Interval::ln_upper(mass_hi),
+        }
+    } else {
+        // Fallback when cell mass underflows in standard coordinates:
+        // bound integrand via tilted linear approximation around midpoint
+        let mid = f64::midpoint(lo, hi);
+        let mid_iv = Interval::point(mid);
+        let slope_iv = alpha_iv.sub(tau_iv.mul(mid_iv));
+        let z_iv = Interval::point(lo).hull(Interval::point(hi));
+        let dev = z_iv.sub(mid_iv);
+        let quad_rem = Interval::point(-0.5).mul(tau_iv).mul(dev.sq());
+        let base_val_iv = Interval::point(-0.5)
+            .mul(tau_iv)
+            .mul(mid_iv.sq())
+            .add(alpha_iv.mul(mid_iv));
+        let tilted = log_tilted_1d_integral_interval(lo - mid, hi - mid, slope_iv);
+        return base_val_iv.sub(HALF_LN_2PI_IV).add(tilted).add(quad_rem);
+    };
+    let log_sqrt_tau = sqrt_tau.ln().unwrap_or(Interval::point(0.0));
+    peak.add(log_mass).sub(log_sqrt_tau)
+}
+
 /// Outward-rounded enclosure of
 /// `ln(int_{lo}^{hi} (1 / sqrt(2*pi)) * exp(-0.5 * z^2 + alpha * z + 0.5 * beta * z^2) dz)`.
 ///
 /// Requires `tau = 1.0 - beta >= 0.0` (concave or linear combined exponent).
 #[must_use]
 pub fn log_tilted_gaussian_1d_integral(lo: f64, hi: f64, alpha: f64, beta: f64) -> Interval {
-    let tau = 1.0 - beta;
-    if tau <= 1e-14 {
-        // Linear/flat exponent: int exp(alpha * z - 0.5 * tau * z^2) dz / sqrt(2*pi)
-        // Bound -0.5 * tau * z^2 over [lo, hi] outward if |tau| > 0
-        let z_iv = Interval::point(lo).hull(Interval::point(hi));
-        let rem = Interval::point(-0.5 * tau).mul(z_iv.sq());
-        let tilted = log_tilted_1d_integral(lo, hi, alpha);
-        return tilted.sub(Interval::point(HALF_LN_2PI)).add(rem);
-    }
-    let tau_iv = Interval::point(1.0).sub(Interval::point(beta));
-    let sqrt_tau = tau_iv
-        .sqrt()
-        .unwrap_or_else(|| Interval::point(tau.max(0.0).sqrt()));
-    let alpha_iv = Interval::point(alpha);
-    // Peak term: alpha^2 / (2 * tau)
-    let peak = alpha_iv
-        .sq()
-        .div(tau_iv.mul(Interval::point(2.0)))
-        .unwrap_or(Interval::point(0.0));
-    let mu = alpha / tau;
-    let std_inv = tau.sqrt();
-    let a = std_inv * (lo - mu);
-    let b = std_inv * (hi - mu);
-    let mass = norm_cdf_diff_interval(a, b);
-    let log_mass = if mass.lo > 0.0 {
-        Interval {
-            lo: Interval::ln_lower(mass.lo),
-            hi: Interval::ln_upper(mass.hi),
-        }
-    } else {
-        // Fallback when cell mass underflows in standard coordinates:
-        // bound integrand via tilted linear approximation around midpoint
-        let mid = f64::midpoint(lo, hi);
-        let slope = alpha - tau * mid;
-        let rem_const = -0.5 * tau * mid * mid + tau * mid * mid;
-        let _ = rem_const;
-        let z_iv = Interval::point(lo).hull(Interval::point(hi));
-        let dev = z_iv.sub(Interval::point(mid));
-        let quad_rem = Interval::point(-0.5 * tau).mul(dev.sq());
-        let base_val = -0.5 * tau * mid * mid + alpha * mid;
-        let tilted = log_tilted_1d_integral(lo - mid, hi - mid, slope);
-        return Interval::point(base_val - HALF_LN_2PI)
-            .add(tilted)
-            .add(quad_rem);
-    };
-    let log_sqrt_tau = sqrt_tau.ln().unwrap_or(Interval::point(0.0));
-    peak.add(log_mass).sub(log_sqrt_tau)
+    log_tilted_gaussian_1d_integral_interval(lo, hi, Interval::point(alpha), Interval::point(beta))
 }
 
 // ============================================================================
@@ -899,70 +933,84 @@ pub fn compute_cell_mass_bounds(
                     .add(Interval::point(0.5).mul(q_iv).mul(c_iv.sq()));
                 log_base_iv = log_base_iv.add(shift_const);
 
-                let alpha = lj - qj * cj;
+                let alpha_iv = l_iv.sub(q_iv.mul(c_iv));
+                let beta_iv = q_iv;
                 let beta = qj;
 
                 match measure {
                     ReferenceMeasureKind::StandardNormal => {
-                        let tau = 1.0 - beta;
-                        if tau >= -1e-14 {
-                            let int_j = log_tilted_gaussian_1d_integral(lo, hi, alpha, beta);
+                        let tau_iv = Interval::point(1.0).sub(beta_iv);
+                        if tau_iv.lo >= -1e-14 {
+                            let int_j =
+                                log_tilted_gaussian_1d_integral_interval(lo, hi, alpha_iv, beta_iv);
                             log_int_iv = log_int_iv.add(int_j);
                         } else {
                             // Convex combined exponent (tau < 0): bound 0.5 * (-tau) * z^2 linearly
                             // via secant upper bound and midpoint tangent lower bound on [lo, hi].
-                            let pos_quad = -0.5 * tau;
+                            let pos_quad_iv = Interval::point(-0.5).mul(tau_iv);
                             let mid = f64::midpoint(lo, hi);
-                            let dev = Interval::point(lo)
-                                .hull(Interval::point(hi))
-                                .sub(Interval::point(mid));
+                            let mid_iv = Interval::point(mid);
+                            let dev = Interval::point(lo).hull(Interval::point(hi)).sub(mid_iv);
                             let err = Interval {
                                 lo: 0.0,
-                                hi: (pos_quad * dev.sq().hi).next_up(),
+                                hi: pos_quad_iv.mul(dev.sq()).hi.max(0.0),
                             };
                             convex_extra = convex_extra.add(err);
-                            let lin_slope = alpha + 2.0 * pos_quad * mid;
-                            let base_shift = -pos_quad * mid * mid;
-                            log_base_iv = log_base_iv.add(Interval::point(base_shift));
-                            let int_j = log_tilted_1d_integral(lo, hi, lin_slope)
-                                .sub(Interval::point(HALF_LN_2PI));
+                            let lin_slope_iv =
+                                alpha_iv.add(Interval::point(2.0).mul(pos_quad_iv).mul(mid_iv));
+                            let base_shift_iv = pos_quad_iv.neg().mul(mid_iv.sq());
+                            log_base_iv = log_base_iv.add(base_shift_iv);
+                            let int_j = log_tilted_1d_integral_interval(lo, hi, lin_slope_iv)
+                                .sub(HALF_LN_2PI_IV);
                             log_int_iv = log_int_iv.add(int_j);
                         }
                     }
                     ReferenceMeasureKind::Lebesgue => {
                         if beta.abs() <= 1e-14 {
-                            let int_j = log_tilted_1d_integral(lo, hi, alpha);
+                            let int_j = log_tilted_1d_integral_interval(lo, hi, alpha_iv);
                             log_int_iv = log_int_iv.add(int_j);
                         } else if beta < 0.0 {
-                            // Concave Gaussian under Lebesgue: complete the square
-                            let std_tau = -beta;
-                            let mu = alpha / std_tau;
-                            let std_inv = std_tau.sqrt();
-                            let peak = (alpha * alpha) / (2.0 * std_tau);
-                            let mass =
-                                norm_cdf_diff_interval(std_inv * (lo - mu), std_inv * (hi - mu));
-                            let log_m = mass.ln()?;
-                            let half_ln_2pi_over_tau =
-                                HALF_LN_2PI - 0.5 * Interval::ln_lower(std_tau);
+                            // Concave Gaussian under Lebesgue: complete the square with full intervals
+                            let std_tau_iv = beta_iv.neg();
+                            let mu_iv = alpha_iv.div(std_tau_iv)?;
+                            let sqrt_tau_iv = std_tau_iv.sqrt()?;
+                            let peak_iv =
+                                alpha_iv.sq().div(std_tau_iv.mul(Interval::point(2.0)))?;
+                            let a_iv = sqrt_tau_iv.mul(Interval::point(lo).sub(mu_iv));
+                            let b_iv = sqrt_tau_iv.mul(Interval::point(hi).sub(mu_iv));
+                            let mass_lo = if a_iv.hi < b_iv.lo {
+                                norm_cdf_diff_interval(a_iv.hi, b_iv.lo).lo.max(0.0)
+                            } else {
+                                0.0
+                            };
+                            let mass_hi = norm_cdf_diff_interval(a_iv.lo, b_iv.hi).hi;
+                            let log_m = Interval {
+                                lo: mass_lo,
+                                hi: mass_hi,
+                            }
+                            .ln()?;
+                            let half_ln_2pi_over_tau_iv =
+                                HALF_LN_2PI_IV.sub(Interval::point(0.5).mul(std_tau_iv.ln()?));
                             log_int_iv = log_int_iv
-                                .add(Interval::point(peak + half_ln_2pi_over_tau))
+                                .add(peak_iv)
+                                .add(half_ln_2pi_over_tau_iv)
                                 .add(log_m);
                         } else {
                             // Convex quadratic under Lebesgue: tangent linear + quadratic remainder
                             let mid = f64::midpoint(lo, hi);
-                            let pos_quad = 0.5 * beta;
-                            let dev = Interval::point(lo)
-                                .hull(Interval::point(hi))
-                                .sub(Interval::point(mid));
+                            let mid_iv = Interval::point(mid);
+                            let pos_quad_iv = Interval::point(0.5).mul(beta_iv);
+                            let dev = Interval::point(lo).hull(Interval::point(hi)).sub(mid_iv);
                             let err = Interval {
                                 lo: 0.0,
-                                hi: (pos_quad * dev.sq().hi).next_up(),
+                                hi: pos_quad_iv.mul(dev.sq()).hi.max(0.0),
                             };
                             convex_extra = convex_extra.add(err);
-                            let lin_slope = alpha + 2.0 * pos_quad * mid;
-                            let base_shift = -pos_quad * mid * mid;
-                            log_base_iv = log_base_iv.add(Interval::point(base_shift));
-                            let int_j = log_tilted_1d_integral(lo, hi, lin_slope);
+                            let lin_slope_iv =
+                                alpha_iv.add(Interval::point(2.0).mul(pos_quad_iv).mul(mid_iv));
+                            let base_shift_iv = pos_quad_iv.neg().mul(mid_iv.sq());
+                            log_base_iv = log_base_iv.add(base_shift_iv);
+                            let int_j = log_tilted_1d_integral_interval(lo, hi, lin_slope_iv);
                             log_int_iv = log_int_iv.add(int_j);
                         }
                     }
@@ -987,21 +1035,16 @@ pub fn compute_cell_mass_bounds(
     }
 }
 
-/// Draw one exact sample `z` from the cell's proposal distribution `q_k` using `rng`,
-/// returning `(z, log_unnormalized_proposal_density_at_z)` where
-/// `log_unnormalized_proposal_density_at_z` matches `log_prop` minus `log(1)` so that
-/// `log_target(z) - log_proposal_density(z) <= remainder.hi - remainder.lo` (or exact).
-///
-/// Specifically, `log_q_unnorm(z)` is the exact exponent of the cell's proposal envelope
-/// (including `log phi(z)` if `StandardNormal`!) minus `log_prop_mass`, i.e., `log q_k(z)`
-/// normalized on cell `k`!
-pub fn sample_cell_proposal(
+/// Draw one exact sample `z` from the cell's proposal distribution `q_k` given uniform
+/// coordinates `u` in `(0, 1)^d`, returning `(z, log_q_norm(z))`.
+#[must_use]
+pub fn sample_cell_proposal_from_u(
     measure: ReferenceMeasureKind,
     cell_lo: &[f64],
     cell_hi: &[f64],
     enclosure: &ResidualEnclosure,
     log_cell_prop_mass: f64,
-    rng: &mut Substream,
+    u_coords: &[f64],
 ) -> (Vec<f64>, f64) {
     let d = cell_lo.len();
     let mut z = vec![0.0; d];
@@ -1011,7 +1054,7 @@ pub fn sample_cell_proposal(
         ResidualEnclosure::Constant(rem) => {
             log_unnorm = rem.hi;
             for j in 0..d {
-                let u = rng.uniform_f64();
+                let u = u_coords[j];
                 let zj = match measure {
                     ReferenceMeasureKind::StandardNormal => {
                         let v = sample_truncated_normal_1d(0.0, 1.0, cell_lo[j], cell_hi[j], u);
@@ -1032,7 +1075,7 @@ pub fn sample_cell_proposal(
         } => {
             log_unnorm = *const_term + remainder.hi;
             for j in 0..d {
-                let u = rng.uniform_f64();
+                let u = u_coords[j];
                 let lo = cell_lo[j];
                 let hi = cell_hi[j];
                 let cj = center[j];
@@ -1096,6 +1139,83 @@ pub fn sample_cell_proposal(
     }
 
     (z, log_unnorm - log_cell_prop_mass)
+}
+
+/// Draw one exact sample `z` from the cell's proposal distribution `q_k` using `rng`,
+/// returning `(z, log_q_norm(z))`.
+pub fn sample_cell_proposal(
+    measure: ReferenceMeasureKind,
+    cell_lo: &[f64],
+    cell_hi: &[f64],
+    enclosure: &ResidualEnclosure,
+    log_cell_prop_mass: f64,
+    rng: &mut Substream,
+) -> (Vec<f64>, f64) {
+    let u: Vec<f64> = (0..cell_lo.len()).map(|_| rng.uniform_f64()).collect();
+    sample_cell_proposal_from_u(measure, cell_lo, cell_hi, enclosure, log_cell_prop_mass, &u)
+}
+
+/// Draw an antithetic pair `((z, log_q), (z_anti, log_q_anti))` from `q_k` via `(u, 1 - u)`.
+///
+/// The paired importance weight `Y = 0.5 * (W(z) + W(z_anti))` is strictly unbiased and remains
+/// inside `[mass_lo, mass_hi]` a.s., preserving Lean's `theoremB_unbiased`, `theoremB_stratified`,
+/// and `theoremB_hoeffding` verbatim while cancelling odd/linear residuals.
+pub fn sample_cell_proposal_antithetic(
+    measure: ReferenceMeasureKind,
+    cell_lo: &[f64],
+    cell_hi: &[f64],
+    enclosure: &ResidualEnclosure,
+    log_cell_prop_mass: f64,
+    rng: &mut Substream,
+) -> ((Vec<f64>, f64), (Vec<f64>, f64)) {
+    let u: Vec<f64> = (0..cell_lo.len()).map(|_| rng.uniform_f64()).collect();
+    let u_anti: Vec<f64> = u
+        .iter()
+        .map(|&ui| (1.0 - ui).clamp(1e-15, 1.0 - 1e-15))
+        .collect();
+    let p1 =
+        sample_cell_proposal_from_u(measure, cell_lo, cell_hi, enclosure, log_cell_prop_mass, &u);
+    let p2 = sample_cell_proposal_from_u(
+        measure,
+        cell_lo,
+        cell_hi,
+        enclosure,
+        log_cell_prop_mass,
+        &u_anti,
+    );
+    (p1, p2)
+}
+
+/// Draw one exact sample directly from the cell's un-tilted reference measure (`ConstantIS`):
+/// uniform on `[cell_lo, cell_hi]` under Lebesgue, or truncated `N(0, I)` under `StandardNormal`.
+pub fn sample_cell_constant_ref(
+    measure: ReferenceMeasureKind,
+    cell_lo: &[f64],
+    cell_hi: &[f64],
+    rng: &mut Substream,
+) -> (Vec<f64>, f64) {
+    let d = cell_lo.len();
+    let mut z = vec![0.0; d];
+    let mut log_q = 0.0;
+    for j in 0..d {
+        let u = rng.uniform_f64();
+        let lo = cell_lo[j];
+        let hi = cell_hi[j];
+        match measure {
+            ReferenceMeasureKind::StandardNormal => {
+                let v = sample_truncated_normal_1d(0.0, 1.0, lo, hi, u);
+                let mass = norm_cdf_diff_interval(lo, hi).midpoint().max(1e-300);
+                log_q += -0.5 * v * v - HALF_LN_2PI - mass.ln();
+                z[j] = v;
+            }
+            ReferenceMeasureKind::Lebesgue => {
+                let w = (hi - lo).max(1e-300);
+                z[j] = lo + u * w;
+                log_q -= w.ln();
+            }
+        }
+    }
+    (z, log_q)
 }
 
 // ============================================================================

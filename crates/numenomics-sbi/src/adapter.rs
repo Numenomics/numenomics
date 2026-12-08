@@ -214,6 +214,315 @@ impl ExternalProposalAdapter for StudentTDefensiveProposal {
     }
 }
 
+/// Exact univariate prior marginal for a block coordinate, used by [`PriorDefensiveProposal`].
+///
+/// Matches standard IR block priors (unconstrained, positive, or bounded) so defensive draws
+/// stay strictly inside the target support and unlock Lean's `cap_weight_bounded_likelihood`
+/// bound `w(theta) <= L_max / lambda`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PriorMarginal {
+    /// Gaussian `N(mean, sd^2)` on `(-inf, +inf)`.
+    Normal {
+        /// Location parameter.
+        mean: f64,
+        /// Scale parameter (`> 0`).
+        sd: f64,
+    },
+    /// Univariate Student-t `t_df(mean, scale^2)` on `(-inf, +inf)`.
+    StudentT {
+        /// Location parameter.
+        mean: f64,
+        /// Scale parameter (`> 0`).
+        scale: f64,
+        /// Degrees of freedom (`> 0`).
+        df: f64,
+    },
+    /// Continuous uniform `Uniform(lo, hi)` on `[lo, hi]` (`lo < hi`).
+    Uniform {
+        /// Lower support bound.
+        lo: f64,
+        /// Upper support bound.
+        hi: f64,
+    },
+    /// Log-normal `LogNormal(mu, sigma^2)` on `(0, +inf)`.
+    LogNormal {
+        /// Mean of `ln(x)`.
+        mu: f64,
+        /// Standard deviation of `ln(x)` (`> 0`).
+        sigma: f64,
+    },
+    /// Half-normal `HalfNormal(scale)` on `[0, +inf)`.
+    HalfNormal {
+        /// Scale parameter (`> 0`).
+        scale: f64,
+    },
+    /// Exponential `Exp(rate)` on `[0, +inf)`.
+    Exponential {
+        /// Rate parameter (`> 0`).
+        rate: f64,
+    },
+}
+
+const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
+
+impl PriorMarginal {
+    fn validate(&self) -> Result<(), SbiError> {
+        match *self {
+            Self::Normal { mean, sd } => {
+                if !mean.is_finite() || !sd.is_finite() || sd <= 0.0 {
+                    return Err(SbiError::InvalidConfig {
+                        detail: format!(
+                            "Normal prior requires finite mean and sd > 0, got ({mean}, {sd})"
+                        ),
+                    });
+                }
+            }
+            Self::StudentT { mean, scale, df } => {
+                if !mean.is_finite()
+                    || !scale.is_finite()
+                    || scale <= 0.0
+                    || !df.is_finite()
+                    || df <= 0.0
+                {
+                    return Err(SbiError::InvalidConfig {
+                        detail: format!(
+                            "StudentT prior requires finite mean, scale > 0, df > 0, got ({mean}, {scale}, {df})"
+                        ),
+                    });
+                }
+            }
+            Self::Uniform { lo, hi } => {
+                if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                    return Err(SbiError::InvalidConfig {
+                        detail: format!("Uniform prior requires finite lo < hi, got [{lo}, {hi}]"),
+                    });
+                }
+            }
+            Self::LogNormal { mu, sigma } => {
+                if !mu.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
+                    return Err(SbiError::InvalidConfig {
+                        detail: format!(
+                            "LogNormal prior requires finite mu and sigma > 0, got ({mu}, {sigma})"
+                        ),
+                    });
+                }
+            }
+            Self::HalfNormal { scale } => {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err(SbiError::InvalidConfig {
+                        detail: format!("HalfNormal prior requires finite scale > 0, got {scale}"),
+                    });
+                }
+            }
+            Self::Exponential { rate } => {
+                if !rate.is_finite() || rate <= 0.0 {
+                    return Err(SbiError::InvalidConfig {
+                        detail: format!("Exponential prior requires finite rate > 0, got {rate}"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Exact normalized log-density of this marginal at `x` (`-inf` outside support).
+    #[must_use]
+    pub fn log_prob(&self, x: f64) -> f64 {
+        if !x.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        match *self {
+            Self::Normal { mean, sd } => {
+                let z = (x - mean) / sd;
+                -0.5 * z * z - sd.ln() - HALF_LN_2PI
+            }
+            Self::StudentT { mean, scale, df } => {
+                let z = (x - mean) / scale;
+                let log_norm = ln_gamma(f64::midpoint(df, 1.0))
+                    - ln_gamma(0.5 * df)
+                    - 0.5 * (df * PI).ln()
+                    - scale.ln();
+                log_norm - f64::midpoint(df, 1.0) * ((z * z) / df).ln_1p()
+            }
+            Self::Uniform { lo, hi } => {
+                if (lo..=hi).contains(&x) {
+                    -(hi - lo).ln()
+                } else {
+                    f64::NEG_INFINITY
+                }
+            }
+            Self::LogNormal { mu, sigma } => {
+                if x <= 0.0 {
+                    return f64::NEG_INFINITY;
+                }
+                let lx = x.ln();
+                let z = (lx - mu) / sigma;
+                -0.5 * z * z - lx - sigma.ln() - HALF_LN_2PI
+            }
+            Self::HalfNormal { scale } => {
+                if x < 0.0 {
+                    return f64::NEG_INFINITY;
+                }
+                let z = x / scale;
+                core::f64::consts::LN_2 - 0.5 * z * z - scale.ln() - HALF_LN_2PI
+            }
+            Self::Exponential { rate } => {
+                if x < 0.0 {
+                    return f64::NEG_INFINITY;
+                }
+                rate.ln() - rate * x
+            }
+        }
+    }
+
+    /// Draw one exact independent sample strictly inside the marginal's support.
+    pub fn sample(&self, rng: &mut Substream) -> f64 {
+        match *self {
+            Self::Normal { mean, sd } => mean + sd * rng.normal_f64(),
+            Self::StudentT { mean, scale, df } => {
+                let chi2 = sample_chi2(df, rng);
+                mean + scale * rng.normal_f64() * (df / chi2).sqrt()
+            }
+            Self::Uniform { lo, hi } => lo + (hi - lo) * rng.uniform_f64(),
+            Self::LogNormal { mu, sigma } => (mu + sigma * rng.normal_f64()).exp(),
+            Self::HalfNormal { scale } => scale * rng.normal_f64().abs(),
+            Self::Exponential { rate } => {
+                let u = rng.uniform_f64().max(f64::MIN_POSITIVE);
+                -u.ln() / rate
+            }
+        }
+    }
+}
+
+/// Product block-prior defensive proposal (`q_def = prior`), unlocking Lean's
+/// `cap_weight_bounded_likelihood` (`w <= L_max / lambda`) and eliminating out-of-support
+/// defensive draws on constrained blocks (`F-4`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PriorDefensiveProposal {
+    marginals: Vec<PriorMarginal>,
+    scope: ProposalScope,
+}
+
+impl PriorDefensiveProposal {
+    /// Construct a product block-prior defensive proposal from per-coordinate marginals.
+    ///
+    /// # Errors
+    /// Returns [`SbiError::InvalidConfig`] if `marginals` is empty or any marginal is invalid.
+    pub fn new(marginals: Vec<PriorMarginal>, scope: ProposalScope) -> Result<Self, SbiError> {
+        if marginals.is_empty() {
+            return Err(SbiError::InvalidConfig {
+                detail: "PriorDefensiveProposal requires at least 1 marginal".to_owned(),
+            });
+        }
+        for m in &marginals {
+            m.validate()?;
+        }
+        Ok(Self { marginals, scope })
+    }
+
+    /// Reference to the per-coordinate prior marginals.
+    #[must_use]
+    pub fn marginals(&self) -> &[PriorMarginal] {
+        &self.marginals
+    }
+
+    /// Exact normalized log-density `log p_prior(theta)` (`-inf` if outside support, `None` on
+    /// dimension mismatch or NaN).
+    #[must_use]
+    pub fn eval_log_prob(&self, theta: &[f64]) -> Option<f64> {
+        if theta.len() != self.marginals.len() || theta.iter().any(|x| x.is_nan()) {
+            return None;
+        }
+        let mut lp = 0.0;
+        for (m, &x) in self.marginals.iter().zip(theta.iter()) {
+            let v = m.log_prob(x);
+            if !v.is_finite() {
+                return Some(f64::NEG_INFINITY);
+            }
+            lp += v;
+        }
+        Some(lp)
+    }
+}
+
+impl ExternalProposalAdapter for PriorDefensiveProposal {
+    fn dim(&self) -> usize {
+        self.marginals.len()
+    }
+
+    fn scope(&self) -> ProposalScope {
+        self.scope
+    }
+
+    fn sample(
+        &self,
+        n: usize,
+        _context: ProposalContext<'_>,
+        rng: &mut Substream,
+    ) -> Result<Vec<Vec<f64>>, SbiError> {
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.marginals.iter().map(|m| m.sample(rng)).collect());
+        }
+        Ok(out)
+    }
+
+    fn log_prob(&self, theta: &[f64], _context: ProposalContext<'_>) -> Option<f64> {
+        self.eval_log_prob(theta)
+    }
+
+    fn trained_prior_log_prob(&self, theta: &[f64]) -> Option<f64> {
+        self.eval_log_prob(theta)
+    }
+}
+
+/// Defensive mixture component used inside [`crate::CapBlockProposal`]: either a heavy-tailed
+/// diagonal [`StudentTDefensiveProposal`] (`w <= C / lambda`) or the exact block prior
+/// [`PriorDefensiveProposal`] (`w <= L_max / lambda`, zero out-of-support draws).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum DefensiveComponent {
+    /// Diagonal multivariate Student-$t_\nu$ defensive component.
+    StudentT(StudentTDefensiveProposal),
+    /// Exact block-prior defensive component (`F-4` / `cap_weight_bounded_likelihood`).
+    Prior(PriorDefensiveProposal),
+}
+
+impl DefensiveComponent {
+    /// Dimension of this defensive component.
+    #[must_use]
+    pub fn dim(&self) -> usize {
+        match self {
+            Self::StudentT(p) => p.dim(),
+            Self::Prior(p) => p.dim(),
+        }
+    }
+
+    /// Evaluate exact normalized `log q_def(theta)`.
+    #[must_use]
+    pub fn eval_log_prob(&self, theta: &[f64]) -> Option<f64> {
+        match self {
+            Self::StudentT(p) => p.eval_log_prob(theta),
+            Self::Prior(p) => p.eval_log_prob(theta),
+        }
+    }
+
+    /// Sample `n` independent draws from this defensive component.
+    ///
+    /// # Errors
+    /// Propagates sampling errors from the underlying defensive proposal.
+    pub fn sample(
+        &self,
+        n: usize,
+        context: ProposalContext<'_>,
+        rng: &mut Substream,
+    ) -> Result<Vec<Vec<f64>>, SbiError> {
+        match self {
+            Self::StudentT(p) => p.sample(n, context, rng),
+            Self::Prior(p) => p.sample(n, context, rng),
+        }
+    }
+}
+
 /// Defensive mixture proposal wrapping any primary adapter `A` with a full-support defensive
 /// component `D` (prior or heavy-tailed Student-$t$) of weight `lambda in (0, 1]`:
 ///

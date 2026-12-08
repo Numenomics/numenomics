@@ -747,3 +747,215 @@ fn hmm_contraction_matches_enumeration_and_ffbs_frequencies() {
         "joint pair {ph} vs {pp}"
     );
 }
+
+// ------------------------------------------------------------------------------------
+// Semi-definite / improper Q >= 0 Schur marginalization (RW1 / ICAR prior)
+// ------------------------------------------------------------------------------------
+
+#[test]
+fn semidefinite_rw1_prior_schur_marginal_matches_exact() {
+    use numenomics_ir::graph::{MvnPrecSpec, PrecisionKind};
+
+    // 3-node RW1 intrinsic GMRF: Q0 = [[1,-1,0],[-1,2,-1],[0,-1,1]] (rank 2, det = 0).
+    // Nonzero eigenvalues of Q0 are 1 and 3, so log_pdet_q0 = ln(3).
+    // Combined with y_i ~ N(w_i, sigma^2), full conditional precision P = s*Q0 + sigma^{-2}*I is SPD!
+    let q0 = vec![1.0, -1.0, 0.0, -1.0, 2.0, -1.0, 0.0, -1.0, 1.0];
+    let log_pdet_q0 = 3.0_f64.ln();
+    let ys = [1.2, -0.3, 0.8];
+
+    let mut g = FactorGraph::new();
+    let s_blk = g
+        .add_block(
+            "s",
+            VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+            &[],
+            false,
+        )
+        .unwrap();
+    let sig_blk = g
+        .add_block(
+            "sigma",
+            VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+            &[],
+            false,
+        )
+        .unwrap();
+    let w_blk = g.add_block("w", VarType::Continuous, &[3], true).unwrap();
+
+    // Prior on s and sigma
+    g.add_factor(
+        "s_prior",
+        FactorKind::Normal,
+        &[g.var(s_blk, 0), Expr::c(2.0), Expr::c(1.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "sig_prior",
+        FactorKind::Normal,
+        &[g.var(sig_blk, 0), Expr::c(1.0), Expr::c(0.5)],
+    )
+    .unwrap();
+
+    // Intrinsic RW1 prior on w (det Q0 == 0!)
+    let mut args = vec![g.var(w_blk, 0), g.var(w_blk, 1), g.var(w_blk, 2)];
+    args.extend([Expr::c(0.0), Expr::c(0.0), Expr::c(0.0)]);
+    args.push(g.var(s_blk, 0));
+    g.add_factor(
+        "rw1_prior",
+        FactorKind::MultiNormalPrec(Box::new(MvnPrecSpec {
+            d: 3,
+            prec: PrecisionKind::SemiDefiniteScaled {
+                q0: q0.clone(),
+                rank: 2,
+                log_pdet_q0,
+            },
+        })),
+        &args,
+    )
+    .unwrap();
+
+    for (i, &yi) in ys.iter().enumerate() {
+        g.add_factor(
+            format!("lik[{i}]"),
+            FactorKind::Normal,
+            &[Expr::c(yi), g.var(w_blk, i), g.var(sig_blk, 0)],
+        )
+        .unwrap();
+    }
+
+    let plan = compile(&g, &PlannerConfig::default()).expect("compile rw1");
+    assert_eq!(plan.reduced().dim(), 2, "w should be eliminated by Schur");
+
+    // Evaluate at s = exp(0.4), sigma = exp(-0.2)
+    let x_red = [0.4_f64, -0.2_f64];
+    let lp_red = plan
+        .reduced()
+        .eval_log_density(&x_red)
+        .expect("eval reduced");
+
+    // Verify exact Laplace identity: log p(s, sigma, w*) - log N(w* | mu, P^{-1}) == lp_red
+    let s_val = x_red[0].exp();
+    let sig_val = x_red[1].exp();
+    let inv_sig2 = 1.0 / (sig_val * sig_val);
+    let mut p = q0.iter().map(|&v| s_val * v).collect::<Vec<f64>>();
+    for i in 0..3 {
+        p[i * 3 + i] += inv_sig2;
+    }
+    let mut l = p.clone();
+    numenomics_ir::linalg::cholesky_f64(&mut l, 3).expect("P is SPD");
+    let b: Vec<f64> = ys.iter().map(|&y| y * inv_sig2).collect();
+    let mut mu = b;
+    numenomics_ir::linalg::solve_lower(&l, 3, &mut mu);
+    numenomics_ir::linalg::solve_upper_t(&l, 3, &mut mu);
+
+    let full_x = vec![x_red[0], x_red[1], mu[0], mu[1], mu[2]];
+    let lp_full = g.eval_log_density(&full_x).expect("eval full");
+    // At w = mu, log N(mu | mu, P^{-1}) = 0.5 * log det P - 3 * HALF_LN_2PI
+    let log_det_p = numenomics_ir::linalg::chol_log_det(&l, 3);
+    let expected_red = lp_full - (0.5 * log_det_p - 3.0 * HALF_LN_2PI);
+    assert!(
+        (lp_red - expected_red).abs() < 1e-11,
+        "RW1 Schur marginal mismatch: {lp_red} vs {expected_red}"
+    );
+}
+
+// ------------------------------------------------------------------------------------
+// Flat-ordinal prefix_uniform fast path (Lean `OrdinalAndWalls.prefix_uniform`)
+// ------------------------------------------------------------------------------------
+
+#[test]
+fn flat_ordinal_prefix_uniform_fast_path_exact() {
+    use numenomics_ir::planner::ordinal::prefix_uniform_log_volume;
+
+    // 6 ordered cutpoints (7 categories) with observations ONLY in categories 1 and 7,
+    // and NO prior factors on interior cutpoints c[1..=4] (flat/uniform prior on [c0, c5]).
+    let mut g = FactorGraph::new();
+    let c = g
+        .add_block(
+            "c",
+            VarType::Constrained(SupportConstraint::Ordered),
+            &[6],
+            false,
+        )
+        .unwrap();
+    g.add_factor(
+        "c0_prior",
+        FactorKind::Normal,
+        &[g.var(c, 0), Expr::c(-2.0), Expr::c(0.5)],
+    )
+    .unwrap();
+    g.add_factor(
+        "c5_prior",
+        FactorKind::Normal,
+        &[g.var(c, 5), Expr::c(3.0), Expr::c(0.5)],
+    )
+    .unwrap();
+    for (i, &k) in [1_usize, 7_usize].iter().enumerate() {
+        let mut args = vec![Expr::c(0.0)];
+        args.extend((0..6).map(|j| g.var(c, j)));
+        g.add_factor(
+            format!("y[{i}]"),
+            FactorKind::OrderedLogistic { k, n_cat: 7 },
+            &args,
+        )
+        .unwrap();
+    }
+
+    let plan = compile(&g, &PlannerConfig::default()).expect("compile flat ordinal");
+    assert_eq!(
+        plan.decisions_of(DecisionKind::PrefixIntegrated).count(),
+        1,
+        "interior cutpoints should be prefix-integrated"
+    );
+    // Endpoints c[0] and c[5] remain (2 coords), interior 4 cutpoints eliminated!
+    assert_eq!(plan.reduced().dim(), 2);
+
+    // Check marginal matches exact (hi - lo)^4 / 4!
+    let x_red = [-1.5_f64, 4.0_f64.ln()]; // lo = -1.5, hi = -1.5 + 4.0 = 2.5 => width = 4.0
+    let fid = plan
+        .reduced()
+        .factors()
+        .iter()
+        .position(|f| matches!(f.kind, FactorKind::OrderedPrefixMarginal(_)))
+        .expect("ordered prefix factor");
+    let prefix_lp = plan
+        .reduced()
+        .eval_factor_subset(&x_red, &[], &[fid])
+        .expect("eval prefix factor");
+    let expected_vol = prefix_uniform_log_volume(4.0, 4);
+    assert!(
+        (prefix_lp - expected_vol).abs() < 1e-13,
+        "flat ordinal prefix_lp={prefix_lp} vs exact {expected_vol}"
+    );
+    assert!((expected_vol - (4.0_f64.powi(4) / 24.0).ln()).abs() < 1e-14);
+
+    // Sample conditional interior cutpoints and verify strict ordering & exact Beta means!
+    let sampler = plan.back_sampler();
+    let mut r = rng(2026);
+    let n_draws = 4000;
+    let mut means = [0.0_f64; 4];
+    for _ in 0..n_draws {
+        let (full, _) = sampler.sample(&x_red, &[], &mut r).expect("restore");
+        let (con, _) = g.constrain_generic::<f64>(&full, &[]).expect("constrain");
+        for j in 0..5 {
+            assert!(
+                con[j] < con[j + 1],
+                "cutpoints not strictly ordered: {con:?}"
+            );
+        }
+        for j in 0..4 {
+            means[j] += con[j + 1];
+        }
+    }
+    let nf = f64::from(n_draws);
+    let lo = -1.5_f64;
+    let width = 4.0_f64;
+    for j in 0..4 {
+        let emp = means[j] / nf;
+        let exact = lo + width * f64::from(u32::try_from(j + 1).unwrap()) / 5.0;
+        assert!(
+            (emp - exact).abs() < 0.05,
+            "flat ordinal mean[{j}]: emp={emp}, exact={exact}"
+        );
+    }
+}

@@ -251,7 +251,22 @@ pub(crate) fn forward<T: Real>(
     })
 }
 
+/// Exact closed-form log-volume `ln((width)^m / m!)` for `m` flat/uniform ordered cutpoints
+/// on an interval of length `width > 0` (Lean `OrdinalAndWalls.prefix_uniform`).
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn prefix_uniform_log_volume(width: f64, m: usize) -> f64 {
+    let mut ln_fact = 0.0_f64;
+    for k in 2..=m {
+        ln_fact += (k as f64).ln();
+    }
+    (m as f64) * width.ln() - ln_fact
+}
+
 /// Exact marginal `ln H_m(hi)`.
+///
+/// Uses the closed-form `(hi - lo)^m / m!` fast path (`OrdinalAndWalls.prefix_uniform`) when
+/// all interior cutpoints have flat/uniform weights, bypassing Chebyshev–Lobatto quadrature.
 ///
 /// # Errors
 /// Propagates tape errors and invalid bounds.
@@ -259,6 +274,26 @@ pub(crate) fn marginal_log_density<T: Real>(
     spec: &OrderedPrefixSpec,
     src: &dyn SlotSource<T>,
 ) -> IrResult<T> {
+    if spec.weights.iter().all(Vec::is_empty) {
+        let bvals = spec.bound_tape.eval(src, None)?;
+        let lo = bvals[spec.lo_root as usize].clone();
+        let hi = bvals[spec.hi_root as usize].clone();
+        let width = hi - lo;
+        if !(width.value() > 0.0) {
+            return Err(IrError::InvalidGraph(
+                "ordered prefix bounds not increasing".into(),
+            ));
+        }
+        let mut ln_fact = 0.0_f64;
+        for k in 2..=spec.m {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                ln_fact += (k as f64).ln();
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        return Ok(width.ln().scale(spec.m as f64) - T::cst(ln_fact));
+    }
     let rule = ChebRule::new(spec.degree);
     let pre = forward(spec, src, &rule)?;
     let last = pre
@@ -287,6 +322,9 @@ fn eval_level(pre: &Prefix<f64>, rule: &ChebRule, level: usize, s: f64) -> f64 {
 
 /// Exact backward restoration of the integrated cutpoints given the bounds.
 ///
+/// Uses the exact analytic inverse CDF `c_j = lo + (upper - lo) * U^{1/(j+1)}` when all
+/// interior cutpoints have flat/uniform weights (`OrdinalAndWalls.prefix_uniform`).
+///
 /// # Errors
 /// Propagates tape errors.
 pub fn sample_conditional(
@@ -294,6 +332,26 @@ pub fn sample_conditional(
     src: &dyn SlotSource<f64>,
     rng: &mut Substream,
 ) -> IrResult<Vec<f64>> {
+    if spec.weights.iter().all(Vec::is_empty) {
+        let bvals = spec.bound_tape.eval(src, None)?;
+        let lo = bvals[spec.lo_root as usize];
+        let hi = bvals[spec.hi_root as usize];
+        if !(hi > lo) {
+            return Err(IrError::InvalidGraph(
+                "ordered prefix bounds not increasing".into(),
+            ));
+        }
+        let mut out = vec![0.0; spec.m];
+        let mut upper = hi;
+        for j in (0..spec.m).rev() {
+            #[allow(clippy::cast_precision_loss)]
+            let exp = 1.0 / ((j + 1) as f64);
+            let u = rng.uniform_f64();
+            out[j] = lo + (upper - lo) * u.powf(exp);
+            upper = out[j];
+        }
+        return Ok(out);
+    }
     let rule = ChebRule::new(spec.degree);
     let pre = forward(spec, src, &rule)?;
     let mut out = vec![0.0; spec.m];

@@ -774,6 +774,7 @@ fn evaluate_coord_event_with_bound<O: SpdmpOracle>(
 
 /// Run Sequential Sticky Zig-Zag (`AutoHorizon-SPDMP`).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn run_sequential_sticky_zigzag<O: SpdmpOracle>(
     oracle: &O,
     config: &SpdmpConfig,
@@ -1210,8 +1211,12 @@ pub struct ImplicitIsingLatticeOracle {
     pub ising_h: f64,
     /// Ising coupling `J` on `gamma_i * gamma_j` for adjacent pairs `(i, j)`.
     pub ising_j: f64,
-    /// Velocity scale `s > 0`.
+    /// Scalar fallback velocity scale `s > 0` (used when `per_coord_vel_scale` is empty).
     pub vel_scale: f64,
+    /// Optional per-coordinate velocity scales `s_i > 0` (e.g., `1 / sqrt(tau + beta * deg(i))`).
+    /// Exact Ising spike-and-slab stationarity is invariant to arbitrary `s_i > 0`
+    /// (Lean `Spdmp.ising_face_flux_balance_engine`).
+    pub per_coord_vel_scale: Vec<f64>,
 }
 
 impl ImplicitIsingLatticeOracle {
@@ -1236,7 +1241,32 @@ impl ImplicitIsingLatticeOracle {
             ising_h,
             ising_j,
             vel_scale: 1.0,
+            per_coord_vel_scale: Vec::new(),
         }
+    }
+
+    /// Attach explicit per-coordinate velocity scales `s_i > 0` (must have length `rows * cols`).
+    #[must_use]
+    pub fn with_per_coord_vel_scale(mut self, scales: Vec<f64>) -> Self {
+        self.per_coord_vel_scale = scales;
+        self
+    }
+
+    /// Enable diagonal curvature preconditioning `s_i = 1 / sqrt(slab_prec + slab_coupling * deg(i))`
+    /// to equalize coordinate crossing times while preserving exact Ising invariance.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn with_curvature_preconditioning(mut self) -> Self {
+        let d = self.rows * self.cols;
+        let mut scales = Vec::with_capacity(d);
+        for coord in 0..d {
+            let mut deg = 0.0_f64;
+            self.for_each_neighbor(coord, &mut |_| deg += 1.0);
+            let local_prec = (self.slab_prec + self.slab_coupling * deg).max(1e-12);
+            scales.push(1.0 / local_prec.sqrt());
+        }
+        self.per_coord_vel_scale = scales;
+        self
     }
 }
 
@@ -1324,8 +1354,166 @@ impl SpdmpOracle for ImplicitIsingLatticeOracle {
         self.kappa_0 * (self.ising_h + self.ising_j * active_neighbors).exp()
     }
 
-    fn velocity_scale(&self, _coord: usize) -> f64 {
-        self.vel_scale
+    fn velocity_scale(&self, coord: usize) -> f64 {
+        self.per_coord_vel_scale
+            .get(coord)
+            .copied()
+            .unwrap_or(self.vel_scale)
+    }
+}
+
+/// Ising-mask spike-and-slab Sticky PDMP oracle on an **arbitrary undirected sparse graph**
+/// `G = (V, E)` with per-coordinate diagonal precision `tau_i` and per-coordinate curvature
+/// preconditioning velocity scales `s_i > 0` (Lean `Spdmp.ising_face_flux_balance_engine`).
+#[derive(Clone, Debug)]
+pub struct SparseGraphIsingOracle {
+    /// Undirected adjacency lists `adjacency[i]` = neighbors of vertex `i` (no self-loops).
+    pub adjacency: Vec<Vec<usize>>,
+    /// Per-coordinate diagonal slab precision `tau_i > 0`.
+    pub slab_prec: Vec<f64>,
+    /// Pairwise slab coupling `beta >= 0` on graph edges `(i, j) in E`.
+    pub slab_coupling: f64,
+    /// Optional per-coordinate slab means `obs_mean_i` (default `0.0` if empty).
+    pub obs_mean: Vec<f64>,
+    /// Base sticky parameter `kappa_0 >= 0`.
+    pub kappa_0: f64,
+    /// Ising external field `h` on `gamma_i = I(x_i != 0)`.
+    pub ising_h: f64,
+    /// Ising coupling `J` on `gamma_i * gamma_j` for `(i, j) in E`.
+    pub ising_j: f64,
+    /// Per-coordinate velocity scales `s_i > 0` (default `1.0`).
+    pub vel_scales: Vec<f64>,
+}
+
+impl SparseGraphIsingOracle {
+    /// Construct a sparse-graph Ising spike-and-slab oracle with uniform `slab_prec` and
+    /// unit velocity scales `s_i = 1.0`.
+    #[must_use]
+    pub fn new(
+        adjacency: Vec<Vec<usize>>,
+        slab_prec: f64,
+        slab_coupling: f64,
+        kappa_0: f64,
+        ising_h: f64,
+        ising_j: f64,
+    ) -> Self {
+        let d = adjacency.len();
+        Self {
+            adjacency,
+            slab_prec: vec![slab_prec; d],
+            slab_coupling,
+            obs_mean: Vec::new(),
+            kappa_0,
+            ising_h,
+            ising_j,
+            vel_scales: vec![1.0; d],
+        }
+    }
+
+    /// Set explicit per-coordinate velocity scales `s_i > 0`.
+    #[must_use]
+    pub fn with_vel_scales(mut self, vel_scales: Vec<f64>) -> Self {
+        self.vel_scales = vel_scales;
+        self
+    }
+
+    /// Enable diagonal curvature preconditioning `s_i = 1 / sqrt(tau_i + beta * deg(i))`.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn with_curvature_preconditioning(mut self) -> Self {
+        self.vel_scales = self
+            .adjacency
+            .iter()
+            .enumerate()
+            .map(|(i, nbrs)| {
+                let tau_i = self.slab_prec.get(i).copied().unwrap_or(1.0);
+                let local_prec = (tau_i + self.slab_coupling * (nbrs.len() as f64)).max(1e-12);
+                1.0 / local_prec.sqrt()
+            })
+            .collect();
+        self
+    }
+}
+
+impl SpdmpOracle for SparseGraphIsingOracle {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.adjacency.len()
+    }
+
+    #[inline]
+    fn for_each_neighbor(&self, coord: usize, f: &mut dyn FnMut(usize)) {
+        if let Some(nbrs) = self.adjacency.get(coord) {
+            for &m in nbrs {
+                f(m);
+            }
+        }
+    }
+
+    fn partial_deriv_lazy(
+        &self,
+        coord: usize,
+        state: &LazyCoordView<'_>,
+        _rng: &mut Substream,
+    ) -> f64 {
+        let xi = state.pos(coord);
+        let mu = self.obs_mean.get(coord).copied().unwrap_or(0.0);
+        let tau_i = self.slab_prec.get(coord).copied().unwrap_or(1.0);
+        let mut g = tau_i * (xi - mu);
+        if self.slab_coupling != 0.0 {
+            let mut diff_sum = 0.0;
+            self.for_each_neighbor(coord, &mut |m| {
+                diff_sum += xi - state.pos(m);
+            });
+            g += self.slab_coupling * diff_sum;
+        }
+        g
+    }
+
+    fn event_bound_and_horizon_lazy(
+        &self,
+        coord: usize,
+        state: &LazyCoordView<'_>,
+    ) -> (LinearRateBound, f64) {
+        let xi = state.pos(coord);
+        let vi = state.vel(coord);
+        if vi == 0.0 {
+            return (LinearRateBound::constant(0.0), f64::INFINITY);
+        }
+        let mu = self.obs_mean.get(coord).copied().unwrap_or(0.0);
+        let tau_i = self.slab_prec.get(coord).copied().unwrap_or(1.0);
+        let mut a = vi * tau_i * (xi - mu);
+        let mut b = vi * vi * tau_i;
+        if self.slab_coupling != 0.0 {
+            let mut deg = 0.0;
+            let mut sum_neighbor_x = 0.0;
+            let mut sum_neighbor_v = 0.0;
+            self.for_each_neighbor(coord, &mut |m| {
+                deg += 1.0;
+                sum_neighbor_x += state.pos(m);
+                sum_neighbor_v += state.vel(m);
+            });
+            a += vi * self.slab_coupling * (deg * xi - sum_neighbor_x);
+            b += vi * self.slab_coupling * (deg * vi - sum_neighbor_v);
+        }
+        (LinearRateBound::new(a, b), f64::INFINITY)
+    }
+
+    fn sticky_rate_lazy(&self, coord: usize, state: &LazyCoordView<'_>) -> f64 {
+        if self.kappa_0 <= 0.0 {
+            return 0.0;
+        }
+        let mut active_neighbors = 0.0;
+        self.for_each_neighbor(coord, &mut |m| {
+            if state.pos(m) != 0.0 || state.vel(m) != 0.0 {
+                active_neighbors += 1.0;
+            }
+        });
+        self.kappa_0 * (self.ising_h + self.ising_j * active_neighbors).exp()
+    }
+
+    fn velocity_scale(&self, coord: usize) -> f64 {
+        self.vel_scales.get(coord).copied().unwrap_or(1.0)
     }
 }
 
