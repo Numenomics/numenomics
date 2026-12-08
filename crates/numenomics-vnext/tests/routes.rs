@@ -13,12 +13,13 @@ mod common;
 use std::sync::Arc;
 
 use common::hardware;
-use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, TableSpec};
+use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, TableSpec, UnOp};
 use numenomics_ir::schema::VarType;
 use numenomics_ir::{PlannerConfig, compile};
 use numenomics_vnext::laws::{CertifiedScope, RequestedTier};
 use numenomics_vnext::num::HALF_LN_2PI;
 use numenomics_vnext::target::FnTarget;
+use numenomics_vnext::tce::proposal::GaussianProposal;
 use numenomics_vnext::tce::{TceConfig, run_tce};
 use numenomics_vnext::types::{ClaimKind, InferenceOutcome, ModelInput, Route, TvSubject};
 use numenomics_vnext::{UserContract, dispatch, infer};
@@ -382,4 +383,235 @@ fn s29_depth_zero_production_batch_respects_budget() {
     assert!(!out.evidence_complete);
     assert!(out.production_is.is_none());
     assert!(!out.completed);
+}
+
+/// S13 (R3): 13 equality-linked binary coordinates where `(0, 0)` is excluded on pair `(0, 1)`
+/// (only all-ones is feasible, 2^13 = 8192 > 4096) must find `(1, ..., 1)` instead of failing
+/// with `NoFinitePoint` under seed 27.
+#[test]
+fn s13_13_binary_equality_linked_finds_unique_feasible_start() {
+    let mut g = FactorGraph::new();
+    let n = 13usize;
+    let z = g
+        .add_block("z", VarType::Categorical { k: 2 }, &[n], false)
+        .unwrap();
+    let base = g.blocks()[z.0].con_offset;
+    // Exclude (0, 0) on pair (0, 1)
+    g.add_factor(
+        "not_00",
+        FactorKind::FiniteDiscreteTable(Box::new(TableSpec {
+            cards: vec![2, 2],
+            los: vec![0, 0],
+            vars: vec![base, base + 1],
+        })),
+        &[
+            Expr::c(f64::NEG_INFINITY),
+            Expr::c(0.0),
+            Expr::c(0.0),
+            Expr::c(0.0),
+        ],
+    )
+    .unwrap();
+    // Link z[i] == z[i + 1] for all i = 0..12
+    for i in 0..(n - 1) {
+        g.add_factor(
+            format!("eq_{i}"),
+            FactorKind::FiniteDiscreteTable(Box::new(TableSpec {
+                cards: vec![2, 2],
+                los: vec![0, 0],
+                vars: vec![base + i, base + i + 1],
+            })),
+            &[
+                Expr::c(0.0),
+                Expr::c(f64::NEG_INFINITY),
+                Expr::c(f64::NEG_INFINITY),
+                Expr::c(0.0),
+            ],
+        )
+        .unwrap();
+    }
+    let plan = compile(
+        &g,
+        &PlannerConfig {
+            contract_discrete: false,
+            ..PlannerConfig::default()
+        },
+    )
+    .unwrap();
+    let c = UserContract {
+        epsilon: 0.2,
+        seed: 27,
+        ..UserContract::default()
+    };
+    let out = infer(&ModelInput::Plan(Arc::new(plan)), &hardware(), &c).unwrap();
+    let res = out.result();
+    assert_ne!(res.discrete_draws.len(), 0);
+    assert!(
+        res.discrete_draws
+            .iter()
+            .all(|row| row.iter().all(|&v| v == 1)),
+        "only all-ones is feasible"
+    );
+}
+
+/// S22 (R3): conditioned Pathfinder in a 256-D mixed model with `budget_evals = 257`
+/// must never spend more than `budget_evals`.
+#[test]
+fn s22_256d_mixed_conditioned_pathfinder_stays_within_budget() {
+    let mut g = FactorGraph::new();
+    let d = 256usize;
+    let x = g.add_block("x", VarType::Continuous, &[d], false).unwrap();
+    let z = g
+        .add_block("z", VarType::Categorical { k: 2 }, &[], false)
+        .unwrap();
+    let zs = g.blocks()[z.0].con_offset;
+    for j in 0..d {
+        g.add_factor(format!("x_{j}"), FactorKind::StdNormal, &[g.var(x, j)])
+            .unwrap();
+    }
+    g.add_factor(
+        "z_prior",
+        FactorKind::FiniteDiscreteTable(Box::new(TableSpec {
+            cards: vec![2],
+            los: vec![0],
+            vars: vec![zs],
+        })),
+        &[Expr::c(0.0), Expr::c(0.0)],
+    )
+    .unwrap();
+    let plan = compile(
+        &g,
+        &PlannerConfig {
+            contract_discrete: false,
+            eliminate_gaussian: false,
+            ..PlannerConfig::default()
+        },
+    )
+    .unwrap();
+    let c = UserContract {
+        epsilon: 0.2,
+        budget_evals: 257,
+        seed: 22,
+        ..UserContract::default()
+    };
+    let out = infer(&ModelInput::Plan(Arc::new(plan)), &hardware(), &c).unwrap();
+    let InferenceOutcome::Incomplete(inc) = out else {
+        panic!("budget_evals = 257 on 256-D mixed model must stay Incomplete");
+    };
+    assert!(
+        inc.partial.diagnostics.n_evals <= 257,
+        "S22 (R3): spent {} evals > budget 257",
+        inc.partial.diagnostics.n_evals
+    );
+}
+
+/// S27 (R3): `ln(sigmoid(-720)) + 720` is finite under the IR evaluator (overflow-safe
+/// sigmoid / `log_sigmoid`); level 0 must remain feasible and keep its indicator.
+#[test]
+fn s27_overflow_safe_ir_constant_evaluator_keeps_feasible_level() {
+    let mut g = FactorGraph::new();
+    let z = g
+        .add_block("z", VarType::Categorical { k: 2 }, &[], false)
+        .unwrap();
+    let zs = g.blocks()[z.0].con_offset;
+    // Build `ln(sigmoid(-720.0)) + 720.0` explicitly as raw `Un(Ln, Un(Sigmoid, -720)) + 720`
+    // (avoiding Expr constant folding) so the tape actually holds UnOp::Sigmoid + UnOp::Ln.
+    let e0 = Expr::Un(
+        UnOp::Ln,
+        Box::new(Expr::Un(UnOp::Sigmoid, Box::new(Expr::c(-720.0)))),
+    ) + Expr::c(720.0);
+    g.add_factor(
+        "z_table",
+        FactorKind::FiniteDiscreteTable(Box::new(TableSpec {
+            cards: vec![2],
+            los: vec![0],
+            vars: vec![zs],
+        })),
+        &[e0, Expr::c(0.0)],
+    )
+    .unwrap();
+    let plan = compile(
+        &g,
+        &PlannerConfig {
+            contract_discrete: false,
+            ..PlannerConfig::default()
+        },
+    )
+    .unwrap();
+    // Both levels have nearly equal finite log-weights (~0 and 0), so z must visit both.
+    let c = UserContract {
+        epsilon: 0.15,
+        seed: 27,
+        ..UserContract::default()
+    };
+    let out = infer(&ModelInput::Plan(Arc::new(plan)), &hardware(), &c).unwrap();
+    let InferenceOutcome::Completed(res) = out else {
+        panic!("expected Completed on two nearly-equal feasible levels: {out:?}");
+    };
+    let p0 = res.discrete_draws.iter().filter(|k| k[0] == 0).count() as f64
+        / res.discrete_draws.len() as f64;
+    assert!(
+        (p0 - 0.5).abs() < 0.15,
+        "S27 (R3): level 0 is feasible (~0.5), got p0={p0}"
+    );
+}
+
+/// S31 (R3): a shortened depth-0 batch where every proposal lands outside the support
+/// (all log-weights `-inf`) must return empty `draws`, never zero-density points.
+#[test]
+fn s31_depth_zero_all_zero_weights_returns_empty_draws() {
+    let target = FnTarget::new(
+        1,
+        |x| {
+            if x[0] > 0.0 {
+                -0.5 * x[0] * x[0] - HALF_LN_2PI + std::f64::consts::LN_2
+            } else {
+                f64::NEG_INFINITY
+            }
+        },
+        |x, g| {
+            if x[0] > 0.0 {
+                g[0] = -x[0];
+                -0.5 * x[0] * x[0] - HALF_LN_2PI + std::f64::consts::LN_2
+            } else {
+                g[0] = 0.0;
+                f64::NEG_INFINITY
+            }
+        },
+    );
+    let hw = hardware();
+    let mut contract = UserContract {
+        epsilon: 0.2,
+        seed: 2,
+        ..UserContract::default()
+    };
+    // Exact pilot batch size + 2 remaining evaluations so prod_n == 2 (under seed 2 both
+    // standard-normal production proposals are negative, outside the positive half-line).
+    let (w_free, _) = hw.free_width(contract.memory_bytes).unwrap();
+    let steps = numenomics_vnext::tce::WASTE_FREE_STEPS;
+    let pilot_n = contract.n_req().div_ceil(steps).max(w_free).max(2) * steps;
+    contract.budget_evals = pilot_n + 2;
+    let cfg = TceConfig {
+        contract,
+        hardware: hw,
+        stationary: false,
+        coupled: false,
+        use_mams: false,
+        force_depth: Some(0),
+        q0: Some(Arc::new(GaussianProposal::isotropic(vec![0.0], 1.0))),
+        init: None,
+    };
+    let out = run_tce(&target, &cfg).unwrap();
+    let prod = out
+        .production_is
+        .as_ref()
+        .expect("shortened 2-eval production batch ran");
+    assert_eq!(prod.draws.len(), 2);
+    assert!(!out.evidence_complete);
+    assert_eq!(
+        out.draws.len(),
+        0,
+        "S31 (R3): all-zero-weight production batch must yield empty draws, got {:?}",
+        out.draws
+    );
 }

@@ -72,6 +72,11 @@ pub fn pathfinder(
     cfg: &PathfinderConfig,
 ) -> Result<PathfinderResult, VNextError> {
     let d = target.dim();
+    if cfg.max_evals == 0 {
+        return Err(VNextError::NoFinitePoint(
+            "pathfinder: evaluation budget exhausted".into(),
+        ));
+    }
     let mut ev = Eval { target, n: 0 };
     // Starting point: the supplied init, the origin, then overdispersed N(0, I) draws.
     let mut x: Vec<f64> = init.map_or_else(|| vec![0.0; d], <[f64]>::to_vec);
@@ -134,6 +139,9 @@ pub fn pathfinder(
         let mut t = 1.0;
         let mut accepted = None;
         for _ in 0..60 {
+            if ev.n >= cfg.max_evals {
+                break;
+            }
             let xn: Vec<f64> = x.iter().zip(&dir).map(|(a, b)| a + t * b).collect();
             let (lpn, gn) = ev.grad(&xn);
             // Armijo sufficient-increase condition.
@@ -185,6 +193,9 @@ pub fn pathfinder(
         let Ok(q) = GaussianProposal::from_cov(mean, &h) else {
             continue;
         };
+        if ev.n + zs.len() > cfg.max_evals {
+            break;
+        }
         let elbo = elbo_of(&mut ev, &q);
         let gain = elbo - prev_best;
         if best.as_ref().is_none_or(|(e, _)| elbo > *e) {
@@ -203,7 +214,11 @@ pub fn pathfinder(
         let mean: Vec<f64> = x.iter().zip(&hg).map(|(a, b)| a + b).collect();
         let q = GaussianProposal::from_cov(mean, &h)
             .unwrap_or_else(|_| GaussianProposal::isotropic(x.clone(), 1.0));
-        let e = elbo_of(&mut ev, &q);
+        let e = if ev.n + zs.len() <= cfg.max_evals {
+            elbo_of(&mut ev, &q)
+        } else {
+            f64::NEG_INFINITY
+        };
         (e, q)
     };
     Ok(PathfinderResult {

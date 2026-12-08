@@ -894,3 +894,39 @@ fn s18_large_offset_gaussian_preserves_precision() {
         );
     }
 }
+
+#[test]
+fn s18_extreme_scale_gaussian_falls_back_to_f64_forces() {
+    // S18 (R3): sigma = 1e-40 (inv_var = 1e80), q0 = 1e-40, step_size = 1e-40.
+    // Force magnitude is 1e40 (overflows f32 to infinity), so explicit mixed precision
+    // must fall back cleanly to f64 forces instead of rejecting every proposal.
+    let target = AnisotropicGaussianTarget {
+        mean: vec![0.0],
+        inv_var: vec![1e80],
+    };
+    let n_particles = 64;
+    let mut q = SoaParticleBuffer::with_default_align(1, n_particles).expect("q");
+    let mut p = SoaParticleBuffer::with_default_align(1, n_particles).expect("p");
+    for i in 0..n_particles {
+        q.set(0, i, 1e-40);
+    }
+    let cfg = CheesHmcSoaConfig {
+        n_steps: 40,
+        n_leapfrog: 4,
+        step_size: 1e-40,
+        momentum_persistence: 0.0,
+        halton_jitter: false,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+        seed: 1840,
+        step_offset: 0,
+    };
+    let res = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &cfg).expect("sigma=1e-40");
+    assert!(!res.executed_on_device);
+    assert!(!res.used_f32_forces);
+    assert!(
+        res.accept_rate > 0.8,
+        "S18 (R3): extreme-scale Gaussian accept_rate={} (f32 force overflow gave 0)",
+        res.accept_rate
+    );
+}

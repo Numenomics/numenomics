@@ -195,6 +195,9 @@ fn reference(target: &dyn Target, cfg: &TceConfig) -> Result<Arc<dyn Proposal>, 
 }
 
 fn resample_draws(xs: &[Vec<f64>], lw: &[f64], n: usize, seed: u64) -> Vec<Vec<f64>> {
+    if xs.is_empty() || !lw.iter().any(|w| w.is_finite()) {
+        return Vec::new();
+    }
     let w = normalize_log_weights(lw);
     let mut rng = sampling::stream(
         seed,
@@ -215,11 +218,12 @@ fn resample_draws(xs: &[Vec<f64>], lw: &[f64], n: usize, seed: u64) -> Vec<Vec<f
 ///
 /// Compares:
 /// 1. Coordinate-wise 1st and 2nd moments (`2 d` tests).
-/// 2. Standardized pairwise cross-products `z_i * z_j` for `d <= 8` (`d (d - 1) / 2` tests),
-///    deterministically separating opposite-corner / covariance-mismatch mode drops.
+/// 2. All standardized pairwise cross-products `z_i * z_j` for `i < j` (`d (d - 1) / 2`
+///    tests across all dimensions), deterministically separating opposite-corner or
+///    covariance-mismatch mode drops even when embedded in high-dimensional nuisance
+///    coordinates (`S4`).
 /// 3. `M = 16` deterministic Philox multi-scale Random Fourier Features `cos(w^T z)` and
-///    `sin(w^T z)` (`2 M` tests), separating arbitrary joint/higher-order mode drops in any
-///    dimension `d`.
+///    `sin(w^T z)` (`2 M` tests), separating arbitrary higher-order joint mode drops.
 fn moments_agree(
     a: &[Vec<f64>],
     n_a: f64,
@@ -241,21 +245,19 @@ fn moments_agree(
     };
     let (n_a, n_b) = (size(n_a, a.len()), size(n_b, b.len()));
 
-    // Standardization stats from the reference ensemble `a`.
-    let mut mu = vec![0.0; d];
-    let mut inv_sd = vec![1.0; d];
+    // Precompute column-major standardized coordinates for zero-allocation pair loops.
+    let mut za_cols: Vec<Vec<f64>> = Vec::with_capacity(d);
+    let mut zb_cols: Vec<Vec<f64>> = Vec::with_capacity(d);
     for j in 0..d {
-        let col: Vec<f64> = a.iter().map(|x| x[j]).collect();
-        mu[j] = mean(&col);
-        let sd = variance(&col).sqrt();
-        inv_sd[j] = if sd > 1e-12 { 1.0 / sd } else { 1.0 };
+        let col_a: Vec<f64> = a.iter().map(|x| x[j]).collect();
+        let m = mean(&col_a);
+        let sd = variance(&col_a).sqrt();
+        let inv = if sd > 1e-12 { 1.0 / sd } else { 1.0 };
+        za_cols.push(col_a.into_iter().map(|v| (v - m) * inv).collect());
+        zb_cols.push(b.iter().map(|x| (x[j] - m) * inv).collect());
     }
 
-    let n_cross = if d <= 8 {
-        d * d.saturating_sub(1) / 2
-    } else {
-        0
-    };
+    let n_cross = d.saturating_mul(d.saturating_sub(1)) / 2;
     let n_rff = 16usize;
     let n_tests = (2 * d + n_cross + 2 * n_rff).max(1);
     let z = norm_quantile(1.0 - alpha / (2.0 * n_tests as f64));
@@ -275,21 +277,36 @@ fn moments_agree(
         }
     }
 
-    // 2. Pairwise standardized cross-products (for d <= 8).
-    if d <= 8 {
-        for i in 0..d {
-            for j in (i + 1)..d {
-                let fa: Vec<f64> = a
-                    .iter()
-                    .map(|x| ((x[i] - mu[i]) * inv_sd[i]) * ((x[j] - mu[j]) * inv_sd[j]))
-                    .collect();
-                let fb: Vec<f64> = b
-                    .iter()
-                    .map(|x| ((x[i] - mu[i]) * inv_sd[i]) * ((x[j] - mu[j]) * inv_sd[j]))
-                    .collect();
-                if !test_pair(&fa, &fb) {
-                    return false;
-                }
+    // 2. All pairwise standardized cross-products z_i * z_j (zero dimension cutoff).
+    let mean_var_prod = |u: &[f64], v: &[f64]| -> (f64, f64) {
+        let n = u.len();
+        if n == 0 {
+            return (0.0, 0.0);
+        }
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        for (&ui, &vi) in u.iter().zip(v) {
+            let p = ui * vi;
+            s1 += p;
+            s2 += p * p;
+        }
+        let m = s1 / n as f64;
+        let var = if n > 1 {
+            ((s2 - s1 * m) / (n - 1) as f64).max(0.0)
+        } else {
+            0.0
+        };
+        (m, var)
+    };
+    for i in 0..d {
+        let ua = &za_cols[i];
+        let ub = &zb_cols[i];
+        for j in (i + 1)..d {
+            let (ma, va) = mean_var_prod(ua, &za_cols[j]);
+            let (mb, vb) = mean_var_prod(ub, &zb_cols[j]);
+            let v = va.max(vb);
+            if (ma - mb).abs() > z * (v / n_a + v / n_b).sqrt() {
+                return false;
             }
         }
     }
@@ -307,21 +324,11 @@ fn moments_agree(
     for r in 0..n_rff {
         let scale = scales[r % scales.len()] * inv_sqrt_d;
         let w: Vec<f64> = (0..d).map(|_| scale * rng.normal_f64()).collect();
-        let dots_a: Vec<f64> = a
-            .iter()
-            .map(|x| {
-                (0..d)
-                    .map(|j| w[j] * (x[j] - mu[j]) * inv_sd[j])
-                    .sum::<f64>()
-            })
+        let dots_a: Vec<f64> = (0..a.len())
+            .map(|t| (0..d).map(|j| w[j] * za_cols[j][t]).sum::<f64>())
             .collect();
-        let dots_b: Vec<f64> = b
-            .iter()
-            .map(|x| {
-                (0..d)
-                    .map(|j| w[j] * (x[j] - mu[j]) * inv_sd[j])
-                    .sum::<f64>()
-            })
+        let dots_b: Vec<f64> = (0..b.len())
+            .map(|t| (0..d).map(|j| w[j] * zb_cols[j][t]).sum::<f64>())
             .collect();
         let ca: Vec<f64> = dots_a.iter().map(|t| t.cos()).collect();
         let cb: Vec<f64> = dots_b.iter().map(|t| t.cos()).collect();
@@ -431,15 +438,26 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             (f64::NAN, f64::NAN, Vec::new())
         } else {
             let prod = depth1_is(&tgt, q0.as_ref(), prod_n, seed);
-            let draws = resample_draws(&prod.draws, &prod.log_weights, prod_n, seed);
-            n_eff_ensemble = prod.ess;
-            evidence_complete = prod.log_z.is_finite();
-            if prod_n < n_particles {
+            let has_finite =
+                prod.log_z.is_finite() && prod.log_weights.iter().any(|w| w.is_finite());
+            if has_finite {
+                let draws = resample_draws(&prod.draws, &prod.log_weights, prod_n, seed);
+                n_eff_ensemble = prod.ess;
+                evidence_complete = true;
+                if prod_n < n_particles {
+                    completed = false;
+                }
+                let out = (prod.log_z, prod.log_z_se, draws);
+                production_is = Some(prod);
+                out
+            } else {
+                evidence_complete = false;
                 completed = false;
+                n_eff_ensemble = 0.0;
+                let out = (prod.log_z, prod.log_z_se, Vec::new());
+                production_is = Some(prod);
+                out
             }
-            let out = (prod.log_z, prod.log_z_se, draws);
-            production_is = Some(prod);
-            out
         }
     } else {
         let settings = SmcSettings {
@@ -724,6 +742,41 @@ mod tests {
         let ens = make(&corners_4, 400);
         let good = make(&corners_4, 400);
         let dropped = make(&corners_2, 400);
+        assert!(moments_agree(&ens, 200.0, &good, 400.0, 0.05, 99));
+        assert!(!moments_agree(&ens, 200.0, &dropped, 400.0, 0.05, 99));
+    }
+
+    /// S4 (R3): opposite-corner mode drop embedded in 126 Gaussian nuisance coordinates
+    /// (`d = 128`) must still be rejected by full pairwise coverage.
+    #[test]
+    fn moments_agree_catches_opposite_corners_in_128d_nuisance() {
+        let corners_4 = [(-4.0, -4.0), (-4.0, 4.0), (4.0, -4.0), (4.0, 4.0)];
+        let corners_2 = [(-4.0, -4.0), (4.0, 4.0)];
+        let d = 128usize;
+        let make = |pts: &[(f64, f64)], n: usize, seed_tag: u64| -> Vec<Vec<f64>> {
+            let mut rng = crate::sampling::stream(
+                seed_tag,
+                numenomics_core::rng::PhaseDomain::Production,
+                0,
+                crate::sampling::StreamTag::Fit,
+                0,
+            );
+            (0..n)
+                .map(|i| {
+                    let (cx, cy) = pts[i % pts.len()];
+                    let mut v = vec![0.0; d];
+                    v[0] = cx + 0.1 * rng.normal_f64();
+                    v[1] = cy + 0.1 * rng.normal_f64();
+                    for slot in &mut v[2..] {
+                        *slot = rng.normal_f64();
+                    }
+                    v
+                })
+                .collect()
+        };
+        let ens = make(&corners_4, 400, 1001);
+        let good = make(&corners_4, 400, 1002);
+        let dropped = make(&corners_2, 400, 1003);
         assert!(moments_agree(&ens, 200.0, &good, 400.0, 0.05, 99));
         assert!(!moments_agree(&ens, 200.0, &dropped, 400.0, 0.05, 99));
     }

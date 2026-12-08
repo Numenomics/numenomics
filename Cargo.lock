@@ -921,6 +921,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "numenomics-cert-pdmp"
+version = "0.2.0"
+dependencies = [
+ "faer",
+ "numenomics-algo",
+ "numenomics-core",
+ "rayon",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "numenomics-core"
 version = "0.2.0"
 dependencies = [
@@ -944,10 +957,14 @@ name = "numenomics-engine"
 version = "0.2.0"
 dependencies = [
  "numenomics-algo",
+ "numenomics-cert-pdmp",
  "numenomics-core",
  "numenomics-diag",
  "numenomics-gpu",
+ "numenomics-ir",
+ "numenomics-sbi",
  "numenomics-stan",
+ "numenomics-vnext",
  "rayon",
 ]
 
@@ -978,11 +995,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "numenomics-ir"
+version = "0.2.0"
+dependencies = [
+ "faer",
+ "numenomics-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-sbi"
+version = "0.2.0"
+dependencies = [
+ "faer",
+ "numenomics-core",
+ "numenomics-diag",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "numenomics-stan"
 version = "0.2.0"
 dependencies = [
  "libloading",
  "numenomics-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "numenomics-vnext"
+version = "0.2.0"
+dependencies = [
+ "numenomics-algo",
+ "numenomics-cert-pdmp",
+ "numenomics-core",
+ "numenomics-diag",
+ "numenomics-ir",
+ "numenomics-sbi",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

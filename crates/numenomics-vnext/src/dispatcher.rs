@@ -32,7 +32,7 @@ use numenomics_cert_pdmp::spdmp::{
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::PhaseDomain;
 use numenomics_ir::CompiledModelPlan;
-use numenomics_ir::graph::{BinOp, FactorGraph, FactorKind, LocalTape, TNode, UnOp};
+use numenomics_ir::graph::{FactorGraph, FactorKind, LocalTape, SlotSource, TNode};
 use numenomics_ir::interval::{Interval, RayQuantity};
 use numenomics_ir::schema::VarType;
 use numenomics_sbi::{
@@ -665,54 +665,43 @@ fn tce_result(
     (res, un)
 }
 
-/// Evaluate a parameter-independent tape subtree, returning `None` if it reads any slot.
-fn tape_const_value(tape: &LocalTape, node: u32) -> Option<f64> {
+struct ConstOnlySlots;
+
+impl SlotSource<f64> for ConstOnlySlots {
+    fn slot(&self, _s: usize) -> f64 {
+        f64::NAN
+    }
+    fn disc(&self, _s: usize) -> i64 {
+        0
+    }
+}
+
+/// Clone a slot-free subgraph of `tape` rooted at `node` into `out` and return its new id,
+/// returning `None` if any reachable node reads a `Slot` or `Hole`.
+fn clone_const_subgraph(tape: &LocalTape, node: u32, out: &mut LocalTape) -> Option<u32> {
     match *tape.nodes.get(node as usize)? {
-        TNode::Const(c) => Some(c),
+        TNode::Const(c) => Some(out.push_const(c)),
         TNode::Slot(_) | TNode::Hole => None,
         TNode::Un(op, a) => {
-            let v = tape_const_value(tape, a)?;
-            Some(match op {
-                UnOp::Neg => -v,
-                UnOp::Exp => v.exp(),
-                UnOp::Ln => v.ln(),
-                UnOp::Sqrt => v.sqrt(),
-                UnOp::Square => v * v,
-                UnOp::Recip => 1.0 / v,
-                UnOp::Sin => v.sin(),
-                UnOp::Cos => v.cos(),
-                UnOp::Ln1p => v.ln_1p(),
-                UnOp::Expm1 => v.exp_m1(),
-                UnOp::Softplus => {
-                    if v > 0.0 {
-                        v + (-v).exp().ln_1p()
-                    } else {
-                        v.exp().ln_1p()
-                    }
-                }
-                UnOp::Sigmoid => 1.0 / (1.0 + (-v).exp()),
-                UnOp::LogSigmoid => {
-                    if v >= 0.0 {
-                        -(-v).exp().ln_1p()
-                    } else {
-                        v - v.exp().ln_1p()
-                    }
-                }
-                UnOp::PowI(n) => v.powi(n),
-                UnOp::Erf | UnOp::Lgamma => return None,
-            })
+            let na = clone_const_subgraph(tape, a, out)?;
+            Some(out.push_un(op, na))
         }
         TNode::Bin(op, a, b) => {
-            let va = tape_const_value(tape, a)?;
-            let vb = tape_const_value(tape, b)?;
-            Some(match op {
-                BinOp::Add => va + vb,
-                BinOp::Sub => va - vb,
-                BinOp::Mul => va * vb,
-                BinOp::Div => va / vb,
-            })
+            let na = clone_const_subgraph(tape, a, out)?;
+            let nb = clone_const_subgraph(tape, b, out)?;
+            Some(out.push_bin(op, na, nb))
         }
     }
+}
+
+/// Evaluate a parameter-independent tape subtree via `numenomics-ir`'s own [`LocalTape::eval`]
+/// (`S27`), guaranteeing exact semantic parity with the IR evaluator (including overflow-safe
+/// `sigmoid`, `log_sigmoid`, `softplus`, `erf`, and `lgamma`).
+fn tape_const_value(tape: &LocalTape, node: u32) -> Option<f64> {
+    let mut sub = LocalTape::new();
+    let root = clone_const_subgraph(tape, node, &mut sub)?;
+    let vals = sub.eval::<f64>(&ConstOnlySlots, None).ok()?;
+    vals.get(root as usize).copied()
 }
 
 /// Returns `true` iff `level` of discrete coordinate `disc_idx` is proven to have
@@ -788,20 +777,19 @@ fn find_finite_mixed_start(
     let d = g.dim();
     let x_zero = vec![0.0; d];
 
-    let total_cards: Option<usize> = supports
-        .iter()
-        .try_fold(1usize, |acc, s| acc.checked_mul(s.len()));
-
     let mut found: Option<(Vec<f64>, Vec<i64>)> = None;
     let mut exhausted_space = false;
 
-    if let Some(total) = total_cards
-        && total <= 4096
-    {
+    // Walk distinct discrete assignments via an O(m)-memory mixed-radix odometer within
+    // remaining budget (`S13`): never drops into small-cap random probing when exhaustive
+    // distinct search fits the budget, and never reports `NoFinitePoint` unless the entire
+    // discrete space of a pure-discrete (`d == 0`) model was actually checked.
+    if !supports.is_empty() && supports.iter().all(|s| !s.is_empty()) {
+        let odo_limit = if d == 0 { budget } else { (budget / 2).max(1) };
         let mut idx = vec![0usize; supports.len()];
         let mut k = vec![0i64; supports.len()];
-        for _ in 0..total {
-            if counter.total() >= budget {
+        loop {
+            if counter.total() >= odo_limit {
                 break;
             }
             for (j, &i) in idx.iter().enumerate() {
@@ -824,45 +812,19 @@ fn find_finite_mixed_start(
             }
             if carry {
                 exhausted_space = d == 0;
-            }
-        }
-    } else {
-        // First try lowest feasible level per coordinate, then deterministic random search.
-        let k_low: Vec<i64> = supports.iter().map(|s| s[0]).collect();
-        if counter.total() < budget && counted.log_density_mixed(&x_zero, &k_low).is_finite() {
-            found = Some((x_zero.clone(), k_low));
-        }
-        let mut rng =
-            sampling::stream(contract.seed, PhaseDomain::Pilot, 0, StreamTag::Fit, 0x4D49);
-        let max_tries = 1024usize;
-        for _ in 0..max_tries {
-            if found.is_some() || counter.total() >= budget {
-                break;
-            }
-            let k: Vec<i64> = supports
-                .iter()
-                .map(|s| {
-                    let i = ((rng.uniform_f64() * s.len() as f64) as usize).min(s.len() - 1);
-                    s[i]
-                })
-                .collect();
-            if counted.log_density_mixed(&x_zero, &k).is_finite() {
-                found = Some((x_zero.clone(), k));
                 break;
             }
         }
     }
 
-    // If continuous coordinates exist and x = 0 was outside support, probe jittered x values.
+    // If continuous coordinates exist and x = 0 was outside support, probe jittered x values
+    // within remaining budget.
     if found.is_none() && d > 0 {
         let mut rng =
             sampling::stream(contract.seed, PhaseDomain::Pilot, 1, StreamTag::Fit, 0x4D49);
-        let max_tries = 256usize;
-        for step in 0..max_tries {
-            if counter.total() >= budget {
-                break;
-            }
-            let scale = 0.5_f64.powi((step / 64) as i32 - 1);
+        let mut step = 0usize;
+        while counter.total() < budget {
+            let scale = 0.5_f64.powi(((step / 64) % 8) as i32 - 2);
             let x_try: Vec<f64> = (0..d).map(|_| scale * rng.normal_f64()).collect();
             let k_try: Vec<i64> = supports
                 .iter()
@@ -875,20 +837,28 @@ fn find_finite_mixed_start(
                 found = Some((x_try, k_try));
                 break;
             }
+            step += 1;
         }
     }
 
     let Some((mut x0, k0)) = found else {
-        if counter.total() >= budget && !exhausted_space {
-            return Ok(None);
+        if exhausted_space {
+            return Err(VNextError::NoFinitePoint("CDO initial state".into()));
         }
-        return Err(VNextError::NoFinitePoint("CDO initial state".into()));
+        return Ok(None);
     };
 
-    // Refine continuous starting point via conditioned Laplace only if budget allows.
-    if d > 0 && budget.saturating_sub(counter.total()) >= 256 {
+    // Refine continuous starting point via conditioned Pathfinder strictly bounded by the
+    // actual remaining budget (`S22`), reserving 1 evaluation for the post-fit finite check.
+    let pf_avail = budget.saturating_sub(counter.total()).saturating_sub(1) as usize;
+    let pf_budget = pf_avail.min((contract.budget_evals / 20).max(1));
+    if d > 0 && pf_budget >= d + 2 {
         let cond = Conditioned::new(&counted, k0.clone());
-        if let Some(pf) = laplace(&cond, contract)
+        let pf_cfg = PathfinderConfig {
+            max_evals: pf_budget,
+            seed: contract.seed,
+        };
+        if let Ok(pf) = pathfinder(&cond, Some(&x0), &pf_cfg)
             && counter.total() < budget
             && counted.log_density_mixed(&pf.mode, &k0).is_finite()
         {

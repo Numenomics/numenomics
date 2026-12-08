@@ -1469,4 +1469,20 @@ fn test_s25_robert_sampler_overflow_safe_extreme_bounds() {
         draw3.is_finite() && (1e100..=2e100).contains(&draw3),
         "S25: overflowing standardized bounds must terminate cleanly, got {draw3}"
     );
+    // S25 (R3): mu = -1e308, sigma = 1e308, [1e308, 1.5e308] => true z in [2.0, 2.5].
+    let n = 4000;
+    let mut sum_scaled = 0.0;
+    for _ in 0..n {
+        let x = numenomics_cert_pdmp::enclosure::sample_truncated_normal_1d_rng(
+            -1e308, 1e308, 1e308, 1.5e308, &mut rng,
+        );
+        assert!(x.is_finite() && (1e308..=1.5e308).contains(&x));
+        sum_scaled += x / 1e308;
+    }
+    let mean_scaled = sum_scaled / f64::from(n);
+    // For Z ~ N(0, 1) | [2, 2.5], E[Z] ~ 2.212 => E[X] / 1e308 ~ 1.212 (not 1.0!).
+    assert!(
+        (mean_scaled - 1.212).abs() < 0.03,
+        "S25 (R3): scaled mean={mean_scaled:.4} expected ~1.212 (overflow bug returned 1.0)"
+    );
 }

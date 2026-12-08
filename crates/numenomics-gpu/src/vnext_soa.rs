@@ -2680,12 +2680,27 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
     let quant_safe = gpu_spec
         .as_ref()
         .is_none_or(|s| f32_device_quantization_safe(s, q, &inv_mass, config));
-    let use_f32_forces = match config.force_precision {
+    let forces_fit_f32 = (0..d).all(|c| {
+        grad_cur.coord_slice(c).iter().all(|&g| {
+            if g.is_finite() {
+                #[allow(clippy::cast_possible_truncation)]
+                let g32 = g as f32;
+                g32.is_finite() && (g == 0.0 || g32 != 0.0)
+            } else {
+                true
+            }
+        })
+    });
+    let mut use_f32_forces = match config.force_precision {
         ForcePrecisionMode::Fp64 => false,
-        ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh => true,
+        ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh => quant_safe && forces_fit_f32,
         ForcePrecisionMode::Auto {
             integrator_err_budget,
-        } => quant_safe && allow_f32_forces(pred_roundoff_err, integrator_err_budget),
+        } => {
+            quant_safe
+                && forces_fit_f32
+                && allow_f32_forces(pred_roundoff_err, integrator_err_budget)
+        }
     };
 
     #[cfg(feature = "vulkan")]
@@ -2775,35 +2790,59 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
         if use_f32_forces {
             target.eval_grad_f32_soa(&q_prop, &mut grad_f32_buf);
             let stride = q_prop.stride();
-            for coord in 0..d {
-                let g32 = &grad_f32_buf[coord * stride..coord * stride + n];
-                let ps = p_prop.coord_slice_mut(coord);
-                for p in 0..n {
-                    ps[p] += half_eps * f64::from(g32[p]);
-                }
-            }
-            for lf in 0..l_steps {
-                for (coord, &im) in inv_mass.iter().enumerate() {
-                    let qs = q_prop.coord_slice_mut(coord);
-                    let ps = p_prop.coord_slice(coord);
-                    for p in 0..n {
-                        qs[p] += eps * im * ps[p];
-                    }
-                }
-                target.eval_grad_f32_soa(&q_prop, &mut grad_f32_buf);
-                let step_mult = if lf + 1 == l_steps { half_eps } else { eps };
+            let mut f32_overflow = (0..d).any(|c| {
+                grad_f32_buf[c * stride..c * stride + n]
+                    .iter()
+                    .any(|g| !g.is_finite())
+            });
+            if !f32_overflow {
                 for coord in 0..d {
                     let g32 = &grad_f32_buf[coord * stride..coord * stride + n];
                     let ps = p_prop.coord_slice_mut(coord);
                     for p in 0..n {
-                        ps[p] += step_mult * f64::from(g32[p]);
+                        ps[p] += half_eps * f64::from(g32[p]);
+                    }
+                }
+                for lf in 0..l_steps {
+                    for (coord, &im) in inv_mass.iter().enumerate() {
+                        let qs = q_prop.coord_slice_mut(coord);
+                        let ps = p_prop.coord_slice(coord);
+                        for p in 0..n {
+                            qs[p] += eps * im * ps[p];
+                        }
+                    }
+                    target.eval_grad_f32_soa(&q_prop, &mut grad_f32_buf);
+                    if (0..d).any(|c| {
+                        grad_f32_buf[c * stride..c * stride + n]
+                            .iter()
+                            .any(|g| !g.is_finite())
+                    }) {
+                        f32_overflow = true;
+                        break;
+                    }
+                    let step_mult = if lf + 1 == l_steps { half_eps } else { eps };
+                    for coord in 0..d {
+                        let g32 = &grad_f32_buf[coord * stride..coord * stride + n];
+                        let ps = p_prop.coord_slice_mut(coord);
+                        for p in 0..n {
+                            ps[p] += step_mult * f64::from(g32[p]);
+                        }
                     }
                 }
             }
-            // Exact endpoint potential evaluation for Metropolis–Hastings verification.
-            target.eval_soa(&q_prop, &mut lp_prop, &mut grad_prop);
-            total_grad_evals += n * (l_steps + 1);
-        } else {
+            if f32_overflow {
+                // Force cast overflowed f32 mid-rollout: downgrade permanently to f64 forces
+                // and replay this step cleanly from (q, momentum).
+                use_f32_forces = false;
+                q_prop.raw_slice_mut().copy_from_slice(q.raw_slice());
+                p_prop.raw_slice_mut().copy_from_slice(momentum.raw_slice());
+            } else {
+                // Exact endpoint potential evaluation for Metropolis–Hastings verification.
+                target.eval_soa(&q_prop, &mut lp_prop, &mut grad_prop);
+                total_grad_evals += n * (l_steps + 1);
+            }
+        }
+        if !use_f32_forces {
             // Pure f64 leapfrog.
             for coord in 0..d {
                 let gs = grad_cur.coord_slice(coord);

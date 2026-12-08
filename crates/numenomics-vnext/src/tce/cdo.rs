@@ -124,19 +124,22 @@ struct Chain {
     metric: Metric,
 }
 
+fn leapfrog_steps(eps: f64, jitter: f64) -> usize {
+    ((2.0 * jitter * QUARTER_PERIOD) / eps)
+        .ceil()
+        .clamp(1.0, 1024.0) as usize
+}
+
 fn x_half_step(
     target: &dyn MixedTarget,
     ch: &mut Chain,
     rng: &mut Substream,
     jitter: f64,
     adapt: bool,
-    max_leapfrog: Option<usize>,
+    fixed_leapfrog: Option<usize>,
 ) -> f64 {
     if ch.x.is_empty() {
         return 1.0;
-    }
-    if max_leapfrog == Some(0) {
-        return 0.0;
     }
     let cond = Conditioned::new(target, ch.k.clone());
     let pot = TargetPotential(&cond);
@@ -148,12 +151,7 @@ fn x_half_step(
     } else {
         ch.da.final_eps()
     };
-    let mut l = ((2.0 * jitter * QUARTER_PERIOD) / eps)
-        .ceil()
-        .clamp(1.0, 1024.0) as usize;
-    if let Some(cap) = max_leapfrog {
-        l = l.min(cap).max(1);
-    }
+    let l = fixed_leapfrog.unwrap_or_else(|| leapfrog_steps(eps, jitter));
     let o = hmc_transition(&pot, &cur, eps, l, &ch.metric, rng);
     if adapt {
         ch.da.update(o.accept_prob);
@@ -314,53 +312,56 @@ pub(crate) fn run_cdo_kinetic_budgeted(
         let mut acc_x = 0.0;
         let mut ord = (0, 0);
         let mut exhausted = false;
-        let min_discrete_cost: u64 = kinds
+        let max_discrete_cost: u64 = kinds
             .iter()
             .map(|k| match *k {
                 DiscreteKind::Ordinal { .. } => 2u64,
                 DiscreteKind::Categorical { k } => k as u64,
             })
             .sum();
-        let min_sweep_cost = min_discrete_cost + if d > 0 { 4 } else { 0 };
-        for it in 0..cfg.n_warmup + cfg.n_draws {
+        // Warmup sweeps: check remaining budget before each step; if warmup exhausts the
+        // budget we stop cleanly without entering production.
+        for it in 0..cfg.n_warmup {
+            let jit = van_der_corput(it as u64);
+            let l1 = if d > 0 {
+                leapfrog_steps(ch.da.eps(), jit)
+            } else {
+                0
+            };
+            let first_half_worst = if d > 0 { (1 + l1) as u64 } else { 0 };
             if let Some(cap) = chain_cap
-                && local_counter.total().saturating_add(min_sweep_cost) > cap
+                && local_counter
+                    .total()
+                    .saturating_add(first_half_worst)
+                    .saturating_add(max_discrete_cost)
+                    > cap
             {
                 exhausted = true;
                 break;
             }
-            let prod = it >= cfg.n_warmup;
-            let phase = if prod {
-                PhaseDomain::Production
-            } else {
-                PhaseDomain::Pilot
-            };
-            let mut rng =
-                sampling::stream(cfg.seed, phase, c as u64, StreamTag::Discrete, it as u64);
-            let jit = van_der_corput(it as u64);
-            let lf_cap = chain_cap.map(|cap| {
-                let rem = cap
-                    .saturating_sub(local_counter.total())
-                    .saturating_sub(min_discrete_cost + 2);
-                (rem / 2).max(1) as usize
-            });
-            let a1 = x_half_step(&counted, &mut ch, &mut rng, jit, !prod, lf_cap);
-            let (oa, ot) = ordinal_step(&counted, &kinds, &mut ch, &mut rng);
-            let mut scratch: Vec<Vec<f64>> = supports.iter().map(|s| vec![0.0; s.len()]).collect();
-            categorical_step(
-                &counted,
-                &kinds,
-                &mut ch,
-                &mut rng,
-                if prod { &mut rb } else { &mut scratch },
+            let mut rng = sampling::stream(
+                cfg.seed,
+                PhaseDomain::Pilot,
+                c as u64,
+                StreamTag::Discrete,
+                it as u64,
             );
-            let lf_cap2 = chain_cap.map(|cap| {
-                cap.saturating_sub(local_counter.total())
-                    .saturating_sub(1)
-                    .max(1) as usize
-            });
-            let a2 = x_half_step(&counted, &mut ch, &mut rng, 1.0 - jit, !prod, lf_cap2);
-            if !prod && d > 0 {
+            let _ = x_half_step(&counted, &mut ch, &mut rng, jit, true, Some(l1));
+            let _ = ordinal_step(&counted, &kinds, &mut ch, &mut rng);
+            let mut scratch: Vec<Vec<f64>> = supports.iter().map(|s| vec![0.0; s.len()]).collect();
+            categorical_step(&counted, &kinds, &mut ch, &mut rng, &mut scratch);
+            if d > 0 {
+                let l2 = leapfrog_steps(ch.da.eps(), 1.0 - jit);
+                let second_half_worst = (1 + l2) as u64;
+                if let Some(cap) = chain_cap
+                    && local_counter.total().saturating_add(second_half_worst) > cap
+                {
+                    exhausted = true;
+                    break;
+                }
+                let _ = x_half_step(&counted, &mut ch, &mut rng, 1.0 - jit, true, Some(l2));
+            }
+            if d > 0 {
                 if it >= cfg.n_warmup / 4 {
                     warm_x.push(ch.x.clone());
                 }
@@ -371,7 +372,43 @@ pub(crate) fn run_cdo_kinetic_budgeted(
                     ch.da = DualAveraging::new(e, HMC_OPTIMAL_ACCEPT);
                 }
             }
-            if prod {
+        }
+        // Production sweeps (`S30`): `final_eps` is frozen after warmup, so both half-step
+        // trajectory lengths `(l1, l2)` and the worst-case sweep cost depend strictly on
+        // `(final_eps, jit)` — completely independent of chain state, divergences, or
+        // ordinal boundary hits. Reserve worst-case cost monotonically before each sweep.
+        if !exhausted {
+            let final_eps = ch.da.final_eps();
+            let mut reserved = local_counter.total();
+            for prod_idx in 0..cfg.n_draws {
+                let it = cfg.n_warmup + prod_idx;
+                let jit = van_der_corput(it as u64);
+                let (l1, l2, hmc_worst) = if d > 0 {
+                    let l1 = leapfrog_steps(final_eps, jit);
+                    let l2 = leapfrog_steps(final_eps, 1.0 - jit);
+                    (l1, l2, ((1 + l1) + (1 + l2)) as u64)
+                } else {
+                    (0, 0, 0)
+                };
+                let sweep_worst = hmc_worst.saturating_add(max_discrete_cost);
+                if let Some(cap) = chain_cap {
+                    if reserved.saturating_add(sweep_worst) > cap {
+                        exhausted = true;
+                        break;
+                    }
+                    reserved += sweep_worst;
+                }
+                let mut rng = sampling::stream(
+                    cfg.seed,
+                    PhaseDomain::Production,
+                    c as u64,
+                    StreamTag::Discrete,
+                    it as u64,
+                );
+                let a1 = x_half_step(&counted, &mut ch, &mut rng, jit, false, Some(l1));
+                let (oa, ot) = ordinal_step(&counted, &kinds, &mut ch, &mut rng);
+                categorical_step(&counted, &kinds, &mut ch, &mut rng, &mut rb);
+                let a2 = x_half_step(&counted, &mut ch, &mut rng, 1.0 - jit, false, Some(l2));
                 acc_x += f64::midpoint(a1, a2);
                 ord.0 += oa;
                 ord.1 += ot;
@@ -432,4 +469,58 @@ pub(crate) fn run_cdo_kinetic_budgeted(
         },
         (evals_spent, budget_exhausted),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CdoConfig, run_cdo_kinetic_budgeted};
+    use crate::target::{DiscreteKind, MixedTarget};
+
+    struct MixedOrd;
+    impl MixedTarget for MixedOrd {
+        fn n_continuous(&self) -> usize {
+            1
+        }
+        fn discrete(&self) -> Vec<DiscreteKind> {
+            vec![DiscreteKind::Ordinal { lo: 0, hi: 2 }]
+        }
+        fn log_density_mixed(&self, x: &[f64], k: &[i64]) -> f64 {
+            let m = k[0] as f64 - 1.0;
+            -0.5 * (x[0] - m).powi(2)
+        }
+        fn log_density_grad_mixed(&self, x: &[f64], k: &[i64], grad: &mut [f64]) -> f64 {
+            let m = k[0] as f64 - 1.0;
+            grad[0] = -(x[0] - m);
+            -0.5 * (x[0] - m).powi(2)
+        }
+    }
+
+    /// S30 (R3): production trajectories must be completely invariant to remaining budget
+    /// (bit-identical to unbudgeted production whenever every sweep fits its reserved cost)
+    /// and never exceed a tight cap.
+    #[test]
+    fn production_sweeps_are_budget_invariant_and_capped() {
+        let cfg = CdoConfig {
+            chains: 2,
+            n_warmup: 20,
+            n_draws: 30,
+            seed: 30,
+        };
+        let (unbounded, (full_evals, full_ex)) =
+            run_cdo_kinetic_budgeted(&MixedOrd, &[0.0], &[0], &cfg, None).unwrap();
+        assert!(!full_ex);
+        // Tight budget that stops cleanly before finishing production:
+        let tight = (full_evals / 2).max(10);
+        let (_, (spent_tight, ex_tight)) =
+            run_cdo_kinetic_budgeted(&MixedOrd, &[0.0], &[0], &cfg, Some(tight)).unwrap();
+        assert!(ex_tight);
+        assert!(spent_tight <= tight, "spent {spent_tight} > {tight}");
+        // Generous budget that finishes all sweeps: must be bit-identical to unbounded.
+        let (bounded, (spent_ok, ex_ok)) =
+            run_cdo_kinetic_budgeted(&MixedOrd, &[0.0], &[0], &cfg, Some(full_evals * 3)).unwrap();
+        assert!(!ex_ok);
+        assert_eq!(spent_ok, full_evals);
+        assert_eq!(bounded.x, unbounded.x);
+        assert_eq!(bounded.k, unbounded.k);
+    }
 }

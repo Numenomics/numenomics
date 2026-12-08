@@ -713,6 +713,31 @@ fn sample_robert_right_tail(a: f64, b: f64, rng: &mut Substream) -> f64 {
     }
 }
 
+/// Compute `(bound - mu) / sigma` without intermediate overflow when `bound` and `mu`
+/// have large opposite signs (e.g. `mu = -1e308, sigma = 1e308, bound = 1e308 => 2.0`).
+#[inline]
+fn standardize_bound(bound: f64, mu: f64, sigma: f64) -> f64 {
+    let diff = bound - mu;
+    if diff.is_finite() {
+        diff / sigma
+    } else {
+        bound / sigma - mu / sigma
+    }
+}
+
+/// Reconstruct `mu + sigma * z` clamped to `[lo, hi]` using fused multiply-add so large
+/// canceling terms (e.g. `mu = -1e308, sigma = 1e308, z = 2.25`) do not overflow `sigma * z`.
+#[inline]
+fn reconstruct_from_z(mu: f64, sigma: f64, z: f64, lo: f64, hi: f64) -> f64 {
+    let x = sigma.mul_add(z, mu);
+    if x.is_finite() {
+        x.clamp(lo, hi)
+    } else {
+        let half = (0.5 * sigma).mul_add(z, 0.5 * mu);
+        (2.0 * half).clamp(lo, hi)
+    }
+}
+
 /// Exact tail-stable sampler for `X ~ N(mu, sigma^2)` truncated to `[lo, hi]` using `rng`.
 ///
 /// Uses inverse-CDF in the central region where `Phi(z_hi) - Phi(z_lo)` is well-conditioned,
@@ -729,8 +754,8 @@ pub fn sample_truncated_normal_1d_rng(
     if sigma <= 0.0 || !sigma.is_finite() || hi <= lo {
         return lo.clamp(lo, hi);
     }
-    let z_lo = (lo - mu) / sigma;
-    let z_hi = (hi - mu) / sigma;
+    let z_lo = standardize_bound(lo, mu, sigma);
+    let z_hi = standardize_bound(hi, mu, sigma);
     if z_lo.is_nan() || z_hi.is_nan() {
         return lo.clamp(lo, hi);
     }
@@ -738,15 +763,15 @@ pub fn sample_truncated_normal_1d_rng(
         return if z_lo.is_sign_positive() {
             lo
         } else if z_hi.is_infinite() && z_hi.is_sign_positive() {
-            (mu + sigma * rng.normal_f64()).clamp(lo, hi)
+            reconstruct_from_z(mu, sigma, rng.normal_f64(), lo, hi)
         } else if z_hi <= -5.0 {
             let z_draw = -sample_robert_right_tail(-z_hi, f64::INFINITY, rng);
-            (mu + sigma * z_draw).clamp(lo, hi)
+            reconstruct_from_z(mu, sigma, z_draw, lo, hi)
         } else {
             let cdf_b = norm_cdf_f64(z_hi);
             let prob = rng.uniform_f64() * cdf_b;
             let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
-            (mu + sigma * z_draw).clamp(lo, hi)
+            reconstruct_from_z(mu, sigma, z_draw, lo, hi)
         };
     }
     if z_hi.is_infinite() {
@@ -754,21 +779,21 @@ pub fn sample_truncated_normal_1d_rng(
             hi
         } else if z_lo >= 5.0 {
             let z_draw = sample_robert_right_tail(z_lo, f64::INFINITY, rng);
-            (mu + sigma * z_draw).clamp(lo, hi)
+            reconstruct_from_z(mu, sigma, z_draw, lo, hi)
         } else {
             let cdf_a = norm_cdf_f64(z_lo);
             let prob = cdf_a + rng.uniform_f64() * (1.0 - cdf_a);
             let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
-            (mu + sigma * z_draw).clamp(lo, hi)
+            reconstruct_from_z(mu, sigma, z_draw, lo, hi)
         };
     }
     if z_lo >= 5.0 {
         let z_draw = sample_robert_right_tail(z_lo, z_hi, rng);
-        return (mu + sigma * z_draw).clamp(lo, hi);
+        return reconstruct_from_z(mu, sigma, z_draw, lo, hi);
     }
     if z_hi <= -5.0 {
         let z_draw = -sample_robert_right_tail(-z_hi, -z_lo, rng);
-        return (mu + sigma * z_draw).clamp(lo, hi);
+        return reconstruct_from_z(mu, sigma, z_draw, lo, hi);
     }
     let cdf_a = norm_cdf_f64(z_lo);
     let cdf_b = norm_cdf_f64(z_hi);
@@ -776,15 +801,15 @@ pub fn sample_truncated_normal_1d_rng(
         let u = rng.uniform_f64();
         let prob = cdf_a + u * (cdf_b - cdf_a);
         let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
-        return (mu + sigma * z_draw).clamp(lo, hi);
+        return reconstruct_from_z(mu, sigma, z_draw, lo, hi);
     }
     if z_lo > 0.0 {
         let z_draw = sample_robert_right_tail(z_lo, z_hi, rng);
-        return (mu + sigma * z_draw).clamp(lo, hi);
+        return reconstruct_from_z(mu, sigma, z_draw, lo, hi);
     }
     if z_hi < 0.0 {
         let z_draw = -sample_robert_right_tail(-z_hi, -z_lo, rng);
-        return (mu + sigma * z_draw).clamp(lo, hi);
+        return reconstruct_from_z(mu, sigma, z_draw, lo, hi);
     }
     // Ultra-narrow interval straddling 0: uniform accept-reject with exp(-0.5 * z^2)
     let z_draw = loop {
@@ -793,7 +818,7 @@ pub fn sample_truncated_normal_1d_rng(
             break z;
         }
     };
-    (mu + sigma * z_draw).clamp(lo, hi)
+    reconstruct_from_z(mu, sigma, z_draw, lo, hi)
 }
 
 /// Sample `X ~ N(mu, sigma^2)` truncated to `[lo, hi]` given `u in (0, 1)`.
@@ -806,8 +831,8 @@ pub fn sample_truncated_normal_1d(mu: f64, sigma: f64, lo: f64, hi: f64, u: f64)
     if sigma <= 0.0 || !sigma.is_finite() || hi <= lo {
         return lo.clamp(lo, hi);
     }
-    let z_lo = (lo - mu) / sigma;
-    let z_hi = (hi - mu) / sigma;
+    let z_lo = standardize_bound(lo, mu, sigma);
+    let z_hi = standardize_bound(hi, mu, sigma);
     if !z_lo.is_finite() || !z_hi.is_finite() || z_lo >= 5.0 || z_hi <= -5.0 {
         let mut rng = Substream::new(
             u.to_bits(),
@@ -830,7 +855,7 @@ pub fn sample_truncated_normal_1d(mu: f64, sigma: f64, lo: f64, hi: f64, u: f64)
     }
     let prob = cdf_a + u * (cdf_b - cdf_a);
     let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
-    (mu + sigma * z_draw).clamp(lo, hi)
+    reconstruct_from_z(mu, sigma, z_draw, lo, hi)
 }
 
 /// Outward-rounded enclosure of `ln(int_{lo}^{hi} exp(a * x) dx)` for interval slope `a in a_iv`.
