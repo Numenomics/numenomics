@@ -3426,33 +3426,15 @@ mod tests {
             }
         }
 
-        // Strict total order: irreflexive, asymmetric, transitive, and comparable for distinct keys.
+        // Exhaustive check against construction order (-0.0 < +0.0 < 1.0 < +inf < +NaN, then coord)
+        // proves irreflexivity, asymmetry, totality, and transitivity simultaneously.
         for (i, a) in entries.iter().enumerate() {
-            assert!(!heap_entry_less(a, a), "irreflexivity violated for {a:?}");
             for (j, b) in entries.iter().enumerate() {
-                let ab = heap_entry_less(a, b);
-                let ba = heap_entry_less(b, a);
-                assert!(!(ab && ba), "asymmetry violated for {a:?} and {b:?}");
-                if i != j {
-                    assert!(
-                        ab ^ ba,
-                        "totality violated for distinct entries {a:?} and {b:?}"
-                    );
-                }
-                // Expected order matches construction order: -0.0 < +0.0 < 1.0 < +inf < +NaN, then coord.
                 assert_eq!(
-                    ab,
+                    heap_entry_less(a, b),
                     i < j,
                     "ordering mismatch at ({i}, {j}) for {a:?} vs {b:?}"
                 );
-                for c in &entries {
-                    if ab && heap_entry_less(b, c) {
-                        assert!(
-                            heap_entry_less(a, c),
-                            "transitivity violated for {a:?}, {b:?}, {c:?}"
-                        );
-                    }
-                }
             }
         }
     }

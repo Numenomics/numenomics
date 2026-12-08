@@ -489,7 +489,13 @@ fn isokinetic_kick_from_stats(
             if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
                 return f64::NAN;
             }
-            if perp_norm <= 1e-15 || a_half <= 0.0 || b_half <= 0.0 {
+            if perp_norm == 0.0 || a_half == 0.0 || b_half == 0.0 {
+                let exact_collinear = perp_norm == 0.0
+                    && (a_half == 0.0 || b_half == 0.0)
+                    && (0..dim).all(|i| u[i] - cos_angle * unit_force[i] == 0.0);
+                if !exact_collinear {
+                    return f64::NAN;
+                }
                 if cos_angle >= 0.0 {
                     u.copy_from_slice(unit_force);
                     delta
@@ -643,7 +649,13 @@ fn isokinetic_kick_from_stats(
         if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
             return f64::NAN;
         }
-        if perp_norm <= 1e-15 || a_half <= 0.0 || b_half <= 0.0 {
+        if perp_norm == 0.0 || a_half == 0.0 || b_half == 0.0 {
+            let exact_collinear = perp_norm == 0.0
+                && (a_half == 0.0 || b_half == 0.0)
+                && (0..dim).all(|i| u[i] - cos_angle * unit_force[i] == 0.0);
+            if !exact_collinear {
+                return f64::NAN;
+            }
             if cos_angle >= 0.0 {
                 u.copy_from_slice(unit_force);
                 (delta, norm_sq_slice(u))
@@ -4070,10 +4082,9 @@ mod tests {
     fn test_collinear_pole_kick_smooth_limit_for_delta_gt_one() {
         let delta = 5.0_f64;
         for dim in [4_usize, 20_usize] {
-            let raw: Vec<f64> = (0..dim).map(|i| (i + 1) as f64).collect();
-            let norm = norm_sq_slice(&raw).sqrt();
-            let e: Vec<f64> = raw.iter().map(|&v| v / norm).collect();
-            let force: Vec<f64> = e.iter().map(|&v| 2.5 * v).collect();
+            let mut e = vec![0.0_f64; dim];
+            e[0] = 1.0;
+            let force: Vec<f64> = e.iter().map(|&v| 2.0 * v).collect();
             let force_sq = norm_sq_slice(&force);
             let force_norm = force_sq.sqrt();
             let d_minus_1 = (dim - 1) as f64;
@@ -4126,6 +4137,26 @@ mod tests {
                     -want
                 );
             }
+
+            // Near-antiparallel non-collinear velocity u = (-1, 5e-16, 0, ...) with delta = 36
+            // must NOT snap to the pole; it must hit the rapidity guard and return NaN.
+            let mut u_near = vec![0.0_f64; dim];
+            u_near[0] = -1.0;
+            u_near[1] = 5e-16;
+            let eps_big = (36.0 * d_minus_1) / force_norm;
+            let dot_near = dot_slice(&force, &u_near);
+            let log_j_near = isokinetic_kick_from_stats(
+                &mut u_near,
+                &force,
+                &mut unit_force,
+                force_sq,
+                dot_near,
+                eps_big,
+            );
+            assert!(
+                log_j_near.is_nan(),
+                "dim={dim} near-antiparallel delta=36 kick must return NaN, got {log_j_near}"
+            );
         }
     }
 }
