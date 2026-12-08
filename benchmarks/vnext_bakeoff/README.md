@@ -13,9 +13,29 @@ Implements **Phase 2 / Workstream 3** of `docs/CASCADE_VNEXT_DESIGN.md` (§6 Fin
 - `targets.py` — 9 Ground-Truth Gauntlet targets with independent exact analytic/quadrature references (`eight_schools_centered`, `rosenbrock_20d`, `ill_cond_gauss_100d`, `neals_funnel_20d`, `bimodal_separated_20d`, `motorcycle_hsgp`, `birthdays_additive_gp`, `ddm_hierarchical`, `sbi_heavy_tail_cognitive`).
 - `run_colab_baselines.py` — Replicated (3-seed) baseline runner producing `results/baselines.json` and `results/baseline_report.md`.
 - `rust_v02_baseline/` — Standalone Rust harness invoking `numenomics_engine::run_cascade_parallel` (`CascadeConfig::default()`, v0.2) on the golden exact-reference targets.
-- `results/` — Captured Google Colab T4 empirical scoreboard (`baselines.json`, `baseline_report.md`).
+- `rust_vnext_bakeoff/` — Head-to-head Rust harness invoking **both** `numenomics_vnext::infer` (`Cascade vNext`) and `numenomics_engine::run_cascade_parallel` (`Cascade v0.2`) on the identical 7 golden & hard targets.
+- `score_vnext_bakeoff.py` — Input exporter (`prepare`) and Scoring-Contract evaluator (`score`) producing `results/vnext_vs_v02.json` and `results/vnext_vs_v02_report.md`.
+- `results/` — Captured Google Colab T4 empirical scoreboards (`baselines.json`, `baseline_report.md`, `vnext_vs_v02.json`, `vnext_vs_v02_report.md`).
 
 ## 1-Command Reproduction
+
+### Head-to-Head Rust `Cascade vNext` vs. `Cascade v0.2` Bake-Off (Phase 3)
+
+```bash
+# 1. Export deterministic target inputs (including ddm.mir fixture)
+python3 benchmarks/vnext_bakeoff/score_vnext_bakeoff.py prepare \
+  --out bakeoff_inputs.json \
+  --repo-root .
+
+# 2. Run both Cascade vNext and Cascade v0.2 in release mode
+cargo run --release --manifest-path benchmarks/vnext_bakeoff/rust_vnext_bakeoff/Cargo.toml -- \
+  bakeoff_inputs.json vnext_vs_v02_raw.json
+
+# 3. Score all 42 runs (7 targets x 2 engines x 3 seeds) through metrics.py
+python3 benchmarks/vnext_bakeoff/score_vnext_bakeoff.py score \
+  --raw-json vnext_vs_v02_raw.json \
+  --out-dir benchmarks/vnext_bakeoff/results
+```
 
 ### Local / Colab GPU (Python + Rust v0.2)
 
