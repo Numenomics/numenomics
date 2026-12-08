@@ -19,7 +19,7 @@ use crate::error::VNextError;
 use crate::num::{logsumexp, van_der_corput};
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
-use crate::target::{Conditioned, DiscreteKind, MixedTarget};
+use crate::target::{Conditioned, Counted, DiscreteKind, EvalCounter, MixedTarget};
 use crate::tce::hmc::{
     DualAveraging, HMC_OPTIMAL_ACCEPT, Metric, Point, QUARTER_PERIOD, TargetPotential,
     hmc_transition,
@@ -130,9 +130,13 @@ fn x_half_step(
     rng: &mut Substream,
     jitter: f64,
     adapt: bool,
+    max_leapfrog: Option<usize>,
 ) -> f64 {
     if ch.x.is_empty() {
         return 1.0;
+    }
+    if max_leapfrog == Some(0) {
+        return 0.0;
     }
     let cond = Conditioned::new(target, ch.k.clone());
     let pot = TargetPotential(&cond);
@@ -144,9 +148,12 @@ fn x_half_step(
     } else {
         ch.da.final_eps()
     };
-    let l = ((2.0 * jitter * QUARTER_PERIOD) / eps)
+    let mut l = ((2.0 * jitter * QUARTER_PERIOD) / eps)
         .ceil()
         .clamp(1.0, 1024.0) as usize;
+    if let Some(cap) = max_leapfrog {
+        l = l.min(cap).max(1);
+    }
     let o = hmc_transition(&pot, &cur, eps, l, &ch.metric, rng);
     if adapt {
         ch.da.update(o.accept_prob);
@@ -231,16 +238,50 @@ pub fn run_cdo_kinetic(
     k0: &[i64],
     cfg: &CdoConfig,
 ) -> Result<CdoOutput, VNextError> {
+    let (out, _) = run_cdo_kinetic_budgeted(target, x0, k0, cfg, None)?;
+    Ok(out)
+}
+
+/// Budgeted CDO-Kinetic returning `(output, evals_spent, budget_exhausted)`.
+///
+/// Splits the remaining evaluation budget deterministically across chains so serial and
+/// Rayon-parallel execution remain bit-identical while honoring `max_evals` (`S22`).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_cdo_kinetic_budgeted(
+    target: &dyn MixedTarget,
+    x0: &[f64],
+    k0: &[i64],
+    cfg: &CdoConfig,
+    max_evals: Option<u64>,
+) -> Result<(CdoOutput, (u64, bool)), VNextError> {
     let kinds = target.discrete();
     if x0.len() != target.n_continuous() || k0.len() != kinds.len() {
         return Err(VNextError::InvalidInput(
             "CDO initial state dimension mismatch".into(),
         ));
     }
+    let init_evals = u64::from(max_evals.is_none_or(|m| m > 0));
+    if max_evals == Some(0) {
+        let supports: Vec<Vec<i64>> = kinds.iter().map(DiscreteKind::values).collect();
+        let marginals: Vec<Vec<f64>> = supports.iter().map(|s| vec![0.0; s.len()]).collect();
+        return Ok((
+            CdoOutput {
+                x: vec![Vec::new(); cfg.chains.max(1)],
+                k: vec![Vec::new(); cfg.chains.max(1)],
+                marginals,
+                supports,
+                accept_x: 0.0,
+                accept_ordinal: 0.0,
+            },
+            (0, true),
+        ));
+    }
     if !target.log_density_mixed(x0, k0).is_finite() {
         return Err(VNextError::NoFinitePoint("CDO initial state".into()));
     }
     let d = x0.len();
+    let n_chains = cfg.chains.max(1);
+    let remaining_after_init = max_evals.map(|m| m.saturating_sub(init_evals));
     let supports: Vec<Vec<i64>> = kinds.iter().map(DiscreteKind::values).collect();
     type ChainOut = (
         Vec<Vec<f64>>,
@@ -248,8 +289,17 @@ pub fn run_cdo_kinetic(
         Vec<Vec<f64>>,
         f64,
         (usize, usize),
+        u64,
+        bool,
     );
-    let runs: Vec<ChainOut> = par_map(cfg.chains.max(1), |c| {
+    let runs: Vec<ChainOut> = par_map(n_chains, |c| {
+        let chain_cap = remaining_after_init.map(|rem| {
+            let base = rem / n_chains as u64;
+            let extra = u64::from((c as u64) < rem % n_chains as u64);
+            base + extra
+        });
+        let local_counter = EvalCounter::new();
+        let counted = Counted::new(target, &local_counter);
         let mut ch = Chain {
             x: x0.to_vec(),
             k: k0.to_vec(),
@@ -263,7 +313,22 @@ pub fn run_cdo_kinetic(
         let mut ks = Vec::with_capacity(cfg.n_draws);
         let mut acc_x = 0.0;
         let mut ord = (0, 0);
+        let mut exhausted = false;
+        let min_discrete_cost: u64 = kinds
+            .iter()
+            .map(|k| match *k {
+                DiscreteKind::Ordinal { .. } => 2u64,
+                DiscreteKind::Categorical { k } => k as u64,
+            })
+            .sum();
+        let min_sweep_cost = min_discrete_cost + if d > 0 { 4 } else { 0 };
         for it in 0..cfg.n_warmup + cfg.n_draws {
+            if let Some(cap) = chain_cap
+                && local_counter.total().saturating_add(min_sweep_cost) > cap
+            {
+                exhausted = true;
+                break;
+            }
             let prod = it >= cfg.n_warmup;
             let phase = if prod {
                 PhaseDomain::Production
@@ -273,17 +338,28 @@ pub fn run_cdo_kinetic(
             let mut rng =
                 sampling::stream(cfg.seed, phase, c as u64, StreamTag::Discrete, it as u64);
             let jit = van_der_corput(it as u64);
-            let a1 = x_half_step(target, &mut ch, &mut rng, jit, !prod);
-            let (oa, ot) = ordinal_step(target, &kinds, &mut ch, &mut rng);
+            let lf_cap = chain_cap.map(|cap| {
+                let rem = cap
+                    .saturating_sub(local_counter.total())
+                    .saturating_sub(min_discrete_cost + 2);
+                (rem / 2).max(1) as usize
+            });
+            let a1 = x_half_step(&counted, &mut ch, &mut rng, jit, !prod, lf_cap);
+            let (oa, ot) = ordinal_step(&counted, &kinds, &mut ch, &mut rng);
             let mut scratch: Vec<Vec<f64>> = supports.iter().map(|s| vec![0.0; s.len()]).collect();
             categorical_step(
-                target,
+                &counted,
                 &kinds,
                 &mut ch,
                 &mut rng,
                 if prod { &mut rb } else { &mut scratch },
             );
-            let a2 = x_half_step(target, &mut ch, &mut rng, 1.0 - jit, !prod);
+            let lf_cap2 = chain_cap.map(|cap| {
+                cap.saturating_sub(local_counter.total())
+                    .saturating_sub(1)
+                    .max(1) as usize
+            });
+            let a2 = x_half_step(&counted, &mut ch, &mut rng, 1.0 - jit, !prod, lf_cap2);
             if !prod && d > 0 {
                 if it >= cfg.n_warmup / 4 {
                     warm_x.push(ch.x.clone());
@@ -303,16 +379,20 @@ pub fn run_cdo_kinetic(
                 ks.push(ch.k.clone());
             }
         }
-        (xs, ks, rb, acc_x, ord)
+        (xs, ks, rb, acc_x, ord, local_counter.total(), exhausted)
     });
     let mut marginals: Vec<Vec<f64>> = supports.iter().map(|s| vec![0.0; s.len()]).collect();
     let n_total: usize = runs.iter().map(|r| r.1.len()).sum();
     let mut acc_x = 0.0;
     let mut ord = (0usize, 0usize);
-    for (_, ks, rb, ax, o) in &runs {
+    let mut evals_spent = init_evals;
+    let mut budget_exhausted = false;
+    for (_, ks, rb, ax, o, ev, ex) in &runs {
         acc_x += ax;
         ord.0 += o.0;
         ord.1 += o.1;
+        evals_spent += ev;
+        budget_exhausted |= *ex;
         for (j, kind) in kinds.iter().enumerate() {
             match kind {
                 DiscreteKind::Categorical { .. } => {
@@ -336,12 +416,20 @@ pub fn run_cdo_kinetic(
             }
         }
     }
-    Ok(CdoOutput {
-        x: runs.iter().map(|r| r.0.clone()).collect(),
-        k: runs.into_iter().map(|r| r.1).collect(),
-        marginals,
-        supports,
-        accept_x: acc_x / n_total.max(1) as f64,
-        accept_ordinal: ord.0 as f64 / ord.1.max(1) as f64,
-    })
+    if let Some(cap) = max_evals
+        && evals_spent > cap
+    {
+        budget_exhausted = true;
+    }
+    Ok((
+        CdoOutput {
+            x: runs.iter().map(|r| r.0.clone()).collect(),
+            k: runs.into_iter().map(|r| r.1).collect(),
+            marginals,
+            supports,
+            accept_x: acc_x / n_total.max(1) as f64,
+            accept_ordinal: ord.0 as f64 / ord.1.max(1) as f64,
+        },
+        (evals_spent, budget_exhausted),
+    ))
 }

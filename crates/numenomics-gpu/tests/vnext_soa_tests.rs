@@ -789,4 +789,108 @@ fn s18_wgpu_device_execution_parity_against_cpu_soa() {
         // Categorical resampling still uses all K candidates (slot 0 dominates with exp(5) >> 3).
         assert_eq!(gpu_sel_cond[b], 0);
     }
+
+    // 4. S24: Conditional WGSL CSIR with all -inf fresh candidates must return -inf (not NaN)
+    //    and transition validly to slot 0 (incumbent).
+    let mut props_inf = SoaParticleBuffer::with_default_align(1, 3).expect("props_inf");
+    props_inf.set(0, 0, 7.5);
+    props_inf.set(0, 1, -2.0);
+    props_inf.set(0, 2, 3.0);
+    let lw_inf = vec![0.0_f64, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let (lz_inf, sel_inf, rb_inf) =
+        run_batched_block_csir_wgpu_reduction(&props_inf, &lw_inf, &[0.5], 1, 3, true)
+            .expect("WGSL all-neg-inf conditional CSIR");
+    assert!(
+        lz_inf[0].is_infinite() && lz_inf[0].is_sign_negative(),
+        "S24: all -inf fresh weights must yield -inf log_z, got {}",
+        lz_inf[0]
+    );
+    assert_eq!(sel_inf[0], 0);
+    assert!((rb_inf[0] - 7.5_f32).abs() < 1e-5);
+
+    // 5. S26: step_offset 0 vs (1u64 << 32) must use distinct GPU Philox streams.
+    let mut q_off0 = SoaParticleBuffer::with_default_align(4, 64).expect("q_off0");
+    let mut p_off0 = SoaParticleBuffer::with_default_align(4, 64).expect("p_off0");
+    let mut q_off_hi = q_off0.clone();
+    let mut p_off_hi = p_off0.clone();
+    let cfg_off0 = CheesHmcSoaConfig {
+        n_steps: 12,
+        n_leapfrog: 4,
+        step_size: 0.15,
+        momentum_persistence: 0.0,
+        halton_jitter: false,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+        seed: 2626,
+        step_offset: 0,
+    };
+    let cfg_off_hi = CheesHmcSoaConfig {
+        step_offset: 1_u64 << 32,
+        ..cfg_off0.clone()
+    };
+    let r0 = run_persistent_chees_hmc_soa(&gauss, &mut q_off0, &mut p_off0, &cfg_off0)
+        .expect("offset 0");
+    let rhi = run_persistent_chees_hmc_soa(&gauss, &mut q_off_hi, &mut p_off_hi, &cfg_off_hi)
+        .expect("offset 2^32");
+    assert!(r0.executed_on_device && rhi.executed_on_device);
+    let max_diff = q_off0
+        .raw_slice()
+        .iter()
+        .zip(q_off_hi.raw_slice())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff > 1e-3,
+        "S26: step_offset 0 and 2^32 must not collide on GPU (max_diff={max_diff})"
+    );
+}
+
+#[test]
+fn s18_large_offset_gaussian_preserves_precision() {
+    // N(10^8, 1): adjacent f32 values at 10^8 are 8.0 apart, so f32 state quantization
+    // would stall ordinary leapfrog drifts; runner must fall back to f64 precision.
+    let target = AnisotropicGaussianTarget {
+        mean: vec![1e8],
+        inv_var: vec![1.0],
+    };
+    for mode in [
+        ForcePrecisionMode::Auto {
+            integrator_err_budget: 0.05,
+        },
+        ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+    ] {
+        let n_particles = 128;
+        let mut q = SoaParticleBuffer::with_default_align(1, n_particles).expect("q");
+        let mut p = SoaParticleBuffer::with_default_align(1, n_particles).expect("p");
+        for i in 0..n_particles {
+            q.set(0, i, 1e8 + 0.25);
+        }
+        let cfg = CheesHmcSoaConfig {
+            n_steps: 120,
+            n_leapfrog: 6,
+            step_size: 0.2,
+            momentum_persistence: 0.0,
+            halton_jitter: true,
+            inv_mass_diag: Vec::new(),
+            force_precision: mode,
+            seed: 1808,
+            step_offset: 0,
+        };
+        let res = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &cfg).expect("N(1e8, 1)");
+        assert!(
+            !res.executed_on_device,
+            "S18: N(1e8, 1) must fall back off f32 WGSL state path"
+        );
+        assert!(res.accept_rate > 0.8);
+        assert!(
+            (res.final_means[0] - 1e8).abs() < 0.25,
+            "S18: N(1e8, 1) mean={} (expected ~1e8)",
+            res.final_means[0]
+        );
+        assert!(
+            (res.final_vars[0] - 1.0).abs() < 0.35,
+            "S18: N(1e8, 1) var={} (expected ~1.0; stalled f32 would be ~0)",
+            res.final_vars[0]
+        );
+    }
 }

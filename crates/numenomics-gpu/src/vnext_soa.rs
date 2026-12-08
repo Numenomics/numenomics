@@ -856,7 +856,7 @@ struct HmcParams {
     n_leapfrog: u32,
     key0: u32,
     key1: u32,
-    step_offset: u32,
+    step_offset_lo: u32,
     step_size: f32,
     rho: f32,
     sqrt_one_minus_rho2: f32,
@@ -864,7 +864,7 @@ struct HmcParams {
     target_kind: u32,
     param_a: f32,
     param_b: f32,
-    _pad: u32,
+    step_offset_hi: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: HmcParams;
@@ -911,15 +911,26 @@ fn u32_to_open_uniform(w: u32) -> f32 {
     return (f32(w >> 8u) + 0.5f) * 5.960464477539063e-8f;
 }
 
-fn halton_base2(idx_in: u32) -> f32 {
-    var idx = idx_in;
+fn halton_base2_u64(lo_in: u32, hi_in: u32) -> f32 {
+    var lo = lo_in;
+    var hi = hi_in;
     var f: f32 = 0.5f;
     var r: f32 = 0.0f;
-    while (idx > 0u) {
-        if ((idx & 1u) == 1u) {
+    for (var bit: u32 = 0u; bit < 32u; bit = bit + 1u) {
+        if ((lo & 1u) == 1u) {
             r = r + f;
         }
-        idx = idx >> 1u;
+        lo = lo >> 1u;
+        f = f * 0.5f;
+        if (lo == 0u && hi == 0u) {
+            return r;
+        }
+    }
+    while (hi > 0u) {
+        if ((hi & 1u) == 1u) {
+            r = r + f;
+        }
+        hi = hi >> 1u;
         f = f * 0.5f;
     }
     return r;
@@ -1047,10 +1058,15 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     let two_pi: f32 = 6.283185307179586f;
 
     for (var s: u32 = 0u; s < params.n_steps; s = s + 1u) {
-        let step_id = params.step_offset + s;
+        let step_lo = params.step_offset_lo + s;
+        let step_carry = select(0u, 1u, step_lo < params.step_offset_lo);
+        let step_hi = params.step_offset_hi + step_carry;
         var l_steps: u32 = params.n_leapfrog;
         if (params.halton_jitter != 0u && params.n_leapfrog > 1u) {
-            let h = halton_base2(step_id + 1u);
+            let h_lo = step_lo + 1u;
+            let h_carry = select(0u, 1u, h_lo < step_lo);
+            let h_hi = step_hi + h_carry;
+            let h = halton_base2_u64(h_lo, h_hi);
             l_steps = clamp(u32(ceil(h * f32(params.n_leapfrog))), 1u, params.n_leapfrog);
         }
 
@@ -1060,7 +1076,7 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
         var kin0 = vec2<f32>(0.0f, 0.0f);
         var d: u32 = 0u;
         while (d < params.dim) {
-            let rnd = philox4x32_10(vec4<u32>(lane, step_id, 0u, pid), vec2<u32>(params.key0, params.key1));
+            let rnd = philox4x32_10(vec4<u32>(lane, step_lo, step_hi, pid), vec2<u32>(params.key0, params.key1));
             lane = lane + 1u;
             let u1 = u32_to_open_uniform(rnd.x);
             let u2 = u32_to_open_uniform(rnd.y);
@@ -1112,7 +1128,7 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         // 3. Exact Dekker double-float Metropolis-Hastings accept/reject (no f32 comparison!).
         let dh_df = df_sub(h0, h1);
-        let mh_rnd = philox4x32_10(vec4<u32>(0xFFFFu, step_id, 1u, pid), vec2<u32>(params.key0, params.key1));
+        let mh_rnd = philox4x32_10(vec4<u32>(0xFFFFFFFFu, step_lo, step_hi, pid), vec2<u32>(params.key0, params.key1));
         let u_mh = u32_to_open_uniform(mh_rnd.x);
         let log_u_df = vec2<f32>(log(u_mh), 0.0f);
         let do_accept = df_lt(log_u_df, dh_df);
@@ -1226,52 +1242,79 @@ fn batched_block_csir_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // 1. Numerically stable max log-weight and partition sum across all K candidates
     //    for exact CSIR categorical resampling and Rao-Blackwellized moments.
+    let neg_max_f32: f32 = -3.4028234e38f;
     var max_lw = log_weights[base];
     for (var k: u32 = 1u; k < k_count; k = k + 1u) {
         max_lw = max(max_lw, log_weights[base + k]);
     }
     var sum_w: f32 = 0.0f;
-    for (var k: u32 = 0u; k < k_count; k = k + 1u) {
-        sum_w = sum_w + exp(log_weights[base + k] - max_lw);
+    if (max_lw >= neg_max_f32) {
+        for (var k: u32 = 0u; k < k_count; k = k + 1u) {
+            let lw = log_weights[base + k];
+            if (lw >= neg_max_f32) {
+                sum_w = sum_w + exp(lw - max_lw);
+            }
+        }
     }
 
     // 2. Unbiased block evidence log Z_hat_i: in conditional mode (incumbent at slot 0),
     //    average strictly over the K - 1 fresh candidates (slots 1..K); in unconditional
     //    mode, average over all K fresh candidates (slots 0..K).
+    //    When all fresh candidates have -inf log-weight, return -inf directly without NaN.
     let ev_start: u32 = select(0u, 1u, params.is_conditional != 0u);
     let ev_count: u32 = k_count - ev_start;
     var max_ev = log_weights[base + ev_start];
     for (var k: u32 = ev_start + 1u; k < k_count; k = k + 1u) {
         max_ev = max(max_ev, log_weights[base + k]);
     }
-    var sum_ev: f32 = 0.0f;
-    for (var k: u32 = ev_start; k < k_count; k = k + 1u) {
-        sum_ev = sum_ev + exp(log_weights[base + k] - max_ev);
+    if (max_ev < neg_max_f32) {
+        out_log_z[bid] = max_ev;
+    } else {
+        var sum_ev: f32 = 0.0f;
+        for (var k: u32 = ev_start; k < k_count; k = k + 1u) {
+            let lw = log_weights[base + k];
+            if (lw >= neg_max_f32) {
+                sum_ev = sum_ev + exp(lw - max_ev);
+            }
+        }
+        out_log_z[bid] = max_ev + log(sum_ev) - log(f32(ev_count));
     }
-    out_log_z[bid] = max_ev + log(sum_ev) - log(f32(ev_count));
 
     // 3. Categorical transition resampling over all K candidates.
-    let threshold = uniform_draws[bid] * sum_w;
-    var acc: f32 = 0.0f;
-    var chosen: u32 = k_count - 1u;
-    var picked: bool = false;
-    for (var k: u32 = 0u; k < k_count; k = k + 1u) {
-        acc = acc + exp(log_weights[base + k] - max_lw);
-        if (!picked && acc >= threshold) {
-            chosen = k;
-            picked = true;
+    var chosen: u32 = 0u;
+    if (sum_w > 0.0f) {
+        let threshold = uniform_draws[bid] * sum_w;
+        var acc: f32 = 0.0f;
+        chosen = k_count - 1u;
+        var picked: bool = false;
+        for (var k: u32 = 0u; k < k_count; k = k + 1u) {
+            let lw = log_weights[base + k];
+            if (lw >= neg_max_f32) {
+                acc = acc + exp(lw - max_lw);
+            }
+            if (!picked && acc >= threshold) {
+                chosen = k;
+                picked = true;
+            }
         }
     }
     out_selected_idx[bid] = chosen;
 
     // 4. Rao-Blackwellized posterior mean accumulation across all K candidates.
-    let inv_sum_w = 1.0f / sum_w;
     for (var d: u32 = 0u; d < params.block_dim; d = d + 1u) {
         var mu: f32 = 0.0f;
         let row = d * params.stride;
-        for (var k: u32 = 0u; k < k_count; k = k + 1u) {
-            let w = exp(log_weights[base + k] - max_lw) * inv_sum_w;
-            mu = mu + w * proposals_soa[row + base + k];
+        if (sum_w > 0.0f) {
+            let inv_sum_w = 1.0f / sum_w;
+            for (var k: u32 = 0u; k < k_count; k = k + 1u) {
+                let lw = log_weights[base + k];
+                if (lw >= neg_max_f32) {
+                    let w = exp(lw - max_lw) * inv_sum_w;
+                    mu = mu + w * proposals_soa[row + base + k];
+                }
+            }
+        } else {
+            mu = proposals_soa[row + base];
         }
         out_rb_mean_soa[d * params.n_blocks + bid] = mu;
     }
@@ -1561,6 +1604,111 @@ fn bytes_to_u32_vec(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// Precision check for `f32` device state & target quantization (`S18`):
+/// returns `true` iff `f32` representation of states, target parameters, and step
+/// scales retains at least `sqrt(f32::EPSILON)` sub-step and target-scale resolution
+/// so leapfrog drifts never quantize away (e.g. `N(10^8, 1)` falls back cleanly to `f64`).
+#[allow(clippy::cast_possible_truncation)]
+fn f32_ulp_at(x: f64) -> f64 {
+    let ax = x.abs();
+    if !ax.is_finite() {
+        return f64::INFINITY;
+    }
+    if ax == 0.0 {
+        return f64::from(f32::MIN_POSITIVE);
+    }
+    let f = ax as f32;
+    if !f.is_finite() {
+        return f64::INFINITY;
+    }
+    (f64::from(f.next_up()) - f64::from(f)).abs()
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn f32_device_quantization_safe(
+    spec: &GpuSoaTargetSpec,
+    q: &SoaParticleBuffer,
+    inv_mass: &[f64],
+    config: &CheesHmcSoaConfig,
+) -> bool {
+    let sqrt_eps = f64::from(f32::EPSILON).sqrt();
+    let eps = config.step_size;
+    let eps32 = eps as f32;
+    if !eps.is_finite()
+        || eps <= 0.0
+        || !eps32.is_finite()
+        || eps32 <= 0.0
+        || (eps - f64::from(eps32)).abs() > sqrt_eps * eps
+    {
+        return false;
+    }
+    let d = q.dim();
+    for j in 0..d {
+        let inv_mass_j = inv_mass[j];
+        let inv_mass_f32 = inv_mass_j as f32;
+        if !inv_mass_j.is_finite()
+            || inv_mass_j <= 0.0
+            || !inv_mass_f32.is_finite()
+            || inv_mass_f32 <= 0.0
+            || (inv_mass_j - f64::from(inv_mass_f32)).abs() > sqrt_eps * inv_mass_j
+        {
+            return false;
+        }
+        let drift_scale = eps * inv_mass_j.sqrt();
+        let max_q = q
+            .coord_slice(j)
+            .iter()
+            .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        if !max_q.is_finite() {
+            return false;
+        }
+        match spec {
+            GpuSoaTargetSpec::AnisotropicGaussian { mean, inv_var } => {
+                let mean_j = mean[j];
+                let inv_var_j = inv_var[j];
+                let mean_f32 = mean_j as f32;
+                let inv_var_f32 = inv_var_j as f32;
+                if !mean_j.is_finite()
+                    || !inv_var_j.is_finite()
+                    || inv_var_j <= 0.0
+                    || !mean_f32.is_finite()
+                    || !inv_var_f32.is_finite()
+                    || inv_var_f32 <= 0.0
+                    || (inv_var_j - f64::from(inv_var_f32)).abs() > sqrt_eps * inv_var_j
+                {
+                    return false;
+                }
+                let sigma = (1.0 / inv_var_j).sqrt();
+                let tol = sqrt_eps * drift_scale.min(sigma);
+                let ref_scale = max_q.max(mean_j.abs());
+                if f32_ulp_at(ref_scale) > tol || (mean_j - f64::from(mean_f32)).abs() > tol {
+                    return false;
+                }
+            }
+            GpuSoaTargetSpec::Rosenbrock { a, b } => {
+                let shift_f32 = *a as f32;
+                let curv_f32 = *b as f32;
+                if !a.is_finite()
+                    || !b.is_finite()
+                    || *b <= 0.0
+                    || !shift_f32.is_finite()
+                    || !curv_f32.is_finite()
+                    || curv_f32 <= 0.0
+                    || (*a - f64::from(shift_f32)).abs() > sqrt_eps * drift_scale
+                    || (*b - f64::from(curv_f32)).abs() > sqrt_eps * b.abs().max(1.0)
+                {
+                    return false;
+                }
+                let ref_scale = max_q.max(a.abs()).max(a * a);
+                if f32_ulp_at(ref_scale) > sqrt_eps * drift_scale {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Execute [`PERSISTENT_CHEES_HMC_SOA_WGSL`] directly on a real Vulkan `wgpu` device,
 /// reading back `q`, `momentum`, and `accept_counts`.
 #[cfg(feature = "vulkan")]
@@ -1578,6 +1726,9 @@ fn try_run_persistent_chees_hmc_wgpu(
     config: &CheesHmcSoaConfig,
     pred_roundoff_err: f64,
 ) -> Option<Result<CheesHmcSoaResult, GpuError>> {
+    if !f32_device_quantization_safe(spec, q, inv_mass, config) {
+        return None;
+    }
     let (_adapter_name, device, queue) = get_or_init_vulkan_soa_device()?;
 
     let d = q.dim();
@@ -1589,20 +1740,27 @@ fn try_run_persistent_chees_hmc_wgpu(
         (1.0 - config.momentum_persistence * config.momentum_persistence).sqrt() as f32;
 
     let (target_kind, param_a, param_b, mean_f32, inv_var_f32) = match spec {
-        GpuSoaTargetSpec::AnisotropicGaussian { mean, inv_var } => {
-            (0_u32, 0.0_f32, 0.0_f32, mean.clone(), inv_var.clone())
-        }
+        GpuSoaTargetSpec::AnisotropicGaussian { mean, inv_var } => (
+            0_u32,
+            0.0_f32,
+            0.0_f32,
+            mean.iter().map(|&v| v as f32).collect(),
+            inv_var.iter().map(|&v| v as f32).collect(),
+        ),
         GpuSoaTargetSpec::Rosenbrock { a, b } => (
             1_u32,
-            *a,
-            *b,
+            *a as f32,
+            *b as f32,
             vec![0.0_f32; d.max(1)],
             vec![1.0_f32; d.max(1)],
         ),
     };
     let inv_mass_f32: Vec<f32> = inv_mass.iter().map(|&v| v as f32).collect();
 
-    // Pack HmcParams (16 x 4 = 64 bytes) matching WGSL struct layout exactly.
+    // Pack HmcParams (16 x 4 = 64 bytes) matching WGSL struct layout exactly,
+    // including both 32-bit words of the 64-bit `step_offset` (`S26`).
+    let step_offset_lo = config.step_offset as u32;
+    let step_offset_hi = (config.step_offset >> 32) as u32;
     let mut uniform_bytes = Vec::with_capacity(64);
     uniform_bytes.extend_from_slice(&(n as u32).to_ne_bytes());
     uniform_bytes.extend_from_slice(&(d as u32).to_ne_bytes());
@@ -1611,7 +1769,7 @@ fn try_run_persistent_chees_hmc_wgpu(
     uniform_bytes.extend_from_slice(&(config.n_leapfrog as u32).to_ne_bytes());
     uniform_bytes.extend_from_slice(&phase_key[0].to_ne_bytes());
     uniform_bytes.extend_from_slice(&phase_key[1].to_ne_bytes());
-    uniform_bytes.extend_from_slice(&(config.step_offset as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&step_offset_lo.to_ne_bytes());
     uniform_bytes.extend_from_slice(&(config.step_size as f32).to_ne_bytes());
     uniform_bytes.extend_from_slice(&rho.to_ne_bytes());
     uniform_bytes.extend_from_slice(&sqrt_one_minus_rho2.to_ne_bytes());
@@ -1619,7 +1777,7 @@ fn try_run_persistent_chees_hmc_wgpu(
     uniform_bytes.extend_from_slice(&target_kind.to_ne_bytes());
     uniform_bytes.extend_from_slice(&param_a.to_ne_bytes());
     uniform_bytes.extend_from_slice(&param_b.to_ne_bytes());
-    uniform_bytes.extend_from_slice(&0_u32.to_ne_bytes());
+    uniform_bytes.extend_from_slice(&step_offset_hi.to_ne_bytes());
 
     let q_bytes = f32_slice_as_bytes(&q.to_f32_soa());
     let p_bytes = f32_slice_as_bytes(&momentum.to_f32_soa());
@@ -2042,17 +2200,17 @@ pub fn run_batched_block_csir_wgpu_reduction(
 pub enum GpuSoaTargetSpec {
     /// Diagonal anisotropic Gaussian (`target_kind = 0`).
     AnisotropicGaussian {
-        /// Target mean vector (`len == dim`).
-        mean: Vec<f32>,
-        /// Diagonal precision vector (`len == dim`).
-        inv_var: Vec<f32>,
+        /// Target mean vector (`len == dim`) in full `f64` for quantization gating.
+        mean: Vec<f64>,
+        /// Diagonal precision vector (`len == dim`) in full `f64` for quantization gating.
+        inv_var: Vec<f64>,
     },
     /// Coupled-pair hybrid Rosenbrock (`target_kind = 1`).
     Rosenbrock {
         /// Location parameter `a`.
-        a: f32,
+        a: f64,
         /// Banana curvature parameter `b`.
-        b: f32,
+        b: f64,
     },
 }
 
@@ -2112,11 +2270,10 @@ impl SoaTarget for AnisotropicGaussianTarget {
         self.mean.len()
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn gpu_target_spec(&self) -> Option<GpuSoaTargetSpec> {
         Some(GpuSoaTargetSpec::AnisotropicGaussian {
-            mean: self.mean.iter().map(|&v| v as f32).collect(),
-            inv_var: self.inv_var.iter().map(|&v| v as f32).collect(),
+            mean: self.mean.clone(),
+            inv_var: self.inv_var.clone(),
         })
     }
 
@@ -2149,13 +2306,12 @@ impl SoaTarget for AnisotropicGaussianTarget {
         let n = q.n_particles();
         let stride = q.stride();
         for coord in 0..self.dim() {
-            let mu = self.mean[coord] as f32;
-            let iv = self.inv_var[coord] as f32;
+            let mu = self.mean[coord];
+            let iv = self.inv_var[coord];
             let qs = q.coord_slice(coord);
             let row = &mut grad_f32_out[coord * stride..coord * stride + n];
             for p in 0..n {
-                let q32 = qs[p] as f32;
-                row[p] = -iv * (q32 - mu);
+                row[p] = (-iv * (qs[p] - mu)) as f32;
             }
         }
     }
@@ -2206,12 +2362,11 @@ impl SoaTarget for RosenbrockTarget {
         self.dim
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     fn gpu_target_spec(&self) -> Option<GpuSoaTargetSpec> {
         if self.dim >= 2 && self.dim.is_multiple_of(2) {
             Some(GpuSoaTargetSpec::Rosenbrock {
-                a: self.a as f32,
-                b: self.b as f32,
+                a: self.a,
+                b: self.b,
             })
         } else {
             None
@@ -2253,8 +2408,8 @@ impl SoaTarget for RosenbrockTarget {
     fn eval_grad_f32_soa(&self, q: &SoaParticleBuffer, grad_f32_out: &mut [f32]) {
         let n_particles = q.n_particles();
         let stride = q.stride();
-        let shift_a = self.a as f32;
-        let curv_b = self.b as f32;
+        let shift_a = self.a;
+        let curv_b = self.b;
         for pair in (0..self.dim).step_by(2) {
             let x0 = q.coord_slice(pair);
             let x1 = q.coord_slice(pair + 1);
@@ -2262,12 +2417,12 @@ impl SoaTarget for RosenbrockTarget {
             let g0 = &mut left[pair * stride..pair * stride + n_particles];
             let g1 = &mut right[..n_particles];
             for pid in 0..n_particles {
-                let first = x0[pid] as f32;
-                let second = x1[pid] as f32;
+                let first = x0[pid];
+                let second = x1[pid];
                 let r1 = shift_a - first;
                 let r2 = second - first * first;
-                g0[pid] = 2.0_f32 * r1 + 4.0_f32 * curv_b * first * r2;
-                g1[pid] = -2.0_f32 * curv_b * r2;
+                g0[pid] = (2.0 * r1 + 4.0 * curv_b * first * r2) as f32;
+                g1[pid] = (-2.0 * curv_b * r2) as f32;
             }
         }
     }
@@ -2521,17 +2676,22 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
     let pred_roundoff_err =
         estimate_f32_roundoff_energy_err(d, config.n_leapfrog, config.step_size, grad_rms);
 
+    let gpu_spec = target.gpu_target_spec();
+    let quant_safe = gpu_spec
+        .as_ref()
+        .is_none_or(|s| f32_device_quantization_safe(s, q, &inv_mass, config));
     let use_f32_forces = match config.force_precision {
         ForcePrecisionMode::Fp64 => false,
         ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh => true,
         ForcePrecisionMode::Auto {
             integrator_err_budget,
-        } => allow_f32_forces(pred_roundoff_err, integrator_err_budget),
+        } => quant_safe && allow_f32_forces(pred_roundoff_err, integrator_err_budget),
     };
 
     #[cfg(feature = "vulkan")]
     if use_f32_forces
-        && let Some(spec) = target.gpu_target_spec()
+        && quant_safe
+        && let Some(spec) = gpu_spec
         && let Some(device_res) = try_run_persistent_chees_hmc_wgpu(
             &spec,
             q,

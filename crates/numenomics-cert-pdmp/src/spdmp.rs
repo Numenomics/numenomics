@@ -480,10 +480,17 @@ impl EngineState {
             .unwrap_or_else(|| vec![0.0; d]);
         assert_eq!(x.len(), d, "init_x length mismatch");
 
+        let zeros = vec![0.0_f64; d];
+        let init_view = LazyCoordView {
+            x: &x,
+            v: &zeros,
+            last_t: &zeros,
+            t_now: 0.0,
+        };
         let mut v = vec![0.0_f64; d];
         for i in 0..d {
             let s_i = oracle.velocity_scale(i);
-            if x[i] == 0.0 {
+            if x[i] == 0.0 && oracle.sticky_rate_lazy(i, &init_view) > 0.0 {
                 v[i] = 0.0;
             } else if let Some(ref signs) = config.init_sign {
                 v[i] = if signs[i] >= 0.0 { s_i } else { -s_i };
@@ -1778,7 +1785,10 @@ pub struct StickyBpsResult {
     pub posterior_means: Vec<f64>,
     /// Posterior second moments `E[x_i^2]`.
     pub posterior_second_moments: Vec<f64>,
-    /// Total reflection proposals.
+    /// Total processed events counted against `config.max_events` (accepted reflections,
+    /// rejected thinning proposals, horizon refreshes, velocity refreshes, sticks, and unsticks).
+    pub n_events: u64,
+    /// Total accepted reflection events.
     pub n_reflections: u64,
     /// Total refreshment events.
     pub n_refreshes: u64,
@@ -1799,8 +1809,13 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
     let mut x = config.init_x.clone().unwrap_or_else(|| vec![0.1; d]);
     let mut v = vec![0.0; d];
     for i in 0..d {
-        if x[i] != 0.0 {
-            v[i] = rng.normal_f64();
+        let kappa = target.sticky_rate(i, &x);
+        if x[i] != 0.0 || kappa <= 0.0 {
+            let mut vi = rng.normal_f64();
+            if vi == 0.0 {
+                vi = 1.0;
+            }
+            v[i] = vi;
         }
     }
 
@@ -1996,6 +2011,7 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
         inclusion_probs: sum_active_t.iter().map(|&t| t / eff_t).collect(),
         posterior_means: sum_x.iter().map(|&s| s / eff_t).collect(),
         posterior_second_moments: sum_x2.iter().map(|&s| s / eff_t).collect(),
+        n_events,
         n_reflections,
         n_refreshes,
         n_sticks,

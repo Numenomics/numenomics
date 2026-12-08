@@ -209,13 +209,29 @@ fn resample_draws(xs: &[Vec<f64>], lw: &[f64], n: usize, seed: u64) -> Vec<Vec<f
         .collect()
 }
 
-/// Two-sample `z` tests of `E[x_j]` and `E[x_j^2]` between the reference ensemble `a`
-/// (effective size `n_a`) and the stationary pool `b` (effective size `n_b`), Bonferroni
-/// over the `2 d` tests at level `alpha`. Chains that never left their seeds' basins carry
-/// the seed allocation instead of the mode masses, which shifts these moments.
-fn moments_agree(a: &[Vec<f64>], n_a: f64, b: &[Vec<f64>], n_b: f64, alpha: f64) -> bool {
+/// Two-sample consistency gate between the reference ensemble `a` (effective size `n_a`)
+/// and the stationary pool `b` (effective size `n_b`), Bonferroni over all tests at level
+/// `alpha`.
+///
+/// Compares:
+/// 1. Coordinate-wise 1st and 2nd moments (`2 d` tests).
+/// 2. Standardized pairwise cross-products `z_i * z_j` for `d <= 8` (`d (d - 1) / 2` tests),
+///    deterministically separating opposite-corner / covariance-mismatch mode drops.
+/// 3. `M = 16` deterministic Philox multi-scale Random Fourier Features `cos(w^T z)` and
+///    `sin(w^T z)` (`2 M` tests), separating arbitrary joint/higher-order mode drops in any
+///    dimension `d`.
+fn moments_agree(
+    a: &[Vec<f64>],
+    n_a: f64,
+    b: &[Vec<f64>],
+    n_b: f64,
+    alpha: f64,
+    seed: u64,
+) -> bool {
     let d = a.first().map_or(0, Vec::len);
-    let z = norm_quantile(1.0 - alpha / (4.0 * d.max(1) as f64));
+    if d == 0 || a.is_empty() || b.is_empty() {
+        return false;
+    }
     let size = |n: f64, len: usize| {
         if n.is_finite() && n >= 1.0 {
             n
@@ -224,14 +240,102 @@ fn moments_agree(a: &[Vec<f64>], n_a: f64, b: &[Vec<f64>], n_b: f64, alpha: f64)
         }
     };
     let (n_a, n_b) = (size(n_a, a.len()), size(n_b, b.len()));
-    (0..d).all(|j| {
-        [1, 2].into_iter().all(|p| {
+
+    // Standardization stats from the reference ensemble `a`.
+    let mut mu = vec![0.0; d];
+    let mut inv_sd = vec![1.0; d];
+    for j in 0..d {
+        let col: Vec<f64> = a.iter().map(|x| x[j]).collect();
+        mu[j] = mean(&col);
+        let sd = variance(&col).sqrt();
+        inv_sd[j] = if sd > 1e-12 { 1.0 / sd } else { 1.0 };
+    }
+
+    let n_cross = if d <= 8 {
+        d * d.saturating_sub(1) / 2
+    } else {
+        0
+    };
+    let n_rff = 16usize;
+    let n_tests = (2 * d + n_cross + 2 * n_rff).max(1);
+    let z = norm_quantile(1.0 - alpha / (2.0 * n_tests as f64));
+    let test_pair = |fa: &[f64], fb: &[f64]| -> bool {
+        let v = variance(fa).max(variance(fb));
+        (mean(fa) - mean(fb)).abs() <= z * (v / n_a + v / n_b).sqrt()
+    };
+
+    // 1. Coordinate-wise 1st and 2nd moments.
+    for j in 0..d {
+        for p in [1, 2] {
             let fa: Vec<f64> = a.iter().map(|x| x[j].powi(p)).collect();
             let fb: Vec<f64> = b.iter().map(|x| x[j].powi(p)).collect();
-            let v = variance(&fa).max(variance(&fb));
-            (mean(&fa) - mean(&fb)).abs() <= z * (v / n_a + v / n_b).sqrt()
-        })
-    })
+            if !test_pair(&fa, &fb) {
+                return false;
+            }
+        }
+    }
+
+    // 2. Pairwise standardized cross-products (for d <= 8).
+    if d <= 8 {
+        for i in 0..d {
+            for j in (i + 1)..d {
+                let fa: Vec<f64> = a
+                    .iter()
+                    .map(|x| ((x[i] - mu[i]) * inv_sd[i]) * ((x[j] - mu[j]) * inv_sd[j]))
+                    .collect();
+                let fb: Vec<f64> = b
+                    .iter()
+                    .map(|x| ((x[i] - mu[i]) * inv_sd[i]) * ((x[j] - mu[j]) * inv_sd[j]))
+                    .collect();
+                if !test_pair(&fa, &fb) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 3. Deterministic multi-scale Random Fourier Features (cos / sin) over standardized space.
+    let mut rng = sampling::stream(
+        seed,
+        PhaseDomain::Resampling,
+        0,
+        StreamTag::Fit,
+        0x5246_4631,
+    );
+    let scales = [0.5_f64, 1.0, 2.0];
+    let inv_sqrt_d = 1.0 / (d as f64).sqrt();
+    for r in 0..n_rff {
+        let scale = scales[r % scales.len()] * inv_sqrt_d;
+        let w: Vec<f64> = (0..d).map(|_| scale * rng.normal_f64()).collect();
+        let dots_a: Vec<f64> = a
+            .iter()
+            .map(|x| {
+                (0..d)
+                    .map(|j| w[j] * (x[j] - mu[j]) * inv_sd[j])
+                    .sum::<f64>()
+            })
+            .collect();
+        let dots_b: Vec<f64> = b
+            .iter()
+            .map(|x| {
+                (0..d)
+                    .map(|j| w[j] * (x[j] - mu[j]) * inv_sd[j])
+                    .sum::<f64>()
+            })
+            .collect();
+        let ca: Vec<f64> = dots_a.iter().map(|t| t.cos()).collect();
+        let cb: Vec<f64> = dots_b.iter().map(|t| t.cos()).collect();
+        if !test_pair(&ca, &cb) {
+            return false;
+        }
+        let sa: Vec<f64> = dots_a.iter().map(|t| t.sin()).collect();
+        let sb: Vec<f64> = dots_b.iter().map(|t| t.sin()).collect();
+        if !test_pair(&sa, &sb) {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn moments(xs: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>) {
@@ -316,14 +420,27 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     // Effective size of the ensemble's mode masses.
     let n_eff_ensemble;
     let (log_z, log_z_se, mut draws) = if depth == 0 {
-        // Fresh production batch on disjoint substreams: conditional on the pilot's depth
-        // decision it is still an i.i.d. q0 sample, so its weight mean is unbiased for Z.
-        let prod = depth1_is(&tgt, q0.as_ref(), n_particles, seed);
-        let draws = resample_draws(&prod.draws, &prod.log_weights, n_particles, seed);
-        n_eff_ensemble = prod.ess;
-        let out = (prod.log_z, prod.log_z_se, draws);
-        production_is = Some(prod);
-        out
+        // Fresh production batch on disjoint substreams sized from remaining budget
+        // independently of pilot weights, so its weight mean remains unbiased for Z.
+        let remaining = budget.saturating_sub(counter.total() as usize);
+        let prod_n = n_particles.min(remaining);
+        if prod_n < 2 {
+            evidence_complete = false;
+            completed = false;
+            n_eff_ensemble = 0.0;
+            (f64::NAN, f64::NAN, Vec::new())
+        } else {
+            let prod = depth1_is(&tgt, q0.as_ref(), prod_n, seed);
+            let draws = resample_draws(&prod.draws, &prod.log_weights, prod_n, seed);
+            n_eff_ensemble = prod.ess;
+            evidence_complete = prod.log_z.is_finite();
+            if prod_n < n_particles {
+                completed = false;
+            }
+            let out = (prod.log_z, prod.log_z_se, draws);
+            production_is = Some(prod);
+            out
+        }
     } else {
         let settings = SmcSettings {
             lanes,
@@ -403,7 +520,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     // Stationary continuation.
     let mut width = None;
     let mut stationary = None;
-    if cfg.stationary {
+    if cfg.stationary && !draws.is_empty() && counter.total() < budget as u64 {
         let model = KernelCostModel::prior(d, n_req);
         let dec = select_width_and_kernel(&cfg.hardware, &cfg.contract, &model).ok();
         let chains = dec.as_ref().map_or(4, |w| w.width).max(4);
@@ -432,7 +549,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
 
     // T0: coupled HMC.
     let mut coupled = None;
-    if cfg.coupled {
+    if cfg.coupled && counter.total() < budget as u64 {
         let (eps, metric) = match (&stationary, ladder.last()) {
             (_, Some(p)) => (p.eps, p.metric.clone()),
             (Some(s), None) if s.step_size.is_finite() => (s.step_size, Metric::identity(d)),
@@ -469,7 +586,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     // pooled draws carry the seed allocation unless the chains crossed between basins; they
     // replace the ensemble (which carries the mode masses) only once they reproduce its
     // moments. Without a valid ensemble (islands below beta = 1) nothing can be checked.
-    let ensemble_valid = depth == 0 || evidence_complete;
+    let ensemble_valid = evidence_complete;
     let mut readout = if depth == 0 {
         Readout::ImportanceSampling
     } else {
@@ -479,8 +596,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     if let Some(s) = &stationary {
         let pooled = s.pooled();
         if !pooled.is_empty() {
-            // Convergence first: with ESS >= n_req the moment test has power (stuck chains
-            // have a bulk ESS of a few units, so their wide error bar would "agree").
+            // Convergence first: with ESS >= n_req the consistency test has power (stuck
+            // chains have a bulk ESS of a few units, so their wide error bar would "agree").
             let ok = ensemble_valid
                 && s.converged
                 && moments_agree(
@@ -489,6 +606,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     &pooled,
                     s.convergence.ess_bulk,
                     cfg.contract.alpha,
+                    seed,
                 );
             stationary_consistent = Some(ok);
             if ok || !ensemble_valid {
@@ -499,6 +617,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     }
     let (mean_v, var_v) = match &stationary {
         Some(s) if readout == Readout::Stationary && s.rb.n > 0 => (s.rb.mean(), s.rb.var()),
+        _ if draws.is_empty() => (vec![f64::NAN; d], vec![f64::NAN; d]),
         _ => moments(&draws),
     };
     let n_evals = counter.total();
@@ -550,10 +669,62 @@ mod tests {
     #[test]
     fn stationary_readout_needs_the_ensemble_mode_masses() {
         let ens = split(400, 0.7);
-        assert!(moments_agree(&ens, 200.0, &split(400, 0.7), 400.0, 0.05));
-        assert!(moments_agree(&ens, 200.0, &split(400, 0.68), 400.0, 0.05));
+        assert!(moments_agree(
+            &ens,
+            200.0,
+            &split(400, 0.7),
+            400.0,
+            0.05,
+            42
+        ));
+        assert!(moments_agree(
+            &ens,
+            200.0,
+            &split(400, 0.68),
+            400.0,
+            0.05,
+            42
+        ));
         // All chains seeded in the + basin, or seeds split 2:2.
-        assert!(!moments_agree(&ens, 200.0, &split(400, 1.0), 400.0, 0.05));
-        assert!(!moments_agree(&ens, 200.0, &split(400, 0.5), 400.0, 0.05));
+        assert!(!moments_agree(
+            &ens,
+            200.0,
+            &split(400, 1.0),
+            400.0,
+            0.05,
+            42
+        ));
+        assert!(!moments_agree(
+            &ens,
+            200.0,
+            &split(400, 0.5),
+            400.0,
+            0.05,
+            42
+        ));
+    }
+
+    /// S4 (R2): four-corner square ensemble vs two-opposite-corner stationary pool have
+    /// identical coordinate-wise 1st and 2nd moments, yet must be rejected.
+    #[test]
+    fn moments_agree_catches_dropped_opposite_square_corners() {
+        let corners_4 = [(-4.0, -4.0), (-4.0, 4.0), (4.0, -4.0), (4.0, 4.0)];
+        let corners_2 = [(-4.0, -4.0), (4.0, 4.0)];
+        let make = |pts: &[(f64, f64)], n: usize| -> Vec<Vec<f64>> {
+            (0..n)
+                .map(|i| {
+                    let (cx, cy) = pts[i % pts.len()];
+                    vec![
+                        cx + 0.1 * (i as f64 * 0.7).sin(),
+                        cy + 0.1 * (i as f64 * 1.1).cos(),
+                    ]
+                })
+                .collect()
+        };
+        let ens = make(&corners_4, 400);
+        let good = make(&corners_4, 400);
+        let dropped = make(&corners_2, 400);
+        assert!(moments_agree(&ens, 200.0, &good, 400.0, 0.05, 99));
+        assert!(!moments_agree(&ens, 200.0, &dropped, 400.0, 0.05, 99));
     }
 }

@@ -174,10 +174,37 @@ impl<T: ?Sized> core::fmt::Debug for Counted<'_, T> {
     }
 }
 
-impl<'a, T: Target + ?Sized> Counted<'a, T> {
+impl<'a, T: ?Sized> Counted<'a, T> {
     /// Wrap `inner`.
     pub const fn new(inner: &'a T, counter: &'a EvalCounter) -> Self {
         Self { inner, counter }
+    }
+}
+
+impl<T: MixedTarget + ?Sized> MixedTarget for Counted<'_, T> {
+    fn n_continuous(&self) -> usize {
+        self.inner.n_continuous()
+    }
+    fn discrete(&self) -> Vec<DiscreteKind> {
+        self.inner.discrete()
+    }
+    fn log_density_mixed(&self, x: &[f64], k: &[i64]) -> f64 {
+        self.counter.value();
+        let v = self.inner.log_density_mixed(x, k);
+        if v.is_nan() {
+            self.counter.fault();
+            return f64::NEG_INFINITY;
+        }
+        v
+    }
+    fn log_density_grad_mixed(&self, x: &[f64], k: &[i64], grad: &mut [f64]) -> f64 {
+        self.counter.grad();
+        let v = self.inner.log_density_grad_mixed(x, k, grad);
+        if v.is_nan() || (v.is_finite() && grad.iter().any(|g| !g.is_finite())) {
+            self.counter.fault();
+            return f64::NEG_INFINITY;
+        }
+        v
     }
 }
 

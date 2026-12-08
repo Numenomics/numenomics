@@ -16,8 +16,11 @@ use common::hardware;
 use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, TableSpec};
 use numenomics_ir::schema::VarType;
 use numenomics_ir::{PlannerConfig, compile};
+use numenomics_vnext::laws::{CertifiedScope, RequestedTier};
 use numenomics_vnext::num::HALF_LN_2PI;
-use numenomics_vnext::types::{ClaimKind, InferenceOutcome, ModelInput, Route};
+use numenomics_vnext::target::FnTarget;
+use numenomics_vnext::tce::{TceConfig, run_tce};
+use numenomics_vnext::types::{ClaimKind, InferenceOutcome, ModelInput, Route, TvSubject};
 use numenomics_vnext::{UserContract, dispatch, infer};
 
 /// `mu ~ N(0, 1)`, `1 ~ N(mu, 0.5)`; `beta_j` spike-and-slab with `N(0, 1)` slab,
@@ -176,4 +179,207 @@ fn residual_discrete_coordinates_are_sampled_and_restored() {
         "E[x] {} (tol {tol_x})",
         res.mean[0]
     );
+}
+
+/// S5 (R2): even with `CertifiedScope::BoxConditional`, a `DiracAtom` graph must be
+/// rejected at `T1` admission (never certified under Lebesgue measure).
+#[test]
+fn s5_box_conditional_t1_rejects_dirac_atom_graph() {
+    let plan = compile(&spike_slab(), &PlannerConfig::default()).unwrap();
+    let input = ModelInput::Plan(Arc::new(plan));
+    let c = UserContract {
+        target_tier: RequestedTier::T1,
+        certified_scope: CertifiedScope::BoxConditional,
+        epsilon: 0.25,
+        budget_evals: 200,
+        seed: 55,
+        ..UserContract::default()
+    };
+    let dec = dispatch(&input, &hardware(), &c);
+    assert_eq!(dec.route, Route::AutoHorizonSpdmp);
+    let out = infer(&input, &hardware(), &c).unwrap();
+    let InferenceOutcome::Incomplete(inc) = out else {
+        panic!("DiracAtom T1 must stay Incomplete");
+    };
+    assert!(
+        inc.unresolved_claims
+            .iter()
+            .any(|u| u.kind == ClaimKind::TvBound(TvSubject::ReturnedDraws))
+    );
+    assert!(
+        inc.unresolved_claims
+            .iter()
+            .any(|u| u.kind == ClaimKind::EvidenceBounds)
+    );
+}
+
+/// S13 + S27 (R2): a categorical table with log-weights `[-inf, 0, 0]` must find a finite
+/// starting state (`k != 0`) instead of failing with `NoFinitePoint`, and exclude the
+/// structurally impossible level 0 from indicator ESS so `T2` can complete.
+#[test]
+fn s13_s27_impossible_level_finds_finite_start_and_completes() {
+    let mut g = FactorGraph::new();
+    let z = g
+        .add_block("z", VarType::Categorical { k: 3 }, &[], false)
+        .unwrap();
+    let zs = g.blocks()[z.0].con_offset;
+    g.add_factor(
+        "z_table",
+        FactorKind::FiniteDiscreteTable(Box::new(TableSpec {
+            cards: vec![3],
+            los: vec![0],
+            vars: vec![zs],
+        })),
+        &[Expr::c(f64::NEG_INFINITY), Expr::c(0.0), Expr::c(0.0)],
+    )
+    .unwrap();
+    let plan = compile(
+        &g,
+        &PlannerConfig {
+            contract_discrete: false,
+            ..PlannerConfig::default()
+        },
+    )
+    .unwrap();
+    let c = UserContract {
+        epsilon: 0.15,
+        seed: 27,
+        ..UserContract::default()
+    };
+    let out = infer(&ModelInput::Plan(Arc::new(plan)), &hardware(), &c).unwrap();
+    let InferenceOutcome::Completed(res) = out else {
+        panic!("mixing on supported levels [1, 2] must complete T2: {out:?}");
+    };
+    assert!(res.discrete_draws.iter().all(|k| k[0] == 1 || k[0] == 2));
+    let p1 = res.discrete_draws.iter().filter(|k| k[0] == 1).count() as f64
+        / res.discrete_draws.len() as f64;
+    assert!((p1 - 0.5).abs() < 0.15, "P(z = 1) = {p1}");
+}
+
+/// S22 (R2): mixed route must enforce `budget_evals` (even `budget_evals = 1`) and return
+/// `Incomplete` on exhaustion.
+#[test]
+fn s22_mixed_route_honors_tiny_budget() {
+    let mut g = FactorGraph::new();
+    let x = g.add_block("x", VarType::Continuous, &[], false).unwrap();
+    let z = g
+        .add_block("z", VarType::Categorical { k: 2 }, &[], false)
+        .unwrap();
+    let zs = g.blocks()[z.0].con_offset;
+    let table = Box::new(TableSpec {
+        cards: vec![2],
+        los: vec![0],
+        vars: vec![zs],
+    });
+    g.add_factor(
+        "xz",
+        FactorKind::FiniteDiscreteTable(table),
+        &[
+            normal_lpdf(g.var(x, 0), -1.0),
+            normal_lpdf(g.var(x, 0), 1.0),
+        ],
+    )
+    .unwrap();
+    let plan = compile(
+        &g,
+        &PlannerConfig {
+            contract_discrete: false,
+            ..PlannerConfig::default()
+        },
+    )
+    .unwrap();
+    let c = UserContract {
+        epsilon: 0.2,
+        budget_evals: 1,
+        seed: 22,
+        ..UserContract::default()
+    };
+    let out = infer(&ModelInput::Plan(Arc::new(plan)), &hardware(), &c).unwrap();
+    let InferenceOutcome::Incomplete(inc) = out else {
+        panic!("budget_evals = 1 must not complete");
+    };
+    assert!(
+        inc.partial.diagnostics.n_evals <= 1,
+        "spent {} evals under budget_evals = 1",
+        inc.partial.diagnostics.n_evals
+    );
+    assert!(inc.partial.claim(ClaimKind::PosteriorDraws).is_none());
+}
+
+/// S28 (R2): a plan with a retained `DiracAtom` block and an eliminated conjugate block
+/// must run `back_sample` so `full_draws` contains all original coordinates.
+#[test]
+fn s28_sticky_plan_restores_eliminated_block() {
+    let mut g = FactorGraph::new();
+    let beta = g
+        .add_block("beta", VarType::DiracAtom { slab_scale: 1.0 }, &[], false)
+        .unwrap();
+    let theta = g
+        .add_block("theta", VarType::Continuous, &[], false)
+        .unwrap();
+    g.add_factor(
+        "beta_prior",
+        FactorKind::Normal,
+        &[g.var(beta, 0), Expr::c(0.0), Expr::c(1.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "theta_prior",
+        FactorKind::Normal,
+        &[g.var(theta, 0), Expr::c(2.0), Expr::c(0.5)],
+    )
+    .unwrap();
+    let plan = compile(&g, &PlannerConfig::default()).unwrap();
+    assert_eq!(plan.reduced().dim(), 1, "theta eliminated, beta retained");
+    let c = UserContract {
+        epsilon: 0.25,
+        seed: 28,
+        ..UserContract::default()
+    };
+    let out = infer(&ModelInput::Plan(Arc::new(plan)), &hardware(), &c).unwrap();
+    let res = out.result();
+    assert_eq!(res.route, Route::AutoHorizonSpdmp);
+    assert_ne!(res.draws.len(), 0);
+    assert_eq!(res.full_draws.len(), res.draws.len());
+    assert!(res.full_draws.iter().all(|row| row.len() == 2));
+    let mean_theta: f64 =
+        res.full_draws.iter().map(|row| row[1]).sum::<f64>() / res.full_draws.len() as f64;
+    assert!(
+        (mean_theta - 2.0).abs() < 0.5,
+        "S28: restored theta mean={mean_theta:.3} expected ~2.0"
+    );
+}
+
+/// S29 (R2): depth-0 production batch must size from remaining budget and leave evidence
+/// unresolved when the pilot already exhausted `budget_evals`.
+#[test]
+fn s29_depth_zero_production_batch_respects_budget() {
+    let target = FnTarget::new(
+        1,
+        |x| -0.5 * x[0] * x[0] - HALF_LN_2PI,
+        |x, g| {
+            g[0] = -x[0];
+            -0.5 * x[0] * x[0] - HALF_LN_2PI
+        },
+    );
+    let contract = UserContract {
+        epsilon: 0.2,
+        budget_evals: 20,
+        seed: 29,
+        ..UserContract::default()
+    };
+    let cfg = TceConfig {
+        contract,
+        hardware: hardware(),
+        stationary: false,
+        coupled: false,
+        use_mams: false,
+        force_depth: Some(0),
+        q0: None,
+        init: None,
+    };
+    let out = run_tce(&target, &cfg).unwrap();
+    assert!(!out.evidence_complete);
+    assert!(out.production_is.is_none());
+    assert!(!out.completed);
 }

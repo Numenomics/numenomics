@@ -1388,4 +1388,85 @@ fn test_s12_spdmp_budget_exhaustion_no_extrapolation() {
         "S12: Sticky BPS second moment must not blow up by extrapolation, got {}",
         bps.posterior_second_moments[0]
     );
+    assert_eq!(
+        bps.n_events, 25,
+        "S23: Sticky BPS must report total processed events matching max_events cap"
+    );
+}
+
+#[test]
+fn test_s11_free_coord_at_zero_moves_in_sticky_bps() {
+    struct FreeAtZero;
+    impl StickyBpsTarget for FreeAtZero {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn grad_u(&self, x: &[f64], g: &mut [f64]) {
+            g[0] = x[0];
+        }
+        fn ray_rate_bound(&self, x: &[f64], v: &[f64]) -> (LinearRateBound, f64) {
+            (
+                LinearRateBound::new(x[0] * v[0], v[0] * v[0]),
+                f64::INFINITY,
+            )
+        }
+        fn sticky_rate(&self, _: usize, _: &[f64]) -> f64 {
+            0.0
+        }
+    }
+
+    let out = run_sticky_bps(
+        &FreeAtZero,
+        &StickyBpsConfig {
+            total_time: 200.0,
+            burnin_time: 20.0,
+            refresh_rate: 1.0,
+            max_events: 100_000,
+            seed: 1111,
+            init_x: Some(vec![0.0]),
+        },
+    );
+    assert!(!out.budget_exhausted);
+    assert!(
+        out.posterior_second_moments[0] > 0.5 && out.posterior_second_moments[0] < 1.6,
+        "S11: non-atom coordinate initialized at 0 must move and sample N(0,1), got E[x^2]={}",
+        out.posterior_second_moments[0]
+    );
+    assert!(
+        (out.inclusion_probs[0] - 1.0).abs() < 1e-9,
+        "S11: non-atom coordinate must remain active, got inclusion={}",
+        out.inclusion_probs[0]
+    );
+}
+
+#[test]
+fn test_s25_robert_sampler_overflow_safe_extreme_bounds() {
+    let mut rng = numenomics_core::rng::Substream::new(
+        2525,
+        numenomics_core::rng::PhaseDomain::Production,
+        0,
+        0,
+    );
+    let draw1 = numenomics_cert_pdmp::enclosure::sample_truncated_normal_1d_rng(
+        0.0, 1.0, 1e155, 2e155, &mut rng,
+    );
+    assert!(
+        draw1.is_finite() && (1e155..=2e155).contains(&draw1),
+        "S25: extreme right tail [1e155, 2e155] must terminate cleanly, got {draw1}"
+    );
+    let draw2 = numenomics_cert_pdmp::enclosure::sample_truncated_normal_1d_rng(
+        0.0, 1.0, -2e155, -1e155, &mut rng,
+    );
+    assert!(
+        draw2.is_finite() && (-2e155..=-1e155).contains(&draw2),
+        "S25: extreme left tail [-2e155, -1e155] must terminate cleanly, got {draw2}"
+    );
+    // Unrepresentable standardized bounds (lo - mu) / sigma = +inf:
+    let draw3 = numenomics_cert_pdmp::enclosure::sample_truncated_normal_1d_rng(
+        0.0, 1e-300, 1e100, 2e100, &mut rng,
+    );
+    assert!(
+        draw3.is_finite() && (1e100..=2e100).contains(&draw3),
+        "S25: overflowing standardized bounds must terminate cleanly, got {draw3}"
+    );
 }

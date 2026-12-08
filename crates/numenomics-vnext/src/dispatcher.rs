@@ -32,7 +32,7 @@ use numenomics_cert_pdmp::spdmp::{
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::PhaseDomain;
 use numenomics_ir::CompiledModelPlan;
-use numenomics_ir::graph::FactorGraph;
+use numenomics_ir::graph::{BinOp, FactorGraph, FactorKind, LocalTape, TNode, UnOp};
 use numenomics_ir::interval::{Interval, RayQuantity};
 use numenomics_ir::schema::VarType;
 use numenomics_sbi::{
@@ -48,8 +48,10 @@ use crate::laws::{
 };
 use crate::num::{bulk_ess, norm_quantile, split_rhat};
 use crate::sampling::{self, StreamTag};
-use crate::target::{DiscreteKind, GraphTarget, MixedTarget, Target};
-use crate::tce::cdo::{CdoConfig, run_cdo_kinetic};
+use crate::target::{
+    Conditioned, Counted, DiscreteKind, EvalCounter, GraphTarget, MixedTarget, Target,
+};
+use crate::tce::cdo::{CdoConfig, run_cdo_kinetic_budgeted};
 use crate::tce::hmc::QUARTER_PERIOD;
 use crate::tce::pathfinder::{PathfinderConfig, PathfinderResult, pathfinder};
 use crate::tce::proposal::Proposal;
@@ -282,6 +284,9 @@ fn t1_admission(
     let g = Arc::new(plan.reduced().clone());
     if g.n_discrete() > 0 || g.has_opaque() || g.dim() == 0 {
         return Err("certified core needs a non-empty white-box continuous graph".into());
+    }
+    if has_dirac_atoms(&g) {
+        return Err("certified core does not support DiracAtom point-mass measures".into());
     }
     let t = GraphTarget::new(Arc::clone(&g));
     let pf = laplace(&t, contract).ok_or("Pathfinder found no Laplace box")?;
@@ -660,8 +665,243 @@ fn tce_result(
     (res, un)
 }
 
+/// Evaluate a parameter-independent tape subtree, returning `None` if it reads any slot.
+fn tape_const_value(tape: &LocalTape, node: u32) -> Option<f64> {
+    match *tape.nodes.get(node as usize)? {
+        TNode::Const(c) => Some(c),
+        TNode::Slot(_) | TNode::Hole => None,
+        TNode::Un(op, a) => {
+            let v = tape_const_value(tape, a)?;
+            Some(match op {
+                UnOp::Neg => -v,
+                UnOp::Exp => v.exp(),
+                UnOp::Ln => v.ln(),
+                UnOp::Sqrt => v.sqrt(),
+                UnOp::Square => v * v,
+                UnOp::Recip => 1.0 / v,
+                UnOp::Sin => v.sin(),
+                UnOp::Cos => v.cos(),
+                UnOp::Ln1p => v.ln_1p(),
+                UnOp::Expm1 => v.exp_m1(),
+                UnOp::Softplus => {
+                    if v > 0.0 {
+                        v + (-v).exp().ln_1p()
+                    } else {
+                        v.exp().ln_1p()
+                    }
+                }
+                UnOp::Sigmoid => 1.0 / (1.0 + (-v).exp()),
+                UnOp::LogSigmoid => {
+                    if v >= 0.0 {
+                        -(-v).exp().ln_1p()
+                    } else {
+                        v - v.exp().ln_1p()
+                    }
+                }
+                UnOp::PowI(n) => v.powi(n),
+                UnOp::Erf | UnOp::Lgamma => return None,
+            })
+        }
+        TNode::Bin(op, a, b) => {
+            let va = tape_const_value(tape, a)?;
+            let vb = tape_const_value(tape, b)?;
+            Some(match op {
+                BinOp::Add => va + vb,
+                BinOp::Sub => va - vb,
+                BinOp::Mul => va * vb,
+                BinOp::Div => va / vb,
+            })
+        }
+    }
+}
+
+/// Returns `true` iff `level` of discrete coordinate `disc_idx` is proven to have
+/// identically zero support everywhere in the joint space (constant `-inf` slice in a
+/// `FiniteDiscreteTable` factor or outside its domain).
+fn is_structurally_impossible_level(g: &FactorGraph, disc_idx: usize, level: i64) -> bool {
+    let Some(con_slot) = g.blocks().iter().find_map(|b| {
+        let o = b.disc_offset?;
+        (disc_idx >= o && disc_idx < o + b.con_dim).then_some(b.con_offset + (disc_idx - o))
+    }) else {
+        return false;
+    };
+    for f in g.factors() {
+        let FactorKind::FiniteDiscreteTable(table) = &f.kind else {
+            continue;
+        };
+        let Some(axis) = table.vars.iter().position(|&s| s == con_slot) else {
+            continue;
+        };
+        let lo = table.los[axis];
+        let card = table.cards[axis];
+        if level < lo || level >= lo + card as i64 {
+            return true;
+        }
+        let target_idx = (level - lo) as usize;
+        let stride: usize = table.cards[axis + 1..].iter().product();
+        let block = stride * card;
+        let mut any_entry = false;
+        let mut all_neg_inf = true;
+        for (idx, &arg) in f.args.iter().enumerate() {
+            if (idx % block) / stride == target_idx {
+                any_entry = true;
+                let is_neg_inf = tape_const_value(&f.tape, arg)
+                    .is_some_and(|v| v.is_infinite() && v.is_sign_negative());
+                if !is_neg_inf {
+                    all_neg_inf = false;
+                    break;
+                }
+            }
+        }
+        if any_entry && all_neg_inf {
+            return true;
+        }
+    }
+    false
+}
+
+/// Search for a finite joint starting state `(x0, k0)` within the remaining evaluation
+/// budget (`S13`, `S22`). Returns `Ok(Some((x, k)))` on success, `Ok(None)` if the budget
+/// ran out before finishing the search, or `Err(NoFinitePoint)` if the joint support was
+/// exhausted with no finite point.
+fn find_finite_mixed_start(
+    t: &GraphTarget,
+    g: &FactorGraph,
+    kinds: &[DiscreteKind],
+    contract: &UserContract,
+    counter: &EvalCounter,
+) -> Result<Option<(Vec<f64>, Vec<i64>)>, VNextError> {
+    let budget = contract.budget_evals as u64;
+    let counted = Counted::new(t, counter);
+    let supports: Vec<Vec<i64>> = kinds
+        .iter()
+        .enumerate()
+        .map(|(j, kind)| {
+            let vals: Vec<i64> = kind
+                .values()
+                .into_iter()
+                .filter(|&v| !is_structurally_impossible_level(g, j, v))
+                .collect();
+            if vals.is_empty() { kind.values() } else { vals }
+        })
+        .collect();
+    let d = g.dim();
+    let x_zero = vec![0.0; d];
+
+    let total_cards: Option<usize> = supports
+        .iter()
+        .try_fold(1usize, |acc, s| acc.checked_mul(s.len()));
+
+    let mut found: Option<(Vec<f64>, Vec<i64>)> = None;
+    let mut exhausted_space = false;
+
+    if let Some(total) = total_cards
+        && total <= 4096
+    {
+        let mut idx = vec![0usize; supports.len()];
+        let mut k = vec![0i64; supports.len()];
+        for _ in 0..total {
+            if counter.total() >= budget {
+                break;
+            }
+            for (j, &i) in idx.iter().enumerate() {
+                k[j] = supports[j][i];
+            }
+            if counted.log_density_mixed(&x_zero, &k).is_finite() {
+                found = Some((x_zero.clone(), k));
+                break;
+            }
+            let mut carry = true;
+            for j in (0..supports.len()).rev() {
+                if carry {
+                    idx[j] += 1;
+                    if idx[j] < supports[j].len() {
+                        carry = false;
+                    } else {
+                        idx[j] = 0;
+                    }
+                }
+            }
+            if carry {
+                exhausted_space = d == 0;
+            }
+        }
+    } else {
+        // First try lowest feasible level per coordinate, then deterministic random search.
+        let k_low: Vec<i64> = supports.iter().map(|s| s[0]).collect();
+        if counter.total() < budget && counted.log_density_mixed(&x_zero, &k_low).is_finite() {
+            found = Some((x_zero.clone(), k_low));
+        }
+        let mut rng =
+            sampling::stream(contract.seed, PhaseDomain::Pilot, 0, StreamTag::Fit, 0x4D49);
+        let max_tries = 1024usize;
+        for _ in 0..max_tries {
+            if found.is_some() || counter.total() >= budget {
+                break;
+            }
+            let k: Vec<i64> = supports
+                .iter()
+                .map(|s| {
+                    let i = ((rng.uniform_f64() * s.len() as f64) as usize).min(s.len() - 1);
+                    s[i]
+                })
+                .collect();
+            if counted.log_density_mixed(&x_zero, &k).is_finite() {
+                found = Some((x_zero.clone(), k));
+                break;
+            }
+        }
+    }
+
+    // If continuous coordinates exist and x = 0 was outside support, probe jittered x values.
+    if found.is_none() && d > 0 {
+        let mut rng =
+            sampling::stream(contract.seed, PhaseDomain::Pilot, 1, StreamTag::Fit, 0x4D49);
+        let max_tries = 256usize;
+        for step in 0..max_tries {
+            if counter.total() >= budget {
+                break;
+            }
+            let scale = 0.5_f64.powi((step / 64) as i32 - 1);
+            let x_try: Vec<f64> = (0..d).map(|_| scale * rng.normal_f64()).collect();
+            let k_try: Vec<i64> = supports
+                .iter()
+                .map(|s| {
+                    let i = ((rng.uniform_f64() * s.len() as f64) as usize).min(s.len() - 1);
+                    s[i]
+                })
+                .collect();
+            if counted.log_density_mixed(&x_try, &k_try).is_finite() {
+                found = Some((x_try, k_try));
+                break;
+            }
+        }
+    }
+
+    let Some((mut x0, k0)) = found else {
+        if counter.total() >= budget && !exhausted_space {
+            return Ok(None);
+        }
+        return Err(VNextError::NoFinitePoint("CDO initial state".into()));
+    };
+
+    // Refine continuous starting point via conditioned Laplace only if budget allows.
+    if d > 0 && budget.saturating_sub(counter.total()) >= 256 {
+        let cond = Conditioned::new(&counted, k0.clone());
+        if let Some(pf) = laplace(&cond, contract)
+            && counter.total() < budget
+            && counted.log_density_mixed(&pf.mode, &k0).is_finite()
+        {
+            x0 = pf.mode;
+        }
+    }
+
+    Ok(Some((x0, k0)))
+}
+
 /// Residual discrete coordinates: CDO-Kinetic samples `(x, k)` jointly (the discrete state
 /// is never held at a fixed value), and the sampled `k` feed exact back-sampling.
+#[allow(clippy::too_many_lines)]
 fn run_mixed_route(
     plan: &CompiledModelPlan,
     reason: &str,
@@ -676,25 +916,31 @@ fn run_mixed_route(
     }
     let t = GraphTarget::new(Arc::clone(&g));
     let kinds = t.discrete();
-    let k0: Vec<i64> = kinds
-        .iter()
-        .map(|k| match *k {
-            DiscreteKind::Ordinal { lo, .. } => lo,
-            DiscreteKind::Categorical { .. } => 0,
-        })
-        .collect();
-    let x0 = if g.dim() == 0 {
-        Vec::new()
-    } else {
-        laplace(&t, contract).map_or_else(|| vec![0.0; g.dim()], |pf| pf.mode)
+    let counter = EvalCounter::new();
+    let budget = contract.budget_evals as u64;
+
+    let Some((x0, k0)) = find_finite_mixed_start(&t, &g, &kinds, contract, &counter)? else {
+        let mut res = base_result(Route::Tce, reason, g.coord_names(), Vec::new());
+        res.diagnostics.n_evals = counter.total();
+        let un = vec![unresolved(
+            ClaimKind::PosteriorDraws,
+            EvidenceTier::T2,
+            format!(
+                "evaluation budget exhausted during initialization ({} evaluations)",
+                counter.total()
+            ),
+        )];
+        return Ok((res, un));
     };
+
     let n_req = contract.n_req();
     let chains = hw
         .free_width(contract.memory_bytes)
         .map_or(4, |(w, _)| w)
         .clamp(4, 64);
     let n_warmup = optimal_warmup_length(g.dim() + kinds.len(), n_req).max(100);
-    let out = run_cdo_kinetic(
+    let remaining = budget.saturating_sub(counter.total());
+    let (out, (cdo_evals, budget_exhausted)) = run_cdo_kinetic_budgeted(
         &t,
         &x0,
         &k0,
@@ -704,9 +950,14 @@ fn run_mixed_route(
             n_draws: (4 * n_req).div_ceil(chains).max(n_warmup),
             seed: contract.seed,
         },
+        Some(remaining),
     )?;
-    // Diagnostics over every continuous coordinate, every ordinal value and every
-    // categorical indicator.
+    let total_evals = counter.total() + cdo_evals;
+
+    // Diagnostics over every continuous coordinate, every ordinal value, and every
+    // structurally feasible categorical indicator (`S27`: proven zero-support levels are
+    // excluded, while unvisited feasible levels keep their zero-ESS indicator and stay
+    // unresolved).
     let mut traces: Vec<Vec<Vec<f64>>> = (0..g.dim())
         .map(|j| {
             out.x
@@ -715,51 +966,90 @@ fn run_mixed_route(
                 .collect()
         })
         .collect();
+    let mut deterministic_discrete_ok = true;
     for (j, kind) in kinds.iter().enumerate() {
-        let levels: Vec<Option<i64>> = match *kind {
-            DiscreteKind::Ordinal { .. } => vec![None],
-            DiscreteKind::Categorical { k } => (0..k as i64).map(Some).collect(),
-        };
-        for level in levels {
-            traces.push(
-                out.k
-                    .iter()
-                    .map(|c| {
-                        c.iter()
-                            .map(|z| match level {
-                                None => z[j] as f64,
-                                Some(v) => f64::from(u8::from(z[j] == v)),
-                            })
-                            .collect()
-                    })
-                    .collect(),
-            );
+        match *kind {
+            DiscreteKind::Ordinal { .. } => {
+                traces.push(
+                    out.k
+                        .iter()
+                        .map(|c| c.iter().map(|z| z[j] as f64).collect())
+                        .collect(),
+                );
+            }
+            DiscreteKind::Categorical { k } => {
+                let feasible: Vec<i64> = (0..k as i64)
+                    .filter(|&v| !is_structurally_impossible_level(&g, j, v))
+                    .collect();
+                if feasible.len() <= 1 {
+                    if let Some(&only) = feasible.first() {
+                        deterministic_discrete_ok &= out.k.iter().flatten().all(|z| z[j] == only);
+                    }
+                } else {
+                    for v in feasible {
+                        traces.push(
+                            out.k
+                                .iter()
+                                .map(|c| c.iter().map(|z| f64::from(u8::from(z[j] == v))).collect())
+                                .collect(),
+                        );
+                    }
+                }
+            }
         }
     }
-    let rhat = traces
-        .iter()
-        .map(|tr| split_rhat(tr))
-        .filter(|r| r.is_finite())
-        .fold(1.0_f64, f64::max);
-    let ess = traces
-        .iter()
-        .map(|tr| bulk_ess(tr))
-        .filter(|e| e.is_finite())
-        .fold(f64::INFINITY, f64::min);
+    let has_draws = out.k.iter().all(|c| !c.is_empty());
+    let (rhat, ess) = if !has_draws {
+        (f64::NAN, 0.0)
+    } else if traces.is_empty() {
+        let total_draws: usize = out.k.iter().map(Vec::len).sum();
+        if deterministic_discrete_ok {
+            (1.0, total_draws as f64)
+        } else {
+            (f64::INFINITY, 0.0)
+        }
+    } else {
+        let rhat = traces
+            .iter()
+            .map(|tr| split_rhat(tr))
+            .filter(|r| r.is_finite())
+            .fold(1.0_f64, f64::max);
+        let ess = traces
+            .iter()
+            .map(|tr| bulk_ess(tr))
+            .filter(|e| e.is_finite())
+            .fold(f64::INFINITY, f64::min);
+        (rhat, ess)
+    };
     let draws: Vec<Vec<f64>> = out.x.iter().flatten().cloned().collect();
     let mut res = base_result(Route::Tce, reason, g.coord_names(), draws);
     res.discrete_draws = out.k.iter().flatten().cloned().collect();
-    back_sample(plan, &mut res, contract.seed)?;
-    res.diagnostics.rhat = Some(rhat);
+    if has_draws {
+        back_sample(plan, &mut res, contract.seed)?;
+    }
+    res.diagnostics.n_evals = total_evals;
+    res.diagnostics.rhat = rhat.is_finite().then_some(rhat);
     res.diagnostics.ess = Some(ess);
     let mut un = Vec::new();
-    if rhat <= target_rhat(n_req) && ess >= n_req as f64 {
+    if !budget_exhausted
+        && total_evals <= budget
+        && has_draws
+        && deterministic_discrete_ok
+        && rhat <= target_rhat(n_req)
+        && ess >= n_req as f64
+    {
         res.claims.push(ClaimResult::new(
             ClaimKind::PosteriorDraws,
             EvidenceTier::T2,
             ess,
             None,
             format!("CDO-Kinetic mixed kernel, split R-hat {rhat:.4}"),
+        ));
+    } else if budget_exhausted || total_evals > budget {
+        un.push(unresolved(
+            ClaimKind::PosteriorDraws,
+            EvidenceTier::T2,
+            format!("evaluation budget exhausted ({total_evals} evaluations)"),
         ));
     } else {
         un.push(unresolved(
@@ -930,7 +1220,7 @@ fn spdmp_pass(
                 init_x: Some(x),
             },
         );
-        events += out.n_reflections + out.n_refreshes + out.n_sticks + out.n_unsticks;
+        events += out.n_events;
         if out.budget_exhausted {
             exhausted = true;
             break;
@@ -1160,7 +1450,23 @@ pub fn infer(
                     Ok(finish(res, contract, un))
                 }
                 Route::AutoHorizonSpdmp => {
-                    let (res, un) = run_spdmp_route(&g, reason, contract);
+                    let (mut res, mut un) = run_spdmp_route(&g, reason, contract);
+                    back_sample(plan, &mut res, contract.seed)?;
+                    if contract.target_tier == RequestedTier::T1 {
+                        let why = t1_admission(plan, contract)
+                            .err()
+                            .unwrap_or_else(|| "certified core not selected".into());
+                        un.push(unresolved(
+                            ClaimKind::EvidenceBounds,
+                            EvidenceTier::T1,
+                            why.clone(),
+                        ));
+                        un.push(unresolved(
+                            ClaimKind::TvBound(TvSubject::ReturnedDraws),
+                            EvidenceTier::T1,
+                            why,
+                        ));
+                    }
                     Ok(finish(res, contract, un))
                 }
                 Route::IltCsir(s) => {

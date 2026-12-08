@@ -677,15 +677,36 @@ pub fn sample_tilted_1d(lo: f64, hi: f64, a: f64, u: f64) -> f64 {
 /// the exact truncated standard normal law with high acceptance across all tails
 /// (`[6, 12]`, `[20, 30]`, narrow or wide).
 fn sample_robert_right_tail(a: f64, b: f64, rng: &mut Substream) -> f64 {
-    let alpha = f64::midpoint(a, (a * a + 4.0).sqrt());
+    if !a.is_finite() || b <= a {
+        return a;
+    }
+    // Overflow-safe optimal rate alpha* = (a + sqrt(a^2 + 4)) / 2:
+    // for a >= 1e8, sqrt(a^2 + 4) = a + 2/a to full f64 precision and never overflows a*a.
+    let alpha = if a >= 1e8 {
+        a + 1.0 / a
+    } else {
+        f64::midpoint(a, a.hypot(2.0))
+    };
+    if !alpha.is_finite() || alpha <= 0.0 {
+        return a;
+    }
     let m = alpha.min(b);
-    let m_shift = (m - alpha) * (m - alpha);
+    let m_diff = m - alpha;
+    let m_shift = m_diff * m_diff;
     loop {
         let u1 = rng.uniform_f64();
-        let z = sample_tilted_1d(a, b, -alpha, u1);
+        let z = if b.is_finite() {
+            sample_tilted_1d(a, b, -alpha, u1)
+        } else {
+            a - u1.ln() / alpha
+        };
         let u2 = rng.uniform_f64();
         let diff = z - alpha;
-        let log_acc = -0.5 * (diff * diff - m_shift);
+        let log_acc = if diff.is_finite() && diff.abs() <= 1e150 {
+            -0.5 * (diff * diff - m_shift)
+        } else {
+            f64::NEG_INFINITY
+        };
         if u2.ln() <= log_acc {
             return z.clamp(a, b);
         }
@@ -705,11 +726,42 @@ pub fn sample_truncated_normal_1d_rng(
     hi: f64,
     rng: &mut Substream,
 ) -> f64 {
-    if sigma <= 0.0 || !sigma.is_finite() {
+    if sigma <= 0.0 || !sigma.is_finite() || hi <= lo {
         return lo.clamp(lo, hi);
     }
     let z_lo = (lo - mu) / sigma;
     let z_hi = (hi - mu) / sigma;
+    if z_lo.is_nan() || z_hi.is_nan() {
+        return lo.clamp(lo, hi);
+    }
+    if z_lo.is_infinite() {
+        return if z_lo.is_sign_positive() {
+            lo
+        } else if z_hi.is_infinite() && z_hi.is_sign_positive() {
+            (mu + sigma * rng.normal_f64()).clamp(lo, hi)
+        } else if z_hi <= -5.0 {
+            let z_draw = -sample_robert_right_tail(-z_hi, f64::INFINITY, rng);
+            (mu + sigma * z_draw).clamp(lo, hi)
+        } else {
+            let cdf_b = norm_cdf_f64(z_hi);
+            let prob = rng.uniform_f64() * cdf_b;
+            let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
+            (mu + sigma * z_draw).clamp(lo, hi)
+        };
+    }
+    if z_hi.is_infinite() {
+        return if z_hi.is_sign_negative() {
+            hi
+        } else if z_lo >= 5.0 {
+            let z_draw = sample_robert_right_tail(z_lo, f64::INFINITY, rng);
+            (mu + sigma * z_draw).clamp(lo, hi)
+        } else {
+            let cdf_a = norm_cdf_f64(z_lo);
+            let prob = cdf_a + rng.uniform_f64() * (1.0 - cdf_a);
+            let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
+            (mu + sigma * z_draw).clamp(lo, hi)
+        };
+    }
     if z_lo >= 5.0 {
         let z_draw = sample_robert_right_tail(z_lo, z_hi, rng);
         return (mu + sigma * z_draw).clamp(lo, hi);
@@ -751,12 +803,12 @@ pub fn sample_truncated_normal_1d_rng(
 /// `Philox-4x32` substream derived from `u`.
 #[must_use]
 pub fn sample_truncated_normal_1d(mu: f64, sigma: f64, lo: f64, hi: f64, u: f64) -> f64 {
-    if sigma <= 0.0 || !sigma.is_finite() {
+    if sigma <= 0.0 || !sigma.is_finite() || hi <= lo {
         return lo.clamp(lo, hi);
     }
     let z_lo = (lo - mu) / sigma;
     let z_hi = (hi - mu) / sigma;
-    if z_lo >= 5.0 || z_hi <= -5.0 {
+    if !z_lo.is_finite() || !z_hi.is_finite() || z_lo >= 5.0 || z_hi <= -5.0 {
         let mut rng = Substream::new(
             u.to_bits(),
             numenomics_core::rng::PhaseDomain::Production,
