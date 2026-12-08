@@ -3875,20 +3875,14 @@ fn collect_pooled_warmup_histories_physical(
     (pos, grad)
 }
 
-/// Bit-exact IEEE-754 finite equality (`+0.0 == -0.0`) without triggering `clippy::float_cmp`.
-#[inline]
-const fn f64_exact_eq(a: f64, b: f64) -> bool {
-    const MAG_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
-    a.to_bits() == b.to_bits() || ((a.to_bits() & MAG_MASK) == 0 && (b.to_bits() & MAG_MASK) == 0)
-}
-
 /// Candidate Stage-1 warmup funnel refit produced purely on CPU (zero oracle calls).
 ///
-/// For any chain whose physical coordinates round-trip bit-exactly (`theta_chk == theta`),
+/// For any chain whose physical coordinates round-trip bit-identically
+/// (`theta_chk[j].to_bits() == theta[j].to_bits()`, including signed-zero sign bits),
 /// `cached` carries exact remapped `(lp_u, grad_u)` directly with zero oracle evaluations.
-/// For any chain with even a 1-ULP round-trip discrepancy (`cached = None`), the caller MUST
-/// evaluate the oracle at `u` (never reusing stale cached densities across a potential support
-/// boundary) before committing the refit.
+/// For any chain with even a 1-ULP or signed-zero round-trip discrepancy (`cached = None`),
+/// the caller MUST evaluate the oracle at `u` (never reusing stale cached densities across
+/// a potential support boundary) before committing the refit.
 struct WarmupFunnelRefitPlan {
     candidate_transform: FrozenTransform,
     chain_u: Vec<Vec<f64>>,
@@ -3941,7 +3935,7 @@ fn prepare_warmup_funnel_refit(
         {
             return None;
         }
-        let exact_roundtrip = (0..dim).all(|j| f64_exact_eq(theta_chk[j], theta[j]));
+        let exact_roundtrip = (0..dim).all(|j| theta_chk[j].to_bits() == theta[j].to_bits());
         if exact_roundtrip {
             let mut grad_u = vec![0.0_f64; dim];
             fitted_funnel.vjp_with_jacobian_cached_into(
@@ -9703,12 +9697,19 @@ mod tests {
             evals_added <= verify_states.len() && evals_added == refit_evs,
             "refit must perform at most 1 verification eval per non-exact chain (no step-size search): added={evals_added}, refit_evs={refit_evs}"
         );
-        // Exact-roundtrip check: `f64_exact_eq` rejects offset-drifted reconstruction
-        // (e.g. offset=1e8, theta=-1e-8 -> -1.49e-8 across a support cutoff at -1.2e-8).
+        // Bit-identical physical round-trip check rejects both offset-drifted reconstruction
+        // (e.g. offset=1e8, theta=-1e-8 -> -1.49e-8 across a support cutoff at -1.2e-8) and
+        // signed-zero flips (`-0.0` vs `+0.0`).
         let drifted = 1e8_f64 + (-1e-8_f64 - 1e8_f64);
-        assert!(
-            !f64_exact_eq(drifted, -1e-8_f64),
+        assert_ne!(
+            drifted.to_bits(),
+            (-1e-8_f64).to_bits(),
             "exact physical round-trip check must reject offset-drifted reconstruction"
+        );
+        assert_ne!(
+            (-0.0_f64).to_bits(),
+            (0.0_f64).to_bits(),
+            "exact physical round-trip check must reject signed-zero flips"
         );
         for st in &verify_states {
             let mut flat = FlattenedEvaluator::new(&mut verify_eval, &verify_tf);

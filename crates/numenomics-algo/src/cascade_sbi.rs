@@ -2006,16 +2006,19 @@ fn rqs_forward_1d_with(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
             kn.y_knots[k]
         } else if eta <= 0.0 {
             kn.y_knots[k + 1]
-        } else if near_right {
-            // Distance from right knot preserves full 53-bit precision when `eta << 1`
-            // (e.g. `eta = 5e-201` with `d0 = d1 = 1e200`, where `1 - eta` rounds to `1.0`).
-            let num_hi = s_n * eta * eta + d1_n * xi_om;
-            let one_m_y_rel = (num_hi / den).clamp(0.0, 1.0);
-            kn.y_knots[k + 1] - h * one_m_y_rel
         } else {
+            // Compute both normalized output distances directly and reconstruct from the nearer
+            // output knot, preventing cancellation at both ends (e.g. `d0=1, d1=1e200, x=0.75`
+            // where `y ~= 4e-200` is near `y_k`, AND `d0=d1=1e200, x=-5e-201` near `y_{k+1}`).
             let num_lo = s_n * xi * xi + d0_n * xi_om;
-            let y_rel = (num_lo / den).clamp(0.0, 1.0);
-            kn.y_knots[k] + h * y_rel
+            let num_hi = s_n * eta * eta + d1_n * xi_om;
+            if num_hi < num_lo {
+                let one_m_y_rel = (num_hi / den).clamp(0.0, 1.0);
+                kn.y_knots[k + 1] - h * one_m_y_rel
+            } else {
+                let y_rel = (num_lo / den).clamp(0.0, 1.0);
+                kn.y_knots[k] + h * y_rel
+            }
         };
         let log_deriv = if xi <= 0.0 {
             d0.ln()
@@ -2065,12 +2068,14 @@ fn rqs_bisect_xi(dy_u: f64, s_n: f64, d0_n: f64, d1_n: f64) -> f64 {
 }
 
 /// Overflow-free, cancellation-free solver for the unique root `xi in [0, 1]` of the normalized
-/// RQS bin forward map `y_rel(xi) = dy_u`.
-fn rqs_solve_bin_xi(dy_u: f64, s: f64, d0: f64, d1: f64) -> f64 {
+/// RQS bin forward map `y_rel(xi) = dy_u`, taking both normalized distances `dy_u = (y - y_k) / h`
+/// and `one_m_y = (y_{k+1} - y) / h` directly so neither endpoint loses precision when `dy_u << 1`
+/// or `one_m_y << 1`.
+fn rqs_solve_bin_xi_dual(dy_u: f64, one_m_y: f64, s: f64, d0: f64, d1: f64) -> f64 {
     if dy_u <= 0.0 {
         return 0.0;
     }
-    if dy_u >= 1.0 {
+    if one_m_y <= 0.0 {
         return 1.0;
     }
     // `y_rel(xi)` is homogeneous of degree 1 in `(s, d0, d1)`, so normalizing by `d_max`
@@ -2083,11 +2088,10 @@ fn rqs_solve_bin_xi(dy_u: f64, s: f64, d0: f64, d1: f64) -> f64 {
     let s_n = s / d_max;
     let d0_n = d0 / d_max;
     let d1_n = d1 / d_max;
-    // Group `(1 - dy_u) * d0_n - dy_u * d1_n` before adding the `s_n` terms so `s_n` is never
-    // swamped by `d0_n + d1_n` when `d0, d1 >> s` (e.g. `d0 = d1 = 1e200`, `dy_u = 0.5`).
-    let one_m_y = 1.0 - dy_u;
+    // Group `one_m_y * d0_n - dy_u * d1_n` before adding the `s_n` terms so `s_n` is never
+    // swamped by `d0_n + d1_n` when `d0, d1 >> s`.
     let diff = one_m_y * d0_n - dy_u * d1_n;
-    let a = -diff + (1.0 - 2.0 * dy_u) * s_n;
+    let a = -diff + (one_m_y - dy_u) * s_n;
     let b = diff + 2.0 * dy_u * s_n;
     let c = -dy_u * s_n;
 
@@ -2129,6 +2133,11 @@ fn rqs_solve_bin_xi(dy_u: f64, s: f64, d0: f64, d1: f64) -> f64 {
     }
 }
 
+#[cfg(test)]
+fn rqs_solve_bin_xi(dy_u: f64, s: f64, d0: f64, d1: f64) -> f64 {
+    rqs_solve_bin_xi_dual(dy_u, 1.0 - dy_u, s, d0, d1)
+}
+
 /// Exact analytic inverse 1D monotonic RQS transform `y -> (x, log |dy/dx|)` via the
 /// overflow-free, cancellation-free Citardauq quadratic formula.
 fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
@@ -2143,20 +2152,33 @@ fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
     let d0 = kn.derivs[k];
     let d1 = kn.derivs[k + 1];
 
-    let dy_lo = (y - kn.y_knots[k]).max(0.0);
-    let dy_hi = (kn.y_knots[k + 1] - y).max(0.0);
-    let near_right = dy_hi < dy_lo;
-    let (x, xi, eta) = if near_right {
+    let dy_u = ((y - kn.y_knots[k]) / h).clamp(0.0, 1.0);
+    let one_m_dy_u = ((kn.y_knots[k + 1] - y) / h).clamp(0.0, 1.0);
+
+    // Choose the input reconstruction knot (`x_k` vs `x_{k+1}`) by comparing `y` against the
+    // exact normalized spline value at the input midpoint `xi = 0.5`:
+    //   `y_rel(0.5) = (s + d0) / (2s + d0 + d1)`
+    // so `xi > 0.5` iff `dy_u > y_rel_mid`, preserving full 53-bit precision for both
+    // asymmetric steep-left (`d0 = 1e200, d1 = 1e199, y = 0.75`) and steep-right
+    // (`d0 = 1, d1 = 1e200, y = 4e-200`) bins.
+    let d_max = s.abs().max(d0.abs()).max(d1.abs());
+    let near_right_x = if d_max.is_finite() && d_max > 0.0 {
+        let s_n = s / d_max;
+        let d0_n = d0 / d_max;
+        let d1_n = d1 / d_max;
+        let y_rel_mid = (s_n + d0_n) / (2.0 * s_n + d0_n + d1_n);
+        dy_u > y_rel_mid
+    } else {
+        one_m_dy_u < dy_u
+    };
+
+    let (x, xi, eta) = if near_right_x {
         // Exact left-right RQS symmetry: `1 - y_rel(1 - eta; s, d0, d1) == y_rel(eta; s, d1, d0)`.
-        // Solving directly for distance `eta = 1 - xi` from the right knot preserves sub-ULP
-        // accuracy even when `eta = 5e-201` (where `1 - eta` rounds to `1.0`).
-        let one_m_dy_u = (dy_hi / h).clamp(0.0, 1.0);
-        let eta = rqs_solve_bin_xi(one_m_dy_u, s, d1, d0);
+        let eta = rqs_solve_bin_xi_dual(one_m_dy_u, dy_u, s, d1, d0);
         let x = kn.x_knots[k + 1] - w * eta;
         (x, 1.0 - eta, eta)
     } else {
-        let dy_u = (dy_lo / h).clamp(0.0, 1.0);
-        let xi = rqs_solve_bin_xi(dy_u, s, d0, d1);
+        let xi = rqs_solve_bin_xi_dual(dy_u, one_m_dy_u, s, d0, d1);
         let x = kn.x_knots[k] + w * xi;
         (x, xi, 1.0 - xi)
     };
@@ -7632,6 +7654,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn rqs_inverse_overflow_and_cancellation_free_extreme_derivatives() {
         // S4 regression 1: unit-secant bin s = 1.0 with d_k = d_{k+1} = 1e10 at 75% interior point.
         // Previously (-b - sqrt(disc)) suffered catastrophic cancellation and snapped xi to 1.0
@@ -7732,5 +7755,35 @@ mod tests {
                 );
             }
         }
+
+        // S4 & S10 asymmetric extreme-derivative regressions on unit bin [0, 1] (bin 2 of [-2, 2]):
+        // 1) d0 = 1e200, d1 = 1e199, y = 0.75 => exact x ~= 4.2857e-200 (near left knot 0, y_mid ~= 0.909).
+        let mut raw_asym_l = vec![0.0_f64; rqs_params_per_dim(n_bins)];
+        raw_asym_l[2 * n_bins + 1] = 1e200; // knot 2 (x = 0)
+        raw_asym_l[2 * n_bins + 2] = 1e199; // knot 3 (x = 1)
+        let (x_al, ld_al) = rqs_inverse_1d_with(0.75, &raw_asym_l, n_bins, bound);
+        assert!(
+            x_al.is_finite() && x_al > 0.0 && (x_al - 3.0 / 7.0e199).abs() < 1e-210,
+            "asymmetric steep-left inverse failed: x={x_al}, ld={ld_al}"
+        );
+        let (y_al, ld_al_f) = rqs_forward_1d_with(x_al, &raw_asym_l, n_bins, bound);
+        assert!(
+            (y_al - 0.75).abs() < 1e-12 && (ld_al_f - ld_al).abs() < 1e-9,
+            "asymmetric steep-left round-trip failed: y={y_al}, ld={ld_al} vs {ld_al_f}"
+        );
+
+        // 2) d0 ~= 1.0 (raw = 0.0), d1 = 1e200, x = 0.75 => y ~= 4e-200 -> x = 0.75.
+        let mut raw_asym_r = vec![0.0_f64; rqs_params_per_dim(n_bins)];
+        raw_asym_r[2 * n_bins + 2] = 1e200; // knot 3 (x = 1)
+        let (y_ar, ld_ar_f) = rqs_forward_1d_with(0.75, &raw_asym_r, n_bins, bound);
+        assert!(
+            y_ar.is_finite() && y_ar > 0.0 && (y_ar - 4e-200).abs() < 1e-201,
+            "asymmetric steep-right forward failed: y={y_ar}, ld={ld_ar_f}"
+        );
+        let (x_ar, ld_ar_i) = rqs_inverse_1d_with(y_ar, &raw_asym_r, n_bins, bound);
+        assert!(
+            (x_ar - 0.75).abs() < 1e-12 && (ld_ar_i - ld_ar_f).abs() < 1e-9,
+            "asymmetric steep-right round-trip failed: x={x_ar}, ld={ld_ar_f} vs {ld_ar_i}"
+        );
     }
 }
