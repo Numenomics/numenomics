@@ -1,0 +1,27 @@
+[package]
+name = "numenomics-sbi"
+description = "Native pure-Rust simulation-based and amortized Bayesian inference (CAP compositional block proposals, TailFlow-SBI heavy-tailed flow matching + NRE, LC2ST & split-conformal calibration, ExternalProposalAdapter)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+faer.workspace = true
+numenomics-core = { path = "../numenomics-core" }
+numenomics-diag = { path = "../numenomics-diag" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

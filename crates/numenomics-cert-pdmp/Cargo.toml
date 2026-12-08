@@ -1,0 +1,29 @@
+[package]
+name = "numenomics-cert-pdmp"
+description = "Cascade vNext CertifiedCore (transport-residual quadratic-Taylor enclosures, All-Events TV, Theorem-B Hoeffding, Rhee-Glynn) and AutoHorizon-SPDMP (1D ray Taylor thinning, analytic log-barriers, Ising release clocks, windowed conservative-parallel Sticky Zig-Zag, Sticky BPS)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon", "faer/rayon", "numenomics-algo/parallel"]
+
+[dependencies]
+faer.workspace = true
+numenomics-algo = { path = "../numenomics-algo", default-features = false }
+numenomics-core = { path = "../numenomics-core" }
+rayon = { workspace = true, optional = true }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

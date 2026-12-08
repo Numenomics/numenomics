@@ -1,0 +1,2269 @@
+//! Zero-dependency lifting of `stanc3 --debug-mir` (plus `--info` JSON) into a
+//! [`FactorGraph`].
+//!
+//! Lifting levels:
+//!
+//! * **L0** — opaque fallback: typed parameter blocks plus one
+//!   [`FactorKind::OpaqueLeaf`] over every slot (unsupported control flow or transforms).
+//! * **L1** — dependency graph: `prepare_data` is interpreted exactly, `log_prob` is
+//!   executed symbolically (data-bounded `for` loops unrolled, `id[]` index arrays
+//!   resolved), each `target +=` statement becomes factors; statements outside the
+//!   whitelist become opaque leaves over their exact (conservative) slot dependencies.
+//!   Plates and Hessian sparsity follow from the graph.
+//! * **L2** — every statement is whitelisted (`normal`, `std_normal`, `student_t`,
+//!   `wiener`, `bernoulli_logit`, `poisson`, `gamma`, `beta`, `ordered_logistic`):
+//!   the graph is fully white-box. Data-design normal likelihoods are recognized as
+//!   [`FactorKind::LinearGaussian`]; Wiener walls (`ndt_i < min_j rt_ij`) are then
+//!   extracted by the planner.
+//!
+//! Storage conventions follow Stan's unconstrained parameter order: vectors and matrices
+//! are column-major, arrays are row-major.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+
+use crate::error::{IrError, IrResult};
+use crate::graph::{
+    BlockId, Expr, FactorGraph, FactorKind, LinearGaussianSpec, LocalTape, NoiseKind, OffsetKind,
+    OpaqueLeafSpec, UnOp,
+};
+use crate::schema::{SupportConstraint, VarType};
+use crate::wiener::Boundary;
+
+// =======================================================================================
+// S-expressions
+// =======================================================================================
+
+/// A parsed s-expression (`<opaque>` and quoted strings are atoms).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sexp {
+    /// Atom.
+    Atom(String),
+    /// List.
+    List(Vec<Sexp>),
+}
+
+impl Sexp {
+    /// Parse one s-expression (the whole input).
+    ///
+    /// # Errors
+    /// Returns [`IrError::Parse`] on unbalanced parentheses, unterminated strings, or
+    /// trailing input.
+    pub fn parse(text: &str) -> IrResult<Self> {
+        let b = text.as_bytes();
+        let err = |offset: usize, m: &str| IrError::Parse {
+            offset,
+            message: m.into(),
+        };
+        let mut stack: Vec<Vec<Self>> = Vec::new();
+        let mut done: Option<Self> = None;
+        let mut i = 0;
+        let mut push = |node: Self, stack: &mut Vec<Vec<Self>>, at: usize| -> IrResult<()> {
+            if let Some(top) = stack.last_mut() {
+                top.push(node);
+                Ok(())
+            } else if done.is_none() {
+                done = Some(node);
+                Ok(())
+            } else {
+                Err(err(at, "trailing input after the top-level expression"))
+            }
+        };
+        while i < b.len() {
+            match b[i] {
+                c if c.is_ascii_whitespace() => i += 1,
+                b'(' => {
+                    stack.push(Vec::new());
+                    i += 1;
+                }
+                b')' => {
+                    let items = stack.pop().ok_or_else(|| err(i, "unbalanced ')'"))?;
+                    push(Self::List(items), &mut stack, i)?;
+                    i += 1;
+                }
+                b'"' => {
+                    let start = i;
+                    let mut s = String::new();
+                    i += 1;
+                    loop {
+                        match b.get(i) {
+                            None => return Err(err(start, "unterminated string")),
+                            Some(b'"') => break,
+                            Some(b'\\') => {
+                                if let Some(&c) = b.get(i + 1) {
+                                    s.push(char::from(c));
+                                }
+                                i += 2;
+                            }
+                            Some(_) => {
+                                let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+                                s.push_str(&text[i..i + ch_len]);
+                                i += ch_len;
+                            }
+                        }
+                    }
+                    i += 1;
+                    push(Self::Atom(s), &mut stack, start)?;
+                }
+                _ => {
+                    let start = i;
+                    while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'(' && b[i] != b')'
+                    {
+                        i += 1;
+                    }
+                    push(Self::Atom(text[start..i].to_string()), &mut stack, start)?;
+                }
+            }
+        }
+        if !stack.is_empty() {
+            return Err(err(b.len(), "unclosed '('"));
+        }
+        done.ok_or_else(|| err(0, "empty input"))
+    }
+
+    /// Atom text.
+    #[must_use]
+    pub fn atom(&self) -> Option<&str> {
+        if let Self::Atom(a) = self {
+            Some(a)
+        } else {
+            None
+        }
+    }
+
+    /// List items.
+    #[must_use]
+    pub fn list(&self) -> Option<&[Self]> {
+        if let Self::List(l) = self {
+            Some(l)
+        } else {
+            None
+        }
+    }
+
+    /// First atom of a list.
+    #[must_use]
+    pub fn head(&self) -> Option<&str> {
+        self.list().and_then(|l| l.first()).and_then(Self::atom)
+    }
+
+    /// Value of a `(key value)` field inside a record list.
+    #[must_use]
+    pub fn field(&self, key: &str) -> Option<&Self> {
+        self.list()?
+            .iter()
+            .find(|x| x.head() == Some(key))
+            .and_then(|x| x.list())
+            .and_then(|l| l.get(1))
+    }
+
+    /// Remove `((pattern P) (meta M))` wrappers recursively.
+    #[must_use]
+    pub fn strip_meta(self) -> Self {
+        match self {
+            Self::Atom(_) => self,
+            Self::List(items) => {
+                if items.len() == 2
+                    && items[0].head() == Some("pattern")
+                    && items[1].head() == Some("meta")
+                {
+                    if let Some(Self::List(p)) = items.into_iter().next()
+                        && let Some(inner) = p.into_iter().nth(1)
+                    {
+                        return inner.strip_meta();
+                    }
+                    return Self::List(vec![]);
+                }
+                Self::List(items.into_iter().map(Self::strip_meta).collect())
+            }
+        }
+    }
+
+    fn show(&self) -> String {
+        match self {
+            Self::Atom(a) => a.clone(),
+            Self::List(l) => format!(
+                "({})",
+                l.iter().map(Self::show).collect::<Vec<_>>().join(" ")
+            ),
+        }
+    }
+}
+
+fn unsupported(what: impl Into<String>) -> IrError {
+    IrError::UnsupportedMir(what.into())
+}
+
+// =======================================================================================
+// --info JSON
+// =======================================================================================
+
+/// Parsed `stanc --info` output.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StanInfo {
+    /// Parameter names with their number of dimensions.
+    pub parameters: BTreeMap<String, usize>,
+    /// Data input names with their number of dimensions.
+    pub inputs: BTreeMap<String, usize>,
+    /// Distributions used by the model.
+    pub distributions: Vec<String>,
+    /// Functions used by the model.
+    pub functions: Vec<String>,
+}
+
+/// Parse `stanc --info` JSON.
+///
+/// # Errors
+/// Returns [`IrError::Parse`] on malformed JSON.
+pub fn parse_info(text: &str) -> IrResult<StanInfo> {
+    let v: Json = serde_json::from_str(text).map_err(|e| IrError::Parse {
+        offset: e.column(),
+        message: e.to_string(),
+    })?;
+    let dims = |key: &str| -> BTreeMap<String, usize> {
+        v.get(key)
+            .and_then(Json::as_object)
+            .map(|o| {
+                o.iter()
+                    .map(|(k, x)| {
+                        (
+                            k.clone(),
+                            x.get("dimensions")
+                                .and_then(Json::as_u64)
+                                .and_then(|d| usize::try_from(d).ok())
+                                .unwrap_or(0),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let strings = |key: &str| -> Vec<String> {
+        v.get(key)
+            .and_then(Json::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(StanInfo {
+        parameters: dims("parameters"),
+        inputs: dims("inputs"),
+        distributions: strings("distributions"),
+        functions: strings("functions"),
+    })
+}
+
+// =======================================================================================
+// Tensors
+// =======================================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Scalar,
+    Vector,
+    RowVector,
+    Matrix,
+    Array,
+}
+
+#[derive(Clone, Debug)]
+struct Tensor {
+    kind: Kind,
+    shape: Vec<usize>,
+    data: Vec<Expr>,
+    int: bool,
+}
+
+impl Tensor {
+    fn scalar(e: Expr, int: bool) -> Self {
+        Self {
+            kind: Kind::Scalar,
+            shape: vec![],
+            data: vec![e],
+            int,
+        }
+    }
+
+    fn zeros(kind: Kind, shape: Vec<usize>, int: bool) -> Self {
+        let n = shape.iter().product();
+        Self {
+            kind,
+            shape,
+            data: vec![Expr::Const(0.0); n],
+            int,
+        }
+    }
+
+    fn vector(kind: Kind, data: Vec<Expr>, int: bool) -> Self {
+        Self {
+            kind,
+            shape: vec![data.len()],
+            data,
+            int,
+        }
+    }
+
+    fn numel(&self) -> usize {
+        self.data.len()
+    }
+
+    fn is_scalar(&self) -> bool {
+        self.kind == Kind::Scalar
+    }
+
+    fn consts(&self) -> IrResult<Vec<f64>> {
+        self.data
+            .iter()
+            .map(|e| {
+                e.as_const()
+                    .ok_or_else(|| unsupported("parameter-dependent value where data is required"))
+            })
+            .collect()
+    }
+
+    fn as_const(&self) -> IrResult<f64> {
+        if self.numel() != 1 {
+            return Err(unsupported("expected a scalar"));
+        }
+        self.consts().map(|v| v[0])
+    }
+
+    fn as_int(&self) -> IrResult<i64> {
+        let x = self.as_const()?;
+        #[allow(clippy::cast_possible_truncation)]
+        let k = x as i64;
+        #[allow(clippy::cast_precision_loss)]
+        let back = k as f64;
+        if (back - x).abs() > 0.0 {
+            return Err(unsupported(format!("expected an integer, got {x}")));
+        }
+        Ok(k)
+    }
+
+    fn map(&self, f: &dyn Fn(Expr) -> Expr) -> Self {
+        Self {
+            kind: self.kind,
+            shape: self.shape.clone(),
+            data: self.data.iter().cloned().map(f).collect(),
+            int: false,
+        }
+    }
+
+    fn slots(&self) -> Vec<usize> {
+        let mut v = Vec::new();
+        for e in &self.data {
+            e.collect_slots(&mut v);
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
+fn offset_of(kind: Kind, shape: &[usize], idx: &[usize]) -> usize {
+    if kind == Kind::Array {
+        idx.iter().zip(shape).fold(0, |acc, (&i, &s)| acc * s + i)
+    } else {
+        let mut off = 0;
+        let mut stride = 1;
+        for (&i, &s) in idx.iter().zip(shape) {
+            off += i * stride;
+            stride *= s;
+        }
+        off
+    }
+}
+
+fn mul_e(a: Expr, b: Expr) -> Expr {
+    if a.as_const() == Some(0.0) || b.as_const() == Some(0.0) {
+        Expr::Const(0.0)
+    } else {
+        a * b
+    }
+}
+
+fn sum_e(it: impl IntoIterator<Item = Expr>) -> Expr {
+    it.into_iter().fold(Expr::Const(0.0), |a, b| a + b)
+}
+
+#[derive(Clone, Debug)]
+enum Sel {
+    One(usize),
+    Many(Vec<usize>),
+    All,
+    From(usize),
+}
+
+fn positions(t: &Tensor, sels: &[Sel]) -> IrResult<(Vec<usize>, Kind, Vec<usize>)> {
+    let nd = t.shape.len();
+    if sels.len() > nd {
+        return Err(unsupported(format!(
+            "{} indices on a {nd}-dimensional value",
+            sels.len()
+        )));
+    }
+    let mut lists = Vec::with_capacity(nd);
+    let mut kept = Vec::with_capacity(nd);
+    for d in 0..nd {
+        let check = |i: usize| {
+            if i < t.shape[d] {
+                Ok(i)
+            } else {
+                Err(IrError::Data(format!(
+                    "index {} out of range 1..={}",
+                    i + 1,
+                    t.shape[d]
+                )))
+            }
+        };
+        match sels.get(d) {
+            Some(Sel::One(i)) => {
+                lists.push(vec![check(*i)?]);
+                kept.push(false);
+            }
+            Some(Sel::Many(v)) => {
+                lists.push(v.iter().map(|&i| check(i)).collect::<IrResult<Vec<_>>>()?);
+                kept.push(true);
+            }
+            None | Some(Sel::All) => {
+                lists.push((0..t.shape[d]).collect());
+                kept.push(true);
+            }
+            Some(Sel::From(a)) => {
+                lists.push((*a..t.shape[d]).collect());
+                kept.push(true);
+            }
+        }
+    }
+    let shape: Vec<usize> = (0..nd)
+        .filter(|&d| kept[d])
+        .map(|d| lists[d].len())
+        .collect();
+    let kind = match t.kind {
+        Kind::Scalar => return Err(unsupported("indexing a scalar")),
+        Kind::Array => {
+            if shape.is_empty() {
+                Kind::Scalar
+            } else {
+                Kind::Array
+            }
+        }
+        Kind::Vector | Kind::RowVector => {
+            if kept[0] {
+                t.kind
+            } else {
+                Kind::Scalar
+            }
+        }
+        Kind::Matrix => match (kept[0], kept[1]) {
+            (true, true) => Kind::Matrix,
+            (false, true) => Kind::RowVector,
+            (true, false) => Kind::Vector,
+            (false, false) => Kind::Scalar,
+        },
+    };
+    let total: usize = lists.iter().map(Vec::len).product();
+    let mut out = Vec::with_capacity(total);
+    let mut counter = vec![0usize; nd];
+    let row_major = kind == Kind::Array;
+    let mut src = vec![0usize; nd];
+    for _ in 0..total {
+        for d in 0..nd {
+            src[d] = lists[d][counter[d]];
+        }
+        out.push(offset_of(t.kind, &t.shape, &src));
+        let order: Vec<usize> = if row_major {
+            (0..nd).rev().collect()
+        } else {
+            (0..nd).collect()
+        };
+        for d in order {
+            counter[d] += 1;
+            if counter[d] < lists[d].len() {
+                break;
+            }
+            counter[d] = 0;
+        }
+    }
+    Ok((out, kind, shape))
+}
+
+// =======================================================================================
+// Lifting result
+// =======================================================================================
+
+/// Lifting level reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum LiftLevel {
+    /// Opaque fallback.
+    L0,
+    /// Dependency graph with opaque leaves.
+    L1,
+    /// Fully white-box whitelisted factors.
+    L2,
+}
+
+/// Per-`target +=` statement lifting record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementLift {
+    /// Statement ordinal in `log_prob` execution order.
+    pub index: usize,
+    /// Distribution / description.
+    pub description: String,
+    /// Factors produced.
+    pub factors: usize,
+    /// Reason the statement became an opaque leaf, if it did.
+    pub opaque_reason: Option<String>,
+}
+
+/// How one Stan parameter maps into the graph.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParamBinding {
+    /// Stan name.
+    pub name: String,
+    /// Block id.
+    pub block: BlockId,
+    /// Stan transform (as written in the MIR).
+    pub transform: String,
+    /// `true` if the block extent scales with a data size.
+    pub replicated: bool,
+}
+
+/// Lifting report.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiftReport {
+    /// Level reached.
+    pub level: LiftLevel,
+    /// Why the model fell back to L0.
+    pub l0_reason: Option<String>,
+    /// `target +=` statements.
+    pub statements: Vec<StatementLift>,
+    /// Variables declared `DataOnly`.
+    pub data_only: Vec<String>,
+    /// Variables declared `AutoDiffable`.
+    pub autodiffable: Vec<String>,
+    /// Data integer arrays used as multi-indices (plate index arrays such as `id`).
+    pub index_arrays: Vec<String>,
+    /// Distributions used outside the L2 whitelist.
+    pub unsupported_distributions: Vec<String>,
+    /// `--info` metadata, if supplied.
+    pub info: Option<StanInfo>,
+}
+
+/// Lifted model.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiftedModel {
+    /// The factor graph (plates detected).
+    pub graph: FactorGraph,
+    /// Report.
+    pub report: LiftReport,
+    /// Parameter bindings in Stan order.
+    pub parameters: Vec<ParamBinding>,
+}
+
+/// Lift a Stan model from its `--debug-mir` text, optional `--info` JSON, and Stan JSON data.
+///
+/// # Errors
+/// Returns [`IrError::Parse`] for malformed inputs, [`IrError::Data`] for missing or
+/// ill-shaped data, and [`IrError::UnsupportedMir`] if `prepare_data` cannot be
+/// interpreted. Unsupported `log_prob` constructs and parameter transforms never error:
+/// they lower the lifting level (L1 opaque leaves, or the L0 fallback).
+pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult<LiftedModel> {
+    let prog = Sexp::parse(mir)?.strip_meta();
+    let info = info.map(parse_info).transpose()?;
+    let data: Json = serde_json::from_str(data_json).map_err(|e| IrError::Parse {
+        offset: e.column(),
+        message: e.to_string(),
+    })?;
+    let section = |name: &str| -> Option<&Sexp> {
+        prog.list()?
+            .iter()
+            .find(|s| s.head() == Some(name))
+            .and_then(|s| s.list()?.get(1))
+    };
+    let input_vars = section("input_vars").ok_or_else(|| unsupported("missing input_vars"))?;
+    let prepare = section("prepare_data").ok_or_else(|| unsupported("missing prepare_data"))?;
+    let log_prob = section("log_prob").ok_or_else(|| unsupported("missing log_prob"))?;
+    let outputs = section("output_vars").ok_or_else(|| unsupported("missing output_vars"))?;
+
+    let mut ex = Exec::new();
+    // Input declarations.
+    for v in input_vars.list().unwrap_or(&[]) {
+        let l = v.list().unwrap_or(&[]);
+        if let (Some(name), Some(ty)) = (l.first().and_then(Sexp::atom), l.get(2)) {
+            ex.inputs.insert(name.to_string(), ty.clone());
+        }
+    }
+    ex.data = Some(data);
+    ex.mode = Mode::Data;
+    for s in prepare.list().unwrap_or(&[]) {
+        ex.exec(s)?;
+    }
+    for name in ex.scopes[0].keys() {
+        ex.data_only.insert(name.clone());
+    }
+    // Parameters.
+    let mut params = Vec::new();
+    for v in outputs.list().unwrap_or(&[]) {
+        let l = v.list().unwrap_or(&[]);
+        let (Some(name), Some(fields)) = (l.first().and_then(Sexp::atom), l.get(2)) else {
+            continue;
+        };
+        if fields.field("out_block").and_then(Sexp::atom) != Some("Parameters") {
+            continue;
+        }
+        params.push((
+            name.to_string(),
+            fields
+                .field("out_constrained_st")
+                .cloned()
+                .unwrap_or(Sexp::Atom("SReal".into())),
+            fields
+                .field("out_unconstrained_st")
+                .cloned()
+                .unwrap_or(Sexp::Atom("SReal".into())),
+            fields
+                .field("out_trans")
+                .cloned()
+                .unwrap_or(Sexp::Atom("Identity".into())),
+        ));
+    }
+    let typed = ex.bind_parameters(&params);
+    let mut l0_reason = typed.as_ref().err().map(ToString::to_string);
+    if l0_reason.is_none() {
+        ex.mode = Mode::Model;
+        ex.scopes.push(BTreeMap::new());
+        let mut result = Ok(());
+        for s in log_prob.list().unwrap_or(&[]) {
+            result = ex.exec(s);
+            if result.is_err() {
+                break;
+            }
+        }
+        if let Err(e) = result {
+            l0_reason = Some(e.to_string());
+        }
+    }
+    let mut report = LiftReport {
+        level: LiftLevel::L2,
+        l0_reason: None,
+        statements: std::mem::take(&mut ex.statements),
+        data_only: ex.data_only.iter().cloned().collect(),
+        autodiffable: ex.autodiffable.iter().cloned().collect(),
+        index_arrays: ex.index_arrays.iter().cloned().collect(),
+        unsupported_distributions: ex.unsupported_dists.iter().cloned().collect(),
+        info: info.clone(),
+    };
+    if let Some(info) = &info {
+        for d in &info.distributions {
+            let base = d
+                .trim_end_matches("_lupdf")
+                .trim_end_matches("_lpdf")
+                .trim_end_matches("_lupmf")
+                .trim_end_matches("_lpmf");
+            if !WHITELIST.contains(&base)
+                && !report.unsupported_distributions.contains(&base.to_string())
+            {
+                report.unsupported_distributions.push(base.to_string());
+            }
+        }
+    }
+    let (mut graph, parameters) = if let Some(reason) = l0_reason {
+        report.level = LiftLevel::L0;
+        report.l0_reason = Some(reason);
+        report.statements.clear();
+        let (mut g, bindings) = ex.l0_blocks(&params)?;
+        let all: Vec<Expr> = (0..g.n_slots()).map(Expr::Slot).collect();
+        g.add_factor(
+            "log_prob",
+            FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                name: "Stan log_prob (L0 opaque fallback)".into(),
+                handle: None,
+            }),
+            &all,
+        )?;
+        (g, bindings)
+    } else {
+        if ex.graph.has_opaque() {
+            report.level = LiftLevel::L1;
+        }
+        (
+            std::mem::take(&mut ex.graph),
+            std::mem::take(&mut ex.bindings),
+        )
+    };
+    graph.detect_plates();
+    Ok(LiftedModel {
+        graph,
+        report,
+        parameters,
+    })
+}
+
+const WHITELIST: [&str; 11] = [
+    "normal",
+    "std_normal",
+    "student_t",
+    "wiener",
+    "bernoulli_logit",
+    "poisson",
+    "poisson_log",
+    "gamma",
+    "beta",
+    "ordered_logistic",
+    "multi_normal_prec",
+];
+
+// =======================================================================================
+// Executor
+// =======================================================================================
+
+#[derive(Clone, Debug)]
+enum Val {
+    T(Tensor),
+    /// Value not representable symbolically; carries its slot dependencies.
+    Opaque(Vec<usize>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Data,
+    Model,
+}
+
+struct Exec {
+    scopes: Vec<BTreeMap<String, Val>>,
+    inputs: BTreeMap<String, Sexp>,
+    data: Option<Json>,
+    mode: Mode,
+    graph: FactorGraph,
+    bindings: Vec<ParamBinding>,
+    param_vals: BTreeMap<String, Tensor>,
+    statements: Vec<StatementLift>,
+    data_only: BTreeSet<String>,
+    autodiffable: BTreeSet<String>,
+    index_arrays: BTreeSet<String>,
+    unsupported_dists: BTreeSet<String>,
+    budget: usize,
+}
+
+const OP_BUDGET: usize = 50_000_000;
+
+impl Exec {
+    fn new() -> Self {
+        Self {
+            scopes: vec![BTreeMap::new()],
+            inputs: BTreeMap::new(),
+            data: None,
+            mode: Mode::Data,
+            graph: FactorGraph::new(),
+            bindings: Vec::new(),
+            param_vals: BTreeMap::new(),
+            statements: Vec::new(),
+            data_only: BTreeSet::new(),
+            autodiffable: BTreeSet::new(),
+            index_arrays: BTreeSet::new(),
+            unsupported_dists: BTreeSet::new(),
+            budget: OP_BUDGET,
+        }
+    }
+
+    fn tick(&mut self, n: usize) -> IrResult<()> {
+        self.budget = self
+            .budget
+            .checked_sub(n)
+            .ok_or_else(|| unsupported("unrolled program exceeds the operation budget"))?;
+        Ok(())
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Val> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    fn set(&mut self, name: &str, v: Val) {
+        for s in self.scopes.iter_mut().rev() {
+            if let Some(slot) = s.get_mut(name) {
+                *slot = v;
+                return;
+            }
+        }
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(name.to_string(), v);
+        }
+    }
+
+    fn declare(&mut self, name: &str, v: Val) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(name.to_string(), v);
+        }
+    }
+
+    // ------------------------------------------------------------------ types & data
+
+    fn sized_type(&mut self, t: &Sexp) -> IrResult<(Kind, Vec<usize>, bool)> {
+        if let Some(a) = t.atom() {
+            return match a {
+                "SInt" => Ok((Kind::Scalar, vec![], true)),
+                "SReal" => Ok((Kind::Scalar, vec![], false)),
+                other => Err(unsupported(format!("type {other}"))),
+            };
+        }
+        let l = t.list().unwrap_or(&[]);
+        let dim = |ex: &mut Self, e: Option<&Sexp>| -> IrResult<usize> {
+            let e = e.ok_or_else(|| unsupported("missing dimension"))?;
+            let k = ex.eval(e)?.as_int()?;
+            usize::try_from(k).map_err(|_| IrError::Data(format!("negative dimension {k}")))
+        };
+        match t.head() {
+            Some("Sized") => self.sized_type(l.get(1).ok_or_else(|| unsupported("Sized"))?),
+            Some("SVector") => Ok((Kind::Vector, vec![dim(self, l.last())?], false)),
+            Some("SRowVector") => Ok((Kind::RowVector, vec![dim(self, l.last())?], false)),
+            Some("SMatrix") => {
+                let r = dim(self, l.get(l.len().saturating_sub(2)))?;
+                let c = dim(self, l.last())?;
+                Ok((Kind::Matrix, vec![r, c], false))
+            }
+            Some("SArray") => {
+                let (_, inner, int) =
+                    self.sized_type(l.get(1).ok_or_else(|| unsupported("SArray"))?)?;
+                let n = dim(self, l.get(2))?;
+                let mut shape = vec![n];
+                shape.extend(inner);
+                Ok((Kind::Array, shape, int))
+            }
+            _ => Err(unsupported(format!("type {}", t.show()))),
+        }
+    }
+
+    fn json_value(&mut self, name: &str, ty: &Sexp) -> IrResult<Tensor> {
+        let (kind, shape, int) = self.sized_type(ty)?;
+        let v = self
+            .data
+            .as_ref()
+            .and_then(|d| d.get(name))
+            .cloned()
+            .ok_or_else(|| IrError::Data(format!("missing data variable `{name}`")))?;
+        let mut flat = Vec::new();
+        flatten_json(&v, &mut flat, name)?;
+        let n: usize = shape.iter().product();
+        if flat.len() != n {
+            return Err(IrError::Data(format!(
+                "`{name}`: expected {n} values, got {}",
+                flat.len()
+            )));
+        }
+        if int && flat.iter().any(|x| x.fract().abs() > 0.0) {
+            return Err(IrError::Data(format!("`{name}` must be integer")));
+        }
+        // JSON is row-major; matrices are stored column-major.
+        let data = if kind == Kind::Matrix {
+            let (r, c) = (shape[0], shape[1]);
+            let mut out = vec![0.0; n];
+            for i in 0..r {
+                for j in 0..c {
+                    out[i + r * j] = flat[i * c + j];
+                }
+            }
+            out
+        } else {
+            flat
+        };
+        Ok(Tensor {
+            kind,
+            shape,
+            data: data.into_iter().map(Expr::Const).collect(),
+            int,
+        })
+    }
+
+    // ------------------------------------------------------------------ parameters
+
+    fn transform_of(&mut self, tr: &Sexp) -> IrResult<(Option<VarType>, Option<(Sexp, Sexp)>)> {
+        // Returns either a native VarType or a (kind, args) substitution request.
+        match tr.atom() {
+            Some("Identity") => return Ok((Some(VarType::Continuous), None)),
+            Some("Ordered") => {
+                return Ok((Some(VarType::Constrained(SupportConstraint::Ordered)), None));
+            }
+            Some("Simplex") => {
+                return Ok((Some(VarType::Constrained(SupportConstraint::Simplex)), None));
+            }
+            Some(other) => return Err(unsupported(format!("transform {other}"))),
+            None => {}
+        }
+        let l = tr.list().unwrap_or(&[]);
+        let arg = |i: usize| l.get(i).cloned().unwrap_or(Sexp::Atom("?".into()));
+        let konst = |ex: &mut Self, e: &Sexp| -> Option<f64> {
+            ex.eval(e)
+                .ok()
+                .filter(|t| t.numel() == 1)
+                .and_then(|t| t.as_const().ok())
+        };
+        match tr.head() {
+            Some("Lower") => match konst(self, &arg(1)) {
+                Some(lo) => Ok((
+                    Some(VarType::Constrained(SupportConstraint::LowerBound(lo))),
+                    None,
+                )),
+                None => Ok((
+                    None,
+                    Some((Sexp::Atom("Lower".into()), Sexp::List(vec![arg(1)]))),
+                )),
+            },
+            Some("Upper") => match konst(self, &arg(1)) {
+                Some(hi) => Ok((
+                    Some(VarType::Constrained(SupportConstraint::UpperBound(hi))),
+                    None,
+                )),
+                None => Ok((
+                    None,
+                    Some((Sexp::Atom("Upper".into()), Sexp::List(vec![arg(1)]))),
+                )),
+            },
+            Some("LowerUpper") => match (konst(self, &arg(1)), konst(self, &arg(2))) {
+                (Some(lo), Some(hi)) => Ok((
+                    Some(VarType::Constrained(SupportConstraint::Bounded { lo, hi })),
+                    None,
+                )),
+                _ => Ok((
+                    None,
+                    Some((
+                        Sexp::Atom("LowerUpper".into()),
+                        Sexp::List(vec![arg(1), arg(2)]),
+                    )),
+                )),
+            },
+            Some("Offset") => Ok((
+                None,
+                Some((
+                    Sexp::Atom("OffsetMultiplier".into()),
+                    Sexp::List(vec![arg(1), lit(1.0)]),
+                )),
+            )),
+            Some("Multiplier") => Ok((
+                None,
+                Some((
+                    Sexp::Atom("OffsetMultiplier".into()),
+                    Sexp::List(vec![lit(0.0), arg(1)]),
+                )),
+            )),
+            Some("OffsetMultiplier") => Ok((
+                None,
+                Some((
+                    Sexp::Atom("OffsetMultiplier".into()),
+                    Sexp::List(vec![arg(1), arg(2)]),
+                )),
+            )),
+            _ => Err(unsupported(format!("transform {}", tr.show()))),
+        }
+    }
+
+    fn data_dependent_extent(t: &Sexp) -> bool {
+        match t {
+            Sexp::Atom(_) => false,
+            Sexp::List(l) => {
+                l.first().and_then(Sexp::atom) == Some("Var")
+                    || l.iter().any(Self::data_dependent_extent)
+            }
+        }
+    }
+
+    /// Create typed blocks and bind parameter values (L1/L2).
+    fn bind_parameters(&mut self, params: &[(String, Sexp, Sexp, Sexp)]) -> IrResult<()> {
+        let mut subst: Vec<(String, Sexp, Sexp, usize)> = Vec::new();
+        for (name, cst, _, tr) in params {
+            let (kind, shape, _) = self.sized_type(cst)?;
+            let replicated = Self::data_dependent_extent(cst);
+            let (vt, sub) = self.transform_of(tr)?;
+            let ty = vt.unwrap_or(VarType::Continuous);
+            if matches!(ty, VarType::Constrained(SupportConstraint::Simplex))
+                && kind != Kind::Vector
+            {
+                return Err(unsupported("simplex on a non-vector"));
+            }
+            let id = self.graph.add_block(name.clone(), ty, &shape, replicated)?;
+            let off = self.graph.blocks()[id.0].con_offset;
+            let n: usize = shape.iter().product();
+            let t = Tensor {
+                kind,
+                shape,
+                data: (off..off + n).map(Expr::Slot).collect(),
+                int: false,
+            };
+            self.param_vals.insert(name.clone(), t);
+            self.bindings.push(ParamBinding {
+                name: name.clone(),
+                block: id,
+                transform: tr.show(),
+                replicated,
+            });
+            if let Some((k, args)) = sub {
+                subst.push((name.clone(), k, args, off));
+            }
+        }
+        // Parameter-dependent bounds and offset/multiplier transforms: exact substitution
+        // with explicit log-Jacobian factors (after all raw blocks exist).
+        self.scopes.push(BTreeMap::new());
+        let current: Vec<(String, Tensor)> = self
+            .param_vals
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (n2, t) in current {
+            self.declare(&n2, Val::T(t));
+        }
+        for (name, k, args, _) in subst {
+            let raw = self.param_vals[&name].clone();
+            let a: Vec<Tensor> = args
+                .list()
+                .unwrap_or(&[])
+                .iter()
+                .map(|e| self.eval(e))
+                .collect::<IrResult<_>>()?;
+            let get = |t: &Tensor, i: usize| {
+                if t.numel() == 1 {
+                    t.data[0].clone()
+                } else {
+                    t.data[i].clone()
+                }
+            };
+            let mut vals = Vec::with_capacity(raw.numel());
+            let mut jac = Vec::with_capacity(raw.numel());
+            for (i, y) in raw.data.iter().enumerate() {
+                let (x, lj) = match k.atom() {
+                    Some("Lower") => (get(&a[0], i) + y.clone().exp(), y.clone()),
+                    Some("Upper") => (get(&a[0], i) - y.clone().exp(), y.clone()),
+                    Some("LowerUpper") => {
+                        let (lo, hi) = (get(&a[0], i), get(&a[1], i));
+                        let w = hi - lo.clone();
+                        (
+                            lo + w.clone() * y.clone().sigmoid(),
+                            w.ln() + y.clone().log_sigmoid() + (-y.clone()).log_sigmoid(),
+                        )
+                    }
+                    _ => {
+                        let (o, m) = (get(&a[0], i), get(&a[1], i));
+                        (o + m.clone() * y.clone(), m.ln())
+                    }
+                };
+                vals.push(x);
+                jac.push(lj);
+            }
+            let jsum = sum_e(jac);
+            if jsum.as_const().is_none_or(|c| c.abs() > 0.0) {
+                self.graph.add_factor(
+                    format!("jacobian({name})"),
+                    FactorKind::Expression,
+                    &[jsum],
+                )?;
+            }
+            let t = Tensor { data: vals, ..raw };
+            self.param_vals.insert(name, t);
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn l0_blocks(
+        &mut self,
+        params: &[(String, Sexp, Sexp, Sexp)],
+    ) -> IrResult<(FactorGraph, Vec<ParamBinding>)> {
+        let mut g = FactorGraph::new();
+        let mut b = Vec::new();
+        for (name, cst, unc, tr) in params {
+            let (_, shape, _) = self.sized_type(unc).or_else(|_| self.sized_type(cst))?;
+            let replicated = Self::data_dependent_extent(cst);
+            let n: usize = shape.iter().product();
+            let id = g.add_block(name.clone(), VarType::Continuous, &[n], replicated)?;
+            b.push(ParamBinding {
+                name: name.clone(),
+                block: id,
+                transform: format!("unconstrained({})", tr.show()),
+                replicated,
+            });
+        }
+        Ok((g, b))
+    }
+
+    // ------------------------------------------------------------------ statements
+
+    fn exec_block(&mut self, stmts: &Sexp) -> IrResult<()> {
+        self.scopes.push(BTreeMap::new());
+        let mut r = Ok(());
+        for s in stmts.list().unwrap_or(&[]) {
+            r = self.exec(s);
+            if r.is_err() {
+                break;
+            }
+        }
+        self.scopes.pop();
+        r
+    }
+
+    fn deps(&self, e: &Sexp) -> Vec<usize> {
+        let mut out = BTreeSet::new();
+        let mut stack = vec![e];
+        while let Some(x) = stack.pop() {
+            if let Some(l) = x.list() {
+                if l.len() == 2
+                    && l[0].atom() == Some("Var")
+                    && let Some(name) = l[1].atom()
+                {
+                    match self.lookup(name) {
+                        Some(Val::T(t)) => out.extend(t.slots()),
+                        Some(Val::Opaque(d)) => out.extend(d.iter().copied()),
+                        None => {}
+                    }
+                }
+                stack.extend(l.iter());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn exec(&mut self, s: &Sexp) -> IrResult<()> {
+        self.tick(1)?;
+        let l = s.list().unwrap_or(&[]);
+        match s.head() {
+            Some("Decl") => {
+                let name = s
+                    .field("decl_id")
+                    .and_then(Sexp::atom)
+                    .ok_or_else(|| unsupported("Decl without id"))?
+                    .to_string();
+                let ad = s
+                    .field("decl_adtype")
+                    .and_then(Sexp::atom)
+                    .unwrap_or("DataOnly");
+                if self.mode == Mode::Model {
+                    if ad == "AutoDiffable" {
+                        self.autodiffable.insert(name.clone());
+                    } else {
+                        self.data_only.insert(name.clone());
+                    }
+                    if let Some(t) = self.param_vals.get(&name) {
+                        let t = t.clone();
+                        self.declare(&name, Val::T(t));
+                        return Ok(());
+                    }
+                }
+                if self.mode == Mode::Data
+                    && self.lookup(&name).is_none()
+                    && let Some(ty) = self.inputs.get(&name).cloned()
+                {
+                    let t = self.json_value(&name, &ty)?;
+                    self.declare(&name, Val::T(t));
+                    return Ok(());
+                }
+                let ty = s
+                    .field("decl_type")
+                    .ok_or_else(|| unsupported("Decl without type"))?
+                    .clone();
+                let init = s.field("initialize");
+                let v = if let Some(e) = init.and_then(|i| {
+                    if i.head() == Some("Assign") {
+                        i.list().and_then(|l| l.get(1))
+                    } else {
+                        None
+                    }
+                }) {
+                    match self.eval(e) {
+                        Ok(t) => Val::T(t),
+                        Err(_) if self.mode == Mode::Model => Val::Opaque(self.deps(e)),
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    let (kind, shape, int) = self.sized_type(&ty)?;
+                    Val::T(Tensor::zeros(kind, shape, int))
+                };
+                self.declare(&name, v);
+                Ok(())
+            }
+            Some("Assignment") => {
+                let lhs = l.get(1).ok_or_else(|| unsupported("Assignment"))?;
+                let rhs = l.last().ok_or_else(|| unsupported("Assignment"))?;
+                let lv = lhs.list().unwrap_or(&[]);
+                let target = lv.first().ok_or_else(|| unsupported("lvalue"))?;
+                if target.head() != Some("LVariable") {
+                    return Err(unsupported(format!("lvalue {}", target.show())));
+                }
+                let name = target
+                    .list()
+                    .and_then(|t| t.get(1))
+                    .and_then(Sexp::atom)
+                    .ok_or_else(|| unsupported("lvalue"))?
+                    .to_string();
+                let idx = lv.get(1).and_then(Sexp::list).unwrap_or(&[]).to_vec();
+                let value = self.eval(rhs);
+                let value = match value {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if self.mode == Mode::Data {
+                            return Err(e);
+                        }
+                        let mut d = self.deps(rhs);
+                        if let Some(Val::T(old)) = self.lookup(&name) {
+                            d.extend(old.slots());
+                        } else if let Some(Val::Opaque(old)) = self.lookup(&name) {
+                            d.extend(old.iter().copied());
+                        }
+                        d.sort_unstable();
+                        d.dedup();
+                        self.set(&name, Val::Opaque(d));
+                        return Ok(());
+                    }
+                };
+                let cur = self.lookup(&name).cloned();
+                match cur {
+                    Some(Val::T(mut t)) => {
+                        if idx.is_empty() {
+                            if value.numel() != t.numel() && !value.is_scalar() {
+                                return Err(IrError::Data(format!(
+                                    "size mismatch assigning `{name}`"
+                                )));
+                            }
+                            if value.is_scalar() && !t.is_scalar() {
+                                t.data = vec![value.data[0].clone(); t.numel()];
+                            } else {
+                                t.data = value.data;
+                            }
+                            t.int &= value.int;
+                        } else {
+                            let sels = self.selectors(&idx)?;
+                            let (pos, _, _) = positions(&t, &sels)?;
+                            if value.numel() == 1 {
+                                for p in pos {
+                                    t.data[p] = value.data[0].clone();
+                                }
+                            } else if value.numel() == pos.len() {
+                                for (p, v) in pos.into_iter().zip(value.data) {
+                                    t.data[p] = v;
+                                }
+                            } else {
+                                return Err(IrError::Data(format!(
+                                    "size mismatch in indexed assignment to `{name}`"
+                                )));
+                            }
+                        }
+                        self.set(&name, Val::T(t));
+                    }
+                    Some(Val::Opaque(mut d)) => {
+                        d.extend(value.slots());
+                        d.sort_unstable();
+                        d.dedup();
+                        self.set(&name, Val::Opaque(d));
+                    }
+                    None => {
+                        if idx.is_empty() {
+                            self.set(&name, Val::T(value));
+                        } else {
+                            return Err(unsupported(format!("assignment to undeclared `{name}`")));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Some("Block" | "SList") => self.exec_block(l.get(1).unwrap_or(&Sexp::List(vec![]))),
+            Some("Profile") => self.exec_block(l.get(2).unwrap_or(&Sexp::List(vec![]))),
+            Some("For") => {
+                let var = s
+                    .field("loopvar")
+                    .and_then(Sexp::atom)
+                    .ok_or_else(|| unsupported("For"))?
+                    .to_string();
+                let lo = self
+                    .eval(s.field("lower").ok_or_else(|| unsupported("For"))?)?
+                    .as_int()?;
+                let hi = self
+                    .eval(s.field("upper").ok_or_else(|| unsupported("For"))?)?
+                    .as_int()?;
+                let body = s.field("body").ok_or_else(|| unsupported("For"))?.clone();
+                for k in lo..=hi {
+                    self.scopes.push(BTreeMap::new());
+                    #[allow(clippy::cast_precision_loss)]
+                    self.declare(&var, Val::T(Tensor::scalar(Expr::Const(k as f64), true)));
+                    let r = self.exec(&body);
+                    self.scopes.pop();
+                    r?;
+                }
+                Ok(())
+            }
+            Some("IfElse") => {
+                let c = self.eval(l.get(1).ok_or_else(|| unsupported("IfElse"))?)?;
+                let c = c
+                    .as_const()
+                    .map_err(|_| unsupported("parameter-dependent branch"))?;
+                if c.abs() > 0.0 {
+                    self.exec(l.get(2).ok_or_else(|| unsupported("IfElse"))?)
+                } else if let Some(e) = l.get(3).and_then(Sexp::list).and_then(<[Sexp]>::first) {
+                    self.exec(e)
+                } else {
+                    Ok(())
+                }
+            }
+            Some("NRFunApp") => {
+                let f = l.get(1).ok_or_else(|| unsupported("NRFunApp"))?;
+                match f.head() {
+                    Some("CompilerInternal") => Ok(()),
+                    Some("StanLib") => match f.list().and_then(|x| x.get(1)).and_then(Sexp::atom) {
+                        Some("print" | "reject" | "fatal_error") => Ok(()),
+                        other => Err(unsupported(format!("statement {}", other.unwrap_or("?")))),
+                    },
+                    _ => Err(unsupported(format!("statement {}", f.show()))),
+                }
+            }
+            Some("TargetPE") => {
+                if self.mode != Mode::Model {
+                    return Err(unsupported("target += outside log_prob"));
+                }
+                let e = l.get(1).ok_or_else(|| unsupported("TargetPE"))?.clone();
+                self.target(&e)
+            }
+            Some("Skip") => Ok(()),
+            Some(other) => Err(unsupported(format!("statement {other}"))),
+            None => match s {
+                Sexp::Atom(a) if a == "Skip" => Ok(()),
+                Sexp::List(v) if v.is_empty() => Ok(()),
+                _ => Err(unsupported(format!("statement {}", s.show()))),
+            },
+        }
+    }
+
+    fn selectors(&mut self, idx: &[Sexp]) -> IrResult<Vec<Sel>> {
+        let mut out = Vec::with_capacity(idx.len());
+        for ix in idx {
+            let one = |ex: &mut Self, e: &Sexp| -> IrResult<usize> {
+                let k = ex.eval(e)?.as_int()?;
+                usize::try_from(k - 1).map_err(|_| IrError::Data(format!("index {k} < 1")))
+            };
+            let l = ix.list().unwrap_or(&[]);
+            match ix.head().or_else(|| ix.atom()) {
+                Some("Single") => out.push(Sel::One(one(
+                    self,
+                    l.get(1).ok_or_else(|| unsupported("Single"))?,
+                )?)),
+                Some("MultiIndex") => {
+                    let e = l.get(1).ok_or_else(|| unsupported("MultiIndex"))?;
+                    collect_vars(e, &mut self.index_arrays);
+                    let t = self.eval(e)?;
+                    let v = t
+                        .consts()?
+                        .into_iter()
+                        .map(|x| {
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let k = x as usize;
+                            if x >= 1.0 {
+                                Ok(k - 1)
+                            } else {
+                                Err(IrError::Data(format!("index {x} < 1")))
+                            }
+                        })
+                        .collect::<IrResult<Vec<_>>>()?;
+                    out.push(Sel::Many(v));
+                }
+                Some("All" | "Omni") => out.push(Sel::All),
+                Some("Upfrom") => {
+                    let a = one(self, l.get(1).ok_or_else(|| unsupported("Upfrom"))?)?;
+                    out.push(Sel::From(a));
+                }
+                Some("Between") => {
+                    let a = one(self, l.get(1).ok_or_else(|| unsupported("Between"))?)?;
+                    let b = one(self, l.get(2).ok_or_else(|| unsupported("Between"))?)?;
+                    out.push(Sel::Many((a..=b).collect()));
+                }
+                _ => return Err(unsupported(format!("index {}", ix.show()))),
+            }
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------ expressions
+
+    #[allow(clippy::too_many_lines)]
+    fn eval(&mut self, e: &Sexp) -> IrResult<Tensor> {
+        self.tick(1)?;
+        let l = e.list().unwrap_or(&[]);
+        match e.head() {
+            Some("Var") => {
+                let name = l
+                    .get(1)
+                    .and_then(Sexp::atom)
+                    .ok_or_else(|| unsupported("Var"))?;
+                match self.lookup(name) {
+                    Some(Val::T(t)) => Ok(t.clone()),
+                    Some(Val::Opaque(_)) => Err(unsupported(format!("`{name}` is not white-box"))),
+                    None => Err(unsupported(format!("unknown variable `{name}`"))),
+                }
+            }
+            Some("Lit") => {
+                let ty = l.get(1).and_then(Sexp::atom).unwrap_or("");
+                let v = l.get(2).and_then(Sexp::atom).unwrap_or("");
+                match ty {
+                    "Int" | "Real" => {
+                        let x: f64 = v.parse().map_err(|_| unsupported(format!("literal {v}")))?;
+                        Ok(Tensor::scalar(Expr::Const(x), ty == "Int"))
+                    }
+                    _ => Err(unsupported(format!("literal type {ty}"))),
+                }
+            }
+            Some("Promotion") => {
+                let mut t = self.eval(l.get(1).ok_or_else(|| unsupported("Promotion"))?)?;
+                t.int = false;
+                Ok(t)
+            }
+            Some("TernaryIf") => {
+                let c = self.eval(l.get(1).ok_or_else(|| unsupported("TernaryIf"))?)?;
+                let c = c
+                    .as_const()
+                    .map_err(|_| unsupported("parameter-dependent ternary"))?;
+                self.eval(
+                    l.get(if c.abs() > 0.0 { 2 } else { 3 })
+                        .ok_or_else(|| unsupported("TernaryIf"))?,
+                )
+            }
+            Some("EAnd" | "EOr") => {
+                let a = self
+                    .eval(l.get(1).ok_or_else(|| unsupported("EAnd"))?)?
+                    .as_const()?;
+                let b = self
+                    .eval(l.get(2).ok_or_else(|| unsupported("EAnd"))?)?
+                    .as_const()?;
+                let r = if e.head() == Some("EAnd") {
+                    a.abs() > 0.0 && b.abs() > 0.0
+                } else {
+                    a.abs() > 0.0 || b.abs() > 0.0
+                };
+                Ok(Tensor::scalar(Expr::Const(if r { 1.0 } else { 0.0 }), true))
+            }
+            Some("Indexed") => {
+                let t = self.eval(l.get(1).ok_or_else(|| unsupported("Indexed"))?)?;
+                let idx = l.get(2).and_then(Sexp::list).unwrap_or(&[]).to_vec();
+                let sels = self.selectors(&idx)?;
+                let (pos, kind, shape) = positions(&t, &sels)?;
+                self.tick(pos.len())?;
+                Ok(Tensor {
+                    kind,
+                    shape,
+                    data: pos.into_iter().map(|p| t.data[p].clone()).collect(),
+                    int: t.int,
+                })
+            }
+            Some("FunApp") => {
+                let f = l.get(1).ok_or_else(|| unsupported("FunApp"))?;
+                let args: Vec<Sexp> = l.get(2).and_then(Sexp::list).unwrap_or(&[]).to_vec();
+                match f.head() {
+                    Some("StanLib") => {
+                        let name = f
+                            .list()
+                            .and_then(|x| x.get(1))
+                            .and_then(Sexp::atom)
+                            .unwrap_or("")
+                            .to_string();
+                        let vals = args
+                            .iter()
+                            .map(|a| self.eval(a))
+                            .collect::<IrResult<Vec<_>>>()?;
+                        let n: usize = vals.iter().map(Tensor::numel).sum();
+                        self.tick(n)?;
+                        stanlib(&name, &vals)
+                    }
+                    Some("CompilerInternal") => {
+                        let which = f
+                            .list()
+                            .and_then(|x| x.get(1))
+                            .map_or("", |x| x.atom().or_else(|| x.head()).unwrap_or(""));
+                        let vals = args
+                            .iter()
+                            .map(|a| self.eval(a))
+                            .collect::<IrResult<Vec<_>>>()?;
+                        match which {
+                            "FnMakeArray" | "FnMakeRowVec" => {
+                                if vals.iter().any(|v| !v.is_scalar()) {
+                                    return Err(unsupported("array of non-scalars"));
+                                }
+                                let int = vals.iter().all(|v| v.int);
+                                let kind = if which == "FnMakeArray" {
+                                    Kind::Array
+                                } else {
+                                    Kind::RowVector
+                                };
+                                Ok(Tensor::vector(
+                                    kind,
+                                    vals.into_iter().map(|v| v.data[0].clone()).collect(),
+                                    int,
+                                ))
+                            }
+                            other => Err(unsupported(format!("compiler internal {other}"))),
+                        }
+                    }
+                    _ => Err(unsupported(format!("function {}", f.show()))),
+                }
+            }
+            _ => Err(unsupported(format!("expression {}", e.show()))),
+        }
+    }
+
+    // ------------------------------------------------------------------ target +=
+
+    fn target(&mut self, e: &Sexp) -> IrResult<()> {
+        let index = self.statements.len();
+        let l = e.list().unwrap_or(&[]);
+        let dist = (e.head() == Some("FunApp"))
+            .then(|| l.get(1))
+            .flatten()
+            .filter(|f| f.head() == Some("StanLib"))
+            .and_then(|f| f.list().and_then(|x| x.get(1)).and_then(Sexp::atom))
+            .and_then(|n| {
+                ["_lupdf", "_lpdf", "_lupmf", "_lpmf"]
+                    .iter()
+                    .find_map(|suf| n.strip_suffix(suf))
+                    .map(String::from)
+            });
+        let description = dist
+            .clone()
+            .unwrap_or_else(|| "target += expression".to_string());
+        let before = self.graph.factors().len();
+        let result = match &dist {
+            Some(d) => {
+                let args: Vec<Sexp> = l.get(2).and_then(Sexp::list).unwrap_or(&[]).to_vec();
+                match args
+                    .iter()
+                    .map(|a| self.eval(a))
+                    .collect::<IrResult<Vec<_>>>()
+                {
+                    Ok(v) => match self.distribution(d, &v, index) {
+                        Ok(()) => Ok(()),
+                        // White-box arguments, unsupported density: keep element-wise
+                        // structure with one opaque leaf per vectorized element.
+                        Err(err) => self.elementwise_opaque(d, &v, index, &err).map_or(
+                            Err(err.clone()),
+                            |()| {
+                                self.unsupported_dists.insert(d.clone());
+                                Err(IrError::UnsupportedMir(format!(
+                                    "elementwise opaque: {err}"
+                                )))
+                            },
+                        ),
+                    },
+                    Err(err) => Err(err),
+                }
+            }
+            None => self.eval(e).and_then(|t| {
+                let s = sum_e(t.data);
+                if s.as_const().is_none() {
+                    self.graph.add_factor(
+                        format!("target#{index}"),
+                        FactorKind::Expression,
+                        &[s],
+                    )?;
+                }
+                Ok(())
+            }),
+        };
+        let opaque_reason = match result {
+            Ok(()) => None,
+            Err(IrError::UnsupportedMir(msg)) if msg.starts_with("elementwise opaque: ") => {
+                Some(msg.trim_start_matches("elementwise opaque: ").to_string())
+            }
+            Err(err) => {
+                // distribution() validates before adding any factor, so nothing to roll
+                // back. Lower to one opaque leaf over the statement's exact dependencies.
+                let deps = self.deps(e);
+                if let Some(d) = &dist {
+                    self.unsupported_dists.insert(d.clone());
+                }
+                self.graph.add_factor(
+                    format!("opaque#{index}"),
+                    FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                        name: format!("{description}: {err}"),
+                        handle: None,
+                    }),
+                    &deps.into_iter().map(Expr::Slot).collect::<Vec<_>>(),
+                )?;
+                Some(err.to_string())
+            }
+        };
+        self.statements.push(StatementLift {
+            index,
+            description,
+            factors: self.graph.factors().len() - before,
+            opaque_reason,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn distribution(&mut self, d: &str, vals: &[Tensor], index: usize) -> IrResult<()> {
+        let need = |k: usize| {
+            if vals.len() == k {
+                Ok(())
+            } else {
+                Err(unsupported(format!("{d} with {} arguments", vals.len())))
+            }
+        };
+        if d == "ordered_logistic" {
+            need(3)?;
+            let (k, eta, c) = (&vals[0], &vals[1], &vals[2]);
+            let ks = k.consts()?;
+            let n_cat = c.numel() + 1;
+            let len = ks.len().max(eta.numel());
+            let mut specs = Vec::with_capacity(len);
+            for i in 0..len {
+                let kv = ks[if ks.len() == 1 { 0 } else { i }];
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let kk = kv as usize;
+                if kv < 1.0 || kk > n_cat {
+                    return Err(IrError::Data(format!(
+                        "ordered_logistic outcome {kv} outside 1..={n_cat}"
+                    )));
+                }
+                let mut args = vec![bcast(eta, i)];
+                args.extend(c.data.iter().cloned());
+                specs.push((FactorKind::OrderedLogistic { k: kk, n_cat }, args));
+            }
+            return self.add_all(d, index, specs);
+        }
+        if d == "normal" {
+            need(3)?;
+            if let Some(lg) = recognize_linear_gaussian(&vals[0], &vals[1], &vals[2]) {
+                let (spec, args) = lg;
+                self.graph.add_factor(
+                    format!("normal#{index}"),
+                    FactorKind::LinearGaussian(Box::new(spec)),
+                    &args,
+                )?;
+                return Ok(());
+            }
+        }
+        let arity = match d {
+            "normal" | "gamma" | "beta" => 3,
+            "std_normal" => 1,
+            "student_t" => 4,
+            "wiener" => 5,
+            "poisson" | "poisson_log" | "bernoulli_logit" => 2,
+            _ => {
+                return Err(unsupported(format!(
+                    "distribution {d} outside the L2 whitelist"
+                )));
+            }
+        };
+        need(arity)?;
+        let len = vals.iter().map(Tensor::numel).max().unwrap_or(1);
+        for v in vals {
+            if v.numel() != 1 && v.numel() != len {
+                return Err(IrError::Data(format!(
+                    "{d}: argument sizes {} vs {len}",
+                    v.numel()
+                )));
+            }
+        }
+        let mut specs = Vec::with_capacity(len);
+        for i in 0..len {
+            let a = |j: usize| bcast(&vals[j], i);
+            let konst = |j: usize| {
+                a(j).as_const()
+                    .ok_or_else(|| unsupported(format!("{d}: observed variate must be data")))
+            };
+            let spec = match d {
+                "normal" => (FactorKind::Normal, vec![a(0), a(1), a(2)]),
+                "std_normal" => (FactorKind::StdNormal, vec![a(0)]),
+                "student_t" => (FactorKind::StudentT, vec![a(0), a(1), a(2), a(3)]),
+                "gamma" => (FactorKind::Gamma, vec![a(0), a(1), a(2)]),
+                "beta" => (FactorKind::Beta, vec![a(0), a(1), a(2)]),
+                "wiener" => (
+                    FactorKind::WienerFirstPassage {
+                        rt: konst(0)?,
+                        boundary: Boundary::Upper,
+                    },
+                    vec![a(1), a(2), a(3), a(4)],
+                ),
+                "poisson" | "poisson_log" => {
+                    let k = konst(0)?;
+                    if k < 0.0 || k.fract().abs() > 0.0 {
+                        return Err(IrError::Data(format!("poisson count {k}")));
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let k = k as u64;
+                    let lam = if d == "poisson" { a(1) } else { a(1).exp() };
+                    (FactorKind::Poisson { k }, vec![lam])
+                }
+                _ => {
+                    let y = konst(0)?;
+                    (FactorKind::BernoulliLogit { y: y > 0.5 }, vec![a(1)])
+                }
+            };
+            specs.push(spec);
+        }
+        self.add_all(d, index, specs)
+    }
+
+    /// One opaque leaf per element of a vectorized statement whose arguments are white-box
+    /// (arguments are the element expressions, so a backend can evaluate each leaf).
+    fn elementwise_opaque(
+        &mut self,
+        d: &str,
+        vals: &[Tensor],
+        index: usize,
+        err: &IrError,
+    ) -> Option<()> {
+        let len = vals.iter().map(Tensor::numel).max().unwrap_or(1);
+        if vals.iter().any(|v| v.numel() != 1 && v.numel() != len) {
+            return None;
+        }
+        for i in 0..len {
+            let args: Vec<Expr> = vals.iter().map(|v| bcast(v, i)).collect();
+            let label = if len == 1 {
+                format!("{d}#{index}")
+            } else {
+                format!("{d}#{index}[{}]", i + 1)
+            };
+            self.graph
+                .add_factor(
+                    label,
+                    FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                        name: format!("{d}_lpdf: {err}"),
+                        handle: None,
+                    }),
+                    &args,
+                )
+                .ok()?;
+        }
+        Some(())
+    }
+
+    fn add_all(
+        &mut self,
+        d: &str,
+        index: usize,
+        specs: Vec<(FactorKind, Vec<Expr>)>,
+    ) -> IrResult<()> {
+        let n = specs.len();
+        for (i, (kind, args)) in specs.into_iter().enumerate() {
+            let label = if n == 1 {
+                format!("{d}#{index}")
+            } else {
+                format!("{d}#{index}[{}]", i + 1)
+            };
+            self.graph.add_factor(label, kind, &args)?;
+        }
+        Ok(())
+    }
+}
+
+fn lit(x: f64) -> Sexp {
+    Sexp::List(vec![
+        Sexp::Atom("Lit".into()),
+        Sexp::Atom("Real".into()),
+        Sexp::Atom(format!("{x}")),
+    ])
+}
+
+fn bcast(t: &Tensor, i: usize) -> Expr {
+    if t.numel() == 1 {
+        t.data[0].clone()
+    } else {
+        t.data[i].clone()
+    }
+}
+
+fn collect_vars(e: &Sexp, out: &mut BTreeSet<String>) {
+    if let Some(l) = e.list() {
+        if l.len() == 2
+            && l[0].atom() == Some("Var")
+            && let Some(n) = l[1].atom()
+        {
+            out.insert(n.to_string());
+        }
+        for x in l {
+            collect_vars(x, out);
+        }
+    }
+}
+
+fn flatten_json(v: &Json, out: &mut Vec<f64>, name: &str) -> IrResult<()> {
+    match v {
+        Json::Number(n) => {
+            out.push(
+                n.as_f64()
+                    .ok_or_else(|| IrError::Data(format!("`{name}`: bad number")))?,
+            );
+            Ok(())
+        }
+        Json::Array(a) => a.iter().try_for_each(|x| flatten_json(x, out, name)),
+        Json::String(s) => {
+            let x = match s.as_str() {
+                "inf" | "Inf" | "Infinity" => f64::INFINITY,
+                "-inf" | "-Inf" | "-Infinity" => f64::NEG_INFINITY,
+                "NaN" | "nan" => f64::NAN,
+                _ => return Err(IrError::Data(format!("`{name}`: non-numeric string"))),
+            };
+            out.push(x);
+            Ok(())
+        }
+        _ => Err(IrError::Data(format!("`{name}`: unsupported JSON value"))),
+    }
+}
+
+/// `y ~ normal(A x, sigma)` with data `y`, data design `A` (exact constant coefficients of
+/// every parameter slot in the mean) and a shared `sigma`.
+fn recognize_linear_gaussian(
+    y: &Tensor,
+    mean: &Tensor,
+    sigma: &Tensor,
+) -> Option<(LinearGaussianSpec, Vec<Expr>)> {
+    let ys = y.consts().ok()?;
+    let n = ys.len();
+    if n < 2 || sigma.numel() != 1 || mean.numel() != n {
+        return None;
+    }
+    let cols = mean.slots();
+    if cols.is_empty() {
+        return None;
+    }
+    let p = cols.len();
+    let w_index = |s: usize| cols.iter().position(|&c| c == s);
+    let mut design = vec![0.0; n * p];
+    let mut yy = Vec::with_capacity(n);
+    for (r, m) in mean.data.iter().enumerate() {
+        let mut tape = LocalTape::new();
+        let root = tape.push_expr(m);
+        let form = tape.affine(root, &w_index)?;
+        let off = tape.to_expr(form.offset).as_const()?;
+        for (k, c) in form.terms {
+            design[r * p + k] += tape.to_expr(c).as_const()?;
+        }
+        yy.push(ys[r] - off);
+    }
+    let mut args: Vec<Expr> = cols.iter().map(|&s| Expr::Slot(s)).collect();
+    args.push(sigma.data[0].clone());
+    Some((
+        LinearGaussianSpec {
+            y: yy,
+            design,
+            n,
+            p,
+            offset: OffsetKind::None,
+            noise: NoiseKind::SharedSigma,
+            hoisted: None,
+        },
+        args,
+    ))
+}
+
+// =======================================================================================
+// Stan library (symbolic)
+// =======================================================================================
+
+fn zip(a: &Tensor, b: &Tensor, f: &dyn Fn(Expr, Expr) -> Expr, int: bool) -> IrResult<Tensor> {
+    let (kind, shape, n) = match (a.is_scalar(), b.is_scalar()) {
+        (true, true) => (Kind::Scalar, vec![], 1),
+        (true, false) => (b.kind, b.shape.clone(), b.numel()),
+        (false, true) => (a.kind, a.shape.clone(), a.numel()),
+        (false, false) => {
+            if a.shape != b.shape {
+                return Err(unsupported(format!(
+                    "shape mismatch {:?} vs {:?}",
+                    a.shape, b.shape
+                )));
+            }
+            (a.kind, a.shape.clone(), a.numel())
+        }
+    };
+    let data = (0..n).map(|i| f(bcast(a, i), bcast(b, i))).collect();
+    Ok(Tensor {
+        kind,
+        shape,
+        data,
+        int,
+    })
+}
+
+fn cmp(a: &Tensor, b: &Tensor, f: fn(f64, f64) -> bool) -> IrResult<Tensor> {
+    let (x, y) = (a.as_const()?, b.as_const()?);
+    Ok(Tensor::scalar(
+        Expr::Const(if f(x, y) { 1.0 } else { 0.0 }),
+        true,
+    ))
+}
+
+fn int_op(a: &Tensor, b: &Tensor, f: fn(i64, i64) -> Option<i64>) -> IrResult<Tensor> {
+    let r = f(a.as_int()?, b.as_int()?)
+        .ok_or_else(|| IrError::Data("integer division by zero".into()))?;
+    #[allow(clippy::cast_precision_loss)]
+    Ok(Tensor::scalar(Expr::Const(r as f64), true))
+}
+
+fn matmul(a: &Tensor, b: &Tensor) -> IrResult<Tensor> {
+    use Kind::{Matrix, RowVector, Vector};
+    match (a.kind, b.kind) {
+        (RowVector, Vector) => {
+            if a.numel() != b.numel() {
+                return Err(unsupported("dot size mismatch"));
+            }
+            Ok(Tensor::scalar(
+                sum_e((0..a.numel()).map(|i| mul_e(a.data[i].clone(), b.data[i].clone()))),
+                false,
+            ))
+        }
+        (Matrix, Vector) => {
+            let (r, k) = (a.shape[0], a.shape[1]);
+            if k != b.numel() {
+                return Err(unsupported("matrix-vector size mismatch"));
+            }
+            let data = (0..r)
+                .map(|i| sum_e((0..k).map(|j| mul_e(a.data[i + r * j].clone(), b.data[j].clone()))))
+                .collect();
+            Ok(Tensor::vector(Vector, data, false))
+        }
+        (RowVector, Matrix) => {
+            let (k, c) = (b.shape[0], b.shape[1]);
+            if k != a.numel() {
+                return Err(unsupported("row-vector-matrix size mismatch"));
+            }
+            let data = (0..c)
+                .map(|j| sum_e((0..k).map(|i| mul_e(a.data[i].clone(), b.data[i + k * j].clone()))))
+                .collect();
+            Ok(Tensor::vector(RowVector, data, false))
+        }
+        (Matrix, Matrix) => {
+            let (r, k, c) = (a.shape[0], a.shape[1], b.shape[1]);
+            if k != b.shape[0] {
+                return Err(unsupported("matrix-matrix size mismatch"));
+            }
+            let mut data = vec![Expr::Const(0.0); r * c];
+            for j in 0..c {
+                for i in 0..r {
+                    data[i + r * j] = sum_e(
+                        (0..k).map(|l| mul_e(a.data[i + r * l].clone(), b.data[l + k * j].clone())),
+                    );
+                }
+            }
+            Ok(Tensor {
+                kind: Matrix,
+                shape: vec![r, c],
+                data,
+                int: false,
+            })
+        }
+        (Vector, RowVector) => {
+            let (r, c) = (a.numel(), b.numel());
+            let mut data = vec![Expr::Const(0.0); r * c];
+            for j in 0..c {
+                for i in 0..r {
+                    data[i + r * j] = mul_e(a.data[i].clone(), b.data[j].clone());
+                }
+            }
+            Ok(Tensor {
+                kind: Matrix,
+                shape: vec![r, c],
+                data,
+                int: false,
+            })
+        }
+        _ => Err(unsupported(format!(
+            "product of {:?} and {:?}",
+            a.kind, b.kind
+        ))),
+    }
+}
+
+fn transpose(a: &Tensor) -> IrResult<Tensor> {
+    match a.kind {
+        Kind::Scalar => Ok(a.clone()),
+        Kind::Vector => Ok(Tensor {
+            kind: Kind::RowVector,
+            ..a.clone()
+        }),
+        Kind::RowVector => Ok(Tensor {
+            kind: Kind::Vector,
+            ..a.clone()
+        }),
+        Kind::Matrix => {
+            let (r, c) = (a.shape[0], a.shape[1]);
+            let mut data = vec![Expr::Const(0.0); r * c];
+            for i in 0..r {
+                for j in 0..c {
+                    data[j + c * i] = a.data[i + r * j].clone();
+                }
+            }
+            Ok(Tensor {
+                kind: Kind::Matrix,
+                shape: vec![c, r],
+                data,
+                int: a.int,
+            })
+        }
+        Kind::Array => Err(unsupported("transpose of an array")),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
+    let arg = |i: usize| {
+        v.get(i)
+            .ok_or_else(|| unsupported(format!("{name}: missing argument {i}")))
+    };
+    let un = |op: UnOp| -> IrResult<Tensor> { Ok(arg(0)?.map(&|e| e.apply(op))) };
+    let both_int = v.len() == 2 && v[0].int && v[1].int;
+    match name {
+        "Plus__" if v.len() == 1 => Ok(v[0].clone()),
+        "PPlus__" => Ok(arg(0)?.clone()),
+        "Plus__" => zip(arg(0)?, arg(1)?, &|a, b| a + b, both_int),
+        "Minus__" | "PMinus__" if v.len() == 1 => {
+            let mut t = v[0].map(&|e| -e);
+            t.int = v[0].int;
+            Ok(t)
+        }
+        "Minus__" => zip(arg(0)?, arg(1)?, &|a, b| a - b, both_int),
+        "Times__" => {
+            let (a, b) = (arg(0)?, arg(1)?);
+            if a.is_scalar() || b.is_scalar() {
+                zip(a, b, &mul_e, both_int)
+            } else {
+                matmul(a, b)
+            }
+        }
+        "EltTimes__" => zip(arg(0)?, arg(1)?, &mul_e, both_int),
+        "Divide__" | "EltDivide__" => {
+            let (a, b) = (arg(0)?, arg(1)?);
+            if both_int && a.is_scalar() && b.is_scalar() {
+                return int_op(a, b, i64::checked_div);
+            }
+            if !b.is_scalar() && name == "Divide__" && !a.is_scalar() {
+                return Err(unsupported("matrix division"));
+            }
+            zip(a, b, &|x, y| x / y, false)
+        }
+        "IntDivide__" => int_op(arg(0)?, arg(1)?, i64::checked_div),
+        "Modulus__" | "Modulo__" => int_op(arg(0)?, arg(1)?, i64::checked_rem),
+        "Pow__" | "EltPow__" | "pow" => {
+            let (a, b) = (arg(0)?, arg(1)?);
+            if let (true, Ok(k)) = (b.is_scalar(), b.as_int())
+                && let Ok(k) = i32::try_from(k)
+            {
+                let mut t = a.map(&|e| e.powi(k));
+                t.int = a.int && k >= 0;
+                return Ok(t);
+            }
+            zip(a, b, &|x, y| (y * x.ln()).exp(), false)
+        }
+        "Transpose__" => transpose(arg(0)?),
+        "Less__" => cmp(arg(0)?, arg(1)?, |a, b| a < b),
+        "Leq__" => cmp(arg(0)?, arg(1)?, |a, b| a <= b),
+        "Greater__" => cmp(arg(0)?, arg(1)?, |a, b| a > b),
+        "Geq__" => cmp(arg(0)?, arg(1)?, |a, b| a >= b),
+        "Equals__" => cmp(arg(0)?, arg(1)?, |a, b| (a - b).abs() == 0.0),
+        "NEquals__" => cmp(arg(0)?, arg(1)?, |a, b| (a - b).abs() > 0.0),
+        "PNot__" => {
+            let x = arg(0)?.as_const()?;
+            Ok(Tensor::scalar(
+                Expr::Const(if x.abs() > 0.0 { 0.0 } else { 1.0 }),
+                true,
+            ))
+        }
+        "And__" | "Or__" => {
+            let (a, b) = (
+                arg(0)?.as_const()?.abs() > 0.0,
+                arg(1)?.as_const()?.abs() > 0.0,
+            );
+            let r = if name == "And__" { a && b } else { a || b };
+            Ok(Tensor::scalar(Expr::Const(if r { 1.0 } else { 0.0 }), true))
+        }
+        "exp" => un(UnOp::Exp),
+        "log" => un(UnOp::Ln),
+        "sqrt" => un(UnOp::Sqrt),
+        "square" => un(UnOp::Square),
+        "inv" => un(UnOp::Recip),
+        "inv_sqrt" => Ok(arg(0)?.map(&|e| e.sqrt().recip())),
+        "sin" => un(UnOp::Sin),
+        "cos" => un(UnOp::Cos),
+        "log1p" => un(UnOp::Ln1p),
+        "log1m" => Ok(arg(0)?.map(&|e| (-e).apply(UnOp::Ln1p))),
+        "expm1" => un(UnOp::Expm1),
+        "log1p_exp" => un(UnOp::Softplus),
+        "inv_logit" => un(UnOp::Sigmoid),
+        "log_inv_logit" => un(UnOp::LogSigmoid),
+        "log1m_inv_logit" => Ok(arg(0)?.map(&|e| (-e).log_sigmoid())),
+        "logit" => Ok(arg(0)?.map(&|e| e.clone().ln() - (-e).apply(UnOp::Ln1p))),
+        "erf" => un(UnOp::Erf),
+        "lgamma" => un(UnOp::Lgamma),
+        "Phi" => Ok(arg(0)?.map(&|e| {
+            Expr::c(0.5)
+                * (Expr::c(1.0) + (e * Expr::c(core::f64::consts::FRAC_1_SQRT_2)).apply(UnOp::Erf))
+        })),
+        "fma" => {
+            let ab = zip(arg(0)?, arg(1)?, &mul_e, false)?;
+            zip(&ab, arg(2)?, &|x, y| x + y, false)
+        }
+        "abs" | "fabs" => {
+            let t = arg(0)?;
+            let c = t
+                .consts()
+                .map_err(|_| unsupported("abs of a parameter (non-smooth)"))?;
+            Ok(Tensor {
+                data: c.into_iter().map(|x| Expr::Const(x.abs())).collect(),
+                ..t.clone()
+            })
+        }
+        "sum" => {
+            let t = arg(0)?;
+            Ok(Tensor::scalar(sum_e(t.data.iter().cloned()), t.int))
+        }
+        "dot_product" => {
+            let (a, b) = (arg(0)?, arg(1)?);
+            if a.numel() != b.numel() {
+                return Err(unsupported("dot_product size mismatch"));
+            }
+            Ok(Tensor::scalar(
+                sum_e((0..a.numel()).map(|i| mul_e(a.data[i].clone(), b.data[i].clone()))),
+                false,
+            ))
+        }
+        "size" | "num_elements" | "rows" | "cols" => {
+            let t = arg(0)?;
+            let n = match name {
+                "num_elements" => t.numel(),
+                "cols" => match t.kind {
+                    Kind::Matrix => t.shape[1],
+                    Kind::RowVector => t.numel(),
+                    _ => 1,
+                },
+                "rows" => match t.kind {
+                    Kind::RowVector => 1,
+                    _ => t.shape.first().copied().unwrap_or(1),
+                },
+                _ => t.shape.first().copied().unwrap_or(1),
+            };
+            #[allow(clippy::cast_precision_loss)]
+            Ok(Tensor::scalar(Expr::Const(n as f64), true))
+        }
+        "min" | "max" => {
+            let vals: Vec<f64> = if v.len() == 1 {
+                arg(0)?.consts()?
+            } else {
+                vec![arg(0)?.as_const()?, arg(1)?.as_const()?]
+            };
+            let r = if name == "min" {
+                vals.iter().copied().fold(f64::INFINITY, f64::min)
+            } else {
+                vals.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            };
+            Ok(Tensor::scalar(Expr::Const(r), v.iter().all(|t| t.int)))
+        }
+        "to_vector" | "to_row_vector" | "to_array_1d" => {
+            let t = arg(0)?;
+            let kind = match name {
+                "to_vector" => Kind::Vector,
+                "to_row_vector" => Kind::RowVector,
+                _ => Kind::Array,
+            };
+            // to_array_1d of a matrix is column-major as well; arrays are already row-major.
+            Ok(Tensor::vector(
+                kind,
+                t.data.clone(),
+                t.int && kind == Kind::Array,
+            ))
+        }
+        "rep_vector" | "rep_row_vector" | "rep_array" => {
+            let x = arg(0)?;
+            if !x.is_scalar() {
+                return Err(unsupported(format!("{name} of a container")));
+            }
+            let n = usize::try_from(arg(1)?.as_int()?)
+                .map_err(|_| IrError::Data("negative size".into()))?;
+            let kind = match name {
+                "rep_vector" => Kind::Vector,
+                "rep_row_vector" => Kind::RowVector,
+                _ => Kind::Array,
+            };
+            Ok(Tensor::vector(
+                kind,
+                vec![x.data[0].clone(); n],
+                x.int && kind == Kind::Array,
+            ))
+        }
+        "rep_matrix" => {
+            let x = arg(0)?;
+            let r = usize::try_from(arg(1)?.as_int()?)
+                .map_err(|_| IrError::Data("negative size".into()))?;
+            let c = usize::try_from(arg(2)?.as_int()?)
+                .map_err(|_| IrError::Data("negative size".into()))?;
+            if !x.is_scalar() {
+                return Err(unsupported("rep_matrix of a vector"));
+            }
+            Ok(Tensor {
+                kind: Kind::Matrix,
+                shape: vec![r, c],
+                data: vec![x.data[0].clone(); r * c],
+                int: false,
+            })
+        }
+        "diag_pre_multiply" | "diag_post_multiply" => {
+            let (d, m) = if name == "diag_pre_multiply" {
+                (arg(0)?, arg(1)?)
+            } else {
+                (arg(1)?, arg(0)?)
+            };
+            if m.kind != Kind::Matrix {
+                return Err(unsupported(format!("{name} on a non-matrix")));
+            }
+            let (r, c) = (m.shape[0], m.shape[1]);
+            let need = if name == "diag_pre_multiply" { r } else { c };
+            if d.numel() != need {
+                return Err(unsupported(format!("{name} size mismatch")));
+            }
+            let mut out = m.clone();
+            out.int = false;
+            for j in 0..c {
+                for i in 0..r {
+                    let k = if name == "diag_pre_multiply" { i } else { j };
+                    out.data[i + r * j] = mul_e(d.data[k].clone(), m.data[i + r * j].clone());
+                }
+            }
+            Ok(out)
+        }
+        "head" | "tail" | "segment" => {
+            let t = arg(0)?;
+            let len = t.numel();
+            let (start, n) = match name {
+                "head" => (0, usize::try_from(arg(1)?.as_int()?).unwrap_or(0)),
+                "tail" => {
+                    let n = usize::try_from(arg(1)?.as_int()?).unwrap_or(0);
+                    (len.saturating_sub(n), n)
+                }
+                _ => (
+                    usize::try_from(arg(1)?.as_int()? - 1).unwrap_or(0),
+                    usize::try_from(arg(2)?.as_int()?).unwrap_or(0),
+                ),
+            };
+            if start + n > len || t.shape.len() != 1 {
+                return Err(IrError::Data(format!("{name} out of range")));
+            }
+            Ok(Tensor::vector(
+                t.kind,
+                t.data[start..start + n].to_vec(),
+                t.int,
+            ))
+        }
+        "cumulative_sum" => {
+            let t = arg(0)?;
+            let mut acc = Expr::Const(0.0);
+            let data = t
+                .data
+                .iter()
+                .map(|e| {
+                    acc = acc.clone() + e.clone();
+                    acc.clone()
+                })
+                .collect();
+            Ok(Tensor { data, ..t.clone() })
+        }
+        _ => Err(unsupported(format!("function `{name}`"))),
+    }
+}
