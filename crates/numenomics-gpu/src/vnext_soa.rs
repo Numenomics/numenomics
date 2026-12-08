@@ -102,12 +102,24 @@ impl SoaParticleBuffer {
                 .ok_or_else(|| GpuError::LaunchDimensionOverflow {
                     detail: format!("dim * stride overflows usize ({dim} * {stride})"),
                 })?;
+        let byte_len = total_len
+            .checked_mul(core::mem::size_of::<f64>())
+            .filter(|&b| b <= isize::MAX.cast_unsigned())
+            .ok_or_else(|| GpuError::LaunchDimensionOverflow {
+                detail: format!("SoA buffer byte size overflows isize::MAX (elements={total_len})"),
+            })?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(total_len)
+            .map_err(|_| GpuError::LaunchDimensionOverflow {
+                detail: format!("SoA buffer allocation failed ({byte_len} bytes)"),
+            })?;
+        data.resize(total_len, 0.0);
         Ok(Self {
             dim,
             n_particles,
             warp_align,
             stride,
-            data: vec![0.0; total_len],
+            data,
         })
     }
 
@@ -2691,7 +2703,7 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
             }
         })
     });
-    let mut use_f32_forces = match config.force_precision {
+    let use_f32_forces = match config.force_precision {
         ForcePrecisionMode::Fp64 => false,
         ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh => quant_safe && forces_fit_f32,
         ForcePrecisionMode::Auto {
@@ -2788,61 +2800,83 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
 
         // 2. Branchless symplectic leapfrog rollout (`l_steps` substeps).
         if use_f32_forces {
-            target.eval_grad_f32_soa(&q_prop, &mut grad_f32_buf);
+            // Pure position-only force rule (`S32`): evaluate f32 force at `q_prop`; if any
+            // entry overflows f32, substitute the exact f64 force at that position only.
+            // Because the force depends solely on `q_prop` (never on trajectory history or
+            // direction), the velocity-Verlet rollout is strictly time-reversible.
             let stride = q_prop.stride();
-            let mut f32_overflow = (0..d).any(|c| {
-                grad_f32_buf[c * stride..c * stride + n]
-                    .iter()
-                    .any(|g| !g.is_finite())
-            });
-            if !f32_overflow {
-                for coord in 0..d {
-                    let g32 = &grad_f32_buf[coord * stride..coord * stride + n];
-                    let ps = p_prop.coord_slice_mut(coord);
-                    for p in 0..n {
-                        ps[p] += half_eps * f64::from(g32[p]);
-                    }
-                }
-                for lf in 0..l_steps {
-                    for (coord, &im) in inv_mass.iter().enumerate() {
-                        let qs = q_prop.coord_slice_mut(coord);
-                        let ps = p_prop.coord_slice(coord);
+            let kick_symmetric_f32 = |step_mult: f64,
+                                      q_buf: &SoaParticleBuffer,
+                                      p_buf: &mut SoaParticleBuffer,
+                                      g32_buf: &mut [f32],
+                                      lp_tmp: &mut [f64],
+                                      g64_tmp: &mut SoaParticleBuffer,
+                                      evals: &mut usize| {
+                target.eval_grad_f32_soa(q_buf, g32_buf);
+                *evals += n;
+                let has_overflow = (0..d).any(|c| {
+                    g32_buf[c * stride..c * stride + n]
+                        .iter()
+                        .any(|g| !g.is_finite())
+                });
+                if has_overflow {
+                    target.eval_soa(q_buf, lp_tmp, g64_tmp);
+                    *evals += n;
+                    for coord in 0..d {
+                        let g32 = &g32_buf[coord * stride..coord * stride + n];
+                        let g64 = g64_tmp.coord_slice(coord);
+                        let ps = p_buf.coord_slice_mut(coord);
                         for p in 0..n {
-                            qs[p] += eps * im * ps[p];
+                            let force = if g32[p].is_finite() {
+                                f64::from(g32[p])
+                            } else {
+                                g64[p]
+                            };
+                            ps[p] += step_mult * force;
                         }
                     }
-                    target.eval_grad_f32_soa(&q_prop, &mut grad_f32_buf);
-                    if (0..d).any(|c| {
-                        grad_f32_buf[c * stride..c * stride + n]
-                            .iter()
-                            .any(|g| !g.is_finite())
-                    }) {
-                        f32_overflow = true;
-                        break;
-                    }
-                    let step_mult = if lf + 1 == l_steps { half_eps } else { eps };
+                } else {
                     for coord in 0..d {
-                        let g32 = &grad_f32_buf[coord * stride..coord * stride + n];
-                        let ps = p_prop.coord_slice_mut(coord);
+                        let g32 = &g32_buf[coord * stride..coord * stride + n];
+                        let ps = p_buf.coord_slice_mut(coord);
                         for p in 0..n {
                             ps[p] += step_mult * f64::from(g32[p]);
                         }
                     }
                 }
+            };
+            kick_symmetric_f32(
+                half_eps,
+                &q_prop,
+                &mut p_prop,
+                &mut grad_f32_buf,
+                &mut lp_prop,
+                &mut grad_prop,
+                &mut total_grad_evals,
+            );
+            for lf in 0..l_steps {
+                for (coord, &im) in inv_mass.iter().enumerate() {
+                    let qs = q_prop.coord_slice_mut(coord);
+                    let ps = p_prop.coord_slice(coord);
+                    for p in 0..n {
+                        qs[p] += eps * im * ps[p];
+                    }
+                }
+                let step_mult = if lf + 1 == l_steps { half_eps } else { eps };
+                kick_symmetric_f32(
+                    step_mult,
+                    &q_prop,
+                    &mut p_prop,
+                    &mut grad_f32_buf,
+                    &mut lp_prop,
+                    &mut grad_prop,
+                    &mut total_grad_evals,
+                );
             }
-            if f32_overflow {
-                // Force cast overflowed f32 mid-rollout: downgrade permanently to f64 forces
-                // and replay this step cleanly from (q, momentum).
-                use_f32_forces = false;
-                q_prop.raw_slice_mut().copy_from_slice(q.raw_slice());
-                p_prop.raw_slice_mut().copy_from_slice(momentum.raw_slice());
-            } else {
-                // Exact endpoint potential evaluation for Metropolis–Hastings verification.
-                target.eval_soa(&q_prop, &mut lp_prop, &mut grad_prop);
-                total_grad_evals += n * (l_steps + 1);
-            }
-        }
-        if !use_f32_forces {
+            // Exact endpoint potential evaluation for Metropolis–Hastings verification.
+            target.eval_soa(&q_prop, &mut lp_prop, &mut grad_prop);
+            total_grad_evals += n;
+        } else {
             // Pure f64 leapfrog.
             for coord in 0..d {
                 let gs = grad_cur.coord_slice(coord);
@@ -3303,12 +3337,23 @@ pub fn run_waste_free_tempered_smc_soa<T: SoaTarget>(
     clippy::cast_sign_loss
 )]
 pub fn optimal_csir_candidates(chi2_hat: f64, c_phi: f64, n_blocks: usize, c_block: f64) -> usize {
-    if n_blocks == 0 || c_block <= 0.0 || c_phi <= 0.0 || !chi2_hat.is_finite() {
+    if n_blocks == 0
+        || !c_block.is_finite()
+        || c_block <= 0.0
+        || !c_phi.is_finite()
+        || c_phi <= 0.0
+        || !chi2_hat.is_finite()
+    {
         return 2;
     }
     let c_i = c_phi / ((n_blocks as f64) * c_block);
     let radicand = (2.0 * (1.0 + chi2_hat.max(0.0)) * c_i).max(0.0);
-    (1 + (radicand.sqrt().ceil() as usize)).max(2)
+    if !radicand.is_finite() {
+        return usize::MAX;
+    }
+    1_usize
+        .saturating_add(radicand.sqrt().ceil() as usize)
+        .max(2)
 }
 
 /// Configuration for [`run_batched_block_csir_soa`].

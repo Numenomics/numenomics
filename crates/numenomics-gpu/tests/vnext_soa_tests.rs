@@ -895,7 +895,30 @@ fn s18_large_offset_gaussian_preserves_precision() {
     }
 }
 
+struct TightGaussNoSpec(f64);
+
+impl numenomics_gpu::vnext_soa::SoaTarget for TightGaussNoSpec {
+    fn dim(&self) -> usize {
+        1
+    }
+    fn eval_soa(
+        &self,
+        q: &SoaParticleBuffer,
+        logp_out: &mut [f64],
+        grad_out: &mut SoaParticleBuffer,
+    ) {
+        let iv = 1.0 / (self.0 * self.0);
+        let qs = q.coord_slice(0);
+        let gs = grad_out.coord_slice_mut(0);
+        for p in 0..q.n_particles() {
+            logp_out[p] = -0.5 * iv * qs[p] * qs[p];
+            gs[p] = -iv * qs[p];
+        }
+    }
+}
+
 #[test]
+#[allow(clippy::too_many_lines)]
 fn s18_extreme_scale_gaussian_falls_back_to_f64_forces() {
     // S18 (R3): sigma = 1e-40 (inv_var = 1e80), q0 = 1e-40, step_size = 1e-40.
     // Force magnitude is 1e40 (overflows f32 to infinity), so explicit mixed precision
@@ -929,4 +952,69 @@ fn s18_extreme_scale_gaussian_falls_back_to_f64_forces() {
         "S18 (R3): extreme-scale Gaussian accept_rate={} (f32 force overflow gave 0)",
         res.accept_rate
     );
+
+    // S32 (R4): sigma = step_size = 1e-39 with a custom SoaTarget whose initial force fits f32
+    // at q = 0 but overflows f32 mid-trajectory must remain time-reversible without stateful
+    // precision switching, and count every executed force evaluation (S35).
+    let tight = TightGaussNoSpec(1e-39);
+    let mut qt = SoaParticleBuffer::with_default_align(1, 1).expect("qt");
+    let mut pt = SoaParticleBuffer::with_default_align(1, 1).expect("pt");
+    qt.set(0, 0, 0.0);
+    pt.set(0, 0, 0.0);
+    let cfg_t = CheesHmcSoaConfig {
+        n_steps: 20,
+        n_leapfrog: 4,
+        step_size: 1e-39,
+        momentum_persistence: 0.0,
+        halton_jitter: false,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+        seed: 3232,
+        step_offset: 0,
+    };
+    let res_t = run_persistent_chees_hmc_soa(&tight, &mut qt, &mut pt, &cfg_t).expect("1e-39");
+    assert!(res_t.used_f32_forces);
+    assert!(res_t.accept_rate > 0.8);
+    assert!(res_t.total_grad_evals >= 20 * 6);
+
+    // Direct forward/reverse symplectic reversibility check on `sigma = step_size = 1e-39`
+    // (`q = 0` starts with finite f32 force 0, drifts to ~1e-39 where force -1e39 overflows f32).
+    // With `momentum_persistence = 1 - 1e-14`, noise_scale ~ 1.4e-7 so momentum is essentially
+    // preserved across the single forward + momentum-negated backward step.
+    let mut qr = SoaParticleBuffer::with_default_align(1, 1).expect("qr");
+    let mut pr = SoaParticleBuffer::with_default_align(1, 1).expect("pr");
+    qr.set(0, 0, 0.0);
+    pr.set(0, 0, 1.0);
+    let rev_cfg = CheesHmcSoaConfig {
+        n_steps: 1,
+        n_leapfrog: 4,
+        step_size: 1e-39,
+        momentum_persistence: 1.0 - 1e-14,
+        halton_jitter: false,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+        seed: 3233,
+        step_offset: 0,
+    };
+    let fwd = run_persistent_chees_hmc_soa(&tight, &mut qr, &mut pr, &rev_cfg).expect("fwd");
+    assert!((fwd.accept_rate - 1.0).abs() < 1e-12);
+    assert!(qr.get(0, 0).abs() > 1e-40, "forward step must move");
+    // Reverse momentum and run one step back: must return to starting state (0.0, -1.0).
+    pr.set(0, 0, -pr.get(0, 0));
+    let bwd = run_persistent_chees_hmc_soa(&tight, &mut qr, &mut pr, &rev_cfg).expect("bwd");
+    assert!((bwd.accept_rate - 1.0).abs() < 1e-12);
+    assert!(
+        qr.get(0, 0).abs() < 1e-44,
+        "S32: reversed move must return near q=0, got {}",
+        qr.get(0, 0)
+    );
+    assert!(
+        (pr.get(0, 0) + 1.0).abs() < 1e-5,
+        "S32: reversed momentum must return near -1, got {}",
+        pr.get(0, 0)
+    );
+
+    // Miri-found overflow guards: huge dimensions & cost ratios never panic or wrap.
+    assert!(SoaParticleBuffer::new(1 << 31, 1 << 30, 32).is_err());
+    assert_eq!(optimal_csir_candidates(0.0, 1e40, 1, 1.0), usize::MAX);
 }

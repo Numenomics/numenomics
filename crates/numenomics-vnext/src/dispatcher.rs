@@ -676,32 +676,63 @@ impl SlotSource<f64> for ConstOnlySlots {
     }
 }
 
-/// Clone a slot-free subgraph of `tape` rooted at `node` into `out` and return its new id,
-/// returning `None` if any reachable node reads a `Slot` or `Hole`.
-fn clone_const_subgraph(tape: &LocalTape, node: u32, out: &mut LocalTape) -> Option<u32> {
-    match *tape.nodes.get(node as usize)? {
-        TNode::Const(c) => Some(out.push_const(c)),
-        TNode::Slot(_) | TNode::Hole => None,
-        TNode::Un(op, a) => {
-            let na = clone_const_subgraph(tape, a, out)?;
-            Some(out.push_un(op, na))
+/// Evaluate a parameter-independent tape subgraph rooted at `node` via `numenomics-ir`'s
+/// own [`LocalTape::eval`] (`S27`), cloning each reachable node at most once in iterative
+/// topological order (`S33`, `O(|V|)` time and memory even on exponentially shared DAGs).
+fn tape_const_value(tape: &LocalTape, node: u32) -> Option<f64> {
+    let root_idx = node as usize;
+    if root_idx >= tape.nodes.len() {
+        return None;
+    }
+    let mut reachable = vec![false; root_idx + 1];
+    let mut stack = vec![root_idx];
+    while let Some(idx) = stack.pop() {
+        if reachable[idx] {
+            continue;
         }
-        TNode::Bin(op, a, b) => {
-            let na = clone_const_subgraph(tape, a, out)?;
-            let nb = clone_const_subgraph(tape, b, out)?;
-            Some(out.push_bin(op, na, nb))
+        reachable[idx] = true;
+        match tape.nodes[idx] {
+            TNode::Const(_) => {}
+            TNode::Slot(_) | TNode::Hole => return None,
+            TNode::Un(_, a) => {
+                let ai = a as usize;
+                if ai >= idx {
+                    return None;
+                }
+                if !reachable[ai] {
+                    stack.push(ai);
+                }
+            }
+            TNode::Bin(_, a, b) => {
+                let (ai, bi) = (a as usize, b as usize);
+                if ai >= idx || bi >= idx {
+                    return None;
+                }
+                if !reachable[ai] {
+                    stack.push(ai);
+                }
+                if !reachable[bi] {
+                    stack.push(bi);
+                }
+            }
         }
     }
-}
-
-/// Evaluate a parameter-independent tape subtree via `numenomics-ir`'s own [`LocalTape::eval`]
-/// (`S27`), guaranteeing exact semantic parity with the IR evaluator (including overflow-safe
-/// `sigmoid`, `log_sigmoid`, `softplus`, `erf`, and `lgamma`).
-fn tape_const_value(tape: &LocalTape, node: u32) -> Option<f64> {
     let mut sub = LocalTape::new();
-    let root = clone_const_subgraph(tape, node, &mut sub)?;
+    let mut remap = vec![u32::MAX; root_idx + 1];
+    for idx in 0..=root_idx {
+        if !reachable[idx] {
+            continue;
+        }
+        let new_id = match tape.nodes[idx] {
+            TNode::Const(c) => sub.push_const(c),
+            TNode::Un(op, a) => sub.push_un(op, remap[a as usize]),
+            TNode::Bin(op, a, b) => sub.push_bin(op, remap[a as usize], remap[b as usize]),
+            TNode::Slot(_) | TNode::Hole => return None,
+        };
+        remap[idx] = new_id;
+    }
     let vals = sub.eval::<f64>(&ConstOnlySlots, None).ok()?;
-    vals.get(root as usize).copied()
+    vals.get(remap[root_idx] as usize).copied()
 }
 
 /// Returns `true` iff `level` of discrete coordinate `disc_idx` is proven to have
@@ -1783,5 +1814,18 @@ mod tests {
                 .iter()
                 .all(|&k| k == 0.0)
         );
+    }
+
+    /// S33 (R4): a 30-node doubling DAG (`x_{k+1} = x_k + x_k`) must evaluate in O(|V|)
+    /// time and memory instead of exponentially duplicating shared nodes.
+    #[test]
+    fn tape_const_value_handles_shared_doubling_dag() {
+        let mut tape = LocalTape::new();
+        let mut cur = tape.push_const(1.0);
+        for _ in 0..30 {
+            cur = tape.push_bin(numenomics_ir::graph::BinOp::Add, cur, cur);
+        }
+        let val = tape_const_value(&tape, cur).expect("constant DAG evaluates");
+        assert!((val - f64::from(1_i32 << 30)).abs() < 1e-6, "got {val}");
     }
 }

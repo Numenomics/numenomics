@@ -1573,11 +1573,14 @@ pub fn sqrt_alloc_integer_step(chi2_hat: f64, c_ratio: f64, incumbent_cached: bo
     }
     let chi2 = chi2_hat.max(0.0);
     let ab = 2.0 * (1.0 + chi2) * a_cost;
-    let mut m = ab.sqrt().floor().max(1.0) as usize;
-    if ab > (m as f64) * ((m + 1) as f64) {
-        m += 1;
+    if !ab.is_finite() {
+        return usize::MAX;
     }
-    1 + m
+    let mut m = ab.sqrt().floor().max(1.0) as usize;
+    if m < usize::MAX && ab > (m as f64) * ((m.saturating_add(1)) as f64) {
+        m = m.saturating_add(1);
+    }
+    1_usize.saturating_add(m)
 }
 
 /// Zero-magic-number **Square-Root Allocation Law** for Block Conditional SIR

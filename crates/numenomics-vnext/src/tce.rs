@@ -278,21 +278,20 @@ fn moments_agree(
     }
 
     // 2. All pairwise standardized cross-products z_i * z_j (zero dimension cutoff).
+    // Two-pass centered variance avoids catastrophic cancellation on nearly constant
+    // or nearly perfectly correlated pairs (`S34`).
     let mean_var_prod = |u: &[f64], v: &[f64]| -> (f64, f64) {
         let n = u.len();
         if n == 0 {
             return (0.0, 0.0);
         }
-        let mut s1 = 0.0;
-        let mut s2 = 0.0;
-        for (&ui, &vi) in u.iter().zip(v) {
-            let p = ui * vi;
-            s1 += p;
-            s2 += p * p;
-        }
-        let m = s1 / n as f64;
+        let m = u.iter().zip(v).map(|(&ui, &vi)| ui * vi).sum::<f64>() / n as f64;
         let var = if n > 1 {
-            ((s2 - s1 * m) / (n - 1) as f64).max(0.0)
+            u.iter()
+                .zip(v)
+                .map(|(&ui, &vi)| (ui * vi - m).powi(2))
+                .sum::<f64>()
+                / (n - 1) as f64
         } else {
             0.0
         };
@@ -779,5 +778,29 @@ mod tests {
         let dropped = make(&corners_2, 400, 1003);
         assert!(moments_agree(&ens, 200.0, &good, 400.0, 0.05, 99));
         assert!(!moments_agree(&ens, 200.0, &dropped, 400.0, 0.05, 99));
+    }
+
+    /// S34 (R4): nearly perfectly correlated pairs whose cross-products equal `1 +/- 1e-9`
+    /// have true variance `1e-18` (which one-pass `s2 - s1*m` cancels to 0 below `f64::EPSILON`),
+    /// so centered two-pass variance must preserve the nonzero tolerance and accept a small
+    /// mean shift within `1e-10`.
+    #[test]
+    fn moments_agree_two_pass_cross_product_variance_avoids_cancellation() {
+        let make = |n: usize, shift: f64| -> Vec<Vec<f64>> {
+            (0..n)
+                .map(|i| {
+                    let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    let delta = if (i / 2) % 2 == 0 { 1e-9 } else { -1e-9 };
+                    // x0 * x1 = 1 + s * (delta + s * shift) = (1 + shift) +/- 1e-9
+                    vec![s, s + delta + s * shift]
+                })
+                .collect()
+        };
+        let a = make(200, 0.0);
+        let b = make(200, 1e-11);
+        assert!(
+            moments_agree(&a, 200.0, &b, 200.0, 0.05, 34),
+            "S34: two-pass variance must preserve nonzero tolerance on near-constant products"
+        );
     }
 }
