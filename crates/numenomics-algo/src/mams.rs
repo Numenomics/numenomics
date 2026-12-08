@@ -489,21 +489,25 @@ fn isokinetic_kick_from_stats(
             if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
                 return f64::NAN;
             }
-            if perp_norm == 0.0 || a_half == 0.0 || b_half == 0.0 {
-                let exact_collinear = perp_norm == 0.0
-                    && (a_half == 0.0 || b_half == 0.0)
-                    && (0..dim).all(|i| u[i] - cos_angle * unit_force[i] == 0.0);
-                if !exact_collinear {
-                    return f64::NAN;
-                }
-                if cos_angle >= 0.0 {
+            if a_half <= 0.0 || b_half <= 0.0 || perp_norm <= 0.0 {
+                let is_pos_pole = u
+                    .iter()
+                    .zip(unit_force.iter())
+                    .all(|(&ui, &ei)| ui - ei == 0.0);
+                let is_neg_pole = !is_pos_pole
+                    && u.iter()
+                        .zip(unit_force.iter())
+                        .all(|(&ui, &ei)| ui + ei == 0.0);
+                if is_pos_pole {
                     u.copy_from_slice(unit_force);
                     delta
-                } else {
+                } else if is_neg_pole {
                     for i in 0..dim {
                         u[i] = -unit_force[i];
                     }
                     -delta
+                } else {
+                    return f64::NAN;
                 }
             } else {
                 let eta_start = 0.5 * (a_half / b_half).ln();
@@ -649,17 +653,19 @@ fn isokinetic_kick_from_stats(
         if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
             return f64::NAN;
         }
-        if perp_norm == 0.0 || a_half == 0.0 || b_half == 0.0 {
-            let exact_collinear = perp_norm == 0.0
-                && (a_half == 0.0 || b_half == 0.0)
-                && (0..dim).all(|i| u[i] - cos_angle * unit_force[i] == 0.0);
-            if !exact_collinear {
-                return f64::NAN;
-            }
-            if cos_angle >= 0.0 {
+        if a_half <= 0.0 || b_half <= 0.0 || perp_norm <= 0.0 {
+            let is_pos_pole = u
+                .iter()
+                .zip(unit_force.iter())
+                .all(|(&ui, &ei)| ui - ei == 0.0);
+            let is_neg_pole = !is_pos_pole
+                && u.iter()
+                    .zip(unit_force.iter())
+                    .all(|(&ui, &ei)| ui + ei == 0.0);
+            if is_pos_pole {
                 u.copy_from_slice(unit_force);
                 (delta, norm_sq_slice(u))
-            } else {
+            } else if is_neg_pole {
                 let mut u_sq = 0.0_f64;
                 for (uj, &ej) in u.iter_mut().zip(unit_force.iter()) {
                     let v = -ej;
@@ -667,6 +673,8 @@ fn isokinetic_kick_from_stats(
                     u_sq += v * v;
                 }
                 (-delta, u_sq)
+            } else {
+                return f64::NAN;
             }
         } else {
             let eta_start = 0.5 * (a_half / b_half).ln();
@@ -4082,60 +4090,49 @@ mod tests {
     fn test_collinear_pole_kick_smooth_limit_for_delta_gt_one() {
         let delta = 5.0_f64;
         for dim in [4_usize, 20_usize] {
-            let mut e = vec![0.0_f64; dim];
-            e[0] = 1.0;
-            let force: Vec<f64> = e.iter().map(|&v| 2.0 * v).collect();
-            let force_sq = norm_sq_slice(&force);
-            let force_norm = force_sq.sqrt();
             let d_minus_1 = (dim - 1) as f64;
-            let eps = (delta * d_minus_1) / force_norm;
-
-            // u = +e: fixed point +e with log_jac = -(d - 1) * delta.
-            let mut u_pos = e.clone();
-            let mut unit_force = vec![0.0; dim];
-            let dot_pos = dot_slice(&force, &u_pos);
-            let log_j_pos = isokinetic_kick_from_stats(
-                &mut u_pos,
-                &force,
-                &mut unit_force,
-                force_sq,
-                dot_pos,
-                eps,
-            );
             let expected_pos = -d_minus_1 * delta;
-            assert!(
-                (log_j_pos - expected_pos).abs() < 1e-12,
-                "dim={dim} +e: expected {expected_pos}, got {log_j_pos}"
-            );
-            for (i, (&got, &want)) in u_pos.iter().zip(e.iter()).enumerate() {
-                assert!(
-                    (got - want).abs() < 1e-12,
-                    "dim={dim} +e coord {i}: expected {want}, got {got}"
-                );
-            }
-
-            // u = -e: fixed point -e with log_jac = +(d - 1) * delta.
-            let mut u_neg: Vec<f64> = e.iter().map(|&v| -v).collect();
-            let dot_neg = dot_slice(&force, &u_neg);
-            let log_j_neg = isokinetic_kick_from_stats(
-                &mut u_neg,
-                &force,
-                &mut unit_force,
-                force_sq,
-                dot_neg,
-                eps,
-            );
             let expected_neg = d_minus_1 * delta;
-            assert!(
-                (log_j_neg - expected_neg).abs() < 1e-12,
-                "dim={dim} -e: expected {expected_neg}, got {log_j_neg}"
-            );
-            for (i, (&got, &want)) in u_neg.iter().zip(e.iter()).enumerate() {
-                assert!(
-                    (got + want).abs() < 1e-12,
-                    "dim={dim} -e coord {i}: expected {}, got {got}",
-                    -want
-                );
+            let mut unit_force = vec![0.0; dim];
+
+            // Test both axis-aligned (2, 0, ...) and diagonal (1, 1, 0, ...) forces
+            // (for the latter, dot(e, e) rounds below 1.0 in f64).
+            let mut axis_force = vec![0.0_f64; dim];
+            axis_force[0] = 2.0;
+            let mut diag_force = vec![0.0_f64; dim];
+            diag_force[0] = 1.0;
+            diag_force[1] = 1.0;
+
+            for force in [&axis_force, &diag_force] {
+                let force_sq = norm_sq_slice(force);
+                let force_norm = force_sq.sqrt();
+                let inv_fn = 1.0 / force_norm;
+                let e: Vec<f64> = force.iter().map(|&v| v * inv_fn).collect();
+                let eps = (delta * d_minus_1) / force_norm;
+
+                for (sign, expected) in [(1.0_f64, expected_pos), (-1.0_f64, expected_neg)] {
+                    let mut u: Vec<f64> = e.iter().map(|&v| sign * v).collect();
+                    let dot_fu = dot_slice(force, &u);
+                    let log_j = isokinetic_kick_from_stats(
+                        &mut u,
+                        force,
+                        &mut unit_force,
+                        force_sq,
+                        dot_fu,
+                        eps,
+                    );
+                    assert!(
+                        (log_j - expected).abs() < 1e-12,
+                        "dim={dim} sign={sign}: expected {expected}, got {log_j}"
+                    );
+                    for (i, (&got, &want)) in u.iter().zip(e.iter()).enumerate() {
+                        assert!(
+                            (got - sign * want).abs() < 1e-12,
+                            "dim={dim} sign={sign} coord {i}: expected {}, got {got}",
+                            sign * want
+                        );
+                    }
+                }
             }
 
             // Near-antiparallel non-collinear velocity u = (-1, 5e-16, 0, ...) with delta = 36
@@ -4143,11 +4140,12 @@ mod tests {
             let mut u_near = vec![0.0_f64; dim];
             u_near[0] = -1.0;
             u_near[1] = 5e-16;
-            let eps_big = (36.0 * d_minus_1) / force_norm;
-            let dot_near = dot_slice(&force, &u_near);
+            let force_sq = norm_sq_slice(&axis_force);
+            let eps_big = (36.0 * d_minus_1) / force_sq.sqrt();
+            let dot_near = dot_slice(&axis_force, &u_near);
             let log_j_near = isokinetic_kick_from_stats(
                 &mut u_near,
-                &force,
+                &axis_force,
                 &mut unit_force,
                 force_sq,
                 dot_near,
