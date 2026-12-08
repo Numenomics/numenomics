@@ -75,6 +75,9 @@ extern "C" {
 #define NUMENOMICS_CASCADE_FLAG_NO_WALNUTS      (1u << 6)
 #define NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS (1u << 7)
 #define NUMENOMICS_CASCADE_FLAG_MAMS            (1u << 8)
+#define NUMENOMICS_CASCADE_FLAG_MN2             (1u << 9)
+#define NUMENOMICS_CASCADE_FLAG_NO_BDLR         (1u << 10)
+#define NUMENOMICS_CASCADE_FLAG_WARMUP_FUNNEL   (1u << 11)
 
 /* ========================================================================= */
 /* Opaque Handles                                                            */

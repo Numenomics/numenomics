@@ -6135,6 +6135,14 @@ impl PooledChainState {
         self.window_disp_sq = 0.0;
         self.window_moves = 0;
     }
+
+    /// Softly recenter step size and dual-averaging state around `new_eps` with zero oracle
+    /// evaluations (e.g., after a warmup-only coordinate reparameterization).
+    pub fn soft_recenter_step_size(&mut self, new_eps: f64) {
+        let clamped = new_eps.clamp(1e-7, 10.0);
+        self.eps = clamped;
+        self.da.soft_recenter(clamped);
+    }
 }
 
 /// Validate [`NutsConfig`] invariants shared across single-chain and pooled-chain entry points.
@@ -6435,9 +6443,16 @@ fn median_finite(xs: &[f64]) -> Option<f64> {
 
 /// Compute warmup-only outlier-chain rescue proposals at a synchronized warmup barrier.
 ///
-/// Identifies chains that are either stalled (`window_moves == 0`) or stuck in an extreme
-/// low-density tail (`median_lp < best_median_lp - max(25.0, 1.0 * dim)`), ONLY when at
-/// least one healthy donor chain has `window_moves >= 3` and a finite median log-density.
+/// Identifies chains that are either:
+/// - completely stalled (`window_moves == 0` or `window_disp_sq <= 1e-12` or non-finite median `lp`), or
+/// - stuck in a low-density tail (`median_lp < best_median_lp - max(25.0, 1.0 * dim)`) **with**
+///   evidence of stalled/sluggish exploration (`window_moves <= max(window_len / 5, 2)` or
+///   `window_disp_sq < 1e-4 * dim`),
+///
+/// ONLY when at least one healthy donor chain has `window_moves >= 3` and a finite median
+/// log-density. Actively moving chains exploring a legitimate broad equal-mass mode (which can
+/// naturally have lower `lp` in high dimensions by `d * ln(sigma_broad / sigma_narrow)`) are
+/// never rescued.
 ///
 /// Returns a `Vec` aligned with `states`: `None` for healthy chains and `Some((donor_idx, proposed_theta))`
 /// for each rescued chain (never rescuing all chains). Pure CPU with zero evaluator calls so
@@ -6480,14 +6495,22 @@ pub fn rescue_plan_for_barrier(
     let dim = metric.dim();
     let lp_gap_thresh = 25.0_f64.max(dim as f64);
     let min_healthy_lp = best_median_lp - lp_gap_thresh;
+    let min_disp_sq = 1e-4 * (dim as f64);
 
     let mut donors: Vec<usize> = Vec::with_capacity(n_chains);
     let mut need_rescue: Vec<usize> = Vec::new();
     for (i, (s, med)) in states.iter().zip(&medians).enumerate() {
-        let is_outlier = s.window_moves == 0 || med.is_none_or(|m| m < min_healthy_lp);
+        let win_len = s.window_lps.len();
+        let min_active_moves = (win_len / 5).max(2);
+        let completely_stalled =
+            s.window_moves == 0 || !s.window_disp_sq.is_finite() || s.window_disp_sq <= 1e-12;
+        let sluggish = s.window_moves <= min_active_moves || s.window_disp_sq < min_disp_sq;
+        let is_outlier = completely_stalled
+            || med.is_none()
+            || (med.is_some_and(|m| m < min_healthy_lp) && sluggish);
         if is_outlier {
             need_rescue.push(i);
-        } else if s.window_moves >= 3 {
+        } else if s.window_moves >= 3 && med.is_some_and(|m| m >= min_healthy_lp) {
             donors.push(i);
         }
     }
@@ -6693,7 +6716,8 @@ pub fn pool_metric_across_chains(
 
     let old_log_det = metric.log_det_inv_mass();
     let old_rank = metric.rank();
-    let old_blocks = metric.num_blocks();
+    let old_block_indices: Vec<Vec<usize>> =
+        metric.blocks().iter().map(|b| b.indices.clone()).collect();
 
     match action {
         SlowWindowAction::None => return (1.0, false),
@@ -6732,9 +6756,13 @@ pub fn pool_metric_across_chains(
     }
 
     let scale_ratio = metric_scale_ratio(old_log_det, metric.log_det_inv_mass(), dim);
-    let entered_non_diagonal =
-        old_rank == 0 && old_blocks == 0 && (metric.rank() > 0 || metric.num_blocks() > 0);
-    let structure_changed = entered_non_diagonal || !(0.35..=3.0).contains(&scale_ratio);
+    let blocks_changed = old_block_indices.len() != metric.blocks().len()
+        || old_block_indices
+            .iter()
+            .zip(metric.blocks().iter())
+            .any(|(a, b)| a.as_slice() != b.indices.as_slice());
+    let rank_toggled = (old_rank == 0) != (metric.rank() == 0);
+    let structure_changed = blocks_changed || rank_toggled || !(0.35..=3.0).contains(&scale_ratio);
     (scale_ratio, structure_changed)
 }
 
@@ -8976,7 +9004,7 @@ mod tests {
                         .iter()
                         .map(|&x| {
                             let d = x - 40.0;
-                            -0.5 * d * d
+                            -0.5 * 1e8 * d * d
                         })
                         .sum::<f64>();
                 Ok(EvalOutcome::Finite(log_add_exp(lp1, lp2)))
@@ -8998,14 +9026,58 @@ mod tests {
                         .iter()
                         .map(|&x| {
                             let d = x - 40.0;
-                            -0.5 * d * d
+                            -0.5 * 1e8 * d * d
                         })
                         .sum::<f64>();
                 let lp = log_add_exp(lp1, lp2);
                 let w1 = (lp1 - lp).exp();
                 let w2 = (lp2 - lp).exp();
                 for (i, (&x, &p)) in theta.iter().zip(&self.prec).enumerate() {
-                    grad_out[i] = w1 * (-p * x) + w2 * (-(x - 40.0));
+                    grad_out[i] = w1 * (-p * x) + w2 * (-1e8 * (x - 40.0));
+                }
+                Ok(EvalOutcome::Finite(lp))
+            }
+        }
+        struct EqualMassBroadNarrow20D;
+        impl DensityEvaluator for EqualMassBroadNarrow20D {
+            fn dim(&self) -> usize {
+                20
+            }
+            fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+                let d_f = 20.0_f64;
+                let lp_narrow: f64 = theta.iter().map(|&x| -0.5 * x * x).sum();
+                let lp_broad: f64 = -d_f * 4.0_f64.ln()
+                    + theta
+                        .iter()
+                        .map(|&x| {
+                            let dx = x - 50.0;
+                            -0.5 * (dx * dx) / 16.0
+                        })
+                        .sum::<f64>();
+                Ok(EvalOutcome::Finite(log_add_exp(lp_narrow, lp_broad)))
+            }
+        }
+        impl GradEvaluator for EqualMassBroadNarrow20D {
+            fn log_density_grad(
+                &mut self,
+                theta: &[f64],
+                grad_out: &mut [f64],
+            ) -> Result<EvalOutcome<f64>, OracleError> {
+                let d_f = 20.0_f64;
+                let lp_narrow: f64 = theta.iter().map(|&x| -0.5 * x * x).sum();
+                let lp_broad: f64 = -d_f * 4.0_f64.ln()
+                    + theta
+                        .iter()
+                        .map(|&x| {
+                            let dx = x - 50.0;
+                            -0.5 * (dx * dx) / 16.0
+                        })
+                        .sum::<f64>();
+                let lp = log_add_exp(lp_narrow, lp_broad);
+                let w_n = (lp_narrow - lp).exp();
+                let w_b = (lp_broad - lp).exp();
+                for (i, &x) in theta.iter().enumerate() {
+                    grad_out[i] = w_n * (-x) + w_b * (-(x - 50.0) / 16.0);
                 }
                 Ok(EvalOutcome::Finite(lp))
             }
@@ -9199,5 +9271,59 @@ mod tests {
                 "chain {c} coord 0 mean {mean0} too far from 0 (rescue failed?)"
             );
         }
+
+        // 3. Broad vs narrow equal-mass 20D bimodal Gaussian (sigma = 4.0 vs sigma = 1.0):
+        //    The broad mode has lower log-density by 20 * ln(4) ~= 27.73 nats (> lp_gap_thresh=25),
+        //    yet actively moving chains exploring the broad mode must NOT be erroneously rescued.
+        let bm_dim = 20_usize;
+        let bm_metric = LowRankDiagMetric::diagonal(&vec![1.0; bm_dim]);
+        let narrow_init = vec![0.1; bm_dim];
+        let broad_init = vec![50.0; bm_dim];
+        let mut bm_evals: Vec<EqualMassBroadNarrow20D> =
+            (0..4).map(|_| EqualMassBroadNarrow20D).collect();
+        let mut bm_states: Vec<PooledChainState> = (0..4)
+            .map(|c| {
+                let init_slice: &[f64] = if c < 2 { &narrow_init } else { &broad_init };
+                init_pooled_chain(
+                    &mut bm_evals[c],
+                    bm_dim,
+                    u32::try_from(c).unwrap(),
+                    2026_0907,
+                    &cfg,
+                    &[init_slice],
+                )
+                .expect("init bimodal chain")
+            })
+            .collect();
+        for c in 0..4 {
+            run_pooled_warmup_window(
+                &mut bm_states[c],
+                &mut bm_evals[c],
+                &bm_metric,
+                0,
+                30,
+                15,
+                120,
+                30,
+                2026_0907,
+                &cfg,
+                |_is_draw, _div| {},
+            )
+            .expect("bimodal warmup window");
+        }
+        // Confirm the broad-mode chains really do have > 25 nat lower median lp AND active motion.
+        let med_narrow = median_finite(&bm_states[0].window_lps).expect("narrow med");
+        let med_broad = median_finite(&bm_states[2].window_lps).expect("broad med");
+        assert!(
+            med_narrow - med_broad > 25.0,
+            "expected > 25 nat lp gap between narrow ({med_narrow}) and broad ({med_broad}) modes"
+        );
+        assert!(bm_states[2].window_moves >= 15);
+        assert!(bm_states[3].window_moves >= 15);
+        let bm_plan = rescue_plan_for_barrier(&bm_states, &bm_metric, 2026_0907, 1);
+        assert!(
+            bm_plan.iter().all(Option::is_none),
+            "actively moving chains in broad 20D mode must NOT be rescued, got {bm_plan:?}"
+        );
     }
 }

@@ -1442,9 +1442,6 @@ pub struct FrozenTransform {
     /// Overdispersed Pathfinder typical-set initializations in physical `theta`-space.
     #[serde(default)]
     pub pathfinder_starts: Vec<Vec<f64>>,
-    /// Safe damped diagonal scale estimated from Pathfinder typical-set draws (clamped to `[0.2, 5.0]`).
-    #[serde(default)]
-    pub pathfinder_diag_scale: Option<Vec<f64>>,
     /// Whether the primary L-BFGS mode optimization converged cleanly.
     pub mode_converged: bool,
     /// Total gradient/density evaluations spent building Phase 1.
@@ -1685,8 +1682,8 @@ impl FrozenTransform {
     ///
     /// Resets `affine` and `shear` to exact identity (zero MAP rotation distortion or
     /// `1e-4` eigenvalue stretch) so NUTS's own pooled Fisher metric learns exact typical-set
-    /// scales and correlations. Preserves `pathfinder_starts`, `pathfinder_diag_scale`,
-    /// `phase1_evals`, and `phase1_nonfinite`.
+    /// scales and correlations. Preserves `pathfinder_starts`, `phase1_evals`, and
+    /// `phase1_nonfinite`.
     #[must_use]
     pub fn with_identity_geometry_for_mcmc(&self, drop_funnel: bool) -> Self {
         let funnel = if drop_funnel {
@@ -1744,7 +1741,6 @@ impl FrozenTransform {
             shear,
             charts: vec![chart],
             pathfinder_starts: self.pathfinder_starts.clone(),
-            pathfinder_diag_scale: self.pathfinder_diag_scale.clone(),
             mode_converged: self.mode_converged,
             phase1_evals: self.phase1_evals,
             phase1_nonfinite: self.phase1_nonfinite,
@@ -4023,8 +4019,6 @@ struct PathfinderPick {
     u_typ: Vec<f64>,
     /// Pulled-back log-density `l_tilde_u(u_typ)`.
     lp_typ: f64,
-    /// Local diagonal scale `s_best` of the best-ELBO checkpoint Gaussian.
-    s_best: Vec<f64>,
     /// Checkpoint center `x_best` (mean of the best-ELBO Gaussian).
     x_best: Vec<f64>,
     /// Pulled-back log-density `l_tilde_u(x_best)`.
@@ -4033,8 +4027,8 @@ struct PathfinderPick {
     elbo: f64,
 }
 
-/// Compact Pathfinder typical-set tuple `(u_typ, lp_typ, s_best)`.
-type PathfinderTuple = (Vec<f64>, f64, Vec<f64>);
+/// Compact Pathfinder typical-set tuple `(u_typ, lp_typ)`.
+type PathfinderTuple = (Vec<f64>, f64);
 
 /// Evaluate Pathfinder ELBO across up to 6 evenly spaced L-BFGS trajectory checkpoints
 /// (always including the final iterate) using `K = 3` cheap scalar `eval_pulled_back_u_lp`
@@ -4144,7 +4138,6 @@ fn evaluate_pathfinder_checkpoints<E: GradEvaluator>(
                 best_pick = Some(PathfinderPick {
                     u_typ: ckpt_best_u,
                     lp_typ: ckpt_best_lp,
-                    s_best: s_l.clone(),
                     x_best: x_l.clone(),
                     lp_x_best: lp_l,
                     elbo,
@@ -4454,7 +4447,7 @@ fn lbfgs_ascent_u_core<E: GradEvaluator>(
 ///
 /// Captures up to 6 evenly spaced trajectory checkpoints (including the final iterate),
 /// scores each local diagonal Gaussian `N(x_l, diag(s_l^2))` using `K = 3` cheap scalar
-/// `eval_pulled_back_u_lp` draws, and returns `(x_end, fx_end, converged, diag_prec, Option<(u_typ, lp_typ, s_best)>)`.
+/// `eval_pulled_back_u_lp` draws, and returns `(x_end, fx_end, converged, diag_prec, Option<(u_typ, lp_typ)>)`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn lbfgs_ascent_pathfinder_u<E: GradEvaluator>(
     eval: &mut CountingEval<'_, E>,
@@ -4477,7 +4470,7 @@ fn lbfgs_ascent_pathfinder_u<E: GradEvaluator>(
         Some(rng),
         elbo_eval_budget,
     )?;
-    let tuple = pick.map(|p| (p.u_typ, p.lp_typ, p.s_best));
+    let tuple = pick.map(|p| (p.u_typ, p.lp_typ));
     Ok((x, fx, conv, dprec, tuple))
 }
 
@@ -4504,38 +4497,33 @@ fn lbfgs_ascent_u<E: GradEvaluator>(
     Ok((x, fx, conv, dprec))
 }
 
-/// Filter, deterministically order, and aggregate multi-path Pathfinder typical-set picks
-/// into physical `pathfinder_starts` (up to 4) and safe damped `pathfinder_diag_scale`
-/// clamped to `[0.2, 5.0]`.
+/// Filter and deterministically order multi-path Pathfinder typical-set picks into physical
+/// `pathfinder_starts` (up to 4).
 #[allow(clippy::cast_precision_loss)]
 fn finalize_pathfinder_tuples(
-    candidates: &[(usize, Vec<f64>, f64, Vec<f64>)],
+    candidates: &[(usize, Vec<f64>, f64)],
     funnel: &FunnelTransform,
     dim: usize,
-) -> (Vec<Vec<f64>>, Option<Vec<f64>>) {
-    let mut valid: Vec<(usize, Vec<f64>, f64, &[f64])> = Vec::new();
-    for (path_idx, u_typ, lp_typ, s_best) in candidates {
-        if !lp_typ.is_finite()
-            || u_typ.len() != dim
-            || s_best.len() != dim
-            || !u_typ.iter().all(|v| v.is_finite())
-        {
+) -> Vec<Vec<f64>> {
+    let mut valid: Vec<(usize, Vec<f64>, f64)> = Vec::new();
+    for (path_idx, u_typ, lp_typ) in candidates {
+        if !lp_typ.is_finite() || u_typ.len() != dim || !u_typ.iter().all(|v| v.is_finite()) {
             continue;
         }
         let (theta, _) = funnel.forward(u_typ);
         if theta.len() == dim && theta.iter().all(|v| v.is_finite()) {
-            valid.push((*path_idx, theta, *lp_typ, s_best.as_slice()));
+            valid.push((*path_idx, theta, *lp_typ));
         }
     }
     if valid.is_empty() {
-        return (Vec::new(), None);
+        return Vec::new();
     }
 
     let best_typ_lp = valid.iter().map(|v| v.2).fold(f64::NEG_INFINITY, f64::max);
     let min_lp = best_typ_lp - (2.0 * (dim as f64)).max(50.0);
     valid.retain(|v| v.2 >= min_lp);
     if valid.is_empty() {
-        return (Vec::new(), None);
+        return Vec::new();
     }
 
     // If more than 4 paths passed, keep the 4 highest-density typical-set draws,
@@ -4546,19 +4534,7 @@ fn finalize_pathfinder_tuples(
     }
     valid.sort_by_key(|v| v.0);
 
-    let starts: Vec<Vec<f64>> = valid.iter().map(|v| v.1.clone()).collect();
-    let mut diag_scale = Vec::with_capacity(dim);
-    let mut col_vals = Vec::with_capacity(valid.len());
-    for j in 0..dim {
-        col_vals.clear();
-        for v in &valid {
-            col_vals.push(v.3[j]);
-        }
-        let med = median_positive(&col_vals).unwrap_or(1.0);
-        diag_scale.push(med.clamp(0.2, 5.0));
-    }
-
-    (starts, Some(diag_scale))
+    valid.into_iter().map(|v| v.1).collect()
 }
 
 // ============================================================================
@@ -5656,9 +5632,9 @@ pub fn build_frozen_transform<E: GradEvaluator>(
     // Avoid O(d^2) finite-difference sweeps, dense d x d matrix factorizations, multi-chart
     // searches, and noisy Rademacher diagonal probes. Run up to 4 dispersed short
     // Pathfinder-L-BFGS paths (`max_iters = 16`, tightly capped so total Phase 1 evals stay
-    // ~100-145), collect overdispersed typical-set `pathfinder_starts` + safe damped
-    // `pathfinder_diag_scale`, center `affine` at the best typical-set checkpoint (never an
-    // uncalibrated MAP endpoint), and leave heavy metric lifting to NUTS Fisher adaptation.
+    // ~100-145), collect overdispersed typical-set `pathfinder_starts`, center `affine` at the
+    // best typical-set checkpoint (never an uncalibrated MAP endpoint), and leave heavy metric
+    // lifting to NUTS Fisher adaptation.
     if dim >= 256 {
         const HIGHD_PATHS: usize = 4;
         const HIGHD_MAX_ITERS: usize = 16;
@@ -5689,7 +5665,7 @@ pub fn build_frozen_transform<E: GradEvaluator>(
         let mut jitter_rng =
             Substream::new(seed, PhaseDomain::Pilot, stage_chain_id(STAGE_CHART, 2), 0);
 
-        let mut pf_tuples: Vec<(usize, Vec<f64>, f64, Vec<f64>)> = Vec::with_capacity(HIGHD_PATHS);
+        let mut pf_tuples: Vec<(usize, Vec<f64>, f64)> = Vec::with_capacity(HIGHD_PATHS);
         let mut pf_centers: Vec<(usize, Vec<f64>, f64, f64)> = Vec::with_capacity(HIGHD_PATHS);
         let mut best_mode: Option<(Vec<f64>, f64, bool, Vec<f64>)> = None;
 
@@ -5786,12 +5762,11 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             }
             if let Some(pick) = pick_p {
                 pf_centers.push((p, pick.x_best, pick.lp_x_best, pick.elbo));
-                pf_tuples.push((p, pick.u_typ, pick.lp_typ, pick.s_best));
+                pf_tuples.push((p, pick.u_typ, pick.lp_typ));
             }
         }
 
-        let (pathfinder_starts, pathfinder_diag_scale) =
-            finalize_pathfinder_tuples(&pf_tuples, &funnel, dim);
+        let pathfinder_starts = finalize_pathfinder_tuples(&pf_tuples, &funnel, dim);
 
         // Prefer the highest-ELBO typical-set checkpoint center that does not regress below
         // `u_start`, avoiding uncalibrated MAP endpoints while preserving monotonic centering.
@@ -5868,7 +5843,6 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             shear: QuadraticShear::identity(dim),
             charts: vec![chart],
             pathfinder_starts,
-            pathfinder_diag_scale,
             mode_converged,
             phase1_evals: eval.eval_count,
             phase1_nonfinite: eval.n_nonfinite,
@@ -5941,7 +5915,7 @@ pub fn build_frozen_transform<E: GradEvaluator>(
         30
     };
     let mut pf_rng = Substream::new(seed, PhaseDomain::Pilot, stage_chain_id(STAGE_CHART, 1), 0);
-    let mut pf_tuples: Vec<(usize, Vec<f64>, f64, Vec<f64>)> = Vec::new();
+    let mut pf_tuples: Vec<(usize, Vec<f64>, f64)> = Vec::new();
     let per_path_elbo_default = if start_points.len() <= 4 { 18 } else { 12 };
     let mut raw_modes: Vec<(Vec<f64>, f64, bool, Vec<f64>)> = Vec::new();
     for (path_idx, sp) in start_points.iter().enumerate() {
@@ -5971,12 +5945,11 @@ pub fn build_frozen_transform<E: GradEvaluator>(
         if lp.is_finite() {
             raw_modes.push((mu, lp, conv, dprec));
         }
-        if let Some((u_typ, lp_typ, s_best)) = pf_pick {
-            pf_tuples.push((path_idx, u_typ, lp_typ, s_best));
+        if let Some((u_typ, lp_typ)) = pf_pick {
+            pf_tuples.push((path_idx, u_typ, lp_typ));
         }
     }
-    let (pathfinder_starts, pathfinder_diag_scale) =
-        finalize_pathfinder_tuples(&pf_tuples, &funnel, dim);
+    let pathfinder_starts = finalize_pathfinder_tuples(&pf_tuples, &funnel, dim);
 
     // Check if multiple distinct converged basins were discovered; if so, expand with
     // reflections of discovered modes plus antithetic spread starts around origin & u_center.
@@ -6092,7 +6065,6 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             shear: QuadraticShear::identity(dim),
             charts: vec![chart],
             pathfinder_starts,
-            pathfinder_diag_scale,
             mode_converged: false,
             phase1_evals: eval.eval_count,
             phase1_nonfinite: eval.n_nonfinite,
@@ -6229,7 +6201,6 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             shear,
             charts: vec![chart],
             pathfinder_starts,
-            pathfinder_diag_scale,
             mode_converged,
             phase1_evals: eval.eval_count,
             phase1_nonfinite: eval.n_nonfinite,
@@ -6285,7 +6256,6 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             shear: QuadraticShear::identity(dim),
             charts,
             pathfinder_starts,
-            pathfinder_diag_scale,
             mode_converged,
             phase1_evals: eval.eval_count,
             phase1_nonfinite: eval.n_nonfinite,
@@ -7192,8 +7162,8 @@ mod tests {
 
     #[test]
     fn highd_and_mid_d_pathfinder_starts_and_identity_fallback_contract() {
-        // 1. High-D (dim = 300): multi-path Pathfinder populates 1..=4 finite starts,
-        //    clamped diag scale in [0.2, 5.0], and keeps total Phase 1 evals <= 145.
+        // 1. High-D (dim = 300): multi-path Pathfinder populates 1..=4 finite starts
+        //    and keeps total Phase 1 evals <= 145.
         let dim = 300;
         let mut eval = CoupledHierarchicalGaussian::new(dim);
         let desc = make_desc(dim);
@@ -7209,17 +7179,6 @@ mod tests {
             "expected 1..=4 Pathfinder starts in high-D, got {}",
             tf.pathfinder_starts.len()
         );
-        let pf_scale = tf
-            .pathfinder_diag_scale
-            .as_ref()
-            .expect("expected pathfinder_diag_scale when starts exist");
-        assert_eq!(pf_scale.len(), dim);
-        for &s in pf_scale {
-            assert!(
-                s.is_finite() && (0.2..=5.0).contains(&s),
-                "pathfinder_diag_scale {s} outside [0.2, 5.0]"
-            );
-        }
 
         // 2. Do-no-harm identity geometry fallback (`drop_funnel = true` and `false`) + `physical_to_z`.
         let id_drop = tf.with_identity_geometry_for_mcmc(true);
@@ -7229,7 +7188,6 @@ mod tests {
         assert_eq!(id_drop.charts.len(), 1);
         assert_eq!(id_drop.charts[0].scale.op, AffineOperator::Identity);
         assert_eq!(id_drop.pathfinder_starts, tf.pathfinder_starts);
-        assert_eq!(id_drop.pathfinder_diag_scale, tf.pathfinder_diag_scale);
         assert_eq!(id_drop.phase1_evals, tf.phase1_evals);
         assert_eq!(id_drop.phase1_nonfinite, tf.phase1_nonfinite);
 
@@ -7273,7 +7231,6 @@ mod tests {
             0,
             "expected non-empty mid-D Pathfinder starts"
         );
-        assert!(mid_tf.pathfinder_diag_scale.is_some());
     }
 
     fn sample_10d_neal_funnel_draws(n_draws: usize, seed: u64) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {

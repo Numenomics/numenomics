@@ -2439,6 +2439,20 @@ fn smc_reweight_and_select_ancestors(
         q0,
         &mut resamp_rng,
     );
+    if n_ancestors >= 8 {
+        let n_distinct = match idx.first() {
+            None => 0,
+            Some(&first) if idx.iter().all(|&j| j == first) => 1,
+            Some(_) => 2,
+        };
+        if n_distinct <= 1 {
+            return Err(OracleError::DomainError {
+                message: format!(
+                    "TemperedSmc production particle collapse at step {step_idx}/{total_steps}: all {n_ancestors} ancestors collapsed to {n_distinct} particle"
+                ),
+            });
+        }
+    }
     Ok((log_z_inc, stage_ess_frac, idx))
 }
 
@@ -3677,8 +3691,49 @@ pub fn run_flattened_nuts_chain<E: GradEvaluator>(
 }
 
 #[inline]
-fn affine_is_identity(affine: &AffineWhitening) -> bool {
-    matches!(affine.op, AffineOperator::Identity) && affine.shift.iter().all(|&s| s == 0.0)
+fn affine_supports_warmup_funnel_refit(affine: &AffineWhitening) -> bool {
+    match &affine.op {
+        AffineOperator::Identity => true,
+        AffineOperator::Diagonal { scale, log_det } => {
+            scale.len() == affine.dim
+                && affine.shift.len() == affine.dim
+                && log_det.is_finite()
+                && affine.shift.iter().all(|v| v.is_finite())
+                && scale.iter().all(|&s| s.is_finite() && s > 0.0)
+        }
+        AffineOperator::DenseSpd { .. } | AffineOperator::Dplr { .. } => false,
+    }
+}
+
+/// Map a `(z, grad_z)` pair from an `Identity` or `Diagonal` affine transform back to physical
+/// `(theta, grad_theta)` in memory with zero oracle evaluations.
+fn map_affine_z_to_physical(
+    affine: &AffineWhitening,
+    z: &[f64],
+    grad_z: &[f64],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let dim = affine.dim;
+    if z.len() != dim || grad_z.len() != dim {
+        return None;
+    }
+    let (theta, grad_theta) = match &affine.op {
+        AffineOperator::Identity => (z.to_vec(), grad_z.to_vec()),
+        AffineOperator::Diagonal { scale, .. } => {
+            let mut th = Vec::with_capacity(dim);
+            let mut g_th = Vec::with_capacity(dim);
+            for j in 0..dim {
+                th.push(affine.shift[j] + scale[j] * z[j]);
+                g_th.push(grad_z[j] / scale[j]);
+            }
+            (th, g_th)
+        }
+        AffineOperator::DenseSpd { .. } | AffineOperator::Dplr { .. } => return None,
+    };
+    if theta.iter().all(|v| v.is_finite()) && grad_theta.iter().all(|v| v.is_finite()) {
+        Some((theta, grad_theta))
+    } else {
+        None
+    }
 }
 
 /// Build deterministic `z`-space initialization candidates for chain `chain_idx`:
@@ -3799,17 +3854,125 @@ fn map_z_chain_to_theta(
     (theta_chain, z_chain.draws)
 }
 
-/// Pool all chains' buffered `(pos, grad)` warmup histories in deterministic `0..states.len()` order.
-fn collect_pooled_warmup_histories(states: &[PooledChainState]) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+/// Pool all chains' buffered `(pos, grad)` warmup histories in physical `theta`-space in
+/// deterministic `0..states.len()` order with zero oracle evaluations.
+fn collect_pooled_warmup_histories_physical(
+    states: &[PooledChainState],
+    affine: &AffineWhitening,
+) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let total: usize = states.iter().map(|s| s.adapter_histories().0.len()).sum();
     let mut pos = Vec::with_capacity(total);
     let mut grad = Vec::with_capacity(total);
     for state in states {
         let (ph, gh) = state.adapter_histories();
-        pos.extend(ph.iter().cloned());
-        grad.extend(gh.iter().cloned());
+        for (z, gz) in ph.iter().zip(gh.iter()) {
+            if let Some((th, g_th)) = map_affine_z_to_physical(affine, z, gz) {
+                pos.push(th);
+                grad.push(g_th);
+            }
+        }
     }
     (pos, grad)
+}
+
+/// Pure-CPU, zero-oracle-eval Stage-1 warmup funnel non-centering refit shared identically by
+/// sequential/WASM and Rayon parallel pooled `FlattenedNuts` runners.
+///
+/// Supports both `AffineOperator::Identity` and shifted `AffineOperator::Diagonal` geometries
+/// by mapping buffered histories and live chain states `(theta, lp, grad)` analytically into
+/// physical space and then into the fitted `FunnelTransform` space via cached forward+VJP.
+/// If any chain produces non-finite remapped values or loses inverse round-trip precision,
+/// aborts cleanly leaving `mcmc_transform`, `metric`, and `states` completely untouched.
+fn try_apply_warmup_funnel_refit(
+    states: &mut [PooledChainState],
+    mcmc_transform: &mut FrozenTransform,
+    metric: &mut LowRankDiagMetric,
+) -> bool {
+    let dim = mcmc_transform.dim;
+    let (pooled_theta, pooled_grad_theta) =
+        collect_pooled_warmup_histories_physical(states, &mcmc_transform.affine);
+    if pooled_theta.len() < 48 {
+        return false;
+    }
+    let fitted_funnel = fit_funnel_from_warmup_draws(&pooled_theta, &pooled_grad_theta, dim);
+    if fitted_funnel.is_identity() {
+        return false;
+    }
+
+    let affine_log_det = mcmc_transform.affine.log_det();
+    if !affine_log_det.is_finite() {
+        return false;
+    }
+
+    let mut mapped_states: Vec<RemappedChainState> = Vec::with_capacity(states.len());
+    let mut theta_chk = vec![0.0_f64; dim];
+    let mut sig_cache = vec![(1.0_f64, 0.0_f64); fitted_funnel.children.len()];
+    let mut adj = vec![0.0_f64; dim];
+
+    for state in states.iter() {
+        let Some((theta, grad_theta)) =
+            map_affine_z_to_physical(&mcmc_transform.affine, &state.theta, &state.grad)
+        else {
+            return false;
+        };
+        let lp_theta = state.lp - affine_log_det;
+        if !lp_theta.is_finite() {
+            return false;
+        }
+        let u_new = fitted_funnel.inverse(&theta);
+        if !u_new.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let log_det_nc = fitted_funnel.forward_into(&u_new, &mut theta_chk, &mut sig_cache);
+        if !log_det_nc.is_finite()
+            || !theta_chk.iter().all(|v| v.is_finite())
+            || !sig_cache[..fitted_funnel.children.len()]
+                .iter()
+                .all(|&(s, d)| s.is_finite() && d.is_finite())
+        {
+            return false;
+        }
+        for j in 0..dim {
+            if (theta_chk[j] - theta[j]).abs() > 1e-6 * theta[j].abs().max(1.0) {
+                return false;
+            }
+        }
+        let mut grad_u = vec![0.0_f64; dim];
+        fitted_funnel.vjp_with_jacobian_cached_into(
+            &u_new,
+            &grad_theta,
+            &sig_cache,
+            &mut adj,
+            &mut grad_u,
+        );
+        let lp_u = lp_theta + log_det_nc;
+        if !lp_u.is_finite() || !grad_u.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        mapped_states.push(RemappedChainState {
+            u: u_new,
+            lp_u,
+            grad_u,
+        });
+    }
+
+    mcmc_transform.funnel = fitted_funnel;
+    mcmc_transform.affine = AffineWhitening::identity(dim);
+    if let Some(ch0) = mcmc_transform.charts.first_mut() {
+        ch0.center = vec![0.0; dim];
+        ch0.scale = AffineWhitening::identity(dim);
+    }
+    *metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
+    for (state, remapped) in states.iter_mut().zip(mapped_states) {
+        state.theta = remapped.u;
+        state.lp = remapped.lp_u;
+        state.grad = remapped.grad_u;
+        state.reset_adapter_after_reparam();
+        let new_eps = (state.eps * 0.5).clamp(1e-4, 1.0);
+        state.soft_recenter_step_size(new_eps);
+    }
+    clamp_pooled_step_sizes_after_refresh(states);
+    true
 }
 
 /// Output bundle returned by synchronized pooled `FlattenedNuts` runners.
@@ -3952,78 +4115,23 @@ fn run_pooled_flattened_nuts_local<E: GradEvaluator>(
             }
         }
 
-        // Optional Stage-1 warmup funnel non-centering refit on pure identity z == theta.
+        // Optional Stage-1 warmup funnel non-centering refit on Identity or Diagonal affine
+        // geometry (pure CPU, zero extra oracle evaluations).
         if config.enable_warmup_funnel
             && !warmup_funnel_checked
             && action != SlowWindowAction::None
             && end_step < n_warmup
             && mcmc_transform.funnel.is_identity()
-            && affine_is_identity(&mcmc_transform.affine)
+            && affine_supports_warmup_funnel_refit(&mcmc_transform.affine)
             && mcmc_transform.shear.is_identity()
             && mcmc_transform.charts.len() == 1
         {
             let total_samples: usize = states.iter().map(|s| s.adapter_histories().0.len()).sum();
             if total_samples >= 48 {
                 warmup_funnel_checked = true;
-                let (pooled_pos, pooled_grad) = collect_pooled_warmup_histories(&states);
-                let fitted_funnel = fit_funnel_from_warmup_draws(&pooled_pos, &pooled_grad, dim);
-                if !fitted_funnel.is_identity() {
-                    let mut cand_tf = mcmc_transform.clone();
-                    cand_tf.funnel = fitted_funnel;
-                    let mut mapped_states: Vec<Option<RemappedChainState>> =
-                        Vec::with_capacity(n_chains);
-                    for state in &states {
-                        let u = cand_tf.funnel.inverse(&state.theta);
-                        if !u.iter().all(|v| v.is_finite()) {
-                            mapped_states.push(None);
-                            continue;
-                        }
-                        let mut new_grad = vec![0.0; dim];
-                        let mut flat = FlattenedEvaluator::new(eval_inner, &cand_tf);
-                        let eval_res = flat.log_density_grad(&u, &mut new_grad)?;
-                        evals += flat.eval_count();
-                        nonfin += flat.n_nonfinite();
-                        match eval_res {
-                            EvalOutcome::Finite(lp_u)
-                                if lp_u.is_finite() && new_grad.iter().all(|v| v.is_finite()) =>
-                            {
-                                mapped_states.push(Some(RemappedChainState {
-                                    u,
-                                    lp_u,
-                                    grad_u: new_grad,
-                                }));
-                            }
-                            _ => mapped_states.push(None),
-                        }
-                    }
-                    if mapped_states.iter().all(Option::is_some) {
-                        mcmc_transform = cand_tf;
-                        warmup_funnel_applied = true;
-                        metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
-                        let funnel_barrier = barrier_idx ^ 0x4655_4E4E_454C_0000_u64;
-                        for (state, mapped) in states.iter_mut().zip(mapped_states) {
-                            let remapped = mapped.expect("verified all Some");
-                            state.theta = remapped.u;
-                            state.lp = remapped.lp_u;
-                            state.grad = remapped.grad_u;
-                            state.reset_adapter_after_reparam();
-                            let mut flat = FlattenedEvaluator::new(eval_inner, &mcmc_transform);
-                            adjust_step_size_after_metric_update(
-                                state,
-                                &mut flat,
-                                &metric,
-                                1.0,
-                                true,
-                                seed,
-                                funnel_barrier,
-                                &config.nuts,
-                            )?;
-                            evals += flat.eval_count();
-                            nonfin += flat.n_nonfinite();
-                        }
-                        clamp_pooled_step_sizes_after_refresh(&mut states);
-                        continue;
-                    }
+                if try_apply_warmup_funnel_refit(&mut states, &mut mcmc_transform, &mut metric) {
+                    warmup_funnel_applied = true;
+                    continue;
                 }
             }
         }
@@ -4288,13 +4396,14 @@ where
                 }
             }
 
-            // Optional Stage-1 warmup funnel non-centering refit on pure identity z == theta.
+            // Optional Stage-1 warmup funnel non-centering refit on Identity or Diagonal affine
+            // geometry (pure CPU, zero extra oracle evaluations).
             if config.enable_warmup_funnel
                 && !warmup_funnel_checked
                 && action != SlowWindowAction::None
                 && end_step < n_warmup
                 && mcmc_transform.funnel.is_identity()
-                && affine_is_identity(&mcmc_transform.affine)
+                && affine_supports_warmup_funnel_refit(&mcmc_transform.affine)
                 && mcmc_transform.shear.is_identity()
                 && mcmc_transform.charts.len() == 1
             {
@@ -4302,83 +4411,10 @@ where
                     states.iter().map(|s| s.adapter_histories().0.len()).sum();
                 if total_samples >= 48 {
                     warmup_funnel_checked = true;
-                    let (pooled_pos, pooled_grad) = collect_pooled_warmup_histories(&states);
-                    let fitted_funnel =
-                        fit_funnel_from_warmup_draws(&pooled_pos, &pooled_grad, dim);
-                    if !fitted_funnel.is_identity() {
-                        let mut cand_tf = mcmc_transform.clone();
-                        cand_tf.funnel = fitted_funnel;
-                        let mapped_out: Vec<(Option<RemappedChainState>, usize, usize)> = states
-                            .par_iter()
-                            .zip(workers.par_iter_mut())
-                            .map(|(state, worker)| {
-                                let u = cand_tf.funnel.inverse(&state.theta);
-                                if !u.iter().all(|v| v.is_finite()) {
-                                    return Ok((None, 0, 0));
-                                }
-                                let mut new_grad = vec![0.0; dim];
-                                let mut flat = FlattenedEvaluator::new(worker, &cand_tf);
-                                let eval_res = flat.log_density_grad(&u, &mut new_grad)?;
-                                let ev = flat.eval_count();
-                                let nf = flat.n_nonfinite();
-                                let mapped = match eval_res {
-                                    EvalOutcome::Finite(lp_u)
-                                        if lp_u.is_finite()
-                                            && new_grad.iter().all(|v| v.is_finite()) =>
-                                    {
-                                        Some(RemappedChainState {
-                                            u,
-                                            lp_u,
-                                            grad_u: new_grad,
-                                        })
-                                    }
-                                    _ => None,
-                                };
-                                Ok((mapped, ev, nf))
-                            })
-                            .collect::<Result<Vec<_>, OracleError>>()?;
-                        let mut mapped_states = Vec::with_capacity(n_chains);
-                        for (m, ev, nf) in mapped_out {
-                            evals += ev;
-                            nonfin += nf;
-                            mapped_states.push(m);
-                        }
-                        if mapped_states.iter().all(Option::is_some) {
-                            mcmc_transform = cand_tf;
-                            warmup_funnel_applied = true;
-                            metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
-                            let funnel_barrier = barrier_idx ^ 0x4655_4E4E_454C_0000_u64;
-                            let adj_counts: Vec<(usize, usize)> = states
-                                .par_iter_mut()
-                                .zip(workers.par_iter_mut())
-                                .zip(mapped_states.into_par_iter())
-                                .map(|((state, worker), mapped)| {
-                                    let remapped = mapped.expect("verified all Some");
-                                    state.theta = remapped.u;
-                                    state.lp = remapped.lp_u;
-                                    state.grad = remapped.grad_u;
-                                    state.reset_adapter_after_reparam();
-                                    let mut flat = FlattenedEvaluator::new(worker, &mcmc_transform);
-                                    adjust_step_size_after_metric_update(
-                                        state,
-                                        &mut flat,
-                                        &metric,
-                                        1.0,
-                                        true,
-                                        seed,
-                                        funnel_barrier,
-                                        &config.nuts,
-                                    )?;
-                                    Ok((flat.eval_count(), flat.n_nonfinite()))
-                                })
-                                .collect::<Result<Vec<_>, OracleError>>()?;
-                            for (ev, nf) in adj_counts {
-                                evals += ev;
-                                nonfin += nf;
-                            }
-                            clamp_pooled_step_sizes_after_refresh(&mut states);
-                            continue;
-                        }
+                    if try_apply_warmup_funnel_refit(&mut states, &mut mcmc_transform, &mut metric)
+                    {
+                        warmup_funnel_applied = true;
+                        continue;
                     }
                 }
             }
@@ -8432,7 +8468,6 @@ mod tests {
                 mode_lp: 0.0,
             }],
             pathfinder_starts: Vec::new(),
-            pathfinder_diag_scale: None,
             mode_converged: true,
             phase1_evals: 0,
             phase1_nonfinite: 0,
@@ -8950,7 +8985,6 @@ mod tests {
                 },
             ],
             pathfinder_starts: Vec::new(),
-            pathfinder_diag_scale: None,
             mode_converged: true,
             phase1_evals: 0,
             phase1_nonfinite: 0,
@@ -9345,6 +9379,7 @@ mod tests {
             assert_eq!(out_loc.route, CascadeRoute::FlattenedNuts);
             assert_eq!(out_par.route, CascadeRoute::FlattenedNuts);
             assert_eq!(out_loc.eval_count, out_par.eval_count);
+            assert_eq!(out_loc.recovered_funnel, out_par.recovered_funnel);
             if let (
                 ResultPayload::ChainDraws { data: d_loc, .. },
                 ResultPayload::ChainDraws { data: d_par, .. },
@@ -9362,6 +9397,193 @@ mod tests {
                 }
             } else {
                 panic!("expected ChainDraws payload");
+            }
+        }
+
+        // Verify S1/S2: Stage-1 warmup funnel refit triggers on shifted AffineOperator::Diagonal
+        // geometry (matching the dim >= 256 fast path) with ZERO extra oracle evals at the refit
+        // barrier and 100% bit-identical local vs parallel execution.
+        let funnel_dim = 8_usize;
+        let neal_funnel = TestClosureOracle {
+            name: "neal_funnel_8d_shifted_diag",
+            dim: funnel_dim,
+            f: |x: &[f64], g: Option<&mut [f64]>| -> EvalOutcome<f64> {
+                let v = x[0];
+                let inv_v = (-v).exp();
+                let mut lp = -0.5 * (v / 3.0).powi(2);
+                let mut dv = -v / 9.0;
+                for &xi in &x[1..8] {
+                    lp += -0.5 * v - 0.5 * xi * xi * inv_v;
+                    dv += -0.5 + 0.5 * xi * xi * inv_v;
+                }
+                if let Some(grad) = g {
+                    grad[0] = dv;
+                    for j in 1..8 {
+                        grad[j] = -x[j] * inv_v;
+                    }
+                }
+                EvalOutcome::Finite(lp)
+            },
+        };
+        let shift = vec![0.4, -0.2, 0.3, -0.1, 0.25, -0.35, 0.15, -0.25];
+        let scale: Vec<f64> = vec![1.5, 0.7, 1.2, 0.8, 1.3, 0.9, 1.1, 0.75];
+        let log_det: f64 = scale.iter().map(|&s| s.ln()).sum();
+        let mut shifted_diag_tf = identity_transform(funnel_dim);
+        shifted_diag_tf.affine = AffineWhitening {
+            dim: funnel_dim,
+            shift,
+            op: AffineOperator::Diagonal { scale, log_det },
+        };
+        let wf_cfg = CascadeConfig {
+            force_route: Some(CascadeRoute::FlattenedNuts),
+            enable_funnel_transform: false,
+            enable_warmup_funnel: true,
+            ..CascadeConfig::default()
+        };
+        let mut raw_loc = neal_funnel.acquire_evaluator().expect("eval loc");
+        let pooled_loc = run_pooled_flattened_nuts_local(
+            &mut raw_loc,
+            shifted_diag_tf.clone(),
+            4,
+            160,
+            60,
+            2026_1211,
+            &wf_cfg,
+            false,
+            None,
+        )
+        .expect("shifted diag pooled local");
+        let mut raw_par = neal_funnel.acquire_evaluator().expect("eval par");
+        let pooled_par = run_pooled_flattened_nuts_parallel(
+            &neal_funnel,
+            &mut raw_par,
+            shifted_diag_tf.clone(),
+            4,
+            160,
+            60,
+            2026_1211,
+            &wf_cfg,
+            false,
+            None,
+        )
+        .expect("shifted diag pooled parallel");
+        assert!(
+            pooled_loc.warmup_funnel_applied && !pooled_loc.mcmc_transform.funnel.is_identity(),
+            "warmup funnel refit must trigger on shifted Diagonal geometry"
+        );
+        assert_eq!(
+            pooled_loc.mcmc_transform.funnel,
+            pooled_par.mcmc_transform.funnel
+        );
+        assert_eq!(pooled_loc.evals, pooled_par.evals);
+        for (c, (cl, cp)) in pooled_loc
+            .chains
+            .iter()
+            .zip(pooled_par.chains.iter())
+            .enumerate()
+        {
+            assert_eq!(cl.draws.len(), cp.draws.len());
+            for (i, (&a, &b)) in cl.draws.iter().zip(cp.draws.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "shifted-diag warmup funnel bit mismatch chain {c} idx {i}"
+                );
+            }
+        }
+
+        // Also verify end-to-end `run_cascade_local` vs `run_cascade_parallel` on the 8D Neal
+        // funnel with Phase-1 funnel discovery disabled and `enable_warmup_funnel = true`:
+        // confirms `out.recovered_funnel` is non-identity and bit-identical across local/parallel.
+        let neal_plan = test_plan(4, 160, 60, 2026_1213);
+        let neal_out_loc = run_cascade_local(
+            neal_plan
+                .prepare(&neal_funnel, &device)
+                .expect("prep neal loc"),
+            &wf_cfg,
+        )
+        .expect("neal cascade local");
+        let neal_out_par = run_cascade_parallel(
+            neal_plan
+                .prepare_parallel(&neal_funnel, &device)
+                .expect("prep neal par"),
+            &wf_cfg,
+        )
+        .expect("neal cascade parallel");
+        assert!(
+            !neal_out_loc.recovered_funnel.is_identity(),
+            "end-to-end cascade warmup funnel refit must populate recovered_funnel"
+        );
+        assert_eq!(neal_out_loc.recovered_funnel, neal_out_par.recovered_funnel);
+        assert_eq!(neal_out_loc.eval_count, neal_out_par.eval_count);
+
+        // Directly verify that `try_apply_warmup_funnel_refit` performs ZERO oracle evaluations
+        // and produces exact `(lp, grad)` matching a fresh `FlattenedEvaluator` evaluation.
+        let mut verify_eval = CountingEvaluator::new(funnel_dim, neal_funnel.f);
+        let mut verify_tf = shifted_diag_tf;
+        let mut verify_metric = LowRankDiagMetric::diagonal(&vec![1.0; funnel_dim]);
+        let mut verify_states: Vec<PooledChainState> = (0..4)
+            .map(|c| {
+                let mut flat = FlattenedEvaluator::new(&mut verify_eval, &verify_tf);
+                let init = vec![0.0; funnel_dim];
+                init_pooled_chain(
+                    &mut flat,
+                    funnel_dim,
+                    u32::try_from(c).unwrap(),
+                    2026_1212,
+                    &wf_cfg.nuts,
+                    &[init.as_slice()],
+                )
+                .expect("init verify chain")
+            })
+            .collect();
+        for st in &mut verify_states {
+            let mut flat = FlattenedEvaluator::new(&mut verify_eval, &verify_tf);
+            run_pooled_warmup_window(
+                st,
+                &mut flat,
+                &verify_metric,
+                0,
+                40,
+                0,
+                40,
+                20,
+                2026_1212,
+                &wf_cfg.nuts,
+                |_, _| {},
+            )
+            .expect("warmup window for refit check");
+        }
+        let evals_before_refit = verify_eval.density_calls + verify_eval.grad_calls;
+        let applied =
+            try_apply_warmup_funnel_refit(&mut verify_states, &mut verify_tf, &mut verify_metric);
+        assert!(applied, "expected analytic warmup funnel refit to apply");
+        assert_eq!(
+            verify_eval.density_calls + verify_eval.grad_calls,
+            evals_before_refit,
+            "warmup funnel refit must perform ZERO extra oracle evaluations"
+        );
+        for st in &verify_states {
+            let mut flat = FlattenedEvaluator::new(&mut verify_eval, &verify_tf);
+            let mut g_chk = vec![0.0; funnel_dim];
+            let EvalOutcome::Finite(lp_chk) = flat
+                .log_density_grad(&st.theta, &mut g_chk)
+                .expect("verify remapped eval")
+            else {
+                panic!("remapped state must be finite");
+            };
+            assert!(
+                (st.lp - lp_chk).abs() < 1e-10,
+                "remapped lp mismatch: {} vs {lp_chk}",
+                st.lp
+            );
+            for j in 0..funnel_dim {
+                assert!(
+                    (st.grad[j] - g_chk[j]).abs() < 1e-10 * g_chk[j].abs().max(1.0),
+                    "remapped grad[{j}] mismatch: {} vs {}",
+                    st.grad[j],
+                    g_chk[j]
+                );
             }
         }
 
@@ -9479,5 +9701,30 @@ mod tests {
         } else {
             panic!("expected WeightedParticles payload");
         }
+
+        // S5 regression: production SMC total ancestor collapse (n_ancestors >= 8, n_distinct <= 1)
+        // must return DomainError instead of silently duplicating one collapsed particle.
+        let tf_collapse = identity_transform(2);
+        let q0_collapse = DefensiveMixture::new(&tf_collapse);
+        let mut collapsed_pool: Vec<SmcParticle> = (0_u32..16)
+            .map(|i| SmcParticle {
+                z: vec![f64::from(i) * 0.01, 0.0],
+                lp: if i == 0 { 0.0 } else { -1e4 },
+                grad: vec![0.0, 0.0],
+            })
+            .collect();
+        let collapse_err = smc_prod_reweight_and_resample(
+            &mut collapsed_pool,
+            &q0_collapse,
+            2026_1210,
+            1,
+            4,
+            0.0,
+            1.0,
+        );
+        assert!(
+            matches!(collapse_err, Err(OracleError::DomainError { .. })),
+            "expected DomainError on 16-particle collapse to 1 ancestor, got {collapse_err:?}"
+        );
     }
 }

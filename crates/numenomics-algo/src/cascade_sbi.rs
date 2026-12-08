@@ -1987,12 +1987,34 @@ fn rqs_forward_1d_with(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
     let one_m_xi = 1.0 - xi;
     let xi_om = xi * one_m_xi;
 
-    let num = s * xi * xi + d0 * xi_om;
-    let den = s + (d1 + d0 - 2.0 * s) * xi_om;
-    let y = kn.y_knots[k] + h * (num / den);
-
-    let deriv_num = d1 * xi * xi + 2.0 * s * xi_om + d0 * one_m_xi * one_m_xi;
-    let log_deriv = 2.0 * s.ln() + deriv_num.ln() - 2.0 * den.ln();
+    let d_max = s.abs().max(d0.abs()).max(d1.abs());
+    let (y_rel, log_deriv) = if d_max.is_finite() && d_max > 0.0 {
+        let s_n = s / d_max;
+        let d0_n = d0 / d_max;
+        let d1_n = d1 / d_max;
+        let r_n = d1_n + d0_n - 2.0 * s_n;
+        let num = s_n * xi * xi + d0_n * xi_om;
+        let den = s_n + r_n * xi_om;
+        let y_rel = if xi <= 0.0 {
+            0.0
+        } else if xi >= 1.0 {
+            1.0
+        } else {
+            (num / den).clamp(0.0, 1.0)
+        };
+        let log_deriv = if xi <= 0.0 {
+            d0.ln()
+        } else if xi >= 1.0 {
+            d1.ln()
+        } else {
+            let deriv_num = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * one_m_xi * one_m_xi;
+            2.0 * s.ln() - d_max.ln() + deriv_num.ln() - 2.0 * den.ln()
+        };
+        (y_rel, log_deriv)
+    } else {
+        (xi, 0.0)
+    };
+    let y = kn.y_knots[k] + h * y_rel;
     (y, log_deriv)
 }
 
@@ -2001,7 +2023,95 @@ fn rqs_forward_1d(x: f64, raw: &[f64]) -> (f64, f64) {
     rqs_forward_1d_with(x, raw, RQS_BINS, RQS_BOUND)
 }
 
-/// Exact analytic inverse 1D monotonic RQS transform `y -> (x, log |dy/dx|)` via the quadratic formula.
+#[inline]
+fn rqs_forward_xi(xi: f64, s_n: f64, d0_n: f64, d1_n: f64) -> f64 {
+    let xi_om = xi * (1.0 - xi);
+    let num = s_n * xi * xi + d0_n * xi_om;
+    let den = s_n + (d1_n + d0_n - 2.0 * s_n) * xi_om;
+    (num / den).clamp(0.0, 1.0)
+}
+
+fn rqs_bisect_xi(dy_u: f64, s_n: f64, d0_n: f64, d1_n: f64) -> f64 {
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..64 {
+        let mid = f64::midpoint(lo, hi);
+        if rqs_forward_xi(mid, s_n, d0_n, d1_n) < dy_u {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::midpoint(lo, hi)
+}
+
+/// Overflow-free, cancellation-free solver for the unique root `xi in [0, 1]` of the normalized
+/// RQS bin forward map `y_rel(xi) = dy_u`.
+fn rqs_solve_bin_xi(dy_u: f64, s: f64, d0: f64, d1: f64) -> f64 {
+    if dy_u <= 0.0 {
+        return 0.0;
+    }
+    if dy_u >= 1.0 {
+        return 1.0;
+    }
+    // `y_rel(xi)` is homogeneous of degree 1 in `(s, d0, d1)`, so normalizing by `d_max`
+    // leaves the root identically unchanged while keeping every coefficient in O(1) even for
+    // `d_k = 1e300`.
+    let d_max = s.abs().max(d0.abs()).max(d1.abs());
+    if !d_max.is_finite() || d_max == 0.0 {
+        return dy_u;
+    }
+    let s_n = s / d_max;
+    let d0_n = d0 / d_max;
+    let d1_n = d1 / d_max;
+    // Group `(1 - dy_u) * d0_n - dy_u * d1_n` before adding the `s_n` terms so `s_n` is never
+    // swamped by `d0_n + d1_n` when `d0, d1 >> s` (e.g. `d0 = d1 = 1e200`, `dy_u = 0.5`).
+    let one_m_y = 1.0 - dy_u;
+    let diff = one_m_y * d0_n - dy_u * d1_n;
+    let a = -diff + (1.0 - 2.0 * dy_u) * s_n;
+    let b = diff + 2.0 * dy_u * s_n;
+    let c = -dy_u * s_n;
+
+    let scale = a.abs().max(b.abs()).max(c.abs());
+    if !scale.is_finite() || scale == 0.0 {
+        return rqs_bisect_xi(dy_u, s_n, d0_n, d1_n);
+    }
+    let a_s = a / scale;
+    let b_s = b / scale;
+    let c_s = c / scale;
+    let disc_sq = b_s * b_s - 4.0 * a_s * c_s;
+    if !disc_sq.is_finite() {
+        return rqs_bisect_xi(dy_u, s_n, d0_n, d1_n);
+    }
+    let sd = disc_sq.max(0.0).sqrt();
+
+    // Because f(0) = c_s < 0 and f(1) = a_s + b_s + c_s > 0, the unique root in (0, 1) is
+    // always the algebraic branch (-b_s + sd) / (2 a_s) == (-2 c_s) / (b_s + sd). Choose the
+    // sign-matched Citardauq form with zero catastrophic cancellation.
+    let xi_raw = if b_s >= 0.0 {
+        let denom = b_s + sd;
+        if denom > 0.0 {
+            (-2.0 * c_s) / denom
+        } else {
+            return rqs_bisect_xi(dy_u, s_n, d0_n, d1_n);
+        }
+    } else if a_s.abs() > 1e-14 {
+        (-b_s + sd) / (2.0 * a_s)
+    } else if b_s.abs() > 0.0 {
+        -c_s / b_s
+    } else {
+        return rqs_bisect_xi(dy_u, s_n, d0_n, d1_n);
+    };
+
+    if xi_raw.is_finite() {
+        xi_raw.clamp(0.0, 1.0)
+    } else {
+        rqs_bisect_xi(dy_u, s_n, d0_n, d1_n)
+    }
+}
+
+/// Exact analytic inverse 1D monotonic RQS transform `y -> (x, log |dy/dx|)` via the
+/// overflow-free, cancellation-free Citardauq quadratic formula.
 fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
     if !(-bound..bound).contains(&y) {
         return (y, 0.0);
@@ -2015,19 +2125,25 @@ fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
     let d1 = kn.derivs[k + 1];
 
     let dy_u = ((y - kn.y_knots[k]) / h).clamp(0.0, 1.0);
-    let r = d1 + d0 - 2.0 * s;
-    let a = (s - d0) + dy_u * r;
-    let b = d0 - dy_u * r;
-    let c = -s * dy_u;
-    let disc = (b * b - 4.0 * a * c).max(0.0).sqrt();
-    let xi = ((2.0 * c) / (-b - disc)).clamp(0.0, 1.0);
+    let xi = rqs_solve_bin_xi(dy_u, s, d0, d1);
     let x = kn.x_knots[k] + w * xi;
 
-    let one_m_xi = 1.0 - xi;
-    let xi_om = xi * one_m_xi;
-    let den = s + r * xi_om;
-    let deriv_num = d1 * xi * xi + 2.0 * s * xi_om + d0 * one_m_xi * one_m_xi;
-    let log_deriv = 2.0 * s.ln() + deriv_num.ln() - 2.0 * den.ln();
+    let log_deriv = if xi <= 0.0 {
+        d0.ln()
+    } else if xi >= 1.0 {
+        d1.ln()
+    } else {
+        let d_max = s.abs().max(d0.abs()).max(d1.abs());
+        let s_n = s / d_max;
+        let d0_n = d0 / d_max;
+        let d1_n = d1 / d_max;
+        let r_n = d1_n + d0_n - 2.0 * s_n;
+        let one_m_xi = 1.0 - xi;
+        let xi_om = xi * one_m_xi;
+        let den_n = s_n + r_n * xi_om;
+        let deriv_num_n = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * one_m_xi * one_m_xi;
+        2.0 * s.ln() - d_max.ln() + deriv_num_n.ln() - 2.0 * den_n.ln()
+    };
     (x, log_deriv)
 }
 
@@ -7481,5 +7597,102 @@ mod tests {
         let (w_huge, huge_nll) = optimize_ensemble_weights(&huge_lps, 0.02, 3);
         assert!(huge_nll.is_finite() && (huge_nll - 7.2e307).abs() < 1e300);
         assert!((w_huge[0] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rqs_inverse_overflow_and_cancellation_free_extreme_derivatives() {
+        // S4 regression 1: unit-secant bin s = 1.0 with d_k = d_{k+1} = 1e10 at 75% interior point.
+        // Previously (-b - sqrt(disc)) suffered catastrophic cancellation and snapped xi to 1.0
+        // (y_rt = 1.0, error 0.25). Exact root is xi* ~= 1.0 - 0.5e-10.
+        let xi_75 = rqs_solve_bin_xi(0.75, 1.0, 1e10, 1e10);
+        let xi_expected = 1.0 - 0.5 / (1e10 + 1.0);
+        assert!(
+            xi_75.is_finite() && xi_75 > 0.0 && xi_75 < 1.0,
+            "interior 75% point must stay strictly inside (0, 1), got {xi_75}"
+        );
+        assert!(
+            (xi_75 - xi_expected).abs() < 1e-15,
+            "rqs_solve_bin_xi(0.75, 1, 1e10, 1e10) xi error too large: {xi_75} vs {xi_expected}"
+        );
+        // Forward -> inverse round-trip on xi_75 must be exact to < 1e-12; inverse -> forward
+        // error is bounded by 0.5 * ULP(xi) * |dy/dxi| (~1.4e-7, vs 0.25 before).
+        let y_rt = rqs_forward_xi(xi_75, 1e-10, 1.0, 1.0);
+        assert!(
+            (y_rt - 0.75).abs() < 1e-6,
+            "rqs_solve_bin_xi(0.75, 1, 1e10, 1e10) y_rt too far from 0.75: y_rt={y_rt}"
+        );
+        let xi_rt = rqs_solve_bin_xi(y_rt, 1.0, 1e10, 1e10);
+        assert!(
+            (xi_rt - xi_75).abs() < 1e-12,
+            "forward->inverse xi round-trip error too large: {xi_rt} vs {xi_75}"
+        );
+
+        // End-to-end 1D RQS forward/inverse round-trip on an interior bin with d_k = d_{k+1} ~= 1e10.
+        let n_bins = 4_usize;
+        let bound = 2.0_f64; // 4 equal bins of width 1.0, height 1.0 => s = 1.0
+        let mut raw = vec![0.0_f64; rqs_params_per_dim(n_bins)];
+        // Interior knots 1, 2, 3 (indices 2*n_bins + 0..3) set to 1e10 so bin 1 has d0 = d1 ~= 1e10.
+        for slot in 0..(n_bins - 1) {
+            raw[2 * n_bins + slot] = 1e10;
+        }
+        // Bin 1 spans [-1.0, 0.0], so 75% interior point is y = -0.25.
+        let y_query = -0.25_f64;
+        let (x_inv, ld_inv) = rqs_inverse_1d_with(y_query, &raw, n_bins, bound);
+        assert!(
+            x_inv.is_finite() && ld_inv.is_finite() && x_inv > -1.0 && x_inv < 0.0,
+            "end-to-end 1e10 inverse must stay strictly interior, got x={x_inv}, ld={ld_inv}"
+        );
+        let (y_fwd, ld_fwd) = rqs_forward_1d_with(x_inv, &raw, n_bins, bound);
+        assert!(
+            (y_fwd - y_query).abs() < 1e-6,
+            "end-to-end 1e10 inverse->forward mismatch: {y_fwd} vs {y_query}"
+        );
+        let (x_rt, ld_rt) = rqs_inverse_1d_with(y_fwd, &raw, n_bins, bound);
+        assert!(
+            (x_rt - x_inv).abs() < 1e-12,
+            "end-to-end 1e10 forward->inverse x round-trip mismatch: {x_rt} vs {x_inv}"
+        );
+        assert!(
+            (ld_fwd - ld_inv).abs() < 1e-6 && (ld_rt - ld_fwd).abs() < 1e-9,
+            "end-to-end 1e10 log_deriv mismatch: inv={ld_inv}, fwd={ld_fwd}, rt={ld_rt}"
+        );
+
+        // S4 regression 2: huge finite derivatives d_k = d_{k+1} = 1e200 (b*b would overflow f64).
+        // Both scaled-secant (exact round-trip) and unit-secant (finite, no NaN/Inf) must succeed.
+        let xi_huge_scaled = rqs_solve_bin_xi(0.75, 1e195, 1e200, 1e200);
+        let y_huge_rt = rqs_forward_xi(xi_huge_scaled, 1e-5, 1.0, 1.0);
+        assert!(
+            xi_huge_scaled.is_finite() && (y_huge_rt - 0.75).abs() < 1e-11,
+            "1e200 scaled-secant round-trip failed: xi={xi_huge_scaled}, y_rt={y_huge_rt}"
+        );
+        let xi_huge_rt = rqs_solve_bin_xi(y_huge_rt, 1e195, 1e200, 1e200);
+        assert!(
+            (xi_huge_rt - xi_huge_scaled).abs() < 1e-12,
+            "1e200 scaled-secant xi round-trip failed: {xi_huge_rt} vs {xi_huge_scaled}"
+        );
+
+        let mut raw_huge = vec![0.0_f64; rqs_params_per_dim(n_bins)];
+        for slot in 0..(n_bins - 1) {
+            raw_huge[2 * n_bins + slot] = 1e200;
+        }
+        for &yq in &[-0.75_f64, -0.5_f64, -0.25_f64] {
+            let (xh, ldh) = rqs_inverse_1d_with(yq, &raw_huge, n_bins, bound);
+            assert!(
+                xh.is_finite() && ldh.is_finite(),
+                "1e200 inverse produced non-finite output for y={yq}: x={xh}, ld={ldh}"
+            );
+            let (yf, ldf) = rqs_forward_1d_with(xh, &raw_huge, n_bins, bound);
+            assert!(
+                yf.is_finite() && ldf.is_finite(),
+                "1e200 forward produced non-finite output for x={xh}: y={yf}, ld={ldf}"
+            );
+            if (yq + 0.5).abs() < 1e-12 {
+                // At the symmetric midpoint y = -0.5, dy_u = 0.5 => a = 0 => exact xi = 0.5!
+                assert!(
+                    (yf - yq).abs() < 1e-12,
+                    "1e200 midpoint round-trip failed: {yf} vs {yq}"
+                );
+            }
+        }
     }
 }
