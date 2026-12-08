@@ -1983,38 +1983,57 @@ fn rqs_forward_1d_with(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
     let d0 = kn.derivs[k];
     let d1 = kn.derivs[k + 1];
 
-    let xi = ((x - kn.x_knots[k]) / w).clamp(0.0, 1.0);
-    let one_m_xi = 1.0 - xi;
-    let xi_om = xi * one_m_xi;
+    let dx_lo = (x - kn.x_knots[k]).max(0.0);
+    let dx_hi = (kn.x_knots[k + 1] - x).max(0.0);
+    let near_right = dx_hi < dx_lo;
+    let (xi, eta) = if near_right {
+        let eta = (dx_hi / w).clamp(0.0, 1.0);
+        (1.0 - eta, eta)
+    } else {
+        let xi = (dx_lo / w).clamp(0.0, 1.0);
+        (xi, 1.0 - xi)
+    };
+    let xi_om = xi * eta;
 
     let d_max = s.abs().max(d0.abs()).max(d1.abs());
-    let (y_rel, log_deriv) = if d_max.is_finite() && d_max > 0.0 {
+    let (y, log_deriv) = if d_max.is_finite() && d_max > 0.0 {
         let s_n = s / d_max;
         let d0_n = d0 / d_max;
         let d1_n = d1 / d_max;
         let r_n = d1_n + d0_n - 2.0 * s_n;
-        let num = s_n * xi * xi + d0_n * xi_om;
         let den = s_n + r_n * xi_om;
-        let y_rel = if xi <= 0.0 {
-            0.0
-        } else if xi >= 1.0 {
-            1.0
+        let y = if xi <= 0.0 {
+            kn.y_knots[k]
+        } else if eta <= 0.0 {
+            kn.y_knots[k + 1]
+        } else if near_right {
+            // Distance from right knot preserves full 53-bit precision when `eta << 1`
+            // (e.g. `eta = 5e-201` with `d0 = d1 = 1e200`, where `1 - eta` rounds to `1.0`).
+            let num_hi = s_n * eta * eta + d1_n * xi_om;
+            let one_m_y_rel = (num_hi / den).clamp(0.0, 1.0);
+            kn.y_knots[k + 1] - h * one_m_y_rel
         } else {
-            (num / den).clamp(0.0, 1.0)
+            let num_lo = s_n * xi * xi + d0_n * xi_om;
+            let y_rel = (num_lo / den).clamp(0.0, 1.0);
+            kn.y_knots[k] + h * y_rel
         };
         let log_deriv = if xi <= 0.0 {
             d0.ln()
-        } else if xi >= 1.0 {
+        } else if eta <= 0.0 {
             d1.ln()
         } else {
-            let deriv_num = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * one_m_xi * one_m_xi;
+            let deriv_num = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * eta * eta;
             2.0 * s.ln() - d_max.ln() + deriv_num.ln() - 2.0 * den.ln()
         };
-        (y_rel, log_deriv)
+        (y, log_deriv)
     } else {
-        (xi, 0.0)
+        let y = if near_right {
+            kn.y_knots[k + 1] - h * eta
+        } else {
+            kn.y_knots[k] + h * xi
+        };
+        (y, 0.0)
     };
-    let y = kn.y_knots[k] + h * y_rel;
     (y, log_deriv)
 }
 
@@ -2124,13 +2143,27 @@ fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
     let d0 = kn.derivs[k];
     let d1 = kn.derivs[k + 1];
 
-    let dy_u = ((y - kn.y_knots[k]) / h).clamp(0.0, 1.0);
-    let xi = rqs_solve_bin_xi(dy_u, s, d0, d1);
-    let x = kn.x_knots[k] + w * xi;
+    let dy_lo = (y - kn.y_knots[k]).max(0.0);
+    let dy_hi = (kn.y_knots[k + 1] - y).max(0.0);
+    let near_right = dy_hi < dy_lo;
+    let (x, xi, eta) = if near_right {
+        // Exact left-right RQS symmetry: `1 - y_rel(1 - eta; s, d0, d1) == y_rel(eta; s, d1, d0)`.
+        // Solving directly for distance `eta = 1 - xi` from the right knot preserves sub-ULP
+        // accuracy even when `eta = 5e-201` (where `1 - eta` rounds to `1.0`).
+        let one_m_dy_u = (dy_hi / h).clamp(0.0, 1.0);
+        let eta = rqs_solve_bin_xi(one_m_dy_u, s, d1, d0);
+        let x = kn.x_knots[k + 1] - w * eta;
+        (x, 1.0 - eta, eta)
+    } else {
+        let dy_u = (dy_lo / h).clamp(0.0, 1.0);
+        let xi = rqs_solve_bin_xi(dy_u, s, d0, d1);
+        let x = kn.x_knots[k] + w * xi;
+        (x, xi, 1.0 - xi)
+    };
 
     let log_deriv = if xi <= 0.0 {
         d0.ln()
-    } else if xi >= 1.0 {
+    } else if eta <= 0.0 {
         d1.ln()
     } else {
         let d_max = s.abs().max(d0.abs()).max(d1.abs());
@@ -2138,10 +2171,9 @@ fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
         let d0_n = d0 / d_max;
         let d1_n = d1 / d_max;
         let r_n = d1_n + d0_n - 2.0 * s_n;
-        let one_m_xi = 1.0 - xi;
-        let xi_om = xi * one_m_xi;
+        let xi_om = xi * eta;
         let den_n = s_n + r_n * xi_om;
-        let deriv_num_n = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * one_m_xi * one_m_xi;
+        let deriv_num_n = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * eta * eta;
         2.0 * s.ln() - d_max.ln() + deriv_num_n.ln() - 2.0 * den_n.ln()
     };
     (x, log_deriv)
@@ -7675,7 +7707,7 @@ mod tests {
         for slot in 0..(n_bins - 1) {
             raw_huge[2 * n_bins + slot] = 1e200;
         }
-        for &yq in &[-0.75_f64, -0.5_f64, -0.25_f64] {
+        for &yq in &[-0.75_f64, -0.5_f64, -0.25_f64, 0.25_f64] {
             let (xh, ldh) = rqs_inverse_1d_with(yq, &raw_huge, n_bins, bound);
             assert!(
                 xh.is_finite() && ldh.is_finite(),
@@ -7686,11 +7718,17 @@ mod tests {
                 yf.is_finite() && ldf.is_finite(),
                 "1e200 forward produced non-finite output for x={xh}: y={yf}, ld={ldf}"
             );
-            if (yq + 0.5).abs() < 1e-12 {
-                // At the symmetric midpoint y = -0.5, dy_u = 0.5 => a = 0 => exact xi = 0.5!
+            // At y = -0.25 (bin [-1, 0], x ~= -5e-201), y = +0.25 (bin [0, 1], x ~= +5e-201),
+            // and midpoint y = -0.5 (x = -0.5), the exact preimage is representable in f64 and
+            // must round-trip strictly inside the bin to < 1e-12.
+            if (yq + 0.75).abs() > 1e-12 {
                 assert!(
                     (yf - yq).abs() < 1e-12,
-                    "1e200 midpoint round-trip failed: {yf} vs {yq}"
+                    "1e200 inverse->forward round-trip failed for y={yq}: x={xh}, yf={yf}"
+                );
+                assert!(
+                    (ldf - ldh).abs() < 1e-9,
+                    "1e200 log_deriv mismatch for y={yq}: ldh={ldh}, ldf={ldf}"
                 );
             }
         }

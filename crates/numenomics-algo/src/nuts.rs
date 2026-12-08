@@ -6479,9 +6479,26 @@ pub fn rescue_plan_for_barrier(
         })
         .collect();
 
+    let dim = metric.dim();
+    let min_disp_sq = 1e-4 * (dim as f64);
+
+    // Apply the stall/sluggish predicate BEFORE computing `best_median_lp` so a high-density
+    // stalled chain (e.g. trapped after 3 tiny moves) can never set the density cutoff and
+    // exclude genuinely moving donor chains.
+    let mut completely_stalled_flags = Vec::with_capacity(n_chains);
+    let mut sluggish_flags = Vec::with_capacity(n_chains);
     let mut best_median_lp = f64::NEG_INFINITY;
     for (s, med) in states.iter().zip(&medians) {
-        if s.window_moves >= 3
+        let win_len = s.window_lps.len();
+        let min_active_moves = (win_len / 5).max(2);
+        let completely_stalled =
+            s.window_moves == 0 || !s.window_disp_sq.is_finite() || s.window_disp_sq <= 1e-12;
+        let sluggish = s.window_moves <= min_active_moves || s.window_disp_sq < min_disp_sq;
+        completely_stalled_flags.push(completely_stalled);
+        sluggish_flags.push(sluggish);
+        if !completely_stalled
+            && !sluggish
+            && s.window_moves >= 3
             && let Some(m) = *med
             && m > best_median_lp
         {
@@ -6492,25 +6509,22 @@ pub fn rescue_plan_for_barrier(
         return plan;
     }
 
-    let dim = metric.dim();
     let lp_gap_thresh = 25.0_f64.max(dim as f64);
     let min_healthy_lp = best_median_lp - lp_gap_thresh;
-    let min_disp_sq = 1e-4 * (dim as f64);
 
     let mut donors: Vec<usize> = Vec::with_capacity(n_chains);
     let mut need_rescue: Vec<usize> = Vec::new();
-    for (i, (s, med)) in states.iter().zip(&medians).enumerate() {
-        let win_len = s.window_lps.len();
-        let min_active_moves = (win_len / 5).max(2);
-        let completely_stalled =
-            s.window_moves == 0 || !s.window_disp_sq.is_finite() || s.window_disp_sq <= 1e-12;
-        let sluggish = s.window_moves <= min_active_moves || s.window_disp_sq < min_disp_sq;
+    for i in 0..n_chains {
+        let s = &states[i];
+        let med = medians[i];
+        let completely_stalled = completely_stalled_flags[i];
+        let sluggish = sluggish_flags[i];
         let is_outlier = completely_stalled
             || med.is_none()
             || (med.is_some_and(|m| m < min_healthy_lp) && sluggish);
         if is_outlier {
             need_rescue.push(i);
-        } else if s.window_moves >= 3 && med.is_some_and(|m| m >= min_healthy_lp) {
+        } else if !sluggish && s.window_moves >= 3 && med.is_some_and(|m| m >= min_healthy_lp) {
             donors.push(i);
         }
     }

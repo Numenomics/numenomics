@@ -3875,53 +3875,62 @@ fn collect_pooled_warmup_histories_physical(
     (pos, grad)
 }
 
-/// Pure-CPU, zero-oracle-eval Stage-1 warmup funnel non-centering refit shared identically by
-/// sequential/WASM and Rayon parallel pooled `FlattenedNuts` runners.
+/// Bit-exact IEEE-754 finite equality (`+0.0 == -0.0`) without triggering `clippy::float_cmp`.
+#[inline]
+const fn f64_exact_eq(a: f64, b: f64) -> bool {
+    const MAG_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+    a.to_bits() == b.to_bits() || ((a.to_bits() & MAG_MASK) == 0 && (b.to_bits() & MAG_MASK) == 0)
+}
+
+/// Candidate Stage-1 warmup funnel refit produced purely on CPU (zero oracle calls).
 ///
-/// Supports both `AffineOperator::Identity` and shifted `AffineOperator::Diagonal` geometries
-/// by mapping buffered histories and live chain states `(theta, lp, grad)` analytically into
-/// physical space and then into the fitted `FunnelTransform` space via cached forward+VJP.
-/// If any chain produces non-finite remapped values or loses inverse round-trip precision,
-/// aborts cleanly leaving `mcmc_transform`, `metric`, and `states` completely untouched.
-fn try_apply_warmup_funnel_refit(
-    states: &mut [PooledChainState],
-    mcmc_transform: &mut FrozenTransform,
-    metric: &mut LowRankDiagMetric,
-) -> bool {
+/// For any chain whose physical coordinates round-trip bit-exactly (`theta_chk == theta`),
+/// `cached` carries exact remapped `(lp_u, grad_u)` directly with zero oracle evaluations.
+/// For any chain with even a 1-ULP round-trip discrepancy (`cached = None`), the caller MUST
+/// evaluate the oracle at `u` (never reusing stale cached densities across a potential support
+/// boundary) before committing the refit.
+struct WarmupFunnelRefitPlan {
+    candidate_transform: FrozenTransform,
+    chain_u: Vec<Vec<f64>>,
+    cached_remap: Vec<Option<(f64, Vec<f64>)>>,
+}
+
+fn prepare_warmup_funnel_refit(
+    states: &[PooledChainState],
+    mcmc_transform: &FrozenTransform,
+) -> Option<WarmupFunnelRefitPlan> {
     let dim = mcmc_transform.dim;
     let (pooled_theta, pooled_grad_theta) =
         collect_pooled_warmup_histories_physical(states, &mcmc_transform.affine);
     if pooled_theta.len() < 48 {
-        return false;
+        return None;
     }
     let fitted_funnel = fit_funnel_from_warmup_draws(&pooled_theta, &pooled_grad_theta, dim);
     if fitted_funnel.is_identity() {
-        return false;
+        return None;
     }
 
     let affine_log_det = mcmc_transform.affine.log_det();
     if !affine_log_det.is_finite() {
-        return false;
+        return None;
     }
 
-    let mut mapped_states: Vec<RemappedChainState> = Vec::with_capacity(states.len());
+    let mut chain_u: Vec<Vec<f64>> = Vec::with_capacity(states.len());
+    let mut cached_remap: Vec<Option<(f64, Vec<f64>)>> = Vec::with_capacity(states.len());
     let mut theta_chk = vec![0.0_f64; dim];
     let mut sig_cache = vec![(1.0_f64, 0.0_f64); fitted_funnel.children.len()];
     let mut adj = vec![0.0_f64; dim];
 
-    for state in states.iter() {
-        let Some((theta, grad_theta)) =
-            map_affine_z_to_physical(&mcmc_transform.affine, &state.theta, &state.grad)
-        else {
-            return false;
-        };
+    for state in states {
+        let (theta, grad_theta) =
+            map_affine_z_to_physical(&mcmc_transform.affine, &state.theta, &state.grad)?;
         let lp_theta = state.lp - affine_log_det;
         if !lp_theta.is_finite() {
-            return false;
+            return None;
         }
         let u_new = fitted_funnel.inverse(&theta);
         if !u_new.iter().all(|v| v.is_finite()) {
-            return false;
+            return None;
         }
         let log_det_nc = fitted_funnel.forward_into(&u_new, &mut theta_chk, &mut sig_cache);
         if !log_det_nc.is_finite()
@@ -3930,49 +3939,114 @@ fn try_apply_warmup_funnel_refit(
                 .iter()
                 .all(|&(s, d)| s.is_finite() && d.is_finite())
         {
-            return false;
+            return None;
         }
-        for j in 0..dim {
-            if (theta_chk[j] - theta[j]).abs() > 1e-6 * theta[j].abs().max(1.0) {
-                return false;
+        let exact_roundtrip = (0..dim).all(|j| f64_exact_eq(theta_chk[j], theta[j]));
+        if exact_roundtrip {
+            let mut grad_u = vec![0.0_f64; dim];
+            fitted_funnel.vjp_with_jacobian_cached_into(
+                &u_new,
+                &grad_theta,
+                &sig_cache,
+                &mut adj,
+                &mut grad_u,
+            );
+            let lp_u = lp_theta + log_det_nc;
+            if !lp_u.is_finite() || !grad_u.iter().all(|v| v.is_finite()) {
+                return None;
             }
+            cached_remap.push(Some((lp_u, grad_u)));
+        } else {
+            cached_remap.push(None);
         }
-        let mut grad_u = vec![0.0_f64; dim];
-        fitted_funnel.vjp_with_jacobian_cached_into(
-            &u_new,
-            &grad_theta,
-            &sig_cache,
-            &mut adj,
-            &mut grad_u,
-        );
-        let lp_u = lp_theta + log_det_nc;
-        if !lp_u.is_finite() || !grad_u.iter().all(|v| v.is_finite()) {
-            return false;
-        }
-        mapped_states.push(RemappedChainState {
-            u: u_new,
-            lp_u,
-            grad_u,
-        });
+        chain_u.push(u_new);
     }
 
-    mcmc_transform.funnel = fitted_funnel;
-    mcmc_transform.affine = AffineWhitening::identity(dim);
-    if let Some(ch0) = mcmc_transform.charts.first_mut() {
+    let mut candidate_transform = mcmc_transform.clone();
+    candidate_transform.funnel = fitted_funnel;
+    candidate_transform.affine = AffineWhitening::identity(dim);
+    if let Some(ch0) = candidate_transform.charts.first_mut() {
         ch0.center = vec![0.0; dim];
         ch0.scale = AffineWhitening::identity(dim);
     }
+
+    Some(WarmupFunnelRefitPlan {
+        candidate_transform,
+        chain_u,
+        cached_remap,
+    })
+}
+
+fn commit_warmup_funnel_refit(
+    states: &mut [PooledChainState],
+    mcmc_transform: &mut FrozenTransform,
+    metric: &mut LowRankDiagMetric,
+    candidate_transform: FrozenTransform,
+    remapped: Vec<RemappedChainState>,
+) {
+    let dim = candidate_transform.dim;
+    *mcmc_transform = candidate_transform;
     *metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
-    for (state, remapped) in states.iter_mut().zip(mapped_states) {
-        state.theta = remapped.u;
-        state.lp = remapped.lp_u;
-        state.grad = remapped.grad_u;
+    for (state, r) in states.iter_mut().zip(remapped) {
+        state.theta = r.u;
+        state.lp = r.lp_u;
+        state.grad = r.grad_u;
         state.reset_adapter_after_reparam();
         let new_eps = (state.eps * 0.5).clamp(1e-4, 1.0);
         state.soft_recenter_step_size(new_eps);
     }
     clamp_pooled_step_sizes_after_refresh(states);
-    true
+}
+
+/// Apply Stage-1 warmup funnel refit sequentially, reusing cached `(lp, grad)` ONLY when
+/// physical coordinates round-trip bit-exactly and otherwise verifying `(lp_u, grad_u)` via
+/// `eval_inner` (aborting cleanly on `OutsideSupport` or non-finite output).
+fn try_apply_warmup_funnel_refit_local<E: GradEvaluator>(
+    eval_inner: &mut E,
+    states: &mut [PooledChainState],
+    mcmc_transform: &mut FrozenTransform,
+    metric: &mut LowRankDiagMetric,
+    total_evals: &mut usize,
+    total_nonfinite: &mut usize,
+) -> Result<bool, OracleError> {
+    let Some(plan) = prepare_warmup_funnel_refit(states, mcmc_transform) else {
+        return Ok(false);
+    };
+    let dim = plan.candidate_transform.dim;
+    let mut remapped = Vec::with_capacity(states.len());
+    let mut all_ok = true;
+    for (u, cached) in plan.chain_u.into_iter().zip(plan.cached_remap) {
+        if let Some((lp_u, grad_u)) = cached {
+            remapped.push(RemappedChainState { u, lp_u, grad_u });
+        } else {
+            let mut flat = FlattenedEvaluator::new(eval_inner, &plan.candidate_transform);
+            let mut grad_u = vec![0.0_f64; dim];
+            let outcome = flat.log_density_grad(&u, &mut grad_u)?;
+            *total_evals += flat.eval_count();
+            *total_nonfinite += flat.n_nonfinite();
+            match outcome {
+                EvalOutcome::Finite(lp_u)
+                    if lp_u.is_finite() && grad_u.iter().all(|v| v.is_finite()) =>
+                {
+                    remapped.push(RemappedChainState { u, lp_u, grad_u });
+                }
+                _ => {
+                    all_ok = false;
+                }
+            }
+        }
+    }
+    if !all_ok || remapped.len() != states.len() {
+        return Ok(false);
+    }
+    commit_warmup_funnel_refit(
+        states,
+        mcmc_transform,
+        metric,
+        plan.candidate_transform,
+        remapped,
+    );
+    Ok(true)
 }
 
 /// Output bundle returned by synchronized pooled `FlattenedNuts` runners.
@@ -4129,7 +4203,14 @@ fn run_pooled_flattened_nuts_local<E: GradEvaluator>(
             let total_samples: usize = states.iter().map(|s| s.adapter_histories().0.len()).sum();
             if total_samples >= 48 {
                 warmup_funnel_checked = true;
-                if try_apply_warmup_funnel_refit(&mut states, &mut mcmc_transform, &mut metric) {
+                if try_apply_warmup_funnel_refit_local(
+                    eval_inner,
+                    &mut states,
+                    &mut mcmc_transform,
+                    &mut metric,
+                    &mut evals,
+                    &mut nonfin,
+                )? {
                     warmup_funnel_applied = true;
                     continue;
                 }
@@ -4411,10 +4492,59 @@ where
                     states.iter().map(|s| s.adapter_histories().0.len()).sum();
                 if total_samples >= 48 {
                     warmup_funnel_checked = true;
-                    if try_apply_warmup_funnel_refit(&mut states, &mut mcmc_transform, &mut metric)
+                    if let Some(refit_plan) = prepare_warmup_funnel_refit(&states, &mcmc_transform)
                     {
-                        warmup_funnel_applied = true;
-                        continue;
+                        let dim_refit = refit_plan.candidate_transform.dim;
+                        let cand_tf = &refit_plan.candidate_transform;
+                        let eval_results: Vec<(Option<RemappedChainState>, usize, usize)> =
+                            refit_plan
+                                .chain_u
+                                .into_par_iter()
+                                .zip(refit_plan.cached_remap.into_par_iter())
+                                .zip(workers.par_iter_mut())
+                                .map(|((u, cached), worker)| {
+                                    if let Some((lp_u, grad_u)) = cached {
+                                        Ok((Some(RemappedChainState { u, lp_u, grad_u }), 0, 0))
+                                    } else {
+                                        let mut flat = FlattenedEvaluator::new(worker, cand_tf);
+                                        let mut grad_u = vec![0.0_f64; dim_refit];
+                                        let outcome = flat.log_density_grad(&u, &mut grad_u)?;
+                                        let evs = flat.eval_count();
+                                        let nf = flat.n_nonfinite();
+                                        let valid = match outcome {
+                                            EvalOutcome::Finite(lp_u)
+                                                if lp_u.is_finite()
+                                                    && grad_u.iter().all(|v| v.is_finite()) =>
+                                            {
+                                                Some(RemappedChainState { u, lp_u, grad_u })
+                                            }
+                                            _ => None,
+                                        };
+                                        Ok((valid, evs, nf))
+                                    }
+                                })
+                                .collect::<Result<Vec<_>, OracleError>>()?;
+                        let mut remapped = Vec::with_capacity(states.len());
+                        let mut all_ok = true;
+                        for (opt_r, evs, nf) in eval_results {
+                            evals += evs;
+                            nonfin += nf;
+                            match opt_r {
+                                Some(r) => remapped.push(r),
+                                None => all_ok = false,
+                            }
+                        }
+                        if all_ok && remapped.len() == states.len() {
+                            commit_warmup_funnel_refit(
+                                &mut states,
+                                &mut mcmc_transform,
+                                &mut metric,
+                                refit_plan.candidate_transform,
+                                remapped,
+                            );
+                            warmup_funnel_applied = true;
+                            continue;
+                        }
                     }
                 }
             }
@@ -9517,8 +9647,9 @@ mod tests {
         assert_eq!(neal_out_loc.recovered_funnel, neal_out_par.recovered_funnel);
         assert_eq!(neal_out_loc.eval_count, neal_out_par.eval_count);
 
-        // Directly verify that `try_apply_warmup_funnel_refit` performs ZERO oracle evaluations
-        // and produces exact `(lp, grad)` matching a fresh `FlattenedEvaluator` evaluation.
+        // Directly verify that `try_apply_warmup_funnel_refit_local` never reuses cached values
+        // across non-exact physical round-trips (at most 1 verification eval per non-exact chain,
+        // 0 step-size search evals, 0 funnel-fitting evals) and yields exact `(lp, grad)`.
         let mut verify_eval = CountingEvaluator::new(funnel_dim, neal_funnel.f);
         let mut verify_tf = shifted_diag_tf;
         let mut verify_metric = LowRankDiagMetric::diagonal(&vec![1.0; funnel_dim]);
@@ -9555,13 +9686,29 @@ mod tests {
             .expect("warmup window for refit check");
         }
         let evals_before_refit = verify_eval.density_calls + verify_eval.grad_calls;
-        let applied =
-            try_apply_warmup_funnel_refit(&mut verify_states, &mut verify_tf, &mut verify_metric);
-        assert!(applied, "expected analytic warmup funnel refit to apply");
-        assert_eq!(
-            verify_eval.density_calls + verify_eval.grad_calls,
-            evals_before_refit,
-            "warmup funnel refit must perform ZERO extra oracle evaluations"
+        let mut refit_evs = 0_usize;
+        let mut refit_nf = 0_usize;
+        let applied = try_apply_warmup_funnel_refit_local(
+            &mut verify_eval,
+            &mut verify_states,
+            &mut verify_tf,
+            &mut verify_metric,
+            &mut refit_evs,
+            &mut refit_nf,
+        )
+        .expect("refit local");
+        assert!(applied, "expected warmup funnel refit to apply");
+        let evals_added = (verify_eval.density_calls + verify_eval.grad_calls) - evals_before_refit;
+        assert!(
+            evals_added <= verify_states.len() && evals_added == refit_evs,
+            "refit must perform at most 1 verification eval per non-exact chain (no step-size search): added={evals_added}, refit_evs={refit_evs}"
+        );
+        // Exact-roundtrip check: `f64_exact_eq` rejects offset-drifted reconstruction
+        // (e.g. offset=1e8, theta=-1e-8 -> -1.49e-8 across a support cutoff at -1.2e-8).
+        let drifted = 1e8_f64 + (-1e-8_f64 - 1e8_f64);
+        assert!(
+            !f64_exact_eq(drifted, -1e-8_f64),
+            "exact physical round-trip check must reject offset-drifted reconstruction"
         );
         for st in &verify_states {
             let mut flat = FlattenedEvaluator::new(&mut verify_eval, &verify_tf);
