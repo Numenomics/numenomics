@@ -1,0 +1,41 @@
+[package]
+name = "numenomics-vnext"
+description = "Numenomics Cascade vNext unified engine: zero-magic-number control laws, TCE ensemble engine (Depth-1 IS / waste-free tempered SMC / ChEES-HMC vs pooled BdLr-NUTS / Heng-Jacob coupled tail / CDO-Kinetic / Feynman-PoE bridge / surrogate SMC), StateGraph MBAR + GLS cycle-residual chi^2, SoftAbs ILT + Block Conditional SIR, deterministic structural dispatcher and strict typestate results (portable to wasm32)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+# `parallel` runs particles, islands, chains, and plate blocks on Rayon workers. Every
+# random draw is keyed by a deterministic Philox-4x32-10 substream, so the serial build
+# (`--no-default-features`, WASM-clean: zero OS threads, filesystem, sockets, `std::time`)
+# is bit-identical to the parallel one.
+default = ["parallel"]
+parallel = [
+    "dep:rayon",
+    "numenomics-algo/parallel",
+    "numenomics-cert-pdmp/parallel",
+    "numenomics-ir/faer",
+]
+
+[dependencies]
+numenomics-core = { path = "../numenomics-core" }
+numenomics-diag = { path = "../numenomics-diag" }
+numenomics-ir = { path = "../numenomics-ir", default-features = false }
+numenomics-algo = { path = "../numenomics-algo", default-features = false }
+numenomics-cert-pdmp = { path = "../numenomics-cert-pdmp", default-features = false }
+numenomics-sbi = { path = "../numenomics-sbi" }
+rayon = { workspace = true, optional = true }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

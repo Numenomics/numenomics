@@ -18,10 +18,11 @@ members = [
     # Layer 1 — Empirical statistical diagnostics (Paper 14 HzPsis, rank_split_rhat, bulk_tail_ess, straggler telemetry; re-exports core::cert)
     "crates/numenomics-diag",
 
-    # Layer 2 — Inference algorithms, GPU kernels, BridgeStan adapter, CertifiedCore/SPDMP, and native SBI
+    # Layer 2 — Inference algorithms, GPU kernels, BridgeStan adapter, CertifiedCore/SPDMP, native SBI, and Cascade vNext
     "crates/numenomics-algo",
     "crates/numenomics-cert-pdmp",
     "crates/numenomics-sbi",
+    "crates/numenomics-vnext",
     "crates/numenomics-gpu",
     "crates/numenomics-stan",
 

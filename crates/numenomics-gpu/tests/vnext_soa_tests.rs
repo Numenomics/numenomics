@@ -1,0 +1,588 @@
+//! Comprehensive verification suite for Cascade vNext GPU-native `SoA` backend (`vnext_soa`).
+
+use core::f64::consts::{E, PI};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use numenomics_core::plan::ExecutionDevice;
+use numenomics_gpu::device::{BatchedDeviceBuffer, BufferDtype};
+use numenomics_gpu::vnext_soa::{
+    AnisotropicGaussianTarget, BimodalGaussianTarget, BlockCsirSoaConfig, CheesHmcSoaConfig,
+    DEFAULT_WARP_ALIGN, DoubleFloat, ForcePrecisionMode, RosenbrockTarget, ScratchSlotPool,
+    SoaParticleBuffer, TemperedSmcSoaConfig, VnextKernelChoice, allow_f32_forces,
+    estimate_f32_roundoff_energy_err, measure_free_width_curve, optimal_csir_candidates,
+    run_batched_block_csir_soa, run_persistent_chees_hmc_soa, run_waste_free_tempered_smc_soa,
+    select_kernel_by_wall_clock, validate_vnext_wgsl_shaders,
+};
+
+// ============================================================================
+// 1. SoA Alignment, Coalesced Indexing & AoS Round-Trip Parity
+// ============================================================================
+
+#[test]
+fn soa_layout_alignment_and_aos_roundtrip_parity() {
+    let dim = 7;
+    let n_particles = 50; // non-multiple of 32 and 64
+    let mut aos = Vec::with_capacity(n_particles * dim);
+    for p in 0..n_particles {
+        for d in 0..dim {
+            #[allow(clippy::cast_precision_loss)]
+            aos.push((p as f64) * 100.0 + (d as f64) + 0.25);
+        }
+    }
+
+    for &align in &[DEFAULT_WARP_ALIGN, 64_usize] {
+        let soa = SoaParticleBuffer::from_aos(&aos, n_particles, dim, align)
+            .expect("from_aos should succeed");
+        assert_eq!(soa.dim(), dim);
+        assert_eq!(soa.n_particles(), n_particles);
+        assert_eq!(soa.warp_align(), align);
+        assert_eq!(soa.stride() % align, 0);
+        assert!(soa.stride() >= n_particles);
+
+        // Verify coalesced indexing: adjacent particles are contiguous for each coord.
+        for d in 0..dim {
+            let slice = soa.coord_slice(d);
+            assert_eq!(slice.len(), n_particles);
+            for p in 0..n_particles {
+                assert_eq!(soa.index(d, p), d * soa.stride() + p);
+                assert!((soa.get(d, p) - aos[p * dim + d]).abs() < 1e-15);
+                assert!((slice[p] - aos[p * dim + d]).abs() < 1e-15);
+            }
+        }
+
+        // Exact AoS round-trip parity.
+        let roundtrip = soa.to_aos();
+        assert_eq!(roundtrip, aos);
+
+        // Round-trip through v0.2 BatchedDeviceBuffer.
+        let dev = ExecutionDevice::cpu();
+        let batched: BatchedDeviceBuffer = soa
+            .to_batched_device_buffer(dev)
+            .expect("to_batched_device_buffer should succeed");
+        assert_eq!(batched.dtype(), BufferDtype::Fp64);
+        let soa2 = SoaParticleBuffer::from_batched_device_buffer(&batched, align)
+            .expect("from_batched_device_buffer should succeed");
+        assert_eq!(soa2.to_aos(), aos);
+    }
+}
+
+// ============================================================================
+// 2. Lock-Free ScratchSlotPool Multi-Thread Stress Test
+// ============================================================================
+
+#[test]
+fn lock_free_scratch_pool_concurrent_stress_zero_deadlocks() {
+    let pool = Arc::new(ScratchSlotPool::new(8, |slot_id| vec![slot_id; 64]));
+    let n_threads = 16;
+    let iters_per_thread = 120;
+    let overflow_count = Arc::new(AtomicUsize::new(0));
+
+    let handles: Vec<_> = (0..n_threads)
+        .map(|tid| {
+            let pool = Arc::clone(&pool);
+            let overflow_count = Arc::clone(&overflow_count);
+            thread::spawn(move || {
+                for iter in 0..iters_per_thread {
+                    let mut guard = pool.acquire_or_overflow(|| {
+                        overflow_count.fetch_add(1, Ordering::Relaxed);
+                        vec![9999; 64]
+                    });
+                    // Exclusive mutation while holding zero pool locks across simulated GPU wait.
+                    let stamp = tid * 10_000 + iter;
+                    guard[0] = stamp;
+                    if iter % 15 == 0 {
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                    assert_eq!(
+                        guard[0], stamp,
+                        "exclusive slot ownership violated under concurrency"
+                    );
+                }
+            })
+        })
+        .collect();
+
+    for h in handles {
+        h.join().expect("worker thread panicked");
+    }
+
+    let stats = pool.stats();
+    assert_eq!(stats.in_flight, 0, "all slots must be released after join");
+    assert!(
+        stats.peak_in_flight >= 2,
+        "expected concurrent slot occupancy >= 2 (got {})",
+        stats.peak_in_flight
+    );
+    assert!(
+        stats.peak_in_flight <= stats.capacity,
+        "peak_in_flight {} exceeded capacity {}",
+        stats.peak_in_flight,
+        stats.capacity
+    );
+    assert_eq!(
+        stats.total_checkouts + overflow_count.load(Ordering::Relaxed),
+        n_threads * iters_per_thread
+    );
+}
+
+// ============================================================================
+// 3. WGSL Validation, Dekker Double-Float Accuracy & §4 Roundoff Gate
+// ============================================================================
+
+#[test]
+fn wgsl_shaders_validate_and_dekker_double_float_matches_f64() {
+    let report = validate_vnext_wgsl_shaders().expect("all 3 WGSL mega-kernels must validate");
+    println!("WGSL validation report: {report:?}");
+    assert!(report.static_checks_passed);
+    assert_eq!(report.entry_points.len(), 4);
+
+    // Dekker double-float arithmetic accuracy <= 1e-14 relative error vs f64.
+    let pairs: &[(f64, f64)] = &[
+        (1.234_567_890_123_456, 9.876_543_210_987_654),
+        (1e6 + 0.123_456_789, -1e6 + 0.987_654_321),
+        (PI, E),
+        (-42.195_312_5, 0.000_732_421_875),
+    ];
+
+    for &(a, b) in pairs {
+        let da = DoubleFloat::from_f64(a);
+        let db = DoubleFloat::from_f64(b);
+
+        let add_exact = a + b;
+        let add_df = (da + db).to_f64();
+        let add_rel = (add_df - add_exact).abs() / (a.abs() + b.abs()).max(1.0);
+        assert!(
+            add_rel <= 1e-14,
+            "DoubleFloat add rel err {add_rel} > 1e-14 for ({a}, {b})"
+        );
+
+        let diff_exact = a - b;
+        let diff_df = (da - db).to_f64();
+        let diff_rel = (diff_df - diff_exact).abs() / (a.abs() + b.abs()).max(1.0);
+        assert!(
+            diff_rel <= 1e-14,
+            "DoubleFloat sub rel err {diff_rel} > 1e-14 for ({a}, {b})"
+        );
+
+        let mul_exact = a * b;
+        let mul_df = (da * db).to_f64();
+        let mul_rel = (mul_df - mul_exact).abs() / mul_exact.abs().max(1.0);
+        assert!(
+            mul_rel <= 1e-14,
+            "DoubleFloat mul rel err {mul_rel} > 1e-14 for ({a}, {b})"
+        );
+
+        let div_exact = a / b;
+        let div_df = (da / db).to_f64();
+        let div_rel = (div_df - div_exact).abs() / div_exact.abs().max(1.0);
+        assert!(
+            div_rel <= 1e-13,
+            "DoubleFloat div rel err {div_rel} > 1e-13 for ({a}, {b})"
+        );
+    }
+
+    // §4 zero-magic-number roundoff gate checks.
+    let err_small = estimate_f32_roundoff_energy_err(20, 8, 0.1, 5.0);
+    assert!(allow_f32_forces(err_small, 1e-2));
+    assert!(!allow_f32_forces(err_small, 1e-9));
+    assert!(!allow_f32_forces(f64::NAN, 1e-2));
+    assert!(!allow_f32_forces(1e-5, 0.0));
+}
+
+// ============================================================================
+// 4. Persistent Multi-Step ChEES-HMC: Ill-Conditioned Gaussian & 20D Rosenbrock
+// ============================================================================
+
+#[test]
+fn persistent_chees_hmc_recovers_ill_conditioned_gaussian_fp64_and_mixed_f32() {
+    let dim = 10;
+    let n_particles = 512;
+    // Condition number = 100 (std ranges from 0.1 to 1.0, var from 0.01 to 1.0).
+    #[allow(clippy::cast_precision_loss)]
+    let mean: Vec<f64> = (0..dim).map(|j| -2.0 + 0.5 * (j as f64)).collect();
+    let vars: Vec<f64> = (0..dim)
+        .map(|j| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = (j as f64) / ((dim - 1) as f64);
+            0.01 * (100.0_f64).powf(t)
+        })
+        .collect();
+    let inv_var: Vec<f64> = vars.iter().map(|&v| 1.0 / v).collect();
+    let target = AnisotropicGaussianTarget {
+        mean: mean.clone(),
+        inv_var,
+    };
+
+    for &mode in &[
+        ForcePrecisionMode::Fp64,
+        ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+        ForcePrecisionMode::Auto {
+            integrator_err_budget: 0.05,
+        },
+    ] {
+        let mut q = SoaParticleBuffer::with_default_align(dim, n_particles).expect("alloc q");
+        let mut p = SoaParticleBuffer::with_default_align(dim, n_particles).expect("alloc p");
+        // Start slightly offset from true mean.
+        for (d, &mu_d) in mean.iter().enumerate() {
+            for idx in 0..n_particles {
+                q.set(d, idx, mu_d + 0.25);
+            }
+        }
+
+        let cfg = CheesHmcSoaConfig {
+            n_steps: 120,
+            n_leapfrog: 10,
+            step_size: 0.22,
+            momentum_persistence: 0.2,
+            halton_jitter: true,
+            inv_mass_diag: vars.clone(), // preconditioned diagonal metric
+            force_precision: mode,
+            seed: 777,
+            step_offset: 0,
+        };
+        let res = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &cfg)
+            .expect("ChEES-HMC should succeed");
+
+        assert!(
+            res.accept_rate > 0.70,
+            "mode {mode:?}: expected accept_rate > 0.70, got {}",
+            res.accept_rate
+        );
+        if matches!(mode, ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh) {
+            assert!(res.used_f32_forces);
+        }
+
+        for d in 0..dim {
+            let std_d = vars[d].sqrt();
+            let mean_err = (res.final_means[d] - mean[d]).abs() / std_d;
+            assert!(
+                mean_err < 0.20,
+                "mode {mode:?} dim {d}: standardized mean error {mean_err:.3} too large (got {}, true {})",
+                res.final_means[d],
+                mean[d]
+            );
+            let var_ratio = res.final_vars[d] / vars[d];
+            assert!(
+                (0.75..1.25).contains(&var_ratio),
+                "mode {mode:?} dim {d}: variance ratio {var_ratio:.3} out of [0.75, 1.25]"
+            );
+        }
+    }
+}
+
+#[test]
+fn persistent_chees_hmc_recovers_20d_rosenbrock_exact_moments() {
+    let target = RosenbrockTarget {
+        dim: 20,
+        a: 1.0,
+        b: 10.0,
+    };
+    let n_particles = 512;
+    let exact_means = target.exact_means();
+    let exact_vars = target.exact_vars();
+
+    for &mode in &[
+        ForcePrecisionMode::Fp64,
+        ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+    ] {
+        let mut q =
+            SoaParticleBuffer::with_default_align(target.dim, n_particles).expect("alloc q");
+        let mut p =
+            SoaParticleBuffer::with_default_align(target.dim, n_particles).expect("alloc p");
+        // Initialize near the mode (1, 1, ..., 1).
+        for d in 0..target.dim {
+            for idx in 0..n_particles {
+                q.set(d, idx, 1.0);
+            }
+        }
+
+        let cfg = CheesHmcSoaConfig {
+            n_steps: 220,
+            n_leapfrog: 12,
+            step_size: 0.06,
+            momentum_persistence: 0.3,
+            halton_jitter: true,
+            inv_mass_diag: Vec::new(),
+            force_precision: mode,
+            seed: 2026,
+            step_offset: 0,
+        };
+        let res = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &cfg)
+            .expect("20D Rosenbrock ChEES-HMC should succeed");
+
+        assert!(
+            res.accept_rate > 0.65,
+            "20D Rosenbrock ({mode:?}) accept_rate {} too low",
+            res.accept_rate
+        );
+
+        // Average across the 10 identical pairs for tight low-variance moment verification,
+        // and also verify every individual coordinate is within reasonable MC tolerance.
+        let mut even_mean_avg = 0.0;
+        let mut odd_mean_avg = 0.0;
+        let mut even_var_avg = 0.0;
+        let mut odd_var_avg = 0.0;
+        for pair in 0..10 {
+            let e = 2 * pair;
+            let o = 2 * pair + 1;
+            even_mean_avg += res.final_means[e];
+            odd_mean_avg += res.final_means[o];
+            even_var_avg += res.final_vars[e];
+            odd_var_avg += res.final_vars[o];
+            assert!(
+                (res.final_means[e] - exact_means[e]).abs() < 0.20,
+                "coord {e} mean {} vs {}",
+                res.final_means[e],
+                exact_means[e]
+            );
+            assert!(
+                (res.final_means[o] - exact_means[o]).abs() < 0.35,
+                "coord {o} mean {} vs {}",
+                res.final_means[o],
+                exact_means[o]
+            );
+        }
+        even_mean_avg /= 10.0;
+        odd_mean_avg /= 10.0;
+        even_var_avg /= 10.0;
+        odd_var_avg /= 10.0;
+
+        assert!(
+            (even_mean_avg - exact_means[0]).abs() < 0.08,
+            "20D Rosenbrock ({mode:?}) E[x_even]={even_mean_avg:.4} vs {}",
+            exact_means[0]
+        );
+        assert!(
+            (odd_mean_avg - exact_means[1]).abs() < 0.15,
+            "20D Rosenbrock ({mode:?}) E[x_odd]={odd_mean_avg:.4} vs {}",
+            exact_means[1]
+        );
+        assert!(
+            (even_var_avg - exact_vars[0]).abs() < 0.12,
+            "20D Rosenbrock ({mode:?}) Var[x_even]={even_var_avg:.4} vs {}",
+            exact_vars[0]
+        );
+        assert!(
+            (odd_var_avg - exact_vars[1]).abs() < 0.45,
+            "20D Rosenbrock ({mode:?}) Var[x_odd]={odd_var_avg:.4} vs {}",
+            exact_vars[1]
+        );
+    }
+}
+
+// ============================================================================
+// 5. Waste-Free Tempered SMC: Exact log Z & Mode Weights on Bimodal Target
+// ============================================================================
+
+#[test]
+fn waste_free_tempered_smc_recovers_exact_log_z_and_bimodal_weights() {
+    let dim = 4;
+    let true_weight_a = 0.30;
+    let target = BimodalGaussianTarget {
+        mode_a: vec![-2.5; dim],
+        mode_b: vec![2.5; dim],
+        sigma_a: 0.7,
+        sigma_b: 0.7,
+        weight_a: true_weight_a,
+    };
+
+    // Run 4 independent seeds to estimate SE of log Z_hat and verify |log Z_hat - 0| <= 2 SE.
+    let mut log_zs = Vec::new();
+    let mut mode_a_fracs = Vec::new();
+
+    for rep in 0..4_u64 {
+        let cfg = TemperedSmcSoaConfig {
+            n_particles: 2048,
+            n_ancestors: 512, // waste-free: P = 4 chain length per ancestor
+            n_leapfrog: 8,
+            step_size: 0.25,
+            cess_target_fraction: 0.85,
+            max_stages: 40,
+            prior_mean: vec![0.0; dim],
+            prior_std: vec![2.5; dim],
+            seed: 5000 + rep * 137,
+        };
+        let res = run_waste_free_tempered_smc_soa(&target, &cfg)
+            .expect("Waste-Free Tempered SMC should succeed");
+        assert!(
+            (res.betas.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-9,
+            "SMC must reach beta = 1.0"
+        );
+        assert!(
+            res.betas.len() >= 3,
+            "expected adaptive multi-stage tempering"
+        );
+        log_zs.push(res.log_z_hat);
+
+        // Classify particles into mode A (sum_d x_d < 0) vs mode B (sum_d x_d >= 0).
+        let n = res.particles.n_particles();
+        let mut count_a = 0_usize;
+        for p in 0..n {
+            let s: f64 = (0..dim).map(|d| res.particles.get(d, p)).sum();
+            if s < 0.0 {
+                count_a += 1;
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        mode_a_fracs.push((count_a as f64) / (n as f64));
+    }
+
+    let mean_log_z = log_zs.iter().sum::<f64>() / 4.0;
+    let var_log_z = log_zs
+        .iter()
+        .map(|&z| (z - mean_log_z).powi(2))
+        .sum::<f64>()
+        / 3.0;
+    let se_log_z = (var_log_z / 4.0).sqrt().max(0.03);
+    assert!(
+        mean_log_z.abs() <= 2.5 * se_log_z + 0.08,
+        "log Z_hat={mean_log_z:.4} (SE={se_log_z:.4}) deviated from exact 0.0"
+    );
+
+    let mean_weight_a = mode_a_fracs.iter().sum::<f64>() / 4.0;
+    assert!(
+        (mean_weight_a - true_weight_a).abs() < 0.05,
+        "recovered mode A weight {mean_weight_a:.4} vs exact {true_weight_a}"
+    );
+}
+
+// ============================================================================
+// 6. Batched Plate Block Conditional SIR (N = 100 Independent Blocks)
+// ============================================================================
+
+#[test]
+fn batched_block_csir_recovers_exact_moments_and_unbiased_z_across_100_blocks() {
+    let n_blocks = 100;
+    let block_dim = 2;
+    let n_candidates = 128;
+
+    // Exact per-block Gaussian targets N(true_mu_i, diag(true_var_i)) with known log Z_i = 0.0,
+    // evaluated against slightly shifted & overdispersed Gaussian proposals.
+    let mut true_means = Vec::with_capacity(n_blocks * block_dim);
+    let mut true_vars = Vec::with_capacity(n_blocks * block_dim);
+    let mut prop_means = Vec::with_capacity(n_blocks * block_dim);
+    let mut prop_stds = Vec::with_capacity(n_blocks * block_dim);
+
+    for i in 0..n_blocks {
+        #[allow(clippy::cast_precision_loss)]
+        let fi = i as f64;
+        for d in 0..block_dim {
+            #[allow(clippy::cast_precision_loss)]
+            let fd = d as f64;
+            let mu = -1.5 + 0.03 * fi + 0.4 * fd;
+            let var = 0.25 + 0.15 * fd;
+            true_means.push(mu);
+            true_vars.push(var);
+            prop_means.push(mu + 0.20); // shifted proposal
+            prop_stds.push((var * 1.8).sqrt()); // heavier proposal
+        }
+    }
+
+    let cfg = BlockCsirSoaConfig {
+        n_blocks,
+        n_candidates,
+        block_dim,
+        proposal_means: prop_means,
+        proposal_stds: prop_stds,
+        seed: 909,
+        step_idx: 0,
+    };
+
+    let half_ln_2pi = 0.918_938_533_204_672_7;
+    let eval_logp = |block_i: usize, flat_idx: usize, proposals: &SoaParticleBuffer| -> f64 {
+        let mut lp = 0.0;
+        for d in 0..block_dim {
+            let idx = block_i * block_dim + d;
+            let mu = true_means[idx];
+            let var = true_vars[idx];
+            let diff = proposals.get(d, flat_idx) - mu;
+            lp -= 0.5 * (diff * diff) / var + 0.5 * var.ln() + half_ln_2pi;
+        }
+        lp
+    };
+
+    // 1. Fresh SIR (unbiased Z_hat_i = 1.0, log Z_i = 0.0).
+    let res = run_batched_block_csir_soa(&cfg, None, eval_logp)
+        .expect("Batched Block SIR should succeed");
+    assert_eq!(res.block_log_z.len(), n_blocks);
+    assert_eq!(res.selected_indices.len(), n_blocks);
+
+    // Verify unbiasedness of Z_hat averaged over all 100 independent blocks: E[Z_hat] = 1.0.
+    let mean_z_hat: f64 = res.block_log_z.iter().map(|&lz| lz.exp()).sum::<f64>() / 100.0;
+    assert!(
+        (mean_z_hat - 1.0).abs() < 0.05,
+        "mean Z_hat across 100 blocks = {mean_z_hat:.4} (expected 1.0)"
+    );
+
+    // Verify Rao-Blackwellized posterior moments across all 100 blocks.
+    let mut sum_abs_mu_err = 0.0;
+    let mut sum_rel_var_err = 0.0;
+    for i in 0..n_blocks {
+        assert!(res.block_ess[i] > 30.0, "block {i} ESS too low");
+        for d in 0..block_dim {
+            let idx = i * block_dim + d;
+            sum_abs_mu_err += (res.rb_means.get(d, i) - true_means[idx]).abs();
+            sum_rel_var_err += (res.rb_vars.get(d, i) - true_vars[idx]).abs() / true_vars[idx];
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let total_elems = (n_blocks * block_dim) as f64;
+    let avg_mu_err = sum_abs_mu_err / total_elems;
+    let avg_rel_var_err = sum_rel_var_err / total_elems;
+    assert!(
+        avg_mu_err < 0.08,
+        "average RB mean error {avg_mu_err:.4} too large"
+    );
+    assert!(
+        avg_rel_var_err < 0.20,
+        "average RB rel var error {avg_rel_var_err:.4} too large"
+    );
+
+    // 2. Conditional SIR with conditioning state k = 0 preserves invariance & valid draws.
+    let cond_res = run_batched_block_csir_soa(&cfg, Some(&res.resampled_draws), eval_logp)
+        .expect("Conditional SIR should succeed");
+    assert_eq!(cond_res.resampled_draws.n_particles(), n_blocks);
+    assert!(cond_res.block_ess.iter().all(|&e| e > 25.0));
+
+    // 3. §4 Square-Root Allocation Law sanity check.
+    let k_star = optimal_csir_candidates(0.5, 100.0, 10, 0.25);
+    assert!((10..=20).contains(&k_star), "unexpected K* = {k_star}");
+}
+
+// ============================================================================
+// 7. Device Free-Width Profiler & Zero-Magic-Number Kernel Selector
+// ============================================================================
+
+#[test]
+fn free_width_profiler_returns_valid_curve_and_finite_optimal_width() {
+    let dim = 32;
+    let target = AnisotropicGaussianTarget {
+        mean: vec![0.0; dim],
+        inv_var: vec![1.0; dim],
+    };
+    let mem_budget = 8 * 1024 * 1024; // 8 MiB
+    let profile = measure_free_width_curve(&target, mem_budget, 2048, 8)
+        .expect("free-width sweep should succeed");
+
+    assert!(profile.points.len() >= 6);
+    assert!(profile.optimal_width >= 1 && profile.optimal_width <= 2048);
+    assert!(profile.peak_throughput.is_finite() && profile.peak_throughput > 0.0);
+
+    // Verify strictly increasing batch sizes and memory budget compliance.
+    for w in profile.points.windows(2) {
+        assert!(w[1].batch_size > w[0].batch_size);
+        assert!(w[0].memory_bytes <= mem_budget);
+        assert!(w[1].memory_bytes <= mem_budget);
+        assert!(w[0].cost_secs > 0.0 && w[0].throughput.is_finite());
+    }
+
+    // Verify §4 wall-clock kernel selector: narrow width -> PooledNuts, wide width -> CheesHmc.
+    let narrow = select_kernel_by_wall_clock(4, 4, 1e-4, 0.01, 0.20, 400.0, 16.0, 0.05, 16.0, 0.10);
+    assert_eq!(narrow, VnextKernelChoice::PooledNuts);
+
+    let wide = select_kernel_by_wall_clock(256, 4, 2e-4, 0.02, 0.80, 400.0, 16.0, 0.05, 64.0, 0.08);
+    assert_eq!(wide, VnextKernelChoice::CheesHmc);
+}

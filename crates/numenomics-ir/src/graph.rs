@@ -685,7 +685,7 @@ impl FactorGraph {
             match &b.ty {
                 VarType::Ordinal { .. } | VarType::Categorical { .. } => {}
                 VarType::Constrained(SupportConstraint::Ordered) => {
-                    scope.extend(b.unc_offset..=b.unc_offset + local)
+                    scope.extend(b.unc_offset..=b.unc_offset + local);
                 }
                 VarType::Constrained(SupportConstraint::Simplex) => scope.extend(b.coords()),
                 _ => scope.push(b.unc_offset + local),

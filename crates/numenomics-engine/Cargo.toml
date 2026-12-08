@@ -12,8 +12,12 @@ vulkan = ["numenomics-gpu/vulkan"]
 
 [dependencies]
 numenomics-core = { path = "../numenomics-core" }
+numenomics-ir = { path = "../numenomics-ir" }
 numenomics-diag = { path = "../numenomics-diag" }
 numenomics-algo = { path = "../numenomics-algo" }
+numenomics-cert-pdmp = { path = "../numenomics-cert-pdmp" }
+numenomics-sbi = { path = "../numenomics-sbi" }
+numenomics-vnext = { path = "../numenomics-vnext" }
 numenomics-gpu = { path = "../numenomics-gpu" }
 numenomics-stan = { path = "../numenomics-stan" }
 

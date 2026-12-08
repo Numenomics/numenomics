@@ -7,3 +7,4 @@ pub mod cascade_vulkan;
 pub mod device;
 pub mod spatial_jit_km;
 pub mod speculative_hmc;
+pub mod vnext_soa;

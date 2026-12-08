@@ -10,10 +10,21 @@
 //! Depends strictly downward on Layers 0–2 (`core`, `diag`, `algo`, `gpu`, `stan`).
 
 pub use numenomics_algo as algo;
+pub use numenomics_cert_pdmp as cert_pdmp;
 pub use numenomics_core as core;
 pub use numenomics_diag as diag;
 pub use numenomics_gpu as gpu;
+pub use numenomics_ir as ir;
+pub use numenomics_sbi as sbi;
 pub use numenomics_stan as stan;
+pub use numenomics_vnext as vnext;
+
+pub use numenomics_vnext::{
+    FastApproxResult, HardwareProfile, IncompleteResult, InferenceOutcome, ModelInput, Route,
+    RouteDecision, UserContract, VNextError, VNextResult, dispatch as dispatch_vnext,
+    infer as infer_vnext, infer_fast_approx as infer_vnext_fast_approx,
+    infer_sbi as infer_vnext_sbi,
+};
 
 pub use numenomics_algo::aegis_abi::{
     AegisConfig, AegisDiagnostics, AegisRunOutput, AmortizedPosterior, AmortizedProposal,
