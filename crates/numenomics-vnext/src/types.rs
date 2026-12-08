@@ -103,14 +103,38 @@ pub enum ClaimKind {
     Evidence,
     /// Certified `[Z_lo, Z_hi]` bracket.
     EvidenceBounds,
-    /// Total-variation bound of the draws' law.
-    TvBound,
+    /// Total-variation bound; the subject names which law is bounded against which.
+    TvBound(TvSubject),
     /// Unbiased posterior expectation (coupled estimator).
     UnbiasedExpectation,
     /// Posterior draws passing convergence diagnostics.
     PosteriorDraws,
     /// StateGraph holonomy consistency test.
     Holonomy,
+}
+
+/// Distribution a [`ClaimKind::TvBound`] bounds (against the claim's [`ClaimDomain`] target).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TvSubject {
+    /// `d_TV(law of the returned draws, p_D)` — the claim callers act on.
+    ReturnedDraws,
+    /// `d_TV(p_D, g / M)`: the normalized lower envelope (minorant) `g / M` of a certified
+    /// enclosure. Not a statement about any returned draws.
+    NormalizedMinorant,
+    /// `TV(pi_t, pi)` of a coupled chain's marginal at iteration `t` (estimated bound).
+    ChainMarginal,
+}
+
+/// Domain `D` a claim is about: the full posterior or the posterior restricted to (and
+/// renormalized on) a certified box `Omega`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClaimDomain {
+    /// The posterior on the full parameter space.
+    #[default]
+    FullSpace,
+    /// `p(. | theta in Omega)` and `Z_Omega = int_Omega p`: the exterior is neither bounded nor
+    /// included.
+    BoxConditional,
 }
 
 /// Evidence tier of a claim (design doc §2.7).
@@ -149,6 +173,36 @@ pub struct ClaimResult {
     pub interval: Option<(f64, f64)>,
     /// Provenance.
     pub detail: String,
+    /// Domain the claim is about.
+    #[serde(default)]
+    pub domain: ClaimDomain,
+}
+
+impl ClaimResult {
+    /// Full-space claim.
+    pub fn new(
+        kind: ClaimKind,
+        tier: EvidenceTier,
+        value: f64,
+        interval: Option<(f64, f64)>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            tier,
+            value,
+            interval,
+            detail: detail.into(),
+            domain: ClaimDomain::FullSpace,
+        }
+    }
+
+    /// The same claim restricted to `domain`.
+    #[must_use]
+    pub const fn on(mut self, domain: ClaimDomain) -> Self {
+        self.domain = domain;
+        self
+    }
 }
 
 /// A requested claim that could not be established.
@@ -186,8 +240,16 @@ pub struct VNextResult {
     pub param_names: Vec<String>,
     /// Draws of the sampled coordinates.
     pub draws: Vec<Vec<f64>>,
+    /// Residual discrete coordinates of each draw (aligned with `draws`; empty when the
+    /// sampled graph has no discrete coordinates).
+    #[serde(default)]
+    pub discrete_draws: Vec<Vec<i64>>,
     /// Draws of the original model's coordinates (exact back-sampling; empty if N/A).
     pub full_draws: Vec<Vec<f64>>,
+    /// Original model's discrete coordinates of each full draw (aligned with `full_draws`;
+    /// restored exactly by back-sampling).
+    #[serde(default)]
+    pub full_discrete_draws: Vec<Vec<i64>>,
     /// Posterior means of the sampled coordinates.
     pub mean: Vec<f64>,
     /// Posterior standard deviations of the sampled coordinates.

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::enclosure::{
-    HALF_LN_2PI, ReferenceMeasureKind, ResidualEnclosure, ResidualEnclosureTarget,
+    HALF_LN_2PI, Interval, ReferenceMeasureKind, ResidualEnclosure, ResidualEnclosureTarget,
     compute_cell_mass_bounds, sample_cell_constant_ref, sample_cell_proposal,
     sample_cell_proposal_antithetic,
 };
@@ -272,6 +272,27 @@ impl TheoremBStratifiedEstimate {
     }
 }
 
+/// Exact binary axis-aligned split tree witnessing a hole-free partition of `[domain_lo, domain_hi]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PartitionTree {
+    /// Leaf cell corresponding to `proof.cells[cell_index]`.
+    Leaf {
+        /// Index into [`CertifiedCoreProof::cells`].
+        cell_index: usize,
+    },
+    /// Exact axis-aligned binary split along `axis` at exact `mid: f64` (`lo[axis] < mid < hi[axis]`).
+    Split {
+        /// Split coordinate axis `0 <= axis < d`.
+        axis: usize,
+        /// Exact split coordinate `mid: f64` shared by left `[lo, mid]` and right `[mid, hi]`.
+        mid: f64,
+        /// Left child covering `[lo, mid]` along `axis`.
+        left: Box<Self>,
+        /// Right child covering `[mid, hi]` along `axis`.
+        right: Box<Self>,
+    },
+}
+
 /// Serializable, independently replayable proof artifact for `CertifiedCore`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CertifiedCoreProof {
@@ -285,6 +306,8 @@ pub struct CertifiedCoreProof {
     pub domain_hi: Vec<f64>,
     /// Verified domain scope (`FullSpace` vs `BoxConditional`).
     pub scope: DomainScope,
+    /// Exact binary split tree witnessing a hole-free, disjoint partition of `[domain_lo, domain_hi]`.
+    pub partition_tree: PartitionTree,
     /// Disjoint cells covering `Omega`.
     pub cells: Vec<CertifiedCell>,
     /// Claimed lower bound `Z_lo`.
@@ -391,6 +414,33 @@ fn eval_log_target_point(target: &dyn ResidualEnclosureTarget, z: &[f64]) -> Opt
     if val.is_finite() { Some(val) } else { None }
 }
 
+enum BuildSplitNode {
+    Leaf(usize),
+    Split {
+        axis: usize,
+        mid: f64,
+        left: usize,
+        right: usize,
+    },
+}
+
+fn materialize_partition_tree(nodes: &[BuildSplitNode], idx: usize) -> PartitionTree {
+    match nodes[idx] {
+        BuildSplitNode::Leaf(cell_index) => PartitionTree::Leaf { cell_index },
+        BuildSplitNode::Split {
+            axis,
+            mid,
+            left,
+            right,
+        } => PartitionTree::Split {
+            axis,
+            mid,
+            left: Box::new(materialize_partition_tree(nodes, left)),
+            right: Box::new(materialize_partition_tree(nodes, right)),
+        },
+    }
+}
+
 /// Run `CertifiedCore` on a `ResidualEnclosureTarget` over `[domain_lo, domain_hi]`.
 #[must_use]
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
@@ -458,9 +508,11 @@ pub fn run_certified_core(
         };
     }
 
-    // Best-first gap refinement
+    // Best-first gap refinement with exact binary split-tree trace
     let max_cells = config.max_cells.max(1);
     let mut cells = Vec::with_capacity(max_cells);
+    let mut build_nodes = Vec::with_capacity(2 * max_cells);
+    let mut cell_to_node = Vec::with_capacity(max_cells);
     let mut heap = BinaryHeap::with_capacity(max_cells);
     let mut m_lower = root_cell.mass_lo;
     let mut m_upper_box = root_cell.mass_hi;
@@ -469,6 +521,8 @@ pub fn run_certified_core(
         Reverse(0_usize),
     ));
     cells.push(root_cell);
+    build_nodes.push(BuildSplitNode::Leaf(0));
+    cell_to_node.push(0);
 
     while cells.len() < max_cells {
         let total_hi = u_ext + m_upper_box;
@@ -525,9 +579,25 @@ pub fn run_certified_core(
         cells[idx] = left;
         let right_idx = cells.len();
         cells.push(right);
+
+        let parent_node = cell_to_node[idx];
+        let left_node = build_nodes.len();
+        build_nodes.push(BuildSplitNode::Leaf(idx));
+        let right_node = build_nodes.len();
+        build_nodes.push(BuildSplitNode::Leaf(right_idx));
+        build_nodes[parent_node] = BuildSplitNode::Split {
+            axis: split_axis,
+            mid,
+            left: left_node,
+            right: right_node,
+        };
+        cell_to_node[idx] = left_node;
+        cell_to_node.push(right_node);
+
         heap.push((OrderedGap(left_gap), Reverse(idx)));
         heap.push((OrderedGap(right_gap), Reverse(right_idx)));
     }
+    let partition_tree = materialize_partition_tree(&build_nodes, 0);
 
     // Recompute outward-rounded sums from final cells (F-7: zero-overhead end-to-end soundness)
     let m_lower: f64 = cells.iter().fold(0.0_f64, |acc, c| {
@@ -609,6 +679,7 @@ pub fn run_certified_core(
         domain_lo: domain_lo.to_vec(),
         domain_hi: domain_hi.to_vec(),
         scope,
+        partition_tree,
         cells,
         claimed_z_lo: z_lo,
         claimed_z_hi: z_hi,
@@ -893,11 +964,63 @@ pub struct VerifiedCoreSummary {
     pub scope: DomainScope,
 }
 
-fn boxes_overlap_strictly(a_lo: &[f64], a_hi: &[f64], b_lo: &[f64], b_hi: &[f64]) -> bool {
-    a_lo.iter()
-        .zip(a_hi.iter())
-        .zip(b_lo.iter().zip(b_hi.iter()))
-        .all(|((&al, &ah), (&bl, &bh))| al < bh && bl < ah)
+#[allow(clippy::float_cmp)]
+fn verify_partition_tree_exact(
+    tree: &PartitionTree,
+    cur_lo: &mut [f64],
+    cur_hi: &mut [f64],
+    cells: &[CertifiedCell],
+    visited: &mut [bool],
+) -> Result<(), CoreVerifyError> {
+    let d = cur_lo.len();
+    match tree {
+        PartitionTree::Leaf { cell_index } => {
+            let idx = *cell_index;
+            if idx >= cells.len() || visited[idx] {
+                return Err(CoreVerifyError::InvalidOrOverlappingCell(idx));
+            }
+            visited[idx] = true;
+            let cell = &cells[idx];
+            if cell.lower.len() != d || cell.upper.len() != d {
+                return Err(CoreVerifyError::InvalidOrOverlappingCell(idx));
+            }
+            // Exact zero-tolerance match against the binary split tree box:
+            // rejects ANY uncovered gap (even 1 ULP) or boundary mismatch!
+            for j in 0..d {
+                let lo = cell.lower[j];
+                let hi = cell.upper[j];
+                if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+                    return Err(CoreVerifyError::InvalidOrOverlappingCell(idx));
+                }
+                if lo != cur_lo[j] || hi != cur_hi[j] {
+                    return Err(CoreVerifyError::UncoveredDomain);
+                }
+            }
+            Ok(())
+        }
+        PartitionTree::Split {
+            axis,
+            mid,
+            left,
+            right,
+        } => {
+            let ax = *axis;
+            let m = *mid;
+            if ax >= d || !m.is_finite() || !(cur_lo[ax] < m && m < cur_hi[ax]) {
+                return Err(CoreVerifyError::UncoveredDomain);
+            }
+            let orig_hi = cur_hi[ax];
+            cur_hi[ax] = m;
+            verify_partition_tree_exact(left, cur_lo, cur_hi, cells, visited)?;
+            cur_hi[ax] = orig_hi;
+
+            let orig_lo = cur_lo[ax];
+            cur_lo[ax] = m;
+            verify_partition_tree_exact(right, cur_lo, cur_hi, cells, visited)?;
+            cur_lo[ax] = orig_lo;
+            Ok(())
+        }
+    }
 }
 
 /// Independently replay and verify a [`CertifiedCoreProof`] against `target`.
@@ -921,14 +1044,29 @@ pub fn verify_core_proof(
         return Err(CoreVerifyError::InvalidDomain);
     }
 
-    let mut domain_vol = 1.0_f64;
     for j in 0..d {
         let lo = proof.domain_lo[j];
         let hi = proof.domain_hi[j];
         if !lo.is_finite() || !hi.is_finite() || lo >= hi {
             return Err(CoreVerifyError::InvalidDomain);
         }
-        domain_vol *= hi - lo;
+    }
+
+    // Verify exact, zero-tolerance hole-free partition of [domain_lo, domain_hi]
+    // from the binary split tree: every leaf matches its exact split box and every
+    // cell in `proof.cells` is visited exactly once.
+    let mut cur_lo = proof.domain_lo.clone();
+    let mut cur_hi = proof.domain_hi.clone();
+    let mut visited = vec![false; proof.cells.len()];
+    verify_partition_tree_exact(
+        &proof.partition_tree,
+        &mut cur_lo,
+        &mut cur_hi,
+        &proof.cells,
+        &mut visited,
+    )?;
+    if let Some(unvisited_idx) = visited.iter().position(|&v| !v) {
+        return Err(CoreVerifyError::InvalidOrOverlappingCell(unvisited_idx));
     }
 
     let u_ext = match proof.scope {
@@ -950,38 +1088,11 @@ pub fn verify_core_proof(
         DomainScope::BoxConditional => 0.0,
     };
 
-    let mut sum_vol = 0.0_f64;
     let mut m_lower = 0.0_f64;
     let mut m_upper_box = 0.0_f64;
     let mut box_gap = 0.0_f64;
 
     for (i, cell) in proof.cells.iter().enumerate() {
-        if cell.lower.len() != d || cell.upper.len() != d {
-            return Err(CoreVerifyError::InvalidOrOverlappingCell(i));
-        }
-        let mut vol = 1.0_f64;
-        for j in 0..d {
-            let lo = cell.lower[j];
-            let hi = cell.upper[j];
-            if !lo.is_finite()
-                || !hi.is_finite()
-                || lo >= hi
-                || lo < proof.domain_lo[j]
-                || hi > proof.domain_hi[j]
-            {
-                return Err(CoreVerifyError::InvalidOrOverlappingCell(i));
-            }
-            vol *= hi - lo;
-        }
-        sum_vol += vol;
-
-        for (k, other) in proof.cells.iter().enumerate().take(i) {
-            if boxes_overlap_strictly(&cell.lower, &cell.upper, &other.lower, &other.upper) {
-                let _ = k;
-                return Err(CoreVerifyError::InvalidOrOverlappingCell(i));
-            }
-        }
-
         let enc = target
             .residual_enclosure(&cell.lower, &cell.upper)
             .ok_or(CoreVerifyError::CellBoundViolation(i))?;
@@ -1004,11 +1115,6 @@ pub fn verify_core_proof(
         if g > 0.0 {
             box_gap = (box_gap + g).next_up();
         }
-    }
-
-    let vol_tol = 1e-9 * domain_vol.max(1.0);
-    if (sum_vol - domain_vol).abs() > vol_tol {
-        return Err(CoreVerifyError::UncoveredDomain);
     }
 
     let z_lo = m_lower;
@@ -1347,42 +1453,60 @@ pub fn select_theorem_a_cell_methods(
         }
 
         // 3. Compare stochastic methods via Theorem A criterion: min_m sigma_{m,k} * sqrt(c_{m,k}).
+        // Exclude `ConstantIS` on cells with non-flat quadratic/linear envelopes so the
+        // sampled importance weights always obey the cell's certified Hoeffding range.
         let base_sigma = 0.5 * gap;
-        let candidates: [(CellMethod, f64, f64); 3] = match &cell.enclosure {
-            ResidualEnclosure::Constant(_) => [
-                (CellMethod::ConstantIS, base_sigma, eval_c),
-                (CellMethod::QuadraticTaylorIS, base_sigma, 1.35 * eval_c),
-                (
-                    CellMethod::AntitheticQuadraticIS,
-                    0.85 * base_sigma,
-                    2.0 * 1.35 * eval_c,
-                ),
-            ],
-            ResidualEnclosure::QuadraticTaylor { linear, .. } => {
-                let has_tilt = linear.iter().any(|&l| l.abs() > 1e-6);
-                let const_penalty = if has_tilt { 1.6 } else { 1.1 };
-                let anti_factor = if has_tilt { 0.62 } else { 0.68 };
-                [
-                    (CellMethod::ConstantIS, const_penalty * base_sigma, eval_c),
+        let best = match &cell.enclosure {
+            ResidualEnclosure::Constant(_) => {
+                let candidates = [
+                    (CellMethod::ConstantIS, base_sigma, eval_c),
                     (CellMethod::QuadraticTaylorIS, base_sigma, 1.35 * eval_c),
                     (
                         CellMethod::AntitheticQuadraticIS,
-                        anti_factor * base_sigma,
+                        0.85 * base_sigma,
                         2.0 * 1.35 * eval_c,
                     ),
-                ]
+                ];
+                let mut b = candidates[0];
+                let mut best_score = b.1 * b.2.sqrt();
+                for &cand in &candidates[1..] {
+                    let score = cand.1 * cand.2.sqrt();
+                    if score < best_score {
+                        b = cand;
+                        best_score = score;
+                    }
+                }
+                b
+            }
+            ResidualEnclosure::QuadraticTaylor {
+                linear, quad_diag, ..
+            } => {
+                let is_flat =
+                    linear.iter().all(|&l| l == 0.0) && quad_diag.iter().all(|&q| q == 0.0);
+                let has_tilt = linear.iter().any(|&l| l.abs() > 1e-6);
+                let anti_factor = if has_tilt { 0.62 } else { 0.68 };
+                let quad_cand = (CellMethod::QuadraticTaylorIS, base_sigma, 1.35 * eval_c);
+                let anti_cand = (
+                    CellMethod::AntitheticQuadraticIS,
+                    anti_factor * base_sigma,
+                    2.0 * 1.35 * eval_c,
+                );
+                let mut b = if is_flat {
+                    (CellMethod::ConstantIS, base_sigma, eval_c)
+                } else {
+                    quad_cand
+                };
+                let mut best_score = b.1 * b.2.sqrt();
+                for cand in [quad_cand, anti_cand] {
+                    let score = cand.1 * cand.2.sqrt();
+                    if score < best_score {
+                        b = cand;
+                        best_score = score;
+                    }
+                }
+                b
             }
         };
-
-        let mut best = candidates[0];
-        let mut best_score = best.1 * best.2.sqrt();
-        for &cand in &candidates[1..] {
-            let score = cand.1 * cand.2.sqrt();
-            if score < best_score {
-                best = cand;
-                best_score = score;
-            }
-        }
         plans.push(TheoremACellPlan {
             method: best.0,
             sigma_est: best.1,
@@ -1446,6 +1570,43 @@ pub fn select_theorem_a_cell_methods(
     }
 
     plans
+}
+
+/// Compute the sound outward-rounded Hoeffding weight range `w_hi - w_lo` for
+/// `ConstantIS` (sampling from the un-tilted reference measure on `cell`).
+fn constant_is_weight_gap(measure: ReferenceMeasureKind, cell: &CertifiedCell) -> f64 {
+    match &cell.enclosure {
+        ResidualEnclosure::Constant(_) => (cell.mass_hi - cell.mass_lo).next_up().max(0.0),
+        ResidualEnclosure::QuadraticTaylor {
+            center,
+            const_term,
+            linear,
+            quad_diag,
+            remainder,
+        } => {
+            let mut r_iv = Interval::point(*const_term).add(*remainder);
+            for j in 0..cell.lower.len() {
+                let dev = Interval::point(cell.lower[j])
+                    .hull(Interval::point(cell.upper[j]))
+                    .sub(Interval::point(center[j]));
+                let lin_term = Interval::point(linear[j]).mul(dev);
+                let quad_term = Interval::point(0.5)
+                    .mul(Interval::point(quad_diag[j]))
+                    .mul(dev.sq());
+                r_iv = r_iv.add(lin_term).add(quad_term);
+            }
+            if let Some((c_lo, c_hi, _)) = compute_cell_mass_bounds(
+                measure,
+                &cell.lower,
+                &cell.upper,
+                &ResidualEnclosure::Constant(r_iv),
+            ) {
+                (c_hi - c_lo).next_up().max(0.0)
+            } else {
+                f64::INFINITY
+            }
+        }
+    }
 }
 
 /// Evaluate a 1D–3D tensor 5-point Gauss–Legendre integral of `target` on `[cell_lo, cell_hi]`.
@@ -1524,7 +1685,8 @@ pub fn run_theorem_a_stratified(
             }
             CellMethod::ConstantIS => {
                 let nk = plan.count.max(1);
-                hoeffding_var += (g * g) / (nk as f64);
+                let g_const = constant_is_weight_gap(measure, cell);
+                hoeffding_var += (g_const * g_const) / (nk as f64);
                 let mut cell_sum = 0.0_f64;
                 for draw_idx in 0..nk {
                     let cell_u32 = u32::try_from(cell_idx).unwrap_or(u32::MAX);

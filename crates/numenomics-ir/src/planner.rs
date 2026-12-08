@@ -819,13 +819,12 @@ fn ordinal_pass(
                     let pri: Vec<Vec<usize>> = (start..start + len - 1)
                         .map(|j| priors[j - 1].clone())
                         .collect();
-                    let valid = pri.iter().all(|p| {
-                        p.iter().all(|&fi| {
-                            let f = &g.factors()[fi];
-                            !f.kind.is_marginal() && !matches!(f.kind, FactorKind::OpaqueLeaf(_))
-                        })
-                    });
-                    if valid {
+                    // Stage 0 is exact: only flat-weight runs integrate in closed form
+                    // (`(hi - lo)^m / m!`, `OrdinalAndWalls.prefix_uniform`) with exact
+                    // order-statistic restoration. Weighted interior cutpoints would need
+                    // panel quadrature and interpolated CDF inversion, so they stay in the
+                    // residual graph.
+                    if pri.iter().all(Vec::is_empty) {
                         runs.push((interior, lo, hi, pri));
                     }
                 }

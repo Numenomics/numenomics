@@ -6,16 +6,21 @@
 //! 1. `Simulator` → SBI (`infer` refuses with [`VNextError::SimulatorRequiresSbi`]).
 //! 2. `Spdmp` → AutoHorizon sticky PDMP.
 //! 3. `Plan` with `T1` requested whose IR interval enclosure on the Laplace box passes the
-//!    certified cost-admission law → CertifiedCore.
-//! 4. `Plan` with `DiracAtom` blocks or log-barriers → AutoHorizon sticky PDMP.
-//! 5. `Plan` with a plate of `>= 2` instances → ILT Sampler A; a latent Gaussian-prior
+//!    certified cost-admission law **and** whose requested domain is certifiable (a full-space
+//!    request needs a verified exterior tail ceiling; a box-conditional one is an explicit
+//!    [`CertifiedScope::BoxConditional`] opt-in) → CertifiedCore.
+//! 4. `Plan` with residual discrete coordinates → TCE's mixed CDO-Kinetic kernel (sampled
+//!    jointly with the continuous coordinates, never held fixed).
+//! 5. `Plan` with `DiracAtom` blocks → AutoHorizon sticky PDMP (only `DiracAtom` coordinates
+//!    stick; log-barrier-only graphs stay on the support-preserving continuous kernels).
+//! 6. `Plan` with a plate of `>= 2` instances → ILT Sampler A; a latent Gaussian-prior
 //!    field of dimension `>= 2` → ILT Sampler B.
-//! 6. Otherwise (and every `Opaque` input) → TCE.
+//! 7. Otherwise (and every `Opaque` input) → TCE.
 
 use std::sync::Arc;
 
 use numenomics_cert_pdmp::cert_core::{
-    CertifiedCoreConfig, CertifiedCoreOutcome, ClaimScope, assess_cost_admission,
+    CertifiedCoreConfig, CertifiedCoreOutcome, ClaimScope, DomainScope, assess_cost_admission,
     run_certified_core,
 };
 use numenomics_cert_pdmp::enclosure::{
@@ -38,19 +43,20 @@ use numenomics_sbi::{
 use crate::error::VNextError;
 use crate::ilt_csir::{IltConfig, IltSampler, IltStructure, run_ilt};
 use crate::laws::{
-    HardwareProfile, RequestedTier, UserContract, evaluate_fast_approx_discrepancy,
-    optimal_warmup_length,
+    CertifiedScope, HardwareProfile, RequestedTier, UserContract, evaluate_fast_approx_discrepancy,
+    optimal_warmup_length, target_rhat,
 };
-use crate::num::norm_quantile;
+use crate::num::{bulk_ess, norm_quantile, split_rhat};
 use crate::sampling::{self, StreamTag};
-use crate::target::{GraphTarget, Target};
+use crate::target::{DiscreteKind, GraphTarget, MixedTarget, Target};
+use crate::tce::cdo::{CdoConfig, run_cdo_kinetic};
 use crate::tce::hmc::QUARTER_PERIOD;
 use crate::tce::pathfinder::{PathfinderConfig, PathfinderResult, pathfinder};
 use crate::tce::proposal::Proposal;
-use crate::tce::{TceConfig, run_tce};
+use crate::tce::{Readout, TceConfig, run_tce};
 use crate::types::{
-    ClaimKind, ClaimResult, EvidenceTier, FastApproxResult, IncompleteResult, InferenceOutcome,
-    ModelInput, Route, RunDiagnostics, UnresolvedClaim, VNextResult,
+    ClaimDomain, ClaimKind, ClaimResult, EvidenceTier, FastApproxResult, IncompleteResult,
+    InferenceOutcome, ModelInput, Route, RunDiagnostics, TvSubject, UnresolvedClaim, VNextResult,
 };
 
 /// Dispatcher decision.
@@ -127,6 +133,8 @@ impl ResidualEnclosureTarget for IrEnclosureTarget {
             hi: iv.hi,
         }))
     }
+    /// The IR has no sound bound on the posterior mass outside a box, so full-space
+    /// certification is never available from this adapter.
     fn exterior_tail_upper_bound(&self, _lo: &[f64], _hi: &[f64]) -> Option<f64> {
         None
     }
@@ -134,17 +142,27 @@ impl ResidualEnclosureTarget for IrEnclosureTarget {
 
 /// `numenomics-ir` spike-and-slab graph as a sticky-BPS target. The IR reference measure of
 /// a `DiracAtom` coordinate is `Lebesgue + delta_0`, i.e. atom weight `1 / kappa` with
-/// `kappa = 1`. Rate bounds come from the IR's rigorous first-order ray Taylor model of the
-/// directional slope, on the horizon `h = 1 / sqrt(|c_1|)` (curvature scale of the ray).
+/// `kappa = 1`; every other coordinate has the plain Lebesgue reference (`kappa = 0`: it
+/// crosses zero without sticking). Rate bounds come from the IR's rigorous first-order ray
+/// Taylor model of the directional slope, on the horizon `h = 1 / sqrt(|c_1|)` (curvature
+/// scale of the ray).
 #[derive(Debug)]
 pub struct IrStickyTarget {
     graph: Arc<FactorGraph>,
+    /// `kappa_i` per unconstrained coordinate (`1` on `DiracAtom` blocks, else `0`).
+    kappa: Vec<f64>,
 }
 
 impl IrStickyTarget {
-    /// Wrap a graph.
+    /// Wrap a graph; stickiness is derived from the blocks' [`VarType::DiracAtom`] types.
     pub fn new(graph: Arc<FactorGraph>) -> Self {
-        Self { graph }
+        let mut kappa = vec![0.0; graph.dim()];
+        for b in graph.blocks() {
+            if matches!(b.ty, VarType::DiracAtom { .. }) {
+                kappa[b.unc_offset..b.unc_offset + b.unc_dim].fill(1.0);
+            }
+        }
+        Self { graph, kappa }
     }
 
     fn bound(&self, x: &[f64], v: &[f64], h: f64) -> Option<(LinearRateBound, f64, f64)> {
@@ -187,20 +205,17 @@ impl StickyBpsTarget for IrStickyTarget {
             None => (LinearRateBound::constant(f64::MAX.sqrt()), f64::EPSILON),
         }
     }
-    fn sticky_rate(&self, _coord: usize, _x: &[f64]) -> f64 {
-        1.0
+    fn sticky_rate(&self, coord: usize, _x: &[f64]) -> f64 {
+        self.kappa.get(coord).copied().unwrap_or(0.0)
     }
 }
 
 // ------------------------------------------------------------------ routing helpers
 
-fn has_atoms_or_barriers(plan: &CompiledModelPlan) -> bool {
-    !plan.barriers.is_empty()
-        || plan
-            .reduced()
-            .blocks()
-            .iter()
-            .any(|b| matches!(b.ty, VarType::DiracAtom { .. }))
+fn has_dirac_atoms(g: &FactorGraph) -> bool {
+    g.blocks()
+        .iter()
+        .any(|b| matches!(b.ty, VarType::DiracAtom { .. }))
 }
 
 fn latent_field_dim(g: &FactorGraph) -> usize {
@@ -251,22 +266,48 @@ fn certified_config(contract: &UserContract, graph: &FactorGraph) -> CertifiedCo
         n_strat_samples: contract.n_req() * 16,
         n_rejection_samples: contract.n_req(),
         max_rejection_proposals: contract.budget_evals / 4,
-        claim_scope: ClaimScope::BoxConditional,
+        claim_scope: match contract.certified_scope {
+            CertifiedScope::FullSpace => ClaimScope::FullSpace,
+            CertifiedScope::BoxConditional => ClaimScope::BoxConditional,
+        },
         seed: contract.seed,
     }
 }
 
-fn t1_admitted(plan: &CompiledModelPlan, contract: &UserContract) -> Option<(Vec<f64>, Vec<f64>)> {
+/// `T1` admission: the certified box, or why the certified core cannot serve the request.
+fn t1_admission(
+    plan: &CompiledModelPlan,
+    contract: &UserContract,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
     let g = Arc::new(plan.reduced().clone());
     if g.n_discrete() > 0 || g.has_opaque() || g.dim() == 0 {
-        return None;
+        return Err("certified core needs a non-empty white-box continuous graph".into());
     }
     let t = GraphTarget::new(Arc::clone(&g));
-    let pf = laplace(&t, contract)?;
+    let pf = laplace(&t, contract).ok_or("Pathfinder found no Laplace box")?;
     let (lo, hi) = laplace_box(&pf, contract);
-    let enc = IrEnclosureTarget::new(Arc::clone(&g)).residual_enclosure(&lo, &hi)?;
+    let enc_target = IrEnclosureTarget::new(Arc::clone(&g));
+    if contract.certified_scope == CertifiedScope::FullSpace
+        && !enc_target
+            .exterior_tail_upper_bound(&lo, &hi)
+            .is_some_and(|u| u.is_finite() && u >= 0.0)
+    {
+        return Err(
+            "full-space T1 needs a verified exterior tail ceiling for the Pathfinder \
+                    box and none is available (request CertifiedScope::BoxConditional for \
+                    box-conditional claims)"
+                .into(),
+        );
+    }
+    let enc = enc_target
+        .residual_enclosure(&lo, &hi)
+        .ok_or("no finite IR interval enclosure on the Laplace box")?;
     let adm = assess_cost_admission(&lo, &hi, &enc, &certified_config(contract, &g));
-    adm.admitted.then_some((lo, hi))
+    if adm.admitted {
+        Ok((lo, hi))
+    } else {
+        Err("IR enclosure not admitted by the certified cost law".into())
+    }
 }
 
 /// Choose the engine.
@@ -282,16 +323,21 @@ pub fn dispatch(
         ModelInput::Opaque(_) => (Route::Tce, "opaque target: ensemble engine".to_string()),
         ModelInput::Plan(plan) => {
             let g = plan.reduced();
-            if contract.target_tier == RequestedTier::T1 && t1_admitted(plan, contract).is_some() {
+            if contract.target_tier == RequestedTier::T1 && t1_admission(plan, contract).is_ok() {
                 (
                     Route::CertifiedCore,
                     "T1 requested and IR enclosure admitted by the cost law".to_string(),
                 )
-            } else if has_atoms_or_barriers(plan) {
+            } else if g.n_discrete() > 0 {
                 (
-                    Route::AutoHorizonSpdmp,
-                    "DiracAtom blocks or log-barriers".to_string(),
+                    Route::Tce,
+                    format!(
+                        "{} residual discrete coordinates: CDO-Kinetic mixed kernel",
+                        g.n_discrete()
+                    ),
                 )
+            } else if has_dirac_atoms(g) {
+                (Route::AutoHorizonSpdmp, "DiracAtom blocks".to_string())
             } else if g.plates().iter().any(|p| p.count >= 2) {
                 (
                     Route::IltCsir(IltSampler::A),
@@ -336,12 +382,27 @@ fn moments(draws: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>) {
     (m, v.iter().map(|x| x.sqrt()).collect())
 }
 
-fn back_sample(plan: &CompiledModelPlan, draws: &[Vec<f64>], seed: u64) -> Vec<Vec<f64>> {
+/// Exact back-sampling of the eliminated blocks for every draw `(theta_i, disc_i)` of the
+/// reduced graph (`disc` aligned with `draws`; empty iff the reduced graph is continuous).
+/// Restored discrete values are kept; any restoration failure is an error, never a dropped
+/// row (which would misalign `full_draws` with `draws`).
+fn back_sample(
+    plan: &CompiledModelPlan,
+    res: &mut VNextResult,
+    seed: u64,
+) -> Result<(), VNextError> {
+    let n_disc = plan.reduced().n_discrete();
+    if n_disc > 0 && res.discrete_draws.len() != res.draws.len() {
+        return Err(VNextError::InvalidInput(format!(
+            "back-sampling needs the {n_disc} residual discrete coordinates of every draw"
+        )));
+    }
     let bs = plan.back_sampler();
-    draws
+    let rows = res
+        .draws
         .iter()
         .enumerate()
-        .filter_map(|(i, th)| {
+        .map(|(i, th)| {
             let mut rng = sampling::stream(
                 seed,
                 PhaseDomain::Production,
@@ -349,9 +410,18 @@ fn back_sample(plan: &CompiledModelPlan, draws: &[Vec<f64>], seed: u64) -> Vec<V
                 StreamTag::BackSample,
                 0,
             );
-            bs.sample(th, &[], &mut rng).ok().map(|(t, _)| t)
+            let disc = res.discrete_draws.get(i).map_or(&[][..], Vec::as_slice);
+            bs.sample(th, disc, &mut rng)
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    let (full, full_disc): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    res.full_draws = full;
+    res.full_discrete_draws = if plan.graphs.first().is_some_and(|g| g.n_discrete() > 0) {
+        full_disc
+    } else {
+        Vec::new()
+    };
+    Ok(())
 }
 
 fn required(tier: RequestedTier) -> Vec<(ClaimKind, EvidenceTier)> {
@@ -363,7 +433,10 @@ fn required(tier: RequestedTier) -> Vec<(ClaimKind, EvidenceTier)> {
         ],
         RequestedTier::T1 => vec![
             (ClaimKind::EvidenceBounds, EvidenceTier::T1),
-            (ClaimKind::TvBound, EvidenceTier::T1),
+            (
+                ClaimKind::TvBound(TvSubject::ReturnedDraws),
+                EvidenceTier::T1,
+            ),
         ],
         RequestedTier::T2 => vec![(ClaimKind::PosteriorDraws, EvidenceTier::T2)],
     }
@@ -374,8 +447,15 @@ fn finish(
     contract: &UserContract,
     mut unresolved: Vec<UnresolvedClaim>,
 ) -> InferenceOutcome {
+    // A box-conditional claim answers a request only after the explicit opt-in.
+    let domain_ok = |d: ClaimDomain| {
+        d == ClaimDomain::FullSpace || contract.certified_scope == CertifiedScope::BoxConditional
+    };
     for (kind, tier) in required(contract.target_tier) {
-        let ok = res.claims.iter().any(|c| c.kind == kind && c.tier <= tier);
+        let ok = res
+            .claims
+            .iter()
+            .any(|c| c.kind == kind && c.tier <= tier && domain_ok(c.domain));
         if !ok && !unresolved.iter().any(|u| u.kind == kind) {
             unresolved.push(UnresolvedClaim {
                 kind,
@@ -410,11 +490,25 @@ fn base_result(
         route_reason: reason.to_string(),
         param_names: names,
         draws,
+        discrete_draws: Vec::new(),
         full_draws: Vec::new(),
+        full_discrete_draws: Vec::new(),
         mean,
         sd,
         claims: Vec::new(),
         diagnostics: RunDiagnostics::default(),
+    }
+}
+
+fn unresolved(
+    kind: ClaimKind,
+    requested: EvidenceTier,
+    reason: impl Into<String>,
+) -> UnresolvedClaim {
+    UnresolvedClaim {
+        kind,
+        requested,
+        reason: reason.into(),
     }
 }
 
@@ -428,95 +522,253 @@ fn run_tce_route(
 ) -> Result<(VNextResult, Vec<UnresolvedClaim>), VNextError> {
     let cfg = TceConfig::new(contract.clone(), hw.clone());
     let out = run_tce(target, &cfg)?;
+    Ok(tce_result(&out, target, reason, contract))
+}
+
+/// Claims a TCE run establishes (and the requested ones it leaves unresolved).
+fn tce_result(
+    out: &crate::tce::TceOutput,
+    target: &dyn Target,
+    reason: &str,
+    contract: &UserContract,
+) -> (VNextResult, Vec<UnresolvedClaim>) {
     let mut res = base_result(Route::Tce, reason, target.param_names(), out.draws.clone());
     res.mean.clone_from(&out.mean);
     res.sd = out.var.iter().map(|v| v.max(0.0).sqrt()).collect();
     res.diagnostics.n_evals = out.n_evals;
-    let mut unresolved = Vec::new();
+    let mut un = Vec::new();
     let z = contract.z_alpha();
     if target.normalization() == NormalizationProvenance::Exact && out.log_z.is_finite() {
-        res.claims.push(ClaimResult {
-            kind: ClaimKind::Evidence,
-            tier: EvidenceTier::T0,
-            value: out.log_z,
-            interval: Some((out.log_z - z * out.log_z_se, out.log_z + z * out.log_z_se)),
-            detail: format!(
-                "frozen-ladder SMC, {} islands (unbiased Z)",
-                out.smc_runs.len().max(1)
-            ),
-        });
+        if out.evidence_complete {
+            res.claims.push(ClaimResult::new(
+                ClaimKind::Evidence,
+                EvidenceTier::T0,
+                out.log_z,
+                Some((out.log_z - z * out.log_z_se, out.log_z + z * out.log_z_se)),
+                match &out.production_is {
+                    Some(_) => "fresh production Depth-1 IS batch (unbiased Z)".to_string(),
+                    None => format!(
+                        "frozen-ladder SMC, {} islands at beta = 1 (unbiased Z)",
+                        out.smc_runs.len()
+                    ),
+                },
+            ));
+        } else {
+            let short = out.smc_runs.iter().filter(|r| !r.reached_beta_one).count();
+            un.push(unresolved(
+                ClaimKind::Evidence,
+                EvidenceTier::T0,
+                format!(
+                    "{short} of {} production islands stopped below beta = 1 (their estimates \
+                     normalize intermediate tempered laws, not the posterior)",
+                    out.smc_runs.len()
+                ),
+            ));
+        }
     }
     if let Some(g) = &out.gls {
-        res.claims.push(ClaimResult {
-            kind: ClaimKind::Holonomy,
-            tier: EvidenceTier::T2,
-            value: g.holonomy_chi2,
-            interval: None,
-            detail: format!("dof {}, p = {:.4}", g.dof, g.p_value),
-        });
+        res.claims.push(ClaimResult::new(
+            ClaimKind::Holonomy,
+            EvidenceTier::T2,
+            g.holonomy_chi2,
+            None,
+            format!("dof {}, p = {:.4}", g.dof, g.p_value),
+        ));
     }
     if let Some(s) = &out.stationary {
         res.diagnostics.rhat = Some(s.convergence.nested_rhat.max(s.convergence.split_rhat));
         res.diagnostics.ess = Some(s.convergence.ess_bulk);
         res.diagnostics.divergences = s.n_divergent;
-        if s.converged {
-            res.claims.push(ClaimResult {
-                kind: ClaimKind::PosteriorDraws,
-                tier: EvidenceTier::T2,
-                value: s.convergence.ess_bulk,
-                interval: None,
-                detail: format!(
-                    "{:?} kernel, nested R-hat {:.4}",
-                    s.kernel, s.convergence.nested_rhat
+        let verified =
+            out.readout == Readout::Stationary && out.stationary_consistent == Some(true);
+        if s.converged && verified {
+            res.claims.push(ClaimResult::new(
+                ClaimKind::PosteriorDraws,
+                EvidenceTier::T2,
+                s.convergence.ess_bulk,
+                None,
+                format!(
+                    "{:?} kernel, nested R-hat {:.4}, moments match the {} ensemble",
+                    s.kernel,
+                    s.convergence.nested_rhat,
+                    if out.production_is.is_some() {
+                        "IS"
+                    } else {
+                        "SMC"
+                    }
                 ),
-            });
+            ));
+        } else if s.converged {
+            un.push(unresolved(
+                ClaimKind::PosteriorDraws,
+                EvidenceTier::T2,
+                if out.stationary_consistent == Some(false) && out.readout != Readout::Stationary {
+                    format!(
+                        "stationary chains did not reproduce the ensemble's moments (they did \
+                         not cross between basins); returning the {:?} ensemble draws",
+                        out.readout
+                    )
+                } else {
+                    "no valid ensemble to verify the stationary chains' mode masses".to_string()
+                },
+            ));
         } else {
-            unresolved.push(UnresolvedClaim {
-                kind: ClaimKind::PosteriorDraws,
-                requested: EvidenceTier::T2,
-                reason: "stationary diagnostics not met within the evaluation budget".into(),
-            });
+            un.push(unresolved(
+                ClaimKind::PosteriorDraws,
+                EvidenceTier::T2,
+                "stationary diagnostics not met within the evaluation budget",
+            ));
         }
     }
     if let Some(c) = &out.coupled {
         if c.complete() {
-            res.claims.push(ClaimResult {
-                kind: ClaimKind::UnbiasedExpectation,
-                tier: EvidenceTier::T0,
-                value: c.mean.first().copied().unwrap_or(f64::NAN),
-                interval: c
-                    .mean_se
+            res.claims.push(ClaimResult::new(
+                ClaimKind::UnbiasedExpectation,
+                EvidenceTier::T0,
+                c.mean.first().copied().unwrap_or(f64::NAN),
+                c.mean_se
                     .first()
                     .map(|s| (c.mean[0] - z * s, c.mean[0] + z * s)),
-                detail: format!(
+                format!(
                     "L-lag coupled HMC, L = {}, {} pairs",
                     c.lag,
                     c.meeting_times.len()
                 ),
-            });
-            res.claims.push(ClaimResult {
-                kind: ClaimKind::TvBound,
-                tier: EvidenceTier::T0,
-                value: c.tv_bound(0),
-                interval: None,
-                detail: "Biswas–Jacob–Vanetti bound at t = 0 (estimated)".into(),
-            });
+            ));
+            res.claims.push(ClaimResult::new(
+                ClaimKind::TvBound(TvSubject::ChainMarginal),
+                EvidenceTier::T0,
+                c.tv_bound(0),
+                None,
+                "Biswas–Jacob–Vanetti bound on TV(pi_0, pi) of the coupled chains (estimated)",
+            ));
         } else {
-            unresolved.push(UnresolvedClaim {
-                kind: ClaimKind::UnbiasedExpectation,
-                requested: EvidenceTier::T0,
-                reason: format!("{} censored coupled pairs", c.n_censored),
-            });
+            un.push(unresolved(
+                ClaimKind::UnbiasedExpectation,
+                EvidenceTier::T0,
+                format!("{} censored coupled pairs", c.n_censored),
+            ));
         }
     }
-    if !out.completed && unresolved.is_empty() {
-        unresolved.push(UnresolvedClaim {
-            kind: ClaimKind::PosteriorDraws,
-            requested: EvidenceTier::from(contract.target_tier),
-            reason: format!("evaluation budget exhausted ({} evaluations)", out.n_evals),
-        });
+    if !out.completed && un.is_empty() {
+        un.push(unresolved(
+            ClaimKind::PosteriorDraws,
+            EvidenceTier::from(contract.target_tier),
+            format!("evaluation budget exhausted ({} evaluations)", out.n_evals),
+        ));
     }
-    Ok((res, unresolved))
+    (res, un)
+}
+
+/// Residual discrete coordinates: CDO-Kinetic samples `(x, k)` jointly (the discrete state
+/// is never held at a fixed value), and the sampled `k` feed exact back-sampling.
+fn run_mixed_route(
+    plan: &CompiledModelPlan,
+    reason: &str,
+    hw: &HardwareProfile,
+    contract: &UserContract,
+) -> Result<(VNextResult, Vec<UnresolvedClaim>), VNextError> {
+    let g = Arc::new(plan.reduced().clone());
+    if has_dirac_atoms(&g) {
+        return Err(VNextError::Unsupported(
+            "DiracAtom blocks together with residual discrete coordinates".into(),
+        ));
+    }
+    let t = GraphTarget::new(Arc::clone(&g));
+    let kinds = t.discrete();
+    let k0: Vec<i64> = kinds
+        .iter()
+        .map(|k| match *k {
+            DiscreteKind::Ordinal { lo, .. } => lo,
+            DiscreteKind::Categorical { .. } => 0,
+        })
+        .collect();
+    let x0 = if g.dim() == 0 {
+        Vec::new()
+    } else {
+        laplace(&t, contract).map_or_else(|| vec![0.0; g.dim()], |pf| pf.mode)
+    };
+    let n_req = contract.n_req();
+    let chains = hw
+        .free_width(contract.memory_bytes)
+        .map_or(4, |(w, _)| w)
+        .clamp(4, 64);
+    let n_warmup = optimal_warmup_length(g.dim() + kinds.len(), n_req).max(100);
+    let out = run_cdo_kinetic(
+        &t,
+        &x0,
+        &k0,
+        &CdoConfig {
+            chains,
+            n_warmup,
+            n_draws: (4 * n_req).div_ceil(chains).max(n_warmup),
+            seed: contract.seed,
+        },
+    )?;
+    // Diagnostics over every continuous coordinate, every ordinal value and every
+    // categorical indicator.
+    let mut traces: Vec<Vec<Vec<f64>>> = (0..g.dim())
+        .map(|j| {
+            out.x
+                .iter()
+                .map(|c| c.iter().map(|x| x[j]).collect())
+                .collect()
+        })
+        .collect();
+    for (j, kind) in kinds.iter().enumerate() {
+        let levels: Vec<Option<i64>> = match *kind {
+            DiscreteKind::Ordinal { .. } => vec![None],
+            DiscreteKind::Categorical { k } => (0..k as i64).map(Some).collect(),
+        };
+        for level in levels {
+            traces.push(
+                out.k
+                    .iter()
+                    .map(|c| {
+                        c.iter()
+                            .map(|z| match level {
+                                None => z[j] as f64,
+                                Some(v) => f64::from(u8::from(z[j] == v)),
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            );
+        }
+    }
+    let rhat = traces
+        .iter()
+        .map(|tr| split_rhat(tr))
+        .filter(|r| r.is_finite())
+        .fold(1.0_f64, f64::max);
+    let ess = traces
+        .iter()
+        .map(|tr| bulk_ess(tr))
+        .filter(|e| e.is_finite())
+        .fold(f64::INFINITY, f64::min);
+    let draws: Vec<Vec<f64>> = out.x.iter().flatten().cloned().collect();
+    let mut res = base_result(Route::Tce, reason, g.coord_names(), draws);
+    res.discrete_draws = out.k.iter().flatten().cloned().collect();
+    back_sample(plan, &mut res, contract.seed)?;
+    res.diagnostics.rhat = Some(rhat);
+    res.diagnostics.ess = Some(ess);
+    let mut un = Vec::new();
+    if rhat <= target_rhat(n_req) && ess >= n_req as f64 {
+        res.claims.push(ClaimResult::new(
+            ClaimKind::PosteriorDraws,
+            EvidenceTier::T2,
+            ess,
+            None,
+            format!("CDO-Kinetic mixed kernel, split R-hat {rhat:.4}"),
+        ));
+    } else {
+        un.push(unresolved(
+            ClaimKind::PosteriorDraws,
+            EvidenceTier::T2,
+            format!("CDO-Kinetic R-hat {rhat:.4} / ESS {ess:.1} below target"),
+        ));
+    }
+    Ok((res, un))
 }
 
 fn run_certified_route(
@@ -525,12 +777,18 @@ fn run_certified_route(
     contract: &UserContract,
     lo: &[f64],
     hi: &[f64],
-) -> Option<VNextResult> {
+) -> Result<Option<VNextResult>, VNextError> {
     let g = Arc::new(plan.reduced().clone());
     let t = IrEnclosureTarget::new(Arc::clone(&g));
     let cfg = certified_config(contract, &g);
     let CertifiedCoreOutcome::Certified(ok) = run_certified_core(&t, lo, hi, &cfg) else {
-        return None;
+        return Ok(None);
+    };
+    let (domain, u_ext) = match ok.scope {
+        DomainScope::FullSpace {
+            exterior_tail_ceiling,
+        } => (ClaimDomain::FullSpace, Some(exterior_tail_ceiling)),
+        DomainScope::BoxConditional => (ClaimDomain::BoxConditional, None),
     };
     let d = g.dim();
     let draws: Vec<Vec<f64>> = ok
@@ -539,104 +797,236 @@ fn run_certified_route(
         .map(<[f64]>::to_vec)
         .collect();
     let mut res = base_result(Route::CertifiedCore, reason, g.coord_names(), draws);
-    res.full_draws = back_sample(plan, &res.draws, contract.seed);
-    res.claims.push(ClaimResult {
-        kind: ClaimKind::EvidenceBounds,
-        tier: EvidenceTier::T1,
-        value: ok.z_hi.ln(),
-        interval: Some((ok.z_lo.ln(), ok.z_hi.ln())),
-        detail: format!("box-conditional, {:?}", ok.scope),
-    });
-    res.claims.push(ClaimResult {
-        kind: ClaimKind::TvBound,
-        tier: EvidenceTier::T1,
-        value: ok.tv_cert.tv_bound,
-        interval: None,
-        detail: "all-events TV certificate of the enclosure envelope".into(),
-    });
+    back_sample(plan, &mut res, contract.seed)?;
+    res.claims.push(
+        ClaimResult::new(
+            ClaimKind::EvidenceBounds,
+            EvidenceTier::T1,
+            ok.z_hi.ln(),
+            Some((ok.z_lo.ln(), ok.z_hi.ln())),
+            format!("{:?}", ok.scope),
+        )
+        .on(domain),
+    );
+    res.claims.push(
+        ClaimResult::new(
+            ClaimKind::TvBound(TvSubject::NormalizedMinorant),
+            EvidenceTier::T1,
+            ok.tv_cert.tv_bound,
+            None,
+            "all-events certificate d_TV(p_D, g / M) <= U / (M + U) of the normalized lower \
+             envelope g / M (not a bound on the returned draws)",
+        )
+        .on(domain),
+    );
     let z = contract.z_alpha();
     let zs = &ok.stratified;
-    res.claims.push(ClaimResult {
-        kind: ClaimKind::Evidence,
-        tier: EvidenceTier::T0,
-        value: zs.z_hat.ln(),
-        interval: Some((
-            (zs.z_hat - z * zs.sd_upper_bound)
-                .max(f64::MIN_POSITIVE)
-                .ln(),
-            (zs.z_hat + z * zs.sd_upper_bound).ln(),
-        )),
-        detail: "Theorem-B stratified estimate".into(),
-    });
+    // Theorem-B stratifies the box cells only: it estimates Z_Omega whatever the scope.
+    res.claims.push(
+        ClaimResult::new(
+            ClaimKind::Evidence,
+            EvidenceTier::T0,
+            zs.z_hat.ln(),
+            Some((
+                (zs.z_hat - z * zs.sd_upper_bound)
+                    .max(f64::MIN_POSITIVE)
+                    .ln(),
+                (zs.z_hat + z * zs.sd_upper_bound).ln(),
+            )),
+            "Theorem-B stratified estimate of Z_Omega",
+        )
+        .on(ClaimDomain::BoxConditional),
+    );
     if !res.draws.is_empty() {
-        res.claims.push(ClaimResult {
-            kind: ClaimKind::PosteriorDraws,
-            tier: EvidenceTier::T1,
-            value: res.draws.len() as f64,
-            interval: None,
-            detail: "exact i.i.d. rejection draws (box-conditional)".into(),
-        });
+        res.claims.push(
+            ClaimResult::new(
+                ClaimKind::PosteriorDraws,
+                EvidenceTier::T1,
+                res.draws.len() as f64,
+                None,
+                "exact i.i.d. rejection draws from p( . | theta in Omega)",
+            )
+            .on(domain),
+        );
+        // The draws are exact for p(. | Omega); against the full posterior they miss the
+        // exterior mass p(R^d \ Omega) = E / (I + E) <= u_ext / (M + u_ext).
+        let (tv, detail) = match u_ext {
+            None => (
+                0.0,
+                "rejection draws are exact for p( . | theta in Omega)".to_string(),
+            ),
+            Some(u) => (
+                u / (ok.tv_cert.m_lower + u),
+                format!(
+                    "exterior mass of the exact box draws <= u_ext / (M + u_ext), u_ext = {u:e}"
+                ),
+            ),
+        };
+        res.claims.push(
+            ClaimResult::new(
+                ClaimKind::TvBound(TvSubject::ReturnedDraws),
+                EvidenceTier::T1,
+                tv,
+                None,
+                detail,
+            )
+            .on(domain),
+        );
     }
-    Some(res)
+    Ok(Some(res))
 }
 
-fn run_spdmp_route(graph: &Arc<FactorGraph>, reason: &str, contract: &UserContract) -> VNextResult {
-    let t = IrStickyTarget::new(Arc::clone(graph));
-    let d = graph.dim();
-    // AutoHorizon: double the horizon until the posterior means of two successive horizons
-    // agree within epsilon posterior sds (or the event budget is spent).
-    let mut horizon = contract.n_req() as f64;
-    let mut prev: Option<numenomics_cert_pdmp::spdmp::StickyBpsResult> = None;
-    let mut out;
-    loop {
-        out = run_sticky_bps(
-            &t,
+/// SplitMix64 finalizer (distinct sticky-BPS seeds per AutoHorizon segment).
+const fn mix_seed(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// One AutoHorizon pass of sticky BPS.
+struct SpdmpPass {
+    /// Skeleton draws (segment end points after burn-in).
+    draws: Vec<Vec<f64>>,
+    /// Time-averaged `E[x]` and `E[x^2]` after burn-in.
+    mean: Vec<f64>,
+    second: Vec<f64>,
+    /// Events used (reflections + refreshments + sticks + unsticks).
+    events: u64,
+    /// The event cap ended the pass before its horizon.
+    exhausted: bool,
+}
+
+/// `segments` chained sticky-BPS runs of length `horizon / segments`, each restarted at the
+/// previous end point with fresh velocities for the free coordinates. That restart is a full
+/// velocity refreshment (it leaves `pi x N(0, I)` invariant), and a stuck coordinate
+/// restarts stuck with a fresh memoryless unstick clock, so the end points form a
+/// `pi`-invariant skeleton chain: they are the returned draws. The first fifth of the
+/// segments is burn-in.
+fn spdmp_pass(
+    t: &IrStickyTarget,
+    horizon: f64,
+    segments: usize,
+    max_events: u64,
+    seed: u64,
+) -> SpdmpPass {
+    let d = t.dim();
+    let seg_t = horizon / segments as f64;
+    let burn = segments.div_ceil(5);
+    let mut x = vec![0.1; d];
+    let (mut s1, mut s2, mut w) = (vec![0.0; d], vec![0.0; d], 0.0);
+    let mut draws = Vec::with_capacity(segments - burn.min(segments));
+    let mut events = 0u64;
+    let mut exhausted = false;
+    for s in 0..segments {
+        let out = run_sticky_bps(
+            t,
             &StickyBpsConfig {
-                total_time: horizon,
-                burnin_time: horizon / 5.0,
+                total_time: seg_t,
+                burnin_time: 0.0,
                 refresh_rate: 1.0,
-                max_events: contract.budget_evals as u64,
-                seed: contract.seed,
-                init_x: Some(vec![0.1; d]),
+                max_events: max_events.saturating_sub(events),
+                seed: mix_seed(seed ^ (s as u64).rotate_left(32)),
+                init_x: Some(x),
             },
         );
+        events += out.n_reflections + out.n_refreshes + out.n_sticks + out.n_unsticks;
+        if out.budget_exhausted {
+            exhausted = true;
+            break;
+        }
+        if s >= burn {
+            for j in 0..d {
+                s1[j] += seg_t * out.posterior_means[j];
+                s2[j] += seg_t * out.posterior_second_moments[j];
+            }
+            w += seg_t;
+            draws.push(out.final_x.clone());
+        }
+        x = out.final_x;
+    }
+    let w = if w > 0.0 { w } else { f64::NAN };
+    SpdmpPass {
+        draws,
+        mean: s1.iter().map(|v| v / w).collect(),
+        second: s2.iter().map(|v| v / w).collect(),
+        events,
+        exhausted,
+    }
+}
+
+fn run_spdmp_route(
+    graph: &Arc<FactorGraph>,
+    reason: &str,
+    contract: &UserContract,
+) -> (VNextResult, Vec<UnresolvedClaim>) {
+    let t = IrStickyTarget::new(Arc::clone(graph));
+    let d = graph.dim();
+    let n_req = contract.n_req();
+    let budget = contract.budget_evals as u64;
+    // AutoHorizon: double the horizon until the posterior means of two successive horizons
+    // agree within epsilon posterior sds (or the event budget is spent).
+    let mut horizon = n_req as f64;
+    let mut spent = 0u64;
+    let mut prev: Option<SpdmpPass> = None;
+    let mut pass_idx = 0u64;
+    loop {
+        let out = spdmp_pass(
+            &t,
+            horizon,
+            n_req,
+            budget.saturating_sub(spent),
+            mix_seed(contract.seed ^ pass_idx),
+        );
+        spent += out.events;
         let sd: Vec<f64> = (0..d)
-            .map(|j| {
-                (out.posterior_second_moments[j] - out.posterior_means[j].powi(2))
-                    .max(0.0)
-                    .sqrt()
-            })
+            .map(|j| (out.second[j] - out.mean[j].powi(2)).max(0.0).sqrt())
             .collect();
-        let agree = prev.as_ref().is_some_and(|p| {
-            (0..d).all(|j| {
-                (p.posterior_means[j] - out.posterior_means[j]).abs()
-                    <= contract.epsilon * sd[j].max(f64::MIN_POSITIVE)
-            })
-        });
-        let spent = out.n_reflections + out.n_refreshes + out.n_sticks + out.n_unsticks;
-        if agree || spent as usize >= contract.budget_evals / 2 {
+        let agree = !out.exhausted
+            && prev.as_ref().is_some_and(|p| {
+                (0..d).all(|j| {
+                    (p.mean[j] - out.mean[j]).abs()
+                        <= contract.epsilon * sd[j].max(f64::MIN_POSITIVE)
+                })
+            });
+        if agree || out.exhausted || spent >= budget / 2 {
             let mut res = base_result(
                 Route::AutoHorizonSpdmp,
                 reason,
                 graph.coord_names(),
-                Vec::new(),
+                out.draws,
             );
-            res.mean.clone_from(&out.posterior_means);
+            res.mean = out.mean;
             res.sd = sd;
             res.diagnostics.n_evals = spent;
-            if agree {
-                res.claims.push(ClaimResult {
-                    kind: ClaimKind::PosteriorDraws,
-                    tier: EvidenceTier::T2,
-                    value: horizon,
-                    interval: None,
-                    detail: format!("sticky BPS, horizon {horizon} (successive-horizon agreement)"),
-                });
+            let mut un = Vec::new();
+            // A draws claim needs draws, a pass that reached its horizon, and agreement.
+            if agree && !res.draws.is_empty() {
+                res.claims.push(ClaimResult::new(
+                    ClaimKind::PosteriorDraws,
+                    EvidenceTier::T2,
+                    horizon,
+                    None,
+                    format!("sticky BPS, horizon {horizon} (successive-horizon agreement)"),
+                ));
+            } else {
+                un.push(unresolved(
+                    ClaimKind::PosteriorDraws,
+                    EvidenceTier::T2,
+                    if out.exhausted {
+                        format!("sticky BPS event budget exhausted at horizon {horizon}")
+                    } else if res.draws.is_empty() {
+                        "sticky BPS produced no post-burn-in draws".to_string()
+                    } else {
+                        format!("successive horizons disagree at horizon {horizon}")
+                    },
+                ));
             }
-            return res;
+            return (res, un);
         }
         prev = Some(out);
         horizon *= 2.0;
+        pass_idx += 1;
     }
 }
 
@@ -696,41 +1086,41 @@ fn run_ilt_route(
     let draws = out.pooled();
     let mut res = base_result(Route::IltCsir(sampler), reason, g.coord_names(), draws);
     res.mean.clone_from(&out.rb_mean);
-    res.full_draws = back_sample(plan, &res.draws, contract.seed);
+    back_sample(plan, &mut res, contract.seed)?;
     res.diagnostics.rhat = Some(out.rhat_globals);
     res.diagnostics.ess = Some(out.ess_globals);
     res.diagnostics.divergences = out.n_divergent as u64;
-    let mut unresolved = Vec::new();
+    let mut un = Vec::new();
     if out.converged {
-        res.claims.push(ClaimResult {
-            kind: ClaimKind::PosteriorDraws,
-            tier: EvidenceTier::T2,
-            value: out.ess_globals,
-            interval: None,
-            detail: format!(
+        res.claims.push(ClaimResult::new(
+            ClaimKind::PosteriorDraws,
+            EvidenceTier::T2,
+            out.ess_globals,
+            None,
+            format!(
                 "ILT {sampler:?}, R-hat {:.4}, K = {:?}",
                 out.rhat_globals,
                 out.k_per_block.iter().max()
             ),
-        });
+        ));
     } else {
-        unresolved.push(UnresolvedClaim {
-            kind: ClaimKind::PosteriorDraws,
-            requested: EvidenceTier::T2,
-            reason: format!(
+        un.push(unresolved(
+            ClaimKind::PosteriorDraws,
+            EvidenceTier::T2,
+            format!(
                 "R-hat {:.4} / ESS {:.1} below target",
                 out.rhat_globals, out.ess_globals
             ),
-        });
+        ));
     }
-    Ok((res, unresolved))
+    Ok((res, un))
 }
 
 /// Full inference with typestate outcome.
 ///
 /// # Errors
 /// [`VNextError::SimulatorRequiresSbi`] for simulator inputs; invalid prices; engine
-/// failures that leave no usable result.
+/// failures that leave no usable result; back-sampling (restoration) failures.
 pub fn infer(
     input: &ModelInput,
     hw: &HardwareProfile,
@@ -741,11 +1131,10 @@ pub fn infer(
     let reason = decision.reason.as_str();
     match (input, decision.route) {
         (ModelInput::Simulator(_), _) => Err(VNextError::SimulatorRequiresSbi),
-        (ModelInput::Spdmp(g), _) => Ok(finish(
-            run_spdmp_route(g, reason, contract),
-            contract,
-            Vec::new(),
-        )),
+        (ModelInput::Spdmp(g), _) => {
+            let (res, un) = run_spdmp_route(g, reason, contract);
+            Ok(finish(res, contract, un))
+        }
         (ModelInput::Opaque(t), _) => {
             let (res, un) = run_tce_route(t.as_ref(), reason, hw, contract)?;
             Ok(finish(res, contract, un))
@@ -754,43 +1143,54 @@ pub fn infer(
             let g = Arc::new(plan.reduced().clone());
             match route {
                 Route::CertifiedCore => {
-                    let box_ = t1_admitted(plan, contract);
-                    if let Some(res) = box_
-                        .and_then(|(lo, hi)| run_certified_route(plan, reason, contract, &lo, &hi))
+                    if let Ok((lo, hi)) = t1_admission(plan, contract)
+                        && let Some(res) = run_certified_route(plan, reason, contract, &lo, &hi)?
                     {
                         return Ok(finish(res, contract, Vec::new()));
                     }
                     let t = GraphTarget::new(g);
                     let (mut res, mut un) =
                         run_tce_route(&t, "certified core refused: TCE fallback", hw, contract)?;
-                    res.full_draws = back_sample(plan, &res.draws, contract.seed);
-                    un.push(UnresolvedClaim {
-                        kind: ClaimKind::EvidenceBounds,
-                        requested: EvidenceTier::T1,
-                        reason: "certified core refused".into(),
-                    });
+                    back_sample(plan, &mut res, contract.seed)?;
+                    un.push(unresolved(
+                        ClaimKind::EvidenceBounds,
+                        EvidenceTier::T1,
+                        "certified core refused",
+                    ));
                     Ok(finish(res, contract, un))
                 }
-                Route::AutoHorizonSpdmp => Ok(finish(
-                    run_spdmp_route(&g, reason, contract),
-                    contract,
-                    Vec::new(),
-                )),
+                Route::AutoHorizonSpdmp => {
+                    let (res, un) = run_spdmp_route(&g, reason, contract);
+                    Ok(finish(res, contract, un))
+                }
                 Route::IltCsir(s) => {
                     let (res, un) = run_ilt_route(plan, s, reason, hw, contract)?;
                     Ok(finish(res, contract, un))
                 }
                 Route::Tce | Route::Sbi => {
-                    let t = GraphTarget::new(g);
-                    let (mut res, un) = run_tce_route(&t, reason, hw, contract)?;
-                    res.full_draws = back_sample(plan, &res.draws, contract.seed);
-                    let mut un = un;
+                    let (mut res, mut un) = if g.n_discrete() > 0 {
+                        run_mixed_route(plan, reason, hw, contract)?
+                    } else {
+                        let t = GraphTarget::new(g);
+                        let (mut res, un) = run_tce_route(&t, reason, hw, contract)?;
+                        back_sample(plan, &mut res, contract.seed)?;
+                        (res, un)
+                    };
+                    res.route = Route::Tce;
                     if contract.target_tier == RequestedTier::T1 {
-                        un.push(UnresolvedClaim {
-                            kind: ClaimKind::EvidenceBounds,
-                            requested: EvidenceTier::T1,
-                            reason: "IR enclosure not admitted by the certified cost law".into(),
-                        });
+                        let why = t1_admission(plan, contract)
+                            .err()
+                            .unwrap_or_else(|| "certified core not selected".into());
+                        un.push(unresolved(
+                            ClaimKind::EvidenceBounds,
+                            EvidenceTier::T1,
+                            why.clone(),
+                        ));
+                        un.push(unresolved(
+                            ClaimKind::TvBound(TvSubject::ReturnedDraws),
+                            EvidenceTier::T1,
+                            why,
+                        ));
                     }
                     Ok(finish(res, contract, un))
                 }
@@ -813,6 +1213,11 @@ pub fn infer_fast_approx(
     let _ = hw;
     contract.validate()?;
     let target: Arc<dyn Target> = match input {
+        ModelInput::Plan(p) if p.reduced().n_discrete() > 0 => {
+            return Err(VNextError::Unsupported(
+                "FastApprox on a plan with residual discrete coordinates".into(),
+            ));
+        }
         ModelInput::Plan(p) => Arc::new(GraphTarget::new(Arc::new(p.reduced().clone()))),
         ModelInput::Opaque(t) => Arc::clone(t),
         ModelInput::Spdmp(_) => {
@@ -952,4 +1357,155 @@ pub fn infer_sbi(
             "TailFlow-SBI trained on {n_train} simulations, {n_cal} calibration pairs"
         )],
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::num::HALF_LN_2PI;
+    use crate::target::FnTarget;
+    use crate::tce::proposal::GaussianProposal;
+    use numenomics_ir::graph::{Expr, FactorKind};
+
+    fn std_gaussian(d: usize) -> impl Target {
+        let lp =
+            move |x: &[f64]| -0.5 * x.iter().map(|v| v * v).sum::<f64>() - d as f64 * HALF_LN_2PI;
+        let g = move |x: &[f64], gr: &mut [f64]| {
+            for (o, v) in gr.iter_mut().zip(x) {
+                *o = -v;
+            }
+            -0.5 * x.iter().map(|v| v * v).sum::<f64>() - d as f64 * HALF_LN_2PI
+        };
+        FnTarget::new(d, lp, g).with_normalization(NormalizationProvenance::Exact)
+    }
+
+    fn hw() -> HardwareProfile {
+        HardwareProfile::multicore(1e-5, 2, 16, 1 << 16)
+    }
+
+    /// S1: islands starved of budget stop below `beta = 1` (an island that takes no step
+    /// reports `Z = 1`); no `T0` evidence may be published from them.
+    #[test]
+    fn evidence_needs_every_island_at_beta_one() {
+        let t = std_gaussian(2);
+        let contract = UserContract {
+            epsilon: 0.2,
+            budget_evals: 400,
+            target_tier: RequestedTier::T0,
+            seed: 11,
+            ..UserContract::default()
+        };
+        let mut cfg = TceConfig::new(contract.clone(), hw());
+        cfg.q0 = Some(Arc::new(GaussianProposal::isotropic(vec![3.0, 3.0], 1.0)));
+        cfg.force_depth = Some(2);
+        cfg.stationary = false;
+        cfg.coupled = false;
+        let out = run_tce(&t, &cfg).unwrap();
+        assert_eq!(out.smc_runs.len(), 2);
+        assert!(!out.evidence_complete);
+        assert!(out.smc_runs.iter().any(|r| !r.reached_beta_one));
+        assert!(out.log_z.is_finite(), "the bug needs a finite island mean");
+        let (res, un) = tce_result(&out, &t, "starved", &contract);
+        assert!(res.claim(ClaimKind::Evidence).is_none(), "{:?}", res.claims);
+        assert!(
+            un.iter()
+                .any(|u| u.kind == ClaimKind::Evidence && u.reason.contains("below beta = 1")),
+            "{un:?}"
+        );
+        assert!(!finish(res, &contract, un).is_completed());
+    }
+
+    /// S2: depth 0 reports a fresh production batch, independent of the pilot batch whose
+    /// weights select the depth.
+    #[test]
+    fn depth_zero_reports_a_fresh_production_batch() {
+        let t = std_gaussian(2);
+        let contract = UserContract {
+            epsilon: 0.1,
+            seed: 12,
+            ..UserContract::default()
+        };
+        let mut cfg = TceConfig::new(contract.clone(), hw());
+        cfg.q0 = Some(Arc::new(GaussianProposal::isotropic(vec![0.0, 0.0], 1.05)));
+        cfg.force_depth = Some(0);
+        cfg.stationary = false;
+        let out = run_tce(&t, &cfg).unwrap();
+        assert!(out.smc_runs.is_empty());
+        assert!(out.evidence_complete);
+        let prod = out.production_is.as_ref().expect("production batch");
+        assert_eq!(out.log_z.to_bits(), prod.log_z.to_bits());
+        assert_ne!(out.log_z.to_bits(), out.pilot_is.log_z.to_bits());
+        assert_eq!(prod.draws.len(), out.pilot_is.draws.len());
+        assert!(
+            prod.draws
+                .iter()
+                .zip(&out.pilot_is.draws)
+                .all(|(a, b)| a != b),
+            "production draws must come from disjoint substreams"
+        );
+        // ln Z = 0 for the normalized target.
+        assert!(out.log_z.abs() < 4.0 * out.log_z_se + 1e-3, "{}", out.log_z);
+        let (res, _) = tce_result(&out, &t, "depth 0", &contract);
+        let ev = res.claim(ClaimKind::Evidence).expect("T0 evidence");
+        assert_eq!(ev.value.to_bits(), prod.log_z.to_bits());
+    }
+
+    /// S11: only `DiracAtom` coordinates stick; barrier-only graphs are not routed to sticky
+    /// PDMP.
+    #[test]
+    fn stickiness_comes_from_dirac_atoms_only() {
+        let mut g = FactorGraph::new();
+        let mu = g.add_block("mu", VarType::Continuous, &[], false).unwrap();
+        let beta = g
+            .add_block("beta", VarType::DiracAtom { slab_scale: 1.0 }, &[2], false)
+            .unwrap();
+        g.add_factor(
+            "mu_prior",
+            FactorKind::Normal,
+            &[g.var(mu, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        for j in 0..2 {
+            g.add_factor(
+                format!("beta_prior[{j}]"),
+                FactorKind::Normal,
+                &[g.var(beta, j), Expr::c(0.0), Expr::c(1.0)],
+            )
+            .unwrap();
+        }
+        let t = IrStickyTarget::new(Arc::new(g));
+        let x = [0.0; 3];
+        assert_eq!(t.sticky_rate(0, &x), 0.0, "continuous mu has no atom");
+        assert_eq!(t.sticky_rate(1, &x), 1.0);
+        assert_eq!(t.sticky_rate(2, &x), 1.0);
+
+        // Barrier-only continuous graph: support-preserving continuous route, not SPDMP.
+        let mut b = FactorGraph::new();
+        let x = b.add_block("x", VarType::Continuous, &[], false).unwrap();
+        b.add_factor(
+            "x_prior",
+            FactorKind::Normal,
+            &[b.var(x, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        b.add_factor(
+            "barrier",
+            FactorKind::LogBarrier { n: 1.0 },
+            &[Expr::c(3.0) - b.var(x, 0)],
+        )
+        .unwrap();
+        let input = ModelInput::from_graph(&b, 256 << 20).unwrap();
+        let ModelInput::Plan(plan) = &input else {
+            unreachable!()
+        };
+        assert!(!plan.barriers.is_empty(), "barrier metadata present");
+        let dec = dispatch(&input, &hw(), &UserContract::default());
+        assert_eq!(dec.route, Route::Tce, "{dec:?}");
+        assert!(
+            IrStickyTarget::new(Arc::new(plan.reduced().clone()))
+                .kappa
+                .iter()
+                .all(|&k| k == 0.0)
+        );
+    }
 }

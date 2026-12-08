@@ -1,17 +1,21 @@
-//! Exact ordered-cutpoint prefix integration (Astra A3).
+//! Ordered-cutpoint prefix integration (Astra A3).
 //!
 //! When `L >= 2` consecutive interior ordinal categories are empty, the `m = L - 1`
 //! cutpoints strictly between them appear in no likelihood term; only their priors and the
-//! ordering constraint `lo < s_1 < ... < s_m < hi` remain. They integrate out exactly via the
-//! forward prefix recursion
+//! ordering constraint `lo < s_1 < ... < s_m < hi` remain. The Stage-0 planner eliminates
+//! such a run only when every interior cutpoint is **flat** (no prior factor): then the
+//! marginal is the closed form `(hi - lo)^m / m!` and restoration draws exact uniform order
+//! statistics. A spec with weights (constructed outside the planner) is evaluated
+//! numerically — not exactly — via the forward prefix recursion
 //!
 //! ```text
 //! H_0 = 1,   H_j(t) = \int_lo^t w_j(s) H_{j-1}(s) ds,   marginal = H_m(hi),
 //! ```
 //!
-//! evaluated on a stable piecewise Chebyshev–Lobatto representation with a spectral
-//! cumulative-integration matrix. Backward restoration samples `s_m ~ w_m H_{m-1}` on
-//! `(lo, hi)`, then `s_j ~ w_j H_{j-1}` on `(lo, s_{j+1})`, by exact CDF inversion of `H_j`.
+//! evaluated on a piecewise Chebyshev–Lobatto representation with a spectral
+//! cumulative-integration matrix (fixed panels: a quadrature error, not round-off).
+//! Its backward restoration samples `s_m ~ w_m H_{m-1}` on `(lo, hi)`, then
+//! `s_j ~ w_j H_{j-1}` on `(lo, s_{j+1})`, by bisection on the interpolated `H_j`.
 
 use core::f64::consts::PI;
 
@@ -263,7 +267,8 @@ pub fn prefix_uniform_log_volume(width: f64, m: usize) -> f64 {
     (m as f64) * width.ln() - ln_fact
 }
 
-/// Exact marginal `ln H_m(hi)`.
+/// Marginal `ln H_m(hi)`: exact for flat specs (the only ones the planner builds),
+/// fixed-panel quadrature otherwise.
 ///
 /// Uses the closed-form `(hi - lo)^m / m!` fast path (`OrdinalAndWalls.prefix_uniform`) when
 /// all interior cutpoints have flat/uniform weights, bypassing Chebyshev–Lobatto quadrature.
@@ -320,7 +325,8 @@ fn eval_level(pre: &Prefix<f64>, rule: &ChebRule, level: usize, s: f64) -> f64 {
     rule.interpolate(&pre.h[level][q * (n + 1)..(q + 1) * (n + 1)], x)
 }
 
-/// Exact backward restoration of the integrated cutpoints given the bounds.
+/// Backward restoration of the integrated cutpoints given the bounds (exact for flat specs,
+/// the only ones the planner builds; interpolated CDF inversion otherwise).
 ///
 /// Uses the exact analytic inverse CDF `c_j = lo + (upper - lo) * U^{1/(j+1)}` when all
 /// interior cutpoints have flat/uniform weights (`OrdinalAndWalls.prefix_uniform`).

@@ -7,9 +7,13 @@
 //!   possible, and
 //! * **common-random-number HMC** (same momentum, same uniform), which contracts the pair.
 //!
-//! Each marginal chain is a `pi`-invariant mixture kernel, so
-//! `H_{k:m} = MCMC_{k:m} + sum_{t=k+L}^{tau-1} min(1, ceil((t-k)/L)/(m-k+1)) (h(X_t) - h(Y_{t-L}))`
-//! is an **unbiased** estimator of `E_pi[h]` for every pair, and
+//! Each marginal chain is a `pi`-invariant mixture kernel, so the time average
+//! `H_{k:m} = (m-k+1)^{-1} sum_{l=k}^{m} H_l` of the lag-`L` estimators
+//! `H_l = h(X_l) + sum_{j>=1} (h(X_{l+jL}) - h(Y_{l+(j-1)L}))` is an **unbiased** estimator of
+//! `E_pi[h]` for every pair. The difference at time `t` enters `H_l` iff `t - l` is a
+//! positive multiple of `L`, so
+//! `H_{k:m} = MCMC_{k:m} + sum_{t=k+L}^{tau-1} c(t) / (m-k+1) (h(X_t) - h(Y_{t-L}))` with
+//! `c(t) = #{l in [k, m] : l <= t - L, L | t - l}` ([`bias_correction_weight`]); and
 //! `TV(pi_t, pi) <= E[max(0, ceil((tau - L - t) / L))]`.
 //!
 //! Pairs that hit the iteration cap are kept as [`CoupledPairState`]s (censored) and can be
@@ -277,6 +281,23 @@ fn coupled_step(
     }
 }
 
+/// Weight `c(t) / (m - k + 1)` of the difference `h(X_t) - h(Y_{t-L})` in `H_{k:m}`, where
+/// `c(t) = #{l in [k, m] : l <= t - L, L | t - l}` counts the lag-`L` estimators `H_l` that
+/// contain it (Jacob, O'Leary & Atchadé 2020 time average; Biswas, Jacob & Vanetti 2019 lag).
+/// Writing `l = t - jL`: `j` runs over `[max(1, ceil((t - m) / L)), floor((t - k) / L)]`.
+/// For `L = 1` this is `min(t - k, m - k + 1)`; for `L > 1` only the residue class of `t`
+/// mod `L` contributes, so the weight saturates near `1 / L`, not at `1`.
+pub fn bias_correction_weight(t: usize, k: usize, m: usize, lag: usize) -> f64 {
+    let lag = lag.max(1);
+    if t < k + lag || m < k {
+        return 0.0;
+    }
+    let j_max = (t - k) / lag;
+    let j_min = if t > m { (t - m).div_ceil(lag) } else { 0 }.max(1);
+    let count = (j_max + 1).saturating_sub(j_min);
+    count as f64 / (m - k + 1) as f64
+}
+
 fn accumulate(st: &mut CoupledPairState, cfg: &CoupledConfig) {
     let t = st.t;
     if (cfg.k..=cfg.m).contains(&t) {
@@ -284,9 +305,8 @@ fn accumulate(st: &mut CoupledPairState, cfg: &CoupledConfig) {
             *s += v;
         }
     }
-    if st.tau.is_none() && t >= cfg.k + cfg.lag && t >= cfg.lag {
-        let w = ((t - cfg.k) as f64 / cfg.lag as f64).ceil() / (cfg.m - cfg.k + 1) as f64;
-        let w = w.min(1.0);
+    if st.tau.is_none() && t >= cfg.k + cfg.lag {
+        let w = bias_correction_weight(t, cfg.k, cfg.m, cfg.lag);
         let hx = h(&st.x.x);
         let hy = h(&st.y.x);
         for j in 0..hx.len() {
@@ -418,6 +438,110 @@ impl From<&CoupledResult> for MeetingSummary {
             lag: r.lag,
             meeting_times: r.meeting_times.clone(),
             n_censored: r.n_censored,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::float_cmp
+)]
+mod tests {
+    use super::bias_correction_weight;
+
+    /// `c(t)` by enumerating the `H_l` that contain the time-`t` difference.
+    fn brute_count(t: usize, k: usize, m: usize, lag: usize) -> usize {
+        (k..=m)
+            .filter(|&l| l + lag <= t && (t - l).is_multiple_of(lag))
+            .count()
+    }
+
+    #[test]
+    fn weight_matches_enumeration_of_lag_estimators() {
+        for lag in 1..=4 {
+            for k in 0..6 {
+                for m in k..k + 12 {
+                    for t in 0..m + 6 * lag + 4 {
+                        let want = brute_count(t, k, m, lag) as f64 / (m - k + 1) as f64;
+                        assert_eq!(
+                            bias_correction_weight(t, k, m, lag),
+                            want,
+                            "t {t} k {k} m {m} L {lag}"
+                        );
+                    }
+                }
+            }
+        }
+        // k = 4, m = 40, L = 2: t = 8 is in H_4 and H_6 (2 terms); t = 9 is in H_5 and
+        // H_7 (2 terms, the former `ceil((t - k) / L)` counted 3); far past m the weight
+        // saturates at 19 / 37 or 18 / 37 (~1 / L), the former formula at 1.
+        assert_eq!(bias_correction_weight(8, 4, 40, 2), 2.0 / 37.0);
+        assert_eq!(bias_correction_weight(9, 4, 40, 2), 2.0 / 37.0);
+        assert_eq!(bias_correction_weight(200, 4, 40, 2), 19.0 / 37.0);
+        assert_eq!(bias_correction_weight(201, 4, 40, 2), 18.0 / 37.0);
+        assert_eq!(bias_correction_weight(9, 4, 40, 3), 1.0 / 37.0);
+    }
+
+    /// Single-sum estimator == `(m-k+1)^{-1} sum_l H_l` pathwise, for arbitrary paths.
+    #[test]
+    fn single_sum_equals_time_averaged_lag_estimators() {
+        let (k, m, tau) = (4usize, 40usize, 97usize);
+        for lag in 1..=3 {
+            // Arbitrary deterministic paths up to the meeting time.
+            let x: Vec<f64> = (0..tau + 5 * lag)
+                .map(|t| ((t * 7919 + 13) % 101) as f64 / 17.0 - 2.0)
+                .collect();
+            // (Only `Y_s` with `s + L < tau` enters either side.)
+            let y: Vec<f64> = (0..tau)
+                .map(|s| ((s * 104_729 + 7) % 89) as f64 / 13.0 - 3.0)
+                .collect();
+            let n = (m - k + 1) as f64;
+            let mut single = (k..=m).map(|l| x[l]).sum::<f64>() / n;
+            for t in k + lag..tau {
+                single += bias_correction_weight(t, k, m, lag) * (x[t] - y[t - lag]);
+            }
+            let mut averaged = 0.0;
+            for l in k..=m {
+                let mut h_l = x[l];
+                let mut j = 1;
+                while l + j * lag < tau {
+                    h_l += x[l + j * lag] - y[l + (j - 1) * lag];
+                    j += 1;
+                }
+                averaged += h_l / n;
+            }
+            assert!(
+                (single - averaged).abs() < 1e-12,
+                "L = {lag}: {single} vs {averaged}"
+            );
+        }
+    }
+
+    /// Unbiasedness identity in expectation: with marginal means `a_t -> a_inf` and no
+    /// meeting, `MCMC + sum_t w(t) (a_t - a_{t-L})` telescopes to `a_inf` exactly.
+    #[test]
+    fn weights_telescope_to_the_stationary_mean() {
+        let a = |t: usize| 3.0 - 2.0 * 0.8f64.powi(t as i32) + 0.5 * (-0.6f64).powi(t as i32);
+        let (k, m) = (4usize, 40usize);
+        for lag in 1..=3 {
+            let n = (m - k + 1) as f64;
+            let mut est = (k..=m).map(a).sum::<f64>() / n;
+            for t in k + lag..4000 {
+                est += bias_correction_weight(t, k, m, lag) * (a(t) - a(t - lag));
+            }
+            assert!((est - 3.0).abs() < 1e-12, "L = {lag}: {est}");
+            // The former weight `min(1, ceil((t - k) / L) / (m - k + 1))` is biased for L > 1.
+            let mut old = (k..=m).map(a).sum::<f64>() / n;
+            for t in k + lag..4000 {
+                let w = (((t - k) as f64 / lag as f64).ceil() / n).min(1.0);
+                old += w * (a(t) - a(t - lag));
+            }
+            if lag > 1 {
+                assert!((old - 3.0).abs() > 1e-3, "L = {lag}: old {old}");
+            }
         }
     }
 }

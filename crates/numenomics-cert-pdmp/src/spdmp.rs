@@ -424,8 +424,14 @@ pub struct SpdmpResult {
     pub posterior_means: Vec<f64>,
     /// Posterior second moments `E[x_i^2]` (empty if `track_moments == false`).
     pub posterior_second_moments: Vec<f64>,
-    /// Final simulation clock reached.
+    /// Final simulation clock reached (equals `simulated_time`; `< config.total_time` when
+    /// `budget_exhausted == true`).
     pub final_time: f64,
+    /// Actual simulated PDMP time reached (stops at the last processed event when `max_events`
+    /// is exhausted rather than extrapolating).
+    pub simulated_time: f64,
+    /// Whether the event cap `config.max_events` was exhausted before reaching `config.total_time`.
+    pub budget_exhausted: bool,
     /// Total heap events processed.
     pub n_events: u64,
     /// Accepted reflections.
@@ -545,15 +551,16 @@ impl EngineState {
 
     fn finish(
         mut self,
-        total_time: f64,
+        simulated_time: f64,
+        budget_exhausted: bool,
         final_delta: f64,
         trace: Vec<(f64, usize, u8)>,
     ) -> SpdmpResult {
         let d = self.x.len();
         for i in 0..d {
-            self.sync_coord(i, total_time);
+            self.sync_coord(i, simulated_time);
         }
-        let eff_t = (total_time - self.burnin_time).max(1e-12);
+        let eff_t = (simulated_time - self.burnin_time).max(1e-12);
         let (inclusion_probs, posterior_means, posterior_second_moments) = if self.track_moments {
             let inc = self.sum_active_t.iter().map(|&t| t / eff_t).collect();
             let mean = self.sum_x.iter().map(|&s| s / eff_t).collect();
@@ -568,7 +575,9 @@ impl EngineState {
             inclusion_probs,
             posterior_means,
             posterior_second_moments,
-            final_time: total_time,
+            final_time: simulated_time,
+            simulated_time,
+            budget_exhausted,
             n_events: self.n_events,
             n_reflections: self.n_reflections,
             n_sticks: self.n_sticks,
@@ -808,15 +817,20 @@ pub fn run_sequential_sticky_zigzag<O: SpdmpOracle>(
     }
 
     let mut neighbors_buf = Vec::with_capacity(16);
+    let mut last_event_time = 0.0_f64;
+    let mut reached_total_time = false;
 
     while state.n_events < config.max_events {
         let Some((coord, t_ev, kind)) = state.heap.peek() else {
+            reached_total_time = true;
             break;
         };
         if !t_ev.is_finite() || t_ev > config.total_time {
+            reached_total_time = true;
             break;
         }
 
+        last_event_time = t_ev;
         state.n_events += 1;
         if config.record_trace {
             trace.push((t_ev, coord, kind as u8));
@@ -897,7 +911,13 @@ pub fn run_sequential_sticky_zigzag<O: SpdmpOracle>(
         }
     }
 
-    state.finish(config.total_time, 0.0, trace)
+    let budget_exhausted = !reached_total_time;
+    let simulated_time = if budget_exhausted {
+        last_event_time
+    } else {
+        config.total_time
+    };
+    state.finish(simulated_time, budget_exhausted, 0.0, trace)
 }
 
 #[inline]
@@ -980,12 +1000,16 @@ pub fn run_windowed_parallel_sticky_zigzag<O: SpdmpOracle>(
 
     // Pre-collect candidates in [t_base, t_base + delta]
     let mut candidates: Vec<(f64, usize, EventKind)> = Vec::with_capacity(256);
+    let mut last_event_time = 0.0_f64;
+    let mut reached_total_time = false;
 
     while state.n_events < config.max_events {
         let Some((_, t_min, _)) = state.heap.peek() else {
+            reached_total_time = true;
             break;
         };
         if !t_min.is_finite() || t_min > config.total_time {
+            reached_total_time = true;
             break;
         }
         let t_win_end = (t_min + delta).min(config.total_time);
@@ -1106,6 +1130,7 @@ pub fn run_windowed_parallel_sticky_zigzag<O: SpdmpOracle>(
             let coord = outcome.coord;
             let t_ev = outcome.t_now;
             t_last_ev = t_ev;
+            last_event_time = t_ev;
             state.n_events += 1;
             if config.record_trace {
                 trace.push((t_ev, coord, outcome.kind as u8));
@@ -1179,7 +1204,13 @@ pub fn run_windowed_parallel_sticky_zigzag<O: SpdmpOracle>(
         }
     }
 
-    state.finish(config.total_time, delta, trace)
+    let budget_exhausted = !reached_total_time;
+    let simulated_time = if budget_exhausted {
+        last_event_time
+    } else {
+        config.total_time
+    };
+    state.finish(simulated_time, budget_exhausted, delta, trace)
 }
 
 // ============================================================================
@@ -1734,8 +1765,13 @@ impl Default for StickyBpsConfig {
 /// Result of [`run_sticky_bps`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StickyBpsResult {
-    /// Final state `x(T)`.
+    /// Final state `x(simulated_time)`.
     pub final_x: Vec<f64>,
+    /// Actual simulated time reached (stops at the last processed event when `max_events`
+    /// is exhausted rather than extrapolating to `config.total_time`).
+    pub simulated_time: f64,
+    /// Whether the event cap `config.max_events` was exhausted before reaching `config.total_time`.
+    pub budget_exhausted: bool,
     /// Posterior inclusion probabilities `Pr(x_i != 0)`.
     pub inclusion_probs: Vec<f64>,
     /// Posterior means `E[x_i]`.
@@ -1806,12 +1842,14 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
     let mut n_refreshes = 0_u64;
     let mut n_sticks = 0_u64;
     let mut n_unsticks = 0_u64;
+    let mut reached_total_time = false;
 
     while n_events < config.max_events {
         let heap_top = heap.peek();
         let t_stick = heap_top.map_or(f64::INFINITY, |(_, t, _)| t);
         let t_next = t_stick.min(t_refl).min(t_refresh);
         if !t_next.is_finite() || t_next > config.total_time {
+            reached_total_time = true;
             break;
         }
         n_events += 1;
@@ -1860,8 +1898,11 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
                     }
                 }
                 EventKind::Unstick => {
+                    // Exact flux-weighted release velocity p(v) proportional to |v| * phi(v):
+                    // symmetric two-sided Rayleigh(1) with |v| = sqrt(2 * Exp(1)).
                     x[coord] = 0.0;
-                    v[coord] = rng.normal_f64();
+                    let sign = if rng.uniform_f64() < 0.5 { 1.0 } else { -1.0 };
+                    v[coord] = sign * (-2.0 * rng.uniform_f64().ln()).sqrt();
                     n_unsticks += 1;
                     heap.update(coord, f64::INFINITY, EventKind::HitZero);
                 }
@@ -1921,29 +1962,37 @@ pub fn run_sticky_bps<T: StickyBpsTarget>(target: &T, config: &StickyBpsConfig) 
         t_refl = t_now + bound.sample_time(-rng.uniform_f64().ln()).min(horizon);
     }
 
-    // Final advance to config.total_time
-    let dt = config.total_time - t_now;
-    if dt > 0.0 {
-        let ta = t_now.max(config.burnin_time);
-        let dt_eff = (config.total_time - ta).max(0.0);
-        let s_off = (ta - t_now).max(0.0);
-        for i in 0..d {
-            let xa = x[i] + v[i] * s_off;
-            let xb = x[i] + v[i] * dt;
-            if dt_eff > 0.0 {
-                if v[i] != 0.0 || x[i] != 0.0 {
-                    sum_active_t[i] += dt_eff;
+    let budget_exhausted = !reached_total_time;
+    let simulated_time = if budget_exhausted {
+        t_now
+    } else {
+        // Final advance to config.total_time (safe: no event occurs in (t_now, total_time])
+        let dt = config.total_time - t_now;
+        if dt > 0.0 {
+            let ta = t_now.max(config.burnin_time);
+            let dt_eff = (config.total_time - ta).max(0.0);
+            let s_off = (ta - t_now).max(0.0);
+            for i in 0..d {
+                let xa = x[i] + v[i] * s_off;
+                let xb = x[i] + v[i] * dt;
+                if dt_eff > 0.0 {
+                    if v[i] != 0.0 || x[i] != 0.0 {
+                        sum_active_t[i] += dt_eff;
+                    }
+                    sum_x[i] += dt_eff * 0.5 * (xa + xb);
+                    sum_x2[i] += (dt_eff / 3.0) * (xa * xa + xa * xb + xb * xb);
                 }
-                sum_x[i] += dt_eff * 0.5 * (xa + xb);
-                sum_x2[i] += (dt_eff / 3.0) * (xa * xa + xa * xb + xb * xb);
+                x[i] = xb;
             }
-            x[i] = xb;
         }
-    }
+        config.total_time
+    };
 
-    let eff_t = (config.total_time - config.burnin_time).max(1e-12);
+    let eff_t = (simulated_time - config.burnin_time).max(1e-12);
     StickyBpsResult {
         final_x: x,
+        simulated_time,
+        budget_exhausted,
         inclusion_probs: sum_active_t.iter().map(|&t| t / eff_t).collect(),
         posterior_means: sum_x.iter().map(|&s| s / eff_t).collect(),
         posterior_second_moments: sum_x2.iter().map(|&s| s / eff_t).collect(),

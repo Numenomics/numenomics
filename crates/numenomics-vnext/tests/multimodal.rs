@@ -13,7 +13,8 @@ use numenomics_vnext::UserContract;
 use numenomics_vnext::laws::RequestedTier;
 use numenomics_vnext::num::{HALF_LN_2PI, logsumexp};
 use numenomics_vnext::target::{FnTarget, Target};
-use numenomics_vnext::tce::{TceConfig, run_tce};
+use numenomics_vnext::tce::proposal::GaussianProposal;
+use numenomics_vnext::tce::{Readout, TceConfig, run_tce};
 
 /// `|x - (m, 0)|^2 / 2`.
 fn half_sq(x: &[f64], m: f64) -> f64 {
@@ -79,6 +80,15 @@ fn multimodal_tce_stategraph_and_coupled_hmc() {
         (w_plus - truth).abs() < tol_w,
         "mode weight {w_plus} vs {truth} (tol {tol_w})"
     );
+    assert!(out.evidence_complete);
+    // The *public* readout carries the same mode masses.
+    let w_pub = out.draws.iter().filter(|x| x[0] > 0.0).count() as f64 / out.draws.len() as f64;
+    assert!(
+        (w_pub - truth).abs() < tol_w,
+        "public mode weight {w_pub} vs {truth} ({:?}, tol {tol_w})",
+        out.readout
+    );
+    assert!(out.readout != Readout::Stationary || out.stationary_consistent == Some(true));
     // StateGraph: holonomy chi^2 calibrated (not rejected at a strict level).
     let gls = out.gls.as_ref().expect("state graph");
     assert!(gls.dof >= 1);
@@ -113,4 +123,76 @@ fn multimodal_tce_stategraph_and_coupled_hmc() {
     let tv_late = c.tv_bound(c.meeting_times.iter().copied().max().unwrap_or(0));
     assert!(tv_late <= tv0 && tv_late == 0.0);
     let _ = Arc::new(0);
+}
+
+/// `0.3 N((-5, 0), I) + 0.7 N((5, 0), I)`, `ln Z = 0` (barrier `e^{-12.5}`: HMC never crosses).
+fn separated() -> impl Target {
+    let parts = |x: &[f64]| {
+        [
+            0.3f64.ln() - half_sq(x, -5.0),
+            0.7f64.ln() - half_sq(x, 5.0),
+        ]
+    };
+    let lp = move |x: &[f64]| logsumexp(&parts(x)) - 2.0 * HALF_LN_2PI;
+    let g = move |x: &[f64], gr: &mut [f64]| {
+        let [a, b] = parts(x);
+        let l = logsumexp(&[a, b]);
+        let (ra, rb) = ((a - l).exp(), (b - l).exp());
+        gr[0] = ra * (-(x[0] + 5.0)) + rb * (-(x[0] - 5.0));
+        gr[1] = -x[1];
+        l - 2.0 * HALF_LN_2PI
+    };
+    FnTarget::new(2, lp, g).with_normalization(NormalizationProvenance::Exact)
+}
+
+/// S4: stationary chains seeded from a few ensemble rows stay in their basins; the public
+/// draws and means must still carry the SMC ensemble's mode masses (0.3 / 0.7), not the seed
+/// allocation.
+#[test]
+fn separated_modes_public_readout_keeps_mode_masses() {
+    let contract = UserContract {
+        epsilon: 0.05,
+        // Stuck chains never pass nested R-hat: cap the continuation's budget.
+        budget_evals: 300_000,
+        seed: 405,
+        ..UserContract::default()
+    };
+    let mut cfg = TceConfig::new(contract, hardware());
+    cfg.q0 = Some(Arc::new(GaussianProposal::isotropic(vec![0.0, 0.0], 5.0)));
+    cfg.force_depth = Some(1);
+    let out = run_tce(&separated(), &cfg).unwrap();
+    assert!(out.evidence_complete);
+    let n_eff = (out
+        .smc_runs
+        .iter()
+        .map(|r| r.particles.len())
+        .sum::<usize>()
+        / numenomics_vnext::tce::WASTE_FREE_STEPS) as f64;
+    let tol = 4.0 * (0.21 / n_eff).sqrt() + 0.02;
+    let w_smc = out
+        .smc_runs
+        .iter()
+        .flat_map(|r| r.particles.iter())
+        .filter(|p| p.x[0] > 0.0)
+        .count() as f64
+        / (n_eff * numenomics_vnext::tce::WASTE_FREE_STEPS as f64);
+    assert!(
+        (w_smc - 0.7).abs() < tol,
+        "SMC mode weight {w_smc} (tol {tol})"
+    );
+    let w_pub = out.draws.iter().filter(|x| x[0] > 0.0).count() as f64 / out.draws.len() as f64;
+    assert!(
+        (w_pub - 0.7).abs() < tol,
+        "public mode weight {w_pub} ({:?}, consistent {:?}, tol {tol})",
+        out.readout,
+        out.stationary_consistent
+    );
+    // E[x0] = 0.7 * 5 - 0.3 * 5 = 2; sd(x0) = sqrt(1 + 100 * 0.21).
+    let tol_m = 4.0 * (22.0 / n_eff).sqrt() + 0.05;
+    assert!(
+        (out.mean[0] - 2.0).abs() < tol_m,
+        "public mean {} (tol {tol_m})",
+        out.mean[0]
+    );
+    assert!(out.readout != Readout::Stationary || out.stationary_consistent == Some(true));
 }

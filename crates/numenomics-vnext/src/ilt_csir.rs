@@ -729,9 +729,12 @@ struct ChainState<'a> {
     eps: Vec<Vec<f64>>,
     hmc_blocks: Vec<usize>,
     chi2: Vec<f64>,
+    /// Per-block CSIR size `K_i`: adapted during warmup, **frozen** for production (the
+    /// production kernel must not depend on the chain's own history).
     ks: Vec<usize>,
     /// Cached per-block incumbent target log-density from the previous CSIR step (`F-1`).
-    /// Valid whenever `phi` did not change (e.g. HMC rejected the proposal).
+    /// Valid whenever `phi` did not change (e.g. HMC rejected the proposal); in production
+    /// it only saves re-evaluating the incumbent at the frozen `K_i`.
     incumbent_lp: Vec<Option<f64>>,
     da: DualAveraging,
     metric: Metric,
@@ -965,14 +968,19 @@ impl<'a> ChainState<'a> {
                     GaussianProposal::from_chol(mean, a.scaled_chol(&sc_now[i])),
                     CSIR_PROPOSAL_DOF,
                 ));
-                let c_phi = l as f64 * s.grad_cost;
                 let cached = incumbent_lp[i];
-                ks[i] = optimal_sir_k_with_cache(
-                    chi2[i],
-                    c_phi / (nb as f64 * b.cost),
-                    cached.is_some(),
-                )
-                .max(2);
+                if !prod {
+                    // Warmup only: the square-root allocation law sets `K_i` from the running
+                    // chi^2, this iteration's trajectory cost and the cache state. The value of
+                    // the last warmup iteration is frozen for production.
+                    let c_phi = l as f64 * s.grad_cost;
+                    ks[i] = optimal_sir_k_with_cache(
+                        chi2[i],
+                        c_phi / (nb as f64 * b.cost),
+                        cached.is_some(),
+                    )
+                    .max(2);
+                }
                 let incumbent = x_of(theta, i);
                 let th_ref: &[f64] = theta;
                 let mut crng = sampling::stream(
@@ -999,7 +1007,7 @@ impl<'a> ChainState<'a> {
                     &mut crng,
                 );
                 if let Ok(r) = res {
-                    if r.chi2_hat.is_finite() {
+                    if !prod && r.chi2_hat.is_finite() {
                         // Exponential smoothing over iterations (running estimate of chi^2_i).
                         chi2[i] = 0.9 * chi2[i] + 0.1 * r.chi2_hat;
                     }
@@ -1180,4 +1188,75 @@ pub fn run_ilt(
         csir_accept: states.iter().map(|r| r.out.csir_acc).sum::<f64>() / csir_n.max(1) as f64,
         chains: states.into_iter().map(|r| r.out.draws).collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_ir::{PlannerConfig, compile};
+
+    /// `mu ~ N(0, 2)`, `x_j ~ N(mu, 1)`, `y_jk ~ t_3(x_j, 1)`: a non-conjugate plate.
+    fn plate_graph() -> Arc<FactorGraph> {
+        let n_groups = 4;
+        let mut g = FactorGraph::new();
+        let mu = g.add_block("mu", VarType::Continuous, &[], false).unwrap();
+        let x = g
+            .add_block("x", VarType::Continuous, &[n_groups], true)
+            .unwrap();
+        g.add_factor(
+            "mu_prior",
+            FactorKind::Normal,
+            &[g.var(mu, 0), Expr::c(0.0), Expr::c(2.0)],
+        )
+        .unwrap();
+        for j in 0..n_groups {
+            g.add_factor(
+                format!("x[{j}]"),
+                FactorKind::Normal,
+                &[g.var(x, j), g.var(mu, 0), Expr::c(1.0)],
+            )
+            .unwrap();
+            for k in 0..3 {
+                let y = (j as f64) * 0.7 - 1.0 + 0.3 * f64::from(k);
+                g.add_factor(
+                    format!("y[{j},{k}]"),
+                    FactorKind::StudentT,
+                    &[Expr::c(y), Expr::c(3.0), g.var(x, j), Expr::c(1.0)],
+                )
+                .unwrap();
+            }
+        }
+        let plan = compile(&g, &PlannerConfig::default()).unwrap();
+        Arc::new(plan.reduced().clone())
+    }
+
+    /// S14: `K_i` is frozen at the end of warmup — production iterations (whatever the HMC
+    /// outcome, cache state, trajectory length or CSIR weights) never change it.
+    #[test]
+    fn csir_k_is_frozen_for_production() {
+        let s = IltStructure::from_plates(plate_graph()).unwrap();
+        let cfg = IltConfig {
+            sampler: IltSampler::A,
+            chains: 1,
+            n_warmup: 60,
+            n_draws: 80,
+            max_draws: 80,
+            newton_steps: 8,
+            n_req: 10,
+            seed: 14,
+        };
+        let init = vec![0.0; s.dim()];
+        let mut st = ChainState::new(&s, &init, &cfg, 0).unwrap();
+        st.advance(cfg.n_warmup);
+        let frozen = st.ks.clone();
+        let csir_blocks = (0..s.blocks.len())
+            .filter(|i| !st.hmc_blocks.contains(i))
+            .count();
+        for it in 0..cfg.n_draws {
+            st.advance(1);
+            assert_eq!(st.ks, frozen, "K changed at production iteration {it}");
+        }
+        assert_eq!(st.out.draws.len(), cfg.n_draws);
+        assert_eq!(st.out.csir_n, csir_blocks * cfg.n_draws);
+    }
 }

@@ -27,6 +27,18 @@ pub enum RequestedTier {
     T2,
 }
 
+/// Domain a `T1` request may be certified on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CertifiedScope {
+    /// Claims about the full posterior: the certified core runs only on a box whose exterior
+    /// mass has a verified ceiling `u_ext` (otherwise the `T1` claims stay unresolved).
+    #[default]
+    FullSpace,
+    /// Explicit opt-in to claims about `p(. | theta in Omega)` on the dispatcher's Laplace
+    /// box `Omega` (exterior mass neither bounded nor included).
+    BoxConditional,
+}
+
 /// User prices: the only free inputs of the control laws (class `P`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserContract {
@@ -42,6 +54,9 @@ pub struct UserContract {
     pub memory_bytes: usize,
     /// Requested evidence tier.
     pub target_tier: RequestedTier,
+    /// Domain of `T1` certified claims (default: full space).
+    #[serde(default)]
+    pub certified_scope: CertifiedScope,
     /// Root `Philox-4x32-10` seed.
     pub seed: u64,
 }
@@ -54,6 +69,7 @@ impl Default for UserContract {
             budget_evals: 5_000_000,
             memory_bytes: 256 << 20,
             target_tier: RequestedTier::T2,
+            certified_scope: CertifiedScope::FullSpace,
             seed: 0x5EED_0001,
         }
     }

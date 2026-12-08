@@ -586,3 +586,207 @@ fn free_width_profiler_returns_valid_curve_and_finite_optimal_width() {
     let wide = select_kernel_by_wall_clock(256, 4, 2e-4, 0.02, 0.80, 400.0, 16.0, 0.05, 64.0, 0.08);
     assert_eq!(wide, VnextKernelChoice::CheesHmc);
 }
+
+// ============================================================================
+// 8. S19: Conditional Block CSIR Unbiased Evidence (Exclude Stationary Slot 0)
+// ============================================================================
+
+#[test]
+fn s19_conditional_block_csir_excludes_incumbent_from_evidence_estimate() {
+    // High-chi2 proposal vs N(0, 1) target with exact Z = 1.0:
+    // If slot 0 (stationary incumbent x_0 ~ N(0, 1)) were erroneously included in Z_hat,
+    // E[w_0] = 1 + chi2(pi || q) >> 1 would bias Z_hat strongly upward for small K = 4!
+    let n_blocks = 2000;
+    let block_dim = 1;
+    let n_candidates = 4; // Small K amplifies any incumbent inclusion bias!
+
+    // Target: N(0, 1), Proposal: N(1.2, 1.4^2) (shifted so chi2(pi || q) is large).
+    let prop_mu = 1.2_f64;
+    let prop_sd = 1.4_f64;
+    let cfg = BlockCsirSoaConfig {
+        n_blocks,
+        n_candidates,
+        block_dim,
+        proposal_means: vec![prop_mu; n_blocks],
+        proposal_stds: vec![prop_sd; n_blocks],
+        seed: 1919,
+        step_idx: 0,
+    };
+    let half_ln_2pi = 0.918_938_533_204_672_7;
+    let eval_logp = |_block_i: usize, flat_idx: usize, proposals: &SoaParticleBuffer| -> f64 {
+        let x = proposals.get(0, flat_idx);
+        -0.5 * x * x - half_ln_2pi
+    };
+
+    // Construct an incumbent buffer with huge target weight (stationary draws concentrated at 0).
+    let mut incumbent = SoaParticleBuffer::with_default_align(1, n_blocks).expect("incumbent");
+    for i in 0..n_blocks {
+        // Put incumbent right at the target mode x = 0 where w_0 = p(0)/q(0) ~ 2.02 >> 1.0!
+        // With K = 4, including slot 0 would shift E[Z_hat] to (2.02 + 3*1.0)/4 = 1.255!
+        incumbent.set(0, i, 0.0);
+    }
+
+    let cond = run_batched_block_csir_soa(&cfg, Some(&incumbent), eval_logp)
+        .expect("Conditional CSIR should succeed");
+    #[allow(clippy::cast_precision_loss)]
+    let mean_z_hat: f64 =
+        cond.block_log_z.iter().map(|&lz| lz.exp()).sum::<f64>() / (n_blocks as f64);
+    assert!(
+        (mean_z_hat - 1.0).abs() < 0.06,
+        "S19: conditional CSIR mean Z_hat={mean_z_hat:.4} is biased (expected ~1.0; incumbent-contaminated would be ~1.25)"
+    );
+}
+
+// ============================================================================
+// 9. S18: Real Vulkan/Lavapipe WGSL Device Execution Parity Against CPU SoA
+// ============================================================================
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::cast_possible_truncation
+)]
+fn s18_wgpu_device_execution_parity_against_cpu_soa() {
+    use numenomics_gpu::vnext_soa::run_batched_block_csir_wgpu_reduction;
+
+    let report = validate_vnext_wgsl_shaders().expect("WGSL shaders must validate");
+    assert!(
+        report.wgpu_compiled,
+        "S18: expected Vulkan/Lavapipe adapter to compile WGSL shaders (got {})",
+        report.adapter_name
+    );
+
+    // 1. Anisotropic Gaussian: compare real Vulkan device execution (MixedFp32ForcesDoubleFloatMh)
+    //    against CPU Fp64 reference.
+    let gauss = AnisotropicGaussianTarget {
+        mean: vec![-1.0, 0.5, 2.0, -0.25],
+        inv_var: vec![1.0, 2.0, 0.5, 4.0],
+    };
+    let n_particles = 256;
+    let mut q_gpu = SoaParticleBuffer::with_default_align(4, n_particles).expect("q_gpu");
+    let mut p_gpu = SoaParticleBuffer::with_default_align(4, n_particles).expect("p_gpu");
+    let mut q_cpu = q_gpu.clone();
+    let mut p_cpu = p_gpu.clone();
+
+    let cfg_gpu = CheesHmcSoaConfig {
+        n_steps: 160,
+        n_leapfrog: 8,
+        step_size: 0.12,
+        momentum_persistence: 0.25,
+        halton_jitter: true,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+        seed: 1818,
+        step_offset: 0,
+    };
+    let cfg_cpu = CheesHmcSoaConfig {
+        force_precision: ForcePrecisionMode::Fp64,
+        ..cfg_gpu.clone()
+    };
+
+    let res_gpu = run_persistent_chees_hmc_soa(&gauss, &mut q_gpu, &mut p_gpu, &cfg_gpu)
+        .expect("GPU Gaussian HMC");
+    let res_cpu = run_persistent_chees_hmc_soa(&gauss, &mut q_cpu, &mut p_cpu, &cfg_cpu)
+        .expect("CPU Gaussian HMC");
+
+    assert!(
+        res_gpu.executed_on_device,
+        "S18: expected real wgpu device execution on Vulkan/Lavapipe"
+    );
+    assert!(!res_cpu.executed_on_device);
+    assert!(
+        (res_gpu.accept_rate - res_cpu.accept_rate).abs() < 0.05,
+        "S18 Gaussian accept_rate parity: gpu={}, cpu={}",
+        res_gpu.accept_rate,
+        res_cpu.accept_rate
+    );
+    for d in 0..4 {
+        let sd = (1.0 / gauss.inv_var[d]).sqrt();
+        assert!(
+            (res_gpu.final_means[d] - gauss.mean[d]).abs() < 0.25 * sd,
+            "S18 GPU Gaussian dim {d} mean {} vs {}",
+            res_gpu.final_means[d],
+            gauss.mean[d]
+        );
+        assert!(
+            (res_gpu.final_means[d] - res_cpu.final_means[d]).abs() < 0.30 * sd,
+            "S18 GPU vs CPU Gaussian dim {d}: gpu={}, cpu={}",
+            res_gpu.final_means[d],
+            res_cpu.final_means[d]
+        );
+    }
+
+    // 2. Coupled-pair Rosenbrock: prove target-kind dispatch executes on real Vulkan device!
+    let rosen = RosenbrockTarget {
+        dim: 4,
+        a: 1.0,
+        b: 10.0,
+    };
+    let mut rq = SoaParticleBuffer::with_default_align(4, 256).expect("rq");
+    let mut rp = SoaParticleBuffer::with_default_align(4, 256).expect("rp");
+    for d in 0..4 {
+        for idx in 0..256 {
+            rq.set(d, idx, 1.0);
+        }
+    }
+    let rosen_cfg = CheesHmcSoaConfig {
+        n_steps: 180,
+        n_leapfrog: 10,
+        step_size: 0.06,
+        momentum_persistence: 0.3,
+        halton_jitter: true,
+        inv_mass_diag: Vec::new(),
+        force_precision: ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+        seed: 1819,
+        step_offset: 0,
+    };
+    let rosen_res = run_persistent_chees_hmc_soa(&rosen, &mut rq, &mut rp, &rosen_cfg)
+        .expect("GPU Rosenbrock HMC");
+    assert!(rosen_res.executed_on_device);
+    assert!(rosen_res.accept_rate > 0.65);
+    let exact_m = rosen.exact_means();
+    assert!((rosen_res.final_means[0] - exact_m[0]).abs() < 0.20);
+    assert!((rosen_res.final_means[1] - exact_m[1]).abs() < 0.35);
+
+    // 3. WGSL BATCHED_BLOCK_CSIR_SOA_WGSL real device execution parity (conditional vs unconditional):
+    let n_blocks = 8;
+    let k = 4;
+    let mut props = SoaParticleBuffer::with_default_align(1, n_blocks * k).expect("props");
+    let mut lw = vec![0.0_f64; n_blocks * k];
+    for b in 0..n_blocks {
+        // Slot 0 has huge weight (log_w = 5.0), fresh slots 1..4 have log_w = 0.0.
+        lw[b * k] = 5.0;
+        props.set(0, b * k, 10.0);
+        for j in 1..k {
+            lw[b * k + j] = 0.0;
+            props.set(0, b * k + j, 1.0);
+        }
+    }
+    let uniforms = vec![0.5_f64; n_blocks];
+    let (gpu_log_z_cond, gpu_sel_cond, _gpu_rb_cond) =
+        run_batched_block_csir_wgpu_reduction(&props, &lw, &uniforms, n_blocks, k, true)
+            .expect("WGSL conditional CSIR reduction");
+    let (gpu_log_z_uncond, _gpu_sel_uncond, _gpu_rb_uncond) =
+        run_batched_block_csir_wgpu_reduction(&props, &lw, &uniforms, n_blocks, k, false)
+            .expect("WGSL unconditional CSIR reduction");
+
+    for b in 0..n_blocks {
+        // Conditional log Z averages only slots 1..4 (all log_w = 0.0) => log Z = 0.0!
+        assert!(
+            gpu_log_z_cond[b].abs() < 1e-5,
+            "S19 WGSL conditional log_z[{b}]={} expected 0.0",
+            gpu_log_z_cond[b]
+        );
+        // Unconditional log Z includes slot 0 (exp(5) + 3) / 4 => ln((exp(5)+3)/4) ~ 3.6337
+        let expected_uncond = (((5.0_f64).exp() + 3.0) / 4.0).ln() as f32;
+        assert!(
+            (gpu_log_z_uncond[b] - expected_uncond).abs() < 1e-4,
+            "S19 WGSL unconditional log_z[{b}]={} expected {expected_uncond}",
+            gpu_log_z_uncond[b]
+        );
+        // Categorical resampling still uses all K candidates (slot 0 dominates with exp(5) >> 3).
+        assert_eq!(gpu_sel_cond[b], 0);
+    }
+}

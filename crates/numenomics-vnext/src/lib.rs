@@ -67,10 +67,10 @@ pub mod types;
 
 pub use dispatcher::{RouteDecision, dispatch, infer, infer_fast_approx, infer_sbi};
 pub use error::VNextError;
-pub use laws::{HardwareProfile, RequestedTier, UserContract};
+pub use laws::{CertifiedScope, HardwareProfile, RequestedTier, UserContract};
 pub use state_graph::{GlsSolution, MbarSolution, StateGraph};
 pub use target::{FnTarget, GraphTarget, MixedTarget, Target};
 pub use types::{
-    ClaimKind, ClaimResult, EvidenceTier, FastApproxResult, IncompleteResult, InferenceOutcome,
-    ModelInput, Route, UnresolvedClaim, VNextResult,
+    ClaimDomain, ClaimKind, ClaimResult, EvidenceTier, FastApproxResult, IncompleteResult,
+    InferenceOutcome, ModelInput, Route, TvSubject, UnresolvedClaim, VNextResult,
 };

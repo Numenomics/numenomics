@@ -443,3 +443,57 @@ fn unsupported_statements_lower_the_level_honestly() {
     assert_eq!(m0.graph.factors().len(), 1);
     assert_eq!(m0.graph.dim(), 3 * N + 11);
 }
+
+/// S17: constant `target +=` terms (`target += 0.5; target += log(2);`) are kept as a
+/// slot-free log-offset factor, so `ln p` and the absolute evidence shift by exactly
+/// `0.5 + ln 2` instead of silently dropping the constant.
+#[test]
+fn constant_target_increments_are_kept() {
+    let d = data();
+    let mir = fixture("ddm.mir");
+    let at = mir.find("(TargetPE").expect("a target += statement");
+    let stmt = mir[..at].rfind("((pattern").expect("statement start");
+    let meta = "(meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly)))";
+    let lit = |ty: &str, v: &str| format!("((pattern (Lit {ty} {v})) {meta})");
+    let extra = format!(
+        "((pattern (TargetPE {})) (meta <opaque>))\n\
+         ((pattern (TargetPE ((pattern (FunApp (StanLib log FnPlain AoS) ({}))) {meta}))) \
+         (meta <opaque>))\n",
+        lit("Real", "0.5"),
+        lit("Int", "2"),
+    );
+    let injected = format!("{}{extra}{}", &mir[..stmt], &mir[stmt..]);
+    let info = fixture("ddm.info.json");
+    let base = lift_stan_mir(&mir, Some(&info), &d.json).unwrap();
+    let with = lift_stan_mir(&injected, Some(&info), &d.json).unwrap();
+    assert_eq!(
+        with.report.statements.len(),
+        base.report.statements.len() + 2
+    );
+    assert_eq!(with.graph.factors().len(), base.graph.factors().len() + 2);
+    let theta: Vec<f64> = {
+        let mut r = rng(1);
+        let mut t: Vec<f64> = (0..base.graph.dim())
+            .map(|_| 0.3 * r.normal_f64())
+            .collect();
+        t[2] = -2.5;
+        t
+    };
+    let lp0 = base.graph.eval_log_density(&theta).unwrap();
+    let lp1 = with.graph.eval_log_density(&theta).unwrap();
+    assert_rel(lp1 - lp0, 0.5 + 2f64.ln(), 1e-12, "constant target offset");
+    // The offset survives planning (exact normalization of the reduced marginal).
+    let cfg = PlannerConfig::default();
+    let p0 = compile(&base.graph, &cfg).unwrap();
+    let p1 = compile(&with.graph, &cfg).unwrap();
+    let th_red: Vec<f64> = vec![0.1; p0.reduced().dim()];
+    let r0 = p0.reduced().eval_log_density(&th_red).unwrap();
+    let r1 = p1.reduced().eval_log_density(&th_red).unwrap();
+    assert!(r0.is_finite(), "reduced density at the probe point: {r0}");
+    assert_rel(
+        r1 - r0,
+        0.5 + 2f64.ln(),
+        1e-10,
+        "constant offset after planning",
+    );
+}

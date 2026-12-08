@@ -1,7 +1,10 @@
 //! Domain-wall and singular-set lifting.
 //!
-//! Every Wiener factor imposes `ndt < rt`; grouping factors by their `ndt` expression gives
-//! one wall per person, `ndt_i < m_i = min_j rt_ij`. When `ndt_i = exp(c0 + c1 z_i)` for a
+//! Every Wiener factor imposes `ndt < rt`; grouping factors by their **structurally equal**
+//! `ndt` expression gives one wall per person, `ndt_i < m_i = min_j rt_ij` (the minimum is
+//! the exact joint bound only because every member constrains the same quantity; different
+//! expressions over the same slots, e.g. `exp(z)` and `exp(z - 2)`, form separate walls, and
+//! a coordinate bounded by several walls is not charted). When `ndt_i = exp(c0 + c1 z_i)` for a
 //! single plate-local coordinate `z_i`, the planner applies the exact support chart
 //!
 //! ```text
@@ -109,17 +112,30 @@ pub(crate) fn pass(
     decisions: &mut Vec<PlanDecision>,
 ) -> IrResult<WallPassOutput> {
     let names = g.coord_names();
-    let mut groups: BTreeMap<Vec<usize>, Group> = BTreeMap::new();
+    // Walls keyed by the slots the `ndt` expression reads, then by the expression itself:
+    // `min rt` is shared only among structurally equal `ndt` expressions.
+    let mut by_slots: BTreeMap<Vec<usize>, Vec<(Expr, Group)>> = BTreeMap::new();
     let mut barriers = Vec::new();
     for (fi, f) in g.factors().iter().enumerate() {
         match &f.kind {
             FactorKind::WienerFirstPassage { rt, .. } => {
-                let key = f.tape.slots_of(f.args[1]);
-                let e = groups.entry(key).or_insert(Group {
-                    min_rt: f64::INFINITY,
-                    n: 0,
-                    first_factor: fi,
-                });
+                let ndt = f.tape.to_expr(f.args[1]);
+                let walls = by_slots.entry(f.tape.slots_of(f.args[1])).or_default();
+                let k = walls
+                    .iter()
+                    .position(|(x, _)| *x == ndt)
+                    .unwrap_or_else(|| {
+                        walls.push((
+                            ndt,
+                            Group {
+                                min_rt: f64::INFINITY,
+                                n: 0,
+                                first_factor: fi,
+                            },
+                        ));
+                        walls.len() - 1
+                    });
+                let e = &mut walls[k].1;
                 e.min_rt = e.min_rt.min(*rt);
                 e.n += 1;
             }
@@ -131,6 +147,10 @@ pub(crate) fn pass(
             _ => {}
         }
     }
+    let groups: Vec<(Vec<usize>, Group)> = by_slots
+        .into_iter()
+        .flat_map(|(key, walls)| walls.into_iter().map(move |(_, grp)| (key.clone(), grp)))
+        .collect();
     // Candidate chart coordinate per group.
     let is_local_identity = |s: usize| {
         let b = &g.blocks()[g.block_of_slot(s).0];
@@ -138,7 +158,7 @@ pub(crate) fn pass(
     };
     let mut candidate: Vec<Option<usize>> = Vec::new();
     let mut use_count: BTreeMap<usize, usize> = BTreeMap::new();
-    for key in groups.keys() {
+    for (key, _) in &groups {
         let locals: Vec<usize> = key
             .iter()
             .copied()

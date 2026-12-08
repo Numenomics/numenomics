@@ -1556,7 +1556,9 @@ impl Exec {
             }
             None => self.eval(e).and_then(|t| {
                 let s = sum_e(t.data);
-                if s.as_const().is_none() {
+                // Constant terms are kept as a slot-free log-offset factor: they shift
+                // `ln p` (and the absolute evidence) exactly as Stan's `target` does.
+                if s.as_const() != Some(0.0) {
                     self.graph.add_factor(
                         format!("target#{index}"),
                         FactorKind::Expression,

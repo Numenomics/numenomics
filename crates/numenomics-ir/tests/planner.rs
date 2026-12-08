@@ -13,9 +13,7 @@
 
 mod common;
 
-use common::{
-    assert_rel, check_gradient, ln_normal, mvn_logpdf_zero_mean, phi_cdf, rng, spd_inverse,
-};
+use common::{assert_rel, check_gradient, ln_normal, mvn_logpdf_zero_mean, rng, spd_inverse};
 use numenomics_ir::graph::{
     Expr, FactorGraph, FactorKind, LinearGaussianSpec, NoiseKind, OffsetKind, TableSpec,
 };
@@ -435,7 +433,7 @@ fn motorcycle_collapses_mean_gp_exactly_and_keeps_noise_gp() {
 }
 
 // ------------------------------------------------------------------------------------
-// Ordered cutpoints with three consecutive empty interior categories
+// Ordered cutpoints with three consecutive empty interior categories (weighted priors)
 // ------------------------------------------------------------------------------------
 
 struct Ordinal {
@@ -506,95 +504,39 @@ fn ordinal_model() -> Ordinal {
     Ordinal { graph: g, mu, s }
 }
 
+/// S16: interior cutpoints with Normal priors have no closed-form prefix marginal; the exact
+/// Stage-0 planner leaves them in the residual graph instead of claiming an exact
+/// elimination through fixed-panel quadrature and interpolated CDF inversion.
 #[test]
-fn ordered_cutpoint_prefix_integration_matches_quadrature() {
+fn weighted_cutpoints_stay_in_the_residual_graph() {
     let o = ordinal_model();
     let plan = compile(&o.graph, &PlannerConfig::default()).unwrap();
     assert_eq!(
         plan.decisions_of(DecisionKind::PrefixIntegrated).count(),
-        1,
+        0,
         "{:#?}",
         plan.decisions
     );
     let red = plan.reduced();
-    assert_eq!(red.dim(), 1 + 4, "c3, c4 integrated out");
-    let fid = red
-        .factors()
-        .iter()
-        .position(|f| matches!(f.kind, FactorKind::OrderedPrefixMarginal(_)))
-        .unwrap();
+    assert_eq!(red.dim(), 1 + o.mu.len(), "every cutpoint kept");
+    assert!(
+        !red.factors()
+            .iter()
+            .any(|f| matches!(f.kind, FactorKind::OrderedPrefixMarginal(_)))
+    );
+    // Nothing was integrated: the residual density is the model density, exactly.
     for theta in [
-        [0.3, -1.2, 0.1, 0.9, -0.4],
-        [0.0, -2.0, 0.5, 1.2, 0.0],
-        [-0.5, -1.0, -0.8, 1.6, 0.3],
+        [0.3, -1.2, 0.1, 0.4, 0.2, 0.9, -0.4],
+        [0.0, -2.0, 0.5, -0.3, 0.1, 1.2, 0.0],
     ] {
-        let slots = red.constrain_generic::<f64>(&theta, &[]).unwrap().0;
-        // Reduced c block keeps c1, c2, c5, c6 (slots 1..5 after beta).
-        let (c2, c5) = (slots[2], slots[3]);
-        let (m3, m4, s) = (o.mu[2], o.mu[3], o.s);
-        let integral = special::integrate_adaptive(
-            |c4| (ln_normal(c4, m4, s)).exp() * (phi_cdf((c4 - m3) / s) - phi_cdf((c2 - m3) / s)),
-            c2,
-            c5,
-            1e-15,
-        );
-        let planner = red.eval_factor_subset(&theta, &[], &[fid]).unwrap();
-        assert_rel(planner, integral.ln(), 1e-11, "prefix integral");
-        let mut grad = vec![0.0; theta.len()];
-        red.eval_log_density_grad(&theta, &mut grad).unwrap();
-        check_gradient(&|t| red.eval_log_density(t).unwrap(), &grad, &theta, 1e-6);
-    }
-}
-
-#[test]
-fn ordered_cutpoint_restoration_has_exact_moments() {
-    let o = ordinal_model();
-    let plan = compile(&o.graph, &PlannerConfig::default()).unwrap();
-    let theta = [0.3, -1.2, 0.1, 0.9, -0.4];
-    let slots = plan
-        .reduced()
-        .constrain_generic::<f64>(&theta, &[])
-        .unwrap()
-        .0;
-    let (c2, c5) = (slots[2], slots[3]);
-    let (m3, m4, s) = (o.mu[2], o.mu[3], o.s);
-    let n3 = |x: f64| ln_normal(x, m3, s).exp();
-    let inner_mass = |c4: f64| phi_cdf((c4 - m3) / s) - phi_cdf((c2 - m3) / s);
-    let inner_first = |c4: f64| m3 * inner_mass(c4) - s * s * (n3(c4) - n3(c2));
-    let n4 = |x: f64| ln_normal(x, m4, s).exp();
-    let z = special::integrate_adaptive(|c4| n4(c4) * inner_mass(c4), c2, c5, 1e-15);
-    let e3 = special::integrate_adaptive(|c4| n4(c4) * inner_first(c4), c2, c5, 1e-15) / z;
-    let e4 = special::integrate_adaptive(|c4| c4 * n4(c4) * inner_mass(c4), c2, c5, 1e-15) / z;
-    let sampler = plan.back_sampler();
-    let mut r = rng(3);
-    let (mut s3, mut s4, mut q3, mut q4) = (0.0, 0.0, 0.0, 0.0);
-    let ns = 20_000;
-    let c_off = o.graph.blocks()[1].con_offset;
-    for _ in 0..ns {
-        let (full, _) = sampler.sample(&theta, &[], &mut r).unwrap();
-        let cs = o.graph.constrain_generic::<f64>(&full, &[]).unwrap().0;
-        let (x2, x3, x4, x5) = (cs[c_off + 1], cs[c_off + 2], cs[c_off + 3], cs[c_off + 4]);
-        assert!(x2 < x3 && x3 < x4 && x4 < x5, "ordering");
+        let lp_model = o.graph.eval_log_density(&theta).unwrap();
+        let lp_red = red.eval_log_density(&theta).unwrap();
         assert!(
-            (x2 - c2).abs() < 1e-12 && (x5 - c5).abs() < 1e-12,
-            "kept cutpoints unchanged"
+            (lp_model - lp_red).abs() <= 1e-12 * lp_model.abs().max(1.0),
+            "{lp_model} vs {lp_red} (prior scale {})",
+            o.s
         );
-        s3 += x3;
-        s4 += x4;
-        q3 += x3 * x3;
-        q4 += x4 * x4;
     }
-    let nf = f64::from(ns);
-    let (m3h, m4h) = (s3 / nf, s4 / nf);
-    let (sd3, sd4) = ((q3 / nf - m3h * m3h).sqrt(), (q4 / nf - m4h * m4h).sqrt());
-    assert!(
-        (m3h - e3).abs() < 5.0 * sd3 / nf.sqrt(),
-        "E[c3] {m3h} vs {e3}"
-    );
-    assert!(
-        (m4h - e4).abs() < 5.0 * sd4 / nf.sqrt(),
-        "E[c4] {m4h} vs {e4}"
-    );
 }
 
 // ------------------------------------------------------------------------------------
@@ -958,4 +900,80 @@ fn flat_ordinal_prefix_uniform_fast_path_exact() {
             "flat ordinal mean[{j}]: emp={emp}, exact={exact}"
         );
     }
+}
+
+// ------------------------------------------------------------------------------------
+// Wiener walls: min rt is shared only by structurally equal ndt expressions (S15)
+// ------------------------------------------------------------------------------------
+
+#[test]
+fn wiener_walls_share_min_rt_only_for_equal_ndt_expressions() {
+    use numenomics_ir::planner::ChartStatus;
+    use numenomics_ir::wiener::Boundary;
+
+    let mut g = FactorGraph::new();
+    let z = g.add_block("z", VarType::Continuous, &[2], true).unwrap();
+    let zs = g.blocks()[z.0].con_offset;
+    for i in 0..2 {
+        g.add_factor(
+            format!("z_prior[{i}]"),
+            FactorKind::Normal,
+            &[g.var(z, i), Expr::c(-1.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    }
+    let wiener = |g: &mut FactorGraph, label: &str, rt: f64, ndt: Expr| {
+        g.add_factor(
+            label,
+            FactorKind::WienerFirstPassage {
+                rt,
+                boundary: Boundary::Upper,
+            },
+            &[Expr::c(1.0), ndt, Expr::c(0.5), Expr::c(0.3)],
+        )
+        .unwrap();
+    };
+    // Person 0: `exp(z0) < 2` and `exp(z0 - 2) < 1`, i.e. z0 < ln 2 (the second is looser).
+    // Sharing `min rt = 1` across them would chart `exp(z0) < 1` and cut z0 in (0, ln 2).
+    let (z0, z1) = (g.var(z, 0), g.var(z, 1));
+    wiener(&mut g, "w0a", 2.0, z0.clone().exp());
+    wiener(&mut g, "w0b", 1.0, (z0 - Expr::c(2.0)).exp());
+    // Person 1: one expression, two trials -> one wall at min rt = 1.2, charted.
+    wiener(&mut g, "w1a", 1.5, z1.clone().exp());
+    wiener(&mut g, "w1b", 1.2, z1.exp());
+
+    let plan = compile(&g, &PlannerConfig::default()).unwrap();
+    let walls_of = |slot: usize| {
+        plan.walls
+            .iter()
+            .filter(|w| w.ndt_slots == vec![slot])
+            .collect::<Vec<_>>()
+    };
+    let w0 = walls_of(zs);
+    assert_eq!(w0.len(), 2, "{:#?}", plan.walls);
+    let mut rts: Vec<f64> = w0.iter().map(|w| w.min_rt).collect();
+    rts.sort_by(f64::total_cmp);
+    assert_eq!(rts, vec![1.0, 2.0]);
+    assert!(
+        w0.iter()
+            .all(|w| matches!(w.status, ChartStatus::MetadataOnly { .. })),
+        "a coordinate bounded by two different walls must not be charted: {w0:#?}"
+    );
+    let w1 = walls_of(zs + 1);
+    assert_eq!(w1.len(), 1);
+    assert_eq!(w1[0].min_rt, 1.2);
+    assert_eq!(w1[0].n_trials, 2);
+    assert!(matches!(w1[0].status, ChartStatus::Applied { .. }));
+    // z0 = ln 1.5 satisfies both person-0 constraints and keeps finite density: it is still
+    // a free coordinate of the reduced graph (no chart cut it away).
+    let red = plan.reduced();
+    let names = red.coord_names();
+    assert_eq!(red.dim(), 2, "{names:?}");
+    assert_eq!(
+        names.iter().filter(|n| n.starts_with("wall_chart")).count(),
+        1,
+        "only person 1 is charted: {names:?}"
+    );
+    let lp = g.eval_log_density(&[1.5f64.ln(), 0.0]).unwrap();
+    assert!(lp.is_finite(), "valid point has finite density: {lp}");
 }

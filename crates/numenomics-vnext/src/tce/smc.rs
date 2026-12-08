@@ -91,8 +91,10 @@ pub struct SmcRun {
     pub n_values: usize,
     /// Positive-weight single-ancestor collapse events.
     pub n_collapse: usize,
-    /// `true` iff `beta = 1` was reached within budget.
-    pub completed: bool,
+    /// `true` iff this pass reached `beta = 1` within budget. A pass that stopped below
+    /// `beta = 1` estimates the normalizer of an intermediate tempered law, not `Z` (a pass
+    /// that took no step reports `Z = 1`), so it must not enter an evidence claim.
+    pub reached_beta_one: bool,
 }
 
 fn initial_cloud(
@@ -250,16 +252,9 @@ pub fn smc_pass(
     let mut stage_samples = vec![cloud.iter().map(|p| lq_aux(p, 0.0)).collect::<Vec<_>>()];
     let mut n_collapse = 0;
     let mut eps = 1.0 / (d.max(1) as f64).powf(0.25);
-    let mut completed = false;
     let mut t = 0usize;
     loop {
-        if let Some(fp) = frozen {
-            if t >= fp.len() {
-                completed = beta >= 1.0;
-                break;
-            }
-        } else if beta >= 1.0 {
-            completed = true;
+        if beta >= 1.0 || frozen.is_some_and(|fp| t >= fp.len()) {
             break;
         }
         if n_values + n_grads >= settings.max_evals {
@@ -364,7 +359,7 @@ pub fn smc_pass(
             n_grads,
             n_values,
             n_collapse,
-            completed,
+            reached_beta_one: beta >= 1.0,
         },
     )
 }
@@ -384,16 +379,27 @@ pub struct IsRun {
     pub ess: f64,
 }
 
-/// Depth-1 IS with `n` draws from `q0`.
+/// `step` word of the Depth-1 IS batches: disjoint from the SMC initial clouds (`0`) and
+/// the `PoE` bridge (`1`) on the same `(phase, lane, StreamTag::Proposal)`.
+const IS_BATCH_STEP: u64 = 2;
+
+/// Production Depth-1 IS with `n` draws from `q0`.
 pub fn depth1_is(target: &dyn Target, q0: &dyn Proposal, n: usize, seed: u64) -> IsRun {
+    depth1_is_in(target, q0, n, seed, PhaseDomain::Production)
+}
+
+/// Depth-1 IS with `n` draws from `q0` on the `phase` substreams. Batches of different
+/// phases are independent, so a `Pilot` batch can select the depth and a fresh `Production`
+/// batch then reports an estimate that is not conditioned on that selection.
+pub fn depth1_is_in(
+    target: &dyn Target,
+    q0: &dyn Proposal,
+    n: usize,
+    seed: u64,
+    phase: PhaseDomain,
+) -> IsRun {
     let rows: Vec<(Vec<f64>, f64)> = par_map(n, |i| {
-        let mut rng = sampling::stream(
-            seed,
-            PhaseDomain::Production,
-            i as u64,
-            StreamTag::Proposal,
-            0,
-        );
+        let mut rng = sampling::stream(seed, phase, i as u64, StreamTag::Proposal, IS_BATCH_STEP);
         let x = q0.sample(&mut rng);
         let lw = target.log_density(&x) - q0.log_prob(&x);
         (x, if lw.is_nan() { f64::NEG_INFINITY } else { lw })

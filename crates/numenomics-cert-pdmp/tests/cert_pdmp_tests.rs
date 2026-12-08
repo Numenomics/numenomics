@@ -1024,3 +1024,368 @@ fn test_sparse_graph_ising_per_coord_vel_scale_invariance() {
     assert!((lat.velocity_scale(0) - 1.0 / 2.0_f64.sqrt()).abs() < 1e-12);
     assert!((lat.velocity_scale(4) - 1.0 / 3.0_f64.sqrt()).abs() < 1e-12);
 }
+
+#[test]
+fn test_s6_verify_core_proof_rejects_tiny_hole() {
+    use numenomics_cert_pdmp::cert_core::CoreVerifyError;
+
+    #[derive(Debug)]
+    struct UnitLebesgueTarget;
+
+    impl ResidualEnclosureTarget for UnitLebesgueTarget {
+        fn target_digest(&self) -> [u8; 32] {
+            [0x66; 32]
+        }
+        fn dim(&self) -> usize {
+            1
+        }
+        fn reference_measure(&self) -> ReferenceMeasureKind {
+            ReferenceMeasureKind::Lebesgue
+        }
+        fn eval_log_residual(&self, z: &[f64]) -> Option<f64> {
+            Some(-0.25 * z[0] * z[0])
+        }
+        fn residual_enclosure(
+            &self,
+            cell_lo: &[f64],
+            cell_hi: &[f64],
+        ) -> Option<ResidualEnclosure> {
+            let a = -0.25 * cell_lo[0] * cell_lo[0];
+            let b = -0.25 * cell_hi[0] * cell_hi[0];
+            Some(ResidualEnclosure::Constant(Interval {
+                lo: a.min(b),
+                hi: a.max(b),
+            }))
+        }
+        fn exterior_tail_upper_bound(&self, _: &[f64], _: &[f64]) -> Option<f64> {
+            None
+        }
+    }
+
+    let cfg = CertifiedCoreConfig {
+        max_cells: 4,
+        target_relative_gap: 1e-6,
+        n_strat_samples: 32,
+        claim_scope: ClaimScope::BoxConditional,
+        seed: 600,
+        ..Default::default()
+    };
+    let CertifiedCoreOutcome::Certified(ok) =
+        run_certified_core(&UnitLebesgueTarget, &[0.0], &[1.0], &cfg)
+    else {
+        panic!("UnitLebesgueTarget should certify");
+    };
+    assert!(verify_core_proof(&ok.proof, &UnitLebesgueTarget).is_ok());
+
+    // Carve an uncovered 5e-10 hole in cell 0 (formerly accepted by 1e-9 volume tolerance).
+    let mut forged = ok.proof.clone();
+    forged.cells[0].upper[0] -= 5e-10;
+    let err = verify_core_proof(&forged, &UnitLebesgueTarget)
+        .expect_err("5e-10 uncovered hole MUST be rejected");
+    assert_eq!(err, CoreVerifyError::UncoveredDomain);
+}
+
+#[test]
+fn test_s7_lebesgue_tiny_quadratic_enclosure_soundness() {
+    use numenomics_cert_pdmp::enclosure::compute_cell_mass_bounds;
+
+    // S7: On [-1e8, 1e8] with quad_diag = 1e-14, 0.5 * beta * x^2 reaches 50.0,
+    // so the true integral exceeds the flat volume 2e8 by > 10^10x!
+    let enc = ResidualEnclosure::QuadraticTaylor {
+        center: vec![0.0],
+        const_term: 0.0,
+        linear: vec![0.0],
+        quad_diag: vec![1e-14],
+        remainder: Interval::point(0.0),
+    };
+    let (mass_lo, mass_hi, _log_prop) =
+        compute_cell_mass_bounds(ReferenceMeasureKind::Lebesgue, &[-1e8], &[1e8], &enc)
+            .expect("compute_cell_mass_bounds");
+
+    // True integral > integral over [9e7, 1e8] of exp(0.5 * 1e-14 * (9e7)^2) = 1e7 * exp(40.5)
+    let lower_witness = 1e7 * (40.5_f64).exp();
+    assert!(
+        mass_hi >= lower_witness,
+        "S7 soundness violation: mass_hi={mass_hi:e} < lower_witness={lower_witness:e}"
+    );
+    assert!(mass_lo <= mass_hi);
+    // Flat volume 2e8 must be strictly bounded below mass_hi by > 100,000x
+    assert!(mass_hi > 2e8 * 1e5);
+}
+
+#[test]
+fn test_s8_robert_1995_tail_truncated_normal_exactness() {
+    use numenomics_cert_pdmp::enclosure::sample_truncated_normal_1d_rng;
+    use numenomics_core::rng::{PhaseDomain, Substream};
+
+    // Exact E[Z | Z in [a, b]] for Z ~ N(0, 1) is (phi(a) - phi(b)) / (Phi(b) - Phi(a)).
+    // On [6, 12], the old exponential-tilt approximation had E[Z] ~ 6 + 1/6 = 6.1667,
+    // whereas the true truncated normal has E[Z] ~ 6.16216 and Var[Z] ~ 0.02556.
+    // Even more sharply, test IS unbiasedness on [6, 12] and [20, 30] where we know
+    // exact moments by numerical quadrature / asymptotic Mills ratio.
+    for &(lo_tail, hi_tail) in &[(6.0_f64, 12.0_f64), (20.0_f64, 30.0_f64)] {
+        let mut rng = Substream::new(8080, PhaseDomain::Production, 0, 0);
+        let n_draws = 40_000_usize;
+        let mut sum_z = 0.0;
+        let mut sum_z2 = 0.0;
+        for _ in 0..n_draws {
+            let draw = sample_truncated_normal_1d_rng(0.0, 1.0, lo_tail, hi_tail, &mut rng);
+            assert!(
+                (lo_tail..=hi_tail).contains(&draw),
+                "draw {draw} outside [{lo_tail}, {hi_tail}]"
+            );
+            sum_z += draw;
+            sum_z2 += draw * draw;
+        }
+        let emp_mean = sum_z / (n_draws as f64);
+        let emp_var = sum_z2 / (n_draws as f64) - emp_mean * emp_mean;
+
+        // Compute exact E[Z] and E[Z^2] on [lo_tail, hi_tail] by 2000-point midpoint rule in shifted coords:
+        // f(z) propto exp(-0.5 * (z^2 - a^2)) = exp(-0.5*(z-a)*(z+a)).
+        let n_grid = 2000_usize;
+        let step = (hi_tail - lo_tail) / (n_grid as f64);
+        let mut z0 = 0.0;
+        let mut z1 = 0.0;
+        let mut z2 = 0.0;
+        for idx in 0..n_grid {
+            let pt = lo_tail + (idx as f64 + 0.5) * step;
+            let wt = (-0.5 * (pt - lo_tail) * (pt + lo_tail)).exp() * step;
+            z0 += wt;
+            z1 += wt * pt;
+            z2 += wt * pt * pt;
+        }
+        let exact_mean = z1 / z0;
+        let exact_var = z2 / z0 - exact_mean * exact_mean;
+        let se_mean = (exact_var / (n_draws as f64)).sqrt();
+
+        assert!(
+            (emp_mean - exact_mean).abs() < 4.5 * se_mean,
+            "S8 tail [{lo_tail}, {hi_tail}]: emp_mean={emp_mean:.6}, exact_mean={exact_mean:.6}, se={se_mean:.6}"
+        );
+        assert!(
+            (emp_var - exact_var).abs() < 0.08 * exact_var,
+            "S8 tail [{lo_tail}, {hi_tail}]: emp_var={emp_var:.6}, exact_var={exact_var:.6}"
+        );
+    }
+}
+
+#[test]
+fn test_s9_theorem_a_hoeffding_soundness_centered_gaussian() {
+    use numenomics_cert_pdmp::cert_core::{CellMethod, TheoremAConfig, run_theorem_a_stratified};
+
+    // Centered Gaussian under Lebesgue with tiny nonzero remainder on [-2, 2]:
+    // r(z) = -0.5 * z^2 has linear = 0, quad_diag = -1.0, and tiny remainder [-1e-6, 1e-6].
+    // S9: ConstantIS MUST NOT be selected with the quadratic gap, and Hoeffding SD must
+    // soundly bound the actual sampled importance weights!
+    #[derive(Debug)]
+    struct CenteredGaussTightRem;
+
+    impl ResidualEnclosureTarget for CenteredGaussTightRem {
+        fn target_digest(&self) -> [u8; 32] {
+            [0x99; 32]
+        }
+        fn dim(&self) -> usize {
+            1
+        }
+        fn reference_measure(&self) -> ReferenceMeasureKind {
+            ReferenceMeasureKind::Lebesgue
+        }
+        fn eval_log_residual(&self, z: &[f64]) -> Option<f64> {
+            Some(-0.5 * z[0] * z[0] + 1e-7 * z[0].sin())
+        }
+        fn residual_enclosure(
+            &self,
+            cell_lo: &[f64],
+            cell_hi: &[f64],
+        ) -> Option<ResidualEnclosure> {
+            let c = f64::midpoint(cell_lo[0], cell_hi[0]);
+            Some(ResidualEnclosure::QuadraticTaylor {
+                center: vec![c],
+                const_term: -0.5 * c * c,
+                linear: vec![-c],
+                quad_diag: vec![-1.0],
+                remainder: Interval {
+                    lo: -1e-6,
+                    hi: 1e-6,
+                },
+            })
+        }
+        fn exterior_tail_upper_bound(&self, _: &[f64], _: &[f64]) -> Option<f64> {
+            None
+        }
+    }
+
+    let cfg = CertifiedCoreConfig {
+        max_cells: 1,
+        target_relative_gap: 1e-12,
+        n_strat_samples: 64,
+        claim_scope: ClaimScope::BoxConditional,
+        seed: 909,
+        ..Default::default()
+    };
+    let CertifiedCoreOutcome::Certified(ok) =
+        run_certified_core(&CenteredGaussTightRem, &[-2.0], &[2.0], &cfg)
+    else {
+        panic!("CenteredGaussTightRem should certify");
+    };
+    let ta_cfg = TheoremAConfig {
+        eval_cost: 1.0,
+        total_eval_budget: 64,
+        allow_deterministic_quadrature: false,
+        seed: 910,
+    };
+    let ta = run_theorem_a_stratified(&CenteredGaussTightRem, &ok.proof.cells, &ta_cfg)
+        .expect("run_theorem_a_stratified");
+    assert_ne!(
+        ta.cell_plans[0].method,
+        CellMethod::ConstantIS,
+        "S9: ConstantIS must not be chosen on non-flat quadratic cell"
+    );
+    assert!(
+        ta.z_hat >= ok.z_lo - 1e-9 && ta.z_hat <= ok.z_hi + 1e-9,
+        "S9: z_hat={} outside [{}, {}]",
+        ta.z_hat,
+        ok.z_lo,
+        ok.z_hi
+    );
+}
+
+#[test]
+fn test_s10_sticky_bps_exact_flux_balance_1d_spike_and_slab() {
+    use numenomics_cert_pdmp::spdmp::{
+        LinearRateBound, StickyBpsConfig, StickyBpsTarget, run_sticky_bps,
+    };
+
+    // 1D Gaussian spike-and-slab: U(x) = 0.5 * tau * x^2 with tau = 2.0, kappa = 0.6.
+    // Exact inclusion prob: P(x != 0) = (kappa * sqrt(2*pi/tau)) / (1 + kappa * sqrt(2*pi/tau)).
+    // Exact conditional slab variance: E[x^2 | x != 0] = 1 / tau = 0.5.
+    struct OneDSpikeSlab {
+        tau: f64,
+        kappa: f64,
+    }
+
+    impl StickyBpsTarget for OneDSpikeSlab {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn grad_u(&self, x: &[f64], grad_out: &mut [f64]) {
+            grad_out[0] = self.tau * x[0];
+        }
+        fn ray_rate_bound(&self, x: &[f64], v: &[f64]) -> (LinearRateBound, f64) {
+            (
+                LinearRateBound::new(self.tau * x[0] * v[0], self.tau * v[0] * v[0]),
+                f64::INFINITY,
+            )
+        }
+        fn sticky_rate(&self, _coord: usize, _x: &[f64]) -> f64 {
+            self.kappa
+        }
+    }
+
+    let tau = 2.0_f64;
+    let kappa = 0.6_f64;
+    let target = OneDSpikeSlab { tau, kappa };
+    let w_slab = kappa * (2.0 * core::f64::consts::PI / tau).sqrt();
+    let exact_inc = w_slab / (1.0 + w_slab);
+    let exact_slab_var = 1.0 / tau;
+
+    let cfg = StickyBpsConfig {
+        total_time: 12_000.0,
+        burnin_time: 400.0,
+        refresh_rate: 1.0,
+        max_events: 2_000_000,
+        seed: 1010,
+        init_x: Some(vec![0.5]),
+    };
+    let res = run_sticky_bps(&target, &cfg);
+    assert!(!res.budget_exhausted);
+    assert!((res.simulated_time - cfg.total_time).abs() < 1e-12);
+    let sim_inc = res.inclusion_probs[0];
+    let sim_slab_var = res.posterior_second_moments[0] / sim_inc.max(1e-12);
+    assert!(
+        (sim_inc - exact_inc).abs() < 0.03,
+        "S10 Sticky BPS inclusion prob: sim={sim_inc:.4}, exact={exact_inc:.4}"
+    );
+    assert!(
+        (sim_slab_var - exact_slab_var).abs() < 0.06,
+        "S10 Sticky BPS conditional slab var: sim={sim_slab_var:.4}, exact={exact_slab_var:.4}"
+    );
+}
+
+#[test]
+fn test_s12_spdmp_budget_exhaustion_no_extrapolation() {
+    use numenomics_cert_pdmp::spdmp::{
+        LinearRateBound, StickyBpsConfig, StickyBpsTarget, run_sticky_bps,
+        run_windowed_parallel_sticky_zigzag,
+    };
+
+    struct UnitBps;
+    impl StickyBpsTarget for UnitBps {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn grad_u(&self, x: &[f64], g: &mut [f64]) {
+            g[0] = x[0];
+        }
+        fn ray_rate_bound(&self, x: &[f64], v: &[f64]) -> (LinearRateBound, f64) {
+            (
+                LinearRateBound::new(x[0] * v[0], v[0] * v[0]),
+                f64::INFINITY,
+            )
+        }
+        fn sticky_rate(&self, _: usize, _: &[f64]) -> f64 {
+            0.5
+        }
+    }
+
+    // 1. Sticky Zig-Zag (both sequential and windowed parallel) with tiny max_events:
+    let oracle = ImplicitIsingLatticeOracle::new(2, 2, 1.0, 0.0, 0.5, 0.0, 0.0);
+    let cfg = SpdmpConfig {
+        total_time: 10_000.0,
+        burnin_time: 0.0,
+        max_events: 25,
+        seed: 1212,
+        track_moments: true,
+        record_trace: true,
+        init_x: Some(vec![0.5, -0.5, 0.3, -0.3]),
+        ..Default::default()
+    };
+    let seq = run_sequential_sticky_zigzag(&oracle, &cfg);
+    let par = run_windowed_parallel_sticky_zigzag(&oracle, &cfg);
+    assert!(seq.budget_exhausted);
+    assert!(par.budget_exhausted);
+    assert!(
+        seq.simulated_time < 50.0,
+        "must stop at last event, not total_time=10000"
+    );
+    assert_eq!(seq.simulated_time.to_bits(), seq.final_time.to_bits());
+    assert_eq!(seq.simulated_time.to_bits(), par.simulated_time.to_bits());
+    for &m2 in &seq.posterior_second_moments {
+        assert!(
+            m2 < 20.0,
+            "S12: un-extrapolated second moment must stay bounded, got {m2}"
+        );
+    }
+
+    // 2. Sticky BPS with tiny max_events:
+    let bps_cfg = StickyBpsConfig {
+        total_time: 10_000.0,
+        burnin_time: 0.0,
+        refresh_rate: 1.0,
+        max_events: 25,
+        seed: 1213,
+        init_x: Some(vec![0.5]),
+    };
+    let bps = run_sticky_bps(&UnitBps, &bps_cfg);
+    assert!(bps.budget_exhausted);
+    assert!(
+        bps.simulated_time < 100.0,
+        "S12: Sticky BPS must stop at last event, got simulated_time={}",
+        bps.simulated_time
+    );
+    assert!(
+        bps.posterior_second_moments[0] < 50.0,
+        "S12: Sticky BPS second moment must not blow up by extrapolation, got {}",
+        bps.posterior_second_moments[0]
+    );
+}

@@ -20,10 +20,10 @@ pub use numenomics_stan as stan;
 pub use numenomics_vnext as vnext;
 
 pub use numenomics_vnext::{
-    FastApproxResult, HardwareProfile, IncompleteResult, InferenceOutcome, ModelInput, Route,
-    RouteDecision, UserContract, VNextError, VNextResult, dispatch as dispatch_vnext,
-    infer as infer_vnext, infer_fast_approx as infer_vnext_fast_approx,
-    infer_sbi as infer_vnext_sbi,
+    CertifiedScope, ClaimDomain, FastApproxResult, HardwareProfile, IncompleteResult,
+    InferenceOutcome, ModelInput, Route, RouteDecision, TvSubject, UserContract, VNextError,
+    VNextResult, dispatch as dispatch_vnext, infer as infer_vnext,
+    infer_fast_approx as infer_vnext_fast_approx, infer_sbi as infer_vnext_sbi,
 };
 
 pub use numenomics_algo::aegis_abi::{

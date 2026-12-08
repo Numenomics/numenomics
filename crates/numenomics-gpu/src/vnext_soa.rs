@@ -843,9 +843,10 @@ pub enum ForcePrecisionMode {
 
 /// **WGSL Mega-Kernel 1:** Persistent multi-step branchless ChEES-HMC in coalesced SoA
 /// layout (`[dim, stride]`), with counter-based `Philox-4x32-10` RNG, partial momentum
-/// refreshment, `f32` inner leapfrog forces, and Dekker double-float (`vec2<f32>`)
-/// Hamiltonian energy Metropolis–Hastings verification. Zero per-step host readback,
-/// zero `var<workgroup>` arrays (Vulkan 1.3 `spirv-val` compatible).
+/// refreshment, `f32` inner leapfrog forces, target-kind dispatch (diagonal anisotropic
+/// Gaussian & coupled-pair hybrid Rosenbrock), and exact Dekker double-float (`vec2<f32>`)
+/// Hamiltonian energy difference + Metropolis–Hastings comparison (no `f32` accept/reject).
+/// Zero per-step host readback, zero `var<workgroup>` arrays (Vulkan 1.3 `spirv-val` compatible).
 pub const PERSISTENT_CHEES_HMC_SOA_WGSL: &str = r"
 struct HmcParams {
     n_particles: u32,
@@ -859,7 +860,11 @@ struct HmcParams {
     step_size: f32,
     rho: f32,
     sqrt_one_minus_rho2: f32,
-    _pad: f32,
+    halton_jitter: u32,
+    target_kind: u32,
+    param_a: f32,
+    param_b: f32,
+    _pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: HmcParams;
@@ -869,6 +874,8 @@ struct HmcParams {
 @group(0) @binding(4) var<storage, read> target_inv_var: array<f32>;
 @group(0) @binding(5) var<storage, read> inv_mass: array<f32>;
 @group(0) @binding(6) var<storage, read_write> accept_counts: array<u32>;
+@group(0) @binding(7) var<storage, read_write> q_prop_soa: array<f32>;
+@group(0) @binding(8) var<storage, read_write> p_prop_soa: array<f32>;
 
 // Exact 32x32 -> 64-bit unsigned multiply returning (lo, hi) in pure WGSL.
 fn mul_u32_wide(a: u32, b: u32) -> vec2<u32> {
@@ -904,6 +911,20 @@ fn u32_to_open_uniform(w: u32) -> f32 {
     return (f32(w >> 8u) + 0.5f) * 5.960464477539063e-8f;
 }
 
+fn halton_base2(idx_in: u32) -> f32 {
+    var idx = idx_in;
+    var f: f32 = 0.5f;
+    var r: f32 = 0.0f;
+    while (idx > 0u) {
+        if ((idx & 1u) == 1u) {
+            r = r + f;
+        }
+        idx = idx >> 1u;
+        f = f * 0.5f;
+    }
+    return r;
+}
+
 // Dekker double-float (vec2<f32>: x = hi, y = lo) for exact MH energy verification.
 fn df_quick_two_sum(a: f32, b: f32) -> vec2<f32> {
     let s = a + b;
@@ -937,10 +958,80 @@ fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     return df_quick_two_sum(c.x, c.y + t.y);
 }
 
+fn df_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    return df_add(a, vec2<f32>(-b.x, -b.y));
+}
+
 fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     let p = df_two_prod(a.x, b.x);
     let err = p.y + (a.x * b.y + a.y * b.x);
     return df_quick_two_sum(p.x, err);
+}
+
+// Exact Dekker double-float strict comparison `a < b` (never collapses to f32).
+fn df_lt(a: vec2<f32>, b: vec2<f32>) -> bool {
+    let d = df_sub(a, b);
+    return (d.x < 0.0f) || (d.x == 0.0f && d.y < 0.0f);
+}
+
+fn load_q(use_prop: bool, idx: u32) -> f32 {
+    if (use_prop) {
+        return q_prop_soa[idx];
+    }
+    return q_soa[idx];
+}
+
+// Potential energy U(q) = -log p(q) (up to additive constant) in Dekker double-float.
+fn eval_potential_df(pid: u32, use_prop: bool) -> vec2<f32> {
+    var pot = vec2<f32>(0.0f, 0.0f);
+    if (params.target_kind == 0u) {
+        for (var j: u32 = 0u; j < params.dim; j = j + 1u) {
+            let qj = load_q(use_prop, j * params.stride + pid);
+            let diff = df_sub(vec2<f32>(qj, 0.0f), vec2<f32>(target_mean[j], 0.0f));
+            let term = df_mul(df_mul(diff, diff), vec2<f32>(0.5f * target_inv_var[j], 0.0f));
+            pot = df_add(pot, term);
+        }
+    } else {
+        var pair: u32 = 0u;
+        while (pair + 1u < params.dim) {
+            let x0 = load_q(use_prop, pair * params.stride + pid);
+            let x1 = load_q(use_prop, (pair + 1u) * params.stride + pid);
+            let r1 = df_sub(vec2<f32>(params.param_a, 0.0f), vec2<f32>(x0, 0.0f));
+            let x0_sq = df_two_prod(x0, x0);
+            let r2 = df_sub(vec2<f32>(x1, 0.0f), x0_sq);
+            let t1 = df_mul(r1, r1);
+            let t2 = df_mul(df_mul(r2, r2), vec2<f32>(params.param_b, 0.0f));
+            pot = df_add(pot, df_add(t1, t2));
+            pair = pair + 2u;
+        }
+    }
+    return pot;
+}
+
+// Kick momentum `p_prop_soa` by `step_mult * grad log p(q_prop_soa)` in f32 forces.
+fn kick_prop_momentum(pid: u32, step_mult: f32) {
+    if (params.target_kind == 0u) {
+        for (var j: u32 = 0u; j < params.dim; j = j + 1u) {
+            let idx = j * params.stride + pid;
+            let g = -target_inv_var[j] * (q_prop_soa[idx] - target_mean[j]);
+            p_prop_soa[idx] = p_prop_soa[idx] + step_mult * g;
+        }
+    } else {
+        var pair: u32 = 0u;
+        while (pair + 1u < params.dim) {
+            let idx0 = pair * params.stride + pid;
+            let idx1 = (pair + 1u) * params.stride + pid;
+            let x0 = q_prop_soa[idx0];
+            let x1 = q_prop_soa[idx1];
+            let r1 = params.param_a - x0;
+            let r2 = x1 - x0 * x0;
+            let g0 = 2.0f * r1 + 4.0f * params.param_b * x0 * r2;
+            let g1 = -2.0f * params.param_b * r2;
+            p_prop_soa[idx0] = p_prop_soa[idx0] + step_mult * g0;
+            p_prop_soa[idx1] = p_prop_soa[idx1] + step_mult * g1;
+            pair = pair + 2u;
+        }
+    }
 }
 
 @compute @workgroup_size(64)
@@ -951,15 +1042,22 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var accepted: u32 = 0u;
-    let half_eps = 0.5f * params.step_size;
+    let eps = params.step_size;
+    let half_eps = 0.5f * eps;
     let two_pi: f32 = 6.283185307179586f;
 
     for (var s: u32 = 0u; s < params.n_steps; s = s + 1u) {
         let step_id = params.step_offset + s;
-        var lane: u32 = 0u;
+        var l_steps: u32 = params.n_leapfrog;
+        if (params.halton_jitter != 0u && params.n_leapfrog > 1u) {
+            let h = halton_base2(step_id + 1u);
+            l_steps = clamp(u32(ceil(h * f32(params.n_leapfrog))), 1u, params.n_leapfrog);
+        }
 
-        // 1. Partial momentum refreshment + initial Dekker double-float energy H0.
-        var h0 = vec2<f32>(0.0f, 0.0f);
+        // 1. Partial momentum refreshment + copy current state into proposal SoA buffers
+        //    + initial kinetic energy K0 in Dekker double-float.
+        var lane: u32 = 0u;
+        var kin0 = vec2<f32>(0.0f, 0.0f);
         var d: u32 = 0u;
         while (d < params.dim) {
             let rnd = philox4x32_10(vec4<u32>(lane, step_id, 0u, pid), vec2<u32>(params.key0, params.key1));
@@ -974,10 +1072,9 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
             let im0 = inv_mass[d];
             let p0 = params.rho * p_soa[idx0] + params.sqrt_one_minus_rho2 * z0 / sqrt(im0);
             p_soa[idx0] = p0;
-            let diff0 = q_soa[idx0] - target_mean[d];
-            let pot0 = df_mul(df_two_prod(diff0, diff0), vec2<f32>(0.5f * target_inv_var[d], 0.0f));
-            let kin0 = df_mul(df_two_prod(p0, p0), vec2<f32>(0.5f * im0, 0.0f));
-            h0 = df_add(h0, df_add(pot0, kin0));
+            q_prop_soa[idx0] = q_soa[idx0];
+            p_prop_soa[idx0] = p0;
+            kin0 = df_add(kin0, df_mul(df_two_prod(p0, p0), vec2<f32>(0.5f * im0, 0.0f)));
 
             if (d + 1u < params.dim) {
                 let d1 = d + 1u;
@@ -985,62 +1082,46 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let im1 = inv_mass[d1];
                 let p1 = params.rho * p_soa[idx1] + params.sqrt_one_minus_rho2 * z1 / sqrt(im1);
                 p_soa[idx1] = p1;
-                let diff1 = q_soa[idx1] - target_mean[d1];
-                let pot1 = df_mul(df_two_prod(diff1, diff1), vec2<f32>(0.5f * target_inv_var[d1], 0.0f));
-                let kin1 = df_mul(df_two_prod(p1, p1), vec2<f32>(0.5f * im1, 0.0f));
-                h0 = df_add(h0, df_add(pot1, kin1));
+                q_prop_soa[idx1] = q_soa[idx1];
+                p_prop_soa[idx1] = p1;
+                kin0 = df_add(kin0, df_mul(df_two_prod(p1, p1), vec2<f32>(0.5f * im1, 0.0f)));
             }
             d = d + 2u;
         }
+        let h0 = df_add(eval_potential_df(pid, false), kin0);
 
-        // 2. Branchless multi-step symplectic leapfrog in f32 forces (in-place SoA with rollback).
-        // Save initial state by running reversible reverse-step only on reject? Instead, compute
-        // exact energy H1 at end; for Gaussian target, integrate q_prop, p_prop per coordinate
-        // directly (each coordinate is independent for diagonal Gaussian, or use scratch).
-        var h1 = vec2<f32>(0.0f, 0.0f);
-        for (var j: u32 = 0u; j < params.dim; j = j + 1u) {
-            let idx = j * params.stride + pid;
-            var qj = q_soa[idx];
-            var pj = p_soa[idx];
-            let mu = target_mean[j];
-            let iv = target_inv_var[j];
-            let im = inv_mass[j];
-
-            for (var lf: u32 = 0u; lf < params.n_leapfrog; lf = lf + 1u) {
-                let g0 = -iv * (qj - mu);
-                pj = pj + half_eps * g0;
-                qj = qj + params.step_size * im * pj;
-                let g1 = -iv * (qj - mu);
-                pj = pj + half_eps * g1;
+        // 2. Branchless symplectic velocity-Verlet leapfrog in f32 forces on proposal buffers.
+        kick_prop_momentum(pid, half_eps);
+        for (var lf: u32 = 0u; lf < l_steps; lf = lf + 1u) {
+            for (var j: u32 = 0u; j < params.dim; j = j + 1u) {
+                let idx = j * params.stride + pid;
+                q_prop_soa[idx] = q_prop_soa[idx] + eps * inv_mass[j] * p_prop_soa[idx];
             }
-            let diff = qj - mu;
-            let pot1 = df_mul(df_two_prod(diff, diff), vec2<f32>(0.5f * iv, 0.0f));
-            let kin1 = df_mul(df_two_prod(pj, pj), vec2<f32>(0.5f * im, 0.0f));
-            h1 = df_add(h1, df_add(pot1, kin1));
+            let mult = select(eps, half_eps, lf + 1u == l_steps);
+            kick_prop_momentum(pid, mult);
         }
 
-        // 3. Exact Dekker double-float Metropolis-Hastings accept/reject (branchless).
-        let dh_df = df_add(h0, vec2<f32>(-h1.x, -h1.y));
-        let log_alpha = dh_df.x + dh_df.y;
+        // Compute proposed Hamiltonian H1 in Dekker double-float.
+        var kin1 = vec2<f32>(0.0f, 0.0f);
+        for (var j: u32 = 0u; j < params.dim; j = j + 1u) {
+            let idx = j * params.stride + pid;
+            let pj = p_prop_soa[idx];
+            kin1 = df_add(kin1, df_mul(df_two_prod(pj, pj), vec2<f32>(0.5f * inv_mass[j], 0.0f)));
+        }
+        let h1 = df_add(eval_potential_df(pid, true), kin1);
+
+        // 3. Exact Dekker double-float Metropolis-Hastings accept/reject (no f32 comparison!).
+        let dh_df = df_sub(h0, h1);
         let mh_rnd = philox4x32_10(vec4<u32>(0xFFFFu, step_id, 1u, pid), vec2<u32>(params.key0, params.key1));
         let u_mh = u32_to_open_uniform(mh_rnd.x);
-        let do_accept = log(u_mh) < log_alpha;
+        let log_u_df = vec2<f32>(log(u_mh), 0.0f);
+        let do_accept = df_lt(log_u_df, dh_df);
         if (do_accept) {
             accepted = accepted + 1u;
             for (var j: u32 = 0u; j < params.dim; j = j + 1u) {
                 let idx = j * params.stride + pid;
-                var qj = q_soa[idx];
-                var pj = p_soa[idx];
-                let mu = target_mean[j];
-                let iv = target_inv_var[j];
-                let im = inv_mass[j];
-                for (var lf: u32 = 0u; lf < params.n_leapfrog; lf = lf + 1u) {
-                    pj = pj + half_eps * (-iv * (qj - mu));
-                    qj = qj + params.step_size * im * pj;
-                    pj = pj + half_eps * (-iv * (qj - mu));
-                }
-                q_soa[idx] = qj;
-                p_soa[idx] = pj;
+                q_soa[idx] = q_prop_soa[idx];
+                p_soa[idx] = p_prop_soa[idx];
             }
         } else {
             // Flip momentum on reject for exact detailed balance under partial refreshment.
@@ -1120,6 +1201,10 @@ struct BlockCsirParams {
     n_candidates: u32,
     block_dim: u32,
     stride: u32,
+    is_conditional: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: BlockCsirParams;
@@ -1139,19 +1224,33 @@ fn batched_block_csir_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k_count = params.n_candidates;
     let base = bid * k_count;
 
-    // 1. Numerically stable max log-weight for block `bid`.
+    // 1. Numerically stable max log-weight and partition sum across all K candidates
+    //    for exact CSIR categorical resampling and Rao-Blackwellized moments.
     var max_lw = log_weights[base];
     for (var k: u32 = 1u; k < k_count; k = k + 1u) {
         max_lw = max(max_lw, log_weights[base + k]);
     }
-
-    // 2. Partition sum Z_hat_i and categorical resampling.
     var sum_w: f32 = 0.0f;
     for (var k: u32 = 0u; k < k_count; k = k + 1u) {
         sum_w = sum_w + exp(log_weights[base + k] - max_lw);
     }
-    out_log_z[bid] = max_lw + log(sum_w) - log(f32(k_count));
 
+    // 2. Unbiased block evidence log Z_hat_i: in conditional mode (incumbent at slot 0),
+    //    average strictly over the K - 1 fresh candidates (slots 1..K); in unconditional
+    //    mode, average over all K fresh candidates (slots 0..K).
+    let ev_start: u32 = select(0u, 1u, params.is_conditional != 0u);
+    let ev_count: u32 = k_count - ev_start;
+    var max_ev = log_weights[base + ev_start];
+    for (var k: u32 = ev_start + 1u; k < k_count; k = k + 1u) {
+        max_ev = max(max_ev, log_weights[base + k]);
+    }
+    var sum_ev: f32 = 0.0f;
+    for (var k: u32 = ev_start; k < k_count; k = k + 1u) {
+        sum_ev = sum_ev + exp(log_weights[base + k] - max_ev);
+    }
+    out_log_z[bid] = max_ev + log(sum_ev) - log(f32(ev_count));
+
+    // 3. Categorical transition resampling over all K candidates.
     let threshold = uniform_draws[bid] * sum_w;
     var acc: f32 = 0.0f;
     var chosen: u32 = k_count - 1u;
@@ -1165,7 +1264,7 @@ fn batched_block_csir_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     out_selected_idx[bid] = chosen;
 
-    // 3. Rao-Blackwellized posterior mean accumulation across all K candidates.
+    // 4. Rao-Blackwellized posterior mean accumulation across all K candidates.
     let inv_sum_w = 1.0f / sum_w;
     for (var d: u32 = 0u; d < params.block_dim; d = d + 1u) {
         var mu: f32 = 0.0f;
@@ -1239,7 +1338,10 @@ pub fn validate_vnext_wgsl_shaders() -> Result<WgslValidationReport, GpuError> {
             "fn persistent_chees_hmc_soa",
             "fn philox4x32_10",
             "fn df_add",
+            "fn df_sub",
             "fn df_mul",
+            "fn df_lt",
+            "target_kind",
             "0xD2511F53u",
             "0xCD9E8D57u",
         ],
@@ -1254,7 +1356,11 @@ pub fn validate_vnext_wgsl_shaders() -> Result<WgslValidationReport, GpuError> {
     )?;
     check_wgsl_balanced_and_has(
         BATCHED_BLOCK_CSIR_SOA_WGSL,
-        &["@compute @workgroup_size(64)", "fn batched_block_csir_soa"],
+        &[
+            "@compute @workgroup_size(64)",
+            "fn batched_block_csir_soa",
+            "is_conditional",
+        ],
     )?;
 
     let entry_points = vec![
@@ -1266,21 +1372,21 @@ pub fn validate_vnext_wgsl_shaders() -> Result<WgslValidationReport, GpuError> {
 
     #[cfg(feature = "vulkan")]
     {
-        if let Ok((adapter_name, device)) = try_create_any_vulkan_device() {
+        if let Some((adapter_name, device, _queue)) = get_or_init_vulkan_soa_device() {
             compile_and_verify_wgsl(
-                &device,
+                device,
                 "vnext-chees-hmc-soa",
                 PERSISTENT_CHEES_HMC_SOA_WGSL,
                 &["persistent_chees_hmc_soa"],
             );
             compile_and_verify_wgsl(
-                &device,
+                device,
                 "vnext-smc-soa",
                 WASTE_FREE_TEMPERED_SMC_SOA_WGSL,
                 &["smc_log_weights_soa", "smc_systematic_resample_soa"],
             );
             compile_and_verify_wgsl(
-                &device,
+                device,
                 "vnext-block-csir-soa",
                 BATCHED_BLOCK_CSIR_SOA_WGSL,
                 &["batched_block_csir_soa"],
@@ -1288,7 +1394,7 @@ pub fn validate_vnext_wgsl_shaders() -> Result<WgslValidationReport, GpuError> {
             return Ok(WgslValidationReport {
                 static_checks_passed: true,
                 wgpu_compiled: true,
-                adapter_name,
+                adapter_name: adapter_name.clone(),
                 entry_points,
             });
         }
@@ -1321,7 +1427,16 @@ fn compile_and_verify_wgsl(device: &wgpu::Device, label: &str, src: &str, entry_
 }
 
 #[cfg(feature = "vulkan")]
-fn try_create_any_vulkan_device() -> Result<(String, wgpu::Device), GpuError> {
+fn get_or_init_vulkan_soa_device() -> Option<&'static (String, wgpu::Device, wgpu::Queue)> {
+    static DEVICE: std::sync::OnceLock<Option<(String, wgpu::Device, wgpu::Queue)>> =
+        std::sync::OnceLock::new();
+    DEVICE
+        .get_or_init(|| try_create_any_vulkan_device().ok())
+        .as_ref()
+}
+
+#[cfg(feature = "vulkan")]
+fn try_create_any_vulkan_device() -> Result<(String, wgpu::Device, wgpu::Queue), GpuError> {
     use std::future::Future;
     use std::pin::pin;
     use std::sync::{Arc, Condvar, Mutex};
@@ -1375,8 +1490,8 @@ fn try_create_any_vulkan_device() -> Result<(String, wgpu::Device), GpuError> {
             message: "no Vulkan adapter available".to_owned(),
         })?;
     let name = adapter.get_info().name;
-    let (device, _queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("numenomics-vnext-soa-validator"),
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("numenomics-vnext-soa-compute"),
         required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
         ..wgpu::DeviceDescriptor::default()
@@ -1384,17 +1499,572 @@ fn try_create_any_vulkan_device() -> Result<(String, wgpu::Device), GpuError> {
     .map_err(|e| GpuError::VulkanComputeError {
         message: format!("request_device failed: {e}"),
     })?;
-    Ok((name, device))
+    Ok((name, device, queue))
+}
+
+#[cfg(feature = "vulkan")]
+fn create_buffer_with_bytes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    bytes: &[u8],
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    let size = (bytes.len().max(4) as u64).next_multiple_of(4);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: usage | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !bytes.is_empty() {
+        queue.write_buffer(&buf, 0, bytes);
+    }
+    buf
+}
+
+#[cfg(feature = "vulkan")]
+fn f32_slice_as_bytes(slice: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(core::mem::size_of_val(slice));
+    for &v in slice {
+        out.extend_from_slice(&v.to_ne_bytes());
+    }
+    out
+}
+
+#[cfg(feature = "vulkan")]
+fn u32_slice_as_bytes(slice: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(core::mem::size_of_val(slice));
+    for &v in slice {
+        out.extend_from_slice(&v.to_ne_bytes());
+    }
+    out
+}
+
+#[cfg(feature = "vulkan")]
+fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&chunk| f32::from_ne_bytes(chunk))
+        .collect()
+}
+
+#[cfg(feature = "vulkan")]
+fn bytes_to_u32_vec(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&chunk| u32::from_ne_bytes(chunk))
+        .collect()
+}
+
+/// Execute [`PERSISTENT_CHEES_HMC_SOA_WGSL`] directly on a real Vulkan `wgpu` device,
+/// reading back `q`, `momentum`, and `accept_counts`.
+#[cfg(feature = "vulkan")]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names
+)]
+fn try_run_persistent_chees_hmc_wgpu(
+    spec: &GpuSoaTargetSpec,
+    q: &mut SoaParticleBuffer,
+    momentum: &mut SoaParticleBuffer,
+    inv_mass: &[f64],
+    config: &CheesHmcSoaConfig,
+    pred_roundoff_err: f64,
+) -> Option<Result<CheesHmcSoaResult, GpuError>> {
+    let (_adapter_name, device, queue) = get_or_init_vulkan_soa_device()?;
+
+    let d = q.dim();
+    let n = q.n_particles();
+    let stride = q.stride();
+    let phase_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Production);
+    let rho = config.momentum_persistence as f32;
+    let sqrt_one_minus_rho2 =
+        (1.0 - config.momentum_persistence * config.momentum_persistence).sqrt() as f32;
+
+    let (target_kind, param_a, param_b, mean_f32, inv_var_f32) = match spec {
+        GpuSoaTargetSpec::AnisotropicGaussian { mean, inv_var } => {
+            (0_u32, 0.0_f32, 0.0_f32, mean.clone(), inv_var.clone())
+        }
+        GpuSoaTargetSpec::Rosenbrock { a, b } => (
+            1_u32,
+            *a,
+            *b,
+            vec![0.0_f32; d.max(1)],
+            vec![1.0_f32; d.max(1)],
+        ),
+    };
+    let inv_mass_f32: Vec<f32> = inv_mass.iter().map(|&v| v as f32).collect();
+
+    // Pack HmcParams (16 x 4 = 64 bytes) matching WGSL struct layout exactly.
+    let mut uniform_bytes = Vec::with_capacity(64);
+    uniform_bytes.extend_from_slice(&(n as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&(d as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&(stride as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&(config.n_steps as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&(config.n_leapfrog as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&phase_key[0].to_ne_bytes());
+    uniform_bytes.extend_from_slice(&phase_key[1].to_ne_bytes());
+    uniform_bytes.extend_from_slice(&(config.step_offset as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&(config.step_size as f32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&rho.to_ne_bytes());
+    uniform_bytes.extend_from_slice(&sqrt_one_minus_rho2.to_ne_bytes());
+    uniform_bytes.extend_from_slice(&u32::from(config.halton_jitter).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&target_kind.to_ne_bytes());
+    uniform_bytes.extend_from_slice(&param_a.to_ne_bytes());
+    uniform_bytes.extend_from_slice(&param_b.to_ne_bytes());
+    uniform_bytes.extend_from_slice(&0_u32.to_ne_bytes());
+
+    let q_bytes = f32_slice_as_bytes(&q.to_f32_soa());
+    let p_bytes = f32_slice_as_bytes(&momentum.to_f32_soa());
+    let zero_accepts = vec![0_u32; n];
+    let accept_bytes = u32_slice_as_bytes(&zero_accepts);
+
+    let (pipeline, bind_group_layout) = crate::device::vulkan::compile_pipeline(
+        device,
+        "vnext-chees-hmc-soa",
+        "vnext-chees-hmc-soa-pipeline",
+        PERSISTENT_CHEES_HMC_SOA_WGSL,
+        "persistent_chees_hmc_soa",
+    );
+
+    let params_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "hmc-params",
+        &uniform_bytes,
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let q_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "hmc-q-soa",
+        &q_bytes,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let p_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "hmc-p-soa",
+        &p_bytes,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let mean_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "hmc-target-mean",
+        &f32_slice_as_bytes(&mean_f32),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let inv_var_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "hmc-target-inv-var",
+        &f32_slice_as_bytes(&inv_var_f32),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let inv_mass_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "hmc-inv-mass",
+        &f32_slice_as_bytes(&inv_mass_f32),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let accept_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "hmc-accept-counts",
+        &accept_bytes,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let q_prop_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hmc-q-prop-soa"),
+        size: q_bytes.len() as u64,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let p_prop_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hmc-p-prop-soa"),
+        size: p_bytes.len() as u64,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+
+    let q_staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hmc-q-staging"),
+        size: q_bytes.len() as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let p_staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hmc-p-staging"),
+        size: p_bytes.len() as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let accept_staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hmc-accept-staging"),
+        size: accept_bytes.len() as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("hmc-bind-group"),
+        layout: &bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: q_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: p_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: mean_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: inv_var_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: inv_mass_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: accept_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: q_prop_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: p_prop_buf.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("hmc-compute-encoder"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("hmc-compute-pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        let workgroups = (n as u32).div_ceil(64);
+        pass.dispatch_workgroups(workgroups, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&q_buf, 0, &q_staging, 0, q_bytes.len() as u64);
+    encoder.copy_buffer_to_buffer(&p_buf, 0, &p_staging, 0, p_bytes.len() as u64);
+    encoder.copy_buffer_to_buffer(
+        &accept_buf,
+        0,
+        &accept_staging,
+        0,
+        accept_bytes.len() as u64,
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let q_out = match crate::device::vulkan::readback_staging_buffer(
+        device,
+        &q_staging,
+        q_bytes.len() as u64,
+        bytes_to_f32_vec,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let p_out = match crate::device::vulkan::readback_staging_buffer(
+        device,
+        &p_staging,
+        p_bytes.len() as u64,
+        bytes_to_f32_vec,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let accept_out = match crate::device::vulkan::readback_staging_buffer(
+        device,
+        &accept_staging,
+        accept_bytes.len() as u64,
+        bytes_to_u32_vec,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+
+    for (dst, &src) in q.raw_slice_mut().iter_mut().zip(&q_out) {
+        *dst = f64::from(src);
+    }
+    for (dst, &src) in momentum.raw_slice_mut().iter_mut().zip(&p_out) {
+        *dst = f64::from(src);
+    }
+
+    let accept_counts: Vec<usize> = accept_out.iter().map(|&c| c as usize).collect();
+    let total_accepts: usize = accept_counts.iter().sum();
+    let denom = (n * config.n_steps).max(1) as f64;
+    let mut total_grad_evals = 0_usize;
+    for step in 0..config.n_steps {
+        let step_id = config.step_offset + (step as u64);
+        let l_steps = if config.halton_jitter && config.n_leapfrog > 1 {
+            let h = halton_base2(step_id + 1);
+            #[allow(clippy::cast_sign_loss)]
+            let l = ((h * (config.n_leapfrog as f64)).ceil() as usize).clamp(1, config.n_leapfrog);
+            l
+        } else {
+            config.n_leapfrog
+        };
+        total_grad_evals += n * (l_steps + 1);
+    }
+
+    Some(Ok(CheesHmcSoaResult {
+        accept_rate: (total_accepts as f64) / denom,
+        accept_counts,
+        used_f32_forces: true,
+        executed_on_device: true,
+        predicted_f32_roundoff_err: pred_roundoff_err,
+        final_means: q.coord_means(),
+        final_vars: q.coord_vars(),
+        total_grad_evals,
+    }))
+}
+
+/// Execute [`BATCHED_BLOCK_CSIR_SOA_WGSL`] directly on a real Vulkan `wgpu` device for
+/// per-block evidence reduction, categorical resampling, and Rao-Blackwellized means.
+///
+/// # Errors
+/// Returns [`GpuError::VulkanUnavailable`] if no Vulkan adapter is present or
+/// [`GpuError::VulkanComputeError`] on device readback failure.
+#[cfg(feature = "vulkan")]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::too_many_lines,
+    clippy::type_complexity
+)]
+pub fn run_batched_block_csir_wgpu_reduction(
+    proposals_soa: &SoaParticleBuffer,
+    log_weights: &[f64],
+    uniform_draws: &[f64],
+    n_blocks: usize,
+    n_candidates: usize,
+    is_conditional: bool,
+) -> Result<(Vec<f32>, Vec<u32>, Vec<f32>), GpuError> {
+    let (_adapter_name, device, queue) =
+        get_or_init_vulkan_soa_device().ok_or_else(|| GpuError::VulkanUnavailable {
+            message: "no Vulkan adapter available".to_owned(),
+        })?;
+    let d = proposals_soa.dim();
+    let stride = proposals_soa.stride();
+    let mut uniform_bytes = Vec::with_capacity(32);
+    uniform_bytes.extend_from_slice(&(n_blocks as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&(n_candidates as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&(d as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&(stride as u32).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&u32::from(is_conditional).to_ne_bytes());
+    uniform_bytes.extend_from_slice(&0_u32.to_ne_bytes());
+    uniform_bytes.extend_from_slice(&0_u32.to_ne_bytes());
+    uniform_bytes.extend_from_slice(&0_u32.to_ne_bytes());
+
+    let lw_f32: Vec<f32> = log_weights.iter().map(|&v| v as f32).collect();
+    let u_f32: Vec<f32> = uniform_draws.iter().map(|&v| v as f32).collect();
+
+    let (pipeline, bind_group_layout) = crate::device::vulkan::compile_pipeline(
+        device,
+        "vnext-block-csir-soa",
+        "vnext-block-csir-soa-pipeline",
+        BATCHED_BLOCK_CSIR_SOA_WGSL,
+        "batched_block_csir_soa",
+    );
+
+    let params_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "csir-params",
+        &uniform_bytes,
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let prop_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "csir-proposals",
+        &f32_slice_as_bytes(&proposals_soa.to_f32_soa()),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let lw_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "csir-log-weights",
+        &f32_slice_as_bytes(&lw_f32),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let u_buf = create_buffer_with_bytes(
+        device,
+        queue,
+        "csir-uniforms",
+        &f32_slice_as_bytes(&u_f32),
+        wgpu::BufferUsages::STORAGE,
+    );
+
+    let log_z_bytes = (n_blocks * 4) as u64;
+    let sel_bytes = (n_blocks * 4) as u64;
+    let rb_bytes = (d * n_blocks * 4) as u64;
+
+    let out_log_z = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("csir-out-log-z"),
+        size: log_z_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let out_sel = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("csir-out-sel"),
+        size: sel_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let out_rb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("csir-out-rb"),
+        size: rb_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+
+    let st_log_z = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("csir-st-log-z"),
+        size: log_z_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let st_sel = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("csir-st-sel"),
+        size: sel_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let st_rb = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("csir-st-rb"),
+        size: rb_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("csir-bind-group"),
+        layout: &bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: prop_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: lw_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: u_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: out_log_z.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: out_sel.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: out_rb.as_entire_binding(),
+            },
+        ],
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("csir-encoder"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("csir-pass"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups((n_blocks as u32).div_ceil(64), 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&out_log_z, 0, &st_log_z, 0, log_z_bytes);
+    encoder.copy_buffer_to_buffer(&out_sel, 0, &st_sel, 0, sel_bytes);
+    encoder.copy_buffer_to_buffer(&out_rb, 0, &st_rb, 0, rb_bytes);
+    queue.submit(Some(encoder.finish()));
+
+    let log_z_vec = crate::device::vulkan::readback_staging_buffer(
+        device,
+        &st_log_z,
+        log_z_bytes,
+        bytes_to_f32_vec,
+    )?;
+    let sel_vec = crate::device::vulkan::readback_staging_buffer(
+        device,
+        &st_sel,
+        sel_bytes,
+        bytes_to_u32_vec,
+    )?;
+    let rb_vec =
+        crate::device::vulkan::readback_staging_buffer(device, &st_rb, rb_bytes, bytes_to_f32_vec)?;
+    Ok((log_z_vec, sel_vec, rb_vec))
 }
 
 // ============================================================================
 // 5. SoA Target Abstraction & Analytical Test/Benchmark Targets
 // ============================================================================
 
+/// Native WGSL target parameterization for direct GPU SoA device execution.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GpuSoaTargetSpec {
+    /// Diagonal anisotropic Gaussian (`target_kind = 0`).
+    AnisotropicGaussian {
+        /// Target mean vector (`len == dim`).
+        mean: Vec<f32>,
+        /// Diagonal precision vector (`len == dim`).
+        inv_var: Vec<f32>,
+    },
+    /// Coupled-pair hybrid Rosenbrock (`target_kind = 1`).
+    Rosenbrock {
+        /// Location parameter `a`.
+        a: f32,
+        /// Banana curvature parameter `b`.
+        b: f32,
+    },
+}
+
 /// Batched SoA target log-density & gradient evaluator.
 pub trait SoaTarget: Sync {
     /// Parameter dimension `d`.
     fn dim(&self) -> usize;
+
+    /// Optional GPU-native target parameterization for direct WGSL device execution.
+    fn gpu_target_spec(&self) -> Option<GpuSoaTargetSpec> {
+        None
+    }
 
     /// Evaluate log-density `logp_out[p]` and gradient `grad_out[d, p]` for all particles
     /// in coalesced SoA layout.
@@ -1440,6 +2110,14 @@ impl AnisotropicGaussianTarget {
 impl SoaTarget for AnisotropicGaussianTarget {
     fn dim(&self) -> usize {
         self.mean.len()
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn gpu_target_spec(&self) -> Option<GpuSoaTargetSpec> {
+        Some(GpuSoaTargetSpec::AnisotropicGaussian {
+            mean: self.mean.iter().map(|&v| v as f32).collect(),
+            inv_var: self.inv_var.iter().map(|&v| v as f32).collect(),
+        })
     }
 
     fn eval_soa(
@@ -1526,6 +2204,18 @@ impl RosenbrockTarget {
 impl SoaTarget for RosenbrockTarget {
     fn dim(&self) -> usize {
         self.dim
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn gpu_target_spec(&self) -> Option<GpuSoaTargetSpec> {
+        if self.dim >= 2 && self.dim.is_multiple_of(2) {
+            Some(GpuSoaTargetSpec::Rosenbrock {
+                a: self.a as f32,
+                b: self.b as f32,
+            })
+        } else {
+            None
+        }
     }
 
     fn eval_soa(
@@ -1711,6 +2401,8 @@ pub struct CheesHmcSoaResult {
     pub accept_counts: Vec<usize>,
     /// Whether mixed `f32` inner forces + Dekker [`DoubleFloat`] MH verification was active.
     pub used_f32_forces: bool,
+    /// Whether the kernel executed on a real Vulkan `wgpu` device (vs. CPU SoA host fallback).
+    pub executed_on_device: bool,
     /// Predicted `f32` roundoff energy error evaluated by the §4 gate.
     pub predicted_f32_roundoff_err: f64,
     /// Final per-coordinate ensemble means across all particles.
@@ -1836,6 +2528,21 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
             integrator_err_budget,
         } => allow_f32_forces(pred_roundoff_err, integrator_err_budget),
     };
+
+    #[cfg(feature = "vulkan")]
+    if use_f32_forces
+        && let Some(spec) = target.gpu_target_spec()
+        && let Some(device_res) = try_run_persistent_chees_hmc_wgpu(
+            &spec,
+            q,
+            momentum,
+            &inv_mass,
+            config,
+            pred_roundoff_err,
+        )
+    {
+        return device_res;
+    }
 
     let mut grad_f32_buf = if use_f32_forces {
         vec![0.0_f32; q.backing_len()]
@@ -2031,6 +2738,7 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
         accept_rate: (total_accepts as f64) / denom,
         accept_counts,
         used_f32_forces: use_f32_forces,
+        executed_on_device: false,
         predicted_f32_roundoff_err: pred_roundoff_err,
         final_means: q.coord_means(),
         final_vars: q.coord_vars(),
@@ -2556,6 +3264,7 @@ where
         .collect();
 
     // 3. Per-block log Z_hat_i, ESS, categorical resampling, and Rao-Blackwellized moments.
+    let is_conditional = conditional_states.is_some();
     let resamp_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Resampling);
     let block_summaries: Vec<BlockSummary> = (0..n)
         .into_par_iter()
@@ -2563,7 +3272,15 @@ where
             let base = block_i * k;
             let lw = &log_weights[base..base + k];
             let lse = log_sum_exp(lw);
-            let log_z = lse - (k as f64).ln();
+            // In conditional mode (incumbent at slot 0), unbiased block evidence averages
+            // strictly over the K - 1 fresh candidate weights (slots 1..K); categorical
+            // transition resampling and Rao-Blackwellized moments still use all K candidates.
+            let log_z = if is_conditional {
+                let lse_fresh = log_sum_exp(&lw[1..]);
+                lse_fresh - ((k - 1) as f64).ln()
+            } else {
+                lse - (k as f64).ln()
+            };
 
             let mut norm_w = vec![0.0; k];
             let mut sum_w2 = 0.0;

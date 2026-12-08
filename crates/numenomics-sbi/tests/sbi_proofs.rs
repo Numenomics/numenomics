@@ -95,10 +95,12 @@ fn test_adapter_defensive_mixture_and_budget_laws() {
         vec!["test".to_owned()],
     )
     .expect("valid result");
-    assert!(!res.can_report_evidence);
     assert!(!res.can_report_evidence());
     let json = serde_json::to_string(&res).expect("serialize SbiAmortizedResult");
-    assert!(json.contains("\"can_report_evidence\":false"));
+    assert!(!json.contains("can_report_evidence"));
+    let roundtrip: SbiAmortizedResult =
+        serde_json::from_str(&json).expect("deserialize SbiAmortizedResult");
+    assert!(!roundtrip.can_report_evidence());
 
     // Zero-magic-number break-even amortization rule
     let dec_no = should_train_amortizer(100.0, 10.0, 2.0, 10.0);
@@ -470,11 +472,21 @@ fn test_tailflow_heavy_tail_base_vs_gaussian_collapse() {
     // Evaluate extreme tail point: y_obs = 0.0, extreme theta = 8.0 (far tail!)
     // Student-t base maintains polynomial tail density (finite, much higher log-density),
     // while Gaussian base suffers exponential tail collapse!
+    let ctx = ProposalContext {
+        data: &[0.0],
+        block_id: None,
+        hyperparams: &[],
+    };
+    // S20: Exact ExternalProposalAdapter::log_prob is withheld (returns None),
+    // while explicit approx_log_prob remains available for T4/T5 diagnostics.
+    assert!(tf_student.log_prob(&[8.0], ctx).is_none());
+    assert!(tf_gauss.log_prob(&[8.0], ctx).is_none());
+
     let lp_tail_student = tf_student
-        .log_prob_posterior(&[8.0], &[0.0])
+        .approx_log_prob(&[8.0], ctx)
         .expect("student tail lp");
     let lp_tail_gauss = tf_gauss
-        .log_prob_posterior(&[8.0], &[0.0])
+        .approx_log_prob(&[8.0], ctx)
         .expect("gauss tail lp");
     assert!(
         lp_tail_student.is_finite() && lp_tail_student > lp_tail_gauss + 5.0,

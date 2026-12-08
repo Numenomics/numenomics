@@ -806,7 +806,23 @@ impl TailFlowSbi {
         Ok(out)
     }
 
-    /// Evaluate `log q_psi(theta | y_obs)` by integrating the flow ODE backward from `t = 1`
+    /// Approximate conditional log-density `log q_psi(theta | context.data)` via backward
+    /// RK4 ODE integration and divergence accumulation.
+    ///
+    /// Strictly for `T4`/`T5` calibration, OOD diagnostics, and conformal scoring — NOT an
+    /// exact normalized proposal density (withheld from [`ExternalProposalAdapter::log_prob`]).
+    ///
+    /// # Errors
+    /// Propagates dimension or numerical errors from [`Self::log_prob_posterior`].
+    pub fn approx_log_prob(
+        &self,
+        theta: &[f64],
+        context: ProposalContext<'_>,
+    ) -> Result<f64, SbiError> {
+        self.log_prob_posterior(theta, context.data)
+    }
+
+    /// Evaluate approximate `log q_psi(theta | y_obs)` by integrating the flow ODE backward from `t = 1`
     /// to `t = 0` with instantaneous change-of-variables divergence tracking.
     ///
     /// # Errors
@@ -1513,8 +1529,11 @@ impl ExternalProposalAdapter for TailFlowSbi {
         self.sample_posterior(n, context.data, rng)
     }
 
-    fn log_prob(&self, theta: &[f64], context: ProposalContext<'_>) -> Option<f64> {
-        self.log_prob_posterior(theta, context.data).ok()
+    /// Returns `None`: `TailFlowSbi` uses an approximate backward-ODE / Hutchinson-divergence
+    /// density estimator, which is withheld from exact `TCE`/CSIR importance weighting.
+    /// Use [`TailFlowSbi::approx_log_prob`] strictly for `T4`/`T5` calibration and diagnostics.
+    fn log_prob(&self, _theta: &[f64], _context: ProposalContext<'_>) -> Option<f64> {
+        None
     }
 
     fn trained_prior_log_prob(&self, _theta: &[f64]) -> Option<f64> {

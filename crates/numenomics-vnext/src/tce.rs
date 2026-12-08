@@ -8,13 +8,17 @@
 //!    `alpha`), or a caller-supplied normalized proposal.
 //! 2. **Depth law**: a pilot Depth-1 IS pass measures the thermodynamic length
 //!    `Lambda ~ sd_q0(ln w)`; [`optimal_tempering_step`] returns `T`. `T = 0` keeps Depth-1
-//!    IS (unless the Pareto `k_hat` gate fails), `T >= 1` runs waste-free tempered SMC:
-//!    an adaptive pilot ladder at CESS fraction `1 / (1 + u*)`, then frozen production
-//!    passes on independent **islands** (unbiased `Z`: the mean of island estimates).
+//!    IS (unless the Pareto `k_hat` gate fails) and reports a **fresh** production batch
+//!    (the pilot weights that selected `T = 0` never enter the estimate), `T >= 1` runs
+//!    waste-free tempered SMC: an adaptive pilot ladder at CESS fraction `1 / (1 + u*)`,
+//!    then frozen production passes on independent **islands** (unbiased `Z`: the mean of
+//!    island estimates, valid only when every island reached `beta = 1`).
 //! 3. **StateGraph**: island stage increments become GLS edges over the rungs (holonomy
 //!    `chi^2` across islands), and MBAR pools every rung's samples for `ln Z`.
 //! 4. **Stationary continuation** with the free-width kernel law (ChEES vs pooled NUTS,
-//!    optional MAMS) until ESS `>= n_req` and nested R-hat is on target.
+//!    optional MAMS) until ESS `>= n_req` and nested R-hat is on target. Its few seeds carry
+//!    no mode masses, so its draws replace the ensemble's only after they reproduce the
+//!    ensemble's first two moments ([`Readout`]).
 //! 5. Optional **T0** `L`-lag coupled HMC (unbiased expectations + TV bound).
 
 pub mod cdo;
@@ -30,13 +34,14 @@ pub mod surrogate;
 use std::sync::Arc;
 
 use numenomics_core::rng::PhaseDomain;
+use serde::{Deserialize, Serialize};
 
 use crate::error::VNextError;
 use crate::laws::{
     HardwareProfile, KernelCostModel, RequestedTier, TemperingStep, UserContract, WidthDecision,
     optimal_tempering_step, optimal_warmup_length, select_width_and_kernel,
 };
-use crate::num::{logsumexp, mean, normalize_log_weights, variance};
+use crate::num::{logsumexp, mean, norm_quantile, normalize_log_weights, variance};
 use crate::sampling::{self, StreamTag};
 use crate::state_graph::{GlsSolution, MbarSolution, StateGraph, mbar};
 use crate::target::{Counted, EvalCounter, Target};
@@ -44,7 +49,7 @@ use crate::tce::coupled::{CoupledConfig, CoupledResult, run_coupled};
 use crate::tce::hmc::{Metric, QUARTER_PERIOD};
 use crate::tce::pathfinder::{PathfinderConfig, multipath_reference};
 use crate::tce::proposal::Proposal;
-use crate::tce::smc::{IsRun, SmcRun, SmcSettings, StageParams, depth1_is, smc_pass};
+use crate::tce::smc::{IsRun, SmcRun, SmcSettings, StageParams, depth1_is, depth1_is_in, smc_pass};
 use crate::tce::stationary::{StationaryConfig, StationaryOutput, run_stationary};
 
 /// TCE configuration: prices, hardware, and optional overrides.
@@ -96,19 +101,37 @@ impl TceConfig {
     }
 }
 
+/// Source of the public draws and moments of a [`TceOutput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Readout {
+    /// Resampled fresh production Depth-1 IS batch (`T = 0`).
+    ImportanceSampling,
+    /// Frozen-ladder SMC ensemble pooled over the islands (`T >= 1`).
+    Smc,
+    /// Stationary continuation: either it converged and its chains reproduced the
+    /// ensemble's moments (`stationary_consistent == Some(true)`), or no valid ensemble
+    /// existed to check against (`Some(false)`; mode masses unverified).
+    Stationary,
+}
+
 /// TCE output.
 #[derive(Debug)]
 pub struct TceOutput {
-    /// `ln Z` (log of the unbiased island-mean `Z`, or Depth-1 IS).
+    /// `ln Z` (log of the unbiased island-mean `Z`, or the production Depth-1 IS batch).
+    /// An evidence estimate only when [`Self::evidence_complete`].
     pub log_z: f64,
+    /// Every scheduled production island reached `beta = 1` (always `true` at depth 0).
+    pub evidence_complete: bool,
     /// Standard error of `ln Z` (max of island spread and GLS).
     pub log_z_se: f64,
     /// Tempering law output.
     pub tempering: TemperingStep,
     /// Width/kernel decision.
     pub width: Option<WidthDecision>,
-    /// Pilot / Depth-1 IS pass.
-    pub is_run: IsRun,
+    /// Pilot Depth-1 IS batch (selects the depth; never reported).
+    pub pilot_is: IsRun,
+    /// Fresh production Depth-1 IS batch (depth 0 only): the reported `ln Z` and draws.
+    pub production_is: Option<IsRun>,
     /// Pareto `k_hat` of the pilot IS weights.
     pub pilot_k_hat: Option<f64>,
     /// Frozen production SMC runs (one per island; empty at depth 0).
@@ -123,8 +146,13 @@ pub struct TceOutput {
     pub stationary: Option<StationaryOutput>,
     /// Coupled HMC (T0).
     pub coupled: Option<CoupledResult>,
-    /// Equally weighted posterior draws.
+    /// Equally weighted posterior draws (from [`Self::readout`]).
     pub draws: Vec<Vec<f64>>,
+    /// Source of `draws`, `mean` and `var`.
+    pub readout: Readout,
+    /// Stationary continuation converged **and** its pool matched the ensemble's moments
+    /// (`None` if no stationary draws).
+    pub stationary_consistent: Option<bool>,
     /// Posterior mean (Rao–Blackwellized where available).
     pub mean: Vec<f64>,
     /// Posterior variance.
@@ -181,6 +209,31 @@ fn resample_draws(xs: &[Vec<f64>], lw: &[f64], n: usize, seed: u64) -> Vec<Vec<f
         .collect()
 }
 
+/// Two-sample `z` tests of `E[x_j]` and `E[x_j^2]` between the reference ensemble `a`
+/// (effective size `n_a`) and the stationary pool `b` (effective size `n_b`), Bonferroni
+/// over the `2 d` tests at level `alpha`. Chains that never left their seeds' basins carry
+/// the seed allocation instead of the mode masses, which shifts these moments.
+fn moments_agree(a: &[Vec<f64>], n_a: f64, b: &[Vec<f64>], n_b: f64, alpha: f64) -> bool {
+    let d = a.first().map_or(0, Vec::len);
+    let z = norm_quantile(1.0 - alpha / (4.0 * d.max(1) as f64));
+    let size = |n: f64, len: usize| {
+        if n.is_finite() && n >= 1.0 {
+            n
+        } else {
+            len as f64
+        }
+    };
+    let (n_a, n_b) = (size(n_a, a.len()), size(n_b, b.len()));
+    (0..d).all(|j| {
+        [1, 2].into_iter().all(|p| {
+            let fa: Vec<f64> = a.iter().map(|x| x[j].powi(p)).collect();
+            let fb: Vec<f64> = b.iter().map(|x| x[j].powi(p)).collect();
+            let v = variance(&fa).max(variance(&fb));
+            (mean(&fa) - mean(&fb)).abs() <= z * (v / n_a + v / n_b).sqrt()
+        })
+    })
+}
+
 fn moments(xs: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>) {
     let d = xs.first().map_or(0, Vec::len);
     let col = |j: usize| xs.iter().map(|x| x[j]).collect::<Vec<f64>>();
@@ -215,9 +268,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let lanes = n_req.div_ceil(steps_per_lane).max(w_free).max(2);
     let n_particles = lanes * steps_per_lane;
 
-    // Pilot Depth-1 IS (also the T = 0 result).
-    let is_run = depth1_is(&tgt, q0.as_ref(), n_particles, seed);
-    let finite: Vec<f64> = is_run
+    // Pilot Depth-1 IS: selects the depth only (its weights never enter a reported estimate).
+    let pilot_is = depth1_is_in(&tgt, q0.as_ref(), n_particles, seed, PhaseDomain::Pilot);
+    let finite: Vec<f64> = pilot_is
         .log_weights
         .iter()
         .copied()
@@ -229,7 +282,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         f64::INFINITY
     };
     let psis = numenomics_diag::psis::compute_hz_psis(
-        &is_run.log_weights,
+        &pilot_is.log_weights,
         numenomics_diag::psis::TiedWeightsPolicy::Undefined,
     );
     let pilot_k_hat = psis.k_hat;
@@ -258,9 +311,19 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let mut mbar_sol = None;
     let mut gls = None;
     let mut n_collapse = 0;
+    let mut production_is = None;
+    let mut evidence_complete = true;
+    // Effective size of the ensemble's mode masses.
+    let n_eff_ensemble;
     let (log_z, log_z_se, mut draws) = if depth == 0 {
-        let draws = resample_draws(&is_run.draws, &is_run.log_weights, n_particles, seed);
-        (is_run.log_z, is_run.log_z_se, draws)
+        // Fresh production batch on disjoint substreams: conditional on the pilot's depth
+        // decision it is still an i.i.d. q0 sample, so its weight mean is unbiased for Z.
+        let prod = depth1_is(&tgt, q0.as_ref(), n_particles, seed);
+        let draws = resample_draws(&prod.draws, &prod.log_weights, n_particles, seed);
+        n_eff_ensemble = prod.ess;
+        let out = (prod.log_z, prod.log_z_se, draws);
+        production_is = Some(prod);
+        out
     } else {
         let settings = SmcSettings {
             lanes,
@@ -270,7 +333,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             max_evals: budget.saturating_sub(counter.total() as usize),
         };
         let (frozen, pilot) = smc_pass(&tgt, q0.as_ref(), &settings, None, 0);
-        completed &= pilot.completed;
+        completed &= pilot.reached_beta_one;
         ladder = frozen;
         // Islands: at least two independent frozen passes (holonomy needs a cycle).
         let islands = 2usize;
@@ -280,7 +343,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 ..settings
             };
             let (_, run) = smc_pass(&tgt, q0.as_ref(), &s, Some(&ladder), i as u64 + 1);
-            completed &= run.completed;
+            completed &= run.reached_beta_one;
+            evidence_complete &= run.reached_beta_one;
             n_collapse += run.n_collapse;
             smc_runs.push(run);
         }
@@ -331,6 +395,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             .iter()
             .flat_map(|r| r.particles.iter().map(|p| p.x.clone()))
             .collect();
+        // Mode membership is fixed along a waste-free chain: one unit per resampled ancestor.
+        n_eff_ensemble = (lanes * smc_runs.len()) as f64;
         (log_z, island_se.max(gls_se), draws)
     };
 
@@ -399,24 +465,52 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         coupled = Some(res);
     }
 
-    let (mean_v, var_v) = match &stationary {
-        Some(s) if s.rb.n > 0 => (s.rb.mean(), s.rb.var()),
-        _ => moments(&draws),
+    // Public readout. The stationary chains start from a handful of ensemble rows, so their
+    // pooled draws carry the seed allocation unless the chains crossed between basins; they
+    // replace the ensemble (which carries the mode masses) only once they reproduce its
+    // moments. Without a valid ensemble (islands below beta = 1) nothing can be checked.
+    let ensemble_valid = depth == 0 || evidence_complete;
+    let mut readout = if depth == 0 {
+        Readout::ImportanceSampling
+    } else {
+        Readout::Smc
     };
+    let mut stationary_consistent = None;
     if let Some(s) = &stationary {
         let pooled = s.pooled();
         if !pooled.is_empty() {
-            draws = pooled;
+            // Convergence first: with ESS >= n_req the moment test has power (stuck chains
+            // have a bulk ESS of a few units, so their wide error bar would "agree").
+            let ok = ensemble_valid
+                && s.converged
+                && moments_agree(
+                    &draws,
+                    n_eff_ensemble,
+                    &pooled,
+                    s.convergence.ess_bulk,
+                    cfg.contract.alpha,
+                );
+            stationary_consistent = Some(ok);
+            if ok || !ensemble_valid {
+                readout = Readout::Stationary;
+                draws = pooled;
+            }
         }
     }
+    let (mean_v, var_v) = match &stationary {
+        Some(s) if readout == Readout::Stationary && s.rb.n > 0 => (s.rb.mean(), s.rb.var()),
+        _ => moments(&draws),
+    };
     let n_evals = counter.total();
     completed &= n_evals <= budget as u64;
     Ok(TceOutput {
         log_z,
+        evidence_complete,
         log_z_se,
         tempering,
         width,
-        is_run,
+        pilot_is,
+        production_is,
         pilot_k_hat,
         smc_runs,
         ladder,
@@ -425,10 +519,41 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         stationary,
         coupled,
         draws,
+        readout,
+        stationary_consistent,
         mean: mean_v,
         var: var_v,
         n_evals,
         completed,
         n_collapse,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moments_agree;
+
+    fn split(n: usize, frac_plus: f64) -> Vec<Vec<f64>> {
+        let n_plus = (frac_plus * n as f64).round() as usize;
+        (0..n)
+            .map(|i| {
+                let m = if i < n_plus { 5.0 } else { -5.0 };
+                vec![
+                    m + 0.3 * (i as f64 * 0.7).sin(),
+                    0.3 * (i as f64 * 1.3).cos(),
+                ]
+            })
+            .collect()
+    }
+
+    /// S4: chains stuck in the seeds' basin do not reproduce the ensemble's mode masses.
+    #[test]
+    fn stationary_readout_needs_the_ensemble_mode_masses() {
+        let ens = split(400, 0.7);
+        assert!(moments_agree(&ens, 200.0, &split(400, 0.7), 400.0, 0.05));
+        assert!(moments_agree(&ens, 200.0, &split(400, 0.68), 400.0, 0.05));
+        // All chains seeded in the + basin, or seeds split 2:2.
+        assert!(!moments_agree(&ens, 200.0, &split(400, 1.0), 400.0, 0.05));
+        assert!(!moments_agree(&ens, 200.0, &split(400, 0.5), 400.0, 0.05));
+    }
 }

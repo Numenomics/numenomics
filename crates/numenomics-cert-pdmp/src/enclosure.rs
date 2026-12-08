@@ -669,7 +669,86 @@ pub fn sample_tilted_1d(lo: f64, hi: f64, a: f64, u: f64) -> f64 {
     x.clamp(lo, hi)
 }
 
+/// Sample `Z ~ N(0, 1)` truncated to `[a, b]` with `a > 0` using Robert (1995)'s exact
+/// exponential-proposal accept-reject algorithm (`alpha* = (a + sqrt(a^2 + 4)) / 2`).
+///
+/// Proposes from `Exp(alpha*)` truncated to `[a, b]` and accepts with probability
+/// `exp(-0.5 * ((z - alpha*)^2 - (min(alpha*, b) - alpha*)^2))`, producing draws from
+/// the exact truncated standard normal law with high acceptance across all tails
+/// (`[6, 12]`, `[20, 30]`, narrow or wide).
+fn sample_robert_right_tail(a: f64, b: f64, rng: &mut Substream) -> f64 {
+    let alpha = f64::midpoint(a, (a * a + 4.0).sqrt());
+    let m = alpha.min(b);
+    let m_shift = (m - alpha) * (m - alpha);
+    loop {
+        let u1 = rng.uniform_f64();
+        let z = sample_tilted_1d(a, b, -alpha, u1);
+        let u2 = rng.uniform_f64();
+        let diff = z - alpha;
+        let log_acc = -0.5 * (diff * diff - m_shift);
+        if u2.ln() <= log_acc {
+            return z.clamp(a, b);
+        }
+    }
+}
+
+/// Exact tail-stable sampler for `X ~ N(mu, sigma^2)` truncated to `[lo, hi]` using `rng`.
+///
+/// Uses inverse-CDF in the central region where `Phi(z_hi) - Phi(z_lo)` is well-conditioned,
+/// and Robert (1995)'s exact exponential-proposal accept-reject algorithm in the tails
+/// (`z_lo >= 5.0` or `z_hi <= -5.0`, or ultra-narrow intervals) so the sampled law matches
+/// the exact truncated-Gaussian density across all tails (`[6, 12]`, `[20, 30]`, etc.).
+pub fn sample_truncated_normal_1d_rng(
+    mu: f64,
+    sigma: f64,
+    lo: f64,
+    hi: f64,
+    rng: &mut Substream,
+) -> f64 {
+    if sigma <= 0.0 || !sigma.is_finite() {
+        return lo.clamp(lo, hi);
+    }
+    let z_lo = (lo - mu) / sigma;
+    let z_hi = (hi - mu) / sigma;
+    if z_lo >= 5.0 {
+        let z_draw = sample_robert_right_tail(z_lo, z_hi, rng);
+        return (mu + sigma * z_draw).clamp(lo, hi);
+    }
+    if z_hi <= -5.0 {
+        let z_draw = -sample_robert_right_tail(-z_hi, -z_lo, rng);
+        return (mu + sigma * z_draw).clamp(lo, hi);
+    }
+    let cdf_a = norm_cdf_f64(z_lo);
+    let cdf_b = norm_cdf_f64(z_hi);
+    if cdf_b - cdf_a > 1e-12 {
+        let u = rng.uniform_f64();
+        let prob = cdf_a + u * (cdf_b - cdf_a);
+        let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
+        return (mu + sigma * z_draw).clamp(lo, hi);
+    }
+    if z_lo > 0.0 {
+        let z_draw = sample_robert_right_tail(z_lo, z_hi, rng);
+        return (mu + sigma * z_draw).clamp(lo, hi);
+    }
+    if z_hi < 0.0 {
+        let z_draw = -sample_robert_right_tail(-z_hi, -z_lo, rng);
+        return (mu + sigma * z_draw).clamp(lo, hi);
+    }
+    // Ultra-narrow interval straddling 0: uniform accept-reject with exp(-0.5 * z^2)
+    let z_draw = loop {
+        let z = z_lo + rng.uniform_f64() * (z_hi - z_lo);
+        if rng.uniform_f64().ln() <= -0.5 * z * z {
+            break z;
+        }
+    };
+    (mu + sigma * z_draw).clamp(lo, hi)
+}
+
 /// Sample `X ~ N(mu, sigma^2)` truncated to `[lo, hi]` given `u in (0, 1)`.
+///
+/// Uses inverse-CDF in the central region and delegates tail regions (`z_lo >= 5.0` or
+/// `z_hi <= -5.0`) to Robert (1995)'s exact accept-reject sampler via a deterministic
+/// `Philox-4x32` substream derived from `u`.
 #[must_use]
 pub fn sample_truncated_normal_1d(mu: f64, sigma: f64, lo: f64, hi: f64, u: f64) -> f64 {
     if sigma <= 0.0 || !sigma.is_finite() {
@@ -677,16 +756,26 @@ pub fn sample_truncated_normal_1d(mu: f64, sigma: f64, lo: f64, hi: f64, u: f64)
     }
     let z_lo = (lo - mu) / sigma;
     let z_hi = (hi - mu) / sigma;
-    if z_lo >= 6.0 {
-        let z_draw = sample_tilted_1d(z_lo, z_hi, -z_lo, u);
-        return (mu + sigma * z_draw).clamp(lo, hi);
-    }
-    if z_hi <= -6.0 {
-        let z_draw = sample_tilted_1d(z_lo, z_hi, -z_hi, u);
-        return (mu + sigma * z_draw).clamp(lo, hi);
+    if z_lo >= 5.0 || z_hi <= -5.0 {
+        let mut rng = Substream::new(
+            u.to_bits(),
+            numenomics_core::rng::PhaseDomain::Production,
+            0x524F_4254,
+            0,
+        );
+        return sample_truncated_normal_1d_rng(mu, sigma, lo, hi, &mut rng);
     }
     let cdf_a = norm_cdf_f64(z_lo);
     let cdf_b = norm_cdf_f64(z_hi);
+    if cdf_b - cdf_a <= 1e-12 {
+        let mut rng = Substream::new(
+            u.to_bits(),
+            numenomics_core::rng::PhaseDomain::Production,
+            0x524F_4254,
+            1,
+        );
+        return sample_truncated_normal_1d_rng(mu, sigma, lo, hi, &mut rng);
+    }
     let prob = cdf_a + u * (cdf_b - cdf_a);
     let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
     (mu + sigma * z_draw).clamp(lo, hi)
@@ -966,8 +1055,22 @@ pub fn compute_cell_mass_bounds(
                         }
                     }
                     ReferenceMeasureKind::Lebesgue => {
-                        if beta.abs() <= 1e-14 {
+                        if beta == 0.0 {
                             let int_j = log_tilted_1d_integral_interval(lo, hi, alpha_iv);
+                            log_int_iv = log_int_iv.add(int_j);
+                        } else if beta.abs() <= 1e-14 {
+                            // Never drop a nonzero quadratic term without enclosing
+                            // 0.5 * beta * (z - mid)^2 over the full cell width!
+                            let mid = f64::midpoint(lo, hi);
+                            let mid_iv = Interval::point(mid);
+                            let half_beta_iv = Interval::point(0.5).mul(beta_iv);
+                            let dev = Interval::point(lo).hull(Interval::point(hi)).sub(mid_iv);
+                            let quad_rem = half_beta_iv.mul(dev.sq());
+                            convex_extra = convex_extra.add(quad_rem);
+                            let lin_slope_iv = alpha_iv.add(beta_iv.mul(mid_iv));
+                            let base_shift_iv = half_beta_iv.neg().mul(mid_iv.sq());
+                            log_base_iv = log_base_iv.add(base_shift_iv);
+                            let int_j = log_tilted_1d_integral_interval(lo, hi, lin_slope_iv);
                             log_int_iv = log_int_iv.add(int_j);
                         } else if beta < 0.0 {
                             // Concave Gaussian under Lebesgue: complete the square with full intervals
@@ -1110,9 +1213,18 @@ pub fn sample_cell_proposal_from_u(
                         }
                     }
                     ReferenceMeasureKind::Lebesgue => {
-                        if qj.abs() <= 1e-14 {
+                        if qj == 0.0 {
                             let v = sample_tilted_1d(lo, hi, alpha, u);
                             log_unnorm += alpha * v;
+                            v
+                        } else if qj.abs() <= 1e-14 {
+                            let mid = f64::midpoint(lo, hi);
+                            let dev_max = (hi - mid).max(mid - lo);
+                            let lin_slope = alpha + qj * mid;
+                            let quad_hi = (0.5 * qj * dev_max * dev_max).max(0.0);
+                            let base_shift = -0.5 * qj * mid * mid + quad_hi;
+                            let v = sample_tilted_1d(lo, hi, lin_slope, u);
+                            log_unnorm += base_shift + lin_slope * v;
                             v
                         } else if qj < 0.0 {
                             let tau = -qj;
@@ -1143,6 +1255,7 @@ pub fn sample_cell_proposal_from_u(
 
 /// Draw one exact sample `z` from the cell's proposal distribution `q_k` using `rng`,
 /// returning `(z, log_q_norm(z))`.
+#[allow(clippy::too_many_lines)]
 pub fn sample_cell_proposal(
     measure: ReferenceMeasureKind,
     cell_lo: &[f64],
@@ -1151,8 +1264,109 @@ pub fn sample_cell_proposal(
     log_cell_prop_mass: f64,
     rng: &mut Substream,
 ) -> (Vec<f64>, f64) {
-    let u: Vec<f64> = (0..cell_lo.len()).map(|_| rng.uniform_f64()).collect();
-    sample_cell_proposal_from_u(measure, cell_lo, cell_hi, enclosure, log_cell_prop_mass, &u)
+    let d = cell_lo.len();
+    let mut z = vec![0.0; d];
+    let mut log_unnorm;
+
+    match enclosure {
+        ResidualEnclosure::Constant(rem) => {
+            log_unnorm = rem.hi;
+            for j in 0..d {
+                let zj = match measure {
+                    ReferenceMeasureKind::StandardNormal => {
+                        let v =
+                            sample_truncated_normal_1d_rng(0.0, 1.0, cell_lo[j], cell_hi[j], rng);
+                        log_unnorm += -0.5 * v * v - HALF_LN_2PI;
+                        v
+                    }
+                    ReferenceMeasureKind::Lebesgue => {
+                        cell_lo[j] + rng.uniform_f64() * (cell_hi[j] - cell_lo[j])
+                    }
+                };
+                z[j] = zj;
+            }
+        }
+        ResidualEnclosure::QuadraticTaylor {
+            center,
+            const_term,
+            linear,
+            quad_diag,
+            remainder,
+        } => {
+            log_unnorm = *const_term + remainder.hi;
+            for j in 0..d {
+                let lo = cell_lo[j];
+                let hi = cell_hi[j];
+                let cj = center[j];
+                let lj = linear[j];
+                let qj = quad_diag[j];
+                let alpha = lj - qj * cj;
+                let shift_c = -lj * cj + 0.5 * qj * cj * cj;
+                log_unnorm += shift_c;
+
+                let zj = match measure {
+                    ReferenceMeasureKind::StandardNormal => {
+                        let tau = 1.0 - qj;
+                        if tau > 1e-14 {
+                            let mu = alpha / tau;
+                            let sigma = 1.0 / tau.sqrt();
+                            let v = sample_truncated_normal_1d_rng(mu, sigma, lo, hi, rng);
+                            log_unnorm += -0.5 * v * v - HALF_LN_2PI + alpha * v + 0.5 * qj * v * v;
+                            v
+                        } else if tau >= -1e-14 {
+                            let v = sample_tilted_1d(lo, hi, alpha, rng.uniform_f64());
+                            log_unnorm += -HALF_LN_2PI + alpha * v;
+                            v
+                        } else {
+                            let pos_quad = -0.5 * tau;
+                            let mid = f64::midpoint(lo, hi);
+                            let dev_max = (hi - mid).max(mid - lo);
+                            let lin_slope = alpha + 2.0 * pos_quad * mid;
+                            let base_shift = -pos_quad * mid * mid + pos_quad * dev_max * dev_max;
+                            let v = sample_tilted_1d(lo, hi, lin_slope, rng.uniform_f64());
+                            log_unnorm += -HALF_LN_2PI + base_shift + lin_slope * v;
+                            v
+                        }
+                    }
+                    ReferenceMeasureKind::Lebesgue => {
+                        if qj == 0.0 {
+                            let v = sample_tilted_1d(lo, hi, alpha, rng.uniform_f64());
+                            log_unnorm += alpha * v;
+                            v
+                        } else if qj.abs() <= 1e-14 {
+                            let mid = f64::midpoint(lo, hi);
+                            let dev_max = (hi - mid).max(mid - lo);
+                            let lin_slope = alpha + qj * mid;
+                            let quad_hi = (0.5 * qj * dev_max * dev_max).max(0.0);
+                            let base_shift = -0.5 * qj * mid * mid + quad_hi;
+                            let v = sample_tilted_1d(lo, hi, lin_slope, rng.uniform_f64());
+                            log_unnorm += base_shift + lin_slope * v;
+                            v
+                        } else if qj < 0.0 {
+                            let tau = -qj;
+                            let mu = alpha / tau;
+                            let sigma = 1.0 / tau.sqrt();
+                            let v = sample_truncated_normal_1d_rng(mu, sigma, lo, hi, rng);
+                            log_unnorm += alpha * v + 0.5 * qj * v * v;
+                            v
+                        } else {
+                            let pos_quad = 0.5 * qj;
+                            let mid = f64::midpoint(lo, hi);
+                            let dev_max = (hi - mid).max(mid - lo);
+                            let lin_slope = alpha + 2.0 * pos_quad * mid;
+                            let base_shift = -pos_quad * mid * mid + pos_quad * dev_max * dev_max;
+                            let v = sample_tilted_1d(lo, hi, lin_slope, rng.uniform_f64());
+                            log_unnorm += base_shift + lin_slope * v;
+                            v
+                        }
+                    }
+                };
+                z[j] = zj;
+            }
+        }
+    }
+
+    (z, log_unnorm - log_cell_prop_mass)
 }
 
 /// Draw an antithetic pair `((z, log_q), (z_anti, log_q_anti))` from `q_k` via `(u, 1 - u)`.
@@ -1198,17 +1412,17 @@ pub fn sample_cell_constant_ref(
     let mut z = vec![0.0; d];
     let mut log_q = 0.0;
     for j in 0..d {
-        let u = rng.uniform_f64();
         let lo = cell_lo[j];
         let hi = cell_hi[j];
         match measure {
             ReferenceMeasureKind::StandardNormal => {
-                let v = sample_truncated_normal_1d(0.0, 1.0, lo, hi, u);
+                let v = sample_truncated_normal_1d_rng(0.0, 1.0, lo, hi, rng);
                 let mass = norm_cdf_diff_interval(lo, hi).midpoint().max(1e-300);
                 log_q += -0.5 * v * v - HALF_LN_2PI - mass.ln();
                 z[j] = v;
             }
             ReferenceMeasureKind::Lebesgue => {
+                let u = rng.uniform_f64();
                 let w = (hi - lo).max(1e-300);
                 z[j] = lo + u * w;
                 log_q -= w.ln();

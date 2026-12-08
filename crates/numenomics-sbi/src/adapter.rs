@@ -657,8 +657,6 @@ pub struct SbiAmortizedResult {
     pub conformal_alpha: f64,
     /// Variance of `q_psi`-vs-`r_omega` log-ratio discrepancy at `y_obs` (OOD diagnostic).
     pub ood_ratio_var: f64,
-    /// Structurally enforced `false` — amortized SBI outputs cannot report marginal evidence `Z`.
-    pub can_report_evidence: bool,
     /// Detailed calibration and sharpness report.
     pub calibration: CalibrationReport,
     /// Structured provenance notes.
@@ -711,7 +709,6 @@ impl SbiAmortizedResult {
             conformal_threshold,
             conformal_alpha,
             ood_ratio_var,
-            can_report_evidence: false,
             calibration,
             notes,
         })
