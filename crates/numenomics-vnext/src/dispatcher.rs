@@ -677,21 +677,21 @@ impl SlotSource<f64> for ConstOnlySlots {
 }
 
 /// Evaluate a parameter-independent tape subgraph rooted at `node` via `numenomics-ir`'s
-/// own [`LocalTape::eval`] (`S27`), cloning each reachable node at most once in iterative
-/// topological order (`S33`, `O(|V|)` time and memory even on exponentially shared DAGs).
+/// own [`LocalTape::eval`] (`S27`), returning literal constants in `O(1)` with zero allocation
+/// and cloning only the `|R|` reachable nodes for compound expressions (`S33`, `S36`).
 fn tape_const_value(tape: &LocalTape, node: u32) -> Option<f64> {
     let root_idx = node as usize;
-    if root_idx >= tape.nodes.len() {
-        return None;
+    let root_node = *tape.nodes.get(root_idx)?;
+    if let TNode::Const(c) = root_node {
+        return Some(c);
     }
-    let mut reachable = vec![false; root_idx + 1];
+    let mut visited = std::collections::HashSet::new();
     let mut stack = vec![root_idx];
     while let Some(idx) = stack.pop() {
-        if reachable[idx] {
+        if !visited.insert(idx) {
             continue;
         }
-        reachable[idx] = true;
-        match tape.nodes[idx] {
+        match *tape.nodes.get(idx)? {
             TNode::Const(_) => {}
             TNode::Slot(_) | TNode::Hole => return None,
             TNode::Un(_, a) => {
@@ -699,7 +699,7 @@ fn tape_const_value(tape: &LocalTape, node: u32) -> Option<f64> {
                 if ai >= idx {
                     return None;
                 }
-                if !reachable[ai] {
+                if !visited.contains(&ai) {
                     stack.push(ai);
                 }
             }
@@ -708,31 +708,30 @@ fn tape_const_value(tape: &LocalTape, node: u32) -> Option<f64> {
                 if ai >= idx || bi >= idx {
                     return None;
                 }
-                if !reachable[ai] {
+                if !visited.contains(&ai) {
                     stack.push(ai);
                 }
-                if !reachable[bi] {
+                if !visited.contains(&bi) {
                     stack.push(bi);
                 }
             }
         }
     }
+    let mut ordered: Vec<usize> = visited.into_iter().collect();
+    ordered.sort_unstable();
     let mut sub = LocalTape::new();
-    let mut remap = vec![u32::MAX; root_idx + 1];
-    for idx in 0..=root_idx {
-        if !reachable[idx] {
-            continue;
-        }
+    let mut remap = std::collections::HashMap::with_capacity(ordered.len());
+    for idx in ordered {
         let new_id = match tape.nodes[idx] {
             TNode::Const(c) => sub.push_const(c),
-            TNode::Un(op, a) => sub.push_un(op, remap[a as usize]),
-            TNode::Bin(op, a, b) => sub.push_bin(op, remap[a as usize], remap[b as usize]),
+            TNode::Un(op, a) => sub.push_un(op, remap[&(a as usize)]),
+            TNode::Bin(op, a, b) => sub.push_bin(op, remap[&(a as usize)], remap[&(b as usize)]),
             TNode::Slot(_) | TNode::Hole => return None,
         };
-        remap[idx] = new_id;
+        remap.insert(idx, new_id);
     }
     let vals = sub.eval::<f64>(&ConstOnlySlots, None).ok()?;
-    vals.get(remap[root_idx] as usize).copied()
+    vals.get(remap[&root_idx] as usize).copied()
 }
 
 /// Returns `true` iff `level` of discrete coordinate `disc_idx` is proven to have

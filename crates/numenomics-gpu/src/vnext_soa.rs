@@ -2705,7 +2705,7 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
     });
     let use_f32_forces = match config.force_precision {
         ForcePrecisionMode::Fp64 => false,
-        ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh => quant_safe && forces_fit_f32,
+        ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh => true,
         ForcePrecisionMode::Auto {
             integrator_err_budget,
         } => {

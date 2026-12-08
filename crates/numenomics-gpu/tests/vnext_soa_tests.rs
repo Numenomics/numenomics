@@ -895,7 +895,25 @@ fn s18_large_offset_gaussian_preserves_precision() {
     }
 }
 
-struct TightGaussNoSpec(f64);
+struct TightGaussNoSpec {
+    sigma: f64,
+    evals: std::sync::atomic::AtomicUsize,
+}
+
+impl TightGaussNoSpec {
+    fn new(sigma: f64) -> Self {
+        Self {
+            sigma,
+            evals: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+    fn reset_evals(&self) {
+        self.evals.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn evals(&self) -> usize {
+        self.evals.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 
 impl numenomics_gpu::vnext_soa::SoaTarget for TightGaussNoSpec {
     fn dim(&self) -> usize {
@@ -907,12 +925,24 @@ impl numenomics_gpu::vnext_soa::SoaTarget for TightGaussNoSpec {
         logp_out: &mut [f64],
         grad_out: &mut SoaParticleBuffer,
     ) {
-        let iv = 1.0 / (self.0 * self.0);
+        self.evals
+            .fetch_add(q.n_particles(), std::sync::atomic::Ordering::Relaxed);
+        let iv = 1.0 / (self.sigma * self.sigma);
         let qs = q.coord_slice(0);
         let gs = grad_out.coord_slice_mut(0);
         for p in 0..q.n_particles() {
             logp_out[p] = -0.5 * iv * qs[p] * qs[p];
             gs[p] = -iv * qs[p];
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    fn eval_grad_f32_soa(&self, q: &SoaParticleBuffer, grad_f32_out: &mut [f32]) {
+        self.evals
+            .fetch_add(q.n_particles(), std::sync::atomic::Ordering::Relaxed);
+        let iv = 1.0 / (self.sigma * self.sigma);
+        let qs = q.coord_slice(0);
+        for p in 0..q.n_particles() {
+            grad_f32_out[p] = (-iv * qs[p]) as f32;
         }
     }
 }
@@ -922,7 +952,8 @@ impl numenomics_gpu::vnext_soa::SoaTarget for TightGaussNoSpec {
 fn s18_extreme_scale_gaussian_falls_back_to_f64_forces() {
     // S18 (R3): sigma = 1e-40 (inv_var = 1e80), q0 = 1e-40, step_size = 1e-40.
     // Force magnitude is 1e40 (overflows f32 to infinity), so explicit mixed precision
-    // must fall back cleanly to f64 forces instead of rejecting every proposal.
+    // stays off f32-state WGSL and substitutes exact f64 forces per position instead of
+    // rejecting every proposal.
     let target = AnisotropicGaussianTarget {
         mean: vec![0.0],
         inv_var: vec![1e80],
@@ -946,17 +977,18 @@ fn s18_extreme_scale_gaussian_falls_back_to_f64_forces() {
     };
     let res = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &cfg).expect("sigma=1e-40");
     assert!(!res.executed_on_device);
-    assert!(!res.used_f32_forces);
+    assert!(res.used_f32_forces);
     assert!(
         res.accept_rate > 0.8,
         "S18 (R3): extreme-scale Gaussian accept_rate={} (f32 force overflow gave 0)",
         res.accept_rate
     );
 
-    // S32 (R4): sigma = step_size = 1e-39 with a custom SoaTarget whose initial force fits f32
-    // at q = 0 but overflows f32 mid-trajectory must remain time-reversible without stateful
-    // precision switching, and count every executed force evaluation (S35).
-    let tight = TightGaussNoSpec(1e-39);
+    // S32 (R5) + S38: sigma = step_size = 1e-39 with an instrumented SoaTarget whose initial
+    // force fits f32 at q = 0 but overflows f32 mid-trajectory. Both forward and reversed legs
+    // must use the exact same fixed mixed-precision force map (independent of initial q), and
+    // `total_grad_evals` must exactly equal the instrumented rollout evaluation count.
+    let tight = TightGaussNoSpec::new(1e-39);
     let mut qt = SoaParticleBuffer::with_default_align(1, 1).expect("qt");
     let mut pt = SoaParticleBuffer::with_default_align(1, 1).expect("pt");
     qt.set(0, 0, 0.0);
@@ -972,15 +1004,24 @@ fn s18_extreme_scale_gaussian_falls_back_to_f64_forces() {
         seed: 3232,
         step_offset: 0,
     };
+    tight.reset_evals();
     let res_t = run_persistent_chees_hmc_soa(&tight, &mut qt, &mut pt, &cfg_t).expect("1e-39");
     assert!(res_t.used_f32_forces);
     assert!(res_t.accept_rate > 0.8);
-    assert!(res_t.total_grad_evals >= 20 * 6);
+    // Subtract the 1 initial setup eval_soa before the step loop:
+    assert_eq!(
+        res_t.total_grad_evals,
+        tight.evals() - 1,
+        "S35/S38: total_grad_evals must match exact instrumented rollout count incl. fallbacks"
+    );
+    assert!(
+        res_t.total_grad_evals > 20 * 6,
+        "S38: overflow fallbacks must have fired and been counted"
+    );
 
-    // Direct forward/reverse symplectic reversibility check on `sigma = step_size = 1e-39`
-    // (`q = 0` starts with finite f32 force 0, drifts to ~1e-39 where force -1e39 overflows f32).
-    // With `momentum_persistence = 1 - 1e-14`, noise_scale ~ 1.4e-7 so momentum is essentially
-    // preserved across the single forward + momentum-negated backward step.
+    // Direct forward/reverse symplectic reversibility check on `sigma = step_size = 1e-39`:
+    // both legs MUST exercise mixed precision (`fwd.used_f32_forces && bwd.used_f32_forces`)
+    // even though forward starts at q=0 (f32 force 0) and backward starts at q~1e-39 (f32 overflow).
     let mut qr = SoaParticleBuffer::with_default_align(1, 1).expect("qr");
     let mut pr = SoaParticleBuffer::with_default_align(1, 1).expect("pr");
     qr.set(0, 0, 0.0);
@@ -997,11 +1038,16 @@ fn s18_extreme_scale_gaussian_falls_back_to_f64_forces() {
         step_offset: 0,
     };
     let fwd = run_persistent_chees_hmc_soa(&tight, &mut qr, &mut pr, &rev_cfg).expect("fwd");
+    assert!(fwd.used_f32_forces, "S32: forward leg uses mixed precision");
     assert!((fwd.accept_rate - 1.0).abs() < 1e-12);
     assert!(qr.get(0, 0).abs() > 1e-40, "forward step must move");
     // Reverse momentum and run one step back: must return to starting state (0.0, -1.0).
     pr.set(0, 0, -pr.get(0, 0));
     let bwd = run_persistent_chees_hmc_soa(&tight, &mut qr, &mut pr, &rev_cfg).expect("bwd");
+    assert!(
+        bwd.used_f32_forces,
+        "S32: backward leg must also use mixed precision (independent of starting q)"
+    );
     assert!((bwd.accept_rate - 1.0).abs() < 1e-12);
     assert!(
         qr.get(0, 0).abs() < 1e-44,

@@ -212,6 +212,26 @@ fn resample_draws(xs: &[Vec<f64>], lw: &[f64], n: usize, seed: u64) -> Vec<Vec<f
         .collect()
 }
 
+/// Centered two-pass mean and sample variance of elementwise products `u[k] * v[k]`
+/// (`S34`: avoids catastrophic cancellation of one-pass `s2 - s1 * m`).
+fn cross_product_mean_var(u: &[f64], v: &[f64]) -> (f64, f64) {
+    let n = u.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let m = u.iter().zip(v).map(|(&ui, &vi)| ui * vi).sum::<f64>() / n as f64;
+    let var = if n > 1 {
+        u.iter()
+            .zip(v)
+            .map(|(&ui, &vi)| (ui * vi - m).powi(2))
+            .sum::<f64>()
+            / (n - 1) as f64
+    } else {
+        0.0
+    };
+    (m, var)
+}
+
 /// Two-sample consistency gate between the reference ensemble `a` (effective size `n_a`)
 /// and the stationary pool `b` (effective size `n_b`), Bonferroni over all tests at level
 /// `alpha`.
@@ -278,31 +298,12 @@ fn moments_agree(
     }
 
     // 2. All pairwise standardized cross-products z_i * z_j (zero dimension cutoff).
-    // Two-pass centered variance avoids catastrophic cancellation on nearly constant
-    // or nearly perfectly correlated pairs (`S34`).
-    let mean_var_prod = |u: &[f64], v: &[f64]| -> (f64, f64) {
-        let n = u.len();
-        if n == 0 {
-            return (0.0, 0.0);
-        }
-        let m = u.iter().zip(v).map(|(&ui, &vi)| ui * vi).sum::<f64>() / n as f64;
-        let var = if n > 1 {
-            u.iter()
-                .zip(v)
-                .map(|(&ui, &vi)| (ui * vi - m).powi(2))
-                .sum::<f64>()
-                / (n - 1) as f64
-        } else {
-            0.0
-        };
-        (m, var)
-    };
     for i in 0..d {
         let ua = &za_cols[i];
         let ub = &zb_cols[i];
         for j in (i + 1)..d {
-            let (ma, va) = mean_var_prod(ua, &za_cols[j]);
-            let (mb, vb) = mean_var_prod(ub, &zb_cols[j]);
+            let (ma, va) = cross_product_mean_var(ua, &za_cols[j]);
+            let (mb, vb) = cross_product_mean_var(ub, &zb_cols[j]);
             let v = va.max(vb);
             if (ma - mb).abs() > z * (v / n_a + v / n_b).sqrt() {
                 return false;
@@ -780,27 +781,40 @@ mod tests {
         assert!(!moments_agree(&ens, 200.0, &dropped, 400.0, 0.05, 99));
     }
 
-    /// S34 (R4): nearly perfectly correlated pairs whose cross-products equal `1 +/- 1e-9`
-    /// have true variance `1e-18` (which one-pass `s2 - s1*m` cancels to 0 below `f64::EPSILON`),
-    /// so centered two-pass variance must preserve the nonzero tolerance and accept a small
-    /// mean shift within `1e-10`.
+    /// S34 / S37: centered two-pass cross-product variance must recover exact `1e-18`
+    /// variance on products `1 +/- 1e-9` (whereas one-pass `s2 - s1*m` loses it to
+    /// cancellation), rejecting a `1e-8` shift that an inflated one-pass tolerance accepted.
     #[test]
     fn moments_agree_two_pass_cross_product_variance_avoids_cancellation() {
+        let u: Vec<f64> = (0..200)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let v: Vec<f64> = (0..200)
+            .map(|i| {
+                let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let d = if (i / 2) % 2 == 0 { 1e-9 } else { -1e-9 };
+                s + d
+            })
+            .collect();
+        let (m, var) = super::cross_product_mean_var(&u, &v);
+        assert!((m - 1.0).abs() < 1e-15, "mean={m}");
+        let expected_var = 200.0 / 199.0 * 1e-18;
+        assert!(
+            (var - expected_var).abs() < 1e-22,
+            "S34/S37: centered two-pass var={var:e}, expected {expected_var:e}"
+        );
+        // Also verify `moments_agree` accepts a 1e-11 shift and rejects a 1e-8 shift:
         let make = |n: usize, shift: f64| -> Vec<Vec<f64>> {
             (0..n)
                 .map(|i| {
                     let s = if i % 2 == 0 { 1.0 } else { -1.0 };
                     let delta = if (i / 2) % 2 == 0 { 1e-9 } else { -1e-9 };
-                    // x0 * x1 = 1 + s * (delta + s * shift) = (1 + shift) +/- 1e-9
                     vec![s, s + delta + s * shift]
                 })
                 .collect()
         };
         let a = make(200, 0.0);
-        let b = make(200, 1e-11);
-        assert!(
-            moments_agree(&a, 200.0, &b, 200.0, 0.05, 34),
-            "S34: two-pass variance must preserve nonzero tolerance on near-constant products"
-        );
+        assert!(moments_agree(&a, 200.0, &make(200, 1e-11), 200.0, 0.05, 34));
+        assert!(!moments_agree(&a, 200.0, &make(200, 1e-8), 200.0, 0.05, 34));
     }
 }
