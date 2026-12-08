@@ -2156,11 +2156,10 @@ fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
     let one_m_dy_u = ((kn.y_knots[k + 1] - y) / h).clamp(0.0, 1.0);
 
     // Choose the input reconstruction knot (`x_k` vs `x_{k+1}`) by comparing `y` against the
-    // exact spline value at the input midpoint `xi = 0.5` without dividing (which can round
-    // `y_rel_mid` to `1.0` when `d0 >> d1, s`):
+    // spline value at the input midpoint `xi = 0.5` without dividing (avoiding rounding the
+    // normalized midpoint to an endpoint when `d0` and `d1` differ sharply):
     //   `dy_u / (dy_u + one_m_dy_u) > (s + d0) / (2s + d0 + d1)`
-    //   <=> `dy_u * (s + d1) > one_m_dy_u * (s + d0)`
-    // preserving full 53-bit precision across every asymmetric extreme derivative ratio.
+    //   <=> `dy_u * (s + d1) > one_m_dy_u * (s + d0)`.
     let d_max = s.abs().max(d0.abs()).max(d1.abs());
     let near_right_x = if d_max.is_finite() && d_max > 0.0 {
         let s_n = s / d_max;
