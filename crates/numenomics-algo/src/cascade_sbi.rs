@@ -62,10 +62,10 @@ impl Default for CascadeMdnConfig {
             n_components: 4,
             hidden_dim: 64,
             max_epochs: 150,
-            batch_size: 256,
+            batch_size: 128,
             learning_rate: 3e-3,
-            weight_decay: 1e-4,
-            patience: 20,
+            weight_decay: 1e-3,
+            patience: 25,
             val_fraction: 0.10,
             seed: 42,
         }
@@ -163,36 +163,92 @@ impl LinearLayer {
         self.w.len() + self.b.len()
     }
 
-    /// Batched forward `Y[B, out] = X[B, in] * W^T[in, out] + b` via `faer` GEMM (WASM-clean).
+    /// Batched forward `Y[B, out] = X[B, in] * W^T[in, out] + b` via a 4-row register-blocked
+    /// pure-Rust SIMD-vectorizable kernel (zero heap allocation, WASM-clean).
     fn forward_batch(&self, x_batch: &[f64], b: usize, out_batch: &mut [f64]) {
         if b == 0 {
             return;
         }
-        let x_mat = faer::MatRef::from_row_major_slice(&x_batch[..b * self.in_dim], b, self.in_dim);
-        let w_mat = faer::MatRef::from_row_major_slice(&self.w, self.out_dim, self.in_dim);
-        let mut out_mat = faer::MatMut::from_row_major_slice_mut(
-            &mut out_batch[..b * self.out_dim],
-            b,
-            self.out_dim,
-        );
-        faer::linalg::matmul::matmul(
-            out_mat.as_mut(),
-            faer::Accum::Replace,
-            x_mat,
-            w_mat.transpose(),
-            1.0,
-            faer::Par::Seq,
-        );
+        let in_d = self.in_dim;
         let out_d = self.out_dim;
-        for row in 0..b {
-            let dst = &mut out_batch[row * out_d..(row + 1) * out_d];
+        let w = &self.w;
+        let bias = &self.b;
+        let mut row = 0_usize;
+        while row + 4 <= b {
+            let x0 = &x_batch[row * in_d..(row + 1) * in_d];
+            let x1 = &x_batch[(row + 1) * in_d..(row + 2) * in_d];
+            let x2 = &x_batch[(row + 2) * in_d..(row + 3) * in_d];
+            let x3 = &x_batch[(row + 3) * in_d..(row + 4) * in_d];
+            let (y01, y23) = out_batch[row * out_d..(row + 4) * out_d].split_at_mut(2 * out_d);
+            let (y0, y1) = y01.split_at_mut(out_d);
+            let (y2, y3) = y23.split_at_mut(out_d);
             for o in 0..out_d {
-                dst[o] += self.b[o];
+                let wr = &w[o * in_d..(o + 1) * in_d];
+                let bo = bias[o];
+                let mut s0 = [0.0_f64; 4];
+                let mut s1 = [0.0_f64; 4];
+                let mut s2 = [0.0_f64; 4];
+                let mut s3 = [0.0_f64; 4];
+                let mut i = 0_usize;
+                while i + 4 <= in_d {
+                    let w0 = wr[i];
+                    let w1 = wr[i + 1];
+                    let w2 = wr[i + 2];
+                    let w3 = wr[i + 3];
+                    s0[0] += x0[i] * w0;
+                    s0[1] += x0[i + 1] * w1;
+                    s0[2] += x0[i + 2] * w2;
+                    s0[3] += x0[i + 3] * w3;
+                    s1[0] += x1[i] * w0;
+                    s1[1] += x1[i + 1] * w1;
+                    s1[2] += x1[i + 2] * w2;
+                    s1[3] += x1[i + 3] * w3;
+                    s2[0] += x2[i] * w0;
+                    s2[1] += x2[i + 1] * w1;
+                    s2[2] += x2[i + 2] * w2;
+                    s2[3] += x2[i + 3] * w3;
+                    s3[0] += x3[i] * w0;
+                    s3[1] += x3[i + 1] * w1;
+                    s3[2] += x3[i + 2] * w2;
+                    s3[3] += x3[i + 3] * w3;
+                    i += 4;
+                }
+                let mut a0 = bo + (s0[0] + s0[1]) + (s0[2] + s0[3]);
+                let mut a1 = bo + (s1[0] + s1[1]) + (s1[2] + s1[3]);
+                let mut a2 = bo + (s2[0] + s2[1]) + (s2[2] + s2[3]);
+                let mut a3 = bo + (s3[0] + s3[1]) + (s3[2] + s3[3]);
+                while i < in_d {
+                    let wi = wr[i];
+                    a0 += x0[i] * wi;
+                    a1 += x1[i] * wi;
+                    a2 += x2[i] * wi;
+                    a3 += x3[i] * wi;
+                    i += 1;
+                }
+                y0[o] = a0;
+                y1[o] = a1;
+                y2[o] = a2;
+                y3[o] = a3;
             }
+            row += 4;
+        }
+        while row < b {
+            let xr = &x_batch[row * in_d..(row + 1) * in_d];
+            let yr = &mut out_batch[row * out_d..(row + 1) * out_d];
+            for o in 0..out_d {
+                let wr = &w[o * in_d..(o + 1) * in_d];
+                let mut acc = bias[o];
+                for i in 0..in_d {
+                    acc += xr[i] * wr[i];
+                }
+                yr[o] = acc;
+            }
+            row += 1;
         }
     }
 
-    /// Batched backward `dW += dY^T * X`, `db += sum_b dY`, `dX = dY * W` via `faer` GEMM.
+    /// Batched backward `dW += dY^T * X`, `db += sum_b dY`, `dX = dY * W` via contiguous
+    /// SIMD-vectorizable pure-Rust DAXPY loops (zero heap allocation, WASM-clean).
     fn backward_batch_accum(
         &self,
         x_batch: &[f64],
@@ -205,37 +261,50 @@ impl LinearLayer {
         if b == 0 {
             return;
         }
-        let x_mat = faer::MatRef::from_row_major_slice(&x_batch[..b * self.in_dim], b, self.in_dim);
-        let dy_mat =
-            faer::MatRef::from_row_major_slice(&dy_batch[..b * self.out_dim], b, self.out_dim);
-        let w_mat = faer::MatRef::from_row_major_slice(&self.w, self.out_dim, self.in_dim);
-        let mut gw_mat = faer::MatMut::from_row_major_slice_mut(gw, self.out_dim, self.in_dim);
-        let mut dx_mat = faer::MatMut::from_row_major_slice_mut(
-            &mut dx_batch[..b * self.in_dim],
-            b,
-            self.in_dim,
-        );
-        faer::linalg::matmul::matmul(
-            gw_mat.as_mut(),
-            faer::Accum::Add,
-            dy_mat.transpose(),
-            x_mat,
-            1.0,
-            faer::Par::Seq,
-        );
-        faer::linalg::matmul::matmul(
-            dx_mat.as_mut(),
-            faer::Accum::Replace,
-            dy_mat,
-            w_mat,
-            1.0,
-            faer::Par::Seq,
-        );
+        let in_d = self.in_dim;
         let out_d = self.out_dim;
+        let w = &self.w;
+
+        // 1. dX[row, :] = sum_o dY[row, o] * W[o, :] and db[o] += dY[row, o].
+        dx_batch[..b * in_d].fill(0.0);
         for row in 0..b {
             let dy_row = &dy_batch[row * out_d..(row + 1) * out_d];
+            let dx_row = &mut dx_batch[row * in_d..(row + 1) * in_d];
             for o in 0..out_d {
-                gb[o] += dy_row[o];
+                let dyo = dy_row[o];
+                gb[o] += dyo;
+                let wr = &w[o * in_d..(o + 1) * in_d];
+                for i in 0..in_d {
+                    dx_row[i] += dyo * wr[i];
+                }
+            }
+        }
+
+        // 2. dW[o, :] += sum_row dY[row, o] * X[row, :] (4-row unrolled for register reuse).
+        for o in 0..out_d {
+            let grow = &mut gw[o * in_d..(o + 1) * in_d];
+            let mut row = 0_usize;
+            while row + 4 <= b {
+                let d0 = dy_batch[row * out_d + o];
+                let d1 = dy_batch[(row + 1) * out_d + o];
+                let d2 = dy_batch[(row + 2) * out_d + o];
+                let d3 = dy_batch[(row + 3) * out_d + o];
+                let x0 = &x_batch[row * in_d..(row + 1) * in_d];
+                let x1 = &x_batch[(row + 1) * in_d..(row + 2) * in_d];
+                let x2 = &x_batch[(row + 2) * in_d..(row + 3) * in_d];
+                let x3 = &x_batch[(row + 3) * in_d..(row + 4) * in_d];
+                for i in 0..in_d {
+                    grow[i] += d0 * x0[i] + d1 * x1[i] + d2 * x2[i] + d3 * x3[i];
+                }
+                row += 4;
+            }
+            while row < b {
+                let d0 = dy_batch[row * out_d + o];
+                let x0 = &x_batch[row * in_d..(row + 1) * in_d];
+                for i in 0..in_d {
+                    grow[i] += d0 * x0[i];
+                }
+                row += 1;
             }
         }
     }
@@ -397,6 +466,9 @@ struct MdnBatchScratch {
     h1: Vec<f64>,
     z2: Vec<f64>,
     h2: Vec<f64>,
+    drop0: Vec<f64>,
+    drop1: Vec<f64>,
+    drop2: Vec<f64>,
     out: Vec<f64>,
     d_out: Vec<f64>,
     dh2: Vec<f64>,
@@ -420,6 +492,9 @@ impl MdnBatchScratch {
             h1: vec![0.0; max_b * hidden],
             z2: vec![0.0; max_b * hidden],
             h2: vec![0.0; max_b * hidden],
+            drop0: vec![1.0; max_b * hidden],
+            drop1: vec![1.0; max_b * hidden],
+            drop2: vec![1.0; max_b * hidden],
             out: vec![0.0; max_b * d_out],
             d_out: vec![0.0; max_b * d_out],
             dh2: vec![0.0; max_b * hidden],
@@ -447,6 +522,9 @@ impl MdnBatchScratch {
             self.h1.resize(bh, 0.0);
             self.z2.resize(bh, 0.0);
             self.h2.resize(bh, 0.0);
+            self.drop0.resize(bh, 1.0);
+            self.drop1.resize(bh, 1.0);
+            self.drop2.resize(bh, 1.0);
             self.dh2.resize(bh, 0.0);
             self.dz2.resize(bh, 0.0);
             self.dh1.resize(bh, 0.0);
@@ -492,14 +570,14 @@ impl AdamState {
         const BETA2: f64 = 0.999;
         const EPS: f64 = 1e-8;
         for i in 0..params.len() {
-            let g = grads[i] + wd * params[i];
+            let g = grads[i];
             let mi = BETA1 * m[i] + (1.0 - BETA1) * g;
             let vi = BETA2 * v[i] + (1.0 - BETA2) * g * g;
             m[i] = mi;
             v[i] = vi;
             let m_hat = mi / bc1;
             let v_hat = vi / bc2;
-            params[i] -= lr * m_hat / (v_hat.sqrt() + EPS);
+            params[i] -= lr * (m_hat / (v_hat.sqrt() + EPS) + wd * params[i]);
         }
     }
 
@@ -539,6 +617,118 @@ impl AdamState {
 /// Shared Philox stream ID for train/val splitting so `CascadeMdn` and `CascadeFlow`
 /// evaluate on the exact same held-out validation subset for a given seed.
 const SBI_SPLIT_STREAM_ID: u32 = 0x5B10_0001;
+
+/// Deterministic disjoint train/validation index split shared across all `CascadeSbiAuto` members.
+fn build_train_val_split(
+    n_train: usize,
+    val_fraction: f64,
+    split_seed: u64,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut perm: Vec<usize> = (0..n_train).collect();
+    let mut split_rng = Substream::new(split_seed, PhaseDomain::Pilot, SBI_SPLIT_STREAM_ID, 0);
+    for i in (1..n_train).rev() {
+        let j = (split_rng.next_u64() as usize) % (i + 1);
+        perm.swap(i, j);
+    }
+    #[allow(clippy::cast_sign_loss)]
+    let n_val = if n_train >= 20 && val_fraction > 0.0 {
+        ((n_train as f64) * val_fraction.clamp(0.05, 0.35)).round() as usize
+    } else {
+        0
+    }
+    .min(n_train / 2);
+    let n_tr = n_train - n_val;
+    let val_indices = perm.split_off(n_tr);
+    (perm, val_indices)
+}
+
+/// Linear warmup (up to 5 epochs) followed by cosine decay to `0.02 * lr_max`.
+#[inline]
+fn warmup_cosine_lr(epoch: usize, max_epochs: usize, lr_max: f64) -> f64 {
+    if max_epochs <= 1 {
+        return lr_max;
+    }
+    let lr_min = 0.02 * lr_max;
+    let warmup = (max_epochs / 10).clamp(1, 5);
+    if epoch < warmup {
+        let frac = ((epoch + 1) as f64) / (warmup as f64);
+        lr_min + (lr_max - lr_min) * frac
+    } else {
+        let denom = (max_epochs - warmup).max(1) as f64;
+        let progress = ((epoch - warmup) as f64) / denom;
+        lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (PI * progress).cos())
+    }
+}
+
+/// Generate a deterministic Haar-random orthogonal matrix `Q in O(d)` (row-major `[d, d]`)
+/// via double-pass Modified Gram-Schmidt on i.i.d. `N(0, 1)` columns (exact Haar measure on `O(d)`).
+fn sample_haar_orthogonal(d: usize, rng: &mut Substream) -> Vec<f64> {
+    let mut cols = vec![vec![0.0; d]; d];
+    for j in 0..d {
+        loop {
+            for i in 0..d {
+                cols[j][i] = rng.normal_f64();
+            }
+            for _pass in 0..2 {
+                for k in 0..j {
+                    let dot: f64 = (0..d).map(|i| cols[k][i] * cols[j][i]).sum();
+                    for i in 0..d {
+                        cols[j][i] -= dot * cols[k][i];
+                    }
+                }
+            }
+            let norm = cols[j].iter().map(|&v| v * v).sum::<f64>().sqrt();
+            if norm > 1e-10 && norm.is_finite() {
+                let inv = 1.0 / norm;
+                for v in &mut cols[j] {
+                    *v *= inv;
+                }
+                break;
+            }
+        }
+    }
+    let mut rot = vec![0.0; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            rot[i * d + j] = cols[j][i];
+        }
+    }
+    rot
+}
+
+/// Apply orthogonal rotation `out = Q * inp` (row-major `Q[d, d]`). Empty `rot` is identity.
+#[inline]
+fn apply_rot(rot: &[f64], d: usize, inp: &[f64], out: &mut [f64]) {
+    if rot.is_empty() {
+        out.copy_from_slice(inp);
+        return;
+    }
+    for i in 0..d {
+        let row = &rot[i * d..(i + 1) * d];
+        let mut acc = 0.0;
+        for j in 0..d {
+            acc += row[j] * inp[j];
+        }
+        out[i] = acc;
+    }
+}
+
+/// Apply transpose orthogonal rotation `out = Q^T * inp` (row-major `Q[d, d]`). Empty `rot` is identity.
+#[inline]
+fn apply_rot_t(rot: &[f64], d: usize, inp: &[f64], out: &mut [f64]) {
+    if rot.is_empty() {
+        out.copy_from_slice(inp);
+        return;
+    }
+    out.fill(0.0);
+    for i in 0..d {
+        let row = &rot[i * d..(i + 1) * d];
+        let v = inp[i];
+        for j in 0..d {
+            out[j] += row[j] * v;
+        }
+    }
+}
 
 #[inline]
 fn sigmoid(x: f64) -> f64 {
@@ -775,12 +965,14 @@ impl CascadeMdn {
 
     /// Mini-batch GEMM forward + backward pass over `indices`, reusing `bws` and caching
     /// Cholesky forward-solves `L_k (theta_std - mu_k)`.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn forward_backward_batch(
         &self,
         tr_x: &[f64],
         tr_t: &[f64],
         indices: &[usize],
+        hidden_drop: f64,
+        reg_rng: Option<&mut Substream>,
         bws: &mut MdnBatchScratch,
         grads: &mut MdnGrads,
     ) {
@@ -806,19 +998,60 @@ impl CascadeMdn {
                 .copy_from_slice(&tr_x[s_idx * d_in..(s_idx + 1) * d_in]);
         }
 
-        // Batched GEMM forward through 2-layer SiLU residual MLP.
+        // Batched GEMM forward through 2-layer SiLU residual MLP with optional inverted hidden dropout.
         let bh = b * h;
+        let use_drop = hidden_drop > 0.0 && reg_rng.is_some();
+        if let Some(rng) = reg_rng
+            && hidden_drop > 0.0
+        {
+            let scale = 1.0 / (1.0 - hidden_drop);
+            for i in 0..bh {
+                bws.drop0[i] = if rng.uniform_f64() >= hidden_drop {
+                    scale
+                } else {
+                    0.0
+                };
+                bws.drop1[i] = if rng.uniform_f64() >= hidden_drop {
+                    scale
+                } else {
+                    0.0
+                };
+                bws.drop2[i] = if rng.uniform_f64() >= hidden_drop {
+                    scale
+                } else {
+                    0.0
+                };
+            }
+        }
         self.l0.forward_batch(&bws.x_buf, b, &mut bws.z0);
-        for i in 0..bh {
-            bws.h0[i] = silu(bws.z0[i]);
+        if use_drop {
+            for i in 0..bh {
+                bws.h0[i] = silu(bws.z0[i]) * bws.drop0[i];
+            }
+        } else {
+            for i in 0..bh {
+                bws.h0[i] = silu(bws.z0[i]);
+            }
         }
         self.l1.forward_batch(&bws.h0, b, &mut bws.z1);
-        for i in 0..bh {
-            bws.h1[i] = bws.h0[i] + silu(bws.z1[i]);
+        if use_drop {
+            for i in 0..bh {
+                bws.h1[i] = bws.h0[i] + silu(bws.z1[i]) * bws.drop1[i];
+            }
+        } else {
+            for i in 0..bh {
+                bws.h1[i] = bws.h0[i] + silu(bws.z1[i]);
+            }
         }
         self.l2.forward_batch(&bws.h1, b, &mut bws.z2);
-        for i in 0..bh {
-            bws.h2[i] = bws.h1[i] + silu(bws.z2[i]);
+        if use_drop {
+            for i in 0..bh {
+                bws.h2[i] = bws.h1[i] + silu(bws.z2[i]) * bws.drop2[i];
+            }
+        } else {
+            for i in 0..bh {
+                bws.h2[i] = bws.h1[i] + silu(bws.z2[i]);
+            }
         }
         self.l_out.forward_batch(&bws.h2, b, &mut bws.out);
 
@@ -908,8 +1141,14 @@ impl CascadeMdn {
             &mut grads.gb_out,
             &mut bws.dh2,
         );
-        for i in 0..bh {
-            bws.dz2[i] = bws.dh2[i] * silu_deriv(bws.z2[i]);
+        if use_drop {
+            for i in 0..bh {
+                bws.dz2[i] = bws.dh2[i] * bws.drop2[i] * silu_deriv(bws.z2[i]);
+            }
+        } else {
+            for i in 0..bh {
+                bws.dz2[i] = bws.dh2[i] * silu_deriv(bws.z2[i]);
+            }
         }
         self.l2.backward_batch_accum(
             &bws.h1,
@@ -919,9 +1158,16 @@ impl CascadeMdn {
             &mut grads.gb2,
             &mut bws.dh1,
         );
-        for i in 0..bh {
-            bws.dh1[i] += bws.dh2[i];
-            bws.dz1[i] = bws.dh1[i] * silu_deriv(bws.z1[i]);
+        if use_drop {
+            for i in 0..bh {
+                bws.dh1[i] += bws.dh2[i];
+                bws.dz1[i] = bws.dh1[i] * bws.drop1[i] * silu_deriv(bws.z1[i]);
+            }
+        } else {
+            for i in 0..bh {
+                bws.dh1[i] += bws.dh2[i];
+                bws.dz1[i] = bws.dh1[i] * silu_deriv(bws.z1[i]);
+            }
         }
         self.l1.backward_batch_accum(
             &bws.h0,
@@ -931,9 +1177,16 @@ impl CascadeMdn {
             &mut grads.gb1,
             &mut bws.dh0,
         );
-        for i in 0..bh {
-            bws.dh0[i] += bws.dh1[i];
-            bws.dz0[i] = bws.dh0[i] * silu_deriv(bws.z0[i]);
+        if use_drop {
+            for i in 0..bh {
+                bws.dh0[i] += bws.dh1[i];
+                bws.dz0[i] = bws.dh0[i] * bws.drop0[i] * silu_deriv(bws.z0[i]);
+            }
+        } else {
+            for i in 0..bh {
+                bws.dh0[i] += bws.dh1[i];
+                bws.dz0[i] = bws.dh0[i] * silu_deriv(bws.z0[i]);
+            }
         }
         self.l0.backward_batch_accum(
             &bws.x_buf,
@@ -945,12 +1198,11 @@ impl CascadeMdn {
         );
     }
 
-    /// Fit a [`CascadeMdn`] on `(train_y, train_theta)` simulation pairs using Adam + cosine LR +
-    /// disjoint train/validation early stopping.
+    /// Fit a [`CascadeMdn`] on `(train_y, train_theta)` simulation pairs using `AdamW` + warmup-cosine
+    /// LR + disjoint train/validation early stopping.
     ///
     /// # Errors
     /// Returns [`OracleError::DomainError`] if dimensions or configuration are invalid.
-    #[allow(clippy::too_many_lines)]
     pub fn fit(
         train_y: &[f64],
         n_train: usize,
@@ -958,6 +1210,33 @@ impl CascadeMdn {
         train_theta: &[f64],
         d_theta: usize,
         config: &CascadeMdnConfig,
+    ) -> Result<(Self, CascadeMdnSummary), OracleError> {
+        Self::fit_with_seeds(
+            train_y,
+            n_train,
+            d_y,
+            train_theta,
+            d_theta,
+            config,
+            config.seed,
+            config.seed,
+            8,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn fit_with_seeds(
+        train_y: &[f64],
+        n_train: usize,
+        d_y: usize,
+        train_theta: &[f64],
+        d_theta: usize,
+        config: &CascadeMdnConfig,
+        split_seed: u64,
+        init_seed: u64,
+        max_inner_workers: usize,
+        hidden_drop: f64,
     ) -> Result<(Self, CascadeMdnSummary), OracleError> {
         if n_train < 4 || d_y == 0 || d_theta == 0 {
             return Err(OracleError::DomainError {
@@ -983,28 +1262,15 @@ impl CascadeMdn {
         let batch_size = config.batch_size.max(16).min(n_train);
 
         // Deterministic Philox permutation for disjoint train/val split.
-        let mut perm: Vec<usize> = (0..n_train).collect();
-        let mut split_rng = Substream::new(config.seed, PhaseDomain::Pilot, SBI_SPLIT_STREAM_ID, 0);
-        for i in (1..n_train).rev() {
-            let j = (split_rng.next_u64() as usize) % (i + 1);
-            perm.swap(i, j);
-        }
-
-        #[allow(clippy::cast_sign_loss)]
-        let n_val = if n_train >= 20 && config.val_fraction > 0.0 {
-            ((n_train as f64) * config.val_fraction.clamp(0.05, 0.35)).round() as usize
-        } else {
-            0
-        }
-        .min(n_train / 2);
-        let n_tr = n_train - n_val;
-        let tr_indices = &perm[0..n_tr];
-        let val_indices = &perm[n_tr..n_train];
+        let (tr_indices, val_indices) =
+            build_train_val_split(n_train, config.val_fraction, split_seed);
+        let n_tr = tr_indices.len();
+        let n_val = val_indices.len();
 
         // Compute standardization statistics strictly on the training split (no val leakage).
         let mut tr_y_raw = Vec::with_capacity(n_tr * d_y);
         let mut tr_th_raw = Vec::with_capacity(n_tr * d_theta);
-        for &idx in tr_indices {
+        for &idx in &tr_indices {
             tr_y_raw.extend_from_slice(&train_y[idx * d_y..(idx + 1) * d_y]);
             tr_th_raw.extend_from_slice(&train_theta[idx * d_theta..(idx + 1) * d_theta]);
         }
@@ -1015,7 +1281,7 @@ impl CascadeMdn {
         let d_in = 2 * d_y;
         let d_out = k + k * d_theta + k * chol_len(d_theta);
 
-        let mut init_rng = Substream::new(config.seed, PhaseDomain::Pilot, 0x5B10_0002, 0);
+        let mut init_rng = Substream::new(init_seed, PhaseDomain::Pilot, 0x5B10_0002, 0);
         let l0 = LinearLayer::new_xavier(d_in, hidden, 1.0, &mut init_rng);
         let l1 = LinearLayer::new_xavier(hidden, hidden, 0.5, &mut init_rng);
         let l2 = LinearLayer::new_xavier(hidden, hidden, 0.5, &mut init_rng);
@@ -1082,8 +1348,8 @@ impl CascadeMdn {
         let mut grads = MdnGrads::zeros_like(&net);
         let mut bws = MdnBatchScratch::new(batch_size, d_in, hidden, d_out, d_theta);
         #[cfg(feature = "parallel")]
-        let mut par_workers: Vec<(MdnBatchScratch, MdnGrads)> = {
-            let n_w = rayon::current_num_threads().clamp(1, 8);
+        let mut par_workers: Vec<(MdnBatchScratch, MdnGrads)> = if max_inner_workers > 1 {
+            let n_w = rayon::current_num_threads().clamp(1, max_inner_workers);
             (0..n_w)
                 .map(|_| {
                     (
@@ -1098,9 +1364,13 @@ impl CascadeMdn {
                     )
                 })
                 .collect()
+        } else {
+            Vec::new()
         };
+        #[cfg(not(feature = "parallel"))]
+        let _ = max_inner_workers;
         let mut order: Vec<usize> = (0..n_tr).collect();
-        let shuffle_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Pilot);
+        let shuffle_key = Philox4x32::derive_phase_key(init_seed, PhaseDomain::Pilot);
 
         let mut best_val_nll = f64::INFINITY;
         let mut best_epoch = 1_usize;
@@ -1110,12 +1380,10 @@ impl CascadeMdn {
         let mut final_train_nll = f64::INFINITY;
 
         let lr_max = config.learning_rate.max(1e-5);
-        let lr_min = 0.05 * lr_max;
 
         for epoch in 0..max_epochs {
             epochs_run = epoch + 1;
-            let progress = (epoch as f64) / (max_epochs.max(1) as f64);
-            let lr = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (PI * progress).cos());
+            let lr = warmup_cosine_lr(epoch, max_epochs, lr_max);
 
             // Deterministic per-epoch mini-batch shuffle.
             let mut shuf_rng = Substream::from_phase_key(shuffle_key, 0x5B10_0003, epoch as u64);
@@ -1126,21 +1394,38 @@ impl CascadeMdn {
 
             let mut epoch_loss = 0.0;
             let mut start = 0_usize;
+            let mut batch_idx = 0_u64;
             while start < n_tr {
                 let end = (start + batch_size).min(n_tr);
                 let b_slice = &order[start..end];
                 let b_len = b_slice.len();
+                let batch_nonce = ((epoch as u64) << 20) | batch_idx;
+                batch_idx += 1;
 
                 #[cfg(feature = "parallel")]
-                if b_len >= 128 && par_workers.len() > 1 {
+                if b_len >= 64 && par_workers.len() > 1 {
                     let n_w = par_workers.len().min(b_len.div_ceil(32)).max(1);
                     let chunk_sz = b_len.div_ceil(n_w);
                     b_slice
                         .par_chunks(chunk_sz)
                         .zip(par_workers[..n_w].par_iter_mut())
-                        .for_each(|(chunk, (local_bws, local_g))| {
+                        .enumerate()
+                        .for_each(|(w_idx, (chunk, (local_bws, local_g)))| {
                             local_g.zero_out();
-                            net.forward_backward_batch(&tr_x, &tr_t, chunk, local_bws, local_g);
+                            let mut reg_rng = Substream::from_phase_key(
+                                shuffle_key,
+                                0x5B10_0004_u32.wrapping_add(w_idx as u32),
+                                batch_nonce,
+                            );
+                            net.forward_backward_batch(
+                                &tr_x,
+                                &tr_t,
+                                chunk,
+                                hidden_drop,
+                                Some(&mut reg_rng),
+                                local_bws,
+                                local_g,
+                            );
                         });
                     grads.zero_out();
                     for (_, cg) in &par_workers[..n_w] {
@@ -1148,13 +1433,33 @@ impl CascadeMdn {
                     }
                 } else {
                     grads.zero_out();
-                    net.forward_backward_batch(&tr_x, &tr_t, b_slice, &mut bws, &mut grads);
+                    let mut reg_rng =
+                        Substream::from_phase_key(shuffle_key, 0x5B10_0004, batch_nonce);
+                    net.forward_backward_batch(
+                        &tr_x,
+                        &tr_t,
+                        b_slice,
+                        hidden_drop,
+                        Some(&mut reg_rng),
+                        &mut bws,
+                        &mut grads,
+                    );
                 }
 
                 #[cfg(not(feature = "parallel"))]
                 {
                     grads.zero_out();
-                    net.forward_backward_batch(&tr_x, &tr_t, b_slice, &mut bws, &mut grads);
+                    let mut reg_rng =
+                        Substream::from_phase_key(shuffle_key, 0x5B10_0004, batch_nonce);
+                    net.forward_backward_batch(
+                        &tr_x,
+                        &tr_t,
+                        b_slice,
+                        hidden_drop,
+                        Some(&mut reg_rng),
+                        &mut bws,
+                        &mut grads,
+                    );
                 }
 
                 epoch_loss += grads.loss_sum;
@@ -1218,6 +1523,97 @@ impl CascadeMdn {
             best_val_nll,
         };
         Ok((net, summary))
+    }
+
+    /// Batched GEMM evaluation of exact unstandardized `log q(theta[idx] | y[idx])` for indexed pairs.
+    #[allow(clippy::too_many_lines)]
+    fn log_density_pairs(&self, all_y: &[f64], all_theta: &[f64], indices: &[usize]) -> Vec<f64> {
+        let n = indices.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let d_in = 2 * self.d_y;
+        let d = self.d_theta;
+        let h = self.hidden_dim;
+        let d_out = self.d_out();
+        let mut xs = vec![0.0; n * d_in];
+        let mut ts = vec![0.0; n * d];
+        for (slot, &idx) in indices.iter().enumerate() {
+            self.encode_y(
+                &all_y[idx * self.d_y..(idx + 1) * self.d_y],
+                &mut xs[slot * d_in..(slot + 1) * d_in],
+            );
+            let th = &all_theta[idx * d..(idx + 1) * d];
+            let dst = &mut ts[slot * d..(slot + 1) * d];
+            for j in 0..d {
+                dst[j] = (th[j] - self.mu_th[j]) / self.sd_th[j];
+            }
+        }
+        let chunk = 256.min(n);
+        let mut bws = MdnBatchScratch::new(chunk, d_in, h, d_out, d);
+        let mut r_buf = vec![0.0; d];
+        let mut z_buf = vec![0.0; d];
+        let mut out = Vec::with_capacity(n);
+        let mut start = 0_usize;
+        while start < n {
+            let b = (start + chunk).min(n) - start;
+            bws.ensure_batch(b, d_in, h, d_out);
+            let x_chunk = &xs[start * d_in..(start + b) * d_in];
+            let bh = b * h;
+            self.l0.forward_batch(x_chunk, b, &mut bws.z0);
+            for i in 0..bh {
+                bws.h0[i] = silu(bws.z0[i]);
+            }
+            self.l1.forward_batch(&bws.h0, b, &mut bws.z1);
+            for i in 0..bh {
+                bws.h1[i] = bws.h0[i] + silu(bws.z1[i]);
+            }
+            self.l2.forward_batch(&bws.h1, b, &mut bws.z2);
+            for i in 0..bh {
+                bws.h2[i] = bws.h1[i] + silu(bws.z2[i]);
+            }
+            self.l_out.forward_batch(&bws.h2, b, &mut bws.out);
+            for row in 0..b {
+                let out_row = &bws.out[row * d_out..(row + 1) * d_out];
+                let t_row = &ts[(start + row) * d..(start + row + 1) * d];
+                let lq = self.log_density_std_from_out(out_row, t_row, &mut r_buf, &mut z_buf);
+                out.push(lq - self.log_det_sd_th);
+            }
+            start += b;
+        }
+        out
+    }
+
+    /// Compute the MDN head vector for a single raw observation `y_obs`.
+    fn forward_head_for_y(&self, y_obs: &[f64]) -> Vec<f64> {
+        let d_in = 2 * self.d_y;
+        let mut x = vec![0.0; d_in];
+        self.encode_y(y_obs, &mut x);
+        let mut ws = MdnScratch::new(d_in, self.hidden_dim, self.d_out(), self.d_theta);
+        self.forward_mlp(&x, &mut ws);
+        ws.out
+    }
+
+    /// Evaluate exact unstandardized `log q(theta_i | head_out)` for `n_thetas` samples.
+    fn log_density_batch_from_head(
+        &self,
+        head_out: &[f64],
+        thetas: &[f64],
+        n_thetas: usize,
+        out_lq: &mut [f64],
+    ) {
+        let d = self.d_theta;
+        let mut th_std = vec![0.0; d];
+        let mut r_buf = vec![0.0; d];
+        let mut z_buf = vec![0.0; d];
+        for i in 0..n_thetas {
+            let th = &thetas[i * d..(i + 1) * d];
+            for j in 0..d {
+                th_std[j] = (th[j] - self.mu_th[j]) / self.sd_th[j];
+            }
+            let lq_std = self.log_density_std_from_out(head_out, &th_std, &mut r_buf, &mut z_buf);
+            out_lq[i] = lq_std - self.log_det_sd_th;
+        }
     }
 
     /// Evaluate exact `log q(theta | y_obs)` in original `theta`-space.
@@ -1455,18 +1851,31 @@ impl CascadeMdn {
 /// Clamp scale for affine coupling log-scales `s_k = FLOW_LOG_SCALE_BOUND * tanh(s_raw / FLOW_LOG_SCALE_BOUND)`.
 const FLOW_LOG_SCALE_BOUND: f64 = 2.0;
 
-/// Number of bins `K` for 1D Rational-Quadratic Spline (RQS) coupling (Durkan et al. 2019).
-const RQS_BINS: usize = 8;
-/// Tail boundary `B` for RQS coupling (`[-B, B]` with linear identity tails outside).
+/// Number of bins `K` for newly trained 1D Rational-Quadratic Spline (RQS) coupling (Durkan et al. 2019).
+const RQS_BINS: usize = 10;
+/// Maximum supported RQS bin count for stack-resident spline evaluation (supports legacy 8-bin, current 10-bin, up to 16-bin).
+const RQS_MAX_BINS: usize = 16;
+/// Tail boundary `B` for newly trained RQS coupling (`[-B, B]` with linear identity tails outside).
 const RQS_BOUND: f64 = 5.0;
+/// Legacy v0.1.x RQS bin count used when deserializing payloads without explicit `rqs_bins`.
+const LEGACY_RQS_BINS: usize = 8;
+/// Legacy v0.1.x RQS tail boundary used when deserializing payloads without explicit `rqs_bound`.
+const LEGACY_RQS_BOUND: f64 = 5.0;
+/// Maximum supported RQS tail boundary `B` to keep spline knot geometry well-conditioned in binary64.
+const RQS_MAX_BOUND: f64 = 1.0e6;
 /// Minimum spline bin width.
 const RQS_MIN_BIN_WIDTH: f64 = 1e-3;
 /// Minimum spline bin height.
 const RQS_MIN_BIN_HEIGHT: f64 = 1e-3;
 /// Minimum knot derivative.
 const RQS_MIN_DERIVATIVE: f64 = 1e-3;
-/// Raw MLP outputs per transformed coordinate for RQS: `K` width logits + `K` height logits + `K - 1` interior derivative logits.
-const RQS_PARAMS_PER_DIM: usize = 3 * RQS_BINS - 1;
+/// Raw MLP outputs per transformed coordinate for a given RQS bin count `k`: `3k - 1`.
+#[inline]
+const fn rqs_params_per_dim(n_bins: usize) -> usize {
+    3 * n_bins - 1
+}
+/// Raw MLP outputs per transformed coordinate for newly trained RQS flows.
+const RQS_PARAMS_PER_DIM: usize = rqs_params_per_dim(RQS_BINS);
 
 const fn default_use_rqs() -> bool {
     true
@@ -1479,27 +1888,27 @@ fn rqs_sp_offset() -> f64 {
 
 /// Unpacked stack-resident 1D Rational-Quadratic Spline knot parameters.
 struct RqsKnots {
-    p_w: [f64; RQS_BINS],
-    p_h: [f64; RQS_BINS],
-    widths: [f64; RQS_BINS],
-    heights: [f64; RQS_BINS],
-    x_knots: [f64; RQS_BINS + 1],
-    y_knots: [f64; RQS_BINS + 1],
-    derivs: [f64; RQS_BINS + 1],
+    p_w: [f64; RQS_MAX_BINS],
+    p_h: [f64; RQS_MAX_BINS],
+    widths: [f64; RQS_MAX_BINS],
+    heights: [f64; RQS_MAX_BINS],
+    x_knots: [f64; RQS_MAX_BINS + 1],
+    y_knots: [f64; RQS_MAX_BINS + 1],
+    derivs: [f64; RQS_MAX_BINS + 1],
 }
 
-fn rqs_unpack_knots(raw: &[f64]) -> RqsKnots {
-    let raw_w = &raw[0..RQS_BINS];
-    let raw_h = &raw[RQS_BINS..2 * RQS_BINS];
-    let raw_d = &raw[2 * RQS_BINS..RQS_PARAMS_PER_DIM];
+fn rqs_unpack_knots_with(raw: &[f64], n_bins: usize, bound: f64) -> RqsKnots {
+    let raw_w = &raw[0..n_bins];
+    let raw_h = &raw[n_bins..2 * n_bins];
+    let raw_d = &raw[2 * n_bins..rqs_params_per_dim(n_bins)];
 
     let max_w = raw_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let max_h = raw_h.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let mut p_w = [0.0; RQS_BINS];
-    let mut p_h = [0.0; RQS_BINS];
+    let mut p_w = [0.0; RQS_MAX_BINS];
+    let mut p_h = [0.0; RQS_MAX_BINS];
     let mut sum_w = 0.0;
     let mut sum_h = 0.0;
-    for i in 0..RQS_BINS {
+    for i in 0..n_bins {
         let ew = (raw_w[i] - max_w).exp();
         let eh = (raw_h[i] - max_h).exp();
         p_w[i] = ew;
@@ -1509,16 +1918,16 @@ fn rqs_unpack_knots(raw: &[f64]) -> RqsKnots {
     }
     let inv_sw = 1.0 / sum_w;
     let inv_sh = 1.0 / sum_h;
-    let w_avail = 2.0 * RQS_BOUND - (RQS_BINS as f64) * RQS_MIN_BIN_WIDTH;
-    let h_avail = 2.0 * RQS_BOUND - (RQS_BINS as f64) * RQS_MIN_BIN_HEIGHT;
+    let w_avail = 2.0 * bound - (n_bins as f64) * RQS_MIN_BIN_WIDTH;
+    let h_avail = 2.0 * bound - (n_bins as f64) * RQS_MIN_BIN_HEIGHT;
 
-    let mut widths = [0.0; RQS_BINS];
-    let mut heights = [0.0; RQS_BINS];
-    let mut x_knots = [0.0; RQS_BINS + 1];
-    let mut y_knots = [0.0; RQS_BINS + 1];
-    x_knots[0] = -RQS_BOUND;
-    y_knots[0] = -RQS_BOUND;
-    for i in 0..RQS_BINS {
+    let mut widths = [0.0; RQS_MAX_BINS];
+    let mut heights = [0.0; RQS_MAX_BINS];
+    let mut x_knots = [0.0; RQS_MAX_BINS + 1];
+    let mut y_knots = [0.0; RQS_MAX_BINS + 1];
+    x_knots[0] = -bound;
+    y_knots[0] = -bound;
+    for i in 0..n_bins {
         p_w[i] *= inv_sw;
         p_h[i] *= inv_sh;
         widths[i] = RQS_MIN_BIN_WIDTH + w_avail * p_w[i];
@@ -1526,12 +1935,12 @@ fn rqs_unpack_knots(raw: &[f64]) -> RqsKnots {
         x_knots[i + 1] = x_knots[i] + widths[i];
         y_knots[i + 1] = y_knots[i] + heights[i];
     }
-    x_knots[RQS_BINS] = RQS_BOUND;
-    y_knots[RQS_BINS] = RQS_BOUND;
+    x_knots[n_bins] = bound;
+    y_knots[n_bins] = bound;
 
     let c_sp = rqs_sp_offset();
-    let mut derivs = [1.0; RQS_BINS + 1];
-    for m in 1..RQS_BINS {
+    let mut derivs = [1.0; RQS_MAX_BINS + 1];
+    for m in 1..n_bins {
         derivs[m] = RQS_MIN_DERIVATIVE + softplus(raw_d[m - 1] + c_sp);
     }
 
@@ -1547,9 +1956,9 @@ fn rqs_unpack_knots(raw: &[f64]) -> RqsKnots {
 }
 
 #[inline]
-fn rqs_find_bin(val: f64, knots: &[f64; RQS_BINS + 1]) -> usize {
+fn rqs_find_bin(val: f64, knots: &[f64], n_bins: usize) -> usize {
     let mut lo = 0_usize;
-    let mut hi = RQS_BINS - 1;
+    let mut hi = n_bins - 1;
     while lo < hi {
         let mid = usize::midpoint(lo, hi + 1);
         if val >= knots[mid] {
@@ -1561,71 +1970,258 @@ fn rqs_find_bin(val: f64, knots: &[f64; RQS_BINS + 1]) -> usize {
     lo
 }
 
-/// Forward 1D monotonic RQS transform `x -> (y, log |dy/dx|)` with identity tails outside `[-B, B]`.
-fn rqs_forward_1d(x: f64, raw: &[f64]) -> (f64, f64) {
-    if !(-RQS_BOUND..RQS_BOUND).contains(&x) {
+/// Forward 1D monotonic RQS transform `x -> (y, log |dy/dx|)` with identity tails outside `[-bound, bound]`.
+fn rqs_forward_1d_with(x: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
+    if !(-bound..bound).contains(&x) {
         return (x, 0.0);
     }
-    let kn = rqs_unpack_knots(raw);
-    let k = rqs_find_bin(x, &kn.x_knots);
+    let kn = rqs_unpack_knots_with(raw, n_bins, bound);
+    let k = rqs_find_bin(x, &kn.x_knots, n_bins);
     let w = kn.widths[k];
     let h = kn.heights[k];
     let s = h / w;
     let d0 = kn.derivs[k];
     let d1 = kn.derivs[k + 1];
 
-    let xi = ((x - kn.x_knots[k]) / w).clamp(0.0, 1.0);
-    let one_m_xi = 1.0 - xi;
-    let xi_om = xi * one_m_xi;
+    let dx_lo = (x - kn.x_knots[k]).max(0.0);
+    let dx_hi = (kn.x_knots[k + 1] - x).max(0.0);
+    let near_right = dx_hi < dx_lo;
+    let (xi, eta) = if near_right {
+        let eta = (dx_hi / w).clamp(0.0, 1.0);
+        (1.0 - eta, eta)
+    } else {
+        let xi = (dx_lo / w).clamp(0.0, 1.0);
+        (xi, 1.0 - xi)
+    };
+    let xi_om = xi * eta;
 
-    let num = s * xi * xi + d0 * xi_om;
-    let den = s + (d1 + d0 - 2.0 * s) * xi_om;
-    let y = kn.y_knots[k] + h * (num / den);
-
-    let deriv_num = d1 * xi * xi + 2.0 * s * xi_om + d0 * one_m_xi * one_m_xi;
-    let log_deriv = 2.0 * s.ln() + deriv_num.ln() - 2.0 * den.ln();
+    let d_max = s.abs().max(d0.abs()).max(d1.abs());
+    let (y, log_deriv) = if d_max.is_finite() && d_max > 0.0 {
+        let s_n = s / d_max;
+        let d0_n = d0 / d_max;
+        let d1_n = d1 / d_max;
+        let r_n = d1_n + d0_n - 2.0 * s_n;
+        let den = s_n + r_n * xi_om;
+        let y = if xi <= 0.0 {
+            kn.y_knots[k]
+        } else if eta <= 0.0 {
+            kn.y_knots[k + 1]
+        } else {
+            // Compute both normalized output distances directly and reconstruct from the nearer
+            // output knot, preventing cancellation at both ends (e.g. `d0=1, d1=1e200, x=0.75`
+            // where `y ~= 4e-200` is near `y_k`, AND `d0=d1=1e200, x=-5e-201` near `y_{k+1}`).
+            let num_lo = s_n * xi * xi + d0_n * xi_om;
+            let num_hi = s_n * eta * eta + d1_n * xi_om;
+            if num_hi < num_lo {
+                let one_m_y_rel = (num_hi / den).clamp(0.0, 1.0);
+                kn.y_knots[k + 1] - h * one_m_y_rel
+            } else {
+                let y_rel = (num_lo / den).clamp(0.0, 1.0);
+                kn.y_knots[k] + h * y_rel
+            }
+        };
+        let log_deriv = if xi <= 0.0 {
+            d0.ln()
+        } else if eta <= 0.0 {
+            d1.ln()
+        } else {
+            let deriv_num = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * eta * eta;
+            2.0 * s.ln() - d_max.ln() + deriv_num.ln() - 2.0 * den.ln()
+        };
+        (y, log_deriv)
+    } else {
+        let y = if near_right {
+            kn.y_knots[k + 1] - h * eta
+        } else {
+            kn.y_knots[k] + h * xi
+        };
+        (y, 0.0)
+    };
     (y, log_deriv)
 }
 
-/// Exact analytic inverse 1D monotonic RQS transform `y -> (x, log |dy/dx|)` via the quadratic formula.
-fn rqs_inverse_1d(y: f64, raw: &[f64]) -> (f64, f64) {
-    if !(-RQS_BOUND..RQS_BOUND).contains(&y) {
+#[cfg(test)]
+fn rqs_forward_1d(x: f64, raw: &[f64]) -> (f64, f64) {
+    rqs_forward_1d_with(x, raw, RQS_BINS, RQS_BOUND)
+}
+
+#[inline]
+fn rqs_forward_xi(xi: f64, s_n: f64, d0_n: f64, d1_n: f64) -> f64 {
+    let xi_om = xi * (1.0 - xi);
+    let num = s_n * xi * xi + d0_n * xi_om;
+    let den = s_n + (d1_n + d0_n - 2.0 * s_n) * xi_om;
+    (num / den).clamp(0.0, 1.0)
+}
+
+fn rqs_bisect_xi(dy_u: f64, s_n: f64, d0_n: f64, d1_n: f64) -> f64 {
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..64 {
+        let mid = f64::midpoint(lo, hi);
+        if rqs_forward_xi(mid, s_n, d0_n, d1_n) < dy_u {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::midpoint(lo, hi)
+}
+
+/// Overflow-free, cancellation-free solver for the unique root `xi in [0, 1]` of the normalized
+/// RQS bin forward map `y_rel(xi) = dy_u`, taking both normalized distances `dy_u = (y - y_k) / h`
+/// and `one_m_y = (y_{k+1} - y) / h` directly so neither endpoint loses precision when `dy_u << 1`
+/// or `one_m_y << 1`.
+fn rqs_solve_bin_xi_dual(dy_u: f64, one_m_y: f64, s: f64, d0: f64, d1: f64) -> f64 {
+    if dy_u <= 0.0 {
+        return 0.0;
+    }
+    if one_m_y <= 0.0 {
+        return 1.0;
+    }
+    // `y_rel(xi)` is homogeneous of degree 1 in `(s, d0, d1)`, so normalizing by `d_max`
+    // leaves the root identically unchanged while keeping every coefficient in O(1) even for
+    // `d_k = 1e300`.
+    let d_max = s.abs().max(d0.abs()).max(d1.abs());
+    if !d_max.is_finite() || d_max == 0.0 {
+        return dy_u;
+    }
+    let s_n = s / d_max;
+    let d0_n = d0 / d_max;
+    let d1_n = d1 / d_max;
+    // Group `one_m_y * d0_n - dy_u * d1_n` before adding the `s_n` terms so `s_n` is never
+    // swamped by `d0_n + d1_n` when `d0, d1 >> s`.
+    let diff = one_m_y * d0_n - dy_u * d1_n;
+    let a = -diff + (one_m_y - dy_u) * s_n;
+    let b = diff + 2.0 * dy_u * s_n;
+    let c = -dy_u * s_n;
+
+    let scale = a.abs().max(b.abs()).max(c.abs());
+    if !scale.is_finite() || scale == 0.0 {
+        return rqs_bisect_xi(dy_u, s_n, d0_n, d1_n);
+    }
+    let a_s = a / scale;
+    let b_s = b / scale;
+    let c_s = c / scale;
+    let disc_sq = b_s * b_s - 4.0 * a_s * c_s;
+    if !disc_sq.is_finite() {
+        return rqs_bisect_xi(dy_u, s_n, d0_n, d1_n);
+    }
+    let sd = disc_sq.max(0.0).sqrt();
+
+    // Because f(0) = c_s < 0 and f(1) = a_s + b_s + c_s > 0, the unique root in (0, 1) is
+    // always the algebraic branch (-b_s + sd) / (2 a_s) == (-2 c_s) / (b_s + sd). Choose the
+    // sign-matched Citardauq form with zero catastrophic cancellation.
+    let xi_raw = if b_s >= 0.0 {
+        let denom = b_s + sd;
+        if denom > 0.0 {
+            (-2.0 * c_s) / denom
+        } else {
+            return rqs_bisect_xi(dy_u, s_n, d0_n, d1_n);
+        }
+    } else if a_s.abs() > 1e-14 {
+        (-b_s + sd) / (2.0 * a_s)
+    } else if b_s.abs() > 0.0 {
+        -c_s / b_s
+    } else {
+        return rqs_bisect_xi(dy_u, s_n, d0_n, d1_n);
+    };
+
+    if xi_raw.is_finite() {
+        xi_raw.clamp(0.0, 1.0)
+    } else {
+        rqs_bisect_xi(dy_u, s_n, d0_n, d1_n)
+    }
+}
+
+#[cfg(test)]
+fn rqs_solve_bin_xi(dy_u: f64, s: f64, d0: f64, d1: f64) -> f64 {
+    rqs_solve_bin_xi_dual(dy_u, 1.0 - dy_u, s, d0, d1)
+}
+
+/// Exact analytic inverse 1D monotonic RQS transform `y -> (x, log |dy/dx|)` via the
+/// overflow-free, cancellation-free Citardauq quadratic formula.
+fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, f64) {
+    if !(-bound..bound).contains(&y) {
         return (y, 0.0);
     }
-    let kn = rqs_unpack_knots(raw);
-    let k = rqs_find_bin(y, &kn.y_knots);
+    let kn = rqs_unpack_knots_with(raw, n_bins, bound);
+    let k = rqs_find_bin(y, &kn.y_knots, n_bins);
     let w = kn.widths[k];
     let h = kn.heights[k];
     let s = h / w;
     let d0 = kn.derivs[k];
     let d1 = kn.derivs[k + 1];
 
-    let dy = y - kn.y_knots[k];
-    let r = d1 + d0 - 2.0 * s;
-    let a = h * (s - d0) + dy * r;
-    let b = h * d0 - dy * r;
-    let c = -s * dy;
-    let disc = (b * b - 4.0 * a * c).max(0.0).sqrt();
-    let xi = ((2.0 * c) / (-b - disc)).clamp(0.0, 1.0);
-    let x = kn.x_knots[k] + w * xi;
+    let dy_u = ((y - kn.y_knots[k]) / h).clamp(0.0, 1.0);
+    let one_m_dy_u = ((kn.y_knots[k + 1] - y) / h).clamp(0.0, 1.0);
 
-    let one_m_xi = 1.0 - xi;
-    let xi_om = xi * one_m_xi;
-    let den = s + r * xi_om;
-    let deriv_num = d1 * xi * xi + 2.0 * s * xi_om + d0 * one_m_xi * one_m_xi;
-    let log_deriv = 2.0 * s.ln() + deriv_num.ln() - 2.0 * den.ln();
+    // Choose the input reconstruction knot (`x_k` vs `x_{k+1}`) by comparing `y` against the
+    // spline value at the input midpoint `xi = 0.5` without dividing (avoiding rounding the
+    // normalized midpoint to an endpoint when `d0` and `d1` differ sharply):
+    //   `dy_u / (dy_u + one_m_dy_u) > (s + d0) / (2s + d0 + d1)`
+    //   <=> `dy_u * (s + d1) > one_m_dy_u * (s + d0)`.
+    let d_max = s.abs().max(d0.abs()).max(d1.abs());
+    let near_right_x = if d_max.is_finite() && d_max > 0.0 {
+        let s_n = s / d_max;
+        let d0_n = d0 / d_max;
+        let d1_n = d1 / d_max;
+        dy_u * (s_n + d1_n) > one_m_dy_u * (s_n + d0_n)
+    } else {
+        one_m_dy_u < dy_u
+    };
+
+    let (x, xi, eta) = if near_right_x {
+        // Exact left-right RQS symmetry: `1 - y_rel(1 - eta; s, d0, d1) == y_rel(eta; s, d1, d0)`.
+        let eta = rqs_solve_bin_xi_dual(one_m_dy_u, dy_u, s, d1, d0);
+        let x = kn.x_knots[k + 1] - w * eta;
+        (x, 1.0 - eta, eta)
+    } else {
+        let xi = rqs_solve_bin_xi_dual(dy_u, one_m_dy_u, s, d0, d1);
+        let x = kn.x_knots[k] + w * xi;
+        (x, xi, 1.0 - xi)
+    };
+
+    let log_deriv = if xi <= 0.0 {
+        d0.ln()
+    } else if eta <= 0.0 {
+        d1.ln()
+    } else {
+        let d_max = s.abs().max(d0.abs()).max(d1.abs());
+        let s_n = s / d_max;
+        let d0_n = d0 / d_max;
+        let d1_n = d1 / d_max;
+        let r_n = d1_n + d0_n - 2.0 * s_n;
+        let xi_om = xi * eta;
+        let den_n = s_n + r_n * xi_om;
+        let deriv_num_n = d1_n * xi * xi + 2.0 * s_n * xi_om + d0_n * eta * eta;
+        2.0 * s.ln() - d_max.ln() + deriv_num_n.ln() - 2.0 * den_n.ln()
+    };
     (x, log_deriv)
 }
 
-/// Exact reverse-mode derivative of 1D RQS w.r.t. `x` (returned) and `raw[0..RQS_PARAMS_PER_DIM]`
+#[cfg(test)]
+fn rqs_inverse_1d(y: f64, raw: &[f64]) -> (f64, f64) {
+    rqs_inverse_1d_with(y, raw, RQS_BINS, RQS_BOUND)
+}
+
+/// Exact reverse-mode derivative of 1D RQS w.r.t. `x` (returned) and `raw[0..3*n_bins-1]`
 /// (written into `d_raw`), given upstream `gy = dL/dy` and `g_ld = dL/d(log |dy/dx|)`.
-fn rqs_backward_1d(x: f64, raw: &[f64], gy: f64, g_ld: f64, d_raw: &mut [f64]) -> f64 {
-    if !(-RQS_BOUND..RQS_BOUND).contains(&x) {
-        d_raw[..RQS_PARAMS_PER_DIM].fill(0.0);
+fn rqs_backward_1d_with(
+    x: f64,
+    raw: &[f64],
+    n_bins: usize,
+    bound: f64,
+    gy: f64,
+    g_ld: f64,
+    d_raw: &mut [f64],
+) -> f64 {
+    let n_params = rqs_params_per_dim(n_bins);
+    if !(-bound..bound).contains(&x) {
+        d_raw[..n_params].fill(0.0);
         return gy;
     }
-    let kn = rqs_unpack_knots(raw);
-    let k = rqs_find_bin(x, &kn.x_knots);
+    let kn = rqs_unpack_knots_with(raw, n_bins, bound);
+    let k = rqs_find_bin(x, &kn.x_knots, n_bins);
     let w = kn.widths[k];
     let h = kn.heights[k];
     let s = h / w;
@@ -1676,10 +2272,10 @@ fn rqs_backward_1d(x: f64, raw: &[f64], gy: f64, g_ld: f64, d_raw: &mut [f64]) -
     let bar_wk = -bar_s * (h / (w * w)) - bar_xi * (xi / w);
 
     // 6. Softmax pullback for widths and heights.
-    let w_avail = 2.0 * RQS_BOUND - (RQS_BINS as f64) * RQS_MIN_BIN_WIDTH;
-    let h_avail = 2.0 * RQS_BOUND - (RQS_BINS as f64) * RQS_MIN_BIN_HEIGHT;
-    let mut bar_pw = [0.0; RQS_BINS];
-    let mut bar_ph = [0.0; RQS_BINS];
+    let w_avail = 2.0 * bound - (n_bins as f64) * RQS_MIN_BIN_WIDTH;
+    let h_avail = 2.0 * bound - (n_bins as f64) * RQS_MIN_BIN_HEIGHT;
+    let mut bar_pw = [0.0; RQS_MAX_BINS];
+    let mut bar_ph = [0.0; RQS_MAX_BINS];
     for j in 0..k {
         bar_pw[j] = w_avail * bar_xk;
         bar_ph[j] = h_avail * bar_yk;
@@ -1689,28 +2285,33 @@ fn rqs_backward_1d(x: f64, raw: &[f64], gy: f64, g_ld: f64, d_raw: &mut [f64]) -
 
     let mut dot_w = 0.0;
     let mut dot_h = 0.0;
-    for j in 0..RQS_BINS {
+    for j in 0..n_bins {
         dot_w += kn.p_w[j] * bar_pw[j];
         dot_h += kn.p_h[j] * bar_ph[j];
     }
-    for j in 0..RQS_BINS {
+    for j in 0..n_bins {
         d_raw[j] = kn.p_w[j] * (bar_pw[j] - dot_w);
-        d_raw[RQS_BINS + j] = kn.p_h[j] * (bar_ph[j] - dot_h);
+        d_raw[n_bins + j] = kn.p_h[j] * (bar_ph[j] - dot_h);
     }
 
     // 7. Softplus pullback for interior knot derivatives d_1 .. d_{K-1}.
-    let raw_d = &raw[2 * RQS_BINS..RQS_PARAMS_PER_DIM];
-    let d_raw_d = &mut d_raw[2 * RQS_BINS..RQS_PARAMS_PER_DIM];
+    let raw_d = &raw[2 * n_bins..n_params];
+    let d_raw_d = &mut d_raw[2 * n_bins..n_params];
     d_raw_d.fill(0.0);
     let c_sp = rqs_sp_offset();
     if k >= 1 {
         d_raw_d[k - 1] += bar_d0 * sigmoid(raw_d[k - 1] + c_sp);
     }
-    if k + 1 < RQS_BINS {
+    if k + 1 < n_bins {
         d_raw_d[k] += bar_d1 * sigmoid(raw_d[k] + c_sp);
     }
 
     dx
+}
+
+#[cfg(test)]
+fn rqs_backward_1d(x: f64, raw: &[f64], gy: f64, g_ld: f64, d_raw: &mut [f64]) -> f64 {
+    rqs_backward_1d_with(x, raw, RQS_BINS, RQS_BOUND, gy, g_ld, d_raw)
 }
 
 /// Hyperparameters for training [`CascadeFlow`].
@@ -1745,11 +2346,11 @@ impl Default for CascadeFlowConfig {
         Self {
             n_blocks: 6,
             hidden_dim: 64,
-            max_epochs: 120,
-            batch_size: 256,
-            learning_rate: 3e-3,
-            weight_decay: 1e-4,
-            patience: 20,
+            max_epochs: 150,
+            batch_size: 128,
+            learning_rate: 2.5e-3,
+            weight_decay: 1e-3,
+            patience: 25,
             val_fraction: 0.10,
             seed: 42,
             use_rqs: true,
@@ -1782,25 +2383,39 @@ pub struct CascadeFlowSummary {
     pub best_val_nll: f64,
 }
 
-/// One conditional `RealNVP` affine coupling block with a residual `SiLU` MLP.
+/// One conditional coupling block with optional fixed Haar-random orthogonal mixing `Q in O(d_theta)`
+/// and a residual `SiLU` conditioning MLP.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct CouplingBlock {
     fixed_idx: Vec<usize>,
     trans_idx: Vec<usize>,
+    /// Fixed Haar-random orthogonal rotation matrix `Q in O(d_theta)` stored row-major `[d_theta, d_theta]`.
+    /// Empty means identity (`block_idx == 0` or `d_theta == 1`).
+    #[serde(default)]
+    rot: Vec<f64>,
     l0: LinearLayer,
     l1: LinearLayer,
     l_out: LinearLayer,
 }
 
 impl CouplingBlock {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         fixed_idx: Vec<usize>,
         trans_idx: Vec<usize>,
+        d_theta: usize,
+        block_idx: usize,
         d_ctx: usize,
         hidden_dim: usize,
         use_rqs: bool,
+        use_haar_rot: bool,
         rng: &mut Substream,
     ) -> Self {
+        let rot = if use_haar_rot && d_theta >= 2 && block_idx >= 1 {
+            sample_haar_orthogonal(d_theta, rng)
+        } else {
+            Vec::new()
+        };
         let in_dim = fixed_idx.len() + d_ctx;
         let out_dim = if use_rqs {
             RQS_PARAMS_PER_DIM * trans_idx.len()
@@ -1813,6 +2428,7 @@ impl CouplingBlock {
         Self {
             fixed_idx,
             trans_idx,
+            rot,
             l0,
             l1,
             l_out,
@@ -1955,12 +2571,15 @@ struct FlowBlockCache {
     h0: Vec<f64>,
     z1: Vec<f64>,
     h1: Vec<f64>,
+    drop0: Vec<f64>,
+    drop1: Vec<f64>,
     out: Vec<f64>,
 }
 
 struct FlowScratch {
     caches: Vec<FlowBlockCache>,
     u_cur: Vec<f64>,
+    rot_tmp: Vec<f64>,
 }
 
 impl FlowScratch {
@@ -1977,69 +2596,60 @@ impl FlowScratch {
                 h0: vec![0.0; h],
                 z1: vec![0.0; h],
                 h1: vec![0.0; h],
+                drop0: Vec::new(),
+                drop1: Vec::new(),
                 out: vec![0.0; b.l_out.out_dim],
             })
             .collect();
         Self {
             caches,
             u_cur: vec![0.0; d],
+            rot_tmp: vec![0.0; d],
         }
     }
 }
 
-/// Reusable mini-batch GEMM scratch buffers for [`CascadeFlow::forward_backward_batch`].
-struct FlowBatchScratch {
-    caches: Vec<FlowBlockCache>,
+/// Compact L2-cache-resident scratch buffer for batched inference (`log_density_batch` and
+/// `inverse_sample_batch`), avoiding allocation of per-block training backpropagation caches.
+struct FlowInferScratch {
     u_cur: Vec<f64>,
+    u_in: Vec<f64>,
+    inp: Vec<f64>,
+    z0: Vec<f64>,
+    h0: Vec<f64>,
+    z1: Vec<f64>,
+    h1: Vec<f64>,
+    out: Vec<f64>,
     log_det: Vec<f64>,
-    valid: Vec<bool>,
-    du: Vec<f64>,
-    du_prev: Vec<f64>,
-    d_out: Vec<f64>,
-    dh1: Vec<f64>,
-    dz1: Vec<f64>,
-    dh0: Vec<f64>,
-    dz0: Vec<f64>,
-    d_inp: Vec<f64>,
 }
 
-impl FlowBatchScratch {
+impl FlowInferScratch {
     fn new(flow: &CascadeFlow, max_b: usize) -> Self {
+        let b = max_b.max(1);
         let d = flow.d_theta;
         let h = flow.hidden_dim;
-        let max_in = flow.blocks.iter().map(|b| b.l0.in_dim).max().unwrap_or(1);
+        let max_in = flow
+            .blocks
+            .iter()
+            .map(|blk| blk.l0.in_dim)
+            .max()
+            .unwrap_or(1);
         let max_out = flow
             .blocks
             .iter()
-            .map(|b| b.l_out.out_dim)
+            .map(|blk| blk.l_out.out_dim)
             .max()
             .unwrap_or(2);
-        let caches = flow
-            .blocks
-            .iter()
-            .map(|b| FlowBlockCache {
-                u_in: vec![0.0; max_b * d],
-                inp: vec![0.0; max_b * b.l0.in_dim],
-                z0: vec![0.0; max_b * h],
-                h0: vec![0.0; max_b * h],
-                z1: vec![0.0; max_b * h],
-                h1: vec![0.0; max_b * h],
-                out: vec![0.0; max_b * b.l_out.out_dim],
-            })
-            .collect();
         Self {
-            caches,
-            u_cur: vec![0.0; max_b * d],
-            log_det: vec![0.0; max_b],
-            valid: vec![false; max_b],
-            du: vec![0.0; max_b * d],
-            du_prev: vec![0.0; max_b * d],
-            d_out: vec![0.0; max_b * max_out],
-            dh1: vec![0.0; max_b * h],
-            dz1: vec![0.0; max_b * h],
-            dh0: vec![0.0; max_b * h],
-            dz0: vec![0.0; max_b * h],
-            d_inp: vec![0.0; max_b * max_in],
+            u_cur: vec![0.0; b * d],
+            u_in: vec![0.0; b * d],
+            inp: vec![0.0; b * max_in],
+            z0: vec![0.0; b * h],
+            h0: vec![0.0; b * h],
+            z1: vec![0.0; b * h],
+            h1: vec![0.0; b * h],
+            out: vec![0.0; b * max_out],
+            log_det: vec![0.0; b],
         }
     }
 
@@ -2061,6 +2671,98 @@ impl FlowBatchScratch {
             .map(|blk| blk.l_out.out_dim)
             .max()
             .unwrap_or(2);
+        self.u_cur.resize(b * d, 0.0);
+        self.u_in.resize(b * d, 0.0);
+        self.inp.resize(b * max_in, 0.0);
+        self.z0.resize(b * h, 0.0);
+        self.h0.resize(b * h, 0.0);
+        self.z1.resize(b * h, 0.0);
+        self.h1.resize(b * h, 0.0);
+        self.out.resize(b * max_out, 0.0);
+        self.log_det.resize(b, 0.0);
+    }
+}
+
+/// Reusable mini-batch GEMM scratch buffers for [`CascadeFlow::forward_backward_batch`].
+struct FlowBatchScratch {
+    caches: Vec<FlowBlockCache>,
+    ctx_buf: Vec<f64>,
+    u_cur: Vec<f64>,
+    log_det: Vec<f64>,
+    valid: Vec<bool>,
+    du: Vec<f64>,
+    du_prev: Vec<f64>,
+    d_out: Vec<f64>,
+    dh1: Vec<f64>,
+    dz1: Vec<f64>,
+    dh0: Vec<f64>,
+    dz0: Vec<f64>,
+    d_inp: Vec<f64>,
+}
+
+impl FlowBatchScratch {
+    fn new(flow: &CascadeFlow, max_b: usize) -> Self {
+        let d = flow.d_theta;
+        let d_ctx = 2 * flow.d_y;
+        let h = flow.hidden_dim;
+        let max_in = flow.blocks.iter().map(|b| b.l0.in_dim).max().unwrap_or(1);
+        let max_out = flow
+            .blocks
+            .iter()
+            .map(|b| b.l_out.out_dim)
+            .max()
+            .unwrap_or(2);
+        let caches = flow
+            .blocks
+            .iter()
+            .map(|b| FlowBlockCache {
+                u_in: vec![0.0; max_b * d],
+                inp: vec![0.0; max_b * b.l0.in_dim],
+                z0: vec![0.0; max_b * h],
+                h0: vec![0.0; max_b * h],
+                z1: vec![0.0; max_b * h],
+                h1: vec![0.0; max_b * h],
+                drop0: vec![1.0; max_b * h],
+                drop1: vec![1.0; max_b * h],
+                out: vec![0.0; max_b * b.l_out.out_dim],
+            })
+            .collect();
+        Self {
+            caches,
+            ctx_buf: vec![0.0; max_b * d_ctx],
+            u_cur: vec![0.0; max_b * d],
+            log_det: vec![0.0; max_b],
+            valid: vec![false; max_b],
+            du: vec![0.0; max_b * d],
+            du_prev: vec![0.0; max_b * d],
+            d_out: vec![0.0; max_b * max_out],
+            dh1: vec![0.0; max_b * h],
+            dz1: vec![0.0; max_b * h],
+            dh0: vec![0.0; max_b * h],
+            dz0: vec![0.0; max_b * h],
+            d_inp: vec![0.0; max_b * max_in],
+        }
+    }
+
+    fn ensure_batch(&mut self, flow: &CascadeFlow, b: usize) {
+        if self.log_det.len() >= b {
+            return;
+        }
+        let d = flow.d_theta;
+        let d_ctx = 2 * flow.d_y;
+        let h = flow.hidden_dim;
+        let max_in = flow
+            .blocks
+            .iter()
+            .map(|blk| blk.l0.in_dim)
+            .max()
+            .unwrap_or(1);
+        let max_out = flow
+            .blocks
+            .iter()
+            .map(|blk| blk.l_out.out_dim)
+            .max()
+            .unwrap_or(2);
         for (cache, blk) in self.caches.iter_mut().zip(flow.blocks.iter()) {
             cache.u_in.resize(b * d, 0.0);
             cache.inp.resize(b * blk.l0.in_dim, 0.0);
@@ -2068,8 +2770,11 @@ impl FlowBatchScratch {
             cache.h0.resize(b * h, 0.0);
             cache.z1.resize(b * h, 0.0);
             cache.h1.resize(b * h, 0.0);
+            cache.drop0.resize(b * h, 1.0);
+            cache.drop1.resize(b * h, 1.0);
             cache.out.resize(b * blk.l_out.out_dim, 0.0);
         }
+        self.ctx_buf.resize(b * d_ctx, 0.0);
         self.u_cur.resize(b * d, 0.0);
         self.log_det.resize(b, 0.0);
         self.valid.resize(b, false);
@@ -2084,12 +2789,227 @@ impl FlowBatchScratch {
     }
 }
 
+const fn default_inferred_rqs_bins() -> usize {
+    usize::MAX
+}
+
+const fn default_legacy_rqs_bound() -> f64 {
+    LEGACY_RQS_BOUND
+}
+
+#[derive(Deserialize)]
+struct CascadeFlowWire {
+    d_y: usize,
+    d_theta: usize,
+    n_blocks: usize,
+    hidden_dim: usize,
+    #[serde(default)]
+    use_rqs: bool,
+    #[serde(default = "default_inferred_rqs_bins")]
+    rqs_bins: usize,
+    #[serde(default = "default_legacy_rqs_bound")]
+    rqs_bound: f64,
+    mu_y: Vec<f64>,
+    sd_y: Vec<f64>,
+    mu_th: Vec<f64>,
+    sd_th: Vec<f64>,
+    log_det_sd_th: f64,
+    blocks: Vec<CouplingBlock>,
+}
+
+fn validate_orthogonal_rotation(rot: &[f64], d: usize, b_idx: usize) -> Result<(), String> {
+    if rot.is_empty() {
+        return Ok(());
+    }
+    if rot.len() != d * d {
+        return Err(format!(
+            "CascadeFlow block {b_idx} rotation length mismatch: {}",
+            rot.len()
+        ));
+    }
+    if !rot.iter().all(|v| v.is_finite()) {
+        return Err(format!(
+            "CascadeFlow block {b_idx} rotation contains non-finite entries"
+        ));
+    }
+    for i in 0..d {
+        for j in 0..d {
+            let mut dot = 0.0;
+            for k in 0..d {
+                dot += rot[k * d + i] * rot[k * d + j];
+            }
+            let target = if i == j { 1.0 } else { 0.0 };
+            if !dot.is_finite() || (dot - target).abs() > 1e-6 {
+                return Err(format!(
+                    "CascadeFlow block {b_idx} rotation is not orthogonal: (Q^T Q)[{i},{j}]={dot}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl TryFrom<CascadeFlowWire> for CascadeFlow {
+    type Error = String;
+
+    #[allow(clippy::too_many_lines)]
+    fn try_from(wire: CascadeFlowWire) -> Result<Self, Self::Error> {
+        if wire.d_y == 0 || wire.d_theta == 0 || wire.hidden_dim == 0 {
+            return Err("CascadeFlow dimensions must be positive".to_owned());
+        }
+        if wire.blocks.len() != wire.n_blocks {
+            return Err(format!(
+                "CascadeFlow block count mismatch: n_blocks={}, blocks.len()={}",
+                wire.n_blocks,
+                wire.blocks.len()
+            ));
+        }
+        if wire.mu_y.len() != wire.d_y
+            || wire.sd_y.len() != wire.d_y
+            || wire.mu_th.len() != wire.d_theta
+            || wire.sd_th.len() != wire.d_theta
+        {
+            return Err("CascadeFlow standardization vector length mismatch".to_owned());
+        }
+        if !wire.mu_y.iter().all(|v| v.is_finite())
+            || !wire.mu_th.iter().all(|v| v.is_finite())
+            || !wire.sd_y.iter().all(|v| v.is_finite() && *v > 0.0)
+            || !wire.sd_th.iter().all(|v| v.is_finite() && *v > 0.0)
+            || !wire.log_det_sd_th.is_finite()
+        {
+            return Err(
+                "CascadeFlow standardization parameters must be finite and positive".to_owned(),
+            );
+        }
+        let rqs_bins = if wire.rqs_bins == usize::MAX {
+            if wire.use_rqs {
+                if let Some(first) = wire.blocks.first() {
+                    let n_tr = first.trans_idx.len();
+                    if n_tr == 0 || !first.l_out.out_dim.is_multiple_of(n_tr) {
+                        return Err(
+                            "CascadeFlow block 0 l_out.out_dim is not divisible by trans_idx.len()"
+                                .to_owned(),
+                        );
+                    }
+                    let per_dim = first.l_out.out_dim / n_tr;
+                    let Some(per_dim_plus_one) = per_dim.checked_add(1) else {
+                        return Err(format!(
+                            "CascadeFlow block 0 RQS output width {per_dim} overflows 3K-1"
+                        ));
+                    };
+                    if !per_dim_plus_one.is_multiple_of(3) {
+                        return Err(format!(
+                            "CascadeFlow block 0 RQS output width {per_dim} is not 3K-1"
+                        ));
+                    }
+                    per_dim_plus_one / 3
+                } else {
+                    LEGACY_RQS_BINS
+                }
+            } else {
+                RQS_BINS
+            }
+        } else {
+            wire.rqs_bins
+        };
+        let rqs_bound = wire.rqs_bound;
+        if wire.use_rqs {
+            if !(2..=RQS_MAX_BINS).contains(&rqs_bins) {
+                return Err(format!(
+                    "CascadeFlow rqs_bins={rqs_bins} out of supported range 2..={RQS_MAX_BINS}"
+                ));
+            }
+            let min_span = (rqs_bins as f64) * RQS_MIN_BIN_WIDTH.max(RQS_MIN_BIN_HEIGHT);
+            let span = 2.0 * rqs_bound;
+            if !rqs_bound.is_finite()
+                || !span.is_finite()
+                || rqs_bound <= 0.0
+                || rqs_bound > RQS_MAX_BOUND
+                || span <= min_span
+            {
+                return Err(format!(
+                    "CascadeFlow rqs_bound={rqs_bound} invalid for rqs_bins={rqs_bins}"
+                ));
+            }
+        }
+        let d_ctx = 2 * wire.d_y;
+        let h = wire.hidden_dim;
+        for (b_idx, blk) in wire.blocks.iter().enumerate() {
+            if blk.trans_idx.is_empty()
+                || blk.fixed_idx.iter().any(|&i| i >= wire.d_theta)
+                || blk.trans_idx.iter().any(|&i| i >= wire.d_theta)
+            {
+                return Err(format!(
+                    "CascadeFlow block {b_idx} has invalid coupling indices"
+                ));
+            }
+            validate_orthogonal_rotation(&blk.rot, wire.d_theta, b_idx)?;
+            let expected_in = blk.fixed_idx.len() + d_ctx;
+            if blk.l0.in_dim != expected_in
+                || blk.l0.out_dim != h
+                || blk.l0.w.len() != expected_in * h
+                || blk.l0.b.len() != h
+                || !blk.l0.w.iter().all(|v| v.is_finite())
+                || !blk.l0.b.iter().all(|v| v.is_finite())
+            {
+                return Err(format!(
+                    "CascadeFlow block {b_idx} l0 shape or values invalid"
+                ));
+            }
+            if blk.l1.in_dim != h
+                || blk.l1.out_dim != h
+                || blk.l1.w.len() != h * h
+                || blk.l1.b.len() != h
+                || !blk.l1.w.iter().all(|v| v.is_finite())
+                || !blk.l1.b.iter().all(|v| v.is_finite())
+            {
+                return Err(format!(
+                    "CascadeFlow block {b_idx} l1 shape or values invalid"
+                ));
+            }
+            let expected_out = if wire.use_rqs {
+                rqs_params_per_dim(rqs_bins) * blk.trans_idx.len()
+            } else {
+                2 * blk.trans_idx.len()
+            };
+            if blk.l_out.in_dim != h
+                || blk.l_out.out_dim != expected_out
+                || blk.l_out.w.len() != h * expected_out
+                || blk.l_out.b.len() != expected_out
+                || !blk.l_out.w.iter().all(|v| v.is_finite())
+                || !blk.l_out.b.iter().all(|v| v.is_finite())
+            {
+                return Err(format!(
+                    "CascadeFlow block {b_idx} l_out shape or values invalid: expected out_dim={expected_out}, got {}",
+                    blk.l_out.out_dim
+                ));
+            }
+        }
+        Ok(Self {
+            d_y: wire.d_y,
+            d_theta: wire.d_theta,
+            n_blocks: wire.n_blocks,
+            hidden_dim: wire.hidden_dim,
+            use_rqs: wire.use_rqs,
+            rqs_bins,
+            rqs_bound,
+            mu_y: wire.mu_y,
+            sd_y: wire.sd_y,
+            mu_th: wire.mu_th,
+            sd_th: wire.sd_th,
+            log_det_sd_th: wire.log_det_sd_th,
+            blocks: wire.blocks,
+        })
+    }
+}
+
 /// Fitted conditional `RealNVP` affine coupling normalizing flow (`CascadeFlow`).
 ///
 /// Maps standardized parameters `theta_std` bijectively to `z ~ N(0, I)` conditioned on
 /// context features `x = [y_std, signed_log1p(y_std)]` with exact analytic forward, inverse,
 /// and log-det Jacobian. 100% WASM-clean.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "CascadeFlowWire")]
 pub struct CascadeFlow {
     d_y: usize,
     d_theta: usize,
@@ -2097,6 +3017,8 @@ pub struct CascadeFlow {
     hidden_dim: usize,
     #[serde(default)]
     use_rqs: bool,
+    rqs_bins: usize,
+    rqs_bound: f64,
     mu_y: Vec<f64>,
     sd_y: Vec<f64>,
     mu_th: Vec<f64>,
@@ -2206,13 +3128,15 @@ impl CascadeFlow {
 
     /// Forward pass `theta_std -> z` returning standardized-space `log q_std(theta_std | ctx)`.
     fn forward_std_cached(&self, ctx: &[f64], theta_std: &[f64], ws: &mut FlowScratch) -> f64 {
+        let d = self.d_theta;
         let h = self.hidden_dim;
         ws.u_cur.copy_from_slice(theta_std);
         let mut log_det = 0.0;
 
         for (b_idx, blk) in self.blocks.iter().enumerate() {
             let cache = &mut ws.caches[b_idx];
-            cache.u_in.copy_from_slice(&ws.u_cur);
+            apply_rot(&blk.rot, d, &ws.u_cur, &mut cache.u_in);
+            ws.u_cur.copy_from_slice(&cache.u_in);
             let n_fix = blk.fixed_idx.len();
             for (k, &fi) in blk.fixed_idx.iter().enumerate() {
                 cache.inp[k] = cache.u_in[fi];
@@ -2231,9 +3155,11 @@ impl CascadeFlow {
 
             let n_tr = blk.trans_idx.len();
             if self.use_rqs {
+                let stride = rqs_params_per_dim(self.rqs_bins);
                 for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                    let raw = &cache.out[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                    let (y_val, ld) = rqs_forward_1d(cache.u_in[ti], raw);
+                    let raw = &cache.out[k * stride..(k + 1) * stride];
+                    let (y_val, ld) =
+                        rqs_forward_1d_with(cache.u_in[ti], raw, self.rqs_bins, self.rqs_bound);
                     ws.u_cur[ti] = y_val;
                     log_det += ld;
                 }
@@ -2275,7 +3201,15 @@ impl CascadeFlow {
             let bh = b * h;
             for (b_idx, blk) in self.blocks.iter().enumerate() {
                 let cache = &mut bws.caches[b_idx];
-                cache.u_in[..b * d].copy_from_slice(&bws.u_cur[..b * d]);
+                for row in 0..b {
+                    apply_rot(
+                        &blk.rot,
+                        d,
+                        &bws.u_cur[row * d..(row + 1) * d],
+                        &mut cache.u_in[row * d..(row + 1) * d],
+                    );
+                }
+                bws.u_cur[..b * d].copy_from_slice(&cache.u_in[..b * d]);
                 let n_fix = blk.fixed_idx.len();
                 let in_dim = blk.l0.in_dim;
                 let n_tr = blk.trans_idx.len();
@@ -2307,10 +3241,15 @@ impl CascadeFlow {
                     let u_cur_row = &mut bws.u_cur[row * d..(row + 1) * d];
                     let mut ld = 0.0;
                     if self.use_rqs {
+                        let stride = rqs_params_per_dim(self.rqs_bins);
                         for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                            let raw =
-                                &out_row[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                            let (y_val, ld_k) = rqs_forward_1d(u_in_row[ti], raw);
+                            let raw = &out_row[k * stride..(k + 1) * stride];
+                            let (y_val, ld_k) = rqs_forward_1d_with(
+                                u_in_row[ti],
+                                raw,
+                                self.rqs_bins,
+                                self.rqs_bound,
+                            );
                             u_cur_row[ti] = y_val;
                             ld += ld_k;
                         }
@@ -2339,12 +3278,14 @@ impl CascadeFlow {
     }
 
     /// Mini-batch GEMM forward + backward pass over `indices`, reusing `bws` across batches.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn forward_backward_batch(
         &self,
         tr_x: &[f64],
         tr_t: &[f64],
         indices: &[usize],
+        hidden_drop: f64,
+        mut reg_rng: Option<&mut Substream>,
         bws: &mut FlowBatchScratch,
         grads: &mut FlowGrads,
     ) {
@@ -2357,38 +3298,83 @@ impl CascadeFlow {
         let h = self.hidden_dim;
         bws.ensure_batch(self, b);
 
-        // Initialize u_cur = theta_std[indices].
+        // Initialize u_cur = theta_std[indices] and gather per-sample contexts.
         for (row, &s_idx) in indices.iter().enumerate() {
             bws.u_cur[row * d..(row + 1) * d].copy_from_slice(&tr_t[s_idx * d..(s_idx + 1) * d]);
+            bws.ctx_buf[row * d_ctx..(row + 1) * d_ctx]
+                .copy_from_slice(&tr_x[s_idx * d_ctx..(s_idx + 1) * d_ctx]);
         }
         bws.log_det[..b].fill(0.0);
+        let use_drop = hidden_drop > 0.0 && reg_rng.is_some();
+        let drop_scale = if use_drop {
+            1.0 / (1.0 - hidden_drop)
+        } else {
+            1.0
+        };
 
         let bh = b * h;
         for (b_idx, blk) in self.blocks.iter().enumerate() {
             let cache = &mut bws.caches[b_idx];
-            cache.u_in[..b * d].copy_from_slice(&bws.u_cur[..b * d]);
+            for row in 0..b {
+                apply_rot(
+                    &blk.rot,
+                    d,
+                    &bws.u_cur[row * d..(row + 1) * d],
+                    &mut cache.u_in[row * d..(row + 1) * d],
+                );
+            }
+            bws.u_cur[..b * d].copy_from_slice(&cache.u_in[..b * d]);
             let n_fix = blk.fixed_idx.len();
             let in_dim = blk.l0.in_dim;
             let n_tr = blk.trans_idx.len();
             let out_dim = blk.l_out.out_dim;
 
-            for (row, &s_idx) in indices.iter().enumerate() {
+            for row in 0..b {
                 let u_row = &cache.u_in[row * d..(row + 1) * d];
                 let inp_row = &mut cache.inp[row * in_dim..(row + 1) * in_dim];
                 for (k, &fi) in blk.fixed_idx.iter().enumerate() {
                     inp_row[k] = u_row[fi];
                 }
                 inp_row[n_fix..n_fix + d_ctx]
-                    .copy_from_slice(&tr_x[s_idx * d_ctx..(s_idx + 1) * d_ctx]);
+                    .copy_from_slice(&bws.ctx_buf[row * d_ctx..(row + 1) * d_ctx]);
+            }
+
+            if let Some(rng) = reg_rng.as_deref_mut()
+                && hidden_drop > 0.0
+            {
+                for i in 0..bh {
+                    cache.drop0[i] = if rng.uniform_f64() >= hidden_drop {
+                        drop_scale
+                    } else {
+                        0.0
+                    };
+                    cache.drop1[i] = if rng.uniform_f64() >= hidden_drop {
+                        drop_scale
+                    } else {
+                        0.0
+                    };
+                }
             }
 
             blk.l0.forward_batch(&cache.inp, b, &mut cache.z0);
-            for i in 0..bh {
-                cache.h0[i] = silu(cache.z0[i]);
+            if use_drop {
+                for i in 0..bh {
+                    cache.h0[i] = silu(cache.z0[i]) * cache.drop0[i];
+                }
+            } else {
+                for i in 0..bh {
+                    cache.h0[i] = silu(cache.z0[i]);
+                }
             }
             blk.l1.forward_batch(&cache.h0, b, &mut cache.z1);
-            for i in 0..bh {
-                cache.h1[i] = cache.h0[i] + silu(cache.z1[i]);
+            if use_drop {
+                for i in 0..bh {
+                    cache.h1[i] = cache.h0[i] + silu(cache.z1[i]) * cache.drop1[i];
+                }
+            } else {
+                for i in 0..bh {
+                    cache.h1[i] = cache.h0[i] + silu(cache.z1[i]);
+                }
             }
             blk.l_out.forward_batch(&cache.h1, b, &mut cache.out);
 
@@ -2398,9 +3384,11 @@ impl CascadeFlow {
                 let u_cur_row = &mut bws.u_cur[row * d..(row + 1) * d];
                 let mut ld = 0.0;
                 if self.use_rqs {
+                    let stride = rqs_params_per_dim(self.rqs_bins);
                     for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                        let raw = &out_row[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                        let (y_val, ld_k) = rqs_forward_1d(u_in_row[ti], raw);
+                        let raw = &out_row[k * stride..(k + 1) * stride];
+                        let (y_val, ld_k) =
+                            rqs_forward_1d_with(u_in_row[ti], raw, self.rqs_bins, self.rqs_bound);
                         u_cur_row[ti] = y_val;
                         ld += ld_k;
                     }
@@ -2456,12 +3444,20 @@ impl CascadeFlow {
                 let du_row = &bws.du[row * d..(row + 1) * d];
                 let du_prev_row = &mut bws.du_prev[row * d..(row + 1) * d];
                 if self.use_rqs {
+                    let stride = rqs_params_per_dim(self.rqs_bins);
                     for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                        let off = k * RQS_PARAMS_PER_DIM;
-                        let raw = &out_row[off..off + RQS_PARAMS_PER_DIM];
-                        let d_raw = &mut d_out_row[off..off + RQS_PARAMS_PER_DIM];
-                        du_prev_row[ti] =
-                            rqs_backward_1d(u_in_row[ti], raw, du_row[ti], -1.0, d_raw);
+                        let off = k * stride;
+                        let raw = &out_row[off..off + stride];
+                        let d_raw = &mut d_out_row[off..off + stride];
+                        du_prev_row[ti] = rqs_backward_1d_with(
+                            u_in_row[ti],
+                            raw,
+                            self.rqs_bins,
+                            self.rqs_bound,
+                            du_row[ti],
+                            -1.0,
+                            d_raw,
+                        );
                     }
                 } else {
                     for (k, &ti) in blk.trans_idx.iter().enumerate() {
@@ -2486,8 +3482,14 @@ impl CascadeFlow {
                 &mut bg.gb_out,
                 &mut bws.dh1,
             );
-            for i in 0..bh {
-                bws.dz1[i] = bws.dh1[i] * silu_deriv(cache.z1[i]);
+            if use_drop {
+                for i in 0..bh {
+                    bws.dz1[i] = bws.dh1[i] * cache.drop1[i] * silu_deriv(cache.z1[i]);
+                }
+            } else {
+                for i in 0..bh {
+                    bws.dz1[i] = bws.dh1[i] * silu_deriv(cache.z1[i]);
+                }
             }
             blk.l1.backward_batch_accum(
                 &cache.h0,
@@ -2497,9 +3499,16 @@ impl CascadeFlow {
                 &mut bg.gb1,
                 &mut bws.dh0,
             );
-            for i in 0..bh {
-                bws.dh0[i] += bws.dh1[i];
-                bws.dz0[i] = bws.dh0[i] * silu_deriv(cache.z0[i]);
+            if use_drop {
+                for i in 0..bh {
+                    bws.dh0[i] += bws.dh1[i];
+                    bws.dz0[i] = bws.dh0[i] * cache.drop0[i] * silu_deriv(cache.z0[i]);
+                }
+            } else {
+                for i in 0..bh {
+                    bws.dh0[i] += bws.dh1[i];
+                    bws.dz0[i] = bws.dh0[i] * silu_deriv(cache.z0[i]);
+                }
             }
             blk.l0.backward_batch_accum(
                 &cache.inp,
@@ -2520,7 +3529,14 @@ impl CascadeFlow {
                     du_prev_row[fi] += d_inp_row[k];
                 }
             }
-            bws.du[..b * d].copy_from_slice(&bws.du_prev[..b * d]);
+            for row in 0..b {
+                apply_rot_t(
+                    &blk.rot,
+                    d,
+                    &bws.du_prev[row * d..(row + 1) * d],
+                    &mut bws.du[row * d..(row + 1) * d],
+                );
+            }
         }
     }
 
@@ -2555,12 +3571,11 @@ impl CascadeFlow {
         }
     }
 
-    /// Fit a [`CascadeFlow`] on `(train_y, train_theta)` simulation pairs using Adam + cosine LR +
-    /// held-out validation NLL early stopping.
+    /// Fit a [`CascadeFlow`] on `(train_y, train_theta)` simulation pairs using `AdamW` + warmup-cosine
+    /// LR + held-out validation NLL early stopping.
     ///
     /// # Errors
     /// Returns [`OracleError::DomainError`] on invalid dimensions or configuration.
-    #[allow(clippy::too_many_lines)]
     pub fn fit(
         train_y: &[f64],
         n_train: usize,
@@ -2568,6 +3583,35 @@ impl CascadeFlow {
         train_theta: &[f64],
         d_theta: usize,
         config: &CascadeFlowConfig,
+    ) -> Result<(Self, CascadeFlowSummary), OracleError> {
+        Self::fit_with_seeds(
+            train_y,
+            n_train,
+            d_y,
+            train_theta,
+            d_theta,
+            config,
+            config.seed,
+            config.seed,
+            8,
+            true,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn fit_with_seeds(
+        train_y: &[f64],
+        n_train: usize,
+        d_y: usize,
+        train_theta: &[f64],
+        d_theta: usize,
+        config: &CascadeFlowConfig,
+        split_seed: u64,
+        init_seed: u64,
+        max_inner_workers: usize,
+        use_haar_rot: bool,
+        hidden_drop: f64,
     ) -> Result<(Self, CascadeFlowSummary), OracleError> {
         if n_train < 4 || d_y == 0 || d_theta == 0 {
             return Err(OracleError::DomainError {
@@ -2593,27 +3637,14 @@ impl CascadeFlow {
         let max_epochs = config.max_epochs.max(1);
         let batch_size = config.batch_size.max(16).min(n_train);
 
-        let mut perm: Vec<usize> = (0..n_train).collect();
-        let mut split_rng = Substream::new(config.seed, PhaseDomain::Pilot, SBI_SPLIT_STREAM_ID, 0);
-        for i in (1..n_train).rev() {
-            let j = (split_rng.next_u64() as usize) % (i + 1);
-            perm.swap(i, j);
-        }
-
-        #[allow(clippy::cast_sign_loss)]
-        let n_val = if n_train >= 20 && config.val_fraction > 0.0 {
-            ((n_train as f64) * config.val_fraction.clamp(0.05, 0.35)).round() as usize
-        } else {
-            0
-        }
-        .min(n_train / 2);
-        let n_tr = n_train - n_val;
-        let tr_indices = &perm[0..n_tr];
-        let val_indices = &perm[n_tr..n_train];
+        let (tr_indices, val_indices) =
+            build_train_val_split(n_train, config.val_fraction, split_seed);
+        let n_tr = tr_indices.len();
+        let n_val = val_indices.len();
 
         let mut tr_y_raw = Vec::with_capacity(n_tr * d_y);
         let mut tr_th_raw = Vec::with_capacity(n_tr * d_theta);
-        for &idx in tr_indices {
+        for &idx in &tr_indices {
             tr_y_raw.extend_from_slice(&train_y[idx * d_y..(idx + 1) * d_y]);
             tr_th_raw.extend_from_slice(&train_theta[idx * d_theta..(idx + 1) * d_theta]);
         }
@@ -2623,11 +3654,21 @@ impl CascadeFlow {
 
         let d_ctx = 2 * d_y;
         let use_rqs = config.use_rqs;
-        let mut init_rng = Substream::new(config.seed, PhaseDomain::Pilot, 0x5B20_0002, 0);
+        let mut init_rng = Substream::new(init_seed, PhaseDomain::Pilot, 0x5B20_0002, 0);
         let blocks: Vec<CouplingBlock> = (0..n_blocks)
             .map(|b| {
                 let (fixed, trans) = build_coupling_mask(d_theta, b);
-                CouplingBlock::new(fixed, trans, d_ctx, hidden, use_rqs, &mut init_rng)
+                CouplingBlock::new(
+                    fixed,
+                    trans,
+                    d_theta,
+                    b,
+                    d_ctx,
+                    hidden,
+                    use_rqs,
+                    use_haar_rot,
+                    &mut init_rng,
+                )
             })
             .collect();
 
@@ -2637,6 +3678,8 @@ impl CascadeFlow {
             n_blocks,
             hidden_dim: hidden,
             use_rqs,
+            rqs_bins: RQS_BINS,
+            rqs_bound: RQS_BOUND,
             mu_y,
             sd_y,
             mu_th,
@@ -2678,8 +3721,8 @@ impl CascadeFlow {
         let mut grads = FlowGrads::zeros_like(&flow);
         let mut bws = FlowBatchScratch::new(&flow, batch_size);
         #[cfg(feature = "parallel")]
-        let mut par_workers: Vec<(FlowBatchScratch, FlowGrads)> = {
-            let n_w = rayon::current_num_threads().clamp(1, 8);
+        let mut par_workers: Vec<(FlowBatchScratch, FlowGrads)> = if max_inner_workers > 1 {
+            let n_w = rayon::current_num_threads().clamp(1, max_inner_workers);
             (0..n_w)
                 .map(|_| {
                     (
@@ -2688,9 +3731,13 @@ impl CascadeFlow {
                     )
                 })
                 .collect()
+        } else {
+            Vec::new()
         };
+        #[cfg(not(feature = "parallel"))]
+        let _ = max_inner_workers;
         let mut order: Vec<usize> = (0..n_tr).collect();
-        let shuffle_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Pilot);
+        let shuffle_key = Philox4x32::derive_phase_key(init_seed, PhaseDomain::Pilot);
 
         let mut best_val_nll = f64::INFINITY;
         let mut best_epoch = 1_usize;
@@ -2700,12 +3747,10 @@ impl CascadeFlow {
         let mut final_train_nll = f64::INFINITY;
 
         let lr_max = config.learning_rate.max(1e-5);
-        let lr_min = 0.05 * lr_max;
 
         for epoch in 0..max_epochs {
             epochs_run = epoch + 1;
-            let progress = (epoch as f64) / (max_epochs.max(1) as f64);
-            let lr = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + (PI * progress).cos());
+            let lr = warmup_cosine_lr(epoch, max_epochs, lr_max);
 
             let mut shuf_rng = Substream::from_phase_key(shuffle_key, 0x5B20_0003, epoch as u64);
             for i in (1..n_tr).rev() {
@@ -2715,21 +3760,38 @@ impl CascadeFlow {
 
             let mut epoch_loss = 0.0;
             let mut start = 0_usize;
+            let mut batch_idx = 0_u64;
             while start < n_tr {
                 let end = (start + batch_size).min(n_tr);
                 let b_slice = &order[start..end];
                 let b_len = b_slice.len();
+                let batch_nonce = ((epoch as u64) << 20) | batch_idx;
+                batch_idx += 1;
 
                 #[cfg(feature = "parallel")]
-                if b_len >= 128 && par_workers.len() > 1 {
+                if b_len >= 64 && par_workers.len() > 1 {
                     let n_w = par_workers.len().min(b_len.div_ceil(32)).max(1);
                     let chunk_sz = b_len.div_ceil(n_w);
                     b_slice
                         .par_chunks(chunk_sz)
                         .zip(par_workers[..n_w].par_iter_mut())
-                        .for_each(|(chunk, (local_bws, local_g))| {
+                        .enumerate()
+                        .for_each(|(w_idx, (chunk, (local_bws, local_g)))| {
                             local_g.zero_out();
-                            flow.forward_backward_batch(&tr_x, &tr_t, chunk, local_bws, local_g);
+                            let mut reg_rng = Substream::from_phase_key(
+                                shuffle_key,
+                                0x5B20_0004_u32.wrapping_add(w_idx as u32),
+                                batch_nonce,
+                            );
+                            flow.forward_backward_batch(
+                                &tr_x,
+                                &tr_t,
+                                chunk,
+                                hidden_drop,
+                                Some(&mut reg_rng),
+                                local_bws,
+                                local_g,
+                            );
                         });
                     grads.zero_out();
                     for (_, cg) in &par_workers[..n_w] {
@@ -2737,13 +3799,33 @@ impl CascadeFlow {
                     }
                 } else {
                     grads.zero_out();
-                    flow.forward_backward_batch(&tr_x, &tr_t, b_slice, &mut bws, &mut grads);
+                    let mut reg_rng =
+                        Substream::from_phase_key(shuffle_key, 0x5B20_0004, batch_nonce);
+                    flow.forward_backward_batch(
+                        &tr_x,
+                        &tr_t,
+                        b_slice,
+                        hidden_drop,
+                        Some(&mut reg_rng),
+                        &mut bws,
+                        &mut grads,
+                    );
                 }
 
                 #[cfg(not(feature = "parallel"))]
                 {
                     grads.zero_out();
-                    flow.forward_backward_batch(&tr_x, &tr_t, b_slice, &mut bws, &mut grads);
+                    let mut reg_rng =
+                        Substream::from_phase_key(shuffle_key, 0x5B20_0004, batch_nonce);
+                    flow.forward_backward_batch(
+                        &tr_x,
+                        &tr_t,
+                        b_slice,
+                        hidden_drop,
+                        Some(&mut reg_rng),
+                        &mut bws,
+                        &mut grads,
+                    );
                 }
 
                 epoch_loss += grads.loss_sum;
@@ -2824,7 +3906,254 @@ impl CascadeFlow {
         Ok(lq_std - self.log_det_sd_th)
     }
 
+    /// Batched GEMM evaluation of exact unstandardized `log q(theta_i | y_obs)` for `n_thetas`
+    /// parameter vectors (row-major `[n_thetas, d_theta]`).
+    ///
+    /// # Errors
+    /// Returns [`OracleError::DimensionMismatch`] on shape mismatch.
+    pub fn log_density_batch(
+        &self,
+        y_obs: &[f64],
+        thetas: &[f64],
+        n_thetas: usize,
+    ) -> Result<Vec<f64>, OracleError> {
+        if y_obs.len() != self.d_y {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.d_y,
+                actual: y_obs.len(),
+            });
+        }
+        if thetas.len() != n_thetas * self.d_theta {
+            return Err(OracleError::DimensionMismatch {
+                expected: n_thetas * self.d_theta,
+                actual: thetas.len(),
+            });
+        }
+        let mut ctx = vec![0.0; 2 * self.d_y];
+        self.encode_y(y_obs, &mut ctx);
+        let mut out_lq = vec![0.0; n_thetas];
+        let mut iws = FlowInferScratch::new(self, n_thetas.clamp(1, 64));
+        self.log_density_batch_for_ctx(&ctx, thetas, n_thetas, &mut out_lq, &mut iws);
+        Ok(out_lq)
+    }
+
+    /// Batched GEMM forward log-density for a single encoded context `ctx` and `n` raw `thetas`
+    /// using compact L2-cache-resident `FlowInferScratch`.
+    fn log_density_batch_for_ctx(
+        &self,
+        ctx: &[f64],
+        thetas: &[f64],
+        n: usize,
+        out_lq: &mut [f64],
+        iws: &mut FlowInferScratch,
+    ) {
+        if n == 0 {
+            return;
+        }
+        let d_ctx = 2 * self.d_y;
+        let d = self.d_theta;
+        let h = self.hidden_dim;
+        let const_norm = -(d as f64) * HALF_LN_2PI - self.log_det_sd_th;
+        let chunk = 64;
+        let mut start = 0_usize;
+        while start < n {
+            let b = (start + chunk).min(n) - start;
+            iws.ensure_batch(self, b);
+            for row in 0..b {
+                let th = &thetas[(start + row) * d..(start + row + 1) * d];
+                let dst = &mut iws.u_cur[row * d..(row + 1) * d];
+                for j in 0..d {
+                    dst[j] = (th[j] - self.mu_th[j]) / self.sd_th[j];
+                }
+            }
+            iws.log_det[..b].fill(0.0);
+            let bh = b * h;
+            for blk in &self.blocks {
+                for row in 0..b {
+                    apply_rot(
+                        &blk.rot,
+                        d,
+                        &iws.u_cur[row * d..(row + 1) * d],
+                        &mut iws.u_in[row * d..(row + 1) * d],
+                    );
+                }
+                iws.u_cur[..b * d].copy_from_slice(&iws.u_in[..b * d]);
+                let n_fix = blk.fixed_idx.len();
+                let in_dim = blk.l0.in_dim;
+                let n_tr = blk.trans_idx.len();
+                let out_dim = blk.l_out.out_dim;
+
+                for row in 0..b {
+                    let u_row = &iws.u_in[row * d..(row + 1) * d];
+                    let inp_row = &mut iws.inp[row * in_dim..(row + 1) * in_dim];
+                    for (k, &fi) in blk.fixed_idx.iter().enumerate() {
+                        inp_row[k] = u_row[fi];
+                    }
+                    inp_row[n_fix..n_fix + d_ctx].copy_from_slice(ctx);
+                }
+
+                blk.l0.forward_batch(&iws.inp, b, &mut iws.z0);
+                for i in 0..bh {
+                    iws.h0[i] = silu(iws.z0[i]);
+                }
+                blk.l1.forward_batch(&iws.h0, b, &mut iws.z1);
+                for i in 0..bh {
+                    iws.h1[i] = iws.h0[i] + silu(iws.z1[i]);
+                }
+                blk.l_out.forward_batch(&iws.h1, b, &mut iws.out);
+
+                for row in 0..b {
+                    let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
+                    let u_in_row = &iws.u_in[row * d..(row + 1) * d];
+                    let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
+                    let mut ld = 0.0;
+                    if self.use_rqs {
+                        let stride = rqs_params_per_dim(self.rqs_bins);
+                        for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                            let raw = &out_row[k * stride..(k + 1) * stride];
+                            let (y_val, ld_k) = rqs_forward_1d_with(
+                                u_in_row[ti],
+                                raw,
+                                self.rqs_bins,
+                                self.rqs_bound,
+                            );
+                            u_cur_row[ti] = y_val;
+                            ld += ld_k;
+                        }
+                    } else {
+                        for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                            let s_raw = out_row[k];
+                            let s_clamped =
+                                FLOW_LOG_SCALE_BOUND * (s_raw / FLOW_LOG_SCALE_BOUND).tanh();
+                            let t_k = out_row[n_tr + k];
+                            u_cur_row[ti] = u_in_row[ti] * s_clamped.exp() + t_k;
+                            ld += s_clamped;
+                        }
+                    }
+                    iws.log_det[row] += ld;
+                }
+            }
+            for row in 0..b {
+                let u_row = &iws.u_cur[row * d..(row + 1) * d];
+                let quad: f64 = u_row.iter().map(|&z| z * z).sum();
+                out_lq[start + row] = const_norm - 0.5 * quad + iws.log_det[row];
+            }
+            start += b;
+        }
+    }
+
+    /// Batched GEMM evaluation of exact unstandardized `log q(theta[idx] | y[idx])` for indexed pairs.
+    #[allow(clippy::too_many_lines)]
+    fn log_density_pairs(&self, all_y: &[f64], all_theta: &[f64], indices: &[usize]) -> Vec<f64> {
+        let n = indices.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let d_ctx = 2 * self.d_y;
+        let d = self.d_theta;
+        let h = self.hidden_dim;
+        let const_norm = -(d as f64) * HALF_LN_2PI - self.log_det_sd_th;
+        let mut xs = vec![0.0; n * d_ctx];
+        let mut ts = vec![0.0; n * d];
+        for (slot, &idx) in indices.iter().enumerate() {
+            self.encode_y(
+                &all_y[idx * self.d_y..(idx + 1) * self.d_y],
+                &mut xs[slot * d_ctx..(slot + 1) * d_ctx],
+            );
+            let th = &all_theta[idx * d..(idx + 1) * d];
+            let dst = &mut ts[slot * d..(slot + 1) * d];
+            for j in 0..d {
+                dst[j] = (th[j] - self.mu_th[j]) / self.sd_th[j];
+            }
+        }
+        let chunk = 64.min(n);
+        let mut iws = FlowInferScratch::new(self, chunk);
+        let mut out = Vec::with_capacity(n);
+        let mut start = 0_usize;
+        while start < n {
+            let b = (start + chunk).min(n) - start;
+            iws.ensure_batch(self, b);
+            iws.u_cur[..b * d].copy_from_slice(&ts[start * d..(start + b) * d]);
+            iws.log_det[..b].fill(0.0);
+            let bh = b * h;
+            for blk in &self.blocks {
+                for row in 0..b {
+                    apply_rot(
+                        &blk.rot,
+                        d,
+                        &iws.u_cur[row * d..(row + 1) * d],
+                        &mut iws.u_in[row * d..(row + 1) * d],
+                    );
+                }
+                iws.u_cur[..b * d].copy_from_slice(&iws.u_in[..b * d]);
+                let n_fix = blk.fixed_idx.len();
+                let in_dim = blk.l0.in_dim;
+                let n_tr = blk.trans_idx.len();
+                let out_dim = blk.l_out.out_dim;
+
+                for row in 0..b {
+                    let u_row = &iws.u_in[row * d..(row + 1) * d];
+                    let inp_row = &mut iws.inp[row * in_dim..(row + 1) * in_dim];
+                    for (k, &fi) in blk.fixed_idx.iter().enumerate() {
+                        inp_row[k] = u_row[fi];
+                    }
+                    inp_row[n_fix..n_fix + d_ctx]
+                        .copy_from_slice(&xs[(start + row) * d_ctx..(start + row + 1) * d_ctx]);
+                }
+
+                blk.l0.forward_batch(&iws.inp, b, &mut iws.z0);
+                for i in 0..bh {
+                    iws.h0[i] = silu(iws.z0[i]);
+                }
+                blk.l1.forward_batch(&iws.h0, b, &mut iws.z1);
+                for i in 0..bh {
+                    iws.h1[i] = iws.h0[i] + silu(iws.z1[i]);
+                }
+                blk.l_out.forward_batch(&iws.h1, b, &mut iws.out);
+
+                for row in 0..b {
+                    let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
+                    let u_in_row = &iws.u_in[row * d..(row + 1) * d];
+                    let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
+                    let mut ld = 0.0;
+                    if self.use_rqs {
+                        let stride = rqs_params_per_dim(self.rqs_bins);
+                        for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                            let raw = &out_row[k * stride..(k + 1) * stride];
+                            let (y_val, ld_k) = rqs_forward_1d_with(
+                                u_in_row[ti],
+                                raw,
+                                self.rqs_bins,
+                                self.rqs_bound,
+                            );
+                            u_cur_row[ti] = y_val;
+                            ld += ld_k;
+                        }
+                    } else {
+                        for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                            let s_raw = out_row[k];
+                            let s_clamped =
+                                FLOW_LOG_SCALE_BOUND * (s_raw / FLOW_LOG_SCALE_BOUND).tanh();
+                            let t_k = out_row[n_tr + k];
+                            u_cur_row[ti] = u_in_row[ti] * s_clamped.exp() + t_k;
+                            ld += s_clamped;
+                        }
+                    }
+                    iws.log_det[row] += ld;
+                }
+            }
+            for row in 0..b {
+                let u_row = &iws.u_cur[row * d..(row + 1) * d];
+                let quad: f64 = u_row.iter().map(|&z| z * z).sum();
+                out.push(const_norm - 0.5 * quad + iws.log_det[row]);
+            }
+            start += b;
+        }
+        out
+    }
+
     /// Exact inverse pass `z ~ N(0, I) -> theta`, returning `log q(theta | ctx)`.
+    #[allow(dead_code)]
     fn inverse_sample_one(
         &self,
         ctx: &[f64],
@@ -2862,9 +4191,11 @@ impl CascadeFlow {
 
             let n_tr = blk.trans_idx.len();
             if self.use_rqs {
+                let stride = rqs_params_per_dim(self.rqs_bins);
                 for (k, &ti) in blk.trans_idx.iter().enumerate() {
-                    let raw = &cache.out[k * RQS_PARAMS_PER_DIM..(k + 1) * RQS_PARAMS_PER_DIM];
-                    let (x_val, ld) = rqs_inverse_1d(ws.u_cur[ti], raw);
+                    let raw = &cache.out[k * stride..(k + 1) * stride];
+                    let (x_val, ld) =
+                        rqs_inverse_1d_with(ws.u_cur[ti], raw, self.rqs_bins, self.rqs_bound);
                     ws.u_cur[ti] = x_val;
                     log_det += ld;
                 }
@@ -2877,12 +4208,126 @@ impl CascadeFlow {
                     log_det += s_clamped;
                 }
             }
+            if !blk.rot.is_empty() {
+                apply_rot_t(&blk.rot, d, &ws.u_cur, &mut ws.rot_tmp);
+                ws.u_cur.copy_from_slice(&ws.rot_tmp);
+            }
         }
 
         for j in 0..d {
             theta_out[j] = self.mu_th[j] + self.sd_th[j] * ws.u_cur[j];
         }
         -(d as f64) * HALF_LN_2PI - 0.5 * quad + log_det - self.log_det_sd_th
+    }
+
+    /// Batched GEMM exact inverse pass `z_batch [n, d] -> (out_thetas [n, d], out_lq [n])`
+    /// for a single encoded context `ctx` using compact L2-cache-resident `FlowInferScratch`.
+    fn inverse_sample_batch_for_ctx(
+        &self,
+        ctx: &[f64],
+        z_batch: &[f64],
+        n: usize,
+        out_thetas: &mut [f64],
+        out_lq: &mut [f64],
+        iws: &mut FlowInferScratch,
+    ) {
+        if n == 0 {
+            return;
+        }
+        let d = self.d_theta;
+        let d_ctx = 2 * self.d_y;
+        let h = self.hidden_dim;
+        let const_norm = -(d as f64) * HALF_LN_2PI - self.log_det_sd_th;
+        let chunk = 64;
+        let mut start = 0_usize;
+        while start < n {
+            let b = (start + chunk).min(n) - start;
+            iws.ensure_batch(self, b);
+            iws.u_cur[..b * d].copy_from_slice(&z_batch[start * d..(start + b) * d]);
+            iws.log_det[..b].fill(0.0);
+            for row in 0..b {
+                let z_row = &iws.u_cur[row * d..(row + 1) * d];
+                let quad: f64 = z_row.iter().map(|&z| z * z).sum();
+                out_lq[start + row] = const_norm - 0.5 * quad;
+            }
+            let bh = b * h;
+            for blk in self.blocks.iter().rev() {
+                let n_fix = blk.fixed_idx.len();
+                let in_dim = blk.l0.in_dim;
+                let n_tr = blk.trans_idx.len();
+                let out_dim = blk.l_out.out_dim;
+
+                for row in 0..b {
+                    let u_row = &iws.u_cur[row * d..(row + 1) * d];
+                    let inp_row = &mut iws.inp[row * in_dim..(row + 1) * in_dim];
+                    for (k, &fi) in blk.fixed_idx.iter().enumerate() {
+                        inp_row[k] = u_row[fi];
+                    }
+                    inp_row[n_fix..n_fix + d_ctx].copy_from_slice(ctx);
+                }
+
+                blk.l0.forward_batch(&iws.inp, b, &mut iws.z0);
+                for i in 0..bh {
+                    iws.h0[i] = silu(iws.z0[i]);
+                }
+                blk.l1.forward_batch(&iws.h0, b, &mut iws.z1);
+                for i in 0..bh {
+                    iws.h1[i] = iws.h0[i] + silu(iws.z1[i]);
+                }
+                blk.l_out.forward_batch(&iws.h1, b, &mut iws.out);
+
+                for row in 0..b {
+                    let out_row = &iws.out[row * out_dim..(row + 1) * out_dim];
+                    let u_cur_row = &mut iws.u_cur[row * d..(row + 1) * d];
+                    let mut ld = 0.0;
+                    if self.use_rqs {
+                        let stride = rqs_params_per_dim(self.rqs_bins);
+                        for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                            let raw = &out_row[k * stride..(k + 1) * stride];
+                            let (x_val, ld_k) = rqs_inverse_1d_with(
+                                u_cur_row[ti],
+                                raw,
+                                self.rqs_bins,
+                                self.rqs_bound,
+                            );
+                            u_cur_row[ti] = x_val;
+                            ld += ld_k;
+                        }
+                    } else {
+                        for (k, &ti) in blk.trans_idx.iter().enumerate() {
+                            let s_raw = out_row[k];
+                            let s_clamped =
+                                FLOW_LOG_SCALE_BOUND * (s_raw / FLOW_LOG_SCALE_BOUND).tanh();
+                            let t_k = out_row[n_tr + k];
+                            u_cur_row[ti] = (u_cur_row[ti] - t_k) * (-s_clamped).exp();
+                            ld += s_clamped;
+                        }
+                    }
+                    iws.log_det[row] += ld;
+                }
+
+                if !blk.rot.is_empty() {
+                    for row in 0..b {
+                        apply_rot_t(
+                            &blk.rot,
+                            d,
+                            &iws.u_cur[row * d..(row + 1) * d],
+                            &mut iws.u_in[row * d..(row + 1) * d],
+                        );
+                    }
+                    iws.u_cur[..b * d].copy_from_slice(&iws.u_in[..b * d]);
+                }
+            }
+            for row in 0..b {
+                let u_row = &iws.u_cur[row * d..(row + 1) * d];
+                let dst = &mut out_thetas[(start + row) * d..(start + row + 1) * d];
+                for j in 0..d {
+                    dst[j] = self.mu_th[j] + self.sd_th[j] * u_row[j];
+                }
+                out_lq[start + row] += iws.log_det[row];
+            }
+            start += b;
+        }
     }
 
     /// Deterministically sample `n_samples` posterior draws from `q(theta | y_obs)`.
@@ -2899,10 +4344,11 @@ impl CascadeFlow {
     }
 
     /// Deterministically sample `n_samples_per_eval` posterior draws for each of `n_eval`
-    /// observations `eval_y` (`[n_eval, d_y]` row-major).
+    /// observations `eval_y` (`[n_eval, d_y]` row-major) using batched GEMM.
     ///
     /// # Errors
     /// Returns [`OracleError::DimensionMismatch`] if `eval_y.len() != n_eval * d_y`.
+    #[allow(clippy::too_many_lines)]
     pub fn sample_eval_batch(
         &self,
         eval_y: &[f64],
@@ -2922,6 +4368,9 @@ impl CascadeFlow {
         let total = n_eval * n_samples_per_eval;
         let mut samples = vec![0.0; total * d];
         let mut log_q = vec![0.0; total];
+        if total == 0 {
+            return Ok((samples, log_q));
+        }
 
         let mut ctxs = vec![0.0; n_eval * d_ctx];
         for e in 0..n_eval {
@@ -2932,35 +4381,86 @@ impl CascadeFlow {
         }
 
         #[cfg(feature = "parallel")]
-        {
+        if n_eval > 1 {
             samples
-                .par_chunks_mut(d)
-                .zip(log_q.par_iter_mut())
+                .par_chunks_mut(n_samples_per_eval * d)
+                .zip(log_q.par_chunks_mut(n_samples_per_eval))
                 .enumerate()
                 .for_each_init(
-                    || FlowScratch::new(self),
-                    |ws, (flat_idx, (slot, lq_slot))| {
-                        let e = flat_idx / n_samples_per_eval;
-                        let s = flat_idx % n_samples_per_eval;
+                    || {
+                        (
+                            FlowInferScratch::new(self, n_samples_per_eval.clamp(1, 64)),
+                            vec![0.0; n_samples_per_eval * d],
+                        )
+                    },
+                    |(iws, z_buf), (e, (obs_s, obs_lq))| {
                         let ctx = &ctxs[e * d_ctx..(e + 1) * d_ctx];
-                        let mut rng = Substream::from_phase_key(prod_key, e as u32, s as u64);
-                        *lq_slot = self.inverse_sample_one(ctx, &mut rng, slot, ws);
+                        for s in 0..n_samples_per_eval {
+                            let mut rng = Substream::from_phase_key(prod_key, e as u32, s as u64);
+                            for j in 0..d {
+                                z_buf[s * d + j] = rng.normal_f64();
+                            }
+                        }
+                        self.inverse_sample_batch_for_ctx(
+                            ctx,
+                            z_buf,
+                            n_samples_per_eval,
+                            obs_s,
+                            obs_lq,
+                            iws,
+                        );
                     },
                 );
+            return Ok((samples, log_q));
         }
 
-        #[cfg(not(feature = "parallel"))]
-        {
-            let mut ws = FlowScratch::new(self);
-            for e in 0..n_eval {
-                let ctx = &ctxs[e * d_ctx..(e + 1) * d_ctx];
-                for s in 0..n_samples_per_eval {
-                    let flat_idx = e * n_samples_per_eval + s;
-                    let slot = &mut samples[flat_idx * d..(flat_idx + 1) * d];
-                    let mut rng = Substream::from_phase_key(prod_key, e as u32, s as u64);
-                    log_q[flat_idx] = self.inverse_sample_one(ctx, &mut rng, slot, &mut ws);
+        #[cfg(feature = "parallel")]
+        if n_eval == 1 && n_samples_per_eval >= 128 {
+            let ctx = &ctxs[0..d_ctx];
+            let mut z_buf = vec![0.0; n_samples_per_eval * d];
+            for s in 0..n_samples_per_eval {
+                let mut rng = Substream::from_phase_key(prod_key, 0, s as u64);
+                for j in 0..d {
+                    z_buf[s * d + j] = rng.normal_f64();
                 }
             }
+            let chunk = 64;
+            samples
+                .par_chunks_mut(chunk * d)
+                .zip(log_q.par_chunks_mut(chunk))
+                .zip(z_buf.par_chunks(chunk * d))
+                .for_each_init(
+                    || FlowInferScratch::new(self, chunk),
+                    |iws, ((s_chunk, lq_chunk), z_chunk)| {
+                        let cnt = lq_chunk.len();
+                        self.inverse_sample_batch_for_ctx(
+                            ctx, z_chunk, cnt, s_chunk, lq_chunk, iws,
+                        );
+                    },
+                );
+            return Ok((samples, log_q));
+        }
+
+        let mut iws = FlowInferScratch::new(self, n_samples_per_eval.clamp(1, 64));
+        let mut z_buf = vec![0.0; n_samples_per_eval * d];
+        for e in 0..n_eval {
+            let ctx = &ctxs[e * d_ctx..(e + 1) * d_ctx];
+            for s in 0..n_samples_per_eval {
+                let mut rng = Substream::from_phase_key(prod_key, e as u32, s as u64);
+                for j in 0..d {
+                    z_buf[s * d + j] = rng.normal_f64();
+                }
+            }
+            let obs_s = &mut samples[e * n_samples_per_eval * d..(e + 1) * n_samples_per_eval * d];
+            let obs_lq = &mut log_q[e * n_samples_per_eval..(e + 1) * n_samples_per_eval];
+            self.inverse_sample_batch_for_ctx(
+                ctx,
+                &z_buf,
+                n_samples_per_eval,
+                obs_s,
+                obs_lq,
+                &mut iws,
+            );
         }
 
         Ok((samples, log_q))
@@ -3017,21 +4517,210 @@ pub struct CascadeSbiAutoSummary {
     pub n_train: usize,
 }
 
-/// Automatically selected conditional density estimator (`CascadeMdn` or `CascadeFlow`).
+/// Optimize simplex mixture weights `w` (`sum w_m = 1, w_m >= 0`) to minimize held-out
+/// ensemble NLL `-mean_i log(sum_m w_m exp(log_densities[m][i]))` via exact convex EM,
+/// pruning members below `min_weight`, capping active members at `max_active` for fast
+/// inference, and re-polishing surviving weights.
+#[allow(clippy::too_many_lines)]
+fn optimize_ensemble_weights(
+    log_densities: &[Vec<f64>],
+    min_weight: f64,
+    max_active: usize,
+) -> (Vec<f64>, f64) {
+    let m_tot = log_densities.len();
+    if m_tot == 0 {
+        return (Vec::new(), f64::INFINITY);
+    }
+    let n_val = log_densities[0].len();
+    if n_val == 0 {
+        return (vec![1.0 / (m_tot as f64); m_tot], f64::INFINITY);
+    }
+
+    let valid: Vec<bool> = log_densities
+        .iter()
+        .map(|row| row.len() == n_val && row.iter().all(|v| v.is_finite()))
+        .collect();
+    let n_valid = valid.iter().filter(|&&v| v).count();
+    if n_valid == 0 {
+        return (vec![0.0; m_tot], f64::INFINITY);
+    }
+
+    // Track the exact best single candidate on these same validation rows so pruning
+    // or finite EM iterations can never return a mixture worse than the best single member.
+    // Multiply by `1 / n_val` per term to avoid overflow when individual log-densities are huge.
+    let inv_n = 1.0 / (n_val as f64);
+    let mut best_single_m = 0_usize;
+    let mut best_single_nll = f64::INFINITY;
+    for (m, row) in log_densities.iter().enumerate() {
+        if valid[m] {
+            let single_nll: f64 = row.iter().map(|&lp| -lp * inv_n).sum();
+            if single_nll.is_finite() && single_nll < best_single_nll {
+                best_single_nll = single_nll;
+                best_single_m = m;
+            }
+        }
+    }
+    if !best_single_nll.is_finite() {
+        return (vec![0.0; m_tot], f64::INFINITY);
+    }
+
+    let mut w: Vec<f64> = valid
+        .iter()
+        .map(|&ok| if ok { 1.0 / (n_valid as f64) } else { 0.0 })
+        .collect();
+
+    let run_em = |weights: &mut [f64], iters: usize| {
+        let mut log_w = vec![f64::NEG_INFINITY; m_tot];
+        let mut terms = vec![f64::NEG_INFINITY; m_tot];
+        let mut w_new = vec![0.0; m_tot];
+        for _ in 0..iters {
+            for m in 0..m_tot {
+                log_w[m] = if weights[m] > 0.0 {
+                    weights[m].ln()
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+            w_new.fill(0.0);
+            for i in 0..n_val {
+                for m in 0..m_tot {
+                    terms[m] = if weights[m] > 0.0 {
+                        log_w[m] + log_densities[m][i]
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                }
+                let lse = log_sum_exp(&terms);
+                if lse.is_finite() {
+                    for m in 0..m_tot {
+                        if weights[m] > 0.0 {
+                            w_new[m] += (terms[m] - lse).exp();
+                        }
+                    }
+                }
+            }
+            let total: f64 = w_new.iter().sum();
+            if total > 0.0 && total.is_finite() {
+                for m in 0..m_tot {
+                    weights[m] = w_new[m] / total;
+                }
+            }
+        }
+    };
+
+    run_em(&mut w, 40);
+
+    // Iteratively prune negligible members below `min_weight` and enforce `max_active` cap.
+    loop {
+        let mut best_m = 0_usize;
+        for m in 1..m_tot {
+            if w[m] > w[best_m] {
+                best_m = m;
+            }
+        }
+        let mut pruned_any = false;
+        for m in 0..m_tot {
+            if w[m] > 0.0 && w[m] < min_weight {
+                w[m] = 0.0;
+                pruned_any = true;
+            }
+        }
+        if !pruned_any {
+            let active_cnt = w.iter().filter(|&&v| v > 0.0).count();
+            if max_active > 0 && active_cnt > max_active {
+                // Drop the smallest active member and re-polish.
+                let mut min_m = best_m;
+                for m in 0..m_tot {
+                    if w[m] > 0.0 && w[m] < w[min_m] {
+                        min_m = m;
+                    }
+                }
+                w[min_m] = 0.0;
+                pruned_any = true;
+            }
+        }
+        if !pruned_any {
+            break;
+        }
+        let sum_kept: f64 = w.iter().sum();
+        if sum_kept > 0.0 {
+            for v in &mut w {
+                *v /= sum_kept;
+            }
+            run_em(&mut w, 15);
+        } else {
+            w.fill(0.0);
+            w[best_m] = 1.0;
+            break;
+        }
+    }
+
+    // Evaluate exact held-out ensemble NLL and guard against returning a mixture worse than the best single candidate.
+    let log_w: Vec<f64> = w
+        .iter()
+        .map(|&wm| if wm > 0.0 { wm.ln() } else { f64::NEG_INFINITY })
+        .collect();
+    let mut terms = vec![f64::NEG_INFINITY; m_tot];
+    let mut ens_nll = 0.0;
+    for i in 0..n_val {
+        for m in 0..m_tot {
+            terms[m] = if w[m] > 0.0 {
+                log_w[m] + log_densities[m][i]
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        ens_nll -= log_sum_exp(&terms) * inv_n;
+    }
+    if !ens_nll.is_finite() || best_single_nll <= ens_nll {
+        w.fill(0.0);
+        w[best_single_m] = 1.0;
+        return (w, best_single_nll);
+    }
+    (w, ens_nll)
+}
+
+/// Automatically selected or validation-weighted ensemble conditional density estimator.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CascadeSbiAuto {
     /// Mixture Density Network (`CascadeMdn`).
     Mdn(Box<CascadeMdn>),
-    /// Conditional `RealNVP` Affine Coupling Flow (`CascadeFlow`).
+    /// Conditional Normalizing Flow (`CascadeFlow`).
     Flow(Box<CascadeFlow>),
+    /// Validation-NLL-weighted deep mixture ensemble of diverse `CascadeFlow` and `CascadeMdn`
+    /// members (`weights[0..flows.len()]` correspond to `flows`, `weights[flows.len()..]` to `mdns`).
+    Ensemble {
+        /// Simplex mixture weights summing to `1.0` (`weights.len() == flows.len() + mdns.len()`).
+        weights: Vec<f64>,
+        /// Active `CascadeFlow` members.
+        flows: Vec<CascadeFlow>,
+        /// Active `CascadeMdn` members.
+        mdns: Vec<CascadeMdn>,
+        /// Whether total flow weight is at least total MDN weight (for `const fn selected_model_name`).
+        #[serde(default)]
+        dominant_is_flow: bool,
+    },
+}
+
+/// Internal candidate specification for parallel `CascadeSbiAuto::fit`.
+enum AutoCandidateSpec {
+    Flow(CascadeFlowConfig, u64, bool, f64),
+    Mdn(CascadeMdnConfig, u64, f64),
+}
+
+enum AutoCandidateFitted {
+    Flow(CascadeFlow),
+    Mdn(Box<CascadeMdn>),
 }
 
 impl CascadeSbiAuto {
-    /// Fit both `CascadeMdn` and `CascadeFlow` and select the model with lower held-out
-    /// validation NLL.
+    /// Fit a diverse pool of 3 Haar-rotated RQS `CascadeFlow` members plus `CascadeMdn`
+    /// candidates on the exact same train/validation split and combine them via convex
+    /// validation-NLL EM simplex weighting.
     ///
     /// # Errors
     /// Propagates any [`OracleError`] from invalid shapes or configurations.
+    #[allow(clippy::too_many_lines)]
     pub fn fit(
         train_y: &[f64],
         n_train: usize,
@@ -3055,45 +4744,324 @@ impl CascadeSbiAuto {
             ..CascadeFlowConfig::default()
         };
 
-        #[cfg(feature = "parallel")]
-        let (mdn_res, flow_res) = rayon::join(
-            || CascadeMdn::fit(train_y, n_train, d_y, train_theta, d_theta, &mdn_cfg),
-            || CascadeFlow::fit(train_y, n_train, d_y, train_theta, d_theta, &flow_cfg),
-        );
-        #[cfg(not(feature = "parallel"))]
-        let (mdn_res, flow_res) = (
-            CascadeMdn::fit(train_y, n_train, d_y, train_theta, d_theta, &mdn_cfg),
-            CascadeFlow::fit(train_y, n_train, d_y, train_theta, d_theta, &flow_cfg),
-        );
-        let (mdn, mdn_sum) = mdn_res?;
-        let (flow, flow_sum) = flow_res?;
+        let (_, val_indices) = build_train_val_split(n_train, flow_cfg.val_fraction, config.seed);
+        let n_val = val_indices.len();
 
-        // Compare unstandardized-space held-out validation NLL (apples-to-apples on shared split).
-        let mdn_val_nll = mdn_sum.best_val_nll + mdn.log_det_sd_th();
-        let flow_val_nll = flow_sum.best_val_nll + flow.log_det_sd_th();
+        // Fallback for tiny datasets with no validation split: single Flow vs single MDN.
+        if n_val == 0 {
+            #[cfg(feature = "parallel")]
+            let (mdn_res, flow_res) = rayon::join(
+                || {
+                    CascadeMdn::fit_with_seeds(
+                        train_y,
+                        n_train,
+                        d_y,
+                        train_theta,
+                        d_theta,
+                        &mdn_cfg,
+                        config.seed,
+                        config.seed,
+                        1,
+                        0.0,
+                    )
+                },
+                || {
+                    CascadeFlow::fit_with_seeds(
+                        train_y,
+                        n_train,
+                        d_y,
+                        train_theta,
+                        d_theta,
+                        &flow_cfg,
+                        config.seed,
+                        config.seed,
+                        1,
+                        true,
+                        0.0,
+                    )
+                },
+            );
+            #[cfg(not(feature = "parallel"))]
+            let (mdn_res, flow_res) = (
+                CascadeMdn::fit_with_seeds(
+                    train_y,
+                    n_train,
+                    d_y,
+                    train_theta,
+                    d_theta,
+                    &mdn_cfg,
+                    config.seed,
+                    config.seed,
+                    1,
+                    0.0,
+                ),
+                CascadeFlow::fit_with_seeds(
+                    train_y,
+                    n_train,
+                    d_y,
+                    train_theta,
+                    d_theta,
+                    &flow_cfg,
+                    config.seed,
+                    config.seed,
+                    1,
+                    true,
+                    0.0,
+                ),
+            );
+            let (mdn, _mdn_sum) = mdn_res?;
+            let (flow, _flow_sum) = flow_res?;
+            let all_indices: Vec<usize> = (0..n_train).collect();
+            let inv_n = 1.0 / (n_train as f64);
+            let mdn_lps = mdn.log_density_pairs(train_y, train_theta, &all_indices);
+            let flow_lps = flow.log_density_pairs(train_y, train_theta, &all_indices);
+            let mdn_val_nll = if mdn_lps.len() == n_train && mdn_lps.iter().all(|v| v.is_finite()) {
+                mdn_lps.iter().map(|&lp| -lp * inv_n).sum::<f64>()
+            } else {
+                f64::INFINITY
+            };
+            let flow_val_nll =
+                if flow_lps.len() == n_train && flow_lps.iter().all(|v| v.is_finite()) {
+                    flow_lps.iter().map(|&lp| -lp * inv_n).sum::<f64>()
+                } else {
+                    f64::INFINITY
+                };
+            if !flow_val_nll.is_finite() && !mdn_val_nll.is_finite() {
+                return Err(OracleError::DomainError {
+                    message: "CascadeSbiAuto::fit: no candidate produced finite log-densities"
+                        .to_owned(),
+                });
+            }
+            let choose_flow = flow_val_nll.is_finite()
+                && (!mdn_val_nll.is_finite() || flow_val_nll < mdn_val_nll);
+            let (model, selected_model, best_val_nll) = if choose_flow {
+                (
+                    Self::Flow(Box::new(flow)),
+                    "CascadeFlow".to_owned(),
+                    flow_val_nll,
+                )
+            } else {
+                (
+                    Self::Mdn(Box::new(mdn)),
+                    "CascadeMdn".to_owned(),
+                    mdn_val_nll,
+                )
+            };
+            return Ok((
+                model,
+                CascadeSbiAutoSummary {
+                    selected_model,
+                    mdn_val_nll,
+                    flow_val_nll,
+                    best_val_nll,
+                    d_y,
+                    d_theta,
+                    n_train,
+                },
+            ));
+        }
 
-        let choose_flow =
-            flow_val_nll.is_finite() && (!mdn_val_nll.is_finite() || flow_val_nll < mdn_val_nll);
-
-        let (model, selected_model, best_val_nll) = if choose_flow {
-            (
-                Self::Flow(Box::new(flow)),
-                "CascadeFlow".to_owned(),
-                flow_val_nll,
-            )
+        // Build diverse candidate pool on the exact same train/val split (`split_seed = config.seed`):
+        // Sample-efficient widths prevent overparameterization on 2k-10k simulation budgets while
+        // spanning axis-aligned (box/sign-symmetric) + Haar-rotated (oblique/crescent) flows + MDNs.
+        let h_compact = if n_train < 12_000 {
+            config.hidden_dim.min(64)
         } else {
-            (
-                Self::Mdn(Box::new(mdn)),
-                "CascadeMdn".to_owned(),
-                mdn_val_nll,
-            )
+            config.hidden_dim.min(96)
+        };
+        let h_mid = if n_train < 12_000 {
+            config.hidden_dim.min(80)
+        } else {
+            config.hidden_dim
+        };
+        let flow_specs: [(u64, usize, f64, bool, f64); 4] = [
+            (0, h_compact, 1.0e-3, false, 0.0),
+            (0x9E37_79B9_7F4A_7C15, h_compact, 2.0e-3, false, 0.15),
+            (0xBF58_476D_1CE4_E5B9, h_compact, 1.0e-3, true, 0.0),
+            (0xD1B5_4A32_D192_ED03, h_mid, 2.0e-3, true, 0.15),
+        ];
+        let mut specs: Vec<AutoCandidateSpec> = Vec::with_capacity(6);
+        for &(off, hid, wd, use_rot, h_drop) in &flow_specs {
+            let mut fcfg = flow_cfg.clone();
+            fcfg.hidden_dim = hid;
+            fcfg.weight_decay = wd;
+            specs.push(AutoCandidateSpec::Flow(
+                fcfg,
+                config.seed.wrapping_add(off),
+                use_rot,
+                h_drop,
+            ));
+        }
+        let mut mdn_k_cfg = mdn_cfg.clone();
+        mdn_k_cfg.hidden_dim = h_mid;
+        mdn_k_cfg.weight_decay = 2.0e-3;
+        specs.push(AutoCandidateSpec::Mdn(mdn_k_cfg, config.seed, 0.10));
+        if mdn_cfg.n_components > 1 {
+            let mut mdn1_cfg = mdn_cfg;
+            mdn1_cfg.n_components = 1;
+            mdn1_cfg.hidden_dim = h_compact;
+            mdn1_cfg.weight_decay = 2.0e-3;
+            specs.push(AutoCandidateSpec::Mdn(
+                mdn1_cfg,
+                config.seed.wrapping_add(0x94D0_49BB_1331_11EB),
+                0.05,
+            ));
+        }
+
+        let fit_one = |spec: &AutoCandidateSpec| -> Result<AutoCandidateFitted, OracleError> {
+            match spec {
+                AutoCandidateSpec::Flow(cfg, init_seed, use_rot, h_drop) => {
+                    let (f, _) = CascadeFlow::fit_with_seeds(
+                        train_y,
+                        n_train,
+                        d_y,
+                        train_theta,
+                        d_theta,
+                        cfg,
+                        config.seed,
+                        *init_seed,
+                        4,
+                        *use_rot,
+                        *h_drop,
+                    )?;
+                    Ok(AutoCandidateFitted::Flow(f))
+                }
+                AutoCandidateSpec::Mdn(cfg, init_seed, h_drop) => {
+                    let (m, _) = CascadeMdn::fit_with_seeds(
+                        train_y,
+                        n_train,
+                        d_y,
+                        train_theta,
+                        d_theta,
+                        cfg,
+                        config.seed,
+                        *init_seed,
+                        4,
+                        *h_drop,
+                    )?;
+                    Ok(AutoCandidateFitted::Mdn(Box::new(m)))
+                }
+            }
         };
 
+        #[cfg(feature = "parallel")]
+        let fitted_results: Vec<Result<AutoCandidateFitted, OracleError>> =
+            specs.par_iter().map(fit_one).collect();
+        #[cfg(not(feature = "parallel"))]
+        let fitted_results: Vec<Result<AutoCandidateFitted, OracleError>> =
+            specs.iter().map(fit_one).collect();
+
+        let mut cand_flows: Vec<CascadeFlow> = Vec::new();
+        let mut cand_mdns: Vec<CascadeMdn> = Vec::new();
+        for res in fitted_results {
+            match res? {
+                AutoCandidateFitted::Flow(f) => {
+                    cand_flows.push(f);
+                }
+                AutoCandidateFitted::Mdn(m) => {
+                    cand_mdns.push(*m);
+                }
+            }
+        }
+
+        // Compute exact held-out per-sample unstandardized log-density matrix L[m, i] on val split,
+        // and derive per-family validation NLL summaries from those exact same held-out scores
+        // using overflow-safe per-row scaling.
+        let n_cf = cand_flows.len();
+        let inv_n_val = 1.0 / (n_val as f64);
+        let mut val_lps: Vec<Vec<f64>> = Vec::with_capacity(n_cf + cand_mdns.len());
+        let mut best_flow_nll = f64::INFINITY;
+        for f in &cand_flows {
+            let row = f.log_density_pairs(train_y, train_theta, &val_indices);
+            if row.len() == n_val && row.iter().all(|v| v.is_finite()) {
+                let vnll: f64 = row.iter().map(|&lp| -lp * inv_n_val).sum();
+                if vnll.is_finite() && vnll < best_flow_nll {
+                    best_flow_nll = vnll;
+                }
+            }
+            val_lps.push(row);
+        }
+        let mut best_mdn_nll = f64::INFINITY;
+        for m in &cand_mdns {
+            let row = m.log_density_pairs(train_y, train_theta, &val_indices);
+            if row.len() == n_val && row.iter().all(|v| v.is_finite()) {
+                let vnll: f64 = row.iter().map(|&lp| -lp * inv_n_val).sum();
+                if vnll.is_finite() && vnll < best_mdn_nll {
+                    best_mdn_nll = vnll;
+                }
+            }
+            val_lps.push(row);
+        }
+
+        let (weights_all, ens_val_nll) = optimize_ensemble_weights(&val_lps, 0.02, 3);
+
+        let mut active_flows: Vec<CascadeFlow> = Vec::new();
+        let mut active_mdns: Vec<CascadeMdn> = Vec::new();
+        let mut active_weights: Vec<f64> = Vec::new();
+        let mut flow_weight_sum = 0.0;
+        let mut mdn_weight_sum = 0.0;
+
+        for (idx, f) in cand_flows.into_iter().enumerate() {
+            let wm = weights_all[idx];
+            if wm > 0.0 {
+                active_flows.push(f);
+                active_weights.push(wm);
+                flow_weight_sum += wm;
+            }
+        }
+        for (idx, m) in cand_mdns.into_iter().enumerate() {
+            let wm = weights_all[n_cf + idx];
+            if wm > 0.0 {
+                active_mdns.push(m);
+                active_weights.push(wm);
+                mdn_weight_sum += wm;
+            }
+        }
+
+        let total_active = active_flows.len() + active_mdns.len();
+        let dominant_is_flow = flow_weight_sum >= mdn_weight_sum;
+        if !ens_val_nll.is_finite() || total_active == 0 {
+            return Err(OracleError::DomainError {
+                message:
+                    "CascadeSbiAuto::fit: no candidate produced finite validation log-densities"
+                        .to_owned(),
+            });
+        }
+
+        let model = match total_active.cmp(&1) {
+            std::cmp::Ordering::Less => {
+                return Err(OracleError::DomainError {
+                    message:
+                        "CascadeSbiAuto::fit: no candidate produced finite validation log-densities"
+                            .to_owned(),
+                });
+            }
+            std::cmp::Ordering::Equal => {
+                if let Some(f) = active_flows.into_iter().next() {
+                    Self::Flow(Box::new(f))
+                } else if let Some(m) = active_mdns.into_iter().next() {
+                    Self::Mdn(Box::new(m))
+                } else {
+                    return Err(OracleError::DomainError {
+                        message: "CascadeSbiAuto::fit: no candidate produced finite validation log-densities"
+                            .to_owned(),
+                    });
+                }
+            }
+            std::cmp::Ordering::Greater => Self::Ensemble {
+                weights: active_weights,
+                flows: active_flows,
+                mdns: active_mdns,
+                dominant_is_flow,
+            },
+        };
+
+        let selected_model = model.selected_model_name().to_owned();
         let summary = CascadeSbiAutoSummary {
             selected_model,
-            mdn_val_nll,
-            flow_val_nll,
-            best_val_nll,
+            mdn_val_nll: best_mdn_nll,
+            flow_val_nll: best_flow_nll,
+            best_val_nll: ens_val_nll,
             d_y,
             d_theta,
             n_train,
@@ -3101,12 +5069,30 @@ impl CascadeSbiAuto {
         Ok((model, summary))
     }
 
-    /// Name of the selected underlying model (`"CascadeMdn"` or `"CascadeFlow"`).
+    /// Name of the selected or dominant underlying model family (`"CascadeMdn"` or `"CascadeFlow"`).
     #[must_use]
     pub const fn selected_model_name(&self) -> &'static str {
         match self {
             Self::Mdn(_) => "CascadeMdn",
             Self::Flow(_) => "CascadeFlow",
+            Self::Ensemble {
+                dominant_is_flow, ..
+            } => {
+                if *dominant_is_flow {
+                    "CascadeFlow"
+                } else {
+                    "CascadeMdn"
+                }
+            }
+        }
+    }
+
+    /// Simplex mixture weights if this model is an active [`CascadeSbiAuto::Ensemble`], else `None`.
+    #[must_use]
+    pub fn ensemble_weights(&self) -> Option<&[f64]> {
+        match self {
+            Self::Ensemble { weights, .. } => Some(weights.as_slice()),
+            Self::Mdn(_) | Self::Flow(_) => None,
         }
     }
 
@@ -3118,6 +5104,22 @@ impl CascadeSbiAuto {
         match self {
             Self::Mdn(m) => m.log_density(y_obs, theta),
             Self::Flow(f) => f.log_density(y_obs, theta),
+            Self::Ensemble {
+                weights,
+                flows,
+                mdns,
+                ..
+            } => {
+                let mut terms = Vec::with_capacity(weights.len());
+                for (fi, f) in flows.iter().enumerate() {
+                    terms.push(weights[fi].ln() + f.log_density(y_obs, theta)?);
+                }
+                let n_f = flows.len();
+                for (mi, m) in mdns.iter().enumerate() {
+                    terms.push(weights[n_f + mi].ln() + m.log_density(y_obs, theta)?);
+                }
+                Ok(log_sum_exp(&terms))
+            }
         }
     }
 
@@ -3125,6 +5127,7 @@ impl CascadeSbiAuto {
     ///
     /// # Errors
     /// Propagates [`OracleError::DimensionMismatch`].
+    #[allow(clippy::too_many_lines)]
     pub fn sample_eval_batch(
         &self,
         eval_y: &[f64],
@@ -3135,6 +5138,262 @@ impl CascadeSbiAuto {
         match self {
             Self::Mdn(m) => m.sample_eval_batch(eval_y, n_eval, n_samples_per_eval, seed),
             Self::Flow(f) => f.sample_eval_batch(eval_y, n_eval, n_samples_per_eval, seed),
+            Self::Ensemble {
+                weights,
+                flows,
+                mdns,
+                ..
+            } => {
+                // Golden-ratio conjugate for low-discrepancy stratified component interleaving so
+                // every prefix has exact mixture proportions.
+                const PHI_CONJ: f64 = 0.618_033_988_749_894_9;
+
+                let (d_y, d_theta) = if let Some(f) = flows.first() {
+                    (f.d_y(), f.d_theta())
+                } else if let Some(m) = mdns.first() {
+                    (m.d_y(), m.d_theta())
+                } else {
+                    return Err(OracleError::DomainError {
+                        message: "CascadeSbiAuto::Ensemble has no active members".to_owned(),
+                    });
+                };
+                if eval_y.len() != n_eval * d_y {
+                    return Err(OracleError::DimensionMismatch {
+                        expected: n_eval * d_y,
+                        actual: eval_y.len(),
+                    });
+                }
+                let total = n_eval * n_samples_per_eval;
+                let mut samples = vec![0.0; total * d_theta];
+                let mut log_q = vec![0.0; total];
+                if total == 0 {
+                    return Ok((samples, log_q));
+                }
+
+                let m_tot = weights.len();
+                let n_f = flows.len();
+                let mut cdf = vec![0.0; m_tot];
+                let mut acc = 0.0;
+                for m in 0..m_tot {
+                    acc += weights[m];
+                    cdf[m] = acc;
+                }
+                if let Some(last) = cdf.last_mut() {
+                    *last = 1.0;
+                }
+                let log_w: Vec<f64> = weights.iter().map(|&w| w.ln()).collect();
+                let prod_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Production);
+
+                let sample_one_obs = |e: usize, obs_s: &mut [f64], obs_lq: &mut [f64]| {
+                    let y_e = &eval_y[e * d_y..(e + 1) * d_y];
+                    let u0 = Substream::from_phase_key(prod_key, e as u32, u64::MAX).uniform_f64();
+                    let mut slots: Vec<Vec<usize>> = vec![Vec::new(); m_tot];
+                    for s in 0..n_samples_per_eval {
+                        let u_s = (u0 + (s as f64) * PHI_CONJ).fract();
+                        let mut chosen = m_tot - 1;
+                        for m in 0..m_tot {
+                            if u_s <= cdf[m] {
+                                chosen = m;
+                                break;
+                            }
+                        }
+                        slots[chosen].push(s);
+                    }
+
+                    // Pre-encode contexts for all active flows once for observation `e`.
+                    let flow_ctxs: Vec<Vec<f64>> = flows
+                        .iter()
+                        .map(|f| {
+                            let mut ctx = vec![0.0; 2 * d_y];
+                            f.encode_y(y_e, &mut ctx);
+                            ctx
+                        })
+                        .collect();
+
+                    // Pre-compute MDN heads once for observation `e` (reused for sampling & log_q).
+                    let mdn_heads: Vec<Vec<f64>> =
+                        mdns.iter().map(|m| m.forward_head_for_y(y_e)).collect();
+
+                    // 1. Sample from each active Flow member via compact L2-resident batched GEMM.
+                    let sample_flow_member = |fi: usize| -> Vec<f64> {
+                        let comp_slots = &slots[fi];
+                        let cnt = comp_slots.len();
+                        if cnt == 0 {
+                            return Vec::new();
+                        }
+                        let f = &flows[fi];
+                        let mut z_buf = vec![0.0; cnt * d_theta];
+                        for (k, &s) in comp_slots.iter().enumerate() {
+                            let mut rng = Substream::from_phase_key(prod_key, e as u32, s as u64);
+                            for j in 0..d_theta {
+                                z_buf[k * d_theta + j] = rng.normal_f64();
+                            }
+                        }
+                        let mut tmp_th = vec![0.0; cnt * d_theta];
+                        let mut tmp_lq = vec![0.0; cnt];
+                        #[cfg(feature = "parallel")]
+                        if n_eval == 1 && cnt >= 128 {
+                            let chunk = 64;
+                            tmp_th
+                                .par_chunks_mut(chunk * d_theta)
+                                .zip(tmp_lq.par_chunks_mut(chunk))
+                                .zip(z_buf.par_chunks(chunk * d_theta))
+                                .for_each_init(
+                                    || FlowInferScratch::new(f, chunk),
+                                    |iws, ((s_ch, lq_ch), z_ch)| {
+                                        let c = lq_ch.len();
+                                        f.inverse_sample_batch_for_ctx(
+                                            &flow_ctxs[fi],
+                                            z_ch,
+                                            c,
+                                            s_ch,
+                                            lq_ch,
+                                            iws,
+                                        );
+                                    },
+                                );
+                            return tmp_th;
+                        }
+                        let mut iws = FlowInferScratch::new(f, cnt.clamp(1, 64));
+                        f.inverse_sample_batch_for_ctx(
+                            &flow_ctxs[fi],
+                            &z_buf,
+                            cnt,
+                            &mut tmp_th,
+                            &mut tmp_lq,
+                            &mut iws,
+                        );
+                        tmp_th
+                    };
+
+                    #[cfg(feature = "parallel")]
+                    let flow_draws: Vec<Vec<f64>> = if n_eval == 1 && n_f > 1 {
+                        (0..n_f).into_par_iter().map(sample_flow_member).collect()
+                    } else {
+                        (0..n_f).map(sample_flow_member).collect()
+                    };
+                    #[cfg(not(feature = "parallel"))]
+                    let flow_draws: Vec<Vec<f64>> = (0..n_f).map(sample_flow_member).collect();
+
+                    for (fi, tmp_th) in flow_draws.into_iter().enumerate() {
+                        for (k, &s) in slots[fi].iter().enumerate() {
+                            obs_s[s * d_theta..(s + 1) * d_theta]
+                                .copy_from_slice(&tmp_th[k * d_theta..(k + 1) * d_theta]);
+                        }
+                    }
+
+                    // 2. Sample from each active MDN member reusing precomputed heads.
+                    let mut th_std = vec![0.0; d_theta];
+                    let mut r_buf = vec![0.0; d_theta];
+                    let mut z_buf_m = vec![0.0; d_theta];
+                    for (mi, m) in mdns.iter().enumerate() {
+                        let comp_slots = &slots[n_f + mi];
+                        if comp_slots.is_empty() {
+                            continue;
+                        }
+                        let head = &mdn_heads[mi];
+                        for &s in comp_slots {
+                            let mut rng = Substream::from_phase_key(prod_key, e as u32, s as u64);
+                            let dst = &mut obs_s[s * d_theta..(s + 1) * d_theta];
+                            let _ = m.sample_one_from_out(
+                                head,
+                                &mut rng,
+                                dst,
+                                &mut th_std,
+                                &mut r_buf,
+                                &mut z_buf_m,
+                            );
+                        }
+                    }
+
+                    // 3. Evaluate exact mixture log-density across all active members via compact batched GEMM.
+                    let mut member_lps: Vec<Vec<f64>> = vec![vec![0.0; n_samples_per_eval]; m_tot];
+                    #[cfg(feature = "parallel")]
+                    if n_eval == 1 && n_samples_per_eval >= 64 && n_f > 0 {
+                        member_lps[..n_f]
+                            .par_iter_mut()
+                            .enumerate()
+                            .for_each(|(fi, dst)| {
+                                let f = &flows[fi];
+                                let chunk = 64;
+                                dst.par_chunks_mut(chunk)
+                                    .zip(obs_s.par_chunks(chunk * d_theta))
+                                    .for_each_init(
+                                        || FlowInferScratch::new(f, chunk),
+                                        |iws, (lq_ch, th_ch)| {
+                                            let c = lq_ch.len();
+                                            f.log_density_batch_for_ctx(
+                                                &flow_ctxs[fi],
+                                                th_ch,
+                                                c,
+                                                lq_ch,
+                                                iws,
+                                            );
+                                        },
+                                    );
+                            });
+                    } else {
+                        for (fi, f) in flows.iter().enumerate() {
+                            let mut iws = FlowInferScratch::new(f, n_samples_per_eval.clamp(1, 64));
+                            f.log_density_batch_for_ctx(
+                                &flow_ctxs[fi],
+                                obs_s,
+                                n_samples_per_eval,
+                                &mut member_lps[fi],
+                                &mut iws,
+                            );
+                        }
+                    }
+                    #[cfg(not(feature = "parallel"))]
+                    {
+                        for (fi, f) in flows.iter().enumerate() {
+                            let mut iws = FlowInferScratch::new(f, n_samples_per_eval.clamp(1, 64));
+                            f.log_density_batch_for_ctx(
+                                &flow_ctxs[fi],
+                                obs_s,
+                                n_samples_per_eval,
+                                &mut member_lps[fi],
+                                &mut iws,
+                            );
+                        }
+                    }
+
+                    for (mi, m) in mdns.iter().enumerate() {
+                        m.log_density_batch_from_head(
+                            &mdn_heads[mi],
+                            obs_s,
+                            n_samples_per_eval,
+                            &mut member_lps[n_f + mi],
+                        );
+                    }
+
+                    let mut terms = vec![f64::NEG_INFINITY; m_tot];
+                    for s in 0..n_samples_per_eval {
+                        for m in 0..m_tot {
+                            terms[m] = log_w[m] + member_lps[m][s];
+                        }
+                        obs_lq[s] = log_sum_exp(&terms);
+                    }
+                };
+
+                #[cfg(feature = "parallel")]
+                if n_eval > 1 {
+                    samples
+                        .par_chunks_mut(n_samples_per_eval * d_theta)
+                        .zip(log_q.par_chunks_mut(n_samples_per_eval))
+                        .enumerate()
+                        .for_each(|(e, (obs_s, obs_lq))| sample_one_obs(e, obs_s, obs_lq));
+                    return Ok((samples, log_q));
+                }
+
+                for e in 0..n_eval {
+                    let obs_s = &mut samples
+                        [e * n_samples_per_eval * d_theta..(e + 1) * n_samples_per_eval * d_theta];
+                    let obs_lq = &mut log_q[e * n_samples_per_eval..(e + 1) * n_samples_per_eval];
+                    sample_one_obs(e, obs_s, obs_lq);
+                }
+                Ok((samples, log_q))
+            }
         }
     }
 }
@@ -4719,7 +6978,17 @@ mod tests {
         let blocks: Vec<CouplingBlock> = (0..3)
             .map(|b| {
                 let (fixed, trans) = build_coupling_mask(d_th, b);
-                CouplingBlock::new(fixed, trans, d_ctx, hidden, true, &mut init_rng)
+                CouplingBlock::new(
+                    fixed,
+                    trans,
+                    d_th,
+                    b,
+                    d_ctx,
+                    hidden,
+                    true,
+                    true,
+                    &mut init_rng,
+                )
             })
             .collect();
         let mut flow = CascadeFlow {
@@ -4728,6 +6997,8 @@ mod tests {
             n_blocks: 3,
             hidden_dim: hidden,
             use_rqs: true,
+            rqs_bins: RQS_BINS,
+            rqs_bound: RQS_BOUND,
             mu_y: vec![0.0; d_y],
             sd_y: vec![1.0; d_y],
             mu_th: vec![0.0; d_th],
@@ -4740,7 +7011,7 @@ mod tests {
         let indices = [0_usize, 1];
         let mut bws = FlowBatchScratch::new(&flow, 2);
         let mut grads = FlowGrads::zeros_like(&flow);
-        flow.forward_backward_batch(&tr_x, &tr_t, &indices, &mut bws, &mut grads);
+        flow.forward_backward_batch(&tr_x, &tr_t, &indices, 0.0, None, &mut bws, &mut grads);
 
         let eval_loss = |f: &CascadeFlow| -> f64 {
             let mut ws = FlowScratch::new(f);
@@ -4754,6 +7025,49 @@ mod tests {
             }
             loss
         };
+        // Verify block 0 has identity rotation and blocks >= 1 are exact Haar-orthogonal matrices.
+        assert_eq!(flow.blocks[0].rot, Vec::<f64>::new());
+        for b_idx in 1..flow.blocks.len() {
+            let rot = &flow.blocks[b_idx].rot;
+            assert_eq!(rot.len(), d_th * d_th);
+            for i in 0..d_th {
+                for j in 0..d_th {
+                    let dot: f64 = (0..d_th)
+                        .map(|k| rot[k * d_th + i] * rot[k * d_th + j])
+                        .sum();
+                    let target = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (dot - target).abs() < 1e-13,
+                        "block {b_idx} Q^T Q[{i},{j}] = {dot}, expected {target}"
+                    );
+                }
+            }
+        }
+
+        // Verify batched inverse sampling and forward log_density round-trip on Haar-rotated RQS flow.
+        let (s_rot, lq_rot) = flow
+            .sample(&[0.3, -0.4], 16, 4242)
+            .expect("sample rotated flow");
+        let lq_batch = flow
+            .log_density_batch(&[0.3, -0.4], &s_rot, 16)
+            .expect("log_density_batch rotated flow");
+        for i in 0..16 {
+            let lq_one = flow
+                .log_density(&[0.3, -0.4], &s_rot[i * d_th..(i + 1) * d_th])
+                .expect("log_density rotated flow");
+            assert!(
+                (lq_one - lq_rot[i]).abs() < 1e-10,
+                "rotated RQS inverse/forward mismatch at {i}: {lq_one} vs {}",
+                lq_rot[i]
+            );
+            assert!(
+                (lq_batch[i] - lq_rot[i]).abs() < 1e-10,
+                "rotated RQS batch/inverse mismatch at {i}: {} vs {}",
+                lq_batch[i],
+                lq_rot[i]
+            );
+        }
+
         for b_idx in 0..flow.blocks.len() {
             for w_idx in [0, 7, 15, flow.blocks[b_idx].l_out.w.len() - 1] {
                 let orig = flow.blocks[b_idx].l_out.w[w_idx];
@@ -4770,7 +7084,100 @@ mod tests {
                     "block {b_idx} l_out.w[{w_idx}]: analytic={an} fd={fd} rel={rel}"
                 );
             }
+            for w_idx in [0, 3, flow.blocks[b_idx].l0.w.len() - 1] {
+                let orig = flow.blocks[b_idx].l0.w[w_idx];
+                flow.blocks[b_idx].l0.w[w_idx] = orig + h;
+                let lp = eval_loss(&flow);
+                flow.blocks[b_idx].l0.w[w_idx] = orig - h;
+                let lm = eval_loss(&flow);
+                flow.blocks[b_idx].l0.w[w_idx] = orig;
+                let fd = (lp - lm) / (2.0 * h);
+                let an = grads.blocks[b_idx].gw0[w_idx];
+                let rel = (an - fd).abs() / fd.abs().max(1.0);
+                assert!(
+                    rel < 1e-6,
+                    "block {b_idx} l0.w[{w_idx}]: analytic={an} fd={fd} rel={rel}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn ensemble_log_density_sampling_and_val_nll_dominance() {
+        let n_train = 400_usize;
+        let mut rng = Substream::new(2026_0801, PhaseDomain::Pilot, 0, 0);
+        let mut ys = Vec::with_capacity(n_train * 2);
+        let mut ths = Vec::with_capacity(n_train * 2);
+        for _ in 0..n_train {
+            let t0 = 2.0 * rng.uniform_f64() - 1.0;
+            let t1 = 2.0 * rng.uniform_f64() - 1.0;
+            let y0 = t0 * t0 - t1 + 0.15 * rng.normal_f64();
+            let y1 = t0 + 0.5 * t1 * t1 + 0.15 * rng.normal_f64();
+            ys.push(y0);
+            ys.push(y1);
+            ths.push(t0);
+            ths.push(t1);
+        }
+        let cfg = CascadeSbiAutoConfig {
+            n_components: 4,
+            n_flow_blocks: 4,
+            hidden_dim: 32,
+            max_epochs: 35,
+            seed: 777,
+        };
+        let (model, summary) =
+            CascadeSbiAuto::fit(&ys, n_train, 2, &ths, 2, &cfg).expect("fit ensemble");
+        assert!(summary.best_val_nll.is_finite());
+        assert!(
+            summary.best_val_nll <= summary.mdn_val_nll.min(summary.flow_val_nll) + 1e-5,
+            "ensemble val NLL ({}) should not be worse than best single member (mdn={}, flow={})",
+            summary.best_val_nll,
+            summary.mdn_val_nll,
+            summary.flow_val_nll
+        );
+        if let Some(ws) = model.ensemble_weights() {
+            let sum_w: f64 = ws.iter().sum();
+            assert!((sum_w - 1.0).abs() < 1e-10, "weights must sum to 1: {ws:?}");
+            assert!(
+                ws.iter().all(|&w| w >= 0.02 - 1e-9),
+                "pruned weights: {ws:?}"
+            );
+        }
+
+        // Exact log_q consistency between sample_eval_batch and point log_density, plus determinism.
+        let eval_y = [0.2, -0.1, -0.4, 0.5];
+        let (s1, lq1) = model
+            .sample_eval_batch(&eval_y, 2, 32, 999)
+            .expect("sample 1");
+        let (s2, lq2) = model
+            .sample_eval_batch(&eval_y, 2, 32, 999)
+            .expect("sample 2");
+        assert_eq!(s1, s2, "ensemble sampling must be deterministic");
+        assert_eq!(lq1, lq2, "ensemble log_q must be deterministic");
+        for e in 0..2 {
+            let y_e = &eval_y[e * 2..(e + 1) * 2];
+            for s in 0..32 {
+                let idx = e * 32 + s;
+                let th = &s1[idx * 2..(idx + 1) * 2];
+                let lp = model.log_density(y_e, th).expect("point log_density");
+                assert!(
+                    (lp - lq1[idx]).abs() < 1e-10,
+                    "ensemble log_q mismatch at e={e}, s={s}: {lp} vs {}",
+                    lq1[idx]
+                );
+            }
+        }
+
+        // Clone preserves predictions identically.
+        let cloned = model.clone();
+        assert_eq!(model, cloned);
+        let lp_a = model
+            .log_density(&[0.2, -0.1], &[0.1, -0.2])
+            .expect("lp orig");
+        let lp_b = cloned
+            .log_density(&[0.2, -0.1], &[0.1, -0.2])
+            .expect("lp cloned");
+        assert!((lp_a - lp_b).abs() < 1e-12);
     }
 
     fn energy_score_1obs(draws: &[f64], n: usize, d: usize, truth: &[f64]) -> f64 {
@@ -5010,5 +7417,391 @@ mod tests {
         let (_, ds_sum) = CascadeDeepSetSbi::fit(&sets, d_x, &train_th_sets, d_theta, &ds_cfg)
             .expect("DeepSet fit with n_sets=5 must not panic");
         assert_eq!(ds_sum.n_train, n_sets);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn legacy_8bin_rqs_flow_deserializes_and_runs_inference_and_rejects_bad_head_shape() {
+        let d_y = 2_usize;
+        let d_theta = 2_usize;
+        let hidden = 8_usize;
+        let d_ctx = 2 * d_y;
+        let mut rng = Substream::new(777, PhaseDomain::Pilot, 0, 0);
+        let legacy_stride = rqs_params_per_dim(LEGACY_RQS_BINS);
+        assert_eq!(legacy_stride, 23);
+
+        let mut blocks = Vec::new();
+        for b in 0..2 {
+            let (fixed_idx, trans_idx) = build_coupling_mask(d_theta, b);
+            let in_dim = fixed_idx.len() + d_ctx;
+            let out_dim = legacy_stride * trans_idx.len();
+            blocks.push(CouplingBlock {
+                fixed_idx,
+                trans_idx,
+                rot: Vec::new(),
+                l0: LinearLayer::new_xavier(in_dim, hidden, 1.0, &mut rng),
+                l1: LinearLayer::new_xavier(hidden, hidden, 0.5, &mut rng),
+                l_out: LinearLayer::new_xavier(hidden, out_dim, 0.05, &mut rng),
+            });
+        }
+
+        // Legacy payload omits `rqs_bins` and `rqs_bound` (v0.1.x 8-bin / 3.5-bound wire format).
+        let legacy_json = serde_json::json!({
+            "d_y": d_y,
+            "d_theta": d_theta,
+            "n_blocks": 2,
+            "hidden_dim": hidden,
+            "use_rqs": true,
+            "mu_y": vec![0.0; d_y],
+            "sd_y": vec![1.0; d_y],
+            "mu_th": vec![0.0; d_theta],
+            "sd_th": vec![1.0; d_theta],
+            "log_det_sd_th": 0.0,
+            "blocks": blocks,
+        });
+        let flow: CascadeFlow = serde_json::from_value(legacy_json)
+            .expect("legacy 8-bin RQS flow must deserialize cleanly");
+        assert_eq!(flow.rqs_bins, LEGACY_RQS_BINS);
+        assert!((flow.rqs_bound - LEGACY_RQS_BOUND).abs() < 1e-12);
+
+        let y = [0.2, -0.3];
+        let th = [0.4, -0.5];
+        let lq = flow.log_density(&y, &th).expect("legacy log_density");
+        assert!(lq.is_finite());
+        let (draws, draw_lqs) = flow.sample(&y, 16, 42).expect("legacy sample");
+        assert_eq!(draws.len(), 16 * d_theta);
+        assert!(draw_lqs.iter().all(|v| v.is_finite()));
+        for i in 0..16 {
+            let lq_check = flow
+                .log_density(&y, &draws[i * d_theta..(i + 1) * d_theta])
+                .expect("round-trip log_density");
+            assert!(
+                (lq_check - draw_lqs[i]).abs() < 1e-9,
+                "legacy 8-bin forward/inverse log_q mismatch: {lq_check} vs {}",
+                draw_lqs[i]
+            );
+        }
+
+        // A mismatched head width (e.g. claiming 10 bins with 23-output head) must fail on deserialize.
+        let bad_json = serde_json::json!({
+            "d_y": d_y,
+            "d_theta": d_theta,
+            "n_blocks": 2,
+            "hidden_dim": hidden,
+            "use_rqs": true,
+            "rqs_bins": 10,
+            "rqs_bound": 5.0,
+            "mu_y": vec![0.0; d_y],
+            "sd_y": vec![1.0; d_y],
+            "mu_th": vec![0.0; d_theta],
+            "sd_th": vec![1.0; d_theta],
+            "log_det_sd_th": 0.0,
+            "blocks": blocks,
+        });
+        assert!(
+            serde_json::from_value::<CascadeFlow>(bad_json).is_err(),
+            "mismatched RQS head shape must be rejected on deserialize"
+        );
+
+        // Overflowing rqs_bound (2 * 1e308 = inf) must be rejected on deserialize.
+        let bad_bound = serde_json::json!({
+            "d_y": d_y,
+            "d_theta": d_theta,
+            "n_blocks": 2,
+            "hidden_dim": hidden,
+            "use_rqs": true,
+            "rqs_bins": 8,
+            "rqs_bound": 1e308,
+            "mu_y": vec![0.0; d_y],
+            "sd_y": vec![1.0; d_y],
+            "mu_th": vec![0.0; d_theta],
+            "sd_th": vec![1.0; d_theta],
+            "log_det_sd_th": 0.0,
+            "blocks": blocks,
+        });
+        assert!(
+            serde_json::from_value::<CascadeFlow>(bad_bound).is_err(),
+            "overflowing rqs_bound=1e308 must be rejected on deserialize"
+        );
+
+        // Zero / non-orthogonal rotation matrix must be rejected on deserialize.
+        let mut bad_rot_blocks = blocks.clone();
+        bad_rot_blocks[0].rot = vec![0.0; d_theta * d_theta];
+        let bad_rot = serde_json::json!({
+            "d_y": d_y,
+            "d_theta": d_theta,
+            "n_blocks": 2,
+            "hidden_dim": hidden,
+            "use_rqs": true,
+            "rqs_bins": 8,
+            "rqs_bound": 5.0,
+            "mu_y": vec![0.0; d_y],
+            "sd_y": vec![1.0; d_y],
+            "mu_th": vec![0.0; d_theta],
+            "sd_th": vec![1.0; d_theta],
+            "log_det_sd_th": 0.0,
+            "blocks": bad_rot_blocks,
+        });
+        assert!(
+            serde_json::from_value::<CascadeFlow>(bad_rot).is_err(),
+            "non-orthogonal rotation matrix must be rejected on deserialize"
+        );
+
+        // Metadata-free 10-bin payload (omitted rqs_bins & rqs_bound) must infer 10 bins and 5.0 bound.
+        let mut blocks10 = Vec::new();
+        for b in 0..2 {
+            let (fixed_idx, trans_idx) = build_coupling_mask(d_theta, b);
+            blocks10.push(CouplingBlock::new(
+                fixed_idx, trans_idx, d_theta, b, d_ctx, hidden, true, false, &mut rng,
+            ));
+        }
+        let meta_free_10 = serde_json::json!({
+            "d_y": d_y,
+            "d_theta": d_theta,
+            "n_blocks": 2,
+            "hidden_dim": hidden,
+            "use_rqs": true,
+            "mu_y": vec![0.0; d_y],
+            "sd_y": vec![1.0; d_y],
+            "mu_th": vec![0.0; d_theta],
+            "sd_th": vec![1.0; d_theta],
+            "log_det_sd_th": 0.0,
+            "blocks": blocks10,
+        });
+        let flow10: CascadeFlow = serde_json::from_value(meta_free_10)
+            .expect("metadata-free 10-bin RQS flow must deserialize cleanly");
+        assert_eq!(flow10.rqs_bins, 10);
+        assert!((flow10.rqs_bound - 5.0).abs() < 1e-12);
+        assert!(
+            flow10
+                .log_density(&y, &th)
+                .expect("10-bin log_density")
+                .is_finite()
+        );
+    }
+
+    #[test]
+    fn sbi_auto_fit_rejects_overflow_non_finite_candidates_and_never_worsens_val_nll() {
+        // N6 regression: 20 finite 1e308 targets trigger standardization overflow -> must return Err,
+        // never an empty Ensemble.
+        let n_overflow = 20_usize;
+        let train_y = vec![0.0_f64; n_overflow];
+        let train_theta_big = vec![1e308_f64; n_overflow];
+        let cfg = CascadeSbiAutoConfig {
+            max_epochs: 2,
+            hidden_dim: 8,
+            n_flow_blocks: 2,
+            n_components: 2,
+            seed: 40,
+        };
+        let err = CascadeSbiAuto::fit(&train_y, n_overflow, 1, &train_theta_big, 1, &cfg);
+        assert!(
+            err.is_err(),
+            "all non-finite candidates must return Err, not an empty Ensemble"
+        );
+
+        // N7 regression: constant observations, targets i/20, seed 40, 2 epochs -> returned model
+        // validation NLL must be <= best single candidate NLL on the exact same validation split.
+        let train_theta_lin: Vec<f64> = (0..n_overflow).map(|i| (i as f64) / 20.0).collect();
+        let (model, summary) =
+            CascadeSbiAuto::fit(&train_y, n_overflow, 1, &train_theta_lin, 1, &cfg)
+                .expect("valid small fit succeeds");
+        assert!(summary.best_val_nll.is_finite());
+        let (_, val_indices) = build_train_val_split(
+            n_overflow,
+            CascadeFlowConfig::default().val_fraction,
+            cfg.seed,
+        );
+        let mut model_nll = 0.0;
+        for &idx in &val_indices {
+            model_nll -= model
+                .log_density(&train_y[idx..=idx], &train_theta_lin[idx..=idx])
+                .expect("valid model log_density");
+        }
+        model_nll /= val_indices.len() as f64;
+        assert!(
+            (model_nll - summary.best_val_nll).abs() < 1e-9,
+            "summary.best_val_nll ({}) must match evaluated model val NLL ({model_nll})",
+            summary.best_val_nll
+        );
+        assert!(
+            model_nll <= summary.flow_val_nll.min(summary.mdn_val_nll) + 1e-9,
+            "returned model val NLL ({model_nll}) must not exceed best single candidate ({})",
+            summary.flow_val_nll.min(summary.mdn_val_nll)
+        );
+        // N6 regression (n_val == 0 small-data path): 4 observations of 1e308 and zero targets must
+        // return Err instead of succeeding with 0 training loss and NaN/-inf log_density.
+        let small_y_big = vec![1e308_f64; 4];
+        let small_th_zero = vec![0.0_f64; 4];
+        assert!(
+            CascadeSbiAuto::fit(&small_y_big, 4, 1, &small_th_zero, 1, &cfg).is_err(),
+            "n_val == 0 with 1e308 obs must return Err"
+        );
+
+        // Also verify directly on optimize_ensemble_weights that a suboptimal mixture falls back
+        // and that summing large finite log-densities near -7.2e307 does not overflow.
+        let lps = vec![vec![-1.0, -1.0, -1.0, -1.0], vec![-1.2, -1.2, -1.2, -1.2]];
+        let (w, best_nll) = optimize_ensemble_weights(&lps, 0.02, 3);
+        assert!(best_nll <= 1.0 + 1e-12);
+        assert!((w[0] - 1.0).abs() < 1e-12);
+
+        let huge_lps = vec![vec![-7.2e307; 4], vec![-7.5e307; 4]];
+        let (w_huge, huge_nll) = optimize_ensemble_weights(&huge_lps, 0.02, 3);
+        assert!(huge_nll.is_finite() && (huge_nll - 7.2e307).abs() < 1e300);
+        assert!((w_huge[0] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rqs_inverse_overflow_and_cancellation_free_extreme_derivatives() {
+        // S4 regression 1: unit-secant bin s = 1.0 with d_k = d_{k+1} = 1e10 at 75% interior point.
+        // Previously (-b - sqrt(disc)) suffered catastrophic cancellation and snapped xi to 1.0
+        // (y_rt = 1.0, error 0.25). Exact root is xi* ~= 1.0 - 0.5e-10.
+        let xi_75 = rqs_solve_bin_xi(0.75, 1.0, 1e10, 1e10);
+        let xi_expected = 1.0 - 0.5 / (1e10 + 1.0);
+        assert!(
+            xi_75.is_finite() && xi_75 > 0.0 && xi_75 < 1.0,
+            "interior 75% point must stay strictly inside (0, 1), got {xi_75}"
+        );
+        assert!(
+            (xi_75 - xi_expected).abs() < 1e-15,
+            "rqs_solve_bin_xi(0.75, 1, 1e10, 1e10) xi error too large: {xi_75} vs {xi_expected}"
+        );
+        // Forward -> inverse round-trip on xi_75 must be exact to < 1e-12; inverse -> forward
+        // error is bounded by 0.5 * ULP(xi) * |dy/dxi| (~1.4e-7, vs 0.25 before).
+        let y_rt = rqs_forward_xi(xi_75, 1e-10, 1.0, 1.0);
+        assert!(
+            (y_rt - 0.75).abs() < 1e-6,
+            "rqs_solve_bin_xi(0.75, 1, 1e10, 1e10) y_rt too far from 0.75: y_rt={y_rt}"
+        );
+        let xi_rt = rqs_solve_bin_xi(y_rt, 1.0, 1e10, 1e10);
+        assert!(
+            (xi_rt - xi_75).abs() < 1e-12,
+            "forward->inverse xi round-trip error too large: {xi_rt} vs {xi_75}"
+        );
+
+        // End-to-end 1D RQS forward/inverse round-trip on an interior bin with d_k = d_{k+1} ~= 1e10.
+        let n_bins = 4_usize;
+        let bound = 2.0_f64; // 4 equal bins of width 1.0, height 1.0 => s = 1.0
+        let mut raw = vec![0.0_f64; rqs_params_per_dim(n_bins)];
+        // Interior knots 1, 2, 3 (indices 2*n_bins + 0..3) set to 1e10 so bin 1 has d0 = d1 ~= 1e10.
+        for slot in 0..(n_bins - 1) {
+            raw[2 * n_bins + slot] = 1e10;
+        }
+        // Bin 1 spans [-1.0, 0.0], so 75% interior point is y = -0.25.
+        let y_query = -0.25_f64;
+        let (x_inv, ld_inv) = rqs_inverse_1d_with(y_query, &raw, n_bins, bound);
+        assert!(
+            x_inv.is_finite() && ld_inv.is_finite() && x_inv > -1.0 && x_inv < 0.0,
+            "end-to-end 1e10 inverse must stay strictly interior, got x={x_inv}, ld={ld_inv}"
+        );
+        let (y_fwd, ld_fwd) = rqs_forward_1d_with(x_inv, &raw, n_bins, bound);
+        assert!(
+            (y_fwd - y_query).abs() < 1e-6,
+            "end-to-end 1e10 inverse->forward mismatch: {y_fwd} vs {y_query}"
+        );
+        let (x_rt, ld_rt) = rqs_inverse_1d_with(y_fwd, &raw, n_bins, bound);
+        assert!(
+            (x_rt - x_inv).abs() < 1e-12,
+            "end-to-end 1e10 forward->inverse x round-trip mismatch: {x_rt} vs {x_inv}"
+        );
+        assert!(
+            (ld_fwd - ld_inv).abs() < 1e-6 && (ld_rt - ld_fwd).abs() < 1e-9,
+            "end-to-end 1e10 log_deriv mismatch: inv={ld_inv}, fwd={ld_fwd}, rt={ld_rt}"
+        );
+
+        // S4 regression 2: huge finite derivatives d_k = d_{k+1} = 1e200 (b*b would overflow f64).
+        // Both scaled-secant (exact round-trip) and unit-secant (finite, no NaN/Inf) must succeed.
+        let xi_huge_scaled = rqs_solve_bin_xi(0.75, 1e195, 1e200, 1e200);
+        let y_huge_rt = rqs_forward_xi(xi_huge_scaled, 1e-5, 1.0, 1.0);
+        assert!(
+            xi_huge_scaled.is_finite() && (y_huge_rt - 0.75).abs() < 1e-11,
+            "1e200 scaled-secant round-trip failed: xi={xi_huge_scaled}, y_rt={y_huge_rt}"
+        );
+        let xi_huge_rt = rqs_solve_bin_xi(y_huge_rt, 1e195, 1e200, 1e200);
+        assert!(
+            (xi_huge_rt - xi_huge_scaled).abs() < 1e-12,
+            "1e200 scaled-secant xi round-trip failed: {xi_huge_rt} vs {xi_huge_scaled}"
+        );
+
+        let mut raw_huge = vec![0.0_f64; rqs_params_per_dim(n_bins)];
+        for slot in 0..(n_bins - 1) {
+            raw_huge[2 * n_bins + slot] = 1e200;
+        }
+        for &yq in &[-0.75_f64, -0.5_f64, -0.25_f64, 0.25_f64] {
+            let (xh, ldh) = rqs_inverse_1d_with(yq, &raw_huge, n_bins, bound);
+            assert!(
+                xh.is_finite() && ldh.is_finite(),
+                "1e200 inverse produced non-finite output for y={yq}: x={xh}, ld={ldh}"
+            );
+            let (yf, ldf) = rqs_forward_1d_with(xh, &raw_huge, n_bins, bound);
+            assert!(
+                yf.is_finite() && ldf.is_finite(),
+                "1e200 forward produced non-finite output for x={xh}: y={yf}, ld={ldf}"
+            );
+            // At y = -0.25 (bin [-1, 0], x ~= -5e-201), y = +0.25 (bin [0, 1], x ~= +5e-201),
+            // and midpoint y = -0.5 (x = -0.5), the exact preimage is representable in f64 and
+            // must round-trip strictly inside the bin to < 1e-12.
+            if (yq + 0.75).abs() > 1e-12 {
+                assert!(
+                    (yf - yq).abs() < 1e-12,
+                    "1e200 inverse->forward round-trip failed for y={yq}: x={xh}, yf={yf}"
+                );
+                assert!(
+                    (ldf - ldh).abs() < 1e-9,
+                    "1e200 log_deriv mismatch for y={yq}: ldh={ldh}, ldf={ldf}"
+                );
+            }
+        }
+
+        // S4 & S10 asymmetric extreme-derivative regressions on unit bin [0, 1] (bin 2 of [-2, 2]):
+        // 1) d0 = 1e200, d1 = 1e199, y = 0.75 => exact x ~= 4.2857e-200 (near left knot 0, y_mid ~= 0.909).
+        let mut raw_asym_l = vec![0.0_f64; rqs_params_per_dim(n_bins)];
+        raw_asym_l[2 * n_bins + 1] = 1e200; // knot 2 (x = 0)
+        raw_asym_l[2 * n_bins + 2] = 1e199; // knot 3 (x = 1)
+        let (x_al, ld_al) = rqs_inverse_1d_with(0.75, &raw_asym_l, n_bins, bound);
+        assert!(
+            x_al.is_finite() && x_al > 0.0 && (x_al - 3.0 / 7.0e199).abs() < 1e-210,
+            "asymmetric steep-left inverse failed: x={x_al}, ld={ld_al}"
+        );
+        let (y_al, ld_al_f) = rqs_forward_1d_with(x_al, &raw_asym_l, n_bins, bound);
+        assert!(
+            (y_al - 0.75).abs() < 1e-12 && (ld_al_f - ld_al).abs() < 1e-9,
+            "asymmetric steep-left round-trip failed: y={y_al}, ld={ld_al} vs {ld_al_f}"
+        );
+
+        // 2) d0 ~= 1.0 (raw = 0.0), d1 = 1e200, x = 0.75 => y ~= 4e-200 -> x = 0.75.
+        let mut raw_asym_r = vec![0.0_f64; rqs_params_per_dim(n_bins)];
+        raw_asym_r[2 * n_bins + 2] = 1e200; // knot 3 (x = 1)
+        let (y_ar, ld_ar_f) = rqs_forward_1d_with(0.75, &raw_asym_r, n_bins, bound);
+        assert!(
+            y_ar.is_finite() && y_ar > 0.0 && (y_ar - 4e-200).abs() < 1e-201,
+            "asymmetric steep-right forward failed: y={y_ar}, ld={ld_ar_f}"
+        );
+        let (x_ar, ld_ar_i) = rqs_inverse_1d_with(y_ar, &raw_asym_r, n_bins, bound);
+        assert!(
+            (x_ar - 0.75).abs() < 1e-12 && (ld_ar_i - ld_ar_f).abs() < 1e-9,
+            "asymmetric steep-right round-trip failed: x={x_ar}, ld={ld_ar_f} vs {ld_ar_i}"
+        );
+
+        // 3) Unit bin [-1, 0] (bin 1 of [-2, 2]) with d0 = 1e100, d1 = 1.0, x = -1e-110:
+        //    `y_rel_mid` would round to `1.0`, so cross-multiplied comparison must select right knot
+        //    and recover `x = -1e-110` instead of snapping to `0.0`.
+        let mut raw_asym_mid = vec![0.0_f64; rqs_params_per_dim(n_bins)];
+        raw_asym_mid[2 * n_bins] = 1e100; // knot 1 (x = -1)
+        let x_tiny = -1e-110_f64;
+        let (y_tiny, ld_tiny_f) = rqs_forward_1d_with(x_tiny, &raw_asym_mid, n_bins, bound);
+        assert!(
+            y_tiny.is_finite() && y_tiny < 0.0 && (y_tiny - x_tiny).abs() < 1e-120,
+            "d0=1e100, d1=1 forward failed at x=-1e-110: y={y_tiny}, ld={ld_tiny_f}"
+        );
+        let (x_tiny_rt, ld_tiny_i) = rqs_inverse_1d_with(y_tiny, &raw_asym_mid, n_bins, bound);
+        assert!(
+            x_tiny_rt.is_finite()
+                && x_tiny_rt < 0.0
+                && (x_tiny_rt - x_tiny).abs() < 1e-120
+                && (ld_tiny_i - ld_tiny_f).abs() < 1e-9,
+            "d0=1e100, d1=1 inverse round-trip failed: x={x_tiny_rt} vs {x_tiny}, ld={ld_tiny_f} vs {ld_tiny_i}"
+        );
     }
 }

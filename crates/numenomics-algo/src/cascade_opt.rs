@@ -142,6 +142,9 @@ pub struct CascadeOptConfig {
     /// Verify the published gradient against central differences before trusting it.
     #[serde(default = "default_true")]
     pub check_gradient: bool,
+    /// Optional feasible starting point evaluated before search and B&B (seeds `best_f`).
+    #[serde(default)]
+    pub initial_x: Option<Vec<f64>>,
 }
 
 fn default_max_interval() -> usize {
@@ -168,6 +171,7 @@ impl CascadeOptConfig {
             has_interval_oracle: false,
             use_gradient: true,
             check_gradient: true,
+            initial_x: None,
         }
     }
 }
@@ -250,6 +254,27 @@ struct Objective<'a, O: OptOracle + ?Sized> {
     exhausted: bool,
 }
 
+#[inline]
+fn upper_gap(best_f: f64, lower_bound: f64) -> f64 {
+    if !(best_f.is_finite() && lower_bound.is_finite()) {
+        return f64::INFINITY;
+    }
+    if best_f <= lower_bound {
+        return 0.0;
+    }
+    // Knuth TwoSum error-free transformation: `best_f - lower_bound == s + err` in exact real
+    // arithmetic (when `s` is finite), so stepping up by 1 ULP iff `err > 0` yields a strictly
+    // sound IEEE-754 upward-rounded optimality gap.
+    let b_neg = -lower_bound;
+    let s = best_f + b_neg;
+    if !s.is_finite() {
+        return f64::INFINITY;
+    }
+    let bb = s - best_f;
+    let err = (best_f - (s - bb)) + (b_neg - bb);
+    if err > 0.0 { s.next_up() } else { s }
+}
+
 impl<O: OptOracle + ?Sized> Objective<'_, O> {
     fn dim(&self) -> usize {
         self.lo.len()
@@ -260,7 +285,10 @@ impl<O: OptOracle + ?Sized> Objective<'_, O> {
     }
 
     fn gap_reached(&self) -> bool {
-        self.lower_bound.is_finite() && self.best_f - self.lower_bound <= self.target_gap
+        self.target_gap.is_finite()
+            && self.best_f.is_finite()
+            && self.lower_bound.is_finite()
+            && upper_gap(self.best_f, self.lower_bound) <= self.target_gap
     }
 
     fn check(&self) -> R<()> {
@@ -274,7 +302,10 @@ impl<O: OptOracle + ?Sized> Objective<'_, O> {
     }
 
     fn track(&mut self, x: &[f64], f: f64) {
-        if f < self.best_f {
+        if f < self.best_f
+            && x.len() == self.lo.len()
+            && (0..x.len()).all(|i| x[i] >= self.lo[i] && x[i] <= self.hi[i])
+        {
             self.best_f = f;
             self.best_x.copy_from_slice(x);
         }
@@ -354,7 +385,9 @@ impl<O: OptOracle + ?Sized> Objective<'_, O> {
         }
         self.n_interval += 1;
         match self.oracle.eval_interval(lo, hi) {
-            Some((l, u)) if !l.is_nan() => Some((l, if u.is_nan() { f64::INFINITY } else { u })),
+            Some((l, u)) if !l.is_nan() && l < f64::INFINITY && (u.is_nan() || u >= l) => {
+                Some((l, if u.is_nan() { f64::INFINITY } else { u }))
+            }
             _ => None,
         }
     }
@@ -369,7 +402,12 @@ impl<O: OptOracle + ?Sized> Objective<'_, O> {
     fn check_gradient(&mut self, rng: &mut Substream) -> R<bool> {
         let d = self.dim();
         let span: Vec<f64> = (0..d).map(|i| self.hi[i] - self.lo[i]).collect();
-        let h = 1e-6 * span.iter().copied().fold(0.0, f64::max);
+        let max_span = span.iter().copied().fold(0.0, f64::max);
+        let min_span = span.iter().copied().fold(f64::INFINITY, f64::min);
+        let h = (1e-6 * max_span).min(0.05 * min_span);
+        if !(h > 0.0 && h.is_finite()) {
+            return Ok(true);
+        }
         let affordable = 3.min(self.remaining() / 2 / 3);
         let mut g = vec![0.0; d];
         let mut v = vec![0.0; d];
@@ -666,7 +704,7 @@ fn kink_polish<O: OptOracle + ?Sized>(
     g0: Vec<f64>,
     rounds: usize,
     inner_qn: bool,
-) -> R<(Vec<f64>, f64)> {
+) -> R<(Vec<f64>, f64, bool)> {
     let base_h = obj.fd_h;
     let res = kink_polish_inner(obj, x0, f0, g0, rounds, inner_qn);
     obj.fd_h = base_h;
@@ -680,7 +718,7 @@ fn kink_polish_inner<O: OptOracle + ?Sized>(
     mut g: Vec<f64>,
     rounds: usize,
     inner_qn: bool,
-) -> R<(Vec<f64>, f64)> {
+) -> R<(Vec<f64>, f64, bool)> {
     let n = x.len();
     let base_h = obj.fd_h;
     let span_max = (0..n).map(|i| obj.hi[i] - obj.lo[i]).fold(0.0, f64::max);
@@ -716,7 +754,8 @@ fn kink_polish_inner<O: OptOracle + ?Sized>(
             g = loc.g;
         }
     }
-    Ok((x, f))
+    let converged = t_last.is_some_and(|t| t <= 1e-11 * span_max);
+    Ok((x, f, converged))
 }
 
 /// Adaptive coordinate pattern search (value-only; robust on cones and kinks).
@@ -767,20 +806,27 @@ fn pattern_search<O: OptOracle + ?Sized>(
 
 fn polish<O: OptOracle + ?Sized>(obj: &mut Objective<'_, O>, x: &[f64]) -> R<(Vec<f64>, f64)> {
     let n = x.len();
-    let (x, f) = if obj.mode == GradMode::FiniteDiff {
+    if obj.mode == GradMode::FiniteDiff {
         let mut g = vec![0.0; n];
         let f = obj.vg(x, &mut g)?;
-        let loc = proj_bfgs(obj, x, 100, 1e-9, Some((f, g)))?;
-        kink_polish(obj, loc.x, loc.f, loc.g, 60, false)?
-    } else {
-        let loc = proj_bfgs(obj, x, 400, 1e-11, None)?;
-        if loc.converged {
-            return Ok((loc.x, loc.f));
+        let (x, f, conv) = kink_polish(obj, x.to_vec(), f, g, 60, false)?;
+        if conv {
+            return Ok((x, f));
         }
-        kink_polish(obj, loc.x, loc.f, loc.g, 8, true)?
-    };
-    // Final value-only pattern search for kinked minima the ray searches did not finish.
-    let budget = (60 * n).min(obj.remaining() / 4);
+        let budget = (40 * n).min(obj.remaining() / 4);
+        return pattern_search(obj, x, f, 1e-6, budget);
+    }
+    let loc = proj_bfgs(obj, x, 400, 1e-11, None)?;
+    if loc.converged {
+        return Ok((loc.x, loc.f));
+    }
+    let f_before = loc.f;
+    let (x, f, conv) = kink_polish(obj, loc.x, loc.f, loc.g, 12, true)?;
+    if conv || f < f_before - 1e-12 * f_before.abs().max(1.0) {
+        return Ok((x, f));
+    }
+    // Fallback value-only pattern search only if ray searches made no progress.
+    let budget = (40 * n).min(obj.remaining() / 4);
     pattern_search(obj, x, f, 1e-6, budget)
 }
 
@@ -1030,18 +1076,24 @@ fn basin_search<O: OptOracle + ?Sized>(
     for x0 in lhs(rng, &lo, &hi, n0) {
         descend(obj, &mut pool, &x0)?;
     }
-    // Few basins so far: keep sampling until the unobserved basin volume estimate is tiny.
-    let ext_deadline = search_budget / 40;
-    while pool.boender_done() && obj.n_evals < ext_deadline {
+    // Few basins so far and cheap descents: keep sampling until the unobserved basin volume
+    // estimate is tiny (skip when descents are expensive valleys like ill-conditioned Rosenbrock).
+    let census_evals = obj.n_evals;
+    let ext_limit = obj.n_evals.saturating_add((search_budget / 6).min(600));
+    while pool.boender_done() && census_evals <= 60 * n0 && obj.n_evals < ext_limit {
         let (n, k) = (pool.n_starts as f64, pool.xs.len() as f64);
         if k * (k + 1.0) / (n * (n - 1.0)) < 1e-4 {
             break;
         }
         for x0 in lhs(rng, &lo, &hi, 16) {
+            if obj.n_evals >= ext_limit {
+                break;
+            }
             descend(obj, &mut pool, &x0)?;
         }
     }
-    let mut escape_only = pool.boender_done();
+    let mut escape_only =
+        pool.boender_done() || (pool.xs.len() < d + 3 && pool.xs.len() * 2 <= pool.n_starts);
     let Some((mut x_best, mut f_best)) = pool.best() else {
         return Ok(false);
     };
@@ -1057,7 +1109,6 @@ fn basin_search<O: OptOracle + ?Sized>(
     let mut rho = (0.5 * dists[dists.len() / 2]).min(2.0 * spacing);
     let rho_floor = 1e-6 * span_norm;
     let mut no_improve = 0;
-    let mut n_improvements = 0usize;
     let mut n_round = if escape_only { 0 } else { 4.max(d / 4) };
     let mut u = vec![0.0; d];
     for _ in 0..400 {
@@ -1123,21 +1174,17 @@ fn basin_search<O: OptOracle + ?Sized>(
         }
         if improved {
             no_improve = 0;
-            n_improvements += 1;
             if escape_only {
                 escape_only = false;
                 n_round = 4.max(d / 4);
             }
         } else if escape_only {
-            return Ok(false);
+            return Ok(true);
         } else {
             no_improve += 1;
             rho *= 0.5;
-            if rho < rho_floor && pool.boender_done() && n_improvements > 0 {
-                return Ok(true);
-            }
             if no_improve >= 2 || rho < rho_floor {
-                return Ok(false);
+                return Ok(true);
             }
         }
     }
@@ -1185,7 +1232,7 @@ fn cmaes_ipop<O: OptOracle + ?Sized>(
     let separable = n > 100;
     let span: Vec<f64> = (0..n).map(|i| hi[i] - lo[i]).collect();
     let lam0 = 4 + (3.0 * nf.ln()) as usize;
-    let checkpoints: Vec<usize> = [0.05, 0.2, 0.75]
+    let checkpoints: Vec<usize> = [0.25, 0.75]
         .iter()
         .map(|c| (c * search_budget as f64) as usize)
         .collect();
@@ -1371,20 +1418,23 @@ fn cmaes_ipop<O: OptOracle + ?Sized>(
                 }
             }
             hist.push(run_best);
-            // Evaluation checkpoints: stop when nothing improved since the previous checkpoint.
+            let dmax = dv.iter().copied().fold(0.0, f64::max);
+            let dmin = dv.iter().copied().fold(f64::INFINITY, f64::min);
+            let width = sigma * dmax;
+            let window = 10 + (30.0 * nf / lam as f64) as usize;
+            // Evaluation checkpoints: stop when nothing improved since the previous checkpoint
+            // (never abort run 0 before one full adaptation window has completed).
             while cp_idx < checkpoints.len() && obj.n_evals >= checkpoints[cp_idx] {
                 cp_idx += 1;
-                if obj.best_f >= last_cp_best - 1e-12 * last_cp_best.abs().max(1.0) {
+                if (restart > 0 || generation > window)
+                    && obj.best_f >= last_cp_best - 1e-12 * last_cp_best.abs().max(1.0)
+                {
                     let bx = obj.best_x.clone();
                     polish(obj, &bx)?;
                     return Ok(());
                 }
                 last_cp_best = obj.best_f;
             }
-            let dmax = dv.iter().copied().fold(0.0, f64::max);
-            let dmin = dv.iter().copied().fold(f64::INFINITY, f64::min);
-            let width = sigma * dmax;
-            let window = 10 + (30.0 * nf / lam as f64) as usize;
             if hist.len() > window
                 && hist[hist.len() - 1 - window] - hist[hist.len() - 1]
                     <= 1e-9 * hist[hist.len() - 1].abs().max(1.0)
@@ -1469,10 +1519,8 @@ impl BranchAndBound {
         match self.mode {
             BoundMode::Interval => {
                 let (l, u) = obj.interval(lo, hi)?;
-                self.ub = self.ub.min(u);
-                if obj.remaining() >= 1 && !obj.gap_reached() {
-                    let mid: Vec<f64> = lo.iter().zip(hi).map(|(a, b)| 0.5 * (a + b)).collect();
-                    let _ = obj.v(&mid);
+                if u.is_finite() && u >= l {
+                    self.ub = self.ub.min(u);
                 }
                 Some(l)
             }
@@ -1488,13 +1536,15 @@ impl BranchAndBound {
                     return None;
                 }
                 obj.track(&mid, f);
-                let half_diag = 0.5
-                    * lo.iter()
-                        .zip(hi)
-                        .map(|(a, b)| (b - a) * (b - a))
-                        .sum::<f64>()
-                        .sqrt();
-                Some(f - lc * half_diag)
+                // Outward-rounded IEEE-754 upper bound on max_{x in [lo, hi]} ||x - mid||_2.
+                let mut r2 = 0.0_f64;
+                for i in 0..lo.len() {
+                    let half = (hi[i] - mid[i]).abs().max((mid[i] - lo[i]).abs()).next_up();
+                    r2 = (r2 + (half * half).next_up()).next_up();
+                }
+                let radius = r2.sqrt().next_up();
+                let margin = (lc * radius).next_up();
+                Some((f - margin).next_down())
             }
         }
     }
@@ -1513,7 +1563,14 @@ impl BranchAndBound {
             failed: false,
         };
         match bnb.bound(obj, &lo, &hi) {
-            Some(lb) => bnb.heap.push(BoxNode { lb, tie: 0, lo, hi }),
+            Some(lb) => {
+                if matches!(mode, BoundMode::Interval) && obj.remaining() >= 1 && !obj.gap_reached()
+                {
+                    let mid: Vec<f64> = lo.iter().zip(&hi).map(|(a, b)| 0.5 * (a + b)).collect();
+                    let _ = obj.v(&mid);
+                }
+                bnb.heap.push(BoxNode { lb, tie: 0, lo, hi });
+            }
             None => bnb.failed = true,
         }
         bnb
@@ -1529,11 +1586,13 @@ impl BranchAndBound {
             return f64::NEG_INFINITY;
         }
         let active = self.heap.peek().map_or(f64::INFINITY, |b| b.lb);
-        let lb = best_f
-            .min(self.ub)
-            .min(active)
-            .min(self.frozen_lb)
-            .min(self.pruned_lb);
+        // Leaves (active U frozen U pruned) always partition the root box; never fabricate
+        // a certificate solely from `best_f` without a finite leaf partition bound.
+        let leaf_lb = active.min(self.frozen_lb).min(self.pruned_lb);
+        if !leaf_lb.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        let lb = leaf_lb.min(best_f).min(self.ub);
         if lb.is_finite() {
             lb.next_down().next_down()
         } else {
@@ -1556,7 +1615,11 @@ impl BranchAndBound {
                 self.pruned_lb = self.pruned_lb.min(b);
                 continue;
             }
-            if obj.best_f - top.lb <= obj.target_gap {
+            if obj.target_gap.is_finite()
+                && obj.best_f.is_finite()
+                && top.lb.is_finite()
+                && upper_gap(obj.best_f, top.lb) <= obj.target_gap
+            {
                 break;
             }
             let Some(node) = self.heap.pop() else {
@@ -1596,6 +1659,15 @@ impl BranchAndBound {
                 if c_lb > self.upper(obj.best_f) {
                     self.pruned_lb = self.pruned_lb.min(c_lb);
                     continue;
+                }
+                if matches!(self.mode, BoundMode::Interval)
+                    && obj.remaining() >= 1
+                    && !obj.gap_reached()
+                    && (!obj.best_f.is_finite() || self.tie.is_multiple_of(16))
+                {
+                    let mid: Vec<f64> =
+                        c_lo.iter().zip(&c_hi).map(|(a, b)| 0.5 * (a + b)).collect();
+                    let _ = obj.v(&mid);
                 }
                 self.tie += 1;
                 self.heap.push(BoxNode {
@@ -1644,6 +1716,13 @@ fn validate(config: &CascadeOptConfig) -> Result<(), OptError> {
     if !(config.target_gap >= 0.0) {
         return Err(OptError::InvalidConfig(
             "target_gap must be non-negative".into(),
+        ));
+    }
+    if let Some(ref x0) = config.initial_x
+        && (x0.len() != d || x0.iter().any(|v| !v.is_finite()))
+    {
+        return Err(OptError::InvalidConfig(
+            "initial_x must have length dim with finite entries".into(),
         ));
     }
     Ok(())
@@ -1712,6 +1791,13 @@ pub fn cascade_minimize<O: OptOracle + ?Sized>(
         exhausted: false,
     };
 
+    // Seed incumbent from optional initial_x before B&B warm-up so pruning starts immediately.
+    if let Some(ref x0) = config.initial_x {
+        let mut init = x0.clone();
+        obj.clip(&mut init);
+        let _ = obj.v(&init);
+    }
+
     // Certificate warm-up (sound bound before the search; never relied on unless finite).
     let mode = if config.has_interval_oracle {
         Some(BoundMode::Interval)
@@ -1725,31 +1811,33 @@ pub fn cascade_minimize<O: OptOracle + ?Sized>(
         0
     };
     let mut bnb = mode.map(|m| BranchAndBound::new(m, &mut obj));
-    if let Some(b) = bnb.as_mut() {
-        b.run(&mut obj, 64);
-    }
-
-    // Gradient availability / trust.
-    if obj.mode == GradMode::Exact && !obj.gap_reached() {
-        let trusted = if config.check_gradient {
-            matches!(obj.check_gradient(&mut rng), Ok(true))
-        } else {
-            let mut g = vec![0.0; d];
-            let x = obj.best_x.clone();
-            matches!(obj.raw_vg(&x, &mut g), Ok(Some(_)))
-        };
-        if !trusted {
-            obj.mode = GradMode::FiniteDiff;
+    if obj.remaining() > 0 {
+        if let Some(b) = bnb.as_mut() {
+            b.run(&mut obj, 64);
         }
-    }
 
-    // Primal search inside the non-reserved budget.
-    let full_budget = obj.max_evals;
-    obj.max_evals = full_budget - reserve;
-    let search_budget = obj.max_evals;
-    let _ = search(&mut obj, &mut rng, search_budget);
-    obj.max_evals = full_budget;
-    obj.exhausted = false;
+        // Gradient availability / trust.
+        if obj.mode == GradMode::Exact && !obj.gap_reached() {
+            let trusted = if config.check_gradient {
+                matches!(obj.check_gradient(&mut rng), Ok(true))
+            } else {
+                let mut g = vec![0.0; d];
+                let x = obj.best_x.clone();
+                matches!(obj.raw_vg(&x, &mut g), Ok(Some(_)))
+            };
+            if !trusted {
+                obj.mode = GradMode::FiniteDiff;
+            }
+        }
+
+        // Primal search inside the non-reserved budget.
+        let full_budget = obj.max_evals;
+        obj.max_evals = full_budget - reserve;
+        let search_budget = obj.max_evals;
+        let _ = search(&mut obj, &mut rng, search_budget);
+        obj.max_evals = full_budget;
+        obj.exhausted = false;
+    }
 
     // Certificate continuation.
     if let Some(b) = bnb.as_mut() {
@@ -1764,22 +1852,24 @@ pub fn cascade_minimize<O: OptOracle + ?Sized>(
     let mut best_x = obj.best_x.clone();
     obj.clip(&mut best_x);
     let best_f = obj.best_f;
-    let lower_bound = if obj.lower_bound.is_finite() {
+    let lower_bound = if obj.lower_bound.is_finite() && best_f.is_finite() {
         obj.lower_bound.min(best_f.next_down().next_down())
+    } else if obj.lower_bound.is_finite() {
+        obj.lower_bound
     } else {
         f64::NEG_INFINITY
     };
-    let gap = if lower_bound.is_finite() {
-        best_f - lower_bound
-    } else {
-        f64::INFINITY
-    };
+    let gap = upper_gap(best_f, lower_bound);
+    let certified = best_f.is_finite()
+        && lower_bound.is_finite()
+        && config.target_gap.is_finite()
+        && gap <= config.target_gap;
     Ok(CascadeOptResult {
         best_x,
         best_f,
         lower_bound,
         gap,
-        certified: gap <= config.target_gap,
+        certified,
         n_evals: obj.n_evals,
         n_interval_evals: obj.n_interval,
         used_exact_gradient: obj.mode == GradMode::Exact,
@@ -2109,5 +2199,111 @@ mod tests {
         let mut cfg = CascadeOptConfig::new(vec![0.0], vec![1.0], 10);
         cfg.lipschitz_constant = Some(f64::NAN);
         assert!(cascade_minimize(&mut o, &cfg).is_err());
+        let mut cfg2 = CascadeOptConfig::new(vec![0.0], vec![1.0], 10);
+        cfg2.initial_x = Some(vec![0.5, 0.5]);
+        assert!(cascade_minimize(&mut o, &cfg2).is_err());
+    }
+
+    #[test]
+    fn false_certificate_adversarial_edge_cases() {
+        // 1. Interval oracle returning +inf must never fabricate a certificate from best_f.
+        struct PosInfInterval;
+        impl OptOracle for PosInfInterval {
+            fn eval_f(&mut self, x: &[f64]) -> f64 {
+                (x[0] - 0.3).powi(2)
+            }
+            fn eval_interval(&mut self, _lo: &[f64], _hi: &[f64]) -> Option<(f64, f64)> {
+                Some((f64::INFINITY, f64::INFINITY))
+            }
+        }
+        let mut cfg = CascadeOptConfig::new(vec![-2.0], vec![2.0], 500);
+        cfg.has_interval_oracle = true;
+        let res = cascade_minimize(&mut PosInfInterval, &cfg).unwrap();
+        assert_eq!(res.lower_bound, f64::NEG_INFINITY, "{res:?}");
+        assert!(!res.certified);
+
+        // 2. Anisotropic box must not let gradient-check probe leave [lo, hi] and corrupt best_f.
+        let mut aniso = FnGradOracle(|x: &[f64], g: &mut [f64]| {
+            // Minimum inside [0, 1e-7] x [-100, 100] is 0.0; outside x[0] < 0 it drops to -1e6.
+            g[0] = 1.0;
+            g[1] = 2.0 * x[1];
+            if x[0] < 0.0 { -1e6 } else { x[0] + x[1] * x[1] }
+        });
+        let cfg_aniso = CascadeOptConfig::new(vec![0.0, -100.0], vec![1e-7, 100.0], 5_000);
+        let res_aniso = cascade_minimize(&mut aniso, &cfg_aniso).unwrap();
+        assert!(
+            res_aniso.best_f >= 0.0,
+            "tracked infeasible point: {res_aniso:?}"
+        );
+        assert!(res_aniso.best_x[0] >= 0.0 && res_aniso.best_x[0] <= 1e-7);
+
+        // 3. initial_x B&B-only certification pass (max_evals = 1) certifies Camel tightly & soundly.
+        let mut cfg_seed = CascadeOptConfig::new(vec![-3.0, -2.0], vec![3.0, 2.0], 1);
+        cfg_seed.has_interval_oracle = true;
+        cfg_seed.target_gap = 1e-6;
+        cfg_seed.initial_x = Some(vec![0.089_842_013_100_318, -0.712_656_403_020_740]);
+        let res_seed = cascade_minimize(&mut Camel, &cfg_seed).unwrap();
+        assert!(
+            res_seed.lower_bound <= CAMEL_MIN,
+            "false cert: {res_seed:?}"
+        );
+        assert!(res_seed.certified && res_seed.gap <= 1e-6, "{res_seed:?}");
+        assert_eq!(res_seed.n_evals, 1);
+    }
+
+    #[test]
+    fn upward_rounded_gap_and_inverted_interval_soundness() {
+        struct LinOracle;
+        impl OptOracle for LinOracle {
+            fn eval_f(&mut self, x: &[f64]) -> f64 {
+                x[0]
+            }
+            fn eval_interval(&mut self, lo: &[f64], hi: &[f64]) -> Option<(f64, f64)> {
+                Some((lo[0], hi[0]))
+            }
+        }
+        struct InvertedOracle;
+        impl OptOracle for InvertedOracle {
+            fn eval_f(&mut self, x: &[f64]) -> f64 {
+                x[0]
+            }
+            fn eval_interval(&mut self, _lo: &[f64], _hi: &[f64]) -> Option<(f64, f64)> {
+                Some((1.0, 0.0))
+            }
+        }
+
+        // Upward-rounded gap: f(x) = x on [-2^-55, 1], initial_x = 1, target_gap = 1.0
+        // has true gap 1 + 2^-55 > 1.0 and must NOT certify; infinite target_gap with missing
+        // bound must also not certify.
+        let tiny_neg = -2.0_f64.powi(-55);
+        let mut cfg_gap = CascadeOptConfig::new(vec![tiny_neg], vec![1.0], 1);
+        cfg_gap.has_interval_oracle = true;
+        cfg_gap.max_interval_evals = 1;
+        cfg_gap.initial_x = Some(vec![1.0]);
+        cfg_gap.target_gap = 1.0;
+        let res_gap = cascade_minimize(&mut LinOracle, &cfg_gap).unwrap();
+        assert!(
+            !res_gap.certified && res_gap.gap > 1.0,
+            "downward-rounded gap falsely certified: {res_gap:?}"
+        );
+
+        let mut cfg_inf_gap = CascadeOptConfig::new(vec![0.0], vec![1.0], 10);
+        cfg_inf_gap.target_gap = f64::INFINITY;
+        let res_inf_gap = cascade_minimize(&mut LinOracle, &cfg_inf_gap).unwrap();
+        assert!(
+            !res_inf_gap.certified,
+            "infinite target_gap certified missing bound: {res_inf_gap:?}"
+        );
+
+        // Inverted interval (upper < lower) must reject the entire enclosure.
+        let mut cfg_inv = CascadeOptConfig::new(vec![0.0], vec![1.0], 1);
+        cfg_inv.has_interval_oracle = true;
+        cfg_inv.initial_x = Some(vec![1.0]);
+        cfg_inv.target_gap = 1e-8;
+        let res_inv = cascade_minimize(&mut InvertedOracle, &cfg_inv).unwrap();
+        assert!(
+            !res_inv.certified && !res_inv.lower_bound.is_finite(),
+            "inverted interval falsely certified: {res_inv:?}"
+        );
     }
 }

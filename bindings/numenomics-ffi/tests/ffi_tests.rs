@@ -2672,3 +2672,314 @@ fn pde_boundary_callback_error_propagates_in_fit_and_eval_batch() {
         numenomics_pde_solver_free(solver);
     }
 }
+
+#[test]
+fn ffi_run_mams_and_cascade_mams_flag() {
+    use numenomics_ffi::{
+        NUMENOMICS_CASCADE_FLAG_MAMS, numenomics_run_cascade, numenomics_run_mams,
+    };
+
+    let mut ctx = ForeignGaussianCtx::new([1.5, -0.75]);
+    let vtable = make_valid_vtable(&mut ctx, NUMENOMICS_AFFINITY_CONCURRENT_WORKERS);
+    let mut oracle: *mut NumenomicsOracle = ptr::null_mut();
+    let mut err: *mut NumenomicsError = ptr::null_mut();
+
+    // SAFETY: `vtable`, `oracle`, and `err` are valid stack pointers.
+    let rc_reg =
+        unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
+    assert_eq!(rc_reg, NUMENOMICS_OK);
+    assert!(!oracle.is_null());
+
+    // 1. Direct `numenomics_run_mams`
+    let mut res_mams: *mut NumenomicsResult = ptr::null_mut();
+    let mut summary_mams: *mut c_char = ptr::null_mut();
+    // SAFETY: `oracle` is valid and all out pointers are writable.
+    let rc_mams = unsafe {
+        numenomics_run_mams(
+            oracle,
+            2,
+            150,
+            200,
+            2026_1207,
+            &raw mut res_mams,
+            &raw mut summary_mams,
+            &raw mut err,
+        )
+    };
+    assert_eq!(rc_mams, NUMENOMICS_OK);
+    assert!(!res_mams.is_null());
+    assert!(!summary_mams.is_null());
+    // SAFETY: `summary_mams` is a NUL-terminated string allocated by numenomics-ffi.
+    let mams_json = unsafe { CStr::from_ptr(summary_mams).to_string_lossy().into_owned() };
+    assert!(
+        mams_json.contains("\"method\":\"MAMS\""),
+        "summary={mams_json}"
+    );
+    // SAFETY: Free pointers allocated by numenomics-ffi.
+    unsafe {
+        numenomics_string_free(summary_mams);
+        numenomics_result_free(res_mams);
+    }
+
+    // 2. `numenomics_run_cascade` with `NUMENOMICS_CASCADE_FLAG_MAMS`
+    let mut res_casc: *mut NumenomicsResult = ptr::null_mut();
+    let mut summary_casc: *mut c_char = ptr::null_mut();
+    // SAFETY: `oracle` is valid and all out pointers are writable.
+    let rc_casc = unsafe {
+        numenomics_run_cascade(
+            oracle,
+            2,
+            150,
+            200,
+            0,
+            2026_1208,
+            NUMENOMICS_CASCADE_FLAG_MAMS,
+            &raw mut res_casc,
+            &raw mut summary_casc,
+            &raw mut err,
+        )
+    };
+    assert_eq!(rc_casc, NUMENOMICS_OK);
+    assert!(!res_casc.is_null());
+    assert!(!summary_casc.is_null());
+    // SAFETY: `summary_casc` is a NUL-terminated string allocated by numenomics-ffi.
+    let casc_json = unsafe { CStr::from_ptr(summary_casc).to_string_lossy().into_owned() };
+    assert!(
+        casc_json.contains("\"route\":\"MicrocanonicalMams\""),
+        "cascade summary={casc_json}"
+    );
+    // SAFETY: Free pointers allocated by numenomics-ffi.
+    unsafe {
+        numenomics_string_free(summary_casc);
+        numenomics_result_free(res_casc);
+        numenomics_oracle_free(oracle, &raw mut err);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn c11_header_mams_abi_and_live_c_call_smoke() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    struct TmpDirGuard(PathBuf);
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir.join("include");
+    let c_src = r#"
+#include <stdio.h>
+#include <string.h>
+#include "numenomics.h"
+
+static int std_gauss_2d_lp(
+    void *ctx, const double *theta, size_t dim, double *out_lp,
+    uint8_t *err_buf, size_t err_buf_len, size_t *err_written
+) {
+    (void)ctx; (void)err_buf; (void)err_buf_len; (void)err_written;
+    double s = 0.0;
+    for (size_t i = 0; i < dim; ++i) s += theta[i] * theta[i];
+    *out_lp = -0.5 * s;
+    return NUMENOMICS_EVAL_OK;
+}
+
+static int std_gauss_2d_lpg(
+    void *ctx, const double *theta, size_t dim, double *out_lp, double *out_grad,
+    uint8_t *err_buf, size_t err_buf_len, size_t *err_written
+) {
+    (void)ctx; (void)err_buf; (void)err_buf_len; (void)err_written;
+    double s = 0.0;
+    for (size_t i = 0; i < dim; ++i) {
+        s += theta[i] * theta[i];
+        out_grad[i] = -theta[i];
+    }
+    *out_lp = -0.5 * s;
+    return NUMENOMICS_EVAL_OK;
+}
+
+static int noop_retain(void *ctx) { (void)ctx; return 0; }
+static void noop_release(void *ctx) { (void)ctx; }
+
+int main(void) {
+    int (*mams_fn)(
+        const NumenomicsOracle *, size_t, size_t, size_t, uint64_t,
+        NumenomicsResult **, char **, NumenomicsError **
+    ) = &numenomics_run_mams;
+    (void)mams_fn;
+
+    int dummy_ctx = 0;
+    NumenomicsOracleVTable vt;
+    memset(&vt, 0, sizeof(vt));
+    vt.struct_size = sizeof(vt);
+    vt.abi_version = NUMENOMICS_ABI_VERSION;
+    vt.affinity = NUMENOMICS_AFFINITY_CONCURRENT_WORKERS;
+    vt.capabilities = NUMENOMICS_CAP_LOG_DENSITY | NUMENOMICS_CAP_GRAD;
+    vt.dim = 2;
+    vt.normalization = NUMENOMICS_NORM_EXACT;
+    vt.reference_measure = NUMENOMICS_MEASURE_LEBESGUE;
+    vt.context = &dummy_ctx;
+    vt.retain_context = noop_retain;
+    vt.release_context = noop_release;
+    vt.log_density = std_gauss_2d_lp;
+    vt.log_density_grad = std_gauss_2d_lpg;
+
+    NumenomicsOracle *oracle = NULL;
+    NumenomicsError *err = NULL;
+    int rc = numenomics_oracle_register(&vt, &oracle, &err);
+    if (rc != NUMENOMICS_OK || !oracle || err) return 10;
+
+    NumenomicsResult *res = NULL;
+    char *summary = NULL;
+    rc = numenomics_run_mams(oracle, 2, 40, 40, 20261207ULL, &res, &summary, &err);
+    if (rc != NUMENOMICS_OK || !res || !summary || err) return 20;
+    if (!strstr(summary, "\"method\":\"MAMS\"")) return 21;
+    numenomics_string_free(summary);
+    numenomics_result_free(res);
+
+    res = NULL;
+    summary = NULL;
+    rc = numenomics_run_cascade(
+        oracle, 2, 40, 40, 0, 20261208ULL, NUMENOMICS_CASCADE_FLAG_MAMS,
+        &res, &summary, &err
+    );
+    if (rc != NUMENOMICS_OK || !res || !summary || err) return 30;
+    if (!strstr(summary, "\"route\":\"MicrocanonicalMams\"")) return 31;
+    numenomics_string_free(summary);
+    numenomics_result_free(res);
+
+    rc = numenomics_oracle_free(oracle, &err);
+    if (rc != NUMENOMICS_OK || err) return 40;
+    return 0;
+}
+"#;
+
+    let tmp_dir = std::env::temp_dir().join(format!("numenomics_c11_mams_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+    let _guard = TmpDirGuard(tmp_dir.clone());
+    let c_path = tmp_dir.join("mams_smoke.c");
+    std::fs::write(&c_path, c_src).expect("write C smoke source");
+
+    // 1. Verify strict C11 header signature compilation against numenomics.h.
+    //    On Unix this is mandatory and must fail loudly if `cc` cannot be launched.
+    let cc_check = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+        .arg(format!("-I{}", include_dir.display()))
+        .arg(&c_path)
+        .output();
+    #[cfg(unix)]
+    let out = cc_check.expect("failed to launch C compiler `cc` for C11 header check");
+    #[cfg(not(unix))]
+    let Ok(out) = cc_check else {
+        return;
+    };
+    assert!(
+        out.status.success(),
+        "C11 header signature check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2. On Unix, build the cdylib in an isolated target directory and link the exact
+    //    `cdylib` path reported by Cargo's `compiler-artifact` JSON output (immune to
+    //    stale libraries and `CARGO_BUILD_TARGET` path layout differences).
+    #[cfg(unix)]
+    {
+        let isolated_target = tmp_dir.join("target");
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let mut cmd = Command::new(cargo);
+        cmd.args([
+            "build",
+            "-p",
+            "numenomics-ffi",
+            "--lib",
+            "--message-format=json",
+        ])
+        .arg("--target-dir")
+        .arg(&isolated_target);
+        if cfg!(not(debug_assertions)) {
+            cmd.arg("--release");
+        }
+        let build_out = cmd
+            .current_dir(&manifest_dir)
+            .output()
+            .expect("build numenomics-ffi cdylib");
+        assert!(
+            build_out.status.success(),
+            "cargo build -p numenomics-ffi failed:\nstderr: {}",
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+
+        let cdylib_ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let mut lib_file: Option<std::path::PathBuf> = None;
+        for line in String::from_utf8_lossy(&build_out.stdout).lines() {
+            let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if msg.get("reason").and_then(|v| v.as_str()) != Some("compiler-artifact") {
+                continue;
+            }
+            let target = msg.get("target");
+            let is_ffi = target.and_then(|t| t.get("name")).and_then(|v| v.as_str())
+                == Some("numenomics_ffi");
+            let has_cdylib = target
+                .and_then(|t| t.get("crate_types"))
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("cdylib")));
+            if is_ffi
+                && has_cdylib
+                && let Some(filenames) = msg.get("filenames").and_then(|v| v.as_array())
+            {
+                for f in filenames {
+                    if let Some(s) = f.as_str() {
+                        let p = PathBuf::from(s);
+                        if p.extension().and_then(|e| e.to_str()) == Some(cdylib_ext) {
+                            lib_file = Some(p);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let lib_file =
+            lib_file.expect("cargo compiler-artifact did not report numenomics_ffi cdylib");
+        assert!(
+            lib_file.is_file(),
+            "reported cdylib missing at {}",
+            lib_file.display()
+        );
+        let lib_dir = lib_file.parent().expect("cdylib parent dir");
+        let bin_path = tmp_dir.join("mams_smoke");
+        let link = Command::new("cc")
+            .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+            .arg(format!("-I{}", include_dir.display()))
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .arg(&lib_file)
+            .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
+            .output()
+            .expect("link C11 mams smoke");
+        assert!(
+            link.status.success(),
+            "C11 link failed:\nstderr: {}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = Command::new(&bin_path)
+            .output()
+            .expect("run C11 mams smoke");
+        assert!(
+            run.status.success(),
+            "C11 live MAMS FFI call failed with code {:?}:\nstderr: {}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
