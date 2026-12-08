@@ -2156,18 +2156,17 @@ fn rqs_inverse_1d_with(y: f64, raw: &[f64], n_bins: usize, bound: f64) -> (f64, 
     let one_m_dy_u = ((kn.y_knots[k + 1] - y) / h).clamp(0.0, 1.0);
 
     // Choose the input reconstruction knot (`x_k` vs `x_{k+1}`) by comparing `y` against the
-    // exact normalized spline value at the input midpoint `xi = 0.5`:
-    //   `y_rel(0.5) = (s + d0) / (2s + d0 + d1)`
-    // so `xi > 0.5` iff `dy_u > y_rel_mid`, preserving full 53-bit precision for both
-    // asymmetric steep-left (`d0 = 1e200, d1 = 1e199, y = 0.75`) and steep-right
-    // (`d0 = 1, d1 = 1e200, y = 4e-200`) bins.
+    // exact spline value at the input midpoint `xi = 0.5` without dividing (which can round
+    // `y_rel_mid` to `1.0` when `d0 >> d1, s`):
+    //   `dy_u / (dy_u + one_m_dy_u) > (s + d0) / (2s + d0 + d1)`
+    //   <=> `dy_u * (s + d1) > one_m_dy_u * (s + d0)`
+    // preserving full 53-bit precision across every asymmetric extreme derivative ratio.
     let d_max = s.abs().max(d0.abs()).max(d1.abs());
     let near_right_x = if d_max.is_finite() && d_max > 0.0 {
         let s_n = s / d_max;
         let d0_n = d0 / d_max;
         let d1_n = d1 / d_max;
-        let y_rel_mid = (s_n + d0_n) / (2.0 * s_n + d0_n + d1_n);
-        dy_u > y_rel_mid
+        dy_u * (s_n + d1_n) > one_m_dy_u * (s_n + d0_n)
     } else {
         one_m_dy_u < dy_u
     };
@@ -7784,6 +7783,26 @@ mod tests {
         assert!(
             (x_ar - 0.75).abs() < 1e-12 && (ld_ar_i - ld_ar_f).abs() < 1e-9,
             "asymmetric steep-right round-trip failed: x={x_ar}, ld={ld_ar_f} vs {ld_ar_i}"
+        );
+
+        // 3) Unit bin [-1, 0] (bin 1 of [-2, 2]) with d0 = 1e100, d1 = 1.0, x = -1e-110:
+        //    `y_rel_mid` would round to `1.0`, so cross-multiplied comparison must select right knot
+        //    and recover `x = -1e-110` instead of snapping to `0.0`.
+        let mut raw_asym_mid = vec![0.0_f64; rqs_params_per_dim(n_bins)];
+        raw_asym_mid[2 * n_bins] = 1e100; // knot 1 (x = -1)
+        let x_tiny = -1e-110_f64;
+        let (y_tiny, ld_tiny_f) = rqs_forward_1d_with(x_tiny, &raw_asym_mid, n_bins, bound);
+        assert!(
+            y_tiny.is_finite() && y_tiny < 0.0 && (y_tiny - x_tiny).abs() < 1e-120,
+            "d0=1e100, d1=1 forward failed at x=-1e-110: y={y_tiny}, ld={ld_tiny_f}"
+        );
+        let (x_tiny_rt, ld_tiny_i) = rqs_inverse_1d_with(y_tiny, &raw_asym_mid, n_bins, bound);
+        assert!(
+            x_tiny_rt.is_finite()
+                && x_tiny_rt < 0.0
+                && (x_tiny_rt - x_tiny).abs() < 1e-120
+                && (ld_tiny_i - ld_tiny_f).abs() < 1e-9,
+            "d0=1e100, d1=1 inverse round-trip failed: x={x_tiny_rt} vs {x_tiny}, ld={ld_tiny_f} vs {ld_tiny_i}"
         );
     }
 }
