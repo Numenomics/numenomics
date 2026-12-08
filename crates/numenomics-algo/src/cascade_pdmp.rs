@@ -389,6 +389,7 @@ enum EventKind {
 }
 
 const NOT_IN_HEAP: u32 = u32::MAX;
+const MAX_HEAP_DIM: usize = 0x1FFF_FFFF;
 
 #[derive(Clone, Copy, Debug)]
 struct HeapEntry {
@@ -399,13 +400,10 @@ struct HeapEntry {
 
 #[inline]
 fn heap_entry_less(a: &HeapEntry, b: &HeapEntry) -> bool {
-    if a.time != b.time {
-        a.time < b.time
-    } else if a.time.to_bits() != b.time.to_bits() {
-        a.time.total_cmp(&b.time).is_lt()
-    } else {
-        a.coord < b.coord
-    }
+    a.time
+        .total_cmp(&b.time)
+        .then_with(|| a.coord.cmp(&b.coord))
+        .is_lt()
 }
 
 /// Compact 4-ary indexed min-heap with `O(log_4 d)` in-place updates, zero stale entries,
@@ -418,8 +416,8 @@ struct IndexedEventHeap {
 impl IndexedEventHeap {
     fn new(dim: usize) -> Self {
         assert!(
-            dim < (NOT_IN_HEAP as usize),
-            "IndexedEventHeap dimension exceeds u32::MAX - 1"
+            dim <= MAX_HEAP_DIM,
+            "IndexedEventHeap dimension exceeds MAX_HEAP_DIM (0x1FFF_FFFF)"
         );
         Self {
             entries: Vec::with_capacity(dim),
@@ -3412,5 +3410,32 @@ mod tests {
             res.snapshots.iter().all(|s| s[0] > 0.0),
             "Cholesky diagonal must stay strictly positive across all snapshots"
         );
+    }
+
+    #[test]
+    fn heap_entry_less_is_strict_total_order_including_nan_and_signed_zero() {
+        let times = [-0.0_f64, 0.0_f64, 1.0_f64, f64::INFINITY, f64::NAN];
+        let mut entries = Vec::new();
+        for &time in &times {
+            for coord in [0_u32, 1_u32] {
+                entries.push(HeapEntry {
+                    time,
+                    coord,
+                    kind: EventKind::Reflection,
+                });
+            }
+        }
+
+        // Exhaustive check against construction order (-0.0 < +0.0 < 1.0 < +inf < +NaN, then coord)
+        // proves irreflexivity, asymmetry, totality, and transitivity simultaneously.
+        for (i, a) in entries.iter().enumerate() {
+            for (j, b) in entries.iter().enumerate() {
+                assert_eq!(
+                    heap_entry_less(a, b),
+                    i < j,
+                    "ordering mismatch at ({i}, {j}) for {a:?} vs {b:?}"
+                );
+            }
+        }
     }
 }

@@ -83,10 +83,21 @@ impl Interval {
     #[must_use]
     #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: Self) -> Self {
-        Self {
-            lo: (self.lo + rhs.lo).next_down(),
-            hi: (self.hi + rhs.hi).next_up(),
+        if self.lo.is_nan() || self.hi.is_nan() || rhs.lo.is_nan() || rhs.hi.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
         }
+        let lo = (self.lo + rhs.lo).next_down();
+        let hi = (self.hi + rhs.hi).next_up();
+        if lo.is_nan() || hi.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
+        }
+        Self { lo, hi }
     }
 
     /// Outward-rounded interval subtraction.
@@ -94,10 +105,21 @@ impl Interval {
     #[must_use]
     #[allow(clippy::should_implement_trait)]
     pub fn sub(self, rhs: Self) -> Self {
-        Self {
-            lo: (self.lo - rhs.hi).next_down(),
-            hi: (self.hi - rhs.lo).next_up(),
+        if self.lo.is_nan() || self.hi.is_nan() || rhs.lo.is_nan() || rhs.hi.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
         }
+        let lo = (self.lo - rhs.hi).next_down();
+        let hi = (self.hi - rhs.lo).next_up();
+        if lo.is_nan() || hi.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
+        }
+        Self { lo, hi }
     }
 
     /// Outward-rounded interval multiplication.
@@ -105,10 +127,22 @@ impl Interval {
     #[must_use]
     #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
+        if self.lo.is_nan() || self.hi.is_nan() || rhs.lo.is_nan() || rhs.hi.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
+        }
         let p1 = self.lo * rhs.lo;
         let p2 = self.lo * rhs.hi;
         let p3 = self.hi * rhs.lo;
         let p4 = self.hi * rhs.hi;
+        if p1.is_nan() || p2.is_nan() || p3.is_nan() || p4.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
+        }
         let lo = p1.min(p2).min(p3).min(p4).next_down();
         let hi = p1.max(p2).max(p3).max(p4).next_up();
         Self { lo, hi }
@@ -118,6 +152,12 @@ impl Interval {
     #[inline]
     #[must_use]
     pub fn sq(self) -> Self {
+        if self.lo.is_nan() || self.hi.is_nan() {
+            return Self {
+                lo: f64::NAN,
+                hi: f64::NAN,
+            };
+        }
         let a = self.lo * self.lo;
         let b = self.hi * self.hi;
         let hi = a.max(b).next_up();
@@ -688,7 +728,14 @@ impl IntervalBoundTarget for QuadraticLogTarget {
             let a = slope[j];
             let lo = cell_lower[j];
             let hi = cell_upper[j];
-            if !q.is_finite() || q < 0.0 || !b.is_finite() || !a.is_finite() {
+            if !q.is_finite()
+                || q < 0.0
+                || !b.is_finite()
+                || !a.is_finite()
+                || !lo.is_finite()
+                || !hi.is_finite()
+                || lo > hi
+            {
                 return None;
             }
             let diff_lin = Interval::point(b).sub(Interval::point(a));
@@ -702,7 +749,12 @@ impl IntervalBoundTarget for QuadraticLogTarget {
                 let t2 = half_q.mul(Interval::point(x).sq());
                 t1.sub(t2)
             };
-            let mut term_hi = eval_at(lo).hi.max(eval_at(hi).hi);
+            let e_lo = eval_at(lo).hi;
+            let e_hi = eval_at(hi).hi;
+            if e_lo.is_nan() || e_hi.is_nan() {
+                return None;
+            }
+            let mut term_hi = e_lo.max(e_hi);
             if q > 0.0 {
                 // Stationary point x* = (b - a) / q; if in [lo, hi], value is (b - a)^2 / (2 q).
                 let x_star_lo = (diff_lin.lo / q).next_down();
@@ -712,6 +764,9 @@ impl IntervalBoundTarget for QuadraticLogTarget {
                     let denom_lo = (2.0 * q).next_down();
                     if denom_lo > 0.0 {
                         let peak_hi = (num_sq / denom_lo).next_up();
+                        if peak_hi.is_nan() {
+                            return None;
+                        }
                         term_hi = term_hi.max(peak_hi);
                     } else {
                         return None;
@@ -753,6 +808,44 @@ pub struct SteinSosTargetSpec {
     /// Optional certified upper bounds `M_k >= E[|X|^k]` for `k = 1, 2, ...` (`abs_moment_bounds[k - 1]`).
     /// When empty, non-constant (`k >= 1`) polynomial residuals must be **exact zero** in dyadic arithmetic.
     pub abs_moment_bounds: Vec<f64>,
+}
+
+impl SteinSosTargetSpec {
+    /// Compute the canonical SHA-256 digest of this Stein-SOS target specification.
+    ///
+    /// Hashes the domain tag `"numenomics:stein-sos:target:v1"` followed by length-prefixed
+    /// canonical little-endian IEEE-754 bits (normalizing `-0.0` to `+0.0`) of
+    /// `observable_poly`, `stein_p0`, `stein_p1`, and `abs_moment_bounds`.
+    #[must_use]
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        const DOMAIN_TAG: &[u8] = b"numenomics:stein-sos:target:v1";
+        let total_f64s = self.observable_poly.len()
+            + self.stein_p0.len()
+            + self.stein_p1.len()
+            + self.abs_moment_bounds.len();
+        let mut buf = Vec::with_capacity(DOMAIN_TAG.len() + 4 * 8 + total_f64s * 8);
+        buf.extend_from_slice(DOMAIN_TAG);
+        for slice in [
+            self.observable_poly.as_slice(),
+            self.stein_p0.as_slice(),
+            self.stein_p1.as_slice(),
+            self.abs_moment_bounds.as_slice(),
+        ] {
+            let len = u64::try_from(slice.len()).unwrap_or(u64::MAX);
+            buf.extend_from_slice(&len.to_le_bytes());
+            for &v in slice {
+                let bits = if v == 0.0 {
+                    0.0_f64.to_bits()
+                } else if v.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    v.to_bits()
+                };
+                buf.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+        sha256_bytes(&buf)
+    }
 }
 
 /// Unified target specification for [`verify_proof_artifact`].
@@ -1441,16 +1534,24 @@ impl Dyadic {
     }
 
     /// Outward-rounded upper bound on `|self|` as `f64`.
-    #[allow(clippy::cast_precision_loss)]
     fn abs_to_f64_upper(&self) -> f64 {
         if self.is_zero() {
             return 0.0;
         }
+        let k = self.limbs.len().min(3);
+        let drop = self.limbs.len() - k;
         let mut val = 0.0_f64;
-        for &limb in self.limbs.iter().rev() {
+        for &limb in self.limbs[drop..].iter().rev() {
             val = (val * 4_294_967_296.0 + f64::from(limb)).next_up();
         }
-        let scaled = ldexp_upper(val, self.exp);
+        if self.limbs[..drop].iter().any(|&limb| limb != 0) {
+            val = (val + 1.0).next_up();
+        }
+        let adj_exp = i64::try_from(drop)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(32)
+            .saturating_add(i64::from(self.exp));
+        let scaled = ldexp_upper(val, adj_exp);
         if scaled.is_finite() {
             scaled
         } else {
@@ -1459,18 +1560,23 @@ impl Dyadic {
     }
 
     /// Outward-rounded lower bound on `|self|` as `f64`.
-    #[allow(clippy::cast_precision_loss)]
     fn abs_to_f64_lower(&self) -> f64 {
         if self.is_zero() {
             return 0.0;
         }
+        let k = self.limbs.len().min(3);
+        let drop = self.limbs.len() - k;
         let mut val = 0.0_f64;
-        for &limb in self.limbs.iter().rev() {
+        for &limb in self.limbs[drop..].iter().rev() {
             val = (val * 4_294_967_296.0 + f64::from(limb))
                 .next_down()
                 .max(0.0);
         }
-        let scaled = ldexp_lower(val, self.exp);
+        let adj_exp = i64::try_from(drop)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(32)
+            .saturating_add(i64::from(self.exp));
+        let scaled = ldexp_lower(val, adj_exp);
         if scaled.is_finite() {
             scaled.max(0.0)
         } else {
@@ -1501,20 +1607,42 @@ impl Dyadic {
     }
 }
 
-fn ldexp_upper(mut x: f64, mut exp: i32) -> f64 {
+fn ldexp_upper(mut x: f64, mut exp: i64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    if !x.is_finite() || exp > 2100 {
+        return f64::INFINITY;
+    }
+    if exp < -2100 {
+        return f64::from_bits(1);
+    }
     while exp > 1000 {
         x = (x * f64::from_bits(0x7E70_0000_0000_0000)).next_up(); // 2^1000
+        if !x.is_finite() {
+            return f64::INFINITY;
+        }
         exp -= 1000;
     }
     while exp < -1000 {
         x = (x * f64::from_bits(0x0170_0000_0000_0000)).next_up(); // 2^-1000
         exp += 1000;
     }
-    let factor = 2.0_f64.powi(exp);
+    #[allow(clippy::cast_possible_truncation)]
+    let factor = 2.0_f64.powi(exp as i32);
     (x * factor).next_up()
 }
 
-fn ldexp_lower(mut x: f64, mut exp: i32) -> f64 {
+fn ldexp_lower(mut x: f64, mut exp: i64) -> f64 {
+    if x <= 0.0 || exp < -2100 {
+        return 0.0;
+    }
+    if !x.is_finite() {
+        return f64::INFINITY;
+    }
+    if exp > 2100 {
+        return f64::MAX;
+    }
     while exp > 1000 {
         x = (x * f64::from_bits(0x7E70_0000_0000_0000))
             .next_down()
@@ -1525,9 +1653,13 @@ fn ldexp_lower(mut x: f64, mut exp: i32) -> f64 {
         x = (x * f64::from_bits(0x0170_0000_0000_0000))
             .next_down()
             .max(0.0); // 2^-1000
+        if x == 0.0 {
+            return 0.0;
+        }
         exp += 1000;
     }
-    let factor = 2.0_f64.powi(exp);
+    #[allow(clippy::cast_possible_truncation)]
+    let factor = 2.0_f64.powi(exp as i32);
     (x * factor).next_down().max(0.0)
 }
 
@@ -1759,6 +1891,10 @@ impl SteinSosVerifier {
             || !artifact.claimed_upper.is_finite()
             || !proof.tolerance.is_finite()
             || proof.tolerance < 0.0
+            || target
+                .abs_moment_bounds
+                .iter()
+                .any(|&m| !m.is_finite() || m < 0.0)
         {
             return Err(CertVerifyError::new(UncertifiedReason::NonFiniteInput));
         }
@@ -1883,5 +2019,238 @@ pub fn verify_to_guarantee(
     match verify_proof_artifact(artifact, target) {
         Ok(cert) => GuaranteeLevel::Certified(Box::new(cert)),
         Err(err) => GuaranteeLevel::Uncertified { reason: err.reason },
+    }
+}
+
+// ============================================================================
+// Zero-dependency pure-Rust FIPS 180-4 SHA-256 helper
+// ============================================================================
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+#[allow(clippy::many_single_char_names)]
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0_u32; 64];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            block[4 * i],
+            block[4 * i + 1],
+            block[4 * i + 2],
+            block[4 * i + 3],
+        ]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+fn sha256_bytes(mut data: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+
+    while data.len() >= 64 {
+        let mut blk = [0_u8; 64];
+        blk.copy_from_slice(&data[..64]);
+        sha256_compress(&mut state, &blk);
+        data = &data[64..];
+    }
+
+    let mut block = [0_u8; 64];
+    block[..data.len()].copy_from_slice(data);
+    block[data.len()] = 0x80;
+    if data.len() + 1 > 56 {
+        sha256_compress(&mut state, &block);
+        block = [0_u8; 64];
+    }
+    block[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    sha256_compress(&mut state, &block);
+
+    let mut out = [0_u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[4 * i..4 * (i + 1)].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dyadic_wide_mantissa_bounds_do_not_overflow() {
+        // 40-limb (1280-bit) Dyadic representing 1.0 + 2^-1200 + 2^-1248:
+        // top limb 1 at index 39 => 2^(39*32 - 1248) = 1.0;
+        // low limb 1 at index 0 => 2^-1248, plus (1 << 16) at index 1 => 2^-1200.
+        let mut limbs = vec![0_u32; 40];
+        limbs[0] = 1;
+        limbs[1] = 1 << 16;
+        limbs[39] = 1;
+        let d = Dyadic {
+            neg: false,
+            limbs,
+            exp: -1248,
+        };
+        let lo = d.abs_to_f64_lower();
+        let hi = d.abs_to_f64_upper();
+        assert!(
+            lo.is_finite() && (0.999..=1.0).contains(&lo),
+            "expected lower bound in [0.999, 1.0], got {lo}"
+        );
+        assert!(
+            hi.is_finite() && (1.0..=1.001).contains(&hi),
+            "expected upper bound in [1.0, 1.001], got {hi}"
+        );
+        assert!(lo <= hi);
+
+        // Extreme negative exponent: lower -> 0.0, nonzero upper -> smallest positive subnormal.
+        let tiny = Dyadic {
+            neg: false,
+            limbs: vec![1],
+            exp: -3000,
+        };
+        assert_eq!(tiny.abs_to_f64_lower().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(tiny.abs_to_f64_upper().to_bits(), 1_u64);
+
+        // Extreme positive exponent: lower -> f64::MAX, upper -> f64::INFINITY.
+        let huge = Dyadic {
+            neg: false,
+            limbs: vec![1],
+            exp: 3000,
+        };
+        assert_eq!(huge.abs_to_f64_lower().to_bits(), f64::MAX.to_bits());
+        assert!(huge.abs_to_f64_upper().is_infinite());
+    }
+
+    #[test]
+    fn sha256_bytes_matches_nist_vectors() {
+        let empty = sha256_bytes(b"");
+        assert_eq!(
+            empty,
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+                0x78, 0x52, 0xb8, 0x55,
+            ]
+        );
+        let abc = sha256_bytes(b"abc");
+        assert_eq!(
+            abc,
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
     }
 }
