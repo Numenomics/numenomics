@@ -992,6 +992,136 @@ fn stein_sos_verifier_rejects_unnormalizable_stein_operators() {
     );
 }
 
+#[test]
+fn interval_mul_nan_propagation_and_quadratic_overflow_regression() {
+    use numenomics_core::cert::{Interval, IntervalBoundTarget};
+
+    let inf_times_zero = Interval {
+        lo: 1.0,
+        hi: f64::INFINITY,
+    }
+    .mul(Interval::point(0.0));
+    assert!(
+        inf_times_zero.lo.is_nan() && inf_times_zero.hi.is_nan(),
+        "Interval::mul must propagate NaN to both endpoints, got {inf_times_zero:?}"
+    );
+
+    let nan_sq = Interval {
+        lo: f64::NAN,
+        hi: 2.0,
+    }
+    .sq();
+    assert!(
+        nan_sq.lo.is_nan() && nan_sq.hi.is_nan(),
+        "Interval::sq must propagate NaN to both endpoints, got {nan_sq:?}"
+    );
+
+    let nan_add = Interval {
+        lo: f64::NAN,
+        hi: 1.0,
+    }
+    .add(Interval::point(1.0));
+    assert!(nan_add.lo.is_nan() && nan_add.hi.is_nan());
+
+    let nan_sub = Interval::point(f64::INFINITY).sub(Interval::point(f64::INFINITY));
+    assert!(nan_sub.lo.is_nan() && nan_sub.hi.is_nan());
+
+    let quad = QuadraticLogTarget {
+        target_digest: [0x55_u8; 32],
+        const_term: 0.0,
+        linear: vec![f64::MAX],
+        quad_prec: vec![1.0],
+        exterior_tail_bound: 0.0,
+    };
+    assert!(
+        quad.log_target_minus_affine_upper(&[0.0], &[1.0], &[-f64::MAX], 0.0)
+            .is_none(),
+        "overflowing b - a at x = 0 on [0.0, 1.0] must return None"
+    );
+    assert!(
+        quad.log_target_minus_affine_upper(&[-1.0], &[0.0], &[-f64::MAX], 0.0)
+            .is_none(),
+        "overflowing b - a at x = 0 on [-1.0, 0.0] must return None"
+    );
+}
+
+#[test]
+fn stein_sos_canonical_digest_and_abs_moment_bounds_validation() {
+    let base = SteinSosTargetSpec {
+        target_digest: [0_u8; 32],
+        observable_poly: vec![0.0, 0.0, 1.0],
+        stein_p0: vec![0.0, -1.0],
+        stein_p1: vec![1.0],
+        abs_moment_bounds: vec![1.0, 2.0],
+    };
+    let d1 = base.canonical_digest();
+    assert_eq!(
+        d1,
+        base.canonical_digest(),
+        "canonical_digest must be deterministic"
+    );
+
+    // Normalizes -0.0 to +0.0 across all slices.
+    let neg_zero = SteinSosTargetSpec {
+        target_digest: [0xFF_u8; 32],
+        observable_poly: vec![-0.0, -0.0, 1.0],
+        stein_p0: vec![-0.0, -1.0],
+        stein_p1: vec![1.0],
+        abs_moment_bounds: vec![1.0, 2.0],
+    };
+    assert_eq!(
+        d1,
+        neg_zero.canonical_digest(),
+        "canonical_digest must normalize -0.0 to +0.0"
+    );
+
+    // Changing abs_moment_bounds must change canonical_digest.
+    let mut changed_bounds = base.clone();
+    changed_bounds.abs_moment_bounds = vec![1.0, 2.5];
+    assert_ne!(d1, changed_bounds.canonical_digest());
+
+    let mut empty_bounds = base;
+    empty_bounds.abs_moment_bounds.clear();
+    assert_ne!(d1, empty_bounds.canonical_digest());
+
+    // Valid exact-zero-residual artifact must still be rejected upfront if abs_moment_bounds
+    // contains NaN, infinity, or a negative entry.
+    let digest = [0xCF_u8; 32];
+    let artifact = UnverifiedProofArtifact {
+        target_digest: digest,
+        claimed_lower: 0.70,
+        claimed_upper: 1.30,
+        proof_kind: ProofKind::SteinSos,
+        proof_inputs: ProofInputs::SteinSos(SteinSosProofArtifact {
+            lower_proof: SteinSosSideProof {
+                g_coeffs: vec![0.0, -0.75],
+                gram_dim: 2,
+                gram_cholesky_lower: vec![0.0, 0.0, 0.0, 0.5],
+            },
+            upper_proof: SteinSosSideProof {
+                g_coeffs: vec![0.0, 1.25],
+                gram_dim: 2,
+                gram_cholesky_lower: vec![0.0, 0.0, 0.0, 0.5],
+            },
+            tolerance: 1e-12,
+        }),
+    };
+
+    for bad_bounds in [vec![f64::NAN], vec![-1.0], vec![1.0, f64::INFINITY]] {
+        let bad_target = SteinSosTargetSpec {
+            target_digest: digest,
+            observable_poly: vec![0.0, 0.0, 1.0],
+            stein_p0: vec![0.0, -1.0],
+            stein_p1: vec![1.0],
+            abs_moment_bounds: bad_bounds,
+        };
+        let err = SteinSosVerifier
+            .verify_result(&artifact, &bad_target)
+            .unwrap_err();
+        assert_eq!(err.reason, UncertifiedReason::NonFiniteInput);
+    }
+}
+
 // ============================================================================
 // 5. Type-paired InferenceResult & Column-major ChainDrawsArchive
 // ============================================================================

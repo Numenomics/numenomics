@@ -474,43 +474,51 @@ fn isokinetic_kick_from_stats(
         } else {
             let mut sum_plus_sq = 0.0_f64;
             let mut sum_minus_sq = 0.0_f64;
+            let mut perp_sq = 0.0_f64;
             for i in 0..dim {
                 let sp = u[i] + unit_force[i];
                 let sm = u[i] - unit_force[i];
+                let pj = u[i] - cos_angle * unit_force[i];
                 sum_plus_sq += sp * sp;
                 sum_minus_sq += sm * sm;
+                perp_sq += pj * pj;
             }
             let a_half = 0.25 * sum_plus_sq;
             let b_half = 0.25 * sum_minus_sq;
-            if a_half <= 0.0 || b_half <= 0.0 {
-                return f64::NAN;
-            }
-            let eta_start = 0.5 * (a_half / b_half).ln();
-            let eta_prime = eta_start + delta;
-            if !eta_start.is_finite()
-                || !eta_prime.is_finite()
-                || eta_start.abs() > MAX_KICK_RAPIDITY
-                || eta_prime.abs() > MAX_KICK_RAPIDITY
-            {
-                return f64::NAN;
-            }
-            let log_d = log_add_exp(a_half.ln() + delta, b_half.ln() - delta);
-            let c_prime = eta_prime.tanh();
-            let s_prime = 1.0 / eta_prime.cosh();
-            let mut perp_sq = 0.0_f64;
-            for i in 0..dim {
-                let pj = u[i] - cos_angle * unit_force[i];
-                perp_sq += pj * pj;
-            }
             let perp_norm = perp_sq.sqrt();
-            if !perp_norm.is_finite() || perp_norm <= 0.0 {
+            if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
                 return f64::NAN;
             }
-            let scale_perp = s_prime / perp_norm;
-            for i in 0..dim {
-                u[i] = scale_perp * (u[i] - cos_angle * unit_force[i]) + c_prime * unit_force[i];
+            if perp_norm <= 1e-15 || a_half <= 0.0 || b_half <= 0.0 {
+                if cos_angle >= 0.0 {
+                    u.copy_from_slice(unit_force);
+                    delta
+                } else {
+                    for i in 0..dim {
+                        u[i] = -unit_force[i];
+                    }
+                    -delta
+                }
+            } else {
+                let eta_start = 0.5 * (a_half / b_half).ln();
+                let eta_prime = eta_start + delta;
+                if !eta_start.is_finite()
+                    || !eta_prime.is_finite()
+                    || eta_start.abs() > MAX_KICK_RAPIDITY
+                    || eta_prime.abs() > MAX_KICK_RAPIDITY
+                {
+                    return f64::NAN;
+                }
+                let log_d = log_add_exp(a_half.ln() + delta, b_half.ln() - delta);
+                let c_prime = eta_prime.tanh();
+                let s_prime = 1.0 / eta_prime.cosh();
+                let scale_perp = s_prime / perp_norm;
+                for i in 0..dim {
+                    u[i] =
+                        scale_perp * (u[i] - cos_angle * unit_force[i]) + c_prime * unit_force[i];
+                }
+                log_d
             }
-            log_d
         };
         let u_norm = norm_sq_slice(u).sqrt();
         if !u_norm.is_finite() || u_norm == 0.0 {
@@ -632,49 +640,64 @@ fn isokinetic_kick_from_stats(
         let b_half = 0.25 * (((sm0 + sm1) + (sm2 + sm3)) + smt);
         let perp_norm = (((pp0 + pp1) + (pp2 + pp3)) + ppt).sqrt();
 
-        if a_half <= 0.0 || b_half <= 0.0 || !perp_norm.is_finite() || perp_norm <= 0.0 {
+        if !a_half.is_finite() || !b_half.is_finite() || !perp_norm.is_finite() {
             return f64::NAN;
         }
-        let eta_start = 0.5 * (a_half / b_half).ln();
-        let eta_prime = eta_start + delta;
-        if !eta_start.is_finite()
-            || !eta_prime.is_finite()
-            || eta_start.abs() > MAX_KICK_RAPIDITY
-            || eta_prime.abs() > MAX_KICK_RAPIDITY
-        {
-            return f64::NAN;
+        if perp_norm <= 1e-15 || a_half <= 0.0 || b_half <= 0.0 {
+            if cos_angle >= 0.0 {
+                u.copy_from_slice(unit_force);
+                (delta, norm_sq_slice(u))
+            } else {
+                let mut u_sq = 0.0_f64;
+                for (uj, &ej) in u.iter_mut().zip(unit_force.iter()) {
+                    let v = -ej;
+                    *uj = v;
+                    u_sq += v * v;
+                }
+                (-delta, u_sq)
+            }
+        } else {
+            let eta_start = 0.5 * (a_half / b_half).ln();
+            let eta_prime = eta_start + delta;
+            if !eta_start.is_finite()
+                || !eta_prime.is_finite()
+                || eta_start.abs() > MAX_KICK_RAPIDITY
+                || eta_prime.abs() > MAX_KICK_RAPIDITY
+            {
+                return f64::NAN;
+            }
+            let log_d = log_add_exp(a_half.ln() + delta, b_half.ln() - delta);
+            let c_prime = eta_prime.tanh();
+            let s_prime = 1.0 / eta_prime.cosh();
+            let scale_perp = s_prime / perp_norm;
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s3 = 0.0_f64;
+            let (u_c, u_r) = u.as_chunks_mut::<4>();
+            let (e_c, e_r) = unit_force.as_chunks::<4>();
+            for (xu, xe) in u_c.iter_mut().zip(e_c) {
+                let v0 = scale_perp * (xu[0] - cos_angle * xe[0]) + c_prime * xe[0];
+                let v1 = scale_perp * (xu[1] - cos_angle * xe[1]) + c_prime * xe[1];
+                let v2 = scale_perp * (xu[2] - cos_angle * xe[2]) + c_prime * xe[2];
+                let v3 = scale_perp * (xu[3] - cos_angle * xe[3]) + c_prime * xe[3];
+                xu[0] = v0;
+                xu[1] = v1;
+                xu[2] = v2;
+                xu[3] = v3;
+                s0 += v0 * v0;
+                s1 += v1 * v1;
+                s2 += v2 * v2;
+                s3 += v3 * v3;
+            }
+            let mut st = 0.0_f64;
+            for (uj, &ej) in u_r.iter_mut().zip(e_r) {
+                let v = scale_perp * (*uj - cos_angle * ej) + c_prime * ej;
+                *uj = v;
+                st += v * v;
+            }
+            (log_d, ((s0 + s1) + (s2 + s3)) + st)
         }
-        let log_d = log_add_exp(a_half.ln() + delta, b_half.ln() - delta);
-        let c_prime = eta_prime.tanh();
-        let s_prime = 1.0 / eta_prime.cosh();
-        let scale_perp = s_prime / perp_norm;
-        let mut s0 = 0.0_f64;
-        let mut s1 = 0.0_f64;
-        let mut s2 = 0.0_f64;
-        let mut s3 = 0.0_f64;
-        let (u_c, u_r) = u.as_chunks_mut::<4>();
-        let (e_c, e_r) = unit_force.as_chunks::<4>();
-        for (xu, xe) in u_c.iter_mut().zip(e_c) {
-            let v0 = scale_perp * (xu[0] - cos_angle * xe[0]) + c_prime * xe[0];
-            let v1 = scale_perp * (xu[1] - cos_angle * xe[1]) + c_prime * xe[1];
-            let v2 = scale_perp * (xu[2] - cos_angle * xe[2]) + c_prime * xe[2];
-            let v3 = scale_perp * (xu[3] - cos_angle * xe[3]) + c_prime * xe[3];
-            xu[0] = v0;
-            xu[1] = v1;
-            xu[2] = v2;
-            xu[3] = v3;
-            s0 += v0 * v0;
-            s1 += v1 * v1;
-            s2 += v2 * v2;
-            s3 += v3 * v3;
-        }
-        let mut st = 0.0_f64;
-        for (uj, &ej) in u_r.iter_mut().zip(e_r) {
-            let v = scale_perp * (*uj - cos_angle * ej) + c_prime * ej;
-            *uj = v;
-            st += v * v;
-        }
-        (log_d, ((s0 + s1) + (s2 + s3)) + st)
     };
 
     // Renormalize u onto S^{d-1} to suppress floating-point drift.
@@ -4040,5 +4063,69 @@ mod tests {
             log_j20.is_nan(),
             "vectorized delta=50 kick must also return NaN (divergent), got {log_j20}"
         );
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn test_collinear_pole_kick_smooth_limit_for_delta_gt_one() {
+        let delta = 5.0_f64;
+        for dim in [4_usize, 20_usize] {
+            let raw: Vec<f64> = (0..dim).map(|i| (i + 1) as f64).collect();
+            let norm = norm_sq_slice(&raw).sqrt();
+            let e: Vec<f64> = raw.iter().map(|&v| v / norm).collect();
+            let force: Vec<f64> = e.iter().map(|&v| 2.5 * v).collect();
+            let force_sq = norm_sq_slice(&force);
+            let force_norm = force_sq.sqrt();
+            let d_minus_1 = (dim - 1) as f64;
+            let eps = (delta * d_minus_1) / force_norm;
+
+            // u = +e: fixed point +e with log_jac = -(d - 1) * delta.
+            let mut u_pos = e.clone();
+            let mut unit_force = vec![0.0; dim];
+            let dot_pos = dot_slice(&force, &u_pos);
+            let log_j_pos = isokinetic_kick_from_stats(
+                &mut u_pos,
+                &force,
+                &mut unit_force,
+                force_sq,
+                dot_pos,
+                eps,
+            );
+            let expected_pos = -d_minus_1 * delta;
+            assert!(
+                (log_j_pos - expected_pos).abs() < 1e-12,
+                "dim={dim} +e: expected {expected_pos}, got {log_j_pos}"
+            );
+            for (i, (&got, &want)) in u_pos.iter().zip(e.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-12,
+                    "dim={dim} +e coord {i}: expected {want}, got {got}"
+                );
+            }
+
+            // u = -e: fixed point -e with log_jac = +(d - 1) * delta.
+            let mut u_neg: Vec<f64> = e.iter().map(|&v| -v).collect();
+            let dot_neg = dot_slice(&force, &u_neg);
+            let log_j_neg = isokinetic_kick_from_stats(
+                &mut u_neg,
+                &force,
+                &mut unit_force,
+                force_sq,
+                dot_neg,
+                eps,
+            );
+            let expected_neg = d_minus_1 * delta;
+            assert!(
+                (log_j_neg - expected_neg).abs() < 1e-12,
+                "dim={dim} -e: expected {expected_neg}, got {log_j_neg}"
+            );
+            for (i, (&got, &want)) in u_neg.iter().zip(e.iter()).enumerate() {
+                assert!(
+                    (got + want).abs() < 1e-12,
+                    "dim={dim} -e coord {i}: expected {}, got {got}",
+                    -want
+                );
+            }
+        }
     }
 }
