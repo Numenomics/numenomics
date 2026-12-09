@@ -86,7 +86,16 @@ pub(crate) fn log_density_from_vals<T: Real>(
         }
         FactorKind::Exponential => {
             let (x, lam) = (a(0), a(1));
-            lam.ln() - lam * x
+            if x.lower() < 0.0 {
+                if T::is_enclosure() {
+                    return Err(IrError::InvalidInterval(
+                        "exponential outcome interval reaches below 0".into(),
+                    ));
+                }
+                c(f64::NEG_INFINITY)
+            } else {
+                lam.ln() - lam * x
+            }
         }
         FactorKind::Poisson { k } => {
             let lam = a(0);

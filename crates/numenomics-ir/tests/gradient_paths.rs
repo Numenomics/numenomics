@@ -454,6 +454,30 @@ fn new_families_match_closed_forms_and_all_semantics() {
         let val = g.eval_log_density(&pt).unwrap();
         assert!(enc.contains(val), "{val} not in {enc:?}");
     }
+    // Exponential enforces nonnegative outcomes on unconstrained coordinates and intervals.
+    let mut exp_g = FactorGraph::new();
+    let ex = exp_g
+        .add_block("x", VarType::Continuous, &[], false)
+        .unwrap();
+    exp_g
+        .add_factor(
+            "e",
+            FactorKind::Exponential,
+            &[exp_g.var(ex, 0), Expr::c(1.5)],
+        )
+        .unwrap();
+    let mut eg = [9.0];
+    assert_eq!(exp_g.eval_log_density(&[-0.5]).unwrap(), f64::NEG_INFINITY);
+    assert_eq!(
+        exp_g.eval_log_density_grad(&[-0.5], &mut eg).unwrap(),
+        f64::NEG_INFINITY
+    );
+    assert_eq!(eg, [0.0]);
+    assert!(
+        exp_g
+            .eval_interval_enclosure(&[Interval::new(-0.1, 0.5).unwrap()])
+            .is_err()
+    );
 }
 
 #[test]

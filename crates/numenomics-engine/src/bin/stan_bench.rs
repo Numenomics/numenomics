@@ -182,7 +182,11 @@ fn run(cli: &CliArgs) -> Result<BenchOutput, String> {
             let wall_time_s = t0.elapsed().as_secs_f64();
             let completed = outcome.is_completed();
             let res = outcome.result();
-            let draws_unconstrained = res.draws.clone();
+            let draws_unconstrained = if res.full_draws.is_empty() {
+                res.draws.clone()
+            } else {
+                res.full_draws.clone()
+            };
             let draws_constrained = session
                 .constrain_draws(&draws_unconstrained)
                 .map_err(|e| format!("constrain draws: {e}"))?;

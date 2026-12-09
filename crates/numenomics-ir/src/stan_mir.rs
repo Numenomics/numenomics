@@ -1934,6 +1934,19 @@ fn lpdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
     Some(lpdf_sum(name, base, arity, v))
 }
 
+/// Static non-negativity proof for expression-form `exponential_lpdf` outcomes.
+fn expr_nonnegative(e: &Expr) -> bool {
+    use crate::graph::BinOp;
+    match e {
+        Expr::Const(v) => v.is_finite() && *v >= 0.0,
+        Expr::Un(UnOp::Exp | UnOp::Square | UnOp::Sqrt | UnOp::Softplus | UnOp::Sigmoid, _) => true,
+        Expr::Bin(BinOp::Add | BinOp::Mul | BinOp::Div, l, r) => {
+            expr_nonnegative(l) && expr_nonnegative(r)
+        }
+        _ => false,
+    }
+}
+
 /// Body of [`lpdf_expr`] for a recognized family `base` of the given arity.
 fn lpdf_sum(name: &str, base: &str, arity: usize, v: &[Tensor]) -> IrResult<Tensor> {
     if v.len() != arity {
@@ -1942,6 +1955,11 @@ fn lpdf_sum(name: &str, base: &str, arity: usize, v: &[Tensor]) -> IrResult<Tens
     let len = v.iter().map(Tensor::numel).max().unwrap_or(1);
     if v.iter().any(|t| t.numel() != 1 && t.numel() != len) {
         return Err(IrError::Data(format!("{name}: mismatched argument sizes")));
+    }
+    if base == "exponential" && (0..len).any(|i| !expr_nonnegative(&bcast(&v[0], i))) {
+        return Err(unsupported(format!(
+            "{name}: outcome is not statically nonnegative"
+        )));
     }
     let c = Expr::c;
     let lg = |e: Expr| e.apply(UnOp::Lgamma);
@@ -2562,7 +2580,11 @@ mod tests {
                 v(&[0, 1, 2]),
                 ln_normal(x.ln(), a, b) - x.ln(),
             ),
-            ("exponential_lpdf", v(&[0, 2]), b.ln() - b * x),
+            (
+                "exponential_lpdf",
+                vec![Tensor::scalar(Expr::c(x), false), scalar_slot(2)],
+                b.ln() - b * x,
+            ),
             (
                 "gamma_lpdf",
                 v(&[0, 3, 2]),
@@ -2592,8 +2614,16 @@ mod tests {
         let got = at(&stanlib("normal_lpdf", &[y, scalar_slot(1), scalar_slot(2)]).unwrap());
         let want: f64 = [0.1, -0.4, 2.0].iter().map(|&y| ln_normal(y, a, b)).sum();
         assert!((got - want).abs() < 1e-13);
-        // Wrong arity stays an honest error; unknown families stay unsupported.
+        // Wrong arity, unverified exponential support, and unknown families stay errors.
         assert!(stanlib("normal_lpdf", &v(&[0, 1])).is_err());
+        assert!(stanlib("exponential_lpdf", &v(&[0, 2])).is_err());
+        assert!(
+            stanlib(
+                "exponential_lpdf",
+                &[Tensor::scalar(Expr::c(-0.5), false), scalar_slot(2)]
+            )
+            .is_err()
+        );
         assert!(stanlib("weibull_lpdf", &v(&[0, 1, 2])).is_err());
     }
 
