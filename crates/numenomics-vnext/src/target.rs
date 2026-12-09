@@ -1,0 +1,585 @@
+//! The single target contract of the vNext engines.
+//!
+//! A [`Target`] is a log-density on unconstrained `R^d` (Lebesgue reference measure) with an
+//! exact gradient, evaluable concurrently through `&self`. `-inf` means *outside the
+//! support* (a valid zero-density rejection); evaluation faults (`NaN`, IR domain errors)
+//! are also reported as `-inf` and counted, so no transition ever accepts a faulty state.
+//!
+//! Adapters connect every input kind of the dispatcher:
+//! * [`GraphTarget`] — a `numenomics-ir` [`FactorGraph`] (the reduced marginal of a
+//!   `CompiledModelPlan`), including mixed continuous/discrete graphs via [`MixedTarget`].
+//! * [`FnTarget`] — closures (opaque user models, tests).
+//! * [`SyncOracleTarget`] — any `numenomics-core` [`SyncOracle`] (e.g. `BridgeStan`).
+//! * [`TargetEvaluator`] — the reverse direction, exposing a [`Target`] as a
+//!   `numenomics-core` [`GradEvaluator`] so `numenomics-algo` kernels (pooled `BdLr`-NUTS,
+//!   MAMS) run unchanged on vNext targets.
+
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use numenomics_core::oracle::{
+    DensityEvaluator, EvalOutcome, GradEvaluator, NormalizationProvenance, OracleError, SyncOracle,
+};
+use numenomics_ir::graph::FactorGraph;
+use numenomics_ir::schema::VarType;
+
+/// Log-density target on unconstrained coordinates.
+pub trait Target: Send + Sync {
+    /// Dimension `d`.
+    fn dim(&self) -> usize;
+    /// `ln p(x)` (`-inf` outside the support or on a fault).
+    fn log_density(&self, x: &[f64]) -> f64;
+    /// `ln p(x)` and its gradient written to `grad` (`-inf` outside the support).
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64;
+    /// Normalization provenance of `ln p` (gates evidence claims).
+    fn normalization(&self) -> NormalizationProvenance {
+        NormalizationProvenance::Unknown
+    }
+    /// Coordinate names.
+    fn param_names(&self) -> Vec<String> {
+        (0..self.dim()).map(|i| format!("x[{}]", i + 1)).collect()
+    }
+}
+
+impl<T: Target + ?Sized> Target for &T {
+    fn dim(&self) -> usize {
+        (**self).dim()
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        (**self).log_density(x)
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        (**self).log_density_grad(x, grad)
+    }
+    fn normalization(&self) -> NormalizationProvenance {
+        (**self).normalization()
+    }
+    fn param_names(&self) -> Vec<String> {
+        (**self).param_names()
+    }
+}
+
+impl<T: Target + ?Sized> Target for Arc<T> {
+    fn dim(&self) -> usize {
+        (**self).dim()
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        (**self).log_density(x)
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        (**self).log_density_grad(x, grad)
+    }
+    fn normalization(&self) -> NormalizationProvenance {
+        (**self).normalization()
+    }
+    fn param_names(&self) -> Vec<String> {
+        (**self).param_names()
+    }
+}
+
+/// Kind of a discrete coordinate of a [`MixedTarget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscreteKind {
+    /// Ordered integer in `[lo, hi]` (lattice moves with persistent momentum).
+    Ordinal {
+        /// Smallest value.
+        lo: i64,
+        /// Largest value.
+        hi: i64,
+    },
+    /// Unordered category in `0..k`.
+    Categorical {
+        /// Number of categories.
+        k: usize,
+    },
+}
+
+impl DiscreteKind {
+    /// Support values.
+    pub fn values(&self) -> Vec<i64> {
+        match *self {
+            Self::Ordinal { lo, hi } => (lo..=hi).collect(),
+            Self::Categorical { k } => (0..k as i64).collect(),
+        }
+    }
+}
+
+/// Mixed continuous / discrete target with reference measure Lebesgue x counting.
+pub trait MixedTarget: Send + Sync {
+    /// Continuous dimension.
+    fn n_continuous(&self) -> usize;
+    /// Discrete coordinates.
+    fn discrete(&self) -> Vec<DiscreteKind>;
+    /// `ln p(x, k)`.
+    fn log_density_mixed(&self, x: &[f64], k: &[i64]) -> f64;
+    /// `ln p(x, k)` with gradient in `x`.
+    fn log_density_grad_mixed(&self, x: &[f64], k: &[i64], grad: &mut [f64]) -> f64;
+}
+
+/// Thread-safe evaluation counters (gradient and value calls).
+#[derive(Debug, Default)]
+pub struct EvalCounter {
+    values: AtomicU64,
+    grads: AtomicU64,
+    faults: AtomicU64,
+}
+
+impl EvalCounter {
+    /// New zeroed counter.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Record one value evaluation.
+    pub fn value(&self) {
+        self.values.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Record one gradient evaluation.
+    pub fn grad(&self) {
+        self.grads.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Record one evaluation fault (NaN / domain error mapped to `-inf`).
+    pub fn fault(&self) {
+        self.faults.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Value evaluations so far.
+    pub fn n_values(&self) -> u64 {
+        self.values.load(Ordering::Relaxed)
+    }
+    /// Gradient evaluations so far.
+    pub fn n_grads(&self) -> u64 {
+        self.grads.load(Ordering::Relaxed)
+    }
+    /// Faults so far.
+    pub fn n_faults(&self) -> u64 {
+        self.faults.load(Ordering::Relaxed)
+    }
+    /// Total evaluations (values + gradients) — the unit of `UserContract::budget_evals`.
+    pub fn total(&self) -> u64 {
+        self.n_values() + self.n_grads()
+    }
+}
+
+/// A [`Target`] wrapper that counts evaluations against a shared [`EvalCounter`].
+pub struct Counted<'a, T: ?Sized> {
+    inner: &'a T,
+    counter: &'a EvalCounter,
+}
+
+impl<T: ?Sized> core::fmt::Debug for Counted<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Counted")
+            .field("counter", &self.counter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, T: ?Sized> Counted<'a, T> {
+    /// Wrap `inner`.
+    pub const fn new(inner: &'a T, counter: &'a EvalCounter) -> Self {
+        Self { inner, counter }
+    }
+}
+
+impl<T: MixedTarget + ?Sized> MixedTarget for Counted<'_, T> {
+    fn n_continuous(&self) -> usize {
+        self.inner.n_continuous()
+    }
+    fn discrete(&self) -> Vec<DiscreteKind> {
+        self.inner.discrete()
+    }
+    fn log_density_mixed(&self, x: &[f64], k: &[i64]) -> f64 {
+        self.counter.value();
+        let v = self.inner.log_density_mixed(x, k);
+        if v.is_nan() {
+            self.counter.fault();
+            return f64::NEG_INFINITY;
+        }
+        v
+    }
+    fn log_density_grad_mixed(&self, x: &[f64], k: &[i64], grad: &mut [f64]) -> f64 {
+        self.counter.grad();
+        let v = self.inner.log_density_grad_mixed(x, k, grad);
+        if v.is_nan() || (v.is_finite() && grad.iter().any(|g| !g.is_finite())) {
+            self.counter.fault();
+            return f64::NEG_INFINITY;
+        }
+        v
+    }
+}
+
+impl<T: Target + ?Sized> Target for Counted<'_, T> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        self.counter.value();
+        let v = self.inner.log_density(x);
+        if v.is_nan() {
+            self.counter.fault();
+            return f64::NEG_INFINITY;
+        }
+        v
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.counter.grad();
+        let v = self.inner.log_density_grad(x, grad);
+        if v.is_nan() || (v.is_finite() && grad.iter().any(|g| !g.is_finite())) {
+            self.counter.fault();
+            return f64::NEG_INFINITY;
+        }
+        v
+    }
+    fn normalization(&self) -> NormalizationProvenance {
+        self.inner.normalization()
+    }
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names()
+    }
+}
+
+/// Closure-backed target (opaque models and tests).
+pub struct FnTarget<F, G> {
+    dim: usize,
+    f: F,
+    g: G,
+    normalization: NormalizationProvenance,
+}
+
+impl<F, G> core::fmt::Debug for FnTarget<F, G> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FnTarget")
+            .field("dim", &self.dim)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F, G> FnTarget<F, G>
+where
+    F: Fn(&[f64]) -> f64 + Send + Sync,
+    G: Fn(&[f64], &mut [f64]) -> f64 + Send + Sync,
+{
+    /// `f(x) = ln p(x)`, `g(x, grad) = ln p(x)` filling `grad`.
+    pub const fn new(dim: usize, f: F, g: G) -> Self {
+        Self {
+            dim,
+            f,
+            g,
+            normalization: NormalizationProvenance::Unknown,
+        }
+    }
+
+    /// Declare the normalization provenance (e.g. `Exact` for normalized test targets).
+    #[must_use]
+    pub fn with_normalization(mut self, n: NormalizationProvenance) -> Self {
+        self.normalization = n;
+        self
+    }
+}
+
+impl<F, G> Target for FnTarget<F, G>
+where
+    F: Fn(&[f64]) -> f64 + Send + Sync,
+    G: Fn(&[f64], &mut [f64]) -> f64 + Send + Sync,
+{
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let v = (self.f)(x);
+        if v.is_nan() { f64::NEG_INFINITY } else { v }
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let v = (self.g)(x, grad);
+        if v.is_nan() { f64::NEG_INFINITY } else { v }
+    }
+    fn normalization(&self) -> NormalizationProvenance {
+        self.normalization.clone()
+    }
+}
+
+/// [`FactorGraph`]-backed target (exact forward-mode gradients from the IR).
+#[derive(Clone, Debug)]
+pub struct GraphTarget {
+    graph: Arc<FactorGraph>,
+    disc: Vec<i64>,
+}
+
+impl GraphTarget {
+    /// Wrap a graph; remaining discrete variables (if any) are held at the lower end of
+    /// their support for the [`Target`] view (use [`MixedTarget`] to sample them).
+    pub fn new(graph: Arc<FactorGraph>) -> Self {
+        let disc = default_discrete(&graph);
+        Self { graph, disc }
+    }
+
+    /// Hold the discrete variables at `disc`.
+    #[must_use]
+    pub fn with_discrete(mut self, disc: Vec<i64>) -> Self {
+        self.disc = disc;
+        self
+    }
+
+    /// Underlying graph.
+    pub fn graph(&self) -> &FactorGraph {
+        &self.graph
+    }
+
+    /// Shared graph handle.
+    pub fn graph_arc(&self) -> Arc<FactorGraph> {
+        Arc::clone(&self.graph)
+    }
+}
+
+fn default_discrete(g: &FactorGraph) -> Vec<i64> {
+    let mut disc = vec![0; g.n_discrete()];
+    for b in g.blocks() {
+        if let (Some(o), VarType::Ordinal { lo, .. }) = (b.disc_offset, &b.ty) {
+            for d in &mut disc[o..o + b.con_dim] {
+                *d = *lo;
+            }
+        }
+    }
+    disc
+}
+
+fn sanitize(v: &Result<f64, numenomics_ir::IrError>) -> f64 {
+    match *v {
+        Ok(x) if x.is_nan() || x == f64::INFINITY => f64::NEG_INFINITY,
+        Ok(x) => x,
+        Err(_) => f64::NEG_INFINITY,
+    }
+}
+
+impl Target for GraphTarget {
+    fn dim(&self) -> usize {
+        self.graph.dim()
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        sanitize(&self.graph.eval_log_density_mixed(x, &self.disc))
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let v = sanitize(&self.graph.eval_log_density_grad_mixed(x, &self.disc, grad));
+        if v.is_finite() && grad.iter().any(|g| !g.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        v
+    }
+    fn normalization(&self) -> NormalizationProvenance {
+        if self.graph.has_opaque() {
+            NormalizationProvenance::Unknown
+        } else {
+            NormalizationProvenance::Exact
+        }
+    }
+    fn param_names(&self) -> Vec<String> {
+        self.graph.coord_names()
+    }
+}
+
+impl MixedTarget for GraphTarget {
+    fn n_continuous(&self) -> usize {
+        self.graph.dim()
+    }
+    fn discrete(&self) -> Vec<DiscreteKind> {
+        let mut out = vec![DiscreteKind::Categorical { k: 1 }; self.graph.n_discrete()];
+        for b in self.graph.blocks() {
+            if let Some(o) = b.disc_offset {
+                let kind = match b.ty {
+                    VarType::Ordinal { lo, hi } => DiscreteKind::Ordinal { lo, hi },
+                    VarType::Categorical { k } => DiscreteKind::Categorical { k },
+                    _ => continue,
+                };
+                for slot in &mut out[o..o + b.con_dim] {
+                    *slot = kind;
+                }
+            }
+        }
+        out
+    }
+    fn log_density_mixed(&self, x: &[f64], k: &[i64]) -> f64 {
+        sanitize(&self.graph.eval_log_density_mixed(x, k))
+    }
+    fn log_density_grad_mixed(&self, x: &[f64], k: &[i64], grad: &mut [f64]) -> f64 {
+        if x.is_empty() {
+            return self.log_density_mixed(x, k);
+        }
+        let v = sanitize(&self.graph.eval_log_density_grad_mixed(x, k, grad));
+        if v.is_finite() && grad.iter().any(|g| !g.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        v
+    }
+}
+
+/// Exposes a [`Target`] as a `numenomics-core` [`GradEvaluator`] (for `numenomics-algo`).
+pub struct TargetEvaluator<'a> {
+    target: &'a dyn Target,
+}
+
+impl core::fmt::Debug for TargetEvaluator<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TargetEvaluator")
+            .field("dim", &self.target.dim())
+            .finish()
+    }
+}
+
+impl<'a> TargetEvaluator<'a> {
+    /// Wrap a target.
+    pub const fn new(target: &'a dyn Target) -> Self {
+        Self { target }
+    }
+}
+
+fn outcome(v: f64) -> EvalOutcome<f64> {
+    if v.is_finite() {
+        EvalOutcome::Finite(v)
+    } else {
+        EvalOutcome::OutsideSupport
+    }
+}
+
+impl DensityEvaluator for TargetEvaluator<'_> {
+    fn dim(&self) -> usize {
+        self.target.dim()
+    }
+    fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+        if theta.len() != self.target.dim() {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.target.dim(),
+                actual: theta.len(),
+            });
+        }
+        Ok(outcome(self.target.log_density(theta)))
+    }
+}
+
+impl GradEvaluator for TargetEvaluator<'_> {
+    fn log_density_grad(
+        &mut self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        if theta.len() != self.target.dim() || grad_out.len() != theta.len() {
+            return Err(OracleError::DimensionMismatch {
+                expected: self.target.dim(),
+                actual: theta.len(),
+            });
+        }
+        Ok(outcome(self.target.log_density_grad(theta, grad_out)))
+    }
+}
+
+/// Adapter from any `numenomics-core` [`SyncOracle`] to a [`Target`]: worker evaluators are
+/// pooled behind a mutex-guarded free list so concurrent particles each check out their
+/// own evaluator (independent parallel dispatch requires `ConcurrentWorkers` affinity,
+/// which `SyncOracle` certifies).
+pub struct SyncOracleTarget<O: SyncOracle> {
+    oracle: O,
+    dim: usize,
+    pool: Mutex<Vec<O::WorkerEvaluator>>,
+    normalization: NormalizationProvenance,
+}
+
+impl<O: SyncOracle> core::fmt::Debug for SyncOracleTarget<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SyncOracleTarget")
+            .field("dim", &self.dim)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<O> SyncOracleTarget<O>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator + Send,
+{
+    /// Wrap a thread-safe oracle.
+    pub fn new(oracle: O) -> Self {
+        let d = oracle.descriptor();
+        let normalization = d
+            .kind
+            .density_semantics()
+            .map_or(NormalizationProvenance::Unknown, |s| {
+                s.normalization.clone()
+            });
+        Self {
+            dim: d.dim,
+            oracle,
+            pool: Mutex::new(Vec::new()),
+            normalization,
+        }
+    }
+
+    fn with_eval<R>(&self, f: impl FnOnce(&mut O::WorkerEvaluator) -> R) -> Option<R> {
+        let popped = self.pool.lock().ok().and_then(|mut p| p.pop());
+        let mut ev = match popped {
+            Some(e) => e,
+            None => self.oracle.spawn_worker_evaluator().ok()?,
+        };
+        let r = f(&mut ev);
+        if let Ok(mut p) = self.pool.lock() {
+            p.push(ev);
+        }
+        Some(r)
+    }
+}
+
+impl<O> Target for SyncOracleTarget<O>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator + Send,
+{
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        match self.with_eval(|e| e.log_density(x)) {
+            Some(Ok(EvalOutcome::Finite(v))) if v.is_finite() => v,
+            _ => f64::NEG_INFINITY,
+        }
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        match self.with_eval(|e| e.log_density_grad(x, grad)) {
+            Some(Ok(EvalOutcome::Finite(v))) if v.is_finite() => v,
+            _ => f64::NEG_INFINITY,
+        }
+    }
+    fn normalization(&self) -> NormalizationProvenance {
+        self.normalization.clone()
+    }
+}
+
+/// Fixed-discrete view of a [`MixedTarget`] as a continuous [`Target`].
+pub struct Conditioned<'a> {
+    inner: &'a dyn MixedTarget,
+    disc: Vec<i64>,
+}
+
+impl core::fmt::Debug for Conditioned<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Conditioned")
+            .field("disc", &self.disc)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Conditioned<'a> {
+    /// Condition on `disc`.
+    pub fn new(inner: &'a dyn MixedTarget, disc: Vec<i64>) -> Self {
+        Self { inner, disc }
+    }
+}
+
+impl Target for Conditioned<'_> {
+    fn dim(&self) -> usize {
+        self.inner.n_continuous()
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        self.inner.log_density_mixed(x, &self.disc)
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.inner.log_density_grad_mixed(x, &self.disc, grad)
+    }
+}

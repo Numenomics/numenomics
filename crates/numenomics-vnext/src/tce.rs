@@ -1,0 +1,820 @@
+//! Thermodynamic Continuation Engine (TCE) — the Ensemble Engine of vNext.
+//!
+//! One deep entry point, [`run_tce`], turns a [`Target`] plus the user's prices into
+//! evidence and draws:
+//!
+//! 1. **Reference** `q0`: multi-path Pathfinder ([`PATHFINDER_PATHS`] overdispersed paths,
+//!    one Gaussian per distinct basin) plus the defensive `t_3` on their hull (weight
+//!    `alpha`), or a caller-supplied normalized proposal.
+//! 2. **Depth law**: a pilot Depth-1 IS pass measures the thermodynamic length
+//!    `Lambda ~ sd_q0(ln w)`; [`optimal_tempering_step`] returns `T`. `T = 0` keeps Depth-1
+//!    IS (unless the Pareto `k_hat` gate fails) and reports a **fresh** production batch
+//!    (the pilot weights that selected `T = 0` never enter the estimate), `T >= 1` runs
+//!    waste-free tempered SMC: an adaptive pilot ladder at CESS fraction `1 / (1 + u*)`,
+//!    then frozen production passes on independent **islands** (unbiased `Z`: the mean of
+//!    island estimates, valid only when every island reached `beta = 1`).
+//! 3. **StateGraph**: island stage increments become GLS edges over the rungs (holonomy
+//!    `chi^2` across islands), and MBAR pools every rung's samples for `ln Z`.
+//! 4. **Stationary continuation** with the free-width kernel law (ChEES vs pooled NUTS,
+//!    optional MAMS) until ESS `>= n_req` and nested R-hat is on target. Its few seeds carry
+//!    no mode masses, so its draws replace the ensemble's only after they reproduce the
+//!    ensemble's first two moments ([`Readout`]).
+//! 5. Optional **T0** `L`-lag coupled HMC (unbiased expectations + TV bound).
+
+pub mod cdo;
+pub mod coupled;
+pub mod hmc;
+pub mod pathfinder;
+pub mod poe;
+pub mod proposal;
+pub mod smc;
+pub mod stationary;
+pub mod surrogate;
+
+use std::sync::Arc;
+
+use numenomics_core::rng::PhaseDomain;
+use serde::{Deserialize, Serialize};
+
+use crate::error::VNextError;
+use crate::laws::{
+    HardwareProfile, KernelCostModel, RequestedTier, TemperingStep, UserContract, WidthDecision,
+    optimal_tempering_step, optimal_warmup_length, select_width_and_kernel,
+};
+use crate::num::{logsumexp, mean, norm_quantile, normalize_log_weights, variance};
+use crate::sampling::{self, StreamTag};
+use crate::state_graph::{GlsSolution, MbarSolution, StateGraph, mbar};
+use crate::target::{Counted, EvalCounter, Target};
+use crate::tce::coupled::{CoupledConfig, CoupledResult, run_coupled};
+use crate::tce::hmc::{Metric, QUARTER_PERIOD};
+use crate::tce::pathfinder::{PathfinderConfig, multipath_reference};
+use crate::tce::proposal::Proposal;
+use crate::tce::smc::{IsRun, SmcRun, SmcSettings, StageParams, depth1_is, depth1_is_in, smc_pass};
+use crate::tce::stationary::{StationaryConfig, StationaryOutput, run_stationary};
+
+/// TCE configuration: prices, hardware, and optional overrides.
+#[derive(Clone)]
+pub struct TceConfig {
+    /// User prices.
+    pub contract: UserContract,
+    /// Measured hardware cost curve.
+    pub hardware: HardwareProfile,
+    /// Optional normalized reference `q0` (else Pathfinder + defensive mixture).
+    pub q0: Option<Arc<dyn Proposal>>,
+    /// Optional initial point for Pathfinder.
+    pub init: Option<Vec<f64>>,
+    /// Force the number of temperatures (`Some(0)` = Depth-1 IS; testing / expert use).
+    pub force_depth: Option<usize>,
+    /// Run the stationary continuation.
+    pub stationary: bool,
+    /// Use the MAMS slot in the stationary continuation.
+    pub use_mams: bool,
+    /// Run `L`-lag coupled HMC (implied by `RequestedTier::T0`).
+    pub coupled: bool,
+}
+
+impl core::fmt::Debug for TceConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TceConfig")
+            .field("contract", &self.contract)
+            .field("force_depth", &self.force_depth)
+            .field("stationary", &self.stationary)
+            .field("coupled", &self.coupled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TceConfig {
+    /// Defaults: Pathfinder reference, stationary continuation on, coupling iff `T0`.
+    pub fn new(contract: UserContract, hardware: HardwareProfile) -> Self {
+        let coupled = contract.target_tier == RequestedTier::T0;
+        Self {
+            contract,
+            hardware,
+            q0: None,
+            init: None,
+            force_depth: None,
+            stationary: true,
+            use_mams: false,
+            coupled,
+        }
+    }
+}
+
+/// Source of the public draws and moments of a [`TceOutput`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Readout {
+    /// Resampled fresh production Depth-1 IS batch (`T = 0`).
+    ImportanceSampling,
+    /// Frozen-ladder SMC ensemble pooled over the islands (`T >= 1`).
+    Smc,
+    /// Stationary continuation: either it converged and its chains reproduced the
+    /// ensemble's moments (`stationary_consistent == Some(true)`), or no valid ensemble
+    /// existed to check against (`Some(false)`; mode masses unverified).
+    Stationary,
+}
+
+/// TCE output.
+#[derive(Debug)]
+pub struct TceOutput {
+    /// `ln Z` (log of the unbiased island-mean `Z`, or the production Depth-1 IS batch).
+    /// An evidence estimate only when [`Self::evidence_complete`].
+    pub log_z: f64,
+    /// Every scheduled production island reached `beta = 1` (always `true` at depth 0).
+    pub evidence_complete: bool,
+    /// Standard error of `ln Z` (max of island spread and GLS).
+    pub log_z_se: f64,
+    /// Tempering law output.
+    pub tempering: TemperingStep,
+    /// Width/kernel decision.
+    pub width: Option<WidthDecision>,
+    /// Pilot Depth-1 IS batch (selects the depth; never reported).
+    pub pilot_is: IsRun,
+    /// Fresh production Depth-1 IS batch (depth 0 only): the reported `ln Z` and draws.
+    pub production_is: Option<IsRun>,
+    /// Pareto `k_hat` of the pilot IS weights.
+    pub pilot_k_hat: Option<f64>,
+    /// Frozen production SMC runs (one per island; empty at depth 0).
+    pub smc_runs: Vec<SmcRun>,
+    /// Frozen ladder.
+    pub ladder: Vec<StageParams>,
+    /// MBAR over rungs (first island).
+    pub mbar: Option<MbarSolution>,
+    /// GLS StateGraph over rungs (all islands).
+    pub gls: Option<GlsSolution>,
+    /// Stationary continuation.
+    pub stationary: Option<StationaryOutput>,
+    /// Coupled HMC (T0).
+    pub coupled: Option<CoupledResult>,
+    /// Equally weighted posterior draws (from [`Self::readout`]).
+    pub draws: Vec<Vec<f64>>,
+    /// Source of `draws`, `mean` and `var`.
+    pub readout: Readout,
+    /// Stationary continuation converged **and** its pool matched the ensemble's moments
+    /// (`None` if no stationary draws).
+    pub stationary_consistent: Option<bool>,
+    /// Posterior mean (Rao–Blackwellized where available).
+    pub mean: Vec<f64>,
+    /// Posterior variance.
+    pub var: Vec<f64>,
+    /// Total target evaluations.
+    pub n_evals: u64,
+    /// Every phase finished within budget.
+    pub completed: bool,
+    /// Positive-weight single-ancestor collapses across islands (handled by continuation).
+    pub n_collapse: usize,
+}
+
+/// Build the reference `q0`: the caller's, or Pathfinder's Gaussian in the defensive mixture.
+/// Waste-free chain length `P` (Dau & Chopin 2022): `N = M P` particles from `M` resampled
+/// ancestors. Quantities a mutation chain cannot change (which mode a particle sits in)
+/// carry the ancestor variance `~ 1 / M`, so `P` is kept short; four quarter-period HMC
+/// steps decorrelate within a mode, and the CESS adaptation still sees `N` particles.
+pub const WASTE_FREE_STEPS: usize = 4;
+
+/// Pathfinder paths of the TCE reference: enough overdispersed starts that each basin
+/// holding a fifth of the starts is found with probability `1 - 0.8^4 ~ 0.6`, at 4x the
+/// cost of one path (the reference is a few percent of the budget).
+pub const PATHFINDER_PATHS: usize = 4;
+
+fn reference(target: &dyn Target, cfg: &TceConfig) -> Result<Arc<dyn Proposal>, VNextError> {
+    if let Some(q) = &cfg.q0 {
+        return Ok(Arc::clone(q));
+    }
+    let q = multipath_reference(
+        target,
+        cfg.init.as_deref(),
+        &PathfinderConfig {
+            max_evals: cfg.contract.budget_evals / 20,
+            seed: cfg.contract.seed,
+        },
+        PATHFINDER_PATHS,
+        cfg.contract.alpha,
+    )?;
+    Ok(Arc::new(q))
+}
+
+fn resample_draws(xs: &[Vec<f64>], lw: &[f64], n: usize, seed: u64) -> Vec<Vec<f64>> {
+    if xs.is_empty() || !lw.iter().any(|w| w.is_finite()) {
+        return Vec::new();
+    }
+    let w = normalize_log_weights(lw);
+    let mut rng = sampling::stream(
+        seed,
+        PhaseDomain::Resampling,
+        0,
+        StreamTag::Resample,
+        u64::MAX >> 16,
+    );
+    sampling::systematic_resample(&mut rng, &w, n)
+        .into_iter()
+        .map(|i| xs[i].clone())
+        .collect()
+}
+
+/// Centered two-pass mean and sample variance of elementwise products `u[k] * v[k]`
+/// (`S34`: avoids catastrophic cancellation of one-pass `s2 - s1 * m`).
+fn cross_product_mean_var(u: &[f64], v: &[f64]) -> (f64, f64) {
+    let n = u.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let m = u.iter().zip(v).map(|(&ui, &vi)| ui * vi).sum::<f64>() / n as f64;
+    let var = if n > 1 {
+        u.iter()
+            .zip(v)
+            .map(|(&ui, &vi)| (ui * vi - m).powi(2))
+            .sum::<f64>()
+            / (n - 1) as f64
+    } else {
+        0.0
+    };
+    (m, var)
+}
+
+/// Two-sample consistency gate between the reference ensemble `a` (effective size `n_a`)
+/// and the stationary pool `b` (effective size `n_b`), Bonferroni over all tests at level
+/// `alpha`.
+///
+/// Compares:
+/// 1. Coordinate-wise 1st and 2nd moments (`2 d` tests).
+/// 2. All standardized pairwise cross-products `z_i * z_j` for `i < j` (`d (d - 1) / 2`
+///    tests across all dimensions), deterministically separating opposite-corner or
+///    covariance-mismatch mode drops even when embedded in high-dimensional nuisance
+///    coordinates (`S4`).
+/// 3. `M = 16` deterministic Philox multi-scale Random Fourier Features `cos(w^T z)` and
+///    `sin(w^T z)` (`2 M` tests), separating arbitrary higher-order joint mode drops.
+fn moments_agree(
+    a: &[Vec<f64>],
+    n_a: f64,
+    b: &[Vec<f64>],
+    n_b: f64,
+    alpha: f64,
+    seed: u64,
+) -> bool {
+    let d = a.first().map_or(0, Vec::len);
+    if d == 0 || a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let size = |n: f64, len: usize| {
+        if n.is_finite() && n >= 1.0 {
+            n
+        } else {
+            len as f64
+        }
+    };
+    let (n_a, n_b) = (size(n_a, a.len()), size(n_b, b.len()));
+
+    // Precompute column-major standardized coordinates for zero-allocation pair loops.
+    let mut za_cols: Vec<Vec<f64>> = Vec::with_capacity(d);
+    let mut zb_cols: Vec<Vec<f64>> = Vec::with_capacity(d);
+    for j in 0..d {
+        let col_a: Vec<f64> = a.iter().map(|x| x[j]).collect();
+        let m = mean(&col_a);
+        let sd = variance(&col_a).sqrt();
+        let inv = if sd > 1e-12 { 1.0 / sd } else { 1.0 };
+        za_cols.push(col_a.into_iter().map(|v| (v - m) * inv).collect());
+        zb_cols.push(b.iter().map(|x| (x[j] - m) * inv).collect());
+    }
+
+    let n_cross = d.saturating_mul(d.saturating_sub(1)) / 2;
+    let n_rff = 16usize;
+    let n_tests = (2 * d + n_cross + 2 * n_rff).max(1);
+    let z = norm_quantile(1.0 - alpha / (2.0 * n_tests as f64));
+    let test_pair = |fa: &[f64], fb: &[f64]| -> bool {
+        let v = variance(fa).max(variance(fb));
+        (mean(fa) - mean(fb)).abs() <= z * (v / n_a + v / n_b).sqrt()
+    };
+
+    // 1. Coordinate-wise 1st and 2nd moments.
+    for j in 0..d {
+        for p in [1, 2] {
+            let fa: Vec<f64> = a.iter().map(|x| x[j].powi(p)).collect();
+            let fb: Vec<f64> = b.iter().map(|x| x[j].powi(p)).collect();
+            if !test_pair(&fa, &fb) {
+                return false;
+            }
+        }
+    }
+
+    // 2. All pairwise standardized cross-products z_i * z_j (zero dimension cutoff).
+    for i in 0..d {
+        let ua = &za_cols[i];
+        let ub = &zb_cols[i];
+        for j in (i + 1)..d {
+            let (ma, va) = cross_product_mean_var(ua, &za_cols[j]);
+            let (mb, vb) = cross_product_mean_var(ub, &zb_cols[j]);
+            let v = va.max(vb);
+            if (ma - mb).abs() > z * (v / n_a + v / n_b).sqrt() {
+                return false;
+            }
+        }
+    }
+
+    // 3. Deterministic multi-scale Random Fourier Features (cos / sin) over standardized space.
+    let mut rng = sampling::stream(
+        seed,
+        PhaseDomain::Resampling,
+        0,
+        StreamTag::Fit,
+        0x5246_4631,
+    );
+    let scales = [0.5_f64, 1.0, 2.0];
+    let inv_sqrt_d = 1.0 / (d as f64).sqrt();
+    for r in 0..n_rff {
+        let scale = scales[r % scales.len()] * inv_sqrt_d;
+        let w: Vec<f64> = (0..d).map(|_| scale * rng.normal_f64()).collect();
+        let dots_a: Vec<f64> = (0..a.len())
+            .map(|t| (0..d).map(|j| w[j] * za_cols[j][t]).sum::<f64>())
+            .collect();
+        let dots_b: Vec<f64> = (0..b.len())
+            .map(|t| (0..d).map(|j| w[j] * zb_cols[j][t]).sum::<f64>())
+            .collect();
+        let ca: Vec<f64> = dots_a.iter().map(|t| t.cos()).collect();
+        let cb: Vec<f64> = dots_b.iter().map(|t| t.cos()).collect();
+        if !test_pair(&ca, &cb) {
+            return false;
+        }
+        let sa: Vec<f64> = dots_a.iter().map(|t| t.sin()).collect();
+        let sb: Vec<f64> = dots_b.iter().map(|t| t.sin()).collect();
+        if !test_pair(&sa, &sb) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn moments(xs: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>) {
+    let d = xs.first().map_or(0, Vec::len);
+    let col = |j: usize| xs.iter().map(|x| x[j]).collect::<Vec<f64>>();
+    (
+        (0..d).map(|j| mean(&col(j))).collect(),
+        (0..d).map(|j| variance(&col(j))).collect(),
+    )
+}
+
+/// Run the TCE.
+///
+/// # Errors
+/// [`VNextError::InvalidInput`] for invalid prices; [`VNextError::NoFinitePoint`] if no
+/// finite starting point exists; propagated numerical errors.
+#[allow(clippy::too_many_lines)]
+pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextError> {
+    cfg.contract.validate()?;
+    let counter = EvalCounter::new();
+    let tgt = Counted::new(target, &counter);
+    let d = target.dim();
+    let n_req = cfg.contract.n_req();
+    let seed = cfg.contract.seed;
+    let q0 = reference(&tgt, cfg)?;
+
+    // Waste-free layout N = M P >= n_req: short chains, many ancestors (at least one lane
+    // per free parallel slot). See [`WASTE_FREE_STEPS`].
+    let (w_free, _) = cfg
+        .hardware
+        .free_width(cfg.contract.memory_bytes)
+        .unwrap_or((1, 1.0));
+    let steps_per_lane = WASTE_FREE_STEPS;
+    let lanes = n_req.div_ceil(steps_per_lane).max(w_free).max(2);
+    let n_particles = lanes * steps_per_lane;
+
+    // Pilot Depth-1 IS: selects the depth only (its weights never enter a reported estimate).
+    let pilot_is = depth1_is_in(&tgt, q0.as_ref(), n_particles, seed, PhaseDomain::Pilot);
+    let finite: Vec<f64> = pilot_is
+        .log_weights
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    let var_lw = if finite.len() > 1 {
+        variance(&finite)
+    } else {
+        f64::INFINITY
+    };
+    let psis = numenomics_diag::psis::compute_hz_psis(
+        &pilot_is.log_weights,
+        numenomics_diag::psis::TiedWeightsPolicy::Undefined,
+    );
+    let pilot_k_hat = psis.k_hat;
+    let c_batch = cfg.hardware.cost(lanes).unwrap_or(1.0);
+    let l_typ = (QUARTER_PERIOD * (d.max(1) as f64).powf(0.25)).ceil();
+    let tempering = optimal_tempering_step(
+        c_batch,
+        (steps_per_lane - 1) as f64 * l_typ * c_batch,
+        cfg.contract.var_budget(),
+        n_particles,
+        var_lw.min(f64::MAX).sqrt(),
+    );
+    let k_gate = 0.5_f64.min(1.0 - 1.0 / (n_particles as f64).log10().max(1.0 + f64::EPSILON));
+    let is_ok = matches!(pilot_k_hat, Some(k) if k < k_gate) && var_lw.is_finite();
+    let depth = cfg
+        .force_depth
+        .unwrap_or(if tempering.n_temperatures == 0 && is_ok {
+            0
+        } else {
+            tempering.n_temperatures.max(1)
+        });
+    let budget = cfg.contract.budget_evals;
+    let mut completed = true;
+    let mut smc_runs = Vec::new();
+    let mut ladder = Vec::new();
+    let mut mbar_sol = None;
+    let mut gls = None;
+    let mut n_collapse = 0;
+    let mut production_is = None;
+    let mut evidence_complete = true;
+    // Effective size of the ensemble's mode masses.
+    let n_eff_ensemble;
+    let (log_z, log_z_se, mut draws) = if depth == 0 {
+        // Fresh production batch on disjoint substreams sized from remaining budget
+        // independently of pilot weights, so its weight mean remains unbiased for Z.
+        let remaining = budget.saturating_sub(counter.total() as usize);
+        let prod_n = n_particles.min(remaining);
+        if prod_n < 2 {
+            evidence_complete = false;
+            completed = false;
+            n_eff_ensemble = 0.0;
+            (f64::NAN, f64::NAN, Vec::new())
+        } else {
+            let prod = depth1_is(&tgt, q0.as_ref(), prod_n, seed);
+            let has_finite =
+                prod.log_z.is_finite() && prod.log_weights.iter().any(|w| w.is_finite());
+            if has_finite {
+                let draws = resample_draws(&prod.draws, &prod.log_weights, prod_n, seed);
+                n_eff_ensemble = prod.ess;
+                evidence_complete = true;
+                if prod_n < n_particles {
+                    completed = false;
+                }
+                let out = (prod.log_z, prod.log_z_se, draws);
+                production_is = Some(prod);
+                out
+            } else {
+                evidence_complete = false;
+                completed = false;
+                n_eff_ensemble = 0.0;
+                let out = (prod.log_z, prod.log_z_se, Vec::new());
+                production_is = Some(prod);
+                out
+            }
+        }
+    } else {
+        let settings = SmcSettings {
+            lanes,
+            steps_per_lane,
+            cess_fraction: tempering.cess_fraction,
+            seed,
+            max_evals: budget.saturating_sub(counter.total() as usize),
+        };
+        let (frozen, pilot) = smc_pass(&tgt, q0.as_ref(), &settings, None, 0);
+        completed &= pilot.reached_beta_one;
+        ladder = frozen;
+        // Islands: at least two independent frozen passes (holonomy needs a cycle).
+        let islands = 2usize;
+        for i in 0..islands {
+            let s = SmcSettings {
+                max_evals: budget.saturating_sub(counter.total() as usize),
+                ..settings
+            };
+            let (_, run) = smc_pass(&tgt, q0.as_ref(), &s, Some(&ladder), i as u64 + 1);
+            completed &= run.reached_beta_one;
+            evidence_complete &= run.reached_beta_one;
+            n_collapse += run.n_collapse;
+            smc_runs.push(run);
+        }
+        let lz: Vec<f64> = smc_runs.iter().map(|r| r.log_z).collect();
+        let log_z = logsumexp(&lz) - (lz.len() as f64).ln();
+        let rel: Vec<f64> = lz.iter().map(|l| (l - log_z).exp()).collect();
+        let island_se = (variance(&rel) / rel.len() as f64).sqrt();
+        // StateGraph over rungs 0..T.
+        let t = ladder.len();
+        let mut g = StateGraph::new(t + 1);
+        g.anchor(0, 0.0);
+        for run in &smc_runs {
+            for (s, st) in run.stages.iter().enumerate() {
+                let cess = st.cess_fraction.max(f64::MIN_POSITIVE);
+                g.add_edge(
+                    s,
+                    s + 1,
+                    st.log_increment,
+                    (1.0 / cess - 1.0).max(0.0) / n_particles as f64 + f64::EPSILON,
+                );
+            }
+        }
+        gls = g.solve().ok();
+        // MBAR over the first island's rungs.
+        if let Some(run) = smc_runs.first() {
+            let betas: Vec<f64> = std::iter::once(0.0)
+                .chain(ladder.iter().map(|p| p.beta))
+                .collect();
+            let pooled: Vec<(f64, f64)> = run.stage_samples.iter().flatten().copied().collect();
+            let counts: Vec<usize> = run.stage_samples.iter().map(Vec::len).collect();
+            let log_q: Vec<Vec<f64>> = betas
+                .iter()
+                .map(|b| {
+                    pooled
+                        .iter()
+                        .map(|(lq, a)| if *b == 0.0 { *lq } else { lq + b * a })
+                        .collect()
+                })
+                .collect();
+            if betas.len() == counts.len() {
+                mbar_sol = mbar(&log_q, &counts, 0.0).ok();
+            }
+        }
+        let gls_se = gls
+            .as_ref()
+            .map_or(0.0, |s| s.se.get(t).copied().unwrap_or(0.0));
+        let draws: Vec<Vec<f64>> = smc_runs
+            .iter()
+            .flat_map(|r| r.particles.iter().map(|p| p.x.clone()))
+            .collect();
+        // Mode membership is fixed along a waste-free chain: one unit per resampled ancestor.
+        n_eff_ensemble = (lanes * smc_runs.len()) as f64;
+        (log_z, island_se.max(gls_se), draws)
+    };
+
+    // Stationary continuation.
+    let mut width = None;
+    let mut stationary = None;
+    if cfg.stationary && !draws.is_empty() && counter.total() < budget as u64 {
+        let model = KernelCostModel::prior(d, n_req);
+        let dec = select_width_and_kernel(&cfg.hardware, &cfg.contract, &model).ok();
+        let chains = dec.as_ref().map_or(4, |w| w.width).max(4);
+        let superchains = (chains / 2).clamp(2, 4);
+        let inits: Vec<Vec<f64>> = (0..superchains)
+            .map(|k| draws[(k * draws.len()) / superchains].clone())
+            .collect();
+        let scfg = StationaryConfig {
+            kernel: dec
+                .as_ref()
+                .map_or(crate::laws::StationaryKernel::PooledNuts, |w| w.kernel),
+            use_mams: cfg.use_mams,
+            chains,
+            superchains,
+            n_req,
+            n_warmup: optimal_warmup_length(d, n_req).max(50),
+            batch_draws: n_req.div_ceil(chains).max(50),
+            max_evals: (budget as u64).saturating_sub(counter.total()),
+            seed: seed ^ 0x5747_4154,
+        };
+        let out = run_stationary(&tgt, &inits, &scfg)?;
+        completed &= out.converged;
+        width = dec;
+        stationary = Some(out);
+    }
+
+    // T0: coupled HMC.
+    let mut coupled = None;
+    if cfg.coupled && counter.total() < budget as u64 {
+        let (eps, metric) = match (&stationary, ladder.last()) {
+            (_, Some(p)) => (p.eps, p.metric.clone()),
+            (Some(s), None) if s.step_size.is_finite() => (s.step_size, Metric::identity(d)),
+            _ => (0.5 / (d.max(1) as f64).powf(0.25), Metric::identity(d)),
+        };
+        let n_steps = (QUARTER_PERIOD / eps).ceil().max(1.0) as usize;
+        let n_pairs = lanes.max(16);
+        // Pilot pairs measure meeting times; k = 90% quantile, m = 10 k (Jacob et al. 2020).
+        let pilot_cfg = CoupledConfig::from_kernel(
+            eps,
+            n_steps,
+            metric.clone(),
+            1,
+            1,
+            n_pairs / 4 + 2,
+            seed ^ 0xC0,
+        );
+        let pilot = run_coupled(&tgt, q0.as_ref(), &pilot_cfg);
+        let mut taus = pilot.meeting_times.clone();
+        taus.sort_unstable();
+        let k = taus
+            .get((taus.len() * 9) / 10)
+            .copied()
+            .unwrap_or(pilot_cfg.max_iters / 10)
+            .max(1);
+        let lag = (k / 2).max(1);
+        let ccfg = CoupledConfig::from_kernel(eps, n_steps, metric, lag, k, n_pairs, seed ^ 0xC1);
+        let res = run_coupled(&tgt, q0.as_ref(), &ccfg);
+        completed &= res.complete();
+        coupled = Some(res);
+    }
+
+    // Public readout. The stationary chains start from a handful of ensemble rows, so their
+    // pooled draws carry the seed allocation unless the chains crossed between basins; they
+    // replace the ensemble (which carries the mode masses) only once they reproduce its
+    // moments. Without a valid ensemble (islands below beta = 1) nothing can be checked.
+    let ensemble_valid = evidence_complete;
+    let mut readout = if depth == 0 {
+        Readout::ImportanceSampling
+    } else {
+        Readout::Smc
+    };
+    let mut stationary_consistent = None;
+    if let Some(s) = &stationary {
+        let pooled = s.pooled();
+        if !pooled.is_empty() {
+            // Convergence first: with ESS >= n_req the consistency test has power (stuck
+            // chains have a bulk ESS of a few units, so their wide error bar would "agree").
+            let ok = ensemble_valid
+                && s.converged
+                && moments_agree(
+                    &draws,
+                    n_eff_ensemble,
+                    &pooled,
+                    s.convergence.ess_bulk,
+                    cfg.contract.alpha,
+                    seed,
+                );
+            stationary_consistent = Some(ok);
+            if ok || !ensemble_valid {
+                readout = Readout::Stationary;
+                draws = pooled;
+            }
+        }
+    }
+    let (mean_v, var_v) = match &stationary {
+        Some(s) if readout == Readout::Stationary && s.rb.n > 0 => (s.rb.mean(), s.rb.var()),
+        _ if draws.is_empty() => (vec![f64::NAN; d], vec![f64::NAN; d]),
+        _ => moments(&draws),
+    };
+    let n_evals = counter.total();
+    completed &= n_evals <= budget as u64;
+    Ok(TceOutput {
+        log_z,
+        evidence_complete,
+        log_z_se,
+        tempering,
+        width,
+        pilot_is,
+        production_is,
+        pilot_k_hat,
+        smc_runs,
+        ladder,
+        mbar: mbar_sol,
+        gls,
+        stationary,
+        coupled,
+        draws,
+        readout,
+        stationary_consistent,
+        mean: mean_v,
+        var: var_v,
+        n_evals,
+        completed,
+        n_collapse,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moments_agree;
+
+    fn split(n: usize, frac_plus: f64) -> Vec<Vec<f64>> {
+        let n_plus = (frac_plus * n as f64).round() as usize;
+        (0..n)
+            .map(|i| {
+                let m = if i < n_plus { 5.0 } else { -5.0 };
+                vec![
+                    m + 0.3 * (i as f64 * 0.7).sin(),
+                    0.3 * (i as f64 * 1.3).cos(),
+                ]
+            })
+            .collect()
+    }
+
+    /// S4: chains stuck in the seeds' basin do not reproduce the ensemble's mode masses.
+    #[test]
+    fn stationary_readout_needs_the_ensemble_mode_masses() {
+        let ens = split(400, 0.7);
+        assert!(moments_agree(
+            &ens,
+            200.0,
+            &split(400, 0.7),
+            400.0,
+            0.05,
+            42
+        ));
+        assert!(moments_agree(
+            &ens,
+            200.0,
+            &split(400, 0.68),
+            400.0,
+            0.05,
+            42
+        ));
+        // All chains seeded in the + basin, or seeds split 2:2.
+        assert!(!moments_agree(
+            &ens,
+            200.0,
+            &split(400, 1.0),
+            400.0,
+            0.05,
+            42
+        ));
+        assert!(!moments_agree(
+            &ens,
+            200.0,
+            &split(400, 0.5),
+            400.0,
+            0.05,
+            42
+        ));
+    }
+
+    /// S4 (R2): four-corner square ensemble vs two-opposite-corner stationary pool have
+    /// identical coordinate-wise 1st and 2nd moments, yet must be rejected.
+    #[test]
+    fn moments_agree_catches_dropped_opposite_square_corners() {
+        let corners_4 = [(-4.0, -4.0), (-4.0, 4.0), (4.0, -4.0), (4.0, 4.0)];
+        let corners_2 = [(-4.0, -4.0), (4.0, 4.0)];
+        let make = |pts: &[(f64, f64)], n: usize| -> Vec<Vec<f64>> {
+            (0..n)
+                .map(|i| {
+                    let (cx, cy) = pts[i % pts.len()];
+                    vec![
+                        cx + 0.1 * (i as f64 * 0.7).sin(),
+                        cy + 0.1 * (i as f64 * 1.1).cos(),
+                    ]
+                })
+                .collect()
+        };
+        let ens = make(&corners_4, 400);
+        let good = make(&corners_4, 400);
+        let dropped = make(&corners_2, 400);
+        assert!(moments_agree(&ens, 200.0, &good, 400.0, 0.05, 99));
+        assert!(!moments_agree(&ens, 200.0, &dropped, 400.0, 0.05, 99));
+    }
+
+    /// S4 (R3): opposite-corner mode drop embedded in 126 Gaussian nuisance coordinates
+    /// (`d = 128`) must still be rejected by full pairwise coverage.
+    #[test]
+    fn moments_agree_catches_opposite_corners_in_128d_nuisance() {
+        let corners_4 = [(-4.0, -4.0), (-4.0, 4.0), (4.0, -4.0), (4.0, 4.0)];
+        let corners_2 = [(-4.0, -4.0), (4.0, 4.0)];
+        let d = 128usize;
+        let make = |pts: &[(f64, f64)], n: usize, seed_tag: u64| -> Vec<Vec<f64>> {
+            let mut rng = crate::sampling::stream(
+                seed_tag,
+                numenomics_core::rng::PhaseDomain::Production,
+                0,
+                crate::sampling::StreamTag::Fit,
+                0,
+            );
+            (0..n)
+                .map(|i| {
+                    let (cx, cy) = pts[i % pts.len()];
+                    let mut v = vec![0.0; d];
+                    v[0] = cx + 0.1 * rng.normal_f64();
+                    v[1] = cy + 0.1 * rng.normal_f64();
+                    for slot in &mut v[2..] {
+                        *slot = rng.normal_f64();
+                    }
+                    v
+                })
+                .collect()
+        };
+        let ens = make(&corners_4, 400, 1001);
+        let good = make(&corners_4, 400, 1002);
+        let dropped = make(&corners_2, 400, 1003);
+        assert!(moments_agree(&ens, 200.0, &good, 400.0, 0.05, 99));
+        assert!(!moments_agree(&ens, 200.0, &dropped, 400.0, 0.05, 99));
+    }
+
+    /// S34 / S37: centered two-pass cross-product variance must recover exact `1e-18`
+    /// variance on products `1 +/- 1e-9` (whereas one-pass `s2 - s1*m` loses it to
+    /// cancellation), rejecting a `1e-8` shift that an inflated one-pass tolerance accepted.
+    #[test]
+    fn moments_agree_two_pass_cross_product_variance_avoids_cancellation() {
+        let u: Vec<f64> = (0..200)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let v: Vec<f64> = (0..200)
+            .map(|i| {
+                let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let d = if (i / 2) % 2 == 0 { 1e-9 } else { -1e-9 };
+                s + d
+            })
+            .collect();
+        let (m, var) = super::cross_product_mean_var(&u, &v);
+        assert!((m - 1.0).abs() < 1e-15, "mean={m}");
+        let expected_var = 200.0 / 199.0 * 1e-18;
+        assert!(
+            (var - expected_var).abs() < 1e-22,
+            "S34/S37: centered two-pass var={var:e}, expected {expected_var:e}"
+        );
+        // Also verify `moments_agree` accepts a 1e-11 shift and rejects a 1e-8 shift:
+        let make = |n: usize, shift: f64| -> Vec<Vec<f64>> {
+            (0..n)
+                .map(|i| {
+                    let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    let delta = if (i / 2) % 2 == 0 { 1e-9 } else { -1e-9 };
+                    vec![s, s + delta + s * shift]
+                })
+                .collect()
+        };
+        let a = make(200, 0.0);
+        assert!(moments_agree(&a, 200.0, &make(200, 1e-11), 200.0, 0.05, 34));
+        assert!(!moments_agree(&a, 200.0, &make(200, 1e-8), 200.0, 0.05, 34));
+    }
+}

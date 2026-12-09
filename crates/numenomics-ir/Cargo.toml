@@ -1,0 +1,30 @@
+[package]
+name = "numenomics-ir"
+description = "Numenomics Cascade vNext factor-graph IR: typed variables, four evaluation semantics (value, gradient, Taylor jet, outward-rounded interval), stanc3 MIR L0/L1/L2 lifter, exact Wiener first-passage series with Girsanov drift collapse, and the Stage-0 exact-elimination planner (portable to wasm32)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+# `faer` accelerates large f64 dense Cholesky factorizations (hoisted Gaussian blocks).
+# Without it the crate uses its own generic Cholesky; both builds are WASM-clean
+# (zero OS threads, filesystem, sockets, or `std::time`).
+default = ["faer"]
+faer = ["dep:faer"]
+
+[dependencies]
+numenomics-core = { path = "../numenomics-core" }
+faer = { workspace = true, optional = true }
+serde.workspace = true
+# Exact (round-trip) float parsing of Stan JSON data.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

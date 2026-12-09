@@ -1,0 +1,26 @@
+{
+  "inputs": {
+    "N": { "type": "int", "dimensions": 0 },
+    "n": { "type": "int", "dimensions": 0 },
+    "id": { "type": "int", "dimensions": 1 },
+    "rt": { "type": "real", "dimensions": 1 },
+    "dec": { "type": "int", "dimensions": 1 },
+    "y": { "type": "real", "dimensions": 1 },
+    "drift_log": { "type": "int", "dimensions": 0 }
+  },
+  "parameters": {
+    "alpha": { "type": "real", "dimensions": 1 },
+    "tau": { "type": "real", "dimensions": 1 },
+    "z": { "type": "real", "dimensions": 2 },
+    "beta0": { "type": "real", "dimensions": 0 },
+    "beta": { "type": "real", "dimensions": 1 },
+    "sigma": { "type": "real", "dimensions": 0 }
+  },
+  "transformed parameters": { "u": { "type": "real", "dimensions": 2 } },
+  "generated quantities": {},
+  "functions": [ "diag_pre_multiply", "exp", "sum", "to_vector" ],
+  "distributions": [
+    "normal_lupdf", "std_normal_lupdf", "student_t_lupdf", "wiener_lupdf"
+  ],
+  "included_files": []
+}

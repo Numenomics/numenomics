@@ -1,0 +1,658 @@
+//! Dataset-local `LC2ST` calibration testing and finite-sample Split-Conformal credible set
+//! calibration (`numenomics-sbi::calibration`).
+
+#![allow(
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::needless_range_loop,
+    clippy::cast_precision_loss
+)]
+
+use core::f64::consts::TAU;
+
+use faer::linalg::solvers::Solve;
+use faer::{Mat, Side};
+use numenomics_core::rng::{PhaseDomain, Substream};
+use serde::{Deserialize, Serialize};
+
+use crate::SbiError;
+use crate::nn::sigmoid;
+
+/// Summary calibration report attached to every [`crate::adapter::SbiAmortizedResult`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibrationReport {
+    /// Local `LC2ST` discrepancy statistic evaluated strictly at `y_obs`.
+    pub lc2st_stat: f64,
+    /// Exact permutation $p$-value of `LC2ST` at `y_obs`.
+    pub lc2st_p_value: f64,
+    /// Significance threshold used to decide `lc2st_passed`.
+    pub lc2st_alpha: f64,
+    /// `true` iff `lc2st_p_value >= lc2st_alpha`.
+    pub lc2st_passed: bool,
+    /// Split-conformal nonconformity threshold `q_{1 - alpha}`.
+    pub conformal_threshold: f64,
+    /// Nominal miscoverage level `alpha` in `(0, 1)`.
+    pub conformal_alpha: f64,
+    /// Number of exchangeable held-out calibration pairs `n`.
+    pub n_calibration: usize,
+    /// Mean proper log score `E[log q(theta | y)]` on the held-out calibration set (`None` if unavailable).
+    pub proper_log_score: Option<f64>,
+    /// Sharpness metric (e.g. empirical volume / acceptance fraction under reference measure; smaller is sharper).
+    pub sharpness_volume: Option<f64>,
+}
+
+// ============================================================================
+// Amortized Local Classifier Two-Sample Test (LC2ST)
+// ============================================================================
+
+/// Configuration for [`Lc2stTest`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lc2stConfig {
+    /// Number of nonlinear Random Fourier Features (RFF) in the classifier basis.
+    pub n_rff: usize,
+    /// RBF kernel bandwidth multiplier for RFF (in standardized `(y, theta)` coordinates).
+    pub rff_bandwidth: f64,
+    /// L2 ridge regularization penalty on classifier weights.
+    pub l2_reg: f64,
+    /// Maximum Newton-IRLS iterations per classifier fit.
+    pub max_newton_iters: usize,
+    /// Number of conditional pair-swap permutations for exact $p$-value calibration.
+    pub n_permutations: usize,
+    /// Significance level `alpha` (default `0.05`).
+    pub alpha: f64,
+    /// Deterministic Philox root seed.
+    pub seed: u64,
+}
+
+impl Default for Lc2stConfig {
+    fn default() -> Self {
+        Self {
+            n_rff: 32,
+            rff_bandwidth: 1.0,
+            l2_reg: 1e-2,
+            max_newton_iters: 12,
+            n_permutations: 100,
+            alpha: 0.05,
+            seed: 2026,
+        }
+    }
+}
+
+/// Output of evaluating [`Lc2stTest`] strictly locally at `y_obs`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lc2stResult {
+    /// Local discrepancy statistic `T(y_obs) = mean_m (p_hat(1 | y_obs, theta_m) - 0.5)^2`.
+    pub statistic: f64,
+    /// Exact permutation $p$-value `(1 + #{T_null >= T_obs}) / (1 + n_permutations)`.
+    pub p_value: f64,
+    /// Mean of null permutation statistics.
+    pub null_mean: f64,
+    /// 95th percentile of null permutation statistics.
+    pub null_q95: f64,
+    /// `true` iff `p_value >= alpha` (no statistically significant local miscalibration detected).
+    pub passed: bool,
+}
+
+/// Amortized Local Classifier Two-Sample Test (`LC2ST`, Linhart et al. 2023).
+///
+/// Fits a nonlinear Random-Fourier-Feature + quadratic-basis L2-regularized logistic classifier
+/// distinguishing joint pairs `(y_i, theta_true_i)` (class 1) from amortized posterior pairs
+/// `(y_i, theta_post_i)` (class 0), then evaluates calibrated local discrepancy and exact
+/// pair-swap permutation $p$-values strictly at `y_obs`.
+#[derive(Clone, Debug)]
+pub struct Lc2stTest {
+    config: Lc2stConfig,
+    d_y: usize,
+    d_theta: usize,
+    mean_x: Vec<f64>,
+    sd_x: Vec<f64>,
+    /// RFF projection matrix `[n_rff, d_y + d_theta]`.
+    rff_w: Vec<f64>,
+    /// RFF phase offsets `[n_rff]`.
+    rff_b: Vec<f64>,
+    /// Fitted classifier weight vector `[feature_dim]`.
+    weights: Vec<f64>,
+    /// Cached standardized feature rows for true pairs `[n_cal][feature_dim]`.
+    phi_true: Vec<Vec<f64>>,
+    /// Cached standardized feature rows for posterior pairs `[n_cal][feature_dim]`.
+    phi_post: Vec<Vec<f64>>,
+}
+
+impl Lc2stTest {
+    /// Fit the amortized `LC2ST` classifier on `n` paired calibration triples
+    /// `(y[i], theta_true[i], theta_post[i])`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if slices have mismatched lengths, too few samples, or non-finite values.
+    pub fn fit(
+        ys: &[Vec<f64>],
+        thetas_true: &[Vec<f64>],
+        thetas_post: &[Vec<f64>],
+        config: Lc2stConfig,
+    ) -> Result<Self, SbiError> {
+        let n = ys.len();
+        if n < 16 || thetas_true.len() != n || thetas_post.len() != n {
+            return Err(SbiError::InsufficientData {
+                detail: format!(
+                    "LC2ST requires >= 16 matched (y, theta_true, theta_post) triples, got ({n}, {}, {})",
+                    thetas_true.len(),
+                    thetas_post.len()
+                ),
+            });
+        }
+        let d_y = ys[0].len();
+        let d_theta = thetas_true[0].len();
+        if d_y == 0 || d_theta == 0 {
+            return Err(SbiError::InvalidConfig {
+                detail: "y and theta dimensions must be positive".to_owned(),
+            });
+        }
+        for i in 0..n {
+            if ys[i].len() != d_y
+                || thetas_true[i].len() != d_theta
+                || thetas_post[i].len() != d_theta
+            {
+                return Err(SbiError::DimensionMismatch {
+                    expected: d_y + d_theta,
+                    actual: ys[i].len() + thetas_true[i].len(),
+                });
+            }
+        }
+        if config.n_rff == 0 || !config.rff_bandwidth.is_finite() || config.rff_bandwidth <= 0.0 {
+            return Err(SbiError::InvalidConfig {
+                detail: "LC2ST n_rff must be > 0 and rff_bandwidth must be finite > 0".to_owned(),
+            });
+        }
+
+        let d_in = d_y + d_theta;
+        // Standardize across all 2n concatenated (y, theta) inputs.
+        let mut mean_x = vec![0.0; d_in];
+        let total = (2 * n) as f64;
+        for i in 0..n {
+            for j in 0..d_y {
+                mean_x[j] += 2.0 * ys[i][j];
+            }
+            for j in 0..d_theta {
+                mean_x[d_y + j] += thetas_true[i][j] + thetas_post[i][j];
+            }
+        }
+        for m in &mut mean_x {
+            *m /= total;
+        }
+        let mut sd_x = vec![0.0; d_in];
+        for i in 0..n {
+            for j in 0..d_y {
+                let d = ys[i][j] - mean_x[j];
+                sd_x[j] += 2.0 * d * d;
+            }
+            for j in 0..d_theta {
+                let dt = thetas_true[i][j] - mean_x[d_y + j];
+                let dp = thetas_post[i][j] - mean_x[d_y + j];
+                sd_x[d_y + j] += dt * dt + dp * dp;
+            }
+        }
+        for s in &mut sd_x {
+            *s = (*s / total).sqrt().max(1e-6);
+        }
+
+        // Sample deterministic RFF weights.
+        let mut rng = Substream::new(config.seed, PhaseDomain::Pilot, 0, 0);
+        let inv_bw = 1.0 / (config.rff_bandwidth * (d_in as f64).sqrt());
+        let mut rff_w = Vec::with_capacity(config.n_rff * d_in);
+        for _ in 0..(config.n_rff * d_in) {
+            rff_w.push(rng.normal_f64() * inv_bw);
+        }
+        let mut rff_b = Vec::with_capacity(config.n_rff);
+        for _ in 0..config.n_rff {
+            rff_b.push(rng.uniform_f64() * TAU);
+        }
+
+        let mut test = Self {
+            config,
+            d_y,
+            d_theta,
+            mean_x,
+            sd_x,
+            rff_w,
+            rff_b,
+            weights: Vec::new(),
+            phi_true: Vec::with_capacity(n),
+            phi_post: Vec::with_capacity(n),
+        };
+
+        for i in 0..n {
+            test.phi_true.push(test.featurize(&ys[i], &thetas_true[i]));
+            test.phi_post.push(test.featurize(&ys[i], &thetas_post[i]));
+        }
+
+        // Fit observed classifier: phi_true -> 1, phi_post -> 0.
+        let all_signs = vec![true; n];
+        test.weights = test.fit_logistic_irls(&all_signs)?;
+        Ok(test)
+    }
+
+    fn feature_dim(&self) -> usize {
+        // Intercept + linear (d_in) + diagonal quadratic (d_theta) + RFF (n_rff)
+        1 + (self.d_y + self.d_theta) + self.d_theta + self.config.n_rff
+    }
+
+    fn featurize(&self, y: &[f64], theta: &[f64]) -> Vec<f64> {
+        let d_in = self.d_y + self.d_theta;
+        let mut z = Vec::with_capacity(d_in);
+        for j in 0..self.d_y {
+            z.push((y[j] - self.mean_x[j]) / self.sd_x[j]);
+        }
+        for j in 0..self.d_theta {
+            z.push((theta[j] - self.mean_x[self.d_y + j]) / self.sd_x[self.d_y + j]);
+        }
+
+        let mut phi = Vec::with_capacity(self.feature_dim());
+        phi.push(1.0);
+        phi.extend_from_slice(&z);
+        for j in 0..self.d_theta {
+            let zt = z[self.d_y + j];
+            phi.push(zt * zt);
+        }
+        let rff_scale = (2.0 / (self.config.n_rff as f64)).sqrt();
+        for r in 0..self.config.n_rff {
+            let row = &self.rff_w[r * d_in..(r + 1) * d_in];
+            let mut dot = self.rff_b[r];
+            for j in 0..d_in {
+                dot += row[j] * z[j];
+            }
+            phi.push(rff_scale * dot.cos());
+        }
+        phi
+    }
+
+    /// Fit L2-regularized logistic regression via damped Newton-IRLS with `faer` Cholesky.
+    /// When `pair_true_is_pos[i] == true`, `phi_true[i]` has label 1 and `phi_post[i]` has label 0;
+    /// when `false`, their labels are swapped (exact conditional null permutation).
+    fn fit_logistic_irls(&self, pair_true_is_pos: &[bool]) -> Result<Vec<f64>, SbiError> {
+        let p = self.feature_dim();
+        let n = self.phi_true.len();
+        let inv_2n = 1.0 / ((2 * n) as f64);
+        let reg = self.config.l2_reg.max(1e-6);
+
+        let mut w = vec![0.0; p];
+        let mut grad = vec![0.0; p];
+        let mut hess = Mat::<f64>::zeros(p, p);
+
+        for _ in 0..self.config.max_newton_iters {
+            grad.fill(0.0);
+            for r in 0..p {
+                for c in 0..p {
+                    hess[(r, c)] = 0.0;
+                }
+            }
+
+            for i in 0..n {
+                let (pos_phi, neg_phi) = if pair_true_is_pos[i] {
+                    (&self.phi_true[i], &self.phi_post[i])
+                } else {
+                    (&self.phi_post[i], &self.phi_true[i])
+                };
+
+                for &(phi, label) in &[(pos_phi, 1.0_f64), (neg_phi, 0.0_f64)] {
+                    let mut eta = 0.0;
+                    for j in 0..p {
+                        eta += w[j] * phi[j];
+                    }
+                    let prob = sigmoid(eta);
+                    let diff = (prob - label) * inv_2n;
+                    let wt = (prob * (1.0 - prob)).max(1e-8) * inv_2n;
+                    for j in 0..p {
+                        let pj = phi[j];
+                        grad[j] += diff * pj;
+                        for k in 0..=j {
+                            hess[(j, k)] += wt * pj * phi[k];
+                        }
+                    }
+                }
+            }
+
+            // Add L2 ridge penalty (unpenalized intercept at index 0 has tiny stabilizer).
+            for j in 0..p {
+                let pen = if j == 0 { 1e-6 } else { reg };
+                grad[j] += pen * w[j];
+                hess[(j, j)] += pen;
+                for k in 0..j {
+                    hess[(k, j)] = hess[(j, k)];
+                }
+            }
+
+            let grad_norm = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
+            if grad_norm < 1e-7 {
+                break;
+            }
+
+            let rhs = Mat::from_fn(p, 1, |r, _| grad[r]);
+            let step = if let Ok(chol) = hess.as_ref().llt(Side::Lower) {
+                chol.solve(rhs.as_ref())
+            } else {
+                // Add extra diagonal jitter and retry.
+                for j in 0..p {
+                    hess[(j, j)] += 1e-3;
+                }
+                let chol =
+                    hess.as_ref()
+                        .llt(Side::Lower)
+                        .map_err(|_| SbiError::NumericalFailure {
+                            detail: "LC2ST Newton-IRLS Hessian is not positive definite".to_owned(),
+                        })?;
+                chol.solve(rhs.as_ref())
+            };
+
+            let mut step_norm_sq = 0.0;
+            for j in 0..p {
+                let dj = step[(j, 0)];
+                if !dj.is_finite() {
+                    return Err(SbiError::NumericalFailure {
+                        detail: "non-finite LC2ST Newton step".to_owned(),
+                    });
+                }
+                w[j] -= dj;
+                step_norm_sq += dj * dj;
+            }
+            if step_norm_sq.sqrt() < 1e-7 {
+                break;
+            }
+        }
+        Ok(w)
+    }
+
+    fn eval_stat_with_weights(weights: &[f64], obs_phis: &[Vec<f64>]) -> f64 {
+        let mut sum_sq = 0.0;
+        for phi in obs_phis {
+            let mut eta = 0.0;
+            for j in 0..weights.len() {
+                eta += weights[j] * phi[j];
+            }
+            let d = sigmoid(eta) - 0.5;
+            sum_sq += d * d;
+        }
+        sum_sq / (obs_phis.len() as f64)
+    }
+
+    /// Evaluate the dataset-local `LC2ST` discrepancy and exact permutation $p$-value strictly
+    /// at `y_obs` using posterior draws `theta_draws ~ q(. | y_obs)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch or empty `theta_draws`.
+    pub fn evaluate_local(
+        &self,
+        y_obs: &[f64],
+        theta_draws: &[Vec<f64>],
+    ) -> Result<Lc2stResult, SbiError> {
+        if y_obs.len() != self.d_y {
+            return Err(SbiError::DimensionMismatch {
+                expected: self.d_y,
+                actual: y_obs.len(),
+            });
+        }
+        if theta_draws.is_empty() {
+            return Err(SbiError::InsufficientData {
+                detail: "LC2ST evaluation requires at least one posterior draw at y_obs".to_owned(),
+            });
+        }
+        for th in theta_draws {
+            if th.len() != self.d_theta {
+                return Err(SbiError::DimensionMismatch {
+                    expected: self.d_theta,
+                    actual: th.len(),
+                });
+            }
+        }
+
+        let obs_phis: Vec<Vec<f64>> = theta_draws
+            .iter()
+            .map(|th| self.featurize(y_obs, th))
+            .collect();
+        let stat_obs = Self::eval_stat_with_weights(&self.weights, &obs_phis);
+
+        let n = self.phi_true.len();
+        let n_perm = self.config.n_permutations.max(1);
+        let mut rng = Substream::new(self.config.seed, PhaseDomain::Resampling, 0, 1);
+        let mut null_stats = Vec::with_capacity(n_perm);
+        let mut signs = vec![true; n];
+        let mut n_ge = 0_usize;
+
+        for _ in 0..n_perm {
+            for s in &mut signs {
+                *s = (rng.next_u32() & 1) == 0;
+            }
+            let w_null = self.fit_logistic_irls(&signs)?;
+            let t_null = Self::eval_stat_with_weights(&w_null, &obs_phis);
+            if t_null >= stat_obs {
+                n_ge += 1;
+            }
+            null_stats.push(t_null);
+        }
+
+        let p_value = ((1 + n_ge) as f64) / ((1 + n_perm) as f64);
+        let null_mean = null_stats.iter().sum::<f64>() / (n_perm as f64);
+        null_stats.sort_by(f64::total_cmp);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let q95_idx = ((0.95 * (n_perm as f64)).floor() as usize).min(n_perm - 1);
+        let null_q95 = null_stats[q95_idx];
+
+        Ok(Lc2stResult {
+            statistic: stat_obs,
+            p_value,
+            null_mean,
+            null_q95,
+            passed: p_value >= self.config.alpha,
+        })
+    }
+}
+
+// ============================================================================
+// Split-Conformal Credible Set Calibration
+// ============================================================================
+
+/// Frozen nonconformity score family for [`SplitConformalCalibrator`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NonconformityScore {
+    /// Negative log posterior density `-log q(theta | y)`.
+    NegativeLogDensity,
+    /// Mahalanobis distance `sqrt((theta - mu)^T Sigma^{-1} (theta - mu))`.
+    Mahalanobis,
+}
+
+/// Summary of a fitted [`SplitConformalCalibrator`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SplitConformalSummary {
+    /// Number of exchangeable held-out calibration scores `n`.
+    pub n_calibration: usize,
+    /// Nominal miscoverage level `alpha`.
+    pub alpha: f64,
+    /// Exact order-statistic rank `ceil((n + 1) * (1 - alpha))` (1-indexed).
+    pub order_rank: usize,
+    /// Conformal threshold `q_{1 - alpha}` (`+inf` when `order_rank > n`).
+    pub threshold: f64,
+    /// Mean proper log score on calibration pairs (when constructed from log densities).
+    pub proper_log_score: Option<f64>,
+}
+
+/// Exact finite-sample Split-Conformal credible set calibrator.
+///
+/// Given `n` exchangeable held-out calibration pairs `(y_i, theta_i)` and a frozen
+/// nonconformity score `s_i = s(y_i, theta_i)`, computes the exact order-statistic threshold
+/// at rank `k = ceil((n + 1) * (1 - alpha))` (returning `+inf` if `k > n`), guaranteeing
+/// finite-sample marginal coverage `P(s(y_new, theta_new) <= threshold) >= 1 - alpha`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SplitConformalCalibrator {
+    sorted_scores: Vec<f64>,
+    alpha: f64,
+    order_rank: usize,
+    threshold: f64,
+    proper_log_score: Option<f64>,
+}
+
+impl SplitConformalCalibrator {
+    /// Fit a split-conformal calibrator from `n` exchangeable nonconformity scores.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if `scores` is empty, contains `NaN`, or `alpha` is outside `(0, 1)`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn from_scores(scores: &[f64], alpha: f64) -> Result<Self, SbiError> {
+        if scores.is_empty() {
+            return Err(SbiError::InsufficientData {
+                detail: "split-conformal calibration requires at least 1 held-out score".to_owned(),
+            });
+        }
+        if !alpha.is_finite() || !(0.0..1.0).contains(&alpha) || alpha == 0.0 {
+            return Err(SbiError::InvalidConfig {
+                detail: format!("conformal alpha must lie in (0, 1), got {alpha}"),
+            });
+        }
+        if scores.iter().any(|s| s.is_nan()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "nonconformity scores contain NaN".to_owned(),
+            });
+        }
+
+        let mut sorted = scores.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let n = sorted.len();
+        let rank_f = ((n + 1) as f64) * (1.0 - alpha);
+        let order_rank = rank_f.ceil() as usize;
+        let threshold = if order_rank == 0 {
+            f64::NEG_INFINITY
+        } else if order_rank > n {
+            f64::INFINITY
+        } else {
+            sorted[order_rank - 1]
+        };
+
+        Ok(Self {
+            sorted_scores: sorted,
+            alpha,
+            order_rank,
+            threshold,
+            proper_log_score: None,
+        })
+    }
+
+    /// Fit a split-conformal calibrator directly from held-out log-densities `log q(theta_i | y_i)`,
+    /// using nonconformity score `s_i = -log q(theta_i | y_i)` and recording the proper log score.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if `log_densities` is empty, contains `NaN`, or `alpha` is invalid.
+    pub fn from_log_densities(log_densities: &[f64], alpha: f64) -> Result<Self, SbiError> {
+        if log_densities.iter().any(|lp| lp.is_nan()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "calibration log_densities contain NaN".to_owned(),
+            });
+        }
+        let scores: Vec<f64> = log_densities.iter().map(|&lp| -lp).collect();
+        let mut cal = Self::from_scores(&scores, alpha)?;
+        let mean_lp = log_densities.iter().sum::<f64>() / (log_densities.len() as f64);
+        cal.proper_log_score = Some(mean_lp);
+        Ok(cal)
+    }
+
+    /// Compute the Mahalanobis nonconformity score `sqrt((theta - mu)^T Sigma^{-1} (theta - mu))`
+    /// given a row-major `dim x dim` covariance matrix `cov_flat`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch or non-PD covariance matrix.
+    pub fn mahalanobis_score(
+        theta: &[f64],
+        mean: &[f64],
+        cov_flat: &[f64],
+    ) -> Result<f64, SbiError> {
+        let d = theta.len();
+        if d == 0 || mean.len() != d || cov_flat.len() != d * d {
+            return Err(SbiError::DimensionMismatch {
+                expected: d * d,
+                actual: cov_flat.len(),
+            });
+        }
+        let mut cov = Mat::<f64>::from_fn(d, d, |r, c| cov_flat[r * d + c]);
+        let diff = Mat::<f64>::from_fn(d, 1, |r, _| theta[r] - mean[r]);
+        let chol = if let Ok(c) = cov.as_ref().llt(Side::Lower) {
+            c
+        } else {
+            for j in 0..d {
+                cov[(j, j)] += 1e-6;
+            }
+            cov.as_ref()
+                .llt(Side::Lower)
+                .map_err(|_| SbiError::NumericalFailure {
+                    detail: "covariance matrix is not positive definite".to_owned(),
+                })?
+        };
+        let sol = chol.solve(diff.as_ref());
+        let mut sq = 0.0;
+        for j in 0..d {
+            sq += diff[(j, 0)] * sol[(j, 0)];
+        }
+        Ok(sq.max(0.0).sqrt())
+    }
+
+    /// Exact conformal threshold `q_{1 - alpha}`.
+    #[must_use]
+    pub const fn threshold(&self) -> f64 {
+        self.threshold
+    }
+
+    /// Nominal miscoverage level `alpha`.
+    #[must_use]
+    pub const fn alpha(&self) -> f64 {
+        self.alpha
+    }
+
+    /// 1-indexed order-statistic rank `ceil((n + 1) * (1 - alpha))`.
+    #[must_use]
+    pub const fn order_rank(&self) -> usize {
+        self.order_rank
+    }
+
+    /// Number of held-out calibration points `n`.
+    #[must_use]
+    pub fn n_calibration(&self) -> usize {
+        self.sorted_scores.len()
+    }
+
+    /// Mean proper log score on calibration pairs, if available.
+    #[must_use]
+    pub const fn proper_log_score(&self) -> Option<f64> {
+        self.proper_log_score
+    }
+
+    /// Returns `true` iff `score <= threshold` (i.e. `theta` lies inside the conformal credible set).
+    #[must_use]
+    pub fn contains(&self, score: f64) -> bool {
+        score <= self.threshold
+    }
+
+    /// Empirical coverage fraction on a held-out test set of scores.
+    #[must_use]
+    pub fn empirical_coverage(&self, test_scores: &[f64]) -> f64 {
+        if test_scores.is_empty() {
+            return 0.0;
+        }
+        let covered = test_scores.iter().filter(|&&s| self.contains(s)).count();
+        (covered as f64) / (test_scores.len() as f64)
+    }
+
+    /// Sharpness metric: fraction of reference/prior draws falling inside the conformal credible set
+    /// (smaller means tighter/sharper credible sets at the same guaranteed coverage level).
+    #[must_use]
+    pub fn sharpness_acceptance_fraction(&self, reference_scores: &[f64]) -> f64 {
+        self.empirical_coverage(reference_scores)
+    }
+
+    /// Structured summary of this calibrator.
+    #[must_use]
+    pub fn summary(&self) -> SplitConformalSummary {
+        SplitConformalSummary {
+            n_calibration: self.sorted_scores.len(),
+            alpha: self.alpha,
+            order_rank: self.order_rank,
+            threshold: self.threshold,
+            proper_log_score: self.proper_log_score,
+        }
+    }
+}

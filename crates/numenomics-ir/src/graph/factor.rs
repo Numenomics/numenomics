@@ -1,0 +1,291 @@
+//! Generic (single-definition) factor log-densities.
+
+use super::expr::SlotSource;
+use super::{
+    FactorKind, FactorNode, LinearGaussianSpec, MvnPrecSpec, NoiseKind, OffsetKind, PrecisionKind,
+};
+use crate::error::{IrError, IrResult};
+use crate::scalar::Real;
+use crate::special::{self, HALF_LN_2PI};
+use crate::wiener::{self, Boundary};
+
+/// Stable `ln(1 - e^d)` for `d < 0`.
+pub(crate) fn log1m_exp<T: Real>(d: &T) -> T {
+    if d.value() > -core::f64::consts::LN_2 {
+        (-d.exp_m1()).ln()
+    } else {
+        (-d.exp()).ln_1p()
+    }
+}
+
+/// Log-density of one factor at the slot values supplied by `src`.
+///
+/// # Errors
+/// Propagates semantics errors (opaque leaves without the needed extension, interval
+/// boxes touching a Wiener wall, ...).
+pub(crate) fn log_density<T: Real>(f: &FactorNode, src: &dyn SlotSource<T>) -> IrResult<T> {
+    match &f.kind {
+        FactorKind::GaussianMarginal(g) => {
+            return crate::planner::gaussian::marginal_log_density(g, src);
+        }
+        FactorKind::DiscreteMarginal(d) => {
+            return crate::planner::discrete::marginal_log_density(d, src);
+        }
+        FactorKind::OrderedPrefixMarginal(o) => {
+            return crate::planner::ordinal::marginal_log_density(o, src);
+        }
+        _ => {}
+    }
+    let vals = f.tape.eval(src, None)?;
+    log_density_from_vals(f, &vals, src)
+}
+
+/// Log-density given pre-evaluated tape values.
+pub(crate) fn log_density_from_vals<T: Real>(
+    f: &FactorNode,
+    vals: &[T],
+    src: &dyn SlotSource<T>,
+) -> IrResult<T> {
+    let a = |i: usize| vals[f.args[i] as usize].clone();
+    let c = T::cst;
+    Ok(match &f.kind {
+        FactorKind::Normal => normal_lpdf(&a(0), &a(1), &a(2)),
+        FactorKind::StdNormal => -a(0).sq().scale(0.5) - c(HALF_LN_2PI),
+        FactorKind::StudentT => {
+            let (x, nu, mu, sigma) = (a(0), a(1), a(2), a(3));
+            let z = (x - mu) / sigma.clone();
+            let half_nu1 = nu.add_f(1.0).scale(0.5);
+            half_nu1.lgamma()
+                - nu.scale(0.5).lgamma()
+                - (nu.scale(core::f64::consts::PI)).ln().scale(0.5)
+                - sigma.ln()
+                - half_nu1 * (z.sq() / nu).ln_1p()
+        }
+        FactorKind::Gamma => {
+            let (x, alpha, beta) = (a(0), a(1), a(2));
+            alpha.clone() * beta.ln() - alpha.lgamma() + alpha.add_f(-1.0) * x.ln() - beta * x
+        }
+        FactorKind::Beta => {
+            let (x, p, q) = (a(0), a(1), a(2));
+            p.add_f(-1.0) * x.ln() + q.add_f(-1.0) * (-x).ln_1p() + (p.clone() + q.clone()).lgamma()
+                - p.lgamma()
+                - q.lgamma()
+        }
+        FactorKind::Poisson { k } => {
+            let lam = a(0);
+            #[allow(clippy::cast_precision_loss)]
+            let kf = *k as f64;
+            let lk = c(-special::lgamma(kf + 1.0));
+            if *k == 0 {
+                -lam + lk
+            } else {
+                c(kf) * lam.ln() - lam + lk
+            }
+        }
+        FactorKind::BernoulliLogit { y } => {
+            let eta = a(0);
+            if *y {
+                -(-eta).softplus()
+            } else {
+                -eta.softplus()
+            }
+        }
+        FactorKind::OrderedLogistic { k, n_cat } => {
+            let (k, n_cat) = (*k, *n_cat);
+            let eta = a(0);
+            let cut = |j: usize| a(j); // c_j is argument j (1-based cutpoints)
+            if k == 1 {
+                (cut(1) - eta).log_sigmoid()
+            } else if k == n_cat {
+                (eta - cut(n_cat - 1)).log_sigmoid()
+            } else {
+                let lo = (eta.clone() - cut(k - 1)).log_sigmoid();
+                let hi = (eta - cut(k)).log_sigmoid();
+                lo.clone() + log1m_exp(&(hi - lo))
+            }
+        }
+        FactorKind::LinearGaussian(spec) => linear_gaussian(spec, &|i| a(i)),
+        FactorKind::MultiNormalPrec(spec) => mvn_prec(spec, &|i| a(i)),
+        FactorKind::WienerFirstPassage { rt, boundary } => {
+            let (aa, ndt, w, v) = (a(0), a(1), a(2), a(3));
+            let t = c(*rt) - ndt;
+            match boundary {
+                Boundary::Upper => wiener::upper_lpdf_decision_time(&t, &aa, &w, &v)?,
+                Boundary::Lower => wiener::upper_lpdf_decision_time(&t, &aa, &(c(1.0) - w), &(-v))?,
+            }
+        }
+        FactorKind::FiniteDiscreteTable(t) => {
+            let values: Vec<i64> = t.vars.iter().map(|&s| src.disc(s)).collect();
+            match t.index(&values) {
+                Some(i) => a(i),
+                None => c(f64::NEG_INFINITY),
+            }
+        }
+        FactorKind::LogBarrier { n } => a(0).ln().scale(*n),
+        FactorKind::OpaqueLeaf(spec) => {
+            let args: Vec<T> = (0..f.args.len()).map(a).collect();
+            let h = spec
+                .handle
+                .as_ref()
+                .ok_or_else(|| IrError::SemanticsUnavailable {
+                    semantics: "log_density",
+                    factor: f.label.clone(),
+                    reason: format!(
+                        "opaque leaf `{}` has no evaluation backend attached",
+                        spec.name
+                    ),
+                })?;
+            T::opaque_eval(h.as_ref(), &f.label, &args)?
+        }
+        FactorKind::Expression => a(0),
+        FactorKind::GaussianMarginal(_)
+        | FactorKind::DiscreteMarginal(_)
+        | FactorKind::OrderedPrefixMarginal(_) => {
+            return Err(IrError::InvalidGraph(
+                "marginal factor evaluated through tape path".into(),
+            ));
+        }
+    })
+}
+
+/// `ln N(x | mu, sigma)`.
+pub(crate) fn normal_lpdf<T: Real>(x: &T, mu: &T, sigma: &T) -> T {
+    let z = (x.clone() - mu.clone()) / sigma.clone();
+    -z.sq().scale(0.5) - sigma.ln() - T::cst(HALF_LN_2PI)
+}
+
+/// Linear-Gaussian log-likelihood; uses hoisted sufficient statistics when present.
+pub(crate) fn linear_gaussian<T: Real>(spec: &LinearGaussianSpec, a: &dyn Fn(usize) -> T) -> T {
+    let (n, p) = (spec.n, spec.p);
+    #[allow(clippy::cast_precision_loss)]
+    let nf = n as f64;
+    let n_off = match spec.offset {
+        OffsetKind::None => 0,
+        OffsetKind::Scalar => 1,
+        OffsetKind::PerRow => n,
+    };
+    let x: Vec<T> = (0..p).map(a).collect();
+    let noise0 = p + n_off;
+    let mean_row = |r: usize| {
+        let row = &spec.design[r * p..(r + 1) * p];
+        let mut m = match spec.offset {
+            OffsetKind::None => T::cst(0.0),
+            OffsetKind::Scalar => a(p),
+            OffsetKind::PerRow => a(p + r),
+        };
+        for (aij, xj) in row.iter().zip(&x) {
+            if *aij != 0.0 {
+                m = m + xj.scale(*aij);
+            }
+        }
+        m
+    };
+    match spec.noise {
+        NoiseKind::SharedSigma => {
+            let sigma = a(noise0);
+            let rr = if let (Some(h), true) = (&spec.hoisted, spec.hoistable()) {
+                let o = match spec.offset {
+                    OffsetKind::Scalar => Some(a(p)),
+                    _ => None,
+                };
+                let mut rr = T::cst(h.yty);
+                let mut lin = T::cst(0.0);
+                for j in 0..p {
+                    let mut coef = T::cst(h.aty[j]);
+                    if let Some(o) = &o {
+                        coef = coef - o.scale(h.at1[j]);
+                    }
+                    lin = lin + coef * x[j].clone();
+                    let mut row = T::cst(0.0);
+                    for k in 0..p {
+                        let g = h.gram[j * p + k];
+                        if g != 0.0 {
+                            row = row + x[k].scale(g);
+                        }
+                    }
+                    rr = rr + row * x[j].clone();
+                }
+                rr = rr - lin.scale(2.0);
+                if let Some(o) = &o {
+                    rr = rr - o.scale(2.0 * h.sum_y) + o.sq().scale(nf);
+                }
+                rr
+            } else {
+                let mut rr = T::cst(0.0);
+                for r in 0..n {
+                    let res = T::cst(spec.y[r]) - mean_row(r);
+                    rr = rr + res.sq();
+                }
+                rr
+            };
+            -sigma.ln().scale(nf) - T::cst(nf * HALF_LN_2PI) - rr / sigma.sq().scale(2.0)
+        }
+        NoiseKind::PerRowLogVariance => {
+            let mut lp = T::cst(-nf * HALF_LN_2PI);
+            for r in 0..n {
+                let lv = a(noise0 + r);
+                let res = T::cst(spec.y[r]) - mean_row(r);
+                lp = lp - lv.scale(0.5) - (res.sq() * (-lv).exp()).scale(0.5);
+            }
+            lp
+        }
+    }
+}
+
+/// Multivariate normal in precision form.
+pub(crate) fn mvn_prec<T: Real>(spec: &MvnPrecSpec, a: &dyn Fn(usize) -> T) -> T {
+    let d = spec.d;
+    #[allow(clippy::cast_precision_loss)]
+    let df = d as f64;
+    let r: Vec<T> = (0..d).map(|i| a(i) - a(d + i)).collect();
+    match &spec.prec {
+        PrecisionKind::Diagonal => {
+            let mut lp = T::cst(-df * HALF_LN_2PI);
+            for (i, ri) in r.iter().enumerate() {
+                let q = a(2 * d + i);
+                lp = lp + q.ln().scale(0.5) - (q * ri.sq()).scale(0.5);
+            }
+            lp
+        }
+        PrecisionKind::DenseScaled { q0, log_det_q0 } => {
+            let s = a(2 * d);
+            let mut quad = T::cst(0.0);
+            for i in 0..d {
+                let mut row = T::cst(0.0);
+                for j in 0..d {
+                    let q = q0[i * d + j];
+                    if q != 0.0 {
+                        row = row + r[j].scale(q);
+                    }
+                }
+                quad = quad + row * r[i].clone();
+            }
+            (s.ln().scale(df) + T::cst(*log_det_q0)).scale(0.5)
+                - T::cst(df * HALF_LN_2PI)
+                - (s * quad).scale(0.5)
+        }
+        PrecisionKind::SemiDefiniteScaled {
+            q0,
+            rank,
+            log_pdet_q0,
+        } => {
+            let s = a(2 * d);
+            #[allow(clippy::cast_precision_loss)]
+            let rf = *rank as f64;
+            let mut quad = T::cst(0.0);
+            for i in 0..d {
+                let mut row = T::cst(0.0);
+                for j in 0..d {
+                    let q = q0[i * d + j];
+                    if q != 0.0 {
+                        row = row + r[j].scale(q);
+                    }
+                }
+                quad = quad + row * r[i].clone();
+            }
+            (s.ln().scale(rf) + T::cst(*log_pdet_q0)).scale(0.5)
+                - T::cst(rf * HALF_LN_2PI)
+                - (s * quad).scale(0.5)
+        }
+    }
+}
