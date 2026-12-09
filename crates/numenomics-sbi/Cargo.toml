@@ -12,11 +12,13 @@ categories.workspace = true
 
 [features]
 default = []
+parallel = ["dep:rayon", "faer/rayon"]
 
 [dependencies]
 faer.workspace = true
 numenomics-core = { path = "../numenomics-core" }
 numenomics-diag = { path = "../numenomics-diag" }
+rayon = { workspace = true, optional = true }
 serde.workspace = true
 thiserror.workspace = true
 

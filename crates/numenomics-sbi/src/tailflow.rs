@@ -20,15 +20,20 @@
 
 use core::f64::consts::PI;
 
+use numenomics_core::result::TailIndexQuality;
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
+use numenomics_diag::psis::{HzPsisResult, TiedWeightsPolicy, compute_hz_psis};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
 use crate::adapter::{ExternalProposalAdapter, ProposalContext, ProposalScope};
+use crate::cap::{DeepSetCache, DeepSetEncoder, DeepSetGrads};
 use crate::nn::{
-    AdamState, ResMlp, ResMlpGrads, log_pdf_standard_normal, log_pdf_standard_t, log_sum_exp,
-    sample_categorical, sample_standard_t, shuffle_indices, sigmoid,
+    AdamState, ResMlp, ResMlpBatchWorkspace, ResMlpGrads, log_pdf_standard_normal,
+    log_pdf_standard_t, log_sum_exp, sample_categorical, sample_standard_t, shuffle_indices,
+    sigmoid,
 };
 
 /// Base distribution for the conditional velocity flow.
@@ -161,8 +166,20 @@ pub struct OodDiagnostic {
     pub ood_ratio_var: f64,
     /// Normalized summary-space energy distance from `s_phi(y_obs)` to the training summary cloud.
     pub summary_energy_distance: f64,
-    /// `true` iff either discrepancy exceeds its threshold, signaling local `TSNPE` refinement.
+    /// `true` iff either discrepancy exceeds its threshold, signaling local `TSNPE` refinement
+    /// or power-posterior tempering.
     pub is_ood: bool,
+}
+
+/// Output of OOD-aware power-posterior tempering ([`TailFlowSbi::sample_with_ood_tempering`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OodTemperedResult {
+    /// Online OOD diagnostic evaluated at `y_obs`.
+    pub ood: OodDiagnostic,
+    /// Selected likelihood-ratio tempering exponent `beta* in (0, 1]` (`1.0` when in-distribution).
+    pub beta_star: f64,
+    /// Prior-shift / power-posterior importance-sampling result evaluated at `beta*`.
+    pub posterior: PriorShiftResult,
 }
 
 /// Configuration for multi-fidelity coupled control-variate training.
@@ -427,8 +444,11 @@ pub struct TailFlowSbi {
     mu_th: Vec<f64>,
     sd_th: Vec<f64>,
     log_det_sd_th: f64,
-    /// Shared summary encoder `s_phi(y)`.
+    /// Shared flat summary encoder `s_phi(y)` (used when `trial_encoder` is `None`).
     encoder: ResMlp,
+    /// Optional permutation-invariant `DeepSetEncoder` for exchangeable trial sets `y_{1:M}`.
+    #[serde(default)]
+    trial_encoder: Option<DeepSetEncoder>,
     /// Conditional velocity network `v_psi(t, x_t | s_phi(y))`.
     velocity_net: ResMlp,
     /// Coupled prior-free likelihood-ratio head `log r_omega(y, theta) = f_omega(s_phi(y), theta)`.
@@ -440,12 +460,50 @@ pub struct TailFlowSbi {
 }
 
 impl TailFlowSbi {
-    /// Construct an untrained [`TailFlowSbi`] model from `config`.
+    /// Construct an untrained [`TailFlowSbi`] model from `config` using the default flat
+    /// [`ResMlp`] summary encoder.
     ///
     /// # Errors
     /// Returns [`SbiError::InvalidConfig`] if dimensions, ODE steps, or Student-$t$ `df <= 4.0`
     /// are invalid.
     pub fn new(config: TailFlowConfig) -> Result<Self, SbiError> {
+        Self::new_internal(config, None)
+    }
+
+    /// Construct an untrained [`TailFlowSbi`] model equipped with a permutation-invariant
+    /// [`DeepSetEncoder`] for variable-length exchangeable trial sets `y_{1:M}` where each item
+    /// has dimension `item_dim == config.data_dim`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError::InvalidConfig`] or [`SbiError::DimensionMismatch`] if dimensions,
+    /// ODE steps, or Student-$t$ `df <= 4.0` are invalid.
+    pub fn new_with_trial_set_encoder(
+        config: TailFlowConfig,
+        item_dim: usize,
+        hyper_dim: usize,
+        elem_hidden: usize,
+    ) -> Result<Self, SbiError> {
+        if item_dim != config.data_dim {
+            return Err(SbiError::DimensionMismatch {
+                expected: config.data_dim,
+                actual: item_dim,
+            });
+        }
+        let mut ds_rng = Substream::new(config.seed, PhaseDomain::Pilot, 0, 1);
+        let ds = DeepSetEncoder::new(
+            item_dim,
+            hyper_dim,
+            elem_hidden,
+            config.summary_dim,
+            &mut ds_rng,
+        )?;
+        Self::new_internal(config, Some(ds))
+    }
+
+    fn new_internal(
+        config: TailFlowConfig,
+        trial_encoder: Option<DeepSetEncoder>,
+    ) -> Result<Self, SbiError> {
         if config.data_dim == 0
             || config.param_dim == 0
             || config.summary_dim == 0
@@ -486,6 +544,7 @@ impl TailFlowSbi {
             sd_th: vec![1.0; config.param_dim],
             log_det_sd_th: 0.0,
             encoder,
+            trial_encoder,
             velocity_net,
             ratio_net,
             ref_summaries: Vec::new(),
@@ -500,8 +559,25 @@ impl TailFlowSbi {
         &self.config
     }
 
+    /// Returns `true` if this model uses an exchangeable [`DeepSetEncoder`] for trial sets.
+    #[must_use]
+    pub const fn has_trial_set_encoder(&self) -> bool {
+        self.trial_encoder.is_some()
+    }
+
+    /// Optional reference to the [`DeepSetEncoder`] when constructed via
+    /// [`Self::new_with_trial_set_encoder`].
+    #[must_use]
+    pub const fn trial_set_encoder(&self) -> Option<&DeepSetEncoder> {
+        self.trial_encoder.as_ref()
+    }
+
     fn total_params(&self) -> usize {
-        self.encoder.param_count() + self.velocity_net.param_count() + self.ratio_net.param_count()
+        let enc_params = self
+            .trial_encoder
+            .as_ref()
+            .map_or_else(|| self.encoder.param_count(), DeepSetEncoder::param_count);
+        enc_params + self.velocity_net.param_count() + self.ratio_net.param_count()
     }
 
     fn flatten_params(&self) -> Vec<f64> {
@@ -597,6 +673,28 @@ impl TailFlowSbi {
             refs.push(s.clone());
             idx += stride;
         }
+        self.set_reference_summaries(refs);
+    }
+
+    fn update_reference_summaries_trial_sets(
+        &mut self,
+        trial_sets: &[Vec<Vec<f64>>],
+        hyperparams: &[Vec<f64>],
+    ) {
+        let cap = self.config.max_ref_summaries.min(trial_sets.len());
+        let stride = (trial_sets.len() / cap.max(1)).max(1);
+        let mut refs = Vec::with_capacity(cap);
+        let mut idx = 0;
+        while idx < trial_sets.len() && refs.len() < cap {
+            if let Ok(s) = self.encode_trial_set_summary(&trial_sets[idx], &hyperparams[idx]) {
+                refs.push(s);
+            }
+            idx += stride;
+        }
+        self.set_reference_summaries(refs);
+    }
+
+    fn set_reference_summaries(&mut self, refs: Vec<Vec<f64>>) {
         let m = refs.len();
         let mut sum_dist = 0.0;
         let mut count = 0_usize;
@@ -612,6 +710,65 @@ impl TailFlowSbi {
             1.0
         };
         self.ref_summaries = refs;
+    }
+
+    fn fit_standardizers_trial_sets(&mut self, trial_sets: &[Vec<Vec<f64>>], thetas: &[Vec<f64>]) {
+        let item_dim = self.config.data_dim;
+        let dt = self.config.param_dim;
+        self.mu_y.fill(0.0);
+        self.sd_y.fill(0.0);
+        self.mu_th.fill(0.0);
+        self.sd_th.fill(0.0);
+
+        let mut total_items = 0_usize;
+        for items in trial_sets {
+            for item in items {
+                for j in 0..item_dim {
+                    self.mu_y[j] += item[j];
+                }
+                total_items += 1;
+            }
+        }
+        let n_items_f = total_items.max(1) as f64;
+        for j in 0..item_dim {
+            self.mu_y[j] /= n_items_f;
+        }
+        for items in trial_sets {
+            for item in items {
+                for j in 0..item_dim {
+                    let d = item[j] - self.mu_y[j];
+                    self.sd_y[j] += d * d;
+                }
+            }
+        }
+        for j in 0..item_dim {
+            self.sd_y[j] = (self.sd_y[j] / n_items_f).sqrt().max(1e-4);
+        }
+
+        let n_f = thetas.len() as f64;
+        for th in thetas {
+            for j in 0..dt {
+                self.mu_th[j] += th[j];
+            }
+        }
+        for j in 0..dt {
+            self.mu_th[j] /= n_f;
+        }
+        for th in thetas {
+            for j in 0..dt {
+                let d = th[j] - self.mu_th[j];
+                self.sd_th[j] += d * d;
+            }
+        }
+        self.log_det_sd_th = 0.0;
+        for j in 0..dt {
+            self.sd_th[j] = (self.sd_th[j] / n_f).sqrt().max(1e-4);
+            self.log_det_sd_th += self.sd_th[j].ln();
+        }
+    }
+
+    fn standardize_items(&self, items: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        items.iter().map(|it| self.standardize_y(it)).collect()
     }
 
     fn sample_base(&self, rng: &mut Substream, out: &mut [f64]) {
@@ -638,10 +795,30 @@ impl TailFlowSbi {
         dst.extend_from_slice(summary);
     }
 
-    fn eval_velocity(&self, x: &[f64], t: f64, summary: &[f64], out: &mut [f64]) {
-        let mut inp = Vec::with_capacity(self.config.param_dim + 3 + self.config.summary_dim);
-        Self::build_vel_input(x, t, summary, &mut inp);
-        self.velocity_net.forward(&inp, out);
+    #[allow(clippy::too_many_arguments)]
+    fn eval_velocity_batch(
+        &self,
+        xs: &[f64],
+        t: f64,
+        summary: &[f64],
+        n: usize,
+        vel_in: &mut [f64],
+        out: &mut [f64],
+        ws: &mut ResMlpBatchWorkspace,
+    ) {
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        let vel_dim = d + 3 + sd;
+        let (st, ct) = (PI * t).sin_cos();
+        for i in 0..n {
+            let row = &mut vel_in[i * vel_dim..(i + 1) * vel_dim];
+            row[..d].copy_from_slice(&xs[i * d..(i + 1) * d]);
+            row[d] = st;
+            row[d + 1] = ct;
+            row[d + 2] = t;
+            row[d + 3..].copy_from_slice(summary);
+        }
+        self.velocity_net.forward_batch(vel_in, n, out, ws);
     }
 
     /// Evaluate velocity `v(t, x | s)` AND its exact or Hutchinson divergence `div_x v`.
@@ -705,9 +882,23 @@ impl TailFlowSbi {
 
     /// Encode observation `y` into the shared summary embedding `s_phi(y)`.
     ///
+    /// When constructed with [`Self::new_with_trial_set_encoder`], `y` is interpreted as
+    /// flattened items of dimension `config.data_dim` with empty `hyperparams`.
+    ///
     /// # Errors
-    /// Returns [`SbiError::DimensionMismatch`] if `y.len() != data_dim`.
+    /// Returns [`SbiError::DimensionMismatch`] if `y.len()` is incompatible with `data_dim`.
     pub fn encode_summary(&self, y: &[f64]) -> Result<Vec<f64>, SbiError> {
+        if let Some(ds) = &self.trial_encoder {
+            let item_dim = ds.item_dim();
+            if y.is_empty() || !y.len().is_multiple_of(item_dim) {
+                return Err(SbiError::DimensionMismatch {
+                    expected: item_dim,
+                    actual: y.len(),
+                });
+            }
+            let items: Vec<Vec<f64>> = y.chunks_exact(item_dim).map(<[f64]>::to_vec).collect();
+            return self.encode_trial_set_summary(&items, &[]);
+        }
         if y.len() != self.config.data_dim {
             return Err(SbiError::DimensionMismatch {
                 expected: self.config.data_dim,
@@ -720,26 +911,177 @@ impl TailFlowSbi {
         Ok(s)
     }
 
-    /// Evaluate the coupled prior-free log likelihood-ratio head
-    /// `log r_omega(y, theta) approx log(p(y | theta) / p(y))`.
+    /// Encode an exchangeable trial set `items: [M][item_dim]` and `hyperparams` into the
+    /// permutation-invariant summary embedding using the attached [`DeepSetEncoder`].
     ///
     /// # Errors
-    /// Returns [`SbiError::DimensionMismatch`] on mismatched dimensions.
-    pub fn log_likelihood_ratio(&self, y: &[f64], theta: &[f64]) -> Result<f64, SbiError> {
+    /// Returns [`SbiError`] if no [`DeepSetEncoder`] is configured or dimensions mismatch.
+    pub fn encode_trial_set_summary(
+        &self,
+        items: &[Vec<f64>],
+        hyperparams: &[f64],
+    ) -> Result<Vec<f64>, SbiError> {
+        let ds = self
+            .trial_encoder
+            .as_ref()
+            .ok_or_else(|| SbiError::InvalidConfig {
+                detail: "TailFlowSbi has no DeepSetEncoder; use new_with_trial_set_encoder"
+                    .to_owned(),
+            })?;
+        for item in items {
+            if item.len() != self.config.data_dim {
+                return Err(SbiError::DimensionMismatch {
+                    expected: self.config.data_dim,
+                    actual: item.len(),
+                });
+            }
+        }
+        let items_std = self.standardize_items(items);
+        ds.encode(&items_std, hyperparams)
+    }
+
+    fn log_likelihood_ratio_from_summary(
+        &self,
+        summary: &[f64],
+        theta: &[f64],
+    ) -> Result<f64, SbiError> {
         if theta.len() != self.config.param_dim {
             return Err(SbiError::DimensionMismatch {
                 expected: self.config.param_dim,
                 actual: theta.len(),
             });
         }
-        let summary = self.encode_summary(y)?;
         let th_std = self.standardize_theta(theta);
         let mut inp = Vec::with_capacity(self.config.summary_dim + self.config.param_dim);
-        inp.extend_from_slice(&summary);
+        inp.extend_from_slice(summary);
         inp.extend_from_slice(&th_std);
         let mut out = [0.0_f64; 1];
         self.ratio_net.forward(&inp, &mut out);
         Ok(out[0])
+    }
+
+    /// Evaluate the coupled prior-free log likelihood-ratio head
+    /// `log r_omega(y, theta) approx log(p(y | theta) / p(y))`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError::DimensionMismatch`] on mismatched dimensions.
+    pub fn log_likelihood_ratio(&self, y: &[f64], theta: &[f64]) -> Result<f64, SbiError> {
+        let summary = self.encode_summary(y)?;
+        self.log_likelihood_ratio_from_summary(&summary, theta)
+    }
+
+    /// Evaluate the coupled prior-free log likelihood-ratio head for an exchangeable trial set.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if no [`DeepSetEncoder`] is configured or dimensions mismatch.
+    pub fn log_likelihood_ratio_trial_set(
+        &self,
+        items: &[Vec<f64>],
+        hyperparams: &[f64],
+        theta: &[f64],
+    ) -> Result<f64, SbiError> {
+        let summary = self.encode_trial_set_summary(items, hyperparams)?;
+        self.log_likelihood_ratio_from_summary(&summary, theta)
+    }
+
+    fn sample_posterior_from_summary(
+        &self,
+        n: usize,
+        summary: &[f64],
+        rng: &mut Substream,
+    ) -> Vec<Vec<f64>> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        let steps = self.config.n_ode_steps;
+        let dt = 1.0 / (steps as f64);
+
+        let mut x = vec![0.0; n * d];
+        for i in 0..n {
+            self.sample_base(rng, &mut x[i * d..(i + 1) * d]);
+        }
+
+        let mut vel_in = vec![0.0; n * (d + 3 + sd)];
+        let mut k1 = vec![0.0; n * d];
+        let mut k2 = vec![0.0; n * d];
+        let mut k3 = vec![0.0; n * d];
+        let mut k4 = vec![0.0; n * d];
+        let mut tmp = vec![0.0; n * d];
+        let mut ws = ResMlpBatchWorkspace::new();
+
+        for s in 0..steps {
+            let t = (s as f64) * dt;
+            match self.config.integrator {
+                OdeIntegrator::Midpoint => {
+                    self.eval_velocity_batch(&x, t, summary, n, &mut vel_in, &mut k1, &mut ws);
+                    for j in 0..(n * d) {
+                        tmp[j] = x[j] + 0.5 * dt * k1[j];
+                    }
+                    self.eval_velocity_batch(
+                        &tmp,
+                        t + 0.5 * dt,
+                        summary,
+                        n,
+                        &mut vel_in,
+                        &mut k2,
+                        &mut ws,
+                    );
+                    for j in 0..(n * d) {
+                        x[j] += dt * k2[j];
+                    }
+                }
+                OdeIntegrator::Rk4 => {
+                    self.eval_velocity_batch(&x, t, summary, n, &mut vel_in, &mut k1, &mut ws);
+                    for j in 0..(n * d) {
+                        tmp[j] = x[j] + 0.5 * dt * k1[j];
+                    }
+                    self.eval_velocity_batch(
+                        &tmp,
+                        t + 0.5 * dt,
+                        summary,
+                        n,
+                        &mut vel_in,
+                        &mut k2,
+                        &mut ws,
+                    );
+                    for j in 0..(n * d) {
+                        tmp[j] = x[j] + 0.5 * dt * k2[j];
+                    }
+                    self.eval_velocity_batch(
+                        &tmp,
+                        t + 0.5 * dt,
+                        summary,
+                        n,
+                        &mut vel_in,
+                        &mut k3,
+                        &mut ws,
+                    );
+                    for j in 0..(n * d) {
+                        tmp[j] = x[j] + dt * k3[j];
+                    }
+                    self.eval_velocity_batch(
+                        &tmp,
+                        t + dt,
+                        summary,
+                        n,
+                        &mut vel_in,
+                        &mut k4,
+                        &mut ws,
+                    );
+                    for j in 0..(n * d) {
+                        x[j] += (dt / 6.0) * (k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j]);
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(self.unstandardize_theta(&x[i * d..(i + 1) * d]));
+        }
+        out
     }
 
     /// Sample `n` posterior draws `theta ~ q_psi(. | y_obs)` by integrating the conditional
@@ -754,56 +1096,22 @@ impl TailFlowSbi {
         rng: &mut Substream,
     ) -> Result<Vec<Vec<f64>>, SbiError> {
         let summary = self.encode_summary(y_obs)?;
-        let d = self.config.param_dim;
-        let steps = self.config.n_ode_steps;
-        let dt = 1.0 / (steps as f64);
+        Ok(self.sample_posterior_from_summary(n, &summary, rng))
+    }
 
-        let mut out = Vec::with_capacity(n);
-        let mut x = vec![0.0; d];
-        let mut k1 = vec![0.0; d];
-        let mut k2 = vec![0.0; d];
-        let mut k3 = vec![0.0; d];
-        let mut k4 = vec![0.0; d];
-        let mut tmp = vec![0.0; d];
-
-        for _ in 0..n {
-            self.sample_base(rng, &mut x);
-            for s in 0..steps {
-                let t = (s as f64) * dt;
-                match self.config.integrator {
-                    OdeIntegrator::Midpoint => {
-                        self.eval_velocity(&x, t, &summary, &mut k1);
-                        for j in 0..d {
-                            tmp[j] = x[j] + 0.5 * dt * k1[j];
-                        }
-                        self.eval_velocity(&tmp, t + 0.5 * dt, &summary, &mut k2);
-                        for j in 0..d {
-                            x[j] += dt * k2[j];
-                        }
-                    }
-                    OdeIntegrator::Rk4 => {
-                        self.eval_velocity(&x, t, &summary, &mut k1);
-                        for j in 0..d {
-                            tmp[j] = x[j] + 0.5 * dt * k1[j];
-                        }
-                        self.eval_velocity(&tmp, t + 0.5 * dt, &summary, &mut k2);
-                        for j in 0..d {
-                            tmp[j] = x[j] + 0.5 * dt * k2[j];
-                        }
-                        self.eval_velocity(&tmp, t + 0.5 * dt, &summary, &mut k3);
-                        for j in 0..d {
-                            tmp[j] = x[j] + dt * k3[j];
-                        }
-                        self.eval_velocity(&tmp, t + dt, &summary, &mut k4);
-                        for j in 0..d {
-                            x[j] += (dt / 6.0) * (k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j]);
-                        }
-                    }
-                }
-            }
-            out.push(self.unstandardize_theta(&x));
-        }
-        Ok(out)
+    /// Sample `n` posterior draws conditioned on an exchangeable trial set `(items, hyperparams)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if no [`DeepSetEncoder`] is configured or dimensions mismatch.
+    pub fn sample_posterior_trial_set(
+        &self,
+        n: usize,
+        items: &[Vec<f64>],
+        hyperparams: &[f64],
+        rng: &mut Substream,
+    ) -> Result<Vec<Vec<f64>>, SbiError> {
+        let summary = self.encode_trial_set_summary(items, hyperparams)?;
+        Ok(self.sample_posterior_from_summary(n, &summary, rng))
     }
 
     /// Approximate conditional log-density `log q_psi(theta | context.data)` via backward
@@ -822,19 +1130,17 @@ impl TailFlowSbi {
         self.log_prob_posterior(theta, context.data)
     }
 
-    /// Evaluate approximate `log q_psi(theta | y_obs)` by integrating the flow ODE backward from `t = 1`
-    /// to `t = 0` with instantaneous change-of-variables divergence tracking.
-    ///
-    /// # Errors
-    /// Returns [`SbiError::DimensionMismatch`] on dimension mismatch.
-    pub fn log_prob_posterior(&self, theta: &[f64], y_obs: &[f64]) -> Result<f64, SbiError> {
+    fn log_prob_posterior_from_summary(
+        &self,
+        theta: &[f64],
+        summary: &[f64],
+    ) -> Result<f64, SbiError> {
         if theta.len() != self.config.param_dim {
             return Err(SbiError::DimensionMismatch {
                 expected: self.config.param_dim,
                 actual: theta.len(),
             });
         }
-        let summary = self.encode_summary(y_obs)?;
         let d = self.config.param_dim;
         let steps = self.config.n_ode_steps;
         let dt = 1.0 / (steps as f64);
@@ -848,33 +1154,33 @@ impl TailFlowSbi {
             let t = 1.0 - (s as f64) * dt;
             match self.config.integrator {
                 OdeIntegrator::Midpoint => {
-                    let (k1, _) = self.eval_velocity_and_div(&x, t, &summary, &mut rng);
+                    let (k1, _) = self.eval_velocity_and_div(&x, t, summary, &mut rng);
                     for j in 0..d {
                         tmp[j] = x[j] - 0.5 * dt * k1[j];
                     }
                     let (k2, div2) =
-                        self.eval_velocity_and_div(&tmp, t - 0.5 * dt, &summary, &mut rng);
+                        self.eval_velocity_and_div(&tmp, t - 0.5 * dt, summary, &mut rng);
                     for j in 0..d {
                         x[j] -= dt * k2[j];
                     }
                     int_div += dt * div2;
                 }
                 OdeIntegrator::Rk4 => {
-                    let (k1, div1) = self.eval_velocity_and_div(&x, t, &summary, &mut rng);
+                    let (k1, div1) = self.eval_velocity_and_div(&x, t, summary, &mut rng);
                     for j in 0..d {
                         tmp[j] = x[j] - 0.5 * dt * k1[j];
                     }
                     let (k2, div2) =
-                        self.eval_velocity_and_div(&tmp, t - 0.5 * dt, &summary, &mut rng);
+                        self.eval_velocity_and_div(&tmp, t - 0.5 * dt, summary, &mut rng);
                     for j in 0..d {
                         tmp[j] = x[j] - 0.5 * dt * k2[j];
                     }
                     let (k3, div3) =
-                        self.eval_velocity_and_div(&tmp, t - 0.5 * dt, &summary, &mut rng);
+                        self.eval_velocity_and_div(&tmp, t - 0.5 * dt, summary, &mut rng);
                     for j in 0..d {
                         tmp[j] = x[j] - dt * k3[j];
                     }
-                    let (k4, div4) = self.eval_velocity_and_div(&tmp, t - dt, &summary, &mut rng);
+                    let (k4, div4) = self.eval_velocity_and_div(&tmp, t - dt, summary, &mut rng);
                     for j in 0..d {
                         x[j] -= (dt / 6.0) * (k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j]);
                     }
@@ -884,6 +1190,30 @@ impl TailFlowSbi {
         }
         // log q(theta | y) = log p_0(x_0) - int_0^1 div v_t dt - sum_j ln sd_th[j]
         Ok(self.base_log_prob(&x) - int_div - self.log_det_sd_th)
+    }
+
+    /// Evaluate approximate `log q_psi(theta | y_obs)` by integrating the flow ODE backward from `t = 1`
+    /// to `t = 0` with instantaneous change-of-variables divergence tracking.
+    ///
+    /// # Errors
+    /// Returns [`SbiError::DimensionMismatch`] on dimension mismatch.
+    pub fn log_prob_posterior(&self, theta: &[f64], y_obs: &[f64]) -> Result<f64, SbiError> {
+        let summary = self.encode_summary(y_obs)?;
+        self.log_prob_posterior_from_summary(theta, &summary)
+    }
+
+    /// Evaluate approximate `log q_psi(theta | items, hyperparams)` for an exchangeable trial set.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if no [`DeepSetEncoder`] is configured or dimensions mismatch.
+    pub fn log_prob_posterior_trial_set(
+        &self,
+        theta: &[f64],
+        items: &[Vec<f64>],
+        hyperparams: &[f64],
+    ) -> Result<f64, SbiError> {
+        let summary = self.encode_trial_set_summary(items, hyperparams)?;
+        self.log_prob_posterior_from_summary(theta, &summary)
     }
 
     /// Compute the per-example gradient of the combined flow-matching + contrastive ratio
@@ -1048,16 +1378,305 @@ impl TailFlowSbi {
         (flat, flow_loss, ratio_loss)
     }
 
-    /// Fit [`TailFlowSbi`] on simulated `(y, theta)` pairs (with optional pathwise scores).
+    /// Shared batched OT-CFM + Multi-Negative `InfoNCE` (+ optional pathwise score-matching)
+    /// forward/backward step on precomputed `summaries: [b_len, sd]` and `x1_batch: [b_len, d]`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn train_flow_and_ratio_batch(
+        &self,
+        summaries: &[f64],
+        x1_batch: &[f64],
+        cond_for_ot: &[f64],
+        d_cond: usize,
+        target_scores_batch: Option<&[f64]>,
+        b_len: usize,
+        bufs: &mut TailFlowBatchBuffers,
+        rng: &mut Substream,
+    ) {
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        let vel_in_dim = d + 3 + sd;
+        let rat_in_dim = sd + d;
+        let inv_b = 1.0 / (b_len as f64);
+        let inv_d = 1.0 / (d as f64);
+
+        bufs.d_summaries[..b_len * sd].fill(0.0);
+
+        // 1. Conditional Minibatch OT-CFM pairing + Logit-Normal t sampling.
+        for i in 0..b_len {
+            self.sample_base(rng, &mut bufs.x0[i * d..(i + 1) * d]);
+        }
+        conditional_minibatch_ot_pairing(
+            &bufs.x0[..b_len * d],
+            &x1_batch[..b_len * d],
+            &cond_for_ot[..b_len * d_cond],
+            b_len,
+            d,
+            d_cond,
+            &mut bufs.ot_cost,
+            &mut bufs.ot_assign,
+        );
+
+        for i in 0..b_len {
+            let t = sigmoid(rng.normal_f64()).clamp(1e-4, 1.0 - 1e-4);
+            let x0_i = &bufs.x0[bufs.ot_assign[i] * d..(bufs.ot_assign[i] + 1) * d];
+            let x1_i = &x1_batch[i * d..(i + 1) * d];
+            let xt_i = &mut bufs.xt[i * d..(i + 1) * d];
+            let ut_i = &mut bufs.ut[i * d..(i + 1) * d];
+            for j in 0..d {
+                xt_i[j] = (1.0 - t) * x0_i[j] + t * x1_i[j];
+                ut_i[j] = x1_i[j] - x0_i[j];
+            }
+            let (st, ct) = (PI * t).sin_cos();
+            let row = &mut bufs.vel_in[i * vel_in_dim..(i + 1) * vel_in_dim];
+            row[..d].copy_from_slice(xt_i);
+            row[d] = st;
+            row[d + 1] = ct;
+            row[d + 2] = t;
+            row[d + 3..].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+        }
+
+        self.velocity_net.forward_batch_cached(
+            &bufs.vel_in[..b_len * vel_in_dim],
+            b_len,
+            &mut bufs.v_pred[..b_len * d],
+            &mut bufs.vel_ws,
+        );
+        for k in 0..(b_len * d) {
+            let err = bufs.v_pred[k] - bufs.ut[k];
+            bufs.dv[k] = 2.0 * err * inv_d * inv_b;
+        }
+        self.velocity_net.backward_batch_accum(
+            &bufs.vel_in[..b_len * vel_in_dim],
+            &bufs.dv[..b_len * d],
+            b_len,
+            &mut bufs.vel_ws,
+            &mut bufs.vel_grads,
+            &mut bufs.d_vel_in[..b_len * vel_in_dim],
+        );
+        for i in 0..b_len {
+            let d_sum = &bufs.d_vel_in[i * vel_in_dim + d + 3..(i + 1) * vel_in_dim];
+            let dst = &mut bufs.d_summaries[i * sd..(i + 1) * sd];
+            for j in 0..sd {
+                dst[j] += d_sum[j];
+            }
+        }
+
+        // 2. Coupled Prior-Free Likelihood-Ratio Head: In-batch Multi-Negative InfoNCE + balanced BCE.
+        let rw = self.config.ratio_loss_weight;
+        if rw > 0.0 && b_len >= 2 {
+            // Optional pathwise score-matching supervision on positive pairs.
+            if let Some(scores_batch) = target_scores_batch
+                && self.config.score_loss_weight > 0.0
+            {
+                let mut pos_in = vec![0.0; b_len * rat_in_dim];
+                let mut pert_in = vec![0.0; b_len * rat_in_dim];
+                for i in 0..b_len {
+                    let row = &mut pos_in[i * rat_in_dim..(i + 1) * rat_in_dim];
+                    row[..sd].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+                    row[sd..].copy_from_slice(&x1_batch[i * d..(i + 1) * d]);
+                }
+                let mut pos_out = vec![0.0; b_len];
+                let mut pos_ws = ResMlpBatchWorkspace::new();
+                self.ratio_net
+                    .forward_batch_cached(&pos_in, b_len, &mut pos_out, &mut pos_ws);
+                let ones = vec![1.0; b_len];
+                let mut dummy = ResMlpGrads::zeros_like(&self.ratio_net);
+                let mut d_in_unit = vec![0.0; b_len * rat_in_dim];
+                self.ratio_net.backward_batch_accum(
+                    &pos_in,
+                    &ones,
+                    b_len,
+                    &mut pos_ws,
+                    &mut dummy,
+                    &mut d_in_unit,
+                );
+                let eps = 1e-4;
+                pert_in.copy_from_slice(&pos_in);
+                for i in 0..b_len {
+                    for j in 0..d {
+                        let pred_score = d_in_unit[i * rat_in_dim + sd + j] / self.sd_th[j];
+                        let err = pred_score - scores_batch[i * d + j];
+                        pert_in[i * rat_in_dim + sd + j] += eps * err / self.sd_th[j];
+                    }
+                }
+                let mut pert_out = vec![0.0; b_len];
+                let mut pert_ws = ResMlpBatchWorkspace::new();
+                self.ratio_net
+                    .forward_batch_cached(&pert_in, b_len, &mut pert_out, &mut pert_ws);
+                let sw = (self.config.score_loss_weight / (eps * (d as f64))) * inv_b;
+                let dy_plus = vec![sw; b_len];
+                let dy_minus = vec![-sw; b_len];
+                self.ratio_net.backward_batch_accum(
+                    &pert_in,
+                    &dy_plus,
+                    b_len,
+                    &mut pert_ws,
+                    &mut bufs.rat_grads,
+                    &mut d_in_unit,
+                );
+                self.ratio_net.backward_batch_accum(
+                    &pos_in,
+                    &dy_minus,
+                    b_len,
+                    &mut pos_ws,
+                    &mut bufs.rat_grads,
+                    &mut d_in_unit,
+                );
+            }
+
+            let n_pairs = b_len * b_len;
+            bufs.ensure_ratio_pairs(n_pairs, rat_in_dim);
+            for i in 0..b_len {
+                let sum_i = &summaries[i * sd..(i + 1) * sd];
+                for j in 0..b_len {
+                    let off = (i * b_len + j) * rat_in_dim;
+                    bufs.rat_in[off..off + sd].copy_from_slice(sum_i);
+                    bufs.rat_in[off + sd..off + rat_in_dim]
+                        .copy_from_slice(&x1_batch[j * d..(j + 1) * d]);
+                }
+            }
+            self.ratio_net.forward_batch_cached(
+                &bufs.rat_in[..n_pairs * rat_in_dim],
+                n_pairs,
+                &mut bufs.logits[..n_pairs],
+                &mut bufs.rat_ws,
+            );
+
+            let inv_neg = 1.0 / ((b_len - 1) as f64);
+            let scale = rw * inv_b;
+            let w_nce = 0.7_f64;
+            let w_bce = 0.3_f64;
+            for i in 0..b_len {
+                let row = &bufs.logits[i * b_len..(i + 1) * b_len];
+                let lse = log_sum_exp(row);
+                let d_row = &mut bufs.d_logits[i * b_len..(i + 1) * b_len];
+                for j in 0..b_len {
+                    let p_soft = (row[j] - lse).exp();
+                    let p_sig = sigmoid(row[j]);
+                    if j == i {
+                        d_row[j] = scale * (w_nce * (p_soft - 1.0) + w_bce * (p_sig - 1.0));
+                    } else {
+                        d_row[j] = scale * (w_nce * p_soft + w_bce * p_sig * inv_neg);
+                    }
+                }
+            }
+
+            self.ratio_net.backward_batch_accum(
+                &bufs.rat_in[..n_pairs * rat_in_dim],
+                &bufs.d_logits[..n_pairs],
+                n_pairs,
+                &mut bufs.rat_ws,
+                &mut bufs.rat_grads,
+                &mut bufs.d_rat_in[..n_pairs * rat_in_dim],
+            );
+            for i in 0..b_len {
+                let dst = &mut bufs.d_summaries[i * sd..(i + 1) * sd];
+                for j in 0..b_len {
+                    let off = (i * b_len + j) * rat_in_dim;
+                    for k in 0..sd {
+                        dst[k] += bufs.d_rat_in[off + k];
+                    }
+                }
+            }
+        }
+    }
+
+    fn eval_losses_batched(
+        &self,
+        y_stds: &[f64],
+        th_stds: &[f64],
+        n: usize,
+        rng: &mut Substream,
+    ) -> (f64, f64) {
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        let vel_in_dim = d + 3 + sd;
+        let rat_in_dim = sd + d;
+        let inv_d = 1.0 / (d as f64);
+
+        let mut enc_ws = ResMlpBatchWorkspace::new();
+        let mut vel_ws = ResMlpBatchWorkspace::new();
+        let mut rat_ws = ResMlpBatchWorkspace::new();
+
+        let mut summaries = vec![0.0; n * sd];
+        self.encoder
+            .forward_batch(y_stds, n, &mut summaries, &mut enc_ws);
+
+        let mut x0 = vec![0.0; n * d];
+        let mut vel_in = vec![0.0; n * vel_in_dim];
+        let mut ut = vec![0.0; n * d];
+        for i in 0..n {
+            self.sample_base(rng, &mut x0[i * d..(i + 1) * d]);
+            let t = sigmoid(rng.normal_f64()).clamp(1e-4, 1.0 - 1e-4);
+            let (st, ct) = (PI * t).sin_cos();
+            let row = &mut vel_in[i * vel_in_dim..(i + 1) * vel_in_dim];
+            for j in 0..d {
+                let x0j = x0[i * d + j];
+                let x1j = th_stds[i * d + j];
+                row[j] = (1.0 - t) * x0j + t * x1j;
+                ut[i * d + j] = x1j - x0j;
+            }
+            row[d] = st;
+            row[d + 1] = ct;
+            row[d + 2] = t;
+            row[d + 3..].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+        }
+        let mut v_pred = vec![0.0; n * d];
+        self.velocity_net
+            .forward_batch(&vel_in, n, &mut v_pred, &mut vel_ws);
+        let mut flow_loss = 0.0;
+        for k in 0..(n * d) {
+            let err = v_pred[k] - ut[k];
+            flow_loss += err * err * inv_d;
+        }
+        flow_loss /= n as f64;
+
+        let mut ratio_loss = 0.0;
+        if self.config.ratio_loss_weight > 0.0 && n >= 2 {
+            let mut rat_in = vec![0.0; 2 * n * rat_in_dim];
+            for i in 0..n {
+                let neg = (i + 1) % n;
+                let off_p = 2 * i * rat_in_dim;
+                rat_in[off_p..off_p + sd].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+                rat_in[off_p + sd..off_p + rat_in_dim]
+                    .copy_from_slice(&th_stds[i * d..(i + 1) * d]);
+
+                let off_n = (2 * i + 1) * rat_in_dim;
+                rat_in[off_n..off_n + sd].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+                rat_in[off_n + sd..off_n + rat_in_dim]
+                    .copy_from_slice(&th_stds[neg * d..(neg + 1) * d]);
+            }
+            let mut logits = vec![0.0; 2 * n];
+            self.ratio_net
+                .forward_batch(&rat_in, 2 * n, &mut logits, &mut rat_ws);
+            for i in 0..n {
+                let p_pos = sigmoid(logits[2 * i]);
+                let p_neg = sigmoid(logits[2 * i + 1]);
+                ratio_loss -= p_pos.max(1e-12).ln() + (1.0 - p_neg).max(1e-12).ln();
+            }
+            ratio_loss /= n as f64;
+        }
+        (flow_loss, ratio_loss)
+    }
+
+    /// Fit [`TailFlowSbi`] on simulated `(y, theta)` pairs (with optional pathwise scores)
+    /// using Conditional Minibatch OT-CFM pairing, Logit-Normal `t` sampling, in-batch
+    /// Multi-Negative `InfoNCE` for `r_omega`, batched `faer` GEMMs, and zero-allocation `AdamW`.
     ///
     /// # Errors
     /// Returns [`SbiError`] if training data is empty or dimensions mismatch.
+    #[allow(clippy::too_many_lines)]
     pub fn fit(
         &mut self,
         ys: &[Vec<f64>],
         thetas: &[Vec<f64>],
         target_scores: Option<&[Vec<f64>]>,
     ) -> Result<TailFlowTrainingSummary, SbiError> {
+        if self.trial_encoder.is_some() {
+            return Err(SbiError::InvalidConfig {
+                detail: "model has a DeepSetEncoder; use fit_trial_sets instead of fit".to_owned(),
+            });
+        }
         let n = ys.len();
         if n < 4 || thetas.len() != n {
             return Err(SbiError::InsufficientData {
@@ -1067,16 +1686,61 @@ impl TailFlowSbi {
                 ),
             });
         }
+        let dy = self.config.data_dim;
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        for i in 0..n {
+            if ys[i].len() != dy {
+                return Err(SbiError::DimensionMismatch {
+                    expected: dy,
+                    actual: ys[i].len(),
+                });
+            }
+            if thetas[i].len() != d {
+                return Err(SbiError::DimensionMismatch {
+                    expected: d,
+                    actual: thetas[i].len(),
+                });
+            }
+        }
+        if let Some(scores) = target_scores
+            && scores.len() != n
+        {
+            return Err(SbiError::DimensionMismatch {
+                expected: n,
+                actual: scores.len(),
+            });
+        }
+
         self.fit_standardizers(ys, thetas);
+        let mut y_stds = Vec::with_capacity(n * dy);
+        let mut th_stds = Vec::with_capacity(n * d);
+        for i in 0..n {
+            for j in 0..dy {
+                y_stds.push((ys[i][j] - self.mu_y[j]) / self.sd_y[j]);
+            }
+            for j in 0..d {
+                th_stds.push((thetas[i][j] - self.mu_th[j]) / self.sd_th[j]);
+            }
+        }
 
         let mut rng = Substream::new(self.config.seed, PhaseDomain::Pilot, 2, 0);
-        let (initial_flow_loss, _) = self.eval_losses(ys, thetas, &mut rng);
+        let (initial_flow_loss, _) = self.eval_losses_batched(&y_stds, &th_stds, n, &mut rng);
 
         let n_params = self.total_params();
         let mut adam = AdamState::new(n_params);
         let mut order: Vec<usize> = (0..n).collect();
         let bs = self.config.batch_size.clamp(1, n);
-        let mut batch_grad = vec![0.0; n_params];
+
+        let mut enc_grads = ResMlpGrads::zeros_like(&self.encoder);
+        let mut enc_ws = ResMlpBatchWorkspace::new();
+        let mut bufs = TailFlowBatchBuffers::new(&self.velocity_net, &self.ratio_net, bs, d, sd);
+        let mut y_batch = vec![0.0; bs * dy];
+        let mut x1_batch = vec![0.0; bs * d];
+        let mut summaries = vec![0.0; bs * sd];
+        let mut d_y_batch = vec![0.0; bs * dy];
+        let mut scores_batch = vec![0.0; bs * d];
+        let has_valid_scores = target_scores.is_some_and(|s| s.iter().all(|v| v.len() == d));
 
         for ep in 0..self.config.epochs {
             shuffle_indices(&mut order, &mut rng);
@@ -1088,34 +1752,71 @@ impl TailFlowSbi {
                 let end = (start + bs).min(n);
                 let batch = &order[start..end];
                 let b_len = batch.len();
-                batch_grad.fill(0.0);
+
+                enc_grads.zero();
+                bufs.zero_grads();
 
                 for (pos, &idx) in batch.iter().enumerate() {
-                    let neg_idx = batch[(pos + 1) % b_len];
-                    let score = target_scores.map(|s| s[idx].as_slice());
-                    let (g, _, _) = self.single_pair_gradient(
-                        &ys[idx],
-                        &thetas[idx],
-                        &thetas[neg_idx],
-                        score,
-                        &mut rng,
-                    );
-                    for j in 0..n_params {
-                        batch_grad[j] += g[j];
+                    y_batch[pos * dy..(pos + 1) * dy]
+                        .copy_from_slice(&y_stds[idx * dy..(idx + 1) * dy]);
+                    x1_batch[pos * d..(pos + 1) * d]
+                        .copy_from_slice(&th_stds[idx * d..(idx + 1) * d]);
+                    if let Some(scores) = target_scores
+                        && scores[idx].len() == d
+                    {
+                        scores_batch[pos * d..(pos + 1) * d].copy_from_slice(&scores[idx]);
                     }
                 }
-                let inv_b = 1.0 / (b_len as f64);
-                for g in &mut batch_grad {
-                    *g *= inv_b;
+                let scores_opt = if has_valid_scores {
+                    Some(&scores_batch[..b_len * d])
+                } else {
+                    None
+                };
+
+                self.encoder.forward_batch_cached(
+                    &y_batch[..b_len * dy],
+                    b_len,
+                    &mut summaries[..b_len * sd],
+                    &mut enc_ws,
+                );
+
+                self.train_flow_and_ratio_batch(
+                    &summaries[..b_len * sd],
+                    &x1_batch[..b_len * d],
+                    &y_batch[..b_len * dy],
+                    dy,
+                    scores_opt,
+                    b_len,
+                    &mut bufs,
+                    &mut rng,
+                );
+
+                self.encoder.backward_batch_accum(
+                    &y_batch[..b_len * dy],
+                    &bufs.d_summaries[..b_len * sd],
+                    b_len,
+                    &mut enc_ws,
+                    &mut enc_grads,
+                    &mut d_y_batch[..b_len * dy],
+                );
+
+                let grad_sq = enc_grads.grad_sq_norm() + bufs.grad_sq_norm();
+                if let Some(step) = adam.begin_step(grad_sq, lr, self.config.weight_decay, 5.0) {
+                    let mut offset = 0;
+                    self.encoder
+                        .adam_step(&enc_grads, &mut adam, &mut offset, step);
+                    self.velocity_net
+                        .adam_step(&bufs.vel_grads, &mut adam, &mut offset, step);
+                    self.ratio_net
+                        .adam_step(&bufs.rat_grads, &mut adam, &mut offset, step);
                 }
-                let mut params = self.flatten_params();
-                adam.update(&mut params, &batch_grad, lr, self.config.weight_decay, 5.0);
-                self.load_params(&params);
+
                 start = end;
             }
         }
 
-        let (final_flow_loss, final_ratio_loss) = self.eval_losses(ys, thetas, &mut rng);
+        let (final_flow_loss, final_ratio_loss) =
+            self.eval_losses_batched(&y_stds, &th_stds, n, &mut rng);
         self.update_reference_summaries(ys);
 
         Ok(TailFlowTrainingSummary {
@@ -1124,6 +1825,291 @@ impl TailFlowSbi {
             final_flow_loss,
             final_ratio_loss,
         })
+    }
+
+    /// Fit [`TailFlowSbi`] end-to-end on exchangeable trial sets `trial_sets[i]: [M_i][item_dim]`
+    /// and global `hyperparams[i]: [hyper_dim]` using the attached [`DeepSetEncoder`].
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if no [`DeepSetEncoder`] is configured, data is insufficient, or
+    /// dimensions mismatch.
+    #[allow(clippy::too_many_lines)]
+    pub fn fit_trial_sets(
+        &mut self,
+        trial_sets: &[Vec<Vec<f64>>],
+        hyperparams: &[Vec<f64>],
+        thetas: &[Vec<f64>],
+    ) -> Result<TailFlowTrainingSummary, SbiError> {
+        let ds_ref = self
+            .trial_encoder
+            .as_ref()
+            .ok_or_else(|| SbiError::InvalidConfig {
+                detail: "TailFlowSbi has no DeepSetEncoder; use new_with_trial_set_encoder"
+                    .to_owned(),
+            })?;
+        let n = trial_sets.len();
+        if n < 4 || hyperparams.len() != n || thetas.len() != n {
+            return Err(SbiError::InsufficientData {
+                detail: format!(
+                    "fit_trial_sets requires >= 4 matched (trial_sets, hyperparams, thetas), got ({n}, {}, {})",
+                    hyperparams.len(),
+                    thetas.len()
+                ),
+            });
+        }
+        let item_dim = ds_ref.item_dim();
+        let hyper_dim = ds_ref.hyper_dim();
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        for i in 0..n {
+            if trial_sets[i].is_empty() {
+                return Err(SbiError::InsufficientData {
+                    detail: format!("trial_sets[{i}] must contain at least 1 item"),
+                });
+            }
+            for item in &trial_sets[i] {
+                if item.len() != item_dim {
+                    return Err(SbiError::DimensionMismatch {
+                        expected: item_dim,
+                        actual: item.len(),
+                    });
+                }
+            }
+            if hyperparams[i].len() != hyper_dim {
+                return Err(SbiError::DimensionMismatch {
+                    expected: hyper_dim,
+                    actual: hyperparams[i].len(),
+                });
+            }
+            if thetas[i].len() != d {
+                return Err(SbiError::DimensionMismatch {
+                    expected: d,
+                    actual: thetas[i].len(),
+                });
+            }
+        }
+
+        self.fit_standardizers_trial_sets(trial_sets, thetas);
+        let std_sets: Vec<Vec<Vec<f64>>> = trial_sets
+            .iter()
+            .map(|items| self.standardize_items(items))
+            .collect();
+        let mut th_stds = Vec::with_capacity(n * d);
+        for th in thetas {
+            for j in 0..d {
+                th_stds.push((th[j] - self.mu_th[j]) / self.sd_th[j]);
+            }
+        }
+
+        let mut rng = Substream::new(self.config.seed, PhaseDomain::Pilot, 2, 1);
+        let (initial_flow_loss, _) =
+            self.eval_losses_trial_sets(&std_sets, hyperparams, &th_stds, &mut rng)?;
+
+        let n_params = self.total_params();
+        let mut adam = AdamState::new(n_params);
+        let mut order: Vec<usize> = (0..n).collect();
+        let bs = self.config.batch_size.clamp(1, n);
+
+        let Some(ds_ref) = self.trial_encoder.as_ref() else {
+            return Err(SbiError::InvalidConfig {
+                detail: "model has no DeepSetEncoder".to_owned(),
+            });
+        };
+        let mut ds_grads = DeepSetGrads::zeros_like(ds_ref);
+        let mut bufs = TailFlowBatchBuffers::new(&self.velocity_net, &self.ratio_net, bs, d, sd);
+        let mut summaries = vec![0.0; bs * sd];
+        let mut x1_batch = vec![0.0; bs * d];
+
+        for ep in 0..self.config.epochs {
+            shuffle_indices(&mut order, &mut rng);
+            let prog = (ep as f64) / (self.config.epochs.max(1) as f64);
+            let lr = self.config.learning_rate * (0.1 + 0.9 * 0.5 * (1.0 + (PI * prog).cos()));
+
+            let mut start = 0;
+            while start < n {
+                let end = (start + bs).min(n);
+                let batch = &order[start..end];
+                let b_len = batch.len();
+
+                ds_grads.zero();
+                bufs.zero_grads();
+
+                for (pos, &idx) in batch.iter().enumerate() {
+                    x1_batch[pos * d..(pos + 1) * d]
+                        .copy_from_slice(&th_stds[idx * d..(idx + 1) * d]);
+                }
+
+                let Some(ds) = self.trial_encoder.as_ref() else {
+                    return Err(SbiError::InvalidConfig {
+                        detail: "model has no DeepSetEncoder".to_owned(),
+                    });
+                };
+                let enc_caches: Vec<DeepSetCache> = {
+                    #[cfg(feature = "parallel")]
+                    {
+                        let res: Vec<Result<(DeepSetCache, Vec<f64>), SbiError>> = batch
+                            .par_iter()
+                            .map(|&idx| {
+                                let mut s = vec![0.0; sd];
+                                let c =
+                                    ds.forward_cached(&std_sets[idx], &hyperparams[idx], &mut s)?;
+                                Ok((c, s))
+                            })
+                            .collect();
+                        let mut caches = Vec::with_capacity(b_len);
+                        for (pos, r) in res.into_iter().enumerate() {
+                            let (c, s) = r?;
+                            summaries[pos * sd..(pos + 1) * sd].copy_from_slice(&s);
+                            caches.push(c);
+                        }
+                        caches
+                    }
+                    #[cfg(not(feature = "parallel"))]
+                    {
+                        let mut caches = Vec::with_capacity(b_len);
+                        for (pos, &idx) in batch.iter().enumerate() {
+                            let c = ds.forward_cached(
+                                &std_sets[idx],
+                                &hyperparams[idx],
+                                &mut summaries[pos * sd..(pos + 1) * sd],
+                            )?;
+                            caches.push(c);
+                        }
+                        caches
+                    }
+                };
+
+                self.train_flow_and_ratio_batch(
+                    &summaries[..b_len * sd],
+                    &x1_batch[..b_len * d],
+                    &summaries[..b_len * sd],
+                    sd,
+                    None,
+                    b_len,
+                    &mut bufs,
+                    &mut rng,
+                );
+
+                for pos in 0..b_len {
+                    ds.backward_accum(
+                        &bufs.d_summaries[pos * sd..(pos + 1) * sd],
+                        &enc_caches[pos],
+                        &mut ds_grads,
+                    );
+                }
+
+                let grad_sq = ds_grads.grad_sq_norm() + bufs.grad_sq_norm();
+                if let Some(step) = adam.begin_step(grad_sq, lr, self.config.weight_decay, 5.0) {
+                    let mut offset = 0;
+                    if let Some(ds_mut) = self.trial_encoder.as_mut() {
+                        ds_mut.adam_step(&ds_grads, &mut adam, &mut offset, step);
+                    }
+                    self.velocity_net
+                        .adam_step(&bufs.vel_grads, &mut adam, &mut offset, step);
+                    self.ratio_net
+                        .adam_step(&bufs.rat_grads, &mut adam, &mut offset, step);
+                }
+
+                start = end;
+            }
+        }
+
+        let (final_flow_loss, final_ratio_loss) =
+            self.eval_losses_trial_sets(&std_sets, hyperparams, &th_stds, &mut rng)?;
+        self.update_reference_summaries_trial_sets(trial_sets, hyperparams);
+
+        Ok(TailFlowTrainingSummary {
+            n_train: n,
+            initial_flow_loss,
+            final_flow_loss,
+            final_ratio_loss,
+        })
+    }
+
+    fn eval_losses_trial_sets(
+        &self,
+        std_sets: &[Vec<Vec<f64>>],
+        hyperparams: &[Vec<f64>],
+        th_stds: &[f64],
+        rng: &mut Substream,
+    ) -> Result<(f64, f64), SbiError> {
+        let ds = self
+            .trial_encoder
+            .as_ref()
+            .ok_or_else(|| SbiError::InvalidConfig {
+                detail: "missing trial_encoder".to_owned(),
+            })?;
+        let n = std_sets.len();
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        let vel_in_dim = d + 3 + sd;
+        let rat_in_dim = sd + d;
+        let inv_d = 1.0 / (d as f64);
+
+        let mut summaries = vec![0.0; n * sd];
+        for i in 0..n {
+            let _ = ds.forward_cached(
+                &std_sets[i],
+                &hyperparams[i],
+                &mut summaries[i * sd..(i + 1) * sd],
+            )?;
+        }
+
+        let mut vel_in = vec![0.0; n * vel_in_dim];
+        let mut ut = vec![0.0; n * d];
+        let mut x0 = vec![0.0; d];
+        for i in 0..n {
+            self.sample_base(rng, &mut x0);
+            let t = sigmoid(rng.normal_f64()).clamp(1e-4, 1.0 - 1e-4);
+            let (st, ct) = (PI * t).sin_cos();
+            let row = &mut vel_in[i * vel_in_dim..(i + 1) * vel_in_dim];
+            for j in 0..d {
+                let x1j = th_stds[i * d + j];
+                row[j] = (1.0 - t) * x0[j] + t * x1j;
+                ut[i * d + j] = x1j - x0[j];
+            }
+            row[d] = st;
+            row[d + 1] = ct;
+            row[d + 2] = t;
+            row[d + 3..].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+        }
+        let mut vel_ws = ResMlpBatchWorkspace::new();
+        let mut v_pred = vec![0.0; n * d];
+        self.velocity_net
+            .forward_batch(&vel_in, n, &mut v_pred, &mut vel_ws);
+        let mut flow_loss = 0.0;
+        for k in 0..(n * d) {
+            let err = v_pred[k] - ut[k];
+            flow_loss += err * err * inv_d;
+        }
+        flow_loss /= n as f64;
+
+        let mut ratio_loss = 0.0;
+        if self.config.ratio_loss_weight > 0.0 && n >= 2 {
+            let mut rat_in = vec![0.0; 2 * n * rat_in_dim];
+            for i in 0..n {
+                let neg = (i + 1) % n;
+                let off_p = 2 * i * rat_in_dim;
+                rat_in[off_p..off_p + sd].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+                rat_in[off_p + sd..off_p + rat_in_dim]
+                    .copy_from_slice(&th_stds[i * d..(i + 1) * d]);
+                let off_n = (2 * i + 1) * rat_in_dim;
+                rat_in[off_n..off_n + sd].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+                rat_in[off_n + sd..off_n + rat_in_dim]
+                    .copy_from_slice(&th_stds[neg * d..(neg + 1) * d]);
+            }
+            let mut rat_ws = ResMlpBatchWorkspace::new();
+            let mut logits = vec![0.0; 2 * n];
+            self.ratio_net
+                .forward_batch(&rat_in, 2 * n, &mut logits, &mut rat_ws);
+            for i in 0..n {
+                let p_pos = sigmoid(logits[2 * i]);
+                let p_neg = sigmoid(logits[2 * i + 1]);
+                ratio_loss -= p_pos.max(1e-12).ln() + (1.0 - p_neg).max(1e-12).ln();
+            }
+            ratio_loss /= n as f64;
+        }
+        Ok((flow_loss, ratio_loss))
     }
 
     /// Multi-fidelity coupled control-variate training using cheap low-fidelity pairs
@@ -1249,48 +2235,52 @@ impl TailFlowSbi {
         (fl / (n as f64), rl / (n as f64))
     }
 
-    /// **Zero-retrain prior shift**: warm-started from `q_psi(. | y_obs)` (optionally mixed with
-    /// a defensive prior sampler), runs importance/tempered correction targeting
-    /// `p_new(theta) * r_omega(y_obs, theta)^beta` with Paper 14 HZ-PSIS diagnostics.
-    ///
-    /// # Errors
-    /// Returns [`SbiError`] on dimension mismatch, `n_draws == 0`, or invalid `beta`.
-    pub fn sample_with_prior_shift<F>(
+    #[allow(clippy::type_complexity)]
+    fn eval_prior_shift_terms(
         &self,
-        y_obs: &[f64],
-        n_draws: usize,
-        beta: f64,
-        mut new_prior_log_prob: F,
+        summary: &[f64],
+        proposal_draws: &[Vec<f64>],
+        new_prior_log_prob: &mut dyn FnMut(&[f64]) -> f64,
+    ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), SbiError> {
+        #[cfg(feature = "parallel")]
+        let model_terms: Vec<Result<(f64, f64), SbiError>> = proposal_draws
+            .par_iter()
+            .map(|th| {
+                let lp_q = self.log_prob_posterior_from_summary(th, summary)?;
+                let lr = self.log_likelihood_ratio_from_summary(summary, th)?;
+                Ok((lp_q, lr))
+            })
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let model_terms: Vec<Result<(f64, f64), SbiError>> = proposal_draws
+            .iter()
+            .map(|th| {
+                let lp_q = self.log_prob_posterior_from_summary(th, summary)?;
+                let lr = self.log_likelihood_ratio_from_summary(summary, th)?;
+                Ok((lp_q, lr))
+            })
+            .collect();
+
+        let n = proposal_draws.len();
+        let mut lp_q_vec = Vec::with_capacity(n);
+        let mut lr_vec = Vec::with_capacity(n);
+        let mut lp_new_vec = Vec::with_capacity(n);
+        for (th, res) in proposal_draws.iter().zip(model_terms) {
+            let (lp_q, lr) = res?;
+            lp_q_vec.push(lp_q);
+            lr_vec.push(lr);
+            lp_new_vec.push(new_prior_log_prob(th));
+        }
+        Ok((lp_new_vec, lr_vec, lp_q_vec))
+    }
+
+    fn build_prior_shift_result(
+        &self,
+        proposal_draws: Vec<Vec<f64>>,
+        log_weights: Vec<f64>,
+        psis: &HzPsisResult,
         rng: &mut Substream,
-    ) -> Result<PriorShiftResult, SbiError>
-    where
-        F: FnMut(&[f64]) -> f64,
-    {
-        if n_draws == 0 {
-            return Err(SbiError::InvalidConfig {
-                detail: "n_draws must be positive".to_owned(),
-            });
-        }
-        if !beta.is_finite() || !(0.0..=1.0).contains(&beta) {
-            return Err(SbiError::InvalidConfig {
-                detail: format!("tempering beta must be in [0, 1], got {beta}"),
-            });
-        }
-
-        let proposal_draws = self.sample_posterior(n_draws, y_obs, rng)?;
-        let mut log_weights = Vec::with_capacity(n_draws);
-        for th in &proposal_draws {
-            let lp_q = self.log_prob_posterior(th, y_obs)?;
-            let lr = self.log_likelihood_ratio(y_obs, th)?;
-            let lp_new = new_prior_log_prob(th);
-            if lp_new.is_finite() && lr.is_finite() && lp_q.is_finite() {
-                log_weights.push(lp_new + beta * lr - lp_q);
-            } else {
-                log_weights.push(f64::NEG_INFINITY);
-            }
-        }
-
-        let psis = compute_hz_psis(&log_weights, TiedWeightsPolicy::Undefined);
+    ) -> Result<PriorShiftResult, SbiError> {
         let lse = log_sum_exp(&log_weights);
         if !lse.is_finite() {
             return Err(SbiError::NumericalFailure {
@@ -1317,6 +2307,7 @@ impl TailFlowSbi {
             }
         }
 
+        let n_draws = proposal_draws.len();
         let mut resampled_draws = Vec::with_capacity(n_draws);
         for _ in 0..n_draws {
             let idx = sample_categorical(&probs, rng);
@@ -1330,6 +2321,250 @@ impl TailFlowSbi {
             weighted_mean,
             ess: psis.ess_is,
             psis_k_hat: psis.k_hat,
+        })
+    }
+
+    fn sample_with_prior_shift_from_summary(
+        &self,
+        summary: &[f64],
+        n_draws: usize,
+        beta: f64,
+        new_prior_log_prob: &mut dyn FnMut(&[f64]) -> f64,
+        rng: &mut Substream,
+    ) -> Result<PriorShiftResult, SbiError> {
+        if n_draws == 0 {
+            return Err(SbiError::InvalidConfig {
+                detail: "n_draws must be positive".to_owned(),
+            });
+        }
+        if !beta.is_finite() || !(0.0..=1.0).contains(&beta) {
+            return Err(SbiError::InvalidConfig {
+                detail: format!("tempering beta must be in [0, 1], got {beta}"),
+            });
+        }
+
+        let proposal_draws = self.sample_posterior_from_summary(n_draws, summary, rng);
+        let (lp_new_vec, lr_vec, lp_q_vec) =
+            self.eval_prior_shift_terms(summary, &proposal_draws, new_prior_log_prob)?;
+        let log_weights = compute_tempered_log_weights(&lp_new_vec, &lr_vec, &lp_q_vec, beta);
+        let psis = compute_hz_psis(&log_weights, TiedWeightsPolicy::Undefined);
+        self.build_prior_shift_result(proposal_draws, log_weights, &psis, rng)
+    }
+
+    /// **Zero-retrain prior shift**: warm-started from `q_psi(. | y_obs)` (optionally mixed with
+    /// a defensive prior sampler), runs importance/tempered correction targeting
+    /// `p_new(theta) * r_omega(y_obs, theta)^beta` with Paper 14 HZ-PSIS diagnostics.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch, `n_draws == 0`, or invalid `beta`.
+    pub fn sample_with_prior_shift<F>(
+        &self,
+        y_obs: &[f64],
+        n_draws: usize,
+        beta: f64,
+        mut new_prior_log_prob: F,
+        rng: &mut Substream,
+    ) -> Result<PriorShiftResult, SbiError>
+    where
+        F: FnMut(&[f64]) -> f64,
+    {
+        let summary = self.encode_summary(y_obs)?;
+        self.sample_with_prior_shift_from_summary(
+            &summary,
+            n_draws,
+            beta,
+            &mut new_prior_log_prob,
+            rng,
+        )
+    }
+
+    /// Zero-retrain prior shift conditioned on an exchangeable trial set `(items, hyperparams)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if no [`DeepSetEncoder`] is configured or inputs are invalid.
+    pub fn sample_with_prior_shift_trial_set<F>(
+        &self,
+        items: &[Vec<f64>],
+        hyperparams: &[f64],
+        n_draws: usize,
+        beta: f64,
+        mut new_prior_log_prob: F,
+        rng: &mut Substream,
+    ) -> Result<PriorShiftResult, SbiError>
+    where
+        F: FnMut(&[f64]) -> f64,
+    {
+        let summary = self.encode_trial_set_summary(items, hyperparams)?;
+        self.sample_with_prior_shift_from_summary(
+            &summary,
+            n_draws,
+            beta,
+            &mut new_prior_log_prob,
+            rng,
+        )
+    }
+
+    /// **OOD-aware Power-Posterior Tempering**: runs [`Self::detect_ood`] at `y_obs`; when OOD or
+    /// misspecification triggers (`is_ood == true`), selects the largest tempering exponent
+    /// `beta* in (0, 1]` whose importance weights satisfy `hz_psis_k_hat <= max_k_hat` (e.g.
+    /// `0.7`) and `ess >= min_ess_fraction * n_draws` (or maximizes ESS / minimizes `k_hat` if
+    /// no `beta` meets both), preventing weight collapse under misspecification.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch or invalid thresholds/draw counts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_with_ood_tempering<FTrain, FNew>(
+        &self,
+        y_obs: &[f64],
+        n_draws: usize,
+        mut train_prior_log_prob: FTrain,
+        mut new_prior_log_prob: FNew,
+        ratio_var_threshold: f64,
+        energy_threshold: f64,
+        min_ess_fraction: f64,
+        max_k_hat: f64,
+        rng: &mut Substream,
+    ) -> Result<OodTemperedResult, SbiError>
+    where
+        FTrain: FnMut(&[f64]) -> f64,
+        FNew: FnMut(&[f64]) -> f64,
+    {
+        if n_draws < 4 {
+            return Err(SbiError::InvalidConfig {
+                detail: "sample_with_ood_tempering requires n_draws >= 4".to_owned(),
+            });
+        }
+        let summary = self.encode_summary(y_obs)?;
+        let n_probe = n_draws.clamp(4, 32);
+        let ood = self.detect_ood_from_summary(
+            &summary,
+            n_probe,
+            &mut train_prior_log_prob,
+            ratio_var_threshold,
+            energy_threshold,
+            rng,
+        )?;
+        let proposal_draws = self.sample_posterior_from_summary(n_draws, &summary, rng);
+        let (lp_new_vec, lr_vec, lp_q_vec) =
+            self.eval_prior_shift_terms(&summary, &proposal_draws, &mut new_prior_log_prob)?;
+
+        let (beta_star, log_weights, psis) = if ood.is_ood {
+            select_ood_tempering_beta(&lp_new_vec, &lr_vec, &lp_q_vec, min_ess_fraction, max_k_hat)
+        } else {
+            let lw = compute_tempered_log_weights(&lp_new_vec, &lr_vec, &lp_q_vec, 1.0);
+            let psis = compute_hz_psis(&lw, TiedWeightsPolicy::Undefined);
+            (1.0, lw, psis)
+        };
+        let posterior = self.build_prior_shift_result(proposal_draws, log_weights, &psis, rng)?;
+        Ok(OodTemperedResult {
+            ood,
+            beta_star,
+            posterior,
+        })
+    }
+
+    /// Automatic PSIS/ESS-guided power-posterior tempering without requiring a separate
+    /// `train_prior_log_prob`: selects the largest `beta* in (0, 1]` satisfying
+    /// `hz_psis_k_hat <= max_k_hat` (e.g. `0.7`) and `ess >= min_ess_fraction * n_draws`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] on dimension mismatch or invalid draw count.
+    pub fn sample_with_prior_shift_auto_tempered<F>(
+        &self,
+        y_obs: &[f64],
+        n_draws: usize,
+        min_ess_fraction: f64,
+        max_k_hat: f64,
+        mut new_prior_log_prob: F,
+        rng: &mut Substream,
+    ) -> Result<(f64, PriorShiftResult), SbiError>
+    where
+        F: FnMut(&[f64]) -> f64,
+    {
+        if n_draws < 4 {
+            return Err(SbiError::InvalidConfig {
+                detail: "sample_with_prior_shift_auto_tempered requires n_draws >= 4".to_owned(),
+            });
+        }
+        let summary = self.encode_summary(y_obs)?;
+        let proposal_draws = self.sample_posterior_from_summary(n_draws, &summary, rng);
+        let (lp_new_vec, lr_vec, lp_q_vec) =
+            self.eval_prior_shift_terms(&summary, &proposal_draws, &mut new_prior_log_prob)?;
+        let (beta_star, log_weights, psis) =
+            select_ood_tempering_beta(&lp_new_vec, &lr_vec, &lp_q_vec, min_ess_fraction, max_k_hat);
+        let res = self.build_prior_shift_result(proposal_draws, log_weights, &psis, rng)?;
+        Ok((beta_star, res))
+    }
+
+    fn detect_ood_from_summary(
+        &self,
+        summary: &[f64],
+        n_probe_draws: usize,
+        train_prior_log_prob: &mut dyn FnMut(&[f64]) -> f64,
+        ratio_var_threshold: f64,
+        energy_threshold: f64,
+        rng: &mut Substream,
+    ) -> Result<OodDiagnostic, SbiError> {
+        if n_probe_draws < 4 {
+            return Err(SbiError::InvalidConfig {
+                detail: "detect_ood requires at least 4 probe draws".to_owned(),
+            });
+        }
+        let draws = self.sample_posterior_from_summary(n_probe_draws, summary, rng);
+        #[cfg(feature = "parallel")]
+        let model_terms: Vec<Result<(f64, f64), SbiError>> = draws
+            .par_iter()
+            .map(|th| {
+                let lp_q = self.log_prob_posterior_from_summary(th, summary)?;
+                let lr = self.log_likelihood_ratio_from_summary(summary, th)?;
+                Ok((lp_q, lr))
+            })
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let model_terms: Vec<Result<(f64, f64), SbiError>> = draws
+            .iter()
+            .map(|th| {
+                let lp_q = self.log_prob_posterior_from_summary(th, summary)?;
+                let lr = self.log_likelihood_ratio_from_summary(summary, th)?;
+                Ok((lp_q, lr))
+            })
+            .collect();
+
+        let mut diffs = Vec::with_capacity(n_probe_draws);
+        for (th, res) in draws.iter().zip(model_terms) {
+            let (lp_q, lr) = res?;
+            let lp_prior = train_prior_log_prob(th);
+            if lp_q.is_finite() && lr.is_finite() && lp_prior.is_finite() {
+                diffs.push(lp_q - (lp_prior + lr));
+            }
+        }
+        let ood_ratio_var = if diffs.len() >= 2 {
+            let mean = diffs.iter().sum::<f64>() / (diffs.len() as f64);
+            diffs.iter().map(|d| (d - mean) * (d - mean)).sum::<f64>() / ((diffs.len() - 1) as f64)
+        } else {
+            f64::INFINITY
+        };
+
+        let summary_energy_distance = if self.ref_summaries.is_empty() {
+            0.0
+        } else {
+            let mean_cross: f64 = self
+                .ref_summaries
+                .iter()
+                .map(|r| l2_dist(summary, r))
+                .sum::<f64>()
+                / (self.ref_summaries.len() as f64);
+            ((2.0 * mean_cross - self.ref_mean_pairwise_dist) / self.ref_mean_pairwise_dist)
+                .max(0.0)
+        };
+
+        let is_ood =
+            ood_ratio_var > ratio_var_threshold || summary_energy_distance > energy_threshold;
+
+        Ok(OodDiagnostic {
+            ood_ratio_var,
+            summary_energy_distance,
+            is_ood,
         })
     }
 
@@ -1355,50 +2590,44 @@ impl TailFlowSbi {
     where
         F: FnMut(&[f64]) -> f64,
     {
-        if n_probe_draws < 4 {
-            return Err(SbiError::InvalidConfig {
-                detail: "detect_ood requires at least 4 probe draws".to_owned(),
-            });
-        }
-        let draws = self.sample_posterior(n_probe_draws, y_obs, rng)?;
-        let mut diffs = Vec::with_capacity(n_probe_draws);
-        for th in &draws {
-            let lp_q = self.log_prob_posterior(th, y_obs)?;
-            let lr = self.log_likelihood_ratio(y_obs, th)?;
-            let lp_prior = train_prior_log_prob(th);
-            if lp_q.is_finite() && lr.is_finite() && lp_prior.is_finite() {
-                diffs.push(lp_q - (lp_prior + lr));
-            }
-        }
-        let ood_ratio_var = if diffs.len() >= 2 {
-            let mean = diffs.iter().sum::<f64>() / (diffs.len() as f64);
-            diffs.iter().map(|d| (d - mean) * (d - mean)).sum::<f64>() / ((diffs.len() - 1) as f64)
-        } else {
-            f64::INFINITY
-        };
+        let summary = self.encode_summary(y_obs)?;
+        self.detect_ood_from_summary(
+            &summary,
+            n_probe_draws,
+            &mut train_prior_log_prob,
+            ratio_var_threshold,
+            energy_threshold,
+            rng,
+        )
+    }
 
-        let s_obs = self.encode_summary(y_obs)?;
-        let summary_energy_distance = if self.ref_summaries.is_empty() {
-            0.0
-        } else {
-            let mean_cross: f64 = self
-                .ref_summaries
-                .iter()
-                .map(|r| l2_dist(&s_obs, r))
-                .sum::<f64>()
-                / (self.ref_summaries.len() as f64);
-            ((2.0 * mean_cross - self.ref_mean_pairwise_dist) / self.ref_mean_pairwise_dist)
-                .max(0.0)
-        };
-
-        let is_ood =
-            ood_ratio_var > ratio_var_threshold || summary_energy_distance > energy_threshold;
-
-        Ok(OodDiagnostic {
-            ood_ratio_var,
-            summary_energy_distance,
-            is_ood,
-        })
+    /// Online OOD / misspecification detector for an exchangeable trial set `(items, hyperparams)`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if no [`DeepSetEncoder`] is configured or inputs are invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn detect_ood_trial_set<F>(
+        &self,
+        items: &[Vec<f64>],
+        hyperparams: &[f64],
+        n_probe_draws: usize,
+        mut train_prior_log_prob: F,
+        ratio_var_threshold: f64,
+        energy_threshold: f64,
+        rng: &mut Substream,
+    ) -> Result<OodDiagnostic, SbiError>
+    where
+        F: FnMut(&[f64]) -> f64,
+    {
+        let summary = self.encode_trial_set_summary(items, hyperparams)?;
+        self.detect_ood_from_summary(
+            &summary,
+            n_probe_draws,
+            &mut train_prior_log_prob,
+            ratio_var_threshold,
+            energy_threshold,
+            rng,
+        )
     }
 
     /// Local active sequential refinement (`TSNPE`) strictly around `y_obs`:
@@ -1409,7 +2638,7 @@ impl TailFlowSbi {
     ///
     /// # Errors
     /// Returns [`SbiError`] if simulation fails or `n_local_sims < 4`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn refine_local_tsnpe<S>(
         &mut self,
         y_obs: &[f64],
@@ -1456,12 +2685,33 @@ impl TailFlowSbi {
             local_thetas.push(th);
         }
 
-        let (initial_flow_loss, _) = self.eval_losses(&local_ys, &local_thetas, rng);
+        let dy = self.config.data_dim;
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        let mut y_stds = Vec::with_capacity(n_local_sims * dy);
+        let mut th_stds = Vec::with_capacity(n_local_sims * d);
+        for i in 0..n_local_sims {
+            for j in 0..dy {
+                y_stds.push((local_ys[i][j] - self.mu_y[j]) / self.sd_y[j]);
+            }
+            for j in 0..d {
+                th_stds.push((local_thetas[i][j] - self.mu_th[j]) / self.sd_th[j]);
+            }
+        }
+
+        let (initial_flow_loss, _) = self.eval_losses_batched(&y_stds, &th_stds, n_local_sims, rng);
         let n_params = self.total_params();
         let mut adam = AdamState::new(n_params);
         let mut order: Vec<usize> = (0..n_local_sims).collect();
         let bs = self.config.batch_size.clamp(1, n_local_sims);
-        let mut batch_grad = vec![0.0; n_params];
+
+        let mut enc_grads = ResMlpGrads::zeros_like(&self.encoder);
+        let mut enc_ws = ResMlpBatchWorkspace::new();
+        let mut bufs = TailFlowBatchBuffers::new(&self.velocity_net, &self.ratio_net, bs, d, sd);
+        let mut y_batch = vec![0.0; bs * dy];
+        let mut x1_batch = vec![0.0; bs * d];
+        let mut summaries = vec![0.0; bs * sd];
+        let mut d_y_batch = vec![0.0; bs * dy];
 
         for _ in 0..refine_epochs {
             shuffle_indices(&mut order, rng);
@@ -1470,38 +2720,59 @@ impl TailFlowSbi {
                 let end = (start + bs).min(n_local_sims);
                 let batch = &order[start..end];
                 let b_len = batch.len();
-                batch_grad.fill(0.0);
+
+                enc_grads.zero();
+                bufs.zero_grads();
                 for (pos, &idx) in batch.iter().enumerate() {
-                    let neg_idx = batch[(pos + 1) % b_len];
-                    let (g, _, _) = self.single_pair_gradient(
-                        &local_ys[idx],
-                        &local_thetas[idx],
-                        &local_thetas[neg_idx],
-                        None,
-                        rng,
-                    );
-                    for j in 0..n_params {
-                        batch_grad[j] += g[j];
-                    }
+                    y_batch[pos * dy..(pos + 1) * dy]
+                        .copy_from_slice(&y_stds[idx * dy..(idx + 1) * dy]);
+                    x1_batch[pos * d..(pos + 1) * d]
+                        .copy_from_slice(&th_stds[idx * d..(idx + 1) * d]);
                 }
-                let inv_b = 1.0 / (b_len as f64);
-                for g in &mut batch_grad {
-                    *g *= inv_b;
-                }
-                let mut params = self.flatten_params();
-                adam.update(
-                    &mut params,
-                    &batch_grad,
-                    learning_rate,
-                    self.config.weight_decay,
-                    5.0,
+
+                self.encoder.forward_batch_cached(
+                    &y_batch[..b_len * dy],
+                    b_len,
+                    &mut summaries[..b_len * sd],
+                    &mut enc_ws,
                 );
-                self.load_params(&params);
+                self.train_flow_and_ratio_batch(
+                    &summaries[..b_len * sd],
+                    &x1_batch[..b_len * d],
+                    &y_batch[..b_len * dy],
+                    dy,
+                    None,
+                    b_len,
+                    &mut bufs,
+                    rng,
+                );
+                self.encoder.backward_batch_accum(
+                    &y_batch[..b_len * dy],
+                    &bufs.d_summaries[..b_len * sd],
+                    b_len,
+                    &mut enc_ws,
+                    &mut enc_grads,
+                    &mut d_y_batch[..b_len * dy],
+                );
+
+                let grad_sq = enc_grads.grad_sq_norm() + bufs.grad_sq_norm();
+                if let Some(step) =
+                    adam.begin_step(grad_sq, learning_rate, self.config.weight_decay, 5.0)
+                {
+                    let mut offset = 0;
+                    self.encoder
+                        .adam_step(&enc_grads, &mut adam, &mut offset, step);
+                    self.velocity_net
+                        .adam_step(&bufs.vel_grads, &mut adam, &mut offset, step);
+                    self.ratio_net
+                        .adam_step(&bufs.rat_grads, &mut adam, &mut offset, step);
+                }
                 start = end;
             }
         }
 
-        let (final_flow_loss, final_ratio_loss) = self.eval_losses(&local_ys, &local_thetas, rng);
+        let (final_flow_loss, final_ratio_loss) =
+            self.eval_losses_batched(&y_stds, &th_stds, n_local_sims, rng);
         Ok(TailFlowTrainingSummary {
             n_train: n_local_sims,
             initial_flow_loss,
@@ -1509,6 +2780,304 @@ impl TailFlowSbi {
             final_ratio_loss,
         })
     }
+}
+
+struct TailFlowBatchBuffers {
+    vel_grads: ResMlpGrads,
+    rat_grads: ResMlpGrads,
+    vel_ws: ResMlpBatchWorkspace,
+    rat_ws: ResMlpBatchWorkspace,
+    x0: Vec<f64>,
+    xt: Vec<f64>,
+    ut: Vec<f64>,
+    vel_in: Vec<f64>,
+    v_pred: Vec<f64>,
+    dv: Vec<f64>,
+    d_vel_in: Vec<f64>,
+    rat_in: Vec<f64>,
+    logits: Vec<f64>,
+    d_logits: Vec<f64>,
+    d_rat_in: Vec<f64>,
+    d_summaries: Vec<f64>,
+    ot_cost: Vec<f64>,
+    ot_assign: Vec<usize>,
+}
+
+impl TailFlowBatchBuffers {
+    fn new(vel_net: &ResMlp, rat_net: &ResMlp, bs: usize, d: usize, sd: usize) -> Self {
+        let vel_in_dim = d + 3 + sd;
+        let rat_in_dim = sd + d;
+        let max_pairs = bs * bs;
+        Self {
+            vel_grads: ResMlpGrads::zeros_like(vel_net),
+            rat_grads: ResMlpGrads::zeros_like(rat_net),
+            vel_ws: ResMlpBatchWorkspace::new(),
+            rat_ws: ResMlpBatchWorkspace::new(),
+            x0: vec![0.0; bs * d],
+            xt: vec![0.0; bs * d],
+            ut: vec![0.0; bs * d],
+            vel_in: vec![0.0; bs * vel_in_dim],
+            v_pred: vec![0.0; bs * d],
+            dv: vec![0.0; bs * d],
+            d_vel_in: vec![0.0; bs * vel_in_dim],
+            rat_in: vec![0.0; max_pairs * rat_in_dim],
+            logits: vec![0.0; max_pairs],
+            d_logits: vec![0.0; max_pairs],
+            d_rat_in: vec![0.0; max_pairs * rat_in_dim],
+            d_summaries: vec![0.0; bs * sd],
+            ot_cost: vec![0.0; max_pairs],
+            ot_assign: vec![0; bs],
+        }
+    }
+
+    fn zero_grads(&mut self) {
+        self.vel_grads.zero();
+        self.rat_grads.zero();
+    }
+
+    fn grad_sq_norm(&self) -> f64 {
+        self.vel_grads.grad_sq_norm() + self.rat_grads.grad_sq_norm()
+    }
+
+    fn ensure_ratio_pairs(&mut self, n_pairs: usize, rat_in_dim: usize) {
+        if self.logits.len() < n_pairs {
+            self.rat_in.resize(n_pairs * rat_in_dim, 0.0);
+            self.logits.resize(n_pairs, 0.0);
+            self.d_logits.resize(n_pairs, 0.0);
+            self.d_rat_in.resize(n_pairs * rat_in_dim, 0.0);
+        }
+    }
+}
+
+/// Conditional Minibatch Optimal Transport pairing between base draws `x0[0..b_len]` and
+/// target parameters `x1[0..b_len]` conditioned on `cond[0..b_len]`, preserving `x0 | y ~ p_0`.
+#[allow(clippy::too_many_arguments)]
+fn conditional_minibatch_ot_pairing(
+    x0: &[f64],
+    x1: &[f64],
+    cond: &[f64],
+    b_len: usize,
+    d_theta: usize,
+    d_cond: usize,
+    cost_buf: &mut [f64],
+    assign_out: &mut [usize],
+) {
+    if b_len <= 1 {
+        if b_len == 1 {
+            assign_out[0] = 0;
+        }
+        return;
+    }
+    // Strong conditioning weight preserves conditional independence x0 perp y while still
+    // straightening crossing ODE paths for nearby observations.
+    let cond_weight = 25.0 * (d_theta as f64) / (d_cond.max(1) as f64);
+    for i in 0..b_len {
+        let x0_i = &x0[i * d_theta..(i + 1) * d_theta];
+        let c_i = &cond[i * d_cond..(i + 1) * d_cond];
+        for j in 0..b_len {
+            let x1_j = &x1[j * d_theta..(j + 1) * d_theta];
+            let c_j = &cond[j * d_cond..(j + 1) * d_cond];
+            let mut sq_th = 0.0;
+            for k in 0..d_theta {
+                let diff = x0_i[k] - x1_j[k];
+                sq_th += diff * diff;
+            }
+            let mut sq_c = 0.0;
+            for k in 0..d_cond {
+                let diff = c_i[k] - c_j[k];
+                sq_c += diff * diff;
+            }
+            let total = sq_th + cond_weight * sq_c;
+            cost_buf[i * b_len + j] = if total.is_finite() {
+                total.min(1e12)
+            } else {
+                1e12
+            };
+        }
+    }
+    hungarian_min_assignment(&cost_buf[..b_len * b_len], b_len, &mut assign_out[..b_len]);
+}
+
+/// Exact `O(n^3)` Hungarian min-cost assignment for `n <= 128`, with `O(n^2)` greedy fallback.
+fn hungarian_min_assignment(cost: &[f64], n: usize, assign_out: &mut [usize]) {
+    if n <= 1 {
+        if n == 1 {
+            assign_out[0] = 0;
+        }
+        return;
+    }
+    if n > 128 {
+        let mut used = vec![false; n];
+        for j in 0..n {
+            let mut best_i = 0;
+            let mut best_c = f64::INFINITY;
+            for i in 0..n {
+                let c = cost[i * n + j];
+                if !used[i] && c < best_c {
+                    best_c = c;
+                    best_i = i;
+                }
+            }
+            used[best_i] = true;
+            assign_out[j] = best_i;
+        }
+        return;
+    }
+
+    let mut u = vec![0.0_f64; n + 1];
+    let mut v = vec![0.0_f64; n + 1];
+    let mut p = vec![0_usize; n + 1];
+    let mut way = vec![0_usize; n + 1];
+    let mut minv = vec![0.0_f64; n + 1];
+    let mut used = vec![false; n + 1];
+
+    for i in 1..=n {
+        p[0] = i;
+        let mut j0 = 0_usize;
+        minv.fill(f64::INFINITY);
+        used.fill(false);
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let mut delta = f64::INFINITY;
+            let mut j1 = 0_usize;
+            let row_off = (i0 - 1) * n;
+            for j in 1..=n {
+                if !used[j] {
+                    let cur = cost[row_off + (j - 1)] - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            if j1 == 0 {
+                break;
+            }
+            for j in 0..=n {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+    for j in 1..=n {
+        assign_out[j - 1] = p[j].saturating_sub(1);
+    }
+}
+
+fn compute_tempered_log_weights(lp_new: &[f64], lr: &[f64], lp_q: &[f64], beta: f64) -> Vec<f64> {
+    let mut lw = Vec::with_capacity(lp_new.len());
+    for i in 0..lp_new.len() {
+        if lp_new[i].is_finite() && lr[i].is_finite() && lp_q[i].is_finite() {
+            lw.push(lp_new[i] + beta * lr[i] - lp_q[i]);
+        } else {
+            lw.push(f64::NEG_INFINITY);
+        }
+    }
+    lw
+}
+
+/// Select the largest tempering exponent `beta* in (0, 1]` satisfying `k_hat <= max_k_hat`
+/// (e.g. `0.7`) and `ess >= min_ess_fraction * n`, falling back to the `beta` with minimum
+/// `k_hat` / maximum `ess` if no value meets both criteria.
+fn select_ood_tempering_beta(
+    lp_new: &[f64],
+    lr: &[f64],
+    lp_q: &[f64],
+    min_ess_fraction: f64,
+    max_k_hat: f64,
+) -> (f64, Vec<f64>, HzPsisResult) {
+    let n = lp_new.len();
+    let min_ess = (min_ess_fraction.clamp(0.01, 1.0) * (n as f64))
+        .max(4.0)
+        .min(n as f64);
+    let max_k = max_k_hat.clamp(0.1, 1.0);
+
+    let eval_beta = |beta: f64| -> (bool, Vec<f64>, HzPsisResult) {
+        let lw = compute_tempered_log_weights(lp_new, lr, lp_q, beta);
+        let psis = compute_hz_psis(&lw, TiedWeightsPolicy::Undefined);
+        let k_ok = match psis.k_hat {
+            Some(k) => k <= max_k,
+            None => psis.quality != TailIndexQuality::Fail,
+        };
+        let has_finite = lw.iter().any(|w| w.is_finite());
+        let ok = has_finite && k_ok && psis.ess_is >= min_ess;
+        (ok, lw, psis)
+    };
+
+    let (ok_1, lw_1, psis_1) = eval_beta(1.0);
+    if ok_1 {
+        return (1.0, lw_1, psis_1);
+    }
+
+    let grid: [f64; 16] = [
+        0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.25, 0.2, 0.15, 0.1, 0.05, 0.02, 0.01, 0.005, 0.001,
+    ];
+    let mut prev_fail = 1.0_f64;
+    let mut best_beta = 1.0_f64;
+    let mut best_k = psis_1.k_hat.unwrap_or(f64::INFINITY);
+    let mut best_ess = psis_1.ess_is;
+    let mut best_lw = lw_1;
+    let mut best_psis = psis_1;
+
+    for &b in &grid {
+        let (ok, lw, psis) = eval_beta(b);
+        if ok {
+            // Bisect between `lo = b` (passing) and `hi = prev_fail` (failing) to maximize beta*.
+            let mut lo = b;
+            let mut hi = prev_fail;
+            let mut ok_lw = lw;
+            let mut ok_psis = psis;
+            for _ in 0..10 {
+                let mid = f64::midpoint(lo, hi);
+                let (mid_ok, mid_lw, mid_psis) = eval_beta(mid);
+                if mid_ok {
+                    lo = mid;
+                    ok_lw = mid_lw;
+                    ok_psis = mid_psis;
+                } else {
+                    hi = mid;
+                }
+            }
+            return (lo, ok_lw, ok_psis);
+        }
+        let k_val = psis.k_hat.unwrap_or(f64::INFINITY);
+        let better = if (k_val - best_k).abs() > 1e-6 {
+            k_val < best_k
+        } else {
+            psis.ess_is > best_ess
+        };
+        if better {
+            best_beta = b;
+            best_k = k_val;
+            best_ess = psis.ess_is;
+            best_lw = lw;
+            best_psis = psis;
+        }
+        prev_fail = b;
+    }
+
+    (best_beta, best_lw, best_psis)
 }
 
 impl ExternalProposalAdapter for TailFlowSbi {

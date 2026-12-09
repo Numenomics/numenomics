@@ -25,6 +25,8 @@ use core::f64::consts::PI;
 
 use numenomics_core::oracle::EvalOutcome;
 use numenomics_core::rng::{PhaseDomain, Substream};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
@@ -33,10 +35,10 @@ use crate::adapter::{
     ProposalScope, StudentTDefensiveProposal,
 };
 use crate::nn::{
-    AdamState, Linear, RQS_MAX_BINS, ResMlp, ResMlpCache, ResMlpGrads, ln_gamma, log_add_exp,
-    log_pdf_standard_normal, log_pdf_standard_t, log_sum_exp, rqs_backward_1d, rqs_forward_1d,
-    rqs_inverse_1d, rqs_params_per_dim, sample_categorical, sample_chi2, sample_standard_t,
-    shuffle_indices, silu, silu_deriv,
+    AdamState, AdamStep, Linear, RQS_MAX_BINS, ResMlp, ResMlpBatchWorkspace, ResMlpCache,
+    ResMlpGrads, ln_gamma, log_add_exp, log_pdf_standard_normal, log_pdf_standard_t, log_sum_exp,
+    rqs_backward_1d, rqs_forward_1d, rqs_inverse_1d, rqs_params_per_dim, sample_categorical,
+    sample_chi2, sample_standard_t, shuffle_indices, silu, silu_deriv,
 };
 
 /// Clamping range for log-diagonal precision entries `a_{k,i}` (`P_k[i,i] = exp(a_{k,i})`).
@@ -63,27 +65,28 @@ pub struct DeepSetEncoder {
 }
 
 #[derive(Clone, Debug)]
-struct DeepSetCache {
+pub(crate) struct DeepSetCache {
     n_items: usize,
-    z0: Vec<Vec<f64>>,
-    h0: Vec<Vec<f64>>,
-    z1: Vec<Vec<f64>>,
+    packed_items: Vec<f64>,
+    z0: Vec<f64>,
+    h0: Vec<f64>,
+    z1: Vec<f64>,
     argmax: Vec<usize>,
     pooled_input: Vec<f64>,
     post_cache: ResMlpCache,
 }
 
 #[derive(Clone, Debug)]
-struct DeepSetGrads {
-    gw0: Vec<f64>,
-    gb0: Vec<f64>,
-    gw1: Vec<f64>,
-    gb1: Vec<f64>,
-    post: ResMlpGrads,
+pub(crate) struct DeepSetGrads {
+    pub(crate) gw0: Vec<f64>,
+    pub(crate) gb0: Vec<f64>,
+    pub(crate) gw1: Vec<f64>,
+    pub(crate) gb1: Vec<f64>,
+    pub(crate) post: ResMlpGrads,
 }
 
 impl DeepSetGrads {
-    fn zeros_like(enc: &DeepSetEncoder) -> Self {
+    pub(crate) fn zeros_like(enc: &DeepSetEncoder) -> Self {
         Self {
             gw0: vec![0.0; enc.elem_l0.w.len()],
             gb0: vec![0.0; enc.elem_l0.b.len()],
@@ -93,7 +96,7 @@ impl DeepSetGrads {
         }
     }
 
-    fn zero(&mut self) {
+    pub(crate) fn zero(&mut self) {
         self.gw0.fill(0.0);
         self.gb0.fill(0.0);
         self.gw1.fill(0.0);
@@ -101,12 +104,62 @@ impl DeepSetGrads {
         self.post.zero();
     }
 
-    fn append_to(&self, dst: &mut Vec<f64>) {
+    #[allow(dead_code)]
+    pub(crate) fn append_to(&self, dst: &mut Vec<f64>) {
         dst.extend_from_slice(&self.gw0);
         dst.extend_from_slice(&self.gb0);
         dst.extend_from_slice(&self.gw1);
         dst.extend_from_slice(&self.gb1);
         self.post.append_to(dst);
+    }
+
+    pub(crate) fn grad_sq_norm(&self) -> f64 {
+        let mut sq = self.post.grad_sq_norm();
+        for slice in [
+            self.gw0.as_slice(),
+            self.gb0.as_slice(),
+            self.gw1.as_slice(),
+            self.gb1.as_slice(),
+        ] {
+            for &g in slice {
+                sq += g * g;
+            }
+        }
+        sq
+    }
+
+    #[cfg(feature = "parallel")]
+    fn add_assign(&mut self, other: &Self) {
+        for (dst, &src) in self.gw0.iter_mut().zip(other.gw0.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.gb0.iter_mut().zip(other.gb0.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.gw1.iter_mut().zip(other.gw1.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.gb1.iter_mut().zip(other.gb1.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.post.gw0.iter_mut().zip(other.post.gw0.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.post.gb0.iter_mut().zip(other.post.gb0.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.post.gw1.iter_mut().zip(other.post.gw1.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.post.gb1.iter_mut().zip(other.post.gb1.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.post.gw2.iter_mut().zip(other.post.gw2.iter()) {
+            *dst += src;
+        }
+        for (dst, &src) in self.post.gb2.iter_mut().zip(other.post.gb2.iter()) {
+            *dst += src;
+        }
     }
 }
 
@@ -160,20 +213,36 @@ impl DeepSetEncoder {
         self.hyper_dim
     }
 
-    fn param_count(&self) -> usize {
+    pub(crate) fn param_count(&self) -> usize {
         self.elem_l0.param_count() + self.elem_l1.param_count() + self.post_mlp.param_count()
     }
 
-    fn append_params(&self, dst: &mut Vec<f64>) {
+    #[allow(dead_code)]
+    pub(crate) fn append_params(&self, dst: &mut Vec<f64>) {
         self.elem_l0.append_params(dst);
         self.elem_l1.append_params(dst);
         self.post_mlp.append_params(dst);
     }
 
-    fn load_params(&mut self, src: &[f64], offset: &mut usize) {
+    #[allow(dead_code)]
+    pub(crate) fn load_params(&mut self, src: &[f64], offset: &mut usize) {
         self.elem_l0.load_params(src, offset);
         self.elem_l1.load_params(src, offset);
         self.post_mlp.load_params(src, offset);
+    }
+
+    pub(crate) fn adam_step(
+        &mut self,
+        grads: &DeepSetGrads,
+        adam: &mut AdamState,
+        offset: &mut usize,
+        step: AdamStep,
+    ) {
+        self.elem_l0
+            .adam_step(&grads.gw0, &grads.gb0, adam, offset, step);
+        self.elem_l1
+            .adam_step(&grads.gw1, &grads.gb1, adam, offset, step);
+        self.post_mlp.adam_step(&grads.post, adam, offset, step);
     }
 
     /// Encode a variable-length set of `items` and global `hyperparams` into `R^{summary_dim}`.
@@ -188,7 +257,7 @@ impl DeepSetEncoder {
         Ok(out)
     }
 
-    fn forward_cached(
+    pub(crate) fn forward_cached(
         &self,
         items: &[Vec<f64>],
         hyperparams: &[f64],
@@ -207,40 +276,40 @@ impl DeepSetEncoder {
             });
         }
         let eh = self.elem_hidden;
-        let mut z0_all = Vec::with_capacity(m);
-        let mut h0_all = Vec::with_capacity(m);
-        let mut z1_all = Vec::with_capacity(m);
-
-        let mut sum = vec![0.0; eh];
-        let mut max_v = vec![f64::NEG_INFINITY; eh];
-        let mut argmax = vec![0_usize; eh];
-
-        for (idx, item) in items.iter().enumerate() {
+        let mut packed_items = Vec::with_capacity(m * self.item_dim);
+        for item in items {
             if item.len() != self.item_dim {
                 return Err(SbiError::DimensionMismatch {
                     expected: self.item_dim,
                     actual: item.len(),
                 });
             }
-            let mut z0 = vec![0.0; eh];
-            let mut h0 = vec![0.0; eh];
-            let mut z1 = vec![0.0; eh];
-            self.elem_l0.forward(item, &mut z0);
+            packed_items.extend_from_slice(item);
+        }
+
+        let mut z0 = vec![0.0; m * eh];
+        let mut h0 = vec![0.0; m * eh];
+        let mut z1 = vec![0.0; m * eh];
+        self.elem_l0.forward_batch(&packed_items, m, &mut z0);
+        for i in 0..(m * eh) {
+            h0[i] = silu(z0[i]);
+        }
+        self.elem_l1.forward_batch(&h0, m, &mut z1);
+
+        let mut sum = vec![0.0; eh];
+        let mut max_v = vec![f64::NEG_INFINITY; eh];
+        let mut argmax = vec![0_usize; eh];
+
+        for idx in 0..m {
+            let row = &z1[idx * eh..(idx + 1) * eh];
             for j in 0..eh {
-                h0[j] = silu(z0[j]);
-            }
-            self.elem_l1.forward(&h0, &mut z1);
-            for j in 0..eh {
-                let v = silu(z1[j]);
+                let v = silu(row[j]);
                 sum[j] += v;
                 if v > max_v[j] {
                     max_v[j] = v;
                     argmax[j] = idx;
                 }
             }
-            z0_all.push(z0);
-            h0_all.push(h0);
-            z1_all.push(z1);
         }
 
         let m_f = m as f64;
@@ -262,22 +331,23 @@ impl DeepSetEncoder {
         let post_cache = self.post_mlp.forward_cached(&pooled_input, out);
         Ok(DeepSetCache {
             n_items: m,
-            z0: z0_all,
-            h0: h0_all,
-            z1: z1_all,
+            packed_items,
+            z0,
+            h0,
+            z1,
             argmax,
             pooled_input,
             post_cache,
         })
     }
 
-    fn backward_accum(
+    pub(crate) fn backward_accum(
         &self,
-        items: &[Vec<f64>],
         d_summary: &[f64],
         cache: &DeepSetCache,
         grads: &mut DeepSetGrads,
     ) {
+        let m = cache.n_items;
         let eh = self.elem_hidden;
         let mut d_pooled = vec![0.0; 3 * eh + self.hyper_dim];
         self.post_mlp.backward_accum(
@@ -288,38 +358,37 @@ impl DeepSetEncoder {
             &mut d_pooled,
         );
 
-        let m_f = cache.n_items as f64;
+        let m_f = m as f64;
         let inv_m = 1.0 / m_f;
         let inv_sqrt_m = 1.0 / m_f.sqrt();
 
-        let mut dh1 = vec![0.0; eh];
-        let mut dz1 = vec![0.0; eh];
-        let mut dh0 = vec![0.0; eh];
-        let mut dz0 = vec![0.0; eh];
-        let mut dx = vec![0.0; self.item_dim];
-
-        for idx in 0..cache.n_items {
+        let mut dz1 = vec![0.0; m * eh];
+        for idx in 0..m {
+            let off = idx * eh;
             for j in 0..eh {
                 let mut g = d_pooled[j] * inv_m + d_pooled[eh + j] * inv_sqrt_m;
                 if cache.argmax[j] == idx {
                     g += d_pooled[2 * eh + j];
                 }
-                dh1[j] = g;
-                dz1[j] = g * silu_deriv(cache.z1[idx][j]);
+                dz1[off + j] = g * silu_deriv(cache.z1[off + j]);
             }
-            self.elem_l1.backward_accum(
-                &cache.h0[idx],
-                &dz1,
-                &mut grads.gw1,
-                &mut grads.gb1,
-                &mut dh0,
-            );
-            for j in 0..eh {
-                dz0[j] = dh0[j] * silu_deriv(cache.z0[idx][j]);
-            }
-            self.elem_l0
-                .backward_accum(&items[idx], &dz0, &mut grads.gw0, &mut grads.gb0, &mut dx);
         }
+        let mut dh0 = vec![0.0; m * eh];
+        self.elem_l1
+            .backward_batch(&cache.h0, &dz1, m, &mut grads.gw1, &mut grads.gb1, &mut dh0);
+        let mut dz0 = vec![0.0; m * eh];
+        for i in 0..(m * eh) {
+            dz0[i] = dh0[i] * silu_deriv(cache.z0[i]);
+        }
+        let mut dx = vec![0.0; m * self.item_dim];
+        self.elem_l0.backward_batch(
+            &cache.packed_items,
+            &dz0,
+            m,
+            &mut grads.gw0,
+            &mut grads.gb0,
+            &mut dx,
+        );
     }
 }
 
@@ -396,14 +465,6 @@ impl StudentTMixtureHead {
 
     fn param_count(&self) -> usize {
         self.net.param_count()
-    }
-
-    fn append_params(&self, dst: &mut Vec<f64>) {
-        self.net.append_params(dst);
-    }
-
-    fn load_params(&mut self, src: &[f64], offset: &mut usize) {
-        self.net.load_params(src, offset);
     }
 
     /// Evaluate exact normalized `log q(theta | summary)`.
@@ -496,104 +557,131 @@ impl StudentTMixtureHead {
         theta
     }
 
-    /// Compute `log q(theta | summary)` and accumulate `weight * d(log q)/d(params)` and
-    /// return `weight * d(log q)/d(summary)`.
-    fn log_prob_and_grad(
+    /// Evaluate batched `raw_batch` `[b_len, raw_out_dim]` using `faer` GEMM and compute
+    /// per-example `log q(theta_j | summary_j)` into `lp_out`, caching `raw_batch` for backward.
+    fn forward_batch_log_probs(
         &self,
-        theta: &[f64],
-        summary: &[f64],
-        weight: f64,
+        thetas: &[f64],
+        summaries: &[f64],
+        b_len: usize,
+        ws: &mut ResMlpBatchWorkspace,
+        raw_out: &mut [f64],
+        lp_out: &mut [f64],
+    ) {
+        self.net.forward_batch_cached(summaries, b_len, raw_out, ws);
+        let d = self.dim;
+        let out_dim = Self::raw_out_dim(d, self.n_components);
+        for j in 0..b_len {
+            let th = &thetas[j * d..(j + 1) * d];
+            let raw = &raw_out[j * out_dim..(j + 1) * out_dim];
+            lp_out[j] = self.log_prob_from_raw(th, raw);
+        }
+    }
+
+    /// Backpropagate per-example weights `weights[j]` through cached `raw_batch` using `faer` GEMM.
+    #[allow(clippy::too_many_arguments)]
+    fn backward_batch_from_raw(
+        &self,
+        thetas: &[f64],
+        summaries: &[f64],
+        raw_batch: &[f64],
+        weights: &[f64],
+        b_len: usize,
+        ws: &mut ResMlpBatchWorkspace,
         grads: &mut ResMlpGrads,
-        d_summary_out: &mut [f64],
-    ) -> f64 {
+        d_raw_batch: &mut [f64],
+        d_summaries_out: &mut [f64],
+    ) {
         let d = self.dim;
         let d_f = d as f64;
         let k_n = self.n_components;
         let out_dim = Self::raw_out_dim(d, k_n);
-        let mut raw = vec![0.0; out_dim];
-        let cache = self.net.forward_cached(summary, &mut raw);
-
-        let logits = &raw[0..k_n];
-        let lse_logits = log_sum_exp(logits);
-        let pi_probs: Vec<f64> = logits.iter().map(|&l| (l - lse_logits).exp()).collect();
+        let tril = Self::tril_count(d);
         let base_const = ln_gamma(f64::midpoint(self.df, d_f))
             - ln_gamma(0.5 * self.df)
             - 0.5 * d_f * (self.df * PI).ln();
 
-        let mut comp_lps = Vec::with_capacity(k_n);
-        let mut us = vec![vec![0.0; d]; k_n];
+        d_raw_batch.fill(0.0);
+        let mut comp_lps = vec![0.0; k_n];
+        let mut pi_probs = vec![0.0; k_n];
+        let mut us = vec![0.0; k_n * d];
         let mut sq_norms = vec![0.0; k_n];
-        for k in 0..k_n {
-            let (logit_idx, mu_off, p_off) = self.comp_offsets(k);
-            let log_pi = raw[logit_idx] - lse_logits;
-            let mu = &raw[mu_off..mu_off + d];
-            let p_raw = &raw[p_off..p_off + Self::tril_count(d)];
 
-            let mut log_det = 0.0;
-            let mut sq_norm = 0.0;
-            let mut p_idx = 0;
-            for i in 0..d {
-                let mut acc = 0.0;
-                for j in 0..i {
-                    acc += p_raw[p_idx] * (theta[j] - mu[j]);
-                    p_idx += 1;
-                }
-                let a_ii = p_raw[p_idx].clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
-                p_idx += 1;
-                let diag = a_ii.exp();
-                acc += diag * (theta[i] - mu[i]);
-                us[k][i] = acc;
-                log_det += a_ii;
-                sq_norm += acc * acc;
+        for b in 0..b_len {
+            let th = &thetas[b * d..(b + 1) * d];
+            let raw = &raw_batch[b * out_dim..(b + 1) * out_dim];
+            let d_raw = &mut d_raw_batch[b * out_dim..(b + 1) * out_dim];
+            let weight = weights[b];
+
+            let logits = &raw[0..k_n];
+            let lse_logits = log_sum_exp(logits);
+            for k in 0..k_n {
+                pi_probs[k] = (logits[k] - lse_logits).exp();
             }
-            sq_norms[k] = sq_norm;
-            comp_lps.push(
-                log_pi + base_const + log_det
-                    - f64::midpoint(self.df, d_f) * (sq_norm / self.df).ln_1p(),
-            );
-        }
 
-        let log_q = log_sum_exp(&comp_lps);
-        let mut d_raw = vec![0.0; out_dim];
+            for k in 0..k_n {
+                let (logit_idx, mu_off, p_off) = self.comp_offsets(k);
+                let log_pi = raw[logit_idx] - lse_logits;
+                let mu = &raw[mu_off..mu_off + d];
+                let p_raw = &raw[p_off..p_off + tril];
 
-        for k in 0..k_n {
-            let resp = (comp_lps[k] - log_q).exp();
-            let w_k = weight * resp;
-            let (logit_idx, mu_off, p_off) = self.comp_offsets(k);
+                let mut log_det = 0.0;
+                let mut sq_norm = 0.0;
+                let mut p_idx = 0;
+                for i in 0..d {
+                    let mut acc = 0.0;
+                    for j in 0..i {
+                        acc += p_raw[p_idx] * (th[j] - mu[j]);
+                        p_idx += 1;
+                    }
+                    let a_ii = p_raw[p_idx].clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
+                    p_idx += 1;
+                    let diag = a_ii.exp();
+                    acc += diag * (th[i] - mu[i]);
+                    us[k * d + i] = acc;
+                    log_det += a_ii;
+                    sq_norm += acc * acc;
+                }
+                sq_norms[k] = sq_norm;
+                comp_lps[k] = log_pi + base_const + log_det
+                    - f64::midpoint(self.df, d_f) * (sq_norm / self.df).ln_1p();
+            }
 
-            // Gradient w.r.t. mixture logits: sum_j w_j (1_{j=k} - pi_k) = weight * (resp_k - pi_k)
-            d_raw[logit_idx] = weight * (resp - pi_probs[k]);
+            let log_q = log_sum_exp(&comp_lps);
+            for k in 0..k_n {
+                let resp = (comp_lps[k] - log_q).exp();
+                let w_k = weight * resp;
+                let (logit_idx, mu_off, p_off) = self.comp_offsets(k);
 
-            // Gradient of lp_k w.r.t. u_k: -((df + d) / (df + ||u_k||^2)) * u_k
-            let coeff = -(self.df + d_f) / (self.df + sq_norms[k]);
-            let mu = &raw[mu_off..mu_off + d];
-            let p_raw = &raw[p_off..p_off + Self::tril_count(d)];
+                d_raw[logit_idx] = weight * (resp - pi_probs[k]);
+                let coeff = -(self.df + d_f) / (self.df + sq_norms[k]);
+                let mu = &raw[mu_off..mu_off + d];
+                let p_raw = &raw[p_off..p_off + tril];
 
-            let mut p_idx = 0;
-            for i in 0..d {
-                let du_i = w_k * coeff * us[k][i];
-                for j in 0..i {
-                    let diff_j = theta[j] - mu[j];
-                    d_raw[p_off + p_idx] += du_i * diff_j;
-                    d_raw[mu_off + j] -= du_i * p_raw[p_idx];
+                let mut p_idx = 0;
+                for i in 0..d {
+                    let du_i = w_k * coeff * us[k * d + i];
+                    for j in 0..i {
+                        let diff_j = th[j] - mu[j];
+                        d_raw[p_off + p_idx] += du_i * diff_j;
+                        d_raw[mu_off + j] -= du_i * p_raw[p_idx];
+                        p_idx += 1;
+                    }
+                    let raw_a = p_raw[p_idx];
+                    let a_ii = raw_a.clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
+                    let diag = a_ii.exp();
+                    let diff_i = th[i] - mu[i];
+                    d_raw[mu_off + i] -= du_i * diag;
+                    if raw_a > -LOG_DIAG_CLAMP && raw_a < LOG_DIAG_CLAMP {
+                        d_raw[p_off + p_idx] += w_k + du_i * diag * diff_i;
+                    }
                     p_idx += 1;
                 }
-                let raw_a = p_raw[p_idx];
-                let a_ii = raw_a.clamp(-LOG_DIAG_CLAMP, LOG_DIAG_CLAMP);
-                let diag = a_ii.exp();
-                let diff_i = theta[i] - mu[i];
-                d_raw[mu_off + i] -= du_i * diag;
-                // Derivative through clamp: 1 inside (-CLAMP, CLAMP), 0 outside.
-                if raw_a > -LOG_DIAG_CLAMP && raw_a < LOG_DIAG_CLAMP {
-                    d_raw[p_off + p_idx] += w_k + du_i * diag * diff_i;
-                }
-                p_idx += 1;
             }
         }
 
         self.net
-            .backward_accum(summary, &d_raw, &cache, grads, d_summary_out);
-        log_q
+            .backward_batch_accum(summaries, d_raw_batch, b_len, ws, grads, d_summaries_out);
     }
 }
 
@@ -705,18 +793,6 @@ impl RqsCouplingHead {
         self.layers.iter().map(|l| l.cond_net.param_count()).sum()
     }
 
-    fn append_params(&self, dst: &mut Vec<f64>) {
-        for l in &self.layers {
-            l.cond_net.append_params(dst);
-        }
-    }
-
-    fn load_params(&mut self, src: &[f64], offset: &mut usize) {
-        for l in &mut self.layers {
-            l.cond_net.load_params(src, offset);
-        }
-    }
-
     fn base_log_prob(&self, z: &[f64]) -> f64 {
         match self.base_df {
             Some(df) => log_pdf_standard_t(z, df),
@@ -793,96 +869,178 @@ impl RqsCouplingHead {
         x
     }
 
-    /// Compute `log q(theta | summary)` and accumulate exact analytical gradients into
-    /// `layer_grads` and `d_summary_out`.
-    fn log_prob_and_grad(
+    /// Batched forward pass across `b_len` examples using `faer` GEMM per coupling layer.
+    /// Populates `lp_out[..b_len]` and caches layer inputs/outputs for [`Self::backward_batch_from_cache`].
+    #[allow(clippy::too_many_arguments)]
+    fn forward_batch_cached(
         &self,
-        theta: &[f64],
-        summary: &[f64],
-        weight: f64,
-        layer_grads: &mut [ResMlpGrads],
-        d_summary_out: &mut [f64],
-    ) -> f64 {
+        thetas: &[f64],
+        summaries: &[f64],
+        summary_dim: usize,
+        b_len: usize,
+        layer_ws: &mut [ResMlpBatchWorkspace],
+        xs_cache: &mut [Vec<f64>],
+        cond_ins_cache: &mut [Vec<f64>],
+        raws_cache: &mut [Vec<f64>],
+        lp_out: &mut [f64],
+    ) {
         let per_dim = rqs_params_per_dim(self.n_bins);
+        let d = self.dim;
         let n_l = self.layers.len();
-        let mut xs = Vec::with_capacity(n_l + 1);
-        let mut cond_ins = Vec::with_capacity(n_l);
-        let mut raws = Vec::with_capacity(n_l);
-        let mut caches = Vec::with_capacity(n_l);
+        xs_cache[0].resize(b_len * d, 0.0);
+        xs_cache[0][..b_len * d].copy_from_slice(&thetas[..b_len * d]);
+        lp_out[..b_len].fill(0.0);
 
-        let mut x = theta.to_vec();
-        xs.push(x.clone());
-        let mut total_log_det = 0.0;
-        for layer in &self.layers {
-            let mut cond_in = Vec::with_capacity(layer.passive_dims.len() + summary.len());
-            for &p in &layer.passive_dims {
-                cond_in.push(x[p]);
+        for l in 0..n_l {
+            let layer = &self.layers[l];
+            let pas_d = layer.passive_dims.len();
+            let act_d = layer.active_dims.len();
+            let cond_dim = pas_d + summary_dim;
+            let raw_dim = act_d * per_dim;
+
+            cond_ins_cache[l].resize(b_len * cond_dim, 0.0);
+            raws_cache[l].resize(b_len * raw_dim, 0.0);
+            xs_cache[l + 1].resize(b_len * d, 0.0);
+
+            {
+                let (x_prev, x_next_rest) = xs_cache.split_at_mut(l + 1);
+                let x_in = &x_prev[l];
+                let x_next = &mut x_next_rest[0];
+                x_next[..b_len * d].copy_from_slice(&x_in[..b_len * d]);
+
+                let cond_in = &mut cond_ins_cache[l][..b_len * cond_dim];
+                for b in 0..b_len {
+                    let xb = &x_in[b * d..(b + 1) * d];
+                    let sb = &summaries[b * summary_dim..(b + 1) * summary_dim];
+                    let cb = &mut cond_in[b * cond_dim..(b + 1) * cond_dim];
+                    for (pi, &p_idx) in layer.passive_dims.iter().enumerate() {
+                        cb[pi] = xb[p_idx];
+                    }
+                    cb[pas_d..].copy_from_slice(sb);
+                }
+
+                layer.cond_net.forward_batch_cached(
+                    cond_in,
+                    b_len,
+                    &mut raws_cache[l][..b_len * raw_dim],
+                    &mut layer_ws[l],
+                );
+
+                let raws = &raws_cache[l][..b_len * raw_dim];
+                for b in 0..b_len {
+                    let xb_next = &mut x_next[b * d..(b + 1) * d];
+                    let raw_b = &raws[b * raw_dim..(b + 1) * raw_dim];
+                    for (a_idx, &dim_idx) in layer.active_dims.iter().enumerate() {
+                        let raw_slice = &raw_b[a_idx * per_dim..(a_idx + 1) * per_dim];
+                        let (y, ld) =
+                            rqs_forward_1d(xb_next[dim_idx], raw_slice, self.n_bins, self.bound);
+                        xb_next[dim_idx] = y;
+                        lp_out[b] += ld;
+                    }
+                }
             }
-            cond_in.extend_from_slice(summary);
-            let mut raw = vec![0.0; layer.active_dims.len() * per_dim];
-            let cache = layer.cond_net.forward_cached(&cond_in, &mut raw);
-            for (a_idx, &dim_idx) in layer.active_dims.iter().enumerate() {
-                let raw_slice = &raw[a_idx * per_dim..(a_idx + 1) * per_dim];
-                let (y, ld) = rqs_forward_1d(x[dim_idx], raw_slice, self.n_bins, self.bound);
-                x[dim_idx] = y;
-                total_log_det += ld;
-            }
-            cond_ins.push(cond_in);
-            raws.push(raw);
-            caches.push(cache);
-            xs.push(x.clone());
         }
 
-        let log_q = self.base_log_prob(&x) + total_log_det;
-
-        // Backward pass from z = xs[n_l] back to theta = xs[0].
-        let mut dx = vec![0.0; self.dim];
-        self.base_log_prob_grad(&x, &mut dx);
-        for v in &mut dx {
-            *v *= weight;
+        let z_final = &xs_cache[n_l][..b_len * d];
+        for b in 0..b_len {
+            lp_out[b] += self.base_log_prob(&z_final[b * d..(b + 1) * d]);
         }
-        d_summary_out.fill(0.0);
+    }
+
+    /// Batched backward pass across `b_len` examples using `faer` GEMM per coupling layer.
+    #[allow(clippy::too_many_arguments)]
+    fn backward_batch_from_cache(
+        &self,
+        weights: &[f64],
+        summary_dim: usize,
+        b_len: usize,
+        layer_ws: &mut [ResMlpBatchWorkspace],
+        xs_cache: &[Vec<f64>],
+        cond_ins_cache: &[Vec<f64>],
+        raws_cache: &[Vec<f64>],
+        layer_grads: &mut [ResMlpGrads],
+        d_summaries_out: &mut [f64],
+    ) {
+        let per_dim = rqs_params_per_dim(self.n_bins);
+        let d = self.dim;
+        let n_l = self.layers.len();
+
+        let mut dx = vec![0.0; b_len * d];
+        let mut dx_prev = vec![0.0; b_len * d];
+        let z_final = &xs_cache[n_l][..b_len * d];
+        for b in 0..b_len {
+            let w = weights[b];
+            let zb = &z_final[b * d..(b + 1) * d];
+            let dxb = &mut dx[b * d..(b + 1) * d];
+            self.base_log_prob_grad(zb, dxb);
+            for v in dxb.iter_mut() {
+                *v *= w;
+            }
+        }
+        d_summaries_out[..b_len * summary_dim].fill(0.0);
+
+        let mut d_raw = Vec::new();
+        let mut d_cond_in = Vec::new();
 
         for l in (0..n_l).rev() {
             let layer = &self.layers[l];
-            let x_in = &xs[l];
-            let raw = &raws[l];
-            let mut d_raw = vec![0.0; raw.len()];
-            let mut dx_prev = dx.clone();
+            let pas_d = layer.passive_dims.len();
+            let act_d = layer.active_dims.len();
+            let cond_dim = pas_d + summary_dim;
+            let raw_dim = act_d * per_dim;
 
-            for (a_idx, &dim_idx) in layer.active_dims.iter().enumerate() {
-                let raw_slice = &raw[a_idx * per_dim..(a_idx + 1) * per_dim];
-                let d_raw_slice = &mut d_raw[a_idx * per_dim..(a_idx + 1) * per_dim];
-                let dx_a = rqs_backward_1d(
-                    x_in[dim_idx],
-                    raw_slice,
-                    self.n_bins,
-                    self.bound,
-                    dx[dim_idx],
-                    weight,
-                    d_raw_slice,
-                );
-                dx_prev[dim_idx] = dx_a;
+            d_raw.resize(b_len * raw_dim, 0.0);
+            d_cond_in.resize(b_len * cond_dim, 0.0);
+            dx_prev.copy_from_slice(&dx);
+
+            let x_in = &xs_cache[l][..b_len * d];
+            let raws = &raws_cache[l][..b_len * raw_dim];
+            for b in 0..b_len {
+                let w = weights[b];
+                let x_in_b = &x_in[b * d..(b + 1) * d];
+                let raw_b = &raws[b * raw_dim..(b + 1) * raw_dim];
+                let dx_b = &dx[b * d..(b + 1) * d];
+                let dx_prev_b = &mut dx_prev[b * d..(b + 1) * d];
+                let d_raw_b = &mut d_raw[b * raw_dim..(b + 1) * raw_dim];
+
+                for (a_idx, &dim_idx) in layer.active_dims.iter().enumerate() {
+                    let raw_slice = &raw_b[a_idx * per_dim..(a_idx + 1) * per_dim];
+                    let d_raw_slice = &mut d_raw_b[a_idx * per_dim..(a_idx + 1) * per_dim];
+                    let dx_a = rqs_backward_1d(
+                        x_in_b[dim_idx],
+                        raw_slice,
+                        self.n_bins,
+                        self.bound,
+                        dx_b[dim_idx],
+                        w,
+                        d_raw_slice,
+                    );
+                    dx_prev_b[dim_idx] = dx_a;
+                }
             }
 
-            let mut d_cond_in = vec![0.0; cond_ins[l].len()];
-            layer.cond_net.backward_accum(
-                &cond_ins[l],
-                &d_raw,
-                &caches[l],
+            layer.cond_net.backward_batch_accum(
+                &cond_ins_cache[l][..b_len * cond_dim],
+                &d_raw[..b_len * raw_dim],
+                b_len,
+                &mut layer_ws[l],
                 &mut layer_grads[l],
-                &mut d_cond_in,
+                &mut d_cond_in[..b_len * cond_dim],
             );
-            for (p_idx, &dim_idx) in layer.passive_dims.iter().enumerate() {
-                dx_prev[dim_idx] += d_cond_in[p_idx];
+
+            for b in 0..b_len {
+                let d_cb = &d_cond_in[b * cond_dim..(b + 1) * cond_dim];
+                let dx_prev_b = &mut dx_prev[b * d..(b + 1) * d];
+                for (p_idx, &dim_idx) in layer.passive_dims.iter().enumerate() {
+                    dx_prev_b[dim_idx] += d_cb[p_idx];
+                }
+                let d_sb = &mut d_summaries_out[b * summary_dim..(b + 1) * summary_dim];
+                for j in 0..summary_dim {
+                    d_sb[j] += d_cb[pas_d + j];
+                }
             }
-            let sum_off = layer.passive_dims.len();
-            for j in 0..summary.len() {
-                d_summary_out[j] += d_cond_in[sum_off + j];
-            }
-            dx = dx_prev;
+            core::mem::swap(&mut dx, &mut dx_prev);
         }
-        log_q
     }
 }
 
@@ -997,6 +1155,28 @@ enum CapHead {
     RqsCoupling(RqsCouplingHead),
 }
 
+impl CapHead {
+    fn adam_step(
+        &mut self,
+        grads: &CapHeadGrads,
+        adam: &mut AdamState,
+        offset: &mut usize,
+        step: AdamStep,
+    ) {
+        match (self, grads) {
+            (Self::StudentTMixture(h), CapHeadGrads::StudentTMixture(g)) => {
+                h.net.adam_step(g, adam, offset, step);
+            }
+            (Self::RqsCoupling(h), CapHeadGrads::RqsCoupling(gs)) => {
+                for (layer, g) in h.layers.iter_mut().zip(gs.iter()) {
+                    layer.cond_net.adam_step(g, adam, offset, step);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 enum CapHeadGrads {
     StudentTMixture(ResMlpGrads),
     RqsCoupling(Vec<ResMlpGrads>),
@@ -1026,16 +1206,21 @@ impl CapHeadGrads {
         }
     }
 
-    fn append_to(&self, dst: &mut Vec<f64>) {
+    fn grad_sq_norm(&self) -> f64 {
         match self {
-            Self::StudentTMixture(g) => g.append_to(dst),
-            Self::RqsCoupling(gs) => {
-                for g in gs {
-                    g.append_to(dst);
-                }
-            }
+            Self::StudentTMixture(g) => g.grad_sq_norm(),
+            Self::RqsCoupling(gs) => gs.iter().map(ResMlpGrads::grad_sq_norm).sum(),
         }
     }
+}
+
+fn validate_defensive_lambda(defensive_lambda: f64) -> Result<(), SbiError> {
+    if !defensive_lambda.is_finite() || defensive_lambda <= 0.0 || defensive_lambda >= 1.0 {
+        return Err(SbiError::InvalidConfig {
+            detail: format!("defensive_lambda must be strictly in (0, 1), got {defensive_lambda}"),
+        });
+    }
+    Ok(())
 }
 
 /// Compositional Amortised Block Proposal (`CAP`) combining a permutation-invariant
@@ -1074,6 +1259,7 @@ impl CapBlockProposal {
     /// (`F-4`: required for the Lean-proved `C / lambda` finite-variance bound) or any other
     /// configuration parameter is invalid.
     pub fn new(config: CapConfig, block_id: usize) -> Result<Self, SbiError> {
+        validate_defensive_lambda(config.defensive_lambda)?;
         let defensive = StudentTDefensiveProposal::isotropic(
             config.param_dim,
             config.defensive_scale,
@@ -1111,17 +1297,7 @@ impl CapBlockProposal {
         block_id: usize,
         defensive: DefensiveComponent,
     ) -> Result<Self, SbiError> {
-        if !config.defensive_lambda.is_finite()
-            || config.defensive_lambda <= 0.0
-            || config.defensive_lambda >= 1.0
-        {
-            return Err(SbiError::InvalidConfig {
-                detail: format!(
-                    "defensive_lambda must be strictly in (0, 1), got {}",
-                    config.defensive_lambda
-                ),
-            });
-        }
+        validate_defensive_lambda(config.defensive_lambda)?;
         if defensive.dim() != config.param_dim {
             return Err(SbiError::DimensionMismatch {
                 expected: config.param_dim,
@@ -1196,25 +1372,6 @@ impl CapBlockProposal {
                 CapHead::StudentTMixture(h) => h.param_count(),
                 CapHead::RqsCoupling(h) => h.param_count(),
             }
-    }
-
-    fn flatten_params(&self) -> Vec<f64> {
-        let mut p = Vec::with_capacity(self.total_params());
-        self.encoder.append_params(&mut p);
-        match &self.head {
-            CapHead::StudentTMixture(h) => h.append_params(&mut p),
-            CapHead::RqsCoupling(h) => h.append_params(&mut p),
-        }
-        p
-    }
-
-    fn load_params(&mut self, src: &[f64]) {
-        let mut offset = 0;
-        self.encoder.load_params(src, &mut offset);
-        match &mut self.head {
-            CapHead::StudentTMixture(h) => h.load_params(src, &mut offset),
-            CapHead::RqsCoupling(h) => h.load_params(src, &mut offset),
-        }
     }
 
     /// Exact normalized neural component log-density `log q_psi(theta | items, hyperparams)`.
@@ -1399,6 +1556,7 @@ impl CapBlockProposal {
         Ok(log_sum_exp(&log_ratios) - (examples.len() as f64).ln())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run_epochs(
         &mut self,
         examples: &[CapBlockExample<'_>],
@@ -1410,17 +1568,40 @@ impl CapBlockProposal {
     ) -> Result<(), SbiError> {
         let n = examples.len();
         let bs = self.config.batch_size.clamp(1, n);
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        let lam = self.config.defensive_lambda;
+        let log_1m_lam = (1.0 - lam).ln();
+        let log_lam = lam.ln();
+
         let mut order: Vec<usize> = (0..n).collect();
         let mut enc_grads = DeepSetGrads::zeros_like(&self.encoder);
         let mut head_grads = CapHeadGrads::zeros_like(&self.head);
-        let mut flat_grads = Vec::with_capacity(self.total_params());
-        let mut d_summary = vec![0.0; self.config.summary_dim];
-        let mut summary = vec![0.0; self.config.summary_dim];
-        let lam = self.config.defensive_lambda;
+
+        let mut summaries = vec![0.0; bs * sd];
+        let mut d_summaries = vec![0.0; bs * sd];
+        let mut thetas_batch = vec![0.0; bs * d];
+        let mut lp_neural = vec![0.0; bs];
+        let mut lp_def = vec![0.0; bs];
+        let mut lp_block = vec![0.0; bs];
+        let mut log_r = vec![0.0; bs];
+        let mut eff_weights = vec![0.0; bs];
+
+        // Reusable head workspaces (zero per-batch reallocation).
+        let mut st_ws = ResMlpBatchWorkspace::new();
+        let mut st_raw = Vec::new();
+        let mut st_d_raw = Vec::new();
+        let n_rqs_layers = match &self.head {
+            CapHead::RqsCoupling(h) => h.layers.len(),
+            CapHead::StudentTMixture(_) => 0,
+        };
+        let mut rqs_ws = vec![ResMlpBatchWorkspace::new(); n_rqs_layers];
+        let mut rqs_xs = vec![Vec::new(); n_rqs_layers + 1];
+        let mut rqs_cond_ins = vec![Vec::new(); n_rqs_layers];
+        let mut rqs_raws = vec![Vec::new(); n_rqs_layers];
 
         for ep in 0..epochs {
             shuffle_indices(&mut order, rng);
-            // Smooth cosine decay
             let prog = (ep as f64) / (epochs.max(1) as f64);
             let lr = base_lr * (0.1 + 0.9 * 0.5 * (1.0 + (PI * prog).cos()));
 
@@ -1430,70 +1611,178 @@ impl CapBlockProposal {
                 let batch = &order[start..end];
                 let b_len = batch.len();
 
-                // Compute per-sample importance weights for chi^2 objective (or uniform 1/B for NLL).
-                let mut sample_weights = vec![1.0 / (b_len as f64); b_len];
-                if use_chi2_objective {
-                    let mut log_r = Vec::with_capacity(b_len);
-                    for &idx in batch {
-                        let ex = &examples[idx];
-                        let lp_t = ex.target_log_prob.unwrap_or(0.0);
-                        let lp_q = self.log_prob_block(ex.theta, ex.items, ex.hyperparams)?;
-                        log_r.push(lp_t - lp_q);
+                for (j, &idx) in batch.iter().enumerate() {
+                    let th = examples[idx].theta;
+                    if th.len() != d {
+                        return Err(SbiError::DimensionMismatch {
+                            expected: d,
+                            actual: th.len(),
+                        });
                     }
-                    let lse = log_sum_exp(&log_r);
-                    for (j, &lr_val) in log_r.iter().enumerate() {
-                        sample_weights[j] = (lr_val - lse).exp();
+                    thetas_batch[j * d..(j + 1) * d].copy_from_slice(th);
+                    lp_def[j] = self.defensive.eval_log_prob(th).unwrap_or(-1e6);
+                }
+
+                // 1. Encode all examples in the minibatch (parallel with `rayon` feature).
+                #[cfg(feature = "parallel")]
+                let enc_caches: Vec<DeepSetCache> = {
+                    let results: Vec<Result<(DeepSetCache, Vec<f64>), SbiError>> = batch
+                        .par_iter()
+                        .map(|&idx| {
+                            let ex = &examples[idx];
+                            let mut s = vec![0.0; sd];
+                            let cache =
+                                self.encoder
+                                    .forward_cached(ex.items, ex.hyperparams, &mut s)?;
+                            Ok((cache, s))
+                        })
+                        .collect();
+                    let mut caches = Vec::with_capacity(b_len);
+                    for (j, res) in results.into_iter().enumerate() {
+                        let (cache, s) = res?;
+                        summaries[j * sd..(j + 1) * sd].copy_from_slice(&s);
+                        caches.push(cache);
+                    }
+                    caches
+                };
+                #[cfg(not(feature = "parallel"))]
+                let enc_caches: Vec<DeepSetCache> = {
+                    let mut caches = Vec::with_capacity(b_len);
+                    for (j, &idx) in batch.iter().enumerate() {
+                        let ex = &examples[idx];
+                        let cache = self.encoder.forward_cached(
+                            ex.items,
+                            ex.hyperparams,
+                            &mut summaries[j * sd..(j + 1) * sd],
+                        )?;
+                        caches.push(cache);
+                    }
+                    caches
+                };
+
+                // 2. Batched `faer` GEMM head forward (single pass serves both NLL and chi^2).
+                match &self.head {
+                    CapHead::StudentTMixture(h) => {
+                        let out_dim = StudentTMixtureHead::raw_out_dim(d, h.n_components);
+                        st_raw.resize(b_len * out_dim, 0.0);
+                        st_d_raw.resize(b_len * out_dim, 0.0);
+                        h.forward_batch_log_probs(
+                            &thetas_batch[..b_len * d],
+                            &summaries[..b_len * sd],
+                            b_len,
+                            &mut st_ws,
+                            &mut st_raw[..b_len * out_dim],
+                            &mut lp_neural[..b_len],
+                        );
+                    }
+                    CapHead::RqsCoupling(h) => {
+                        h.forward_batch_cached(
+                            &thetas_batch[..b_len * d],
+                            &summaries[..b_len * sd],
+                            sd,
+                            b_len,
+                            &mut rqs_ws,
+                            &mut rqs_xs,
+                            &mut rqs_cond_ins,
+                            &mut rqs_raws,
+                            &mut lp_neural[..b_len],
+                        );
                     }
                 }
 
+                // 3. Compute exact importance weights (chi^2 or uniform) and defensive chain rule.
+                if use_chi2_objective {
+                    for (j, &idx) in batch.iter().enumerate() {
+                        let lp_q = log_add_exp(log_1m_lam + lp_neural[j], log_lam + lp_def[j]);
+                        lp_block[j] = lp_q;
+                        log_r[j] = examples[idx].target_log_prob.unwrap_or(0.0) - lp_q;
+                    }
+                    let lse = log_sum_exp(&log_r[..b_len]);
+                    for j in 0..b_len {
+                        let sw = (log_r[j] - lse).exp();
+                        let resp = (log_1m_lam + lp_neural[j] - lp_block[j]).exp();
+                        eff_weights[j] = -sw * resp;
+                    }
+                } else {
+                    let inv_b = 1.0 / (b_len as f64);
+                    for j in 0..b_len {
+                        let lp_q = log_add_exp(log_1m_lam + lp_neural[j], log_lam + lp_def[j]);
+                        let resp = (log_1m_lam + lp_neural[j] - lp_q).exp();
+                        eff_weights[j] = -inv_b * resp;
+                    }
+                }
+
+                // 4. Batched `faer` GEMM head backward.
                 enc_grads.zero();
                 head_grads.zero();
-
-                for (j, &idx) in batch.iter().enumerate() {
-                    let ex = &examples[idx];
-                    let enc_cache =
-                        self.encoder
-                            .forward_cached(ex.items, ex.hyperparams, &mut summary)?;
-
-                    // Defensive mixture chain rule:
-                    // d(-log q_def)/d(theta) = -((1 - lam) * q_neural / q_def) * d(log q_neural)/d(theta).
-                    let lp_neural = match &self.head {
-                        CapHead::StudentTMixture(h) => h.log_prob(ex.theta, &summary),
-                        CapHead::RqsCoupling(h) => h.log_prob(ex.theta, &summary),
-                    };
-                    let neural_resp = if lam > 0.0 {
-                        let lp_def = self.defensive.eval_log_prob(ex.theta).unwrap_or(-1e6);
-                        let t_n = (1.0 - lam).ln() + lp_neural;
-                        let t_d = lam.ln() + lp_def;
-                        (t_n - log_add_exp(t_n, t_d)).exp()
-                    } else {
-                        1.0
-                    };
-                    // Negative sign because we MINIMIZE -log q (or log E[pi/q]).
-                    let eff_w = -sample_weights[j] * neural_resp;
-
-                    match (&self.head, &mut head_grads) {
-                        (CapHead::StudentTMixture(h), CapHeadGrads::StudentTMixture(g)) => {
-                            let _ =
-                                h.log_prob_and_grad(ex.theta, &summary, eff_w, g, &mut d_summary);
-                        }
-                        (CapHead::RqsCoupling(h), CapHeadGrads::RqsCoupling(gs)) => {
-                            let _ =
-                                h.log_prob_and_grad(ex.theta, &summary, eff_w, gs, &mut d_summary);
-                        }
-                        _ => unreachable!(),
+                match (&self.head, &mut head_grads) {
+                    (CapHead::StudentTMixture(h), CapHeadGrads::StudentTMixture(g)) => {
+                        let out_dim = StudentTMixtureHead::raw_out_dim(d, h.n_components);
+                        h.backward_batch_from_raw(
+                            &thetas_batch[..b_len * d],
+                            &summaries[..b_len * sd],
+                            &st_raw[..b_len * out_dim],
+                            &eff_weights[..b_len],
+                            b_len,
+                            &mut st_ws,
+                            g,
+                            &mut st_d_raw[..b_len * out_dim],
+                            &mut d_summaries[..b_len * sd],
+                        );
                     }
-                    self.encoder
-                        .backward_accum(ex.items, &d_summary, &enc_cache, &mut enc_grads);
+                    (CapHead::RqsCoupling(h), CapHeadGrads::RqsCoupling(gs)) => {
+                        h.backward_batch_from_cache(
+                            &eff_weights[..b_len],
+                            sd,
+                            b_len,
+                            &mut rqs_ws,
+                            &rqs_xs,
+                            &rqs_cond_ins,
+                            &rqs_raws,
+                            gs,
+                            &mut d_summaries[..b_len * sd],
+                        );
+                    }
+                    _ => unreachable!(),
                 }
 
-                flat_grads.clear();
-                enc_grads.append_to(&mut flat_grads);
-                head_grads.append_to(&mut flat_grads);
+                // 5. Encoder backward (parallel per-example gradient computation + deterministic sum).
+                #[cfg(feature = "parallel")]
+                {
+                    let per_ex_grads: Vec<DeepSetGrads> = (0..b_len)
+                        .into_par_iter()
+                        .map(|j| {
+                            let mut g = DeepSetGrads::zeros_like(&self.encoder);
+                            self.encoder.backward_accum(
+                                &d_summaries[j * sd..(j + 1) * sd],
+                                &enc_caches[j],
+                                &mut g,
+                            );
+                            g
+                        })
+                        .collect();
+                    for g in &per_ex_grads {
+                        enc_grads.add_assign(g);
+                    }
+                }
+                #[cfg(not(feature = "parallel"))]
+                {
+                    for j in 0..b_len {
+                        self.encoder.backward_accum(
+                            &d_summaries[j * sd..(j + 1) * sd],
+                            &enc_caches[j],
+                            &mut enc_grads,
+                        );
+                    }
+                }
 
-                let mut params = self.flatten_params();
-                adam.update(&mut params, &flat_grads, lr, self.config.weight_decay, 5.0);
-                self.load_params(&params);
+                // 6. Zero-allocation in-place AdamW step.
+                let grad_sq = enc_grads.grad_sq_norm() + head_grads.grad_sq_norm();
+                if let Some(step) = adam.begin_step(grad_sq, lr, self.config.weight_decay, 5.0) {
+                    let mut offset = 0;
+                    self.encoder.adam_step(&enc_grads, adam, &mut offset, step);
+                    self.head.adam_step(&head_grads, adam, &mut offset, step);
+                }
 
                 start = end;
             }

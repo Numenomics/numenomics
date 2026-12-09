@@ -21,6 +21,7 @@ parallel = [
     "numenomics-algo/parallel",
     "numenomics-cert-pdmp/parallel",
     "numenomics-ir/faer",
+    "numenomics-sbi/parallel",
 ]
 
 [dependencies]

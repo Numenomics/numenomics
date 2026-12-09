@@ -198,22 +198,41 @@ fn sanitize(v: &Result<f64, numenomics_ir::IrError>) -> f64 {
     }
 }
 
-/// Conditional `ln f_i(x_i | rest)` of block `b` at full vector `theta` with `x` substituted.
-fn block_lp(b: &LocalBlock, theta: &[f64], x: &[f64]) -> f64 {
-    let mut th = theta.to_vec();
+/// Conditional `ln f_i(x_i | rest)` of block `b` with `x` substituted into the caller's
+/// full-vector scratch `th` **in place** (only the block's coordinates are written; every
+/// call overwrites all of them, so no restore and no per-candidate clone of `theta`).
+fn block_lp(b: &LocalBlock, th: &mut [f64], x: &[f64]) -> f64 {
     for (k, &c) in b.coords.iter().enumerate() {
         th[c] = x[k];
     }
-    sanitize(&b.graph.eval_log_density(&th))
+    sanitize(&b.graph.eval_log_density(th))
 }
 
+/// `ln f_i` and its gradient with respect to the block's own coordinates only
+/// (`numenomics-ir` reverse sweep restricted to `b.coords`; no full-dimension gradient).
 fn block_grad(b: &LocalBlock, theta: &[f64], grad_x: &mut [f64]) -> f64 {
-    let mut g = vec![0.0; theta.len()];
-    let v = sanitize(&b.graph.eval_log_density_grad(theta, &mut g));
-    for (k, &c) in b.coords.iter().enumerate() {
-        grad_x[k] = g[c];
+    sanitize(&b.graph.eval_subset_grad_coords(theta, &b.coords, grad_x))
+}
+
+/// Diagonal of the negative block Hessian `-d^2 ln f_i / d x_k^2` by central differences
+/// of the block gradient (`2 d_i` subset-gradient evaluations, no eigendecomposition).
+fn neg_hess_diag(b: &LocalBlock, th: &[f64]) -> Vec<f64> {
+    let di = b.coords.len();
+    let mut out = vec![0.0; di];
+    let mut gp = vec![0.0; di];
+    let mut gm = vec![0.0; di];
+    let mut tp = th.to_vec();
+    for k in 0..di {
+        let c = b.coords[k];
+        let hstep = fd_step(th[c]);
+        tp[c] = th[c] + hstep;
+        block_grad(b, &tp, &mut gp);
+        tp[c] = th[c] - hstep;
+        block_grad(b, &tp, &mut gm);
+        tp[c] = th[c];
+        out[k] = -(gp[k] - gm[k]) / (2.0 * hstep);
     }
-    v
+    out
 }
 
 /// Prior-precision eigenvalue floor of a block: the smallest conditional prior precision
@@ -298,22 +317,28 @@ impl Anchor {
                 continue;
             }
             let row = &self.scale_prec[k * dp..(k + 1) * dp];
-            if row.iter().all(|b| *b <= 0.0) {
+            // Only non-negative scale-driven precisions (`F-18`): `b_kj >= 0` keeps every
+            // `h_k(phi) > 0` and `s_k` real for all `phi`.
+            if !row.iter().any(|b| *b > 0.0) {
                 continue;
             }
-            let total: f64 = row.iter().sum();
-            let e: Vec<f64> = (0..dp)
-                .map(|j| (-2.0 * (phi[j] - self.phi_bar[j])).exp())
-                .collect();
-            let h = (self.h_diag[k] - total).max(0.0)
-                + row.iter().zip(&e).map(|(b, x)| b * x).sum::<f64>();
+            let bk = |j: usize| row[j].max(0.0);
+            let total: f64 = (0..dp).map(bk).sum();
+            let mut h = (self.h_diag[k] - total).max(0.0);
+            for j in 0..dp {
+                if bk(j) > 0.0 {
+                    h += bk(j) * (-2.0 * (phi[j] - self.phi_bar[j])).exp();
+                }
+            }
             if !(h.is_finite() && h > 0.0) {
                 continue;
             }
             sc[k] = (self.h_diag[k] / h).sqrt();
             for j in 0..dp {
-                // d ln s / d phi_j = -1/2 d ln h / d phi_j = b_kj e_j / h.
-                dl[k * dp + j] = row[j] * e[j] / h;
+                if bk(j) > 0.0 {
+                    // d ln s / d phi_j = -1/2 d ln h / d phi_j = b_kj e_j / h.
+                    dl[k * dp + j] = bk(j) * (-2.0 * (phi[j] - self.phi_bar[j])).exp() / h;
+                }
             }
         }
         (sc, dl)
@@ -382,14 +407,15 @@ pub fn newton_anchor(
         let mut h = vec![0.0; di * di];
         let mut gp = vec![0.0; di];
         let mut gm = vec![0.0; di];
+        let mut tp = th.to_vec();
         for j in 0..di {
             let c = b.coords[j];
             let hstep = fd_step(th[c]);
-            let mut tp = th.to_vec();
-            tp[c] += hstep;
+            tp[c] = th[c] + hstep;
             block_grad(b, &tp, &mut gp);
             tp[c] = th[c] - hstep;
             block_grad(b, &tp, &mut gm);
+            tp[c] = th[c];
             for i in 0..di {
                 h[i * di + j] = (gp[i] - gm[i]) / (2.0 * hstep);
             }
@@ -414,26 +440,33 @@ pub fn newton_anchor(
     };
     let mut g = vec![0.0; di];
     let mut lp = block_grad(b, &th, &mut g);
+    // SoftAbs precision at the current iterate, kept while `th` does not move: the final
+    // factorization reuses the converged iterate's precision (no extra Hessian pass), and
+    // backtracking evaluates gradients only.
+    let mut p_cur: Option<Vec<f64>> = None;
+    let mut cand = th.clone();
+    let mut gc = vec![0.0; di];
     for _ in 0..k_steps {
         if !lp.is_finite() {
             break;
         }
-        let p = precision(&th);
-        let step = linalg::spd_solve_or_pinv(&p, di, &g);
+        let p = p_cur.get_or_insert_with(|| precision(&th));
+        let step = linalg::spd_solve_or_pinv(p, di, &g);
         let mut t = 1.0;
         let mut improved = false;
         for _ in 0..30 {
-            let mut cand = th.clone();
             for (k, &c) in b.coords.iter().enumerate() {
-                cand[c] += t * step[k];
+                cand[c] = th[c] + t * step[k];
             }
-            let mut gc = vec![0.0; di];
             let lc = block_grad(b, &cand, &mut gc);
             if lc.is_finite() && lc >= lp {
-                th = cand;
+                for &c in &b.coords {
+                    th[c] = cand[c];
+                }
                 lp = lc;
-                g = gc;
+                core::mem::swap(&mut g, &mut gc);
                 improved = true;
+                p_cur = None;
                 break;
             }
             t *= 0.5;
@@ -442,7 +475,7 @@ pub fn newton_anchor(
             break;
         }
     }
-    let p = precision(&th);
+    let p = p_cur.unwrap_or_else(|| precision(&th));
     let mut l = p.clone();
     linalg::cholesky(&mut l, di)?;
     // B = L^{-T} is upper triangular; store the lower Cholesky of the covariance instead.
@@ -454,16 +487,17 @@ pub fn newton_anchor(
     let mut jac = vec![0.0; di * dp];
     let mut gp = vec![0.0; di];
     let mut gm = vec![0.0; di];
+    let mut tp = th.clone();
     for (col, &c) in s.globals.iter().enumerate() {
         if !b.shared.contains(&c) {
             continue;
         }
         let hstep = fd_step(th[c]);
-        let mut tp = th.clone();
-        tp[c] += hstep;
+        tp[c] = th[c] + hstep;
         block_grad(b, &tp, &mut gp);
         tp[c] = th[c] - hstep;
         block_grad(b, &tp, &mut gm);
+        tp[c] = th[c];
         let cross: Vec<f64> = gp
             .iter()
             .zip(&gm)
@@ -480,12 +514,14 @@ pub fn newton_anchor(
     // `b_kj tau_j^{-2}` (the prior-precision law: exact for `Normal(., tau)` priors and for
     // locals standardized by `tau`, e.g. through a wall chart); location globals are left
     // to the linear mean map `J`.
+    //
+    // Cost: the slope is a one-sided difference of the diagonal curvature
+    // `-d^2 ln f / dx_k^2` (`2 d_i` subset gradients per shifted point) against the same
+    // quantity at the anchor (computed once), instead of two full FD Hessians plus
+    // SoftAbs eigendecompositions per scale global.
     let h_diag: Vec<f64> = (0..di).map(|k| p[k * di + k]).collect();
     let mut scale_prec = vec![0.0; di * dp];
-    let diag_at = |th: &[f64]| -> Vec<f64> {
-        let pm = precision(th);
-        (0..di).map(|k| pm[k * di + k]).collect()
-    };
+    let mut base_curv: Option<Vec<f64>> = None;
     for (col, &c) in s.globals.iter().enumerate() {
         let blk = &s.graph.blocks()[s.graph.block_of_coord(c).0];
         let log_scale = matches!(
@@ -496,19 +532,18 @@ pub fn newton_anchor(
             continue;
         }
         let hstep = fd_step(th[c]).max(1e-3);
-        let shifted = |sign: f64| {
-            let mut tp = th.clone();
-            tp[c] += sign * hstep;
-            for (r, &bc) in b.coords.iter().enumerate() {
-                tp[bc] += sign * hstep * jac[r * dp + col];
-            }
-            diag_at(&tp)
-        };
-        let (up, dn) = (shifted(1.0), shifted(-1.0));
+        let base = base_curv.get_or_insert_with(|| neg_hess_diag(b, &th));
+        let mut tp = th.clone();
+        tp[c] += hstep;
+        for (r, &bc) in b.coords.iter().enumerate() {
+            tp[bc] += hstep * jac[r * dp + col];
+        }
+        let up = neg_hess_diag(b, &tp);
         for r in 0..di {
-            let slope = (up[r] - dn[r]) / (2.0 * hstep);
+            let slope = (up[r] - base[r]) / hstep;
             let b_kj = (-0.5 * slope).min(h_diag[r]);
-            scale_prec[r * dp + col] = if b_kj.is_finite() && b_kj > 0.0 {
+            // Enforce b_kj >= 0 alongside h_k > 0 (`F-18`).
+            scale_prec[r * dp + col] = if b_kj.is_finite() && b_kj > 0.0 && h_diag[r] > 0.0 {
                 b_kj
             } else {
                 0.0
@@ -531,6 +566,30 @@ struct Pullback<'a> {
     anchors: &'a [Anchor],
     eps: &'a [Vec<f64>],
     hmc_blocks: &'a [usize],
+    /// `in_hmc[i]` iff block `i` is in the HMC set (`O(1)` membership; the block loops of
+    /// every gradient were `O(n_blocks^2)` with `hmc_blocks.contains`).
+    in_hmc: Vec<bool>,
+}
+
+impl<'a> Pullback<'a> {
+    fn new(
+        s: &'a IltStructure,
+        anchors: &'a [Anchor],
+        eps: &'a [Vec<f64>],
+        hmc_blocks: &'a [usize],
+    ) -> Self {
+        let mut in_hmc = vec![false; s.blocks.len()];
+        for &i in hmc_blocks {
+            in_hmc[i] = true;
+        }
+        Self {
+            s,
+            anchors,
+            eps,
+            hmc_blocks,
+            in_hmc,
+        }
+    }
 }
 
 impl Pullback<'_> {
@@ -559,7 +618,7 @@ impl Pullback<'_> {
         let mut off = dp;
         let mut bes = Vec::with_capacity(self.s.blocks.len());
         for (i, b) in self.s.blocks.iter().enumerate() {
-            let e: &[f64] = if self.hmc_blocks.contains(&i) {
+            let e: &[f64] = if self.in_hmc[i] {
                 let e = &u[off..off + b.coords.len()];
                 off += b.coords.len();
                 e
@@ -594,28 +653,39 @@ impl Potential for Pullback<'_> {
             grad[k] = g[c];
         }
         let mut off = dp;
+        let max_di = self
+            .s
+            .blocks
+            .iter()
+            .map(|b| b.coords.len())
+            .max()
+            .unwrap_or(0);
+        let mut sg = vec![0.0; max_di];
         for (i, b) in self.s.blocks.iter().enumerate() {
             let a = &self.anchors[i];
             let di = b.coords.len();
-            let gx: Vec<f64> = b.coords.iter().map(|&c| g[c]).collect();
-            for r in 0..di {
-                for k in 0..dp {
-                    grad[k] += a.jac[r * dp + k] * gx[r];
+            for (r, &cr) in b.coords.iter().enumerate() {
+                let gx = g[cr];
+                let jrow = &a.jac[r * dp..(r + 1) * dp];
+                for (gk, j) in grad[..dp].iter_mut().zip(jrow) {
+                    *gk += j * gx;
                 }
                 // log |det S(phi)| and d x / d phi through the scales.
                 lp += sc[i][r].ln();
-                for k in 0..dp {
-                    let dl = dls[i][r * dp + k];
+                let dl_row = &dls[i][r * dp..(r + 1) * dp];
+                let fac = 1.0 + gx * sc[i][r] * bes[i][r];
+                for (gk, dl) in grad[..dp].iter_mut().zip(dl_row) {
                     if dl.abs() > 0.0 {
-                        grad[k] += dl * (1.0 + gx[r] * sc[i][r] * bes[i][r]);
+                        *gk += dl * fac;
                     }
                 }
             }
-            if self.hmc_blocks.contains(&i) {
+            if self.in_hmc[i] {
                 // d x / d eps = S B  =>  grad_eps = B^T S grad_x.
-                let sg: Vec<f64> = gx.iter().zip(&sc[i]).map(|(g, s)| g * s).collect();
-                let ge = linalg::mul_lower_t(&a.chol_cov, di, &sg);
-                grad[off..off + di].copy_from_slice(&ge);
+                for ((o, &cr), s) in sg[..di].iter_mut().zip(&b.coords).zip(&sc[i]) {
+                    *o = g[cr] * s;
+                }
+                linalg::mul_lower_t_into(&a.chol_cov, di, &sg[..di], &mut grad[off..off + di]);
                 off += di;
             }
         }
@@ -725,6 +795,7 @@ struct ChainRun {
 struct ChainState<'a> {
     s: &'a IltStructure,
     cfg: &'a IltConfig,
+    init_global_var: Option<Vec<f64>>,
     chain: usize,
     it: usize,
     theta: Vec<f64>,
@@ -749,10 +820,27 @@ struct ChainState<'a> {
 }
 
 impl<'a> ChainState<'a> {
+    fn build_initial_metric(dp: usize, du: usize, init_global_var: Option<&[f64]>) -> Metric {
+        let Some(gvar) = init_global_var else {
+            return Metric::identity(du);
+        };
+        if gvar.len() != dp {
+            return Metric::identity(du);
+        }
+        let mut diag = vec![1.0_f64; du];
+        for (slot, &v) in diag.iter_mut().zip(gvar) {
+            if v.is_finite() && v > 0.0 {
+                *slot = v.clamp(1e-6, 1e6);
+            }
+        }
+        Metric::Diag(diag)
+    }
+
     fn new(
         s: &'a IltStructure,
         init: &[f64],
         cfg: &'a IltConfig,
+        init_global_var: Option<Vec<f64>>,
         chain: usize,
     ) -> Result<Self, VNextError> {
         let d = s.dim();
@@ -793,9 +881,12 @@ impl<'a> ChainState<'a> {
                 .iter()
                 .map(|&i| s.blocks[i].coords.len())
                 .sum::<usize>();
+        let init_metric =
+            Self::build_initial_metric(s.globals.len(), du, init_global_var.as_deref());
         Ok(Self {
             s,
             cfg,
+            init_global_var,
             chain,
             it: 0,
             theta,
@@ -806,7 +897,7 @@ impl<'a> ChainState<'a> {
             ks: vec![2usize; nb],
             incumbent_lp: vec![None; nb],
             da: DualAveraging::new(1.0 / (du.max(1) as f64).powf(0.25), HMC_OPTIMAL_ACCEPT),
-            metric: Metric::identity(du),
+            metric: init_metric,
             warm_u: Vec::new(),
             l_last: 1,
             prod_eps: None,
@@ -828,6 +919,7 @@ impl<'a> ChainState<'a> {
         let Self {
             s,
             cfg,
+            init_global_var,
             chain,
             it: it_next,
             theta,
@@ -893,7 +985,11 @@ impl<'a> ChainState<'a> {
                             hmc_blocks.push(i);
                         }
                     }
-                    *metric = Metric::identity(u_dim(hmc_blocks));
+                    *metric = Self::build_initial_metric(
+                        dp,
+                        u_dim(hmc_blocks),
+                        init_global_var.as_deref(),
+                    );
                     warm_u.clear();
                 }
                 let phi = phi_of(theta);
@@ -904,12 +1000,7 @@ impl<'a> ChainState<'a> {
                 *da = DualAveraging::new(da.eps(), HMC_OPTIMAL_ACCEPT);
             }
             // 1. HMC on u = (phi, eps_H).
-            let pot = Pullback {
-                s,
-                anchors,
-                eps,
-                hmc_blocks,
-            };
+            let pot = Pullback::new(s, anchors, eps, hmc_blocks);
             let prev_phi = phi_of(theta);
             let mut u: Vec<f64> = prev_phi.clone();
             for &i in hmc_blocks.iter() {
@@ -921,7 +1012,14 @@ impl<'a> ChainState<'a> {
                 da.eps()
             };
             let jit = 2.0 * van_der_corput(it as u64);
-            let l = ((jit * QUARTER_PERIOD) / step).ceil().clamp(1.0, 1024.0) as usize;
+            // Cap leapfrog horizon during unadapted early warmup so a tiny initial trial
+            // step cannot burn 1024 full-graph gradients before the metric barrier.
+            let max_l = if !prod && it < metric_barrier(cfg.n_warmup) {
+                64.0
+            } else {
+                256.0
+            };
+            let l = ((jit * QUARTER_PERIOD) / step).ceil().clamp(1.0, max_l) as usize;
             *l_last = l;
             if let Some(cur) = Point::new(&pot, u.clone()) {
                 let o = hmc_transition(&pot, &cur, step, l, metric, &mut rng);
@@ -958,10 +1056,17 @@ impl<'a> ChainState<'a> {
             if !prod && it >= cfg.n_warmup / 2 && it < metric_barrier(cfg.n_warmup) {
                 warm_u.push(u.clone());
             }
-            // 2. Block CSIR on the remaining blocks.
+            // 2. Block CSIR on the remaining blocks. One full-vector scratch per iteration:
+            // candidates are written into the block's coordinates in place (kept in sync
+            // with `theta` after every block update), never a clone of `theta` per candidate.
             let mut rb_x: Vec<(usize, Vec<f64>)> = Vec::new();
+            let mut in_hmc = vec![false; nb];
+            for &i in hmc_blocks.iter() {
+                in_hmc[i] = true;
+            }
+            let mut th_scratch = theta.clone();
             for i in 0..nb {
-                if hmc_blocks.contains(&i) {
+                if in_hmc[i] {
                     continue;
                 }
                 let b = &s.blocks[i];
@@ -985,7 +1090,7 @@ impl<'a> ChainState<'a> {
                     .max(2);
                 }
                 let incumbent = x_of(theta, i);
-                let th_ref: &[f64] = theta;
+                let scratch = &mut th_scratch;
                 let mut crng = sampling::stream(
                     cfg.seed,
                     phase,
@@ -1000,7 +1105,7 @@ impl<'a> ChainState<'a> {
                     &prop,
                     ProposalContext::block(i, &[], &phi),
                     |x| {
-                        let v = block_lp(b, th_ref, x);
+                        let v = block_lp(b, scratch, x);
                         Ok(if v.is_finite() {
                             EvalOutcome::Finite(v)
                         } else {
@@ -1024,6 +1129,11 @@ impl<'a> ChainState<'a> {
                         out.csir_n += 1;
                         rb_x.push((i, r.rb_mean));
                     }
+                }
+                // Re-sync the scratch with the block's current state (the last candidate
+                // written need not be the accepted one).
+                for &c in &b.coords {
+                    th_scratch[c] = theta[c];
                 }
             }
             if prod {
@@ -1060,13 +1170,28 @@ pub fn run_ilt(
     inits: &[Vec<f64>],
     cfg: &IltConfig,
 ) -> Result<IltOutput, VNextError> {
+    run_ilt_with_metric(s, inits, cfg, None)
+}
+
+/// Run ILT with an optional pre-trained diagonal variance vector over `s.globals`
+/// (e.g. extracted from Pathfinder's Laplace covariance).
+///
+/// # Errors
+/// Propagates anchor / factorization failures.
+pub fn run_ilt_with_metric(
+    s: &IltStructure,
+    inits: &[Vec<f64>],
+    cfg: &IltConfig,
+    init_global_var: Option<&[f64]>,
+) -> Result<IltOutput, VNextError> {
     if inits.is_empty() {
         return Err(VNextError::InvalidInput(
             "ILT needs an initial point".into(),
         ));
     }
+    let init_var = init_global_var.map(<[f64]>::to_vec);
     let states: Vec<Result<ChainState<'_>, VNextError>> = par_map(cfg.chains.max(1), |c| {
-        ChainState::new(s, &inits[c % inits.len()], cfg, c)
+        ChainState::new(s, &inits[c % inits.len()], cfg, init_var.clone(), c)
     });
     let states: Vec<Mutex<ChainState<'_>>> = states
         .into_iter()
@@ -1156,12 +1281,27 @@ pub fn run_ilt(
     let rhat_target = target_rhat(cfg.n_req);
     let mut drawn = batch;
     let (mut rhat, mut ess) = diagnostics();
-    while (rhat > rhat_target || ess < cfg.n_req as f64)
-        && drawn + batch <= cfg.max_draws.max(batch)
-    {
+    // Convergence-plateau guard: for mixing chains the R-hat excess `R^2 - 1` decays like
+    // `1 / n` and the ESS grows like `n`, so over two continuation batches an unmet
+    // criterion must improve. When neither blocking criterion improved on its value of two
+    // batches earlier, a slow-mixing coordinate has plateaued (e.g. `R-hat = 1.006` against
+    // a `1.005` target for ~1.8e5 draws) and the cap would only feed it: the loop stops
+    // unconverged (`converged = false`) instead of running to `max_draws`.
+    let n_req = cfg.n_req as f64;
+    let mut history: Vec<(f64, f64)> = vec![(rhat, ess)];
+    while (rhat > rhat_target || ess < n_req) && drawn + batch <= cfg.max_draws.max(batch) {
         advance(batch);
         drawn += batch;
         (rhat, ess) = diagnostics();
+        history.push((rhat, ess));
+        if let [.., (r0, e0), _, _] = history.as_slice() {
+            let excess = |r: f64| r * r - 1.0;
+            let rhat_progress = rhat > rhat_target && excess(rhat) < excess(*r0);
+            let ess_progress = ess < n_req && ess > *e0;
+            if !(rhat_progress || ess_progress) && (rhat > rhat_target || ess < n_req) {
+                break;
+            }
+        }
     }
     let states: Vec<ChainState<'_>> = states
         .into_iter()
@@ -1249,7 +1389,7 @@ mod tests {
             seed: 14,
         };
         let init = vec![0.0; s.dim()];
-        let mut st = ChainState::new(&s, &init, &cfg, 0).unwrap();
+        let mut st = ChainState::new(&s, &init, &cfg, None, 0).unwrap();
         st.advance(cfg.n_warmup);
         let frozen = st.ks.clone();
         let csir_blocks = (0..s.blocks.len())

@@ -17,11 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{IrError, IrResult};
 use crate::graph::{
-    AffineForm, BinOp, FactorKind, FactorNode, LinearGaussianSpec, NoiseKind, OffsetKind,
-    PrecisionKind, SlotSource, TNode,
+    AffineForm, BinOp, FactorKind, FactorNode, LinearGaussianSpec, LocalTape, NoiseKind,
+    OffsetKind, PrecisionKind, SlotSource, TNode,
 };
 use crate::linalg;
-use crate::scalar::Real;
+use crate::scalar::{Dual, Real};
 use crate::special::HALF_LN_2PI;
 use crate::wiener::{self, Boundary};
 
@@ -168,23 +168,59 @@ pub(crate) fn member_form(
     }
 }
 
-fn add_scalar<T: Real>(
-    q: &mut Quadratic<T>,
-    d: usize,
-    coefs: &[(usize, T)],
-    r0: &T,
-    alpha: T,
-    beta: &T,
-    gamma: &T,
-) {
-    for (k, ck) in coefs {
-        let gk = gamma.clone() * ck.clone();
-        for (l, cl) in coefs {
-            q.p[k * d + l] = q.p[k * d + l].clone() + gk.clone() * cl.clone();
-        }
-        q.b[*k] = q.b[*k].clone() + (beta.clone() - gamma.clone() * r0.clone()) * ck.clone();
+/// Receiver of the log-quadratic contributions `c + b^T w - w^T P w / 2` of member factors.
+///
+/// [`Quadratic`] accumulates them (all four semantics); [`AdjointSink`] contracts their
+/// tangents with the reverse-mode adjoint of `ln Z` so a gradient factors `P` only once
+/// (see [`MarginalAdjoint`]).
+pub(crate) trait QuadSink<T> {
+    /// A new member factor starts (index into [`GaussianMarginalSpec::members`]).
+    fn begin_member(&mut self, member: usize) {
+        let _ = member;
     }
-    q.c = q.c.clone() + alpha + beta.clone() * r0.clone() - (gamma.clone() * r0.sq()).scale(0.5);
+    /// `P_kl += x`.
+    fn add_p(&mut self, k: usize, l: usize, x: T);
+    /// `b_k += x`.
+    fn add_b(&mut self, k: usize, x: T);
+    /// `c += x`.
+    fn add_c(&mut self, x: T);
+    /// Scalar term `alpha + beta r - gamma r^2 / 2` with affine `r = r0 + sum_k c_k w_k`:
+    /// `c += alpha + beta r0 - gamma r0^2 / 2`, `b += (beta - gamma r0) c`,
+    /// `P += gamma c c^T`.
+    fn add_scalar(&mut self, coefs: &[(usize, T)], r0: &T, alpha: T, beta: &T, gamma: &T);
+}
+
+impl<T: Real> QuadSink<T> for Quadratic<T> {
+    fn add_p(&mut self, k: usize, l: usize, x: T) {
+        let d = self.b.len();
+        self.p[k * d + l] = self.p[k * d + l].clone() + x;
+    }
+    fn add_b(&mut self, k: usize, x: T) {
+        self.b[k] = self.b[k].clone() + x;
+    }
+    fn add_c(&mut self, x: T) {
+        self.c = self.c.clone() + x;
+    }
+    fn add_scalar(&mut self, coefs: &[(usize, T)], r0: &T, alpha: T, beta: &T, gamma: &T) {
+        let d = self.b.len();
+        for (k, ck) in coefs {
+            let gk = gamma.clone() * ck.clone();
+            for (l, cl) in coefs {
+                self.p[k * d + l] = self.p[k * d + l].clone() + gk.clone() * cl.clone();
+            }
+            self.b[*k] =
+                self.b[*k].clone() + (beta.clone() - gamma.clone() * r0.clone()) * ck.clone();
+        }
+        self.c = self.c.clone() + alpha + beta.clone() * r0.clone()
+            - (gamma.clone() * r0.sq()).scale(0.5);
+    }
+}
+
+/// `true` if the tape reads a slot accepted by `active`.
+fn reads_any(tape: &LocalTape, active: &dyn Fn(usize) -> bool) -> bool {
+    tape.nodes
+        .iter()
+        .any(|n| matches!(*n, TNode::Slot(s) if active(s)))
 }
 
 /// Assemble the quadratic form at the slot values of `src`.
@@ -201,7 +237,28 @@ pub(crate) fn assemble<T: Real>(
         b: vec![T::cst(0.0); d],
         c: T::cst(0.0),
     };
-    for (m, form) in spec.members.iter().zip(&spec.forms) {
+    assemble_into(spec, src, None, &mut q)?;
+    Ok(q)
+}
+
+/// Stream every member's quadratic contribution into `q`. With `active`, members whose
+/// tape reads no active slot are skipped (their contribution has zero tangent).
+///
+/// # Errors
+/// Propagates tape and Wiener-series errors.
+pub(crate) fn assemble_into<T: Real, S: QuadSink<T>>(
+    spec: &GaussianMarginalSpec,
+    src: &dyn SlotSource<T>,
+    active: Option<&dyn Fn(usize) -> bool>,
+    q: &mut S,
+) -> IrResult<()> {
+    for (mi, (m, form)) in spec.members.iter().zip(&spec.forms).enumerate() {
+        if let Some(active) = active
+            && !reads_any(&m.tape, active)
+        {
+            continue;
+        }
+        q.begin_member(mi);
         let vals = m.tape.eval(src, None)?;
         let v = |i: u32| vals[i as usize].clone();
         let arg = |i: usize| vals[m.args[i] as usize].clone();
@@ -224,13 +281,13 @@ pub(crate) fn assemble<T: Real>(
                         wiener::drift_quadratic(&t, &arg(0), &arg(2), *boundary)?
                     }
                 };
-                add_scalar(&mut q, d, &coefs, &r0, alpha, &beta, &gamma);
+                q.add_scalar(&coefs, &r0, alpha, &beta, &gamma);
             }
             MemberForm::LinearGaussian { cols } => {
                 let FactorKind::LinearGaussian(lg) = &m.kind else {
                     return Err(IrError::InvalidGraph("member form/kind mismatch".into()));
                 };
-                assemble_linear_gaussian(&mut q, d, lg, cols, &arg);
+                assemble_linear_gaussian(q, lg, cols, &arg);
             }
             MemberForm::Mvn { r } => {
                 let FactorKind::MultiNormalPrec(mv) = &m.kind else {
@@ -249,33 +306,17 @@ pub(crate) fn assemble<T: Real>(
                         for i in 0..dm {
                             let qi = arg(2 * dm + i);
                             let alpha = qi.ln().scale(0.5) - T::cst(HALF_LN_2PI);
-                            add_scalar(&mut q, d, &terms[i], &r0[i], alpha, &T::cst(0.0), &qi);
+                            q.add_scalar(&terms[i], &r0[i], alpha, &T::cst(0.0), &qi);
                         }
                     }
                     PrecisionKind::DenseScaled { q0, log_det_q0 } => {
                         let s = arg(2 * dm);
-                        let mut quad0 = T::cst(0.0);
-                        for i in 0..dm {
-                            for j in 0..dm {
-                                let qij = q0[i * dm + j];
-                                if qij == 0.0 {
-                                    continue;
-                                }
-                                let sq = s.scale(qij);
-                                quad0 = quad0 + sq.clone() * r0[i].clone() * r0[j].clone();
-                                for (k, ck) in &terms[i] {
-                                    q.b[*k] =
-                                        q.b[*k].clone() - sq.clone() * ck.clone() * r0[j].clone();
-                                    for (l, cl) in &terms[j] {
-                                        q.p[k * d + l] = q.p[k * d + l].clone()
-                                            + sq.clone() * ck.clone() * cl.clone();
-                                    }
-                                }
-                            }
-                        }
-                        q.c = q.c.clone() + (s.ln().scale(dmf) + T::cst(*log_det_q0)).scale(0.5)
-                            - T::cst(dmf * HALF_LN_2PI)
-                            - quad0.scale(0.5);
+                        let quad0 = add_dense_scaled(q, q0, dm, &s, &r0, &terms);
+                        q.add_c(
+                            (s.ln().scale(dmf) + T::cst(*log_det_q0)).scale(0.5)
+                                - T::cst(dmf * HALF_LN_2PI)
+                                - quad0.scale(0.5),
+                        );
                     }
                     PrecisionKind::SemiDefiniteScaled {
                         q0,
@@ -285,39 +326,52 @@ pub(crate) fn assemble<T: Real>(
                         let s = arg(2 * dm);
                         #[allow(clippy::cast_precision_loss)]
                         let rf = *rank as f64;
-                        let mut quad0 = T::cst(0.0);
-                        for i in 0..dm {
-                            for j in 0..dm {
-                                let qij = q0[i * dm + j];
-                                if qij == 0.0 {
-                                    continue;
-                                }
-                                let sq = s.scale(qij);
-                                quad0 = quad0 + sq.clone() * r0[i].clone() * r0[j].clone();
-                                for (k, ck) in &terms[i] {
-                                    q.b[*k] =
-                                        q.b[*k].clone() - sq.clone() * ck.clone() * r0[j].clone();
-                                    for (l, cl) in &terms[j] {
-                                        q.p[k * d + l] = q.p[k * d + l].clone()
-                                            + sq.clone() * ck.clone() * cl.clone();
-                                    }
-                                }
-                            }
-                        }
-                        q.c = q.c.clone() + (s.ln().scale(rf) + T::cst(*log_pdet_q0)).scale(0.5)
-                            - T::cst(rf * HALF_LN_2PI)
-                            - quad0.scale(0.5);
+                        let quad0 = add_dense_scaled(q, q0, dm, &s, &r0, &terms);
+                        q.add_c(
+                            (s.ln().scale(rf) + T::cst(*log_pdet_q0)).scale(0.5)
+                                - T::cst(rf * HALF_LN_2PI)
+                                - quad0.scale(0.5),
+                        );
                     }
                 }
             }
         }
     }
-    Ok(q)
+    Ok(())
 }
 
-fn assemble_linear_gaussian<T: Real>(
-    q: &mut Quadratic<T>,
-    d: usize,
+/// `P += s C^T Q0 C`, `b -= s C^T Q0 r0` for affine residuals `r = r0 + C w`; returns
+/// `r0^T (s Q0) r0`.
+fn add_dense_scaled<T: Real, S: QuadSink<T>>(
+    q: &mut S,
+    q0: &[f64],
+    dm: usize,
+    s: &T,
+    r0: &[T],
+    terms: &[Vec<(usize, T)>],
+) -> T {
+    let mut quad0 = T::cst(0.0);
+    for i in 0..dm {
+        for j in 0..dm {
+            let qij = q0[i * dm + j];
+            if qij == 0.0 {
+                continue;
+            }
+            let sq = s.scale(qij);
+            quad0 = quad0 + sq.clone() * r0[i].clone() * r0[j].clone();
+            for (k, ck) in &terms[i] {
+                q.add_b(*k, -(sq.clone() * ck.clone() * r0[j].clone()));
+                for (l, cl) in &terms[j] {
+                    q.add_p(*k, *l, sq.clone() * ck.clone() * cl.clone());
+                }
+            }
+        }
+    }
+    quad0
+}
+
+fn assemble_linear_gaussian<T: Real, S: QuadSink<T>>(
+    q: &mut S,
     lg: &LinearGaussianSpec,
     cols: &[Option<usize>],
     arg: &dyn Fn(usize) -> T,
@@ -375,18 +429,17 @@ fn assemble_linear_gaussian<T: Real>(
                     }
                 }
             }
-            q.b[kw] = q.b[kw].clone() + tau.clone() * bj;
+            q.add_b(kw, tau.clone() * bj);
             for (l, cl) in cols.iter().enumerate() {
                 if let Some(lw) = *cl {
                     let gm = h.gram[j * p + l];
                     if gm != 0.0 {
-                        q.p[kw * d + lw] = q.p[kw * d + lw].clone() + tau.scale(gm);
+                        q.add_p(kw, lw, tau.scale(gm));
                     }
                 }
             }
         }
-        q.c =
-            q.c.clone() - sigma.ln().scale(nf) - T::cst(nf * HALF_LN_2PI) - (tau * rest).scale(0.5);
+        q.add_c(-sigma.ln().scale(nf) - T::cst(nf * HALF_LN_2PI) - (tau * rest).scale(0.5));
         return;
     }
     for r in 0..n {
@@ -419,8 +472,19 @@ fn assemble_linear_gaussian<T: Real>(
                 (-lv.scale(0.5) - T::cst(HALF_LN_2PI), (-lv).exp())
             }
         };
-        add_scalar(q, d, &coefs, &r0, alpha, &T::cst(0.0), &gamma);
+        q.add_scalar(&coefs, &r0, alpha, &T::cst(0.0), &gamma);
     }
+}
+
+/// `ln Z = c + |y|^2 / 2 + (d/2) ln 2 pi - ln det P / 2` from `y = L^{-1} b` and `P = L L^T`.
+fn log_z_from_factor<T: Real>(c: T, y: &[T], l: &[T], d: usize) -> T {
+    let mut quad = T::cst(0.0);
+    for yi in y {
+        quad = quad + yi.sq();
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let df = d as f64;
+    c + quad.scale(0.5) + T::cst(df * HALF_LN_2PI) - linalg::chol_log_det(l, d).scale(0.5)
 }
 
 /// Exact marginal log-density of the eliminated block.
@@ -439,13 +503,192 @@ pub(crate) fn marginal_log_density<T: Real>(
     T::cholesky(&mut p, d)?;
     let mut y = b;
     linalg::solve_lower(&p, d, &mut y);
-    let mut quad = T::cst(0.0);
-    for yi in &y {
-        quad = quad + yi.sq();
+    Ok(log_z_from_factor(c, &y, &p, d))
+}
+
+/// `f64` primal of one Gaussian marginal plus the reverse-mode adjoint of
+/// `ln Z(P, b, c) = c + b^T P^{-1} b / 2 + (d/2) ln 2 pi - ln det P / 2`:
+///
+/// ```text
+/// d ln Z / d c = 1,   d ln Z / d b = w = P^{-1} b,   d ln Z / d P = -(w w^T + P^{-1}) / 2.
+/// ```
+///
+/// One Cholesky per gradient evaluation: every coordinate's directional derivative is the
+/// contraction of the (first-order, [`Dual`]) tangents of `(P, b, c)` with this adjoint,
+/// and scalar members (Wiener / normal / per-row noise) are contracted in closed form
+/// without materializing `dP` (`O(|c|)` per member once `c^T P^{-1} c` is cached).
+#[derive(Debug)]
+pub(crate) struct MarginalAdjoint {
+    /// `ln Z` (bit-identical to `marginal_log_density::<f64>`).
+    pub(crate) value: f64,
+    /// `w = P^{-1} b` (zero when `c` is not finite).
+    w: Vec<f64>,
+    /// `P^{-1}` (row-major, symmetric; zero when `c` is not finite).
+    sigma: Vec<f64>,
+    /// Lazily cached `c^T P^{-1} c` per (member, scalar-term ordinal); `NaN` = not cached.
+    csc: Vec<Vec<f64>>,
+}
+
+impl MarginalAdjoint {
+    /// Factor the assembled precision once at the `f64` slot values of `src`.
+    ///
+    /// # Errors
+    /// Same as `marginal_log_density::<f64>`.
+    pub(crate) fn new(spec: &GaussianMarginalSpec, src: &dyn SlotSource<f64>) -> IrResult<Self> {
+        let Quadratic { mut p, b, c } = assemble(spec, src)?;
+        let d = spec.dim;
+        let csc = vec![Vec::new(); spec.members.len()];
+        if !c.is_finite() {
+            return Ok(Self {
+                value: c,
+                w: vec![0.0; d],
+                sigma: vec![0.0; d * d],
+                csc,
+            });
+        }
+        <f64 as Real>::cholesky(&mut p, d)?;
+        let mut y = b;
+        linalg::solve_lower(&p, d, &mut y);
+        let value = log_z_from_factor(c, &y, &p, d);
+        let mut w = y;
+        linalg::solve_upper_t(&p, d, &mut w);
+        let mut sigma = vec![0.0; d * d];
+        linalg::chol_inverse_sym(&p, d, &mut sigma);
+        Ok(Self {
+            value,
+            w,
+            sigma,
+            csc,
+        })
     }
-    #[allow(clippy::cast_precision_loss)]
-    let df = d as f64;
-    Ok(c + quad.scale(0.5) + T::cst(df * HALF_LN_2PI) - linalg::chol_log_det(&p, d).scale(0.5))
+
+    /// Directional derivative of `ln Z` along the tangent carried by `src`; only members
+    /// reading an `active` slot (one with a non-zero tangent) are visited.
+    ///
+    /// # Errors
+    /// Propagates tape and Wiener-series errors.
+    pub(crate) fn directional(
+        &mut self,
+        spec: &GaussianMarginalSpec,
+        src: &dyn SlotSource<Dual<f64>>,
+        active: &dyn Fn(usize) -> bool,
+    ) -> IrResult<f64> {
+        let mut sink = AdjointSink {
+            d: spec.dim,
+            w: &self.w,
+            sigma: &self.sigma,
+            csc: &mut self.csc,
+            member: 0,
+            ordinal: 0,
+            acc: 0.0,
+        };
+        assemble_into(spec, src, Some(active), &mut sink)?;
+        Ok(sink.acc)
+    }
+}
+
+/// Contracts first-order tangents of `(P, b, c)` with the adjoint of [`MarginalAdjoint`].
+struct AdjointSink<'a> {
+    d: usize,
+    w: &'a [f64],
+    sigma: &'a [f64],
+    csc: &'a mut [Vec<f64>],
+    member: usize,
+    ordinal: usize,
+    acc: f64,
+}
+
+impl AdjointSink<'_> {
+    /// `x^T P^{-1} y` for sparse coefficient lists.
+    fn form(&self, x: &[(usize, f64)], y: &[(usize, f64)]) -> f64 {
+        let mut s = 0.0;
+        for &(k, xk) in x {
+            let row = &self.sigma[k * self.d..(k + 1) * self.d];
+            let mut t = 0.0;
+            for &(l, yl) in y {
+                t += row[l] * yl;
+            }
+            s += xk * t;
+        }
+        s
+    }
+}
+
+impl QuadSink<Dual<f64>> for AdjointSink<'_> {
+    fn begin_member(&mut self, member: usize) {
+        self.member = member;
+        self.ordinal = 0;
+    }
+
+    fn add_p(&mut self, k: usize, l: usize, x: Dual<f64>) {
+        // The Cholesky reads the lower triangle only: an off-diagonal lower entry moves
+        // both symmetric entries (factor 2), upper entries are never read.
+        if x.d == 0.0 || k < l {
+            return;
+        }
+        let pbar = -0.5 * (self.w[k] * self.w[l] + self.sigma[k * self.d + l]);
+        let weight = if k == l { pbar } else { 2.0 * pbar };
+        self.acc += weight * x.d;
+    }
+
+    fn add_b(&mut self, k: usize, x: Dual<f64>) {
+        self.acc += self.w[k] * x.d;
+    }
+
+    fn add_c(&mut self, x: Dual<f64>) {
+        self.acc += x.d;
+    }
+
+    fn add_scalar(
+        &mut self,
+        coefs: &[(usize, Dual<f64>)],
+        r0: &Dual<f64>,
+        alpha: Dual<f64>,
+        beta: &Dual<f64>,
+        gamma: &Dual<f64>,
+    ) {
+        let ordinal = self.ordinal;
+        self.ordinal += 1;
+        let coef_moves = coefs.iter().any(|(_, c)| c.d != 0.0);
+        if alpha.d == 0.0 && beta.d == 0.0 && gamma.d == 0.0 && r0.d == 0.0 && !coef_moves {
+            return;
+        }
+        let (r, rd) = (r0.v, r0.d);
+        let (bt, btd) = (beta.v, beta.d);
+        let (g, gd) = (gamma.v, gamma.d);
+        // u = w^T c, u' = w^T c'.
+        let mut u = 0.0;
+        let mut ud = 0.0;
+        for (k, c) in coefs {
+            u += self.w[*k] * c.v;
+            ud += self.w[*k] * c.d;
+        }
+        // dc + w^T db with c += alpha + beta r0 - gamma r0^2 / 2, b += (beta - gamma r0) c.
+        let mut acc = alpha.d + btd * r + bt * rd - 0.5 * gd * r * r - g * r * rd
+            + (btd - gd * r - g * rd) * u
+            + (bt - g * r) * ud;
+        // <dP, Pbar> with P += gamma c c^T and Pbar = -(w w^T + P^{-1}) / 2:
+        //   gamma' c^T Pbar c + 2 gamma c'^T Pbar c.
+        let primal = || -> Vec<(usize, f64)> { coefs.iter().map(|(k, c)| (*k, c.v)).collect() };
+        if gd != 0.0 {
+            let cache = &mut self.csc[self.member];
+            if cache.len() <= ordinal {
+                cache.resize(ordinal + 1, f64::NAN);
+            }
+            let mut csc = cache[ordinal];
+            if csc.is_nan() {
+                let c = primal();
+                csc = self.form(&c, &c);
+                self.csc[self.member][ordinal] = csc;
+            }
+            acc -= 0.5 * gd * (u * u + csc);
+        }
+        if coef_moves && g != 0.0 {
+            let tangent: Vec<(usize, f64)> = coefs.iter().map(|(k, c)| (*k, c.d)).collect();
+            acc -= g * (u * ud + self.form(&tangent, &primal()));
+        }
+        self.acc += acc;
+    }
 }
 
 /// Exact conditional `w | rest ~ N(mean, (L L^T)^{-1})`: returns `(mean, L)` where `L` is
@@ -475,5 +718,7 @@ pub fn conditional_covariance(
     src: &dyn SlotSource<f64>,
 ) -> IrResult<Vec<f64>> {
     let (_, l) = conditional(spec, src)?;
-    Ok(linalg::chol_inverse(&l, spec.dim))
+    let mut cov = vec![0.0; spec.dim * spec.dim];
+    linalg::chol_inverse_sym(&l, spec.dim, &mut cov);
+    Ok(cov)
 }

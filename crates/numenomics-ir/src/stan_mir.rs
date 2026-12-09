@@ -11,10 +11,12 @@
 //!   whitelist become opaque leaves over their exact (conservative) slot dependencies.
 //!   Plates and Hessian sparsity follow from the graph.
 //! * **L2** — every statement is whitelisted (`normal`, `std_normal`, `student_t`,
-//!   `wiener`, `bernoulli_logit`, `poisson`, `gamma`, `beta`, `ordered_logistic`):
-//!   the graph is fully white-box. Data-design normal likelihoods are recognized as
-//!   [`FactorKind::LinearGaussian`]; Wiener walls (`ndt_i < min_j rt_ij`) are then
-//!   extracted by the planner.
+//!   `cauchy`, `lognormal`, `exponential`, `gamma`, `inv_gamma`, `beta`, `wiener`,
+//!   `bernoulli_logit`, `poisson`, `ordered_logistic`, `normal_id_glm`,
+//!   `bernoulli_logit_glm`, plus expression-valued `*_lpdf`, `log_mix` and `log_sum_exp`):
+//!   the graph is fully white-box. Data-design normal likelihoods (including
+//!   `normal_id_glm`) are recognized as [`FactorKind::LinearGaussian`]; Wiener walls
+//!   (`ndt_i < min_j rt_ij`) are then extracted by the planner.
 //!
 //! Storage conventions follow Stan's unconstrained parameter order: vectors and matrices
 //! are column-major, arrays are row-major.
@@ -705,7 +707,7 @@ pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult
     })
 }
 
-const WHITELIST: [&str; 11] = [
+const WHITELIST: [&str; 17] = [
     "normal",
     "std_normal",
     "student_t",
@@ -717,6 +719,12 @@ const WHITELIST: [&str; 11] = [
     "beta",
     "ordered_logistic",
     "multi_normal_prec",
+    "cauchy",
+    "lognormal",
+    "inv_gamma",
+    "exponential",
+    "normal_id_glm",
+    "bernoulli_logit_glm",
 ];
 
 // =======================================================================================
@@ -1643,12 +1651,20 @@ impl Exec {
                 return Ok(());
             }
         }
+        if d == "normal_id_glm" {
+            need(5)?;
+            return self.normal_id_glm(vals, index);
+        }
+        if d == "bernoulli_logit_glm" {
+            need(4)?;
+            return self.bernoulli_logit_glm(vals, index);
+        }
         let arity = match d {
-            "normal" | "gamma" | "beta" => 3,
+            "normal" | "gamma" | "beta" | "cauchy" | "lognormal" | "inv_gamma" => 3,
             "std_normal" => 1,
             "student_t" => 4,
             "wiener" => 5,
-            "poisson" | "poisson_log" | "bernoulli_logit" => 2,
+            "poisson" | "poisson_log" | "bernoulli_logit" | "exponential" => 2,
             _ => {
                 return Err(unsupported(format!(
                     "distribution {d} outside the L2 whitelist"
@@ -1678,6 +1694,10 @@ impl Exec {
                 "student_t" => (FactorKind::StudentT, vec![a(0), a(1), a(2), a(3)]),
                 "gamma" => (FactorKind::Gamma, vec![a(0), a(1), a(2)]),
                 "beta" => (FactorKind::Beta, vec![a(0), a(1), a(2)]),
+                "cauchy" => (FactorKind::Cauchy, vec![a(0), a(1), a(2)]),
+                "lognormal" => (FactorKind::LogNormal, vec![a(0), a(1), a(2)]),
+                "inv_gamma" => (FactorKind::InvGamma, vec![a(0), a(1), a(2)]),
+                "exponential" => (FactorKind::Exponential, vec![a(0), a(1)]),
                 "wiener" => (
                     FactorKind::WienerFirstPassage {
                         rt: konst(0)?,
@@ -1703,6 +1723,95 @@ impl Exec {
             specs.push(spec);
         }
         self.add_all(d, index, specs)
+    }
+
+    /// `y ~ normal_id_glm(x, alpha, beta, sigma)`: one [`FactorKind::LinearGaussian`] (data
+    /// `y` and design `x`; scalar or per-row intercept; shared `sigma` or per-row
+    /// log-variance `2 ln sigma_i`) so a shared-`sigma` likelihood hoists its sufficient
+    /// statistics and `beta` can be Schur-eliminated. Parameter-dependent `y` / `x` fall back
+    /// to one white-box normal factor per row.
+    fn normal_id_glm(&mut self, vals: &[Tensor], index: usize) -> IrResult<()> {
+        let (y, x, alpha, beta, sigma) = (&vals[0], &vals[1], &vals[2], &vals[3], &vals[4]);
+        let (n, k) = glm_shape(x)?;
+        glm_check("normal_id_glm", n, k, y, alpha, beta)?;
+        if sigma.numel() != 1 && sigma.numel() != n {
+            return Err(IrError::Data(format!(
+                "normal_id_glm: sigma size {} vs {n} rows",
+                sigma.numel()
+            )));
+        }
+        if let (Ok(ys), Ok(xs), true) = (y.consts(), x.consts(), k > 0) {
+            let mut design = vec![0.0; n * k];
+            for r in 0..n {
+                for j in 0..k {
+                    design[r * k + j] = xs[glm_index(x, n, r, j)];
+                }
+            }
+            let ys = if ys.len() == 1 { vec![ys[0]; n] } else { ys };
+            let mut args: Vec<Expr> = beta.data.clone();
+            let offset = if alpha.numel() == 1 {
+                args.push(alpha.data[0].clone());
+                OffsetKind::Scalar
+            } else {
+                args.extend(alpha.data.iter().cloned());
+                OffsetKind::PerRow
+            };
+            let noise = if sigma.numel() == 1 {
+                args.push(sigma.data[0].clone());
+                NoiseKind::SharedSigma
+            } else {
+                args.extend(sigma.data.iter().map(|s| s.clone().ln() * Expr::c(2.0)));
+                NoiseKind::PerRowLogVariance
+            };
+            let spec = LinearGaussianSpec {
+                y: ys,
+                design,
+                n,
+                p: k,
+                offset,
+                noise,
+                hoisted: None,
+            };
+            self.graph.add_factor(
+                format!("normal_id_glm#{index}"),
+                FactorKind::LinearGaussian(Box::new(spec)),
+                &args,
+            )?;
+            return Ok(());
+        }
+        let specs = (0..n)
+            .map(|r| {
+                (
+                    FactorKind::Normal,
+                    vec![bcast(y, r), glm_eta(x, n, alpha, beta, r), bcast(sigma, r)],
+                )
+            })
+            .collect();
+        self.add_all("normal_id_glm", index, specs)
+    }
+
+    /// `y ~ bernoulli_logit_glm(x, alpha, beta)`: one [`FactorKind::BernoulliLogit`] per row
+    /// with the white-box linear predictor `alpha_i + x_i . beta`.
+    fn bernoulli_logit_glm(&mut self, vals: &[Tensor], index: usize) -> IrResult<()> {
+        let (y, x, alpha, beta) = (&vals[0], &vals[1], &vals[2], &vals[3]);
+        let (n, k) = glm_shape(x)?;
+        glm_check("bernoulli_logit_glm", n, k, y, alpha, beta)?;
+        let ys = y.consts()?;
+        let mut specs = Vec::with_capacity(n);
+        for r in 0..n {
+            let yr = ys[if ys.len() == 1 { 0 } else { r }];
+            let success = (yr - 1.0).abs() == 0.0;
+            if !(success || yr == 0.0) {
+                return Err(IrError::Data(format!(
+                    "bernoulli_logit_glm outcome {yr} outside {{0, 1}}"
+                )));
+            }
+            specs.push((
+                FactorKind::BernoulliLogit { y: success },
+                vec![glm_eta(x, n, alpha, beta, r)],
+            ));
+        }
+        self.add_all("bernoulli_logit_glm", index, specs)
     }
 
     /// One opaque leaf per element of a vectorized statement whose arguments are white-box
@@ -1756,6 +1865,126 @@ impl Exec {
         }
         Ok(())
     }
+}
+
+/// `(rows, cols)` of a GLM design (`matrix[n, k]`, or a `row_vector[k]` single row).
+fn glm_shape(x: &Tensor) -> IrResult<(usize, usize)> {
+    match x.kind {
+        Kind::Matrix => Ok((x.shape[0], x.shape[1])),
+        Kind::RowVector => Ok((1, x.numel())),
+        _ => Err(unsupported("GLM design must be a matrix or row vector")),
+    }
+}
+
+/// Storage index of design entry `(r, j)` (matrices are column-major).
+fn glm_index(x: &Tensor, n: usize, r: usize, j: usize) -> usize {
+    if x.kind == Kind::Matrix { r + n * j } else { j }
+}
+
+/// Size checks shared by the GLM lowerings (`y` and `alpha` may broadcast).
+fn glm_check(
+    d: &str,
+    n: usize,
+    k: usize,
+    y: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+) -> IrResult<()> {
+    let bad = |what: &str, got: usize, want: usize| {
+        Err(IrError::Data(format!("{d}: {what} size {got} vs {want}")))
+    };
+    if y.numel() != n && y.numel() != 1 {
+        return bad("outcome", y.numel(), n);
+    }
+    if alpha.numel() != n && alpha.numel() != 1 {
+        return bad("intercept", alpha.numel(), n);
+    }
+    if beta.numel() != k {
+        return bad("coefficient", beta.numel(), k);
+    }
+    Ok(())
+}
+
+/// Linear predictor `alpha_r + sum_j x_rj beta_j` of row `r`.
+fn glm_eta(x: &Tensor, n: usize, alpha: &Tensor, beta: &Tensor, r: usize) -> Expr {
+    let k = beta.numel();
+    bcast(alpha, r)
+        + sum_e((0..k).map(|j| mul_e(x.data[glm_index(x, n, r, j)].clone(), beta.data[j].clone())))
+}
+
+/// Stable `ln(e^a + e^b) = a + softplus(b - a)` (exact, smooth, all four semantics).
+fn log_add_exp(a: Expr, b: Expr) -> Expr {
+    a.clone() + (b - a).softplus()
+}
+
+/// Expression-valued (summed, vectorized) log-density for use inside other expressions
+/// (`log_mix(theta, normal_lpdf(..), ..)`, `log_sum_exp`, user arithmetic on densities).
+/// Normalizing constants are always kept (`_lupdf` equals `_lpdf`, as for `~` statements).
+fn lpdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
+    let base = ["_lupdf", "_lpdf", "_lupmf", "_lpmf"]
+        .iter()
+        .find_map(|suf| name.strip_suffix(suf))?;
+    let arity = match base {
+        "std_normal" => 1,
+        "exponential" => 2,
+        "normal" | "cauchy" | "lognormal" | "gamma" | "inv_gamma" | "beta" => 3,
+        "student_t" => 4,
+        _ => return None,
+    };
+    Some(lpdf_sum(name, base, arity, v))
+}
+
+/// Body of [`lpdf_expr`] for a recognized family `base` of the given arity.
+fn lpdf_sum(name: &str, base: &str, arity: usize, v: &[Tensor]) -> IrResult<Tensor> {
+    if v.len() != arity {
+        return Err(unsupported(format!("{name} with {} arguments", v.len())));
+    }
+    let len = v.iter().map(Tensor::numel).max().unwrap_or(1);
+    if v.iter().any(|t| t.numel() != 1 && t.numel() != len) {
+        return Err(IrError::Data(format!("{name}: mismatched argument sizes")));
+    }
+    let c = Expr::c;
+    let lg = |e: Expr| e.apply(UnOp::Lgamma);
+    let terms = (0..len).map(|i| {
+        let a = |j: usize| bcast(&v[j], i);
+        match base {
+            "std_normal" => c(-0.5) * a(0).square() - c(crate::special::HALF_LN_2PI),
+            "normal" => {
+                let z = (a(0) - a(1)) / a(2);
+                c(-0.5) * z.square() - a(2).ln() - c(crate::special::HALF_LN_2PI)
+            }
+            "cauchy" => {
+                let z = (a(0) - a(1)) / a(2);
+                -c(crate::special::LN_PI) - a(2).ln() - z.square().apply(UnOp::Ln1p)
+            }
+            "lognormal" => {
+                let lx = a(0).ln();
+                let z = (lx.clone() - a(1)) / a(2);
+                c(-0.5) * z.square() - a(2).ln() - c(crate::special::HALF_LN_2PI) - lx
+            }
+            "exponential" => a(1).ln() - a(1) * a(0),
+            "gamma" => a(1) * a(2).ln() - lg(a(1)) + (a(1) - c(1.0)) * a(0).ln() - a(2) * a(0),
+            "inv_gamma" => a(1) * a(2).ln() - lg(a(1)) - (a(1) + c(1.0)) * a(0).ln() - a(2) / a(0),
+            "beta" => {
+                (a(1) - c(1.0)) * a(0).ln()
+                    + (a(2) - c(1.0)) * (-a(0)).apply(UnOp::Ln1p)
+                    + lg(a(1) + a(2))
+                    - lg(a(1))
+                    - lg(a(2))
+            }
+            // student_t(x | nu, mu, sigma)
+            _ => {
+                let z = (a(0) - a(2)) / a(3);
+                let half_nu1 = c(0.5) * (a(1) + c(1.0));
+                lg(half_nu1.clone())
+                    - lg(c(0.5) * a(1))
+                    - c(0.5) * (c(core::f64::consts::PI) * a(1)).ln()
+                    - a(3).ln()
+                    - half_nu1 * (z.square() / a(1)).apply(UnOp::Ln1p)
+            }
+        }
+    });
+    Ok(Tensor::scalar(sum_e(terms), false))
 }
 
 fn lit(x: f64) -> Sexp {
@@ -2253,6 +2482,31 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
                 t.int,
             ))
         }
+        "log_mix" => {
+            // log_mix(theta, lp1, lp2) = ln(theta e^lp1 + (1 - theta) e^lp2).
+            let (theta, l1, l2) = (arg(0)?, arg(1)?, arg(2)?);
+            if !(theta.is_scalar() && l1.numel() == 1 && l2.numel() == 1) {
+                return Err(unsupported("vectorized log_mix"));
+            }
+            let th = theta.data[0].clone();
+            let a = th.clone().ln() + l1.data[0].clone();
+            let b = (-th).apply(UnOp::Ln1p) + l2.data[0].clone();
+            Ok(Tensor::scalar(log_add_exp(a, b), false))
+        }
+        "log_sum_exp" => {
+            let terms: Vec<Expr> = if v.len() == 1 {
+                arg(0)?.data.clone()
+            } else if v.len() == 2 && v[0].numel() == 1 && v[1].numel() == 1 {
+                vec![v[0].data[0].clone(), v[1].data[0].clone()]
+            } else {
+                return Err(unsupported("log_sum_exp signature"));
+            };
+            let mut it = terms.into_iter();
+            let first = it
+                .next()
+                .ok_or_else(|| unsupported("log_sum_exp of an empty container"))?;
+            Ok(Tensor::scalar(it.fold(first, log_add_exp), false))
+        }
         "cumulative_sum" => {
             let t = arg(0)?;
             let mut acc = Expr::Const(0.0);
@@ -2266,6 +2520,289 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
                 .collect();
             Ok(Tensor { data, ..t.clone() })
         }
-        _ => Err(unsupported(format!("function `{name}`"))),
+        _ => lpdf_expr(name, v).unwrap_or_else(|| Err(unsupported(format!("function `{name}`")))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::special::{HALF_LN_2PI, LN_PI, lgamma};
+
+    fn ln_normal(x: f64, mu: f64, s: f64) -> f64 {
+        let z = (x - mu) / s;
+        -0.5 * z * z - s.ln() - HALF_LN_2PI
+    }
+
+    fn scalar_slot(s: usize) -> Tensor {
+        Tensor::scalar(Expr::Slot(s), false)
+    }
+
+    fn consts(kind: Kind, xs: &[f64]) -> Tensor {
+        Tensor::vector(kind, xs.iter().map(|&x| Expr::c(x)).collect(), false)
+    }
+
+    #[test]
+    fn expression_lpdfs_match_closed_forms() {
+        let slots = [0.7, -0.2, 1.3, 2.5];
+        let at = |t: &Tensor| t.data[0].eval_f64(&|s| slots[s]);
+        let v = |idx: &[usize]| idx.iter().map(|&s| scalar_slot(s)).collect::<Vec<_>>();
+        let (x, a, b) = (slots[0], slots[1], slots[2]);
+        let cases: Vec<(&str, Vec<Tensor>, f64)> = vec![
+            ("normal_lpdf", v(&[0, 1, 2]), ln_normal(x, a, b)),
+            ("normal_lupdf", v(&[0, 1, 2]), ln_normal(x, a, b)),
+            ("std_normal_lpdf", v(&[0]), ln_normal(x, 0.0, 1.0)),
+            (
+                "cauchy_lpdf",
+                v(&[0, 1, 2]),
+                -LN_PI - b.ln() - ((x - a) / b).powi(2).ln_1p(),
+            ),
+            (
+                "lognormal_lpdf",
+                v(&[0, 1, 2]),
+                ln_normal(x.ln(), a, b) - x.ln(),
+            ),
+            ("exponential_lpdf", v(&[0, 2]), b.ln() - b * x),
+            (
+                "gamma_lpdf",
+                v(&[0, 3, 2]),
+                2.5 * b.ln() - lgamma(2.5) + 1.5 * x.ln() - b * x,
+            ),
+            (
+                "inv_gamma_lpdf",
+                v(&[0, 3, 2]),
+                2.5 * b.ln() - lgamma(2.5) - 3.5 * x.ln() - b / x,
+            ),
+            (
+                "student_t_lpdf",
+                v(&[0, 3, 1, 2]),
+                lgamma(1.75)
+                    - lgamma(1.25)
+                    - 0.5 * (core::f64::consts::PI * 2.5).ln()
+                    - b.ln()
+                    - 1.75 * (((x - a) / b).powi(2) / 2.5).ln_1p(),
+            ),
+        ];
+        for (name, args, want) in cases {
+            let got = at(&stanlib(name, &args).unwrap());
+            assert!((got - want).abs() < 1e-13, "{name}: {got} vs {want}");
+        }
+        // Vectorized: summed over elements with scalar broadcasting.
+        let y = consts(Kind::Vector, &[0.1, -0.4, 2.0]);
+        let got = at(&stanlib("normal_lpdf", &[y, scalar_slot(1), scalar_slot(2)]).unwrap());
+        let want: f64 = [0.1, -0.4, 2.0].iter().map(|&y| ln_normal(y, a, b)).sum();
+        assert!((got - want).abs() < 1e-13);
+        // Wrong arity stays an honest error; unknown families stay unsupported.
+        assert!(stanlib("normal_lpdf", &v(&[0, 1])).is_err());
+        assert!(stanlib("weibull_lpdf", &v(&[0, 1, 2])).is_err());
+    }
+
+    #[test]
+    fn log_mix_and_log_sum_exp_are_exact_and_stable() {
+        let slots = [0.3, -1.2, -0.4];
+        let at = |t: &Tensor| t.data[0].eval_f64(&|s| slots[s]);
+        let mix = stanlib("log_mix", &[scalar_slot(0), scalar_slot(1), scalar_slot(2)]).unwrap();
+        let want = (0.3 * (-1.2f64).exp() + 0.7 * (-0.4f64).exp()).ln();
+        assert!((at(&mix) - want).abs() < 1e-14);
+        // Far-apart components: no overflow / cancellation.
+        let big = [0.5, -800.0, 3.0];
+        let mix = stanlib("log_mix", &[scalar_slot(0), scalar_slot(1), scalar_slot(2)]).unwrap();
+        let got = mix.data[0].eval_f64(&|s| big[s]);
+        assert!((got - (0.5f64.ln() + 3.0)).abs() < 1e-12, "{got}");
+        let lse = stanlib("log_sum_exp", &[consts(Kind::Vector, &[1.0, 2.0, -3.0])]).unwrap();
+        let want = (1f64.exp() + 2f64.exp() + (-3f64).exp()).ln();
+        assert!((at(&lse) - want).abs() < 1e-14);
+        assert!(
+            stanlib(
+                "log_mix",
+                &[
+                    consts(Kind::Vector, &[0.5, 0.5]),
+                    scalar_slot(1),
+                    scalar_slot(2)
+                ]
+            )
+            .is_err()
+        );
+    }
+
+    /// Graph with `alpha` (scalar), `beta` (`k`), `sigma` slots for GLM lowering tests.
+    fn glm_exec(k: usize) -> (Exec, Vec<Tensor>) {
+        let mut ex = Exec::new();
+        let alpha = ex
+            .graph
+            .add_block("alpha", VarType::Continuous, &[], false)
+            .unwrap();
+        let beta = ex
+            .graph
+            .add_block("beta", VarType::Continuous, &[k], false)
+            .unwrap();
+        let sigma = ex
+            .graph
+            .add_block("sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        let t_alpha = Tensor::scalar(ex.graph.var(alpha, 0), false);
+        let t_beta = Tensor::vector(
+            Kind::Vector,
+            (0..k).map(|j| ex.graph.var(beta, j)).collect(),
+            false,
+        );
+        let t_sigma = Tensor::scalar(ex.graph.var(sigma, 0), false);
+        (ex, vec![t_alpha, t_beta, t_sigma])
+    }
+
+    fn design(n: usize, k: usize) -> (Tensor, Vec<f64>) {
+        // Column-major storage, row-major copy for the reference.
+        let row_major: Vec<f64> = (0..n * k)
+            .map(|i| ((i * 7 % 11) as f64 - 5.0) / 3.0)
+            .collect();
+        let mut col = vec![Expr::c(0.0); n * k];
+        for r in 0..n {
+            for j in 0..k {
+                col[r + n * j] = Expr::c(row_major[r * k + j]);
+            }
+        }
+        (
+            Tensor {
+                kind: Kind::Matrix,
+                shape: vec![n, k],
+                data: col,
+                int: false,
+            },
+            row_major,
+        )
+    }
+
+    #[test]
+    fn normal_id_glm_lowers_to_hoistable_linear_gaussian() {
+        let (n, k) = (6, 3);
+        let (mut ex, p) = glm_exec(k);
+        let (x, xr) = design(n, k);
+        let ys = [0.3, -1.0, 2.2, 0.0, 1.1, -0.5];
+        let y = consts(Kind::Vector, &ys);
+        let vals = [y, x, p[0].clone(), p[1].clone(), p[2].clone()];
+        ex.distribution("normal_id_glm", &vals, 0).unwrap();
+        assert_eq!(ex.graph.factors().len(), 1);
+        let FactorKind::LinearGaussian(spec) = &ex.graph.factors()[0].kind else {
+            panic!("expected a LinearGaussian factor");
+        };
+        assert_eq!(spec.offset, OffsetKind::Scalar);
+        assert_eq!(spec.noise, NoiseKind::SharedSigma);
+        assert!(spec.hoistable(), "scalar intercept + shared sigma hoists");
+        let theta = [0.4, 0.5, -0.25, 1.5, 0.8];
+        let lp = ex.graph.eval_log_density(&theta).unwrap();
+        let want: f64 = (0..n)
+            .map(|r| {
+                let mu = theta[0] + (0..k).map(|j| xr[r * k + j] * theta[1 + j]).sum::<f64>();
+                ln_normal(ys[r], mu, theta[4])
+            })
+            .sum();
+        assert!((lp - want).abs() < 1e-12, "{lp} vs {want}");
+        // Per-row sigma: heteroscedastic per-row log-variance, same density.
+        let (mut ex, p) = glm_exec(k);
+        let sig = Tensor::vector(
+            Kind::Vector,
+            (0..n)
+                .map(|r| p[2].data[0].clone() * Expr::c(1.0 + 0.1 * r as f64))
+                .collect(),
+            false,
+        );
+        let vals = [
+            consts(Kind::Vector, &ys),
+            design(n, k).0,
+            p[0].clone(),
+            p[1].clone(),
+            sig,
+        ];
+        ex.distribution("normal_id_glm", &vals, 0).unwrap();
+        let FactorKind::LinearGaussian(spec) = &ex.graph.factors()[0].kind else {
+            panic!("expected a LinearGaussian factor");
+        };
+        assert_eq!(spec.noise, NoiseKind::PerRowLogVariance);
+        let lp = ex.graph.eval_log_density(&theta).unwrap();
+        let want: f64 = (0..n)
+            .map(|r| {
+                let mu = theta[0] + (0..k).map(|j| xr[r * k + j] * theta[1 + j]).sum::<f64>();
+                ln_normal(ys[r], mu, theta[4] * (1.0 + 0.1 * r as f64))
+            })
+            .sum();
+        assert!((lp - want).abs() < 1e-12, "{lp} vs {want}");
+        // Size mismatch is a data error.
+        let (mut ex, p) = glm_exec(k + 1);
+        let vals = [
+            consts(Kind::Vector, &ys),
+            design(n, k).0,
+            p[0].clone(),
+            p[1].clone(),
+            p[2].clone(),
+        ];
+        assert!(ex.distribution("normal_id_glm", &vals, 0).is_err());
+    }
+
+    #[test]
+    fn bernoulli_logit_glm_lowers_to_per_row_logits() {
+        let (n, k) = (5, 2);
+        let (mut ex, p) = glm_exec(k);
+        let (x, xr) = design(n, k);
+        let ys = [1.0, 0.0, 0.0, 1.0, 1.0];
+        let vals = [consts(Kind::Array, &ys), x, p[0].clone(), p[1].clone()];
+        ex.distribution("bernoulli_logit_glm", &vals, 3).unwrap();
+        assert_eq!(ex.graph.factors().len(), n);
+        let theta = [0.2, -0.7, 1.1, 0.0];
+        let lp = ex.graph.eval_log_density(&theta).unwrap();
+        let want: f64 = (0..n)
+            .map(|r| {
+                let eta = theta[0] + (0..k).map(|j| xr[r * k + j] * theta[1 + j]).sum::<f64>();
+                if ys[r] > 0.5 {
+                    -crate::special::softplus(-eta)
+                } else {
+                    -crate::special::softplus(eta)
+                }
+            })
+            .sum();
+        assert!((lp - want).abs() < 1e-12, "{lp} vs {want}");
+        let (mut ex, p) = glm_exec(k);
+        let vals = [
+            consts(Kind::Array, &[2.0; 5]),
+            design(n, k).0,
+            p[0].clone(),
+            p[1].clone(),
+        ];
+        assert!(ex.distribution("bernoulli_logit_glm", &vals, 0).is_err());
+    }
+
+    #[test]
+    fn one_dimensional_families_lower_to_dedicated_factors() {
+        for (d, kind) in [
+            ("cauchy", "cauchy"),
+            ("lognormal", "lognormal"),
+            ("inv_gamma", "inv_gamma"),
+            ("exponential", "exponential"),
+        ] {
+            let mut ex = Exec::new();
+            let b = ex
+                .graph
+                .add_block(
+                    "x",
+                    VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                    &[2],
+                    false,
+                )
+                .unwrap();
+            let x = Tensor::vector(
+                Kind::Vector,
+                vec![ex.graph.var(b, 0), ex.graph.var(b, 1)],
+                false,
+            );
+            let mut vals = vec![x, Tensor::scalar(Expr::c(1.5), false)];
+            if d != "exponential" {
+                vals.push(Tensor::scalar(Expr::c(0.8), false));
+            }
+            ex.distribution(d, &vals, 0).unwrap();
+            assert_eq!(ex.graph.factors().len(), 2);
+            assert!(ex.graph.factors().iter().all(|f| f.kind.name() == kind));
+            // Arity is checked (the elementwise-opaque fallback handles the rest).
+            vals.push(Tensor::scalar(Expr::c(1.0), false));
+            assert!(ex.distribution(d, &vals, 1).is_err());
+        }
     }
 }

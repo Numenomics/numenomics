@@ -61,6 +61,7 @@ fn poe_bridge_is_unbiased_and_beats_gaussian_is() {
         &PathfinderConfig {
             max_evals: 20_000,
             seed: 1,
+            alpha: 0.05,
         },
     )
     .unwrap();

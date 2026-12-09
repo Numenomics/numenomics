@@ -6,7 +6,8 @@
 //! | Scalar              | Semantics                                                  |
 //! |---------------------|------------------------------------------------------------|
 //! | `f64`               | `eval_log_density`                                         |
-//! | [`Jet2<f64>`]       | `eval_log_density_grad` / `eval_taylor_jet` (exact forward-mode `f, f', f''` along one direction) |
+//! | [`Dual<f64>`]       | `eval_log_density_grad` / `eval_subset_grad_coords` (exact first-order forward mode; Gaussian marginals use an analytic reverse-mode adjoint) |
+//! | [`Jet2<f64>`]       | `eval_taylor_jet` (exact forward-mode `f, f', f''` along one direction) |
 //! | [`Interval`]        | `eval_interval_enclosure` (outward-rounded)                |
 //! | [`Jet2<Interval>`]  | 1D ray Taylor models ([`crate::interval::RayTaylor1`])     |
 //!
@@ -499,6 +500,201 @@ fn jet_opaque<T: Real>(
     })
 }
 
+/// First-order forward-mode dual number `x(t) = v + d t + O(t^2)`.
+///
+/// The gradient fast path of [`crate::graph::FactorGraph`] (no second-order terms). The
+/// primal arithmetic mirrors the base scalar operation for operation (including a true
+/// division), so `Dual<f64>` primals are bit-identical to `f64` evaluation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dual<T> {
+    /// Primal value.
+    pub v: T,
+    /// Directional derivative.
+    pub d: T,
+}
+
+impl<T: Real> Dual<T> {
+    /// Constant dual (zero tangent).
+    #[must_use]
+    pub fn constant(v: T) -> Self {
+        Self { v, d: T::cst(0.0) }
+    }
+
+    /// Seeded variable `x + t * dir`.
+    #[must_use]
+    pub fn seed(v: T, dir: T) -> Self {
+        Self { v, d: dir }
+    }
+
+    /// Apply a scalar function with value `f0` and first derivative `f1`.
+    #[must_use]
+    pub fn chain(&self, f0: T, f1: T) -> Self {
+        Self {
+            v: f0,
+            d: f1 * self.d.clone(),
+        }
+    }
+}
+
+impl<T: Real> Add for Dual<T> {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            v: self.v + rhs.v,
+            d: self.d + rhs.d,
+        }
+    }
+}
+
+impl<T: Real> Sub for Dual<T> {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        Self {
+            v: self.v - rhs.v,
+            d: self.d - rhs.d,
+        }
+    }
+}
+
+impl<T: Real> Mul for Dual<T> {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        let d = self.d * rhs.v.clone() + self.v.clone() * rhs.d;
+        Self {
+            v: self.v * rhs.v,
+            d,
+        }
+    }
+}
+
+impl<T: Real> Div for Dual<T> {
+    type Output = Self;
+    fn div(self, rhs: Self) -> Self {
+        // (x / y)' = (x' - (x / y) y') / y.
+        let v = self.v / rhs.v.clone();
+        let d = (self.d - v.clone() * rhs.d) / rhs.v;
+        Self { v, d }
+    }
+}
+
+impl<T: Real> Neg for Dual<T> {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self {
+            v: -self.v,
+            d: -self.d,
+        }
+    }
+}
+
+impl<T: Real> Real for Dual<T> {
+    fn cst(x: f64) -> Self {
+        Self::constant(T::cst(x))
+    }
+    fn value(&self) -> f64 {
+        self.v.value()
+    }
+    fn lower(&self) -> f64 {
+        self.v.lower()
+    }
+    fn upper(&self) -> f64 {
+        self.v.upper()
+    }
+    fn is_enclosure() -> bool {
+        T::is_enclosure()
+    }
+    fn exp(&self) -> Self {
+        let e = self.v.exp();
+        self.chain(e.clone(), e)
+    }
+    fn ln(&self) -> Self {
+        self.chain(self.v.ln(), self.v.recip())
+    }
+    fn sqrt(&self) -> Self {
+        let s = self.v.sqrt();
+        let f1 = s.recip().scale(0.5);
+        self.chain(s, f1)
+    }
+    fn sin(&self) -> Self {
+        self.chain(self.v.sin(), self.v.cos())
+    }
+    fn cos(&self) -> Self {
+        self.chain(self.v.cos(), -self.v.sin())
+    }
+    fn ln_1p(&self) -> Self {
+        self.chain(self.v.ln_1p(), self.v.add_f(1.0).recip())
+    }
+    fn exp_m1(&self) -> Self {
+        self.chain(self.v.exp_m1(), self.v.exp())
+    }
+    fn powi(&self, n: i32) -> Self {
+        let f1 = self.v.powi(n - 1).scale(f64::from(n));
+        self.chain(self.v.powi(n), f1)
+    }
+    fn softplus(&self) -> Self {
+        self.chain(self.v.softplus(), self.v.sigmoid())
+    }
+    fn sigmoid(&self) -> Self {
+        let s = self.v.sigmoid();
+        let sm = (-self.v.clone()).sigmoid();
+        self.chain(s.clone(), s * sm)
+    }
+    fn erf(&self) -> Self {
+        let g = (-self.v.sq())
+            .exp()
+            .scale(core::f64::consts::FRAC_2_SQRT_PI);
+        self.chain(self.v.erf(), g)
+    }
+    fn lgamma(&self) -> Self {
+        self.chain(self.v.lgamma(), self.v.polygamma(0))
+    }
+    fn polygamma(&self, n: u32) -> Self {
+        self.chain(self.v.polygamma(n), self.v.polygamma(n + 1))
+    }
+    fn logsumexp(xs: &[Self]) -> Self {
+        if xs.is_empty() {
+            return Self::cst(f64::NEG_INFINITY);
+        }
+        let vals: Vec<T> = xs.iter().map(|x| x.v.clone()).collect();
+        let lse = T::logsumexp(&vals);
+        if !lse.value().is_finite() {
+            return Self::constant(lse);
+        }
+        let mut d = T::cst(0.0);
+        for x in xs {
+            d = d + (x.v.clone() - lse.clone()).exp() * x.d.clone();
+        }
+        Self { v: lse, d }
+    }
+    fn wiener_log_g(u: &Self, w: &Self) -> IrResult<Self> {
+        let [g, gu, gw, ..] = T::wiener_log_g_derivs(&u.v, &w.v)?;
+        Ok(Self {
+            v: g,
+            d: gu * u.d.clone() + gw * w.d.clone(),
+        })
+    }
+    fn opaque_eval(leaf: &dyn OpaqueDensity, label: &str, args: &[Self]) -> IrResult<Self> {
+        // f64 callbacks are not rigorous enclosures: refuse them for interval-valued duals.
+        if T::is_enclosure() {
+            return Err(opaque_missing(
+                label,
+                "gradient",
+                "interval-valued gradient extension",
+            ));
+        }
+        let x: Vec<f64> = args.iter().map(|a| a.v.value()).collect();
+        let mut grad = vec![0.0; x.len()];
+        let f = leaf
+            .gradient(&x, &mut grad)
+            .ok_or_else(|| opaque_missing(label, "gradient", "gradient"))?;
+        let d: f64 = grad.iter().zip(args).map(|(g, a)| g * a.d.value()).sum();
+        Ok(Self {
+            v: T::cst(f),
+            d: T::cst(d),
+        })
+    }
+}
+
 /// Convert an `f64` slice to constants of scalar type `T`.
 #[must_use]
 pub fn lift_slice<T: Real>(xs: &[f64]) -> Vec<T> {
@@ -553,6 +749,71 @@ mod tests {
             assert!((j.d - d).abs() < 1e-7, "{} vs {d}", j.d);
             assert!((j.dd - dd).abs() < 1e-5, "{} vs {dd}", j.dd);
         }
+    }
+
+    #[test]
+    fn dual_matches_jet_first_order_and_f64_primal_bitwise() {
+        type D = Dual<f64>;
+        type J = Jet2<f64>;
+        let x0 = 0.731;
+        let cases: Vec<(
+            Box<dyn Fn(D) -> D>,
+            Box<dyn Fn(J) -> J>,
+            Box<dyn Fn(f64) -> f64>,
+        )> = vec![
+            (
+                Box::new(|x: D| x.exp() * x.sin() / x.cos().add_f(2.0)),
+                Box::new(|x: J| x.exp() * x.sin() / x.cos().add_f(2.0)),
+                Box::new(|x: f64| x.exp() * x.sin() / (x.cos() + 2.0)),
+            ),
+            (
+                Box::new(|x: D| x.ln() / x.sqrt() + x.powi(3)),
+                Box::new(|x: J| x.ln() / x.sqrt() + x.powi(3)),
+                Box::new(|x: f64| x.ln() / x.sqrt() + x.powi(3)),
+            ),
+            (
+                Box::new(|x: D| x.softplus() - x.sigmoid() + x.log_sigmoid()),
+                Box::new(|x: J| x.softplus() - x.sigmoid() + x.log_sigmoid()),
+                Box::new(|x: f64| {
+                    special::softplus(x) - special::sigmoid(x) - special::softplus(-x)
+                }),
+            ),
+            (
+                Box::new(|x: D| x.erf() * x.lgamma() + x.polygamma(1)),
+                Box::new(|x: J| x.erf() * x.lgamma() + x.polygamma(1)),
+                Box::new(|x: f64| special::erf(x) * special::lgamma(x) + special::polygamma(1, x)),
+            ),
+            (
+                Box::new(|x: D| x.ln_1p() - x.exp_m1() + D::logsumexp(&[x, x.scale(2.0)])),
+                Box::new(|x: J| x.ln_1p() - x.exp_m1() + J::logsumexp(&[x, x.scale(2.0)])),
+                Box::new(|x: f64| x.ln_1p() - x.exp_m1() + special::logsumexp(&[x, 2.0 * x])),
+            ),
+        ];
+        for (df, jf, ff) in cases {
+            let d = df(Dual::seed(x0, 1.0));
+            let j = jf(Jet2::seed(x0, 1.0));
+            assert_eq!(
+                d.v.to_bits(),
+                ff(x0).to_bits(),
+                "primal is the f64 evaluation"
+            );
+            assert!(
+                (d.d - j.d).abs() <= 1e-14 * j.d.abs().max(1.0),
+                "{} vs {}",
+                d.d,
+                j.d
+            );
+        }
+        // Wiener series: first-order tuple of the bivariate derivatives.
+        let (u, w) = (Dual::seed(0.4, 1.0), Dual::seed(0.3, -0.5));
+        let g = D::wiener_log_g(&u, &w).unwrap();
+        let [g0, gu, gw, ..] = f64::wiener_log_g_derivs(&0.4, &0.3).unwrap();
+        assert_eq!(g.v.to_bits(), g0.to_bits());
+        assert_eq!(
+            g.v.to_bits(),
+            f64::wiener_log_g(&0.4, &0.3).unwrap().to_bits()
+        );
+        assert!((g.d - (gu - 0.5 * gw)).abs() < 1e-14);
     }
 
     #[test]

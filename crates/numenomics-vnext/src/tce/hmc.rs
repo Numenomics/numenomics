@@ -5,6 +5,8 @@
 //! state (for tempered SMC: the log-likelihood ratio `ln pi - ln q0`), so the incremental
 //! weights of the next stage need no extra evaluations.
 
+use core::cell::RefCell;
+
 use numenomics_core::rng::Substream;
 
 use crate::linalg;
@@ -39,6 +41,11 @@ impl Potential for TargetPotential<'_> {
     }
 }
 
+std::thread_local! {
+    /// Scratch for the reference gradient of [`Tempered::eval`].
+    static TEMPERED_GQ: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Geometric tempering path `ln pi_beta = (1 - beta) ln q0 + beta ln pi`, with
 /// `aux = ln pi - ln q0`.
 pub struct Tempered<'a> {
@@ -64,21 +71,24 @@ impl Potential for Tempered<'_> {
     }
     fn eval(&self, x: &[f64], grad: &mut [f64]) -> (f64, f64) {
         let d = x.len();
-        let mut gq = vec![0.0; d];
-        let lq = self.q0.log_prob_grad(x, &mut gq);
         if self.beta <= 0.0 {
-            grad.copy_from_slice(&gq);
+            let lq = self.q0.log_prob_grad(x, grad);
             let lp = self.target.log_density(x);
             return (lq, lp - lq);
         }
-        let lp = self.target.log_density_grad(x, grad);
-        if !lp.is_finite() || !lq.is_finite() {
-            return (f64::NEG_INFINITY, f64::NEG_INFINITY);
-        }
-        for i in 0..d {
-            grad[i] = (1.0 - self.beta) * gq[i] + self.beta * grad[i];
-        }
-        ((1.0 - self.beta) * lq + self.beta * lp, lp - lq)
+        // Per-thread reference-gradient scratch: no allocation per leapfrog step.
+        TEMPERED_GQ.with_borrow_mut(|gq| {
+            gq.resize(d, 0.0);
+            let lq = self.q0.log_prob_grad(x, gq);
+            let lp = self.target.log_density_grad(x, grad);
+            if !lp.is_finite() || !lq.is_finite() {
+                return (f64::NEG_INFINITY, f64::NEG_INFINITY);
+            }
+            for i in 0..d {
+                grad[i] = (1.0 - self.beta) * gq[i] + self.beta * grad[i];
+            }
+            ((1.0 - self.beta) * lq + self.beta * lp, lp - lq)
+        })
     }
 }
 
@@ -97,10 +107,18 @@ impl Metric {
         Self::Diag(vec![1.0; d])
     }
 
-    /// Metric from a covariance estimate: dense when `n_samples > d` and the Cholesky
-    /// succeeds (positive-definite sample covariance), diagonal otherwise. This is the
-    /// fill-in/memory law of §4 restricted to the dense/diagonal families.
+    /// Metric from a covariance estimate: dense when the weighted effective sample size
+    /// exceeds `d + 1` and the Cholesky succeeds (positive-definite sample covariance),
+    /// diagonal otherwise. This is the fill-in/memory law of §4 restricted to the
+    /// dense/diagonal families.
     pub fn from_samples(samples: &[&[f64]], weights: Option<&[f64]>) -> Self {
+        Self::from_samples_with_corr(samples, weights, 1.0)
+    }
+
+    /// [`Self::from_samples`] where consecutive samples come from chains of length `corr`
+    /// (e.g. `P = steps_per_lane` in waste-free SMC), so the independent effective sample
+    /// size for the Wishart nonsingularity threshold `ess_indep > d + 1` is `ess / corr`.
+    pub fn from_samples_with_corr(samples: &[&[f64]], weights: Option<&[f64]>, corr: f64) -> Self {
         let n = samples.len();
         let d = samples.first().map_or(0, |s| s.len());
         if n == 0 || d == 0 {
@@ -114,12 +132,72 @@ impl Metric {
                 mean[j] += wi * s[j];
             }
         }
+        let devs: Vec<Vec<f64>> = samples
+            .iter()
+            .map(|s| s.iter().zip(&mean).map(|(x, m)| x - m).collect())
+            .collect();
+        Self::from_deviations(&devs, w, corr)
+    }
+
+    /// Pooled **within-cluster** metric: each sample is centred on the weighted mean of its
+    /// own cluster (`labels[n]`) before the covariance is formed, so a multimodal cloud
+    /// yields the local (within-basin) geometry rather than the inflated between-mode
+    /// covariance. Same dense / diagonal law as [`Self::from_samples`].
+    pub fn from_clustered_samples(
+        samples: &[&[f64]],
+        weights: Option<&[f64]>,
+        labels: &[usize],
+    ) -> Self {
+        Self::from_clustered_samples_with_corr(samples, weights, labels, 1.0)
+    }
+
+    /// [`Self::from_clustered_samples`] with chain-length correlation factor `corr >= 1`.
+    pub fn from_clustered_samples_with_corr(
+        samples: &[&[f64]],
+        weights: Option<&[f64]>,
+        labels: &[usize],
+        corr: f64,
+    ) -> Self {
+        let n = samples.len();
+        let d = samples.first().map_or(0, |s| s.len());
+        if n == 0 || d == 0 || labels.len() != n {
+            return Self::from_samples_with_corr(samples, weights, corr);
+        }
+        let uniform = vec![1.0 / n as f64; n];
+        let w = weights.unwrap_or(&uniform);
+        let k = labels.iter().copied().max().map_or(1, |m| m + 1);
+        let mut means = vec![vec![0.0; d]; k];
+        let mut mass = vec![0.0; k];
+        for ((s, &wi), &c) in samples.iter().zip(w).zip(labels) {
+            mass[c] += wi;
+            for j in 0..d {
+                means[c][j] += wi * s[j];
+            }
+        }
+        for (m, &z) in means.iter_mut().zip(&mass) {
+            if z > 0.0 {
+                for v in m.iter_mut() {
+                    *v /= z;
+                }
+            }
+        }
+        let devs: Vec<Vec<f64>> = samples
+            .iter()
+            .zip(labels)
+            .map(|(s, &c)| s.iter().zip(&means[c]).map(|(x, m)| x - m).collect())
+            .collect();
+        Self::from_deviations(&devs, w, corr)
+    }
+
+    /// Covariance law from centred deviations `y_n` with normalized weights `w_n`.
+    fn from_deviations(devs: &[Vec<f64>], w: &[f64], corr: f64) -> Self {
+        let d = devs.first().map_or(0, Vec::len);
         let mut cov = vec![0.0; d * d];
-        for (s, &wi) in samples.iter().zip(w) {
+        for (y, &wi) in devs.iter().zip(w) {
             for i in 0..d {
-                let di = s[i] - mean[i];
-                for j in 0..=i {
-                    cov[i * d + j] += wi * di * (s[j] - mean[j]);
+                let wy = wi * y[i];
+                for (c, yj) in cov[(i * d)..=(i * d + i)].iter_mut().zip(&y[..=i]) {
+                    *c += wy * yj;
                 }
             }
         }
@@ -129,7 +207,8 @@ impl Metric {
             }
         }
         let ess = 1.0 / w.iter().map(|x| x * x).sum::<f64>();
-        if ess > (d + 1) as f64 {
+        let ess_indep = ess / corr.max(1.0);
+        if ess_indep > (d + 1) as f64 {
             let mut l = cov.clone();
             if linalg::cholesky(&mut l, d).is_ok() {
                 return Self::Dense(l);
@@ -174,23 +253,41 @@ impl Metric {
 
     /// Velocity `M^{-1} p`.
     pub fn velocity(&self, p: &[f64]) -> Vec<f64> {
+        let mut v = vec![0.0; p.len()];
+        let mut lt = vec![0.0; p.len()];
+        self.velocity_into(p, &mut v, &mut lt);
+        v
+    }
+
+    /// Velocity `M^{-1} p` into `out` (`lt` is a length-`d` scratch for the dense case).
+    pub fn velocity_into(&self, p: &[f64], out: &mut [f64], lt: &mut [f64]) {
         match self {
-            Self::Diag(v) => p.iter().zip(v).map(|(a, b)| a * b).collect(),
+            Self::Diag(v) => {
+                for ((o, a), b) in out.iter_mut().zip(p).zip(v) {
+                    *o = a * b;
+                }
+            }
             Self::Dense(l) => {
                 let d = p.len();
-                let lt = linalg::mul_lower_t(l, d, p);
-                linalg::mul_lower(l, d, &lt)
+                linalg::mul_lower_t_into(l, d, p, lt);
+                linalg::mul_lower_into(l, d, lt, out);
             }
         }
     }
 
     /// Kinetic energy `p^T M^{-1} p / 2`.
     pub fn kinetic(&self, p: &[f64]) -> f64 {
+        let mut lt = vec![0.0; p.len()];
+        self.kinetic_with_scratch(p, &mut lt)
+    }
+
+    /// Kinetic energy with a caller-owned length-`d` scratch (no allocation).
+    pub fn kinetic_with_scratch(&self, p: &[f64], lt: &mut [f64]) -> f64 {
         match self {
             Self::Diag(v) => 0.5 * p.iter().zip(v).map(|(a, b)| a * a * b).sum::<f64>(),
             Self::Dense(l) => {
-                let lt = linalg::mul_lower_t(l, p.len(), p);
-                0.5 * lt.iter().map(|x| x * x).sum::<f64>()
+                linalg::mul_lower_t_into(l, p.len(), p, lt);
+                0.5 * linalg::dot(lt, lt)
             }
         }
     }
@@ -251,9 +348,40 @@ pub struct HmcOutcome {
     pub n_grads: usize,
 }
 
-/// Energy error beyond which a leapfrog trajectory is declared divergent and stopped
-/// (Betancourt 2017; Stan's `max_deltaH`): acceptance is then below `e^{-1000}`.
+/// Energy error beyond which a transition is declared divergent (Betancourt 2017; Stan's
+/// `max_deltaH`): acceptance is then below `e^{-1000}`.
+///
+/// The check is applied **symmetrically at the endpoint**, `|H(z') - H(z)| >
+/// MAX_ENERGY_ERROR` (`F-18`): the rejection indicator is the same for `z -> z'` and the
+/// time-reversed `z' -> z`, so the kernel keeps exact detailed balance. Within the
+/// trajectory only non-finite states stop integration (an asymmetric start-relative
+/// excursion test would break reversibility).
 pub const MAX_ENERGY_ERROR: f64 = 1000.0;
+
+/// Reusable per-chain leapfrog buffers (`v = M^{-1} p`, dense-metric scratch `lt`), so a
+/// transition allocates nothing per leapfrog step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HmcScratch {
+    v: Vec<f64>,
+    lt: Vec<f64>,
+}
+
+impl HmcScratch {
+    /// Buffers for dimension `d`.
+    pub fn new(d: usize) -> Self {
+        Self {
+            v: vec![0.0; d],
+            lt: vec![0.0; d],
+        }
+    }
+
+    fn fit(&mut self, d: usize) {
+        if self.v.len() != d {
+            self.v.resize(d, 0.0);
+            self.lt.resize(d, 0.0);
+        }
+    }
+}
 
 /// One HMC transition with `n_steps` leapfrog steps of size `eps`.
 pub fn hmc_transition(
@@ -264,9 +392,26 @@ pub fn hmc_transition(
     metric: &Metric,
     rng: &mut Substream,
 ) -> HmcOutcome {
+    let mut scratch = HmcScratch::new(cur.x.len());
+    hmc_transition_with(pot, cur, eps, n_steps, metric, rng, &mut scratch)
+}
+
+/// [`hmc_transition`] with caller-owned [`HmcScratch`] (zero allocation per leapfrog step;
+/// bit-identical results).
+pub fn hmc_transition_with(
+    pot: &dyn Potential,
+    cur: &Point,
+    eps: f64,
+    n_steps: usize,
+    metric: &Metric,
+    rng: &mut Substream,
+    scratch: &mut HmcScratch,
+) -> HmcOutcome {
     let d = cur.x.len();
+    scratch.fit(d);
+    let HmcScratch { v, lt } = scratch;
     let p0 = metric.sample_momentum(rng, d);
-    let h0 = -cur.lp + metric.kinetic(&p0);
+    let h0 = -cur.lp + metric.kinetic_with_scratch(&p0, lt);
     let mut x = cur.x.clone();
     let mut p = p0;
     let mut grad = cur.grad.clone();
@@ -278,12 +423,13 @@ pub fn hmc_transition(
         for i in 0..d {
             p[i] += 0.5 * eps * grad[i];
         }
-        let v = metric.velocity(&p);
+        metric.velocity_into(&p, v, lt);
         for i in 0..d {
             x[i] += eps * v[i];
         }
         let (l, a) = pot.eval(&x, &mut grad);
         n_grads += 1;
+        // Only a non-finite state stops the trajectory early (it has left the support).
         if !l.is_finite() || grad.iter().any(|g| !g.is_finite()) {
             divergent = true;
             break;
@@ -293,29 +439,15 @@ pub fn hmc_transition(
         for i in 0..d {
             p[i] += 0.5 * eps * grad[i];
         }
-        // Runaway trajectory: the energy error already exceeds MAX_ENERGY_ERROR, the
-        // proposal's acceptance is below e^{-1000}; stop integrating (Stan's rule).
-        if -lp + metric.kinetic(&p) - h0 > MAX_ENERGY_ERROR {
-            divergent = true;
-            break;
-        }
     }
     let u = rng.uniform_f64();
-    if divergent {
-        return HmcOutcome {
-            next: cur.clone(),
-            accept_prob: 0.0,
-            accepted: false,
-            proposal: None,
-            p_end: p,
-            energy_error: f64::INFINITY,
-            divergent: true,
-            n_grads,
-        };
-    }
-    let h1 = -lp + metric.kinetic(&p);
-    let dh = h1 - h0;
-    if !dh.is_finite() {
+    let dh = if divergent {
+        f64::INFINITY
+    } else {
+        -lp + metric.kinetic_with_scratch(&p, lt) - h0
+    };
+    // Symmetric endpoint rule (F-18): reject iff |dH| exceeds the bound (or is non-finite).
+    if !(dh.abs() <= MAX_ENERGY_ERROR) {
         return HmcOutcome {
             next: cur.clone(),
             accept_prob: 0.0,

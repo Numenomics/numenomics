@@ -316,6 +316,14 @@ pub enum FactorKind {
     Gamma,
     /// `[x, a, b]`.
     Beta,
+    /// `[x, mu, sigma]` (Cauchy location-scale).
+    Cauchy,
+    /// `[x, mu, sigma]` (`ln x ~ N(mu, sigma)`, with the `-ln x` Jacobian).
+    LogNormal,
+    /// `[x, alpha, beta]` (inverse gamma, scale `beta`).
+    InvGamma,
+    /// `[x, lambda]` (rate parametrization).
+    Exponential,
     /// Observed count `k`; `[lambda]`.
     Poisson {
         /// Observed count.
@@ -373,6 +381,10 @@ impl FactorKind {
             Self::StudentT => "student_t",
             Self::Gamma => "gamma",
             Self::Beta => "beta",
+            Self::Cauchy => "cauchy",
+            Self::LogNormal => "lognormal",
+            Self::InvGamma => "inv_gamma",
+            Self::Exponential => "exponential",
             Self::Poisson { .. } => "poisson",
             Self::BernoulliLogit { .. } => "bernoulli_logit",
             Self::OrderedLogistic { .. } => "ordered_logistic",
@@ -393,7 +405,13 @@ impl FactorKind {
     #[must_use]
     pub fn expected_args(&self) -> Option<usize> {
         match self {
-            Self::Normal | Self::Gamma | Self::Beta => Some(3),
+            Self::Normal
+            | Self::Gamma
+            | Self::Beta
+            | Self::Cauchy
+            | Self::LogNormal
+            | Self::InvGamma => Some(3),
+            Self::Exponential => Some(2),
             Self::StdNormal
             | Self::Poisson { .. }
             | Self::BernoulliLogit { .. }

@@ -91,6 +91,42 @@ impl UserContract {
         norm_quantile(1.0 - self.alpha / 2.0)
     }
 
+    /// Bahadur–Kiefer asymptotic variance factor of the sample `p`-quantile of a
+    /// standardized Gaussian, evaluated at the tail level `p = alpha`:
+    /// `c_q(alpha) = alpha (1 - alpha) / phi(Phi^{-1}(alpha))^2` (`~ 4.4655` at `alpha = 0.05`).
+    /// A sample tail quantile from `n` exact draws has standard error `sqrt(c_q / n)`
+    /// posterior-sd units, which is `sqrt(c_q)` times the error of a mean.
+    pub fn tail_quantile_variance(&self) -> f64 {
+        let a = self.alpha;
+        let q = norm_quantile(a);
+        let phi = (-0.5 * q * q).exp() / (2.0 * core::f64::consts::PI).sqrt();
+        a * (1.0 - a) / (phi * phi).max(f64::MIN_POSITIVE)
+    }
+
+    /// Exact-draw count for **tail-quantile** estimands in dimension `dim` (the `T1`
+    /// certified core's rejection sampler, whose draws are exact, so ESS = n).
+    ///
+    /// Simultaneous coverage of the `2 d` tail quantiles (`alpha / 2` and `1 - alpha / 2` of
+    /// every coordinate) at tolerance `2 epsilon` posterior sd, Bonferroni at level `alpha`:
+    /// `n = ceil(z_{alpha / (4 d)}^2 c_q(alpha) / (2 epsilon)^2)`, floored by the per-mean
+    /// requirement [`Self::n_req`] and the single-quantile requirement
+    /// `ceil(c_q(alpha) / epsilon^2)`. At `epsilon = 0.1, alpha = 0.05, d = 10` this gives
+    /// `1020` draws instead of `n_req = 100`.
+    pub fn n_req_quantile(&self, dim: usize) -> usize {
+        let c_q = self.tail_quantile_variance();
+        let tails = 4.0 * dim.max(1) as f64;
+        let z = norm_quantile(1.0 - self.alpha / tails);
+        let two_eps = 2.0 * self.epsilon;
+        let simultaneous = (z * z * c_q / (two_eps * two_eps)).ceil();
+        let single = (c_q / (self.epsilon * self.epsilon)).ceil();
+        let n = simultaneous.max(single);
+        if n.is_finite() && n < usize::MAX as f64 {
+            (n as usize).max(self.n_req())
+        } else {
+            self.n_req()
+        }
+    }
+
     /// Validate the prices.
     ///
     /// # Errors

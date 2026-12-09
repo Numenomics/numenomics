@@ -70,6 +70,8 @@ pub use error::VNextError;
 pub use laws::{CertifiedScope, HardwareProfile, RequestedTier, UserContract};
 pub use state_graph::{GlsSolution, MbarSolution, StateGraph};
 pub use target::{FnTarget, GraphTarget, MixedTarget, Target};
+pub use tce::stationary::{SoaBackend, SoaCheesOutput};
+pub use tce::{TceConfig, TceOutput};
 pub use types::{
     ClaimDomain, ClaimKind, ClaimResult, EvidenceTier, FastApproxResult, IncompleteResult,
     InferenceOutcome, ModelInput, Route, TvSubject, UnresolvedClaim, VNextResult,

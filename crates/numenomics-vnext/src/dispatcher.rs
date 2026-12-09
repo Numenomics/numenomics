@@ -41,7 +41,7 @@ use numenomics_sbi::{
 };
 
 use crate::error::VNextError;
-use crate::ilt_csir::{IltConfig, IltSampler, IltStructure, run_ilt};
+use crate::ilt_csir::{IltConfig, IltSampler, IltStructure, run_ilt_with_metric};
 use crate::laws::{
     CertifiedScope, HardwareProfile, RequestedTier, UserContract, evaluate_fast_approx_discrepancy,
     optimal_warmup_length, target_rhat,
@@ -235,6 +235,7 @@ fn laplace(target: &dyn Target, contract: &UserContract) -> Option<PathfinderRes
         &PathfinderConfig {
             max_evals: contract.budget_evals / 20,
             seed: contract.seed,
+            alpha: contract.alpha,
         },
     )
     .ok()
@@ -266,7 +267,9 @@ fn certified_config(contract: &UserContract, graph: &FactorGraph) -> CertifiedCo
         max_cells: (contract.memory_bytes / (64 * (graph.dim().max(1) + 4))).max(16),
         target_relative_gap: contract.epsilon,
         n_strat_samples: contract.n_req() * 16,
-        n_rejection_samples: contract.n_req(),
+        // Exact rejection draws sized for the tail-quantile estimands of every coordinate
+        // (simultaneous Bahadur–Kiefer law), not just for posterior means.
+        n_rejection_samples: contract.n_req_quantile(graph.dim()),
         max_rejection_proposals: contract.budget_evals / 4,
         claim_scope: match contract.certified_scope {
             CertifiedScope::FullSpace => ClaimScope::FullSpace,
@@ -525,7 +528,10 @@ fn run_tce_route(
     hw: &HardwareProfile,
     contract: &UserContract,
 ) -> Result<(VNextResult, Vec<UnresolvedClaim>), VNextError> {
-    let cfg = TceConfig::new(contract.clone(), hw.clone());
+    let mut cfg = TceConfig::new(contract.clone(), hw.clone());
+    // An exactly normalized target publishes its unbiased `T0` evidence at every tier, so
+    // its ensemble path is kept; the unimodal `T2` fast path serves the other targets.
+    cfg.require_evidence |= target.normalization() == NormalizationProvenance::Exact;
     let out = run_tce(target, &cfg)?;
     Ok(tce_result(&out, target, reason, contract))
 }
@@ -596,7 +602,9 @@ fn tce_result(
                     "{:?} kernel, nested R-hat {:.4}, moments match the {} ensemble",
                     s.kernel,
                     s.convergence.nested_rhat,
-                    if out.production_is.is_some() {
+                    if out.fast_path {
+                        "single-basin pilot IS"
+                    } else if out.production_is.is_some() {
                         "IS"
                     } else {
                         "SMC"
@@ -621,7 +629,12 @@ fn tce_result(
             un.push(unresolved(
                 ClaimKind::PosteriorDraws,
                 EvidenceTier::T2,
-                "stationary diagnostics not met within the evaluation budget",
+                if s.trapped {
+                    "stationary chains mixed within themselves but stayed in separated modes \
+                     (across-chain R-hat plateaued); returning the ensemble draws"
+                } else {
+                    "stationary diagnostics not met within the evaluation budget"
+                },
             ));
         }
     }
@@ -887,6 +900,7 @@ fn find_finite_mixed_start(
         let pf_cfg = PathfinderConfig {
             max_evals: pf_budget,
             seed: contract.seed,
+            alpha: contract.alpha,
         };
         if let Ok(pf) = pathfinder(&cond, Some(&x0), &pf_cfg)
             && counter.total() < budget
@@ -1338,21 +1352,33 @@ fn run_ilt_route(
         .free_width(contract.memory_bytes)
         .map_or(4, |(w, _)| w)
         .clamp(4, 64);
-    // Overdispersed starts from the Pathfinder approximation.
-    let inits: Vec<Vec<f64>> = match laplace(&t, contract) {
-        Some(pf) => (0..chains)
-            .map(|c| {
-                let mut rng = sampling::stream(
-                    contract.seed,
-                    PhaseDomain::Pilot,
-                    c as u64,
-                    StreamTag::Fit,
-                    1,
-                );
-                pf.q.sample(&mut rng)
-            })
-            .collect(),
-        None => vec![vec![0.0; g.dim()]],
+    // Overdispersed starts and pre-trained global diagonal metric from Pathfinder.
+    let (inits, init_global_var): (Vec<Vec<f64>>, Option<Vec<f64>>) = match laplace(&t, contract) {
+        Some(pf) => {
+            let full_dim = g.dim();
+            let gvar: Vec<f64> = s
+                .globals
+                .iter()
+                .map(|&coord| {
+                    let row = &pf.q.chol[coord * full_dim..(coord + 1) * full_dim];
+                    row.iter().map(|v| v * v).sum::<f64>()
+                })
+                .collect();
+            let starts = (0..chains)
+                .map(|c| {
+                    let mut rng = sampling::stream(
+                        contract.seed,
+                        PhaseDomain::Pilot,
+                        c as u64,
+                        StreamTag::Fit,
+                        1,
+                    );
+                    pf.q.sample(&mut rng)
+                })
+                .collect();
+            (starts, Some(gvar))
+        }
+        None => (vec![vec![0.0; g.dim()]], None),
     };
     let n_warm = optimal_warmup_length(s.globals.len(), n_req).max(100);
     let n_draws = (2 * n_req).div_ceil(chains).max(n_warm);
@@ -1372,7 +1398,7 @@ fn run_ilt_route(
         n_req,
         seed: contract.seed,
     };
-    let out = run_ilt(&s, &inits, &cfg)?;
+    let out = run_ilt_with_metric(&s, &inits, &cfg, init_global_var.as_deref())?;
     let draws = out.pooled();
     let mut res = base_result(Route::IltCsir(sampler), reason, g.coord_names(), draws);
     res.mean.clone_from(&out.rb_mean);
@@ -1539,6 +1565,7 @@ pub fn infer_fast_approx(
         &PathfinderConfig {
             max_evals: contract.budget_evals / 20,
             seed: contract.seed,
+            alpha: contract.alpha,
         },
     )?;
     let s = contract.n_req() * 10;

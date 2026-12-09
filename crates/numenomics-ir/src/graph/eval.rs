@@ -3,10 +3,12 @@
 use core::ops::Range;
 
 use super::expr::SlotSource;
-use super::{FactorGraph, factor};
+use super::{FactorGraph, FactorKind, factor};
 use crate::error::{IrError, IrResult};
 use crate::interval::{Interval, RayQuantity, RayTaylor1, TaylorJet2};
-use crate::scalar::{Jet2, Real};
+use crate::planner::gaussian::MarginalAdjoint;
+use crate::scalar::{Dual, Jet2, Real};
+use crate::schema::{SupportConstraint, VarType};
 
 /// Full slot vector source.
 pub(crate) struct VecSource<'a, T> {
@@ -44,6 +46,43 @@ impl SlotSource<Jet2<f64>> for JetSource<'_> {
     fn disc(&self, s: usize) -> i64 {
         self.graph.disc_value(self.disc, s)
     }
+}
+
+/// `f64` base slots with the slots of one coordinate's transform overridden by duals.
+struct DualSource<'a> {
+    base: &'a [f64],
+    range: Range<usize>,
+    duals: &'a [Dual<f64>],
+    disc: &'a [i64],
+    graph: &'a FactorGraph,
+}
+
+impl SlotSource<Dual<f64>> for DualSource<'_> {
+    fn slot(&self, s: usize) -> Dual<f64> {
+        if self.range.contains(&s) {
+            self.duals[s - self.range.start]
+        } else {
+            Dual::constant(self.base[s])
+        }
+    }
+    fn disc(&self, s: usize) -> i64 {
+        self.graph.disc_value(self.disc, s)
+    }
+}
+
+/// `true` for transforms acting coordinate-wise (slot `i` depends on coordinate `i` only),
+/// so one coordinate's tangent is carried by a single slot.
+const fn elementwise(ty: &VarType) -> bool {
+    matches!(
+        ty,
+        VarType::Continuous
+            | VarType::DiracAtom { .. }
+            | VarType::Constrained(
+                SupportConstraint::LowerBound(_)
+                    | SupportConstraint::UpperBound(_)
+                    | SupportConstraint::Bounded { .. }
+            )
+    )
 }
 
 impl FactorGraph {
@@ -162,12 +201,187 @@ impl FactorGraph {
         Ok(total)
     }
 
-    /// Semantics 2: log-density and exact gradient (forward-mode jets per coordinate).
+    /// Semantics 2: log-density and exact gradient.
+    ///
+    /// First-order forward mode ([`Dual`]) per coordinate over the factors touching it, with
+    /// the analytic reverse-mode adjoint for planner Gaussian marginals (one `f64` Cholesky
+    /// per marginal and call) and the value taken from the same pass. Outside the support
+    /// (non-finite value) the gradient is zero.
     ///
     /// # Errors
     /// See [`FactorGraph::eval_log_density`]; opaque leaves need a gradient extension.
     pub fn eval_log_density_grad(&self, theta: &[f64], grad: &mut [f64]) -> IrResult<f64> {
         self.eval_log_density_grad_mixed(theta, &[], grad)
+    }
+
+    /// Log-density and the partial derivatives for a subset of coordinates only:
+    /// `out[i] = d ln p / d theta[coords[i]]` (continuous-only graphs).
+    ///
+    /// Only the factors touching `coords` are differentiated, so a small block inside a
+    /// large graph costs `O(|coords|)` factor-local passes plus one primal sweep.
+    ///
+    /// # Errors
+    /// Returns [`IrError::DimensionMismatch`] if `theta.len() != dim()`,
+    /// `out.len() != coords.len()`, or a coordinate is `>= dim()` (reported as
+    /// `actual = coord + 1`); otherwise see [`FactorGraph::eval_log_density_grad`].
+    pub fn eval_subset_grad_coords(
+        &self,
+        theta: &[f64],
+        coords: &[usize],
+        out: &mut [f64],
+    ) -> Result<f64, IrError> {
+        self.eval_subset_grad_coords_mixed(theta, &[], coords, out)
+    }
+
+    /// [`FactorGraph::eval_subset_grad_coords`] with a discrete assignment.
+    ///
+    /// # Errors
+    /// See [`FactorGraph::eval_subset_grad_coords`].
+    pub fn eval_subset_grad_coords_mixed(
+        &self,
+        theta: &[f64],
+        disc: &[i64],
+        coords: &[usize],
+        out: &mut [f64],
+    ) -> IrResult<f64> {
+        if out.len() != coords.len() {
+            return Err(IrError::DimensionMismatch {
+                expected: coords.len(),
+                actual: out.len(),
+            });
+        }
+        if let Some(&c) = coords.iter().find(|&&c| c >= self.n_unc) {
+            return Err(IrError::DimensionMismatch {
+                expected: self.n_unc,
+                actual: c + 1,
+            });
+        }
+        self.grad_first_order(theta, disc, Some(coords), out)
+    }
+
+    /// Block owning unconstrained coordinate `c < n_unc` (blocks are laid out in order).
+    fn coord_block(&self, c: usize) -> usize {
+        self.blocks
+            .partition_point(|b| b.unc_offset + b.unc_dim <= c)
+    }
+
+    /// First-order engine shared by the full and subset gradients (`coords = None` means
+    /// every coordinate, in order).
+    fn grad_first_order(
+        &self,
+        theta: &[f64],
+        disc: &[i64],
+        coords: Option<&[usize]>,
+        out: &mut [f64],
+    ) -> IrResult<f64> {
+        let (base, lj) = self.constrain_generic(theta, disc)?;
+        if !self.discrete_in_support(disc) {
+            out.fill(0.0);
+            return Ok(f64::NEG_INFINITY);
+        }
+        match self.first_order_pass(theta, disc, &base, lj, coords, out) {
+            Ok(val) => {
+                if !val.is_finite() {
+                    out.fill(0.0);
+                }
+                Ok(val)
+            }
+            // Value-first contract: outside the support the gradient is zero and
+            // derivative-only failures (e.g. a leaf without a gradient) are moot.
+            Err(err) => {
+                let val = self.sum_factors(&base, disc, lj)?;
+                if val.is_finite() {
+                    Err(err)
+                } else {
+                    out.fill(0.0);
+                    Ok(val)
+                }
+            }
+        }
+    }
+
+    fn first_order_pass(
+        &self,
+        theta: &[f64],
+        disc: &[i64],
+        base: &[f64],
+        lj: f64,
+        coords: Option<&[usize]>,
+        out: &mut [f64],
+    ) -> IrResult<f64> {
+        let n_factors = self.factors.len();
+        let mut vals: Vec<Option<f64>> = vec![None; n_factors];
+        let mut adjoints: Vec<Option<MarginalAdjoint>> =
+            core::iter::repeat_with(|| None).take(n_factors).collect();
+        let f64_src = VecSource {
+            slots: base,
+            disc,
+            graph: self,
+        };
+        let mut seeds: Vec<Dual<f64>> = Vec::new();
+        let mut slots: Vec<Dual<f64>> = Vec::new();
+        for (i, o) in out.iter_mut().enumerate() {
+            let j = coords.map_or(i, |c| c[i]);
+            let b = &self.blocks[self.coord_block(j)];
+            let local = j - b.unc_offset;
+            // Seed the transform: one coordinate for element-wise types, else the block.
+            let (range, ljd) = if elementwise(&b.ty) {
+                seeds.clear();
+                seeds.push(Dual::seed(theta[j], 1.0));
+                slots.clear();
+                slots.push(Dual::constant(0.0));
+                let ljd = b.ty.constrain(&seeds, &mut slots);
+                let s = b.con_offset + local;
+                (s..s + 1, ljd)
+            } else {
+                seeds.clear();
+                let seed = |k: usize| if k == local { 1.0 } else { 0.0 };
+                seeds.extend((0..b.unc_dim).map(|k| Dual::seed(theta[b.unc_offset + k], seed(k))));
+                slots.clear();
+                slots.resize(b.con_dim, Dual::constant(0.0));
+                let ljd = b.ty.constrain(&seeds, &mut slots);
+                (b.slots(), ljd)
+            };
+            let start = range.start;
+            let src = DualSource {
+                base,
+                range: range.clone(),
+                duals: &slots,
+                disc,
+                graph: self,
+            };
+            let active = |s: usize| range.contains(&s) && slots[s - start].d != 0.0;
+            let mut d = ljd.d;
+            for &fi in &self.coord_factors[j] {
+                let f = &self.factors[fi];
+                if let FactorKind::GaussianMarginal(spec) = &f.kind {
+                    let adj = match &mut adjoints[fi] {
+                        Some(adj) => adj,
+                        empty => empty.insert(MarginalAdjoint::new(spec, &f64_src)?),
+                    };
+                    if vals[fi].is_none() {
+                        vals[fi] = Some(adj.value);
+                    }
+                    d += adj.directional(spec, &src, &active)?;
+                } else {
+                    let r = factor::log_density(f, &src)?;
+                    if vals[fi].is_none() {
+                        vals[fi] = Some(r.v);
+                    }
+                    d += r.d;
+                }
+            }
+            *o = d;
+        }
+        // Same summation order as `sum_factors`: the value matches `eval_log_density`.
+        let mut total = lj;
+        for (f, v) in self.factors.iter().zip(&vals) {
+            total += match v {
+                Some(v) => *v,
+                None => factor::log_density(f, &f64_src)?,
+            };
+        }
+        Ok(total)
     }
 
     /// Semantics 2 with a discrete assignment.
@@ -186,9 +400,7 @@ impl FactorGraph {
                 actual: grad.len(),
             });
         }
-        let jet = self.taylor_jet_impl(theta, disc, false)?;
-        grad.copy_from_slice(&jet.grad);
-        Ok(jet.val)
+        self.grad_first_order(theta, disc, None, grad)
     }
 
     /// Semantics 3: value, gradient, and Hessian diagonal (second-order jets).
@@ -196,7 +408,7 @@ impl FactorGraph {
     /// # Errors
     /// See [`FactorGraph::eval_log_density`]; opaque leaves need gradient + HVP extensions.
     pub fn eval_taylor_jet(&self, theta: &[f64]) -> IrResult<TaylorJet2> {
-        self.taylor_jet_impl(theta, &[], true)
+        self.taylor_jet_impl(theta, &[])
     }
 
     /// Semantics 3 with a discrete assignment.
@@ -204,10 +416,10 @@ impl FactorGraph {
     /// # Errors
     /// See [`FactorGraph::eval_taylor_jet`].
     pub fn eval_taylor_jet_mixed(&self, theta: &[f64], disc: &[i64]) -> IrResult<TaylorJet2> {
-        self.taylor_jet_impl(theta, disc, true)
+        self.taylor_jet_impl(theta, disc)
     }
 
-    fn taylor_jet_impl(&self, theta: &[f64], disc: &[i64], second: bool) -> IrResult<TaylorJet2> {
+    fn taylor_jet_impl(&self, theta: &[f64], disc: &[i64]) -> IrResult<TaylorJet2> {
         let val = self.eval_log_density_mixed(theta, disc)?;
         let mut grad = vec![0.0; self.n_unc];
         let mut hess_diag = vec![0.0; self.n_unc];
@@ -247,9 +459,7 @@ impl FactorGraph {
                     dd += r.dd;
                 }
                 grad[j] = d;
-                if second {
-                    hess_diag[j] = dd;
-                }
+                hess_diag[j] = dd;
             }
         }
         Ok(TaylorJet2 {

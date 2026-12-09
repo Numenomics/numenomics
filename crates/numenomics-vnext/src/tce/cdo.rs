@@ -1,7 +1,9 @@
 //! CDO-Kinetic: the mixed continuous / discrete kernel of the Ensemble Engine.
 //!
-//! One sweep is the palindromic composition
-//! `K_x^{1/2} ∘ K_ord ∘ K_cat ∘ K_x^{1/2}`:
+//! One sweep is the composition `K_x^{1/2} ∘ K_ord ∘ K_cat ∘ K_x^{1/2}`; every factor
+//! leaves the joint target invariant, so the sweep is `pi`-invariant (it is *not*
+//! palindromic: `K_ord ∘ K_cat` is not its own reversal, and invariance, not reversibility,
+//! is what the composition needs):
 //!
 //! * `K_x^{1/2}` — HMC on the continuous block conditional on the discrete state (dual
 //!   averaging toward `0.651` in warmup, frozen afterwards; jittered integration time).
@@ -10,8 +12,11 @@
 //!   on rejection (or at the boundary) `m` flips. This is `pi x Unif(m)`-invariant and
 //!   non-reversible, so ordinal chains sweep ballistically instead of diffusing.
 //! * `K_cat` — rejection-free **Suwa–Todo** irreversible moves on each categorical
-//!   coordinate's full conditional (global balance verified numerically; Gibbs fallback),
-//!   whose exact conditional probabilities also give Rao–Blackwellized marginals.
+//!   coordinate's full conditional (global balance holds exactly for any state ordering:
+//!   the flows' row and column sums equal the weights by construction, Lean
+//!   `suwa_todo_row_sum` / `suwa_todo_col_sum`; max-first ordering makes the move
+//!   rejection-free), whose exact conditional probabilities also give Rao–Blackwellized
+//!   marginals.
 
 use numenomics_core::rng::{PhaseDomain, Substream};
 
@@ -71,7 +76,11 @@ impl CdoOutput {
 }
 
 /// Suwa–Todo transition probabilities from state `cur` for weights `w` (unnormalized,
-/// linear scale). Returns `None` if the balance check fails (caller uses Gibbs).
+/// linear scale). Returns `None` only for a zero-weight current state (caller uses Gibbs).
+///
+/// Global balance `sum_j v_ij = w_i = sum_j v_ji` holds exactly for every ordering (`F-14`
+/// / `F-15`, Lean `suwa_todo_row_sum` / `suwa_todo_col_sum`), so the `O(n^2)` numerical
+/// balance check runs in debug builds only.
 pub fn suwa_todo_row(w: &[f64], cur: usize) -> Option<Vec<f64>> {
     let n = w.len();
     if n == 1 {
@@ -97,12 +106,16 @@ pub fn suwa_todo_row(w: &[f64], cur: usize) -> Option<Vec<f64>> {
             .min(ws[j])
             .max(0.0)
     };
-    let tol = 1e-9 * total.max(f64::MIN_POSITIVE);
-    for i in 0..n {
-        let row: f64 = (0..n).map(|j| flow(i, j)).sum();
-        let col: f64 = (0..n).map(|j| flow(j, i)).sum();
-        if (row - ws[i]).abs() > tol || (col - ws[i]).abs() > tol {
-            return None;
+    if cfg!(debug_assertions) {
+        let tol = 1e-9 * total.max(f64::MIN_POSITIVE);
+        for i in 0..n {
+            let row: f64 = (0..n).map(|j| flow(i, j)).sum();
+            let col: f64 = (0..n).map(|j| flow(j, i)).sum();
+            debug_assert!(
+                !((row - ws[i]).abs() > tol || (col - ws[i]).abs() > tol),
+                "Suwa–Todo balance violated at {i}: row {row}, col {col}, w {}",
+                ws[i]
+            );
         }
     }
     let ci = order.iter().position(|&o| o == cur)?;

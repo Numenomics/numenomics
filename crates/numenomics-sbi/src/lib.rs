@@ -36,7 +36,8 @@ pub use adapter::{
 };
 pub use calibration::{
     CalibrationReport, Lc2stConfig, Lc2stResult, Lc2stTest, NonconformityScore,
-    SplitConformalCalibrator, SplitConformalSummary,
+    SplitConformalCalibrator, SplitConformalSummary, split_conformal_quantile,
+    weighted_conformal_quantile, weighted_conformal_quantile_with_test_weight,
 };
 pub use cap::{
     BlockCsirResult, CapBlockProposal, CapConfig, CapHeadKind, CapTrainingSummary, DeepSetEncoder,
@@ -45,8 +46,8 @@ pub use cap::{
 };
 pub use tailflow::{
     BaseDistribution, CoupledControlVariateEstimate, MultiFidelityConfig, NeymanAllocation,
-    OodDiagnostic, PriorShiftResult, TailFlowConfig, TailFlowSbi, TailFlowTrainingSummary,
-    compute_coupled_gradient, optimal_neyman_allocation,
+    OodDiagnostic, OodTemperedResult, PriorShiftResult, TailFlowConfig, TailFlowSbi,
+    TailFlowTrainingSummary, compute_coupled_gradient, optimal_neyman_allocation,
 };
 
 /// Errors returned by `numenomics-sbi` constructors, trainers, and samplers.

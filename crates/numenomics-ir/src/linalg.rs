@@ -62,30 +62,81 @@ pub fn cholesky_f64(a: &mut [f64], n: usize) -> IrResult<()> {
     cholesky_in_place(a, n)
 }
 
+/// Thread-local `faer` scratch memory reused across factorizations (no per-call
+/// allocation once warm; WASM-clean: single-threaded targets get one static buffer).
+#[cfg(feature = "faer")]
+mod faer_scratch {
+    use core::cell::RefCell;
+
+    use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
+
+    struct Scratch {
+        buf: MemBuffer,
+        size: usize,
+        align: usize,
+    }
+
+    thread_local! {
+        static SCRATCH: RefCell<Option<Scratch>> = const { RefCell::new(None) };
+    }
+
+    /// Run `f` on a stack satisfying `req`, growing the cached buffer when needed.
+    pub(super) fn with_stack<R>(req: StackReq, f: impl FnOnce(&mut MemStack) -> R) -> R {
+        let mut f = Some(f);
+        let reused = SCRATCH.with(|cell| {
+            // Re-entrant use (never expected) falls back to a fresh buffer below.
+            let mut slot = cell.try_borrow_mut().ok()?;
+            let fits = slot
+                .as_ref()
+                .is_some_and(|s| s.size >= req.size_bytes() && s.align >= req.align_bytes());
+            if !fits {
+                *slot = Some(Scratch {
+                    buf: MemBuffer::new(req),
+                    size: req.size_bytes(),
+                    align: req.align_bytes(),
+                });
+            }
+            let scratch = slot.as_mut()?;
+            let f = f.take()?;
+            Some(f(MemStack::new(&mut scratch.buf)))
+        });
+        match (reused, f) {
+            (Some(r), _) => r,
+            (None, Some(f)) => f(MemStack::new(&mut MemBuffer::new(req))),
+            (None, None) => unreachable!("closure consumed without a result"),
+        }
+    }
+}
+
 #[cfg(feature = "faer")]
 fn cholesky_faer(a: &mut [f64], n: usize) -> IrResult<()> {
-    use faer::dyn_stack::{MemBuffer, MemStack};
     use faer::linalg::cholesky::llt::factor::{
         LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
     };
-    use faer::{Mat, Par, Spec};
-    let mut m = Mat::<f64>::from_fn(n, n, |i, j| a[i * n + j]);
-    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
-        n,
-        Par::Seq,
-        Spec::default(),
-    ));
-    cholesky_in_place(
-        m.as_mut(),
-        LltRegularization::default(),
-        Par::Seq,
-        MemStack::new(&mut mem),
-        Spec::default(),
-    )
-    .map_err(|e| IrError::NotPositiveDefinite(format!("faer LLT failed: {e:?}")))?;
+    use faer::{MatMut, Par, Spec};
+    // Mirror the lower triangle into the upper one: the column-major view of the row-major
+    // buffer is then the same symmetric matrix and faer factors it in place (no copy).
     for i in 0..n {
-        for j in 0..n {
-            a[i * n + j] = if j <= i { m[(i, j)] } else { 0.0 };
+        for j in 0..i {
+            a[j * n + i] = a[i * n + j];
+        }
+    }
+    let req = cholesky_in_place_scratch::<f64>(n, Par::Seq, Spec::default());
+    faer_scratch::with_stack(req, |stack| {
+        cholesky_in_place(
+            MatMut::from_column_major_slice_mut(&mut *a, n, n),
+            LltRegularization::default(),
+            Par::Seq,
+            stack,
+            Spec::default(),
+        )
+    })
+    .map_err(|e| IrError::NotPositiveDefinite(format!("faer LLT failed: {e:?}")))?;
+    // The column-major lower factor is the row-major upper triangle: transpose it back.
+    for i in 0..n {
+        for j in 0..i {
+            a[i * n + j] = a[j * n + i];
+            a[j * n + i] = 0.0;
         }
         if !(a[i * n + i] > 0.0) || !a[i * n + i].is_finite() {
             return Err(IrError::NotPositiveDefinite(format!("pivot {i}")));
@@ -143,6 +194,66 @@ pub fn chol_inverse(l: &[f64], n: usize) -> Vec<f64> {
     inv
 }
 
+/// Full symmetric inverse `A^{-1} = L^{-T} L^{-1}` (row-major, both triangles) from the
+/// lower Cholesky factor `L` of `A`, written to `out` (`n x n`).
+///
+/// Costs `~n^3 / 3` flops (triangular inverse plus a triangular product) instead of the
+/// `2 n^3` of `n` column solves; dispatches to `faer` for large `n` when enabled.
+///
+/// # Panics
+/// Panics if `l` or `out` is shorter than `n * n`.
+pub fn chol_inverse_sym(l: &[f64], n: usize, out: &mut [f64]) {
+    assert!(l.len() >= n * n && out.len() >= n * n, "buffer too short");
+    #[cfg(feature = "faer")]
+    if n >= FAER_MIN_DIM {
+        use faer::linalg::cholesky::llt::inverse::{inverse, inverse_scratch};
+        use faer::{MatMut, MatRef, Par};
+        let req = inverse_scratch::<f64>(n, Par::Seq);
+        faer_scratch::with_stack(req, |stack| {
+            inverse(
+                MatMut::from_row_major_slice_mut(&mut out[..n * n], n, n),
+                MatRef::from_row_major_slice(&l[..n * n], n, n),
+                Par::Seq,
+                stack,
+            );
+        });
+        mirror_lower(out, n);
+        return;
+    }
+    // Columns of L^{-1} stored as rows: li[j * n + i] = (L^{-1})_{ij} for i >= j.
+    let mut li = vec![0.0; n * n];
+    for j in 0..n {
+        li[j * n + j] = 1.0 / l[j * n + j];
+        for i in j + 1..n {
+            let mut s = 0.0;
+            for k in j..i {
+                s += l[i * n + k] * li[j * n + k];
+            }
+            li[j * n + i] = -s / l[i * n + i];
+        }
+    }
+    // (A^{-1})_{ij} = sum_{k >= i} (L^{-1})_{ki} (L^{-1})_{kj} for i >= j.
+    for i in 0..n {
+        for j in 0..=i {
+            let mut s = 0.0;
+            for k in i..n {
+                s += li[i * n + k] * li[j * n + k];
+            }
+            out[i * n + j] = s;
+        }
+    }
+    mirror_lower(out, n);
+}
+
+/// Copy the lower triangle of a row-major `n x n` matrix into its upper triangle.
+fn mirror_lower(a: &mut [f64], n: usize) {
+    for i in 0..n {
+        for j in 0..i {
+            a[j * n + i] = a[i * n + j];
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +286,66 @@ mod tests {
         }
         a[0] = -1.0;
         assert!(cholesky_in_place(&mut a, n).is_err());
+    }
+
+    #[test]
+    fn symmetric_inverse_matches_column_solves_on_both_paths() {
+        // n = 12 exercises the generic path, n = 60 the faer path (when enabled).
+        for n in [1, 12, 60] {
+            let mut a = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    let d = (i as f64 - j as f64).abs();
+                    a[i * n + j] = (-0.2 * d).exp() + if i == j { 0.3 } else { 0.0 };
+                }
+            }
+            let mut l = a.clone();
+            cholesky_f64(&mut l, n).unwrap();
+            let reference = chol_inverse(&l, n);
+            let mut inv = vec![f64::NAN; n * n];
+            chol_inverse_sym(&l, n, &mut inv);
+            for i in 0..n {
+                for j in 0..n {
+                    let (x, y) = (inv[i * n + j], reference[i * n + j]);
+                    assert!(
+                        (x - y).abs() < 1e-11 * y.abs().max(1.0),
+                        "n={n} ({i},{j}) {x} vs {y}"
+                    );
+                    assert_eq!(inv[i * n + j].to_bits(), inv[j * n + i].to_bits());
+                }
+            }
+            // A A^{-1} = I.
+            for i in 0..n {
+                for j in 0..n {
+                    let r: f64 = (0..n).map(|k| a[i * n + k] * inv[k * n + j]).sum();
+                    let e = if i == j { 1.0 } else { 0.0 };
+                    assert!((r - e).abs() < 1e-10, "n={n}: ({i},{j}) {r}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn faer_and_generic_cholesky_agree_and_reuse_scratch() {
+        // Repeated large factorizations reuse the thread-local scratch; results stay exact.
+        for n in [48, 80, 50] {
+            let mut a = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..=i {
+                    let v = 1.0 / (1.0 + (i as f64 - j as f64).abs())
+                        + if i == j { n as f64 } else { 0.0 };
+                    a[i * n + j] = v;
+                    // Upper triangle deliberately left as garbage: only the lower one is read.
+                    a[j * n + i] = if i == j { v } else { 1e300 };
+                }
+            }
+            let mut l1 = a.clone();
+            cholesky_f64(&mut l1, n).unwrap();
+            let mut l2 = a.clone();
+            cholesky_in_place(&mut l2, n).unwrap();
+            for (x, y) in l1.iter().zip(&l2) {
+                assert!((x - y).abs() < 1e-12 * y.abs().max(1.0));
+            }
+        }
     }
 }

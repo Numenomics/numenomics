@@ -11,6 +11,7 @@
 
 use core::f64::consts::{PI, TAU};
 
+use faer::{Accum, MatMut, MatRef, Par};
 use numenomics_core::rng::Substream;
 use serde::{Deserialize, Serialize};
 
@@ -249,6 +250,38 @@ impl Linear {
         }
     }
 
+    /// Batched `faer` GEMM forward pass: `out = x * W^T + 1 * b^T` for row-major
+    /// `x: [batch_size, in_dim]` and `out: [batch_size, out_dim]`.
+    pub(crate) fn forward_batch(&self, x: &[f64], batch_size: usize, out: &mut [f64]) {
+        if batch_size == 0 || self.out_dim == 0 {
+            return;
+        }
+        debug_assert_eq!(x.len(), batch_size * self.in_dim);
+        debug_assert_eq!(out.len(), batch_size * self.out_dim);
+        if self.in_dim > 0 {
+            let x_mat = MatRef::from_row_major_slice(x, batch_size, self.in_dim);
+            let w_mat = MatRef::from_row_major_slice(&self.w, self.out_dim, self.in_dim);
+            let out_mat = MatMut::from_row_major_slice_mut(out, batch_size, self.out_dim);
+            faer::linalg::matmul::matmul(
+                out_mat,
+                Accum::Replace,
+                x_mat,
+                w_mat.transpose(),
+                1.0,
+                Par::Seq,
+            );
+            for row in out.chunks_exact_mut(self.out_dim) {
+                for (y, &bi) in row.iter_mut().zip(self.b.iter()) {
+                    *y += bi;
+                }
+            }
+        } else {
+            for row in out.chunks_exact_mut(self.out_dim) {
+                row.copy_from_slice(&self.b);
+            }
+        }
+    }
+
     /// Accumulate parameter gradients into `(gw, gb)` and write `dx = W^T dy`.
     #[inline]
     pub(crate) fn backward_accum(
@@ -271,6 +304,66 @@ impl Linear {
                 dx[i] += row[i] * dyo;
             }
         }
+    }
+
+    /// Batched `faer` GEMM backward pass: accumulates `gw += dy^T * x`, `gb += sum_rows(dy)`,
+    /// and overwrites `dx = dy * W` for row-major `[batch_size, dim]` slices.
+    pub(crate) fn backward_batch(
+        &self,
+        x: &[f64],
+        dy: &[f64],
+        batch_size: usize,
+        gw: &mut [f64],
+        gb: &mut [f64],
+        dx: &mut [f64],
+    ) {
+        if batch_size == 0 || self.out_dim == 0 {
+            if self.out_dim == 0 {
+                dx.fill(0.0);
+            }
+            return;
+        }
+        debug_assert_eq!(x.len(), batch_size * self.in_dim);
+        debug_assert_eq!(dy.len(), batch_size * self.out_dim);
+        debug_assert_eq!(gw.len(), self.out_dim * self.in_dim);
+        debug_assert_eq!(gb.len(), self.out_dim);
+        debug_assert_eq!(dx.len(), batch_size * self.in_dim);
+
+        if self.in_dim > 0 {
+            let x_mat = MatRef::from_row_major_slice(x, batch_size, self.in_dim);
+            let dy_mat = MatRef::from_row_major_slice(dy, batch_size, self.out_dim);
+            let w_mat = MatRef::from_row_major_slice(&self.w, self.out_dim, self.in_dim);
+            let gw_mat = MatMut::from_row_major_slice_mut(gw, self.out_dim, self.in_dim);
+            let dx_mat = MatMut::from_row_major_slice_mut(dx, batch_size, self.in_dim);
+
+            faer::linalg::matmul::matmul(
+                gw_mat,
+                Accum::Add,
+                dy_mat.transpose(),
+                x_mat,
+                1.0,
+                Par::Seq,
+            );
+            faer::linalg::matmul::matmul(dx_mat, Accum::Replace, dy_mat, w_mat, 1.0, Par::Seq);
+        }
+        for dy_row in dy.chunks_exact(self.out_dim) {
+            for (gbi, &dyo) in gb.iter_mut().zip(dy_row.iter()) {
+                *gbi += dyo;
+            }
+        }
+    }
+
+    /// Update `(w, b)` in-place via `AdamState` without intermediate flattening.
+    pub(crate) fn adam_step(
+        &mut self,
+        gw: &[f64],
+        gb: &[f64],
+        adam: &mut AdamState,
+        offset: &mut usize,
+        step: AdamStep,
+    ) {
+        adam.step_slice(offset, &mut self.w, gw, step);
+        adam.step_slice(offset, &mut self.b, gb, step);
     }
 
     /// Append `(w, b)` into a flat parameter buffer.
@@ -307,6 +400,47 @@ pub(crate) struct ResMlpCache {
     pub(crate) h0: Vec<f64>,
     pub(crate) z1: Vec<f64>,
     pub(crate) h1: Vec<f64>,
+}
+
+/// Reusable zero-allocation batch workspace and activation cache for [`ResMlp`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResMlpBatchWorkspace {
+    pub(crate) z0: Vec<f64>,
+    pub(crate) h0: Vec<f64>,
+    pub(crate) z1: Vec<f64>,
+    pub(crate) h1: Vec<f64>,
+    pub(crate) dh1: Vec<f64>,
+    pub(crate) dz1: Vec<f64>,
+    pub(crate) dh0: Vec<f64>,
+    pub(crate) dz0: Vec<f64>,
+}
+
+impl ResMlpBatchWorkspace {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn ensure_forward(&mut self, batch_size: usize, hidden_dim: usize) {
+        let n = batch_size * hidden_dim;
+        if self.z0.len() < n {
+            self.z0.resize(n, 0.0);
+            self.h0.resize(n, 0.0);
+            self.z1.resize(n, 0.0);
+            self.h1.resize(n, 0.0);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ensure_backward(&mut self, batch_size: usize, hidden_dim: usize) {
+        let n = batch_size * hidden_dim;
+        if self.dh1.len() < n {
+            self.dh1.resize(n, 0.0);
+            self.dz1.resize(n, 0.0);
+            self.dh0.resize(n, 0.0);
+            self.dz0.resize(n, 0.0);
+        }
+    }
 }
 
 /// Gradient accumulator for [`ResMlp`].
@@ -348,6 +482,23 @@ impl ResMlpGrads {
         dst.extend_from_slice(&self.gb1);
         dst.extend_from_slice(&self.gw2);
         dst.extend_from_slice(&self.gb2);
+    }
+
+    pub(crate) fn grad_sq_norm(&self) -> f64 {
+        let mut sq = 0.0;
+        for slice in [
+            self.gw0.as_slice(),
+            self.gb0.as_slice(),
+            self.gw1.as_slice(),
+            self.gb1.as_slice(),
+            self.gw2.as_slice(),
+            self.gb2.as_slice(),
+        ] {
+            for &g in slice {
+                sq += g * g;
+            }
+        }
+        sq
     }
 }
 
@@ -447,9 +598,117 @@ impl ResMlp {
         self.l1.load_params(src, offset);
         self.l2.load_params(src, offset);
     }
+
+    /// Batched `faer` GEMM forward pass caching activations in `ws`.
+    pub(crate) fn forward_batch_cached(
+        &self,
+        x: &[f64],
+        batch_size: usize,
+        out: &mut [f64],
+        ws: &mut ResMlpBatchWorkspace,
+    ) {
+        if batch_size == 0 {
+            return;
+        }
+        let h = self.hidden_dim;
+        let n = batch_size * h;
+        ws.ensure_forward(batch_size, h);
+        let z0 = &mut ws.z0[..n];
+        let h0 = &mut ws.h0[..n];
+        let z1 = &mut ws.z1[..n];
+        let h1 = &mut ws.h1[..n];
+
+        self.l0.forward_batch(x, batch_size, z0);
+        for i in 0..n {
+            h0[i] = silu(z0[i]);
+        }
+        self.l1.forward_batch(h0, batch_size, z1);
+        for i in 0..n {
+            h1[i] = h0[i] + silu(z1[i]);
+        }
+        self.l2.forward_batch(h1, batch_size, out);
+    }
+
+    /// Batched `faer` GEMM forward pass using reusable workspace `ws`.
+    pub(crate) fn forward_batch(
+        &self,
+        x: &[f64],
+        batch_size: usize,
+        out: &mut [f64],
+        ws: &mut ResMlpBatchWorkspace,
+    ) {
+        self.forward_batch_cached(x, batch_size, out, ws);
+    }
+
+    /// Batched `faer` GEMM backward pass accumulating into `grads` and writing `dx`.
+    pub(crate) fn backward_batch_accum(
+        &self,
+        x: &[f64],
+        dy: &[f64],
+        batch_size: usize,
+        ws: &mut ResMlpBatchWorkspace,
+        grads: &mut ResMlpGrads,
+        dx: &mut [f64],
+    ) {
+        if batch_size == 0 {
+            return;
+        }
+        let h = self.hidden_dim;
+        let n = batch_size * h;
+        ws.ensure_forward(batch_size, h);
+        ws.ensure_backward(batch_size, h);
+
+        let z0 = &ws.z0[..n];
+        let h0 = &ws.h0[..n];
+        let z1 = &ws.z1[..n];
+        let h1 = &ws.h1[..n];
+        let dh1 = &mut ws.dh1[..n];
+        let dz1 = &mut ws.dz1[..n];
+        let dh0 = &mut ws.dh0[..n];
+        let dz0 = &mut ws.dz0[..n];
+
+        self.l2
+            .backward_batch(h1, dy, batch_size, &mut grads.gw2, &mut grads.gb2, dh1);
+        for i in 0..n {
+            dz1[i] = dh1[i] * silu_deriv(z1[i]);
+        }
+        self.l1
+            .backward_batch(h0, dz1, batch_size, &mut grads.gw1, &mut grads.gb1, dh0);
+        for i in 0..n {
+            dz0[i] = (dh0[i] + dh1[i]) * silu_deriv(z0[i]);
+        }
+        self.l0
+            .backward_batch(x, dz0, batch_size, &mut grads.gw0, &mut grads.gb0, dx);
+    }
+
+    /// Update all layers in-place via `AdamState` without intermediate parameter flattening.
+    pub(crate) fn adam_step(
+        &mut self,
+        grads: &ResMlpGrads,
+        adam: &mut AdamState,
+        offset: &mut usize,
+        step: AdamStep,
+    ) {
+        self.l0
+            .adam_step(&grads.gw0, &grads.gb0, adam, offset, step);
+        self.l1
+            .adam_step(&grads.gw1, &grads.gb1, adam, offset, step);
+        self.l2
+            .adam_step(&grads.gw2, &grads.gb2, adam, offset, step);
+    }
 }
 
-/// Bias-corrected `AdamW` optimizer operating on flat parameter vectors.
+/// Precomputed per-step scalar state for zero-allocation slice-wise `AdamW` updates.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AdamStep {
+    pub(crate) lr: f64,
+    pub(crate) weight_decay: f64,
+    pub(crate) clip_scale: f64,
+    pub(crate) bc1: f64,
+    pub(crate) bc2: f64,
+}
+
+/// Bias-corrected `AdamW` optimizer operating on flat parameter vectors or in-place slices.
 #[derive(Clone, Debug)]
 pub(crate) struct AdamState {
     m: Vec<f64>,
@@ -472,6 +731,62 @@ impl AdamState {
         }
     }
 
+    /// Begin a global-norm-clipped `AdamW` step from precomputed `grad_sq = ||grad||_2^2`.
+    pub(crate) fn begin_step(
+        &mut self,
+        grad_sq: f64,
+        lr: f64,
+        weight_decay: f64,
+        max_grad_norm: f64,
+    ) -> Option<AdamStep> {
+        self.step += 1;
+        let grad_norm = grad_sq.sqrt();
+        if !grad_norm.is_finite() {
+            return None;
+        }
+        let clip_scale = if grad_norm > max_grad_norm && max_grad_norm > 0.0 {
+            max_grad_norm / grad_norm
+        } else {
+            1.0
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let t = self.step.min(i32::MAX as u64) as i32;
+        let bc1 = 1.0 - self.beta1.powi(t);
+        let bc2 = 1.0 - self.beta2.powi(t);
+        Some(AdamStep {
+            lr,
+            weight_decay,
+            clip_scale,
+            bc1,
+            bc2,
+        })
+    }
+
+    /// Apply an in-place `AdamW` step to `(params, grads)` starting at `offset`, advancing `offset`.
+    pub(crate) fn step_slice(
+        &mut self,
+        offset: &mut usize,
+        params: &mut [f64],
+        grads: &[f64],
+        step: AdamStep,
+    ) {
+        let n = params.len();
+        debug_assert_eq!(grads.len(), n);
+        let off = *offset;
+        debug_assert!(off + n <= self.m.len());
+        for i in 0..n {
+            let idx = off + i;
+            let g = grads[i] * step.clip_scale;
+            self.m[idx] = self.beta1 * self.m[idx] + (1.0 - self.beta1) * g;
+            self.v[idx] = self.beta2 * self.v[idx] + (1.0 - self.beta2) * g * g;
+            let m_hat = self.m[idx] / step.bc1;
+            let v_hat = self.v[idx] / step.bc2;
+            params[i] -=
+                step.lr * (m_hat / (v_hat.sqrt() + self.eps) + step.weight_decay * params[i]);
+        }
+        *offset += n;
+    }
+
     /// Perform one `AdamW` update with global L2 gradient clipping (`max_grad_norm`).
     pub(crate) fn update(
         &mut self,
@@ -483,31 +798,10 @@ impl AdamState {
     ) {
         debug_assert_eq!(params.len(), self.m.len());
         debug_assert_eq!(grads.len(), self.m.len());
-        self.step += 1;
-
         let grad_sq: f64 = grads.iter().map(|&g| g * g).sum();
-        let grad_norm = grad_sq.sqrt();
-        let clip_scale =
-            if grad_norm.is_finite() && grad_norm > max_grad_norm && max_grad_norm > 0.0 {
-                max_grad_norm / grad_norm
-            } else if !grad_norm.is_finite() {
-                return;
-            } else {
-                1.0
-            };
-
-        #[allow(clippy::cast_possible_truncation)]
-        let t = self.step.min(i32::MAX as u64) as i32;
-        let bc1 = 1.0 - self.beta1.powi(t);
-        let bc2 = 1.0 - self.beta2.powi(t);
-
-        for i in 0..params.len() {
-            let g = grads[i] * clip_scale;
-            self.m[i] = self.beta1 * self.m[i] + (1.0 - self.beta1) * g;
-            self.v[i] = self.beta2 * self.v[i] + (1.0 - self.beta2) * g * g;
-            let m_hat = self.m[i] / bc1;
-            let v_hat = self.v[i] / bc2;
-            params[i] -= lr * (m_hat / (v_hat.sqrt() + self.eps) + weight_decay * params[i]);
+        if let Some(step) = self.begin_step(grad_sq, lr, weight_decay, max_grad_norm) {
+            let mut offset = 0;
+            self.step_slice(&mut offset, params, grads, step);
         }
     }
 }

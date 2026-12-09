@@ -966,6 +966,8 @@ dependencies = [
  "numenomics-stan",
  "numenomics-vnext",
  "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1012,6 +1014,7 @@ dependencies = [
  "faer",
  "numenomics-core",
  "numenomics-diag",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
