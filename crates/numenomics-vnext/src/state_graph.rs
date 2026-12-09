@@ -178,6 +178,11 @@ pub fn mbar(log_q: &[Vec<f64>], counts: &[usize], log_z0: f64) -> Result<MbarSol
         let w = weights(&g);
         for i in (0..k).filter(|&j| counts[j] == 0) {
             let s: f64 = w.iter().map(|r| r[i]).sum();
+            if !(s.is_finite() && s > 0.0) {
+                return Err(VNextError::Numerical(format!(
+                    "mbar unsampled state {i} has non-positive overlap weight sum ({s:.3e})"
+                )));
+            }
             g[i] -= s.ln();
         }
         let shift = g[0];

@@ -294,6 +294,9 @@ impl Anchor {
         let mut sc = vec![1.0; di];
         let mut dl = vec![0.0; di * dp];
         for k in 0..di {
+            if !(self.h_diag[k].is_finite() && self.h_diag[k] > 0.0) {
+                continue;
+            }
             let row = &self.scale_prec[k * dp..(k + 1) * dp];
             if row.iter().all(|b| *b <= 0.0) {
                 continue;
