@@ -31,6 +31,7 @@
 //! the ensemble only after it converges **and** reproduces the pilot IS ensemble's
 //! moments. Otherwise the full SMC path runs (reusing the stationary chains).
 
+pub mod bridge;
 pub mod cdo;
 pub mod coupled;
 pub mod hmc;

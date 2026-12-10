@@ -12,6 +12,12 @@
 //! * **Rung 1** (target): `pi(theta) p(alpha | theta)` with the closed-form scaled
 //!   Dirichlet `p(alpha|theta) = Gamma(S)/prod Gamma(nu_k) prod A_k^{nu_k} alpha_k^{nu_k-1} / (sum alpha_k A_k)^S`.
 //!
+//! The conditional `p(alpha | theta)` is sampled exactly in closed form
+//! ([`PoeModel::sample_alpha_given_theta`]): the projective (Möbius) map
+//! `t_k = alpha_k A_k / sum_j alpha_j A_j` sends it to `Dir(nu)`; for two experts
+//! `t = alpha A_1 / (alpha A_1 + (1 - alpha) A_2) ~ Beta(nu_1, nu_2)` (the normalization
+//! identity is pudding `Phase3Pilot.feynman_poe_dirichlet_norm_two`).
+//!
 //! The bridge weight `pi(theta) p(alpha|theta) / (Dir(alpha) t(theta|alpha))` has
 //! expectation exactly `Z` (the `theta`-marginal of rung 1 is `pi`), so the estimator is
 //! unbiased for any fitted experts; when the experts are exact (e.g. one expert for a
@@ -23,15 +29,45 @@
 //! cone, and `n_k` is chosen by a one-dimensional search.
 
 use numenomics_core::rng::{PhaseDomain, Substream};
+use thiserror::Error;
 
 use crate::error::VNextError;
 use crate::linalg;
-use crate::num::{kish_ess, lgamma, logsumexp, normalize_log_weights, variance};
+use crate::num::{
+    ess_max_weight_invariant, kish_ess, lgamma, logsumexp, normalize_log_weights, variance,
+};
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::proposal::{GaussianProposal, Proposal, StudentTProposal};
 use crate::tce::smc::IsRun;
+
+/// Structural failure of a [`PoeModel`] — as opposed to a legitimate **zero-weight region**
+/// (`pi(theta) = 0`), which [`PoeModel::log_weight`] reports as `Ok(-inf)`.
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum PoeError {
+    /// The model has no experts.
+    #[error("PoE: the model has no experts")]
+    NoExperts,
+    /// The rung-0 slice `t(theta | alpha)` has `2S - d <= 0` degrees of freedom (some
+    /// `n_k <= 0` or non-finite): the Feynman mixture is improper.
+    #[error("PoE: 2S - d = {nu_t} must be positive")]
+    NonPositiveDof {
+        /// `2S - d`.
+        nu_t: f64,
+    },
+    /// `sum_k alpha_k P_k / n_k` (or the implied `t` scale matrix) failed its Cholesky
+    /// factorization: not positive definite at this `alpha`.
+    #[error("PoE: sum_k alpha_k P_k / n_k is not positive definite (Cholesky failed)")]
+    SingularPrecision,
+    /// Some `A_k(theta) = 1 + Q_k / n_k` is not finite and positive, so `p(alpha | theta)`
+    /// is undefined at this `theta`.
+    #[error("PoE: A_k(theta) = {a} must be finite and positive")]
+    NonFiniteScale {
+        /// The offending `A_k(theta)`.
+        a: f64,
+    },
+}
 
 /// One Student-t expert.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,9 +118,17 @@ impl PoeModel {
     /// `t(theta | alpha)` of rung 0.
     ///
     /// # Errors
-    /// [`VNextError::Numerical`] if `sum alpha_k P_k` is singular or `2S <= d`.
-    pub fn conditional(&self, alpha: &[f64]) -> Result<StudentTProposal, VNextError> {
+    /// [`PoeError::NoExperts`] for an empty model, [`PoeError::NonPositiveDof`] if
+    /// `2S <= d`, and [`PoeError::SingularPrecision`] if `sum alpha_k P_k / n_k` is singular.
+    pub fn conditional(&self, alpha: &[f64]) -> Result<StudentTProposal, PoeError> {
+        if self.experts.is_empty() {
+            return Err(PoeError::NoExperts);
+        }
         let d = self.dim();
+        let nu_t = 2.0 * self.s() - d as f64;
+        if !(nu_t > 0.0) || !nu_t.is_finite() {
+            return Err(PoeError::NonPositiveDof { nu_t });
+        }
         let mut pa = vec![0.0; d * d];
         let mut ba = vec![0.0; d];
         let mut c = 0.0;
@@ -100,21 +144,15 @@ impl PoeModel {
             c += w * e.mu.iter().zip(&pm).map(|(a, b)| a * b).sum::<f64>();
         }
         let mut l = pa.clone();
-        linalg::cholesky(&mut l, d)?;
+        linalg::cholesky(&mut l, d).map_err(|_| PoeError::SingularPrecision)?;
         let m = linalg::chol_solve(&l, d, &ba);
         let c_alpha = (c - m.iter().zip(&ba).map(|(a, b)| a * b).sum::<f64>()).max(0.0);
-        let nu_t = 2.0 * self.s() - d as f64;
-        if !(nu_t > 0.0) {
-            return Err(VNextError::Numerical("PoE: 2S - d must be positive".into()));
-        }
         // 1 + Q_alpha = (1 + c)(1 + delta^T P_alpha delta / (1 + c)); Sigma^{-1} = nu P / (1 + c).
         let inv = linalg::chol_inverse(&l, d);
         let scale = (1.0 + c_alpha) / nu_t;
         let cov: Vec<f64> = inv.iter().map(|v| v * scale).collect();
-        Ok(StudentTProposal::new(
-            GaussianProposal::from_cov(m, &cov)?,
-            nu_t,
-        ))
+        let gauss = GaussianProposal::from_cov(m, &cov).map_err(|_| PoeError::SingularPrecision)?;
+        Ok(StudentTProposal::new(gauss, nu_t))
     }
 
     /// `ln p(alpha | theta) - ln Dir(alpha; nu)` (the Dirichlet normalizers cancel).
@@ -130,30 +168,93 @@ impl PoeModel {
         lin - s * sum_a.ln()
     }
 
-    /// Bridge log-weight of `(alpha, theta)` against the target value `log_pi`.
-    pub fn log_weight(&self, log_pi: f64, theta: &[f64], alpha: &[f64]) -> f64 {
-        match self.conditional(alpha) {
-            Ok(t) => log_pi + self.log_alpha_ratio(theta, alpha) - t.log_prob(theta),
-            Err(_) => f64::NEG_INFINITY,
+    /// Normalized `ln p(alpha | theta)` of rung 1, as a density in the free coordinates
+    /// `(alpha_1, ..., alpha_{K-1})` of the simplex:
+    /// `ln Gamma(S) - sum ln Gamma(nu_k) + sum nu_k ln A_k + sum (nu_k - 1) ln alpha_k - S ln sum alpha_k A_k`.
+    pub fn log_alpha_conditional(&self, theta: &[f64], alpha: &[f64]) -> f64 {
+        let nus: Vec<f64> = self.experts.iter().map(TExpert::nu).collect();
+        let log_dir_kernel: f64 = nus
+            .iter()
+            .zip(alpha)
+            .map(|(&nu, &al)| (nu - 1.0) * al.ln())
+            .sum();
+        feynman_log_norm(&nus) + log_dir_kernel + self.log_alpha_ratio(theta, alpha)
+    }
+
+    /// Exact closed-form draw of `alpha ~ p(alpha | theta)` (rung 1's mixing weights).
+    ///
+    /// With `A_k = A_k(theta)`, the projective (Möbius) change of variables
+    /// `t_k = alpha_k A_k / sum_j alpha_j A_j` maps `p(alpha | theta)` onto `Dir(nu)`, with
+    /// inverse `alpha_k = (t_k / A_k) / sum_j (t_j / A_j)`. For two experts this is
+    /// `t ~ Beta(nu_1, nu_2)`, `alpha = t A_2 / (t A_2 + (1 - t) A_1)`. The Dirichlet
+    /// normalizer cancels in the inverse, so `t_k` is drawn as unnormalized `Gamma(nu_k)`
+    /// variates and the map is evaluated in log space (no overflow for extreme `A_k`).
+    ///
+    /// # Errors
+    /// [`PoeError::NoExperts`] for an empty model; [`PoeError::NonFiniteScale`] if some
+    /// `A_k(theta)` is not finite and positive.
+    pub fn sample_alpha_given_theta(
+        &self,
+        rng: &mut Substream,
+        theta: &[f64],
+    ) -> Result<Vec<f64>, PoeError> {
+        if self.experts.is_empty() {
+            return Err(PoeError::NoExperts);
         }
+        let mut log_alpha = Vec::with_capacity(self.experts.len());
+        for e in &self.experts {
+            let a = e.a(theta);
+            if !(a > 0.0) || !a.is_finite() {
+                return Err(PoeError::NonFiniteScale { a });
+            }
+            log_alpha.push(sampling::gamma(rng, e.nu()).ln() - a.ln());
+        }
+        Ok(normalize_log_weights(&log_alpha))
+    }
+
+    /// Bridge log-weight of `(alpha, theta)` against the target value `log_pi`.
+    ///
+    /// A zero-weight region (`log_pi = -inf`) is `Ok(-inf)`; a structurally broken model is
+    /// an error, never a silent `-inf`.
+    ///
+    /// # Errors
+    /// See [`PoeModel::conditional`].
+    pub fn log_weight(&self, log_pi: f64, theta: &[f64], alpha: &[f64]) -> Result<f64, PoeError> {
+        let t = self.conditional(alpha)?;
+        Ok(log_pi + self.log_alpha_ratio(theta, alpha) - t.log_prob(theta))
     }
 
     /// Draw `(alpha, theta)` from rung 0.
-    pub fn sample(&self, rng: &mut Substream) -> Option<(Vec<f64>, Vec<f64>)> {
+    ///
+    /// # Errors
+    /// See [`PoeModel::conditional`].
+    pub fn sample(&self, rng: &mut Substream) -> Result<(Vec<f64>, Vec<f64>), PoeError> {
         let nus: Vec<f64> = self.experts.iter().map(TExpert::nu).collect();
         let alpha = if nus.len() == 1 {
             vec![1.0]
         } else {
             sampling::dirichlet(rng, &nus)
         };
-        let t = self.conditional(&alpha).ok()?;
-        Some((alpha, t.sample(rng)))
+        let t = self.conditional(&alpha)?;
+        let theta = t.sample(rng);
+        Ok((alpha, theta))
     }
 }
 
 /// Bridge importance sampling with `n` draws (unbiased `Z`).
-pub fn poe_bridge_is(target: &dyn Target, model: &PoeModel, n: usize, seed: u64) -> IsRun {
-    let rows: Vec<(Vec<f64>, f64)> = par_map(n, |i| {
+///
+/// Draws outside the target's support (`ln pi = -inf` or NaN) get zero weight.
+///
+/// # Errors
+/// [`VNextError::Poe`] if the model is structurally broken at any draw (the first failing
+/// draw by index, so the error is deterministic).
+pub fn poe_bridge_is(
+    target: &dyn Target,
+    model: &PoeModel,
+    n: usize,
+    seed: u64,
+) -> Result<IsRun, VNextError> {
+    let rows: Vec<Result<(Vec<f64>, f64), PoeError>> = par_map(n, |i| {
         let mut rng = sampling::stream(
             seed,
             PhaseDomain::Production,
@@ -161,25 +262,31 @@ pub fn poe_bridge_is(target: &dyn Target, model: &PoeModel, n: usize, seed: u64)
             StreamTag::Proposal,
             1,
         );
-        match model.sample(&mut rng) {
-            Some((alpha, theta)) => {
-                let lp = target.log_density(&theta);
-                let lw = model.log_weight(lp, &theta, &alpha);
-                (theta, if lw.is_nan() { f64::NEG_INFINITY } else { lw })
-            }
-            None => (vec![f64::NAN; model.dim()], f64::NEG_INFINITY),
-        }
+        let (alpha, theta) = model.sample(&mut rng)?;
+        let lp = target.log_density(&theta);
+        let lw = model.log_weight(lp, &theta, &alpha)?;
+        Ok((theta, if lw.is_nan() { f64::NEG_INFINITY } else { lw }))
     });
-    let (draws, log_weights): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let (draws, log_weights): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
     let log_z = logsumexp(&log_weights) - (n as f64).ln();
     let w: Vec<f64> = log_weights.iter().map(|l| (l - log_z).exp()).collect();
-    IsRun {
+    let w_norm = normalize_log_weights(&log_weights);
+    let ess = kish_ess(&w_norm);
+    debug_assert!(
+        ess_max_weight_invariant(&w_norm, ess),
+        "PoE bridge weights violate max w <= 1 / sqrt(ESS)"
+    );
+    Ok(IsRun {
         log_z_se: (variance(&w) / n as f64).sqrt(),
-        ess: kish_ess(&normalize_log_weights(&log_weights)),
+        ess,
         draws,
         log_weights,
         log_z,
-    }
+    })
 }
 
 fn vech_index(d: usize) -> Vec<(usize, usize)> {
@@ -348,7 +455,7 @@ pub fn fitting_locations(q: &dyn Proposal, n: usize, seed: u64) -> Vec<Vec<f64>>
         .collect()
 }
 
-/// `ln Gamma` re-export used by tests of the Feynman identity.
+/// Feynman / Dirichlet log-normalizer `ln Gamma(sum nu_k) - sum ln Gamma(nu_k)`.
 pub fn feynman_log_norm(nus: &[f64]) -> f64 {
     lgamma(nus.iter().sum()) - nus.iter().map(|&n| lgamma(n)).sum::<f64>()
 }

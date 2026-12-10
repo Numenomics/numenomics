@@ -24,6 +24,10 @@ pub enum VNextError {
     /// Numerical failure (singular system, non-finite weights, ...).
     #[error("numerical failure: {0}")]
     Numerical(String),
+    /// Structural failure of a Feynman-PoE model (improper `2S - d <= 0` mixture, singular
+    /// `sum alpha_k P_k / n_k`, ...); distinct from zero-weight regions of the target.
+    #[error(transparent)]
+    Poe(#[from] crate::tce::poe::PoeError),
     /// Propagated IR error.
     #[error("ir: {0}")]
     Ir(String),
