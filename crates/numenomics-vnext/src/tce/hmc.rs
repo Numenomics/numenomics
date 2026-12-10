@@ -7,6 +7,7 @@
 
 use core::cell::RefCell;
 
+use numenomics_cert_pdmp::cert_core::VarianceSplit;
 use numenomics_core::rng::Substream;
 
 use crate::linalg;
@@ -477,12 +478,19 @@ pub fn hmc_transition_with(
 /// Rao–Blackwellized (#96 proposal recycling) running moments: each transition contributes
 /// `a h(x') + (1 - a) h(x)`, the conditional expectation of the next state given the
 /// proposal — an unbiased replacement of `h(next)` with no extra evaluations.
+///
+/// `sum_sq` accumulates `E[h(next)^2 | proposal]`, so [`Self::var`] is the variance of the
+/// raw `X = h(next)`; `sum_within` accumulates `Var(X | proposal) = a (1 - a) (h(x') -
+/// h(x))^2`, which conditioning removes. [`Self::variance_split`] reports the exact
+/// Pythagorean split and the achieved Rao–Blackwell gain.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RbMoments {
     /// Sum of RB first moments.
     pub sum: Vec<f64>,
     /// Sum of RB second moments.
     pub sum_sq: Vec<f64>,
+    /// Sum of within-transition conditional variances `a (1 - a) (h(x') - h(x))^2`.
+    pub sum_within: Vec<f64>,
     /// Number of transitions.
     pub n: usize,
 }
@@ -493,6 +501,7 @@ impl RbMoments {
         Self {
             sum: vec![0.0; d],
             sum_sq: vec![0.0; d],
+            sum_within: vec![0.0; d],
             n: 0,
         }
     }
@@ -507,6 +516,7 @@ impl RbMoments {
             };
             self.sum[i] += a * xp + (1.0 - a) * xc;
             self.sum_sq[i] += a * xp * xp + (1.0 - a) * xc * xc;
+            self.sum_within[i] += a * (1.0 - a) * (xp - xc) * (xp - xc);
         }
         self.n += 1;
     }
@@ -516,6 +526,7 @@ impl RbMoments {
         for i in 0..self.sum.len() {
             self.sum[i] += o.sum[i];
             self.sum_sq[i] += o.sum_sq[i];
+            self.sum_within[i] += o.sum_within[i];
         }
         self.n += o.n;
     }
@@ -532,6 +543,22 @@ impl RbMoments {
             .iter()
             .zip(&m)
             .map(|(s, mi)| s / self.n.max(1) as f64 - mi * mi)
+            .collect()
+    }
+
+    /// Per-coordinate exact split `Var(X) = E[Var(X | proposal)] + Var(X_hat)` of the raw
+    /// next-state `X` against its RB replacement `X_hat`; `rao_blackwell_reduction()` is the
+    /// achieved gain `1 - Var(X_hat) / Var(X)`. Draws pushed without a proposal (no
+    /// conditioning) contribute only to `between`.
+    pub fn variance_split(&self) -> Vec<VarianceSplit> {
+        let n = self.n.max(1) as f64;
+        self.var()
+            .iter()
+            .zip(&self.sum_within)
+            .map(|(total, w)| {
+                let within = w / n;
+                VarianceSplit::new(within, total - within)
+            })
             .collect()
     }
 }
@@ -591,3 +618,106 @@ pub const HMC_OPTIMAL_ACCEPT: f64 = 0.651;
 /// first decorrelates a standardized Gaussian coordinate (class `T`); jittered trajectory
 /// lengths are drawn uniformly on `(0, pi)` around it.
 pub const QUARTER_PERIOD: f64 = core::f64::consts::FRAC_PI_2;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(xp: Option<f64>, a: f64) -> HmcOutcome {
+        let pt = |x: f64| Point {
+            x: vec![x],
+            lp: 0.0,
+            aux: 0.0,
+            grad: vec![0.0],
+        };
+        HmcOutcome {
+            next: pt(0.0),
+            accept_prob: a,
+            accepted: false,
+            proposal: xp.map(pt),
+            p_end: vec![0.0],
+            energy_error: 0.0,
+            divergent: xp.is_none(),
+            n_grads: 0,
+        }
+    }
+
+    fn pop_var(xs: &[f64]) -> f64 {
+        let m = xs.iter().sum::<f64>() / xs.len() as f64;
+        xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / xs.len() as f64
+    }
+
+    #[test]
+    fn rb_split_is_exact_pythagorean() {
+        // (current, proposal, acceptance) transitions.
+        let steps = [
+            (0.3, Some(1.7), 0.4),
+            (1.7, Some(-0.9), 0.85),
+            (-0.9, None, 0.0),
+            (-0.9, Some(2.4), 0.1),
+            (2.4, Some(2.6), 1.0),
+            (0.5, Some(-1.5), 0.5),
+        ];
+        let mut rb = RbMoments::new(1);
+        let mut x_hat = Vec::new();
+        for &(c, p, a) in &steps {
+            rb.record(&[c], &outcome(p, a));
+            let xp = p.unwrap_or(c);
+            x_hat.push(a * xp + (1.0 - a) * c);
+        }
+        let s = rb.variance_split()[0];
+        let total = rb.var()[0];
+        let tol = 1e-12 * total.max(1.0);
+        assert!((s.total() - total).abs() <= tol, "{s:?} vs {total}");
+        // Between leg is the variance of the RB replacement itself, computed independently.
+        assert!((s.between - pop_var(&x_hat)).abs() <= tol, "{s:?}");
+        let r = s.rao_blackwell_reduction();
+        assert!((0.0..=1.0).contains(&r));
+        assert!((r - (1.0 - pop_var(&x_hat) / total)).abs() <= 1e-12);
+        assert!(r > 0.0, "fractional acceptances must yield a strict gain");
+    }
+
+    #[test]
+    fn rb_split_survives_merge() {
+        let mut a = RbMoments::new(1);
+        let mut b = RbMoments::new(1);
+        let mut all = RbMoments::new(1);
+        for (i, &(c, p, acc)) in [(0.0, 1.0, 0.3), (1.0, -2.0, 0.6), (-2.0, 0.5, 0.9)]
+            .iter()
+            .enumerate()
+        {
+            let out = outcome(Some(p), acc);
+            if i % 2 == 0 { &mut a } else { &mut b }.record(&[c], &out);
+            all.record(&[c], &out);
+        }
+        a.merge(&b);
+        let (m, s) = (a.variance_split()[0], all.variance_split()[0]);
+        assert!((m.within - s.within).abs() < 1e-12 && (m.between - s.between).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rb_split_degenerate_cases() {
+        // Empty accumulator and constant chain: zero variance, zero gain, no NaN.
+        let empty = RbMoments::new(2).variance_split();
+        assert!(
+            empty
+                .iter()
+                .all(|s| s.total() == 0.0 && s.rao_blackwell_reduction() == 0.0)
+        );
+        let mut rb = RbMoments::new(1);
+        for _ in 0..4 {
+            rb.record(&[1.5], &outcome(Some(1.5), 0.5));
+        }
+        let s = rb.variance_split()[0];
+        assert_eq!((s.within, s.rao_blackwell_reduction()), (0.0, 0.0));
+        assert!(s.between.abs() < 1e-15);
+        // a in {0, 1}: no conditional noise, so RB gains nothing.
+        let mut rb = RbMoments::new(1);
+        rb.record(&[0.0], &outcome(Some(3.0), 1.0));
+        rb.record(&[1.0], &outcome(Some(-1.0), 0.0));
+        let s = rb.variance_split()[0];
+        assert_eq!(s.within, 0.0);
+        assert_eq!(s.rao_blackwell_reduction(), 0.0);
+        assert!(s.between > 0.0);
+    }
+}

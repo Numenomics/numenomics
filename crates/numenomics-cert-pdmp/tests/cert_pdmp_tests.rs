@@ -262,6 +262,18 @@ fn certified_core_eight_schools_2d_box_conditional() {
         "z_hat={} truth={quad_truth} rad99={rad99}",
         res.stratified.z_hat
     );
+    // Exact Pythagorean split: every weight lies in [a_k, b_k], so the kept `within` leg
+    // obeys Popoviciu against the a-priori bound, and the gain is a proper fraction.
+    let zs = &res.stratified;
+    let vs = zs.variance_split;
+    assert!(vs.within.is_finite() && vs.between.is_finite(), "{vs:?}");
+    assert!(
+        zs.empirical_sd() <= zs.sd_upper_bound * (1.0 + 1e-9),
+        "empirical sd {} > bound {}",
+        zs.empirical_sd(),
+        zs.sd_upper_bound
+    );
+    assert!((0.0..=1.0).contains(&vs.stratification_reduction()));
     assert!(verify_core_proof(&res.proof, &target).is_ok());
 }
 

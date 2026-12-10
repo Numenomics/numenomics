@@ -1129,6 +1129,10 @@ fn run_certified_route(
     );
     let z = contract.z_alpha();
     let zs = &ok.stratified;
+    // Exact Pythagorean split of the per-draw variance: the empirical sd (kept `within`
+    // leg) must sit below the a-priori bound, and the removed `between` leg is the
+    // falsifiable stratification gain over plain importance sampling.
+    let vs = zs.variance_split;
     // Theorem-B stratifies the box cells only: it estimates Z_Omega whatever the scope.
     res.claims.push(
         ClaimResult::new(
@@ -1141,7 +1145,16 @@ fn run_certified_route(
                     .ln(),
                 (zs.z_hat + z * zs.sd_upper_bound).ln(),
             )),
-            "Theorem-B stratified estimate of Z_Omega",
+            format!(
+                "Theorem-B stratified estimate of Z_Omega: sd <= {:e} (empirical sd {:e}); \
+                 per-draw Var = within {:e} + between {:e}, stratification variance \
+                 reduction {:.6}",
+                zs.sd_upper_bound,
+                zs.empirical_sd(),
+                vs.within,
+                vs.between,
+                vs.stratification_reduction(),
+            ),
         )
         .on(ClaimDomain::BoxConditional),
     );
