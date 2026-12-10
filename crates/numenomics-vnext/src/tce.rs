@@ -3,12 +3,15 @@
 //! One deep entry point, [`run_tce`], turns a [`Target`] plus the user's prices into
 //! evidence and draws:
 //!
-//! 1. **Reference** `q0`: multi-path Pathfinder ([`PATHFINDER_PATHS`] overdispersed paths,
-//!    one Gaussian per distinct basin) plus the defensive `t_3` on their hull (weight
-//!    `alpha`), or a caller-supplied normalized proposal. With several basins, half of the
-//!    pilot batch reweights the basin weights by the monotone second-moment update
+//! 1. **Reference** `q0`: Good–Turing adaptive multi-path Pathfinder (antithetic launches
+//!    until the unseen-basin mass `n_1 / K` is `<= alpha` at its upper `1 - alpha` bound, one Hessian-certified Gaussian per
+//!    Jeffreys-distinct basin, [`pathfinder::multipath_basins`]) plus the defensive `t_3`
+//!    on their hull (weight `alpha`), or a caller-supplied normalized proposal. Pilot half
+//!    A fits the reference: while its Pareto `k_hat >= 0.7` ([`PARETO_K_RELIABLE`]) a
+//!    Pathfinder restart from its highest-weight draw adds missed basins (e.g. a nested
+//!    spike), and with several basins the monotone second-moment update reweights them
 //!    (`#12`, [`pathfinder::second_moment_reweight`]); the other half (fresh streams)
-//!    selects the depth under the reweighted reference, and production stays fresh.
+//!    selects the depth under the fitted reference, and production stays fresh (`F-11`).
 //! 2. **Depth law**: a pilot Depth-1 IS pass measures the thermodynamic length
 //!    `Lambda ~ sd_q0(ln w)`; [`optimal_tempering_step`] returns `T`. `T = 0` keeps Depth-1
 //!    IS (unless the Pareto `k_hat` gate fails) and reports a **fresh** production batch
@@ -19,9 +22,12 @@
 //! 3. **StateGraph**: island stage increments become GLS edges over the rungs (holonomy
 //!    `chi^2` across islands), and MBAR pools every rung's samples for `ln Z`.
 //! 4. **Stationary continuation** with the free-width kernel law (ChEES vs pooled NUTS,
-//!    optional MAMS) until ESS `>= n_req` and nested R-hat is on target. Its few seeds carry
-//!    no mode masses, so its draws replace the ensemble's only after they reproduce the
-//!    ensemble's first two moments ([`Readout`]).
+//!    optional MAMS) until ESS `>= n_req` and nested R-hat is on target, seeded by
+//!    stratified resampling across every occupied basin of the ensemble. Its seeds carry
+//!    no mode masses, so a **certified** ensemble (pilot `k_hat < 0.7`) vetoes its draws
+//!    unless they reproduce the ensemble's moments; an uncertified ensemble (the reference
+//!    never covered the posterior) cannot veto converged chains that are not trapped in a
+//!    subset of the located basins ([`Readout`]).
 //! 5. Optional **T0** `L`-lag coupled HMC (unbiased expectations + TV bound).
 //!
 //! **Unimodal `T2` fast path.** A `T2` request that needs no evidence (no caller `q0`, no
@@ -138,9 +144,11 @@ pub enum Readout {
     ImportanceSampling,
     /// Frozen-ladder SMC ensemble pooled over the islands (`T >= 1`).
     Smc,
-    /// Stationary continuation: either it converged and its chains reproduced the
-    /// ensemble's moments (`stationary_consistent == Some(true)`), or no valid ensemble
-    /// existed to check against (`Some(false)`; mode masses unverified).
+    /// Stationary continuation: it converged and its chains reproduced the ensemble's
+    /// moments (`stationary_consistent == Some(true)`); or no valid ensemble existed to
+    /// check against, or the ensemble was uncertified (pilot `k_hat >= 0.7`) and the
+    /// untrapped chains converged or out-sampled it (`Some(false)`; see
+    /// [`TceOutput::ensemble_certified`]).
     Stationary,
 }
 
@@ -212,6 +220,9 @@ pub struct TceOutput {
     /// Certified KL price `-ln(1 - lambda)` of the reference's defensive tail
     /// ([`proposal::defensive_kl_upper`]); `None` without a defensive component.
     pub defensive_kl_upper: Option<f64>,
+    /// The pilot certified the reference (Pareto `k_hat < 0.7`, [`PARETO_K_RELIABLE`]): only
+    /// then may the ensemble veto stationary chains that disagree with it.
+    pub ensemble_certified: bool,
 }
 
 /// Waste-free chain length `P` (Dau & Chopin 2022): `N = M P` particles from `M` resampled
@@ -220,10 +231,16 @@ pub struct TceOutput {
 /// steps decorrelate within a mode, and the CESS adaptation still sees `N` particles.
 pub const WASTE_FREE_STEPS: usize = 4;
 
-/// Pathfinder paths of the TCE reference: enough overdispersed starts that each basin
-/// holding a fifth of the starts is found with probability `1 - 0.8^4 ~ 0.6`, at 4x the
-/// cost of one path (the reference is a few percent of the budget).
-pub const PATHFINDER_PATHS: usize = 4;
+/// PSIS tail-shape reliability boundary (Vehtari et al. 2024): with Pareto `k_hat >= 0.7`
+/// the importance weights' pre-asymptotic convergence is impractically slow, i.e. the
+/// reference did not cover the posterior. Gates the pilot-tail restarts, the multimodal
+/// ancestor count, the unimodal fast path and the ensemble's readout veto.
+pub const PARETO_K_RELIABLE: f64 = 0.7;
+
+/// `k_hat` certifies the reference (`Some(k)` with `k < PARETO_K_RELIABLE`).
+fn k_certified(k_hat: Option<f64>) -> bool {
+    matches!(k_hat, Some(k) if k < PARETO_K_RELIABLE)
+}
 
 /// Independent frozen production islands (holonomy needs at least one cycle: two islands).
 pub const ISLANDS: usize = 2;
@@ -234,6 +251,10 @@ const PILOT_RESAMPLE_TAG: u64 = 0x5049_4C54;
 /// Seed tag of pilot half B (depth selection under the reweighted reference): disjoint
 /// substreams from pilot half A (which reweights the basins) and from production.
 const PILOT_SPLIT_TAG: u64 = 0x5350_4C42;
+
+/// Seed tag of the refitted half-A batches after a pilot-tail restart (round `r` uses
+/// `seed ^ (PILOT_RESTART_TAG + r)`): disjoint from half B and from production.
+const PILOT_RESTART_TAG: u64 = 0x5253_5452_0000;
 
 /// The TCE reference before its pilot: the caller's proposal, or the multi-path
 /// Pathfinder mixture (still reweightable) with its basins.
@@ -256,26 +277,77 @@ fn reference(target: &dyn Target, cfg: &TceConfig) -> Result<Reference, VNextErr
             seed: cfg.contract.seed,
             alpha: cfg.contract.alpha,
         },
-        PATHFINDER_PATHS,
         cfg.contract.alpha,
     )
     .map(Reference::Multipath)
 }
 
-/// Pilot Depth-1 IS of `n` draws, with second-moment basin reweighting of a multi-basin
-/// Pathfinder mixture (`#12`), split so no reported estimate is conditioned on the pilot
-/// (`F-11`):
+/// Pareto `k_hat` of a batch's importance weights.
+fn batch_k_hat(run: &IsRun) -> Option<f64> {
+    numenomics_diag::psis::compute_hz_psis(
+        &run.log_weights,
+        numenomics_diag::psis::TiedWeightsPolicy::Undefined,
+    )
+    .k_hat
+}
+
+/// Restart starts from a batch whose Pareto `k_hat` failed: its highest-weight draw, then
+/// the PSIS tail draw (the `M = min(n / 5, 3 sqrt(n))` heaviest, Vehtari et al. 2024) least
+/// explained by the known basins (largest Mahalanobis distance to the nearest basin
+/// Gaussian), when that is a different draw.
+fn restart_starts(run: &IsRun, basins: &[PathfinderResult]) -> Vec<Vec<f64>> {
+    let mut order: Vec<usize> = (0..run.log_weights.len())
+        .filter(|&i| run.log_weights[i].is_finite())
+        .collect();
+    order.sort_by(|&a, &b| run.log_weights[b].total_cmp(&run.log_weights[a]));
+    let Some(&top) = order.first() else {
+        return Vec::new();
+    };
+    let n = run.log_weights.len() as f64;
+    let m = ((n / 5.0).min(3.0 * n.sqrt()).ceil() as usize).clamp(1, order.len());
+    let unexplained = |x: &[f64]| {
+        basins
+            .iter()
+            .map(|b| {
+                let d = x.len();
+                let mut z: Vec<f64> = x.iter().zip(&b.q.mean).map(|(a, c)| a - c).collect();
+                crate::linalg::solve_lower(&b.q.chol, d, &mut z);
+                z.iter().map(|v| v * v).sum::<f64>()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let far = order[..m]
+        .iter()
+        .copied()
+        .max_by(|&a, &b| unexplained(&run.draws[a]).total_cmp(&unexplained(&run.draws[b])))
+        .unwrap_or(top);
+    let mut starts = vec![run.draws[top].clone()];
+    if far != top {
+        starts.push(run.draws[far].clone());
+    }
+    starts
+}
+
+/// Pilot Depth-1 IS of `n` draws that fits a Pathfinder reference, split so no reported
+/// estimate is conditioned on the fit (`F-11`):
 ///
-/// * **half A** (`n / 2` pilot draws under `q0`) reweights the basins,
-///   `q0 -> q0^+` ([`second_moment_reweight`], proposal evaluations only);
+/// * **half A** (`n / 2` pilot draws under `q0`; for a single basin the plain `n`-draw
+///   pilot) fits the reference. While its Pareto `k_hat >= 0.7` ([`PARETO_K_RELIABLE`]:
+///   the reference never covered the posterior), Pathfinder restarts from its
+///   highest-weight draw, then from its least-explained tail draw ([`restart_starts`],
+///   [`MultipathReference::restart_from`]) add the basin the weights point at, and a
+///   fresh half-A batch re-measures `k_hat`; refinement continues only while `k_hat`
+///   strictly improves (bounded by the discovery pool and launch cap). With several
+///   basins the last half A then reweights them, `q0 -> q0^+`
+///   ([`second_moment_reweight`], proposal evaluations only);
 /// * **half B** (the rest, fresh pilot substreams under `q0^+`) is the returned pilot that
 ///   selects the depth;
 /// * production (IS batch or frozen SMC islands) then draws fresh from `q0^+`.
 ///
 /// Conditional on half A, `q0^+` is a fixed normalized proposal and production never
-/// sees half B's weights, so its `Z` estimate stays unbiased. Same total pilot cost as the
-/// unsplit pilot. A caller `q0` or a single basin (nothing to reweight) keeps the plain
-/// pilot. Returns `q0^+`, the pilot and the reweighted basin weights (if any).
+/// sees half B's weights, so its `Z` estimate stays unbiased. A caller `q0`, or a single
+/// basin whose plain pilot certifies it (nothing to fit), keeps the plain pilot. Returns
+/// `q0^+`, the basins, the pilot and the reweighted basin weights (if any).
 fn reweighted_pilot(
     tgt: &dyn Target,
     reference: Reference,
@@ -287,19 +359,59 @@ fn reweighted_pilot(
     IsRun,
     Option<Vec<f64>>,
 ) {
-    let (mut mixture, basins) = match reference {
+    let mut r = match reference {
         Reference::Caller(q) => {
             let pilot = depth1_is_in(tgt, q.as_ref(), n, seed, PhaseDomain::Pilot);
             return (q, None, pilot, None);
         }
-        Reference::Multipath(r) if r.mixture.core_components().len() < 2 => {
-            let pilot = depth1_is_in(tgt, &r.mixture, n, seed, PhaseDomain::Pilot);
-            return (Arc::new(r.mixture), Some(r.basins), pilot, None);
-        }
-        Reference::Multipath(r) => (r.mixture, r.basins),
+        Reference::Multipath(r) => r,
     };
     let n_a = n / 2;
-    let half_a = depth1_is_in(tgt, &mixture, n_a, seed, PhaseDomain::Pilot);
+    let single = r.mixture.core_components().len() < 2;
+    let mut half_a = depth1_is_in(
+        tgt,
+        &r.mixture,
+        if single { n } else { n_a },
+        seed,
+        PhaseDomain::Pilot,
+    );
+    let mut k_hat = batch_k_hat(&half_a);
+    let mut refined = false;
+    let mut round = 0u64;
+    while !k_certified(k_hat) {
+        let starts = restart_starts(&half_a, &r.basins);
+        if !starts.iter().any(|s| r.restart_from(tgt, s)) {
+            break;
+        }
+        refined = true;
+        round += 1;
+        half_a = depth1_is_in(
+            tgt,
+            &r.mixture,
+            n_a,
+            seed ^ PILOT_RESTART_TAG.wrapping_add(round),
+            PhaseDomain::Pilot,
+        );
+        let k_new = batch_k_hat(&half_a);
+        let improved = match (k_new, k_hat) {
+            (Some(a), Some(b)) => a < b,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        k_hat = k_new;
+        if !improved {
+            break;
+        }
+    }
+    let MultipathReference {
+        mut mixture,
+        basins,
+        ..
+    } = r;
+    if single && !refined {
+        // Nothing was fitted: the plain pilot under the unchanged reference.
+        return (Arc::new(mixture), Some(basins), half_a, None);
+    }
     let new_w = second_moment_reweight(&mixture, &half_a.draws, &half_a.log_weights)
         .filter(|w| mixture.set_weights(w).is_ok());
     let q0: Arc<dyn Proposal> = Arc::new(mixture);
@@ -373,10 +485,81 @@ impl Target for SpecBudgetTarget<'_> {
     }
 }
 
+/// Index of the located basin whose Gaussian is densest at `x`.
+fn basin_index(x: &[f64], basins: &[PathfinderResult]) -> usize {
+    basins
+        .iter()
+        .map(|b| b.q.log_prob(x))
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(0, |(i, _)| i)
+}
+
+/// Basins (of a multi-basin reference) occupied by at least one of `xs`.
+/// Occupancy mask over `basins` for a draw set `xs`.
+fn occupied_basin_mask(xs: &[Vec<f64>], basins: &[PathfinderResult]) -> Vec<bool> {
+    let mut seen = vec![false; basins.len()];
+    for x in xs {
+        seen[basin_index(x, basins)] = true;
+    }
+    seen
+}
+
+fn occupied_basins(xs: &[Vec<f64>], basins: &[PathfinderResult]) -> usize {
+    occupied_basin_mask(xs, basins)
+        .into_iter()
+        .filter(|&s| s)
+        .count()
+}
+
+/// True when any basin occupied by `ensemble` is absent from `chains`.
+fn chains_drop_ensemble_basin(
+    chains: &[Vec<f64>],
+    ensemble: &[Vec<f64>],
+    basins: &[PathfinderResult],
+) -> bool {
+    let ch = occupied_basin_mask(chains, basins);
+    let ens = occupied_basin_mask(ensemble, basins);
+    ens.iter().zip(&ch).any(|(&e, &c)| e && !c)
+}
+
+/// `k` stationary seeds by stratified resampling of the equally weighted ensemble `draws`:
+/// with several located basins, round-robin over the occupied basins (heaviest first)
+/// and evenly spaced within each basin's draws, so every occupied basin seeds a
+/// superchain before any basin seeds two; otherwise evenly spaced over all draws.
+fn stratified_seeds(
+    draws: &[Vec<f64>],
+    basins: Option<&[PathfinderResult]>,
+    k: usize,
+) -> Vec<Vec<f64>> {
+    let k = k.max(1);
+    if let Some(b) = basins.filter(|b| b.len() >= 2) {
+        let mut groups: Vec<Vec<usize>> = vec![Vec::new(); b.len()];
+        for (i, x) in draws.iter().enumerate() {
+            groups[basin_index(x, b)].push(i);
+        }
+        let mut occ: Vec<Vec<usize>> = groups.into_iter().filter(|g| !g.is_empty()).collect();
+        occ.sort_by_key(|g| core::cmp::Reverse(g.len()));
+        if !occ.is_empty() {
+            let per = k.div_ceil(occ.len());
+            return (0..k)
+                .map(|j| {
+                    let g = &occ[j % occ.len()];
+                    draws[g[((j / occ.len()) * g.len()) / per]].clone()
+                })
+                .collect();
+        }
+    }
+    (0..k)
+        .map(|j| draws[(j * draws.len()) / k].clone())
+        .collect()
+}
+
 fn continuation(
     tgt: &dyn Target,
     cfg: &TceConfig,
     draws: &[Vec<f64>],
+    basins: Option<&[PathfinderResult]>,
     init_metric: Option<Metric>,
     max_evals: u64,
     force_pooled_nuts: bool,
@@ -397,10 +580,13 @@ fn continuation(
     } else {
         dec.as_ref().map_or(4, |w| w.width).max(4)
     };
-    let superchains = (chains / 2).clamp(2, 4);
-    let inits: Vec<Vec<f64>> = (0..superchains)
-        .map(|k| draws[(k * draws.len()) / superchains].clone())
-        .collect();
+    // Every occupied basin seeds its own superchain (two chains each) when the width
+    // allows, so nested R-hat sees cross-basin disagreement and no basin is left unseeded.
+    let n_occupied = basins
+        .filter(|b| b.len() >= 2)
+        .map_or(0, |b| occupied_basins(draws, b));
+    let superchains = (chains / 2).clamp(2, 4).max(n_occupied.min(chains / 2));
+    let inits = stratified_seeds(draws, basins, superchains);
     let scfg = StationaryConfig {
         kernel: if force_pooled_nuts {
             crate::laws::StationaryKernel::PooledNuts
@@ -628,11 +814,10 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     } else {
         f64::INFINITY
     };
-    let psis = numenomics_diag::psis::compute_hz_psis(
-        &pilot_is.log_weights,
-        numenomics_diag::psis::TiedWeightsPolicy::Undefined,
-    );
-    let pilot_k_hat = psis.k_hat;
+    let pilot_k_hat = batch_k_hat(&pilot_is);
+    // The ensemble may veto the stationary chains only when the pilot certified that the
+    // reference covers the posterior.
+    let ensemble_certified = k_certified(pilot_k_hat);
     let c_batch = cfg.hardware.cost(lanes).unwrap_or(1.0);
     let l_typ = (QUARTER_PERIOD * (d.max(1) as f64).powf(0.25)).ceil();
     let tempering = optimal_tempering_step(
@@ -654,7 +839,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     // When multiple distinct basins were located and the pilot reference already covers
     // them cleanly (`pilot_k_hat < 0.7`), mode masses are fixed by the resampled ancestors
     // (`n_eff = M x islands`), so raise the ancestor count to meet `n_req`.
-    if multimodal && matches!(pilot_k_hat, Some(k) if k < 0.7) {
+    if multimodal && ensemble_certified {
         lanes = lanes.max(n_req.div_ceil(ISLANDS));
         n_particles = lanes * steps_per_lane;
     }
@@ -682,7 +867,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         && cfg.stationary
         && n_basins == Some(1)
         && depth >= 1;
-    let pilot_reliable = matches!(pilot_k_hat, Some(k) if k < 0.7);
+    let pilot_reliable = ensemble_certified;
     let high_d_unimodal_fast = unimodal_t2 && !pilot_reliable && d >= 12;
     let fast_eligible = (unimodal_t2 && pilot_reliable) || high_d_unimodal_fast;
     let mut stationary = None;
@@ -713,6 +898,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 &spec_tgt,
                 cfg,
                 &pilot_draws,
+                basins.as_deref(),
                 basin_metric.clone(),
                 spec_budget,
                 high_d_unimodal_fast,
@@ -782,6 +968,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     basin_weights,
                     reference_certificate,
                     defensive_kl_upper,
+                    ensemble_certified,
                 });
             }
             // Not verified: run the full ensemble path and check these chains against it.
@@ -941,6 +1128,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             &tgt,
             cfg,
             &draws,
+            basins.as_deref(),
             init_metric,
             (budget as u64).saturating_sub(counter.total()),
             false,
@@ -988,10 +1176,12 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         coupled = Some(res);
     }
 
-    // Public readout. The stationary chains start from a handful of ensemble rows, so their
-    // pooled draws carry the seed allocation unless the chains crossed between basins; they
-    // replace the ensemble (which carries the mode masses) only once they reproduce its
-    // moments. Without a valid ensemble (islands below beta = 1) nothing can be checked.
+    // Public readout. The stationary chains start from a few ensemble rows, so their pooled
+    // draws carry the seed allocation unless the chains crossed between basins. A
+    // *certified* ensemble (pilot `k_hat < 0.7`) carries the mode masses and vetoes the
+    // chains unless they reproduce its moments; an uncertified one does not (see
+    // [`stationary_replaces_ensemble`]). Without a valid ensemble (islands below
+    // beta = 1) nothing can be checked.
     let ensemble_valid = evidence_complete && !draws.is_empty();
     let mut readout = if depth == 0 {
         Readout::ImportanceSampling
@@ -1004,7 +1194,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         if !pooled.is_empty() {
             // Convergence first: with ESS >= n_req the consistency test has power (stuck
             // chains have a bulk ESS of a few units, so their wide error bar would "agree").
-            let ok = ensemble_valid
+            let agree = ensemble_valid
                 && s.converged
                 && moments_agree(
                     &draws,
@@ -1014,8 +1204,21 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     cfg.contract.alpha,
                     seed,
                 );
-            stationary_consistent = Some(ok);
-            if ok || !ensemble_valid {
+            stationary_consistent = Some(agree);
+            let multi = basins.as_deref().filter(|b| b.len() >= 2);
+            let evidence = StationaryEvidence {
+                agree,
+                converged: s.converged,
+                ess: s.convergence.ess_bulk,
+                basins_known: multi.is_some(),
+                trapped: multi.is_some_and(|b| chains_drop_ensemble_basin(&pooled, &draws, b)),
+            };
+            if stationary_replaces_ensemble(
+                ensemble_valid,
+                ensemble_certified,
+                n_eff_ensemble,
+                &evidence,
+            ) {
                 readout = Readout::Stationary;
                 draws = pooled;
             }
@@ -1057,7 +1260,48 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         basin_weights,
         reference_certificate,
         defensive_kl_upper,
+        ensemble_certified,
     })
+}
+
+/// What the stationary continuation offers against the ensemble at readout.
+#[derive(Clone, Copy, Debug)]
+struct StationaryEvidence {
+    /// Converged and reproduced the ensemble's moments.
+    agree: bool,
+    /// Converged (ESS `>= n_req`, nested R-hat on target, not trapped).
+    converged: bool,
+    /// Bulk ESS of the pooled chains.
+    ess: f64,
+    /// The reference located several basins (trapping is checkable).
+    basins_known: bool,
+    /// The chains occupy fewer located basins than the ensemble does.
+    trapped: bool,
+}
+
+/// Certified readout rule: do the stationary draws replace the ensemble's?
+///
+/// * No valid ensemble: nothing to check against, the chains report.
+/// * Agreement: the chains reproduce the ensemble's moments.
+/// * A **certified** ensemble (pilot `k_hat < 0.7`: the reference covered the posterior,
+///   so the ensemble carries the mode masses) vetoes disagreeing chains.
+/// * An **uncertified** ensemble (`k_hat >= 0.7` or undefined) carries no certified mode
+///   masses and cannot veto chains that are not trapped in a subset of the located basins
+///   and either converged or (with located basins to check trapping against) out-sample
+///   it in effective size.
+fn stationary_replaces_ensemble(
+    ensemble_valid: bool,
+    ensemble_certified: bool,
+    n_eff_ensemble: f64,
+    s: &StationaryEvidence,
+) -> bool {
+    if !ensemble_valid || s.agree {
+        return true;
+    }
+    if ensemble_certified {
+        return false;
+    }
+    !s.trapped && (s.converged || (s.basins_known && s.ess >= n_eff_ensemble))
 }
 
 #[cfg(test)]
@@ -1220,7 +1464,7 @@ mod tests {
         use super::{Reference, reweighted_pilot};
         use crate::num::{HALF_LN_2PI, logsumexp};
         use crate::target::FnTarget;
-        use crate::tce::pathfinder::{MultipathReference, PathfinderResult};
+        use crate::tce::pathfinder::{MultipathReference, PathfinderConfig, PathfinderResult};
         use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal, StudentTProposal};
         use crate::tce::smc::depth1_is;
 
@@ -1240,6 +1484,8 @@ mod tests {
             mode: vec![m],
             iterations: 0,
             n_evals: 0,
+            laplace: None,
+            saddle_escapes: 0,
         };
         let make_ref = || {
             let basins = vec![basin(-3.0, 1.2), basin(3.0, 0.7)];
@@ -1256,7 +1502,13 @@ mod tests {
                     0.05,
                 )
                 .unwrap(),
+                hits: vec![1; basins.len()],
+                launches: basins.len(),
                 basins,
+                n_evals: 0,
+                // An exhausted discovery pool: no pilot-tail restart.
+                config: PathfinderConfig::new(0, 0, 0.05),
+                lambda: 0.05,
             })
         };
         let (n, reps) = (64usize, 300u64);
@@ -1288,5 +1540,150 @@ mod tests {
             std::sync::Arc::new(GaussianProposal::isotropic(vec![0.0], 3.0));
         let (_, b, pilot, w) = reweighted_pilot(&t, Reference::Caller(caller), n, 1);
         assert!(b.is_none() && w.is_none() && pilot.draws.len() == n);
+    }
+
+    /// Certified readout rule: only a certified ensemble vetoes disagreeing chains; an
+    /// uncertified one yields to converged (or, with checkable basins, larger-ESS) chains
+    /// unless they are trapped in a subset of the located basins.
+    #[test]
+    fn only_a_certified_ensemble_vetoes_the_stationary_chains() {
+        use super::{StationaryEvidence, stationary_replaces_ensemble};
+        let ev = |converged, ess, basins_known, trapped| StationaryEvidence {
+            agree: false,
+            converged,
+            ess,
+            basins_known,
+            trapped,
+        };
+        // Certified: disagreeing chains are vetoed however good they look.
+        assert!(!stationary_replaces_ensemble(
+            true,
+            true,
+            100.0,
+            &ev(true, 1e4, true, false)
+        ));
+        // Agreement or no valid ensemble: the chains report.
+        let agree = StationaryEvidence {
+            agree: true,
+            ..ev(true, 1e3, false, false)
+        };
+        assert!(stationary_replaces_ensemble(true, true, 100.0, &agree));
+        assert!(stationary_replaces_ensemble(
+            false,
+            true,
+            100.0,
+            &ev(false, 1.0, false, true)
+        ));
+        // Uncertified: converged untrapped chains report ...
+        assert!(stationary_replaces_ensemble(
+            true,
+            false,
+            100.0,
+            &ev(true, 50.0, false, false)
+        ));
+        // ... trapped ones never do ...
+        assert!(!stationary_replaces_ensemble(
+            true,
+            false,
+            100.0,
+            &ev(true, 1e4, true, true)
+        ));
+        // ... and unconverged chains only out-sample with basins to check trapping against.
+        assert!(stationary_replaces_ensemble(
+            true,
+            false,
+            100.0,
+            &ev(false, 200.0, true, false)
+        ));
+        assert!(!stationary_replaces_ensemble(
+            true,
+            false,
+            100.0,
+            &ev(false, 200.0, false, false)
+        ));
+        assert!(!stationary_replaces_ensemble(
+            true,
+            false,
+            100.0,
+            &ev(false, 50.0, true, false)
+        ));
+        // Equal-count, different-basin regression: with 3 basins A/B/C, ensemble occupying
+        // {A, B} and chains occupying {A, C} have equal counts (2 == 2) yet lost basin B.
+        let basin = |center: f64| super::pathfinder::PathfinderResult {
+            q: super::proposal::GaussianProposal::isotropic(vec![center], 0.5),
+            elbo: 0.0,
+            mode: vec![center],
+            n_evals: 1,
+            iterations: 1,
+            laplace: None,
+            saddle_escapes: 0,
+        };
+        let three = [basin(-10.0), basin(0.0), basin(10.0)];
+        let ens_ab = vec![vec![-10.0], vec![0.0]];
+        let ch_ac = vec![vec![-10.0], vec![10.0]];
+        let ch_abc = vec![vec![-10.0], vec![0.0], vec![10.0]];
+        assert!(super::chains_drop_ensemble_basin(&ch_ac, &ens_ab, &three));
+        assert!(!super::chains_drop_ensemble_basin(&ch_abc, &ens_ab, &three));
+    }
+
+    /// `F-11` with pilot-tail restarts: a reference that missed the right basin of
+    /// `Z [0.7 N(-2, 1) + 0.3 N(2, 0.6^2)]` fails the half-A `k_hat`, a Pathfinder restart
+    /// from the heaviest half-A draw adds the missed basin, refitted half-A batches
+    /// reweight it, and the fresh production batch under the fitted `q0^+` stays an
+    /// unbiased `Z` estimator over many seeds (and never reuses a pilot draw).
+    #[test]
+    fn pilot_tail_restarts_keep_production_unbiased() {
+        use super::{Reference, reweighted_pilot};
+        use crate::num::{HALF_LN_2PI, logsumexp};
+        use crate::target::FnTarget;
+        use crate::tce::pathfinder::{MultipathReference, PathfinderConfig, pathfinder};
+        use crate::tce::smc::depth1_is;
+
+        let ln_z = 0.5_f64;
+        let parts = |x: f64| {
+            [
+                0.7_f64.ln() - 0.5 * (x + 2.0).powi(2),
+                0.3_f64.ln() - 0.5 * ((x - 2.0) / 0.6).powi(2) - 0.6_f64.ln(),
+            ]
+        };
+        let lp = move |x: &[f64]| ln_z + logsumexp(&parts(x[0])) - HALF_LN_2PI;
+        let t = FnTarget::new(1, lp, move |x: &[f64], g: &mut [f64]| {
+            let [a, b] = parts(x[0]);
+            let l = logsumexp(&[a, b]);
+            g[0] = -(a - l).exp() * (x[0] + 2.0) - (b - l).exp() * (x[0] - 2.0) / 0.36;
+            ln_z + l - HALF_LN_2PI
+        });
+        // The left basin only, as a launch from the far left would report it.
+        let left = pathfinder(&t, Some(&[-4.0]), &PathfinderConfig::new(5_000, 1, 0.05)).unwrap();
+        assert!(left.q.mean[0] < -1.0, "{:?}", left.q);
+        let (n, reps) = (200usize, 200u64);
+        let mut zs = Vec::new();
+        let mut refined = 0;
+        for seed in 0..reps {
+            let reference = MultipathReference::from_basins(
+                vec![left.clone()],
+                PathfinderConfig::new(20_000, seed, 0.05),
+                0.05,
+            )
+            .unwrap();
+            let (q0, basins, pilot, w) =
+                reweighted_pilot(&t, Reference::Multipath(reference), n, seed);
+            if basins.as_ref().is_some_and(|b| b.len() >= 2) {
+                refined += 1;
+                assert_eq!(pilot.draws.len(), n - n / 2, "fresh half B after a fit");
+                assert!(w.is_some_and(|w| (w[w.len() - 1] - 0.05).abs() < 1e-12));
+            }
+            let prod = depth1_is(&t, q0.as_ref(), n, seed);
+            assert!(prod.draws.iter().all(|x| !pilot.draws.contains(x)));
+            zs.push(prod.log_z.exp());
+        }
+        assert!(
+            refined * 2 >= reps,
+            "restarts refined only {refined} of {reps} references"
+        );
+        let m = super::mean(&zs);
+        let se = (super::variance(&zs) / reps as f64).sqrt();
+        let z = ln_z.exp();
+        assert!((m - z).abs() < 4.0 * se, "E[Z_hat] = {m} +- {se} vs {z}");
     }
 }
