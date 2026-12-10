@@ -39,6 +39,7 @@ pub mod stationary;
 pub mod surrogate;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_core::rng::PhaseDomain;
 use serde::{Deserialize, Serialize};
@@ -238,27 +239,101 @@ fn reference(
 }
 
 /// Stationary continuation from `draws` under the free-width kernel law.
+/// Hard evaluation-cap wrapper for speculative fast-path continuations so they can never
+/// consume the evaluations reserved for the SMC ensemble fallback (Sol R2 S2).
+struct SpecBudgetTarget<'a> {
+    inner: &'a dyn Target,
+    remaining: AtomicU64,
+}
+
+impl<'a> SpecBudgetTarget<'a> {
+    fn new(inner: &'a dyn Target, cap: u64) -> Self {
+        Self {
+            inner,
+            remaining: AtomicU64::new(cap),
+        }
+    }
+
+    fn take_eval(&self) -> bool {
+        let mut cur = self.remaining.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.remaining.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
+    }
+}
+
+impl Target for SpecBudgetTarget<'_> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        if self.take_eval() {
+            self.inner.log_density(x)
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if self.take_eval() {
+            self.inner.log_density_grad(x, grad)
+        } else {
+            grad.fill(0.0);
+            f64::NEG_INFINITY
+        }
+    }
+    fn normalization(&self) -> numenomics_core::oracle::NormalizationProvenance {
+        self.inner.normalization()
+    }
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names()
+    }
+}
+
 fn continuation(
     tgt: &dyn Target,
     cfg: &TceConfig,
     draws: &[Vec<f64>],
     init_metric: Option<Metric>,
     max_evals: u64,
+    force_pooled_nuts: bool,
 ) -> Result<(StationaryOutput, Option<WidthDecision>), VNextError> {
     let d = tgt.dim();
     let n_req = cfg.contract.n_req();
     let model = KernelCostModel::prior(d, n_req);
-    let dec = select_width_and_kernel(&cfg.hardware, &cfg.contract, &model).ok();
-    let chains = dec.as_ref().map_or(4, |w| w.width).max(4);
+    let mut dec = select_width_and_kernel(&cfg.hardware, &cfg.contract, &model).ok();
+    // When forcing PooledNuts on the high-D speculative path, never inherit a wide ChEES
+    // batch width (64-128 chains); use the hardware free width capped to [4, 8].
+    let chains = if force_pooled_nuts {
+        let w = dec.as_ref().map_or(4, |w| w.free_width).clamp(4, 8);
+        if let Some(d) = dec.as_mut() {
+            d.kernel = crate::laws::StationaryKernel::PooledNuts;
+            d.width = w;
+        }
+        w
+    } else {
+        dec.as_ref().map_or(4, |w| w.width).max(4)
+    };
     let superchains = (chains / 2).clamp(2, 4);
     let inits: Vec<Vec<f64>> = (0..superchains)
         .map(|k| draws[(k * draws.len()) / superchains].clone())
         .collect();
     let scfg = StationaryConfig {
-        kernel: dec
-            .as_ref()
-            .map_or(crate::laws::StationaryKernel::PooledNuts, |w| w.kernel),
-        use_mams: cfg.use_mams,
+        kernel: if force_pooled_nuts {
+            crate::laws::StationaryKernel::PooledNuts
+        } else {
+            dec.as_ref()
+                .map_or(crate::laws::StationaryKernel::PooledNuts, |w| w.kernel)
+        },
+        use_mams: !force_pooled_nuts && cfg.use_mams,
         chains,
         superchains,
         n_req,
@@ -511,54 +586,87 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         .filter(|b| b.len() == 1)
         .map(|b| Metric::Dense(b[0].q.chol.clone()));
 
-    // Unimodal T2 fast path: only draws are requested, one basin was located, pilot IS
-    // has finite-variance / reliable overlap (`pilot_k_hat < 0.7`), and the depth law asks
-    // for tempering (depth 0 is already a single cheap IS batch).
-    let fast_eligible = cfg.contract.target_tier == RequestedTier::T2
+    // Unimodal T2 fast path: only draws are requested, one basin was located, and the
+    // depth law asks for tempering (depth 0 is already a single cheap IS batch).
+    //
+    // When `pilot_k_hat < 0.7`, the pilot IS batch has finite variance and verifies the
+    // stationary chains via `moments_agree`. In higher dimensions (`d >= 12`), a small
+    // 100-particle IS batch from a finite-history BFGS Gaussian routinely has
+    // `pilot_k_hat >= 0.7` even on clean log-concave unimodal posteriors (e.g. 26-D GLMs),
+    // so we allow speculative `PooledNuts` seeded directly from the single Pathfinder basin
+    // and accept only when all chains converge cleanly with zero divergences.
+    let unimodal_t2 = cfg.contract.target_tier == RequestedTier::T2
         && cfg.q0.is_none()
         && !cfg.require_evidence
         && !cfg.coupled
         && cfg.force_depth.is_none()
         && cfg.stationary
         && n_basins == Some(1)
-        && matches!(pilot_k_hat, Some(k) if k < 0.7)
         && depth >= 1;
+    let pilot_reliable = matches!(pilot_k_hat, Some(k) if k < 0.7);
+    let high_d_unimodal_fast = unimodal_t2 && !pilot_reliable && d >= 12;
+    let fast_eligible = (unimodal_t2 && pilot_reliable) || high_d_unimodal_fast;
     let mut stationary = None;
     let mut width = None;
     if fast_eligible {
-        let pilot_draws = resample_draws(
-            &pilot_is.draws,
-            &pilot_is.log_weights,
-            n_particles,
-            seed ^ PILOT_RESAMPLE_TAG,
-        );
+        let pilot_draws = if pilot_reliable {
+            resample_draws(
+                &pilot_is.draws,
+                &pilot_is.log_weights,
+                n_particles,
+                seed ^ PILOT_RESAMPLE_TAG,
+            )
+        } else if let Some(b0) = basins.as_ref().and_then(|b| b.first()) {
+            let mut rng = sampling::stream(seed, PhaseDomain::Pilot, 0, StreamTag::Proposal, 77);
+            (0..n_particles).map(|_| b0.q.sample(&mut rng)).collect()
+        } else {
+            Vec::new()
+        };
         // A failed speculative continuation (e.g. no finite chain start) simply falls
-        // back to the full ensemble path.
+        // back to the full ensemble path. Enforce a hard cap of half the remaining budget
+        // via `SpecBudgetTarget` so initialization or mid-window leapfrog trajectories can
+        // never consume the evaluations reserved for the SMC fallback.
+        let spec_budget = (budget as u64).saturating_sub(counter.total()) / 2;
+        let spec_tgt = SpecBudgetTarget::new(&tgt, spec_budget);
         if !pilot_draws.is_empty()
-            && counter.total() < budget as u64
+            && spec_budget >= 256
             && let Ok((out, dec)) = continuation(
-                &tgt,
+                &spec_tgt,
                 cfg,
                 &pilot_draws,
                 basin_metric.clone(),
-                (budget as u64).saturating_sub(counter.total()),
+                spec_budget,
+                high_d_unimodal_fast,
             )
         {
             counter.add_grads(out.external_evals);
             width = dec;
             let pooled = out.pooled();
-            // Unimodal pilot agreement: converged chains must reproduce the pilot IS
-            // ensemble (a secondary mode the reference's tail component reached would
-            // show up as a moment mismatch).
-            let agree = out.converged
-                && moments_agree(
-                    &pilot_draws,
-                    pilot_is.ess,
-                    &pooled,
-                    out.convergence.ess_bulk,
-                    cfg.contract.alpha,
-                    seed,
-                );
+            let exhausted = spec_tgt.remaining.load(Ordering::Relaxed) == 0;
+            let agree = !exhausted
+                && if pilot_reliable {
+                    // Unimodal pilot agreement: converged chains must reproduce the pilot IS
+                    // ensemble (a secondary mode the reference's tail component reached would
+                    // show up as a moment mismatch).
+                    out.converged
+                        && moments_agree(
+                            &pilot_draws,
+                            pilot_is.ess,
+                            &pooled,
+                            out.convergence.ess_bulk,
+                            cfg.contract.alpha,
+                            seed,
+                        )
+                } else {
+                    // High-D unimodal fast path: require clean zero-divergence PooledNuts
+                    // convergence across all chains; any divergence or R-hat failure falls
+                    // through to SMC.
+                    out.kernel == crate::laws::StationaryKernel::PooledNuts
+                        && out.converged
+                        && out.n_divergent == 0
+                        && out.convergence.split_rhat <= 1.02
+                        && out.convergence.nested_rhat <= 1.02
+                };
             if agree {
                 let (mean_v, var_v) = if out.rb.n > 0 {
                     (out.rb.mean(), out.rb.var())
@@ -753,6 +861,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             &draws,
             init_metric,
             (budget as u64).saturating_sub(counter.total()),
+            false,
         )?;
         counter.add_grads(out.external_evals);
         width = dec;
