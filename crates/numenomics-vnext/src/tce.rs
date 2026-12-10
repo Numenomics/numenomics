@@ -255,11 +255,19 @@ impl<'a> SpecBudgetTarget<'a> {
     }
 
     fn take_eval(&self) -> bool {
-        self.remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
-                rem.checked_sub(1)
-            })
-            .is_ok()
+        let mut cur = self.remaining.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.remaining.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
     }
 }
 
