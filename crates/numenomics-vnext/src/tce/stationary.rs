@@ -257,9 +257,20 @@ pub struct StationaryOutput {
 }
 
 impl StationaryOutput {
-    /// All draws pooled `[n][coord]`.
+    /// All draws pooled `[n][coord]`, interleaved round-robin across chains so any
+    /// prefix is a balanced multi-chain sample rather than a single chain.
     pub fn pooled(&self) -> Vec<Vec<f64>> {
-        self.chains.iter().flatten().cloned().collect()
+        let total: usize = self.chains.iter().map(Vec::len).sum();
+        let max_len = self.chains.iter().map(Vec::len).max().unwrap_or(0);
+        let mut out = Vec::with_capacity(total);
+        for step in 0..max_len {
+            for chain in &self.chains {
+                if let Some(x) = chain.get(step) {
+                    out.push(x.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Per-coordinate traces `[chain][draw]` of coordinate `j`.
@@ -1288,6 +1299,34 @@ mod tests {
             out.imh_proposed,
             expected_per_chain * c.chains as u64,
             "imh_proposed mismatch across batches (draws_per_chain={draws_per_chain})"
+        );
+    }
+
+    /// `pooled()` interleaves round-robin across chains so any prefix covers all chains.
+    #[test]
+    fn pooled_interleaves_round_robin_across_chains() {
+        let mut out = super::empty_output(
+            StationaryKernel::PooledNuts,
+            false,
+            vec![
+                vec![vec![0.0], vec![1.0], vec![2.0]],
+                vec![vec![10.0], vec![11.0]],
+                vec![vec![20.0], vec![21.0], vec![22.0]],
+            ],
+        );
+        out.superchain_of = vec![0, 1, 2];
+        assert_eq!(
+            out.pooled(),
+            vec![
+                vec![0.0],
+                vec![10.0],
+                vec![20.0],
+                vec![1.0],
+                vec![11.0],
+                vec![21.0],
+                vec![2.0],
+                vec![22.0],
+            ]
         );
     }
 }

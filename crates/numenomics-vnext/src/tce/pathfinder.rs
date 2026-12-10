@@ -287,6 +287,20 @@ pub fn good_turing_unseen_upper(hits: &[usize], alpha: f64) -> f64 {
     n1 / kf + crate::num::norm_quantile(1.0 - alpha) * var.sqrt()
 }
 
+/// Probability that an undiscovered `(B + 1)`-th basin of equal attraction share
+/// `1 / (B + 1)` was missed by all `K` independent launches: `(1 - 1 / (B + 1))^K`.
+///
+/// Complements [`good_turing_unseen_upper`], whose Esty variance vanishes whenever
+/// `n_1 = n_2 = 0` (e.g. `hits = [3, 3]` after 6 launches on a 4- or 8-mode posterior):
+/// stopping requires this equal-share miss probability to also fall to `alpha`.
+pub fn equal_share_miss_prob(n_basins: usize, launches: usize) -> f64 {
+    if n_basins == 0 || launches == 0 {
+        return 1.0;
+    }
+    let p_miss = 1.0 - 1.0 / (n_basins as f64 + 1.0);
+    p_miss.powi(launches.min(i32::MAX as usize) as i32)
+}
+
 /// Shared state of one Pathfinder run (one or more L-BFGS segments joined by saddle
 /// escapes): evaluation counter, common random numbers and the best candidates.
 struct PathState<'a, 'b> {
@@ -1154,7 +1168,10 @@ pub fn multipath_basins(
             }
         }
         round += 1;
-        if r.launches > 0 && r.unseen_mass_upper() <= cfg.alpha {
+        if r.launches > 0
+            && r.unseen_mass_upper() <= cfg.alpha
+            && equal_share_miss_prob(r.basins.len(), r.launches) <= cfg.alpha
+        {
             break;
         }
         if attempted >= cap {
@@ -1340,6 +1357,13 @@ mod tests {
         // Correlated doubles keep the upper bound open; stable counts close it.
         assert!(good_turing_unseen_upper(&[2, 2, 2], 0.05) > 0.05);
         assert!(good_turing_unseen_upper(&[5, 4, 6], 0.05) <= 0.05);
+        // Equal-share miss probability: prevents early stop when n_1 = n_2 = 0 at small K.
+        assert!(super::equal_share_miss_prob(1, 4) > 0.05);
+        assert!(super::equal_share_miss_prob(1, 5) <= 0.05);
+        assert!(super::equal_share_miss_prob(2, 6) > 0.05);
+        assert!(super::equal_share_miss_prob(2, 8) <= 0.05);
+        assert!(super::equal_share_miss_prob(4, 13) > 0.05);
+        assert!(super::equal_share_miss_prob(4, 14) <= 0.05);
     }
 
     /// `#12`: disjoint basins with masses `mu_k` and per-basin `1 + chi^2_k = s_k^2 /
