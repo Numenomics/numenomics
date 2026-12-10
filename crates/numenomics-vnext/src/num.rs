@@ -14,12 +14,25 @@ pub fn logsumexp(xs: &[f64]) -> f64 {
     m + xs.iter().map(|&x| (x - m).exp()).sum::<f64>().ln()
 }
 
-/// Normalized weights `exp(lw - logsumexp(lw))` (zeros for non-finite entries).
+/// Normalized weights `exp(lw - max(lw)) / sum exp(lw - max(lw))` (zeros for non-finite entries).
 pub fn normalize_log_weights(lw: &[f64]) -> Vec<f64> {
-    let l = logsumexp(lw);
-    lw.iter()
-        .map(|&x| if x.is_finite() { (x - l).exp() } else { 0.0 })
-        .collect()
+    let m = lw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !m.is_finite() {
+        return vec![0.0; lw.len()];
+    }
+    let mut w: Vec<f64> = lw
+        .iter()
+        .map(|&x| if x.is_finite() { (x - m).exp() } else { 0.0 })
+        .collect();
+    let total: f64 = w.iter().sum();
+    if total > 0.0 && total.is_finite() {
+        for wi in &mut w {
+            *wi /= total;
+        }
+    } else {
+        w.fill(0.0);
+    }
+    w
 }
 
 /// Kish effective sample size `1 / sum w_n^2` of normalized weights.
@@ -49,6 +62,42 @@ pub fn tv_from_chi2(chi2: f64) -> f64 {
         return 1.0;
     }
     (0.5 * chi2.max(0.0).sqrt()).min(1.0)
+}
+
+/// Upper bound `1 / sqrt(ESS)` on the largest normalized weight with Kish ESS `ess`
+/// (`+inf` when `ess <= 0`, i.e. no bound).
+///
+/// For `w_i >= 0` with `sum w_i = 1`, `max_i w_i^2 <= sum_i w_i^2 = 1 / ESS(w)`, so
+/// `max_i w_i <= 1 / sqrt(ESS(w))`; in particular an ESS gate `ESS >= tau n` caps every
+/// weight at `1 / sqrt(tau n)` (pudding
+/// `Phase3SMCAndResampling.smc_ess_threshold_max_weight_bound`).
+pub fn ess_max_weight_bound(ess: f64) -> f64 {
+    if ess > 0.0 {
+        ess.sqrt().recip()
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Invariant check for a normalized weight vector `w` and its reported Kish ESS `ess`:
+/// every `w_i` is finite and non-negative, `sum w_i = 1`, and `max_i w_i <=`
+/// [`ess_max_weight_bound`]`(ess)`. An all-zero `w` with `ess = 0` (no finite weight) is
+/// accepted. Equalities are checked up to the floating-point summation error bound
+/// `(n + 1) eps` of `n` terms (one extra rounding for the final division), so a `false`
+/// flags a normalization bug, underflow, or an ESS computed from different weights.
+///
+/// Zero-cost in release builds when used under `debug_assert!`.
+pub fn ess_max_weight_invariant(w: &[f64], ess: f64) -> bool {
+    if ess.is_nan() || w.iter().any(|&x| !(x >= 0.0) || !x.is_finite()) {
+        return false;
+    }
+    if !(ess > 0.0) {
+        return w.iter().all(|&x| x == 0.0);
+    }
+    let slack = (w.len() + 1) as f64 * f64::EPSILON;
+    let total: f64 = w.iter().sum();
+    let max = w.iter().copied().fold(0.0, f64::max);
+    (total - 1.0).abs() <= slack && max <= ess_max_weight_bound(ess) * (1.0 + slack)
 }
 
 /// Conditional ESS of incremental log-weights `dl` under normalized previous weights `w`:
@@ -306,4 +355,72 @@ pub fn van_der_corput(i: u64) -> f64 {
         bk *= 0.5;
     }
     q
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sampling::{self, StreamTag};
+    use numenomics_core::rng::PhaseDomain;
+
+    #[test]
+    fn ess_max_weight_bound_holds_on_normalized_weights() {
+        // Uniform weights: ESS = n, max w = 1/n <= 1/sqrt(n).
+        let uniform = vec![0.25; 4];
+        assert!(ess_max_weight_invariant(&uniform, kish_ess(&uniform)));
+        // One-hot weights attain it exactly: ESS = 1, max w = 1.
+        let one_hot = [0.0, 1.0, 0.0];
+        assert!((ess_max_weight_bound(kish_ess(&one_hot)) - 1.0).abs() <= f64::EPSILON);
+        assert!(ess_max_weight_invariant(&one_hot, kish_ess(&one_hot)));
+        // Large constant-offset log weights must not lose normalization precision.
+        for &(offset, n) in &[(1000.0, 8), (-1e6, 16), (1e6, 13)] {
+            let lw = vec![offset; n];
+            let w = normalize_log_weights(&lw);
+            assert!(
+                ess_max_weight_invariant(&w, kish_ess(&w)),
+                "offset = {offset}, n = {n}"
+            );
+        }
+        // Random log-normal weights over many sizes and spreads.
+        for (lane, &(n, spread)) in [(2, 0.1), (10, 1.0), (100, 3.0), (1000, 8.0), (5000, 20.0)]
+            .iter()
+            .enumerate()
+        {
+            let mut rng = sampling::stream(
+                7,
+                PhaseDomain::Production,
+                lane as u64,
+                StreamTag::Resample,
+                0,
+            );
+            let lw: Vec<f64> = (0..n).map(|_| spread * rng.normal_f64()).collect();
+            let w = normalize_log_weights(&lw);
+            let ess = kish_ess(&w);
+            let max = w.iter().copied().fold(0.0, f64::max);
+            assert!(max <= ess_max_weight_bound(ess) * (1.0 + f64::from(n) * f64::EPSILON));
+            assert!(
+                ess_max_weight_invariant(&w, ess),
+                "n = {n}, spread = {spread}"
+            );
+        }
+    }
+
+    #[test]
+    fn ess_max_weight_invariant_catches_bugs() {
+        let w = [0.5, 0.3, 0.2];
+        let ess = kish_ess(&w);
+        assert!(ess_max_weight_invariant(&w, ess));
+        // Unnormalized weights (the bound alone is scale-invariant; normalization is not).
+        let doubled: Vec<f64> = w.iter().map(|x| 2.0 * x).collect();
+        assert!(!ess_max_weight_invariant(&doubled, kish_ess(&doubled)));
+        // ESS reported from different (flatter) weights than the ones used.
+        assert!(!ess_max_weight_invariant(&[0.9, 0.05, 0.05], ess));
+        // Non-finite / negative weights and NaN ESS.
+        assert!(!ess_max_weight_invariant(&[f64::NAN, 1.0], 1.0));
+        assert!(!ess_max_weight_invariant(&[-0.5, 1.5], 1.0));
+        assert!(!ess_max_weight_invariant(&w, f64::NAN));
+        // Fully degenerate batch: all weights zero, ESS zero, no bound.
+        assert!(ess_max_weight_invariant(&[0.0, 0.0], 0.0));
+        assert!(ess_max_weight_bound(0.0).is_infinite());
+    }
 }
