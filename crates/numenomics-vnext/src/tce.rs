@@ -249,8 +249,19 @@ fn continuation(
     let d = tgt.dim();
     let n_req = cfg.contract.n_req();
     let model = KernelCostModel::prior(d, n_req);
-    let dec = select_width_and_kernel(&cfg.hardware, &cfg.contract, &model).ok();
-    let chains = dec.as_ref().map_or(4, |w| w.width).max(4);
+    let mut dec = select_width_and_kernel(&cfg.hardware, &cfg.contract, &model).ok();
+    // When forcing PooledNuts on the high-D speculative path, never inherit a wide ChEES
+    // batch width (64-128 chains); use the hardware free width capped to [4, 8].
+    let chains = if force_pooled_nuts {
+        let w = dec.as_ref().map_or(4, |w| w.free_width).clamp(4, 8);
+        if let Some(d) = dec.as_mut() {
+            d.kernel = crate::laws::StationaryKernel::PooledNuts;
+            d.width = w;
+        }
+        w
+    } else {
+        dec.as_ref().map_or(4, |w| w.width).max(4)
+    };
     let superchains = (chains / 2).clamp(2, 4);
     let inits: Vec<Vec<f64>> = (0..superchains)
         .map(|k| draws[(k * draws.len()) / superchains].clone())
