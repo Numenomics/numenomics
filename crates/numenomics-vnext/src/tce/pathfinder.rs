@@ -1394,9 +1394,26 @@ pub fn kantorovich_dual_solve(
         .collect();
     let mut psi = vec![0.0; k];
     let (mut obj, mut cell_of, mut cell_mass) = eval_kantorovich_dual(&costs, &p, &nu, &psi);
-    let init_scale = obj.abs().max(1.0);
+    let mut c_min = f64::INFINITY;
+    let mut c_max = f64::NEG_INFINITY;
+    for row in &costs {
+        for &c in row {
+            if c.is_finite() {
+                c_min = c_min.min(c);
+                c_max = c_max.max(c);
+            }
+        }
+    }
+    let cost_span = if c_max.is_finite() && c_min.is_finite() {
+        (c_max - c_min).max(1.0)
+    } else {
+        1.0
+    };
+    let init_scale = cost_span.max(obj.abs()).max(1.0);
     let min_step = f64::EPSILON.sqrt() * init_scale;
-    let max_iters = k * k.max(4);
+    let max_step = 64.0 * init_scale;
+    let max_iters = (k * draws.len()).clamp(64, 512);
+    let mut step_hint = init_scale;
     for _ in 0..max_iters {
         let grad: Vec<f64> = nu
             .iter()
@@ -1407,26 +1424,50 @@ pub fn kantorovich_dual_solve(
         if g2 <= f64::EPSILON {
             break;
         }
-        let mut step = init_scale;
-        let mut accepted = false;
-        while step >= min_step {
-            let mut cand: Vec<f64> = psi.iter().zip(&grad).map(|(p0, g)| p0 + step * g).collect();
+        let g_norm = g2.sqrt();
+        let eval_at = |s: f64| {
+            let mut cand: Vec<f64> = psi.iter().zip(&grad).map(|(p0, g)| p0 + s * g).collect();
             let mean_p = cand.iter().sum::<f64>() / k as f64;
             for v in &mut cand {
                 *v -= mean_p;
             }
             let (c_obj, c_of, c_mass) = eval_kantorovich_dual(&costs, &p, &nu, &cand);
-            if c_obj > obj {
-                psi = cand;
-                obj = c_obj;
-                cell_of = c_of;
-                cell_mass = c_mass;
-                accepted = true;
-                break;
+            (cand, c_obj, c_of, c_mass)
+        };
+        let mut step = (step_hint / g_norm).clamp(min_step, max_step);
+        let mut best: Option<(Vec<f64>, f64, Vec<usize>, Vec<f64>, f64)> = None;
+        let (cand, c_obj, c_of, c_mass) = eval_at(step);
+        if c_obj > obj {
+            best = Some((cand, c_obj, c_of, c_mass, step));
+            // Expand across cell boundaries while the concave dual strictly rises.
+            let mut s_hi = step * 2.0;
+            while s_hi <= max_step {
+                let (c2, o2, of2, m2) = eval_at(s_hi);
+                if o2 > best.as_ref().unwrap().1 {
+                    best = Some((c2, o2, of2, m2, s_hi));
+                    s_hi *= 2.0;
+                } else {
+                    break;
+                }
             }
+        } else {
             step *= 0.5;
+            while step >= min_step {
+                let (c2, o2, of2, m2) = eval_at(step);
+                if o2 > obj {
+                    best = Some((c2, o2, of2, m2, step));
+                    break;
+                }
+                step *= 0.5;
+            }
         }
-        if !accepted {
+        if let Some((b_psi, b_obj, b_of, b_mass, b_step)) = best {
+            psi = b_psi;
+            obj = b_obj;
+            cell_of = b_of;
+            cell_mass = b_mass;
+            step_hint = (b_step * g_norm).clamp(min_step, max_step);
+        } else {
             break;
         }
     }
@@ -1787,6 +1828,33 @@ mod tests {
             "dual did not ascend: {} vs {}",
             res.dual_value,
             obj0
+        );
+    }
+
+    /// S2 regression: heavily imbalanced 2-site cloud (`[-10, 10]`, 18 points near `-10`,
+    /// 2 near `10`) requires potentials near `[-99, 99]` to cross cell boundaries and
+    /// reach exact `[0.5, 0.5]` mass balance (`dual_value ~ 78.92`).
+    #[test]
+    fn kantorovich_dual_solves_heavily_imbalanced_two_sites() {
+        let mut draws: Vec<Vec<f64>> = (0..18).map(|i| vec![-10.0 + 0.01 * f64::from(i)]).collect();
+        draws.push(vec![10.0]);
+        draws.push(vec![10.01]);
+        let weights = vec![1.0 / draws.len() as f64; draws.len()];
+        let centers = vec![vec![-10.0], vec![10.0]];
+        let target_mass = vec![0.5, 0.5];
+        let res = super::kantorovich_dual_solve(&draws, &weights, &centers, &target_mass).unwrap();
+        for (&m, &nu) in res.cell_mass.iter().zip(&target_mass) {
+            assert!(
+                (m - nu).abs() <= 0.05,
+                "imbalanced mass balance failed: got {:?} (dual={})",
+                res.cell_mass,
+                res.dual_value
+            );
+        }
+        assert!(
+            res.dual_value >= 78.0,
+            "expected dual_value >= 78.0, got {}",
+            res.dual_value
         );
     }
 

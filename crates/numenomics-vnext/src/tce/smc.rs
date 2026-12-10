@@ -843,14 +843,6 @@ fn beskos_rescaled_eps(eps: f64, acc_sum: f64, lanes: usize) -> f64 {
     (eps * ratio.sqrt()).clamp(f64::MIN_POSITIVE, QUARTER_PERIOD)
 }
 
-/// Per-lane leapfrogs of moves `k = 2..P` with `moves` transitions each.
-fn rest_leapfrogs(steps_per_lane: usize, stage: u64, eps: f64, moves: usize) -> usize {
-    (2..steps_per_lane)
-        .flat_map(|k| (0..moves).map(move |j| (k, j)))
-        .map(|(k, j)| transition_leapfrogs(stage, steps_per_lane, k, j, eps))
-        .sum()
-}
-
 /// How many transitions each waste-free step runs.
 enum MovePlan<'a> {
     /// Frozen / fixed count.
@@ -957,19 +949,58 @@ fn mutate(
             let acc: f64 = lanes.iter().map(|l| l.last_acc).sum();
             let tuned = beskos_rescaled_eps(eps, acc, n_lanes);
             // One more transition at step `e`: the frozen replay of the stage and the
-            // rest of this pilot stage must both still fit.
+            // rest of this pilot stage must both still fit, using the actual per-move
+            // chart step sizes when `sp.chart_eps` is active.
             let fits = |e: f64| {
-                let replay =
-                    stage_worst_case_evals_with_moves_raw(n_lanes, steps_per_lane, stage, e, r + 1);
-                let pilot = spent
-                    .saturating_add(lanes_x(transition_leapfrogs(
-                        stage,
+                let next_moves = r + 1;
+                let eps_for = |g: usize| {
+                    if sp.chart_eps.is_empty() {
+                        e
+                    } else {
+                        sp.eps_of_move(g)
+                    }
+                };
+                let replay = if sp.chart_eps.is_empty() {
+                    stage_worst_case_evals_with_moves_raw(
+                        n_lanes,
                         steps_per_lane,
-                        1,
-                        r,
+                        stage,
                         e,
-                    )))
-                    .saturating_add(lanes_x(rest_leapfrogs(steps_per_lane, stage, e, r + 1)));
+                        next_moves,
+                    )
+                } else {
+                    let mut per_lane = 0usize;
+                    for k in 1..steps_per_lane {
+                        for j in 0..next_moves {
+                            let g = (k - 1) * next_moves + j;
+                            per_lane = per_lane.saturating_add(transition_leapfrogs(
+                                stage,
+                                steps_per_lane,
+                                k,
+                                j,
+                                eps_for(g),
+                            ));
+                        }
+                    }
+                    lanes_x(per_lane)
+                };
+                let next_tr = transition_leapfrogs(stage, steps_per_lane, 1, r, eps_for(r));
+                let mut rest = 0usize;
+                for k in 2..steps_per_lane {
+                    for j in 0..next_moves {
+                        let g = (k - 1) * next_moves + j;
+                        rest = rest.saturating_add(transition_leapfrogs(
+                            stage,
+                            steps_per_lane,
+                            k,
+                            j,
+                            eps_for(g),
+                        ));
+                    }
+                }
+                let pilot = spent
+                    .saturating_add(lanes_x(next_tr))
+                    .saturating_add(lanes_x(rest));
                 replay <= *budget && pilot <= *hard
             };
             if fits(tuned) {
@@ -1685,6 +1716,47 @@ mod tests {
             "frozen pass evals {} exceeded worst-case {}",
             prod.n_values + prod.n_grads,
             worst
+        );
+    }
+
+    /// S1 regression: under a tight evaluation budget with heterogeneous per-chart step
+    /// sizes, adaptive move selection must account for `chart_eps` so neither the pilot
+    /// nor the admitted frozen ladder exceeds `max_evals`.
+    #[test]
+    fn tight_budget_heterogeneous_charts_never_exceeds_budget() {
+        let target = mixture_target(
+            vec![[-4.0, -4.0], [4.0, 4.0]],
+            vec![0.5, 0.5],
+            vec![0.05, 1.0],
+        );
+        let q0 = MixtureProposal::new(
+            vec![
+                Box::new(GaussianProposal::isotropic(vec![-4.0, -4.0], 0.1)),
+                Box::new(GaussianProposal::isotropic(vec![4.0, 4.0], 1.2)),
+            ],
+            &[0.5, 0.5],
+        )
+        .unwrap();
+        let s = SmcSettings {
+            lanes: 16,
+            steps_per_lane: 4,
+            cess_fraction: 0.7,
+            seed: 7,
+            max_evals: 4_000,
+        };
+        let (ladder, pilot) = super::smc_pass(&target, &q0, &s, None, 0);
+        let worst = super::frozen_pass_worst_case_evals(&s, &ladder);
+        assert!(
+            pilot.n_values + pilot.n_grads <= s.max_evals,
+            "pilot evals {} exceeded budget {}",
+            pilot.n_values + pilot.n_grads,
+            s.max_evals
+        );
+        assert!(
+            worst <= s.max_evals,
+            "admitted frozen ladder worst-case {} exceeded budget {}",
+            worst,
+            s.max_evals
         );
     }
 }
