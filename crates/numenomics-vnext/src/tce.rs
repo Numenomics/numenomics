@@ -69,7 +69,7 @@ use crate::num::{logsumexp, mean, norm_quantile, normalize_log_weights, variance
 use crate::sampling::{self, StreamTag};
 use crate::state_graph::{GlsSolution, MbarSolution, StateGraph, mbar};
 use crate::target::{Counted, EvalCounter, Target, TargetEvaluator, TransformedTarget};
-use crate::tce::coupled::{CoupledConfig, CoupledResult, run_coupled};
+use crate::tce::coupled::{CoupledConfig, CoupledResult, run_coupled, run_coupled_with_map};
 use crate::tce::hmc::{Metric, QUARTER_PERIOD};
 use crate::tce::pathfinder::{
     MultipathReference, PARETO_K_FINITE_VAR, PathfinderConfig, PathfinderResult, multipath_basins,
@@ -307,6 +307,23 @@ fn fit_candidate_transform(
 /// untransformed identity map at confidence level `1 - alpha` (or strictly improves
 /// Half-B ESS without increasing `k_hat`).
 fn transform_beats_identity(half_b_z: &IsRun, half_b_id: &IsRun, alpha: f64) -> bool {
+    let n_fin_z = half_b_z
+        .log_weights
+        .iter()
+        .filter(|v| v.is_finite())
+        .count();
+    let n_fin_id = half_b_id
+        .log_weights
+        .iter()
+        .filter(|v| v.is_finite())
+        .count();
+    let len_z = half_b_z.log_weights.len();
+    let len_id = half_b_id.log_weights.len();
+    // Never accept a candidate that degrades finite-weight coverage (e.g. mostly -inf
+    // weights with a few equal finite weights producing artificially zero variance).
+    if n_fin_z < 2 || n_fin_z.saturating_mul(len_id) < n_fin_id.saturating_mul(len_z) {
+        return false;
+    }
     let var_and_sq = |lw: &[f64]| -> (f64, Vec<f64>) {
         let fin: Vec<f64> = lw.iter().copied().filter(|v| v.is_finite()).collect();
         if fin.len() < 2 {
@@ -1063,7 +1080,12 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                         && out.convergence.nested_rhat <= 1.02
                 };
             if agree {
+                let mut out = out;
                 let (draws_theta, mean_v, var_v) = if let Some(t_tgt) = &frozen_tgt {
+                    pilot_is.draws = t_tgt.push_forward_batch(&pilot_is.draws);
+                    for chain in &mut out.chains {
+                        *chain = t_tgt.push_forward_batch(chain);
+                    }
                     let pushed = t_tgt.push_forward_batch(&pooled);
                     let (m, v) = moments(&pushed);
                     (pushed, m, v)
@@ -1325,7 +1347,11 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             .max(1);
         let lag = (k / 2).max(1);
         let ccfg = CoupledConfig::from_kernel(eps, n_steps, metric, lag, k, n_pairs, seed ^ 0xC1);
-        let res = run_coupled(active_tgt, q0.as_ref(), &ccfg);
+        let res = if let Some(t_tgt) = &frozen_tgt {
+            run_coupled_with_map(active_tgt, q0.as_ref(), &ccfg, |z| t_tgt.push_forward(z))
+        } else {
+            run_coupled(active_tgt, q0.as_ref(), &ccfg)
+        };
         completed &= res.complete();
         coupled = Some(res);
     }
@@ -1387,6 +1413,26 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     }
     if let Some(t_tgt) = &frozen_tgt {
         draws = t_tgt.push_forward_batch(&draws);
+        pilot_is.draws = t_tgt.push_forward_batch(&pilot_is.draws);
+        if let Some(prod) = &mut production_is {
+            prod.draws = t_tgt.push_forward_batch(&prod.draws);
+        }
+        for run in &mut smc_runs {
+            for p in &mut run.particles {
+                p.x = t_tgt.push_forward(&p.x);
+            }
+        }
+        if let Some(st) = &mut stationary {
+            for chain in &mut st.chains {
+                *chain = t_tgt.push_forward_batch(chain);
+            }
+        }
+        if let Some(cp) = &mut coupled {
+            for st in &mut cp.states {
+                st.x.x = t_tgt.push_forward(&st.x.x);
+                st.y.x = t_tgt.push_forward(&st.y.x);
+            }
+        }
     }
     let (mean_v, var_v) = match &stationary {
         Some(s) if frozen_tgt.is_none() && readout == Readout::Stationary && s.rb.n > 0 => {
@@ -2117,5 +2163,67 @@ mod tests {
             out_f.var[0]
         );
         let _ = (&banana as &dyn Target).dim();
+    }
+
+    /// S3 regression: a candidate with mostly `-inf` weights and two equal finite weights
+    /// has zero variance over its finite subset, yet must NOT beat a healthy identity batch.
+    #[test]
+    fn transform_gate_rejects_collapsed_finite_coverage() {
+        use super::{IsRun, transform_beats_identity};
+        let make_run = |lw: Vec<f64>, ess: f64| IsRun {
+            draws: vec![vec![0.0]; lw.len()],
+            log_weights: lw,
+            log_z: 0.0,
+            log_z_se: 0.0,
+            ess,
+        };
+        let mut collapsed_lw = vec![f64::NEG_INFINITY; 100];
+        collapsed_lw[0] = -1.0;
+        collapsed_lw[1] = -1.0;
+        let collapsed = make_run(collapsed_lw, 2.0);
+        let healthy_lw: Vec<f64> = (0..100).map(|i| -0.05 * f64::from(i % 5)).collect();
+        let healthy = make_run(healthy_lw, 85.0);
+        assert!(
+            !transform_beats_identity(&collapsed, &healthy, 0.05),
+            "candidate with 2/100 finite weights must not beat healthy identity"
+        );
+    }
+
+    /// S1 regression: coupled T0 on a transformed target accumulates `T(z)` and `T(z)^2`
+    /// inside the chain sums rather than estimating `E[z]` or transforming `E[z]` post-hoc.
+    #[test]
+    fn coupled_with_nonlinear_map_recovers_pushforward_mean() {
+        use crate::target::Target;
+        use crate::tce::coupled::{CoupledConfig, run_coupled_with_map};
+        use crate::tce::hmc::Metric;
+        use crate::tce::proposal::GaussianProposal;
+
+        struct StdNorm;
+        impl Target for StdNorm {
+            fn dim(&self) -> usize {
+                1
+            }
+            fn log_density(&self, z: &[f64]) -> f64 {
+                -0.5 * z[0] * z[0]
+            }
+            fn log_density_grad(&self, z: &[f64], g: &mut [f64]) -> f64 {
+                g[0] = -z[0];
+                -0.5 * z[0] * z[0]
+            }
+        }
+
+        // Standard normal z ~ N(0, 1); nonlinear pushforward T(z) = [z, z^2 + 3].
+        // E[z] = 0, E[T(z)] = [0, 4] (whereas T(E[z]) = [0, 3] and E[z] = [0, 0]).
+        let q0 = GaussianProposal::isotropic(vec![0.0], 1.0);
+        let cfg = CoupledConfig::from_kernel(0.4, 4, Metric::identity(1), 1, 2, 48, 99);
+        let res = run_coupled_with_map(&StdNorm, &q0, &cfg, |z| vec![z[0], z[0] * z[0] + 3.0]);
+        assert!(res.complete(), "coupled pairs should meet");
+        assert_eq!(res.mean.len(), 2);
+        assert!(res.mean[0].abs() < 0.25, "E[z] = {}", res.mean[0]);
+        assert!(
+            (res.mean[1] - 4.0).abs() < 0.35,
+            "E[z^2 + 3] should be ~4.0, got {}",
+            res.mean[1]
+        );
     }
 }
