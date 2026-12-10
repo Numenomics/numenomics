@@ -1106,10 +1106,24 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         let gls_se = gls
             .as_ref()
             .map_or(0.0, |s| s.se.get(t).copied().unwrap_or(0.0));
-        let draws: Vec<Vec<f64>> = smc_runs
+        let mut draws: Vec<Vec<f64>> = smc_runs
             .iter()
             .flat_map(|r| r.particles.iter().map(|p| p.x.clone()))
             .collect();
+        // Chart-stratified resampling orders particles by chart and island; a deterministic
+        // Fisher-Yates permutation preserves the exact multiset while ensuring any prefix is
+        // representative across all islands and charts.
+        let mut shuffle_rng = sampling::stream(
+            seed,
+            PhaseDomain::Resampling,
+            0,
+            StreamTag::Resample,
+            u64::MAX,
+        );
+        for i in (1..draws.len()).rev() {
+            let j = (shuffle_rng.next_u64() as usize) % (i + 1);
+            draws.swap(i, j);
+        }
         // Mode membership is fixed along a waste-free chain: one unit per resampled ancestor.
         n_eff_ensemble = (lanes * smc_runs.len()) as f64;
         (log_z, island_se.max(gls_se), draws)
@@ -1204,10 +1218,16 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     if let Some(s) = &stationary {
         let pooled = s.pooled();
         if !pooled.is_empty() {
-            // Convergence first: with ESS >= n_req the consistency test has power (stuck
+            // Convergence first: with ESS >= n_req (or converged at least to the ensemble's
+            // own effective size `n_eff_ensemble`), the consistency test has power (stuck
             // chains have a bulk ESS of a few units, so their wide error bar would "agree").
+            let ens_n = n_eff_ensemble.ceil().max(1.0) as usize;
+            let ensemble_met = !s.trapped
+                && n_eff_ensemble > 0.0
+                && s.convergence.ess_bulk >= n_eff_ensemble
+                && s.convergence.nested_rhat <= crate::laws::target_rhat(ens_n);
             let agree = ensemble_valid
-                && s.converged
+                && (s.converged || ensemble_met)
                 && moments_agree(
                     &draws,
                     n_eff_ensemble,
@@ -1222,8 +1242,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 agree,
                 converged: s.converged,
                 ess: s.convergence.ess_bulk,
-                basins_known: multi.is_some(),
-                trapped: multi.is_some_and(|b| chains_drop_ensemble_basin(&pooled, &draws, b)),
+                basins_known: basins.is_some(),
+                trapped: s.trapped
+                    || multi.is_some_and(|b| chains_drop_ensemble_basin(&pooled, &draws, b)),
             };
             if stationary_replaces_ensemble(
                 ensemble_valid,
