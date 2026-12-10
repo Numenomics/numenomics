@@ -28,6 +28,29 @@ pub fn kish_ess(w: &[f64]) -> f64 {
     if s2 > 0.0 { 1.0 / s2 } else { 0.0 }
 }
 
+/// Empirical `chi^2(pi || q)` of `N` normalized importance weights,
+/// `N sum_n w_n^2 - 1 = N / ESS_Kish - 1` (zero extra evaluations; the plug-in estimate of
+/// `E_q[(pi / q)^2] / Z^2 - 1`). `+inf` when no weight is positive.
+pub fn chi2_hat(w: &[f64]) -> f64 {
+    let ess = kish_ess(w);
+    if ess > 0.0 {
+        (w.len() as f64 / ess - 1.0).max(0.0)
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// `TV <= sqrt(chi^2) / 2` (from `TV <= sqrt(KL / 2)` and `KL <= ln(1 + chi^2) <= chi^2`),
+/// capped at the vacuous `1` (also for `NaN`); rounding-negative inputs map to `0`. Applied
+/// to [`chi2_hat`] this is an *empirical* diagnostic, to a certified `chi^2` bound a
+/// population certificate ([`crate::tce::proposal::DominationCertificate::tv_upper`]).
+pub fn tv_from_chi2(chi2: f64) -> f64 {
+    if chi2.is_nan() {
+        return 1.0;
+    }
+    (0.5 * chi2.max(0.0).sqrt()).min(1.0)
+}
+
 /// Conditional ESS of incremental log-weights `dl` under normalized previous weights `w`:
 /// `(sum w_n e^{dl_n})^2 / sum w_n e^{2 dl_n}` (Zhou, Johansen & Aston 2016), in `[0, N]`
 /// when multiplied by `N` — returned here as the **fraction** in `[0, 1]`.

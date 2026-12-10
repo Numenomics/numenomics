@@ -5,7 +5,10 @@
 //!
 //! 1. **Reference** `q0`: multi-path Pathfinder ([`PATHFINDER_PATHS`] overdispersed paths,
 //!    one Gaussian per distinct basin) plus the defensive `t_3` on their hull (weight
-//!    `alpha`), or a caller-supplied normalized proposal.
+//!    `alpha`), or a caller-supplied normalized proposal. With several basins, half of the
+//!    pilot batch reweights the basin weights by the monotone second-moment update
+//!    (`#12`, [`pathfinder::second_moment_reweight`]); the other half (fresh streams)
+//!    selects the depth under the reweighted reference, and production stays fresh.
 //! 2. **Depth law**: a pilot Depth-1 IS pass measures the thermodynamic length
 //!    `Lambda ~ sd_q0(ln w)`; [`optimal_tempering_step`] returns `T`. `T = 0` keeps Depth-1
 //!    IS (unless the Pareto `k_hat` gate fails) and reports a **fresh** production batch
@@ -55,8 +58,11 @@ use crate::state_graph::{GlsSolution, MbarSolution, StateGraph, mbar};
 use crate::target::{Counted, EvalCounter, Target};
 use crate::tce::coupled::{CoupledConfig, CoupledResult, run_coupled};
 use crate::tce::hmc::{Metric, QUARTER_PERIOD};
-use crate::tce::pathfinder::{PathfinderConfig, PathfinderResult, multipath_basins};
-use crate::tce::proposal::Proposal;
+use crate::tce::pathfinder::{
+    MultipathReference, PathfinderConfig, PathfinderResult, multipath_basins,
+    second_moment_reweight,
+};
+use crate::tce::proposal::{DominationCertificate, Proposal};
 use crate::tce::smc::{
     IsRun, SmcRun, SmcSettings, StageParams, depth1_is, depth1_is_in, frozen_pass_worst_case_evals,
     smc_pass,
@@ -195,6 +201,16 @@ pub struct TceOutput {
     pub fast_path: bool,
     /// Deterministic worst-case evaluations of one frozen island (`F-11`; `0` at depth 0).
     pub island_worst_case_evals: usize,
+    /// Basin-mixture weights after second-moment reweighting by pilot half A (`None` when
+    /// no reweighting happened: caller `q0`, a single basin, or a degenerate pilot).
+    pub basin_weights: Option<Vec<f64>>,
+    /// Population overlap certificate of the reference (`ESS` floor, `TV` / `KL` bounds)
+    /// from a caller-certified domination constant; compare with the empirical
+    /// [`IsRun::chi2_hat`] / [`IsRun::tv_hat`] of the batches.
+    pub reference_certificate: Option<DominationCertificate>,
+    /// Certified KL price `-ln(1 - lambda)` of the reference's defensive tail
+    /// ([`proposal::defensive_kl_upper`]); `None` without a defensive component.
+    pub defensive_kl_upper: Option<f64>,
 }
 
 /// Waste-free chain length `P` (Dau & Chopin 2022): `N = M P` particles from `M` resampled
@@ -214,16 +230,24 @@ pub const ISLANDS: usize = 2;
 /// Stream tag of the importance-resampled pilot batch (fast-path seeds and reference).
 const PILOT_RESAMPLE_TAG: u64 = 0x5049_4C54;
 
+/// Seed tag of pilot half B (depth selection under the reweighted reference): disjoint
+/// substreams from pilot half A (which reweights the basins) and from production.
+const PILOT_SPLIT_TAG: u64 = 0x5350_4C42;
+
+/// The TCE reference before its pilot: the caller's proposal, or the multi-path
+/// Pathfinder mixture (still reweightable) with its basins.
+enum Reference {
+    Caller(Arc<dyn Proposal>),
+    Multipath(MultipathReference),
+}
+
 /// Build the reference `q0`: the caller's, or the multi-path Pathfinder defensive mixture
 /// together with its basins.
-fn reference(
-    target: &dyn Target,
-    cfg: &TceConfig,
-) -> Result<(Arc<dyn Proposal>, Option<Vec<PathfinderResult>>), VNextError> {
+fn reference(target: &dyn Target, cfg: &TceConfig) -> Result<Reference, VNextError> {
     if let Some(q) = &cfg.q0 {
-        return Ok((Arc::clone(q), None));
+        return Ok(Reference::Caller(Arc::clone(q)));
     }
-    let r = multipath_basins(
+    multipath_basins(
         target,
         cfg.init.as_deref(),
         &PathfinderConfig {
@@ -233,9 +257,59 @@ fn reference(
         },
         PATHFINDER_PATHS,
         cfg.contract.alpha,
-    )?;
-    let q: Arc<dyn Proposal> = Arc::new(r.mixture);
-    Ok((q, Some(r.basins)))
+    )
+    .map(Reference::Multipath)
+}
+
+/// Pilot Depth-1 IS of `n` draws, with second-moment basin reweighting of a multi-basin
+/// Pathfinder mixture (`#12`), split so no reported estimate is conditioned on the pilot
+/// (`F-11`):
+///
+/// * **half A** (`n / 2` pilot draws under `q0`) reweights the basins,
+///   `q0 -> q0^+` ([`second_moment_reweight`], proposal evaluations only);
+/// * **half B** (the rest, fresh pilot substreams under `q0^+`) is the returned pilot that
+///   selects the depth;
+/// * production (IS batch or frozen SMC islands) then draws fresh from `q0^+`.
+///
+/// Conditional on half A, `q0^+` is a fixed normalized proposal and production never
+/// sees half B's weights, so its `Z` estimate stays unbiased. Same total pilot cost as the
+/// unsplit pilot. A caller `q0` or a single basin (nothing to reweight) keeps the plain
+/// pilot. Returns `q0^+`, the pilot and the reweighted basin weights (if any).
+fn reweighted_pilot(
+    tgt: &dyn Target,
+    reference: Reference,
+    n: usize,
+    seed: u64,
+) -> (
+    Arc<dyn Proposal>,
+    Option<Vec<PathfinderResult>>,
+    IsRun,
+    Option<Vec<f64>>,
+) {
+    let (mut mixture, basins) = match reference {
+        Reference::Caller(q) => {
+            let pilot = depth1_is_in(tgt, q.as_ref(), n, seed, PhaseDomain::Pilot);
+            return (q, None, pilot, None);
+        }
+        Reference::Multipath(r) if r.mixture.core_components().len() < 2 => {
+            let pilot = depth1_is_in(tgt, &r.mixture, n, seed, PhaseDomain::Pilot);
+            return (Arc::new(r.mixture), Some(r.basins), pilot, None);
+        }
+        Reference::Multipath(r) => (r.mixture, r.basins),
+    };
+    let n_a = n / 2;
+    let half_a = depth1_is_in(tgt, &mixture, n_a, seed, PhaseDomain::Pilot);
+    let new_w = second_moment_reweight(&mixture, &half_a.draws, &half_a.log_weights)
+        .filter(|w| mixture.set_weights(w).is_ok());
+    let q0: Arc<dyn Proposal> = Arc::new(mixture);
+    let half_b = depth1_is_in(
+        tgt,
+        q0.as_ref(),
+        n - n_a,
+        seed ^ PILOT_SPLIT_TAG,
+        PhaseDomain::Pilot,
+    );
+    (q0, Some(basins), half_b, new_w)
 }
 
 /// Stationary continuation from `draws` under the free-width kernel law.
@@ -520,9 +594,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let d = target.dim();
     let n_req = cfg.contract.n_req();
     let seed = cfg.contract.seed;
-    let (q0, basins) = reference(&tgt, cfg)?;
-    let n_basins = basins.as_ref().map(Vec::len);
-    let multimodal = n_basins.is_some_and(|k| k >= 2);
+    let reference = reference(&tgt, cfg)?;
 
     // Waste-free layout N = M P >= n_req: short chains, many ancestors (at least one lane
     // per free parallel slot). See [`WASTE_FREE_STEPS`]. With several located basins the
@@ -536,8 +608,14 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let mut lanes = n_req.div_ceil(steps_per_lane).max(w_free).max(2);
     let mut n_particles = lanes * steps_per_lane;
 
-    // Pilot Depth-1 IS: selects the depth only (its weights never enter a reported estimate).
-    let pilot_is = depth1_is_in(&tgt, q0.as_ref(), n_particles, seed, PhaseDomain::Pilot);
+    // Pilot Depth-1 IS: selects the depth only (its weights never enter a reported
+    // estimate); with several basins, half of it first reweights the reference.
+    let (q0, basins, pilot_is, basin_weights) =
+        reweighted_pilot(&tgt, reference, n_particles, seed);
+    let n_basins = basins.as_ref().map(Vec::len);
+    let multimodal = n_basins.is_some_and(|k| k >= 2);
+    let reference_certificate = q0.domination_certificate();
+    let defensive_kl_upper = q0.defensive_weight().map(proposal::defensive_kl_upper);
     let finite: Vec<f64> = pilot_is
         .log_weights
         .iter()
@@ -700,6 +778,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     n_basins,
                     fast_path: true,
                     island_worst_case_evals: 0,
+                    basin_weights,
+                    reference_certificate,
+                    defensive_kl_upper,
                 });
             }
             // Not verified: run the full ensemble path and check these chains against it.
@@ -972,6 +1053,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         n_basins,
         fast_path: false,
         island_worst_case_evals,
+        basin_weights,
+        reference_certificate,
+        defensive_kl_upper,
     })
 }
 
@@ -1125,5 +1209,83 @@ mod tests {
         let a = make(200, 0.0);
         assert!(moments_agree(&a, 200.0, &make(200, 1e-11), 200.0, 0.05, 34));
         assert!(!moments_agree(&a, 200.0, &make(200, 1e-8), 200.0, 0.05, 34));
+    }
+
+    /// `#12` / `F-11`: the split pilot reweights the basins on half A, selects on fresh
+    /// half-B streams, and a fresh production batch under the reweighted `q0^+` stays an
+    /// unbiased `Z` estimator even though `q0^+` depends on the pilot.
+    #[test]
+    fn split_pilot_reweighting_keeps_production_unbiased() {
+        use super::{Reference, reweighted_pilot};
+        use crate::num::{HALF_LN_2PI, logsumexp};
+        use crate::target::FnTarget;
+        use crate::tce::pathfinder::{MultipathReference, PathfinderResult};
+        use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal, StudentTProposal};
+        use crate::tce::smc::depth1_is;
+
+        // pi = Z [0.8 N(-3, 1) + 0.2 N(3, 0.5^2)], Z = e^{1/2}.
+        let lp = |x: &[f64]| {
+            let a = 0.8_f64.ln() - 0.5 * (x[0] + 3.0).powi(2);
+            let b = 0.2_f64.ln() - 2.0 * (x[0] - 3.0).powi(2) - 0.5_f64.ln();
+            0.5 + logsumexp(&[a, b]) - HALF_LN_2PI
+        };
+        let t = FnTarget::new(1, lp, move |x: &[f64], g: &mut [f64]| {
+            g[0] = 0.0;
+            lp(x)
+        });
+        let basin = |m: f64, s: f64| PathfinderResult {
+            q: GaussianProposal::isotropic(vec![m], s),
+            elbo: 0.0,
+            mode: vec![m],
+            iterations: 0,
+            n_evals: 0,
+        };
+        let make_ref = || {
+            let basins = vec![basin(-3.0, 1.2), basin(3.0, 0.7)];
+            let comps: Vec<Box<dyn Proposal>> = basins
+                .iter()
+                .map(|b| Box::new(b.q.clone()) as Box<dyn Proposal>)
+                .collect();
+            let tail = StudentTProposal::new(GaussianProposal::isotropic(vec![0.0], 3.5), 3.0);
+            Reference::Multipath(MultipathReference {
+                mixture: MixtureProposal::defensive_mixture(
+                    comps,
+                    &[0.5, 0.5],
+                    Box::new(tail),
+                    0.05,
+                )
+                .unwrap(),
+                basins,
+            })
+        };
+        let (n, reps) = (64usize, 300u64);
+        let mut zs = Vec::new();
+        let mut moved = 0;
+        for seed in 0..reps {
+            let (q0, basins, pilot, w) = reweighted_pilot(&t, make_ref(), n, seed);
+            assert_eq!(basins.map(|b| b.len()), Some(2));
+            assert_eq!(pilot.draws.len(), n - n / 2);
+            if let Some(w) = w {
+                moved += 1;
+                assert!((w[2] - 0.05).abs() < 1e-12, "defensive weight is fixed");
+                assert!(
+                    q0.defensive_weight()
+                        .is_some_and(|l| (l - 0.05).abs() < 1e-12)
+                );
+            }
+            let prod = depth1_is(&t, q0.as_ref(), n, seed);
+            assert!(prod.draws.iter().all(|x| !pilot.draws.contains(x)));
+            zs.push(prod.log_z.exp());
+        }
+        assert_eq!(moved, reps, "every pilot reweights two basins");
+        let m = super::mean(&zs);
+        let se = (super::variance(&zs) / reps as f64).sqrt();
+        let z = 0.5_f64.exp();
+        assert!((m - z).abs() < 4.0 * se, "E[Z_hat] = {m} +- {se} vs {z}");
+        // A caller q0 keeps the plain, unsplit pilot.
+        let caller: std::sync::Arc<dyn Proposal> =
+            std::sync::Arc::new(GaussianProposal::isotropic(vec![0.0], 3.0));
+        let (_, b, pilot, w) = reweighted_pilot(&t, Reference::Caller(caller), n, 1);
+        assert!(b.is_none() && w.is_none() && pilot.draws.len() == n);
     }
 }
