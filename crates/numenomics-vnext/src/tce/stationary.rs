@@ -45,7 +45,7 @@
 use numenomics_algo::mams::{MamsConfig, run_mams_chain};
 use numenomics_algo::nuts::{
     LowRankDiagMetric, MetricAdaptation, NutsChainOutput, NutsConfig, PooledChainState,
-    SlowWindowAction, adjust_step_size_after_metric_update, build_pooled_warmup_windows,
+    SlowWindowAction, SpdBlock, adjust_step_size_after_metric_update, build_pooled_warmup_windows,
     init_pooled_chain, pool_metric_across_chains, pooled_warmup_bounds, run_pooled_production,
     run_pooled_warmup_window,
 };
@@ -1016,6 +1016,79 @@ fn soa_batch(
     Some((out.n_divergent, out.external_evals))
 }
 
+/// Convert a vNext [`Metric`] into a [`LowRankDiagMetric`] without discarding dense
+/// off-diagonal covariance structure when available and well-conditioned.
+fn metric_to_low_rank_diag(m: &Metric, d: usize) -> Option<LowRankDiagMetric> {
+    let diag_var = m.diag_variances();
+    if diag_var.len() != d || d == 0 {
+        return None;
+    }
+    match m {
+        Metric::Dense(l) if l.len() == d * d => {
+            if !l.iter().all(|v| v.is_finite())
+                || !diag_var.iter().all(|&v| v.is_finite() && v > 1e-12)
+            {
+                return Some(LowRankDiagMetric::diagonal(&diag_var));
+            }
+            if (2..=12).contains(&d)
+                && let Some(blk) = SpdBlock::from_lower_cholesky((0..d).collect(), l)
+            {
+                return Some(LowRankDiagMetric::from_parts_with_blocks(
+                    &vec![1.0; d],
+                    vec![blk],
+                    Vec::new(),
+                    &[],
+                ));
+            }
+            // For d > 12 (or 1D), preserve the top spectral directions of the
+            // diagonal-whitened correlation matrix R = D^{-1/2} (L L^T) D^{-1/2}.
+            let inv_sd: Vec<f64> = diag_var.iter().map(|&v| v.sqrt().recip()).collect();
+            let mut corr = vec![0.0; d * d];
+            for i in 0..d {
+                for j in 0..=i {
+                    let mut dot = 0.0;
+                    for k in 0..=j {
+                        dot += l[i * d + k] * l[j * d + k];
+                    }
+                    let c = dot * inv_sd[i] * inv_sd[j];
+                    corr[i * d + j] = c;
+                    corr[j * d + i] = c;
+                }
+            }
+            let (vals, vecs) = crate::linalg::sym_eig(&corr, d);
+            let mut order: Vec<usize> = (0..d)
+                .filter(|&k| vals[k].is_finite() && vals[k] > 0.0)
+                .collect();
+            order.sort_by(|&a, &b| {
+                vals[b]
+                    .clamp(0.05, 20.0)
+                    .ln()
+                    .abs()
+                    .total_cmp(&vals[a].clamp(0.05, 20.0).ln().abs())
+            });
+            let mut basis = Vec::new();
+            let mut eig_delta = Vec::new();
+            for &k in order.iter().take(16) {
+                let lam = vals[k].clamp(0.05, 20.0);
+                if (lam - 1.0).abs() <= 1e-6 {
+                    continue;
+                }
+                let u: Vec<f64> = (0..d).map(|r| vecs[r * d + k]).collect();
+                if u.iter().all(|v| v.is_finite()) {
+                    basis.push(u);
+                    eig_delta.push(lam - 1.0);
+                }
+            }
+            if basis.is_empty() {
+                Some(LowRankDiagMetric::diagonal(&diag_var))
+            } else {
+                Some(LowRankDiagMetric::from_parts(&diag_var, basis, &eig_delta))
+            }
+        }
+        Metric::Diag(_) | Metric::Dense(_) => Some(LowRankDiagMetric::diagonal(&diag_var)),
+    }
+}
+
 // ---------------------------------------------------------------- pooled BdLr-NUTS
 
 #[allow(clippy::too_many_lines)]
@@ -1038,11 +1111,13 @@ fn run_nuts(
             .map_err(VNextError::from)
     });
     let mut states: Vec<PooledChainState> = inits.into_iter().collect::<Result<_, _>>()?;
-    let (mut metric, has_init_metric) = match &cfg.init_metric {
-        Some(m) if m.diag_variances().len() == d => {
-            (LowRankDiagMetric::diagonal(&m.diag_variances()), true)
-        }
-        _ => (LowRankDiagMetric::diagonal(&vec![1.0; d]), false),
+    let (mut metric, has_init_metric) = match cfg
+        .init_metric
+        .as_ref()
+        .and_then(|m| metric_to_low_rank_diag(m, d))
+    {
+        Some(m) => (m, true),
+        None => (LowRankDiagMetric::diagonal(&vec![1.0; d]), false),
     };
     if has_init_metric {
         run_all(&mut states, |st| {
@@ -1572,5 +1647,45 @@ mod tests {
             switches as f64 > 0.25 * nf,
             "expected frequent cross-mode jumps, got {switches}"
         );
+    }
+
+    #[test]
+    fn dense_metric_is_preserved_in_low_rank_diag_for_small_and_large_d() {
+        use super::metric_to_low_rank_diag;
+        use crate::tce::hmc::Metric;
+
+        // d = 3 (<= 12): exact SpdBlock preservation of M^{-1} = L L^T.
+        let l3 = vec![
+            1.2, 0.0, 0.0, //
+            0.7, 0.9, 0.0, //
+            -0.4, 0.5, 1.1,
+        ];
+        let m3 = Metric::Dense(l3.clone());
+        let lr3 = metric_to_low_rank_diag(&m3, 3).unwrap();
+        assert_eq!(lr3.num_blocks(), 1);
+        let p = [1.0, -0.5, 0.25];
+        let mut out_lr = [0.0; 3];
+        lr3.apply_inv_mass(&p, &mut out_lr);
+        let out_m3 = m3.velocity(&p);
+        for (a, b) in out_lr.iter().zip(&out_m3) {
+            assert!((a - b).abs() < 1e-10, "3D dense mismatch: {a} vs {b}");
+        }
+
+        // d = 16 (> 12): spectral low-rank preservation of correlated covariance.
+        let d = 16;
+        let mut l16 = vec![0.0; d * d];
+        for i in 0..d {
+            l16[i * d + i] = 1.0;
+            if i > 0 {
+                l16[i * d] = 0.6;
+            }
+        }
+        let m16 = Metric::Dense(l16);
+        let lr16 = metric_to_low_rank_diag(&m16, d).unwrap();
+        assert!(
+            !lr16.is_diagonal(),
+            "d=16 correlated metric should retain low-rank directions"
+        );
+        assert!(lr16.rank() > 0);
     }
 }
