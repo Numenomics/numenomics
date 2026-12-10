@@ -511,27 +511,42 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         .filter(|b| b.len() == 1)
         .map(|b| Metric::Dense(b[0].q.chol.clone()));
 
-    // Unimodal T2 fast path: only draws are requested, one basin was located, pilot IS
-    // has finite-variance / reliable overlap (`pilot_k_hat < 0.7`), and the depth law asks
-    // for tempering (depth 0 is already a single cheap IS batch).
-    let fast_eligible = cfg.contract.target_tier == RequestedTier::T2
+    // Unimodal T2 fast path: only draws are requested, one basin was located, and the
+    // depth law asks for tempering (depth 0 is already a single cheap IS batch).
+    //
+    // When `pilot_k_hat < 0.7`, the pilot IS batch has finite variance and verifies the
+    // stationary chains via `moments_agree`. In higher dimensions (`d >= 12`), a small
+    // 100-particle IS batch from a finite-history BFGS Gaussian routinely has
+    // `pilot_k_hat >= 0.7` even on clean log-concave unimodal posteriors (e.g. 26-D GLMs),
+    // so we allow speculative `PooledNuts` seeded directly from the single Pathfinder basin
+    // and accept only when all chains converge cleanly with zero divergences.
+    let unimodal_t2 = cfg.contract.target_tier == RequestedTier::T2
         && cfg.q0.is_none()
         && !cfg.require_evidence
         && !cfg.coupled
         && cfg.force_depth.is_none()
         && cfg.stationary
         && n_basins == Some(1)
-        && matches!(pilot_k_hat, Some(k) if k < 0.7)
         && depth >= 1;
+    let pilot_reliable = matches!(pilot_k_hat, Some(k) if k < 0.7);
+    let high_d_unimodal_fast = unimodal_t2 && !pilot_reliable && d >= 12;
+    let fast_eligible = (unimodal_t2 && pilot_reliable) || high_d_unimodal_fast;
     let mut stationary = None;
     let mut width = None;
     if fast_eligible {
-        let pilot_draws = resample_draws(
-            &pilot_is.draws,
-            &pilot_is.log_weights,
-            n_particles,
-            seed ^ PILOT_RESAMPLE_TAG,
-        );
+        let pilot_draws = if pilot_reliable {
+            resample_draws(
+                &pilot_is.draws,
+                &pilot_is.log_weights,
+                n_particles,
+                seed ^ PILOT_RESAMPLE_TAG,
+            )
+        } else if let Some(b0) = basins.as_ref().and_then(|b| b.first()) {
+            let mut rng = sampling::stream(seed, PhaseDomain::Pilot, 0, StreamTag::Proposal, 77);
+            (0..n_particles).map(|_| b0.q.sample(&mut rng)).collect()
+        } else {
+            Vec::new()
+        };
         // A failed speculative continuation (e.g. no finite chain start) simply falls
         // back to the full ensemble path.
         if !pilot_draws.is_empty()
@@ -547,18 +562,27 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             counter.add_grads(out.external_evals);
             width = dec;
             let pooled = out.pooled();
-            // Unimodal pilot agreement: converged chains must reproduce the pilot IS
-            // ensemble (a secondary mode the reference's tail component reached would
-            // show up as a moment mismatch).
-            let agree = out.converged
-                && moments_agree(
-                    &pilot_draws,
-                    pilot_is.ess,
-                    &pooled,
-                    out.convergence.ess_bulk,
-                    cfg.contract.alpha,
-                    seed,
-                );
+            let agree = if pilot_reliable {
+                // Unimodal pilot agreement: converged chains must reproduce the pilot IS
+                // ensemble (a secondary mode the reference's tail component reached would
+                // show up as a moment mismatch).
+                out.converged
+                    && moments_agree(
+                        &pilot_draws,
+                        pilot_is.ess,
+                        &pooled,
+                        out.convergence.ess_bulk,
+                        cfg.contract.alpha,
+                        seed,
+                    )
+            } else {
+                // High-D unimodal fast path: require clean zero-divergence convergence across
+                // all pooled chains; any divergence or R-hat failure falls through to SMC.
+                out.converged
+                    && out.n_divergent == 0
+                    && out.convergence.split_rhat <= 1.02
+                    && out.convergence.nested_rhat <= 1.02
+            };
             if agree {
                 let (mean_v, var_v) = if out.rb.n > 0 {
                     (out.rb.mean(), out.rb.var())

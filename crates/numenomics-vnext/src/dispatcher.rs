@@ -603,7 +603,11 @@ fn tce_result(
                     s.kernel,
                     s.convergence.nested_rhat,
                     if out.fast_path {
-                        "single-basin pilot IS"
+                        if out.pilot_k_hat.is_some_and(|k| k < 0.7) {
+                            "single-basin pilot IS"
+                        } else {
+                            "single-basin Pathfinder (zero-divergence pooled chains)"
+                        }
                     } else if out.production_is.is_some() {
                         "IS"
                     } else {

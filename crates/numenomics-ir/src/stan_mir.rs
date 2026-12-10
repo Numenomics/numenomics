@@ -2005,6 +2005,202 @@ fn lpdf_sum(name: &str, base: &str, arity: usize, v: &[Tensor]) -> IrResult<Tens
     Ok(Tensor::scalar(sum_e(terms), false))
 }
 
+/// Regularized incomplete beta function `I_x(a, b)` for `a > 0, b > 0, x in [0, 1]`.
+fn reg_incomplete_beta(a: f64, b: f64, x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let ln_bt =
+        crate::special::lgamma(a + b) - crate::special::lgamma(a) - crate::special::lgamma(b)
+            + a * x.ln()
+            + b * (-x).ln_1p();
+    let bt = ln_bt.exp();
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (bt * betacf(a, b, x) / a).clamp(0.0, 1.0)
+    } else {
+        (1.0 - bt * betacf(b, a, 1.0 - x) / b).clamp(0.0, 1.0)
+    }
+}
+
+/// Lentz continued fraction for the incomplete beta function.
+fn betacf(a: f64, b: f64, x: f64) -> f64 {
+    const FPMIN: f64 = 1e-300;
+    const EPS: f64 = 1e-14;
+    let qab = a + b;
+    let qap = a + 1.0;
+    let qam = a - 1.0;
+    let mut c = 1.0;
+    let mut d = 1.0 - qab * x / qap;
+    if d.abs() < FPMIN {
+        d = FPMIN;
+    }
+    d = d.recip();
+    let mut h = d;
+    for m in 1..=200_u32 {
+        let mf = f64::from(m);
+        let m2 = 2.0 * mf;
+        let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = d.recip();
+        h *= d * c;
+        let aa = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+        d = 1.0 + aa * d;
+        if d.abs() < FPMIN {
+            d = FPMIN;
+        }
+        c = 1.0 + aa / c;
+        if c.abs() < FPMIN {
+            c = FPMIN;
+        }
+        d = d.recip();
+        let del = d * c;
+        h *= del;
+        if (del - 1.0).abs() < EPS {
+            break;
+        }
+    }
+    h
+}
+
+/// Log normal tail `ln Phi(-z) = ln(0.5 * erfc(z / sqrt(2)))` without underflow in deep tails.
+fn ln_std_normal_ccdf(z: f64) -> f64 {
+    if z <= 5.0 {
+        (0.5 * crate::special::erfc(z * core::f64::consts::FRAC_1_SQRT_2)).ln()
+    } else {
+        let inv_z2 = (z * z).recip();
+        let series = 1.0 - inv_z2 + 3.0 * inv_z2 * inv_z2 - 15.0 * inv_z2 * inv_z2 * inv_z2;
+        -0.5 * z * z - crate::special::HALF_LN_2PI - z.ln() + series.ln()
+    }
+}
+
+/// Constant-argument `*_lcdf` / `*_lccdf` evaluation (covers standard `brms` half-distribution
+/// truncation normalizers such as `student_t_lccdf(0 | 3, 0, 10)`). Non-constant arguments
+/// return `None` so callers keep the conservative opaque-leaf fallback.
+fn const_lcdf_lccdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
+    let (base, is_ccdf) = if let Some(b) = name.strip_suffix("_lccdf") {
+        (b, true)
+    } else {
+        (name.strip_suffix("_lcdf")?, false)
+    };
+    let arity = match base {
+        "std_normal" => 1,
+        "exponential" => 2,
+        "normal" | "cauchy" => 3,
+        "student_t" => 4,
+        _ => return None,
+    };
+    if v.len() != arity {
+        return Some(Err(unsupported(format!(
+            "{name} with {} arguments",
+            v.len()
+        ))));
+    }
+    let len = v.iter().map(Tensor::numel).max().unwrap_or(1);
+    if v.iter().any(|t| t.numel() != 1 && t.numel() != len) {
+        return Some(Err(IrError::Data(format!(
+            "{name}: mismatched argument sizes"
+        ))));
+    }
+    let mut const_args = Vec::with_capacity(arity);
+    for t in v {
+        let Ok(cs) = t.consts() else {
+            return None;
+        };
+        const_args.push(cs);
+    }
+    let mut total = 0.0_f64;
+    for i in 0..len {
+        let a = |j: usize| {
+            let cs = &const_args[j];
+            if cs.len() == 1 { cs[0] } else { cs[i] }
+        };
+        let term = match base {
+            "std_normal" => {
+                let z = a(0);
+                if is_ccdf {
+                    ln_std_normal_ccdf(z)
+                } else {
+                    ln_std_normal_ccdf(-z)
+                }
+            }
+            "normal" => {
+                let (y, mu, sigma) = (a(0), a(1), a(2));
+                if !(sigma > 0.0 && sigma.is_finite()) {
+                    return Some(Err(unsupported(format!("{name}: non-positive scale"))));
+                }
+                let z = (y - mu) / sigma;
+                if is_ccdf {
+                    ln_std_normal_ccdf(z)
+                } else {
+                    ln_std_normal_ccdf(-z)
+                }
+            }
+            "cauchy" => {
+                let (y, mu, sigma) = (a(0), a(1), a(2));
+                if !(sigma > 0.0 && sigma.is_finite()) {
+                    return Some(Err(unsupported(format!("{name}: non-positive scale"))));
+                }
+                let z = (y - mu) / sigma;
+                let s = if is_ccdf { -z } else { z };
+                if s >= 0.0 {
+                    (0.5 + s.atan() / core::f64::consts::PI).ln()
+                } else {
+                    ((-s).recip().atan() / core::f64::consts::PI).ln()
+                }
+            }
+            "exponential" => {
+                let (y, beta) = (a(0), a(1));
+                if !(beta > 0.0 && beta.is_finite()) {
+                    return Some(Err(unsupported(format!("{name}: non-positive rate"))));
+                }
+                if y <= 0.0 {
+                    if is_ccdf { 0.0 } else { f64::NEG_INFINITY }
+                } else if is_ccdf {
+                    -beta * y
+                } else {
+                    (-(-beta * y).exp_m1()).ln()
+                }
+            }
+            // student_t(y | nu, mu, sigma)
+            _ => {
+                let (y, nu, mu, sigma) = (a(0), a(1), a(2), a(3));
+                if !(nu > 0.0 && nu.is_finite() && sigma > 0.0 && sigma.is_finite()) {
+                    return Some(Err(unsupported(format!(
+                        "{name}: non-positive dof or scale"
+                    ))));
+                }
+                let z = (y - mu) / sigma;
+                if z == 0.0 {
+                    -core::f64::consts::LN_2
+                } else {
+                    let x = nu / (nu + z * z);
+                    let tail_p = 0.5 * reg_incomplete_beta(0.5 * nu, 0.5, x);
+                    if (is_ccdf && z > 0.0) || (!is_ccdf && z < 0.0) {
+                        tail_p.ln()
+                    } else {
+                        (-tail_p).ln_1p()
+                    }
+                }
+            }
+        };
+        if !term.is_finite() {
+            return Some(Err(unsupported(format!("{name}: non-finite value"))));
+        }
+        total += term;
+    }
+    Some(Ok(Tensor::scalar(Expr::Const(total), false)))
+}
+
 fn lit(x: f64) -> Sexp {
     Sexp::List(vec![
         Sexp::Atom("Lit".into()),
@@ -2364,6 +2560,20 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             let t = arg(0)?;
             Ok(Tensor::scalar(sum_e(t.data.iter().cloned()), t.int))
         }
+        "mean" => {
+            let t = arg(0)?;
+            if t.numel() == 0 {
+                return Err(unsupported("mean of an empty container"));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let n = t.numel() as f64;
+            let total = sum_e(t.data.iter().cloned());
+            let val = match total {
+                Expr::Const(c) => Expr::Const(c / n),
+                other => other * Expr::Const(1.0 / n),
+            };
+            Ok(Tensor::scalar(val, false))
+        }
         "dot_product" => {
             let (a, b) = (arg(0)?, arg(1)?);
             if a.numel() != b.numel() {
@@ -2538,7 +2748,9 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
                 .collect();
             Ok(Tensor { data, ..t.clone() })
         }
-        _ => lpdf_expr(name, v).unwrap_or_else(|| Err(unsupported(format!("function `{name}`")))),
+        _ => lpdf_expr(name, v)
+            .or_else(|| const_lcdf_lccdf_expr(name, v))
+            .unwrap_or_else(|| Err(unsupported(format!("function `{name}`")))),
     }
 }
 
@@ -2834,5 +3046,82 @@ mod tests {
             vals.push(Tensor::scalar(Expr::c(1.0), false));
             assert!(ex.distribution(d, &vals, 1).is_err());
         }
+    }
+
+    #[test]
+    fn mean_and_const_lccdf_enable_brms_glm_l2() {
+        // mean() over constant data and symbolic parameters.
+        let xs = consts(Kind::Vector, &[2.0, 4.0, 6.0, 8.0]);
+        assert!((stanlib("mean", &[xs]).unwrap().as_const().unwrap() - 5.0).abs() < 1e-14);
+        assert!(stanlib("mean", &[consts(Kind::Vector, &[])]).is_err());
+
+        // Constant truncation normalizers used by brms half-t / half-normal / half-cauchy priors.
+        let st_half = stanlib(
+            "student_t_lccdf",
+            &[
+                Tensor::scalar(Expr::c(0.0), false),
+                Tensor::scalar(Expr::c(3.0), false),
+                Tensor::scalar(Expr::c(0.0), false),
+                Tensor::scalar(Expr::c(10.0), false),
+            ],
+        )
+        .unwrap()
+        .as_const()
+        .unwrap();
+        assert!((st_half + core::f64::consts::LN_2).abs() < 1e-14);
+
+        // student_t(nu = 1) equals Cauchy: P(T > 1) = 0.25.
+        let st_cauchy = stanlib(
+            "student_t_lccdf",
+            &[
+                Tensor::scalar(Expr::c(1.0), false),
+                Tensor::scalar(Expr::c(1.0), false),
+                Tensor::scalar(Expr::c(0.0), false),
+                Tensor::scalar(Expr::c(1.0), false),
+            ],
+        )
+        .unwrap()
+        .as_const()
+        .unwrap();
+        assert!((st_cauchy - 0.25_f64.ln()).abs() < 1e-12, "{st_cauchy}");
+
+        let norm_tail = stanlib(
+            "normal_lccdf",
+            &[
+                Tensor::scalar(Expr::c(0.0), false),
+                Tensor::scalar(Expr::c(0.0), false),
+                Tensor::scalar(Expr::c(2.5), false),
+            ],
+        )
+        .unwrap()
+        .as_const()
+        .unwrap();
+        assert!((norm_tail + core::f64::consts::LN_2).abs() < 1e-14);
+
+        let exp_ccdf = stanlib(
+            "exponential_lccdf",
+            &[
+                Tensor::scalar(Expr::c(2.0), false),
+                Tensor::scalar(Expr::c(1.5), false),
+            ],
+        )
+        .unwrap()
+        .as_const()
+        .unwrap();
+        assert!((exp_ccdf + 3.0).abs() < 1e-14);
+
+        // Parameter-dependent lccdf still refuses lifting (conservative opaque fallback).
+        assert!(
+            stanlib(
+                "student_t_lccdf",
+                &[
+                    scalar_slot(0),
+                    Tensor::scalar(Expr::c(3.0), false),
+                    Tensor::scalar(Expr::c(0.0), false),
+                    Tensor::scalar(Expr::c(10.0), false),
+                ],
+            )
+            .is_err()
+        );
     }
 }

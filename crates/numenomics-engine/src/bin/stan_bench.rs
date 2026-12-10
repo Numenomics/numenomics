@@ -221,17 +221,66 @@ fn run(cli: &CliArgs) -> Result<BenchOutput, String> {
             let mut draws_unconstrained = Vec::with_capacity(cli.n_chains * cli.n_draws);
             let mut n_divergences = 0_u64;
             let n_evals = 0_u64;
-            if let ResultPayload::ChainDraws { data, diagnostics } = out.result.payload() {
-                n_divergences = diagnostics.n_divergent;
-                for c in 0..cli.n_chains {
-                    for d in 0..cli.n_draws {
-                        let mut row = Vec::with_capacity(unc_dim);
-                        for p in 0..unc_dim {
-                            row.push(data.get(d, c, p).unwrap_or(f64::NAN));
+            match out.result.payload() {
+                ResultPayload::ChainDraws { data, diagnostics } => {
+                    n_divergences = diagnostics.n_divergent;
+                    for c in 0..cli.n_chains {
+                        for d in 0..cli.n_draws {
+                            let mut row = Vec::with_capacity(unc_dim);
+                            for p in 0..unc_dim {
+                                row.push(data.get(d, c, p).unwrap_or(f64::NAN));
+                            }
+                            draws_unconstrained.push(row);
                         }
-                        draws_unconstrained.push(row);
                     }
                 }
+                ResultPayload::WeightedParticles { data, .. } => {
+                    let n_total = cli.n_chains * cli.n_draws;
+                    let n_p = data.n_particles;
+                    if n_p > 0 && data.n_params == unc_dim && n_total > 0 {
+                        let max_lw = data
+                            .log_weights
+                            .iter()
+                            .copied()
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        if max_lw.is_finite() {
+                            let mut cdf = Vec::with_capacity(n_p);
+                            let mut acc = 0.0_f64;
+                            for &lw in data.log_weights.iter() {
+                                let w = if lw.is_finite() {
+                                    (lw - max_lw).exp()
+                                } else {
+                                    0.0
+                                };
+                                acc += w;
+                                cdf.push(acc);
+                            }
+                            if acc.is_finite() && acc > 0.0 {
+                                // Deterministic SplitMix64 offset in [0, 1) for systematic resampling.
+                                let mut z = cli.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                                z ^= z >> 31;
+                                #[allow(clippy::cast_precision_loss)]
+                                let u0 = ((z >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
+                                let mut idx = 0usize;
+                                #[allow(clippy::cast_precision_loss)]
+                                let denom = n_total as f64;
+                                for k in 0..n_total {
+                                    #[allow(clippy::cast_precision_loss)]
+                                    let target = ((k as f64 + u0) / denom) * acc;
+                                    while idx + 1 < n_p && cdf[idx] < target {
+                                        idx += 1;
+                                    }
+                                    let start = idx * unc_dim;
+                                    draws_unconstrained
+                                        .push(data.particles[start..start + unc_dim].to_vec());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
             let draws_constrained = session
                 .constrain_draws(&draws_unconstrained)
