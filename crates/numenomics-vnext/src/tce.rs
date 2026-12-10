@@ -39,6 +39,7 @@ pub mod stationary;
 pub mod surrogate;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_core::rng::PhaseDomain;
 use serde::{Deserialize, Serialize};
@@ -238,6 +239,57 @@ fn reference(
 }
 
 /// Stationary continuation from `draws` under the free-width kernel law.
+/// Hard evaluation-cap wrapper for speculative fast-path continuations so they can never
+/// consume the evaluations reserved for the SMC ensemble fallback (Sol R2 S2).
+struct SpecBudgetTarget<'a> {
+    inner: &'a dyn Target,
+    remaining: AtomicU64,
+}
+
+impl<'a> SpecBudgetTarget<'a> {
+    fn new(inner: &'a dyn Target, cap: u64) -> Self {
+        Self {
+            inner,
+            remaining: AtomicU64::new(cap),
+        }
+    }
+
+    fn take_eval(&self) -> bool {
+        self.remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |rem| {
+                rem.checked_sub(1)
+            })
+            .is_ok()
+    }
+}
+
+impl Target for SpecBudgetTarget<'_> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        if self.take_eval() {
+            self.inner.log_density(x)
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if self.take_eval() {
+            self.inner.log_density_grad(x, grad)
+        } else {
+            grad.fill(0.0);
+            f64::NEG_INFINITY
+        }
+    }
+    fn normalization(&self) -> numenomics_core::oracle::NormalizationProvenance {
+        self.inner.normalization()
+    }
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names()
+    }
+}
+
 fn continuation(
     tgt: &dyn Target,
     cfg: &TceConfig,
@@ -563,13 +615,15 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             Vec::new()
         };
         // A failed speculative continuation (e.g. no finite chain start) simply falls
-        // back to the full ensemble path. Reserve half of the remaining budget so SMC
-        // still has evaluations if the speculative attempt fails to converge.
+        // back to the full ensemble path. Enforce a hard cap of half the remaining budget
+        // via `SpecBudgetTarget` so initialization or mid-window leapfrog trajectories can
+        // never consume the evaluations reserved for the SMC fallback.
         let spec_budget = (budget as u64).saturating_sub(counter.total()) / 2;
+        let spec_tgt = SpecBudgetTarget::new(&tgt, spec_budget);
         if !pilot_draws.is_empty()
-            && spec_budget > 0
+            && spec_budget >= 256
             && let Ok((out, dec)) = continuation(
-                &tgt,
+                &spec_tgt,
                 cfg,
                 &pilot_draws,
                 basin_metric.clone(),
@@ -580,29 +634,31 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             counter.add_grads(out.external_evals);
             width = dec;
             let pooled = out.pooled();
-            let agree = if pilot_reliable {
-                // Unimodal pilot agreement: converged chains must reproduce the pilot IS
-                // ensemble (a secondary mode the reference's tail component reached would
-                // show up as a moment mismatch).
-                out.converged
-                    && moments_agree(
-                        &pilot_draws,
-                        pilot_is.ess,
-                        &pooled,
-                        out.convergence.ess_bulk,
-                        cfg.contract.alpha,
-                        seed,
-                    )
-            } else {
-                // High-D unimodal fast path: require clean zero-divergence PooledNuts
-                // convergence across all chains; any divergence or R-hat failure falls
-                // through to SMC.
-                out.kernel == crate::laws::StationaryKernel::PooledNuts
-                    && out.converged
-                    && out.n_divergent == 0
-                    && out.convergence.split_rhat <= 1.02
-                    && out.convergence.nested_rhat <= 1.02
-            };
+            let exhausted = spec_tgt.remaining.load(Ordering::Relaxed) == 0;
+            let agree = !exhausted
+                && if pilot_reliable {
+                    // Unimodal pilot agreement: converged chains must reproduce the pilot IS
+                    // ensemble (a secondary mode the reference's tail component reached would
+                    // show up as a moment mismatch).
+                    out.converged
+                        && moments_agree(
+                            &pilot_draws,
+                            pilot_is.ess,
+                            &pooled,
+                            out.convergence.ess_bulk,
+                            cfg.contract.alpha,
+                            seed,
+                        )
+                } else {
+                    // High-D unimodal fast path: require clean zero-divergence PooledNuts
+                    // convergence across all chains; any divergence or R-hat failure falls
+                    // through to SMC.
+                    out.kernel == crate::laws::StationaryKernel::PooledNuts
+                        && out.converged
+                        && out.n_divergent == 0
+                        && out.convergence.split_rhat <= 1.02
+                        && out.convergence.nested_rhat <= 1.02
+                };
             if agree {
                 let (mean_v, var_v) = if out.rb.n > 0 {
                     (out.rb.mean(), out.rb.var())

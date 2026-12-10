@@ -2179,7 +2179,17 @@ fn const_lcdf_lccdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
                 if z == 0.0 {
                     -core::f64::consts::LN_2
                 } else {
-                    let x = nu / (nu + z * z);
+                    let z2 = z * z;
+                    let denom = nu + z2;
+                    let x = nu / denom;
+                    let one_minus_x = z2 / denom;
+                    // Reject extreme degrees of freedom or tail regimes where `x` or `1 - x`
+                    // loses precision in `reg_incomplete_beta` (Sol R2 S4).
+                    if !(nu <= 1e6 && x > 1e-12 && one_minus_x > 1e-12) {
+                        return Some(Err(unsupported(format!(
+                            "{name}: numerical regime outside constant lccdf/lcdf domain"
+                        ))));
+                    }
                     let tail_p = 0.5 * reg_incomplete_beta(0.5 * nu, 0.5, x);
                     if (is_ccdf && z > 0.0) || (!is_ccdf && z < 0.0) {
                         tail_p.ln()
@@ -3119,6 +3129,20 @@ mod tests {
         .as_const()
         .unwrap();
         assert!((exp_ccdf + 3.0).abs() < 1e-14);
+
+        // Extreme nu where x = nu / (nu + z^2) rounds to 1 must be conservatively rejected (Sol R2 S4).
+        assert!(
+            stanlib(
+                "student_t_lccdf",
+                &[
+                    Tensor::scalar(Expr::c(1.0), false),
+                    Tensor::scalar(Expr::c(1e16), false),
+                    Tensor::scalar(Expr::c(0.0), false),
+                    Tensor::scalar(Expr::c(1.0), false),
+                ],
+            )
+            .is_err()
+        );
 
         // Parameter-dependent lccdf still refuses lifting (conservative opaque fallback).
         assert!(

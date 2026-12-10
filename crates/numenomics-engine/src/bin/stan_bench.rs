@@ -244,18 +244,20 @@ fn run(cli: &CliArgs) -> Result<BenchOutput, String> {
                             .copied()
                             .fold(f64::NEG_INFINITY, f64::max);
                         if max_lw.is_finite() {
-                            let mut cdf = Vec::with_capacity(n_p);
+                            let mut cdf: Vec<(usize, f64)> = Vec::with_capacity(n_p);
                             let mut acc = 0.0_f64;
-                            for &lw in data.log_weights.iter() {
+                            for (i, &lw) in data.log_weights.iter().enumerate() {
                                 let w = if lw.is_finite() {
                                     (lw - max_lw).exp()
                                 } else {
                                     0.0
                                 };
-                                acc += w;
-                                cdf.push(acc);
+                                if w > 0.0 {
+                                    acc += w;
+                                    cdf.push((i, acc));
+                                }
                             }
-                            if acc.is_finite() && acc > 0.0 {
+                            if acc.is_finite() && acc > 0.0 && !cdf.is_empty() {
                                 // Deterministic SplitMix64 offset in [0, 1) for systematic resampling.
                                 let mut z = cli.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
                                 z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -263,16 +265,16 @@ fn run(cli: &CliArgs) -> Result<BenchOutput, String> {
                                 z ^= z >> 31;
                                 #[allow(clippy::cast_precision_loss)]
                                 let u0 = ((z >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
-                                let mut idx = 0usize;
+                                let mut pos = 0usize;
                                 #[allow(clippy::cast_precision_loss)]
                                 let denom = n_total as f64;
                                 for k in 0..n_total {
                                     #[allow(clippy::cast_precision_loss)]
                                     let target = ((k as f64 + u0) / denom) * acc;
-                                    while idx + 1 < n_p && cdf[idx] < target {
-                                        idx += 1;
+                                    while pos + 1 < cdf.len() && cdf[pos].1 <= target {
+                                        pos += 1;
                                     }
-                                    let start = idx * unc_dim;
+                                    let start = cdf[pos].0 * unc_dim;
                                     draws_unconstrained
                                         .push(data.particles[start..start + unc_dim].to_vec());
                                 }
