@@ -457,17 +457,252 @@ pub fn multipath_basins(
         }
     }
     let hull = GaussianProposal::from_cov(mean, &cov).unwrap_or_else(|_| basins[0].q.clone());
-    let lam = lambda.clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON);
-    let mut comps: Vec<Box<dyn Proposal>> = Vec::with_capacity(k + 1);
-    let mut weights = Vec::with_capacity(k + 1);
-    for (b, wk) in basins.iter().zip(&w) {
-        comps.push(Box::new(b.q.clone()));
-        weights.push((1.0 - lam) * wk);
-    }
-    comps.push(Box::new(StudentTProposal::new(hull, 3.0)));
-    weights.push(lam);
+    let comps: Vec<Box<dyn Proposal>> = basins
+        .iter()
+        .map(|b| Box::new(b.q.clone()) as Box<dyn Proposal>)
+        .collect();
     Ok(MultipathReference {
-        mixture: MixtureProposal::new(comps, &weights)?,
+        mixture: MixtureProposal::defensive_mixture(
+            comps,
+            &w,
+            Box::new(StudentTProposal::new(hull, 3.0)),
+            lambda,
+        )?,
         basins,
     })
+}
+
+/// Responsibilities `r_ic` of the finite-weight draws and their `ln w_i^2` (shifted by
+/// `2 max ln w`, which every second-moment ratio cancels), plus that shift.
+fn pilot_moments(
+    q0: &MixtureProposal,
+    draws: &[Vec<f64>],
+    log_weights: &[f64],
+) -> (Vec<Vec<f64>>, Vec<f64>, f64) {
+    let top = log_weights
+        .iter()
+        .copied()
+        .filter(|l| l.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let rows: Vec<usize> = (0..draws.len().min(log_weights.len()))
+        .filter(|&i| log_weights[i].is_finite())
+        .collect();
+    let resp = crate::par::par_map(rows.len(), |j| q0.responsibilities(&draws[rows[j]]));
+    let lw2 = rows.iter().map(|&i| 2.0 * (log_weights[i] - top)).collect();
+    (resp, lw2, 2.0 * top)
+}
+
+/// Empirical `ln F(lambda)` with `F(lambda) = int pi^2 / q_lambda = Z^2 (1 + chi^2(pi ||
+/// q_lambda))`, from draws `x_i ~ q0` (the mixture at its current weights `lambda^0`) with
+/// `log_weights = ln pi - ln q0`: `F_hat(lambda) = mean_i w_i^2 q0(x_i) / q_lambda(x_i)`
+/// and `q_lambda / q0 = sum_c r_ic lambda_c / lambda_c^0` (proposal evaluations only).
+pub fn second_moment_log_objective(
+    q0: &MixtureProposal,
+    draws: &[Vec<f64>],
+    log_weights: &[f64],
+    weights: &[f64],
+) -> f64 {
+    let (resp, lw2, shift) = pilot_moments(q0, draws, log_weights);
+    let s: f64 = weights.iter().sum();
+    let ratio: Vec<f64> = q0
+        .weights()
+        .iter()
+        .zip(weights)
+        .map(|(l0, l)| l / s / l0)
+        .collect();
+    let terms: Vec<f64> = resp
+        .iter()
+        .zip(&lw2)
+        .map(|(r, l)| l - r.iter().zip(&ratio).map(|(a, b)| a * b).sum::<f64>().ln())
+        .collect();
+    shift + crate::num::logsumexp(&terms) - (log_weights.len().max(1) as f64).ln()
+}
+
+/// Monotone second-moment basin reweighting (one majorize–minimize step on `F(lambda) =
+/// int pi^2 / q_lambda`; `Phase3Cascade.second_moment_reweight_monotone`).
+///
+/// From draws `x_i ~ q0` with `log_weights = ln pi - ln q0` and responsibilities `r_ic =
+/// lambda_c^0 q_c(x_i) / q0(x_i)`, convexity of `1 / t` gives the majorizer
+/// `F(lambda) <= sum_c (lambda_c^0 / lambda_c) E_q0[w^2 r_c]` (tight at `lambda^0`), whose
+/// minimizer over the core simplex is
+/// `lambda_c^+ ∝ sqrt(lambda_c^0 E_q0[w^2 r_c])`. Hence `F(lambda^+) <= F(lambda^0)` for
+/// the empirical measure exactly (every draw, no sampling error in the inequality) and
+/// for the population in expectation of the majorizer. On disjoint basins with masses
+/// `mu_k` and per-basin `chi^2_k` it lands in one step on the optimum `lambda_k ∝ mu_k
+/// sqrt(1 + chi^2_k)`.
+///
+/// Only the core (basin) weights move; the defensive weight `lambda` (the user's price for
+/// tail insurance) and therefore its certificates stay fixed. Uses proposal evaluations
+/// only (no target evaluations). Returns the full new weight vector, or `None` when fewer
+/// than two core components exist or a basin received no second-moment mass (the update
+/// would delete it).
+pub fn second_moment_reweight(
+    q0: &MixtureProposal,
+    draws: &[Vec<f64>],
+    log_weights: &[f64],
+) -> Option<Vec<f64>> {
+    let core = q0.core_components();
+    if core.len() < 2 {
+        return None;
+    }
+    let (resp, lw2, _) = pilot_moments(q0, draws, log_weights);
+    let lam0 = q0.weights();
+    let mut a = vec![0.0; lam0.len()];
+    for (r, l) in resp.iter().zip(&lw2) {
+        let w2 = l.exp();
+        for (ac, rc) in a.iter_mut().zip(r) {
+            *ac += w2 * rc;
+        }
+    }
+    let raw: Vec<f64> = core.clone().map(|c| (lam0[c] * a[c]).sqrt()).collect();
+    let raw_sum: f64 = raw.iter().sum();
+    if raw.iter().any(|v| !(v.is_finite() && *v > 0.0)) {
+        return None;
+    }
+    let core_mass: f64 = core.clone().map(|c| lam0[c]).sum();
+    let mut out = lam0;
+    for (c, v) in core.zip(&raw) {
+        out[c] = core_mass * v / raw_sum;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use numenomics_core::rng::PhaseDomain;
+
+    use super::{second_moment_log_objective, second_moment_reweight};
+    use crate::num::{HALF_LN_2PI, logsumexp};
+    use crate::sampling::{self, StreamTag};
+    use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal, StudentTProposal};
+
+    /// `ln sum_k mu_k N(x; m_k, s_k^2)` in 1-D.
+    fn log_mix(x: f64, comps: &[(f64, f64, f64)]) -> f64 {
+        let t: Vec<f64> = comps
+            .iter()
+            .map(|&(mu, m, s)| mu.ln() - 0.5 * ((x - m) / s).powi(2) - s.ln() - HALF_LN_2PI)
+            .collect();
+        logsumexp(&t)
+    }
+
+    fn gauss(m: f64, s: f64) -> Box<dyn Proposal> {
+        Box::new(GaussianProposal::isotropic(vec![m], s))
+    }
+
+    /// Quadrature grid `x_i` (step `h`) as weighted pseudo-draws of `q`: with `ln w_i = ln
+    /// pi_i - ln q_i / 2 + ln h / 2`, `sum_i w_i^2 g(x_i) = int pi^2 g / q` up to quadrature
+    /// error, so the reweighting acts on the *population* objective.
+    fn grid(q: &MixtureProposal, log_pi: &dyn Fn(f64) -> f64) -> (Vec<Vec<f64>>, Vec<f64>) {
+        let h = 1e-2;
+        let xs: Vec<Vec<f64>> = (0..8000).map(|i| vec![-40.0 + h * f64::from(i)]).collect();
+        let lw = xs
+            .iter()
+            .map(|x| log_pi(x[0]) - 0.5 * q.log_prob(x) + 0.5 * h.ln())
+            .collect();
+        (xs, lw)
+    }
+
+    /// Population `ln F(lambda) = ln int pi^2 / q_lambda` by quadrature.
+    fn log_f(q: &MixtureProposal, log_pi: &dyn Fn(f64) -> f64) -> f64 {
+        let (_, lw) = grid(q, log_pi);
+        logsumexp(&lw.iter().map(|l| 2.0 * l).collect::<Vec<_>>())
+    }
+
+    /// `#12`: disjoint basins with masses `mu_k` and per-basin `1 + chi^2_k = s_k^2 /
+    /// sqrt(2 s_k^2 - 1)` (unit-variance modes, basin scales `s_k`): one step lands
+    /// exactly on `lambda_k \u{221d} mu_k sqrt(1 + chi^2_k)`, and is then a fixed point.
+    #[test]
+    fn reweight_recovers_the_optimum_on_disjoint_basins() {
+        let modes = [(0.7, -20.0, 1.0), (0.3, 20.0, 1.0)];
+        let scales = [2.0_f64, 0.75];
+        let log_pi = |x: f64| log_mix(x, &modes);
+        let mut q = MixtureProposal::new(
+            vec![gauss(-20.0, scales[0]), gauss(20.0, scales[1])],
+            &[0.5, 0.5],
+        )
+        .unwrap();
+        let (xs, lw) = grid(&q, &log_pi);
+        let w = second_moment_reweight(&q, &xs, &lw).expect("two basins");
+        let opt: Vec<f64> = modes
+            .iter()
+            .zip(scales)
+            .map(|(&(mu, _, _), s)| mu * (s * s / (2.0 * s * s - 1.0).sqrt()).sqrt())
+            .collect();
+        let s: f64 = opt.iter().sum();
+        for (a, b) in w.iter().zip(&opt) {
+            assert!((a - b / s).abs() < 1e-6, "{w:?} vs {opt:?}");
+        }
+        let f0 = log_f(&q, &log_pi);
+        q.set_weights(&w).unwrap();
+        assert!(log_f(&q, &log_pi) < f0);
+        let (xs, lw) = grid(&q, &log_pi);
+        let w2 = second_moment_reweight(&q, &xs, &lw).unwrap();
+        for (a, b) in w2.iter().zip(&w) {
+            assert!((a - b).abs() < 1e-6, "fixed point: {w2:?} vs {w:?}");
+        }
+    }
+
+    /// `#12`: on an asymmetric bimodal target with overlapping basins and a defensive tail,
+    /// every MM step strictly decreases the population `F(lambda)`, and keeps the defensive
+    /// weight fixed.
+    #[test]
+    fn reweight_strictly_decreases_population_second_moment() {
+        let modes = [(0.85, -2.0, 1.0), (0.15, 2.5, 0.6)];
+        let log_pi = |x: f64| log_mix(x, &modes);
+        let tail = StudentTProposal::new(GaussianProposal::isotropic(vec![0.0], 3.0), 3.0);
+        let mut q = MixtureProposal::defensive_mixture(
+            vec![gauss(-1.5, 1.3), gauss(2.0, 0.9)],
+            &[0.3, 0.7],
+            Box::new(tail),
+            0.05,
+        )
+        .unwrap();
+        let lam = q.weights()[2];
+        let mut f = log_f(&q, &log_pi);
+        for _ in 0..4 {
+            let (xs, lw) = grid(&q, &log_pi);
+            let w = second_moment_reweight(&q, &xs, &lw).unwrap();
+            assert!((w[2] - lam).abs() < 1e-15, "defensive weight moved: {w:?}");
+            q.set_weights(&w).unwrap();
+            let f_new = log_f(&q, &log_pi);
+            assert!(f_new < f - 1e-9, "F must strictly decrease: {f_new} vs {f}");
+            f = f_new;
+        }
+        // Mass moved toward the heavy basin (it started under-weighted).
+        assert!(q.weights()[0] > 0.3);
+    }
+
+    /// `#12`: the MM inequality holds draw by draw, so on a finite pilot batch the empirical
+    /// objective `F_hat` strictly decreases too (no sampling error in the inequality).
+    #[test]
+    fn reweight_strictly_decreases_empirical_second_moment() {
+        let modes = [(0.8, -3.0, 1.0), (0.2, 3.0, 0.5)];
+        let tail = StudentTProposal::new(GaussianProposal::isotropic(vec![0.0], 3.5), 3.0);
+        let q = MixtureProposal::defensive_mixture(
+            vec![gauss(-3.0, 1.2), gauss(3.0, 0.7)],
+            &[0.5, 0.5],
+            Box::new(tail),
+            0.05,
+        )
+        .unwrap();
+        let (xs, lw): (Vec<Vec<f64>>, Vec<f64>) = (0..2000)
+            .map(|i| {
+                let mut r = sampling::stream(9, PhaseDomain::Pilot, i, StreamTag::Proposal, 0);
+                let x = q.sample(&mut r);
+                let l = log_mix(x[0], &modes) - q.log_prob(&x);
+                (x, l)
+            })
+            .unzip();
+        let w = second_moment_reweight(&q, &xs, &lw).unwrap();
+        let f0 = second_moment_log_objective(&q, &xs, &lw, &q.weights());
+        let f1 = second_moment_log_objective(&q, &xs, &lw, &w);
+        assert!(f1 < f0, "{f1} vs {f0}");
+        // `F_hat(lambda^0)` is the plain second moment of the batch weights.
+        let plain = logsumexp(&lw.iter().map(|l| 2.0 * l).collect::<Vec<_>>()) - 2000f64.ln();
+        assert!((f0 - plain).abs() < 1e-12);
+        // A single basin (plus tail) has nothing to reweight.
+        let one =
+            MixtureProposal::defensive(GaussianProposal::isotropic(vec![0.0], 1.0), 0.05).unwrap();
+        assert!(second_moment_reweight(&one, &xs, &lw).is_none());
+    }
 }

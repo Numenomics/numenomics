@@ -483,6 +483,20 @@ pub struct IsRun {
     pub ess: f64,
 }
 
+impl IsRun {
+    /// Empirical `chi^2(pi || q0)` of this batch, `N / ESS_Kish - 1` (no extra evaluations).
+    /// A finite-sample estimate, unlike the population
+    /// [`crate::tce::proposal::DominationCertificate`].
+    pub fn chi2_hat(&self) -> f64 {
+        crate::num::chi2_hat(&normalize_log_weights(&self.log_weights))
+    }
+
+    /// Empirical TV envelope `TV_hat <= sqrt(chi2_hat) / 2` (capped at `1`).
+    pub fn tv_hat(&self) -> f64 {
+        crate::num::tv_from_chi2(self.chi2_hat())
+    }
+}
+
 /// `step` word of the Depth-1 IS batches: disjoint from the SMC initial clouds (`0`) and
 /// the `PoE` bridge (`1`) on the same `(phase, lane, StreamTag::Proposal)`.
 const IS_BATCH_STEP: u64 = 2;
