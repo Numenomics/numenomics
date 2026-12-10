@@ -74,7 +74,9 @@ use crate::tce::smc::{
     IsRun, SmcRun, SmcSettings, StageParams, depth1_is, depth1_is_in, frozen_pass_worst_case_evals,
     smc_pass,
 };
-use crate::tce::stationary::{SoaBackend, StationaryConfig, StationaryOutput, run_stationary_with};
+use crate::tce::stationary::{
+    GlobalQ0, SoaBackend, StationaryConfig, StationaryOutput, run_stationary_with_global_q0,
+};
 
 /// TCE configuration: prices, hardware, and optional overrides.
 #[derive(Clone)]
@@ -555,11 +557,13 @@ fn stratified_seeds(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn continuation(
     tgt: &dyn Target,
     cfg: &TceConfig,
     draws: &[Vec<f64>],
     basins: Option<&[PathfinderResult]>,
+    global_q0: Option<&dyn Proposal>,
     init_metric: Option<Metric>,
     max_evals: u64,
     force_pooled_nuts: bool,
@@ -604,7 +608,9 @@ fn continuation(
         seed: cfg.contract.seed ^ 0x5747_4154,
         init_metric,
     };
-    let out = run_stationary_with(tgt, &inits, &scfg, cfg.soa_backend.as_deref())?;
+    let global = global_q0.map(GlobalQ0::new);
+    let out =
+        run_stationary_with_global_q0(tgt, &inits, &scfg, cfg.soa_backend.as_deref(), global)?;
     Ok((out, dec))
 }
 
@@ -899,6 +905,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 cfg,
                 &pilot_draws,
                 basins.as_deref(),
+                None,
                 basin_metric.clone(),
                 spec_budget,
                 high_d_unimodal_fast,
@@ -1124,11 +1131,16 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 .map(|p| p.metric.clone())
                 .or_else(|| basin_metric.clone())
         };
+        let global_q0 = basins
+            .as_deref()
+            .is_some_and(|b| b.len() >= 2)
+            .then_some(q0.as_ref());
         let (out, dec) = continuation(
             &tgt,
             cfg,
             &draws,
             basins.as_deref(),
+            global_q0,
             init_metric,
             (budget as u64).saturating_sub(counter.total()),
             false,
