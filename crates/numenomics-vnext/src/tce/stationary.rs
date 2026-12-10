@@ -27,6 +27,20 @@
 //! folds and the pooled-NUTS metric (Pathfinder covariance or the last SMC rung's metric)
 //! instead of the identity. An injected [`SoaBackend`] may run ChEES production batches
 //! (e.g. a GPU struct-of-arrays kernel) without this crate depending on it.
+//!
+//! **Global `q0` independence-MH move** ([`run_stationary_with_global_q0`]): when the
+//! reference `q0` is supplied, every production transition (CPU ChEES and pooled NUTS) is
+//! followed by an independence Metropolis–Hastings step `x' ~ q0`, accepted with
+//! probability `min(1, pi(x') q0(x) / (pi(x) q0(x')))` ([`global_q0_imh_step`]). The step
+//! satisfies detailed balance with respect to `pi` for *any* `q0`, so the composed kernel
+//! stays exactly `pi`-invariant, while a `q0` that covers every located basin lets chains
+//! jump between separated modes that local HMC cannot cross. The default period, one global
+//! proposal per local trajectory, costs one gradient per `L`-leapfrog transition (overhead
+//! `1 / L`). Warmup never uses it, so between-mode jumps cannot inflate the adapted metric.
+//!
+//! **Superchain seeding**: the number of superchains is `max(superchains, inits.len())`
+//! (capped at `chains`), so every supplied starting particle or basin seeds its own
+//! superchain rather than only the first `superchains` of them.
 
 use numenomics_algo::mams::{MamsConfig, run_mams_chain};
 use numenomics_algo::nuts::{
@@ -48,6 +62,85 @@ use crate::tce::hmc::{
     DualAveraging, HMC_OPTIMAL_ACCEPT, HmcOutcome, HmcScratch, Metric, Point, QUARTER_PERIOD,
     RbMoments, TargetPotential, hmc_transition_with,
 };
+use crate::tce::proposal::Proposal;
+use numenomics_core::rng::Substream;
+
+/// Global independence proposal of the stationary continuation (see the module docs).
+#[derive(Clone, Copy)]
+pub struct GlobalQ0<'a> {
+    /// Normalized reference `q0` (e.g. the basin mixture of the ensemble phase).
+    pub q0: &'a dyn Proposal,
+    /// Production transitions per global proposal (`1` = after every local transition).
+    pub period: usize,
+}
+
+impl core::fmt::Debug for GlobalQ0<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GlobalQ0")
+            .field("dim", &self.q0.dim())
+            .field("period", &self.period)
+            .finish()
+    }
+}
+
+impl<'a> GlobalQ0<'a> {
+    /// One global proposal per local transition.
+    pub const fn new(q0: &'a dyn Proposal) -> Self {
+        Self { q0, period: 1 }
+    }
+
+    const fn due(&self, transition: u64) -> bool {
+        let p = if self.period == 0 { 1 } else { self.period };
+        transition.is_multiple_of(p as u64)
+    }
+}
+
+/// One exact independence Metropolis–Hastings step from `q0` (v0.2's
+/// `global_q0_imh_step`): draw `y ~ q0` and accept with probability
+/// `min(1, [pi(y) / q0(y)] / [pi(x) / q0(x)])`, overwriting `(theta, lp, grad)` on
+/// acceptance. `lp` must be `ln pi(theta)` (unnormalized is fine). Detailed balance
+/// `pi(x) q0(y) a(x, y) = min(pi(x) q0(y), pi(y) q0(x))` is symmetric in `(x, y)`, so the
+/// step is `pi`-invariant for any `q0`. Proposals with non-finite density or gradient are
+/// rejected. Costs one target gradient evaluation. Returns whether the move was accepted.
+pub fn global_q0_imh_step(
+    target: &dyn Target,
+    q0: &dyn Proposal,
+    theta: &mut [f64],
+    lp: &mut f64,
+    grad: &mut [f64],
+    rng: &mut Substream,
+) -> bool {
+    let y = q0.sample(rng);
+    let u = rng.uniform_f64();
+    if y.len() != theta.len() || y.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let mut g = vec![0.0; y.len()];
+    let lp_y = target.log_density_grad(&y, &mut g);
+    let lq_y = q0.log_prob(&y);
+    let lq_x = q0.log_prob(theta);
+    if !(lp_y.is_finite() && lq_y.is_finite()) || g.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let log_a = (lp_y - lq_y) - (*lp - lq_x);
+    if u.ln() < log_a {
+        theta.copy_from_slice(&y);
+        *lp = lp_y;
+        grad.copy_from_slice(&g);
+        true
+    } else {
+        false
+    }
+}
+
+/// Superchain of every chain: `K = max(superchains, n_inits)` capped at `chains`; chains
+/// come in consecutive pairs per superchain while `chains >= 2 K`, singly otherwise (every
+/// superchain non-empty).
+fn superchain_map(chains: usize, superchains: usize, n_inits: usize) -> Vec<usize> {
+    let k = superchains.max(n_inits).clamp(1, chains.max(1));
+    let per = (chains / k).clamp(1, 2);
+    (0..chains).map(|c| (c / per) % k).collect()
+}
 
 /// Output of one struct-of-arrays lockstep ChEES production batch run by a [`SoaBackend`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -157,6 +250,10 @@ pub struct StationaryOutput {
     pub trapped: bool,
     /// Gradient evaluations an injected [`SoaBackend`] performed outside `target`.
     pub external_evals: u64,
+    /// Global `q0` independence-MH proposals made in production.
+    pub imh_proposed: u64,
+    /// Global `q0` independence-MH proposals accepted.
+    pub imh_accepted: u64,
 }
 
 impl StationaryOutput {
@@ -305,15 +402,37 @@ pub fn run_stationary_with(
     cfg: &StationaryConfig,
     backend: Option<&dyn SoaBackend>,
 ) -> Result<StationaryOutput, VNextError> {
+    run_stationary_with_global_q0(target, inits, cfg, backend, None)
+}
+
+/// [`run_stationary_with`] plus the optional global `q0` independence-MH move after every
+/// `global.period`-th production transition of the CPU ChEES and pooled-NUTS kernels (the
+/// MAMS slot and [`SoaBackend`] batches run unchanged). `None` is exactly
+/// [`run_stationary_with`].
+///
+/// # Errors
+/// [`VNextError::InvalidInput`] on empty inits, zero chains, or a `q0` of the wrong
+/// dimension; oracle errors from `algo`.
+pub fn run_stationary_with_global_q0(
+    target: &dyn Target,
+    inits: &[Vec<f64>],
+    cfg: &StationaryConfig,
+    backend: Option<&dyn SoaBackend>,
+    global: Option<GlobalQ0<'_>>,
+) -> Result<StationaryOutput, VNextError> {
     if inits.is_empty() || cfg.chains == 0 {
         return Err(VNextError::InvalidInput(
             "stationary phase needs >= 1 initial point and >= 1 chain".into(),
         ));
     }
+    if global.is_some_and(|g| g.q0.dim() != target.dim()) {
+        return Err(VNextError::InvalidInput(
+            "global q0 dimension differs from the target".into(),
+        ));
+    }
     let counter = EvalCounter::new();
     let counted = Counted::new(target, &counter);
-    let k = cfg.superchains.clamp(1, cfg.chains);
-    let superchain_of: Vec<usize> = (0..cfg.chains).map(|c| (c / 2) % k).collect();
+    let superchain_of = superchain_map(cfg.chains, cfg.superchains, inits.len());
     let starts: Vec<Vec<f64>> = (0..cfg.chains)
         .map(|c| inits[superchain_of[c] % inits.len()].clone())
         .collect();
@@ -321,8 +440,18 @@ pub fn run_stationary_with(
         run_mams(&counted, &starts, cfg)?
     } else {
         match cfg.kernel {
-            StationaryKernel::Chees => run_chees(&counted, &starts, cfg, &counter, backend)?,
-            StationaryKernel::PooledNuts => run_nuts(&counted, &starts, cfg, &counter)?,
+            StationaryKernel::Chees => run_chees(
+                &counted,
+                &starts,
+                cfg,
+                &counter,
+                backend,
+                &superchain_of,
+                global,
+            )?,
+            StationaryKernel::PooledNuts => {
+                run_nuts(&counted, &starts, cfg, &counter, &superchain_of, global)?
+            }
         }
     };
     out.superchain_of = superchain_of;
@@ -367,6 +496,8 @@ fn empty_output(
         converged: false,
         trapped: false,
         external_evals: 0,
+        imh_proposed: 0,
+        imh_accepted: 0,
     }
 }
 
@@ -387,6 +518,8 @@ struct ChainState {
     rb: RbMoments,
     draws: Vec<Vec<f64>>,
     scratch: HmcScratch,
+    imh_proposed: u64,
+    imh_accepted: u64,
 }
 
 /// ChEES gradient of `E[(|x' - x̄'|^2 - |x - x̄|^2)^2] / 4` w.r.t. the trajectory length
@@ -451,12 +584,15 @@ fn next_batch(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_chees(
     target: &dyn Target,
     starts: &[Vec<f64>],
     cfg: &StationaryConfig,
     counter: &EvalCounter,
     backend: Option<&dyn SoaBackend>,
+    superchain_of: &[usize],
+    global: Option<GlobalQ0<'_>>,
 ) -> Result<StationaryOutput, VNextError> {
     let d = target.dim();
     let pot = TargetPotential(target);
@@ -471,6 +607,8 @@ fn run_chees(
                     rb: RbMoments::new(d),
                     draws: Vec::new(),
                     scratch: HmcScratch::new(d),
+                    imh_proposed: 0,
+                    imh_accepted: 0,
                 })
                 .ok_or_else(|| VNextError::NoFinitePoint("ChEES initial point".into()))
         })
@@ -517,7 +655,7 @@ fn run_chees(
                 let f = c % 2;
                 let (eps, l, _) = ls[f];
                 let mut rng = sampling::stream(cfg.seed, phase, c as u64, StreamTag::Kernel, it);
-                let o = hmc_transition_with(
+                let mut o = hmc_transition_with(
                     &pot,
                     &ch.point,
                     eps,
@@ -528,6 +666,22 @@ fn run_chees(
                 );
                 if record {
                     ch.rb.record(&ch.point.x, &o);
+                    if let Some(g) = global.filter(|g| g.due(it)) {
+                        let mut grng =
+                            sampling::stream(cfg.seed, phase, c as u64, StreamTag::Proposal, it);
+                        let next = &mut o.next;
+                        ch.imh_proposed += 1;
+                        if global_q0_imh_step(
+                            target,
+                            g.q0,
+                            &mut next.x,
+                            &mut next.lp,
+                            &mut next.grad,
+                            &mut grng,
+                        ) {
+                            ch.imh_accepted += 1;
+                        }
+                    }
                     ch.draws.push(o.next.x.clone());
                 }
                 ch.last = Some(o);
@@ -593,9 +747,7 @@ fn run_chees(
     let mut trapped = false;
     let mut external = 0u64;
     let mut use_backend = backend.is_some();
-    let sc: Vec<usize> = (0..w)
-        .map(|c| (c / 2) % cfg.superchains.clamp(1, w))
-        .collect();
+    let sc = superchain_of;
     while let Some(nb) = next_batch(batch, counter.total(), cfg.max_evals, per_step, it == 0) {
         let before = counter.total();
         let soa = match backend {
@@ -627,7 +779,7 @@ fn run_chees(
         }
         per_step = (counter.total() - before) as f64 / nb as f64;
         let draws: Vec<Vec<Vec<f64>>> = chains.iter().map(|c| c.draws.clone()).collect();
-        let conv = convergence(&draws, &sc, cfg.n_req);
+        let conv = convergence(&draws, sc, cfg.n_req);
         if conv.met(cfg.n_req) {
             break;
         }
@@ -637,8 +789,11 @@ fn run_chees(
         }
     }
     let mut rb = RbMoments::new(d);
+    let (mut imh_proposed, mut imh_accepted) = (0, 0);
     for c in &chains {
         rb.merge(&c.rb);
+        imh_proposed += c.imh_proposed;
+        imh_accepted += c.imh_accepted;
     }
     let mut out = empty_output(
         StationaryKernel::Chees,
@@ -651,6 +806,8 @@ fn run_chees(
     out.trajectory_length = f64::midpoint(folds[0].log_t.exp(), folds[1].log_t.exp());
     out.trapped = trapped;
     out.external_evals = external;
+    out.imh_proposed = imh_proposed;
+    out.imh_accepted = imh_accepted;
     Ok(out)
 }
 
@@ -714,11 +871,14 @@ fn soa_batch(
 
 // ---------------------------------------------------------------- pooled BdLr-NUTS
 
+#[allow(clippy::too_many_lines)]
 fn run_nuts(
     target: &dyn Target,
     starts: &[Vec<f64>],
     cfg: &StationaryConfig,
     counter: &EvalCounter,
+    superchain_of: &[usize],
+    global: Option<GlobalQ0<'_>>,
 ) -> Result<StationaryOutput, VNextError> {
     let d = target.dim();
     let nc = NutsConfig {
@@ -791,9 +951,10 @@ fn run_nuts(
     let mut n_div = 0u64;
     let mut eps = f64::NAN;
     let batch = cfg.batch_draws.max(2);
-    let w = states.len();
+    let (mut imh_proposed, mut imh_accepted) = (0u64, 0u64);
     let mut per_step = counter.total() as f64 / warm_done.max(1) as f64;
     let mut b = 0u64;
+    let mut prod_offset = 0u64;
     let mut monitor = TrapMonitor::default();
     let mut trapped = false;
     while let Some(nb) = next_batch(batch, counter.total(), cfg.max_evals, per_step, b == 0) {
@@ -802,9 +963,10 @@ fn run_nuts(
         type Slot<'s> = (
             &'s mut PooledChainState,
             Option<Result<NutsChainOutput, VNextError>>,
+            (u64, u64),
         );
-        let mut slots: Vec<Slot<'_>> = states.iter_mut().map(|st| (st, None)).collect();
-        par_for_each_mut(&mut slots, |_, (st, slot)| {
+        let mut slots: Vec<Slot<'_>> = states.iter_mut().map(|st| (st, None, (0, 0))).collect();
+        par_for_each_mut(&mut slots, |_, (st, slot, imh)| {
             let mut ev = TargetEvaluator::new(target);
             let r = run_pooled_production(
                 st,
@@ -813,12 +975,20 @@ fn run_nuts(
                 nb,
                 seed_b,
                 &nc,
-                |_, _, _, _, _, _| Ok(()),
+                |step, _, theta, lp, grad, rng| {
+                    if let Some(g) = global.filter(|g| g.due(prod_offset + step as u64)) {
+                        imh.0 += 1;
+                        imh.1 += u64::from(global_q0_imh_step(target, g.q0, theta, lp, grad, rng));
+                    }
+                    Ok(())
+                },
                 |_, _| {},
             );
             *slot = Some(r.map_err(VNextError::from));
         });
-        for (c, (_, slot)) in slots.into_iter().enumerate() {
+        for (c, (_, slot, imh)) in slots.into_iter().enumerate() {
+            imh_proposed += imh.0;
+            imh_accepted += imh.1;
             let o =
                 slot.unwrap_or_else(|| Err(VNextError::Numerical("NUTS slot not run".into())))?;
             n_div += o.n_divergent;
@@ -826,11 +996,9 @@ fn run_nuts(
             chains[c].extend(o.draws.chunks(d).map(<[f64]>::to_vec));
         }
         per_step = (counter.total() - before) as f64 / nb as f64;
+        prod_offset += nb as u64;
         b += 1;
-        let sc: Vec<usize> = (0..w)
-            .map(|c| (c / 2) % cfg.superchains.clamp(1, w))
-            .collect();
-        let conv = convergence(&chains, &sc, cfg.n_req);
+        let conv = convergence(&chains, superchain_of, cfg.n_req);
         if conv.met(cfg.n_req) {
             break;
         }
@@ -843,6 +1011,8 @@ fn run_nuts(
     out.n_divergent = n_div;
     out.step_size = eps;
     out.trapped = trapped;
+    out.imh_proposed = imh_proposed;
+    out.imh_accepted = imh_accepted;
     Ok(out)
 }
 
@@ -893,4 +1063,231 @@ fn run_mams(
     out.n_divergent = n_div;
     out.step_size = eps;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use numenomics_core::rng::PhaseDomain;
+
+    use super::{
+        GlobalQ0, StationaryConfig, global_q0_imh_step, run_stationary,
+        run_stationary_with_global_q0, superchain_map,
+    };
+    use crate::laws::StationaryKernel;
+    use crate::num::{HALF_LN_2PI, logsumexp, mean};
+    use crate::sampling::{self, StreamTag};
+    use crate::target::{FnTarget, Target};
+    use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal};
+
+    const MU: f64 = 5.0;
+    const SD: f64 = 0.5;
+    const W_RIGHT: f64 = 0.7;
+
+    /// Normalized `0.3 N(-5, 0.5^2) + 0.7 N(5, 0.5^2)`: a ~20-sigma barrier local HMC
+    /// cannot cross.
+    fn bimodal() -> impl Target {
+        let terms = |x: f64| {
+            [(-MU, 1.0 - W_RIGHT), (MU, W_RIGHT)].map(|(m, w): (f64, f64)| {
+                w.ln() - 0.5 * ((x - m) / SD).powi(2) - SD.ln() - HALF_LN_2PI
+            })
+        };
+        FnTarget::new(
+            1,
+            move |x: &[f64]| logsumexp(&terms(x[0])),
+            move |x: &[f64], g: &mut [f64]| {
+                let t = terms(x[0]);
+                let l = logsumexp(&t);
+                g[0] = [-MU, MU]
+                    .iter()
+                    .zip(&t)
+                    .map(|(m, ti)| -(ti - l).exp() * (x[0] - m) / (SD * SD))
+                    .sum();
+                l
+            },
+        )
+    }
+
+    fn q0(w_left: f64, sd: f64) -> MixtureProposal {
+        MixtureProposal::new(
+            vec![
+                Box::new(GaussianProposal::isotropic(vec![-MU], sd)),
+                Box::new(GaussianProposal::isotropic(vec![MU], sd)),
+            ],
+            &[w_left, 1.0 - w_left],
+        )
+        .unwrap()
+    }
+
+    /// The independence-MH step leaves `pi` exactly invariant: exact `pi` draws stay
+    /// `pi`-distributed after repeated steps, for a well-matched *and* for a deliberately
+    /// mismatched `q0` (wrong mode weights and scale), while jumping between modes.
+    #[test]
+    fn global_q0_imh_step_preserves_pi_and_jumps_modes() {
+        let t = bimodal();
+        let n = 40_000u64;
+        // (q0 left weight, q0 scale, min acceptance, min cross-mode fraction).
+        for (wl, sd, acc_min, sw_min) in [(0.5, 0.8, 0.2, 0.1), (0.9, 1.6, 0.05, 0.03)] {
+            let q = q0(wl, sd);
+            let (mut xs, mut switches, mut accepted) = (Vec::new(), 0usize, 0usize);
+            for i in 0..n {
+                let mut r =
+                    sampling::stream(11, PhaseDomain::Production, i, StreamTag::Proposal, 0);
+                // Exact draw from pi.
+                let right = r.uniform_f64() < W_RIGHT;
+                let mut x = vec![
+                    if right { MU } else { -MU } + SD * sampling::std_normal_vec(&mut r, 1)[0],
+                ];
+                let mut g = vec![0.0];
+                let mut lp = t.log_density_grad(&x, &mut g);
+                let start = x[0] > 0.0;
+                for _ in 0..3 {
+                    accepted +=
+                        usize::from(global_q0_imh_step(&t, &q, &mut x, &mut lp, &mut g, &mut r));
+                }
+                assert!(
+                    (lp - t.log_density(&x)).abs() < 1e-12,
+                    "cached ln pi stays exact"
+                );
+                switches += usize::from((x[0] > 0.0) != start);
+                xs.push(x[0]);
+            }
+            let nf = n as f64;
+            let frac = xs.iter().filter(|x| **x > 0.0).count() as f64 / nf;
+            let se_frac = (W_RIGHT * (1.0 - W_RIGHT) / nf).sqrt();
+            assert!(
+                (frac - W_RIGHT).abs() < 5.0 * se_frac,
+                "q0 {wl}/{sd}: mode mass {frac}"
+            );
+            // E[x] = (2 W - 1) mu, Var[x] = sd^2 + 4 mu^2 W (1 - W).
+            let ex = (2.0 * W_RIGHT - 1.0) * MU;
+            let var = SD * SD + 4.0 * MU * MU * W_RIGHT * (1.0 - W_RIGHT);
+            assert!(
+                (mean(&xs) - ex).abs() < 5.0 * (var / nf).sqrt(),
+                "q0 {wl}/{sd}: mean"
+            );
+            let m2 = xs.iter().map(|x| x * x).sum::<f64>() / nf;
+            assert!(
+                (m2 - (var + ex * ex)).abs() < 0.1,
+                "q0 {wl}/{sd}: second moment {m2}"
+            );
+            assert!(
+                accepted as f64 > acc_min * 3.0 * nf,
+                "q0 {wl}/{sd}: acceptance"
+            );
+            assert!(
+                switches as f64 > sw_min * nf,
+                "q0 {wl}/{sd}: cross-mode moves {switches}"
+            );
+        }
+    }
+
+    fn cfg(kernel: StationaryKernel) -> StationaryConfig {
+        StationaryConfig {
+            kernel,
+            use_mams: false,
+            chains: 4,
+            superchains: 2,
+            n_req: 400,
+            n_warmup: 150,
+            batch_draws: 200,
+            max_evals: 400_000,
+            seed: 7,
+            init_metric: None,
+        }
+    }
+
+    /// Chains started in the left mode stay trapped under pure local HMC/NUTS; with the
+    /// global `q0` move they visit both modes in the right proportion.
+    #[test]
+    fn global_q0_move_unlocks_cross_mode_mixing() {
+        let t = bimodal();
+        let q = q0(0.5, 0.8);
+        let inits = vec![vec![-MU], vec![-MU + 0.3]];
+        for kernel in [StationaryKernel::Chees, StationaryKernel::PooledNuts] {
+            let c = cfg(kernel);
+            let local = run_stationary(&t, &inits, &c).unwrap();
+            let right = |o: &super::StationaryOutput| {
+                let all = o.pooled();
+                all.iter().filter(|x| x[0] > 0.0).count() as f64 / all.len() as f64
+            };
+            assert_eq!(
+                right(&local),
+                0.0,
+                "{kernel:?}: local kernel crossed the barrier"
+            );
+            assert_eq!(local.imh_proposed, 0);
+            let global =
+                run_stationary_with_global_q0(&t, &inits, &c, None, Some(GlobalQ0::new(&q)))
+                    .unwrap();
+            let f = right(&global);
+            assert!((f - W_RIGHT).abs() < 0.1, "{kernel:?}: mode mass {f}");
+            assert!(global.imh_accepted > 0 && global.imh_proposed >= global.imh_accepted);
+            assert!(global.converged, "{kernel:?}: {:?}", global.convergence);
+        }
+        // Wrong-dimensional q0 is rejected up front.
+        let q2 = GaussianProposal::isotropic(vec![0.0, 0.0], 1.0);
+        assert!(
+            run_stationary_with_global_q0(
+                &t,
+                &inits,
+                &cfg(StationaryKernel::Chees),
+                None,
+                Some(GlobalQ0::new(&q2))
+            )
+            .is_err()
+        );
+        assert_eq!(q2.dim(), 2);
+    }
+
+    /// Every supplied init seeds its own superchain (no silent cap at `superchains`), and the
+    /// classic pairing is unchanged when there are no more inits than superchains.
+    #[test]
+    fn superchains_cover_every_init() {
+        assert_eq!(superchain_map(8, 2, 2), vec![0, 0, 1, 1, 0, 0, 1, 1]);
+        assert_eq!(superchain_map(8, 2, 4), vec![0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(superchain_map(4, 2, 4), vec![0, 1, 2, 3]);
+        assert_eq!(superchain_map(4, 2, 9), vec![0, 1, 2, 3]);
+        let t = bimodal();
+        let inits = vec![vec![-MU], vec![-MU + 0.2], vec![MU], vec![MU - 0.2]];
+        let mut c = cfg(StationaryKernel::Chees);
+        c.chains = 8;
+        let out = run_stationary(&t, &inits, &c).unwrap();
+        assert_eq!(out.superchain_of, vec![0, 0, 1, 1, 2, 2, 3, 3]);
+        // Superchains 2 and 3 start (and stay) in the right mode.
+        for (ch, &k) in out.chains.iter().zip(&out.superchain_of) {
+            let right = ch.iter().filter(|x| x[0] > 0.0).count();
+            assert_eq!(right == ch.len(), k >= 2, "superchain {k}");
+        }
+    }
+
+    /// Pooled NUTS global-q0 schedule must advance continuously across production batches
+    /// rather than resetting at each batch boundary.
+    #[test]
+    fn pooled_nuts_global_q0_period_spans_batches() {
+        let t = bimodal();
+        let q = q0(0.5, 0.8);
+        let mut c = cfg(StationaryKernel::PooledNuts);
+        c.chains = 4;
+        c.batch_draws = 10;
+        c.n_req = 10_000;
+        c.max_evals = 2_500;
+        let period = 7usize;
+        let inits = vec![vec![-MU], vec![MU]];
+        let out =
+            run_stationary_with_global_q0(&t, &inits, &c, None, Some(GlobalQ0 { q0: &q, period }))
+                .unwrap();
+        let draws_per_chain = out.chains[0].len() as u64;
+        assert!(
+            draws_per_chain >= 20,
+            "expected >= 2 batches, got {draws_per_chain} draws/chain"
+        );
+        let expected_per_chain = (0..draws_per_chain)
+            .filter(|&s| s.is_multiple_of(period as u64))
+            .count() as u64;
+        assert_eq!(
+            out.imh_proposed,
+            expected_per_chain * c.chains as u64,
+            "imh_proposed mismatch across batches (draws_per_chain={draws_per_chain})"
+        );
+    }
 }
