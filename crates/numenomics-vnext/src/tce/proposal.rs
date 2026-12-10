@@ -48,6 +48,11 @@ pub trait Proposal: Send + Sync {
     fn domination_certificate(&self) -> Option<DominationCertificate> {
         None
     }
+    /// Basin Gaussian charts `(mean, chol)` of the core components, paired with their
+    /// positive mixture weights (empty when unknown).
+    fn basin_charts(&self) -> Vec<(&GaussianProposal, f64)> {
+        Vec::new()
+    }
 }
 
 /// Population overlap certificate of a reference `q = (1 - lambda) q_core + lambda q_tail`
@@ -176,11 +181,24 @@ impl GaussianProposal {
         c
     }
 
-    fn whiten(&self, x: &[f64]) -> Vec<f64> {
+    /// `ln |det L|` where `L` is the lower Cholesky factor of the covariance.
+    pub const fn log_det_half(&self) -> f64 {
+        self.log_det_half
+    }
+
+    /// `L^{-1} (x - mean)`.
+    pub fn whiten(&self, x: &[f64]) -> Vec<f64> {
         let d = self.mean.len();
         let mut z: Vec<f64> = x.iter().zip(&self.mean).map(|(a, b)| a - b).collect();
         linalg::solve_lower(&self.chol, d, &mut z);
         z
+    }
+
+    /// `L z + mean` (exact inverse of [`Self::whiten`]).
+    pub fn unwhiten(&self, z: &[f64]) -> Vec<f64> {
+        let d = self.mean.len();
+        let lz = linalg::mul_lower(&self.chol, d, z);
+        self.mean.iter().zip(lz).map(|(m, v)| m + v).collect()
     }
 }
 
@@ -212,6 +230,9 @@ impl Proposal for GaussianProposal {
     }
     fn basin_centers(&self) -> Vec<Vec<f64>> {
         vec![self.mean.clone()]
+    }
+    fn basin_charts(&self) -> Vec<(&GaussianProposal, f64)> {
+        vec![(self, 1.0)]
     }
 }
 
@@ -508,6 +529,18 @@ impl Proposal for MixtureProposal {
     fn domination_certificate(&self) -> Option<DominationCertificate> {
         let c = self.domination?;
         DominationCertificate::new(c, self.defensive_weight().unwrap_or(0.0)).ok()
+    }
+    fn basin_charts(&self) -> Vec<(&GaussianProposal, f64)> {
+        self.core_components()
+            .flat_map(|c| {
+                let w = self.log_weights[c].exp();
+                let mut charts = self.components[c].basin_charts();
+                for (_, cw) in &mut charts {
+                    *cw *= w;
+                }
+                charts
+            })
+            .collect()
     }
 }
 

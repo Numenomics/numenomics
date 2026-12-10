@@ -66,6 +66,9 @@ pub struct StageParams {
     /// Auxiliary per-chart metrics cycled by move index (`charts[g % len]` for move `g`);
     /// empty = every move uses [`Self::metric`].
     pub charts: Vec<Metric>,
+    /// Per-chart leapfrog step sizes cycled by move index (`chart_eps[g % len]` for move
+    /// `g`); empty = every move uses [`Self::eps`].
+    pub chart_eps: Vec<f64>,
 }
 
 impl StageParams {
@@ -77,6 +80,7 @@ impl StageParams {
             metric,
             moves: 1,
             charts: Vec::new(),
+            chart_eps: Vec::new(),
         }
     }
 
@@ -86,6 +90,24 @@ impl StageParams {
             &self.metric
         } else {
             &self.charts[g % self.charts.len()]
+        }
+    }
+
+    /// Leapfrog step size of move `g` (`0`-based across the waste-free steps of the stage).
+    pub fn eps_of_move(&self, g: usize) -> f64 {
+        if self.chart_eps.is_empty() {
+            self.eps
+        } else {
+            self.chart_eps[g % self.chart_eps.len()]
+        }
+    }
+
+    /// Minimum leapfrog step size across all charts (equals `eps` when `chart_eps` is empty).
+    pub fn min_eps(&self) -> f64 {
+        if self.chart_eps.is_empty() {
+            self.eps
+        } else {
+            self.chart_eps.iter().copied().fold(self.eps, f64::min)
         }
     }
 }
@@ -291,6 +313,33 @@ pub fn stage_worst_case_evals(settings: &SmcSettings, stage: u64, eps: f64) -> u
     stage_worst_case_evals_with_moves(settings, stage, eps, 1)
 }
 
+/// Deterministic worst-case evaluations of a stage given its frozen [`StageParams`],
+/// accounting for per-chart step sizes `sp.eps_of_move(g)`.
+fn stage_worst_case_evals_for_params(
+    settings: &SmcSettings,
+    stage: u64,
+    sp: &StageParams,
+) -> usize {
+    if sp.chart_eps.is_empty() {
+        return stage_worst_case_evals_with_moves(settings, stage, sp.eps, sp.moves);
+    }
+    let moves = sp.moves.max(1);
+    let mut per_lane = 0usize;
+    for k in 1..settings.steps_per_lane {
+        for j in 0..moves {
+            let g = (k - 1) * moves + j;
+            per_lane = per_lane.saturating_add(transition_leapfrogs(
+                stage,
+                settings.steps_per_lane,
+                k,
+                j,
+                sp.eps_of_move(g),
+            ));
+        }
+    }
+    settings.lanes.saturating_mul(per_lane.saturating_add(1))
+}
+
 /// Deterministic worst-case evaluations of a frozen-ladder pass (`F-11`): the initial
 /// cloud (value + reference gradient per particle) plus every stage's
 /// [`stage_worst_case_evals_with_moves`] at its frozen move count. Reserving this up front
@@ -301,11 +350,10 @@ pub fn frozen_pass_worst_case_evals(settings: &SmcSettings, ladder: &[StageParam
         .iter()
         .enumerate()
         .fold(2 * settings.n_particles(), |acc, (t, sp)| {
-            acc.saturating_add(stage_worst_case_evals_with_moves(
+            acc.saturating_add(stage_worst_case_evals_for_params(
                 settings,
                 t as u64 + 1,
-                sp.eps,
-                sp.moves,
+                sp,
             ))
         })
 }
@@ -540,30 +588,44 @@ fn chart_stratified_resample(
         .collect()
 }
 
-/// Per-chart metrics (one per chart with at least two positive-weight members) when some
-/// coordinate's chart variances differ by more than the squared leapfrog stability factor
-/// `LEAPFROG_STABILITY^2`; empty when one metric serves every chart.
-fn chart_metrics(points: &[Point], w: &[f64], labels: &[usize], corr: f64) -> Vec<Metric> {
+/// Per-chart metrics and weighted chart means (one per chart with at least two
+/// positive-weight members) when some coordinate's chart variances differ by more than the
+/// squared leapfrog stability factor `LEAPFROG_STABILITY^2`; empty when one metric serves
+/// every chart.
+fn chart_metrics(
+    points: &[Point],
+    w: &[f64],
+    labels: &[usize],
+    corr: f64,
+) -> (Vec<Metric>, Vec<Vec<f64>>) {
     let k = labels.iter().copied().max().map_or(0, |m| m + 1);
     if k < 2 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    let charts: Vec<Metric> = (0..k)
-        .filter_map(|c| {
-            let members: Vec<usize> = (0..points.len())
-                .filter(|&i| labels[i] == c && w[i] > 0.0)
-                .collect();
-            if members.len() < 2 {
-                return None;
+    let d_dim = points.first().map_or(0, |p| p.x.len());
+    let mut charts = Vec::new();
+    let mut means = Vec::new();
+    for c in 0..k {
+        let members: Vec<usize> = (0..points.len())
+            .filter(|&i| labels[i] == c && w[i] > 0.0)
+            .collect();
+        if members.len() < 2 {
+            continue;
+        }
+        let total: f64 = members.iter().map(|&i| w[i]).sum();
+        let wn: Vec<f64> = members.iter().map(|&i| w[i] / total).collect();
+        let refs: Vec<&[f64]> = members.iter().map(|&i| points[i].x.as_slice()).collect();
+        let mut mean_c = vec![0.0; d_dim];
+        for (x, &wi) in refs.iter().zip(&wn) {
+            for (mc, &xj) in mean_c.iter_mut().zip(*x) {
+                *mc += wi * xj;
             }
-            let total: f64 = members.iter().map(|&i| w[i]).sum();
-            let wn: Vec<f64> = members.iter().map(|&i| w[i] / total).collect();
-            let refs: Vec<&[f64]> = members.iter().map(|&i| points[i].x.as_slice()).collect();
-            Some(Metric::from_samples_with_corr(&refs, Some(&wn), corr))
-        })
-        .collect();
+        }
+        charts.push(Metric::from_samples_with_corr(&refs, Some(&wn), corr));
+        means.push(mean_c);
+    }
     if charts.len() < 2 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let vars: Vec<Vec<f64>> = charts.iter().map(Metric::diag_variances).collect();
     let d = vars[0].len();
@@ -573,7 +635,11 @@ fn chart_metrics(points: &[Point], w: &[f64], labels: &[usize], corr: f64) -> Ve
         });
         hi > LEAPFROG_STABILITY * LEAPFROG_STABILITY * lo
     });
-    if heterogeneous { charts } else { Vec::new() }
+    if heterogeneous {
+        (charts, means)
+    } else {
+        (Vec::new(), Vec::new())
+    }
 }
 
 /// Reference within-chart variances and chart means used to compute chart-centered
@@ -650,6 +716,8 @@ struct Lane {
     acc: f64,
     last_acc: f64,
     grads: usize,
+    chart_acc: Vec<f64>,
+    chart_cnt: Vec<usize>,
 }
 
 impl Lane {
@@ -660,22 +728,35 @@ impl Lane {
         pot: &dyn Potential,
         sp: &StageParams,
         eps: f64,
+        chart_means: &[Vec<f64>],
         stage: u64,
         steps: usize,
         k: usize,
         j: usize,
         g: usize,
     ) {
-        let n_steps = transition_leapfrogs(stage, steps, k, j, eps);
+        let step_eps = if sp.chart_eps.is_empty() {
+            eps
+        } else {
+            sp.eps_of_move(g)
+        };
+        let n_steps = transition_leapfrogs(stage, steps, k, j, step_eps);
         let o = hmc_transition_with(
             pot,
             &self.cur,
-            eps,
+            step_eps,
             n_steps,
             sp.metric_of_move(g),
             &mut self.rng,
             &mut self.scratch,
         );
+        if !self.chart_acc.is_empty() && chart_means.len() == self.chart_acc.len() {
+            let c = g % self.chart_acc.len();
+            if nearest_chart_mean(&self.cur.x, chart_means) == c {
+                self.chart_acc[c] += o.accept_prob;
+                self.chart_cnt[c] += 1;
+            }
+        }
         self.last_acc = o.accept_prob;
         self.acc += o.accept_prob;
         self.grads += o.n_grads;
@@ -788,6 +869,7 @@ enum MovePlan<'a> {
 struct Mutation {
     particles: Vec<Point>,
     accept: f64,
+    chart_accept: Vec<f64>,
     n_grads: usize,
     moves: usize,
     /// Step size for the frozen replay (the pilot probe may re-tune it).
@@ -800,6 +882,7 @@ fn mutate(
     ancestors: &[Point],
     steps_per_lane: usize,
     sp: &StageParams,
+    chart_means: &[Vec<f64>],
     plan: &MovePlan<'_>,
     seed: u64,
     phase: PhaseDomain,
@@ -807,6 +890,11 @@ fn mutate(
     stage: u64,
 ) -> Mutation {
     let n_lanes = ancestors.len();
+    let n_charts = if sp.charts.len() >= 2 && chart_means.len() == sp.charts.len() {
+        sp.charts.len()
+    } else {
+        0
+    };
     let mut lanes: Vec<Lane> = ancestors
         .iter()
         .enumerate()
@@ -823,6 +911,8 @@ fn mutate(
                 acc: 0.0,
                 last_acc: 0.0,
                 grads: 0,
+                chart_acc: vec![0.0; n_charts],
+                chart_cnt: vec![0; n_charts],
             }
         })
         .collect();
@@ -847,14 +937,18 @@ fn mutate(
         loop {
             let e = eps;
             par_for_each_mut(&mut lanes, |_, l| {
-                l.step(pot, sp, e, stage, steps_per_lane, 1, r, r);
+                l.step(pot, sp, e, chart_means, stage, steps_per_lane, 1, r, r);
             });
             spent = spent.saturating_add(lanes_x(transition_leapfrogs(
                 stage,
                 steps_per_lane,
                 1,
                 r,
-                eps,
+                if sp.chart_eps.is_empty() {
+                    e
+                } else {
+                    sp.eps_of_move(r)
+                },
             )));
             r += 1;
             if !(lag1_autocorrelation(&lanes, stats) > DECORRELATED_LAG1) {
@@ -894,7 +988,17 @@ fn mutate(
     par_for_each_mut(&mut lanes, |_, l| {
         for k in first_k..steps_per_lane {
             for j in 0..moves {
-                l.step(pot, sp, e, stage, steps_per_lane, k, j, (k - 1) * moves + j);
+                l.step(
+                    pot,
+                    sp,
+                    e,
+                    chart_means,
+                    stage,
+                    steps_per_lane,
+                    k,
+                    j,
+                    (k - 1) * moves + j,
+                );
             }
             l.chain.push(l.cur.clone());
         }
@@ -902,15 +1006,32 @@ fn mutate(
     let mut particles = Vec::with_capacity(n_lanes * steps_per_lane);
     let mut acc = 0.0;
     let mut n_grads = 0;
+    let mut chart_acc = vec![0.0; n_charts];
+    let mut chart_cnt = vec![0usize; n_charts];
     for l in lanes {
         particles.extend(l.chain);
         acc += l.acc;
         n_grads += l.grads;
+        for c in 0..n_charts {
+            chart_acc[c] += l.chart_acc[c];
+            chart_cnt[c] += l.chart_cnt[c];
+        }
     }
     let n_moves = (n_lanes * steps_per_lane.saturating_sub(1) * moves).max(1);
+    let mean_acc = acc / n_moves as f64;
+    let chart_accept = (0..n_charts)
+        .map(|c| {
+            if chart_cnt[c] > 0 {
+                chart_acc[c] / chart_cnt[c] as f64
+            } else {
+                mean_acc
+            }
+        })
+        .collect();
     Mutation {
         particles,
-        accept: acc / n_moves as f64,
+        accept: mean_acc,
+        chart_accept,
         n_grads,
         moves,
         eps,
@@ -1006,6 +1127,7 @@ fn smc_pass_with(
     let mut stage_samples = vec![cloud.iter().map(|p| lq_aux(p, 0.0)).collect::<Vec<_>>()];
     let mut n_collapse = 0;
     let mut eps = 1.0 / (d.max(1) as f64).powf(0.25);
+    let mut chart_eps: Vec<f64> = Vec::new();
     // Basin centres are a fixed property of `q0`: the frozen pass derives the same chart
     // labels from its own population, so stratification never reads pilot randomness.
     let centers = q0.basin_centers();
@@ -1015,10 +1137,12 @@ fn smc_pass_with(
         if beta >= 1.0 || frozen.is_some_and(|fp| t >= fp.len()) {
             break;
         }
-        let stage_eps = frozen.map_or(eps, |fp| fp[t].eps);
-        let stage_moves = frozen.map_or(1, |fp| fp[t].moves);
-        let stage_cost =
-            stage_worst_case_evals_with_moves(settings, t as u64 + 1, stage_eps, stage_moves);
+        let stage_cost = if let Some(fp) = frozen {
+            stage_worst_case_evals_for_params(settings, t as u64 + 1, &fp[t])
+        } else {
+            let min_eps = chart_eps.iter().copied().fold(eps, f64::min);
+            stage_worst_case_evals_with_moves(settings, t as u64 + 1, min_eps, 1)
+        };
         if (n_values + n_grads).saturating_add(stage_cost) > settings.max_evals {
             break;
         }
@@ -1071,6 +1195,7 @@ fn smc_pass_with(
             beta: new_beta,
         };
         // Stage parameters: frozen, or adapted from the reweighted cloud.
+        let mut chart_means = Vec::new();
         let mut sp = if let Some(fp) = frozen {
             fp[t].clone()
         } else {
@@ -1098,7 +1223,15 @@ fn smc_pass_with(
             };
             let mut sp = StageParams::new(new_beta, eps, metric);
             if opts.charts {
-                sp.charts = chart_metrics(&cloud, &w, &labels, corr);
+                let (charts, means) = chart_metrics(&cloud, &w, &labels, corr);
+                if charts.len() >= 2 {
+                    if chart_eps.len() != charts.len() {
+                        chart_eps = vec![eps; charts.len()];
+                    }
+                    sp.charts = charts;
+                    sp.chart_eps.clone_from(&chart_eps);
+                    chart_means = means;
+                }
             }
             sp
         };
@@ -1134,6 +1267,7 @@ fn smc_pass_with(
             &ancestors,
             settings.steps_per_lane,
             &sp,
+            &chart_means,
             &plan,
             settings.seed,
             phase,
@@ -1150,6 +1284,19 @@ fn smc_pass_with(
             // stability before high-curvature stages near `beta = 1`.
             eps = (sp.eps * (mutation.accept - HMC_OPTIMAL_ACCEPT).exp())
                 .clamp(f64::MIN_POSITIVE, QUARTER_PERIOD);
+            if !sp.chart_eps.is_empty() && mutation.chart_accept.len() == sp.chart_eps.len() {
+                chart_eps = sp
+                    .chart_eps
+                    .iter()
+                    .zip(&mutation.chart_accept)
+                    .map(|(&ce, &ca)| {
+                        (ce * (ca - HMC_OPTIMAL_ACCEPT).exp())
+                            .clamp(f64::MIN_POSITIVE, QUARTER_PERIOD)
+                    })
+                    .collect();
+            } else {
+                chart_eps.clear();
+            }
         }
         stages.push(StageRecord {
             beta: new_beta,
@@ -1497,6 +1644,47 @@ mod tests {
             "Gaussian cost: adaptive {} vs fixed {}",
             rg.n_grads,
             rgf.n_grads
+        );
+    }
+
+    #[test]
+    fn per_chart_eps_adapts_independently_on_spike_slab() {
+        // Two separated modes with 20x scale ratio: 0.05 spike at (-4, -4) and 1.0 slab at (4, 4).
+        let target = mixture_target(
+            vec![[-4.0, -4.0], [4.0, 4.0]],
+            vec![0.5, 0.5],
+            vec![0.05, 1.0],
+        );
+        let q0 = MixtureProposal::new(
+            vec![
+                Box::new(GaussianProposal::isotropic(vec![-4.0, -4.0], 0.1)),
+                Box::new(GaussianProposal::isotropic(vec![4.0, 4.0], 1.2)),
+            ],
+            &[0.5, 0.5],
+        )
+        .unwrap();
+        let s = SmcSettings {
+            lanes: 32,
+            steps_per_lane: 4,
+            cess_fraction: 0.7,
+            seed: 42,
+            max_evals: 200_000,
+        };
+        let (ladder, pilot) = super::smc_pass(&target, &q0, &s, None, 0);
+        assert!(pilot.reached_beta_one, "pilot should reach beta=1");
+        assert!(
+            ladder.iter().any(|sp| sp.chart_eps.len() == 2),
+            "expected per-chart step sizes on multi-scale spike-slab"
+        );
+        // Frozen replay must respect worst-case evals and remain unbiased.
+        let worst = super::frozen_pass_worst_case_evals(&s, &ladder);
+        let (_, prod) = super::smc_pass(&target, &q0, &s, Some(&ladder), 1);
+        assert!(prod.reached_beta_one);
+        assert!(
+            prod.n_values + prod.n_grads <= worst,
+            "frozen pass evals {} exceeded worst-case {}",
+            prod.n_values + prod.n_grads,
+            worst
         );
     }
 }
