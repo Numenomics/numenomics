@@ -6,9 +6,22 @@
 //! estimate `H_k` defines the Gaussian `q_k = N(x_k + H_k grad ln p(x_k), H_k)`; its ELBO is
 //! estimated with common random numbers and the best `q_k` is returned.
 //!
-//! [`multipath_reference`] runs several paths from overdispersed starts, merges paths that
-//! landed in the same basin and returns the normalized mixture reference used by the TCE:
-//! a single path covers one mode, and tempering cannot move mass between separated modes.
+//! **Hessian certificate.** At the end of every quasi-Newton segment the symmetric
+//! central-difference Hessian `H` of `ln p` is formed (`2 d` gradients, the cost of about
+//! two Pathfinder iterations, each of which already pays `>= d + 1` ELBO evaluations and a
+//! `d x d` Cholesky). If `-H` is positive definite the endpoint is a certified local
+//! maximum and the Laplace Gaussian `N(x* + (-H)^{-1} g, (-H)^{-1})` competes with the path
+//! Gaussians on the same common-random-number ELBO (fixes the rank-deficient covariance of
+//! a two-iteration path on curved ridges). If `-H` has a non-positive eigenvalue at a
+//! critical point (a saddle, e.g. the symmetric point of a label-switching mixture), the
+//! path steps along the negative-curvature eigenvector and restarts L-BFGS.
+//!
+//! [`multipath_basins`] launches antithetic Pathfinder starts until the Good–Turing
+//! estimate of the unseen-basin mass `n_1 / K` (at its upper `1 - alpha` bound) falls to
+//! the contract's `alpha`, identifies
+//! basins by the symmetric Jeffreys divergence of their Gaussians, and returns the
+//! normalized mixture reference used by the TCE: a single path covers one mode, and
+//! tempering cannot move mass between separated modes.
 
 use numenomics_core::rng::PhaseDomain;
 
@@ -80,6 +93,12 @@ pub struct PathfinderResult {
     pub iterations: usize,
     /// Target evaluations used.
     pub n_evals: usize,
+    /// Hessian-certified Laplace Gaussian `N(x*, (-H)^{-1})` at [`Self::mode`] when the
+    /// finite-difference `-H` there is positive definite (a certified local maximum);
+    /// `None` when the certificate was unaffordable or the endpoint is not a maximum.
+    pub laplace: Option<GaussianProposal>,
+    /// Negative-curvature saddle escapes taken (each restarted L-BFGS uphill).
+    pub saddle_escapes: usize,
 }
 
 struct Eval<'a> {
@@ -100,7 +119,598 @@ impl Eval<'_> {
     }
 }
 
+/// Symmetric Jeffreys divergence `D_J(a, b) = KL(a || b) + KL(b || a)` of two Gaussians:
+///
+/// `D_J = (tr(S_b^{-1} S_a) + tr(S_a^{-1} S_b) - 2 d) / 2 + dm^T (S_a^{-1} + S_b^{-1}) dm / 2`.
+///
+/// Unlike a Mahalanobis gate in one basin's metric or a chord barrier test, it sees scale:
+/// a broad slab and a sharp spike at the same centre have `D_J ~ d s^2 / 2` for scale
+/// ratio `s`, while two estimates of one basin have `D_J ~ 0`.
+pub fn jeffreys_divergence(a: &GaussianProposal, b: &GaussianProposal) -> f64 {
+    let (scale, location) = jeffreys_parts(a, b);
+    let dj = scale + location;
+    if dj.is_nan() {
+        f64::INFINITY
+    } else {
+        dj.max(0.0)
+    }
+}
+
+/// The scale part `(tr(S_b^{-1} S_a) + tr(S_a^{-1} S_b) - 2 d) / 2` and the location part
+/// `dm^T (S_a^{-1} + S_b^{-1}) dm / 2` of [`jeffreys_divergence`].
+fn jeffreys_parts(a: &GaussianProposal, b: &GaussianProposal) -> (f64, f64) {
+    let d = a.mean.len();
+    if d == 0 || b.mean.len() != d {
+        return if d == b.mean.len() {
+            (0.0, 0.0)
+        } else {
+            (f64::INFINITY, f64::INFINITY)
+        };
+    }
+    // ||L_y^{-1} L_x||_F^2 = tr(S_y^{-1} S_x), column by column of the lower factor L_x.
+    let trace = |lx: &[f64], ly: &[f64]| {
+        let mut acc = 0.0;
+        let mut col = vec![0.0; d];
+        for j in 0..d {
+            for (i, c) in col.iter_mut().enumerate() {
+                *c = lx[i * d + j];
+            }
+            linalg::solve_lower(ly, d, &mut col);
+            acc += col.iter().map(|v| v * v).sum::<f64>();
+        }
+        acc
+    };
+    let maha = |l: &[f64]| {
+        let mut dm: Vec<f64> = a.mean.iter().zip(&b.mean).map(|(x, y)| x - y).collect();
+        linalg::solve_lower(l, d, &mut dm);
+        dm.iter().map(|v| v * v).sum::<f64>()
+    };
+    (
+        (0.5 * (trace(&a.chol, &b.chol) + trace(&b.chol, &a.chol) - 2.0 * d as f64)).max(0.0),
+        f64::midpoint(maha(&a.chol), maha(&b.chol)),
+    )
+}
+
+/// Squared Mahalanobis distance between the centres in the metric of the broader
+/// Gaussian (larger `det S`).
+fn broad_mahalanobis(a: &GaussianProposal, b: &GaussianProposal) -> f64 {
+    let d = a.mean.len();
+    let log_det = |q: &GaussianProposal| linalg::chol_log_det(&q.chol, d);
+    let broad = if log_det(a) >= log_det(b) { a } else { b };
+    let mut dm: Vec<f64> = a.mean.iter().zip(&b.mean).map(|(x, y)| x - y).collect();
+    linalg::solve_lower(&broad.chol, d, &mut dm);
+    dm.iter().map(|v| v * v).sum()
+}
+
+/// Basin identity threshold: the upper-`alpha` quantile of `chi^2_d`.
+///
+/// For two basins with a common covariance `D_J` is the squared Mahalanobis distance of
+/// their centres, which is `chi^2_d` distributed when one centre is a draw from the
+/// other basin's Gaussian; `D_J` above this quantile rejects "same basin" at the
+/// contract's level `alpha`. Solved by bisection on [`crate::num::chi2_sf`] to machine
+/// precision (`f64::MANTISSA_DIGITS` halvings).
+pub fn basin_identity_threshold(d: usize, alpha: f64) -> f64 {
+    let d = d.max(1);
+    let mut hi = d as f64;
+    while crate::num::chi2_sf(hi, d) > alpha && hi.is_finite() {
+        hi *= 2.0;
+    }
+    if !hi.is_finite() {
+        return f64::MAX;
+    }
+    let mut lo = 0.0;
+    for _ in 0..f64::MANTISSA_DIGITS {
+        let mid = f64::midpoint(lo, hi);
+        if crate::num::chi2_sf(mid, d) > alpha {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
+/// Two Gaussians are the same mixture component iff their symmetric Jeffreys divergence
+/// is within [`basin_identity_threshold`].
+pub fn same_component(a: &GaussianProposal, b: &GaussianProposal, alpha: f64) -> bool {
+    jeffreys_divergence(a, b) <= basin_identity_threshold(a.mean.len(), alpha)
+}
+
+/// Scale-aware basin identity of two Pathfinder results (threshold `tau` =
+/// [`basin_identity_threshold`]):
+///
+/// * both endpoints Hessian-certified maxima: distinct maxima (`D_J` of their Laplace
+///   Gaussians `> tau`) are distinct basins; one maximum is one basin **unless** the two
+///   Gaussians are nested scale components of it — centres within `tau` in the broader
+///   one's metric, scale part of `D_J` above `tau`, and both carrying mass: ELBOs within
+///   `ln(1 / alpha)` (for disjoint components `ELBO_k ~ ln Z + ln w_k`, so this keeps a
+///   component holding at least `alpha` of the other's mass; lighter ones are the
+///   defensive tail's job). A sharp spike inside a broad slab is never merged; pieces of
+///   one curved ridge approximated at different points (non-nested) climb to the same
+///   certified maximum and are merged;
+/// * otherwise (no certificate): `D_J` of the two path Gaussians `<= tau`.
+pub fn same_basin(a: &PathfinderResult, b: &PathfinderResult, alpha: f64) -> bool {
+    let tau = basin_identity_threshold(a.q.mean.len(), alpha);
+    match (&a.laplace, &b.laplace) {
+        (Some(la), Some(lb)) => {
+            if jeffreys_divergence(la, lb) > tau {
+                return false;
+            }
+            let nested = broad_mahalanobis(&a.q, &b.q) <= tau;
+            let (scale, _) = jeffreys_parts(&a.q, &b.q);
+            let both_carry_mass = (a.elbo - b.elbo).abs() <= -alpha.ln();
+            !(nested && scale > tau && both_carry_mass)
+        }
+        _ => jeffreys_divergence(&a.q, &b.q) <= tau,
+    }
+}
+
+/// Launch cap of the mode discovery: the smallest `K` with `(1 - alpha)^K <= alpha`.
+///
+/// After `K` independent launches a basin whose attraction mass is at least `alpha` has
+/// been missed with probability at most `alpha`, so further launches cannot change the
+/// `alpha`-level conclusion; the Good–Turing rule usually stops long before.
+pub fn discovery_launch_cap(alpha: f64) -> usize {
+    let k = alpha.ln() / (1.0 - alpha).ln();
+    if k.is_finite() && k >= 1.0 {
+        k.ceil() as usize
+    } else {
+        1
+    }
+}
+
+/// Good–Turing estimate `n_1 / K` of the attraction mass of still-unseen basins, from the
+/// launch counts per discovered basin (`n_1` = basins seen exactly once, `K` = launches).
+pub fn good_turing_unseen_mass(hits: &[usize]) -> f64 {
+    let k: usize = hits.iter().sum();
+    if k == 0 {
+        return 1.0;
+    }
+    hits.iter().filter(|&&h| h == 1).count() as f64 / k as f64
+}
+
+/// One-sided upper `1 - alpha` confidence bound on the unseen-basin mass: the Good–Turing
+/// estimate `n_1 / K` plus `z_{1 - alpha}` standard errors from Esty's (1983) variance
+/// `Var ~ (n_1 (1 - n_1 / K) + 2 n_2) / K^2` (`n_2` = basins seen exactly twice). With
+/// few launches the point estimate is `0` as soon as every basin was re-seen once, which
+/// stops too early when launches are correlated (antithetic pairs land in mirrored basins
+/// together); the `n_2` term keeps launching until the counts are stable.
+pub fn good_turing_unseen_upper(hits: &[usize], alpha: f64) -> f64 {
+    let k: usize = hits.iter().sum();
+    if k == 0 {
+        return 1.0;
+    }
+    let kf = k as f64;
+    let n1 = hits.iter().filter(|&&h| h == 1).count() as f64;
+    let n2 = hits.iter().filter(|&&h| h == 2).count() as f64;
+    let var = (n1 * (1.0 - n1 / kf) + 2.0 * n2).max(0.0) / (kf * kf);
+    n1 / kf + crate::num::norm_quantile(1.0 - alpha) * var.sqrt()
+}
+
+/// Shared state of one Pathfinder run (one or more L-BFGS segments joined by saddle
+/// escapes): evaluation counter, common random numbers and the best candidates.
+struct PathState<'a, 'b> {
+    ev: Eval<'a>,
+    d: usize,
+    max_evals: usize,
+    zs: Vec<Vec<f64>>,
+    y: Vec<f64>,
+    lz: Vec<f64>,
+    /// Gaussians a candidate must differ from (Jeffreys identity) to count as novel.
+    exclude: &'b [GaussianProposal],
+    alpha: f64,
+    best: Option<(f64, GaussianProposal)>,
+    best_novel: Option<(f64, GaussianProposal)>,
+}
+
+impl PathState<'_, '_> {
+    fn can_afford(&self, n: usize) -> bool {
+        self.ev.n + n <= self.max_evals
+    }
+
+    fn elbo(&mut self, q: &GaussianProposal) -> f64 {
+        let d = self.d;
+        let mut acc = 0.0;
+        for z in &self.zs {
+            linalg::mul_lower_into(&q.chol, d, z, &mut self.lz);
+            for ((yi, m), l) in self.y.iter_mut().zip(&q.mean).zip(self.lz.iter()) {
+                *yi = m + l;
+            }
+            let lp = self.ev.value(&self.y);
+            if !lp.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            acc += lp - q.log_prob(&self.y);
+        }
+        acc / self.zs.len() as f64
+    }
+
+    /// ELBO of a candidate (caller checked the budget), recorded as the best overall
+    /// and/or the best novel candidate.
+    fn offer(&mut self, q: GaussianProposal) -> f64 {
+        let e = self.elbo(&q);
+        let novel = self
+            .exclude
+            .iter()
+            .all(|b| !same_component(&q, b, self.alpha));
+        if novel && self.best_novel.as_ref().is_none_or(|(b, _)| e > *b) {
+            self.best_novel = Some((e, q.clone()));
+        }
+        if self.best.as_ref().is_none_or(|(b, _)| e > *b) {
+            self.best = Some((e, q));
+        }
+        e
+    }
+}
+
+fn local_q(x: &[f64], h: &[f64], g: &[f64]) -> Result<GaussianProposal, VNextError> {
+    let d = x.len();
+    let hg = linalg::matvec(h, d, d, g);
+    let mean: Vec<f64> = x.iter().zip(&hg).map(|(a, b)| a + b).collect();
+    GaussianProposal::from_cov(mean, h)
+}
+
+/// Endpoint of one L-BFGS segment.
+struct Segment {
+    x: Vec<f64>,
+    lp: f64,
+    g: Vec<f64>,
+    h: Vec<f64>,
+    iterations: usize,
+}
+
+/// One dense-BFGS ascent segment from `(x, lp, g)` with the ELBO stopping law; every
+/// iterate's local Gaussian is offered to `st`.
+fn segment(st: &mut PathState<'_, '_>, mut x: Vec<f64>, mut lp: f64, mut g: Vec<f64>) -> Segment {
+    let d = st.d;
+    let mut h = vec![0.0; d * d];
+    let gnorm = g
+        .iter()
+        .map(|v| v * v)
+        .sum::<f64>()
+        .sqrt()
+        .max(f64::MIN_POSITIVE);
+    for i in 0..d {
+        h[i * d + i] = 1.0 / gnorm.max(1.0);
+    }
+    let mut prev_best = f64::NEG_INFINITY;
+    let mut iterations = 0;
+    let mut n_pairs = 0usize;
+    let mut small_streak = 0usize;
+    let mut evaluated_last = false;
+    let stride = elbo_stride(d);
+    let min_pairs = d.clamp(1, MIN_CURVATURE_PAIRS);
+    loop {
+        iterations += 1;
+        if !st.can_afford(1) {
+            break;
+        }
+        // Search direction (ascent on ln p).
+        let dir = linalg::matvec(&h, d, d, &g);
+        let slope: f64 = dir.iter().zip(&g).map(|(a, b)| a * b).sum();
+        if !(slope > 0.0) {
+            break;
+        }
+        let Some((xn, lpn, gn)) = armijo_step(st, &x, lp, &dir, slope) else {
+            break;
+        };
+        let s: Vec<f64> = xn.iter().zip(&x).map(|(a, b)| a - b).collect();
+        let s_norm2: f64 = s.iter().map(|v| v * v).sum();
+        // y = grad f(new) - grad f(old) with f = -ln p.
+        let yv: Vec<f64> = g.iter().zip(&gn).map(|(a, b)| a - b).collect();
+        let sy: f64 = s.iter().zip(&yv).map(|(a, b)| a * b).sum();
+        if iterations == 1 && sy > 0.0 {
+            let yy: f64 = yv.iter().map(|v| v * v).sum();
+            for i in 0..d {
+                for j in 0..d {
+                    h[i * d + j] = if i == j { sy / yy } else { 0.0 };
+                }
+            }
+        }
+        if bfgs_update(&mut h, &s, &yv) {
+            n_pairs += 1;
+        }
+        x = xn;
+        lp = lpn;
+        g = gn;
+        evaluated_last = false;
+        // ELBO only after a real move, on the stride schedule (the dense Gaussian and its
+        // Cholesky are formed only here).
+        if !(s_norm2 > 0.0) || (iterations - 1) % stride != 0 {
+            continue;
+        }
+        let Ok(q) = local_q(&x, &h, &g) else {
+            continue;
+        };
+        if !st.can_afford(st.zs.len()) {
+            break;
+        }
+        let elbo = st.offer(q);
+        evaluated_last = true;
+        let gain = elbo - prev_best;
+        let small = laws::pathfinder_should_stop(gain, d);
+        small_streak = if small { small_streak + 1 } else { 0 };
+        // The stopping law fires only once the curvature history spans min(d, 8)
+        // directions, or after two consecutive small gains (no premature step-2 stop).
+        if small && iterations > 1 && (n_pairs >= min_pairs || small_streak >= 2) {
+            break;
+        }
+        prev_best = prev_best.max(elbo);
+    }
+    // The final iterate competes too when the stride skipped it.
+    if !evaluated_last
+        && st.can_afford(st.zs.len())
+        && let Ok(q) = local_q(&x, &h, &g)
+    {
+        st.offer(q);
+    }
+    Segment {
+        x,
+        lp,
+        g,
+        h,
+        iterations,
+    }
+}
+
+/// Backtracking Armijo step along the ascent direction `dir` (`slope = g . dir > 0`).
+fn armijo_step(
+    st: &mut PathState<'_, '_>,
+    x: &[f64],
+    lp: f64,
+    dir: &[f64],
+    slope: f64,
+) -> Option<(Vec<f64>, f64, Vec<f64>)> {
+    let mut t = 1.0;
+    for _ in 0..60 {
+        if !st.can_afford(1) {
+            return None;
+        }
+        let xn: Vec<f64> = x.iter().zip(dir).map(|(a, b)| a + t * b).collect();
+        let (lpn, gn) = st.ev.grad(&xn);
+        // Armijo sufficient-increase condition.
+        if lpn.is_finite() && lpn >= lp + 1e-4 * t * slope {
+            return Some((xn, lpn, gn));
+        }
+        t *= 0.5;
+    }
+    None
+}
+
+/// Dense BFGS inverse-Hessian update with the secant pair `(s, y)` (`y` the gradient
+/// change of `f = -ln p`); skipped (returns `false`) without positive curvature.
+fn bfgs_update(h: &mut [f64], s: &[f64], yv: &[f64]) -> bool {
+    let d = s.len();
+    let s_norm2: f64 = s.iter().map(|v| v * v).sum();
+    let sy: f64 = s.iter().zip(yv).map(|(a, b)| a * b).sum();
+    if !(sy > f64::EPSILON * s_norm2.sqrt()) {
+        return false;
+    }
+    let rho = 1.0 / sy;
+    let hy = linalg::matvec(h, d, d, yv);
+    let yhy: f64 = yv.iter().zip(&hy).map(|(a, b)| a * b).sum();
+    let c = rho * rho * yhy + rho;
+    for i in 0..d {
+        let row = &mut h[i * d..(i + 1) * d];
+        let (si, hyi) = (s[i], hy[i]);
+        for j in 0..d {
+            row[j] += -rho * (si * hy[j] + hyi * s[j]) + c * si * s[j];
+        }
+    }
+    for i in 0..d {
+        for j in 0..i {
+            let v = f64::midpoint(h[i * d + j], h[j * d + i]);
+            h[i * d + j] = v;
+            h[j * d + i] = v;
+        }
+    }
+    true
+}
+
+/// Attractor polish: continue BFGS ascent from a segment endpoint **without** ELBO
+/// evaluations (the Pathfinder approximation is already chosen) until the quasi-Newton
+/// decrement `g^T H g` falls to `1` (at most half a nat of predicted further ascent, the
+/// unit of the saddle test in [`certify`]), the line search fails, or `cap` evaluations
+/// are spent. Identifies the local maximum (basin of attraction) the path was climbing
+/// to, so paths that stopped at different points of one curved basin certify the same
+/// attractor. The cap is the segment's own cost: identification spends at most what the
+/// approximation did.
+fn polish(st: &mut PathState<'_, '_>, seg: Segment, cap: usize) -> Segment {
+    let Segment {
+        mut x,
+        mut lp,
+        mut g,
+        mut h,
+        mut iterations,
+    } = seg;
+    let d = st.d;
+    let stop_at = st.ev.n.saturating_add(cap);
+    while st.ev.n < stop_at {
+        let dir = linalg::matvec(&h, d, d, &g);
+        let slope: f64 = dir.iter().zip(&g).map(|(a, b)| a * b).sum();
+        if !(slope > 1.0) {
+            break;
+        }
+        let Some((xn, lpn, gn)) = armijo_step(st, &x, lp, &dir, slope) else {
+            break;
+        };
+        let s: Vec<f64> = xn.iter().zip(&x).map(|(a, b)| a - b).collect();
+        let yv: Vec<f64> = g.iter().zip(&gn).map(|(a, b)| a - b).collect();
+        bfgs_update(&mut h, &s, &yv);
+        (x, lp, g) = (xn, lpn, gn);
+        iterations += 1;
+    }
+    Segment {
+        x,
+        lp,
+        g,
+        h,
+        iterations,
+    }
+}
+
+/// Symmetric central-difference `-H` (negative Hessian of `ln p`) at `x` from `2 d`
+/// gradients, with the truncation/round-off-balancing step `eps^(1/3) max(1, |x_i|)`
+/// (Nocedal & Wright, Sec. 8.1). `None` on a non-finite gradient.
+fn fd_neg_hessian(ev: &mut Eval<'_>, x: &[f64]) -> Option<Vec<f64>> {
+    let d = x.len();
+    let cbrt_eps = f64::EPSILON.cbrt();
+    let mut h = vec![0.0; d * d];
+    let mut xp = x.to_vec();
+    for i in 0..d {
+        let step = cbrt_eps * x[i].abs().max(1.0);
+        let (hi, lo) = (x[i] + step, x[i] - step);
+        xp[i] = hi;
+        let (lp_hi, g_hi) = ev.grad(&xp);
+        xp[i] = lo;
+        let (lp_lo, g_lo) = ev.grad(&xp);
+        xp[i] = x[i];
+        let width = hi - lo;
+        if !(lp_hi.is_finite() && lp_lo.is_finite() && width > 0.0) {
+            return None;
+        }
+        for j in 0..d {
+            h[j * d + i] = -(g_hi[j] - g_lo[j]) / width;
+        }
+    }
+    for i in 0..d {
+        for j in 0..i {
+            let v = f64::midpoint(h[i * d + j], h[j * d + i]);
+            h[i * d + j] = v;
+            h[j * d + i] = v;
+        }
+    }
+    h.iter().all(|v| v.is_finite()).then_some(h)
+}
+
+/// Outcome of the endpoint curvature certificate.
+enum Certificate {
+    /// `-H` positive definite: the Laplace Gaussian at the Newton point, the Newton step
+    /// `(-H)^{-1} g` and the squared Newton decrement `g^T (-H)^{-1} g`.
+    Maximum {
+        laplace: GaussianProposal,
+        step: Vec<f64>,
+        decrement2: f64,
+    },
+    /// A critical point with a non-positive curvature direction (unit eigenvector) and
+    /// the step length at which the quadratic model gains half a nat.
+    Saddle { direction: Vec<f64>, scale: f64 },
+    /// Unaffordable, non-finite, or a non-critical indefinite point (left to the ELBO).
+    None,
+}
+
+/// Curvature certificate at a segment endpoint `x` with gradient `g` (`2 d` gradients).
+///
+/// * `-H` positive definite: certified local maximum, Laplace candidate
+///   `N(x + (-H)^{-1} g, (-H)^{-1})` (the Newton point; `x` itself at a critical point).
+/// * Otherwise, if `x` is critical — Newton decrement `g^T |H|^{-1} g <= 1`, i.e. the
+///   quadratic model under the absolute curvature predicts at most half a nat of further
+///   ascent — the most negative eigen-direction is a saddle escape route; its step
+///   `1 / sqrt(|lambda_min|)` is where the quadratic model gains half a nat (the same
+///   unit), or `1 / sqrt(max |lambda|)` on an exactly flat direction.
+fn certify(st: &mut PathState<'_, '_>, x: &[f64], g: &[f64]) -> Certificate {
+    let d = st.d;
+    if d == 0 || !st.can_afford(2 * d) {
+        return Certificate::None;
+    }
+    let Some(neg_h) = fd_neg_hessian(&mut st.ev, x) else {
+        return Certificate::None;
+    };
+    let (vals, vecs) = linalg::sym_eig(&neg_h, d);
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Certificate::None;
+    }
+    let (k_min, l_min) = vals
+        .iter()
+        .copied()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((0, 0.0));
+    if l_min > 0.0 {
+        let cov = linalg::eig_rebuild(&vals, &vecs, d, |l| 1.0 / l);
+        let step = linalg::matvec(&cov, d, d, g);
+        let decrement2 = linalg::dot(&step, g);
+        let mean: Vec<f64> = x.iter().zip(&step).map(|(a, b)| a + b).collect();
+        return GaussianProposal::from_cov(mean, &cov).map_or(Certificate::None, |laplace| {
+            Certificate::Maximum {
+                laplace,
+                step,
+                decrement2,
+            }
+        });
+    }
+    let l_abs = vals.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if !(l_abs > 0.0) {
+        return Certificate::None;
+    }
+    let column = |k: usize| (0..d).map(|i| vecs[i * d + k]).collect::<Vec<f64>>();
+    let decrement2: f64 = (0..d)
+        .map(|k| {
+            let gv = linalg::dot(&column(k), g);
+            if gv == 0.0 {
+                0.0
+            } else {
+                gv * gv / vals[k].abs()
+            }
+        })
+        .sum();
+    if !(decrement2 <= 1.0) {
+        return Certificate::None;
+    }
+    let scale = if l_min < 0.0 {
+        1.0 / (-l_min).sqrt()
+    } else {
+        1.0 / l_abs.sqrt()
+    };
+    Certificate::Saddle {
+        direction: column(k_min),
+        scale,
+    }
+}
+
+/// Saddle escape: from `x` step along `+/- direction` (ascent side first), halving from
+/// `scale` down to the finite-difference resolution `eps^(1/3) max(1, |x|)`, and accept
+/// the first strict increase of `ln p`.
+fn escape(
+    st: &mut PathState<'_, '_>,
+    x: &[f64],
+    lp: f64,
+    g: &[f64],
+    direction: &[f64],
+    scale: f64,
+) -> Option<(Vec<f64>, f64, Vec<f64>)> {
+    let gv = linalg::dot(g, direction);
+    let signs = if gv < 0.0 { [-1.0, 1.0] } else { [1.0, -1.0] };
+    let x_norm = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let floor = f64::EPSILON.cbrt() * x_norm.max(1.0);
+    let mut t = scale;
+    while t > floor && t.is_finite() {
+        for s in signs {
+            if !st.can_afford(1) {
+                return None;
+            }
+            let xn: Vec<f64> = x
+                .iter()
+                .zip(direction)
+                .map(|(a, v)| a + s * t * v)
+                .collect();
+            let (lpn, gn) = st.ev.grad(&xn);
+            if lpn.is_finite() && lpn > lp {
+                return Some((xn, lpn, gn));
+            }
+        }
+        t *= 0.5;
+    }
+    None
+}
+
 /// Run Pathfinder from `init`.
+///
+/// Every L-BFGS segment ends with the Hessian certificate (see the module docs): a
+/// certified maximum adds the Laplace candidate, a saddle is escaped along its
+/// negative-curvature direction and L-BFGS restarts (at most `d` escapes: the Morse index
+/// of a critical point is at most `d`). The best-ELBO Gaussian over all segments is
+/// returned.
 ///
 /// # Errors
 /// Returns [`VNextError::NoFinitePoint`] if no finite starting point is found and
@@ -109,6 +719,23 @@ pub fn pathfinder(
     target: &dyn Target,
     init: Option<&[f64]>,
     cfg: &PathfinderConfig,
+) -> Result<PathfinderResult, VNextError> {
+    pathfinder_excluding(target, init, cfg, &[])
+}
+
+/// [`pathfinder`] that prefers candidates **novel** with respect to `exclude`: the
+/// returned Gaussian is the best-ELBO candidate whose Jeffreys identity
+/// ([`same_basin`]) differs from every excluded Gaussian, or the overall best when no
+/// candidate is novel. Used by pilot-tail restarts, whose purpose is to cover mass the
+/// known basins miss (e.g. the slab around an already-found spike at the same centre).
+///
+/// # Errors
+/// As [`pathfinder`].
+pub fn pathfinder_excluding(
+    target: &dyn Target,
+    init: Option<&[f64]>,
+    cfg: &PathfinderConfig,
+    exclude: &[GaussianProposal],
 ) -> Result<PathfinderResult, VNextError> {
     let d = target.dim();
     if cfg.max_evals == 0 {
@@ -141,156 +768,84 @@ pub fn pathfinder(
     let zs: Vec<Vec<f64>> = (0..m_draws)
         .map(|_| sampling::std_normal_vec(&mut crn, d))
         .collect();
-    let mut h = vec![0.0; d * d];
-    let gnorm = g
-        .iter()
-        .map(|v| v * v)
-        .sum::<f64>()
-        .sqrt()
-        .max(f64::MIN_POSITIVE);
-    for i in 0..d {
-        h[i * d + i] = 1.0 / gnorm.max(1.0);
-    }
-    let mut best: Option<(f64, GaussianProposal)> = None;
-    let mut prev_best = f64::NEG_INFINITY;
+    let mut st = PathState {
+        ev,
+        d,
+        max_evals: cfg.max_evals,
+        zs,
+        y: vec![0.0; d],
+        lz: vec![0.0; d],
+        exclude,
+        alpha: cfg.alpha,
+        best: None,
+        best_novel: None,
+    };
     let mut iterations = 0;
-    let mut n_pairs = 0usize;
-    let mut small_streak = 0usize;
-    let mut evaluated_last = false;
-    let stride = elbo_stride(d);
-    let min_pairs = d.clamp(1, MIN_CURVATURE_PAIRS);
-    let mut y = vec![0.0; d];
-    let mut lz = vec![0.0; d];
-    let elbo_of = |ev: &mut Eval<'_>, q: &GaussianProposal, y: &mut [f64], lz: &mut [f64]| {
-        let mut acc = 0.0;
-        for z in &zs {
-            linalg::mul_lower_into(&q.chol, d, z, lz);
-            for ((yi, m), l) in y.iter_mut().zip(&q.mean).zip(lz.iter()) {
-                *yi = m + l;
-            }
-            let lp = ev.value(y);
-            if !lp.is_finite() {
-                return f64::NEG_INFINITY;
-            }
-            acc += lp - q.log_prob(y);
-        }
-        acc / zs.len() as f64
-    };
-    let local_q = |x: &[f64], h: &[f64], g: &[f64]| {
-        let hg = linalg::matvec(h, d, d, g);
-        let mean: Vec<f64> = x.iter().zip(&hg).map(|(a, b)| a + b).collect();
-        GaussianProposal::from_cov(mean, h)
-    };
-    loop {
-        iterations += 1;
-        if ev.n >= cfg.max_evals {
-            break;
-        }
-        // Search direction (ascent on ln p).
-        let dir = linalg::matvec(&h, d, d, &g);
-        let slope: f64 = dir.iter().zip(&g).map(|(a, b)| a * b).sum();
-        if !(slope > 0.0) {
-            break;
-        }
-        let mut t = 1.0;
-        let mut accepted = None;
-        for _ in 0..60 {
-            if ev.n >= cfg.max_evals {
-                break;
-            }
-            let xn: Vec<f64> = x.iter().zip(&dir).map(|(a, b)| a + t * b).collect();
-            let (lpn, gn) = ev.grad(&xn);
-            // Armijo sufficient-increase condition.
-            if lpn.is_finite() && lpn >= lp + 1e-4 * t * slope {
-                accepted = Some((xn, lpn, gn));
-                break;
-            }
-            t *= 0.5;
-        }
-        let Some((xn, lpn, gn)) = accepted else {
-            break;
-        };
-        let s: Vec<f64> = xn.iter().zip(&x).map(|(a, b)| a - b).collect();
-        let s_norm2: f64 = s.iter().map(|v| v * v).sum();
-        // y = grad f(new) - grad f(old) with f = -ln p.
-        let yv: Vec<f64> = g.iter().zip(&gn).map(|(a, b)| a - b).collect();
-        let sy: f64 = s.iter().zip(&yv).map(|(a, b)| a * b).sum();
-        if iterations == 1 && sy > 0.0 {
-            let yy: f64 = yv.iter().map(|v| v * v).sum();
-            for i in 0..d {
-                for j in 0..d {
-                    h[i * d + j] = if i == j { sy / yy } else { 0.0 };
+    let mut escapes = 0;
+    let mut laplace = None;
+    let mut last_h;
+    'paths: loop {
+        let spent_before = st.ev.n;
+        let seg = segment(&mut st, x, lp, g);
+        let seg_cost = st.ev.n - spent_before;
+        let seg = polish(&mut st, seg, seg_cost);
+        iterations += seg.iterations;
+        (x, lp, g) = (seg.x, seg.lp, seg.g);
+        last_h = seg.h;
+        // Certified Newton refinement: while `-H` is positive definite (the local model is
+        // concave) damped Newton steps climb to the critical point (quadratic
+        // convergence; each strictly increases ln p, so it ends within the budget). The
+        // maximum is certified once the squared Newton decrement reaches the relative
+        // accuracy `eps^(2/3)` of the central-difference Hessian (the Newton point is not
+        // resolved beyond it), or when the step stalls in rounding within half a nat
+        // (decrement `<= 1`) of it: paths climbing one maximum then certify the same
+        // Laplace Gaussian however far apart they stopped.
+        let resolved = f64::EPSILON.cbrt().powi(2);
+        loop {
+            match certify(&mut st, &x, &g) {
+                Certificate::Maximum {
+                    laplace: q,
+                    step,
+                    decrement2,
+                } => {
+                    let mut critical = decrement2 <= resolved;
+                    if !critical {
+                        if let Some((xn, lpn, gn)) = armijo_step(&mut st, &x, lp, &step, decrement2)
+                        {
+                            (x, lp, g) = (xn, lpn, gn);
+                            iterations += 1;
+                            continue;
+                        }
+                        critical = decrement2 <= 1.0;
+                    }
+                    if st.can_afford(st.zs.len()) {
+                        st.offer(q.clone());
+                    }
+                    if critical {
+                        laplace = Some(q);
+                    }
+                    break 'paths;
                 }
-            }
-        }
-        if sy > f64::EPSILON * s_norm2.sqrt() {
-            n_pairs += 1;
-            let rho = 1.0 / sy;
-            let hy = linalg::matvec(&h, d, d, &yv);
-            let yhy: f64 = yv.iter().zip(&hy).map(|(a, b)| a * b).sum();
-            let c = rho * rho * yhy + rho;
-            for i in 0..d {
-                let row = &mut h[i * d..(i + 1) * d];
-                let (si, hyi) = (s[i], hy[i]);
-                for j in 0..d {
-                    row[j] += -rho * (si * hy[j] + hyi * s[j]) + c * si * s[j];
+                Certificate::Saddle { direction, scale } if escapes < d => {
+                    let Some((xn, lpn, gn)) = escape(&mut st, &x, lp, &g, &direction, scale) else {
+                        break 'paths;
+                    };
+                    (x, lp, g) = (xn, lpn, gn);
+                    escapes += 1;
+                    continue 'paths;
                 }
+                Certificate::Saddle { .. } | Certificate::None => break 'paths,
             }
-            for i in 0..d {
-                for j in 0..i {
-                    let v = f64::midpoint(h[i * d + j], h[j * d + i]);
-                    h[i * d + j] = v;
-                    h[j * d + i] = v;
-                }
-            }
-        }
-        x = xn;
-        lp = lpn;
-        g = gn;
-        evaluated_last = false;
-        // ELBO only after a real move, on the stride schedule (the dense Gaussian and its
-        // Cholesky are formed only here).
-        if !(s_norm2 > 0.0) || (iterations - 1) % stride != 0 {
-            continue;
-        }
-        let Ok(q) = local_q(&x, &h, &g) else {
-            continue;
-        };
-        if ev.n + zs.len() > cfg.max_evals {
-            break;
-        }
-        let elbo = elbo_of(&mut ev, &q, &mut y, &mut lz);
-        evaluated_last = true;
-        let gain = elbo - prev_best;
-        if best.as_ref().is_none_or(|(e, _)| elbo > *e) {
-            best = Some((elbo, q));
-        }
-        let small = laws::pathfinder_should_stop(gain, d);
-        small_streak = if small { small_streak + 1 } else { 0 };
-        // The stopping law fires only once the curvature history spans min(d, 8)
-        // directions, or after two consecutive small gains (no premature step-2 stop).
-        if small && iterations > 1 && (n_pairs >= min_pairs || small_streak >= 2) {
-            break;
-        }
-        prev_best = prev_best.max(elbo);
-    }
-    // The final iterate competes too when the stride skipped it.
-    if !evaluated_last
-        && ev.n + zs.len() <= cfg.max_evals
-        && let Ok(q) = local_q(&x, &h, &g)
-    {
-        let elbo = elbo_of(&mut ev, &q, &mut y, &mut lz);
-        if best.as_ref().is_none_or(|(e, _)| elbo > *e) {
-            best = Some((elbo, q));
         }
     }
-    let (elbo, q) = if let Some(b) = best {
+    let (elbo, q) = if let Some(b) = st.best_novel.take().or_else(|| st.best.take()) {
         b
     } else {
         // Fall back to the local Gaussian at the last iterate.
-        let q = local_q(&x, &h, &g).unwrap_or_else(|_| GaussianProposal::isotropic(x.clone(), 1.0));
-        let e = if ev.n + zs.len() <= cfg.max_evals {
-            elbo_of(&mut ev, &q, &mut y, &mut lz)
+        let q = local_q(&x, &last_h, &g)
+            .unwrap_or_else(|_| GaussianProposal::isotropic(x.clone(), 1.0));
+        let e = if st.can_afford(st.zs.len()) {
+            st.elbo(&q)
         } else {
             f64::NEG_INFINITY
         };
@@ -301,20 +856,15 @@ pub fn pathfinder(
         elbo,
         mode: x,
         iterations,
-        n_evals: ev.n,
+        n_evals: st.ev.n,
+        laplace,
+        saddle_escapes: escapes,
     })
 }
 
 /// Multi-path Pathfinder reference (Zhang et al. 2022, Sec. 3) for tempering.
 ///
-/// Runs `paths` Pathfinder paths: path 0 from `init` (or the origin), the rest from
-/// overdispersed `N(0, 2^2 I)` starts, each with `cfg.max_evals / paths` evaluations.
-/// Paths whose means fall inside an accepted path's `chi^2_d` ellipsoid (Mahalanobis
-/// `d + 3 sqrt(2 d)`) are the same basin and are dropped (higher ELBO wins). Basin weights
-/// blend the ELBO softmax (an estimate of the basin masses) half-and-half with the uniform
-/// weight, so a noisy ELBO cannot starve a basin. The defensive `t_3` component (weight
-/// `lambda`) sits on the moment-matched hull of the basins, which covers the space between
-/// them. With one basin this is exactly [`MixtureProposal::defensive`].
+/// See [`multipath_basins`]; this returns only the mixture.
 ///
 /// # Errors
 /// Fails only when every path fails (no finite starting point).
@@ -322,112 +872,157 @@ pub fn multipath_reference(
     target: &dyn Target,
     init: Option<&[f64]>,
     cfg: &PathfinderConfig,
-    paths: usize,
     lambda: f64,
 ) -> Result<MixtureProposal, VNextError> {
-    multipath_basins(target, init, cfg, paths, lambda).map(|r| r.mixture)
+    multipath_basins(target, init, cfg, lambda).map(|r| r.mixture)
 }
 
-/// [`multipath_reference`] together with the distinct basins it located.
+/// [`multipath_basins`] output: the reference mixture, its distinct basins, and the
+/// discovery bookkeeping that pilot-tail restarts ([`Self::restart_from`]) continue.
 #[derive(Debug)]
 pub struct MultipathReference {
     /// The normalized defensive basin mixture.
     pub mixture: MixtureProposal,
     /// One Pathfinder result per distinct basin, best ELBO first.
     pub basins: Vec<PathfinderResult>,
+    /// Launches that landed in each basin (aligned with [`Self::basins`]).
+    pub hits: Vec<usize>,
+    /// Successful launches so far (`K` of the Good–Turing rule).
+    pub launches: usize,
+    /// Target evaluations spent by the discovery so far.
+    pub n_evals: usize,
+    /// Discovery settings: total evaluation pool, root seed and the contract's `alpha`.
+    pub config: PathfinderConfig,
+    /// Defensive weight of the mixture.
+    pub lambda: f64,
 }
 
-/// Multi-path Pathfinder returning the mixture **and** its basins (see
-/// [`multipath_reference`]); the TCE uses the basin count to gate its unimodal fast path
-/// and the basin Gaussians as pre-trained stationary metrics.
+impl MultipathReference {
+    /// A reference from known basins (one launch each), with the standard mixture
+    /// ([`basin_mixture`]).
+    ///
+    /// # Errors
+    /// Propagates mixture construction errors (no basin, invalid `lambda`).
+    pub fn from_basins(
+        basins: Vec<PathfinderResult>,
+        config: PathfinderConfig,
+        lambda: f64,
+    ) -> Result<Self, VNextError> {
+        let mixture = basin_mixture(&basins, lambda)?;
+        let hits = vec![1; basins.len()];
+        Ok(Self {
+            mixture,
+            launches: basins.len(),
+            basins,
+            hits,
+            n_evals: 0,
+            config,
+            lambda,
+        })
+    }
+
+    /// Index of the known basin `pf` belongs to ([`same_basin`]; closest Jeffreys first).
+    pub fn basin_of(&self, pf: &PathfinderResult) -> Option<usize> {
+        let alpha = self.config.alpha;
+        self.basins
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| same_basin(b, pf, alpha))
+            .map(|(i, b)| (i, jeffreys_divergence(&b.q, &pf.q)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    /// Record a launch result: a known basin gains a hit (and the higher-ELBO
+    /// representative), a new one is appended. Returns `true` for a new basin.
+    fn record(&mut self, pf: PathfinderResult) -> bool {
+        self.launches += 1;
+        self.n_evals += pf.n_evals;
+        if let Some(i) = self.basin_of(&pf) {
+            self.hits[i] += 1;
+            if pf.elbo > self.basins[i].elbo {
+                self.basins[i] = pf;
+            }
+            false
+        } else {
+            self.basins.push(pf);
+            self.hits.push(1);
+            true
+        }
+    }
+
+    /// Order basins best-ELBO first (hits follow) and rebuild the mixture.
+    fn rebuild(&mut self) -> Result<(), VNextError> {
+        let mut order: Vec<usize> = (0..self.basins.len()).collect();
+        order.sort_by(|&a, &b| self.basins[b].elbo.total_cmp(&self.basins[a].elbo));
+        let basins = order.iter().map(|&i| self.basins[i].clone()).collect();
+        self.hits = order.iter().map(|&i| self.hits[i]).collect();
+        self.basins = basins;
+        self.mixture = basin_mixture(&self.basins, self.lambda)?;
+        Ok(())
+    }
+
+    /// Good–Turing unseen-basin mass of the launches so far (point estimate).
+    pub fn unseen_mass(&self) -> f64 {
+        good_turing_unseen_mass(&self.hits)
+    }
+
+    /// Upper `1 - alpha` bound on the unseen-basin mass ([`good_turing_unseen_upper`]).
+    pub fn unseen_mass_upper(&self) -> f64 {
+        good_turing_unseen_upper(&self.hits, self.config.alpha)
+    }
+
+    /// Pilot-tail-guided restart: one Pathfinder launch from `start` (typically the
+    /// highest-weight pilot draw of a pilot whose Pareto `k_hat` failed), preferring a
+    /// Gaussian novel with respect to the known basins ([`pathfinder_excluding`]). Draws
+    /// on the remaining discovery pool and launch cap ([`discovery_launch_cap`]). Returns
+    /// `true` (and rebuilds [`Self::mixture`]) iff a new basin was found.
+    pub fn restart_from(&mut self, target: &dyn Target, start: &[f64]) -> bool {
+        let remaining = self.config.max_evals.saturating_sub(self.n_evals);
+        if remaining == 0 || self.launches >= discovery_launch_cap(self.config.alpha) {
+            return false;
+        }
+        let sub = PathfinderConfig {
+            max_evals: remaining,
+            seed: self.config.seed.wrapping_add(self.launches as u64),
+            alpha: self.config.alpha,
+        };
+        let exclude: Vec<GaussianProposal> = self.basins.iter().map(|b| b.q.clone()).collect();
+        let Ok(pf) = pathfinder_excluding(target, Some(start), &sub, &exclude) else {
+            self.n_evals = self.config.max_evals;
+            return false;
+        };
+        if !self.record(pf) {
+            return false;
+        }
+        if self.rebuild().is_err() {
+            // Unreachable for finite Gaussians; keep the previous mixture consistent.
+            let last = self.basins.len() - 1;
+            self.basins.remove(last);
+            self.hits.remove(last);
+            return false;
+        }
+        true
+    }
+}
+
+/// Defensive basin mixture: basin weights blend the ELBO softmax (an estimate of the
+/// basin masses) half-and-half with the uniform weight, so a noisy ELBO cannot starve a
+/// basin. The defensive `t_3` component (weight `lambda`) sits on the moment-matched hull
+/// of the basins, which covers the space between them. With one basin this is exactly
+/// [`MixtureProposal::defensive`].
 ///
 /// # Errors
-/// Fails only when every path fails (no finite starting point).
-pub fn multipath_basins(
-    target: &dyn Target,
-    init: Option<&[f64]>,
-    cfg: &PathfinderConfig,
-    paths: usize,
+/// Propagates mixture construction errors (no basin, invalid `lambda`).
+pub fn basin_mixture(
+    basins: &[PathfinderResult],
     lambda: f64,
-) -> Result<MultipathReference, VNextError> {
-    let d = target.dim();
-    let paths = paths.max(1);
-    let runs = crate::par::par_map(paths, |k| {
-        let start = if k == 0 {
-            init.map(<[f64]>::to_vec)
-        } else {
-            let mut r = sampling::stream(cfg.seed, PhaseDomain::Pilot, k as u64, StreamTag::Fit, 2);
-            Some(
-                sampling::std_normal_vec(&mut r, d)
-                    .into_iter()
-                    .map(|z| 2.0 * z)
-                    .collect(),
-            )
-        };
-        let sub = PathfinderConfig {
-            max_evals: (cfg.max_evals / paths).max(1),
-            seed: cfg.seed.wrapping_add(k as u64),
-            alpha: cfg.alpha,
-        };
-        pathfinder(target, start.as_deref(), &sub)
-    });
-    let mut ok: Vec<PathfinderResult> = Vec::new();
-    let mut first_err = None;
-    for r in runs {
-        match r {
-            Ok(pf) => ok.push(pf),
-            Err(e) => first_err = first_err.or(Some(e)),
-        }
-    }
-    if ok.is_empty() {
-        return Err(
-            first_err.unwrap_or_else(|| VNextError::NoFinitePoint("multipath: no path".into()))
-        );
-    }
-    ok.sort_by(|a, b| b.elbo.total_cmp(&a.elbo));
-    let radius = d as f64 + 3.0 * (2.0 * d as f64).sqrt();
-    // Log-concavity / Morse valley gate: on any log-concave unimodal ridge (such as an
-    // ill-conditioned Gaussian), every interior chord point satisfies
-    // `ln p((1-t)a + t b) >= min(ln p(a), ln p(b))`. A dip deeper than `0.5` nats (one
-    // quadratic sigma-inflection unit) certifies a genuine energy barrier between distinct
-    // modes (including moderate 4-sigma mixtures while still merging all unimodal ridges).
-    let barrier_nats = 0.5_f64;
-    let mut basins: Vec<PathfinderResult> = Vec::new();
-    let mut basin_lps: Vec<f64> = Vec::new();
-    let mut mid = vec![0.0_f64; d];
-    for pf in ok {
-        let lp_pf = target.log_density(&pf.q.mean);
-        let same = basins.iter().zip(&basin_lps).any(|(b, &lp_b)| {
-            let mut diff: Vec<f64> =
-                pf.q.mean
-                    .iter()
-                    .zip(&b.q.mean)
-                    .map(|(x, m)| x - m)
-                    .collect();
-            linalg::solve_lower(&b.q.chol, d, &mut diff);
-            if diff.iter().map(|v| v * v).sum::<f64>() <= radius {
-                return true;
-            }
-            if !(lp_pf.is_finite() && lp_b.is_finite()) {
-                return false;
-            }
-            let floor = lp_pf.min(lp_b) - barrier_nats;
-            // Check 3 interior chord points: any dip below `floor` proves a genuine barrier.
-            let has_barrier = [0.25_f64, 0.5, 0.75].iter().any(|&t| {
-                for j in 0..d {
-                    mid[j] = (1.0 - t) * b.q.mean[j] + t * pf.q.mean[j];
-                }
-                let lp_m = target.log_density(&mid);
-                !lp_m.is_finite() || lp_m < floor
-            });
-            !has_barrier
-        });
-        if !same {
-            basins.push(pf);
-            basin_lps.push(lp_pf);
-        }
-    }
+) -> Result<MixtureProposal, VNextError> {
     let k = basins.len();
+    if k == 0 {
+        return Err(VNextError::Numerical("basin mixture: no basin".into()));
+    }
+    let d = basins[0].q.mean.len();
     let elbos: Vec<f64> = basins
         .iter()
         .map(|b| if b.elbo.is_finite() { b.elbo } else { f64::MIN })
@@ -461,15 +1056,124 @@ pub fn multipath_basins(
         .iter()
         .map(|b| Box::new(b.q.clone()) as Box<dyn Proposal>)
         .collect();
-    Ok(MultipathReference {
-        mixture: MixtureProposal::defensive_mixture(
-            comps,
-            &w,
-            Box::new(StudentTProposal::new(hull, 3.0)),
+    MixtureProposal::defensive_mixture(
+        comps,
+        &w,
+        Box::new(StudentTProposal::new(hull, 3.0)),
+        lambda,
+    )
+}
+
+/// Overdispersed antithetic start pair `+/- 2 z`, `z ~ N(0, I)` on discovery lane `pair`
+/// (the reflection through the origin pairs the two basins of any target symmetric under
+/// `x -> -x`, such as label switching after centring).
+fn antithetic_pair(seed: u64, pair: u64, d: usize) -> [Vec<f64>; 2] {
+    let mut r = sampling::stream(seed, PhaseDomain::Pilot, pair, StreamTag::Fit, 2);
+    let z = sampling::std_normal_vec(&mut r, d);
+    [
+        z.iter().map(|v| 2.0 * v).collect(),
+        z.iter().map(|v| -2.0 * v).collect(),
+    ]
+}
+
+/// Good–Turing adaptive multi-path Pathfinder: the mixture **and** its basins.
+///
+/// Launches Pathfinder paths in rounds — first the `init` (or the origin) together with
+/// its origin reflection when `init` is asymmetric and one antithetic pair `+/- 2 z`,
+/// then one antithetic pair per round — and assigns each path to a basin by the
+/// symmetric Jeffreys identity ([`same_basin`]: never merges a broad slab with a sharp
+/// spike at the same centre, and never splits two paths that climbed one curved basin).
+/// Discovery stops as soon as the Good–Turing estimate of the unseen-basin mass `n_1 / K`
+/// (basins seen exactly once over successful launches), raised to its upper `1 - alpha`
+/// bound ([`good_turing_unseen_upper`]), is at most `alpha`, or when the launch cap
+/// ([`discovery_launch_cap`]) or the evaluation pool `cfg.max_evals` is reached (a round
+/// runs only when the pool still covers its launches at the realized mean path cost).
+/// Each launch of a round may use the pool remaining at its start split evenly.
+///
+/// # Errors
+/// Fails only when every path fails (no finite starting point).
+pub fn multipath_basins(
+    target: &dyn Target,
+    init: Option<&[f64]>,
+    cfg: &PathfinderConfig,
+    lambda: f64,
+) -> Result<MultipathReference, VNextError> {
+    let d = target.dim();
+    let cap = discovery_launch_cap(cfg.alpha);
+    let mut r = MultipathReference {
+        mixture: MixtureProposal::defensive(
+            GaussianProposal::isotropic(vec![0.0; d], 1.0),
             lambda,
         )?,
-        basins,
-    })
+        basins: Vec::new(),
+        hits: Vec::new(),
+        launches: 0,
+        n_evals: 0,
+        config: cfg.clone(),
+        lambda,
+    };
+    let mut first_err = None;
+    let mut attempted = 0usize;
+    let mut round = 0u64;
+    loop {
+        let mut starts: Vec<Option<Vec<f64>>> = Vec::new();
+        if round == 0 {
+            starts.push(init.map(<[f64]>::to_vec));
+            if let Some(x0) = init.filter(|x| x.iter().any(|v| *v != 0.0)) {
+                starts.push(Some(x0.iter().map(|v| -v).collect()));
+            }
+        }
+        starts.extend(antithetic_pair(cfg.seed, round + 1, d).map(Some));
+        let remaining = cfg.max_evals.saturating_sub(r.n_evals);
+        let per_path = remaining / starts.len();
+        if per_path == 0 && round > 0 {
+            break;
+        }
+        // The first round always runs (each path gets at least its starting evaluation).
+        let per_path = per_path.max(1);
+        let base = attempted;
+        let runs = crate::par::par_map(starts.len(), |k| {
+            let sub = PathfinderConfig {
+                max_evals: per_path,
+                seed: cfg.seed.wrapping_add((base + k) as u64),
+                alpha: cfg.alpha,
+            };
+            pathfinder(target, starts[k].as_deref(), &sub)
+        });
+        attempted += starts.len();
+        for run in runs {
+            match run {
+                Ok(pf) => {
+                    r.record(pf);
+                }
+                Err(e) => {
+                    // A failed launch spent (at most) its share and observed no basin.
+                    r.n_evals += per_path;
+                    first_err = first_err.or(Some(e));
+                }
+            }
+        }
+        round += 1;
+        if r.launches > 0 && r.unseen_mass_upper() <= cfg.alpha {
+            break;
+        }
+        if attempted >= cap {
+            break;
+        }
+        // The next round (one antithetic pair) runs only if the pool covers it at the
+        // realized mean cost per launch.
+        let mean_cost = r.n_evals.div_ceil(attempted.max(1));
+        if cfg.max_evals.saturating_sub(r.n_evals) < 2 * mean_cost.max(1) {
+            break;
+        }
+    }
+    if r.basins.is_empty() {
+        return Err(
+            first_err.unwrap_or_else(|| VNextError::NoFinitePoint("multipath: no path".into()))
+        );
+    }
+    r.rebuild()?;
+    Ok(r)
 }
 
 /// Responsibilities `r_ic` of the finite-weight draws and their `ln w_i^2` (shifted by
@@ -606,6 +1310,36 @@ mod tests {
     fn log_f(q: &MixtureProposal, log_pi: &dyn Fn(f64) -> f64) -> f64 {
         let (_, lw) = grid(q, log_pi);
         logsumexp(&lw.iter().map(|l| 2.0 * l).collect::<Vec<_>>())
+    }
+
+    /// Closed forms behind the basin identity and the discovery laws.
+    #[test]
+    fn jeffreys_threshold_and_discovery_laws() {
+        use super::{
+            basin_identity_threshold, discovery_launch_cap, good_turing_unseen_mass,
+            good_turing_unseen_upper, jeffreys_divergence,
+        };
+        // Nested scales: D_J = d (s^2 + 1 / s^2 - 2) / 2; shifted means: dm^T S^{-1} dm.
+        let a = GaussianProposal::isotropic(vec![0.0, 0.0], 1.0);
+        let s = 0.1_f64;
+        let spike = GaussianProposal::isotropic(vec![0.0, 0.0], s);
+        let want = (s * s + 1.0 / (s * s) - 2.0) * 2.0 / 2.0;
+        assert!((jeffreys_divergence(&a, &spike) - want).abs() < 1e-9 * want);
+        let b = GaussianProposal::isotropic(vec![3.0, 4.0], 1.0);
+        assert!((jeffreys_divergence(&a, &b) - 25.0).abs() < 1e-12);
+        assert!(jeffreys_divergence(&a, &a).abs() < 1e-12);
+        // chi^2 upper quantiles: 5.9915 (d = 2), 3.8415 (d = 1) at alpha = 0.05.
+        assert!((basin_identity_threshold(2, 0.05) - 5.991_464_547).abs() < 1e-6);
+        assert!((basin_identity_threshold(1, 0.05) - 3.841_458_821).abs() < 1e-6);
+        // (1 - alpha)^K <= alpha first at K = 59 for alpha = 0.05.
+        assert_eq!(discovery_launch_cap(0.05), 59);
+        assert!(0.95_f64.powi(59) <= 0.05 && 0.95_f64.powi(58) > 0.05);
+        // Good-Turing: two singletons among 10 launches; re-seen basins only.
+        assert!((good_turing_unseen_mass(&[1, 1, 3, 5]) - 0.2).abs() < 1e-15);
+        assert!(good_turing_unseen_mass(&[2, 3]).abs() < 1e-15);
+        // Correlated doubles keep the upper bound open; stable counts close it.
+        assert!(good_turing_unseen_upper(&[2, 2, 2], 0.05) > 0.05);
+        assert!(good_turing_unseen_upper(&[5, 4, 6], 0.05) <= 0.05);
     }
 
     /// `#12`: disjoint basins with masses `mu_k` and per-basin `1 + chi^2_k = s_k^2 /
