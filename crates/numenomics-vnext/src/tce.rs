@@ -244,6 +244,7 @@ fn continuation(
     draws: &[Vec<f64>],
     init_metric: Option<Metric>,
     max_evals: u64,
+    force_pooled_nuts: bool,
 ) -> Result<(StationaryOutput, Option<WidthDecision>), VNextError> {
     let d = tgt.dim();
     let n_req = cfg.contract.n_req();
@@ -255,10 +256,13 @@ fn continuation(
         .map(|k| draws[(k * draws.len()) / superchains].clone())
         .collect();
     let scfg = StationaryConfig {
-        kernel: dec
-            .as_ref()
-            .map_or(crate::laws::StationaryKernel::PooledNuts, |w| w.kernel),
-        use_mams: cfg.use_mams,
+        kernel: if force_pooled_nuts {
+            crate::laws::StationaryKernel::PooledNuts
+        } else {
+            dec.as_ref()
+                .map_or(crate::laws::StationaryKernel::PooledNuts, |w| w.kernel)
+        },
+        use_mams: !force_pooled_nuts && cfg.use_mams,
         chains,
         superchains,
         n_req,
@@ -548,15 +552,18 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             Vec::new()
         };
         // A failed speculative continuation (e.g. no finite chain start) simply falls
-        // back to the full ensemble path.
+        // back to the full ensemble path. Reserve half of the remaining budget so SMC
+        // still has evaluations if the speculative attempt fails to converge.
+        let spec_budget = (budget as u64).saturating_sub(counter.total()) / 2;
         if !pilot_draws.is_empty()
-            && counter.total() < budget as u64
+            && spec_budget > 0
             && let Ok((out, dec)) = continuation(
                 &tgt,
                 cfg,
                 &pilot_draws,
                 basin_metric.clone(),
-                (budget as u64).saturating_sub(counter.total()),
+                spec_budget,
+                high_d_unimodal_fast,
             )
         {
             counter.add_grads(out.external_evals);
@@ -576,9 +583,11 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                         seed,
                     )
             } else {
-                // High-D unimodal fast path: require clean zero-divergence convergence across
-                // all pooled chains; any divergence or R-hat failure falls through to SMC.
-                out.converged
+                // High-D unimodal fast path: require clean zero-divergence PooledNuts
+                // convergence across all chains; any divergence or R-hat failure falls
+                // through to SMC.
+                out.kernel == crate::laws::StationaryKernel::PooledNuts
+                    && out.converged
                     && out.n_divergent == 0
                     && out.convergence.split_rhat <= 1.02
                     && out.convergence.nested_rhat <= 1.02
@@ -777,6 +786,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             &draws,
             init_metric,
             (budget as u64).saturating_sub(counter.total()),
+            false,
         )?;
         counter.add_grads(out.external_evals);
         width = dec;

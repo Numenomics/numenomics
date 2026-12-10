@@ -2072,15 +2072,11 @@ fn betacf(a: f64, b: f64, x: f64) -> f64 {
     h
 }
 
-/// Log normal tail `ln Phi(-z) = ln(0.5 * erfc(z / sqrt(2)))` without underflow in deep tails.
+/// Exact log normal tail `ln Phi(-z) = ln(0.5 * erfc(z / sqrt(2)))` while representable;
+/// returns `-inf` on underflow (`z > ~37`) so callers conservatively fall back to opaque.
 fn ln_std_normal_ccdf(z: f64) -> f64 {
-    if z <= 5.0 {
-        (0.5 * crate::special::erfc(z * core::f64::consts::FRAC_1_SQRT_2)).ln()
-    } else {
-        let inv_z2 = (z * z).recip();
-        let series = 1.0 - inv_z2 + 3.0 * inv_z2 * inv_z2 - 15.0 * inv_z2 * inv_z2 * inv_z2;
-        -0.5 * z * z - crate::special::HALF_LN_2PI - z.ln() + series.ln()
-    }
+    let p = 0.5 * crate::special::erfc(z * core::f64::consts::FRAC_1_SQRT_2);
+    if p > 0.0 { p.ln() } else { f64::NEG_INFINITY }
 }
 
 /// Constant-argument `*_lcdf` / `*_lccdf` evaluation (covers standard `brms` half-distribution
@@ -3097,6 +3093,20 @@ mod tests {
         .as_const()
         .unwrap();
         assert!((norm_tail + core::f64::consts::LN_2).abs() < 1e-14);
+
+        // Deep-tail accuracy beyond z = 5 (Sol R1 S3): exact erfc Lentz CF, no inaccurate series.
+        let norm_51 = stanlib(
+            "normal_lccdf",
+            &[
+                Tensor::scalar(Expr::c(5.1), false),
+                Tensor::scalar(Expr::c(0.0), false),
+                Tensor::scalar(Expr::c(1.0), false),
+            ],
+        )
+        .unwrap()
+        .as_const()
+        .unwrap();
+        assert!((norm_51 - (-15.588_487_091_9)).abs() < 1e-9, "{norm_51}");
 
         let exp_ccdf = stanlib(
             "exponential_lccdf",
