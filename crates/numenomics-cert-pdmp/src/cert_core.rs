@@ -244,6 +244,13 @@ pub struct TheoremBStratifiedEstimate {
     pub sd_upper_bound: f64,
     /// Exact `sum_k (b_k - a_k)^2 / n_k` appearing in Hoeffding's exponent.
     pub hoeffding_variance_proxy: f64,
+    /// Exact empirical law-of-total-variance split of the per-draw variable `X = w / pi_k`
+    /// (cell `k` drawn with `pi_k = n_k / N`, `E[X] = Z`) over the cells: `within =
+    /// sum_k sigma_k^2 / pi_k` is what the stratified estimator keeps (`Var(Z_hat) = within /
+    /// N`), `between = sum_k pi_k (I_k / pi_k - Z_hat)^2` is what stratification removes
+    /// relative to plain importance sampling with the same `N` and cell probabilities.
+    #[serde(default)]
+    pub variance_split: VarianceSplit,
 }
 
 impl TheoremBStratifiedEstimate {
@@ -269,6 +276,90 @@ impl TheoremBStratifiedEstimate {
         }
         let a = alpha.clamp(1e-15, 1.0);
         (0.5 * self.hoeffding_variance_proxy * (2.0 / a).ln()).sqrt()
+    }
+
+    /// Empirical standard deviation of `Z_hat`, `sqrt(within / N)`. Every weight lies in
+    /// `[a_k, b_k]`, so by Popoviciu it never exceeds [`Self::sd_upper_bound`]; the ratio of
+    /// the two shows how loose the a-priori bound is.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn empirical_sd(&self) -> f64 {
+        (self.variance_split.within / self.total_samples.max(1) as f64).sqrt()
+    }
+}
+
+/// Exact law-of-total-variance (Pythagorean) split `Var(X) = E[Var(X | S)] + Var(E[X | S])`
+/// of a variable `X` over strata `S` (Lean `measure_law_of_total_variance`,
+/// `stratified_rao_blackwell_pythagoras`).
+///
+/// Both conditioning devices remove one leg: Rao–Blackwellization replaces `X` by
+/// `X_hat = E[X | S]` and keeps `between`; stratification samples every stratum at its own
+/// rate and keeps `within`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VarianceSplit {
+    /// Within-stratum variance `E[Var(X | S)] = E[(X - X_hat)^2]`.
+    pub within: f64,
+    /// Between-stratum variance `Var(X_hat)`.
+    pub between: f64,
+}
+
+impl VarianceSplit {
+    /// Split from its two legs; rounding residue below zero is clamped (NaN propagates).
+    #[must_use]
+    pub fn new(within: f64, between: f64) -> Self {
+        let nonneg = |v: f64| if v < 0.0 { 0.0 } else { v };
+        Self {
+            within: nonneg(within),
+            between: nonneg(between),
+        }
+    }
+
+    /// Split of a finite mixture from `(prob, conditional mean, conditional variance)` per
+    /// stratum. Probabilities are renormalized; strata with zero probability are ignored.
+    #[must_use]
+    pub fn from_strata(strata: &[(f64, f64, f64)]) -> Self {
+        let mass: f64 = strata.iter().map(|s| s.0).sum();
+        if mass.is_nan() || mass <= 0.0 {
+            return Self::default();
+        }
+        let mean: f64 = strata.iter().map(|&(p, m, _)| p * m).sum::<f64>() / mass;
+        let (within, between) = strata
+            .iter()
+            .filter(|s| s.0 > 0.0)
+            .fold((0.0, 0.0), |(w, b), &(p, m, v)| {
+                (w + p * v, b + p * (m - mean) * (m - mean))
+            });
+        Self::new(within / mass, between / mass)
+    }
+
+    /// Total variance `Var(X) = within + between`.
+    #[must_use]
+    pub fn total(&self) -> f64 {
+        self.within + self.between
+    }
+
+    /// Rao–Blackwell gain `1 - Var(X_hat) / Var(X) = E[(X - X_hat)^2] / Var(X)` in `[0, 1]`;
+    /// `0` when `Var(X) = 0` (nothing to remove).
+    #[must_use]
+    pub fn rao_blackwell_reduction(&self) -> f64 {
+        Self::fraction(self.within, self.total())
+    }
+
+    /// Stratification gain `1 - E[Var(X | S)] / Var(X) = Var(X_hat) / Var(X)` in `[0, 1]`;
+    /// `0` when `Var(X) = 0`.
+    #[must_use]
+    pub fn stratification_reduction(&self) -> f64 {
+        Self::fraction(self.between, self.total())
+    }
+
+    fn fraction(part: f64, total: f64) -> f64 {
+        if total > 0.0 {
+            (part / total).clamp(0.0, 1.0)
+        } else if total == 0.0 {
+            0.0
+        } else {
+            f64::NAN
+        }
     }
 }
 
@@ -742,15 +833,21 @@ fn run_theorem_b_stratified(
     }
 
     let measure = target.reference_measure();
+    let n_all = counts.iter().sum::<usize>() as f64;
     let mut z_hat = 0.0_f64;
     let mut hoeffding_var = 0.0_f64;
+    // Per-cell `(pi_k, E[X | k] = I_k / pi_k, Var(X | k) = sigma_k^2 / pi_k^2)`.
+    let mut strata = Vec::with_capacity(k);
 
     for (cell_idx, cell) in cells.iter().enumerate() {
         let nk = counts[cell_idx];
         let g = gaps[cell_idx];
         hoeffding_var += (g * g) / (nk as f64);
 
+        // Welford running mean / sum of squared deviations of the cell's weights (the plain
+        // sum still drives `z_hat`, bit-for-bit as before).
         let mut cell_sum = 0.0_f64;
+        let (mut cell_mean, mut cell_m2) = (0.0_f64, 0.0_f64);
         for draw_idx in 0..nk {
             let cell_u32 = u32::try_from(cell_idx).unwrap_or(u32::MAX);
             let mut rng = Substream::new(seed, PhaseDomain::Production, cell_u32, draw_idx as u64);
@@ -778,8 +875,14 @@ fn run_theorem_b_stratified(
                 });
             }
             cell_sum += w;
+            let delta = w - cell_mean;
+            cell_mean += delta / ((draw_idx + 1) as f64);
+            cell_m2 += delta * (w - cell_mean);
         }
-        z_hat += cell_sum / (nk as f64);
+        let cell_hat = cell_sum / (nk as f64);
+        z_hat += cell_hat;
+        let pi = nk as f64 / n_all;
+        strata.push((pi, cell_hat / pi, cell_m2 / (nk as f64) / (pi * pi)));
     }
 
     let sd_upper_bound = 0.5 * hoeffding_var.sqrt();
@@ -789,6 +892,7 @@ fn run_theorem_b_stratified(
         cell_counts: counts,
         sd_upper_bound,
         hoeffding_variance_proxy: hoeffding_var,
+        variance_split: VarianceSplit::from_strata(&strata),
     })
 }
 
@@ -1869,5 +1973,73 @@ pub fn certify_with_exact_restoration(
         scope: core.scope,
         tv_cert: core.tv_cert.clone(),
         restorers,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::cast_precision_loss)]
+mod tests {
+    use super::VarianceSplit;
+
+    fn pop_mean_var(xs: &[f64]) -> (f64, f64) {
+        let n = xs.len() as f64;
+        let m = xs.iter().sum::<f64>() / n;
+        (m, xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / n)
+    }
+
+    #[test]
+    fn from_strata_matches_pooled_variance_exactly() {
+        let groups: [&[f64]; 3] = [&[1.0, 2.0, 4.5], &[-3.0, -2.5], &[10.0, 7.0, 8.0, 9.5, 6.0]];
+        let pooled: Vec<f64> = groups.iter().flat_map(|g| g.iter().copied()).collect();
+        let n = pooled.len() as f64;
+        let strata: Vec<_> = groups
+            .iter()
+            .map(|g| {
+                let (m, v) = pop_mean_var(g);
+                (g.len() as f64 / n, m, v)
+            })
+            .collect();
+        let s = VarianceSplit::from_strata(&strata);
+        let (_, total) = pop_mean_var(&pooled);
+        assert!(
+            (s.total() - total).abs() <= 1e-12 * total,
+            "{s:?} vs {total}"
+        );
+        let (rb, st) = (s.rao_blackwell_reduction(), s.stratification_reduction());
+        assert!((0.0..=1.0).contains(&rb) && (0.0..=1.0).contains(&st));
+        assert!((rb + st - 1.0).abs() < 1e-12);
+        // Unnormalized probabilities give the same split.
+        let scaled: Vec<_> = strata.iter().map(|&(p, m, v)| (3.0 * p, m, v)).collect();
+        let t = VarianceSplit::from_strata(&scaled);
+        assert!((t.within - s.within).abs() < 1e-12 && (t.between - s.between).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pure_legs_and_degenerate_cases() {
+        let between_only = VarianceSplit::from_strata(&[(0.5, -1.0, 0.0), (0.5, 1.0, 0.0)]);
+        assert_eq!((between_only.within, between_only.between), (0.0, 1.0));
+        assert_eq!(between_only.stratification_reduction(), 1.0);
+        assert_eq!(between_only.rao_blackwell_reduction(), 0.0);
+        let within_only = VarianceSplit::from_strata(&[(0.25, 2.0, 4.0), (0.75, 2.0, 4.0)]);
+        assert_eq!((within_only.within, within_only.between), (4.0, 0.0));
+        assert_eq!(within_only.rao_blackwell_reduction(), 1.0);
+        // Zero variance: zero total and zero gain, never NaN.
+        for s in [
+            VarianceSplit::default(),
+            VarianceSplit::from_strata(&[]),
+            VarianceSplit::from_strata(&[(0.0, 5.0, 1.0)]),
+            VarianceSplit::from_strata(&[(0.3, 7.0, 0.0), (0.7, 7.0, 0.0)]),
+        ] {
+            assert_eq!(s.total(), 0.0);
+            assert_eq!(s.rao_blackwell_reduction(), 0.0);
+            assert_eq!(s.stratification_reduction(), 0.0);
+        }
+        // Rounding residue is clamped; NaN is propagated, not hidden.
+        assert_eq!(VarianceSplit::new(-1e-18, 2.0).within, 0.0);
+        assert!(
+            VarianceSplit::new(f64::NAN, 1.0)
+                .rao_blackwell_reduction()
+                .is_nan()
+        );
     }
 }
