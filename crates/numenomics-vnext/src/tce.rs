@@ -20,6 +20,13 @@
 //!    no mode masses, so its draws replace the ensemble's only after they reproduce the
 //!    ensemble's first two moments ([`Readout`]).
 //! 5. Optional **T0** `L`-lag coupled HMC (unbiased expectations + TV bound).
+//!
+//! **Unimodal `T2` fast path.** A `T2` request that needs no evidence (no caller `q0`, no
+//! coupling, no forced depth) whose multi-path reference located a **single** basin skips
+//! the SMC ladder: the stationary continuation starts from the importance-resampled pilot
+//! batch with the Pathfinder covariance as its pre-trained metric, and its pool replaces
+//! the ensemble only after it converges **and** reproduces the pilot IS ensemble's
+//! moments. Otherwise the full SMC path runs (reusing the stationary chains).
 
 pub mod cdo;
 pub mod coupled;
@@ -47,10 +54,13 @@ use crate::state_graph::{GlsSolution, MbarSolution, StateGraph, mbar};
 use crate::target::{Counted, EvalCounter, Target};
 use crate::tce::coupled::{CoupledConfig, CoupledResult, run_coupled};
 use crate::tce::hmc::{Metric, QUARTER_PERIOD};
-use crate::tce::pathfinder::{PathfinderConfig, multipath_reference};
+use crate::tce::pathfinder::{PathfinderConfig, PathfinderResult, multipath_basins};
 use crate::tce::proposal::Proposal;
-use crate::tce::smc::{IsRun, SmcRun, SmcSettings, StageParams, depth1_is, depth1_is_in, smc_pass};
-use crate::tce::stationary::{StationaryConfig, StationaryOutput, run_stationary};
+use crate::tce::smc::{
+    IsRun, SmcRun, SmcSettings, StageParams, depth1_is, depth1_is_in, frozen_pass_worst_case_evals,
+    smc_pass,
+};
+use crate::tce::stationary::{SoaBackend, StationaryConfig, StationaryOutput, run_stationary_with};
 
 /// TCE configuration: prices, hardware, and optional overrides.
 #[derive(Clone)]
@@ -71,6 +81,12 @@ pub struct TceConfig {
     pub use_mams: bool,
     /// Run `L`-lag coupled HMC (implied by `RequestedTier::T0`).
     pub coupled: bool,
+    /// An evidence (`ln Z`) estimate is wanted: forces the IS / SMC ensemble path, i.e.
+    /// disables the unimodal `T2` fast path. Default: `target_tier != T2`.
+    pub require_evidence: bool,
+    /// Optional injected batched ChEES production kernel (e.g. `numenomics-gpu`'s SoA
+    /// kernel supplied by `numenomics-engine`); `None` keeps the CPU kernel.
+    pub soa_backend: Option<Arc<dyn SoaBackend>>,
 }
 
 impl core::fmt::Debug for TceConfig {
@@ -80,14 +96,18 @@ impl core::fmt::Debug for TceConfig {
             .field("force_depth", &self.force_depth)
             .field("stationary", &self.stationary)
             .field("coupled", &self.coupled)
+            .field("require_evidence", &self.require_evidence)
+            .field("soa_backend", &self.soa_backend)
             .finish_non_exhaustive()
     }
 }
 
 impl TceConfig {
-    /// Defaults: Pathfinder reference, stationary continuation on, coupling iff `T0`.
+    /// Defaults: Pathfinder reference, stationary continuation on, coupling iff `T0`,
+    /// evidence iff the tier is not `T2`, no injected backend.
     pub fn new(contract: UserContract, hardware: HardwareProfile) -> Self {
         let coupled = contract.target_tier == RequestedTier::T0;
+        let require_evidence = contract.target_tier != RequestedTier::T2;
         Self {
             contract,
             hardware,
@@ -97,6 +117,8 @@ impl TceConfig {
             stationary: true,
             use_mams: false,
             coupled,
+            require_evidence,
+            soa_backend: None,
         }
     }
 }
@@ -118,9 +140,11 @@ pub enum Readout {
 #[derive(Debug)]
 pub struct TceOutput {
     /// `ln Z` (log of the unbiased island-mean `Z`, or the production Depth-1 IS batch).
-    /// An evidence estimate only when [`Self::evidence_complete`].
+    /// An evidence estimate only when [`Self::evidence_complete`]; `NaN` on the unimodal
+    /// `T2` fast path (no evidence requested).
     pub log_z: f64,
-    /// Every scheduled production island reached `beta = 1` (always `true` at depth 0).
+    /// Every scheduled production island reached `beta = 1`; at depth 0, the scheduled
+    /// production batch ran in full (never conditioned on the value of `Z_hat`).
     pub evidence_complete: bool,
     /// Standard error of `ln Z` (max of island spread and GLS).
     pub log_z_se: f64,
@@ -163,9 +187,15 @@ pub struct TceOutput {
     pub completed: bool,
     /// Positive-weight single-ancestor collapses across islands (handled by continuation).
     pub n_collapse: usize,
+    /// Distinct basins located by the multi-path reference (`None` for a caller `q0`).
+    pub n_basins: Option<usize>,
+    /// The unimodal `T2` fast path produced the readout (SMC skipped; the stationary pool
+    /// was checked against the pilot IS ensemble).
+    pub fast_path: bool,
+    /// Deterministic worst-case evaluations of one frozen island (`F-11`; `0` at depth 0).
+    pub island_worst_case_evals: usize,
 }
 
-/// Build the reference `q0`: the caller's, or Pathfinder's Gaussian in the defensive mixture.
 /// Waste-free chain length `P` (Dau & Chopin 2022): `N = M P` particles from `M` resampled
 /// ancestors. Quantities a mutation chain cannot change (which mode a particle sits in)
 /// carry the ancestor variance `~ 1 / M`, so `P` is kept short; four quarter-period HMC
@@ -177,21 +207,69 @@ pub const WASTE_FREE_STEPS: usize = 4;
 /// cost of one path (the reference is a few percent of the budget).
 pub const PATHFINDER_PATHS: usize = 4;
 
-fn reference(target: &dyn Target, cfg: &TceConfig) -> Result<Arc<dyn Proposal>, VNextError> {
+/// Independent frozen production islands (holonomy needs at least one cycle: two islands).
+pub const ISLANDS: usize = 2;
+
+/// Stream tag of the importance-resampled pilot batch (fast-path seeds and reference).
+const PILOT_RESAMPLE_TAG: u64 = 0x5049_4C54;
+
+/// Build the reference `q0`: the caller's, or the multi-path Pathfinder defensive mixture
+/// together with its basins.
+fn reference(
+    target: &dyn Target,
+    cfg: &TceConfig,
+) -> Result<(Arc<dyn Proposal>, Option<Vec<PathfinderResult>>), VNextError> {
     if let Some(q) = &cfg.q0 {
-        return Ok(Arc::clone(q));
+        return Ok((Arc::clone(q), None));
     }
-    let q = multipath_reference(
+    let r = multipath_basins(
         target,
         cfg.init.as_deref(),
         &PathfinderConfig {
             max_evals: cfg.contract.budget_evals / 20,
             seed: cfg.contract.seed,
+            alpha: cfg.contract.alpha,
         },
         PATHFINDER_PATHS,
         cfg.contract.alpha,
     )?;
-    Ok(Arc::new(q))
+    let q: Arc<dyn Proposal> = Arc::new(r.mixture);
+    Ok((q, Some(r.basins)))
+}
+
+/// Stationary continuation from `draws` under the free-width kernel law.
+fn continuation(
+    tgt: &dyn Target,
+    cfg: &TceConfig,
+    draws: &[Vec<f64>],
+    init_metric: Option<Metric>,
+    max_evals: u64,
+) -> Result<(StationaryOutput, Option<WidthDecision>), VNextError> {
+    let d = tgt.dim();
+    let n_req = cfg.contract.n_req();
+    let model = KernelCostModel::prior(d, n_req);
+    let dec = select_width_and_kernel(&cfg.hardware, &cfg.contract, &model).ok();
+    let chains = dec.as_ref().map_or(4, |w| w.width).max(4);
+    let superchains = (chains / 2).clamp(2, 4);
+    let inits: Vec<Vec<f64>> = (0..superchains)
+        .map(|k| draws[(k * draws.len()) / superchains].clone())
+        .collect();
+    let scfg = StationaryConfig {
+        kernel: dec
+            .as_ref()
+            .map_or(crate::laws::StationaryKernel::PooledNuts, |w| w.kernel),
+        use_mams: cfg.use_mams,
+        chains,
+        superchains,
+        n_req,
+        n_warmup: optimal_warmup_length(d, n_req).max(50),
+        batch_draws: n_req.div_ceil(chains).max(50),
+        max_evals,
+        seed: cfg.contract.seed ^ 0x5747_4154,
+        init_metric,
+    };
+    let out = run_stationary_with(tgt, &inits, &scfg, cfg.soa_backend.as_deref())?;
+    Ok((out, dec))
 }
 
 fn resample_draws(xs: &[Vec<f64>], lw: &[f64], n: usize, seed: u64) -> Vec<Vec<f64>> {
@@ -367,17 +445,21 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let d = target.dim();
     let n_req = cfg.contract.n_req();
     let seed = cfg.contract.seed;
-    let q0 = reference(&tgt, cfg)?;
+    let (q0, basins) = reference(&tgt, cfg)?;
+    let n_basins = basins.as_ref().map(Vec::len);
+    let multimodal = n_basins.is_some_and(|k| k >= 2);
 
     // Waste-free layout N = M P >= n_req: short chains, many ancestors (at least one lane
-    // per free parallel slot). See [`WASTE_FREE_STEPS`].
+    // per free parallel slot). See [`WASTE_FREE_STEPS`]. With several located basins the
+    // mode masses are fixed by the resampled ancestors (`n_eff = M x islands`), so the
+    // ancestor count is raised to give `n_eff >= n_req`.
     let (w_free, _) = cfg
         .hardware
         .free_width(cfg.contract.memory_bytes)
         .unwrap_or((1, 1.0));
     let steps_per_lane = WASTE_FREE_STEPS;
-    let lanes = n_req.div_ceil(steps_per_lane).max(w_free).max(2);
-    let n_particles = lanes * steps_per_lane;
+    let mut lanes = n_req.div_ceil(steps_per_lane).max(w_free).max(2);
+    let mut n_particles = lanes * steps_per_lane;
 
     // Pilot Depth-1 IS: selects the depth only (its weights never enter a reported estimate).
     let pilot_is = depth1_is_in(&tgt, q0.as_ref(), n_particles, seed, PhaseDomain::Pilot);
@@ -415,7 +497,108 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         } else {
             tempering.n_temperatures.max(1)
         });
+    // When multiple distinct basins were located and the pilot reference already covers
+    // them cleanly (`pilot_k_hat < 0.7`), mode masses are fixed by the resampled ancestors
+    // (`n_eff = M x islands`), so raise the ancestor count to meet `n_req`.
+    if multimodal && matches!(pilot_k_hat, Some(k) if k < 0.7) {
+        lanes = lanes.max(n_req.div_ceil(ISLANDS));
+        n_particles = lanes * steps_per_lane;
+    }
     let budget = cfg.contract.budget_evals;
+    // Pre-trained metric of the single located basin (Pathfinder covariance).
+    let basin_metric = basins
+        .as_ref()
+        .filter(|b| b.len() == 1)
+        .map(|b| Metric::Dense(b[0].q.chol.clone()));
+
+    // Unimodal T2 fast path: only draws are requested, one basin was located, pilot IS
+    // has finite-variance / reliable overlap (`pilot_k_hat < 0.7`), and the depth law asks
+    // for tempering (depth 0 is already a single cheap IS batch).
+    let fast_eligible = cfg.contract.target_tier == RequestedTier::T2
+        && cfg.q0.is_none()
+        && !cfg.require_evidence
+        && !cfg.coupled
+        && cfg.force_depth.is_none()
+        && cfg.stationary
+        && n_basins == Some(1)
+        && matches!(pilot_k_hat, Some(k) if k < 0.7)
+        && depth >= 1;
+    let mut stationary = None;
+    let mut width = None;
+    if fast_eligible {
+        let pilot_draws = resample_draws(
+            &pilot_is.draws,
+            &pilot_is.log_weights,
+            n_particles,
+            seed ^ PILOT_RESAMPLE_TAG,
+        );
+        // A failed speculative continuation (e.g. no finite chain start) simply falls
+        // back to the full ensemble path.
+        if !pilot_draws.is_empty()
+            && counter.total() < budget as u64
+            && let Ok((out, dec)) = continuation(
+                &tgt,
+                cfg,
+                &pilot_draws,
+                basin_metric.clone(),
+                (budget as u64).saturating_sub(counter.total()),
+            )
+        {
+            counter.add_grads(out.external_evals);
+            width = dec;
+            let pooled = out.pooled();
+            // Unimodal pilot agreement: converged chains must reproduce the pilot IS
+            // ensemble (a secondary mode the reference's tail component reached would
+            // show up as a moment mismatch).
+            let agree = out.converged
+                && moments_agree(
+                    &pilot_draws,
+                    pilot_is.ess,
+                    &pooled,
+                    out.convergence.ess_bulk,
+                    cfg.contract.alpha,
+                    seed,
+                );
+            if agree {
+                let (mean_v, var_v) = if out.rb.n > 0 {
+                    (out.rb.mean(), out.rb.var())
+                } else {
+                    moments(&pooled)
+                };
+                let n_evals = counter.total();
+                return Ok(TceOutput {
+                    log_z: f64::NAN,
+                    evidence_complete: false,
+                    log_z_se: f64::NAN,
+                    tempering,
+                    width,
+                    pilot_is,
+                    production_is: None,
+                    pilot_k_hat,
+                    smc_runs: Vec::new(),
+                    ladder: Vec::new(),
+                    mbar: None,
+                    gls: None,
+                    stationary: Some(out),
+                    coupled: None,
+                    draws: pooled,
+                    readout: Readout::Stationary,
+                    stationary_consistent: Some(true),
+                    mean: mean_v,
+                    var: var_v,
+                    n_evals,
+                    completed: n_evals <= budget as u64,
+                    n_collapse: 0,
+                    n_basins,
+                    fast_path: true,
+                    island_worst_case_evals: 0,
+                });
+            }
+            // Not verified: run the full ensemble path and check these chains against it.
+            stationary = Some(out);
+        }
+    }
+
     let mut completed = true;
     let mut smc_runs = Vec::new();
     let mut ladder = Vec::new();
@@ -424,11 +607,14 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let mut n_collapse = 0;
     let mut production_is = None;
     let mut evidence_complete = true;
+    let mut island_worst_case_evals = 0;
     // Effective size of the ensemble's mode masses.
     let n_eff_ensemble;
     let (log_z, log_z_se, mut draws) = if depth == 0 {
         // Fresh production batch on disjoint substreams sized from remaining budget
-        // independently of pilot weights, so its weight mean remains unbiased for Z.
+        // independently of pilot weights, so its weight mean remains unbiased for Z. The
+        // evidence is complete iff the scheduled batch ran in full — never conditioned on
+        // the realized `Z_hat > 0` (`F-11`).
         let remaining = budget.saturating_sub(counter.total() as usize);
         let prod_n = n_particles.min(remaining);
         if prod_n < 2 {
@@ -438,26 +624,23 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             (f64::NAN, f64::NAN, Vec::new())
         } else {
             let prod = depth1_is(&tgt, q0.as_ref(), prod_n, seed);
-            let has_finite =
-                prod.log_z.is_finite() && prod.log_weights.iter().any(|w| w.is_finite());
-            if has_finite {
-                let draws = resample_draws(&prod.draws, &prod.log_weights, prod_n, seed);
+            evidence_complete = prod_n == n_particles;
+            if prod_n < n_particles {
+                completed = false;
+            }
+            let has_finite = prod.log_weights.iter().any(|w| w.is_finite());
+            let draws = if has_finite {
                 n_eff_ensemble = prod.ess;
-                evidence_complete = true;
-                if prod_n < n_particles {
-                    completed = false;
-                }
-                let out = (prod.log_z, prod.log_z_se, draws);
-                production_is = Some(prod);
-                out
+                resample_draws(&prod.draws, &prod.log_weights, prod_n, seed)
             } else {
-                evidence_complete = false;
+                // Zero importance mass: nothing to resample (never zero-density points).
                 completed = false;
                 n_eff_ensemble = 0.0;
-                let out = (prod.log_z, prod.log_z_se, Vec::new());
-                production_is = Some(prod);
-                out
-            }
+                Vec::new()
+            };
+            let out = (prod.log_z, prod.log_z_se, draws);
+            production_is = Some(prod);
+            out
         }
     } else {
         let settings = SmcSettings {
@@ -470,14 +653,27 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         let (frozen, pilot) = smc_pass(&tgt, q0.as_ref(), &settings, None, 0);
         completed &= pilot.reached_beta_one;
         ladder = frozen;
-        // Islands: at least two independent frozen passes (holonomy needs a cycle).
-        let islands = 2usize;
-        for i in 0..islands {
-            let s = SmcSettings {
-                max_evals: budget.saturating_sub(counter.total() as usize),
-                ..settings
-            };
-            let (_, run) = smc_pass(&tgt, q0.as_ref(), &s, Some(&ladder), i as u64 + 1);
+        // F-11: the frozen ladder fixes every island's worst-case cost deterministically;
+        // each island gets an equal share reserved up front, so no island's realized cost
+        // can starve another, and an island whose share covers the worst case never stops
+        // mid-pass. Islands are independent and run concurrently.
+        island_worst_case_evals = frozen_pass_worst_case_evals(&settings, &ladder);
+        let share = budget.saturating_sub(counter.total() as usize) / ISLANDS;
+        let island_settings = SmcSettings {
+            max_evals: share,
+            ..settings
+        };
+        let runs = crate::par::par_map(ISLANDS, |i| {
+            smc_pass(
+                &tgt,
+                q0.as_ref(),
+                &island_settings,
+                Some(&ladder),
+                i as u64 + 1,
+            )
+            .1
+        });
+        for run in runs {
             completed &= run.reached_beta_one;
             evidence_complete &= run.reached_beta_one;
             n_collapse += run.n_collapse;
@@ -535,34 +731,35 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         (log_z, island_se.max(gls_se), draws)
     };
 
-    // Stationary continuation.
-    let mut width = None;
-    let mut stationary = None;
-    if cfg.stationary && !draws.is_empty() && counter.total() < budget as u64 {
-        let model = KernelCostModel::prior(d, n_req);
-        let dec = select_width_and_kernel(&cfg.hardware, &cfg.contract, &model).ok();
-        let chains = dec.as_ref().map_or(4, |w| w.width).max(4);
-        let superchains = (chains / 2).clamp(2, 4);
-        let inits: Vec<Vec<f64>> = (0..superchains)
-            .map(|k| draws[(k * draws.len()) / superchains].clone())
-            .collect();
-        let scfg = StationaryConfig {
-            kernel: dec
-                .as_ref()
-                .map_or(crate::laws::StationaryKernel::PooledNuts, |w| w.kernel),
-            use_mams: cfg.use_mams,
-            chains,
-            superchains,
-            n_req,
-            n_warmup: optimal_warmup_length(d, n_req).max(50),
-            batch_draws: n_req.div_ceil(chains).max(50),
-            max_evals: (budget as u64).saturating_sub(counter.total()),
-            seed: seed ^ 0x5747_4154,
+    // Stationary continuation, pre-trained with the last rung's metric (or the single
+    // basin's Pathfinder covariance) when a single basin was located. Chains already run
+    // by an unverified fast path are reused and checked against the ensemble below.
+    if stationary.is_none()
+        && cfg.stationary
+        && !draws.is_empty()
+        && counter.total() < budget as u64
+    {
+        let init_metric = if multimodal {
+            None
+        } else {
+            ladder
+                .last()
+                .map(|p| p.metric.clone())
+                .or_else(|| basin_metric.clone())
         };
-        let out = run_stationary(&tgt, &inits, &scfg)?;
-        completed &= out.converged;
+        let (out, dec) = continuation(
+            &tgt,
+            cfg,
+            &draws,
+            init_metric,
+            (budget as u64).saturating_sub(counter.total()),
+        )?;
+        counter.add_grads(out.external_evals);
         width = dec;
         stationary = Some(out);
+    }
+    if let Some(out) = &stationary {
+        completed &= out.converged;
     }
 
     // T0: coupled HMC.
@@ -604,7 +801,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     // pooled draws carry the seed allocation unless the chains crossed between basins; they
     // replace the ensemble (which carries the mode masses) only once they reproduce its
     // moments. Without a valid ensemble (islands below beta = 1) nothing can be checked.
-    let ensemble_valid = evidence_complete;
+    let ensemble_valid = evidence_complete && !draws.is_empty();
     let mut readout = if depth == 0 {
         Readout::ImportanceSampling
     } else {
@@ -663,6 +860,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         n_evals,
         completed,
         n_collapse,
+        n_basins,
+        fast_path: false,
+        island_worst_case_evals,
     })
 }
 

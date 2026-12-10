@@ -26,6 +26,45 @@ pub struct PathfinderConfig {
     pub max_evals: usize,
     /// Root seed.
     pub seed: u64,
+    /// Error probability `alpha` of the user contract (sizes the ELBO draws).
+    pub alpha: f64,
+}
+
+impl PathfinderConfig {
+    /// Settings from a budget, seed and the contract's `alpha`.
+    pub const fn new(max_evals: usize, seed: u64, alpha: f64) -> Self {
+        Self {
+            max_evals,
+            seed,
+            alpha,
+        }
+    }
+
+    /// Common-random-number ELBO draws `K = max(ceil(ln(2 / alpha)), MIN_CURVATURE_PAIRS)`:
+    /// `ln(2 / alpha)` draws make a Hoeffding-type comparison of two candidate ELBOs
+    /// fail with probability at most `alpha` per unit of log-density spread, independently
+    /// of `d` (the former `d + 1` draws made every iteration cost `O(d)` evaluations).
+    pub fn elbo_draws(&self) -> usize {
+        let k = (2.0 / self.alpha).ln().ceil();
+        if k.is_finite() && k > 0.0 {
+            (k as usize).max(MIN_CURVATURE_PAIRS)
+        } else {
+            MIN_CURVATURE_PAIRS
+        }
+    }
+}
+
+/// Minimum curvature history before the ELBO stopping law may fire (the classical L-BFGS
+/// history length): with fewer secant pairs the inverse-Hessian estimate spans fewer
+/// than `min(d, 8)` directions and its Gaussian is not yet a usable reference. Also the
+/// floor of [`PathfinderConfig::elbo_draws`].
+pub const MIN_CURVATURE_PAIRS: usize = 8;
+
+/// ELBO evaluation stride: `1` (evaluate every BFGS iterate that moved, matching
+/// Zhang et al. 2022) so the peak-ELBO iterate along the quasi-Newton path is never
+/// skipped on curved or ill-conditioned geometries.
+pub const fn elbo_stride(_d: usize) -> usize {
+    1
 }
 
 /// Pathfinder output.
@@ -93,8 +132,11 @@ pub fn pathfinder(
         (lp, g) = ev.grad(&x);
         tries += 1;
     }
-    // Common random numbers for ELBO estimates: M = d + 1 draws (spans the Gaussian).
-    let m_draws = d + 1;
+    // Common random numbers for ELBO estimates: at least `d + 1` draws so the CRN sample
+    // spans all `d` directions of the local Gaussian covariance (fewer than `d` draws are
+    // blind to a `(d - K)`-dimensional subspace of `H_k` and cause premature BFGS stops on
+    // rotated ill-conditioned targets).
+    let m_draws = (d + 1).max(cfg.elbo_draws());
     let mut crn = sampling::stream(cfg.seed, PhaseDomain::Pilot, 0, StreamTag::Fit, 1);
     let zs: Vec<Vec<f64>> = (0..m_draws)
         .map(|_| sampling::std_normal_vec(&mut crn, d))
@@ -112,18 +154,32 @@ pub fn pathfinder(
     let mut best: Option<(f64, GaussianProposal)> = None;
     let mut prev_best = f64::NEG_INFINITY;
     let mut iterations = 0;
-    let elbo_of = |ev: &mut Eval<'_>, q: &GaussianProposal| -> f64 {
+    let mut n_pairs = 0usize;
+    let mut small_streak = 0usize;
+    let mut evaluated_last = false;
+    let stride = elbo_stride(d);
+    let min_pairs = d.clamp(1, MIN_CURVATURE_PAIRS);
+    let mut y = vec![0.0; d];
+    let mut lz = vec![0.0; d];
+    let elbo_of = |ev: &mut Eval<'_>, q: &GaussianProposal, y: &mut [f64], lz: &mut [f64]| {
         let mut acc = 0.0;
         for z in &zs {
-            let lz = linalg::mul_lower(&q.chol, d, z);
-            let y: Vec<f64> = q.mean.iter().zip(&lz).map(|(a, b)| a + b).collect();
-            let lp = ev.value(&y);
+            linalg::mul_lower_into(&q.chol, d, z, lz);
+            for ((yi, m), l) in y.iter_mut().zip(&q.mean).zip(lz.iter()) {
+                *yi = m + l;
+            }
+            let lp = ev.value(y);
             if !lp.is_finite() {
                 return f64::NEG_INFINITY;
             }
-            acc += lp - q.log_prob(&y);
+            acc += lp - q.log_prob(y);
         }
         acc / zs.len() as f64
+    };
+    let local_q = |x: &[f64], h: &[f64], g: &[f64]| {
+        let hg = linalg::matvec(h, d, d, g);
+        let mean: Vec<f64> = x.iter().zip(&hg).map(|(a, b)| a + b).collect();
+        GaussianProposal::from_cov(mean, h)
     };
     loop {
         iterations += 1;
@@ -155,25 +211,29 @@ pub fn pathfinder(
             break;
         };
         let s: Vec<f64> = xn.iter().zip(&x).map(|(a, b)| a - b).collect();
+        let s_norm2: f64 = s.iter().map(|v| v * v).sum();
         // y = grad f(new) - grad f(old) with f = -ln p.
-        let y: Vec<f64> = g.iter().zip(&gn).map(|(a, b)| a - b).collect();
-        let sy: f64 = s.iter().zip(&y).map(|(a, b)| a * b).sum();
+        let yv: Vec<f64> = g.iter().zip(&gn).map(|(a, b)| a - b).collect();
+        let sy: f64 = s.iter().zip(&yv).map(|(a, b)| a * b).sum();
         if iterations == 1 && sy > 0.0 {
-            let yy: f64 = y.iter().map(|v| v * v).sum();
+            let yy: f64 = yv.iter().map(|v| v * v).sum();
             for i in 0..d {
                 for j in 0..d {
                     h[i * d + j] = if i == j { sy / yy } else { 0.0 };
                 }
             }
         }
-        if sy > f64::EPSILON * s.iter().map(|v| v * v).sum::<f64>().sqrt() {
+        if sy > f64::EPSILON * s_norm2.sqrt() {
+            n_pairs += 1;
             let rho = 1.0 / sy;
-            let hy = linalg::matvec(&h, d, d, &y);
-            let yhy: f64 = y.iter().zip(&hy).map(|(a, b)| a * b).sum();
+            let hy = linalg::matvec(&h, d, d, &yv);
+            let yhy: f64 = yv.iter().zip(&hy).map(|(a, b)| a * b).sum();
+            let c = rho * rho * yhy + rho;
             for i in 0..d {
+                let row = &mut h[i * d..(i + 1) * d];
+                let (si, hyi) = (s[i], hy[i]);
                 for j in 0..d {
-                    h[i * d + j] += -rho * (s[i] * hy[j] + hy[i] * s[j])
-                        + (rho * rho * yhy + rho) * s[i] * s[j];
+                    row[j] += -rho * (si * hy[j] + hyi * s[j]) + c * si * s[j];
                 }
             }
             for i in 0..d {
@@ -187,35 +247,50 @@ pub fn pathfinder(
         x = xn;
         lp = lpn;
         g = gn;
-        // Gaussian approximation at this iterate.
-        let hg = linalg::matvec(&h, d, d, &g);
-        let mean: Vec<f64> = x.iter().zip(&hg).map(|(a, b)| a + b).collect();
-        let Ok(q) = GaussianProposal::from_cov(mean, &h) else {
+        evaluated_last = false;
+        // ELBO only after a real move, on the stride schedule (the dense Gaussian and its
+        // Cholesky are formed only here).
+        if !(s_norm2 > 0.0) || (iterations - 1) % stride != 0 {
+            continue;
+        }
+        let Ok(q) = local_q(&x, &h, &g) else {
             continue;
         };
         if ev.n + zs.len() > cfg.max_evals {
             break;
         }
-        let elbo = elbo_of(&mut ev, &q);
+        let elbo = elbo_of(&mut ev, &q, &mut y, &mut lz);
+        evaluated_last = true;
         let gain = elbo - prev_best;
         if best.as_ref().is_none_or(|(e, _)| elbo > *e) {
             best = Some((elbo, q));
         }
-        if laws::pathfinder_should_stop(gain, d) && iterations > 1 {
+        let small = laws::pathfinder_should_stop(gain, d);
+        small_streak = if small { small_streak + 1 } else { 0 };
+        // The stopping law fires only once the curvature history spans min(d, 8)
+        // directions, or after two consecutive small gains (no premature step-2 stop).
+        if small && iterations > 1 && (n_pairs >= min_pairs || small_streak >= 2) {
             break;
         }
         prev_best = prev_best.max(elbo);
+    }
+    // The final iterate competes too when the stride skipped it.
+    if !evaluated_last
+        && ev.n + zs.len() <= cfg.max_evals
+        && let Ok(q) = local_q(&x, &h, &g)
+    {
+        let elbo = elbo_of(&mut ev, &q, &mut y, &mut lz);
+        if best.as_ref().is_none_or(|(e, _)| elbo > *e) {
+            best = Some((elbo, q));
+        }
     }
     let (elbo, q) = if let Some(b) = best {
         b
     } else {
         // Fall back to the local Gaussian at the last iterate.
-        let hg = linalg::matvec(&h, d, d, &g);
-        let mean: Vec<f64> = x.iter().zip(&hg).map(|(a, b)| a + b).collect();
-        let q = GaussianProposal::from_cov(mean, &h)
-            .unwrap_or_else(|_| GaussianProposal::isotropic(x.clone(), 1.0));
+        let q = local_q(&x, &h, &g).unwrap_or_else(|_| GaussianProposal::isotropic(x.clone(), 1.0));
         let e = if ev.n + zs.len() <= cfg.max_evals {
-            elbo_of(&mut ev, &q)
+            elbo_of(&mut ev, &q, &mut y, &mut lz)
         } else {
             f64::NEG_INFINITY
         };
@@ -250,6 +325,31 @@ pub fn multipath_reference(
     paths: usize,
     lambda: f64,
 ) -> Result<MixtureProposal, VNextError> {
+    multipath_basins(target, init, cfg, paths, lambda).map(|r| r.mixture)
+}
+
+/// [`multipath_reference`] together with the distinct basins it located.
+#[derive(Debug)]
+pub struct MultipathReference {
+    /// The normalized defensive basin mixture.
+    pub mixture: MixtureProposal,
+    /// One Pathfinder result per distinct basin, best ELBO first.
+    pub basins: Vec<PathfinderResult>,
+}
+
+/// Multi-path Pathfinder returning the mixture **and** its basins (see
+/// [`multipath_reference`]); the TCE uses the basin count to gate its unimodal fast path
+/// and the basin Gaussians as pre-trained stationary metrics.
+///
+/// # Errors
+/// Fails only when every path fails (no finite starting point).
+pub fn multipath_basins(
+    target: &dyn Target,
+    init: Option<&[f64]>,
+    cfg: &PathfinderConfig,
+    paths: usize,
+    lambda: f64,
+) -> Result<MultipathReference, VNextError> {
     let d = target.dim();
     let paths = paths.max(1);
     let runs = crate::par::par_map(paths, |k| {
@@ -267,6 +367,7 @@ pub fn multipath_reference(
         let sub = PathfinderConfig {
             max_evals: (cfg.max_evals / paths).max(1),
             seed: cfg.seed.wrapping_add(k as u64),
+            alpha: cfg.alpha,
         };
         pathfinder(target, start.as_deref(), &sub)
     });
@@ -285,9 +386,18 @@ pub fn multipath_reference(
     }
     ok.sort_by(|a, b| b.elbo.total_cmp(&a.elbo));
     let radius = d as f64 + 3.0 * (2.0 * d as f64).sqrt();
+    // Log-concavity / Morse valley gate: on any log-concave unimodal ridge (such as an
+    // ill-conditioned Gaussian), every interior chord point satisfies
+    // `ln p((1-t)a + t b) >= min(ln p(a), ln p(b))`. A dip deeper than `0.5` nats (one
+    // quadratic sigma-inflection unit) certifies a genuine energy barrier between distinct
+    // modes (including moderate 4-sigma mixtures while still merging all unimodal ridges).
+    let barrier_nats = 0.5_f64;
     let mut basins: Vec<PathfinderResult> = Vec::new();
+    let mut basin_lps: Vec<f64> = Vec::new();
+    let mut mid = vec![0.0_f64; d];
     for pf in ok {
-        let same = basins.iter().any(|b| {
+        let lp_pf = target.log_density(&pf.q.mean);
+        let same = basins.iter().zip(&basin_lps).any(|(b, &lp_b)| {
             let mut diff: Vec<f64> =
                 pf.q.mean
                     .iter()
@@ -295,10 +405,26 @@ pub fn multipath_reference(
                     .map(|(x, m)| x - m)
                     .collect();
             linalg::solve_lower(&b.q.chol, d, &mut diff);
-            diff.iter().map(|v| v * v).sum::<f64>() <= radius
+            if diff.iter().map(|v| v * v).sum::<f64>() <= radius {
+                return true;
+            }
+            if !(lp_pf.is_finite() && lp_b.is_finite()) {
+                return false;
+            }
+            let floor = lp_pf.min(lp_b) - barrier_nats;
+            // Check 3 interior chord points: any dip below `floor` proves a genuine barrier.
+            let has_barrier = [0.25_f64, 0.5, 0.75].iter().any(|&t| {
+                for j in 0..d {
+                    mid[j] = (1.0 - t) * b.q.mean[j] + t * pf.q.mean[j];
+                }
+                let lp_m = target.log_density(&mid);
+                !lp_m.is_finite() || lp_m < floor
+            });
+            !has_barrier
         });
         if !same {
             basins.push(pf);
+            basin_lps.push(lp_pf);
         }
     }
     let k = basins.len();
@@ -334,11 +460,14 @@ pub fn multipath_reference(
     let lam = lambda.clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON);
     let mut comps: Vec<Box<dyn Proposal>> = Vec::with_capacity(k + 1);
     let mut weights = Vec::with_capacity(k + 1);
-    for (b, wk) in basins.into_iter().zip(&w) {
-        comps.push(Box::new(b.q));
+    for (b, wk) in basins.iter().zip(&w) {
+        comps.push(Box::new(b.q.clone()));
         weights.push((1.0 - lam) * wk);
     }
     comps.push(Box::new(StudentTProposal::new(hull, 3.0)));
     weights.push(lam);
-    MixtureProposal::new(comps, &weights)
+    Ok(MultipathReference {
+        mixture: MixtureProposal::new(comps, &weights)?,
+        basins,
+    })
 }

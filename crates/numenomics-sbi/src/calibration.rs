@@ -10,8 +10,9 @@
 
 use core::f64::consts::TAU;
 
+use faer::linalg::matmul::matmul;
 use faer::linalg::solvers::Solve;
-use faer::{Mat, Side};
+use faer::{Accum, Mat, Par, Side};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use serde::{Deserialize, Serialize};
 
@@ -112,10 +113,10 @@ pub struct Lc2stTest {
     rff_b: Vec<f64>,
     /// Fitted classifier weight vector `[feature_dim]`.
     weights: Vec<f64>,
-    /// Cached standardized feature rows for true pairs `[n_cal][feature_dim]`.
-    phi_true: Vec<Vec<f64>>,
-    /// Cached standardized feature rows for posterior pairs `[n_cal][feature_dim]`.
-    phi_post: Vec<Vec<f64>>,
+    /// Number of calibration pairs `n`.
+    n_cal: usize,
+    /// Contiguous `[2 * n_cal, feature_dim]` feature matrix (`0..n_cal` true, `n_cal..2*n_cal` post).
+    phi_all: Mat<f64>,
 }
 
 impl Lc2stTest {
@@ -216,14 +217,20 @@ impl Lc2stTest {
             rff_w,
             rff_b,
             weights: Vec::new(),
-            phi_true: Vec::with_capacity(n),
-            phi_post: Vec::with_capacity(n),
+            n_cal: n,
+            phi_all: Mat::zeros(0, 0),
         };
-
+        let p = test.feature_dim();
+        let mut phi_all = Mat::<f64>::zeros(2 * n, p);
         for i in 0..n {
-            test.phi_true.push(test.featurize(&ys[i], &thetas_true[i]));
-            test.phi_post.push(test.featurize(&ys[i], &thetas_post[i]));
+            let row_t = test.featurize(&ys[i], &thetas_true[i]);
+            let row_p = test.featurize(&ys[i], &thetas_post[i]);
+            for c in 0..p {
+                phi_all[(i, c)] = row_t[c];
+                phi_all[(n + i, c)] = row_p[c];
+            }
         }
+        test.phi_all = phi_all;
 
         // Fit observed classifier: phi_true -> 1, phi_post -> 0.
         let all_signs = vec![true; n];
@@ -265,70 +272,91 @@ impl Lc2stTest {
         phi
     }
 
-    /// Fit L2-regularized logistic regression via damped Newton-IRLS with `faer` Cholesky.
+    /// Fit L2-regularized logistic regression via vectorized `faer` Newton-IRLS + Cholesky.
     /// When `pair_true_is_pos[i] == true`, `phi_true[i]` has label 1 and `phi_post[i]` has label 0;
     /// when `false`, their labels are swapped (exact conditional null permutation).
     fn fit_logistic_irls(&self, pair_true_is_pos: &[bool]) -> Result<Vec<f64>, SbiError> {
         let p = self.feature_dim();
-        let n = self.phi_true.len();
-        let inv_2n = 1.0 / ((2 * n) as f64);
+        let n = self.n_cal;
+        let rows = 2 * n;
+        let inv_2n = 1.0 / (rows as f64);
         let reg = self.config.l2_reg.max(1e-6);
 
-        let mut w = vec![0.0; p];
-        let mut grad = vec![0.0; p];
+        let mut w = Mat::<f64>::zeros(p, 1);
+        let mut eta = Mat::<f64>::zeros(rows, 1);
+        let mut diff = Mat::<f64>::zeros(rows, 1);
+        let mut sqrt_wt = vec![0.0; rows];
+        let mut phi_w = Mat::<f64>::zeros(rows, p);
+        let mut grad = Mat::<f64>::zeros(p, 1);
         let mut hess = Mat::<f64>::zeros(p, p);
 
         for _ in 0..self.config.max_newton_iters {
-            grad.fill(0.0);
-            for r in 0..p {
-                for c in 0..p {
-                    hess[(r, c)] = 0.0;
-                }
-            }
+            // eta = Phi * w  ([2n, p] * [p, 1])
+            matmul(
+                eta.as_mut(),
+                Accum::Replace,
+                self.phi_all.as_ref(),
+                w.as_ref(),
+                1.0,
+                Par::Seq,
+            );
 
             for i in 0..n {
-                let (pos_phi, neg_phi) = if pair_true_is_pos[i] {
-                    (&self.phi_true[i], &self.phi_post[i])
+                let (y_true, y_post) = if pair_true_is_pos[i] {
+                    (1.0_f64, 0.0_f64)
                 } else {
-                    (&self.phi_post[i], &self.phi_true[i])
+                    (0.0_f64, 1.0_f64)
                 };
+                let p_t = sigmoid(eta[(i, 0)]);
+                diff[(i, 0)] = (p_t - y_true) * inv_2n;
+                sqrt_wt[i] = ((p_t * (1.0 - p_t)).max(1e-8) * inv_2n).sqrt();
 
-                for &(phi, label) in &[(pos_phi, 1.0_f64), (neg_phi, 0.0_f64)] {
-                    let mut eta = 0.0;
-                    for j in 0..p {
-                        eta += w[j] * phi[j];
-                    }
-                    let prob = sigmoid(eta);
-                    let diff = (prob - label) * inv_2n;
-                    let wt = (prob * (1.0 - prob)).max(1e-8) * inv_2n;
-                    for j in 0..p {
-                        let pj = phi[j];
-                        grad[j] += diff * pj;
-                        for k in 0..=j {
-                            hess[(j, k)] += wt * pj * phi[k];
-                        }
-                    }
+                let p_p = sigmoid(eta[(n + i, 0)]);
+                diff[(n + i, 0)] = (p_p - y_post) * inv_2n;
+                sqrt_wt[n + i] = ((p_p * (1.0 - p_p)).max(1e-8) * inv_2n).sqrt();
+            }
+
+            // Column-major weighted design matrix: Phi_w[r, c] = sqrt(wt_r) * Phi[r, c].
+            for c in 0..p {
+                for r in 0..rows {
+                    phi_w[(r, c)] = sqrt_wt[r] * self.phi_all[(r, c)];
                 }
             }
+
+            // grad = Phi^T * diff  ([p, 2n] * [2n, 1])
+            matmul(
+                grad.as_mut(),
+                Accum::Replace,
+                self.phi_all.transpose(),
+                diff.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            // hess = Phi_w^T * Phi_w  ([p, 2n] * [2n, p])
+            matmul(
+                hess.as_mut(),
+                Accum::Replace,
+                phi_w.transpose(),
+                phi_w.as_ref(),
+                1.0,
+                Par::Seq,
+            );
 
             // Add L2 ridge penalty (unpenalized intercept at index 0 has tiny stabilizer).
+            let mut grad_sq = 0.0;
             for j in 0..p {
                 let pen = if j == 0 { 1e-6 } else { reg };
-                grad[j] += pen * w[j];
+                grad[(j, 0)] += pen * w[(j, 0)];
                 hess[(j, j)] += pen;
-                for k in 0..j {
-                    hess[(k, j)] = hess[(j, k)];
-                }
+                let gj = grad[(j, 0)];
+                grad_sq += gj * gj;
             }
-
-            let grad_norm = grad.iter().map(|g| g * g).sum::<f64>().sqrt();
-            if grad_norm < 1e-7 {
+            if grad_sq.sqrt() < 1e-7 {
                 break;
             }
 
-            let rhs = Mat::from_fn(p, 1, |r, _| grad[r]);
             let step = if let Ok(chol) = hess.as_ref().llt(Side::Lower) {
-                chol.solve(rhs.as_ref())
+                chol.solve(grad.as_ref())
             } else {
                 // Add extra diagonal jitter and retry.
                 for j in 0..p {
@@ -340,7 +368,7 @@ impl Lc2stTest {
                         .map_err(|_| SbiError::NumericalFailure {
                             detail: "LC2ST Newton-IRLS Hessian is not positive definite".to_owned(),
                         })?;
-                chol.solve(rhs.as_ref())
+                chol.solve(grad.as_ref())
             };
 
             let mut step_norm_sq = 0.0;
@@ -351,27 +379,33 @@ impl Lc2stTest {
                         detail: "non-finite LC2ST Newton step".to_owned(),
                     });
                 }
-                w[j] -= dj;
+                w[(j, 0)] -= dj;
                 step_norm_sq += dj * dj;
             }
             if step_norm_sq.sqrt() < 1e-7 {
                 break;
             }
         }
-        Ok(w)
+        Ok((0..p).map(|j| w[(j, 0)]).collect())
     }
 
-    fn eval_stat_with_weights(weights: &[f64], obs_phis: &[Vec<f64>]) -> f64 {
+    fn eval_stat_with_weights(weights: &[f64], obs_mat: &Mat<f64>, eta_out: &mut Mat<f64>) -> f64 {
+        let w_col = Mat::from_fn(weights.len(), 1, |r, _| weights[r]);
+        matmul(
+            eta_out.as_mut(),
+            Accum::Replace,
+            obs_mat.as_ref(),
+            w_col.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        let m = obs_mat.nrows();
         let mut sum_sq = 0.0;
-        for phi in obs_phis {
-            let mut eta = 0.0;
-            for j in 0..weights.len() {
-                eta += weights[j] * phi[j];
-            }
-            let d = sigmoid(eta) - 0.5;
+        for r in 0..m {
+            let d = sigmoid(eta_out[(r, 0)]) - 0.5;
             sum_sq += d * d;
         }
-        sum_sq / (obs_phis.len() as f64)
+        sum_sq / (m as f64)
     }
 
     /// Evaluate the dataset-local `LC2ST` discrepancy and exact permutation $p$-value strictly
@@ -404,13 +438,19 @@ impl Lc2stTest {
             }
         }
 
-        let obs_phis: Vec<Vec<f64>> = theta_draws
-            .iter()
-            .map(|th| self.featurize(y_obs, th))
-            .collect();
-        let stat_obs = Self::eval_stat_with_weights(&self.weights, &obs_phis);
+        let m = theta_draws.len();
+        let p = self.feature_dim();
+        let mut obs_mat = Mat::<f64>::zeros(m, p);
+        for (r, th) in theta_draws.iter().enumerate() {
+            let phi = self.featurize(y_obs, th);
+            for c in 0..p {
+                obs_mat[(r, c)] = phi[c];
+            }
+        }
+        let mut eta_obs = Mat::<f64>::zeros(m, 1);
+        let stat_obs = Self::eval_stat_with_weights(&self.weights, &obs_mat, &mut eta_obs);
 
-        let n = self.phi_true.len();
+        let n = self.n_cal;
         let n_perm = self.config.n_permutations.max(1);
         let mut rng = Substream::new(self.config.seed, PhaseDomain::Resampling, 0, 1);
         let mut null_stats = Vec::with_capacity(n_perm);
@@ -422,7 +462,7 @@ impl Lc2stTest {
                 *s = (rng.next_u32() & 1) == 0;
             }
             let w_null = self.fit_logistic_irls(&signs)?;
-            let t_null = Self::eval_stat_with_weights(&w_null, &obs_phis);
+            let t_null = Self::eval_stat_with_weights(&w_null, &obs_mat, &mut eta_obs);
             if t_null >= stat_obs {
                 n_ge += 1;
             }
@@ -489,6 +529,139 @@ pub struct SplitConformalCalibrator {
     proper_log_score: Option<f64>,
 }
 
+/// Compute the exact unweighted finite-sample split-conformal quantile at level `1 - alpha`
+/// (`scores[(ceil((n + 1) * (1 - alpha))) - 1]`, or `+inf` when rank exceeds `n`).
+///
+/// # Errors
+/// Returns [`SbiError`] if `scores` is empty, contains `NaN`, or `alpha` is outside `(0, 1)`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn split_conformal_quantile(scores: &[f64], alpha: f64) -> Result<f64, SbiError> {
+    let cal = SplitConformalCalibrator::from_scores(scores, alpha)?;
+    Ok(cal.threshold())
+}
+
+/// Compute the importance-weighted split-conformal quantile (Tibshirani et al., 2019) using an
+/// explicit test-point likelihood-ratio weight `test_weight`:
+///
+/// Finds the smallest `t = s_{(k)}` such that `sum_{i <= k} p_i >= 1 - alpha`, where
+/// `p_i = w_i / (sum_j w_j + test_weight)` and `p_{n+1} = test_weight / (sum_j w_j + test_weight)`,
+/// returning `+inf` if `p_{n+1} > alpha`.
+///
+/// When `weights` are uniform (`w_i = c > 0`) and `test_weight = c`, this reduces identically to
+/// [`split_conformal_quantile`].
+///
+/// # Errors
+/// Returns [`SbiError`] if lengths mismatch, inputs are empty, weights are negative/zero-sum/non-finite,
+/// scores contain `NaN`, or `alpha` is outside `(0, 1)`.
+pub fn weighted_conformal_quantile_with_test_weight(
+    scores: &[f64],
+    weights: &[f64],
+    test_weight: f64,
+    alpha: f64,
+) -> Result<f64, SbiError> {
+    let (_, threshold, _) =
+        weighted_conformal_threshold(scores, weights, Some(test_weight), alpha)?;
+    Ok(threshold)
+}
+
+/// Compute the importance-weighted split-conformal quantile (Tibshirani et al., 2019) for prior-shift
+/// calibration using `test_weight = mean(weights)`.
+///
+/// Preserves [`split_conformal_quantile`] identically when all `weights` are uniform.
+///
+/// # Errors
+/// Returns [`SbiError`] if lengths mismatch, inputs are empty, weights are negative/zero-sum/non-finite,
+/// scores contain `NaN`, or `alpha` is outside `(0, 1)`.
+pub fn weighted_conformal_quantile(
+    scores: &[f64],
+    weights: &[f64],
+    alpha: f64,
+) -> Result<f64, SbiError> {
+    let (_, threshold, _) = weighted_conformal_threshold(scores, weights, None, alpha)?;
+    Ok(threshold)
+}
+
+fn weighted_conformal_threshold(
+    scores: &[f64],
+    weights: &[f64],
+    explicit_test_weight: Option<f64>,
+    alpha: f64,
+) -> Result<(Vec<f64>, f64, usize), SbiError> {
+    if scores.is_empty() {
+        return Err(SbiError::InsufficientData {
+            detail: "weighted split-conformal calibration requires at least 1 score".to_owned(),
+        });
+    }
+    if scores.len() != weights.len() {
+        return Err(SbiError::DimensionMismatch {
+            expected: scores.len(),
+            actual: weights.len(),
+        });
+    }
+    if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+        return Err(SbiError::InvalidConfig {
+            detail: format!("conformal alpha must lie in (0, 1), got {alpha}"),
+        });
+    }
+    if scores.iter().any(|s| s.is_nan()) {
+        return Err(SbiError::NumericalFailure {
+            detail: "nonconformity scores contain NaN".to_owned(),
+        });
+    }
+    let mut total_w = 0.0;
+    for &w in weights {
+        if !w.is_finite() || w < 0.0 {
+            return Err(SbiError::InvalidConfig {
+                detail: format!("conformal importance weights must be finite and >= 0, got {w}"),
+            });
+        }
+        total_w += w;
+    }
+    if total_w <= 0.0 {
+        return Err(SbiError::InvalidConfig {
+            detail: "conformal importance weights must have positive sum".to_owned(),
+        });
+    }
+
+    let n = scores.len();
+    let test_weight = match explicit_test_weight {
+        Some(tw) => {
+            if !tw.is_finite() || tw < 0.0 {
+                return Err(SbiError::InvalidConfig {
+                    detail: format!("test_weight must be finite and >= 0, got {tw}"),
+                });
+            }
+            tw
+        }
+        None => total_w / (n as f64),
+    };
+
+    let mut pairs: Vec<(f64, f64)> = scores
+        .iter()
+        .copied()
+        .zip(weights.iter().copied())
+        .collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let denom = total_w + test_weight;
+    let target = (1.0 - alpha) * denom;
+    let tol = 64.0 * f64::EPSILON * target;
+
+    let mut cum_w = 0.0;
+    let mut threshold = f64::INFINITY;
+    let mut order_rank = n + 1;
+    for (idx, &(_, w)) in pairs.iter().enumerate() {
+        cum_w += w;
+        if cum_w + tol >= target {
+            threshold = pairs[idx].0;
+            order_rank = idx + 1;
+            break;
+        }
+    }
+    let sorted_scores: Vec<f64> = pairs.into_iter().map(|(s, _)| s).collect();
+    Ok((sorted_scores, threshold, order_rank))
+}
+
 impl SplitConformalCalibrator {
     /// Fit a split-conformal calibrator from `n` exchangeable nonconformity scores.
     ///
@@ -532,6 +705,57 @@ impl SplitConformalCalibrator {
             threshold,
             proper_log_score: None,
         })
+    }
+
+    /// Fit an importance-weighted split-conformal calibrator (Tibshirani et al., 2019) from
+    /// held-out `scores` and non-negative likelihood-ratio `weights` for prior-shift robustness.
+    ///
+    /// Reduces identically to [`Self::from_scores`] when all `weights` are uniform.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if inputs are empty, mismatched, invalid, or contain `NaN`.
+    pub fn from_weighted_scores(
+        scores: &[f64],
+        weights: &[f64],
+        alpha: f64,
+    ) -> Result<Self, SbiError> {
+        let (sorted_scores, threshold, order_rank) =
+            weighted_conformal_threshold(scores, weights, None, alpha)?;
+        Ok(Self {
+            sorted_scores,
+            alpha,
+            order_rank,
+            threshold,
+            proper_log_score: None,
+        })
+    }
+
+    /// Fit an importance-weighted split-conformal calibrator from held-out log-densities
+    /// `log q(theta_i | y_i)` and likelihood-ratio `weights`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if inputs are empty, mismatched, invalid, or contain `NaN`.
+    pub fn from_weighted_log_densities(
+        log_densities: &[f64],
+        weights: &[f64],
+        alpha: f64,
+    ) -> Result<Self, SbiError> {
+        if log_densities.iter().any(|lp| lp.is_nan()) {
+            return Err(SbiError::NumericalFailure {
+                detail: "calibration log_densities contain NaN".to_owned(),
+            });
+        }
+        let scores: Vec<f64> = log_densities.iter().map(|&lp| -lp).collect();
+        let mut cal = Self::from_weighted_scores(&scores, weights, alpha)?;
+        let total_w: f64 = weights.iter().sum();
+        let weighted_lp: f64 = log_densities
+            .iter()
+            .zip(weights.iter())
+            .map(|(&lp, &w)| w * lp)
+            .sum::<f64>()
+            / total_w;
+        cal.proper_log_score = Some(weighted_lp);
+        Ok(cal)
     }
 
     /// Fit a split-conformal calibrator directly from held-out log-densities `log q(theta_i | y_i)`,

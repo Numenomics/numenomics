@@ -138,6 +138,11 @@ impl EvalCounter {
     pub fn grad(&self) {
         self.grads.fetch_add(1, Ordering::Relaxed);
     }
+    /// Charge `n` gradient evaluations performed outside a counted target (e.g. by an
+    /// injected device backend) to the budget.
+    pub fn add_grads(&self, n: u64) {
+        self.grads.fetch_add(n, Ordering::Relaxed);
+    }
     /// Record one evaluation fault (NaN / domain error mapped to `-inf`).
     pub fn fault(&self) {
         self.faults.fetch_add(1, Ordering::Relaxed);

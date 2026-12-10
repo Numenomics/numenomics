@@ -376,9 +376,20 @@ fn run_vnext_opaque(
     let mut target = FnTarget::new(
         dim,
         move |x: &[f64]| {
+            use std::cell::RefCell;
+            thread_local! {
+                static SCRATCH_G: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+            }
             ev1.fetch_add(1, Ordering::Relaxed);
-            let mut g = vec![0.0; x.len()];
-            f_lp(x, &mut g).unwrap_or(f64::NEG_INFINITY)
+            SCRATCH_G.with(|cell| {
+                let mut g = cell.borrow_mut();
+                if g.len() != x.len() {
+                    g.resize(x.len(), 0.0);
+                } else {
+                    g.fill(0.0);
+                }
+                f_lp(x, &mut g).unwrap_or(f64::NEG_INFINITY)
+            })
         },
         move |x: &[f64], g: &mut [f64]| {
             ev2.fetch_add(1, Ordering::Relaxed);
@@ -504,6 +515,7 @@ fn run_eight_schools_vnext(seed: u64) -> BakeoffRun {
     let hw = colab_hw();
     let contract = UserContract {
         target_tier: RequestedTier::T1,
+        certified_scope: numenomics_vnext::CertifiedScope::BoxConditional,
         seed,
         ..UserContract::default()
     };

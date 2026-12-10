@@ -16,6 +16,17 @@
 //! evaluation budget is exhausted (then `converged = false`, which the dispatcher turns
 //! into an unresolved claim). Rao–Blackwellized proposal recycling (#96) accumulates
 //! moments from every ChEES transition.
+//!
+//! **Trapped-mode early stop**: when every chain has mixed *within itself* (single-chain
+//! split R-hat on target, summed single-chain ESS `>= n_req`) yet the across-chain nested
+//! R-hat fails to decay at the `1 / n` rate of mixing chains for two consecutive batches,
+//! the chains sit in separated modes and more draws cannot help: the continuation stops
+//! (`trapped = true`, `converged = false`) and the TCE keeps the ensemble readout.
+//!
+//! The kernel may be **pre-trained**: [`StationaryConfig::init_metric`] seeds the ChEES
+//! folds and the pooled-NUTS metric (Pathfinder covariance or the last SMC rung's metric)
+//! instead of the identity. An injected [`SoaBackend`] may run ChEES production batches
+//! (e.g. a GPU struct-of-arrays kernel) without this crate depending on it.
 
 use numenomics_algo::mams::{MamsConfig, run_mams_chain};
 use numenomics_algo::nuts::{
@@ -34,9 +45,46 @@ use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target, TargetEvaluator};
 use crate::tce::hmc::{
-    DualAveraging, HMC_OPTIMAL_ACCEPT, HmcOutcome, Metric, Point, QUARTER_PERIOD, RbMoments,
-    TargetPotential, hmc_transition,
+    DualAveraging, HMC_OPTIMAL_ACCEPT, HmcOutcome, HmcScratch, Metric, Point, QUARTER_PERIOD,
+    RbMoments, TargetPotential, hmc_transition_with,
 };
+
+/// Output of one struct-of-arrays lockstep ChEES production batch run by a [`SoaBackend`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SoaCheesOutput {
+    /// Draws `[chain][transition][coord]` (`n_steps` rows per chain, in order).
+    pub chains: Vec<Vec<Vec<f64>>>,
+    /// Divergent transitions.
+    pub n_divergent: u64,
+    /// Mean Metropolis acceptance probability.
+    pub mean_accept: f64,
+    /// Gradient evaluations performed **outside** the `target` handle (e.g. on a device);
+    /// charged to the evaluation budget. Evaluations through `target` are counted already.
+    pub external_evals: u64,
+}
+
+/// Injection seam for a batched ChEES production kernel (WASM-clean: this crate defines
+/// the trait, `numenomics-engine` may supply a `numenomics-gpu` implementation).
+///
+/// The backend runs `n_steps` lockstep transitions of `n_leapfrog` leapfrog steps of size
+/// `step_size` with diagonal inverse mass `inv_mass_diag`, from one initial point per
+/// chain, and must be a valid `pi`-invariant HMC kernel (Metropolis-corrected in `f64`).
+pub trait SoaBackend: Send + Sync + core::fmt::Debug {
+    /// Run one production batch.
+    ///
+    /// # Errors
+    /// Any backend failure; the stationary phase then falls back to the CPU kernel.
+    fn run_chees_soa(
+        &self,
+        target: &dyn Target,
+        inits: &[Vec<f64>],
+        n_steps: usize,
+        n_leapfrog: usize,
+        step_size: f64,
+        inv_mass_diag: &[f64],
+        seed: u64,
+    ) -> Result<SoaCheesOutput, VNextError>;
+}
 
 /// Stationary-phase configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,6 +107,8 @@ pub struct StationaryConfig {
     pub max_evals: u64,
     /// Root seed.
     pub seed: u64,
+    /// Pre-trained metric (`M^{-1}` = covariance estimate) seeding warmup; `None` = identity.
+    pub init_metric: Option<Metric>,
 }
 
 /// Convergence diagnostics.
@@ -72,6 +122,10 @@ pub struct Convergence {
     pub ess_bulk: f64,
     /// Threshold `target_rhat(n_req / K)`.
     pub rhat_target: f64,
+    /// Max over chains and coordinates of the **single-chain** split R-hat.
+    pub within_rhat: f64,
+    /// Min over coordinates of the summed single-chain bulk ESS.
+    pub within_ess: f64,
 }
 
 /// Stationary-phase output.
@@ -99,6 +153,10 @@ pub struct StationaryOutput {
     pub trajectory_length: f64,
     /// Convergence criteria met within budget.
     pub converged: bool,
+    /// Stopped early: chains mixed within themselves but stayed in separated modes.
+    pub trapped: bool,
+    /// Gradient evaluations an injected [`SoaBackend`] performed outside `target`.
+    pub external_evals: u64,
 }
 
 impl StationaryOutput {
@@ -123,11 +181,23 @@ pub fn convergence(chains: &[Vec<Vec<f64>>], superchain_of: &[usize], n_req: usi
     let mut nr: f64 = 1.0;
     let mut sr: f64 = 1.0;
     let mut ess = f64::INFINITY;
+    let mut wr: f64 = 1.0;
+    let mut wess = f64::INFINITY;
     for j in 0..d {
         let traces: Vec<Vec<f64>> = chains
             .iter()
             .map(|c| c.iter().map(|x| x[j]).collect())
             .collect();
+        let mut ess_sum = 0.0;
+        for t in &traces {
+            let one = core::slice::from_ref(t);
+            wr = wr.max(split_rhat(one));
+            let e = bulk_ess(one);
+            if e.is_finite() {
+                ess_sum += e;
+            }
+        }
+        wess = wess.min(ess_sum);
         let mut nested: Vec<Vec<Vec<f64>>> = vec![Vec::new(); k];
         for (c, t) in traces.iter().enumerate() {
             nested[superchain_of[c]].push(t.clone());
@@ -145,6 +215,62 @@ pub fn convergence(chains: &[Vec<Vec<f64>>], superchain_of: &[usize], n_req: usi
         split_rhat: sr,
         ess_bulk: if ess.is_finite() { ess } else { 0.0 },
         rhat_target: target_rhat((n_req / k.max(1)).max(1)),
+        within_rhat: wr,
+        within_ess: if wess.is_finite() { wess } else { 0.0 },
+    }
+}
+
+/// Trapped-mode detector over production batches.
+///
+/// Mixing chains obey `R^2 - 1 ~ m / ESS ~ 1 / n` (Vats–Knudson), so between batches with
+/// `n_prev -> n_new` draws per chain the across-chain excess `R^2 - 1` should shrink by
+/// `n_prev / n_new`. Two trap regimes are detected:
+/// 1. **Strict mode trap:** chains have mixed internally (`within_rhat <= 1.05`,
+///    `within_ess >= n_req`) while `nested_rhat > 1.25` misses the `1 / n` decay twice in a
+///    row.
+/// 2. **Metastable / rare-tunneling trap:** `max(nested_rhat, split_rhat) > 1.25` misses
+///    the `1 / n` decay four consecutive batches in a row (covers rare barrier jumps where a
+///    single jumping chain inflates `within_rhat` and depresses `within_ess`, preventing the
+///    strict check from firing while the across-chain discrepancy remains stalled).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TrapMonitor {
+    prev: Option<(f64, f64, usize)>,
+    plateaus: u32,
+    stalled: u32,
+}
+
+impl TrapMonitor {
+    /// Feed the diagnostics after a batch (`n` draws per chain); `true` = trapped.
+    fn update(&mut self, c: &Convergence, n_req: usize, n: usize) -> bool {
+        let excess = c.nested_rhat * c.nested_rhat - 1.0;
+        let r_across = c.nested_rhat.max(c.split_rhat);
+        let excess_across = r_across * r_across - 1.0;
+        // Requiring R-hat > 1.25 (between-chain variance > 56% of within-chain variance)
+        // prevents false positives on unimodal Monte Carlo fluctuations near 1.01-1.05.
+        let within_mixed = c.within_rhat <= 1.05 && c.within_ess >= n_req as f64;
+        let across_open = c.nested_rhat > 1.25;
+        let stalled_open = r_across > 1.25;
+        match self.prev {
+            Some((x_prev, xa_prev, n_prev)) if n > n_prev => {
+                let ratio = n_prev as f64 / n as f64;
+                if within_mixed && across_open && excess > x_prev * ratio {
+                    self.plateaus += 1;
+                } else {
+                    self.plateaus = 0;
+                }
+                if stalled_open && excess_across > xa_prev * ratio {
+                    self.stalled += 1;
+                } else {
+                    self.stalled = 0;
+                }
+            }
+            _ => {
+                self.plateaus = 0;
+                self.stalled = 0;
+            }
+        }
+        self.prev = Some((excess, excess_across, n));
+        self.plateaus >= 2 || self.stalled >= 4
     }
 }
 
@@ -166,6 +292,19 @@ pub fn run_stationary(
     inits: &[Vec<f64>],
     cfg: &StationaryConfig,
 ) -> Result<StationaryOutput, VNextError> {
+    run_stationary_with(target, inits, cfg, None)
+}
+
+/// [`run_stationary`] with an optional injected [`SoaBackend`] for ChEES production.
+///
+/// # Errors
+/// [`VNextError::InvalidInput`] on empty inits or zero chains; oracle errors from `algo`.
+pub fn run_stationary_with(
+    target: &dyn Target,
+    inits: &[Vec<f64>],
+    cfg: &StationaryConfig,
+    backend: Option<&dyn SoaBackend>,
+) -> Result<StationaryOutput, VNextError> {
     if inits.is_empty() || cfg.chains == 0 {
         return Err(VNextError::InvalidInput(
             "stationary phase needs >= 1 initial point and >= 1 chain".into(),
@@ -182,13 +321,13 @@ pub fn run_stationary(
         run_mams(&counted, &starts, cfg)?
     } else {
         match cfg.kernel {
-            StationaryKernel::Chees => run_chees(&counted, &starts, cfg, &counter)?,
+            StationaryKernel::Chees => run_chees(&counted, &starts, cfg, &counter, backend)?,
             StationaryKernel::PooledNuts => run_nuts(&counted, &starts, cfg, &counter)?,
         }
     };
     out.superchain_of = superchain_of;
     out.convergence = convergence(&out.chains, &out.superchain_of, cfg.n_req);
-    out.converged = out.convergence.met(cfg.n_req);
+    out.converged = !out.trapped && out.convergence.met(cfg.n_req);
     out.n_evals = counter.total();
     Ok(out)
 }
@@ -218,12 +357,16 @@ fn empty_output(
             split_rhat: f64::INFINITY,
             ess_bulk: 0.0,
             rhat_target: 1.0,
+            within_rhat: f64::INFINITY,
+            within_ess: 0.0,
         },
         n_divergent: 0,
         n_evals: 0,
         step_size: f64::NAN,
         trajectory_length: f64::NAN,
         converged: false,
+        trapped: false,
+        external_evals: 0,
     }
 }
 
@@ -243,6 +386,7 @@ struct ChainState {
     last: Option<HmcOutcome>,
     rb: RbMoments,
     draws: Vec<Vec<f64>>,
+    scratch: HmcScratch,
 }
 
 /// ChEES gradient of `E[(|x' - x̄'|^2 - |x - x̄|^2)^2] / 4` w.r.t. the trajectory length
@@ -312,6 +456,7 @@ fn run_chees(
     starts: &[Vec<f64>],
     cfg: &StationaryConfig,
     counter: &EvalCounter,
+    backend: Option<&dyn SoaBackend>,
 ) -> Result<StationaryOutput, VNextError> {
     let d = target.dim();
     let pot = TargetPotential(target);
@@ -325,6 +470,7 @@ fn run_chees(
                     last: None,
                     rb: RbMoments::new(d),
                     draws: Vec::new(),
+                    scratch: HmcScratch::new(d),
                 })
                 .ok_or_else(|| VNextError::NoFinitePoint("ChEES initial point".into()))
         })
@@ -332,7 +478,11 @@ fn run_chees(
     let eps0 = 1.0 / (d.max(1) as f64).powf(0.25);
     let mut folds: Vec<Fold> = (0..2)
         .map(|_| Fold {
-            metric: Metric::identity(d),
+            metric: cfg
+                .init_metric
+                .clone()
+                .filter(|m| m.diag_variances().len() == d)
+                .unwrap_or_else(|| Metric::identity(d)),
             da: DualAveraging::new(eps0, HMC_OPTIMAL_ACCEPT),
             log_t: QUARTER_PERIOD.ln(),
             adam_m: 0.0,
@@ -367,7 +517,15 @@ fn run_chees(
                 let f = c % 2;
                 let (eps, l, _) = ls[f];
                 let mut rng = sampling::stream(cfg.seed, phase, c as u64, StreamTag::Kernel, it);
-                let o = hmc_transition(&pot, &ch.point, eps, l, &folds[f].metric, &mut rng);
+                let o = hmc_transition_with(
+                    &pot,
+                    &ch.point,
+                    eps,
+                    l,
+                    &folds[f].metric,
+                    &mut rng,
+                    &mut ch.scratch,
+                );
                 if record {
                     ch.rb.record(&ch.point.x, &o);
                     ch.draws.push(o.next.x.clone());
@@ -431,24 +589,50 @@ fn run_chees(
     let mut it = 0u64;
     let mut n_div = 0u64;
     let mut per_step = counter.total() as f64 / warm_done.max(1) as f64;
+    let mut monitor = TrapMonitor::default();
+    let mut trapped = false;
+    let mut external = 0u64;
+    let mut use_backend = backend.is_some();
+    let sc: Vec<usize> = (0..w)
+        .map(|c| (c / 2) % cfg.superchains.clamp(1, w))
+        .collect();
     while let Some(nb) = next_batch(batch, counter.total(), cfg.max_evals, per_step, it == 0) {
         let before = counter.total();
-        for _ in 0..nb {
-            step(&mut chains, &folds, it, PhaseDomain::Production, true);
-            for ch in &mut chains {
-                if let Some(o) = ch.last.take() {
-                    n_div += u64::from(o.divergent);
-                    ch.point = o.next;
+        let soa = match backend {
+            Some(b) if use_backend => {
+                let r = soa_batch(b, &pot, target, &mut chains, &folds, nb, cfg.seed ^ it);
+                if r.is_none() {
+                    use_backend = false;
                 }
+                r
             }
-            it += 1;
+            _ => None,
+        };
+        if let Some((div, ext)) = soa {
+            n_div += div;
+            external += ext;
+            counter.add_grads(ext);
+            it += nb as u64;
+        } else {
+            for _ in 0..nb {
+                step(&mut chains, &folds, it, PhaseDomain::Production, true);
+                for ch in &mut chains {
+                    if let Some(o) = ch.last.take() {
+                        n_div += u64::from(o.divergent);
+                        ch.point = o.next;
+                    }
+                }
+                it += 1;
+            }
         }
         per_step = (counter.total() - before) as f64 / nb as f64;
         let draws: Vec<Vec<Vec<f64>>> = chains.iter().map(|c| c.draws.clone()).collect();
-        let sc: Vec<usize> = (0..w)
-            .map(|c| (c / 2) % cfg.superchains.clamp(1, w))
-            .collect();
-        if convergence(&draws, &sc, cfg.n_req).met(cfg.n_req) {
+        let conv = convergence(&draws, &sc, cfg.n_req);
+        if conv.met(cfg.n_req) {
+            break;
+        }
+        if monitor.update(&conv, cfg.n_req, draws.first().map_or(0, Vec::len)) {
+            trapped = true;
             break;
         }
     }
@@ -465,7 +649,67 @@ fn run_chees(
     out.n_divergent = n_div;
     out.step_size = f64::midpoint(folds[0].da.final_eps(), folds[1].da.final_eps());
     out.trajectory_length = f64::midpoint(folds[0].log_t.exp(), folds[1].log_t.exp());
+    out.trapped = trapped;
+    out.external_evals = external;
     Ok(out)
+}
+
+/// One production batch on the injected backend with the fold-pooled diagonal metric and
+/// step; appends the draws (plain moments) and moves every chain to its last draw.
+/// Returns `(divergences, external evaluations)`, or `None` on any backend failure or
+/// shape mismatch (the caller falls back to the CPU kernel).
+fn soa_batch(
+    backend: &dyn SoaBackend,
+    pot: &TargetPotential<'_>,
+    target: &dyn Target,
+    chains: &mut [ChainState],
+    folds: &[Fold],
+    nb: usize,
+    seed: u64,
+) -> Option<(u64, u64)> {
+    let d = target.dim();
+    let (m0, m1) = (
+        folds[0].metric.diag_variances(),
+        folds[1].metric.diag_variances(),
+    );
+    let inv_mass: Vec<f64> = m0
+        .iter()
+        .zip(&m1)
+        .map(|(a, b)| f64::midpoint(*a, *b))
+        .collect();
+    let eps = f64::midpoint(folds[0].da.final_eps(), folds[1].da.final_eps());
+    let t_len = f64::midpoint(folds[0].log_t.exp(), folds[1].log_t.exp());
+    let n_leap = (t_len / eps).ceil().clamp(1.0, 1024.0) as usize;
+    let inits: Vec<Vec<f64>> = chains.iter().map(|c| c.point.x.clone()).collect();
+    let out = backend
+        .run_chees_soa(target, &inits, nb, n_leap, eps, &inv_mass, seed)
+        .ok()?;
+    if out.chains.len() != chains.len()
+        || out
+            .chains
+            .iter()
+            .any(|c| c.len() != nb || c.iter().any(|x| x.len() != d))
+    {
+        return None;
+    }
+    // Validate every resume point before touching any chain (all-or-nothing batch).
+    let points: Vec<Point> = out
+        .chains
+        .iter()
+        .map(|c| c.last().and_then(|x| Point::new(pot, x.clone())))
+        .collect::<Option<_>>()?;
+    for ((ch, draws), point) in chains.iter_mut().zip(out.chains).zip(points) {
+        for x in &draws {
+            for j in 0..d {
+                ch.rb.sum[j] += x[j];
+                ch.rb.sum_sq[j] += x[j] * x[j];
+            }
+            ch.rb.n += 1;
+        }
+        ch.draws.extend(draws);
+        ch.point = point;
+    }
+    Some((out.n_divergent, out.external_evals))
 }
 
 // ---------------------------------------------------------------- pooled BdLr-NUTS
@@ -487,7 +731,27 @@ fn run_nuts(
             .map_err(VNextError::from)
     });
     let mut states: Vec<PooledChainState> = inits.into_iter().collect::<Result<_, _>>()?;
-    let mut metric = LowRankDiagMetric::diagonal(&vec![1.0; d]);
+    let (mut metric, has_init_metric) = match &cfg.init_metric {
+        Some(m) if m.diag_variances().len() == d => {
+            (LowRankDiagMetric::diagonal(&m.diag_variances()), true)
+        }
+        _ => (LowRankDiagMetric::diagonal(&vec![1.0; d]), false),
+    };
+    if has_init_metric {
+        run_all(&mut states, |st| {
+            let mut ev = TargetEvaluator::new(target);
+            adjust_step_size_after_metric_update(
+                st,
+                &mut ev,
+                &metric,
+                1.0,
+                true,
+                cfg.seed,
+                u64::MAX,
+                &nc,
+            )
+        })?;
+    }
     let n_warm = cfg.n_warmup;
     let windows = build_pooled_warmup_windows(n_warm, true);
     let (ss, se, ede) = pooled_warmup_bounds(n_warm, true);
@@ -530,6 +794,8 @@ fn run_nuts(
     let w = states.len();
     let mut per_step = counter.total() as f64 / warm_done.max(1) as f64;
     let mut b = 0u64;
+    let mut monitor = TrapMonitor::default();
+    let mut trapped = false;
     while let Some(nb) = next_batch(batch, counter.total(), cfg.max_evals, per_step, b == 0) {
         let before = counter.total();
         let seed_b = cfg.seed ^ (b.wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -564,13 +830,19 @@ fn run_nuts(
         let sc: Vec<usize> = (0..w)
             .map(|c| (c / 2) % cfg.superchains.clamp(1, w))
             .collect();
-        if convergence(&chains, &sc, cfg.n_req).met(cfg.n_req) {
+        let conv = convergence(&chains, &sc, cfg.n_req);
+        if conv.met(cfg.n_req) {
+            break;
+        }
+        if monitor.update(&conv, cfg.n_req, chains.first().map_or(0, Vec::len)) {
+            trapped = true;
             break;
         }
     }
     let mut out = empty_output(StationaryKernel::PooledNuts, false, chains);
     out.n_divergent = n_div;
     out.step_size = eps;
+    out.trapped = trapped;
     Ok(out)
 }
 

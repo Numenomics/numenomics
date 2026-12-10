@@ -990,3 +990,138 @@ fn test_f4_strict_defensive_lambda_and_prior_defensive() {
         );
     }
 }
+
+// ============================================================================
+// 9. Workstream C: Weighted Split-Conformal, Trial-Set DeepSet, & OOD Tempering
+// ============================================================================
+
+#[test]
+fn test_weighted_split_conformal_uniform_parity_and_shift() {
+    use numenomics_sbi::{
+        split_conformal_quantile, weighted_conformal_quantile,
+        weighted_conformal_quantile_with_test_weight,
+    };
+
+    let scores = [0.2, 1.4, 0.5, 2.3, 0.9, 1.1, 0.4, 3.0, 1.7];
+    let uniform_w = vec![2.5_f64; scores.len()];
+    for &alpha in &[0.05, 0.10, 0.25, 0.50] {
+        let q_unw = split_conformal_quantile(&scores, alpha).expect("unweighted");
+        let q_w = weighted_conformal_quantile(&scores, &uniform_w, alpha).expect("weighted");
+        assert_eq!(
+            q_unw.to_bits(),
+            q_w.to_bits(),
+            "uniform weighted quantile diverged from unweighted at alpha={alpha}: {q_w} vs {q_unw}"
+        );
+    }
+
+    // Skewed importance weights up-weight high-score tail -> larger conformal threshold.
+    let tail_weights = [0.1, 0.5, 0.1, 4.0, 0.2, 0.3, 0.1, 8.0, 1.5];
+    let q_unw = split_conformal_quantile(&scores, 0.20).expect("unw");
+    let q_shift = weighted_conformal_quantile(&scores, &tail_weights, 0.20).expect("shift");
+    assert!(
+        q_shift >= q_unw,
+        "up-weighting tail scores should not shrink quantile: shift={q_shift}, unw={q_unw}"
+    );
+    let q_inf = weighted_conformal_quantile_with_test_weight(&scores, &tail_weights, 100.0, 0.10)
+        .expect("high test_weight");
+    assert!(q_inf.is_infinite() && q_inf.is_sign_positive());
+
+    let cal_w =
+        SplitConformalCalibrator::from_weighted_scores(&scores, &tail_weights, 0.20).expect("cal");
+    assert!((cal_w.threshold() - q_shift).abs() < 1e-12);
+}
+
+#[test]
+fn test_tailflow_trial_set_deepset_and_ood_tempering() {
+    let mut rng = Substream::new(9901, PhaseDomain::Pilot, 0, 0);
+    let n = 48;
+    let mut trial_sets = Vec::with_capacity(n);
+    let mut hyperparams = Vec::with_capacity(n);
+    let mut thetas = Vec::with_capacity(n);
+    for b in 0..n {
+        let th = rng.normal_f64();
+        let m = 4 + (b % 4);
+        let mut items = Vec::with_capacity(m);
+        for _ in 0..m {
+            items.push(vec![th + 0.35 * rng.normal_f64()]);
+        }
+        trial_sets.push(items);
+        hyperparams.push(Vec::new());
+        thetas.push(vec![th]);
+    }
+
+    let cfg = TailFlowConfig {
+        data_dim: 1,
+        param_dim: 1,
+        summary_dim: 8,
+        hidden_dim: 16,
+        n_ode_steps: 8,
+        epochs: 18,
+        batch_size: 16,
+        learning_rate: 5e-3,
+        seed: 9901,
+        ..TailFlowConfig::default()
+    };
+    let mut tf_ds =
+        TailFlowSbi::new_with_trial_set_encoder(cfg, 1, 0, 12).expect("trial set tailflow");
+    assert!(tf_ds.has_trial_set_encoder());
+    let sum = tf_ds
+        .fit_trial_sets(&trial_sets, &hyperparams, &thetas)
+        .expect("fit_trial_sets");
+    assert!(sum.final_flow_loss < sum.initial_flow_loss);
+
+    let items_a = vec![vec![0.8], vec![1.1], vec![0.6], vec![0.9]];
+    let items_b = vec![vec![0.9], vec![0.6], vec![0.8], vec![1.1]];
+    let s_a = tf_ds.encode_trial_set_summary(&items_a, &[]).expect("sa");
+    let s_b = tf_ds.encode_trial_set_summary(&items_b, &[]).expect("sb");
+    for (a, b) in s_a.iter().zip(s_b.iter()) {
+        assert!(
+            (a - b).abs() < 1e-12,
+            "trial-set summary not permutation-invariant"
+        );
+    }
+    let draws = tf_ds
+        .sample_posterior_trial_set(24, &items_a, &[], &mut rng)
+        .expect("sample trial set");
+    assert_eq!(draws.len(), 24);
+
+    // OOD tempering test on standard TailFlowSbi
+    let mut ys = Vec::with_capacity(64);
+    let mut ths = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let th = rng.normal_f64();
+        ys.push(vec![th + 0.4 * rng.normal_f64()]);
+        ths.push(vec![th]);
+    }
+    let mut tf = TailFlowSbi::new(TailFlowConfig {
+        data_dim: 1,
+        param_dim: 1,
+        summary_dim: 6,
+        hidden_dim: 14,
+        n_ode_steps: 8,
+        epochs: 20,
+        batch_size: 16,
+        seed: 9902,
+        ..TailFlowConfig::default()
+    })
+    .expect("tf");
+    let _ = tf.fit(&ys, &ths, None).expect("fit");
+
+    let mut prod_rng = Substream::new(9903, PhaseDomain::Production, 0, 0);
+    let tempered = tf
+        .sample_with_ood_tempering(
+            &[10.0],
+            64,
+            |th| log_normal_pdf(th[0], 0.0, 1.0),
+            |th| log_normal_pdf(th[0], 0.0, 1.0),
+            1.5,
+            1.2,
+            0.20,
+            0.7,
+            &mut prod_rng,
+        )
+        .expect("ood tempering");
+    assert!(tempered.ood.is_ood);
+    assert!(tempered.beta_star > 0.0 && tempered.beta_star <= 1.0);
+    assert!(tempered.posterior.ess.is_finite() && tempered.posterior.ess > 1.0);
+}

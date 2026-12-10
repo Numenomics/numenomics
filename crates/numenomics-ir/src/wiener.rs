@@ -39,8 +39,29 @@ pub enum Boundary {
     Lower,
 }
 
-/// Relative truncation target for the `f64` series (far below one ULP of the sum).
+/// Relative truncation target for enclosure series (far below one ULP of the sum); the
+/// rigorous tail bound is added on top.
 const SERIES_REL_TOL: f64 = 1e-20;
+
+/// Relative truncation target for point scalars (`f64`, `Dual<f64>`, `Jet2<f64>`): stop
+/// once the next-term bound (which also dominates every derivative series) drops below
+/// one machine epsilon of the sum. The remainder is super-geometric, so the truncation
+/// error is at the rounding level of the sum itself.
+const POINT_REL_TOL: f64 = f64::EPSILON;
+
+/// `(tolerance, minimum index)` of the series stopping rule: enclosures keep the
+/// conservative rule their tail enclosure was proven for, and derivative calls keep
+/// `min_k = 2` so `large_time` always includes the leading non-zero `u`-derivative term
+/// (`k = 2`, since `k = 1` has `-(k^2 - 1) = 0`).
+fn stopping_rule<T: Real>(derivs: bool) -> (f64, f64) {
+    if T::is_enclosure() {
+        (SERIES_REL_TOL, 2.0)
+    } else if derivs {
+        (POINT_REL_TOL, 2.0)
+    } else {
+        (POINT_REL_TOL, 1.0)
+    }
+}
 /// Hard cap on series terms (never reached for valid inputs).
 const MAX_TERMS: usize = 100_000;
 
@@ -58,8 +79,10 @@ fn invalid(msg: &str) -> IrError {
 /// Series for `ln g(u | w)` and (optionally) its derivatives
 /// `[g, g_u, g_w, g_uu, g_uw, g_ww]` (unused entries are zero when `derivs = false`).
 ///
-/// Generic over the base scalar: `f64` truncates at relative `1e-20`; interval scalars add
-/// a rigorous tail enclosure valid uniformly over the input box.
+/// Generic over the base scalar: point scalars stop once the next-term bound (covering the
+/// derivative series too) is below `f64::EPSILON` of the sum, with no tail bookkeeping;
+/// interval scalars truncate at relative `1e-20` and add a rigorous 60-term tail enclosure
+/// valid uniformly over the input box.
 ///
 /// # Errors
 /// For enclosure scalars, returns an error when the input box touches `u <= 0` or leaves
@@ -200,6 +223,7 @@ fn small_time<T: Real>(u: &T, w: &T, derivs: bool, u_lo: f64, u_hi: f64) -> Biva
                 + 4.0 * j / u_lo);
         2.0 * poly * e
     };
+    let (tol, min_j) = stopping_rule::<T>(derivs);
     let mut j = 1.0;
     let mut tail = 0.0;
     for _ in 0..MAX_TERMS {
@@ -207,8 +231,11 @@ fn small_time<T: Real>(u: &T, w: &T, derivs: bool, u_lo: f64, u_hi: f64) -> Biva
         add_term(-j, &mut acc);
         let next = bound(j + 1.0);
         let scale = acc.s.value().abs().max(f64::MIN_POSITIVE);
-        if j >= 2.0 && next < SERIES_REL_TOL * scale {
-            tail = (1..=60).map(|i| bound(j + f64::from(i))).sum::<f64>() * 2.0;
+        if j >= min_j && next < tol * scale {
+            // Point scalars carry no enclosure: skip the 60-term tail bound entirely.
+            if T::is_enclosure() {
+                tail = (1..=60).map(|i| bound(j + f64::from(i))).sum::<f64>() * 2.0;
+            }
             break;
         }
         j += 1.0;
@@ -238,6 +265,7 @@ fn large_time<T: Real>(u: &T, w: &T, derivs: bool, u_lo: f64) -> BivariateDerivs
         let b = k * PI;
         k * e * (1.0 + a + a * a + b + b * b + a * b)
     };
+    let (tol, min_k) = stopping_rule::<T>(derivs);
     let mut tail = 0.0;
     let mut k = 1.0;
     for _ in 0..MAX_TERMS {
@@ -257,8 +285,10 @@ fn large_time<T: Real>(u: &T, w: &T, derivs: bool, u_lo: f64) -> BivariateDerivs
         }
         let next = bound(k + 1.0);
         let scale = acc.s.value().abs().max(f64::MIN_POSITIVE);
-        if k >= 2.0 && next < SERIES_REL_TOL * scale {
-            tail = (1..=60).map(|i| bound(k + f64::from(i))).sum::<f64>() * 2.0;
+        if k >= min_k && next < tol * scale {
+            if T::is_enclosure() {
+                tail = (1..=60).map(|i| bound(k + f64::from(i))).sum::<f64>() * 2.0;
+            }
             break;
         }
         k += 1.0;

@@ -378,6 +378,8 @@ fn s29_depth_zero_production_batch_respects_budget() {
         force_depth: Some(0),
         q0: None,
         init: None,
+        require_evidence: true,
+        soa_backend: None,
     };
     let out = run_tce(&target, &cfg).unwrap();
     assert!(!out.evidence_complete);
@@ -600,6 +602,8 @@ fn s31_depth_zero_all_zero_weights_returns_empty_draws() {
         force_depth: Some(0),
         q0: Some(Arc::new(GaussianProposal::isotropic(vec![0.0], 1.0))),
         init: None,
+        require_evidence: true,
+        soa_backend: None,
     };
     let out = run_tce(&target, &cfg).unwrap();
     let prod = out

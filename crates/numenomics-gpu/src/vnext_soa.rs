@@ -674,6 +674,11 @@ impl DoubleFloat {
     pub const ZERO: Self = Self { hi: 0.0, lo: 0.0 };
 
     /// Construct a [`DoubleFloat`] from an `f64` by splitting into `hi + lo`.
+    ///
+    /// Note: [`DoubleFloat`] (`f32` + `f32`) carries 48 bits of significand precision (`24 + 24`),
+    /// so `from_f64` truncates the trailing 5 bits of a 53-bit `f64` input. Host CPU code with
+    /// native `f64` values should compute directly in `f64`; [`DoubleFloat`] is intended for
+    /// `f32`-only WGSL shaders and double-float unit tests.
     #[inline]
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
@@ -755,6 +760,11 @@ impl Neg for DoubleFloat {
 impl Add for DoubleFloat {
     type Output = Self;
 
+    /// Dekker double-float addition (`|a| >= |b|` precondition on internal `quick_two_sum`).
+    ///
+    /// `two_sum(self.hi, rhs.hi)` guarantees `|sum.hi| >= |sum.lo|`, and the trailing
+    /// `quick_two_sum` steps carry an `O(2^-48)` error bound when `sum.lo + tail.hi` approaches
+    /// cancellation or violates `|a| >= |b|` before renormalization.
     #[inline]
     fn add(self, rhs: Self) -> Self {
         let sum = Self::two_sum(self.hi, rhs.hi);
@@ -974,6 +984,8 @@ fn df_two_prod(a: f32, b: f32) -> vec2<f32> {
     return vec2<f32>(p, err);
 }
 
+// Dekker double-float addition: internal `df_quick_two_sum(a, b)` requires `|a| >= |b|`;
+// carries an `O(2^-48)` error bound under near-cancellation.
 fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     let s = df_two_sum(a.x, b.x);
     let t = df_two_sum(a.y, b.y);
@@ -991,7 +1003,8 @@ fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     return df_quick_two_sum(p.x, err);
 }
 
-// Exact Dekker double-float strict comparison `a < b` (never collapses to f32).
+// Dekker double-float strict comparison `a < b` with `O(2^-48)` error bound (never collapses to f32).
+// Exact comparison holds when `|a - b|` exceeds the `df_sub` rounding error, or on single-`f32` inputs.
 fn df_lt(a: vec2<f32>, b: vec2<f32>) -> bool {
     let d = df_sub(a, b);
     return (d.x < 0.0f) || (d.x == 0.0f && d.y < 0.0f);
@@ -2915,7 +2928,8 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
             }
         }
 
-        // 3. Exact Metropolis–Hastings accept/reject (Dekker DoubleFloat when mixed, f64 otherwise).
+        // 3. Exact Metropolis–Hastings accept/reject in native `f64` (avoids 48-bit
+        // `DoubleFloat::from_f64` truncation of 53-bit `f64` energies).
         let mh_uniforms: Vec<f64> = (0..n)
             .into_par_iter()
             .map(|p| {
@@ -2930,13 +2944,7 @@ pub fn run_persistent_chees_hmc_soa<T: SoaTarget>(
 
         let mut accepted_mask = vec![false; n];
         for p in 0..n {
-            let log_alpha = if use_f32_forces {
-                let h0 = DoubleFloat::from_f64(-lp_cur[p]) + DoubleFloat::from_f64(kin_cur[p]);
-                let h1 = DoubleFloat::from_f64(-lp_prop[p]) + DoubleFloat::from_f64(kin_prop[p]);
-                (h0 - h1).to_f64()
-            } else {
-                (lp_prop[p] - kin_prop[p]) - (lp_cur[p] - kin_cur[p])
-            };
+            let log_alpha = (-lp_cur[p] + kin_cur[p]) - (-lp_prop[p] + kin_prop[p]);
             let accept = log_alpha.is_finite() && mh_uniforms[p].ln() < log_alpha;
             accepted_mask[p] = accept;
             if accept {

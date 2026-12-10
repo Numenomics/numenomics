@@ -20,7 +20,8 @@ use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::hmc::{
-    HMC_OPTIMAL_ACCEPT, Metric, Point, Potential, QUARTER_PERIOD, Tempered, hmc_transition,
+    HMC_OPTIMAL_ACCEPT, HmcScratch, Metric, Point, Potential, QUARTER_PERIOD, Tempered,
+    hmc_transition_with,
 };
 use crate::tce::proposal::Proposal;
 
@@ -164,6 +165,55 @@ fn retemper(p: &Point, pot: &dyn Potential) -> Point {
     }
 }
 
+/// Leapfrog count of waste-free move `k` (`1..P`) at mutation stage `stage` (1-based):
+/// jittered integration time `~ U(0, pi)` (mean = quarter period) from the van der Corput
+/// sequence, so the count is a **deterministic** function of `(stage, k, eps)`.
+fn move_leapfrogs(stage: u64, steps_per_lane: usize, k: usize, eps: f64) -> usize {
+    let u = van_der_corput(stage * steps_per_lane as u64 + k as u64);
+    ((2.0 * u * QUARTER_PERIOD) / eps).ceil().max(1.0) as usize
+}
+
+/// Deterministic worst-case evaluations of mutation stage `stage` (1-based) at step `eps`:
+/// `M` ancestor re-temperings plus `M sum_k L_k` leapfrog gradients (a divergent
+/// trajectory stops early, so the realized cost never exceeds this).
+pub fn stage_worst_case_evals(settings: &SmcSettings, stage: u64, eps: f64) -> usize {
+    let per_lane: usize = (1..settings.steps_per_lane)
+        .map(|k| move_leapfrogs(stage, settings.steps_per_lane, k, eps))
+        .sum();
+    settings.lanes.saturating_mul(per_lane.saturating_add(1))
+}
+
+/// Deterministic worst-case evaluations of a frozen-ladder pass (`F-11`): the initial
+/// cloud (value + reference gradient per particle) plus every stage's
+/// [`stage_worst_case_evals`]. Reserving this up front means an island never stops
+/// mid-pass for budget, and islands never compete for each other's budget.
+pub fn frozen_pass_worst_case_evals(settings: &SmcSettings, ladder: &[StageParams]) -> usize {
+    ladder
+        .iter()
+        .enumerate()
+        .fold(2 * settings.n_particles(), |acc, (t, sp)| {
+            acc.saturating_add(stage_worst_case_evals(settings, t as u64 + 1, sp.eps))
+        })
+}
+
+/// Index of the nearest basin centre (Euclidean) of every point.
+fn nearest_center(points: &[Point], centers: &[Vec<f64>]) -> Vec<usize> {
+    points
+        .iter()
+        .map(|p| {
+            centers
+                .iter()
+                .enumerate()
+                .map(|(c, m)| {
+                    let d2: f64 = p.x.iter().zip(m).map(|(a, b)| (a - b) * (a - b)).sum();
+                    (c, d2)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(0, |(c, _)| c)
+        })
+        .collect()
+}
+
 struct Mutation {
     particles: Vec<Point>,
     accept: f64,
@@ -187,14 +237,13 @@ fn mutate(
         let mut rng = sampling::stream(seed, phase, lane, StreamTag::Kernel, stage);
         let mut chain = Vec::with_capacity(steps_per_lane);
         let mut cur = ancestors[m].clone();
+        let mut scratch = HmcScratch::new(cur.x.len());
         chain.push(cur.clone());
         let mut acc = 0.0;
         let mut grads = 0;
         for k in 1..steps_per_lane {
-            // Jittered integration time ~ U(0, pi) (mean = quarter period), van der Corput.
-            let u = van_der_corput(stage * steps_per_lane as u64 + k as u64);
-            let n_steps = ((2.0 * u * QUARTER_PERIOD) / eps).ceil().max(1.0) as usize;
-            let o = hmc_transition(pot, &cur, eps, n_steps, metric, &mut rng);
+            let n_steps = move_leapfrogs(stage, steps_per_lane, k, eps);
+            let o = hmc_transition_with(pot, &cur, eps, n_steps, metric, &mut rng, &mut scratch);
             acc += o.accept_prob;
             grads += o.n_grads;
             cur = o.next;
@@ -228,6 +277,12 @@ fn lq_aux(p: &Point, beta: f64) -> (f64, f64) {
 
 /// Run one SMC pass. With `frozen = Some(params)` the ladder and kernels are replayed
 /// exactly (unbiased production pass); otherwise they are adapted and returned.
+///
+/// Budget: a stage starts only if its deterministic worst-case cost
+/// ([`stage_worst_case_evals`]) still fits `settings.max_evals`, so a pass never overshoots
+/// its budget mid-stage. When the reference reports more than one basin centre
+/// ([`Proposal::basin_centers`]), the adapted metric is the pooled **within-cluster**
+/// covariance (particles assigned to their nearest basin), not the between-mode one.
 pub fn smc_pass(
     target: &dyn Target,
     q0: &dyn Proposal,
@@ -242,6 +297,23 @@ pub fn smc_pass(
     } else {
         PhaseDomain::Pilot
     };
+    // Not even the initial cloud (value + reference gradient per particle) fits: take no
+    // step at all rather than overshoot the budget (`reached_beta_one = false`, `Z = 1`).
+    if n.saturating_mul(2) > settings.max_evals {
+        return (
+            Vec::new(),
+            SmcRun {
+                log_z: 0.0,
+                stages: Vec::new(),
+                particles: Vec::new(),
+                stage_samples: Vec::new(),
+                n_grads: 0,
+                n_values: 0,
+                n_collapse: 0,
+                reached_beta_one: false,
+            },
+        );
+    }
     let mut cloud = initial_cloud(target, q0, n, settings.seed, phase, island);
     let n_values = n;
     let mut n_grads = n;
@@ -252,12 +324,19 @@ pub fn smc_pass(
     let mut stage_samples = vec![cloud.iter().map(|p| lq_aux(p, 0.0)).collect::<Vec<_>>()];
     let mut n_collapse = 0;
     let mut eps = 1.0 / (d.max(1) as f64).powf(0.25);
+    let centers = if frozen.is_none() {
+        q0.basin_centers()
+    } else {
+        Vec::new()
+    };
     let mut t = 0usize;
     loop {
         if beta >= 1.0 || frozen.is_some_and(|fp| t >= fp.len()) {
             break;
         }
-        if n_values + n_grads >= settings.max_evals {
+        let stage_eps = frozen.map_or(eps, |fp| fp[t].eps);
+        let stage_cost = stage_worst_case_evals(settings, t as u64 + 1, stage_eps);
+        if (n_values + n_grads).saturating_add(stage_cost) > settings.max_evals {
             break;
         }
         let w_prev = vec![1.0 / n as f64; n];
@@ -307,10 +386,31 @@ pub fn smc_pass(
             fp[t].clone()
         } else {
             let refs: Vec<&[f64]> = cloud.iter().map(|p| p.x.as_slice()).collect();
+            let corr = settings.steps_per_lane.max(1) as f64;
+            let metric = if centers.len() > 1 {
+                let labels = nearest_center(&cloud, &centers);
+                // Only use within-cluster covariance when clusters are genuinely
+                // separated modes (within/total variance < 0.15, i.e. > 4.7 sigma
+                // separation — note even a unimodal Gaussian split in half has
+                // within/total variance 1 - 2/pi = 0.363) rather than multiple BFGS
+                // stops along one connected curved valley.
+                let clustered =
+                    Metric::from_clustered_samples_with_corr(&refs, Some(&w), &labels, corr);
+                let global = Metric::from_samples_with_corr(&refs, Some(&w), corr);
+                let c_var = clustered.diag_variances();
+                let g_var = global.diag_variances();
+                let separated = c_var
+                    .iter()
+                    .zip(&g_var)
+                    .any(|(&cv, &gv)| gv > 0.0 && cv < 0.15 * gv);
+                if separated { clustered } else { global }
+            } else {
+                Metric::from_samples_with_corr(&refs, Some(&w), corr)
+            };
             StageParams {
                 beta: new_beta,
                 eps,
-                metric: Metric::from_samples(&refs, Some(&w)),
+                metric,
             }
         };
         let fresh: Vec<Point> = par_map(uniq.len(), |k| retemper(&cloud[uniq[k]], &pot));
@@ -332,8 +432,12 @@ pub fn smc_pass(
         );
         n_grads += mutation.n_grads;
         if frozen.is_none() {
-            // Robbins–Monro step toward the optimal acceptance for the next stage.
-            eps = (sp.eps * (mutation.accept - HMC_OPTIMAL_ACCEPT).exp()).max(f64::MIN_POSITIVE);
+            // Robbins–Monro step toward the optimal acceptance for the next stage, capped
+            // at the quarter-period `pi / 2 < 2` (inside the whitened harmonic-oscillator
+            // leapfrog stability limit) so easy low-beta stages cannot inflate `eps` beyond
+            // stability before high-curvature stages near `beta = 1`.
+            eps = (sp.eps * (mutation.accept - HMC_OPTIMAL_ACCEPT).exp())
+                .clamp(f64::MIN_POSITIVE, QUARTER_PERIOD);
         }
         stages.push(StageRecord {
             beta: new_beta,

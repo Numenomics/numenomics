@@ -21,6 +21,13 @@ pub trait Proposal: Send + Sync {
     fn log_prob(&self, x: &[f64]) -> f64;
     /// `ln q(x)` with gradient in `grad`.
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64;
+    /// Centres of the **basin** components of the reference (one per located mode; the
+    /// defensive tail components contribute none). Empty when unknown. SMC uses more than
+    /// one centre to estimate a within-cluster (local) metric instead of the between-mode
+    /// covariance.
+    fn basin_centers(&self) -> Vec<Vec<f64>> {
+        Vec::new()
+    }
 }
 
 /// Multivariate normal `N(mean, L L^T)`.
@@ -113,6 +120,9 @@ impl Proposal for GaussianProposal {
         }
         let q: f64 = z.iter().map(|v| v * v).sum();
         -0.5 * q - self.log_det_half - d as f64 * HALF_LN_2PI
+    }
+    fn basin_centers(&self) -> Vec<Vec<f64>> {
+        vec![self.mean.clone()]
     }
 }
 
@@ -223,16 +233,6 @@ impl MixtureProposal {
         let t = StudentTProposal::new(core.clone(), 3.0);
         Self::new(vec![Box::new(core), Box::new(t)], &[1.0 - lam, lam])
     }
-
-    fn responsibilities(&self, lqs: &[f64]) -> (f64, Vec<f64>) {
-        let terms: Vec<f64> = lqs
-            .iter()
-            .zip(&self.log_weights)
-            .map(|(a, b)| a + b)
-            .collect();
-        let l = logsumexp(&terms);
-        (l, terms.iter().map(|t| (t - l).exp()).collect())
-    }
 }
 
 impl Proposal for MixtureProposal {
@@ -245,23 +245,54 @@ impl Proposal for MixtureProposal {
         self.components[c].sample(rng)
     }
     fn log_prob(&self, x: &[f64]) -> f64 {
-        let lqs: Vec<f64> = self.components.iter().map(|c| c.log_prob(x)).collect();
-        self.responsibilities(&lqs).0
+        let terms: Vec<f64> = self
+            .components
+            .iter()
+            .zip(&self.log_weights)
+            .map(|(c, lw)| c.log_prob(x) + lw)
+            .collect();
+        logsumexp(&terms)
     }
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        // Streaming responsibility-weighted gradient (online log-sum-exp): one component
+        // scratch, accumulated straight into `grad`, no per-component gradient vectors.
         let d = x.len();
-        let mut gs = Vec::with_capacity(self.components.len());
-        let mut lqs = Vec::with_capacity(self.components.len());
-        for c in &self.components {
-            let mut g = vec![0.0; d];
-            lqs.push(c.log_prob_grad(x, &mut g));
-            gs.push(g);
+        let mut g = vec![0.0; d];
+        let mut m = f64::NEG_INFINITY;
+        let mut sum = 0.0;
+        grad[..d].fill(0.0);
+        for (c, lw) in self.components.iter().zip(&self.log_weights) {
+            let t = c.log_prob_grad(x, &mut g) + lw;
+            if !(t > f64::NEG_INFINITY) {
+                continue;
+            }
+            if t > m {
+                let r = (m - t).exp();
+                sum *= r;
+                for gi in &mut grad[..d] {
+                    *gi *= r;
+                }
+                m = t;
+            }
+            let e = (t - m).exp();
+            sum += e;
+            for (gi, gc) in grad[..d].iter_mut().zip(&g) {
+                *gi += e * gc;
+            }
         }
-        let (l, r) = self.responsibilities(&lqs);
-        for i in 0..d {
-            grad[i] = gs.iter().zip(&r).map(|(g, ri)| ri * g[i]).sum();
+        if !(sum > 0.0) {
+            return f64::NEG_INFINITY;
         }
-        l
+        for gi in &mut grad[..d] {
+            *gi /= sum;
+        }
+        m + sum.ln()
+    }
+    fn basin_centers(&self) -> Vec<Vec<f64>> {
+        self.components
+            .iter()
+            .flat_map(|c| c.basin_centers())
+            .collect()
     }
 }
 

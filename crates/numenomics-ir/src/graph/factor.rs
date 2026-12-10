@@ -71,6 +71,32 @@ pub(crate) fn log_density_from_vals<T: Real>(
                 - p.lgamma()
                 - q.lgamma()
         }
+        FactorKind::Cauchy => {
+            let z = (a(0) - a(1)) / a(2);
+            -c(special::LN_PI) - a(2).ln() - z.sq().ln_1p()
+        }
+        FactorKind::LogNormal => {
+            let lx = a(0).ln();
+            let z = (lx.clone() - a(1)) / a(2);
+            -z.sq().scale(0.5) - a(2).ln() - c(HALF_LN_2PI) - lx
+        }
+        FactorKind::InvGamma => {
+            let (x, alpha, beta) = (a(0), a(1), a(2));
+            alpha.clone() * beta.ln() - alpha.lgamma() - alpha.add_f(1.0) * x.ln() - beta / x
+        }
+        FactorKind::Exponential => {
+            let (x, lam) = (a(0), a(1));
+            if x.lower() < 0.0 {
+                if T::is_enclosure() {
+                    return Err(IrError::InvalidInterval(
+                        "exponential outcome interval reaches below 0".into(),
+                    ));
+                }
+                c(f64::NEG_INFINITY)
+            } else {
+                lam.ln() - lam * x
+            }
+        }
         FactorKind::Poisson { k } => {
             let lam = a(0);
             #[allow(clippy::cast_precision_loss)]

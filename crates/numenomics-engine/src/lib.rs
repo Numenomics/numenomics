@@ -9,6 +9,8 @@
 //!
 //! Depends strictly downward on Layers 0–2 (`core`, `diag`, `algo`, `gpu`, `stan`).
 
+pub mod vnext_accel;
+
 pub use numenomics_algo as algo;
 pub use numenomics_cert_pdmp as cert_pdmp;
 pub use numenomics_core as core;
@@ -18,6 +20,7 @@ pub use numenomics_ir as ir;
 pub use numenomics_sbi as sbi;
 pub use numenomics_stan as stan;
 pub use numenomics_vnext as vnext;
+pub use vnext_accel::{EngineSoaBackend, StanVNextSession};
 
 pub use numenomics_vnext::{
     CertifiedScope, ClaimDomain, FastApproxResult, HardwareProfile, IncompleteResult,
