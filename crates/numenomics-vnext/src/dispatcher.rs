@@ -740,6 +740,28 @@ fn tce_result(
             ));
         }
     }
+    if let Some(pol) = out.polish {
+        res.diagnostics.ess = Some(pol.ess);
+        let already_claimed = res
+            .claims
+            .iter()
+            .any(|c| c.kind == ClaimKind::PosteriorDraws);
+        if !already_claimed {
+            res.claims.push(ClaimResult::new(
+                ClaimKind::PosteriorDraws,
+                EvidenceTier::T2,
+                pol.ess,
+                None,
+                format!(
+                    "{:?} readout + stratified IS polish ({} comps, k_hat {:.3}, {} draws)",
+                    out.readout,
+                    pol.n_components,
+                    pol.k_hat.unwrap_or(f64::NAN),
+                    pol.n_draws,
+                ),
+            ));
+        }
+    }
     if let Some(c) = &out.coupled {
         if c.complete() {
             res.claims.push(ClaimResult::new(

@@ -593,7 +593,7 @@ pub fn stratified_counts_with_tail_floor(
         && let Some((donor, _)) = counts[..last]
             .iter()
             .enumerate()
-            .filter(|&(_, &c)| c >= 2)
+            .filter(|&(_, &c)| c >= 1)
             .max_by_key(|&(_, &c)| c)
     {
         counts[donor] -= 1;
@@ -619,6 +619,10 @@ mod tests {
 
         let c_tail = stratified_counts_with_tail_floor(&[0.99999, 0.00001], 1000, true);
         assert_eq!(c_tail, vec![999, 1]);
+
+        let c_small = stratified_counts_with_tail_floor(&[0.499_995, 0.499_995, 0.000_01], 2, true);
+        assert_eq!(c_small.iter().sum::<usize>(), 2);
+        assert_eq!(c_small[2], 1);
     }
 
     struct Bimodal2D;
