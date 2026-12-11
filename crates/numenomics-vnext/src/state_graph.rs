@@ -288,9 +288,9 @@ fn mbar_inner(
             .map(|j| ((nk[j] * col[j] - nk[j]) / nk[j].max(1.0)).abs())
             .fold(0.0, f64::max);
     }
-    if !(residual < 1e-6) && !decrement_converged {
+    if (m > 0 && !decrement_converged) || (m == 0 && !(residual < 1e-6)) {
         return Err(VNextError::Numerical(format!(
-            "mbar did not converge (residual {residual:.3e}); states may have no overlap"
+            "mbar did not converge with full-rank certificate (residual {residual:.3e}); states may have no overlap"
         )));
     }
     {
@@ -741,6 +741,26 @@ mod tests {
             (tight.log_z[1] - 2.0).abs() <= 0.05,
             "tight log_z[1] {} vs exact 2",
             tight.log_z[1]
+        );
+    }
+
+    #[test]
+    fn mbar_rejects_singular_balanced_no_overlap_without_certificate() {
+        let qs = vec![vec![0.0; 4], vec![1000.0, 1000.0, -1000.0, -1000.0]];
+        assert!(
+            matches!(
+                mbar(&qs, &[2, 2], 0.0),
+                Err(crate::VNextError::Numerical(_))
+            ),
+            "mbar must reject disconnected balanced states lacking a full-rank certificate"
+        );
+        let tol = 0.05_f64.powi(2) * 0.05 / 2.0;
+        assert!(
+            matches!(
+                mbar_with_gap_tol(&qs, &[2, 2], 0.0, tol),
+                Err(crate::VNextError::Numerical(_))
+            ),
+            "mbar_with_gap_tol must reject disconnected balanced states lacking a full-rank certificate"
         );
     }
 }
