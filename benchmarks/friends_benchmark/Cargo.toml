@@ -1,0 +1,15 @@
+[package]
+name = "friends_benchmark"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+numenomics-core = { path = "../../crates/numenomics-core" }
+numenomics-algo = { path = "../../crates/numenomics-algo" }
+numenomics-engine = { path = "../../crates/numenomics-engine" }
+numenomics-diag = { path = "../../crates/numenomics-diag" }
+numenomics-vnext = { path = "../../crates/numenomics-vnext" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

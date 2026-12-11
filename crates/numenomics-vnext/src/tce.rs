@@ -40,6 +40,7 @@
 pub mod bridge;
 pub mod cdo;
 pub mod coupled;
+pub mod hier;
 pub mod hmc;
 pub mod pathfinder;
 pub mod poe;
@@ -1018,7 +1019,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         && n_basins == Some(1)
         && depth >= 1;
     let pilot_reliable = ensemble_certified;
-    let high_d_unimodal_fast = unimodal_t2 && !pilot_reliable && d >= 12;
+    let high_d_unimodal_fast = unimodal_t2 && !pilot_reliable && d >= 2;
     let fast_eligible = (unimodal_t2 && pilot_reliable) || high_d_unimodal_fast;
     let mut stationary = None;
     let mut width = None;
@@ -1284,38 +1285,104 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     };
 
     // Stationary continuation, pre-trained with the last rung's metric (or the single
-    // basin's Pathfinder covariance) when a single basin was located. Chains already run
-    // by an unverified fast path are reused and checked against the ensemble below.
+    // basin's Pathfinder covariance) when a single basin was located. When the ensemble draws
+    // exhibit a significant scale-location funnel (Bonferroni F-test at user price alpha),
+    // run the stationary continuation in the exact pi-invariant FunnelTransform coordinates
+    // and map the resulting chains back to target coordinates.
     if stationary.is_none()
         && cfg.stationary
         && !draws.is_empty()
         && counter.total() < budget as u64
     {
-        let init_metric = if multimodal {
-            None
+        let ft = if d >= 2 && cfg.q0.is_none() {
+            hier::FunnelTransform::fit_from_draws(d, &draws, cfg.contract.alpha)
         } else {
-            ladder
-                .last()
-                .map(|p| p.metric.clone())
-                .or_else(|| basin_metric.clone())
+            hier::FunnelTransform::identity(d)
         };
-        let global_q0 = basins
-            .as_deref()
-            .is_some_and(|b| b.len() >= 2)
-            .then_some(q0.as_ref());
-        let (out, dec) = continuation(
-            active_tgt,
-            cfg,
-            &draws,
-            basins.as_deref(),
-            global_q0,
-            init_metric,
-            (budget as u64).saturating_sub(counter.total()),
-            false,
-        )?;
-        counter.add_grads(out.external_evals);
-        width = dec;
-        stationary = Some(out);
+        if ft.n_edges() > 0 {
+            let z_draws: Vec<Vec<f64>> = draws
+                .iter()
+                .map(|x| {
+                    let mut z = vec![0.0_f64; d];
+                    ft.inverse(x, &mut z);
+                    z
+                })
+                .collect();
+            let z_metric = if z_draws.len() > d + 2 {
+                let nf = z_draws.len() as f64;
+                let (z_mean, _) = moments(&z_draws);
+                let mut cov = vec![0.0_f64; d * d];
+                for z in &z_draws {
+                    for i in 0..d {
+                        let di = z[i] - z_mean[i];
+                        for j in 0..=i {
+                            cov[i * d + j] += di * (z[j] - z_mean[j]);
+                        }
+                    }
+                }
+                for i in 0..d {
+                    for j in 0..=i {
+                        let v = cov[i * d + j] / (nf - 1.0);
+                        cov[i * d + j] = v;
+                        cov[j * d + i] = v;
+                    }
+                    cov[i * d + i] = cov[i * d + i].max(1e-6) + 1e-6;
+                }
+                crate::linalg::cholesky(&mut cov, d)
+                    .ok()
+                    .map(|()| Metric::Dense(cov))
+            } else {
+                None
+            };
+            let funnel_tgt = hier::FunnelTarget::new(active_tgt, ft.clone());
+            let (mut out, dec) = continuation(
+                &funnel_tgt,
+                cfg,
+                &z_draws,
+                None,
+                None,
+                z_metric,
+                (budget as u64).saturating_sub(counter.total()),
+                false,
+            )?;
+            let mut x_buf = vec![0.0_f64; d];
+            for chain in &mut out.chains {
+                for draw in chain {
+                    let _ = ft.forward(draw, &mut x_buf);
+                    draw.copy_from_slice(&x_buf);
+                }
+            }
+            out.rb.n = 0;
+            counter.add_grads(out.external_evals);
+            width = dec;
+            stationary = Some(out);
+        } else {
+            let init_metric = if multimodal {
+                None
+            } else {
+                ladder
+                    .last()
+                    .map(|p| p.metric.clone())
+                    .or_else(|| basin_metric.clone())
+            };
+            let global_q0 = basins
+                .as_deref()
+                .is_some_and(|b| b.len() >= 2)
+                .then_some(q0.as_ref());
+            let (out, dec) = continuation(
+                active_tgt,
+                cfg,
+                &draws,
+                basins.as_deref(),
+                global_q0,
+                init_metric,
+                (budget as u64).saturating_sub(counter.total()),
+                false,
+            )?;
+            counter.add_grads(out.external_evals);
+            width = dec;
+            stationary = Some(out);
+        }
     }
     if let Some(out) = &stationary {
         completed &= out.converged;
