@@ -228,8 +228,9 @@ impl FunnelTransform {
 
         // For each coordinate j, find the strongest statistically significant scale parent s.
         // Parallelized across `j` via `par_map` (deterministic, WASM-serial with
-        // `--no-default-features`) using exact centered-column sufficient-statistic
-        // identities: `var_r = var[j] - beta * cov_sj` and single-pass shifted `log_r`.
+        // `--no-default-features`) by accumulating squared residuals `(cj - beta * cs)^2`
+        // directly with Neumaier compensated summation (avoiding catastrophic cancellation
+        // in `var[j] - beta * cov_sj` for nearly collinear coordinates) and shifted `log_r`.
         let best_for_child: Vec<Option<(f64, FunnelEdge)>> = crate::par::par_map(dim, |j| {
             if var[j] <= 1e-24 {
                 return None;
@@ -250,7 +251,24 @@ impl FunnelTransform {
                 let beta = cov_sj / var[s];
                 let intercept = mean[j] - beta * mean[s];
 
-                let var_r = (var[j] - beta * cov_sj).max(0.0);
+                // Accumulate squared residuals `(x_j - mu_j - beta * (x_s - mu_s))^2`
+                // directly with Neumaier summation instead of `var[j] - beta * cov_sj`,
+                // which suffers catastrophic cancellation when `x_j` and `x_s` are
+                // nearly collinear.
+                let mut sum_r2 = 0.0_f64;
+                let mut comp_r2 = 0.0_f64;
+                for (&cj, &cs) in col_j.iter().zip(col_s.iter()) {
+                    let r = cj - beta * cs;
+                    let r2 = r * r;
+                    let t = sum_r2 + r2;
+                    comp_r2 += if sum_r2.abs() >= r2.abs() {
+                        (sum_r2 - t) + r2
+                    } else {
+                        (r2 - t) + sum_r2
+                    };
+                    sum_r2 = t;
+                }
+                let var_r = ((sum_r2 + comp_r2) / (nf - 1.0)).max(0.0);
                 let v_floor = (var_r / nf).max(1e-30);
                 let y0 = 0.5 * (var_r + v_floor).ln();
 
@@ -1330,5 +1348,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fit_from_draws_nearly_collinear_funnel_avoids_cancellation() {
+        let mut rng = Substream::new(7, PhaseDomain::Production, 0, 0);
+        let mut draws = Vec::with_capacity(4096);
+        for _ in 0..4096 {
+            let z = crate::sampling::std_normal_vec(&mut rng, 2);
+            let s = z[0];
+            let x = 1e12 * s + (0.5 * s).exp() * z[1];
+            draws.push(vec![s, x]);
+        }
+        let ft = FunnelTransform::fit_from_draws(2, &draws, 0.05);
+        let e = ft
+            .edges
+            .iter()
+            .find(|e| e.child == 1 && e.parent == 0)
+            .expect("expected edge 0 -> 1 on nearly collinear funnel");
+        assert!(
+            (e.log_scale_slope - 0.5).abs() < 0.1,
+            "expected log_scale_slope ~0.5, got {}",
+            e.log_scale_slope
+        );
     }
 }

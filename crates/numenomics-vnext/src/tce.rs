@@ -969,8 +969,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let tf_budget = (d * n_req * 4)
         .max(4_000)
         .min(cfg.contract.budget_evals / 20);
-    let p_cov_full = d.saturating_mul(d + 1) / 2;
-    let high_d_sym_multimodal = p_cov_full > cfg.contract.budget_evals
+    let high_d_sym_multimodal = hmc::dense_cov_dof(d)
+        .is_none_or(|p_cov_full| p_cov_full > cfg.contract.budget_evals)
         && basins.as_ref().is_some_and(|b| b.len() >= 2)
         && !k_certified(initial_k_hat);
     if !initial_unimodal_certified
@@ -1086,9 +1086,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     // Pre-trained metric of the single located basin (Pathfinder covariance), gated by
     // the exact degrees-of-freedom / budget condition `d*(d+1)/2 <= budget` so high-D
     // problems never pay O(d^3) dense Cholesky/eigendecomposition overhead.
-    let p_cov = d.saturating_mul(d + 1) / 2;
+    let p_cov_within_budget = hmc::dense_cov_dof(d).is_some_and(|p_cov| p_cov <= budget);
     let basin_metric = basins.as_ref().filter(|b| b.len() == 1).map(|b| {
-        if p_cov <= budget {
+        if p_cov_within_budget {
             Metric::Dense(b[0].q.chol.clone())
         } else {
             let chol = &b[0].q.chol;
@@ -1121,9 +1121,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let unimodal_t2 = t2_draws_eligible && n_basins == Some(1);
     let pilot_reliable = ensemble_certified;
     let high_d_unimodal_fast = unimodal_t2 && !pilot_reliable && d >= 2;
-    let high_d_sym_fast =
-        t2_draws_eligible && !pilot_reliable && n_basins.is_some_and(|k| k >= 2) && p_cov > budget;
-    let fast_eligible = (unimodal_t2 && pilot_reliable) || high_d_unimodal_fast || high_d_sym_fast;
+    let fast_eligible = (unimodal_t2 && pilot_reliable) || high_d_unimodal_fast;
     let mut stationary = None;
     let mut width = None;
     if fast_eligible {
@@ -1159,7 +1157,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 None,
                 basin_metric.clone(),
                 spec_budget,
-                high_d_unimodal_fast || high_d_sym_fast || has_funnel,
+                high_d_unimodal_fast || has_funnel,
                 &[],
             )
         {
@@ -1453,8 +1451,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     z
                 })
                 .collect();
-            let p_cov = d.saturating_mul(d + 1) / 2;
-            let z_metric = if z_draws.len() >= p_cov && p_cov <= budget {
+            let z_metric = if hmc::dense_cov_dof(d)
+                .is_some_and(|p_cov| z_draws.len() >= p_cov && p_cov <= budget)
+            {
                 let nf = z_draws.len() as f64;
                 let (z_mean, _) = moments(&z_draws);
                 let mut cov = vec![0.0_f64; d * d];

@@ -392,7 +392,7 @@ fn segment(st: &mut PathState<'_, '_>, mut x: Vec<f64>, mut lp: f64, mut g: Vec<
     let mut n_pairs = 0usize;
     let mut small_streak = 0usize;
     let mut evaluated_last = false;
-    let stride = if d.saturating_mul(d + 1) / 2 > st.max_evals {
+    let stride = if crate::tce::hmc::dense_cov_dof(d).is_none_or(|p_cov| p_cov > st.max_evals) {
         MIN_CURVATURE_PAIRS
     } else {
         elbo_stride(d)
