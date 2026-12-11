@@ -1135,6 +1135,38 @@ impl Bnn2LayerMoons {
         28
     }
 
+    /// Length of one hidden-unit block in blocked layout:
+    /// `(W1[h, :] (2), b1[h] (1), W2[h] (1))`.
+    pub const BLOCK_DIM: usize = 4;
+
+    /// Exact hyperoctahedral symmetry group `B_6 = S_6 ⋉ {±1}^6` in blocked
+    /// coordinates (see [`Self::symmetry_blocked_perm`]): permuting hidden
+    /// units or flipping `(W1[h, :], b1[h], W2[h])` (odd `tanh`) leaves the
+    /// logit — hence the likelihood and the per-layer scale priors — exactly
+    /// invariant.
+    pub fn symmetry_group(
+    ) -> Result<
+        numenomics_vnext::symmetry::SymmetryGroup,
+        numenomics_vnext::symmetry::SymmetryError,
+    > {
+        numenomics_vnext::symmetry::SymmetryGroup::hyperoctahedral(28, Self::BLOCK_DIM, Self::HIDDEN)
+    }
+
+    /// Blocked-layout permutation: `blocked[i] = original[perm[i]]`, grouping
+    /// each hidden unit's scattered parameters contiguously, followed by the
+    /// untouched remainder `(b2, log_sigma_w1, log_sigma_b1, log_sigma_w2)`.
+    pub fn symmetry_blocked_perm() -> Vec<usize> {
+        let mut perm = Vec::with_capacity(28);
+        for h in 0..Self::HIDDEN {
+            perm.push(h * 2);
+            perm.push(h * 2 + 1);
+            perm.push(12 + h);
+            perm.push(18 + h);
+        }
+        perm.extend(24..28);
+        perm
+    }
+
     pub fn forward_logit(&self, x: &[f64], pt: [f64; 2]) -> f64 {
         let mut out = x[24];
         for h in 0..Self::HIDDEN {
@@ -1322,5 +1354,45 @@ mod tests {
         x5[26] = -0.2;
         x5[27] = -0.1;
         check_grad(m5.dim(), &x5, |x, g| m5.log_density_grad(x, g), "m5");
+    }
+
+    #[test]
+    fn moons_symmetry_quotient_structure_verified() {
+        use numenomics_vnext::symmetry::{CoordinatePermutation, PermutedTarget};
+        use numenomics_vnext::target::FnTarget;
+
+        let m = Bnn2LayerMoons::new();
+        let group = Bnn2LayerMoons::symmetry_group().unwrap();
+        let perm =
+            CoordinatePermutation::new(m.dim(), Bnn2LayerMoons::symmetry_blocked_perm()).unwrap();
+        let target = FnTarget::new(
+            m.dim(),
+            |x: &[f64]| {
+                let mut g = vec![0.0; x.len()];
+                m.log_density_grad(x, &mut g)
+            },
+            |x: &[f64], g: &mut [f64]| m.log_density_grad(x, g),
+        );
+        let blocked = PermutedTarget::new(&target, &perm);
+        let report = group
+            .verify_invariance(&blocked, &vec![0.0; m.dim()], 13)
+            .unwrap();
+        assert!(report.n_checked > 0);
+        // Every generator leaves every test logit invariant (to rounding).
+        let orig: Vec<f64> = (0..m.dim()).map(|i| 0.11 * (i as f64 - 9.0)).collect();
+        let blocked_x = perm.apply(&orig).unwrap();
+        for generator in group.generators() {
+            let moved = perm
+                .apply_inverse(&group.apply(&blocked_x, &generator).unwrap())
+                .unwrap();
+            for &pt in &m.x_test {
+                let a = m.forward_logit(&orig, pt);
+                let b = m.forward_logit(&moved, pt);
+                assert!(
+                    (a - b).abs() < 1e-9 * (1.0 + a.abs()),
+                    "moons generator logit drift {a} vs {b}"
+                );
+            }
+        }
     }
 }
