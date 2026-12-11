@@ -180,3 +180,48 @@ fn eight_schools_routes_to_certified_core() {
         lzhi
     );
 }
+
+#[test]
+fn eight_schools_certified_core_captures_funnel_neck() {
+    use common::mean_sd;
+    let graph = eight_schools();
+    // Exact 2D quadrature truth for Eight Schools:
+    // mu ~ (4.42, 3.31), tau ~ (3.62, 3.24), P(tau < 1 | y) = 0.199901.
+    let c = UserContract {
+        target_tier: RequestedTier::T1,
+        certified_scope: CertifiedScope::BoxConditional,
+        seed: 0,
+        ..UserContract::default()
+    };
+    let input = ModelInput::from_graph(&graph, c.memory_bytes).unwrap();
+    let hw = hardware();
+    let out = infer(&input, &hw, &c).unwrap();
+    assert!(out.is_completed(), "{out:?}");
+    let res = out.result();
+    assert_eq!(res.route, Route::CertifiedCore);
+    let draws = if res.full_draws.is_empty() {
+        &res.draws
+    } else {
+        &res.full_draws
+    };
+    let mu_vals: Vec<f64> = draws.iter().map(|x| x[0]).collect();
+    let taus: Vec<f64> = draws
+        .iter()
+        .map(|x| x[1].clamp(-20.0, 20.0).exp())
+        .collect();
+    let (mu_m, mu_s) = mean_sd(&mu_vals);
+    let (tau_m, _tau_s) = mean_sd(&taus);
+    let p_lt1 = taus.iter().filter(|&&t| t < 1.0).count() as f64 / taus.len() as f64;
+    assert!(
+        (p_lt1 - 0.199_901).abs() < 0.04,
+        "CertifiedCore P(tau < 1 | y) = {p_lt1:.4} vs 0.1999 (funnel neck truncated?)"
+    );
+    assert!(
+        (tau_m - 3.62).abs() / 3.24 < 0.15,
+        "CertifiedCore E[tau] = {tau_m:.4} vs 3.62"
+    );
+    assert!(
+        (mu_m - 4.42).abs() / mu_s < 0.15,
+        "CertifiedCore E[mu] = {mu_m:.4} vs 4.42"
+    );
+}

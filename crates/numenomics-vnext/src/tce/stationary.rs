@@ -60,7 +60,7 @@ use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target, TargetEvaluator};
 use crate::tce::hmc::{
     DualAveraging, HMC_OPTIMAL_ACCEPT, HmcOutcome, HmcScratch, Metric, Point, QUARTER_PERIOD,
-    RbMoments, TargetPotential, hmc_transition_with,
+    RbMoments, TargetPotential, hmc_pmr_transition_with, hmc_transition_with,
 };
 use crate::tce::proposal::{GaussianProposal, Proposal};
 use numenomics_core::rng::Substream;
@@ -336,6 +336,8 @@ pub struct StationaryConfig {
     pub seed: u64,
     /// Pre-trained metric (`M^{-1}` = covariance estimate) seeding warmup; `None` = identity.
     pub init_metric: Option<Metric>,
+    /// Contract tail/significance level `alpha` in `(0, 1)` (used for Bonferroni gates such as PMR).
+    pub alpha: f64,
 }
 
 /// Convergence diagnostics.
@@ -655,10 +657,12 @@ struct Fold {
     adam_m: f64,
     adam_v: f64,
     adam_t: i32,
+    cos_phi: f64,
 }
 
 struct ChainState {
     point: Point,
+    p: Vec<f64>,
     last: Option<HmcOutcome>,
     rb: RbMoments,
     draws: Vec<Vec<f64>>,
@@ -729,6 +733,60 @@ fn next_batch(
     }
 }
 
+/// Estimate Horowitz–Neal PMR persistence `cos(phi)` from consecutive warmup pairs,
+/// mean acceptance rate `mean_acc`, and the contract significance level `alpha`.
+///
+/// Returns `0.0` unless at least 2 pairs exist (algebraic minimum for sample correlation),
+/// acceptance is above 0.5 (expected momentum sign `2 * acc - 1 > 0`), and the
+/// worst-coordinate lag-1 autocorrelation exceeds its Bonferroni finite-sample noise floor
+/// `z_{1 - alpha / (2 d)} / sqrt(n_pairs)`. Because `z > 0` and `n_pairs` is finite,
+/// `rho_sig = max_rho - z / sqrt(n_pairs) < 1` strictly; the upper bound `(1 - f64::EPSILON).sqrt()`
+/// is the IEEE-754 boundary keeping `sin(phi) = sqrt(1 - cos^2(phi)) > 0`.
+fn estimate_pmr_cos_phi(pairs: &[(&[f64], &[f64])], d: usize, mean_acc: f64, alpha: f64) -> f64 {
+    let n = pairs.len();
+    if n < 2 || d == 0 || !mean_acc.is_finite() || mean_acc <= 0.5 {
+        return 0.0;
+    }
+    let alpha_eff = if alpha.is_finite() && alpha > 0.0 && alpha < 1.0 {
+        alpha
+    } else {
+        return 0.0;
+    };
+    let nf = n as f64;
+    let mut max_rho = 0.0_f64;
+    for j in 0..d {
+        let mut mx = 0.0;
+        let mut my = 0.0;
+        for &(x, y) in pairs {
+            mx += x[j];
+            my += y[j];
+        }
+        mx /= nf;
+        my /= nf;
+        let mut vx = 0.0;
+        let mut vy = 0.0;
+        let mut cov = 0.0;
+        for &(x, y) in pairs {
+            let dx = x[j] - mx;
+            let dy = y[j] - my;
+            vx += dx * dx;
+            vy += dy * dy;
+            cov += dx * dy;
+        }
+        if vx > 0.0 && vy > 0.0 {
+            let rho = (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0);
+            if rho.is_finite() && rho > max_rho {
+                max_rho = rho;
+            }
+        }
+    }
+    let se = 1.0 / nf.sqrt();
+    let z = crate::num::norm_quantile(1.0 - alpha_eff / (2.0 * d.max(1) as f64));
+    let rho_sig = (max_rho - z * se).max(0.0);
+    let max_ergodic = (1.0 - f64::EPSILON).sqrt();
+    (rho_sig * (2.0 * mean_acc - 1.0).max(0.0)).clamp(0.0, max_ergodic)
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_chees(
     target: &dyn Target,
@@ -748,6 +806,7 @@ fn run_chees(
             Point::new(&pot, x.clone())
                 .map(|point| ChainState {
                     point,
+                    p: vec![0.0; d],
                     last: None,
                     rb: RbMoments::new(d),
                     draws: Vec::new(),
@@ -771,6 +830,7 @@ fn run_chees(
             adam_m: 0.0,
             adam_v: 0.0,
             adam_t: 0,
+            cos_phi: 0.0,
         })
         .collect();
     let n_warm = cfg.n_warmup.max(4);
@@ -779,6 +839,8 @@ fn run_chees(
     // quarter tunes eps and T under the frozen metric.
     let barriers = [n_warm / 4, n_warm / 2, 3 * n_warm / 4];
     let mut window: [Vec<(usize, Vec<f64>, Vec<f64>)>; 2] = [Vec::new(), Vec::new()];
+    let mut pmr_pairs: [Vec<(Vec<f64>, Vec<f64>)>; 2] = [Vec::new(), Vec::new()];
+    let mut pmr_acc: [(f64, usize); 2] = [(0.0, 0), (0.0, 0)];
     let max_steps = 1usize << 10;
     let basins = global.map(|g| g.q0.basin_charts()).unwrap_or_default();
     let step =
@@ -801,15 +863,29 @@ fn run_chees(
                 let f = c % 2;
                 let (eps, l, _) = ls[f];
                 let mut rng = sampling::stream(cfg.seed, phase, c as u64, StreamTag::Kernel, it);
-                let mut o = hmc_transition_with(
-                    &pot,
-                    &ch.point,
-                    eps,
-                    l,
-                    &folds[f].metric,
-                    &mut rng,
-                    &mut ch.scratch,
-                );
+                let mut o = if record && folds[f].cos_phi > 0.0 {
+                    hmc_pmr_transition_with(
+                        &pot,
+                        &ch.point,
+                        &mut ch.p,
+                        folds[f].cos_phi,
+                        eps,
+                        l,
+                        &folds[f].metric,
+                        &mut rng,
+                        &mut ch.scratch,
+                    )
+                } else {
+                    hmc_transition_with(
+                        &pot,
+                        &ch.point,
+                        eps,
+                        l,
+                        &folds[f].metric,
+                        &mut rng,
+                        &mut ch.scratch,
+                    )
+                };
                 if record {
                     ch.rb.record(&ch.point.x, &o);
                     if let Some(g) = global.filter(|g| g.due(it)) {
@@ -827,6 +903,9 @@ fn run_chees(
                             &mut grng,
                         ) {
                             ch.imh_accepted += 1;
+                            if folds[f].cos_phi > 0.0 {
+                                ch.p = folds[f].metric.sample_momentum(&mut grng, d);
+                            }
                         }
                     }
                     ch.draws.push(o.next.x.clone());
@@ -867,6 +946,12 @@ fn run_chees(
         }
         for (c, ch) in chains.iter_mut().enumerate() {
             if let Some(o) = ch.last.take() {
+                if it >= barriers[2] {
+                    let f = c % 2;
+                    pmr_pairs[f].push((ch.point.x.clone(), o.next.x.clone()));
+                    pmr_acc[f].0 += o.accept_prob;
+                    pmr_acc[f].1 += 1;
+                }
                 ch.point = o.next;
             }
             if it >= n_warm / 8 {
@@ -917,6 +1002,33 @@ fn run_chees(
                 }
             }
             window = [Vec::new(), Vec::new()];
+        }
+    }
+    if backend.is_none() {
+        for (f, fold) in folds.iter_mut().enumerate() {
+            let pair_refs: Vec<(&[f64], &[f64])> = pmr_pairs[f]
+                .iter()
+                .map(|(a, b)| (a.as_slice(), b.as_slice()))
+                .collect();
+            let mean_acc = if pmr_acc[f].1 > 0 {
+                pmr_acc[f].0 / pmr_acc[f].1 as f64
+            } else {
+                0.0
+            };
+            fold.cos_phi = estimate_pmr_cos_phi(&pair_refs, d, mean_acc, cfg.alpha);
+        }
+        for (c, ch) in chains.iter_mut().enumerate() {
+            let f = c % 2;
+            if folds[f].cos_phi > 0.0 {
+                let mut prng = sampling::stream(
+                    cfg.seed,
+                    PhaseDomain::Production,
+                    c as u64,
+                    StreamTag::Kernel,
+                    u64::MAX,
+                );
+                ch.p = folds[f].metric.sample_momentum(&mut prng, d);
+            }
         }
     }
     let batch = cfg.batch_draws.max(2);
@@ -1462,6 +1574,7 @@ mod tests {
             max_evals: 400_000,
             seed: 7,
             init_metric: None,
+            alpha: 0.05,
         }
     }
 
@@ -1732,5 +1845,135 @@ mod tests {
             "d=16 correlated metric should retain low-rank directions"
         );
         assert!(lr16.rank() > 0);
+    }
+
+    #[test]
+    fn pmr_curved_ridges_and_unimodal_gaussian_check() {
+        use crate::laws::StationaryKernel;
+        use crate::num::bulk_ess;
+        use crate::target::FnTarget;
+
+        // 1. Isotropic 4D Gaussian: PMR estimate should be ~0 and not hurt ESS/eval.
+        let gauss = FnTarget::new(
+            4,
+            |x| -0.5 * x.iter().map(|v| v * v).sum::<f64>(),
+            |x, g| {
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    *gi = -xi;
+                }
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            },
+        );
+        let inits_g = vec![vec![0.5, -0.5, 0.3, -0.3]; 8];
+        let cfg_g = StationaryConfig {
+            kernel: StationaryKernel::Chees,
+            use_mams: false,
+            chains: 8,
+            superchains: 4,
+            n_req: 200,
+            n_warmup: 80,
+            batch_draws: 100,
+            max_evals: 40_000,
+            seed: 101,
+            init_metric: None,
+            alpha: 0.05,
+        };
+        let out_g = run_stationary(&gauss, &inits_g, &cfg_g).unwrap();
+        assert!(out_g.converged, "Gaussian ChEES must converge");
+        let g_ess_per_eval = out_g.convergence.ess_bulk / out_g.n_evals as f64;
+        assert!(
+            g_ess_per_eval > 0.01,
+            "Gaussian ESS/eval too low: {g_ess_per_eval}"
+        );
+
+        // 2. Curved ridges: banana, squiggle, donut, two_moons
+        let banana = FnTarget::new(
+            2,
+            |x| {
+                let r = x[1] - x[0] * x[0];
+                -0.5 * x[0] * x[0] - 10.0 * r * r
+            },
+            |x, g| {
+                let r = x[1] - x[0] * x[0];
+                g[0] = -x[0] + 40.0 * r * x[0];
+                g[1] = -20.0 * r;
+                -0.5 * x[0] * x[0] - 10.0 * r * r
+            },
+        );
+        let squiggle = FnTarget::new(
+            2,
+            |x| {
+                let r = x[1] - (2.0 * x[0]).sin();
+                -0.5 * x[0] * x[0] - 12.5 * r * r
+            },
+            |x, g| {
+                let r = x[1] - (2.0 * x[0]).sin();
+                g[0] = -x[0] + 25.0 * r * 2.0 * (2.0 * x[0]).cos();
+                g[1] = -25.0 * r;
+                -0.5 * x[0] * x[0] - 12.5 * r * r
+            },
+        );
+        let donut = FnTarget::new(
+            2,
+            |x| {
+                let rad = (x[0] * x[0] + x[1] * x[1]).sqrt();
+                -12.5 * (rad - 3.0).powi(2)
+            },
+            |x, g| {
+                let rad = (x[0] * x[0] + x[1] * x[1]).sqrt().max(1e-12);
+                let c = -25.0 * (rad - 3.0) / rad;
+                g[0] = c * x[0];
+                g[1] = c * x[1];
+                -12.5 * (rad - 3.0).powi(2)
+            },
+        );
+        let two_moons = FnTarget::new(
+            2,
+            |x| {
+                let rad = (x[0] * x[0] + x[1] * x[1]).sqrt();
+                -8.0 * (rad - 2.0).powi(2) - 0.5 * ((x[0].abs() - 1.5) / 0.8).powi(2)
+            },
+            |x, g| {
+                let rad = (x[0] * x[0] + x[1] * x[1]).sqrt().max(1e-12);
+                let c = -16.0 * (rad - 2.0) / rad;
+                let sgn = if x[0] >= 0.0 { 1.0 } else { -1.0 };
+                g[0] = c * x[0] - sgn * (x[0].abs() - 1.5) / (0.8 * 0.8);
+                g[1] = c * x[1];
+                -8.0 * (rad - 2.0).powi(2) - 0.5 * ((x[0].abs() - 1.5) / 0.8).powi(2)
+            },
+        );
+        for (name, tgt, init) in [
+            ("banana", &banana as &dyn Target, vec![0.2, 0.04]),
+            ("squiggle", &squiggle as &dyn Target, vec![0.2, 0.4]),
+            ("donut", &donut as &dyn Target, vec![3.0, 0.0]),
+            ("two_moons", &two_moons as &dyn Target, vec![1.5, 1.3]),
+        ] {
+            let inits = vec![init; 8];
+            let cfg = StationaryConfig {
+                kernel: StationaryKernel::Chees,
+                use_mams: false,
+                chains: 8,
+                superchains: 4,
+                n_req: 150,
+                n_warmup: 80,
+                batch_draws: 100,
+                max_evals: 80_000,
+                seed: 202,
+                init_metric: None,
+                alpha: 0.05,
+            };
+            let out = run_stationary(tgt, &inits, &cfg).unwrap();
+            let ess0 = bulk_ess(
+                &out.chains
+                    .iter()
+                    .map(|c| c.iter().map(|x| x[0]).collect())
+                    .collect::<Vec<_>>(),
+            );
+            assert!(
+                ess0 >= 15.0,
+                "{name}: expected bulk ESS >= 15, got {ess0} (evals={})",
+                out.n_evals
+            );
+        }
     }
 }

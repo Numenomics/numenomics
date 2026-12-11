@@ -470,10 +470,74 @@ pub fn hmc_transition_with(
     rng: &mut Substream,
     scratch: &mut HmcScratch,
 ) -> HmcOutcome {
+    let p0 = metric.sample_momentum(rng, cur.x.len());
+    leapfrog_and_mh(pot, cur, p0, eps, n_steps, metric, rng, scratch)
+}
+
+/// Horowitz–Neal (1991) partial momentum refreshment (PMR) HMC transition.
+///
+/// Refreshes momentum before leapfrog via `p' = cos_phi * p + sin_phi * xi` where
+/// `xi ~ N(0, M)` and `sin_phi = sqrt(1 - cos_phi^2)`. On MH acceptance, `p_state` is
+/// updated to the trajectory's final momentum `p*`; on rejection (including symmetric
+/// divergence rejection), `p_state` is negated to `-p'` to preserve exact
+/// `pi(x) N(p; 0, M)` invariance (generalized detailed balance).
+///
+/// When `cos_phi == 0.0`, this reduces to standard full-refreshment HMC.
+#[allow(clippy::too_many_arguments)]
+pub fn hmc_pmr_transition_with(
+    pot: &dyn Potential,
+    cur: &Point,
+    p_state: &mut [f64],
+    cos_phi: f64,
+    eps: f64,
+    n_steps: usize,
+    metric: &Metric,
+    rng: &mut Substream,
+    scratch: &mut HmcScratch,
+) -> HmcOutcome {
+    let d = cur.x.len();
+    let cos_phi = cos_phi.clamp(-1.0, 1.0);
+    let xi = metric.sample_momentum(rng, d);
+    let p0 = if p_state.len() != d || cos_phi == 0.0 {
+        xi
+    } else {
+        let sin_phi = (1.0 - cos_phi * cos_phi).max(0.0).sqrt();
+        let mut p = Vec::with_capacity(d);
+        for i in 0..d {
+            p.push(cos_phi * p_state[i] + sin_phi * xi[i]);
+        }
+        p
+    };
+    if p_state.len() == d {
+        p_state.copy_from_slice(&p0);
+    }
+    let out = leapfrog_and_mh(pot, cur, p0, eps, n_steps, metric, rng, scratch);
+    if p_state.len() == d {
+        if out.accepted {
+            p_state.copy_from_slice(&out.p_end);
+        } else {
+            for v in p_state.iter_mut() {
+                *v = -*v;
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn leapfrog_and_mh(
+    pot: &dyn Potential,
+    cur: &Point,
+    p0: Vec<f64>,
+    eps: f64,
+    n_steps: usize,
+    metric: &Metric,
+    rng: &mut Substream,
+    scratch: &mut HmcScratch,
+) -> HmcOutcome {
     let d = cur.x.len();
     scratch.fit(d);
     let HmcScratch { v, lt } = scratch;
-    let p0 = metric.sample_momentum(rng, d);
     let h0 = -cur.lp + metric.kinetic_with_scratch(&p0, lt);
     let mut x = cur.x.clone();
     let mut p = p0;
@@ -781,5 +845,107 @@ mod tests {
         assert_eq!(s.within, 0.0);
         assert_eq!(s.rao_blackwell_reduction(), 0.0);
         assert!(s.between > 0.0);
+    }
+
+    #[test]
+    fn pmr_preserves_pi_and_negates_on_reject() {
+        use crate::target::FnTarget;
+        use numenomics_core::rng::PhaseDomain;
+
+        // Correlated 2D Gaussian: x0 ~ N(0, 1), x1 | x0 ~ N(0.8 * x0, 0.36)
+        let target = FnTarget::new(
+            2,
+            |x| {
+                let r = (x[1] - 0.8 * x[0]) / 0.6;
+                -0.5 * x[0] * x[0] - 0.5 * r * r
+            },
+            |x, g| {
+                let r = (x[1] - 0.8 * x[0]) / 0.6;
+                g[0] = -x[0] + 0.8 * r / 0.6;
+                g[1] = -r / 0.6;
+                -0.5 * x[0] * x[0] - 0.5 * r * r
+            },
+        );
+        let pot = TargetPotential(&target);
+        let metric = Metric::identity(2);
+        let mut rng = Substream::new(2026, PhaseDomain::Production, 0, 0);
+        let mut scratch = HmcScratch::new(2);
+        let mut pt = Point::new(&pot, vec![0.0, 0.0]).unwrap();
+        let mut p_state = metric.sample_momentum(&mut rng, 2);
+
+        // With huge step size eps = 10.0, leapfrog diverges / rejects and must negate momentum.
+        let p_before = p_state.clone();
+        let mut rej_rng = Substream::new(2027, PhaseDomain::Production, 0, 0);
+        let out_rej = hmc_pmr_transition_with(
+            &pot,
+            &pt,
+            &mut p_state,
+            0.0,
+            10.0,
+            5,
+            &metric,
+            &mut rej_rng,
+            &mut scratch,
+        );
+        assert!(!out_rej.accepted, "eps=10 must reject");
+        // Verify with cos_phi = 1.0 (deterministic p' = p_before) that rejection yields -p_before.
+        p_state.copy_from_slice(&p_before);
+        let out_rej2 = hmc_pmr_transition_with(
+            &pot,
+            &pt,
+            &mut p_state,
+            1.0,
+            10.0,
+            5,
+            &metric,
+            &mut rej_rng,
+            &mut scratch,
+        );
+        assert!(!out_rej2.accepted);
+        for (a, b) in p_state.iter().zip(&p_before) {
+            assert!((a + b).abs() < 1e-12, "expected -p_before, got {a} vs {b}");
+        }
+
+        // Exact pi-invariance with cos_phi = 0.7 over 4000 transitions.
+        let mut sum_x0 = 0.0;
+        let mut sum_x0_sq = 0.0;
+        let mut sum_x1_sq = 0.0;
+        let mut sum_x01 = 0.0;
+        let n = 4000;
+        for _ in 0..n {
+            let out = hmc_pmr_transition_with(
+                &pot,
+                &pt,
+                &mut p_state,
+                0.7,
+                0.25,
+                2,
+                &metric,
+                &mut rng,
+                &mut scratch,
+            );
+            pt = out.next;
+            sum_x0 += pt.x[0];
+            sum_x0_sq += pt.x[0] * pt.x[0];
+            sum_x1_sq += pt.x[1] * pt.x[1];
+            sum_x01 += pt.x[0] * pt.x[1];
+        }
+        let nf = f64::from(n);
+        assert!((sum_x0 / nf).abs() < 0.12, "mean x0 = {}", sum_x0 / nf);
+        assert!(
+            (sum_x0_sq / nf - 1.0).abs() < 0.18,
+            "E[x0^2] = {}",
+            sum_x0_sq / nf
+        );
+        assert!(
+            (sum_x1_sq / nf - 1.0).abs() < 0.18,
+            "E[x1^2] = {}",
+            sum_x1_sq / nf
+        );
+        assert!(
+            (sum_x01 / nf - 0.8).abs() < 0.18,
+            "E[x0 x1] = {}",
+            sum_x01 / nf
+        );
     }
 }

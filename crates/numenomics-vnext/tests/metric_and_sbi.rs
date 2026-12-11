@@ -113,6 +113,7 @@ fn benchmark_ill_conditioned_gaussian_kappa_1e4() {
         max_evals: 200_000,
         seed: 0x1E40_0002,
         init_metric: None,
+        alpha: 0.05,
     };
     let out = run_stationary(&target, &starts, &cfg).unwrap();
     assert!(
