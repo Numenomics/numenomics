@@ -9,23 +9,29 @@
 //!   `1/2 theta_i^2` and `theta_i theta_j` (`i < j`), giving
 //!   `A_pi phi(theta) = tr(B) + (B theta + a)^T grad log pi(theta)`.
 //!
-//! ## F-11 Unbiasedness & Zero Magic Numbers
+//! ## Pilot-Only Selection & Unbiasedness
 //!
-//! - Coefficients `(a, B)` are fit via ridge-regularized OLS with
-//!   `lambda_zv = p_zv / N_eff` strictly on an independent fold (Pilot / Half A)
-//!   and applied **only** to out-of-fold draws (Half B / Production), or via
-//!   2-fold cross-fitting (`A -> B`, `B -> A`).
-//! - Boundary-decay / finite-variance guards reject ZV whenever Pareto `k_hat >= 0.5`
-//!   or the empirical Stein identity `E[grad log pi] = 0` fails a Bonferroni-corrected
-//!   `alpha`-level z-test.
-//! - Each moment `f_m` is upgraded only when out-of-fold ZV variance is strictly
-//!   lower than raw variance (`Var_zv < Var_raw`).
+//! - All admissibility checks (linear and quadratic Stein identities, tail-index
+//!   `tail_nu > 2` for means and `tail_nu > 4` for variances/ZV-2, Pareto `k_hat < 0.5`),
+//!   degree selection, coefficient fitting `(a, B)` with ridge `lambda_zv = p_zv / N_eff`,
+//!   and the binary activation decision (via internal pilot cross-validation) are
+//!   determined **strictly** on the pilot/fit fold without inspecting evaluation draws.
+//! - On the evaluation fold, the frozen pilot-selected control variates are applied
+//!   unconditionally.
+//! - For unweighted i.i.d. draws, fixed-pilot ZV and 2-fold cross-fitted ZV are **exact
+//!   finite-sample unbiased**; for self-normalized importance sampling (SNIS), ZV is
+//!   **consistent and variance-reduced** (not exact finite-sample unbiased due to weight
+//!   normalization).
 
 use serde::{Deserialize, Serialize};
 
 use crate::linalg::{chol_solve, cholesky};
 use crate::num::{kish_ess, norm_quantile, weighted_mean_var};
-use crate::tce::polish::estimate_tail_nu;
+use crate::tce::polish::estimate_tail_nu_weighted;
+
+/// `O(p^3)` Cholesky compute bound for dense ZV Gram-matrix solves; beyond this
+/// basis dimension we fall back to coordinate-wise 1-parameter ZV.
+const MAX_ZV_CHOLESKY_BASIS: usize = 256;
 
 /// Diagnostics for Zero-Variance Stein control-variate moment reduction.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,10 +85,13 @@ fn eval_stein_basis(theta: &[f64], grad: &[f64], degree: usize, out: &mut Vec<f6
     }
 }
 
-/// Boundary-decay and finite-variance check on `(draws, grads, weights)`.
+/// Boundary-decay and finite-moment admissibility check on `(draws, grads, weights)`.
 ///
-/// Rejects if `k_hat >= 0.5` or if the empirical Stein identity `E_pi[grad log pi] = 0`
-/// is rejected at Bonferroni-corrected level `alpha`.
+/// Rejects if `k_hat >= 0.5`, if `tail_nu <= 2.0` (infinite variance, e.g. Cauchy),
+/// or if either the linear Stein identity `E_pi[grad_j log pi] = 0` or the diagonal
+/// quadratic Stein identity `E_pi[1 + (theta_j - mu_j) * grad_j log pi] = 0` fails
+/// a Bonferroni-corrected `alpha`-level z-test (including exact nonzero constants
+/// when `se == 0.0`).
 fn passes_stein_guards(
     draws: &[Vec<f64>],
     grads: &[Vec<f64>],
@@ -116,19 +125,44 @@ fn passes_stein_guards(
         }
     }
 
-    // Boundary-decay test: E_pi[grad_j log pi(theta)] == 0 for every coordinate j.
-    let z_crit = norm_quantile(1.0 - alpha.clamp(1e-12, 0.5) / (2.0 * d as f64));
-    let mut col = vec![0.0_f64; draws.len()];
+    // Require finite second moments (tail_nu > 2.0) for mean ZV admissibility.
+    let tail_nu = estimate_tail_nu_weighted(draws, weights);
+    if !tail_nu.is_finite() || tail_nu <= 2.0 {
+        return false;
+    }
+
+    // Test both linear and diagonal-quadratic Stein identities (2*d two-sided tests).
+    let z_crit = norm_quantile(1.0 - alpha.clamp(1e-12, 0.5) / (4.0 * d as f64));
+    let mut g_col = vec![0.0_f64; draws.len()];
+    let mut x_col = vec![0.0_f64; draws.len()];
+    let mut q_col = vec![0.0_f64; draws.len()];
     for j in 0..d {
-        for (i, g) in grads.iter().enumerate() {
-            col[i] = g[j];
+        for (i, (x, g)) in draws.iter().zip(grads).enumerate() {
+            x_col[i] = x[j];
+            g_col[i] = g[j];
         }
-        let (m, v) = weighted_mean_var(&col, weights);
-        if !m.is_finite() || !v.is_finite() {
+        let (mg, vg) = weighted_mean_var(&g_col, weights);
+        if !mg.is_finite() || !vg.is_finite() {
             return false;
         }
-        let se = (v / ess).sqrt();
-        if se > 0.0 && m.abs() > z_crit * se {
+        let seg = (vg.max(0.0) / ess).sqrt();
+        if (seg == 0.0 && mg.abs() > 0.0) || (seg > 0.0 && mg.abs() > z_crit * seg) {
+            return false;
+        }
+
+        let (mu_j, _) = weighted_mean_var(&x_col, weights);
+        if !mu_j.is_finite() {
+            return false;
+        }
+        for i in 0..draws.len() {
+            q_col[i] = 1.0 + (x_col[i] - mu_j) * g_col[i];
+        }
+        let (mq, vq) = weighted_mean_var(&q_col, weights);
+        if !mq.is_finite() || !vq.is_finite() {
+            return false;
+        }
+        let seq = (vq.max(0.0) / ess).sqrt();
+        if (seq == 0.0 && mq.abs() > 0.0) || (seq > 0.0 && mq.abs() > z_crit * seq) {
             return false;
         }
     }
@@ -172,7 +206,13 @@ fn fit_ridge_cv_coeffs(
     }
     let inv_rms: Vec<f64> = rms
         .iter()
-        .map(|&r| if r > 1e-24 { 1.0 / r.sqrt() } else { 0.0 })
+        .map(|&r| {
+            if r > f64::MIN_POSITIVE {
+                1.0 / r.sqrt()
+            } else {
+                0.0
+            }
+        })
         .collect();
 
     // Weighted means of the 2*d target functions f_m.
@@ -187,8 +227,8 @@ fn fit_ridge_cv_coeffs(
         }
     }
 
-    // Coordinate-wise fallback when p > 256 (high-D): 1-parameter ZV per coordinate.
-    if p > 256 {
+    // Coordinate-wise fallback when p exceeds the Cholesky compute bound or statistical DoF (fit_ess / 2).
+    if p > MAX_ZV_CHOLESKY_BASIS || (p as f64) > fit_ess * 0.5 {
         let lam = 1.0 / fit_ess.max(1.0);
         let mut coeffs = vec![vec![0.0_f64; p]; n_targets];
         for j in 0..d {
@@ -327,21 +367,233 @@ fn eval_cv_fold(
     (zv_mean, zv_var, raw_mean, raw_var)
 }
 
-/// Choose ZV polynomial degree (`1` or `2`) from `ess_half` and tail heaviness without magic numbers.
-fn choose_degree(d: usize, ess_half: f64, draws: &[Vec<f64>]) -> usize {
+/// Choose ZV polynomial degree (`1` or `2`) from `ess_half`, Cholesky compute bound,
+/// and unclamped tail index `tail_nu > 4.0` (finite fourth moments for ZV-2).
+fn choose_degree(d: usize, ess_half: f64, tail_nu: f64) -> usize {
     let p2 = zv2_basis_len(d);
-    if p2 <= 256 && ess_half >= p2 as f64 && estimate_tail_nu(draws) >= 3.0 - f64::EPSILON {
+    if p2 <= MAX_ZV_CHOLESKY_BASIS && ess_half >= p2 as f64 && tail_nu > 4.0 {
         2
     } else {
         1
     }
 }
 
+/// Frozen ZV-Stein control-variate plan selected strictly from a pilot fold.
+struct PilotZvPlan {
+    degree: usize,
+    n_basis: usize,
+    /// `active_coeffs[m]` is `Some(c)` iff internal pilot CV strictly reduced variance
+    /// for moment `m` (`0..d` = means, `d..2*d` = second moments when `tail_nu > 4.0`).
+    active_coeffs: Vec<Option<Vec<f64>>>,
+    n_coords_improved: usize,
+    mean_var_reduction_ratio: f64,
+}
+
+/// Split a pilot fold into two internal sub-folds and select admissibility, degree,
+/// active coordinates, and coefficients strictly from `(fit_draws, fit_grads, fit_weights)`.
+fn fit_pilot_zv_plan(
+    fit_draws: &[Vec<f64>],
+    fit_grads: &[Vec<f64>],
+    fit_weights: &[f64],
+    fit_ess: f64,
+    k_hat: Option<f64>,
+    alpha: f64,
+) -> Option<PilotZvPlan> {
+    if !passes_stein_guards(fit_draws, fit_grads, fit_weights, fit_ess, k_hat, alpha) {
+        return None;
+    }
+    let n = fit_draws.len();
+    let d = fit_draws[0].len();
+    if n < 8 {
+        return None;
+    }
+
+    let tail_nu = estimate_tail_nu_weighted(fit_draws, fit_weights);
+    let degree = choose_degree(d, fit_ess * 0.5, tail_nu);
+    let allow_var_zv = tail_nu > 4.0;
+
+    // Internal strided K-fold CV strictly within the pilot sample to decide activation.
+    // K = 5 (coprime to Halton bases 2 and 3) avoids parity-splitting correlations on
+    // QMC batches while remaining invariant to sorted quantile grids.
+    let k_folds = if n >= 20 { 5 } else { 2 };
+    let mut fold_zv_num = vec![0.0_f64; 2 * d];
+    let mut fold_rv_num = vec![0.0_f64; 2 * d];
+    let mut fold_w_sum = 0.0_f64;
+
+    for fold in 0..k_folds {
+        let mut train_x: Vec<&[f64]> = Vec::with_capacity(n);
+        let mut train_g: Vec<&[f64]> = Vec::with_capacity(n);
+        let mut train_raw_w: Vec<f64> = Vec::with_capacity(n);
+
+        let mut val_x: Vec<&[f64]> = Vec::with_capacity(n / k_folds + 1);
+        let mut val_g: Vec<&[f64]> = Vec::with_capacity(n / k_folds + 1);
+        let mut val_raw_w: Vec<f64> = Vec::with_capacity(n / k_folds + 1);
+
+        for i in 0..n {
+            let w = fit_weights[i].max(0.0);
+            if i % k_folds == fold {
+                val_x.push(&fit_draws[i]);
+                val_g.push(&fit_grads[i]);
+                val_raw_w.push(w);
+            } else {
+                train_x.push(&fit_draws[i]);
+                train_g.push(&fit_grads[i]);
+                train_raw_w.push(w);
+            }
+        }
+
+        let sum_tr: f64 = train_raw_w.iter().sum();
+        let sum_va: f64 = val_raw_w.iter().sum();
+        if !(sum_tr > 0.0 && sum_va > 0.0) {
+            return None;
+        }
+        let w_tr: Vec<f64> = train_raw_w.iter().map(|&w| w / sum_tr).collect();
+        let w_va: Vec<f64> = val_raw_w.iter().map(|&w| w / sum_va).collect();
+        let ess_tr = kish_ess(&w_tr);
+        let ess_va = kish_ess(&w_va);
+        if ess_tr < 2.0 || ess_va < 1.0 {
+            return None;
+        }
+
+        let coeffs_tr = fit_ridge_cv_coeffs(&train_x, &train_g, &w_tr, ess_tr, degree)?;
+        let (_, zv_va, _, rv_va) = eval_cv_fold(&val_x, &val_g, &w_va, &coeffs_tr, degree);
+        for m in 0..(2 * d) {
+            fold_zv_num[m] += sum_va * zv_va[m];
+            fold_rv_num[m] += sum_va * rv_va[m];
+        }
+        fold_w_sum += sum_va;
+    }
+
+    if !(fold_w_sum > 0.0) {
+        return None;
+    }
+
+    let mut active_mean = vec![false; d];
+    let mut active_m2 = vec![false; d];
+    let mut n_coords_improved = 0usize;
+    let mut log_ratio_sum = 0.0_f64;
+
+    for j in 0..d {
+        let raw_v = fold_rv_num[j] / fold_w_sum;
+        let zv_v = fold_zv_num[j] / fold_w_sum;
+        if zv_v.is_finite() && raw_v.is_finite() && zv_v >= 0.0 && zv_v < raw_v {
+            active_mean[j] = true;
+            n_coords_improved += 1;
+            let ratio = if zv_v > 0.0 {
+                (raw_v / zv_v).max(1.0)
+            } else {
+                fit_ess
+            };
+            log_ratio_sum += ratio.ln();
+        }
+
+        if allow_var_zv {
+            let raw_v2 = fold_rv_num[d + j] / fold_w_sum;
+            let zv_v2 = fold_zv_num[d + j] / fold_w_sum;
+            if zv_v2.is_finite() && raw_v2.is_finite() && zv_v2 >= 0.0 && zv_v2 < raw_v2 {
+                active_m2[j] = true;
+            }
+        }
+    }
+
+    if n_coords_improved == 0 {
+        return None;
+    }
+
+    // Fit final coefficients on the full pilot fold for all pilot-approved moments.
+    let fit_x: Vec<&[f64]> = fit_draws.iter().map(Vec::as_slice).collect();
+    let fit_g: Vec<&[f64]> = fit_grads.iter().map(Vec::as_slice).collect();
+    let full_coeffs = fit_ridge_cv_coeffs(&fit_x, &fit_g, fit_weights, fit_ess, degree)?;
+
+    let mut active_coeffs = vec![None; 2 * d];
+    for j in 0..d {
+        if active_mean[j] {
+            active_coeffs[j] = Some(full_coeffs[j].clone());
+        }
+        if active_m2[j] {
+            active_coeffs[d + j] = Some(full_coeffs[d + j].clone());
+        }
+    }
+
+    let n_basis = if degree >= 2 { zv2_basis_len(d) } else { d };
+    let mean_var_reduction_ratio = (log_ratio_sum / n_coords_improved as f64).exp();
+
+    Some(PilotZvPlan {
+        degree,
+        n_basis,
+        active_coeffs,
+        n_coords_improved,
+        mean_var_reduction_ratio,
+    })
+}
+
+/// Apply a frozen pilot-selected ZV plan unconditionally to `(eval_draws, eval_grads, eval_weights)`.
+///
+/// Never inspects `eval_*` to decide activation or degree. Returns `(mean, m2)` of length `d` each.
+fn apply_pilot_zv_plan(
+    plan: Option<&PilotZvPlan>,
+    eval_draws: &[&[f64]],
+    eval_grads: &[&[f64]],
+    eval_weights: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let n = eval_draws.len();
+    let d = eval_draws[0].len();
+    let n_targets = 2 * d;
+    let mut cols = vec![vec![0.0_f64; n]; n_targets];
+
+    if let Some(p) = plan {
+        let p_len = if p.degree >= 2 { zv2_basis_len(d) } else { d };
+        let mut basis = Vec::with_capacity(p_len);
+        for i in 0..n {
+            let x = eval_draws[i];
+            let g = eval_grads[i];
+            eval_stein_basis(x, g, p.degree, &mut basis);
+            for j in 0..d {
+                let f1 = x[j];
+                cols[j][i] = if let Some(ref c1) = p.active_coeffs[j] {
+                    let cv1: f64 = c1.iter().zip(&basis).map(|(a, b)| a * b).sum();
+                    f1 - cv1
+                } else {
+                    f1
+                };
+                let f2 = x[j] * x[j];
+                cols[d + j][i] = if let Some(ref c2) = p.active_coeffs[d + j] {
+                    let cv2: f64 = c2.iter().zip(&basis).map(|(a, b)| a * b).sum();
+                    f2 - cv2
+                } else {
+                    f2
+                };
+            }
+        }
+    } else {
+        for i in 0..n {
+            let x = eval_draws[i];
+            for j in 0..d {
+                cols[j][i] = x[j];
+                cols[d + j][i] = x[j] * x[j];
+            }
+        }
+    }
+
+    let mut out_mean = Vec::with_capacity(d);
+    let mut out_m2 = Vec::with_capacity(d);
+    for j in 0..d {
+        let (m1, _) = weighted_mean_var(&cols[j], eval_weights);
+        let (m2, _) = weighted_mean_var(&cols[d + j], eval_weights);
+        out_mean.push(m1);
+        out_m2.push(m2);
+    }
+    (out_mean, out_m2)
+}
+
 /// Apply 2-fold cross-fitted ZV-Stein control variates to importance-weighted draws.
 ///
-/// Fits `(a, B)` on Half A -> evaluates on Half B, and fits on Half B -> evaluates on Half A,
-/// preserving exact F-11 unbiasedness while utilizing 100% of the sample.
-/// Returns `None` if Stein guards fail or if no coordinate sees a strict variance reduction.
+/// Each fold's Stein guards, degree, active coordinates, and coefficients `(a, B)` are
+/// decided **strictly** on the opposite fold (zero evaluation-fold peeking) and applied
+/// unconditionally. Exact finite-sample unbiased for unweighted i.i.d. draws; consistent
+/// and variance-reduced for self-normalized IS.
+///
+/// Returns `None` if neither fold's pilot approves any coordinate.
 pub fn try_zv_stein_weighted(
     draws: &[Vec<f64>],
     grads: &[Vec<f64>],
@@ -350,29 +602,32 @@ pub fn try_zv_stein_weighted(
     k_hat: Option<f64>,
     alpha: f64,
 ) -> Option<ZvSteinResult> {
-    if !passes_stein_guards(draws, grads, weights, ess, k_hat, alpha) {
+    let d = draws.first().map_or(0, Vec::len);
+    let n = draws.len();
+    if d == 0 || n < 16 || grads.len() != n || weights.len() != n {
         return None;
     }
-    let d = draws[0].len();
-    let n = draws.len();
+    if !ess.is_finite() || ess < 8.0 {
+        return None;
+    }
 
-    // Split into interleaved even (Half A) and odd (Half B) folds.
-    let mut draws_a: Vec<&[f64]> = Vec::with_capacity(n.div_ceil(2));
-    let mut grads_a: Vec<&[f64]> = Vec::with_capacity(n.div_ceil(2));
+    // Split into interleaved even (Fold A) and odd (Fold B) folds.
+    let mut draws_a: Vec<Vec<f64>> = Vec::with_capacity(n.div_ceil(2));
+    let mut grads_a: Vec<Vec<f64>> = Vec::with_capacity(n.div_ceil(2));
     let mut raw_w_a: Vec<f64> = Vec::with_capacity(n.div_ceil(2));
 
-    let mut draws_b: Vec<&[f64]> = Vec::with_capacity(n / 2);
-    let mut grads_b: Vec<&[f64]> = Vec::with_capacity(n / 2);
+    let mut draws_b: Vec<Vec<f64>> = Vec::with_capacity(n / 2);
+    let mut grads_b: Vec<Vec<f64>> = Vec::with_capacity(n / 2);
     let mut raw_w_b: Vec<f64> = Vec::with_capacity(n / 2);
 
     for i in 0..n {
         if i % 2 == 0 {
-            draws_a.push(&draws[i]);
-            grads_a.push(&grads[i]);
+            draws_a.push(draws[i].clone());
+            grads_a.push(grads[i].clone());
             raw_w_a.push(weights[i].max(0.0));
         } else {
-            draws_b.push(&draws[i]);
-            grads_b.push(&grads[i]);
+            draws_b.push(draws[i].clone());
+            grads_b.push(grads[i].clone());
             raw_w_b.push(weights[i].max(0.0));
         }
     }
@@ -390,56 +645,28 @@ pub fn try_zv_stein_weighted(
     let w_b: Vec<f64> = raw_w_b.iter().map(|&w| w / sum_b).collect();
     let ess_a = kish_ess(&w_a);
     let ess_b = kish_ess(&w_b);
-    if ess_a < 2.0 || ess_b < 2.0 {
+
+    // Strictly independent pilot decisions on each fold.
+    let plan_a = fit_pilot_zv_plan(&draws_a, &grads_a, &w_a, ess_a, k_hat, alpha);
+    let plan_b = fit_pilot_zv_plan(&draws_b, &grads_b, &w_b, ess_b, k_hat, alpha);
+    if plan_a.is_none() && plan_b.is_none() {
         return None;
     }
 
-    let degree = choose_degree(d, ess_a.min(ess_b), draws);
-    let coeffs_a = fit_ridge_cv_coeffs(&draws_a, &grads_a, &w_a, ess_a, degree)?;
-    let coeffs_b = fit_ridge_cv_coeffs(&draws_b, &grads_b, &w_b, ess_b, degree)?;
+    let ref_x_a: Vec<&[f64]> = draws_a.iter().map(Vec::as_slice).collect();
+    let ref_g_a: Vec<&[f64]> = grads_a.iter().map(Vec::as_slice).collect();
+    let ref_x_b: Vec<&[f64]> = draws_b.iter().map(Vec::as_slice).collect();
+    let ref_g_b: Vec<&[f64]> = grads_b.iter().map(Vec::as_slice).collect();
 
-    // Out-of-fold evaluation: A -> B and B -> A.
-    let (zm_b, zv_b, rm_b, rv_b) = eval_cv_fold(&draws_b, &grads_b, &w_b, &coeffs_a, degree);
-    let (zm_a, zv_a, rm_a, rv_a) = eval_cv_fold(&draws_a, &grads_a, &w_a, &coeffs_b, degree);
+    // Unconditional out-of-fold evaluation: A -> B and B -> A.
+    let (mean_b, m2_b) = apply_pilot_zv_plan(plan_a.as_ref(), &ref_x_b, &ref_g_b, &w_b);
+    let (mean_a, m2_a) = apply_pilot_zv_plan(plan_b.as_ref(), &ref_x_a, &ref_g_a, &w_a);
 
     let mut out_mean = Vec::with_capacity(d);
     let mut out_m2 = Vec::with_capacity(d);
-    let mut n_coords_improved = 0usize;
-    let mut log_ratio_sum = 0.0_f64;
-
     for j in 0..d {
-        let raw_m = frac_a * rm_a[j] + frac_b * rm_b[j];
-        let raw_v = frac_a * rv_a[j] + frac_b * rv_b[j];
-        let zv_m = frac_a * zm_a[j] + frac_b * zm_b[j];
-        let zv_v = frac_a * zv_a[j] + frac_b * zv_b[j];
-
-        if zv_m.is_finite() && zv_v.is_finite() && zv_v < raw_v && zv_v >= 0.0 {
-            out_mean.push(zv_m);
-            n_coords_improved += 1;
-            let ratio = if zv_v > 0.0 {
-                (raw_v / zv_v).max(1.0)
-            } else {
-                // Exact zero-variance match (e.g. quadratic log-density with ZV-1/2).
-                ess
-            };
-            log_ratio_sum += ratio.ln();
-        } else {
-            out_mean.push(raw_m);
-        }
-
-        let raw_m2 = frac_a * rm_a[d + j] + frac_b * rm_b[d + j];
-        let raw_v2 = frac_a * rv_a[d + j] + frac_b * rv_b[d + j];
-        let zv_m2 = frac_a * zm_a[d + j] + frac_b * zm_b[d + j];
-        let zv_v2 = frac_a * zv_a[d + j] + frac_b * zv_b[d + j];
-        if zv_m2.is_finite() && zv_v2.is_finite() && zv_v2 < raw_v2 {
-            out_m2.push(zv_m2);
-        } else {
-            out_m2.push(raw_m2);
-        }
-    }
-
-    if n_coords_improved == 0 {
-        return None;
+        out_mean.push(frac_a * mean_a[j] + frac_b * mean_b[j]);
+        out_m2.push(frac_a * m2_a[j] + frac_b * m2_b[j]);
     }
 
     // Compute raw marginal variances as safe fallback when m2_zv - mean_zv^2 <= 0.
@@ -458,8 +685,21 @@ pub fn try_zv_stein_weighted(
         }
     }
 
-    let n_basis = if degree >= 2 { zv2_basis_len(d) } else { d };
-    let mean_var_reduction_ratio = (log_ratio_sum / n_coords_improved as f64).exp();
+    let (degree, n_basis, n_coords_improved, mean_var_reduction_ratio) = match (&plan_a, &plan_b) {
+        (Some(pa), Some(pb)) => (
+            pa.degree.max(pb.degree),
+            pa.n_basis.max(pb.n_basis),
+            pa.n_coords_improved.max(pb.n_coords_improved),
+            (pa.mean_var_reduction_ratio * pb.mean_var_reduction_ratio).sqrt(),
+        ),
+        (Some(p), None) | (None, Some(p)) => (
+            p.degree,
+            p.n_basis,
+            p.n_coords_improved,
+            p.mean_var_reduction_ratio,
+        ),
+        (None, None) => unreachable!(),
+    };
 
     Some(ZvSteinResult {
         mean: out_mean,
@@ -474,6 +714,9 @@ pub fn try_zv_stein_weighted(
 }
 
 /// Apply 2-fold cross-fitted ZV-Stein control variates to unweighted draws.
+///
+/// Exact finite-sample unbiased because each fold's guards, degree, activation, and
+/// coefficients depend strictly on the opposite fold.
 pub fn try_zv_stein_unweighted(
     draws: &[Vec<f64>],
     grads: &[Vec<f64>],
@@ -487,8 +730,11 @@ pub fn try_zv_stein_unweighted(
     try_zv_stein_weighted(draws, grads, &w, ess, None, alpha)
 }
 
-/// Fit ZV-Stein coefficients strictly on `fit_*` (Pilot / Half A) and apply ONLY to
-/// `eval_*` (fresh Half B / Production) for strict one-way F-11 unbiasedness.
+/// Fit ZV-Stein guards, degree, activation, and coefficients **strictly** on `fit_*`
+/// (Pilot / Half A) and apply unconditionally to `eval_*` (fresh Half B / Production).
+///
+/// Zero evaluation-sample peeking: exact finite-sample unbiased for unweighted i.i.d.
+/// draws, and consistent/variance-reduced for self-normalized IS.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_and_apply_zv_split(
     fit_draws: &[Vec<f64>],
@@ -498,58 +744,24 @@ pub fn fit_and_apply_zv_split(
     eval_draws: &[Vec<f64>],
     eval_grads: &[Vec<f64>],
     eval_weights: &[f64],
-    eval_ess: f64,
+    _eval_ess: f64,
     k_hat: Option<f64>,
     alpha: f64,
 ) -> Option<ZvSteinResult> {
-    if !passes_stein_guards(fit_draws, fit_grads, fit_weights, fit_ess, k_hat, alpha)
-        || !passes_stein_guards(eval_draws, eval_grads, eval_weights, eval_ess, k_hat, alpha)
+    let plan = fit_pilot_zv_plan(fit_draws, fit_grads, fit_weights, fit_ess, k_hat, alpha)?;
+    let d = fit_draws[0].len();
+    if eval_draws.is_empty()
+        || eval_grads.len() != eval_draws.len()
+        || eval_weights.len() != eval_draws.len()
+        || eval_draws.iter().any(|x| x.len() != d)
+        || eval_grads.iter().any(|g| g.len() != d)
     {
         return None;
     }
-    let d = fit_draws[0].len();
-    if eval_draws[0].len() != d {
-        return None;
-    }
-    let degree = choose_degree(d, fit_ess, fit_draws);
-
-    let fit_x: Vec<&[f64]> = fit_draws.iter().map(Vec::as_slice).collect();
-    let fit_g: Vec<&[f64]> = fit_grads.iter().map(Vec::as_slice).collect();
-    let coeffs = fit_ridge_cv_coeffs(&fit_x, &fit_g, fit_weights, fit_ess, degree)?;
 
     let eval_x: Vec<&[f64]> = eval_draws.iter().map(Vec::as_slice).collect();
     let eval_g: Vec<&[f64]> = eval_grads.iter().map(Vec::as_slice).collect();
-    let (zm, zv, rm, rv) = eval_cv_fold(&eval_x, &eval_g, eval_weights, &coeffs, degree);
-
-    let mut out_mean = Vec::with_capacity(d);
-    let mut out_m2 = Vec::with_capacity(d);
-    let mut n_coords_improved = 0usize;
-    let mut log_ratio_sum = 0.0_f64;
-
-    for j in 0..d {
-        if zm[j].is_finite() && zv[j].is_finite() && zv[j] < rv[j] && zv[j] >= 0.0 {
-            out_mean.push(zm[j]);
-            n_coords_improved += 1;
-            let ratio = if zv[j] > 0.0 {
-                (rv[j] / zv[j]).max(1.0)
-            } else {
-                eval_ess
-            };
-            log_ratio_sum += ratio.ln();
-        } else {
-            out_mean.push(rm[j]);
-        }
-
-        if zm[d + j].is_finite() && zv[d + j].is_finite() && zv[d + j] < rv[d + j] {
-            out_m2.push(zm[d + j]);
-        } else {
-            out_m2.push(rm[d + j]);
-        }
-    }
-
-    if n_coords_improved == 0 {
-        return None;
-    }
+    let (out_mean, out_m2) = apply_pilot_zv_plan(Some(&plan), &eval_x, &eval_g, eval_weights);
 
     let mut out_var = Vec::with_capacity(d);
     let mut col = vec![0.0_f64; eval_draws.len()];
@@ -566,17 +778,14 @@ pub fn fit_and_apply_zv_split(
         }
     }
 
-    let n_basis = if degree >= 2 { zv2_basis_len(d) } else { d };
-    let mean_var_reduction_ratio = (log_ratio_sum / n_coords_improved as f64).exp();
-
     Some(ZvSteinResult {
         mean: out_mean,
         var: out_var,
         diagnostics: ZvSteinDiagnostics {
-            degree,
-            n_basis,
-            mean_var_reduction_ratio,
-            n_coords_improved,
+            degree: plan.degree,
+            n_basis: plan.n_basis,
+            mean_var_reduction_ratio: plan.mean_var_reduction_ratio,
+            n_coords_improved: plan.n_coords_improved,
         },
     })
 }
@@ -702,5 +911,131 @@ mod tests {
         );
         assert!(res.mean[0].abs() < 0.05, "mean[0]={}", res.mean[0]);
         assert!(res.mean[1].abs() < 0.05, "mean[1]={}", res.mean[1]);
+    }
+
+    #[test]
+    fn zv_stein_rejects_truncated_normal() {
+        use crate::num::norm_cdf;
+        let n = 1024usize;
+        let a = norm_cdf(-1.0);
+        let b = norm_cdf(1.0);
+        let x: Vec<Vec<f64>> = (0..n)
+            .map(|i| vec![norm_quantile(a + (b - a) * (i as f64 + 0.5) / n as f64)])
+            .collect();
+        let g: Vec<Vec<f64>> = x.iter().map(|v| vec![-v[0]]).collect();
+        assert!(
+            try_zv_stein_unweighted(&x, &g, n as f64, 0.05).is_none(),
+            "ZV Stein must reject truncated N(0,1) on [-1,1] via quadratic Stein identity"
+        );
+    }
+
+    #[test]
+    fn zv_stein_rejects_cauchy() {
+        let n = 1024usize;
+        let x: Vec<Vec<f64>> = (0..n)
+            .map(|i| vec![(std::f64::consts::PI * ((i as f64 + 0.5) / n as f64 - 0.5)).tan()])
+            .collect();
+        let g: Vec<Vec<f64>> = x
+            .iter()
+            .map(|v| vec![-2.0 * v[0] / (1.0 + v[0] * v[0])])
+            .collect();
+        assert!(
+            try_zv_stein_unweighted(&x, &g, n as f64, 0.05).is_none(),
+            "ZV Stein must reject Cauchy via tail_nu <= 2.0"
+        );
+    }
+
+    #[test]
+    fn zv_stein_rejects_exact_constant_exponential_score() {
+        let n = 1024;
+        let x: Vec<Vec<f64>> = (0..n)
+            .map(|i| vec![-((i as f64 + 0.5) / n as f64).ln()])
+            .collect();
+        let g = vec![vec![-1.0]; n];
+        assert!(
+            try_zv_stein_unweighted(&x, &g, n as f64, 0.05).is_none(),
+            "ZV Stein must reject exact constant nonzero score even when se == 0.0"
+        );
+    }
+
+    #[test]
+    fn zv_stein_gamma_unbiased_monte_carlo() {
+        // Gamma(3, 1): E[X] = 3.0, grad log pi(x) = 2/x - 1.
+        let mut fit = Vec::with_capacity(512);
+        for i in 0..512usize {
+            let p = (i as f64 + 0.5) / 512.0;
+            let (mut lo, mut hi) = (0.0_f64, 30.0_f64);
+            for _ in 0..60 {
+                let mid = f64::midpoint(lo, hi);
+                if 1.0 - (-mid).exp() * (1.0 + mid + 0.5 * mid * mid) < p {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            fit.push(vec![f64::midpoint(lo, hi)]);
+        }
+        let fg: Vec<Vec<f64>> = fit.iter().map(|x| vec![2.0 / x[0] - 1.0]).collect();
+        let fw = vec![1.0 / 512.0; 512];
+
+        let reps = 2_000usize;
+        let m = 16usize;
+        let ew = vec![1.0 / m as f64; m];
+        let mut rng = sampling::stream(42, PhaseDomain::Production, 0, StreamTag::Proposal, 9);
+
+        let mut cf_sum = 0.0_f64;
+        let mut cf_sum2 = 0.0_f64;
+        let mut split_delta_sum = 0.0_f64;
+        let mut split_delta_sum2 = 0.0_f64;
+        let mut split_active = 0usize;
+
+        for _ in 0..reps {
+            let mut x = Vec::with_capacity(m);
+            let mut g = Vec::with_capacity(m);
+            let mut raw_sum = 0.0_f64;
+            for _ in 0..m {
+                let u1 = rng.uniform_f64().clamp(1e-12, 1.0 - 1e-12);
+                let u2 = rng.uniform_f64().clamp(1e-12, 1.0 - 1e-12);
+                let u3 = rng.uniform_f64().clamp(1e-12, 1.0 - 1e-12);
+                let v = -(u1 * u2 * u3).ln();
+                raw_sum += v;
+                x.push(vec![v]);
+                g.push(vec![2.0 / v - 1.0]);
+            }
+            let raw = raw_sum / m as f64;
+
+            let cf_est = try_zv_stein_unweighted(&x, &g, m as f64, 0.05).map_or(raw, |r| r.mean[0]);
+            cf_sum += cf_est;
+            cf_sum2 += cf_est * cf_est;
+
+            let split_est = match fit_and_apply_zv_split(
+                &fit, &fg, &fw, 512.0, &x, &g, &ew, m as f64, None, 0.05,
+            ) {
+                Some(r) => {
+                    split_active += 1;
+                    r.mean[0]
+                }
+                None => raw,
+            };
+            let delta = split_est - raw;
+            split_delta_sum += delta;
+            split_delta_sum2 += delta * delta;
+        }
+
+        assert!(split_active == reps, "fixed pilot should always activate");
+        let r = reps as f64;
+        let delta_mean = split_delta_sum / r;
+        let delta_se = ((split_delta_sum2 / r - delta_mean * delta_mean) / r).sqrt();
+        assert!(
+            delta_mean.abs() <= 2.5 * delta_se,
+            "fixed-pilot split bias {delta_mean} exceeds 2.5 SE ({delta_se})"
+        );
+
+        let cf_mean = cf_sum / r;
+        let cf_se = ((cf_sum2 / r - cf_mean * cf_mean) / r).sqrt();
+        assert!(
+            (cf_mean - 3.0).abs() <= 2.5 * cf_se,
+            "crossfit mean {cf_mean} differs from 3.0 by > 2.5 SE ({cf_se})"
+        );
     }
 }
