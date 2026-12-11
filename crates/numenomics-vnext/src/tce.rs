@@ -51,6 +51,12 @@ pub mod surrogate;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use numenomics_algo::transform::{
+    AffineOperator, FrozenTransform, Phase1Options, build_frozen_transform,
+};
+use numenomics_core::oracle::{
+    CapabilitySet, DensitySemantics, ExecutionAffinity, OracleDescriptor, OracleKind,
+};
 use numenomics_core::rng::PhaseDomain;
 use serde::{Deserialize, Serialize};
 
@@ -62,8 +68,8 @@ use crate::laws::{
 use crate::num::{logsumexp, mean, norm_quantile, normalize_log_weights, variance};
 use crate::sampling::{self, StreamTag};
 use crate::state_graph::{GlsSolution, MbarSolution, StateGraph, mbar};
-use crate::target::{Counted, EvalCounter, Target};
-use crate::tce::coupled::{CoupledConfig, CoupledResult, run_coupled};
+use crate::target::{Counted, EvalCounter, Target, TargetEvaluator, TransformedTarget};
+use crate::tce::coupled::{CoupledConfig, CoupledResult, run_coupled, run_coupled_with_map};
 use crate::tce::hmc::{Metric, QUARTER_PERIOD};
 use crate::tce::pathfinder::{
     MultipathReference, PARETO_K_FINITE_VAR, PathfinderConfig, PathfinderResult, multipath_basins,
@@ -257,6 +263,111 @@ const PILOT_SPLIT_TAG: u64 = 0x5350_4C42;
 /// Seed tag of the refitted half-A batches after a pilot-tail restart (round `r` uses
 /// `seed ^ (PILOT_RESTART_TAG + r)`): disjoint from half B and from production.
 const PILOT_RESTART_TAG: u64 = 0x5253_5452_0000;
+
+/// Seed tag for fitting a candidate `FrozenTransform` strictly on Pilot Half A.
+const TRANSFORM_FIT_TAG: u64 = 0x5452_464D;
+
+/// Fit a candidate `FrozenTransform` strictly on Pilot Half A / Pathfinder data.
+fn fit_candidate_transform(
+    tgt: &dyn Target,
+    seed: u64,
+    max_evals: usize,
+) -> Option<FrozenTransform> {
+    let d = tgt.dim();
+    if d < 2 || max_evals < 64 {
+        return None;
+    }
+    let mut sem = DensitySemantics::exact_lebesgue();
+    sem.normalization = tgt.normalization();
+    let desc = OracleDescriptor {
+        name: "vnext-target".into(),
+        dim: d,
+        kind: OracleKind::Density(sem),
+        affinity: ExecutionAffinity::ConcurrentWorkers,
+        capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
+        grad_source: None,
+        hessian_source: None,
+        param_names: tgt.param_names(),
+    };
+    let mut ev = TargetEvaluator::new(tgt);
+    let opts = Phase1Options {
+        enable_funnel_transform: true,
+        enable_quadratic_shear: true,
+        max_evals,
+    };
+    let tf = build_frozen_transform(&mut ev, &desc, seed ^ TRANSFORM_FIT_TAG, &opts).ok()?;
+    let non_identity = !tf.funnel.is_identity()
+        || !tf.shear.is_identity()
+        || !matches!(tf.affine.op, AffineOperator::Identity);
+    non_identity.then_some(tf)
+}
+
+/// Zero-magic-number split-pilot gate: accept a Half-A-frozen `FrozenTransform` iff it
+/// strictly lowers the independent Half-B IS log-weight variance relative to the
+/// untransformed identity map at confidence level `1 - alpha` (or strictly improves
+/// Half-B ESS without increasing `k_hat`).
+fn transform_beats_identity(half_b_z: &IsRun, half_b_id: &IsRun, alpha: f64) -> bool {
+    let n_fin_z = half_b_z
+        .log_weights
+        .iter()
+        .filter(|v| v.is_finite())
+        .count();
+    // ESS includes zero-weight (-inf) draws, so requiring strictly higher ESS prevents a
+    // collapsed candidate (e.g. mostly -inf weights + 2 equal finite weights) from winning
+    // via artificially zero variance over its tiny finite subset.
+    if n_fin_z < 2 || !(half_b_z.ess > half_b_id.ess) {
+        return false;
+    }
+    // A valid bijection preserves Z (`pushforward_evidence_invariant`); if the transformed
+    // Half-B evidence drops significantly below identity's at level `1 - alpha`, the
+    // transform zoomed into one basin and dropped posterior mass (e.g. spike-and-slab).
+    if half_b_id.log_z.is_finite() {
+        let z_se = (half_b_z.log_z_se.powi(2) + half_b_id.log_z_se.powi(2)).sqrt();
+        if !half_b_z.log_z.is_finite()
+            || half_b_z.log_z + norm_quantile(1.0 - alpha) * z_se < half_b_id.log_z
+        {
+            return false;
+        }
+    }
+    let var_and_sq = |lw: &[f64]| -> (f64, Vec<f64>) {
+        let fin: Vec<f64> = lw.iter().copied().filter(|v| v.is_finite()).collect();
+        if fin.len() < 2 {
+            return (f64::INFINITY, Vec::new());
+        }
+        let m = mean(&fin);
+        let sq: Vec<f64> = fin.iter().map(|&v| (v - m) * (v - m)).collect();
+        let var = sq.iter().sum::<f64>() / (fin.len() - 1) as f64;
+        (var, sq)
+    };
+    let (var_z, sq_z) = var_and_sq(&half_b_z.log_weights);
+    let (var_id, sq_id) = var_and_sq(&half_b_id.log_weights);
+    if !var_z.is_finite() {
+        return false;
+    }
+    if !var_id.is_finite() {
+        return true;
+    }
+    if var_z < var_id {
+        let se =
+            (variance(&sq_z) / sq_z.len() as f64 + variance(&sq_id) / sq_id.len() as f64).sqrt();
+        let z_crit = norm_quantile(1.0 - alpha);
+        if se > 0.0 && se.is_finite() {
+            if (var_id - var_z) / se > z_crit {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    let k_z = batch_k_hat(half_b_z);
+    let k_id = batch_k_hat(half_b_id);
+    half_b_z.ess > half_b_id.ess
+        && match (k_z, k_id) {
+            (Some(kz), Some(kid)) => kz <= kid,
+            (Some(_), None) => true,
+            _ => false,
+        }
+}
 
 /// The TCE reference before its pilot: the caller's proposal, or the multi-path
 /// Pathfinder mixture (still reweightable) with its basins.
@@ -810,8 +921,34 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
 
     // Pilot Depth-1 IS: selects the depth only (its weights never enter a reported
     // estimate); with several basins, half of it first reweights the reference.
-    let (q0, basins, pilot_is, basin_weights) =
+    let (mut q0, mut basins, mut pilot_is, mut basin_weights) =
         reweighted_pilot(&tgt, reference, n_particles, seed);
+
+    // Split-Pilot FrozenTransform Lift (Upgrade A): fit T strictly on Pilot Half A /
+    // Pathfinder data, freeze T, and accept iff it strictly beats Identity on
+    // independent Half B at confidence 1 - alpha (F-11 split-pilot contract).
+    let mut frozen_tgt: Option<TransformedTarget<'_>> = None;
+    let tf_budget = cfg.contract.budget_evals / 20;
+    if cfg.q0.is_none()
+        && d >= 2
+        && cfg.contract.budget_evals >= 512
+        && counter.total() + (tf_budget as u64) < (cfg.contract.budget_evals as u64) / 2
+        && let Some(tf) = fit_candidate_transform(&tgt, seed, tf_budget)
+    {
+        let t_tgt = TransformedTarget::new(&tgt, tf);
+        if let Ok(ref_z) = self::reference(&t_tgt, cfg) {
+            let (q0_z, basins_z, half_b_z, bw_z) =
+                reweighted_pilot(&t_tgt, ref_z, n_particles, seed);
+            if transform_beats_identity(&half_b_z, &pilot_is, cfg.contract.alpha) {
+                q0 = q0_z;
+                basins = basins_z;
+                pilot_is = half_b_z;
+                basin_weights = bw_z;
+                frozen_tgt = Some(t_tgt);
+            }
+        }
+    }
+    let active_tgt: &dyn Target = frozen_tgt.as_ref().map_or(&tgt as &dyn Target, |t| t);
     let n_basins = basins.as_ref().map(Vec::len);
     let multimodal = n_basins.is_some_and(|k| k >= 2);
     let reference_certificate = q0.domination_certificate();
@@ -904,7 +1041,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         // via `SpecBudgetTarget` so initialization or mid-window leapfrog trajectories can
         // never consume the evaluations reserved for the SMC fallback.
         let spec_budget = (budget as u64).saturating_sub(counter.total()) / 2;
-        let spec_tgt = SpecBudgetTarget::new(&tgt, spec_budget);
+        let spec_tgt = SpecBudgetTarget::new(active_tgt, spec_budget);
         if !pilot_draws.is_empty()
             && spec_budget >= 256
             && let Ok((out, dec)) = continuation(
@@ -947,10 +1084,20 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                         && out.convergence.nested_rhat <= 1.02
                 };
             if agree {
-                let (mean_v, var_v) = if out.rb.n > 0 {
-                    (out.rb.mean(), out.rb.var())
+                let mut out = out;
+                let (draws_theta, mean_v, var_v) = if let Some(t_tgt) = &frozen_tgt {
+                    pilot_is.draws = t_tgt.push_forward_batch(&pilot_is.draws);
+                    for chain in &mut out.chains {
+                        *chain = t_tgt.push_forward_batch(chain);
+                    }
+                    let pushed = t_tgt.push_forward_batch(&pooled);
+                    let (m, v) = moments(&pushed);
+                    (pushed, m, v)
+                } else if out.rb.n > 0 {
+                    (pooled, out.rb.mean(), out.rb.var())
                 } else {
-                    moments(&pooled)
+                    let (m, v) = moments(&pooled);
+                    (pooled, m, v)
                 };
                 let n_evals = counter.total();
                 return Ok(TceOutput {
@@ -968,7 +1115,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     gls: None,
                     stationary: Some(out),
                     coupled: None,
-                    draws: pooled,
+                    draws: draws_theta,
                     readout: Readout::Stationary,
                     stationary_consistent: Some(true),
                     mean: mean_v,
@@ -1014,7 +1161,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             n_eff_ensemble = 0.0;
             (f64::NAN, f64::NAN, Vec::new())
         } else {
-            let prod = depth1_is(&tgt, q0.as_ref(), prod_n, seed);
+            let prod = depth1_is(active_tgt, q0.as_ref(), prod_n, seed);
             evidence_complete = prod_n == n_particles;
             if prod_n < n_particles {
                 completed = false;
@@ -1041,7 +1188,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             seed,
             max_evals: budget.saturating_sub(counter.total() as usize),
         };
-        let (frozen, pilot) = smc_pass(&tgt, q0.as_ref(), &settings, None, 0);
+        let (frozen, pilot) = smc_pass(active_tgt, q0.as_ref(), &settings, None, 0);
         completed &= pilot.reached_beta_one;
         ladder = frozen;
         // F-11: the frozen ladder fixes every island's worst-case cost deterministically;
@@ -1056,7 +1203,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         };
         let runs = crate::par::par_map(ISLANDS, |i| {
             smc_pass(
-                &tgt,
+                active_tgt,
                 q0.as_ref(),
                 &island_settings,
                 Some(&ladder),
@@ -1157,7 +1304,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             .is_some_and(|b| b.len() >= 2)
             .then_some(q0.as_ref());
         let (out, dec) = continuation(
-            &tgt,
+            active_tgt,
             cfg,
             &draws,
             basins.as_deref(),
@@ -1194,7 +1341,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             n_pairs / 4 + 2,
             seed ^ 0xC0,
         );
-        let pilot = run_coupled(&tgt, q0.as_ref(), &pilot_cfg);
+        let pilot = run_coupled(active_tgt, q0.as_ref(), &pilot_cfg);
         let mut taus = pilot.meeting_times.clone();
         taus.sort_unstable();
         let k = taus
@@ -1204,7 +1351,11 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             .max(1);
         let lag = (k / 2).max(1);
         let ccfg = CoupledConfig::from_kernel(eps, n_steps, metric, lag, k, n_pairs, seed ^ 0xC1);
-        let res = run_coupled(&tgt, q0.as_ref(), &ccfg);
+        let res = if let Some(t_tgt) = &frozen_tgt {
+            run_coupled_with_map(active_tgt, q0.as_ref(), &ccfg, |z| t_tgt.push_forward(z))
+        } else {
+            run_coupled(active_tgt, q0.as_ref(), &ccfg)
+        };
         completed &= res.complete();
         coupled = Some(res);
     }
@@ -1264,8 +1415,33 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             }
         }
     }
+    if let Some(t_tgt) = &frozen_tgt {
+        draws = t_tgt.push_forward_batch(&draws);
+        pilot_is.draws = t_tgt.push_forward_batch(&pilot_is.draws);
+        if let Some(prod) = &mut production_is {
+            prod.draws = t_tgt.push_forward_batch(&prod.draws);
+        }
+        for run in &mut smc_runs {
+            for p in &mut run.particles {
+                p.x = t_tgt.push_forward(&p.x);
+            }
+        }
+        if let Some(st) = &mut stationary {
+            for chain in &mut st.chains {
+                *chain = t_tgt.push_forward_batch(chain);
+            }
+        }
+        if let Some(cp) = &mut coupled {
+            for st in &mut cp.states {
+                st.x.x = t_tgt.push_forward(&st.x.x);
+                st.y.x = t_tgt.push_forward(&st.y.x);
+            }
+        }
+    }
     let (mean_v, var_v) = match &stationary {
-        Some(s) if readout == Readout::Stationary && s.rb.n > 0 => (s.rb.mean(), s.rb.var()),
+        Some(s) if frozen_tgt.is_none() && readout == Readout::Stationary && s.rb.n > 0 => {
+            (s.rb.mean(), s.rb.var())
+        }
         _ if draws.is_empty() => (vec![f64::NAN; d], vec![f64::NAN; d]),
         _ => moments(&draws),
     };
@@ -1725,5 +1901,337 @@ mod tests {
         let se = (super::variance(&zs) / reps as f64).sqrt();
         let z = ln_z.exp();
         assert!((m - z).abs() < 4.0 * se, "E[Z_hat] = {m} +- {se} vs {z}");
+    }
+
+    fn make_banana_target() -> crate::target::FnTarget<
+        impl Fn(&[f64]) -> f64 + Send + Sync,
+        impl Fn(&[f64], &mut [f64]) -> f64 + Send + Sync,
+    > {
+        use crate::num::HALF_LN_2PI;
+        use crate::target::FnTarget;
+        let s2 = 0.2_f64;
+        let lp = move |x: &[f64]| {
+            let r = x[1] - (x[0] * x[0] - 1.0);
+            -0.5 * x[0] * x[0] - HALF_LN_2PI - 0.5 * (r / s2).powi(2) - s2.ln() - HALF_LN_2PI
+        };
+        let lpg = move |x: &[f64], g: &mut [f64]| {
+            let r = x[1] - (x[0] * x[0] - 1.0);
+            let dr = r / (s2 * s2);
+            g[0] = -x[0] + 2.0 * x[0] * dr;
+            g[1] = -dr;
+            lp(x)
+        };
+        FnTarget::new(2, lp, lpg)
+    }
+
+    fn make_funnel_target() -> crate::target::FnTarget<
+        impl Fn(&[f64]) -> f64 + Send + Sync,
+        impl Fn(&[f64], &mut [f64]) -> f64 + Send + Sync,
+    > {
+        use crate::num::HALF_LN_2PI;
+        use crate::target::FnTarget;
+        let lp = move |x: &[f64]| {
+            let v = x[0];
+            let s = (0.5 * v).exp();
+            let mut sum = -0.5 * (v / 3.0).powi(2) - 3.0_f64.ln() - HALF_LN_2PI;
+            for &xi in &x[1..] {
+                sum += -0.5 * (xi / s).powi(2) - 0.5 * v - HALF_LN_2PI;
+            }
+            sum
+        };
+        let lpg = move |x: &[f64], g: &mut [f64]| {
+            let v = x[0];
+            let inv_var = (-v).exp();
+            let mut dv = -v / 9.0;
+            for (j, &xi) in x[1..].iter().enumerate() {
+                dv += 0.5 * (xi * xi * inv_var - 1.0);
+                g[j + 1] = -xi * inv_var;
+            }
+            g[0] = dv;
+            lp(x)
+        };
+        FnTarget::new(3, lp, lpg)
+    }
+
+    fn fd_log_abs_det(f: &impl Fn(&[f64]) -> Vec<f64>, z: &[f64], h: f64) -> f64 {
+        let d = z.len();
+        let mut jac = vec![0.0; d * d];
+        for j in 0..d {
+            let mut zp = z.to_vec();
+            let mut zm = z.to_vec();
+            zp[j] += h;
+            zm[j] -= h;
+            let fp = f(&zp);
+            let fm = f(&zm);
+            for i in 0..d {
+                jac[i * d + j] = (fp[i] - fm[i]) / (2.0 * h);
+            }
+        }
+        // Gaussian elimination with partial pivoting for |det(jac)|.
+        let mut a = jac;
+        let mut log_det = 0.0;
+        for i in 0..d {
+            let mut piv = i;
+            for r in (i + 1)..d {
+                if a[r * d + i].abs() > a[piv * d + i].abs() {
+                    piv = r;
+                }
+            }
+            if piv != i {
+                for c in 0..d {
+                    a.swap(i * d + c, piv * d + c);
+                }
+            }
+            let p = a[i * d + i];
+            log_det += p.abs().ln();
+            for r in (i + 1)..d {
+                let factor = a[r * d + i] / p;
+                for c in i..d {
+                    a[r * d + c] -= factor * a[i * d + c];
+                }
+            }
+        }
+        log_det
+    }
+
+    #[test]
+    fn transformed_target_matches_finite_differences_on_banana_and_funnel() {
+        use super::fit_candidate_transform;
+        use crate::target::{Target, TransformedTarget};
+
+        for (name, tgt) in [
+            ("banana", Box::new(make_banana_target()) as Box<dyn Target>),
+            ("funnel", Box::new(make_funnel_target()) as Box<dyn Target>),
+        ] {
+            let tf = fit_candidate_transform(tgt.as_ref(), 42, 4_000)
+                .unwrap_or_else(|| panic!("{name}: expected non-identity FrozenTransform"));
+            let tt = TransformedTarget::new(tgt.as_ref(), tf);
+            let d = tt.dim();
+            let z = vec![0.35; d];
+
+            // 1. Exact log-Jacobian matches finite-difference Jacobian determinant.
+            let theta = tt.push_forward(&z);
+            let log_det_analytic = tt.log_density(&z) - tgt.log_density(&theta);
+            let log_det_fd = fd_log_abs_det(&|zz| tt.push_forward(zz), &z, 1e-6);
+            assert!(
+                (log_det_analytic - log_det_fd).abs() < 1e-5,
+                "{name}: log|det DT| analytic={log_det_analytic} vs fd={log_det_fd}"
+            );
+
+            // 2. Exact VJP gradient matches central finite differences of pulled-back density.
+            let mut g_analytic = vec![0.0; d];
+            let lp = tt.log_density_grad(&z, &mut g_analytic);
+            assert!(lp.is_finite());
+            let h = 1e-6;
+            for i in 0..d {
+                let mut zp = z.clone();
+                let mut zm = z.clone();
+                zp[i] += h;
+                zm[i] -= h;
+                let g_fd = (tt.log_density(&zp) - tt.log_density(&zm)) / (2.0 * h);
+                assert!(
+                    (g_analytic[i] - g_fd).abs() < 1e-5,
+                    "{name}[{i}]: grad analytic={} vs fd={g_fd}",
+                    g_analytic[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_pilot_transform_keeps_production_z_unbiased() {
+        use super::{TceConfig, fit_candidate_transform, reference, reweighted_pilot};
+        use crate::laws::{HardwareProfile, RequestedTier, UserContract};
+        use crate::target::TransformedTarget;
+        use crate::tce::smc::depth1_is;
+
+        let tgt = make_banana_target();
+        let tf = fit_candidate_transform(&tgt, 7, 4_000).expect("banana transform");
+        let t_tgt = TransformedTarget::new(&tgt, tf);
+        let hw = HardwareProfile::multicore(1e-5, 2, 16, 1 << 16);
+
+        let (n, reps) = (200usize, 80u64);
+        let mut zs = Vec::with_capacity(reps as usize);
+        for seed in 0..reps {
+            let mut cfg = TceConfig::new(
+                UserContract {
+                    target_tier: RequestedTier::T2,
+                    epsilon: 0.1,
+                    alpha: 0.05,
+                    budget_evals: 40_000,
+                    seed,
+                    ..UserContract::default()
+                },
+                hw.clone(),
+            );
+            cfg.require_evidence = true;
+            let ref_z = reference(&t_tgt, &cfg).unwrap();
+            let (q0_z, _, pilot, _) = reweighted_pilot(&t_tgt, ref_z, n, seed);
+            let prod = depth1_is(&t_tgt, q0_z.as_ref(), n, seed);
+            assert!(prod.draws.iter().all(|x| !pilot.draws.contains(x)));
+            zs.push(prod.log_z.exp());
+        }
+        let m = super::mean(&zs);
+        let se = (super::variance(&zs) / reps as f64).sqrt();
+        assert!(
+            (m - 1.0).abs() < 4.0 * se,
+            "E[Z_hat] under Half-A-frozen transform = {m} +- {se} vs 1.0"
+        );
+    }
+
+    #[test]
+    fn split_pilot_transform_wins_on_banana_and_funnel() {
+        use super::{
+            TceConfig, fit_candidate_transform, reference, reweighted_pilot, run_tce,
+            transform_beats_identity,
+        };
+        use crate::laws::{HardwareProfile, RequestedTier, UserContract};
+        use crate::target::{Target, TransformedTarget};
+
+        let hw = HardwareProfile::multicore(1e-5, 2, 16, 1 << 16);
+
+        // 1. Banana: transform strictly beats identity on Half B and recovers E[x0]=0, E[x1]=0.
+        let banana = make_banana_target();
+        let cfg_b = TceConfig::new(
+            UserContract {
+                target_tier: RequestedTier::T2,
+                epsilon: 0.1,
+                alpha: 0.05,
+                budget_evals: 80_000,
+                seed: 11,
+                ..UserContract::default()
+            },
+            hw.clone(),
+        );
+        let ref_id = reference(&banana, &cfg_b).unwrap();
+        let (_, _, half_b_id, _) = reweighted_pilot(&banana, ref_id, 200, 11);
+        let tf_b = fit_candidate_transform(&banana, 11, 4_000).expect("banana transform");
+        let t_banana = TransformedTarget::new(&banana, tf_b);
+        let ref_z = reference(&t_banana, &cfg_b).unwrap();
+        let (_, _, half_b_z, _) = reweighted_pilot(&t_banana, ref_z, 200, 11);
+        assert!(
+            transform_beats_identity(&half_b_z, &half_b_id, cfg_b.contract.alpha),
+            "expected FrozenTransform to beat identity on banana Half B: ess_z={:.2} ess_id={:.2} kz={:?} kid={:?}",
+            half_b_z.ess,
+            half_b_id.ess,
+            super::batch_k_hat(&half_b_z),
+            super::batch_k_hat(&half_b_id),
+        );
+        let out_b = run_tce(&banana, &cfg_b).unwrap();
+        assert!(out_b.completed, "banana run_tce should complete");
+        assert!(
+            out_b.mean[0].abs() < 0.2,
+            "banana mean[0]={}",
+            out_b.mean[0]
+        );
+        assert!(
+            out_b.mean[1].abs() < 0.25,
+            "banana mean[1]={}",
+            out_b.mean[1]
+        );
+        assert!(
+            (out_b.var[0] - 1.0).abs() < 0.3,
+            "banana var[0]={}",
+            out_b.var[0]
+        );
+
+        // 2. Funnel: transform strictly beats identity on Half B and recovers E[v]=0, Var[v]=9.
+        let funnel = make_funnel_target();
+        let cfg_f = TceConfig::new(
+            UserContract {
+                target_tier: RequestedTier::T2,
+                epsilon: 0.1,
+                alpha: 0.05,
+                budget_evals: 100_000,
+                seed: 19,
+                ..UserContract::default()
+            },
+            hw,
+        );
+        let ref_id_f = reference(&funnel, &cfg_f).unwrap();
+        let (_, _, half_b_id_f, _) = reweighted_pilot(&funnel, ref_id_f, 200, 19);
+        let tf_f = fit_candidate_transform(&funnel, 19, 5_000).expect("funnel transform");
+        let t_funnel = TransformedTarget::new(&funnel, tf_f);
+        let ref_z_f = reference(&t_funnel, &cfg_f).unwrap();
+        let (_, _, half_b_z_f, _) = reweighted_pilot(&t_funnel, ref_z_f, 200, 19);
+        assert!(
+            transform_beats_identity(&half_b_z_f, &half_b_id_f, cfg_f.contract.alpha),
+            "expected FrozenTransform to beat identity on funnel Half B"
+        );
+        let out_f = run_tce(&funnel, &cfg_f).unwrap();
+        assert!(out_f.completed, "funnel run_tce should complete");
+        assert!(
+            out_f.mean[0].abs() < 0.6,
+            "funnel mean[0]={}",
+            out_f.mean[0]
+        );
+        assert!(
+            (out_f.var[0] - 9.0).abs() < 3.0,
+            "funnel var[0]={}",
+            out_f.var[0]
+        );
+        let _ = (&banana as &dyn Target).dim();
+    }
+
+    /// S3 regression: a candidate with mostly `-inf` weights and two equal finite weights
+    /// has zero variance over its finite subset, yet must NOT beat a healthy identity batch.
+    #[test]
+    fn transform_gate_rejects_collapsed_finite_coverage() {
+        use super::{IsRun, transform_beats_identity};
+        let make_run = |lw: Vec<f64>, ess: f64| IsRun {
+            draws: vec![vec![0.0]; lw.len()],
+            log_weights: lw,
+            log_z: 0.0,
+            log_z_se: 0.0,
+            ess,
+        };
+        let mut collapsed_lw = vec![f64::NEG_INFINITY; 100];
+        collapsed_lw[0] = -1.0;
+        collapsed_lw[1] = -1.0;
+        let collapsed = make_run(collapsed_lw, 2.0);
+        let healthy_lw: Vec<f64> = (0..100).map(|i| -0.05 * f64::from(i % 5)).collect();
+        let healthy = make_run(healthy_lw, 85.0);
+        assert!(
+            !transform_beats_identity(&collapsed, &healthy, 0.05),
+            "candidate with 2/100 finite weights must not beat healthy identity"
+        );
+    }
+
+    /// S1 regression: coupled T0 on a transformed target accumulates `T(z)` and `T(z)^2`
+    /// inside the chain sums rather than estimating `E[z]` or transforming `E[z]` post-hoc.
+    #[test]
+    fn coupled_with_nonlinear_map_recovers_pushforward_mean() {
+        use crate::target::Target;
+        use crate::tce::coupled::{CoupledConfig, run_coupled_with_map};
+        use crate::tce::hmc::Metric;
+        use crate::tce::proposal::GaussianProposal;
+
+        struct StdNorm;
+        impl Target for StdNorm {
+            fn dim(&self) -> usize {
+                1
+            }
+            fn log_density(&self, z: &[f64]) -> f64 {
+                -0.5 * z[0] * z[0]
+            }
+            fn log_density_grad(&self, z: &[f64], g: &mut [f64]) -> f64 {
+                g[0] = -z[0];
+                -0.5 * z[0] * z[0]
+            }
+        }
+
+        // Standard normal z ~ N(0, 1); nonlinear pushforward T(z) = [z, z^2 + 3].
+        // E[z] = 0, E[T(z)] = [0, 4] (whereas T(E[z]) = [0, 3] and E[z] = [0, 0]).
+        let q0 = GaussianProposal::isotropic(vec![0.0], 1.0);
+        let cfg = CoupledConfig::from_kernel(0.4, 4, Metric::identity(1), 1, 2, 48, 99);
+        let res = run_coupled_with_map(&StdNorm, &q0, &cfg, |z| vec![z[0], z[0] * z[0] + 3.0]);
+        assert!(res.complete(), "coupled pairs should meet");
+        assert_eq!(res.mean.len(), 2);
+        assert!(res.mean[0].abs() < 0.25, "E[z] = {}", res.mean[0]);
+        assert!(
+            (res.mean[1] - 4.0).abs() < 0.35,
+            "E[z^2 + 3] should be ~4.0, got {}",
+            res.mean[1]
+        );
     }
 }

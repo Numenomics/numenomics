@@ -298,28 +298,30 @@ pub fn bias_correction_weight(t: usize, k: usize, m: usize, lag: usize) -> f64 {
     count as f64 / (m - k + 1) as f64
 }
 
-fn accumulate(st: &mut CoupledPairState, cfg: &CoupledConfig) {
+fn accumulate<F: Fn(&[f64]) -> Vec<f64>>(st: &mut CoupledPairState, cfg: &CoupledConfig, map: &F) {
     let t = st.t;
     if (cfg.k..=cfg.m).contains(&t) {
-        for (s, v) in st.mcmc_sum.iter_mut().zip(h(&st.x.x)) {
+        let tx = map(&st.x.x);
+        for (s, v) in st.mcmc_sum.iter_mut().zip(h(&tx)) {
             *s += v;
         }
     }
     if st.tau.is_none() && t >= cfg.k + cfg.lag {
         let w = bias_correction_weight(t, cfg.k, cfg.m, cfg.lag);
-        let hx = h(&st.x.x);
-        let hy = h(&st.y.x);
+        let hx = h(&map(&st.x.x));
+        let hy = h(&map(&st.y.x));
         for j in 0..hx.len() {
             st.bc_sum[j] += w * (hx[j] - hy[j]);
         }
     }
 }
 
-fn advance(
+fn advance<F: Fn(&[f64]) -> Vec<f64>>(
     pot: &TargetPotential<'_>,
     mut st: CoupledPairState,
     cfg: &CoupledConfig,
     cap: usize,
+    map: &F,
 ) -> CoupledPairState {
     while !st.done(cfg) && st.t < cap {
         let next_t = st.t + 1;
@@ -341,7 +343,7 @@ fn advance(
         if st.tau.is_none() && st.t > cfg.lag && st.x.x == st.y.x {
             st.tau = Some(st.t);
         }
-        accumulate(&mut st, cfg);
+        accumulate(&mut st, cfg, map);
     }
     st
 }
@@ -372,8 +374,22 @@ fn summarize(states: Vec<CoupledPairState>, cfg: &CoupledConfig) -> CoupledResul
 
 /// Run `n_pairs` independent `L`-lag coupled pairs initialized i.i.d. from `pi0`.
 pub fn run_coupled(target: &dyn Target, pi0: &dyn Proposal, cfg: &CoupledConfig) -> CoupledResult {
+    run_coupled_with_map(target, pi0, cfg, <[f64]>::to_vec)
+}
+
+/// Run `n_pairs` independent `L`-lag coupled pairs initialized i.i.d. from `pi0`,
+/// accumulating the unbiased estimator for `map(x)` and `map(x)^2` (used when the chains
+/// evolve in transformed `z`-coordinates while reporting target-space `theta = T(z)` moments).
+pub fn run_coupled_with_map<F>(
+    target: &dyn Target,
+    pi0: &dyn Proposal,
+    cfg: &CoupledConfig,
+    map: F,
+) -> CoupledResult
+where
+    F: Fn(&[f64]) -> Vec<f64> + Sync,
+{
     let pot = TargetPotential(target);
-    let d = target.dim();
     let states: Vec<CoupledPairState> = par_map(cfg.n_pairs, |i| {
         let mut rng = sampling::stream(
             cfg.seed,
@@ -389,17 +405,18 @@ pub fn run_coupled(target: &dyn Target, pi0: &dyn Proposal, cfg: &CoupledConfig)
         };
         let x = draw(&mut rng);
         let y = draw(&mut rng);
+        let obs_d = map(&x.x).len();
         let mut st = CoupledPairState {
             pair: i as u64,
             x,
             y,
             t: 0,
             tau: None,
-            mcmc_sum: vec![0.0; 2 * d],
-            bc_sum: vec![0.0; 2 * d],
+            mcmc_sum: vec![0.0; 2 * obs_d],
+            bc_sum: vec![0.0; 2 * obs_d],
         };
-        accumulate(&mut st, cfg);
-        advance(&pot, st, cfg, cfg.max_iters)
+        accumulate(&mut st, cfg, &map);
+        advance(&pot, st, cfg, cfg.max_iters, &map)
     });
     summarize(states, cfg)
 }
@@ -411,12 +428,27 @@ pub fn resume_coupled(
     cfg: &CoupledConfig,
     extra_iters: usize,
 ) -> CoupledResult {
+    resume_coupled_with_map(target, prev, cfg, extra_iters, <[f64]>::to_vec)
+}
+
+/// Resume censored pairs produced by [`run_coupled_with_map`] for up to `extra_iters`
+/// more iterations each, continuing to accumulate `map(x)` and `map(x)^2`.
+pub fn resume_coupled_with_map<F>(
+    target: &dyn Target,
+    prev: CoupledResult,
+    cfg: &CoupledConfig,
+    extra_iters: usize,
+    map: F,
+) -> CoupledResult
+where
+    F: Fn(&[f64]) -> Vec<f64> + Sync,
+{
     let pot = TargetPotential(target);
     let states = prev.states;
     let out: Vec<CoupledPairState> = par_map(states.len(), |i| {
         let s = states[i].clone();
         let cap = s.t + extra_iters;
-        advance(&pot, s, cfg, cap)
+        advance(&pot, s, cfg, cap, &map)
     });
     summarize(out, cfg)
 }

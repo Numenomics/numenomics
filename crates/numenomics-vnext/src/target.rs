@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use numenomics_algo::transform::{FrozenTransform, TransformWorkspace};
 use numenomics_core::oracle::{
     DensityEvaluator, EvalOutcome, GradEvaluator, NormalizationProvenance, OracleError, SyncOracle,
 };
@@ -586,5 +587,142 @@ impl Target for Conditioned<'_> {
     }
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         self.inner.log_density_grad_mixed(x, &self.disc, grad)
+    }
+}
+
+struct TransformScratch {
+    ws: TransformWorkspace,
+    g_theta: Vec<f64>,
+}
+
+/// Pulled-back [`Target`] under a frozen diffeomorphism `theta = T(z)`:
+/// `l_tilde(z) = l(T(z)) + log|det DT(z)|`,
+/// `grad_z l_tilde(z) = DT(z)^T grad_theta l(T(z)) + grad_z log|det DT(z)|`.
+///
+/// Evidence `Z` is invariant under `T` by change of variables; output draws in `z`-space
+/// are pushed forward to `theta`-space via [`Self::push_forward`].
+pub struct TransformedTarget<'a> {
+    inner: &'a dyn Target,
+    transform: FrozenTransform,
+    pool: Mutex<Vec<TransformScratch>>,
+}
+
+impl core::fmt::Debug for TransformedTarget<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TransformedTarget")
+            .field("dim", &self.transform.dim)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> TransformedTarget<'a> {
+    /// Wrap `inner` with a frozen `FrozenTransform`.
+    pub fn new(inner: &'a dyn Target, transform: FrozenTransform) -> Self {
+        Self {
+            inner,
+            transform,
+            pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The frozen transform `T`.
+    pub const fn transform(&self) -> &FrozenTransform {
+        &self.transform
+    }
+
+    /// Push a single `z`-space draw forward to `theta = T(z)`.
+    pub fn push_forward(&self, z: &[f64]) -> Vec<f64> {
+        self.transform.forward(z).0
+    }
+
+    /// Push a batch of `z`-space draws forward to `theta = T(z)`.
+    pub fn push_forward_batch(&self, zs: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        self.with_scratch(|sc| {
+            zs.iter()
+                .map(|z| {
+                    let _ = self.transform.forward_into(z, &mut sc.ws);
+                    sc.ws.theta().to_vec()
+                })
+                .collect()
+        })
+    }
+
+    fn with_scratch<R>(&self, f: impl FnOnce(&mut TransformScratch) -> R) -> R {
+        let mut sc = self
+            .pool
+            .lock()
+            .ok()
+            .and_then(|mut p| p.pop())
+            .unwrap_or_else(|| TransformScratch {
+                ws: TransformWorkspace::new(&self.transform),
+                g_theta: vec![0.0; self.transform.dim],
+            });
+        let r = f(&mut sc);
+        if let Ok(mut p) = self.pool.lock() {
+            p.push(sc);
+        }
+        r
+    }
+}
+
+impl Target for TransformedTarget<'_> {
+    fn dim(&self) -> usize {
+        self.transform.dim
+    }
+
+    fn log_density(&self, z: &[f64]) -> f64 {
+        let d = self.transform.dim;
+        if z.len() != d || !z.iter().all(|v| v.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        self.with_scratch(|sc| {
+            let log_det = self.transform.forward_into(z, &mut sc.ws);
+            if !log_det.is_finite() || !sc.ws.theta().iter().all(|v| v.is_finite()) {
+                return f64::NEG_INFINITY;
+            }
+            let lp = self.inner.log_density(sc.ws.theta());
+            let total = lp + log_det;
+            if lp.is_finite() && total.is_finite() {
+                total
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
+    }
+
+    fn log_density_grad(&self, z: &[f64], grad: &mut [f64]) -> f64 {
+        let d = self.transform.dim;
+        if z.len() != d || grad.len() != d || !z.iter().all(|v| v.is_finite()) {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        self.with_scratch(|sc| {
+            let log_det = self.transform.forward_into(z, &mut sc.ws);
+            if !log_det.is_finite() || !sc.ws.theta().iter().all(|v| v.is_finite()) {
+                grad.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+            let lp = self.inner.log_density_grad(sc.ws.theta(), &mut sc.g_theta);
+            if !lp.is_finite() || !sc.g_theta.iter().all(|g| g.is_finite()) {
+                grad.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+            self.transform.vjp_into(z, &sc.g_theta, grad, &mut sc.ws);
+            let total = lp + log_det;
+            if total.is_finite() && grad.iter().all(|g| g.is_finite()) {
+                total
+            } else {
+                grad.fill(0.0);
+                f64::NEG_INFINITY
+            }
+        })
+    }
+
+    fn normalization(&self) -> NormalizationProvenance {
+        self.inner.normalization()
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names()
     }
 }
