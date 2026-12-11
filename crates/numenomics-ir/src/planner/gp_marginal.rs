@@ -381,11 +381,10 @@ impl GpMarginalModel {
         linalg::cholesky_f64(&mut l_c, n)?;
 
         // Pivoted Cholesky of K (complete diagonal pivoting) preserves exact zero eigenvalues
-        // for duplicate inputs and avoids artificial jitter.
+        // for duplicate inputs while keeping arbitrarily small positive variance directions.
         let mut l_k = vec![0.0; n * n];
         let mut diag: Vec<f64> = (0..n).map(|i| k_mat[i * n + i]).collect();
         let mut perm: Vec<usize> = (0..n).collect();
-        let tol = 1e-15 * alpha * alpha;
         let mut rank = 0;
         for r in 0..n {
             let mut best_k = r;
@@ -397,7 +396,7 @@ impl GpMarginalModel {
                     best_k = k;
                 }
             }
-            if !(best_d.is_finite() && best_d > tol) {
+            if !(best_d.is_finite() && best_d > 0.0) {
                 break;
             }
             perm.swap(r, best_k);
@@ -406,13 +405,21 @@ impl GpMarginalModel {
             l_k[piv * n + r] = l_rr;
             for k in (r + 1)..n {
                 let i = perm[k];
-                let mut dot = 0.0;
-                for s in 0..r {
-                    dot += l_k[piv * n + s] * l_k[i * n + s];
+                if self.dist(i, piv) == 0.0 {
+                    // Exact duplicate input: share identical Cholesky row and zero residual.
+                    for s in 0..=r {
+                        l_k[i * n + s] = l_k[piv * n + s];
+                    }
+                    diag[i] = 0.0;
+                } else {
+                    let mut dot = 0.0;
+                    for s in 0..r {
+                        dot += l_k[piv * n + s] * l_k[i * n + s];
+                    }
+                    let l_ir = (k_mat[i * n + piv] - dot) / l_rr;
+                    l_k[i * n + r] = l_ir;
+                    diag[i] -= l_ir * l_ir;
                 }
-                let l_ir = (k_mat[i * n + piv] - dot) / l_rr;
-                l_k[i * n + r] = l_ir;
-                diag[i] -= l_ir * l_ir;
             }
             rank = r + 1;
         }
@@ -885,10 +892,6 @@ impl StateSpaceMatern {
                     "RTS predictive covariance is singular for dt > 0 (1 - rho^2 = {one_minus_rho2})"
                 )));
             }
-            let ip00 = 1.0 / (pp00 * one_minus_rho2);
-            let ip01 = -rho / (d0 * d1 * one_minus_rho2);
-            let ip11 = 1.0 / (pp11 * one_minus_rho2);
-
             let [pf00, pf01, pf11] = p_filt[k];
             let [a00, a01, a10, a11] = a_step[k + 1];
 
@@ -898,11 +901,15 @@ impl StateSpaceMatern {
             let c10 = pf01 * a00 + pf11 * a01;
             let c11 = pf01 * a10 + pf11 * a11;
 
-            // G = C * P_pred^{-1}
-            let g00 = c00 * ip00 + c01 * ip01;
-            let g01 = c00 * ip01 + c01 * ip11;
-            let g10 = c10 * ip00 + c11 * ip01;
-            let g11 = c10 * ip01 + c11 * ip11;
+            // Scale-invariant solve G = (C D^{-1}) R^{-1} D^{-1} without forming P_pred^{-1}.
+            let cs00 = c00 / d0;
+            let cs01 = c01 / d1;
+            let cs10 = c10 / d0;
+            let cs11 = c11 / d1;
+            let g00 = ((cs00 - rho * cs01) / d0) / one_minus_rho2;
+            let g01 = ((cs01 - rho * cs00) / d1) / one_minus_rho2;
+            let g10 = ((cs10 - rho * cs11) / d0) / one_minus_rho2;
+            let g11 = ((cs11 - rho * cs10) / d1) / one_minus_rho2;
 
             let dx0 = s_draw[k + 1][0] - m_pred[k + 1][0];
             let dx1 = s_draw[k + 1][1] - m_pred[k + 1][1];
@@ -915,6 +922,20 @@ impl StateSpaceMatern {
             let pb00 = pf00 - (g00 * c00 + g01 * c01);
             let pb01 = pf01 - (g00 * c10 + g01 * c11);
             let pb11 = pf11 - (g10 * c10 + g11 * c11);
+            if !(g00.is_finite()
+                && g01.is_finite()
+                && g10.is_finite()
+                && g11.is_finite()
+                && mu[0].is_finite()
+                && mu[1].is_finite()
+                && pb00.is_finite()
+                && pb01.is_finite()
+                && pb11.is_finite())
+            {
+                return Err(IrError::NotPositiveDefinite(
+                    "RTS backward gain or conditional covariance became non-finite".into(),
+                ));
+            }
 
             s_draw[k] = sample_2d(&mu, &[pb00, pb01, pb11], rng);
         }
@@ -1296,5 +1317,51 @@ mod tests {
             err.is_err(),
             "expected Err on zero innovation variance, got {err:?}"
         );
+    }
+
+    #[test]
+    fn dense_back_sample_preserves_tiny_positive_pivot() {
+        let model = GpMarginalModel::new(
+            vec![0.0, 2e-8],
+            1,
+            vec![0.0, 0.0],
+            GpKernel::SquaredExponential,
+        )
+        .unwrap();
+        let mut rng = Substream::new(
+            0x55_u64,
+            numenomics_core::rng::PhaseDomain::Production,
+            1,
+            0,
+        );
+        let n_draws = 4000;
+        let mut s2 = 0.0;
+        for _ in 0..n_draws {
+            let f = model.back_sample(None, 1.0, 1.0, 1e-5, &mut rng).unwrap();
+            let d = f[0] - f[1];
+            s2 += d * d;
+        }
+        let var_diff = s2 / f64::from(n_draws);
+        assert!(
+            var_diff > 1e-16 && var_diff < 2e-15,
+            "expected Var(f[0]-f[1]) ~ 4.44e-16, got {var_diff:e}"
+        );
+    }
+
+    #[test]
+    fn rts_back_sample_extreme_small_scale_never_returns_inf() {
+        let ss = StateSpaceMatern::new(&[0.0, 1.0], &[0.0, 0.0], GpKernel::Matern32).unwrap();
+        let mut rng = Substream::new(
+            0x56_u64,
+            numenomics_core::rng::PhaseDomain::Production,
+            1,
+            0,
+        );
+        if let Ok(draw) = ss.rts_back_sample(None, 1e-155, 1.0, 1e-155, &mut rng) {
+            assert!(
+                draw.iter().all(|v| v.is_finite()),
+                "returned non-finite draw: {draw:?}"
+            );
+        }
     }
 }
