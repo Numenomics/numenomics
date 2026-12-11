@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 pub use expr::{AffineForm, BinOp, Expr, LocalTape, SlotSource, TNode, UnOp};
 pub(crate) use factor::log_density_from_vals as factor_log_density_from_vals;
-pub use structure::{Coloring, HessianSparsity};
+pub use structure::{Coloring, CrossedPlateStructure, HessianSparsity, PlateFamily};
 
 use crate::error::{IrError, IrResult};
 use crate::interval::Interval;
