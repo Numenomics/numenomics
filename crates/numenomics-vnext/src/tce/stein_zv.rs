@@ -137,9 +137,14 @@ fn passes_stein_guards(
     let mut x_col = vec![0.0_f64; draws.len()];
     let mut q_col = vec![0.0_f64; draws.len()];
     for j in 0..d {
-        for (i, (x, g)) in draws.iter().zip(grads).enumerate() {
-            x_col[i] = x[j];
-            g_col[i] = g[j];
+        for (i, ((x, g), &w)) in draws.iter().zip(grads).zip(weights).enumerate() {
+            if w > 0.0 && w.is_finite() {
+                x_col[i] = x[j];
+                g_col[i] = g[j];
+            } else {
+                x_col[i] = 0.0;
+                g_col[i] = 0.0;
+            }
         }
         let (mg, vg) = weighted_mean_var(&g_col, weights);
         if !mg.is_finite() || !vg.is_finite() {
@@ -155,7 +160,11 @@ fn passes_stein_guards(
             return false;
         }
         for i in 0..draws.len() {
-            q_col[i] = 1.0 + (x_col[i] - mu_j) * g_col[i];
+            if weights[i] > 0.0 && weights[i].is_finite() {
+                q_col[i] = 1.0 + (x_col[i] - mu_j) * g_col[i];
+            } else {
+                q_col[i] = 0.0;
+            }
         }
         let (mq, vq) = weighted_mean_var(&q_col, weights);
         if !mq.is_finite() || !vq.is_finite() {
@@ -330,6 +339,9 @@ fn eval_cv_fold(
     let mut zv_cols = vec![vec![0.0_f64; n]; n_targets];
 
     for i in 0..n {
+        if !(eval_w[i] > 0.0 && eval_w[i].is_finite()) {
+            continue;
+        }
         let x = eval_draws[i];
         let g = eval_grads[i];
         eval_stein_basis(x, g, degree, &mut basis);
@@ -430,7 +442,10 @@ fn fit_pilot_zv_plan(
         let mut val_raw_w: Vec<f64> = Vec::with_capacity(n / k_folds + 1);
 
         for i in 0..n {
-            let w = fit_weights[i].max(0.0);
+            let w = fit_weights[i];
+            if !(w > 0.0 && w.is_finite()) {
+                continue;
+            }
             if i % k_folds == fold {
                 val_x.push(&fit_draws[i]);
                 val_g.push(&fit_grads[i]);
@@ -545,6 +560,9 @@ fn apply_pilot_zv_plan(
         let p_len = if p.degree >= 2 { zv2_basis_len(d) } else { d };
         let mut basis = Vec::with_capacity(p_len);
         for i in 0..n {
+            if !(eval_weights[i] > 0.0 && eval_weights[i].is_finite()) {
+                continue;
+            }
             let x = eval_draws[i];
             let g = eval_grads[i];
             eval_stein_basis(x, g, p.degree, &mut basis);
@@ -567,6 +585,9 @@ fn apply_pilot_zv_plan(
         }
     } else {
         for i in 0..n {
+            if !(eval_weights[i] > 0.0 && eval_weights[i].is_finite()) {
+                continue;
+            }
             let x = eval_draws[i];
             for j in 0..d {
                 cols[j][i] = x[j];
@@ -1036,6 +1057,99 @@ mod tests {
         assert!(
             (cf_mean - 3.0).abs() <= 2.5 * cf_se,
             "crossfit mean {cf_mean} differs from 3.0 by > 2.5 SE ({cf_se})"
+        );
+    }
+
+    #[test]
+    fn zv_stein_rejects_shifted_cauchy_importance_weights() {
+        let mut rng = Substream::new(0x54C4, PhaseDomain::Pilot, 0, 1);
+        let n = 4096usize;
+        let mut draws = Vec::with_capacity(n);
+        let mut grads = Vec::with_capacity(n);
+        let mut log_w = Vec::with_capacity(n);
+        for _ in 0..n {
+            let u = rng.uniform_f64().clamp(1e-12, 1.0 - 1e-12);
+            let x = 50.0 + 50.0 * (std::f64::consts::PI * (u - 0.5)).tan();
+            let log_pi = -(1.0 + x * x).ln();
+            let log_q = -50.0_f64.ln() - (1.0 + ((x - 50.0) / 50.0).powi(2)).ln();
+            draws.push(vec![x]);
+            grads.push(vec![-2.0 * x / (1.0 + x * x)]);
+            log_w.push(log_pi - log_q);
+        }
+        let max_lw = log_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut w: Vec<f64> = log_w.iter().map(|&lw| (lw - max_lw).exp()).collect();
+        let ws: f64 = w.iter().sum();
+        for wi in &mut w {
+            *wi /= ws;
+        }
+        let nu = crate::tce::polish::estimate_tail_nu_weighted(&draws, &w);
+        assert!(
+            nu <= 2.0,
+            "weighted Hill nu on Cauchy(0,1) via Cauchy(50,50) must be <= 2.0, got {nu}"
+        );
+        let res = try_zv_stein_weighted(&draws, &grads, &w, kish_ess(&w), Some(0.12), 0.05);
+        assert!(
+            res.is_none(),
+            "Cauchy(0,1) sampled through Cauchy(50,50) must be rejected by mean-ZV admissibility"
+        );
+    }
+
+    #[test]
+    fn zv_stein_skips_zero_weight_nan_score_rows() {
+        let mut rng = Substream::new(0x58A8, PhaseDomain::Pilot, 0, 2);
+        let sample_gamma3 = |rng: &mut Substream| -> f64 {
+            let mut s = 0.0;
+            for _ in 0..3 {
+                let u = rng.uniform_f64().clamp(1e-12, 1.0 - 1e-12);
+                s += -u.ln();
+            }
+            s
+        };
+        let n_fit = 512usize;
+        let mut fit = Vec::with_capacity(n_fit + 1);
+        let mut fg = Vec::with_capacity(n_fit + 1);
+        let mut fw = vec![1.0 / n_fit as f64; n_fit];
+        for _ in 0..n_fit {
+            let v = sample_gamma3(&mut rng);
+            fit.push(vec![v]);
+            fg.push(vec![2.0 / v - 1.0]);
+        }
+        // Append an outside-support zero-weight row with NaN score to pilot too.
+        fit.push(vec![-1.0]);
+        fg.push(vec![f64::NAN]);
+        fw.push(0.0);
+
+        let n_eval = 64usize;
+        let mut eval = Vec::with_capacity(n_eval + 1);
+        let mut eg = Vec::with_capacity(n_eval + 1);
+        let mut ew = vec![1.0 / n_eval as f64; n_eval];
+        for _ in 0..n_eval {
+            let v = sample_gamma3(&mut rng);
+            eval.push(vec![v]);
+            eg.push(vec![2.0 / v - 1.0]);
+        }
+        eval.push(vec![-1.0]);
+        eg.push(vec![f64::NAN]);
+        ew.push(0.0);
+
+        let res = fit_and_apply_zv_split(
+            &fit,
+            &fg,
+            &fw,
+            n_fit as f64,
+            &eval,
+            &eg,
+            &ew,
+            n_eval as f64,
+            None,
+            0.05,
+        )
+        .expect("valid Gamma fold with zero-weight NaN row should succeed");
+        assert!(
+            res.mean[0].is_finite() && res.var[0].is_finite(),
+            "zero-weight NaN row poisoned output: mean={:?}, var={:?}",
+            res.mean,
+            res.var
         );
     }
 }

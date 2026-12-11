@@ -328,19 +328,31 @@ pub(crate) fn estimate_tail_nu_weighted(cloud: &[Vec<f64>], weights: &[f64]) -> 
         return 3.0;
     }
     let mut med = vec![0.0_f64; d];
-    let mut col = Vec::with_capacity(n_pts);
+    let mut col: Vec<(f64, f64)> = Vec::with_capacity(n_pts);
     for j in 0..d {
         col.clear();
+        let mut total_w = 0.0_f64;
         for (x, &w) in cloud.iter().zip(weights) {
             if w > 0.0 && w.is_finite() && x.len() == d && x[j].is_finite() {
-                col.push(x[j]);
+                col.push((x[j], w));
+                total_w += w;
             }
         }
-        if col.is_empty() {
+        if col.is_empty() || !(total_w > 0.0 && total_w.is_finite()) {
             return 3.0;
         }
-        col.sort_by(f64::total_cmp);
-        med[j] = col[col.len() / 2];
+        col.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let half_w = 0.5 * total_w;
+        let mut cum = 0.0_f64;
+        let mut wmed = col.last().unwrap().0;
+        for &(val, w) in &col {
+            cum += w;
+            if cum >= half_w {
+                wmed = val;
+                break;
+            }
+        }
+        med[j] = wmed;
     }
 
     let mut pairs: Vec<(f64, f64)> = cloud
