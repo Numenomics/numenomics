@@ -22,6 +22,18 @@
 //!   Rao–Blackwellized moments); [`crate::laws::should_use_block_sir`] moves blocks whose
 //!   SIR work exceeds their HMC work into the HMC set.
 //! * **Sampler B**: joint HMC on `(phi, eps)` (every block in the HMC set).
+//! * **Pseudo-marginal ASIS** ([`run_ilt_pm_asis`], opt-in): an exact
+//!   Andrieu–Roberts (2009) pseudo-marginal MH kernel on the hyperparameters
+//!   `phi` alone, using the unbiased block normalizers
+//!   `exp(sum_j log_evidence_est_j)` already produced by every Block CSIR sweep
+//!   (`BlockCsirResult::log_evidence_est`), composed with the conditional
+//!   `phi | eps` HMC kernel above — Yu–Meng (2011) ASIS interweaving. The
+//!   accepted `log_z_est` is stored on the chain state and is the denominator
+//!   of every subsequent PM acceptance ratio until the conditional CSIR sweep
+//!   at the (possibly moved) `phi` refreshes it as its own by-product; it is
+//!   never re-estimated inside a PM ratio. Particle counts are sized by the
+//!   Pitt–dos Santos–Giordani variance cap [`pseudo_marginal_log_z_var_cap`]
+//!   from the measured `Var(log Z_hat)` ([`PmAsisConfig`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -33,7 +45,10 @@ use numenomics_sbi::{ExternalProposalAdapter, ProposalContext, SbiError, block_c
 use serde::{Deserialize, Serialize};
 
 use crate::error::VNextError;
-use crate::laws::{optimal_sir_k_with_cache, should_use_block_sir, target_rhat};
+use crate::laws::{
+    optimal_sir_k_with_cache, pseudo_marginal_log_z_var_cap, pseudo_marginal_required_particles,
+    should_use_block_sir, target_rhat,
+};
 use crate::linalg;
 use crate::num::{bulk_ess, split_rhat, van_der_corput};
 use crate::par::par_map;
@@ -76,6 +91,16 @@ pub struct IltStructure {
     pub blocks: Vec<LocalBlock>,
     /// Structural cost of one full gradient (sum of coordinate-factor incidences).
     pub grad_cost: f64,
+    /// Subgraph of the factors touching no local coordinate (global-only factors:
+    /// hyperparameter priors and other `phi`-only terms). Its log-density is the
+    /// exact part `g(phi)` of the collapsed marginal
+    /// `pi_marg(phi) ∝ exp(g(phi)) · prod_j Z_j(phi)` used by the PM-ASIS kernel.
+    pub global_only: Arc<FactorGraph>,
+    /// `true` iff every factor touches locals of at most one block, so the full
+    /// density factorizes exactly as `exp(g(phi)) · prod_j f_j(x_j | phi)` and
+    /// the product of per-block unbiased normalizers is an unbiased estimator
+    /// of the collapsed normalizer. Cross-block factors disable PM-ASIS.
+    pub pm_eligible: bool,
 }
 
 fn subgraph(g: &FactorGraph, factors: &[usize]) -> Result<FactorGraph, VNextError> {
@@ -135,11 +160,41 @@ impl IltStructure {
             .map(|c| graph.factors_of_coord(c).len() as f64)
             .sum::<f64>()
             .max(1.0);
+        // Global-only factors (exact part of the collapsed marginal) and the
+        // PM-eligibility factorization check (no factor spans two blocks).
+        let block_of_local: Vec<Option<usize>> = {
+            let mut m = vec![None; d];
+            for (bi, b) in blocks.iter().enumerate() {
+                for &c in &b.coords {
+                    m[c] = Some(bi);
+                }
+            }
+            m
+        };
+        let mut pm_eligible = true;
+        let mut global_factors: Vec<usize> = Vec::new();
+        for fi in 0..graph.factors().len() {
+            let mut touched: Vec<usize> = graph.factors()[fi]
+                .scope
+                .iter()
+                .filter_map(|&c| block_of_local[c])
+                .collect();
+            touched.sort_unstable();
+            touched.dedup();
+            if touched.len() > 1 {
+                pm_eligible = false;
+            } else if touched.is_empty() {
+                global_factors.push(fi);
+            }
+        }
+        let global_only = Arc::new(subgraph(&graph, &global_factors)?);
         Ok(Self {
             graph,
             globals,
             blocks,
             grad_cost,
+            global_only,
+            pm_eligible,
         })
     }
 
@@ -693,6 +748,212 @@ impl Potential for Pullback<'_> {
     }
 }
 
+/// Exact collapsed part `log g(phi)` at fixed `eps_H`: log-density of the
+/// global-only factors plus the HMC blocks' factors at
+/// `x_H(phi, eps_H)`, plus `sum_H log det S_H(phi)` — i.e. the exact density
+/// of `(phi, eps_H)` after the CSIR blocks are integrated out. CSIR locals in
+/// `theta_template` are irrelevant (PM eligibility: no factor spans blocks).
+fn pm_log_g(
+    s: &IltStructure,
+    anchors: &[Anchor],
+    theta_template: &[f64],
+    phi: &[f64],
+    eps: &[Vec<f64>],
+    hmc_blocks: &[usize],
+) -> f64 {
+    let mut th = theta_template.to_vec();
+    for (k, &c) in s.globals.iter().enumerate() {
+        th[c] = phi[k];
+    }
+    let mut lp = sanitize(&s.global_only.eval_log_density(&th));
+    if !lp.is_finite() {
+        return lp;
+    }
+    for &i in hmc_blocks {
+        let sc = anchors[i].scales(phi);
+        let (x, _) = anchors[i].x_of(phi, &eps[i], &sc);
+        for (k, &c) in s.blocks[i].coords.iter().enumerate() {
+            th[c] = x[k];
+            lp += sc[k].ln();
+        }
+        lp += sanitize(&s.blocks[i].graph.eval_log_density(&th));
+        if !lp.is_finite() {
+            return lp;
+        }
+    }
+    lp
+}
+
+/// Fresh unbiased `sum_j log Z_hat_j(phi)` at `phi` from `pm_ks[j]` Block CSIR
+/// candidates per block (evidence from the fresh draws only, exactly the
+/// `log_evidence_est` of [`block_csir_step`]). Independent per block, so
+/// `exp(sum_j log Z_hat_j)` is unbiased for `prod_j Z_j(phi)`. Returns `None`
+/// if any block estimate fails (the PM step is then skipped, never biased).
+#[allow(clippy::too_many_arguments)]
+fn pm_estimate_log_z(
+    s: &IltStructure,
+    anchors: &[Anchor],
+    theta: &[f64],
+    phi: &[f64],
+    pm_ks: &[usize],
+    in_hmc: &[bool],
+    scratch: &mut [f64],
+    mut block_rng: impl FnMut(usize) -> Substream,
+) -> Option<f64> {
+    for (k, &c) in s.globals.iter().enumerate() {
+        scratch[c] = phi[k];
+    }
+    let sc = scales_at(anchors, phi);
+    let mut total = 0.0_f64;
+    for i in 0..s.blocks.len() {
+        if in_hmc[i] {
+            continue;
+        }
+        let b = &s.blocks[i];
+        let a = &anchors[i];
+        let mean = a.predict(phi);
+        let prop = BlockT(StudentTProposal::new(
+            GaussianProposal::from_chol(mean, a.scaled_chol(&sc[i])),
+            CSIR_PROPOSAL_DOF,
+        ));
+        let incumbent: Vec<f64> = b.coords.iter().map(|&c| theta[c]).collect();
+        let mut brng = block_rng(i);
+        let res = block_csir_step(
+            &incumbent,
+            None,
+            pm_ks[i].max(2),
+            &prop,
+            ProposalContext::block(i, &[], phi),
+            |x| {
+                let v = block_lp(b, scratch, x);
+                Ok(if v.is_finite() {
+                    EvalOutcome::Finite(v)
+                } else {
+                    EvalOutcome::OutsideSupport
+                })
+            },
+            &mut brng,
+        )
+        .ok()?;
+        if !res.log_evidence_est.is_finite() {
+            return None;
+        }
+        total += res.log_evidence_est;
+    }
+    total.is_finite().then_some(total)
+}
+
+/// One PM-ASIS marginal sweep on `phi` (see [`PmMhOutcome`] /
+/// [`pseudo_marginal_mh_step`] for the exactness contract): symmetric Gaussian
+/// random-walk proposal scaled by the metric's global variances and the
+/// optimal-scaling factor `2.38 / sqrt(d_phi)`, acceptance from the stored
+/// `pm_log_z` (initialized once from a fresh estimate when absent, thereafter
+/// only replaced by an accepted proposal's estimate or by the conditional
+/// CSIR sweep's by-product at the current `phi`). Returns `None` (no move)
+/// when PM-ASIS is not eligible for this structure/state.
+#[allow(clippy::too_many_arguments)]
+fn pm_asis_sweep(
+    s: &IltStructure,
+    anchors: &[Anchor],
+    theta: &mut [f64],
+    eps: &mut [Vec<f64>],
+    hmc_blocks: &[usize],
+    incumbent_lp: &mut [Option<f64>],
+    pm_log_z: &mut Option<f64>,
+    pm_ks: &[usize],
+    metric: &Metric,
+    rng: &mut Substream,
+    block_rng: &dyn Fn(usize, u64) -> Substream,
+) -> Option<PmMhOutcome> {
+    let dp = s.globals.len();
+    let nb = s.blocks.len();
+    if dp == 0 || nb == 0 || !s.pm_eligible {
+        return None;
+    }
+    let mut in_hmc = vec![false; nb];
+    for &i in hmc_blocks {
+        in_hmc[i] = true;
+    }
+    let phi_cur: Vec<f64> = s.globals.iter().map(|&c| theta[c]).collect();
+    let mut scratch = theta.to_vec();
+    // Initialize the extended state once if no stored estimate exists yet.
+    if pm_log_z.is_none() {
+        let init = pm_estimate_log_z(
+            s,
+            anchors,
+            theta,
+            &phi_cur,
+            pm_ks,
+            &in_hmc,
+            &mut scratch,
+            |i| block_rng(i, 0),
+        )?;
+        *pm_log_z = Some(init);
+    }
+    let log_z_cur = (*pm_log_z)?;
+    let log_g_cur = pm_log_g(s, anchors, theta, &phi_cur, eps, hmc_blocks);
+    if !log_g_cur.is_finite() {
+        return None;
+    }
+    let gvars = metric.diag_variances();
+    let scale = 2.38 / (dp as f64).sqrt();
+    let proposal: Vec<f64> = phi_cur
+        .iter()
+        .enumerate()
+        .map(|(k, &p)| {
+            let v = gvars.get(k).copied().unwrap_or(1.0);
+            let sd = if v.is_finite() && v > 0.0 {
+                scale * v.sqrt()
+            } else {
+                scale
+            };
+            p + sd * rng.normal_f64()
+        })
+        .collect();
+    let scratch_cell = std::cell::RefCell::new(scratch);
+    let theta_snapshot: Vec<f64> = theta.to_owned();
+    let estimate = |phi_prop: &[f64]| -> f64 {
+        let mut sr = scratch_cell.borrow_mut();
+        pm_estimate_log_z(
+            s,
+            anchors,
+            &theta_snapshot,
+            phi_prop,
+            pm_ks,
+            &in_hmc,
+            &mut sr,
+            |i| block_rng(i, 1),
+        )
+        .unwrap_or(f64::NEG_INFINITY)
+    };
+    let eps_snapshot: Vec<Vec<f64>> = eps.to_vec();
+    let log_g = |phi: &[f64]| pm_log_g(s, anchors, &theta_snapshot, phi, &eps_snapshot, hmc_blocks);
+    let outcome = pseudo_marginal_mh_step(
+        &phi_cur,
+        log_z_cur,
+        &log_g,
+        estimate,
+        &proposal,
+        0.0,
+        rng.uniform_f64(),
+    );
+    if outcome.accepted {
+        for (k, &c) in s.globals.iter().enumerate() {
+            theta[c] = outcome.phi[k];
+        }
+        *pm_log_z = Some(outcome.log_z_est);
+        for slot in incumbent_lp.iter_mut() {
+            *slot = None;
+        }
+        let sc = scales_at(anchors, &outcome.phi);
+        for i in 0..nb {
+            let x: Vec<f64> = s.blocks[i].coords.iter().map(|&c| theta[c]).collect();
+            eps[i] = anchors[i].eps_of(&outcome.phi, &x, &sc[i]);
+        }
+    }
+    Some(outcome)
+}
+
 /// Student-t block proposal (anchor-centred), as an `ExternalProposalAdapter`.
 struct BlockT(StudentTProposal);
 
@@ -719,6 +980,139 @@ impl ExternalProposalAdapter for BlockT {
 /// Degrees of freedom of the CSIR Student-t proposal: `nu = 3`, the smallest integer with
 /// finite proposal variance (same tail-insurance boundary as the TCE defensive mixture).
 pub const CSIR_PROPOSAL_DOF: f64 = 3.0;
+
+/// Zero-magic-number configuration of the pseudo-marginal ASIS kernel.
+///
+/// The only price is `epsilon` (class `P`): per-block particle counts are
+/// adapted during warmup so the measured total `Var(sum_j log Z_hat_j)` meets
+/// [`pseudo_marginal_log_z_var_cap`] (`2 ln(1 + epsilon)`, split evenly over
+/// blocks), and frozen for production. The `phi` proposal is a symmetric
+/// Gaussian random walk scaled by the HMC metric's global variances and the
+/// optimal-scaling factor `2.38 / sqrt(d_phi)` (Roberts–Gelman–Gilks 1997,
+/// class `T` theorem boundary, not a tuned constant).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PmAsisConfig {
+    /// User price `epsilon`: the PM variance cap is `2 ln(1 + epsilon)`.
+    pub epsilon: f64,
+}
+
+impl PmAsisConfig {
+    /// Config from a required ESS `n_req`: `epsilon = 1 / sqrt(n_req)`, the
+    /// same price that sets `n_req = epsilon^{-2}` in [`crate::laws::UserContract`].
+    pub fn from_n_req(n_req: usize) -> Self {
+        Self {
+            epsilon: 1.0 / (n_req.max(1) as f64).sqrt(),
+        }
+    }
+
+    /// Validate the price.
+    ///
+    /// # Errors
+    /// [`VNextError::InvalidInput`] for a non-positive or non-finite `epsilon`.
+    pub fn validate(&self) -> Result<(), VNextError> {
+        if !(self.epsilon > 0.0) || !self.epsilon.is_finite() {
+            return Err(VNextError::InvalidInput(format!(
+                "pm-asis epsilon must be positive and finite, got {}",
+                self.epsilon
+            )));
+        }
+        Ok(())
+    }
+
+    /// Total `Var(log Z_hat)` cap `2 ln(1 + epsilon)` at this config's price.
+    pub fn log_z_var_cap(self) -> f64 {
+        pseudo_marginal_log_z_var_cap(self.epsilon)
+    }
+
+    /// Per-block particle count meeting the total cap split evenly over blocks,
+    /// from the measured `var_est` of `log Z_hat_j` at `k_curr` particles.
+    fn required_k(self, var_est: f64, k_curr: usize, n_blocks: usize) -> usize {
+        // epsilon_j with 2 ln(1 + eps_j) = cap / n_blocks, i.e.
+        // eps_j = (1 + eps)^{1/n_blocks} - 1: equal split, no free constant.
+        let eps_j = (1.0 + self.epsilon).powf(1.0 / n_blocks.max(1) as f64) - 1.0;
+        pseudo_marginal_required_particles(var_est, k_curr, eps_j).max(2)
+    }
+}
+
+/// Acceptance probability of an exact pseudo-marginal MH step
+/// (Andrieu–Roberts 2009): `min(1, exp(log_alpha))` with
+/// `log_alpha = (log_g' + log_z_hat') - (log_g + log_z_hat_stored) + log q-ratio`.
+/// The stored incumbent estimate is an argument, never recomputed here.
+pub fn pseudo_marginal_accept_prob(
+    log_g_cur: f64,
+    log_z_cur_stored: f64,
+    log_g_prop: f64,
+    log_z_prop: f64,
+    log_q_ratio: f64,
+) -> f64 {
+    let log_alpha = (log_g_prop + log_z_prop) - (log_g_cur + log_z_cur_stored) + log_q_ratio;
+    if log_alpha >= 0.0 {
+        1.0
+    } else {
+        log_alpha.exp()
+    }
+}
+
+/// Outcome of one [`pseudo_marginal_mh_step`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmMhOutcome {
+    /// `true` iff the proposal replaced the incumbent.
+    pub accepted: bool,
+    /// Next `phi` (the proposal on acceptance, the incumbent otherwise).
+    pub phi: Vec<f64>,
+    /// Stored `log Z_hat` of the next state: the proposal's fresh estimate on
+    /// acceptance, the *unchanged* stored incumbent estimate on rejection.
+    pub log_z_est: f64,
+    /// Log acceptance ratio of the step.
+    pub log_alpha: f64,
+}
+
+/// One exact pseudo-marginal MH step on `phi` (Andrieu–Roberts 2009):
+///
+/// * target marginal `pi_marg(phi) ∝ exp(log_g(phi)) · Z(phi)`, where `log_g`
+///   is the exact part (hyperparameter priors / global-only factors) and
+///   `estimate_log_z(phi)` returns `log Z_hat(phi)` for a nonnegative
+///   unbiased estimator, `E[Z_hat(phi) | phi] = Z(phi)`;
+/// * proposal `phi'` is supplied by the caller with MH log-ratio
+///   `log_q_ratio = log q(phi | phi') - log q(phi' | phi)` (`0` for symmetric
+///   proposals);
+/// * the denominator uses the *stored* `log_z_est` of the incumbent — it is
+///   never re-estimated (exact extended-space detailed balance: the chain
+///   state is `(phi, log_z_est)`, Lean `Phase3PseudoMarginalAsis`);
+/// * `u` is a uniform variate; acceptance is `log u < log_alpha`.
+///   On rejection the stored estimate is carried over unchanged.
+pub fn pseudo_marginal_mh_step<F>(
+    phi: &[f64],
+    log_z_est: f64,
+    log_g: &dyn Fn(&[f64]) -> f64,
+    mut estimate_log_z: F,
+    proposal: &[f64],
+    log_q_ratio: f64,
+    u: f64,
+) -> PmMhOutcome
+where
+    F: FnMut(&[f64]) -> f64,
+{
+    let log_z_prop = estimate_log_z(proposal);
+    let log_alpha = (log_g(proposal) + log_z_prop) - (log_g(phi) + log_z_est) + log_q_ratio;
+    let log_u = u.max(f64::MIN_POSITIVE).ln();
+    let accepted = log_u < log_alpha && log_z_prop.is_finite() && log_alpha.is_finite();
+    if accepted {
+        PmMhOutcome {
+            accepted: true,
+            phi: proposal.to_vec(),
+            log_z_est: log_z_prop,
+            log_alpha,
+        }
+    } else {
+        PmMhOutcome {
+            accepted: false,
+            phi: phi.to_vec(),
+            log_z_est,
+            log_alpha,
+        }
+    }
+}
 
 /// ILT configuration.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -771,6 +1165,16 @@ pub struct IltOutput {
     pub hmc_blocks: Vec<usize>,
     /// Mean CSIR fresh-acceptance rate.
     pub csir_accept: f64,
+    /// Mean pseudo-marginal acceptance rate (`0` when PM-ASIS is disabled).
+    pub pm_accept: f64,
+    /// Number of production PM-ASIS attempts (`0` when disabled).
+    pub pm_attempts: usize,
+    /// Estimated total `Var(sum_j log Z_hat_j)` at the frozen production
+    /// particle counts (`NaN` when PM-ASIS is disabled). Compare against
+    /// [`pseudo_marginal_log_z_var_cap`] at the config epsilon.
+    pub pm_log_z_var: f64,
+    /// Frozen per-block PM particle counts `K_j^PM` (empty when disabled).
+    pub pm_k_per_block: Vec<usize>,
 }
 
 impl IltOutput {
@@ -788,6 +1192,8 @@ struct ChainRun {
     acc: f64,
     csir_acc: f64,
     csir_n: usize,
+    pm_acc: f64,
+    pm_n: usize,
 }
 
 /// Resumable state of one ILT chain: warmup and any number of production batches are
@@ -810,6 +1216,21 @@ struct ChainState<'a> {
     /// Valid whenever `phi` did not change (e.g. HMC rejected the proposal); in production
     /// it only saves re-evaluating the incumbent at the frozen `K_i`.
     incumbent_lp: Vec<Option<f64>>,
+    /// PM-ASIS config when the marginal `phi` kernel is enabled.
+    pm_cfg: Option<PmAsisConfig>,
+    /// Stored accepted `sum_j log Z_hat_j` at the current `phi` (extended-space
+    /// state of the PM kernel). Set by the conditional CSIR sweep's fresh-draw
+    /// evidence at the current `phi`, or by an accepted PM proposal; never
+    /// re-estimated inside a PM acceptance ratio.
+    pm_log_z: Option<f64>,
+    /// Per-block PM particle counts: adapted in warmup from the measured
+    /// `Var(log Z_hat_j)` by the Pitt et al. cap law, frozen for production.
+    pm_ks: Vec<usize>,
+    /// Welford running moments of per-block `log_evidence_est` (warmup only):
+    /// mean, M2, count — the source of the measured `Var(log Z_hat_j)`.
+    pm_ev_mean: Vec<f64>,
+    pm_ev_m2: Vec<f64>,
+    pm_ev_n: Vec<f64>,
     da: DualAveraging,
     metric: Metric,
     warm_u: Vec<Vec<f64>>,
@@ -842,6 +1263,7 @@ impl<'a> ChainState<'a> {
         cfg: &'a IltConfig,
         init_global_var: Option<Vec<f64>>,
         chain: usize,
+        pm_cfg: Option<PmAsisConfig>,
     ) -> Result<Self, VNextError> {
         let d = s.dim();
         let nb = s.blocks.len();
@@ -896,6 +1318,12 @@ impl<'a> ChainState<'a> {
             chi2: vec![1.0; nb],
             ks: vec![2usize; nb],
             incumbent_lp: vec![None; nb],
+            pm_cfg,
+            pm_log_z: None,
+            pm_ks: vec![2usize; nb],
+            pm_ev_mean: vec![0.0; nb],
+            pm_ev_m2: vec![0.0; nb],
+            pm_ev_n: vec![0.0; nb],
             da: DualAveraging::new(1.0 / (du.max(1) as f64).powf(0.25), HMC_OPTIMAL_ACCEPT),
             metric: init_metric,
             warm_u: Vec::new(),
@@ -909,6 +1337,8 @@ impl<'a> ChainState<'a> {
                 acc: 0.0,
                 csir_acc: 0.0,
                 csir_n: 0,
+                pm_acc: 0.0,
+                pm_n: 0,
             },
         })
     }
@@ -929,6 +1359,12 @@ impl<'a> ChainState<'a> {
             chi2,
             ks,
             incumbent_lp,
+            pm_cfg,
+            pm_log_z,
+            pm_ks,
+            pm_ev_mean,
+            pm_ev_m2,
+            pm_ev_n,
             da,
             metric,
             warm_u,
@@ -998,6 +1434,48 @@ impl<'a> ChainState<'a> {
                     eps[i] = anchors[i].eps_of(&phi, &x_of(theta, i), &sc[i]);
                 }
                 *da = DualAveraging::new(da.eps(), HMC_OPTIMAL_ACCEPT);
+                // Anchors (hence estimator proposals) changed: drop the stored
+                // PM estimate so the extended state re-initializes under the
+                // new anchors (warmup adaptation only).
+                *pm_log_z = None;
+            }
+            // 0. PM-ASIS marginal sweep on phi (opt-in): exact pseudo-marginal
+            // MH against the stored log_z_est, composed with the conditional
+            // kernels below (Yu–Meng ASIS interweaving).
+            if pm_cfg.is_some() {
+                let mut pm_rng = sampling::stream(
+                    cfg.seed,
+                    phase,
+                    ((*chain as u64) << 32) + nb as u64,
+                    StreamTag::Csir,
+                    (it as u64) * 2,
+                );
+                let block_rng = |i: usize, sub: u64| {
+                    sampling::stream(
+                        cfg.seed,
+                        phase,
+                        ((*chain as u64) << 32) + nb as u64 + i as u64,
+                        StreamTag::Csir,
+                        (it as u64) * 2 + sub,
+                    )
+                };
+                if let Some(outcome) = pm_asis_sweep(
+                    s,
+                    anchors,
+                    theta,
+                    eps,
+                    hmc_blocks,
+                    incumbent_lp,
+                    pm_log_z,
+                    pm_ks,
+                    metric,
+                    &mut pm_rng,
+                    &block_rng,
+                ) && prod
+                {
+                    out.pm_n += 1;
+                    out.pm_acc += f64::from(outcome.accepted);
+                }
             }
             // 1. HMC on u = (phi, eps_H).
             let pot = Pullback::new(s, anchors, eps, hmc_blocks);
@@ -1065,6 +1543,9 @@ impl<'a> ChainState<'a> {
                 in_hmc[i] = true;
             }
             let mut th_scratch = theta.clone();
+            // Fresh-draw block evidence of this sweep: becomes the stored PM
+            // denominator at the current phi (conditional-kernel by-product).
+            let mut pm_evidence: Vec<Option<f64>> = vec![None; nb];
             for i in 0..nb {
                 if in_hmc[i] {
                     continue;
@@ -1119,6 +1600,22 @@ impl<'a> ChainState<'a> {
                         // Exponential smoothing over iterations (running estimate of chi^2_i).
                         chi2[i] = 0.9 * chi2[i] + 0.1 * r.chi2_hat;
                     }
+                    if r.log_evidence_est.is_finite() {
+                        pm_evidence[i] = Some(r.log_evidence_est);
+                        // Warmup only: Welford variance of log Z_hat_j sizes the
+                        // frozen production PM particle count by the variance-cap law.
+                        if !prod && let Some(pmcfg) = pm_cfg.as_ref() {
+                            pm_ev_n[i] += 1.0;
+                            let delta = r.log_evidence_est - pm_ev_mean[i];
+                            pm_ev_mean[i] += delta / pm_ev_n[i];
+                            let delta2 = r.log_evidence_est - pm_ev_mean[i];
+                            pm_ev_m2[i] += delta * delta2;
+                            if pm_ev_n[i] >= 2.0 {
+                                let var_j = pm_ev_m2[i] / (pm_ev_n[i] - 1.0);
+                                pm_ks[i] = pmcfg.required_k(var_j, (ks[i] - 1).max(1), nb);
+                            }
+                        }
+                    }
                     incumbent_lp[i] = r.next_log_target;
                     for (k, &c) in b.coords.iter().enumerate() {
                         theta[c] = r.next_state[k];
@@ -1134,6 +1631,18 @@ impl<'a> ChainState<'a> {
                 // written need not be the accepted one).
                 for &c in &b.coords {
                     th_scratch[c] = theta[c];
+                }
+            }
+            // Refresh the stored PM denominator from this sweep's fresh-draw
+            // evidence at the current phi (the conditional kernel's by-product;
+            // the PM kernel itself never re-estimates its denominator).
+            if pm_cfg.is_some() {
+                let csir_evidence: Vec<f64> = (0..nb)
+                    .filter(|i| !hmc_blocks.contains(i))
+                    .filter_map(|i| pm_evidence[i])
+                    .collect();
+                if csir_evidence.len() == nb - hmc_blocks.len() {
+                    *pm_log_z = Some(csir_evidence.iter().sum());
                 }
             }
             if prod {
@@ -1184,6 +1693,51 @@ pub fn run_ilt_with_metric(
     cfg: &IltConfig,
     init_global_var: Option<&[f64]>,
 ) -> Result<IltOutput, VNextError> {
+    run_ilt_inner(s, inits, cfg, init_global_var, None)
+}
+
+/// Run ILT with the exact pseudo-marginal ASIS marginal `phi` kernel composed
+/// with the conditional `phi | eps` kernel (opt-in; [`PmAsisConfig`] prices
+/// the `Var(log Z_hat)` cap). The marginal kernel integrates out the CSIR
+/// blocks and holds HMC blocks' `eps` fixed (their exact pulled-back factor
+/// enters `g(phi)`); it falls back to the conditional kernel alone on
+/// structures that are not PM-eligible (cross-block factors).
+///
+/// # Errors
+/// Propagates anchor / factorization failures and invalid PM prices.
+pub fn run_ilt_pm_asis(
+    s: &IltStructure,
+    inits: &[Vec<f64>],
+    cfg: &IltConfig,
+    pm_cfg: PmAsisConfig,
+) -> Result<IltOutput, VNextError> {
+    run_ilt_inner(s, inits, cfg, None, Some(pm_cfg))
+}
+
+/// [`run_ilt_pm_asis`] with an optional pre-trained diagonal global metric.
+///
+/// # Errors
+/// Propagates anchor / factorization failures and invalid PM prices.
+pub fn run_ilt_with_metric_pm_asis(
+    s: &IltStructure,
+    inits: &[Vec<f64>],
+    cfg: &IltConfig,
+    init_global_var: Option<&[f64]>,
+    pm_cfg: PmAsisConfig,
+) -> Result<IltOutput, VNextError> {
+    run_ilt_inner(s, inits, cfg, init_global_var, Some(pm_cfg))
+}
+
+fn run_ilt_inner(
+    s: &IltStructure,
+    inits: &[Vec<f64>],
+    cfg: &IltConfig,
+    init_global_var: Option<&[f64]>,
+    pm_cfg: Option<PmAsisConfig>,
+) -> Result<IltOutput, VNextError> {
+    if let Some(pmcfg) = &pm_cfg {
+        pmcfg.validate()?;
+    }
     if inits.is_empty() {
         return Err(VNextError::InvalidInput(
             "ILT needs an initial point".into(),
@@ -1191,7 +1745,7 @@ pub fn run_ilt_with_metric(
     }
     let init_var = init_global_var.map(<[f64]>::to_vec);
     let states: Vec<Result<ChainState<'_>, VNextError>> = par_map(cfg.chains.max(1), |c| {
-        ChainState::new(s, &inits[c % inits.len()], cfg, init_var.clone(), c)
+        ChainState::new(s, &inits[c % inits.len()], cfg, init_var.clone(), c, pm_cfg)
     });
     let states: Vec<Mutex<ChainState<'_>>> = states
         .into_iter()
@@ -1316,6 +1870,29 @@ pub fn run_ilt_with_metric(
         }
     }
     let csir_n: usize = states.iter().map(|r| r.out.csir_n).sum();
+    let pm_n: usize = states.iter().map(|r| r.out.pm_n).sum();
+    // Total Var(sum_j log Z_hat_j) at the frozen production K_j^PM, rescaled
+    // from the warmup Welford variances measured at (K_j - 1) fresh draws.
+    let pm_log_z_var = if pm_cfg.is_some() {
+        let st0 = &states[0];
+        (0..st0.pm_ev_n.len())
+            .map(|i| {
+                if st0.pm_ev_n[i] >= 2.0 {
+                    let var_meas = st0.pm_ev_m2[i] / (st0.pm_ev_n[i] - 1.0);
+                    var_meas * (st0.ks[i] - 1).max(1) as f64 / (st0.pm_ks[i] - 1).max(1) as f64
+                } else {
+                    0.0
+                }
+            })
+            .sum()
+    } else {
+        f64::NAN
+    };
+    let pm_k_per_block = if pm_cfg.is_some() {
+        states[0].pm_ks.clone()
+    } else {
+        Vec::new()
+    };
     Ok(IltOutput {
         globals: s.globals.clone(),
         rb_mean,
@@ -1329,6 +1906,10 @@ pub fn run_ilt_with_metric(
         k_per_block: states[0].ks.clone(),
         hmc_blocks: states[0].hmc_blocks.clone(),
         csir_accept: states.iter().map(|r| r.out.csir_acc).sum::<f64>() / csir_n.max(1) as f64,
+        pm_accept: states.iter().map(|r| r.out.pm_acc).sum::<f64>() / pm_n.max(1) as f64,
+        pm_attempts: pm_n,
+        pm_log_z_var,
+        pm_k_per_block,
         chains: states.into_iter().map(|r| r.out.draws).collect(),
     })
 }
@@ -1389,7 +1970,7 @@ mod tests {
             seed: 14,
         };
         let init = vec![0.0; s.dim()];
-        let mut st = ChainState::new(&s, &init, &cfg, None, 0).unwrap();
+        let mut st = ChainState::new(&s, &init, &cfg, None, 0, None).unwrap();
         st.advance(cfg.n_warmup);
         let frozen = st.ks.clone();
         let csir_blocks = (0..s.blocks.len())
@@ -1401,5 +1982,305 @@ mod tests {
         }
         assert_eq!(st.out.draws.len(), cfg.n_draws);
         assert_eq!(st.out.csir_n, csir_blocks * cfg.n_draws);
+    }
+
+    // ---- T1 three-schools-unequal (memo §9): J=3, n=(2000,40,4), sigma=10,
+    // ybar=(2.05,-0.9,2.6), mu~N(0,5^2), tau~half-t3(2.5). Quadrature truth:
+    // mu 1.1915 +/- 1.5322, tau 1.9067 +/- 1.5035.
+
+    const T1_N: [f64; 3] = [2000.0, 40.0, 4.0];
+    const T1_YBAR: [f64; 3] = [2.05, -0.9, 2.6];
+    const T1_SIGMA2: f64 = 100.0;
+
+    struct TestRng {
+        state: u64,
+        spare: Option<f64>,
+    }
+
+    impl TestRng {
+        fn new(seed: u64) -> Self {
+            Self {
+                state: seed | 1,
+                spare: None,
+            }
+        }
+        fn uniform(&mut self) -> f64 {
+            // splitmix64
+            self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            ((z >> 11) as f64) / ((1u64 << 53) as f64)
+        }
+        fn normal(&mut self) -> f64 {
+            if let Some(v) = self.spare.take() {
+                return v;
+            }
+            let u1 = self.uniform().max(1e-300);
+            let u2 = self.uniform();
+            let r = (-2.0 * u1.ln()).sqrt();
+            let th = 2.0 * core::f64::consts::PI * u2;
+            self.spare = Some(r * th.sin());
+            r * th.cos()
+        }
+    }
+
+    fn log_norm_pdf(x: f64, mean: f64, var: f64) -> f64 {
+        -0.5 * ((x - mean) * (x - mean) / var + var.ln() + (2.0 * core::f64::consts::PI).ln())
+    }
+
+    /// Exact part: mu prior + half-t3 tau prior + log-tau Jacobian, phi=(mu, log tau).
+    fn t1_log_g(phi: &[f64]) -> f64 {
+        let tau = phi[1].exp();
+        log_norm_pdf(phi[0], 0.0, 25.0) - 2.0 * (1.0 + tau * tau / (3.0 * 6.25)).ln() + phi[1]
+    }
+
+    /// Unbiased `log Z_hat(phi) = sum_j log Z_hat_j`: per block, K draws from
+    /// the inflated prior proposal `N(mu, (2 tau)^2)`, IS weights of the exact
+    /// block density, log-mean-weight. `E[exp(log Z_hat_j)] = Z_j(phi)`.
+    fn t1_estimate_log_z(phi: &[f64], rng: &mut TestRng, k: usize) -> f64 {
+        let (mu, tau) = (phi[0], phi[1].exp());
+        let prop_sd = 2.0 * tau;
+        let mut total = 0.0;
+        for j in 0..3 {
+            let s2 = T1_SIGMA2 / T1_N[j];
+            let mut lws = Vec::with_capacity(k);
+            for _ in 0..k {
+                let x = mu + prop_sd * rng.normal();
+                let log_f = log_norm_pdf(x, mu, tau * tau) + log_norm_pdf(T1_YBAR[j], x, s2);
+                let log_q = log_norm_pdf(x, mu, prop_sd * prop_sd);
+                lws.push(log_f - log_q);
+            }
+            let mx = lws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mean_w: f64 = lws.iter().map(|w| (w - mx).exp()).sum::<f64>() / k as f64;
+            total += mx + mean_w.ln();
+        }
+        total
+    }
+
+    fn t1_theta_draw(phi: &[f64], rng: &mut TestRng) -> [f64; 3] {
+        let (mu, tau2) = (phi[0], phi[1].exp().powi(2));
+        let mut th = [0.0; 3];
+        for j in 0..3 {
+            let py = T1_N[j] / T1_SIGMA2;
+            let pt = 1.0 / tau2;
+            let var = 1.0 / (pt + py);
+            let mean = (mu * pt + T1_YBAR[j] * py) * var;
+            th[j] = mean + var.sqrt() * rng.normal();
+        }
+        th
+    }
+
+    /// Conditional log density of phi given theta (up to const): priors+jac+prod_j N(theta_j; mu, tau^2).
+    fn t1_cond_logp(phi: &[f64], theta: &[f64; 3]) -> f64 {
+        let tau2 = phi[1].exp().powi(2);
+        let mut lp = t1_log_g(phi);
+        for &t in theta {
+            lp += log_norm_pdf(t, phi[0], tau2);
+        }
+        lp
+    }
+
+    fn t1_conditional_step(phi: &mut [f64; 2], theta: &[f64; 3], rng: &mut TestRng) {
+        let prop = [phi[0] + 0.18 * rng.normal(), phi[1] + 0.12 * rng.normal()];
+        if rng.uniform().ln() < t1_cond_logp(&prop, theta) - t1_cond_logp(phi, theta) {
+            *phi = prop;
+        }
+    }
+
+    /// Run the T1 chain: `asis=true` interleaves the exact PM marginal phi move
+    /// (stored log_z denominator) with the conditional phi|theta move;
+    /// `asis=false` is the conditional-only phi|theta kernel. Theta is always
+    /// refreshed from its exact conditional. Returns (mu trace, log-tau trace, tau trace).
+    fn run_t1(asis: bool, iters: usize, burn: usize, seed: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let mut rng = TestRng::new(seed);
+        let mut phi = [0.0_f64, 0.0];
+        let mut theta = t1_theta_draw(&phi, &mut rng);
+        let mut log_z = t1_estimate_log_z(&phi, &mut rng, 24);
+        let (mut mus, mut lts, mut taus) = (Vec::new(), Vec::new(), Vec::new());
+        for it in 0..iters {
+            if asis {
+                let prop = [phi[0] + 0.55 * rng.normal(), phi[1] + 0.38 * rng.normal()];
+                let u = rng.uniform();
+                let out = pseudo_marginal_mh_step(
+                    &phi,
+                    log_z,
+                    &|p: &[f64]| t1_log_g(p),
+                    |p: &[f64]| t1_estimate_log_z(p, &mut rng, 24),
+                    &prop,
+                    0.0,
+                    u,
+                );
+                phi = [out.phi[0], out.phi[1]];
+                log_z = out.log_z_est;
+                theta = t1_theta_draw(&phi, &mut rng);
+            }
+            t1_conditional_step(&mut phi, &theta, &mut rng);
+            theta = t1_theta_draw(&phi, &mut rng);
+            if it >= burn {
+                mus.push(phi[0]);
+                lts.push(phi[1]);
+                taus.push(phi[1].exp());
+            }
+        }
+        (mus, lts, taus)
+    }
+
+    /// Exact T1 moments by 1-D quadrature over log tau with mu integrated out.
+    fn t1_exact_moments() -> (f64, f64, f64, f64) {
+        let (lo, hi, n) = (-9.0_f64, 4.0_f64, 4000_usize);
+        let h = (hi - lo) / n as f64;
+        let (mut sw, mut mu1, mut mu2, mut tau1, mut tau2) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut rows = Vec::with_capacity(n);
+        let mut max_lw = f64::NEG_INFINITY;
+        for i in 0..n {
+            let lt = lo + (i as f64 + 0.5) * h;
+            let tau = lt.exp();
+            let tau2 = tau * tau;
+            let (mut prec, mut slam_y, mut slam_y2, mut slogv) = (1.0 / 25.0, 0.0, 0.0, 0.0);
+            for j in 0..3 {
+                let v = tau2 + T1_SIGMA2 / T1_N[j];
+                let lam = 1.0 / v;
+                prec += lam;
+                slam_y += lam * T1_YBAR[j];
+                slam_y2 += lam * T1_YBAR[j] * T1_YBAR[j];
+                slogv += v.ln();
+            }
+            let var_mu = 1.0 / prec;
+            let mean_mu = var_mu * slam_y;
+            let lw = -2.0 * (1.0 + tau2 / (3.0 * 6.25)).ln() + lt - 0.5 * slogv + 0.5 * var_mu.ln()
+                - 0.5 * (slam_y2 - prec * mean_mu * mean_mu);
+            max_lw = max_lw.max(lw);
+            rows.push((lt, mean_mu, var_mu, lw));
+        }
+        for (lt, mean_mu, var_mu, lw) in rows {
+            let w = (lw - max_lw).exp();
+            sw += w;
+            mu1 += w * mean_mu;
+            mu2 += w * (var_mu + mean_mu * mean_mu);
+            tau1 += w * lt.exp();
+            tau2 += w * lt.exp().powi(2);
+        }
+        let (mu_m, tau_m) = (mu1 / sw, tau1 / sw);
+        (
+            mu_m,
+            (mu2 / sw - mu_m * mu_m).max(0.0).sqrt(),
+            tau_m,
+            (tau2 / sw - tau_m * tau_m).max(0.0).sqrt(),
+        )
+    }
+
+    fn trace_mean_sd(xs: &[f64]) -> (f64, f64) {
+        let m = xs.iter().sum::<f64>() / xs.len().max(1) as f64;
+        let v = xs.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / xs.len().max(1) as f64;
+        (m, v.sqrt())
+    }
+
+    /// (a) Exact marginal pi-invariance of the PM kernel on T1: mean AND
+    /// variance recovery for mu and tau against quadrature truth.
+    #[test]
+    fn pm_asis_recovers_t1_marginal_mean_and_variance() {
+        let (mu_m, mu_sd, tau_m, tau_sd) = t1_exact_moments();
+        let (mus, _, taus) = run_t1(true, 6000, 1000, 0x51_5E_ED);
+        let (cm, csd) = trace_mean_sd(&mus);
+        let (tm, tsd) = trace_mean_sd(&taus);
+        eprintln!("T1 exact mu {mu_m:.4}±{mu_sd:.4} tau {tau_m:.4}±{tau_sd:.4}");
+        eprintln!("T1 PM-ASIS mu {cm:.4}±{csd:.4} tau {tm:.4}±{tsd:.4}");
+        assert!((cm - mu_m).abs() < 0.35, "mu mean {cm} vs exact {mu_m}");
+        assert!(
+            (csd - mu_sd).abs() < 0.30 * mu_sd,
+            "mu sd {csd} vs exact {mu_sd}"
+        );
+        assert!((tm - tau_m).abs() < 0.40, "tau mean {tm} vs exact {tau_m}");
+        assert!(
+            (tsd - tau_sd).abs() < 0.30 * tau_sd,
+            "tau sd {tsd} vs exact {tau_sd}"
+        );
+    }
+
+    /// (b) ASIS strict ESS speedup over conditional-only phi|theta on (a):
+    /// the few-group unequal-information funnel mixes strictly faster when the
+    /// marginal move is interleaved.
+    #[test]
+    fn pm_asis_ess_strictly_beats_conditional_only_on_t1() {
+        let iters = 6000;
+        let burn = 1000;
+        let (_, lt_asis, _) = run_t1(true, iters, burn, 0x51_5E_ED);
+        let (_, lt_cond, _) = run_t1(false, iters, burn, 0x51_5E_ED);
+        let ess_a = bulk_ess(&[lt_asis]);
+        let ess_c = bulk_ess(&[lt_cond]);
+        eprintln!("T1 log-tau ESS: ASIS {ess_a:.1} vs conditional-only {ess_c:.1}");
+        assert!(
+            ess_a > 1.4 * ess_c,
+            "ASIS ESS {ess_a} must strictly beat conditional-only {ess_c}"
+        );
+    }
+
+    /// Stored-denominator exactness of the generic step: a rejection carries
+    /// the incumbent estimate over bit-for-bit and never re-estimates at phi.
+    #[test]
+    fn pm_step_rejection_keeps_stored_log_z_bitwise() {
+        let phi = [0.3_f64, -0.2];
+        let prop = [1.5_f64, 0.9];
+        let mut calls = 0_usize;
+        let out = pseudo_marginal_mh_step(
+            &phi,
+            -7.25,
+            &|p: &[f64]| -0.5 * p[0] * p[0] - 0.5 * p[1] * p[1],
+            |p: &[f64]| {
+                calls += 1;
+                assert_eq!(
+                    p,
+                    prop.as_slice(),
+                    "estimator must only run at the proposal"
+                );
+                -100.0
+            },
+            &prop,
+            0.0,
+            0.5,
+        );
+        assert!(!out.accepted);
+        assert_eq!(out.log_z_est.to_bits(), (-7.25_f64).to_bits());
+        assert_eq!(out.phi, phi);
+        assert_eq!(calls, 1);
+    }
+
+    /// Full ChainState integration: PM-ASIS attempts fire in production, the
+    /// particle counts freeze, and the variance estimate is reported.
+    #[test]
+    fn pm_asis_integrated_into_ilt_chain() {
+        let s = IltStructure::from_plates(plate_graph()).unwrap();
+        assert!(s.pm_eligible);
+        let cfg = IltConfig {
+            sampler: IltSampler::A,
+            chains: 1,
+            n_warmup: 50,
+            n_draws: 40,
+            max_draws: 40,
+            newton_steps: 8,
+            n_req: 10,
+            seed: 23,
+        };
+        let init = vec![0.0; s.dim()];
+        let out = run_ilt_pm_asis(&s, &[init], &cfg, PmAsisConfig::from_n_req(cfg.n_req)).unwrap();
+        eprintln!(
+            "ILT PM-ASIS: attempts={} accept={:.3} logz_var={:.4} K={:?}",
+            out.pm_attempts, out.pm_accept, out.pm_log_z_var, out.pm_k_per_block
+        );
+        assert_eq!(out.chains[0].len(), 40);
+        assert_eq!(out.pm_attempts, 40);
+        assert!(out.pm_accept > 0.0 && out.pm_accept <= 1.0);
+        assert_eq!(out.pm_k_per_block.len(), s.blocks.len());
+        assert!(out.pm_k_per_block.iter().all(|&k| k >= 2));
+        assert!(out.pm_log_z_var.is_finite() && out.pm_log_z_var >= 0.0);
+        assert!(
+            out.pm_log_z_var
+                <= pseudo_marginal_log_z_var_cap(PmAsisConfig::from_n_req(cfg.n_req).epsilon) * 4.0,
+            "loose cap sanity (rescaled warmup estimate): {}",
+            out.pm_log_z_var
+        );
+        assert!(out.rb_mean.iter().all(|v| v.is_finite()));
     }
 }
