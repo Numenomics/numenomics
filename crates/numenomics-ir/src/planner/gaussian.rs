@@ -585,6 +585,183 @@ impl MarginalAdjoint {
         assemble_into(spec, src, Some(active), &mut sink)?;
         Ok(sink.acc)
     }
+
+    /// Compute exact `d ln Z / d slot[s]` for all constrained slots in a single reverse pass.
+    /// Returns `Ok(true)` if handled, or `Ok(false)` to fall back to `directional`.
+    pub(crate) fn try_slot_grads(
+        &self,
+        spec: &GaussianMarginalSpec,
+        src: &dyn SlotSource<f64>,
+        slot_grad: &mut [f64],
+    ) -> IrResult<bool> {
+        for form in &spec.forms {
+            match form {
+                MemberForm::Mvn { .. } => return Ok(false),
+                MemberForm::LinearGaussian { .. } | MemberForm::Scalar { .. } => {}
+            }
+        }
+        for (m, form) in spec.members.iter().zip(&spec.forms) {
+            if let MemberForm::LinearGaussian { .. } = form {
+                let FactorKind::LinearGaussian(lg) = &m.kind else {
+                    return Err(IrError::InvalidGraph("member form/kind mismatch".into()));
+                };
+                if lg.hoisted.is_some() {
+                    return Ok(false);
+                }
+            }
+        }
+        let d = spec.dim;
+        for (m, form) in spec.members.iter().zip(&spec.forms) {
+            let vals = m.tape.eval(src, None)?;
+            let mut adj = vec![0.0_f64; m.tape.len()];
+            match form {
+                MemberForm::Scalar { r, family } => {
+                    let r0 = vals[r.offset as usize];
+                    let mut u = 0.0;
+                    for &(k, c) in &r.terms {
+                        u += self.w[k] * vals[c as usize];
+                    }
+                    let mut csc = 0.0;
+                    for &(k1, c1) in &r.terms {
+                        let v1 = vals[c1 as usize];
+                        let row = &self.sigma[k1 * d..(k1 + 1) * d];
+                        let mut s = 0.0;
+                        for &(k2, c2) in &r.terms {
+                            s += row[k2] * vals[c2 as usize];
+                        }
+                        csc += v1 * s;
+                    }
+                    let (beta, gamma, normal_scale): (f64, f64, Option<(u32, f64)>) = match family {
+                        ScalarFamily::Normal => {
+                            let s_node = m.args[2];
+                            let s = vals[s_node as usize];
+                            (0.0, 1.0 / (s * s), Some((s_node, s)))
+                        }
+                        ScalarFamily::StdNormal => (0.0, 1.0, None),
+                        ScalarFamily::Wiener { rt, boundary } => {
+                            let n0 = m.args[0];
+                            let n1 = m.args[1];
+                            let n2 = m.args[2];
+                            let x0 = vals[n0 as usize];
+                            let t0 = *rt - vals[n1 as usize];
+                            let v0 = vals[n2 as usize];
+                            let (_a, b, g) = wiener::drift_quadratic(&t0, &x0, &v0, *boundary)?;
+                            let res_m = r0 + u;
+                            let d_g = -0.5 * (res_m * res_m + csc);
+                            for (idx, node) in [n0, n1, n2].into_iter().enumerate() {
+                                let dx = Dual::seed(x0, if idx == 0 { 1.0 } else { 0.0 });
+                                let dt = Dual::seed(t0, if idx == 1 { -1.0 } else { 0.0 });
+                                let dv = Dual::seed(v0, if idx == 2 { 1.0 } else { 0.0 });
+                                let (da, db, dg) =
+                                    wiener::drift_quadratic(&dt, &dx, &dv, *boundary)?;
+                                adj[node as usize] += da.d + db.d * res_m + dg.d * d_g;
+                            }
+                            (b, g, None)
+                        }
+                    };
+                    let res_m = r0 + u;
+                    adj[r.offset as usize] += beta - gamma * res_m;
+                    for &(k1, c1) in &r.terms {
+                        let row = &self.sigma[k1 * d..(k1 + 1) * d];
+                        let mut sigma_c = 0.0;
+                        for &(k2, c2) in &r.terms {
+                            sigma_c += row[k2] * vals[c2 as usize];
+                        }
+                        adj[c1 as usize] +=
+                            self.w[k1] * (beta - gamma * r0) - gamma * (u * self.w[k1] + sigma_c);
+                    }
+                    if let Some((s_node, s)) = normal_scale {
+                        adj[s_node as usize] += (gamma * (res_m * res_m + csc) - 1.0) / s;
+                    }
+                }
+                MemberForm::LinearGaussian { cols } => {
+                    let FactorKind::LinearGaussian(lg) = &m.kind else {
+                        unreachable!()
+                    };
+                    let off_count = match lg.offset {
+                        OffsetKind::None => 0,
+                        OffsetKind::Scalar => 1,
+                        OffsetKind::PerRow => lg.n,
+                    };
+                    let noise0 = lg.p + off_count;
+                    // Precompute indices of eliminated and kept columns.
+                    let elim_cols: Vec<(usize, usize)> = cols
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, c)| c.map(|k| (j, k)))
+                        .collect();
+                    let kept_cols: Vec<usize> = cols
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, c)| c.is_none().then_some(j))
+                        .collect();
+
+                    for r in 0..lg.n {
+                        let row = &lg.design[r * lg.p..(r + 1) * lg.p];
+                        let mut r0 = lg.y[r];
+                        match lg.offset {
+                            OffsetKind::None => {}
+                            OffsetKind::Scalar => r0 -= vals[m.args[lg.p] as usize],
+                            OffsetKind::PerRow => r0 -= vals[m.args[lg.p + r] as usize],
+                        }
+                        for &j in &kept_cols {
+                            let aij = row[j];
+                            if aij != 0.0 {
+                                r0 -= aij * vals[m.args[j] as usize];
+                            }
+                        }
+                        let mut u = 0.0;
+                        let mut csc = 0.0;
+                        for &(j1, k1) in &elim_cols {
+                            let a1 = row[j1];
+                            if a1 == 0.0 {
+                                continue;
+                            }
+                            u -= a1 * self.w[k1];
+                            let srow = &self.sigma[k1 * d..(k1 + 1) * d];
+                            let mut sc = 0.0;
+                            for &(j2, k2) in &elim_cols {
+                                sc += srow[k2] * row[j2];
+                            }
+                            csc += a1 * sc;
+                        }
+                        let res_m = r0 + u;
+                        let quad_term = res_m * res_m + csc;
+                        let gamma = match lg.noise {
+                            NoiseKind::SharedSigma => {
+                                let s_node = m.args[noise0];
+                                let s = vals[s_node as usize];
+                                let g = 1.0 / (s * s);
+                                adj[s_node as usize] += (g * quad_term - 1.0) / s;
+                                g
+                            }
+                            NoiseKind::PerRowLogVariance => {
+                                let lv_node = m.args[noise0 + r];
+                                let g = (-vals[lv_node as usize]).exp();
+                                adj[lv_node as usize] += -0.5 + 0.5 * g * quad_term;
+                                g
+                            }
+                        };
+                        let d_off = gamma * res_m;
+                        match lg.offset {
+                            OffsetKind::None => {}
+                            OffsetKind::Scalar => adj[m.args[lg.p] as usize] += d_off,
+                            OffsetKind::PerRow => adj[m.args[lg.p + r] as usize] += d_off,
+                        }
+                        for &j in &kept_cols {
+                            let aij = row[j];
+                            if aij != 0.0 {
+                                adj[m.args[j] as usize] += d_off * aij;
+                            }
+                        }
+                    }
+                }
+                MemberForm::Mvn { .. } => unreachable!(),
+            }
+            m.tape.reverse_grad(&vals, &mut adj, slot_grad);
+        }
+        Ok(true)
+    }
 }
 
 /// Contracts first-order tangents of `(P, b, c)` with the adjoint of [`MarginalAdjoint`].

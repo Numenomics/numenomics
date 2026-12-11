@@ -41,7 +41,10 @@ use numenomics_sbi::{
 };
 
 use crate::error::VNextError;
-use crate::ilt_csir::{IltConfig, IltSampler, IltStructure, run_ilt_with_metric};
+use crate::ilt_csir::{
+    IltConfig, IltSampler, IltStructure, is_std_normal_block, run_ilt_with_full_metric,
+};
+use crate::laws::StationaryKernel;
 use crate::laws::{
     CertifiedScope, HardwareProfile, RequestedTier, UserContract, evaluate_fast_approx_discrepancy,
     optimal_warmup_length, target_rhat,
@@ -52,9 +55,11 @@ use crate::target::{
     Conditioned, Counted, DiscreteKind, EvalCounter, GraphTarget, MixedTarget, Target,
 };
 use crate::tce::cdo::{CdoConfig, run_cdo_kinetic_budgeted};
+use crate::tce::hmc::Metric;
 use crate::tce::hmc::QUARTER_PERIOD;
 use crate::tce::pathfinder::{PathfinderConfig, PathfinderResult, pathfinder};
 use crate::tce::proposal::Proposal;
+use crate::tce::stationary::{StationaryConfig, run_stationary};
 use crate::tce::{Readout, TceConfig, run_tce};
 use crate::types::{
     ClaimDomain, ClaimKind, ClaimResult, EvidenceTier, FastApproxResult, IncompleteResult,
@@ -1443,13 +1448,46 @@ fn run_ilt_route(
         IltSampler::B => IltStructure::latent_field(Arc::clone(&g))?,
     };
     let t = GraphTarget::new(Arc::clone(&g));
+    struct SharedCountTarget<'a, T: Target> {
+        inner: &'a T,
+        evals: core::sync::atomic::AtomicU64,
+    }
+    impl<T: Target> SharedCountTarget<'_, T> {
+        fn count(&self) -> u64 {
+            self.evals.load(core::sync::atomic::Ordering::Relaxed)
+        }
+    }
+    impl<T: Target> Target for SharedCountTarget<'_, T> {
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            self.evals
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            self.inner.log_density(x)
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            self.evals
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            self.inner.log_density_grad(x, grad)
+        }
+    }
+    let counted = SharedCountTarget {
+        inner: &t,
+        evals: core::sync::atomic::AtomicU64::new(0),
+    };
     let n_req = contract.n_req();
     let chains = hw
         .free_width(contract.memory_bytes)
         .map_or(4, |(w, _)| w)
         .clamp(4, 64);
-    // Overdispersed starts and pre-trained global diagonal metric from Pathfinder.
-    let (inits, init_global_var): (Vec<Vec<f64>>, Option<Vec<f64>>) = match laplace(&t, contract) {
+    // Overdispersed starts and pre-trained global diagonal metric (or full dense metric
+    // for already non-centered StdNormal latent fields under Sampler B) from Pathfinder.
+    let (inits, init_global_var, _init_full_metric): (
+        Vec<Vec<f64>>,
+        Option<Vec<f64>>,
+        Option<Metric>,
+    ) = match laplace(&counted, contract) {
         Some(pf) => {
             let full_dim = g.dim();
             let gvar: Vec<f64> = s
@@ -1460,6 +1498,12 @@ fn run_ilt_route(
                     row.iter().map(|v| v * v).sum::<f64>()
                 })
                 .collect();
+            let full_metric =
+                if sampler == IltSampler::B && s.blocks.iter().all(is_std_normal_block) {
+                    Some(Metric::Dense(pf.q.chol.clone()))
+                } else {
+                    None
+                };
             let starts = (0..chains)
                 .map(|c| {
                     let mut rng = sampling::stream(
@@ -1472,11 +1516,67 @@ fn run_ilt_route(
                     pf.q.sample(&mut rng)
                 })
                 .collect();
-            (starts, Some(gvar))
+            (starts, Some(gvar), full_metric)
         }
-        None => (vec![vec![0.0; g.dim()]], None),
+        None => (vec![vec![0.0; g.dim()]], None, None),
     };
-    let n_warm = optimal_warmup_length(s.globals.len(), n_req).max(100);
+    if sampler == IltSampler::B && s.blocks.iter().all(is_std_normal_block) {
+        let init_evals = counted.count();
+        let rem_evals = (contract.budget_evals as u64).saturating_sub(init_evals);
+        let n_warm = optimal_warmup_length(g.dim(), n_req).max(50);
+        let batch_draws = n_req.div_ceil(chains).max(50);
+        let scfg = StationaryConfig {
+            kernel: StationaryKernel::PooledNuts,
+            use_mams: false,
+            chains,
+            superchains: chains,
+            n_req,
+            n_warmup: n_warm,
+            batch_draws,
+            max_evals: rem_evals,
+            seed: contract.seed,
+            init_metric: None,
+            alpha: contract.alpha,
+            asis_blocks: Vec::new(),
+            high_curvature: false,
+        };
+        let out = run_stationary(&counted, &inits, &scfg)?;
+        let draws = out.pooled();
+        let mut res = base_result(Route::IltCsir(sampler), reason, g.coord_names(), draws);
+        back_sample(plan, &mut res, contract.seed)?;
+        res.diagnostics.rhat = Some(out.convergence.split_rhat);
+        res.diagnostics.ess = Some(out.convergence.ess_bulk);
+        res.diagnostics.divergences = out.n_divergent;
+        res.diagnostics.n_evals = counted.count();
+        let mut un = Vec::new();
+        if out.converged {
+            res.claims.push(ClaimResult::new(
+                ClaimKind::PosteriorDraws,
+                EvidenceTier::T2,
+                out.convergence.ess_bulk,
+                None,
+                format!(
+                    "ILT {sampler:?} (non-centered PooledNuts), R-hat {:.4}",
+                    out.convergence.split_rhat
+                ),
+            ));
+        } else {
+            un.push(unresolved(
+                ClaimKind::PosteriorDraws,
+                EvidenceTier::T2,
+                format!(
+                    "R-hat {:.4} / ESS {:.1} below target",
+                    out.convergence.split_rhat, out.convergence.ess_bulk
+                ),
+            ));
+        }
+        return Ok((res, un));
+    }
+    let hmc_dim = match sampler {
+        IltSampler::A => s.globals.len(),
+        IltSampler::B => g.dim(),
+    };
+    let n_warm = optimal_warmup_length(hmc_dim, n_req).max(100);
     let n_draws = (2 * n_req).div_ceil(chains).max(n_warm);
     // Continuation cap from the evaluation budget: one iteration costs about one typical
     // trajectory (`QUARTER_PERIOD d^{1/4}` gradients) plus one CSIR/Newton sweep (one more).
@@ -1494,7 +1594,7 @@ fn run_ilt_route(
         n_req,
         seed: contract.seed,
     };
-    let out = run_ilt_with_metric(&s, &inits, &cfg, init_global_var.as_deref())?;
+    let out = run_ilt_with_full_metric(&s, &inits, &cfg, init_global_var.as_deref(), None)?;
     let draws = out.pooled();
     let mut res = base_result(Route::IltCsir(sampler), reason, g.coord_names(), draws);
     res.mean.clone_from(&out.rb_mean);

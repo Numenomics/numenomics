@@ -1230,7 +1230,7 @@ pub struct QuadraticShear {
     pub dim: usize,
     /// Indices of `U_free = {0..d} \ (C U P_scale U P_loc)`.
     pub free_indices: Vec<usize>,
-    /// Orthonormal ridge-aligned basis columns `Q_free` (`r <= 16` vectors of length `|U_free|`).
+    /// Orthonormal ridge-aligned basis columns `Q_free` (`r <= |U_free|` vectors of length `|U_free|`).
     pub basis: Vec<Vec<f64>>,
     /// Strictly lower-triangular shear entries `(c, p, q, coeff)` with `0 <= p <= q < c < r`,
     /// contributing `coeff * v_p * v_q` to `delta_c`. Also accepts legacy `(c, p, coeff)` triples.
@@ -1277,11 +1277,11 @@ impl QuadraticShear {
             return;
         }
         let r = self.basis.len();
-        let mut v_stack = [0.0_f64; 16];
-        let mut delta_stack = [0.0_f64; 16];
+        let mut v_stack = [0.0_f64; 40];
+        let mut delta_stack = [0.0_f64; 40];
         let mut v_heap;
         let mut delta_heap;
-        let (v, delta): (&mut [f64], &mut [f64]) = if r <= 16 {
+        let (v, delta): (&mut [f64], &mut [f64]) = if r <= 40 {
             (&mut v_stack[..r], &mut delta_stack[..r])
         } else {
             v_heap = vec![0.0; r];
@@ -1360,13 +1360,13 @@ impl QuadraticShear {
             return;
         }
         let r = self.basis.len();
-        let mut v_stack = [0.0_f64; 16];
-        let mut gy_stack = [0.0_f64; 16];
-        let mut adj_stack = [0.0_f64; 16];
+        let mut v_stack = [0.0_f64; 40];
+        let mut gy_stack = [0.0_f64; 40];
+        let mut adj_stack = [0.0_f64; 40];
         let mut v_heap;
         let mut gy_heap;
         let mut adj_heap;
-        let (v, g_y, adj_v): (&mut [f64], &mut [f64], &mut [f64]) = if r <= 16 {
+        let (v, g_y, adj_v): (&mut [f64], &mut [f64], &mut [f64]) = if r <= 40 {
             (&mut v_stack[..r], &mut gy_stack[..r], &mut adj_stack[..r])
         } else {
             v_heap = vec![0.0; r];
@@ -4890,7 +4890,7 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
     // Exact parity decomposition on quadratic ridges log p(w) = -0.5||Pw||^2 - 0.5||Cw - Q(Pw)||^2:
     //   r_odd(z)  = 0.5 * (r(+z) - r(-z)) = -(DQ(Pz))^T Q(Pz)  in P  (identically 0 in C!)
     //   r_even(z) = 0.5 * (r(+z) + r(-z)) = Q(Pz) + (DQ(Pz))^T (Cz)  -> (I - P_P) r_even in C!
-    let r_cap = n_free.min(16);
+    let r_cap = n_free;
     let m_val = 64_usize.max(4 * r_cap);
     let n_pairs = m_val / 2;
     let mut val_physical: Vec<Vec<f64>> = Vec::with_capacity(m_val);

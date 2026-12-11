@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IrError, IrResult};
-use crate::scalar::Real;
+use crate::scalar::{Dual, Real};
 
 /// Unary operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -333,13 +333,34 @@ pub trait SlotSource<T> {
     fn disc(&self, s: usize) -> i64;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TNodeKey {
+    Const(u64),
+    Slot(usize),
+    Hole,
+    Un(UnOp, u32),
+    Bin(BinOp, u32, u32),
+}
+
+impl TNode {
+    fn key(self) -> TNodeKey {
+        match self {
+            Self::Const(x) => TNodeKey::Const(x.to_bits()),
+            Self::Slot(s) => TNodeKey::Slot(s),
+            Self::Hole => TNodeKey::Hole,
+            Self::Un(op, a) => TNodeKey::Un(op, a),
+            Self::Bin(op, a, b) => TNodeKey::Bin(op, a, b),
+        }
+    }
+}
+
 /// Compiled per-factor straight-line program.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LocalTape {
     /// Nodes in topological order.
     pub nodes: Vec<TNode>,
     #[serde(skip)]
-    slot_cache: HashMap<usize, u32>,
+    cse_cache: HashMap<TNodeKey, u32>,
 }
 
 /// Affine form `offset + sum_k coef_k * w_k` over eliminated coordinates, as tape node ids.
@@ -371,15 +392,12 @@ impl LocalTape {
     }
 
     fn push(&mut self, n: TNode) -> u32 {
-        if let TNode::Slot(s) = n
-            && let Some(&id) = self.slot_cache.get(&s)
-        {
+        let key = n.key();
+        if let Some(&id) = self.cse_cache.get(&key) {
             return id;
         }
         let id = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
-        if let TNode::Slot(s) = n {
-            self.slot_cache.insert(s, id);
-        }
+        self.cse_cache.insert(key, id);
         self.nodes.push(n);
         id
     }
@@ -459,6 +477,56 @@ impl LocalTape {
         Ok(vals)
     }
 
+    /// Reverse-mode adjoint propagation: given primal values `vals` from [`LocalTape::eval`]
+    /// and mutable node adjoints `adj` (length `self.len()`), propagates adjoints backward
+    /// and accumulates slot gradients into `slot_grad`.
+    pub fn reverse_grad(&self, vals: &[f64], adj: &mut [f64], slot_grad: &mut [f64]) {
+        for (i, n) in self.nodes.iter().enumerate().rev() {
+            let g = adj[i];
+            if g == 0.0 {
+                continue;
+            }
+            match *n {
+                TNode::Const(_) | TNode::Hole => {}
+                TNode::Slot(s) => {
+                    slot_grad[s] += g;
+                }
+                TNode::Un(op, a) => {
+                    let d = apply_un(op, &Dual::seed(vals[a as usize], 1.0)).d;
+                    adj[a as usize] += g * d;
+                }
+                TNode::Bin(op, a, b) => {
+                    let va = vals[a as usize];
+                    let vb = vals[b as usize];
+                    match op {
+                        BinOp::Add => {
+                            adj[a as usize] += g;
+                            adj[b as usize] += g;
+                        }
+                        BinOp::Sub => {
+                            adj[a as usize] += g;
+                            adj[b as usize] -= g;
+                        }
+                        BinOp::Mul => {
+                            adj[a as usize] += g * vb;
+                            adj[b as usize] += g * va;
+                        }
+                        BinOp::Div => {
+                            adj[a as usize] += g / vb;
+                            adj[b as usize] -= (g * (va / vb)) / vb;
+                        }
+                        BinOp::LogDiffExp => {
+                            let da = apply_bin(op, Dual::seed(va, 1.0), Dual::cst(vb)).d;
+                            let db = apply_bin(op, Dual::cst(va), Dual::seed(vb, 1.0)).d;
+                            adj[a as usize] += g * da;
+                            adj[b as usize] += g * db;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Rewrite slot references: `map(s)` returns `Some(new_slot)` or `None` to replace the
     /// slot by the constant `0` (used for eliminated coordinates, which by construction only
     /// feed nodes that the marginal factor never reads).
@@ -468,13 +536,11 @@ impl LocalTape {
                 *n = map(s).map_or(TNode::Const(0.0), TNode::Slot);
             }
         }
-        self.slot_cache.clear();
+        self.cse_cache.clear();
         for (i, n) in self.nodes.iter().enumerate() {
-            if let TNode::Slot(s) = n {
-                self.slot_cache
-                    .entry(*s)
-                    .or_insert(u32::try_from(i).unwrap_or(u32::MAX));
-            }
+            self.cse_cache
+                .entry(n.key())
+                .or_insert(u32::try_from(i).unwrap_or(u32::MAX));
         }
     }
 
@@ -485,7 +551,7 @@ impl LocalTape {
                 *n = TNode::Hole;
             }
         }
-        self.slot_cache.remove(&s);
+        self.cse_cache.remove(&TNodeKey::Slot(s));
     }
 
     /// Distinct slots reachable from `root`.

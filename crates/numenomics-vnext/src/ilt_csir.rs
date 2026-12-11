@@ -483,6 +483,21 @@ impl Anchor {
         (sc, dl)
     }
 
+    fn identity(dp: usize, di: usize) -> Self {
+        let mut chol_cov = vec![0.0; di * di];
+        for i in 0..di {
+            chol_cov[i * di + i] = 1.0;
+        }
+        Self {
+            phi_bar: vec![0.0; dp],
+            mode: vec![0.0; di],
+            jac: vec![0.0; di * dp],
+            chol_cov,
+            h_diag: vec![1.0; di],
+            scale_prec: vec![0.0; di * dp],
+        }
+    }
+
     fn scales(&self, phi: &[f64]) -> Vec<f64> {
         self.scales_grad(phi).0
     }
@@ -528,6 +543,25 @@ impl Anchor {
 
 fn fd_step(x: f64) -> f64 {
     f64::EPSILON.cbrt() * x.abs().max(1.0)
+}
+
+pub fn is_std_normal_block(b: &LocalBlock) -> bool {
+    let g = &b.graph;
+    !b.coords.is_empty()
+        && b.coords.iter().all(|&c| {
+            let blk = &g.blocks()[g.block_of_coord(c).0];
+            if !matches!(blk.ty, VarType::Continuous) {
+                return false;
+            }
+            let slot = blk.con_offset + (c - blk.unc_offset);
+            g.factors_of_coord(c).iter().any(|&fi| {
+                let f = &g.factors()[fi];
+                matches!(f.kind, FactorKind::StdNormal)
+                    && f.args
+                        .first()
+                        .is_some_and(|&a0| matches!(f.tape.to_expr(a0), Expr::Slot(s) if s == slot))
+            })
+        })
 }
 
 /// SoftAbs Newton anchor of block `b` at `theta` (globals fixed), `k_steps` iterations.
@@ -1495,6 +1529,7 @@ struct ChainState<'a> {
     da: DualAveraging,
     metric: Metric,
     warm_u: Vec<Vec<f64>>,
+    warm_div: usize,
     l_last: usize,
     /// Production step pooled across chains (set by [`run_ilt`] after warmup).
     prod_eps: Option<f64>,
@@ -1523,6 +1558,7 @@ impl<'a> ChainState<'a> {
         init: &[f64],
         cfg: &'a IltConfig,
         init_global_var: Option<Vec<f64>>,
+        init_full_metric: Option<&Metric>,
         chain: usize,
         pm_cfg: Option<PmAsisConfig>,
     ) -> Result<Self, VNextError> {
@@ -1532,12 +1568,20 @@ impl<'a> ChainState<'a> {
         let anchors: Vec<Anchor> = s
             .blocks
             .iter()
-            .map(|b| newton_anchor(s, b, &theta, cfg.newton_steps))
+            .map(|b| {
+                if cfg.sampler == IltSampler::B && is_std_normal_block(b) {
+                    Ok(Anchor::identity(s.globals.len(), b.coords.len()))
+                } else {
+                    newton_anchor(s, b, &theta, cfg.newton_steps)
+                }
+            })
             .collect::<Result<_, _>>()?;
-        // Start locals at their conditional modes.
+        // Start locals at their conditional modes (unless already non-centered).
         for (b, a) in s.blocks.iter().zip(&anchors) {
-            for (k, &c) in b.coords.iter().enumerate() {
-                theta[c] = a.mode[k];
+            if !(cfg.sampler == IltSampler::B && is_std_normal_block(b)) {
+                for (k, &c) in b.coords.iter().enumerate() {
+                    theta[c] = a.mode[k];
+                }
             }
         }
         let phi: Vec<f64> = s.globals.iter().map(|&c| theta[c]).collect();
@@ -1564,8 +1608,13 @@ impl<'a> ChainState<'a> {
                 .iter()
                 .map(|&i| s.blocks[i].coords.len())
                 .sum::<usize>();
-        let init_metric =
-            Self::build_initial_metric(s.globals.len(), du, init_global_var.as_deref());
+        let all_std_normal =
+            cfg.sampler == IltSampler::B && s.blocks.iter().all(is_std_normal_block);
+        let init_metric = if all_std_normal && let Some(m) = init_full_metric {
+            m.clone()
+        } else {
+            Self::build_initial_metric(s.globals.len(), du, init_global_var.as_deref())
+        };
         Ok(Self {
             s,
             cfg,
@@ -1587,6 +1636,7 @@ impl<'a> ChainState<'a> {
             da: DualAveraging::new(1.0 / (du.max(1) as f64).powf(0.25), HMC_OPTIMAL_ACCEPT),
             metric: init_metric,
             warm_u: Vec::new(),
+            warm_div: 0,
             l_last: 1,
             prod_eps: None,
             out: ChainRun {
@@ -1627,6 +1677,7 @@ impl<'a> ChainState<'a> {
             da,
             metric,
             warm_u,
+            warm_div,
             l_last,
             prod_eps,
             out,
@@ -1658,7 +1709,9 @@ impl<'a> ChainState<'a> {
             // Warmup: refresh anchors at the current phi; decide the HMC set by the SIR law.
             if !prod && refresh.contains(&it) && it > 0 {
                 for (i, b) in s.blocks.iter().enumerate() {
-                    if let Ok(a) = newton_anchor(s, b, theta, cfg.newton_steps) {
+                    if !(cfg.sampler == IltSampler::B && is_std_normal_block(b))
+                        && let Ok(a) = newton_anchor(s, b, theta, cfg.newton_steps)
+                    {
                         anchors[i] = a;
                     }
                 }
@@ -1769,6 +1822,9 @@ impl<'a> ChainState<'a> {
                     out.acc += o.accept_prob;
                     out.n_div += usize::from(o.divergent);
                 } else {
+                    if o.divergent && it >= metric_barrier(cfg.n_warmup) {
+                        *warm_div += 1;
+                    }
                     da.update(o.accept_prob);
                 }
                 u = o.next.x;
@@ -2006,7 +2062,22 @@ pub fn run_ilt_with_metric(
     cfg: &IltConfig,
     init_global_var: Option<&[f64]>,
 ) -> Result<IltOutput, VNextError> {
-    run_ilt_inner(s, inits, cfg, init_global_var, None)
+    run_ilt_inner(s, inits, cfg, init_global_var, None, None)
+}
+
+/// Like [`run_ilt_with_metric`], additionally accepting a pre-trained full `(phi, eps)` metric
+/// (used for already non-centered `StdNormal` latent fields under Sampler B).
+///
+/// # Errors
+/// Propagates anchor / factorization failures.
+pub fn run_ilt_with_full_metric(
+    s: &IltStructure,
+    inits: &[Vec<f64>],
+    cfg: &IltConfig,
+    init_global_var: Option<&[f64]>,
+    init_full_metric: Option<&Metric>,
+) -> Result<IltOutput, VNextError> {
+    run_ilt_inner(s, inits, cfg, init_global_var, init_full_metric, None)
 }
 
 /// Run ILT with the exact pseudo-marginal ASIS marginal `phi` kernel composed
@@ -2024,7 +2095,7 @@ pub fn run_ilt_pm_asis(
     cfg: &IltConfig,
     pm_cfg: PmAsisConfig,
 ) -> Result<IltOutput, VNextError> {
-    run_ilt_inner(s, inits, cfg, None, Some(pm_cfg))
+    run_ilt_inner(s, inits, cfg, None, None, Some(pm_cfg))
 }
 
 /// [`run_ilt_pm_asis`] with an optional pre-trained diagonal global metric.
@@ -2038,7 +2109,7 @@ pub fn run_ilt_with_metric_pm_asis(
     init_global_var: Option<&[f64]>,
     pm_cfg: PmAsisConfig,
 ) -> Result<IltOutput, VNextError> {
-    run_ilt_inner(s, inits, cfg, init_global_var, Some(pm_cfg))
+    run_ilt_inner(s, inits, cfg, init_global_var, None, Some(pm_cfg))
 }
 
 fn run_ilt_inner(
@@ -2046,6 +2117,7 @@ fn run_ilt_inner(
     inits: &[Vec<f64>],
     cfg: &IltConfig,
     init_global_var: Option<&[f64]>,
+    init_full_metric: Option<&Metric>,
     pm_cfg: Option<PmAsisConfig>,
 ) -> Result<IltOutput, VNextError> {
     if let Some(pmcfg) = &pm_cfg {
@@ -2058,7 +2130,15 @@ fn run_ilt_inner(
     }
     let init_var = init_global_var.map(<[f64]>::to_vec);
     let states: Vec<Result<ChainState<'_>, VNextError>> = par_map(cfg.chains.max(1), |c| {
-        ChainState::new(s, &inits[c % inits.len()], cfg, init_var.clone(), c, pm_cfg)
+        ChainState::new(
+            s,
+            &inits[c % inits.len()],
+            cfg,
+            init_var.clone(),
+            init_full_metric,
+            c,
+            pm_cfg,
+        )
     });
     let states: Vec<Mutex<ChainState<'_>>> = states
         .into_iter()
@@ -2121,7 +2201,7 @@ fn run_ilt_inner(
                 for &c in &members {
                     let g = &mut guards[c];
                     g.metric = m.clone();
-                    g.da = DualAveraging::new(g.da.eps(), HMC_OPTIMAL_ACCEPT);
+                    g.da = DualAveraging::new(g.da.final_eps(), HMC_OPTIMAL_ACCEPT);
                     g.warm_u.clear();
                 }
             }
@@ -2133,10 +2213,14 @@ fn run_ilt_inner(
             .iter()
             .map(|m| m.lock().unwrap_or_else(PoisonError::into_inner))
             .collect();
-        let eps = guards
+        let mut eps = guards
             .iter()
             .map(|g| g.da.final_eps())
             .fold(f64::INFINITY, f64::min);
+        let any_warm_div = guards.iter().any(|g| g.warm_div > 0);
+        if any_warm_div {
+            eps *= 0.5;
+        }
         if eps.is_finite() && eps > 0.0 {
             for g in &mut guards {
                 g.prod_eps = Some(eps);
@@ -2291,7 +2375,7 @@ mod tests {
             seed: 14,
         };
         let init = vec![0.0; s.dim()];
-        let mut st = ChainState::new(&s, &init, &cfg, None, 0, None).unwrap();
+        let mut st = ChainState::new(&s, &init, &cfg, None, None, 0, None).unwrap();
         st.advance(cfg.n_warmup);
         let frozen = st.ks.clone();
         let csir_blocks = (0..s.blocks.len())
@@ -2752,8 +2836,16 @@ mod tests {
             seed: 99,
         };
         let init = vec![0.0; s.dim()];
-        let mut st =
-            ChainState::new(&s, &init, &cfg, None, 0, Some(PmAsisConfig::from_n_req(10))).unwrap();
+        let mut st = ChainState::new(
+            &s,
+            &init,
+            &cfg,
+            None,
+            None,
+            0,
+            Some(PmAsisConfig::from_n_req(10)),
+        )
+        .unwrap();
         // Put block 0 in HMC and keep blocks 1..3 in CSIR.
         st.hmc_blocks = vec![0];
         let eps_0_before = st.eps[0].clone();

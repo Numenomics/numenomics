@@ -2237,6 +2237,56 @@ mod tests {
     }
 
     #[test]
+    fn rosenbrock_20d_quadratic_shear_recovers_full_rank() {
+        use super::fit_candidate_transform;
+        use crate::target::FnTarget;
+
+        let b = 10.0_f64;
+        let tgt = FnTarget::new(
+            20,
+            move |x: &[f64]| {
+                let mut lp = 0.0;
+                for k in 0..10 {
+                    let xe = x[2 * k];
+                    let xo = x[2 * k + 1];
+                    let r = xo - xe * xe;
+                    lp += -0.5 * xe * xe - b * r * r;
+                }
+                lp
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let mut lp = 0.0;
+                for k in 0..10 {
+                    let xe = x[2 * k];
+                    let xo = x[2 * k + 1];
+                    let r = xo - xe * xe;
+                    lp += -0.5 * xe * xe - b * r * r;
+                    g[2 * k] = -xe + 4.0 * b * r * xe;
+                    g[2 * k + 1] = -2.0 * b * r;
+                }
+                lp
+            },
+        );
+        let tf = fit_candidate_transform(&tgt, 0, 10_000).expect("rosenbrock_20d transform");
+        assert!(
+            tf.shear.is_active(),
+            "expected active QuadraticShear for 20D Rosenbrock"
+        );
+        assert_eq!(
+            tf.shear.basis.len(),
+            20,
+            "expected full 20D shear basis (10 P + 10 C), got {}",
+            tf.shear.basis.len()
+        );
+        assert!(
+            tf.shear.rho_after <= 0.75 * tf.shear.rho_before,
+            "expected >= 25% nonlinearity reduction: before={} after={}",
+            tf.shear.rho_before,
+            tf.shear.rho_after
+        );
+    }
+
+    #[test]
     fn transformed_target_matches_finite_differences_on_banana_and_funnel() {
         use super::fit_candidate_transform;
         use crate::target::{Target, TransformedTarget};

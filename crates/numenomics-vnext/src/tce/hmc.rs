@@ -736,6 +736,80 @@ impl DualAveraging {
     }
 }
 
+/// Hoffman & Gelman (2014, Algorithm 4) heuristic initial step size: doubles or halves
+/// `init_eps` until a 1-step leapfrog acceptance probability crosses `0.5`.
+pub fn find_reasonable_eps(
+    pot: &dyn Potential,
+    cur: &Point,
+    metric: &Metric,
+    init_eps: f64,
+    rng: &mut Substream,
+) -> f64 {
+    let d = cur.x.len();
+    let mut scratch = HmcScratch::new(d);
+    scratch.fit(d);
+    let mut eps = if init_eps.is_finite() && init_eps > 0.0 {
+        init_eps
+    } else {
+        1.0 / (d.max(1) as f64).powf(0.25)
+    };
+    let p0 = metric.sample_momentum(rng, d);
+    let h0 = -cur.lp + metric.kinetic_with_scratch(&p0, &mut scratch.lt);
+    let eval_log_accept = |e: f64, sc: &mut HmcScratch| -> f64 {
+        let mut p = p0.clone();
+        let mut x = cur.x.clone();
+        let mut grad = cur.grad.clone();
+        for i in 0..d {
+            p[i] += 0.5 * e * grad[i];
+        }
+        metric.velocity_into(&p, &mut sc.v, &mut sc.lt);
+        for i in 0..d {
+            x[i] += e * sc.v[i];
+        }
+        let (lp, _) = pot.eval(&x, &mut grad);
+        if !lp.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        for i in 0..d {
+            p[i] += 0.5 * e * grad[i];
+        }
+        let h1 = -lp + metric.kinetic_with_scratch(&p, &mut sc.lt);
+        if h1.is_finite() {
+            h0 - h1
+        } else {
+            f64::NEG_INFINITY
+        }
+    };
+    let log_half = 0.5_f64.ln();
+    let mut log_a = eval_log_accept(eps, &mut scratch);
+    if log_a > log_half {
+        for _ in 0..24 {
+            let next_eps = 2.0 * eps;
+            if next_eps > 10.0 {
+                break;
+            }
+            let la = eval_log_accept(next_eps, &mut scratch);
+            if la <= log_half {
+                break;
+            }
+            eps = next_eps;
+        }
+    } else {
+        for _ in 0..24 {
+            let next_eps = 0.5 * eps;
+            if next_eps < 1e-7 {
+                break;
+            }
+            eps = next_eps;
+            log_a = eval_log_accept(eps, &mut scratch);
+            if log_a > log_half {
+                break;
+            }
+        }
+    }
+    eps
+}
+
 /// Asymptotically optimal HMC acceptance rate (Beskos, Pillai, Roberts, Sanz-Serna & Stuart
 /// 2013): `0.651` (theorem boundary, class `T`).
 pub const HMC_OPTIMAL_ACCEPT: f64 = 0.651;
@@ -946,6 +1020,37 @@ mod tests {
             (sum_x01 / nf - 0.8).abs() < 0.18,
             "E[x0 x1] = {}",
             sum_x01 / nf
+        );
+    }
+
+    #[test]
+    fn find_reasonable_eps_crosses_half_accept_both_directions() {
+        use crate::sampling::{self, StreamTag};
+        use numenomics_core::rng::PhaseDomain;
+        struct StdGauss1d;
+        impl Potential for StdGauss1d {
+            fn dim(&self) -> usize {
+                1
+            }
+            fn eval(&self, x: &[f64], grad: &mut [f64]) -> (f64, f64) {
+                grad[0] = -x[0];
+                (-0.5 * x[0] * x[0], 0.0)
+            }
+        }
+        let pot = StdGauss1d;
+        let pt = Point::new(&pot, vec![0.0]).unwrap();
+        let metric = Metric::Diag(vec![1.0]);
+        let mut rng_grow = sampling::stream(1, PhaseDomain::Pilot, 0, StreamTag::Fit, 0);
+        let eps_grow = find_reasonable_eps(&pot, &pt, &metric, 0.1, &mut rng_grow);
+        assert!(
+            eps_grow > 0.1 && eps_grow <= 10.0,
+            "expected growth from 0.1, got {eps_grow}"
+        );
+        let mut rng_shrink = sampling::stream(1, PhaseDomain::Pilot, 0, StreamTag::Fit, 0);
+        let eps_shrink = find_reasonable_eps(&pot, &pt, &metric, 10.0, &mut rng_shrink);
+        assert!(
+            eps_shrink < 10.0 && eps_shrink > 0.1,
+            "expected shrinkage from 10.0 to O(1), got {eps_shrink}"
         );
     }
 }
