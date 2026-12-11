@@ -17,7 +17,7 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use crate::laws::UserContract;
 use crate::linalg::{cholesky, mul_lower, solve_lower};
 use crate::num::{
-    gamma_p, kish_ess, lgamma, norm_quantile, normalize_log_weights, van_der_corput,
+    gamma_p, gamma_q, kish_ess, lgamma, norm_quantile, normalize_log_weights, van_der_corput,
     weighted_mean_var,
 };
 use crate::sampling::{self, StreamTag};
@@ -198,32 +198,56 @@ fn halton_value(mut idx: usize, base: usize) -> f64 {
 /// preserving exact marginal `t_nu` distribution under Cranley-Patterson RQMC shifts.
 pub fn chi2_over_nu_quantile(p: f64, nu: f64) -> f64 {
     let p = p.clamp(f64::EPSILON, 1.0 - f64::EPSILON);
-    if (nu - 1.0).abs() <= f64::EPSILON {
-        let z = norm_quantile(0.5 + 0.5 * p);
-        return (z * z).max(f64::MIN_POSITIVE);
-    }
     if (nu - 2.0).abs() <= f64::EPSILON {
-        return (-(1.0 - p).ln()).max(f64::MIN_POSITIVE);
+        let q = if p <= 0.5 {
+            -(-p).ln_1p()
+        } else {
+            -(1.0 - p).ln()
+        };
+        return q.max(f64::MIN_POSITIVE);
     }
     let a = 0.5 * nu;
     let gln = lgamma(a);
-    let z = norm_quantile(p);
-    let wh = 1.0 - 1.0 / (9.0 * a) + z / (9.0 * a).sqrt();
-    let mut y = (a * wh.max(0.05).powi(3)).max(f64::MIN_POSITIVE);
+    let upper = p > 0.5;
+    let target = if upper { 1.0 - p } else { p };
+
+    let mut y = if !upper && p < 1e-2 {
+        // Exact small-x asymptotic inversion of P(a, y) ≈ y^a / (a * Gamma(a)).
+        let log_y = (p.ln() + a.ln() + gln) / a;
+        if log_y > -700.0 {
+            log_y.exp().max(f64::MIN_POSITIVE)
+        } else {
+            f64::MIN_POSITIVE
+        }
+    } else {
+        let z = norm_quantile(p);
+        let wh = 1.0 - 1.0 / (9.0 * a) + z / (9.0 * a).sqrt();
+        (a * wh.max(0.05).powi(3)).max(f64::MIN_POSITIVE)
+    };
+
+    // Signed monotone residual: negative when y is too small, positive when y is too large.
+    let residual = |yv: f64| -> f64 {
+        if upper {
+            target - gamma_q(a, yv)
+        } else {
+            gamma_p(a, yv) - target
+        }
+    };
 
     let mut lo = y;
-    while gamma_p(a, lo) > p && lo > f64::MIN_POSITIVE * 16.0 {
+    while residual(lo) > 0.0 && lo > f64::MIN_POSITIVE * 16.0 {
         lo *= 0.5;
     }
     let mut hi = y.max(lo * 2.0);
-    while gamma_p(a, hi) < p && hi < 1e100 {
+    while residual(hi) < 0.0 && hi < 1e100 {
         hi *= 2.0;
     }
     y = y.clamp(lo, hi);
 
-    for _ in 0..48 {
-        let f = gamma_p(a, y) - p;
-        if f.abs() <= 1e-13 {
+    let tol_prob = 1e-13 * target;
+    for _ in 0..128 {
+        let f = residual(y);
+        if f.abs() <= tol_prob || (hi - lo) <= 4.0 * f64::EPSILON * y.max(f64::MIN_POSITIVE) {
             break;
         }
         if f < 0.0 {
@@ -235,17 +259,16 @@ pub fn chi2_over_nu_quantile(p: f64, nu: f64) -> f64 {
         let step = if log_pdf > -700.0 {
             f / log_pdf.exp()
         } else {
-            0.0
+            f64::NAN
         };
         let cand = y - step;
         y = if cand > lo && cand < hi && cand.is_finite() {
             cand
+        } else if lo > 0.0 && hi > 4.0 * lo {
+            (lo * hi).sqrt()
         } else {
             f64::midpoint(lo, hi)
         };
-        if (hi - lo) <= 1e-13 * y.max(1e-300) {
-            break;
-        }
     }
     (2.0 * y / nu).max(f64::MIN_POSITIVE)
 }
@@ -846,11 +869,37 @@ mod tests {
 
     #[test]
     fn chi2_over_nu_quantile_inverts_gamma_p() {
-        for nu in [1.0, 1.5, 1.8, 2.0, 3.0] {
-            for p in [0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99] {
+        for nu in [1.0, 1.000_001, 1.5, 1.8, 2.0, 3.0] {
+            for p in [
+                1e-12,
+                1e-9,
+                1e-6,
+                0.01,
+                0.1,
+                0.5,
+                0.9,
+                0.99,
+                1.0 - 1e-6,
+                1.0 - 1e-12,
+                1.0 - f64::EPSILON,
+            ] {
                 let x = chi2_over_nu_quantile(p, nu);
-                let cdf = gamma_p(0.5 * nu, 0.5 * nu * x);
-                assert!((cdf - p).abs() < 1e-10, "nu={nu}, p={p}: x={x}, cdf={cdf}");
+                if p <= 0.5 {
+                    let cdf = gamma_p(0.5 * nu, 0.5 * nu * x);
+                    let rel = (cdf - p).abs() / p;
+                    assert!(
+                        rel < 1e-10,
+                        "nu={nu}, p={p:e}: x={x:e}, cdf={cdf:e}, rel={rel:e}"
+                    );
+                } else {
+                    let q = 1.0 - p;
+                    let sf = gamma_q(0.5 * nu, 0.5 * nu * x);
+                    let rel = (sf - q).abs() / q;
+                    assert!(
+                        rel < 1e-9,
+                        "nu={nu}, p={p}: x={x:e}, sf={sf:e}, q={q:e}, rel={rel:e}"
+                    );
+                }
             }
         }
     }
