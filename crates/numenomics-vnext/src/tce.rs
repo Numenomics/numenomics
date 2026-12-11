@@ -51,6 +51,8 @@ pub mod proposal;
 pub mod sbi_bridge;
 pub mod smc;
 pub mod stationary;
+pub mod stein_zv;
+pub use stein_zv::ZvSteinDiagnostics;
 pub mod surrogate;
 
 use std::sync::Arc;
