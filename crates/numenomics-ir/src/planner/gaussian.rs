@@ -631,27 +631,13 @@ impl MarginalAdjoint {
                         }
                         csc += v1 * s;
                     }
-                    let (alpha_d, beta, beta_d, gamma, gamma_d, arg_nodes): (
-                        f64,
-                        f64,
-                        f64,
-                        f64,
-                        f64,
-                        Option<u32>,
-                    ) = match family {
+                    let (beta, gamma, normal_scale): (f64, f64, Option<(u32, f64)>) = match family {
                         ScalarFamily::Normal => {
                             let s_node = m.args[2];
                             let s = vals[s_node as usize];
-                            (
-                                -1.0 / s,
-                                0.0,
-                                0.0,
-                                1.0 / (s * s),
-                                -2.0 / (s * s * s),
-                                Some(s_node),
-                            )
+                            (0.0, 1.0 / (s * s), Some((s_node, s)))
                         }
-                        ScalarFamily::StdNormal => (0.0, 0.0, 0.0, 1.0, 0.0, None),
+                        ScalarFamily::StdNormal => (0.0, 1.0, None),
                         ScalarFamily::Wiener { rt, boundary } => {
                             let n0 = m.args[0];
                             let n1 = m.args[1];
@@ -670,7 +656,7 @@ impl MarginalAdjoint {
                                     wiener::drift_quadratic(&dt, &dx, &dv, *boundary)?;
                                 adj[node as usize] += da.d + db.d * res_m + dg.d * d_g;
                             }
-                            (0.0, b, 0.0, g, 0.0, None)
+                            (b, g, None)
                         }
                     };
                     let res_m = r0 + u;
@@ -684,9 +670,8 @@ impl MarginalAdjoint {
                         adj[c1 as usize] +=
                             self.w[k1] * (beta - gamma * r0) - gamma * (u * self.w[k1] + sigma_c);
                     }
-                    if let Some(node) = arg_nodes {
-                        adj[node as usize] +=
-                            alpha_d + beta_d * res_m - 0.5 * gamma_d * (res_m * res_m + csc);
+                    if let Some((s_node, s)) = normal_scale {
+                        adj[s_node as usize] += (gamma * (res_m * res_m + csc) - 1.0) / s;
                     }
                 }
                 MemberForm::LinearGaussian { cols } => {
@@ -747,7 +732,7 @@ impl MarginalAdjoint {
                                 let s_node = m.args[noise0];
                                 let s = vals[s_node as usize];
                                 let g = 1.0 / (s * s);
-                                adj[s_node as usize] += -1.0 / s + quad_term / (s * s * s);
+                                adj[s_node as usize] += (g * quad_term - 1.0) / s;
                                 g
                             }
                             NoiseKind::PerRowLogVariance => {

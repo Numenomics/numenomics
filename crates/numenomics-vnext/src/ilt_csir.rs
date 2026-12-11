@@ -54,8 +54,7 @@ use crate::num::{bulk_ess, split_rhat, van_der_corput};
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::tce::hmc::{
-    DualAveraging, HMC_OPTIMAL_ACCEPT, Metric, Point, Potential, QUARTER_PERIOD,
-    find_reasonable_eps, hmc_transition,
+    DualAveraging, HMC_OPTIMAL_ACCEPT, Metric, Point, Potential, QUARTER_PERIOD, hmc_transition,
 };
 use crate::tce::proposal::{GaussianProposal, Proposal, StudentTProposal};
 
@@ -2198,30 +2197,11 @@ fn run_ilt_inner(
                 .collect();
             if pooled.len() > 2 {
                 let refs: Vec<&[f64]> = pooled.iter().map(Vec::as_slice).collect();
-                let m = Metric::from_samples(&refs, None);
-                let set_du =
-                    s.globals.len() + set.iter().map(|&i| s.blocks[i].coords.len()).sum::<usize>();
+                let m = Metric::Diag(Metric::from_samples(&refs, None).diag_variances());
                 for &c in &members {
                     let g = &mut guards[c];
                     g.metric = m.clone();
-                    let pot = Pullback::new(s, &g.anchors, &g.eps, &g.hmc_blocks);
-                    let mut u: Vec<f64> = s.globals.iter().map(|&coord| g.theta[coord]).collect();
-                    for &bi in &g.hmc_blocks {
-                        u.extend_from_slice(&g.eps[bi]);
-                    }
-                    let mut rng = sampling::stream(
-                        cfg.seed,
-                        PhaseDomain::Pilot,
-                        c as u64,
-                        StreamTag::Kernel,
-                        barrier as u64,
-                    );
-                    let eps0 = if let Some(cur) = Point::new(&pot, u) {
-                        find_reasonable_eps(&pot, &cur, &m, g.da.eps(), &mut rng)
-                    } else {
-                        1.0 / (set_du.max(1) as f64).powf(0.25)
-                    };
-                    g.da = DualAveraging::new(eps0, HMC_OPTIMAL_ACCEPT);
+                    g.da = DualAveraging::new(g.da.final_eps(), HMC_OPTIMAL_ACCEPT);
                     g.warm_u.clear();
                 }
             }

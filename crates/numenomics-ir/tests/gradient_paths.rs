@@ -238,6 +238,37 @@ fn per_row_log_variance_marginal_adjoint_matches_jet() {
     }
 }
 
+#[test]
+fn extreme_normal_scale_reverse_adjoint_matches_dual() {
+    let mut g = FactorGraph::new();
+    let a = g.add_block("a", VarType::Continuous, &[], false).unwrap();
+    let w = g.add_block("w", VarType::Continuous, &[], false).unwrap();
+    g.add_factor("a_prior", FactorKind::StdNormal, &[g.var(a, 0)])
+        .unwrap();
+    let scale = (Expr::c(300.0) * g.var(a, 0)).exp();
+    g.add_factor(
+        "w_prior",
+        FactorKind::Normal,
+        &[g.var(w, 0), Expr::c(0.0), scale],
+    )
+    .unwrap();
+    let plan = compile(&g, &PlannerConfig::default()).unwrap();
+    let red = plan.reduced();
+    assert!(has_gaussian_marginal(red), "{:#?}", plan.decisions);
+    assert_eq!(red.dim(), 1);
+    for a_val in [-1.0_f64, 1.0_f64] {
+        let mut grad = [0.0_f64];
+        let lp = red.eval_log_density_grad(&[a_val], &mut grad).unwrap();
+        assert!(lp.is_finite(), "lp not finite at a={a_val}");
+        assert!(
+            (grad[0] - (-a_val)).abs() < 1e-11,
+            "a={a_val}: expected grad {}, got {}",
+            -a_val,
+            grad[0]
+        );
+    }
+}
+
 // ------------------------------------------------------------------------------------
 // Dense scaled precision (MVN member, `add_p` / `add_b` contraction) + Wiener drift.
 // ------------------------------------------------------------------------------------

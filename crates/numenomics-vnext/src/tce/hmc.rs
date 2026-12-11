@@ -780,18 +780,32 @@ pub fn find_reasonable_eps(
             f64::NEG_INFINITY
         }
     };
-    let log_a = eval_log_accept(eps, &mut scratch);
-    let a = if log_a > 0.5_f64.ln() { 1.0 } else { -1.0 };
-    for _ in 0..24 {
-        let next_eps = if a > 0.0 { 2.0 * eps } else { 0.5 * eps };
-        if !(1e-7..=10.0).contains(&next_eps) {
-            break;
+    let log_half = 0.5_f64.ln();
+    let mut log_a = eval_log_accept(eps, &mut scratch);
+    if log_a > log_half {
+        for _ in 0..24 {
+            let next_eps = 2.0 * eps;
+            if next_eps > 10.0 {
+                break;
+            }
+            let la = eval_log_accept(next_eps, &mut scratch);
+            if la <= log_half {
+                break;
+            }
+            eps = next_eps;
         }
-        let log_a_cur = eval_log_accept(eps, &mut scratch);
-        if a * log_a_cur <= -a * 0.5_f64.ln() {
-            break;
+    } else {
+        for _ in 0..24 {
+            let next_eps = 0.5 * eps;
+            if next_eps < 1e-7 {
+                break;
+            }
+            eps = next_eps;
+            log_a = eval_log_accept(eps, &mut scratch);
+            if log_a > log_half {
+                break;
+            }
         }
-        eps = next_eps;
     }
     eps
 }
@@ -1006,6 +1020,37 @@ mod tests {
             (sum_x01 / nf - 0.8).abs() < 0.18,
             "E[x0 x1] = {}",
             sum_x01 / nf
+        );
+    }
+
+    #[test]
+    fn find_reasonable_eps_crosses_half_accept_both_directions() {
+        use crate::sampling::{self, StreamTag};
+        use numenomics_core::rng::PhaseDomain;
+        struct StdGauss1d;
+        impl Potential for StdGauss1d {
+            fn dim(&self) -> usize {
+                1
+            }
+            fn eval(&self, x: &[f64], grad: &mut [f64]) -> (f64, f64) {
+                grad[0] = -x[0];
+                (-0.5 * x[0] * x[0], 0.0)
+            }
+        }
+        let pot = StdGauss1d;
+        let pt = Point::new(&pot, vec![0.0]).unwrap();
+        let metric = Metric::Diag(vec![1.0]);
+        let mut rng_grow = sampling::stream(1, PhaseDomain::Pilot, 0, StreamTag::Fit, 0);
+        let eps_grow = find_reasonable_eps(&pot, &pt, &metric, 0.1, &mut rng_grow);
+        assert!(
+            eps_grow > 0.1 && eps_grow <= 10.0,
+            "expected growth from 0.1, got {eps_grow}"
+        );
+        let mut rng_shrink = sampling::stream(1, PhaseDomain::Pilot, 0, StreamTag::Fit, 0);
+        let eps_shrink = find_reasonable_eps(&pot, &pt, &metric, 10.0, &mut rng_shrink);
+        assert!(
+            eps_shrink < 10.0 && eps_shrink > 0.1,
+            "expected shrinkage from 10.0 to O(1), got {eps_shrink}"
         );
     }
 }

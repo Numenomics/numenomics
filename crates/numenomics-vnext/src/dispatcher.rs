@@ -1448,6 +1448,34 @@ fn run_ilt_route(
         IltSampler::B => IltStructure::latent_field(Arc::clone(&g))?,
     };
     let t = GraphTarget::new(Arc::clone(&g));
+    struct SharedCountTarget<'a, T: Target> {
+        inner: &'a T,
+        evals: core::sync::atomic::AtomicU64,
+    }
+    impl<T: Target> SharedCountTarget<'_, T> {
+        fn count(&self) -> u64 {
+            self.evals.load(core::sync::atomic::Ordering::Relaxed)
+        }
+    }
+    impl<T: Target> Target for SharedCountTarget<'_, T> {
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            self.evals
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            self.inner.log_density(x)
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            self.evals
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            self.inner.log_density_grad(x, grad)
+        }
+    }
+    let counted = SharedCountTarget {
+        inner: &t,
+        evals: core::sync::atomic::AtomicU64::new(0),
+    };
     let n_req = contract.n_req();
     let chains = hw
         .free_width(contract.memory_bytes)
@@ -1459,7 +1487,7 @@ fn run_ilt_route(
         Vec<Vec<f64>>,
         Option<Vec<f64>>,
         Option<Metric>,
-    ) = match laplace(&t, contract) {
+    ) = match laplace(&counted, contract) {
         Some(pf) => {
             let full_dim = g.dim();
             let gvar: Vec<f64> = s
@@ -1493,30 +1521,31 @@ fn run_ilt_route(
         None => (vec![vec![0.0; g.dim()]], None, None),
     };
     if sampler == IltSampler::B && s.blocks.iter().all(is_std_normal_block) {
-        let nuts_chains = chains.clamp(4, 4);
-        let n_warm = optimal_warmup_length(g.dim(), n_req).max(250);
-        let batch_draws = (2 * n_req).div_ceil(nuts_chains).max(150);
+        let init_evals = counted.count();
+        let rem_evals = (contract.budget_evals as u64).saturating_sub(init_evals);
+        let n_warm = optimal_warmup_length(g.dim(), n_req).max(50);
+        let batch_draws = n_req.div_ceil(chains).max(50);
         let scfg = StationaryConfig {
             kernel: StationaryKernel::PooledNuts,
             use_mams: false,
-            chains: nuts_chains,
-            superchains: nuts_chains,
+            chains,
+            superchains: chains,
             n_req,
             n_warmup: n_warm,
             batch_draws,
-            max_evals: contract.budget_evals as u64,
+            max_evals: rem_evals,
             seed: contract.seed,
             init_metric: None,
             alpha: contract.alpha,
         };
-        let out = run_stationary(&t, &inits, &scfg)?;
+        let out = run_stationary(&counted, &inits, &scfg)?;
         let draws = out.pooled();
         let mut res = base_result(Route::IltCsir(sampler), reason, g.coord_names(), draws);
         back_sample(plan, &mut res, contract.seed)?;
         res.diagnostics.rhat = Some(out.convergence.split_rhat);
         res.diagnostics.ess = Some(out.convergence.ess_bulk);
         res.diagnostics.divergences = out.n_divergent;
-        res.diagnostics.n_evals = out.n_evals;
+        res.diagnostics.n_evals = counted.count();
         let mut un = Vec::new();
         if out.converged {
             res.claims.push(ClaimResult::new(

@@ -513,7 +513,7 @@ impl LocalTape {
                         }
                         BinOp::Div => {
                             adj[a as usize] += g / vb;
-                            adj[b as usize] -= g * va / (vb * vb);
+                            adj[b as usize] -= (g * (va / vb)) / vb;
                         }
                     }
                 }
