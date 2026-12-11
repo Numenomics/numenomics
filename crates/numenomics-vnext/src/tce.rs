@@ -2284,21 +2284,29 @@ mod tests {
             }
         }
         // Speedup at the high-dimensional gate size the dispatcher actually calls.
+        // Min-of-3 wall times (the suite runs tests in parallel, so single timings
+        // are load-sensitive; the minimum estimates unloaded cost).
         let (n, d) = (2048usize, 128usize);
         let a = make(n, d, 0.0, false);
         let b = make(n, d, 0.0, false);
-        let t0 = std::time::Instant::now();
-        let dense = moments_agree_dense(&a, 2000.0, &b, 2000.0, 0.05, 99);
-        let t_dense = t0.elapsed();
-        let t0 = std::time::Instant::now();
-        let blocked = moments_agree(&a, 2000.0, &b, 2000.0, 0.05, 99);
-        let t_blocked = t0.elapsed();
+        let mut t_dense = f64::INFINITY;
+        let mut t_blocked = f64::INFINITY;
+        let mut dense = false;
+        let mut blocked = false;
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            dense = moments_agree_dense(&a, 2000.0, &b, 2000.0, 0.05, 99);
+            t_dense = t_dense.min(t0.elapsed().as_secs_f64());
+            let t0 = std::time::Instant::now();
+            blocked = moments_agree(&a, 2000.0, &b, 2000.0, 0.05, 99);
+            t_blocked = t_blocked.min(t0.elapsed().as_secs_f64());
+        }
         assert_eq!(blocked, dense);
         assert!(
             t_blocked < t_dense,
-            "blocked {t_blocked:?} should beat dense {t_dense:?} at d={d}, n={n}"
+            "blocked {t_blocked:.3}s should beat dense {t_dense:.3}s at d={d}, n={n}"
         );
-        eprintln!("S2 blocked-Gram: dense {t_dense:?} vs blocked {t_blocked:?} (d={d}, n={n})");
+        eprintln!("S2 blocked-Gram: dense {t_dense:.3}s vs blocked {t_blocked:.3}s (d={d}, n={n})");
     }
 
     /// `#12` / `F-11`: the split pilot reweights the basins on half A, selects on fresh
