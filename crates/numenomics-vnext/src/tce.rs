@@ -100,6 +100,18 @@ pub struct TceConfig {
     pub hardware: HardwareProfile,
     /// Optional normalized reference `q0` (else Pathfinder + defensive mixture).
     pub q0: Option<Arc<dyn Proposal>>,
+    /// Basins discovered by an external reference fit (e.g. the symmetry
+    /// quotient driver, which canonicalizes multipath Pathfinder basins
+    /// into a fundamental domain before calling [`run_tce`]). When present
+    /// and non-empty, [`run_tce`] rebuilds the multi-path reference from
+    /// these basins ([`MultipathReference::from_basins`], i.e. the same
+    /// defensive basin mixture the caller supplied as `q0`) instead of
+    /// treating `q0` as an opaque caller proposal: pilot reweighting,
+    /// stratified seeding, the multimodal ancestor raise and basin
+    /// trapping checks all see the basins, and `n_basins` /
+    /// `basin_weights` are reported from them. `None`/empty keeps the
+    /// caller-`q0` semantics.
+    pub prepared_basins: Option<Vec<PathfinderResult>>,
     /// Optional initial point for Pathfinder.
     pub init: Option<Vec<f64>>,
     /// Force the number of temperatures (`Some(0)` = Depth-1 IS; testing / expert use).
@@ -141,6 +153,7 @@ impl TceConfig {
             contract,
             hardware,
             q0: None,
+            prepared_basins: None,
             init: None,
             force_depth: None,
             stationary: true,
@@ -149,6 +162,15 @@ impl TceConfig {
             require_evidence,
             soa_backend: None,
         }
+    }
+
+    /// Whether `q0` is a genuine caller proposal (no prepared basins):
+    /// the runs that treat a caller reference specially (no basin
+    /// reweighting, no T2 fast path, no transform lift) key on this, so
+    /// a prepared multi-path reference supplied together with its
+    /// mixture as `q0` keeps full basin-aware semantics.
+    pub fn uses_caller_q0(&self) -> bool {
+        self.q0.is_some() && self.prepared_basins.as_ref().is_none_or(Vec::is_empty)
     }
 }
 
@@ -400,6 +422,28 @@ enum Reference {
 /// Build the reference `q0`: the caller's, or the multi-path Pathfinder defensive mixture
 /// together with its basins.
 fn reference(target: &dyn Target, cfg: &TceConfig) -> Result<Reference, VNextError> {
+    if let Some(basins) = cfg.prepared_basins.as_ref().filter(|b| !b.is_empty()) {
+        // Prepared basins (e.g. canonicalized by the symmetry quotient
+        // driver): rebuild the multi-path reference so pilot reweighting,
+        // restarts and basin trapping see the basins instead of an opaque
+        // caller mixture. The rebuild is the same defensive basin mixture
+        // the caller supplied as `q0` when the two come from one fit.
+        let mut reference = MultipathReference::from_basins(
+            basins.clone(),
+            PathfinderConfig {
+                max_evals: cfg.contract.budget_evals / 20,
+                seed: cfg.contract.seed,
+                alpha: cfg.contract.alpha,
+            },
+            cfg.contract.alpha,
+        )?;
+        // Discovery already spent its pool externally (charged by the
+        // caller against the shared budget), so no restart pool remains
+        // on this reference's own books; pilot-tail restarts still draw
+        // on the counted target and are budget-checked by the caller.
+        reference.n_evals = reference.config.max_evals;
+        return Ok(Reference::Multipath(reference));
+    }
     if let Some(q) = &cfg.q0 {
         return Ok(Reference::Caller(Arc::clone(q)));
     }
@@ -1213,7 +1257,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         && !k_certified(initial_k_hat);
     if !initial_unimodal_certified
         && !high_d_sym_multimodal
-        && cfg.q0.is_none()
+        && !cfg.uses_caller_q0()
         && d >= 2
         && cfg.contract.budget_evals >= 512
         && counter.total() + (tf_budget as u64) < (cfg.contract.budget_evals as u64) / 2
@@ -1227,6 +1271,10 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         if let Some(tf) = fit_candidate_transform(&tgt, seed, tf_budget) {
             let t_tgt = TransformedTarget::new(&tgt, tf);
             let mut cfg1 = cfg.clone();
+            // Fresh discovery on the transformed target: prepared basins
+            // and the caller mixture live in original coordinates.
+            cfg1.prepared_basins = None;
+            cfg1.q0 = None;
             cfg1.contract.seed = seed ^ 0x4341_4E31;
             if let Ok(ref_z) = self::reference(&t_tgt, &cfg1) {
                 let (q0_z, basins_z, half_b_z, bw_z) =
@@ -1259,6 +1307,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             {
                 let t_tgt = TransformedTarget::with_funnel(&tgt, ft, tf_inner);
                 let mut cfg2 = cfg.clone();
+                cfg2.prepared_basins = None;
+                cfg2.q0 = None;
                 cfg2.contract.seed = seed ^ 0x4341_4E32;
                 if let Ok(ref_z) = self::reference(&t_tgt, &cfg2) {
                     let (q0_z, basins_z, half_b_z, bw_z) =
@@ -1350,7 +1400,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     // so we allow speculative `PooledNuts` seeded directly from the single Pathfinder basin
     // and accept only when all chains converge cleanly with zero divergences.
     let t2_draws_eligible = cfg.contract.target_tier == RequestedTier::T2
-        && cfg.q0.is_none()
+        && !cfg.uses_caller_q0()
         && !cfg.require_evidence
         && !cfg.coupled
         && cfg.force_depth.is_none()

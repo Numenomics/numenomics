@@ -154,7 +154,12 @@ struct RunResult {
     min_ess: f64,
     ess_per_s: f64,
     extra: String,
+    /// Real per-chain draws when the sampler produced chains; empty
+    /// when only pooled draws exist (never fabricated by chunking).
     chains: Vec<Vec<Vec<f64>>>,
+    /// Pooled draws (all chains flattened, or the sampler's pooled
+    /// readout when it produced no chains) for predictive metrics.
+    draws: Vec<Vec<f64>>,
 }
 
 fn hw_profile() -> HardwareProfile {
@@ -319,6 +324,7 @@ fn extract_oracle_result(
                 min_ess,
                 ess_per_s: min_ess / exec_s.max(1e-6),
                 extra: String::new(),
+                draws: chains.iter().flatten().cloned().collect(),
                 chains,
             }
         }
@@ -336,6 +342,7 @@ fn extract_oracle_result(
                 ess_per_s: 0.0,
                 extra: "TIMEOUT/ERR".to_owned(),
                 chains: Vec::new(),
+                draws: Vec::new(),
             }
         }
     }
@@ -389,12 +396,16 @@ fn run_vnext(name: &str, dim: usize, func: LogProbGradFn, seed: u64) -> RunResul
         min_ess,
         ess_per_s: min_ess / exec_s.max(1e-6),
         extra: format!("route={:?} ok={}", res.route, out.is_completed()),
+        draws: chains.iter().flatten().cloned().collect(),
         chains,
     }
 }
 
 fn enrich_extra(r: &mut RunResult, model_id: usize) {
-    if r.chains.is_empty() {
+    // Models 1/3 need real chains; model 5 (moons) keeps pooled draws
+    // for predictive metrics even when no chains exist (Fn diagnostics
+    // then report NaN, below).
+    if r.chains.is_empty() && model_id != 5 {
         return;
     }
     match model_id {
@@ -426,8 +437,30 @@ fn enrich_extra(r: &mut RunResult, model_id: usize) {
         }
         5 => {
             let m = Bnn2LayerMoons::new();
-            let flat: Vec<Vec<f64>> = r.chains.iter().flatten().cloned().collect();
+            // Predictive metrics use pooled draws (real chains flattened
+            // when present, else the sampler's pooled readout).
+            let flat: Vec<Vec<f64>> = if !r.draws.is_empty() {
+                r.draws.clone()
+            } else {
+                r.chains.iter().flatten().cloned().collect()
+            };
+            if flat.is_empty() {
+                return;
+            }
             let (elpd, brier) = m.test_metrics(&flat);
+            if r.chains.is_empty() {
+                // No real per-chain draws: function-space ESS/Rhat are
+                // unavailable (never fabricated by chunking pooled draws).
+                r.extra = format!(
+                    "{} elpd={:.2} brier={:.4} fn_ess={:.1} fn_rhat={:.3}",
+                    r.extra,
+                    elpd,
+                    brier,
+                    f64::NAN,
+                    f64::NAN
+                );
+                return;
+            }
             // Function-space ESS / Rhat on first 8 test points' predicted probabilities
             let mut f_min_ess = f64::INFINITY;
             let mut f_max_rhat = 0.0_f64;
@@ -722,6 +755,7 @@ fn run_vnext_moons_quotient(name: &str, dim: usize, func: LogProbGradFn, seed: u
                 ess_per_s: 0.0,
                 extra: format!("ERR: symmetry group: {e}"),
                 chains: Vec::new(),
+                draws: Vec::new(),
             };
         }
     };
@@ -733,11 +767,22 @@ fn run_vnext_moons_quotient(name: &str, dim: usize, func: LogProbGradFn, seed: u
         &group,
         Bnn2LayerMoons::symmetry_blocked_perm(),
     );
-    let flat_draws = r.draws.clone();
-    let chains = r.chains.unwrap_or_else(|| {
-        chunk_to_chains(&flat_draws, 4)
-    });
-    let (max_rhat, min_ess, _, _) = compute_rhat_ess(&chains, dim);
+    moons_result_from_quotient(name, dim, r)
+}
+
+/// Convert a quotient run into the moons `RunResult` row. Real chains
+/// are kept as-is; when the sampler produced only pooled draws
+/// (`chains: None`) they stay pooled — never chunked into fabricated
+/// chains — and the chain diagnostics (`max_rhat`/`min_ess`, and the
+/// function-space diagnostics in `enrich_extra`) report `NaN`.
+fn moons_result_from_quotient(name: &str, dim: usize, r: QuotientRun) -> RunResult {
+    let chains = r.chains.unwrap_or_default();
+    let (max_rhat, min_ess) = if chains.is_empty() {
+        (f64::NAN, f64::NAN)
+    } else {
+        let (rhat, ess, _, _) = compute_rhat_ess(&chains, dim);
+        (rhat, ess)
+    };
     RunResult {
         model: name.to_owned(),
         method: "Cascade_vNext".to_owned(),
@@ -748,6 +793,7 @@ fn run_vnext_moons_quotient(name: &str, dim: usize, func: LogProbGradFn, seed: u
         min_ess,
         ess_per_s: min_ess / r.exec_s.max(1e-6),
         extra: r.details,
+        draws: r.draws,
         chains,
     }
 }
@@ -1504,6 +1550,53 @@ mod tests {
         assert!(
             none_ess.is_nan(),
             "None chain metadata should report NaN FnESS, got {none_ess}"
+        );
+    }
+
+    #[test]
+    fn moons_quotient_none_chains_yields_nan_fn_diagnostics() {
+        // Pooled draws with no real chains: no fabricated chains, NaN
+        // chain/Fn diagnostics, pooled draws kept for predictive metrics.
+        let dim = Bnn2LayerMoons::new().dim();
+        let draws: Vec<Vec<f64>> = (0..40)
+            .map(|i| {
+                (0..dim)
+                    .map(|j| 0.3 * ((i * 17 + j * 7) as f64).sin())
+                    .collect()
+            })
+            .collect();
+        let r = QuotientRun {
+            exec_s: 1.0,
+            evals: 400,
+            n_div: 0,
+            details: "readout=ImportanceSampling; chains=None".to_owned(),
+            draws: draws.clone(),
+            chains: None,
+        };
+        let mut result = moons_result_from_quotient("bnn_2layer_xor_moons", dim, r);
+        assert!(
+            result.chains.is_empty(),
+            "chains=None must not fabricate chains, got {} chains",
+            result.chains.len()
+        );
+        assert_eq!(result.draws, draws);
+        assert!(result.max_rhat.is_nan(), "MaxRhat must be NaN without chains");
+        assert!(result.min_ess.is_nan(), "MinESS must be NaN without chains");
+        enrich_extra(&mut result, 5);
+        assert!(
+            result.extra.contains("elpd="),
+            "pooled predictive metrics must be kept: {}",
+            result.extra
+        );
+        assert!(
+            result.extra.contains("fn_rhat=NaN"),
+            "FnRhat must be NaN without chains: {}",
+            result.extra
+        );
+        assert!(
+            result.extra.contains("fn_ess=NaN"),
+            "FnESS must be NaN without chains: {}",
+            result.extra
         );
     }
 
