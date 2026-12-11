@@ -312,17 +312,22 @@ fn transform_beats_identity(half_b_z: &IsRun, half_b_id: &IsRun, alpha: f64) -> 
         .iter()
         .filter(|v| v.is_finite())
         .count();
-    let n_fin_id = half_b_id
-        .log_weights
-        .iter()
-        .filter(|v| v.is_finite())
-        .count();
-    let len_z = half_b_z.log_weights.len();
-    let len_id = half_b_id.log_weights.len();
-    // Never accept a candidate that degrades finite-weight coverage (e.g. mostly -inf
-    // weights with a few equal finite weights producing artificially zero variance).
-    if n_fin_z < 2 || n_fin_z.saturating_mul(len_id) < n_fin_id.saturating_mul(len_z) {
+    // ESS includes zero-weight (-inf) draws, so requiring strictly higher ESS prevents a
+    // collapsed candidate (e.g. mostly -inf weights + 2 equal finite weights) from winning
+    // via artificially zero variance over its tiny finite subset.
+    if n_fin_z < 2 || !(half_b_z.ess > half_b_id.ess) {
         return false;
+    }
+    // A valid bijection preserves Z (`pushforward_evidence_invariant`); if the transformed
+    // Half-B evidence drops significantly below identity's at level `1 - alpha`, the
+    // transform zoomed into one basin and dropped posterior mass (e.g. spike-and-slab).
+    if half_b_id.log_z.is_finite() {
+        let z_se = (half_b_z.log_z_se.powi(2) + half_b_id.log_z_se.powi(2)).sqrt();
+        if !half_b_z.log_z.is_finite()
+            || half_b_z.log_z + norm_quantile(1.0 - alpha) * z_se < half_b_id.log_z
+        {
+            return false;
+        }
     }
     let var_and_sq = |lw: &[f64]| -> (f64, Vec<f64>) {
         let fin: Vec<f64> = lw.iter().copied().filter(|v| v.is_finite()).collect();
@@ -356,13 +361,12 @@ fn transform_beats_identity(half_b_z: &IsRun, half_b_id: &IsRun, alpha: f64) -> 
     }
     let k_z = batch_k_hat(half_b_z);
     let k_id = batch_k_hat(half_b_id);
-    let ess_ok = half_b_z.ess > half_b_id.ess
+    half_b_z.ess > half_b_id.ess
         && match (k_z, k_id) {
             (Some(kz), Some(kid)) => kz <= kid,
             (Some(_), None) => true,
             _ => false,
-        };
-    ess_ok && var_z <= var_id
+        }
 }
 
 /// The TCE reference before its pilot: the caller's proposal, or the multi-path
@@ -2107,7 +2111,11 @@ mod tests {
         let (_, _, half_b_z, _) = reweighted_pilot(&t_banana, ref_z, 200, 11);
         assert!(
             transform_beats_identity(&half_b_z, &half_b_id, cfg_b.contract.alpha),
-            "expected FrozenTransform to beat identity on banana Half B"
+            "expected FrozenTransform to beat identity on banana Half B: ess_z={:.2} ess_id={:.2} kz={:?} kid={:?}",
+            half_b_z.ess,
+            half_b_id.ess,
+            super::batch_k_hat(&half_b_z),
+            super::batch_k_hat(&half_b_id),
         );
         let out_b = run_tce(&banana, &cfg_b).unwrap();
         assert!(out_b.completed, "banana run_tce should complete");
