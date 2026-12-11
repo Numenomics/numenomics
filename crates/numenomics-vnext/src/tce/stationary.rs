@@ -778,7 +778,7 @@ fn run_chees(
     // Metric windows: cross-fold re-estimation at 1/4, 1/2 and 3/4 of warmup; the last
     // quarter tunes eps and T under the frozen metric.
     let barriers = [n_warm / 4, n_warm / 2, 3 * n_warm / 4];
-    let mut window: [Vec<Vec<f64>>; 2] = [Vec::new(), Vec::new()];
+    let mut window: [Vec<(usize, Vec<f64>, Vec<f64>)>; 2] = [Vec::new(), Vec::new()];
     let max_steps = 1usize << 10;
     let basins = global.map(|g| g.q0.basin_charts()).unwrap_or_default();
     let step =
@@ -870,16 +870,49 @@ fn run_chees(
                 ch.point = o.next;
             }
             if it >= n_warm / 8 {
-                window[c % 2].push(ch.point.x.clone());
+                window[c % 2].push((c, ch.point.x.clone(), ch.point.grad.clone()));
             }
         }
         if barriers.contains(&(it + 1)) {
             for f in 0..2 {
                 let other = &window[1 - f];
                 if other.len() > 1 {
-                    let refs: Vec<&[f64]> = other.iter().map(Vec::as_slice).collect();
-                    folds[f].metric = Metric::from_samples(&refs, None);
-                    let e = folds[f].da.eps();
+                    let old_scale = (folds[f].metric.diag_variances().iter().sum::<f64>()
+                        / d.max(1) as f64)
+                        .sqrt()
+                        .max(f64::MIN_POSITIVE);
+                    // Center draws within each chain so separated modes do not inflate
+                    // draw variance with between-mode distance.
+                    let n_ch = chains.len();
+                    let mut ch_mean = vec![vec![0.0; d]; n_ch];
+                    let mut ch_cnt = vec![0usize; n_ch];
+                    for (ci, x, _) in other {
+                        ch_cnt[*ci] += 1;
+                        for j in 0..d {
+                            ch_mean[*ci][j] += x[j];
+                        }
+                    }
+                    for ci in 0..n_ch {
+                        if ch_cnt[ci] > 0 {
+                            let inv = 1.0 / ch_cnt[ci] as f64;
+                            for v in &mut ch_mean[ci] {
+                                *v *= inv;
+                            }
+                        }
+                    }
+                    let centered: Vec<Vec<f64>> = other
+                        .iter()
+                        .map(|(ci, x, _)| x.iter().zip(&ch_mean[*ci]).map(|(a, m)| a - m).collect())
+                        .collect();
+                    let x_refs: Vec<&[f64]> = centered.iter().map(Vec::as_slice).collect();
+                    let g_refs: Vec<&[f64]> = other.iter().map(|(_, _, g)| g.as_slice()).collect();
+                    folds[f].metric = Metric::from_draws_and_grads(&x_refs, &g_refs, None, 1.0);
+                    let new_scale = (folds[f].metric.diag_variances().iter().sum::<f64>()
+                        / d.max(1) as f64)
+                        .sqrt()
+                        .max(f64::MIN_POSITIVE);
+                    let e = (folds[f].da.eps() * (old_scale / new_scale))
+                        .clamp(f64::MIN_POSITIVE, QUARTER_PERIOD);
                     folds[f].da = DualAveraging::new(e, HMC_OPTIMAL_ACCEPT);
                 }
             }
@@ -1083,6 +1116,18 @@ fn metric_to_low_rank_diag(m: &Metric, d: usize) -> Option<LowRankDiagMetric> {
                 Some(LowRankDiagMetric::diagonal(&diag_var))
             } else {
                 Some(LowRankDiagMetric::from_parts(&diag_var, basis, &eig_delta))
+            }
+        }
+        Metric::LowRankDiag(lr) => {
+            if lr.basis().is_empty() {
+                Some(LowRankDiagMetric::diagonal(lr.diag()))
+            } else {
+                let eig_delta: Vec<f64> = lr.eigvals().iter().map(|&lam| lam - 1.0).collect();
+                Some(LowRankDiagMetric::from_parts(
+                    lr.diag(),
+                    lr.basis().to_vec(),
+                    &eig_delta,
+                ))
             }
         }
         Metric::Diag(_) | Metric::Dense(_) => Some(LowRankDiagMetric::diagonal(&diag_var)),

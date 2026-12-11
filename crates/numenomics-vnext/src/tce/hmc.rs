@@ -100,6 +100,8 @@ pub enum Metric {
     Diag(Vec<f64>),
     /// Dense `M^{-1} = L L^T` (lower Cholesky `L`, row-major).
     Dense(Vec<f64>),
+    /// Low-rank + diagonal Fisher-draw geometric-mean metric (`O(r d)`).
+    LowRankDiag(crate::tce::metric_adapt::LowRankDiagMetric),
 }
 
 impl Metric {
@@ -225,6 +227,61 @@ impl Metric {
         )
     }
 
+    /// Nutpie geometric-mean + low-rank metric from both draws and log-density gradients.
+    ///
+    /// Uses `sqrt(Var(theta_i) / Var(d_i log_pi))` on the diagonal, and when
+    /// `ess_indep > d + 1` (Wishart nonsingularity boundary) extracts low-rank Fisher-draw
+    /// geometric-mean directions via [`crate::tce::metric_adapt::LowRankDiagMetric`].
+    pub fn from_draws_and_grads(
+        draws: &[&[f64]],
+        grads: &[&[f64]],
+        weights: Option<&[f64]>,
+        corr: f64,
+    ) -> Self {
+        let n = draws.len();
+        let d = draws.first().map_or(0, |s| s.len());
+        if n == 0 || d == 0 {
+            return Self::identity(d);
+        }
+        if grads.len() != n {
+            return Self::from_samples_with_corr(draws, weights, corr);
+        }
+        let ess = match weights {
+            None => n as f64,
+            Some(wr) => {
+                let s: f64 = wr
+                    .iter()
+                    .copied()
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .sum();
+                if s > 0.0 {
+                    let sq: f64 = wr
+                        .iter()
+                        .copied()
+                        .filter(|x| x.is_finite() && *x > 0.0)
+                        .map(|x| (x / s) * (x / s))
+                        .sum();
+                    if sq > 0.0 { 1.0 / sq } else { 0.0 }
+                } else {
+                    0.0
+                }
+            }
+        };
+        let ess_indep = ess / corr.max(1.0);
+        if ess_indep > (d + 1) as f64 && d > 1 {
+            let max_rank = d.min((ess_indep as usize).saturating_sub(1));
+            let lr = crate::tce::metric_adapt::LowRankDiagMetric::from_draws_and_grads(
+                draws, grads, weights, max_rank,
+            );
+            if lr.rank() > 0 {
+                return Self::LowRankDiag(lr);
+            }
+        }
+        Self::Diag(crate::tce::metric_adapt::geometric_mean_diag_inv_mass(
+            draws, grads, weights,
+        ))
+    }
+
     /// Diagonal of `M^{-1}` (marginal variances), for diagonal-metric fallbacks.
     pub fn diag_variances(&self) -> Vec<f64> {
         match self {
@@ -235,6 +292,7 @@ impl Metric {
                     .map(|r| (0..=r).map(|c| l[r * d + c] * l[r * d + c]).sum())
                     .collect()
             }
+            Self::LowRankDiag(m) => m.diag_variances(),
         }
     }
 
@@ -249,6 +307,7 @@ impl Metric {
                 linalg::solve_upper_t(l, d, &mut z);
                 z
             }
+            Self::LowRankDiag(m) => m.sample_momentum(rng),
         }
     }
 
@@ -273,6 +332,7 @@ impl Metric {
                 linalg::mul_lower_t_into(l, d, p, lt);
                 linalg::mul_lower_into(l, d, lt, out);
             }
+            Self::LowRankDiag(m) => m.velocity_into(p, out),
         }
     }
 
@@ -290,6 +350,7 @@ impl Metric {
                 linalg::mul_lower_t_into(l, p.len(), p, lt);
                 0.5 * linalg::dot(lt, lt)
             }
+            Self::LowRankDiag(m) => m.kinetic(p),
         }
     }
 
@@ -302,6 +363,7 @@ impl Metric {
                 linalg::solve_lower(l, x.len(), &mut z);
                 z.iter().map(|a| a * a).sum()
             }
+            Self::LowRankDiag(m) => m.mass_norm2(x),
         }
     }
 }
