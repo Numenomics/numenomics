@@ -16,17 +16,17 @@ use std::sync::Arc;
 
 use common::hardware;
 use numenomics_core::rng::PhaseDomain;
-use numenomics_sbi::{TailFlowConfig, TailFlowSbi};
+use numenomics_sbi::{ProposalScope, StudentTDefensiveProposal, TailFlowConfig, TailFlowSbi};
 use numenomics_vnext::laws::{RequestedTier, StationaryKernel, UserContract};
 use numenomics_vnext::sampling::{self, StreamTag};
 use numenomics_vnext::target::{FnTarget, Target};
+use numenomics_vnext::tce::TceConfig;
 use numenomics_vnext::tce::metric_adapt::{
     LowRankDiagMetric, draw_only_diag_inv_mass, geometric_mean_diag_inv_mass,
 };
 use numenomics_vnext::tce::proposal::{GaussianProposal, StudentTProposal};
 use numenomics_vnext::tce::sbi_bridge::debias_sbi_with_tce;
 use numenomics_vnext::tce::stationary::{StationaryConfig, run_stationary};
-use numenomics_vnext::tce::{TceConfig, run_tce};
 
 fn diag_preconditioned_kappa(inv_mass: &[f64], true_vars: &[f64]) -> f64 {
     let mut min_r = f64::INFINITY;
@@ -295,33 +295,45 @@ fn integration_tailflow_sbi_defensive_debiasing() {
         ..UserContract::default()
     };
     let cfg = TceConfig::new(contract, hardware());
-    let res = debias_sbi_with_tce(&true_target, flow, vec![0.0], &cfg, tail).unwrap();
+
+    // 1. TailFlowSbi intentionally omits exact normalized log_prob (returns None), so
+    //    debias_sbi_with_tce must reject it rather than silently treating density as 0.
+    let err = debias_sbi_with_tce(&true_target, flow, vec![0.0], &cfg, tail.clone())
+        .expect_err("density-free TailFlowSbi must be rejected to preserve F-11 unbiasedness");
+    assert!(
+        err.to_string().contains("evaluable normalized log_prob"),
+        "unexpected error: {err}"
+    );
+
+    // 2. An exact-density misspecified SBI proposal (shifted to [2.0, -2.0], narrow scale 0.4,
+    //    near-Gaussian df = 30) is debiased by TCE to exact posterior moments and unbiased ln Z.
+    let misspecified = Arc::new(
+        StudentTDefensiveProposal::new(
+            vec![2.0, -2.0],
+            vec![0.4, 0.4],
+            30.0,
+            ProposalScope::Global,
+        )
+        .unwrap(),
+    );
+    let res = debias_sbi_with_tce(&true_target, misspecified, vec![0.0], &cfg, tail).unwrap();
 
     assert!(res.tce.evidence_complete);
     assert!(
-        res.tce.mean[0].abs() < 0.3 && res.tce.mean[1].abs() < 0.3,
+        res.tce.log_z.abs() < (3.0 * res.tce.log_z_se).max(0.15),
+        "F-11 unbiased evidence ln Z should be within 3 SE of 0.0 directly from debiased SBI, got {} +/- {}",
+        res.tce.log_z,
+        res.tce.log_z_se
+    );
+    assert!(
+        res.tce.mean[0].abs() < 0.25 && res.tce.mean[1].abs() < 0.25,
         "debiased mean should recover [0, 0], got {:?}",
         res.tce.mean
     );
     assert!(
         res.debiased_log_score > res.raw_log_score,
-        "debiased proper log score ({}) must exceed raw TailFlow ({})",
+        "debiased proper log score ({}) must exceed raw misspecified SBI ({})",
         res.debiased_log_score,
         res.raw_log_score
-    );
-
-    // Exact normalized reference q0 -> F-11 unbiased evidence ln Z ~ 0.0.
-    let mut direct_cfg = cfg;
-    direct_cfg.q0 = Some(Arc::new(StudentTProposal::new(
-        GaussianProposal::isotropic(vec![0.0, 0.0], 2.0),
-        3.0,
-    )));
-    let direct_out = run_tce(&true_target, &direct_cfg).unwrap();
-    assert!(direct_out.evidence_complete);
-    assert!(
-        direct_out.log_z.abs() < 0.15,
-        "unbiased evidence ln Z should be ~0.0, got {} +/- {}",
-        direct_out.log_z,
-        direct_out.log_z_se
     );
 }

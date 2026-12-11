@@ -17,7 +17,7 @@
 //! satisfies the uniform Hesterberg (1995) bound `pi(theta) / q_def(theta) <= lambda^{-1} * (pi(theta) / t_nu(theta))`,
 //! guaranteeing finite second moment / chi^2 whenever `t_nu` dominates the target tails.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
@@ -39,6 +39,7 @@ pub struct DefensiveSbiProposal<A> {
     lambda: f64,
     log_one_minus_lambda: f64,
     log_lambda: f64,
+    fault: Arc<Mutex<Option<String>>>,
 }
 
 impl<A> Clone for DefensiveSbiProposal<A> {
@@ -50,6 +51,7 @@ impl<A> Clone for DefensiveSbiProposal<A> {
             lambda: self.lambda,
             log_one_minus_lambda: self.log_one_minus_lambda,
             log_lambda: self.log_lambda,
+            fault: Arc::clone(&self.fault),
         }
     }
 }
@@ -86,6 +88,23 @@ impl<A: ExternalProposalAdapter + Send + Sync> DefensiveSbiProposal<A> {
                 "defensive mixture weight lambda must be in (0, 1), got {lambda}"
             )));
         }
+        // Verify that the adapter provides an evaluable normalized density.
+        // Without a normalized `log_prob`, the defensive mixture density does not match
+        // the sampling distribution and breaks F-11 unbiasedness.
+        let probe = &tail.core.mean;
+        match adapter.log_prob(probe, ProposalContext::global(&y_obs)) {
+            None => {
+                return Err(VNextError::InvalidInput(
+                    "SBI adapter does not provide an evaluable normalized log_prob; cannot form an unbiased defensive mixture".into(),
+                ));
+            }
+            Some(lp) if lp.is_nan() || lp == f64::INFINITY => {
+                return Err(VNextError::InvalidInput(format!(
+                    "SBI adapter returned invalid log_prob ({lp}) at probe point"
+                )));
+            }
+            Some(_) => {}
+        }
         Ok(Self {
             adapter,
             y_obs,
@@ -93,6 +112,7 @@ impl<A: ExternalProposalAdapter + Send + Sync> DefensiveSbiProposal<A> {
             lambda,
             log_one_minus_lambda: (1.0 - lambda).ln(),
             log_lambda: lambda.ln(),
+            fault: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -174,11 +194,87 @@ impl<A: ExternalProposalAdapter + Send + Sync> DefensiveSbiProposal<A> {
         self.lambda.recip()
     }
 
-    /// Raw amortized neural posterior log-density `ln q_phi(x | y_obs)`.
-    pub fn raw_log_prob(&self, x: &[f64]) -> f64 {
-        self.adapter
+    fn record_fault(&self, msg: String) {
+        if let Ok(mut guard) = self.fault.lock()
+            && guard.is_none()
+        {
+            *guard = Some(msg);
+        }
+    }
+
+    /// Return an error if any adapter sampling or density-evaluation failure occurred
+    /// during proposal use (which would invalidate mixture weights or F-11 unbiasedness).
+    ///
+    /// # Errors
+    /// Returns [`VNextError::InvalidInput`] containing the first recorded adapter fault.
+    pub fn check_fault(&self) -> Result<(), VNextError> {
+        if let Ok(guard) = self.fault.lock()
+            && let Some(msg) = guard.as_ref()
+        {
+            return Err(VNextError::InvalidInput(msg.clone()));
+        }
+        Ok(())
+    }
+
+    /// Fallible draw from the defensive mixture `(1 - lambda) q_phi + lambda t_nu`.
+    /// Never silently substitutes a tail draw when `adapter.sample` fails.
+    ///
+    /// # Errors
+    /// Returns [`VNextError::InvalidInput`] if the adapter fails to sample or returns a
+    /// wrong-dimension draw.
+    pub fn try_sample(&self, rng: &mut Substream) -> Result<Vec<f64>, VNextError> {
+        if sampling::categorical(rng, &[1.0 - self.lambda, self.lambda]) == 1 {
+            Ok(self.tail.sample(rng))
+        } else {
+            let draw = self
+                .adapter
+                .sample(1, ProposalContext::global(&self.y_obs), rng)
+                .map_err(|e| VNextError::InvalidInput(format!("SBI adapter sampling failed: {e}")))?
+                .pop()
+                .ok_or_else(|| {
+                    VNextError::InvalidInput("SBI adapter returned zero draws".into())
+                })?;
+            if draw.len() != self.tail.dim() {
+                return Err(VNextError::InvalidInput(format!(
+                    "SBI adapter returned draw of dim {}, expected {}",
+                    draw.len(),
+                    self.tail.dim()
+                )));
+            }
+            Ok(draw)
+        }
+    }
+
+    /// Fallible raw amortized neural posterior log-density `ln q_phi(x | y_obs)`.
+    ///
+    /// # Errors
+    /// Returns [`VNextError::InvalidInput`] if the adapter returns `None` (density
+    /// unavailable), `NaN`, or `+infinity`.
+    pub fn try_raw_log_prob(&self, x: &[f64]) -> Result<f64, VNextError> {
+        match self
+            .adapter
             .log_prob(x, ProposalContext::global(&self.y_obs))
-            .unwrap_or(f64::NEG_INFINITY)
+        {
+            Some(lp) if !lp.is_nan() && lp != f64::INFINITY => Ok(lp),
+            Some(lp) => Err(VNextError::InvalidInput(format!(
+                "SBI adapter returned invalid log_prob ({lp})"
+            ))),
+            None => Err(VNextError::InvalidInput(
+                "SBI adapter log_prob returned None (density unavailable)".into(),
+            )),
+        }
+    }
+
+    /// Raw amortized neural posterior log-density `ln q_phi(x | y_obs)`.
+    /// Records a fault and returns `NaN` if the adapter density is unavailable or invalid.
+    pub fn raw_log_prob(&self, x: &[f64]) -> f64 {
+        match self.try_raw_log_prob(x) {
+            Ok(lp) => lp,
+            Err(e) => {
+                self.record_fault(e.to_string());
+                f64::NAN
+            }
+        }
     }
 
     /// Heavy-tailed defensive component log-density `ln t_nu(x)`.
@@ -188,6 +284,10 @@ impl<A: ExternalProposalAdapter + Send + Sync> DefensiveSbiProposal<A> {
 
     fn raw_log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         let f0 = self.raw_log_prob(x);
+        if f0.is_nan() {
+            grad.fill(f64::NAN);
+            return f64::NAN;
+        }
         if !f0.is_finite() {
             grad.fill(0.0);
             return f64::NEG_INFINITY;
@@ -200,6 +300,10 @@ impl<A: ExternalProposalAdapter + Send + Sync> DefensiveSbiProposal<A> {
             xp[i] = x[i] - h;
             let fm = self.raw_log_prob(&xp);
             xp[i] = x[i];
+            if fp.is_nan() || fm.is_nan() {
+                grad.fill(f64::NAN);
+                return f64::NAN;
+            }
             let g = (fp - fm) / (2.0 * h);
             grad[i] = if g.is_finite() { g } else { 0.0 };
         }
@@ -213,19 +317,21 @@ impl<A: ExternalProposalAdapter + Send + Sync> Proposal for DefensiveSbiProposal
     }
 
     fn sample(&self, rng: &mut Substream) -> Vec<f64> {
-        if sampling::categorical(rng, &[1.0 - self.lambda, self.lambda]) == 1 {
-            self.tail.sample(rng)
-        } else {
-            self.adapter
-                .sample(1, ProposalContext::global(&self.y_obs), rng)
-                .ok()
-                .and_then(|mut v| v.pop())
-                .unwrap_or_else(|| self.tail.sample(rng))
+        match self.try_sample(rng) {
+            Ok(draw) => draw,
+            Err(e) => {
+                self.record_fault(e.to_string());
+                vec![f64::NAN; self.tail.dim()]
+            }
         }
     }
 
     fn log_prob(&self, x: &[f64]) -> f64 {
-        let t0 = self.log_one_minus_lambda + self.raw_log_prob(x);
+        let raw = self.raw_log_prob(x);
+        if raw.is_nan() {
+            return f64::NAN;
+        }
+        let t0 = self.log_one_minus_lambda + raw;
         let t1 = self.log_lambda + self.tail.log_prob(x);
         logsumexp(&[t0, t1])
     }
@@ -234,7 +340,12 @@ impl<A: ExternalProposalAdapter + Send + Sync> Proposal for DefensiveSbiProposal
         let d = x.len();
         let mut g0 = vec![0.0; d];
         let mut g1 = vec![0.0; d];
-        let t0 = self.log_one_minus_lambda + self.raw_log_prob_grad(x, &mut g0);
+        let raw = self.raw_log_prob_grad(x, &mut g0);
+        if raw.is_nan() {
+            grad[..d].fill(f64::NAN);
+            return f64::NAN;
+        }
+        let t0 = self.log_one_minus_lambda + raw;
         let t1 = self.log_lambda + self.tail.log_prob_grad(x, &mut g1);
         let lse = logsumexp(&[t0, t1]);
         if !lse.is_finite() {
@@ -288,7 +399,11 @@ pub fn debias_sbi_with_tce<A: ExternalProposalAdapter + Send + Sync + 'static>(
     let q_def = DefensiveSbiProposal::new(adapter, y_obs, tail, lambda)?;
     let mut tce_cfg = cfg.clone();
     tce_cfg.q0 = Some(Arc::new(q_def.clone()));
-    let tce = run_tce(target, &tce_cfg)?;
+    let tce_res = run_tce(target, &tce_cfg);
+    // Always surface any SBI adapter sampling/density fault before returning a downstream
+    // TCE error or (worse) a silently corrupted result.
+    q_def.check_fault()?;
+    let tce = tce_res?;
 
     let n = tce.draws.len();
     let mut raw_score_sum = 0.0;
@@ -297,8 +412,9 @@ pub fn debias_sbi_with_tce<A: ExternalProposalAdapter + Send + Sync + 'static>(
     let mut scores_for_conformal = Vec::with_capacity(n);
 
     for theta in &tce.draws {
-        let lq_raw = q_def.raw_log_prob(theta);
+        let lq_raw = q_def.try_raw_log_prob(theta)?;
         let lq_def = q_def.log_prob(theta);
+        q_def.check_fault()?;
         let lp = target.log_density(theta);
         raw_score_sum += lq_raw;
         def_score_sum += lq_def;
@@ -362,6 +478,11 @@ pub fn diagnose_sbi_weights(
         return Err(VNextError::InvalidInput(format!(
             "alpha must be in (0, 1), got {alpha}"
         )));
+    }
+    if log_ratios.iter().any(|x| x.is_nan() || *x == f64::INFINITY) {
+        return Err(VNextError::InvalidInput(
+            "log_ratios must not contain NaN or +infinity".into(),
+        ));
     }
     let psis = compute_hz_psis(log_ratios, TiedWeightsPolicy::Undefined);
     let max_lr = log_ratios
@@ -557,5 +678,137 @@ mod tests {
             res.debiased_kl_minus_log_z,
             res.raw_kl_minus_log_z
         );
+    }
+
+    struct NoDensityMockSbi {
+        dim: usize,
+    }
+
+    impl ExternalProposalAdapter for NoDensityMockSbi {
+        fn dim(&self) -> usize {
+            self.dim
+        }
+
+        fn sample(
+            &self,
+            n: usize,
+            _context: ProposalContext<'_>,
+            rng: &mut Substream,
+        ) -> Result<Vec<Vec<f64>>, SbiError> {
+            Ok((0..n)
+                .map(|_| sampling::std_normal_vec(rng, self.dim))
+                .collect())
+        }
+
+        fn log_prob(&self, _theta: &[f64], _context: ProposalContext<'_>) -> Option<f64> {
+            None
+        }
+
+        fn trained_prior_log_prob(&self, _theta: &[f64]) -> Option<f64> {
+            None
+        }
+    }
+
+    struct FailingSampleMockSbi {
+        dim: usize,
+    }
+
+    impl ExternalProposalAdapter for FailingSampleMockSbi {
+        fn dim(&self) -> usize {
+            self.dim
+        }
+
+        fn sample(
+            &self,
+            _n: usize,
+            _context: ProposalContext<'_>,
+            _rng: &mut Substream,
+        ) -> Result<Vec<Vec<f64>>, SbiError> {
+            Err(SbiError::InvalidConfig {
+                detail: "mock adapter sample failure".into(),
+            })
+        }
+
+        fn log_prob(&self, theta: &[f64], _context: ProposalContext<'_>) -> Option<f64> {
+            let q: f64 = theta.iter().map(|x| x * x).sum();
+            Some(-0.5 * q - self.dim as f64 * HALF_LN_2PI)
+        }
+
+        fn trained_prior_log_prob(&self, _theta: &[f64]) -> Option<f64> {
+            None
+        }
+    }
+
+    #[test]
+    fn unavailable_log_prob_is_rejected_not_treated_as_zero_density() {
+        let adapter = Arc::new(NoDensityMockSbi { dim: 2 });
+        let core = GaussianProposal::isotropic(vec![0.0, 0.0], 1.5);
+        let tail = StudentTProposal::new(core, 3.0);
+        let err = DefensiveSbiProposal::new(adapter, vec![], tail, 0.1)
+            .expect_err("adapter with log_prob == None must be rejected");
+        assert!(matches!(err, VNextError::InvalidInput(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn adapter_sampling_failure_is_propagated_never_substituted_with_tail() {
+        let adapter = Arc::new(FailingSampleMockSbi { dim: 2 });
+        let core = GaussianProposal::isotropic(vec![0.0, 0.0], 1.5);
+        let tail = StudentTProposal::new(core, 3.0);
+        let q_def = DefensiveSbiProposal::new(Arc::clone(&adapter), vec![], tail.clone(), 0.05)
+            .expect("valid density adapter constructs");
+
+        // Direct try_sample fails once the (1 - lambda) = 0.95 branch is drawn.
+        let mut rng = sampling::stream(
+            0xFA11_0001,
+            PhaseDomain::Pilot,
+            0,
+            sampling::StreamTag::Proposal,
+            0,
+        );
+        let mut saw_err = false;
+        for _ in 0..32 {
+            if q_def.try_sample(&mut rng).is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err, "expected try_sample to propagate adapter failure");
+
+        // End-to-end debias_sbi_with_tce must also return Err rather than silently using tail draws.
+        let target = FnTarget::new(
+            2,
+            |x| -0.5 * (x[0] * x[0] + x[1] * x[1]) - 2.0 * HALF_LN_2PI,
+            |x, g| {
+                g[0] = -x[0];
+                g[1] = -x[1];
+                -0.5 * (x[0] * x[0] + x[1] * x[1]) - 2.0 * HALF_LN_2PI
+            },
+        );
+        let contract = UserContract {
+            epsilon: 0.1,
+            alpha: 0.05,
+            budget_evals: 20_000,
+            target_tier: RequestedTier::T0,
+            seed: 0xFA11_0002,
+            ..UserContract::default()
+        };
+        let cfg = TceConfig::new(contract, HardwareProfile::multicore(1.0, 1, 64, 1024));
+        let err = debias_sbi_with_tce(&target, adapter, vec![], &cfg, tail)
+            .expect_err("failing adapter must error out of debias_sbi_with_tce");
+        assert!(
+            err.to_string().contains("sampling failed"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn diagnose_sbi_weights_rejects_nan_and_pos_inf_but_allows_neg_inf() {
+        assert!(diagnose_sbi_weights(&[0.0, 0.0, f64::INFINITY], 0.1).is_err());
+        assert!(diagnose_sbi_weights(&[0.0, f64::NAN, 0.0], 0.1).is_err());
+
+        // -inf represents zero weight and is valid.
+        let diag = diagnose_sbi_weights(&[0.0, 0.0, f64::NEG_INFINITY], 0.1)
+            .expect("-inf zero-weight entry should be allowed");
+        assert!((diag.ess - 2.0).abs() < 1e-12, "got ess={}", diag.ess);
     }
 }

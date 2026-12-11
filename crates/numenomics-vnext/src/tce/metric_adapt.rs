@@ -126,14 +126,33 @@ pub fn draw_only_diag_inv_mass(draws: &[&[f64]], weights: Option<&[f64]>) -> Vec
         .collect()
 }
 
+/// Numerically stable geometric-mean ratio `sqrt(v / g)` computed in log-space as
+/// `exp(0.5 * (ln v - ln g))` to prevent intermediate overflow/underflow for extreme
+/// magnitudes (e.g. `v = 1e200, g = 1e-200`), with finite positive sanitization on all arms.
+fn safe_geom_mean_ratio(v: f64, g: f64) -> f64 {
+    let v_ok = v.is_finite() && v > 0.0;
+    let g_ok = g.is_finite() && g > 0.0;
+    let out = match (v_ok, g_ok) {
+        (true, true) => (0.5 * (v.ln() - g.ln())).exp(),
+        (true, false) => v,
+        (false, true) => g.recip(),
+        (false, false) => 1.0,
+    };
+    if out.is_finite() && out > 0.0 {
+        out
+    } else {
+        1.0
+    }
+}
+
 /// Nutpie geometric-mean diagonal inverse mass matrix (Seyboldt 2024):
 /// `M_i^{-1} = sqrt(Var(theta_i) / Var(d_i log_pi(theta)))`.
 ///
 /// Falls back cleanly when either variance is zero or non-finite:
-/// - `v > 0` and `g > 0`: `sqrt(v / g)`
+/// - `v > 0` and `g > 0`: `exp(0.5 * (ln v - ln g))`
 /// - `v > 0` only: `v`
 /// - `g > 0` only (e.g. trapped coordinate): `1 / g`
-/// - neither: `1.0`
+/// - neither (or non-finite result): `1.0`
 pub fn geometric_mean_diag_inv_mass(
     draws: &[&[f64]],
     grads: &[&[f64]],
@@ -149,16 +168,7 @@ pub fn geometric_mean_diag_inv_mass(
     draw_var
         .into_iter()
         .zip(grad_var)
-        .map(|(v, g)| {
-            let v_ok = v.is_finite() && v > 0.0;
-            let g_ok = g.is_finite() && g > 0.0;
-            match (v_ok, g_ok) {
-                (true, true) => (v / g).sqrt(),
-                (true, false) => v,
-                (false, true) => g.recip(),
-                (false, false) => 1.0,
-            }
-        })
+        .map(|(v, g)| safe_geom_mean_ratio(v, g))
         .collect()
 }
 
@@ -227,14 +237,35 @@ impl LowRankDiagMetric {
             if u.len() != d || !lam.is_finite() || !(lam > 0.0) {
                 continue;
             }
-            for prev in &ortho_basis {
-                let dot: f64 = u.iter().zip(prev).map(|(a, b)| a * b).sum();
-                for (ui, &pi) in u.iter_mut().zip(prev) {
-                    *ui -= dot * pi;
+            if !u.iter().all(|x| x.is_finite()) {
+                continue;
+            }
+            // Scale by max_abs before normalizing to avoid overflow/underflow on huge/tiny inputs.
+            let max_abs = u.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+            if !(max_abs > 0.0) {
+                continue;
+            }
+            for ui in &mut u {
+                *ui /= max_abs;
+            }
+            let init_norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if !(init_norm.is_finite() && init_norm > 0.0) {
+                continue;
+            }
+            for ui in &mut u {
+                *ui /= init_norm;
+            }
+            // Two-pass Modified Gram-Schmidt (DGKS) on unit-normalized inputs.
+            for _ in 0..2 {
+                for prev in &ortho_basis {
+                    let dot: f64 = u.iter().zip(prev).map(|(a, b)| a * b).sum();
+                    for (ui, &pi) in u.iter_mut().zip(prev) {
+                        *ui -= dot * pi;
+                    }
                 }
             }
             let norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if norm > f64::EPSILON.sqrt() {
+            if norm.is_finite() && norm > f64::EPSILON.sqrt() {
                 for ui in &mut u {
                     *ui /= norm;
                 }
@@ -421,12 +452,7 @@ impl LowRankDiagMetric {
             matvec_cov(&g_w, &v, &mut tmp);
             let gm: f64 = v.iter().zip(&tmp).map(|(a, b)| a * b).sum();
 
-            let lam = match (vm.is_finite() && vm > 0.0, gm.is_finite() && gm > 0.0) {
-                (true, true) => (vm / gm).sqrt(),
-                (true, false) => vm,
-                (false, true) => gm.recip(),
-                (false, false) => 1.0,
-            };
+            let lam = safe_geom_mean_ratio(vm, gm);
             if lam.is_finite() && lam > 0.0 && (lam - 1.0).abs() > tol {
                 basis.push(v);
                 eigvals.push(lam);
@@ -758,5 +784,61 @@ mod tests {
         for (a, b) in p.iter().zip(&rt) {
             assert!((a - b).abs() < 1e-11);
         }
+    }
+
+    #[test]
+    fn safe_geom_mean_ratio_avoids_extreme_overflow_and_sanitizes() {
+        // v = 1e200, g = 1e-200: naive (v / g).sqrt() overflows to +inf; log-space gives 1e200.
+        let r = safe_geom_mean_ratio(1e200, 1e-200);
+        assert!(r.is_finite() && r > 0.0, "got {r}");
+        assert!(((r.ln() - 1e200_f64.ln()).abs()) < 1e-10, "got {r}");
+
+        // Underflow-safe reciprocal when v = 0 and g = 1e-320 (g.recip() overflows to +inf).
+        let r_sub = safe_geom_mean_ratio(0.0, 1e-320);
+        assert_eq!(r_sub, 1.0);
+
+        // End-to-end geometric_mean_diag_inv_mass with extreme scale separation (1e100 vs 1e-100).
+        let d0 = vec![-1e100, 0.0];
+        let d1 = vec![1e100, 0.0];
+        let g0 = vec![-1e-100, -1e-160];
+        let g1 = vec![1e-100, 1e-160];
+        let inv_m = geometric_mean_diag_inv_mass(&[&d0, &d1], &[&g0, &g1], None);
+        assert!(inv_m[0].is_finite() && inv_m[0] > 0.0, "got {}", inv_m[0]);
+        assert!(
+            (inv_m[0].ln() - 1e200_f64.ln()).abs() < 1e-10,
+            "expected ~1e200, got {}",
+            inv_m[0]
+        );
+        // g_var[1] = 2e-320 -> recip overflows -> sanitized to 1.0.
+        assert!(inv_m[1].is_finite() && inv_m[1] > 0.0, "got {}", inv_m[1]);
+    }
+
+    #[test]
+    fn from_parts_rejects_scaled_parallel_directions_via_two_pass_mgs() {
+        let m = LowRankDiagMetric::from_parts(
+            vec![1.0, 1.0],
+            vec![vec![1.0, 1.0], vec![1e10, 1e10]],
+            &[4.0, 9.0],
+        );
+        assert_eq!(
+            m.rank(),
+            1,
+            "parallel scaled direction [1e10, 1e10] must be rejected"
+        );
+        assert_eq!(m.eigvals(), &[4.0]);
+
+        // Also verify huge-magnitude inputs don't overflow during normalization.
+        let m_big = LowRankDiagMetric::from_parts(
+            vec![1.0, 1.0],
+            vec![vec![1e200, 1e200], vec![1e200, -1e200]],
+            &[2.0, 5.0],
+        );
+        assert_eq!(m_big.rank(), 2);
+        let dot: f64 = m_big.basis()[0]
+            .iter()
+            .zip(&m_big.basis()[1])
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!(dot.abs() < 1e-14, "basis not orthogonal: dot={dot}");
     }
 }
