@@ -338,6 +338,8 @@ pub struct StationaryConfig {
     pub init_metric: Option<Metric>,
     /// Contract tail/significance level `alpha` in `(0, 1)` (used for Bonferroni gates such as PMR).
     pub alpha: f64,
+    /// Optional hierarchical ASIS interweaving blocks applied after each production step.
+    pub asis_blocks: Vec<crate::tce::hier::AsisBlock>,
 }
 
 /// Convergence diagnostics.
@@ -908,6 +910,30 @@ fn run_chees(
                             }
                         }
                     }
+                    if !cfg.asis_blocks.is_empty() {
+                        let mut arng = sampling::stream(
+                            cfg.seed,
+                            phase,
+                            c as u64,
+                            StreamTag::Proposal,
+                            it ^ 0x4153_4953,
+                        );
+                        let next = &mut o.next;
+                        for blk in &cfg.asis_blocks {
+                            crate::tce::hier::asis_interweave_step_grad(
+                                &target,
+                                &mut next.x,
+                                &mut next.lp,
+                                &mut next.grad,
+                                blk.mu_idx,
+                                blk.log_tau_idx,
+                                &blk.theta_indices,
+                                blk.step_scale,
+                                blk.funnel.as_ref(),
+                                &mut arng,
+                            );
+                        }
+                    }
                     ch.draws.push(o.next.x.clone());
                 }
                 ch.last = Some(o);
@@ -1260,6 +1286,7 @@ fn run_nuts(
     let d = target.dim();
     let nc = NutsConfig {
         metric_adaptation: MetricAdaptation::BlockDiagLowRankFisher,
+        target_accept: if cfg.n_warmup >= 150 { 0.9 } else { 0.8 },
         ..NutsConfig::default()
     };
     let inits: Vec<Result<PooledChainState, VNextError>> = par_map(starts.len(), |c| {
@@ -1360,6 +1387,20 @@ fn run_nuts(
                         imh.0 += 1;
                         imh.1 +=
                             u64::from(global_q0_step(target, g.q0, &basins, theta, lp, grad, rng));
+                    }
+                    for blk in &cfg.asis_blocks {
+                        crate::tce::hier::asis_interweave_step_grad(
+                            &target,
+                            theta,
+                            lp,
+                            grad,
+                            blk.mu_idx,
+                            blk.log_tau_idx,
+                            &blk.theta_indices,
+                            blk.step_scale,
+                            blk.funnel.as_ref(),
+                            rng,
+                        );
                     }
                     Ok(())
                 },
@@ -1575,6 +1616,7 @@ mod tests {
             seed: 7,
             init_metric: None,
             alpha: 0.05,
+            asis_blocks: Vec::new(),
         }
     }
 
@@ -1877,6 +1919,7 @@ mod tests {
             seed: 101,
             init_metric: None,
             alpha: 0.05,
+            asis_blocks: Vec::new(),
         };
         let out_g = run_stationary(&gauss, &inits_g, &cfg_g).unwrap();
         assert!(out_g.converged, "Gaussian ChEES must converge");
@@ -1961,6 +2004,7 @@ mod tests {
                 seed: 202,
                 init_metric: None,
                 alpha: 0.05,
+                asis_blocks: Vec::new(),
             };
             let out = run_stationary(tgt, &inits, &cfg).unwrap();
             let ess0 = bulk_ess(

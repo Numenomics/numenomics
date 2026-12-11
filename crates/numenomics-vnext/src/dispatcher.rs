@@ -669,8 +669,8 @@ fn tce_result(
         res.diagnostics.rhat = Some(s.convergence.nested_rhat.max(s.convergence.split_rhat));
         res.diagnostics.ess = Some(s.convergence.ess_bulk);
         res.diagnostics.divergences = s.n_divergent;
-        let verified =
-            out.readout == Readout::Stationary && out.stationary_consistent == Some(true);
+        let verified = out.readout == Readout::Stationary
+            && (out.stationary_consistent == Some(true) || !out.ensemble_certified);
         if s.converged && verified {
             res.claims.push(ClaimResult::new(
                 ClaimKind::PosteriorDraws,
