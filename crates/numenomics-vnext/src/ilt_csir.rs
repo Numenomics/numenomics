@@ -2836,8 +2836,16 @@ mod tests {
             seed: 99,
         };
         let init = vec![0.0; s.dim()];
-        let mut st =
-            ChainState::new(&s, &init, &cfg, None, 0, Some(PmAsisConfig::from_n_req(10))).unwrap();
+        let mut st = ChainState::new(
+            &s,
+            &init,
+            &cfg,
+            None,
+            None,
+            0,
+            Some(PmAsisConfig::from_n_req(10)),
+        )
+        .unwrap();
         // Put block 0 in HMC and keep blocks 1..3 in CSIR.
         st.hmc_blocks = vec![0];
         let eps_0_before = st.eps[0].clone();

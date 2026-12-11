@@ -515,6 +515,12 @@ impl LocalTape {
                             adj[a as usize] += g / vb;
                             adj[b as usize] -= (g * (va / vb)) / vb;
                         }
+                        BinOp::LogDiffExp => {
+                            let da = apply_bin(op, Dual::seed(va, 1.0), Dual::cst(vb)).d;
+                            let db = apply_bin(op, Dual::cst(va), Dual::seed(vb, 1.0)).d;
+                            adj[a as usize] += g * da;
+                            adj[b as usize] += g * db;
+                        }
                     }
                 }
             }

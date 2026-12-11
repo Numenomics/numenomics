@@ -1537,6 +1537,8 @@ fn run_ilt_route(
             seed: contract.seed,
             init_metric: None,
             alpha: contract.alpha,
+            asis_blocks: Vec::new(),
+            high_curvature: false,
         };
         let out = run_stationary(&counted, &inits, &scfg)?;
         let draws = out.pooled();
