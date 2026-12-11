@@ -328,3 +328,31 @@ fn s8_gaussian_marginals_flag_only_on_gaussian_targets() {
         }
     }
 }
+
+#[test]
+fn s10_periodic_gp_extreme_hyperparam_gradients() {
+    let ood = build_targets(Some(Suite::OodHeldout));
+    let gp = ood
+        .iter()
+        .find(|t| t.name() == "ood_periodic_gp_timeseries")
+        .unwrap();
+    let h = 1e-5;
+    for coord in [1usize, 2] {
+        let mut x = vec![0.1; gp.dim()];
+        x[coord] = 5.0;
+        let mut grad = vec![0.0; gp.dim()];
+        let _ = gp.log_density_grad(&x, &mut grad);
+        let mut xp = x.clone();
+        let mut xm = x.clone();
+        xp[coord] += h;
+        xm[coord] -= h;
+        let fd = (gp.log_density(&xp) - gp.log_density(&xm)) / (2.0 * h);
+        let rel = (grad[coord] - fd).abs() / (1.0 + fd.abs());
+        assert!(
+            rel < 1e-5,
+            "ood_periodic_gp_timeseries coord {coord}: analytic={} vs fd={} (rel={rel})",
+            grad[coord],
+            fd
+        );
+    }
+}

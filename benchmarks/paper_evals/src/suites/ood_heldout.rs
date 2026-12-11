@@ -700,12 +700,8 @@ impl Target for OodPeriodicGpTimeseries {
                 g_lell += 0.5 * w * dk_dlell[i * n + j];
             }
         }
-        if x[1] > -6.0 && x[1] < 4.0 {
-            grad[1] += g_lsf;
-        }
-        if x[2] > -4.0 && x[2] < 4.0 {
-            grad[2] += g_lell;
-        }
+        grad[1] += g_lsf;
+        grad[2] += g_lell;
 
         // Likelihood y_i ~ N(mu + f_i, sigma_y^2)
         for i in 0..n {
