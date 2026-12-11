@@ -40,6 +40,10 @@ pub enum UnOp {
     LogSigmoid,
     /// `erf x`.
     Erf,
+    /// `ln Phi(x)` (stable in both tails).
+    NormalLcdf,
+    /// `ln (1 - Phi(x))` (stable in both tails).
+    NormalLccdf,
     /// `ln Gamma(x)`.
     Lgamma,
     /// `x^n`.
@@ -57,6 +61,8 @@ pub enum BinOp {
     Mul,
     /// `a / b`.
     Div,
+    /// `ln (e^a - e^b)` for `b < a` (Stan `log_diff_exp`).
+    LogDiffExp,
 }
 
 /// Owned expression tree over constrained slots (builder-facing representation).
@@ -136,6 +142,21 @@ impl Expr {
     pub fn log_sigmoid(self) -> Self {
         self.un(UnOp::LogSigmoid)
     }
+    /// `ln Phi(x)` (stable normal log-CDF).
+    #[must_use]
+    pub fn normal_lcdf(self) -> Self {
+        self.un(UnOp::NormalLcdf)
+    }
+    /// `ln (1 - Phi(x))` (stable normal log-CCDF).
+    #[must_use]
+    pub fn normal_lccdf(self) -> Self {
+        self.un(UnOp::NormalLccdf)
+    }
+    /// `ln (e^a - e^b)` for `b < a` (stable log-difference-of-exponentials).
+    #[must_use]
+    pub fn log_diff_exp(self, other: Self) -> Self {
+        bin(BinOp::LogDiffExp, self, other)
+    }
     /// `x^n`.
     #[must_use]
     pub fn powi(self, n: i32) -> Self {
@@ -200,6 +221,8 @@ fn fold_unary(op: UnOp, x: f64) -> Option<f64> {
     match op {
         UnOp::Neg => Some(-x),
         UnOp::Square => Some(x * x),
+        UnOp::NormalLcdf => Some(crate::special::normal_lcdf(x)),
+        UnOp::NormalLccdf => Some(crate::special::normal_lccdf(x)),
         _ => None,
     }
 }
@@ -268,6 +291,8 @@ pub(crate) fn apply_un<T: Real>(op: UnOp, x: &T) -> T {
         UnOp::Sigmoid => x.sigmoid(),
         UnOp::LogSigmoid => x.log_sigmoid(),
         UnOp::Erf => x.erf(),
+        UnOp::NormalLcdf => x.normal_lcdf(),
+        UnOp::NormalLccdf => x.normal_lccdf(),
         UnOp::Lgamma => x.lgamma(),
         UnOp::PowI(n) => x.powi(n),
     }
@@ -279,6 +304,7 @@ fn apply_bin<T: Real>(op: BinOp, a: T, b: T) -> T {
         BinOp::Sub => a - b,
         BinOp::Mul => a * b,
         BinOp::Div => a / b,
+        BinOp::LogDiffExp => T::log_diff_exp(&a, &b),
     }
 }
 

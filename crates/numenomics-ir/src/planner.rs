@@ -5,6 +5,8 @@
 //! original parameter vector:
 //!
 //! 1. **Constant-basis hoisting** — `G = A^T A`, `A^T y`, ... for data-only designs.
+//! 1b. **Cell aggregation** — structurally identical trial factors share one weighted
+//!     factor (`planner/cell_agg.rs`); coordinates unchanged.
 //! 2. **Domain-wall charts** — `ndt_i = min_j rt_ij * sigmoid(h_i)` with exact log-det.
 //! 3. **Finite-discrete contraction** — log-domain sum-product + backward sampling.
 //! 4. **Ordered cutpoint prefix integration** — empty interior categories (Astra A3).
@@ -14,6 +16,7 @@
 //! Every threshold is a user price ([`PlannerConfig::memory_budget_bytes`]) or a structural
 //! fact; there are no tuning constants.
 
+pub mod cell_agg;
 pub mod charts;
 pub mod discrete;
 pub mod gaussian;
@@ -507,6 +510,10 @@ pub fn compile(graph: &FactorGraph, cfg: &PlannerConfig) -> IrResult<CompiledMod
         passes.push(PassRecord::identity("hoist_sufficient_statistics", &g));
         graphs.push(g);
         hoisted_rows = rows;
+    }
+    if let Some((g, rec)) = cell_agg::pass(graphs.last().unwrap_or(graph), &mut decisions)? {
+        graphs.push(g);
+        passes.push(rec);
     }
     let wp = walls::pass(
         graphs.last().unwrap_or(graph),

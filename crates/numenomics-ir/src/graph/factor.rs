@@ -25,6 +25,13 @@ pub(crate) fn log1m_exp<T: Real>(d: &T) -> T {
 /// boxes touching a Wiener wall, ...).
 pub(crate) fn log_density<T: Real>(f: &FactorNode, src: &dyn SlotSource<T>) -> IrResult<T> {
     match &f.kind {
+        FactorKind::AggregatedCell(cell) => {
+            let member_vals = cell.member.tape.eval(src, None)?;
+            let base = log_density_from_vals(&cell.member, &member_vals, src)?;
+            #[allow(clippy::cast_precision_loss)]
+            let n = cell.count as f64;
+            return Ok(base.scale(n));
+        }
         FactorKind::GaussianMarginal(g) => {
             return crate::planner::gaussian::marginal_log_density(g, src);
         }
@@ -163,6 +170,58 @@ pub(crate) fn log_density_from_vals<T: Real>(
                 })?;
             T::opaque_eval(h.as_ref(), &f.label, &args)?
         }
+        FactorKind::OrderedProbit { k, n_cat } => {
+            let (k, n_cat) = (*k, *n_cat);
+            let eta = a(0);
+            let cut = |j: usize| a(j);
+            if k == 1 {
+                (cut(1) - eta).normal_lcdf()
+            } else if k == n_cat {
+                (eta - cut(n_cat - 1)).normal_lcdf()
+            } else {
+                let lo = (cut(k - 1) - eta.clone()).normal_lcdf();
+                let hi = (cut(k) - eta).normal_lcdf();
+                T::log_diff_exp(&hi, &lo)
+            }
+        }
+        FactorKind::Categorical { k, .. } => a(*k).ln(),
+        FactorKind::CategoricalLogit { k, n_cat } => {
+            let etas: Vec<T> = (0..*n_cat).map(a).collect();
+            etas[k - 1].clone() - T::logsumexp(&etas)
+        }
+        FactorKind::Multinomial { counts } => {
+            c(multinomial_const(counts)) + term_sum(counts, &|i| a(i).ln())
+        }
+        FactorKind::MultinomialLogit { counts } => {
+            let etas: Vec<T> = (0..counts.len()).map(a).collect();
+            let total: T = etas.iter().enumerate().fold(T::cst(0.0), |acc, (i, e)| {
+                // counts are data; scale by their f64 value exactly as in BinomialLogit.
+                #[allow(clippy::cast_precision_loss)]
+                let ci = counts[i] as f64;
+                acc + e.clone().scale(ci)
+            });
+            c(multinomial_const(counts)) + total
+                - T::logsumexp(&etas).scale(counts.iter().sum::<u64>() as f64)
+        }
+        FactorKind::Binomial { y, n } => {
+            #[allow(clippy::cast_precision_loss)]
+            let (yf, nf) = (*y as f64, *n as f64);
+            let p = a(0);
+            c(binomial_const(*y, *n)) + p.ln().scale(yf) + (-p).ln_1p().scale(nf - yf)
+        }
+        FactorKind::BinomialLogit { y, n } => {
+            #[allow(clippy::cast_precision_loss)]
+            let (yf, nf) = (*y as f64, *n as f64);
+            let eta = a(0);
+            c(binomial_const(*y, *n))
+                + eta.log_sigmoid().scale(yf)
+                + (-eta).log_sigmoid().scale(nf - yf)
+        }
+        FactorKind::AggregatedCell(_) => {
+            return Err(IrError::InvalidGraph(
+                "aggregated cell evaluated through tape path".into(),
+            ));
+        }
         FactorKind::Expression => a(0),
         FactorKind::GaussianMarginal(_)
         | FactorKind::DiscreteMarginal(_)
@@ -172,6 +231,38 @@ pub(crate) fn log_density_from_vals<T: Real>(
             ));
         }
     })
+}
+
+/// `ln C(n, y)` (binomial coefficient, in log space).
+fn binomial_const(y: u64, n: u64) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let (yf, nf) = (y as f64, n as f64);
+    special::lgamma(nf + 1.0) - special::lgamma(yf + 1.0) - special::lgamma(nf - yf + 1.0)
+}
+
+/// `ln N! - sum_i ln c_i!` (multinomial coefficient, in log space).
+fn multinomial_const(counts: &[u64]) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let total: f64 = counts.iter().sum::<u64>() as f64;
+    let mut acc = special::lgamma(total + 1.0);
+    for &ci in counts {
+        #[allow(clippy::cast_precision_loss)]
+        let cf = ci as f64;
+        acc -= special::lgamma(cf + 1.0);
+    }
+    acc
+}
+
+fn term_sum<T: Real>(counts: &[u64], term: &dyn Fn(usize) -> T) -> T {
+    let mut acc = T::cst(0.0);
+    for (i, &ci) in counts.iter().enumerate() {
+        if ci > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let cf = ci as f64;
+            acc = acc + term(i).scale(cf);
+        }
+    }
+    acc
 }
 
 /// `ln N(x | mu, sigma)`.

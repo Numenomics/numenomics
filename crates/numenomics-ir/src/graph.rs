@@ -293,6 +293,16 @@ impl TableSpec {
     }
 }
 
+/// Payload of [`FactorKind::AggregatedCell`]: one template member factor read `count`
+/// times (the exact identity `sum_{i in cell} l_i = count * l`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AggregatedCellSpec {
+    /// Template member factor (its tape and arguments are the shared log-density).
+    pub member: Box<FactorNode>,
+    /// Multiplicity of the member in the cell.
+    pub count: u64,
+}
+
 /// Opaque leaf payload (the callback is not serialized).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct OpaqueLeafSpec {
@@ -341,6 +351,54 @@ pub enum FactorKind {
         /// Number of categories.
         n_cat: usize,
     },
+    /// Observed category `k in 1..=n_cat`; `[eta, c_1, ..., c_{n_cat - 1}]` (normal CDF links).
+    OrderedProbit {
+        /// Observed category (1-based).
+        k: usize,
+        /// Number of categories.
+        n_cat: usize,
+    },
+    /// Observed category `k in 1..=n_cat`; `[p_1, ..., p_{n_cat}]` probability simplex.
+    Categorical {
+        /// Observed category (1-based).
+        k: usize,
+        /// Number of categories.
+        n_cat: usize,
+    },
+    /// Observed category `k in 1..=n_cat`; `[eta_1, ..., eta_{n_cat}]` logits.
+    CategoricalLogit {
+        /// Observed category (1-based).
+        k: usize,
+        /// Number of categories.
+        n_cat: usize,
+    },
+    /// Observed counts per category; `[p_1, ..., p_K]` probabilities.
+    Multinomial {
+        /// Observed counts (`sum` is the total `N`).
+        counts: Vec<u64>,
+    },
+    /// Observed counts per category; `[eta_1, ..., eta_K]` logits.
+    MultinomialLogit {
+        /// Observed counts (`sum` is the total `N`).
+        counts: Vec<u64>,
+    },
+    /// Observed successes `y` of `n` trials; `[p]` success probability.
+    Binomial {
+        /// Observed successes.
+        y: u64,
+        /// Number of trials.
+        n: u64,
+    },
+    /// Observed successes `y` of `n` trials; `[eta]` success logit.
+    BinomialLogit {
+        /// Observed successes.
+        y: u64,
+        /// Number of trials.
+        n: u64,
+    },
+    /// Exact cell aggregation: `count` copies of one structurally identical member
+    /// factor (planner output; coordinates unchanged).
+    AggregatedCell(Box<AggregatedCellSpec>),
     /// `[x_1..x_p, offset.., noise..]`, see [`LinearGaussianSpec::n_args`].
     LinearGaussian(Box<LinearGaussianSpec>),
     /// `[x (d), mean (d), precision (d or 1)]`.
@@ -388,6 +446,14 @@ impl FactorKind {
             Self::Poisson { .. } => "poisson",
             Self::BernoulliLogit { .. } => "bernoulli_logit",
             Self::OrderedLogistic { .. } => "ordered_logistic",
+            Self::OrderedProbit { .. } => "ordered_probit",
+            Self::Categorical { .. } => "categorical",
+            Self::CategoricalLogit { .. } => "categorical_logit",
+            Self::Multinomial { .. } => "multinomial",
+            Self::MultinomialLogit { .. } => "multinomial_logit",
+            Self::Binomial { .. } => "binomial",
+            Self::BinomialLogit { .. } => "binomial_logit",
+            Self::AggregatedCell(_) => "aggregated_cell",
             Self::LinearGaussian(_) => "linear_gaussian",
             Self::MultiNormalPrec(_) => "multi_normal_prec",
             Self::WienerFirstPassage { .. } => "wiener",
@@ -416,9 +482,19 @@ impl FactorKind {
             | Self::Poisson { .. }
             | Self::BernoulliLogit { .. }
             | Self::LogBarrier { .. }
-            | Self::Expression => Some(1),
+            | Self::Expression
+            | Self::Binomial { .. }
+            | Self::BinomialLogit { .. } => Some(1),
             Self::StudentT | Self::WienerFirstPassage { .. } => Some(4),
-            Self::OrderedLogistic { n_cat, .. } => Some(*n_cat),
+            Self::OrderedLogistic { n_cat, .. }
+            | Self::OrderedProbit { n_cat, .. }
+            | Self::Categorical { n_cat, .. }
+            | Self::CategoricalLogit { n_cat, .. } => Some(*n_cat),
+            Self::Multinomial { counts } | Self::MultinomialLogit { counts } => Some(counts.len()),
+            Self::AggregatedCell(_)
+            | Self::GaussianMarginal(_)
+            | Self::DiscreteMarginal(_)
+            | Self::OrderedPrefixMarginal(_) => Some(0),
             Self::LinearGaussian(s) => Some(s.n_args()),
             Self::MultiNormalPrec(s) => Some(
                 2 * s.d
@@ -430,9 +506,6 @@ impl FactorKind {
             ),
             Self::FiniteDiscreteTable(t) => Some(t.size()),
             Self::OpaqueLeaf(_) => None,
-            Self::GaussianMarginal(_)
-            | Self::DiscreteMarginal(_)
-            | Self::OrderedPrefixMarginal(_) => Some(0),
         }
     }
 
@@ -524,6 +597,9 @@ impl FactorNode {
                     })?;
                 }
             }
+            FactorKind::AggregatedCell(a) => {
+                a.member.remap_in_place(map)?;
+            }
             _ => {}
         }
         Ok(())
@@ -559,6 +635,11 @@ impl FactorNode {
                 })?;
             }
         }
+        if let FactorKind::AggregatedCell(a) = &mut out.kind {
+            // The wrapper tape is empty; substitution applies to the member template.
+            let member = (*a.member).clone();
+            *a.member = member.substituted(f, table_map)?;
+        }
         Ok(out)
     }
 
@@ -587,6 +668,7 @@ impl FactorNode {
                 s.extend(o.bound_tape.slots());
             }
             FactorKind::FiniteDiscreteTable(t) => s.extend(t.vars.iter().copied()),
+            FactorKind::AggregatedCell(a) => s.extend(a.member.all_slots()),
             _ => {}
         }
         s.sort_unstable();
