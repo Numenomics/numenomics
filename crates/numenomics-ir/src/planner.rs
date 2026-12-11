@@ -14,6 +14,7 @@
 //! Every threshold is a user price ([`PlannerConfig::memory_budget_bytes`]) or a structural
 //! fact; there are no tuning constants.
 
+pub mod charts;
 pub mod discrete;
 pub mod gaussian;
 pub mod ordinal;
@@ -94,6 +95,8 @@ pub enum DecisionKind {
     Refused,
     /// Wall chart applied.
     WallChartApplied,
+    /// Differentiable reparameterization chart applied.
+    ChartApplied,
     /// Discrete block contracted.
     Contracted,
     /// Cutpoints integrated.
