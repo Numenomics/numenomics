@@ -15,6 +15,10 @@ use friends_benchmark::models::{
     Bnn2LayerMoons, FewGroupMultilevel, GpLengthscaleFunnel, HmetadCrossedSdt, MultilevelOrdinal,
     sigmoid,
 };
+use friends_benchmark::nn_baselines::{
+    BaselineRng, PredictiveMetrics, lbfgs_maximize, sample_diagonal_laplace, train_deep_ensemble,
+};
+use friends_benchmark::nn_models::{BreastCancerBnn, DigitsBnn};
 use numenomics_algo::nuts::{NutsConfig, run_nuts_parallel};
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
@@ -255,6 +259,7 @@ fn run_v02(name: &str, dim: usize, func: LogProbGradFn, seed: u64, timeout_s: u6
     extract_oracle_result(name, "Cascade_v02", dim, oracle, rx, handle, timeout_s, t0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_oracle_result(
     name: &str,
     method: &str,
@@ -420,10 +425,459 @@ fn enrich_extra(r: &mut RunResult, model_id: usize) {
     }
 }
 
+fn compute_fn_rhat_ess<F>(chains: &[Vec<Vec<f64>>], n_pts: usize, eval_fn: F) -> (f64, f64)
+where
+    F: Fn(&[f64], usize) -> f64,
+{
+    if chains.is_empty() || chains[0].is_empty() {
+        return (f64::NAN, 0.0);
+    }
+    let mut max_rhat = 0.0_f64;
+    let mut min_ess = f64::INFINITY;
+    for pt_idx in 0..n_pts {
+        let f_chains: Vec<Vec<f64>> = chains
+            .iter()
+            .map(|c| c.iter().map(|d| eval_fn(d, pt_idx)).collect())
+            .collect();
+        let rh = split_rhat(&f_chains);
+        let es = bulk_ess(&f_chains);
+        if rh.is_finite() {
+            max_rhat = max_rhat.max(rh);
+        } else {
+            max_rhat = f64::NAN;
+        }
+        min_ess = min_ess.min(es);
+    }
+    if min_ess == f64::INFINITY {
+        min_ess = 0.0;
+    }
+    (max_rhat, min_ess)
+}
+
+struct NnBenchRow {
+    model: String,
+    method: String,
+    exec_s: f64,
+    evals: u64,
+    n_div: Option<u64>,
+    metrics: PredictiveMetrics,
+    fn_rhat: Option<f64>,
+    fn_ess: Option<f64>,
+    fn_ess_per_s: Option<f64>,
+    details: String,
+}
+
+fn run_vnext_with_timeout(
+    name: &str,
+    dim: usize,
+    func: LogProbGradFn,
+    seed: u64,
+    timeout_s: u64,
+) -> RunResult {
+    let hw = hw_profile();
+    let contract = UserContract {
+        seed,
+        ..UserContract::default()
+    };
+    let evals = Arc::new(AtomicU64::new(0));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let ev1 = Arc::clone(&evals);
+    let ev2 = Arc::clone(&evals);
+    let c1 = Arc::clone(&cancelled);
+    let c2 = Arc::clone(&cancelled);
+    let f1 = Arc::clone(&func);
+    let f2 = Arc::clone(&func);
+
+    let (tx, rx) = mpsc::channel();
+    let t0 = Instant::now();
+    let handle = thread::spawn(move || {
+        let target = FnTarget::new(
+            dim,
+            move |x: &[f64]| {
+                if c1.load(Ordering::Relaxed) {
+                    return f64::NAN;
+                }
+                ev1.fetch_add(1, Ordering::Relaxed);
+                let mut g = vec![0.0; x.len()];
+                f1(x, &mut g)
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                if c2.load(Ordering::Relaxed) {
+                    g.fill(f64::NAN);
+                    return f64::NAN;
+                }
+                ev2.fetch_add(1, Ordering::Relaxed);
+                f2(x, g)
+            },
+        );
+        let input = ModelInput::Opaque(Arc::new(target));
+        let out = infer(&input, &hw, &contract);
+        let _ = tx.send((out, t0.elapsed().as_secs_f64()));
+    });
+
+    match rx.recv_timeout(Duration::from_secs(timeout_s)) {
+        Ok((Ok(out), exec_s)) => {
+            let _ = handle.join();
+            let res = out.result();
+            eprintln!(
+                "[vnext] {name} time={exec_s:.2}s evals={} div={} ok={}",
+                res.diagnostics.n_evals,
+                res.diagnostics.divergences,
+                out.is_completed()
+            );
+            let chains = chunk_to_chains(&res.draws, 4);
+            let (max_rhat, min_ess, _, _) = compute_rhat_ess(&chains, dim);
+            let total_evals = res.diagnostics.n_evals.max(evals.load(Ordering::Relaxed));
+            RunResult {
+                model: name.to_owned(),
+                method: "Cascade_vNext".to_owned(),
+                exec_s,
+                evals: total_evals,
+                n_div: res.diagnostics.divergences,
+                max_rhat,
+                min_ess,
+                ess_per_s: min_ess / exec_s.max(1e-6),
+                extra: format!("route={:?} ok={}", res.route, out.is_completed()),
+                chains,
+            }
+        }
+        Ok((Err(e), exec_s)) => {
+            let _ = handle.join();
+            RunResult {
+                model: name.to_owned(),
+                method: "Cascade_vNext".to_owned(),
+                exec_s,
+                evals: evals.load(Ordering::Relaxed),
+                n_div: 0,
+                max_rhat: f64::NAN,
+                min_ess: 0.0,
+                ess_per_s: 0.0,
+                extra: format!("ERR: {e}"),
+                chains: Vec::new(),
+            }
+        }
+        Err(_) => {
+            cancelled.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            let exec_s = t0.elapsed().as_secs_f64();
+            let total_evals = evals.load(Ordering::Relaxed);
+            eprintln!("[vnext] {name} TIMEOUT after {exec_s:.2}s (evals={total_evals})");
+            RunResult {
+                model: name.to_owned(),
+                method: "Cascade_vNext".to_owned(),
+                exec_s,
+                evals: total_evals,
+                n_div: 0,
+                max_rhat: f64::NAN,
+                min_ess: 0.0,
+                ess_per_s: 0.0,
+                extra: "TIMEOUT".to_owned(),
+                chains: Vec::new(),
+            }
+        }
+    }
+}
+
+fn run_digits_suite(seed: u64, timeout_s: u64) -> Vec<NnBenchRow> {
+    let m = Arc::new(DigitsBnn::new());
+    let dim = m.dim();
+    let map_dim = m.map_dim();
+    let prior_sigma = 1.0_f64;
+    let mut rows = Vec::new();
+
+    // Micro-benchmark 100 evals
+    {
+        let x = vec![0.05_f64; dim];
+        let mut g = vec![0.0_f64; dim];
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(m.log_density_grad(&x, &mut g));
+        }
+        let ms_per_eval = t0.elapsed().as_secs_f64() * 1000.0 / 100.0;
+        eprintln!("[bench] digits_bnn (d={dim}, N=500): {ms_per_eval:.4} ms/eval");
+    }
+
+    // 1. Cascade vNext
+    eprintln!("[run] digits_bnn -> Cascade_vNext (timeout={timeout_s}s)...");
+    {
+        let m_fn = Arc::clone(&m);
+        let f: LogProbGradFn = Arc::new(move |x, g| m_fn.log_density_grad(x, g));
+        let r = run_vnext_with_timeout("digits_bnn_64_8_10", dim, f, seed, timeout_s);
+        let flat: Vec<Vec<f64>> = r.chains.iter().flatten().cloned().collect();
+        let metrics = m.evaluate_predictive(&flat);
+        let (fn_rhat, fn_ess) = compute_fn_rhat_ess(&r.chains, 20.min(m.x_test.len()), |d, i| {
+            m.forward_probs(d, &m.x_test[i])[m.y_test[i]]
+        });
+        rows.push(NnBenchRow {
+            model: r.model,
+            method: r.method,
+            exec_s: r.exec_s,
+            evals: r.evals,
+            n_div: Some(r.n_div),
+            metrics,
+            fn_rhat: Some(fn_rhat),
+            fn_ess: Some(fn_ess),
+            fn_ess_per_s: Some(fn_ess / r.exec_s.max(1e-6)),
+            details: r.extra,
+        });
+    }
+
+    // 2. Plain NUTS
+    eprintln!("[run] digits_bnn -> Plain_NUTS (timeout={timeout_s}s)...");
+    {
+        let m_fn = Arc::clone(&m);
+        let f: LogProbGradFn = Arc::new(move |x, g| m_fn.log_density_grad(x, g));
+        let r = run_plain_nuts("digits_bnn_64_8_10", dim, f, seed, timeout_s);
+        let flat: Vec<Vec<f64>> = r.chains.iter().flatten().cloned().collect();
+        let metrics = m.evaluate_predictive(&flat);
+        let (fn_rhat, fn_ess) = compute_fn_rhat_ess(&r.chains, 20.min(m.x_test.len()), |d, i| {
+            m.forward_probs(d, &m.x_test[i])[m.y_test[i]]
+        });
+        rows.push(NnBenchRow {
+            model: r.model,
+            method: r.method,
+            exec_s: r.exec_s,
+            evals: r.evals,
+            n_div: Some(r.n_div),
+            metrics,
+            fn_rhat: Some(fn_rhat),
+            fn_ess: Some(fn_ess),
+            fn_ess_per_s: Some(fn_ess / r.exec_s.max(1e-6)),
+            details: r.extra,
+        });
+    }
+
+    // 3. L-BFGS MAP (non-Bayesian regularized NN) + 4. Diagonal Laplace
+    eprintln!("[run] digits_bnn -> LBFGS_MAP & Laplace_Diag...");
+    {
+        let mut rng = BaselineRng::new(seed + 11);
+        let x0: Vec<f64> = (0..map_dim).map(|_| 0.2 * rng.normal()).collect();
+        let t0 = Instant::now();
+        let (x_map, lp_map, map_evals) = lbfgs_maximize(
+            &x0,
+            |w, g| m.map_log_density_grad(w, g, prior_sigma),
+            400,
+            1e-4,
+        );
+        let map_s = t0.elapsed().as_secs_f64();
+        let map_metrics = m.evaluate_predictive(std::slice::from_ref(&x_map));
+        rows.push(NnBenchRow {
+            model: "digits_nn_map".to_owned(),
+            method: "LBFGS_MAP".to_owned(),
+            exec_s: map_s,
+            evals: map_evals,
+            n_div: None,
+            metrics: map_metrics,
+            fn_rhat: None,
+            fn_ess: None,
+            fn_ess_per_s: None,
+            details: format!("lp_map={lp_map:.1}"),
+        });
+
+        let t_lap = Instant::now();
+        let prec = m.fisher_diag(&x_map, prior_sigma);
+        let lap_draws = sample_diagonal_laplace(&x_map, &prec, 200, seed + 29);
+        let lap_s = map_s + t_lap.elapsed().as_secs_f64();
+        let lap_metrics = m.evaluate_predictive(&lap_draws);
+        rows.push(NnBenchRow {
+            model: "digits_nn_laplace".to_owned(),
+            method: "Laplace_Diag".to_owned(),
+            exec_s: lap_s,
+            evals: map_evals + m.x_train.len() as u64,
+            n_div: None,
+            metrics: lap_metrics,
+            fn_rhat: None,
+            fn_ess: None,
+            fn_ess_per_s: None,
+            details: "draws=200".to_owned(),
+        });
+    }
+
+    // 5. 5-member Deep Ensemble
+    eprintln!("[run] digits_bnn -> Deep_Ens_5...");
+    {
+        let t0 = Instant::now();
+        let (members, ens_evals) = train_deep_ensemble(
+            map_dim,
+            5,
+            0.2,
+            seed + 101,
+            |w, g| m.map_log_density_grad(w, g, prior_sigma),
+            400,
+        );
+        let ens_s = t0.elapsed().as_secs_f64();
+        let ens_metrics = m.evaluate_predictive(&members);
+        rows.push(NnBenchRow {
+            model: "digits_deep_ens".to_owned(),
+            method: "Deep_Ens_5".to_owned(),
+            exec_s: ens_s,
+            evals: ens_evals,
+            n_div: None,
+            metrics: ens_metrics,
+            fn_rhat: None,
+            fn_ess: None,
+            fn_ess_per_s: None,
+            details: "K=5".to_owned(),
+        });
+    }
+
+    rows
+}
+
+fn run_breast_cancer_suite(seed: u64, timeout_s: u64) -> Vec<NnBenchRow> {
+    let m = Arc::new(BreastCancerBnn::new());
+    let dim = m.dim();
+    let map_dim = m.map_dim();
+    let prior_sigma = 1.0_f64;
+    let mut rows = Vec::new();
+
+    // Micro-benchmark 100 evals
+    {
+        let x = vec![0.05_f64; dim];
+        let mut g = vec![0.0_f64; dim];
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(m.log_density_grad(&x, &mut g));
+        }
+        let ms_per_eval = t0.elapsed().as_secs_f64() * 1000.0 / 100.0;
+        eprintln!("[bench] breast_cancer_bnn (d={dim}, N=455): {ms_per_eval:.4} ms/eval");
+    }
+
+    // 1. Cascade vNext
+    eprintln!("[run] breast_cancer_bnn -> Cascade_vNext (timeout={timeout_s}s)...");
+    {
+        let m_fn = Arc::clone(&m);
+        let f: LogProbGradFn = Arc::new(move |x, g| m_fn.log_density_grad(x, g));
+        let r = run_vnext_with_timeout("breast_cancer_bnn", dim, f, seed, timeout_s);
+        let flat: Vec<Vec<f64>> = r.chains.iter().flatten().cloned().collect();
+        let metrics = m.evaluate_predictive(&flat);
+        let (fn_rhat, fn_ess) = compute_fn_rhat_ess(&r.chains, 20.min(m.x_test.len()), |d, i| {
+            m.forward_prob(d, &m.x_test[i])
+        });
+        rows.push(NnBenchRow {
+            model: r.model,
+            method: r.method,
+            exec_s: r.exec_s,
+            evals: r.evals,
+            n_div: Some(r.n_div),
+            metrics,
+            fn_rhat: Some(fn_rhat),
+            fn_ess: Some(fn_ess),
+            fn_ess_per_s: Some(fn_ess / r.exec_s.max(1e-6)),
+            details: r.extra,
+        });
+    }
+
+    // 2. Plain NUTS
+    eprintln!("[run] breast_cancer_bnn -> Plain_NUTS (timeout={timeout_s}s)...");
+    {
+        let m_fn = Arc::clone(&m);
+        let f: LogProbGradFn = Arc::new(move |x, g| m_fn.log_density_grad(x, g));
+        let r = run_plain_nuts("breast_cancer_bnn", dim, f, seed, timeout_s);
+        let flat: Vec<Vec<f64>> = r.chains.iter().flatten().cloned().collect();
+        let metrics = m.evaluate_predictive(&flat);
+        let (fn_rhat, fn_ess) = compute_fn_rhat_ess(&r.chains, 20.min(m.x_test.len()), |d, i| {
+            m.forward_prob(d, &m.x_test[i])
+        });
+        rows.push(NnBenchRow {
+            model: r.model,
+            method: r.method,
+            exec_s: r.exec_s,
+            evals: r.evals,
+            n_div: Some(r.n_div),
+            metrics,
+            fn_rhat: Some(fn_rhat),
+            fn_ess: Some(fn_ess),
+            fn_ess_per_s: Some(fn_ess / r.exec_s.max(1e-6)),
+            details: r.extra,
+        });
+    }
+
+    // 3. L-BFGS MAP + 4. Diagonal Laplace
+    eprintln!("[run] breast_cancer_bnn -> LBFGS_MAP & Laplace_Diag...");
+    {
+        let mut rng = BaselineRng::new(seed + 17);
+        let x0: Vec<f64> = (0..map_dim).map(|_| 0.2 * rng.normal()).collect();
+        let t0 = Instant::now();
+        let (x_map, lp_map, map_evals) = lbfgs_maximize(
+            &x0,
+            |w, g| m.map_log_density_grad(w, g, prior_sigma),
+            400,
+            1e-4,
+        );
+        let map_s = t0.elapsed().as_secs_f64();
+        let map_metrics = m.evaluate_predictive(std::slice::from_ref(&x_map));
+        rows.push(NnBenchRow {
+            model: "breast_cancer_map".to_owned(),
+            method: "LBFGS_MAP".to_owned(),
+            exec_s: map_s,
+            evals: map_evals,
+            n_div: None,
+            metrics: map_metrics,
+            fn_rhat: None,
+            fn_ess: None,
+            fn_ess_per_s: None,
+            details: format!("lp_map={lp_map:.1}"),
+        });
+
+        let t_lap = Instant::now();
+        let prec = m.fisher_diag(&x_map, prior_sigma);
+        let lap_draws = sample_diagonal_laplace(&x_map, &prec, 200, seed + 31);
+        let lap_s = map_s + t_lap.elapsed().as_secs_f64();
+        let lap_metrics = m.evaluate_predictive(&lap_draws);
+        rows.push(NnBenchRow {
+            model: "breast_cancer_lap".to_owned(),
+            method: "Laplace_Diag".to_owned(),
+            exec_s: lap_s,
+            evals: map_evals + m.x_train.len() as u64,
+            n_div: None,
+            metrics: lap_metrics,
+            fn_rhat: None,
+            fn_ess: None,
+            fn_ess_per_s: None,
+            details: "draws=200".to_owned(),
+        });
+    }
+
+    // 5. 5-member Deep Ensemble
+    eprintln!("[run] breast_cancer_bnn -> Deep_Ens_5...");
+    {
+        let t0 = Instant::now();
+        let (members, ens_evals) = train_deep_ensemble(
+            map_dim,
+            5,
+            0.2,
+            seed + 203,
+            |w, g| m.map_log_density_grad(w, g, prior_sigma),
+            400,
+        );
+        let ens_s = t0.elapsed().as_secs_f64();
+        let ens_metrics = m.evaluate_predictive(&members);
+        rows.push(NnBenchRow {
+            model: "breast_cancer_ens".to_owned(),
+            method: "Deep_Ens_5".to_owned(),
+            exec_s: ens_s,
+            evals: ens_evals,
+            n_div: None,
+            metrics: ens_metrics,
+            fn_rhat: None,
+            fn_ess: None,
+            fn_ess_per_s: None,
+            details: "K=5".to_owned(),
+        });
+    }
+
+    rows
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let nn_only = args.iter().any(|a| a == "--nn-only");
     let seed = 42_u64;
     let timeout_s = 45_u64;
+    let nn_timeout_s = 60_u64;
     let mut results = Vec::new();
+    if !nn_only {
 
     // 1. Few-group Multilevel Normal (J = 4)
     {
@@ -503,24 +957,78 @@ fn main() {
         }
     }
 
-    println!("\n=== FRIENDS BENCHMARK SCOREBOARD ===");
-    println!(
-        "{:<26} {:<14} {:>7} {:>9} {:>5} {:>7} {:>8} {:>8}  {}",
-        "Model", "Method", "Time(s)", "Evals", "Div", "MaxRhat", "MinESS", "ESS/s", "Details"
-    );
-    println!("{}", "-".repeat(115));
-    for r in &results {
+    }
+
+    if !nn_only {
+        println!("\n=== FRIENDS BENCHMARK SCOREBOARD ===");
         println!(
-            "{:<26} {:<14} {:>7.3} {:>9} {:>5} {:>7.3} {:>8.1} {:>8.1}  {}",
+            "{:<26} {:<14} {:>7} {:>9} {:>5} {:>7} {:>8} {:>8}  Details",
+            "Model", "Method", "Time(s)", "Evals", "Div", "MaxRhat", "MinESS", "ESS/s"
+        );
+        println!("{}", "-".repeat(115));
+        for r in &results {
+            println!(
+                "{:<26} {:<14} {:>7.3} {:>9} {:>5} {:>7.3} {:>8.1} {:>8.1}  {}",
+                r.model,
+                r.method,
+                r.exec_s,
+                r.evals,
+                r.n_div,
+                r.max_rhat,
+                r.min_ess,
+                r.ess_per_s,
+                r.extra.trim()
+            );
+        }
+    }
+
+    let mut nn_rows = Vec::new();
+    nn_rows.extend(run_digits_suite(seed, nn_timeout_s));
+    nn_rows.extend(run_breast_cancer_suite(seed, nn_timeout_s));
+
+    println!("\n=== REAL NEURAL NETWORK BENCHMARKS (FUNCTION-SPACE & PREDICTIVE) ===");
+    println!(
+        "{:<20} {:<14} {:>7} {:>9} {:>5} {:>7} {:>7} {:>8} {:>7} {:>7} {:>7} {:>8}  Details",
+        "Model",
+        "Method",
+        "Time(s)",
+        "Evals",
+        "Div",
+        "Acc(%)",
+        "NLL",
+        "ELPD",
+        "ECE",
+        "FnRhat",
+        "FnESS",
+        "FnESS/s"
+    );
+    println!("{}", "-".repeat(140));
+    for r in &nn_rows {
+        let div_str = r.n_div.map_or_else(|| "-".to_owned(), |d| d.to_string());
+        let rhat_str = r
+            .fn_rhat
+            .map_or_else(|| "-".to_owned(), |v| format!("{v:.3}"));
+        let ess_str = r
+            .fn_ess
+            .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}"));
+        let ess_s_str = r
+            .fn_ess_per_s
+            .map_or_else(|| "-".to_owned(), |v| format!("{v:.1}"));
+        println!(
+            "{:<20} {:<14} {:>7.3} {:>9} {:>5} {:>7.2} {:>7.4} {:>8.2} {:>7.4} {:>7} {:>7} {:>8}  {}",
             r.model,
             r.method,
             r.exec_s,
             r.evals,
-            r.n_div,
-            r.max_rhat,
-            r.min_ess,
-            r.ess_per_s,
-            r.extra.trim()
+            div_str,
+            r.metrics.accuracy_pct,
+            r.metrics.mean_nll,
+            r.metrics.total_elpd,
+            r.metrics.ece_10bin,
+            rhat_str,
+            ess_str,
+            ess_s_str,
+            r.details.trim()
         );
     }
 }

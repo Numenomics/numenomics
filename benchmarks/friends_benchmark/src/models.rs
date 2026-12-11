@@ -1,3 +1,11 @@
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::needless_range_loop,
+    clippy::many_single_char_names,
+    clippy::inconsistent_digit_grouping,
+    clippy::approx_constant
+)]
 //! Five real-world practitioner posteriors for the "Friends Benchmark" suite.
 //!
 //! Each model provides an exact unconstrained `log_density_grad(x, grad)` and
