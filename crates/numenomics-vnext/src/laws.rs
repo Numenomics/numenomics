@@ -411,19 +411,18 @@ pub fn optimal_sir_k(chi2: f64, c_outer_per_block: f64) -> usize {
     numenomics_sbi::square_root_allocation_k(chi2, c_outer_per_block)
 }
 
-/// Pseudo-marginal variance cap `Var(log Z_hat) <= 2 ln(1 + epsilon)`
-/// (Pitt–dos Santos–Giordani 2012 efficiency law, zero magic numbers):
-/// at this cap the pseudo-marginal chain's inefficiency relative to the exact
-/// collapsed chain is bounded by the user price `epsilon` itself — a log-normal
-/// estimator noise with `Var(log Z_hat) = 2 ln(1 + eps)` has `E[Z_hat^2]/Z^2 =
-/// (1 + eps)^2`, so the relative-variance budget of the unbiased normalizer is
-/// set entirely by `epsilon`, with no tuned constant. The cap is strictly
-/// increasing in `epsilon` (Lean `Phase3PseudoMarginalAsis`:
+/// Pseudo-marginal variance-budget convention `Var(log Z_hat) <= 2 ln(1 + epsilon)`:
+/// a Pitt–dos Santos–Giordani-style variance-budget convention derived from
+/// the log-normal second-moment identity `E[Z_hat^2] / Z^2 = exp(sigma^2)`
+/// (at `sigma^2 = 2 ln(1 + eps)`, `sqrt(E[Z_hat^2]) / Z = 1 + eps`), NOT a
+/// strict `<= epsilon` integrated autocorrelation time (IAT) guarantee for
+/// general non-lognormal estimators. The cap is strictly increasing in
+/// `epsilon` (Lean `Phase3PseudoMarginalAsis`:
 /// `pm_log_z_var_cap_pos_and_mono`), vanishes at `epsilon = 0`, and is `0`
 /// for non-positive or non-finite prices (no variance is admissible then).
 pub fn pseudo_marginal_log_z_var_cap(epsilon: f64) -> f64 {
     if epsilon.is_finite() && epsilon > 0.0 {
-        2.0 * (1.0 + epsilon).ln()
+        2.0 * epsilon.ln_1p()
     } else if epsilon == f64::INFINITY {
         f64::INFINITY
     } else {
@@ -439,23 +438,23 @@ pub fn pseudo_marginal_log_z_var_cap(epsilon: f64) -> f64 {
 /// `Var_K ≈ Var_{k_curr} · k_curr / K`, so the smallest `K` with
 /// `Var_K <= cap(epsilon)` is `ceil(var_est · k_curr / cap(epsilon))`,
 /// floored at `1` (a single unbiased weight already has zero log-variance
-/// contribution when `var_est = 0`). Non-finite `var_est` needs unboundedly
-/// many particles (`usize::MAX`); a non-positive cap with positive variance
-/// is likewise unbounded. Pure function of the measured `var_est` and the
-/// user price `epsilon`.
+/// contribution when `var_est = 0`). Non-finite `var_est` (including `NaN`)
+/// needs unboundedly many particles (`usize::MAX`); a non-positive cap with
+/// positive variance is likewise unbounded. Pure function of the measured
+/// `var_est` and the user price `epsilon`.
 pub fn pseudo_marginal_required_particles(var_est: f64, k_curr: usize, epsilon: f64) -> usize {
-    if !(var_est > 0.0) {
-        return 1;
-    }
     if !var_est.is_finite() {
         return usize::MAX;
     }
-    let cap = pseudo_marginal_log_z_var_cap(epsilon);
-    if !(cap > 0.0) {
-        return if cap == f64::INFINITY { 1 } else { usize::MAX };
+    if !(var_est > 0.0) {
+        return 1;
     }
+    let cap = pseudo_marginal_log_z_var_cap(epsilon);
     if cap == f64::INFINITY {
         return 1;
+    }
+    if !(cap > 0.0) {
+        return usize::MAX;
     }
     let needed = (var_est * k_curr.max(1) as f64 / cap).ceil();
     if !needed.is_finite() || needed >= usize::MAX as f64 {
@@ -809,6 +808,29 @@ mod tests {
         assert_eq!(
             pseudo_marginal_required_particles(1.0, 8, 0.1),
             2 * pseudo_marginal_required_particles(1.0, 4, 0.1)
+        );
+    }
+
+    #[test]
+    fn pm_var_cap_tiny_epsilon_and_nan_var_handled_cleanly() {
+        // Tiny positive epsilon = 1e-20 must not round (1 + eps).ln() to 0.0.
+        let cap = pseudo_marginal_log_z_var_cap(1e-20);
+        assert!(cap.is_finite() && cap > 0.0, "cap={cap}");
+        assert!((cap - 2e-20).abs() <= 1e-35);
+        // When variance is within that tiny cap, required particles is finite (1), not usize::MAX.
+        assert_eq!(pseudo_marginal_required_particles(1e-20, 1, 1e-20), 1);
+        // Non-finite variance (including NaN and +/-inf) must return usize::MAX, never 1.
+        assert_eq!(
+            pseudo_marginal_required_particles(f64::NAN, 4, 0.1),
+            usize::MAX
+        );
+        assert_eq!(
+            pseudo_marginal_required_particles(f64::INFINITY, 4, 0.1),
+            usize::MAX
+        );
+        assert_eq!(
+            pseudo_marginal_required_particles(f64::NEG_INFINITY, 4, 0.1),
+            usize::MAX
         );
     }
 }

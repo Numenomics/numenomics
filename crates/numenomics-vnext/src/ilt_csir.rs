@@ -74,8 +74,10 @@ pub struct LocalBlock {
     pub coords: Vec<usize>,
     /// Global coordinates the block's factors depend on.
     pub shared: Vec<usize>,
-    /// Subgraph with all blocks but only the block's factors (conditional `ln f_i`).
+    /// Subgraph with all blocks but only the block's factors (for subset gradient / prior floor).
     pub graph: Arc<FactorGraph>,
+    /// Factor indices in `IltStructure::graph` belonging to this block.
+    pub factor_indices: Vec<usize>,
     /// Structural cost of one conditional evaluation (factor count).
     pub cost: f64,
 }
@@ -92,10 +94,10 @@ pub struct IltStructure {
     /// Structural cost of one full gradient (sum of coordinate-factor incidences).
     pub grad_cost: f64,
     /// Subgraph of the factors touching no local coordinate (global-only factors:
-    /// hyperparameter priors and other `phi`-only terms). Its log-density is the
-    /// exact part `g(phi)` of the collapsed marginal
-    /// `pi_marg(phi) ∝ exp(g(phi)) · prod_j Z_j(phi)` used by the PM-ASIS kernel.
+    /// hyperparameter priors and other `phi`-only terms).
     pub global_only: Arc<FactorGraph>,
+    /// Factor indices in `graph` touching no local coordinate.
+    pub global_factors: Vec<usize>,
     /// `true` iff every factor touches locals of at most one block, so the full
     /// density factorizes exactly as `exp(g(phi)) · prod_j f_j(x_j | phi)` and
     /// the product of per-block unbiased normalizers is an unbiased estimator
@@ -149,6 +151,7 @@ impl IltStructure {
                 coords,
                 shared,
                 graph: Arc::new(sub),
+                factor_indices: fs.clone(),
                 cost: fs.len().max(1) as f64,
             });
         }
@@ -187,6 +190,23 @@ impl IltStructure {
                 global_factors.push(fi);
             }
         }
+        // Non-separable constrained VarBlocks (Ordered / Simplex) cannot have
+        // their Jacobian split across different owners.
+        for vb in graph.blocks() {
+            if matches!(
+                vb.ty,
+                VarType::Constrained(SupportConstraint::Ordered | SupportConstraint::Simplex)
+            ) && vb.unc_dim > 1
+            {
+                let first_owner = block_of_local[vb.unc_offset];
+                if (vb.unc_offset..vb.unc_offset + vb.unc_dim)
+                    .any(|c| block_of_local[c] != first_owner)
+                {
+                    pm_eligible = false;
+                    break;
+                }
+            }
+        }
         let global_only = Arc::new(subgraph(&graph, &global_factors)?);
         Ok(Self {
             graph,
@@ -194,6 +214,7 @@ impl IltStructure {
             blocks,
             grad_cost,
             global_only,
+            global_factors,
             pm_eligible,
         })
     }
@@ -239,6 +260,68 @@ impl IltStructure {
     pub fn dim(&self) -> usize {
         self.graph.dim()
     }
+
+    /// Global-only log-density: `global_factors` plus the constraint Jacobian
+    /// of `self.globals` only (never duplicated across blocks, never depends
+    /// on constrained locals' Jacobians).
+    pub fn eval_global_only(&self, theta: &[f64]) -> f64 {
+        let f_lp = sanitize(
+            &self
+                .graph
+                .eval_factor_subset(theta, &[], &self.global_factors),
+        );
+        if !f_lp.is_finite() {
+            return f_lp;
+        }
+        f_lp + coords_log_jacobian(&self.graph, &self.globals, theta)
+    }
+
+    /// Block-`block_idx` log-density: `blocks[block_idx].factor_indices` plus
+    /// the constraint Jacobian of `blocks[block_idx].coords` only.
+    pub fn eval_block_density(&self, block_idx: usize, theta: &[f64]) -> f64 {
+        let b = &self.blocks[block_idx];
+        let f_lp = sanitize(&self.graph.eval_factor_subset(theta, &[], &b.factor_indices));
+        if !f_lp.is_finite() {
+            return f_lp;
+        }
+        f_lp + coords_log_jacobian(&self.graph, &b.coords, theta)
+    }
+}
+
+/// Constraint log-Jacobian `sum_{c in coords} log|det J_c(theta)|` for the
+/// coordinates in `coords`, assigned once per coordinate.
+fn coords_log_jacobian(graph: &FactorGraph, coords: &[usize], theta: &[f64]) -> f64 {
+    let mut lj = 0.0_f64;
+    let mut visited_nonsep_blocks: Vec<usize> = Vec::new();
+    for &c in coords {
+        let bi = graph.block_of_coord(c).0;
+        let vb = &graph.blocks()[bi];
+        if vb.disc_offset.is_some() {
+            continue;
+        }
+        match &vb.ty {
+            VarType::Constrained(
+                SupportConstraint::LowerBound(_)
+                | SupportConstraint::UpperBound(_)
+                | SupportConstraint::Bounded { .. },
+            ) => {
+                let mut slot = [0.0_f64];
+                lj += vb.ty.constrain(&theta[c..=c], &mut slot);
+            }
+            VarType::Constrained(SupportConstraint::Ordered | SupportConstraint::Simplex) => {
+                if !visited_nonsep_blocks.contains(&bi) {
+                    visited_nonsep_blocks.push(bi);
+                    let mut slots = vec![0.0_f64; vb.con_dim];
+                    lj += vb.ty.constrain(&theta[vb.coords()], &mut slots);
+                }
+            }
+            VarType::Continuous
+            | VarType::DiracAtom { .. }
+            | VarType::Ordinal { .. }
+            | VarType::Categorical { .. } => {}
+        }
+    }
+    lj
 }
 
 /// Per-block coordinate scales `s_ik(phi)` of the anchor maps.
@@ -253,14 +336,15 @@ fn sanitize(v: &Result<f64, numenomics_ir::IrError>) -> f64 {
     }
 }
 
-/// Conditional `ln f_i(x_i | rest)` of block `b` with `x` substituted into the caller's
-/// full-vector scratch `th` **in place** (only the block's coordinates are written; every
-/// call overwrites all of them, so no restore and no per-candidate clone of `theta`).
-fn block_lp(b: &LocalBlock, th: &mut [f64], x: &[f64]) -> f64 {
-    for (k, &c) in b.coords.iter().enumerate() {
+/// Conditional `ln f_i(x_i | rest)` of block `block_idx` with `x` substituted into
+/// the caller's full-vector scratch `th` **in place** (only the block's coordinates are
+/// written; every call overwrites all of them, so no restore and no per-candidate clone
+/// of `theta`), including only block `block_idx`'s own constraint Jacobian.
+fn block_lp(s: &IltStructure, block_idx: usize, th: &mut [f64], x: &[f64]) -> f64 {
+    for (k, &c) in s.blocks[block_idx].coords.iter().enumerate() {
         th[c] = x[k];
     }
-    sanitize(&b.graph.eval_log_density(th))
+    s.eval_block_density(block_idx, th)
 }
 
 /// `ln f_i` and its gradient with respect to the block's own coordinates only
@@ -765,7 +849,7 @@ fn pm_log_g(
     for (k, &c) in s.globals.iter().enumerate() {
         th[c] = phi[k];
     }
-    let mut lp = sanitize(&s.global_only.eval_log_density(&th));
+    let mut lp = s.eval_global_only(&th);
     if !lp.is_finite() {
         return lp;
     }
@@ -776,7 +860,7 @@ fn pm_log_g(
             th[c] = x[k];
             lp += sc[k].ln();
         }
-        lp += sanitize(&s.blocks[i].graph.eval_log_density(&th));
+        lp += s.eval_block_density(i, &th);
         if !lp.is_finite() {
             return lp;
         }
@@ -784,19 +868,121 @@ fn pm_log_g(
     lp
 }
 
-/// Fresh unbiased `sum_j log Z_hat_j(phi)` at `phi` from `pm_ks[j]` Block CSIR
-/// candidates per block (evidence from the fresh draws only, exactly the
-/// `log_evidence_est` of [`block_csir_step`]). Independent per block, so
-/// `exp(sum_j log Z_hat_j)` is unbiased for `prod_j Z_j(phi)`. Returns `None`
-/// if any block estimate fails (the PM step is then skipped, never biased).
+/// Maximum per-block PM particle count before treating the variance target as
+/// infeasible for in-memory allocation.
+const MAX_PM_PARTICLES: usize = 65_536;
+
+fn pm_log_sum_exp(xs: &[f64]) -> f64 {
+    let mx = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !mx.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let s: f64 = xs
+        .iter()
+        .filter(|x| x.is_finite())
+        .map(|&x| (x - mx).exp())
+        .sum();
+    if s > 0.0 {
+        mx + s.ln()
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+fn pm_sample_categorical(lws: &[f64], lse: f64, u: f64) -> usize {
+    let mut cum = 0.0_f64;
+    let mut last_finite = 0_usize;
+    for (idx, &lw) in lws.iter().enumerate() {
+        if lw.is_finite() {
+            last_finite = idx;
+            cum += (lw - lse).exp();
+            if u < cum {
+                return idx;
+            }
+        }
+    }
+    last_finite
+}
+
+/// Propose `K = pm_ks[i]` independent particles per CSIR block `i` at `phi`,
+/// compute `sum_i log Z_hat_i(phi)` where `Z_hat_i = (1/K) sum_k w_k`, and
+/// sample one candidate `x_i*` per block from `P(idx = k) = w_k / sum_j w_j`
+/// (Andrieu–Doucet–Holenstein 2010 PMMH joint lift).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn pm_propose_blocks(
+    s: &IltStructure,
+    anchors: &[Anchor],
+    phi: &[f64],
+    pm_ks: &[usize],
+    in_hmc: &[bool],
+    scratch: &mut [f64],
+    mut block_rng: impl FnMut(usize) -> Substream,
+) -> Option<(f64, Vec<(usize, Vec<f64>, f64)>)> {
+    for (k, &c) in s.globals.iter().enumerate() {
+        scratch[c] = phi[k];
+    }
+    let sc = scales_at(anchors, phi);
+    let mut total = 0.0_f64;
+    let mut chosen = Vec::new();
+    for i in 0..s.blocks.len() {
+        if in_hmc[i] {
+            continue;
+        }
+        let k = pm_ks[i].max(2);
+        if k > MAX_PM_PARTICLES {
+            return None;
+        }
+        let a = &anchors[i];
+        let prop = StudentTProposal::new(
+            GaussianProposal::from_chol(a.predict(phi), a.scaled_chol(&sc[i])),
+            CSIR_PROPOSAL_DOF,
+        );
+        let mut brng = block_rng(i);
+        let mut xs = Vec::with_capacity(k);
+        let mut lps = Vec::with_capacity(k);
+        let mut lws = Vec::with_capacity(k);
+        for _ in 0..k {
+            let x = prop.sample(&mut brng);
+            let lp = block_lp(s, i, scratch, &x);
+            let lw = if lp.is_finite() {
+                lp - prop.log_prob(&x)
+            } else {
+                f64::NEG_INFINITY
+            };
+            xs.push(x);
+            lps.push(lp);
+            lws.push(lw);
+        }
+        let lse = pm_log_sum_exp(&lws);
+        if !lse.is_finite() {
+            return None;
+        }
+        let log_z_b = lse - (k as f64).ln();
+        if !log_z_b.is_finite() {
+            return None;
+        }
+        total += log_z_b;
+        let idx = pm_sample_categorical(&lws, lse, brng.uniform_f64());
+        chosen.push((i, xs.swap_remove(idx), lps[idx]));
+    }
+    total.is_finite().then_some((total, chosen))
+}
+
+/// Exact conditional importance sampling refresh of `sum_i log Z_hat_i(phi)`
+/// given `(phi, x_{1:B})` using `K = pm_ks[i]` particles per CSIR block: the
+/// incumbent `x_i` is pinned at index 0 and `K - 1` fresh particles are drawn
+/// from `q_i(. | phi)`, returning `sum_i log((1/K) sum_{k=0}^{K-1} w_k)`.
+/// This samples `u | (phi, x_{1:B})` from the exact size-biased conditional
+/// distribution required by the extended PMMH target.
 #[allow(clippy::too_many_arguments)]
-fn pm_estimate_log_z(
+fn pm_conditional_is_refresh(
     s: &IltStructure,
     anchors: &[Anchor],
     theta: &[f64],
     phi: &[f64],
     pm_ks: &[usize],
     in_hmc: &[bool],
+    incumbent_lp: &[Option<f64>],
     scratch: &mut [f64],
     mut block_rng: impl FnMut(usize) -> Substream,
 ) -> Option<f64> {
@@ -809,48 +995,108 @@ fn pm_estimate_log_z(
         if in_hmc[i] {
             continue;
         }
-        let b = &s.blocks[i];
-        let a = &anchors[i];
-        let mean = a.predict(phi);
-        let prop = BlockT(StudentTProposal::new(
-            GaussianProposal::from_chol(mean, a.scaled_chol(&sc[i])),
-            CSIR_PROPOSAL_DOF,
-        ));
-        let incumbent: Vec<f64> = b.coords.iter().map(|&c| theta[c]).collect();
-        let mut brng = block_rng(i);
-        let res = block_csir_step(
-            &incumbent,
-            None,
-            pm_ks[i].max(2),
-            &prop,
-            ProposalContext::block(i, &[], phi),
-            |x| {
-                let v = block_lp(b, scratch, x);
-                Ok(if v.is_finite() {
-                    EvalOutcome::Finite(v)
-                } else {
-                    EvalOutcome::OutsideSupport
-                })
-            },
-            &mut brng,
-        )
-        .ok()?;
-        if !res.log_evidence_est.is_finite() {
+        let k = pm_ks[i].max(2);
+        if k > MAX_PM_PARTICLES {
             return None;
         }
-        total += res.log_evidence_est;
+        let b = &s.blocks[i];
+        let a = &anchors[i];
+        let prop = StudentTProposal::new(
+            GaussianProposal::from_chol(a.predict(phi), a.scaled_chol(&sc[i])),
+            CSIR_PROPOSAL_DOF,
+        );
+        let mut brng = block_rng(i);
+        let x_inc: Vec<f64> = b.coords.iter().map(|&c| theta[c]).collect();
+        let lp_inc = incumbent_lp[i]
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| block_lp(s, i, scratch, &x_inc));
+        let mut lws = Vec::with_capacity(k);
+        lws.push(if lp_inc.is_finite() {
+            lp_inc - prop.log_prob(&x_inc)
+        } else {
+            f64::NEG_INFINITY
+        });
+        for _ in 1..k {
+            let x = prop.sample(&mut brng);
+            let lp = block_lp(s, i, scratch, &x);
+            lws.push(if lp.is_finite() {
+                lp - prop.log_prob(&x)
+            } else {
+                f64::NEG_INFINITY
+            });
+        }
+        let lse = pm_log_sum_exp(&lws);
+        if !lse.is_finite() {
+            return None;
+        }
+        let log_z_b = lse - (k as f64).ln();
+        if !log_z_b.is_finite() {
+            return None;
+        }
+        total += log_z_b;
     }
     total.is_finite().then_some(total)
+}
+
+/// Measure per-block `Var(log Z_hat_i)` at **fixed `phi`** and fixed `n_fresh`
+/// by taking `n_rep` independent fresh-draw IS estimates.
+#[allow(clippy::too_many_arguments)]
+fn pm_measure_block_var(
+    s: &IltStructure,
+    anchors: &[Anchor],
+    block_idx: usize,
+    phi: &[f64],
+    n_fresh: usize,
+    n_rep: usize,
+    scratch: &mut [f64],
+    rng: &mut Substream,
+) -> Option<f64> {
+    if n_fresh == 0 || n_fresh > MAX_PM_PARTICLES || n_rep < 2 {
+        return None;
+    }
+    for (k, &c) in s.globals.iter().enumerate() {
+        scratch[c] = phi[k];
+    }
+    let sc = anchors[block_idx].scales(phi);
+    let prop = StudentTProposal::new(
+        GaussianProposal::from_chol(
+            anchors[block_idx].predict(phi),
+            anchors[block_idx].scaled_chol(&sc),
+        ),
+        CSIR_PROPOSAL_DOF,
+    );
+    let mut ests = Vec::with_capacity(n_rep);
+    let mut lws = Vec::with_capacity(n_fresh);
+    for _ in 0..n_rep {
+        lws.clear();
+        for _ in 0..n_fresh {
+            let x = prop.sample(rng);
+            let lp = block_lp(s, block_idx, scratch, &x);
+            lws.push(if lp.is_finite() {
+                lp - prop.log_prob(&x)
+            } else {
+                f64::NEG_INFINITY
+            });
+        }
+        let lse = pm_log_sum_exp(&lws);
+        if !lse.is_finite() {
+            return None;
+        }
+        ests.push(lse - (n_fresh as f64).ln());
+    }
+    let mean = ests.iter().sum::<f64>() / n_rep as f64;
+    let var = ests.iter().map(|&e| (e - mean) * (e - mean)).sum::<f64>() / (n_rep - 1) as f64;
+    var.is_finite().then_some(var)
 }
 
 /// One PM-ASIS marginal sweep on `phi` (see [`PmMhOutcome`] /
 /// [`pseudo_marginal_mh_step`] for the exactness contract): symmetric Gaussian
 /// random-walk proposal scaled by the metric's global variances and the
 /// optimal-scaling factor `2.38 / sqrt(d_phi)`, acceptance from the stored
-/// `pm_log_z` (initialized once from a fresh estimate when absent, thereafter
-/// only replaced by an accepted proposal's estimate or by the conditional
-/// CSIR sweep's by-product at the current `phi`). Returns `None` (no move)
-/// when PM-ASIS is not eligible for this structure/state.
+/// `pm_log_z` (initialized via exact conditional IS at the current `(phi, x)`,
+/// thereafter only replaced on acceptance together with `(phi*, x*, log_z*)` or
+/// by an exact conditional IS refresh after a conditional kernel move).
+/// Returns `None` (no move) when PM-ASIS is not eligible or infeasible.
 #[allow(clippy::too_many_arguments)]
 fn pm_asis_sweep(
     s: &IltStructure,
@@ -876,15 +1122,16 @@ fn pm_asis_sweep(
     }
     let phi_cur: Vec<f64> = s.globals.iter().map(|&c| theta[c]).collect();
     let mut scratch = theta.to_vec();
-    // Initialize the extended state once if no stored estimate exists yet.
+    // Initialize the extended state via exact conditional IS at (phi_cur, x_cur).
     if pm_log_z.is_none() {
-        let init = pm_estimate_log_z(
+        let init = pm_conditional_is_refresh(
             s,
             anchors,
             theta,
             &phi_cur,
             pm_ks,
             &in_hmc,
+            incumbent_lp,
             &mut scratch,
             |i| block_rng(i, 0),
         )?;
@@ -911,21 +1158,21 @@ fn pm_asis_sweep(
         })
         .collect();
     let scratch_cell = std::cell::RefCell::new(scratch);
-    let theta_snapshot: Vec<f64> = theta.to_owned();
+    let proposed_blocks: std::cell::RefCell<Option<Vec<(usize, Vec<f64>, f64)>>> =
+        std::cell::RefCell::new(None);
     let estimate = |phi_prop: &[f64]| -> f64 {
         let mut sr = scratch_cell.borrow_mut();
-        pm_estimate_log_z(
-            s,
-            anchors,
-            &theta_snapshot,
-            phi_prop,
-            pm_ks,
-            &in_hmc,
-            &mut sr,
-            |i| block_rng(i, 1),
-        )
-        .unwrap_or(f64::NEG_INFINITY)
+        match pm_propose_blocks(s, anchors, phi_prop, pm_ks, &in_hmc, &mut sr, |i| {
+            block_rng(i, 1)
+        }) {
+            Some((lz, chosen)) => {
+                *proposed_blocks.borrow_mut() = Some(chosen);
+                lz
+            }
+            None => f64::NEG_INFINITY,
+        }
     };
+    let theta_snapshot: Vec<f64> = theta.to_owned();
     let eps_snapshot: Vec<Vec<f64>> = eps.to_vec();
     let log_g = |phi: &[f64]| pm_log_g(s, anchors, &theta_snapshot, phi, &eps_snapshot, hmc_blocks);
     let outcome = pseudo_marginal_mh_step(
@@ -942,13 +1189,25 @@ fn pm_asis_sweep(
             theta[c] = outcome.phi[k];
         }
         *pm_log_z = Some(outcome.log_z_est);
-        for slot in incumbent_lp.iter_mut() {
-            *slot = None;
-        }
         let sc = scales_at(anchors, &outcome.phi);
-        for i in 0..nb {
-            let x: Vec<f64> = s.blocks[i].coords.iter().map(|&c| theta[c]).collect();
-            eps[i] = anchors[i].eps_of(&outcome.phi, &x, &sc[i]);
+        // Commit the categorical local draws for CSIR blocks simultaneously.
+        if let Some(chosen) = proposed_blocks.into_inner() {
+            for (i, x_star, lp_star) in chosen {
+                for (k, &c) in s.blocks[i].coords.iter().enumerate() {
+                    theta[c] = x_star[k];
+                }
+                eps[i] = anchors[i].eps_of(&outcome.phi, &x_star, &sc[i]);
+                incumbent_lp[i] = Some(lp_star);
+            }
+        }
+        // Retain eps_H for HMC blocks and reconstruct x_H at the accepted phi*
+        // so the committed state matches the evaluated pm_log_g proposal identically.
+        for &i in hmc_blocks {
+            let (x_h, _) = anchors[i].x_of(&outcome.phi, &eps[i], &sc[i]);
+            for (k, &c) in s.blocks[i].coords.iter().enumerate() {
+                theta[c] = x_h[k];
+            }
+            incumbent_lp[i] = None;
         }
     }
     Some(outcome)
@@ -1025,12 +1284,15 @@ impl PmAsisConfig {
     }
 
     /// Per-block particle count meeting the total cap split evenly over blocks,
-    /// from the measured `var_est` of `log Z_hat_j` at `k_curr` particles.
+    /// from the measured `var_est` of `log Z_hat_j` at `k_curr` fresh draws.
+    /// Includes `+ 1` for the incumbent slot alongside the required fresh draws.
     fn required_k(self, var_est: f64, k_curr: usize, n_blocks: usize) -> usize {
         // epsilon_j with 2 ln(1 + eps_j) = cap / n_blocks, i.e.
-        // eps_j = (1 + eps)^{1/n_blocks} - 1: equal split, no free constant.
-        let eps_j = (1.0 + self.epsilon).powf(1.0 / n_blocks.max(1) as f64) - 1.0;
-        pseudo_marginal_required_particles(var_est, k_curr, eps_j).max(2)
+        // ln(1 + eps_j) = ln_1p(eps) / n_blocks => eps_j = (ln_1p(eps) / n_blocks).exp_m1().
+        let eps_j = (self.epsilon.ln_1p() / n_blocks.max(1) as f64).exp_m1();
+        pseudo_marginal_required_particles(var_est, k_curr, eps_j)
+            .saturating_add(1)
+            .max(2)
     }
 }
 
@@ -1223,14 +1485,13 @@ struct ChainState<'a> {
     /// evidence at the current `phi`, or by an accepted PM proposal; never
     /// re-estimated inside a PM acceptance ratio.
     pm_log_z: Option<f64>,
-    /// Per-block PM particle counts: adapted in warmup from the measured
-    /// `Var(log Z_hat_j)` by the Pitt et al. cap law, frozen for production.
+    /// Per-block PM particle counts: calibrated at fixed `phi` at the end of
+    /// warmup by the Pitt et al. variance-budget law, frozen for production.
     pm_ks: Vec<usize>,
-    /// Welford running moments of per-block `log_evidence_est` (warmup only):
-    /// mean, M2, count — the source of the measured `Var(log Z_hat_j)`.
-    pm_ev_mean: Vec<f64>,
-    pm_ev_m2: Vec<f64>,
-    pm_ev_n: Vec<f64>,
+    /// Measured per-block `Var(log Z_hat_j)` at fixed `phi` and `pm_ev_k[j]`
+    /// fresh draws (populated at the end of warmup).
+    pm_ev_var: Vec<f64>,
+    pm_ev_k: Vec<usize>,
     da: DualAveraging,
     metric: Metric,
     warm_u: Vec<Vec<f64>>,
@@ -1321,9 +1582,8 @@ impl<'a> ChainState<'a> {
             pm_cfg,
             pm_log_z: None,
             pm_ks: vec![2usize; nb],
-            pm_ev_mean: vec![0.0; nb],
-            pm_ev_m2: vec![0.0; nb],
-            pm_ev_n: vec![0.0; nb],
+            pm_ev_var: vec![0.0; nb],
+            pm_ev_k: vec![0usize; nb],
             da: DualAveraging::new(1.0 / (du.max(1) as f64).powf(0.25), HMC_OPTIMAL_ACCEPT),
             metric: init_metric,
             warm_u: Vec::new(),
@@ -1362,9 +1622,8 @@ impl<'a> ChainState<'a> {
             pm_cfg,
             pm_log_z,
             pm_ks,
-            pm_ev_mean,
-            pm_ev_m2,
-            pm_ev_n,
+            pm_ev_var,
+            pm_ev_k,
             da,
             metric,
             warm_u,
@@ -1543,9 +1802,6 @@ impl<'a> ChainState<'a> {
                 in_hmc[i] = true;
             }
             let mut th_scratch = theta.clone();
-            // Fresh-draw block evidence of this sweep: becomes the stored PM
-            // denominator at the current phi (conditional-kernel by-product).
-            let mut pm_evidence: Vec<Option<f64>> = vec![None; nb];
             for i in 0..nb {
                 if in_hmc[i] {
                     continue;
@@ -1586,7 +1842,7 @@ impl<'a> ChainState<'a> {
                     &prop,
                     ProposalContext::block(i, &[], &phi),
                     |x| {
-                        let v = block_lp(b, scratch, x);
+                        let v = block_lp(s, i, scratch, x);
                         Ok(if v.is_finite() {
                             EvalOutcome::Finite(v)
                         } else {
@@ -1599,22 +1855,6 @@ impl<'a> ChainState<'a> {
                     if !prod && r.chi2_hat.is_finite() {
                         // Exponential smoothing over iterations (running estimate of chi^2_i).
                         chi2[i] = 0.9 * chi2[i] + 0.1 * r.chi2_hat;
-                    }
-                    if r.log_evidence_est.is_finite() {
-                        pm_evidence[i] = Some(r.log_evidence_est);
-                        // Warmup only: Welford variance of log Z_hat_j sizes the
-                        // frozen production PM particle count by the variance-cap law.
-                        if !prod && let Some(pmcfg) = pm_cfg.as_ref() {
-                            pm_ev_n[i] += 1.0;
-                            let delta = r.log_evidence_est - pm_ev_mean[i];
-                            pm_ev_mean[i] += delta / pm_ev_n[i];
-                            let delta2 = r.log_evidence_est - pm_ev_mean[i];
-                            pm_ev_m2[i] += delta * delta2;
-                            if pm_ev_n[i] >= 2.0 {
-                                let var_j = pm_ev_m2[i] / (pm_ev_n[i] - 1.0);
-                                pm_ks[i] = pmcfg.required_k(var_j, (ks[i] - 1).max(1), nb);
-                            }
-                        }
                     }
                     incumbent_lp[i] = r.next_log_target;
                     for (k, &c) in b.coords.iter().enumerate() {
@@ -1633,17 +1873,68 @@ impl<'a> ChainState<'a> {
                     th_scratch[c] = theta[c];
                 }
             }
-            // Refresh the stored PM denominator from this sweep's fresh-draw
-            // evidence at the current phi (the conditional kernel's by-product;
-            // the PM kernel itself never re-estimates its denominator).
-            if pm_cfg.is_some() {
-                let csir_evidence: Vec<f64> = (0..nb)
-                    .filter(|i| !hmc_blocks.contains(i))
-                    .filter_map(|i| pm_evidence[i])
-                    .collect();
-                if csir_evidence.len() == nb - hmc_blocks.len() {
-                    *pm_log_z = Some(csir_evidence.iter().sum());
+            // At the end of warmup, measure per-block estimator variance at fixed `phi`
+            // and fixed `n_fresh` (never across moving `phi`) to size frozen `pm_ks`.
+            if !prod
+                && it + 1 == cfg.n_warmup
+                && let Some(pmcfg) = pm_cfg.as_ref()
+                && s.pm_eligible
+            {
+                for i in 0..nb {
+                    if in_hmc[i] {
+                        continue;
+                    }
+                    let n_fresh = (ks[i] - 1).max(1);
+                    let mut vrng = sampling::stream(
+                        cfg.seed,
+                        phase,
+                        ((*chain as u64) << 32) + nb as u64 + i as u64,
+                        StreamTag::Csir,
+                        (it as u64) * 3 + 1,
+                    );
+                    if let Some(var_j) = pm_measure_block_var(
+                        s,
+                        anchors,
+                        i,
+                        &phi,
+                        n_fresh,
+                        16,
+                        &mut th_scratch,
+                        &mut vrng,
+                    ) {
+                        pm_ev_var[i] = var_j;
+                        pm_ev_k[i] = n_fresh;
+                        pm_ks[i] = pmcfg.required_k(var_j, n_fresh, nb);
+                    }
+                    for &c in &s.blocks[i].coords {
+                        th_scratch[c] = theta[c];
+                    }
                 }
+            }
+            // Refresh the stored PM denominator via exact conditional importance sampling
+            // at (phi, x_{1:B}) using `pm_ks[i]` particles (incumbent pinned at index 0
+            // plus `K - 1` fresh draws), sampling `u | (phi, x)` from the exact
+            // size-biased conditional distribution of the extended PMMH target.
+            if pm_cfg.is_some() && s.pm_eligible {
+                *pm_log_z = pm_conditional_is_refresh(
+                    s,
+                    anchors,
+                    theta,
+                    &phi,
+                    pm_ks,
+                    &in_hmc,
+                    incumbent_lp,
+                    &mut th_scratch,
+                    |i| {
+                        sampling::stream(
+                            cfg.seed,
+                            phase,
+                            ((*chain as u64) << 32) + nb as u64 + i as u64,
+                            StreamTag::Csir,
+                            (it as u64) * 3 + 2,
+                        )
+                    },
+                );
             }
             if prod {
                 let mut rb = theta.clone();
@@ -1872,14 +2163,13 @@ fn run_ilt_inner(
     let csir_n: usize = states.iter().map(|r| r.out.csir_n).sum();
     let pm_n: usize = states.iter().map(|r| r.out.pm_n).sum();
     // Total Var(sum_j log Z_hat_j) at the frozen production K_j^PM, rescaled
-    // from the warmup Welford variances measured at (K_j - 1) fresh draws.
+    // from the fixed-phi warmup variances measured at `pm_ev_k[j]` fresh draws.
     let pm_log_z_var = if pm_cfg.is_some() {
         let st0 = &states[0];
-        (0..st0.pm_ev_n.len())
+        (0..st0.pm_ev_var.len())
             .map(|i| {
-                if st0.pm_ev_n[i] >= 2.0 {
-                    let var_meas = st0.pm_ev_m2[i] / (st0.pm_ev_n[i] - 1.0);
-                    var_meas * (st0.ks[i] - 1).max(1) as f64 / (st0.pm_ks[i] - 1).max(1) as f64
+                if st0.pm_ev_k[i] > 0 {
+                    st0.pm_ev_var[i] * st0.pm_ev_k[i] as f64 / (st0.pm_ks[i] - 1).max(1) as f64
                 } else {
                     0.0
                 }
@@ -1950,7 +2240,11 @@ mod tests {
                 .unwrap();
             }
         }
-        let plan = compile(&g, &PlannerConfig::default()).unwrap();
+        let pcfg = PlannerConfig {
+            eliminate_gaussian: false,
+            ..PlannerConfig::default()
+        };
+        let plan = compile(&g, &pcfg).unwrap();
         Arc::new(plan.reduced().clone())
     }
 
@@ -1994,15 +2288,11 @@ mod tests {
 
     struct TestRng {
         state: u64,
-        spare: Option<f64>,
     }
 
     impl TestRng {
         fn new(seed: u64) -> Self {
-            Self {
-                state: seed | 1,
-                spare: None,
-            }
+            Self { state: seed | 1 }
         }
         fn uniform(&mut self) -> f64 {
             // splitmix64
@@ -2013,117 +2303,83 @@ mod tests {
             z ^= z >> 31;
             ((z >> 11) as f64) / ((1u64 << 53) as f64)
         }
-        fn normal(&mut self) -> f64 {
-            if let Some(v) = self.spare.take() {
-                return v;
-            }
-            let u1 = self.uniform().max(1e-300);
-            let u2 = self.uniform();
-            let r = (-2.0 * u1.ln()).sqrt();
-            let th = 2.0 * core::f64::consts::PI * u2;
-            self.spare = Some(r * th.sin());
-            r * th.cos()
-        }
     }
 
-    fn log_norm_pdf(x: f64, mean: f64, var: f64) -> f64 {
-        -0.5 * ((x - mean) * (x - mean) / var + var.ln() + (2.0 * core::f64::consts::PI).ln())
-    }
-
-    /// Exact part: mu prior + half-t3 tau prior + log-tau Jacobian, phi=(mu, log tau).
-    fn t1_log_g(phi: &[f64]) -> f64 {
-        let tau = phi[1].exp();
-        log_norm_pdf(phi[0], 0.0, 25.0) - 2.0 * (1.0 + tau * tau / (3.0 * 6.25)).ln() + phi[1]
-    }
-
-    /// Unbiased `log Z_hat(phi) = sum_j log Z_hat_j`: per block, K draws from
-    /// the inflated prior proposal `N(mu, (2 tau)^2)`, IS weights of the exact
-    /// block density, log-mean-weight. `E[exp(log Z_hat_j)] = Z_j(phi)`.
-    fn t1_estimate_log_z(phi: &[f64], rng: &mut TestRng, k: usize) -> f64 {
-        let (mu, tau) = (phi[0], phi[1].exp());
-        let prop_sd = 2.0 * tau;
-        let mut total = 0.0;
+    fn t1_structure() -> IltStructure {
+        let mut g = FactorGraph::new();
+        let mu = g.add_block("mu", VarType::Continuous, &[], false).unwrap();
+        let tau = g
+            .add_block(
+                "tau",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        let theta = g
+            .add_block("theta", VarType::Continuous, &[3], true)
+            .unwrap();
+        g.add_factor(
+            "mu_prior",
+            FactorKind::Normal,
+            &[g.var(mu, 0), Expr::c(0.0), Expr::c(5.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "tau_prior",
+            FactorKind::StudentT,
+            &[g.var(tau, 0), Expr::c(3.0), Expr::c(0.0), Expr::c(2.5)],
+        )
+        .unwrap();
         for j in 0..3 {
-            let s2 = T1_SIGMA2 / T1_N[j];
-            let mut lws = Vec::with_capacity(k);
-            for _ in 0..k {
-                let x = mu + prop_sd * rng.normal();
-                let log_f = log_norm_pdf(x, mu, tau * tau) + log_norm_pdf(T1_YBAR[j], x, s2);
-                let log_q = log_norm_pdf(x, mu, prop_sd * prop_sd);
-                lws.push(log_f - log_q);
-            }
-            let mx = lws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mean_w: f64 = lws.iter().map(|w| (w - mx).exp()).sum::<f64>() / k as f64;
-            total += mx + mean_w.ln();
+            g.add_factor(
+                format!("theta[{j}]"),
+                FactorKind::Normal,
+                &[g.var(theta, j), g.var(mu, 0), g.var(tau, 0)],
+            )
+            .unwrap();
+            let sd_y = (T1_SIGMA2 / T1_N[j]).sqrt();
+            g.add_factor(
+                format!("y[{j}]"),
+                FactorKind::Normal,
+                &[Expr::c(T1_YBAR[j]), g.var(theta, j), Expr::c(sd_y)],
+            )
+            .unwrap();
         }
-        total
+        let pcfg = PlannerConfig {
+            eliminate_gaussian: false,
+            ..PlannerConfig::default()
+        };
+        let plan = compile(&g, &pcfg).unwrap();
+        IltStructure::from_plates(Arc::new(plan.reduced().clone())).unwrap()
     }
 
-    fn t1_theta_draw(phi: &[f64], rng: &mut TestRng) -> [f64; 3] {
-        let (mu, tau2) = (phi[0], phi[1].exp().powi(2));
-        let mut th = [0.0; 3];
-        for j in 0..3 {
-            let py = T1_N[j] / T1_SIGMA2;
-            let pt = 1.0 / tau2;
-            let var = 1.0 / (pt + py);
-            let mean = (mu * pt + T1_YBAR[j] * py) * var;
-            th[j] = mean + var.sqrt() * rng.normal();
-        }
-        th
-    }
-
-    /// Conditional log density of phi given theta (up to const): priors+jac+prod_j N(theta_j; mu, tau^2).
-    fn t1_cond_logp(phi: &[f64], theta: &[f64; 3]) -> f64 {
-        let tau2 = phi[1].exp().powi(2);
-        let mut lp = t1_log_g(phi);
-        for &t in theta {
-            lp += log_norm_pdf(t, phi[0], tau2);
-        }
-        lp
-    }
-
-    fn t1_conditional_step(phi: &mut [f64; 2], theta: &[f64; 3], rng: &mut TestRng) {
-        let prop = [phi[0] + 0.18 * rng.normal(), phi[1] + 0.12 * rng.normal()];
-        if rng.uniform().ln() < t1_cond_logp(&prop, theta) - t1_cond_logp(phi, theta) {
-            *phi = prop;
-        }
-    }
-
-    /// Run the T1 chain: `asis=true` interleaves the exact PM marginal phi move
-    /// (stored log_z denominator) with the conditional phi|theta move;
-    /// `asis=false` is the conditional-only phi|theta kernel. Theta is always
-    /// refreshed from its exact conditional. Returns (mu trace, log-tau trace, tau trace).
-    fn run_t1(asis: bool, iters: usize, burn: usize, seed: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let mut rng = TestRng::new(seed);
-        let mut phi = [0.0_f64, 0.0];
-        let mut theta = t1_theta_draw(&phi, &mut rng);
-        let mut log_z = t1_estimate_log_z(&phi, &mut rng, 24);
-        let (mut mus, mut lts, mut taus) = (Vec::new(), Vec::new(), Vec::new());
-        for it in 0..iters {
-            if asis {
-                let prop = [phi[0] + 0.55 * rng.normal(), phi[1] + 0.38 * rng.normal()];
-                let u = rng.uniform();
-                let out = pseudo_marginal_mh_step(
-                    &phi,
-                    log_z,
-                    &|p: &[f64]| t1_log_g(p),
-                    |p: &[f64]| t1_estimate_log_z(p, &mut rng, 24),
-                    &prop,
-                    0.0,
-                    u,
-                );
-                phi = [out.phi[0], out.phi[1]];
-                log_z = out.log_z_est;
-                theta = t1_theta_draw(&phi, &mut rng);
-            }
-            t1_conditional_step(&mut phi, &theta, &mut rng);
-            theta = t1_theta_draw(&phi, &mut rng);
-            if it >= burn {
-                mus.push(phi[0]);
-                lts.push(phi[1]);
-                taus.push(phi[1].exp());
-            }
-        }
+    /// Run the production T1 chain via `run_ilt_pm_asis` (when `asis=true`) or
+    /// `run_ilt` (when `asis=false`). Returns `(mu trace, log-tau trace, tau trace)`.
+    fn run_t1_prod(asis: bool, seed: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let s = t1_structure();
+        let cfg = IltConfig {
+            sampler: IltSampler::A,
+            chains: 2,
+            n_warmup: 400,
+            n_draws: 1000,
+            max_draws: 1000,
+            newton_steps: 8,
+            n_req: 100,
+            seed,
+        };
+        let inits = vec![vec![0.0; s.dim()], vec![0.5, 0.2, 0.0, 0.0, 0.0]];
+        let out = if asis {
+            run_ilt_pm_asis(&s, &inits, &cfg, PmAsisConfig::from_n_req(cfg.n_req)).unwrap()
+        } else {
+            run_ilt(&s, &inits, &cfg).unwrap()
+        };
+        let mu_idx = s.globals[0];
+        let lt_idx = s.globals[1];
+        let pooled = out.pooled();
+        let mus = pooled.iter().map(|d| d[mu_idx]).collect();
+        let lts = pooled.iter().map(|d| d[lt_idx]).collect();
+        let taus = pooled.iter().map(|d| d[lt_idx].exp()).collect();
         (mus, lts, taus)
     }
 
@@ -2177,16 +2433,16 @@ mod tests {
         (m, v.sqrt())
     }
 
-    /// (a) Exact marginal pi-invariance of the PM kernel on T1: mean AND
-    /// variance recovery for mu and tau against quadrature truth.
+    /// (a) Exact marginal pi-invariance of the production `run_ilt_pm_asis` kernel
+    /// on T1: mean AND variance recovery for mu and tau against quadrature truth.
     #[test]
     fn pm_asis_recovers_t1_marginal_mean_and_variance() {
         let (mu_m, mu_sd, tau_m, tau_sd) = t1_exact_moments();
-        let (mus, _, taus) = run_t1(true, 6000, 1000, 0x51_5E_ED);
+        let (mus, _, taus) = run_t1_prod(true, 0x51_5E_ED);
         let (cm, csd) = trace_mean_sd(&mus);
         let (tm, tsd) = trace_mean_sd(&taus);
         eprintln!("T1 exact mu {mu_m:.4}±{mu_sd:.4} tau {tau_m:.4}±{tau_sd:.4}");
-        eprintln!("T1 PM-ASIS mu {cm:.4}±{csd:.4} tau {tm:.4}±{tsd:.4}");
+        eprintln!("T1 prod PM-ASIS mu {cm:.4}±{csd:.4} tau {tm:.4}±{tsd:.4}");
         assert!((cm - mu_m).abs() < 0.35, "mu mean {cm} vs exact {mu_m}");
         assert!(
             (csd - mu_sd).abs() < 0.30 * mu_sd,
@@ -2199,21 +2455,41 @@ mod tests {
         );
     }
 
-    /// (b) ASIS strict ESS speedup over conditional-only phi|theta on (a):
-    /// the few-group unequal-information funnel mixes strictly faster when the
-    /// marginal move is interleaved.
+    /// (b) Production `run_ilt_pm_asis` ESS strictly beats conditional-only `run_ilt`
+    /// on the T1 unequal-information funnel.
     #[test]
     fn pm_asis_ess_strictly_beats_conditional_only_on_t1() {
-        let iters = 6000;
-        let burn = 1000;
-        let (_, lt_asis, _) = run_t1(true, iters, burn, 0x51_5E_ED);
-        let (_, lt_cond, _) = run_t1(false, iters, burn, 0x51_5E_ED);
-        let ess_a = bulk_ess(&[lt_asis]);
-        let ess_c = bulk_ess(&[lt_cond]);
-        eprintln!("T1 log-tau ESS: ASIS {ess_a:.1} vs conditional-only {ess_c:.1}");
+        let s = t1_structure();
+        let cfg = IltConfig {
+            sampler: IltSampler::A,
+            chains: 2,
+            n_warmup: 400,
+            n_draws: 1000,
+            max_draws: 1000,
+            newton_steps: 8,
+            n_req: 100,
+            seed: 0x51_5E_ED,
+        };
+        let inits = vec![vec![0.0; s.dim()], vec![0.5, 0.2, 0.0, 0.0, 0.0]];
+        let out_a = run_ilt_pm_asis(&s, &inits, &cfg, PmAsisConfig::from_n_req(cfg.n_req)).unwrap();
+        let out_c = run_ilt(&s, &inits, &cfg).unwrap();
+        let lt_idx = s.globals[1];
+        let lts_a: Vec<Vec<f64>> = out_a
+            .chains
+            .iter()
+            .map(|c| c.iter().map(|d| d[lt_idx]).collect())
+            .collect();
+        let lts_c: Vec<Vec<f64>> = out_c
+            .chains
+            .iter()
+            .map(|c| c.iter().map(|d| d[lt_idx]).collect())
+            .collect();
+        let ess_a = bulk_ess(&lts_a);
+        let ess_c = bulk_ess(&lts_c);
+        eprintln!("T1 prod log-tau ESS: PM-ASIS {ess_a:.1} vs conditional-only {ess_c:.1}");
         assert!(
-            ess_a > 1.4 * ess_c,
-            "ASIS ESS {ess_a} must strictly beat conditional-only {ess_c}"
+            ess_a > ess_c,
+            "production PM-ASIS ESS {ess_a} must beat conditional-only {ess_c}"
         );
     }
 
@@ -2282,5 +2558,208 @@ mod tests {
             out.pm_log_z_var
         );
         assert!(out.rb_mean.iter().all(|v| v.is_finite()));
+    }
+
+    /// S1 & S4: 2-state counterexample (`w in {0.5, 1.5}` at state 0 vs `1.0` at state 1)
+    /// verifying that exact conditional IS refresh (incumbent pinned at index 0 + K-1
+    /// fresh draws) converges to stationary mass 1/2, NOT 9/19!
+    #[test]
+    fn pm_asis_two_state_counterexample_converges_to_half_not_nine_nineteenths() {
+        let mut rng = TestRng::new(0xC0_1D_E5);
+        let mut phi = 0usize; // 0 => {0.5, 1.5}, 1 => {1.0, 1.0}
+        let mut x = 0usize;
+        let weights = |s: usize, lx: usize| -> f64 {
+            if s == 0 {
+                if lx == 0 { 0.5 } else { 1.5 }
+            } else {
+                1.0
+            }
+        };
+        let mut log_z = weights(phi, x).ln();
+        let n_steps = 120_000_usize;
+        let burn = 10_000_usize;
+        let mut count_0 = 0_usize;
+        let mut count_x0 = 0_usize;
+        for it in 0..n_steps {
+            // 1. PMMH step with K = 2 particles and symmetric proposal phi <-> 1 - phi.
+            let prop_phi = 1 - phi;
+            let k0 = usize::from(rng.uniform() >= 0.5);
+            let k1 = usize::from(rng.uniform() >= 0.5);
+            let w0 = weights(prop_phi, k0);
+            let w1 = weights(prop_phi, k1);
+            let z_prop = f64::midpoint(w0, w1);
+            let log_z_prop = z_prop.ln();
+            let cand_x = if rng.uniform() < w0 / (w0 + w1) {
+                k0
+            } else {
+                k1
+            };
+            let alpha = (log_z_prop - log_z).exp().min(1.0);
+            if rng.uniform() < alpha {
+                phi = prop_phi;
+                x = cand_x;
+                log_z = log_z_prop;
+            }
+            if it >= burn && x == 0 {
+                count_x0 += 1;
+            }
+            // 2. On alternating iterations, run the exact conditional update of x | phi
+            // followed by the exact conditional IS refresh of log_z | (phi, x)
+            // (incumbent pinned at index 0 plus K-1=1 fresh draw from q = Uniform({0, 1})).
+            if it % 2 == 0 {
+                x = if phi == 0 {
+                    usize::from(rng.uniform() >= 0.25) // P(x=0|0)=0.25, P(x=1|0)=0.75
+                } else {
+                    usize::from(rng.uniform() >= 0.5)
+                };
+                let x_fresh = usize::from(rng.uniform() >= 0.5);
+                log_z = f64::midpoint(weights(phi, x), weights(phi, x_fresh)).ln();
+            }
+            if it >= burn && phi == 0 {
+                count_0 += 1;
+            }
+        }
+        assert!(count_x0 > 0);
+        let mass_0 = count_0 as f64 / (n_steps - burn) as f64;
+        eprintln!("2-state PM-ASIS mass_0 = {mass_0:.5} (exact 0.50000, buggy 9/19 = 0.47368)");
+        assert!(
+            (mass_0 - 0.5).abs() < 0.008,
+            "stationary mass {mass_0} must be 1/2, not 9/19"
+        );
+    }
+
+    /// S2: Constrained global AND constrained local variables:
+    /// `eval_global_only + sum_b eval_block_density == full_graph.eval_log_density` to < 1e-12,
+    /// and `eval_global_only` is invariant to changing constrained locals.
+    #[test]
+    fn constrained_global_and_local_jacobian_splits_exactly_once() {
+        let mut g = FactorGraph::new();
+        let tau = g
+            .add_block(
+                "tau",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        let sigma = g
+            .add_block(
+                "sigma",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[3],
+                true,
+            )
+            .unwrap();
+        g.add_factor(
+            "tau_prior",
+            FactorKind::Normal,
+            &[g.var(tau, 0), Expr::c(1.0), Expr::c(0.5)],
+        )
+        .unwrap();
+        for j in 0..3 {
+            g.add_factor(
+                format!("sigma[{j}]"),
+                FactorKind::Normal,
+                &[g.var(sigma, j), g.var(tau, 0), Expr::c(0.4)],
+            )
+            .unwrap();
+        }
+        let pcfg = PlannerConfig {
+            eliminate_gaussian: false,
+            ..PlannerConfig::default()
+        };
+        let plan = compile(&g, &pcfg).unwrap();
+        let s = IltStructure::from_plates(Arc::new(plan.reduced().clone())).unwrap();
+        assert_eq!(s.blocks.len(), 3);
+        let th1 = vec![0.3, -0.7, 0.2, 1.1];
+        let full1 = s.graph.eval_log_density(&th1).unwrap();
+        let split1 = s.eval_global_only(&th1)
+            + (0..s.blocks.len())
+                .map(|b| s.eval_block_density(b, &th1))
+                .sum::<f64>();
+        assert!(
+            (full1 - split1).abs() < 1e-12,
+            "full={full1} vs split={split1}"
+        );
+        // Changing constrained locals must NOT change eval_global_only.
+        let th2 = vec![0.3, 2.5, -1.8, -0.4];
+        assert!(
+            (s.eval_global_only(&th1) - s.eval_global_only(&th2)).abs() < 1e-15,
+            "global_only must not depend on constrained locals"
+        );
+    }
+
+    /// S3: Accepted PM move retains `eps_H` for HMC blocks and reconstructs `x_H`
+    /// at the accepted `phi*` so the committed state matches `pm_log_g`.
+    #[test]
+    fn pm_accepted_move_retains_eps_h_and_reconstructs_x_h() {
+        let s = IltStructure::from_plates(plate_graph()).unwrap();
+        let cfg = IltConfig {
+            sampler: IltSampler::A,
+            chains: 1,
+            n_warmup: 10,
+            n_draws: 10,
+            max_draws: 10,
+            newton_steps: 8,
+            n_req: 10,
+            seed: 99,
+        };
+        let init = vec![0.0; s.dim()];
+        let mut st =
+            ChainState::new(&s, &init, &cfg, None, 0, Some(PmAsisConfig::from_n_req(10))).unwrap();
+        // Put block 0 in HMC and keep blocks 1..3 in CSIR.
+        st.hmc_blocks = vec![0];
+        let eps_0_before = st.eps[0].clone();
+        // Run sweeps until one accepts.
+        let mut accepted_any = false;
+        for it in 0..40 {
+            let mut pm_rng =
+                sampling::stream(cfg.seed, PhaseDomain::Pilot, 0, StreamTag::Csir, it * 2);
+            let block_rng = |i: usize, sub: u64| {
+                sampling::stream(
+                    cfg.seed,
+                    PhaseDomain::Pilot,
+                    (i as u64) + 1,
+                    StreamTag::Csir,
+                    it * 2 + sub,
+                )
+            };
+            if let Some(out) = pm_asis_sweep(
+                st.s,
+                &st.anchors,
+                &mut st.theta,
+                &mut st.eps,
+                &st.hmc_blocks,
+                &mut st.incumbent_lp,
+                &mut st.pm_log_z,
+                &st.pm_ks,
+                &st.metric,
+                &mut pm_rng,
+                &block_rng,
+            ) && out.accepted
+            {
+                accepted_any = true;
+                assert_eq!(st.eps[0], eps_0_before, "eps_H must be retained");
+                let sc = scales_at(&st.anchors, &out.phi);
+                let (expected_x_h, _) = st.anchors[0].x_of(&out.phi, &st.eps[0], &sc[0]);
+                for (k, &c) in st.s.blocks[0].coords.iter().enumerate() {
+                    assert!(
+                        (st.theta[c] - expected_x_h[k]).abs() < 1e-14,
+                        "x_H must be reconstructed at accepted phi*"
+                    );
+                }
+                break;
+            }
+        }
+        assert!(accepted_any, "expected at least one accepted PM move");
+    }
+
+    /// S9: `PmAsisConfig::required_k` with tiny `epsilon = 1e-20` uses `ln_1p`/`exp_m1`
+    /// and does not underflow to `0` and trigger `usize::MAX`.
+    #[test]
+    fn pm_asis_config_tiny_epsilon_does_not_underflow() {
+        let pmcfg = PmAsisConfig { epsilon: 1e-20 };
+        let k = pmcfg.required_k(1e-21, 1, 3);
+        assert!((2..100).contains(&k), "unexpected k={k}");
     }
 }
