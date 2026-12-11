@@ -324,8 +324,20 @@ impl Tensor {
         self.data
             .iter()
             .map(|e| {
-                e.as_const()
-                    .ok_or_else(|| unsupported("parameter-dependent value where data is required"))
+                if let Some(v) = e.as_const() {
+                    return Ok(v);
+                }
+                let mut slots = Vec::new();
+                e.collect_slots(&mut slots);
+                if slots.is_empty() {
+                    let v = e.eval_f64(&|_| f64::NAN);
+                    if !v.is_nan() {
+                        return Ok(v);
+                    }
+                }
+                Err(unsupported(
+                    "parameter-dependent value where data is required",
+                ))
             })
             .collect()
     }
@@ -2869,9 +2881,9 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             ))
         }
         "normal_lcdf" | "normal_lccdf" => {
-            // normal_lcdf(y | mu, sigma) = ln Phi((y - mu)/sigma), elementwise.
+            // Stan's normal_lcdf(y | mu, sigma) sums ln Phi((y_i - mu_i)/sigma_i) into a scalar.
             let ccdf = name == "normal_lccdf";
-            zip(arg(0)?, arg(1)?, &|a, b| a - b, false).and_then(|diff| {
+            let terms = zip(arg(0)?, arg(1)?, &|a, b| a - b, false).and_then(|diff| {
                 zip(
                     &diff,
                     arg(2)?,
@@ -2885,15 +2897,22 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
                     },
                     false,
                 )
-            })
+            })?;
+            let sum = terms.data.into_iter().fold(Expr::c(0.0), |acc, e| acc + e);
+            Ok(Tensor::scalar(sum, false))
         }
-        "std_normal_lcdf" | "std_normal_lccdf" => Ok(arg(0)?.map(&|e| {
-            if name == "std_normal_lccdf" {
-                e.normal_lccdf()
-            } else {
-                e.normal_lcdf()
-            }
-        })),
+        "std_normal_lcdf" | "std_normal_lccdf" => {
+            let ccdf = name == "std_normal_lccdf";
+            let sum = arg(0)?.data.iter().fold(Expr::c(0.0), |acc, e| {
+                let term = if ccdf {
+                    e.clone().normal_lccdf()
+                } else {
+                    e.clone().normal_lcdf()
+                };
+                acc + term
+            });
+            Ok(Tensor::scalar(sum, false))
+        }
         "log_diff_exp" => zip(arg(0)?, arg(1)?, &|a, b| a.log_diff_exp(b), false),
         "log_mix" => {
             // log_mix(theta, lp1, lp2) = ln(theta e^lp1 + (1 - theta) e^lp2).
@@ -3499,5 +3518,110 @@ mod tests {
             "{v}"
         );
         assert!(v.is_finite());
+    }
+
+    #[test]
+    fn sol_r1_regressions_categorical_probit_binomial_vector_lcdf_interval() {
+        use crate::graph::{Expr, FactorGraph, FactorKind};
+        use crate::interval::Interval;
+        use crate::schema::{SupportConstraint, VarType};
+
+        // S1: Categorical 1-based indexing on [0.2, 0.3, 0.5].
+        for (k, p_expected) in [(1usize, 0.2_f64), (2, 0.3), (3, 0.5)] {
+            let mut g = FactorGraph::new();
+            let _ = g
+                .add_block("dummy", VarType::Continuous, &[], false)
+                .unwrap();
+            g.add_factor(
+                "cat",
+                FactorKind::Categorical { k, n_cat: 3 },
+                &[Expr::c(0.2), Expr::c(0.3), Expr::c(0.5)],
+            )
+            .unwrap();
+            let lp = g.eval_log_density(&[0.0]).unwrap();
+            assert!((lp - p_expected.ln()).abs() < 1e-12, "k={k}: got {lp}");
+        }
+
+        // S2: OrderedProbit positive-tail reflection ([30, 31], [38, 39], [40, 41]).
+        for (c1, c2) in [(30.0_f64, 31.0), (38.0, 39.0), (40.0, 41.0)] {
+            let mut g = FactorGraph::new();
+            let eta = g.add_block("eta", VarType::Continuous, &[], false).unwrap();
+            let s_eta = g.blocks()[eta.0].con_offset;
+            g.add_factor(
+                "op",
+                FactorKind::OrderedProbit { k: 2, n_cat: 3 },
+                &[Expr::slot(s_eta), Expr::c(c1), Expr::c(c2)],
+            )
+            .unwrap();
+            let mut grad = [0.0];
+            let lp = g.eval_log_density_grad(&[0.0], &mut grad).unwrap();
+            assert!(lp.is_finite(), "({c1},{c2}): non-finite lp {lp}");
+            assert!(
+                grad[0].is_finite(),
+                "({c1},{c2}): non-finite grad {}",
+                grad[0]
+            );
+            if (c1 - 40.0).abs() < 1e-9 {
+                assert!((lp - (-804.608_442)).abs() < 1e-3, "got {lp}");
+            }
+        }
+
+        // S3: Binomial endpoints (0, 4, 0) and (4, 4, 1) give log prob 0.0 (not NaN).
+        for (y, n, p) in [(0u64, 4u64, 0.0_f64), (4, 4, 1.0)] {
+            let mut g = FactorGraph::new();
+            let _ = g
+                .add_block("dummy", VarType::Continuous, &[], false)
+                .unwrap();
+            g.add_factor("bin", FactorKind::Binomial { y, n }, &[Expr::c(p)])
+                .unwrap();
+            let lp = g.eval_log_density(&[0.0]).unwrap();
+            assert!(
+                lp.is_finite() && lp.abs() < 1e-12,
+                "({y},{n},{p}): got {lp}"
+            );
+        }
+
+        // S4: Vectorized normal_lcdf sums into a scalar.
+        let t = stanlib(
+            "normal_lcdf",
+            &[
+                Tensor::vector(Kind::Vector, vec![Expr::c(0.0), Expr::c(0.0)], false),
+                Tensor::scalar(Expr::c(0.0), false),
+                Tensor::scalar(Expr::c(1.0), false),
+            ],
+        )
+        .unwrap();
+        assert!(t.is_scalar(), "normal_lcdf must return a scalar sum");
+        let v = t.data[0].eval_f64(&|_| 0.0) + 1.0;
+        let expected = 2.0 * crate::special::normal_lcdf(0.0) + 1.0;
+        assert!(
+            (v - expected).abs() < 1e-12,
+            "vectorized normal_lcdf sum: got {v} vs {expected}"
+        );
+
+        // S5: Constant NormalLcdf preserves outward interval enclosure.
+        let mut g = FactorGraph::new();
+        let _ = g
+            .add_block(
+                "x",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        g.add_factor(
+            "lcdf",
+            FactorKind::Expression,
+            &[Expr::c(3.0).normal_lcdf()],
+        )
+        .unwrap();
+        let enc = g.eval_interval_enclosure(&[Interval::point(0.0)]).unwrap();
+        let truth = -0.001_350_809_964_748_193_8_f64;
+        assert!(
+            enc.lo <= truth && truth <= enc.hi,
+            "interval [{}, {}] must contain true ln Phi(3) = {truth}",
+            enc.lo,
+            enc.hi
+        );
     }
 }

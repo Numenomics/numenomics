@@ -221,8 +221,6 @@ fn fold_unary(op: UnOp, x: f64) -> Option<f64> {
     match op {
         UnOp::Neg => Some(-x),
         UnOp::Square => Some(x * x),
-        UnOp::NormalLcdf => Some(crate::special::normal_lcdf(x)),
-        UnOp::NormalLccdf => Some(crate::special::normal_lccdf(x)),
         _ => None,
     }
 }
@@ -230,7 +228,11 @@ fn fold_unary(op: UnOp, x: f64) -> Option<f64> {
 // Exact algebraic identities (`x + 0`, `x * 1`) are intentionally exact comparisons.
 #[allow(clippy::float_cmp, clippy::redundant_guards)]
 fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
-    if let (Some(x), Some(y)) = (a.as_const(), b.as_const()) {
+    // Preserve special-function binary ops (e.g. LogDiffExp) so outward interval
+    // enclosures are never bypassed by point constant folding.
+    if !matches!(op, BinOp::LogDiffExp)
+        && let (Some(x), Some(y)) = (a.as_const(), b.as_const())
+    {
         return Expr::Const(apply_bin(op, x, y));
     }
     match (op, a.as_const(), b.as_const()) {

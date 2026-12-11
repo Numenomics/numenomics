@@ -5,8 +5,8 @@
 //! original parameter vector:
 //!
 //! 1. **Constant-basis hoisting** — `G = A^T A`, `A^T y`, ... for data-only designs.
-//! 1b. **Cell aggregation** — structurally identical trial factors share one weighted
-//!     factor (`planner/cell_agg.rs`); coordinates unchanged.
+//! - **Cell aggregation** — structurally identical trial factors share one weighted
+//!   factor (`planner/cell_agg.rs`); coordinates unchanged.
 //! 2. **Domain-wall charts** — `ndt_i = min_j rt_ij * sigmoid(h_i)` with exact log-det.
 //! 3. **Finite-discrete contraction** — log-domain sum-product + backward sampling.
 //! 4. **Ordered cutpoint prefix integration** — empty interior categories (Astra A3).

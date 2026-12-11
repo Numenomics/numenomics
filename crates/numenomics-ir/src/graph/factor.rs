@@ -179,12 +179,22 @@ pub(crate) fn log_density_from_vals<T: Real>(
             } else if k == n_cat {
                 (eta - cut(n_cat - 1)).normal_lcdf()
             } else {
-                let lo = (cut(k - 1) - eta.clone()).normal_lcdf();
-                let hi = (cut(k) - eta).normal_lcdf();
-                T::log_diff_exp(&hi, &lo)
+                let d_lo = cut(k - 1) - eta.clone();
+                let d_hi = cut(k) - eta;
+                // Reflect positive-tail differences via Phi(d_hi) - Phi(d_lo) =
+                // Phi(-d_lo) - Phi(-d_hi) so log_diff_exp never subtracts two ~0 log-CDFs.
+                if d_lo.value() > 0.0 {
+                    let hi = d_lo.normal_lccdf();
+                    let lo = d_hi.normal_lccdf();
+                    T::log_diff_exp(&hi, &lo)
+                } else {
+                    let lo = d_lo.normal_lcdf();
+                    let hi = d_hi.normal_lcdf();
+                    T::log_diff_exp(&hi, &lo)
+                }
             }
         }
-        FactorKind::Categorical { k, .. } => a(*k).ln(),
+        FactorKind::Categorical { k, .. } => a(*k - 1).ln(),
         FactorKind::CategoricalLogit { k, n_cat } => {
             let etas: Vec<T> = (0..*n_cat).map(a).collect();
             etas[k - 1].clone() - T::logsumexp(&etas)
@@ -207,15 +217,27 @@ pub(crate) fn log_density_from_vals<T: Real>(
             #[allow(clippy::cast_precision_loss)]
             let (yf, nf) = (*y as f64, *n as f64);
             let p = a(0);
-            c(binomial_const(*y, *n)) + p.ln().scale(yf) + (-p).ln_1p().scale(nf - yf)
+            let mut out = c(binomial_const(*y, *n));
+            if *y > 0 {
+                out = out + p.clone().ln().scale(yf);
+            }
+            if *y < *n {
+                out = out + (-p).ln_1p().scale(nf - yf);
+            }
+            out
         }
         FactorKind::BinomialLogit { y, n } => {
             #[allow(clippy::cast_precision_loss)]
             let (yf, nf) = (*y as f64, *n as f64);
             let eta = a(0);
-            c(binomial_const(*y, *n))
-                + eta.log_sigmoid().scale(yf)
-                + (-eta).log_sigmoid().scale(nf - yf)
+            let mut out = c(binomial_const(*y, *n));
+            if *y > 0 {
+                out = out + eta.clone().log_sigmoid().scale(yf);
+            }
+            if *y < *n {
+                out = out + (-eta).log_sigmoid().scale(nf - yf);
+            }
+            out
         }
         FactorKind::AggregatedCell(_) => {
             return Err(IrError::InvalidGraph(
