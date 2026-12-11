@@ -411,6 +411,59 @@ pub fn optimal_sir_k(chi2: f64, c_outer_per_block: f64) -> usize {
     numenomics_sbi::square_root_allocation_k(chi2, c_outer_per_block)
 }
 
+/// Pseudo-marginal variance-budget convention `Var(log Z_hat) <= 2 ln(1 + epsilon)`:
+/// a Pitt–dos Santos–Giordani-style variance-budget convention derived from
+/// the log-normal second-moment identity `E[Z_hat^2] / Z^2 = exp(sigma^2)`
+/// (at `sigma^2 = 2 ln(1 + eps)`, `sqrt(E[Z_hat^2]) / Z = 1 + eps`), NOT a
+/// strict `<= epsilon` integrated autocorrelation time (IAT) guarantee for
+/// general non-lognormal estimators. The cap is strictly increasing in
+/// `epsilon` (Lean `Phase3PseudoMarginalAsis`:
+/// `pm_log_z_var_cap_pos_and_mono`), vanishes at `epsilon = 0`, and is `0`
+/// for non-positive or non-finite prices (no variance is admissible then).
+pub fn pseudo_marginal_log_z_var_cap(epsilon: f64) -> f64 {
+    if epsilon.is_finite() && epsilon > 0.0 {
+        2.0 * epsilon.ln_1p()
+    } else if epsilon == f64::INFINITY {
+        f64::INFINITY
+    } else {
+        0.0
+    }
+}
+
+/// Particle count `K` required for an unbiased normalizer estimate whose
+/// measured `Var(log Z_hat) = var_est` at the current `k_curr` particles meets
+/// [`pseudo_marginal_log_z_var_cap`].
+///
+/// Averaging `K` i.i.d. unbiased weights scales the log-estimator variance as
+/// `Var_K ≈ Var_{k_curr} · k_curr / K`, so the smallest `K` with
+/// `Var_K <= cap(epsilon)` is `ceil(var_est · k_curr / cap(epsilon))`,
+/// floored at `1` (a single unbiased weight already has zero log-variance
+/// contribution when `var_est = 0`). Non-finite `var_est` (including `NaN`)
+/// needs unboundedly many particles (`usize::MAX`); a non-positive cap with
+/// positive variance is likewise unbounded. Pure function of the measured
+/// `var_est` and the user price `epsilon`.
+pub fn pseudo_marginal_required_particles(var_est: f64, k_curr: usize, epsilon: f64) -> usize {
+    if !var_est.is_finite() {
+        return usize::MAX;
+    }
+    if !(var_est > 0.0) {
+        return 1;
+    }
+    let cap = pseudo_marginal_log_z_var_cap(epsilon);
+    if cap == f64::INFINITY {
+        return 1;
+    }
+    if !(cap > 0.0) {
+        return usize::MAX;
+    }
+    let needed = (var_est * k_curr.max(1) as f64 / cap).ceil();
+    if !needed.is_finite() || needed >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        (needed as usize).max(1)
+    }
+}
+
 /// Work comparison of Block CSIR against joint HMC for one block.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SirChoice {
@@ -689,5 +742,95 @@ pub fn evaluate_fast_approx_discrepancy(
         var_log_w,
         ess_is,
         estimands,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pm_var_cap_positive_strictly_increasing_and_zero_at_zero() {
+        assert_eq!(pseudo_marginal_log_z_var_cap(0.0), 0.0);
+        assert_eq!(pseudo_marginal_log_z_var_cap(-1.0), 0.0);
+        let mut prev = pseudo_marginal_log_z_var_cap(0.0);
+        for &eps in &[1e-6_f64, 0.01, 0.1, 0.5, 1.0, 3.0, 10.0] {
+            let cap = pseudo_marginal_log_z_var_cap(eps);
+            assert!(
+                cap > prev,
+                "cap must strictly increase in epsilon: {cap} <= {prev}"
+            );
+            assert!((cap - 2.0 * (1.0 + eps).ln()).abs() < 1e-14);
+            prev = cap;
+        }
+        // Default contract price epsilon = 0.1.
+        assert!((pseudo_marginal_log_z_var_cap(0.1) - 0.190_620_359_608_649_6).abs() < 1e-15);
+    }
+
+    #[test]
+    fn pm_required_particles_scales_variance_to_cap_with_no_magic_constants() {
+        // Zero measured variance needs a single particle at any price.
+        assert_eq!(pseudo_marginal_required_particles(0.0, 8, 0.1), 1);
+        assert_eq!(pseudo_marginal_required_particles(-3.0, 8, 0.1), 1);
+        // The returned K meets the cap under Var_K = var_est * k_curr / K, and
+        // K - 1 does not (minimality), whenever the budget is nontrivial.
+        for &(var_est, k_curr, eps) in &[
+            (0.19_f64, 1_usize, 0.1_f64),
+            (1.0, 4, 0.1),
+            (2.5, 7, 0.25),
+            (0.01, 3, 0.5),
+            (5.0, 2, 0.05),
+        ] {
+            let k = pseudo_marginal_required_particles(var_est, k_curr, eps);
+            let cap = pseudo_marginal_log_z_var_cap(eps);
+            assert!(k >= 1);
+            assert!(
+                var_est * k_curr as f64 / k as f64 <= cap * (1.0 + 1e-12),
+                "K={k} misses cap {cap} for var={var_est} k_curr={k_curr} eps={eps}"
+            );
+            if k > 1 {
+                assert!(
+                    var_est * k_curr as f64 / (k - 1) as f64 > cap,
+                    "K={k} not minimal for var={var_est} k_curr={k_curr} eps={eps}"
+                );
+            }
+        }
+        // Monotone: more measured variance -> more particles; larger epsilon -> fewer.
+        assert!(
+            pseudo_marginal_required_particles(2.0, 4, 0.1)
+                > pseudo_marginal_required_particles(0.5, 4, 0.1)
+        );
+        assert!(
+            pseudo_marginal_required_particles(1.0, 4, 0.5)
+                < pseudo_marginal_required_particles(1.0, 4, 0.05)
+        );
+        // Scaling k_curr with the same var_est scales K proportionally.
+        assert_eq!(
+            pseudo_marginal_required_particles(1.0, 8, 0.1),
+            2 * pseudo_marginal_required_particles(1.0, 4, 0.1)
+        );
+    }
+
+    #[test]
+    fn pm_var_cap_tiny_epsilon_and_nan_var_handled_cleanly() {
+        // Tiny positive epsilon = 1e-20 must not round (1 + eps).ln() to 0.0.
+        let cap = pseudo_marginal_log_z_var_cap(1e-20);
+        assert!(cap.is_finite() && cap > 0.0, "cap={cap}");
+        assert!((cap - 2e-20).abs() <= 1e-35);
+        // When variance is within that tiny cap, required particles is finite (1), not usize::MAX.
+        assert_eq!(pseudo_marginal_required_particles(1e-20, 1, 1e-20), 1);
+        // Non-finite variance (including NaN and +/-inf) must return usize::MAX, never 1.
+        assert_eq!(
+            pseudo_marginal_required_particles(f64::NAN, 4, 0.1),
+            usize::MAX
+        );
+        assert_eq!(
+            pseudo_marginal_required_particles(f64::INFINITY, 4, 0.1),
+            usize::MAX
+        );
+        assert_eq!(
+            pseudo_marginal_required_particles(f64::NEG_INFINITY, 4, 0.1),
+            usize::MAX
+        );
     }
 }
