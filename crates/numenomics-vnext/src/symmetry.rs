@@ -25,8 +25,17 @@
 //! measure preserving, and no Jacobian correction ever appears. There are no
 //! tuned thresholds: the invariance tolerance is the first-order summation
 //! error bound `(d + 1) * eps * max(1, |log pi|)`, invariance is checked on the
-//! group's generators (sign flips and adjacent transpositions generate `G`),
-//! and the chamber density is `|G| * pi` with `log |G|` computed in closed form.
+//! group's generators (sign flips and adjacent transpositions generate `G`)
+//! at the supplied point *and* at seeded nondegenerate perturbations of it
+//! (a supplied point on a fixed-point wall, e.g. `theta = 0` for a sign
+//! flip, cannot by itself witness asymmetry), together with gradient
+//! equivariance `grad(g.theta) == g.grad(theta)`. This runtime audit is a
+//! **finite diagnostic, not a proof of global symmetry**: it can only refuse
+//! a declared group that fails at the probed points, never certify
+//! invariance everywhere. The chamber density is `|G| * pi` on `F` with
+//! `log |G|` computed in closed form (see [`FundamentalDomainTarget`] for the
+//! chamber-restricted semantics and [`FoldedDomainTarget`] for the folded
+//! extension used as a leapfrog potential).
 
 use numenomics_core::rng::{PhaseDomain, Substream};
 
@@ -57,6 +66,20 @@ pub enum SymmetryError {
     )]
     InvarianceViolated {
         /// Largest observed violation.
+        violation: f64,
+        /// Derived tolerance that was exceeded.
+        tolerance: f64,
+        /// Number of group elements checked.
+        n_checked: usize,
+    },
+    /// `pi` passed the density audit but its gradient is not equivariant:
+    /// `grad(g.theta) != g.grad(theta)` at some probed point.
+    #[error(
+        "symmetry gradient-equivariance refused: max |grad(g.theta) - g.grad(theta)| = {violation} \
+         exceeds tolerance {tolerance} over {n_checked} group elements"
+    )]
+    GradientInvarianceViolated {
+        /// Largest observed gradient violation (sup-norm over coordinates).
         violation: f64,
         /// Derived tolerance that was exceeded.
         tolerance: f64,
@@ -314,8 +337,9 @@ impl SymmetryGroup {
         Ok(out)
     }
 
-    /// Uniform random group element from `rng` (Fisher–Yates over blocks,
-    /// fair sign coins, restricted to the declared kind).
+    /// Uniform random group element from `rng` (Fisher–Yates over blocks
+    /// with exact `u64` Lemire bounded draws, fair sign coins, restricted to
+    /// the declared kind).
     pub fn random_element(&self, rng: &mut Substream) -> GroupElement {
         let h = self.n_blocks;
         let signs = if self.allows_signs() {
@@ -334,8 +358,11 @@ impl SymmetryGroup {
         let mut perm: Vec<usize> = (0..h).collect();
         if self.allows_permutation() {
             for i in (1..h).rev() {
-                let j = (rng.uniform_f64_half_open() * (i + 1) as f64) as usize;
-                perm.swap(i, j.min(i));
+                // Exact Fisher–Yates: `j` uniform on `0..=i` via Lemire's
+                // `u64` bounded sampling, never a 53-bit float scaling
+                // (which would make the `i + 1` outcomes unequal).
+                let j = bounded_uniform(rng, (i + 1) as u64) as usize;
+                perm.swap(i, j);
             }
         }
         GroupElement { signs, perm }
@@ -429,11 +456,29 @@ impl SymmetryGroup {
     }
 
     /// Runtime invariance audit: checks `|log pi(g.theta) - log pi(theta)|`
-    /// for every generator and one seeded random element per block, and
-    /// *refuses* (returns [`SymmetryError::InvarianceViolated`]) if any
-    /// violation exceeds the summation-error tolerance
+    /// and gradient equivariance `grad(g.theta) == g.grad(theta)` (the
+    /// action of the orthogonal signed permutation `g` on the gradient) for
+    /// every generator and one seeded random element per block, *refuses*
+    /// (returns [`SymmetryError::InvarianceViolated`] /
+    /// [`SymmetryError::GradientInvarianceViolated`]) if any violation
+    /// exceeds the summation-error tolerance
     /// `(d + 1) * eps * max(1, |log pi(theta)|)`. A declared group is never
-    /// trusted on faith. Both points outside the support (`-inf`) agree.
+    /// trusted on faith. Both points outside the support (`-inf`) agree,
+    /// and the gradient comparison is skipped there (the gradient of a
+    /// zero density off-support is meaningless).
+    ///
+    /// The supplied `theta` is never audited alone: a point on a fixed-point
+    /// wall (e.g. `theta = 0` for a sign flip, or tied blocks for a
+    /// permutation) is fixed by the very generators being tested, so an
+    /// asymmetric target such as `N(1, 1)` at `theta = [0.0]` would spuriously
+    /// pass. The audit therefore also probes [`INVARIANCE_PERTURBATIONS`]
+    /// deterministic seeded unit-scale Gaussian perturbations of `theta`,
+    /// de-degenerated so every coordinate is nonzero and all coordinates are
+    /// pairwise distinct (no block can be zero or tied, hence no generator
+    /// fixes a perturbation). This is a **finite diagnostic audit, not a
+    /// proof of global symmetry**: passing certifies invariance only at the
+    /// probed points; the caller remains responsible for the mathematical
+    /// claim that the declared group is a symmetry of the target.
     ///
     /// # Errors
     ///
@@ -451,41 +496,100 @@ impl SymmetryGroup {
                 actual: target.dim(),
             });
         }
-        let base = target.log_density(theta);
-        let scale = if base.is_finite() {
-            base.abs().max(1.0)
-        } else {
-            1.0
-        };
-        let tolerance = (self.dim + 1) as f64 * f64::EPSILON * scale;
         let mut probes = self.generators();
         let mut rng = stream(seed, PhaseDomain::Production, 0, StreamTag::Kernel, 0);
         for _ in 0..self.n_blocks {
             probes.push(self.random_element(&mut rng));
         }
-        let mut max_violation = 0.0f64;
-        let mut n_checked = 0usize;
-        for g in &probes {
-            let moved = self.apply(theta, g)?;
-            let v = target.log_density(&moved);
-            let violation = match (base.is_finite(), v.is_finite()) {
-                (true, true) => (v - base).abs(),
-                (false, false) => 0.0,
-                _ => f64::INFINITY,
-            };
-            max_violation = max_violation.max(violation);
-            n_checked += 1;
+        // Probe points: the supplied point plus seeded nondegenerate
+        // perturbations (unit-scale Gaussian, forced nonzero/distinct).
+        let mut points: Vec<Vec<f64>> = vec![theta.to_vec()];
+        for _ in 0..INVARIANCE_PERTURBATIONS {
+            let mut p: Vec<f64> = theta.iter().map(|&t| t + rng.normal_f64()).collect();
+            for i in 0..p.len() {
+                if p[i] == 0.0 {
+                    p[i] = 0.37 * (i + 1) as f64;
+                }
+                // Force pairwise-distinct coordinates (measure-zero event
+                // under the Gaussian draw, enforced for every seed).
+                for j in 0..i {
+                    if p[i].to_bits() == p[j].to_bits() {
+                        p[i] += 0.5 + 0.25 * j as f64;
+                    }
+                }
+                if p[i] == 0.0 {
+                    p[i] = 0.37 * (i + 1) as f64;
+                }
+            }
+            points.push(p);
         }
-        if max_violation > tolerance {
-            return Err(SymmetryError::InvarianceViolated {
-                violation: max_violation,
-                tolerance,
-                n_checked,
-            });
+        let mut max_violation = 0.0f64;
+        let mut worst_tolerance = 0.0f64;
+        let mut n_checked = 0usize;
+        let d = self.dim;
+        let mut grad_base = vec![0.0; d];
+        let mut grad_moved = vec![0.0; d];
+        for point in &points {
+            let base = target.log_density(point);
+            let scale = if base.is_finite() {
+                base.abs().max(1.0)
+            } else {
+                1.0
+            };
+            let tolerance = (d + 1) as f64 * f64::EPSILON * scale;
+            let grad_ok =
+                base.is_finite() && target.log_density_grad(point, &mut grad_base).is_finite();
+            let grad_scale = if grad_ok {
+                grad_base.iter().fold(1.0f64, |a, &g| a.max(g.abs()))
+            } else {
+                1.0
+            };
+            for g in &probes {
+                let moved = self.apply(point, g)?;
+                let v = target.log_density(&moved);
+                let violation = match (base.is_finite(), v.is_finite()) {
+                    (true, true) => (v - base).abs(),
+                    (false, false) => 0.0,
+                    _ => f64::INFINITY,
+                };
+                max_violation = max_violation.max(violation);
+                worst_tolerance = worst_tolerance.max(tolerance);
+                n_checked += 1;
+                if violation > tolerance {
+                    return Err(SymmetryError::InvarianceViolated {
+                        violation,
+                        tolerance,
+                        n_checked,
+                    });
+                }
+                // Gradient equivariance: grad(g.point) == g.grad(point).
+                if grad_ok && v.is_finite() {
+                    let expected = self.apply(&grad_base, g)?;
+                    let gv = target.log_density_grad(&moved, &mut grad_moved);
+                    if gv.is_finite() {
+                        let gscale = grad_scale
+                            .max(expected.iter().fold(0.0f64, |a, &e| a.max(e.abs())))
+                            .max(grad_moved.iter().fold(0.0f64, |a, &e| a.max(e.abs())));
+                        let gtol = 64.0 * (d + 1) as f64 * f64::EPSILON * gscale.max(1.0);
+                        let gviol = expected
+                            .iter()
+                            .zip(&grad_moved)
+                            .map(|(&e, &a)| (a - e).abs())
+                            .fold(0.0f64, f64::max);
+                        if gviol > gtol {
+                            return Err(SymmetryError::GradientInvarianceViolated {
+                                violation: gviol,
+                                tolerance: gtol,
+                                n_checked,
+                            });
+                        }
+                    }
+                }
+            }
         }
         Ok(InvarianceReport {
             max_violation,
-            tolerance,
+            tolerance: worst_tolerance,
             n_checked,
         })
     }
@@ -494,7 +598,12 @@ impl SymmetryGroup {
     /// `g(q)` to both position and momentum. This is the exact billiard
     /// reflection across chamber walls composed into one signed permutation:
     /// symplectic, volume preserving (`|det J| = 1`), energy preserving for
-    /// any `G`-invariant potential, and the identity on `F` itself.
+    /// any `G`-invariant potential, and the identity on `F` itself. On
+    /// chamber walls `g(q)` is not unique (any stabilizer element also
+    /// canonicalizes `q`); the deterministic tie-breaking of
+    /// [`Self::canonicalize`] picks one representative, so boundary
+    /// reflection is defined up to that choice — a measure-zero set of
+    /// states (see [`reflected_leapfrog_step`]).
     ///
     /// # Errors
     ///
@@ -544,6 +653,30 @@ impl SymmetryGroup {
     }
 }
 
+/// Exact uniform draw on `0..bound` (`bound >= 1`) by Lemire's nearly-divisionless
+/// method: form the 128-bit product `x * bound` of a full `u64` word `x`, take
+/// the high word as the result, and reject/redraw only in the rare low-word
+/// window `l < bound.wrapping_neg() % bound` that would bias the outcome.
+/// Every outcome is exactly equiprobable (unlike scaling a 53-bit `f64`, whose
+/// rounded bins cannot be exactly equal when `bound` does not divide `2^53`).
+fn bounded_uniform(rng: &mut Substream, bound: u64) -> u64 {
+    debug_assert!(bound >= 1);
+    let mut product = u128::from(rng.next_u64()) * u128::from(bound);
+    let mut low = product as u64;
+    if low < bound {
+        let threshold = bound.wrapping_neg() % bound;
+        while low < threshold {
+            product = u128::from(rng.next_u64()) * u128::from(bound);
+            low = product as u64;
+        }
+    }
+    (product >> 64) as u64
+}
+
+/// Number of seeded nondegenerate perturbations probed (in addition to the
+/// supplied point) by [`SymmetryGroup::verify_invariance`].
+const INVARIANCE_PERTURBATIONS: usize = 8;
+
 fn compare_blocks(a: &[f64], b: &[f64]) -> core::cmp::Ordering {
     for (&x, &y) in a.iter().zip(b) {
         let ord = x.partial_cmp(&y).unwrap_or(core::cmp::Ordering::Equal);
@@ -561,15 +694,28 @@ pub struct InvarianceReport {
     pub max_violation: f64,
     /// Derived tolerance that was not exceeded.
     pub tolerance: f64,
-    /// Group elements checked (generators plus seeded random elements).
+    /// Group elements checked across all probe points (generators plus
+    /// seeded random elements, at the supplied point and at each seeded
+    /// perturbation).
     pub n_checked: usize,
 }
 
-/// The chamber-restricted target: `pi_F(theta) = |G| * pi(canon(theta))`,
-/// a density on all of `R^d` (constant on chambers) whose restriction to
-/// `F` is the normalized chamber law. Gradients are the exact pullback
-/// through the canonicalizing signed permutation (orthogonal, so the
-/// transpose is its inverse signed permutation).
+/// The chamber-restricted target: `pi_F(theta) = |G| * pi(theta)` for
+/// `theta` in the canonical chamber `F`, and `-inf` (zero density) outside
+/// `F`. This is a density *on `F`* viewed as a [`Target`] on `R^d` with
+/// support `F`: because `pi` is `G`-invariant, `R^d` is (up to the
+/// measure-zero chamber walls) the disjoint union of the `|G|` images of
+/// `F`, each carrying mass `1/|G|` under `pi`, so `∫_F |G| pi = 1` —
+/// adding `+ ln|G|` strictly inside `F` makes the normalization exactly
+/// the inner target's (an `Exact` inner target stays `Exact`; see the
+/// unit test integrating `2 phi` over `[0, inf)` for the sign-flip group).
+/// Outside `F` the density is `-inf` and the gradient is `-inf` with a
+/// zeroed gradient buffer (the chamber law has no density there; wall
+/// points themselves are Lebesgue measure zero and carry the formula
+/// value, but no gradient is claimed on the walls). For the everywhere-
+/// defined folded extension (constant on chambers) use
+/// [`FoldedDomainTarget`] instead — it is a leapfrog potential, not the
+/// chamber law, and its normalization is downgraded accordingly.
 pub struct FundamentalDomainTarget<'a> {
     inner: &'a dyn Target,
     group: &'a SymmetryGroup,
@@ -622,6 +768,99 @@ impl Target for FundamentalDomainTarget<'_> {
             return f64::NEG_INFINITY;
         }
         match self.group.canonicalize(x) {
+            // Strictly inside `F` (canonicalize is the identity there):
+            // `|G| * pi(x)`, integrating to 1 over `F`. Outside `F`: zero.
+            Ok((canon, _)) if canon == x => {
+                let v = self.inner.log_density(x);
+                if v.is_finite() {
+                    v + self.group.log_order()
+                } else {
+                    v
+                }
+            }
+            _ => f64::NEG_INFINITY,
+        }
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if x.len() != self.dim() || grad.len() != x.len() {
+            return f64::NEG_INFINITY;
+        }
+        match self.group.canonicalize(x) {
+            Ok((canon, _)) if canon == x => {
+                let v = self.inner.log_density_grad(x, grad);
+                if v.is_finite() {
+                    v + self.group.log_order()
+                } else {
+                    v
+                }
+            }
+            // Outside `F` there is no chamber density to differentiate.
+            _ => {
+                grad.fill(0.0);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    /// Normalization provenance: the `+ ln|G|` inside `F` exactly offsets
+    /// the `1/|G|` chamber mass of a `G`-invariant `pi`, so the chamber
+    /// law inherits the inner target's provenance verbatim (`Exact`
+    /// included) — provided the caller audited invariance (see
+    /// [`Self::verified`]).
+    fn normalization(&self) -> numenomics_core::oracle::NormalizationProvenance {
+        self.inner.normalization()
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names()
+    }
+}
+
+/// The folded extension: `pi_fold(theta) = |G| * pi(canon(theta))` defined
+/// on *all* of `R^d`, constant on chambers. This is **not** a normalized
+/// law on `R^d` (it integrates to `|G|` over the full space when `pi` is
+/// normalized): it exists purely as the smooth (a.e.) leapfrog potential
+/// behind [`reflected_leapfrog_step`], whose gradient is the exact
+/// pullback through the canonicalizing signed permutation. Its
+/// normalization therefore downgrades `Exact` to `Unnormalized` (every
+/// other provenance is preserved, since `|G|` is a known constant).
+pub struct FoldedDomainTarget<'a> {
+    inner: &'a dyn Target,
+    group: &'a SymmetryGroup,
+}
+
+impl core::fmt::Debug for FoldedDomainTarget<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FoldedDomainTarget")
+            .field("dim", &self.inner.dim())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> FoldedDomainTarget<'a> {
+    /// Wrap `inner` (the caller must have audited `G`-invariance, as for
+    /// [`FundamentalDomainTarget::new`]).
+    pub const fn new(inner: &'a dyn Target, group: &'a SymmetryGroup) -> Self {
+        Self { inner, group }
+    }
+
+    /// The declared group.
+    pub const fn group(&self) -> &'a SymmetryGroup {
+        self.group
+    }
+}
+
+impl Target for FoldedDomainTarget<'_> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        if x.len() != self.dim() {
+            return f64::NEG_INFINITY;
+        }
+        match self.group.canonicalize(x) {
             Ok((canon, _)) => {
                 let v = self.inner.log_density(&canon);
                 if v.is_finite() {
@@ -639,6 +878,7 @@ impl Target for FundamentalDomainTarget<'_> {
             return f64::NEG_INFINITY;
         }
         let Ok((canon, g)) = self.group.canonicalize(x) else {
+            grad.fill(0.0);
             return f64::NEG_INFINITY;
         };
         let b = self.group.block_dim();
@@ -662,7 +902,12 @@ impl Target for FundamentalDomainTarget<'_> {
     }
 
     fn normalization(&self) -> numenomics_core::oracle::NormalizationProvenance {
-        self.inner.normalization()
+        use numenomics_core::oracle::NormalizationProvenance;
+        match self.inner.normalization() {
+            // The folded density integrates to `|G|`, not 1, over `R^d`.
+            NormalizationProvenance::Exact => NormalizationProvenance::Unnormalized,
+            other => other,
+        }
     }
 
     fn param_names(&self) -> Vec<String> {
@@ -678,6 +923,20 @@ impl Target for FundamentalDomainTarget<'_> {
 /// `rev(step(rev(step(q, p)))) == (q, p)` (the reflected leapfrog is the
 /// ordinary leapfrog of the `G`-invariant folded potential, conjugated by
 /// the chamber projection). `eps` is the caller-supplied step size.
+///
+/// Reversibility is a statement about *interior* states, i.e. it holds
+/// almost everywhere (Lebesgue-a.e.): it is exact whenever `q` lies in the
+/// interior of `F` and the drifted point does not land exactly on a chamber
+/// wall (a zero block for sign flips, tied blocks for permutations). On a
+/// wall the canonicalizing element is not unique (the stabilizer of `q` is
+/// nontrivial), so the folded map sends the boundary representative to
+/// another representative of the same boundary equivalence class and raw
+/// two-sided equality `rev(step(rev(step(q, p)))) == (q, p)` can fail by a
+/// nontrivial stabilizer element; reversibility then holds *up to
+/// canonicalization* (the two sides agree after applying
+/// [`SymmetryGroup::canonicalize`] to positions and the realizing element
+/// to momenta). Wall states have Lebesgue measure zero, so this does not
+/// affect the invariant measure or detailed balance of the kernel.
 ///
 /// # Errors
 ///
@@ -700,7 +959,7 @@ pub fn reflected_leapfrog_step(
             "step size must be positive and finite",
         ));
     }
-    let folded = FundamentalDomainTarget::new(target, group);
+    let folded = FoldedDomainTarget::new(target, group);
     let d = group.dim();
     let mut grad = vec![0.0; d];
     let lp = folded.log_density_grad(q, &mut grad);
@@ -990,8 +1249,10 @@ mod tests {
                 mean_j.abs() < 6.0 * (5.0 / nf).sqrt(),
                 "coord {j} mean {mean_j}"
             );
+            // Var(X^2) = E[X^4] - E[X^2]^2 = (16 + 24 + 3) - 25 = 18 for
+            // X = ±2 + Z (`E[X^4] = c^4 + 6 c^2 + 3` at `c = 2`).
             assert!(
-                (m2_j - 5.0).abs() < 6.0 * ((16.0 + 8.0 + 3.0 - 25.0) / nf).sqrt(),
+                (m2_j - 5.0).abs() < 6.0 * ((16.0 + 24.0 + 3.0 - 25.0) / nf).sqrt(),
                 "coord {j} m2 {m2_j}"
             );
         }
@@ -1020,16 +1281,31 @@ mod tests {
     fn fundamental_domain_target_density_and_gradient() {
         let group = SymmetryGroup::hyperoctahedral(4, 2, 2).unwrap();
         let inner = ring_target(4, 2, 2);
-        let folded = FundamentalDomainTarget::new(&inner, &group);
+        let chamber = FundamentalDomainTarget::new(&inner, &group);
+        let folded = FoldedDomainTarget::new(&inner, &group);
         let x = vec![-1.5, 0.25, 0.5, 2.0];
         let (canon, _) = group.canonicalize(&x).unwrap();
-        // Density: |G| * pi(canon) = pi(x) * |G| by invariance.
+        assert!(!group.is_canonical(&x).unwrap());
+        assert!(group.is_canonical(&canon).unwrap());
+        // Chamber-restricted target: `-inf` outside `F` (density and
+        // gradient), `|G| * pi` inside `F`.
+        assert_eq!(chamber.log_density(&x), f64::NEG_INFINITY);
+        let mut grad_out = vec![9.0; 4];
+        assert_eq!(
+            chamber.log_density_grad(&x, &mut grad_out),
+            f64::NEG_INFINITY
+        );
+        assert!(grad_out.iter().all(|&g| g == 0.0));
         let expect = inner.log_density(&canon) + group.log_order();
+        assert!((chamber.log_density(&canon) - expect).abs() < 1e-13);
+        // Folded extension: density `|G| * pi(canon(x))` everywhere.
         assert!((folded.log_density(&x) - expect).abs() < 1e-13);
         assert!(
             (folded.log_density(&x) - (inner.log_density(&x) + group.log_order())).abs() < 1e-12
         );
-        // Gradient agrees with centred finite differences of the folded density.
+        assert!((folded.log_density(&canon) - expect).abs() < 1e-13);
+        // Gradient agrees with centred finite differences of the folded
+        // density at an interior-of-chamber point (pullback through canon).
         let mut grad = vec![0.0; 4];
         folded.log_density_grad(&x, &mut grad);
         let h = 1e-6;
@@ -1044,6 +1320,132 @@ mod tests {
                 "coord {j}: analytic {} vs fd {fd}",
                 grad[j]
             );
+        }
+        // Chamber gradient inside `F` agrees with FD of the chamber density.
+        let mut grad_c = vec![0.0; 4];
+        chamber.log_density_grad(&canon, &mut grad_c);
+        for j in 0..4 {
+            let mut xp = canon.clone();
+            let mut xm = canon.clone();
+            xp[j] += h;
+            xm[j] -= h;
+            let fd = (chamber.log_density(&xp) - chamber.log_density(&xm)) / (2.0 * h);
+            assert!(
+                (grad_c[j] - fd).abs() < 1e-6,
+                "chamber coord {j}: analytic {} vs fd {fd}",
+                grad_c[j]
+            );
+        }
+    }
+
+    #[test]
+    fn invariance_audit_rejects_asymmetric_target_at_fixed_point() {
+        // `N(1, 1)` is not sign-flip invariant, but at the fixed point
+        // `theta = [0.0]` every generator fixes the point, so an audit of
+        // the supplied point alone would spuriously accept it. The seeded
+        // perturbations must expose the asymmetry.
+        let sign = SymmetryGroup::sign_flip_blocks(1, 1, 1).unwrap();
+        let shifted = FnTarget::new(
+            1,
+            |x: &[f64]| -0.5 * (x[0] - 1.0).powi(2),
+            |x: &[f64], g: &mut [f64]| {
+                g[0] = 1.0 - x[0];
+                -0.5 * (x[0] - 1.0).powi(2)
+            },
+        );
+        let err = sign.verify_invariance(&shifted, &[0.0], 7).unwrap_err();
+        // Either the density audit at a perturbation or the gradient
+        // equivariance audit (which already fails at the fixed point:
+        // `grad(0) = 1 != -grad(0)`) may fire first; both refuse.
+        assert!(
+            matches!(
+                err,
+                SymmetryError::InvarianceViolated { .. }
+                    | SymmetryError::GradientInvarianceViolated { .. }
+            ),
+            "expected invariance violation, got {err:?}"
+        );
+        assert!(FundamentalDomainTarget::verified(&shifted, &sign, &[0.0], 7).is_err());
+        // A genuinely symmetric target still passes at the same fixed point.
+        let symmetric = FnTarget::new(
+            1,
+            |x: &[f64]| -0.5 * x[0] * x[0],
+            |x: &[f64], g: &mut [f64]| {
+                g[0] = -x[0];
+                -0.5 * x[0] * x[0]
+            },
+        );
+        assert!(FundamentalDomainTarget::verified(&symmetric, &sign, &[0.0], 7).is_ok());
+    }
+
+    #[test]
+    fn chamber_target_integrates_to_one_and_preserves_exact() {
+        // 1D `N(0,1)` with the sign-flip group (`|G| = 2`): the chamber
+        // target is `2 phi(x)` on `[0, inf)` and `-inf` outside, so
+        // `∫_0^∞ 2 phi(x) dx = 1` exactly and `Exact` is preserved.
+        use numenomics_core::oracle::NormalizationProvenance;
+
+        use crate::nrpt::StandardNormalReference;
+
+        let sign = SymmetryGroup::sign_flip_blocks(1, 1, 1).unwrap();
+        let normal = StandardNormalReference::new(1);
+        assert_eq!(normal.normalization(), NormalizationProvenance::Exact);
+        let chamber = FundamentalDomainTarget::new(&normal, &sign);
+        assert_eq!(chamber.normalization(), NormalizationProvenance::Exact);
+        assert_eq!(chamber.log_density(&[-1.0]), f64::NEG_INFINITY);
+        assert!(chamber.log_density(&[1.0]).is_finite());
+        let folded = FoldedDomainTarget::new(&normal, &sign);
+        assert_eq!(
+            folded.normalization(),
+            NormalizationProvenance::Unnormalized
+        );
+        // Midpoint quadrature over `[-10, 10]` of the chamber density.
+        let n = 200_000u32;
+        let dx = 20.0 / f64::from(n);
+        let z: f64 = (0..n)
+            .map(|i| {
+                chamber
+                    .log_density(&[-10.0 + (f64::from(i) + 0.5) * dx])
+                    .exp()
+                    * dx
+            })
+            .sum();
+        assert!((z - 1.0).abs() < 1e-6, "chamber integral {z}");
+        // The folded density integrates to `|G| = 2` over the same range.
+        let z_fold: f64 = (0..n)
+            .map(|i| {
+                folded
+                    .log_density(&[-10.0 + (f64::from(i) + 0.5) * dx])
+                    .exp()
+                    * dx
+            })
+            .sum();
+        assert!((z_fold - 2.0).abs() < 1e-5, "folded integral {z_fold}");
+    }
+
+    #[test]
+    fn bounded_uniform_is_exact_and_in_range() {
+        let mut rng = stream(31, PhaseDomain::Production, 0, StreamTag::Kernel, 0);
+        assert_eq!(bounded_uniform(&mut rng, 1), 0);
+        for bound in [2u64, 3, 5, 16, 1000] {
+            let trials = 60_000u64;
+            let mut counts = vec![0u64; bound as usize];
+            for _ in 0..trials {
+                let v = bounded_uniform(&mut rng, bound);
+                assert!(v < bound, "draw {v} out of range for bound {bound}");
+                counts[v as usize] += 1;
+            }
+            if bound <= 16 {
+                // 6-sigma binomial gate at the exact uniform mean.
+                let mean = trials as f64 / bound as f64;
+                let sd = (mean * (1.0 - 1.0 / bound as f64)).sqrt();
+                for &c in &counts {
+                    assert!(
+                        (c as f64 - mean).abs() < 6.0 * sd,
+                        "bound {bound}: count {c} vs mean {mean}"
+                    );
+                }
+            }
         }
     }
 }

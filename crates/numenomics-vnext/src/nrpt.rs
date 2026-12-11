@@ -29,7 +29,12 @@
 //! optimal round-trip rate is then `tau = (2 + 2 * Lambda)^{-1}` — `O(1/Lambda)`
 //! against the `O(L^{-2})` diffusive reversible rate. The engine tracks the
 //! exact index-process round trips (`beta_0 -> beta_L -> beta_0`) of labelled
-//! particles and reports `tau_hat` against that bound.
+//! particles and reports `tau_hat` against that bound. Both rates are in the
+//! same units: round trips **per DEO phase** (one phase = one even or odd
+//! half-sweep; a full sweep is two phases), i.e. `tau_hat = trips /
+//! (2 * sweeps)` against the per-phase Syed bound `1 / (2 + 2 * Lambda)`,
+//! so a no-barrier (identical target/reference) run saturates the bound
+//! from below: `tau_hat -> 1/2 = syed_bound` at `Lambda = 0`.
 
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -170,7 +175,9 @@ pub fn communication_barrier(rejection_rates: &[f64]) -> f64 {
 }
 
 /// Syed et al. (2022) optimal round-trip rate `tau = (2 + 2 * Lambda)^{-1}`
-/// under equi-rejection `r_k = Lambda / L`.
+/// under equi-rejection `r_k = Lambda / L`, in round trips per DEO phase
+/// (one even or odd half-sweep; a sweep is two phases) — the same units as
+/// [`NrptOutput::round_trip_rate`].
 pub fn syed_round_trip_rate_bound(lambda: f64) -> f64 {
     if lambda.is_finite() && lambda > 0.0 {
         1.0 / (2.0 + 2.0 * lambda)
@@ -302,6 +309,24 @@ impl NrptConfig {
     }
 }
 
+/// Per-particle round-trip journey state machine. A completed round trip
+/// is the journey `beta_0 -> beta_L -> beta_0` *started at the bottom*:
+/// `Unarmed` (never seen `beta_0` since the last reset) `-> SeenBottom`
+/// (armed at `beta_0`) `-> SeenTopAfterBottom` (visited `beta_L` while
+/// armed) `->` on returning to `beta_0` one round trip is counted and the
+/// particle resets to `SeenBottom`. A particle that starts (or is first
+/// seen) mid-ladder and travels e.g. `2 -> 3 -> 0` is **not** a round trip:
+/// it merely arms (`Unarmed -> SeenBottom`) on reaching `beta_0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JourneyState {
+    /// Has not visited `beta_0` in the current journey.
+    Unarmed,
+    /// Has visited `beta_0` and not yet `beta_L` since.
+    SeenBottom,
+    /// Started at `beta_0` and has since visited `beta_L`.
+    SeenTopAfterBottom,
+}
+
 /// Replica state: one configuration per rung, its `ell` value, and the
 /// particle label occupying each rung (labels travel with configurations
 /// under swaps, which is what makes round trips trackable).
@@ -310,7 +335,7 @@ pub struct NrptState {
     replicas: Vec<Vec<f64>>,
     ells: Vec<f64>,
     labels: Vec<usize>,
-    seen_top: Vec<bool>,
+    journeys: Vec<JourneyState>,
     round_trips: u64,
 }
 
@@ -335,11 +360,25 @@ impl NrptState {
     fn on_arrival(&mut self, rung: usize, n_rungs: usize) {
         let particle = self.labels[rung];
         if rung == n_rungs - 1 {
-            self.seen_top[particle] = true;
-        } else if rung == 0 && self.seen_top[particle] {
-            self.seen_top[particle] = false;
-            self.round_trips += 1;
+            // Only an armed (started-at-bottom) particle progresses.
+            if self.journeys[particle] == JourneyState::SeenBottom {
+                self.journeys[particle] = JourneyState::SeenTopAfterBottom;
+            }
+        } else if rung == 0 {
+            match self.journeys[particle] {
+                JourneyState::SeenTopAfterBottom => {
+                    self.round_trips += 1;
+                    self.journeys[particle] = JourneyState::SeenBottom;
+                }
+                // First arrival at the bottom arms the particle; it does
+                // not complete a journey it never started.
+                JourneyState::Unarmed => {
+                    self.journeys[particle] = JourneyState::SeenBottom;
+                }
+                JourneyState::SeenBottom => {}
+            }
         }
+        // Intermediate rungs do not change the journey state.
     }
 }
 
@@ -380,15 +419,23 @@ impl NrptOutput {
     pub fn lambda(&self) -> f64 {
         communication_barrier(&self.rejection_rates())
     }
-    /// Round-trip rate estimate `tau_hat = trips / sweeps`.
+    /// Round-trip rate estimate, **per DEO phase**:
+    /// `tau_hat = trips / (2 * sweeps)`, since one sweep comprises exactly
+    /// two DEO phases (even, then odd).
     pub fn round_trip_rate(&self) -> f64 {
         if self.sweeps == 0 {
             0.0
         } else {
-            self.round_trips as f64 / self.sweeps as f64
+            self.round_trips as f64 / (2.0 * self.sweeps as f64)
         }
     }
-    /// Syed bound `1 / (2 + 2 Lambda)` at the measured barrier.
+    /// Syed bound `1 / (2 + 2 Lambda)` at the measured barrier, in the
+    /// same units as [`Self::round_trip_rate`]: round trips per DEO phase.
+    /// At `Lambda = 0` the bound is `1/2` per phase, saturated from below
+    /// by the no-barrier ballistic index process (identical
+    /// target/reference): each of the `L + 1` particles completes a round
+    /// trip every `2L + 2` phases (two endpoint-idle phases per trip), so
+    /// `trips / phases -> (L + 1) / (2L + 2) = 1/2` for every `L`.
     pub fn syed_bound(&self) -> f64 {
         syed_round_trip_rate_bound(self.lambda())
     }
@@ -399,14 +446,70 @@ pub fn log_ratio(target: &dyn Target, reference: &dyn Target, x: &[f64]) -> f64 
     target.log_density(x) - reference.log_density(x)
 }
 
+/// Whether `beta` is exactly the `0` endpoint (bitwise, either sign of
+/// zero), matching the ladder's bitwise endpoint validation.
+fn beta_is_zero(beta: f64) -> bool {
+    beta.to_bits() & !(1u64 << 63) == 0
+}
+
+/// Whether `beta` is exactly the `1` endpoint (bitwise).
+fn beta_is_one(beta: f64) -> bool {
+    beta.to_bits() == 1.0f64.to_bits()
+}
+
 /// Tempered log density `(1-beta) log pi_ref + beta log pi` (unnormalized).
+///
+/// Endpoint short-circuits are load-bearing: at `beta == 0.0` only the
+/// reference is evaluated and at `beta == 1.0` only the target. The naive
+/// blend computes `0.0 * (-inf) = NaN` whenever the vanishing-weight law is
+/// `-inf` at `x` (outside its support), which would freeze every move at
+/// that rung; the short-circuit never calls the ignored law at all.
 pub fn tempered_log_density(
     target: &dyn Target,
     reference: &dyn Target,
     x: &[f64],
     beta: f64,
 ) -> f64 {
-    (1.0 - beta) * reference.log_density(x) + beta * target.log_density(x)
+    if beta_is_zero(beta) {
+        reference.log_density(x)
+    } else if beta_is_one(beta) {
+        target.log_density(x)
+    } else {
+        (1.0 - beta) * reference.log_density(x) + beta * target.log_density(x)
+    }
+}
+
+/// Tempered log-density gradient `(1-beta) grad log pi_ref + beta grad log pi`,
+/// filling `grad` and returning the tempered log density. Same endpoint
+/// short-circuits as [`tempered_log_density`]: `beta == 0.0` evaluates only
+/// the reference gradient, `beta == 1.0` only the target gradient, so a
+/// `-inf` (off-support) gradient from the vanishing-weight law can neither
+/// poison the blend with `0 * inf/NaN` nor freeze the move.
+pub fn tempered_log_density_grad(
+    target: &dyn Target,
+    reference: &dyn Target,
+    x: &[f64],
+    beta: f64,
+    grad: &mut [f64],
+) -> f64 {
+    if beta_is_zero(beta) {
+        reference.log_density_grad(x, grad)
+    } else if beta_is_one(beta) {
+        target.log_density_grad(x, grad)
+    } else {
+        let d = x.len();
+        let mut gt = vec![0.0; d];
+        let mut gr = vec![0.0; d];
+        let lt = target.log_density_grad(x, &mut gt);
+        let lr = reference.log_density_grad(x, &mut gr);
+        if !lt.is_finite() || !lr.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        for i in 0..d {
+            grad[i] = beta * gt[i] + (1.0 - beta) * gr[i];
+        }
+        beta * lt + (1.0 - beta) * lr
+    }
 }
 
 /// One local Metropolis-adjusted leapfrog (HMC) move against the tempered
@@ -421,21 +524,11 @@ pub fn local_hmc_step(
     rng: &mut Substream,
 ) -> Vec<f64> {
     let d = x.len();
+    // Endpoint short-circuits inside `tempered_log_density_grad` ensure a
+    // `beta == 0` move never evaluates the target (and vice versa), so an
+    // off-support `-inf` in the vanishing-weight law cannot freeze moves.
     let grad = |q: &[f64], out: &mut [f64]| -> f64 {
-        let mut gt = vec![0.0; d];
-        let mut gr = vec![0.0; d];
-        let lt = target.log_density_grad(q, &mut gt);
-        let lr = reference.log_density_grad(q, &mut gr);
-        if !lt.is_finite() && beta > 0.0 {
-            return f64::NEG_INFINITY;
-        }
-        if !lr.is_finite() && beta < 1.0 {
-            return f64::NEG_INFINITY;
-        }
-        for i in 0..d {
-            out[i] = beta * gt[i] + (1.0 - beta) * gr[i];
-        }
-        beta * lt + (1.0 - beta) * lr
+        tempered_log_density_grad(target, reference, q, beta, out)
     };
     let mut g = vec![0.0; d];
     let lp0 = grad(x, &mut g);
@@ -462,7 +555,8 @@ pub fn local_hmc_step(
             p[i] += 0.5 * eps * g[i];
         }
     }
-    let lp1 = beta * target.log_density(&q) + (1.0 - beta) * reference.log_density(&q);
+    // Hamiltonian evaluation uses the same endpoint short-circuits.
+    let lp1 = tempered_log_density(target, reference, &q, beta);
     let h0 = -lp0 + 0.5 * p0.iter().map(|v| v * v).sum::<f64>();
     let h1 = -lp1 + 0.5 * p.iter().map(|v| v * v).sum::<f64>();
     let log_alpha = h0 - h1;
@@ -555,7 +649,18 @@ pub fn run_nrpt(
             .collect(),
         replicas: initial.to_vec(),
         labels: (0..n).collect(),
-        seen_top: vec![false; n],
+        // Particle `k` starts at rung `k`: only the rung-0 particle starts
+        // armed (`SeenBottom`); every other particle is `Unarmed` and must
+        // visit `beta_0` before any of its travel can count.
+        journeys: (0..n)
+            .map(|k| {
+                if k == 0 {
+                    JourneyState::SeenBottom
+                } else {
+                    JourneyState::Unarmed
+                }
+            })
+            .collect(),
         round_trips: 0,
     };
     let mut attempts = vec![0u64; ladder.intervals()];
@@ -790,6 +895,166 @@ mod tests {
             "tau_hat {} vs Syed bound {bound}",
             out.round_trip_rate()
         );
+    }
+
+    #[test]
+    fn zero_weight_endpoint_terms_do_not_produce_nans() {
+        // Target supported on `x > 0` only (`x <= 0 => -inf`), normal
+        // reference. At `beta = 0` the tempered law is exactly the
+        // reference: finite density/gradient at `x = -1` (where the target
+        // is `-inf`, so the naive `0 * -inf` blend is NaN) and local moves
+        // must not be frozen.
+        let bounded = FnTarget::new(
+            1,
+            |x: &[f64]| {
+                if x[0] > 0.0 {
+                    -0.5 * x[0] * x[0]
+                } else {
+                    f64::NEG_INFINITY
+                }
+            },
+            |x: &[f64], g: &mut [f64]| {
+                g[0] = -x[0];
+                if x[0] > 0.0 {
+                    -0.5 * x[0] * x[0]
+                } else {
+                    f64::NEG_INFINITY
+                }
+            },
+        );
+        let reference = StandardNormalReference::new(1);
+        let at = [-1.0];
+        assert_eq!(bounded.log_density(&at), f64::NEG_INFINITY);
+        let lp = tempered_log_density(&bounded, &reference, &at, 0.0);
+        assert!(lp.is_finite(), "tempered density at beta=0: {lp}");
+        assert_eq!(lp, reference.log_density(&at));
+        let mut grad = vec![0.0];
+        let lg = tempered_log_density_grad(&bounded, &reference, &at, 0.0, &mut grad);
+        assert!(
+            lg.is_finite() && grad[0].is_finite(),
+            "tempered grad {lg} {grad:?}"
+        );
+        assert_eq!(lg, reference.log_density(&at));
+        assert_eq!(grad[0], 1.0); // reference gradient `-x` at `x = -1`
+        let config = NrptConfig {
+            step_size: 0.1,
+            leapfrog_steps: 1,
+        };
+        let mut rng = stream(12, PhaseDomain::Production, 0, StreamTag::Kernel, 0);
+        let mut moved = 0usize;
+        for _ in 0..100 {
+            if local_hmc_step(&bounded, &reference, &at, 0.0, &config, &mut rng) != vec![-1.0] {
+                moved += 1;
+            }
+        }
+        assert!(moved > 0, "beta=0 local moves frozen at x=-1");
+        // Symmetric endpoint: `beta == 1` must never evaluate a reference
+        // that is `-inf` at the point.
+        let ref_bounded = FnTarget::new(
+            1,
+            |x: &[f64]| {
+                if x[0] < 0.0 {
+                    -0.5 * x[0] * x[0]
+                } else {
+                    f64::NEG_INFINITY
+                }
+            },
+            |x: &[f64], g: &mut [f64]| {
+                g[0] = -x[0];
+                if x[0] < 0.0 {
+                    -0.5 * x[0] * x[0]
+                } else {
+                    f64::NEG_INFINITY
+                }
+            },
+        );
+        let normal_target = StandardNormalReference::new(1);
+        let lp1 = tempered_log_density(&normal_target, &ref_bounded, &[1.0], 1.0);
+        assert!(lp1.is_finite(), "tempered density at beta=1: {lp1}");
+        assert_eq!(lp1, normal_target.log_density(&[1.0]));
+        let mut grad1 = vec![0.0];
+        let lg1 = tempered_log_density_grad(&normal_target, &ref_bounded, &[1.0], 1.0, &mut grad1);
+        assert!(lg1.is_finite() && grad1[0].is_finite());
+        let mut rng1 = stream(13, PhaseDomain::Production, 0, StreamTag::Kernel, 0);
+        let mut moved1 = 0usize;
+        for _ in 0..100 {
+            if local_hmc_step(
+                &normal_target,
+                &ref_bounded,
+                &[1.0],
+                1.0,
+                &config,
+                &mut rng1,
+            ) != vec![1.0]
+            {
+                moved1 += 1;
+            }
+        }
+        assert!(moved1 > 0, "beta=1 local moves frozen at x=1");
+    }
+
+    #[test]
+    fn incomplete_initial_journeys_do_not_count_as_round_trips() {
+        // Identical target/reference: every swap accepts (alpha = 1), so
+        // the DEO index process is the deterministic ballistic walk.
+        // With 4 replicas a particle starting at rung 2 travels `2 -> 3`
+        // in the first sweep and reaches `0` in the second — a journey it
+        // never started at `beta_0`, which must not count. After 3
+        // all-accept sweeps no particle has completed `0 -> 3 -> 0`, so
+        // the reported trip count is exactly zero; trips accrue only
+        // after a full armed journey.
+        let normal = StandardNormalReference::new(1);
+        let ladder = NrptLadder::uniform(3).unwrap();
+        let config = NrptConfig {
+            step_size: 0.1,
+            leapfrog_steps: 1,
+        };
+        let init = vec![vec![0.0]; 4];
+        let out3 = run_nrpt(&normal, &normal, &ladder, &init, &config, 9, 3).unwrap();
+        assert_eq!(out3.round_trips, 0, "incomplete journeys counted: {out3:?}");
+        // Continuing the same deterministic walk, armed round trips do
+        // complete (the rung-0 particle reaches the top and returns).
+        let out_long = run_nrpt(&normal, &normal, &ladder, &init, &config, 9, 30).unwrap();
+        assert!(
+            out_long.round_trips > 0,
+            "no legitimate round trip completed in 30 sweeps"
+        );
+    }
+
+    #[test]
+    fn round_trip_rate_and_syed_bound_share_units() {
+        // Identical target and reference: no barrier (`Lambda = 0`, every
+        // swap accepts), so the Syed bound is `1/2` per DEO phase.
+        // `tau_hat` (trips per DEO phase, `trips / (2 * sweeps)`) must
+        // respect — and match — that bound, in the same units.
+        let normal = StandardNormalReference::new(1);
+        let ladder = NrptLadder::uniform(3).unwrap();
+        let config = NrptConfig {
+            step_size: 0.1,
+            leapfrog_steps: 1,
+        };
+        let init = vec![vec![0.0]; 4];
+        let out = run_nrpt(&normal, &normal, &ladder, &init, &config, 9, 300).unwrap();
+        assert_eq!(out.lambda(), 0.0, "identical laws must have zero barrier");
+        let bound = out.syed_bound();
+        assert_eq!(bound, 0.5);
+        let tau = out.round_trip_rate();
+        assert!(tau > 0.0, "no round trips in identical-law run");
+        assert!(
+            tau <= bound + 1e-12,
+            "tau_hat {tau} exceeds Syed bound {bound} (unit mismatch)"
+        );
+        // Ballistic no-barrier walk: each of the `L + 1` particles trips
+        // every `2L + 2` phases, so `tau_hat -> 1/2` — it saturates the
+        // bound from below (a phases/sweeps mix-up would read `1` or
+        // `1/4` instead).
+        assert!(
+            tau > 0.9 * bound,
+            "tau_hat {tau} too far below Syed bound {bound} (unit mismatch)"
+        );
+        // Definition check: `tau_hat = trips / (2 * sweeps)` (per phase).
+        let expect = out.round_trips as f64 / (2.0 * out.sweeps as f64);
+        assert!((tau - expect).abs() < 1e-15);
     }
 
     #[test]
