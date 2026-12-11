@@ -242,6 +242,23 @@ pub fn gamma_p(a: f64, x: f64) -> f64 {
     }
 }
 
+/// Regularized upper incomplete gamma `Q(a, x) = 1 - P(a, x)`, evaluated directly via the
+/// Lentz continued fraction for `x >= a + 1` to avoid catastrophic cancellation near `1`.
+pub fn gamma_q(a: f64, x: f64) -> f64 {
+    if !(x > 0.0) {
+        return 1.0;
+    }
+    if x.is_infinite() {
+        return 0.0;
+    }
+    let gln = lgamma(a);
+    if x < a + 1.0 {
+        (1.0 - gamma_p(a, x)).clamp(0.0, 1.0)
+    } else {
+        gamma_q_cf(a, x, gln)
+    }
+}
+
 fn gamma_q_cf(a: f64, x: f64, gln: f64) -> f64 {
     let tiny = f64::MIN_POSITIVE / f64::EPSILON;
     let mut b = x + 1.0 - a;
