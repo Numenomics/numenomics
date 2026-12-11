@@ -728,6 +728,7 @@ fn continuation(
         max_evals,
         seed: cfg.contract.seed ^ 0x5747_4154,
         init_metric,
+        alpha: cfg.contract.alpha,
     };
     let global = global_q0.map(GlobalQ0::new);
     let out =
@@ -2313,7 +2314,7 @@ mod tests {
     }
 
     #[test]
-    fn unimodal_fast_path_skips_redundant_transform_and_keeps_log_z_unbiased() {
+    fn unimodal_fast_path_skips_redundant_transform_and_keeps_z_unbiased() {
         use crate::laws::{HardwareProfile, RequestedTier, UserContract};
         use crate::num::HALF_LN_2PI;
         use crate::target::FnTarget;
@@ -2352,7 +2353,7 @@ mod tests {
         assert!(out_t0.evidence_complete);
         assert!(
             (out_t0.log_z - lz_true).abs() < 4.0 * out_t0.log_z_se.max(0.02) + 0.05,
-            "F-11 unbiased log_z {} vs {lz_true} (se {})",
+            "F-11 log(Z_hat) {} vs {lz_true} (se {})",
             out_t0.log_z,
             out_t0.log_z_se
         );

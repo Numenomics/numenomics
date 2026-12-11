@@ -336,6 +336,8 @@ pub struct StationaryConfig {
     pub seed: u64,
     /// Pre-trained metric (`M^{-1}` = covariance estimate) seeding warmup; `None` = identity.
     pub init_metric: Option<Metric>,
+    /// Contract tail/significance level `alpha` in `(0, 1)` (used for Bonferroni gates such as PMR).
+    pub alpha: f64,
 }
 
 /// Convergence diagnostics.
@@ -731,15 +733,25 @@ fn next_batch(
     }
 }
 
-/// Estimate Horowitz–Neal PMR persistence `cos(phi)` from consecutive warmup pairs and
-/// mean acceptance rate `mean_acc`. Returns `0.0` unless the worst-coordinate lag-1
-/// autocorrelation significantly exceeds finite-sample noise (`z * / sqrt(n_pairs)` at
-/// Bonferroni 95%) and acceptance is above 0.5 (expected momentum sign `2 * acc - 1 > 0`).
-fn estimate_pmr_cos_phi(pairs: &[(&[f64], &[f64])], d: usize, mean_acc: f64) -> f64 {
+/// Estimate Horowitz–Neal PMR persistence `cos(phi)` from consecutive warmup pairs,
+/// mean acceptance rate `mean_acc`, and the contract significance level `alpha`.
+///
+/// Returns `0.0` unless at least 2 pairs exist (algebraic minimum for sample correlation),
+/// acceptance is above 0.5 (expected momentum sign `2 * acc - 1 > 0`), and the
+/// worst-coordinate lag-1 autocorrelation exceeds its Bonferroni finite-sample noise floor
+/// `z_{1 - alpha / (2 d)} / sqrt(n_pairs)`. Because `z > 0` and `n_pairs` is finite,
+/// `rho_sig = max_rho - z / sqrt(n_pairs) < 1` strictly; the upper bound `(1 - f64::EPSILON).sqrt()`
+/// is the IEEE-754 boundary keeping `sin(phi) = sqrt(1 - cos^2(phi)) > 0`.
+fn estimate_pmr_cos_phi(pairs: &[(&[f64], &[f64])], d: usize, mean_acc: f64, alpha: f64) -> f64 {
     let n = pairs.len();
-    if n < 8 || d == 0 || !mean_acc.is_finite() || mean_acc <= 0.5 {
+    if n < 2 || d == 0 || !mean_acc.is_finite() || mean_acc <= 0.5 {
         return 0.0;
     }
+    let alpha_eff = if alpha.is_finite() && alpha > 0.0 && alpha < 1.0 {
+        alpha
+    } else {
+        return 0.0;
+    };
     let nf = n as f64;
     let mut max_rho = 0.0_f64;
     for j in 0..d {
@@ -769,9 +781,10 @@ fn estimate_pmr_cos_phi(pairs: &[(&[f64], &[f64])], d: usize, mean_acc: f64) -> 
         }
     }
     let se = 1.0 / nf.sqrt();
-    let z = crate::num::norm_quantile(1.0 - 0.05 / (2.0 * d.max(1) as f64));
+    let z = crate::num::norm_quantile(1.0 - alpha_eff / (2.0 * d.max(1) as f64));
     let rho_sig = (max_rho - z * se).max(0.0);
-    (rho_sig * (2.0 * mean_acc - 1.0).max(0.0)).clamp(0.0, 1.0 - 1e-6)
+    let max_ergodic = (1.0 - f64::EPSILON).sqrt();
+    (rho_sig * (2.0 * mean_acc - 1.0).max(0.0)).clamp(0.0, max_ergodic)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1002,7 +1015,7 @@ fn run_chees(
             } else {
                 0.0
             };
-            fold.cos_phi = estimate_pmr_cos_phi(&pair_refs, d, mean_acc);
+            fold.cos_phi = estimate_pmr_cos_phi(&pair_refs, d, mean_acc, cfg.alpha);
         }
         for (c, ch) in chains.iter_mut().enumerate() {
             let f = c % 2;
@@ -1561,6 +1574,7 @@ mod tests {
             max_evals: 400_000,
             seed: 7,
             init_metric: None,
+            alpha: 0.05,
         }
     }
 
@@ -1862,6 +1876,7 @@ mod tests {
             max_evals: 40_000,
             seed: 101,
             init_metric: None,
+            alpha: 0.05,
         };
         let out_g = run_stationary(&gauss, &inits_g, &cfg_g).unwrap();
         assert!(out_g.converged, "Gaussian ChEES must converge");
@@ -1945,6 +1960,7 @@ mod tests {
                 max_evals: 80_000,
                 seed: 202,
                 init_metric: None,
+                alpha: 0.05,
             };
             let out = run_stationary(tgt, &inits, &cfg).unwrap();
             let ess0 = bulk_ess(

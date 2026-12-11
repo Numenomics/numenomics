@@ -279,37 +279,54 @@ fn laplace_box(
             .residual_enclosure(lo_c, hi_c)
             .is_some_and(|enc| assess_cost_admission(lo_c, hi_c, &enc, cfg).admitted)
     };
+    let max_probes_per_side = (contract.budget_evals / (4 * d.max(1))).max(1);
     for i in 0..d {
-        let base_lo = (pf.mode[i] - lo[i]).max(cov[i * d + i].sqrt()).max(1e-6);
-        for k in 0..6 {
+        let sd = cov[i * d + i].sqrt();
+        if !(sd.is_finite() && sd > 0.0) {
+            continue;
+        }
+        let mut step_lo = (pf.mode[i] - lo[i]).max(sd);
+        let mut probes = 0usize;
+        while probes < max_probes_per_side {
             probe[i] = lo[i];
             let lp = t.log_density(&probe);
+            probes += 1;
             if !lp.is_finite() || lp - lp_mode <= log_drop {
                 break;
             }
-            let cand_val = pf.mode[i] - base_lo * f64::from(1_u32 << (k + 1));
+            let cand_val = lo[i] - step_lo;
+            if !cand_val.is_finite() || cand_val >= lo[i] {
+                break;
+            }
             let mut lo_cand = lo.clone();
             lo_cand[i] = cand_val;
             if !can_admit(&lo_cand, &hi) {
                 break;
             }
             lo[i] = cand_val;
+            step_lo *= 2.0;
         }
         probe[i] = pf.mode[i];
-        let base_hi = (hi[i] - pf.mode[i]).max(cov[i * d + i].sqrt()).max(1e-6);
-        for k in 0..6 {
+        let mut step_hi = (hi[i] - pf.mode[i]).max(sd);
+        probes = 0;
+        while probes < max_probes_per_side {
             probe[i] = hi[i];
             let lp = t.log_density(&probe);
+            probes += 1;
             if !lp.is_finite() || lp - lp_mode <= log_drop {
                 break;
             }
-            let cand_val = pf.mode[i] + base_hi * f64::from(1_u32 << (k + 1));
+            let cand_val = hi[i] + step_hi;
+            if !cand_val.is_finite() || cand_val <= hi[i] {
+                break;
+            }
             let mut hi_cand = hi.clone();
             hi_cand[i] = cand_val;
             if !can_admit(&lo, &hi_cand) {
                 break;
             }
             hi[i] = cand_val;
+            step_hi *= 2.0;
         }
         probe[i] = pf.mode[i];
     }
