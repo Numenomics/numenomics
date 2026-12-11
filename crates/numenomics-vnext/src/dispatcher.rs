@@ -667,32 +667,51 @@ fn tce_result(
     }
     if let Some(s) = &out.stationary {
         res.diagnostics.rhat = Some(s.convergence.nested_rhat.max(s.convergence.split_rhat));
-        res.diagnostics.ess = Some(s.convergence.ess_bulk);
+        res.diagnostics.ess = Some(out.polish.map_or(s.convergence.ess_bulk, |p| p.ess));
         res.diagnostics.divergences = s.n_divergent;
         let verified = out.readout == Readout::Stationary
             && (out.stationary_consistent == Some(true) || !out.ensemble_certified);
         if s.converged && verified {
+            let (claim_ess, detail) = if let Some(pol) = out.polish {
+                (
+                    pol.ess,
+                    format!(
+                        "{:?} kernel (nested R-hat {:.4}) + stratified IS polish ({} comps, \
+                         k_hat {:.3}, {} draws)",
+                        s.kernel,
+                        s.convergence.nested_rhat,
+                        pol.n_components,
+                        pol.k_hat.unwrap_or(f64::NAN),
+                        pol.n_draws,
+                    ),
+                )
+            } else {
+                (
+                    s.convergence.ess_bulk,
+                    format!(
+                        "{:?} kernel, nested R-hat {:.4}, moments match the {} ensemble",
+                        s.kernel,
+                        s.convergence.nested_rhat,
+                        if out.fast_path {
+                            if out.pilot_k_hat.is_some_and(|k| k < 0.7) {
+                                "single-basin pilot IS"
+                            } else {
+                                "single-basin Pathfinder (zero-divergence pooled chains)"
+                            }
+                        } else if out.production_is.is_some() {
+                            "IS"
+                        } else {
+                            "SMC"
+                        }
+                    ),
+                )
+            };
             res.claims.push(ClaimResult::new(
                 ClaimKind::PosteriorDraws,
                 EvidenceTier::T2,
-                s.convergence.ess_bulk,
+                claim_ess,
                 None,
-                format!(
-                    "{:?} kernel, nested R-hat {:.4}, moments match the {} ensemble",
-                    s.kernel,
-                    s.convergence.nested_rhat,
-                    if out.fast_path {
-                        if out.pilot_k_hat.is_some_and(|k| k < 0.7) {
-                            "single-basin pilot IS"
-                        } else {
-                            "single-basin Pathfinder (zero-divergence pooled chains)"
-                        }
-                    } else if out.production_is.is_some() {
-                        "IS"
-                    } else {
-                        "SMC"
-                    }
-                ),
+                detail,
             ));
         } else if s.converged {
             un.push(unresolved(

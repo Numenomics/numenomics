@@ -46,6 +46,7 @@ pub mod metric_adapt;
 pub mod pathfinder;
 pub mod poe;
 pub mod polish;
+pub use polish::PolishDiagnostics;
 pub mod proposal;
 pub mod sbi_bridge;
 pub mod smc;
@@ -211,6 +212,10 @@ pub struct TceOutput {
     pub var: Vec<f64>,
     /// Total target evaluations.
     pub n_evals: u64,
+    /// Certified stratified IS polish diagnostics (`Some` when `draws`/`mean`/`var` were
+    /// upgraded by post-readout empirical mixture-IS polish while preserving the original
+    /// evidence source).
+    pub polish: Option<PolishDiagnostics>,
     /// Every phase finished within budget.
     pub completed: bool,
     /// Positive-weight single-ancestor collapses across islands (handled by continuation).
@@ -1173,6 +1178,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 } else {
                     None
                 };
+                let mut polish_diag = None;
                 if let Some(pol) = polish::try_polish_readout(
                     active_tgt,
                     &final_draws,
@@ -1182,6 +1188,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     budget.saturating_sub(counter.total() as usize),
                     moments_agree,
                 ) {
+                    polish_diag = Some(pol.diagnostics());
                     final_draws = pol.draws;
                     rb_moments = Some((pol.mean, pol.var));
                 }
@@ -1221,6 +1228,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     mean: mean_v,
                     var: var_v,
                     n_evals,
+                    polish: polish_diag,
                     completed: n_evals <= budget as u64,
                     n_collapse: 0,
                     n_basins,
@@ -1692,6 +1700,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         }
     }
     let mut polished_moments: Option<(Vec<f64>, Vec<f64>)> = None;
+    let mut polish_diag: Option<PolishDiagnostics> = None;
     if cfg.contract.target_tier == RequestedTier::T2
         && !cfg.require_evidence
         && !cfg.coupled
@@ -1712,6 +1721,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             budget.saturating_sub(counter.total() as usize),
             moments_agree,
         ) {
+            polish_diag = Some(pol.diagnostics());
             draws = pol.draws;
             polished_moments = Some((pol.mean, pol.var));
         }
@@ -1770,6 +1780,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         mean: mean_v,
         var: var_v,
         n_evals,
+        polish: polish_diag,
         completed,
         n_collapse,
         n_basins,

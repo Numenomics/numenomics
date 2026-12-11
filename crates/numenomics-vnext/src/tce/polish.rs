@@ -22,21 +22,56 @@ use crate::target::Target;
 use crate::tce::pathfinder::PathfinderResult;
 use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal, StudentTProposal};
 
+use serde::{Deserialize, Serialize};
+
 const POLISH_STREAM_TAG: u64 = 0x504F_4C49_5348;
+
+/// Provenance and quality diagnostics for a certified stratified IS polish readout.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PolishDiagnostics {
+    /// Kish effective sample size of the fresh component-stratified IS batch.
+    pub ess: f64,
+    /// Pareto `k_hat` tail diagnostic of the fresh IS batch.
+    pub k_hat: Option<f64>,
+    /// Number of density evaluations in the stratified IS batch.
+    pub n_is: usize,
+    /// Number of resampled public draws emitted.
+    pub n_draws: usize,
+    /// Number of active mixture components (including the defensive global tail).
+    pub n_components: usize,
+}
 
 /// Result of a certified empirical mixture-IS polish pass.
 #[derive(Clone, Debug)]
 pub struct PolishResult {
-    /// Equally weighted, spatially stratified, Fisher-Yates shuffled posterior draws.
+    /// Equally weighted, spatially stratified, Van-der-Corput ordered posterior draws.
     pub draws: Vec<Vec<f64>>,
     /// Kish effective sample size of the underlying fresh IS batch.
     pub ess: f64,
     /// Pareto `k_hat` tail diagnostic of the fresh IS batch.
     pub k_hat: Option<f64>,
+    /// Number of density evaluations in the fresh IS batch.
+    pub n_is: usize,
+    /// Number of active mixture components in the realized balance-heuristic mixture.
+    pub n_components: usize,
     /// Rao-Blackwellized (full IS batch) posterior mean.
     pub mean: Vec<f64>,
     /// Rao-Blackwellized (full IS batch) posterior marginal variances.
     pub var: Vec<f64>,
+}
+
+impl PolishResult {
+    /// Extract lightweight diagnostics for [`crate::tce::TceOutput::polish`].
+    #[must_use]
+    pub fn diagnostics(&self) -> PolishDiagnostics {
+        PolishDiagnostics {
+            ess: self.ess,
+            k_hat: self.k_hat,
+            n_is: self.n_is,
+            n_draws: self.draws.len(),
+            n_components: self.n_components,
+        }
+    }
 }
 
 /// Hamilton (largest-remainder) integer apportionment of `total` across `weights`.
@@ -124,6 +159,9 @@ fn sq_dist(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// Power-iteration leading eigenvector of a `d x d` symmetric matrix (deterministic).
+///
+/// Stops upon Rayleigh-direction convergence (`1 - |v · v_next| <= f64::EPSILON`),
+/// bounded by an explicit `O(d)` work cap (`(8 * d).min(64)`).
 fn leading_axis(cov: &[f64], d: usize) -> Vec<f64> {
     if d == 0 {
         return Vec::new();
@@ -139,7 +177,8 @@ fn leading_axis(cov: &[f64], d: usize) -> Vec<f64> {
     }
     v[best_i] = 1.0;
     let mut next = vec![0.0_f64; d];
-    for _ in 0..d.saturating_add(4) {
+    let max_iter = d.saturating_mul(8).clamp(1, 64);
+    for _ in 0..max_iter {
         for i in 0..d {
             let mut s = 0.0;
             for j in 0..d {
@@ -151,8 +190,14 @@ fn leading_axis(cov: &[f64], d: usize) -> Vec<f64> {
         if !(norm > 0.0 && norm.is_finite()) {
             break;
         }
+        let mut dot = 0.0;
         for i in 0..d {
-            v[i] = next[i] / norm;
+            let u = next[i] / norm;
+            dot += v[i] * u;
+            v[i] = u;
+        }
+        if (1.0 - dot.abs()) <= f64::EPSILON {
+            break;
         }
     }
     v
@@ -244,9 +289,10 @@ fn fit_defensive_student_mixture(
         centers.push(next_c);
     }
 
-    // Lloyd iterations in whitened space (d + 2 steps).
+    // Convergence-based Lloyd iterations in whitened space, bounded by an O(k * d) work cap.
     let mut assign = vec![0usize; n];
-    for _ in 0..(d + 2) {
+    let max_lloyd = k_max.saturating_mul(d).clamp(1, 64);
+    for _ in 0..max_lloyd {
         let mut changed = false;
         for (i, z) in z_cloud.iter().enumerate() {
             let mut best_c = 0usize;
@@ -397,7 +443,11 @@ where
     }
 
     let fitted = fit_defensive_student_mixture(cloud, basins, contract.alpha)?;
-    let counts = stratified_counts(&fitted.core_weights, n_is);
+    let counts = stratified_counts_with_tail_floor(
+        &fitted.core_weights,
+        n_is,
+        contract.alpha > 0.0 && fitted.core_weights.len() >= 2,
+    );
 
     // Build exact balance-heuristic mixture matching the realized stratified counts.
     let mut active_comps: Vec<Box<dyn Proposal>> = Vec::new();
@@ -519,9 +569,37 @@ where
         draws: resampled,
         ess,
         k_hat,
+        n_is,
+        n_components: active_src.len(),
         mean,
         var,
     })
+}
+
+/// Hamilton apportionment with an optional 1-draw floor on the last (defensive global tail)
+/// component so small `alpha > 0` never loses its tail insurance while keeping
+/// `sum(counts) == total` and exact realized balance-heuristic weights `N_k / N_is`.
+pub fn stratified_counts_with_tail_floor(
+    weights: &[f64],
+    total: usize,
+    reserve_last: bool,
+) -> Vec<usize> {
+    if !reserve_last || weights.len() < 2 || total < 2 {
+        return stratified_counts(weights, total);
+    }
+    let last = weights.len() - 1;
+    let mut counts = stratified_counts(weights, total);
+    if counts[last] == 0
+        && let Some((donor, _)) = counts[..last]
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c >= 2)
+            .max_by_key(|&(_, &c)| c)
+    {
+        counts[donor] -= 1;
+        counts[last] = 1;
+    }
+    counts
 }
 
 #[cfg(test)]
@@ -538,6 +616,9 @@ mod tests {
 
         let c2 = stratified_counts(&[0.333, 0.333, 0.334], 10);
         assert_eq!(c2.iter().sum::<usize>(), 10);
+
+        let c_tail = stratified_counts_with_tail_floor(&[0.99999, 0.00001], 1000, true);
+        assert_eq!(c_tail, vec![999, 1]);
     }
 
     struct Bimodal2D;
