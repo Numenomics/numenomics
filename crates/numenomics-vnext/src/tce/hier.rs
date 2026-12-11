@@ -200,15 +200,19 @@ impl FunnelTransform {
             *m /= nf;
         }
 
-        let mut var = vec![0.0_f64; dim];
-        for d in draws {
+        // Transpose and center draws into contiguous column-major layout `cols[j * n + k]`
+        // so inner loops operate on contiguous slices with zero pointer chasing.
+        let mut cols = vec![0.0_f64; dim * n];
+        for (k, d) in draws.iter().enumerate() {
             for j in 0..dim {
-                let dj = d[j] - mean[j];
-                var[j] += dj * dj;
+                cols[j * n + k] = d[j] - mean[j];
             }
         }
-        for v in &mut var {
-            *v /= (nf - 1.0).max(1.0);
+        let mut var = vec![0.0_f64; dim];
+        for j in 0..dim {
+            let col_j = &cols[j * n..(j + 1) * n];
+            let s2: f64 = col_j.iter().map(|&v| v * v).sum();
+            var[j] = s2 / (nf - 1.0).max(1.0);
         }
 
         // Split `alpha` cleanly across the 3 F-test stages (pairwise scale, location-parent,
@@ -223,53 +227,47 @@ impl FunnelTransform {
         let f_crit = f1_upper_quantile(nf - 2.0, alpha_bonf);
 
         // For each coordinate j, find the strongest statistically significant scale parent s.
-        let mut best_for_child: Vec<Option<(f64, FunnelEdge)>> = vec![None; dim];
-        let mut resid = vec![0.0_f64; n];
-        let mut log_r = vec![0.0_f64; n];
-
-        for j in 0..dim {
+        // Parallelized across `j` via `par_map` (deterministic, WASM-serial with
+        // `--no-default-features`) using exact centered-column sufficient-statistic
+        // identities: `var_r = var[j] - beta * cov_sj` and single-pass shifted `log_r`.
+        let best_for_child: Vec<Option<(f64, FunnelEdge)>> = crate::par::par_map(dim, |j| {
             if var[j] <= 1e-24 {
-                continue;
+                return None;
             }
+            let col_j = &cols[j * n..(j + 1) * n];
+            let mut best: Option<(f64, FunnelEdge)> = None;
             for s in 0..dim {
                 if s == j || var[s] <= 1e-24 {
                     continue;
                 }
-                let mut cov_sj = 0.0_f64;
-                for d in draws {
-                    cov_sj += (d[s] - mean[s]) * (d[j] - mean[j]);
-                }
-                cov_sj /= nf - 1.0;
+                let col_s = &cols[s * n..(s + 1) * n];
+                let cov_sj: f64 = col_s
+                    .iter()
+                    .zip(col_j)
+                    .map(|(&cs, &cj)| cs * cj)
+                    .sum::<f64>()
+                    / (nf - 1.0);
                 let beta = cov_sj / var[s];
                 let intercept = mean[j] - beta * mean[s];
 
-                let mut var_r = 0.0_f64;
-                for (k, d) in draws.iter().enumerate() {
-                    let r = d[j] - (intercept + beta * d[s]);
-                    resid[k] = r;
-                    var_r += r * r;
-                }
-                var_r /= nf - 1.0;
+                let var_r = (var[j] - beta * cov_sj).max(0.0);
                 let v_floor = (var_r / nf).max(1e-30);
+                let y0 = 0.5 * (var_r + v_floor).ln();
 
-                let mut mean_y = 0.0_f64;
-                for k in 0..n {
-                    let y = 0.5 * (resid[k] * resid[k] + v_floor).ln();
-                    log_r[k] = y;
-                    mean_y += y;
+                let mut sum_dy = 0.0_f64;
+                let mut sum_dy2 = 0.0_f64;
+                let mut sum_sy = 0.0_f64;
+                for (&cj, &cs) in col_j.iter().zip(col_s.iter()) {
+                    let r = cj - beta * cs;
+                    let dy = 0.5 * (r * r + v_floor).ln() - y0;
+                    sum_dy += dy;
+                    sum_dy2 += dy * dy;
+                    sum_sy += cs * dy;
                 }
-                mean_y /= nf;
-
-                let mut cov_sy = 0.0_f64;
-                let mut var_y = 0.0_f64;
-                for k in 0..n {
-                    let ds = draws[k][s] - mean[s];
-                    let dy = log_r[k] - mean_y;
-                    cov_sy += ds * dy;
-                    var_y += dy * dy;
-                }
-                cov_sy /= nf - 1.0;
-                var_y /= nf - 1.0;
+                let mean_dy = sum_dy / nf;
+                // Because `col_s` is centered (`sum(cs) == 0`), `sum_k cs * (dy_k - mean_dy) == sum_sy`.
+                let cov_sy = sum_sy / (nf - 1.0);
+                let var_y = (sum_dy2 - nf * mean_dy * mean_dy).max(0.0) / (nf - 1.0);
                 if var_y <= 1e-24 {
                     continue;
                 }
@@ -278,11 +276,9 @@ impl FunnelTransform {
                 let f_stat = (nf - 2.0) * r2 / (1.0 - r2);
                 let a = cov_sy / var[s];
                 if f_stat > f_crit && a.is_finite() && a.abs() > 1e-6 {
-                    let replace = best_for_child[j]
-                        .as_ref()
-                        .is_none_or(|(best_f, _)| f_stat > *best_f);
+                    let replace = best.as_ref().is_none_or(|(best_f, _)| f_stat > *best_f);
                     if replace {
-                        best_for_child[j] = Some((
+                        best = Some((
                             f_stat,
                             FunnelEdge {
                                 child: j,
@@ -297,7 +293,10 @@ impl FunnelTransform {
                     }
                 }
             }
-        }
+            best
+        });
+        let mut resid = vec![0.0_f64; n];
+        let mut log_r = vec![0.0_f64; n];
 
         // Enforce 2-level DAG: if a node is both a strong parent and a child, keep it as a
         // root (since scale hyperparameters are roots of the hierarchical graph).

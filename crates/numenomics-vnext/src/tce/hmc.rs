@@ -193,8 +193,31 @@ impl Metric {
     }
 
     /// Covariance law from centred deviations `y_n` with normalized weights `w_n`.
+    ///
+    /// Exact degrees-of-freedom guard: a symmetric `d x d` covariance matrix has
+    /// `p_cov = d * (d + 1) / 2` free parameters; when `ess_indep < p_cov` (or
+    /// `ess_indep <= d + 1`), dense estimation is rank-deficient/underdetermined, so we
+    /// fall back directly to `O(N d)` diagonal variances without forming `d x d` or
+    /// running `O(d^3)` Cholesky.
     fn from_deviations(devs: &[Vec<f64>], w: &[f64], corr: f64) -> Self {
         let d = devs.first().map_or(0, Vec::len);
+        let ess = 1.0 / w.iter().map(|x| x * x).sum::<f64>();
+        let ess_indep = ess / corr.max(1.0);
+        let p_cov = d.saturating_mul(d + 1) / 2;
+        if ess_indep <= (d + 1) as f64 || ess_indep < p_cov as f64 {
+            let mut diag = vec![0.0; d];
+            for (y, &wi) in devs.iter().zip(w) {
+                for j in 0..d {
+                    diag[j] += wi * y[j] * y[j];
+                }
+            }
+            for v in &mut diag {
+                if !(*v > 0.0 && v.is_finite()) {
+                    *v = 1.0;
+                }
+            }
+            return Self::Diag(diag);
+        }
         let mut cov = vec![0.0; d * d];
         for (y, &wi) in devs.iter().zip(w) {
             for i in 0..d {
@@ -209,13 +232,9 @@ impl Metric {
                 cov[j * d + i] = cov[i * d + j];
             }
         }
-        let ess = 1.0 / w.iter().map(|x| x * x).sum::<f64>();
-        let ess_indep = ess / corr.max(1.0);
-        if ess_indep > (d + 1) as f64 {
-            let mut l = cov.clone();
-            if linalg::cholesky(&mut l, d).is_ok() {
-                return Self::Dense(l);
-            }
+        let mut l = cov.clone();
+        if linalg::cholesky(&mut l, d).is_ok() {
+            return Self::Dense(l);
         }
         Self::Diag(
             (0..d)
