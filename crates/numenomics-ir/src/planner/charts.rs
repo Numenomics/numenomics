@@ -352,11 +352,11 @@ pub fn apply_ratio_chart(
     let b_m = &g.blocks()[g.block_of_slot(spec.log_m_slot).0];
     if !matches!(
         b_d.ty,
-        VarType::Constrained(SupportConstraint::LowerBound(lo)) if lo >= 0.0
+        VarType::Constrained(SupportConstraint::LowerBound(lo)) if lo == 0.0
     ) || b_d.con_dim != 1
     {
         return Err(IrError::PlannerRefused(
-            "ratio chart requires scalar strictly-positive (LowerBound >= 0) d' block".into(),
+            "ratio chart requires scalar LowerBound(0.0) d' block".into(),
         ));
     }
     if !matches!(b_m.ty, VarType::Continuous) || b_m.con_dim != 1 {
@@ -798,6 +798,30 @@ mod tests {
         assert!(
             apply_ratio_chart(&g_unrestricted, &spec_u, &mut Vec::new()).is_err(),
             "ratio chart must refuse unrestricted Continuous d'"
+        );
+
+        // Positive LowerBound(1.0) must also be refused so (0, 1) support is not fabricated.
+        let mut g_lb1 = FactorGraph::new();
+        let dp_1 = g_lb1
+            .add_block(
+                "d_prime",
+                VarType::Constrained(SupportConstraint::LowerBound(1.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        let lm_1 = g_lb1
+            .add_block("log_m", VarType::Continuous, &[], false)
+            .unwrap();
+        let spec_1 = RatioChartSpec {
+            d_prime_slot: g_lb1.blocks()[dp_1.0].con_offset,
+            log_m_slot: g_lb1.blocks()[lm_1.0].con_offset,
+            log_d_prime_name: "log_d_prime".into(),
+            log_meta_d_prime_name: "log_meta_d_prime".into(),
+        };
+        assert!(
+            apply_ratio_chart(&g_lb1, &spec_1, &mut Vec::new()).is_err(),
+            "ratio chart must refuse LowerBound(1.0) d' so support is not expanded"
         );
     }
 
