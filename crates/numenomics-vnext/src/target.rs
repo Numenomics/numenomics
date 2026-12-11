@@ -593,17 +593,20 @@ impl Target for Conditioned<'_> {
 struct TransformScratch {
     ws: TransformWorkspace,
     g_theta: Vec<f64>,
+    x_buf: Vec<f64>,
+    g_x: Vec<f64>,
 }
 
-/// Pulled-back [`Target`] under a frozen diffeomorphism `theta = T(z)`:
-/// `l_tilde(z) = l(T(z)) + log|det DT(z)|`,
-/// `grad_z l_tilde(z) = DT(z)^T grad_theta l(T(z)) + grad_z log|det DT(z)|`.
+/// Pulled-back [`Target`] under a frozen diffeomorphism `theta = T(z)` (optionally
+/// composed with an outer [`crate::tce::hier::FunnelTransform`] `F`: `theta = F(T(z))`):
+/// `l_tilde(z) = l(F(T(z))) + log|det DF(T(z))| + log|det DT(z)|`.
 ///
-/// Evidence `Z` is invariant under `T` by change of variables; output draws in `z`-space
+/// Evidence `Z` is invariant under `F o T` by change of variables; output draws in `z`-space
 /// are pushed forward to `theta`-space via [`Self::push_forward`].
 pub struct TransformedTarget<'a> {
     inner: &'a dyn Target,
     transform: FrozenTransform,
+    funnel: Option<crate::tce::hier::FunnelTransform>,
     pool: Mutex<Vec<TransformScratch>>,
 }
 
@@ -611,6 +614,13 @@ impl core::fmt::Debug for TransformedTarget<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TransformedTarget")
             .field("dim", &self.transform.dim)
+            .field(
+                "funnel_edges",
+                &self
+                    .funnel
+                    .as_ref()
+                    .map_or(0, crate::tce::hier::FunnelTransform::n_edges),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -621,6 +631,22 @@ impl<'a> TransformedTarget<'a> {
         Self {
             inner,
             transform,
+            funnel: None,
+            pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Wrap `inner` with an outer [`crate::tce::hier::FunnelTransform`] `F` composed with
+    /// an inner `FrozenTransform` `T`: `theta = F(T(z))`.
+    pub fn with_funnel(
+        inner: &'a dyn Target,
+        funnel: crate::tce::hier::FunnelTransform,
+        transform: FrozenTransform,
+    ) -> Self {
+        Self {
+            inner,
+            transform,
+            funnel: (funnel.n_edges() > 0).then_some(funnel),
             pool: Mutex::new(Vec::new()),
         }
     }
@@ -630,18 +656,35 @@ impl<'a> TransformedTarget<'a> {
         &self.transform
     }
 
-    /// Push a single `z`-space draw forward to `theta = T(z)`.
-    pub fn push_forward(&self, z: &[f64]) -> Vec<f64> {
-        self.transform.forward(z).0
+    /// Optional outer [`crate::tce::hier::FunnelTransform`] `F`.
+    pub const fn funnel(&self) -> Option<&crate::tce::hier::FunnelTransform> {
+        self.funnel.as_ref()
     }
 
-    /// Push a batch of `z`-space draws forward to `theta = T(z)`.
+    /// Push a single `z`-space draw forward to `theta = F(T(z))`.
+    pub fn push_forward(&self, z: &[f64]) -> Vec<f64> {
+        let u = self.transform.forward(z).0;
+        if let Some(ft) = &self.funnel {
+            let mut x = vec![0.0_f64; u.len()];
+            let _ = ft.forward(&u, &mut x);
+            x
+        } else {
+            u
+        }
+    }
+
+    /// Push a batch of `z`-space draws forward to `theta = F(T(z))`.
     pub fn push_forward_batch(&self, zs: &[Vec<f64>]) -> Vec<Vec<f64>> {
         self.with_scratch(|sc| {
             zs.iter()
                 .map(|z| {
                     let _ = self.transform.forward_into(z, &mut sc.ws);
-                    sc.ws.theta().to_vec()
+                    if let Some(ft) = &self.funnel {
+                        let _ = ft.forward(sc.ws.theta(), &mut sc.x_buf);
+                        sc.x_buf.clone()
+                    } else {
+                        sc.ws.theta().to_vec()
+                    }
                 })
                 .collect()
         })
@@ -656,6 +699,8 @@ impl<'a> TransformedTarget<'a> {
             .unwrap_or_else(|| TransformScratch {
                 ws: TransformWorkspace::new(&self.transform),
                 g_theta: vec![0.0; self.transform.dim],
+                x_buf: vec![0.0; self.transform.dim],
+                g_x: vec![0.0; self.transform.dim],
             });
         let r = f(&mut sc);
         if let Ok(mut p) = self.pool.lock() {
@@ -676,12 +721,20 @@ impl Target for TransformedTarget<'_> {
             return f64::NEG_INFINITY;
         }
         self.with_scratch(|sc| {
-            let log_det = self.transform.forward_into(z, &mut sc.ws);
-            if !log_det.is_finite() || !sc.ws.theta().iter().all(|v| v.is_finite()) {
+            let log_det_t = self.transform.forward_into(z, &mut sc.ws);
+            if !log_det_t.is_finite() || !sc.ws.theta().iter().all(|v| v.is_finite()) {
                 return f64::NEG_INFINITY;
             }
-            let lp = self.inner.log_density(sc.ws.theta());
-            let total = lp + log_det;
+            let (lp, log_det_f) = if let Some(ft) = &self.funnel {
+                let ld_f = ft.forward(sc.ws.theta(), &mut sc.x_buf);
+                if !ld_f.is_finite() || !sc.x_buf.iter().all(|v| v.is_finite()) {
+                    return f64::NEG_INFINITY;
+                }
+                (self.inner.log_density(&sc.x_buf), ld_f)
+            } else {
+                (self.inner.log_density(sc.ws.theta()), 0.0)
+            };
+            let total = lp + log_det_t + log_det_f;
             if lp.is_finite() && total.is_finite() {
                 total
             } else {
@@ -697,18 +750,34 @@ impl Target for TransformedTarget<'_> {
             return f64::NEG_INFINITY;
         }
         self.with_scratch(|sc| {
-            let log_det = self.transform.forward_into(z, &mut sc.ws);
-            if !log_det.is_finite() || !sc.ws.theta().iter().all(|v| v.is_finite()) {
+            let log_det_t = self.transform.forward_into(z, &mut sc.ws);
+            if !log_det_t.is_finite() || !sc.ws.theta().iter().all(|v| v.is_finite()) {
                 grad.fill(0.0);
                 return f64::NEG_INFINITY;
             }
-            let lp = self.inner.log_density_grad(sc.ws.theta(), &mut sc.g_theta);
+            let (lp, log_det_f) = if let Some(ft) = &self.funnel {
+                let ld_f = ft.forward(sc.ws.theta(), &mut sc.x_buf);
+                if !ld_f.is_finite() || !sc.x_buf.iter().all(|v| v.is_finite()) {
+                    grad.fill(0.0);
+                    return f64::NEG_INFINITY;
+                }
+                let lp = self.inner.log_density_grad(&sc.x_buf, &mut sc.g_x);
+                if !lp.is_finite() || !sc.g_x.iter().all(|g| g.is_finite()) {
+                    grad.fill(0.0);
+                    return f64::NEG_INFINITY;
+                }
+                ft.pullback_grad(sc.ws.theta(), &sc.g_x, &mut sc.g_theta);
+                (lp, ld_f)
+            } else {
+                let lp = self.inner.log_density_grad(sc.ws.theta(), &mut sc.g_theta);
+                (lp, 0.0)
+            };
             if !lp.is_finite() || !sc.g_theta.iter().all(|g| g.is_finite()) {
                 grad.fill(0.0);
                 return f64::NEG_INFINITY;
             }
             self.transform.vjp_into(z, &sc.g_theta, grad, &mut sc.ws);
-            let total = lp + log_det;
+            let total = lp + log_det_t + log_det_f;
             if total.is_finite() && grad.iter().all(|g| g.is_finite()) {
                 total
             } else {

@@ -100,12 +100,12 @@ pub fn f1_upper_quantile(df2: f64, alpha_tail: f64) -> f64 {
 }
 
 /// A single child edge $p \to j$ in a 2-level [`FunnelTransform`]:
-/// $x_j = c_j + \beta_j z_p + \exp(a_j (z_p - \bar{x}_p)) z_j$.
+/// $x_j = c_j + \beta_j z_p + \beta_{\mu,j}(z_\mu - \bar{x}_\mu) + \exp(a_j (z_p - \bar{x}_p)) z_j$.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FunnelEdge {
     /// Child coordinate index $j$.
     pub child: usize,
-    /// Root/parent coordinate index $p$.
+    /// Root/parent scale coordinate index $p$.
     pub parent: usize,
     /// Parent sample mean $\bar{x}_p$ (centering point).
     pub parent_mean: f64,
@@ -115,6 +115,9 @@ pub struct FunnelEdge {
     pub linear_slope: f64,
     /// Log-scale funnel slope $a_j$.
     pub log_scale_slope: f64,
+    /// Optional root location parent $(\mu, \beta_\mu, \bar{x}_\mu)$ for 2-parent
+    /// hierarchical blocks $\theta_j \mid \mu, \tau$.
+    pub loc_parent: Option<(usize, f64, f64)>,
 }
 
 /// Exact 2-level triangular diffeomorphism $T : \mathbb{R}^d \to \mathbb{R}^d$
@@ -155,6 +158,9 @@ impl FunnelTransform {
                 && e.parent < dim
                 && e.child != e.parent
                 && !is_child[e.parent]
+                && e.loc_parent.is_none_or(|(mu, bm, mm)| {
+                    mu < dim && mu != e.child && !is_child[mu] && bm.is_finite() && mm.is_finite()
+                })
                 && child_edge[e.child].is_none()
                 && e.parent_mean.is_finite()
                 && e.intercept.is_finite()
@@ -205,9 +211,15 @@ impl FunnelTransform {
             *v /= (nf - 1.0).max(1.0);
         }
 
-        // Exact finite-sample Bonferroni-corrected F(1, n - 2) upper quantile at level alpha.
+        // Split `alpha` cleanly across the 3 F-test stages (pairwise scale, location-parent,
+        // and sibling expansion) so total FWER <= alpha.
+        let alpha_stage1 = alpha / 3.0;
+        let alpha_loc = alpha / 3.0;
+        let alpha_sib = alpha / 3.0;
+
+        // Exact finite-sample Bonferroni-corrected F(1, n - 2) upper quantile at level alpha_stage1.
         let n_pairs = (dim * (dim - 1)).max(1) as f64;
-        let alpha_bonf = (alpha / n_pairs).clamp(1e-12, 0.5);
+        let alpha_bonf = (alpha_stage1 / n_pairs).clamp(1e-12, 0.5);
         let f_crit = f1_upper_quantile(nf - 2.0, alpha_bonf);
 
         // For each coordinate j, find the strongest statistically significant scale parent s.
@@ -279,6 +291,7 @@ impl FunnelTransform {
                                 intercept,
                                 linear_slope: beta,
                                 log_scale_slope: a,
+                                loc_parent: None,
                             },
                         ));
                     }
@@ -300,7 +313,197 @@ impl FunnelTransform {
                 edges.push(e);
             }
         }
-        Self::from_edges(dim, edges)
+        let mut ft = Self::from_edges(dim, edges);
+        // Refine 2-parent hierarchical blocks (mu, log_tau, theta_{1..J}): if a non-child
+        // root `mu` is significantly correlated with the block mean of `parent`'s children
+        // (Bonferroni F-test at level `alpha_loc`), fit 2-predictor OLS of `x_j` on `(x_p, x_mu)`
+        // and re-estimate `log_scale_slope` from the `(x_p, x_mu)`-residualized log-scale.
+        let asis = detect_asis_blocks(dim, draws, &ft, alpha_loc);
+        // S1: Reserve EVERY detected location parent across all blocks BEFORE sibling
+        // expansion so no later block's location parent can ever become a child.
+        let mut reserved_loc_parents = vec![false; dim];
+        for blk in &asis {
+            if let Some(mi) = blk.mu_idx {
+                reserved_loc_parents[mi] = true;
+            }
+        }
+        // S4: Count exact number of eligible sibling-expansion tests across all blocks
+        // with a detected location parent for clean Bonferroni allocation of `alpha_sib`.
+        let n_sib_tests: usize = asis
+            .iter()
+            .filter_map(|blk| blk.mu_idx.map(|mu_idx| (blk.log_tau_idx, mu_idx)))
+            .map(|(p, mu_idx)| {
+                (0..dim)
+                    .filter(|&j| {
+                        j != p
+                            && j != mu_idx
+                            && !reserved_loc_parents[j]
+                            && ft.child_edge[j].is_none()
+                            && var[j] > 1e-24
+                            && !ft.edges.iter().any(|e| {
+                                e.parent == j || e.loc_parent.is_some_and(|(m, _, _)| m == j)
+                            })
+                    })
+                    .count()
+            })
+            .sum();
+        let f_crit_sib = f1_upper_quantile(
+            nf - 2.0,
+            (alpha_sib / n_sib_tests.max(1) as f64).clamp(1e-12, 0.5),
+        );
+        for blk in asis {
+            let Some(mu_idx) = blk.mu_idx else {
+                continue;
+            };
+            let p = blk.log_tau_idx;
+            if ft.child_edge[p].is_some() || ft.child_edge[mu_idx].is_some() {
+                continue;
+            }
+            let c_pm: f64 = draws
+                .iter()
+                .map(|d| (d[p] - mean[p]) * (d[mu_idx] - mean[mu_idx]))
+                .sum::<f64>()
+                / (nf - 1.0);
+            let det = var[p] * var[mu_idx] - c_pm * c_pm;
+            if det <= 1e-24 * var[p] * var[mu_idx] {
+                continue;
+            }
+            for e in &mut ft.edges {
+                if e.parent != p {
+                    continue;
+                }
+                let j = e.child;
+                let cov_pj: f64 = draws
+                    .iter()
+                    .map(|d| (d[p] - mean[p]) * (d[j] - mean[j]))
+                    .sum::<f64>()
+                    / (nf - 1.0);
+                let cov_mj: f64 = draws
+                    .iter()
+                    .map(|d| (d[mu_idx] - mean[mu_idx]) * (d[j] - mean[j]))
+                    .sum::<f64>()
+                    / (nf - 1.0);
+                let beta_p = (var[mu_idx] * cov_pj - c_pm * cov_mj) / det;
+                let beta_mu = (var[p] * cov_mj - c_pm * cov_pj) / det;
+                let intercept = mean[j] - beta_p * mean[p];
+                let mut var_r = 0.0_f64;
+                for (k, d) in draws.iter().enumerate() {
+                    let r =
+                        d[j] - (intercept + beta_p * d[p] + beta_mu * (d[mu_idx] - mean[mu_idx]));
+                    resid[k] = r;
+                    var_r += r * r;
+                }
+                var_r /= nf - 1.0;
+                let v_floor = (var_r / nf).max(1e-30);
+                let mut mean_y = 0.0_f64;
+                for k in 0..n {
+                    let y = 0.5 * (resid[k] * resid[k] + v_floor).ln();
+                    log_r[k] = y;
+                    mean_y += y;
+                }
+                mean_y /= nf;
+                let cov_py: f64 = (0..n)
+                    .map(|k| (draws[k][p] - mean[p]) * (log_r[k] - mean_y))
+                    .sum::<f64>()
+                    / (nf - 1.0);
+                let a = cov_py / var[p];
+                if beta_p.is_finite() && beta_mu.is_finite() && a.is_finite() && a.abs() > 1e-6 {
+                    e.intercept = intercept;
+                    e.linear_slope = beta_p;
+                    e.log_scale_slope = a;
+                    e.loc_parent = Some((mu_idx, beta_mu, mean[mu_idx]));
+                }
+            }
+            // Also check any remaining non-child, non-root coordinates `j` whose
+            // (mu, p)-residualized log-scale is significantly coupled to `p`.
+            let mut extra_edges = Vec::new();
+            for j in 0..dim {
+                if j == p
+                    || j == mu_idx
+                    || reserved_loc_parents[j]
+                    || ft.child_edge[j].is_some()
+                    || var[j] <= 1e-24
+                {
+                    continue;
+                }
+                if ft
+                    .edges
+                    .iter()
+                    .any(|e| e.parent == j || e.loc_parent.is_some_and(|(m, _, _)| m == j))
+                {
+                    continue;
+                }
+                let cov_pj: f64 = draws
+                    .iter()
+                    .map(|d| (d[p] - mean[p]) * (d[j] - mean[j]))
+                    .sum::<f64>()
+                    / (nf - 1.0);
+                let cov_mj: f64 = draws
+                    .iter()
+                    .map(|d| (d[mu_idx] - mean[mu_idx]) * (d[j] - mean[j]))
+                    .sum::<f64>()
+                    / (nf - 1.0);
+                let beta_p = (var[mu_idx] * cov_pj - c_pm * cov_mj) / det;
+                let beta_mu = (var[p] * cov_mj - c_pm * cov_pj) / det;
+                let intercept = mean[j] - beta_p * mean[p];
+                let mut var_r = 0.0_f64;
+                for (k, d) in draws.iter().enumerate() {
+                    let r =
+                        d[j] - (intercept + beta_p * d[p] + beta_mu * (d[mu_idx] - mean[mu_idx]));
+                    resid[k] = r;
+                    var_r += r * r;
+                }
+                var_r /= nf - 1.0;
+                let v_floor = (var_r / nf).max(1e-30);
+                let mut mean_y = 0.0_f64;
+                for k in 0..n {
+                    let y = 0.5 * (resid[k] * resid[k] + v_floor).ln();
+                    log_r[k] = y;
+                    mean_y += y;
+                }
+                mean_y /= nf;
+                let mut cov_py = 0.0_f64;
+                let mut var_y = 0.0_f64;
+                for k in 0..n {
+                    let dp = draws[k][p] - mean[p];
+                    let dy = log_r[k] - mean_y;
+                    cov_py += dp * dy;
+                    var_y += dy * dy;
+                }
+                cov_py /= nf - 1.0;
+                var_y /= nf - 1.0;
+                if var_y <= 1e-24 {
+                    continue;
+                }
+                let r2 = ((cov_py * cov_py) / (var[p] * var_y)).clamp(0.0, 0.999_999);
+                let f_stat = (nf - 2.0) * r2 / (1.0 - r2);
+                let a = cov_py / var[p];
+                if f_stat > f_crit_sib
+                    && beta_p.is_finite()
+                    && beta_mu.is_finite()
+                    && a.is_finite()
+                    && a.abs() > 1e-6
+                {
+                    extra_edges.push(FunnelEdge {
+                        child: j,
+                        parent: p,
+                        parent_mean: mean[p],
+                        intercept,
+                        linear_slope: beta_p,
+                        log_scale_slope: a,
+                        loc_parent: Some((mu_idx, beta_mu, mean[mu_idx])),
+                    });
+                }
+            }
+            for e in extra_edges {
+                let idx = ft.edges.len();
+                ft.child_edge[e.child] = Some(idx);
+                ft.edges.push(e);
+            }
+        }
+        // Revalidate 2-level DAG / triangularity invariant on the final edge set so no
+        // edge's `parent` or `loc_parent` is ever a child of any edge.
+        Self::from_edges(dim, ft.edges)
     }
 
     /// Number of active funnel edges.
@@ -319,7 +522,8 @@ impl FunnelTransform {
             if !scale.is_finite() || scale <= 0.0 {
                 return f64::NEG_INFINITY;
             }
-            x_out[e.child] = e.intercept + e.linear_slope * zp + scale * z[e.child];
+            let loc_shift = e.loc_parent.map_or(0.0, |(mu, bm, mm)| bm * (z[mu] - mm));
+            x_out[e.child] = e.intercept + e.linear_slope * zp + loc_shift + scale * z[e.child];
             log_det += exponent;
         }
         log_det
@@ -332,7 +536,9 @@ impl FunnelTransform {
             let xp = x[e.parent];
             let exponent = -e.log_scale_slope * (xp - e.parent_mean);
             let inv_scale = exponent.exp();
-            z_out[e.child] = inv_scale * (x[e.child] - e.intercept - e.linear_slope * xp);
+            let loc_shift = e.loc_parent.map_or(0.0, |(mu, bm, mm)| bm * (x[mu] - mm));
+            z_out[e.child] =
+                inv_scale * (x[e.child] - e.intercept - e.linear_slope * xp - loc_shift);
         }
     }
 
@@ -348,6 +554,9 @@ impl FunnelTransform {
             grad_z[e.child] = scale * gx_c;
             grad_z[e.parent] += (e.linear_slope + e.log_scale_slope * scale * z[e.child]) * gx_c
                 + e.log_scale_slope;
+            if let Some((mu, bm, _)) = e.loc_parent {
+                grad_z[mu] += bm * gx_c;
+            }
         }
     }
 }
@@ -357,17 +566,42 @@ impl FunnelTransform {
 pub struct FunnelTarget<'a, T: Target + ?Sized> {
     inner: &'a T,
     transform: FunnelTransform,
+    pool: std::sync::Mutex<Vec<(Vec<f64>, Vec<f64>)>>,
 }
 
 impl<'a, T: Target + ?Sized> FunnelTarget<'a, T> {
     /// Wrap `inner` with `transform`.
     pub fn new(inner: &'a T, transform: FunnelTransform) -> Self {
-        Self { inner, transform }
+        Self {
+            inner,
+            transform,
+            pool: std::sync::Mutex::new(Vec::new()),
+        }
     }
 
     /// Access the underlying transform.
     pub fn transform(&self) -> &FunnelTransform {
         &self.transform
+    }
+
+    fn with_scratch<R>(&self, d: usize, f: impl FnOnce(&mut [f64], &mut [f64]) -> R) -> R {
+        let (mut x, mut gx) = self
+            .pool
+            .lock()
+            .ok()
+            .and_then(|mut p| p.pop())
+            .unwrap_or_else(|| (vec![0.0_f64; d], vec![0.0_f64; d]));
+        if x.len() != d {
+            x.resize(d, 0.0);
+        }
+        if gx.len() != d {
+            gx.resize(d, 0.0);
+        }
+        let r = f(&mut x, &mut gx);
+        if let Ok(mut p) = self.pool.lock() {
+            p.push((x, gx));
+        }
+        r
     }
 }
 
@@ -377,35 +611,35 @@ impl<T: Target + ?Sized> Target for FunnelTarget<'_, T> {
     }
 
     fn log_density(&self, z: &[f64]) -> f64 {
-        let mut x = vec![0.0_f64; z.len()];
-        let log_det = self.transform.forward(z, &mut x);
-        if !log_det.is_finite() {
-            return f64::NEG_INFINITY;
-        }
-        let lp = self.inner.log_density(&x);
-        if lp.is_finite() {
-            lp + log_det
-        } else {
-            f64::NEG_INFINITY
-        }
+        self.with_scratch(z.len(), |x, _| {
+            let log_det = self.transform.forward(z, x);
+            if !log_det.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let lp = self.inner.log_density(x);
+            if lp.is_finite() {
+                lp + log_det
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
     }
 
     fn log_density_grad(&self, z: &[f64], grad: &mut [f64]) -> f64 {
-        let d = z.len();
-        let mut x = vec![0.0_f64; d];
-        let log_det = self.transform.forward(z, &mut x);
-        if !log_det.is_finite() {
-            grad.fill(0.0);
-            return f64::NEG_INFINITY;
-        }
-        let mut gx = vec![0.0_f64; d];
-        let lp = self.inner.log_density_grad(&x, &mut gx);
-        if !lp.is_finite() {
-            grad.fill(0.0);
-            return f64::NEG_INFINITY;
-        }
-        self.transform.pullback_grad(z, &gx, grad);
-        lp + log_det
+        self.with_scratch(z.len(), |x, gx| {
+            let log_det = self.transform.forward(z, x);
+            if !log_det.is_finite() {
+                grad.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+            let lp = self.inner.log_density_grad(x, gx);
+            if !lp.is_finite() {
+                grad.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+            self.transform.pullback_grad(z, gx, grad);
+            lp + log_det
+        })
     }
 
     fn normalization(&self) -> NormalizationProvenance {
@@ -544,6 +778,254 @@ where
     }
 }
 
+/// Detected hierarchical ASIS block `(mu_idx, log_tau_idx, theta_indices)` with measured
+/// proposal scale `step_scale` (Gelman–Roberts–Gilks `2.38 / sqrt(d_sub) * sd`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AsisBlock {
+    /// Optional location hyperparameter index (`None` for zero-mean random effects).
+    pub mu_idx: Option<usize>,
+    /// Log-scale hyperparameter index.
+    pub log_tau_idx: usize,
+    /// Child random-effect coordinate indices.
+    pub theta_indices: Vec<usize>,
+    /// Measured proposal scale for `(mu, log_tau)`.
+    pub step_scale: f64,
+    /// Optional `FunnelTransform` when the chain state `z` is in `FunnelTarget` coordinates
+    /// (`x = T(z)`): ASIS proposes in `x`-space and maps back `z' = T^{-1}(x')` with exact
+    /// Jacobian correction `log|det DT(z)| - log|det DT(z')|`.
+    pub funnel: Option<FunnelTransform>,
+}
+
+/// Detect hierarchical ASIS blocks from a fitted [`FunnelTransform`] and pilot/ensemble
+/// draws `draws` using a Bonferroni-corrected `F(1, N - 2)` test at user price `alpha`
+/// (zero magic numbers).
+pub fn detect_asis_blocks(
+    dim: usize,
+    draws: &[Vec<f64>],
+    ft: &FunnelTransform,
+    alpha: f64,
+) -> Vec<AsisBlock> {
+    let n = draws.len();
+    if ft.edges.is_empty() || n < 8 || dim < 2 {
+        return Vec::new();
+    }
+    let nf = n as f64;
+    let mut by_parent: Vec<(usize, Vec<usize>)> = Vec::new();
+    for e in &ft.edges {
+        if let Some((_, children)) = by_parent.iter_mut().find(|(p, _)| *p == e.parent) {
+            children.push(e.child);
+        } else {
+            by_parent.push((e.parent, vec![e.child]));
+        }
+    }
+
+    let mut is_child = vec![false; dim];
+    for e in &ft.edges {
+        if e.child < dim {
+            is_child[e.child] = true;
+        }
+    }
+
+    let mut mean = vec![0.0_f64; dim];
+    for d in draws {
+        if d.len() != dim {
+            return Vec::new();
+        }
+        for j in 0..dim {
+            mean[j] += d[j];
+        }
+    }
+    for m in &mut mean {
+        *m /= nf;
+    }
+    let mut var = vec![0.0_f64; dim];
+    for d in draws {
+        for j in 0..dim {
+            let dj = d[j] - mean[j];
+            var[j] += dj * dj;
+        }
+    }
+    for v in &mut var {
+        *v /= (nf - 1.0).max(1.0);
+    }
+
+    // S4: Allocate Bonferroni alpha across the actual number of eligible location
+    // comparisons (`sum over eligible groups of eligible non-child roots != log_tau_idx`).
+    let n_loc_tests: usize = by_parent
+        .iter()
+        .filter(|(lt, th)| th.len() >= 2 && var[*lt] > 1e-24)
+        .map(|(lt, _)| {
+            (0..dim)
+                .filter(|&r| r != *lt && !is_child[r] && var[r] > 1e-24)
+                .count()
+        })
+        .sum();
+    let f_crit = f1_upper_quantile(
+        nf - 2.0,
+        (alpha / n_loc_tests.max(1) as f64).clamp(1e-12, 0.5),
+    );
+    let mut blocks = Vec::new();
+
+    for (log_tau_idx, theta_indices) in by_parent {
+        if theta_indices.len() < 2 || var[log_tau_idx] <= 1e-24 {
+            continue;
+        }
+        // Group mean across children to test for a shared location hyperparameter `mu`.
+        let mut bar_theta = vec![0.0_f64; n];
+        let mut mean_bar = 0.0_f64;
+        let k_f = theta_indices.len() as f64;
+        for (k, d) in draws.iter().enumerate() {
+            let b = theta_indices.iter().map(|&j| d[j]).sum::<f64>() / k_f;
+            bar_theta[k] = b;
+            mean_bar += b;
+        }
+        mean_bar /= nf;
+        let var_bar = bar_theta
+            .iter()
+            .map(|&b| (b - mean_bar) * (b - mean_bar))
+            .sum::<f64>()
+            / (nf - 1.0);
+
+        let mut best_mu: Option<(f64, usize)> = None;
+        if var_bar > 1e-24 {
+            for r in 0..dim {
+                if r == log_tau_idx || is_child[r] || var[r] <= 1e-24 {
+                    continue;
+                }
+                let cov: f64 = draws
+                    .iter()
+                    .zip(bar_theta.iter())
+                    .map(|(d, &b)| (d[r] - mean[r]) * (b - mean_bar))
+                    .sum::<f64>()
+                    / (nf - 1.0);
+                let r2 = ((cov * cov) / (var[r] * var_bar)).clamp(0.0, 0.999_999);
+                let f_stat = (nf - 2.0) * r2 / (1.0 - r2);
+                if f_stat > f_crit && best_mu.is_none_or(|(bf, _)| f_stat > bf) {
+                    best_mu = Some((f_stat, r));
+                }
+            }
+        }
+
+        let mu_idx = best_mu.map(|(_, r)| r);
+        let sd_lt = var[log_tau_idx].sqrt();
+        // Gelman-Roberts-Gilks optimal RWM scaling: 2.38 / sqrt(d_sub) * sd.
+        let step_scale = if let Some(mi) = mu_idx {
+            let sd_mu = var[mi].sqrt();
+            (2.38 / std::f64::consts::SQRT_2) * sd_lt.max(sd_mu).max(1e-4)
+        } else {
+            2.38 * sd_lt.max(1e-4)
+        };
+        blocks.push(AsisBlock {
+            mu_idx,
+            log_tau_idx,
+            theta_indices,
+            step_scale,
+            funnel: None,
+        });
+    }
+    blocks
+}
+
+/// Exact Yu & Meng (2011) ASIS interweaving step that also maintains `(lp, grad)` in sync
+/// with `state` for HMC/NUTS chains, supporting both location-scale `(mu, log_tau)` and
+/// scale-only `(None, log_tau)` hierarchical blocks, optionally pushed through a
+/// [`FunnelTransform`] `x = T(z)` with exact Jacobian correction.
+#[allow(clippy::too_many_arguments)]
+pub fn asis_interweave_step_grad<F>(
+    target: &F,
+    state: &mut [f64],
+    lp: &mut f64,
+    grad: &mut [f64],
+    mu_idx: Option<usize>,
+    log_tau_idx: usize,
+    theta_indices: &[usize],
+    step_scale: f64,
+    funnel: Option<&FunnelTransform>,
+    rng: &mut Substream,
+) -> bool
+where
+    F: Target + ?Sized,
+{
+    let d = state.len();
+    if !lp.is_finite() {
+        return false;
+    }
+    let (x_cur, log_det_cur) = if let Some(ft) = funnel {
+        let mut x = vec![0.0_f64; d];
+        let ld = ft.forward(state, &mut x);
+        if !ld.is_finite() {
+            return false;
+        }
+        (x, ld)
+    } else {
+        (state.to_vec(), 0.0)
+    };
+
+    let j_cnt = theta_indices.len() as f64;
+    let mu = mu_idx.map_or(0.0, |i| x_cur[i]);
+    let lt = x_cur[log_tau_idx];
+    let tau = lt.exp();
+    if !tau.is_finite() || tau <= 0.0 {
+        return false;
+    }
+
+    let z_tilde: Vec<f64> = theta_indices
+        .iter()
+        .map(|&idx| (x_cur[idx] - mu) / tau)
+        .collect();
+
+    let z = crate::sampling::std_normal_vec(rng, 2);
+    let mu_prop = if mu_idx.is_some() {
+        mu + step_scale * z[0]
+    } else {
+        0.0
+    };
+    let lt_prop = lt + step_scale * z[1];
+    let tau_prop = lt_prop.exp();
+    if !tau_prop.is_finite() || tau_prop <= 0.0 {
+        return false;
+    }
+
+    let mut x_prop = x_cur;
+    if let Some(mi) = mu_idx {
+        x_prop[mi] = mu_prop;
+    }
+    x_prop[log_tau_idx] = lt_prop;
+    for (&idx, &zt) in theta_indices.iter().zip(z_tilde.iter()) {
+        x_prop[idx] = mu_prop + tau_prop * zt;
+    }
+
+    let (z_prop, log_det_prop) = if let Some(ft) = funnel {
+        let mut zp = vec![0.0_f64; d];
+        ft.inverse(&x_prop, &mut zp);
+        let mut x_rt = vec![0.0_f64; d];
+        let ld = ft.forward(&zp, &mut x_rt);
+        if !ld.is_finite() || !zp.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        (zp, ld)
+    } else {
+        (x_prop, 0.0)
+    };
+
+    let mut g_prop = vec![0.0_f64; d];
+    let lp_prop = target.log_density_grad(&z_prop, &mut g_prop);
+    if !lp_prop.is_finite() || !g_prop.iter().all(|g| g.is_finite()) {
+        return false;
+    }
+
+    let log_acc = (lp_prop - log_det_prop) - (*lp - log_det_cur) + j_cnt * (lt_prop - lt);
+    let u = ((rng.next_u64() >> 11) as f64) / ((1_u64 << 53) as f64);
+    if log_acc >= 0.0 || u < log_acc.exp() {
+        state.copy_from_slice(&z_prop);
+        *lp = lp_prop;
+        grad.copy_from_slice(&g_prop);
+        true
+    } else {
+        false
+    }
+}
+
 /// Exact unit-Jacobian involutive Metropolis–Hastings move $x' = S(x)$ where $S^2 = I$
 /// and $|\det DS(x)| = 1$ (e.g. BNN hidden-unit sign flip or neuron permutation).
 ///
@@ -597,6 +1079,7 @@ mod tests {
                     intercept: 0.2,
                     linear_slope: 0.7,
                     log_scale_slope: 1.0,
+                    loc_parent: None,
                 },
                 FunnelEdge {
                     child: 2,
@@ -605,6 +1088,7 @@ mod tests {
                     intercept: -0.1,
                     linear_slope: -0.3,
                     log_scale_slope: 0.8,
+                    loc_parent: Some((3, 0.9, 0.1)),
                 },
             ],
         );
@@ -767,5 +1251,85 @@ mod tests {
             "expected unclipped steep slope > 1.0, got {}",
             e2.log_scale_slope
         );
+    }
+
+    /// Sol Loop R1 S1 regression: 2-block hierarchical model where sibling expansion in an
+    /// earlier block could otherwise turn a later block's location parent into a child,
+    /// breaking triangularity (`inverse(forward(z)) != z` and analytic vs FD gradient).
+    #[test]
+    fn two_block_sibling_expansion_preserves_triangularity_and_exact_grad() {
+        for seed in 0..250 {
+            let mut rng = Substream::new(seed, PhaseDomain::Production, 0, 0);
+            let mut draws = Vec::with_capacity(400);
+            for _ in 0..400 {
+                let z = crate::sampling::std_normal_vec(&mut rng, 8);
+                let ma = 3.0 * z[0];
+                let a = 0.8 * z[1];
+                let mb = ma + 0.3 * a.exp() * z[4];
+                let b = 0.8 * z[5];
+                draws.push(vec![
+                    ma,
+                    a,
+                    ma + a.exp() * z[2],
+                    ma + a.exp() * z[3],
+                    mb,
+                    b,
+                    mb + b.exp() * z[6],
+                    mb + b.exp() * z[7],
+                ]);
+            }
+            let ft = FunnelTransform::fit_from_draws(8, &draws, 0.05);
+            for e in &ft.edges {
+                assert!(
+                    !ft.edges.iter().any(|f| f.child == e.parent),
+                    "seed {seed}: scale parent {} is also a child: {:?}",
+                    e.parent,
+                    ft.edges
+                );
+                if let Some((mu, _, _)) = e.loc_parent {
+                    assert!(
+                        !ft.edges.iter().any(|f| f.child == mu),
+                        "seed {seed}: loc parent {mu} is also a child: {:?}",
+                        ft.edges
+                    );
+                }
+            }
+            let z = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8];
+            let mut x = [0.0; 8];
+            let mut rt = [0.0; 8];
+            let ld = ft.forward(&z, &mut x);
+            assert!(ld.is_finite());
+            ft.inverse(&x, &mut rt);
+            for i in 0..8 {
+                assert!(
+                    (z[i] - rt[i]).abs() < 1e-10,
+                    "seed {seed} coord {i}: roundtrip mismatch {} vs {}",
+                    z[i],
+                    rt[i]
+                );
+            }
+            let gx: Vec<f64> = x.iter().map(|v| -v).collect();
+            let mut g = [0.0; 8];
+            ft.pullback_grad(&z, &gx, &mut g);
+            let lp = |u: &[f64]| {
+                let mut v = [0.0; 8];
+                let l = ft.forward(u, &mut v);
+                -0.5 * v.iter().map(|y| y * y).sum::<f64>() + l
+            };
+            let eps = 1e-6;
+            for i in 0..8 {
+                let mut zp = z;
+                let mut zm = z;
+                zp[i] += eps;
+                zm[i] -= eps;
+                let fd = (lp(&zp) - lp(&zm)) / (2.0 * eps);
+                assert!(
+                    (g[i] - fd).abs() < 1e-6,
+                    "seed {seed} coord {i}: analytic {} != fd {}",
+                    g[i],
+                    fd
+                );
+            }
+        }
     }
 }
