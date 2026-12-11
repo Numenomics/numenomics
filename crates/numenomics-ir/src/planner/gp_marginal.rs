@@ -380,16 +380,29 @@ impl GpMarginalModel {
         let mut l_c = self.build_cov(alpha, ell, sigma);
         linalg::cholesky_f64(&mut l_c, n)?;
 
-        // Pivoted Cholesky of K (complete diagonal pivoting) preserves exact zero eigenvalues
-        // for duplicate inputs while keeping arbitrarily small positive variance directions.
-        let mut l_k = vec![0.0; n * n];
-        let mut diag: Vec<f64> = (0..n).map(|i| k_mat[i * n + i]).collect();
-        let mut perm: Vec<usize> = (0..n).collect();
+        // Deduplicate exact coincident inputs (dist == 0) before pivoted Cholesky so duplicate
+        // rows never enter factorization and remain bitwise identical throughout sampling.
+        let mut unique_idx: Vec<usize> = Vec::with_capacity(n);
+        let mut rep: Vec<usize> = Vec::with_capacity(n);
+        for i in 0..n {
+            if let Some(u) = unique_idx.iter().position(|&j| self.dist(i, j) == 0.0) {
+                rep.push(u);
+            } else {
+                rep.push(unique_idx.len());
+                unique_idx.push(i);
+            }
+        }
+        let m = unique_idx.len();
+        let mut l_u = vec![0.0; m * m];
+        let mut diag: Vec<f64> = (0..m)
+            .map(|u| k_mat[unique_idx[u] * n + unique_idx[u]])
+            .collect();
+        let mut perm: Vec<usize> = (0..m).collect();
         let mut rank = 0;
-        for r in 0..n {
+        for r in 0..m {
             let mut best_k = r;
             let mut best_d = diag[perm[r]];
-            for k in (r + 1)..n {
+            for k in (r + 1)..m {
                 let d = diag[perm[k]];
                 if d > best_d {
                     best_d = d;
@@ -402,37 +415,33 @@ impl GpMarginalModel {
             perm.swap(r, best_k);
             let piv = perm[r];
             let l_rr = best_d.sqrt();
-            l_k[piv * n + r] = l_rr;
-            for k in (r + 1)..n {
-                let i = perm[k];
-                if self.dist(i, piv) == 0.0 {
-                    // Exact duplicate input: share identical Cholesky row and zero residual.
-                    for s in 0..=r {
-                        l_k[i * n + s] = l_k[piv * n + s];
-                    }
-                    diag[i] = 0.0;
-                } else {
-                    let mut dot = 0.0;
-                    for s in 0..r {
-                        dot += l_k[piv * n + s] * l_k[i * n + s];
-                    }
-                    let l_ir = (k_mat[i * n + piv] - dot) / l_rr;
-                    l_k[i * n + r] = l_ir;
-                    diag[i] -= l_ir * l_ir;
+            l_u[piv * m + r] = l_rr;
+            let piv_orig = unique_idx[piv];
+            for k in (r + 1)..m {
+                let u = perm[k];
+                let mut dot = 0.0;
+                for s in 0..r {
+                    dot += l_u[piv * m + s] * l_u[u * m + s];
                 }
+                let l_ur = (k_mat[unique_idx[u] * n + piv_orig] - dot) / l_rr;
+                l_u[u * m + r] = l_ur;
+                diag[u] -= l_ur * l_ur;
             }
             rank = r + 1;
         }
 
         let z_prior: Vec<f64> = (0..rank).map(|_| rng.normal_f64()).collect();
-        let mut f_prior = vec![0.0; n];
-        for i in 0..n {
-            let mut s = mean.map_or(0.0, |m| m[i]);
+        let mut f_prior_u = vec![0.0; m];
+        for u in 0..m {
+            let mut s = 0.0;
             for r in 0..rank {
-                s += l_k[i * n + r] * z_prior[r];
+                s += l_u[u * m + r] * z_prior[r];
             }
-            f_prior[i] = s;
+            f_prior_u[u] = s;
         }
+        let f_prior: Vec<f64> = (0..n)
+            .map(|i| mean.map_or(0.0, |mu| mu[i]) + f_prior_u[rep[i]])
+            .collect();
 
         // Matheron's rule: f_cond = f_prior + K (K + sigma^2 I)^{-1} (y - f_prior - eps).
         let mut w: Vec<f64> = (0..n)
@@ -1346,6 +1355,37 @@ mod tests {
             var_diff > 1e-16 && var_diff < 2e-15,
             "expected Var(f[0]-f[1]) ~ 4.44e-16, got {var_diff:e}"
         );
+
+        // Sol R3 regression: duplicate rows with nearby tiny-pivot points must stay identical.
+        let dup_model = GpMarginalModel::new(
+            vec![
+                0.0,
+                0.0,
+                5.796_274_453_978_118e-8,
+                1.550_182_126_842_834_2e-8,
+                1.785_098_495_197_078e-8,
+            ],
+            1,
+            vec![0.0; 5],
+            GpKernel::SquaredExponential,
+        )
+        .unwrap();
+        let mut rng_dup = Substream::new(
+            0x55_u64,
+            numenomics_core::rng::PhaseDomain::Production,
+            1,
+            0,
+        );
+        for _ in 0..16 {
+            let f = dup_model
+                .back_sample(None, 1.360_326_912_427_732_8, 1.0, 1e-5, &mut rng_dup)
+                .unwrap();
+            assert_eq!(
+                f[0], f[1],
+                "duplicate inputs diverged: f[0]={}, f[1]={}",
+                f[0], f[1]
+            );
+        }
     }
 
     #[test]
