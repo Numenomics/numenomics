@@ -936,7 +936,8 @@ fn motorcycle_graph(inp: &MotorcycleInput) -> FactorGraph {
         for k in 0..inp.m_g {
             lv = lv + Expr::c(inp.phi_g[r * inp.m_g + k]) * sg_exprs[k].clone() * graph.var(z_g, k);
         }
-        args.push(lv);
+        // PerRowLogVariance expects log(sigma^2) = 2 * log_sig.
+        args.push(lv * Expr::c(2.0));
     }
 
     let spec = LinearGaussianSpec {

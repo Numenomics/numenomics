@@ -378,3 +378,120 @@ fn non_centered_motorcycle_hsgp_via_sampler_b_pooled_nuts() {
     assert!(res.diagnostics.n_evals > 0, "expected n_evals > 0");
     assert_eq!(res.full_draws[0].len(), graph.dim());
 }
+
+#[test]
+fn heteroscedastic_per_row_log_variance_recovers_log_sigma_intercept() {
+    let (n, pf, pg) = (60, 6, 4);
+    let mu_g_true = -1.2;
+    let mut df = vec![0.0; n * pf];
+    let mut dg = vec![0.0; n * pg];
+    let mut g = rng(42);
+    let mut y = vec![0.0; n];
+    for r in 0..n {
+        let x = -1.0 + 2.0 * (r as f64 + 0.5) / n as f64;
+        for k in 0..pf {
+            df[r * pf + k] = (k as f64 * std::f64::consts::PI * x).cos();
+        }
+        for k in 0..pg {
+            dg[r * pg + k] = (k as f64 * std::f64::consts::PI * x).cos() * 0.25;
+        }
+        let lsig = mu_g_true + 0.3 * x;
+        y[r] = 0.8 * (-1.5 * x * x).exp() + lsig.exp() * g.normal_f64();
+    }
+    let mut graph = FactorGraph::new();
+    let mu_g = graph
+        .add_block("mu_g", VarType::Continuous, &[], false)
+        .unwrap();
+    let f = graph
+        .add_block("f", VarType::Continuous, &[pf], false)
+        .unwrap();
+    let zg = graph
+        .add_block("z_g", VarType::Continuous, &[pg], true)
+        .unwrap();
+    graph
+        .add_factor(
+            "mu_g_prior",
+            FactorKind::Normal,
+            &[graph.var(mu_g, 0), Expr::c(-1.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    for k in 0..pf {
+        graph
+            .add_factor(
+                format!("f_prior[{k}]"),
+                FactorKind::StdNormal,
+                &[graph.var(f, k)],
+            )
+            .unwrap();
+    }
+    for k in 0..pg {
+        graph
+            .add_factor(
+                format!("zg_prior[{k}]"),
+                FactorKind::StdNormal,
+                &[graph.var(zg, k)],
+            )
+            .unwrap();
+    }
+    let mut args: Vec<Expr> = (0..pf).map(|k| graph.var(f, k)).collect();
+    for r in 0..n {
+        let lsig = (0..pg).fold(graph.var(mu_g, 0), |acc, k| {
+            acc + Expr::c(dg[r * pg + k]) * graph.var(zg, k)
+        });
+        // PerRowLogVariance expects log(sigma^2) = 2 * log(sigma).
+        args.push(lsig * Expr::c(2.0));
+    }
+    let spec = LinearGaussianSpec {
+        y: y.clone(),
+        design: df.clone(),
+        n,
+        p: pf,
+        offset: OffsetKind::None,
+        noise: NoiseKind::PerRowLogVariance,
+        hoisted: None,
+    };
+    graph
+        .add_factor("y", FactorKind::LinearGaussian(Box::new(spec)), &args)
+        .unwrap();
+
+    // Verify graph log-density matches -0.5 * ((y - f) / exp(lsig))^2 - lsig - 0.5 ln(2 pi).
+    let probe = vec![0.1; graph.dim()];
+    let got_lp = graph.eval_log_density(&probe).unwrap();
+    let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    let mut expected_lp = -0.5 * (probe[0] + 1.0).powi(2) - half_ln_2pi;
+    for k in 0..(pf + pg) {
+        expected_lp += -0.5 * probe[1 + k].powi(2) - half_ln_2pi;
+    }
+    for r in 0..n {
+        let mut f_r = 0.0;
+        for k in 0..pf {
+            f_r += df[r * pf + k] * probe[1 + k];
+        }
+        let mut lsig = probe[0];
+        for k in 0..pg {
+            lsig += dg[r * pg + k] * probe[1 + pf + k];
+        }
+        let sig = lsig.exp();
+        expected_lp += -0.5 * ((y[r] - f_r) / sig).powi(2) - lsig - half_ln_2pi;
+    }
+    assert!(
+        (got_lp - expected_lp).abs() < 1e-10,
+        "log-density mismatch: got {got_lp}, expected {expected_lp}"
+    );
+
+    let c = contract(11);
+    let input = ModelInput::from_graph(&graph, c.memory_bytes).unwrap();
+    let hw = hardware();
+    let dec = dispatch(&input, &hw, &c);
+    assert_eq!(dec.route, Route::IltCsir(IltSampler::B), "{dec:?}");
+    let out = infer(&input, &hw, &c).unwrap();
+    let res = out.result();
+    let rhat = res.diagnostics.rhat.unwrap();
+    assert!(rhat < 1.05, "R-hat {rhat}");
+    let mu_col: Vec<f64> = res.full_draws.iter().map(|x| x[0]).collect();
+    let (mu_mean, _) = mean_sd(&mu_col);
+    assert!(
+        (-1.8..-0.6).contains(&mu_mean),
+        "mu_g mean {mu_mean} should recover ~{mu_g_true} (not 2x)"
+    );
+}
