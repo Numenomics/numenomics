@@ -151,6 +151,7 @@ fn run_subprocess_with_timeout(
                 mean_err: None,
                 sd_err: None,
                 sliced_w1: None,
+                draws: None,
                 status: format!("spawn_error:{e}"),
             };
         }
@@ -183,6 +184,7 @@ fn run_subprocess_with_timeout(
                     mean_err: None,
                     sd_err: None,
                     sliced_w1: None,
+                    draws: None,
                     status: format!("worker_failed:{}", status),
                 };
             }
@@ -206,6 +208,7 @@ fn run_subprocess_with_timeout(
                         mean_err: None,
                         sd_err: None,
                         sliced_w1: None,
+                        draws: None,
                         status: "timeout".to_string(),
                     };
                 }
@@ -228,6 +231,7 @@ fn run_subprocess_with_timeout(
                     mean_err: None,
                     sd_err: None,
                     sliced_w1: None,
+                    draws: None,
                     status: format!("wait_error:{e}"),
                 };
             }

@@ -274,6 +274,7 @@ pub fn run_method(target: &Arc<dyn EvalTarget>, method: &str, seed: u64) -> Eval
             mean_err: None,
             sd_err: None,
             sliced_w1: None,
+            draws: None,
             status: "unknown_method".to_string(),
         },
     }
@@ -327,6 +328,7 @@ fn run_cascade_vnext(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
                 mean_err,
                 sd_err,
                 sliced_w1,
+                draws: Some(res.draws.len()),
                 status,
             }
         }
@@ -346,6 +348,7 @@ fn run_cascade_vnext(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
             mean_err: None,
             sd_err: None,
             sliced_w1: None,
+            draws: None,
             status: format!("error:{e}"),
         },
     }
@@ -391,6 +394,7 @@ fn run_nuts_variant(
                 mean_err: None,
                 sd_err: None,
                 sliced_w1: None,
+                draws: None,
                 status: format!("error:{e}"),
             };
         }
@@ -441,6 +445,7 @@ fn run_nuts_variant(
                 mean_err,
                 sd_err,
                 sliced_w1,
+                draws: Some(pooled.len()),
                 status,
             }
         }
@@ -460,6 +465,7 @@ fn run_nuts_variant(
             mean_err: None,
             sd_err: None,
             sliced_w1: None,
+            draws: None,
             status: format!("error:{e}"),
         },
     }
@@ -496,6 +502,7 @@ fn run_multipathfinder(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
                         mean_err,
                         sd_err,
                         sliced_w1,
+                        draws: Some(resampled.len()),
                         status,
                     }
                 }
@@ -515,6 +522,7 @@ fn run_multipathfinder(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
                     mean_err: None,
                     sd_err: None,
                     sliced_w1: None,
+                    draws: None,
                     status: "failed".to_string(),
                 },
             }
@@ -535,6 +543,7 @@ fn run_multipathfinder(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
             mean_err: None,
             sd_err: None,
             sliced_w1: None,
+            draws: None,
             status: format!("error:{e}"),
         },
     }
@@ -558,6 +567,7 @@ fn run_tailflow_sbi(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
             mean_err: None,
             sd_err: None,
             sliced_w1: None,
+            draws: None,
             status: "no_simulator".to_string(),
         };
     };
@@ -597,6 +607,7 @@ fn run_tailflow_sbi(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
                 mean_err,
                 sd_err,
                 sliced_w1,
+                draws: Some(sbi.draws.len()),
                 status,
             }
         }
@@ -616,6 +627,7 @@ fn run_tailflow_sbi(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
             mean_err: None,
             sd_err: None,
             sliced_w1: None,
+            draws: None,
             status: format!("error:{e}"),
         },
     }

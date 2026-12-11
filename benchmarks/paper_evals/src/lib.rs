@@ -112,6 +112,9 @@ pub struct EvalRecord {
     pub mean_err: Option<f64>,
     pub sd_err: Option<f64>,
     pub sliced_w1: Option<f64>,
+    /// Observed draw count. A worker that never returned has no observation.
+    #[serde(default)]
+    pub draws: Option<usize>,
     pub status: String,
 }
 
