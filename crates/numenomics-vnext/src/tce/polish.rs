@@ -12,11 +12,14 @@
 //! Every threshold and parameter is derived from `UserContract` (`epsilon`, `alpha`,
 //! `budget_evals`), dimension `d`, or measured sample statistics — zero magic numbers.
 
-use numenomics_core::rng::PhaseDomain;
+use numenomics_core::rng::{PhaseDomain, Substream};
 
 use crate::laws::UserContract;
-use crate::linalg::{cholesky, solve_lower};
-use crate::num::{kish_ess, normalize_log_weights, van_der_corput, weighted_mean_var};
+use crate::linalg::{cholesky, mul_lower, solve_lower};
+use crate::num::{
+    gamma_p, kish_ess, lgamma, norm_quantile, normalize_log_weights, van_der_corput,
+    weighted_mean_var,
+};
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::pathfinder::PathfinderResult;
@@ -158,6 +161,157 @@ fn sq_dist(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
 }
 
+/// Deterministic `k`-th prime (0-indexed: 2, 3, 5, 7, ...).
+fn nth_prime(k: usize) -> usize {
+    let mut primes = Vec::with_capacity(k + 1);
+    let mut cand = 2usize;
+    while primes.len() <= k {
+        if primes
+            .iter()
+            .take_while(|&&p| p * p <= cand)
+            .all(|&p| !cand.is_multiple_of(p))
+        {
+            primes.push(cand);
+        }
+        cand += 1;
+    }
+    primes[k]
+}
+
+/// Base-`base` radical-inverse (Halton) coordinate in `[0, 1)` for 1-based index `idx`.
+fn halton_value(mut idx: usize, base: usize) -> f64 {
+    let mut f = 1.0_f64;
+    let mut r = 0.0_f64;
+    let b = base as f64;
+    while idx > 0 {
+        f /= b;
+        r += f * (idx % base) as f64;
+        idx /= base;
+    }
+    r
+}
+
+/// Exact inverse CDF of `chi^2_nu / nu` at `p in (0, 1)`.
+///
+/// Uses closed forms for `nu = 1` (squared normal) and `nu = 2` (exponential), and
+/// safeguarded Newton-Raphson + bisection on `gamma_p(nu/2, nu*x/2) = p` otherwise,
+/// preserving exact marginal `t_nu` distribution under Cranley-Patterson RQMC shifts.
+pub fn chi2_over_nu_quantile(p: f64, nu: f64) -> f64 {
+    let p = p.clamp(f64::EPSILON, 1.0 - f64::EPSILON);
+    if (nu - 1.0).abs() <= f64::EPSILON {
+        let z = norm_quantile(0.5 + 0.5 * p);
+        return (z * z).max(f64::MIN_POSITIVE);
+    }
+    if (nu - 2.0).abs() <= f64::EPSILON {
+        return (-(1.0 - p).ln()).max(f64::MIN_POSITIVE);
+    }
+    let a = 0.5 * nu;
+    let gln = lgamma(a);
+    let z = norm_quantile(p);
+    let wh = 1.0 - 1.0 / (9.0 * a) + z / (9.0 * a).sqrt();
+    let mut y = (a * wh.max(0.05).powi(3)).max(f64::MIN_POSITIVE);
+
+    let mut lo = y;
+    while gamma_p(a, lo) > p && lo > f64::MIN_POSITIVE * 16.0 {
+        lo *= 0.5;
+    }
+    let mut hi = y.max(lo * 2.0);
+    while gamma_p(a, hi) < p && hi < 1e100 {
+        hi *= 2.0;
+    }
+    y = y.clamp(lo, hi);
+
+    for _ in 0..48 {
+        let f = gamma_p(a, y) - p;
+        if f.abs() <= 1e-13 {
+            break;
+        }
+        if f < 0.0 {
+            lo = y;
+        } else {
+            hi = y;
+        }
+        let log_pdf = (a - 1.0) * y.ln() - y - gln;
+        let step = if log_pdf > -700.0 {
+            f / log_pdf.exp()
+        } else {
+            0.0
+        };
+        let cand = y - step;
+        y = if cand > lo && cand < hi && cand.is_finite() {
+            cand
+        } else {
+            f64::midpoint(lo, hi)
+        };
+        if (hi - lo) <= 1e-13 * y.max(1e-300) {
+            break;
+        }
+    }
+    (2.0 * y / nu).max(f64::MIN_POSITIVE)
+}
+
+/// Draw one Cranley-Patterson randomized Halton sample from `StudentTProposal` `comp`.
+///
+/// For any fixed `idx` and `shift ~ Uniform[0, 1)^{d+1}`, the shifted point
+/// `(halton(idx+1) + shift) mod 1` is marginally `Uniform[0, 1)^{d+1}`, so the
+/// transformed variate has the **exact** marginal distribution `comp` (F-11 unbiased).
+fn rqmc_student_t_sample(
+    comp: &StudentTProposal,
+    idx: usize,
+    shift: &[f64],
+    primes: &[usize],
+) -> Vec<f64> {
+    let d = comp.core.mean.len();
+    let mut z = Vec::with_capacity(d);
+    for j in 0..d {
+        let u = (halton_value(idx + 1, primes[j]) + shift[j])
+            .fract()
+            .clamp(f64::EPSILON, 1.0 - f64::EPSILON);
+        z.push(norm_quantile(u));
+    }
+    let u_rad = (halton_value(idx + 1, primes[d]) + shift[d])
+        .fract()
+        .clamp(f64::EPSILON, 1.0 - f64::EPSILON);
+    let s = 1.0 / chi2_over_nu_quantile(u_rad, comp.nu).sqrt();
+    let lz = mul_lower(&comp.core.chol, d, &z);
+    comp.core
+        .mean
+        .iter()
+        .zip(lz)
+        .map(|(m, v)| m + s * v)
+        .collect()
+}
+
+/// Scale-invariant Hill tail-index estimator on whitened radial norms `||z_i||_2`,
+/// clamped to `[1.0, 3.0]` (Cauchy `nu = 1` up to finite-variance boundary `nu = 3`).
+pub fn estimate_tail_nu(z_cloud: &[Vec<f64>]) -> f64 {
+    let mut norms: Vec<f64> = z_cloud
+        .iter()
+        .map(|z| z.iter().map(|v| v * v).sum::<f64>().sqrt())
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .collect();
+    let n = norms.len();
+    if n < 4 {
+        return 3.0;
+    }
+    norms.sort_by(|a, b| b.total_cmp(a));
+    let m = (n as f64).sqrt().floor() as usize;
+    let m = m.clamp(2, n - 1);
+    let r_thresh = norms[m];
+    if !(r_thresh > 0.0) {
+        return 3.0;
+    }
+    let hill_inv: f64 = norms[..m]
+        .iter()
+        .map(|&r| (r / r_thresh).ln().max(0.0))
+        .sum::<f64>()
+        / m as f64;
+    if !(hill_inv > 0.0 && hill_inv.is_finite()) {
+        return 3.0;
+    }
+    (1.0 / hill_inv).clamp(1.0, 3.0)
+}
+
 /// Power-iteration leading eigenvector of a `d x d` symmetric matrix (deterministic).
 ///
 /// Stops upon Rayleigh-direction convergence (`1 - |v · v_next| <= f64::EPSILON`),
@@ -237,7 +391,7 @@ fn fit_defensive_student_mixture(
     let z_cloud: Vec<Vec<f64>> = cloud.iter().map(|x| whiten(x)).collect();
 
     let n_basins = basins.map_or(0, <[PathfinderResult]>::len);
-    let mut k_max = ((n / n_min) as f64).sqrt().floor().max(1.0) as usize;
+    let mut k_max = ((n / n_min) as f64).powf(2.0 / 3.0).floor().max(1.0) as usize;
     if n_basins >= 2 && n >= n_basins * n_min {
         k_max = k_max.max(n_basins);
     }
@@ -357,9 +511,12 @@ fn fit_defensive_student_mixture(
         }
     }
 
+    // Estimate empirical tail heaviness from whitened radial norms (Hill estimator).
+    let nu_tail = estimate_tail_nu(&z_cloud);
+
     // Theorem boundary: nu = 3 is the smallest integer degree of freedom with finite
-    // proposal variance (matching MixtureProposal::defensive_mixture).
-    let nu_local = 3.0_f64;
+    // proposal variance; when the empirical cloud is heavier-tailed (nu_tail < 3), match it.
+    let nu_local = nu_tail;
     let mut components: Vec<StudentTProposal> = Vec::new();
     let mut core_weights: Vec<f64> = Vec::new();
     let mut axes: Vec<Vec<f64>> = Vec::new();
@@ -372,11 +529,16 @@ fn fit_defensive_student_mixture(
         let Some((mu_c, cov_c)) = sample_mean_cov(&pts, d) else {
             continue;
         };
-        // Conjugate degree-of-freedom shrinkage toward global covariance.
+        // Scale-invariant shrinkage toward the component's own diagonal covariance,
+        // preserving sharp narrow spikes and thin comb teeth (PD & trace-preserving).
         let shrink = (d + 1) as f64 / (grp.len() + d + 1) as f64;
         let mut cov_reg = vec![0.0_f64; d * d];
-        for i in 0..(d * d) {
-            cov_reg[i] = (1.0 - shrink) * cov_c[i] + shrink * cov_g[i];
+        for r in 0..d {
+            for c in 0..d {
+                let idx = r * d + c;
+                let diag_rc = if r == c { cov_c[idx] } else { 0.0 };
+                cov_reg[idx] = (1.0 - shrink) * cov_c[idx] + shrink * diag_rc;
+            }
         }
         let Ok(g_prop) = GaussianProposal::from_cov(mu_c, &cov_reg) else {
             continue;
@@ -388,7 +550,7 @@ fn fit_defensive_student_mixture(
 
     // Fallback to single global Student-t if no local cluster survived.
     let global_gauss = GaussianProposal::from_cov(mu_g, &cov_g).ok()?;
-    let global_tail = StudentTProposal::new(global_gauss.clone(), 3.0);
+    let global_tail = StudentTProposal::new(global_gauss.clone(), nu_tail);
     if components.is_empty() {
         axes.push(leading_axis(&cov_g, d));
         components.push(StudentTProposal::new(global_gauss, nu_local));
@@ -467,18 +629,20 @@ where
     let mut proj_of: Vec<f64> = Vec::with_capacity(n_is);
     let mut lw: Vec<f64> = Vec::with_capacity(n_is);
 
+    let primes: Vec<usize> = (0..=d).map(nth_prime).collect();
     for (active_idx, &(orig_k, cnt)) in active_src.iter().enumerate() {
-        let mut rng = sampling::stream(
+        let mut rng: Substream = sampling::stream(
             contract.seed,
             PhaseDomain::Resampling,
             orig_k as u64,
             StreamTag::Proposal,
             POLISH_STREAM_TAG,
         );
+        let shift: Vec<f64> = (0..=d).map(|_| rng.uniform_f64()).collect();
         let axis = &fitted.axes[orig_k];
         let comp = &fitted.components[orig_k];
-        for _ in 0..cnt {
-            let x = comp.sample(&mut rng);
+        for i in 0..cnt {
+            let x = rqmc_student_t_sample(comp, i, &shift, &primes);
             let lp = tgt.log_density(&x);
             let lq = exact_mix.log_prob(&x);
             let w = if lp.is_finite() && lq.is_finite() {
@@ -678,5 +842,36 @@ mod tests {
         assert!(res.ess > 400.0, "expected ESS > 400, got {}", res.ess);
         assert!(res.draws.len() >= 1500);
         assert!(res.mean[0].abs() < 0.2);
+    }
+
+    #[test]
+    fn chi2_over_nu_quantile_inverts_gamma_p() {
+        for nu in [1.0, 1.5, 1.8, 2.0, 3.0] {
+            for p in [0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99] {
+                let x = chi2_over_nu_quantile(p, nu);
+                let cdf = gamma_p(0.5 * nu, 0.5 * nu * x);
+                assert!((cdf - p).abs() < 1e-10, "nu={nu}, p={p}: x={x}, cdf={cdf}");
+            }
+        }
+    }
+
+    #[test]
+    fn estimate_tail_nu_distinguishes_heavy_and_light_tails() {
+        let mut rng = sampling::stream(7, PhaseDomain::Pilot, 0, StreamTag::Proposal, 2);
+        let mut gauss_cloud = Vec::with_capacity(400);
+        let mut cauchy_cloud = Vec::with_capacity(400);
+        for _ in 0..400 {
+            gauss_cloud.push(sampling::std_normal_vec(&mut rng, 2));
+            let z = sampling::std_normal_vec(&mut rng, 2);
+            let s = 1.0 / sampling::chi2_over_nu(&mut rng, 1.0).sqrt();
+            cauchy_cloud.push(vec![z[0] * s, z[1] * s]);
+        }
+        let nu_g = estimate_tail_nu(&gauss_cloud);
+        let nu_c = estimate_tail_nu(&cauchy_cloud);
+        assert!(
+            (nu_g - 3.0).abs() < 1e-12,
+            "Gaussian should clamp to 3.0, got {nu_g}"
+        );
+        assert!(nu_c < 2.0, "Cauchy should estimate nu < 2.0, got {nu_c}");
     }
 }
