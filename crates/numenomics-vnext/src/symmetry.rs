@@ -932,11 +932,8 @@ impl Target for FoldedDomainTarget<'_> {
 /// nontrivial), so the folded map sends the boundary representative to
 /// another representative of the same boundary equivalence class and raw
 /// two-sided equality `rev(step(rev(step(q, p)))) == (q, p)` can fail by a
-/// nontrivial stabilizer element; reversibility then holds *up to
-/// canonicalization* (the two sides agree after applying
-/// [`SymmetryGroup::canonicalize`] to positions and the realizing element
-/// to momenta). Wall states have Lebesgue measure zero, so this does not
-/// affect the invariant measure or detailed balance of the kernel.
+/// nontrivial stabilizer element. Wall states have Lebesgue measure zero, so
+/// this does not affect the invariant measure or detailed balance of the kernel.
 ///
 /// # Errors
 ///
