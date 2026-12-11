@@ -31,8 +31,12 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
 use numenomics_engine::{CascadeConfig, run_cascade_parallel};
 use numenomics_vnext::num::{bulk_ess, split_rhat};
-use numenomics_vnext::target::FnTarget;
-use numenomics_vnext::tce::{Readout, TceConfig, run_tce};
+use numenomics_vnext::symmetry::{
+    CoordinatePermutation, FoldedDomainTarget, PermutedTarget, SymmetryGroup,
+    run_fundamental_domain_tce,
+};
+use numenomics_vnext::target::{FnTarget, Target};
+use numenomics_vnext::tce::{Readout, TceConfig};
 use numenomics_vnext::types::ModelInput;
 use numenomics_vnext::{HardwareProfile, UserContract, infer};
 
@@ -150,7 +154,12 @@ struct RunResult {
     min_ess: f64,
     ess_per_s: f64,
     extra: String,
+    /// Real per-chain draws when the sampler produced chains; empty
+    /// when only pooled draws exist (never fabricated by chunking).
     chains: Vec<Vec<Vec<f64>>>,
+    /// Pooled draws (all chains flattened, or the sampler's pooled
+    /// readout when it produced no chains) for predictive metrics.
+    draws: Vec<Vec<f64>>,
 }
 
 fn hw_profile() -> HardwareProfile {
@@ -315,6 +324,7 @@ fn extract_oracle_result(
                 min_ess,
                 ess_per_s: min_ess / exec_s.max(1e-6),
                 extra: String::new(),
+                draws: chains.iter().flatten().cloned().collect(),
                 chains,
             }
         }
@@ -332,6 +342,7 @@ fn extract_oracle_result(
                 ess_per_s: 0.0,
                 extra: "TIMEOUT/ERR".to_owned(),
                 chains: Vec::new(),
+                draws: Vec::new(),
             }
         }
     }
@@ -385,12 +396,16 @@ fn run_vnext(name: &str, dim: usize, func: LogProbGradFn, seed: u64) -> RunResul
         min_ess,
         ess_per_s: min_ess / exec_s.max(1e-6),
         extra: format!("route={:?} ok={}", res.route, out.is_completed()),
+        draws: chains.iter().flatten().cloned().collect(),
         chains,
     }
 }
 
 fn enrich_extra(r: &mut RunResult, model_id: usize) {
-    if r.chains.is_empty() {
+    // Models 1/3 need real chains; model 5 (moons) keeps pooled draws
+    // for predictive metrics even when no chains exist (Fn diagnostics
+    // then report NaN, below).
+    if r.chains.is_empty() && model_id != 5 {
         return;
     }
     match model_id {
@@ -422,8 +437,30 @@ fn enrich_extra(r: &mut RunResult, model_id: usize) {
         }
         5 => {
             let m = Bnn2LayerMoons::new();
-            let flat: Vec<Vec<f64>> = r.chains.iter().flatten().cloned().collect();
+            // Predictive metrics use pooled draws (real chains flattened
+            // when present, else the sampler's pooled readout).
+            let flat: Vec<Vec<f64>> = if !r.draws.is_empty() {
+                r.draws.clone()
+            } else {
+                r.chains.iter().flatten().cloned().collect()
+            };
+            if flat.is_empty() {
+                return;
+            }
             let (elpd, brier) = m.test_metrics(&flat);
+            if r.chains.is_empty() {
+                // No real per-chain draws: function-space ESS/Rhat are
+                // unavailable (never fabricated by chunking pooled draws).
+                r.extra = format!(
+                    "{} elpd={:.2} brier={:.4} fn_ess={:.1} fn_rhat={:.3}",
+                    r.extra,
+                    elpd,
+                    brier,
+                    f64::NAN,
+                    f64::NAN
+                );
+                return;
+            }
             // Function-space ESS / Rhat on first 8 test points' predicted probabilities
             let mut f_min_ess = f64::INFINITY;
             let mut f_max_rhat = 0.0_f64;
@@ -518,18 +555,36 @@ struct NnBenchRow {
     details: String,
 }
 
-fn run_vnext_nn_direct(name: &str, dim: usize, func: LogProbGradFn, seed: u64) -> NnWorkerOutput {
+/// Symmetry-quotiented Cascade vNext: verify the model's declared
+/// hyperoctahedral group at runtime, run TCE on the folded target in
+/// blocked (hidden-unit-contiguous) coordinates with the quotiented
+/// basin reference, and return exact full-space draws (canonicalize +
+/// uniform group pushforward, unpermuted back to the layer-major layout).
+/// Function-space predictions are invariant under the pushforward, so
+/// predictive/Fn diagnostics are unaffected.
+struct QuotientRun {
+    exec_s: f64,
+    evals: u64,
+    n_div: u64,
+    details: String,
+    draws: Vec<Vec<f64>>,
+    chains: Option<Vec<Vec<Vec<f64>>>>,
+}
+
+fn run_symmetry_quotient_core(
+    name: &str,
+    dim: usize,
+    func: LogProbGradFn,
+    seed: u64,
+    group: &SymmetryGroup,
+    blocked_perm: Vec<usize>,
+) -> QuotientRun {
     let hw = hw_profile();
-    let contract = UserContract {
-        seed,
-        ..UserContract::default()
-    };
     let evals = Arc::new(AtomicU64::new(0));
     let ev1 = Arc::clone(&evals);
     let ev2 = Arc::clone(&evals);
     let f1 = Arc::clone(&func);
     let f2 = Arc::clone(&func);
-
     let target = FnTarget::new(
         dim,
         move |x: &[f64]| {
@@ -542,32 +597,105 @@ fn run_vnext_nn_direct(name: &str, dim: usize, func: LogProbGradFn, seed: u64) -
             f2(x, g)
         },
     );
-    let cfg = TceConfig::new(contract, hw);
     let t0 = Instant::now();
-    match run_tce(&target, &cfg) {
+    let perm = match CoordinatePermutation::new(dim, blocked_perm) {
+        Ok(p) => p,
+        Err(e) => {
+            return QuotientRun {
+                exec_s: t0.elapsed().as_secs_f64(),
+                evals: evals.load(Ordering::Relaxed),
+                n_div: 0,
+                details: format!("ERR: symmetry layout: {e}"),
+                draws: Vec::new(),
+                chains: None,
+            };
+        }
+    };
+    let blocked_target = PermutedTarget::new(&target, &perm);
+    // Price the evaluation budget from measured folded-eval cost (class M)
+    // against the harness wall budget (class P, passed by the parent
+    // subprocess as `FB_WALL_S`, defaulting to the 60s NN budget).
+    let wall_s: f64 = std::env::var("FB_WALL_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60.0);
+    let folded_timing = FoldedDomainTarget::new(&blocked_target, group);
+    let probe_zero = vec![0.0; dim];
+    let mut grad_timing = vec![0.0; dim];
+    let t_measure = Instant::now();
+    for _ in 0..200 {
+        std::hint::black_box(folded_timing.log_density_grad(&probe_zero, &mut grad_timing));
+    }
+    let sec_per_eval = (t_measure.elapsed().as_secs_f64() / 200.0).max(f64::MIN_POSITIVE);
+    let default_budget = UserContract::default().budget_evals;
+    // Measured conversion (class M): the TCE phases spend about two
+    // serial folded-eval costs per budgeted eval in wall time on these
+    // models (serial reference/SMC phases dominate; parallel batches only
+    // partially credit), so price at `wall / (2 * sec_per_eval)`.
+    let budget_evals = ((wall_s / (2.0 * sec_per_eval)) as usize).clamp(1, default_budget);
+    eprintln!(
+        "[vnext-quotient] {name} priced budget_evals={budget_evals} from {sec_per_eval:.2e}s/eval wall={wall_s:.0}s"
+    );
+    let contract = UserContract {
+        seed,
+        budget_evals,
+        ..UserContract::default()
+    };
+    let cfg = TceConfig::new(contract, hw);
+    // Zero probe: `verify_invariance` also audits seeded nondegenerate
+    // perturbations, so the wall-fixed zero point cannot hide asymmetry.
+    let probe = vec![0.0; dim];
+    match run_fundamental_domain_tce(&blocked_target, group, &cfg, &probe, seed) {
         Ok(out) => {
             let exec_s = t0.elapsed().as_secs_f64();
-            let n_div = out.stationary.as_ref().map_or(0, |s| s.n_divergent);
-            let total_evals = out.n_evals.max(evals.load(Ordering::Relaxed));
-            let chains = if out.readout == Readout::Stationary {
-                out.stationary.as_ref().map(|s| s.chains.clone())
+            let n_div = out.chamber.stationary.as_ref().map_or(0, |s| s.n_divergent);
+            let total_evals = out.chamber.n_evals.max(evals.load(Ordering::Relaxed));
+            let unpermute = |draws: &[Vec<f64>]| -> Vec<Vec<f64>> {
+                draws
+                    .iter()
+                    .map(|d| {
+                        perm.apply_inverse(d)
+                            .expect("quotient draw dimension matches layout")
+                    })
+                    .collect()
+            };
+            let draws = unpermute(&out.draws);
+            // Chains are reported only when they are the readout (as in the
+            // pre-quotient runner); otherwise Fn diagnostics stay `None`.
+            let chains = if out.chamber.readout == Readout::Stationary {
+                out.chains.as_ref().map(|cs| {
+                    cs.iter()
+                        .map(|c| unpermute(c))
+                        .collect::<Vec<Vec<Vec<f64>>>>()
+                })
             } else {
                 None
             };
             eprintln!(
-                "[vnext] {name} time={exec_s:.2}s evals={total_evals} div={n_div} readout={:?} ok={}",
-                out.readout, out.completed
+                "[vnext-quotient] {name} time={exec_s:.2}s evals={total_evals} div={n_div} readout={:?} ok={} k_hat={:?} invariance_n={} lnG={:.3}",
+                out.chamber.readout,
+                out.chamber.completed,
+                out.chamber.pilot_k_hat,
+                out.invariance.n_checked,
+                group.log_order()
             );
-            NnWorkerOutput {
+            QuotientRun {
                 exec_s,
                 evals: total_evals,
                 n_div,
-                details: format!("route=Tce readout={:?} ok={}", out.readout, out.completed),
-                draws: out.draws,
+                details: format!(
+                    "route=TceSymmetryQuotient readout={:?} ok={} k_hat={:?} invariance_n={} lnG={:.3}",
+                    out.chamber.readout,
+                    out.chamber.completed,
+                    out.chamber.pilot_k_hat,
+                    out.invariance.n_checked,
+                    group.log_order()
+                ),
+                draws,
                 chains,
             }
         }
-        Err(e) => NnWorkerOutput {
+        Err(e) => QuotientRun {
             exec_s: t0.elapsed().as_secs_f64(),
             evals: evals.load(Ordering::Relaxed),
             n_div: 0,
@@ -575,6 +703,98 @@ fn run_vnext_nn_direct(name: &str, dim: usize, func: LogProbGradFn, seed: u64) -
             draws: Vec::new(),
             chains: None,
         },
+    }
+}
+
+fn run_vnext_symmetry_nn_direct(
+    name: &str,
+    dim: usize,
+    func: LogProbGradFn,
+    seed: u64,
+    group: Result<SymmetryGroup, numenomics_vnext::symmetry::SymmetryError>,
+    blocked_perm: Vec<usize>,
+) -> NnWorkerOutput {
+    let group = match group {
+        Ok(g) => g,
+        Err(e) => {
+            return NnWorkerOutput {
+                exec_s: 0.0,
+                evals: 0,
+                n_div: 0,
+                details: format!("ERR: symmetry group: {e}"),
+                draws: Vec::new(),
+                chains: None,
+            };
+        }
+    };
+    let r = run_symmetry_quotient_core(name, dim, func, seed, &group, blocked_perm);
+    NnWorkerOutput {
+        exec_s: r.exec_s,
+        evals: r.evals,
+        n_div: r.n_div,
+        details: r.details,
+        draws: r.draws,
+        chains: r.chains,
+    }
+}
+
+/// `bnn_2layer_xor_moons` Cascade_vNext row via the same quotient driver
+/// (the dispatcher `infer` path has no symmetry hook).
+fn run_vnext_moons_quotient(name: &str, dim: usize, func: LogProbGradFn, seed: u64) -> RunResult {
+    let group = match Bnn2LayerMoons::symmetry_group() {
+        Ok(g) => g,
+        Err(e) => {
+            return RunResult {
+                model: name.to_owned(),
+                method: "Cascade_vNext".to_owned(),
+                exec_s: 0.0,
+                evals: 0,
+                n_div: 0,
+                max_rhat: f64::NAN,
+                min_ess: 0.0,
+                ess_per_s: 0.0,
+                extra: format!("ERR: symmetry group: {e}"),
+                chains: Vec::new(),
+                draws: Vec::new(),
+            };
+        }
+    };
+    let r = run_symmetry_quotient_core(
+        name,
+        dim,
+        func,
+        seed,
+        &group,
+        Bnn2LayerMoons::symmetry_blocked_perm(),
+    );
+    moons_result_from_quotient(name, dim, r)
+}
+
+/// Convert a quotient run into the moons `RunResult` row. Real chains
+/// are kept as-is; when the sampler produced only pooled draws
+/// (`chains: None`) they stay pooled — never chunked into fabricated
+/// chains — and the chain diagnostics (`max_rhat`/`min_ess`, and the
+/// function-space diagnostics in `enrich_extra`) report `NaN`.
+fn moons_result_from_quotient(name: &str, dim: usize, r: QuotientRun) -> RunResult {
+    let chains = r.chains.unwrap_or_default();
+    let (max_rhat, min_ess) = if chains.is_empty() {
+        (f64::NAN, f64::NAN)
+    } else {
+        let (rhat, ess, _, _) = compute_rhat_ess(&chains, dim);
+        (rhat, ess)
+    };
+    RunResult {
+        model: name.to_owned(),
+        method: "Cascade_vNext".to_owned(),
+        exec_s: r.exec_s,
+        evals: r.evals,
+        n_div: r.n_div,
+        max_rhat,
+        min_ess,
+        ess_per_s: min_ess / r.exec_s.max(1e-6),
+        extra: r.details,
+        draws: r.draws,
+        chains,
     }
 }
 
@@ -644,7 +864,27 @@ fn run_nn_worker(model: &str, method: &str, seed: u64) -> Result<NnWorkerOutput,
             let m = Arc::new(DigitsBnn::new());
             let dim = m.dim();
             let f: LogProbGradFn = Arc::new(move |x, g| m.log_density_grad(x, g));
-            Ok(run_vnext_nn_direct("digits_bnn_64_8_10", dim, f, seed))
+            Ok(run_vnext_symmetry_nn_direct(
+                "digits_bnn_64_8_10",
+                dim,
+                f,
+                seed,
+                DigitsBnn::symmetry_group(),
+                DigitsBnn::symmetry_blocked_perm(),
+            ))
+        }
+        ("moons", "vnext") => {
+            let m = Arc::new(Bnn2LayerMoons::new());
+            let dim = m.dim();
+            let f: LogProbGradFn = Arc::new(move |x, g| m.log_density_grad(x, g));
+            Ok(run_vnext_symmetry_nn_direct(
+                "bnn_2layer_xor_moons",
+                dim,
+                f,
+                seed,
+                Bnn2LayerMoons::symmetry_group(),
+                Bnn2LayerMoons::symmetry_blocked_perm(),
+            ))
         }
         ("digits", "nuts") => {
             let m = Arc::new(DigitsBnn::new());
@@ -656,7 +896,14 @@ fn run_nn_worker(model: &str, method: &str, seed: u64) -> Result<NnWorkerOutput,
             let m = Arc::new(BreastCancerBnn::new());
             let dim = m.dim();
             let f: LogProbGradFn = Arc::new(move |x, g| m.log_density_grad(x, g));
-            Ok(run_vnext_nn_direct("breast_cancer_bnn", dim, f, seed))
+            Ok(run_vnext_symmetry_nn_direct(
+                "breast_cancer_bnn",
+                dim,
+                f,
+                seed,
+                BreastCancerBnn::symmetry_group(),
+                BreastCancerBnn::symmetry_blocked_perm(),
+            ))
         }
         ("breast_cancer", "nuts") => {
             let m = Arc::new(BreastCancerBnn::new());
@@ -732,6 +979,7 @@ fn run_nn_subprocess(model: &str, method: &str, seed: u64, timeout_s: u64) -> Nn
     };
     let mut cmd = Command::new(exe);
     cmd.args(["--worker-nn", model, method, &seed.to_string()]);
+    cmd.env("FB_WALL_S", timeout_s.to_string());
     let t0 = Instant::now();
     match run_command_with_hard_timeout(cmd, Duration::from_secs(timeout_s)) {
         Ok(Some(buf)) => {
@@ -1190,7 +1438,7 @@ fn main() {
             let dim = m.dim();
             let f: LogProbGradFn = Arc::new(move |x, g| m.log_density_grad(x, g));
             for mut r in [
-                run_vnext("bnn_2layer_xor_moons", dim, Arc::clone(&f), seed),
+                run_vnext_moons_quotient("bnn_2layer_xor_moons", dim, Arc::clone(&f), seed),
                 run_v02("bnn_2layer_xor_moons", dim, Arc::clone(&f), seed, timeout_s),
                 run_plain_nuts("bnn_2layer_xor_moons", dim, Arc::clone(&f), seed, timeout_s),
             ] {
@@ -1302,6 +1550,53 @@ mod tests {
         assert!(
             none_ess.is_nan(),
             "None chain metadata should report NaN FnESS, got {none_ess}"
+        );
+    }
+
+    #[test]
+    fn moons_quotient_none_chains_yields_nan_fn_diagnostics() {
+        // Pooled draws with no real chains: no fabricated chains, NaN
+        // chain/Fn diagnostics, pooled draws kept for predictive metrics.
+        let dim = Bnn2LayerMoons::new().dim();
+        let draws: Vec<Vec<f64>> = (0..40)
+            .map(|i| {
+                (0..dim)
+                    .map(|j| 0.3 * ((i * 17 + j * 7) as f64).sin())
+                    .collect()
+            })
+            .collect();
+        let r = QuotientRun {
+            exec_s: 1.0,
+            evals: 400,
+            n_div: 0,
+            details: "readout=ImportanceSampling; chains=None".to_owned(),
+            draws: draws.clone(),
+            chains: None,
+        };
+        let mut result = moons_result_from_quotient("bnn_2layer_xor_moons", dim, r);
+        assert!(
+            result.chains.is_empty(),
+            "chains=None must not fabricate chains, got {} chains",
+            result.chains.len()
+        );
+        assert_eq!(result.draws, draws);
+        assert!(result.max_rhat.is_nan(), "MaxRhat must be NaN without chains");
+        assert!(result.min_ess.is_nan(), "MinESS must be NaN without chains");
+        enrich_extra(&mut result, 5);
+        assert!(
+            result.extra.contains("elpd="),
+            "pooled predictive metrics must be kept: {}",
+            result.extra
+        );
+        assert!(
+            result.extra.contains("fn_rhat=NaN"),
+            "FnRhat must be NaN without chains: {}",
+            result.extra
+        );
+        assert!(
+            result.extra.contains("fn_ess=NaN"),
+            "FnESS must be NaN without chains: {}",
+            result.extra
         );
     }
 

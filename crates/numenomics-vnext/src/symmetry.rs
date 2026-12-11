@@ -37,10 +37,105 @@
 //! chamber-restricted semantics and [`FoldedDomainTarget`] for the folded
 //! extension used as a leapfrog potential).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use numenomics_core::rng::{PhaseDomain, Substream};
 
+use crate::error::VNextError;
+use crate::laws::{KernelCostModel, optimal_warmup_length, select_width_and_kernel};
 use crate::sampling::{StreamTag, stream};
 use crate::target::Target;
+use crate::tce::hmc::{DualAveraging, HMC_OPTIMAL_ACCEPT, MAX_ENERGY_ERROR};
+use crate::tce::pathfinder::{
+    PathfinderConfig, PathfinderResult, basin_mixture, multipath_basins, same_basin,
+};
+use crate::tce::proposal::{GaussianProposal, Proposal};
+use crate::tce::stationary::{Convergence, convergence};
+use crate::tce::{TceConfig, TceOutput, run_tce};
+
+/// Shared strict evaluation-budget counter for the quotient drivers:
+/// every value/gradient call on the wrapped target first reserves one
+/// unit against `budget` (atomic CAS, so parallel chains can never
+/// jointly overshoot); a call that cannot reserve returns `-inf`
+/// without touching the inner target. The counter therefore equals the
+/// number of inner-target calls actually made, across *all* phases
+/// (invariance audit, reference fitting, warmup, production), and the
+/// total never exceeds `budget`.
+struct SharedBudgetTarget<'a> {
+    inner: &'a dyn Target,
+    used: &'a AtomicU64,
+    budget: u64,
+}
+
+impl<'a> SharedBudgetTarget<'a> {
+    fn new(inner: &'a dyn Target, used: &'a AtomicU64, budget: u64) -> Self {
+        Self {
+            inner,
+            used,
+            budget,
+        }
+    }
+
+    fn used(&self) -> u64 {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    fn exhausted(&self) -> bool {
+        self.used() >= self.budget
+    }
+
+    /// Reserve one evaluation; `false` when the budget is spent.
+    fn try_take(&self) -> bool {
+        let mut cur = self.used.load(Ordering::Relaxed);
+        while cur < self.budget {
+            match self.used.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
+    }
+}
+
+impl Target for SharedBudgetTarget<'_> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        if x.len() != self.inner.dim() || !self.try_take() {
+            return f64::NEG_INFINITY;
+        }
+        let v = self.inner.log_density(x);
+        if v.is_nan() { f64::NEG_INFINITY } else { v }
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if x.len() != self.inner.dim() || grad.len() != x.len() || !self.try_take() {
+            return f64::NEG_INFINITY;
+        }
+        let v = self.inner.log_density_grad(x, grad);
+        if v.is_nan() || (v.is_finite() && grad.iter().any(|g| !g.is_finite())) {
+            f64::NEG_INFINITY
+        } else {
+            v
+        }
+    }
+
+    fn normalization(&self) -> numenomics_core::oracle::NormalizationProvenance {
+        self.inner.normalization()
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names()
+    }
+}
 
 /// Errors raised by the symmetry machinery.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -264,6 +359,48 @@ impl SymmetryGroup {
         self.dim - self.n_blocks * self.block_dim
     }
 
+    /// Project a diagonal inverse mass onto the `G`-invariant diagonal
+    /// metrics by averaging within each orbit of `G` on coordinates:
+    /// when permutations are in the group, the entry for slot `j` of a
+    /// block is identical across all `H` blocks (the arithmetic mean
+    /// over the orbit, preserving positivity); remainder coordinates
+    /// are fixed by every element and keep their own entry. Sign flips
+    /// alone never move a coordinate, and every diagonal metric
+    /// commutes with them (`S diag(m) Sᵀ = diag(m)` for diagonal `S`
+    /// with `±1` entries), so no averaging is needed for sign-only
+    /// groups.
+    ///
+    /// A reflected leapfrog step is reversible only when the inverse
+    /// mass commutes with `G` (`G M⁻¹ Gᵀ = M⁻¹`): reflecting `(q, p)`
+    /// across a permutation wall conjugates the drift by the wall's
+    /// signed permutation, which undoes a non-invariant drift. The
+    /// projection above is the averaged (hence invariant) metric.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid dimensions, layout, or non-finite inputs (see the error type).
+    pub fn invariant_inv_mass(&self, inv_mass: &[f64]) -> Result<Vec<f64>, SymmetryError> {
+        if inv_mass.len() != self.dim {
+            return Err(SymmetryError::Dimension {
+                expected: self.dim,
+                actual: inv_mass.len(),
+            });
+        }
+        if !self.allows_permutation() {
+            return Ok(inv_mass.to_vec());
+        }
+        let b = self.block_dim;
+        let mut out = inv_mass.to_vec();
+        for j in 0..b {
+            let mean: f64 =
+                (0..self.n_blocks).map(|h| inv_mass[h * b + j]).sum::<f64>() / self.n_blocks as f64;
+            for h in 0..self.n_blocks {
+                out[h * b + j] = mean;
+            }
+        }
+        Ok(out)
+    }
+
     /// The identity element.
     pub fn identity(&self) -> GroupElement {
         GroupElement {
@@ -411,26 +548,36 @@ impl SymmetryGroup {
         let b = self.block_dim;
         let h = self.n_blocks;
         // Sign gauge per block: flip iff the first nonzero coordinate is < 0.
+        // No per-block copies: gauged values are compared and written through
+        // the per-block sign, which is exact in floating point (`|s| = 1`).
         let mut signs = vec![1i8; h];
-        let mut gauged: Vec<Vec<f64>> = Vec::with_capacity(h);
         for blk in 0..h {
             let src = &theta[blk * b..(blk + 1) * b];
             let first_nonzero = src.iter().find(|&&x| x != 0.0);
             if self.allows_signs() && first_nonzero.is_some_and(|&x| x < 0.0) {
                 signs[blk] = -1;
             }
-            let s = f64::from(signs[blk]);
-            gauged.push(src.iter().map(|&x| s * x).collect());
         }
         // Sort blocks lexicographically by their gauged values.
         let mut order: Vec<usize> = (0..h).collect();
         if self.allows_permutation() {
-            order.sort_by(|&a, &c| compare_blocks(&gauged[a], &gauged[c]));
+            order.sort_by(|&a, &c| {
+                compare_blocks_signed(
+                    &theta[a * b..(a + 1) * b],
+                    f64::from(signs[a]),
+                    &theta[c * b..(c + 1) * b],
+                    f64::from(signs[c]),
+                )
+            });
         }
         let mut out = vec![0.0; self.dim];
         let mut canon_signs = vec![1i8; h];
         for (i, &src_blk) in order.iter().enumerate() {
-            out[i * b..(i + 1) * b].copy_from_slice(&gauged[src_blk]);
+            let s = f64::from(signs[src_blk]);
+            out[i * b..(i + 1) * b]
+                .iter_mut()
+                .zip(&theta[src_blk * b..(src_blk + 1) * b])
+                .for_each(|(o, &x)| *o = s * x);
             canon_signs[i] = signs[src_blk];
         }
         let covered = h * b;
@@ -594,6 +741,50 @@ impl SymmetryGroup {
         })
     }
 
+    /// Push a covariance through `g`: returns `S cov Sᵀ` (row-major)
+    /// for the signed permutation `S = apply(·, g)`, so a Gaussian
+    /// `N(mu, cov)` maps to `N(g.mu, S cov Sᵀ)` exactly. Used to carry a
+    /// folded-space reference Gaussian into the chamber `F`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid dimensions, layout, or non-finite inputs (see the error type).
+    pub fn transform_covariance(
+        &self,
+        cov: &[f64],
+        g: &GroupElement,
+    ) -> Result<Vec<f64>, SymmetryError> {
+        self.check_element(g)?;
+        if cov.len() != self.dim * self.dim {
+            return Err(SymmetryError::Dimension {
+                expected: self.dim * self.dim,
+                actual: cov.len(),
+            });
+        }
+        let b = self.block_dim;
+        let covered = self.n_blocks * b;
+        // dst index -> (src index, sign) under S.
+        let mut src = vec![0usize; self.dim];
+        let mut sign = vec![1.0f64; self.dim];
+        for i in 0..self.n_blocks {
+            for j in 0..b {
+                src[i * b + j] = g.perm[i] * b + j;
+                sign[i * b + j] = f64::from(g.signs[i]);
+            }
+        }
+        for k in covered..self.dim {
+            src[k] = k;
+        }
+        let d = self.dim;
+        let mut out = vec![0.0; d * d];
+        for a in 0..d {
+            for c in 0..d {
+                out[a * d + c] = sign[a] * sign[c] * cov[src[a] * d + src[c]];
+            }
+        }
+        Ok(out)
+    }
+
     /// Reflect `(q, p)` into the chamber: apply the canonicalizing element
     /// `g(q)` to both position and momentum. This is the exact billiard
     /// reflection across chamber walls composed into one signed permutation:
@@ -651,6 +842,27 @@ impl SymmetryGroup {
         }
         Ok(out)
     }
+
+    /// Exact full-space recovery for chain-structured draws `[chain][draw]`:
+    /// chain `c` is pushed forward with the per-draw streams seeded from
+    /// `seed + c + 1`, so chains do not share one group-element sequence.
+    /// `G`-invariant observables (e.g. function-space predictions) are
+    /// unchanged draw-by-draw.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid dimensions, layout, or non-finite inputs (see the error type).
+    pub fn pushforward_uniform_group_chains(
+        &self,
+        chains_in_f: &[Vec<Vec<f64>>],
+        seed: u64,
+    ) -> Result<Vec<Vec<Vec<f64>>>, SymmetryError> {
+        let mut out = Vec::with_capacity(chains_in_f.len());
+        for (c, chain) in chains_in_f.iter().enumerate() {
+            out.push(self.pushforward_uniform_group(chain, seed.wrapping_add(c as u64 + 1))?);
+        }
+        Ok(out)
+    }
 }
 
 /// Exact uniform draw on `0..bound` (`bound >= 1`) by Lemire's nearly-divisionless
@@ -677,9 +889,11 @@ fn bounded_uniform(rng: &mut Substream, bound: u64) -> u64 {
 /// supplied point) by [`SymmetryGroup::verify_invariance`].
 const INVARIANCE_PERTURBATIONS: usize = 8;
 
-fn compare_blocks(a: &[f64], b: &[f64]) -> core::cmp::Ordering {
+fn compare_blocks_signed(a: &[f64], sa: f64, b: &[f64], sb: f64) -> core::cmp::Ordering {
     for (&x, &y) in a.iter().zip(b) {
-        let ord = x.partial_cmp(&y).unwrap_or(core::cmp::Ordering::Equal);
+        let ord = (sa * x)
+            .partial_cmp(&(sb * y))
+            .unwrap_or(core::cmp::Ordering::Equal);
         if ord != core::cmp::Ordering::Equal {
             return ord;
         }
@@ -945,12 +1159,48 @@ pub fn reflected_leapfrog_step(
     p: &[f64],
     eps: f64,
 ) -> Result<(Vec<f64>, Vec<f64>), SymmetryError> {
-    if q.len() != group.dim() || p.len() != group.dim() {
+    let inv_mass = vec![1.0; q.len()];
+    reflected_leapfrog_step_metric(group, target, q, p, eps, &inv_mass)
+}
+
+/// [`reflected_leapfrog_step`] with a diagonal inverse mass: the drift is
+/// `q += eps * inv_mass * p_half`. The reflection still applies the
+/// canonicalizing signed permutation to both `q` and `p`; volume
+/// preservation and reversibility (a.e.) require the inverse mass to
+/// commute with `G` (`G M⁻¹ Gᵀ = M⁻¹`), so `inv_mass` is first projected
+/// onto the `G`-invariant diagonal metrics by orbit averaging (see
+/// [`SymmetryGroup::invariant_inv_mass`]): a non-invariant entry is
+/// replaced by its orbit mean before the drift, which is exactly the
+/// metric for which reflecting `(q, p)` across a wall is reversible.
+/// With the invariant metric the kinetic energy
+/// `pᵀ diag(inv_mass) p / 2` is also preserved by the reflection itself.
+///
+/// # Errors
+///
+/// Returns an error on invalid dimensions, layout, or non-finite inputs (see the error type).
+pub fn reflected_leapfrog_step_metric(
+    group: &SymmetryGroup,
+    target: &dyn Target,
+    q: &[f64],
+    p: &[f64],
+    eps: f64,
+    inv_mass: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>), SymmetryError> {
+    if q.len() != group.dim() || p.len() != group.dim() || inv_mass.len() != group.dim() {
         return Err(SymmetryError::Dimension {
             expected: group.dim(),
-            actual: q.len().min(p.len()),
+            actual: q.len().min(p.len()).min(inv_mass.len()),
         });
     }
+    if inv_mass.iter().any(|&m| !(m > 0.0) || !m.is_finite()) {
+        return Err(SymmetryError::Layout(
+            "inverse mass must be positive and finite",
+        ));
+    }
+    // Reversibility across permutation walls needs a `G`-invariant
+    // metric; project onto the orbit-averaged invariant metric.
+    let inv_mass_owned = group.invariant_inv_mass(inv_mass)?;
+    let inv_mass: &[f64] = &inv_mass_owned;
     if !(eps > 0.0) || !eps.is_finite() {
         return Err(SymmetryError::Layout(
             "step size must be positive and finite",
@@ -973,7 +1223,8 @@ pub fn reflected_leapfrog_step(
     let q_drift: Vec<f64> = q
         .iter()
         .zip(&p_half)
-        .map(|(&qi, &ph)| qi + eps * ph)
+        .zip(inv_mass)
+        .map(|((&qi, &ph), &m)| qi + eps * m * ph)
         .collect();
     let (q_new, mut p_new, _) = group.reflect_position_momentum(&q_drift, &p_half)?;
     let lp2 = folded.log_density_grad(&q_new, &mut grad);
@@ -988,6 +1239,906 @@ pub fn reflected_leapfrog_step(
     // The second kick preserves the chamber (gradient of an invariant
     // folded potential at a chamber point needs no further reflection).
     Ok((q_new, p_new))
+}
+
+/// Driver metric for [`run_fundamental_domain_hmc`]: a strictly
+/// `G`-invariant diagonal inverse mass. Reflecting `(q, p)` across a
+/// permutation wall conjugates the drift by that wall's signed
+/// permutation, so reversibility needs `G M⁻¹ Gᵀ = M⁻¹`; a
+/// dense (or non-invariant diagonal) fitted covariance breaks it. The
+/// metric is therefore always diagonal, orbit-averaged
+/// ([`SymmetryGroup::invariant_inv_mass`]): identical entries within
+/// each permuted block slot across all blocks, arbitrary (but
+/// sign-flip-invariant) entries for sign-only groups and the remainder.
+struct DriverMetric {
+    inv_mass: Vec<f64>,
+    mass_sd: Vec<f64>,
+}
+
+impl DriverMetric {
+    fn identity(d: usize) -> Self {
+        Self {
+            inv_mass: vec![1.0; d],
+            mass_sd: vec![1.0; d],
+        }
+    }
+
+    /// Diagonal metric from a covariance diagonal (invalid entries fall
+    /// back to `1`), projected onto the `G`-invariant diagonal metrics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid dimensions, layout, or non-finite inputs (see the error type).
+    fn from_covariance_diag(
+        group: &SymmetryGroup,
+        cov: &[f64],
+        d: usize,
+    ) -> Result<Self, SymmetryError> {
+        let raw: Vec<f64> = (0..d)
+            .map(|j| {
+                let v = cov[j * d + j];
+                if v.is_finite() && v > 0.0 { v } else { 1.0 }
+            })
+            .collect();
+        let inv_mass = group.invariant_inv_mass(&raw)?;
+        let mass_sd: Vec<f64> = inv_mass.iter().map(|m| (1.0 / m).sqrt()).collect();
+        Ok(Self { inv_mass, mass_sd })
+    }
+
+    fn sample_momentum(&self, rng: &mut Substream, d: usize) -> Vec<f64> {
+        (0..d).map(|j| rng.normal_f64() * self.mass_sd[j]).collect()
+    }
+
+    fn kinetic(&self, p: &[f64], _d: usize) -> f64 {
+        0.5 * p
+            .iter()
+            .zip(&self.inv_mass)
+            .map(|(&pj, &m)| m * pj * pj)
+            .sum::<f64>()
+    }
+
+    fn step(
+        &self,
+        group: &SymmetryGroup,
+        target: &dyn Target,
+        q: &[f64],
+        p: &[f64],
+        eps: f64,
+    ) -> Result<(Vec<f64>, Vec<f64>), SymmetryError> {
+        reflected_leapfrog_step_metric(group, target, q, p, eps, &self.inv_mass)
+    }
+}
+
+/// A coordinate reordering `blocked[i] = original[perm[i]]`: an orthogonal
+/// isometry (`|det J| = 1`, no Jacobian term) that relocates scattered
+/// parameter groups (e.g. one hidden unit's `(W1[h, :], b1[h], W2[:, h])`,
+/// which are not contiguous in a layer-major layout) into the contiguous
+/// blocks a [`SymmetryGroup`] acts on. [`PermutedTarget`] is the pullback of
+/// a target through this map; draws produced in blocked coordinates return
+/// to the original layout with [`Self::apply_inverse`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordinatePermutation {
+    perm: Vec<usize>,
+}
+
+impl CoordinatePermutation {
+    /// Declared reordering; validates `perm` is a permutation of `0..dim`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid dimensions, layout, or non-finite inputs (see the error type).
+    pub fn new(dim: usize, perm: Vec<usize>) -> Result<Self, SymmetryError> {
+        if perm.len() != dim {
+            return Err(SymmetryError::Dimension {
+                expected: dim,
+                actual: perm.len(),
+            });
+        }
+        let mut seen = vec![false; dim];
+        for &p in &perm {
+            if p >= dim || seen[p] {
+                return Err(SymmetryError::Layout("not a permutation of coordinates"));
+            }
+            seen[p] = true;
+        }
+        Ok(Self { perm })
+    }
+
+    /// Ambient dimension.
+    pub const fn dim(&self) -> usize {
+        self.perm.len()
+    }
+
+    /// Blocked index `i` reads original coordinate `perm[i]`.
+    pub fn perm(&self) -> &[usize] {
+        &self.perm
+    }
+
+    fn check(&self, x: &[f64]) -> Result<(), SymmetryError> {
+        if x.len() != self.dim() {
+            return Err(SymmetryError::Dimension {
+                expected: self.dim(),
+                actual: x.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Gather `original -> blocked`: `out[i] = x[perm[i]]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid dimensions, layout, or non-finite inputs (see the error type).
+    pub fn apply(&self, x: &[f64]) -> Result<Vec<f64>, SymmetryError> {
+        self.check(x)?;
+        Ok(self.perm.iter().map(|&p| x[p]).collect())
+    }
+
+    /// Scatter `blocked -> original`: inverse of [`Self::apply`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid dimensions, layout, or non-finite inputs (see the error type).
+    pub fn apply_inverse(&self, x: &[f64]) -> Result<Vec<f64>, SymmetryError> {
+        self.check(x)?;
+        let mut out = vec![0.0; self.dim()];
+        for (i, &p) in self.perm.iter().enumerate() {
+            out[p] = x[i];
+        }
+        Ok(out)
+    }
+
+    fn gather_into(&self, src: &[f64], dst: &mut [f64]) {
+        for (i, &p) in self.perm.iter().enumerate() {
+            dst[i] = src[p];
+        }
+    }
+}
+
+/// Pullback of `inner` through a [`CoordinatePermutation`]: the density in
+/// blocked coordinates is `inner(original)` (a permutation has unit
+/// Jacobian, so no constant appears and normalization provenance passes
+/// through verbatim), and the gradient is the gather pullback. This is the
+/// adapter that lets a layer-major target (scattered hidden units) be
+/// sampled in the blocked layout a [`SymmetryGroup`] requires.
+pub struct PermutedTarget<'a> {
+    inner: &'a dyn Target,
+    perm: &'a CoordinatePermutation,
+}
+
+impl core::fmt::Debug for PermutedTarget<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PermutedTarget")
+            .field("dim", &self.inner.dim())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> PermutedTarget<'a> {
+    /// Wrap `inner` (the permutation dimension must equal `inner.dim()`).
+    pub fn new(inner: &'a dyn Target, perm: &'a CoordinatePermutation) -> Self {
+        debug_assert_eq!(inner.dim(), perm.dim());
+        Self { inner, perm }
+    }
+
+    /// The declared reordering.
+    pub const fn permutation(&self) -> &'a CoordinatePermutation {
+        self.perm
+    }
+}
+
+impl Target for PermutedTarget<'_> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        if x.len() != self.dim() {
+            return f64::NEG_INFINITY;
+        }
+        // Blocked -> original is the scatter inverse of the gather.
+        let mut original = vec![0.0; self.dim()];
+        for (i, &p) in self.perm.perm.iter().enumerate() {
+            original[p] = x[i];
+        }
+        self.inner.log_density(&original)
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if x.len() != self.dim() || grad.len() != x.len() {
+            return f64::NEG_INFINITY;
+        }
+        let mut original = vec![0.0; self.dim()];
+        for (i, &p) in self.perm.perm.iter().enumerate() {
+            original[p] = x[i];
+        }
+        let mut grad_original = vec![0.0; self.dim()];
+        let v = self.inner.log_density_grad(&original, &mut grad_original);
+        // Pullback through the scatter: grad_blocked[i] = grad_orig[perm[i]].
+        self.perm.gather_into(&grad_original, grad);
+        v
+    }
+
+    fn normalization(&self) -> numenomics_core::oracle::NormalizationProvenance {
+        self.inner.normalization()
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        let names = self.inner.param_names();
+        if names.len() != self.dim() {
+            return names;
+        }
+        self.perm.perm.iter().map(|&p| names[p].clone()).collect()
+    }
+}
+
+/// Errors raised by [`run_fundamental_domain_tce`].
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum SymmetryQuotientError {
+    /// The declared symmetry group was refused or misapplied.
+    #[error(transparent)]
+    Symmetry(#[from] SymmetryError),
+    /// The chamber-space TCE run failed.
+    #[error(transparent)]
+    Tce(#[from] VNextError),
+    /// Preprocessing (invariance audit + reference fitting) alone spent
+    /// the whole shared evaluation budget, so no chamber run could be
+    /// started within budget.
+    #[error(
+        "symmetry quotient budget exhausted during preprocessing: used {used} of {budget} evaluations"
+    )]
+    BudgetExhausted {
+        /// Evaluations spent by preprocessing.
+        used: u64,
+        /// Total evaluation budget.
+        budget: u64,
+    },
+}
+
+/// Output of [`run_fundamental_domain_tce`]: the folded-space TCE run (its
+/// `draws`, stationary chains, RB moments and convergence diagnostics are
+/// folded coordinates — the diagnostics of the run that produced them) plus
+/// the exact full-space draws/chains recovered by canonicalizing into the
+/// fundamental domain `F` and pushing forward by uniform group elements.
+/// `G`-invariant observables agree draw-by-draw between the two;
+/// function-space diagnostics computed from either are identical.
+///
+/// Two corrections are applied to `chamber` before it is returned: its
+/// `n_evals` counts *all* target evaluations of the driver (invariance
+/// audit and quotient reference fitting included, charged against the
+/// same budget — see [`run_fundamental_domain_tce`]), and its `log_z`
+/// is shifted down by `ln|G|` so it estimates the evidence of the
+/// original `target`, not of the folded density `|G| * pi` (whose
+/// integral is `|G| * Z`). When the driver fitted the reference itself,
+/// the discovered basins are preserved through the run
+/// (`TceConfig::prepared_basins`), so `chamber.n_basins` /
+/// `chamber.basin_weights` describe the quotient basins.
+#[derive(Debug)]
+pub struct SymmetryQuotientOutput {
+    /// Folded-space TCE run (draws may lie in any chamber).
+    pub chamber: TceOutput,
+    /// Full-space draws: canonicalized `chamber.draws`, then pushed forward
+    /// by `g_i ~ Unif(G)`.
+    pub draws: Vec<Vec<f64>>,
+    /// Full-space stationary chains, when the chamber run produced them.
+    pub chains: Option<Vec<Vec<Vec<f64>>>>,
+    /// Passed runtime invariance audit of the declared group.
+    pub invariance: InvarianceReport,
+}
+
+/// Reference-fit start: the configured init, else a seeded
+/// unit-Gaussian perturbation of `probe` canonicalized into `F` (the probe
+/// itself may be a saddle/wall point, e.g. all-zero BNN weights, which
+/// sends Pathfinder's saddle escape diverging).
+fn perturbed_init(
+    cfg: &TceConfig,
+    group: &SymmetryGroup,
+    probe: &[f64],
+) -> Result<Vec<f64>, SymmetryError> {
+    if let Some(init) = &cfg.init {
+        return Ok(init.clone());
+    }
+    let mut rng = stream(
+        cfg.contract.seed,
+        PhaseDomain::Production,
+        0,
+        StreamTag::Kernel,
+        0,
+    );
+    let perturbed: Vec<f64> = probe.iter().map(|&t| t + rng.normal_f64()).collect();
+    Ok(group.canonicalize(&perturbed)?.0)
+}
+
+/// Single-basin quotient reference for the confined HMC driver: one
+/// Pathfinder fit on the smooth `target` (same `budget_evals / 20` pool
+/// law as the multipath reference, but a single launch — the confined
+/// chains explore this basin), canonicalized into `F`.
+fn quotient_reference_single(
+    target: &dyn Target,
+    group: &SymmetryGroup,
+    cfg: &TceConfig,
+    probe: &[f64],
+) -> Result<(Arc<dyn Proposal>, Vec<PathfinderResult>), SymmetryQuotientError> {
+    use crate::tce::pathfinder::pathfinder;
+
+    let init = perturbed_init(cfg, group, probe)?;
+    let fit = pathfinder(
+        target,
+        Some(&init),
+        &PathfinderConfig::new(
+            cfg.contract.budget_evals / 20,
+            cfg.contract.seed,
+            cfg.contract.alpha,
+        ),
+    )?;
+    let (mean_in_f, g) = group.canonicalize(&fit.q.mean)?;
+    let cov_in_f = group.transform_covariance(&fit.q.cov(), &g)?;
+    let cand = PathfinderResult {
+        q: GaussianProposal::from_cov(mean_in_f, &cov_in_f)?,
+        elbo: fit.elbo,
+        mode: group.canonicalize(&fit.mode)?.0,
+        iterations: fit.iterations,
+        n_evals: fit.n_evals,
+        laplace: None,
+        saddle_escapes: fit.saddle_escapes,
+    };
+    let q0: Arc<dyn Proposal> = Arc::new(cand.q.clone());
+    Ok((q0, vec![cand]))
+}
+
+/// Fit the quotient reference: multipath Pathfinder basins on the smooth
+/// `target`, each basin Gaussian canonicalized into `F`, canonical
+/// duplicates merged (`same_basin`, higher ELBO wins). Returns the
+/// defensive basin mixture over quotient basins and the canonical basin
+/// fits (best ELBO first, as `multipath_basins` orders them).
+fn quotient_reference(
+    target: &dyn Target,
+    group: &SymmetryGroup,
+    cfg: &TceConfig,
+    probe: &[f64],
+) -> Result<(Arc<dyn Proposal>, Vec<PathfinderResult>), SymmetryQuotientError> {
+    // Default fit init: a seeded unit-Gaussian perturbation of the probe
+    // (as in `verify_invariance`). The probe itself may be a saddle or
+    // wall point (e.g. all-zero BNN weights, where every weight gradient
+    // vanishes), which sends Pathfinder's saddle escape diverging.
+    let init = perturbed_init(cfg, group, probe)?;
+    let alpha = cfg.contract.alpha;
+    let multi = multipath_basins(
+        target,
+        Some(&init),
+        &PathfinderConfig::new(cfg.contract.budget_evals / 20, cfg.contract.seed, alpha),
+        alpha,
+    )?;
+    // Quotient the basins: canonicalize each Gaussian into F and merge
+    // canonical duplicates, keeping the higher-ELBO representative per
+    // quotient basin.
+    let mut canon_basins: Vec<PathfinderResult> = Vec::new();
+    for basin in &multi.basins {
+        let (mean_in_f, g) = group.canonicalize(&basin.q.mean)?;
+        let cov_in_f = group.transform_covariance(&basin.q.cov(), &g)?;
+        let cand = PathfinderResult {
+            q: GaussianProposal::from_cov(mean_in_f, &cov_in_f)?,
+            elbo: basin.elbo,
+            mode: group.canonicalize(&basin.mode)?.0,
+            iterations: basin.iterations,
+            n_evals: basin.n_evals,
+            laplace: None,
+            saddle_escapes: basin.saddle_escapes,
+        };
+        if let Some(i) = canon_basins
+            .iter()
+            .position(|b| same_basin(b, &cand, alpha))
+        {
+            if cand.elbo > canon_basins[i].elbo {
+                canon_basins[i] = cand;
+            }
+        } else {
+            canon_basins.push(cand);
+        }
+    }
+    let mixture = basin_mixture(&canon_basins, alpha)?;
+    Ok((Arc::new(mixture), canon_basins))
+}
+
+/// Sample `target` with Cascade vNext on the canonical fundamental domain
+/// of `group`, then restore the full-space law `pi` exactly.
+///
+/// The run itself uses the folded extension [`FoldedDomainTarget`]
+/// (`|G| * pi(canon(x))`, smooth a.e. on all of `R^d`): the `run_tce`
+/// pilot/SMC machinery proposes unconstrained points, and a random point
+/// lies in the chamber `F` with probability only `1/|G|`, so the
+/// hard-walled [`FundamentalDomainTarget`] starves every unconstrained
+/// proposal of finite density. Draws from the folded law canonicalize to
+/// the chamber law `|G| * pi|_F` exactly (the chambers partition `R^d`),
+/// and an independent uniform pushforward `g_i ~ Unif(G)` then restores
+/// `pi` on the full space exactly (`|det J| = 1` throughout, zero added
+/// variance for every `G`-invariant observable). The declared group is
+/// refused unless [`SymmetryGroup::verify_invariance`] passes at `probe`
+/// (in target coordinates). A configured `cfg.init` is canonicalized into
+/// `F` first (a chamber representative of the same orbit).
+///
+/// Basin confinement: unless the caller supplies `cfg.q0`, the driver fits
+/// the usual multipath Pathfinder reference on the smooth `target` itself
+/// (priced by the same `budget_evals / 20` pool and defensive weight
+/// `lambda = alpha` that `run_tce`'s own reference uses; the folded
+/// potential's gradient jumps at chamber walls would corrupt BFGS curvature
+/// pairs), canonicalizes every basin Gaussian into `F` (mean and covariance
+/// through the realizing signed permutation), deduplicates basins that
+/// coincide after canonicalization (`same_basin`), and supplies the
+/// resulting quotient mixture together with the basins themselves
+/// (`TceConfig::prepared_basins`) for the folded run, so TCE's basin
+/// reweighting, stratified seeding and trapping checks see the
+/// discovered quotient basins instead of an opaque caller mixture.
+/// Genuine function-space basins survive; only their `|G|` symmetric copies
+/// collapse. Without this, multipath discovery re-locates every copy and
+/// strands SMC/stationary seeds in separated copies that can never jointly
+/// converge, so the run burns its whole evaluation budget.
+///
+/// Budget: every target evaluation of this driver — the invariance
+/// audit and the quotient reference fit included — is charged against
+/// the shared `cfg.contract.budget_evals` through one counting
+/// wrapper; the fitted reference's cost is subtracted before
+/// `run_tce` is called with the remainder, and added back to the
+/// reported `chamber.n_evals`, so the reported total is the true
+/// number of target calls and never exceeds the budget. If
+/// preprocessing alone exhausts the budget the driver returns
+/// [`SymmetryQuotientError::BudgetExhausted`] without starting the
+/// chamber run. `chamber.log_z` is corrected by `-ln|G|` (see
+/// [`SymmetryQuotientOutput`]).
+///
+/// # Errors
+///
+/// Returns an error if the invariance audit refuses the group, if the
+/// layout is invalid, or if the folded TCE run fails.
+pub fn run_fundamental_domain_tce(
+    target: &dyn Target,
+    group: &SymmetryGroup,
+    cfg: &TceConfig,
+    probe: &[f64],
+    seed: u64,
+) -> Result<SymmetryQuotientOutput, SymmetryQuotientError> {
+    let budget_total = cfg.contract.budget_evals as u64;
+    let used = AtomicU64::new(0);
+    let counted = SharedBudgetTarget::new(target, &used, budget_total);
+    let invariance = match group.verify_invariance(&counted, probe, seed) {
+        Ok(r) => r,
+        Err(_) if counted.exhausted() => {
+            return Err(SymmetryQuotientError::BudgetExhausted {
+                used: counted.used(),
+                budget: budget_total,
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut cfg = cfg.clone();
+    if let Some(init) = &cfg.init {
+        cfg.init = Some(group.canonicalize(init)?.0);
+    }
+    if cfg.q0.is_none() && cfg.prepared_basins.is_none() {
+        let (q0, basins) = match quotient_reference(&counted, group, &cfg, probe) {
+            Ok(pair) => pair,
+            Err(_) if counted.exhausted() => {
+                return Err(SymmetryQuotientError::BudgetExhausted {
+                    used: counted.used(),
+                    budget: budget_total,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(best) = basins.first() {
+            cfg.init = Some(best.mode.clone());
+        }
+        cfg.q0 = Some(q0);
+        cfg.prepared_basins = Some(basins);
+    }
+    let preprocessing = counted.used();
+    if preprocessing >= budget_total {
+        return Err(SymmetryQuotientError::BudgetExhausted {
+            used: preprocessing,
+            budget: budget_total,
+        });
+    }
+    // Charge preprocessing against the shared budget: the chamber run
+    // sees only the remainder, and the same capped counter keeps the
+    // grand total at or under `budget_total`.
+    cfg.contract.budget_evals = (budget_total - preprocessing) as usize;
+    let folded_target = FoldedDomainTarget::new(&counted, group);
+    let mut chamber = run_tce(&folded_target, &cfg)?;
+    let actual = counted.used();
+    chamber.n_evals = actual;
+    chamber.completed &= actual <= budget_total;
+    if chamber.log_z.is_finite() {
+        chamber.log_z -= group.log_order();
+    }
+    let canonical = |draws: &[Vec<f64>]| -> Result<Vec<Vec<f64>>, SymmetryError> {
+        draws
+            .iter()
+            .map(|x| Ok(group.canonicalize(x)?.0))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let draws_in_f = canonical(&chamber.draws)?;
+    let draws = group.pushforward_uniform_group(&draws_in_f, seed)?;
+    let chains = chamber
+        .stationary
+        .as_ref()
+        .map(|s| -> Result<Vec<Vec<Vec<f64>>>, SymmetryError> {
+            let chains_in_f: Vec<Vec<Vec<f64>>> = s
+                .chains
+                .iter()
+                .map(|c| canonical(c))
+                .collect::<Result<_, _>>()?;
+            group.pushforward_uniform_group_chains(&chains_in_f, seed)
+        })
+        .transpose()?;
+    Ok(SymmetryQuotientOutput {
+        chamber,
+        draws,
+        chains,
+        invariance,
+    })
+}
+
+/// Output of [`run_fundamental_domain_hmc`]: full-space draws and chains
+/// (uniform group pushforward of the chamber-confined chains), the
+/// chamber-space convergence diagnostics that stopped the run, and the
+/// evaluation/divergence accounting.
+#[derive(Debug)]
+pub struct FundamentalDomainHmcOutput {
+    /// Full-space draws pooled over chains.
+    pub draws: Vec<Vec<f64>>,
+    /// Full-space chains `[chain][draw]`.
+    pub chains: Vec<Vec<Vec<f64>>>,
+    /// `true` when the convergence stopping rule was met within budget.
+    pub converged: bool,
+    /// Convergence diagnostics at stop (chamber coordinates; function-space
+    /// diagnostics are identical after pushforward).
+    pub convergence: Convergence,
+    /// Total target evaluations actually made by the driver (audit,
+    /// reference fit, setup, warmup and production; never above
+    /// `cfg.contract.budget_evals`).
+    pub n_evals: u64,
+    /// Divergent transitions (`|dH| > MAX_ENERGY_ERROR`, the symmetric
+    /// endpoint rule).
+    pub n_divergent: u64,
+    /// Final per-chain step sizes after dual-averaging warmup.
+    pub step_sizes: Vec<f64>,
+    /// Passed runtime invariance audit of the declared group.
+    pub invariance: InvarianceReport,
+}
+
+struct ReflectedChain {
+    x: Vec<f64>,
+    lp: f64,
+    rng: Substream,
+    da: DualAveraging,
+    eps: f64,
+    warmed: bool,
+    draws: Vec<Vec<f64>>,
+}
+
+impl ReflectedChain {
+    /// One reflected-leapfrog HMC transition; returns
+    /// `(divergent, budget_exhausted)`. The budget is checked before
+    /// the transition and before every leapfrog step (and enforced by
+    /// the shared capped target itself), so an exhausted budget aborts
+    /// the trajectory mid-flight without accepting or recording a draw.
+    #[allow(clippy::too_many_arguments)]
+    fn transition(
+        &mut self,
+        inner: &SharedBudgetTarget<'_>,
+        folded: &FoldedDomainTarget<'_>,
+        group: &SymmetryGroup,
+        metric: &DriverMetric,
+        warmup: bool,
+    ) -> (bool, bool) {
+        if inner.exhausted() {
+            return (false, true);
+        }
+        let d = self.x.len();
+        let p0 = metric.sample_momentum(&mut self.rng, d);
+        let h0 = -self.lp + metric.kinetic(&p0, d);
+        // Jittered trajectory length uniform on (0, pi) (class T law).
+        let traj = core::f64::consts::PI * self.rng.uniform_f64_half_open();
+        let n_steps = ((traj / self.eps).round() as usize).max(1);
+        let (mut q, mut p) = (self.x.clone(), p0);
+        let mut ok = true;
+        let mut exhausted = false;
+        for _ in 0..n_steps {
+            if inner.exhausted() {
+                exhausted = true;
+                break;
+            }
+            if let Ok((q2, p2)) = metric.step(group, inner, &q, &p, self.eps) {
+                q = q2;
+                p = p2;
+            } else {
+                ok = false;
+                exhausted = inner.exhausted();
+                break;
+            }
+        }
+        if exhausted {
+            return (false, true);
+        }
+        let lp_prop = if ok {
+            folded.log_density(&q)
+        } else {
+            f64::NEG_INFINITY
+        };
+        if inner.exhausted() && !lp_prop.is_finite() {
+            return (false, true);
+        }
+        let dh = if lp_prop.is_finite() {
+            -lp_prop + metric.kinetic(&p, d) - h0
+        } else {
+            f64::INFINITY
+        };
+        // Symmetric endpoint rule (F-18): reject iff |dH| exceeds the bound.
+        let divergent = !(dh.abs() <= MAX_ENERGY_ERROR);
+        let accept_stat = if divergent { 0.0 } else { (-dh).exp().min(1.0) };
+        if warmup {
+            self.eps = self.da.update(accept_stat);
+        }
+        if !divergent && self.rng.uniform_f64() < accept_stat {
+            self.x = q;
+            self.lp = lp_prop;
+        }
+        (divergent, false)
+    }
+
+    /// Warmup (dual averaging to `HMC_OPTIMAL_ACCEPT`) once, then
+    /// `n_batch` production transitions recorded as draws. Returns
+    /// `(n_divergent, budget_exhausted)`; on exhaustion the batch stops
+    /// immediately (no draw for the aborted transition, warmup not
+    /// marked complete if it was interrupted).
+    #[allow(clippy::too_many_arguments)]
+    fn run_batch(
+        &mut self,
+        inner: &SharedBudgetTarget<'_>,
+        folded: &FoldedDomainTarget<'_>,
+        group: &SymmetryGroup,
+        metric: &DriverMetric,
+        n_warmup: usize,
+        n_batch: usize,
+    ) -> (u64, bool) {
+        let mut n_div = 0u64;
+        if !self.warmed {
+            for _ in 0..n_warmup {
+                let (dv, exhausted) = self.transition(inner, folded, group, metric, true);
+                n_div += u64::from(dv);
+                if exhausted {
+                    return (n_div, true);
+                }
+            }
+            self.eps = self.da.final_eps();
+            self.warmed = true;
+        }
+        for _ in 0..n_batch {
+            let (dv, exhausted) = self.transition(inner, folded, group, metric, false);
+            if exhausted {
+                return (n_div, true);
+            }
+            n_div += u64::from(dv);
+            self.draws.push(self.x.clone());
+        }
+        (n_div, inner.exhausted())
+    }
+}
+
+/// Exact fundamental-domain sampling by reflected-leapfrog HMC: chains are
+/// confined to the canonical chamber `F` by construction (every leapfrog
+/// step reflects `(q, p)` into `F`), so the `|G|` symmetric copies never
+/// appear as separated chain modes and the ordinary weight-space
+/// convergence diagnostics are meaningful. This is the kernel-level
+/// counterpart of [`run_fundamental_domain_tce`] for draws-only contracts:
+/// no SMC ensemble is built, so the whole evaluation budget goes to
+/// confined HMC transitions. Sizing follows the same laws as the TCE
+/// stationary continuation (`select_width_and_kernel` width,
+/// `optimal_warmup_length` warmup, dual averaging to
+/// `HMC_OPTIMAL_ACCEPT`, jittered `(0, pi)` trajectories); the inverse
+/// mass is a strictly `G`-invariant diagonal metric: the best quotient
+/// basin's canonical covariance diagonal, orbit-averaged so permuted
+/// block slots share one entry (a dense or non-invariant metric would
+/// break reversibility of the wall reflection — see
+/// [`SymmetryGroup::invariant_inv_mass`]), identity when the caller
+/// supplies `cfg.q0` without basins.
+/// Initial points are canonicalized reference draws, one per superchain.
+/// The reference is a single Pathfinder basin (the confined chains explore
+/// that basin; secondary genuine basins are the multi-basin
+/// [`run_fundamental_domain_tce`] driver's domain). Draws are pushed
+/// forward by `g_i ~ Unif(G)` for exact full-space `pi`-invariance. Runs
+/// in production batches until the convergence stopping rule is met or
+/// `cfg.contract.budget_evals` is exhausted.
+///
+/// Budget: one shared capped counter covers *all* target calls —
+/// invariance audit, reference fitting, init search, initial
+/// log-densities, warmup and production value/gradient calls. It is
+/// checked before every transition and every leapfrog step (and
+/// enforced atomically by the counter wrapper), so the total number
+/// of target calls never exceeds `budget_evals`; the reported
+/// `n_evals` is that true total, and `converged` is `false` whenever
+/// the budget ran out before the stopping rule was met.
+///
+/// # Errors
+///
+/// Returns an error if the invariance audit refuses the group, if the
+/// layout is invalid, or if the reference fit fails.
+pub fn run_fundamental_domain_hmc(
+    target: &dyn Target,
+    group: &SymmetryGroup,
+    cfg: &TceConfig,
+    probe: &[f64],
+    seed: u64,
+) -> Result<FundamentalDomainHmcOutput, SymmetryQuotientError> {
+    let budget = cfg.contract.budget_evals as u64;
+    let used = AtomicU64::new(0);
+    let counted = SharedBudgetTarget::new(target, &used, budget);
+    let invariance = match group.verify_invariance(&counted, probe, seed) {
+        Ok(r) => r,
+        Err(_) if counted.exhausted() => {
+            return Err(SymmetryQuotientError::BudgetExhausted {
+                used: counted.used(),
+                budget,
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let (q0, basins) = match &cfg.q0 {
+        Some(q0) => (Arc::clone(q0), Vec::new()),
+        None => match quotient_reference_single(&counted, group, cfg, probe) {
+            Ok(pair) => pair,
+            Err(_) if counted.exhausted() => {
+                return Err(SymmetryQuotientError::BudgetExhausted {
+                    used: counted.used(),
+                    budget,
+                });
+            }
+            Err(e) => return Err(e),
+        },
+    };
+    let d = target.dim();
+    let n_req = cfg.contract.n_req();
+    let decision = select_width_and_kernel(
+        &cfg.hardware,
+        &cfg.contract,
+        &KernelCostModel::prior(d, n_req),
+    )
+    .ok();
+    let chains_n = decision.map_or(4, |w| w.width).max(4);
+    let superchains = (chains_n / 2).clamp(2, 4);
+    let per_super = (chains_n / superchains).max(1);
+    let superchain_of: Vec<usize> = (0..chains_n)
+        .map(|c| (c / per_super).min(superchains - 1))
+        .collect();
+    // Strictly `G`-invariant diagonal inverse mass from the best
+    // canonical basin covariance diagonal (orbit-averaged); identity
+    // when no basin covariance is available.
+    let metric = match basins.first() {
+        Some(best) => DriverMetric::from_covariance_diag(group, &best.q.cov(), d)?,
+        None => DriverMetric::identity(d),
+    };
+    let folded = FoldedDomainTarget::new(&counted, group);
+    // One canonicalized, finite-density init per superchain: reference
+    // draws canonicalized into F, falling back to the best basin mode.
+    let mut inits: Vec<Vec<f64>> = Vec::new();
+    for s in 0..superchains {
+        let mut rng = stream(
+            seed,
+            PhaseDomain::Production,
+            1000 + s as u64,
+            StreamTag::Kernel,
+            0,
+        );
+        let mut init = None;
+        let mut tries = 0u64;
+        while init.is_none() && tries < budget && !counted.exhausted() {
+            tries += 1;
+            let cand = q0.sample(&mut rng);
+            if cand.len() != d {
+                break;
+            }
+            if let Ok((cand_f, _)) = group.canonicalize(&cand)
+                && folded.log_density(&cand_f).is_finite()
+            {
+                init = Some(cand_f);
+            }
+        }
+        let init = match init {
+            Some(i) => i,
+            None => match basins.first() {
+                Some(best) => best.mode.clone(),
+                None => group.canonicalize(probe)?.0,
+            },
+        };
+        inits.push(init);
+    }
+    let n_warmup = optimal_warmup_length(d, n_req).max(50);
+    let batch_draws = n_req.div_ceil(chains_n).max(50);
+    let eps0 = 1.0 / (d.max(1) as f64).powf(0.25);
+    let mut states: Vec<ReflectedChain> = (0..chains_n)
+        .map(|c| {
+            let x = inits[superchain_of[c] % inits.len()].clone();
+            let lp = folded.log_density(&x);
+            ReflectedChain {
+                x,
+                lp,
+                rng: stream(
+                    seed,
+                    PhaseDomain::Production,
+                    c as u64,
+                    StreamTag::Kernel,
+                    0,
+                ),
+                da: DualAveraging::new(eps0, HMC_OPTIMAL_ACCEPT),
+                eps: eps0,
+                warmed: false,
+                draws: Vec::new(),
+            }
+        })
+        .collect();
+    let mut n_divergent = 0u64;
+    let mut conv = convergence(
+        &states.iter().map(|s| s.draws.clone()).collect::<Vec<_>>(),
+        &superchain_of,
+        n_req,
+    );
+    let mut converged = false;
+    while !counted.exhausted() {
+        let draws_before: usize = states.iter().map(|s| s.draws.len()).sum();
+        let mut batch_div = 0u64;
+        let mut batch_exhausted = false;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(states.len());
+            for st in &mut states {
+                let metric_ref = &metric;
+                let folded_ref = &folded;
+                let counted_ref = &counted;
+                handles.push(scope.spawn(move || {
+                    st.run_batch(
+                        counted_ref,
+                        folded_ref,
+                        group,
+                        metric_ref,
+                        n_warmup,
+                        batch_draws,
+                    )
+                }));
+            }
+            for h in handles {
+                let (dv, exhausted) = h.join().unwrap_or((0, true));
+                batch_div += dv;
+                batch_exhausted |= exhausted;
+            }
+        });
+        n_divergent += batch_div;
+        let chains_now: Vec<Vec<Vec<f64>>> = states.iter().map(|s| s.draws.clone()).collect();
+        conv = convergence(&chains_now, &superchain_of, n_req);
+        if conv.met(n_req) {
+            converged = true;
+            break;
+        }
+        let draws_after: usize = states.iter().map(|s| s.draws.len()).sum();
+        if batch_exhausted || counted.exhausted() || draws_after == draws_before {
+            break;
+        }
+    }
+    // `converged` stays `false` unless the stopping rule was met
+    // above, so budget exhaustion before completing production is
+    // never reported as convergence.
+    let n_evals = counted.used();
+    let chains_in_f: Vec<Vec<Vec<f64>>> = states.iter().map(|s| s.draws.clone()).collect();
+    let chains = group.pushforward_uniform_group_chains(&chains_in_f, seed)?;
+    let draws: Vec<Vec<f64>> = chains.iter().flatten().cloned().collect();
+    Ok(FundamentalDomainHmcOutput {
+        draws,
+        chains,
+        converged,
+        convergence: conv,
+        n_evals,
+        n_divergent,
+        step_sizes: states.iter().map(|s| s.eps).collect(),
+        invariance,
+    })
 }
 
 #[cfg(test)]
@@ -1139,6 +2290,165 @@ mod tests {
         let n0: f64 = [3.0f64, -4.0, 0.0, 12.0].iter().map(|x| x * x).sum();
         let n1: f64 = pc.iter().map(|x| x * x).sum();
         assert_eq!(n0.to_bits(), n1.to_bits());
+    }
+
+    #[test]
+    fn reflected_leapfrog_invariant_metric_is_reversible_on_b2() {
+        // B2 = hyperoctahedral group on 2 blocks of length 1. The raw
+        // diagonal inverse mass [1, 4] is not G-invariant (the two
+        // coordinates are one permutation orbit); the orbit-averaged
+        // metric [2.5, 2.5] commutes with G, so reflection across the
+        // permutation wall is reversible. The step projects any
+        // supplied metric onto that invariant metric.
+        let group = SymmetryGroup::hyperoctahedral(2, 1, 2).unwrap();
+        let target = FnTarget::new(
+            2,
+            |x: &[f64]| -0.5 * x.iter().map(|v| v * v).sum::<f64>(),
+            |x: &[f64], g: &mut [f64]| {
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    *gi = -xi;
+                }
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            },
+        );
+        let invariant = group.invariant_inv_mass(&[1.0, 4.0]).unwrap();
+        assert_eq!(invariant, vec![2.5, 2.5]);
+        let q = vec![0.1, 0.2];
+        let p = vec![1.0, -0.2];
+        let eps = 0.1;
+        for metric in [invariant.as_slice(), &[1.0, 4.0][..]] {
+            let (q1, p1) =
+                reflected_leapfrog_step_metric(&group, &target, &q, &p, eps, metric).unwrap();
+            assert!(group.is_canonical(&q1).unwrap());
+            let rev_p1: Vec<f64> = p1.iter().map(|v| -v).collect();
+            let (q2, p2) =
+                reflected_leapfrog_step_metric(&group, &target, &q1, &rev_p1, eps, metric).unwrap();
+            for (a, &b) in q2.iter().zip(&q) {
+                assert!((a - b).abs() < 1e-13, "position reversibility: {a} vs {b}");
+            }
+            for (&a, &b) in p2.iter().zip(&p) {
+                assert!(
+                    (-a - b).abs() < 1e-13,
+                    "momentum reversibility: {} vs {b}",
+                    -a
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fundamental_domain_hmc_strict_eval_budget() {
+        use crate::laws::{HardwareProfile, UserContract};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        for budget in [1_000usize, 7_000] {
+            let evals = Arc::new(AtomicU64::new(0));
+            let e1 = Arc::clone(&evals);
+            let e2 = Arc::clone(&evals);
+            let target = FnTarget::new(
+                2,
+                move |x: &[f64]| {
+                    e1.fetch_add(1, Ordering::Relaxed);
+                    -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+                },
+                move |x: &[f64], g: &mut [f64]| {
+                    e2.fetch_add(1, Ordering::Relaxed);
+                    for (gi, &xi) in g.iter_mut().zip(x) {
+                        *gi = -xi;
+                    }
+                    -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+                },
+            );
+            let group = SymmetryGroup::hyperoctahedral(2, 1, 2).unwrap();
+            let mut cfg = TceConfig::new(
+                UserContract {
+                    budget_evals: budget,
+                    seed: 5,
+                    ..UserContract::default()
+                },
+                HardwareProfile::multicore(1e-5, 2, 16, 1 << 16),
+            );
+            cfg.q0 = Some(Arc::new(GaussianProposal::isotropic(vec![0.0; 2], 1.0)));
+            let out = run_fundamental_domain_hmc(&target, &group, &cfg, &[0.3, 1.2], 5)
+                .expect("HMC driver should run within budget");
+            let actual = evals.load(Ordering::Relaxed);
+            assert!(
+                actual <= budget as u64,
+                "budget {budget}: actual calls {actual} exceed budget"
+            );
+            assert_eq!(
+                out.n_evals, actual,
+                "budget {budget}: reported evals must equal actual calls"
+            );
+            if actual >= budget as u64 {
+                assert!(
+                    !out.converged,
+                    "budget {budget}: exhausted budget must not report convergence"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fundamental_domain_tce_charges_preprocessing_and_preserves_basins() {
+        use crate::laws::{HardwareProfile, UserContract};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let budget = 5_000usize;
+        let evals = Arc::new(AtomicU64::new(0));
+        let e1 = Arc::clone(&evals);
+        let e2 = Arc::clone(&evals);
+        let target = FnTarget::new(
+            2,
+            move |x: &[f64]| {
+                e1.fetch_add(1, Ordering::Relaxed);
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                e2.fetch_add(1, Ordering::Relaxed);
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    *gi = -xi;
+                }
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            },
+        );
+        let group = SymmetryGroup::hyperoctahedral(2, 1, 2).unwrap();
+        let mut cfg = TceConfig::new(
+            UserContract {
+                budget_evals: budget,
+                seed: 5,
+                ..UserContract::default()
+            },
+            HardwareProfile::multicore(1e-5, 2, 16, 1 << 16),
+        );
+        cfg.stationary = false;
+        cfg.force_depth = Some(0);
+        let out = run_fundamental_domain_tce(&target, &group, &cfg, &[0.3, 1.2], 5)
+            .expect("TCE quotient driver should run within budget");
+        let actual = evals.load(Ordering::Relaxed);
+        assert_eq!(
+            out.chamber.n_evals, actual,
+            "reported evals must include audit + reference fitting and equal actual calls"
+        );
+        assert!(
+            actual <= budget as u64 || !out.chamber.completed,
+            "actual {actual} over budget {budget} must be reflected in completion status"
+        );
+        assert!(
+            actual <= budget as u64,
+            "shared capped counter: actual {actual} exceeds budget {budget}"
+        );
+        // Prepared basins survive through TCE's reference/output interface.
+        assert_eq!(out.chamber.n_basins, Some(1));
+        // log_z matches the original target (Z = 2π for the unnormalized
+        // standard normal in d = 2), not the folded |G|·Z.
+        let log_z_true = (2.0 * core::f64::consts::PI).ln();
+        assert!(
+            (out.chamber.log_z - log_z_true).abs() < 0.75,
+            "corrected log_z {} vs original-target {}",
+            out.chamber.log_z,
+            log_z_true
+        );
     }
 
     fn mixture_draw(rng: &mut Substream, centers: &[f64]) -> Vec<f64> {
@@ -1443,6 +2753,157 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn permuted_target_pulls_back_density_and_gradient() {
+        // Blocked layout of a 2-hidden-unit layer-major vector:
+        // blocked = [w1_0, b1_0, w2_0, w1_1, b1_1, w2_1], remainder-free.
+        let perm = CoordinatePermutation::new(6, vec![0, 2, 4, 1, 3, 5]).unwrap();
+        let inner = ring_target(6, 3, 2);
+        let blocked = PermutedTarget::new(&inner, &perm);
+        let x_blocked = vec![0.3, -1.1, 0.7, 2.0, 0.2, -0.9];
+        let x_orig = perm.apply_inverse(&x_blocked).unwrap();
+        assert_eq!(perm.apply(&x_orig).unwrap(), x_blocked);
+        let mut grad_blocked = vec![0.0; 6];
+        let lp_blocked = blocked.log_density_grad(&x_blocked, &mut grad_blocked);
+        let mut grad_orig = vec![0.0; 6];
+        let lp_orig = inner.log_density_grad(&x_orig, &mut grad_orig);
+        assert_eq!(lp_blocked, lp_orig);
+        for (i, &p) in perm.perm().iter().enumerate() {
+            assert_eq!(grad_blocked[i], grad_orig[p], "coord {i}");
+        }
+        assert!(CoordinatePermutation::new(3, vec![0, 0, 1]).is_err());
+        assert!(CoordinatePermutation::new(3, vec![0, 1]).is_err());
+    }
+
+    #[test]
+    fn transform_covariance_pulls_gaussian_back_exactly() {
+        use crate::tce::proposal::{GaussianProposal, Proposal};
+
+        let group = SymmetryGroup::hyperoctahedral(7, 2, 3).unwrap();
+        let d = 7;
+        // PD covariance cov = A A^T + I for a fixed patterned A.
+        let mut cov = vec![0.0; d * d];
+        for i in 0..d {
+            for j in 0..d {
+                let aij = ((i * d + j) as f64) * 0.05 - 0.4;
+                for k in 0..d {
+                    let aik = ((i * d + k) as f64) * 0.05 - 0.4;
+                    let ajk = ((j * d + k) as f64) * 0.05 - 0.4;
+                    cov[i * d + j] += aik * ajk;
+                }
+                let _ = aij;
+            }
+            cov[i * d + i] += 1.0;
+        }
+        let mean = vec![0.3, -1.0, 2.0, 0.5, -0.2, 0.9, 4.0];
+        let q = GaussianProposal::from_cov(mean.clone(), &cov).unwrap();
+        let mut rng = stream(23, PhaseDomain::Production, 0, StreamTag::Kernel, 0);
+        let g = group.random_element(&mut rng);
+        let mean_moved = group.apply(&mean, &g).unwrap();
+        let cov_moved = group.transform_covariance(&cov, &g).unwrap();
+        let q_moved = GaussianProposal::from_cov(mean_moved, &cov_moved).unwrap();
+        for x in [
+            vec![0.1, 0.2, -0.3, 0.7, 1.1, -0.6, 0.0],
+            vec![-2.0, 0.5, 0.25, -1.0, 0.0, 3.0, 1.5],
+        ] {
+            let gx = group.apply(&x, &g).unwrap();
+            let (a, b) = (q.log_prob(&x), q_moved.log_prob(&gx));
+            assert!(
+                (a - b).abs() < 1e-9 * (1.0 + a.abs()),
+                "log_prob {a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn fundamental_domain_hmc_recovers_full_space() {
+        use crate::laws::{HardwareProfile, UserContract};
+
+        let group = SymmetryGroup::hyperoctahedral(4, 2, 2).unwrap();
+        let target = ring_target(4, 2, 2);
+        let cfg = TceConfig::new(
+            UserContract {
+                budget_evals: 80_000,
+                seed: 5,
+                ..UserContract::default()
+            },
+            HardwareProfile::multicore(1e-5, 2, 16, 1 << 16),
+        );
+        let probe = vec![0.3, -1.2, 2.0, 0.7];
+        let out = run_fundamental_domain_hmc(&target, &group, &cfg, &probe, 5)
+            .expect("reflected HMC should run on the ring target");
+        assert_ne!(out.draws.len(), 0);
+        assert_eq!(
+            out.draws.len(),
+            out.chains.iter().map(Vec::len).sum::<usize>()
+        );
+        assert!(out.chains.len() >= 4);
+        // All chains have equal length (lockstep batches).
+        assert!(out.chains.iter().all(|c| c.len() == out.chains[0].len()));
+        // Pushforward draws are full-space points of finite density with
+        // block norms concentrated near the ring radius (r2 ~ 1 per block).
+        for x in &out.draws {
+            assert!(target.log_density(x).is_finite());
+        }
+        let mean_r2: f64 = out
+            .draws
+            .iter()
+            .map(|x| {
+                (0..2)
+                    .map(|h| x[h * 2..(h + 1) * 2].iter().map(|v| v * v).sum::<f64>())
+                    .sum::<f64>()
+                    / 2.0
+            })
+            .sum::<f64>()
+            / out.draws.len() as f64;
+        assert!(
+            (mean_r2 - 1.0).abs() < 0.35,
+            "ring radius² should concentrate near 1, got {mean_r2}"
+        );
+    }
+
+    #[test]
+    fn fundamental_domain_tce_pushforward_recovers_full_space() {
+        use crate::laws::{HardwareProfile, UserContract};
+
+        let group = SymmetryGroup::hyperoctahedral(4, 2, 2).unwrap();
+        let target = ring_target(4, 2, 2);
+        let cfg = TceConfig::new(
+            UserContract {
+                budget_evals: 60_000,
+                seed: 3,
+                ..UserContract::default()
+            },
+            HardwareProfile::multicore(1e-5, 2, 16, 1 << 16),
+        );
+        let probe = vec![0.3, -1.2, 2.0, 0.7];
+        let out = run_fundamental_domain_tce(&target, &group, &cfg, &probe, 3)
+            .expect("chamber TCE should run on the ring target");
+        assert!(out.invariance.n_checked > 0);
+        assert!(!out.draws.is_empty(), "pushforward draws must be nonempty");
+        assert_eq!(out.draws.len(), out.chamber.draws.len());
+        // Canonicalizing a folded draw lands in F.
+        assert!(out.chamber.draws.iter().all(|x| {
+            group
+                .is_canonical(&group.canonicalize(x).unwrap().0)
+                .unwrap()
+        }));
+        // Pushforward preserves the G-invariant observable `sorted squared
+        // block norms` exactly, draw by draw.
+        let inv = |x: &[f64]| {
+            let mut v = [0.0f64; 2];
+            for h in 0..2 {
+                v[h] = x[h * 2..(h + 1) * 2].iter().map(|y| y * y).sum();
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v
+        };
+        for (full, chamber_draw) in out.draws.iter().zip(&out.chamber.draws) {
+            assert_eq!(inv(full), inv(chamber_draw));
+            assert!(target.log_density(full).is_finite());
         }
     }
 }

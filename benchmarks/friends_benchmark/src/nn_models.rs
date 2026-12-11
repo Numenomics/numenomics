@@ -99,6 +99,44 @@ impl DigitsBnn {
         Self::MAP_DIM
     }
 
+    /// Length of one hidden-unit block in blocked layout:
+    /// `(W1[h, :] (64), b1[h] (1), W2[:, h] (10))`.
+    pub const BLOCK_DIM: usize = Self::D_IN + 1 + Self::N_CLASSES;
+
+    /// Exact hyperoctahedral symmetry group `B_8 = S_8 ⋉ {±1}^8` in blocked
+    /// coordinates (see [`Self::symmetry_blocked_perm`]): permuting hidden
+    /// units or flipping `(W1[h, :], b1[h], W2[:, h])` (odd `tanh`) leaves
+    /// every logit — hence the likelihood and the isotropic-per-layer
+    /// priors — exactly invariant. Refused at runtime by
+    /// `verify_invariance` if ever called on a target breaking it.
+    pub fn symmetry_group(
+    ) -> Result<
+        numenomics_vnext::symmetry::SymmetryGroup,
+        numenomics_vnext::symmetry::SymmetryError,
+    > {
+        numenomics_vnext::symmetry::SymmetryGroup::hyperoctahedral(
+            Self::BNN_DIM,
+            Self::BLOCK_DIM,
+            Self::HIDDEN,
+        )
+    }
+
+    /// Blocked-layout permutation: `blocked[i] = original[perm[i]]`, grouping
+    /// each hidden unit's scattered layer-major parameters contiguously,
+    /// followed by the untouched remainder `(b2, log_tau_1, log_tau_2)`.
+    pub fn symmetry_blocked_perm() -> Vec<usize> {
+        let mut perm = Vec::with_capacity(Self::BNN_DIM);
+        for h in 0..Self::HIDDEN {
+            perm.extend(h * Self::D_IN..(h + 1) * Self::D_IN);
+            perm.push(Self::OFF_B1 + h);
+            for c in 0..Self::N_CLASSES {
+                perm.push(Self::OFF_W2 + c * Self::HIDDEN + h);
+            }
+        }
+        perm.extend(Self::OFF_B2..Self::BNN_DIM);
+        perm
+    }
+
     /// Forward pass returning 10 class logits. Works for both MAP (`len == 610`) and BNN (`len == 612`).
     pub fn forward_logits(&self, params: &[f64], x: &[f64; 64]) -> [f64; 10] {
         let mut a = [0.0_f64; Self::HIDDEN];
@@ -207,8 +245,8 @@ impl DigitsBnn {
             for h in 0..Self::HIDDEN {
                 let w_off = h * Self::D_IN;
                 let mut z = params[Self::OFF_B1 + h];
-                for j in 0..Self::D_IN {
-                    z += params[w_off + j] * xi[j];
+                for (&w, &xj) in params[w_off..w_off + Self::D_IN].iter().zip(xi.iter()) {
+                    z += w * xj;
                 }
                 a[h] = z.tanh();
             }
@@ -221,8 +259,10 @@ impl DigitsBnn {
                 }
                 logits[c] = z;
             }
-            let probs = softmax_10(&logits);
-            ll += logits[yi] - logsumexp_10(&logits);
+            // One exp pass serves both the softmax probs and the logsumexp
+            // (identical arithmetic to computing them separately).
+            let (probs, lse) = softmax_10_logsumexp(&logits);
+            ll += logits[yi] - lse;
 
             let mut g_a = [0.0_f64; Self::HIDDEN];
             for c in 0..Self::N_CLASSES {
@@ -238,8 +278,11 @@ impl DigitsBnn {
                 let g_z = g_a[h] * (1.0 - a[h] * a[h]);
                 grad[Self::OFF_B1 + h] += g_z;
                 let w_off = h * Self::D_IN;
-                for j in 0..Self::D_IN {
-                    grad[w_off + j] += g_z * xi[j];
+                for (&xj, g) in xi
+                    .iter()
+                    .zip(grad[w_off..w_off + Self::D_IN].iter_mut())
+                {
+                    *g += g_z * xj;
                 }
             }
         }
@@ -250,6 +293,10 @@ impl DigitsBnn {
     pub fn fisher_diag(&self, w: &[f64], prior_sigma: f64) -> Vec<f64> {
         let mut diag = vec![1.0 / (prior_sigma * prior_sigma); Self::MAP_DIM];
         let mut g_c = vec![0.0_f64; Self::MAP_DIM];
+        // Reused per-sample accumulators (zero-filled each sample) instead of
+        // allocating two `MAP_DIM` vectors per training point.
+        let mut e_g = vec![0.0_f64; Self::MAP_DIM];
+        let mut e_g2 = vec![0.0_f64; Self::MAP_DIM];
         for xi in &self.x_train {
             let mut a = [0.0_f64; Self::HIDDEN];
             for h in 0..Self::HIDDEN {
@@ -273,8 +320,8 @@ impl DigitsBnn {
 
             // For each class c, Fisher contribution is p_c * (g_c - E[g])^2.
             // Compute E[g^2] and (E[g])^2 per parameter via the 10 class Jacobians.
-            let mut e_g = vec![0.0_f64; Self::MAP_DIM];
-            let mut e_g2 = vec![0.0_f64; Self::MAP_DIM];
+            e_g.fill(0.0);
+            e_g2.fill(0.0);
             for c in 0..Self::N_CLASSES {
                 let pc = probs[c];
                 if pc < 1e-12 {
@@ -387,6 +434,26 @@ fn ln_1p_exp(x: f64) -> f64 {
     }
 }
 
+/// Softmax probabilities and logsumexp from a single exp pass; arithmetic
+/// (max shift, sequential sum, `1/sum` scaling) is identical to computing
+/// [`softmax_10`] and [`logsumexp_10`] separately.
+#[inline]
+fn softmax_10_logsumexp(logits: &[f64; 10]) -> ([f64; 10], f64) {
+    let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut out = [0.0_f64; 10];
+    let mut sum = 0.0_f64;
+    for c in 0..10 {
+        let e = (logits[c] - m).exp();
+        out[c] = e;
+        sum += e;
+    }
+    let inv = 1.0 / sum;
+    for v in &mut out {
+        *v *= inv;
+    }
+    (out, m + sum.ln())
+}
+
 #[inline]
 fn softmax_10(logits: &[f64; 10]) -> [f64; 10] {
     let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -496,6 +563,42 @@ impl BreastCancerBnn {
         Self::MAP_DIM
     }
 
+    /// Length of one hidden-unit block in blocked layout:
+    /// `(W1[h, :] (30), b1[h] (1), W2[h] (1))`.
+    pub const BLOCK_DIM: usize = Self::D_IN + 1 + 1;
+
+    /// Exact hyperoctahedral symmetry group `B_8 = S_8 ⋉ {±1}^8` in blocked
+    /// coordinates (see [`Self::symmetry_blocked_perm`]): permuting hidden
+    /// units or flipping `(W1[h, :], b1[h], W2[h])` (odd `tanh`) leaves the
+    /// logit — hence the likelihood and the isotropic-per-layer priors —
+    /// exactly invariant. Refused at runtime by `verify_invariance` if ever
+    /// called on a target breaking it.
+    pub fn symmetry_group(
+    ) -> Result<
+        numenomics_vnext::symmetry::SymmetryGroup,
+        numenomics_vnext::symmetry::SymmetryError,
+    > {
+        numenomics_vnext::symmetry::SymmetryGroup::hyperoctahedral(
+            Self::BNN_DIM,
+            Self::BLOCK_DIM,
+            Self::HIDDEN,
+        )
+    }
+
+    /// Blocked-layout permutation: `blocked[i] = original[perm[i]]`, grouping
+    /// each hidden unit's scattered layer-major parameters contiguously,
+    /// followed by the untouched remainder `(b2, log_tau_1, log_tau_2)`.
+    pub fn symmetry_blocked_perm() -> Vec<usize> {
+        let mut perm = Vec::with_capacity(Self::BNN_DIM);
+        for h in 0..Self::HIDDEN {
+            perm.extend(h * Self::D_IN..(h + 1) * Self::D_IN);
+            perm.push(Self::OFF_B1 + h);
+            perm.push(Self::OFF_W2 + h);
+        }
+        perm.extend(Self::OFF_B2..Self::BNN_DIM);
+        perm
+    }
+
     pub fn forward_logit(&self, params: &[f64], x: &[f64; 30]) -> f64 {
         let mut out = params[Self::OFF_B2];
         for h in 0..Self::HIDDEN {
@@ -584,8 +687,8 @@ impl BreastCancerBnn {
             for h in 0..Self::HIDDEN {
                 let w_off = h * Self::D_IN;
                 let mut z = params[Self::OFF_B1 + h];
-                for j in 0..Self::D_IN {
-                    z += params[w_off + j] * xi[j];
+                for (&w, &xj) in params[w_off..w_off + Self::D_IN].iter().zip(xi.iter()) {
+                    z += w * xj;
                 }
                 let th = z.tanh();
                 a[h] = th;
@@ -600,8 +703,11 @@ impl BreastCancerBnn {
                 let g_z = g_logit * params[Self::OFF_W2 + h] * (1.0 - a[h] * a[h]);
                 grad[Self::OFF_B1 + h] += g_z;
                 let w_off = h * Self::D_IN;
-                for j in 0..Self::D_IN {
-                    grad[w_off + j] += g_z * xi[j];
+                for (&xj, g) in xi
+                    .iter()
+                    .zip(grad[w_off..w_off + Self::D_IN].iter_mut())
+                {
+                    *g += g_z * xj;
                 }
             }
         }
@@ -759,6 +865,92 @@ mod tests {
             |p, g| m.map_log_density_grad(p, g, 1.0),
             "breast_cancer_map",
         );
+    }
+
+    #[test]
+    fn symmetry_quotient_structure_verified_for_real_bnns() {
+        use numenomics_vnext::symmetry::{CoordinatePermutation, PermutedTarget};
+        use numenomics_vnext::target::FnTarget;
+
+        // Digits (64 -> 8 -> 10): group audit + generator function invariance.
+        {
+            let m = DigitsBnn::new();
+            let group = DigitsBnn::symmetry_group().unwrap();
+            assert_eq!(group.dim(), m.dim());
+            let perm = CoordinatePermutation::new(m.dim(), DigitsBnn::symmetry_blocked_perm())
+                .unwrap();
+            let target = FnTarget::new(
+                m.dim(),
+                |x: &[f64]| {
+                    let mut g = vec![0.0; x.len()];
+                    m.log_density_grad(x, &mut g)
+                },
+                |x: &[f64], g: &mut [f64]| m.log_density_grad(x, g),
+            );
+            let blocked = PermutedTarget::new(&target, &perm);
+            let report = group
+                .verify_invariance(&blocked, &vec![0.0; m.dim()], 7)
+                .unwrap();
+            assert!(report.n_checked > 0);
+            // Every generator leaves all test logits invariant (to rounding).
+            let mut rng = BaselineRng::new(303);
+            let orig: Vec<f64> = (0..m.dim()).map(|_| 0.3 * rng.normal()).collect();
+            let blocked_x = perm.apply(&orig).unwrap();
+            for generator in group.generators() {
+                let moved_orig = perm
+                    .apply_inverse(&group.apply(&blocked_x, &generator).unwrap())
+                    .unwrap();
+                for xi in m.x_test.iter().take(4) {
+                    let a = m.forward_logits(&orig, xi);
+                    let b = m.forward_logits(&moved_orig, xi);
+                    for c in 0..10 {
+                        assert!(
+                            (a[c] - b[c]).abs() < 1e-9 * (1.0 + a[c].abs()),
+                            "digits generator logit drift class {c}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Breast cancer (30 -> 8 -> 1): group audit + generator invariance.
+        {
+            let m = BreastCancerBnn::new();
+            let group = BreastCancerBnn::symmetry_group().unwrap();
+            assert_eq!(group.dim(), m.dim());
+            let perm =
+                CoordinatePermutation::new(m.dim(), BreastCancerBnn::symmetry_blocked_perm())
+                    .unwrap();
+            let target = FnTarget::new(
+                m.dim(),
+                |x: &[f64]| {
+                    let mut g = vec![0.0; x.len()];
+                    m.log_density_grad(x, &mut g)
+                },
+                |x: &[f64], g: &mut [f64]| m.log_density_grad(x, g),
+            );
+            let blocked = PermutedTarget::new(&target, &perm);
+            let report = group
+                .verify_invariance(&blocked, &vec![0.0; m.dim()], 11)
+                .unwrap();
+            assert!(report.n_checked > 0);
+            let mut rng = BaselineRng::new(404);
+            let orig: Vec<f64> = (0..m.dim()).map(|_| 0.3 * rng.normal()).collect();
+            let blocked_x = perm.apply(&orig).unwrap();
+            for generator in group.generators() {
+                let moved_orig = perm
+                    .apply_inverse(&group.apply(&blocked_x, &generator).unwrap())
+                    .unwrap();
+                for xi in m.x_test.iter().take(4) {
+                    let a = m.forward_logit(&orig, xi);
+                    let b = m.forward_logit(&moved_orig, xi);
+                    assert!(
+                        (a - b).abs() < 1e-9 * (1.0 + a.abs()),
+                        "breast generator logit drift {a} vs {b}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
