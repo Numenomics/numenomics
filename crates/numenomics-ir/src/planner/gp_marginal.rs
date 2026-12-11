@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{IrError, IrResult};
 use crate::linalg;
-use numenomics_core::rng::Substream;
 use crate::scalar::{Dual, Real};
+use numenomics_core::rng::Substream;
 
 const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
 const SQRT_3: f64 = 1.732_050_807_568_877_2;
@@ -350,7 +350,8 @@ impl GpMarginalModel {
         Ok((cond_mean, cond_cov))
     }
 
-    /// Exact conditional back-sampler drawing `f | y, alpha, ell, sigma`.
+    /// Exact conditional back-sampler drawing `f | y, alpha, ell, sigma` via Matheron's rule
+    /// and pivoted Cholesky without artificial jitter.
     ///
     /// # Errors
     /// Returns [`IrError`] if hyperparameters are invalid or Cholesky fails.
@@ -362,25 +363,82 @@ impl GpMarginalModel {
         sigma: f64,
         rng: &mut Substream,
     ) -> IrResult<Vec<f64>> {
-        let (cond_mean, mut cond_cov) = self.conditional(mean, alpha, ell, sigma)?;
+        validate_hyperparams(alpha, ell, sigma)?;
+        let _ = self.residual(mean)?;
         let n = self.n;
-        let mut l = cond_cov.clone();
-        if linalg::cholesky_f64(&mut l, n).is_err() {
-            // Smooth SE kernels can have near-zero conditional eigenvalues at ~1e-16;
-            // add minimal relative jitter only if exact Cholesky hits roundoff.
-            let jitter = 1e-12 * alpha * alpha;
-            for i in 0..n {
-                cond_cov[i * n + i] += jitter;
+
+        let mut k_mat = vec![0.0; n * n];
+        for i in 0..n {
+            k_mat[i * n + i] = alpha * alpha;
+            for j in 0..i {
+                let k = self.kernel.eval_f64(self.dist(i, j), alpha, ell);
+                k_mat[i * n + j] = k;
+                k_mat[j * n + i] = k;
             }
-            l = cond_cov;
-            linalg::cholesky_f64(&mut l, n)?;
         }
-        let z: Vec<f64> = (0..n).map(|_| rng.normal_f64()).collect();
-        let mut out = cond_mean;
+
+        let mut l_c = self.build_cov(alpha, ell, sigma);
+        linalg::cholesky_f64(&mut l_c, n)?;
+
+        // Pivoted Cholesky of K (complete diagonal pivoting) preserves exact zero eigenvalues
+        // for duplicate inputs and avoids artificial jitter.
+        let mut l_k = vec![0.0; n * n];
+        let mut diag: Vec<f64> = (0..n).map(|i| k_mat[i * n + i]).collect();
+        let mut perm: Vec<usize> = (0..n).collect();
+        let tol = 1e-15 * alpha * alpha;
+        let mut rank = 0;
+        for r in 0..n {
+            let mut best_k = r;
+            let mut best_d = diag[perm[r]];
+            for k in (r + 1)..n {
+                let d = diag[perm[k]];
+                if d > best_d {
+                    best_d = d;
+                    best_k = k;
+                }
+            }
+            if !(best_d.is_finite() && best_d > tol) {
+                break;
+            }
+            perm.swap(r, best_k);
+            let piv = perm[r];
+            let l_rr = best_d.sqrt();
+            l_k[piv * n + r] = l_rr;
+            for k in (r + 1)..n {
+                let i = perm[k];
+                let mut dot = 0.0;
+                for s in 0..r {
+                    dot += l_k[piv * n + s] * l_k[i * n + s];
+                }
+                let l_ir = (k_mat[i * n + piv] - dot) / l_rr;
+                l_k[i * n + r] = l_ir;
+                diag[i] -= l_ir * l_ir;
+            }
+            rank = r + 1;
+        }
+
+        let z_prior: Vec<f64> = (0..rank).map(|_| rng.normal_f64()).collect();
+        let mut f_prior = vec![0.0; n];
+        for i in 0..n {
+            let mut s = mean.map_or(0.0, |m| m[i]);
+            for r in 0..rank {
+                s += l_k[i * n + r] * z_prior[r];
+            }
+            f_prior[i] = s;
+        }
+
+        // Matheron's rule: f_cond = f_prior + K (K + sigma^2 I)^{-1} (y - f_prior - eps).
+        let mut w: Vec<f64> = (0..n)
+            .map(|i| self.y[i] - f_prior[i] - sigma * rng.normal_f64())
+            .collect();
+        linalg::solve_lower(&l_c, n, &mut w);
+        linalg::solve_upper_t(&l_c, n, &mut w);
+
+        let mut out = f_prior;
         for i in 0..n {
             let mut s = 0.0;
-            for j in 0..=i {
-                s += l[i * n + j] * z[j];
+            for j in 0..n {
+                s += k_mat[i * n + j] * w[j];
             }
             out[i] += s;
         }
@@ -449,11 +507,11 @@ impl StateSpaceMatern {
                 actual: m.len(),
             });
         }
-        Ok(match self.kernel {
+        match self.kernel {
             GpKernel::Matern12 => self.kalman_m12(mean, alpha, ell, sigma),
             GpKernel::Matern32 => self.kalman_m32(mean, alpha, ell, sigma),
             GpKernel::SquaredExponential => unreachable!(),
-        })
+        }
     }
 
     fn kalman_m12<T: Real>(
@@ -462,7 +520,7 @@ impl StateSpaceMatern {
         alpha: &T,
         ell: &T,
         sigma: &T,
-    ) -> T {
+    ) -> IrResult<T> {
         let p_inf = alpha.sq();
         let s2 = sigma.sq();
         let inv_ell = ell.recip();
@@ -475,9 +533,10 @@ impl StateSpaceMatern {
         for (k, &orig_idx) in self.perm.iter().enumerate() {
             if k > 0 {
                 let dt = T::cst(self.t_sorted[k] - self.t_sorted[k - 1]);
-                let a = (T::cst(0.0) - dt * inv_ell.clone()).exp();
+                let u = dt * inv_ell.clone();
+                let a = (T::cst(0.0) - u.clone()).exp();
                 let a2 = a.sq();
-                let q = p_inf.clone() * (T::cst(1.0) - a2.clone());
+                let q = p_inf.clone() * (T::cst(0.0) - (T::cst(-2.0) * u).exp_m1());
                 m = a * m;
                 p = a2 * p + q;
             }
@@ -488,6 +547,12 @@ impl StateSpaceMatern {
             };
             let v = obs - m.clone();
             let s = p.clone() + s2.clone();
+            let sv = s.value();
+            if !(sv.is_finite() && sv > 0.0) {
+                return Err(IrError::NotPositiveDefinite(format!(
+                    "Kalman innovation variance must be finite and positive, got {sv}"
+                )));
+            }
             log_z = log_z - half.clone() * (ln_2pi.clone() + s.ln() + v.sq() / s.clone());
             let gain = p.clone() / s.clone();
             m = m + gain.clone() * v;
@@ -495,7 +560,7 @@ impl StateSpaceMatern {
             let one_minus_k = T::cst(1.0) - gain.clone();
             p = one_minus_k.sq() * p + gain.sq() * s2.clone();
         }
-        log_z
+        Ok(log_z)
     }
 
     fn kalman_m32<T: Real>(
@@ -504,11 +569,11 @@ impl StateSpaceMatern {
         alpha: &T,
         ell: &T,
         sigma: &T,
-    ) -> T {
+    ) -> IrResult<T> {
         let lambda = T::cst(SQRT_3) / ell.clone();
         let lam2 = lambda.sq();
         let p00_inf = alpha.sq();
-        let p11_inf = lam2.clone() * p00_inf.clone();
+        let p11_inf = lam2 * p00_inf.clone();
         let s2 = sigma.sq();
         let half = T::cst(0.5);
         let ln_2pi = T::cst(TAU.ln());
@@ -522,16 +587,9 @@ impl StateSpaceMatern {
 
         for (k, &orig_idx) in self.perm.iter().enumerate() {
             if k > 0 {
-                let dt = T::cst(self.t_sorted[k] - self.t_sorted[k - 1]);
-                let u = lambda.clone() * dt.clone();
-                let e = (T::cst(0.0) - u.clone()).exp();
-                let a00 = e.clone() * (T::cst(1.0) + u.clone());
-                let a01 = e.clone() * dt;
-                let a10 = (T::cst(0.0) - e.clone()) * lam2.clone() * u.clone() / lambda.clone();
-                // Note: a10 = -e * lam2 * dt = -e * lambda * u.
-                let _ = a10;
-                let a10 = (T::cst(0.0) - e.clone()) * lambda.clone() * u.clone();
-                let a11 = e * (T::cst(1.0) - u);
+                let dt = self.t_sorted[k] - self.t_sorted[k - 1];
+                let ([a00, a01, a10, a11], [q00, q01, q11]) =
+                    matern32_step(dt, &lambda, &p00_inf, &p11_inf);
 
                 let nm0 = a00.clone() * m0.clone() + a01.clone() * m1.clone();
                 let nm1 = a10.clone() * m0 + a11.clone() * m1;
@@ -546,12 +604,7 @@ impl StateSpaceMatern {
 
                 let apa00 = ap00.clone() * a00.clone() + ap01.clone() * a01.clone();
                 let apa01 = ap00 * a10.clone() + ap01 * a11.clone();
-                let apa11 = ap10 * a10.clone() + ap11 * a11.clone();
-
-                // Q = P_inf - A * P_inf * A^T:
-                let q00 = p00_inf.clone() - (a00.sq() * p00_inf.clone() + a01.sq() * p11_inf.clone());
-                let q01 = T::cst(0.0) - (a00 * a10.clone() * p00_inf.clone() + a01 * a11.clone() * p11_inf.clone());
-                let q11 = p11_inf.clone() - (a10.sq() * p00_inf.clone() + a11.sq() * p11_inf.clone());
+                let apa11 = ap10 * a10 + ap11 * a11;
 
                 p00 = apa00 + q00;
                 p01 = apa01 + q01;
@@ -565,6 +618,12 @@ impl StateSpaceMatern {
             };
             let v = obs - m0.clone();
             let s = p00.clone() + s2.clone();
+            let sv = s.value();
+            if !(sv.is_finite() && sv > 0.0) {
+                return Err(IrError::NotPositiveDefinite(format!(
+                    "Kalman innovation variance must be finite and positive, got {sv}"
+                )));
+            }
             log_z = log_z - half.clone() * (ln_2pi.clone() + s.ln() + v.sq() / s.clone());
 
             let k0 = p00.clone() / s.clone();
@@ -575,16 +634,15 @@ impl StateSpaceMatern {
             // Joseph form for (I - K H) P (I - K H)^T + s2 * K K^T where H = [1, 0]:
             let c0 = T::cst(1.0) - k0.clone();
             let np00 = c0.sq() * p00.clone() + k0.sq() * s2.clone();
-            let np01 = c0.clone() * (p01.clone() - k1.clone() * p00.clone())
+            let np01 = c0 * (p01.clone() - k1.clone() * p00.clone())
                 + k0.clone() * k1.clone() * s2.clone();
-            let np11 = (p11 - k1.clone() * p01.clone())
-                - k1.clone() * (p01 - k1.clone() * p00)
+            let np11 = (p11 - k1.clone() * p01.clone()) - k1.clone() * (p01 - k1.clone() * p00)
                 + k1.sq() * s2.clone();
             p00 = np00;
             p01 = np01;
             p11 = np11;
         }
-        log_z
+        Ok(log_z)
     }
 
     /// Exact `O(N)` Kalman marginal log-density and forward-mode `Dual<f64>` gradients wrt
@@ -646,8 +704,8 @@ impl StateSpaceMatern {
             });
         }
         let f_sorted = match self.kernel {
-            GpKernel::Matern12 => self.ffbs_m12(mean, alpha, ell, sigma, rng),
-            GpKernel::Matern32 => self.ffbs_m32(mean, alpha, ell, sigma, rng),
+            GpKernel::Matern12 => self.ffbs_m12(mean, alpha, ell, sigma, rng)?,
+            GpKernel::Matern32 => self.ffbs_m32(mean, alpha, ell, sigma, rng)?,
             GpKernel::SquaredExponential => unreachable!(),
         };
         let mut out = vec![0.0; n];
@@ -665,7 +723,7 @@ impl StateSpaceMatern {
         ell: f64,
         sigma: f64,
         rng: &mut Substream,
-    ) -> Vec<f64> {
+    ) -> IrResult<Vec<f64>> {
         let n = self.t_sorted.len();
         let p_inf = alpha * alpha;
         let s2 = sigma * sigma;
@@ -682,8 +740,9 @@ impl StateSpaceMatern {
         for (k, &orig_idx) in self.perm.iter().enumerate() {
             if k > 0 {
                 let dt = self.t_sorted[k] - self.t_sorted[k - 1];
-                let a = (-dt * inv_ell).exp();
-                let q = p_inf * (1.0 - a * a);
+                let u = dt * inv_ell;
+                let a = (-u).exp();
+                let q = -p_inf * (-2.0 * u).exp_m1();
                 a_step[k] = a;
                 m *= a;
                 p = a * a * p + q;
@@ -693,6 +752,11 @@ impl StateSpaceMatern {
             let obs = self.y_sorted[k] - mean.map_or(0.0, |mu| mu[orig_idx]);
             let v = obs - m;
             let s = p + s2;
+            if !(s.is_finite() && s > 0.0) {
+                return Err(IrError::NotPositiveDefinite(format!(
+                    "Kalman innovation variance must be finite and positive, got {s}"
+                )));
+            }
             let gain = p / s;
             m += gain * v;
             let c = 1.0 - gain;
@@ -704,18 +768,22 @@ impl StateSpaceMatern {
         let mut f_draw = vec![0.0; n];
         f_draw[n - 1] = m_filt[n - 1] + p_filt[n - 1].max(0.0).sqrt() * rng.normal_f64();
         for k in (0..n - 1).rev() {
+            if self.t_sorted[k + 1] - self.t_sorted[k] <= 0.0 {
+                f_draw[k] = f_draw[k + 1];
+                continue;
+            }
             let pp = p_pred[k + 1];
-            let (mu_b, var_b) = if pp <= 0.0 {
-                (m_filt[k], p_filt[k])
-            } else {
-                let g = p_filt[k] * a_step[k + 1] / pp;
-                let mu = m_filt[k] + g * (f_draw[k + 1] - m_pred[k + 1]);
-                let var = p_filt[k] - g * a_step[k + 1] * p_filt[k];
-                (mu, var)
-            };
+            if !(pp.is_finite() && pp > 0.0) {
+                return Err(IrError::NotPositiveDefinite(format!(
+                    "RTS predictive variance must be finite and positive for dt > 0, got {pp}"
+                )));
+            }
+            let g = p_filt[k] * a_step[k + 1] / pp;
+            let mu_b = m_filt[k] + g * (f_draw[k + 1] - m_pred[k + 1]);
+            let var_b = p_filt[k] - g * a_step[k + 1] * p_filt[k];
             f_draw[k] = mu_b + var_b.max(0.0).sqrt() * rng.normal_f64();
         }
-        f_draw
+        Ok(f_draw)
     }
 
     fn ffbs_m32(
@@ -725,7 +793,7 @@ impl StateSpaceMatern {
         ell: f64,
         sigma: f64,
         rng: &mut Substream,
-    ) -> Vec<f64> {
+    ) -> IrResult<Vec<f64>> {
         let n = self.t_sorted.len();
         let lambda = SQRT_3 / ell;
         let lam2 = lambda * lambda;
@@ -748,12 +816,8 @@ impl StateSpaceMatern {
         for (k, &orig_idx) in self.perm.iter().enumerate() {
             if k > 0 {
                 let dt = self.t_sorted[k] - self.t_sorted[k - 1];
-                let u = lambda * dt;
-                let e = (-u).exp();
-                let a00 = e * (1.0 + u);
-                let a01 = e * dt;
-                let a10 = -e * lambda * u;
-                let a11 = e * (1.0 - u);
+                let ([a00, a01, a10, a11], [q00, q01, q11]) =
+                    matern32_step(dt, &lambda, &p00_inf, &p11_inf);
                 a_step[k] = [a00, a01, a10, a11];
 
                 let nm0 = a00 * m0 + a01 * m1;
@@ -766,11 +830,9 @@ impl StateSpaceMatern {
                 let ap10 = a10 * p00 + a11 * p01;
                 let ap11 = a10 * p01 + a11 * p11;
 
-                p00 = ap00 * a00 + ap01 * a01 + p00_inf
-                    - (a00 * a00 * p00_inf + a01 * a01 * p11_inf);
-                p01 = ap00 * a10 + ap01 * a11 - (a00 * a10 * p00_inf + a01 * a11 * p11_inf);
-                p11 = ap10 * a10 + ap11 * a11 + p11_inf
-                    - (a10 * a10 * p00_inf + a11 * a11 * p11_inf);
+                p00 = ap00 * a00 + ap01 * a01 + q00;
+                p01 = ap00 * a10 + ap01 * a11 + q01;
+                p11 = ap10 * a10 + ap11 * a11 + q11;
             }
             m_pred[k] = [m0, m1];
             p_pred[k] = [p00, p01, p11];
@@ -778,6 +840,11 @@ impl StateSpaceMatern {
             let obs = self.y_sorted[k] - mean.map_or(0.0, |mu| mu[orig_idx]);
             let v = obs - m0;
             let s = p00 + s2;
+            if !(s.is_finite() && s > 0.0) {
+                return Err(IrError::NotPositiveDefinite(format!(
+                    "Kalman innovation variance must be finite and positive, got {s}"
+                )));
+            }
             let k0 = p00 / s;
             let k1 = p01 / s;
             m0 += k0 * v;
@@ -797,17 +864,30 @@ impl StateSpaceMatern {
         s_draw[n - 1] = sample_2d(&m_filt[n - 1], &p_filt[n - 1], rng);
 
         for k in (0..n - 1).rev() {
-            let [pp00, pp01, pp11] = p_pred[k + 1];
-            let det = pp00 * pp11 - pp01 * pp01;
-            if det <= 1e-30 {
+            if self.t_sorted[k + 1] - self.t_sorted[k] <= 0.0 {
                 // Coincident time points (dt == 0): state is identical to k+1.
                 s_draw[k] = s_draw[k + 1];
                 continue;
             }
-            let inv_det = 1.0 / det;
-            let ip00 = pp11 * inv_det;
-            let ip01 = -pp01 * inv_det;
-            let ip11 = pp00 * inv_det;
+            let [pp00, pp01, pp11] = p_pred[k + 1];
+            if !(pp00.is_finite() && pp11.is_finite() && pp00 > 0.0 && pp11 > 0.0) {
+                return Err(IrError::NotPositiveDefinite(format!(
+                    "RTS predictive covariance diagonal must be finite and positive for dt > 0, got [{pp00}, {pp11}]"
+                )));
+            }
+            // Scale-invariant 2x2 inverse via correlation R = D^{-1} P_pred D^{-1}.
+            let d0 = pp00.sqrt();
+            let d1 = pp11.sqrt();
+            let rho = pp01 / (d0 * d1);
+            let one_minus_rho2 = 1.0 - rho * rho;
+            if !(one_minus_rho2.is_finite() && one_minus_rho2 > 0.0) {
+                return Err(IrError::NotPositiveDefinite(format!(
+                    "RTS predictive covariance is singular for dt > 0 (1 - rho^2 = {one_minus_rho2})"
+                )));
+            }
+            let ip00 = 1.0 / (pp00 * one_minus_rho2);
+            let ip01 = -rho / (d0 * d1 * one_minus_rho2);
+            let ip11 = 1.0 / (pp11 * one_minus_rho2);
 
             let [pf00, pf01, pf11] = p_filt[k];
             let [a00, a01, a10, a11] = a_step[k + 1];
@@ -839,8 +919,64 @@ impl StateSpaceMatern {
             s_draw[k] = sample_2d(&mu, &[pb00, pb01, pb11], rng);
         }
 
-        s_draw.iter().map(|s| s[0]).collect()
+        Ok(s_draw.iter().map(|s| s[0]).collect())
     }
+}
+
+/// Cancellation-resistant Matérn-3/2 transition matrix `A(dt)` and PSD process noise `Q(dt)`.
+fn matern32_step<T: Real>(dt: f64, lambda: &T, p00_inf: &T, p11_inf: &T) -> ([T; 4], [T; 3]) {
+    if dt == 0.0 {
+        let zero = T::cst(0.0);
+        let one = T::cst(1.0);
+        return (
+            [one.clone(), zero.clone(), zero.clone(), one],
+            [zero.clone(), zero.clone(), zero],
+        );
+    }
+    let dt_t = T::cst(dt);
+    let z = lambda.clone() * dt_t.clone();
+    let e = (T::cst(0.0) - z.clone()).exp();
+    let a00 = e.clone() * (T::cst(1.0) + z.clone());
+    let a01 = e.clone() * dt_t;
+    let a10 = (T::cst(0.0) - e.clone()) * lambda.clone() * z.clone();
+    let a11 = e.clone() * (T::cst(1.0) - z.clone());
+
+    let e2 = e.sq();
+    let z2 = z.sq();
+    let q01 = T::cst(2.0) * p00_inf.clone() * lambda.clone() * z2.clone() * e2.clone();
+    let (q00, q11) = if z.value() < 0.05 {
+        // Factor e^{-2z} * (e^{2z} - (1 +- 2z + 2z^2)) so all series coefficients are positive
+        // and Q remains manifestly PSD for arbitrarily small dt.
+        let w = T::cst(2.0) * z.clone();
+        let tail = w.powi(3)
+            * (T::cst(1.0 / 6.0)
+                + w.clone()
+                    * (T::cst(1.0 / 24.0)
+                        + w.clone()
+                            * (T::cst(1.0 / 120.0)
+                                + w.clone()
+                                    * (T::cst(1.0 / 720.0)
+                                        + w.clone()
+                                            * (T::cst(1.0 / 5040.0)
+                                                + w.clone()
+                                                    * (T::cst(1.0 / 40320.0)
+                                                        + w.clone()
+                                                            * (T::cst(1.0 / 362_880.0)
+                                                                + w / T::cst(3_628_800.0))))))));
+        (
+            p00_inf.clone() * e2.clone() * tail.clone(),
+            p11_inf.clone() * e2 * (T::cst(4.0) * z + tail),
+        )
+    } else {
+        let two_z = T::cst(2.0) * z;
+        let two_z2 = T::cst(2.0) * z2;
+        (
+            p00_inf.clone()
+                * (T::cst(1.0) - e2.clone() * (T::cst(1.0) + two_z.clone() + two_z2.clone())),
+            p11_inf.clone() * (T::cst(1.0) - e2 * (T::cst(1.0) - two_z + two_z2)),
+        )
+    };
+    ([a00, a01, a10, a11], [q00, q01, q11])
 }
 
 fn sample_2d(mu: &[f64; 2], cov: &[f64; 3], rng: &mut Substream) -> [f64; 2] {
@@ -986,20 +1122,27 @@ mod tests {
             let (cond_mean, cond_cov) = dense.conditional(None, alpha, ell, sigma).unwrap();
             let n = ts.len();
 
-            let mut rng = Substream::new(0x4B_u64, numenomics_core::rng::PhaseDomain::Production, 1, 0);
+            let mut rng = Substream::new(
+                0x4B_u64,
+                numenomics_core::rng::PhaseDomain::Production,
+                1,
+                0,
+            );
             let draws = 4000;
             let mut sum = vec![0.0; n];
             let mut sum_sq = vec![0.0; n];
             for _ in 0..draws {
-                let f = ss.rts_back_sample(None, alpha, ell, sigma, &mut rng).unwrap();
+                let f = ss
+                    .rts_back_sample(None, alpha, ell, sigma, &mut rng)
+                    .unwrap();
                 for i in 0..n {
                     sum[i] += f[i];
                     sum_sq[i] += f[i] * f[i];
                 }
             }
             for i in 0..n {
-                let emp_mean = sum[i] / (draws as f64);
-                let emp_var = sum_sq[i] / (draws as f64) - emp_mean * emp_mean;
+                let emp_mean = sum[i] / f64::from(draws);
+                let emp_var = sum_sq[i] / f64::from(draws) - emp_mean * emp_mean;
                 let exact_var = cond_cov[i * n + i];
                 assert!(
                     (emp_mean - cond_mean[i]).abs() < 0.05,
@@ -1015,13 +1158,15 @@ mod tests {
             // Also verify dense BackSampler matches conditional mean.
             let mut sum_d = vec![0.0; n];
             for _ in 0..draws {
-                let f = dense.back_sample(None, alpha, ell, sigma, &mut rng).unwrap();
+                let f = dense
+                    .back_sample(None, alpha, ell, sigma, &mut rng)
+                    .unwrap();
                 for i in 0..n {
                     sum_d[i] += f[i];
                 }
             }
             for i in 0..n {
-                let emp_mean = sum_d[i] / (draws as f64);
+                let emp_mean = sum_d[i] / f64::from(draws);
                 assert!(
                     (emp_mean - cond_mean[i]).abs() < 0.05,
                     "{kernel:?} dense mean[{i}]: {emp_mean} vs {}",
@@ -1030,5 +1175,126 @@ mod tests {
             }
         }
     }
-}
 
+    #[test]
+    fn rts_back_sample_small_scale_distinct_times_has_positive_diff_variance() {
+        // S2 regression: alpha = sigma = 1e-8 on distinct times t = [0, 1] must not be
+        // misclassified as coincident due to small determinant.
+        let ts = vec![0.0, 1.0];
+        let ys = vec![0.0, 0.0];
+        let (alpha, ell, sigma) = (1e-8, 1.0, 1e-8);
+        for kernel in [GpKernel::Matern12, GpKernel::Matern32] {
+            let ss = StateSpaceMatern::new(&ts, &ys, kernel).unwrap();
+            let mut rng = Substream::new(
+                0x52_u64,
+                numenomics_core::rng::PhaseDomain::Production,
+                1,
+                0,
+            );
+            let draws = 1000;
+            let mut sum_diff = 0.0;
+            let mut sum_diff_sq = 0.0;
+            for _ in 0..draws {
+                let f = ss
+                    .rts_back_sample(None, alpha, ell, sigma, &mut rng)
+                    .unwrap();
+                let d = f[1] - f[0];
+                sum_diff += d;
+                sum_diff_sq += d * d;
+            }
+            let mean_d = sum_diff / f64::from(draws);
+            let var_d = sum_diff_sq / f64::from(draws) - mean_d * mean_d;
+            assert!(
+                var_d > 1e-17,
+                "{kernel:?}: diff variance {var_d} should be positive (~2e-16)"
+            );
+        }
+    }
+
+    #[test]
+    fn dense_back_sample_matheron_avoids_jitter_and_preserves_duplicates() {
+        // S3 regression (a): 1 observation with alpha = ell = 1, sigma = 1e-8 has exact
+        // conditional variance sigma^2 / (1 + sigma^2) ~ 1e-16 (not 1e-12 jitter).
+        let model =
+            GpMarginalModel::new(vec![0.0], 1, vec![0.0], GpKernel::SquaredExponential).unwrap();
+        let mut rng = Substream::new(
+            0x53_u64,
+            numenomics_core::rng::PhaseDomain::Production,
+            1,
+            0,
+        );
+        let draws = 2000;
+        let mut sum = 0.0;
+        let mut sum_sq = 0.0;
+        for _ in 0..draws {
+            let f = model.back_sample(None, 1.0, 1.0, 1e-8, &mut rng).unwrap();
+            sum += f[0];
+            sum_sq += f[0] * f[0];
+        }
+        let mean = sum / f64::from(draws);
+        let var = sum_sq / f64::from(draws) - mean * mean;
+        assert!(
+            var > 0.5e-16 && var < 2.0e-16,
+            "conditional variance {var} must be ~1e-16, not overwhelmed by jitter"
+        );
+
+        // S3 regression (b): duplicate inputs x[0] == x[1] must yield identical latent f[0] == f[1].
+        let dup = GpMarginalModel::new(
+            vec![0.0, 0.0, 1.0],
+            1,
+            vec![0.3, -0.1, 0.7],
+            GpKernel::SquaredExponential,
+        )
+        .unwrap();
+        for _ in 0..50 {
+            let f = dup.back_sample(None, 1.2, 0.8, 0.25, &mut rng).unwrap();
+            assert_eq!(
+                f[0], f[1],
+                "duplicate inputs must have exact equal latent values"
+            );
+        }
+    }
+
+    #[test]
+    fn kalman_matern32_small_dt_and_underflow_innovation_checks() {
+        // S4 regression: t[i] = i * 1e-6, alpha = ell = 1, sigma = 1e-8 must not produce NaN.
+        let n = 10;
+        let ts: Vec<f64> = (0..n).map(|i| f64::from(i) * 1e-6).collect();
+        let ys: Vec<f64> = (0..n).map(|i| f64::from(i) * 1e-3).collect();
+        let (alpha, ell, sigma) = (1.0, 1.0, 1e-8);
+
+        let ss = StateSpaceMatern::new(&ts, &ys, GpKernel::Matern32).unwrap();
+        let lz_k = ss.kalman_log_density(None, &alpha, &ell, &sigma).unwrap();
+        assert!(lz_k.is_finite(), "kalman_log_density returned {lz_k}");
+
+        // Compare against dense Cholesky at well-conditioned sigma = 1e-2.
+        let dense = GpMarginalModel::new(ts, 1, ys, GpKernel::Matern32).unwrap();
+        let lz_k_cmp = ss.kalman_log_density(None, &alpha, &ell, &1e-2).unwrap();
+        let lz_d_cmp = dense.marginal_log_density(None, alpha, ell, 1e-2).unwrap();
+        assert!(
+            (lz_k_cmp - lz_d_cmp).abs() < 1e-9,
+            "kalman={lz_k_cmp} vs dense={lz_d_cmp}"
+        );
+
+        let (lz_g, da, dl, ds) = ss.kalman_log_density_grad(None, alpha, ell, sigma).unwrap();
+        assert!(lz_g.is_finite() && da.is_finite() && dl.is_finite() && ds.is_finite());
+
+        let mut rng = Substream::new(
+            0x54_u64,
+            numenomics_core::rng::PhaseDomain::Production,
+            1,
+            0,
+        );
+        let draw = ss
+            .rts_back_sample(None, alpha, ell, sigma, &mut rng)
+            .unwrap();
+        assert!(draw.iter().all(|v| v.is_finite()));
+
+        // Underflowed innovation variance (alpha = sigma = 1e-200 -> s = 0.0) must return Err.
+        let err = ss.kalman_log_density(None, &1e-200, &1.0, &1e-200);
+        assert!(
+            err.is_err(),
+            "expected Err on zero innovation variance, got {err:?}"
+        );
+    }
+}
