@@ -57,8 +57,10 @@ impl MbarSolution {
 /// The Newton solver is fused and allocation-free after one `n x K` weight buffer:
 /// weights and the dual objective are recomputed in place with streaming log-sum-exp
 /// (no per-sample `Vec` per iteration or line-search trial), and iteration stops when
-/// the Newton decrement `lambda^2 = grad^T H^{-1} grad` certifies the objective gap
-/// `lambda^2 / 2 <= gap_tol` (see [`mbar_with_gap_tol`]).
+/// a full-rank (Cholesky) Newton step satisfies both the decrement certificate
+/// `lambda^2 / 2 <= gap_tol` and the derived step bound
+/// `||delta f||_inf <= sqrt(2 * gap_tol)` (see [`mbar_with_gap_tol`]); a singular
+/// Hessian can therefore never certify convergence.
 ///
 /// # Errors
 /// Returns [`VNextError::InvalidInput`] on shape errors and [`VNextError::Numerical`] if the
@@ -68,9 +70,13 @@ pub fn mbar(log_q: &[Vec<f64>], counts: &[usize], log_z0: f64) -> Result<MbarSol
 }
 
 /// [`mbar`] with an explicit objective-gap tolerance for the Newton-decrement
-/// stopping rule `lambda^2 / 2 <= gap_tol`. Contract callers pass half their
-/// `ln Z` variance budget, `alpha * eps^2 / 2` (half the budget for optimisation
-/// error, half for statistics); the default [`mbar`] tolerance is unit roundoff.
+/// stopping rule `lambda^2 / 2 <= gap_tol`, additionally requiring the Newton
+/// step `||delta f||_inf <= sqrt(2 * gap_tol)` from a full-rank Cholesky solve
+/// (the decrement alone does not bound `||f - f*||` under flat curvature).
+/// Contract callers pass half their `ln Z` variance budget,
+/// `alpha * eps^2 / 2` (half the budget for optimisation error, half for
+/// statistics), which makes the step bound `eps * sqrt(alpha)`; the default
+/// [`mbar`] tolerance is unit roundoff.
 ///
 /// # Errors
 /// Returns [`VNextError::InvalidInput`] on shape errors, a negative/non-finite
@@ -177,8 +183,16 @@ fn mbar_inner(
         f - (0..k).map(|j| nk[j] * g[j]).sum::<f64>()
     };
     let mut iterations = 0;
-    let mut residual = f64::INFINITY;
+    let residual: f64;
     let mut decrement_converged = false;
+    // Step-norm tolerance derived from the gap tolerance, not a free constant:
+    // the contract `lambda^2 / 2 <= gap_tol` with `gap_tol = alpha * eps^2 / 2`
+    // bounds the remaining *objective* gap, but `||f - f*||` also needs the
+    // Newton correction itself small. `sqrt(2 * gap_tol) = eps * sqrt(alpha)`
+    // is the log-normalizer scale the gap budget was expressed in, so both
+    // criteria are required (curvature can make the decrement tiny far from
+    // the optimum when the Hessian is nearly flat).
+    let step_tol = (2.0 * gap_tol).sqrt();
     // Gauge: the first sampled state; unsampled states do not enter the dual objective and
     // are recovered afterwards from the self-consistent formula.
     let free: Vec<usize> = (0..k).filter(|&j| counts[j] > 0).skip(1).collect();
@@ -188,10 +202,7 @@ fn mbar_inner(
         fill_weights(&g, &mut wbuf);
         let col = col_sums(&wbuf);
         let grad: Vec<f64> = (0..k).map(|j| nk[j] * col[j] - nk[j]).collect();
-        residual = (0..k)
-            .map(|j| (grad[j] / nk[j].max(1.0)).abs())
-            .fold(0.0, f64::max);
-        if residual < 1e-12 || m == 0 {
+        if m == 0 {
             break;
         }
         // Hessian H_ab = N_a delta_ab col_a - sum_n N_a W_na N_b W_nb on free coordinates.
@@ -207,17 +218,45 @@ fn mbar_inner(
             }
         }
         let rhs: Vec<f64> = free.iter().map(|&fa| -grad[fa]).collect();
-        let step = linalg::spd_solve_or_pinv(&h, m, &rhs);
+        // Full-rank Newton step only via a successful Cholesky factorisation.
+        // A singular/rank-deficient Hessian (disconnected or saturated states)
+        // must never manufacture a zero decrement through a pseudo-inverse:
+        // fall back to the count-scaled gradient step `-grad_j / N_j` (the
+        // self-consistent sweep direction, a descent direction for this convex
+        // dual) purely as a line-search direction, never as a convergence proof.
+        let mut chol = h.clone();
+        let (step, full_rank) = if linalg::cholesky(&mut chol, m).is_ok() {
+            (linalg::chol_solve(&chol, m, &rhs), true)
+        } else {
+            (
+                free.iter()
+                    .map(|&fa| -grad[fa] / nk[fa])
+                    .collect::<Vec<f64>>(),
+                false,
+            )
+        };
+        let step_inf: f64 = step.iter().fold(0.0_f64, |mx, &v| mx.max(v.abs()));
         // Newton decrement lambda^2 = grad^T H^{-1} grad = -grad_free . step bounds
-        // the remaining objective gap by ~lambda^2 / 2 (Boyd & Vandenberghe): stop
-        // when that bound meets the gap tolerance, regardless of the residual scale.
+        // the remaining objective gap by ~lambda^2 / 2 (Boyd & Vandenberghe).
+        // Accept it only with a full-rank step whose own size is within the
+        // derived step tolerance: with flat curvature the decrement alone is
+        // tiny arbitrarily far from `f*` (the step is not).
         let decrement2: f64 = free
             .iter()
             .zip(&step)
             .map(|(&fa, &st)| -grad[fa] * st)
             .sum();
-        if decrement2.is_finite() && decrement2 >= 0.0 && 0.5 * decrement2 <= gap_tol {
+        if full_rank
+            && step.iter().all(|v| v.is_finite())
+            && decrement2.is_finite()
+            && decrement2 >= 0.0
+            && 0.5 * decrement2 <= gap_tol
+            && step_inf <= step_tol
+        {
             decrement_converged = true;
+            break;
+        }
+        if step_inf == 0.0 || !step.iter().all(|v| v.is_finite()) {
             break;
         }
         let f0 = objective(&g);
@@ -239,6 +278,15 @@ fn mbar_inner(
         if !accepted {
             break;
         }
+    }
+    // Report (and gate on) the residual at the final iterate, not the stale
+    // pre-step gradient of the last loop pass.
+    {
+        fill_weights(&g, &mut wbuf);
+        let col = col_sums(&wbuf);
+        residual = (0..k)
+            .map(|j| ((nk[j] * col[j] - nk[j]) / nk[j].max(1.0)).abs())
+            .fold(0.0, f64::max);
     }
     if !(residual < 1e-6) && !decrement_converged {
         return Err(VNextError::Numerical(format!(
@@ -297,6 +345,44 @@ fn mbar_inner(
                 }
             }
             cov[i * k + j] = s;
+        }
+    }
+    // Gauge-fix the covariance onto state 0: `Theta` from the pseudo-inverse
+    // carries an arbitrary common-mode component `s * 11^T` (the gauge null
+    // space), which cancels in every `var_diff` but makes individual entries
+    // meaningless. `D_ij = Theta_ij - Theta_i0 - Theta_0j + Theta_00` is the
+    // covariance of the gauge-fixed differences `ln Z_i - ln Z_0` (row/column
+    // 0 exactly zero, diagonals the variances `var_diff(0, i)`), leaving all
+    // difference variances unchanged.
+    if cov.iter().any(|v| !v.is_finite()) {
+        return Err(VNextError::Numerical(
+            "mbar produced a non-finite covariance; states may be singular".into(),
+        ));
+    }
+    {
+        let gauge_row: Vec<f64> = (0..k).map(|j| cov[j]).collect();
+        let gauge_col: Vec<f64> = (0..k).map(|i| cov[i * k]).collect();
+        let c00 = cov[0];
+        for i in 0..k {
+            for j in 0..k {
+                cov[i * k + j] = cov[i * k + j] - gauge_col[i] - gauge_row[j] + c00;
+            }
+        }
+    }
+    // A singular system must not surface as a bogus Ok: singular Hessians are
+    // already rejected above (no full-rank step, no decrement acceptance, and
+    // the final residual gate), and here the returned covariance must be
+    // finite with non-negative diagonals. Tiny negative projected diagonals
+    // from the pseudo-inverse gauge leakage are clamped to zero, exactly as
+    // `var_diff` already clamped the corresponding difference variance.
+    if log_z.iter().any(|v| !v.is_finite()) {
+        return Err(VNextError::Numerical(
+            "mbar produced non-finite log-normalizers; states may be singular".into(),
+        ));
+    }
+    for i in 0..k {
+        if cov[i * k + i] < 0.0 {
+            cov[i * k + i] = 0.0;
         }
     }
     let lse = logsumexp(&log_z);
@@ -604,5 +690,57 @@ mod tests {
         assert!((same.log_z[1] - same.log_z[0]).abs() < 1e-9);
         assert!(mbar_with_gap_tol(&[lq1], &counts[..1], 0.0, -1.0).is_err());
         assert!(mbar_with_gap_tol(&[lq0], &counts[..1], 0.0, f64::NAN).is_err());
+    }
+
+    /// S3: a saturated (rank-deficient) Hessian must not manufacture a zero
+    /// Newton decrement and a false `Ok` with residual `1.0` and a negative
+    /// covariance diagonal. The explicit singular/non-convergence error is
+    /// returned instead (matching the pre-gap-tolerance solver).
+    #[test]
+    fn mbar_singular_hessian_does_not_return_bogus_ok() {
+        let qs = vec![vec![0.0; 4], vec![1000.0, 1000.0, -1000.0, -1000.0]];
+        match mbar(&qs, &[3, 1], 0.0) {
+            Err(crate::error::VNextError::Numerical(_)) => {}
+            Ok(sol) => {
+                // Tolerated only if it is the true optimum with a valid
+                // covariance — never the bogus residual-1.0 point.
+                let exact = 1000.0 - 3.0_f64.ln();
+                assert!(
+                    (sol.log_z[1] - exact).abs() < 1e-6
+                        && sol.residual < 1e-6
+                        && sol
+                            .cov
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &v)| { i % 3 != 0 || v >= 0.0 }),
+                    "bogus Ok: {sol:?} (exact log_z[1] = {exact})"
+                );
+            }
+            Err(e) => panic!("unexpected error kind: {e:?}"),
+        }
+    }
+
+    /// S4: with weakly overlapping states the objective gap meets
+    /// `alpha * eps^2 / 2` far from the optimum (flat curvature), so the
+    /// stopping rule must also bound the Newton step. With
+    /// `alpha = eps = 0.05` the loose solve lands within `eps` of the exact
+    /// `log_z[1] = 2`.
+    #[test]
+    fn mbar_gap_tol_bounds_log_z_under_flat_curvature() {
+        let qs = vec![vec![0.0; 4], vec![17.0, 17.0, -13.0, -13.0]];
+        let tol = 0.05_f64.powi(2) * 0.05 / 2.0; // alpha * eps^2 / 2, alpha = eps = 0.05
+        let loose = mbar_with_gap_tol(&qs, &[2, 2], 0.0, tol).unwrap();
+        assert!(
+            (loose.log_z[1] - 2.0).abs() <= 0.05,
+            "log_z[1] {} vs exact 2 (residual {})",
+            loose.log_z[1],
+            loose.residual
+        );
+        let tight = mbar(&qs, &[2, 2], 0.0).unwrap();
+        assert!(
+            (tight.log_z[1] - 2.0).abs() <= 0.05,
+            "tight log_z[1] {} vs exact 2",
+            tight.log_z[1]
+        );
     }
 }

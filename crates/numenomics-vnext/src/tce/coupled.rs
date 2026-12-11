@@ -291,6 +291,10 @@ pub struct CoupledPairState {
     pub mcmc_sum: Vec<f64>,
     /// Bias-correction sum.
     pub bc_sum: Vec<f64>,
+    /// Frozen resolved MCI share this pair was produced under (checkpoint): the
+    /// exact effective `imh_share` after [`resolve_imh_share`], persisted so
+    /// resumption reproduces the production kernel rather than re-resolving it.
+    pub imh_share: f64,
 }
 
 impl CoupledPairState {
@@ -327,6 +331,9 @@ pub struct CoupledResult {
     pub n_censored: usize,
     /// Lag `L`.
     pub lag: usize,
+    /// Frozen resolved MCI share the production pairs ran under (see
+    /// [`CoupledPairState::imh_share`]); resumption reuses it verbatim.
+    pub imh_share: f64,
 }
 
 impl CoupledResult {
@@ -372,12 +379,37 @@ fn mci_decide(log_alpha_x: f64, log_alpha_y: f64, u: f64) -> (bool, bool) {
     (u < log_alpha_x.exp(), u < log_alpha_y.exp())
 }
 
+/// Per-chain IMH log-acceptance `min(0, log w(z) - log w(cur))` for one chain.
+///
+/// Evaluated chain-by-chain so a non-finite current log-weight in one chain never
+/// poisons the other chain's marginal:
+/// * `log_q0(cur) = -inf` with finite `log_pi(cur)` gives `log w(cur) = +inf`, hence
+///   log-ratio `-inf` and `alpha = 0` — exactly the IMH kernel, which cannot move
+///   from outside `q0`'s support; the companion chain is unaffected.
+/// * `log_q0(cur)` `NaN`, non-finite `log_pi(cur)`, or a `NaN` log-weight rejects
+///   *this chain only* (`-inf`), leaving the companion at its exact IMH rate.
+/// * `log_q0(cur) = +inf` gives `log w(cur) = -inf` and `alpha = 1`.
+fn mci_log_alpha(log_w_prop: f64, cur: &Point, log_q_cur: f64) -> f64 {
+    if !log_w_prop.is_finite() || log_q_cur.is_nan() || !cur.lp.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let log_w_cur = cur.lp - log_q_cur;
+    if log_w_cur.is_nan() {
+        return f64::NEG_INFINITY;
+    }
+    (log_w_prop - log_w_cur).min(0.0)
+}
+
 /// One maximally-coupled independence (MCI) attempt: draw one common `Y ~ pi0`,
 /// evaluate it once, and accept it into each chain independently against the same
 /// common uniform `U` with that chain's IMH probability
 /// `alpha_*(Y) = min(1, w(Y) / w(.))`, `w = pi_tilde / pi0` (only log-ratios enter, so
 /// the unnormalized target suffices). Each marginal transition is exactly the IMH
 /// kernel; the pair meets exactly when both accept, i.e. `U < min(alpha_x, alpha_y)`.
+/// Only a proposal that is itself invalid (no finite target or `q0` log-density)
+/// rejects both chains; a chain whose current point lies outside `q0`'s support
+/// (or otherwise has a non-finite log-weight) is handled by [`mci_log_alpha`]
+/// without affecting its companion.
 fn mci_step(
     pot: &TargetPotential<'_>,
     x: &Point,
@@ -389,17 +421,13 @@ fn mci_step(
     let Some(py) = Point::new(pot, y_prop.clone()) else {
         return (x.clone(), y.clone());
     };
-    let (lq_y, lq_x, lq_y2) = (
-        pi0.log_prob(&y_prop),
-        pi0.log_prob(&x.x),
-        pi0.log_prob(&y.x),
-    );
-    if !(lq_y.is_finite() && lq_x.is_finite() && lq_y2.is_finite()) {
+    let lq_y = pi0.log_prob(&y_prop);
+    if !lq_y.is_finite() {
         return (x.clone(), y.clone());
     }
-    let wy = py.lp - lq_y;
-    let log_alpha_x = (wy - (x.lp - lq_x)).min(0.0);
-    let log_alpha_y = (wy - (y.lp - lq_y2)).min(0.0);
+    let log_w_prop = py.lp - lq_y;
+    let log_alpha_x = mci_log_alpha(log_w_prop, x, pi0.log_prob(&x.x));
+    let log_alpha_y = mci_log_alpha(log_w_prop, y, pi0.log_prob(&y.x));
     let u = rng.uniform_f64();
     let (accept_x, accept_y) = mci_decide(log_alpha_x, log_alpha_y, u);
     (
@@ -576,6 +604,7 @@ fn advance<F: Fn(&[f64]) -> Vec<f64>>(
     map: &F,
     pi0: Option<&dyn Proposal>,
 ) -> CoupledPairState {
+    st.imh_share = cfg.imh_share;
     while !st.done(cfg) && st.t < cap {
         let next_t = st.t + 1;
         let mut rng = sampling::stream(
@@ -614,6 +643,9 @@ fn summarize(states: Vec<CoupledPairState>, cfg: &CoupledConfig) -> CoupledResul
         .collect();
     let meeting_times = done.iter().filter_map(|s| s.tau).collect();
     let n_censored = states.len() - done.len();
+    // The persisted frozen share: every state carries the share it ran under; a
+    // run with no pairs falls back to the config's (already resolved) share.
+    let imh_share = states.first().map_or(cfg.imh_share, |s| s.imh_share);
     CoupledResult {
         mean: mean_v,
         second_moment: second,
@@ -622,6 +654,7 @@ fn summarize(states: Vec<CoupledPairState>, cfg: &CoupledConfig) -> CoupledResul
         states,
         n_censored,
         lag: cfg.lag,
+        imh_share,
     }
 }
 
@@ -671,6 +704,7 @@ where
             tau: None,
             mcmc_sum: vec![0.0; 2 * obs_d],
             bc_sum: vec![0.0; 2 * obs_d],
+            imh_share: cfg.imh_share,
         };
         accumulate(&mut st, cfg, &map);
         advance(&pot, st, cfg, cfg.max_iters, &map, Some(pi0))
@@ -678,12 +712,23 @@ where
     summarize(states, cfg)
 }
 
+/// The frozen share persisted in a previous result: the per-pair checkpoint share
+/// when pairs exist (all pairs of one run share it), else the result-level share.
+fn persisted_imh_share(prev: &CoupledResult) -> f64 {
+    prev.states.first().map_or(prev.imh_share, |s| s.imh_share)
+}
+
 /// Resume censored pairs for up to `extra_iters` more iterations each.
 ///
-/// Without `pi0` the meeting component is the reflection branch (the MCI share is
-/// inoperative); both marginals stay exactly `pi`-invariant, so resumption remains
-/// unbiased — the share is efficiency only. Prefer [`resume_coupled_with_pi0`] when the
-/// frozen share is positive.
+/// The share persisted in `prev` ([`CoupledResult::imh_share`] /
+/// [`CoupledPairState::imh_share`]) is the frozen production kernel and is reused
+/// verbatim. Without `pi0` a positive persisted share cannot be honoured — the
+/// MCI component needs `pi0` — and silently switching the unfinished pairs to the
+/// reflection branch would change the kernel mid-pair and break the lagged
+/// telescoping identity, so this legacy entry point refuses (panics) in that case
+/// instead of returning a silently-switched, biased result. Use
+/// [`resume_coupled_with_pi0`] whenever the frozen share is positive. Already-done
+/// pairs need no kernel step and never trigger the refusal.
 pub fn resume_coupled(
     target: &dyn Target,
     prev: CoupledResult,
@@ -694,7 +739,8 @@ pub fn resume_coupled(
 }
 
 /// [`resume_coupled`] with the reference `pi0`, so a positive frozen MCI share keeps
-/// applying on resumption.
+/// applying on resumption: the persisted resolved share wins over both the
+/// caller's `cfg.imh_share` and a re-resolution against `pi0`'s certificate.
 pub fn resume_coupled_with_pi0(
     target: &dyn Target,
     pi0: &dyn Proposal,
@@ -721,7 +767,13 @@ where
 }
 
 /// [`resume_coupled_with_map`] with an optional reference proposal for the MCI meeting
-/// component (`None` = reflection branch only).
+/// component.
+///
+/// # Panics
+/// Panics when `pi0` is `None`, the persisted frozen share is positive, and at
+/// least one pair still needs kernel steps: switching such a pair to reflection
+/// mid-run would silently change the frozen production kernel. Pass the original
+/// `pi0` (see [`resume_coupled_with_pi0`]) to resume an MCI run.
 pub fn resume_coupled_with_map_and_pi0<F>(
     target: &dyn Target,
     pi0: Option<&dyn Proposal>,
@@ -734,6 +786,31 @@ where
     F: Fn(&[f64]) -> Vec<f64> + Sync,
 {
     let pot = TargetPotential(target);
+    let persisted = persisted_imh_share(&prev);
+    // Freeze the persisted share for the resumption (F-11): never re-resolve a
+    // certificate-selected share, and never let a mutated caller config switch
+    // the kernel of pairs already produced. With no pairs there is nothing to
+    // resume, so fall through to the caller's share (resolved against `pi0`).
+    let mut cfg_owned = cfg.clone();
+    cfg_owned.imh_share = if prev.states.is_empty() {
+        match pi0 {
+            Some(p) => resolve_imh_share(cfg, p),
+            None => persisted,
+        }
+    } else if persisted.is_finite() && persisted > 0.0 {
+        persisted.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cfg = &cfg_owned;
+    assert!(
+        pi0.is_some() || cfg_owned.imh_share <= 0.0 || prev.states.iter().all(|s| s.done(cfg)),
+        "resume_coupled: pairs were produced under a frozen MCI kernel \
+         (imh_share = {}), which needs pi0; resuming without pi0 would \
+         silently switch the unfinished pairs to the reflection branch. \
+         Use resume_coupled_with_pi0 with the original pi0.",
+        cfg_owned.imh_share
+    );
     let states = prev.states;
     let out: Vec<CoupledPairState> = par_map(states.len(), |i| {
         let s = states[i].clone();
@@ -950,6 +1027,94 @@ mod tests {
         assert_eq!(explicit.with_imh_share(7.0).imh_share, 1.0);
     }
 
+    /// `Uniform(0, 1)` reference for the S1 companion-independence regression:
+    /// points outside `[0, 1]` have `log_q0 = -inf`.
+    struct Uniform01;
+
+    impl Proposal for Uniform01 {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn sample(&self, rng: &mut numenomics_core::rng::Substream) -> Vec<f64> {
+            vec![rng.uniform_f64()]
+        }
+        fn log_prob(&self, x: &[f64]) -> f64 {
+            if (0.0..=1.0).contains(&x[0]) {
+                0.0
+            } else {
+                f64::NEG_INFINITY
+            }
+        }
+        fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            grad[0] = 0.0;
+            self.log_prob(x)
+        }
+    }
+
+    /// S1: a companion outside `q0`'s support must not poison the other chain.
+    /// With `q0 = Uniform(0, 1)`, an inside chain at `0.5` against a Gaussian
+    /// target accepts a proposal `z` with IMH probability
+    /// `min(1, exp(-z^2/2 + 0.125)) >= exp(-0.375) ~= 0.687`; the outside chain
+    /// at `2.0` has `log w = +inf`, hence IMH `alpha = 0`, handled per-chain.
+    #[test]
+    fn mci_companion_outside_q0_support_does_not_block_inside_chain() {
+        use super::{mci_log_alpha, mci_step};
+        use crate::sampling::{self, StreamTag};
+        use crate::target::FnTarget;
+        use crate::tce::hmc::{Point, TargetPotential};
+        use numenomics_core::rng::PhaseDomain;
+
+        let tgt = FnTarget::new(
+            1,
+            |x: &[f64]| -0.5 * x[0] * x[0],
+            |x: &[f64], g: &mut [f64]| {
+                g[0] = -x[0];
+                -0.5 * x[0] * x[0]
+            },
+        );
+        let pot = TargetPotential(&tgt);
+        let x = Point::new(&pot, vec![0.5]).unwrap();
+        let y_out = Point::new(&pot, vec![2.0]).unwrap();
+
+        // Direct per-chain log-alpha cases (finite proposal log-weight `0`).
+        assert_eq!(mci_log_alpha(0.0, &x, 0.0), 0.0);
+        assert_eq!(
+            mci_log_alpha(0.0, &y_out, f64::NEG_INFINITY),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(mci_log_alpha(0.0, &x, f64::NAN), f64::NEG_INFINITY);
+        let mut dead = x.clone();
+        dead.lp = f64::NEG_INFINITY;
+        assert_eq!(mci_log_alpha(0.0, &dead, 0.0), f64::NEG_INFINITY);
+        assert_eq!(mci_log_alpha(0.0, &x, f64::INFINITY), 0.0);
+
+        let trials = 10_000usize;
+        let mut accepts_out = 0usize;
+        let mut accepts_in = 0usize;
+        let y_in = Point::new(&pot, vec![0.75]).unwrap();
+        for i in 0..trials {
+            let mut rng =
+                sampling::stream(1, PhaseDomain::CoupledPair, i as u64, StreamTag::Coupled, 1);
+            let (nx, ny) = mci_step(&pot, &x, &y_out, &Uniform01, &mut rng);
+            accepts_out += usize::from(nx.x != x.x);
+            // The outside-support chain itself follows its exact IMH marginal: alpha = 0.
+            assert_eq!(ny.x, y_out.x);
+            let mut rng =
+                sampling::stream(1, PhaseDomain::CoupledPair, i as u64, StreamTag::Coupled, 1);
+            let (nx2, _) = mci_step(&pot, &x, &y_in, &Uniform01, &mut rng);
+            accepts_in += usize::from(nx2.x != x.x);
+            // Same proposal/uniform streams: X's decision is identical either way.
+            assert_eq!(nx.x, nx2.x);
+        }
+        assert_eq!(accepts_out, accepts_in);
+        let rate = accepts_out as f64 / trials as f64;
+        assert!(
+            rate >= (-0.375_f64).exp(),
+            "X IMH acceptance rate {rate} below exact floor {}",
+            (-0.375_f64).exp()
+        );
+    }
+
     /// Bimodal 1D target/mixture helpers shared by the MCI integration tests.
     fn bimodal() -> (
         crate::target::FnTarget<impl Fn(&[f64]) -> f64, impl Fn(&[f64], &mut [f64]) -> f64>,
@@ -1063,5 +1228,87 @@ mod tests {
             "E[x^2] {} (true 10)",
             mci.second_moment[0]
         );
+    }
+
+    /// Certificate-selected MCI (`imh_share = 0` in the caller config, resolved to
+    /// the hazard endpoint `1` by the domination certificate) must persist that
+    /// exact frozen share: resumption with `pi0` reproduces the uninterrupted
+    /// run state-for-state and stays unbiased, instead of silently resuming
+    /// under reflection.
+    #[test]
+    fn resume_preserves_certificate_selected_frozen_mci_share() {
+        use super::{CoupledConfig, resume_coupled_with_pi0, run_coupled};
+        use crate::target::FnTarget;
+        use crate::tce::hmc::Metric;
+        use crate::tce::proposal::{GaussianProposal, MixtureProposal};
+
+        let tgt = FnTarget::new(
+            1,
+            |x: &[f64]| -0.5 * x[0] * x[0],
+            |x: &[f64], g: &mut [f64]| {
+                g[0] = -x[0];
+                -0.5 * x[0] * x[0]
+            },
+        );
+        let q0 = MixtureProposal::defensive(GaussianProposal::isotropic(vec![2.0], 2.0), 0.2)
+            .unwrap()
+            .with_domination(4.0)
+            .unwrap();
+        let mut cfg = CoupledConfig::from_kernel(0.4, 4, Metric::identity(1), 1, 0, 2000, 42);
+        cfg.rwm_prob = 1.0;
+        cfg.m = 0;
+        cfg.max_iters = 1;
+        assert_eq!(cfg.imh_share, 0.0);
+        let partial = run_coupled(&tgt, &q0, &cfg);
+        assert_eq!(partial.imh_share, 1.0);
+        assert!(partial.states.iter().all(|s| s.imh_share == 1.0));
+
+        let resumed = resume_coupled_with_pi0(&tgt, &q0, partial, &cfg, 1000);
+        assert_eq!(resumed.imh_share, 1.0);
+        let mut full_cfg = cfg.clone();
+        full_cfg.max_iters = 1001;
+        let uninterrupted = run_coupled(&tgt, &q0, &full_cfg);
+        assert_eq!(
+            resumed.states, uninterrupted.states,
+            "resumption must reproduce the frozen production kernel exactly"
+        );
+        assert!(resumed.complete(), "censored {}", resumed.n_censored);
+        assert!(
+            resumed.mean[0].abs() < 5.0 * resumed.mean_se[0].max(1e-12),
+            "mean {} se {} (true 0)",
+            resumed.mean[0],
+            resumed.mean_se[0]
+        );
+    }
+
+    /// Legacy resumption without `pi0` refuses to silently switch unfinished
+    /// MCI pairs to the reflection branch.
+    #[test]
+    #[should_panic(expected = "frozen MCI kernel")]
+    fn legacy_resume_without_pi0_refuses_to_switch_frozen_mci_kernel() {
+        use super::{CoupledConfig, resume_coupled, run_coupled};
+        use crate::target::FnTarget;
+        use crate::tce::hmc::Metric;
+        use crate::tce::proposal::{GaussianProposal, MixtureProposal};
+
+        let tgt = FnTarget::new(
+            1,
+            |x: &[f64]| -0.5 * x[0] * x[0],
+            |x: &[f64], g: &mut [f64]| {
+                g[0] = -x[0];
+                -0.5 * x[0] * x[0]
+            },
+        );
+        let q0 = MixtureProposal::defensive(GaussianProposal::isotropic(vec![2.0], 2.0), 0.2)
+            .unwrap()
+            .with_domination(4.0)
+            .unwrap();
+        let mut cfg = CoupledConfig::from_kernel(0.4, 4, Metric::identity(1), 1, 0, 8, 42);
+        cfg.rwm_prob = 1.0;
+        cfg.m = 0;
+        cfg.max_iters = 1;
+        let partial = run_coupled(&tgt, &q0, &cfg);
+        assert_eq!(partial.imh_share, 1.0);
+        let _ = resume_coupled(&tgt, partial, &cfg, 1000);
     }
 }
