@@ -736,6 +736,66 @@ impl DualAveraging {
     }
 }
 
+/// Hoffman & Gelman (2014, Algorithm 4) heuristic initial step size: doubles or halves
+/// `init_eps` until a 1-step leapfrog acceptance probability crosses `0.5`.
+pub fn find_reasonable_eps(
+    pot: &dyn Potential,
+    cur: &Point,
+    metric: &Metric,
+    init_eps: f64,
+    rng: &mut Substream,
+) -> f64 {
+    let d = cur.x.len();
+    let mut scratch = HmcScratch::new(d);
+    scratch.fit(d);
+    let mut eps = if init_eps.is_finite() && init_eps > 0.0 {
+        init_eps
+    } else {
+        1.0 / (d.max(1) as f64).powf(0.25)
+    };
+    let p0 = metric.sample_momentum(rng, d);
+    let h0 = -cur.lp + metric.kinetic_with_scratch(&p0, &mut scratch.lt);
+    let eval_log_accept = |e: f64, sc: &mut HmcScratch| -> f64 {
+        let mut p = p0.clone();
+        let mut x = cur.x.clone();
+        let mut grad = cur.grad.clone();
+        for i in 0..d {
+            p[i] += 0.5 * e * grad[i];
+        }
+        metric.velocity_into(&p, &mut sc.v, &mut sc.lt);
+        for i in 0..d {
+            x[i] += e * sc.v[i];
+        }
+        let (lp, _) = pot.eval(&x, &mut grad);
+        if !lp.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        for i in 0..d {
+            p[i] += 0.5 * e * grad[i];
+        }
+        let h1 = -lp + metric.kinetic_with_scratch(&p, &mut sc.lt);
+        if h1.is_finite() {
+            h0 - h1
+        } else {
+            f64::NEG_INFINITY
+        }
+    };
+    let log_a = eval_log_accept(eps, &mut scratch);
+    let a = if log_a > 0.5_f64.ln() { 1.0 } else { -1.0 };
+    for _ in 0..24 {
+        let next_eps = if a > 0.0 { 2.0 * eps } else { 0.5 * eps };
+        if !(1e-7..=10.0).contains(&next_eps) {
+            break;
+        }
+        let log_a_cur = eval_log_accept(eps, &mut scratch);
+        if a * log_a_cur <= -a * 0.5_f64.ln() {
+            break;
+        }
+        eps = next_eps;
+    }
+    eps
+}
+
 /// Asymptotically optimal HMC acceptance rate (Beskos, Pillai, Roberts, Sanz-Serna & Stuart
 /// 2013): `0.651` (theorem boundary, class `T`).
 pub const HMC_OPTIMAL_ACCEPT: f64 = 0.651;

@@ -282,3 +282,99 @@ fn motorcycle_via_sampler_b_with_backsampled_f() {
         assert!(graph.eval_log_density(full).unwrap().is_finite());
     }
 }
+
+#[test]
+fn non_centered_motorcycle_hsgp_via_sampler_b_pooled_nuts() {
+    let (n, pf, pg) = if RELEASE { (60, 6, 5) } else { (30, 5, 3) };
+    let mut df = vec![0.0; n * pf];
+    let mut dg = vec![0.0; n * pg];
+    let mut g = rng(17);
+    let mut y = vec![0.0; n];
+    for r in 0..n {
+        let x = -1.0 + 2.0 * (r as f64 + 0.5) / n as f64;
+        for k in 0..pf {
+            df[r * pf + k] = (k as f64 * std::f64::consts::PI * x).cos();
+        }
+        for k in 0..pg {
+            dg[r * pg + k] = (k as f64 * std::f64::consts::PI * x).cos() * 0.5;
+        }
+        y[r] = (-1.5 * x * x).exp() + (-1.0 + 0.6 * x).exp() * g.normal_f64();
+    }
+    let mut graph = FactorGraph::new();
+    let log_ag = graph
+        .add_block("log_ag", VarType::Continuous, &[], false)
+        .unwrap();
+    let mu_g = graph
+        .add_block("mu_g", VarType::Continuous, &[], false)
+        .unwrap();
+    let f = graph
+        .add_block("f", VarType::Continuous, &[pf], false)
+        .unwrap();
+    let zg = graph
+        .add_block("z_g", VarType::Continuous, &[pg], true)
+        .unwrap();
+    graph
+        .add_factor(
+            "log_ag_prior",
+            FactorKind::Normal,
+            &[graph.var(log_ag, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    graph
+        .add_factor(
+            "mu_g_prior",
+            FactorKind::Normal,
+            &[graph.var(mu_g, 0), Expr::c(-1.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    for k in 0..pf {
+        graph
+            .add_factor(
+                format!("f_prior[{k}]"),
+                FactorKind::StdNormal,
+                &[graph.var(f, k)],
+            )
+            .unwrap();
+    }
+    for k in 0..pg {
+        graph
+            .add_factor(
+                format!("zg_prior[{k}]"),
+                FactorKind::StdNormal,
+                &[graph.var(zg, k)],
+            )
+            .unwrap();
+    }
+    let ag = graph.var(log_ag, 0).exp();
+    let mut args: Vec<Expr> = (0..pf).map(|k| graph.var(f, k)).collect();
+    for r in 0..n {
+        let lv = (0..pg).fold(graph.var(mu_g, 0), |acc, k| {
+            acc + Expr::c(dg[r * pg + k]) * ag.clone() * graph.var(zg, k)
+        });
+        args.push(lv);
+    }
+    let spec = LinearGaussianSpec {
+        y,
+        design: df,
+        n,
+        p: pf,
+        offset: OffsetKind::None,
+        noise: NoiseKind::PerRowLogVariance,
+        hoisted: None,
+    };
+    graph
+        .add_factor("y", FactorKind::LinearGaussian(Box::new(spec)), &args)
+        .unwrap();
+
+    let c = contract(7);
+    let input = ModelInput::from_graph(&graph, c.memory_bytes).unwrap();
+    let hw = hardware();
+    let dec = dispatch(&input, &hw, &c);
+    assert_eq!(dec.route, Route::IltCsir(IltSampler::B), "{dec:?}");
+    let out = infer(&input, &hw, &c).unwrap();
+    let res = out.result();
+    let rhat = res.diagnostics.rhat.unwrap();
+    assert!(rhat < 1.05, "R-hat {rhat}");
+    assert!(res.diagnostics.n_evals > 0, "expected n_evals > 0");
+    assert_eq!(res.full_draws[0].len(), graph.dim());
+}

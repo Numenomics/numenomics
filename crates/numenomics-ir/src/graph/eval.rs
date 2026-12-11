@@ -313,6 +313,7 @@ impl FactorGraph {
         let mut vals: Vec<Option<f64>> = vec![None; n_factors];
         let mut adjoints: Vec<Option<MarginalAdjoint>> =
             core::iter::repeat_with(|| None).take(n_factors).collect();
+        let mut marginal_slot_grads: Vec<Option<Vec<f64>>> = vec![None; n_factors];
         let f64_src = VecSource {
             slots: base,
             disc,
@@ -355,14 +356,23 @@ impl FactorGraph {
             for &fi in &self.coord_factors[j] {
                 let f = &self.factors[fi];
                 if let FactorKind::GaussianMarginal(spec) = &f.kind {
-                    let adj = match &mut adjoints[fi] {
-                        Some(adj) => adj,
-                        empty => empty.insert(MarginalAdjoint::new(spec, &f64_src)?),
-                    };
-                    if vals[fi].is_none() {
+                    if adjoints[fi].is_none() {
+                        let adj = MarginalAdjoint::new(spec, &f64_src)?;
                         vals[fi] = Some(adj.value);
+                        let mut sg = vec![0.0_f64; base.len()];
+                        if adj.try_slot_grads(spec, &f64_src, &mut sg)? {
+                            marginal_slot_grads[fi] = Some(sg);
+                        }
+                        adjoints[fi] = Some(adj);
                     }
-                    d += adj.directional(spec, &src, &active)?;
+                    if let Some(sg) = &marginal_slot_grads[fi] {
+                        for s in range.clone() {
+                            d += sg[s] * slots[s - start].d;
+                        }
+                    } else {
+                        let adj = adjoints[fi].as_mut().unwrap();
+                        d += adj.directional(spec, &src, &active)?;
+                    }
                 } else {
                     let r = factor::log_density(f, &src)?;
                     if vals[fi].is_none() {
