@@ -66,9 +66,21 @@ pub const STAGE_BASIN: u32 = 14;
 
 /// Pack `(stage_tag, local_id)` into the disjoint `chain_id` counter lane of `Substream`,
 /// keeping `root_seed` intact as the full 64-bit Philox key.
+///
+/// Injective on the domain `stage_tag < 2^12` (`0..4096`, upper 12 bits) and
+/// `local_id < 2^20` (`0..1_048_576`, lower 20 bits). Debug builds assert these bounds
+/// to prevent silent counter-lane aliasing.
 #[inline]
 #[must_use]
 pub const fn stage_chain_id(stage_tag: u32, local_id: u32) -> u32 {
+    debug_assert!(
+        stage_tag < (1 << 12),
+        "stage_chain_id: stage_tag must be < 2^12 (4096)"
+    );
+    debug_assert!(
+        local_id < (1 << 20),
+        "stage_chain_id: local_id must be < 2^20 (1048576)"
+    );
     (stage_tag << 20) | (local_id & 0x000F_FFFF)
 }
 
@@ -226,6 +238,47 @@ impl FunnelChild {
             }
         }
     }
+
+    /// Validate numerical finiteness of this child's scale and location parameters.
+    fn validate_params(&self) -> Result<(), String> {
+        let c = self.child_idx;
+        if !self.alpha.is_finite() {
+            return Err(format!(
+                "funnel child {c} has non-finite alpha {}",
+                self.alpha
+            ));
+        }
+        if !self.anchor_c.is_finite() {
+            return Err(format!(
+                "funnel child {c} has non-finite anchor_c {}",
+                self.anchor_c
+            ));
+        }
+        if !self.log_a.is_finite() {
+            return Err(format!(
+                "funnel child {c} has non-finite log_a {}",
+                self.log_a
+            ));
+        }
+        if let Some(lb) = self.log_b
+            && !lb.is_finite()
+        {
+            return Err(format!("funnel child {c} has non-finite log_b {lb}"));
+        }
+        if !self.fit_r2.is_finite() {
+            return Err(format!(
+                "funnel child {c} has non-finite fit_r2 {}",
+                self.fit_r2
+            ));
+        }
+        if !self.loc_offset.is_finite() {
+            return Err(format!(
+                "funnel child {c} has non-finite loc_offset {}",
+                self.loc_offset
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Frozen lower-triangular funnel non-centering bijection `T_nc: u -> theta`.
@@ -254,6 +307,8 @@ impl FunnelTransform {
     }
 
     /// Construct a `FunnelTransform` from explicit topological `order` and `children`.
+    ///
+    /// Prefer [`Self::try_from_parts`] when inputs are not already validated.
     #[must_use]
     pub fn from_parts(dim: usize, order: Vec<usize>, children: Vec<FunnelChild>) -> Self {
         let mut child_slot = vec![None; dim];
@@ -268,6 +323,184 @@ impl FunnelTransform {
             children,
             child_slot,
         }
+    }
+
+    /// Construct and validate a `FunnelTransform` from explicit topological `order` and `children`.
+    ///
+    /// # Errors
+    /// Returns an error message describing the first violated structural or numerical invariant.
+    pub fn try_from_parts(
+        dim: usize,
+        order: Vec<usize>,
+        children: Vec<FunnelChild>,
+    ) -> Result<Self, String> {
+        let mut child_slot = vec![None; dim];
+        for (slot, ch) in children.iter().enumerate() {
+            if ch.child_idx >= dim {
+                return Err(format!(
+                    "funnel child index {} out of bounds for dim {}",
+                    ch.child_idx, dim
+                ));
+            }
+            if child_slot[ch.child_idx].is_some() {
+                return Err(format!("duplicate funnel child index {}", ch.child_idx));
+            }
+            child_slot[ch.child_idx] = Some(slot);
+        }
+        let tf = Self {
+            dim,
+            order,
+            children,
+            child_slot,
+        };
+        tf.validate()?;
+        Ok(tf)
+    }
+
+    fn order_positions(&self) -> Result<Vec<usize>, String> {
+        let d = self.dim;
+        if self.order.len() != d {
+            return Err(format!(
+                "funnel order length {} does not match dim {d}",
+                self.order.len()
+            ));
+        }
+        let mut pos = vec![usize::MAX; d];
+        for (p, &idx) in self.order.iter().enumerate() {
+            if idx >= d {
+                return Err(format!(
+                    "funnel order entry {idx} at position {p} out of bounds for dim {d}"
+                ));
+            }
+            if pos[idx] != usize::MAX {
+                return Err(format!("duplicate coordinate {idx} in funnel order"));
+            }
+            pos[idx] = p;
+        }
+        Ok(pos)
+    }
+
+    /// Validate all structural and numerical invariants required for exact bijectivity,
+    /// triangular Jacobian determinant, and reverse-topological VJP correctness.
+    ///
+    /// Checks:
+    /// - `order.len() == dim` and `order` is a permutation of `0..dim`;
+    /// - every child has `child_idx < dim`, `parent_idx < dim`, `child_idx != parent_idx`,
+    ///   unique `child_idx`, and `parent_idx` strictly preceding `child_idx` in `order`;
+    /// - `child_slot` matches `children`;
+    /// - all scale/location parameters are finite (`log_a` finite so `A > 0`, `log_b` either `None`
+    ///   for `B = 0` or `Some(lb)` with finite `lb` so `B > 0`, plus finite `alpha`, `anchor_c`,
+    ///   `fit_r2`, `loc_offset`);
+    /// - every location parent `(loc_idx, w, a_star)` has `loc_idx < dim`, finite `w` and
+    ///   `a_star`, `loc_idx` not a scale child, `loc_idx != parent_idx`, and `loc_idx` strictly
+    ///   preceding `child_idx` in `order`;
+    /// - all non-child coordinates `R = {0..dim} \ C` strictly precede all children `C` in `order`.
+    ///
+    /// # Errors
+    /// Returns an error message describing the first violated invariant.
+    pub fn validate(&self) -> Result<(), String> {
+        let d = self.dim;
+        let pos = self.order_positions()?;
+        if self.child_slot.len() != d {
+            return Err(format!(
+                "funnel child_slot length {} does not match dim {d}",
+                self.child_slot.len()
+            ));
+        }
+
+        let mut is_child = vec![false; d];
+        for (slot, ch) in self.children.iter().enumerate() {
+            let (c, p) = (ch.child_idx, ch.parent_idx);
+            if c >= d {
+                return Err(format!("funnel child index {c} out of bounds for dim {d}"));
+            }
+            if p >= d {
+                return Err(format!(
+                    "funnel parent index {p} for child {c} out of bounds for dim {d}"
+                ));
+            }
+            if c == p {
+                return Err(format!("funnel child {c} has self-loop parent {p}"));
+            }
+            if is_child[c] {
+                return Err(format!("duplicate funnel child index {c}"));
+            }
+            is_child[c] = true;
+            if self.child_slot[c] != Some(slot) {
+                return Err(format!(
+                    "funnel child_slot[{c}] = {:?} does not match slot Some({slot})",
+                    self.child_slot[c]
+                ));
+            }
+            if pos[p] >= pos[c] {
+                return Err(format!(
+                    "funnel scale parent {p} (pos {}) does not strictly precede child {c} (pos {})",
+                    pos[p], pos[c]
+                ));
+            }
+            ch.validate_params()?;
+        }
+
+        for (i, &flag) in is_child.iter().enumerate() {
+            if !flag && self.child_slot[i].is_some() {
+                return Err(format!(
+                    "funnel child_slot[{i}] is {:?} for non-child coordinate",
+                    self.child_slot[i]
+                ));
+            }
+        }
+
+        for ch in &self.children {
+            let c = ch.child_idx;
+            for &(a, w, a_star) in &ch.loc_parents {
+                if a >= d {
+                    return Err(format!(
+                        "funnel child {c} has location parent {a} out of bounds for dim {d}"
+                    ));
+                }
+                if !w.is_finite() {
+                    return Err(format!(
+                        "funnel child {c} has non-finite location weight {w} for parent {a}"
+                    ));
+                }
+                if !a_star.is_finite() {
+                    return Err(format!(
+                        "funnel child {c} has non-finite location anchor {a_star} for parent {a}"
+                    ));
+                }
+                if is_child[a] {
+                    return Err(format!(
+                        "funnel child {c} has location parent {a} which is itself a scale child"
+                    ));
+                }
+                if a == ch.parent_idx {
+                    return Err(format!(
+                        "funnel child {c} has location parent {a} equal to scale parent"
+                    ));
+                }
+                if pos[a] >= pos[c] {
+                    return Err(format!(
+                        "funnel child {c} location parent {a} (pos {}) does not strictly precede child (pos {})",
+                        pos[a], pos[c]
+                    ));
+                }
+            }
+        }
+
+        let mut first_child: Option<usize> = None;
+        for &i in &self.order {
+            match (is_child[i], first_child) {
+                (true, None) => first_child = Some(i),
+                (false, Some(c)) => {
+                    return Err(format!(
+                        "funnel order places non-child coordinate {i} after scale child {c}"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns `true` if no funnel children were recovered.
@@ -726,7 +959,361 @@ pub enum AffineOperator {
         ritz_vecs: Vec<f64>,
         /// Exact `k x k` Gram-corrected `log|det S|`.
         log_det: f64,
+        /// Precomputed `k x k` row-major symmetric Woodbury kernel `W = M_k^{-1} Delta`,
+        /// where `M_k = b^{-1/2} I_k + Delta (V_k^T V_k)` and
+        /// `Delta = diag(lambda_j^{-1/2} - b^{-1/2})`.
+        /// If empty (e.g., deserialized from a legacy payload), computed on demand.
+        #[serde(default)]
+        woodbury_k: Vec<f64>,
     },
+}
+
+/// Scaled partial-pivoting Gaussian elimination solving `A W = B` for `k x k` matrices
+/// while accumulating exact `log|det A|`.
+fn solve_dplr_mk_system(
+    k: usize,
+    a: &mut [f64],
+    b: &mut [f64],
+    row_scale: &mut [f64],
+) -> Result<(Vec<f64>, f64), String> {
+    let mut log_abs_det = 0.0_f64;
+    for col in 0..k {
+        let mut pivot_row = col;
+        let mut best_score = 0.0_f64;
+        for row in col..k {
+            let entry = a[row * k + col];
+            if !entry.is_finite() {
+                return Err(format!(
+                    "DPLR M_k elimination produced non-finite entry at ({row}, {col})"
+                ));
+            }
+            let score = entry.abs() / row_scale[row];
+            if score > best_score {
+                best_score = score;
+                pivot_row = row;
+            }
+        }
+        let pivot = a[pivot_row * k + col];
+        let pivot_abs = pivot.abs();
+        if !pivot_abs.is_finite() || pivot_abs <= 1e-13 * row_scale[pivot_row] {
+            return Err(format!(
+                "DPLR Gram-corrected matrix M_k is singular or ill-conditioned at pivot {col} (|pivot|={pivot_abs:.3e})"
+            ));
+        }
+        if pivot_row != col {
+            for j in col..k {
+                a.swap(col * k + j, pivot_row * k + j);
+            }
+            for j in 0..k {
+                b.swap(col * k + j, pivot_row * k + j);
+            }
+            row_scale.swap(col, pivot_row);
+        }
+        log_abs_det += pivot_abs.ln();
+        let inv_pivot = pivot.recip();
+        for row in (col + 1)..k {
+            let factor = a[row * k + col] * inv_pivot;
+            if factor == 0.0 {
+                continue;
+            }
+            a[row * k + col] = 0.0;
+            for j in (col + 1)..k {
+                a[row * k + j] -= factor * a[col * k + j];
+            }
+            for j in 0..k {
+                b[row * k + j] -= factor * b[col * k + j];
+            }
+        }
+    }
+
+    let mut w = vec![0.0_f64; k * k];
+    for row in (0..k).rev() {
+        let inv_diag = a[row * k + row].recip();
+        for rhs_col in 0..k {
+            let mut sum = b[row * k + rhs_col];
+            for j in (row + 1)..k {
+                sum -= a[row * k + j] * w[j * k + rhs_col];
+            }
+            let val = sum * inv_diag;
+            if !val.is_finite() {
+                return Err("DPLR Woodbury matrix contains non-finite entry".to_string());
+            }
+            w[row * k + rhs_col] = val;
+        }
+    }
+
+    // Symmetrize W = M_k^{-1} Delta (exact identity: M_k Delta = Delta M_k^T => W^T = W).
+    for i in 0..k {
+        for j in (i + 1)..k {
+            let avg = f64::midpoint(w[i * k + j], w[j * k + i]);
+            w[i * k + j] = avg;
+            w[j * k + i] = avg;
+        }
+    }
+    if !log_abs_det.is_finite() {
+        return Err("DPLR log|det M_k| is non-finite".to_string());
+    }
+    Ok((w, log_abs_det))
+}
+
+/// Compute the exact `k x k` symmetric Woodbury kernel `W = M_k^{-1} Delta` (row-major)
+/// and `log|det M_k|` for a DPLR operator `A = beta I + V Delta V^T`, where
+/// `beta = bulk^{-1/2}`, `Delta = diag(ritz_vals_j^{-1/2} - beta)`, and
+/// `M_k = beta I_k + Delta (V^T V)`.
+///
+/// Rejects singular or ill-conditioned `M_k` so callers can cleanly fall back to diagonal.
+fn compute_dplr_woodbury(
+    d: usize,
+    bulk: f64,
+    ritz_vals: &[f64],
+    ritz_vecs: &[f64],
+) -> Result<(Vec<f64>, f64), String> {
+    if !bulk.is_finite() || bulk <= 0.0 {
+        return Err(format!(
+            "DPLR bulk precision must be finite and > 0, got {bulk}"
+        ));
+    }
+    let k = ritz_vals.len();
+    if ritz_vecs.len() != k.saturating_mul(d) {
+        return Err(format!(
+            "DPLR ritz_vecs length {} does not match k * d ({} * {})",
+            ritz_vecs.len(),
+            k,
+            d
+        ));
+    }
+    for (j, &rv) in ritz_vals.iter().enumerate() {
+        if !rv.is_finite() || rv <= 0.0 {
+            return Err(format!(
+                "DPLR ritz_vals[{j}] must be finite and > 0, got {rv}"
+            ));
+        }
+    }
+    if !ritz_vecs.iter().all(|v| v.is_finite()) {
+        return Err("DPLR ritz_vecs contains non-finite entry".to_string());
+    }
+    let beta = bulk.sqrt().recip();
+    if !beta.is_finite() || beta <= 0.0 {
+        return Err(format!("DPLR beta = bulk^(-1/2) is invalid ({beta})"));
+    }
+    if k == 0 {
+        return Ok((Vec::new(), 0.0));
+    }
+
+    let delta: Vec<f64> = ritz_vals
+        .iter()
+        .map(|&lam| lam.sqrt().recip() - beta)
+        .collect();
+
+    let mut gram = vec![0.0_f64; k * k];
+    for i in 0..k {
+        let vi = &ritz_vecs[i * d..(i + 1) * d];
+        for j in i..k {
+            let vj = &ritz_vecs[j * d..(j + 1) * d];
+            let gij = dot_fast(vi, vj);
+            if !gij.is_finite() {
+                return Err(format!("DPLR Gram entry ({i}, {j}) is non-finite"));
+            }
+            gram[i * k + j] = gij;
+            gram[j * k + i] = gij;
+        }
+    }
+
+    let mut a = vec![0.0_f64; k * k];
+    let mut b = vec![0.0_f64; k * k];
+    let mut row_scale = vec![beta; k];
+    for i in 0..k {
+        let mut rmax = beta;
+        for j in 0..k {
+            let val = delta[i] * gram[i * k + j] + if i == j { beta } else { 0.0 };
+            a[i * k + j] = val;
+            rmax = rmax.max(val.abs());
+        }
+        row_scale[i] = rmax;
+        b[i * k + i] = delta[i];
+    }
+
+    solve_dplr_mk_system(k, &mut a, &mut b, &mut row_scale)
+}
+
+/// Compute `(woodbury_k, log_det)` for a full DPLR operator `S = D^{-1/2} (beta I + V Delta V^T)`.
+#[allow(clippy::cast_precision_loss)]
+fn compute_dplr_woodbury_and_log_det(
+    d_inv_sqrt: &[f64],
+    bulk: f64,
+    ritz_vals: &[f64],
+    ritz_vecs: &[f64],
+) -> Result<(Vec<f64>, f64), String> {
+    let d = d_inv_sqrt.len();
+    for (i, &di) in d_inv_sqrt.iter().enumerate() {
+        if !di.is_finite() || di <= 0.0 {
+            return Err(format!(
+                "DPLR d_inv_sqrt[{i}] must be finite and > 0, got {di}"
+            ));
+        }
+    }
+    let (woodbury_k, log_abs_det_mk) = compute_dplr_woodbury(d, bulk, ritz_vals, ritz_vecs)?;
+    let beta = bulk.sqrt().recip();
+    let log_det_d: f64 = d_inv_sqrt.iter().map(|&x| x.ln()).sum();
+    let k = ritz_vals.len();
+    let log_det = log_det_d + ((d as f64) - (k as f64)) * beta.ln() + log_abs_det_mk;
+    if !log_det.is_finite() {
+        return Err(format!("DPLR log_det is non-finite ({log_det})"));
+    }
+    Ok((woodbury_k, log_det))
+}
+
+/// Apply the exact symmetric Woodbury inverse `A^{-1} x = b^{1/2} (x - V W V^T x)` for
+/// `A = b^{-1/2} I + V Delta V^T` and `W = M_k^{-1} Delta = Delta M_k^{-T}`, writing into `out`.
+///
+/// Because `A` and `W` are symmetric (`A^{-T} = A^{-1}`), this single O(kd + k^2) kernel powers
+/// exact `inverse_into`, `solve_linear_into`, and `solve_linear_transpose_into` even for
+/// non-orthonormal `V`.
+#[allow(clippy::too_many_arguments)]
+fn apply_dplr_a_inv_into(
+    d: usize,
+    bulk: f64,
+    ritz_vals: &[f64],
+    ritz_vecs: &[f64],
+    woodbury_k: &[f64],
+    x: &[f64],
+    out: &mut [f64],
+    coeffs: &mut Vec<f64>,
+) {
+    let b_sqrt = bulk.sqrt();
+    let k = ritz_vals.len();
+    for (dst, &xi) in out[..d].iter_mut().zip(x[..d].iter()) {
+        *dst = b_sqrt * xi;
+    }
+    if k == 0 {
+        return;
+    }
+
+    let computed_w;
+    let w_mat: Option<&[f64]> = if woodbury_k.len() == k * k {
+        Some(woodbury_k)
+    } else {
+        computed_w = compute_dplr_woodbury(d, bulk, ritz_vals, ritz_vecs)
+            .ok()
+            .map(|(w, _)| w);
+        computed_w.as_deref()
+    };
+
+    if let Some(w_mat) = w_mat {
+        // coeffs[0..k] = t = V^T x; coeffs[k..2*k] = c = b^{1/2} * (W * t).
+        coeffs.resize(2 * k, 0.0);
+        for j in 0..k {
+            let rv = &ritz_vecs[j * d..(j + 1) * d];
+            coeffs[j] = dot_fast(rv, x);
+        }
+        for i in 0..k {
+            let row = &w_mat[i * k..(i + 1) * k];
+            let mut acc = 0.0;
+            for j in 0..k {
+                acc += row[j] * coeffs[j];
+            }
+            coeffs[k + i] = b_sqrt * acc;
+        }
+        for j in 0..k {
+            let cj = coeffs[k + j];
+            let rv = &ritz_vecs[j * d..(j + 1) * d];
+            for (dst, &rvi) in out[..d].iter_mut().zip(rv.iter()) {
+                *dst -= cj * rvi;
+            }
+        }
+    } else {
+        // Fallback only for unvalidated degenerate DPLR structs with singular M_k.
+        coeffs.resize(k, 0.0);
+        for j in 0..k {
+            let rv = &ritz_vecs[j * d..(j + 1) * d];
+            let delta = ritz_vals[j].sqrt() - b_sqrt;
+            coeffs[j] = delta * dot_fast(rv, x);
+        }
+        for j in 0..k {
+            let cj = coeffs[j];
+            let rv = &ritz_vecs[j * d..(j + 1) * d];
+            for (dst, &rvi) in out[..d].iter_mut().zip(rv.iter()) {
+                *dst += cj * rvi;
+            }
+        }
+    }
+}
+
+impl AffineOperator {
+    /// Construct a validated [`AffineOperator::Dplr`] with exact Gram-corrected `log_det`
+    /// and precomputed `k x k` Woodbury inverse kernel `woodbury_k = M_k^{-1} Delta`.
+    ///
+    /// # Errors
+    /// Returns an error if dimensions, positivity, finiteness, or `M_k` invertibility fail.
+    pub fn try_new_dplr(
+        d_inv_sqrt: Vec<f64>,
+        bulk: f64,
+        ritz_vals: Vec<f64>,
+        ritz_vecs: Vec<f64>,
+    ) -> Result<Self, String> {
+        let (woodbury_k, log_det) =
+            compute_dplr_woodbury_and_log_det(&d_inv_sqrt, bulk, &ritz_vals, &ritz_vecs)?;
+        Ok(Self::Dplr {
+            d_inv_sqrt,
+            bulk,
+            ritz_vals,
+            ritz_vecs,
+            log_det,
+            woodbury_k,
+        })
+    }
+}
+
+/// Validate a [`AffineOperator::Dplr`] payload against its exact Gram-corrected `log_det`
+/// and Woodbury kernel `W = M_k^{-1} Delta`.
+fn validate_dplr_operator(
+    d: usize,
+    d_inv_sqrt: &[f64],
+    bulk: f64,
+    ritz_vals: &[f64],
+    ritz_vecs: &[f64],
+    log_det: f64,
+    woodbury_k: &[f64],
+) -> Result<(), String> {
+    if d_inv_sqrt.len() != d {
+        return Err(format!(
+            "DPLR d_inv_sqrt length {} does not match dim {d}",
+            d_inv_sqrt.len()
+        ));
+    }
+    let (w_expected, expected_log_det) =
+        compute_dplr_woodbury_and_log_det(d_inv_sqrt, bulk, ritz_vals, ritz_vecs)?;
+    if !log_det.is_finite() {
+        return Err(format!("DPLR log_det is non-finite ({log_det})"));
+    }
+    let ld_tol = 1e-6 * (1.0 + expected_log_det.abs());
+    if (log_det - expected_log_det).abs() > ld_tol {
+        return Err(format!(
+            "DPLR stored log_det ({log_det}) disagrees with exact Gram-corrected log_det ({expected_log_det})"
+        ));
+    }
+    let k = ritz_vals.len();
+    if !woodbury_k.is_empty() {
+        if woodbury_k.len() != k.saturating_mul(k) {
+            return Err(format!(
+                "DPLR woodbury_k length {} does not match k*k ({})",
+                woodbury_k.len(),
+                k.saturating_mul(k)
+            ));
+        }
+        for (idx, (&w_got, &w_ref)) in woodbury_k.iter().zip(w_expected.iter()).enumerate() {
+            if !w_got.is_finite() {
+                return Err(format!("DPLR woodbury_k[{idx}] is non-finite ({w_got})"));
+            }
+            let w_tol = 1e-6 * (1.0 + w_ref.abs());
+            if (w_got - w_ref).abs() > w_tol {
+                return Err(format!(
+                    "DPLR woodbury_k[{idx}] ({w_got}) disagrees with exact M_k^(-1) Delta ({w_ref})"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Global affine whitening transform `T_aff(w) = shift + S w`.
@@ -748,6 +1335,149 @@ impl AffineWhitening {
             dim,
             shift: vec![0.0; dim],
             op: AffineOperator::Identity,
+        }
+    }
+
+    /// Construct a validated DPLR [`AffineWhitening`] with exact Gram-corrected `log_det`
+    /// and precomputed Woodbury inverse kernel.
+    ///
+    /// # Errors
+    /// Returns an error if dimensions, positivity, finiteness, or `M_k` invertibility fail.
+    pub fn try_from_dplr(
+        shift: Vec<f64>,
+        d_inv_sqrt: Vec<f64>,
+        bulk: f64,
+        ritz_vals: Vec<f64>,
+        ritz_vecs: Vec<f64>,
+    ) -> Result<Self, String> {
+        let dim = shift.len();
+        if d_inv_sqrt.len() != dim {
+            return Err(format!(
+                "DPLR d_inv_sqrt length {} does not match shift length {}",
+                d_inv_sqrt.len(),
+                dim
+            ));
+        }
+        if !shift.iter().all(|v| v.is_finite()) {
+            return Err("DPLR shift contains non-finite entry".to_string());
+        }
+        let op = AffineOperator::try_new_dplr(d_inv_sqrt, bulk, ritz_vals, ritz_vecs)?;
+        Ok(Self { dim, shift, op })
+    }
+
+    /// Construct a DPLR [`AffineWhitening`], falling back cleanly to diagonal `D^{-1/2}`
+    /// whitening if the `k x k` Gram-corrected matrix `M_k` is singular or ill-conditioned.
+    #[must_use]
+    pub fn from_dplr_or_diagonal(
+        shift: Vec<f64>,
+        d_inv_sqrt: Vec<f64>,
+        bulk: f64,
+        ritz_vals: Vec<f64>,
+        ritz_vecs: Vec<f64>,
+    ) -> Self {
+        let dim = shift.len();
+        if d_inv_sqrt.len() == dim
+            && shift.iter().all(|v| v.is_finite())
+            && let Ok((woodbury_k, log_det)) =
+                compute_dplr_woodbury_and_log_det(&d_inv_sqrt, bulk, &ritz_vals, &ritz_vecs)
+        {
+            return Self {
+                dim,
+                shift,
+                op: AffineOperator::Dplr {
+                    d_inv_sqrt,
+                    bulk,
+                    ritz_vals,
+                    ritz_vecs,
+                    log_det,
+                    woodbury_k,
+                },
+            };
+        }
+        let diag_prec: Vec<f64> = if d_inv_sqrt.len() == dim {
+            d_inv_sqrt
+                .iter()
+                .map(|&s| {
+                    if s.is_finite() && s > 0.0 {
+                        (s * s).recip()
+                    } else {
+                        1.0
+                    }
+                })
+                .collect()
+        } else {
+            vec![1.0; dim]
+        };
+        build_diagonal_whitening(&shift, &diag_prec)
+    }
+
+    /// Validate dimensions, finiteness, positivity, and invertibility of this affine operator.
+    ///
+    /// # Errors
+    /// Returns an error message describing the first violated invariant.
+    pub fn validate(&self) -> Result<(), String> {
+        let d = self.dim;
+        if self.shift.len() != d {
+            return Err(format!(
+                "affine shift length {} does not match dim {d}",
+                self.shift.len()
+            ));
+        }
+        if !self.shift.iter().all(|v| v.is_finite()) {
+            return Err("affine shift contains non-finite entry".to_string());
+        }
+        match &self.op {
+            AffineOperator::Identity => Ok(()),
+            AffineOperator::Diagonal { scale, log_det } => {
+                if scale.len() != d {
+                    return Err(format!(
+                        "diagonal affine scale length {} does not match dim {d}",
+                        scale.len()
+                    ));
+                }
+                for (i, &s) in scale.iter().enumerate() {
+                    if !s.is_finite() || s <= 0.0 {
+                        return Err(format!(
+                            "diagonal affine scale[{i}] must be finite and > 0, got {s}"
+                        ));
+                    }
+                }
+                if !log_det.is_finite() {
+                    return Err(format!("diagonal affine log_det is non-finite ({log_det})"));
+                }
+                Ok(())
+            }
+            AffineOperator::DenseSpd {
+                s_mat,
+                s_inv,
+                log_det,
+            } => {
+                let n2 = d.saturating_mul(d);
+                if s_mat.len() != n2 || s_inv.len() != n2 {
+                    return Err(format!(
+                        "dense affine s_mat/s_inv lengths ({}, {}) do not match d*d ({n2})",
+                        s_mat.len(),
+                        s_inv.len()
+                    ));
+                }
+                if !s_mat.iter().all(|v| v.is_finite()) || !s_inv.iter().all(|v| v.is_finite()) {
+                    return Err("dense affine s_mat/s_inv contains non-finite entry".to_string());
+                }
+                if !log_det.is_finite() {
+                    return Err(format!("dense affine log_det is non-finite ({log_det})"));
+                }
+                Ok(())
+            }
+            AffineOperator::Dplr {
+                d_inv_sqrt,
+                bulk,
+                ritz_vals,
+                ritz_vecs,
+                log_det,
+                woodbury_k,
+            } => validate_dplr_operator(
+                d, d_inv_sqrt, *bulk, ritz_vals, ritz_vecs, *log_det, woodbury_k,
+            ),
         }
     }
 
@@ -873,6 +1603,7 @@ impl AffineWhitening {
                 bulk,
                 ritz_vals,
                 ritz_vecs,
+                woodbury_k,
                 ..
             } => {
                 // y = D^{1/2} (u - shift)
@@ -883,25 +1614,17 @@ impl AffineWhitening {
                 {
                     *dst = (ui - sh) / di;
                 }
-                let y = &scratch[..d];
-                let b_sqrt = bulk.sqrt();
-                let k = ritz_vals.len();
-                coeffs.resize(k, 0.0);
-                for j in 0..k {
-                    let rv = &ritz_vecs[j * d..(j + 1) * d];
-                    let delta = ritz_vals[j].sqrt() - b_sqrt;
-                    coeffs[j] = delta * dot_fast(rv, y);
-                }
-                for (dst, &yi) in w_out[..d].iter_mut().zip(y.iter()) {
-                    *dst = b_sqrt * yi;
-                }
-                for j in 0..k {
-                    let cj = coeffs[j];
-                    let rv = &ritz_vecs[j * d..(j + 1) * d];
-                    for (dst, &rvi) in w_out[..d].iter_mut().zip(rv.iter()) {
-                        *dst += cj * rvi;
-                    }
-                }
+                // w = A^{-1} y = beta^{-1} (I - V M_k^{-1} Delta V^T) y
+                apply_dplr_a_inv_into(
+                    d,
+                    *bulk,
+                    ritz_vals,
+                    ritz_vecs,
+                    woodbury_k,
+                    &scratch[..d],
+                    w_out,
+                    coeffs,
+                );
             }
         }
     }
@@ -1083,8 +1806,10 @@ impl AffineWhitening {
                 bulk,
                 ritz_vals,
                 ritz_vecs,
+                woodbury_k,
                 ..
             } => {
+                // y = D^{1/2} delta
                 for ((dst, &di), &inv_s) in y_scratch[..d]
                     .iter_mut()
                     .zip(delta[..d].iter())
@@ -1092,25 +1817,17 @@ impl AffineWhitening {
                 {
                     *dst = di / inv_s;
                 }
-                let y = &y_scratch[..d];
-                let b_sqrt = bulk.sqrt();
-                let k = ritz_vals.len();
-                coeffs.resize(k, 0.0);
-                for j in 0..k {
-                    let rv = &ritz_vecs[j * d..(j + 1) * d];
-                    let delta_j = ritz_vals[j].sqrt() - b_sqrt;
-                    coeffs[j] = delta_j * dot_fast(rv, y);
-                }
-                for (dst, &yi) in out[..d].iter_mut().zip(y.iter()) {
-                    *dst = b_sqrt * yi;
-                }
-                for j in 0..k {
-                    let cj = coeffs[j];
-                    let rv = &ritz_vecs[j * d..(j + 1) * d];
-                    for (dst, &rvi) in out[..d].iter_mut().zip(rv.iter()) {
-                        *dst += cj * rvi;
-                    }
-                }
+                // out = S^{-1} delta = beta^{-1} (I - V M_k^{-1} Delta V^T) y
+                apply_dplr_a_inv_into(
+                    d,
+                    *bulk,
+                    ritz_vals,
+                    ritz_vecs,
+                    woodbury_k,
+                    &y_scratch[..d],
+                    out,
+                    coeffs,
+                );
             }
         }
     }
@@ -1151,27 +1868,12 @@ impl AffineWhitening {
                 bulk,
                 ritz_vals,
                 ritz_vecs,
+                woodbury_k,
                 ..
             } => {
-                // S^{-T} g = D^{1/2} [b^{1/2} I + V_k (Lambda_k^{1/2} - b^{1/2} I_k) V_k^T] g
-                let b_sqrt = bulk.sqrt();
-                let k = ritz_vals.len();
-                coeffs.resize(k, 0.0);
-                for j in 0..k {
-                    let rv = &ritz_vecs[j * d..(j + 1) * d];
-                    let delta = ritz_vals[j].sqrt() - b_sqrt;
-                    coeffs[j] = delta * dot_fast(rv, g);
-                }
-                for (dst, &gi) in out[..d].iter_mut().zip(g[..d].iter()) {
-                    *dst = b_sqrt * gi;
-                }
-                for j in 0..k {
-                    let cj = coeffs[j];
-                    let rv = &ritz_vecs[j * d..(j + 1) * d];
-                    for (dst, &rvi) in out[..d].iter_mut().zip(rv.iter()) {
-                        *dst += cj * rvi;
-                    }
-                }
+                // S^{-T} g = D^{1/2} A^{-T} g = D^{1/2} beta^{-1} (I - V Delta M_k^{-T} V^T) g
+                // Since M_k Delta = Delta M_k^T, Delta M_k^{-T} = M_k^{-1} Delta = W (symmetric).
+                apply_dplr_a_inv_into(d, *bulk, ritz_vals, ritz_vecs, woodbury_k, g, out, coeffs);
                 for (dst, &di) in out[..d].iter_mut().zip(d_inv_sqrt[..d].iter()) {
                     *dst /= di;
                 }
@@ -1406,6 +2108,75 @@ impl QuadraticShear {
         self.vjp_into(z, g_w, &mut g_z);
         g_z
     }
+
+    /// Validate subspace bounds, basis orthonormality, and strict lower-triangularity (`p <= q < c < r`).
+    ///
+    /// # Errors
+    /// Returns an error message describing the first violated invariant.
+    pub fn validate(&self) -> Result<(), String> {
+        let d = self.dim;
+        if !self.rho_before.is_finite() || !self.rho_after.is_finite() {
+            return Err("quadratic shear rho_before/rho_after must be finite".to_string());
+        }
+        let mut seen = vec![false; d];
+        for &idx in &self.free_indices {
+            if idx >= d {
+                return Err(format!(
+                    "quadratic shear free_indices entry {idx} out of bounds for dim {d}"
+                ));
+            }
+            if seen[idx] {
+                return Err(format!(
+                    "duplicate quadratic shear free_indices entry {idx}"
+                ));
+            }
+            seen[idx] = true;
+        }
+        let r = self.basis.len();
+        let n_free = self.free_indices.len();
+        for (col, q) in self.basis.iter().enumerate() {
+            if q.len() != n_free {
+                return Err(format!(
+                    "quadratic shear basis column {col} length {} does not match free_indices length {n_free}",
+                    q.len()
+                ));
+            }
+            if !q.iter().all(|v| v.is_finite()) {
+                return Err(format!(
+                    "quadratic shear basis column {col} contains non-finite entry"
+                ));
+            }
+        }
+        for i in 0..r {
+            for j in i..r {
+                let g = dot_fast(&self.basis[i], &self.basis[j]);
+                let target = if i == j { 1.0 } else { 0.0 };
+                if (g - target).abs() > 1e-6 {
+                    return Err(format!(
+                        "quadratic shear basis is not orthonormal at ({i}, {j}): dot = {g}"
+                    ));
+                }
+            }
+        }
+        for &(c, p, q, coeff) in &self.coeffs {
+            if c >= r {
+                return Err(format!(
+                    "quadratic shear coefficient row {c} out of bounds for basis rank {r}"
+                ));
+            }
+            if p > q || q >= c {
+                return Err(format!(
+                    "quadratic shear coefficient ({c}, {p}, {q}) violates strict lower-triangularity 0 <= p <= q < c"
+                ));
+            }
+            if !coeff.is_finite() {
+                return Err(format!(
+                    "quadratic shear coefficient ({c}, {p}, {q}) is non-finite ({coeff})"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 // ============================================================================
@@ -1424,6 +2195,46 @@ pub struct LocalChart {
     pub weight: f64,
     /// Pulled-back log-density at the chart mode.
     pub mode_lp: f64,
+}
+
+impl LocalChart {
+    /// Validate chart center, scale operator, weight positivity, and mode log-density finiteness.
+    ///
+    /// # Errors
+    /// Returns an error message describing the first violated invariant.
+    pub fn validate(&self, expected_dim: usize) -> Result<(), String> {
+        if self.center.len() != expected_dim {
+            return Err(format!(
+                "chart center length {} does not match dim {expected_dim}",
+                self.center.len()
+            ));
+        }
+        if !self.center.iter().all(|v| v.is_finite()) {
+            return Err("chart center contains non-finite entry".to_string());
+        }
+        if self.scale.dim != expected_dim {
+            return Err(format!(
+                "chart scale dim {} does not match dim {expected_dim}",
+                self.scale.dim
+            ));
+        }
+        self.scale
+            .validate()
+            .map_err(|e| format!("chart scale invalid: {e}"))?;
+        if !self.weight.is_finite() || self.weight <= 0.0 {
+            return Err(format!(
+                "chart weight must be finite and > 0, got {}",
+                self.weight
+            ));
+        }
+        if !self.mode_lp.is_finite() {
+            return Err(format!(
+                "chart mode_lp must be finite, got {}",
+                self.mode_lp
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Complete frozen Phase 1 geometry plan: `T(z) = T_nc(T_aff(T_qtm(z)))` plus `K` charts.
@@ -1484,7 +2295,7 @@ impl TransformWorkspace {
             adj: vec![0.0; d],
             funnel_sig_cache: vec![(1.0, 0.0); n_children],
             dplr_scratch: vec![0.0; d],
-            dplr_coeffs: vec![0.0; k_dplr],
+            dplr_coeffs: vec![0.0; 2 * k_dplr],
         }
     }
 
@@ -1497,6 +2308,76 @@ impl TransformWorkspace {
 }
 
 impl FrozenTransform {
+    /// Validate all structural and numerical invariants of this frozen geometry plan:
+    /// `funnel`, `affine`, `shear`, `charts` (non-empty, positive weights summing to ~1,
+    /// valid centers/scales), and `pathfinder_starts`.
+    ///
+    /// # Errors
+    /// Returns an error message describing the first violated invariant.
+    pub fn validate(&self) -> Result<(), String> {
+        let d = self.dim;
+        if self.funnel.dim != d {
+            return Err(format!(
+                "frozen transform funnel dim {} does not match dim {d}",
+                self.funnel.dim
+            ));
+        }
+        self.funnel
+            .validate()
+            .map_err(|e| format!("frozen transform funnel invalid: {e}"))?;
+
+        if self.affine.dim != d {
+            return Err(format!(
+                "frozen transform affine dim {} does not match dim {d}",
+                self.affine.dim
+            ));
+        }
+        self.affine
+            .validate()
+            .map_err(|e| format!("frozen transform affine invalid: {e}"))?;
+
+        if self.shear.dim != d {
+            return Err(format!(
+                "frozen transform shear dim {} does not match dim {d}",
+                self.shear.dim
+            ));
+        }
+        self.shear
+            .validate()
+            .map_err(|e| format!("frozen transform shear invalid: {e}"))?;
+
+        if self.charts.is_empty() {
+            return Err("frozen transform must contain at least one chart".to_string());
+        }
+        let mut weight_sum = 0.0_f64;
+        for (k, ch) in self.charts.iter().enumerate() {
+            ch.validate(d)
+                .map_err(|e| format!("frozen transform chart[{k}] invalid: {e}"))?;
+            weight_sum += ch.weight;
+        }
+        if !weight_sum.is_finite() || (weight_sum - 1.0).abs() > 1e-9 {
+            return Err(format!(
+                "frozen transform chart weights sum to {weight_sum}, expected 1.0 within 1e-9"
+            ));
+        }
+
+        for (idx, start) in self.pathfinder_starts.iter().enumerate() {
+            if start.len() != d {
+                return Err(format!(
+                    "frozen transform pathfinder_starts[{idx}] length {} does not match dim {d}",
+                    start.len()
+                ));
+            }
+            if !start.iter().all(|v| v.is_finite()) {
+                return Err(format!(
+                    "frozen transform pathfinder_starts[{idx}] contains non-finite entry"
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
     /// Allocation-free forward map `z -> ws.theta = T(z)`, returning `log|det DT(z)|`.
     /// Also populates intermediates (`ws.w`, `ws.u`, `ws.funnel_sig_cache`) for [`Self::vjp_into`].
     pub fn forward_into(&self, z: &[f64], ws: &mut TransformWorkspace) -> f64 {
@@ -3844,6 +4725,7 @@ fn discover_funnel_transform_highd<E: GradEvaluator>(
     let mut loc_map: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new(); d];
     if let Some(hub) = hub_suspect
         && hub != k
+        && !selected.iter().any(|e| e.child == hub)
         && eval.eval_count.saturating_sub(start_evals) + 2 <= max_budget
     {
         let s_hub = safe_scale(hub);
@@ -5836,7 +6718,7 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             weight: 1.0,
             mode_lp: mode_lp + affine.log_det(),
         };
-        return Ok(FrozenTransform {
+        let tf = FrozenTransform {
             dim,
             funnel,
             affine,
@@ -5846,7 +6728,13 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             mode_converged,
             phase1_evals: eval.eval_count,
             phase1_nonfinite: eval.n_nonfinite,
-        });
+        };
+        debug_assert_eq!(
+            tf.validate(),
+            Ok(()),
+            "build_frozen_transform (high-d) produced an invalid FrozenTransform"
+        );
+        return Ok(tf);
     }
 
     // Phase 1B: Black-box funnel non-centering (T_nc), charged against a single shared budget.
@@ -6058,7 +6946,7 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             weight: 1.0,
             mode_lp: lp0,
         };
-        return Ok(FrozenTransform {
+        let tf = FrozenTransform {
             dim,
             funnel,
             affine,
@@ -6068,7 +6956,13 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             mode_converged: false,
             phase1_evals: eval.eval_count,
             phase1_nonfinite: eval.n_nonfinite,
-        });
+        };
+        debug_assert_eq!(
+            tf.validate(),
+            Ok(()),
+            "build_frozen_transform (fallback) produced an invalid FrozenTransform"
+        );
+        return Ok(tf);
     }
 
     // Sort modes descending by log-density. Only converged stationary points (`conv == true`)
@@ -6194,7 +7088,7 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             weight: 1.0,
             mode_lp: lp1 + affine.log_det(),
         };
-        Ok(FrozenTransform {
+        let tf = FrozenTransform {
             dim,
             funnel,
             affine,
@@ -6204,7 +7098,13 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             mode_converged,
             phase1_evals: eval.eval_count,
             phase1_nonfinite: eval.n_nonfinite,
-        })
+        };
+        debug_assert_eq!(
+            tf.validate(),
+            Ok(()),
+            "build_frozen_transform (K=1) produced an invalid FrozenTransform"
+        );
+        Ok(tf)
     } else {
         // Single Coordinate Contract (K > 1):
         // Global T_aff = Id, T_qtm = Id; each chart retains its own (mu_k, L_k) in q_0(z).
@@ -6249,7 +7149,7 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             ch.weight /= total_w;
         }
 
-        Ok(FrozenTransform {
+        let tf = FrozenTransform {
             dim,
             funnel,
             affine: AffineWhitening::identity(dim),
@@ -6259,7 +7159,13 @@ pub fn build_frozen_transform<E: GradEvaluator>(
             mode_converged,
             phase1_evals: eval.eval_count,
             phase1_nonfinite: eval.n_nonfinite,
-        })
+        };
+        debug_assert_eq!(
+            tf.validate(),
+            Ok(()),
+            "build_frozen_transform (K>1) produced an invalid FrozenTransform"
+        );
+        Ok(tf)
     }
 }
 
@@ -7443,5 +8349,522 @@ mod tests {
             funnel.children.len(),
             funnel.children
         );
+    }
+
+    // =========================================================================
+    // Formal Verification Finding F-2: Exact DPLR Woodbury Inverse & Transpose
+    // =========================================================================
+
+    fn make_non_orthonormal_dplr_fixture() -> (Vec<f64>, Vec<f64>, f64, Vec<f64>, Vec<f64>) {
+        let shift = vec![1.2, -0.7, 0.4, -1.5, 2.1, -0.3];
+        let d_inv_sqrt = vec![0.45, 1.35, 0.8, 2.2, 0.6, 1.75];
+        let bulk = 1.6_f64;
+        // Include > bulk, < bulk, and == bulk (Delta_j = 0) eigenvalues.
+        let ritz_vals = vec![0.25, 6.25, 1.6, 0.09];
+        // Deliberately non-orthonormal V: non-unit column norms (0.7..1.4) and off-diagonal
+        // Gram entries ~0.3+.
+        let v_cols: [[f64; 6]; 4] = [
+            [0.85, 0.35, -0.25, 0.40, 0.15, -0.20],
+            [0.45, 0.70, 0.30, -0.15, 0.25, 0.10],
+            [-0.20, 0.30, 0.90, 0.45, -0.35, 0.25],
+            [0.35, -0.10, 0.25, 0.65, 0.55, 0.40],
+        ];
+        let g01 = dot(&v_cols[0], &v_cols[1]);
+        let g00 = dot(&v_cols[0], &v_cols[0]);
+        assert!(
+            g01.abs() > 0.25 && (g00 - 1.0).abs() > 0.05,
+            "test fixture V must be strongly non-orthonormal (g00={g00}, g01={g01})"
+        );
+        let mut ritz_vecs = Vec::with_capacity(24);
+        for col in &v_cols {
+            ritz_vecs.extend_from_slice(col);
+        }
+        (shift, d_inv_sqrt, bulk, ritz_vals, ritz_vecs)
+    }
+
+    #[test]
+    fn dplr_woodbury_exact_for_non_orthonormal_v() {
+        let d = 6;
+        let (shift, d_inv_sqrt, bulk, ritz_vals, ritz_vecs) = make_non_orthonormal_dplr_fixture();
+        let aff = AffineWhitening::try_from_dplr(shift, d_inv_sqrt, bulk, ritz_vals, ritz_vecs)
+            .expect("non-singular non-orthonormal DPLR must succeed");
+        assert_eq!(aff.validate(), Ok(()));
+
+        let x = [0.73, -1.41, 0.29, 2.05, -0.88, 1.17];
+        let y = [-0.52, 0.94, 1.63, -0.31, 0.47, -1.28];
+        let g = [1.1, -0.6, 0.85, -1.9, 0.22, 0.64];
+
+        // 1. forward(inverse(u)) == u and inverse(forward(w)) == w
+        let x_rt = aff.inverse(&aff.forward(&x));
+        let y_rt = aff.forward(&aff.inverse(&y));
+        // 2. apply_linear(solve_linear(x)) == x and solve_linear(apply_linear(x)) == x
+        let sx = aff.apply_linear(&x);
+        let x_lin_rt = aff.solve_linear(&sx);
+        let y_lin_rt = aff.apply_linear(&aff.solve_linear(&y));
+        // 4. vjp(solve_linear_transpose(g)) == g and solve_linear_transpose(vjp(g)) == g
+        let g_rt1 = aff.vjp(&aff.solve_linear_transpose(&g));
+        let g_rt2 = aff.solve_linear_transpose(&aff.vjp(&g));
+        for i in 0..d {
+            assert!((x[i] - x_rt[i]).abs() < 1e-12);
+            assert!((y[i] - y_rt[i]).abs() < 1e-12);
+            assert!((x[i] - x_lin_rt[i]).abs() < 1e-12);
+            assert!((y[i] - y_lin_rt[i]).abs() < 1e-12);
+            assert!((g[i] - g_rt1[i]).abs() < 1e-12);
+            assert!((g[i] - g_rt2[i]).abs() < 1e-12);
+        }
+
+        // 3. Adjoint identities: <S x, y> == <x, S^T y> and <S^{-1} x, y> == <x, S^{-T} y>
+        assert!((dot(&sx, &y) - dot(&x, &aff.vjp(&y))).abs() < 1e-12);
+        assert!(
+            (dot(&aff.solve_linear(&x), &y) - dot(&x, &aff.solve_linear_transpose(&y))).abs()
+                < 1e-12
+        );
+
+        // 5. Verify exact log|det S| against explicit dense d x d matrix determinant.
+        let mut s_dense = Mat::<f64>::zeros(d, d);
+        for j in 0..d {
+            let mut ej = vec![0.0; d];
+            ej[j] = 1.0;
+            let col = aff.apply_linear(&ej);
+            for i in 0..d {
+                s_dense[(i, j)] = col[i];
+            }
+        }
+        let dense_log_det = s_dense.determinant().abs().ln();
+        assert!((aff.log_det() - dense_log_det).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dplr_woodbury_legacy_json_and_defensive_mixture_grad() {
+        let d = 6;
+        let (shift, d_inv_sqrt, bulk, ritz_vals, ritz_vecs) = make_non_orthonormal_dplr_fixture();
+        let aff = AffineWhitening::try_from_dplr(
+            shift.clone(),
+            d_inv_sqrt.clone(),
+            bulk,
+            ritz_vals.clone(),
+            ritz_vecs.clone(),
+        )
+        .expect("valid DPLR");
+        let x = [0.73, -1.41, 0.29, 2.05, -0.88, 1.17];
+        let g = [1.1, -0.6, 0.85, -1.9, 0.22, 0.64];
+        let u = aff.forward(&x);
+
+        // Legacy JSON deserialization without `woodbury_k` still produces exact Woodbury inverse.
+        let legacy_json = serde_json::json!({
+            "dim": d,
+            "shift": shift,
+            "op": {
+                "Dplr": {
+                    "d_inv_sqrt": d_inv_sqrt,
+                    "bulk": bulk,
+                    "ritz_vals": ritz_vals,
+                    "ritz_vecs": ritz_vecs,
+                    "log_det": aff.log_det()
+                }
+            }
+        });
+        let legacy_aff: AffineWhitening =
+            serde_json::from_value(legacy_json).expect("legacy DPLR JSON must deserialize");
+        assert_eq!(legacy_aff.validate(), Ok(()));
+        let legacy_inv = legacy_aff.inverse(&u);
+        let legacy_st = legacy_aff.solve_linear_transpose(&g);
+        let exact_st = aff.solve_linear_transpose(&g);
+        for i in 0..d {
+            assert!((x[i] - legacy_inv[i]).abs() < 1e-12);
+            assert!((exact_st[i] - legacy_st[i]).abs() < 1e-12);
+        }
+
+        // End-to-end DefensiveMixture gradient check with a non-orthonormal DPLR chart.
+        let mut chart_scale = aff;
+        chart_scale.shift.fill(0.0);
+        let tf = FrozenTransform {
+            dim: d,
+            funnel: FunnelTransform::identity(d),
+            affine: AffineWhitening::identity(d),
+            shear: QuadraticShear::identity(d),
+            charts: vec![LocalChart {
+                center: shift,
+                scale: chart_scale,
+                weight: 1.0,
+                mode_lp: -1.0,
+            }],
+            pathfinder_starts: Vec::new(),
+            mode_converged: true,
+            phase1_evals: 0,
+            phase1_nonfinite: 0,
+        };
+        assert_eq!(tf.validate(), Ok(()));
+        let q0 = crate::cascade::DefensiveMixture::new(&tf);
+        let z_pt = [0.5, -0.8, 0.3, -1.1, 1.4, -0.2];
+        let (_lp, grad) = q0.log_density_and_grad(&z_pt);
+        let eps = 1e-6;
+        for j in 0..d {
+            let mut zp = z_pt;
+            let mut zm = z_pt;
+            zp[j] += eps;
+            zm[j] -= eps;
+            let fd = (q0.log_density(&zp) - q0.log_density(&zm)) / (2.0 * eps);
+            assert!(
+                (grad[j] - fd).abs() < 1e-6,
+                "DefensiveMixture DPLR grad[{j}] mismatch: analytic={} vs fd={fd}",
+                grad[j]
+            );
+        }
+    }
+
+    #[test]
+    fn dplr_rejects_singular_mk_and_falls_back_to_diagonal() {
+        // beta = 1.0, ritz_val = 4.0 => delta = 0.5 - 1.0 = -0.5.
+        // With ||v||^2 = 2.0, M_1 = 1.0 + (-0.5) * 2.0 = 0.0 (exact singularity).
+        let shift = vec![0.0, 0.0];
+        let d_inv_sqrt = vec![1.5, 0.75];
+        let ritz_vals = vec![4.0];
+        let ritz_vecs = vec![1.0, 1.0]; // ||v||^2 = 2.0
+
+        let err = AffineWhitening::try_from_dplr(
+            shift.clone(),
+            d_inv_sqrt.clone(),
+            1.0,
+            ritz_vals.clone(),
+            ritz_vecs.clone(),
+        );
+        assert!(
+            err.is_err(),
+            "expected singular M_k to be rejected, got {err:?}"
+        );
+
+        let fallback =
+            AffineWhitening::from_dplr_or_diagonal(shift, d_inv_sqrt, 1.0, ritz_vals, ritz_vecs);
+        assert!(
+            matches!(fallback.op, AffineOperator::Diagonal { .. }),
+            "expected Diagonal fallback for singular M_k, got {:?}",
+            fallback.op
+        );
+        assert_eq!(fallback.validate(), Ok(()));
+
+        // Also test k == 0 DPLR edge case.
+        let empty_k =
+            AffineWhitening::try_from_dplr(vec![0.5, -0.5], vec![2.0, 0.5], 4.0, vec![], vec![])
+                .expect("k == 0 DPLR must succeed");
+        assert_eq!(empty_k.validate(), Ok(()));
+        let u = empty_k.forward(&[1.0, -2.0]);
+        let rt = empty_k.inverse(&u);
+        assert!((rt[0] - 1.0).abs() < 1e-12 && (rt[1] + 2.0).abs() < 1e-12);
+    }
+
+    // =========================================================================
+    // Formal Verification Finding F-1: FunnelTransform & FrozenTransform Plan Validation
+    // =========================================================================
+
+    fn make_valid_funnel_child(
+        c: usize,
+        p: usize,
+        loc_parents: Vec<(usize, f64, f64)>,
+    ) -> FunnelChild {
+        FunnelChild {
+            child_idx: c,
+            parent_idx: p,
+            alpha: 0.5,
+            anchor_c: 0.0,
+            log_a: 0.0,
+            log_b: Some(-1.0),
+            fit_r2: 0.98,
+            loc_offset: 0.25,
+            loc_parents,
+        }
+    }
+
+    fn make_valid_plan() -> FrozenTransform {
+        // Eight-schools-like 5D plan: R = {0, 1, 2}, C = {3, 4}, order = [2, 0, 1, 4, 3].
+        let funnel = FunnelTransform::try_from_parts(
+            5,
+            vec![2, 0, 1, 4, 3],
+            vec![
+                make_valid_funnel_child(3, 0, vec![(1, 0.5, 0.0)]),
+                make_valid_funnel_child(4, 0, vec![(1, -0.3, 0.1), (2, 0.2, -0.4)]),
+            ],
+        )
+        .expect("valid funnel");
+        let inv_s2 = 2.0_f64.sqrt().recip();
+        let shear = QuadraticShear {
+            dim: 5,
+            free_indices: vec![1, 2],
+            basis: vec![vec![inv_s2, inv_s2], vec![-inv_s2, inv_s2]],
+            coeffs: vec![(1, 0, 0, 0.25)],
+            rho_before: 0.5,
+            rho_after: 0.1,
+        };
+        FrozenTransform {
+            dim: 5,
+            funnel,
+            affine: AffineWhitening::identity(5),
+            shear,
+            charts: vec![
+                LocalChart {
+                    center: vec![0.0; 5],
+                    scale: AffineWhitening::identity(5),
+                    weight: 0.5,
+                    mode_lp: -2.0,
+                },
+                LocalChart {
+                    center: vec![1.0; 5],
+                    scale: AffineWhitening::identity(5),
+                    weight: 0.3,
+                    mode_lp: -2.5,
+                },
+                LocalChart {
+                    center: vec![-1.0; 5],
+                    scale: AffineWhitening::identity(5),
+                    weight: 0.2,
+                    mode_lp: -3.0,
+                },
+            ],
+            pathfinder_starts: vec![vec![0.1; 5]],
+            mode_converged: true,
+            phase1_evals: 42,
+            phase1_nonfinite: 0,
+        }
+    }
+
+    #[test]
+    fn plan_validation_accepts_valid_and_empty_plans() {
+        let plan = make_valid_plan();
+        assert_eq!(plan.validate(), Ok(()));
+
+        let empty_funnel =
+            FunnelTransform::try_from_parts(0, vec![], vec![]).expect("empty funnel");
+        assert_eq!(empty_funnel.validate(), Ok(()));
+        let empty_plan = FrozenTransform {
+            dim: 0,
+            funnel: empty_funnel,
+            affine: AffineWhitening::identity(0),
+            shear: QuadraticShear::identity(0),
+            charts: vec![LocalChart {
+                center: vec![],
+                scale: AffineWhitening::identity(0),
+                weight: 1.0,
+                mode_lp: 0.0,
+            }],
+            pathfinder_starts: vec![],
+            mode_converged: true,
+            phase1_evals: 0,
+            phase1_nonfinite: 0,
+        };
+        assert_eq!(empty_plan.validate(), Ok(()));
+    }
+
+    #[test]
+    fn funnel_validation_rejects_all_pudding_mutants() {
+        // Mutant 1: order length mismatch
+        let mut f = make_valid_plan().funnel;
+        f.order = vec![2, 0, 1, 4];
+        assert!(f.validate().is_err());
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4], f.children.clone()).is_err());
+
+        // Mutant 2: order index out of range
+        let mut f = make_valid_plan().funnel;
+        f.order = vec![2, 0, 1, 4, 5];
+        assert!(f.validate().is_err());
+
+        // Mutant 3: duplicate index in order
+        let mut f = make_valid_plan().funnel;
+        f.order = vec![2, 0, 1, 4, 4];
+        assert!(f.validate().is_err());
+
+        // Mutant 4: duplicate child_idx (both try_from_parts and from_parts + validate)
+        let mut children = make_valid_plan().funnel.children;
+        children.push(make_valid_funnel_child(3, 1, vec![]));
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4, 3], children.clone()).is_err());
+        let dup_f = FunnelTransform::from_parts(5, vec![2, 0, 1, 4, 3], children);
+        assert!(dup_f.validate().is_err());
+
+        // Mutant 5: out-of-range child_idx / parent_idx / loc_idx
+        let mut children = make_valid_plan().funnel.children;
+        children[0].parent_idx = 7;
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4, 3], children).is_err());
+
+        let mut children = make_valid_plan().funnel.children;
+        children[0].child_idx = 9;
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4, 3], children).is_err());
+
+        let mut children = make_valid_plan().funnel.children;
+        children[0].loc_parents = vec![(5, 0.1, 0.0)];
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4, 3], children).is_err());
+
+        // Mutant 6: self-loop and 2-cycle / parent not before child in order
+        let mut children = make_valid_plan().funnel.children;
+        children[0].parent_idx = 3;
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4, 3], children).is_err());
+
+        let cycle_children = vec![
+            make_valid_funnel_child(3, 4, vec![]),
+            make_valid_funnel_child(4, 3, vec![]),
+        ];
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4, 3], cycle_children).is_err());
+
+        // Mutant 7: location parent is a scale child, or equals scale parent, or non-finite weight
+        let mut children = make_valid_plan().funnel.children;
+        children[0].loc_parents = vec![(4, 0.2, 0.0)];
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4, 3], children).is_err());
+
+        let mut children = make_valid_plan().funnel.children;
+        children[0].loc_parents = vec![(0, 0.2, 0.0)];
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4, 3], children).is_err());
+
+        let mut children = make_valid_plan().funnel.children;
+        children[0].loc_parents = vec![(1, f64::NAN, 0.0)];
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4, 3], children).is_err());
+
+        // Mutant 8: R after C in order
+        let children = make_valid_plan().funnel.children;
+        assert!(FunnelTransform::try_from_parts(5, vec![2, 0, 4, 1, 3], children).is_err());
+
+        // Numerical parameter mutants (non-finite alpha, anchor_c, log_a, log_b, loc_offset)
+        for mutate in [
+            |c: &mut FunnelChild| c.alpha = f64::NAN,
+            |c: &mut FunnelChild| c.anchor_c = f64::INFINITY,
+            |c: &mut FunnelChild| c.log_a = f64::NEG_INFINITY,
+            |c: &mut FunnelChild| c.log_b = Some(f64::NAN),
+            |c: &mut FunnelChild| c.loc_offset = f64::INFINITY,
+            |c: &mut FunnelChild| c.fit_r2 = f64::NAN,
+        ] {
+            let mut children = make_valid_plan().funnel.children;
+            mutate(&mut children[0]);
+            assert!(
+                FunnelTransform::try_from_parts(5, vec![2, 0, 1, 4, 3], children).is_err(),
+                "expected non-finite FunnelChild parameter to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_transform_validation_rejects_bad_affine_shear_and_charts() {
+        // Empty charts
+        let mut p = make_valid_plan();
+        p.charts.clear();
+        assert!(p.validate().is_err());
+
+        // Non-positive and NaN chart weight
+        let mut p = make_valid_plan();
+        p.charts[1].weight = 0.0;
+        p.charts[0].weight = 0.8;
+        assert!(p.validate().is_err());
+
+        let mut p = make_valid_plan();
+        p.charts[1].weight = f64::NAN;
+        assert!(p.validate().is_err());
+
+        // Weights not summing to 1
+        let mut p = make_valid_plan();
+        p.charts[2].weight = 0.1;
+        assert!(p.validate().is_err());
+
+        // Bad chart center dimension
+        let mut p = make_valid_plan();
+        p.charts[0].center.pop();
+        assert!(p.validate().is_err());
+
+        // Bad shear: p >= c (violates strict lower-triangularity)
+        let mut p = make_valid_plan();
+        p.shear.coeffs = vec![(1, 1, 1, 0.2)];
+        assert!(p.validate().is_err());
+
+        // Bad shear: p > q
+        let mut p = make_valid_plan();
+        p.shear.coeffs = vec![(1, 1, 0, 0.2)];
+        assert!(p.validate().is_err());
+
+        // Bad shear: out-of-bounds free_indices
+        let mut p = make_valid_plan();
+        p.shear.free_indices = vec![1, 5];
+        assert!(p.validate().is_err());
+
+        // Bad shear: non-orthonormal basis
+        let mut p = make_valid_plan();
+        p.shear.basis = vec![vec![1.0, 0.0], vec![0.5, 0.5]];
+        assert!(p.validate().is_err());
+
+        // Bad affine: non-positive diagonal scale
+        let mut p = make_valid_plan();
+        p.affine = AffineWhitening {
+            dim: 5,
+            shift: vec![0.0; 5],
+            op: AffineOperator::Diagonal {
+                scale: vec![1.0, 0.0, 1.0, 1.0, 1.0],
+                log_det: 0.0,
+            },
+        };
+        assert!(p.validate().is_err());
+
+        // Bad affine: stale DPLR log_det
+        let mut p = make_valid_plan();
+        let mut dplr = AffineWhitening::try_from_dplr(
+            vec![0.0; 5],
+            vec![1.0; 5],
+            1.0,
+            vec![2.0],
+            vec![1.0, 0.0, 0.0, 0.0, 0.0],
+        )
+        .expect("valid dplr");
+        if let AffineOperator::Dplr { log_det, .. } = &mut dplr.op {
+            *log_det += 1.0;
+        }
+        p.affine = dplr;
+        assert!(p.validate().is_err());
+    }
+
+    // =========================================================================
+    // Formal Verification Finding F-6: stage_chain_id Range Guard & Injectivity
+    // =========================================================================
+
+    #[test]
+    fn stage_chain_id_const_valid_for_all_14_stages() {
+        const STAGES: [u32; 14] = [
+            STAGE_SCOUT,
+            STAGE_FUNNEL,
+            STAGE_CHART,
+            STAGE_WHITEN,
+            STAGE_QTM,
+            STAGE_GATE_PILOT,
+            STAGE_TIER0_PROD,
+            STAGE_TIER1_PILOT,
+            STAGE_TIER1_PROD,
+            STAGE_SMC_PILOT,
+            STAGE_SMC_PROD,
+            STAGE_NUTS,
+            STAGE_BRIDGE,
+            STAGE_BASIN,
+        ];
+        const MAX_LOCAL: u32 = (1 << 20) - 1;
+        const FIRST_ID: u32 = stage_chain_id(STAGE_SCOUT, 0);
+        const LAST_ID: u32 = stage_chain_id(STAGE_BASIN, MAX_LOCAL);
+        assert_eq!(FIRST_ID, 1 << 20);
+        assert_eq!(LAST_ID, (14 << 20) | MAX_LOCAL);
+
+        let mut seen = std::collections::HashSet::new();
+        for &stage in &STAGES {
+            assert!((1..=14).contains(&stage));
+            for local in [0, 1, 0x000F_0000, MAX_LOCAL] {
+                let id = stage_chain_id(stage, local);
+                assert_eq!(id >> 20, stage);
+                assert_eq!(id & 0x000F_FFFF, local);
+                assert!(seen.insert(id), "duplicate stage_chain_id {id}");
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "stage_tag must be < 2^12")]
+    fn stage_chain_id_rejects_stage_tag_overflow_in_debug() {
+        let _ = stage_chain_id(1 << 12, 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "local_id must be < 2^20")]
+    fn stage_chain_id_rejects_local_id_overflow_in_debug() {
+        let _ = stage_chain_id(STAGE_FUNNEL, 1 << 20);
     }
 }
