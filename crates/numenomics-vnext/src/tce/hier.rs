@@ -15,8 +15,89 @@
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
 
-use crate::num::norm_quantile;
+use crate::num::lgamma;
 use crate::target::Target;
+
+/// Regularized incomplete beta function `I_x(a, b)` via Lentz's continued fraction
+/// (Numerical Recipes / DLMF 8.17.22), exact to ~1e-13 for `a, b > 0, x in [0, 1]`.
+fn reg_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let log_bt = lgamma(a + b) - lgamma(a) - lgamma(b) + a * x.ln() + b * (1.0 - x).ln();
+    let bt = log_bt.exp();
+    let cf = |x: f64, a: f64, b: f64| -> f64 {
+        let tiny = 1e-30;
+        let qab = a + b;
+        let qap = a + 1.0;
+        let qam = a - 1.0;
+        let mut c = 1.0;
+        let mut d = (1.0 - qab * x / qap).recip();
+        if d.abs() < tiny {
+            d = tiny;
+        }
+        let mut h = d;
+        for m in 1..=200 {
+            let mf = f64::from(m);
+            let m2 = 2.0 * mf;
+            let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+            d = 1.0 + aa * d;
+            if d.abs() < tiny {
+                d = tiny;
+            }
+            c = 1.0 + aa / c;
+            if c.abs() < tiny {
+                c = tiny;
+            }
+            d = d.recip();
+            h *= d * c;
+            let aa = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+            d = 1.0 + aa * d;
+            if d.abs() < tiny {
+                d = tiny;
+            }
+            c = 1.0 + aa / c;
+            if c.abs() < tiny {
+                c = tiny;
+            }
+            d = d.recip();
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() < 1e-13 {
+                break;
+            }
+        }
+        h
+    };
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (bt * cf(x, a, b) / a).clamp(0.0, 1.0)
+    } else {
+        (1.0 - bt * cf(1.0 - x, b, a) / b).clamp(0.0, 1.0)
+    }
+}
+
+/// Exact finite-sample upper `alpha_tail` quantile of `F(1, df2)`:
+/// `P(F(1, df2) >= f) = I_{df2 / (df2 + f)}(df2 / 2, 1 / 2) = alpha_tail`.
+pub fn f1_upper_quantile(df2: f64, alpha_tail: f64) -> f64 {
+    let df2 = df2.max(1.0);
+    let target = alpha_tail.clamp(1e-15, 0.5);
+    let a = 0.5 * df2;
+    let b = 0.5;
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..80 {
+        let mid = f64::midpoint(lo, hi);
+        if reg_incomplete_beta(mid, a, b) < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let x = f64::midpoint(lo, hi);
+    df2 * (1.0 - x) / x.max(f64::MIN_POSITIVE)
+}
 
 /// A single child edge $p \to j$ in a 2-level [`FunnelTransform`]:
 /// $x_j = c_j + \beta_j z_p + \exp(a_j (z_p - \bar{x}_p)) z_j$.
@@ -124,11 +205,10 @@ impl FunnelTransform {
             *v /= (nf - 1.0).max(1.0);
         }
 
-        // Bonferroni-corrected chi^2_1 / F_{1, n-2} critical value at level alpha.
+        // Exact finite-sample Bonferroni-corrected F(1, n - 2) upper quantile at level alpha.
         let n_pairs = (dim * (dim - 1)).max(1) as f64;
-        let p_tail = (alpha / (2.0 * n_pairs)).clamp(1e-12, 0.25);
-        let z_crit = norm_quantile(1.0 - p_tail);
-        let f_crit = z_crit * z_crit;
+        let alpha_bonf = (alpha / n_pairs).clamp(1e-12, 0.5);
+        let f_crit = f1_upper_quantile(nf - 2.0, alpha_bonf);
 
         // For each coordinate j, find the strongest statistically significant scale parent s.
         let mut best_for_child: Vec<Option<(f64, FunnelEdge)>> = vec![None; dim];
@@ -184,8 +264,8 @@ impl FunnelTransform {
 
                 let r2 = ((cov_sy * cov_sy) / (var[s] * var_y)).clamp(0.0, 0.999_999);
                 let f_stat = (nf - 2.0) * r2 / (1.0 - r2);
-                let a = (cov_sy / var[s]).clamp(-1.0, 1.0);
-                if f_stat > f_crit && a > 1e-6 {
+                let a = cov_sy / var[s];
+                if f_stat > f_crit && a.is_finite() && a.abs() > 1e-6 {
                     let replace = best_for_child[j]
                         .as_ref()
                         .is_none_or(|(best_f, _)| f_stat > *best_f);
@@ -634,6 +714,58 @@ mod tests {
             ft.n_edges() >= 3,
             "expected funnel edges from log_tau (coord 1), got {:?}",
             ft.edges
+        );
+    }
+
+    /// S1 regression: exact finite-sample `F(1, df2)` upper quantile matches known values
+    /// and strictly exceeds the asymptotic chi^2_1 quantile at small `N`.
+    #[test]
+    fn f1_upper_quantile_matches_exact_small_n_values() {
+        // Exact textbook values at alpha = 0.05: F(1, 1) = 161.4476, F(1, 10) = 4.9646,
+        // F(1, 1000) ~ 3.8508 (approaching chi^2_1(0.95) = 3.8415).
+        let f1 = super::f1_upper_quantile(1.0, 0.05);
+        let f10 = super::f1_upper_quantile(10.0, 0.05);
+        let f1000 = super::f1_upper_quantile(1000.0, 0.05);
+        assert!((f1 - 161.4476).abs() < 1e-2, "F(1,1)={f1}");
+        assert!((f10 - 4.9646).abs() < 1e-3, "F(1,10)={f10}");
+        assert!((f1000 - 3.8508).abs() < 2e-3, "F(1,1000)={f1000}");
+        assert!(f1 > f10 && f10 > f1000 && f1000 > 3.841);
+    }
+
+    /// S2 regression: `FunnelTransform::fit_from_draws` detects BOTH negative log-scale
+    /// slopes (e.g. log-precision parameterization) AND steep slopes with `|a| > 1.0`.
+    #[test]
+    fn fit_from_draws_retains_negative_and_steep_slopes() {
+        let mut rng = Substream::new(321, PhaseDomain::Production, 0, 0);
+        let mut draws = Vec::with_capacity(400);
+        for _ in 0..400 {
+            let z = crate::sampling::std_normal_vec(&mut rng, 3);
+            let s = 0.8 * z[0];
+            // Coord 1 has negative slope a = -0.9; coord 2 has steep slope a = 1.6.
+            let x1 = (-0.9 * s).exp() * z[1];
+            let x2 = (1.6 * s).exp() * z[2];
+            draws.push(vec![s, x1, x2]);
+        }
+        let ft = FunnelTransform::fit_from_draws(3, &draws, 0.05);
+        let e1 = ft
+            .edges
+            .iter()
+            .find(|e| e.child == 1 && e.parent == 0)
+            .expect("missing negative-slope edge 0 -> 1");
+        let e2 = ft
+            .edges
+            .iter()
+            .find(|e| e.child == 2 && e.parent == 0)
+            .expect("missing steep-slope edge 0 -> 2");
+        assert!(
+            e1.log_scale_slope < -0.5,
+            "expected negative slope near -0.9, got {}",
+            e1.log_scale_slope
+        );
+        assert!(
+            e2.log_scale_slope > 1.05,
+            "expected unclipped steep slope > 1.0, got {}",
+            e2.log_scale_slope
         );
     }
 }

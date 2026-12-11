@@ -6,7 +6,7 @@
 )]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,12 +35,14 @@ struct FnOracle {
     name: String,
     dim: usize,
     eval_counter: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
     func: LogProbGradFn,
 }
 
 struct FnEval {
     dim: usize,
     eval_counter: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
     func: LogProbGradFn,
     scratch_grad: Vec<f64>,
 }
@@ -51,6 +53,11 @@ impl DensityEvaluator for FnEval {
     }
 
     fn log_density(&mut self, params: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(OracleError::DomainError {
+                message: "benchmark timeout".to_owned(),
+            });
+        }
         self.eval_counter.fetch_add(1, Ordering::Relaxed);
         if self.scratch_grad.len() != self.dim {
             self.scratch_grad.resize(self.dim, 0.0);
@@ -70,6 +77,11 @@ impl GradEvaluator for FnEval {
         params: &[f64],
         grad_out: &mut [f64],
     ) -> Result<EvalOutcome<f64>, OracleError> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(OracleError::DomainError {
+                message: "benchmark timeout".to_owned(),
+            });
+        }
         self.eval_counter.fetch_add(1, Ordering::Relaxed);
         let lp = (self.func)(params, grad_out);
         if lp.is_finite() && grad_out.iter().all(|g| g.is_finite()) {
@@ -101,6 +113,7 @@ impl DensityOracle for FnOracle {
         Ok(FnEval {
             dim: self.dim,
             eval_counter: Arc::clone(&self.eval_counter),
+            cancelled: Arc::clone(&self.cancelled),
             func: Arc::clone(&self.func),
             scratch_grad: vec![0.0; self.dim],
         })
@@ -113,6 +126,7 @@ impl SyncOracle for FnOracle {
         Ok(FnEval {
             dim: self.dim,
             eval_counter: Arc::clone(&self.eval_counter),
+            cancelled: Arc::clone(&self.cancelled),
             func: Arc::clone(&self.func),
             scratch_grad: vec![0.0; self.dim],
         })
@@ -194,12 +208,13 @@ fn run_plain_nuts(name: &str, dim: usize, func: LogProbGradFn, seed: u64, timeou
         name: name.to_owned(),
         dim,
         eval_counter: Arc::new(AtomicU64::new(0)),
+        cancelled: Arc::new(AtomicBool::new(false)),
         func,
     });
     let oracle_bg = Arc::clone(&oracle);
     let (tx, rx) = mpsc::channel();
     let t0 = Instant::now();
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let device = ExecutionDevice::cpu();
         let plan = InferencePlan::nuts(4, 500, 500, seed);
         let cfg = NutsConfig::default();
@@ -209,7 +224,7 @@ fn run_plain_nuts(name: &str, dim: usize, func: LogProbGradFn, seed: u64, timeou
             .and_then(|p| run_nuts_parallel(p, &cfg).map_err(|e| e.to_string()));
         let _ = tx.send((res, t0.elapsed().as_secs_f64()));
     });
-    extract_oracle_result(name, "Plain_NUTS", dim, oracle, rx, timeout_s, t0)
+    extract_oracle_result(name, "Plain_NUTS", dim, oracle, rx, handle, timeout_s, t0)
 }
 
 fn run_v02(name: &str, dim: usize, func: LogProbGradFn, seed: u64, timeout_s: u64) -> RunResult {
@@ -217,12 +232,13 @@ fn run_v02(name: &str, dim: usize, func: LogProbGradFn, seed: u64, timeout_s: u6
         name: name.to_owned(),
         dim,
         eval_counter: Arc::new(AtomicU64::new(0)),
+        cancelled: Arc::new(AtomicBool::new(false)),
         func,
     });
     let oracle_bg = Arc::clone(&oracle);
     let (tx, rx) = mpsc::channel();
     let t0 = Instant::now();
-    thread::spawn(move || {
+    let handle = thread::spawn(move || {
         let device = ExecutionDevice::cpu();
         let plan = InferencePlan::nuts(4, 500, 500, seed);
         let cfg = CascadeConfig::default();
@@ -236,7 +252,7 @@ fn run_v02(name: &str, dim: usize, func: LogProbGradFn, seed: u64, timeout_s: u6
             });
         let _ = tx.send((res, t0.elapsed().as_secs_f64()));
     });
-    extract_oracle_result(name, "Cascade_v02", dim, oracle, rx, timeout_s, t0)
+    extract_oracle_result(name, "Cascade_v02", dim, oracle, rx, handle, timeout_s, t0)
 }
 
 fn extract_oracle_result(
@@ -245,11 +261,13 @@ fn extract_oracle_result(
     dim: usize,
     oracle: Arc<FnOracle>,
     rx: mpsc::Receiver<(Result<numenomics_core::result::InferenceResult, String>, f64)>,
+    handle: thread::JoinHandle<()>,
     timeout_s: u64,
     t0: Instant,
 ) -> RunResult {
     match rx.recv_timeout(Duration::from_secs(timeout_s)) {
         Ok((Ok(out), exec_s)) => {
+            let _ = handle.join();
             let evals = oracle.eval_counter.load(Ordering::Relaxed);
             let mut chains = Vec::new();
             let mut n_div = 0;
@@ -279,18 +297,22 @@ fn extract_oracle_result(
                 chains,
             }
         }
-        _ => RunResult {
-            model: name.to_owned(),
-            method: method.to_owned(),
-            exec_s: t0.elapsed().as_secs_f64(),
-            evals: oracle.eval_counter.load(Ordering::Relaxed),
-            n_div: 0,
-            max_rhat: f64::NAN,
-            min_ess: 0.0,
-            ess_per_s: 0.0,
-            extra: "TIMEOUT/ERR".to_owned(),
-            chains: Vec::new(),
-        },
+        _ => {
+            oracle.cancelled.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            RunResult {
+                model: name.to_owned(),
+                method: method.to_owned(),
+                exec_s: t0.elapsed().as_secs_f64(),
+                evals: oracle.eval_counter.load(Ordering::Relaxed),
+                n_div: 0,
+                max_rhat: f64::NAN,
+                min_ess: 0.0,
+                ess_per_s: 0.0,
+                extra: "TIMEOUT/ERR".to_owned(),
+                chains: Vec::new(),
+            }
+        }
     }
 }
 
