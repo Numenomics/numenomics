@@ -15,15 +15,16 @@
 use numenomics_core::rng::{PhaseDomain, Substream};
 
 use crate::laws::UserContract;
-use crate::linalg::{cholesky, mul_lower, solve_lower};
+use crate::linalg::{chol_log_det, chol_solve, cholesky, mul_lower, solve_lower};
 use crate::num::{
-    gamma_p, gamma_q, kish_ess, lgamma, norm_quantile, normalize_log_weights, van_der_corput,
-    weighted_mean_var,
+    gamma_p, gamma_q, kish_ess, lgamma, mean as vec_mean, norm_quantile, normalize_log_weights,
+    van_der_corput, variance as vec_variance, weighted_mean_var,
 };
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::pathfinder::PathfinderResult;
 use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal, StudentTProposal};
+use crate::tce::stein_zv::{ZvSteinDiagnostics, fit_and_apply_zv_split};
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,10 @@ pub struct PolishDiagnostics {
     pub n_draws: usize,
     /// Number of active mixture components (including the defensive global tail).
     pub n_components: usize,
+    /// Whether the strictly lower-triangular polynomial shear transport map was active.
+    pub shear_active: bool,
+    /// Zero-variance Stein control-variate diagnostics (`Some` when gated on).
+    pub zv_stein: Option<ZvSteinDiagnostics>,
 }
 
 /// Result of a certified empirical mixture-IS polish pass.
@@ -57,6 +62,10 @@ pub struct PolishResult {
     pub n_is: usize,
     /// Number of active mixture components in the realized balance-heuristic mixture.
     pub n_components: usize,
+    /// Whether the strictly lower-triangular polynomial shear transport map was active.
+    pub shear_active: bool,
+    /// Zero-variance Stein control-variate diagnostics (`Some` when gated on).
+    pub zv_stein: Option<ZvSteinDiagnostics>,
     /// Rao-Blackwellized (full IS batch) posterior mean.
     pub mean: Vec<f64>,
     /// Rao-Blackwellized (full IS batch) posterior marginal variances.
@@ -73,6 +82,8 @@ impl PolishResult {
             n_is: self.n_is,
             n_draws: self.draws.len(),
             n_components: self.n_components,
+            shear_active: self.shear_active,
+            zv_stein: self.zv_stein,
         }
     }
 }
@@ -305,34 +316,126 @@ fn rqmc_student_t_sample(
         .collect()
 }
 
-/// Scale-invariant Hill tail-index estimator on whitened radial norms `||z_i||_2`,
-/// clamped to `[1.0, 3.0]` (Cauchy `nu = 1` up to finite-variance boundary `nu = 3`).
-pub fn estimate_tail_nu(z_cloud: &[Vec<f64>]) -> f64 {
-    let mut norms: Vec<f64> = z_cloud
+/// Weighted, translation-invariant Hill tail-index estimator on median-centered radial
+/// norms `||x_i - median(x)||_2`.
+///
+/// Uses normalized `weights` so importance-weighted draws from a heavy-tailed proposal
+/// measure the target's tail rather than the proposal's tail.
+pub(crate) fn estimate_tail_nu_weighted(cloud: &[Vec<f64>], weights: &[f64]) -> f64 {
+    let n_pts = cloud.len();
+    let d = cloud.first().map_or(0, Vec::len);
+    if n_pts < 4 || d == 0 || weights.len() != n_pts {
+        return 3.0;
+    }
+    let mut med = vec![0.0_f64; d];
+    let mut col: Vec<(f64, f64)> = Vec::with_capacity(n_pts);
+    for j in 0..d {
+        col.clear();
+        let mut total_w = 0.0_f64;
+        for (x, &w) in cloud.iter().zip(weights) {
+            if w > 0.0 && w.is_finite() && x.len() == d && x[j].is_finite() {
+                col.push((x[j], w));
+                total_w += w;
+            }
+        }
+        if col.is_empty() || !(total_w > 0.0 && total_w.is_finite()) {
+            return 3.0;
+        }
+        col.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let half_w = 0.5 * total_w;
+        let mut cum = 0.0_f64;
+        let mut wmed = col.last().unwrap().0;
+        for &(val, w) in &col {
+            cum += w;
+            if cum >= half_w {
+                wmed = val;
+                break;
+            }
+        }
+        med[j] = wmed;
+    }
+
+    let mut pairs: Vec<(f64, f64)> = cloud
         .iter()
-        .map(|z| z.iter().map(|v| v * v).sum::<f64>().sqrt())
-        .filter(|r| r.is_finite() && *r > 0.0)
+        .zip(weights)
+        .filter(|(x, w)| **w > 0.0 && w.is_finite() && x.len() == d)
+        .map(|(x, &w)| {
+            let r = x
+                .iter()
+                .zip(&med)
+                .map(|(&v, &m)| {
+                    let df = v - m;
+                    df * df
+                })
+                .sum::<f64>()
+                .sqrt();
+            (r, w)
+        })
+        .filter(|(r, _)| r.is_finite() && *r > 0.0)
         .collect();
-    let n = norms.len();
+    let n = pairs.len();
     if n < 4 {
         return 3.0;
     }
-    norms.sort_by(|a, b| b.total_cmp(a));
-    let m = (n as f64).sqrt().floor() as usize;
-    let m = m.clamp(2, n - 1);
-    let r_thresh = norms[m];
+    let w_sum: f64 = pairs.iter().map(|&(_, w)| w).sum();
+    if !(w_sum > 0.0 && w_sum.is_finite()) {
+        return 3.0;
+    }
+    pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let ess = crate::num::kish_ess(&pairs.iter().map(|&(_, w)| w / w_sum).collect::<Vec<f64>>());
+    let tail_mass = (1.0 / ess.max(4.0).sqrt()).clamp(2.0 / n as f64, 0.5) * w_sum;
+
+    let mut cum_w = 0.0_f64;
+    let mut thresh_idx = 0usize;
+    for (idx, &(_, w)) in pairs.iter().enumerate() {
+        cum_w += w;
+        thresh_idx = idx;
+        if cum_w >= tail_mass && idx >= 1 {
+            break;
+        }
+    }
+    if thresh_idx >= n - 1 {
+        thresh_idx = n - 2;
+    }
+    let r_thresh = pairs[thresh_idx].0;
     if !(r_thresh > 0.0) {
         return 3.0;
     }
-    let hill_inv: f64 = norms[..m]
-        .iter()
-        .map(|&r| (r / r_thresh).ln().max(0.0))
-        .sum::<f64>()
-        / m as f64;
+
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for &(r, w) in &pairs[..thresh_idx] {
+        num += w * (r / r_thresh).ln().max(0.0);
+        den += w;
+    }
+    if !(den > 0.0 && num > 0.0 && num.is_finite()) {
+        return 3.0;
+    }
+    let hill_inv = num / den;
     if !(hill_inv > 0.0 && hill_inv.is_finite()) {
         return 3.0;
     }
-    (1.0 / hill_inv).clamp(1.0, 3.0)
+    (1.0 / hill_inv).max(1.0)
+}
+
+/// Unclamped, translation-invariant Hill tail-index estimator on median-centered radial
+/// norms `||x_i - median(x)||_2`.
+///
+/// Returns `1.0 / hill_inv` (lower-bounded by `1.0`), or `3.0` when fewer than 4 finite
+/// positive norms are available.
+pub(crate) fn estimate_tail_nu_unclamped(cloud: &[Vec<f64>]) -> f64 {
+    if cloud.is_empty() {
+        return 3.0;
+    }
+    let w = vec![1.0 / cloud.len() as f64; cloud.len()];
+    estimate_tail_nu_weighted(cloud, &w)
+}
+
+/// Scale-invariant Hill tail-index estimator on radial norms,
+/// clamped to `[1.0, 3.0]` (Cauchy `nu = 1` up to finite-variance boundary `nu = 3`).
+pub fn estimate_tail_nu(z_cloud: &[Vec<f64>]) -> f64 {
+    estimate_tail_nu_unclamped(z_cloud).clamp(1.0, 3.0)
 }
 
 /// Power-iteration leading eigenvector of a `d x d` symmetric matrix (deterministic).
@@ -380,6 +483,290 @@ fn leading_axis(cov: &[f64], d: usize) -> Vec<f64> {
     v
 }
 
+/// Strictly lower-triangular polynomial shear `T(u)_k = u_k - p_k(u_{0:k-1})`
+/// with exact `O(d)` forward-substitution inverse and unit Jacobian (`det DT === 1`).
+///
+/// ## Algebraic Exactness vs. Floating-Point Policy
+///
+/// Algebraically, `T` is a global bijection with `det DT === 1`. In IEEE-754 `f64`,
+/// degree-3 polynomial evaluation can overflow (`|u_j|^3 > f64::MAX`) or lose precision
+/// when `|p_k| >> |u_k|`. Rather than silently substituting `0.0` for an overflowing
+/// coordinate, `try_forward` and `try_inverse` return `None` on non-finite evaluation,
+/// while `forward` and `inverse` fall back to the full identity map.
+#[derive(Clone, Debug)]
+pub struct TriangularShear {
+    /// Dimension `d`.
+    pub dim: usize,
+    coords: Vec<CoordShear>,
+}
+
+#[derive(Clone, Debug)]
+struct CoordShear {
+    max_deg: usize,
+    include_cross: bool,
+    feat_mean: Vec<f64>,
+    feat_inv_std: Vec<f64>,
+    coeffs: Vec<f64>,
+}
+
+impl CoordShear {
+    fn identity() -> Self {
+        Self {
+            max_deg: 0,
+            include_cross: false,
+            feat_mean: Vec::new(),
+            feat_inv_std: Vec::new(),
+            coeffs: Vec::new(),
+        }
+    }
+
+    fn eval(&self, prefix: &[f64], scratch: &mut Vec<f64>) -> Option<f64> {
+        if self.max_deg == 0 || self.coeffs.is_empty() {
+            return Some(0.0);
+        }
+        eval_coord_features(prefix, self.max_deg, self.include_cross, scratch);
+        let mut s = 0.0_f64;
+        for ((&phi, &m), (&inv_sd, &c)) in scratch
+            .iter()
+            .zip(&self.feat_mean)
+            .zip(self.feat_inv_std.iter().zip(&self.coeffs))
+        {
+            if inv_sd > 0.0 {
+                if !phi.is_finite() {
+                    return None;
+                }
+                s += c * (phi - m) * inv_sd;
+            }
+        }
+        s.is_finite().then_some(s)
+    }
+}
+
+fn eval_coord_features(prefix: &[f64], max_deg: usize, include_cross: bool, out: &mut Vec<f64>) {
+    out.clear();
+    let k = prefix.len();
+    if max_deg == 0 || k == 0 {
+        return;
+    }
+    for &v in prefix {
+        out.push(v);
+    }
+    if max_deg >= 2 {
+        for &v in prefix {
+            out.push(v * v);
+        }
+    }
+    if max_deg >= 3 {
+        for &v in prefix {
+            out.push(v * v * v);
+        }
+    }
+    if include_cross {
+        for i in 0..k {
+            for j in (i + 1)..k {
+                out.push(prefix[i] * prefix[j]);
+            }
+        }
+    }
+}
+
+impl TriangularShear {
+    /// Identity shear `T(u) = u`.
+    pub fn identity(dim: usize) -> Self {
+        Self {
+            dim,
+            coords: (0..dim).map(|_| CoordShear::identity()).collect(),
+        }
+    }
+
+    /// True if at least one coordinate has a non-zero polynomial shear.
+    pub fn is_nontrivial(&self) -> bool {
+        self.coords
+            .iter()
+            .any(|c| c.max_deg > 0 && c.coeffs.iter().any(|&v| v.abs() > 0.0))
+    }
+
+    /// Forward map `z = T(u)` in `O(d * p)`, returning `None` on non-finite/overflowing evaluation.
+    pub fn try_forward(&self, u: &[f64]) -> Option<Vec<f64>> {
+        if u.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut z = u.to_vec();
+        let mut scratch = Vec::new();
+        for k in 1..self.dim.min(u.len()) {
+            let pk = self.coords[k].eval(&u[..k], &mut scratch)?;
+            let zk = u[k] - pk;
+            if !zk.is_finite() {
+                return None;
+            }
+            z[k] = zk;
+        }
+        Some(z)
+    }
+
+    /// Forward map `z = T(u)` in `O(d * p)`, falling back to the identity map on overflow.
+    pub fn forward(&self, u: &[f64]) -> Vec<f64> {
+        self.try_forward(u).unwrap_or_else(|| u.to_vec())
+    }
+
+    /// Exact `O(d)` forward-substitution inverse `u = T^{-1}(z)`, returning `None` on
+    /// non-finite/overflowing evaluation.
+    pub fn try_inverse(&self, z: &[f64]) -> Option<Vec<f64>> {
+        if z.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let mut u = z.to_vec();
+        let mut scratch = Vec::new();
+        for k in 1..self.dim.min(z.len()) {
+            let pk = self.coords[k].eval(&u[..k], &mut scratch)?;
+            let uk = z[k] + pk;
+            if !uk.is_finite() {
+                return None;
+            }
+            u[k] = uk;
+        }
+        Some(u)
+    }
+
+    /// Exact `O(d)` forward-substitution inverse `u = T^{-1}(z)`, falling back to the
+    /// identity map on overflow.
+    pub fn inverse(&self, z: &[f64]) -> Vec<f64> {
+        self.try_inverse(z).unwrap_or_else(|| z.to_vec())
+    }
+
+    /// Apply `try_forward` to a batch of vectors, returning `None` if any point overflows.
+    pub fn try_forward_batch(&self, us: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
+        us.iter().map(|u| self.try_forward(u)).collect()
+    }
+
+    /// Apply `forward` to a batch of vectors.
+    pub fn forward_batch(&self, us: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        us.iter().map(|u| self.forward(u)).collect()
+    }
+
+    /// Fit a ridge-regularized (`lambda = p / N_eff`) strictly lower-triangular
+    /// polynomial shear on whitened Half-A draws `u_cloud`.
+    pub fn fit(u_cloud: &[Vec<f64>], n_eff: f64) -> Self {
+        let d = u_cloud.first().map_or(0, Vec::len);
+        let n = u_cloud.len();
+        if d < 2 || n < 4 {
+            return Self::identity(d);
+        }
+        let n_eff_safe = n_eff.max(1.0);
+        // Bound feature count by statistical DoF (n_eff / 2) and sample count (n / 2).
+        let max_p = ((n_eff_safe * 0.5).floor() as usize).min(n / 2).max(1);
+        let nf = n as f64;
+
+        let mut coords = Vec::with_capacity(d);
+        coords.push(CoordShear::identity());
+
+        let mut scratch = Vec::new();
+        for k in 1..d {
+            let p_cross = 3 * k + k * (k - 1) / 2;
+            let (max_deg, include_cross) = if p_cross <= max_p {
+                (3, true)
+            } else if 3 * k <= max_p {
+                (3, false)
+            } else if 2 * k <= max_p {
+                (2, false)
+            } else if k <= max_p {
+                (1, false)
+            } else {
+                coords.push(CoordShear::identity());
+                continue;
+            };
+
+            eval_coord_features(&u_cloud[0][..k], max_deg, include_cross, &mut scratch);
+            let p = scratch.len();
+            if p == 0 {
+                coords.push(CoordShear::identity());
+                continue;
+            }
+
+            let mut phi_rows = Vec::with_capacity(n);
+            let mut feat_mean = vec![0.0_f64; p];
+            let mut y_mean = 0.0_f64;
+            for u in u_cloud {
+                eval_coord_features(&u[..k], max_deg, include_cross, &mut scratch);
+                for m in 0..p {
+                    feat_mean[m] += scratch[m];
+                }
+                y_mean += u[k];
+                phi_rows.push(scratch.clone());
+            }
+            for m in &mut feat_mean {
+                *m /= nf;
+            }
+            y_mean /= nf;
+
+            let mut feat_var = vec![0.0_f64; p];
+            for row in &phi_rows {
+                for m in 0..p {
+                    let df = row[m] - feat_mean[m];
+                    feat_var[m] += df * df;
+                }
+            }
+            let denom_var = (nf - 1.0).max(1.0);
+            let feat_inv_std: Vec<f64> = feat_var
+                .iter()
+                .map(|&v| {
+                    let s2 = v / denom_var;
+                    if s2 > f64::MIN_POSITIVE {
+                        1.0 / s2.sqrt()
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+
+            let lam = p as f64 / n_eff_safe;
+            let mut gram = vec![0.0_f64; p * p];
+            let mut rhs = vec![0.0_f64; p];
+            for (i, row) in phi_rows.iter().enumerate() {
+                let dy = u_cloud[i][k] - y_mean;
+                for a in 0..p {
+                    let za = (row[a] - feat_mean[a]) * feat_inv_std[a];
+                    if za == 0.0 {
+                        continue;
+                    }
+                    rhs[a] += za * dy;
+                    for b in 0..=a {
+                        let zb = (row[b] - feat_mean[b]) * feat_inv_std[b];
+                        gram[a * p + b] += za * zb;
+                    }
+                }
+            }
+            for a in 0..p {
+                rhs[a] /= nf;
+                for b in 0..=a {
+                    gram[a * p + b] /= nf;
+                    gram[b * p + a] = gram[a * p + b];
+                }
+                gram[a * p + a] += lam;
+            }
+
+            if cholesky(&mut gram, p).is_err() {
+                coords.push(CoordShear::identity());
+                continue;
+            }
+            let coeffs = chol_solve(&gram, p, &rhs);
+            if coeffs.iter().any(|c| !c.is_finite()) {
+                coords.push(CoordShear::identity());
+                continue;
+            }
+            coords.push(CoordShear {
+                max_deg,
+                include_cross,
+                feat_mean,
+                feat_inv_std,
+                coeffs,
+            });
+        }
+
+        Self { dim: d, coords }
+    }
+}
+
 struct FittedMixture {
     mixture: MixtureProposal,
     /// Component probabilities (summing to 1) before defensive tail.
@@ -390,9 +777,9 @@ struct FittedMixture {
     components: Vec<StudentTProposal>,
 }
 
-fn fit_defensive_student_mixture(
+fn fit_defensive_student_mixture_with_centers(
     cloud: &[Vec<f64>],
-    basins: Option<&[PathfinderResult]>,
+    basin_centers: &[Vec<f64>],
     alpha: f64,
 ) -> Option<FittedMixture> {
     let d = cloud.first()?.len();
@@ -413,7 +800,7 @@ fn fit_defensive_student_mixture(
     };
     let z_cloud: Vec<Vec<f64>> = cloud.iter().map(|x| whiten(x)).collect();
 
-    let n_basins = basins.map_or(0, <[PathfinderResult]>::len);
+    let n_basins = basin_centers.len();
     let mut k_max = ((n / n_min) as f64).powf(2.0 / 3.0).floor().max(1.0) as usize;
     if n_basins >= 2 && n >= n_basins * n_min {
         k_max = k_max.max(n_basins);
@@ -422,15 +809,13 @@ fn fit_defensive_student_mixture(
 
     // Seed centers in whitened space: Pathfinder basins first, then farthest-point seeding.
     let mut centers: Vec<Vec<f64>> = Vec::with_capacity(k_max);
-    if let Some(bs) = basins {
-        for b in bs {
-            if b.q.mean.len() == d && b.q.mean.iter().all(|v| v.is_finite()) {
-                let z = whiten(&b.q.mean);
-                if centers.iter().all(|c| sq_dist(c, &z) > f64::EPSILON) {
-                    centers.push(z);
-                    if centers.len() >= k_max {
-                        break;
-                    }
+    for bc in basin_centers {
+        if bc.len() == d && bc.iter().all(|v| v.is_finite()) {
+            let z = whiten(bc);
+            if centers.iter().all(|c| sq_dist(c, &z) > f64::EPSILON) {
+                centers.push(z);
+                if centers.len() >= k_max {
+                    break;
                 }
             }
         }
@@ -605,6 +990,134 @@ fn fit_defensive_student_mixture(
     })
 }
 
+/// Select a strictly lower-triangular polynomial shear `T` on Half A and verify that
+/// `q_z(T(u))` strictly improves held-out Half-B log-likelihood over `q_u(u)` at level `alpha`.
+///
+/// Returns `Some((mu_g, chol_g, shear, z_cloud, z_basins))` when `T` is certified beneficial,
+/// or `None` to fall back cleanly to identity `T = I`.
+fn select_beneficial_shear(
+    cloud: &[Vec<f64>],
+    basins: Option<&[PathfinderResult]>,
+    cloud_ess: f64,
+    alpha: f64,
+) -> Option<(
+    Vec<f64>,
+    Vec<f64>,
+    TriangularShear,
+    Vec<Vec<f64>>,
+    Vec<Vec<f64>>,
+)> {
+    let d = cloud.first()?.len();
+    let n = cloud.len();
+    let n_min_half = 2 * (d + 1);
+    if d < 2 || n < 2 * n_min_half {
+        return None;
+    }
+
+    // Split raw draws into Half A and Half B BEFORE whitening so Half B never leaks into
+    // Half A's (mu_a, L_a), TriangularShear, or candidate mixtures.
+    let mut cloud_a = Vec::with_capacity(n.div_ceil(2));
+    let mut cloud_b = Vec::with_capacity(n / 2);
+    for (i, x) in cloud.iter().enumerate() {
+        if i % 2 == 0 {
+            cloud_a.push(x.clone());
+        } else {
+            cloud_b.push(x.clone());
+        }
+    }
+
+    let refs_a: Vec<&[f64]> = cloud_a.iter().map(Vec::as_slice).collect();
+    let (mu_a, cov_a) = sample_mean_cov(&refs_a, d)?;
+    let mut chol_a = cov_a;
+    cholesky(&mut chol_a, d).ok()?;
+
+    let whiten_with = |mu: &[f64], chol: &[f64], x: &[f64]| -> Vec<f64> {
+        let mut u: Vec<f64> = x.iter().zip(mu).map(|(a, b)| a - b).collect();
+        solve_lower(chol, d, &mut u);
+        u
+    };
+
+    let u_half_a: Vec<Vec<f64>> = cloud_a
+        .iter()
+        .map(|x| whiten_with(&mu_a, &chol_a, x))
+        .collect();
+    let u_half_b: Vec<Vec<f64>> = cloud_b
+        .iter()
+        .map(|x| whiten_with(&mu_a, &chol_a, x))
+        .collect();
+    let valid_basins: Vec<Vec<f64>> = basins
+        .unwrap_or(&[])
+        .iter()
+        .filter(|b| b.q.mean.len() == d && b.q.mean.iter().all(|v| v.is_finite()))
+        .map(|b| b.q.mean.clone())
+        .collect();
+    let u_basins_a: Vec<Vec<f64>> = valid_basins
+        .iter()
+        .map(|b| whiten_with(&mu_a, &chol_a, b))
+        .collect();
+
+    let shear_a = TriangularShear::fit(&u_half_a, cloud_ess * 0.5);
+    if !shear_a.is_nontrivial() {
+        return None;
+    }
+
+    let fitted_u_a = fit_defensive_student_mixture_with_centers(&u_half_a, &u_basins_a, alpha)?;
+    let z_half_a = shear_a.try_forward_batch(&u_half_a)?;
+    let z_half_b = shear_a.try_forward_batch(&u_half_b)?;
+    let z_basins_a = shear_a.try_forward_batch(&u_basins_a)?;
+    let fitted_z_a = fit_defensive_student_mixture_with_centers(&z_half_a, &z_basins_a, alpha)?;
+
+    let deltas: Vec<f64> = u_half_b
+        .iter()
+        .zip(&z_half_b)
+        .map(|(u, z)| fitted_z_a.mixture.log_prob(z) - fitted_u_a.mixture.log_prob(u))
+        .collect();
+    if deltas.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let m_delta = vec_mean(&deltas);
+    let v_delta = vec_variance(&deltas);
+    let se_delta = (v_delta / deltas.len() as f64).sqrt();
+    let z_crit = norm_quantile(1.0 - alpha.clamp(1e-12, 0.5));
+    if !(m_delta > 0.0 && m_delta > z_crit * se_delta) {
+        return None;
+    }
+
+    // Post-selection full-cloud refit: used strictly to construct the IS proposal for
+    // fresh, independent IS draws in `try_polish_readout`, never to re-evaluate `cloud`.
+    let refs_full: Vec<&[f64]> = cloud.iter().map(Vec::as_slice).collect();
+    if let Some((mu_full, cov_full)) = sample_mean_cov(&refs_full, d) {
+        let mut chol_full = cov_full;
+        if cholesky(&mut chol_full, d).is_ok() {
+            let u_cloud: Vec<Vec<f64>> = cloud
+                .iter()
+                .map(|x| whiten_with(&mu_full, &chol_full, x))
+                .collect();
+            let u_basins: Vec<Vec<f64>> = valid_basins
+                .iter()
+                .map(|b| whiten_with(&mu_full, &chol_full, b))
+                .collect();
+            let shear_full = TriangularShear::fit(&u_cloud, cloud_ess);
+            if shear_full.is_nontrivial()
+                && let (Some(z_cloud), Some(z_basins)) = (
+                    shear_full.try_forward_batch(&u_cloud),
+                    shear_full.try_forward_batch(&u_basins),
+                )
+            {
+                return Some((mu_full, chol_full, shear_full, z_cloud, z_basins));
+            }
+        }
+    }
+
+    // Fallback to the Half-A-fitted transform if full-cloud refit fails.
+    let u_cloud_a: Vec<Vec<f64>> = cloud
+        .iter()
+        .map(|x| whiten_with(&mu_a, &chol_a, x))
+        .collect();
+    let z_cloud_a = shear_a.try_forward_batch(&u_cloud_a)?;
+    Some((mu_a, chol_a, shear_a, z_cloud_a, z_basins_a))
+}
+
 /// Run the empirical mixture-IS polish on `cloud` if `budget_left` suffices and the
 /// fresh batch passes the GPD `k_hat`, ESS-improvement, and moment-agreement gates.
 pub fn try_polish_readout<F>(
@@ -627,57 +1140,121 @@ where
         return None;
     }
 
-    let fitted = fit_defensive_student_mixture(cloud, basins, contract.alpha)?;
-    let counts = stratified_counts_with_tail_floor(
-        &fitted.core_weights,
-        n_is,
-        contract.alpha > 0.0 && fitted.core_weights.len() >= 2,
-    );
+    let shear_state = select_beneficial_shear(cloud, basins, cloud_ess, contract.alpha);
+    let shear_active = shear_state.is_some();
 
-    // Build exact balance-heuristic mixture matching the realized stratified counts.
-    let mut active_comps: Vec<Box<dyn Proposal>> = Vec::new();
-    let mut active_weights: Vec<f64> = Vec::new();
-    let mut active_src: Vec<(usize, usize)> = Vec::new();
-    for (k, &cnt) in counts.iter().enumerate() {
-        if cnt > 0 {
-            active_comps.push(Box::new(fitted.components[k].clone()));
-            active_weights.push(cnt as f64 / n_is as f64);
-            active_src.push((k, cnt));
-        }
-    }
-    let exact_mix = MixtureProposal::new(active_comps, &active_weights).ok()?;
+    let fitted = if let Some((_, _, _, ref z_cloud, ref z_basins)) = shear_state {
+        fit_defensive_student_mixture_with_centers(z_cloud, z_basins, contract.alpha)?
+    } else {
+        let x_basins: Vec<Vec<f64>> = basins
+            .unwrap_or(&[])
+            .iter()
+            .filter(|b| b.q.mean.len() == d && b.q.mean.iter().all(|v| v.is_finite()))
+            .map(|b| b.q.mean.clone())
+            .collect();
+        fit_defensive_student_mixture_with_centers(cloud, &x_basins, contract.alpha)?
+    };
+
+    // `chol_log_det` returns log det(L L^T) = 2 * log |det L|; subtract 0.5 * chol_log_det
+    // so log q_X(x) = log q_Z(z) - log |det L|.
+    let log_det_chol_g = shear_state
+        .as_ref()
+        .map_or(0.0, |(_, chol_g, _, _, _)| 0.5 * chol_log_det(chol_g, d));
+
+    // Partition `n_is` into R = 2 independently Cranley–Patterson shifted full-proposal
+    // RQMC replicates so ZV-Stein cross-fitting never splits a single Halton shift by parity.
+    let n_rep_0 = n_is / 2;
+    let n_rep_1 = n_is - n_rep_0;
+    let rep_sizes = [n_rep_0, n_rep_1];
 
     let mut xs: Vec<Vec<f64>> = Vec::with_capacity(n_is);
     let mut comp_of: Vec<usize> = Vec::with_capacity(n_is);
     let mut proj_of: Vec<f64> = Vec::with_capacity(n_is);
     let mut lw: Vec<f64> = Vec::with_capacity(n_is);
 
+    let mut rep_xs: [Vec<Vec<f64>>; 2] = [Vec::with_capacity(n_rep_0), Vec::with_capacity(n_rep_1)];
+    let mut rep_grads: [Vec<Vec<f64>>; 2] =
+        [Vec::with_capacity(n_rep_0), Vec::with_capacity(n_rep_1)];
+    let mut rep_lw: [Vec<f64>; 2] = [Vec::with_capacity(n_rep_0), Vec::with_capacity(n_rep_1)];
+    let mut n_active_components = 0usize;
+
     let primes: Vec<usize> = (0..=d).map(nth_prime).collect();
-    for (active_idx, &(orig_k, cnt)) in active_src.iter().enumerate() {
-        let mut rng: Substream = sampling::stream(
-            contract.seed,
-            PhaseDomain::Resampling,
-            orig_k as u64,
-            StreamTag::Proposal,
-            POLISH_STREAM_TAG,
+    let n_comp_total = fitted.components.len();
+
+    for (r, &n_rep) in rep_sizes.iter().enumerate() {
+        if n_rep == 0 {
+            continue;
+        }
+        let counts_r = stratified_counts_with_tail_floor(
+            &fitted.core_weights,
+            n_rep,
+            contract.alpha > 0.0 && fitted.core_weights.len() >= 2,
         );
-        let shift: Vec<f64> = (0..=d).map(|_| rng.uniform_f64()).collect();
-        let axis = &fitted.axes[orig_k];
-        let comp = &fitted.components[orig_k];
-        for i in 0..cnt {
-            let x = rqmc_student_t_sample(comp, i, &shift, &primes);
-            let lp = tgt.log_density(&x);
-            let lq = exact_mix.log_prob(&x);
-            let w = if lp.is_finite() && lq.is_finite() {
-                lp - lq
-            } else {
-                f64::NEG_INFINITY
-            };
-            let proj: f64 = x.iter().zip(axis).map(|(a, b)| a * b).sum();
-            xs.push(x);
-            comp_of.push(active_idx);
-            proj_of.push(proj);
-            lw.push(w);
+        let mut active_comps_r: Vec<Box<dyn Proposal>> = Vec::new();
+        let mut active_weights_r: Vec<f64> = Vec::new();
+        let mut active_src_r: Vec<(usize, usize)> = Vec::new();
+        for (k, &cnt) in counts_r.iter().enumerate() {
+            if cnt > 0 {
+                active_comps_r.push(Box::new(fitted.components[k].clone()));
+                active_weights_r.push(cnt as f64 / n_rep as f64);
+                active_src_r.push((k, cnt));
+            }
+        }
+        if r == 0 {
+            n_active_components = active_src_r.len();
+        } else {
+            n_active_components = n_active_components.max(active_src_r.len());
+        }
+        let exact_mix_r = MixtureProposal::new(active_comps_r, &active_weights_r).ok()?;
+
+        for (active_idx, &(orig_k, cnt)) in active_src_r.iter().enumerate() {
+            let mut rng: Substream = sampling::stream(
+                contract.seed,
+                PhaseDomain::Resampling,
+                (r * n_comp_total + orig_k) as u64,
+                StreamTag::Proposal,
+                POLISH_STREAM_TAG,
+            );
+            let shift: Vec<f64> = (0..=d).map(|_| rng.uniform_f64()).collect();
+            let axis = &fitted.axes[orig_k];
+            let comp = &fitted.components[orig_k];
+            for i in 0..cnt {
+                let draw = rqmc_student_t_sample(comp, i, &shift, &primes);
+                let (x, lq, proj, valid) =
+                    if let Some((ref mu_g, ref chol_g, ref shear, _, _)) = shear_state {
+                        if let Some(u) = shear.try_inverse(&draw) {
+                            let lu = mul_lower(chol_g, d, &u);
+                            let x: Vec<f64> = mu_g.iter().zip(lu).map(|(m, v)| m + v).collect();
+                            let lq = exact_mix_r.log_prob(&draw) - log_det_chol_g;
+                            let proj: f64 = draw.iter().zip(axis).map(|(a, b)| a * b).sum();
+                            (x, lq, proj, true)
+                        } else {
+                            (draw, f64::NAN, 0.0, false)
+                        }
+                    } else {
+                        let lq = exact_mix_r.log_prob(&draw);
+                        let proj: f64 = draw.iter().zip(axis).map(|(a, b)| a * b).sum();
+                        (draw, lq, proj, true)
+                    };
+                let mut grad = vec![0.0_f64; d];
+                let w = if valid && lq.is_finite() {
+                    let lp = tgt.log_density_grad(&x, &mut grad);
+                    if lp.is_finite() {
+                        lp - lq
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                } else {
+                    f64::NEG_INFINITY
+                };
+                rep_xs[r].push(x.clone());
+                rep_grads[r].push(grad);
+                rep_lw[r].push(w);
+                xs.push(x);
+                comp_of.push(active_idx);
+                proj_of.push(proj);
+                lw.push(w);
+            }
         }
     }
 
@@ -751,13 +1328,122 @@ where
         var.push(v);
     }
 
+    let mut zv_stein = None;
+    if rep_lw[0].iter().any(|w| w.is_finite()) && rep_lw[1].iter().any(|w| w.is_finite()) {
+        let w_0 = normalize_log_weights(&rep_lw[0]);
+        let w_1 = normalize_log_weights(&rep_lw[1]);
+        let ess_0 = kish_ess(&w_0);
+        let ess_1 = kish_ess(&w_1);
+        let k_hat_0 = crate::tce::batch_k_hat_from_lw(&rep_lw[0]);
+        let k_hat_1 = crate::tce::batch_k_hat_from_lw(&rep_lw[1]);
+
+        let max_lw = lw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let sum_0: f64 = rep_lw[0]
+            .iter()
+            .filter(|w| w.is_finite())
+            .map(|&w| (w - max_lw).exp())
+            .sum();
+        let sum_1: f64 = rep_lw[1]
+            .iter()
+            .filter(|w| w.is_finite())
+            .map(|&w| (w - max_lw).exp())
+            .sum();
+        let total_sum = sum_0 + sum_1;
+        if total_sum > 0.0 {
+            let frac_0 = sum_0 / total_sum;
+            let frac_1 = sum_1 / total_sum;
+
+            let zv_on_1 = fit_and_apply_zv_split(
+                &rep_xs[0],
+                &rep_grads[0],
+                &w_0,
+                ess_0,
+                &rep_xs[1],
+                &rep_grads[1],
+                &w_1,
+                ess_1,
+                k_hat_0,
+                contract.alpha,
+            );
+            let zv_on_0 = fit_and_apply_zv_split(
+                &rep_xs[1],
+                &rep_grads[1],
+                &w_1,
+                ess_1,
+                &rep_xs[0],
+                &rep_grads[0],
+                &w_0,
+                ess_0,
+                k_hat_1,
+                contract.alpha,
+            );
+
+            if zv_on_0.is_some() || zv_on_1.is_some() {
+                let raw_rep = |rep_x: &[Vec<f64>], rep_w: &[f64]| -> (Vec<f64>, Vec<f64>) {
+                    let mut rm = Vec::with_capacity(d);
+                    let mut rv = Vec::with_capacity(d);
+                    for j in 0..d {
+                        let col: Vec<f64> = rep_x.iter().map(|x| x[j]).collect();
+                        let (m, v) = weighted_mean_var(&col, rep_w);
+                        rm.push(m);
+                        rv.push(v);
+                    }
+                    (rm, rv)
+                };
+                let (m0, v0) = match &zv_on_0 {
+                    Some(r) => (r.mean.clone(), r.var.clone()),
+                    None => raw_rep(&rep_xs[0], &w_0),
+                };
+                let (m1, v1) = match &zv_on_1 {
+                    Some(r) => (r.mean.clone(), r.var.clone()),
+                    None => raw_rep(&rep_xs[1], &w_1),
+                };
+
+                let mut comb_mean = Vec::with_capacity(d);
+                let mut comb_var = Vec::with_capacity(d);
+                for j in 0..d {
+                    let mj = frac_0 * m0[j] + frac_1 * m1[j];
+                    let m2_0 = v0[j] + m0[j] * m0[j];
+                    let m2_1 = v1[j] + m1[j] * m1[j];
+                    let vj = frac_0 * m2_0 + frac_1 * m2_1 - mj * mj;
+                    comb_mean.push(mj);
+                    comb_var.push(if vj.is_finite() && vj > 0.0 {
+                        vj
+                    } else {
+                        var[j]
+                    });
+                }
+                mean = comb_mean;
+                var = comb_var;
+
+                zv_stein = Some(match (zv_on_0, zv_on_1) {
+                    (Some(a), Some(b)) => ZvSteinDiagnostics {
+                        degree: a.diagnostics.degree.max(b.diagnostics.degree),
+                        n_basis: a.diagnostics.n_basis.max(b.diagnostics.n_basis),
+                        mean_var_reduction_ratio: (a.diagnostics.mean_var_reduction_ratio
+                            * b.diagnostics.mean_var_reduction_ratio)
+                            .sqrt(),
+                        n_coords_improved: a
+                            .diagnostics
+                            .n_coords_improved
+                            .max(b.diagnostics.n_coords_improved),
+                    },
+                    (Some(r), None) | (None, Some(r)) => r.diagnostics,
+                    (None, None) => unreachable!(),
+                });
+            }
+        }
+    }
+
     let _ = &fitted.mixture;
     Some(PolishResult {
         draws: resampled,
         ess,
         k_hat,
         n_is,
-        n_components: active_src.len(),
+        n_components: n_active_components,
+        shear_active,
+        zv_stein,
         mean,
         var,
     })
@@ -922,5 +1608,278 @@ mod tests {
             "Gaussian should clamp to 3.0, got {nu_g}"
         );
         assert!(nu_c < 2.0, "Cauchy should estimate nu < 2.0, got {nu_c}");
+    }
+
+    #[test]
+    fn shear_round_trip_exact() {
+        let mut rng = sampling::stream(314, PhaseDomain::Pilot, 0, StreamTag::Proposal, 7);
+        let d = 5;
+        let mut cloud = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let z = sampling::std_normal_vec(&mut rng, d);
+            let mut u = z.clone();
+            u[1] += 0.6 * u[0] * u[0];
+            u[2] += 0.3 * u[0] * u[1] - 0.2 * u[1].powi(3);
+            u[3] += 0.4 * u[2] * u[2];
+            u[4] += 0.25 * u[0] * u[3];
+            cloud.push(u);
+        }
+        let shear = TriangularShear::fit(&cloud, 200.0);
+        assert!(shear.is_nontrivial());
+        for u in &cloud[..25] {
+            let z = shear.forward(u);
+            let u_back = shear.inverse(&z);
+            for j in 0..d {
+                assert!(
+                    (u[j] - u_back[j]).abs() < 1e-11,
+                    "round-trip mismatch at coord {j}: {} vs {}",
+                    u[j],
+                    u_back[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shear_finite_difference_unit_jacobian() {
+        let mut rng = sampling::stream(271, PhaseDomain::Pilot, 0, StreamTag::Proposal, 8);
+        let d = 4;
+        let mut cloud = Vec::with_capacity(160);
+        for _ in 0..160 {
+            let mut u = sampling::std_normal_vec(&mut rng, d);
+            u[1] += 0.5 * u[0] * u[0];
+            u[2] += 0.3 * u[0].powi(3) + 0.2 * u[0] * u[1];
+            u[3] += 0.4 * u[1] * u[2];
+            cloud.push(u);
+        }
+        let shear = TriangularShear::fit(&cloud, 160.0);
+        let u0 = vec![0.4, -0.7, 0.2, 0.9];
+        let h = 1e-6;
+        let mut jac = vec![vec![0.0_f64; d]; d];
+        for j in 0..d {
+            let mut up = u0.clone();
+            let mut um = u0.clone();
+            up[j] += h;
+            um[j] -= h;
+            let zp = shear.forward(&up);
+            let zm = shear.forward(&um);
+            for i in 0..d {
+                jac[i][j] = (zp[i] - zm[i]) / (2.0 * h);
+            }
+        }
+        // Strictly unit lower-triangular: diagonal == 1, upper triangle == 0.
+        for i in 0..d {
+            assert!(
+                (jac[i][i] - 1.0).abs() < 1e-8,
+                "diagonal ({i},{i}) = {}",
+                jac[i][i]
+            );
+            for j in (i + 1)..d {
+                assert!(jac[i][j].abs() < 1e-8, "upper ({i},{j}) = {}", jac[i][j]);
+            }
+        }
+    }
+
+    struct CurvedBanana2D;
+    impl Target for CurvedBanana2D {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            let s1 = 0.2_f64;
+            let r1 = x[1] - (x[0] * x[0] - 1.0);
+            -0.5 * (x[0] * x[0] + (r1 / s1).powi(2))
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            let s1 = 0.2_f64;
+            let r1 = x[1] - (x[0] * x[0] - 1.0);
+            let g1 = -r1 / (s1 * s1);
+            grad[0] = -x[0] - g1 * 2.0 * x[0];
+            grad[1] = g1;
+            -0.5 * (x[0] * x[0] + (r1 / s1).powi(2))
+        }
+    }
+
+    #[test]
+    fn polish_improves_curved_banana_with_shear_and_zv() {
+        let mut rng = sampling::stream(99, PhaseDomain::Pilot, 0, StreamTag::Proposal, 9);
+        let mut cloud = Vec::with_capacity(400);
+        for _ in 0..400 {
+            let z = sampling::std_normal_vec(&mut rng, 2);
+            let x0 = z[0];
+            let x1 = (x0 * x0 - 1.0) + 0.2 * z[1];
+            cloud.push(vec![x0, x1]);
+        }
+        let contract = UserContract {
+            epsilon: 0.05,
+            alpha: 0.05,
+            budget_evals: 50_000,
+            seed: 99,
+            ..UserContract::default()
+        };
+        let res = try_polish_readout(
+            &CurvedBanana2D,
+            &cloud,
+            400.0,
+            None,
+            &contract,
+            20_000,
+            moments_agree,
+        )
+        .expect("polish should succeed on curved banana");
+        assert!(res.shear_active, "shear should activate on curved banana");
+        assert!(
+            res.zv_stein.is_some(),
+            "ZV Stein should activate on curved banana"
+        );
+        assert!(
+            res.ess > 1000.0,
+            "expected high ESS with shear, got {}",
+            res.ess
+        );
+        assert!(res.mean[0].abs() < 0.05, "mean[0]={}", res.mean[0]);
+        assert!(res.mean[1].abs() < 0.05, "mean[1]={}", res.mean[1]);
+    }
+
+    #[test]
+    fn shear_gate_falls_back_to_identity_on_gaussian() {
+        let mut rng = sampling::stream(55, PhaseDomain::Pilot, 0, StreamTag::Proposal, 10);
+        let mut cloud = Vec::with_capacity(300);
+        for _ in 0..300 {
+            cloud.push(sampling::std_normal_vec(&mut rng, 3));
+        }
+        let res = select_beneficial_shear(&cloud, None, 300.0, 0.05);
+        assert!(
+            res.is_none(),
+            "held-out Half-B gate must reject shear on isotropic Gaussian"
+        );
+    }
+
+    #[test]
+    fn chol_log_det_half_jacobian_diag_2_3() {
+        // L = diag(2, 3) => det(L) = 6, log q_X(x) = log q_Z(z) - ln(6), not - ln(36).
+        let l = [2.0_f64, 0.0, 0.0, 3.0];
+        let log_det_l = 0.5 * chol_log_det(&l, 2);
+        assert!(
+            (log_det_l - 6.0_f64.ln()).abs() < 1e-12,
+            "expected ln(6) = {}, got {log_det_l}",
+            6.0_f64.ln()
+        );
+        let q_z = 1.0_f64;
+        let q_x = (q_z.ln() - log_det_l).exp();
+        assert!(
+            (q_x - 1.0 / 6.0).abs() < 1e-12,
+            "expected q_Z / 6 = {}, got {q_x}",
+            1.0 / 6.0
+        );
+    }
+
+    #[test]
+    fn rqmc_shifted_halton_gamma_zv_no_persistent_bias() {
+        // S3 regression: Gamma(3, 1) with Student-t_2 importance weights using two
+        // independent Cranley-Patterson shifts (never parity-splitting a single shift).
+        let halton = |mut i: usize, b: usize| -> f64 {
+            let (mut f, mut v) = (1.0, 0.0);
+            while i > 0 {
+                f /= b as f64;
+                v += f * (i % b) as f64;
+                i /= b;
+            }
+            v
+        };
+        let gen_batch =
+            |shift: [f64; 2], n: usize| -> (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<f64>, f64) {
+                let mut x = Vec::with_capacity(n);
+                let mut g = Vec::with_capacity(n);
+                let mut lw = Vec::with_capacity(n);
+                for i in 0..n {
+                    let u = (halton(i + 1, 2) + shift[0])
+                        .fract()
+                        .clamp(1e-12, 1.0 - 1e-12);
+                    let ur = (halton(i + 1, 3) + shift[1])
+                        .fract()
+                        .clamp(1e-12, 1.0 - 1e-12);
+                    let y = 3.0 + 2.0 * norm_quantile(u) / (-(-ur).ln_1p()).sqrt();
+                    x.push(vec![y]);
+                    if y > 0.0 {
+                        g.push(vec![2.0 / y - 1.0]);
+                        lw.push(2.0 * y.ln() - y + 1.5 * (1.0 + (y - 3.0).powi(2) / 8.0).ln());
+                    } else {
+                        g.push(vec![0.0]);
+                        lw.push(f64::NEG_INFINITY);
+                    }
+                }
+                let w = normalize_log_weights(&lw);
+                let ess = kish_ess(&w);
+                (x, g, w, ess)
+            };
+
+        let shift_pairs = [
+            ([0.173, 0.371], [0.61, 0.23]),
+            ([0.03, 0.77], [0.41, 0.89]),
+            ([0.52, 0.19], [0.83, 0.64]),
+        ];
+        for (sa, sb) in shift_pairs {
+            let (xa, ga, wa, essa) = gen_batch(sa, 2048);
+            let (xb, gb, wb, essb) = gen_batch(sb, 2048);
+            let res_b =
+                fit_and_apply_zv_split(&xa, &ga, &wa, essa, &xb, &gb, &wb, essb, Some(0.0), 0.05)
+                    .expect("ZV should activate on Gamma(3,1) independent RQMC batch");
+            let res_a =
+                fit_and_apply_zv_split(&xb, &gb, &wb, essb, &xa, &ga, &wa, essa, Some(0.0), 0.05)
+                    .expect("ZV should activate on Gamma(3,1) independent RQMC batch");
+            let est = f64::midpoint(res_a.mean[0], res_b.mean[0]);
+            assert!(
+                (est - 3.0).abs() < 0.02,
+                "independent RQMC cross-fit ZV mean {est} drifted from 3.0 for shifts {sa:?}/{sb:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn select_beneficial_shear_splits_before_whitening() {
+        // S5 regression: mutating Half B (odd indices) must not alter Half-A whitening/shear.
+        let mut rng = sampling::stream(88, PhaseDomain::Pilot, 0, StreamTag::Proposal, 12);
+        let mut cloud_1 = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let z = sampling::std_normal_vec(&mut rng, 2);
+            cloud_1.push(vec![z[0], z[0] * z[0] - 1.0 + 0.2 * z[1]]);
+        }
+        let mut cloud_2 = cloud_1.clone();
+        // Corrupt only Half B (odd indices) with huge isotropic noise so Half-B gate rejects,
+        // and verify Half-A's fitted whitening + shear are bit-identical.
+        for i in (1..200).step_by(2) {
+            cloud_2[i] = vec![100.0 * (i as f64), -100.0 * (i as f64)];
+        }
+        let half_a_1: Vec<Vec<f64>> = cloud_1.iter().step_by(2).cloned().collect();
+        let half_a_2: Vec<Vec<f64>> = cloud_2.iter().step_by(2).cloned().collect();
+        let refs_1: Vec<&[f64]> = half_a_1.iter().map(Vec::as_slice).collect();
+        let refs_2: Vec<&[f64]> = half_a_2.iter().map(Vec::as_slice).collect();
+        assert_eq!(sample_mean_cov(&refs_1, 2), sample_mean_cov(&refs_2, 2));
+        assert!(select_beneficial_shear(&cloud_1, None, 200.0, 0.05).is_some());
+        assert!(select_beneficial_shear(&cloud_2, None, 200.0, 0.05).is_none());
+    }
+
+    #[test]
+    fn shear_overflow_returns_none_not_zero() {
+        // S6 regression: overflowing polynomial evaluation must return None from try_inverse
+        // and fall back to the full identity map in inverse, never substituting 0.0 for one coord.
+        let cloud: Vec<Vec<f64>> = (0..200)
+            .map(|i| {
+                let v = (f64::from(i) - 99.5) / 30.0;
+                vec![v, v * v, v * v * v]
+            })
+            .collect();
+        let s = TriangularShear::fit(&cloud, 200.0);
+        let z_overflow = vec![1e103, 0.25, 0.75];
+        assert!(
+            s.try_inverse(&z_overflow).is_none(),
+            "try_inverse must return None on overflowing evaluation"
+        );
+        assert_eq!(
+            s.inverse(&z_overflow),
+            z_overflow,
+            "inverse must fall back to full identity on overflow"
+        );
     }
 }
