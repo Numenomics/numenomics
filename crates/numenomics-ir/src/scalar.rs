@@ -81,6 +81,27 @@ pub trait Real:
     /// Error function.
     #[must_use]
     fn erf(&self) -> Self;
+    /// Stable `ln Phi(x)` for the standard normal CDF `Phi` (finite in both tails).
+    #[must_use]
+    fn normal_lcdf(&self) -> Self;
+    /// Stable `ln (1 - Phi(x))`; by the symmetry `1 - Phi(x) = Phi(-x)` this is
+    /// `normal_lcdf(-x)` for every scalar semantics.
+    #[must_use]
+    fn normal_lccdf(&self) -> Self {
+        (-self.clone()).normal_lcdf()
+    }
+    /// Stable `ln (e^a - e^b)` for `b < a` (Stan `log_diff_exp`), branching only on
+    /// `value()` so every semantics (point, dual, jet, interval enclosure) follows the
+    /// same exact identity `a + ln(1 - e^{b-a})`.
+    #[must_use]
+    fn log_diff_exp(a: &Self, b: &Self) -> Self {
+        let d = b.clone() - a.clone();
+        if d.value() > -core::f64::consts::LN_2 {
+            a.clone() + (-d.exp_m1()).ln()
+        } else {
+            a.clone() + (-d.exp()).ln_1p()
+        }
+    }
     /// `ln Gamma(x)` for `x > 0`.
     #[must_use]
     fn lgamma(&self) -> Self;
@@ -221,6 +242,14 @@ impl Real for f64 {
     #[inline]
     fn erf(&self) -> Self {
         special::erf(*self)
+    }
+    #[inline]
+    fn normal_lcdf(&self) -> Self {
+        special::normal_lcdf(*self)
+    }
+    #[inline]
+    fn log_diff_exp(a: &Self, b: &Self) -> Self {
+        special::log_diff_exp(*a, *b)
     }
     #[inline]
     fn lgamma(&self) -> Self {
@@ -415,6 +444,14 @@ impl<T: Real> Real for Jet2<T> {
             .scale(core::f64::consts::FRAC_2_SQRT_PI);
         let f2 = -(g.clone() * self.v.clone()).scale(2.0);
         self.chain(self.v.erf(), g, f2)
+    }
+    fn normal_lcdf(&self) -> Self {
+        // r = phi(x)/Phi(x) = exp(-x^2/2 - ln sqrt(2pi) - ln Phi(x)); r' = r(-x - r).
+        let lp = self.v.normal_lcdf();
+        let r = ((-self.v.sq()).scale(0.5) - lp.clone()).exp();
+        let r = r.scale((-crate::special::HALF_LN_2PI).exp());
+        let f2 = r.clone() * (-self.v.clone() - r.clone());
+        self.chain(lp, r, f2)
     }
     fn lgamma(&self) -> Self {
         self.chain(self.v.lgamma(), self.v.polygamma(0), self.v.polygamma(1))
@@ -645,6 +682,13 @@ impl<T: Real> Real for Dual<T> {
             .scale(core::f64::consts::FRAC_2_SQRT_PI);
         self.chain(self.v.erf(), g)
     }
+    fn normal_lcdf(&self) -> Self {
+        // Derivative phi(x)/Phi(x), computed in log space on the primal.
+        let lp = self.v.normal_lcdf();
+        let r = ((-self.v.sq()).scale(0.5) - lp.clone()).exp();
+        let r = r.scale((-crate::special::HALF_LN_2PI).exp());
+        self.chain(lp, r)
+    }
     fn lgamma(&self) -> Self {
         self.chain(self.v.lgamma(), self.v.polygamma(0))
     }
@@ -814,6 +858,108 @@ mod tests {
             f64::wiener_log_g(&0.4, &0.3).unwrap().to_bits()
         );
         assert!((g.d - (gu - 0.5 * gw)).abs() < 1e-14);
+    }
+
+    #[test]
+    fn normal_log_cdf_and_log_diff_exp_dual_jet_interval() {
+        type D = Dual<f64>;
+        type J = Jet2<f64>;
+        // Extreme tails stay finite and match finite differences through Dual/Jet2 chains.
+        for x0 in [-20.0f64, -3.0, -0.4, 0.9, 20.0] {
+            let d = D::seed(x0, 1.0).normal_lcdf();
+            let j = J::seed(x0, 1.0).normal_lcdf();
+            assert_eq!(d.v.to_bits(), special::normal_lcdf(x0).to_bits(), "{x0}");
+            assert_eq!(j.v.to_bits(), d.v.to_bits(), "{x0}");
+            // Central finite difference of the (stable) f64 kernel.
+            let h = 1e-5 * x0.abs().max(1.0);
+            let fd = (special::normal_lcdf(x0 + h) - special::normal_lcdf(x0 - h)) / (2.0 * h);
+            assert!(
+                (d.d - fd).abs() < 1e-6 * fd.abs().max(1.0),
+                "x={x0}: {} vs {fd}",
+                d.d
+            );
+            let fd2 = (special::normal_lcdf(x0 + h) - 2.0 * special::normal_lcdf(x0)
+                + special::normal_lcdf(x0 - h))
+                / (h * h);
+            assert!(
+                (j.dd - fd2).abs() < 1e-4 * fd2.abs().max(1.0),
+                "x={x0}: jet dd {} vs fd {fd2}",
+                j.dd
+            );
+            // lccdf is exactly lcdf at -x in every semantics.
+            assert_eq!(
+                D::seed(x0, 1.0).normal_lccdf().v.to_bits(),
+                special::normal_lccdf(x0).to_bits()
+            );
+        }
+        // log_diff_exp through Dual: partial derivatives 1 + e^{b-L} and -e^{b-L}.
+        for (a0, b0) in [(0.3f64, -1.2), (-20.0, -21.0), (2.0, 1.999_999)] {
+            let l = special::log_diff_exp(a0, b0);
+            let e = (b0 - l).exp();
+            let da = D::log_diff_exp(&D::seed(a0, 1.0), &D::constant(b0));
+            let db = D::log_diff_exp(&D::constant(a0), &D::seed(b0, 1.0));
+            assert_eq!(da.v.to_bits(), l.to_bits(), "({a0},{b0})");
+            assert!(
+                (da.d - (1.0 + e)).abs() < 1e-12 * (1.0 + e).max(1.0),
+                "({a0},{b0}): {} vs {}",
+                da.d,
+                1.0 + e
+            );
+            assert!(
+                (db.d + e).abs() < 1e-12 * e.max(1.0),
+                "({a0},{b0}): {} vs {}",
+                db.d,
+                -e
+            );
+            // Jet2 second derivative along a is analytic: d/da (1 + e^{b-L}) = -e^{b-L}(1+e^{b-L}).
+            let j = J::log_diff_exp(&J::seed(a0, 1.0), &J::constant(b0));
+            let dd_exact = -e * (1.0 + e);
+            assert!(
+                (j.dd - dd_exact).abs() < 1e-11 * dd_exact.abs().max(1.0),
+                "({a0},{b0}): {} vs analytic {dd_exact}",
+                j.dd
+            );
+            if a0 - b0 < 0.1 {
+                continue;
+            }
+            let h = 1e-5;
+            let fp = special::log_diff_exp(a0 + h, b0);
+            let fm = special::log_diff_exp(a0 - h, b0);
+            let f0 = special::log_diff_exp(a0, b0);
+            let fd_d = (fp - fm) / (2.0 * h);
+            let fd_dd = (fp - 2.0 * f0 + fm) / (h * h);
+            assert!(
+                (j.d - fd_d).abs() < 1e-6 * fd_d.abs().max(1.0),
+                "({a0},{b0})"
+            );
+            assert!(
+                (j.dd - fd_dd).abs() < 1e-4 * fd_dd.abs().max(1.0),
+                "({a0},{b0}): {} vs {fd_dd}",
+                j.dd
+            );
+        }
+        // Interval enclosures contain the point values and stay finite in the tails.
+        for x0 in [-20.0f64, -1.0, 0.5, 20.0] {
+            let iv = crate::interval::Interval::new(x0 - 0.05, x0 + 0.05).unwrap();
+            let enc = iv.normal_lcdf();
+            assert!(
+                enc.lower() <= special::normal_lcdf(x0) && special::normal_lcdf(x0) <= enc.upper(),
+                "{x0}"
+            );
+            assert!(enc.lower().is_finite() && enc.upper().is_finite(), "{x0}");
+            let enc_c = iv.normal_lccdf();
+            assert!(
+                enc_c.lower() <= special::normal_lccdf(x0)
+                    && special::normal_lccdf(x0) <= enc_c.upper(),
+                "{x0}"
+            );
+        }
+        let enc = crate::scalar::Real::log_diff_exp(
+            &crate::interval::Interval::new(-20.0, -19.9).unwrap(),
+            &crate::interval::Interval::new(-21.05, -20.95).unwrap(),
+        );
+        let pt = special::log_diff_exp(-19.95, -21.0);
+        assert!(enc.lower() <= pt && pt <= enc.upper(), "{enc:?} vs {pt}");
     }
 
     #[test]

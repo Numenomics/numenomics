@@ -438,6 +438,15 @@ impl Real for Interval {
             |x| special_up(x).min(1.0),
         )
     }
+    fn normal_lcdf(&self) -> Self {
+        // ln Phi is increasing; endpoint enclosures with relative slack (the f64 kernel
+        // is accurate to a few ULPs, and the tail branch is a convergent CF in log space).
+        self.monotone_inc(
+            special::normal_lcdf,
+            |x| (special_down(x) - 1e-13 * x.abs().max(1.0)).min(0.0),
+            |x| special_up(x) + 1e-13 * x.abs().max(1.0),
+        )
+    }
     fn lgamma(&self) -> Self {
         self.lgamma_enclosure()
     }

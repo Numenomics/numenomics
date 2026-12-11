@@ -110,6 +110,13 @@ fn erf_series(x: f64) -> f64 {
 /// `erfc(x)` for `x >= 1.5` via the modified Lentz continued fraction
 /// `erfc(x) = e^{-x^2}/sqrt(pi) * 1/(x + (1/2)/(x + 1/(x + (3/2)/(x + ...))))`.
 fn erfc_cf(x: f64) -> f64 {
+    (-x * x).exp() / (erfc_cf_f(x) * PI.sqrt())
+}
+
+/// Continued-fraction denominator `f` of [`erfc_cf`] (`erfc(x) = e^{-x^2}/(f sqrt(pi))`),
+/// kept separate so that `ln erfc(x) = -x^2 - ln f - ln sqrt(pi)` stays finite far beyond
+/// the range where `erfc` itself underflows (`x >~ 38`).
+fn erfc_cf_f(x: f64) -> f64 {
     const TINY: f64 = 1e-300;
     let mut f = x;
     if f == 0.0 {
@@ -134,7 +141,57 @@ fn erfc_cf(x: f64) -> f64 {
             break;
         }
     }
-    (-x * x).exp() / (f * PI.sqrt())
+    f
+}
+
+/// `ln erfc(z)` for `z >= 0` without cancellation or underflow.
+fn log_erfc_nonneg(z: f64) -> f64 {
+    if z < 1.5 {
+        erfc(z).ln()
+    } else {
+        -z * z - erfc_cf_f(z).ln() - 0.5 * PI.ln()
+    }
+}
+
+/// Stable `ln Phi(x)` for the standard normal CDF `Phi` (finite in both tails, including
+/// `|x| = 20` and far beyond, where `ln Phi(-x)` would underflow through `erfc`).
+#[must_use]
+pub fn normal_lcdf(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x >= 0.0 {
+        // ln(1 - 0.5 erfc(x/sqrt2)); the subtracted term is at most 0.5.
+        (-0.5 * erfc(x * core::f64::consts::FRAC_1_SQRT_2)).ln_1p()
+    } else {
+        -core::f64::consts::LN_2 + log_erfc_nonneg(-x * core::f64::consts::FRAC_1_SQRT_2)
+    }
+}
+
+/// Stable `ln (1 - Phi(x))`; by symmetry `1 - Phi(x) = Phi(-x)`, so this is exactly
+/// [`normal_lcdf`] at `-x`.
+#[must_use]
+pub fn normal_lccdf(x: f64) -> f64 {
+    normal_lcdf(-x)
+}
+
+/// Stable `ln (e^a - e^b)` for `b < a` (Stan `log_diff_exp`): `-inf` for `b == a`, `NaN`
+/// for `b > a` (the difference is then non-positive and its logarithm undefined).
+#[must_use]
+#[allow(clippy::float_cmp)] // `b == a` is the exact boundary of the domain (difference zero).
+pub fn log_diff_exp(a: f64, b: f64) -> f64 {
+    if b < a {
+        let d = b - a;
+        if d > -core::f64::consts::LN_2 {
+            a + (-d.exp_m1()).ln()
+        } else {
+            a + (-d.exp()).ln_1p()
+        }
+    } else if b == a {
+        f64::NEG_INFINITY
+    } else {
+        f64::NAN
+    }
 }
 
 /// Stirling correction `ln Gamma(x) - [(x - 1/2) ln x - x + ln sqrt(2 pi)]` for `x >= 10`.
@@ -469,6 +526,58 @@ mod tests {
             };
             assert!((q - exact).abs() < 1e-14, "degree {p}: {q} vs {exact}");
         }
+    }
+
+    #[test]
+    fn normal_log_cdf_tails_and_symmetry() {
+        // Reference values: Phi(0)=1/2, Phi(1)=0.8413447460685429, Phi(-1)=0.15865525393145707,
+        // Phi(-20)=2.753624118662243e-89 (log = -203.905...), Phi(20)=1-2.75e-89.
+        assert!((normal_lcdf(0.0) + core::f64::consts::LN_2).abs() < 1e-15);
+        assert!((normal_lcdf(1.0) - 0.841_344_746_068_542_9f64.ln()).abs() < 1e-13);
+        assert!((normal_lcdf(-1.0) - 0.158_655_253_931_457_07f64.ln()).abs() < 1e-13);
+        let l20 = normal_lcdf(-20.0);
+        assert!(l20.is_finite(), "ln Phi(-20) = {l20}");
+        assert!(
+            (l20 - (2.753_624_118_662_243e-89f64).ln()).abs() < 1e-9,
+            "{l20}"
+        );
+        // Symmetry is exact by construction: lccdf(x) == lcdf(-x) bitwise.
+        for x in [-20.0, -3.0, -0.7, 0.0, 0.7, 3.0, 20.0] {
+            assert_eq!(normal_lccdf(x).to_bits(), normal_lcdf(-x).to_bits(), "{x}");
+        }
+        // Far-tail finiteness where erfc underflows (x = -40: ln Phi ~ -800.6).
+        assert!(normal_lcdf(-40.0).is_finite());
+        assert!(normal_lcdf(-40.0) < normal_lcdf(-20.0));
+        // Monotone.
+        assert!(normal_lcdf(-1.0) < normal_lcdf(0.0) && normal_lcdf(0.0) < normal_lcdf(1.0));
+    }
+
+    #[test]
+    fn log_diff_exp_identity_and_edges() {
+        let cases: [(f64, f64); 3] = [(0.3, -1.2), (-20.0, -21.0), (2.0, 1.999_999)];
+        for (a, b) in cases {
+            // For near-equal arguments the naive form loses precision; the expm1 form is
+            // the reference there (checked against a + ln(-expm1(b-a))).
+            let expect = if b - a > -0.5 {
+                a + (-(b - a).exp_m1()).ln()
+            } else {
+                (a.exp() - b.exp()).ln()
+            };
+            let got = log_diff_exp(a, b);
+            assert!((got - expect).abs() < 1e-12, "({a},{b}): {got} vs {expect}");
+            assert!(
+                (got.exp() - (a.exp() - b.exp())).abs() <= 1e-12 * a.exp(),
+                "{a} {b}"
+            );
+        }
+        assert_eq!(log_diff_exp(1.0, 1.0), f64::NEG_INFINITY);
+        assert!(log_diff_exp(1.0, 2.0).is_nan());
+        // Monotonicity in each argument on b < a.
+        assert!(log_diff_exp(1.0, 0.0) < log_diff_exp(2.0, 0.0));
+        assert!(log_diff_exp(2.0, -1.0) > log_diff_exp(2.0, 0.0));
+        // Close arguments stay accurate through expm1.
+        let d = log_diff_exp(0.0, -1e-9);
+        assert!((d - (-(-1e-9f64).exp_m1()).ln()).abs() < 1e-15, "{d}");
     }
 
     #[test]

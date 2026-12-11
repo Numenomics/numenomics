@@ -12,8 +12,10 @@
 //!   Plates and Hessian sparsity follow from the graph.
 //! * **L2** — every statement is whitelisted (`normal`, `std_normal`, `student_t`,
 //!   `cauchy`, `lognormal`, `exponential`, `gamma`, `inv_gamma`, `beta`, `wiener`,
-//!   `bernoulli_logit`, `poisson`, `ordered_logistic`, `normal_id_glm`,
-//!   `bernoulli_logit_glm`, plus expression-valued `*_lpdf`, `log_mix` and `log_sum_exp`):
+//!   `bernoulli_logit`, `poisson`, `ordered_logistic`, `ordered_probit`, `categorical`,
+//!   `categorical_logit`, `multinomial`, `multinomial_logit`, `binomial`,
+//!   `binomial_logit`, `normal_id_glm`, `bernoulli_logit_glm`, plus expression-valued
+//!   `*_lpdf`, `log_mix`, `log_sum_exp`, `normal_lcdf`/`normal_lccdf` and `log_diff_exp`):
 //!   the graph is fully white-box. Data-design normal likelihoods (including
 //!   `normal_id_glm`) are recognized as [`FactorKind::LinearGaussian`]; Wiener walls
 //!   (`ndt_i < min_j rt_ij`) are then extracted by the planner.
@@ -322,8 +324,20 @@ impl Tensor {
         self.data
             .iter()
             .map(|e| {
-                e.as_const()
-                    .ok_or_else(|| unsupported("parameter-dependent value where data is required"))
+                if let Some(v) = e.as_const() {
+                    return Ok(v);
+                }
+                let mut slots = Vec::new();
+                e.collect_slots(&mut slots);
+                if slots.is_empty() {
+                    let v = e.eval_f64(&|_| f64::NAN);
+                    if !v.is_nan() {
+                        return Ok(v);
+                    }
+                }
+                Err(unsupported(
+                    "parameter-dependent value where data is required",
+                ))
             })
             .collect()
     }
@@ -707,7 +721,7 @@ pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult
     })
 }
 
-const WHITELIST: [&str; 17] = [
+const WHITELIST: [&str; 24] = [
     "normal",
     "std_normal",
     "student_t",
@@ -725,6 +739,13 @@ const WHITELIST: [&str; 17] = [
     "exponential",
     "normal_id_glm",
     "bernoulli_logit_glm",
+    "categorical",
+    "categorical_logit",
+    "multinomial",
+    "multinomial_logit",
+    "binomial",
+    "binomial_logit",
+    "ordered_probit",
 ];
 
 // =======================================================================================
@@ -1617,7 +1638,7 @@ impl Exec {
                 Err(unsupported(format!("{d} with {} arguments", vals.len())))
             }
         };
-        if d == "ordered_logistic" {
+        if d == "ordered_logistic" || d == "ordered_probit" {
             need(3)?;
             let (k, eta, c) = (&vals[0], &vals[1], &vals[2]);
             let ks = k.consts()?;
@@ -1630,12 +1651,93 @@ impl Exec {
                 let kk = kv as usize;
                 if kv < 1.0 || kk > n_cat {
                     return Err(IrError::Data(format!(
-                        "ordered_logistic outcome {kv} outside 1..={n_cat}"
+                        "{d} outcome {kv} outside 1..={n_cat}"
                     )));
                 }
                 let mut args = vec![bcast(eta, i)];
                 args.extend(c.data.iter().cloned());
-                specs.push((FactorKind::OrderedLogistic { k: kk, n_cat }, args));
+                let kind = if d == "ordered_probit" {
+                    FactorKind::OrderedProbit { k: kk, n_cat }
+                } else {
+                    FactorKind::OrderedLogistic { k: kk, n_cat }
+                };
+                specs.push((kind, args));
+            }
+            return self.add_all(d, index, specs);
+        }
+        if d == "categorical_logit" || d == "categorical" {
+            need(2)?;
+            return self.categorical(d, &vals[0], &vals[1], index);
+        }
+        if d == "multinomial_logit" || d == "multinomial" {
+            need(2)?;
+            let counts_f = vals[0].consts()?;
+            let theta = &vals[1];
+            if theta.numel() != counts_f.len() || counts_f.len() < 2 {
+                return Err(IrError::Data(format!(
+                    "{d}: counts/probability size mismatch ({} vs {})",
+                    counts_f.len(),
+                    theta.numel()
+                )));
+            }
+            let mut counts = Vec::with_capacity(counts_f.len());
+            for cf in counts_f {
+                if cf < 0.0 || cf.fract().abs() > 0.0 {
+                    return Err(IrError::Data(format!("{d}: count {cf} is not a count")));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let ci = cf as u64;
+                counts.push(ci);
+            }
+            let kind = if d == "multinomial_logit" {
+                FactorKind::MultinomialLogit { counts }
+            } else {
+                FactorKind::Multinomial { counts }
+            };
+            return self.add_all(d, index, vec![(kind, theta.data.clone())]);
+        }
+        if d == "binomial" || d == "binomial_logit" {
+            need(3)?;
+            let ys = vals[0].consts()?;
+            let ns = vals[1].consts()?;
+            let third = &vals[2];
+            let len = ys.len().max(third.numel()).max(ns.len());
+            for v in [&ys, &ns] {
+                if v.len() != 1 && v.len() != len {
+                    return Err(IrError::Data(format!(
+                        "{d}: argument sizes {} vs {len}",
+                        v.len()
+                    )));
+                }
+            }
+            if third.numel() != 1 && third.numel() != len {
+                return Err(IrError::Data(format!(
+                    "{d}: argument sizes {} vs {len}",
+                    third.numel()
+                )));
+            }
+            let count_u64 = |x: f64, what: &str| -> IrResult<u64> {
+                if x < 0.0 || x.fract().abs() > 0.0 {
+                    return Err(IrError::Data(format!("{d}: {what} {x} is not a count")));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Ok(x as u64)
+            };
+            let mut specs = Vec::with_capacity(len);
+            for i in 0..len {
+                let yv = count_u64(ys[if ys.len() == 1 { 0 } else { i }], "outcome")?;
+                let nv = count_u64(ns[if ns.len() == 1 { 0 } else { i }], "trials")?;
+                if yv > nv {
+                    return Err(IrError::Data(format!(
+                        "{d}: outcome {yv} exceeds trials {nv}"
+                    )));
+                }
+                let kind = if d == "binomial" {
+                    FactorKind::Binomial { y: yv, n: nv }
+                } else {
+                    FactorKind::BinomialLogit { y: yv, n: nv }
+                };
+                specs.push((kind, vec![bcast(third, i)]));
             }
             return self.add_all(d, index, specs);
         }
@@ -1788,6 +1890,70 @@ impl Exec {
             })
             .collect();
         self.add_all("normal_id_glm", index, specs)
+    }
+
+    /// `y ~ categorical_logit(theta)` / `y ~ categorical(theta)`: one factor per trial.
+    /// `theta` may be a shared vector (one category vector for every trial), a matrix
+    /// `[N, K]` (row `i` is trial `i`, stored column-major), or a 2-D array (row-major).
+    fn categorical(&mut self, d: &str, y: &Tensor, theta: &Tensor, index: usize) -> IrResult<()> {
+        let ys = y.consts()?;
+        let n_trials = ys.len();
+        // (row, category) -> flat index into theta.data.
+        let (n_cat, at): (usize, Box<dyn Fn(usize, usize) -> usize>) = match theta.kind {
+            Kind::Matrix if theta.shape.len() == 2 => {
+                let (rows, cols) = (theta.shape[0], theta.shape[1]);
+                if rows != n_trials {
+                    return Err(IrError::Data(format!(
+                        "{d}: theta has {rows} rows for {n_trials} trials"
+                    )));
+                }
+                (cols, Box::new(move |i, j| i + rows * j))
+            }
+            Kind::Array if theta.shape.len() == 2 => {
+                let (rows, cols) = (theta.shape[0], theta.shape[1]);
+                if rows != n_trials {
+                    return Err(IrError::Data(format!(
+                        "{d}: theta has {rows} rows for {n_trials} trials"
+                    )));
+                }
+                (cols, Box::new(move |i, j| i * cols + j))
+            }
+            Kind::Vector | Kind::RowVector | Kind::Array => {
+                // One shared category vector for all trials.
+                (theta.numel(), Box::new(move |_i, j| j))
+            }
+            Kind::Scalar | Kind::Matrix => {
+                return Err(IrError::Data(format!(
+                    "{d}: theta is not a category vector/matrix"
+                )));
+            }
+        };
+        if n_cat < 2 {
+            return Err(IrError::Data(format!("{d}: need at least 2 categories")));
+        }
+        let mut specs = Vec::with_capacity(n_trials);
+        for (i, &kv) in ys.iter().enumerate() {
+            if kv.fract().abs() > 0.0 || kv < 1.0 {
+                return Err(IrError::Data(format!(
+                    "{d}: outcome {kv} outside 1..={n_cat}"
+                )));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let kk = kv as usize;
+            if kk > n_cat {
+                return Err(IrError::Data(format!(
+                    "{d}: outcome {kv} outside 1..={n_cat}"
+                )));
+            }
+            let args: Vec<Expr> = (0..n_cat).map(|j| theta.data[at(i, j)].clone()).collect();
+            let kind = if d == "categorical_logit" {
+                FactorKind::CategoricalLogit { k: kk, n_cat }
+            } else {
+                FactorKind::Categorical { k: kk, n_cat }
+            };
+            specs.push((kind, args));
+        }
+        self.add_all(d, index, specs)
     }
 
     /// `y ~ bernoulli_logit_glm(x, alpha, beta)`: one [`FactorKind::BernoulliLogit`] per row
@@ -2072,11 +2238,9 @@ fn betacf(a: f64, b: f64, x: f64) -> f64 {
     h
 }
 
-/// Exact log normal tail `ln Phi(-z) = ln(0.5 * erfc(z / sqrt(2)))` while representable;
-/// returns `-inf` on underflow (`z > ~37`) so callers conservatively fall back to opaque.
+/// Exact log normal tail `ln Phi(-z)`, stable for all `z` (log-space continued fraction).
 fn ln_std_normal_ccdf(z: f64) -> f64 {
-    let p = 0.5 * crate::special::erfc(z * core::f64::consts::FRAC_1_SQRT_2);
-    if p > 0.0 { p.ln() } else { f64::NEG_INFINITY }
+    crate::special::normal_lccdf(z)
 }
 
 /// Constant-argument `*_lcdf` / `*_lccdf` evaluation (covers standard `brms` half-distribution
@@ -2716,6 +2880,40 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
                 t.int,
             ))
         }
+        "normal_lcdf" | "normal_lccdf" => {
+            // Stan's normal_lcdf(y | mu, sigma) sums ln Phi((y_i - mu_i)/sigma_i) into a scalar.
+            let ccdf = name == "normal_lccdf";
+            let terms = zip(arg(0)?, arg(1)?, &|a, b| a - b, false).and_then(|diff| {
+                zip(
+                    &diff,
+                    arg(2)?,
+                    &|a, b| {
+                        let z = a / b;
+                        if ccdf {
+                            z.normal_lccdf()
+                        } else {
+                            z.normal_lcdf()
+                        }
+                    },
+                    false,
+                )
+            })?;
+            let sum = terms.data.into_iter().fold(Expr::c(0.0), |acc, e| acc + e);
+            Ok(Tensor::scalar(sum, false))
+        }
+        "std_normal_lcdf" | "std_normal_lccdf" => {
+            let ccdf = name == "std_normal_lccdf";
+            let sum = arg(0)?.data.iter().fold(Expr::c(0.0), |acc, e| {
+                let term = if ccdf {
+                    e.clone().normal_lccdf()
+                } else {
+                    e.clone().normal_lcdf()
+                };
+                acc + term
+            });
+            Ok(Tensor::scalar(sum, false))
+        }
+        "log_diff_exp" => zip(arg(0)?, arg(1)?, &|a, b| a.log_diff_exp(b), false),
         "log_mix" => {
             // log_mix(theta, lp1, lp2) = ln(theta e^lp1 + (1 - theta) e^lp2).
             let (theta, l1, l2) = (arg(0)?, arg(1)?, arg(2)?);
@@ -3156,6 +3354,274 @@ mod tests {
                 ],
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn categorical_multinomial_binomial_and_ordered_probit_lift_whitebox() {
+        use crate::graph::FactorKind as FK;
+        use crate::schema::VarType;
+
+        // --- categorical_logit: shared logit vector, vector of outcomes. ---
+        let mut ex = Exec::new();
+        let eta = ex
+            .graph
+            .add_block("eta", VarType::Continuous, &[3], false)
+            .unwrap();
+        let eta_t = Tensor::vector(
+            Kind::Vector,
+            (0..3).map(|j| ex.graph.var(eta, j)).collect(),
+            false,
+        );
+        let y_t = consts(Kind::Vector, &[1.0, 2.0, 3.0, 2.0]);
+        ex.distribution("categorical_logit", &[y_t, eta_t.clone()], 0)
+            .unwrap();
+        assert!(!ex.graph.has_opaque());
+        assert_eq!(ex.graph.factors().len(), 4);
+        assert!(
+            ex.graph
+                .factors()
+                .iter()
+                .all(|f| matches!(f.kind, FK::CategoricalLogit { n_cat: 3, .. }))
+        );
+        let theta = [0.4f64, -0.7, 1.1];
+        let lse = crate::special::logsumexp(&theta);
+        let expect: f64 = [1usize, 2, 3, 2].iter().map(|&k| theta[k - 1] - lse).sum();
+        let got = ex.graph.eval_log_density(&theta).unwrap();
+        assert!((got - expect).abs() < 1e-12, "{got} vs {expect}");
+        assert!(WHITELIST.contains(&"categorical_logit"));
+
+        // --- multinomial_logit: one factor over the counts. ---
+        let mut ex2 = Exec::new();
+        let th = ex2
+            .graph
+            .add_block("th", VarType::Continuous, &[3], false)
+            .unwrap();
+        let th_t = Tensor::vector(
+            Kind::Vector,
+            (0..3).map(|j| ex2.graph.var(th, j)).collect(),
+            false,
+        );
+        let counts_t = consts(Kind::Vector, &[2.0, 1.0, 1.0]);
+        ex2.distribution("multinomial_logit", &[counts_t, th_t], 0)
+            .unwrap();
+        assert_eq!(ex2.graph.factors().len(), 1);
+        assert!(matches!(
+            ex2.graph.factors()[0].kind,
+            FK::MultinomialLogit { ref counts } if counts == &[2, 1, 1]
+        ));
+        let got2 = ex2.graph.eval_log_density(&theta).unwrap();
+        // ln(4!/(2!1!1!)) + 2*eta1 + eta2 + eta3 - 4*lse
+        let expect2 = (24f64 / 2.0).ln() + 2.0 * theta[0] + theta[1] + theta[2] - 4.0 * lse;
+        assert!((got2 - expect2).abs() < 1e-12, "{got2} vs {expect2}");
+
+        // --- binomial_logit: y of n at one logit. ---
+        let mut ex3 = Exec::new();
+        let e3 = ex3
+            .graph
+            .add_block("e", VarType::Continuous, &[], false)
+            .unwrap();
+        ex3.distribution(
+            "binomial_logit",
+            &[
+                Tensor::scalar(Expr::c(3.0), true),
+                Tensor::scalar(Expr::c(10.0), true),
+                Tensor::scalar(ex3.graph.var(e3, 0), false),
+            ],
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            ex3.graph.factors()[0].kind,
+            FK::BinomialLogit { y: 3, n: 10 }
+        ));
+        let eta1 = 0.8f64;
+        let got3 = ex3.graph.eval_log_density(&[eta1]).unwrap();
+        let expect3 = (120f64).ln()
+            + 3.0 * crate::special::log_sigmoid(eta1)
+            + 7.0 * crate::special::log_sigmoid(-eta1);
+        assert!((got3 - expect3).abs() < 1e-12, "{got3} vs {expect3}");
+        assert!(WHITELIST.contains(&"binomial_logit") && WHITELIST.contains(&"multinomial_logit"));
+
+        // --- ordered_probit: interior category via log_diff_exp of normal log-CDFs. ---
+        let mut ex4 = Exec::new();
+        let eta4 = ex4
+            .graph
+            .add_block("eta", VarType::Continuous, &[], false)
+            .unwrap();
+        let cut4 = ex4
+            .graph
+            .add_block("cut", VarType::Continuous, &[2], false)
+            .unwrap();
+        let cut_t = Tensor::vector(
+            Kind::Vector,
+            (0..2).map(|j| ex4.graph.var(cut4, j)).collect(),
+            false,
+        );
+        ex4.distribution(
+            "ordered_probit",
+            &[
+                Tensor::scalar(Expr::c(2.0), true),
+                Tensor::scalar(ex4.graph.var(eta4, 0), false),
+                cut_t,
+            ],
+            0,
+        )
+        .unwrap();
+        assert!(matches!(
+            ex4.graph.factors()[0].kind,
+            FK::OrderedProbit { k: 2, n_cat: 3 }
+        ));
+        assert!(!ex4.graph.has_opaque());
+        let theta4 = [0.3f64, -0.5, 0.9];
+        let expect4 = crate::special::log_diff_exp(
+            crate::special::normal_lcdf(theta4[2] - theta4[0]),
+            crate::special::normal_lcdf(theta4[1] - theta4[0]),
+        );
+        let got4 = ex4.graph.eval_log_density(&theta4).unwrap();
+        assert!((got4 - expect4).abs() < 1e-12, "{got4} vs {expect4}");
+        assert!(WHITELIST.contains(&"ordered_probit"));
+    }
+
+    #[test]
+    fn symbolic_normal_lcdf_and_log_diff_exp_in_stanlib() {
+        // normal_lcdf(y | mu, sigma) with parameter-dependent y lifts symbolically.
+        let t = stanlib(
+            "normal_lcdf",
+            &[
+                scalar_slot(0),
+                Tensor::scalar(Expr::c(0.5), false),
+                Tensor::scalar(Expr::c(2.0), false),
+            ],
+        )
+        .unwrap();
+        let v = t.data[0].eval_f64(&|s| [1.7, 0.0, 0.0][s]);
+        let expect = crate::special::normal_lcdf((1.7 - 0.5) / 2.0);
+        assert!((v - expect).abs() < 1e-13, "{v} vs {expect}");
+        // Extreme tail through the symbolic path.
+        let t = stanlib(
+            "normal_lccdf",
+            &[
+                Tensor::scalar(Expr::c(20.0), false),
+                Tensor::scalar(Expr::c(0.0), false),
+                Tensor::scalar(Expr::c(1.0), false),
+            ],
+        )
+        .unwrap();
+        let v = t.data[0].eval_f64(&|_| 0.0);
+        assert!(v.is_finite() && (v - crate::special::normal_lccdf(20.0)).abs() < 1e-12);
+        // log_diff_exp(a, b) symbolic.
+        let t = stanlib("log_diff_exp", &[scalar_slot(0), scalar_slot(1)]).unwrap();
+        let v = t.data[0].eval_f64(&|s| [-19.5, -20.5][s]);
+        assert!(
+            (v - crate::special::log_diff_exp(-19.5, -20.5)).abs() < 1e-13,
+            "{v}"
+        );
+        assert!(v.is_finite());
+    }
+
+    #[test]
+    fn sol_r1_regressions_categorical_probit_binomial_vector_lcdf_interval() {
+        use crate::graph::{Expr, FactorGraph, FactorKind};
+        use crate::interval::Interval;
+        use crate::schema::{SupportConstraint, VarType};
+
+        // S1: Categorical 1-based indexing on [0.2, 0.3, 0.5].
+        for (k, p_expected) in [(1usize, 0.2_f64), (2, 0.3), (3, 0.5)] {
+            let mut g = FactorGraph::new();
+            let _ = g
+                .add_block("dummy", VarType::Continuous, &[], false)
+                .unwrap();
+            g.add_factor(
+                "cat",
+                FactorKind::Categorical { k, n_cat: 3 },
+                &[Expr::c(0.2), Expr::c(0.3), Expr::c(0.5)],
+            )
+            .unwrap();
+            let lp = g.eval_log_density(&[0.0]).unwrap();
+            assert!((lp - p_expected.ln()).abs() < 1e-12, "k={k}: got {lp}");
+        }
+
+        // S2: OrderedProbit positive-tail reflection ([30, 31], [38, 39], [40, 41]).
+        for (c1, c2) in [(30.0_f64, 31.0), (38.0, 39.0), (40.0, 41.0)] {
+            let mut g = FactorGraph::new();
+            let eta = g.add_block("eta", VarType::Continuous, &[], false).unwrap();
+            let s_eta = g.blocks()[eta.0].con_offset;
+            g.add_factor(
+                "op",
+                FactorKind::OrderedProbit { k: 2, n_cat: 3 },
+                &[Expr::slot(s_eta), Expr::c(c1), Expr::c(c2)],
+            )
+            .unwrap();
+            let mut grad = [0.0];
+            let lp = g.eval_log_density_grad(&[0.0], &mut grad).unwrap();
+            assert!(lp.is_finite(), "({c1},{c2}): non-finite lp {lp}");
+            assert!(
+                grad[0].is_finite(),
+                "({c1},{c2}): non-finite grad {}",
+                grad[0]
+            );
+            if (c1 - 40.0).abs() < 1e-9 {
+                assert!((lp - (-804.608_442)).abs() < 1e-3, "got {lp}");
+            }
+        }
+
+        // S3: Binomial endpoints (0, 4, 0) and (4, 4, 1) give log prob 0.0 (not NaN).
+        for (y, n, p) in [(0u64, 4u64, 0.0_f64), (4, 4, 1.0)] {
+            let mut g = FactorGraph::new();
+            let _ = g
+                .add_block("dummy", VarType::Continuous, &[], false)
+                .unwrap();
+            g.add_factor("bin", FactorKind::Binomial { y, n }, &[Expr::c(p)])
+                .unwrap();
+            let lp = g.eval_log_density(&[0.0]).unwrap();
+            assert!(
+                lp.is_finite() && lp.abs() < 1e-12,
+                "({y},{n},{p}): got {lp}"
+            );
+        }
+
+        // S4: Vectorized normal_lcdf sums into a scalar.
+        let t = stanlib(
+            "normal_lcdf",
+            &[
+                Tensor::vector(Kind::Vector, vec![Expr::c(0.0), Expr::c(0.0)], false),
+                Tensor::scalar(Expr::c(0.0), false),
+                Tensor::scalar(Expr::c(1.0), false),
+            ],
+        )
+        .unwrap();
+        assert!(t.is_scalar(), "normal_lcdf must return a scalar sum");
+        let v = t.data[0].eval_f64(&|_| 0.0) + 1.0;
+        let expected = 2.0 * crate::special::normal_lcdf(0.0) + 1.0;
+        assert!(
+            (v - expected).abs() < 1e-12,
+            "vectorized normal_lcdf sum: got {v} vs {expected}"
+        );
+
+        // S5: Constant NormalLcdf preserves outward interval enclosure.
+        let mut g = FactorGraph::new();
+        let _ = g
+            .add_block(
+                "x",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        g.add_factor(
+            "lcdf",
+            FactorKind::Expression,
+            &[Expr::c(3.0).normal_lcdf()],
+        )
+        .unwrap();
+        let enc = g.eval_interval_enclosure(&[Interval::point(0.0)]).unwrap();
+        let truth = -0.001_350_809_964_748_193_8_f64;
+        assert!(
+            enc.lo <= truth && truth <= enc.hi,
+            "interval [{}, {}] must contain true ln Phi(3) = {truth}",
+            enc.lo,
+            enc.hi
         );
     }
 }
