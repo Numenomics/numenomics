@@ -332,6 +332,18 @@ fn transform_beats_identity(half_b_z: &IsRun, half_b_id: &IsRun, alpha: f64) -> 
             return false;
         }
     }
+    let k_z = batch_k_hat(half_b_z);
+    let k_id = batch_k_hat(half_b_id);
+    let d = half_b_z.draws.first().map_or(2, Vec::len);
+    // Reject transforms whose Half-B IS weights have fewer than `2 * d` effective draws
+    // (bounded by the finite sample size) when k_hat is still above the finite-variance
+    // threshold (prevents locking in a partial warp on a funnel target from 1-2 surviving
+    // pilot particles). Guarded BEFORE every acceptance branch so no earlier variance-test
+    // branch can bypass it.
+    let min_ess = (2.0 * d as f64).min(n_fin_z as f64).max(4.0);
+    if !k_certified(k_z) && half_b_z.ess < min_ess {
+        return false;
+    }
     let var_and_sq = |lw: &[f64]| -> (f64, Vec<f64>) {
         let fin: Vec<f64> = lw.iter().copied().filter(|v| v.is_finite()).collect();
         if fin.len() < 2 {
@@ -361,14 +373,6 @@ fn transform_beats_identity(half_b_z: &IsRun, half_b_id: &IsRun, alpha: f64) -> 
         } else {
             return true;
         }
-    }
-    let k_z = batch_k_hat(half_b_z);
-    let k_id = batch_k_hat(half_b_id);
-    // Reject transforms whose Half-B IS weights have fewer than 2 * d effective draws
-    // when k_hat is still above the finite-variance threshold (prevents locking in a
-    // partial warp on a funnel target from 1-2 surviving pilot particles).
-    if !k_certified(k_z) && half_b_z.ess < 4.0 {
-        return false;
     }
     half_b_z.ess > half_b_id.ess
         && match (k_z, k_id) {
@@ -741,6 +745,7 @@ fn continuation(
         init_metric,
         alpha: cfg.contract.alpha,
         asis_blocks: asis_blocks.to_vec(),
+        high_curvature: force_pooled_nuts || !asis_blocks.is_empty(),
     };
     let global = global_q0.map(GlobalQ0::new);
     let out =
@@ -962,14 +967,20 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         && cfg.contract.budget_evals >= 512
         && counter.total() + (tf_budget as u64) < (cfg.contract.budget_evals as u64) / 2
     {
-        let mut best_ess = pilot_is.ess;
+        // Keep the original-coordinate pilot immutable so Candidate 2 always fits on
+        // original target coordinates and both candidates gate against Identity on
+        // disjoint validation seed streams.
+        let orig_pilot_is = pilot_is.clone();
+        let mut best_ess = orig_pilot_is.ess;
         // Candidate 1: standard FrozenTransform (affine + algo funnel/shear) fitted on Half A.
         if let Some(tf) = fit_candidate_transform(&tgt, seed, tf_budget) {
             let t_tgt = TransformedTarget::new(&tgt, tf);
-            if let Ok(ref_z) = self::reference(&t_tgt, cfg) {
+            let mut cfg1 = cfg.clone();
+            cfg1.contract.seed = seed ^ 0x4341_4E31;
+            if let Ok(ref_z) = self::reference(&t_tgt, &cfg1) {
                 let (q0_z, basins_z, half_b_z, bw_z) =
-                    reweighted_pilot(&t_tgt, ref_z, n_particles, seed);
-                if transform_beats_identity(&half_b_z, &pilot_is, cfg.contract.alpha)
+                    reweighted_pilot(&t_tgt, ref_z, n_particles, seed ^ 0x4341_4E31);
+                if transform_beats_identity(&half_b_z, &orig_pilot_is, cfg.contract.alpha)
                     && half_b_z.ess > best_ess
                 {
                     best_ess = half_b_z.ess;
@@ -981,11 +992,11 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 }
             }
         }
-        // Candidate 2: zero-magic-number hier::FunnelTransform fitted on Half-A resampled
-        // draws (retaining negative and |a| > 1 slopes), composed with affine whitening.
+        // Candidate 2: zero-magic-number hier::FunnelTransform fitted on the immutable
+        // original-coordinate Half-A resampled draws, composed with affine whitening.
         let half_a_draws = resample_draws(
-            &pilot_is.draws,
-            &pilot_is.log_weights,
+            &orig_pilot_is.draws,
+            &orig_pilot_is.log_weights,
             n_particles,
             seed ^ TRANSFORM_FIT_TAG ^ 0x4655_4E4E,
         );
@@ -996,10 +1007,12 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 fit_candidate_transform(&funnel_only, seed ^ 0x4655_4E4E, tf_budget)
             {
                 let t_tgt = TransformedTarget::with_funnel(&tgt, ft, tf_inner);
-                if let Ok(ref_z) = self::reference(&t_tgt, cfg) {
+                let mut cfg2 = cfg.clone();
+                cfg2.contract.seed = seed ^ 0x4341_4E32;
+                if let Ok(ref_z) = self::reference(&t_tgt, &cfg2) {
                     let (q0_z, basins_z, half_b_z, bw_z) =
-                        reweighted_pilot(&t_tgt, ref_z, n_particles, seed);
-                    if transform_beats_identity(&half_b_z, &pilot_is, cfg.contract.alpha)
+                        reweighted_pilot(&t_tgt, ref_z, n_particles, seed ^ 0x4341_4E32);
+                    if transform_beats_identity(&half_b_z, &orig_pilot_is, cfg.contract.alpha)
                         && half_b_z.ess > best_ess
                     {
                         q0 = q0_z;
@@ -1427,6 +1440,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 true,
                 &asis_blocks,
             )?;
+            counter.add_grads(out.external_evals);
             let mut x_buf = vec![0.0_f64; d];
             for chain in &mut out.chains {
                 for draw in chain {
@@ -1434,7 +1448,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     draw.copy_from_slice(&x_buf);
                 }
             }
-            if out.n_divergent > 4 {
+            let remaining_ft2 = (budget as u64).saturating_sub(counter.total());
+            let min_ft2_budget = (d * n_req).max(256) as u64;
+            if out.n_divergent > 0 && remaining_ft2 >= min_ft2_budget {
                 let pooled_x = out.pooled();
                 let ft2 = hier::FunnelTransform::fit_from_draws(d, &pooled_x, cfg.contract.alpha);
                 if ft2.n_edges() > ft.n_edges() {
@@ -1458,30 +1474,40 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                         blk.funnel = Some(ft2.clone());
                     }
                     let funnel_tgt2 = hier::FunnelTarget::new(active_tgt, ft2.clone());
+                    let mut cfg2 = cfg.clone();
+                    cfg2.contract.seed = cfg.contract.seed ^ 0xF720_0001;
                     if let Ok((mut out2, dec2)) = continuation(
                         &funnel_tgt2,
-                        cfg,
+                        &cfg2,
                         &z2_draws,
                         None,
                         None,
                         None,
-                        (budget as u64).saturating_sub(counter.total()),
+                        remaining_ft2,
                         true,
                         &asis2,
                     ) {
-                        for chain in &mut out2.chains {
-                            for draw in chain {
-                                let _ = ft2.forward(draw, &mut x_buf);
-                                draw.copy_from_slice(&x_buf);
+                        counter.add_grads(out2.external_evals);
+                        let ft2_improves = if out2.converged == out.converged {
+                            out2.n_divergent < out.n_divergent
+                                && out2.convergence.ess_bulk >= out.convergence.ess_bulk
+                        } else {
+                            out2.converged
+                        };
+                        if ft2_improves {
+                            for chain in &mut out2.chains {
+                                for draw in chain {
+                                    let _ = ft2.forward(draw, &mut x_buf);
+                                    draw.copy_from_slice(&x_buf);
+                                }
                             }
+                            out = out2;
+                            dec = dec2;
                         }
-                        out = out2;
-                        dec = dec2;
                     }
                 }
             }
             out.rb.n = 0;
-            counter.add_grads(out.external_evals);
             width = dec;
             stationary = Some(out);
         } else {
@@ -1580,6 +1606,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 && n_eff_ensemble > 0.0
                 && s.convergence.ess_bulk >= n_eff_ensemble
                 && s.convergence.nested_rhat <= crate::laws::target_rhat(ens_n);
+            let multi = basins.as_deref().filter(|b| b.len() >= 2);
+            let trapped =
+                s.trapped || multi.is_some_and(|b| chains_drop_ensemble_basin(&pooled, &draws, b));
             let agree = if ensemble_valid {
                 (s.converged || ensemble_met)
                     && moments_agree(
@@ -1591,21 +1620,22 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                         seed,
                     )
             } else {
-                // No valid ensemble reached beta = 1: cannot contradict stationary chains
-                // when only T2 posterior draws were requested and stationary converged.
+                // No valid ensemble reached beta = 1: require clean stationary convergence
+                // (no divergences, not trapped, no dropped basins) when only T2 posterior
+                // draws were requested.
                 s.converged
+                    && s.n_divergent == 0
+                    && !trapped
                     && cfg.contract.target_tier == RequestedTier::T2
                     && !cfg.require_evidence
             };
             stationary_consistent = (ensemble_valid || agree).then_some(agree);
-            let multi = basins.as_deref().filter(|b| b.len() >= 2);
             let evidence = StationaryEvidence {
                 agree,
                 converged: s.converged,
                 ess: s.convergence.ess_bulk,
                 basins_known: basins.is_some(),
-                trapped: s.trapped
-                    || multi.is_some_and(|b| chains_drop_ensemble_basin(&pooled, &draws, b)),
+                trapped,
             };
             if stationary_replaces_ensemble(
                 ensemble_valid,
@@ -1619,6 +1649,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     && cfg.contract.target_tier == RequestedTier::T2
                     && !cfg.require_evidence
                     && s.converged
+                    && s.n_divergent == 0
+                    && !evidence.trapped
                 {
                     completed = counter.total() <= budget as u64;
                 }

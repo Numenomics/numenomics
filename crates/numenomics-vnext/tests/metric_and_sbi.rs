@@ -115,6 +115,7 @@ fn benchmark_ill_conditioned_gaussian_kappa_1e4() {
         init_metric: None,
         alpha: 0.05,
         asis_blocks: Vec::new(),
+        high_curvature: false,
     };
     let out = run_stationary(&target, &starts, &cfg).unwrap();
     assert!(

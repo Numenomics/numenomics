@@ -340,6 +340,8 @@ pub struct StationaryConfig {
     pub alpha: f64,
     /// Optional hierarchical ASIS interweaving blocks applied after each production step.
     pub asis_blocks: Vec<crate::tce::hier::AsisBlock>,
+    /// High-curvature / funnel target flag: raises NUTS dual-averaging target acceptance from 0.8 to 0.9.
+    pub high_curvature: bool,
 }
 
 /// Convergence diagnostics.
@@ -1286,7 +1288,7 @@ fn run_nuts(
     let d = target.dim();
     let nc = NutsConfig {
         metric_adaptation: MetricAdaptation::BlockDiagLowRankFisher,
-        target_accept: if cfg.n_warmup >= 150 { 0.9 } else { 0.8 },
+        target_accept: if cfg.high_curvature { 0.9 } else { 0.8 },
         ..NutsConfig::default()
     };
     let inits: Vec<Result<PooledChainState, VNextError>> = par_map(starts.len(), |c| {
@@ -1617,6 +1619,7 @@ mod tests {
             init_metric: None,
             alpha: 0.05,
             asis_blocks: Vec::new(),
+            high_curvature: false,
         }
     }
 
@@ -1920,6 +1923,7 @@ mod tests {
             init_metric: None,
             alpha: 0.05,
             asis_blocks: Vec::new(),
+            high_curvature: false,
         };
         let out_g = run_stationary(&gauss, &inits_g, &cfg_g).unwrap();
         assert!(out_g.converged, "Gaussian ChEES must converge");
@@ -2005,6 +2009,7 @@ mod tests {
                 init_metric: None,
                 alpha: 0.05,
                 asis_blocks: Vec::new(),
+                high_curvature: false,
             };
             let out = run_stationary(tgt, &inits, &cfg).unwrap();
             let ess0 = bulk_ess(

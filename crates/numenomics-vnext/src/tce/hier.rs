@@ -211,9 +211,15 @@ impl FunnelTransform {
             *v /= (nf - 1.0).max(1.0);
         }
 
-        // Exact finite-sample Bonferroni-corrected F(1, n - 2) upper quantile at level alpha.
+        // Split `alpha` cleanly across the 3 F-test stages (pairwise scale, location-parent,
+        // and sibling expansion) so total FWER <= alpha.
+        let alpha_stage1 = alpha / 3.0;
+        let alpha_loc = alpha / 3.0;
+        let alpha_sib = alpha / 3.0;
+
+        // Exact finite-sample Bonferroni-corrected F(1, n - 2) upper quantile at level alpha_stage1.
         let n_pairs = (dim * (dim - 1)).max(1) as f64;
-        let alpha_bonf = (alpha / n_pairs).clamp(1e-12, 0.5);
+        let alpha_bonf = (alpha_stage1 / n_pairs).clamp(1e-12, 0.5);
         let f_crit = f1_upper_quantile(nf - 2.0, alpha_bonf);
 
         // For each coordinate j, find the strongest statistically significant scale parent s.
@@ -310,14 +316,49 @@ impl FunnelTransform {
         let mut ft = Self::from_edges(dim, edges);
         // Refine 2-parent hierarchical blocks (mu, log_tau, theta_{1..J}): if a non-child
         // root `mu` is significantly correlated with the block mean of `parent`'s children
-        // (Bonferroni F-test at level `alpha`), fit 2-predictor OLS of `x_j` on `(x_p, x_mu)`
+        // (Bonferroni F-test at level `alpha_loc`), fit 2-predictor OLS of `x_j` on `(x_p, x_mu)`
         // and re-estimate `log_scale_slope` from the `(x_p, x_mu)`-residualized log-scale.
-        let asis = detect_asis_blocks(dim, draws, &ft, alpha);
+        let asis = detect_asis_blocks(dim, draws, &ft, alpha_loc);
+        // S1: Reserve EVERY detected location parent across all blocks BEFORE sibling
+        // expansion so no later block's location parent can ever become a child.
+        let mut reserved_loc_parents = vec![false; dim];
+        for blk in &asis {
+            if let Some(mi) = blk.mu_idx {
+                reserved_loc_parents[mi] = true;
+            }
+        }
+        // S4: Count exact number of eligible sibling-expansion tests across all blocks
+        // with a detected location parent for clean Bonferroni allocation of `alpha_sib`.
+        let n_sib_tests: usize = asis
+            .iter()
+            .filter_map(|blk| blk.mu_idx.map(|mu_idx| (blk.log_tau_idx, mu_idx)))
+            .map(|(p, mu_idx)| {
+                (0..dim)
+                    .filter(|&j| {
+                        j != p
+                            && j != mu_idx
+                            && !reserved_loc_parents[j]
+                            && ft.child_edge[j].is_none()
+                            && var[j] > 1e-24
+                            && !ft.edges.iter().any(|e| {
+                                e.parent == j || e.loc_parent.is_some_and(|(m, _, _)| m == j)
+                            })
+                    })
+                    .count()
+            })
+            .sum();
+        let f_crit_sib = f1_upper_quantile(
+            nf - 2.0,
+            (alpha_sib / n_sib_tests.max(1) as f64).clamp(1e-12, 0.5),
+        );
         for blk in asis {
             let Some(mu_idx) = blk.mu_idx else {
                 continue;
             };
             let p = blk.log_tau_idx;
+            if ft.child_edge[p].is_some() || ft.child_edge[mu_idx].is_some() {
+                continue;
+            }
             let c_pm: f64 = draws
                 .iter()
                 .map(|d| (d[p] - mean[p]) * (d[mu_idx] - mean[mu_idx]))
@@ -375,10 +416,14 @@ impl FunnelTransform {
             }
             // Also check any remaining non-child, non-root coordinates `j` whose
             // (mu, p)-residualized log-scale is significantly coupled to `p`.
-            let f_crit_sib = f1_upper_quantile(nf - 2.0, (alpha / dim as f64).clamp(1e-12, 0.5));
             let mut extra_edges = Vec::new();
             for j in 0..dim {
-                if j == p || j == mu_idx || ft.child_edge[j].is_some() || var[j] <= 1e-24 {
+                if j == p
+                    || j == mu_idx
+                    || reserved_loc_parents[j]
+                    || ft.child_edge[j].is_some()
+                    || var[j] <= 1e-24
+                {
                     continue;
                 }
                 if ft
@@ -456,7 +501,9 @@ impl FunnelTransform {
                 ft.edges.push(e);
             }
         }
-        ft
+        // Revalidate 2-level DAG / triangularity invariant on the final edge set so no
+        // edge's `parent` or `loc_parent` is ever a child of any edge.
+        Self::from_edges(dim, ft.edges)
     }
 
     /// Number of active funnel edges.
@@ -802,7 +849,21 @@ pub fn detect_asis_blocks(
         *v /= (nf - 1.0).max(1.0);
     }
 
-    let f_crit = f1_upper_quantile(nf - 2.0, (alpha / dim as f64).clamp(1e-12, 0.5));
+    // S4: Allocate Bonferroni alpha across the actual number of eligible location
+    // comparisons (`sum over eligible groups of eligible non-child roots != log_tau_idx`).
+    let n_loc_tests: usize = by_parent
+        .iter()
+        .filter(|(lt, th)| th.len() >= 2 && var[*lt] > 1e-24)
+        .map(|(lt, _)| {
+            (0..dim)
+                .filter(|&r| r != *lt && !is_child[r] && var[r] > 1e-24)
+                .count()
+        })
+        .sum();
+    let f_crit = f1_upper_quantile(
+        nf - 2.0,
+        (alpha / n_loc_tests.max(1) as f64).clamp(1e-12, 0.5),
+    );
     let mut blocks = Vec::new();
 
     for (log_tau_idx, theta_indices) in by_parent {
@@ -1190,5 +1251,85 @@ mod tests {
             "expected unclipped steep slope > 1.0, got {}",
             e2.log_scale_slope
         );
+    }
+
+    /// Sol Loop R1 S1 regression: 2-block hierarchical model where sibling expansion in an
+    /// earlier block could otherwise turn a later block's location parent into a child,
+    /// breaking triangularity (`inverse(forward(z)) != z` and analytic vs FD gradient).
+    #[test]
+    fn two_block_sibling_expansion_preserves_triangularity_and_exact_grad() {
+        for seed in 0..250 {
+            let mut rng = Substream::new(seed, PhaseDomain::Production, 0, 0);
+            let mut draws = Vec::with_capacity(400);
+            for _ in 0..400 {
+                let z = crate::sampling::std_normal_vec(&mut rng, 8);
+                let ma = 3.0 * z[0];
+                let a = 0.8 * z[1];
+                let mb = ma + 0.3 * a.exp() * z[4];
+                let b = 0.8 * z[5];
+                draws.push(vec![
+                    ma,
+                    a,
+                    ma + a.exp() * z[2],
+                    ma + a.exp() * z[3],
+                    mb,
+                    b,
+                    mb + b.exp() * z[6],
+                    mb + b.exp() * z[7],
+                ]);
+            }
+            let ft = FunnelTransform::fit_from_draws(8, &draws, 0.05);
+            for e in &ft.edges {
+                assert!(
+                    !ft.edges.iter().any(|f| f.child == e.parent),
+                    "seed {seed}: scale parent {} is also a child: {:?}",
+                    e.parent,
+                    ft.edges
+                );
+                if let Some((mu, _, _)) = e.loc_parent {
+                    assert!(
+                        !ft.edges.iter().any(|f| f.child == mu),
+                        "seed {seed}: loc parent {mu} is also a child: {:?}",
+                        ft.edges
+                    );
+                }
+            }
+            let z = [0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8];
+            let mut x = [0.0; 8];
+            let mut rt = [0.0; 8];
+            let ld = ft.forward(&z, &mut x);
+            assert!(ld.is_finite());
+            ft.inverse(&x, &mut rt);
+            for i in 0..8 {
+                assert!(
+                    (z[i] - rt[i]).abs() < 1e-10,
+                    "seed {seed} coord {i}: roundtrip mismatch {} vs {}",
+                    z[i],
+                    rt[i]
+                );
+            }
+            let gx: Vec<f64> = x.iter().map(|v| -v).collect();
+            let mut g = [0.0; 8];
+            ft.pullback_grad(&z, &gx, &mut g);
+            let lp = |u: &[f64]| {
+                let mut v = [0.0; 8];
+                let l = ft.forward(u, &mut v);
+                -0.5 * v.iter().map(|y| y * y).sum::<f64>() + l
+            };
+            let eps = 1e-6;
+            for i in 0..8 {
+                let mut zp = z;
+                let mut zm = z;
+                zp[i] += eps;
+                zm[i] -= eps;
+                let fd = (lp(&zp) - lp(&zm)) / (2.0 * eps);
+                assert!(
+                    (g[i] - fd).abs() < 1e-6,
+                    "seed {seed} coord {i}: analytic {} != fd {}",
+                    g[i],
+                    fd
+                );
+            }
+        }
     }
 }
