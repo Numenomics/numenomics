@@ -428,13 +428,27 @@ pub fn resume_coupled(
     cfg: &CoupledConfig,
     extra_iters: usize,
 ) -> CoupledResult {
+    resume_coupled_with_map(target, prev, cfg, extra_iters, <[f64]>::to_vec)
+}
+
+/// Resume censored pairs produced by [`run_coupled_with_map`] for up to `extra_iters`
+/// more iterations each, continuing to accumulate `map(x)` and `map(x)^2`.
+pub fn resume_coupled_with_map<F>(
+    target: &dyn Target,
+    prev: CoupledResult,
+    cfg: &CoupledConfig,
+    extra_iters: usize,
+    map: F,
+) -> CoupledResult
+where
+    F: Fn(&[f64]) -> Vec<f64> + Sync,
+{
     let pot = TargetPotential(target);
     let states = prev.states;
-    let id = |x: &[f64]| x.to_vec();
     let out: Vec<CoupledPairState> = par_map(states.len(), |i| {
         let s = states[i].clone();
         let cap = s.t + extra_iters;
-        advance(&pot, s, cfg, cap, &id)
+        advance(&pot, s, cfg, cap, &map)
     });
     summarize(out, cfg)
 }
