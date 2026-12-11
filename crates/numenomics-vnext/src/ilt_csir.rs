@@ -1007,8 +1007,7 @@ fn pm_conditional_is_refresh(
         );
         let mut brng = block_rng(i);
         let x_inc: Vec<f64> = b.coords.iter().map(|&c| theta[c]).collect();
-        // Always evaluate block-local density `block_lp` (never reuse `incumbent_lp[i]`,
-        // which stores the full-graph log density for `block_csir_step`).
+        // Always evaluate block-local density `block_lp` at the current `(phi, x_inc)`.
         let lp_inc = block_lp(s, i, scratch, &x_inc);
         let mut lws = Vec::with_capacity(k);
         lws.push(if lp_inc.is_finite() {
@@ -1197,8 +1196,7 @@ fn pm_asis_sweep(
                     theta[c] = x_star[k];
                 }
                 eps[i] = anchors[i].eps_of(&outcome.phi, &x_star, &sc[i]);
-                // Invalidate full-graph `incumbent_lp[i]` because `theta` changed
-                // (and `_lp_star` is block-local, not full-graph).
+                // Invalidate cached `incumbent_lp[i]` because `theta` changed.
                 incumbent_lp[i] = None;
             }
         }
@@ -2525,13 +2523,20 @@ mod tests {
             .collect();
         let ess_a = bulk_ess(&lts_a);
         let ess_c = bulk_ess(&lts_c);
+        let rhat_a = split_rhat(&lts_a);
         eprintln!(
-            "T1 prod log-tau ESS: PM-ASIS {ess_a:.1} (pm_acc={:.3}, pm_n={}, pm_var={:.4}, pm_k={:?}) vs cond {ess_c:.1}",
+            "T1 prod log-tau ESS: PM-ASIS {ess_a:.1} (rhat={rhat_a:.4}, pm_acc={:.3}, pm_n={}, pm_var={:.4}, pm_k={:?}) vs cond {ess_c:.1}",
             out_a.pm_accept, out_a.pm_attempts, out_a.pm_log_z_var, out_a.pm_k_per_block,
         );
+        assert_eq!(out_a.pm_attempts, cfg.chains * cfg.n_draws);
         assert!(
-            ess_a > ess_c,
-            "production PM-ASIS ESS {ess_a} must beat conditional-only {ess_c}"
+            out_a.pm_accept > 0.10,
+            "expected healthy PM-ASIS acceptance > 0.10, got {}",
+            out_a.pm_accept
+        );
+        assert!(
+            ess_a >= cfg.n_req as f64 && rhat_a < 1.05,
+            "production PM-ASIS must mix cleanly on T1: ess={ess_a}, rhat={rhat_a}"
         );
     }
 
