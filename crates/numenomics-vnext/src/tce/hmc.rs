@@ -104,6 +104,16 @@ pub enum Metric {
     LowRankDiag(crate::tce::metric_adapt::LowRankDiagMetric),
 }
 
+/// Number of free parameters `d * (d + 1) / 2` in a symmetric `d x d` covariance matrix,
+/// dividing the even factor before multiplying to avoid spurious overflow.
+pub fn dense_cov_dof(d: usize) -> Option<usize> {
+    if d.is_multiple_of(2) {
+        (d / 2).checked_mul(d.checked_add(1)?)
+    } else {
+        d.checked_mul(d.checked_add(1)? / 2)
+    }
+}
+
 impl Metric {
     /// Identity metric.
     pub fn identity(d: usize) -> Self {
@@ -193,8 +203,32 @@ impl Metric {
     }
 
     /// Covariance law from centred deviations `y_n` with normalized weights `w_n`.
+    ///
+    /// Exact degrees-of-freedom guard: a symmetric `d x d` covariance matrix has
+    /// `p_cov = d * (d + 1) / 2` free parameters; when `ess_indep < p_cov` (or
+    /// `ess_indep <= d + 1`), dense estimation is rank-deficient/underdetermined, so we
+    /// fall back directly to `O(N d)` diagonal variances without forming `d x d` or
+    /// running `O(d^3)` Cholesky.
     fn from_deviations(devs: &[Vec<f64>], w: &[f64], corr: f64) -> Self {
         let d = devs.first().map_or(0, Vec::len);
+        let ess = 1.0 / w.iter().map(|x| x * x).sum::<f64>();
+        let ess_indep = ess / corr.max(1.0);
+        if ess_indep <= (d + 1) as f64
+            || dense_cov_dof(d).is_none_or(|p_cov| ess_indep < p_cov as f64)
+        {
+            let mut diag = vec![0.0; d];
+            for (y, &wi) in devs.iter().zip(w) {
+                for j in 0..d {
+                    diag[j] += wi * y[j] * y[j];
+                }
+            }
+            for v in &mut diag {
+                if !(*v > 0.0 && v.is_finite()) {
+                    *v = 1.0;
+                }
+            }
+            return Self::Diag(diag);
+        }
         let mut cov = vec![0.0; d * d];
         for (y, &wi) in devs.iter().zip(w) {
             for i in 0..d {
@@ -209,13 +243,9 @@ impl Metric {
                 cov[j * d + i] = cov[i * d + j];
             }
         }
-        let ess = 1.0 / w.iter().map(|x| x * x).sum::<f64>();
-        let ess_indep = ess / corr.max(1.0);
-        if ess_indep > (d + 1) as f64 {
-            let mut l = cov.clone();
-            if linalg::cholesky(&mut l, d).is_ok() {
-                return Self::Dense(l);
-            }
+        let mut l = cov.clone();
+        if linalg::cholesky(&mut l, d).is_ok() {
+            return Self::Dense(l);
         }
         Self::Diag(
             (0..d)
@@ -1052,5 +1082,25 @@ mod tests {
             eps_shrink < 10.0 && eps_shrink > 0.1,
             "expected shrinkage from 10.0 to O(1), got {eps_shrink}"
         );
+    }
+
+    #[test]
+    fn dense_cov_dof_handles_small_and_overflow_boundaries() {
+        assert_eq!(dense_cov_dof(0), Some(0));
+        assert_eq!(dense_cov_dof(1), Some(1));
+        assert_eq!(dense_cov_dof(2), Some(3));
+        assert_eq!(dense_cov_dof(100), Some(5050));
+        assert_eq!(dense_cov_dof(usize::MAX), None);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let d_pow32 = 1usize << 32;
+            // (2^31) * (2^32 + 1) = 2^63 + 2^31, fits in 64-bit usize without overflow.
+            assert_eq!(
+                dense_cov_dof(d_pow32),
+                Some((1usize << 63) + (1usize << 31))
+            );
+            // 2^33 overflows 64-bit usize: (2^32) * (2^33 + 1) > 2^64 - 1.
+            assert_eq!(dense_cov_dof(1usize << 33), None);
+        }
     }
 }

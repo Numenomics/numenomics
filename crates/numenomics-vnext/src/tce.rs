@@ -969,7 +969,12 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let tf_budget = (d * n_req * 4)
         .max(4_000)
         .min(cfg.contract.budget_evals / 20);
+    let high_d_sym_multimodal = hmc::dense_cov_dof(d)
+        .is_none_or(|p_cov_full| p_cov_full > cfg.contract.budget_evals)
+        && basins.as_ref().is_some_and(|b| b.len() >= 2)
+        && !k_certified(initial_k_hat);
     if !initial_unimodal_certified
+        && !high_d_sym_multimodal
         && cfg.q0.is_none()
         && d >= 2
         && cfg.contract.budget_evals >= 512
@@ -1078,11 +1083,24 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         n_particles = lanes * steps_per_lane;
     }
     let budget = cfg.contract.budget_evals;
-    // Pre-trained metric of the single located basin (Pathfinder covariance).
-    let basin_metric = basins
-        .as_ref()
-        .filter(|b| b.len() == 1)
-        .map(|b| Metric::Dense(b[0].q.chol.clone()));
+    // Pre-trained metric of the single located basin (Pathfinder covariance), gated by
+    // the exact degrees-of-freedom / budget condition `d*(d+1)/2 <= budget` so high-D
+    // problems never pay O(d^3) dense Cholesky/eigendecomposition overhead.
+    let p_cov_within_budget = hmc::dense_cov_dof(d).is_some_and(|p_cov| p_cov <= budget);
+    let basin_metric = basins.as_ref().filter(|b| b.len() == 1).map(|b| {
+        if p_cov_within_budget {
+            Metric::Dense(b[0].q.chol.clone())
+        } else {
+            let chol = &b[0].q.chol;
+            let diag: Vec<f64> = (0..d)
+                .map(|i| {
+                    let v: f64 = chol[i * d..=i * d + i].iter().map(|x| x * x).sum();
+                    if v.is_finite() && v > 0.0 { v } else { 1.0 }
+                })
+                .collect();
+            Metric::Diag(diag)
+        }
+    });
 
     // Unimodal T2 fast path: only draws are requested, one basin was located, and the
     // depth law asks for tempering (depth 0 is already a single cheap IS batch).
@@ -1093,14 +1111,14 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     // `pilot_k_hat >= 0.7` even on clean log-concave unimodal posteriors (e.g. 26-D GLMs),
     // so we allow speculative `PooledNuts` seeded directly from the single Pathfinder basin
     // and accept only when all chains converge cleanly with zero divergences.
-    let unimodal_t2 = cfg.contract.target_tier == RequestedTier::T2
+    let t2_draws_eligible = cfg.contract.target_tier == RequestedTier::T2
         && cfg.q0.is_none()
         && !cfg.require_evidence
         && !cfg.coupled
         && cfg.force_depth.is_none()
         && cfg.stationary
-        && n_basins == Some(1)
         && depth >= 1;
+    let unimodal_t2 = t2_draws_eligible && n_basins == Some(1);
     let pilot_reliable = ensemble_certified;
     let high_d_unimodal_fast = unimodal_t2 && !pilot_reliable && d >= 2;
     let fast_eligible = (unimodal_t2 && pilot_reliable) || high_d_unimodal_fast;
@@ -1114,9 +1132,11 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 n_particles,
                 seed ^ PILOT_RESAMPLE_TAG,
             )
-        } else if let Some(b0) = basins.as_ref().and_then(|b| b.first()) {
+        } else if let Some(bs) = basins.as_ref().filter(|b| !b.is_empty()) {
             let mut rng = sampling::stream(seed, PhaseDomain::Pilot, 0, StreamTag::Proposal, 77);
-            (0..n_particles).map(|_| b0.q.sample(&mut rng)).collect()
+            (0..n_particles)
+                .map(|i| bs[i % bs.len()].q.sample(&mut rng))
+                .collect()
         } else {
             Vec::new()
         };
@@ -1431,7 +1451,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     z
                 })
                 .collect();
-            let z_metric = if z_draws.len() > d + 2 {
+            let z_metric = if hmc::dense_cov_dof(d)
+                .is_some_and(|p_cov| z_draws.len() >= p_cov && p_cov <= budget)
+            {
                 let nf = z_draws.len() as f64;
                 let (z_mean, _) = moments(&z_draws);
                 let mut cov = vec![0.0_f64; d * d];
@@ -1454,6 +1476,11 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 crate::linalg::cholesky(&mut cov, d)
                     .ok()
                     .map(|()| Metric::Dense(cov))
+            } else if z_draws.len() > d + 2 {
+                let (_, z_var) = moments(&z_draws);
+                Some(Metric::Diag(
+                    z_var.into_iter().map(|v| v.max(1e-6) + 1e-6).collect(),
+                ))
             } else {
                 None
             };

@@ -1214,48 +1214,158 @@ fn metric_to_low_rank_diag(m: &Metric, d: usize) -> Option<LowRankDiagMetric> {
                 ));
             }
             // For d > 12 (or 1D), preserve the top spectral directions of the
-            // diagonal-whitened correlation matrix R = D^{-1/2} (L L^T) D^{-1/2}.
+            // diagonal-whitened correlation matrix R = D^{-1/2} (L L^T) D^{-1/2}
+            // via matrix-free deflated power iteration in O(r * n_iter * d^2) instead
+            // of O(d^3) dense L L^T + Jacobi sym_eig.
             let inv_sd: Vec<f64> = diag_var.iter().map(|&v| v.sqrt().recip()).collect();
-            let mut corr = vec![0.0; d * d];
-            for i in 0..d {
-                for j in 0..=i {
-                    let mut dot = 0.0;
-                    for k in 0..=j {
-                        dot += l[i * d + k] * l[j * d + k];
+            let matvec_r = |v: &[f64], out: &mut [f64]| {
+                // w = D^{-1/2} v; u = L^T w; y = L u; out = D^{-1/2} y
+                let mut u = vec![0.0_f64; d];
+                for i in 0..d {
+                    let wi = v[i] * inv_sd[i];
+                    let row = &l[(i * d)..=(i * d + i)];
+                    for (uk, &lik) in u[..=i].iter_mut().zip(row) {
+                        *uk += lik * wi;
                     }
-                    let c = dot * inv_sd[i] * inv_sd[j];
-                    corr[i * d + j] = c;
-                    corr[j * d + i] = c;
                 }
-            }
-            let (vals, vecs) = crate::linalg::sym_eig(&corr, d);
-            let mut order: Vec<usize> = (0..d)
-                .filter(|&k| vals[k].is_finite() && vals[k] > 0.0)
-                .collect();
-            order.sort_by(|&a, &b| {
-                vals[b]
-                    .clamp(0.05, 20.0)
-                    .ln()
-                    .abs()
-                    .total_cmp(&vals[a].clamp(0.05, 20.0).ln().abs())
-            });
-            let mut basis = Vec::new();
+                for i in 0..d {
+                    let row = &l[(i * d)..=(i * d + i)];
+                    let dot: f64 = row.iter().zip(&u[..=i]).map(|(&lik, &uk)| lik * uk).sum();
+                    out[i] = dot * inv_sd[i];
+                }
+            };
+            let tol = f64::EPSILON.sqrt();
+            let n_iter = d.clamp(16, 48);
+            let max_dirs = d.min(16);
+            let mut basis: Vec<Vec<f64>> = Vec::with_capacity(max_dirs);
+            let mut cand_eigs: Vec<f64> = Vec::with_capacity(max_dirs);
+            let mut tmp = vec![0.0_f64; d];
+
+            let project_orth = |vec: &mut [f64], basis: &[Vec<f64>]| {
+                for _ in 0..2 {
+                    for prev in basis {
+                        let dot: f64 = vec.iter().zip(prev).map(|(a, b)| a * b).sum();
+                        for (vi, &pi) in vec.iter_mut().zip(prev) {
+                            *vi -= dot * pi;
+                        }
+                    }
+                }
+            };
+            let normalize_orth = |vec: &mut [f64], basis: &[Vec<f64>]| -> bool {
+                project_orth(vec, basis);
+                let norm = vec.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if norm > tol && norm.is_finite() {
+                    for vi in vec.iter_mut() {
+                        *vi /= norm;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+
+            // Helper: deflated power iteration on operator `apply(v, out)`
+            let mut extract_top = |n_want: usize,
+                                   apply: &dyn Fn(&[f64], &mut [f64]),
+                                   is_shifted_max: Option<f64>,
+                                   basis: &mut Vec<Vec<f64>>,
+                                   cand_eigs: &mut Vec<f64>| {
+                for _m in 0..n_want {
+                    if basis.len() >= max_dirs {
+                        break;
+                    }
+                    let mut v = Vec::new();
+                    for attempt in 0..8u64 {
+                        let mut rng = Substream::new(
+                            0x5EED_C0DE ^ (basis.len() as u64),
+                            PhaseDomain::Production,
+                            0,
+                            attempt,
+                        );
+                        let mut cand = sampling::std_normal_vec(&mut rng, d);
+                        if normalize_orth(&mut cand, basis) {
+                            v = cand;
+                            break;
+                        }
+                    }
+                    if v.is_empty() {
+                        break;
+                    }
+                    let mut prev_ray = f64::NAN;
+                    for _ in 0..n_iter {
+                        apply(&v, &mut tmp);
+                        project_orth(&mut tmp, basis);
+                        let norm = tmp.iter().map(|x| x * x).sum::<f64>().sqrt();
+                        if !(norm > tol && norm.is_finite()) {
+                            break;
+                        }
+                        let ray: f64 = tmp.iter().zip(&v).map(|(a, b)| a * b).sum();
+                        for (vi, &ti) in v.iter_mut().zip(&tmp) {
+                            *vi = ti / norm;
+                        }
+                        if prev_ray.is_finite()
+                            && (ray - prev_ray).abs() <= tol * ray.abs().max(1.0)
+                        {
+                            break;
+                        }
+                        prev_ray = ray;
+                    }
+                    if !normalize_orth(&mut v, basis) {
+                        break;
+                    }
+                    matvec_r(&v, &mut tmp);
+                    let lam: f64 = tmp.iter().zip(&v).map(|(a, b)| a * b).sum();
+                    if let Some(lmax) = is_shifted_max
+                        && !(lam <= lmax + 1e-9)
+                    {
+                        break;
+                    }
+                    if lam.is_finite() && lam > 0.0 && v.iter().all(|x| x.is_finite()) {
+                        basis.push(v);
+                        cand_eigs.push(lam);
+                    }
+                }
+            };
+
+            let half = (max_dirs / 2).max(1);
+            extract_top(half, &matvec_r, None, &mut basis, &mut cand_eigs);
+            // For a correlation matrix R (diagonal entries == 1, symmetric PSD),
+            // tr(R) = d is a valid spectral upper bound (>= lam_max(R)), ensuring
+            // `shift * I - R` is positive semidefinite without nonlinear clamping.
+            let shift = d as f64;
+            let matvec_shifted = |v: &[f64], out: &mut [f64]| {
+                matvec_r(v, out);
+                for (oi, &vi) in out.iter_mut().zip(v) {
+                    *oi = shift * vi - *oi;
+                }
+            };
+            let rem = max_dirs.saturating_sub(basis.len());
+            extract_top(
+                rem,
+                &matvec_shifted,
+                Some(shift),
+                &mut basis,
+                &mut cand_eigs,
+            );
+
+            let mut final_basis = Vec::new();
             let mut eig_delta = Vec::new();
-            for &k in order.iter().take(16) {
-                let lam = vals[k].clamp(0.05, 20.0);
+            for (u, &val) in basis.into_iter().zip(&cand_eigs) {
+                let lam = val.clamp(0.05, 20.0);
                 if (lam - 1.0).abs() <= 1e-6 {
                     continue;
                 }
-                let u: Vec<f64> = (0..d).map(|r| vecs[r * d + k]).collect();
-                if u.iter().all(|v| v.is_finite()) {
-                    basis.push(u);
-                    eig_delta.push(lam - 1.0);
-                }
+                final_basis.push(u);
+                eig_delta.push(lam - 1.0);
             }
-            if basis.is_empty() {
+            if final_basis.is_empty() {
                 Some(LowRankDiagMetric::diagonal(&diag_var))
             } else {
-                Some(LowRankDiagMetric::from_parts(&diag_var, basis, &eig_delta))
+                Some(LowRankDiagMetric::from_parts(
+                    &diag_var,
+                    final_basis,
+                    &eig_delta,
+                ))
             }
         }
         Metric::LowRankDiag(lr) => {
@@ -1890,6 +2000,26 @@ mod tests {
             "d=16 correlated metric should retain low-rank directions"
         );
         assert!(lr16.rank() > 0);
+
+        // 16D equicorrelation (rho = 0.9): all-ones vector is an eigenvector with
+        // eigenvalue (1 - rho) + d * rho = 0.1 + 16 * 0.9 = 14.5.
+        let rho = 0.9_f64;
+        let mut eq16 = vec![rho; d * d];
+        for i in 0..d {
+            eq16[i * d + i] = 1.0;
+        }
+        crate::linalg::cholesky(&mut eq16, d).unwrap();
+        let m_eq16 = Metric::Dense(eq16);
+        let lr_eq16 = metric_to_low_rank_diag(&m_eq16, d).unwrap();
+        let ones = vec![1.0_f64; d];
+        let mut out_eq = vec![0.0_f64; d];
+        lr_eq16.apply_inv_mass(&ones, &mut out_eq);
+        for (i, &val) in out_eq.iter().enumerate() {
+            assert!(
+                (val - 14.5).abs() < 1e-4,
+                "16D equicorrelation coord {i}: expected ~14.5, got {val}"
+            );
+        }
     }
 
     #[test]

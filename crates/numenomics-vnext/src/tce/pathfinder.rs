@@ -392,7 +392,11 @@ fn segment(st: &mut PathState<'_, '_>, mut x: Vec<f64>, mut lp: f64, mut g: Vec<
     let mut n_pairs = 0usize;
     let mut small_streak = 0usize;
     let mut evaluated_last = false;
-    let stride = elbo_stride(d);
+    let stride = if crate::tce::hmc::dense_cov_dof(d).is_none_or(|p_cov| p_cov > st.max_evals) {
+        MIN_CURVATURE_PAIRS
+    } else {
+        elbo_stride(d)
+    };
     let min_pairs = d.clamp(1, MIN_CURVATURE_PAIRS);
     loop {
         iterations += 1;
@@ -773,11 +777,13 @@ pub fn pathfinder_excluding(
         (lp, g) = ev.grad(&x);
         tries += 1;
     }
-    // Common random numbers for ELBO estimates: at least `d + 1` draws so the CRN sample
-    // spans all `d` directions of the local Gaussian covariance (fewer than `d` draws are
-    // blind to a `(d - K)`-dimensional subspace of `H_k` and cause premature BFGS stops on
-    // rotated ill-conditioned targets).
-    let m_draws = (d + 1).max(cfg.elbo_draws());
+    // Common random numbers for ELBO estimates: at least `d + 1` draws when affordable so
+    // the CRN sample spans all `d` directions; when `d + 1` would exceed `1 / MIN_CURVATURE_PAIRS`
+    // of the path's evaluation budget, cap at `(max_evals / MIN_CURVATURE_PAIRS).max(elbo_draws)`
+    // so BFGS still has budget to build curvature.
+    let m_draws = (d + 1)
+        .min((cfg.max_evals / MIN_CURVATURE_PAIRS).max(cfg.elbo_draws()))
+        .max(cfg.elbo_draws());
     let mut crn = sampling::stream(cfg.seed, PhaseDomain::Pilot, 0, StreamTag::Fit, 1);
     let zs: Vec<Vec<f64>> = (0..m_draws)
         .map(|_| sampling::std_normal_vec(&mut crn, d))
