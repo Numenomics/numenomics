@@ -927,12 +927,21 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let (mut q0, mut basins, mut pilot_is, mut basin_weights) =
         reweighted_pilot(&tgt, reference, n_particles, seed);
 
+    let k_gate = 0.5_f64.min(1.0 - 1.0 / (n_particles as f64).log10().max(1.0 + f64::EPSILON));
+    let initial_k_hat = batch_k_hat(&pilot_is);
+    let initial_unimodal_certified = basins.as_ref().is_some_and(|b| b.len() == 1)
+        && matches!(initial_k_hat, Some(k) if k < k_gate)
+        && pilot_is.log_weights.iter().all(|w| w.is_finite());
+
     // Split-Pilot FrozenTransform Lift (Upgrade A): fit T strictly on Pilot Half A /
     // Pathfinder data, freeze T, and accept iff it strictly beats Identity on
     // independent Half B at confidence 1 - alpha (F-11 split-pilot contract).
+    // Skipped when Pathfinder + pilot IS already certifies a single smooth basin
+    // (`k_hat < k_gate`) with zero magic numbers.
     let mut frozen_tgt: Option<TransformedTarget<'_>> = None;
     let tf_budget = cfg.contract.budget_evals / 20;
-    if cfg.q0.is_none()
+    if !initial_unimodal_certified
+        && cfg.q0.is_none()
         && d >= 2
         && cfg.contract.budget_evals >= 512
         && counter.total() + (tf_budget as u64) < (cfg.contract.budget_evals as u64) / 2
@@ -980,7 +989,6 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         n_particles,
         var_lw.min(f64::MAX).sqrt(),
     );
-    let k_gate = 0.5_f64.min(1.0 - 1.0 / (n_particles as f64).log10().max(1.0 + f64::EPSILON));
     let is_ok = matches!(pilot_k_hat, Some(k) if k < k_gate) && var_lw.is_finite();
     let depth = cfg
         .force_depth
@@ -2302,5 +2310,61 @@ mod tests {
             "E[z^2 + 3] should be ~4.0, got {}",
             res.mean[1]
         );
+    }
+
+    #[test]
+    fn unimodal_fast_path_skips_redundant_transform_and_keeps_log_z_unbiased() {
+        use crate::laws::{HardwareProfile, RequestedTier, UserContract};
+        use crate::num::HALF_LN_2PI;
+        use crate::target::FnTarget;
+
+        // 4D correlated Gaussian with known log Z = 2.0
+        let d = 4;
+        let lz_true = 2.0;
+        let tgt = FnTarget::new(
+            d,
+            move |x| {
+                let mut lp = lz_true - (d as f64) * HALF_LN_2PI;
+                for (i, &xi) in x.iter().enumerate() {
+                    let s = 1.0 + 0.25 * i as f64;
+                    lp -= 0.5 * (xi / s).powi(2) + s.ln();
+                }
+                lp
+            },
+            move |x, g| {
+                let mut lp = lz_true - (d as f64) * HALF_LN_2PI;
+                for (i, &xi) in x.iter().enumerate() {
+                    let s = 1.0 + 0.25 * i as f64;
+                    lp -= 0.5 * (xi / s).powi(2) + s.ln();
+                    g[i] = -xi / (s * s);
+                }
+                lp
+            },
+        );
+        let hw = HardwareProfile::multicore(1e-5, 2, 16, 1 << 16);
+        let c_t0 = UserContract {
+            target_tier: RequestedTier::T0,
+            epsilon: 0.1,
+            seed: 77,
+            ..UserContract::default()
+        };
+        let out_t0 = super::run_tce(&tgt, &super::TceConfig::new(c_t0, hw.clone())).unwrap();
+        assert!(out_t0.evidence_complete);
+        assert!(
+            (out_t0.log_z - lz_true).abs() < 4.0 * out_t0.log_z_se.max(0.02) + 0.05,
+            "F-11 unbiased log_z {} vs {lz_true} (se {})",
+            out_t0.log_z,
+            out_t0.log_z_se
+        );
+
+        let c_t2 = UserContract {
+            target_tier: RequestedTier::T2,
+            epsilon: 0.1,
+            seed: 77,
+            ..UserContract::default()
+        };
+        let out_t2 = super::run_tce(&tgt, &super::TceConfig::new(c_t2, hw)).unwrap();
+        assert!(out_t2.completed);
+        assert!(out_t2.draws.len() >= 100);
     }
 }

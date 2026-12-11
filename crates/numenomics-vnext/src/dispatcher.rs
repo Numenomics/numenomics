@@ -241,17 +241,78 @@ fn laplace(target: &dyn Target, contract: &UserContract) -> Option<PathfinderRes
     .ok()
 }
 
-/// Box `mode +- Phi^{-1}(1 - alpha eps / (2 d)) sd` (Bonferroni over coordinates).
-fn laplace_box(pf: &PathfinderResult, contract: &UserContract) -> (Vec<f64>, Vec<f64>) {
+/// Box `mode +- Phi^{-1}(1 - alpha eps / (2 d)) sd` (Bonferroni over coordinates),
+/// expanded along any heavy-tailed / skewed coordinate slice until the log-density
+/// drops by at least `ln(1 / p_tail)` below the mode (or enclosure/cost admission stops).
+fn laplace_box(
+    t: &dyn Target,
+    enc_target: &IrEnclosureTarget,
+    pf: &PathfinderResult,
+    contract: &UserContract,
+    cfg: &CertifiedCoreConfig,
+) -> (Vec<f64>, Vec<f64>) {
     let d = pf.mode.len();
     let cov = pf.q.cov();
-    let z = norm_quantile(1.0 - contract.alpha * contract.epsilon / (2.0 * d.max(1) as f64));
-    let lo = (0..d)
+    let p_tail = (contract.alpha * contract.epsilon / (2.0 * d.max(1) as f64)).clamp(1e-12, 0.25);
+    let z = norm_quantile(1.0 - p_tail);
+    let mut lo: Vec<f64> = (0..d)
         .map(|i| pf.q.mean[i] - z * cov[i * d + i].sqrt())
         .collect();
-    let hi = (0..d)
+    let mut hi: Vec<f64> = (0..d)
         .map(|i| pf.q.mean[i] + z * cov[i * d + i].sqrt())
         .collect();
+    let lp_mode = t.log_density(&pf.mode);
+    if !lp_mode.is_finite() {
+        return (lo, hi);
+    }
+    let log_drop = p_tail.ln();
+    let mut probe = pf.mode.clone();
+    let can_admit = |lo_c: &[f64], hi_c: &[f64]| -> bool {
+        if contract.certified_scope == CertifiedScope::FullSpace
+            && !enc_target
+                .exterior_tail_upper_bound(lo_c, hi_c)
+                .is_some_and(|u| u.is_finite() && u >= 0.0)
+        {
+            return false;
+        }
+        enc_target
+            .residual_enclosure(lo_c, hi_c)
+            .is_some_and(|enc| assess_cost_admission(lo_c, hi_c, &enc, cfg).admitted)
+    };
+    for i in 0..d {
+        let base_lo = (pf.mode[i] - lo[i]).max(cov[i * d + i].sqrt()).max(1e-6);
+        for k in 0..6 {
+            probe[i] = lo[i];
+            let lp = t.log_density(&probe);
+            if !lp.is_finite() || lp - lp_mode <= log_drop {
+                break;
+            }
+            let cand_val = pf.mode[i] - base_lo * f64::from(1_u32 << (k + 1));
+            let mut lo_cand = lo.clone();
+            lo_cand[i] = cand_val;
+            if !can_admit(&lo_cand, &hi) {
+                break;
+            }
+            lo[i] = cand_val;
+        }
+        probe[i] = pf.mode[i];
+        let base_hi = (hi[i] - pf.mode[i]).max(cov[i * d + i].sqrt()).max(1e-6);
+        for k in 0..6 {
+            probe[i] = hi[i];
+            let lp = t.log_density(&probe);
+            if !lp.is_finite() || lp - lp_mode <= log_drop {
+                break;
+            }
+            let cand_val = pf.mode[i] + base_hi * f64::from(1_u32 << (k + 1));
+            let mut hi_cand = hi.clone();
+            hi_cand[i] = cand_val;
+            if !can_admit(&lo, &hi_cand) {
+                break;
+            }
+            hi[i] = cand_val;
+        }
+        probe[i] = pf.mode[i];
+    }
     (lo, hi)
 }
 
@@ -293,8 +354,9 @@ fn t1_admission(
     }
     let t = GraphTarget::new(Arc::clone(&g));
     let pf = laplace(&t, contract).ok_or("Pathfinder found no Laplace box")?;
-    let (lo, hi) = laplace_box(&pf, contract);
     let enc_target = IrEnclosureTarget::new(Arc::clone(&g));
+    let cfg = certified_config(contract, &g);
+    let (lo, hi) = laplace_box(&t, &enc_target, &pf, contract, &cfg);
     if contract.certified_scope == CertifiedScope::FullSpace
         && !enc_target
             .exterior_tail_upper_bound(&lo, &hi)
@@ -310,7 +372,7 @@ fn t1_admission(
     let enc = enc_target
         .residual_enclosure(&lo, &hi)
         .ok_or("no finite IR interval enclosure on the Laplace box")?;
-    let adm = assess_cost_admission(&lo, &hi, &enc, &certified_config(contract, &g));
+    let adm = assess_cost_admission(&lo, &hi, &enc, &cfg);
     if adm.admitted {
         Ok((lo, hi))
     } else {
