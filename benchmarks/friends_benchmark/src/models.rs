@@ -266,9 +266,7 @@ impl FewGroupMultilevel {
             cond_mu_v[i] = var_mu;
 
             let (lp_tau, _) = log_half_normal(tau, self.sigma_tau);
-            let lw = lp_tau
-                + lt
-                + 0.5 * var_mu.ln()
+            let lw = lp_tau + lt + 0.5 * var_mu.ln()
                 - 0.5 * sum_log_v
                 - 0.5 * (sum_lam_y2 - mean_mu * mean_mu * prec_mu);
             log_w[i] = lw;
@@ -1247,13 +1245,8 @@ impl Bnn2LayerMoons {
             p_mean /= m;
             brier += (y - p_mean) * (y - p_mean);
             let max_lp = log_ps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let lse = max_lp
-                + log_ps
-                    .iter()
-                    .map(|&v| (v - max_lp).exp())
-                    .sum::<f64>()
-                    .ln()
-                - m.ln();
+            let lse =
+                max_lp + log_ps.iter().map(|&v| (v - max_lp).exp()).sum::<f64>().ln() - m.ln();
             elpd += lse;
         }
         (elpd, brier / (self.x_test.len() as f64))

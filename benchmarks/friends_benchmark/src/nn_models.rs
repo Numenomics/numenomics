@@ -36,10 +36,8 @@ impl DigitsBnn {
     pub const HIDDEN: usize = 8;
     pub const N_CLASSES: usize = 10;
     // W1: 8*64 = 512, b1: 8, W2: 10*8 = 80, b2: 10 => 610 weights/biases + 2 log_tau = 612
-    pub const MAP_DIM: usize = Self::HIDDEN * Self::D_IN
-        + Self::HIDDEN
-        + Self::N_CLASSES * Self::HIDDEN
-        + Self::N_CLASSES;
+    pub const MAP_DIM: usize =
+        Self::HIDDEN * Self::D_IN + Self::HIDDEN + Self::N_CLASSES * Self::HIDDEN + Self::N_CLASSES;
     pub const BNN_DIM: usize = Self::MAP_DIM + 2;
 
     const OFF_B1: usize = Self::HIDDEN * Self::D_IN; // 512
@@ -319,23 +317,27 @@ impl DigitsBnn {
             };
         }
         let m = draws.len() as f64;
+        let ln_s = m.ln();
         let mut total_elpd = 0.0_f64;
         let mut n_correct = 0_usize;
         let mut conf_correct = Vec::with_capacity(self.x_test.len());
+        let mut log_probs_y = Vec::with_capacity(draws.len());
 
         for (xi, &yi) in self.x_test.iter().zip(self.y_test.iter()) {
             let mut mean_probs = [0.0_f64; Self::N_CLASSES];
+            log_probs_y.clear();
             for d in draws {
-                let p = self.forward_probs(d, xi);
+                let logits = self.forward_logits(d, xi);
+                let lse = logsumexp_10(&logits);
+                log_probs_y.push(logits[yi] - lse);
                 for c in 0..Self::N_CLASSES {
-                    mean_probs[c] += p[c];
+                    mean_probs[c] += (logits[c] - lse).exp();
                 }
             }
             for mp in &mut mean_probs {
                 *mp /= m;
             }
-            let p_true = mean_probs[yi].max(1e-15);
-            total_elpd += p_true.ln();
+            total_elpd += logsumexp_slice(&log_probs_y) - ln_s;
 
             let mut best_c = 0;
             let mut best_p = mean_probs[0];
@@ -365,6 +367,24 @@ impl DigitsBnn {
 fn logsumexp_10(logits: &[f64; 10]) -> f64 {
     let m = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     m + logits.iter().map(|&z| (z - m).exp()).sum::<f64>().ln()
+}
+
+#[inline]
+fn logsumexp_slice(xs: &[f64]) -> f64 {
+    let m = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !m.is_finite() {
+        return m;
+    }
+    m + xs.iter().map(|&z| (z - m).exp()).sum::<f64>().ln()
+}
+
+#[inline]
+fn ln_1p_exp(x: f64) -> f64 {
+    if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
 }
 
 #[inline]
@@ -446,7 +466,10 @@ impl BreastCancerBnn {
             out
         };
 
-        let x_train = breast_cancer_data::TRAIN_X.iter().map(standardize).collect();
+        let x_train = breast_cancer_data::TRAIN_X
+            .iter()
+            .map(standardize)
+            .collect();
         let y_train = breast_cancer_data::TRAIN_Y
             .iter()
             .map(|&y| f64::from(y))
@@ -628,18 +651,23 @@ impl BreastCancerBnn {
             };
         }
         let m = draws.len() as f64;
+        let ln_s = m.ln();
         let mut total_elpd = 0.0_f64;
         let mut n_correct = 0_usize;
         let mut conf_correct = Vec::with_capacity(self.x_test.len());
+        let mut log_probs_y = Vec::with_capacity(draws.len());
 
         for (xi, &yi) in self.x_test.iter().zip(self.y_test.iter()) {
+            let y_sign = if yi > 0.5 { 1.0 } else { -1.0 };
             let mut p1_mean = 0.0_f64;
+            log_probs_y.clear();
             for d in draws {
-                p1_mean += self.forward_prob(d, xi);
+                let logit = self.forward_logit(d, xi);
+                log_probs_y.push(-ln_1p_exp(-y_sign * logit));
+                p1_mean += sigmoid(logit);
             }
             p1_mean /= m;
-            let p_true = if yi > 0.5 { p1_mean } else { 1.0 - p1_mean }.max(1e-15);
-            total_elpd += p_true.ln();
+            total_elpd += logsumexp_slice(&log_probs_y) - ln_s;
 
             let pred_1 = p1_mean >= 0.5;
             let true_1 = yi > 0.5;
@@ -760,5 +788,34 @@ mod tests {
         assert!(bc.x_test.iter().flatten().all(|v| v.is_finite()));
         assert!(bc.y_train.iter().all(|&y| y == 0.0 || y == 1.0));
         assert!(bc.y_test.iter().all(|&y| y == 0.0 || y == 1.0));
+    }
+
+    #[test]
+    fn verify_exact_nll_without_probability_floor() {
+        // Digits: zero weights with incorrect-class bias 1000 -> NLL ~ 1000 (not 34.5388).
+        let mut d = DigitsBnn::new();
+        d.x_test.truncate(10);
+        d.y_test = vec![0; 10];
+        let mut params_d = vec![0.0_f64; d.map_dim()];
+        params_d[DigitsBnn::OFF_B2 + 1] = 1000.0;
+        let metrics_d = d.evaluate_predictive(&[params_d]);
+        assert!(
+            (metrics_d.mean_nll - 1000.0).abs() < 1e-6,
+            "digits NLL should be ~1000.0, got {}",
+            metrics_d.mean_nll
+        );
+
+        // Breast cancer: zero weights with incorrect-class bias 100 -> NLL ~ 100 (not 34.5388).
+        let mut bc = BreastCancerBnn::new();
+        bc.x_test.truncate(10);
+        bc.y_test = vec![0.0; 10];
+        let mut params_bc = vec![0.0_f64; bc.map_dim()];
+        params_bc[BreastCancerBnn::OFF_B2] = 100.0;
+        let metrics_bc = bc.evaluate_predictive(&[params_bc]);
+        assert!(
+            (metrics_bc.mean_nll - 100.0).abs() < 1e-6,
+            "breast cancer NLL should be ~100.0, got {}",
+            metrics_bc.mean_nll
+        );
     }
 }
