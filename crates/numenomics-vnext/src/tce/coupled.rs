@@ -4,8 +4,24 @@
 //! The coupled kernel is the mixture, with one common coin, of
 //! * a **reflection-maximal coupled random-walk Metropolis** move (probability `gamma`,
 //!   scale `2.38 / sqrt(d)` in metric-whitened units), which makes exact meetings
-//!   possible, and
+//!   possible,
+//! * a **maximally-coupled independence** move (MCI, a frozen share of the `gamma`
+//!   meeting share): one common proposal `Y ~ q0 = pi0` and one common uniform
+//!   `U ~ Unif(0, 1)` drive both independence-MH marginals, so the pair meets exactly
+//!   whenever `U < min(alpha_x, alpha_y)` with `alpha_* = min(1, w(Y)/w(.))`,
+//!   `w = pi_tilde / q0`. The common `Y` is evaluated once and shared by both chains
+//!   (one evaluation versus the reflection branch's two), each marginal is exactly the
+//!   IMH kernel, and under a domination certificate `w <= Mbar` the meeting probability
+//!   per attempt is at least `1 / Mbar` (Lean `CascadeVNext.Phase3MciBarker`), and
 //! * **common-random-number HMC** (same momentum, same uniform), which contracts the pair.
+//!
+//! The MCI-versus-reflection share is an efficiency-only choice frozen before any
+//! production pair runs: it is selected by hazard-per-evaluation lower confidence bounds
+//! ([`select_imh_share`], Jeffreys Beta quantiles at the caller's `alpha`) or, when `q0`
+//! carries a [`DominationCertificate`](crate::tce::proposal::DominationCertificate), by
+//! the population floor `1 / Mbar` with no pilot coupling run at all. Every frozen share
+//! keeps both marginals exactly `pi`-invariant, so the estimator below stays unbiased
+//! (F-11) for every share; the share only moves the meeting time `tau`.
 //!
 //! Each marginal chain is a `pi`-invariant mixture kernel, so the time average
 //! `H_{k:m} = (m-k+1)^{-1} sum_{l=k}^{m} H_l` of the lag-`L` estimators
@@ -47,6 +63,13 @@ pub struct CoupledConfig {
     pub metric: Metric,
     /// Probability `gamma` of the coupled-RWM component.
     pub rwm_prob: f64,
+    /// Frozen share of the meeting component (`gamma`) allocated to the maximally-coupled
+    /// independence kernel instead of reflection-RWM, in `[0, 1]`. `0` requests the
+    /// reflection branch unless `pi0` carries a domination certificate, in which case
+    /// [`resolve_imh_share`] substitutes the hazard-selected endpoint (`1` when the
+    /// certified floor `1 / Mbar` beats the reflection lower bound). Efficiency only:
+    /// every frozen share is exactly `pi`-invariant in both marginals.
+    pub imh_share: f64,
     /// Number of independent pairs.
     pub n_pairs: usize,
     /// Per-pair iteration cap (censoring time).
@@ -76,10 +99,178 @@ impl CoupledConfig {
             n_steps,
             metric,
             rwm_prob: 1.0 / (1.0 + lag as f64),
+            imh_share: 0.0,
             n_pairs,
             max_iters: 1000 * (k.max(1) + lag),
             seed,
         }
+    }
+
+    /// Freeze the MCI share of the meeting component at `share` (clamped to `[0, 1]`;
+    /// non-finite requests cleanly to `0`, the reflection branch). The share must be
+    /// fixed from pilot quantities before production pairs start (F-11).
+    #[must_use]
+    pub fn with_imh_share(mut self, share: f64) -> Self {
+        self.imh_share = if share.is_finite() {
+            share.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+}
+
+/// Regularized incomplete beta `I_x(a, b)` (Lentz continued fraction, as in
+/// `tce/hier.rs`), used for Jeffreys Beta quantiles of meeting rates.
+fn reg_incomplete_beta(x: f64, a: f64, b: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    if x >= 1.0 {
+        return 1.0;
+    }
+    let log_bt = crate::num::lgamma(a + b) - crate::num::lgamma(a) - crate::num::lgamma(b)
+        + a * x.ln()
+        + b * (1.0 - x).ln();
+    let bt = log_bt.exp();
+    let cf = |x: f64, a: f64, b: f64| -> f64 {
+        let tiny = 1e-30;
+        let qab = a + b;
+        let qap = a + 1.0;
+        let qam = a - 1.0;
+        let mut c = 1.0;
+        let mut d = 1.0 - qab * x / qap;
+        d = d.recip();
+        if d.abs() < tiny {
+            d = tiny;
+        }
+        let mut h = d;
+        for m in 1..=200 {
+            let mf = f64::from(m);
+            let m2 = 2.0 * mf;
+            let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2));
+            d = 1.0 + aa * d;
+            if d.abs() < tiny {
+                d = tiny;
+            }
+            c = 1.0 + aa / c;
+            if c.abs() < tiny {
+                c = tiny;
+            }
+            d = d.recip();
+            h *= d * c;
+            let aa = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2));
+            d = 1.0 + aa * d;
+            if d.abs() < tiny {
+                d = tiny;
+            }
+            c = 1.0 + aa / c;
+            if c.abs() < tiny {
+                c = tiny;
+            }
+            d = d.recip();
+            let del = d * c;
+            h *= del;
+            if (del - 1.0).abs() < 1e-13 {
+                break;
+            }
+        }
+        h
+    };
+    if x < (a + 1.0) / (a + b + 2.0) {
+        (bt * cf(x, a, b) / a).clamp(0.0, 1.0)
+    } else {
+        (1.0 - bt * cf(1.0 - x, b, a) / b).clamp(0.0, 1.0)
+    }
+}
+
+/// Jeffreys-posterior `alpha`-quantile of a binomial meeting rate:
+/// `Beta(m + 1/2, n - m + 1/2)^{-1}(alpha)` by bisection on [`reg_incomplete_beta`].
+/// With no pilot attempts (`n = 0`) the lower bound is `0`.
+#[must_use]
+pub fn jeffreys_lcb(meets: usize, attempts: usize, alpha: f64) -> f64 {
+    if attempts == 0 || !(alpha > 0.0 && alpha < 1.0) {
+        return 0.0;
+    }
+    let (a, b) = (meets as f64 + 0.5, (attempts - meets) as f64 + 0.5);
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..80 {
+        let mid = f64::midpoint(lo, hi);
+        if reg_incomplete_beta(mid, a, b) < alpha {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    f64::midpoint(lo, hi)
+}
+
+/// Endpoint-optimal meeting-component share by hazard per evaluation. Expected
+/// evaluations-to-meeting `c(h) / hazard(h)` is fractional-linear in the share, hence
+/// monotone: the optimum is an endpoint, decided by comparing the per-evaluation lower
+/// bounds. Costs are structural, not tuned: the MCI attempt evaluates the common `Y`
+/// once (`c_I = 1`), the reflection attempt evaluates both proposals (`c_R = 2`).
+/// Returns `1` (all MCI) iff `h_I / c_I > h_R / c_R`, else `0` (all reflection).
+#[must_use]
+pub fn meeting_imh_share(h_imh_lcb: f64, c_imh: f64, h_ref_lcb: f64, c_ref: f64) -> f64 {
+    let rate = |h: f64, c: f64| {
+        if h.is_finite() && c.is_finite() && c > 0.0 {
+            (h.max(0.0) / c).max(0.0)
+        } else {
+            0.0
+        }
+    };
+    if rate(h_imh_lcb, c_imh) > rate(h_ref_lcb, c_ref) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Hazard-per-evaluation selection from pilot coupling counts: `meets_*` are exact
+/// meetings observed in `attempts_*` pilot attempts of each component on disjoint pilot
+/// substreams; the comparison uses Jeffreys lower confidence bounds at level `1 - alpha`
+/// (the contract's `alpha`, Bonferroni caller-side if several looks are taken). The
+/// returned endpoint is frozen before production (F-11); a wrong endpoint costs only
+/// efficiency, never unbiasedness.
+#[must_use]
+pub fn select_imh_share(
+    imh_meets: usize,
+    imh_attempts: usize,
+    ref_meets: usize,
+    ref_attempts: usize,
+    alpha: f64,
+) -> f64 {
+    meeting_imh_share(
+        jeffreys_lcb(imh_meets, imh_attempts, alpha),
+        1.0,
+        jeffreys_lcb(ref_meets, ref_attempts, alpha),
+        2.0,
+    )
+}
+
+/// Population meeting-hazard floor for the MCI kernel from `pi0`'s domination
+/// certificate: `w <= Mbar = C / (1 - lambda)` pointwise gives
+/// `Pr(meet | x, y) >= E_q0[w(Y)] / Mbar = 1 / Mbar = ess_floor` (Lean L1). `None`
+/// without a certificate.
+#[must_use]
+pub fn imh_hazard_floor(pi0: &dyn Proposal) -> Option<f64> {
+    pi0.domination_certificate()
+        .map(|cert| cert.ess_floor().clamp(0.0, 1.0))
+}
+
+/// Frozen MCI share actually used by a run: an explicit positive
+/// [`CoupledConfig::imh_share`] wins; otherwise a certified `pi0` selects by hazard per
+/// evaluation against a zero reflection lower bound (no pilot coupling run needed);
+/// otherwise the reflection branch is retained.
+#[must_use]
+pub fn resolve_imh_share(cfg: &CoupledConfig, pi0: &dyn Proposal) -> f64 {
+    if cfg.imh_share.is_finite() && cfg.imh_share > 0.0 {
+        return cfg.imh_share.clamp(0.0, 1.0);
+    }
+    match imh_hazard_floor(pi0) {
+        Some(h_floor) => meeting_imh_share(h_floor, 1.0, 0.0, 2.0),
+        None => 0.0,
     }
 }
 
@@ -174,15 +365,67 @@ fn h(x: &[f64]) -> Vec<f64> {
     x.iter().copied().chain(x.iter().map(|v| v * v)).collect()
 }
 
+/// Common-uniform accept decisions of the maximally-coupled independence step:
+/// chain `*` moves to the common `Y` iff `U < alpha_*`. Meeting is exactly
+/// `U < min(alpha_x, alpha_y)`.
+fn mci_decide(log_alpha_x: f64, log_alpha_y: f64, u: f64) -> (bool, bool) {
+    (u < log_alpha_x.exp(), u < log_alpha_y.exp())
+}
+
+/// One maximally-coupled independence (MCI) attempt: draw one common `Y ~ pi0`,
+/// evaluate it once, and accept it into each chain independently against the same
+/// common uniform `U` with that chain's IMH probability
+/// `alpha_*(Y) = min(1, w(Y) / w(.))`, `w = pi_tilde / pi0` (only log-ratios enter, so
+/// the unnormalized target suffices). Each marginal transition is exactly the IMH
+/// kernel; the pair meets exactly when both accept, i.e. `U < min(alpha_x, alpha_y)`.
+fn mci_step(
+    pot: &TargetPotential<'_>,
+    x: &Point,
+    y: &Point,
+    pi0: &dyn Proposal,
+    rng: &mut Substream,
+) -> (Point, Point) {
+    let y_prop = pi0.sample(rng);
+    let Some(py) = Point::new(pot, y_prop.clone()) else {
+        return (x.clone(), y.clone());
+    };
+    let (lq_y, lq_x, lq_y2) = (
+        pi0.log_prob(&y_prop),
+        pi0.log_prob(&x.x),
+        pi0.log_prob(&y.x),
+    );
+    if !(lq_y.is_finite() && lq_x.is_finite() && lq_y2.is_finite()) {
+        return (x.clone(), y.clone());
+    }
+    let wy = py.lp - lq_y;
+    let log_alpha_x = (wy - (x.lp - lq_x)).min(0.0);
+    let log_alpha_y = (wy - (y.lp - lq_y2)).min(0.0);
+    let u = rng.uniform_f64();
+    let (accept_x, accept_y) = mci_decide(log_alpha_x, log_alpha_y, u);
+    (
+        if accept_x { py.clone() } else { x.clone() },
+        if accept_y { py } else { y.clone() },
+    )
+}
+
 /// One marginal (uncoupled) mixture step — used for the first `L` steps of `X`.
 fn single_step(
     pot: &TargetPotential<'_>,
     x: &Point,
     cfg: &CoupledConfig,
+    pi0: Option<&dyn Proposal>,
     rng: &mut Substream,
 ) -> Point {
     let coin = rng.uniform_f64();
     if coin < cfg.rwm_prob {
+        if cfg.imh_share > 0.0
+            && let Some(pi0) = pi0
+            && rng.uniform_f64() < cfg.imh_share
+        {
+            // Marginal IMH step: the `y`-slot twin is `x` itself (common
+            // `Y`/`U` collapse to the plain IMH marginal).
+            return mci_step(pot, x, x, pi0, rng).0;
+        }
         let d = x.x.len();
         let s = 2.38 / (d.max(1) as f64).sqrt();
         let xi = sampling::std_normal_vec(rng, d);
@@ -226,14 +469,21 @@ fn coupled_step(
     x: &Point,
     y: &Point,
     cfg: &CoupledConfig,
+    pi0: Option<&dyn Proposal>,
     rng: &mut Substream,
 ) -> (Point, Point) {
     if x.x == y.x {
-        let n = single_step(pot, x, cfg, rng);
+        let n = single_step(pot, x, cfg, pi0, rng);
         return (n.clone(), n);
     }
     let coin = rng.uniform_f64();
     if coin < cfg.rwm_prob {
+        if cfg.imh_share > 0.0
+            && let Some(pi0) = pi0
+            && rng.uniform_f64() < cfg.imh_share
+        {
+            return mci_step(pot, x, y, pi0, rng);
+        }
         let d = x.x.len();
         let s = 2.38 / (d.max(1) as f64).sqrt();
         // Reflection-maximal coupling of N(x, s^2 M^{-1}) and N(y, s^2 M^{-1}).
@@ -324,6 +574,7 @@ fn advance<F: Fn(&[f64]) -> Vec<f64>>(
     cfg: &CoupledConfig,
     cap: usize,
     map: &F,
+    pi0: Option<&dyn Proposal>,
 ) -> CoupledPairState {
     while !st.done(cfg) && st.t < cap {
         let next_t = st.t + 1;
@@ -335,9 +586,9 @@ fn advance<F: Fn(&[f64]) -> Vec<f64>>(
             next_t as u64,
         );
         if next_t <= cfg.lag {
-            st.x = single_step(pot, &st.x, cfg, &mut rng);
+            st.x = single_step(pot, &st.x, cfg, pi0, &mut rng);
         } else {
-            let (nx, ny) = coupled_step(pot, &st.x, &st.y, cfg, &mut rng);
+            let (nx, ny) = coupled_step(pot, &st.x, &st.y, cfg, pi0, &mut rng);
             st.x = nx;
             st.y = ny;
         }
@@ -392,6 +643,10 @@ where
     F: Fn(&[f64]) -> Vec<f64> + Sync,
 {
     let pot = TargetPotential(target);
+    // Freeze the hazard-selected MCI share for this run before any pair starts (F-11).
+    let mut cfg_owned = cfg.clone();
+    cfg_owned.imh_share = resolve_imh_share(cfg, pi0);
+    let cfg = &cfg_owned;
     let states: Vec<CoupledPairState> = par_map(cfg.n_pairs, |i| {
         let mut rng = sampling::stream(
             cfg.seed,
@@ -418,12 +673,17 @@ where
             bc_sum: vec![0.0; 2 * obs_d],
         };
         accumulate(&mut st, cfg, &map);
-        advance(&pot, st, cfg, cfg.max_iters, &map)
+        advance(&pot, st, cfg, cfg.max_iters, &map, Some(pi0))
     });
     summarize(states, cfg)
 }
 
 /// Resume censored pairs for up to `extra_iters` more iterations each.
+///
+/// Without `pi0` the meeting component is the reflection branch (the MCI share is
+/// inoperative); both marginals stay exactly `pi`-invariant, so resumption remains
+/// unbiased — the share is efficiency only. Prefer [`resume_coupled_with_pi0`] when the
+/// frozen share is positive.
 pub fn resume_coupled(
     target: &dyn Target,
     prev: CoupledResult,
@@ -431,6 +691,18 @@ pub fn resume_coupled(
     extra_iters: usize,
 ) -> CoupledResult {
     resume_coupled_with_map(target, prev, cfg, extra_iters, <[f64]>::to_vec)
+}
+
+/// [`resume_coupled`] with the reference `pi0`, so a positive frozen MCI share keeps
+/// applying on resumption.
+pub fn resume_coupled_with_pi0(
+    target: &dyn Target,
+    pi0: &dyn Proposal,
+    prev: CoupledResult,
+    cfg: &CoupledConfig,
+    extra_iters: usize,
+) -> CoupledResult {
+    resume_coupled_with_map_and_pi0(target, Some(pi0), prev, cfg, extra_iters, <[f64]>::to_vec)
 }
 
 /// Resume censored pairs produced by [`run_coupled_with_map`] for up to `extra_iters`
@@ -445,12 +717,28 @@ pub fn resume_coupled_with_map<F>(
 where
     F: Fn(&[f64]) -> Vec<f64> + Sync,
 {
+    resume_coupled_with_map_and_pi0(target, None, prev, cfg, extra_iters, map)
+}
+
+/// [`resume_coupled_with_map`] with an optional reference proposal for the MCI meeting
+/// component (`None` = reflection branch only).
+pub fn resume_coupled_with_map_and_pi0<F>(
+    target: &dyn Target,
+    pi0: Option<&dyn Proposal>,
+    prev: CoupledResult,
+    cfg: &CoupledConfig,
+    extra_iters: usize,
+    map: F,
+) -> CoupledResult
+where
+    F: Fn(&[f64]) -> Vec<f64> + Sync,
+{
     let pot = TargetPotential(target);
     let states = prev.states;
     let out: Vec<CoupledPairState> = par_map(states.len(), |i| {
         let s = states[i].clone();
         let cap = s.t + extra_iters;
-        advance(&pot, s, cfg, cap, &map)
+        advance(&pot, s, cfg, cap, &map, pi0)
     });
     summarize(out, cfg)
 }
@@ -485,6 +773,7 @@ impl From<&CoupledResult> for MeetingSummary {
 )]
 mod tests {
     use super::bias_correction_weight;
+    use crate::tce::proposal::{MixtureProposal, Proposal};
 
     /// `c(t)` by enumerating the `H_l` that contain the time-`t` difference.
     fn brute_count(t: usize, k: usize, m: usize, lag: usize) -> usize {
@@ -577,5 +866,202 @@ mod tests {
                 assert!((old - 3.0).abs() > 1e-3, "L = {lag}: old {old}");
             }
         }
+    }
+
+    #[test]
+    fn mci_meeting_is_exactly_u_below_min_alpha() {
+        use super::mci_decide;
+        // Meeting iff both accept iff U < min(alpha_x, alpha_y); each marginal
+        // accepts on U < alpha_* alone (the common U is marginally uniform).
+        let (lax, lay) = ((0.7_f64).ln(), (0.3_f64).ln());
+        for k in 0..1000 {
+            let u = f64::from(k) / 1000.0 + 0.0005;
+            let (ax, ay) = mci_decide(lax, lay, u);
+            assert_eq!(ax, u < 0.7);
+            assert_eq!(ay, u < 0.3);
+            assert_eq!(ax && ay, u < 0.3);
+        }
+        // Grid frequencies converge to the exact marginal/meeting probabilities.
+        let freq = |pred: &dyn Fn(f64) -> bool| {
+            (0..100_000)
+                .filter(|&k| pred(f64::from(k) / 100_000.0 + 5e-6))
+                .count() as f64
+                / 100_000.0
+        };
+        assert!((freq(&|u| mci_decide(lax, lay, u).0) - 0.7).abs() < 2e-5);
+        assert!((freq(&|u| mci_decide(lax, lay, u).1) - 0.3).abs() < 2e-5);
+        assert!(
+            (freq(&|u| {
+                let (a, b) = mci_decide(lax, lay, u);
+                a && b
+            }) - 0.3)
+                .abs()
+                < 2e-5
+        );
+    }
+
+    #[test]
+    fn mci_imh_detailed_balance_identity() {
+        // pi(x) q0(Y) alpha(x, Y) = min(pi(x) q0(Y), pi(Y) q0(x)): symmetric in
+        // (x, Y), hence each MCI marginal is the exactly pi-invariant IMH kernel.
+        let (pix, pi_y, qx, qy) = (0.3_f64, 1.7_f64, 0.9_f64, 0.2_f64);
+        let alpha = |num: f64, den: f64| (num / den).min(1.0);
+        let lhs = pix * qy * alpha(pi_y / qy, pix / qx);
+        let rhs = pi_y * qx * alpha(pix / qx, pi_y / qy);
+        assert!((lhs - rhs).abs() < 1e-15, "{lhs} vs {rhs}");
+        assert!((lhs - (pix * qy).min(pi_y * qx)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn jeffreys_lcb_and_endpoint_selection() {
+        use super::{jeffreys_lcb, meeting_imh_share, select_imh_share};
+        assert_eq!(jeffreys_lcb(0, 0, 0.05), 0.0);
+        let lo = jeffreys_lcb(90, 100, 0.05);
+        assert!(lo > 0.8 && lo < 0.9, "LCB {lo}");
+        assert!(jeffreys_lcb(50, 100, 0.05) < jeffreys_lcb(90, 100, 0.05));
+        assert!(jeffreys_lcb(90, 100, 0.01) < jeffreys_lcb(90, 100, 0.05));
+        assert!(jeffreys_lcb(100, 100, 0.05) > 0.9);
+        // Hazard per evaluation: MCI costs 1 eval, reflection 2.
+        assert_eq!(meeting_imh_share(0.4, 1.0, 0.5, 2.0), 1.0);
+        assert_eq!(meeting_imh_share(0.1, 1.0, 0.5, 2.0), 0.0);
+        assert_eq!(meeting_imh_share(0.0, 1.0, 0.0, 2.0), 0.0);
+        assert_eq!(select_imh_share(95, 100, 0, 100, 0.05), 1.0);
+        assert_eq!(select_imh_share(0, 100, 95, 100, 0.05), 0.0);
+        assert_eq!(select_imh_share(0, 0, 0, 0, 0.05), 0.0);
+    }
+
+    #[test]
+    fn resolve_share_uses_certificate_only_without_explicit_share() {
+        use super::{CoupledConfig, resolve_imh_share};
+        use crate::tce::hmc::Metric;
+        use crate::tce::proposal::{GaussianProposal, MixtureProposal};
+        let cfg = CoupledConfig::from_kernel(0.4, 4, Metric::identity(1), 1, 2, 4, 7);
+        let plain = GaussianProposal::isotropic(vec![0.0], 1.0);
+        assert_eq!(resolve_imh_share(&cfg, &plain), 0.0);
+        let certified = MixtureProposal::defensive(plain.clone(), 0.25)
+            .unwrap()
+            .with_domination(2.0)
+            .unwrap();
+        // ess_floor = (1 - 0.25) / 2 = 0.375 > 0 beats the zero reflection bound.
+        assert_eq!(resolve_imh_share(&cfg, &certified), 1.0);
+        let explicit = cfg.clone().with_imh_share(0.25);
+        assert_eq!(resolve_imh_share(&explicit, &certified), 0.25);
+        assert_eq!(explicit.clone().with_imh_share(f64::NAN).imh_share, 0.0);
+        assert_eq!(explicit.with_imh_share(7.0).imh_share, 1.0);
+    }
+
+    /// Bimodal 1D target/mixture helpers shared by the MCI integration tests.
+    fn bimodal() -> (
+        crate::target::FnTarget<impl Fn(&[f64]) -> f64, impl Fn(&[f64], &mut [f64]) -> f64>,
+        MixtureProposal,
+    ) {
+        use crate::target::FnTarget;
+        use crate::tce::proposal::{GaussianProposal, MixtureProposal};
+        let (m0, m1, s) = (-3.0_f64, 3.0_f64, 1.0_f64);
+        let logq = move |x: &[f64]| {
+            let t0 = (0.5_f64).ln() + GaussianProposal::isotropic(vec![m0], s).log_prob(x);
+            let t1 = (0.5_f64).ln() + GaussianProposal::isotropic(vec![m1], s).log_prob(x);
+            crate::num::logsumexp(&[t0, t1])
+        };
+        let tgt = FnTarget::new(
+            1,
+            move |x: &[f64]| logq(x),
+            move |x: &[f64], g: &mut [f64]| {
+                let l = logq(x);
+                let t0 = (0.5_f64).ln() + GaussianProposal::isotropic(vec![m0], s).log_prob(x);
+                let t1 = (0.5_f64).ln() + GaussianProposal::isotropic(vec![m1], s).log_prob(x);
+                let r0 = (t0 - l).exp();
+                let r1 = (t1 - l).exp();
+                g[0] = -r0 * (x[0] - m0) / (s * s) - r1 * (x[0] - m1) / (s * s);
+                l
+            },
+        );
+        let q0 = MixtureProposal::new(
+            vec![
+                Box::new(GaussianProposal::isotropic(vec![m0], s)),
+                Box::new(GaussianProposal::isotropic(vec![m1], s)),
+            ],
+            &[0.5, 0.5],
+        )
+        .unwrap();
+        (tgt, q0)
+    }
+
+    #[test]
+    fn mci_meets_at_first_coupled_step_when_q0_is_the_target() {
+        use super::CoupledConfig;
+        use crate::tce::hmc::Metric;
+        use crate::tce::proposal::GaussianProposal;
+        // q0 = pi exactly: w is constant, every IMH acceptance is 1, so the first
+        // coupled MCI attempt (t = L + 1) meets with probability 1 (Lean L1, Mbar = 1).
+        let q0 = GaussianProposal::isotropic(vec![0.0], 1.0);
+        let gauss_tgt = {
+            use crate::target::FnTarget;
+            FnTarget::new(
+                1,
+                |x: &[f64]| GaussianProposal::isotropic(vec![0.0], 1.0).log_prob(x),
+                |x: &[f64], g: &mut [f64]| {
+                    g[0] = -x[0];
+                    GaussianProposal::isotropic(vec![0.0], 1.0).log_prob(x)
+                },
+            )
+        };
+        let lag = 2;
+        let mut cfg = CoupledConfig::from_kernel(0.4, 4, Metric::identity(1), lag, 2, 24, 11)
+            .with_imh_share(1.0);
+        cfg.rwm_prob = 1.0;
+        let res = super::run_coupled(&gauss_tgt, &q0, &cfg);
+        assert!(res.complete(), "censored {}", res.n_censored);
+        assert!(
+            res.meeting_times.iter().all(|&t| t == lag + 1),
+            "taus {:?}",
+            res.meeting_times
+        );
+        assert!(res.mean[0].abs() < 5.0 * res.mean_se[0].max(1e-12) + 0.05);
+    }
+
+    #[test]
+    fn mci_meets_strictly_faster_than_reflection_on_bimodal_target() {
+        use super::{CoupledConfig, run_coupled};
+        use crate::tce::hmc::Metric;
+        let (tgt, q0) = bimodal();
+        let base = || {
+            let mut c = CoupledConfig::from_kernel(0.4, 4, Metric::identity(1), 1, 2, 24, 13)
+                .with_imh_share(1.0);
+            c.rwm_prob = 1.0; // every step is a meeting-component attempt
+            c.max_iters = 400;
+            c
+        };
+        let mci = run_coupled(&tgt, &q0, &base());
+        let mut refl_cfg = base();
+        refl_cfg.imh_share = 0.0;
+        let refl = run_coupled(&tgt, &q0, &refl_cfg);
+        let censored_mean_tau = |r: &super::CoupledResult| {
+            r.states
+                .iter()
+                .map(|s| s.tau.unwrap_or(s.t + 1) as f64)
+                .sum::<f64>()
+                / r.states.len().max(1) as f64
+        };
+        assert!(mci.complete(), "MCI censored {}", mci.n_censored);
+        assert!(
+            censored_mean_tau(&mci) < censored_mean_tau(&refl),
+            "MCI tau {} vs reflection tau {}",
+            censored_mean_tau(&mci),
+            censored_mean_tau(&refl)
+        );
+        // Telescoping unbiasedness on the bimodal target (true mean 0) survives the
+        // MCI share: every pair met, so H_{k:m} is exactly unbiased.
+        assert!(
+            mci.mean[0].abs() < 5.0 * mci.mean_se[0] + 0.1,
+            "mean {} se {}",
+            mci.mean[0],
+            mci.mean_se[0]
+        );
+        assert!(
+            (mci.second_moment[0] - 10.0).abs() < 5.0 * mci.mean_se[0] * 10.0 + 1.0,
+            "E[x^2] {} (true 10)",
+            mci.second_moment[0]
+        );
     }
 }

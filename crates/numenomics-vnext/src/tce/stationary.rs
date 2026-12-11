@@ -54,7 +54,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::VNextError;
 use crate::laws::{StationaryKernel, target_rhat};
-use crate::num::{bulk_ess, nested_rhat, normalize_log_weights, split_rhat, van_der_corput};
+use crate::num::{
+    bulk_ess, logsumexp, nested_rhat, normalize_log_weights, split_rhat, van_der_corput,
+};
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target, TargetEvaluator};
@@ -150,6 +152,74 @@ fn basin_responsibilities(basins: &[(&GaussianProposal, f64)], x: &[f64]) -> Opt
     Some(normalize_log_weights(&lj))
 }
 
+/// `ln g(r)` for Barker's balancing function `g(r) = r / (1 + r)`, stably evaluated
+/// from `ln r` (no overflow in either tail). `g` satisfies `g(r) = r * g(1 / r)`
+/// (Lean `CascadeVNext.Phase3MciBarker`, L3).
+fn barker_g_log(log_r: f64) -> f64 {
+    if log_r >= 0.0 {
+        -(-log_r).exp().ln_1p()
+    } else {
+        log_r - log_r.exp().ln_1p()
+    }
+}
+
+/// `ln pi_hat(x)` of the basin-mixture surrogate `pi_hat = sum_k w_k N_k` (zero target
+/// evaluations; non-positive or non-finite weights contribute `-inf`).
+fn log_basin_mixture(basins: &[(&GaussianProposal, f64)], x: &[f64]) -> f64 {
+    let terms: Vec<f64> = basins
+        .iter()
+        .map(|(g, w)| {
+            if *w > 0.0 && w.is_finite() {
+                w.ln() + g.log_prob(x)
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
+        .collect();
+    logsumexp(&terms)
+}
+
+/// Locally-balanced informed target-mode distribution for the affine teleport:
+/// `p(j | i, x) ∝ g(pi_hat(y_ij) |det L_j| / (pi_hat(x) |det L_i|))` over `j != i`,
+/// with `y_ij` the affine transport of `x` into basin `j` and `g(r) = r / (1 + r)`
+/// Barker's balancing function. Uses only Gaussian surrogate evaluations (zero target
+/// evals); the exact forward/reverse probabilities enter the MH ratio in
+/// [`affine_mode_teleport_step`], so the step is `pi`-invariant for this proposal
+/// whatever the surrogate quality. Falls back to the weight-proportional
+/// [`target_mode_dist`] when every informed score is degenerate.
+fn informed_target_mode_dist(
+    basins: &[(&GaussianProposal, f64)],
+    src: usize,
+    x: &[f64],
+) -> Vec<f64> {
+    let k = basins.len();
+    let lx = log_basin_mixture(basins, x);
+    let mut lw = vec![f64::NEG_INFINITY; k];
+    if lx.is_finite() {
+        let whitened = basins[src].0.whiten(x);
+        for (j, (gj, _)) in basins.iter().enumerate() {
+            if j == src {
+                continue;
+            }
+            let y = gj.unwhiten(&whitened);
+            if y.iter().any(|v| !v.is_finite()) {
+                continue;
+            }
+            let ly = log_basin_mixture(basins, &y);
+            if !ly.is_finite() {
+                continue;
+            }
+            let log_r = ly - lx + gj.log_det_half() - basins[src].0.log_det_half();
+            lw[j] = barker_g_log(log_r);
+        }
+    }
+    if lw.iter().any(|v| v.is_finite()) {
+        normalize_log_weights(&lw)
+    } else {
+        target_mode_dist(basins, src)
+    }
+}
+
 fn target_mode_dist(basins: &[(&GaussianProposal, f64)], skip: usize) -> Vec<f64> {
     let k = basins.len();
     let mut w: Vec<f64> = basins
@@ -181,11 +251,17 @@ fn target_mode_dist(basins: &[(&GaussianProposal, f64)], skip: usize) -> Vec<f64
 /// across discovered basin Gaussians `{(c_k, L_k, w_k)}` (`k >= 2`):
 ///
 /// 1. Draw source mode `i ~ q(. | x)` from the basin responsibilities at `x`.
-/// 2. Draw a distinct target mode `j != i` with probability `p(j | i)` proportional to `w_j`.
+/// 2. Draw a distinct target mode `j != i` from the locally-balanced informed law
+///    [`informed_target_mode_dist`]: `p(j | i, x) ∝ g(pi_hat(y_ij) |det L_j| /
+///    (pi_hat(x) |det L_i|))` with Barker's `g(r) = r / (1 + r)` and the basin-mixture
+///    surrogate `pi_hat` — zero target evaluations. (Degenerate scores fall back to
+///    `p(j | i) ∝ w_j`.)
 /// 3. Apply the affine involution `y = c_j + L_j L_i^{-1} (x - c_i)` with exact Jacobian
 ///    `|det L_j| / |det L_i|`.
 /// 4. Accept with exact MH probability
-///    `min(1, [pi(y) |det L_j| q(j | y) p(i | j)] / [pi(x) |det L_i| q(i | x) p(j | i)])`.
+///    `min(1, [pi(y) |det L_j| q(j | y) p(i | j, y)] / [pi(x) |det L_i| q(i | x) p(j | i, x)])`,
+///    carrying the exact forward/reverse informed-choice log-ratio, so the choice law
+///    being state-dependent costs no exactness (Lean L3 detailed balance).
 ///
 /// Because `T_{j -> i}(T_{i -> j}(x)) = x`, detailed balance holds for every `(i, j)` pair,
 /// leaving `pi` exactly invariant even when modes have vastly different scales. Costs one
@@ -209,7 +285,7 @@ pub fn affine_mode_teleport_step(
         return false;
     };
     let i = sampling::categorical(rng, &resp_x);
-    let p_fwd = target_mode_dist(basins, i);
+    let p_fwd = informed_target_mode_dist(basins, i, theta);
     let j = sampling::categorical(rng, &p_fwd);
     let u = rng.uniform_f64();
     if i == j
@@ -230,7 +306,7 @@ pub fn affine_mode_teleport_step(
     let Some(resp_y) = basin_responsibilities(basins, &y) else {
         return false;
     };
-    let p_rev_i = target_mode_dist(basins, j)[i];
+    let p_rev_i = informed_target_mode_dist(basins, j, &y)[i];
     if !(resp_y[j] > 0.0 && resp_y[j].is_finite() && p_rev_i > 0.0 && p_rev_i.is_finite()) {
         return false;
     }
@@ -1960,6 +2036,142 @@ mod tests {
             switches as f64 > 0.25 * nf,
             "expected frequent cross-mode jumps, got {switches}"
         );
+    }
+
+    #[test]
+    fn informed_target_mode_dist_is_barker_locally_balanced() {
+        use super::{barker_g_log, informed_target_mode_dist};
+        // Barker scaling identity in log form: g(r) = r * g(1/r).
+        for log_r in [-3.0_f64, -0.7, 0.0, 0.4, 2.5] {
+            let lhs = barker_g_log(log_r).exp();
+            let rhs = log_r.exp() * barker_g_log(-log_r).exp();
+            assert!(
+                (lhs - rhs).abs() < 1e-12,
+                "g scaling at {log_r}: {lhs} vs {rhs}"
+            );
+        }
+        // Three basins, unequal weights/scales; x at basin 0's centre transports to
+        // each other centre, where pi_hat is dominated by that basin's own peak.
+        let basins3: Vec<(GaussianProposal, f64)> = vec![
+            (GaussianProposal::isotropic(vec![-4.0], 0.3), 0.2),
+            (GaussianProposal::isotropic(vec![0.0], 1.0), 0.3),
+            (GaussianProposal::isotropic(vec![5.0], 2.0), 0.5),
+        ];
+        let refs: Vec<(&GaussianProposal, f64)> = basins3.iter().map(|(g, w)| (g, *w)).collect();
+        let x = [-4.0_f64];
+        let p = informed_target_mode_dist(&refs, 0, &x);
+        assert_eq!(p[0], 0.0);
+        assert!((p.iter().sum::<f64>() - 1.0).abs() < 1e-12, "{p:?}");
+        // Independent recomputation of g(r_j) ordering: pi_hat(c_j)/sd_j peaks give
+        // r_1 = pi_hat(0)*1/(pi_hat(-4)*0.3), r_2 = pi_hat(5)*2/(pi_hat(-4)*0.3).
+        let pi_hat = |z: f64| {
+            logsumexp(
+                &refs
+                    .iter()
+                    .map(|(g, w)| w.ln() + g.log_prob(&[z]))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let r = |j: usize, sdj: f64| {
+            (pi_hat(refs[j].0.mean[0]) + sdj.ln() - pi_hat(-4.0) - refs[0].0.log_det_half()).exp()
+        };
+        let (r1, r2) = (r(1, 1.0), r(2, 2.0));
+        assert_eq!(p[1] > p[2], r1 > r2, "r1 {r1} r2 {r2} p {p:?}");
+        assert_eq!(p[1] < p[2], r1 < r2, "r1 {r1} r2 {r2} p {p:?}");
+    }
+
+    #[test]
+    fn barker_teleport_preserves_pi_on_asymmetric_three_basin_target() {
+        use crate::num::{logsumexp, mean};
+        use crate::target::FnTarget;
+        // 1D three-basin mixture, w = (0.2, 0.3, 0.5), scales (0.3, 1, 2),
+        // centres (-4, 0, 5); the teleport surrogate pi_hat equals pi exactly, but
+        // the informed choice law is genuinely x-dependent (source/target dependent).
+        let (mus, sds, ws) = (
+            [-4.0_f64, 0.0, 5.0],
+            [0.3_f64, 1.0, 2.0],
+            [0.2_f64, 0.3, 0.5],
+        );
+        let terms = |x: &[f64]| {
+            (0..3)
+                .map(|k| ws[k].ln() + GaussianProposal::isotropic(vec![mus[k]], sds[k]).log_prob(x))
+                .collect::<Vec<_>>()
+        };
+        let t = FnTarget::new(
+            1,
+            move |x: &[f64]| logsumexp(&terms(x)),
+            move |x: &[f64], g: &mut [f64]| {
+                let ts = terms(x);
+                let l = logsumexp(&ts);
+                g[0] = (0..3)
+                    .map(|k| (ts[k] - l).exp() * -(x[0] - mus[k]) / (sds[k] * sds[k]))
+                    .sum();
+                l
+            },
+        );
+        let q = MixtureProposal::new(
+            vec![
+                Box::new(GaussianProposal::isotropic(vec![mus[0]], sds[0])),
+                Box::new(GaussianProposal::isotropic(vec![mus[1]], sds[1])),
+                Box::new(GaussianProposal::isotropic(vec![mus[2]], sds[2])),
+            ],
+            &ws,
+        )
+        .unwrap();
+        let basins = q.basin_charts();
+        assert_eq!(basins.len(), 3);
+
+        let n = 8_000u64;
+        let mut xs = Vec::with_capacity(n as usize);
+        let mut resp_sum = [0.0_f64; 3];
+        let mut accepted = 0usize;
+        for i in 0..n {
+            let mut r = sampling::stream(31, PhaseDomain::Production, i, StreamTag::Proposal, 0);
+            let u = r.uniform_f64();
+            let k = if u < ws[0] {
+                0
+            } else if u < ws[0] + ws[1] {
+                1
+            } else {
+                2
+            };
+            let mut x = vec![mus[k] + sds[k] * r.normal_f64()];
+            let mut g = vec![0.0; 1];
+            let mut lp = t.log_density_grad(&x, &mut g);
+            for _ in 0..4 {
+                accepted += usize::from(affine_mode_teleport_step(
+                    &t, &basins, &mut x, &mut lp, &mut g, &mut r,
+                ));
+            }
+            assert!((lp - t.log_density(&x)).abs() < 1e-11);
+            // Rao-Blackwellized basin mass: E_pi[resp_k(X)] = w_k exactly.
+            let ts = terms(&x);
+            let l = logsumexp(&ts);
+            for k in 0..3 {
+                resp_sum[k] += (ts[k] - l).exp();
+            }
+            xs.push(x[0]);
+        }
+        let nf = n as f64;
+        for (k, &wk) in ws.iter().enumerate() {
+            let frac = resp_sum[k] / nf;
+            let se = (wk * (1.0 - wk) / nf).sqrt();
+            assert!(
+                (frac - wk).abs() < 6.0 * se + 0.01,
+                "basin {k} mass {frac} vs {wk} (se {se})"
+            );
+        }
+        let true_mean: f64 = (0..3).map(|k| ws[k] * mus[k]).sum();
+        let true_e2: f64 = (0..3)
+            .map(|k| ws[k] * (sds[k] * sds[k] + mus[k] * mus[k]))
+            .sum();
+        let true_var = true_e2 - true_mean * true_mean;
+        assert!(
+            (mean(&xs) - true_mean).abs() < 6.0 * (true_var / nf).sqrt(),
+            "mean {} vs {true_mean}",
+            mean(&xs)
+        );
+        assert!(accepted as f64 > 0.1 * 4.0 * nf, "teleports should fire");
     }
 
     #[test]

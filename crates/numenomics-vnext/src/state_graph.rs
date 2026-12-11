@@ -54,10 +54,47 @@ impl MbarSolution {
 /// concatenated); `counts[k]` is the number of samples drawn from state `k`. The gauge is
 /// `ln Z_0 = log_z0` (pass the known log-normalizer of state 0, or `0` for ratios).
 ///
+/// The Newton solver is fused and allocation-free after one `n x K` weight buffer:
+/// weights and the dual objective are recomputed in place with streaming log-sum-exp
+/// (no per-sample `Vec` per iteration or line-search trial), and iteration stops when
+/// the Newton decrement `lambda^2 = grad^T H^{-1} grad` certifies the objective gap
+/// `lambda^2 / 2 <= gap_tol` (see [`mbar_with_gap_tol`]).
+///
 /// # Errors
 /// Returns [`VNextError::InvalidInput`] on shape errors and [`VNextError::Numerical`] if the
 /// Newton iteration fails to converge (disconnected states with zero overlap).
 pub fn mbar(log_q: &[Vec<f64>], counts: &[usize], log_z0: f64) -> Result<MbarSolution, VNextError> {
+    mbar_with_gap_tol(log_q, counts, log_z0, f64::EPSILON)
+}
+
+/// [`mbar`] with an explicit objective-gap tolerance for the Newton-decrement
+/// stopping rule `lambda^2 / 2 <= gap_tol`. Contract callers pass half their
+/// `ln Z` variance budget, `alpha * eps^2 / 2` (half the budget for optimisation
+/// error, half for statistics); the default [`mbar`] tolerance is unit roundoff.
+///
+/// # Errors
+/// Returns [`VNextError::InvalidInput`] on shape errors, a negative/non-finite
+/// `gap_tol`, or [`VNextError::Numerical`] on non-convergence.
+pub fn mbar_with_gap_tol(
+    log_q: &[Vec<f64>],
+    counts: &[usize],
+    log_z0: f64,
+    gap_tol: f64,
+) -> Result<MbarSolution, VNextError> {
+    if !(gap_tol.is_finite() && gap_tol >= 0.0) {
+        return Err(VNextError::InvalidInput(
+            "mbar: gap tolerance must be finite and nonnegative".into(),
+        ));
+    }
+    mbar_inner(log_q, counts, log_z0, gap_tol)
+}
+
+fn mbar_inner(
+    log_q: &[Vec<f64>],
+    counts: &[usize],
+    log_z0: f64,
+    gap_tol: f64,
+) -> Result<MbarSolution, VNextError> {
     let k = log_q.len();
     if k == 0 || counts.len() != k {
         return Err(VNextError::InvalidInput(
@@ -74,31 +111,45 @@ pub fn mbar(log_q: &[Vec<f64>], counts: &[usize], log_z0: f64) -> Result<MbarSol
     let ln_nk: Vec<f64> = nk.iter().map(|&c| c.ln()).collect();
     // g_k = -ln Z_k (gauge g_0 = -log_z0); initialize from one self-consistent sweep.
     let mut g = vec![0.0; k];
-    let weights = |g: &[f64]| -> Vec<Vec<f64>> {
-        // W[n][k] = exp(g_k + u_kn) / sum_j N_j exp(g_j + u_jn)
-        (0..n)
-            .map(|s| {
-                let terms: Vec<f64> = (0..k)
-                    .map(|j| {
-                        if counts[j] == 0 {
-                            f64::NEG_INFINITY
-                        } else {
-                            ln_nk[j] + g[j] + log_q[j][s]
-                        }
-                    })
-                    .collect();
-                let den = logsumexp(&terms);
-                (0..k).map(|j| (g[j] + log_q[j][s] - den).exp()).collect()
-            })
-            .collect()
+    // One reused SoA weight buffer `W[s * k + j]`, refilled in place (S4): the fused
+    // log-sum-exp streams over states without allocating per-sample term vectors.
+    let mut wbuf = vec![0.0_f64; n * k];
+    let fill_weights = |g: &[f64], w: &mut [f64]| {
+        for s in 0..n {
+            let mut mx = f64::NEG_INFINITY;
+            for j in 0..k {
+                if counts[j] > 0 {
+                    mx = mx.max(ln_nk[j] + g[j] + log_q[j][s]);
+                }
+            }
+            let mut sum = 0.0_f64;
+            for j in 0..k {
+                if counts[j] > 0 {
+                    sum += (ln_nk[j] + g[j] + log_q[j][s] - mx).exp();
+                }
+            }
+            let den = mx + sum.ln();
+            for j in 0..k {
+                w[s * k + j] = (g[j] + log_q[j][s] - den).exp();
+            }
+        }
+    };
+    let col_sums = |w: &[f64]| -> Vec<f64> {
+        let mut col = vec![0.0_f64; k];
+        for s in 0..n {
+            for j in 0..k {
+                col[j] += w[s * k + j];
+            }
+        }
+        col
     };
     // Self-consistent warm start (two sweeps).
     for _ in 0..2 {
-        let w = weights(&g);
+        fill_weights(&g, &mut wbuf);
+        let col = col_sums(&wbuf);
         for i in 0..k {
-            let s: f64 = w.iter().map(|r| r[i]).sum();
-            if s > 0.0 {
-                g[i] -= s.ln();
+            if col[i] > 0.0 {
+                g[i] -= col[i].ln();
             }
         }
         let shift = g[0];
@@ -109,29 +160,33 @@ pub fn mbar(log_q: &[Vec<f64>], counts: &[usize], log_z0: f64) -> Result<MbarSol
     let objective = |g: &[f64]| -> f64 {
         let mut f = 0.0;
         for s in 0..n {
-            let terms: Vec<f64> = (0..k)
-                .map(|j| {
-                    if counts[j] == 0 {
-                        f64::NEG_INFINITY
-                    } else {
-                        ln_nk[j] + g[j] + log_q[j][s]
-                    }
-                })
-                .collect();
-            f += logsumexp(&terms);
+            let mut mx = f64::NEG_INFINITY;
+            for j in 0..k {
+                if counts[j] > 0 {
+                    mx = mx.max(ln_nk[j] + g[j] + log_q[j][s]);
+                }
+            }
+            let mut sum = 0.0_f64;
+            for j in 0..k {
+                if counts[j] > 0 {
+                    sum += (ln_nk[j] + g[j] + log_q[j][s] - mx).exp();
+                }
+            }
+            f += mx + sum.ln();
         }
         f - (0..k).map(|j| nk[j] * g[j]).sum::<f64>()
     };
     let mut iterations = 0;
     let mut residual = f64::INFINITY;
+    let mut decrement_converged = false;
     // Gauge: the first sampled state; unsampled states do not enter the dual objective and
     // are recovered afterwards from the self-consistent formula.
     let free: Vec<usize> = (0..k).filter(|&j| counts[j] > 0).skip(1).collect();
     let m = free.len();
     for it in 0..200 {
         iterations = it + 1;
-        let w = weights(&g);
-        let col: Vec<f64> = (0..k).map(|j| w.iter().map(|r| r[j]).sum()).collect();
+        fill_weights(&g, &mut wbuf);
+        let col = col_sums(&wbuf);
         let grad: Vec<f64> = (0..k).map(|j| nk[j] * col[j] - nk[j]).collect();
         residual = (0..k)
             .map(|j| (grad[j] / nk[j].max(1.0)).abs())
@@ -143,12 +198,28 @@ pub fn mbar(log_q: &[Vec<f64>], counts: &[usize], log_z0: f64) -> Result<MbarSol
         let mut h = vec![0.0; m * m];
         for (a, &fa) in free.iter().enumerate() {
             for (b, &fb) in free.iter().enumerate() {
-                let cross: f64 = w.iter().map(|r| r[fa] * r[fb]).sum::<f64>() * nk[fa] * nk[fb];
+                let cross: f64 = (0..n)
+                    .map(|s| wbuf[s * k + fa] * wbuf[s * k + fb])
+                    .sum::<f64>()
+                    * nk[fa]
+                    * nk[fb];
                 h[a * m + b] = if a == b { nk[fa] * col[fa] } else { 0.0 } - cross;
             }
         }
         let rhs: Vec<f64> = free.iter().map(|&fa| -grad[fa]).collect();
         let step = linalg::spd_solve_or_pinv(&h, m, &rhs);
+        // Newton decrement lambda^2 = grad^T H^{-1} grad = -grad_free . step bounds
+        // the remaining objective gap by ~lambda^2 / 2 (Boyd & Vandenberghe): stop
+        // when that bound meets the gap tolerance, regardless of the residual scale.
+        let decrement2: f64 = free
+            .iter()
+            .zip(&step)
+            .map(|(&fa, &st)| -grad[fa] * st)
+            .sum();
+        if decrement2.is_finite() && decrement2 >= 0.0 && 0.5 * decrement2 <= gap_tol {
+            decrement_converged = true;
+            break;
+        }
         let f0 = objective(&g);
         let mut t = 1.0;
         let mut accepted = false;
@@ -169,15 +240,16 @@ pub fn mbar(log_q: &[Vec<f64>], counts: &[usize], log_z0: f64) -> Result<MbarSol
             break;
         }
     }
-    if !(residual < 1e-6) {
+    if !(residual < 1e-6) && !decrement_converged {
         return Err(VNextError::Numerical(format!(
             "mbar did not converge (residual {residual:.3e}); states may have no overlap"
         )));
     }
     {
-        let w = weights(&g);
+        fill_weights(&g, &mut wbuf);
+        let col = col_sums(&wbuf);
         for i in (0..k).filter(|&j| counts[j] == 0) {
-            let s: f64 = w.iter().map(|r| r[i]).sum();
+            let s = col[i];
             if !(s.is_finite() && s > 0.0) {
                 return Err(VNextError::Numerical(format!(
                     "mbar unsampled state {i} has non-positive overlap weight sum ({s:.3e})"
@@ -192,12 +264,12 @@ pub fn mbar(log_q: &[Vec<f64>], counts: &[usize], log_z0: f64) -> Result<MbarSol
     }
     let log_z: Vec<f64> = g.iter().map(|&gi| -gi + log_z0).collect();
     // Asymptotic covariance Theta = W^T (I - W N W^T)^+ W via the K x K eigensystem of W^T W.
-    let w = weights(&g);
+    fill_weights(&g, &mut wbuf);
     let mut wtw = vec![0.0; k * k];
-    for r in &w {
+    for s in 0..n {
         for a in 0..k {
             for b in 0..k {
-                wtw[a * k + b] += r[a] * r[b];
+                wtw[a * k + b] += wbuf[s * k + a] * wbuf[s * k + b];
             }
         }
     }
@@ -248,13 +320,22 @@ pub fn mbar_state_weights(
 ) -> Vec<f64> {
     let k = log_q.len();
     let n = log_q[0].len();
+    // Streaming log-sum-exp over sampled states (no per-sample allocation).
     let lw: Vec<f64> = (0..n)
         .map(|s| {
-            let terms: Vec<f64> = (0..k)
-                .filter(|&j| counts[j] > 0)
-                .map(|j| (counts[j] as f64).ln() - sol.log_z[j] + log_q[j][s])
-                .collect();
-            log_q[i][s] - logsumexp(&terms)
+            let mut mx = f64::NEG_INFINITY;
+            for j in 0..k {
+                if counts[j] > 0 {
+                    mx = mx.max((counts[j] as f64).ln() - sol.log_z[j] + log_q[j][s]);
+                }
+            }
+            let mut sum = 0.0_f64;
+            for j in 0..k {
+                if counts[j] > 0 {
+                    sum += ((counts[j] as f64).ln() - sol.log_z[j] + log_q[j][s] - mx).exp();
+                }
+            }
+            log_q[i][s] - (mx + sum.ln())
         })
         .collect();
     crate::num::normalize_log_weights(&lw)
@@ -480,5 +561,48 @@ impl StateGraph {
             standardized_residuals: std_res,
             components,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::float_cmp)]
+mod tests {
+    use super::{mbar, mbar_with_gap_tol};
+
+    /// S4: fused MBAR recovers identical-state ratios exactly, and the
+    /// Newton-decrement gap tolerance (`alpha * eps^2 / 2` contract form) stops at
+    /// a solution agreeing with the tight-residual solve.
+    #[test]
+    fn mbar_fused_solve_and_gap_tolerance() {
+        // Two states: ln q0 = -x^2/2, ln q1 = -(x-1)^2/2 - ln 2 (unnormalized
+        // scales chosen so Z1/Z0 = 2 * sqrt(2 pi) / sqrt(2 pi) = 2 in the pooled
+        // deterministic sample below only approximately; the exact check is the
+        // tol-vs-tight agreement plus the identical-rows identity).
+        let xs: Vec<f64> = (0..200)
+            .map(|i| -3.0 + 6.0 * f64::from(i) / 199.0)
+            .collect();
+        let lq0: Vec<f64> = xs.iter().map(|x| -0.5 * x * x).collect();
+        let lq1: Vec<f64> = xs
+            .iter()
+            .map(|x| -0.5 * (x - 1.0) * (x - 1.0) - 2.0_f64.ln())
+            .collect();
+        let counts = [100usize, 100];
+        let tight = mbar(&[lq0.clone(), lq1.clone()], &counts, 0.0).unwrap();
+        let tol = 0.05_f64.powi(2) * 0.05 / 2.0; // alpha * eps^2 / 2 with alpha = eps = 0.05
+        let loose = mbar_with_gap_tol(&[lq0.clone(), lq1.clone()], &counts, 0.0, tol).unwrap();
+        for j in 0..2 {
+            assert!(
+                (tight.log_z[j] - loose.log_z[j]).abs() < 0.05,
+                "state {j}: tight {} vs gap-tol {}",
+                tight.log_z[j],
+                loose.log_z[j]
+            );
+        }
+        assert!(loose.iterations <= tight.iterations + 1);
+        // Identical rows: log-ratio exactly the gauge difference.
+        let same = mbar(&[lq0.clone(), lq0.clone()], &counts, 0.0).unwrap();
+        assert!((same.log_z[1] - same.log_z[0]).abs() < 1e-9);
+        assert!(mbar_with_gap_tol(&[lq1], &counts[..1], 0.0, -1.0).is_err());
+        assert!(mbar_with_gap_tol(&[lq0], &counts[..1], 0.0, f64::NAN).is_err());
     }
 }

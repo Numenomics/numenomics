@@ -819,6 +819,242 @@ pub(crate) fn moments_agree(
     alpha: f64,
     seed: u64,
 ) -> bool {
+    // Blocked-Gram path (S2): the four packed pair accumulators hold `2 d (d - 1)`
+    // doubles against `2 n d` standardized entries, so the blocked path is used iff
+    // its accumulator memory does not exceed the data it replaces (`d - 1 <= n`);
+    // otherwise the dense reference below runs unchanged. Both paths evaluate the
+    // same conjunction in the same order with the same per-pair summation order, so
+    // verdicts are bitwise identical; only memory traffic differs (each row is loaded
+    // once per pass instead of once per pair).
+    let d = a.first().map_or(0, Vec::len);
+    if d == 0 || a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if d - 1 > a.len().max(b.len()) {
+        return moments_agree_dense(a, n_a, b, n_b, alpha, seed);
+    }
+    moments_agree_blocked(a, n_a, b, n_b, alpha, seed)
+}
+
+/// Blocked-Gram `moments_agree`: all block statistics (coordinate moments, packed
+/// pair Gram sums in two passes, RFF dots) are accumulated in cache-blocked row
+/// passes over row-major standardized data with zero per-test allocation, then the
+/// Bonferroni tests run over the precomputed arrays.
+fn moments_agree_blocked(
+    a: &[Vec<f64>],
+    n_a_in: f64,
+    b: &[Vec<f64>],
+    n_b_in: f64,
+    alpha: f64,
+    seed: u64,
+) -> bool {
+    let d = a.first().map_or(0, Vec::len);
+    let (na, nb) = (a.len(), b.len());
+    let size = |n: f64, len: usize| {
+        if n.is_finite() && n >= 1.0 {
+            n
+        } else {
+            len as f64
+        }
+    };
+    let (n_a, n_b) = (size(n_a_in, na), size(n_b_in, nb));
+
+    // Packed pair index for (i, j), i < j, in lexicographic order:
+    // `pair_base[i] + (j - i - 1)` with `pair_base[i] = i (2d - i - 1) / 2`.
+    let pair_idx = |i: usize, j: usize| i * (2 * d - i - 1) / 2 + (j - i - 1);
+    let pair_base: Vec<usize> = (0..d).map(|i| i * (2 * d - i - 1) / 2).collect();
+    let n_pairs = d * d.saturating_sub(1) / 2;
+
+    // Standardize into row-major buffers; collect raw coordinate 1st/2nd moment
+    // statistics (two-pass, ascending order — identical to the dense reference).
+    let mut za = vec![0.0_f64; na * d];
+    let mut zb = vec![0.0_f64; nb * d];
+    let (mut m1a, mut v1a, mut m2a, mut v2a) = (
+        vec![0.0_f64; d],
+        vec![0.0_f64; d],
+        vec![0.0_f64; d],
+        vec![0.0_f64; d],
+    );
+    let (mut m1b, mut v1b, mut m2b, mut v2b) = (
+        vec![0.0_f64; d],
+        vec![0.0_f64; d],
+        vec![0.0_f64; d],
+        vec![0.0_f64; d],
+    );
+    let coord_stats = |col: &[f64]| -> (f64, f64, f64, f64) {
+        let n = col.len();
+        let m1 = mean(col);
+        let v1 = variance(col);
+        let m2 = col.iter().map(|v| v * v).sum::<f64>() / n as f64;
+        let v2 = if n < 2 {
+            0.0
+        } else {
+            col.iter()
+                .map(|v| {
+                    let dd = v * v - m2;
+                    dd * dd
+                })
+                .sum::<f64>()
+                / (n - 1) as f64
+        };
+        (m1, v1, m2, v2)
+    };
+    for j in 0..d {
+        let col_a: Vec<f64> = a.iter().map(|x| x[j]).collect();
+        let (m, var_a) = (mean(&col_a), variance(&col_a));
+        let sd = var_a.sqrt();
+        let inv = if sd > 1e-12 { 1.0 / sd } else { 1.0 };
+        let (am1, av1, am2, av2) = coord_stats(&col_a);
+        (m1a[j], v1a[j], m2a[j], v2a[j]) = (am1, av1, am2, av2);
+        for (t, v) in col_a.iter().enumerate() {
+            za[t * d + j] = (v - m) * inv;
+        }
+        let col_b: Vec<f64> = b.iter().map(|x| x[j]).collect();
+        let (bm1, bv1, bm2, bv2) = coord_stats(&col_b);
+        (m1b[j], v1b[j], m2b[j], v2b[j]) = (bm1, bv1, bm2, bv2);
+        for (t, v) in col_b.iter().enumerate() {
+            zb[t * d + j] = (v - m) * inv;
+        }
+    }
+
+    let n_rff = 16usize;
+    let n_tests = (2 * d + n_pairs + 2 * n_rff).max(1);
+    let z = norm_quantile(1.0 - alpha / (2.0 * n_tests as f64));
+    let within = |ma: f64, mb: f64, va: f64, vb: f64| {
+        let v = va.max(vb);
+        (ma - mb).abs() <= z * (v / n_a + v / n_b).sqrt()
+    };
+
+    // 1. Coordinate-wise 1st and 2nd moments.
+    for j in 0..d {
+        if !within(m1a[j], m1b[j], v1a[j], v1b[j]) || !within(m2a[j], m2b[j], v2a[j], v2b[j]) {
+            return false;
+        }
+    }
+
+    // 2. Pairwise standardized cross-products: two blocked Gram passes. Per-pair
+    // accumulators are updated in ascending row order in both passes, exactly as
+    // `cross_product_mean_var` sums the dense columns.
+    let gram_pass = |zmat: &[f64], n: usize, means: Option<&[f64]>| -> Vec<f64> {
+        let mut acc = vec![0.0_f64; n_pairs];
+        let mut row_off = 0usize;
+        for _ in 0..n {
+            let row = &zmat[row_off..row_off + d];
+            row_off += d;
+            for i in 0..d {
+                let zi = row[i];
+                let mut idx = pair_base[i];
+                match means {
+                    None => {
+                        for j in (i + 1)..d {
+                            acc[idx] += zi * row[j];
+                            idx += 1;
+                        }
+                    }
+                    Some(ms) => {
+                        for j in (i + 1)..d {
+                            let dd = zi * row[j] - ms[idx];
+                            acc[idx] += dd * dd;
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+        acc
+    };
+    let (sa, sb) = (gram_pass(&za, na, None), gram_pass(&zb, nb, None));
+    let means_of = |s: &[f64], n: usize| -> Vec<f64> { s.iter().map(|v| v / n as f64).collect() };
+    let (ma, mb) = (means_of(&sa, na), means_of(&sb, nb));
+    let (da, db) = (gram_pass(&za, na, Some(&ma)), gram_pass(&zb, nb, Some(&mb)));
+    let var_of = |acc: f64, n: usize| {
+        if n > 1 { acc / (n - 1) as f64 } else { 0.0 }
+    };
+    for i in 0..d {
+        for j in (i + 1)..d {
+            let idx = pair_idx(i, j);
+            // Same comparison form as the dense reference (`>` rejection).
+            let v = var_of(da[idx], na).max(var_of(db[idx], nb));
+            if (ma[idx] - mb[idx]).abs() > z * (v / n_a + v / n_b).sqrt() {
+                return false;
+            }
+        }
+    }
+
+    // 3. Deterministic multi-scale RFF: all weights drawn first (same stream order),
+    // then every row's dots accumulated in one blocked pass per sample set.
+    let mut rng = sampling::stream(
+        seed,
+        PhaseDomain::Resampling,
+        0,
+        StreamTag::Fit,
+        0x5246_4631,
+    );
+    let scales = [0.5_f64, 1.0, 2.0];
+    let inv_sqrt_d = 1.0 / (d as f64).sqrt();
+    let mut wmat = vec![0.0_f64; n_rff * d];
+    for r in 0..n_rff {
+        let scale = scales[r % scales.len()] * inv_sqrt_d;
+        for j in 0..d {
+            wmat[r * d + j] = scale * rng.normal_f64();
+        }
+    }
+    let dots = |zmat: &[f64], n: usize| -> Vec<f64> {
+        let mut out = vec![0.0_f64; n_rff * n];
+        for t in 0..n {
+            let row = &zmat[t * d..(t + 1) * d];
+            for r in 0..n_rff {
+                let w = &wmat[r * d..(r + 1) * d];
+                out[r * n + t] = (0..d).map(|j| w[j] * row[j]).sum::<f64>();
+            }
+        }
+        out
+    };
+    let (dots_a, dots_b) = (dots(&za, na), dots(&zb, nb));
+    let feat_stats = |dots_r: &[f64], sin: bool| -> (f64, f64) {
+        let n = dots_r.len();
+        let apply = |v: f64| if sin { v.sin() } else { v.cos() };
+        let m = dots_r.iter().map(|&v| apply(v)).sum::<f64>() / n as f64;
+        let v = if n < 2 {
+            0.0
+        } else {
+            dots_r
+                .iter()
+                .map(|&x| {
+                    let dd = apply(x) - m;
+                    dd * dd
+                })
+                .sum::<f64>()
+                / (n - 1) as f64
+        };
+        (m, v)
+    };
+    for r in 0..n_rff {
+        let (mca, vca) = feat_stats(&dots_a[r * na..(r + 1) * na], false);
+        let (mcb, vcb) = feat_stats(&dots_b[r * nb..(r + 1) * nb], false);
+        if !within(mca, mcb, vca, vcb) {
+            return false;
+        }
+        let (msa, vsa) = feat_stats(&dots_a[r * na..(r + 1) * na], true);
+        let (msb, vsb) = feat_stats(&dots_b[r * nb..(r + 1) * nb], true);
+        if !within(msa, msb, vsa, vsb) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Dense reference implementation of [`moments_agree`] (retained for the
+/// memory-gated fallback and as the bitwise verdict reference in tests).
+fn moments_agree_dense(
+    a: &[Vec<f64>],
+    n_a: f64,
+    b: &[Vec<f64>],
+    n_b: f64,
+    alpha: f64,
+    seed: u64,
+) -> bool {
     let d = a.first().map_or(0, Vec::len);
     if d == 0 || a.is_empty() || b.is_empty() {
         return false;
@@ -2010,6 +2246,59 @@ mod tests {
         let a = make(200, 0.0);
         assert!(moments_agree(&a, 200.0, &make(200, 1e-11), 200.0, 0.05, 34));
         assert!(!moments_agree(&a, 200.0, &make(200, 1e-8), 200.0, 0.05, 34));
+    }
+
+    /// S2: blocked-Gram `moments_agree` is verdict-identical to the dense reference
+    /// at `d = 64, 128` (same per-pair summation order) and strictly faster.
+    #[test]
+    fn moments_agree_blocked_matches_dense_and_is_faster() {
+        use super::moments_agree_dense;
+        // Deterministic pseudo-data: smooth per-coordinate mixes + a shared factor.
+        let make = |n: usize, d: usize, coord_shift: f64, drop_cross: bool| -> Vec<Vec<f64>> {
+            (0..n)
+                .map(|t| {
+                    let f = ((t * 7919 + 13) % 997) as f64 / 331.0 - 1.5;
+                    (0..d)
+                        .map(|j| {
+                            let base = ((t * 31 + j * 977) % 613) as f64 / 307.0 - 1.0;
+                            let cross = if drop_cross || j >= 2 { 0.0 } else { f };
+                            let shift = if j == 0 { coord_shift } else { 0.0 };
+                            base + cross + shift
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        for d in [64usize, 128] {
+            let n = 400;
+            let a = make(n, d, 0.0, false);
+            let variants = [
+                make(n, d, 0.0, false),
+                make(n, d, 0.35, false),
+                make(n, d, 0.0, true),
+            ];
+            for (vi, b) in variants.iter().enumerate() {
+                let blocked = moments_agree(&a, 200.0, b, 400.0, 0.05, 99);
+                let dense = moments_agree_dense(&a, 200.0, b, 400.0, 0.05, 99);
+                assert_eq!(blocked, dense, "d={d} variant={vi}");
+            }
+        }
+        // Speedup at the high-dimensional gate size the dispatcher actually calls.
+        let (n, d) = (2048usize, 128usize);
+        let a = make(n, d, 0.0, false);
+        let b = make(n, d, 0.0, false);
+        let t0 = std::time::Instant::now();
+        let dense = moments_agree_dense(&a, 2000.0, &b, 2000.0, 0.05, 99);
+        let t_dense = t0.elapsed();
+        let t0 = std::time::Instant::now();
+        let blocked = moments_agree(&a, 2000.0, &b, 2000.0, 0.05, 99);
+        let t_blocked = t0.elapsed();
+        assert_eq!(blocked, dense);
+        assert!(
+            t_blocked < t_dense,
+            "blocked {t_blocked:?} should beat dense {t_dense:?} at d={d}, n={n}"
+        );
+        eprintln!("S2 blocked-Gram: dense {t_dense:?} vs blocked {t_blocked:?} (d={d}, n={n})");
     }
 
     /// `#12` / `F-11`: the split pilot reweights the basins on half A, selects on fresh
