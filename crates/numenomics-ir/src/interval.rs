@@ -276,6 +276,9 @@ impl Interval {
 impl Add for Interval {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
+        if self.lo == 0.0 && self.hi == 0.0 && rhs.lo == 0.0 && rhs.hi == 0.0 {
+            return Self::point(0.0);
+        }
         Self::sanitize((self.lo + rhs.lo).next_down(), (self.hi + rhs.hi).next_up())
     }
 }
@@ -283,6 +286,9 @@ impl Add for Interval {
 impl Sub for Interval {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
+        if self.lo == 0.0 && self.hi == 0.0 && rhs.lo == 0.0 && rhs.hi == 0.0 {
+            return Self::point(0.0);
+        }
         Self::sanitize((self.lo - rhs.hi).next_down(), (self.hi - rhs.lo).next_up())
     }
 }
@@ -290,6 +296,9 @@ impl Sub for Interval {
 impl Mul for Interval {
     type Output = Self;
     fn mul(self, rhs: Self) -> Self {
+        if (self.lo == 0.0 && self.hi == 0.0) || (rhs.lo == 0.0 && rhs.hi == 0.0) {
+            return Self::point(0.0);
+        }
         let p = [
             bound_mul(self.lo, rhs.lo),
             bound_mul(self.lo, rhs.hi),
@@ -307,6 +316,9 @@ impl Div for Interval {
     fn div(self, rhs: Self) -> Self {
         if rhs.lo <= 0.0 && rhs.hi >= 0.0 {
             return Self::ENTIRE;
+        }
+        if self.lo == 0.0 && self.hi == 0.0 {
+            return Self::point(0.0);
         }
         let p = [
             self.lo / rhs.lo,
@@ -351,6 +363,9 @@ impl Real for Interval {
     }
     fn widen_abs(&self, eps: f64) -> Self {
         self.widen(eps)
+    }
+    fn sq(&self) -> Self {
+        self.square()
     }
     fn exp(&self) -> Self {
         self.monotone_inc(

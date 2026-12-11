@@ -140,10 +140,27 @@ impl ResidualEnclosureTarget for IrEnclosureTarget {
             hi: iv.hi,
         }))
     }
-    /// The IR has no sound bound on the posterior mass outside a box, so full-space
-    /// certification is never available from this adapter.
-    fn exterior_tail_upper_bound(&self, _lo: &[f64], _hi: &[f64]) -> Option<f64> {
-        None
+    /// Sound geometric-slab + exponential-tail-majorization upper bound on the exterior
+    /// integral mass `int_{R^d \ [lo, hi]} pi_tilde(z) dz` for 1–2D continuous graphs.
+    ///
+    /// Returns `None` when `d > 2`, discrete variables are present, any slab enclosure is
+    /// non-finite, or the uniform derivative bound on the infinite tail cannot certify
+    /// strictly negative log-density decay.
+    fn exterior_tail_upper_bound(&self, lo: &[f64], hi: &[f64]) -> Option<f64> {
+        let d = self.graph.dim();
+        if !(1..=2).contains(&d) || lo.len() != d || hi.len() != d || self.graph.n_discrete() > 0 {
+            return None;
+        }
+        for j in 0..d {
+            if !(lo[j].is_finite() && hi[j].is_finite() && lo[j] < hi[j]) {
+                return None;
+            }
+        }
+        match d {
+            1 => exterior_tail_1d(&self.graph, lo[0], hi[0]),
+            2 => exterior_tail_2d(&self.graph, [lo[0], lo[1]], [hi[0], hi[1]]),
+            _ => None,
+        }
     }
 }
 
@@ -2050,4 +2067,199 @@ mod tests {
         let val = tape_const_value(&tape, cur).expect("constant DAG evaluates");
         assert!((val - f64::from(1_i32 << 30)).abs() < 1e-6, "got {val}");
     }
+
+    #[test]
+    fn exterior_tail_upper_bound_bounds_1d_and_2d_gaussian_cores_soundly() {
+        // 1-D standard normal: exterior of [-2, 2] has exact mass 2 * Phi(-2) ~ 0.04550026.
+        let mut g1 = FactorGraph::new();
+        let x = g1.add_block("x", VarType::Continuous, &[], false).unwrap();
+        g1.add_factor("prior", FactorKind::StdNormal, &[g1.var(x, 0)])
+            .unwrap();
+        let t1 = IrEnclosureTarget::new(Arc::new(g1));
+        let u1 = t1
+            .exterior_tail_upper_bound(&[-2.0], &[2.0])
+            .expect("1D normal exterior bound");
+        let exact_1d = 0.045_500_263_896_358_4;
+        assert!(u1 >= exact_1d, "bound {u1} must majorize exact {exact_1d}");
+        assert!(u1 < 0.15, "bound {u1} should be reasonably tight");
+
+        // 2-D non-collapsible core: mu ~ N(0, 2), phi ~ N(0, 1.5), y ~ BernoulliLogit(mu).
+        let mut g2 = FactorGraph::new();
+        let mu = g2.add_block("mu", VarType::Continuous, &[], false).unwrap();
+        let phi = g2.add_block("phi", VarType::Continuous, &[], false).unwrap();
+        g2.add_factor(
+            "mu_prior",
+            FactorKind::Normal,
+            &[g2.var(mu, 0), Expr::c(0.0), Expr::c(2.0)],
+        )
+        .unwrap();
+        g2.add_factor(
+            "phi_prior",
+            FactorKind::Normal,
+            &[g2.var(phi, 0), Expr::c(0.0), Expr::c(1.5)],
+        )
+        .unwrap();
+        g2.add_factor(
+            "lik",
+            FactorKind::BernoulliLogit { y: true },
+            &[g2.var(mu, 0)],
+        )
+        .unwrap();
+        let g2 = Arc::new(g2);
+        let t2 = IrEnclosureTarget::new(Arc::clone(&g2));
+        let u2 = t2
+            .exterior_tail_upper_bound(&[-4.0, -3.0], &[4.0, 3.0])
+            .expect("2D Gaussian core exterior bound");
+        assert!(u2.is_finite() && u2 > 0.0, "got {u2}");
+
+        // Full-space T1 CertifiedCore now completes on this 2-D core!
+        let input = ModelInput::from_graph(&g2, 256 << 20).unwrap();
+        let c = UserContract {
+            target_tier: RequestedTier::T1,
+            certified_scope: CertifiedScope::FullSpace,
+            seed: 42,
+            ..UserContract::default()
+        };
+        let dec = dispatch(&input, &hw(), &c);
+        assert_eq!(dec.route, Route::CertifiedCore, "{dec:?}");
+        let out = infer(&input, &hw(), &c).unwrap();
+        assert!(out.is_completed(), "{out:?}");
+    }
+}
+
+const SLAB_DOUBLINGS: usize = 14;
+
+fn slab_axis_partition(lo: f64, hi: f64) -> (Vec<(i32, Interval)>, f64, f64) {
+    let w = ((hi - lo) * 0.25).max(0.25);
+    let mut parts = Vec::with_capacity(2 * SLAB_DOUBLINGS + 1);
+    let mut prev_l = lo;
+    let mut prev_r = hi;
+    for k in 1..=SLAB_DOUBLINGS {
+        let step = w * f64::from(1_u32 << (k - 1));
+        let next_l = prev_l - step;
+        let next_r = prev_r + step;
+        parts.push((-(k as i32), Interval { lo: next_l, hi: prev_l }));
+        parts.push((k as i32, Interval { lo: prev_r, hi: next_r }));
+        prev_l = next_l;
+        prev_r = next_r;
+    }
+    parts.push((0, Interval { lo, hi }));
+    (parts, prev_l, prev_r)
+}
+
+fn ray_decay_rate(graph: &FactorGraph, box_iv: &[Interval], axis: usize, right: bool) -> Option<f64> {
+    let jet = match graph.eval_box_axis_jet(box_iv, axis) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("eval_box_axis_jet err: {e:?}");
+            return None;
+        }
+    };
+    let rate = if right { -jet.d.hi } else { jet.d.lo };
+    if !(rate.is_finite() && rate > 0.0) {
+        eprintln!("ray_decay_rate non-pos: rate={rate} jet.d={:?} box={box_iv:?} axis={axis} right={right}", jet.d);
+        return None;
+    }
+    Some(rate)
+}
+
+fn exterior_tail_1d(graph: &FactorGraph, lo: f64, hi: f64) -> Option<f64> {
+    let (parts, r_lo, r_hi) = slab_axis_partition(lo, hi);
+    let mut mass = 0.0_f64;
+    for &(idx, iv) in &parts {
+        if idx == 0 {
+            continue;
+        }
+        let log_iv = graph.eval_interval_enclosure(&[iv]).ok()?;
+        if log_iv.hi.is_nan() || log_iv.hi == f64::INFINITY {
+            return None;
+        }
+        mass += (iv.hi - iv.lo) * log_iv.hi.exp();
+    }
+    // Infinite tails: (-inf, r_lo] and [r_hi, +inf).
+    let right_iv = Interval::new(r_hi, f64::INFINITY).ok()?;
+    let alpha_r = ray_decay_rate(graph, &[right_iv], 0, true)?;
+    let b_r = graph.eval_interval_enclosure(&[Interval::point(r_hi)]).ok()?;
+    if !b_r.hi.is_finite() {
+        return None;
+    }
+    mass += b_r.hi.exp() / alpha_r;
+
+    let left_iv = Interval::new(f64::NEG_INFINITY, r_lo).ok()?;
+    let alpha_l = ray_decay_rate(graph, &[left_iv], 0, false)?;
+    let b_l = graph.eval_interval_enclosure(&[Interval::point(r_lo)]).ok()?;
+    if !b_l.hi.is_finite() {
+        return None;
+    }
+    mass += b_l.hi.exp() / alpha_l;
+
+    (mass.is_finite() && mass >= 0.0).then_some(mass)
+}
+
+fn exterior_tail_2d(graph: &FactorGraph, lo: [f64; 2], hi: [f64; 2]) -> Option<f64> {
+    let (parts0, r_lo0, r_hi0) = slab_axis_partition(lo[0], hi[0]);
+    let (parts1, r_lo1, r_hi1) = slab_axis_partition(lo[1], hi[1]);
+    let mut mass = 0.0_f64;
+    for &(i0, iv0) in &parts0 {
+        for &(i1, iv1) in &parts1 {
+            if i0 == 0 && i1 == 0 {
+                continue;
+            }
+            let log_iv = graph.eval_interval_enclosure(&[iv0, iv1]).ok()?;
+            if log_iv.hi.is_nan() || log_iv.hi == f64::INFINITY {
+                return None;
+            }
+            mass += (iv0.hi - iv0.lo) * (iv1.hi - iv1.lo) * log_iv.hi.exp();
+        }
+    }
+
+    let core0 = Interval { lo: r_lo0, hi: r_hi0 };
+    let core1 = Interval { lo: r_lo1, hi: r_hi1 };
+    let w0 = r_hi0 - r_lo0;
+    let w1 = r_hi1 - r_lo1;
+
+    // 4 half-strips outside [r_lo0, r_hi0] x [r_lo1, r_hi1].
+    let strips = [
+        (0usize, true, Interval::new(r_hi0, f64::INFINITY).ok()?, core1, Interval::point(r_hi0), core1, w1),
+        (0usize, false, Interval::new(f64::NEG_INFINITY, r_lo0).ok()?, core1, Interval::point(r_lo0), core1, w1),
+        (1usize, true, core0, Interval::new(r_hi1, f64::INFINITY).ok()?, core0, Interval::point(r_hi1), w0),
+        (1usize, false, core0, Interval::new(f64::NEG_INFINITY, r_lo1).ok()?, core0, Interval::point(r_lo1), w0),
+    ];
+    for &(axis, right, iv0, iv1, b0, b1, width) in &strips {
+        let alpha = ray_decay_rate(graph, &[iv0, iv1], axis, right)?;
+        let b_iv = graph.eval_interval_enclosure(&[b0, b1]).ok()?;
+        if !b_iv.hi.is_finite() {
+            return None;
+        }
+        mass += width * b_iv.hi.exp() / alpha;
+    }
+
+    // 4 corner quadrants.
+    for right0 in [false, true] {
+        let iv0 = if right0 {
+            Interval::new(r_hi0, f64::INFINITY).ok()?
+        } else {
+            Interval::new(f64::NEG_INFINITY, r_lo0).ok()?
+        };
+        let p0 = if right0 { r_hi0 } else { r_lo0 };
+        for right1 in [false, true] {
+            let iv1 = if right1 {
+                Interval::new(r_hi1, f64::INFINITY).ok()?
+            } else {
+                Interval::new(f64::NEG_INFINITY, r_lo1).ok()?
+            };
+            let p1 = if right1 { r_hi1 } else { r_lo1 };
+            let a0 = ray_decay_rate(graph, &[iv0, iv1], 0, right0)?;
+            let a1 = ray_decay_rate(graph, &[iv0, iv1], 1, right1)?;
+            let b_iv = graph
+                .eval_interval_enclosure(&[Interval::point(p0), Interval::point(p1)])
+                .ok()?;
+            if !b_iv.hi.is_finite() {
+                return None;
+            }
+            mass += b_iv.hi.exp() / (a0 * a1);
+        }
+    }
+
+    (mass.is_finite() && mass >= 0.0).then_some(mass)
 }

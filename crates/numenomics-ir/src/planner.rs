@@ -20,6 +20,7 @@ pub mod cell_agg;
 pub mod charts;
 pub mod discrete;
 pub mod gaussian;
+pub mod gp_marginal;
 pub mod ordinal;
 pub mod walls;
 
