@@ -54,7 +54,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::VNextError;
 use crate::laws::{StationaryKernel, target_rhat};
-use crate::num::{bulk_ess, nested_rhat, split_rhat, van_der_corput};
+use crate::num::{bulk_ess, nested_rhat, normalize_log_weights, split_rhat, van_der_corput};
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target, TargetEvaluator};
@@ -62,7 +62,7 @@ use crate::tce::hmc::{
     DualAveraging, HMC_OPTIMAL_ACCEPT, HmcOutcome, HmcScratch, Metric, Point, QUARTER_PERIOD,
     RbMoments, TargetPotential, hmc_transition_with,
 };
-use crate::tce::proposal::Proposal;
+use crate::tce::proposal::{GaussianProposal, Proposal};
 use numenomics_core::rng::Substream;
 
 /// Global independence proposal of the stationary continuation (see the module docs).
@@ -130,6 +130,140 @@ pub fn global_q0_imh_step(
         true
     } else {
         false
+    }
+}
+
+fn basin_responsibilities(basins: &[(&GaussianProposal, f64)], x: &[f64]) -> Option<Vec<f64>> {
+    let lj: Vec<f64> = basins
+        .iter()
+        .map(|(g, w)| {
+            if *w > 0.0 && w.is_finite() {
+                w.ln() + g.log_prob(x)
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
+        .collect();
+    if lj.iter().all(|v| !v.is_finite()) {
+        return None;
+    }
+    Some(normalize_log_weights(&lj))
+}
+
+fn target_mode_dist(basins: &[(&GaussianProposal, f64)], skip: usize) -> Vec<f64> {
+    let k = basins.len();
+    let mut w: Vec<f64> = basins
+        .iter()
+        .enumerate()
+        .map(|(idx, (_, wt))| {
+            if idx == skip || !(*wt > 0.0 && wt.is_finite()) {
+                0.0
+            } else {
+                *wt
+            }
+        })
+        .collect();
+    let s: f64 = w.iter().sum();
+    if s > 0.0 && s.is_finite() {
+        for v in &mut w {
+            *v /= s;
+        }
+    } else {
+        let u = 1.0 / (k - 1) as f64;
+        for (idx, v) in w.iter_mut().enumerate() {
+            *v = if idx == skip { 0.0 } else { u };
+        }
+    }
+    w
+}
+
+/// One exact affine-covariant involutive mode-teleportation Metropolis–Hastings step
+/// across discovered basin Gaussians `{(c_k, L_k, w_k)}` (`k >= 2`):
+///
+/// 1. Draw source mode `i ~ q(. | x)` from the basin responsibilities at `x`.
+/// 2. Draw a distinct target mode `j != i` with probability `p(j | i)` proportional to `w_j`.
+/// 3. Apply the affine involution `y = c_j + L_j L_i^{-1} (x - c_i)` with exact Jacobian
+///    `|det L_j| / |det L_i|`.
+/// 4. Accept with exact MH probability
+///    `min(1, [pi(y) |det L_j| q(j | y) p(i | j)] / [pi(x) |det L_i| q(i | x) p(j | i)])`.
+///
+/// Because `T_{j -> i}(T_{i -> j}(x)) = x`, detailed balance holds for every `(i, j)` pair,
+/// leaving `pi` exactly invariant even when modes have vastly different scales. Costs one
+/// target gradient evaluation when `basins.len() >= 2`; returns `false` otherwise.
+pub fn affine_mode_teleport_step(
+    target: &dyn Target,
+    basins: &[(&GaussianProposal, f64)],
+    theta: &mut [f64],
+    lp: &mut f64,
+    grad: &mut [f64],
+    rng: &mut Substream,
+) -> bool {
+    if basins.len() < 2
+        || basins
+            .iter()
+            .any(|(g, _)| g.dim() != theta.len() || !g.log_det_half().is_finite())
+    {
+        return false;
+    }
+    let Some(resp_x) = basin_responsibilities(basins, theta) else {
+        return false;
+    };
+    let i = sampling::categorical(rng, &resp_x);
+    let p_fwd = target_mode_dist(basins, i);
+    let j = sampling::categorical(rng, &p_fwd);
+    let u = rng.uniform_f64();
+    if i == j
+        || !(resp_x[i] > 0.0 && resp_x[i].is_finite())
+        || !(p_fwd[j] > 0.0 && p_fwd[j].is_finite())
+    {
+        return false;
+    }
+    let y = basins[j].0.unwhiten(&basins[i].0.whiten(theta));
+    if y.len() != theta.len() || y.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let mut g = vec![0.0; y.len()];
+    let lp_y = target.log_density_grad(&y, &mut g);
+    if !lp_y.is_finite() || g.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let Some(resp_y) = basin_responsibilities(basins, &y) else {
+        return false;
+    };
+    let p_rev_i = target_mode_dist(basins, j)[i];
+    if !(resp_y[j] > 0.0 && resp_y[j].is_finite() && p_rev_i > 0.0 && p_rev_i.is_finite()) {
+        return false;
+    }
+    let log_jac = basins[j].0.log_det_half() - basins[i].0.log_det_half();
+    let log_a =
+        (lp_y - *lp) + log_jac + (resp_y[j].ln() - resp_x[i].ln()) + (p_rev_i.ln() - p_fwd[j].ln());
+    if u.ln() < log_a {
+        theta.copy_from_slice(&y);
+        *lp = lp_y;
+        grad.copy_from_slice(&g);
+        true
+    } else {
+        false
+    }
+}
+
+/// Global `q0` move: when `q0` exposes at least two basin Gaussian charts, runs an equal
+/// mixture (`1/2` each) of [`affine_mode_teleport_step`] and [`global_q0_imh_step`];
+/// otherwise falls back to [`global_q0_imh_step`]. Both components are `pi`-invariant, so
+/// the mixture is `pi`-invariant.
+fn global_q0_step(
+    target: &dyn Target,
+    q0: &dyn Proposal,
+    basins: &[(&GaussianProposal, f64)],
+    theta: &mut [f64],
+    lp: &mut f64,
+    grad: &mut [f64],
+    rng: &mut Substream,
+) -> bool {
+    if basins.len() >= 2 && rng.uniform_f64() < 0.5 {
+        affine_mode_teleport_step(target, basins, theta, lp, grad, rng)
+    } else {
+        global_q0_imh_step(target, q0, theta, lp, grad, rng)
     }
 }
 
@@ -646,6 +780,7 @@ fn run_chees(
     let barriers = [n_warm / 4, n_warm / 2, 3 * n_warm / 4];
     let mut window: [Vec<Vec<f64>>; 2] = [Vec::new(), Vec::new()];
     let max_steps = 1usize << 10;
+    let basins = global.map(|g| g.q0.basin_charts()).unwrap_or_default();
     let step =
         |chains: &mut [ChainState], folds: &[Fold], it: u64, phase: PhaseDomain, record: bool| {
             let ls: Vec<(f64, usize, f64)> = (0..2)
@@ -682,9 +817,10 @@ fn run_chees(
                             sampling::stream(cfg.seed, phase, c as u64, StreamTag::Proposal, it);
                         let next = &mut o.next;
                         ch.imh_proposed += 1;
-                        if global_q0_imh_step(
+                        if global_q0_step(
                             target,
                             g.q0,
+                            &basins,
                             &mut next.x,
                             &mut next.lp,
                             &mut next.grad,
@@ -968,6 +1104,7 @@ fn run_nuts(
     let mut prod_offset = 0u64;
     let mut monitor = TrapMonitor::default();
     let mut trapped = false;
+    let basins = global.map(|g| g.q0.basin_charts()).unwrap_or_default();
     while let Some(nb) = next_batch(batch, counter.total(), cfg.max_evals, per_step, b == 0) {
         let before = counter.total();
         let seed_b = cfg.seed ^ (b.wrapping_add(1)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -989,7 +1126,8 @@ fn run_nuts(
                 |step, _, theta, lp, grad, rng| {
                     if let Some(g) = global.filter(|g| g.due(prod_offset + step as u64)) {
                         imh.0 += 1;
-                        imh.1 += u64::from(global_q0_imh_step(target, g.q0, theta, lp, grad, rng));
+                        imh.1 +=
+                            u64::from(global_q0_step(target, g.q0, &basins, theta, lp, grad, rng));
                     }
                     Ok(())
                 },
@@ -1081,7 +1219,7 @@ mod tests {
     use numenomics_core::rng::PhaseDomain;
 
     use super::{
-        GlobalQ0, StationaryConfig, global_q0_imh_step, run_stationary,
+        GlobalQ0, StationaryConfig, affine_mode_teleport_step, global_q0_imh_step, run_stationary,
         run_stationary_with_global_q0, superchain_map,
     };
     use crate::laws::StationaryKernel;
@@ -1327,6 +1465,112 @@ mod tests {
                 vec![2.0],
                 vec![22.0],
             ]
+        );
+    }
+
+    #[test]
+    fn affine_mode_teleport_is_exact_involution() {
+        // Non-diagonal Cholesky factors with different scales.
+        let g0 = GaussianProposal::from_chol(vec![-2.0, 1.0], vec![0.2, 0.0, 0.1, 0.3]);
+        let g1 = GaussianProposal::from_chol(vec![3.0, -1.5], vec![1.5, 0.0, -0.7, 0.9]);
+        let x = vec![-1.85, 1.25];
+        let y = g1.unwhiten(&g0.whiten(&x));
+        let x_back = g0.unwhiten(&g1.whiten(&y));
+        for (a, b) in x.iter().zip(&x_back) {
+            assert!((a - b).abs() < 1e-12, "involution mismatch: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn affine_mode_teleport_preserves_pi_with_asymmetric_scales() {
+        // 2D spike-and-slab: 0.3 N([-4, -4], 0.05^2 I) + 0.7 N([4, 4], 1.0^2 I)
+        // Determinant ratio |det L_1| / |det L_0| = 400.
+        let (mu0, sd0, w0): (f64, f64, f64) = (-4.0, 0.05, 0.3);
+        let (mu1, sd1, w1): (f64, f64, f64) = (4.0, 1.0, 0.7);
+        let terms = |x: &[f64]| {
+            let q0_val = w0.ln()
+                - f64::midpoint(((x[0] - mu0) / sd0).powi(2), ((x[1] - mu0) / sd0).powi(2))
+                - 2.0 * sd0.ln()
+                - 2.0 * HALF_LN_2PI;
+            let q1_val = w1.ln()
+                - f64::midpoint(((x[0] - mu1) / sd1).powi(2), ((x[1] - mu1) / sd1).powi(2))
+                - 2.0 * sd1.ln()
+                - 2.0 * HALF_LN_2PI;
+            [q0_val, q1_val]
+        };
+        let t = FnTarget::new(
+            2,
+            move |x: &[f64]| logsumexp(&terms(x)),
+            move |x: &[f64], g: &mut [f64]| {
+                let ts = terms(x);
+                let l = logsumexp(&ts);
+                let r0 = (ts[0] - l).exp();
+                let r1 = (ts[1] - l).exp();
+                for j in 0..2 {
+                    g[j] = -r0 * (x[j] - mu0) / (sd0 * sd0) - r1 * (x[j] - mu1) / (sd1 * sd1);
+                }
+                l
+            },
+        );
+        let q = MixtureProposal::new(
+            vec![
+                Box::new(GaussianProposal::isotropic(vec![mu0, mu0], sd0)),
+                Box::new(GaussianProposal::isotropic(vec![mu1, mu1], sd1)),
+            ],
+            &[w0, w1],
+        )
+        .unwrap();
+        let basins = q.basin_charts();
+        assert_eq!(basins.len(), 2);
+
+        let n = 20_000u64;
+        let (mut xs, mut switches, mut accepted) = (Vec::new(), 0usize, 0usize);
+        for i in 0..n {
+            let mut r = sampling::stream(29, PhaseDomain::Production, i, StreamTag::Proposal, 0);
+            let right = r.uniform_f64() < w1;
+            let z = sampling::std_normal_vec(&mut r, 2);
+            let (m, s) = if right { (mu1, sd1) } else { (mu0, sd0) };
+            let mut x = vec![m + s * z[0], m + s * z[1]];
+            let mut g = vec![0.0; 2];
+            let mut lp = t.log_density_grad(&x, &mut g);
+            let start = x[0] > 0.0;
+            for _ in 0..3 {
+                accepted += usize::from(affine_mode_teleport_step(
+                    &t, &basins, &mut x, &mut lp, &mut g, &mut r,
+                ));
+            }
+            assert!(
+                (lp - t.log_density(&x)).abs() < 1e-11,
+                "cached ln pi stays exact"
+            );
+            switches += usize::from((x[0] > 0.0) != start);
+            xs.push(x[0]);
+        }
+        let nf = n as f64;
+        let frac = xs.iter().filter(|x| **x > 0.0).count() as f64 / nf;
+        let se_frac = (w1 * w0 / nf).sqrt();
+        assert!(
+            (frac - w1).abs() < 5.0 * se_frac,
+            "mode mass {frac} vs {w1}"
+        );
+        let ex = w0 * mu0 + w1 * mu1;
+        let ex2 = w0 * (mu0 * mu0 + sd0 * sd0) + w1 * (mu1 * mu1 + sd1 * sd1);
+        let var = ex2 - ex * ex;
+        assert!(
+            (mean(&xs) - ex).abs() < 5.0 * (var / nf).sqrt(),
+            "mean {} vs {ex}",
+            mean(&xs)
+        );
+        // With exact Jacobian and matched scales, theoretical acceptance is 2 * min(w0, w1) = 0.60.
+        let acc_rate = accepted as f64 / (3.0 * nf);
+        assert!(
+            (acc_rate - 2.0 * w0).abs() < 0.02,
+            "expected acceptance near {}, got {acc_rate}",
+            2.0 * w0
+        );
+        assert!(
+            switches as f64 > 0.25 * nf,
+            "expected frequent cross-mode jumps, got {switches}"
         );
     }
 }

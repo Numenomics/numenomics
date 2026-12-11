@@ -1288,6 +1288,335 @@ pub fn second_moment_reweight(
     Some(out)
 }
 
+/// Exact Generalized Pareto finite-variance boundary `xi = 1 / 2` (Vehtari et al. 2024):
+/// when Half-A Pareto `k_hat >= 1 / 2`, importance weights have elevated spread and trigger
+/// semi-discrete OT / Laguerre power-cell refinement before `second_moment_reweight`.
+pub const PARETO_K_FINITE_VAR: f64 = 0.5;
+
+/// Result of solving the semi-discrete OT Kantorovich dual on an empirical target measure
+/// `sum_i p_i delta_{x_i}` against discrete sites `{c_k}` with target masses `{nu_k}`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KantorovichDualResult {
+    /// Optimal dual potentials `psi_k` (zero-mean normalized).
+    pub psi: Vec<f64>,
+    /// Laguerre power-cell index `argmin_k (0.5 ||x_i - c_k||^2 - psi_k)` for each draw.
+    pub cell_of: Vec<usize>,
+    /// Realized empirical target mass `m_k(psi) = sum_{i in V_k(psi)} p_i` per cell.
+    pub cell_mass: Vec<f64>,
+    /// Concave Kantorovich dual objective value `g(psi)`.
+    pub dual_value: f64,
+}
+
+fn eval_kantorovich_dual(
+    costs: &[Vec<f64>],
+    weights: &[f64],
+    target_mass: &[f64],
+    psi: &[f64],
+) -> (f64, Vec<usize>, Vec<f64>) {
+    let k = psi.len();
+    let mut cell_of = Vec::with_capacity(costs.len());
+    let mut cell_mass = vec![0.0; k];
+    let mut obj = 0.0;
+    for (c_row, &p) in costs.iter().zip(weights) {
+        let mut best_k = 0;
+        let mut best_val = f64::INFINITY;
+        for (j, (&cij, &pj)) in c_row.iter().zip(psi).enumerate() {
+            let v = cij - pj;
+            if v < best_val {
+                best_val = v;
+                best_k = j;
+            }
+        }
+        cell_of.push(best_k);
+        if p > 0.0 && p.is_finite() {
+            cell_mass[best_k] += p;
+            obj += p * best_val;
+        }
+    }
+    for (&nu, &pj) in target_mass.iter().zip(psi) {
+        obj += nu * pj;
+    }
+    (obj, cell_of, cell_mass)
+}
+
+/// Maximize the concave semi-discrete OT Kantorovich dual
+/// `g(psi) = sum_i p_i min_k (0.5 ||x_i - c_k||^2 - psi_k) + sum_k nu_k psi_k`
+/// via monotone Armijo-like supergradient ascent (supergradient `nu_k - m_k(psi)`).
+///
+/// Returns `None` on empty/degenerate inputs.
+pub fn kantorovich_dual_solve(
+    draws: &[Vec<f64>],
+    weights: &[f64],
+    centers: &[Vec<f64>],
+    target_mass: &[f64],
+) -> Option<KantorovichDualResult> {
+    let n = draws.len();
+    let k = centers.len();
+    if n == 0 || k < 2 || weights.len() != n || target_mass.len() != k {
+        return None;
+    }
+    let w_sum: f64 = weights.iter().filter(|w| w.is_finite() && **w > 0.0).sum();
+    let nu_sum: f64 = target_mass
+        .iter()
+        .filter(|m| m.is_finite() && **m > 0.0)
+        .sum();
+    if !(w_sum > 0.0 && nu_sum > 0.0) {
+        return None;
+    }
+    let p: Vec<f64> = weights
+        .iter()
+        .map(|w| {
+            if w.is_finite() && *w > 0.0 {
+                *w / w_sum
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let nu: Vec<f64> = target_mass
+        .iter()
+        .map(|m| {
+            if m.is_finite() && *m > 0.0 {
+                *m / nu_sum
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let costs: Vec<Vec<f64>> = draws
+        .iter()
+        .map(|x| {
+            centers
+                .iter()
+                .map(|c| 0.5 * x.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f64>())
+                .collect()
+        })
+        .collect();
+    let mut psi = vec![0.0; k];
+    let (mut obj, mut cell_of, mut cell_mass) = eval_kantorovich_dual(&costs, &p, &nu, &psi);
+    let mut c_min = f64::INFINITY;
+    let mut c_max = f64::NEG_INFINITY;
+    for row in &costs {
+        for &c in row {
+            if c.is_finite() {
+                c_min = c_min.min(c);
+                c_max = c_max.max(c);
+            }
+        }
+    }
+    let cost_span = if c_max.is_finite() && c_min.is_finite() {
+        (c_max - c_min).max(1.0)
+    } else {
+        1.0
+    };
+    let init_scale = cost_span.max(obj.abs()).max(1.0);
+    let min_step = f64::EPSILON.sqrt() * init_scale;
+    let max_step = 64.0 * init_scale;
+    let max_iters = (k * draws.len()).clamp(64, 512);
+    let mut step_hint = init_scale;
+    for _ in 0..max_iters {
+        let grad: Vec<f64> = nu
+            .iter()
+            .zip(&cell_mass)
+            .map(|(nuk, mk)| nuk - mk)
+            .collect();
+        let g2: f64 = grad.iter().map(|g| g * g).sum();
+        if g2 <= f64::EPSILON {
+            break;
+        }
+        let g_norm = g2.sqrt();
+        let eval_at = |s: f64| {
+            let mut cand: Vec<f64> = psi.iter().zip(&grad).map(|(p0, g)| p0 + s * g).collect();
+            let mean_p = cand.iter().sum::<f64>() / k as f64;
+            for v in &mut cand {
+                *v -= mean_p;
+            }
+            let (c_obj, c_of, c_mass) = eval_kantorovich_dual(&costs, &p, &nu, &cand);
+            (cand, c_obj, c_of, c_mass)
+        };
+        let mut step = (step_hint / g_norm).clamp(min_step, max_step);
+        let mut best: Option<(Vec<f64>, f64, Vec<usize>, Vec<f64>, f64)> = None;
+        let (cand, c_obj, c_of, c_mass) = eval_at(step);
+        if c_obj > obj {
+            best = Some((cand, c_obj, c_of, c_mass, step));
+            // Expand across cell boundaries while the concave dual strictly rises.
+            let mut s_hi = step * 2.0;
+            while s_hi <= max_step {
+                let (c2, o2, of2, m2) = eval_at(s_hi);
+                if o2 > best.as_ref().unwrap().1 {
+                    best = Some((c2, o2, of2, m2, s_hi));
+                    s_hi *= 2.0;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            step *= 0.5;
+            while step >= min_step {
+                let (c2, o2, of2, m2) = eval_at(step);
+                if o2 > obj {
+                    best = Some((c2, o2, of2, m2, step));
+                    break;
+                }
+                step *= 0.5;
+            }
+        }
+        if let Some((b_psi, b_obj, b_of, b_mass, b_step)) = best {
+            psi = b_psi;
+            obj = b_obj;
+            cell_of = b_of;
+            cell_mass = b_mass;
+            step_hint = (b_step * g_norm).clamp(min_step, max_step);
+        } else {
+            break;
+        }
+    }
+    Some(KantorovichDualResult {
+        psi,
+        cell_of,
+        cell_mass,
+        dual_value: obj,
+    })
+}
+
+/// Half-A empirical log second-moment `ln mean_i (w_i^2 q_old(x_i) / q_new(x_i))` from
+/// draws `x_i ~ q_old` with `log_weights = ln pi(x_i) - ln q_old(x_i)`. Uses proposal
+/// evaluations only (zero target evaluations).
+pub fn empirical_second_moment_log_ratio(
+    q_old: &MixtureProposal,
+    q_new: &MixtureProposal,
+    draws: &[Vec<f64>],
+    log_weights: &[f64],
+) -> f64 {
+    let top = log_weights
+        .iter()
+        .copied()
+        .filter(|l| l.is_finite())
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !top.is_finite() {
+        return f64::INFINITY;
+    }
+    let terms: Vec<f64> = draws
+        .iter()
+        .zip(log_weights)
+        .filter(|(_, lw)| lw.is_finite())
+        .map(|(x, &lw)| {
+            let lq_old = q_old.log_prob(x);
+            let lq_new = q_new.log_prob(x);
+            2.0 * (lw - top) + (lq_old - lq_new)
+        })
+        .filter(|v| v.is_finite())
+        .collect();
+    if terms.is_empty() {
+        return f64::INFINITY;
+    }
+    2.0 * top + crate::num::logsumexp(&terms) - (log_weights.len().max(1) as f64).ln()
+}
+
+/// Semi-discrete OT / Laguerre power-cell refinement of a multi-basin `MixtureProposal`
+/// on a Half-A weighted sample `(draws, log_weights)`.
+///
+/// Solves the Kantorovich dual on the Half-A empirical target measure, updates each
+/// non-empty Laguerre cell to its Lloyd barycenter and weighted cell covariance (falling
+/// back to the existing Cholesky factor if the cell covariance is singular), and gates
+/// acceptance strictly on Half-A empirical second-moment improvement
+/// (`empirical_second_moment_log_ratio` strictly decreases, using proposal evaluations only).
+///
+/// Returns `None` when fewer than two Gaussian basin charts exist, the sample weights are
+/// degenerate, or the candidate does not strictly improve Half-A empirical overlap.
+pub fn semi_discrete_ot_refine(
+    q0: &MixtureProposal,
+    draws: &[Vec<f64>],
+    log_weights: &[f64],
+) -> Option<MixtureProposal> {
+    let basins = q0.basin_charts();
+    let k = basins.len();
+    if k < 2 || draws.len() < k || draws.len() != log_weights.len() {
+        return None;
+    }
+    let d = q0.dim();
+    let p = crate::num::normalize_log_weights(log_weights);
+    if p.iter().all(|&w| w == 0.0) {
+        return None;
+    }
+    let centers: Vec<Vec<f64>> = basins.iter().map(|(g, _)| g.mean.clone()).collect();
+    let raw_w: Vec<f64> = basins.iter().map(|(_, w)| *w).collect();
+    let w_sum: f64 = raw_w.iter().sum();
+    if !(w_sum > 0.0 && w_sum.is_finite()) {
+        return None;
+    }
+    let nu: Vec<f64> = raw_w.iter().map(|w| w / w_sum).collect();
+    let ot = kantorovich_dual_solve(draws, &p, &centers, &nu)?;
+
+    let mut new_cores: Vec<Box<dyn Proposal>> = Vec::with_capacity(k);
+    let mut new_weights = Vec::with_capacity(k);
+    for (c, &(orig_g, _)) in basins.iter().enumerate() {
+        let mc = ot.cell_mass[c];
+        if !(mc > 0.0 && mc.is_finite()) {
+            new_cores.push(Box::new(orig_g.clone()));
+            new_weights.push(nu[c]);
+            continue;
+        }
+        let mut mu = vec![0.0; d];
+        for (i, x) in draws.iter().enumerate() {
+            if ot.cell_of[i] == c && p[i] > 0.0 {
+                for (mj, &xj) in mu.iter_mut().zip(x) {
+                    *mj += p[i] * xj;
+                }
+            }
+        }
+        for mj in &mut mu {
+            *mj /= mc;
+        }
+        let mut cov = vec![0.0; d * d];
+        for (i, x) in draws.iter().enumerate() {
+            if ot.cell_of[i] == c && p[i] > 0.0 {
+                let wi = p[i] / mc;
+                for r in 0..d {
+                    let dr = x[r] - mu[r];
+                    for col in 0..d {
+                        cov[r * d + col] += wi * dr * (x[col] - mu[col]);
+                    }
+                }
+            }
+        }
+        let g = GaussianProposal::from_cov(mu.clone(), &cov)
+            .unwrap_or_else(|_| GaussianProposal::from_chol(mu, orig_g.chol.clone()));
+        new_cores.push(Box::new(g));
+        new_weights.push(mc);
+    }
+
+    let cand = if let Some(lam) = q0.defensive_weight() {
+        let mut pooled_mu = vec![0.0; d];
+        for (x, &pi) in draws.iter().zip(&p) {
+            for (mj, &xj) in pooled_mu.iter_mut().zip(x) {
+                *mj += pi * xj;
+            }
+        }
+        let mut pooled_cov = vec![0.0; d * d];
+        for (x, &pi) in draws.iter().zip(&p) {
+            if pi > 0.0 {
+                for r in 0..d {
+                    let dr = x[r] - pooled_mu[r];
+                    for col in 0..d {
+                        pooled_cov[r * d + col] += pi * dr * (x[col] - pooled_mu[col]);
+                    }
+                }
+            }
+        }
+        let tail_core = GaussianProposal::from_cov(pooled_mu.clone(), &pooled_cov)
+            .unwrap_or_else(|_| GaussianProposal::from_chol(pooled_mu, basins[0].0.chol.clone()));
+        let tail = StudentTProposal::new(tail_core, 3.0);
+        MixtureProposal::defensive_mixture(new_cores, &new_weights, Box::new(tail), lam).ok()?
+    } else {
+        MixtureProposal::new(new_cores, &new_weights).ok()?
+    };
+
+    let old_obj = empirical_second_moment_log_ratio(q0, q0, draws, log_weights);
+    let new_obj = empirical_second_moment_log_ratio(q0, &cand, draws, log_weights);
+    (new_obj.is_finite() && old_obj.is_finite() && new_obj < old_obj).then_some(cand)
+}
+
 #[cfg(test)]
 mod tests {
     use numenomics_core::rng::PhaseDomain;
@@ -1462,5 +1791,108 @@ mod tests {
         let one =
             MixtureProposal::defensive(GaussianProposal::isotropic(vec![0.0], 1.0), 0.05).unwrap();
         assert!(second_moment_reweight(&one, &xs, &lw).is_none());
+    }
+
+    #[test]
+    fn kantorovich_dual_achieves_mass_balance_and_monotonicity() {
+        // Empirical draws along a 2D semicircle, 2 sites initially imbalanced.
+        let n = 200;
+        let draws: Vec<Vec<f64>> = (0..n)
+            .map(|i| {
+                let th = core::f64::consts::PI * (i as f64 + 0.5) / n as f64;
+                vec![2.0 * th.cos(), 2.0 * th.sin()]
+            })
+            .collect();
+        let weights = vec![1.0 / n as f64; n];
+        // Sites placed asymmetrically so initial cell masses (psi=0) are skewed.
+        let centers = vec![vec![1.5, 0.5], vec![-1.5, 0.5]];
+        let target_mass = vec![0.5, 0.5];
+        let res = super::kantorovich_dual_solve(&draws, &weights, &centers, &target_mass).unwrap();
+        for (&m, &nu) in res.cell_mass.iter().zip(&target_mass) {
+            assert!((m - nu).abs() < 0.05, "mass balance: {m} vs {nu}");
+        }
+        // Dual value at optimum must be >= dual value at psi = 0.
+        let costs: Vec<Vec<f64>> = draws
+            .iter()
+            .map(|x| {
+                centers
+                    .iter()
+                    .map(|c| 0.5 * x.iter().zip(c).map(|(a, b)| (a - b) * (a - b)).sum::<f64>())
+                    .collect()
+            })
+            .collect();
+        let (obj0, _, _) =
+            super::eval_kantorovich_dual(&costs, &weights, &target_mass, &[0.0, 0.0]);
+        assert!(
+            res.dual_value >= obj0 - 1e-12,
+            "dual did not ascend: {} vs {}",
+            res.dual_value,
+            obj0
+        );
+    }
+
+    /// S2 regression: heavily imbalanced 2-site cloud (`[-10, 10]`, 18 points near `-10`,
+    /// 2 near `10`) requires potentials near `[-99, 99]` to cross cell boundaries and
+    /// reach exact `[0.5, 0.5]` mass balance (`dual_value ~ 78.92`).
+    #[test]
+    fn kantorovich_dual_solves_heavily_imbalanced_two_sites() {
+        let mut draws: Vec<Vec<f64>> = (0..18).map(|i| vec![-10.0 + 0.01 * f64::from(i)]).collect();
+        draws.push(vec![10.0]);
+        draws.push(vec![10.01]);
+        let weights = vec![1.0 / draws.len() as f64; draws.len()];
+        let centers = vec![vec![-10.0], vec![10.0]];
+        let target_mass = vec![0.5, 0.5];
+        let res = super::kantorovich_dual_solve(&draws, &weights, &centers, &target_mass).unwrap();
+        for (&m, &nu) in res.cell_mass.iter().zip(&target_mass) {
+            assert!(
+                (m - nu).abs() <= 0.05,
+                "imbalanced mass balance failed: got {:?} (dual={})",
+                res.cell_mass,
+                res.dual_value
+            );
+        }
+        assert!(
+            res.dual_value >= 78.0,
+            "expected dual_value >= 78.0, got {}",
+            res.dual_value
+        );
+    }
+
+    #[test]
+    fn semi_discrete_ot_refines_curved_manifold_overlap() {
+        // Curved banana / crescent target in 2D with two off-center initial Gaussians.
+        let log_banana = |x: &[f64]| -> f64 {
+            let y1 = x[1] - 0.3 * (x[0] * x[0] - 4.0);
+            -0.5 * (x[0] / 2.0).powi(2) - 0.5 * (y1 / 0.35).powi(2)
+        };
+        let tail = StudentTProposal::new(GaussianProposal::isotropic(vec![0.0, 0.0], 4.0), 3.0);
+        let q0 = MixtureProposal::defensive_mixture(
+            vec![
+                Box::new(GaussianProposal::isotropic(vec![-2.5, 1.5], 1.5)),
+                Box::new(GaussianProposal::isotropic(vec![2.5, 1.5], 1.5)),
+            ],
+            &[0.5, 0.5],
+            Box::new(tail),
+            0.05,
+        )
+        .unwrap();
+        let n = 1500u64;
+        let (draws, lw): (Vec<Vec<f64>>, Vec<f64>) = (0..n)
+            .map(|i| {
+                let mut r = sampling::stream(77, PhaseDomain::Pilot, i, StreamTag::Proposal, 0);
+                let x = q0.sample(&mut r);
+                let l = log_banana(&x) - q0.log_prob(&x);
+                (x, l)
+            })
+            .unzip();
+        let refined = super::semi_discrete_ot_refine(&q0, &draws, &lw)
+            .expect("OT refinement should strictly improve empirical second moment");
+        let old_obj = super::empirical_second_moment_log_ratio(&q0, &q0, &draws, &lw);
+        let new_obj = super::empirical_second_moment_log_ratio(&q0, &refined, &draws, &lw);
+        assert!(
+            new_obj < old_obj,
+            "expected strictly lower empirical second moment: {new_obj} vs {old_obj}"
+        );
+        assert_eq!(refined.defensive_weight(), q0.defensive_weight());
     }
 }

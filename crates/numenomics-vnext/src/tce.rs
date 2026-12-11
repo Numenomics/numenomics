@@ -66,8 +66,8 @@ use crate::target::{Counted, EvalCounter, Target};
 use crate::tce::coupled::{CoupledConfig, CoupledResult, run_coupled};
 use crate::tce::hmc::{Metric, QUARTER_PERIOD};
 use crate::tce::pathfinder::{
-    MultipathReference, PathfinderConfig, PathfinderResult, multipath_basins,
-    second_moment_reweight,
+    MultipathReference, PARETO_K_FINITE_VAR, PathfinderConfig, PathfinderResult, multipath_basins,
+    second_moment_reweight, semi_discrete_ot_refine,
 };
 use crate::tce::proposal::{DominationCertificate, Proposal};
 use crate::tce::smc::{
@@ -414,8 +414,15 @@ fn reweighted_pilot(
         // Nothing was fitted: the plain pilot under the unchanged reference.
         return (Arc::new(mixture), Some(basins), half_a, None);
     }
-    let new_w = second_moment_reweight(&mixture, &half_a.draws, &half_a.log_weights)
-        .filter(|w| mixture.set_weights(w).is_ok());
+    let new_w = if k_hat.is_none_or(|k| k >= PARETO_K_FINITE_VAR)
+        && let Some(ot) = semi_discrete_ot_refine(&mixture, &half_a.draws, &half_a.log_weights)
+    {
+        mixture = ot;
+        Some(mixture.weights())
+    } else {
+        second_moment_reweight(&mixture, &half_a.draws, &half_a.log_weights)
+            .filter(|w| mixture.set_weights(w).is_ok())
+    };
     let q0: Arc<dyn Proposal> = Arc::new(mixture);
     let half_b = depth1_is_in(
         tgt,
