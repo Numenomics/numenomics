@@ -982,7 +982,7 @@ fn pm_conditional_is_refresh(
     phi: &[f64],
     pm_ks: &[usize],
     in_hmc: &[bool],
-    incumbent_lp: &[Option<f64>],
+    _incumbent_lp: &[Option<f64>],
     scratch: &mut [f64],
     mut block_rng: impl FnMut(usize) -> Substream,
 ) -> Option<f64> {
@@ -1007,9 +1007,9 @@ fn pm_conditional_is_refresh(
         );
         let mut brng = block_rng(i);
         let x_inc: Vec<f64> = b.coords.iter().map(|&c| theta[c]).collect();
-        let lp_inc = incumbent_lp[i]
-            .filter(|v| v.is_finite())
-            .unwrap_or_else(|| block_lp(s, i, scratch, &x_inc));
+        // Always evaluate block-local density `block_lp` (never reuse `incumbent_lp[i]`,
+        // which stores the full-graph log density for `block_csir_step`).
+        let lp_inc = block_lp(s, i, scratch, &x_inc);
         let mut lws = Vec::with_capacity(k);
         lws.push(if lp_inc.is_finite() {
             lp_inc - prop.log_prob(&x_inc)
@@ -1192,12 +1192,14 @@ fn pm_asis_sweep(
         let sc = scales_at(anchors, &outcome.phi);
         // Commit the categorical local draws for CSIR blocks simultaneously.
         if let Some(chosen) = proposed_blocks.into_inner() {
-            for (i, x_star, lp_star) in chosen {
+            for (i, x_star, _lp_star) in chosen {
                 for (k, &c) in s.blocks[i].coords.iter().enumerate() {
                     theta[c] = x_star[k];
                 }
                 eps[i] = anchors[i].eps_of(&outcome.phi, &x_star, &sc[i]);
-                incumbent_lp[i] = Some(lp_star);
+                // Invalidate full-graph `incumbent_lp[i]` because `theta` changed
+                // (and `_lp_star` is block-local, not full-graph).
+                incumbent_lp[i] = None;
             }
         }
         // Retain eps_H for HMC blocks and reconstruct x_H at the accepted phi*
@@ -1701,21 +1703,26 @@ impl<'a> ChainState<'a> {
             // 0. PM-ASIS marginal sweep on phi (opt-in): exact pseudo-marginal
             // MH against the stored log_z_est, composed with the conditional
             // kernels below (Yu–Meng ASIS interweaving).
-            if pm_cfg.is_some() {
+            // All PM substreams use a single disjoint stride-4 allocation per
+            // iteration (`4 * it + {0: init, 1: proposal, 2: var-cal, 3: refresh}`)
+            // on `StreamTag::Csir`, and `StreamTag::Proposal` for the phi RW draw.
+            let pm_active = pm_cfg.is_some() && s.pm_eligible && !pm_ks.contains(&0);
+            if pm_active {
                 let mut pm_rng = sampling::stream(
                     cfg.seed,
                     phase,
                     ((*chain as u64) << 32) + nb as u64,
-                    StreamTag::Csir,
-                    (it as u64) * 2,
+                    StreamTag::Proposal,
+                    it as u64,
                 );
                 let block_rng = |i: usize, sub: u64| {
+                    debug_assert!(sub < 2);
                     sampling::stream(
                         cfg.seed,
                         phase,
                         ((*chain as u64) << 32) + nb as u64 + i as u64,
                         StreamTag::Csir,
-                        (it as u64) * 2 + sub,
+                        (it as u64) * 4 + sub,
                     )
                 };
                 if let Some(outcome) = pm_asis_sweep(
@@ -1890,7 +1897,7 @@ impl<'a> ChainState<'a> {
                         phase,
                         ((*chain as u64) << 32) + nb as u64 + i as u64,
                         StreamTag::Csir,
-                        (it as u64) * 3 + 1,
+                        (it as u64) * 4 + 2,
                     );
                     if let Some(var_j) = pm_measure_block_var(
                         s,
@@ -1902,9 +1909,26 @@ impl<'a> ChainState<'a> {
                         &mut th_scratch,
                         &mut vrng,
                     ) {
-                        pm_ev_var[i] = var_j;
-                        pm_ev_k[i] = n_fresh;
-                        pm_ks[i] = pmcfg.required_k(var_j, n_fresh, nb);
+                        let req_k = pmcfg.required_k(var_j, n_fresh, nb);
+                        if req_k <= MAX_PM_PARTICLES {
+                            pm_ev_var[i] = var_j;
+                            pm_ev_k[i] = n_fresh;
+                            pm_ks[i] = req_k;
+                        } else {
+                            // Calibration infeasible under particle cap: disable PM
+                            // rather than silently bypassing the variance budget.
+                            pm_ev_var[i] = f64::NAN;
+                            pm_ev_k[i] = 0;
+                            pm_ks[i] = 0;
+                            *pm_log_z = None;
+                        }
+                    } else {
+                        // Non-finite estimator variance (e.g. all-zero-weight replicate):
+                        // mark calibration infeasible and disable PM.
+                        pm_ev_var[i] = f64::NAN;
+                        pm_ev_k[i] = 0;
+                        pm_ks[i] = 0;
+                        *pm_log_z = None;
                     }
                     for &c in &s.blocks[i].coords {
                         th_scratch[c] = theta[c];
@@ -1915,7 +1939,7 @@ impl<'a> ChainState<'a> {
             // at (phi, x_{1:B}) using `pm_ks[i]` particles (incumbent pinned at index 0
             // plus `K - 1` fresh draws), sampling `u | (phi, x)` from the exact
             // size-biased conditional distribution of the extended PMMH target.
-            if pm_cfg.is_some() && s.pm_eligible {
+            if pm_cfg.is_some() && s.pm_eligible && !pm_ks.contains(&0) {
                 *pm_log_z = pm_conditional_is_refresh(
                     s,
                     anchors,
@@ -1931,7 +1955,7 @@ impl<'a> ChainState<'a> {
                             phase,
                             ((*chain as u64) << 32) + nb as u64 + i as u64,
                             StreamTag::Csir,
-                            (it as u64) * 3 + 2,
+                            (it as u64) * 4 + 3,
                         )
                     },
                 );
@@ -2166,15 +2190,20 @@ fn run_ilt_inner(
     // from the fixed-phi warmup variances measured at `pm_ev_k[j]` fresh draws.
     let pm_log_z_var = if pm_cfg.is_some() {
         let st0 = &states[0];
-        (0..st0.pm_ev_var.len())
-            .map(|i| {
-                if st0.pm_ev_k[i] > 0 {
-                    st0.pm_ev_var[i] * st0.pm_ev_k[i] as f64 / (st0.pm_ks[i] - 1).max(1) as f64
-                } else {
-                    0.0
-                }
-            })
-            .sum()
+        if st0.pm_ev_var.iter().any(|v| !v.is_finite()) || st0.pm_ks.contains(&0) {
+            f64::NAN
+        } else {
+            (0..st0.pm_ev_var.len())
+                .map(|i| {
+                    if st0.pm_ev_k[i] > 0 {
+                        st0.pm_ev_var[i] * st0.pm_ev_k[i] as f64
+                            / st0.pm_ks[i].saturating_sub(1).max(1) as f64
+                    } else {
+                        0.0
+                    }
+                })
+                .sum()
+        }
     } else {
         f64::NAN
     };
@@ -2360,15 +2389,20 @@ mod tests {
         let s = t1_structure();
         let cfg = IltConfig {
             sampler: IltSampler::A,
-            chains: 2,
+            chains: 4,
             n_warmup: 400,
-            n_draws: 1000,
-            max_draws: 1000,
+            n_draws: 1500,
+            max_draws: 1500,
             newton_steps: 8,
             n_req: 100,
             seed,
         };
-        let inits = vec![vec![0.0; s.dim()], vec![0.5, 0.2, 0.0, 0.0, 0.0]];
+        let inits = vec![
+            vec![0.0; s.dim()],
+            vec![0.5, 0.2, 0.0, 0.0, 0.0],
+            vec![-0.5, -0.3, 0.0, 0.0, 0.0],
+            vec![0.2, 0.5, 0.0, 0.0, 0.0],
+        ];
         let out = if asis {
             run_ilt_pm_asis(&s, &inits, &cfg, PmAsisConfig::from_n_req(cfg.n_req)).unwrap()
         } else {
@@ -2462,15 +2496,20 @@ mod tests {
         let s = t1_structure();
         let cfg = IltConfig {
             sampler: IltSampler::A,
-            chains: 2,
+            chains: 4,
             n_warmup: 400,
-            n_draws: 1000,
-            max_draws: 1000,
+            n_draws: 1500,
+            max_draws: 1500,
             newton_steps: 8,
             n_req: 100,
             seed: 0x51_5E_ED,
         };
-        let inits = vec![vec![0.0; s.dim()], vec![0.5, 0.2, 0.0, 0.0, 0.0]];
+        let inits = vec![
+            vec![0.0; s.dim()],
+            vec![0.5, 0.2, 0.0, 0.0, 0.0],
+            vec![-0.5, -0.3, 0.0, 0.0, 0.0],
+            vec![0.2, 0.5, 0.0, 0.0, 0.0],
+        ];
         let out_a = run_ilt_pm_asis(&s, &inits, &cfg, PmAsisConfig::from_n_req(cfg.n_req)).unwrap();
         let out_c = run_ilt(&s, &inits, &cfg).unwrap();
         let lt_idx = s.globals[1];
@@ -2486,7 +2525,10 @@ mod tests {
             .collect();
         let ess_a = bulk_ess(&lts_a);
         let ess_c = bulk_ess(&lts_c);
-        eprintln!("T1 prod log-tau ESS: PM-ASIS {ess_a:.1} vs conditional-only {ess_c:.1}");
+        eprintln!(
+            "T1 prod log-tau ESS: PM-ASIS {ess_a:.1} (pm_acc={:.3}, pm_n={}, pm_var={:.4}, pm_k={:?}) vs cond {ess_c:.1}",
+            out_a.pm_accept, out_a.pm_attempts, out_a.pm_log_z_var, out_a.pm_k_per_block,
+        );
         assert!(
             ess_a > ess_c,
             "production PM-ASIS ESS {ess_a} must beat conditional-only {ess_c}"
