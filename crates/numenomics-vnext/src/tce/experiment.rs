@@ -32,6 +32,7 @@ pub struct Trace {
 
 struct Session {
     policy: Policy,
+    refine: bool,
     trace: Trace,
     start: Instant,
     phase: &'static str,
@@ -43,6 +44,12 @@ thread_local! {
 
 /// Observe one opaque-model dispatch. Nested measurements are unsupported.
 pub fn measure<R>(policy: Policy, run: impl FnOnce() -> R) -> (R, Trace) {
+    measure_readout(policy, true, run)
+}
+
+/// Measure with optional final proposal refinement. This changes neither the
+/// pilot nor the stationary convergence checks.
+pub fn measure_readout<R>(policy: Policy, refine: bool, run: impl FnOnce() -> R) -> (R, Trace) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -53,6 +60,7 @@ pub fn measure<R>(policy: Policy, run: impl FnOnce() -> R) -> (R, Trace) {
         assert!(current.is_none(), "nested benchmark");
         *current = Some(Session {
             policy,
+            refine,
             trace: Trace::default(),
             start: Instant::now(),
             phase: "pilot",
@@ -86,6 +94,10 @@ pub(crate) fn capture(mut out: TceOutput) {
             s.trace.stationary = out.stationary.take();
         }
     });
+}
+
+pub(super) fn refinement_enabled() -> bool {
+    SESSION.with_borrow(|current| current.as_ref().is_none_or(|s| s.refine))
 }
 
 pub(super) fn permits(c: &Convergence) -> bool {

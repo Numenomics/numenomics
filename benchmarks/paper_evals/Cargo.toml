@@ -8,6 +8,9 @@ edition = "2024"
 [features]
 stopping-trial = ["numenomics-vnext/benchmark"]
 
+[dev-dependencies]
+numenomics-ir = { path = "../../crates/numenomics-ir" }
+
 [dependencies]
 numenomics-core = { path = "../../crates/numenomics-core" }
 numenomics-diag = { path = "../../crates/numenomics-diag" }
@@ -19,4 +22,8 @@ serde_json = "1"
 
 [[example]]
 name = "stopping"
+required-features = ["stopping-trial"]
+
+[[example]]
+name = "funnel"
 required-features = ["stopping-trial"]

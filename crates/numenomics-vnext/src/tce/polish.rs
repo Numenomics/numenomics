@@ -1132,6 +1132,10 @@ pub fn try_polish_readout<F>(
 where
     F: Fn(&[Vec<f64>], f64, &[Vec<f64>], f64, f64, u64) -> bool,
 {
+    #[cfg(feature = "benchmark")]
+    if !super::experiment::refinement_enabled() {
+        return None;
+    }
     let d = tgt.dim();
     let n_req = contract.n_req();
     let n_target = contract.n_req_quantile(d).max(n_req);

@@ -693,6 +693,7 @@ dependencies = [
  "numenomics-algo",
  "numenomics-core",
  "numenomics-diag",
+ "numenomics-ir",
  "numenomics-sbi",
  "numenomics-vnext",
  "serde",
