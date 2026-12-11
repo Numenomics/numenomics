@@ -601,6 +601,10 @@ impl TrapMonitor {
 impl Convergence {
     /// Stopping rule.
     pub fn met(&self, n_req: usize) -> bool {
+        #[cfg(feature = "benchmark")]
+        if !super::experiment::permits(self) {
+            return false;
+        }
         self.ess_bulk >= n_req as f64
             && self.nested_rhat <= self.rhat_target
             && self.split_rhat <= self.rhat_target.max(target_rhat(1).min(1.01))

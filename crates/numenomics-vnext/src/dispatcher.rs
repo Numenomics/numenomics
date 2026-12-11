@@ -634,7 +634,10 @@ fn run_tce_route(
     // its ensemble path is kept; the unimodal `T2` fast path serves the other targets.
     cfg.require_evidence |= target.normalization() == NormalizationProvenance::Exact;
     let out = run_tce(target, &cfg)?;
-    Ok(tce_result(&out, target, reason, contract))
+    let result = tce_result(&out, target, reason, contract);
+    #[cfg(feature = "benchmark")]
+    crate::tce::experiment::capture(out);
+    Ok(result)
 }
 
 /// Claims a TCE run establishes (and the requested ones it leaves unresolved).

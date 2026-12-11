@@ -47,6 +47,8 @@ pub mod pathfinder;
 pub mod poe;
 pub mod polish;
 pub use polish::PolishDiagnostics;
+#[cfg(feature = "benchmark")]
+pub mod experiment;
 pub mod proposal;
 pub mod sbi_bridge;
 pub mod smc;
@@ -1410,6 +1412,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     let pilot_reliable = ensemble_certified;
     let high_d_unimodal_fast = unimodal_t2 && !pilot_reliable && d >= 2;
     let fast_eligible = (unimodal_t2 && pilot_reliable) || high_d_unimodal_fast;
+    #[cfg(feature = "benchmark")]
+    experiment::phase("speculative_stationary");
     let mut stationary = None;
     let mut width = None;
     if fast_eligible {
@@ -1486,6 +1490,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 } else {
                     None
                 };
+                #[cfg(feature = "benchmark")]
+                experiment::phase("readout");
                 let mut polish_diag = None;
                 if let Some(pol) = polish::try_polish_readout(
                     active_tgt,
@@ -1558,6 +1564,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         }
     }
 
+    #[cfg(feature = "benchmark")]
+    experiment::phase("ensemble");
     let mut completed = true;
     let mut smc_runs = Vec::new();
     let mut ladder = Vec::new();
@@ -1704,6 +1712,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         (log_z, island_se.max(gls_se), draws)
     };
 
+    #[cfg(feature = "benchmark")]
+    experiment::phase("stationary");
     // Stationary continuation, pre-trained with the last rung's metric (or the single
     // basin's Pathfinder covariance) when a single basin was located. When the ensemble draws
     // exhibit a significant scale-location funnel (Bonferroni F-test at user price alpha),
@@ -1900,6 +1910,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         completed &= out.converged;
     }
 
+    #[cfg(feature = "benchmark")]
+    experiment::phase("readout");
     // T0: coupled HMC.
     let mut coupled = None;
     if cfg.coupled && counter.total() < budget as u64 {

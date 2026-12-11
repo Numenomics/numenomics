@@ -5,6 +5,9 @@ edition = "2024"
 
 [workspace]
 
+[features]
+stopping-trial = ["numenomics-vnext/benchmark"]
+
 [dependencies]
 numenomics-core = { path = "../../crates/numenomics-core" }
 numenomics-diag = { path = "../../crates/numenomics-diag" }
@@ -13,3 +16,7 @@ numenomics-sbi = { path = "../../crates/numenomics-sbi" }
 numenomics-vnext = { path = "../../crates/numenomics-vnext" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[[example]]
+name = "stopping"
+required-features = ["stopping-trial"]
