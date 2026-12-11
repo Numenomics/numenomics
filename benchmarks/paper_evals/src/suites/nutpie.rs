@@ -288,4 +288,8 @@ impl EvalTarget for NutpieLowRankAniso50d {
     fn ref_moments(&self) -> Option<(Vec<f64>, Vec<f64>)> {
         Some((vec![0.0; self.dim], self.ref_sd.clone()))
     }
+
+    fn has_gaussian_marginals(&self) -> bool {
+        true
+    }
 }

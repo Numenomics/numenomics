@@ -441,8 +441,7 @@ impl Target for OodCrossedRePoisson {
         for k in 0..self.y.len() {
             let ui = self.u_idx[k];
             let vj = self.v_idx[k];
-            let eta =
-                (mu + beta * self.x_cov[k] + x[4 + ui] + x[4 + self.n_u + vj]).clamp(-20.0, 20.0);
+            let eta = mu + beta * self.x_cov[k] + x[4 + ui] + x[4 + self.n_u + vj];
             let lam = eta.exp();
             lp += self.y[k] * eta - lam - self.log_y_fact[k];
             let r = self.y[k] - lam;
@@ -633,8 +632,8 @@ impl Target for OodPeriodicGpTimeseries {
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         grad.fill(0.0);
         let mu = x[0];
-        let lsf = x[1].clamp(-6.0, 4.0);
-        let lell = x[2].clamp(-4.0, 4.0);
+        let lsf = x[1];
+        let lell = x[2];
         let lsy = x[3];
 
         let (lp0, g0) = normal_lpdf_grad(mu, 0.0, 3.0);

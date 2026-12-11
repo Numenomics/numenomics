@@ -77,6 +77,12 @@ pub trait EvalTarget: Target + Send + Sync {
         None
     }
 
+    /// `true` iff the exact target marginals are Gaussian with `(mean, sd) = ref_moments()`,
+    /// making 1D Gaussian Wasserstein-1 scoring meaningful.
+    fn has_gaussian_marginals(&self) -> bool {
+        false
+    }
+
     /// Optional forward simulator for SBI evaluation (`bayesflow_sbi` suite).
     fn simulator(&self) -> Option<SimulatorModel> {
         None
@@ -156,12 +162,16 @@ pub fn compute_moment_errors(
         let scale = ref_sd[j].abs().max(1e-8);
         let me = (hat_mean[j] - ref_mean[j]).abs() / scale;
         let se = (hat_sd[j] - ref_sd[j]).abs() / scale;
-        if me.is_finite() {
-            max_m = max_m.max(me);
-        }
-        if se.is_finite() {
-            max_s = max_s.max(se);
-        }
+        max_m = if me.is_nan() || max_m.is_nan() {
+            f64::NAN
+        } else {
+            max_m.max(me)
+        };
+        max_s = if se.is_nan() || max_s.is_nan() {
+            f64::NAN
+        } else {
+            max_s.max(se)
+        };
     }
     (Some(max_m), Some(max_s))
 }
@@ -179,7 +189,11 @@ pub fn compute_marginal_w1(draws: &[Vec<f64>], ref_mean: &[f64], ref_sd: &[f64])
     for j in 0..d {
         col.clear();
         for row in draws {
-            col.push(row[j]);
+            let v = row[j];
+            if !v.is_finite() {
+                return Some(f64::NAN);
+            }
+            col.push(v);
         }
         col.sort_by(f64::total_cmp);
         let scale = ref_sd[j].abs().max(1e-8);
@@ -251,7 +265,6 @@ pub fn compute_rhat_ess(chains: &[Vec<Vec<f64>>], dim: usize) -> (Option<f64>, O
     }
     let mut max_rhat = 0.0_f64;
     let mut min_ess = f64::INFINITY;
-    let mut any_valid = false;
     for j in 0..dim {
         let coord_chains: Vec<Vec<f64>> = chains
             .iter()
@@ -260,17 +273,16 @@ pub fn compute_rhat_ess(chains: &[Vec<Vec<f64>>], dim: usize) -> (Option<f64>, O
         let refs: Vec<&[f64]> = coord_chains.iter().map(Vec::as_slice).collect();
         let rhat = rank_split_rhat(&refs);
         let ess = bulk_tail_ess(&refs);
-        if rhat.value.is_finite() {
-            max_rhat = max_rhat.max(rhat.value);
-            any_valid = true;
-        }
-        if ess.ess_bulk.is_finite() {
-            min_ess = min_ess.min(ess.ess_bulk);
-        }
+        max_rhat = if rhat.value.is_nan() || max_rhat.is_nan() {
+            f64::NAN
+        } else {
+            max_rhat.max(rhat.value)
+        };
+        min_ess = if ess.ess_bulk.is_nan() || min_ess.is_nan() {
+            f64::NAN
+        } else {
+            min_ess.min(ess.ess_bulk)
+        };
     }
-    if !any_valid || !min_ess.is_finite() {
-        (None, None)
-    } else {
-        (Some(max_rhat), Some(min_ess))
-    }
+    (Some(max_rhat), Some(min_ess))
 }

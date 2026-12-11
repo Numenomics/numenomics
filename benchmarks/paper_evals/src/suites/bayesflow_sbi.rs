@@ -13,11 +13,104 @@ use crate::math::{
 };
 use crate::{EvalTarget, Suite};
 
-/// Uniform box prior `[-bound, bound]^d` mapped via `theta = bound * tanh(u/2)`?
-/// No, `SimulatorModel` takes a normalized `Proposal` prior directly in `theta` space,
-/// so we use a wide Gaussian prior matching the support scale for `TailFlow_SBI`.
-fn box_gaussian_prior(d: usize, sd: f64) -> Arc<dyn Proposal> {
-    Arc::new(GaussianProposal::isotropic(vec![0.0; d], sd))
+/// Exact `Logistic(0, 1)^d` prior in unconstrained `u`-space, matching
+/// `theta = lo + (hi - lo) * sigmoid(u)` with `theta ~ Uniform(lo, hi)^d`.
+struct LogisticBoxPrior {
+    dim: usize,
+}
+
+impl LogisticBoxPrior {
+    const fn new(dim: usize) -> Self {
+        Self { dim }
+    }
+}
+
+impl Proposal for LogisticBoxPrior {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn sample(&self, rng: &mut Substream) -> Vec<f64> {
+        (0..self.dim)
+            .map(|_| {
+                let w = substream_uniform(rng).clamp(1e-15, 1.0 - 1e-15);
+                (w / (1.0 - w)).ln()
+            })
+            .collect()
+    }
+
+    fn log_prob(&self, x: &[f64]) -> f64 {
+        x.iter().map(|&z| -softplus(-z) - softplus(z)).sum()
+    }
+
+    fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let mut lp = 0.0;
+        for (j, &z) in x.iter().enumerate() {
+            lp += -softplus(-z) - softplus(z);
+            grad[j] = 1.0 - 2.0 * sigmoid(z);
+        }
+        lp
+    }
+}
+
+/// Exact AR(1) Gaussian prior for `sbibm_bernoulli_glm`:
+/// `th[0] ~ N(0, sd0^2)`, `th[j] | th[j-1] ~ N(rho * th[j-1], 1 - rho^2)`.
+struct Ar1GaussianPrior {
+    dim: usize,
+    sd0: f64,
+    rho: f64,
+    sig_ar: f64,
+}
+
+impl Ar1GaussianPrior {
+    fn new(dim: usize, sd0: f64, rho: f64) -> Self {
+        Self {
+            dim,
+            sd0,
+            rho,
+            sig_ar: (1.0 - rho * rho).sqrt(),
+        }
+    }
+}
+
+impl Proposal for Ar1GaussianPrior {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn sample(&self, rng: &mut Substream) -> Vec<f64> {
+        let mut th = vec![0.0; self.dim];
+        if self.dim == 0 {
+            return th;
+        }
+        th[0] = self.sd0 * substream_normal(rng);
+        for j in 1..self.dim {
+            th[j] = self.rho * th[j - 1] + self.sig_ar * substream_normal(rng);
+        }
+        th
+    }
+
+    fn log_prob(&self, x: &[f64]) -> f64 {
+        let mut g = vec![0.0; self.dim];
+        self.log_prob_grad(x, &mut g)
+    }
+
+    fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        grad.fill(0.0);
+        if self.dim == 0 {
+            return 0.0;
+        }
+        let (lp0, g0) = normal_lpdf_grad(x[0], 0.0, self.sd0);
+        let mut lp = lp0;
+        grad[0] += g0;
+        for j in 1..self.dim {
+            let (lpk, gk) = normal_lpdf_grad(x[j], self.rho * x[j - 1], self.sig_ar);
+            lp += lpk;
+            grad[j] += gk;
+            grad[j - 1] -= self.rho * gk;
+        }
+        lp
+    }
 }
 
 fn substream_normal(rng: &mut Substream) -> f64 {
@@ -66,23 +159,29 @@ impl Target for SbibmTwoMoons {
 
         let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
         let s = t0 + t1;
-        let abs_s = (s * s + 1e-8).sqrt();
-        let dabs_ds = s / abs_s;
+        let abs_s = s.abs();
+        let dabs_ds = if s >= 0.0 { 1.0 } else { -1.0 };
 
         let y0 = self.x_obs[0] + abs_s * inv_sqrt2 - 0.25;
         let y1 = self.x_obs[1] - (-t0 + t1) * inv_sqrt2;
-        let r = (y0 * y0 + y1 * y1 + 1e-12).sqrt();
+        if y0 == 0.0 && y1 == 0.0 {
+            grad[0] = 0.0;
+            grad[1] = 0.0;
+            return f64::NEG_INFINITY;
+        }
+        let r_abs = y0.hypot(y1);
+        let sign_y0 = if y0 >= 0.0 { 1.0 } else { -1.0 };
+        let r_signed = sign_y0 * r_abs;
 
-        // r ~ N(0.1, 0.01^2) with Jacobian -ln(r) and smooth half-plane gate y0 > 0
+        // Exact simulator likelihood: a ~ Uniform(-pi/2, pi/2), r ~ Normal(0.1, 0.01^2)
         let sigma_r = 0.01;
-        let diff_r = (r - 0.1) / sigma_r;
-        let lp_r = -0.5 * diff_r * diff_r - r.ln();
-        let gate_k = 40.0;
-        let lp_gate = -softplus(-gate_k * y0);
+        let diff_r = (r_signed - 0.1) / sigma_r;
+        let lp_r =
+            -PI.ln() - sigma_r.ln() - 0.5 * (2.0 * PI).ln() - 0.5 * diff_r * diff_r - r_abs.ln();
 
-        let dlp_dr = -diff_r / sigma_r - 1.0 / r;
-        let dlp_dy0 = dlp_dr * (y0 / r) + gate_k * sigmoid(-gate_k * y0);
-        let dlp_dy1 = dlp_dr * (y1 / r);
+        let dlp_dr_abs = (-diff_r / sigma_r) * sign_y0 - 1.0 / r_abs;
+        let dlp_dy0 = dlp_dr_abs * (y0 / r_abs);
+        let dlp_dy1 = dlp_dr_abs * (y1 / r_abs);
 
         let dy0_dt0 = dabs_ds * inv_sqrt2;
         let dy0_dt1 = dabs_ds * inv_sqrt2;
@@ -95,7 +194,7 @@ impl Target for SbibmTwoMoons {
         grad[0] = g_t0 * dt0 + dlj0;
         grad[1] = g_t1 * dt1 + dlj1;
 
-        lp_r + lp_gate + lj0 + lj1
+        lp_r + lj0 + lj1
     }
 }
 
@@ -108,20 +207,27 @@ impl EvalTarget for SbibmTwoMoons {
         Suite::BayesflowSbi
     }
 
+    fn test_point(&self) -> Vec<f64> {
+        let u = 2.0 * 0.25_f64.atanh();
+        vec![u, u]
+    }
+
     fn simulator(&self) -> Option<SimulatorModel> {
         let x_obs = self.x_obs.to_vec();
         Some(SimulatorModel {
-            simulate: Arc::new(move |theta, rng| {
+            simulate: Arc::new(move |u, rng| {
+                let t0 = -1.0 + 2.0 * sigmoid(u[0]);
+                let t1 = -1.0 + 2.0 * sigmoid(u[1]);
                 let a = (substream_uniform(rng) - 0.5) * PI;
                 let r = 0.1 + 0.01 * substream_normal(rng);
                 let p0 = r * a.cos() + 0.25;
                 let p1 = r * a.sin();
                 let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
-                let s0 = -(theta[0] + theta[1]).abs() * inv_sqrt2;
-                let s1 = (-theta[0] + theta[1]) * inv_sqrt2;
+                let s0 = -(t0 + t1).abs() * inv_sqrt2;
+                let s1 = (-t0 + t1) * inv_sqrt2;
                 vec![p0 + s0, p1 + s1]
             }),
-            prior: box_gaussian_prior(2, 0.58),
+            prior: Arc::new(LogisticBoxPrior::new(2)),
             y_obs: x_obs,
             n_simulations: 2000,
         })
@@ -248,21 +354,22 @@ impl EvalTarget for SbibmSlcp {
             y_flat.push(self.y_obs[k][1]);
         }
         Some(SimulatorModel {
-            simulate: Arc::new(|theta, rng| {
-                let s1 = theta[2] * theta[2] + 1e-4;
-                let s2 = theta[3] * theta[3] + 1e-4;
-                let rho = theta[4].tanh();
+            simulate: Arc::new(|u, rng| {
+                let th: Vec<f64> = u.iter().map(|&z| -3.0 + 6.0 * sigmoid(z)).collect();
+                let s1 = th[2] * th[2] + 1e-4;
+                let s2 = th[3] * th[3] + 1e-4;
+                let rho = th[4].tanh();
                 let c = (1.0 - rho * rho).max(1e-8).sqrt();
                 let mut out = Vec::with_capacity(8);
                 for _ in 0..4 {
                     let z0 = substream_normal(rng);
                     let z1 = substream_normal(rng);
-                    out.push(theta[0] + s1 * z0);
-                    out.push(theta[1] + s2 * (rho * z0 + c * z1));
+                    out.push(th[0] + s1 * z0);
+                    out.push(th[1] + s2 * (rho * z0 + c * z1));
                 }
                 out
             }),
-            prior: box_gaussian_prior(5, 1.73),
+            prior: Arc::new(LogisticBoxPrior::new(5)),
             y_obs: y_flat,
             n_simulations: 2500,
         })
@@ -336,23 +443,28 @@ impl EvalTarget for SbibmGaussianMixture {
     }
 
     fn ref_moments(&self) -> Option<(Vec<f64>, Vec<f64>)> {
-        Some((vec![0.0, 0.0], vec![0.7106, 0.7106]))
+        Some((
+            vec![0.0, 0.0],
+            vec![0.14358387198231726, 0.14358387198231726],
+        ))
     }
 
     fn simulator(&self) -> Option<SimulatorModel> {
         Some(SimulatorModel {
-            simulate: Arc::new(|theta, rng| {
+            simulate: Arc::new(|u, rng| {
+                let t0 = -10.0 + 20.0 * sigmoid(u[0]);
+                let t1 = -10.0 + 20.0 * sigmoid(u[1]);
                 let s = if substream_uniform(rng) < 0.5 {
                     1.0
                 } else {
                     0.1
                 };
                 vec![
-                    theta[0] + s * substream_normal(rng),
-                    theta[1] + s * substream_normal(rng),
+                    t0 + s * substream_normal(rng),
+                    t1 + s * substream_normal(rng),
                 ]
             }),
-            prior: box_gaussian_prior(2, 5.77),
+            prior: Arc::new(LogisticBoxPrior::new(2)),
             y_obs: self.y_obs.to_vec(),
             n_simulations: 2000,
         })
@@ -480,7 +592,7 @@ impl EvalTarget for SbibmBernoulliGlm {
                 }
                 out
             }),
-            prior: box_gaussian_prior(self.dim, 1.5),
+            prior: Arc::new(Ar1GaussianPrior::new(self.dim, 2.0, 0.9)),
             y_obs: self.y.clone(),
             n_simulations: 2000,
         })
@@ -505,7 +617,7 @@ impl SbibmSirEpidemic {
         let obs_sigma = 25.0;
         let mut y_obs = [0.0; 10];
         for k in 0..10 {
-            y_obs[k] = (traj[k] + obs_sigma * substream_normal_sm(&mut rng)).max(0.0);
+            y_obs[k] = traj[k] + obs_sigma * substream_normal_sm(&mut rng);
         }
         Self { y_obs, obs_sigma }
     }
@@ -652,7 +764,7 @@ impl EvalTarget for SbibmSirEpidemic {
                 let gamma = x[1].clamp(-12.0, 6.0).exp();
                 let (traj, _) = integrate_sir_with_sens(beta, gamma);
                 traj.iter()
-                    .map(|&v| (v + obs_sigma * substream_normal(rng)).max(0.0))
+                    .map(|&v| v + obs_sigma * substream_normal(rng))
                     .collect()
             }),
             prior: Arc::new(GaussianProposal::from_chol(

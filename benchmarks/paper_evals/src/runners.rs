@@ -13,6 +13,7 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
+use numenomics_sbi::SbiEvidenceTier;
 use numenomics_vnext::target::Target;
 use numenomics_vnext::tce::pathfinder::{PathfinderConfig, multipath_basins};
 use numenomics_vnext::tce::smc::depth1_is;
@@ -159,11 +160,84 @@ fn score_moments(
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     if let Some((ref_m, ref_s)) = target.ref_moments() {
         let (me, se) = compute_moment_errors(draws, &ref_m, &ref_s);
-        let w1 = compute_marginal_w1(draws, &ref_m, &ref_s);
+        let w1 = if target.has_gaussian_marginals() {
+            compute_marginal_w1(draws, &ref_m, &ref_s)
+        } else {
+            None
+        };
         (me, se, w1)
     } else {
         (None, None, None)
     }
+}
+
+fn finalize_status(
+    base_status: &str,
+    max_rhat: Option<f64>,
+    min_ess: Option<f64>,
+    mean_err: Option<f64>,
+    sd_err: Option<f64>,
+) -> String {
+    let any_non_finite = [max_rhat, min_ess, mean_err, sd_err]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_finite());
+    if any_non_finite {
+        "invalid".to_string()
+    } else {
+        base_status.to_string()
+    }
+}
+
+/// Validate log-weights and perform systematic importance resampling, returning
+/// `(resampled_draws, ess_is)` or an error if weights are all-zero or non-finite.
+pub fn importance_resample(
+    draws: &[Vec<f64>],
+    log_weights: &[f64],
+    seed: u64,
+) -> Result<(Vec<Vec<f64>>, f64), &'static str> {
+    let n = draws.len();
+    if n == 0 || log_weights.len() != n {
+        return Err("empty or mismatched draws/log_weights");
+    }
+    if log_weights
+        .iter()
+        .any(|w| w.is_nan() || *w == f64::INFINITY)
+    {
+        return Err("non-finite (NaN or +Inf) log-weight");
+    }
+    let lse = log_sum_exp(log_weights);
+    if !lse.is_finite() {
+        return Err("all-zero importance weights");
+    }
+    let mut weights: Vec<f64> = log_weights.iter().map(|&lw| (lw - lse).exp()).collect();
+    let w_sum: f64 = weights.iter().sum();
+    if !(w_sum > 0.0 && w_sum.is_finite()) || weights.iter().any(|w| !w.is_finite()) {
+        return Err("invalid importance-weight sum");
+    }
+    for w in &mut weights {
+        *w /= w_sum;
+    }
+    let w_sq_sum: f64 = weights.iter().map(|w| w * w).sum();
+    if !(w_sq_sum > 0.0 && w_sq_sum.is_finite()) {
+        return Err("invalid squared importance-weight sum");
+    }
+    let ess_is = 1.0 / w_sq_sum;
+
+    let mut rng = SplitMix64::new(seed);
+    let mut resampled = Vec::with_capacity(n);
+    let u0 = rng.next_f64() / (n as f64);
+    let mut cdf = 0.0;
+    let mut idx = 0usize;
+    for i in 0..n {
+        let target_u = u0 + (i as f64) / (n as f64);
+        while idx + 1 < n && cdf + weights[idx] < target_u {
+            cdf += weights[idx];
+            idx += 1;
+        }
+        resampled.push(draws[idx].clone());
+    }
+    Ok((resampled, ess_is))
 }
 
 /// Run a single `(target, method, seed)` evaluation synchronously.
@@ -230,6 +304,13 @@ fn run_cascade_vnext(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
             let min_ess = res.diagnostics.ess;
             let ess_per_s = min_ess.map(|e| e / time_s.max(1e-9));
             let (mean_err, sd_err, sliced_w1) = score_moments(target.as_ref(), &res.draws);
+            let status = finalize_status(
+                if completed { "ok" } else { "incomplete" },
+                max_rhat,
+                min_ess,
+                mean_err,
+                sd_err,
+            );
             EvalRecord {
                 suite: target.suite().as_str().to_string(),
                 target: target.name().to_string(),
@@ -246,7 +327,7 @@ fn run_cascade_vnext(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
                 mean_err,
                 sd_err,
                 sliced_w1,
-                status: if completed { "ok" } else { "incomplete" }.to_string(),
+                status,
             }
         }
         Err(e) => EvalRecord {
@@ -342,6 +423,7 @@ fn run_nuts_variant(
             let (max_rhat, min_ess) = compute_rhat_ess(&chains, dim);
             let ess_per_s = min_ess.map(|e| e / time_s.max(1e-9));
             let (mean_err, sd_err, sliced_w1) = score_moments(target.as_ref(), &pooled);
+            let status = finalize_status("ok", max_rhat, min_ess, mean_err, sd_err);
 
             EvalRecord {
                 suite: target.suite().as_str().to_string(),
@@ -359,7 +441,7 @@ fn run_nuts_variant(
                 mean_err,
                 sd_err,
                 sliced_w1,
-                status: "ok".to_string(),
+                status,
             }
         }
         Err(e) => EvalRecord {
@@ -387,55 +469,54 @@ fn run_multipathfinder(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
     let counted = CountedTarget::new(Arc::clone(target));
     let pf_cfg = PathfinderConfig::new(20_000, 0x5046_0000_u64 + seed, 0.05);
     let t0 = Instant::now();
-    let mp = multipath_basins(&counted, None, &pf_cfg, 8, 0.1);
+    let mp = multipath_basins(&counted, None, &pf_cfg, 0.1);
     match mp {
         Ok(m) => {
             let is_run = depth1_is(&counted, &m.mixture, 1000, 0x5046_1000_u64 + seed);
             let time_s = t0.elapsed().as_secs_f64();
             let evals = counted.count();
 
-            // Systematic importance resampling from depth-1 IS log-weights
-            let n = is_run.draws.len();
-            let lse = log_sum_exp(&is_run.log_weights);
-            let weights: Vec<f64> = is_run
-                .log_weights
-                .iter()
-                .map(|&lw| (lw - lse).exp())
-                .collect();
-            let ess_is = 1.0 / weights.iter().map(|w| w * w).sum::<f64>().max(1e-12);
-
-            let mut rng = SplitMix64::new(0x5046_2000_u64 + seed);
-            let mut resampled = Vec::with_capacity(n);
-            let u0 = rng.next_f64() / (n as f64);
-            let mut cdf = 0.0;
-            let mut idx = 0usize;
-            for i in 0..n {
-                let target_u = u0 + (i as f64) / (n as f64);
-                while idx + 1 < n && cdf + weights[idx] < target_u {
-                    cdf += weights[idx];
-                    idx += 1;
+            match importance_resample(&is_run.draws, &is_run.log_weights, 0x5046_2000_u64 + seed) {
+                Ok((resampled, ess_is)) => {
+                    let (mean_err, sd_err, sliced_w1) = score_moments(target.as_ref(), &resampled);
+                    let status = finalize_status("ok", None, Some(ess_is), mean_err, sd_err);
+                    EvalRecord {
+                        suite: target.suite().as_str().to_string(),
+                        target: target.name().to_string(),
+                        dim: target.dim(),
+                        locked_ood: target.locked_ood(),
+                        method: "MultiPathfinder".to_string(),
+                        seed,
+                        time_s,
+                        evals,
+                        divs: 0,
+                        max_rhat: None,
+                        min_ess: Some(ess_is),
+                        ess_per_s: Some(ess_is / time_s.max(1e-9)),
+                        mean_err,
+                        sd_err,
+                        sliced_w1,
+                        status,
+                    }
                 }
-                resampled.push(is_run.draws[idx].clone());
-            }
-
-            let (mean_err, sd_err, sliced_w1) = score_moments(target.as_ref(), &resampled);
-            EvalRecord {
-                suite: target.suite().as_str().to_string(),
-                target: target.name().to_string(),
-                dim: target.dim(),
-                locked_ood: target.locked_ood(),
-                method: "MultiPathfinder".to_string(),
-                seed,
-                time_s,
-                evals,
-                divs: 0,
-                max_rhat: None,
-                min_ess: Some(ess_is),
-                ess_per_s: Some(ess_is / time_s.max(1e-9)),
-                mean_err,
-                sd_err,
-                sliced_w1,
-                status: "ok".to_string(),
+                Err(_) => EvalRecord {
+                    suite: target.suite().as_str().to_string(),
+                    target: target.name().to_string(),
+                    dim: target.dim(),
+                    locked_ood: target.locked_ood(),
+                    method: "MultiPathfinder".to_string(),
+                    seed,
+                    time_s,
+                    evals,
+                    divs: 0,
+                    max_rhat: None,
+                    min_ess: Some(f64::NAN),
+                    ess_per_s: Some(f64::NAN),
+                    mean_err: None,
+                    sd_err: None,
+                    sliced_w1: None,
+                    status: "failed".to_string(),
+                },
             }
         }
         Err(e) => EvalRecord {
@@ -493,6 +574,13 @@ fn run_tailflow_sbi(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
         Ok(sbi) => {
             let (mean_err, sd_err, sliced_w1) = score_moments(target.as_ref(), &sbi.draws);
             let n_draws = sbi.draws.len() as f64;
+            let base_status =
+                if sbi.tier == SbiEvidenceTier::T4LocalCalibrated && sbi.calibration.lc2st_passed {
+                    "ok"
+                } else {
+                    "unverified"
+                };
+            let status = finalize_status(base_status, None, Some(n_draws), mean_err, sd_err);
             EvalRecord {
                 suite: target.suite().as_str().to_string(),
                 target: target.name().to_string(),
@@ -509,7 +597,7 @@ fn run_tailflow_sbi(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
                 mean_err,
                 sd_err,
                 sliced_w1,
-                status: "ok".to_string(),
+                status,
             }
         }
         Err(e) => EvalRecord {

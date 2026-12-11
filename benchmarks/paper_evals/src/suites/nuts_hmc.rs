@@ -109,6 +109,10 @@ impl EvalTarget for Hg14Mvn250d {
     fn ref_moments(&self) -> Option<(Vec<f64>, Vec<f64>)> {
         Some((vec![0.0; self.dim], self.ref_sd.clone()))
     }
+
+    fn has_gaussian_marginals(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -379,8 +383,11 @@ impl Target for Hg14StochasticVol {
         let log_sigma = x[2];
 
         let phi = u_phi.tanh();
-        let dphi_du = 1.0 - phi * phi; // sech^2(u_phi)
-        let one_minus_phi2 = (1.0 - phi * phi).max(1e-12);
+        let abs_u = u_phi.abs();
+        let exp_neg2u = (-2.0 * abs_u).exp();
+        let sech_u = 2.0 * (-abs_u).exp() / (1.0 + exp_neg2u);
+        let one_minus_phi2 = sech_u * sech_u; // exact sech^2(u_phi) without cancellation
+        let log_sech_u = 2.0_f64.ln() - abs_u - (1.0 + exp_neg2u).ln();
         let sigma = log_sigma.exp();
         let inv_s2 = 1.0 / (sigma * sigma);
 
@@ -397,12 +404,11 @@ impl Target for Hg14StochasticVol {
         // Initial state h_0 ~ N(mu, sigma^2 / (1 - phi^2))
         let h0 = x[3];
         let diff0 = h0 - mu;
-        lp += 0.5 * one_minus_phi2.ln() - log_sigma - 0.5 * one_minus_phi2 * diff0 * diff0 * inv_s2;
+        lp += log_sech_u - log_sigma - 0.5 * one_minus_phi2 * diff0 * diff0 * inv_s2;
         grad[3] += -one_minus_phi2 * diff0 * inv_s2;
         grad[0] += one_minus_phi2 * diff0 * inv_s2;
         grad[2] += -1.0 + one_minus_phi2 * diff0 * diff0 * inv_s2;
-        let dlp_dphi0 = (-phi / one_minus_phi2) + phi * diff0 * diff0 * inv_s2;
-        grad[1] += dlp_dphi0 * dphi_du;
+        grad[1] += -phi + phi * one_minus_phi2 * diff0 * diff0 * inv_s2;
 
         // AR(1) transitions h_t | h_{t-1} ~ N(mu + phi * (h_{t-1} - mu), sigma^2)
         for t in 1..self.t_len {
@@ -415,7 +421,7 @@ impl Target for Hg14StochasticVol {
             grad[3 + t] += d_resid;
             grad[2 + t] -= d_resid * phi;
             grad[0] -= d_resid * (1.0 - phi);
-            grad[1] -= d_resid * (hprev - mu) * dphi_du;
+            grad[1] -= d_resid * (hprev - mu) * one_minus_phi2;
             grad[2] += -1.0 + resid * resid * inv_s2;
         }
 
