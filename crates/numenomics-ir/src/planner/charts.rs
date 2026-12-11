@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{DecisionKind, PassRecord, PlanDecision, Restorer, skeleton};
 use crate::error::{IrError, IrResult};
-use crate::graph::{Expr, FactorGraph, FactorKind, FactorNode};
+use crate::graph::{BinOp, Expr, FactorGraph, FactorKind, FactorNode, TNode};
 use crate::schema::{SupportConstraint, VarType};
 
 /// Specification for the ordinal intercept-collapse chart `d_k = c_k - b_0`.
@@ -137,7 +137,53 @@ pub fn inverse_partial_non_center(
 ///
 /// The transformation has unit Jacobian (`|det J| = 1`, `log |det J| = 0`), so no
 /// Jacobian factor is added. Each `c_k` is replaced by `d_k + b_0` in all factors and
-/// restored via [`Restorer::Substitution`].
+fn tape_node_to_expr(nodes: &[TNode], root: u32, f_sub: &dyn Fn(usize) -> Expr) -> Option<Expr> {
+    match nodes[root as usize] {
+        TNode::Const(v) => Some(Expr::Const(v)),
+        TNode::Slot(s) => Some(f_sub(s)),
+        TNode::Hole => None,
+        TNode::Un(op, a) => Some(Expr::Un(op, Box::new(tape_node_to_expr(nodes, a, f_sub)?))),
+        TNode::Bin(op, a, b) => Some(Expr::Bin(
+            op,
+            Box::new(tape_node_to_expr(nodes, a, f_sub)?),
+            Box::new(tape_node_to_expr(nodes, b, f_sub)?),
+        )),
+    }
+}
+
+/// Strip a single additive occurrence of `target_slot` (`+ target_slot`) from `nodes` rooted at
+/// `root`, returning the remaining expression rebuilt through `f_sub`.
+fn strip_additive_slot(
+    nodes: &[TNode],
+    root: u32,
+    target_slot: usize,
+    f_sub: &dyn Fn(usize) -> Expr,
+) -> Option<Expr> {
+    match nodes[root as usize] {
+        TNode::Slot(s) if s == target_slot => Some(Expr::c(0.0)),
+        TNode::Bin(BinOp::Add, a, b) => {
+            if let Some(a_rem) = strip_additive_slot(nodes, a, target_slot, f_sub) {
+                let b_expr = tape_node_to_expr(nodes, b, f_sub)?;
+                Some(a_rem + b_expr)
+            } else if let Some(b_rem) = strip_additive_slot(nodes, b, target_slot, f_sub) {
+                let a_expr = tape_node_to_expr(nodes, a, f_sub)?;
+                Some(a_expr + b_rem)
+            } else {
+                None
+            }
+        }
+        TNode::Bin(BinOp::Sub, a, b) => {
+            let a_rem = strip_additive_slot(nodes, a, target_slot, f_sub)?;
+            let b_expr = tape_node_to_expr(nodes, b, f_sub)?;
+            Some(a_rem - b_expr)
+        }
+        _ => None,
+    }
+}
+
+/// Apply the ordinal intercept-collapse chart `d_k = c_k - b_0` to a [`FactorGraph`],
+/// rewriting shift-invariant `OrderedLogistic` factors to cancel `b_0` so Stage-0 can
+/// collapse `b_0` analytically, and restoring `c_k = d_k + b_0` via [`Restorer::Substitution`].
 ///
 /// # Errors
 /// Returns [`IrError::InvalidGraph`] or [`IrError::PlannerRefused`] if slot indices or
@@ -214,9 +260,8 @@ pub fn apply_intercept_collapse_chart(
         .add_block(&spec.block_name, d_ty, &[spec.c_slots.len()], false)?;
     let d_offset = sk.graph.blocks()[d_block.0].con_offset;
     let slot_map = sk.slot_map.clone();
-    let b0_out = slot_map[spec.b0_slot].ok_or_else(|| {
-        IrError::InvalidGraph("b0_slot unexpectedly dropped by skeleton".into())
-    })?;
+    let b0_out = slot_map[spec.b0_slot]
+        .ok_or_else(|| IrError::InvalidGraph("b0_slot unexpectedly dropped by skeleton".into()))?;
 
     let subst: Vec<Expr> = (0..spec.c_slots.len())
         .map(|k| Expr::slot(d_offset + k) + Expr::slot(b0_out))
@@ -229,6 +274,30 @@ pub fn apply_intercept_collapse_chart(
         }
     };
     for f in g.factors() {
+        // Rewrite shift-invariant OrderedLogistic(eta, c_1..c_{K-1}) when every cutpoint is in
+        // `spec.c_slots` and `eta` contains `+ b0`: since `c_k - eta = (d_k + b0) - (r + b0) = d_k - r`,
+        // canceling `b0` algebraically removes `b0` from the likelihood scope so Stage-0 can
+        // collapse `b0` analytically.
+        if let FactorKind::OrderedLogistic { n_cat, .. } = f.kind
+            && f.args.len() == n_cat
+            && let Some(cut_indices) = (1..n_cat)
+                .map(|j| match f.tape.nodes[f.args[j] as usize] {
+                    TNode::Slot(s) => spec.c_slots.iter().position(|&c| c == s),
+                    _ => None,
+                })
+                .collect::<Option<Vec<usize>>>()
+            && let Some(eta_no_b0) =
+                strip_additive_slot(&f.tape.nodes, f.args[0], spec.b0_slot, &f_sub)
+        {
+            let mut new_args = Vec::with_capacity(n_cat);
+            new_args.push(eta_no_b0);
+            for k in cut_indices {
+                new_args.push(Expr::slot(d_offset + k));
+            }
+            let nf = FactorNode::new(f.label.clone(), f.kind.clone(), &new_args)?;
+            sk.graph.add_compiled_factor(nf)?;
+            continue;
+        }
         let nf = f.substituted(&f_sub, &|s| slot_map[s])?;
         sk.graph.add_compiled_factor(nf)?;
     }
@@ -283,11 +352,11 @@ pub fn apply_ratio_chart(
     let b_m = &g.blocks()[g.block_of_slot(spec.log_m_slot).0];
     if !matches!(
         b_d.ty,
-        VarType::Continuous | VarType::Constrained(SupportConstraint::LowerBound(0.0))
+        VarType::Constrained(SupportConstraint::LowerBound(lo)) if lo >= 0.0
     ) || b_d.con_dim != 1
     {
         return Err(IrError::PlannerRefused(
-            "ratio chart requires scalar Continuous or Positive d' block".into(),
+            "ratio chart requires scalar strictly-positive (LowerBound >= 0) d' block".into(),
         ));
     }
     if !matches!(b_m.ty, VarType::Continuous) || b_m.con_dim != 1 {
@@ -300,9 +369,9 @@ pub fn apply_ratio_chart(
     let u0_block = sk
         .graph
         .add_block(&spec.log_d_prime_name, VarType::Continuous, &[], false)?;
-    let u1_block = sk
-        .graph
-        .add_block(&spec.log_meta_d_prime_name, VarType::Continuous, &[], false)?;
+    let u1_block =
+        sk.graph
+            .add_block(&spec.log_meta_d_prime_name, VarType::Continuous, &[], false)?;
     let u0_slot = sk.graph.blocks()[u0_block.0].con_offset;
     let u1_slot = sk.graph.blocks()[u1_block.0].con_offset;
     let slot_map = sk.slot_map.clone();
@@ -325,7 +394,10 @@ pub fn apply_ratio_chart(
 
     // Exact triangular log-Jacobian: det ∂(exp(u0), u1 - u0) / ∂(u0, u1) = exp(u0).
     sk.graph.add_compiled_factor(FactorNode::new(
-        format!("ratio_chart_jacobian[{},{}]", spec.log_d_prime_name, spec.log_meta_d_prime_name),
+        format!(
+            "ratio_chart_jacobian[{},{}]",
+            spec.log_d_prime_name, spec.log_meta_d_prime_name
+        ),
         FactorKind::Expression,
         &[Expr::slot(u0_slot)],
     )?)?;
@@ -343,7 +415,10 @@ pub fn apply_ratio_chart(
 
     decisions.push(PlanDecision::new(
         DecisionKind::ChartApplied,
-        &format!("({}, {})", spec.log_d_prime_name, spec.log_meta_d_prime_name),
+        &format!(
+            "({}, {})",
+            spec.log_d_prime_name, spec.log_meta_d_prime_name
+        ),
         "ratio chart (d', log M) -> (log d', log meta_d') with exact triangular Jacobian u0",
     ));
 
@@ -410,7 +485,8 @@ pub fn apply_partial_non_center_chart(
     }
     for r in &spec.rules {
         if child_slots.contains(&r.scale_parent_slot)
-            || r.loc_parent_slot.is_some_and(|lp| child_slots.contains(&lp))
+            || r.loc_parent_slot
+                .is_some_and(|lp| child_slots.contains(&lp))
         {
             return Err(IrError::PlannerRefused(
                 "partial non-centering parent slot cannot also be a child slot in the same pass"
@@ -419,18 +495,39 @@ pub fn apply_partial_non_center_chart(
         }
     }
 
-    let all_replicated = spec
-        .rules
-        .iter()
-        .all(|r| g.blocks()[g.block_of_slot(r.child_slot).0].replicated);
+    // Group child slots by their original source block so crossed plate families and
+    // replicated/global metadata are preserved (never merged into one component).
+    let mut source_blocks: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (rule_idx, r) in spec.rules.iter().enumerate() {
+        let bid = g.block_of_slot(r.child_slot).0;
+        if let Some((_, list)) = source_blocks.iter_mut().find(|(b, _)| *b == bid) {
+            list.push(rule_idx);
+        } else {
+            source_blocks.push((bid, vec![rule_idx]));
+        }
+    }
+
     let mut sk = skeleton(g, &|s| child_slots.contains(&s))?;
-    let u_block = sk.graph.add_block(
-        &spec.block_name,
-        VarType::Continuous,
-        &[spec.rules.len()],
-        all_replicated,
-    )?;
-    let u_offset = sk.graph.blocks()[u_block.0].con_offset;
+    let mut u_slot_for_rule = vec![0usize; spec.rules.len()];
+    let multi_source = source_blocks.len() > 1;
+    for (bid, rule_indices) in &source_blocks {
+        let orig = &g.blocks()[*bid];
+        let name = if multi_source {
+            format!("{}_{}", spec.block_name, orig.name)
+        } else {
+            spec.block_name.clone()
+        };
+        let u_block = sk.graph.add_block(
+            &name,
+            VarType::Continuous,
+            &[rule_indices.len()],
+            orig.replicated,
+        )?;
+        let u_offset = sk.graph.blocks()[u_block.0].con_offset;
+        for (local_k, &rule_idx) in rule_indices.iter().enumerate() {
+            u_slot_for_rule[rule_idx] = u_offset + local_k;
+        }
+    }
     let slot_map = sk.slot_map.clone();
 
     let mut subst = Vec::with_capacity(spec.rules.len());
@@ -449,7 +546,7 @@ pub fn apply_partial_non_center_chart(
             }
             None => Expr::c(r.loc_offset),
         };
-        subst.push(loc + log_scale.clone().exp() * Expr::slot(u_offset + k));
+        subst.push(loc + log_scale.clone().exp() * Expr::slot(u_slot_for_rule[k]));
         jacs.push(log_scale);
     }
 
@@ -526,13 +623,22 @@ mod tests {
         let mut g = FactorGraph::new();
         let b0_blk = g.add_block("b0", VarType::Continuous, &[], false).unwrap();
         let c_blk = g
-            .add_block("c", VarType::Constrained(SupportConstraint::Ordered), &[3], false)
+            .add_block(
+                "c",
+                VarType::Constrained(SupportConstraint::Ordered),
+                &[3],
+                false,
+            )
             .unwrap();
         let s_b0 = g.blocks()[b0_blk.0].con_offset;
         let s_c = g.blocks()[c_blk.0].con_offset;
 
-        g.add_factor("b0_prior", FactorKind::Normal, &[Expr::slot(s_b0), Expr::c(0.0), Expr::c(1.0)])
-            .unwrap();
+        g.add_factor(
+            "b0_prior",
+            FactorKind::Normal,
+            &[Expr::slot(s_b0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
         for k in 0..3 {
             g.add_factor(
                 format!("c_prior[{k}]"),
@@ -618,21 +724,44 @@ mod tests {
             "det_fd={det_fd} vs det_exact={det_exact}"
         );
 
-        // Graph density invariance (Continuous d' with log|det J| = u0)
+        // Graph density invariance: Positive (LowerBound(0.0)) d' -> unconstrained (u0, u1).
+        // In g, unconstrained coordinate z0 = ln(d') = u0 already includes +u0 Jacobian;
+        // in g_chart, u0 is Continuous with explicit +u0 Jacobian, so lp_chart == lp_orig!
         let mut g = FactorGraph::new();
-        let dp = g.add_block("d_prime", VarType::Continuous, &[], false).unwrap();
-        let lm = g.add_block("log_m", VarType::Continuous, &[], false).unwrap();
+        let dp = g
+            .add_block(
+                "d_prime",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        let lm = g
+            .add_block("log_m", VarType::Continuous, &[], false)
+            .unwrap();
         let s_dp = g.blocks()[dp.0].con_offset;
         let s_lm = g.blocks()[lm.0].con_offset;
 
-        g.add_factor("dp_prior", FactorKind::Normal, &[Expr::slot(s_dp), Expr::c(1.0), Expr::c(1.5)])
-            .unwrap();
-        g.add_factor("lm_prior", FactorKind::Normal, &[Expr::slot(s_lm), Expr::c(0.0), Expr::c(1.0)])
-            .unwrap();
+        g.add_factor(
+            "dp_prior",
+            FactorKind::Normal,
+            &[Expr::slot(s_dp), Expr::c(1.0), Expr::c(1.5)],
+        )
+        .unwrap();
+        g.add_factor(
+            "lm_prior",
+            FactorKind::Normal,
+            &[Expr::slot(s_lm), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
         let meta_d = Expr::slot(s_dp) * Expr::slot(s_lm).exp();
         g.add_compiled_factor(
-            FactorNode::new("meta_lik", FactorKind::Normal, &[meta_d, Expr::c(1.2), Expr::c(0.5)])
-                .unwrap(),
+            FactorNode::new(
+                "meta_lik",
+                FactorKind::Normal,
+                &[meta_d, Expr::c(1.2), Expr::c(0.5)],
+            )
+            .unwrap(),
         )
         .unwrap();
 
@@ -646,11 +775,29 @@ mod tests {
         let (g_chart, _) = apply_ratio_chart(&g, &spec, &mut decisions).unwrap();
 
         let lp_chart = g_chart.eval_log_density(&[u0, u1]).unwrap();
-        let lp_orig = g.eval_log_density(&[d_prime, log_m]).unwrap();
+        let lp_orig = g.eval_log_density(&[u0, log_m]).unwrap();
         assert!(
-            (lp_chart - (lp_orig + u0)).abs() < 1e-12,
-            "lp_chart={lp_chart} vs lp_orig+u0={}",
-            lp_orig + u0
+            (lp_chart - lp_orig).abs() < 1e-12,
+            "lp_chart={lp_chart} vs lp_orig={lp_orig}"
+        );
+
+        // Unrestricted Continuous d' must be refused so negative support is never silently dropped.
+        let mut g_unrestricted = FactorGraph::new();
+        let dp_u = g_unrestricted
+            .add_block("d_prime", VarType::Continuous, &[], false)
+            .unwrap();
+        let lm_u = g_unrestricted
+            .add_block("log_m", VarType::Continuous, &[], false)
+            .unwrap();
+        let spec_u = RatioChartSpec {
+            d_prime_slot: g_unrestricted.blocks()[dp_u.0].con_offset,
+            log_m_slot: g_unrestricted.blocks()[lm_u.0].con_offset,
+            log_d_prime_name: "log_d_prime".into(),
+            log_meta_d_prime_name: "log_meta_d_prime".into(),
+        };
+        assert!(
+            apply_ratio_chart(&g_unrestricted, &spec_u, &mut Vec::new()).is_err(),
+            "ratio chart must refuse unrestricted Continuous d'"
         );
     }
 
@@ -683,16 +830,28 @@ mod tests {
         // Hierarchical FactorGraph test with J = 3 children
         let mut g = FactorGraph::new();
         let mu_b = g.add_block("mu", VarType::Continuous, &[], false).unwrap();
-        let ls_b = g.add_block("log_tau", VarType::Continuous, &[], false).unwrap();
-        let th_b = g.add_block("theta", VarType::Continuous, &[3], true).unwrap();
+        let ls_b = g
+            .add_block("log_tau", VarType::Continuous, &[], false)
+            .unwrap();
+        let th_b = g
+            .add_block("theta", VarType::Continuous, &[3], true)
+            .unwrap();
         let s_mu = g.blocks()[mu_b.0].con_offset;
         let s_ls = g.blocks()[ls_b.0].con_offset;
         let s_th = g.blocks()[th_b.0].con_offset;
 
-        g.add_factor("mu_prior", FactorKind::Normal, &[Expr::slot(s_mu), Expr::c(0.0), Expr::c(5.0)])
-            .unwrap();
-        g.add_factor("ls_prior", FactorKind::Normal, &[Expr::slot(s_ls), Expr::c(0.0), Expr::c(1.0)])
-            .unwrap();
+        g.add_factor(
+            "mu_prior",
+            FactorKind::Normal,
+            &[Expr::slot(s_mu), Expr::c(0.0), Expr::c(5.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "ls_prior",
+            FactorKind::Normal,
+            &[Expr::slot(s_ls), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
         let lambdas = [0.15, 0.55, 0.92];
         let mut rules = Vec::new();
         for j in 0..3 {
@@ -700,7 +859,11 @@ mod tests {
                 FactorNode::new(
                     format!("th_prior[{j}]"),
                     FactorKind::Normal,
-                    &[Expr::slot(s_th + j), Expr::slot(s_mu), Expr::slot(s_ls).exp()],
+                    &[
+                        Expr::slot(s_th + j),
+                        Expr::slot(s_mu),
+                        Expr::slot(s_ls).exp(),
+                    ],
                 )
                 .unwrap(),
             )
@@ -743,5 +906,165 @@ mod tests {
             "lp_chart={lp_chart} vs lp_orig+log_jac={}",
             lp_orig + expected_log_jac
         );
+    }
+
+    #[test]
+    fn intercept_collapse_exposes_ordered_logistic_cancellation_to_stage0() {
+        use crate::planner::{PlannerConfig, compile};
+
+        let mut g = FactorGraph::new();
+        let b0 = g.add_block("b0", VarType::Continuous, &[], false).unwrap();
+        let c = g
+            .add_block(
+                "c",
+                VarType::Constrained(SupportConstraint::Ordered),
+                &[2],
+                false,
+            )
+            .unwrap();
+        let s_b0 = g.blocks()[b0.0].con_offset;
+        let s_c = g.blocks()[c.0].con_offset;
+
+        g.add_factor(
+            "b0_prior",
+            FactorKind::Normal,
+            &[Expr::slot(s_b0), Expr::c(0.0), Expr::c(2.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "ord_obs",
+            FactorKind::OrderedLogistic { k: 2, n_cat: 3 },
+            &[Expr::slot(s_b0), Expr::slot(s_c), Expr::slot(s_c + 1)],
+        )
+        .unwrap();
+
+        let spec = InterceptCollapseSpec {
+            b0_slot: s_b0,
+            c_slots: vec![s_c, s_c + 1],
+            block_name: "d".into(),
+        };
+        let (g_chart, _) = apply_intercept_collapse_chart(&g, &spec, &mut Vec::new()).unwrap();
+
+        // OrderedLogistic factor must no longer depend on b0!
+        let ord_factor = g_chart
+            .factors()
+            .iter()
+            .find(|f| f.label == "ord_obs")
+            .unwrap();
+        assert!(
+            !ord_factor.scope.contains(&b0.0),
+            "b0 should be canceled from OrderedLogistic scope, got {:?}",
+            ord_factor.scope
+        );
+
+        // Stage-0 Gaussian collapse now eliminates b0, reducing dim from 3 to 2!
+        let plan = compile(&g_chart, &PlannerConfig::default()).unwrap();
+        assert_eq!(
+            plan.reduced().dim(),
+            2,
+            "Stage-0 should collapse prior-only b0 from 3 dims to 2"
+        );
+    }
+
+    #[test]
+    fn batched_partial_non_centering_preserves_crossed_plate_families() {
+        let mut g = FactorGraph::new();
+        let s_u = g
+            .add_block("log_tau_u", VarType::Continuous, &[], false)
+            .unwrap();
+        let s_v = g
+            .add_block("log_tau_v", VarType::Continuous, &[], false)
+            .unwrap();
+        let u = g.add_block("u", VarType::Continuous, &[2], true).unwrap();
+        let v = g.add_block("v", VarType::Continuous, &[2], true).unwrap();
+        let su = g.blocks()[s_u.0].con_offset;
+        let sv = g.blocks()[s_v.0].con_offset;
+        let ou = g.blocks()[u.0].con_offset;
+        let ov = g.blocks()[v.0].con_offset;
+
+        for i in 0..2 {
+            g.add_factor(
+                format!("u_prior[{i}]"),
+                FactorKind::Normal,
+                &[Expr::slot(ou + i), Expr::c(0.0), Expr::slot(su).exp()],
+            )
+            .unwrap();
+        }
+        for j in 0..2 {
+            g.add_factor(
+                format!("v_prior[{j}]"),
+                FactorKind::Normal,
+                &[Expr::slot(ov + j), Expr::c(0.0), Expr::slot(sv).exp()],
+            )
+            .unwrap();
+        }
+        for i in 0..2 {
+            for j in 0..2 {
+                g.add_factor(
+                    format!("lik[{i},{j}]"),
+                    FactorKind::Normal,
+                    &[
+                        Expr::c(0.0),
+                        Expr::slot(ou + i) + Expr::slot(ov + j),
+                        Expr::c(1.0),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        let spec = PartialNonCenterSpec {
+            rules: vec![
+                PartialNonCenterRule {
+                    child_slot: ou,
+                    scale_parent_slot: su,
+                    lambda: 0.5,
+                    beta_shift: 0.0,
+                    loc_parent_slot: None,
+                    loc_weight: 0.0,
+                    loc_offset: 0.0,
+                },
+                PartialNonCenterRule {
+                    child_slot: ou + 1,
+                    scale_parent_slot: su,
+                    lambda: 0.5,
+                    beta_shift: 0.0,
+                    loc_parent_slot: None,
+                    loc_weight: 0.0,
+                    loc_offset: 0.0,
+                },
+                PartialNonCenterRule {
+                    child_slot: ov,
+                    scale_parent_slot: sv,
+                    lambda: 0.5,
+                    beta_shift: 0.0,
+                    loc_parent_slot: None,
+                    loc_weight: 0.0,
+                    loc_offset: 0.0,
+                },
+                PartialNonCenterRule {
+                    child_slot: ov + 1,
+                    scale_parent_slot: sv,
+                    lambda: 0.5,
+                    beta_shift: 0.0,
+                    loc_parent_slot: None,
+                    loc_weight: 0.0,
+                    loc_offset: 0.0,
+                },
+            ],
+            block_name: "pnc".into(),
+        };
+        let (g_chart, _) = apply_partial_non_center_chart(&g, &spec, &mut Vec::new()).unwrap();
+        let fams = g_chart.detect_plate_families();
+        assert_eq!(
+            fams.families.len(),
+            2,
+            "batched PNC must preserve 2 separate crossed plate families, got {}",
+            fams.families.len()
+        );
+        assert_eq!(fams.families[0].plates.len(), 1);
+        assert_eq!(fams.families[0].plates[0].count, 2);
+        assert_eq!(fams.families[1].plates.len(), 1);
+        assert_eq!(fams.families[1].plates[0].count, 2);
     }
 }

@@ -438,10 +438,20 @@ mod tests {
         let mut g = FactorGraph::new();
         let b0 = g.add_block("b0", VarType::Continuous, &[], false).unwrap();
         let tau_u = g
-            .add_block("tau_u", VarType::Constrained(SupportConstraint::LowerBound(0.0)), &[], false)
+            .add_block(
+                "tau_u",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
             .unwrap();
         let tau_v = g
-            .add_block("tau_v", VarType::Constrained(SupportConstraint::LowerBound(0.0)), &[], false)
+            .add_block(
+                "tau_v",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
             .unwrap();
         let u = g.add_block("u", VarType::Continuous, &[3], true).unwrap();
         let v = g.add_block("v", VarType::Continuous, &[4], true).unwrap();
