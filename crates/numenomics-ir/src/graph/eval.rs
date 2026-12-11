@@ -557,4 +557,27 @@ impl FactorGraph {
         let seg = self.eval_ray_jet(x, v, Interval { lo: 0.0, hi: h }, disc)?;
         Ok(RayTaylor1::from_jets(&at0, &seg, h, quantity))
     }
+
+    /// Partial-derivative dual of the log-density with respect to coordinate
+    /// `axis` over the interval box `box_iv`, enclosing `d/d(theta_axis) ln pi(theta)`
+    /// uniformly for all `theta in box_iv` (including unbounded rays).
+    ///
+    /// # Errors
+    /// Returns [`IrError::DimensionMismatch`] if `axis >= box_iv.len()`, or propagates
+    /// [`FactorGraph::eval_interval_enclosure`] errors.
+    pub fn eval_box_axis_jet(&self, box_iv: &[Interval], axis: usize) -> IrResult<Dual<Interval>> {
+        if axis >= box_iv.len() {
+            return Err(IrError::DimensionMismatch {
+                expected: axis + 1,
+                actual: box_iv.len(),
+            });
+        }
+        let theta: Vec<Dual<Interval>> = box_iv
+            .iter()
+            .enumerate()
+            .map(|(j, &iv)| Dual::seed(iv, Interval::point(if j == axis { 1.0 } else { 0.0 })))
+            .collect();
+        let (slots, lj) = self.constrain_generic(&theta, &[])?;
+        self.sum_factors(&slots, &[], lj)
+    }
 }
