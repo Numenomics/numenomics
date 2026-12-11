@@ -1326,3 +1326,60 @@ fn main() {
     fs::write(out_path, json).expect("write out_json");
     eprintln!("[bakeoff] wrote {} runs to {}", runs.len(), out_path);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn motorcycle_graph_matches_motorcycle_raw_fn_density_deltas() {
+        let inp = MotorcycleInput {
+            n: 4,
+            m_f: 2,
+            m_g: 2,
+            y: vec![-0.4, 0.25, 0.9, -1.1],
+            phi_f: vec![0.6, -0.3, 0.2, 0.5, -0.4, 0.7, 0.1, -0.8],
+            lam_f: vec![0.5, 2.0],
+            phi_g: vec![0.4, 0.2, -0.5, 0.3, 0.7, -0.1, -0.2, 0.6],
+            lam_g: vec![0.5, 2.0],
+        };
+        let graph = motorcycle_graph(&inp);
+        let raw_fn = motorcycle_raw_fn(&inp);
+        let sqrt_2pi = (2.0 * PI).sqrt();
+
+        // Map non-centered theta_raw = [laf, llf, lag, llg, mu_g, z_f..., z_g...]
+        // to centered graph coords [laf, llf, lag, llg, mu_g, f=sf*z_f..., z_g...],
+        // accounting for the Jacobian sum_k ln(sf_k).
+        let eval_diff = |theta_raw: &[f64]| -> f64 {
+            let af = theta_raw[0].exp();
+            let lf = theta_raw[1].exp();
+            let mut theta_graph = theta_raw.to_vec();
+            let mut log_jac = 0.0;
+            for k in 0..inp.m_f {
+                let sp = af * af * sqrt_2pi * lf * (-0.5 * lf * lf * inp.lam_f[k]).exp();
+                let sf = (sp + 1e-10).sqrt();
+                theta_graph[5 + k] = sf * theta_raw[5 + k];
+                log_jac += sf.ln();
+            }
+            let lp_graph = graph.eval_log_density(&theta_graph).unwrap() + log_jac;
+            let mut grad = vec![0.0; theta_raw.len()];
+            let lp_raw = raw_fn(theta_raw, &mut grad).unwrap();
+            lp_graph - lp_raw
+        };
+
+        let base = vec![-0.2, 0.1, -0.4, 0.2, -0.8, 0.3, -0.5, 0.4, -0.2];
+        let base_diff = eval_diff(&base);
+        let probes = [
+            vec![-0.2, 0.1, -0.4, 0.2, -1.6, 0.3, -0.5, 0.4, -0.2],
+            vec![0.3, -0.4, 0.1, -0.2, 0.4, -0.7, 0.2, -0.3, 0.8],
+            vec![-0.6, 0.5, -0.1, 0.3, -1.2, 0.9, 0.4, -0.6, -0.5],
+        ];
+        for (i, probe) in probes.iter().enumerate() {
+            let delta = (eval_diff(probe) - base_diff).abs();
+            assert!(
+                delta < 1e-11,
+                "probe {i}: motorcycle_graph vs motorcycle_raw_fn log-density delta mismatch = {delta}"
+            );
+        }
+    }
+}
