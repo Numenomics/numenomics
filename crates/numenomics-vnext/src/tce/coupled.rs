@@ -203,6 +203,7 @@ fn whiten_inv(metric: &Metric, z: &[f64]) -> Vec<f64> {
     match metric {
         Metric::Diag(v) => z.iter().zip(v).map(|(a, b)| a * b.sqrt()).collect(),
         Metric::Dense(l) => crate::linalg::mul_lower(l, z.len(), z),
+        Metric::LowRankDiag(m) => m.mul_sqrt_inv_mass(z),
     }
 }
 
@@ -215,6 +216,7 @@ fn whiten(metric: &Metric, x: &[f64]) -> Vec<f64> {
             crate::linalg::solve_lower(l, x.len(), &mut z);
             z
         }
+        Metric::LowRankDiag(m) => m.solve_sqrt_inv_mass(x),
     }
 }
 
