@@ -45,6 +45,8 @@ pub mod hmc;
 pub mod metric_adapt;
 pub mod pathfinder;
 pub mod poe;
+pub mod polish;
+pub use polish::PolishDiagnostics;
 pub mod proposal;
 pub mod sbi_bridge;
 pub mod smc;
@@ -210,6 +212,10 @@ pub struct TceOutput {
     pub var: Vec<f64>,
     /// Total target evaluations.
     pub n_evals: u64,
+    /// Certified stratified IS polish diagnostics (`Some` when `draws`/`mean`/`var` were
+    /// upgraded by post-readout empirical mixture-IS polish while preserving the original
+    /// evidence source).
+    pub polish: Option<PolishDiagnostics>,
     /// Every phase finished within budget.
     pub completed: bool,
     /// Positive-weight single-ancestor collapses across islands (handled by continuation).
@@ -408,13 +414,15 @@ fn reference(target: &dyn Target, cfg: &TceConfig) -> Result<Reference, VNextErr
     .map(Reference::Multipath)
 }
 
+/// Pareto `k_hat` of raw importance log-weights.
+pub(crate) fn batch_k_hat_from_lw(lw: &[f64]) -> Option<f64> {
+    numenomics_diag::psis::compute_hz_psis(lw, numenomics_diag::psis::TiedWeightsPolicy::Undefined)
+        .k_hat
+}
+
 /// Pareto `k_hat` of a batch's importance weights.
 fn batch_k_hat(run: &IsRun) -> Option<f64> {
-    numenomics_diag::psis::compute_hz_psis(
-        &run.log_weights,
-        numenomics_diag::psis::TiedWeightsPolicy::Undefined,
-    )
-    .k_hat
+    batch_k_hat_from_lw(&run.log_weights)
 }
 
 /// Restart starts from a batch whose Pareto `k_hat` failed: its highest-weight draw, then
@@ -803,7 +811,7 @@ fn cross_product_mean_var(u: &[f64], v: &[f64]) -> (f64, f64) {
 ///    coordinates (`S4`).
 /// 3. `M = 16` deterministic Philox multi-scale Random Fourier Features `cos(w^T z)` and
 ///    `sin(w^T z)` (`2 M` tests), separating arbitrary higher-order joint mode drops.
-fn moments_agree(
+pub(crate) fn moments_agree(
     a: &[Vec<f64>],
     n_a: f64,
     b: &[Vec<f64>],
@@ -1164,19 +1172,39 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 };
             if agree {
                 let mut out = out;
+                let mut final_draws = pooled;
+                let mut rb_moments: Option<(Vec<f64>, Vec<f64>)> = if out.rb.n > 0 {
+                    Some((out.rb.mean(), out.rb.var()))
+                } else {
+                    None
+                };
+                let mut polish_diag = None;
+                if let Some(pol) = polish::try_polish_readout(
+                    active_tgt,
+                    &final_draws,
+                    out.convergence.ess_bulk,
+                    basins.as_deref(),
+                    &cfg.contract,
+                    budget.saturating_sub(counter.total() as usize),
+                    moments_agree,
+                ) {
+                    polish_diag = Some(pol.diagnostics());
+                    final_draws = pol.draws;
+                    rb_moments = Some((pol.mean, pol.var));
+                }
                 let (draws_theta, mean_v, var_v) = if let Some(t_tgt) = &frozen_tgt {
                     pilot_is.draws = t_tgt.push_forward_batch(&pilot_is.draws);
                     for chain in &mut out.chains {
                         *chain = t_tgt.push_forward_batch(chain);
                     }
-                    let pushed = t_tgt.push_forward_batch(&pooled);
+                    let pushed = t_tgt.push_forward_batch(&final_draws);
                     let (m, v) = moments(&pushed);
                     (pushed, m, v)
-                } else if out.rb.n > 0 {
-                    (pooled, out.rb.mean(), out.rb.var())
+                } else if let Some((m, v)) = rb_moments {
+                    (final_draws, m, v)
                 } else {
-                    let (m, v) = moments(&pooled);
-                    (pooled, m, v)
+                    let (m, v) = moments(&final_draws);
+                    (final_draws, m, v)
                 };
                 let n_evals = counter.total();
                 return Ok(TceOutput {
@@ -1200,6 +1228,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     mean: mean_v,
                     var: var_v,
                     n_evals,
+                    polish: polish_diag,
                     completed: n_evals <= budget as u64,
                     n_collapse: 0,
                     n_basins,
@@ -1382,6 +1411,17 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         } else {
             hier::FunnelTransform::identity(d)
         };
+        let rem = (budget as u64).saturating_sub(counter.total());
+        let polish_reserve = if multimodal
+            && depth >= 1
+            && cfg.contract.target_tier == RequestedTier::T2
+            && !cfg.require_evidence
+            && !cfg.coupled
+        {
+            (2 * cfg.contract.n_req_quantile(d) as u64).min(rem / 2)
+        } else {
+            0
+        };
         if ft.n_edges() > 0 {
             let z_draws: Vec<Vec<f64>> = draws
                 .iter()
@@ -1436,7 +1476,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 None,
                 None,
                 z_metric,
-                (budget as u64).saturating_sub(counter.total()),
+                (budget as u64)
+                    .saturating_sub(counter.total())
+                    .saturating_sub(polish_reserve),
                 true,
                 &asis_blocks,
             )?;
@@ -1530,7 +1572,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 basins.as_deref(),
                 global_q0,
                 init_metric,
-                (budget as u64).saturating_sub(counter.total()),
+                rem.saturating_sub(polish_reserve),
                 false,
                 &[],
             )?;
@@ -1657,6 +1699,33 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             }
         }
     }
+    let mut polished_moments: Option<(Vec<f64>, Vec<f64>)> = None;
+    let mut polish_diag: Option<PolishDiagnostics> = None;
+    if cfg.contract.target_tier == RequestedTier::T2
+        && !cfg.require_evidence
+        && !cfg.coupled
+        && !draws.is_empty()
+    {
+        let cloud_ess = match readout {
+            Readout::Stationary => stationary
+                .as_ref()
+                .map_or(n_eff_ensemble, |s| s.convergence.ess_bulk),
+            _ => n_eff_ensemble,
+        };
+        if let Some(pol) = polish::try_polish_readout(
+            active_tgt,
+            &draws,
+            cloud_ess,
+            basins.as_deref(),
+            &cfg.contract,
+            budget.saturating_sub(counter.total() as usize),
+            moments_agree,
+        ) {
+            polish_diag = Some(pol.diagnostics());
+            draws = pol.draws;
+            polished_moments = Some((pol.mean, pol.var));
+        }
+    }
     if let Some(t_tgt) = &frozen_tgt {
         draws = t_tgt.push_forward_batch(&draws);
         pilot_is.draws = t_tgt.push_forward_batch(&pilot_is.draws);
@@ -1680,8 +1749,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             }
         }
     }
-    let (mean_v, var_v) = match &stationary {
-        Some(s) if frozen_tgt.is_none() && readout == Readout::Stationary && s.rb.n > 0 => {
+    let (mean_v, var_v) = match (polished_moments, &stationary) {
+        (Some((m, v)), _) if frozen_tgt.is_none() => (m, v),
+        (_, Some(s)) if frozen_tgt.is_none() && readout == Readout::Stationary && s.rb.n > 0 => {
             (s.rb.mean(), s.rb.var())
         }
         _ if draws.is_empty() => (vec![f64::NAN; d], vec![f64::NAN; d]),
@@ -1710,6 +1780,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         mean: mean_v,
         var: var_v,
         n_evals,
+        polish: polish_diag,
         completed,
         n_collapse,
         n_basins,
