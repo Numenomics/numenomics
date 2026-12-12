@@ -21,8 +21,14 @@ const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 /// `1 / sqrt(2)` in `f64`.
 const FRAC_1_SQRT_2: f64 = core::f64::consts::FRAC_1_SQRT_2;
 
-/// `0.5 * ln(2 * pi)` in `f64` (nearest IEEE-754 double `0x3fed67f1c864beb5`, matching `numenomics-ir`).
-pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
+/// 1-ULP outward-rounded enclosure of `1 / sqrt(2)` (`0.7071067811865475244...`).
+const FRAC_1_SQRT_2_IV: Interval = Interval {
+    lo: 0.707_106_781_186_547_5,
+    hi: 0.707_106_781_186_547_6,
+};
+
+/// `0.5 * ln(2 * pi)` in `f64` (nearest IEEE-754 double `0x3fed67f1c864beb5`, unified with `numenomics-ir`).
+pub use numenomics_ir::special::HALF_LN_2PI;
 
 /// 1-ULP outward-rounded enclosure of `0.5 * ln(2 * pi)` (`F-6` & `F-7`).
 pub const HALF_LN_2PI_IV: Interval = Interval {
@@ -366,126 +372,23 @@ impl Interval {
 
 // ============================================================================
 // High-precision pure-Rust erf / erfc / norm_cdf / inv_norm_cdf
-// (Cody's rational Chebyshev approximation, ~1e-15 relative accuracy)
+// (Unified with `numenomics_ir::special` Lentz continued fraction)
 // ============================================================================
 
-/// High-accuracy pure-Rust `erf(x)` using Cody's rational Chebyshev approximation.
+/// High-accuracy pure-Rust `erf(x)` delegating to [`numenomics_ir::special::erf`].
+#[inline]
 #[must_use]
-#[allow(clippy::excessive_precision, clippy::unreadable_literal)]
 pub fn erf_f64(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    let ax = x.abs();
-    if ax <= 0.46875 {
-        const A: [f64; 5] = [
-            3.16112374387056560e00,
-            1.13864154151050156e02,
-            3.77485237685302021e02,
-            3.20937758913846947e03,
-            1.85777706184603153e-01,
-        ];
-        const B: [f64; 4] = [
-            2.36012909523441209e01,
-            2.44024637934444173e02,
-            1.28261652607737228e03,
-            2.84423683343917062e03,
-        ];
-        let ysq = x * x;
-        let mut xnum = A[4] * ysq;
-        let mut xden = ysq;
-        for i in 0..3 {
-            xnum = (xnum + A[i]) * ysq;
-            xden = (xden + B[i]) * ysq;
-        }
-        x * (xnum + A[3]) / (xden + B[3])
-    } else {
-        let erfc_ax = erfc_positive_large(ax);
-        let res = 1.0 - erfc_ax;
-        if x < 0.0 { -res } else { res }
-    }
+    numenomics_ir::special::erf(x)
 }
 
-/// High-accuracy pure-Rust `erfc(x)` using Cody's rational Chebyshev approximation.
+/// High-accuracy pure-Rust `erfc(x)` delegating to [`numenomics_ir::special::erfc`]
+/// (Lentz continued fraction with exact 26-bit split exponentiation through the full
+/// subnormal tail down to `f64::from_bits(1)`).
+#[inline]
 #[must_use]
 pub fn erfc_f64(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if (-0.46875..=0.46875).contains(&x) {
-        1.0 - erf_f64(x)
-    } else if x > 0.46875 {
-        erfc_positive_large(x)
-    } else {
-        2.0 - erfc_positive_large(-x)
-    }
-}
-
-#[allow(clippy::excessive_precision, clippy::unreadable_literal)]
-fn erfc_positive_large(ax: f64) -> f64 {
-    if ax <= 4.0 {
-        const C: [f64; 9] = [
-            5.64188496988670089e-01,
-            8.88314979438837594e00,
-            6.61191906371416295e01,
-            2.98635138197400131e02,
-            8.81952221241769090e02,
-            1.71204761263407058e03,
-            2.05107837782607147e03,
-            1.23033935479799725e03,
-            2.15311535474403846e-08,
-        ];
-        const D: [f64; 8] = [
-            1.57449261107098347e01,
-            1.17693950891312499e02,
-            5.37181101862009858e02,
-            1.62138957456669019e03,
-            3.29079923573345963e03,
-            4.36261909014324716e03,
-            3.43936767414372164e03,
-            1.23033935480374942e03,
-        ];
-        let mut xnum = C[8] * ax;
-        let mut xden = ax;
-        for i in 0..7 {
-            xnum = (xnum + C[i]) * ax;
-            xden = (xden + D[i]) * ax;
-        }
-        let res = (xnum + C[7]) / (xden + D[7]);
-        let ysq = (ax * 16.0).trunc() / 16.0;
-        let del = (ax - ysq) * (ax + ysq);
-        (-ysq * ysq).exp() * (-del).exp() * res
-    } else if ax < 27.0 {
-        const P: [f64; 6] = [
-            3.05326634961232344e-01,
-            3.60344899949804439e-01,
-            1.25781726111229246e-01,
-            1.60837851487422766e-02,
-            6.58749161529837803e-04,
-            1.63153871373020978e-02,
-        ];
-        const Q: [f64; 5] = [
-            2.56852019228982231e00,
-            1.87295284992346047e00,
-            5.27905102951428412e-01,
-            6.05183413124413191e-02,
-            2.33520497626869185e-03,
-        ];
-        let ysq = 1.0 / (ax * ax);
-        let mut xnum = P[5] * ysq;
-        let mut xden = ysq;
-        for i in 0..4 {
-            xnum = (xnum + P[i]) * ysq;
-            xden = (xden + Q[i]) * ysq;
-        }
-        let res = ysq * (xnum + P[4]) / (xden + Q[4]);
-        let corr = (INV_SQRT_2PI * core::f64::consts::SQRT_2 - res) / ax;
-        let ysq2 = (ax * 16.0).trunc() / 16.0;
-        let del = (ax - ysq2) * (ax + ysq2);
-        (-ysq2 * ysq2).exp() * (-del).exp() * corr
-    } else {
-        0.0
-    }
+    numenomics_ir::special::erfc(x)
 }
 
 /// Standard normal CDF `Phi(x)`.
@@ -501,22 +404,59 @@ pub fn norm_cdf_f64(x: f64) -> f64 {
 
 /// Outward-rounded enclosure of `Phi(hi) - Phi(lo)` for `lo <= hi`.
 ///
-/// Avoids catastrophic cancellation in both tails by using `erfc` when `lo > 0` or `hi < 0`.
+/// Avoids catastrophic cancellation in both tails by using `erfc` when `lo >= 0` or `hi <= 0`,
+/// outward-rounds the `1 / sqrt(2)` scaling so `2 x^2`-amplified argument error never escapes
+/// the ULP margin, and enforces a subnormal floor `>= f64::from_bits(1)` whenever `lo < hi`
+/// has finite `lo` (positive tail) or finite `hi` (negative tail) and `erfc` underflows.
 #[must_use]
 pub fn norm_cdf_diff_interval(lo: f64, hi: f64) -> Interval {
+    if lo.is_nan() || hi.is_nan() {
+        return Interval { lo: 0.0, hi: 1.0 };
+    }
     if hi <= lo {
         return Interval::point(0.0);
     }
     if lo >= 0.0 {
-        // Phi(hi) - Phi(lo) = 0.5 * (erfc(lo / sqrt(2)) - erfc(hi / sqrt(2)))
-        let a = lo * FRAC_1_SQRT_2;
-        let b = hi * FRAC_1_SQRT_2;
-        let lower_tail_lo = step_down_ulps(erfc_f64(a), ERF_ULP_MARGIN).max(0.0);
-        let lower_tail_hi = step_up_ulps(erfc_f64(a), ERF_ULP_MARGIN).min(2.0);
-        let upper_tail_lo = step_down_ulps(erfc_f64(b), ERF_ULP_MARGIN).max(0.0);
-        let upper_tail_hi = step_up_ulps(erfc_f64(b), ERF_ULP_MARGIN).min(2.0);
+        // Note: hi > lo and lo >= 0.0 implies lo < +inf is finite and the true integral is > 0.
+        // Phi(hi) - Phi(lo) = 0.5 * (erfc(lo / sqrt(2)) - erfc(hi / sqrt(2))).
+        let a_iv = Interval::point(lo).mul(FRAC_1_SQRT_2_IV);
+        let a_lo = a_iv.lo.max(0.0);
+        let a_hi = a_iv.hi.max(0.0);
+        let lower_tail_lo = if a_hi.is_infinite() {
+            0.0
+        } else {
+            step_down_ulps(erfc_f64(a_hi), ERF_ULP_MARGIN).max(0.0)
+        };
+        let lower_tail_hi = if a_lo.is_infinite() {
+            f64::from_bits(1)
+        } else {
+            step_up_ulps(erfc_f64(a_lo), ERF_ULP_MARGIN)
+                .max(f64::from_bits(1))
+                .min(2.0)
+        };
+        let (upper_tail_lo, upper_tail_hi) = if hi.is_infinite() {
+            (0.0, 0.0)
+        } else {
+            let b_iv = Interval::point(hi).mul(FRAC_1_SQRT_2_IV);
+            let b_lo = b_iv.lo.max(0.0);
+            let b_hi = b_iv.hi.max(0.0);
+            let u_lo = if b_hi.is_infinite() {
+                0.0
+            } else {
+                step_down_ulps(erfc_f64(b_hi), ERF_ULP_MARGIN).max(0.0)
+            };
+            let u_hi = if b_lo.is_infinite() {
+                f64::from_bits(1)
+            } else {
+                step_up_ulps(erfc_f64(b_lo), ERF_ULP_MARGIN).min(2.0)
+            };
+            (u_lo, u_hi)
+        };
         let diff_lo = (0.5 * (lower_tail_lo - upper_tail_hi)).next_down().max(0.0);
-        let diff_hi = (0.5 * (lower_tail_hi - upper_tail_lo)).next_up().min(1.0);
+        let diff_hi = (0.5 * (lower_tail_hi - upper_tail_lo))
+            .next_up()
+            .max(f64::from_bits(1))
+            .min(1.0);
         Interval {
             lo: diff_lo,
             hi: diff_hi.max(diff_lo),
@@ -526,14 +466,14 @@ pub fn norm_cdf_diff_interval(lo: f64, hi: f64) -> Interval {
         norm_cdf_diff_interval(-hi, -lo)
     } else {
         // lo < 0 < hi: 0.5 * (erf(hi / sqrt(2)) - erf(lo / sqrt(2)))
-        let a = Interval::point(lo).mul(Interval::point(FRAC_1_SQRT_2));
-        let b = Interval::point(hi).mul(Interval::point(FRAC_1_SQRT_2));
+        let a = Interval::point(lo).mul(FRAC_1_SQRT_2_IV);
+        let b = Interval::point(hi).mul(FRAC_1_SQRT_2_IV);
         let erf_a = a.erf();
         let erf_b = b.erf();
         let diff = erf_b.sub(erf_a).mul(Interval::point(0.5));
         Interval {
             lo: diff.lo.max(0.0),
-            hi: diff.hi.min(1.0).max(diff.lo.max(0.0)),
+            hi: diff.hi.max(f64::from_bits(1)).min(1.0).max(diff.lo.max(0.0)),
         }
     }
 }

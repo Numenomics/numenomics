@@ -13,8 +13,8 @@ use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::RunProvenance;
 use numenomics_core::rng::{RNG_SPEC_ID, Substream};
 
-/// `0.5 * ln(2 * pi)`.
-pub(crate) const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+/// `0.5 * ln(2 * pi)` (nearest IEEE-754 double `0x3fed67f1c864beb5`, unified with `numenomics-ir`).
+pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
 
 /// Numerically stable `ln(exp(a) + exp(b))`.
 #[inline]

@@ -935,6 +935,7 @@ dependencies = [
  "faer",
  "numenomics-algo",
  "numenomics-core",
+ "numenomics-ir",
  "rayon",
  "serde",
  "serde_json",

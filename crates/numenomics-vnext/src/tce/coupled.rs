@@ -317,11 +317,13 @@ impl CoupledPairState {
 /// Output of the coupled run.
 #[derive(Clone, Debug)]
 pub struct CoupledResult {
-    /// Unbiased estimate of `E[x]` (mean of `H_{k:m}` over finished pairs).
+    /// Unbiased estimate of `E[x]` (mean of `H_{k:m}` across all pairs when
+    /// `unbiased_complete` is `true`, or `NaN` when `n_censored > 0` / zero pairs so
+    /// conditioned `done`-only `tau <= M` averages are never silently reported as `T0`).
     pub mean: Vec<f64>,
-    /// Unbiased estimate of `E[x^2]`.
+    /// Unbiased estimate of `E[x^2]` (`NaN` when `!unbiased_complete`).
     pub second_moment: Vec<f64>,
-    /// Monte Carlo standard error of `mean` (i.i.d. pairs).
+    /// Monte Carlo standard error of `mean` (`NaN` when `!unbiased_complete`).
     pub mean_se: Vec<f64>,
     /// Meeting times `tau` of finished pairs.
     pub meeting_times: Vec<usize>,
@@ -329,6 +331,10 @@ pub struct CoupledResult {
     pub states: Vec<CoupledPairState>,
     /// Number of censored pairs.
     pub n_censored: usize,
+    /// `true` iff at least one pair ran and `n_censored == 0` (`F-11`: no pair was
+    /// post-hoc filtered by `tau <= M`, so `mean` / `second_moment` are unconditioned
+    /// unbiased `T0` estimators).
+    pub unbiased_complete: bool,
     /// Lag `L`.
     pub lag: usize,
     /// Frozen resolved MCI share the production pairs ran under (see
@@ -337,9 +343,26 @@ pub struct CoupledResult {
 }
 
 impl CoupledResult {
-    /// `true` iff every pair met (unbiasedness claim available).
-    pub fn complete(&self) -> bool {
-        self.n_censored == 0
+    /// `true` iff at least one pair ran and every pair met & reached `m` (`unbiased_complete`).
+    #[must_use]
+    pub const fn complete(&self) -> bool {
+        self.unbiased_complete
+    }
+
+    /// Borrow the unbiased `T0` mean estimate iff `unbiased_complete` holds (`None` when censored).
+    #[must_use]
+    pub fn unbiased_mean(&self) -> Option<&[f64]> {
+        self.unbiased_complete.then_some(self.mean.as_slice())
+    }
+
+    /// Fraction of pairs censored before completing `H_{k:m}` (`1.0` if no pairs ran).
+    #[must_use]
+    pub fn censored_fraction(&self) -> f64 {
+        if self.states.is_empty() {
+            1.0
+        } else {
+            self.n_censored as f64 / self.states.len() as f64
+        }
     }
 
     /// Empirical TV upper bound at iteration `t`: `mean(max(0, ceil((tau - L - t) / L)))`.
@@ -632,17 +655,29 @@ fn advance<F: Fn(&[f64]) -> Vec<f64>>(
 
 fn summarize(states: Vec<CoupledPairState>, cfg: &CoupledConfig) -> CoupledResult {
     let done: Vec<&CoupledPairState> = states.iter().filter(|s| s.done(cfg)).collect();
-    let est: Vec<Vec<f64>> = done.iter().map(|s| s.estimate(cfg)).collect();
     let d2 = states.first().map_or(0, |s| s.mcmc_sum.len());
     let d = d2 / 2;
-    let col = |j: usize| est.iter().map(|e| e[j]).collect::<Vec<f64>>();
-    let mean_v: Vec<f64> = (0..d).map(|j| mean(&col(j))).collect();
-    let second: Vec<f64> = (d..d2).map(|j| mean(&col(j))).collect();
-    let se: Vec<f64> = (0..d)
-        .map(|j| (variance(&col(j)) / est.len().max(1) as f64).sqrt())
-        .collect();
-    let meeting_times = done.iter().filter_map(|s| s.tau).collect();
     let n_censored = states.len() - done.len();
+    let unbiased_complete = !states.is_empty() && n_censored == 0;
+    let (mean_v, second, se) = if unbiased_complete {
+        let est: Vec<Vec<f64>> = done.iter().map(|s| s.estimate(cfg)).collect();
+        let col = |j: usize| est.iter().map(|e| e[j]).collect::<Vec<f64>>();
+        let m_v: Vec<f64> = (0..d).map(|j| mean(&col(j))).collect();
+        let s_v: Vec<f64> = (d..d2).map(|j| mean(&col(j))).collect();
+        let se_v: Vec<f64> = (0..d)
+            .map(|j| (variance(&col(j)) / est.len().max(1) as f64).sqrt())
+            .collect();
+        (m_v, s_v, se_v)
+    } else {
+        // F-11 Item 3: never report conditioned `done`-only (`tau <= M`) averages as
+        // unbiased `T0` estimates when any pair is censored (or no pairs ran).
+        (
+            vec![f64::NAN; d],
+            vec![f64::NAN; d],
+            vec![f64::NAN; d],
+        )
+    };
+    let meeting_times = done.iter().filter_map(|s| s.tau).collect();
     // The persisted frozen share: every state carries the share it ran under; a
     // run with no pairs falls back to the config's (already resolved) share.
     let imh_share = states.first().map_or(cfg.imh_share, |s| s.imh_share);
@@ -653,6 +688,7 @@ fn summarize(states: Vec<CoupledPairState>, cfg: &CoupledConfig) -> CoupledResul
         meeting_times,
         states,
         n_censored,
+        unbiased_complete,
         lag: cfg.lag,
         imh_share,
     }
@@ -829,6 +865,9 @@ pub struct MeetingSummary {
     pub meeting_times: Vec<usize>,
     /// Censored pairs.
     pub n_censored: usize,
+    /// Whether all pairs met without censoring (`n_censored == 0 && !meeting_times.is_empty()`).
+    #[serde(default)]
+    pub unbiased_complete: bool,
 }
 
 impl From<&CoupledResult> for MeetingSummary {
@@ -837,6 +876,7 @@ impl From<&CoupledResult> for MeetingSummary {
             lag: r.lag,
             meeting_times: r.meeting_times.clone(),
             n_censored: r.n_censored,
+            unbiased_complete: r.unbiased_complete,
         }
     }
 }
@@ -1310,5 +1350,54 @@ mod tests {
         let partial = run_coupled(&tgt, &q0, &cfg);
         assert_eq!(partial.imh_share, 1.0);
         let _ = resume_coupled(&tgt, partial, &cfg, 1000);
+    }
+
+    /// vNext F-11 Item 3 regression: when `n_censored > 0` (even if some pairs finished!),
+    /// `summarize` must flag `unbiased_complete == false` and withhold conditioned
+    /// `done`-only (`tau <= M`) averages (`NaN` / `unbiased_mean() == None`) until
+    /// resumption completes every pair.
+    #[test]
+    fn censored_run_withholds_conditioned_done_only_averages_until_resumed() {
+        use super::{CoupledConfig, resume_coupled_with_pi0, run_coupled};
+        use crate::tce::hmc::Metric;
+
+        let (tgt, q0) = bimodal();
+        // Reflection-only with tiny `max_iters` so same-basin pairs meet (`done > 0`)
+        // while cross-basin pairs are censored (`n_censored > 0`).
+        let mut cfg = CoupledConfig::from_kernel(0.4, 4, Metric::identity(1), 1, 1, 32, 99);
+        cfg.imh_share = 0.0;
+        cfg.rwm_prob = 0.5;
+        cfg.m = 2;
+        cfg.max_iters = 4;
+        let partial = run_coupled(&tgt, &q0, &cfg);
+        assert!(
+            !partial.meeting_times.is_empty() && partial.n_censored > 0,
+            "fixture requires mixed finished ({}) and censored ({}) pairs",
+            partial.meeting_times.len(),
+            partial.n_censored
+        );
+        assert!(!partial.unbiased_complete);
+        assert!(!partial.complete());
+        assert!(partial.unbiased_mean().is_none());
+        assert!(partial.mean[0].is_nan());
+        assert!(partial.second_moment[0].is_nan());
+        assert!(partial.mean_se[0].is_nan());
+        assert!(partial.censored_fraction() > 0.0 && partial.censored_fraction() < 1.0);
+
+        // Zero-pair edge case must also not claim unbiased completion.
+        let mut empty_cfg = cfg.clone();
+        empty_cfg.n_pairs = 0;
+        let empty_res = run_coupled(&tgt, &q0, &empty_cfg);
+        assert_eq!(empty_res.n_censored, 0);
+        assert!(!empty_res.unbiased_complete);
+        assert!(!empty_res.complete());
+
+        // Resuming the censored pairs to completion restores unbiased T0 moments.
+        let resumed = resume_coupled_with_pi0(&tgt, &q0, partial, &cfg, 5_000);
+        assert_eq!(resumed.n_censored, 0);
+        assert!(resumed.unbiased_complete);
+        assert!(resumed.complete());
+        assert!(resumed.unbiased_mean().is_some());
+        assert!(resumed.mean[0].is_finite() && resumed.second_moment[0].is_finite());
     }
 }

@@ -491,7 +491,7 @@ fn batched_block_csir_recovers_exact_moments_and_unbiased_z_across_100_blocks() 
         step_idx: 0,
     };
 
-    let half_ln_2pi = 0.918_938_533_204_672_7;
+    let half_ln_2pi = numenomics_gpu::vnext_soa::HALF_LN_2PI;
     let eval_logp = |block_i: usize, flat_idx: usize, proposals: &SoaParticleBuffer| -> f64 {
         let mut lp = 0.0;
         for d in 0..block_dim {
@@ -612,7 +612,7 @@ fn s19_conditional_block_csir_excludes_incumbent_from_evidence_estimate() {
         seed: 1919,
         step_idx: 0,
     };
-    let half_ln_2pi = 0.918_938_533_204_672_7;
+    let half_ln_2pi = numenomics_gpu::vnext_soa::HALF_LN_2PI;
     let eval_logp = |_block_i: usize, flat_idx: usize, proposals: &SoaParticleBuffer| -> f64 {
         let x = proposals.get(0, flat_idx);
         -0.5 * x * x - half_ln_2pi

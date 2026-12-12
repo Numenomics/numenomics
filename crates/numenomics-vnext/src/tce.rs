@@ -90,7 +90,8 @@ use crate::tce::smc::{
     smc_pass,
 };
 use crate::tce::stationary::{
-    GlobalQ0, SoaBackend, StationaryConfig, StationaryOutput, run_stationary_with_global_q0,
+    GlobalQ0, SoaBackend, StationaryConfig, StationaryOutput,
+    run_stationary_with_global_q0_and_rb_map,
 };
 
 /// TCE configuration: prices, hardware, and optional overrides.
@@ -755,6 +756,7 @@ fn continuation(
     max_evals: u64,
     force_pooled_nuts: bool,
     asis_blocks: &[hier::AsisBlock],
+    rb_map: Option<&(dyn Fn(&[f64]) -> Vec<f64> + Sync)>,
 ) -> Result<(StationaryOutput, Option<WidthDecision>), VNextError> {
     let d = tgt.dim();
     let n_req = cfg.contract.n_req();
@@ -804,8 +806,14 @@ fn continuation(
         high_curvature: force_pooled_nuts || !asis_blocks.is_empty(),
     };
     let global = global_q0.map(GlobalQ0::new);
-    let out =
-        run_stationary_with_global_q0(tgt, &inits, &scfg, cfg.soa_backend.as_deref(), global)?;
+    let out = run_stationary_with_global_q0_and_rb_map(
+        tgt,
+        &inits,
+        &scfg,
+        cfg.soa_backend.as_deref(),
+        global,
+        rb_map,
+    )?;
     Ok((out, dec))
 }
 
@@ -1439,6 +1447,13 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         let spec_budget = (budget as u64).saturating_sub(counter.total()) / 2;
         let spec_tgt = SpecBudgetTarget::new(active_tgt, spec_budget);
         let has_funnel = frozen_tgt.as_ref().is_some_and(|t| t.funnel().is_some());
+        let spec_rb_fn = |z: &[f64]| {
+            frozen_tgt
+                .as_ref()
+                .map_or_else(|| z.to_vec(), |t| t.push_forward(z))
+        };
+        let spec_rb_map: Option<&(dyn Fn(&[f64]) -> Vec<f64> + Sync)> =
+            frozen_tgt.is_some().then_some(&spec_rb_fn);
         if !pilot_draws.is_empty()
             && spec_budget >= 256
             && let Ok((out, dec)) = continuation(
@@ -1451,6 +1466,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 spec_budget,
                 high_d_unimodal_fast || has_funnel,
                 &[],
+                spec_rb_map,
             )
         {
             counter.add_grads(out.external_evals);
@@ -1493,8 +1509,10 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 #[cfg(feature = "benchmark")]
                 experiment::phase("readout");
                 let mut polish_diag = None;
-                if let Some(pol) = polish::try_polish_readout(
+                let mut draws_in_theta = false;
+                if let Some(pol) = polish::try_polish_readout_with_transform(
                     active_tgt,
+                    frozen_tgt.as_ref(),
                     &final_draws,
                     out.convergence.ess_bulk,
                     basins.as_deref(),
@@ -1505,21 +1523,19 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     polish_diag = Some(pol.diagnostics());
                     final_draws = pol.draws;
                     rb_moments = Some((pol.mean, pol.var));
+                    draws_in_theta = frozen_tgt.is_some();
                 }
-                let (draws_theta, mean_v, var_v) = if let Some(t_tgt) = &frozen_tgt {
+                if let Some(t_tgt) = &frozen_tgt {
                     pilot_is.draws = t_tgt.push_forward_batch(&pilot_is.draws);
                     for chain in &mut out.chains {
                         *chain = t_tgt.push_forward_batch(chain);
                     }
-                    let pushed = t_tgt.push_forward_batch(&final_draws);
-                    let (m, v) = moments(&pushed);
-                    (pushed, m, v)
-                } else if let Some((m, v)) = rb_moments {
-                    (final_draws, m, v)
-                } else {
-                    let (m, v) = moments(&final_draws);
-                    (final_draws, m, v)
-                };
+                    if !draws_in_theta {
+                        final_draws = t_tgt.push_forward_batch(&final_draws);
+                    }
+                }
+                let (mean_v, var_v) = rb_moments.unwrap_or_else(|| moments(&final_draws));
+                let draws_theta = final_draws;
                 let n_evals = counter.total();
                 return Ok(TceOutput {
                     log_z: f64::NAN,
@@ -1794,6 +1810,15 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 blk.funnel = Some(ft.clone());
             }
             let funnel_tgt = hier::FunnelTarget::new(active_tgt, ft.clone());
+            let ft_rb_fn = |w: &[f64]| {
+                let mut u = vec![0.0_f64; d];
+                let _ = ft.forward(w, &mut u);
+                if let Some(t_tgt) = &frozen_tgt {
+                    t_tgt.push_forward(&u)
+                } else {
+                    u
+                }
+            };
             let (mut out, mut dec) = continuation(
                 &funnel_tgt,
                 cfg,
@@ -1806,6 +1831,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     .saturating_sub(polish_reserve),
                 true,
                 &asis_blocks,
+                Some(&ft_rb_fn),
             )?;
             counter.add_grads(out.external_evals);
             let mut x_buf = vec![0.0_f64; d];
@@ -1841,6 +1867,15 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                         blk.funnel = Some(ft2.clone());
                     }
                     let funnel_tgt2 = hier::FunnelTarget::new(active_tgt, ft2.clone());
+                    let ft2_rb_fn = |w: &[f64]| {
+                        let mut u = vec![0.0_f64; d];
+                        let _ = ft2.forward(w, &mut u);
+                        if let Some(t_tgt) = &frozen_tgt {
+                            t_tgt.push_forward(&u)
+                        } else {
+                            u
+                        }
+                    };
                     let mut cfg2 = cfg.clone();
                     cfg2.contract.seed = cfg.contract.seed ^ 0xF720_0001;
                     if let Ok((mut out2, dec2)) = continuation(
@@ -1853,6 +1888,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                         remaining_ft2,
                         true,
                         &asis2,
+                        Some(&ft2_rb_fn),
                     ) {
                         counter.add_grads(out2.external_evals);
                         let ft2_improves = if out2.converged == out.converged {
@@ -1874,7 +1910,6 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                     }
                 }
             }
-            out.rb.n = 0;
             width = dec;
             stationary = Some(out);
         } else {
@@ -1890,6 +1925,13 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 .as_deref()
                 .is_some_and(|b| b.len() >= 2)
                 .then_some(q0.as_ref());
+            let std_rb_fn = |z: &[f64]| {
+                frozen_tgt
+                    .as_ref()
+                    .map_or_else(|| z.to_vec(), |t_tgt| t_tgt.push_forward(z))
+            };
+            let std_rb_map: Option<&(dyn Fn(&[f64]) -> Vec<f64> + Sync)> =
+                frozen_tgt.is_some().then_some(&std_rb_fn);
             let (out, dec) = continuation(
                 active_tgt,
                 cfg,
@@ -1900,6 +1942,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 rem.saturating_sub(polish_reserve),
                 false,
                 &[],
+                std_rb_map,
             )?;
             counter.add_grads(out.external_evals);
             width = dec;
@@ -2028,6 +2071,7 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
     }
     let mut polished_moments: Option<(Vec<f64>, Vec<f64>)> = None;
     let mut polish_diag: Option<PolishDiagnostics> = None;
+    let mut draws_in_theta = false;
     if cfg.contract.target_tier == RequestedTier::T2
         && !cfg.require_evidence
         && !cfg.coupled
@@ -2039,8 +2083,9 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
                 .map_or(n_eff_ensemble, |s| s.convergence.ess_bulk),
             _ => n_eff_ensemble,
         };
-        if let Some(pol) = polish::try_polish_readout(
+        if let Some(pol) = polish::try_polish_readout_with_transform(
             active_tgt,
+            frozen_tgt.as_ref(),
             &draws,
             cloud_ess,
             basins.as_deref(),
@@ -2051,10 +2096,13 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             polish_diag = Some(pol.diagnostics());
             draws = pol.draws;
             polished_moments = Some((pol.mean, pol.var));
+            draws_in_theta = frozen_tgt.is_some();
         }
     }
     if let Some(t_tgt) = &frozen_tgt {
-        draws = t_tgt.push_forward_batch(&draws);
+        if !draws_in_theta {
+            draws = t_tgt.push_forward_batch(&draws);
+        }
         pilot_is.draws = t_tgt.push_forward_batch(&pilot_is.draws);
         if let Some(prod) = &mut production_is {
             prod.draws = t_tgt.push_forward_batch(&prod.draws);
@@ -2077,10 +2125,8 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
         }
     }
     let (mean_v, var_v) = match (polished_moments, &stationary) {
-        (Some((m, v)), _) if frozen_tgt.is_none() => (m, v),
-        (_, Some(s)) if frozen_tgt.is_none() && readout == Readout::Stationary && s.rb.n > 0 => {
-            (s.rb.mean(), s.rb.var())
-        }
+        (Some((m, v)), _) => (m, v),
+        (_, Some(s)) if readout == Readout::Stationary && s.rb.n > 0 => (s.rb.mean(), s.rb.var()),
         _ if draws.is_empty() => (vec![f64::NAN; d], vec![f64::NAN; d]),
         _ => moments(&draws),
     };
@@ -3040,5 +3086,81 @@ mod tests {
         let out_t2 = super::run_tce(&tgt, &super::TceConfig::new(c_t2, hw)).unwrap();
         assert!(out_t2.completed);
         assert!(out_t2.draws.len() >= 100);
+    }
+
+    #[test]
+    fn tce_preserves_pushforward_polished_and_rb_moments_in_theta_space() {
+        use crate::laws::{HardwareProfile, RequestedTier, UserContract};
+        use crate::target::FnTarget;
+
+        // Shifted 2D banana target in theta-space:
+        //   u_0 ~ N(0, 1),  u_1 | u_0 ~ N(u_0^2 - 1, 0.25^2)
+        //   theta_0 = 4.0 + 1.5 * u_0        => E[theta_0] = 4.0,  Var(theta_0) = 2.25
+        //   theta_1 = -3.0 + 2.0 * u_1       => E[theta_1] = -3.0, Var(theta_1) = 4.0*(2.0 + 0.0625) = 8.25
+        // Strong curvature triggers FrozenTransform (affine + QuadraticShear), and
+        // T2 run triggers polish/RB readout in theta-space!
+        let banana_tgt = FnTarget::new(
+            2,
+            |th: &[f64]| {
+                let u0 = (th[0] - 4.0) / 1.5;
+                let u1 = (th[1] + 3.0) / 2.0;
+                let r1 = (u1 - (u0 * u0 - 1.0)) / 0.25;
+                -0.5 * (u0 * u0 + r1 * r1) - (1.5_f64 * 2.0 * 0.25).ln()
+            },
+            |th: &[f64], g: &mut [f64]| {
+                let u0 = (th[0] - 4.0) / 1.5;
+                let u1 = (th[1] + 3.0) / 2.0;
+                let diff1 = u1 - (u0 * u0 - 1.0);
+                let g_u1 = -diff1 / 0.0625;
+                let g_u0 = -u0 - g_u1 * (2.0 * u0);
+                g[0] = g_u0 / 1.5;
+                g[1] = g_u1 / 2.0;
+                let r1 = diff1 / 0.25;
+                -0.5 * (u0 * u0 + r1 * r1) - (1.5_f64 * 2.0 * 0.25).ln()
+            },
+        );
+
+        let hw = HardwareProfile::multicore(1e-5, 2, 16, 1 << 16);
+        let contract = UserContract {
+            target_tier: RequestedTier::T2,
+            epsilon: 0.08,
+            alpha: 0.05,
+            budget_evals: 40_000,
+            seed: 20261212,
+            ..UserContract::default()
+        };
+        let mut tce_cfg = super::TceConfig::new(contract, hw);
+        tce_cfg.require_evidence = false;
+        let out = super::run_tce(&banana_tgt, &tce_cfg).unwrap();
+        assert!(out.completed);
+        assert!(
+            (out.mean[0] - 4.0).abs() < 0.15,
+            "expected E[theta_0] ~ 4.0, got {}",
+            out.mean[0]
+        );
+        assert!(
+            (out.mean[1] - (-3.0)).abs() < 0.25,
+            "expected E[theta_1] ~ -3.0, got {}",
+            out.mean[1]
+        );
+        assert!(
+            (out.var[0] - 2.25).abs() < 0.35,
+            "expected Var(theta_0) ~ 2.25, got {}",
+            out.var[0]
+        );
+        assert!(
+            (out.var[1] - 8.25).abs() < 1.2,
+            "expected Var(theta_1) ~ 8.25, got {}",
+            out.var[1]
+        );
+        if let Some(st) = &out.stationary
+            && st.rb.n > 0
+        {
+            let rb_m = st.rb.mean();
+            assert!(
+                (rb_m[0] - 4.0).abs() < 0.25 && (rb_m[1] - (-3.0)).abs() < 0.35,
+                "stationary RB moments must be in theta-space (~[4.0, -3.0]), got {rb_m:?}"
+            );
+        }
     }
 }

@@ -651,6 +651,23 @@ pub fn run_stationary_with_global_q0(
     backend: Option<&dyn SoaBackend>,
     global: Option<GlobalQ0<'_>>,
 ) -> Result<StationaryOutput, VNextError> {
+    run_stationary_with_global_q0_and_rb_map(target, inits, cfg, backend, global, None)
+}
+
+/// [`run_stationary_with_global_q0`] with an optional pushforward map `rb_map` (`theta = T(z)`)
+/// so Rao-Blackwellized moments [`StationaryOutput::rb`] are accumulated directly on target
+/// coordinates when `target` evolves in latent coordinates `z`.
+///
+/// # Errors
+/// Same as [`run_stationary_with_global_q0`].
+pub fn run_stationary_with_global_q0_and_rb_map(
+    target: &dyn Target,
+    inits: &[Vec<f64>],
+    cfg: &StationaryConfig,
+    backend: Option<&dyn SoaBackend>,
+    global: Option<GlobalQ0<'_>>,
+    rb_map: Option<&(dyn Fn(&[f64]) -> Vec<f64> + Sync)>,
+) -> Result<StationaryOutput, VNextError> {
     if inits.is_empty() || cfg.chains == 0 {
         return Err(VNextError::InvalidInput(
             "stationary phase needs >= 1 initial point and >= 1 chain".into(),
@@ -668,7 +685,11 @@ pub fn run_stationary_with_global_q0(
         .map(|c| inits[superchain_of[c] % inits.len()].clone())
         .collect();
     let mut out = if cfg.use_mams {
-        run_mams(&counted, &starts, cfg)?
+        let mut o = run_mams(&counted, &starts, cfg)?;
+        if let Some(map) = rb_map {
+            o.rb = rb_from_mapped_chains(&o.chains, map);
+        }
+        o
     } else {
         match cfg.kernel {
             StationaryKernel::Chees => run_chees(
@@ -679,9 +700,14 @@ pub fn run_stationary_with_global_q0(
                 backend,
                 &superchain_of,
                 global,
+                rb_map,
             )?,
             StationaryKernel::PooledNuts => {
-                run_nuts(&counted, &starts, cfg, &counter, &superchain_of, global)?
+                let mut o = run_nuts(&counted, &starts, cfg, &counter, &superchain_of, global)?;
+                if let Some(map) = rb_map {
+                    o.rb = rb_from_mapped_chains(&o.chains, map);
+                }
+                o
             }
         }
     };
@@ -690,6 +716,26 @@ pub fn run_stationary_with_global_q0(
     out.converged = !out.trapped && out.convergence.met(cfg.n_req);
     out.n_evals = counter.total();
     Ok(out)
+}
+
+fn rb_from_mapped_chains(
+    chains: &[Vec<Vec<f64>>],
+    map: &(dyn Fn(&[f64]) -> Vec<f64> + Sync),
+) -> RbMoments {
+    let d = chains
+        .first()
+        .and_then(|c| c.first())
+        .map_or(0, |x| map(x).len());
+    let mut rb = RbMoments::new(d);
+    for x in chains.iter().flatten() {
+        let tx = map(x);
+        for j in 0..d.min(tx.len()) {
+            rb.sum[j] += tx[j];
+            rb.sum_sq[j] += tx[j] * tx[j];
+        }
+        rb.n += 1;
+    }
+    rb
 }
 
 fn empty_output(
@@ -871,7 +917,7 @@ fn estimate_pmr_cos_phi(pairs: &[(&[f64], &[f64])], d: usize, mean_acc: f64, alp
     (rho_sig * (2.0 * mean_acc - 1.0).max(0.0)).clamp(0.0, max_ergodic)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_chees(
     target: &dyn Target,
     starts: &[Vec<f64>],
@@ -880,6 +926,7 @@ fn run_chees(
     backend: Option<&dyn SoaBackend>,
     superchain_of: &[usize],
     global: Option<GlobalQ0<'_>>,
+    rb_map: Option<&(dyn Fn(&[f64]) -> Vec<f64> + Sync)>,
 ) -> Result<StationaryOutput, VNextError> {
     let d = target.dim();
     let pot = TargetPotential(target);
@@ -971,7 +1018,7 @@ fn run_chees(
                     )
                 };
                 if record {
-                    ch.rb.record(&ch.point.x, &o);
+                    ch.rb.record_mapped(&ch.point.x, &o, rb_map);
                     if let Some(g) = global.filter(|g| g.due(it)) {
                         let mut grng =
                             sampling::stream(cfg.seed, phase, c as u64, StreamTag::Proposal, it);
@@ -1152,7 +1199,7 @@ fn run_chees(
         let before = counter.total();
         let soa = match backend {
             Some(b) if use_backend => {
-                let r = soa_batch(b, &pot, target, &mut chains, &folds, nb, cfg.seed ^ it);
+                let r = soa_batch(b, &pot, target, &mut chains, &folds, nb, cfg.seed ^ it, rb_map);
                 if r.is_none() {
                     use_backend = false;
                 }
@@ -1215,6 +1262,7 @@ fn run_chees(
 /// step; appends the draws (plain moments) and moves every chain to its last draw.
 /// Returns `(divergences, external evaluations)`, or `None` on any backend failure or
 /// shape mismatch (the caller falls back to the CPU kernel).
+#[allow(clippy::too_many_arguments)]
 fn soa_batch(
     backend: &dyn SoaBackend,
     pot: &TargetPotential<'_>,
@@ -1223,6 +1271,7 @@ fn soa_batch(
     folds: &[Fold],
     nb: usize,
     seed: u64,
+    rb_map: Option<&(dyn Fn(&[f64]) -> Vec<f64> + Sync)>,
 ) -> Option<(u64, u64)> {
     let d = target.dim();
     let (m0, m1) = (
@@ -1257,9 +1306,17 @@ fn soa_batch(
         .collect::<Option<_>>()?;
     for ((ch, draws), point) in chains.iter_mut().zip(out.chains).zip(points) {
         for x in &draws {
-            for j in 0..d {
-                ch.rb.sum[j] += x[j];
-                ch.rb.sum_sq[j] += x[j] * x[j];
+            if let Some(map) = rb_map {
+                let tx = map(x);
+                for j in 0..d.min(tx.len()) {
+                    ch.rb.sum[j] += tx[j];
+                    ch.rb.sum_sq[j] += tx[j] * tx[j];
+                }
+            } else {
+                for j in 0..d {
+                    ch.rb.sum[j] += x[j];
+                    ch.rb.sum_sq[j] += x[j] * x[j];
+                }
             }
             ch.rb.n += 1;
         }

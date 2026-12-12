@@ -690,6 +690,56 @@ impl<'a> TransformedTarget<'a> {
         })
     }
 
+    /// Evaluate the pulled-back log-density `l_tilde(z) = l(theta) + log|det DPhi(z)|`
+    /// while simultaneously populating the pushed-forward target coordinate
+    /// `theta_out = Phi(z)` and the target-space score `grad_theta_out = grad_theta l(theta)`
+    /// in a single inner oracle evaluation.
+    pub fn eval_pushforward_and_target_grad(
+        &self,
+        z: &[f64],
+        theta_out: &mut Vec<f64>,
+        grad_theta_out: &mut Vec<f64>,
+    ) -> f64 {
+        let d = self.transform.dim;
+        theta_out.resize(d, 0.0);
+        grad_theta_out.resize(d, 0.0);
+        if z.len() != d || !z.iter().all(|v| v.is_finite()) {
+            theta_out.fill(0.0);
+            grad_theta_out.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        self.with_scratch(|sc| {
+            let log_det_t = self.transform.forward_into(z, &mut sc.ws);
+            if !log_det_t.is_finite() || !sc.ws.theta().iter().all(|v| v.is_finite()) {
+                theta_out.fill(0.0);
+                grad_theta_out.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+            let (lp, log_det_f) = if let Some(ft) = &self.funnel {
+                let ld_f = ft.forward(sc.ws.theta(), &mut sc.x_buf);
+                if !ld_f.is_finite() || !sc.x_buf.iter().all(|v| v.is_finite()) {
+                    theta_out.fill(0.0);
+                    grad_theta_out.fill(0.0);
+                    return f64::NEG_INFINITY;
+                }
+                theta_out.copy_from_slice(&sc.x_buf);
+                let lp = self.inner.log_density_grad(theta_out, grad_theta_out);
+                (lp, ld_f)
+            } else {
+                theta_out.copy_from_slice(sc.ws.theta());
+                let lp = self.inner.log_density_grad(theta_out, grad_theta_out);
+                (lp, 0.0)
+            };
+            let total = lp + log_det_t + log_det_f;
+            if lp.is_finite() && total.is_finite() && grad_theta_out.iter().all(|g| g.is_finite()) {
+                total
+            } else {
+                grad_theta_out.fill(0.0);
+                f64::NEG_INFINITY
+            }
+        })
+    }
+
     fn with_scratch<R>(&self, f: impl FnOnce(&mut TransformScratch) -> R) -> R {
         let mut sc = self
             .pool

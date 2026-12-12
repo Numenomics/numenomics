@@ -49,7 +49,8 @@ pub const DEFAULT_WARP_ALIGN: usize = 32;
 /// IEEE-754 binary32 unit roundoff `2^-24`.
 pub const F32_UNIT_ROUNDOFF: f64 = 5.960_464_477_539_063e-8;
 
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+/// `0.5 * ln(2 * pi)` (nearest IEEE-754 double `0x3fed67f1c864beb5`, unified with `numenomics-ir`).
+pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
 
 // ============================================================================
 // 1. True Coalesced SoA Particle Buffer (`[dim, stride]`)

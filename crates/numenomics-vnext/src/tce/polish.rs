@@ -21,7 +21,7 @@ use crate::num::{
     van_der_corput, variance as vec_variance, weighted_mean_var,
 };
 use crate::sampling::{self, StreamTag};
-use crate::target::Target;
+use crate::target::{Target, TransformedTarget};
 use crate::tce::pathfinder::PathfinderResult;
 use crate::tce::proposal::{GaussianProposal, MixtureProposal, Proposal, StudentTProposal};
 use crate::tce::stein_zv::{ZvSteinDiagnostics, fit_and_apply_zv_split};
@@ -1132,6 +1132,37 @@ pub fn try_polish_readout<F>(
 where
     F: Fn(&[Vec<f64>], f64, &[Vec<f64>], f64, f64, u64) -> bool,
 {
+    try_polish_readout_with_transform(
+        tgt,
+        None,
+        cloud,
+        cloud_ess,
+        basins,
+        contract,
+        budget_left,
+        moments_agree_fn,
+    )
+}
+
+/// Run the empirical mixture-IS polish on `cloud` (in `tgt`'s coordinates `z`), optionally
+/// pushing each sampled particle forward through `frozen_tgt` (`theta = T(z)`) so returned
+/// `draws`, Rao-Blackwellized `mean` / `var`, and ZV-Stein control variates (evaluated using
+/// the exact target-space score `grad_theta log pi_Theta(theta)`) all live in target
+/// `theta`-space without discarding polished moments.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn try_polish_readout_with_transform<F>(
+    tgt: &dyn Target,
+    frozen_tgt: Option<&TransformedTarget<'_>>,
+    cloud: &[Vec<f64>],
+    cloud_ess: f64,
+    basins: Option<&[PathfinderResult]>,
+    contract: &UserContract,
+    budget_left: usize,
+    moments_agree_fn: F,
+) -> Option<PolishResult>
+where
+    F: Fn(&[Vec<f64>], f64, &[Vec<f64>], f64, f64, u64) -> bool,
+{
     #[cfg(feature = "benchmark")]
     if !super::experiment::refinement_enabled() {
         return None;
@@ -1171,12 +1202,14 @@ where
     let n_rep_1 = n_is - n_rep_0;
     let rep_sizes = [n_rep_0, n_rep_1];
 
-    let mut xs: Vec<Vec<f64>> = Vec::with_capacity(n_is);
+    let mut xs_z: Vec<Vec<f64>> = Vec::with_capacity(n_is);
+    let mut thetas: Vec<Vec<f64>> = Vec::with_capacity(n_is);
     let mut comp_of: Vec<usize> = Vec::with_capacity(n_is);
     let mut proj_of: Vec<f64> = Vec::with_capacity(n_is);
     let mut lw: Vec<f64> = Vec::with_capacity(n_is);
 
-    let mut rep_xs: [Vec<Vec<f64>>; 2] = [Vec::with_capacity(n_rep_0), Vec::with_capacity(n_rep_1)];
+    let mut rep_thetas: [Vec<Vec<f64>>; 2] =
+        [Vec::with_capacity(n_rep_0), Vec::with_capacity(n_rep_1)];
     let mut rep_grads: [Vec<Vec<f64>>; 2] =
         [Vec::with_capacity(n_rep_0), Vec::with_capacity(n_rep_1)];
     let mut rep_lw: [Vec<f64>; 2] = [Vec::with_capacity(n_rep_0), Vec::with_capacity(n_rep_1)];
@@ -1224,7 +1257,7 @@ where
             let comp = &fitted.components[orig_k];
             for i in 0..cnt {
                 let draw = rqmc_student_t_sample(comp, i, &shift, &primes);
-                let (x, lq, proj, valid) =
+                let (x_z, lq, proj, valid) =
                     if let Some((ref mu_g, ref chol_g, ref shear, _, _)) = shear_state {
                         if let Some(u) = shear.try_inverse(&draw) {
                             let lu = mul_lower(chol_g, d, &u);
@@ -1240,21 +1273,31 @@ where
                         let proj: f64 = draw.iter().zip(axis).map(|(a, b)| a * b).sum();
                         (draw, lq, proj, true)
                     };
-                let mut grad = vec![0.0_f64; d];
+                let mut grad_theta = vec![0.0_f64; d];
+                let mut theta = Vec::new();
                 let w = if valid && lq.is_finite() {
-                    let lp = tgt.log_density_grad(&x, &mut grad);
-                    if lp.is_finite() {
+                    let lp = if let Some(t_tgt) = frozen_tgt {
+                        t_tgt.eval_pushforward_and_target_grad(&x_z, &mut theta, &mut grad_theta)
+                    } else {
+                        theta.clone_from(&x_z);
+                        tgt.log_density_grad(&x_z, &mut grad_theta)
+                    };
+                    if lp.is_finite() && theta.len() == d && theta.iter().all(|v| v.is_finite()) {
                         lp - lq
                     } else {
+                        theta.resize(d, 0.0);
+                        grad_theta.fill(0.0);
                         f64::NEG_INFINITY
                     }
                 } else {
+                    theta.resize(d, 0.0);
                     f64::NEG_INFINITY
                 };
-                rep_xs[r].push(x.clone());
-                rep_grads[r].push(grad);
+                rep_thetas[r].push(theta.clone());
+                rep_grads[r].push(grad_theta);
                 rep_lw[r].push(w);
-                xs.push(x);
+                xs_z.push(x_z);
+                thetas.push(theta);
                 comp_of.push(active_idx);
                 proj_of.push(proj);
                 lw.push(w);
@@ -1296,37 +1339,55 @@ where
         POLISH_STREAM_TAG,
     );
     let picked = sampling::systematic_resample(&mut res_rng, &ordered_w, m_out);
-    let resampled: Vec<Vec<f64>> = picked
+    let resampled_z: Vec<Vec<f64>> = picked
+        .iter()
+        .map(|&idx| xs_z[order[idx]].clone())
+        .collect();
+    let resampled_theta: Vec<Vec<f64>> = picked
         .into_iter()
-        .map(|idx| xs[order[idx]].clone())
+        .map(|idx| thetas[order[idx]].clone())
         .collect();
 
-    // Verify moment agreement against the input cloud so no mode is silently dropped.
+    // Verify moment agreement against the input cloud so no mode is silently dropped
+    // (checked in both latent z-space and, when transformed, pushed-forward theta-space).
     if !moments_agree_fn(
         cloud,
         cloud_ess,
-        &resampled,
+        &resampled_z,
         ess,
         contract.alpha,
         contract.seed,
     ) {
         return None;
     }
+    if let Some(t_tgt) = frozen_tgt {
+        let theta_cloud = t_tgt.push_forward_batch(cloud);
+        if !moments_agree_fn(
+            &theta_cloud,
+            cloud_ess,
+            &resampled_theta,
+            ess,
+            contract.alpha,
+            contract.seed,
+        ) {
+            return None;
+        }
+    }
 
     // Low-discrepancy van der Corput permutation so every prefix is evenly stratified
     // across all mixture components and along each component's principal axis.
-    let mut vdc_order: Vec<usize> = (0..resampled.len()).collect();
+    let mut vdc_order: Vec<usize> = (0..resampled_theta.len()).collect();
     vdc_order
         .sort_by(|&a, &b| van_der_corput(a as u64 + 1).total_cmp(&van_der_corput(b as u64 + 1)));
     let resampled: Vec<Vec<f64>> = vdc_order
         .into_iter()
-        .map(|i| resampled[i].clone())
+        .map(|i| resampled_theta[i].clone())
         .collect();
 
     let mut mean = Vec::with_capacity(d);
     let mut var = Vec::with_capacity(d);
     for j in 0..d {
-        let col: Vec<f64> = xs.iter().map(|x| x[j]).collect();
+        let col: Vec<f64> = thetas.iter().map(|x| x[j]).collect();
         let (m, v) = weighted_mean_var(&col, &weights);
         mean.push(m);
         var.push(v);
@@ -1358,11 +1419,11 @@ where
             let frac_1 = sum_1 / total_sum;
 
             let zv_on_1 = fit_and_apply_zv_split(
-                &rep_xs[0],
+                &rep_thetas[0],
                 &rep_grads[0],
                 &w_0,
                 ess_0,
-                &rep_xs[1],
+                &rep_thetas[1],
                 &rep_grads[1],
                 &w_1,
                 ess_1,
@@ -1370,11 +1431,11 @@ where
                 contract.alpha,
             );
             let zv_on_0 = fit_and_apply_zv_split(
-                &rep_xs[1],
+                &rep_thetas[1],
                 &rep_grads[1],
                 &w_1,
                 ess_1,
-                &rep_xs[0],
+                &rep_thetas[0],
                 &rep_grads[0],
                 &w_0,
                 ess_0,
@@ -1396,11 +1457,11 @@ where
                 };
                 let (m0, v0) = match &zv_on_0 {
                     Some(r) => (r.mean.clone(), r.var.clone()),
-                    None => raw_rep(&rep_xs[0], &w_0),
+                    None => raw_rep(&rep_thetas[0], &w_0),
                 };
                 let (m1, v1) = match &zv_on_1 {
                     Some(r) => (r.mean.clone(), r.var.clone()),
-                    None => raw_rep(&rep_xs[1], &w_1),
+                    None => raw_rep(&rep_thetas[1], &w_1),
                 };
 
                 let mut comb_mean = Vec::with_capacity(d);
@@ -1885,5 +1946,263 @@ mod tests {
             z_overflow,
             "inverse must fall back to full identity on overflow"
         );
+    }
+
+    #[test]
+    fn polish_with_nontrivial_frozen_transform_preserves_theta_moments_and_zv() {
+        use crate::target::{FnTarget, TransformedTarget};
+        use numenomics_algo::transform::{
+            AffineOperator, AffineWhitening, FrozenTransform, FunnelChild, FunnelTransform,
+            LocalChart, QuadraticShear,
+        };
+
+        // 3D nonlinear target in theta-space:
+        //   theta_0 ~ N(2.0, 1.0^2)
+        //   theta_1 | theta_0 ~ N(-1.5 + 0.4*(theta_2 + 1.0), exp(0.6*(theta_0 - 2.0)))
+        //   theta_2 ~ N(-1.0, 1.5^2)
+        // Exact analytical moments in theta-space:
+        //   E[theta]   = [2.0, -1.5, -1.0]
+        //   Var(theta_0) = 1.0
+        //   Var(theta_2) = 2.25
+        //   Var(theta_1) = 0.16 * 2.25 + E[exp(0.6*(theta_0 - 2.0))]
+        //                = 0.36 + exp(0.5 * 0.36) = 0.36 + exp(0.18)
+        let theta_target = FnTarget::new(
+            3,
+            |th: &[f64]| {
+                let d0 = th[0] - 2.0;
+                let d2 = th[2] + 1.0;
+                let log_var1 = 0.6 * d0;
+                let var1 = log_var1.exp();
+                let mu1 = -1.5 + 0.4 * d2;
+                let r1 = th[1] - mu1;
+                -0.5 * d0 * d0
+                    - 0.5 * (d2 / 1.5).powi(2)
+                    - 1.5_f64.ln()
+                    - 0.5 * log_var1
+                    - 0.5 * r1 * r1 / var1
+            },
+            |th: &[f64], g: &mut [f64]| {
+                let d0 = th[0] - 2.0;
+                let d2 = th[2] + 1.0;
+                let log_var1 = 0.6 * d0;
+                let var1 = log_var1.exp();
+                let mu1 = -1.5 + 0.4 * d2;
+                let r1 = th[1] - mu1;
+                let inv_var1 = 1.0 / var1;
+                g[0] = -d0 - 0.3 + 0.3 * r1 * r1 * inv_var1;
+                g[1] = -r1 * inv_var1;
+                g[2] = -d2 / 2.25 + 0.4 * r1 * inv_var1;
+                -0.5 * d0 * d0
+                    - 0.5 * (d2 / 1.5).powi(2)
+                    - 1.5_f64.ln()
+                    - 0.5 * log_var1
+                    - 0.5 * r1 * r1 / var1
+            },
+        );
+
+        // Non-trivial FrozenTransform T = T_nc o T_aff o T_qtm with funnel + affine + shear
+        // (deliberately NOT exact whitening, so latent z-space moments are near 0 while
+        // theta-space moments are [2.0, -1.5, -1.0]).
+        let funnel = FunnelTransform::from_parts(
+            3,
+            vec![0, 2, 1],
+            vec![FunnelChild {
+                child_idx: 1,
+                parent_idx: 0,
+                alpha: 0.3,
+                anchor_c: 2.0,
+                log_a: 0.0,
+                log_b: None,
+                fit_r2: 1.0,
+                loc_offset: -1.5,
+                loc_parents: vec![(2, 0.4, -1.0)],
+            }],
+        );
+        let affine = AffineWhitening {
+            dim: 3,
+            shift: vec![2.0, 0.0, -1.0],
+            op: AffineOperator::Diagonal {
+                scale: vec![1.0, 1.0, 1.5],
+                log_det: 1.5_f64.ln(),
+            },
+        };
+        let shear = QuadraticShear {
+            dim: 3,
+            free_indices: vec![0, 2],
+            basis: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            coeffs: vec![(1, 0, 0, 0.15)],
+            rho_before: 0.4,
+            rho_after: 0.1,
+        };
+        let tf = FrozenTransform {
+            dim: 3,
+            funnel,
+            affine,
+            shear,
+            charts: vec![LocalChart {
+                center: vec![0.0; 3],
+                scale: AffineWhitening::identity(3),
+                weight: 1.0,
+                mode_lp: 0.0,
+            }],
+            pathfinder_starts: Vec::new(),
+            mode_converged: true,
+            phase1_evals: 0,
+            phase1_nonfinite: 0,
+        };
+        assert_eq!(tf.validate(), Ok(()));
+
+        let t_tgt = TransformedTarget::new(&theta_target, tf.clone());
+        // Generate true latent z-draws by pushing exact theta-draws through T^{-1}.
+        let mut rng = sampling::stream(31415, PhaseDomain::Pilot, 0, StreamTag::Proposal, 77);
+        let mut z_cloud = Vec::with_capacity(400);
+        for _ in 0..400 {
+            let e = sampling::std_normal_vec(&mut rng, 3);
+            let th0 = 2.0 + e[0];
+            let th2 = -1.0 + 1.5 * e[2];
+            let th1 = -1.5 + 0.4 * (th2 + 1.0) + (0.3 * (th0 - 2.0)).exp() * e[1];
+            z_cloud.push(tf.inverse(&[th0, th1, th2]));
+        }
+
+        let contract = UserContract {
+            epsilon: 0.05,
+            alpha: 0.05,
+            budget_evals: 50_000,
+            seed: 31415,
+            ..UserContract::default()
+        };
+        let pol = try_polish_readout_with_transform(
+            &t_tgt,
+            Some(&t_tgt),
+            &z_cloud,
+            300.0,
+            None,
+            &contract,
+            24_000,
+            moments_agree,
+        )
+        .expect("polish on TransformedTarget should succeed");
+
+        let true_mean = [2.0, -1.5, -1.0];
+        let true_var = [1.0, 0.36 + 0.18_f64.exp(), 2.25];
+        for j in 0..3 {
+            assert!(
+                (pol.mean[j] - true_mean[j]).abs() < 0.05,
+                "theta polished mean[{j}] = {} vs true {}",
+                pol.mean[j],
+                true_mean[j]
+            );
+            assert!(
+                (pol.var[j] - true_var[j]).abs() < 0.10,
+                "theta polished var[{j}] = {} vs true {}",
+                pol.var[j],
+                true_var[j]
+            );
+        }
+        // Verify returned pol.draws are also in theta-space (mean ~ [2.0, -1.5, -1.0], not ~0).
+        let (draw_mean, _) = crate::tce::moments(&pol.draws);
+        for j in 0..3 {
+            assert!(
+                (draw_mean[j] - true_mean[j]).abs() < 0.08,
+                "theta resampled draw mean[{j}] = {} vs true {}",
+                draw_mean[j],
+                true_mean[j]
+            );
+        }
+
+        // Also verify ZV-Stein activates soundly in theta-space on a smooth light-tailed
+        // target under a non-trivial affine + shear FrozenTransform:
+        //   theta ~ N([3.5, -2.0, 1.25], diag(1.0, 4.0, 0.25))
+        let gauss_theta = FnTarget::new(
+            3,
+            |th: &[f64]| {
+                let d0 = th[0] - 3.5;
+                let d1 = (th[1] + 2.0) / 2.0;
+                let d2 = (th[2] - 1.25) / 0.5;
+                -0.5 * (d0 * d0 + d1 * d1 + d2 * d2) - (2.0_f64 * 0.5).ln()
+            },
+            |th: &[f64], g: &mut [f64]| {
+                let d0 = th[0] - 3.5;
+                let d1 = th[1] + 2.0;
+                let d2 = th[2] - 1.25;
+                g[0] = -d0;
+                g[1] = -d1 / 4.0;
+                g[2] = -d2 / 0.25;
+                -0.5 * (d0 * d0 + (d1 / 2.0).powi(2) + (d2 / 0.5).powi(2))
+            },
+        );
+        let tf_zv = FrozenTransform {
+            dim: 3,
+            funnel: FunnelTransform::identity(3),
+            affine: AffineWhitening {
+                dim: 3,
+                shift: vec![3.5, -2.0, 1.25],
+                op: AffineOperator::Diagonal {
+                    scale: vec![1.0, 2.0, 0.5],
+                    log_det: 0.0,
+                },
+            },
+            shear: QuadraticShear {
+                dim: 3,
+                free_indices: vec![0, 1, 2],
+                basis: vec![
+                    vec![1.0, 0.0, 0.0],
+                    vec![0.0, 1.0, 0.0],
+                    vec![0.0, 0.0, 1.0],
+                ],
+                coeffs: vec![(1, 0, 0, 0.25), (2, 0, 1, -0.2)],
+                rho_before: 0.5,
+                rho_after: 0.1,
+            },
+            charts: vec![LocalChart {
+                center: vec![0.0; 3],
+                scale: AffineWhitening::identity(3),
+                weight: 1.0,
+                mode_lp: 0.0,
+            }],
+            pathfinder_starts: Vec::new(),
+            mode_converged: true,
+            phase1_evals: 0,
+            phase1_nonfinite: 0,
+        };
+        assert_eq!(tf_zv.validate(), Ok(()));
+        let t_zv = TransformedTarget::new(&gauss_theta, tf_zv.clone());
+        let mut z_zv_cloud = Vec::with_capacity(400);
+        for _ in 0..400 {
+            let e = sampling::std_normal_vec(&mut rng, 3);
+            let th = [3.5 + e[0], -2.0 + 2.0 * e[1], 1.25 + 0.5 * e[2]];
+            z_zv_cloud.push(tf_zv.inverse(&th));
+        }
+        let pol_zv = try_polish_readout_with_transform(
+            &t_zv,
+            Some(&t_zv),
+            &z_zv_cloud,
+            250.0,
+            None,
+            &contract,
+            24_000,
+            moments_agree,
+        )
+        .expect("polish with ZV-Stein on TransformedTarget should succeed");
+        assert!(
+            pol_zv.zv_stein.is_some(),
+            "ZV-Stein should activate soundly in theta-space"
+        );
+        let zv_true_mean = [3.5, -2.0, 1.25];
+        let zv_true_var = [1.0, 4.0, 0.25];
+        for j in 0..3 {
+            assert!(
+                (pol_zv.mean[j] - zv_true_mean[j]).abs() < 1e-3,
+                "ZV-polished theta mean[{j}] = {} vs true {}",
+                pol_zv.mean[j],
+                zv_true_mean[j]
+            );
+            assert!(
+                (pol_zv.var[j] - zv_true_var[j]).abs() < 0.05,
+                "ZV-polished theta var[{j}] = {} vs true {}",
+                pol_zv.var[j],
+                zv_true_var[j]
+            );
+        }
     }
 }

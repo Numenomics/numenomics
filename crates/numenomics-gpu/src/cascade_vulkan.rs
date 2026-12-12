@@ -31,7 +31,7 @@ use crate::device::{
 /// `[N(0, I), t_7(1.15), t_3(1.50), t_1^ell(2.00), t_1^prod(2.00)]`.
 pub const DEFENSIVE_MIX_WEIGHTS: [f64; 5] = [0.50, 0.25, 0.15, 0.05, 0.05];
 
-const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
+const HALF_LN_2PI: f64 = crate::vnext_soa::HALF_LN_2PI;
 const ELLIPTICAL_T_SPECS: [(usize, f64, f64); 3] = [(1, 7.0, 1.15), (2, 3.0, 1.50), (3, 1.0, 2.00)];
 const PROD_CAUCHY_SCALE: f64 = 2.0;
 

@@ -788,7 +788,11 @@ fn tce_result(
         }
     }
     if let Some(c) = &out.coupled {
-        if c.complete() {
+        if c.unbiased_complete
+            && c.n_censored == 0
+            && !c.states.is_empty()
+            && c.mean.iter().all(|v| v.is_finite())
+        {
             res.claims.push(ClaimResult::new(
                 ClaimKind::UnbiasedExpectation,
                 EvidenceTier::T0,
@@ -797,7 +801,7 @@ fn tce_result(
                     .first()
                     .map(|s| (c.mean[0] - z * s, c.mean[0] + z * s)),
                 format!(
-                    "L-lag coupled HMC, L = {}, {} pairs",
+                    "L-lag coupled HMC, L = {}, {} pairs (0 censored)",
                     c.lag,
                     c.meeting_times.len()
                 ),
@@ -810,10 +814,19 @@ fn tce_result(
                 "Biswas–Jacob–Vanetti bound on TV(pi_0, pi) of the coupled chains (estimated)",
             ));
         } else {
+            let reason = if c.states.is_empty() {
+                "0 coupled pairs executed".to_string()
+            } else {
+                format!(
+                    "{} of {} coupled pairs censored (conditioned done-only estimate withheld)",
+                    c.n_censored,
+                    c.states.len()
+                )
+            };
             un.push(unresolved(
                 ClaimKind::UnbiasedExpectation,
                 EvidenceTier::T0,
-                format!("{} censored coupled pairs", c.n_censored),
+                reason,
             ));
         }
     }
@@ -2437,6 +2450,57 @@ mod tests {
         assert!(
             u.is_finite() && u >= expected_floor,
             "exterior bound {u} must be finite and >= {expected_floor}"
+        );
+    }
+
+    #[test]
+    fn censored_coupled_run_fails_t0_claim_verification() {
+        use crate::tce::coupled::{CoupledConfig, run_coupled};
+        use crate::tce::hmc::Metric;
+
+        let t = std_gaussian(1);
+        let contract = UserContract {
+            epsilon: 0.2,
+            budget_evals: 4_000,
+            target_tier: RequestedTier::T0,
+            seed: 51,
+            ..UserContract::default()
+        };
+        let mut cfg = TceConfig::new(contract.clone(), hw());
+        cfg.coupled = false;
+        let mut out = run_tce(&t, &cfg).unwrap();
+
+        // Inject a partially censored coupled run (some pairs met, some censored).
+        let q0 = GaussianProposal::isotropic(vec![6.0], 0.2);
+        let mut ccfg = CoupledConfig::from_kernel(0.05, 1, Metric::identity(1), 1, 1, 16, 77);
+        ccfg.imh_share = 0.0;
+        ccfg.rwm_prob = 0.5;
+        ccfg.m = 2;
+        ccfg.max_iters = 3;
+        let censored = run_coupled(&t, &q0, &ccfg);
+        assert!(censored.n_censored > 0 && !censored.unbiased_complete);
+        assert!(censored.mean[0].is_nan());
+        out.coupled = Some(censored);
+        out.completed = false;
+
+        let (res, un) = tce_result(&out, &t, "censored-t0", &contract);
+        assert!(
+            res.claim(ClaimKind::UnbiasedExpectation).is_none(),
+            "censored coupled pairs must never publish a T0 UnbiasedExpectation claim: {:?}",
+            res.claims
+        );
+        assert!(
+            un.iter().any(|u| {
+                u.kind == ClaimKind::UnbiasedExpectation
+                    && u.requested == EvidenceTier::T0
+                    && u.reason.contains("censored")
+            }),
+            "expected unresolved T0 UnbiasedExpectation reason mentioning censoring, got {un:?}"
+        );
+        let outcome = finish(res, &contract, un);
+        assert!(
+            !outcome.is_completed(),
+            "T0 verification must fail (Incomplete) when coupled pairs are censored"
         );
     }
 }

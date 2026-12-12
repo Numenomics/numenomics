@@ -664,15 +664,38 @@ impl RbMoments {
 
     /// Record one transition from `cur` with outcome `out`.
     pub fn record(&mut self, cur: &[f64], out: &HmcOutcome) {
+        self.record_mapped(cur, out, None);
+    }
+
+    /// Record one transition from `cur` with outcome `out`, optionally pushing states
+    /// forward through `map` (`theta = T(z)`) before accumulating Rao-Blackwell moments.
+    pub fn record_mapped(
+        &mut self,
+        cur: &[f64],
+        out: &HmcOutcome,
+        map: Option<&(dyn Fn(&[f64]) -> Vec<f64> + Sync)>,
+    ) {
         let a = out.accept_prob;
-        for i in 0..cur.len() {
-            let (xp, xc) = match &out.proposal {
-                Some(p) => (p.x[i], cur[i]),
-                None => (cur[i], cur[i]),
-            };
-            self.sum[i] += a * xp + (1.0 - a) * xc;
-            self.sum_sq[i] += a * xp * xp + (1.0 - a) * xc * xc;
-            self.sum_within[i] += a * (1.0 - a) * (xp - xc) * (xp - xc);
+        if let Some(f) = map {
+            let xc_vec = f(cur);
+            let xp_vec = out.proposal.as_ref().map(|p| f(&p.x));
+            let xp_slice = xp_vec.as_deref().unwrap_or(&xc_vec);
+            for i in 0..self.sum.len().min(xc_vec.len()).min(xp_slice.len()) {
+                let (xp, xc) = (xp_slice[i], xc_vec[i]);
+                self.sum[i] += a * xp + (1.0 - a) * xc;
+                self.sum_sq[i] += a * xp * xp + (1.0 - a) * xc * xc;
+                self.sum_within[i] += a * (1.0 - a) * (xp - xc) * (xp - xc);
+            }
+        } else {
+            for i in 0..cur.len() {
+                let (xp, xc) = match &out.proposal {
+                    Some(p) => (p.x[i], cur[i]),
+                    None => (cur[i], cur[i]),
+                };
+                self.sum[i] += a * xp + (1.0 - a) * xc;
+                self.sum_sq[i] += a * xp * xp + (1.0 - a) * xc * xc;
+                self.sum_within[i] += a * (1.0 - a) * (xp - xc) * (xp - xc);
+            }
         }
         self.n += 1;
     }

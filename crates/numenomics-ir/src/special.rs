@@ -109,8 +109,19 @@ fn erf_series(x: f64) -> f64 {
 
 /// `erfc(x)` for `x >= 1.5` via the modified Lentz continued fraction
 /// `erfc(x) = e^{-x^2}/sqrt(pi) * 1/(x + (1/2)/(x + 1/(x + (3/2)/(x + ...))))`.
+///
+/// Uses a 26-bit Veltkamp split `x = x_hi + x_lo` so `x_hi^2` is bit-exact in IEEE-754
+/// `f64`, and factors `e^{-x^2} = (e^{-x^2/2})^2` so division by `f * sqrt(pi)` executes
+/// in full 53-bit normal precision before a single multiplication into the subnormal tail
+/// (`26.6 < x < 27.3`, down to `f64::from_bits(1)`).
 fn erfc_cf(x: f64) -> f64 {
-    (-x * x).exp() / (erfc_cf_f(x) * PI.sqrt())
+    if x > 28.0 {
+        return 0.0;
+    }
+    let x_hi = f64::from_bits(x.to_bits() & !0x07FF_FFFF);
+    let del = (x - x_hi) * (x + x_hi);
+    let half_exp = (-0.5 * (x_hi * x_hi)).exp() * (-0.5 * del).exp();
+    (half_exp / (erfc_cf_f(x) * PI.sqrt())) * half_exp
 }
 
 /// Continued-fraction denominator `f` of [`erfc_cf`] (`erfc(x) = e^{-x^2}/(f sqrt(pi))`),

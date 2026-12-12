@@ -1498,3 +1498,63 @@ fn test_s25_robert_sampler_overflow_safe_extreme_bounds() {
         "S25 (R3): scaled mean={mean_scaled:.4} expected ~1.212 (overflow bug returned 1.0)"
     );
 }
+
+#[test]
+fn test_vnext_f3_norm_cdf_diff_interval_subnormal_tail_soundness() {
+    use numenomics_cert_pdmp::enclosure::{HALF_LN_2PI, erfc_f64, norm_cdf_diff_interval};
+
+    // 1. Subnormal tail [38.184, 38.50]: a = 38.184 / sqrt(2) = 27.00016574023204 > 27.0.
+    //    100-digit exact reference: Phi(38.50) - Phi(38.184) = 2.5952203739820142e-319.
+    //    Previously `erfc_positive_large(ax)` hard-returned 0.0 for ax >= 27.0, yielding
+    //    `hi = 8.399e-323` (~3,100-3,300x smaller than the true integral!).
+    let true_mass = 2.595_220_373_982_014e-319_f64;
+    let iv_pos = norm_cdf_diff_interval(38.184, 38.50);
+    assert!(
+        iv_pos.lo <= true_mass && true_mass <= iv_pos.hi,
+        "vNext F-3 unsoundness on [38.184, 38.50]: lo={:e} <= true={:e} <= hi={:e} failed",
+        iv_pos.lo,
+        true_mass,
+        iv_pos.hi
+    );
+    assert!(
+        iv_pos.lo > 2.58e-319 && iv_pos.hi < 2.61e-319,
+        "expected tight certified enclosure around 2.595e-319, got [{:e}, {:e}]",
+        iv_pos.lo,
+        iv_pos.hi
+    );
+    assert!(
+        erfc_f64(38.184 * core::f64::consts::FRAC_1_SQRT_2) > 5.0e-319,
+        "erfc_f64(27.00017) must not hard-return 0.0"
+    );
+
+    // 2. Symmetry in the negative subnormal tail [-38.50, -38.184].
+    let iv_neg = norm_cdf_diff_interval(-38.50, -38.184);
+    assert_eq!(iv_neg, iv_pos);
+
+    // 3. Normal-tail argument-amplification point [28.284271247461902, 29.0] (a ~ 20.0):
+    //    100-digit exact reference for the IEEE-754 f64 input lo = 28.284271247461902:
+    //    Phi(29.0) - Phi(lo) = 2.697932802514085333949179326963347e-176.
+    let true_a20 = 2.697_932_802_514_085_4e-176_f64;
+    let iv_a20 = norm_cdf_diff_interval(28.284_271_247_461_902, 29.0);
+    assert!(
+        iv_a20.lo <= true_a20 && true_a20 <= iv_a20.hi,
+        "unsound enclosure at a=20: lo={:e} <= true={:e} <= hi={:e} failed",
+        iv_a20.lo,
+        true_a20,
+        iv_a20.hi
+    );
+
+    // 4. Deep underflow beyond 2^-1074 ([40.0, 41.0]): true integral ~ 1.1e-348 > 0,
+    //    so certified upper bound must stay >= f64::from_bits(1).
+    let iv_deep = norm_cdf_diff_interval(40.0, 41.0);
+    assert_eq!(iv_deep.lo, 0.0);
+    assert!(
+        iv_deep.hi >= f64::from_bits(1),
+        "deep underflow tail upper bound must be >= f64::from_bits(1), got {:e}",
+        iv_deep.hi
+    );
+
+    // 5. Verify unified HALF_LN_2PI bit pattern matches numenomics-ir.
+    assert_eq!(HALF_LN_2PI.to_bits(), numenomics_ir::special::HALF_LN_2PI.to_bits());
+    assert_eq!(HALF_LN_2PI.to_bits(), 0x3fed_67f1_c864_beb5_u64);
+}
