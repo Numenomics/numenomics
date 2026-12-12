@@ -197,7 +197,16 @@ impl Radial {
     }
 
     pub(super) fn propose(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
-        let mut u = rng.uniform_f64();
+        let choice = rng.uniform_f64();
+        self.draw(rng, choice, None)
+    }
+
+    pub(super) fn draw(
+        &self,
+        rng: &mut Substream,
+        mut u: f64,
+        noise: Option<Vec<f64>>,
+    ) -> (Vec<f64>, f64) {
         let mut selected = &self.modes[0];
         for mode in &self.modes {
             selected = mode;
@@ -210,7 +219,10 @@ impl Radial {
         let scale = self.student_power.map_or(1., |power| {
             (power / chi_square(power - super::dimension(d), rng)).sqrt()
         });
-        let z = (0..d).map(|_| scale * rng.normal_f64()).collect();
+        let mut z = noise.unwrap_or_else(|| super::normal(rng, d));
+        for v in &mut z {
+            *v *= scale;
+        }
         let x = selected.decode(z);
         let log_q = self.log_q(&x);
         (x, log_q)

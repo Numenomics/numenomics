@@ -220,10 +220,21 @@ impl Grid {
     }
 
     pub(in crate::transport) fn propose(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
-        let mass = rng.uniform_f64() * self.cumulative[BINS + 1];
+        self.draw(
+            rng.uniform_f64(),
+            rng.uniform_f64(),
+            normal(rng, self.frame.basis.len()),
+        )
+    }
+
+    pub(in crate::transport) fn draw(
+        &self,
+        choice: f64,
+        uniform: f64,
+        z: Vec<f64>,
+    ) -> (Vec<f64>, f64) {
+        let mass = choice * self.cumulative[BINS + 1];
         let bin = self.cumulative.partition_point(|&v| v < mass);
-        let uniform = rng.uniform_f64();
-        let z = normal(rng, self.frame.basis.len());
         let ((x, conditional), marginal) = if bin == 0 || bin > BINS {
             let side = usize::from(bin > BINS);
             let i = side * BINS;

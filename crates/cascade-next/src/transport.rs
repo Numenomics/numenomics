@@ -1,5 +1,6 @@
 //! Fit on a separate random stream, freeze, then correct every production move.
 mod conditional;
+mod ensemble;
 mod radial;
 
 use super::{Chart, Density, Failure, PhaseDomain, Substream, norm2, sample};
@@ -125,11 +126,12 @@ impl Proposal {
                 return Some(Self::Gaussian(chart));
             }
         }
-        let guarded = matches!(config, Extension::Guarded(_));
+        let guarded = matches!(config, Extension::Guarded(_) | Extension::Ensemble(_));
         if let Some(q) = Conditional::find(target, d, rng, guarded) {
             return Some(Self::Conditional(q));
         }
-        if let Extension::Grid(seed) | Extension::Guarded(seed) = config {
+        if let Extension::Grid(seed) | Extension::Guarded(seed) | Extension::Ensemble(seed) = config
+        {
             let mut probe = Substream::new(seed, PhaseDomain::Pilot, 3, 0);
             if let Some(q) = Grid::find(target, d, &mut probe, guarded) {
                 return Some(Self::Grid(q));
@@ -215,11 +217,27 @@ pub fn sample_guarded(
     run(target, d, count, budget, seed, Extension::Guarded(seed))
 }
 
+/// Experiment 007. One separate final move per incumbent with dependent innovations.
+/// Outputs are dependent and do not form a sequential trajectory.
+///
+/// # Errors
+/// Returns the same errors as [`sample_transport`].
+pub fn sample_ensemble(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+) -> Result<TransportRun, Failure> {
+    run(target, d, count, budget, seed, Extension::Ensemble(seed))
+}
+
 #[derive(Clone, Copy)]
 enum Extension {
     None,
     Grid(u64),
     Guarded(u64),
+    Ensemble(u64),
     Mixture,
 }
 
@@ -231,7 +249,7 @@ fn run(
     seed: u64,
     config: Extension,
 ) -> Result<TransportRun, Failure> {
-    if !(1..=1024).contains(&d) || count == 0 {
+    if !(1..=1024).contains(&d) || count == 0 || u32::try_from(count).is_err() {
         return Err(Failure::InvalidSize);
     }
     let reserve = count
@@ -276,6 +294,8 @@ fn run(
     if !score.is_finite() {
         return Err(Failure::Numerical);
     }
+    let coupled = matches!(config, Extension::Ensemble(_));
+    let mut scores = Vec::new();
     let mut draws = Vec::with_capacity(count);
     let mut accepted = 0;
     for start in (0..count).step_by(128) {
@@ -303,12 +323,18 @@ fn run(
                 score = next;
                 accepted += 1;
             }
+            if coupled {
+                scores.push(score);
+            }
             draws.push(current.clone());
         }
     }
+    if coupled {
+        accepted += ensemble::finish(target, &q, &mut draws, &scores, seed)?;
+    }
     Ok(TransportRun {
         draws,
-        evaluations: pilot.calls.get() + count + 1,
+        evaluations: pilot.calls.get() + count + 1 + scores.len(),
         accepted,
         proposal,
     })
@@ -343,6 +369,20 @@ mod tests {
                 rows.iter().map(|x| self.evaluate(x, None)).collect()
             }
         }
+    }
+
+    #[test]
+    fn separate_moves_charge_every_row() {
+        let target = Counted {
+            calls: Cell::new(0),
+            blocks: Cell::new(0),
+            batched: true,
+        };
+        let run = sample_ensemble(&target, 4, 300, 2000, 37).unwrap();
+        assert_eq!(run.accepted, 600);
+        assert_eq!(run.draws.len(), 300);
+        assert_eq!(run.evaluations, target.calls.get());
+        assert_eq!(target.blocks.get(), 6);
     }
 
     #[test]

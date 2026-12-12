@@ -154,7 +154,7 @@ impl Conditional {
         self.middle.mean[i] + t * (self.linear[i] + t * self.quadratic[i])
     }
 
-    fn decode(&self, z: &[f64]) -> (Vec<f64>, f64) {
+    pub(super) fn decode(&self, z: &[f64]) -> (Vec<f64>, f64) {
         let t = self.center + self.scale * z[0];
         let n = z.len() - 1;
         let mut y = z[1..].to_vec();
