@@ -223,21 +223,32 @@ impl Radial {
         self.draw(rng, choice, None, None)
     }
 
+    pub(super) fn component(&self, mut u: f64) -> usize {
+        for (i, mode) in self.modes.iter().enumerate() {
+            u -= mode.weight;
+            if u <= 0. {
+                return i;
+            }
+        }
+        0
+    }
+
+    pub(super) fn radius(&self, component: usize, rng: &mut Substream) -> f64 {
+        let mode = &self.modes[component];
+        let squared = (0..mode.center.len())
+            .map(|_| rng.normal_f64().powi(2))
+            .sum::<f64>();
+        squared.sqrt() * mode.scale(rng)
+    }
+
     pub(super) fn draw(
         &self,
         rng: &mut Substream,
-        mut u: f64,
+        u: f64,
         noise: Option<Vec<f64>>,
         supplied_scale: Option<f64>,
     ) -> (Vec<f64>, f64) {
-        let mut selected = &self.modes[0];
-        for mode in &self.modes {
-            selected = mode;
-            u -= mode.weight;
-            if u <= 0. {
-                break;
-            }
-        }
+        let selected = &self.modes[self.component(u)];
         let d = selected.center.len();
         let scale = supplied_scale.unwrap_or_else(|| selected.scale(rng));
         let mut z = noise.unwrap_or_else(|| super::normal(rng, d));

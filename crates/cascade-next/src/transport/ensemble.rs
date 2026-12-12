@@ -1,5 +1,8 @@
 //! Coupled Gaussian innovations for experiment 007.
 
+mod scatter;
+pub use scatter::Scatter;
+
 use super::{Substream, dimension, norm2, normal};
 
 /// Use one row per separate final MH move, with the block independent of all
@@ -42,15 +45,20 @@ pub(super) fn innovations(rng: &mut Substream, count: usize, dim: usize) -> Vec<
 }
 
 fn frame(rng: &mut Substream, count: usize, dim: usize) -> Option<Vec<Vec<f64>>> {
-    let mut columns: Vec<Vec<f64>> = Vec::with_capacity(dim);
-    for _ in 0..dim {
-        let mut v = normal(rng, count);
+    basis((0..dim).map(|_| normal(rng, count)), true)
+}
+
+fn basis(vectors: impl Iterator<Item = Vec<f64>>, center: bool) -> Option<Vec<Vec<f64>>> {
+    let mut columns: Vec<Vec<f64>> = Vec::new();
+    for mut v in vectors {
         let original = norm2(&v);
         // Repeat modified Gram-Schmidt to recover orthogonality near full rank.
         for _ in 0..2 {
-            let mean = v.iter().sum::<f64>() / dimension(count);
-            for x in &mut v {
-                *x -= mean;
+            if center {
+                let mean = v.iter().sum::<f64>() / dimension(v.len());
+                for x in &mut v {
+                    *x -= mean;
+                }
             }
             for q in &columns {
                 let projection: f64 = v.iter().zip(q).map(|(x, y)| x * y).sum();
@@ -121,6 +129,7 @@ pub(super) enum Coupling {
     Independent,
     Frame,
     Ranked,
+    Scatter(Scatter),
 }
 
 pub(super) fn finish(
@@ -143,6 +152,12 @@ pub(super) fn finish(
         (innovations(&mut rng, count, dim), strata(&mut rng, count))
     };
     let mut scales = Vec::new();
+    if let (Coupling::Scatter(method), Proposal::Radial(q)) = (coupling, proposal)
+        && scatter::arrange(q, &choices, &mut noise, seed, method)?
+    {
+        // The row lengths already include the selected component scale.
+        scales.resize(count, 1.);
+    }
     if coupling == Coupling::Ranked && count <= 1_000_000 {
         let mut stream = Substream::new(seed, PhaseDomain::Production, 5, 0);
         match proposal {

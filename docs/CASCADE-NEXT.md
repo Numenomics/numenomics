@@ -132,3 +132,21 @@ Where t is nonzero, the plane spanned by u and v = t/‖t‖ contains δ. Its or
 At each of six radii from √d through 32√d, the pilot draws 16 random directions. It ignores r‖t‖ below 10⁻⁷ and caps the weight at 0.01. Starting with the weighted sum of unit tangents, it applies the projector sum twelve times with normalization. The control computes the same trigger but substitutes a random axis. Both workers scan 29 points from 0.5√d to 64√d on each half-line. Each starts ascent from the largest log target minus log proposal on that half-line. A new peak must be at least one fitted precision unit from the original center. The enlarged proposal uses the local mass calculation from 009 and must pass fresh checks.
 
 Search uses pilot stream 6. It costs at most 390 + 6d additional oracle calls within the shared cap. This counts 96 probes, 59 density values, 144 ascent evaluations, three Hessians, 27 tail probes and 64 checks. Returning to the parent preserves its random stream, though extra calls can reduce the remaining fallback budget. A fitted mixture mode and Hessian need not coincide with a component center and precision. Inaccurate whitening, multiple missing modes, small transverse scores and near-parallel planes can all defeat this search. The pilot cannot rule out a missing peak.
+
+## 011 · Balancing scatter within fitted components
+
+[Scatter](../crates/cascade-next/src/transport/ensemble/scatter.rs) changes the last separate Metropolis proposals after a guided radial fit. The parent still supplies the starting states, the component-choice strata and the pilot. Gaussian chart, conditional, grid and fallback paths keep the parent behavior.
+
+Group the rows by the chosen mixture component. For a group of n rows in dimension d, generate 32n independent radii. Each uses the length of a standard d-dimensional Gaussian times the component's usual scale, including the chi-square draw for a Student profile. Sort the radii, take a uniformly chosen member of each consecutive group of 32 and shuffle the representatives. A fixed row has probability 1/n of each stratum and 1/32 within it. Thus its radius has the original mixture-component law conditional on the assignments.
+
+Start with independent spherical directions at the selected radii. The control keeps those directions. For n > d the candidate applies eight rounds of centered modified Gram–Schmidt on the columns, followed each time by rescaling the rows to their assigned lengths. A degenerate basis during balancing restores the initial directions. Both variants then apply a fresh common orthogonal rotation within each component. The rotation comes from orthonormalizing independent Gaussian columns without centering.
+
+Conditional on every radius and initial direction, Haar rotation sends each fixed direction to the uniform sphere. Thus each lane has the prescribed radial proposal in exact arithmetic. This remains true even if the balancing iteration achieves little. Using a fresh rotation matters because coordinate-ordered Gram–Schmidt can favor some directions. The original component weights, full mixture score and fresh acceptance uniforms give the same one-lane MH update. Dependence remains across lanes. No claim follows about finite-run bias, post-acceptance covariance or effective sample size.
+
+For a centered n by d matrix X with equal scatter in every direction, XᵀX = λI. Write rᵢ for row lengths. Necessarily
+
+    d rᵢ² / Σⱼ rⱼ² ≤ 1 − 1/n.
+
+The left side is a diagonal entry of the projection onto the columns. Their orthogonality to the constant vector gives the bound. [Lean](https://github.com/Numenomics/pudding/blob/33d77c4/lean/CascadeVNext/Scatter.lean) checks the finite sum-of-squares argument. An extreme radius can violate the condition. The tests include an infeasible set of lengths that the sampler must preserve.
+
+Stream 7 supplies the new random variables. The two arms use identical stream positions for each step. The parent is retained above 100,000 rows or when (row count + occupied components × d) × d² exceeds two million. Additional computation uses no target evaluations. Report its time separately from the oracle budget.

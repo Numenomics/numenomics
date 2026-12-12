@@ -6,6 +6,7 @@ mod radial;
 use super::{Chart, Density, Failure, PhaseDomain, Substream, norm2, sample};
 use conditional::{Conditional, grid::Grid};
 use ensemble::Coupling;
+pub use ensemble::Scatter;
 pub use radial::search::Search;
 use radial::{Radial, Tails};
 use std::cell::Cell;
@@ -322,6 +323,32 @@ pub fn sample_search(
         budget,
         seed,
         Extension::Ensemble(seed, Coupling::Frame, Tails::Search(search)),
+    )
+}
+
+/// Experiment 011. Stratify component radii and optionally balance directions.
+///
+/// # Errors
+/// Returns the same errors as [`sample_transport`].
+pub fn sample_scatter(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+    method: Scatter,
+) -> Result<TransportRun, Failure> {
+    run(
+        target,
+        d,
+        count,
+        budget,
+        seed,
+        Extension::Ensemble(
+            seed,
+            Coupling::Scatter(method),
+            Tails::Search(Search::Guided),
+        ),
     )
 }
 
