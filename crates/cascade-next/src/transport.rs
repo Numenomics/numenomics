@@ -6,6 +6,7 @@ mod radial;
 use super::{Chart, Density, Failure, PhaseDomain, Substream, norm2, sample};
 use conditional::{Conditional, grid::Grid};
 use ensemble::Coupling;
+pub use radial::search::Search;
 use radial::{Radial, Tails};
 use std::cell::Cell;
 
@@ -147,23 +148,33 @@ impl Proposal {
             _ => Tails::Single,
         };
         let q = Radial::fit(target, d, rng, tails)?;
-        inspect(&q);
         if extended {
-            // Real mixtures need only approximate their Laplace fits. The
-            // subsequent acceptance step uses the full fitted density.
-            let wide = check(
-                target,
-                rng,
-                |r| {
-                    let x: Vec<_> = (0..d).map(|_| 3. * r.normal_f64()).collect();
-                    let score = q.log_q(&x);
-                    (x, score)
-                },
-                2.,
-            );
-            return (wide && (0..3).all(|_| check(target, rng, |r| q.propose(r), 0.8)))
-                .then_some(Self::Radial(q));
+            let accept = |q: &Radial, rng: &mut Substream| {
+                check(
+                    target,
+                    rng,
+                    |r| {
+                        let x: Vec<_> = (0..d).map(|_| 3. * r.normal_f64()).collect();
+                        let score = q.log_q(&x);
+                        (x, score)
+                    },
+                    2.,
+                ) && (0..3).all(|_| check(target, rng, |r| q.propose(r), 0.8))
+            };
+            let parent_ok = accept(&q, rng);
+            if let Extension::Ensemble(seed, _, Tails::Search(search)) = config {
+                let mut stream = Substream::new(seed, PhaseDomain::Pilot, 6, 0);
+                if let Some(expanded) = q.expand(target, &mut stream, search)
+                    && accept(&expanded, &mut stream)
+                {
+                    inspect(&expanded);
+                    return Some(Self::Radial(expanded));
+                }
+            }
+            inspect(&q);
+            return parent_ok.then_some(Self::Radial(q));
         }
+        inspect(&q);
         (wide_check(target, d, rng, |x| q.log_q(x)) && check(target, rng, |r| q.propose(r), 0.1))
             .then_some(Self::Radial(q))
     }
@@ -177,10 +188,14 @@ pub fn audit_radial(
     d: usize,
     seed: u64,
     local: bool,
+    search: Option<Search>,
     inspect: impl FnOnce(usize, &dyn Fn(&[f64]) -> f64),
 ) -> bool {
     let mut rng = Substream::new(seed, PhaseDomain::Pilot, 2, 0);
-    let tails = if local { Tails::Local } else { Tails::Shared };
+    let tails = search.map_or(
+        if local { Tails::Local } else { Tails::Shared },
+        Tails::Search,
+    );
     let config = Extension::Ensemble(seed, Coupling::Frame, tails);
     let fit = Proposal::fit(target, d, &mut rng, config, |q| {
         inspect(q.components(), &|x| q.log_q(x));
@@ -285,6 +300,28 @@ pub fn sample_local_tails(
         budget,
         seed,
         Extension::Ensemble(seed, Coupling::Frame, Tails::Local),
+    )
+}
+
+/// Experiment 010. Search for a missing peak in local precision coordinates.
+///
+/// # Errors
+/// Returns the same errors as [`sample_transport`].
+pub fn sample_search(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+    search: Search,
+) -> Result<TransportRun, Failure> {
+    run(
+        target,
+        d,
+        count,
+        budget,
+        seed,
+        Extension::Ensemble(seed, Coupling::Frame, Tails::Search(search)),
     )
 }
 

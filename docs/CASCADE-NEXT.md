@@ -117,3 +117,18 @@ At each peak the fitter measures the directional gradient attenuation on nine pr
 For log peak coefficients hᵢ, select component i with probability proportional to exp(hᵢ) Vᵢ. Use a standard Gaussian direction vector multiplied by √(pᵢ/χ²(pᵢ−d)), then apply the inverse transpose factor and add the center. For Gaussian components omit the scalar. Summing over choices leaves a density proportional to Σ exp(hᵢ) Kᵢ(x). Score every component in the Metropolis ratio even when another component generated the proposal. Dropping the volume from selection would change the relative coefficients if volumes differed. The [Lean check](https://github.com/Numenomics/pudding/blob/75777d3/lean/CascadeVNext/LocalTails.lean) covers this cancellation and a counterexample. A two-dimensional Rust test checks the integral ratio against p/(p−2).
 
 Pilot rejection still falls back to the quadratic chain. A missed peak can pass the checks. The optional `proposal-audit` feature supports replay of the pilot against an external oracle. Its separate diagnostic scores held-out locations even for rejected radial proposals. No diagnostic is consulted by the sampling workers.
+
+## 010 · Looking for a missing peak
+
+[The search pilot](../crates/cascade-next/src/transport/radial/search.rs) runs when the radial fit has one peak in 2 to 128 dimensions. It tries to improve even a fit that passed the parent checks. Both the guided and random variants keep the original fit or fallback if the expansion fails.
+
+Use x = m + L⁻ᵀz around the fitted maximum. The score in z is L⁻¹ times the original gradient. Suppose the transformed density is f(‖z‖²) + h(‖z−δ‖²), with weights absorbed into the profiles. At z = r u, with u a unit vector, differentiation gives
+
+    g = [2 r (f′ + h′) u − 2 h′ δ] / (f + h) = a u + b δ
+    t = g − ⟨g,u⟩ u = b (δ − ⟨δ,u⟩ u).
+
+Where t is nonzero, the plane spanned by u and v = t/‖t‖ contains δ. Its orthogonal projector fixes δ. A positive weighted average of these projectors has largest eigenvalue one. Equality in the squared projection norm requires the vector to lie in every plane, so the top direction is unique up to sign only if the intersection is a line. In two dimensions the projector is always the identity. [Lean](https://github.com/Numenomics/pudding/blob/baa81b0/lean/CascadeVNext/PeakDirection.lean) checks the coordinate identity and the weighted sum under the assumed score model. The Rust test uses a known displacement and arbitrary radial contamination.
+
+At each of six radii from √d through 32√d, the pilot draws 16 random directions. It ignores r‖t‖ below 10⁻⁷ and caps the weight at 0.01. Starting with the weighted sum of unit tangents, it applies the projector sum twelve times with normalization. The control computes the same trigger but substitutes a random axis. Both workers scan 29 points from 0.5√d to 64√d on each half-line. Each starts ascent from the largest log target minus log proposal on that half-line. A new peak must be at least one fitted precision unit from the original center. The enlarged proposal uses the local mass calculation from 009 and must pass fresh checks.
+
+Search uses pilot stream 6. It costs at most 390 + 6d additional oracle calls within the shared cap. This counts 96 probes, 59 density values, 144 ascent evaluations, three Hessians, 27 tail probes and 64 checks. Returning to the parent preserves its random stream, though extra calls can reduce the remaining fallback budget. A fitted mixture mode and Hessian need not coincide with a component center and precision. Inaccurate whitening, multiple missing modes, small transverse scores and near-parallel planes can all defeat this search. The pilot cannot rule out a missing peak.

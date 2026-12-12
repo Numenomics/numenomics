@@ -1,5 +1,6 @@
 //! Frozen independence proposal fitted from log densities and gradients.
 
+pub(in crate::transport) mod search;
 use super::{Density, Substream, norm2};
 use numenomics_ir::linalg::{cholesky_f64, solve_upper_t};
 
@@ -12,6 +13,7 @@ pub(super) enum Tails {
     Single,
     Shared,
     Local,
+    Search(search::Search),
 }
 
 struct Mode {
@@ -182,10 +184,20 @@ impl Radial {
                 modes.push(mode);
             }
         }
+        Self::from_modes(target, modes, rng, tails)
+    }
+
+    fn from_modes(
+        target: &impl Density,
+        mut modes: Vec<Mode>,
+        rng: &mut Substream,
+        tails: Tails,
+    ) -> Option<Self> {
         let first = modes.first()?;
+        let d = first.center.len();
         if modes.len() == 1 {
             modes[0].power = first.student_power(target, rng);
-        } else if extended {
+        } else if tails != Tails::Single {
             for mode in &mut modes {
                 mode.power = mode.student_power(target, rng).filter(|p| *p < 1e5);
             }
@@ -271,7 +283,9 @@ fn fit_masses(modes: &mut [Mode], d: f64, tails: Tails) {
         .map(|m| m.power.unwrap_or(f64::INFINITY))
         .collect();
     powers.sort_unstable_by(f64::total_cmp);
-    if tails == Tails::Local && powers[powers.len() - 1] - d > 1.2 * (powers[0] - d) {
+    if matches!(tails, Tails::Local | Tails::Search(_))
+        && powers[powers.len() - 1] - d > 1.2 * (powers[0] - d)
+    {
         for m in modes {
             if let Some(p) = m.power {
                 m.weight += log_volume(p, d);
