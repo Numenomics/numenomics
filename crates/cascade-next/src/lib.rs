@@ -2,9 +2,11 @@
 //! A finite trajectory carries no convergence or evidence claim.
 
 mod transport;
+#[cfg(feature = "proposal-audit")]
+pub use transport::audit_radial;
 pub use transport::{
-    Transport, TransportRun, sample_ensemble, sample_grid, sample_guarded, sample_mixture,
-    sample_ranked, sample_transport, sample_uncoupled,
+    Transport, TransportRun, sample_ensemble, sample_grid, sample_guarded, sample_local_tails,
+    sample_mixture, sample_ranked, sample_transport, sample_uncoupled,
 };
 
 use numenomics_core::rng::{PhaseDomain, Substream};

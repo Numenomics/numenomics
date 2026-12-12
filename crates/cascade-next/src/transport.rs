@@ -6,7 +6,7 @@ mod radial;
 use super::{Chart, Density, Failure, PhaseDomain, Substream, norm2, sample};
 use conditional::{Conditional, grid::Grid};
 use ensemble::Coupling;
-use radial::Radial;
+use radial::{Radial, Tails};
 use std::cell::Cell;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +108,7 @@ impl Proposal {
         d: usize,
         rng: &mut Substream,
         config: Extension,
+        inspect: impl FnOnce(&Radial),
     ) -> Option<Self> {
         let mut g = vec![0.; d];
         if !target.evaluate(&vec![0.; d], Some(&mut g)).is_finite() {
@@ -131,7 +132,7 @@ impl Proposal {
         if let Some(q) = Conditional::find(target, d, rng, guarded) {
             return Some(Self::Conditional(q));
         }
-        if let Extension::Grid(seed) | Extension::Guarded(seed) | Extension::Ensemble(seed, _) =
+        if let Extension::Grid(seed) | Extension::Guarded(seed) | Extension::Ensemble(seed, ..) =
             config
         {
             let mut probe = Substream::new(seed, PhaseDomain::Pilot, 3, 0);
@@ -140,7 +141,13 @@ impl Proposal {
             }
         }
         let extended = guarded || matches!(config, Extension::Mixture);
-        let q = Radial::fit(target, d, rng, extended)?;
+        let tails = match config {
+            Extension::Ensemble(_, _, tails) => tails,
+            _ if extended => Tails::Shared,
+            _ => Tails::Single,
+        };
+        let q = Radial::fit(target, d, rng, tails)?;
+        inspect(&q);
         if extended {
             // Real mixtures need only approximate their Laplace fits. The
             // subsequent acceptance step uses the full fitted density.
@@ -160,6 +167,25 @@ impl Proposal {
         (wide_check(target, d, rng, |x| q.log_q(x)) && check(target, rng, |r| q.propose(r), 0.1))
             .then_some(Self::Radial(q))
     }
+}
+
+/// Replay an ensemble pilot and inspect even a subsequently rejected radial fit.
+/// Only the observer sees the frozen score. It cannot change the pilot stream.
+#[cfg(feature = "proposal-audit")]
+pub fn audit_radial(
+    target: &impl Density,
+    d: usize,
+    seed: u64,
+    local: bool,
+    inspect: impl FnOnce(usize, &dyn Fn(&[f64]) -> f64),
+) -> bool {
+    let mut rng = Substream::new(seed, PhaseDomain::Pilot, 2, 0);
+    let tails = if local { Tails::Local } else { Tails::Shared };
+    let config = Extension::Ensemble(seed, Coupling::Frame, tails);
+    let fit = Proposal::fit(target, d, &mut rng, config, |q| {
+        inspect(q.components(), &|x| q.log_q(x));
+    });
+    matches!(fit, Some(Proposal::Radial(_)))
 }
 
 /// Experiment 003. A short pilot chooses a proposal. A failed fit runs the
@@ -237,7 +263,28 @@ pub fn sample_ensemble(
         count,
         budget,
         seed,
-        Extension::Ensemble(seed, Coupling::Frame),
+        Extension::Ensemble(seed, Coupling::Frame, Tails::Shared),
+    )
+}
+
+/// Experiment 009. Use separate radial exponents when peak fits disagree.
+///
+/// # Errors
+/// Returns the same errors as [`sample_transport`].
+pub fn sample_local_tails(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+) -> Result<TransportRun, Failure> {
+    run(
+        target,
+        d,
+        count,
+        budget,
+        seed,
+        Extension::Ensemble(seed, Coupling::Frame, Tails::Local),
     )
 }
 
@@ -258,7 +305,7 @@ pub fn sample_uncoupled(
         count,
         budget,
         seed,
-        Extension::Ensemble(seed, Coupling::Independent),
+        Extension::Ensemble(seed, Coupling::Independent, Tails::Shared),
     )
 }
 
@@ -279,7 +326,7 @@ pub fn sample_ranked(
         count,
         budget,
         seed,
-        Extension::Ensemble(seed, Coupling::Ranked),
+        Extension::Ensemble(seed, Coupling::Ranked, Tails::Shared),
     )
 }
 
@@ -288,7 +335,7 @@ enum Extension {
     None,
     Grid(u64),
     Guarded(u64),
-    Ensemble(u64, Coupling),
+    Ensemble(u64, Coupling, Tails),
     Mixture,
 }
 
@@ -313,7 +360,7 @@ fn run(
         calls: Cell::new(0),
     };
     let mut rng = Substream::new(seed, PhaseDomain::Pilot, 2, 0);
-    let fitted = Proposal::fit(&pilot, d, &mut rng, config);
+    let fitted = Proposal::fit(&pilot, d, &mut rng, config, |_| {});
     let Some(q) = fitted else {
         let calls = pilot.calls.get();
         let chain = sample(
@@ -380,7 +427,7 @@ fn run(
             draws.push(current.clone());
         }
     }
-    if let Extension::Ensemble(_, coupled) = config {
+    if let Extension::Ensemble(_, coupled, _) = config {
         accepted += ensemble::finish(target, &q, &mut draws, &scores, seed, coupled)?;
     }
     Ok(TransportRun {

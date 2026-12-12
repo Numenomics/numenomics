@@ -13,3 +13,10 @@ numenomics-ir = { path = "../numenomics-ir", default-features = false }
 
 [lints]
 workspace = true
+
+[features]
+proposal-audit = []
+
+[[example]]
+name = "radial_audit"
+required-features = ["proposal-audit"]

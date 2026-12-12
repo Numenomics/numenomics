@@ -98,3 +98,22 @@ Each determinant cancels, including where two components overlap. A unit test ch
 To generate n standard normal vectors in d dimensions, center d independent Gaussian columns of length n and orthonormalize them. For d < n the resulting random frame in the subspace orthogonal to the constant vector has a rotation-invariant distribution in exact arithmetic. Right invariance under orthogonal transformations in d dimensions makes each row direction uniform on the sphere. Normalize each row and give it an independent χ(d) radius. The code uses two Gram–Schmidt passes and falls back to ordinary Gaussian noise on infeasible dimensions, excessive work or numerical degeneracy. A separate random permutation assigns uniform strata to mixture choices and grid intervals.
 
 Each row has the proposal marginal required by its own Metropolis kernel. If its incumbent already has the target law, the updated row also has that law under the stated assumptions. Dependence remains both from the original chain and from the coupled innovations. The rows do not form a sequential Markov trajectory. Interpreting them as independent observations or feeding these innovations to successive moves of a single chain would invalidate the argument. Finite-run bias and the effect on any particular estimand require separate checks. In this variant the accepted count includes the original and final moves.
+
+## 008 · Ranked scalar draws
+
+The ranked variant keeps the final moves from 007 and stratifies a conditional driver or a common radial scale. It samples 32n independent scalars from the required law, sorts them, keeps one uniformly chosen value in each consecutive group of 32 and permutes the n representatives uniformly. The rank at any given row is uniform among the 32n inputs. This preserves the scalar marginal in exact arithmetic. It can still increase the joint discrepancy, as in the [funnel comparison](https://github.com/Numenomics/planning/tree/main/research/cascade-next/008).
+
+## 009 · Separate tail profiles at local maxima
+
+The [local variant](../crates/cascade-next/src/transport/radial.rs) branches from 007. At each detected maximum m use the factorization LLᵀ of its negative log Hessian and write r² = ‖Lᵀ(x−m)‖². For finite p > d the radial kernel and its unit-height integral are
+
+    K(x) = (1 + r²/p)^(−p/2)
+    V = (πp)^(d/2) Γ((p−d)/2) / (Γ(p/2) det L).
+
+Changing variables to Lᵀ(x−m) contributes the reciprocal determinant. In polar coordinates, substitute t = r²/p. The radial integral becomes p^(d/2) B(d/2,(p−d)/2)/2. Multiplying by the unit sphere area gives V. As p tends to infinity the kernel is Gaussian and V tends to (2π)^(d/2)/det L.
+
+At each peak the fitter measures the directional gradient attenuation on nine probes as in 005. The implied degrees of freedom are p−d. Use the shared median if the largest estimate is within 20% of the smallest. For a heterogeneous mixture, associate the estimated power with its peak. Unsupported fits and multipeak estimates of p at least 100,000 use the Gaussian limit. The spread test is a heuristic. Overlap between modes can distort the local slopes and the Hessian.
+
+For log peak coefficients hᵢ, select component i with probability proportional to exp(hᵢ) Vᵢ. Use a standard Gaussian direction vector multiplied by √(pᵢ/χ²(pᵢ−d)), then apply the inverse transpose factor and add the center. For Gaussian components omit the scalar. Summing over choices leaves a density proportional to Σ exp(hᵢ) Kᵢ(x). Score every component in the Metropolis ratio even when another component generated the proposal. Dropping the volume from selection would change the relative coefficients if volumes differed. The [Lean check](https://github.com/Numenomics/pudding/blob/75777d3/lean/CascadeVNext/LocalTails.lean) covers this cancellation and a counterexample. A two-dimensional Rust test checks the integral ratio against p/(p−2).
+
+Pilot rejection still falls back to the quadratic chain. A missed peak can pass the checks. The optional `proposal-audit` feature supports replay of the pilot against an external oracle. Its separate diagnostic scores held-out locations even for rejected radial proposals. No diagnostic is consulted by the sampling workers.

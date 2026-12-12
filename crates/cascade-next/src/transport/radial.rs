@@ -5,7 +5,13 @@ use numenomics_ir::linalg::{cholesky_f64, solve_upper_t};
 
 pub(super) struct Radial {
     modes: Vec<Mode>,
-    student_power: Option<f64>, // df + dimension
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tails {
+    Single,
+    Shared,
+    Local,
 }
 
 struct Mode {
@@ -13,6 +19,7 @@ struct Mode {
     lower: Vec<f64>, // negative Hessian = L Lᵀ
     log_peak: f64,
     weight: f64,
+    power: Option<f64>, // df + dimension, None for a Gaussian
 }
 
 impl Mode {
@@ -49,6 +56,13 @@ impl Mode {
             lower,
             log_peak,
             weight: log_peak - log_det,
+            power: None,
+        })
+    }
+
+    fn scale(&self, rng: &mut Substream) -> f64 {
+        self.power.map_or(1., |p| {
+            (p / chi_square(p - super::dimension(self.center.len()), rng)).sqrt()
         })
     }
 
@@ -109,12 +123,18 @@ impl Mode {
 }
 
 impl Radial {
+    #[cfg(feature = "proposal-audit")]
+    pub(super) fn components(&self) -> usize {
+        self.modes.len()
+    }
+
     pub(super) fn fit(
         target: &impl Density,
         d: usize,
         rng: &mut Substream,
-        extended: bool,
+        tails: Tails,
     ) -> Option<Self> {
+        let extended = tails != Tails::Single;
         // Each ascent consumes at most 72 evaluations. Reserve probe calls too.
         let mut remaining = if extended { 3500 } else { 1491 };
         if d == 0 || d > remaining / 2 {
@@ -163,21 +183,14 @@ impl Radial {
             }
         }
         let first = modes.first()?;
-        let student_power = if modes.len() == 1 {
-            first.student_power(target, rng)
+        if modes.len() == 1 {
+            modes[0].power = first.student_power(target, rng);
         } else if extended {
-            // Share the exponent so every component has the same radial
-            // normalizer. A locally Gaussian fit counts as infinite power.
-            let mut powers: Vec<_> = modes
-                .iter()
-                .map(|m| m.student_power(target, rng).unwrap_or(f64::INFINITY))
-                .collect();
-            powers.sort_unstable_by(f64::total_cmp);
-            let median = powers[powers.len() / 2];
-            (median.is_finite() && median < 1e5).then_some(median)
-        } else {
-            None
-        };
+            for mode in &mut modes {
+                mode.power = mode.student_power(target, rng).filter(|p| *p < 1e5);
+            }
+            fit_masses(&mut modes, super::dimension(d), tails);
+        }
         let max = modes
             .iter()
             .map(|m| m.weight)
@@ -190,10 +203,7 @@ impl Radial {
         for m in &mut modes {
             m.weight /= total;
         }
-        Some(Self {
-            modes,
-            student_power,
-        })
+        Some(Self { modes })
     }
 
     pub(super) fn propose(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
@@ -217,7 +227,7 @@ impl Radial {
             }
         }
         let d = selected.center.len();
-        let scale = supplied_scale.unwrap_or_else(|| self.scale(rng));
+        let scale = supplied_scale.unwrap_or_else(|| selected.scale(rng));
         let mut z = noise.unwrap_or_else(|| super::normal(rng, d));
         for v in &mut z {
             *v *= scale;
@@ -227,32 +237,51 @@ impl Radial {
         (x, log_q)
     }
 
-    pub(super) fn has_tail(&self) -> bool {
-        self.student_power.is_some()
-    }
-
-    pub(super) fn scale(&self, rng: &mut Substream) -> f64 {
-        let d = self.modes[0].center.len();
-        self.student_power.map_or(1., |power| {
-            (power / chi_square(power - super::dimension(d), rng)).sqrt()
-        })
+    pub(super) fn shared_scale(&self) -> Option<impl Fn(&mut Substream) -> f64 + '_> {
+        let first = &self.modes[0];
+        (first.power.is_some() && self.modes.iter().all(|m| m.power == first.power))
+            .then_some(move |rng: &mut Substream| first.scale(rng))
     }
 
     pub(super) fn log_q(&self, x: &[f64]) -> f64 {
-        // The determinant in each Gaussian cancels its inverse in the
-        // Laplace mass. Only a shared normalizing constant is omitted.
+        // The integral of each peak is in its selection probability.
+        // Thus the unnormalized mixture sums peak heights times kernels.
         let mut sum = f64::NEG_INFINITY;
         for m in &self.modes {
             let squared = m.radius2(x);
-            let energy = self
-                .student_power
-                .map_or(squared, |p| p * (squared / p).ln_1p());
+            let energy = m.power.map_or(squared, |p| p * (squared / p).ln_1p());
             let term = m.log_peak - 0.5 * energy;
             if term != f64::NEG_INFINITY {
                 sum = sum.max(term) + (-(sum - term).abs()).exp().ln_1p();
             }
         }
         sum
+    }
+}
+
+// Integral of (1 + |z|²/p)^(-p/2) relative to (2π)^(d/2).
+fn log_volume(p: f64, d: f64) -> f64 {
+    use numenomics_ir::special::lgamma;
+    0.5 * d * (0.5 * p).ln() + lgamma(0.5 * (p - d)) - lgamma(0.5 * p)
+}
+
+fn fit_masses(modes: &mut [Mode], d: f64, tails: Tails) {
+    let mut powers: Vec<_> = modes
+        .iter()
+        .map(|m| m.power.unwrap_or(f64::INFINITY))
+        .collect();
+    powers.sort_unstable_by(f64::total_cmp);
+    if tails == Tails::Local && powers[powers.len() - 1] - d > 1.2 * (powers[0] - d) {
+        for m in modes {
+            if let Some(p) = m.power {
+                m.weight += log_volume(p, d);
+            }
+        }
+    } else {
+        let median = powers[powers.len() / 2];
+        for m in modes {
+            m.power = median.is_finite().then_some(median);
+        }
     }
 }
 
@@ -329,10 +358,10 @@ mod tests {
             lower: vec![scale],
             log_peak: -1000.,
             weight: 2. / (3. * scale),
+            power: None,
         };
         let q = Radial {
             modes: vec![mode(-1., 2.), mode(2., 1.)],
-            student_power: None,
         };
         assert!((q.log_q(&[0.]) - (-1002. + 2_f64.ln())).abs() < 1e-12);
     }
@@ -346,18 +375,43 @@ mod tests {
                     lower: vec![0.5],
                     log_peak: 0.,
                     weight: 0.8,
+                    power: Some(4.),
                 },
                 Mode {
                     center: vec![2.],
                     lower: vec![1.],
                     log_peak: -2_f64.ln(),
                     weight: 0.2,
+                    power: Some(4.),
                 },
             ],
-            student_power: Some(4.),
         };
         let expected = (1. + 9. / 16_f64).powi(-2) + 0.5 * (1. + 4. / 4_f64).powi(-2);
         assert!((q.log_q(&[0.]).exp() - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn different_tail_volumes_change_mass_but_preserve_peak_height() {
+        // In d=2 the integral relative to a Gaussian is p/(p-2).
+        let make = |power| Mode {
+            center: vec![0., 0.],
+            lower: vec![1., 0., 0., 1.],
+            log_peak: 0.,
+            weight: 0.,
+            power,
+        };
+        let mut modes = vec![make(Some(4.)), make(None), make(Some(8.))];
+        fit_masses(&mut modes, 2., Tails::Local);
+        for (m, expected) in modes.iter().zip([2., 1., 4. / 3.]) {
+            assert!((m.weight.exp() - expected).abs() < 1e-12);
+        }
+        let q = Radial { modes };
+        assert!(q.shared_scale().is_none());
+        let expected = 0.25 + (-2_f64).exp() + 1.5_f64.powi(-4);
+        assert!((q.log_q(&[2., 0.]).exp() - expected).abs() < 1e-12);
+        let mut close = vec![make(Some(4.)), make(Some(4.1))];
+        fit_masses(&mut close, 2., Tails::Local);
+        assert!(close.iter().all(|m| m.power == Some(4.1) && m.weight == 0.));
     }
 
     #[test]
@@ -373,8 +427,8 @@ mod tests {
             }
         }
         let mut rng = Substream::new(0, PhaseDomain::Pilot, 0, 0);
-        let q = Radial::fit(&Cauchy, 1, &mut rng, false).unwrap();
-        assert!((q.student_power.unwrap() - 2.).abs() < 1e-5);
+        let q = Radial::fit(&Cauchy, 1, &mut rng, Tails::Single).unwrap();
+        assert!((q.modes[0].power.unwrap() - 2.).abs() < 1e-5);
         let (x, lp) = q.propose(&mut rng);
         assert!((lp - Cauchy.evaluate(&x, None)).abs() < 1e-5);
     }

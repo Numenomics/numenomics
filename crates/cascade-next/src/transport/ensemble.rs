@@ -152,8 +152,10 @@ pub(super) fn finish(
                     row[0] = value;
                 }
             }
-            Proposal::Radial(q) if q.has_tail() => {
-                scales = ranked(&mut stream, count, |r| q.scale(r));
+            Proposal::Radial(q) => {
+                if let Some(scale) = q.shared_scale() {
+                    scales = ranked(&mut stream, count, scale);
+                }
             }
             _ => {}
         }
