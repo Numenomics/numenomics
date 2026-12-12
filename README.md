@@ -256,6 +256,23 @@ cargo check -p numenomics-wasm --target wasm32-unknown-unknown
 
 ---
 
+## Composed SOTA Engine, GPU SoA Kernel & Unified Worker
+
+The composed budget-adaptive posterior engine lives in `numenomics_vnext::sota` (`crates/numenomics-vnext/src/sota/`): fit a warmup plan with `fit_sota_plan`, then run `run_sota` (exporting `SotaPlan`, `SotaRunConfig`, rotation-equivariant `discover_conditional_subspace`, multi-driver CGTT, split-harmonic ROW-MHMC, WALNUTS-NUTS, and multi-chart $C^2$ radial-tail DEO residual bridge).
+
+The batched lockstep GPU SoA ROW-MHMC kernel lives in `numenomics-gpu` (`crates/numenomics-gpu/src/vnext_soa.rs`): `RowMhmcSoaConfig` and `run_row_mhmc_soa_batched` over `BatchedSoaTarget`.
+
+One unified worker binary (`numenomics-worker`) serves `apin` Broker v1/v2, BridgeStan C-ABI (`libapin_meter.so`), and `shell-audit` modes:
+
+```bash
+cargo build --release -p numenomics-engine --bin numenomics-worker
+./target/release/numenomics-worker shell-audit <affine|shell|cloud> <seed> <dim>
+./target/release/numenomics-worker --broker-fd <fd> --dim <dim> [--arm <arm>] [--config <path.json>] [--scalar-gradients]
+./target/release/numenomics-worker --bridgestan-so <path.so> [--data <data.json>] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] --out <out_v2.bin>
+```
+
+---
+
 ## Algorithms & Diagnostics
 
 | Algorithm / Module | Crate | Purpose |
