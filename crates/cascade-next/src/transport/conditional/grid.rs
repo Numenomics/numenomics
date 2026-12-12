@@ -125,6 +125,7 @@ impl Grid {
         target: &impl Density,
         d: usize,
         rng: &mut Substream,
+        guarded: bool,
     ) -> Option<Self> {
         if !(2..=32).contains(&d) {
             return None;
@@ -146,6 +147,31 @@ impl Grid {
             .iter()
             .map(|s| s.marginal)
             .fold(f64::NEG_INFINITY, f64::max);
+        if guarded {
+            let mode = nodes
+                .iter()
+                .position(|v| v.marginal.total_cmp(&peak).is_eq())?;
+            for index in [mode / 2, mode, usize::midpoint(mode, BINS)] {
+                let t = start + step * dimension(index);
+                let node = &nodes[index];
+                for _ in 0..12 {
+                    let mut z = normal(rng, d - 1);
+                    for v in &mut z {
+                        *v *= 5.;
+                    }
+                    for _ in 0..2 {
+                        let (point, log_q) = fiber(&frame, t, node, node, 0., z.clone());
+                        let error = target.evaluate(&point, None) - log_q - node.marginal;
+                        if !error.is_finite() || error.abs() > 0.05 {
+                            return None;
+                        }
+                        for v in &mut z {
+                            *v = -*v;
+                        }
+                    }
+                }
+            }
+        }
         for s in &mut nodes {
             s.marginal -= peak;
         }

@@ -125,16 +125,17 @@ impl Proposal {
                 return Some(Self::Gaussian(chart));
             }
         }
-        if let Some(q) = Conditional::find(target, d, rng) {
+        let guarded = matches!(config, Extension::Guarded(_));
+        if let Some(q) = Conditional::find(target, d, rng, guarded) {
             return Some(Self::Conditional(q));
         }
-        if let Extension::Grid(seed) = config {
+        if let Extension::Grid(seed) | Extension::Guarded(seed) = config {
             let mut probe = Substream::new(seed, PhaseDomain::Pilot, 3, 0);
-            if let Some(q) = Grid::find(target, d, &mut probe) {
+            if let Some(q) = Grid::find(target, d, &mut probe, guarded) {
                 return Some(Self::Grid(q));
             }
         }
-        let extended = matches!(config, Extension::Mixture);
+        let extended = guarded || matches!(config, Extension::Mixture);
         let q = Radial::fit(target, d, rng, extended)?;
         if extended {
             // Real mixtures need only approximate their Laplace fits. The
@@ -200,10 +201,25 @@ pub fn sample_mixture(
     run(target, d, count, budget, seed, Extension::Mixture)
 }
 
+/// Experiment 006. Validate fitted maps away from the typical set before freezing.
+///
+/// # Errors
+/// Returns the same errors as [`sample_transport`].
+pub fn sample_guarded(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+) -> Result<TransportRun, Failure> {
+    run(target, d, count, budget, seed, Extension::Guarded(seed))
+}
+
 #[derive(Clone, Copy)]
 enum Extension {
     None,
     Grid(u64),
+    Guarded(u64),
     Mixture,
 }
 

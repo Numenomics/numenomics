@@ -197,7 +197,31 @@ impl Conditional {
         self.decode(&super::normal(rng, self.frame.u.len()))
     }
 
-    pub(super) fn find(target: &impl Density, d: usize, rng: &mut Substream) -> Option<Self> {
+    // A check centered at zero can miss structure beyond a displaced mode.
+    fn around_center(&self, target: &impl Density, rng: &mut Substream) -> bool {
+        let (center, log_q) = self.decode(&vec![0.; self.frame.u.len()]);
+        let base = target.evaluate(&center, None);
+        (0..16).all(|_| {
+            let offset = super::normal(rng, center.len());
+            [-1., 1.].into_iter().all(|sign| {
+                let point: Vec<_> = center
+                    .iter()
+                    .zip(&offset)
+                    .map(|(x, z)| x + sign * 5. * z)
+                    .collect();
+                let change = target.evaluate(&point, None) - base;
+                let residual = change - (self.log_q(&point) - log_q);
+                change.is_finite() && residual.abs() < 1e-4 + 1e-7 * change.abs()
+            })
+        })
+    }
+
+    pub(super) fn find(
+        target: &impl Density,
+        d: usize,
+        rng: &mut Substream,
+        guarded: bool,
+    ) -> Option<Self> {
         if d < 2 {
             return None;
         }
@@ -214,6 +238,7 @@ impl Conditional {
             if let Some(q) = Self::fit(target, axis)
                 && super::wide_check(target, d, rng, |x| q.log_q(x))
                 && super::check(target, rng, |r| q.propose(r), 1e-4)
+                && (!guarded || q.around_center(target, rng))
             {
                 return Some(q);
             }

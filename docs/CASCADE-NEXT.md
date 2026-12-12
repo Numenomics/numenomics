@@ -86,3 +86,7 @@ With common p, each radial kernel in its own whitened coordinates has the same i
     q(x) ∝ Σⱼ exp(ℓⱼ) (1 + ‖Lⱼᵀ(x−mⱼ)‖² / p)^(−p/2).
 
 Each determinant cancels, including where two components overlap. A unit test checks the overlap with unequal peak heights and curvatures. For component-specific powers the cancellation would need different normalizers. The pilot allows log weight deviations below 2 on diffuse probes and 0.8 in each of three blocks of 16 proposal draws. The kernel still uses the full log sum in every ratio. A common exponent can poorly approximate modes with different tails. The comparison combines discovery, tail fitting and screening. It cannot attribute a gain to a single step.
+
+## 006 · Dispersed probes around the fitted center
+
+[`sample_guarded`](../crates/cascade-next/src/transport.rs) combines the numerical conditional fit with the shared-tail search. It adds 16 pairs of opposite displacements at five times unit scale around the decoded center of a proposed analytical conditional map. It also checks the numerical conditionals at the grid peak and halfway to each edge using 12 opposite pairs at five times conditional scale. Reject a map when the transverse density disagrees with its proposed Gaussian beyond the specified tolerance. The pilot uses original coordinates for the first check and whitened residual coordinates for the second. Both add oracle calls. A sufficiently distant peak can still evade both tests.
