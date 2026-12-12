@@ -876,7 +876,13 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let target = SyncOracleTarget::new(oracle);
-    let out = run_sota(&target, &sota_cfg);
+    let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
+        let k = args.threads.unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
+        pool.install(|| run_sota(&target, &sota_cfg))
+    } else {
+        run_sota(&target, &sota_cfg)
+    };
 
     let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
         let reason = out

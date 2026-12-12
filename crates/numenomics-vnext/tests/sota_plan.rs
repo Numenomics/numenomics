@@ -449,3 +449,114 @@ fn coupled_burnin_guard_censors_instead_of_conditioning() {
     assert_eq!(cert2.tv_upper, 1.0);
     assert!(!cert2.abstain);
 }
+
+#[test]
+fn ill_cond_100d_gaussian_declines_stage0_in_32_grads_and_routes_to_row() {
+    let dim = 100usize;
+    let lo = 1e-2_f64.ln();
+    let hi = 1e2_f64.ln();
+    let var: Vec<f64> = (0..dim)
+        .map(|j| (lo + (hi - lo) * j as f64 / (dim - 1) as f64).exp())
+        .collect();
+    let mean: Vec<f64> = (0..dim).map(|j| 0.01 * (j as f64) - 0.5).collect();
+    let (mc, vc) = (mean.clone(), var.clone());
+    let (mg, vg) = (mean.clone(), var.clone());
+    let target = FnTarget::new(
+        dim,
+        move |x: &[f64]| {
+            -0.5 * x
+                .iter()
+                .zip(&mc)
+                .zip(&vc)
+                .map(|((xi, mi), vi)| (xi - mi).powi(2) / vi)
+                .sum::<f64>()
+        },
+        move |x: &[f64], g: &mut [f64]| {
+            for i in 0..dim {
+                g[i] = -(x[i] - mg[i]) / vg[i];
+            }
+            -0.5 * x
+                .iter()
+                .zip(&mg)
+                .zip(&vg)
+                .map(|((xi, mi), vi)| (xi - mi).powi(2) / vi)
+                .sum::<f64>()
+        },
+    );
+
+    let cfg = SotaRunConfig {
+        max_evals: 20_000,
+        n_chains: 4,
+        draws_per_chain: 100,
+        seed: 100,
+        ..SotaRunConfig::default()
+    };
+    let out = run_sota(&target, &cfg);
+    let diag = &out.diagnostics;
+    assert!(diag.cgtt_declined_at_stage0, "expected Stage 0 decline: {diag:?}");
+    assert!(diag.cgtt_grad_evals <= 32, "too many cgtt grad evals: {}", diag.cgtt_grad_evals);
+    assert_eq!(diag.kernel, Some(SotaKernel::RowMhmc));
+    assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+
+    let stiff = 0usize;
+    let slack = dim - 1;
+    let (m_stiff, v_stiff, n) = pooled_stats(&out.chains, stiff);
+    let (m_slack, v_slack, _) = pooled_stats(&out.chains, slack);
+    assert!(n >= 200, "too few draws: {n}");
+    assert!(
+        (m_stiff - mean[stiff]).abs() < 0.3,
+        "stiff mean err {} (got {m_stiff}, true {})",
+        (m_stiff - mean[stiff]).abs(),
+        mean[stiff]
+    );
+    assert!(
+        (m_slack - mean[slack]).abs() < 35.0,
+        "slack mean err {} (got {m_slack}, true {})",
+        (m_slack - mean[slack]).abs(),
+        mean[slack]
+    );
+    assert!(
+        v_stiff > 0.001 && v_stiff < 0.1,
+        "stiff var {v_stiff} out of tolerance (true {})",
+        var[stiff]
+    );
+    assert!(
+        v_slack > 10.0 && v_slack < 1000.0,
+        "slack var {v_slack} out of tolerance (true {})",
+        var[slack]
+    );
+}
+
+#[test]
+fn high_d_64d_non_gaussian_skips_so_d_lm_fast() {
+    let d = 64usize;
+    let nu = 5.0_f64;
+    let target = FnTarget::new(
+        d,
+        move |x: &[f64]| {
+            let q: f64 = x.iter().map(|v| v * v).sum();
+            -0.5 * (nu + d as f64) * (1.0 + q / nu).ln()
+        },
+        move |x: &[f64], g: &mut [f64]| {
+            let q: f64 = x.iter().map(|v| v * v).sum();
+            let scale = (nu + d as f64) / (nu + q);
+            for i in 0..d {
+                g[i] = -scale * x[i];
+            }
+            -0.5 * (nu + d as f64) * (1.0 + q / nu).ln()
+        },
+    );
+    let cfg = SotaRunConfig {
+        max_evals: 25_000,
+        n_chains: 4,
+        draws_per_chain: 100,
+        seed: 64,
+        ..SotaRunConfig::default()
+    };
+    let out = run_sota(&target, &cfg);
+    let diag = &out.diagnostics;
+    assert!(!diag.cgtt_declined_at_stage0, "should not decline at stage 0: {diag:?}");
+    assert_eq!(diag.cgtt_rank, 0, "expected rank 0 (SO(d) LM skipped): {diag:?}");
+    assert!(diag.cgtt_grad_evals <= 40, "cgtt grad evals {} > 40 (LM likely ran)", diag.cgtt_grad_evals);
+    assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+}

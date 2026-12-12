@@ -264,6 +264,12 @@ pub struct SotaDiagnostics {
     pub max_evals: u64,
     /// Warmup wall-clock seconds.
     pub warmup_seconds: f64,
+    /// Evaluations spent in kernel-fitting warmup (trajectory only; excludes Pathfinder/CGTT/PSIS).
+    #[serde(default)]
+    pub kernel_warmup_evals: u64,
+    /// Wall-clock seconds spent in kernel-fitting warmup (trajectory only).
+    #[serde(default)]
+    pub kernel_warmup_seconds: f64,
     /// Total wall-clock seconds.
     pub total_seconds: f64,
     /// Chains returned.
@@ -620,6 +626,7 @@ struct Ctx<'a> {
     warm_stop: u64,
     warm_deadline: Option<Deadline>,
     deadline: Option<Deadline>,
+    clock: &'a Stopwatch,
 }
 
 impl Ctx<'_> {
@@ -684,7 +691,8 @@ fn regularized_var(draws: &[&Vec<f64>], d: usize) -> Option<Vec<f64>> {
 /// Phase 1: basins.
 fn find_basins(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> Option<MultipathReference> {
     let d = ctx.d();
-    let pf_budget = ((0.10 * ctx.cfg.max_evals as f64) as u64).min(ctx.warm_left());
+    let pf_cap = 4000_u64.saturating_add(40 * d as u64);
+    let pf_budget = ((0.10 * ctx.cfg.max_evals as f64) as u64).min(pf_cap).min(ctx.warm_left());
     if pf_budget < 4 * (d as u64 + 1) {
         diag.notes.push(format!("pathfinder skipped: {pf_budget} evals < 4 (d + 1)"));
         return None;
@@ -708,8 +716,9 @@ fn find_basins(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> Option<MultipathRef
 /// A pair counts as separated only when the log density along **both** chords (between
 /// the basin modes and between the basin Gaussian means, 7 interior probes each) falls
 /// by more than 3 nats below the lower endpoint — a ~20-fold density valley. When the
-/// warmup budget cannot afford the probes, fall back to separated (the conservative
-/// bridge route).
+/// warmup budget cannot afford the probes, or there are fewer than two effective basins
+/// to probe, fall back to *not separated* so unprobed ridge fragments still get CGTT
+/// discovery instead of skipping it for the bridge.
 fn basins_are_separated(
     ctx: &Ctx<'_>,
     reference: &MultipathReference,
@@ -724,13 +733,13 @@ fn basins_are_separated(
         .take(4)
         .collect();
     if effective.len() < 2 {
-        return true;
+        return false;
     }
     let n_probes = 7_u64;
     let eval_budget = 2 * effective.len() as u64
         + 2 * n_probes * (effective.len() as u64 - 1);
     if ctx.warm_left() < eval_budget + 64 {
-        return true;
+        return false;
     }
     let guard = ctx.warm_guard(eval_budget);
     // drops[kind][j - 1]: chord barrier of effective basin j against the dominant one.
@@ -783,11 +792,13 @@ fn discover(
     let d = ctx.d();
     let identity = MultiDriverCgtt::identity(d);
     let full = allow_full
+        && d <= 36
         && ctx.cfg.enable_cgtt
         && ctx.cfg.max_evals >= 1500.max(40 * d)
         && ctx.warm_left() > 64;
     // Without the full gate only Stage 0 fits: it then either declines or runs out of
-    // evaluations (the Hessian varies).
+    // evaluations (the Hessian varies). For d > 36, Stage-2 SO(d) LM has O(d^6) cost and
+    // is skipped; Stage 0 still runs in <= 32 gradient evaluations.
     let allowance = if full {
         (ctx.warm_left() as f64 * 0.6) as u64
     } else {
@@ -800,6 +811,7 @@ fn discover(
     let guard = ctx.warm_guard(allowance);
     let dcfg = DiscoveryConfig {
         seed: mix(ctx.cfg.seed, 2, 0),
+        stage0_rel_tol: if d >= 40 { 1e-3 } else { 1e-6 },
         ..DiscoveryConfig::default()
     };
     let rep = match discover_conditional_subspace(&guard, x0, &dcfg) {
@@ -937,8 +949,12 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
 
     if kernel == SotaKernel::MultiChartBridge {
         if let Some(r) = reference.as_ref() {
+            let k0 = ctx.budget.used();
+            let t0 = ctx.clock.elapsed();
             match fit_bridge(ctx, r, diag) {
                 Ok(k) => {
+                    diag.kernel_warmup_evals = ctx.budget.used().saturating_sub(k0);
+                    diag.kernel_warmup_seconds = (ctx.clock.elapsed() - t0).max(0.0);
                     diag.kernel = Some(SotaKernel::MultiChartBridge);
                     return SotaPlan {
                         geometry,
@@ -954,11 +970,15 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
             }
         }
     }
+    let k0 = ctx.budget.used();
+    let t0 = ctx.clock.elapsed();
     let (kernel, inits) = if kernel == SotaKernel::RowMhmc {
         fit_row(ctx, &geometry, diag)
     } else {
         fit_nuts(ctx, &geometry, diag)
     };
+    diag.kernel_warmup_evals = ctx.budget.used().saturating_sub(k0);
+    diag.kernel_warmup_seconds = (ctx.clock.elapsed() - t0).max(0.0);
     SotaPlan {
         geometry,
         kernel,
@@ -1043,6 +1063,65 @@ fn fit_row(
             if let Some(m) = fit_dplr(&pooled, d) {
                 diag.harmonic_rank = m.1;
                 model = m.0;
+            }
+        }
+        // Post-DPLR step-size retune under the fitted harmonic model.
+        if diag.harmonic_rank > 0 {
+            let per_chain2 = ctx.warm_left() / ctx.chains() as u64;
+            let n_probe = 16usize;
+            if per_chain2 >= 36 {
+                let runs2: Vec<(f64, Vec<f64>)> = ctx.map_chains(|c| {
+                    let guard = BudgetedTarget::new(
+                        ctx.target,
+                        ctx.budget,
+                        ctx.warm_stop,
+                        per_chain2,
+                        ctx.warm_deadline,
+                    );
+                    let lt = latent_target(&guard, geo);
+                    let Ok(sampler) = RowMhmcSampler::new(
+                        &lt,
+                        config.clone(),
+                        RowIntegrator::SplitHarmonic(model.clone()),
+                    ) else {
+                        return (0.0, inits[c].clone());
+                    };
+                    let Some(mut st) = RowState::new(&lt, inits[c].clone()) else {
+                        return (0.0, inits[c].clone());
+                    };
+                    let mut moved = 0usize;
+                    let mut done = 0usize;
+                    for t in 0..n_probe {
+                        let mut rng = sampling::stream(
+                            ctx.cfg.seed,
+                            PhaseDomain::Pilot,
+                            200 + c as u64,
+                            StreamTag::Kernel,
+                            t as u64,
+                        );
+                        let prev = st.clone();
+                        let tr = sampler.transition(&mut st, &mut rng);
+                        if guard.exhausted() {
+                            st = prev;
+                            break;
+                        }
+                        moved += usize::from(tr.selected != tr.origin);
+                        done += 1;
+                    }
+                    let rate = moved as f64 / done.max(1) as f64;
+                    (rate, st.q)
+                });
+                let rate = runs2.iter().map(|r| r.0).sum::<f64>() / runs2.len() as f64;
+                inits = runs2.into_iter().map(|r| r.1).collect();
+                if rate < 0.45 {
+                    config.step_size *= 0.65;
+                    diag.notes
+                        .push(format!("row post-dplr move rate {rate:.2}; step scaled 0.65"));
+                } else if rate > 0.90 {
+                    config.step_size = (config.step_size * 1.25).min(1.6);
+                    diag.notes
+                        .push(format!("row post-dplr move rate {rate:.2}; step scaled 1.25"));
+                }
             }
         }
     }
@@ -1517,6 +1596,7 @@ pub fn fit_sota_plan(
         warm_stop: budget.used() + (frac * budget.cap() as f64).floor() as u64,
         warm_deadline: clock.deadline(cfg.max_seconds.map(|s| s * frac)),
         deadline: clock.deadline(cfg.max_seconds),
+        clock,
     };
     let mut diag = SotaDiagnostics {
         dim: target.dim(),
@@ -1562,7 +1642,13 @@ pub fn run_sota(target: &dyn Target, cfg: &SotaRunConfig) -> SotaRunOutput {
     let mut diag = plan.diagnostics.clone();
     diag.warmup_evals = budget.used();
     diag.warmup_seconds = clock.elapsed();
-    let secs_per_eval = if diag.warmup_evals > 0 { diag.warmup_seconds / diag.warmup_evals as f64 } else { 0.0 };
+    let secs_per_eval = if diag.kernel_warmup_evals >= 16 {
+        diag.kernel_warmup_seconds / diag.kernel_warmup_evals as f64
+    } else if diag.warmup_evals > 0 {
+        diag.warmup_seconds / diag.warmup_evals as f64
+    } else {
+        0.0
+    };
 
     let ctx = Ctx {
         target,
@@ -1571,6 +1657,7 @@ pub fn run_sota(target: &dyn Target, cfg: &SotaRunConfig) -> SotaRunOutput {
         warm_stop: budget.used(),
         warm_deadline: None,
         deadline: clock.deadline(cfg.max_seconds),
+        clock: &clock,
     };
 
     if cfg.require_coupled_burnin {

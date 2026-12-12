@@ -21,6 +21,7 @@ numenomics-vnext = { path = "../numenomics-vnext" }
 numenomics-gpu = { path = "../numenomics-gpu" }
 numenomics-stan = { path = "../numenomics-stan" }
 cascade-next = { path = "../cascade-next" }
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
