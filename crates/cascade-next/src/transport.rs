@@ -5,6 +5,7 @@ mod radial;
 
 use super::{Chart, Density, Failure, PhaseDomain, Substream, norm2, sample};
 use conditional::{Conditional, grid::Grid};
+use ensemble::Coupling;
 use radial::Radial;
 use std::cell::Cell;
 
@@ -236,7 +237,7 @@ pub fn sample_ensemble(
         count,
         budget,
         seed,
-        Extension::Ensemble(seed, true),
+        Extension::Ensemble(seed, Coupling::Frame),
     )
 }
 
@@ -257,7 +258,28 @@ pub fn sample_uncoupled(
         count,
         budget,
         seed,
-        Extension::Ensemble(seed, false),
+        Extension::Ensemble(seed, Coupling::Independent),
+    )
+}
+
+/// Experiment 008. Also stratify the conditional driver or radial scale.
+///
+/// # Errors
+/// Returns the same errors as [`sample_transport`].
+pub fn sample_ranked(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+) -> Result<TransportRun, Failure> {
+    run(
+        target,
+        d,
+        count,
+        budget,
+        seed,
+        Extension::Ensemble(seed, Coupling::Ranked),
     )
 }
 
@@ -266,7 +288,7 @@ enum Extension {
     None,
     Grid(u64),
     Guarded(u64),
-    Ensemble(u64, bool),
+    Ensemble(u64, Coupling),
     Mixture,
 }
 

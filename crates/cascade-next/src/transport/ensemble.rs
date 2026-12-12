@@ -81,7 +81,12 @@ fn strata(rng: &mut Substream, count: usize) -> Vec<f64> {
     let mut values: Vec<_> = (0..count)
         .map(|i| ((dimension(i) + rng.uniform_f64()) / n).min(1_f64.next_down()))
         .collect();
-    for i in (1..count).rev() {
+    shuffle(rng, &mut values);
+    values
+}
+
+fn shuffle(rng: &mut Substream, values: &mut [f64]) {
+    for i in (1..values.len()).rev() {
         let bound = (i + 1) as u64;
         let cutoff = bound.wrapping_neg() % bound;
         let mut sample = rng.next_u64();
@@ -90,7 +95,32 @@ fn strata(rng: &mut Substream, count: usize) -> Vec<f64> {
         }
         values.swap(i, usize::try_from(sample % bound).expect("index fits"));
     }
-    values
+}
+
+// A uniformly permuted row has a uniform rank among all 32n inputs.
+// No density approximation or inverse CDF is required.
+fn ranked(
+    rng: &mut Substream,
+    count: usize,
+    mut generate: impl FnMut(&mut Substream) -> f64,
+) -> Vec<f64> {
+    let mut pool: Vec<_> = (0..count * 32).map(|_| generate(rng)).collect();
+    pool.sort_unstable_by(f64::total_cmp);
+    let mut draws: Vec<_> = pool
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|block| block[(rng.next_u32() & 31) as usize])
+        .collect();
+    shuffle(rng, &mut draws);
+    draws
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Coupling {
+    Independent,
+    Frame,
+    Ranked,
 }
 
 pub(super) fn finish(
@@ -99,19 +129,35 @@ pub(super) fn finish(
     draws: &mut [Vec<f64>],
     scores: &[f64],
     seed: u64,
-    coupled: bool,
+    coupling: Coupling,
 ) -> Result<usize, Failure> {
     let count = draws.len();
     let dim = draws[0].len();
     let mut rng = Substream::new(seed, PhaseDomain::Production, 4, 0);
-    let (noise, choices) = if coupled {
-        (innovations(&mut rng, count, dim), strata(&mut rng, count))
-    } else {
+    let (mut noise, choices) = if coupling == Coupling::Independent {
         (
             (0..count).map(|_| normal(&mut rng, dim)).collect(),
             (0..count).map(|_| rng.uniform_f64()).collect(),
         )
+    } else {
+        (innovations(&mut rng, count, dim), strata(&mut rng, count))
     };
+    let mut scales = Vec::new();
+    if coupling == Coupling::Ranked && count <= 1_000_000 {
+        let mut stream = Substream::new(seed, PhaseDomain::Production, 5, 0);
+        match proposal {
+            Proposal::Conditional(_) => {
+                let driver = ranked(&mut stream, count, Substream::normal_f64);
+                for (row, value) in noise.iter_mut().zip(driver) {
+                    row[0] = value;
+                }
+            }
+            Proposal::Radial(q) if q.has_tail() => {
+                scales = ranked(&mut stream, count, |r| q.scale(r));
+            }
+            _ => {}
+        }
+    }
     let mut accepted = 0;
     for (block, chunk) in noise.chunks(128).enumerate() {
         let start = block * 128;
@@ -123,7 +169,12 @@ pub(super) fn finish(
                 let (point, log_q) = match proposal {
                     Proposal::Gaussian(c) => (c.decode(z), -0.5 * norm2(z)),
                     Proposal::Conditional(c) => c.decode(z),
-                    Proposal::Radial(c) => c.draw(&mut rng, choice, Some(z.clone())),
+                    Proposal::Radial(c) => c.draw(
+                        &mut rng,
+                        choice,
+                        Some(z.clone()),
+                        scales.get(start + i).copied(),
+                    ),
                     Proposal::Grid(c) => c.draw(choice, rng.uniform_f64(), z[1..].to_vec()),
                 };
                 (point, (log_q, rng.uniform_f64().ln()))
@@ -159,6 +210,20 @@ mod tests {
 
     fn stream(test: u32) -> Substream {
         Substream::new(0x656e_7365_6d62_6c65, PhaseDomain::Pilot, test, 0)
+    }
+
+    #[test]
+    fn one_choice_per_rank_block() {
+        let mut next = 0.;
+        let mut ranks = ranked(&mut stream(5), 73, |_| {
+            let x = next;
+            next += 1.;
+            x
+        });
+        ranks.sort_unstable_by(f64::total_cmp);
+        for (i, x) in ranks.iter().enumerate() {
+            assert!((0.0..32.).contains(&(x - 32. * dimension(i))));
+        }
     }
 
     #[test]

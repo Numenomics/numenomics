@@ -198,7 +198,7 @@ impl Radial {
 
     pub(super) fn propose(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
         let choice = rng.uniform_f64();
-        self.draw(rng, choice, None)
+        self.draw(rng, choice, None, None)
     }
 
     pub(super) fn draw(
@@ -206,6 +206,7 @@ impl Radial {
         rng: &mut Substream,
         mut u: f64,
         noise: Option<Vec<f64>>,
+        supplied_scale: Option<f64>,
     ) -> (Vec<f64>, f64) {
         let mut selected = &self.modes[0];
         for mode in &self.modes {
@@ -216,9 +217,7 @@ impl Radial {
             }
         }
         let d = selected.center.len();
-        let scale = self.student_power.map_or(1., |power| {
-            (power / chi_square(power - super::dimension(d), rng)).sqrt()
-        });
+        let scale = supplied_scale.unwrap_or_else(|| self.scale(rng));
         let mut z = noise.unwrap_or_else(|| super::normal(rng, d));
         for v in &mut z {
             *v *= scale;
@@ -226,6 +225,17 @@ impl Radial {
         let x = selected.decode(z);
         let log_q = self.log_q(&x);
         (x, log_q)
+    }
+
+    pub(super) fn has_tail(&self) -> bool {
+        self.student_power.is_some()
+    }
+
+    pub(super) fn scale(&self, rng: &mut Substream) -> f64 {
+        let d = self.modes[0].center.len();
+        self.student_power.map_or(1., |power| {
+            (power / chi_square(power - super::dimension(d), rng)).sqrt()
+        })
     }
 
     pub(super) fn log_q(&self, x: &[f64]) -> f64 {
