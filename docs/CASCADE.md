@@ -1,4 +1,6 @@
-# Cascade in the Rust engine
+# Cascade v0.3 in the Rust engine
+
+The [cascade-v0.3 tag](https://github.com/Numenomics/numenomics/tree/cascade-v0.3) fixes the sampler baseline. Historical crate and function names still contain `vnext`. Workspace package versions are independent of this sampler label. New [vNext research](CASCADE-NEXT.md) lives in a separate crate.
 
 Use `numenomics_engine::infer_vnext` or its underlying function [`numenomics_vnext::infer`](../crates/numenomics-vnext/src/dispatcher.rs). The name `run_cascade_parallel` selects the older v0.2 implementation. Both appear in the [engine exports](../crates/numenomics-engine/src/lib.rs).
 

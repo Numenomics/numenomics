@@ -23,6 +23,7 @@ members = [
     "crates/numenomics-cert-pdmp",
     "crates/numenomics-sbi",
     "crates/numenomics-vnext",
+    "crates/cascade-next",
     "crates/numenomics-gpu",
     "crates/numenomics-stan",
 

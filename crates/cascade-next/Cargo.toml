@@ -1,0 +1,15 @@
+[package]
+name = "cascade-next"
+version = "0.0.0"
+description = "Experimental posterior sampler research for Cascade"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+numenomics-core = { path = "../numenomics-core" }
+numenomics-ir = { path = "../numenomics-ir", default-features = false }
+
+[lints]
+workspace = true
