@@ -99,12 +99,19 @@ pub(super) fn finish(
     draws: &mut [Vec<f64>],
     scores: &[f64],
     seed: u64,
+    coupled: bool,
 ) -> Result<usize, Failure> {
     let count = draws.len();
     let dim = draws[0].len();
     let mut rng = Substream::new(seed, PhaseDomain::Production, 4, 0);
-    let noise = innovations(&mut rng, count, dim);
-    let choices = strata(&mut rng, count);
+    let (noise, choices) = if coupled {
+        (innovations(&mut rng, count, dim), strata(&mut rng, count))
+    } else {
+        (
+            (0..count).map(|_| normal(&mut rng, dim)).collect(),
+            (0..count).map(|_| rng.uniform_f64()).collect(),
+        )
+    };
     let mut accepted = 0;
     for (block, chunk) in noise.chunks(128).enumerate() {
         let start = block * 128;

@@ -126,11 +126,12 @@ impl Proposal {
                 return Some(Self::Gaussian(chart));
             }
         }
-        let guarded = matches!(config, Extension::Guarded(_) | Extension::Ensemble(_));
+        let guarded = matches!(config, Extension::Guarded(_) | Extension::Ensemble(..));
         if let Some(q) = Conditional::find(target, d, rng, guarded) {
             return Some(Self::Conditional(q));
         }
-        if let Extension::Grid(seed) | Extension::Guarded(seed) | Extension::Ensemble(seed) = config
+        if let Extension::Grid(seed) | Extension::Guarded(seed) | Extension::Ensemble(seed, _) =
+            config
         {
             let mut probe = Substream::new(seed, PhaseDomain::Pilot, 3, 0);
             if let Some(q) = Grid::find(target, d, &mut probe, guarded) {
@@ -229,7 +230,35 @@ pub fn sample_ensemble(
     budget: usize,
     seed: u64,
 ) -> Result<TransportRun, Failure> {
-    run(target, d, count, budget, seed, Extension::Ensemble(seed))
+    run(
+        target,
+        d,
+        count,
+        budget,
+        seed,
+        Extension::Ensemble(seed, true),
+    )
+}
+
+/// Experiment 007 control. Use independent noise for the final moves.
+///
+/// # Errors
+/// Returns the same errors as [`sample_transport`].
+pub fn sample_uncoupled(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+) -> Result<TransportRun, Failure> {
+    run(
+        target,
+        d,
+        count,
+        budget,
+        seed,
+        Extension::Ensemble(seed, false),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -237,7 +266,7 @@ enum Extension {
     None,
     Grid(u64),
     Guarded(u64),
-    Ensemble(u64),
+    Ensemble(u64, bool),
     Mixture,
 }
 
@@ -294,7 +323,7 @@ fn run(
     if !score.is_finite() {
         return Err(Failure::Numerical);
     }
-    let coupled = matches!(config, Extension::Ensemble(_));
+    let final_move = matches!(config, Extension::Ensemble(..));
     let mut scores = Vec::new();
     let mut draws = Vec::with_capacity(count);
     let mut accepted = 0;
@@ -323,14 +352,14 @@ fn run(
                 score = next;
                 accepted += 1;
             }
-            if coupled {
+            if final_move {
                 scores.push(score);
             }
             draws.push(current.clone());
         }
     }
-    if coupled {
-        accepted += ensemble::finish(target, &q, &mut draws, &scores, seed)?;
+    if let Extension::Ensemble(_, coupled) = config {
+        accepted += ensemble::finish(target, &q, &mut draws, &scores, seed, coupled)?;
     }
     Ok(TransportRun {
         draws,
@@ -383,6 +412,9 @@ mod tests {
         assert_eq!(run.draws.len(), 300);
         assert_eq!(run.evaluations, target.calls.get());
         assert_eq!(target.blocks.get(), 6);
+        let control = sample_uncoupled(&target, 4, 300, 2000, 37).unwrap();
+        assert_eq!(control.evaluations, run.evaluations);
+        assert_ne!(control.draws, run.draws);
     }
 
     #[test]
