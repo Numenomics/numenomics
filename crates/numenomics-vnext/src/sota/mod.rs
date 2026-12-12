@@ -1,0 +1,28 @@
+//! Machine-checked composable sampling mechanisms (`pudding/lean/Cascade`):
+//!
+//! * [`discover`] — **M1b** rotation-equivariant staged discovery of the driver subspace of a
+//!   conditionally independent hierarchy, returning a fitted [`cgtt::MultiDriverCgtt`].
+//! * [`cgtt`] — **M1a** multi-driver two-branch CGTT bijection (`MultiDriverCgtt.lean`).
+//! * [`harmonic_window`] — **M2** frozen DPLR split-harmonic flow and the antithetic
+//!   random-origin windowed sampler `ROW-MHMC` (`SplitHarmonicWindow.lean`).
+//! * [`multichart_tail`] — **M3** `C^2` radial tail map and the multi-chart latent residual
+//!   bridge with DEO tempering (`MultiChartTailBridge.lean`).
+//!
+//! The pieces compose: a discovered CGTT pulls the target back to a near-isotropic latent
+//! ([`cgtt::CgttTarget`]), on which `ROW-MHMC` or the residual bridge runs.
+
+pub mod cgtt;
+pub mod discover;
+pub mod harmonic_window;
+pub mod multichart_tail;
+
+pub use cgtt::{CgttChild, CgttTarget, MultiDriverCgtt};
+pub use discover::{DiscoveryConfig, DiscoveryReport, discover_conditional_subspace};
+pub use harmonic_window::{
+    AntitheticWindowKernel, FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler,
+    RowState, RowTransition, WindowOrigin,
+};
+pub use multichart_tail::{
+    BridgeBuildConfig, BridgeChart, BridgeRun, BridgeRunConfig, BridgeState,
+    MultiChartResidualBridge, RadialF2, RadialProfile,
+};

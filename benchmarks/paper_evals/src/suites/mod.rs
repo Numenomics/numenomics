@@ -1,7 +1,7 @@
 //! Registry of all 24 benchmark targets across the 5 suites.
 
 pub mod bayesflow_sbi;
-pub mod nutpie;
+pub mod challenging_geometries;
 pub mod nuts_hmc;
 pub mod ood_heldout;
 pub mod pathfinder;
@@ -18,10 +18,10 @@ pub fn build_targets(suite: Option<Suite>) -> Vec<Arc<dyn EvalTarget>> {
         Arc::new(nuts_hmc::Hg14LogisticGerman::new()),
         Arc::new(nuts_hmc::Hg14HierLogistic::new()),
         Arc::new(nuts_hmc::Hg14StochasticVol::new()),
-        // Suite 2: nutpie (3)
-        Arc::new(nutpie::NutpieNealsFunnel10d::new()),
-        Arc::new(nutpie::NutpieRadonHier::new()),
-        Arc::new(nutpie::NutpieLowRankAniso50d::new()),
+        // Suite 2: challenging_geometries (3)
+        Arc::new(challenging_geometries::NealsFunnel10d::new()),
+        Arc::new(challenging_geometries::RadonHier::new()),
+        Arc::new(challenging_geometries::LowRankAniso50d::new()),
         // Suite 3: pathfinder (4)
         Arc::new(pathfinder::PfEightSchoolsCp::new()),
         Arc::new(pathfinder::PfNealsFunnel10d),

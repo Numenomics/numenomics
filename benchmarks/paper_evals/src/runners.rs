@@ -1,4 +1,11 @@
-//! Method runners: `Cascade_vNext`, `Plain_NUTS`, `Nutpie`, `MultiPathfinder`, `TailFlow_SBI`.
+//! Method runners: `Cascade_vNext`, `RustNuts_Welford`, `RustNuts_FisherGM`,
+//! `RustMultiPathfinder_IS`, `TailFlow_SBI`.
+//!
+//! Every baseline here is an in-house Rust sampler from this workspace; none calls the external
+//! `nutpie`, Stan, or Pathfinder packages. The labels say which in-house configuration ran:
+//! - `RustNuts_Welford`: `numenomics-algo` NUTS with Stan-style Welford diagonal adaptation.
+//! - `RustNuts_FisherGM`: the same NUTS with nutpie-style Fisher geometric-mean adaptation.
+//! - `RustMultiPathfinder_IS`: `numenomics-vnext` multi-path Pathfinder + importance resampling.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,10 +35,19 @@ use crate::{
 /// Methods evaluated on each suite.
 pub fn methods_for_suite(suite: Suite) -> &'static [&'static str] {
     match suite {
-        Suite::NutsHmc | Suite::OodHeldout => &["Cascade_vNext", "Plain_NUTS", "Nutpie"],
-        Suite::Nutpie => &["Cascade_vNext", "Nutpie", "Plain_NUTS"],
-        Suite::Pathfinder => &["Cascade_vNext", "MultiPathfinder", "Plain_NUTS"],
-        Suite::BayesflowSbi => &["Cascade_vNext", "Plain_NUTS", "Nutpie", "TailFlow_SBI"],
+        Suite::NutsHmc | Suite::OodHeldout => {
+            &["Cascade_vNext", "RustNuts_Welford", "RustNuts_FisherGM"]
+        }
+        Suite::ChallengingGeometries => {
+            &["Cascade_vNext", "RustNuts_FisherGM", "RustNuts_Welford"]
+        }
+        Suite::Pathfinder => &["Cascade_vNext", "RustMultiPathfinder_IS", "RustNuts_Welford"],
+        Suite::BayesflowSbi => &[
+            "Cascade_vNext",
+            "RustNuts_Welford",
+            "RustNuts_FisherGM",
+            "TailFlow_SBI",
+        ],
     }
 }
 
@@ -244,19 +260,19 @@ pub fn importance_resample(
 pub fn run_method(target: &Arc<dyn EvalTarget>, method: &str, seed: u64) -> EvalRecord {
     match method {
         "Cascade_vNext" => run_cascade_vnext(target, seed),
-        "Plain_NUTS" => run_nuts_variant(
+        "RustNuts_Welford" => run_nuts_variant(
             target,
-            "Plain_NUTS",
+            "RustNuts_Welford",
             MetricAdaptation::WelfordPosition,
             seed,
         ),
-        "Nutpie" => run_nuts_variant(
+        "RustNuts_FisherGM" => run_nuts_variant(
             target,
-            "Nutpie",
+            "RustNuts_FisherGM",
             MetricAdaptation::FisherGeometricMean,
             seed,
         ),
-        "MultiPathfinder" => run_multipathfinder(target, seed),
+        "RustMultiPathfinder_IS" => run_multipathfinder(target, seed),
         "TailFlow_SBI" => run_tailflow_sbi(target, seed),
         _ => EvalRecord {
             suite: target.suite().as_str().to_string(),
@@ -491,7 +507,7 @@ fn run_multipathfinder(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
                         target: target.name().to_string(),
                         dim: target.dim(),
                         locked_ood: target.locked_ood(),
-                        method: "MultiPathfinder".to_string(),
+                        method: "RustMultiPathfinder_IS".to_string(),
                         seed,
                         time_s,
                         evals,
@@ -511,7 +527,7 @@ fn run_multipathfinder(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
                     target: target.name().to_string(),
                     dim: target.dim(),
                     locked_ood: target.locked_ood(),
-                    method: "MultiPathfinder".to_string(),
+                    method: "RustMultiPathfinder_IS".to_string(),
                     seed,
                     time_s,
                     evals,
@@ -532,7 +548,7 @@ fn run_multipathfinder(target: &Arc<dyn EvalTarget>, seed: u64) -> EvalRecord {
             target: target.name().to_string(),
             dim: target.dim(),
             locked_ood: target.locked_ood(),
-            method: "MultiPathfinder".to_string(),
+            method: "RustMultiPathfinder_IS".to_string(),
             seed,
             time_s: t0.elapsed().as_secs_f64(),
             evals: counted.count(),

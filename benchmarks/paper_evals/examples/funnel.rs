@@ -5,7 +5,7 @@ use numenomics_ir::schema::VarType;
 use numenomics_ir::{PlannerConfig, compile};
 use numenomics_vnext::tce::experiment::{Policy, measure_readout};
 use numenomics_vnext::{HardwareProfile, ModelInput, UserContract, infer};
-use paper_evals::suites::nutpie::NutpieNealsFunnel10d;
+use paper_evals::suites::challenging_geometries::NealsFunnel10d;
 use paper_evals::{EvalTarget, compute_moment_errors};
 use serde_json::json;
 use std::sync::Arc;
@@ -33,7 +33,7 @@ fn funnel() -> FactorGraph {
 
 fn input(arm: &str) -> ModelInput {
     if arm == "opaque" {
-        return ModelInput::Opaque(Arc::new(NutpieNealsFunnel10d::new()));
+        return ModelInput::Opaque(Arc::new(NealsFunnel10d::new()));
     }
     assert!(matches!(arm, "joint" | "marginal"));
     let cfg = PlannerConfig {
@@ -79,14 +79,14 @@ fn main() {
             .iter()
             .all(|d| d.len() == 10 && d.iter().all(|x| x.is_finite()))
     );
-    let (mu, sd) = NutpieNealsFunnel10d::new().ref_moments().unwrap();
+    let (mu, sd) = NealsFunnel10d::new().ref_moments().unwrap();
     let (me, se) = compute_moment_errors(draws, &mu, &sd);
     let below = draws.iter().filter(|d| d[0] < -3.).count();
     let tail = (!draws.is_empty()).then(|| below as f64 / draws.len() as f64);
     println!(
         "{}",
         json!({
-            "suite":"nutpie", "target":NutpieNealsFunnel10d::new().name(),
+            "suite":"nutpie", "target":NealsFunnel10d::new().name(),
             "dim":10, "locked_ood":false, "method":arm, "seed":seed,
             "refine":refine, "polished":trace.polished,
             "status":if out.is_completed() {"ok"} else {"incomplete"},
@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn verify_joint_marginal_and_conditional() {
-        let opaque = NutpieNealsFunnel10d::new();
+        let opaque = NealsFunnel10d::new();
         let ModelInput::Plan(full) = input("joint") else {
             unreachable!()
         };

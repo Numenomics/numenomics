@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum Suite {
     NutsHmc,
-    Nutpie,
+    /// Funnel, hierarchical radon and low-rank anisotropic posteriors (formerly `nutpie`; the
+    /// suite never ran the external `nutpie` package). Deserializes the legacy `"nutpie"` too.
+    #[serde(alias = "nutpie")]
+    ChallengingGeometries,
     Pathfinder,
     BayesflowSbi,
     OodHeldout,
@@ -30,7 +33,7 @@ impl Suite {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NutsHmc => "nuts_hmc",
-            Self::Nutpie => "nutpie",
+            Self::ChallengingGeometries => "challenging_geometries",
             Self::Pathfinder => "pathfinder",
             Self::BayesflowSbi => "bayesflow_sbi",
             Self::OodHeldout => "ood_heldout",
@@ -40,7 +43,8 @@ impl Suite {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "nuts_hmc" => Some(Self::NutsHmc),
-            "nutpie" => Some(Self::Nutpie),
+            // `nutpie` is the backward-compatible alias of the renamed suite.
+            "challenging_geometries" | "nutpie" => Some(Self::ChallengingGeometries),
             "pathfinder" => Some(Self::Pathfinder),
             "bayesflow_sbi" => Some(Self::BayesflowSbi),
             "ood_heldout" => Some(Self::OodHeldout),
@@ -51,7 +55,7 @@ impl Suite {
     pub const fn all() -> [Self; 5] {
         [
             Self::NutsHmc,
-            Self::Nutpie,
+            Self::ChallengingGeometries,
             Self::Pathfinder,
             Self::BayesflowSbi,
             Self::OodHeldout,

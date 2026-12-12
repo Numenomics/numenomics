@@ -1,0 +1,1024 @@
+//! **M1b** — rotation-equivariant staged discovery of the driver subspace of a conditionally
+//! independent hierarchy (`MultiDriverCgtt.lean`, Sections 3–4).
+//!
+//! The model class: in some orthogonal frame `(W_a, F = W_b Q)` the fiber coordinates
+//! `y = F^T x` are conditionally independent given the drivers `a = W_a^T x`. Then every
+//! Hessian `H(x)` has a **diagonal** transverse block `F^T H(x) F`
+//! (`hessian_commutator_transverse_block_of_diagonal`): the transverse blocks of all anchors
+//! commute and are diagonalized by one fixed `Q`. Centered Gaussian fibers
+//! (`gaussFiberGradY_second_diff_zero`) and non-Gaussian GLMM fibers both satisfy it.
+//!
+//! * **Stage 0** (`<= 32` gradient evaluations): central-difference Hessian–vector products
+//!   along four probes at `x0` and three offsets. A relative variation below
+//!   `stage0_rel_tol` means a constant Hessian (a Gaussian): return
+//!   [`MultiDriverCgtt::identity`] (`r = 0`).
+//! * **Stage 1** (anchors): Lanczos on Richardson finite-difference Hessian–vector products
+//!   from `grad(x0)` gives an equivariant orthonormal basis `B` and `H(x0)`; the anchors are
+//!   `x0 ± t_k q_k` along the leading Lanczos vectors and their Hessians are assembled from
+//!   HVPs along the same `B` (never along coordinate axes, whose truncation errors would break
+//!   equivariance). The family is
+//!   `{H_0 / ||H_0||} ∪ {(H_k - H_0) / ||H_k - H_0||}`. Everything downstream depends on these
+//!   matrices only, so rotating the target (`x -> R^T x`) rotates every object
+//!   (`H -> R^T H R`) and the recovered projector transforms as `R^T P R`.
+//! * **Stage 2** (frame): for `r = 0, 1, ...`, Levenberg–Marquardt on the orthogonal group
+//!   (Cayley retraction, sparse Jacobian) minimizes the off-diagonal energy of the transverse
+//!   blocks over the full frame `V = [W_a, F]` — Grassmann refinement of `W_a` and the pooled
+//!   Jacobi diagonalization giving `Q` happen jointly. Hubs grow greedily; the first `r` whose
+//!   normalized residual is below `exact_tol` wins. Hub↔fiber swaps then pick, among exact
+//!   solutions, the one with the least hub–fiber coupling energy: a centered Gaussian group
+//!   admits two exact splittings (`mu` or the group mean as the driver) and the model's own
+//!   driver is the one that couples least.
+//! * **Fit and certification**: per fiber child a robust (Huber IRLS) two-branch fit of the
+//!   log-precision `ln(-f_j^T H f_j)` and of the conditional mean
+//!   `y_j + g_j / lambda_j`, then the commuting residual on held-out midpoint anchors.
+
+use crate::error::VNextError;
+use crate::linalg;
+use crate::sota::cgtt::{CgttChild, MultiDriverCgtt, SCORE_CLAMP, logaddexp, sigmoid};
+use crate::target::Target;
+
+/// Discovery settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscoveryConfig {
+    /// Stage-0 decline threshold on the relative HVP variation.
+    pub stage0_rel_tol: f64,
+    /// Length of the three Stage-0 anchor offsets.
+    pub stage0_offset: f64,
+    /// Finite-difference step for Hessian–vector products (scaled by `1 + |x|_2 / sqrt(d)`).
+    pub fd_step: f64,
+    /// Lanczos directions spanning the anchors (`2 n + 1` anchors).
+    pub n_lanczos: usize,
+    /// Anchor offset in curvature units: `t_k = min(anchor_step / sqrt|q^T H q|, anchor_cap)`.
+    pub anchor_step: f64,
+    /// Cap on the anchor offset length.
+    pub anchor_cap: f64,
+    /// Largest driver rank tried (default `d / 2`).
+    pub max_rank: Option<usize>,
+    /// Normalized commuting residual below which a splitting is exact.
+    pub exact_tol: f64,
+    /// Fallback: smallest rank whose residual is below this is returned uncertified.
+    pub approx_tol: f64,
+    /// Levenberg–Marquardt iterations when screening a candidate hub.
+    pub lm_screen_iters: usize,
+    /// Levenberg–Marquardt iterations of a full refinement.
+    pub lm_full_iters: usize,
+    /// Screened candidates refined fully per greedy step.
+    pub top_candidates: usize,
+    /// Hub↔fiber swaps refined per swap round.
+    pub swap_candidates: usize,
+    /// Held-out certification threshold on the commuting residual.
+    pub certify_tol: f64,
+    /// Seed of the Stage-0 probes.
+    pub seed: u64,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            stage0_rel_tol: 1e-6,
+            stage0_offset: 1.0,
+            fd_step: 1e-3,
+            n_lanczos: 8,
+            anchor_step: 2.0,
+            anchor_cap: 2.0,
+            max_rank: None,
+            exact_tol: 1e-16,
+            approx_tol: 1e-4,
+            lm_screen_iters: 6,
+            lm_full_iters: 60,
+            top_candidates: 2,
+            swap_candidates: 6,
+            certify_tol: 1e-10,
+            seed: 0x0D15_C0DE,
+        }
+    }
+}
+
+/// Outcome of [`discover_conditional_subspace`].
+#[derive(Clone, Debug)]
+pub struct DiscoveryReport {
+    /// Fitted CGTT (identity when Stage 0 declines).
+    pub map: MultiDriverCgtt,
+    /// Driver rank `r`.
+    pub rank: usize,
+    /// Driver projector `P = W_a W_a^T` (`d x d`, row-major).
+    pub driver_projector: Vec<f64>,
+    /// `true` when Stage 0 declined (constant Hessian).
+    pub declined_at_stage0: bool,
+    /// Gradient evaluations spent by Stage 0.
+    pub stage0_grad_evals: usize,
+    /// Relative Hessian variation measured by Stage 0.
+    pub stage0_relative_variation: f64,
+    /// Total gradient evaluations.
+    pub grad_evals: usize,
+    /// Normalized commuting residual of the selected splitting on the fit anchors.
+    pub commuting_residual: f64,
+    /// Same residual on held-out anchors.
+    pub heldout_residual: f64,
+    /// Exact splitting found and confirmed on held-out anchors.
+    pub certified: bool,
+}
+
+struct Counter<'a> {
+    target: &'a dyn Target,
+    n: usize,
+}
+
+impl Counter<'_> {
+    fn grad(&mut self, x: &[f64]) -> Result<Vec<f64>, VNextError> {
+        self.n += 1;
+        let mut g = vec![0.0; x.len()];
+        let lp = self.target.log_density_grad(x, &mut g);
+        if !lp.is_finite() || g.iter().any(|v| !v.is_finite()) {
+            return Err(VNextError::Numerical(
+                "subspace discovery evaluated the target outside its support".into(),
+            ));
+        }
+        Ok(g)
+    }
+
+    fn hvp(&mut self, x: &[f64], v: &[f64], eps: f64) -> Result<Vec<f64>, VNextError> {
+        let xp: Vec<f64> = x.iter().zip(v).map(|(a, b)| a + eps * b).collect();
+        let xm: Vec<f64> = x.iter().zip(v).map(|(a, b)| a - eps * b).collect();
+        let (gp, gm) = (self.grad(&xp)?, self.grad(&xm)?);
+        Ok(gp.iter().zip(&gm).map(|(a, b)| (a - b) / (2.0 * eps)).collect())
+    }
+
+    /// Richardson-extrapolated Hessian–vector product (`4` gradients).
+    fn hvp_richardson(&mut self, x: &[f64], v: &[f64], h: f64) -> Result<Vec<f64>, VNextError> {
+        let d1 = self.hvp(x, v, h)?;
+        let d2 = self.hvp(x, v, 0.5 * h)?;
+        Ok(d1.iter().zip(&d2).map(|(a, b)| (4.0 * b - a) / 3.0).collect())
+    }
+
+    /// Symmetrized Richardson Hessian assembled from HVPs along the orthonormal `basis`
+    /// (`4 d` gradients): `H = sym(sum_j (H b_j) b_j^T)`. With an equivariant basis the result
+    /// is rotation-equivariant to rounding — coordinate-axis differences are not.
+    fn hessian_in_basis(
+        &mut self,
+        x: &[f64],
+        basis: &[Vec<f64>],
+        step: f64,
+    ) -> Result<Vec<f64>, VNextError> {
+        let d = x.len();
+        let h = fd_scale(x, step);
+        let mut hm = vec![0.0; d * d];
+        for b in basis {
+            let hb = self.hvp_richardson(x, b, h)?;
+            for r in 0..d {
+                for c in 0..d {
+                    hm[r * d + c] += hb[r] * b[c];
+                }
+            }
+        }
+        symmetrize(&mut hm, d);
+        Ok(hm)
+    }
+
+    /// Equivariant orthonormal basis and `H(x0)`: Lanczos on finite-difference HVPs started
+    /// from `seeds[0]` (the gradient), restarted from the next seed on breakdown, completed by
+    /// coordinate axes only if every seed is exhausted. Returns `(basis, H(x0))`.
+    fn krylov_basis_and_hessian(
+        &mut self,
+        x0: &[f64],
+        seeds: &[Vec<f64>],
+        step: f64,
+    ) -> Result<(Vec<Vec<f64>>, Vec<f64>), VNextError> {
+        let d = x0.len();
+        let h = fd_scale(x0, step);
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(d);
+        let mut hb: Vec<Vec<f64>> = Vec::with_capacity(d);
+        let mut seed_iter = seeds.iter();
+        let mut axis = 0;
+        let mut next: Option<Vec<f64>> = None;
+        while basis.len() < d {
+            let cand = match next.take() {
+                Some(v) => v,
+                None => match seed_iter.next() {
+                    Some(v) => v.clone(),
+                    None => {
+                        let mut e = vec![0.0; d];
+                        e[axis] = 1.0;
+                        axis += 1;
+                        e
+                    }
+                },
+            };
+            let scale = norm(&cand);
+            let mut q = cand;
+            for _ in 0..2 {
+                for p in &basis {
+                    let c = dot(p, &q);
+                    for i in 0..d {
+                        q[i] -= c * p[i];
+                    }
+                }
+            }
+            let n = norm(&q);
+            if !(n > 1e-8 * scale) || !(scale > 0.0) {
+                continue;
+            }
+            q.iter_mut().for_each(|x| *x /= n);
+            let hq = self.hvp_richardson(x0, &q, h)?;
+            next = Some(hq.clone());
+            basis.push(q);
+            hb.push(hq);
+        }
+        let mut hm = vec![0.0; d * d];
+        for (b, hq) in basis.iter().zip(&hb) {
+            for r in 0..d {
+                for c in 0..d {
+                    hm[r * d + c] += hq[r] * b[c];
+                }
+            }
+        }
+        symmetrize(&mut hm, d);
+        Ok((basis, hm))
+    }
+}
+
+/// Rotation-invariant finite-difference step `step * (1 + ||x||_2 / sqrt(d))`.
+fn fd_scale(x: &[f64], step: f64) -> f64 {
+    step * (1.0 + norm(x) / (x.len().max(1) as f64).sqrt())
+}
+
+fn symmetrize(hm: &mut [f64], d: usize) {
+    for r in 0..d {
+        for c in r + 1..d {
+            let s = 0.5 * (hm[r * d + c] + hm[c * d + r]);
+            hm[r * d + c] = s;
+            hm[c * d + r] = s;
+        }
+    }
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn norm(a: &[f64]) -> f64 {
+    dot(a, a).sqrt()
+}
+
+fn frob(m: &[f64]) -> f64 {
+    norm(m)
+}
+
+/// Seeded unit probe (Stage 0 only; the decision is a scalar, so coordinate-dependence is
+/// harmless).
+fn probe(seed: u64, k: u64, d: usize) -> Vec<f64> {
+    let mut r = crate::sampling::stream(
+        seed,
+        numenomics_core::rng::PhaseDomain::Pilot,
+        k,
+        crate::sampling::StreamTag::Fit,
+        0,
+    );
+    let v = crate::sampling::std_normal_vec(&mut r, d);
+    let n = norm(&v);
+    v.iter().map(|x| x / n).collect()
+}
+
+/// Sorted (ascending) symmetric eigendecomposition; eigenvectors as columns (row-major).
+fn eig_sorted(a: &[f64], d: usize) -> (Vec<f64>, Vec<f64>) {
+    let (vals, vecs) = linalg::sym_eig(a, d);
+    let mut idx: Vec<usize> = (0..d).collect();
+    idx.sort_by(|&i, &j| vals[i].total_cmp(&vals[j]));
+    let mut v = vec![0.0; d * d];
+    for (new, &old) in idx.iter().enumerate() {
+        for r in 0..d {
+            v[r * d + new] = vecs[r * d + old];
+        }
+    }
+    (idx.iter().map(|&i| vals[i]).collect(), v)
+}
+
+/// `M = V^T H V` (row-major).
+fn congruence(h: &[f64], v: &[f64], d: usize) -> Vec<f64> {
+    let mut hv = vec![0.0; d * d];
+    for i in 0..d {
+        for k in 0..d {
+            let hik = h[i * d + k];
+            if hik != 0.0 {
+                for j in 0..d {
+                    hv[i * d + j] += hik * v[k * d + j];
+                }
+            }
+        }
+    }
+    let mut m = vec![0.0; d * d];
+    for i in 0..d {
+        for k in 0..d {
+            let vki = v[k * d + i];
+            if vki != 0.0 {
+                for j in 0..d {
+                    m[i * d + j] += vki * hv[k * d + j];
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Joint off-diagonal fit of the transverse blocks over the orthogonal frame `V`.
+struct FrameProblem<'a> {
+    family: &'a [Vec<f64>],
+    d: usize,
+}
+
+impl FrameProblem<'_> {
+    fn fiber(&self, hubs: &[usize]) -> Vec<usize> {
+        (0..self.d).filter(|i| !hubs.contains(i)).collect()
+    }
+
+    fn cost(&self, v: &[f64], hubs: &[usize]) -> f64 {
+        let fib = self.fiber(hubs);
+        let d = self.d;
+        let mut c = 0.0;
+        for h in self.family {
+            let m = congruence(h, v, d);
+            for (a, &i) in fib.iter().enumerate() {
+                for &j in &fib[a + 1..] {
+                    c += m[i * d + j] * m[i * d + j];
+                }
+            }
+        }
+        c
+    }
+
+    /// Hub–fiber coupling energy `sum_k ||W_a^T H_k F||_F^2`.
+    fn coupling(&self, v: &[f64], hubs: &[usize]) -> f64 {
+        let fib = self.fiber(hubs);
+        let d = self.d;
+        let mut c = 0.0;
+        for h in self.family {
+            let m = congruence(h, v, d);
+            for &a in hubs {
+                for &j in &fib {
+                    c += m[a * d + j] * m[a * d + j];
+                }
+            }
+        }
+        c
+    }
+
+    /// Levenberg–Marquardt on `V exp(Omega)` (Cayley retraction); returns `(V, cost)`.
+    fn refine(&self, v0: &[f64], hubs: &[usize], iters: usize, tol: f64) -> (Vec<f64>, f64) {
+        let d = self.d;
+        let fib = self.fiber(hubs);
+        // Parameter index of each rotation plane (a < b), hub-hub planes excluded.
+        let mut pidx = vec![usize::MAX; d * d];
+        let mut np = 0;
+        for a in 0..d {
+            for b in a + 1..d {
+                if !(hubs.contains(&a) && hubs.contains(&b)) {
+                    pidx[a * d + b] = np;
+                    np += 1;
+                }
+            }
+        }
+        let mut v = v0.to_vec();
+        let mut ms: Vec<Vec<f64>> = self.family.iter().map(|h| congruence(h, &v, d)).collect();
+        let resid_cost = |ms: &[Vec<f64>]| -> f64 {
+            let mut c = 0.0;
+            for m in ms {
+                for (a, &i) in fib.iter().enumerate() {
+                    for &j in &fib[a + 1..] {
+                        c += m[i * d + j] * m[i * d + j];
+                    }
+                }
+            }
+            c
+        };
+        let mut cost = resid_cost(&ms);
+        let mut lambda = 1e-3;
+        let mut jtj = vec![0.0; np * np];
+        let mut jtr = vec![0.0; np];
+        let mut row: Vec<(usize, f64)> = Vec::with_capacity(2 * d);
+        for _ in 0..iters {
+            if cost <= tol {
+                break;
+            }
+            jtj.fill(0.0);
+            jtr.fill(0.0);
+            for m in &ms {
+                for (ai, &i) in fib.iter().enumerate() {
+                    for &j in &fib[ai + 1..] {
+                        let r = m[i * d + j];
+                        row.clear();
+                        // dM_ij / dOmega_ab = [j=b] M_ia - [j=a] M_ib - [i=a] M_bj + [i=b] M_aj.
+                        let mut push = |a: usize, b: usize| {
+                            let p = pidx[a * d + b];
+                            if p == usize::MAX {
+                                return;
+                            }
+                            let mut g = 0.0;
+                            if j == b {
+                                g += m[i * d + a];
+                            }
+                            if j == a {
+                                g -= m[i * d + b];
+                            }
+                            if i == a {
+                                g -= m[b * d + j];
+                            }
+                            if i == b {
+                                g += m[a * d + j];
+                            }
+                            if g != 0.0 {
+                                row.push((p, g));
+                            }
+                        };
+                        for l in 0..d {
+                            if l != i {
+                                push(i.min(l), i.max(l));
+                            }
+                            if l != j && l != i {
+                                push(j.min(l), j.max(l));
+                            }
+                        }
+                        for &(p, gp) in &row {
+                            jtr[p] += gp * r;
+                            for &(q, gq) in &row {
+                                jtj[p * np + q] += gp * gq;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut improved = false;
+            while lambda < 1e12 {
+                let mut a = jtj.clone();
+                for p in 0..np {
+                    a[p * np + p] += lambda * (jtj[p * np + p] + 1e-14);
+                }
+                if linalg::cholesky(&mut a, np).is_err() {
+                    lambda *= 4.0;
+                    continue;
+                }
+                let neg: Vec<f64> = jtr.iter().map(|x| -x).collect();
+                let step = linalg::chol_solve(&a, np, &neg);
+                let mut omega = vec![0.0; d * d];
+                for a_ in 0..d {
+                    for b in a_ + 1..d {
+                        let p = pidx[a_ * d + b];
+                        if p != usize::MAX {
+                            omega[a_ * d + b] = step[p];
+                            omega[b * d + a_] = -step[p];
+                        }
+                    }
+                }
+                let vn = retract(&v, &omega, d);
+                let msn: Vec<Vec<f64>> = self.family.iter().map(|h| congruence(h, &vn, d)).collect();
+                let cn = resid_cost(&msn);
+                if cn < cost {
+                    v = vn;
+                    ms = msn;
+                    cost = cn;
+                    lambda = (lambda / 5.0).max(1e-15);
+                    improved = true;
+                    break;
+                }
+                lambda *= 4.0;
+            }
+            if !improved {
+                break;
+            }
+        }
+        (v, cost)
+    }
+}
+
+/// `V (I - Omega/2)^{-1} (I + Omega/2)` followed by modified Gram–Schmidt.
+fn retract(v: &[f64], omega: &[f64], d: usize) -> Vec<f64> {
+    // Solve (I - Omega/2) C = (I + Omega/2) by Gaussian elimination with partial pivoting.
+    let mut a = vec![0.0; d * d];
+    let mut b = vec![0.0; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            let e = if i == j { 1.0 } else { 0.0 };
+            a[i * d + j] = e - 0.5 * omega[i * d + j];
+            b[i * d + j] = e + 0.5 * omega[i * d + j];
+        }
+    }
+    for k in 0..d {
+        let p = (k..d)
+            .max_by(|&x, &y| a[x * d + k].abs().total_cmp(&a[y * d + k].abs()))
+            .unwrap_or(k);
+        if p != k {
+            for j in 0..d {
+                a.swap(k * d + j, p * d + j);
+                b.swap(k * d + j, p * d + j);
+            }
+        }
+        let piv = a[k * d + k];
+        for i in 0..d {
+            if i == k {
+                continue;
+            }
+            let f = a[i * d + k] / piv;
+            if f != 0.0 {
+                for j in 0..d {
+                    a[i * d + j] -= f * a[k * d + j];
+                    b[i * d + j] -= f * b[k * d + j];
+                }
+            }
+        }
+    }
+    for i in 0..d {
+        let piv = a[i * d + i];
+        for j in 0..d {
+            b[i * d + j] /= piv;
+        }
+    }
+    let mut out = vec![0.0; d * d];
+    for i in 0..d {
+        for k in 0..d {
+            let vik = v[i * d + k];
+            for j in 0..d {
+                out[i * d + j] += vik * b[k * d + j];
+            }
+        }
+    }
+    orthonormalize_columns(&mut out, d);
+    out
+}
+
+fn orthonormalize_columns(v: &mut [f64], d: usize) {
+    for j in 0..d {
+        for _ in 0..2 {
+            for k in 0..j {
+                let c: f64 = (0..d).map(|i| v[i * d + k] * v[i * d + j]).sum();
+                for i in 0..d {
+                    v[i * d + j] -= c * v[i * d + k];
+                }
+            }
+        }
+        let n = (0..d).map(|i| v[i * d + j] * v[i * d + j]).sum::<f64>().sqrt();
+        for i in 0..d {
+            v[i * d + j] /= n;
+        }
+    }
+}
+
+/// Greedy hub growth from the current frame; returns `(hubs, V, cost)` of the first exact
+/// rank, or the best attempt per rank.
+fn grow_hubs(
+    problem: &FrameProblem<'_>,
+    v0: Vec<f64>,
+    r_max: usize,
+    cfg: &DiscoveryConfig,
+    scale: f64,
+) -> Vec<(Vec<usize>, Vec<f64>, f64)> {
+    let d = problem.d;
+    let tol = cfg.exact_tol * scale;
+    let (v, c0) = problem.refine(&v0, &[], cfg.lm_full_iters, tol);
+    let mut path = vec![(Vec::new(), v, c0)];
+    if c0 <= tol {
+        return path;
+    }
+    for _ in 1..=r_max {
+        let (hubs, v, _) = path.last().cloned().expect("non-empty path");
+        let mut screened: Vec<(f64, usize, Vec<f64>)> = (0..d)
+            .filter(|c| !hubs.contains(c))
+            .map(|c| {
+                let mut h = hubs.clone();
+                h.push(c);
+                let (vc, cc) = problem.refine(&v, &h, cfg.lm_screen_iters, tol);
+                (cc, c, vc)
+            })
+            .collect();
+        screened.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut best: Option<(f64, f64, Vec<usize>, Vec<f64>)> = None;
+        for (_, c, vc) in screened.into_iter().take(cfg.top_candidates.max(1)) {
+            let mut h = hubs.clone();
+            h.push(c);
+            let (vf, cf) = problem.refine(&vc, &h, cfg.lm_full_iters, tol);
+            let exact = cf <= tol;
+            let key = if exact { problem.coupling(&vf, &h) } else { f64::INFINITY };
+            let better = match &best {
+                None => true,
+                Some((bc, bk, _, _)) => {
+                    let best_exact = *bc <= tol;
+                    match (exact, best_exact) {
+                        (true, true) => key < *bk,
+                        (true, false) => true,
+                        (false, true) => false,
+                        (false, false) => cf < *bc,
+                    }
+                }
+            };
+            if better {
+                best = Some((cf, key, h, vf));
+            }
+        }
+        let (cf, _, h, vf) = best.expect("at least one candidate");
+        let exact = cf <= tol;
+        path.push((h, vf, cf));
+        if exact {
+            break;
+        }
+    }
+    path
+}
+
+/// Among exact splittings reachable by single hub↔fiber swaps, descend to the least
+/// hub–fiber coupling energy.
+fn swap_refine(
+    problem: &FrameProblem<'_>,
+    mut v: Vec<f64>,
+    mut hubs: Vec<usize>,
+    cfg: &DiscoveryConfig,
+    scale: f64,
+) -> (Vec<f64>, Vec<usize>, f64) {
+    let tol = cfg.exact_tol * scale;
+    let mut best_coupling = problem.coupling(&v, &hubs);
+    let mut best_cost = problem.cost(&v, &hubs);
+    for _round in 0..(2 * problem.d) {
+        let fib = problem.fiber(&hubs);
+        let mut trials: Vec<(f64, Vec<usize>)> = Vec::new();
+        for (hi, _) in hubs.iter().enumerate() {
+            for &f in &fib {
+                let mut h = hubs.clone();
+                h[hi] = f;
+                trials.push((problem.cost(&v, &h), h));
+            }
+        }
+        trials.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut moved = false;
+        for (_, h) in trials.into_iter().take(cfg.swap_candidates) {
+            let (vn, cn) = problem.refine(&v, &h, cfg.lm_full_iters, tol);
+            if cn <= tol {
+                let cp = problem.coupling(&vn, &h);
+                if cp < best_coupling * (1.0 - 1e-9) {
+                    v = vn;
+                    hubs = h;
+                    best_coupling = cp;
+                    best_cost = cn;
+                    moved = true;
+                    break;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    (v, hubs, best_cost)
+}
+
+/// Robust two-branch fit of `ell(a) = logaddexp(alpha + beta.a, gamma + delta.a)` and of the
+/// gated mean `m(a) = m0 + s(a) (c - m0)` to anchor data.
+fn fit_child(a_pts: &[Vec<f64>], ell: &[f64], mean: &[f64], r: usize) -> CgttChild {
+    let k = a_pts.len();
+    let np = 2 * (r + 1);
+    // Linear least squares init for branch u; branch v starts as a floor two nats below.
+    let lin = ridge_ls(
+        &a_pts
+            .iter()
+            .map(|a| {
+                let mut row = vec![1.0];
+                row.extend_from_slice(a);
+                row
+            })
+            .collect::<Vec<_>>(),
+        ell,
+        1e-8,
+    );
+    let floor = ell.iter().copied().fold(f64::INFINITY, f64::min) - 2.0;
+    let mut theta = vec![0.0; np];
+    theta[..=r].copy_from_slice(&lin);
+    theta[r + 1] = floor;
+    let eval = |th: &[f64], a: &[f64]| -> (f64, Vec<f64>) {
+        let u = (th[0] + dot(&th[1..=r], a)).clamp(-SCORE_CLAMP, SCORE_CLAMP);
+        let v = (th[r + 1] + dot(&th[r + 2..], a)).clamp(-SCORE_CLAMP, SCORE_CLAMP);
+        let s = sigmoid(v - u);
+        let mut jac = vec![0.0; np];
+        jac[0] = 1.0 - s;
+        jac[r + 1] = s;
+        for q in 0..r {
+            jac[1 + q] = (1.0 - s) * a[q];
+            jac[r + 2 + q] = s * a[q];
+        }
+        (logaddexp(u, v), jac)
+    };
+    let objective = |th: &[f64]| -> f64 {
+        a_pts
+            .iter()
+            .zip(ell)
+            .map(|(a, y)| (eval(th, a).0 - y).powi(2))
+            .sum::<f64>()
+            + 1e-8 * th.iter().map(|x| x * x).sum::<f64>()
+    };
+    let mut lambda = 1e-3;
+    let mut obj = objective(&theta);
+    for _ in 0..50 {
+        // Huber IRLS weights from the current residuals.
+        let res: Vec<f64> = a_pts.iter().zip(ell).map(|(a, y)| eval(&theta, a).0 - y).collect();
+        let mut absr: Vec<f64> = res.iter().map(|x| x.abs()).collect();
+        absr.sort_by(f64::total_cmp);
+        let mad = absr[k / 2].max(1e-12);
+        let delta = 1.345 * 1.4826 * mad;
+        let mut jtj = vec![0.0; np * np];
+        let mut jtr = vec![0.0; np];
+        for (a, &rr) in a_pts.iter().zip(&res) {
+            let w = if rr.abs() <= delta { 1.0 } else { delta / rr.abs() };
+            let (_, jac) = eval(&theta, a);
+            for p in 0..np {
+                jtr[p] += w * jac[p] * rr;
+                for q in 0..np {
+                    jtj[p * np + q] += w * jac[p] * jac[q];
+                }
+            }
+        }
+        let mut accepted = false;
+        while lambda < 1e10 {
+            let mut m = jtj.clone();
+            for p in 0..np {
+                m[p * np + p] += lambda * (jtj[p * np + p] + 1e-8);
+            }
+            if linalg::cholesky(&mut m, np).is_err() {
+                lambda *= 4.0;
+                continue;
+            }
+            let neg: Vec<f64> = jtr.iter().map(|x| -x).collect();
+            let step = linalg::chol_solve(&m, np, &neg);
+            let cand: Vec<f64> = theta.iter().zip(&step).map(|(a, b)| a + b).collect();
+            let oc = objective(&cand);
+            if oc < obj {
+                theta = cand;
+                obj = oc;
+                lambda = (lambda / 5.0).max(1e-12);
+                accepted = true;
+                break;
+            }
+            lambda *= 4.0;
+        }
+        if !accepted {
+            break;
+        }
+    }
+    // Mean: linear in (m0, c) given the gate s(a).
+    let rows: Vec<Vec<f64>> = a_pts
+        .iter()
+        .map(|a| {
+            let u = (theta[0] + dot(&theta[1..=r], a)).clamp(-SCORE_CLAMP, SCORE_CLAMP);
+            let v = (theta[r + 1] + dot(&theta[r + 2..], a)).clamp(-SCORE_CLAMP, SCORE_CLAMP);
+            let s = sigmoid(v - u);
+            vec![1.0 - s, s]
+        })
+        .collect();
+    let mc = ridge_ls(&rows, mean, 1e-6);
+    CgttChild {
+        alpha: theta[0],
+        beta: theta[1..=r].to_vec(),
+        gamma: theta[r + 1],
+        delta: theta[r + 2..].to_vec(),
+        c: mc[1],
+        m0: mc[0],
+    }
+}
+
+/// Ridge least squares `argmin ||X b - y||^2 + rho ||b||^2 tr(X^T X) / p`.
+fn ridge_ls(x: &[Vec<f64>], y: &[f64], rho: f64) -> Vec<f64> {
+    let p = x.first().map_or(0, Vec::len);
+    let mut a = vec![0.0; p * p];
+    let mut b = vec![0.0; p];
+    for (row, &yi) in x.iter().zip(y) {
+        for i in 0..p {
+            b[i] += row[i] * yi;
+            for j in 0..p {
+                a[i * p + j] += row[i] * row[j];
+            }
+        }
+    }
+    let tr = (0..p).map(|i| a[i * p + i]).sum::<f64>() / p.max(1) as f64;
+    for i in 0..p {
+        a[i * p + i] += rho * tr.max(1e-12);
+    }
+    if linalg::cholesky(&mut a, p).is_err() {
+        return vec![0.0; p];
+    }
+    linalg::chol_solve(&a, p, &b)
+}
+
+/// Normalized family `{H_0/||H_0||} ∪ {(H_k - H_0)/||H_k - H_0||}`.
+fn family(h0: &[f64], others: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n0 = frob(h0).max(f64::MIN_POSITIVE);
+    let mut fam = vec![h0.iter().map(|x| x / n0).collect::<Vec<f64>>()];
+    for h in others {
+        let diff: Vec<f64> = h.iter().zip(h0).map(|(a, b)| a - b).collect();
+        let n = frob(&diff);
+        if n > 1e-12 * n0 {
+            fam.push(diff.iter().map(|x| x / n).collect());
+        }
+    }
+    fam
+}
+
+/// Discover the driver subspace of `target` around the typical point `x0` and fit a
+/// [`MultiDriverCgtt`].
+///
+/// `x0` should lie in the typical set (a Pathfinder mean, a warmup draw): the anchors spread
+/// from it in curvature units.
+///
+/// # Errors
+/// [`VNextError::InvalidInput`] on a dimension mismatch; [`VNextError::Numerical`] when an
+/// anchor leaves the support.
+pub fn discover_conditional_subspace(
+    target: &dyn Target,
+    x0: &[f64],
+    cfg: &DiscoveryConfig,
+) -> Result<DiscoveryReport, VNextError> {
+    let d = target.dim();
+    if x0.len() != d || d == 0 {
+        return Err(VNextError::InvalidInput("x0 length must equal the target dimension".into()));
+    }
+    let mut ctr = Counter { target, n: 0 };
+
+    // ---------------- Stage 0: constant-Hessian decline gate (<= 32 gradients). -------------
+    let probes: Vec<Vec<f64>> = (0..4).map(|k| probe(cfg.seed, k, d)).collect();
+    let offsets: Vec<Vec<f64>> = (4..7).map(|k| probe(cfg.seed, k, d)).collect();
+    let mut base_hv = Vec::with_capacity(4);
+    let eps0 = fd_scale(x0, cfg.fd_step);
+    for v in &probes {
+        base_hv.push(ctr.hvp(x0, v, eps0)?);
+    }
+    let base_norm = base_hv.iter().map(|h| norm(h)).fold(0.0_f64, f64::max);
+    let mut variation = 0.0_f64;
+    for off in &offsets {
+        let xa: Vec<f64> = x0.iter().zip(off).map(|(a, b)| a + cfg.stage0_offset * b).collect();
+        let eps = fd_scale(&xa, cfg.fd_step);
+        for (v, hb) in probes.iter().zip(&base_hv) {
+            let hv = ctr.hvp(&xa, v, eps)?;
+            let diff: Vec<f64> = hv.iter().zip(hb).map(|(a, b)| a - b).collect();
+            variation = variation.max(norm(&diff));
+        }
+    }
+    let rel_variation = if base_norm > 0.0 { variation / base_norm } else { variation };
+    let stage0_evals = ctr.n;
+    if rel_variation < cfg.stage0_rel_tol {
+        return Ok(DiscoveryReport {
+            map: MultiDriverCgtt::identity(d),
+            rank: 0,
+            driver_projector: vec![0.0; d * d],
+            declined_at_stage0: true,
+            stage0_grad_evals: stage0_evals,
+            stage0_relative_variation: rel_variation,
+            grad_evals: ctr.n,
+            commuting_residual: 0.0,
+            heldout_residual: 0.0,
+            certified: true,
+        });
+    }
+
+    // ---------------- Stage 1: equivariant anchors and Hessians. ----------------------------
+    let g0 = ctr.grad(x0)?;
+    // Lanczos seeds: the gradient, then the Stage-0 offset gradients' differences (all
+    // equivariant up to the seeded probes, which only matter after a Krylov breakdown).
+    let mut seeds = vec![g0.clone()];
+    seeds.extend(base_hv.iter().cloned());
+    let (basis, h0) = ctr.krylov_basis_and_hessian(x0, &seeds, cfg.fd_step)?;
+    let dirs: Vec<Vec<f64>> = basis.iter().take(cfg.n_lanczos.min(d)).cloned().collect();
+    let mut anchors: Vec<Vec<f64>> = vec![x0.to_vec()];
+    for q in &dirs {
+        let curv = dot(q, &linalg::matvec(&h0, d, d, q)).abs().max(1e-12);
+        let t = (cfg.anchor_step / curv.sqrt()).min(cfg.anchor_cap);
+        anchors.push(x0.iter().zip(q).map(|(a, b)| a + t * b).collect());
+        anchors.push(x0.iter().zip(q).map(|(a, b)| a - t * b).collect());
+    }
+    let mut hessians = Vec::with_capacity(anchors.len() - 1);
+    for a in &anchors[1..] {
+        hessians.push(ctr.hessian_in_basis(a, &basis, cfg.fd_step)?);
+    }
+    let fam = family(&h0, &hessians);
+    let fam_scale = fam.len() as f64;
+    let problem = FrameProblem { family: &fam, d };
+
+    // ---------------- Stage 2: hubs, frame, swaps. ------------------------------------------
+    let mut sum = vec![0.0; d * d];
+    for h in &fam {
+        for (s, v) in sum.iter_mut().zip(h) {
+            *s += v;
+        }
+    }
+    let (_, v_init) = eig_sorted(&sum, d);
+    let r_max = cfg.max_rank.unwrap_or(d / 2).min(d.saturating_sub(1));
+    let path = grow_hubs(&problem, v_init, r_max, cfg, fam_scale);
+    let tol = cfg.exact_tol * fam_scale;
+    let exact = path.iter().find(|p| p.2 <= tol).cloned();
+    let (mut v, mut hubs, mut cost, certified_exact) = match exact {
+        Some((h, v, c)) => (v, h, c, true),
+        None => match path.iter().find(|p| p.2 <= cfg.approx_tol * fam_scale).cloned() {
+            Some((h, v, c)) => (v, h, c, false),
+            None => {
+                let mut eye = vec![0.0; d * d];
+                for i in 0..d {
+                    eye[i * d + i] = 1.0;
+                }
+                (eye, Vec::new(), f64::INFINITY, false)
+            }
+        },
+    };
+    if certified_exact && !hubs.is_empty() {
+        let (vs, hs, cs) = swap_refine(&problem, v, hubs, cfg, fam_scale);
+        v = vs;
+        hubs = hs;
+        cost = cs;
+    }
+    if cost.is_finite() {
+        // Polish to the floating-point floor: the searches stop at `exact_tol`, where the
+        // frame is only accurate to `sqrt(exact_tol)`; the rotation-equivariance contract
+        // needs the converged optimum, not the first point under the threshold.
+        let (vp, cp) = problem.refine(&v, &hubs, cfg.lm_full_iters, 0.0);
+        v = vp;
+        cost = cp;
+    }
+    let r = hubs.len();
+    let fib = problem.fiber(&hubs);
+    let m = d - r;
+
+    // ---------------- Held-out certification on midpoint anchors. ----------------------------
+    let mut heldout = 0.0;
+    if r > 0 && anchors.len() >= 5 {
+        let mids = [
+            anchors[1].iter().zip(&anchors[3]).map(|(a, b)| 0.5 * (a + b)).collect::<Vec<f64>>(),
+            anchors[2].iter().zip(&anchors[4]).map(|(a, b)| 0.5 * (a + b)).collect::<Vec<f64>>(),
+        ];
+        let mut hh = Vec::new();
+        for x in &mids {
+            hh.push(ctr.hessian_in_basis(x, &basis, cfg.fd_step)?);
+        }
+        let hfam = family(&h0, &hh);
+        let hp = FrameProblem { family: &hfam, d };
+        heldout = hp.cost(&v, &hubs) / hfam.len() as f64;
+    }
+    let certified = certified_exact && heldout <= cfg.certify_tol;
+
+    if r == 0 {
+        return Ok(DiscoveryReport {
+            map: MultiDriverCgtt::identity(d),
+            rank: 0,
+            driver_projector: vec![0.0; d * d],
+            declined_at_stage0: false,
+            stage0_grad_evals: stage0_evals,
+            stage0_relative_variation: rel_variation,
+            grad_evals: ctr.n,
+            commuting_residual: cost / fam_scale,
+            heldout_residual: heldout,
+            certified,
+        });
+    }
+
+    // ---------------- CGTT fit: W_a = V[:, hubs], W_b = V[:, fiber], Q = I. -----------------
+    let mut w_a = vec![0.0; d * r];
+    let mut w_b = vec![0.0; d * m];
+    for i in 0..d {
+        for (k, &h) in hubs.iter().enumerate() {
+            w_a[i * r + k] = v[i * d + h];
+        }
+        for (j, &f) in fib.iter().enumerate() {
+            w_b[i * m + j] = v[i * d + f];
+        }
+    }
+    let mut all_h = vec![h0.clone()];
+    all_h.extend(hessians.iter().cloned());
+    let mut grads = vec![g0.clone()];
+    for a in &anchors[1..] {
+        grads.push(ctr.grad(a)?);
+    }
+    let a_pts: Vec<Vec<f64>> = anchors
+        .iter()
+        .map(|x| (0..r).map(|k| (0..d).map(|i| w_a[i * r + k] * x[i]).sum()).collect())
+        .collect();
+    let mut children = Vec::with_capacity(m);
+    for j in 0..m {
+        let f: Vec<f64> = (0..d).map(|i| w_b[i * m + j]).collect();
+        let mut ell = Vec::with_capacity(anchors.len());
+        let mut mean = Vec::with_capacity(anchors.len());
+        for ((x, h), g) in anchors.iter().zip(&all_h).zip(&grads) {
+            let lam = (-dot(&f, &linalg::matvec(h, d, d, &f))).max(1e-12);
+            ell.push(lam.ln());
+            mean.push(dot(&f, x) + dot(&f, g) / lam);
+        }
+        children.push(fit_child(&a_pts, &ell, &mean, r));
+    }
+    let mut q = vec![0.0; m * m];
+    for j in 0..m {
+        q[j * m + j] = 1.0;
+    }
+    let map = MultiDriverCgtt::new(d, r, w_a, w_b, q, children)?;
+    let driver_projector = map.driver_projector();
+    Ok(DiscoveryReport {
+        map,
+        rank: r,
+        driver_projector,
+        declined_at_stage0: false,
+        stage0_grad_evals: stage0_evals,
+        stage0_relative_variation: rel_variation,
+        grad_evals: ctr.n,
+        commuting_residual: cost / fam_scale,
+        heldout_residual: heldout,
+        certified,
+    })
+}

@@ -8,7 +8,7 @@ fn verify_suite_counts_and_locked_ood_tags() {
     let all = build_targets(None);
     assert_eq!(all.len(), 24, "Expected 24 total targets across 5 suites");
     assert_eq!(build_targets(Some(Suite::NutsHmc)).len(), 4);
-    assert_eq!(build_targets(Some(Suite::Nutpie)).len(), 3);
+    assert_eq!(build_targets(Some(Suite::ChallengingGeometries)).len(), 3);
     assert_eq!(build_targets(Some(Suite::Pathfinder)).len(), 4);
     assert_eq!(build_targets(Some(Suite::BayesflowSbi)).len(), 5);
     assert_eq!(build_targets(Some(Suite::OodHeldout)).len(), 8);
@@ -25,6 +25,36 @@ fn verify_suite_counts_and_locked_ood_tags() {
                 !t.locked_ood(),
                 "Non-OOD target {} must have locked_ood=false",
                 t.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn suite_rename_keeps_nutpie_alias_and_honest_method_labels() {
+    use paper_evals::runners::methods_for_suite;
+
+    assert_eq!(Suite::parse("nutpie"), Some(Suite::ChallengingGeometries));
+    assert_eq!(
+        Suite::parse("challenging_geometries"),
+        Some(Suite::ChallengingGeometries)
+    );
+    assert_eq!(
+        Suite::ChallengingGeometries.as_str(),
+        "challenging_geometries"
+    );
+    let legacy: Suite = serde_json::from_str("\"nutpie\"").expect("legacy suite alias");
+    assert_eq!(legacy, Suite::ChallengingGeometries);
+    assert_eq!(
+        serde_json::to_string(&Suite::ChallengingGeometries).expect("serialize"),
+        "\"challenging_geometries\""
+    );
+    for suite in Suite::all() {
+        for method in methods_for_suite(suite) {
+            assert!(
+                !matches!(*method, "Nutpie" | "Plain_NUTS" | "MultiPathfinder"),
+                "suite {} still uses misleading baseline label {method}",
+                suite.as_str()
             );
         }
     }

@@ -1,4 +1,6 @@
-//! Seyboldt (`nutpie` / `posteriordb`) challenging geometry targets.
+//! Challenging-geometry targets drawn from the Seyboldt (`nutpie` / `posteriordb`) benchmark
+//! set. Target names keep their historical `nutpie_` prefix so stored results stay comparable;
+//! no external `nutpie` code runs here.
 
 use std::f64::consts::PI;
 
@@ -14,23 +16,23 @@ use crate::{EvalTarget, Suite};
 // 1. nutpie_neals_funnel_10d: 10D Neal's Funnel
 // ---------------------------------------------------------------------------
 
-pub struct NutpieNealsFunnel10d {
+pub struct NealsFunnel10d {
     dim: usize,
 }
 
-impl NutpieNealsFunnel10d {
+impl NealsFunnel10d {
     pub const fn new() -> Self {
         Self { dim: 10 }
     }
 }
 
-impl Default for NutpieNealsFunnel10d {
+impl Default for NealsFunnel10d {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Target for NutpieNealsFunnel10d {
+impl Target for NealsFunnel10d {
     fn dim(&self) -> usize {
         self.dim
     }
@@ -60,13 +62,13 @@ impl Target for NutpieNealsFunnel10d {
     }
 }
 
-impl EvalTarget for NutpieNealsFunnel10d {
+impl EvalTarget for NealsFunnel10d {
     fn name(&self) -> &'static str {
         "nutpie_neals_funnel_10d"
     }
 
     fn suite(&self) -> Suite {
-        Suite::Nutpie
+        Suite::ChallengingGeometries
     }
 
     fn ref_moments(&self) -> Option<(Vec<f64>, Vec<f64>)> {
@@ -81,14 +83,14 @@ impl EvalTarget for NutpieNealsFunnel10d {
 // ---------------------------------------------------------------------------
 // Layout: [mu_a, mu_b, log_sig_a, log_sig_b, log_sig_y, a_0..a_{J-1}, b_0..b_{J-1}]
 
-pub struct NutpieRadonHier {
+pub struct RadonHier {
     n_counties: usize,
     county: Vec<usize>,
     x_floor: Vec<f64>,
     y: Vec<f64>,
 }
 
-impl NutpieRadonHier {
+impl RadonHier {
     pub fn new() -> Self {
         let n_counties = 20;
         let per_county = 12;
@@ -121,13 +123,13 @@ impl NutpieRadonHier {
     }
 }
 
-impl Default for NutpieRadonHier {
+impl Default for RadonHier {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Target for NutpieRadonHier {
+impl Target for RadonHier {
     fn dim(&self) -> usize {
         5 + 2 * self.n_counties
     }
@@ -188,13 +190,13 @@ impl Target for NutpieRadonHier {
     }
 }
 
-impl EvalTarget for NutpieRadonHier {
+impl EvalTarget for RadonHier {
     fn name(&self) -> &'static str {
         "nutpie_radon_hier"
     }
 
     fn suite(&self) -> Suite {
-        Suite::Nutpie
+        Suite::ChallengingGeometries
     }
 }
 
@@ -202,13 +204,13 @@ impl EvalTarget for NutpieRadonHier {
 // 3. nutpie_low_rank_aniso_50d: 50D Strongly Anisotropic Low-Rank + Diag
 // ---------------------------------------------------------------------------
 
-pub struct NutpieLowRankAniso50d {
+pub struct LowRankAniso50d {
     dim: usize,
     prec: Vec<f64>,
     ref_sd: Vec<f64>,
 }
 
-impl NutpieLowRankAniso50d {
+impl LowRankAniso50d {
     pub fn new() -> Self {
         let d = 50;
         let q = seeded_orthogonal(0x4E55_5450_0003, d);
@@ -244,13 +246,13 @@ impl NutpieLowRankAniso50d {
     }
 }
 
-impl Default for NutpieLowRankAniso50d {
+impl Default for LowRankAniso50d {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Target for NutpieLowRankAniso50d {
+impl Target for LowRankAniso50d {
     fn dim(&self) -> usize {
         self.dim
     }
@@ -276,13 +278,13 @@ impl Target for NutpieLowRankAniso50d {
     }
 }
 
-impl EvalTarget for NutpieLowRankAniso50d {
+impl EvalTarget for LowRankAniso50d {
     fn name(&self) -> &'static str {
         "nutpie_low_rank_aniso_50d"
     }
 
     fn suite(&self) -> Suite {
-        Suite::Nutpie
+        Suite::ChallengingGeometries
     }
 
     fn ref_moments(&self) -> Option<(Vec<f64>, Vec<f64>)> {

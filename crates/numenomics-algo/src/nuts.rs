@@ -93,6 +93,15 @@ pub struct NutsConfig {
     /// Symplectic integrator splitting used per NUTS macro-step (default `Leapfrog`).
     #[serde(default)]
     pub integrator: SymplecticIntegrator,
+    /// Keep WALNUTS micro-stepping active in production even when late warmup observed zero
+    /// divergences (default `false`).
+    ///
+    /// With the default `false`, production auto-disables WALNUTS after a divergence-free late
+    /// warmup window. That heuristic is unsafe on funnels: a chain that adapted in the wide
+    /// mouth sees no divergences, switches WALNUTS off, and then enters the neck in production
+    /// with a step size the neck cannot support. Set `true` to keep the micro-stepper on.
+    #[serde(default)]
+    pub walnuts_always_in_production: bool,
 }
 
 impl Default for NutsConfig {
@@ -108,6 +117,26 @@ impl Default for NutsConfig {
             walnuts_delta_h: default_walnuts_delta_h(),
             walnuts_max_halvings: default_walnuts_max_halvings(),
             integrator: SymplecticIntegrator::Leapfrog,
+            walnuts_always_in_production: false,
+        }
+    }
+}
+
+impl NutsConfig {
+    /// Configuration used for production draws after `n_warmup` warmup steps that observed
+    /// `late_warmup_divergences` late-window divergences.
+    ///
+    /// WALNUTS stays enabled iff `enable_walnuts_microstep && (walnuts_always_in_production
+    /// || late_warmup_divergences > 0 || n_warmup == 0)`; every other field is unchanged.
+    #[must_use]
+    pub fn production_config(&self, n_warmup: usize, late_warmup_divergences: u64) -> Self {
+        let keep_walnuts = self.enable_walnuts_microstep
+            && (self.walnuts_always_in_production
+                || late_warmup_divergences > 0
+                || n_warmup == 0);
+        Self {
+            enable_walnuts_microstep: keep_walnuts,
+            ..self.clone()
         }
     }
 }
@@ -5759,15 +5788,7 @@ where
         initial_eps
     };
 
-    let prod_config =
-        if config.enable_walnuts_microstep && n_warmup > 0 && late_warmup_divergences == 0 {
-            NutsConfig {
-                enable_walnuts_microstep: false,
-                ..config.clone()
-            }
-        } else {
-            config.clone()
-        };
+    let prod_config = config.production_config(n_warmup, late_warmup_divergences);
 
     let mut draws = Vec::with_capacity(n_draws * dim);
     let mut energies = Vec::with_capacity(n_draws);
@@ -6014,15 +6035,7 @@ where
         start_eps
     };
 
-    let prod_config =
-        if config.enable_walnuts_microstep && n_retune_warmup > 0 && late_retune_divergences == 0 {
-            NutsConfig {
-                enable_walnuts_microstep: false,
-                ..config.clone()
-            }
-        } else {
-            config.clone()
-        };
+    let prod_config = config.production_config(n_retune_warmup, late_retune_divergences as u64);
 
     // Production draws with WALNUTS enabled whenever retune observed divergences (or no retune ran).
     let mut draws = Vec::with_capacity(n_draws * dim);
@@ -6905,17 +6918,8 @@ where
     let dim = state.theta.len();
     let final_eps = state.final_step_size();
     let prod_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Production);
-    let prod_config = if config.enable_walnuts_microstep
-        && state.n_warmup_steps > 0
-        && state.late_warmup_divergences == 0
-    {
-        NutsConfig {
-            enable_walnuts_microstep: false,
-            ..config.clone()
-        }
-    } else {
-        config.clone()
-    };
+    let prod_config = config
+        .production_config(state.n_warmup_steps, state.late_warmup_divergences);
 
     let mut draws = Vec::with_capacity(n_draws * dim);
     let mut energies = Vec::with_capacity(n_draws);
@@ -8077,6 +8081,68 @@ mod tests {
             res_fwd,
             no_u_turn_rho(&rev_rho, &rev_left, &rev_right, &metric)
         );
+    }
+
+    #[test]
+    fn walnuts_production_config_gating() {
+        let base = NutsConfig {
+            enable_walnuts_microstep: true,
+            ..NutsConfig::default()
+        };
+        // Auto-gating (default): divergence-free warmup disables WALNUTS in production.
+        assert!(!base.production_config(100, 0).enable_walnuts_microstep);
+        assert!(base.production_config(100, 3).enable_walnuts_microstep);
+        assert!(base.production_config(0, 0).enable_walnuts_microstep);
+        // Opt-in: WALNUTS stays on regardless of warmup divergences.
+        let always = NutsConfig {
+            walnuts_always_in_production: true,
+            ..base.clone()
+        };
+        assert!(always.production_config(100, 0).enable_walnuts_microstep);
+        // Never turns WALNUTS on when the user disabled it.
+        let off = NutsConfig {
+            walnuts_always_in_production: true,
+            ..NutsConfig::default()
+        };
+        assert!(!off.production_config(0, 5).enable_walnuts_microstep);
+    }
+
+    #[test]
+    fn walnuts_stays_active_in_production_after_zero_divergence_warmup() {
+        // Well-conditioned Gaussian: warmup (always plain leapfrog) sees zero divergences.
+        // A tiny `walnuts_delta_h` forces dyadic micro-stepping on every step whenever WALNUTS
+        // is active, so gradient counts reveal whether it ran in production.
+        let run = |cfg: &NutsConfig| {
+            let mut target = EquicorrelatedGaussian::new(4, 0.3);
+            let out = run_nuts_chain_core(&mut target, 4, 0, 200, 100, 2026_1212, cfg, &[])
+                .expect("nuts chain");
+            (out, target.eval_count)
+        };
+        let plain = NutsConfig::default();
+        let gated = NutsConfig {
+            enable_walnuts_microstep: true,
+            walnuts_delta_h: 1e-9,
+            walnuts_max_halvings: 3,
+            ..NutsConfig::default()
+        };
+        let always = NutsConfig {
+            walnuts_always_in_production: true,
+            ..gated.clone()
+        };
+        let (out_plain, evals_plain) = run(&plain);
+        let (out_gated, evals_gated) = run(&gated);
+        let (out_always, evals_always) = run(&always);
+
+        // Default gating: zero late-warmup divergences -> production is plain NUTS bit-for-bit.
+        assert_eq!(evals_gated, evals_plain);
+        assert_eq!(out_gated.draws, out_plain.draws);
+        // Opt-in: WALNUTS micro-stepping runs in production (>= 2x the plain gradient work).
+        assert!(
+            evals_always > 2 * evals_plain,
+            "WALNUTS inactive in production: {evals_always} vs {evals_plain} gradient evals"
+        );
+        assert_ne!(out_always.draws, out_plain.draws);
+        assert!(out_always.draws.iter().all(|x| x.is_finite()));
     }
 
     #[test]

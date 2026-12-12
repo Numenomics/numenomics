@@ -19,6 +19,9 @@
 //! * [`ilt_csir`] — Wall-Chart ∘ SoftAbs Implicit Laplace Transport with Block
 //!   Conditional SIR (Sampler A, many small plate blocks) and joint ensemble HMC on
 //!   `(phi, epsilon)` (Sampler B, one large coupled block).
+//! * [`sota`] — composable machine-checked mechanisms: multi-driver CGTT with
+//!   rotation-equivariant subspace discovery, split-harmonic `ROW-MHMC`, and the `C^2`
+//!   multi-chart residual bridge.
 //! * [`types`] / [`dispatcher`] — the deterministic structural dispatcher and the strict
 //!   typestate API: [`infer`], [`infer_fast_approx`], [`infer_sbi`].
 //!
@@ -61,6 +64,7 @@ pub mod nrpt;
 pub mod num;
 pub mod par;
 pub mod sampling;
+pub mod sota;
 pub mod state_graph;
 pub mod symmetry;
 pub mod target;

@@ -86,7 +86,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: paper_evals --suite <all|nuts_hmc|nutpie|pathfinder|bayesflow_sbi|ood_heldout> [--target <name>] [--seeds <N>] [--timeout-secs <S>] [--json-out <path>]"
+                    "Usage: paper_evals --suite <all|nuts_hmc|challenging_geometries|pathfinder|bayesflow_sbi|ood_heldout> (alias: nutpie) [--target <name>] [--seeds <N>] [--timeout-secs <S>] [--json-out <path>]"
                 );
                 std::process::exit(0);
             }
