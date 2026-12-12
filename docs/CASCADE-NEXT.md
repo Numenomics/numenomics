@@ -154,3 +154,15 @@ Stream 7 supplies the new random variables. The two arms use identical stream po
 ## 012 · Limit the influence of extreme lengths on direction fitting
 
 The robust control uses the same component assignments, radii, starting directions and final rotation as 011. For the eight rounds of orthogonalization only, use the smaller of the drawn radius and twice the group's upper median. Restore each sampled radius before rotating. Conditional on the radii, the fitted directions can still depend on the entire block. A fresh common Haar rotation gives each nonzero direction the uniform marginal. This rule does not truncate output tails. It also cannot remove variability in the realized second moment caused by the radii themselves. The Rust test increases one already extreme radius by a factor of 256 and checks that the fitted directions and random stream position stay unchanged.
+
+## 013 · Standalone Hamiltonian trajectories
+
+[The worker](../crates/cascade-next/src/hmc.rs) uses only values and gradients. It starts near the origin without fitting a transport. It is an experiment separate from the router. For 600 requested rows the eight-chain variants spend 19,976 gradient evaluations and the four-chain variant spends 19,972. The budget counts the initial point in each chain and every drift, including padding for already rejected trajectories. The broker processes one batch per drift. The default trait implementation visits rows in order.
+
+During warmup, update log step size using mean Metropolis acceptance probability within each tuning group. Estimate a dense position covariance twice from disjoint windows, shrink off-diagonal entries by n/(n+d) for n observed rows in d dimensions, add a diagonal ridge and factor as LLᵀ. A group is either one chain or all chains. Pooled histories include variation between chains. They may also inflate scales if chains settle in different modes. Step size, metric and grouping are fixed before collecting draws.
+
+In coordinates q = L⁻¹x the log gradient is Lᵀg. With white momentum p and step ε the two half kicks add εLᵀg/2 to p. The intervening drift adds εLp to x. Each operation is a shear of unit volume. Negating momentum at the end gives an involution for fixed trajectory length, including the symmetric displacement guard in [the exact arithmetic proof](https://github.com/Numenomics/pudding/blob/24b3734/lean/CascadeVNext/Leapfrog.lean). The code discards momentum after the accept decision, so the final sign has no effect. Accept with log ratio
+
+    log π(x′) − log π(x) + (‖p‖² − ‖p′‖²)/2.
+
+Generate lengths in pairs (k, 16−k) with k between 4 and 12 and a final 8 for odd counts. This schedule is independent of positions and starts afresh after adaptation. For each fixed schedule the successive kernels preserve the target in exact arithmetic. Neither shared tuning nor a common length schedule gives independent draws from a finite run. A guard hit rejects a trajectory. An invalid broker reply aborts the worker. Scalar replay tests transport of gradient data, not convergence. The time-major output interleaves chains, so reconstruct chain order before using any within-chain diagnostic.

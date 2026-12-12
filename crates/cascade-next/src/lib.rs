@@ -1,7 +1,9 @@
 //! Development experiments with frozen Metropolis proposals. See docs/CASCADE-NEXT.md.
 //! A finite trajectory carries no convergence or evidence claim.
 
+mod hmc;
 mod transport;
+pub use hmc::{Adaptation, HmcRun, sample_hmc};
 #[cfg(feature = "proposal-audit")]
 pub use transport::audit_radial;
 pub use transport::{
@@ -16,6 +18,17 @@ use numenomics_ir::linalg::{cholesky_f64, solve_lower, solve_upper_t};
 /// An unconstrained log density, up to a constant. Write the gradient when requested.
 pub trait Density {
     fn evaluate(&self, x: &[f64], gradient: Option<&mut [f64]>) -> f64;
+
+    /// Return density values and gradients in input order. Charge every row.
+    fn gradients(&self, rows: &[Vec<f64>]) -> Vec<(f64, Vec<f64>)> {
+        rows.iter()
+            .map(|x| {
+                let mut grad = vec![0.; x.len()];
+                let lp = self.evaluate(x, Some(&mut grad));
+                (lp, grad)
+            })
+            .collect()
+    }
 
     /// Evaluate an ordered block of independent proposals. Charge each row.
     fn log_densities(&self, rows: &[Vec<f64>]) -> Vec<f64> {
