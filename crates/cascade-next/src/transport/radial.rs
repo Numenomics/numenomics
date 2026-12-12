@@ -109,9 +109,14 @@ impl Mode {
 }
 
 impl Radial {
-    pub(super) fn fit(target: &impl Density, d: usize, rng: &mut Substream) -> Option<Self> {
-        // Reserve nine directional probes. Charge a full Hessian even on failure.
-        let mut remaining = 1491;
+    pub(super) fn fit(
+        target: &impl Density,
+        d: usize,
+        rng: &mut Substream,
+        extended: bool,
+    ) -> Option<Self> {
+        // Each ascent consumes at most 72 evaluations. Reserve probe calls too.
+        let mut remaining = if extended { 3500 } else { 1491 };
         if d == 0 || d > remaining / 2 {
             return None;
         }
@@ -124,6 +129,22 @@ impl Radial {
             };
             if let Some(peak) = ascend(target, x, &mut remaining) {
                 peaks.push(peak);
+            }
+        }
+        if extended {
+            let center = peaks.iter().max_by(|a, b| a.0.total_cmp(&b.0))?.1.clone();
+            for _ in 0..8 {
+                let offset = super::normal(rng, d);
+                for sign in [-1., 1.] {
+                    let start = center
+                        .iter()
+                        .zip(&offset)
+                        .map(|(x, z)| x + sign * 5. * z)
+                        .collect();
+                    if let Some(peak) = ascend(target, start, &mut remaining) {
+                        peaks.push(peak);
+                    }
+                }
             }
         }
         peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -144,6 +165,16 @@ impl Radial {
         let first = modes.first()?;
         let student_power = if modes.len() == 1 {
             first.student_power(target, rng)
+        } else if extended {
+            // Share the exponent so every component has the same radial
+            // normalizer. A locally Gaussian fit counts as infinite power.
+            let mut powers: Vec<_> = modes
+                .iter()
+                .map(|m| m.student_power(target, rng).unwrap_or(f64::INFINITY))
+                .collect();
+            powers.sort_unstable_by(f64::total_cmp);
+            let median = powers[powers.len() / 2];
+            (median.is_finite() && median < 1e5).then_some(median)
         } else {
             None
         };
@@ -186,14 +217,15 @@ impl Radial {
     }
 
     pub(super) fn log_q(&self, x: &[f64]) -> f64 {
-        if let Some(power) = self.student_power {
-            return -0.5 * power * (self.modes[0].radius2(x) / power).ln_1p();
-        }
         // The determinant in each Gaussian cancels its inverse in the
         // Laplace mass. Only a shared normalizing constant is omitted.
         let mut sum = f64::NEG_INFINITY;
         for m in &self.modes {
-            let term = m.log_peak - 0.5 * m.radius2(x);
+            let squared = m.radius2(x);
+            let energy = self
+                .student_power
+                .map_or(squared, |p| p * (squared / p).ln_1p());
+            let term = m.log_peak - 0.5 * energy;
             if term != f64::NEG_INFINITY {
                 sum = sum.max(term) + (-(sum - term).abs()).exp().ln_1p();
             }
@@ -284,6 +316,29 @@ mod tests {
     }
 
     #[test]
+    fn common_power_preserves_overlap_and_peak_mass() {
+        let q = Radial {
+            modes: vec![
+                Mode {
+                    center: vec![-3.],
+                    lower: vec![0.5],
+                    log_peak: 0.,
+                    weight: 0.8,
+                },
+                Mode {
+                    center: vec![2.],
+                    lower: vec![1.],
+                    log_peak: -2_f64.ln(),
+                    weight: 0.2,
+                },
+            ],
+            student_power: Some(4.),
+        };
+        let expected = (1. + 9. / 16_f64).powi(-2) + 0.5 * (1. + 4. / 4_f64).powi(-2);
+        assert!((q.log_q(&[0.]).exp() - expected).abs() < 1e-12);
+    }
+
+    #[test]
     fn cauchy_in_mode_coordinates() {
         struct Cauchy;
         impl Density for Cauchy {
@@ -296,7 +351,7 @@ mod tests {
             }
         }
         let mut rng = Substream::new(0, PhaseDomain::Pilot, 0, 0);
-        let q = Radial::fit(&Cauchy, 1, &mut rng).unwrap();
+        let q = Radial::fit(&Cauchy, 1, &mut rng, false).unwrap();
         assert!((q.student_power.unwrap() - 2.).abs() < 1e-5);
         let (x, lp) = q.propose(&mut rng);
         assert!((lp - Cauchy.evaluate(&x, None)).abs() < 1e-5);

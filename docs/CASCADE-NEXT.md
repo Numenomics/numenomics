@@ -76,3 +76,13 @@ At each grid node t, complete the square on the remaining coordinates to get a c
 Locate a peak and bracket both tails at roughly 12 log units below it. On 128 intervals interpolate h linearly. For an interval of width w with endpoint log heights a and b, write δ = |a−b|. Its mass is w exp(max(a,b)) (1−exp(−δ))/δ with the continuous limit at zero. Sample within the interval by inverting the truncated exponential CDF. Continue the edge slopes outwards on both infinite tails. Reject nondecaying endpoints or intervals lost to rounding.
 
 Linearly interpolate m and L, using the boundary values in the tails. A convex combination of lower triangular factors with positive diagonals still has positive diagonals. Sample y = m + L⁻ᵀz. The normalized joint proposal log density is the normalized log marginal plus log det L − ‖z‖²/2 − (d−1)log(2π)/2. This formula applies to the interpolated proposal even when the true conditional law is different. Check the fit on four groups of 16 pilot points before using the same ordered Metropolis correction as experiment 003. A missed peak or a nearly singular precision can still produce misleading finite output.
+
+## 005 · A shared tail exponent across modes
+
+[`sample_mixture`](../crates/cascade-next/src/transport/radial.rs) branches directly from 003. Before forming the local components it starts 16 additional optimizations at pairs of equal and opposite Gaussian offsets about the highest peak found so far. The scalar tail exponent is the upper median of component fits. A failed tail fit counts as infinite power. Very large fitted powers revert to the Gaussian limit.
+
+With common p, each radial kernel in its own whitened coordinates has the same integral. If ℓⱼ is the estimated log peak, mⱼ its location and Lⱼ the Cholesky factor of local precision, choose component j with probability proportional to exp(ℓⱼ)/det Lⱼ. Then
+
+    q(x) ∝ Σⱼ exp(ℓⱼ) (1 + ‖Lⱼᵀ(x−mⱼ)‖² / p)^(−p/2).
+
+Each determinant cancels, including where two components overlap. A unit test checks the overlap with unequal peak heights and curvatures. For component-specific powers the cancellation would need different normalizers. The pilot allows log weight deviations below 2 on diffuse probes and 0.8 in each of three blocks of 16 proposal draws. The kernel still uses the full log sum in every ratio. A common exponent can poorly approximate modes with different tails. The comparison combines discovery, tail fitting and screening. It cannot attribute a gain to a single step.

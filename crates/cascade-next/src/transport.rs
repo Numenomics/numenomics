@@ -105,7 +105,7 @@ impl Proposal {
         target: &impl Density,
         d: usize,
         rng: &mut Substream,
-        grid_seed: Option<u64>,
+        config: Extension,
     ) -> Option<Self> {
         let mut g = vec![0.; d];
         if !target.evaluate(&vec![0.; d], Some(&mut g)).is_finite() {
@@ -128,13 +128,30 @@ impl Proposal {
         if let Some(q) = Conditional::find(target, d, rng) {
             return Some(Self::Conditional(q));
         }
-        if let Some(seed) = grid_seed {
+        if let Extension::Grid(seed) = config {
             let mut probe = Substream::new(seed, PhaseDomain::Pilot, 3, 0);
             if let Some(q) = Grid::find(target, d, &mut probe) {
                 return Some(Self::Grid(q));
             }
         }
-        let q = Radial::fit(target, d, rng)?;
+        let extended = matches!(config, Extension::Mixture);
+        let q = Radial::fit(target, d, rng, extended)?;
+        if extended {
+            // Real mixtures need only approximate their Laplace fits. The
+            // subsequent acceptance step uses the full fitted density.
+            let wide = check(
+                target,
+                rng,
+                |r| {
+                    let x: Vec<_> = (0..d).map(|_| 3. * r.normal_f64()).collect();
+                    let score = q.log_q(&x);
+                    (x, score)
+                },
+                2.,
+            );
+            return (wide && (0..3).all(|_| check(target, rng, |r| q.propose(r), 0.8)))
+                .then_some(Self::Radial(q));
+        }
         (wide_check(target, d, rng, |x| q.log_q(x)) && check(target, rng, |r| q.propose(r), 0.1))
             .then_some(Self::Radial(q))
     }
@@ -152,7 +169,7 @@ pub fn sample_transport(
     budget: usize,
     seed: u64,
 ) -> Result<TransportRun, Failure> {
-    run(target, d, count, budget, seed, false)
+    run(target, d, count, budget, seed, Extension::None)
 }
 
 /// Experiment 004. Consider a numerical marginal when the analytical fits fail.
@@ -166,7 +183,28 @@ pub fn sample_grid(
     budget: usize,
     seed: u64,
 ) -> Result<TransportRun, Failure> {
-    run(target, d, count, budget, seed, true)
+    run(target, d, count, budget, seed, Extension::Grid(seed))
+}
+
+/// Experiment 005. Search around fitted modes and share a radial tail exponent.
+///
+/// # Errors
+/// Returns the same errors as [`sample_transport`].
+pub fn sample_mixture(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+) -> Result<TransportRun, Failure> {
+    run(target, d, count, budget, seed, Extension::Mixture)
+}
+
+#[derive(Clone, Copy)]
+enum Extension {
+    None,
+    Grid(u64),
+    Mixture,
 }
 
 fn run(
@@ -175,7 +213,7 @@ fn run(
     count: usize,
     budget: usize,
     seed: u64,
-    grid: bool,
+    config: Extension,
 ) -> Result<TransportRun, Failure> {
     if !(1..=1024).contains(&d) || count == 0 {
         return Err(Failure::InvalidSize);
@@ -190,7 +228,7 @@ fn run(
         calls: Cell::new(0),
     };
     let mut rng = Substream::new(seed, PhaseDomain::Pilot, 2, 0);
-    let fitted = Proposal::fit(&pilot, d, &mut rng, grid.then_some(seed));
+    let fitted = Proposal::fit(&pilot, d, &mut rng, config);
     let Some(q) = fitted else {
         let calls = pilot.calls.get();
         let chain = sample(
