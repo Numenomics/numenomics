@@ -3,7 +3,7 @@ mod conditional;
 mod radial;
 
 use super::{Chart, Density, Failure, PhaseDomain, Substream, norm2, sample};
-use conditional::Conditional;
+use conditional::{Conditional, grid::Grid};
 use radial::Radial;
 use std::cell::Cell;
 
@@ -12,6 +12,7 @@ pub enum Transport {
     Gaussian,
     Conditional,
     Radial,
+    Grid,
     Fallback,
 }
 
@@ -85,6 +86,7 @@ enum Proposal {
     Gaussian(Chart),
     Conditional(Conditional),
     Radial(Radial),
+    Grid(Grid),
 }
 impl Proposal {
     fn propose(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
@@ -95,10 +97,16 @@ impl Proposal {
             }
             Self::Conditional(q) => q.propose(rng),
             Self::Radial(q) => q.propose(rng),
+            Self::Grid(q) => q.propose(rng),
         }
     }
 
-    fn fit(target: &impl Density, d: usize, rng: &mut Substream) -> Option<Self> {
+    fn fit(
+        target: &impl Density,
+        d: usize,
+        rng: &mut Substream,
+        grid_seed: Option<u64>,
+    ) -> Option<Self> {
         let mut g = vec![0.; d];
         if !target.evaluate(&vec![0.; d], Some(&mut g)).is_finite() {
             return None;
@@ -120,6 +128,12 @@ impl Proposal {
         if let Some(q) = Conditional::find(target, d, rng) {
             return Some(Self::Conditional(q));
         }
+        if let Some(seed) = grid_seed {
+            let mut probe = Substream::new(seed, PhaseDomain::Pilot, 3, 0);
+            if let Some(q) = Grid::find(target, d, &mut probe) {
+                return Some(Self::Grid(q));
+            }
+        }
         let q = Radial::fit(target, d, rng)?;
         (wide_check(target, d, rng, |x| q.log_q(x)) && check(target, rng, |r| q.propose(r), 0.1))
             .then_some(Self::Radial(q))
@@ -138,6 +152,31 @@ pub fn sample_transport(
     budget: usize,
     seed: u64,
 ) -> Result<TransportRun, Failure> {
+    run(target, d, count, budget, seed, false)
+}
+
+/// Experiment 004. Consider a numerical marginal when the analytical fits fail.
+///
+/// # Errors
+/// Returns the same errors as [`sample_transport`].
+pub fn sample_grid(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+) -> Result<TransportRun, Failure> {
+    run(target, d, count, budget, seed, true)
+}
+
+fn run(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+    grid: bool,
+) -> Result<TransportRun, Failure> {
     if !(1..=1024).contains(&d) || count == 0 {
         return Err(Failure::InvalidSize);
     }
@@ -151,7 +190,8 @@ pub fn sample_transport(
         calls: Cell::new(0),
     };
     let mut rng = Substream::new(seed, PhaseDomain::Pilot, 2, 0);
-    let Some(q) = Proposal::fit(&pilot, d, &mut rng) else {
+    let fitted = Proposal::fit(&pilot, d, &mut rng, grid.then_some(seed));
+    let Some(q) = fitted else {
         let calls = pilot.calls.get();
         let chain = sample(
             target,
@@ -172,6 +212,7 @@ pub fn sample_transport(
         Proposal::Gaussian(_) => Transport::Gaussian,
         Proposal::Conditional(_) => Transport::Conditional,
         Proposal::Radial(_) => Transport::Radial,
+        Proposal::Grid(_) => Transport::Grid,
     };
     let (mut current, initial_q) = q.propose(&mut rng);
     if !current.iter().all(|v| v.is_finite()) {

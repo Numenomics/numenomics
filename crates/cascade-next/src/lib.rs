@@ -2,7 +2,7 @@
 //! A finite trajectory carries no convergence or evidence claim.
 
 mod transport;
-pub use transport::{Transport, TransportRun, sample_transport};
+pub use transport::{Transport, TransportRun, sample_grid, sample_transport};
 
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_ir::linalg::{cholesky_f64, solve_lower, solve_upper_t};

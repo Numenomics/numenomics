@@ -64,3 +64,15 @@ For independent normal z, set t = μ + σz₀ and y = m(t) + exp(−βt/2)L⁻�
 The [Lean check](https://github.com/Numenomics/pudding/blob/e35d409/lean/CascadeVNext/RankOne.lean) assumes the diagonal log factors and the change of variables, and verifies their sum and acceptance algebra. The shifted hierarchy test checks that forward and inverse scoring agree and log weights are constant. The Rust implementation uses floating point. The proof covers neither the fitting algorithm nor its numerical accuracy.
 
 Start from a fresh proposal and accept each subsequent proposal with log ratio (log p − log q)(new) − (log p − log q)(current). Generating 128 proposals ahead only groups oracle calls. Acceptance still updates the incumbent in order. With fixed full-support q the resulting Metropolis kernel preserves the target. A finite chain can remain biased. For example, a distant second peak may be absent from every pilot point and effectively unreachable from q. The dispersed checks reduce that risk without bounding it. The fallback can also mix slowly. This is a trajectory experiment with no production convergence or marginal likelihood guarantee.
+
+## 004 · A numerical marginal for conditional Gaussian structure
+
+[`sample_grid`](../crates/cascade-next/src/transport/conditional/grid.rs) tries a numerical marginal between the analytic maps and the radial search. The extra pilot has its own random stream. It screens coordinate directions in dimensions 2 through 32 by testing conditional log weights at two driver values. Oblique drivers, multiple scales and remote modes can defeat this search.
+
+At each grid node t, complete the square on the remaining coordinates to get a conditional mean m(t), precision L(t)L(t)ᵀ and log marginal up to a constant
+
+    h(t) = log p(t, m(t)) − log det L(t).
+
+Locate a peak and bracket both tails at roughly 12 log units below it. On 128 intervals interpolate h linearly. For an interval of width w with endpoint log heights a and b, write δ = |a−b|. Its mass is w exp(max(a,b)) (1−exp(−δ))/δ with the continuous limit at zero. Sample within the interval by inverting the truncated exponential CDF. Continue the edge slopes outwards on both infinite tails. Reject nondecaying endpoints or intervals lost to rounding.
+
+Linearly interpolate m and L, using the boundary values in the tails. A convex combination of lower triangular factors with positive diagonals still has positive diagonals. Sample y = m + L⁻ᵀz. The normalized joint proposal log density is the normalized log marginal plus log det L − ‖z‖²/2 − (d−1)log(2π)/2. This formula applies to the interpolated proposal even when the true conditional law is different. Check the fit on four groups of 16 pilot points before using the same ordered Metropolis correction as experiment 003. A missed peak or a nearly singular precision can still produce misleading finite output.
