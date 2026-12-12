@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 pub enum Scatter {
     Radii,
     Balanced,
+    Robust,
 }
 
 fn resize(row: &mut [f64], radius: f64) -> Option<()> {
@@ -38,6 +39,26 @@ fn balance(mut rows: Vec<Vec<f64>>, radii: &[f64]) -> Option<Vec<Vec<f64>>> {
     Some(rows)
 }
 
+// Bound the influence of a row on the direction fit only. The final
+// independent rotation is applied to rows with their *original* lengths.
+fn robust(rows: &[Vec<f64>], radii: &[f64]) -> Option<Vec<Vec<f64>>> {
+    let mut sorted = radii.to_vec();
+    let cap = 2.
+        * *sorted
+            .select_nth_unstable_by(radii.len() / 2, f64::total_cmp)
+            .1;
+    let proxy: Vec<_> = radii.iter().map(|r| r.min(cap)).collect();
+    let mut fit = rows.to_vec();
+    for (row, &r) in fit.iter_mut().zip(&proxy) {
+        resize(row, r)?;
+    }
+    let mut fit = balance(fit, &proxy)?;
+    for (row, &r) in fit.iter_mut().zip(radii) {
+        resize(row, r)?;
+    }
+    Some(fit)
+}
+
 fn group(rng: &mut Substream, dim: usize, radii: &[f64], method: Scatter) -> Option<Vec<Vec<f64>>> {
     let mut rows = Vec::with_capacity(radii.len());
     for &radius in radii {
@@ -45,11 +66,15 @@ fn group(rng: &mut Substream, dim: usize, radii: &[f64], method: Scatter) -> Opt
         resize(&mut row, radius)?;
         rows.push(row);
     }
-    if method == Scatter::Balanced
-        && radii.len() > dim
-        && let Some(improved) = balance(rows.clone(), radii)
-    {
-        rows = improved;
+    if radii.len() > dim {
+        let fit = match method {
+            Scatter::Balanced => balance(rows.clone(), radii),
+            Scatter::Robust => robust(&rows, radii),
+            Scatter::Radii => None,
+        };
+        if let Some(improved) = fit {
+            rows = improved;
+        }
     }
     // QR of fresh iid normal columns gives a Haar orthogonal matrix. It
     // must act on the left of each column vector, independently of fitting.
@@ -128,6 +153,28 @@ mod tests {
         assert!(error(&balanced) < 0.01 * error(&control));
         for row in balanced {
             assert!((norm2(&row) - 4.).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn extreme_length_changes_only_the_radius_above_the_cap() {
+        let draw = |length, method| {
+            let mut rng = Substream::new(340, PhaseDomain::Pilot, 7, 0);
+            let mut radii = [1.; 32];
+            radii[0] = length;
+            let block = group(&mut rng, 4, &radii, method).unwrap();
+            (block, rng.next_u64())
+        };
+        let (small, first) = draw(4., Scatter::Robust);
+        let (big, second) = draw(1024., Scatter::Robust);
+        let (_, control) = draw(1024., Scatter::Radii);
+        assert_eq!((first, second), (control, control));
+        assert!((norm2(&big[0]).sqrt() - 1024.).abs() < 1e-10);
+        for (i, (a, b)) in small.iter().zip(&big).enumerate() {
+            let scale = if i == 0 { 256. } else { 1. };
+            for (x, y) in a.iter().zip(b) {
+                assert!((scale * x - y).abs() < 1e-9);
+            }
         }
     }
 
