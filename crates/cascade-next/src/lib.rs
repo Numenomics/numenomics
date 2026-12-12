@@ -2,6 +2,8 @@
 //! A finite trajectory carries no convergence or evidence claim.
 
 mod hmc;
+mod shell;
+pub use shell::{ShellFit, ShellPlan, sample_shell, shell_plan};
 mod transport;
 pub use hmc::{Adaptation, HmcRun, sample_hmc};
 #[cfg(feature = "proposal-audit")]
