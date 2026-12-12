@@ -1,4 +1,4 @@
-//! Development experiment 001. Compare identical Metropolis kernels with and
+//! Development experiments 001 and 002. Compare identical Metropolis kernels with and
 //! without a local quadratic change of coordinates. See docs/CASCADE-NEXT.md.
 //! A finite trajectory carries no convergence or evidence claim.
 
@@ -20,6 +20,7 @@ pub enum Coordinates {
 pub struct Trajectory {
     pub draws: Vec<Vec<f64>>,
     pub evaluations: usize,
+    pub refresh: bool,
     pub accepted: usize,
     pub coordinates: Coordinates,
 }
@@ -69,14 +70,37 @@ impl Chart {
     }
 
     fn decode(&self, z: &[f64]) -> Vec<f64> {
-        let mut x = z.to_vec();
+        let mut x = vec![0.; z.len()];
+        self.decode_into(z, &mut x);
+        x
+    }
+
+    fn decode_into(&self, z: &[f64], x: &mut [f64]) {
+        x.copy_from_slice(z);
         if let Some(l) = &self.lower {
-            solve_upper_t(l, z.len(), &mut x);
+            solve_upper_t(l, z.len(), x);
             for (v, m) in x.iter_mut().zip(&self.center) {
                 *v += m;
             }
         }
-        x
+    }
+
+    // Pilot evidence of a good proposal is never permission to skip MH.
+    fn probe(&self, target: &impl Density, lp: f64, seed: u64, calls: &mut usize) -> bool {
+        if self.lower.is_none() {
+            return false;
+        }
+        let mut rng = Substream::new(seed, PhaseDomain::Pilot, 1, 0);
+        (0..8).all(|_| {
+            let z: Vec<_> = (0..self.center.len()).map(|_| rng.normal_f64()).collect();
+            let x = self.decode(&z);
+            if !x.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            *calls += 1;
+            let residual = target.evaluate(&x, None) - lp + 0.5 * norm2(&z);
+            residual.abs() < 1e-5
+        })
     }
 }
 
@@ -105,6 +129,40 @@ pub fn sample(
     seed: u64,
     mode: Coordinates,
 ) -> Result<Trajectory, Failure> {
+    chain(target, dim, draw_count, budget, seed, mode, false)
+}
+
+/// Experiment 002. Freeze an independence kernel when the Gaussian pilot fits.
+///
+/// # Errors
+/// As for [`sample`]. The budget must also cover up to eight pilot calls.
+pub fn sample_refresh(
+    target: &impl Density,
+    dim: usize,
+    draw_count: usize,
+    budget: usize,
+    seed: u64,
+) -> Result<Trajectory, Failure> {
+    chain(
+        target,
+        dim,
+        draw_count,
+        budget,
+        seed,
+        Coordinates::LocalQuadratic,
+        true,
+    )
+}
+
+fn chain(
+    target: &impl Density,
+    dim: usize,
+    draw_count: usize,
+    budget: usize,
+    seed: u64,
+    mode: Coordinates,
+    probe: bool,
+) -> Result<Trajectory, Failure> {
     const WARMUP: usize = 256;
     const STRIDE: usize = 4;
     if !(1..=1024).contains(&dim) || draw_count == 0 {
@@ -115,7 +173,11 @@ pub fn sample(
         .checked_mul(STRIDE)
         .and_then(|v| v.checked_add(WARMUP))
         .ok_or(Failure::Budget)?;
-    let required = if fit { dim + 2 } else { 1 };
+    let required = if fit {
+        dim + 2 + 8 * usize::from(probe)
+    } else {
+        1
+    };
     if steps > budget.saturating_sub(required) {
         return Err(Failure::Budget);
     }
@@ -143,29 +205,34 @@ pub fn sample(
             }
         }
     }
+    let refresh = probe && chart.probe(target, lp, seed, &mut calls);
+    let (steps, warmup, stride) = if refresh {
+        (draw_count, 0, 1)
+    } else {
+        (steps, WARMUP, STRIDE)
+    };
     let mut draws = Vec::with_capacity(draw_count);
+    let mut proposal = vec![0.; dim];
+    let mut x = vec![0.; dim];
     let mut accepted = 0;
     let scale = 2.38 / f64::from(u32::try_from(dim).map_err(|_| Failure::InvalidSize)?).sqrt();
     for step in 0..steps {
-        let phase = if step < WARMUP {
+        let phase = if step < warmup {
             PhaseDomain::Pilot
         } else {
             PhaseDomain::Production
         };
         let mut rng = Substream::new(seed, phase, 0, step as u64);
-        let independent = rng.uniform_f64() < 0.25;
-        let proposal: Vec<_> = z
-            .iter()
-            .map(|v| {
-                let noise = rng.normal_f64();
-                if independent {
-                    noise
-                } else {
-                    v + scale * noise
-                }
-            })
-            .collect();
-        let x = chart.decode(&proposal);
+        let independent = refresh || rng.uniform_f64() < 0.25;
+        for (next, v) in proposal.iter_mut().zip(&z) {
+            let noise = rng.normal_f64();
+            *next = if independent {
+                noise
+            } else {
+                v + scale * noise
+            };
+        }
+        chart.decode_into(&proposal, &mut x);
         if !x.iter().all(|v| v.is_finite()) {
             return Err(Failure::Numerical);
         }
@@ -175,17 +242,18 @@ pub fn sample(
             return Err(Failure::Numerical);
         }
         if rng.uniform_f64().ln() < ratio {
-            z = proposal;
+            std::mem::swap(&mut z, &mut proposal);
             lp = next_lp;
             accepted += 1;
         }
-        if step >= WARMUP && (step + 1 - WARMUP).is_multiple_of(STRIDE) {
+        if step >= warmup && (step + 1 - warmup).is_multiple_of(stride) {
             draws.push(chart.decode(&z));
         }
     }
     Ok(Trajectory {
         draws,
         evaluations: calls + steps,
+        refresh,
         accepted,
         coordinates: if chart.lower.is_some() {
             mode
@@ -222,6 +290,40 @@ mod tests {
             let lp = target.evaluate(&chart.decode(&z), None);
             assert!((lp + correction(&[0., 0.], &z, true)).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn refresh_matches_independent_reference_on_shifted_gaussian() {
+        let target = Gaussian(Cell::new(0));
+        let out = sample_refresh(&target, 2, 128, 2000, 7).unwrap();
+        assert!(out.refresh);
+        assert_eq!(out.evaluations, 128 + 4 + 8);
+        assert_eq!(target.0.get(), out.evaluations);
+        for (step, draw) in out.draws.iter().enumerate() {
+            let mut rng = Substream::new(7, PhaseDomain::Production, 0, step as u64);
+            let u = rng.normal_f64();
+            let v = rng.normal_f64();
+            assert!((draw[0] - (3. + (u - v) / 2.)).abs() < 1e-9);
+            assert!((draw[1] - (v - 2.)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn reject_curved_pilot_without_changing_production_draws() {
+        struct Quartic;
+        impl Density for Quartic {
+            fn evaluate(&self, x: &[f64], g: Option<&mut [f64]>) -> f64 {
+                if let Some(g) = g {
+                    g[0] = -x[0] - 4. * x[0].powi(3);
+                }
+                -0.5 * x[0] * x[0] - x[0].powi(4)
+            }
+        }
+        let base = sample(&Quartic, 1, 100, 1000, 7, Coordinates::LocalQuadratic).unwrap();
+        let out = sample_refresh(&Quartic, 1, 100, 1000, 7).unwrap();
+        assert!(!out.refresh);
+        assert!(out.evaluations > base.evaluations);
+        assert_eq!(base.draws, out.draws);
     }
 
     #[test]

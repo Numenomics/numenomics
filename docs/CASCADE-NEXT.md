@@ -26,3 +26,13 @@ This expression is symmetric. The fixed mixture therefore preserves the target u
 Run `cargo test --locked -p cascade-next` for the correlated Gaussian, cost accounting and double-well fallback checks. The [APIN trial](https://github.com/Numenomics/apin/blob/main/docs/cascade-trials.md) runs both arms and v0.3. Only the two experimental arms isolate the coordinate change. v0.3 requires additional internal claims to finish.
 
 Keep per-seed errors, timeouts and Standard passes by budget. Record losses even when the average improves. Before adopting a method, rerun on independent targets with fixed budgets, compare against external implementations and measure time to the same accuracy. For implementation work, compare identical inputs and random streams against a reference before timing. A publication needs a distinct contribution, its assumptions, counterexamples and reproducible comparisons. This first experiment uses established techniques.
+
+## 002 · Can a nearly constant residual save transitions?
+
+With the fitted chart frozen, define r(z) = log p(Tz) + ‖z‖²/2. When r is constant, independent standard normal proposals in z have log acceptance ratio zero. The [Lean argument](https://github.com/Numenomics/pudding/blob/main/lean/CascadeVNext/Refresh.lean) checks the cancellation and a counterexample to inferring a global bound from a finite pilot. The argument concerns the acceptance calculation only.
+
+[`sample_refresh`](../crates/cascade-next/src/lib.rs) probes eight points from a distinct pilot stream. It stops probing on the first failure. If every residual differs from r(0) by less than 10⁻⁵, it starts at the fitted center and uses one independent Metropolis transition per output. Every proposal still faces the density-ratio test. Otherwise it runs experiment 001 unchanged. Budget checks reserve enough work for fallback. The implementation reuses two scratch vectors in both arms. No runtime gain is attributed to that shared change.
+
+**Hypothesis.** Reduce evaluation counts on the Gaussian cases, including fixed-scale Eight Schools. Require no lost accuracy passes relative to the quadratic control at any deadline before advancing. Count the extra probes on difficult cases. Inspect changes against v0.3 separately. Even a perfect pilot fit can miss a remote mode. Acceptance preserves a stationary law under the stated assumptions, while finite output can depend strongly on initialization.
+
+The independent test solves a shifted correlated Gaussian by hand and compares every draw under a common random stream. The quartic test forces fallback and requires the same states as experiment 001.
