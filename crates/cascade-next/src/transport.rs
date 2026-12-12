@@ -1,0 +1,274 @@
+//! Fit on a separate random stream, freeze, then correct every production move.
+mod conditional;
+mod radial;
+
+use super::{Chart, Density, Failure, PhaseDomain, Substream, norm2, sample};
+use conditional::Conditional;
+use radial::Radial;
+use std::cell::Cell;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Gaussian,
+    Conditional,
+    Radial,
+    Fallback,
+}
+
+#[derive(Debug)]
+pub struct TransportRun {
+    pub draws: Vec<Vec<f64>>,
+    pub evaluations: usize,
+    pub accepted: usize,
+    pub proposal: Transport,
+}
+
+struct Pilot<'a, T> {
+    target: &'a T,
+    calls: Cell<usize>,
+    limit: usize,
+}
+
+impl<T: Density> Density for Pilot<'_, T> {
+    fn evaluate(&self, x: &[f64], gradient: Option<&mut [f64]>) -> f64 {
+        if self.calls.get() >= self.limit || !x.iter().all(|v| v.is_finite()) {
+            return f64::NAN;
+        }
+        self.calls.set(self.calls.get() + 1);
+        self.target.evaluate(x, gradient)
+    }
+}
+
+fn dimension(n: usize) -> f64 {
+    f64::from(u32::try_from(n).expect("validated dimension"))
+}
+
+fn normal(rng: &mut Substream, d: usize) -> Vec<f64> {
+    (0..d).map(|_| rng.normal_f64()).collect()
+}
+
+fn check(
+    target: &impl Density,
+    rng: &mut Substream,
+    mut generate: impl FnMut(&mut Substream) -> (Vec<f64>, f64),
+    tol: f64,
+) -> bool {
+    let mut baseline = None;
+    (0..16).all(|_| {
+        let (x, q) = generate(rng);
+        let score = target.evaluate(&x, None) - q;
+        score.is_finite() && (score - *baseline.get_or_insert(score)).abs() < tol
+    })
+}
+
+// Proposal draws alone can miss a sizeable part of the target. Probe away
+// from the fitted center too. This still cannot certify global coverage.
+fn wide_check(
+    target: &impl Density,
+    d: usize,
+    rng: &mut Substream,
+    score: impl Fn(&[f64]) -> f64,
+) -> bool {
+    check(
+        target,
+        rng,
+        |rng| {
+            let x: Vec<_> = (0..d).map(|_| 3. * rng.normal_f64()).collect();
+            let q = score(&x);
+            (x, q)
+        },
+        1e-3,
+    )
+}
+
+enum Proposal {
+    Gaussian(Chart),
+    Conditional(Conditional),
+    Radial(Radial),
+}
+impl Proposal {
+    fn propose(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
+        match self {
+            Self::Gaussian(c) => {
+                let z = normal(rng, c.center.len());
+                (c.decode(&z), -0.5 * norm2(&z))
+            }
+            Self::Conditional(q) => q.propose(rng),
+            Self::Radial(q) => q.propose(rng),
+        }
+    }
+
+    fn fit(target: &impl Density, d: usize, rng: &mut Substream) -> Option<Self> {
+        let mut g = vec![0.; d];
+        if !target.evaluate(&vec![0.; d], Some(&mut g)).is_finite() {
+            return None;
+        }
+        if let Some(chart) = Chart::fit(target, d, g) {
+            let probe = |rng: &mut Substream, scale: f64| {
+                let mut z = normal(rng, d);
+                for v in &mut z {
+                    *v *= scale;
+                }
+                (chart.decode(&z), -0.5 * norm2(&z))
+            };
+            if check(target, rng, |r| probe(r, 1.), 1e-5)
+                && check(target, rng, |r| probe(r, 4.), 1e-4)
+            {
+                return Some(Self::Gaussian(chart));
+            }
+        }
+        if let Some(q) = Conditional::find(target, d, rng) {
+            return Some(Self::Conditional(q));
+        }
+        let q = Radial::fit(target, d, rng)?;
+        (wide_check(target, d, rng, |x| q.log_q(x)) && check(target, rng, |r| q.propose(r), 0.1))
+            .then_some(Self::Radial(q))
+    }
+}
+
+/// Experiment 003. A short pilot chooses a proposal. A failed fit runs the
+/// quadratic control, using only the remaining budget.
+///
+/// # Errors
+/// Returns an error for invalid sizes, insufficient budget or numerical failure.
+pub fn sample_transport(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+) -> Result<TransportRun, Failure> {
+    if !(1..=1024).contains(&d) || count == 0 {
+        return Err(Failure::InvalidSize);
+    }
+    let reserve = count
+        .checked_mul(4)
+        .and_then(|v| v.checked_add(258 + d))
+        .ok_or(Failure::Budget)?;
+    let pilot = Pilot {
+        target,
+        limit: budget.checked_sub(reserve).ok_or(Failure::Budget)?,
+        calls: Cell::new(0),
+    };
+    let mut rng = Substream::new(seed, PhaseDomain::Pilot, 2, 0);
+    let Some(q) = Proposal::fit(&pilot, d, &mut rng) else {
+        let calls = pilot.calls.get();
+        let chain = sample(
+            target,
+            d,
+            count,
+            budget - calls,
+            seed,
+            super::Coordinates::LocalQuadratic,
+        )?;
+        return Ok(TransportRun {
+            draws: chain.draws,
+            evaluations: calls + chain.evaluations,
+            accepted: chain.accepted,
+            proposal: Transport::Fallback,
+        });
+    };
+    let proposal = match &q {
+        Proposal::Gaussian(_) => Transport::Gaussian,
+        Proposal::Conditional(_) => Transport::Conditional,
+        Proposal::Radial(_) => Transport::Radial,
+    };
+    let (mut current, initial_q) = q.propose(&mut rng);
+    if !current.iter().all(|v| v.is_finite()) {
+        return Err(Failure::Numerical);
+    }
+    let mut score = target.evaluate(&current, None) - initial_q;
+    if !score.is_finite() {
+        return Err(Failure::Numerical);
+    }
+    let mut draws = Vec::with_capacity(count);
+    let mut accepted = 0;
+    for start in (0..count).step_by(128) {
+        let (rows, ratios): (Vec<_>, Vec<_>) = (start..count.min(start + 128))
+            .map(|step| {
+                let mut rng = Substream::new(seed, PhaseDomain::Production, 0, step as u64);
+                let (x, lp) = q.propose(&mut rng);
+                (x, (lp, rng.uniform_f64().ln()))
+            })
+            .unzip();
+        if !rows.iter().flatten().all(|v| v.is_finite()) {
+            return Err(Failure::Numerical);
+        }
+        let values = target.log_densities(&rows);
+        if values.len() != rows.len() {
+            return Err(Failure::Numerical);
+        }
+        for ((x, (lp, u)), p) in rows.into_iter().zip(ratios).zip(values) {
+            let next = p - lp;
+            if !lp.is_finite() || next.is_nan() || next == f64::INFINITY {
+                return Err(Failure::Numerical);
+            }
+            if u < next - score {
+                current = x;
+                score = next;
+                accepted += 1;
+            }
+            draws.push(current.clone());
+        }
+    }
+    Ok(TransportRun {
+        draws,
+        evaluations: pilot.calls.get() + count + 1,
+        accepted,
+        proposal,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Counted {
+        calls: Cell<usize>,
+        blocks: Cell<usize>,
+        batched: bool,
+    }
+
+    impl Density for Counted {
+        fn evaluate(&self, x: &[f64], gradient: Option<&mut [f64]>) -> f64 {
+            self.calls.set(self.calls.get() + 1);
+            if let Some(g) = gradient {
+                for (v, w) in g.iter_mut().zip(x) {
+                    *v = -*w;
+                }
+            }
+            -0.5 * norm2(x)
+        }
+
+        fn log_densities(&self, rows: &[Vec<f64>]) -> Vec<f64> {
+            if self.batched {
+                self.calls.set(self.calls.get() + rows.len());
+                self.blocks.set(self.blocks.get() + 1);
+                rows.iter().map(|x| -0.5 * norm2(x)).collect()
+            } else {
+                rows.iter().map(|x| self.evaluate(x, None)).collect()
+            }
+        }
+    }
+
+    #[test]
+    fn exact_budget_and_order_across_batch_boundaries() {
+        let run = |batched, budget| {
+            let target = Counted {
+                calls: Cell::new(0),
+                blocks: Cell::new(0),
+                batched,
+            };
+            let result = sample_transport(&target, 3, 259, budget, 77).unwrap();
+            assert_eq!(target.calls.get(), result.evaluations);
+            assert!(result.evaluations <= budget);
+            if result.proposal == Transport::Gaussian && batched {
+                assert_eq!(target.blocks.get(), 3);
+            }
+            result
+        };
+        let batch = run(true, 3000);
+        assert_eq!(batch.proposal, Transport::Gaussian);
+        assert_eq!(batch.draws, run(false, 3000).draws);
+        assert_eq!(run(true, 4 * 259 + 261).proposal, Transport::Fallback);
+    }
+}

@@ -36,3 +36,31 @@ With the fitted chart frozen, define r(z) = log p(Tz) + ‖z‖²/2. When r is c
 **Hypothesis.** Reduce evaluation counts on the Gaussian cases, including fixed-scale Eight Schools. Require no lost accuracy passes relative to the quadratic control at any deadline before advancing. Count the extra probes on difficult cases. Inspect changes against v0.3 separately. Even a perfect pilot fit can miss a remote mode. Acceptance preserves a stationary law under the stated assumptions, while finite output can depend strongly on initialization.
 
 The independent test solves a shifted correlated Gaussian by hand and compares every draw under a common random stream. The quartic test forces fallback and requires the same states as experiment 001.
+
+## 003 · Can a fitted map recover curved, heavy-tailed and separated targets?
+
+[`sample_transport`](../crates/cascade-next/src/transport.rs) freezes a proposal before production. It receives a dimension and an oracle for log density and gradients. All fits consume the evaluation budget. It reserves enough calls to run the quadratic control if fitting fails. The pilot checks log weights at 16 proposal draws and another 16 dispersed locations. Only a nearly constant residual qualifies. Several mechanisms can match the pilot. They are tried in this order.
+
+1. Fit experiment 001's affine map and test at one and four times the fitted scale.
+2. Fit [a conditional Gaussian](../crates/cascade-next/src/transport/conditional.rs) along an estimated direction. In an orthonormal frame write x = u t + B y. At t equal to −1, 0 and 1, use projected gradient differences to estimate a conditional precision and mean. Fit a quadratic mean m(t), and a precision exp(βt) LLᵀ with a common shape. Fit the marginal log density of t by a quadratic through the three conditional peak heights minus the corresponding log Cholesky determinants. A positive fitted marginal precision gives a mean μ and scale σ.
+3. Fit [local modes](../crates/cascade-next/src/transport/radial.rs) by backtracking gradient ascent from zero and 16 diffuse starts. Distinct maxima with positive definite estimated precision contribute Gaussian components with mass proportional to peak density divided by the Cholesky determinant. Use the full mixture in the acceptance calculation. For one mode, estimate a radial exponent from the median projected gradient at nine directions. In mode-whitened coordinates, if log q = −p log(1 + r²/p)/2, the normalized inward slope is b = p/(p + r²). Thus p = r²b/(1−b). A valid p > d gives a Student proposal via a standard normal vector multiplied by √(p/χ²[p−d]). Near Gaussian slopes or invalid exponents leave the component Gaussian.
+
+### Identifying the direction
+
+The gradient of the Laplacian is estimated by summing central second differences of the gradient. For a log density with a quartic term proportional to (uᵀx)⁴ and lower degree terms, the difference of this vector at two locations is parallel to u, unless it vanishes. The vector itself can also reveal a symmetry axis.
+
+For a quadratic plus the product of a quadratic and an exponential of a linear form, the gradient on a line at integer offsets k has the form
+
+    gₖ = a + k b + rᵏ (c + k e + k² f).
+
+Here f is parallel to the exponential's axis. Form Dₖ = gₖ₊₂ − 2gₖ₊₁ + gₖ. Then D₃ − 3rD₂ + 3r²D₁ − r³D₀ = 0. Project D₂ off the span of D₀ and D₁. If the residual h is well resolved, r = ⟨D₃,h⟩ / (3⟨D₂,h⟩). The vector D₂ − 2rD₁ + r²D₀ is proportional to f. A line orthogonal to the axis or linearly dependent differences can defeat this estimate. Each recovered direction must still pass the density checks.
+
+### Correction and limits
+
+For independent normal z, set t = μ + σz₀ and y = m(t) + exp(−βt/2)L⁻ᵀ z₁₋. The block triangular derivative gives
+
+    log q(x) = constant − ‖z‖²/2 + (d−1)βt/2.
+
+The [Lean check](https://github.com/Numenomics/pudding/blob/e35d409/lean/CascadeVNext/RankOne.lean) assumes the diagonal log factors and the change of variables, and verifies their sum and acceptance algebra. The shifted hierarchy test checks that forward and inverse scoring agree and log weights are constant. The Rust implementation uses floating point. The proof covers neither the fitting algorithm nor its numerical accuracy.
+
+Start from a fresh proposal and accept each subsequent proposal with log ratio (log p − log q)(new) − (log p − log q)(current). Generating 128 proposals ahead only groups oracle calls. Acceptance still updates the incumbent in order. With fixed full-support q the resulting Metropolis kernel preserves the target. A finite chain can remain biased. For example, a distant second peak may be absent from every pilot point and effectively unreachable from q. The dispersed checks reduce that risk without bounding it. The fallback can also mix slowly. This is a trajectory experiment with no production convergence or marginal likelihood guarantee.

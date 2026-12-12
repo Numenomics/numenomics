@@ -1,6 +1,8 @@
-//! Development experiments 001 and 002. Compare identical Metropolis kernels with and
-//! without a local quadratic change of coordinates. See docs/CASCADE-NEXT.md.
+//! Development experiments with frozen Metropolis proposals. See docs/CASCADE-NEXT.md.
 //! A finite trajectory carries no convergence or evidence claim.
+
+mod transport;
+pub use transport::{Transport, TransportRun, sample_transport};
 
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_ir::linalg::{cholesky_f64, solve_lower, solve_upper_t};
@@ -8,6 +10,11 @@ use numenomics_ir::linalg::{cholesky_f64, solve_lower, solve_upper_t};
 /// An unconstrained log density, up to a constant. Write the gradient when requested.
 pub trait Density {
     fn evaluate(&self, x: &[f64], gradient: Option<&mut [f64]>) -> f64;
+
+    /// Evaluate an ordered block of independent proposals. Charge each row.
+    fn log_densities(&self, rows: &[Vec<f64>]) -> Vec<f64> {
+        rows.iter().map(|x| self.evaluate(x, None)).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
