@@ -1,0 +1,451 @@
+//! Integration suite for the composed `SotaPlan` engine (`run_sota`):
+//!
+//! * anisotropic 20D Gaussian — CGTT declines at Stage 0 (`r = 0`, `<= 32` gradients),
+//!   routes to `ROW-MHMC`, respects the evaluation budget, recovers mean/variances;
+//! * rotated 10D Neal's funnel — discovery finds the rank-1 driver subspace, sampling
+//!   recovers the rotated driver marginal (`Var(v) = 9`) under 25,000 evaluations;
+//! * separated 4D heavy-tailed bimodal Student-`t_2` — finds `>= 2` basins, routes to
+//!   the multi-chart bridge with its defensive floor weight, recovers both modes and
+//!   the first-coordinate mean;
+//! * tiny-budget honest abstention and the uncensored coupled burn-in censoring guard
+//!   (no conditioning on `tau <= cap`: `certified = false`, `tv_upper = 1`, abstain).
+
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::needless_range_loop,
+    clippy::many_single_char_names,
+    clippy::float_cmp
+)]
+
+use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_vnext::num::{lgamma, logsumexp};
+use numenomics_vnext::sota::{
+    MultiChartResidualBridge, SotaKernel, SotaRunConfig, certify_uncensored_coupled_burnin,
+    run_sota,
+};
+use numenomics_vnext::target::{FnTarget, Target};
+use numenomics_vnext::tce::proposal::GaussianProposal;
+
+fn pooled_stats(chains: &[Vec<Vec<f64>>], coord: usize) -> (f64, f64, usize) {
+    let mut n = 0_usize;
+    let mut mean = 0.0;
+    for ch in chains {
+        for row in ch {
+            n += 1;
+            mean += row[coord];
+        }
+    }
+    let mean = mean / n as f64;
+    let mut var = 0.0;
+    for ch in chains {
+        for row in ch {
+            var += (row[coord] - mean).powi(2);
+        }
+    }
+    let var = if n > 1 { var / (n - 1) as f64 } else { 0.0 };
+    (mean, var, n)
+}
+
+/// Random orthogonal `d x d` (row-major) by twice-orthogonalized Gram–Schmidt.
+fn random_orthogonal(d: usize, seed: u64) -> Vec<f64> {
+    let mut r = Substream::new(seed, PhaseDomain::Production, 0, 0);
+    let mut cols: Vec<Vec<f64>> = Vec::new();
+    while cols.len() < d {
+        let mut v: Vec<f64> = (0..d).map(|_| r.normal_f64()).collect();
+        for _ in 0..2 {
+            for c in &cols {
+                let p: f64 = v.iter().zip(c).map(|(a, b)| a * b).sum();
+                for i in 0..d {
+                    v[i] -= p * c[i];
+                }
+            }
+        }
+        let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        cols.push(v.iter().map(|x| x / n).collect());
+    }
+    let mut m = vec![0.0; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            m[i * d + j] = cols[j][i];
+        }
+    }
+    m
+}
+
+// -------------------------------------------------------------------------------------------
+// Anisotropic Gaussian (diagonal, variances log-spaced over >2 decades)
+// -------------------------------------------------------------------------------------------
+
+fn aniso_gaussian(d: usize) -> (impl Target, Vec<f64>, Vec<f64>) {
+    let lo = 0.04_f64.ln();
+    let hi = 6.25_f64.ln();
+    let var: Vec<f64> = (0..d)
+        .map(|j| (lo + (hi - lo) * j as f64 / (d - 1) as f64).exp())
+        .collect();
+    let mean: Vec<f64> = (0..d).map(|j| 0.3 * (j % 5) as f64 - 0.6).collect();
+    let (mc, vc) = (mean.clone(), var.clone());
+    let (mg, vg) = (mean.clone(), var.clone());
+    let target = FnTarget::new(
+        d,
+        move |x: &[f64]| {
+            -0.5 * x.iter()
+                .zip(&mc)
+                .zip(&vc)
+                .map(|((xi, mi), vi)| (xi - mi).powi(2) / vi)
+                .sum::<f64>()
+        },
+        move |x: &[f64], g: &mut [f64]| {
+            for i in 0..d {
+                g[i] = -(x[i] - mg[i]) / vg[i];
+            }
+            -0.5 * x.iter()
+                .zip(&mg)
+                .zip(&vg)
+                .map(|((xi, mi), vi)| (xi - mi).powi(2) / vi)
+                .sum::<f64>()
+        },
+    );
+    (target, mean, var)
+}
+
+#[test]
+fn anisotropic_20d_gaussian_declines_cgtt_and_routes_to_row_mhmc() {
+    let (target, mean, var) = aniso_gaussian(20);
+    let cfg = SotaRunConfig {
+        max_evals: 40_000,
+        n_chains: 4,
+        draws_per_chain: 500,
+        seed: 42,
+        ..SotaRunConfig::default()
+    };
+    let out = run_sota(&target, &cfg);
+    let diag = &out.diagnostics;
+    eprintln!(
+        "aniso20: abstained={} kernel={:?} declined={} stage0={} rank={} basins={} total_evals={} max={} notes={:?}",
+        out.abstained,
+        diag.kernel,
+        diag.cgtt_declined_at_stage0,
+        diag.cgtt_stage0_grad_evals,
+        diag.cgtt_rank,
+        diag.n_basins,
+        diag.total_evals,
+        cfg.max_evals,
+        diag.notes
+    );
+    assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+    assert!(diag.cgtt_declined_at_stage0, "constant Hessian must decline at Stage 0: {diag:?}");
+    assert!(
+        diag.cgtt_stage0_grad_evals <= 32,
+        "stage0 grad evals {} > 32",
+        diag.cgtt_stage0_grad_evals
+    );
+    assert_eq!(diag.cgtt_rank, 0);
+    assert_eq!(diag.kernel, Some(SotaKernel::RowMhmc), "diagnostics: {diag:?}");
+    assert!(diag.total_evals <= cfg.max_evals as u64, "total {} > max {}", diag.total_evals, cfg.max_evals);
+    assert_eq!(out.n_chains(), 4);
+    assert!(out.draws_per_chain() >= 2);
+    for coord in 0..20 {
+        let (m, v, _n) = pooled_stats(&out.chains, coord);
+        let sd = var[coord].sqrt();
+        assert!(
+            (m - mean[coord]).abs() < 0.12 * sd + 0.08,
+            "coord {coord}: mean {m} vs {} (sd {sd})",
+            mean[coord]
+        );
+        assert!(
+            ((v - var[coord]) / var[coord]).abs() < 0.25,
+            "coord {coord}: var {v} vs {}",
+            var[coord]
+        );
+    }
+}
+
+// -------------------------------------------------------------------------------------------
+// Rotated 10D Neal's funnel: theta = Q z, z = (v, x_1..x_9), v ~ N(0, 9), x_i | v ~ N(0, e^v)
+// -------------------------------------------------------------------------------------------
+
+fn funnel_lp_grad_z(z: &[f64], g: &mut [f64]) -> f64 {
+    let v = z[0];
+    let e = (-v).exp();
+    let mut lp = -v * v / 18.0 - 9.0 * 0.5 * v;
+    let mut sum_sq = 0.0;
+    for i in 1..z.len() {
+        sum_sq += z[i] * z[i];
+        lp += -0.5 * z[i] * z[i] * e;
+    }
+    if !g.is_empty() {
+        g[0] = -v / 9.0 - 4.5 + 0.5 * e * sum_sq;
+        for i in 1..z.len() {
+            g[i] = -z[i] * e;
+        }
+    }
+    lp
+}
+
+/// `Q^T theta` for row-major `Q`.
+fn transpose_mul(q: &[f64], d: usize, theta: &[f64]) -> Vec<f64> {
+    (0..d).map(|j| (0..d).map(|i| q[i * d + j] * theta[i]).sum()).collect()
+}
+
+fn rotated_funnel(qmat: Vec<f64>) -> impl Target {
+    let d = 10_usize;
+    let qv = qmat.clone();
+    let qg = qmat;
+    FnTarget::new(
+        d,
+        move |theta: &[f64]| {
+            let z = transpose_mul(&qv, d, theta);
+            let mut g = vec![0.0; d];
+            funnel_lp_grad_z(&z, &mut g)
+        },
+        move |theta: &[f64], g_theta: &mut [f64]| {
+            let z = transpose_mul(&qg, d, theta);
+            let mut gz = vec![0.0; d];
+            let lp = funnel_lp_grad_z(&z, &mut gz);
+            for i in 0..d {
+                g_theta[i] = (0..d).map(|j| qg[i * d + j] * gz[j]).sum();
+            }
+            lp
+        },
+    )
+}
+
+#[test]
+fn rotated_funnel_discovers_rank_one_driver_and_recovers_driver_marginal() {
+    let d = 10_usize;
+    let qmat = random_orthogonal(d, 77);
+    let target = rotated_funnel(qmat.clone());
+    let cfg = SotaRunConfig {
+        max_evals: 25_000,
+        n_chains: 4,
+        draws_per_chain: 400,
+        seed: 123,
+        ..SotaRunConfig::default()
+    };
+    let out = run_sota(&target, &cfg);
+    let diag = &out.diagnostics;
+    eprintln!(
+        "rotfunnel: abstained={} kernel={:?} rank={} declined={} stage0={} basins={} total_evals={} cgtt_grads={} certified={} round_trip={:.3e} notes={:?}",
+        out.abstained,
+        diag.kernel,
+        diag.cgtt_rank,
+        diag.cgtt_declined_at_stage0,
+        diag.cgtt_stage0_grad_evals,
+        diag.n_basins,
+        diag.total_evals,
+        diag.cgtt_grad_evals,
+        diag.cgtt_certified,
+        diag.cgtt_round_trip_err,
+        diag.notes
+    );
+    assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+    assert_eq!(diag.cgtt_rank, 1, "diagnostics: {diag:?}");
+    assert!(
+        matches!(diag.kernel, Some(SotaKernel::WalnutsNuts) | Some(SotaKernel::RowMhmc)),
+        "flattened pullback must route to WalnutsNuts/RowMhmc, got {:?}",
+        diag.kernel
+    );
+    assert!(diag.total_evals <= cfg.max_evals as u64);
+
+    // The rotated driver is v = (Q e_0)^T theta = w^T theta with w the first column of Q.
+    let w: Vec<f64> = (0..d).map(|i| qmat[i * d]).collect();
+    let drivers: Vec<f64> = out
+        .pooled()
+        .iter()
+        .map(|theta| theta.iter().zip(&w).map(|(a, b)| a * b).sum())
+        .collect();
+    let n = drivers.len() as f64;
+    let m: f64 = drivers.iter().sum::<f64>() / n;
+    let v: f64 = drivers.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0);
+    eprintln!("rotfunnel driver: n={} mean={m:.3} var={v:.3} (truth 0 / 9)", drivers.len());
+    assert!(m.abs() < 0.9, "driver mean {m} vs 0");
+    assert!((v - 9.0).abs() < 3.5, "driver var {v} vs 9");
+}
+
+// -------------------------------------------------------------------------------------------
+// Separated 4D bimodal Student-t_2 (70/30 at (-5,0,0,0) / (+5,0,0,0)), isotropic scale 1
+// -------------------------------------------------------------------------------------------
+
+const NU_T: f64 = 2.0;
+const W_LEFT: f64 = 0.7;
+const MU_LEFT: [f64; 4] = [-5.0, 0.0, 0.0, 0.0];
+const MU_RIGHT: [f64; 4] = [5.0, 0.0, 0.0, 0.0];
+
+fn t2_component(x: &[f64], mu: &[f64; 4]) -> (f64, AllocVec) {
+    let d = 4.0;
+    let delta2: f64 = x.iter().zip(mu).map(|(a, b)| (a - b).powi(2)).sum();
+    let lp = lgamma(f64::midpoint(NU_T, d)) - lgamma(NU_T / 2.0)
+        - 0.5 * d * (NU_T * core::f64::consts::PI).ln()
+        - f64::midpoint(NU_T, d) * (delta2 / NU_T).ln_1p();
+    let c = -(NU_T + d) / (NU_T + delta2);
+    let grad = x.iter().zip(mu).map(|(a, b)| c * (a - b)).collect();
+    (lp, grad)
+}
+
+type AllocVec = Vec<f64>;
+
+fn bimodal_lp_grad(x: &[f64], g: &mut [f64]) -> f64 {
+    let (l0, g0) = t2_component(x, &MU_LEFT);
+    let (l1, g1) = t2_component(x, &MU_RIGHT);
+    let a = W_LEFT.ln() + l0;
+    let b = (1.0 - W_LEFT).ln() + l1;
+    let lp = logsumexp(&[a, b]);
+    let (r0, r1) = ((a - lp).exp(), (b - lp).exp());
+    if g.len() == x.len() {
+        for i in 0..x.len() {
+            g[i] = r0 * g0[i] + r1 * g1[i];
+        }
+    }
+    lp
+}
+
+/// Responsibility of the left (70%) component under the true mixture.
+fn left_responsibility(x: &[f64]) -> f64 {
+    let (l0, _) = t2_component(x, &MU_LEFT);
+    let (l1, _) = t2_component(x, &MU_RIGHT);
+    let a = W_LEFT.ln() + l0;
+    let b = (1.0 - W_LEFT).ln() + l1;
+    (a - logsumexp(&[a, b])).exp()
+}
+
+fn bimodal_t2() -> impl Target {
+    FnTarget::new(
+        4,
+        |x: &[f64]| {
+            let mut g = vec![0.0; 4];
+            bimodal_lp_grad(x, &mut g)
+        },
+        bimodal_lp_grad,
+    )
+}
+
+#[test]
+fn separated_bimodal_t2_routes_to_bridge_and_recovers_both_modes() {
+    let target = bimodal_t2();
+    let cfg = SotaRunConfig {
+        max_evals: 60_000,
+        n_chains: 4,
+        draws_per_chain: 400,
+        seed: 99,
+        ..SotaRunConfig::default()
+    };
+    let out = run_sota(&target, &cfg);
+    let diag = &out.diagnostics;
+    eprintln!(
+        "bimodal: abstained={} kernel={:?} basins={} effective={} weights={:?} bridge_weights={:?} betas={:?} total_evals={} notes={:?}",
+        out.abstained,
+        diag.kernel,
+        diag.n_basins,
+        diag.n_basins_effective,
+        diag.basin_weights,
+        diag.bridge_weights,
+        diag.bridge_betas,
+        diag.total_evals,
+        diag.notes
+    );
+    assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+    assert!(diag.n_basins >= 2, "expected >= 2 basins: {diag:?}");
+    assert_eq!(diag.kernel, Some(SotaKernel::MultiChartBridge));
+    assert!(diag.total_evals <= cfg.max_evals as u64);
+
+    // Defensive broad chart carries at least the floor 1 / (2 (B + 1)), B = n_basins.
+    let b = diag.n_basins as f64;
+    let floor = 1.0 / (2.0 * (b + 1.0));
+    assert!(!diag.bridge_weights.is_empty(), "diagnostics: {diag:?}");
+    assert!(
+        diag.bridge_weights[0] + 1e-12 >= floor,
+        "defensive weight {} < floor {floor} (B={b})",
+        diag.bridge_weights[0]
+    );
+    assert!(
+        (diag.bridge_weights[0] - MultiChartResidualBridge::defensive_floor(diag.n_basins)).abs() < 1e-9,
+        "defensive weight {} != defensive_floor({})",
+        diag.bridge_weights[0],
+        diag.n_basins
+    );
+
+    let pooled = out.pooled();
+    let n = pooled.len() as f64;
+    // Both modes carry substantial mass.
+    let frac_left_tail = pooled.iter().filter(|x| x[0] < -2.5).count() as f64 / n;
+    let frac_right_tail = pooled.iter().filter(|x| x[0] > 2.5).count() as f64 / n;
+    // Responsibility-weighted moments are exact component moments under the truth:
+    // E[r_0] = 0.7, E[r_0 x_0] / E[r_0] = -5, E[r_1 x_0] / E[r_1] = +5.
+    let mut r0_sum = 0.0;
+    let mut r0_x0 = 0.0;
+    let mut r1_x0 = 0.0;
+    let mut x0_sum = 0.0;
+    for x in &pooled {
+        let r0 = left_responsibility(x);
+        r0_sum += r0;
+        r0_x0 += r0 * x[0];
+        r1_x0 += (1.0 - r0) * x[0];
+        x0_sum += x[0];
+    }
+    let mean_r0 = r0_sum / n;
+    let cond_left = r0_x0 / r0_sum;
+    let cond_right = r1_x0 / (n - r0_sum);
+    let mean_x0 = x0_sum / n;
+    eprintln!(
+        "bimodal draws: n={} frac(x0<-2.5)={frac_left_tail:.3} frac(x0>2.5)={frac_right_tail:.3} E[r0]={mean_r0:.3} cond_left={cond_left:.3} cond_right={cond_right:.3} mean_x0={mean_x0:.3} (truth -2)",
+        pooled.len()
+    );
+    assert!(frac_left_tail > 0.10, "left mode mass {frac_left_tail}");
+    assert!(frac_right_tail > 0.10, "right mode mass {frac_right_tail}");
+    assert!((mean_r0 - W_LEFT).abs() < 0.08, "E[r0] {mean_r0} vs {W_LEFT}");
+    assert!((cond_left + 5.0).abs() < 0.7, "left conditional mean {cond_left} vs -5");
+    assert!((cond_right - 5.0).abs() < 0.9, "right conditional mean {cond_right} vs +5");
+    assert!((mean_x0 + 2.0).abs() < 1.0, "mean x0 {mean_x0} vs -2");
+}
+
+// -------------------------------------------------------------------------------------------
+// Tiny-budget abstention & coupled burn-in censoring guard
+// -------------------------------------------------------------------------------------------
+
+#[test]
+fn tiny_budget_abstains_honestly_without_exceeding_it() {
+    let (target, _, _) = aniso_gaussian(4);
+    let cfg = SotaRunConfig {
+        max_evals: 12,
+        n_chains: 4,
+        draws_per_chain: 100,
+        seed: 1,
+        ..SotaRunConfig::default()
+    };
+    let out = run_sota(&target, &cfg);
+    eprintln!(
+        "tiny: abstained={} reason={:?} total={} max={}",
+        out.abstained, out.abstain_reason, out.diagnostics.total_evals, out.diagnostics.max_evals
+    );
+    assert!(out.abstained);
+    assert!(out.abstain_reason.is_some());
+    assert!(out.chains.is_empty());
+    assert_eq!(out.diagnostics.max_evals, 12);
+    assert!(out.diagnostics.total_evals <= 12, "total {} exceeds 12", out.diagnostics.total_evals);
+}
+
+#[test]
+fn coupled_burnin_guard_censors_instead_of_conditioning() {
+    let target = bimodal_t2();
+    let pi0 = GaussianProposal::isotropic(vec![0.0; 4], 1.0);
+    // A cap of 2 lag iterations on a target separated by 10 units: the coupled pairs
+    // cannot have met, so the certificate must fail outright (tv_upper = 1) and — with
+    // `require = true` — demand abstention rather than conditioning on tau <= cap.
+    let cert = certify_uncensored_coupled_burnin(
+        &target, &pi0, 0.25, 8, vec![1.0; 4], 1, 4, 2, 123, true,
+    );
+    eprintln!("coupled guard: {cert:?}");
+    assert!(!cert.certified);
+    assert_eq!(cert.tv_upper, 1.0);
+    assert!(cert.abstain);
+    assert_eq!(cert.burn_in, None);
+    assert!(cert.n_censored > 0, "expected censored pairs: {cert:?}");
+
+    // Without the requirement there is still no certificate (and no abstention flag).
+    let cert2 = certify_uncensored_coupled_burnin(
+        &target, &pi0, 0.25, 8, vec![1.0; 4], 1, 4, 2, 123, false,
+    );
+    assert!(!cert2.certified);
+    assert_eq!(cert2.tv_upper, 1.0);
+    assert!(!cert2.abstain);
+}

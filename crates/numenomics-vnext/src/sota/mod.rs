@@ -15,6 +15,7 @@ pub mod cgtt;
 pub mod discover;
 pub mod harmonic_window;
 pub mod multichart_tail;
+pub mod plan;
 
 pub use cgtt::{CgttChild, CgttTarget, MultiDriverCgtt};
 pub use discover::{DiscoveryConfig, DiscoveryReport, discover_conditional_subspace};
@@ -25,4 +26,9 @@ pub use harmonic_window::{
 pub use multichart_tail::{
     BridgeBuildConfig, BridgeChart, BridgeRun, BridgeRunConfig, BridgeState,
     MultiChartResidualBridge, RadialF2, RadialProfile,
+};
+pub use plan::{
+    BudgetedTarget, CoupledBurnInCertification, Deadline, EvalBudget, LatentGeometry, PlanKernel,
+    SotaDiagnostics, SotaKernel, SotaPlan, SotaRunConfig, SotaRunOutput, Stopwatch,
+    certify_uncensored_coupled_burnin, fit_sota_plan, run_sota,
 };

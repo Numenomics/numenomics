@@ -20,8 +20,13 @@ numenomics-sbi = { path = "../numenomics-sbi", features = ["parallel"] }
 numenomics-vnext = { path = "../numenomics-vnext" }
 numenomics-gpu = { path = "../numenomics-gpu" }
 numenomics-stan = { path = "../numenomics-stan" }
+cascade-next = { path = "../cascade-next" }
 serde.workspace = true
 serde_json.workspace = true
+
+[[bin]]
+name = "numenomics-worker"
+path = "src/bin/numenomics-worker.rs"
 
 [dev-dependencies]
 rayon.workspace = true

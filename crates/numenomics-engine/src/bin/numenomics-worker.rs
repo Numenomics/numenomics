@@ -1,0 +1,925 @@
+use std::env;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process;
+use std::sync::{Arc, Mutex};
+
+use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
+use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
+use numenomics_engine::vnext::sota::{run_sota, SotaKernel, SotaRunConfig, SotaRunOutput};
+use numenomics_engine::vnext::target::{SyncOracleTarget, Target};
+use numenomics_vnext::{HardwareProfile, ModelInput, UserContract, infer as infer_vnext};
+use serde::Deserialize;
+
+const TAG_HANDSHAKE_READY: u8 = 2;
+const TAG_WORKER_CONFINED: u8 = 3;
+const TAG_CMD_APPROXIMATE: u8 = 6;
+const TAG_CMD_APPROXIMATE_V2: u8 = 7;
+const TAG_OP_DENSITY: u8 = 10;
+const TAG_OP_GRAD: u8 = 11;
+const TAG_OP_DENSITY_BATCH: u8 = 14;
+const TAG_OP_GRAD_BATCH: u8 = 15;
+const TAG_VAL_DENSITY: u8 = 20;
+const TAG_VAL_GRAD: u8 = 21;
+const TAG_VAL_DENSITY_BATCH: u8 = 24;
+const TAG_VAL_GRAD_BATCH: u8 = 25;
+const TAG_RESP_ERR: u8 = 31;
+const TAG_RESP_APPROX_BIN: u8 = 33;
+const TAG_RESP_APPROX_V2_BIN: u8 = 34;
+const TAG_ERR_BUDGET: u8 = 40;
+
+const APPROX_V2_FLAG_HAS_LOG_WEIGHTS: u32 = 1 << 0;
+const APPROX_V2_FLAG_ABSTAIN: u32 = 1 << 1;
+const APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON: u32 = 1 << 2;
+
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct WorkerConfig {
+    arm: Option<String>,
+    n_chains: Option<usize>,
+    warmup_frac: Option<f64>,
+    require_coupled_burnin: Option<bool>,
+    parallel_chains: Option<bool>,
+    enable_cgtt: Option<bool>,
+    force_kernel: Option<SotaKernel>,
+    scalar_gradients: Option<bool>,
+}
+
+#[derive(Debug)]
+enum WireError {
+    PeerClosed,
+    Truncated(String),
+    FrameTooLarge(String),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for WireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WireError::PeerClosed => write!(f, "peer closed"),
+            WireError::Truncated(s) => write!(f, "truncated: {s}"),
+            WireError::FrameTooLarge(s) => write!(f, "frame too large: {s}"),
+            WireError::Io(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for WireError {}
+
+fn send_all(stream: &mut UnixStream, data: &[u8]) -> Result<(), WireError> {
+    let mut off = 0;
+    while off < data.len() {
+        match stream.write(&data[off..]) {
+            Ok(0) => return Err(WireError::PeerClosed),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(WireError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn recv_exact(stream: &mut UnixStream, buf: &mut [u8]) -> Result<(), WireError> {
+    let mut got = 0;
+    while got < buf.len() {
+        match stream.read(&mut buf[got..]) {
+            Ok(0) => {
+                if got == 0 {
+                    return Err(WireError::PeerClosed);
+                }
+                return Err(WireError::Truncated(format!("peer closed after {got} of {} bytes", buf.len())));
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(WireError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn send_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> Result<(), WireError> {
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge(format!("{}", payload.len())));
+    }
+    let mut hdr = [0u8; 5];
+    hdr[0] = tag;
+    hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    if payload.len() <= 65536 {
+        let mut msg = Vec::with_capacity(5 + payload.len());
+        msg.extend_from_slice(&hdr);
+        msg.extend_from_slice(payload);
+        send_all(stream, &msg)
+    } else {
+        send_all(stream, &hdr)?;
+        send_all(stream, payload)
+    }
+}
+
+fn tag_limit(tag: u8) -> usize {
+    match tag {
+        TAG_RESP_APPROX_BIN | TAG_RESP_APPROX_V2_BIN => MAX_FRAME_BYTES,
+        TAG_VAL_GRAD_BATCH => 2 * MAX_CONTROL_FRAME_BYTES,
+        _ => MAX_CONTROL_FRAME_BYTES,
+    }
+}
+
+fn recv_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), WireError> {
+    let mut first = [0u8; 1];
+    recv_exact(stream, &mut first)?;
+    let tag = first[0];
+    let mut len_bytes = [0u8; 4];
+    recv_exact(stream, &mut len_bytes).map_err(|e| match e {
+        WireError::PeerClosed => WireError::Truncated("eof in frame length".to_string()),
+        other => other,
+    })?;
+    let length = u32::from_le_bytes(len_bytes) as usize;
+    let limit = tag_limit(tag);
+    if length > limit {
+        return Err(WireError::FrameTooLarge(format!("tag {tag} announces {length} bytes over {limit}")));
+    }
+    let mut payload = vec![0u8; length];
+    if length > 0 {
+        recv_exact(stream, &mut payload).map_err(|e| match e {
+            WireError::PeerClosed => WireError::Truncated("eof in frame payload".to_string()),
+            other => other,
+        })?;
+    }
+    Ok((tag, payload))
+}
+
+fn bytes_from_f64_slice(xs: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(xs.len() * 8);
+    for &x in xs {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn f64_slice_from_bytes(bytes: &[u8]) -> Vec<f64> {
+    bytes
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+struct BrokerOracle {
+    scalar_gradients: bool,
+    dim: usize,
+    socket: Mutex<UnixStream>,
+}
+
+impl BrokerOracle {
+    fn new(dim: usize, scalar_gradients: bool, socket: UnixStream) -> Self {
+        Self {
+            scalar_gradients,
+            dim,
+            socket: Mutex::new(socket),
+        }
+    }
+
+    fn query(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if !x.iter().all(|v| v.is_finite()) {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        let (op, expected) = if grad.is_empty() {
+            (TAG_OP_DENSITY, TAG_VAL_DENSITY)
+        } else {
+            (TAG_OP_GRAD, TAG_VAL_GRAD)
+        };
+        let values = self.exchange(op, expected, x, 1 + grad.len());
+        if values.len() != 1 + grad.len() {
+            self.fail("invalid oracle response");
+        }
+        if !grad.is_empty() {
+            grad.copy_from_slice(&values[1..]);
+        }
+        values[0]
+    }
+
+    fn exchange(&self, op: u8, expected: u8, x: &[f64], size: usize) -> Vec<f64> {
+        let mut socket = self.socket.lock().expect("broker socket lock");
+        send_frame(&mut socket, op, &bytes_from_f64_slice(x)).expect("send query");
+        let (tag, payload) = recv_frame(&mut socket).expect("read reply");
+        if tag != expected || payload.len() != 8 * size {
+            let reason = if tag == TAG_ERR_BUDGET {
+                "oracle budget exhausted"
+            } else {
+                "invalid oracle response"
+            };
+            let _ = send_frame(&mut socket, TAG_RESP_ERR, reason.as_bytes());
+            process::exit(1);
+        }
+        f64_slice_from_bytes(&payload)
+    }
+
+    fn fail(&self, reason: &str) -> ! {
+        if let Ok(mut socket) = self.socket.lock() {
+            let _ = send_frame(&mut socket, TAG_RESP_ERR, reason.as_bytes());
+        }
+        process::exit(1);
+    }
+
+    fn send_result_frame(&self, tag: u8, payload: &[u8]) -> Result<(), WireError> {
+        let mut socket = self.socket.lock().expect("broker socket lock");
+        send_frame(&mut socket, tag, payload)?;
+        let _ = recv_frame(&mut socket);
+        Ok(())
+    }
+}
+
+impl Target for BrokerOracle {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        self.query(x, &mut [])
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.query(x, grad)
+    }
+}
+
+impl cascade_next::Density for BrokerOracle {
+    fn evaluate(&self, x: &[f64], gradient: Option<&mut [f64]>) -> f64 {
+        match gradient {
+            Some(g) => self.query(x, g),
+            None => self.query(x, &mut []),
+        }
+    }
+
+    fn gradients(&self, rows: &[Vec<f64>]) -> Vec<(f64, Vec<f64>)> {
+        if rows.is_empty() || self.scalar_gradients {
+            return rows
+                .iter()
+                .map(|x| {
+                    let mut grad = vec![0.0; self.dim];
+                    let lp = self.query(x, &mut grad);
+                    (lp, grad)
+                })
+                .collect();
+        }
+        let n = rows.len();
+        let flat: Vec<f64> = rows.iter().flat_map(|r| r.iter().copied()).collect();
+        let reply = self.exchange(TAG_OP_GRAD_BATCH, TAG_VAL_GRAD_BATCH, &flat, n * (1 + self.dim));
+        let (values, gradients) = reply.split_at(n);
+        values
+            .iter()
+            .copied()
+            .zip(gradients.chunks_exact(self.dim).map(<[f64]>::to_vec))
+            .collect()
+    }
+
+    fn log_densities(&self, rows: &[Vec<f64>]) -> Vec<f64> {
+        if rows.is_empty() || self.scalar_gradients || env::var_os("CASCADE_SCALAR").is_some() {
+            return rows.iter().map(|x| self.query(x, &mut [])).collect();
+        }
+        let flat: Vec<f64> = rows.iter().flat_map(|r| r.iter().copied()).collect();
+        self.exchange(TAG_OP_DENSITY_BATCH, TAG_VAL_DENSITY_BATCH, &flat, rows.len())
+    }
+}
+fn encode_approx_v1(draws: &[Vec<f64>], dim: usize, limit: usize) -> Result<Vec<u8>, String> {
+    let n = draws.len().min(limit);
+    if n < 2 {
+        return Err("need at least 2 draws".to_string());
+    }
+    if draws
+        .iter()
+        .any(|r| r.len() != dim || !r.iter().all(|x| x.is_finite()))
+    {
+        return Err("invalid draws".to_string());
+    }
+    let mut payload = Vec::with_capacity(12 + n * dim * 8);
+    payload.extend_from_slice(&(n as u32).to_le_bytes());
+    payload.extend_from_slice(&(dim as u32).to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes()); // has_lw = 0
+    for i in 0..n {
+        let row = if n == 1 { 0 } else { i * (draws.len() - 1) / (n - 1) };
+        payload.extend_from_slice(&bytes_from_f64_slice(&draws[row]));
+    }
+    Ok(payload)
+}
+
+fn encode_approx_v1_flat(flat: &[f64], n_total: usize, dim: usize, limit: usize) -> Result<Vec<u8>, String> {
+    if n_total < 2 {
+        return Err("need at least 2 draws".to_string());
+    }
+    if flat.len() != n_total * dim {
+        return Err("flat draw length mismatch".to_string());
+    }
+    if !flat.iter().all(|x| x.is_finite()) {
+        return Err("non-finite draws".to_string());
+    }
+    let n = n_total.min(limit);
+    if n < 2 {
+        return Err("need at least 2 draws".to_string());
+    }
+    let mut payload = Vec::with_capacity(12 + n * dim * 8);
+    payload.extend_from_slice(&(n as u32).to_le_bytes());
+    payload.extend_from_slice(&(dim as u32).to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    for i in 0..n {
+        let row = if n == 1 { 0 } else { i * (n_total - 1) / (n - 1) };
+        let start = row * dim;
+        payload.extend_from_slice(&bytes_from_f64_slice(&flat[start..start + dim]));
+    }
+    Ok(payload)
+}
+
+fn encode_v2_non_abstain(out: &SotaRunOutput, dim: usize) -> Result<Vec<u8>, String> {
+    let n_chains = out.n_chains() as u32;
+    let draws_per_chain = out.draws_per_chain() as u32;
+    if n_chains == 0 || draws_per_chain == 0 {
+        return Err("non-abstain v2 requires non-empty chains".to_string());
+    }
+    let draws = out.flat_draws();
+    let expected = (n_chains as usize)
+        .checked_mul(draws_per_chain as usize)
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or_else(|| "draw count overflow".to_string())?;
+    if draws.len() != expected {
+        return Err(format!("flat draw length {} != {}", draws.len(), expected));
+    }
+    let mut flags = APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON;
+    if out.log_weights.is_some() {
+        flags |= APPROX_V2_FLAG_HAS_LOG_WEIGHTS;
+    }
+    let diag_json = serde_json::to_string(&out.diagnostics).map_err(|e| e.to_string())?;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&n_chains.to_le_bytes());
+    payload.extend_from_slice(&draws_per_chain.to_le_bytes());
+    payload.extend_from_slice(&(dim as u32).to_le_bytes());
+    payload.extend_from_slice(&flags.to_le_bytes());
+    for v in &draws {
+        payload.extend_from_slice(&v.to_le_bytes());
+    }
+    if let Some(lw) = &out.log_weights {
+        let expected_lw = (n_chains as usize) * (draws_per_chain as usize);
+        if lw.len() != expected_lw {
+            return Err(format!("log_weights length {} != {}", lw.len(), expected_lw));
+        }
+        for v in lw {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    payload.extend_from_slice(&(diag_json.len() as u32).to_le_bytes());
+    payload.extend_from_slice(diag_json.as_bytes());
+    Ok(payload)
+}
+
+fn encode_v2_abstain(reason: &str, diagnostics: &impl serde::Serialize) -> Result<Vec<u8>, String> {
+    let diag_json = serde_json::to_string(diagnostics).map_err(|e| e.to_string())?;
+    let flags = APPROX_V2_FLAG_ABSTAIN | APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&flags.to_le_bytes());
+    payload.extend_from_slice(&(reason.len() as u32).to_le_bytes());
+    payload.extend_from_slice(reason.as_bytes());
+    payload.extend_from_slice(&(diag_json.len() as u32).to_le_bytes());
+    payload.extend_from_slice(diag_json.as_bytes());
+    Ok(payload)
+}
+fn usage() -> String {
+    "usage: numenomics-worker shell-audit <affine|shell|cloud> <seed> <dim>\n\
+     | numenomics-worker --broker-fd <fd> --dim <dim> [--arm <arm>] [--config <path.json>] [--scalar-gradients] [--threads <k>]\n\
+     | numenomics-worker <fd> <dim> [--scalar-gradients] [--arm <arm>] [--config <path.json>] [--threads <k>]\n\
+     | numenomics-worker --bridgestan-so <path.so> [--data <data.json>] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--config <path.json>] --out <out_v2.bin>"
+        .to_string()
+}
+
+fn parse_u64(s: &str, name: &str) -> Result<u64, String> {
+    s.parse::<u64>().map_err(|_| format!("invalid {name}: {s}"))
+}
+fn parse_usize(s: &str, name: &str) -> Result<usize, String> {
+    s.parse::<usize>().map_err(|_| format!("invalid {name}: {s}"))
+}
+fn parse_i32(s: &str, name: &str) -> Result<i32, String> {
+    s.parse::<i32>().map_err(|_| format!("invalid {name}: {s}"))
+}
+fn parse_f64(s: &str, name: &str) -> Result<f64, String> {
+    s.parse::<f64>().map_err(|_| format!("invalid {name}: {s}"))
+}
+
+#[derive(Default)]
+struct Args {
+    shell_audit: bool,
+    shell_arm: Option<String>,
+    shell_seed: Option<u64>,
+    shell_dim: Option<usize>,
+
+    broker_fd: Option<i32>,
+    dim: Option<usize>,
+    arm: Option<String>,
+    config: Option<PathBuf>,
+    scalar_gradients: bool,
+    threads: Option<usize>,
+
+    bridgestan_so: Option<PathBuf>,
+    data: Option<String>,
+    max_draws: Option<u64>,
+    max_evals: Option<u64>,
+    max_seconds: Option<f64>,
+    seed: Option<u64>,
+    n_chains: Option<usize>,
+    out: Option<PathBuf>,
+}
+
+fn parse_args(argv: &[String]) -> Result<Args, String> {
+    if argv.is_empty() {
+        return Err(usage());
+    }
+    if argv[0] == "shell-audit" {
+        // Mode C: shell-audit <affine|shell|cloud> <seed> <dim>
+        if argv.len() != 4 {
+            return Err("usage: numenomics-worker shell-audit <affine|shell|cloud> <seed> <dim>".to_string());
+        }
+        return Ok(Args {
+            shell_audit: true,
+            shell_arm: Some(argv[1].clone()),
+            shell_seed: Some(parse_u64(&argv[2], "seed")?),
+            shell_dim: Some(parse_usize(&argv[3], "dim")?),
+            ..Args::default()
+        });
+    }
+
+    let mut out = Args::default();
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--broker-fd" => { i += 1; out.broker_fd = Some(parse_i32(argv.get(i).ok_or("--broker-fd needs value")?, "broker-fd")?); }
+            "--dim" => { i += 1; out.dim = Some(parse_usize(argv.get(i).ok_or("--dim needs value")?, "dim")?); }
+            "--arm" => { i += 1; out.arm = Some(argv.get(i).ok_or("--arm needs value")?.clone()); }
+            "--config" => { i += 1; out.config = Some(PathBuf::from(argv.get(i).ok_or("--config needs value")?)); }
+            "--scalar-gradients" => { out.scalar_gradients = true; }
+            "--threads" => { i += 1; out.threads = Some(parse_usize(argv.get(i).ok_or("--threads needs value")?, "threads")?); }
+            "--bridgestan-so" => { i += 1; out.bridgestan_so = Some(PathBuf::from(argv.get(i).ok_or("--bridgestan-so needs value")?)); }
+            "--data" => { i += 1; out.data = Some(argv.get(i).ok_or("--data needs value")?.clone()); }
+            "--max-draws" => { i += 1; out.max_draws = Some(parse_u64(argv.get(i).ok_or("--max-draws needs value")?, "max-draws")?); }
+            "--max-evals" => { i += 1; out.max_evals = Some(parse_u64(argv.get(i).ok_or("--max-evals needs value")?, "max-evals")?); }
+            "--max-seconds" => { i += 1; out.max_seconds = Some(parse_f64(argv.get(i).ok_or("--max-seconds needs value")?, "max-seconds")?); }
+            "--seed" => { i += 1; out.seed = Some(parse_u64(argv.get(i).ok_or("--seed needs value")?, "seed")?); }
+            "--n-chains" => { i += 1; out.n_chains = Some(parse_usize(argv.get(i).ok_or("--n-chains needs value")?, "n-chains")?); }
+            "--out" => { i += 1; out.out = Some(PathBuf::from(argv.get(i).ok_or("--out needs value")?)); }
+            s if s.starts_with("--") => return Err(format!("unknown flag: {s}")),
+            s => positional.push(s.to_string()),
+        }
+        i += 1;
+    }
+
+    // Positional legacy broker syntax: <fd> <dim> [--scalar-gradients] [--arm <arm>] [--config <path.json>] [--threads <k>]
+    if out.bridgestan_so.is_none() && out.broker_fd.is_none() && positional.len() >= 2 {
+        // If the two positionals look like fd and dim, treat as legacy.
+        if let (Ok(fd), Ok(dim)) = (positional[0].parse::<i32>(), positional[1].parse::<usize>()) {
+            out.broker_fd = Some(fd);
+            out.dim = Some(dim);
+            // any extra positionals are ignored? shouldn't happen
+        }
+    }
+
+    // Also support "--dim" given with positional fd only (mixed forms)
+    if out.bridgestan_so.is_none() && out.broker_fd.is_none() && positional.len() == 1 {
+        if let Ok(fd) = positional[0].parse::<i32>() {
+            out.broker_fd = Some(fd);
+        }
+    }
+
+    Ok(out)
+}
+
+fn load_config(path: &Option<PathBuf>) -> Result<WorkerConfig, String> {
+    let Some(path) = path else { return Ok(WorkerConfig::default()); };
+    let bytes = fs::read(path).map_err(|e| format!("read config {}: {e}", path.display()))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("parse config {}: {e}", path.display()))
+}
+fn run_shell_audit(arm: &str, seed: u64, dim: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let arm = match arm {
+        "affine" => cascade_next::ShellFit::Affine,
+        "shell" => cascade_next::ShellFit::Conditional,
+        "cloud" => cascade_next::ShellFit::Cloud,
+        _ => return Err("unknown fit".into()),
+    };
+    if !(1..=128).contains(&dim) {
+        return Err("invalid dimension".into());
+    }
+    let mut input = Vec::new();
+    io::stdin().read_to_end(&mut input)?;
+    if !input.len().is_multiple_of(8 * dim) {
+        return Err("partial row".into());
+    }
+    let pilot: Vec<Vec<f64>> = input
+        .chunks_exact(8 * dim)
+        .map(|row| {
+            row.chunks_exact(8)
+                .map(|v| f64::from_le_bytes(v.try_into().expect("chunk")))
+                .collect()
+        })
+        .collect();
+    let plan = cascade_next::shell_plan(&pilot, seed, arm).map_err(|_| "invalid pilot")?;
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    for x in [plan.slope, plan.curvature]
+        .iter()
+        .chain(&plan.mean)
+        .chain(&plan.covariance)
+    {
+        out.write_all(&x.to_le_bytes())?;
+    }
+    for (i, row) in plan.proposals.iter().enumerate() {
+        for x in row.iter().chain([&plan.scores[i], &plan.log_uniforms[i]]) {
+            out.write_all(&x.to_le_bytes())?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+fn selected_arm(args: &Args, cfg: &WorkerConfig) -> String {
+    args.arm
+        .clone()
+        .or_else(|| cfg.arm.clone())
+        .unwrap_or_else(|| "sota".to_string())
+}
+
+fn is_legacy_cascade_arm(arm: &str) -> bool {
+    matches!(
+        arm,
+        "v03"
+            | "refresh"
+            | "transport"
+            | "grid"
+            | "mixture"
+            | "guarded"
+            | "ensemble"
+            | "uncoupled"
+            | "ranked"
+            | "local_tails"
+            | "random_ray"
+            | "guided"
+            | "coordinate"
+            | "radii"
+            | "balanced"
+            | "robust"
+            | "pooled"
+            | "separate"
+            | "four"
+            | "affine"
+            | "shell"
+            | "cloud"
+            | "identity"
+            | "linear"
+            | "quadratic"
+            | "oblique"
+            | "warp"
+    )
+}
+
+fn run_legacy_arm(
+    oracle: &Arc<BrokerOracle>,
+    dim: usize,
+    limit: usize,
+    max_evals: usize,
+    seed: u64,
+    arm: &str,
+) -> Result<Vec<u8>, String> {
+    let encode = |draws: &[Vec<f64>]| encode_approx_v1(draws, dim, limit);
+
+    match arm {
+        "shell" => cascade_next::sample_shell(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::ShellFit::Conditional)
+            .map_err(|_| "shell trajectory failed".to_string())
+            .and_then(|draws| encode(&draws)),
+        "affine" => cascade_next::sample_shell(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::ShellFit::Affine)
+            .map_err(|_| "shell trajectory failed".to_string())
+            .and_then(|draws| encode(&draws)),
+        "cloud" => cascade_next::sample_shell(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::ShellFit::Cloud)
+            .map_err(|_| "shell trajectory failed".to_string())
+            .and_then(|draws| encode(&draws)),
+
+        "coordinate" => cascade_next::sample_slices(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::SliceSearch::Coordinate)
+            .map_err(|_| "slice trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "oblique" => cascade_next::sample_slices(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::SliceSearch::Oblique)
+            .map_err(|_| "slice trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+
+        "four" => cascade_next::sample_hmc(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Adaptation::Four)
+            .map_err(|_| "HMC trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "linear" => cascade_next::sample_hmc(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Adaptation::Linear)
+            .map_err(|_| "HMC trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "pooled" => cascade_next::sample_hmc(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Adaptation::Pooled)
+            .map_err(|_| "HMC trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "separate" => cascade_next::sample_hmc(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Adaptation::Separate)
+            .map_err(|_| "HMC trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "warp" => cascade_next::sample_hmc(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Adaptation::Warp)
+            .map_err(|_| "HMC trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+
+        "balanced" => cascade_next::sample_scatter(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Scatter::Balanced)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "radii" => cascade_next::sample_scatter(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Scatter::Radii)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "robust" => cascade_next::sample_scatter(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Scatter::Robust)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+
+        "guided" => cascade_next::sample_search(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Search::Guided)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "random_ray" => cascade_next::sample_search(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Search::Random)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+
+        "local_tails" => cascade_next::sample_local_tails(oracle.as_ref(), dim, limit, max_evals, seed)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "ranked" => cascade_next::sample_ranked(oracle.as_ref(), dim, limit, max_evals, seed)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "uncoupled" => cascade_next::sample_uncoupled(oracle.as_ref(), dim, limit, max_evals, seed)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "ensemble" => cascade_next::sample_ensemble(oracle.as_ref(), dim, limit, max_evals, seed)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "guarded" => cascade_next::sample_guarded(oracle.as_ref(), dim, limit, max_evals, seed)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "mixture" => cascade_next::sample_mixture(oracle.as_ref(), dim, limit, max_evals, seed)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "grid" => cascade_next::sample_grid(oracle.as_ref(), dim, limit, max_evals, seed)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "transport" => cascade_next::sample_transport(oracle.as_ref(), dim, limit, max_evals, seed)
+            .map_err(|_| "transport trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+
+        "refresh" => cascade_next::sample_refresh(oracle.as_ref(), dim, limit, max_evals, seed)
+            .map_err(|_| "refresh trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+
+        "identity" => cascade_next::sample(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Coordinates::Identity)
+            .map_err(|_| "vNext trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+        "quadratic" => cascade_next::sample(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Coordinates::LocalQuadratic)
+            .map_err(|_| "vNext trajectory failed".to_string())
+            .and_then(|chain| encode(&chain.draws)),
+
+        "v03" => {
+            let target: Arc<dyn Target> = oracle.clone();
+            let model = ModelInput::Opaque(target);
+            let hw = HardwareProfile::multicore(1e-5, 1, 16, 1 << 16);
+            let contract = UserContract {
+                budget_evals: max_evals,
+                seed,
+                ..UserContract::default()
+            };
+            let outcome = infer_vnext(&model, &hw, &contract);
+            match outcome {
+                Ok(out) if out.is_completed() => encode(&out.result().draws),
+                Ok(_) => Err("incomplete Cascade inference".to_string()),
+                Err(_) => Err("Cascade inference error".to_string()),
+            }
+        }
+        _ => Err(format!("unknown legacy arm: {arm}")),
+    }
+}
+fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let fd = args.broker_fd.ok_or("missing broker fd")?;
+    let dim = args.dim.ok_or("missing dim")?;
+    if fd < 3 || dim == 0 {
+        return Err("invalid broker arguments".into());
+    }
+    let cfg = load_config(&args.config)?;
+    let scalar_gradients = args.scalar_gradients
+        || cfg.scalar_gradients.unwrap_or(false)
+        || env::var_os("CASCADE_SCALAR").is_some();
+    let arm = selected_arm(&args, &cfg);
+
+    // SAFETY: broker passes a dedicated inherited Unix socket to this process.
+    let mut socket = unsafe { UnixStream::from_raw_fd(fd) };
+
+    if env::var("APIN_PRECONFINED").as_deref() != Ok("1") {
+        send_frame(
+            &mut socket,
+            TAG_WORKER_CONFINED,
+            br#"{"active":false,"native":true}"#,
+        )?;
+    }
+    let ready_payload = if scalar_gradients || env::var_os("CASCADE_SCALAR").is_some() {
+        br#"{"requires":["grad"]}"#.as_slice()
+    } else {
+        br#"{"requires":["grad","grad_batch"]}"#.as_slice()
+    };
+    send_frame(&mut socket, TAG_HANDSHAKE_READY, ready_payload)?;
+
+    let (tag, cmd) = recv_frame(&mut socket)?;
+    let oracle = Arc::new(BrokerOracle::new(dim, scalar_gradients, socket));
+
+    match tag {
+        TAG_CMD_APPROXIMATE => {
+            if cmd.len() != 32 {
+                let _ = oracle.send_result_frame(TAG_RESP_ERR, b"expected 32-byte approximate command");
+                return Ok(());
+            }
+            let max_draws = u64::from_le_bytes(cmd[0..8].try_into().unwrap());
+            let max_evaluations = u64::from_le_bytes(cmd[8..16].try_into().unwrap());
+            let max_seconds = f64::from_le_bytes(cmd[16..24].try_into().unwrap());
+            let seed = u64::from_le_bytes(cmd[24..32].try_into().unwrap());
+
+            if arm == "sota" {
+                let n_chains = cfg.n_chains.unwrap_or(4).max(1);
+                let draws_per_chain = (max_draws as usize).div_ceil(n_chains).max(2);
+                let sota_cfg = SotaRunConfig {
+                    max_evals: (max_evaluations as usize).saturating_sub(8).max(1),
+                    max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
+                        .then_some((max_seconds * 0.96).max(0.05)),
+                    n_chains,
+                    draws_per_chain,
+                    warmup_frac: cfg.warmup_frac.unwrap_or(0.25),
+                    seed,
+                    require_coupled_burnin: cfg.require_coupled_burnin.unwrap_or(false),
+                    parallel_chains: false,
+                    enable_cgtt: cfg.enable_cgtt.unwrap_or(true),
+                    force_kernel: cfg.force_kernel,
+                };
+                let out = run_sota(oracle.as_ref(), &sota_cfg);
+                let total = out.n_chains() * out.draws_per_chain();
+                if out.abstained || total < 2 {
+                    let reason = out
+                        .abstain_reason
+                        .clone()
+                        .unwrap_or_else(|| "sota abstained".to_string());
+                    oracle.send_result_frame(TAG_RESP_ERR, reason.as_bytes())?;
+                    return Ok(());
+                }
+                let flat = out.flat_draws();
+                let payload = encode_approx_v1_flat(&flat, total, dim, max_draws as usize)
+                    .map_err(|e| io::Error::other(e))?;
+                oracle.send_result_frame(TAG_RESP_APPROX_BIN, &payload)?;
+                return Ok(());
+            }
+
+            if !is_legacy_cascade_arm(&arm) {
+                oracle.send_result_frame(TAG_RESP_ERR, format!("unknown arm: {arm}").as_bytes())?;
+                return Ok(());
+            }
+
+            let limit = usize::try_from(max_draws).unwrap_or(usize::MAX);
+            let budget = usize::try_from(max_evaluations).unwrap_or(usize::MAX);
+            match run_legacy_arm(&oracle, dim, limit, budget, seed, &arm) {
+                Ok(payload) => {
+                    oracle.send_result_frame(TAG_RESP_APPROX_BIN, &payload)?;
+                }
+                Err(msg) => {
+                    oracle.send_result_frame(TAG_RESP_ERR, msg.as_bytes())?;
+                }
+            }
+            Ok(())
+        }
+        TAG_CMD_APPROXIMATE_V2 => {
+            if cmd.len() != 40 {
+                let _ = oracle.send_result_frame(TAG_RESP_ERR, b"expected 40-byte approximate v2 command");
+                return Ok(());
+            }
+            let max_draws = u64::from_le_bytes(cmd[0..8].try_into().unwrap());
+            let max_evaluations = u64::from_le_bytes(cmd[8..16].try_into().unwrap());
+            let max_seconds = f64::from_le_bytes(cmd[16..24].try_into().unwrap());
+            let seed = u64::from_le_bytes(cmd[24..32].try_into().unwrap());
+            let cmd_n_chains = u32::from_le_bytes(cmd[32..36].try_into().unwrap());
+            let _flags = u32::from_le_bytes(cmd[36..40].try_into().unwrap());
+
+            let n_chains = cfg.n_chains.unwrap_or((cmd_n_chains as usize).max(1)).max(1);
+            let draws_per_chain = (max_draws as usize).max(2);
+            let sota_cfg = SotaRunConfig {
+                max_evals: (max_evaluations as usize).saturating_sub(8).max(1),
+                max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
+                    .then_some((max_seconds * 0.96).max(0.05)),
+                n_chains,
+                draws_per_chain,
+                warmup_frac: cfg.warmup_frac.unwrap_or(0.25),
+                seed,
+                require_coupled_burnin: cfg.require_coupled_burnin.unwrap_or(false),
+                parallel_chains: false,
+                enable_cgtt: cfg.enable_cgtt.unwrap_or(true),
+                force_kernel: cfg.force_kernel,
+            };
+            let out = run_sota(oracle.as_ref(), &sota_cfg);
+            let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
+                let reason = out
+                    .abstain_reason
+                    .clone()
+                    .unwrap_or_else(|| "sota abstained".to_string());
+                encode_v2_abstain(&reason, &out.diagnostics).map_err(|e| io::Error::other(e))?
+            } else {
+                encode_v2_non_abstain(&out, dim).map_err(|e| io::Error::other(e))?
+            };
+            oracle.send_result_frame(TAG_RESP_APPROX_V2_BIN, &payload)?;
+            Ok(())
+        }
+        _ => {
+            let _ = oracle.send_result_frame(TAG_RESP_ERR, b"expected approximate command");
+            Ok(())
+        }
+    }
+}
+fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let so = args.bridgestan_so.ok_or("missing --bridgestan-so")?;
+    let max_draws = args.max_draws.ok_or("missing --max-draws")? as usize;
+    let max_evals = args.max_evals.ok_or("missing --max-evals")? as usize;
+    let out_path = args.out.ok_or("missing --out")?;
+    let cfg_file = load_config(&args.config)?;
+    let seed = args.seed.unwrap_or(0);
+    let n_chains = args.n_chains.or(cfg_file.n_chains).unwrap_or(4).max(1);
+
+    let mut bs_cfg = BridgeStanConfig::new(so);
+    if let Some(data) = args.data {
+        bs_cfg = bs_cfg.with_data_json(data);
+    }
+    // Use seed for both construction and gq base deterministically.
+    bs_cfg = bs_cfg.with_model_construction_seed(seed as u32);
+    bs_cfg = bs_cfg.with_gq_seed(seed as u32);
+    bs_cfg = bs_cfg.with_non_threaded_policy(NonThreadedPolicy::ProcessGlobalLock);
+
+    let oracle = BridgeStanOracle::open(bs_cfg).map_err(|e| io::Error::other(e.to_string()))?;
+    let desc = oracle.descriptor();
+    let thread_safe = desc.affinity == ExecutionAffinity::ConcurrentWorkers;
+    let parallel_chains = match args.threads {
+        Some(1) => false,
+        Some(k) if k > 1 => thread_safe,
+        Some(_) => false,
+        None => thread_safe,
+    };
+
+    let sota_cfg = SotaRunConfig {
+        max_evals: max_evals.saturating_sub(8).max(1),
+        max_seconds: args.max_seconds.and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
+        n_chains,
+        draws_per_chain: max_draws.max(2),
+        warmup_frac: cfg_file.warmup_frac.unwrap_or(0.25),
+        seed,
+        require_coupled_burnin: cfg_file.require_coupled_burnin.unwrap_or(false),
+        parallel_chains,
+        enable_cgtt: cfg_file.enable_cgtt.unwrap_or(true),
+        force_kernel: cfg_file.force_kernel,
+    };
+
+    let target = SyncOracleTarget::new(oracle);
+    let out = run_sota(&target, &sota_cfg);
+
+    let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
+        let reason = out
+            .abstain_reason
+            .clone()
+            .unwrap_or_else(|| "sota abstained".to_string());
+        encode_v2_abstain(&reason, &out.diagnostics).map_err(|e| io::Error::other(e))?
+    } else {
+        let dim = target.dim();
+        encode_v2_non_abstain(&out, dim).map_err(|e| io::Error::other(e))?
+    };
+
+    fs::write(&out_path, &payload)?;
+    let sidecar = PathBuf::from(format!("{}.json", out_path.display()));
+    let pretty = serde_json::to_string_pretty(&out.diagnostics)?;
+    fs::write(sidecar, pretty)?;
+    Ok(())
+}
+fn main() {
+    let argv: Vec<String> = env::args().skip(1).collect();
+    let args = match parse_args(&argv) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            process::exit(2);
+        }
+    };
+
+    let res: Result<(), Box<dyn std::error::Error>> = if args.shell_audit {
+        let arm = args.shell_arm.as_deref().unwrap_or("");
+        let seed = args.shell_seed.unwrap_or(0);
+        let dim = args.shell_dim.unwrap_or(0);
+        run_shell_audit(arm, seed, dim)
+    } else if args.bridgestan_so.is_some() {
+        run_bridgestan_mode(args)
+    } else if args.broker_fd.is_some() {
+        run_broker_mode(args)
+    } else {
+        Err(usage().into())
+    };
+
+    if let Err(e) = res {
+        eprintln!("numenomics-worker: {e}");
+        process::exit(1);
+    }
+}

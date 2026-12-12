@@ -3776,3 +3776,688 @@ pub fn select_kernel_by_wall_clock(
         VnextKernelChoice::PooledNuts
     }
 }
+
+// ============================================================================
+// 10. Lockstep Batched ROW-MHMC (SoA)
+// ============================================================================
+
+/// Batched SoA target evaluating log-density and gradient for the first `n_active`
+/// particles of a [`SoaParticleBuffer`] in one coalesced call.
+///
+/// `RowMhmcSoa` runs with `n_active == q.n_particles()` at every substep (zero branch
+/// divergence across chains), so a batched GPU oracle sees exactly one call per lockstep
+/// leapfrog substep irrespective of the chains' individual window origins; a host-side
+/// scalar oracle restricts itself to the active prefix (see [`ScalarAsBatchedTarget`]).
+pub trait BatchedSoaTarget: Send + Sync {
+    /// Parameter dimension `d`.
+    fn dim(&self) -> usize;
+
+    /// Evaluate `logp_out[p]` and `grad_out[d, p]` for `p < n_active` at the positions in
+    /// `q`. Entries at `p >= n_active` (if any) are left untouched.
+    fn eval_grad_batch_soa(
+        &self,
+        q: &SoaParticleBuffer,
+        n_active: usize,
+        logp_out: &mut [f64],
+        grad_out: &mut SoaParticleBuffer,
+    );
+}
+
+/// Adapter exposing any scalar [`SoaTarget`] as a [`BatchedSoaTarget`] over the active
+/// prefix `p < n_active` of the SoA buffer.
+#[derive(Clone, Copy, Debug)]
+pub struct ScalarAsBatchedTarget<'a, T: SoaTarget + ?Sized>(pub &'a T);
+
+impl<T: SoaTarget + ?Sized> BatchedSoaTarget for ScalarAsBatchedTarget<'_, T> {
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+
+    fn eval_grad_batch_soa(
+        &self,
+        q: &SoaParticleBuffer,
+        n_active: usize,
+        logp_out: &mut [f64],
+        grad_out: &mut SoaParticleBuffer,
+    ) {
+        let n_active = n_active.min(q.n_particles());
+        if n_active == 0 {
+            return;
+        }
+        if n_active == q.n_particles() {
+            self.0.eval_soa(q, logp_out, grad_out);
+            return;
+        }
+        // Restrict to the active prefix through a temporary SoA buffer: the scalar
+        // `SoaTarget` contract evaluates every particle of the buffer it is given.
+        let d = q.dim();
+        let mut sub = SoaParticleBuffer::new(d, n_active, q.warp_align()).expect("valid SoA shape");
+        let mut sub_grad =
+            SoaParticleBuffer::new(d, n_active, q.warp_align()).expect("valid SoA shape");
+        for coord in 0..d {
+            sub.coord_slice_mut(coord).copy_from_slice(&q.coord_slice(coord)[..n_active]);
+        }
+        self.0.eval_soa(&sub, &mut logp_out[..n_active], &mut sub_grad);
+        for coord in 0..d {
+            grad_out.coord_slice_mut(coord)[..n_active]
+                .copy_from_slice(sub_grad.coord_slice(coord));
+        }
+    }
+}
+
+/// Configuration for [`run_row_mhmc_soa_batched`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RowMhmcSoaConfig {
+    /// Number of ROW-MHMC windows (transitions) per chain.
+    pub n_steps: usize,
+    /// Window length `L >= 2` (states per transition, the incoming state included).
+    pub window_len: usize,
+    /// Leapfrog step size `h > 0`.
+    pub step_size: f64,
+    /// Antithetic strength `eta in [0, 1)` (`0` is plain Boltzmann selection).
+    pub eta: f64,
+    /// Diagonal inverse mass (`len == dim`, all `> 0`; empty defaults to all `1.0`).
+    /// Fresh momenta are drawn `p0_j ~ N(0, M_j)` with `M_j = 1 / inv_mass_diag[j]`.
+    pub inv_mass_diag: Vec<f64>,
+    /// Root `Philox-4x32-10` seed.
+    pub seed: u64,
+    /// Starting step offset for deterministic counter-based RNG substreams.
+    pub step_offset: u64,
+}
+
+impl Default for RowMhmcSoaConfig {
+    fn default() -> Self {
+        Self {
+            n_steps: 100,
+            window_len: 8,
+            step_size: 0.25,
+            eta: 0.5,
+            inv_mass_diag: Vec::new(),
+            seed: 42,
+            step_offset: 0,
+        }
+    }
+}
+
+/// Output of [`run_row_mhmc_soa_batched`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowMhmcSoaOutput {
+    /// Draws `[chain][step][coord]` (`C = q.n_particles()` chains, `n_steps` each).
+    pub chains: Vec<Vec<Vec<f64>>>,
+    /// Fraction of transitions whose selected window state differs from the origin
+    /// (`selected != i0`), pooled over chains and steps (`0` when `n_steps == 0`).
+    pub move_rate: f64,
+    /// Batched oracle calls made: exactly `1 + n_steps * (window_len - 1)`
+    /// (one initial evaluation, then `L - 1` lockstep substeps per window).
+    pub batch_eval_calls: u64,
+}
+
+/// Lockstep batched `ROW-MHMC` over all `C = q.n_particles()` chains at once.
+///
+/// Each chain `c` independently draws momenta `p0 ~ N(0, M)`
+/// (`M_j = 1 / inv_mass_diag[j]`) and a uniform window origin `i0(c) in {0, .., L-1}`
+/// (`L = cfg.window_len`) from its deterministic `(seed, Production, c, step_offset + t)`
+/// substream — zero branch divergence in the oracle: at substep `s = 1, .., L-1` every
+/// chain advances exactly one velocity-Verlet leapfrog step, forward (`+h`) while
+/// `s <= L - 1 - i0(c)` and backward (`-h`, re-seeded from `(q0, p0)` at the switch
+/// substep `s = L - i0(c)`) afterwards. The `L` window states are therefore
+/// `z_{-i0}, .., z_0, .., z_{L-1-i0}` on the orbit through `(q0, p0)`, built with
+/// exactly `L - 1` batched [`BatchedSoaTarget::eval_grad_batch_soa`] calls per window
+/// (`1 + n_steps * (L - 1)` in total, the `1` being the initial position/gradient
+/// evaluation; the selected state's cached gradient is reused by the next window).
+///
+/// Selection matches the scalar `ROW-MHMC` in `numenomics-vnext`: Boltzmann weights
+/// `w_j ∝ exp(-H_j)` over the window (`H_j = -log p(q_j) + 1/2 p_j^T M^-1 p_j`, zero
+/// weight for non-finite states, and a direction whose leapfrog step leaves the support
+/// is dead — later states on that ray are never stored), Boltzmann-centered features
+/// `u_j = (q_j - qbar_w) / max_ell ||q_ell - qbar_w||_2` (`||u_j||_2 <= 1`,
+/// `sum_j w_j u_j = 0`, zero vector for zero-weight states and when the spread vanishes),
+/// and `j ~ P_{i0, .}` with `P_{i0, j} = max(0, w_j (1 - eta u_{i0}^T u_j))` normalized.
+///
+/// `q` is updated in place to the final positions; `p` is overwritten with the physical
+/// momentum of each chain's selected window state (the fresh `p0` when the origin is
+/// re-selected). `p`'s incoming values are ignored (momenta are resampled every window).
+///
+/// # Errors
+/// Returns [`GpuError`] on shape mismatches or invalid configuration (`window_len < 2`,
+/// `step_size <= 0`, `eta` outside `[0, 1)`, or a non-positive / wrong-length
+/// `inv_mass_diag`).
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
+    target: &T,
+    q: &mut SoaParticleBuffer,
+    p: &mut SoaParticleBuffer,
+    cfg: &RowMhmcSoaConfig,
+) -> Result<RowMhmcSoaOutput, GpuError> {
+    let d = target.dim();
+    let n_chains = q.n_particles();
+    if d == 0 || q.dim() != d || p.dim() != d || p.n_particles() != n_chains {
+        return Err(GpuError::ShapeMismatch {
+            expected: d * n_chains,
+            actual: p.dim() * p.n_particles(),
+        });
+    }
+    if cfg.window_len < 2 {
+        return Err(GpuError::InvalidLaunchShape(
+            "window_len must be >= 2".to_owned(),
+        ));
+    }
+    if !(cfg.step_size > 0.0) || !cfg.step_size.is_finite() {
+        return Err(GpuError::InvalidLaunchShape(
+            "step_size must be finite and > 0".to_owned(),
+        ));
+    }
+    if !(0.0..1.0).contains(&cfg.eta) {
+        return Err(GpuError::InvalidLaunchShape(
+            "eta must lie in [0, 1)".to_owned(),
+        ));
+    }
+    let inv_mass: Vec<f64> = if cfg.inv_mass_diag.is_empty() {
+        vec![1.0; d]
+    } else {
+        if cfg.inv_mass_diag.len() != d {
+            return Err(GpuError::ShapeMismatch {
+                expected: d,
+                actual: cfg.inv_mass_diag.len(),
+            });
+        }
+        if cfg
+            .inv_mass_diag
+            .iter()
+            .any(|&im| !(im > 0.0) || !im.is_finite())
+        {
+            return Err(GpuError::InvalidLaunchShape(
+                "inv_mass_diag entries must be finite and > 0".to_owned(),
+            ));
+        }
+        cfg.inv_mass_diag.clone()
+    };
+    // p0_j ~ N(0, M_j), M_j = 1 / inv_mass_j.
+    let sqrt_mass: Vec<f64> = inv_mass.iter().map(|&im| (1.0 / im).sqrt()).collect();
+
+    let l = cfg.window_len;
+    let h = cfg.step_size;
+    let align = q.warp_align();
+    let c_count = n_chains;
+
+    // One initial batched evaluation; the selected state's cached gradient/log-density
+    // is carried across windows, so no further origin evaluations are spent.
+    let mut lp_cur = vec![0.0; c_count];
+    let mut grad_cur = SoaParticleBuffer::new(d, c_count, align)?;
+    target.eval_grad_batch_soa(q, c_count, &mut lp_cur, &mut grad_cur);
+    let mut batch_eval_calls: u64 = 1;
+
+    let mut window_q: Vec<SoaParticleBuffer> = (0..l).map(|_| SoaParticleBuffer::new(d, c_count, align)).collect::<Result<_, _>>()?;
+    let mut window_p: Vec<SoaParticleBuffer> = (0..l).map(|_| SoaParticleBuffer::new(d, c_count, align)).collect::<Result<_, _>>()?;
+    let mut window_grad: Vec<SoaParticleBuffer> = (0..l).map(|_| SoaParticleBuffer::new(d, c_count, align)).collect::<Result<_, _>>()?;
+    let mut cur_q = SoaParticleBuffer::new(d, c_count, align)?;
+    let mut cur_p = SoaParticleBuffer::new(d, c_count, align)?;
+    let mut cur_grad = SoaParticleBuffer::new(d, c_count, align)?;
+    let mut grad_tmp = SoaParticleBuffer::new(d, c_count, align)?;
+    let mut q0_buf = SoaParticleBuffer::new(d, c_count, align)?;
+    let mut p0_buf = SoaParticleBuffer::new(d, c_count, align)?;
+    let mut grad0_buf = SoaParticleBuffer::new(d, c_count, align)?;
+
+    let kinetic = |buf: &SoaParticleBuffer, c: usize| -> f64 {
+        (0..d).map(|coord| 0.5 * inv_mass[coord] * buf.get(coord, c).powi(2)).sum()
+    };
+
+    let phase_key = Philox4x32::derive_phase_key(cfg.seed, PhaseDomain::Production);
+    let mut chains: Vec<Vec<Vec<f64>>> = (0..c_count).map(|_| Vec::with_capacity(cfg.n_steps)).collect();
+    let mut total_moves: u64 = 0;
+
+    for step in 0..cfg.n_steps {
+        let step_id = cfg.step_offset.wrapping_add(step as u64);
+
+        // Chain-indexed momenta, window origins, and selection uniforms.
+        let mut origins = vec![0_usize; c_count];
+        let mut sel_uniforms = vec![0.0; c_count];
+        p0_buf.raw_slice_mut().fill(0.0);
+        for c in 0..c_count {
+            let mut rng = Substream::from_phase_key(phase_key, c as u32, step_id);
+            for coord in 0..d {
+                let z = rng.normal_f64();
+                p0_buf.set(coord, c, z * sqrt_mass[coord]);
+            }
+            origins[c] = ((rng.uniform_f64() * l as f64) as usize).min(l - 1);
+            sel_uniforms[c] = rng.uniform_f64();
+        }
+
+        // Snapshot the origin state; window slot `origins[c]` holds it per chain.
+        q0_buf.raw_slice_mut().copy_from_slice(q.raw_slice());
+        grad0_buf.raw_slice_mut().copy_from_slice(grad_cur.raw_slice());
+        let mut energies = vec![f64::INFINITY; l * c_count];
+        let mut lp_win = vec![f64::NEG_INFINITY; l * c_count];
+        for c in 0..c_count {
+            let j = origins[c];
+            for coord in 0..d {
+                window_q[j].set(coord, c, q0_buf.get(coord, c));
+                window_p[j].set(coord, c, p0_buf.get(coord, c));
+                window_grad[j].set(coord, c, grad0_buf.get(coord, c));
+            }
+            lp_win[j * c_count + c] = lp_cur[c];
+            if lp_cur[c].is_finite() {
+                energies[j * c_count + c] = -lp_cur[c] + kinetic(&p0_buf, c);
+            }
+        }
+
+        // Lockstep cursor, seeded at the origin state.
+        cur_q.raw_slice_mut().copy_from_slice(q0_buf.raw_slice());
+        cur_p.raw_slice_mut().copy_from_slice(p0_buf.raw_slice());
+        cur_grad.raw_slice_mut().copy_from_slice(grad0_buf.raw_slice());
+        let mut fwd_alive = vec![true; c_count];
+        let mut bwd_alive = vec![true; c_count];
+        let mut lp_tmp = vec![0.0; c_count];
+
+        for s in 1..l {
+            // At the switch substep `s = L - i0(c)` re-seed the backward ray from
+            // `(q0, p0)`; it then advances with signed step `-h`.
+            for c in 0..c_count {
+                if s == (l - 1 - origins[c]) + 1 {
+                    for coord in 0..d {
+                        cur_q.set(coord, c, q0_buf.get(coord, c));
+                        cur_p.set(coord, c, p0_buf.get(coord, c));
+                        cur_grad.set(coord, c, grad0_buf.get(coord, c));
+                    }
+                    bwd_alive[c] = true;
+                }
+            }
+            // Signed half-kick + drift interleaved per chain (one batched oracle call).
+            for c in 0..c_count {
+                let hh = if s <= l - 1 - origins[c] { h } else { -h };
+                for coord in 0..d {
+                    let pc = cur_p.get(coord, c) + 0.5 * hh * cur_grad.get(coord, c);
+                    cur_p.set(coord, c, pc);
+                    cur_q.set(coord, c, cur_q.get(coord, c) + hh * inv_mass[coord] * pc);
+                }
+            }
+            target.eval_grad_batch_soa(&cur_q, c_count, &mut lp_tmp, &mut grad_tmp);
+            batch_eval_calls += 1;
+            for c in 0..c_count {
+                let forward = s <= l - 1 - origins[c];
+                let hh = if forward { h } else { -h };
+                let valid = lp_tmp[c].is_finite()
+                    && (0..d).all(|coord| {
+                        cur_q.get(coord, c).is_finite() && grad_tmp.get(coord, c).is_finite()
+                    });
+                for coord in 0..d {
+                    let pc = cur_p.get(coord, c) + 0.5 * hh * grad_tmp.get(coord, c);
+                    cur_p.set(coord, c, pc);
+                }
+                if !valid {
+                    if forward {
+                        fwd_alive[c] = false;
+                    } else {
+                        bwd_alive[c] = false;
+                    }
+                    continue;
+                }
+                if forward && !fwd_alive[c] {
+                    continue;
+                }
+                if !forward && !bwd_alive[c] {
+                    continue;
+                }
+                let target_idx = if forward {
+                    origins[c] + s
+                } else {
+                    origins[c] - (s - (l - 1 - origins[c]))
+                };
+                for coord in 0..d {
+                    window_q[target_idx].set(coord, c, cur_q.get(coord, c));
+                    window_p[target_idx].set(coord, c, cur_p.get(coord, c));
+                    window_grad[target_idx].set(coord, c, grad_tmp.get(coord, c));
+                }
+                lp_win[target_idx * c_count + c] = lp_tmp[c];
+                energies[target_idx * c_count + c] = -lp_tmp[c] + kinetic(&cur_p, c);
+            }
+            core::mem::swap(&mut cur_grad, &mut grad_tmp);
+        }
+
+        // Antithetic Boltzmann selection per chain, from its own origin row.
+        for c in 0..c_count {
+            let i0 = origins[c];
+            let chain_energies: Vec<f64> = (0..l).map(|j| energies[j * c_count + c]).collect();
+            let lw: Vec<f64> = chain_energies.iter().map(|e| -e).collect();
+            let m = lw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = if m.is_finite() {
+                let mut w: Vec<f64> = lw
+                    .iter()
+                    .map(|&x| if x.is_finite() { (x - m).exp() } else { 0.0 })
+                    .collect();
+                let total: f64 = w.iter().sum();
+                if total > 0.0 && total.is_finite() {
+                    for wi in &mut w {
+                        *wi /= total;
+                    }
+                } else {
+                    w.fill(0.0);
+                }
+                w
+            } else {
+                vec![0.0; l]
+            };
+            let positions: Vec<Vec<f64>> = (0..l)
+                .map(|j| (0..d).map(|coord| window_q[j].get(coord, c)).collect())
+                .collect();
+            // Boltzmann-centered features (zero for zero-weight states).
+            let mut bar = vec![0.0; d];
+            for (pos, &w) in positions.iter().zip(&weights) {
+                if w > 0.0 {
+                    for (b, x) in bar.iter_mut().zip(pos) {
+                        *b += w * x;
+                    }
+                }
+            }
+            let mut features: Vec<Vec<f64>> = positions
+                .iter()
+                .zip(&weights)
+                .map(|(pos, &w)| {
+                    if w > 0.0 {
+                        pos.iter().zip(&bar).map(|(a, b)| a - b).collect()
+                    } else {
+                        vec![0.0; d]
+                    }
+                })
+                .collect();
+            let max_norm = features
+                .iter()
+                .map(|v| v.iter().map(|x| x * x).sum::<f64>().sqrt())
+                .fold(0.0_f64, f64::max);
+            if max_norm <= 1e-15 {
+                for v in &mut features {
+                    v.fill(0.0);
+                }
+            } else {
+                for v in &mut features {
+                    for x in v.iter_mut() {
+                        *x /= max_norm;
+                    }
+                }
+            }
+            let row: Vec<f64> = weights
+                .iter()
+                .zip(&features)
+                .map(|(&w, uj)| {
+                    let dot: f64 = features[i0].iter().zip(uj).map(|(a, b)| a * b).sum();
+                    (w * (1.0 - cfg.eta * dot)).max(0.0)
+                })
+                .collect();
+            let total: f64 = row.iter().sum();
+            let mut selected = i0;
+            if total > 0.0 && total.is_finite() {
+                let threshold = sel_uniforms[c] * total;
+                let mut acc = 0.0;
+                for (j, &pj) in row.iter().enumerate() {
+                    acc += pj;
+                    if pj > 0.0 && acc >= threshold {
+                        selected = j;
+                        break;
+                    }
+                    if pj > 0.0 {
+                        selected = j;
+                    }
+                }
+            }
+            if selected != i0 {
+                total_moves += 1;
+                for coord in 0..d {
+                    q.set(coord, c, window_q[selected].get(coord, c));
+                    grad_cur.set(coord, c, window_grad[selected].get(coord, c));
+                    p.set(coord, c, window_p[selected].get(coord, c));
+                }
+                lp_cur[c] = lp_win[selected * c_count + c];
+            } else {
+                for coord in 0..d {
+                    p.set(coord, c, p0_buf.get(coord, c));
+                }
+            }
+        }
+
+        for c in 0..c_count {
+            chains[c].push((0..d).map(|coord| q.get(coord, c)).collect());
+        }
+    }
+
+    let denom = (c_count * cfg.n_steps) as f64;
+    Ok(RowMhmcSoaOutput {
+        chains,
+        move_rate: if denom > 0.0 { total_moves as f64 / denom } else { 0.0 },
+        batch_eval_calls,
+    })
+}
+
+#[cfg(test)]
+mod row_mhmc_soa_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+
+    /// Counting wrapper proving lockstep oracle accounting (`n_active == C` every call).
+    struct CountingTarget<'a> {
+        inner: ScalarAsBatchedTarget<'a, AnisotropicGaussianTarget>,
+        calls: AtomicU64,
+        bad_n_active: AtomicUsize,
+    }
+
+    impl BatchedSoaTarget for CountingTarget<'_> {
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+
+        fn eval_grad_batch_soa(
+            &self,
+            q: &SoaParticleBuffer,
+            n_active: usize,
+            logp_out: &mut [f64],
+            grad_out: &mut SoaParticleBuffer,
+        ) {
+            self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+            if n_active != q.n_particles() {
+                self.bad_n_active.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            self.inner.eval_grad_batch_soa(q, n_active, logp_out, grad_out);
+        }
+    }
+
+    fn gaussian_fixture(c: usize) -> (AnisotropicGaussianTarget, Vec<f64>, Vec<f64>) {
+        let mean = vec![0.4, -0.7, 0.2, 1.1];
+        let var = vec![0.49, 1.0, 2.25, 0.16];
+        let inv_var: Vec<f64> = var.iter().map(|v| 1.0 / v).collect();
+        let target = AnisotropicGaussianTarget {
+            mean: mean.clone(),
+            inv_var,
+        };
+        let mut q = SoaParticleBuffer::with_default_align(4, c).expect("q buffer");
+        for p in 0..c {
+            let mut rng = Substream::new(9, PhaseDomain::Production, p as u32, 0);
+            for coord in 0..4 {
+                q.set(coord, p, mean[coord] + 0.1 * var[coord].sqrt() * rng.normal_f64());
+            }
+        }
+        (target, mean, var)
+    }
+
+    #[test]
+    fn row_mhmc_soa_batch_calls_exact_across_32_chains() {
+        let (target, _, _) = gaussian_fixture(32);
+        let counting = CountingTarget {
+            inner: ScalarAsBatchedTarget(&target),
+            calls: AtomicU64::new(0),
+            bad_n_active: AtomicUsize::new(0),
+        };
+        let mut q = SoaParticleBuffer::with_default_align(4, 32).expect("q");
+        let mut p = SoaParticleBuffer::with_default_align(4, 32).expect("p");
+        for particle in 0..32 {
+            for coord in 0..4 {
+                q.set(coord, particle, 0.05 * (particle + coord) as f64);
+            }
+        }
+        let cfg = RowMhmcSoaConfig {
+            n_steps: 23,
+            window_len: 6,
+            step_size: 0.6,
+            eta: 0.5,
+            inv_mass_diag: vec![0.49, 1.0, 2.25, 0.16],
+            seed: 7,
+            step_offset: 0,
+        };
+        let out = run_row_mhmc_soa_batched(&counting, &mut q, &mut p, &cfg).expect("row mhmc soa");
+        let expected = 1 + (cfg.n_steps * (cfg.window_len - 1)) as u64;
+        assert_eq!(out.batch_eval_calls, expected);
+        assert_eq!(counting.calls.load(AtomicOrdering::Relaxed), expected);
+        assert_eq!(counting.bad_n_active.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(out.chains.len(), 32);
+        assert!(out.chains.iter().all(|ch| ch.len() == cfg.n_steps));
+        assert!(out.move_rate > 0.0 && out.move_rate <= 1.0, "move_rate {}", out.move_rate);
+    }
+
+    #[test]
+    fn row_mhmc_soa_stationarity_on_anisotropic_gaussian() {
+        let (target, mean, var) = gaussian_fixture(32);
+        let batched = ScalarAsBatchedTarget(&target);
+        let mut q = SoaParticleBuffer::with_default_align(4, 32).expect("q");
+        let mut p = SoaParticleBuffer::with_default_align(4, 32).expect("p");
+        for particle in 0..32 {
+            for coord in 0..4 {
+                q.set(coord, particle, mean[coord]);
+            }
+        }
+        let cfg = RowMhmcSoaConfig {
+            n_steps: 3000,
+            window_len: 8,
+            step_size: 0.85,
+            eta: 0.5,
+            inv_mass_diag: var.clone(),
+            seed: 2026,
+            step_offset: 0,
+        };
+        let out = run_row_mhmc_soa_batched(&batched, &mut q, &mut p, &cfg).expect("row mhmc soa");
+        assert_eq!(out.batch_eval_calls, 1 + (cfg.n_steps * (cfg.window_len - 1)) as u64);
+        let burn = 200;
+        for coord in 0..4 {
+            let draws: Vec<f64> = out
+                .chains
+                .iter()
+                .flat_map(|ch| ch[burn..].iter().map(move |row| row[coord]))
+                .collect();
+            let n = draws.len() as f64;
+            let m: f64 = draws.iter().sum::<f64>() / n;
+            let v: f64 = draws.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0);
+            assert!(
+                (m - mean[coord]).abs() < 0.08,
+                "coord {coord}: mean {m} vs {}",
+                mean[coord]
+            );
+            assert!(
+                ((v - var[coord]) / var[coord]).abs() < 0.12,
+                "coord {coord}: var {v} vs {}",
+                var[coord]
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_adapter_evaluates_only_the_active_prefix() {
+        let (target, _, _) = gaussian_fixture(8);
+        let batched = ScalarAsBatchedTarget(&target);
+        let mut q = SoaParticleBuffer::with_default_align(4, 8).expect("q");
+        for particle in 0..8 {
+            for coord in 0..4 {
+                q.set(coord, particle, 0.3 * (particle + coord) as f64);
+            }
+        }
+        let mut grad = SoaParticleBuffer::with_default_align(4, 8).expect("grad");
+        for coord in 0..4 {
+            grad.coord_slice_mut(coord).fill(99.0);
+        }
+        let mut lp = vec![123.0; 8];
+        batched.eval_grad_batch_soa(&q, 3, &mut lp, &mut grad);
+        for p in 0..3 {
+            let mut row = vec![0.0; 4];
+            q.read_particle(p, &mut row).expect("row");
+            let expected_lp: f64 = target.log_norm()
+                - 0.5 * row
+                    .iter()
+                    .zip(&target.inv_var)
+                    .zip(&target.mean)
+                    .map(|((x, iv), mu)| iv * (x - mu).powi(2))
+                    .sum::<f64>();
+            assert!((lp[p] - expected_lp).abs() < 1e-12, "lp[{p}] {} vs {expected_lp}", lp[p]);
+            for coord in 0..4 {
+                let expected_g = -target.inv_var[coord] * (row[coord] - target.mean[coord]);
+                assert!((grad.get(coord, p) - expected_g).abs() < 1e-12);
+            }
+        }
+        for p in 3..8 {
+            assert_eq!(lp[p], 123.0);
+            for coord in 0..4 {
+                assert_eq!(grad.get(coord, p), 99.0);
+            }
+        }
+    }
+
+    #[test]
+    fn row_mhmc_soa_rejects_invalid_config() {
+        let (target, _, _) = gaussian_fixture(4);
+        let batched = ScalarAsBatchedTarget(&target);
+        let base = RowMhmcSoaConfig {
+            n_steps: 4,
+            window_len: 4,
+            step_size: 0.5,
+            eta: 0.5,
+            inv_mass_diag: vec![1.0; 4],
+            seed: 1,
+            step_offset: 0,
+        };
+        let fresh = || {
+            (
+                SoaParticleBuffer::with_default_align(4, 4).expect("q"),
+                SoaParticleBuffer::with_default_align(4, 4).expect("p"),
+            )
+        };
+        let (mut q, mut p) = fresh();
+        assert!(
+            run_row_mhmc_soa_batched(
+                &batched,
+                &mut q,
+                &mut p,
+                &RowMhmcSoaConfig { window_len: 1, ..base.clone() },
+            )
+            .is_err()
+        );
+        let (mut q, mut p) = fresh();
+        assert!(
+            run_row_mhmc_soa_batched(
+                &batched,
+                &mut q,
+                &mut p,
+                &RowMhmcSoaConfig { eta: 1.0, ..base.clone() },
+            )
+            .is_err()
+        );
+        let (mut q, mut p) = fresh();
+        assert!(
+            run_row_mhmc_soa_batched(
+                &batched,
+                &mut q,
+                &mut p,
+                &RowMhmcSoaConfig { step_size: 0.0, ..base.clone() },
+            )
+            .is_err()
+        );
+        let (mut q, mut p) = fresh();
+        assert!(
+            run_row_mhmc_soa_batched(
+                &batched,
+                &mut q,
+                &mut p,
+                &RowMhmcSoaConfig { inv_mass_diag: vec![1.0; 3], ..base }
+            )
+            .is_err()
+        );
+    }
+}
