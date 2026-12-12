@@ -138,6 +138,29 @@ impl Grid {
             gaussian_fibers(&frame, target, rng)?;
             Some(frame)
         })?;
+        Self::fit(frame, target, rng, guarded)
+    }
+
+    pub(in crate::transport) fn discover(
+        target: &impl Density,
+        d: usize,
+        rng: &mut Substream,
+        oblique: bool,
+    ) -> Option<Self> {
+        if !(2..=32).contains(&d) {
+            return None;
+        }
+        let frame = Frame::new(super::normal::find(target, d, rng, oblique)?)?;
+        gaussian_fibers(&frame, target, rng)?;
+        Self::fit(frame, target, rng, true)
+    }
+
+    fn fit(
+        frame: Frame,
+        target: &impl Density,
+        rng: &mut Substream,
+        guarded: bool,
+    ) -> Option<Self> {
         let (start, end) = bounds(|t| Some(frame.slice(target, t)?.marginal))?;
         let step = (end - start) / dimension(BINS);
         let mut nodes = (0..=BINS)
@@ -155,7 +178,7 @@ impl Grid {
                 let t = start + step * dimension(index);
                 let node = &nodes[index];
                 for _ in 0..12 {
-                    let mut z = normal(rng, d - 1);
+                    let mut z = normal(rng, frame.basis.len());
                     for v in &mut z {
                         *v *= 5.;
                     }

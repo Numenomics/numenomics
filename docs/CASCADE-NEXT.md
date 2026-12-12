@@ -166,3 +166,15 @@ In coordinates q = L⁻¹x the log gradient is Lᵀg. With white momentum p and 
     log π(x′) − log π(x) + (‖p‖² − ‖p′‖²)/2.
 
 Generate lengths in pairs (k, 16−k) with k between 4 and 12 and a final 8 for odd counts. This schedule is independent of positions and starts afresh after adaptation. For each fixed schedule the successive kernels preserve the target in exact arithmetic. Neither shared tuning nor a common length schedule gives independent draws from a finite run. A guard hit rejects a trajectory. An invalid broker reply aborts the worker. Scalar replay tests transport of gradient data, not convergence. The time-major output interleaves chains, so reconstruct chain order before using any within-chain diagnostic.
+
+## 014 · Recover a scalar direction before fitting a conditional grid
+
+[The pilot](../crates/cascade-next/src/transport/conditional/normal.rs) sees only the score g. At a fixed anchor x form
+
+    S(v) = (g(x+v) − g(x)) + (g(x−v) − g(x)).
+
+Suppose that, for t = aᵀx, the log density has the form A(t) + b(t)ᵀx − xᵀC(t)x/2 with symmetric C. Along any tangent v satisfying aᵀv = 0 the affine contributions cancel. The score difference is −(vᵀC′(t)v)a. When this signal is nonzero it supplies the normal up to sign. This cannot identify a changing conditional mean with constant precision.
+
+Both variants first test coordinate normals. The extended search then tries at most twelve random planes, alternating the origin and random anchors. Bisect a half circle 52 times on the sign of vᵀS(v). After two normals agree up to sign, check four new random tangents at independent anchors. Require a signal norm of at least 10⁻⁸ and an orthogonal residual at most 10⁻⁸ times its norm. A [Lean counterexample](https://github.com/Numenomics/pudding/blob/abc8205/lean/CascadeVNext/FiberNormal.lean) explains why simply accepting the first root is unsafe. The two-anchor identity there covers one polynomial. Arbitrary smooth densities can pass all finite probes and still have unseen structure.
+
+In dimensions 2 through 32 a confirmed normal goes through the guarded [conditional grid](../crates/cascade-next/src/transport/conditional/grid.rs) from 004 and the 007 coupled Metropolis moves. A declined fit goes to 013 pooled HMC. Both variants use pilot stream 9 with a cap of 12,000 calls after reserving the full HMC cost. Successful grid sampling costs an additional 2n+1 density calls for n rows. For n = 600 this is 1,201. HMC instead costs 19,976 gradients for the same row count. The sampler still reports an error on an invalid broker response. Tests check the polynomial example, a rotated normal, and exact replay and charging under tight pilot budgets. This is a standalone hierarchy experiment without the radial or Gaussian modules.

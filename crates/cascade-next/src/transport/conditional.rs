@@ -1,5 +1,6 @@
 //! A polynomial conditional mean and log-linear conditional precision.
 pub(super) mod grid;
+mod normal;
 use super::{Density, Substream, norm2};
 use numenomics_ir::linalg::{cholesky_f64, solve_lower, solve_upper_t};
 

@@ -201,6 +201,10 @@ fn lengths(n: usize, rng: &mut Substream) -> Vec<usize> {
     out
 }
 
+pub(super) fn cost(n: usize, count: usize) -> usize {
+    n + 8 * (237 * 8 + count)
+}
+
 /// Run the standalone experiment with a fixed warmup and no thinning.
 ///
 /// # Errors
@@ -220,7 +224,7 @@ pub fn sample_hmc(
     }
     let multiplier = 8 / n;
     let warmup = 237 * multiplier;
-    let evaluations = n + 8 * (warmup * n + count);
+    let evaluations = cost(n, count);
     if budget < evaluations {
         return Err(Failure::Budget);
     }

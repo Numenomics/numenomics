@@ -112,6 +112,9 @@ impl Proposal {
         config: Extension,
         inspect: impl FnOnce(&Radial),
     ) -> Option<Self> {
+        if let Extension::Slices(search) = config {
+            return Grid::discover(target, d, rng, search == SliceSearch::Oblique).map(Self::Grid);
+        }
         let mut g = vec![0.; d];
         if !target.evaluate(&vec![0.; d], Some(&mut g)).is_finite() {
             return None;
@@ -394,13 +397,70 @@ pub fn sample_ranked(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliceSearch {
+    Coordinate,
+    Oblique,
+}
+
+/// Experiment 014. Search for Gaussian slices and otherwise use pooled HMC.
+///
+/// # Errors
+/// Returns an error on unsupported size, budget exhaustion or numerical failure.
+pub fn sample_slices(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+    search: SliceSearch,
+) -> Result<TransportRun, Failure> {
+    if !(1..=128).contains(&d) || !(1..=100_000).contains(&count) || !count.is_multiple_of(8) {
+        return Err(Failure::InvalidSize);
+    }
+    run(target, d, count, budget, seed, Extension::Slices(search))
+}
+
 #[derive(Clone, Copy)]
 enum Extension {
+    Slices(SliceSearch),
     None,
     Grid(u64),
     Guarded(u64),
     Ensemble(u64, Coupling, Tails),
     Mixture,
+}
+
+fn fallback(
+    target: &impl Density,
+    d: usize,
+    count: usize,
+    budget: usize,
+    seed: u64,
+    calls: usize,
+    slices: bool,
+) -> Result<TransportRun, Failure> {
+    let remaining = budget - calls;
+    let (draws, evaluations, accepted) = if slices {
+        let run = super::sample_hmc(target, d, count, remaining, seed, super::Adaptation::Pooled)?;
+        (run.draws, run.evaluations, run.accepted)
+    } else {
+        let run = sample(
+            target,
+            d,
+            count,
+            remaining,
+            seed,
+            super::Coordinates::LocalQuadratic,
+        )?;
+        (run.draws, run.evaluations, run.accepted)
+    };
+    Ok(TransportRun {
+        draws,
+        evaluations: calls + evaluations,
+        accepted,
+        proposal: Transport::Fallback,
+    })
 }
 
 fn run(
@@ -418,29 +478,24 @@ fn run(
         .checked_mul(4)
         .and_then(|v| v.checked_add(258 + d))
         .ok_or(Failure::Budget)?;
+    let slices = matches!(config, Extension::Slices(_));
+    let limit = if slices {
+        budget
+            .checked_sub(super::hmc::cost(8, count))
+            .ok_or(Failure::Budget)?
+            .min(12_000)
+    } else {
+        budget.checked_sub(reserve).ok_or(Failure::Budget)?
+    };
     let pilot = Pilot {
         target,
-        limit: budget.checked_sub(reserve).ok_or(Failure::Budget)?,
+        limit,
         calls: Cell::new(0),
     };
-    let mut rng = Substream::new(seed, PhaseDomain::Pilot, 2, 0);
+    let mut rng = Substream::new(seed, PhaseDomain::Pilot, if slices { 9 } else { 2 }, 0);
     let fitted = Proposal::fit(&pilot, d, &mut rng, config, |_| {});
     let Some(q) = fitted else {
-        let calls = pilot.calls.get();
-        let chain = sample(
-            target,
-            d,
-            count,
-            budget - calls,
-            seed,
-            super::Coordinates::LocalQuadratic,
-        )?;
-        return Ok(TransportRun {
-            draws: chain.draws,
-            evaluations: calls + chain.evaluations,
-            accepted: chain.accepted,
-            proposal: Transport::Fallback,
-        });
+        return fallback(target, d, count, budget, seed, pilot.calls.get(), slices);
     };
     let proposal = match &q {
         Proposal::Gaussian(_) => Transport::Gaussian,
@@ -456,7 +511,11 @@ fn run(
     if !score.is_finite() {
         return Err(Failure::Numerical);
     }
-    let final_move = matches!(config, Extension::Ensemble(..));
+    let coupling = match config {
+        Extension::Ensemble(_, coupled, _) => Some(coupled),
+        Extension::Slices(_) => Some(Coupling::Frame),
+        _ => None,
+    };
     let mut scores = Vec::new();
     let mut draws = Vec::with_capacity(count);
     let mut accepted = 0;
@@ -485,13 +544,13 @@ fn run(
                 score = next;
                 accepted += 1;
             }
-            if final_move {
+            if coupling.is_some() {
                 scores.push(score);
             }
             draws.push(current.clone());
         }
     }
-    if let Extension::Ensemble(_, coupled, _) = config {
+    if let Some(coupled) = coupling {
         accepted += ensemble::finish(target, &q, &mut draws, &scores, seed, coupled)?;
     }
     Ok(TransportRun {
@@ -529,6 +588,29 @@ mod tests {
                 rows.iter().map(|x| -0.5 * norm2(x)).collect()
             } else {
                 rows.iter().map(|x| self.evaluate(x, None)).collect()
+            }
+        }
+    }
+
+    #[test]
+    fn declined_slice_preserves_stream_and_charges_probes() {
+        let target = Counted {
+            calls: Cell::new(0),
+            blocks: Cell::new(0),
+            batched: true,
+        };
+        let parent =
+            crate::sample_hmc(&target, 3, 600, 19976, 37, crate::Adaptation::Pooled).unwrap();
+        for budget in [19976, 20000, 32000] {
+            target.calls.set(0);
+            let run = sample_slices(&target, 3, 600, budget, 37, SliceSearch::Oblique).unwrap();
+            assert_eq!(run.proposal, Transport::Fallback);
+            assert_eq!(run.evaluations, target.calls.get());
+            assert!(run.evaluations <= budget);
+            assert_eq!(run.draws, parent.draws);
+            assert_eq!(run.accepted, parent.accepted);
+            if budget == 20000 {
+                assert_eq!(run.evaluations, budget);
             }
         }
     }
