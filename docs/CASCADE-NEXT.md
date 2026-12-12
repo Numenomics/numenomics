@@ -191,3 +191,27 @@ The conditional arm estimates a driver from the sample mean of z(‖z‖² − d
 Undo the affine map and reflection to recover a. Subtract the shift and divide by the scale to recover ξ. The variable part of the log volume is (d − 1)(ga − g²). Since E[exp(2ga − 2g²)] = 1, the perpendicular covariance is I + 2ccᵀ. A centrally symmetric pilot can have a zero population driver despite strong changes in width. See the [conditional shell analysis](https://github.com/Numenomics/pudding/blob/7d02ebe/CONDITIONAL_SHELLS.md).
 
 Once frozen, each arm scores one fresh initial state and 32 + n independent candidates. Acceptance compares the difference in log target minus log proposal to a fresh log uniform. This yields symmetric accepted flow conditional on the pilot. The initial state comes from the proposal and 32 transitions need not remove its bias. A poor proposal can repeat one state for much of the run. The API returns ordinary post-decision states including repeats. A separate [audit](https://github.com/Numenomics/apin/tree/main/research/shell) uses `shell_plan` to replay decisions and test moment corrections without changing any draws.
+
+## 018 · Reuse the warmup window inside HMC
+
+[The HMC worker](../crates/cascade-next/src/hmc.rs) has two additional
+development settings, `Adaptation::Linear` and `Adaptation::Warp`.
+Both follow pooled HMC through iteration 192. They fit a fixed
+[coordinate map](../crates/cascade-next/src/shell/chart.rs) to the last 80
+iterations across eight chains. The first uses the 017 affine factor and
+reflection. The second adds the conditional shift and scale.
+
+To enter the new frame, transform each current position by the inverse
+and pull back its cached gradient and log density. For k transverse
+coordinates, the variable log volume is k g(a − g). Its driver derivative
+is k g. The last 45 warmup iterations tune only the step size, starting
+from 0.2 with an identity metric. After warmup, integrate in the frozen
+coordinates and map retained positions back to the oracle frame. Neither
+worker takes additional gradient calls over the pooled run. Invalid
+transformed proposals reject the trajectory. A nonfinite physical point
+is replaced by a charged dummy evaluation and the result is discarded.
+
+See the [force derivation and assumptions](https://github.com/Numenomics/pudding/blob/main/CASCADE.md)
+and [development protocol](https://github.com/Numenomics/planning/tree/main/research/cascade-next/018).
+Unit tests cover an oblique map with a non-diagonal factor, reversal,
+fixed gradient use and a symmetric geometry where the driver vanishes.

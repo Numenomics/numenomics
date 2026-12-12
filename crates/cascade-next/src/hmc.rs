@@ -1,5 +1,6 @@
 //! Standalone, batched Euclidean HMC for the fallback study. All tuning
 //! ends before sampling. The broker still charges each gradient separately.
+use super::shell::chart::Chart;
 use super::{Density, Failure, PhaseDomain, Substream, norm2};
 use numenomics_ir::linalg::cholesky_f64;
 
@@ -8,6 +9,8 @@ pub enum Adaptation {
     Pooled,
     Separate,
     Four,
+    Linear,
+    Warp,
 }
 
 #[derive(Debug)]
@@ -129,8 +132,37 @@ fn batch(target: &impl Density, rows: &[Vec<f64>]) -> Result<Vec<(f64, Vec<f64>)
     Ok(values)
 }
 
+// Retain the oracle batch size even when a proposed transformation overflows.
+// An invalid point receives a dummy charged evaluation and kills its trajectory.
+fn latent_batch(
+    target: &impl Density,
+    chart: Option<&Chart>,
+    rows: &[Vec<f64>],
+) -> Result<Vec<(f64, Vec<f64>)>, Failure> {
+    let Some(map) = chart else {
+        return batch(target, rows);
+    };
+    let mut physical: Vec<_> = rows.iter().map(|z| map.physical(z)).collect();
+    let mut invalid = Vec::new();
+    for (i, x) in physical.iter_mut().enumerate() {
+        if !x.iter().all(|v| v.is_finite()) {
+            x.fill(0.);
+            invalid.push(i);
+        }
+    }
+    let mut values = batch(target, &physical)?;
+    for (z, (lp, grad)) in rows.iter().zip(&mut values) {
+        map.pull(z, lp, grad);
+    }
+    for i in invalid {
+        values[i].0 = f64::NEG_INFINITY;
+    }
+    Ok(values)
+}
+
 fn step(
     target: &impl Density,
+    chart: Option<&Chart>,
     states: &mut [State],
     metrics: &[Metric],
     length: usize,
@@ -159,7 +191,7 @@ fn step(
                 states[i].x.clone()
             });
         }
-        for (i, (lp, grad)) in batch(target, &rows)?.into_iter().enumerate() {
+        for (i, (lp, grad)) in latent_batch(target, chart, &rows)?.into_iter().enumerate() {
             if alive[i] && lp.is_finite() && grad.iter().all(|v| v.is_finite()) {
                 metrics[i % metrics.len()].kick(&mut ps[i], &grad);
                 trial[i].lp = lp;
@@ -242,8 +274,9 @@ pub fn sample_hmc(
     }
     let groups = if method == Adaptation::Separate { n } else { 1 };
     let mut metrics: Vec<_> = (0..groups).map(|_| Metric::new(dim)).collect();
+    let mut chart = None;
     for (i, k) in lengths(warmup, &mut pilot).into_iter().enumerate() {
-        let (probs, _) = step(target, &mut states, &metrics, k, &mut pilot)?;
+        let (probs, _) = step(target, chart.as_ref(), &mut states, &metrics, k, &mut pilot)?;
         for (j, metric) in metrics.iter_mut().enumerate() {
             let mean = probs[j..].iter().step_by(groups).sum::<f64>() / number(n / groups);
             metric.tune(mean);
@@ -252,7 +285,21 @@ pub fn sample_hmc(
                     .history
                     .extend(states[j..].iter().step_by(groups).map(|s| s.x.clone()));
             }
-            if [112 * multiplier, 192 * multiplier].contains(&(i + 1)) {
+            if i + 1 == 192 && matches!(method, Adaptation::Linear | Adaptation::Warp) {
+                let map = Chart::fit(&metric.history, method == Adaptation::Warp)?;
+                for state in &mut states {
+                    map.inverse(&mut state.x);
+                    map.pull(&state.x, &mut state.lp, &mut state.grad);
+                    if !state.lp.is_finite()
+                        || !state.x.iter().chain(&state.grad).all(|v| v.is_finite())
+                    {
+                        return Err(Failure::Numerical);
+                    }
+                }
+                chart = Some(map);
+                *metric = Metric::new(dim);
+                metric.log_step = 0.2_f64.ln();
+            } else if [112 * multiplier, 192 * multiplier].contains(&(i + 1)) {
                 metric.refit(dim)?;
             }
         }
@@ -260,9 +307,24 @@ pub fn sample_hmc(
     let mut accepted = 0;
     let mut draws = Vec::with_capacity(count);
     for k in lengths(count / n, &mut production) {
-        let (_, moved) = step(target, &mut states, &metrics, k, &mut production)?;
+        let (_, moved) = step(
+            target,
+            chart.as_ref(),
+            &mut states,
+            &metrics,
+            k,
+            &mut production,
+        )?;
         accepted += moved;
-        draws.extend(states.iter().map(|s| s.x.clone()));
+        for state in &states {
+            let x = chart
+                .as_ref()
+                .map_or_else(|| state.x.clone(), |map| map.physical(&state.x));
+            if !x.iter().all(|v| v.is_finite()) {
+                return Err(Failure::Numerical);
+            }
+            draws.push(x);
+        }
     }
     Ok(HmcRun {
         draws,
@@ -291,7 +353,13 @@ mod tests {
 
     #[test]
     fn budgets_are_fixed_and_all_rows_count() {
-        for method in [Adaptation::Pooled, Adaptation::Separate, Adaptation::Four] {
+        for method in [
+            Adaptation::Pooled,
+            Adaptation::Separate,
+            Adaptation::Four,
+            Adaptation::Linear,
+            Adaptation::Warp,
+        ] {
             let target = Normal(Cell::new(0));
             let cost = if method == Adaptation::Four {
                 19972
@@ -307,6 +375,47 @@ mod tests {
             assert_eq!(run.evaluations, cost);
             assert_eq!(run.draws.len(), 600);
             assert!(run.accepted > 0);
+        }
+    }
+
+    #[test]
+    fn warped_trajectory_reverses() {
+        let target = Normal(Cell::new(0));
+        let history: Vec<_> = (-20..=20)
+            .flat_map(|i| {
+                let a = f64::from(i) / 10.;
+                [-1., 1.].map(move |sign| vec![a, sign * (0.5 * a).exp()])
+            })
+            .collect();
+        let chart = Chart::fit(&history, true).unwrap();
+        let metric = Metric {
+            log_step: 0.06_f64.ln(),
+            ..Metric::new(2)
+        };
+        let mut position = vec![0.4, -0.3];
+        let mut momentum = vec![1.2, 0.8];
+        let force = |row: &Vec<f64>| {
+            latent_batch(&target, Some(&chart), std::slice::from_ref(row))
+                .unwrap()
+                .remove(0)
+                .1
+        };
+        for _ in 0..2 {
+            for _ in 0..11 {
+                metric.kick(&mut momentum, &force(&position));
+                assert!(metric.drift(&mut position, &momentum));
+                metric.kick(&mut momentum, &force(&position));
+            }
+            for p in &mut momentum {
+                *p = -*p;
+            }
+        }
+        for (u, v) in position
+            .into_iter()
+            .chain(momentum)
+            .zip([0.4, -0.3, 1.2, 0.8])
+        {
+            assert!((u - v).abs() < 1e-12);
         }
     }
 

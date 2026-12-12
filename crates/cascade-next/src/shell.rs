@@ -1,5 +1,6 @@
 //! Frozen independence proposals from an opaque HMC pilot. Experiment 017.
 //! The replay path uses the same fit and streams, without any oracle access.
+pub(crate) mod chart;
 use super::{Adaptation, Density, Failure, PhaseDomain, Substream, hmc, norm2, sample_hmc};
 use numenomics_ir::linalg::{cholesky_f64, solve_lower};
 
