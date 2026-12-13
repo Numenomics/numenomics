@@ -11,12 +11,29 @@ updates:
           - "*"
 
   - package-ecosystem: "cargo"
-    directory: "/"
+    directories:
+      - "/"
+      - "/bindings/numenomics-py"
+      - "/bindings/numenomics-r/src/rust"
+      - "/benchmarks/friends_benchmark"
+      - "/benchmarks/paper_evals"
+      - "/benchmarks/vnext_bakeoff/rust_vnext_bakeoff"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
     groups:
       cargo-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "pip"
+    directory: "/bindings/numenomics-py"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      numenomics-py-minor-patch:
         update-types:
           - "minor"
           - "patch"
