@@ -28,19 +28,23 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use numenomics_algo::nuts::{LowRankDiagMetric, NutsConfig, run_nuts_chain_with_pretrained_metric};
+use numenomics_algo::nuts::{
+    LowRankDiagMetric, NutsConfig, run_nuts_chain_with_pretrained_metric_until,
+};
+use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::PhaseDomain;
 use serde::{Deserialize, Serialize};
 
 use crate::linalg;
 use crate::sampling::{self, StreamTag};
-use crate::sota::cgtt::{CgttTarget, MultiDriverCgtt};
-use crate::sota::discover::{DiscoveryConfig, discover_conditional_subspace};
+use crate::sota::cgtt::MultiDriverCgtt;
+use crate::sota::discover::{DiscoveryConfig, discover_conditional_subspace_with_cancel};
 use crate::sota::harmonic_window::{
     FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState, WindowOrigin,
 };
 use crate::sota::multichart_tail::{
-    BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, MultiChartResidualBridge, basin_moments,
+    BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, MultiChartResidualBridge,
+    basin_moments,
 };
 use crate::target::{Target, TargetEvaluator};
 use crate::tce::coupled::{CoupledConfig, run_coupled, tv_upper_bound};
@@ -72,6 +76,12 @@ mod clock {
             let s = secs?;
             (s.is_finite() && s > 0.0).then(|| Deadline(self.0 + Duration::from_secs_f64(s)))
         }
+        /// Deadline `secs` from now (`None` for a non-positive / non-finite budget).
+        pub fn deadline_from_now(&self, secs: Option<f64>) -> Option<Deadline> {
+            let s = secs?;
+            (s.is_finite() && s > 0.0)
+                .then(|| Deadline(Instant::now() + Duration::from_secs_f64(s)))
+        }
     }
 
     /// A wall-clock deadline.
@@ -83,7 +93,9 @@ mod clock {
             Instant::now() >= self.0
         }
         pub fn remaining(&self) -> f64 {
-            self.0.saturating_duration_since(Instant::now()).as_secs_f64()
+            self.0
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64()
         }
     }
 }
@@ -101,6 +113,9 @@ mod clock {
             0.0
         }
         pub fn deadline(&self, _secs: Option<f64>) -> Option<Deadline> {
+            None
+        }
+        pub fn deadline_from_now(&self, _secs: Option<f64>) -> Option<Deadline> {
             None
         }
     }
@@ -478,20 +493,129 @@ impl Target for BudgetedTarget<'_> {
 }
 
 // ------------------------------------------------------------------------------------------
-// Latent geometry: theta = CGTT(center + L y).
+// Latent geometry: theta = pre_center + pre_chol * CGTT(center + L y).
 // ------------------------------------------------------------------------------------------
 
+/// Target pulled back through an invertible lower-triangular affine pre-whitener
+/// `theta = center + chol * w` (constant `log |det chol|` dropped).
+struct PrewhitenedTarget<'a> {
+    base: &'a dyn Target,
+    center: &'a [f64],
+    chol: &'a [f64],
+}
+
+impl Target for PrewhitenedTarget<'_> {
+    fn dim(&self) -> usize {
+        self.base.dim()
+    }
+
+    fn log_density(&self, w: &[f64]) -> f64 {
+        if w.iter().any(|v| !v.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        let d = self.dim();
+        let mut theta = linalg::mul_lower(self.chol, d, w);
+        for (t, c) in theta.iter_mut().zip(self.center) {
+            *t += c;
+        }
+        self.base.log_density(&theta)
+    }
+
+    fn log_density_grad(&self, w: &[f64], grad: &mut [f64]) -> f64 {
+        if w.iter().any(|v| !v.is_finite()) {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        let d = self.dim();
+        let mut theta = linalg::mul_lower(self.chol, d, w);
+        for (t, c) in theta.iter_mut().zip(self.center) {
+            *t += c;
+        }
+        let mut g_theta = vec![0.0; d];
+        let lp = self.base.log_density_grad(&theta, &mut g_theta);
+        if !lp.is_finite() {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        linalg::mul_lower_t_into(self.chol, d, &g_theta, grad);
+        lp
+    }
+
+    fn normalization(&self) -> NormalizationProvenance {
+        NormalizationProvenance::Unnormalized
+    }
+}
+
+fn lower_log_abs_det(chol: &[f64], d: usize) -> f64 {
+    (0..d).map(|i| chol[i * d + i].abs().ln()).sum()
+}
+
 /// Composite latent coordinates `y`: `xi = center + L y` (affine whitening), then
-/// `theta = T(xi)` through the CGTT.
+/// `w = T(xi)` through the CGTT, and optionally `theta = pre_center + pre_chol * w`
+/// when CGTT discovery ran in local-Hessian pre-whitened coordinates.
 #[derive(Clone, Debug)]
 pub struct LatentGeometry {
+    /// Optional outer invertible affine map `(pre_center, pre_chol)` (row-major `d x d`).
+    pre: Option<(Vec<f64>, Vec<f64>)>,
     map: MultiDriverCgtt,
     center: Vec<f64>,
     /// Lower-triangular whitening factor (row-major `d x d`).
     chol: Vec<f64>,
+    /// Optional `O(d)` fast-path when `chol` is strictly diagonal.
+    chol_diag: Option<Vec<f64>>,
+    /// Exact constant Jacobian term `log |det L| + log |det pre_chol|`.
+    affine_log_det: f64,
 }
 
 impl LatentGeometry {
+    fn pre_log_det(&self) -> f64 {
+        let d = self.dim();
+        self.pre
+            .as_ref()
+            .map_or(0.0, |(_, l)| lower_log_abs_det(l, d))
+    }
+
+    fn dense(
+        pre: Option<(Vec<f64>, Vec<f64>)>,
+        map: MultiDriverCgtt,
+        center: Vec<f64>,
+        chol: Vec<f64>,
+    ) -> Self {
+        let d = center.len();
+        let pre_ld = pre.as_ref().map_or(0.0, |(_, l)| lower_log_abs_det(l, d));
+        let affine_log_det = pre_ld + lower_log_abs_det(&chol, d);
+        Self {
+            pre,
+            map,
+            center,
+            chol,
+            chol_diag: None,
+            affine_log_det,
+        }
+    }
+
+    fn set_dense(&mut self, center: Vec<f64>, chol: Vec<f64>) {
+        let d = center.len();
+        self.center = center;
+        self.affine_log_det = self.pre_log_det() + lower_log_abs_det(&chol, d);
+        self.chol = chol;
+        self.chol_diag = None;
+    }
+
+    fn set_diagonal(&mut self, center: Vec<f64>, diag: Vec<f64>) {
+        let d = diag.len();
+        let mut chol = vec![0.0; d * d];
+        let mut ld = 0.0;
+        for (i, &s) in diag.iter().enumerate() {
+            chol[i * d + i] = s;
+            ld += s.abs().ln();
+        }
+        self.center = center;
+        self.affine_log_det = self.pre_log_det() + ld;
+        self.chol = chol;
+        self.chol_diag = Some(diag);
+    }
+
     /// Dimension.
     pub fn dim(&self) -> usize {
         self.center.len()
@@ -507,39 +631,107 @@ impl LatentGeometry {
         &self.chol
     }
 
+    /// Whether the inner whitening factor uses the `O(d)` diagonal fast-path.
+    pub const fn is_diagonal(&self) -> bool {
+        self.chol_diag.is_some()
+    }
+
+    /// Optional outer affine pre-whitener `(pre_center, pre_chol)`.
+    pub fn pre(&self) -> Option<(&[f64], &[f64])> {
+        self.pre.as_ref().map(|(c, l)| (c.as_slice(), l.as_slice()))
+    }
+
     /// The CGTT.
     pub const fn map(&self) -> &MultiDriverCgtt {
         &self.map
     }
 
+    /// Exact normalized view of `base` pulled back into this geometry's `y` coordinates
+    /// (includes `log |det L|`, `log |det J_CGTT(xi)|`, and `log |det pre_chol|`).
+    pub fn pullback<'a>(&'a self, base: &'a dyn Target) -> LatentTarget<'a> {
+        assert_eq!(
+            base.dim(),
+            self.dim(),
+            "geometry dimension matches the target"
+        );
+        LatentTarget {
+            base,
+            geo: self,
+            normalized: true,
+        }
+    }
+
     fn xi(&self, y: &[f64]) -> Vec<f64> {
-        let ly = linalg::mul_lower(&self.chol, self.dim(), y);
-        self.center.iter().zip(ly).map(|(c, v)| c + v).collect()
+        if let Some(diag) = &self.chol_diag {
+            self.center
+                .iter()
+                .zip(diag)
+                .zip(y)
+                .map(|((c, s), yi)| c + s * yi)
+                .collect()
+        } else {
+            let ly = linalg::mul_lower(&self.chol, self.dim(), y);
+            self.center.iter().zip(ly).map(|(c, v)| c + v).collect()
+        }
     }
 
-    /// `theta = T(center + L y)`.
+    /// `theta = pre(T(center + L y))`.
     pub fn to_theta(&self, y: &[f64]) -> Vec<f64> {
-        self.map.forward_latent(&self.xi(y)).0
+        let w = self.map.forward_latent(&self.xi(y)).0;
+        if let Some((pre_center, pre_chol)) = &self.pre {
+            let lw = linalg::mul_lower(pre_chol, self.dim(), &w);
+            pre_center.iter().zip(lw).map(|(c, v)| c + v).collect()
+        } else {
+            w
+        }
     }
 
-    /// `y = L^{-1} (T^{-1}(theta) - center)`.
+    /// `y = L^{-1} (T^{-1}(pre^{-1}(theta)) - center)`.
     pub fn from_theta(&self, theta: &[f64]) -> Vec<f64> {
-        let mut v: Vec<f64> = self
-            .map
-            .inverse_latent(theta)
-            .iter()
-            .zip(&self.center)
-            .map(|(a, b)| a - b)
-            .collect();
-        linalg::solve_lower(&self.chol, self.dim(), &mut v);
-        v
+        let d = self.dim();
+        let xi = if let Some((pre_center, pre_chol)) = &self.pre {
+            let mut w: Vec<f64> = theta.iter().zip(pre_center).map(|(a, b)| a - b).collect();
+            linalg::solve_lower(pre_chol, d, &mut w);
+            self.map.inverse_latent(&w)
+        } else {
+            self.map.inverse_latent(theta)
+        };
+        if let Some(diag) = &self.chol_diag {
+            xi.iter()
+                .zip(&self.center)
+                .zip(diag)
+                .map(|((a, b), s)| (a - b) / s)
+                .collect()
+        } else {
+            let mut v: Vec<f64> = xi.iter().zip(&self.center).map(|(a, b)| a - b).collect();
+            linalg::solve_lower(&self.chol, d, &mut v);
+            v
+        }
     }
 }
 
-/// The target in `y` coordinates (constant `log |det L|` dropped).
-struct LatentTarget<'a> {
-    pull: CgttTarget<'a>,
+/// The target pulled back into `y` coordinates.
+///
+/// Public [`LatentGeometry::pullback`] views set `normalized = true` and include the exact
+/// `log |det L|` and `log |det pre_chol|` constant Jacobian terms alongside `log |det J_CGTT(xi)|`.
+/// Internal MCMC/HMC sampling views (`latent_target`) drop the constant affine log-determinant to
+/// preserve IEEE-754 mantissa bits in Hamiltonian energy differences and report `Unnormalized`.
+pub struct LatentTarget<'a> {
+    base: &'a dyn Target,
     geo: &'a LatentGeometry,
+    normalized: bool,
+}
+
+impl core::fmt::Debug for LatentTarget<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LatentTarget")
+            .field("dim", &self.geo.dim())
+            .field("rank", &self.geo.map.rank())
+            .field("prewhitened", &self.geo.pre.is_some())
+            .field("diagonal", &self.geo.chol_diag.is_some())
+            .field("normalized", &self.normalized)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Target for LatentTarget<'_> {
@@ -551,33 +743,96 @@ impl Target for LatentTarget<'_> {
         if y.iter().any(|v| !v.is_finite()) {
             return f64::NEG_INFINITY;
         }
-        self.pull.log_density(&self.geo.xi(y))
+        let xi = self.geo.xi(y);
+        let (w, lad) = self.geo.map.forward_latent(&xi);
+        let lp = if let Some((pre_c, pre_l)) = &self.geo.pre {
+            let mut theta = linalg::mul_lower(pre_l, self.geo.dim(), &w);
+            for (t, c) in theta.iter_mut().zip(pre_c) {
+                *t += c;
+            }
+            self.base.log_density(&theta)
+        } else {
+            self.base.log_density(&w)
+        };
+        if lp.is_finite() && (!self.normalized || self.geo.affine_log_det.is_finite()) {
+            lp + lad
+                + if self.normalized {
+                    self.geo.affine_log_det
+                } else {
+                    0.0
+                }
+        } else {
+            f64::NEG_INFINITY
+        }
     }
 
     fn log_density_grad(&self, y: &[f64], grad: &mut [f64]) -> f64 {
-        if y.iter().any(|v| !v.is_finite()) {
+        if y.iter().any(|v| !v.is_finite())
+            || (self.normalized && !self.geo.affine_log_det.is_finite())
+        {
             grad.fill(0.0);
             return f64::NEG_INFINITY;
         }
         let d = self.geo.dim();
-        let mut g = vec![0.0; d];
-        let lp = self.pull.log_density_grad(&self.geo.xi(y), &mut g);
-        if !lp.is_finite() {
-            grad.fill(0.0);
-            return f64::NEG_INFINITY;
+        let xi = self.geo.xi(y);
+        let (w, lad) = self.geo.map.forward_latent(&xi);
+        let mut g_w = vec![0.0; d];
+        let lp = if let Some((pre_c, pre_l)) = &self.geo.pre {
+            let mut theta = linalg::mul_lower(pre_l, d, &w);
+            for (t, c) in theta.iter_mut().zip(pre_c) {
+                *t += c;
+            }
+            let mut g_theta = vec![0.0; d];
+            let lp = self.base.log_density_grad(&theta, &mut g_theta);
+            if !lp.is_finite() {
+                grad.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+            linalg::mul_lower_t_into(pre_l, d, &g_theta, &mut g_w);
+            lp
+        } else {
+            let lp = self.base.log_density_grad(&w, &mut g_w);
+            if !lp.is_finite() {
+                grad.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+            lp
+        };
+        let g_xi = self.geo.map.pullback_grad_latent(&xi, &g_w);
+        if let Some(diag) = &self.geo.chol_diag {
+            for i in 0..d {
+                grad[i] = diag[i] * g_xi[i];
+            }
+        } else {
+            linalg::mul_lower_t_into(&self.geo.chol, d, &g_xi, grad);
         }
-        linalg::mul_lower_t_into(&self.geo.chol, d, &g, grad);
-        lp
+        lp + lad
+            + if self.normalized {
+                self.geo.affine_log_det
+            } else {
+                0.0
+            }
+    }
+
+    fn normalization(&self) -> NormalizationProvenance {
+        if self.normalized {
+            self.base.normalization()
+        } else {
+            NormalizationProvenance::Unnormalized
+        }
     }
 }
 
-fn latent_target<'a>(
-    base: &'a dyn Target,
-    geo: &'a LatentGeometry,
-) -> LatentTarget<'a> {
+fn latent_target<'a>(base: &'a dyn Target, geo: &'a LatentGeometry) -> LatentTarget<'a> {
+    assert_eq!(
+        base.dim(),
+        geo.dim(),
+        "geometry dimension matches the target"
+    );
     LatentTarget {
-        pull: CgttTarget::new(base, &geo.map).expect("geometry dimension matches the target"),
+        base,
         geo,
+        normalized: false,
     }
 }
 
@@ -673,7 +928,8 @@ impl Ctx<'_> {
 }
 
 fn mix(seed: u64, a: u64, b: u64) -> u64 {
-    let mut z = seed ^ a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    let mut z =
+        seed ^ a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
@@ -709,7 +965,7 @@ fn find_basins(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> Option<MultipathRef
     let pf_cap = 6000_u64.saturating_add(250 * d as u64);
     let pf_budget = ((0.10 * ctx.cfg.max_evals as f64) as u64)
         .min(pf_cap)
-        .min(ctx.warm_left());
+        .min(ctx.warm_left() * 45 / 100);
     if pf_budget < 4 * (d as u64 + 1) {
         diag.notes
             .push(format!("pathfinder skipped: {pf_budget} evals < 4 (d + 1)"));
@@ -944,36 +1200,72 @@ fn has_multiscale_basins(r: &MultipathReference, weights: &[f64]) -> bool {
     hi - lo > 1.5
 }
 
-/// Phase 2: CGTT discovery and validation. Returns `(map, constant_hessian)`.
-fn discover(
+/// Minimum gradient evaluations needed to complete Stage 0 + Stage 1 anchor sweep at dim `d`.
+fn min_stage1_discovery_evals(d: usize) -> u64 {
+    let n_lanczos = DiscoveryConfig::default().n_lanczos.min(d) as u64;
+    33 + 4 * d as u64 * (1 + 2 * n_lanczos)
+}
+
+/// Warmup evaluations reserved for downstream PSIS tail diagnostics and kernel tuning.
+fn downstream_discovery_reserve(ctx: &Ctx<'_>) -> u64 {
+    300 + 32 * ctx.chains() as u64
+}
+
+fn shared_discovery_deadline(ctx: &Ctx<'_>) -> Option<Deadline> {
+    ctx.warm_deadline.and_then(|wd| {
+        let rem = wd.remaining();
+        if rem <= 0.0 {
+            Some(wd)
+        } else {
+            let cap_s = (rem * 0.45).clamp(0.05, 6.0).min(rem);
+            ctx.clock.deadline_from_now(Some(cap_s))
+        }
+    })
+}
+
+/// Phase 2: CGTT discovery and validation on an arbitrary target view (either the raw target
+/// or a local-Hessian pre-whitened view). Returns `(map, constant_hessian)`.
+#[allow(clippy::too_many_arguments)]
+fn discover_on(
     ctx: &Ctx<'_>,
+    target: &dyn Target,
     x0: &[f64],
     scale: &[f64],
     allow_full: bool,
+    budget_share: f64,
+    disc_dl: Option<Deadline>,
     diag: &mut SotaDiagnostics,
+    is_prewhitened: bool,
 ) -> (MultiDriverCgtt, Option<bool>) {
     let d = ctx.d();
     let identity = MultiDriverCgtt::identity(d);
+    if disc_dl.is_some_and(|dl| dl.passed()) {
+        return (identity, None);
+    }
+    let reserve = downstream_discovery_reserve(ctx);
+    let avail = ctx.warm_left().saturating_sub(reserve);
+    let share_cap = ((ctx.warm_left() as f64 * budget_share) as u64).min(avail);
     let full = allow_full
         && d <= 36
         && ctx.cfg.enable_cgtt
         && ctx.cfg.max_evals >= 1500.max(40 * d)
-        && ctx.warm_left() > 64;
-    // Without the full gate only Stage 0 fits: it then either declines or runs out of
-    // evaluations (the Hessian varies). For d > 36, Stage-2 SO(d) LM has O(d^6) cost and
-    // is skipped; Stage 0 still runs in <= 32 gradient evaluations.
-    let allowance = if full {
-        (ctx.warm_left() as f64 * 0.6) as u64
-    } else {
-        40.min(ctx.warm_left() / 2)
-    };
-    if allowance < 33 {
+        && share_cap >= min_stage1_discovery_evals(d);
+    // Without the full gate only Stage 0 fits (exact 32 gradient evaluations): it either
+    // declines (constant Hessian) or cancels immediately after Stage 0 before Stage 1 begins.
+    if is_prewhitened && !full {
+        return (identity, Some(false));
+    }
+    let allowance = if full { share_cap } else { 32.min(avail) };
+    if allowance < 32 {
         return (identity, None);
     }
     diag.cgtt_attempted = true;
-    let guard = ctx.warm_guard(allowance);
+    let start_used = ctx.budget.used();
+    let stop = start_used.saturating_add(allowance).min(ctx.warm_stop);
+    let eff_dl = disc_dl.or(ctx.warm_deadline);
+    let guard = BudgetedTarget::new(target, ctx.budget, stop, u64::MAX, eff_dl);
     let mut dcfg = DiscoveryConfig {
-        seed: mix(ctx.cfg.seed, 2, 0),
+        seed: mix(ctx.cfg.seed, if is_prewhitened { 22 } else { 2 }, 0),
         stage0_rel_tol: if d >= 40 { 1e-3 } else { 1e-6 },
         ..DiscoveryConfig::default()
     };
@@ -981,21 +1273,36 @@ fn discover(
         dcfg.lm_screen_iters = 3;
         dcfg.lm_full_iters = 24;
     }
-    let rep = match discover_conditional_subspace(&guard, x0, &dcfg) {
+    let rep = match discover_conditional_subspace_with_cancel(&guard, x0, &dcfg, || {
+        guard.exhausted()
+            || (!full && ctx.budget.used().saturating_sub(start_used) >= 32)
+            || disc_dl.is_some_and(|dl| dl.passed())
+    }) {
         Ok(r) => r,
         Err(e) => {
-            if full {
+            let used = ctx.budget.used().saturating_sub(start_used) as usize;
+            if is_prewhitened {
+                diag.cgtt_grad_evals += used;
+            } else {
+                diag.cgtt_grad_evals = used;
+            }
+            if full && !is_prewhitened {
                 diag.notes.push(format!("cgtt discovery failed: {e}"));
             }
             // Stage 0 never declined, so the Hessian varies.
             return (identity, Some(false));
         }
     };
-    diag.cgtt_declined_at_stage0 = rep.declined_at_stage0;
-    diag.cgtt_stage0_grad_evals = rep.stage0_grad_evals;
-    diag.cgtt_grad_evals = rep.grad_evals;
-    diag.cgtt_certified = rep.certified;
-    diag.cgtt_heldout_residual = rep.heldout_residual;
+    let actual_used = ctx.budget.used().saturating_sub(start_used) as usize;
+    if is_prewhitened {
+        diag.cgtt_grad_evals += actual_used;
+    } else {
+        diag.cgtt_declined_at_stage0 = rep.declined_at_stage0;
+        diag.cgtt_stage0_grad_evals = rep.stage0_grad_evals;
+        diag.cgtt_grad_evals = actual_used;
+        diag.cgtt_certified = rep.certified;
+        diag.cgtt_heldout_residual = rep.heldout_residual;
+    }
     if rep.declined_at_stage0 {
         return (identity, Some(true));
     }
@@ -1003,10 +1310,12 @@ fn discover(
         return (identity, Some(false));
     }
     if !rep.certified || !(rep.heldout_residual <= 1e-6) {
-        diag.notes.push(format!(
-            "cgtt rejected: failed certification (held-out residual {:.3e})",
-            rep.heldout_residual
-        ));
+        if !is_prewhitened {
+            diag.notes.push(format!(
+                "cgtt rejected: failed certification (held-out residual {:.3e})",
+                rep.heldout_residual
+            ));
+        }
         return (identity, Some(false));
     }
     // Forward / inverse round trip on points spread around the anchor.
@@ -1014,20 +1323,147 @@ fn discover(
     let mut rng = sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, 3, StreamTag::Fit, 0);
     for _ in 0..16 {
         let z = sampling::std_normal_vec(&mut rng, d);
-        let theta: Vec<f64> = x0.iter().zip(&z).zip(scale).map(|((a, b), s)| a + s * b).collect();
-        let back = rep.map.forward_latent(&rep.map.inverse_latent(&theta));
-        let lad = rep.map.log_abs_det(&rep.map.inverse_latent(&theta)[..rep.rank]);
-        let num: f64 = theta.iter().zip(&back.0).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt();
+        let theta: Vec<f64> = x0
+            .iter()
+            .zip(&z)
+            .zip(scale)
+            .map(|((a, b), s)| a + s * b)
+            .collect();
+        let inv = rep.map.inverse_latent(&theta);
+        let back = rep.map.forward_latent(&inv);
+        let lad = rep.map.log_abs_det(&inv[..rep.rank]);
+        let num: f64 = theta
+            .iter()
+            .zip(&back.0)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            .sqrt();
         let den = 1.0 + theta.iter().map(|v| v * v).sum::<f64>().sqrt();
-        err = err.max(if lad.is_finite() && back.1.is_finite() { num / den } else { f64::INFINITY });
+        err = err.max(if lad.is_finite() && back.1.is_finite() {
+            num / den
+        } else {
+            f64::INFINITY
+        });
     }
-    diag.cgtt_round_trip_err = err;
     if !(err <= 1e-8) {
-        diag.notes.push(format!("cgtt rejected: round-trip error {err:.3e}"));
+        if !is_prewhitened {
+            diag.cgtt_round_trip_err = err;
+            diag.notes
+                .push(format!("cgtt rejected: round-trip error {err:.3e}"));
+        }
         return (identity, Some(false));
     }
+    diag.cgtt_certified = rep.certified;
+    diag.cgtt_heldout_residual = rep.heldout_residual;
+    diag.cgtt_round_trip_err = err;
     diag.cgtt_rank = rep.rank;
     (rep.map, Some(false))
+}
+
+fn discover(
+    ctx: &Ctx<'_>,
+    x0: &[f64],
+    scale: &[f64],
+    allow_full: bool,
+    disc_dl: Option<Deadline>,
+    diag: &mut SotaDiagnostics,
+) -> (MultiDriverCgtt, Option<bool>) {
+    discover_on(
+        ctx, ctx.target, x0, scale, allow_full, 0.55, disc_dl, diag, false,
+    )
+}
+
+/// Compute a local SPD inverse-Hessian Cholesky factor `L_pre` at `x_ref` for
+/// `GL(d)`-invariant pre-whitened CGTT discovery (`2 d + 1` gradients).
+fn local_hessian_prewhitener(
+    ctx: &Ctx<'_>,
+    x_ref: &[f64],
+    scale: &[f64],
+    disc_dl: Option<Deadline>,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let d = ctx.d();
+    if d == 0
+        || d > 24
+        || disc_dl.is_some_and(|dl| dl.passed())
+        || !x_ref.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let need = 2 * d as u64 + 2;
+    let min_after = downstream_discovery_reserve(ctx) + min_stage1_discovery_evals(d);
+    if ctx.warm_left() < need + min_after {
+        return None;
+    }
+    let stop = ctx.budget.used().saturating_add(need).min(ctx.warm_stop);
+    let guard = BudgetedTarget::new(
+        ctx.target,
+        ctx.budget,
+        stop,
+        need,
+        disc_dl.or(ctx.warm_deadline),
+    );
+    let mut g0 = vec![0.0; d];
+    if !guard.log_density_grad(x_ref, &mut g0).is_finite() {
+        return None;
+    }
+    let mut neg_h = vec![0.0; d * d];
+    let mut x = x_ref.to_vec();
+    let mut plus = vec![0.0; d];
+    let mut minus = vec![0.0; d];
+    for j in 0..d {
+        let h = 1e-4 * scale[j].clamp(1e-3, 1e3);
+        x[j] = x_ref[j] + h;
+        if !guard.log_density_grad(&x, &mut plus).is_finite() {
+            return None;
+        }
+        x[j] = x_ref[j] - h;
+        if !guard.log_density_grad(&x, &mut minus).is_finite() {
+            return None;
+        }
+        x[j] = x_ref[j];
+        for i in 0..d {
+            neg_h[i * d + j] = (minus[i] - plus[i]) / (2.0 * h);
+        }
+    }
+    if guard.exhausted() || !neg_h.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (vals, vecs) = linalg::sym_eig(&neg_h, d);
+    if !vals.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let max_lam = vals.iter().copied().fold(0.0_f64, f64::max);
+    let min_lam = vals.iter().copied().fold(f64::INFINITY, f64::min);
+    if !(max_lam > 1e-8) || !(min_lam > 0.0) {
+        return None;
+    }
+    let mut cov = linalg::eig_rebuild(&vals, &vecs, d, |lam| 1.0 / lam.clamp(1e-8, 1e8));
+    linalg::cholesky(&mut cov, d).ok()?;
+    if !cov.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some((x_ref.to_vec(), cov))
+}
+
+/// Solve `pre_l * X = dom_chol` column-by-column; since both are lower triangular,
+/// `X` is lower triangular and satisfies `X X^T = pre_l^{-1} dom_chol dom_chol^T pre_l^{-T}`.
+fn prewhitened_chol(pre_l: &[f64], dom_chol: &[f64], d: usize) -> Option<Vec<f64>> {
+    let mut out = vec![0.0; d * d];
+    let mut col = vec![0.0; d];
+    for j in 0..d {
+        col.fill(0.0);
+        for i in j..d {
+            col[i] = dom_chol[i * d + j];
+        }
+        linalg::solve_lower(pre_l, d, &mut col);
+        for i in j..d {
+            if !col[i].is_finite() {
+                return None;
+            }
+            out[i * d + j] = col[i];
+        }
+    }
+    Some(out)
 }
 
 /// HZ-PSIS `k_hat` of a Gaussian proposal against the target.
@@ -1134,11 +1570,10 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
     let mut reference = find_basins(ctx, diag);
     refresh_basins(reference.as_ref(), diag);
 
-    // Dominant basin Gaussian (Laplace when certified).
-    let dominant = reference.as_ref().map(|r| {
-        let b = &r.basins[0];
-        b.laplace.clone().unwrap_or_else(|| b.q.clone())
-    });
+    // Dominant basin Gaussian: always keep the best-ELBO typical-set Pathfinder proposal
+    // `b.q` (never unconditionally override with a sharp MAP funnel-neck `b.laplace` that
+    // lost the CRN ELBO check).
+    let dominant = reference.as_ref().map(|r| r.basins[0].q.clone());
     let (x0, chol) = dominant.as_ref().map_or_else(
         || (vec![0.0; d], identity_chol(d)),
         |q| (q.mean.clone(), q.chol.clone()),
@@ -1151,11 +1586,120 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
             .as_ref()
             .is_some_and(|r| basins_are_separated(ctx, r, diag));
 
+    let disc_x0: &[f64] = reference
+        .as_ref()
+        .and_then(|r| r.basins[0].laplace.as_ref())
+        .map_or(x0.as_slice(), |lap| lap.mean.as_slice());
+    let disc_budget_start = ctx.budget.used();
+    let disc_dl = if multimodal {
+        None
+    } else {
+        shared_discovery_deadline(ctx)
+    };
     let (map, mut constant_hessian) = if multimodal {
         (MultiDriverCgtt::identity(d), Some(false))
     } else {
-        discover(ctx, &x0, &scale, true, diag)
+        discover(ctx, disc_x0, &scale, true, disc_dl, diag)
     };
+    let mut pre_geo: Option<LatentGeometry> = None;
+
+    // GL(d) affine-invariant CGTT discovery: when raw O(d) discovery yields rank 0 on a
+    // non-Gaussian target, pre-whiten by a local SPD inverse-Hessian Cholesky factor
+    // `L_pre` so oblique/anisotropically scaled fiber blocks become orthogonal in `w`-space.
+    if !multimodal
+        && constant_hessian == Some(false)
+        && diag.cgtt_rank == 0
+        && d <= 36
+        && ctx.cfg.enable_cgtt
+        && !disc_dl.is_some_and(|dl| dl.passed())
+        && ctx.warm_left() >= downstream_discovery_reserve(ctx) + min_stage1_discovery_evals(d)
+    {
+        let pre_cand = reference
+            .as_ref()
+            .and_then(|r| r.basins[0].laplace.as_ref())
+            .map(|lap| (lap.mean.clone(), lap.chol.clone()))
+            .or_else(|| {
+                if d > 24 {
+                    return None;
+                }
+                let mode_ref = reference
+                    .as_ref()
+                    .map(|r| r.basins[0].mode.as_slice())
+                    .filter(|m| m.len() == d && m.iter().all(|v| v.is_finite()));
+                mode_ref
+                    .and_then(|m| local_hessian_prewhitener(ctx, m, &scale, disc_dl))
+                    .or_else(|| local_hessian_prewhitener(ctx, &x0, &scale, disc_dl))
+            });
+        if let Some((pre_c, pre_l)) = pre_cand {
+            let pre_target = PrewhitenedTarget {
+                base: ctx.target,
+                center: &pre_c,
+                chol: &pre_l,
+            };
+            let w0 = vec![0.0; d];
+            let w_scale = vec![1.0; d];
+            let (pre_map, _) = discover_on(
+                ctx,
+                &pre_target,
+                &w0,
+                &w_scale,
+                true,
+                0.85,
+                disc_dl,
+                diag,
+                true,
+            );
+            if diag.cgtt_rank > 0 && pre_map.rank() > 0 {
+                let mut w_center: Vec<f64> = x0.iter().zip(&pre_c).map(|(a, b)| a - b).collect();
+                linalg::solve_lower(&pre_l, d, &mut w_center);
+                if !w_center.iter().all(|v| v.is_finite()) {
+                    w_center = vec![0.0; d];
+                }
+                let center_cand = pre_map.inverse_latent(&w_center);
+                let chol_w = prewhitened_chol(&pre_l, &chol, d).unwrap_or_else(|| identity_chol(d));
+                let chol_cand = driver_chol(&pre_map, &chol_w);
+                let pre_rank = pre_map.rank();
+                let cand_geo =
+                    LatentGeometry::dense(Some((pre_c, pre_l)), pre_map, center_cand, chol_cand);
+                let mut rt_err = 0.0_f64;
+                let mut rng =
+                    sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, 7, StreamTag::Fit, 0);
+                for _ in 0..16 {
+                    let y = sampling::std_normal_vec(&mut rng, d);
+                    let theta = cand_geo.to_theta(&y);
+                    let y_back = cand_geo.from_theta(&theta);
+                    let num: f64 = y
+                        .iter()
+                        .zip(&y_back)
+                        .map(|(a, b)| (a - b).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    let den = 1.0 + y.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    rt_err = rt_err.max(if num.is_finite() && den.is_finite() {
+                        num / den
+                    } else {
+                        f64::INFINITY
+                    });
+                }
+                if rt_err <= 1e-6 {
+                    diag.cgtt_round_trip_err = diag.cgtt_round_trip_err.max(rt_err);
+                    diag.notes.push(format!(
+                        "cgtt discovered via local-Hessian prewhitening (rank {pre_rank})"
+                    ));
+                    pre_geo = Some(cand_geo);
+                } else {
+                    diag.cgtt_rank = 0;
+                    diag.cgtt_certified = false;
+                    diag.notes.push(format!(
+                        "prewhitened cgtt rejected: composite round-trip error {rt_err:.3e}"
+                    ));
+                }
+            }
+        }
+    }
+    if diag.cgtt_attempted {
+        diag.cgtt_grad_evals = ctx.budget.used().saturating_sub(disc_budget_start) as usize;
+    }
     let rank = diag.cgtt_rank;
 
     let mut exact = if constant_hessian == Some(true) {
@@ -1198,26 +1742,37 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
         }
     }
 
-    let routed = if (multimodal || multiscale || diag.heavy_tailed) && reference.is_some() {
-        SotaKernel::MultiChartBridge
-    } else if constant_hessian == Some(true) {
-        SotaKernel::RowMhmc
-    } else {
-        SotaKernel::WalnutsNuts
-    };
+    let routed =
+        if d <= 96 && (multimodal || multiscale || diag.heavy_tailed) && reference.is_some() {
+            SotaKernel::MultiChartBridge
+        } else if constant_hessian == Some(true) {
+            SotaKernel::RowMhmc
+        } else {
+            if d > 96
+                && (multimodal || multiscale || diag.heavy_tailed)
+                && ctx.cfg.force_kernel.is_none()
+            {
+                diag.notes.push(format!(
+                    "bridge bypassed for high dimension ({d}d > 96); routing to NUTS"
+                ));
+            }
+            SotaKernel::WalnutsNuts
+        };
     let mut kernel = ctx.cfg.force_kernel.unwrap_or(routed);
     if kernel == SotaKernel::MultiChartBridge && reference.is_none() {
         kernel = SotaKernel::WalnutsNuts;
     }
 
     let exact_whitened = exact.is_some();
-    let mut geometry = if rank == 0 {
+    let mut geometry = if let Some(geo) = pre_geo {
+        geo
+    } else if rank == 0 {
         let (center, chol) = exact.unwrap_or((x0, chol));
-        LatentGeometry { map, center, chol }
+        LatentGeometry::dense(None, map, center, chol)
     } else {
         let center = map.inverse_latent(&x0);
         let chol = driver_chol(&map, &chol);
-        LatentGeometry { map, center, chol }
+        LatentGeometry::dense(None, map, center, chol)
     };
 
     if kernel == SotaKernel::MultiChartBridge {
@@ -1252,10 +1807,16 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
         let mut starts = Vec::new();
         // Even a single curved ridge can make the mode's Laplace metric a
         // poor global fit. Use Pathfinder's proposal when PSIS flags it.
-        if let Some(r) = reference
-            .as_ref()
-            .filter(|_| rank == 0 && (diag.n_basins_effective >= 2 || diag.psis_k_hat.is_some_and(|k| k > 0.45)))
-        {
+        if let Some(r) = reference.as_ref().filter(|r| {
+            let lap_mismatch = r.basins[0]
+                .laplace
+                .as_ref()
+                .is_some_and(|lap| (r.basins[0].q.log_det_half() - lap.log_det_half()).abs() > 0.5);
+            rank == 0
+                && (diag.n_basins_effective >= 2
+                    || diag.psis_k_hat.is_some_and(|k| k > 0.45)
+                    || lap_mismatch)
+        }) {
             let mut weights = diag.basin_weights.clone();
             for (b, w) in r.basins.iter().zip(&mut weights) {
                 if *w >= EFFECTIVE_WEIGHT {
@@ -1267,10 +1828,27 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
             let sum = weights.iter().sum::<f64>();
             weights.iter_mut().for_each(|w| *w /= sum);
             let (mean, mut cov) = basin_moments(r, &weights);
-            if linalg::cholesky(&mut cov, d).is_ok() {
-                geometry.center = mean;
-                geometry.chol = cov;
+            if d > 64 && !exact_whitened {
+                let diag_sd: Vec<f64> = (0..d)
+                    .map(|i| {
+                        let v = cov[i * d + i];
+                        if v.is_finite() && v > 0.0 {
+                            v.sqrt().clamp(1e-4, 1e4)
+                        } else {
+                            1.0
+                        }
+                    })
+                    .collect();
+                geometry.set_diagonal(mean, diag_sd);
+            } else if linalg::cholesky(&mut cov, d).is_ok() {
+                geometry.set_dense(mean, cov);
             }
+        } else if d > 64 && rank == 0 && !exact_whitened {
+            let diag_sd: Vec<f64> = (0..d)
+                .map(|i| q_sd(&geometry.chol, d, i).clamp(1e-4, 1e4))
+                .collect();
+            let center = geometry.center.clone();
+            geometry.set_diagonal(center, diag_sd);
         }
         fit_nuts(ctx, &geometry, &starts, diag)
     };
@@ -1285,15 +1863,24 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
 }
 
 fn q_sd(chol: &[f64], d: usize, i: usize) -> f64 {
-    (0..d).map(|k| chol[i * d + k].powi(2)).sum::<f64>().sqrt().max(1e-12)
+    (0..d)
+        .map(|k| chol[i * d + k].powi(2))
+        .sum::<f64>()
+        .sqrt()
+        .max(1e-12)
 }
 
 /// Overdispersed per-chain starts in `y` (`y = 0` is the anchor).
 fn chain_inits(ctx: &Ctx<'_>, spread: f64) -> Vec<Vec<f64>> {
     (0..ctx.chains())
         .map(|c| {
-            let mut rng =
-                sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, 100 + c as u64, StreamTag::Proposal, 0);
+            let mut rng = sampling::stream(
+                ctx.cfg.seed,
+                PhaseDomain::Pilot,
+                100 + c as u64,
+                StreamTag::Proposal,
+                0,
+            );
             sampling::std_normal_vec(&mut rng, ctx.d())
                 .into_iter()
                 .map(|v| spread * v)
@@ -1353,9 +1940,14 @@ fn try_exact_hessian_whitening(
     let delta = linalg::matvec(&chol, d, d, &g0);
     let cand_center: Vec<f64> = x0.iter().zip(delta).map(|(a, b)| a + b).collect();
     let lp_c = guard.log_density(&cand_center);
-    let center = if lp_c.is_finite() && lp_c >= lp0 - 1e-4 { cand_center } else { x0.to_vec() };
+    let center = if lp_c.is_finite() && lp_c >= lp0 - 1e-4 {
+        cand_center
+    } else {
+        x0.to_vec()
+    };
     linalg::cholesky(&mut chol, d).ok()?;
-    diag.notes.push(format!("row exact hessian cholesky whitening ({d}d)"));
+    diag.notes
+        .push(format!("row exact hessian cholesky whitening ({d}d)"));
     Some((center, chol))
 }
 
@@ -1384,9 +1976,19 @@ fn fit_row(
     };
     if n_warm >= 10 {
         let runs: Vec<(Vec<Vec<f64>>, f64, Vec<f64>)> = ctx.map_chains(|c| {
-            let guard = BudgetedTarget::new(ctx.target, ctx.budget, ctx.warm_stop, per_chain, ctx.warm_deadline);
+            let guard = BudgetedTarget::new(
+                ctx.target,
+                ctx.budget,
+                ctx.warm_stop,
+                per_chain,
+                ctx.warm_deadline,
+            );
             let lt = latent_target(&guard, geo);
-            let Ok(sampler) = RowMhmcSampler::new(&lt, config.clone(), RowIntegrator::SplitHarmonic(model.clone())) else {
+            let Ok(sampler) = RowMhmcSampler::new(
+                &lt,
+                config.clone(),
+                RowIntegrator::SplitHarmonic(model.clone()),
+            ) else {
                 return (Vec::new(), 0.0, inits[c].clone());
             };
             let Some(mut st) = RowState::new(&lt, inits[c].clone()) else {
@@ -1395,7 +1997,13 @@ fn fit_row(
             let mut out = Vec::with_capacity(n_warm);
             let mut moved = 0usize;
             for t in 0..n_warm {
-                let mut rng = sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, c as u64, StreamTag::Kernel, t as u64);
+                let mut rng = sampling::stream(
+                    ctx.cfg.seed,
+                    PhaseDomain::Pilot,
+                    c as u64,
+                    StreamTag::Kernel,
+                    t as u64,
+                );
                 let prev = st.clone();
                 let tr = sampler.transition(&mut st, &mut rng);
                 if guard.exhausted() {
@@ -1411,11 +2019,15 @@ fn fit_row(
         let rate = runs.iter().map(|r| r.1).sum::<f64>() / runs.len() as f64;
         if rate < 0.35 {
             config.step_size *= 0.5;
-            diag.notes.push(format!("row warmup move rate {rate:.2}; step halved"));
+            diag.notes
+                .push(format!("row warmup move rate {rate:.2}; step halved"));
         }
         inits = runs.iter().map(|r| r.2.clone()).collect();
         // DPLR fit: precision a I + V diag(lambda) V^T from the pooled warmup covariance.
-        let pooled: Vec<&Vec<f64>> = runs.iter().flat_map(|r| r.0.iter().skip(r.0.len() / 4)).collect();
+        let pooled: Vec<&Vec<f64>> = runs
+            .iter()
+            .flat_map(|r| r.0.iter().skip(r.0.len() / 4))
+            .collect();
         if !exact_whitened && pooled.len() >= 2 * d + 10 {
             if let Some(m) = fit_dplr(&pooled, d) {
                 diag.harmonic_rank = m.1;
@@ -1474,15 +2086,19 @@ fn fit_row(
                 if rate < 0.40 && pre_dplr_rate >= 0.45 {
                     model = FrozenDplrHarmonic::isotropic(vec![0.0; d], 1.0).expect("unit model");
                     diag.harmonic_rank = 0;
-                    diag.notes.push(format!("row rejected dplr: move rate {pre_dplr_rate:.2} -> {rate:.2}"));
+                    diag.notes.push(format!(
+                        "row rejected dplr: move rate {pre_dplr_rate:.2} -> {rate:.2}"
+                    ));
                 } else if rate < 0.45 {
                     config.step_size *= 0.65;
-                    diag.notes
-                        .push(format!("row post-dplr move rate {rate:.2}; step scaled 0.65"));
+                    diag.notes.push(format!(
+                        "row post-dplr move rate {rate:.2}; step scaled 0.65"
+                    ));
                 } else if rate > 0.90 {
                     config.step_size = (config.step_size * 1.25).min(1.6);
-                    diag.notes
-                        .push(format!("row post-dplr move rate {rate:.2}; step scaled 1.25"));
+                    diag.notes.push(format!(
+                        "row post-dplr move rate {rate:.2}; step scaled 1.25"
+                    ));
                 }
             }
         }
@@ -1519,7 +2135,9 @@ fn fit_dplr(draws: &[&Vec<f64>], d: usize) -> Option<(FrozenDplrHarmonic, usize)
     let a = (-logs[d / 2]).exp();
     let mut idx: Vec<usize> = (0..d).collect();
     idx.sort_by(|&i, &j| {
-        (vals[j].ln() + a.ln()).abs().total_cmp(&(vals[i].ln() + a.ln()).abs())
+        (vals[j].ln() + a.ln())
+            .abs()
+            .total_cmp(&(vals[i].ln() + a.ln()).abs())
     });
     let k = d.min(4);
     let mut v_cols = Vec::new();
@@ -1533,7 +2151,9 @@ fn fit_dplr(draws: &[&Vec<f64>], d: usize) -> Option<(FrozenDplrHarmonic, usize)
         lambda.push(prec - a);
     }
     let r = v_cols.len();
-    FrozenDplrHarmonic::new(mean, a, v_cols, lambda).ok().map(|m| (m, r))
+    FrozenDplrHarmonic::new(mean, a, v_cols, lambda)
+        .ok()
+        .map(|m| (m, r))
 }
 
 // ---------------------------------------------------------------------------- NUTS
@@ -1548,8 +2168,15 @@ fn walnuts_config() -> NutsConfig {
     }
 }
 
-/// One NUTS segment from `init`: returns the valid production draws (those completed before
-/// the guard refused a call), the final step size, and the divergences among them.
+struct NutsSegmentOut {
+    draws: Vec<Vec<f64>>,
+    final_step_size: f64,
+    n_divergent: u64,
+    completed_retune_steps: usize,
+}
+
+/// One NUTS segment from `init`: stops immediately on `guard.exhausted()` so aborted
+/// transitions never poison dual averaging, divergence counts, or production draws.
 fn nuts_segment(
     lt: &dyn Target,
     guard: &BudgetedTarget<'_>,
@@ -1561,13 +2188,11 @@ fn nuts_segment(
     config: &NutsConfig,
     seed: u64,
     chain: u32,
-) -> (Vec<Vec<f64>>, f64, u64) {
+) -> NutsSegmentOut {
     let d = init.len();
     let mut ev = TargetEvaluator::new(lt);
-    let mut valid = 0usize;
-    let mut div_valid = 0u64;
-    let mut stopped = false;
-    let res = run_nuts_chain_with_pretrained_metric(
+    let mut completed_retune_steps = 0_usize;
+    let res = run_nuts_chain_with_pretrained_metric_until(
         &mut ev,
         init,
         LowRankDiagMetric::diagonal(inv_mass),
@@ -1577,23 +2202,29 @@ fn nuts_segment(
         config,
         seed,
         chain,
-        |prod, divergent| {
-            if prod && !stopped {
-                if guard.exhausted() {
-                    stopped = true;
-                } else {
-                    valid += 1;
-                    div_valid += u64::from(divergent);
-                }
+        || guard.exhausted(),
+        |prod, _divergent| {
+            if !prod {
+                completed_retune_steps += 1;
             }
         },
     );
     match res {
         Ok(out) => {
-            let rows: Vec<Vec<f64>> = out.draws.chunks_exact(d).take(valid).map(<[f64]>::to_vec).collect();
-            (rows, out.final_step_size, div_valid)
+            let draws: Vec<Vec<f64>> = out.draws.chunks_exact(d).map(<[f64]>::to_vec).collect();
+            NutsSegmentOut {
+                draws,
+                final_step_size: out.final_step_size,
+                n_divergent: out.n_divergent,
+                completed_retune_steps,
+            }
         }
-        Err(_) => (Vec::new(), eps, 0),
+        Err(_) => NutsSegmentOut {
+            draws: Vec::new(),
+            final_step_size: eps,
+            n_divergent: 0,
+            completed_retune_steps: 0,
+        },
     }
 }
 
@@ -1605,36 +2236,65 @@ fn fit_nuts(
 ) -> (PlanKernel, Vec<Vec<f64>>) {
     let d = ctx.d();
     let mut config = walnuts_config();
-    if !starts.is_empty() {
+    if !starts.is_empty() && d <= 64 {
         // A single metric spanning several local tangents needs a more
         // conservative integration step in the high-curvature stretches.
         config.target_accept = 0.95;
     }
     let c = ctx.chains();
-    let per_chain = ctx.warm_left() / c as u64;
     let mut inits0 = chain_inits(ctx, if starts.is_empty() { 0.5 } else { 0.25 });
     for (init, mean) in inits0.iter_mut().zip(starts.iter().cycle()) {
         for (x, mu) in init.iter_mut().zip(geo.from_theta(mean)) {
             *x += mu;
         }
     }
+    // Partition remaining warmup eval budget: 65% Stage A, guaranteeing >= 35% for Stage B.
+    let stage_a_total = ctx.warm_left() * 65 / 100;
+    let stage_a_stop = ctx
+        .budget
+        .used()
+        .saturating_add(stage_a_total)
+        .min(ctx.warm_stop);
+    let per_chain_a = stage_a_total / c as u64;
     // Stage A: step-size retune + metric draws under the unit metric (cost guess 16 / step).
-    let steps = (per_chain * 6 / 10 / 16) as usize;
+    let steps = (per_chain_a / 16) as usize;
     let a_retune = (steps / 2).clamp(10, 150);
     let a_draws = (steps / 2).clamp(10, 150);
     let ones = vec![1.0; d];
-    let stage_a: Vec<(Vec<Vec<f64>>, f64, u64)> = ctx.map_chains(|k| {
-        let guard = BudgetedTarget::new(ctx.target, ctx.budget, ctx.warm_stop, per_chain * 6 / 10, ctx.warm_deadline);
-        let lt = latent_target(&guard, geo);
-        let (rows, eps, _) = nuts_segment(
-            &lt, &guard, &inits0[k], &ones, f64::NAN, a_retune, a_draws, &config,
-            mix(ctx.cfg.seed, 10, k as u64), k as u32,
+    let stage_a: Vec<(Vec<Vec<f64>>, f64, usize, u64)> = ctx.map_chains(|k| {
+        let guard = BudgetedTarget::new(
+            ctx.target,
+            ctx.budget,
+            stage_a_stop,
+            per_chain_a,
+            ctx.warm_deadline,
         );
-        (rows, eps, guard.used())
+        let lt = latent_target(&guard, geo);
+        let seg = nuts_segment(
+            &lt,
+            &guard,
+            &inits0[k],
+            &ones,
+            f64::NAN,
+            a_retune,
+            a_draws,
+            &config,
+            mix(ctx.cfg.seed, 10, k as u64),
+            k as u32,
+        );
+        (
+            seg.draws,
+            seg.final_step_size,
+            seg.completed_retune_steps,
+            guard.used(),
+        )
     });
-    let cost_a: u64 = stage_a.iter().map(|s| s.2).sum();
-    let steps_a: usize = stage_a.iter().map(|s| s.0.len()).sum::<usize>() + c * a_retune;
-    let pooled: Vec<&Vec<f64>> = stage_a.iter().flat_map(|s| s.0.iter().skip(s.0.len() / 3)).collect();
+    let cost_a: u64 = stage_a.iter().map(|s| s.3).sum();
+    let steps_a: usize = stage_a.iter().map(|s| s.0.len() + s.2).sum();
+    let pooled: Vec<&Vec<f64>> = stage_a
+        .iter()
+        .flat_map(|s| s.0.iter().skip(s.0.len() / 3))
+        .collect();
     let inv_mass = regularized_var(&pooled, d).unwrap_or_else(|| ones.clone());
     let inits_b: Vec<Vec<f64>> = stage_a
         .iter()
@@ -1644,29 +2304,67 @@ fn fit_nuts(
     // Stage B: retune the step size under the frozen metric.
     let per_chain_b = ctx.warm_left() / c as u64;
     let b_retune = ((per_chain_b / 12) as usize).clamp(5, 100);
-    let stage_b: Vec<(Vec<f64>, f64, u64)> = ctx.map_chains(|k| {
-        let guard = BudgetedTarget::new(ctx.target, ctx.budget, ctx.warm_stop, per_chain_b, ctx.warm_deadline);
+    let stage_b: Vec<(Vec<f64>, f64, usize, u64)> = ctx.map_chains(|k| {
+        let guard = BudgetedTarget::new(
+            ctx.target,
+            ctx.budget,
+            ctx.warm_stop,
+            per_chain_b,
+            ctx.warm_deadline,
+        );
         let lt = latent_target(&guard, geo);
-        let (rows, eps, _) = nuts_segment(
-            &lt, &guard, &inits_b[k], &inv_mass, f64::NAN, b_retune, 1, &config,
-            mix(ctx.cfg.seed, 11, k as u64), k as u32,
+        let seg = nuts_segment(
+            &lt,
+            &guard,
+            &inits_b[k],
+            &inv_mass,
+            f64::NAN,
+            b_retune,
+            1,
+            &config,
+            mix(ctx.cfg.seed, 11, k as u64),
+            k as u32,
         );
         let fallback = stage_a[k].1;
-        // A refused retune evaluation behaves like a divergence and can
-        // drive dual averaging to zero. Discard such an incomplete retune.
-        let eps = if !guard.exhausted() && eps.is_finite() && eps > 0.0 { eps } else { fallback };
-        (rows.last().cloned().unwrap_or_else(|| inits_b[k].clone()), eps, guard.used())
+        let eps = if seg.completed_retune_steps >= 3
+            && seg.final_step_size.is_finite()
+            && seg.final_step_size > 0.0
+        {
+            seg.final_step_size
+        } else if fallback.is_finite() && fallback > 0.0 {
+            fallback
+        } else if seg.final_step_size.is_finite() && seg.final_step_size > 0.0 {
+            seg.final_step_size
+        } else {
+            0.1
+        };
+        let completed_b = seg.draws.len() + seg.completed_retune_steps;
+        (
+            seg.draws
+                .last()
+                .cloned()
+                .unwrap_or_else(|| inits_b[k].clone()),
+            eps,
+            completed_b,
+            guard.used(),
+        )
     });
-    let cost_b: u64 = stage_b.iter().map(|s| s.2).sum();
-    let cost_per_draw = if steps_a > 0 {
-        ((cost_a + cost_b) as f64 / (steps_a + c * (b_retune + 1)) as f64).max(1.0)
+    let cost_b: u64 = stage_b.iter().map(|s| s.3).sum();
+    let steps_b: usize = stage_b.iter().map(|s| s.2).sum();
+    let actual_steps = steps_a + steps_b;
+    let cost_per_draw = if actual_steps > 0 {
+        ((cost_a + cost_b) as f64 / actual_steps as f64).max(1.0)
     } else {
         16.0
     };
     let step_sizes: Vec<f64> = stage_b
         .iter()
         .map(|s| {
-            let eps = if s.1.is_finite() && s.1 > 0.0 { s.1 } else { 0.1 };
+            let eps = if s.1.is_finite() && s.1 > 0.0 {
+                s.1
+            } else {
+                0.1
+            };
             if geo.map.rank() > 0 {
                 // In standardized coordinates the leapfrog energy error
                 // accumulates across the Gaussian fibers. Keep a margin
@@ -1695,6 +2393,14 @@ fn bridge_round_cost(cfg: &BridgeRunConfig) -> f64 {
     let m = cfg.betas.len();
     let per_replica = 2 * cfg.n_jumps + 1 + cfg.n_within * (cfg.row.window_len - 1);
     ((m - 1) * per_replica + 2 * m.div_ceil(2)) as f64
+}
+
+fn deo_edge_tries(completed_rounds: usize, start_parity: usize, edge: usize) -> usize {
+    if (edge & 1) == (start_parity & 1) {
+        completed_rounds.div_ceil(2)
+    } else {
+        completed_rounds / 2
+    }
 }
 
 fn fit_bridge(
@@ -1727,7 +2433,11 @@ fn fit_bridge(
     let n = ctx.cfg.draws_per_chain.max(2) as f64;
     let sampling = ctx.budget.cap().saturating_sub(ctx.warm_stop) as f64;
     let row = RowMhmcConfig {
-        window_len: if diag.heavy_tailed && !multimodal { 6 } else { 4 },
+        window_len: if diag.heavy_tailed && !multimodal {
+            6
+        } else {
+            4
+        },
         step_size: 0.75 / (d as f64).powf(0.25),
         step_jitter: 0.45,
         eta: 0.5,
@@ -1739,7 +2449,11 @@ fn fit_bridge(
         n_within: 1,
         n_jumps: 1,
     };
-    let m_max = if diag.heavy_tailed && !multimodal { 3 } else { 6 };
+    let m_max = if diag.heavy_tailed && !multimodal {
+        3
+    } else {
+        6
+    };
     for m in (2..=m_max).rev() {
         let betas: Vec<f64> = (0..m).map(|i| i as f64 / (m - 1) as f64).collect();
         let trial = BridgeRunConfig {
@@ -1751,7 +2465,10 @@ fn fit_bridge(
             break;
         }
     }
-    let trial = BridgeRunConfig { n_within: 2, ..config.clone() };
+    let trial = BridgeRunConfig {
+        n_within: 2,
+        ..config.clone()
+    };
     if c * n * bridge_round_cost(&trial) <= 0.85 * sampling {
         config = trial;
     }
@@ -1762,38 +2479,109 @@ fn fit_bridge(
     let per_chain = ctx.warm_left() / ctx.chains() as u64;
     let burn = ((per_chain as f64 / cost_per_round) as usize).min(40) & !1;
     let mut states: Vec<Vec<BridgeState>> = ctx.map_chains(|k| {
-        let mut rng = sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, 200 + k as u64, StreamTag::Island, 0);
-        config.betas.iter().map(|_| built.exact_reference_draw(&mut rng)).collect()
+        let mut rng = sampling::stream(
+            ctx.cfg.seed,
+            PhaseDomain::Pilot,
+            200 + k as u64,
+            StreamTag::Island,
+            0,
+        );
+        config
+            .betas
+            .iter()
+            .map(|_| built.exact_reference_draw(&mut rng))
+            .collect()
     });
     drop(built);
     let phase1 = burn / 2;
-    for (phase, rounds) in [phase1, burn - phase1].into_iter().enumerate() {
+    let phase2_rounds = burn - phase1;
+    let mut phase2_completed = phase2_rounds == 0;
+    let mut phase2_rate_evidence = false;
+    let mut phase2_min_swap = 0.0_f64;
+    let mut phase2_within_move = 0.0_f64;
+    for (phase, rounds) in [phase1, phase2_rounds].into_iter().enumerate() {
         if rounds == 0 {
             continue;
         }
+        let start_parity = if phase == 0 { 0 } else { phase1 & 1 };
         let allowance = ctx.warm_left() / ctx.chains() as u64;
-        let runs = ctx.map_chains(|k| {
-            let guard = BudgetedTarget::new(ctx.target, ctx.budget, ctx.warm_stop, allowance, ctx.warm_deadline);
-            let bridge = MultiChartResidualBridge::new(&guard, charts.clone(), &weights).expect("validated charts");
+        let runs: Vec<(Vec<BridgeState>, f64, Vec<f64>, usize)> = ctx.map_chains(|k| {
+            let guard = BudgetedTarget::new(
+                ctx.target,
+                ctx.budget,
+                ctx.warm_stop,
+                allowance,
+                ctx.warm_deadline,
+            );
+            let bridge = MultiChartResidualBridge::new(&guard, charts.clone(), &weights)
+                .expect("validated charts");
             let seed = mix(ctx.cfg.seed, 21 + phase as u64, k as u64);
-            match bridge.run_deo(&states[k], &config, rounds, seed) {
-                Ok(run) if !guard.exhausted() => (run.states, run.cold_within_move),
-                _ => (states[k].clone(), 0.0),
+            match bridge.run_deo_until(&states[k], &config, rounds, start_parity, seed, || {
+                guard.exhausted()
+            }) {
+                Ok(run) if !run.draws.is_empty() => (
+                    run.states,
+                    run.cold_within_move,
+                    run.swap_accept,
+                    run.draws.len(),
+                ),
+                _ => (states[k].clone(), 0.0, Vec::new(), 0),
             }
         });
         if phase == 0 && phase1 >= 2 {
-            let rate = runs.iter().map(|r| r.1).sum::<f64>() / runs.len() as f64;
-            if rate < 0.20 {
-                config.row.step_size *= 0.30;
-            } else if rate < 0.35 {
-                config.row.step_size *= 0.5;
-            } else if rate < 0.45 {
-                config.row.step_size *= 0.70;
-            } else if rate > 0.90 {
-                config.row.step_size = (config.row.step_size * 1.25).min(1.2);
+            let total_r: usize = runs.iter().map(|r| r.3).sum();
+            if total_r > 0 {
+                let rate = runs.iter().map(|r| r.1 * r.3 as f64).sum::<f64>() / total_r as f64;
+                if rate < 0.20 {
+                    config.row.step_size *= 0.30;
+                } else if rate < 0.35 {
+                    config.row.step_size *= 0.5;
+                } else if rate < 0.45 {
+                    config.row.step_size *= 0.70;
+                } else if rate > 0.90 {
+                    config.row.step_size = (config.row.step_size * 1.25).min(1.2);
+                }
+            }
+        }
+        if phase == 1 {
+            phase2_completed = runs.iter().any(|r| r.3 == rounds);
+            let n_edges = config.betas.len().saturating_sub(1);
+            let mut edge_acc = vec![0.0_f64; n_edges];
+            let mut edge_try = vec![0_usize; n_edges];
+            let mut cold_move_weighted = 0.0_f64;
+            let mut cold_rounds = 0_usize;
+            for r in &runs {
+                if r.3 == 0 {
+                    continue;
+                }
+                cold_move_weighted += r.1 * r.3 as f64;
+                cold_rounds += r.3;
+                for e in 0..n_edges {
+                    let tries = deo_edge_tries(r.3, start_parity, e);
+                    edge_acc[e] += tries as f64 * r.2.get(e).copied().unwrap_or(0.0);
+                    edge_try[e] += tries;
+                }
+            }
+            if cold_rounds > 0 && edge_try.iter().all(|&t| t > 0) {
+                phase2_rate_evidence = true;
+                phase2_within_move = cold_move_weighted / cold_rounds as f64;
+                phase2_min_swap = edge_acc
+                    .iter()
+                    .zip(&edge_try)
+                    .map(|(&a, &t)| a / t as f64)
+                    .fold(1.0_f64, f64::min);
             }
         }
         states = runs.into_iter().map(|r| r.0).collect();
+    }
+    if ctx.cfg.force_kernel.is_none()
+        && ((!phase2_completed && phase2_rounds > 0)
+            || (burn >= 4
+                && (!phase2_rate_evidence || phase2_min_swap < 0.02 || phase2_within_move < 0.02)))
+    {
+        return Err(format!(
+            "bridge burn-in stalled (completed={phase2_completed}, evidence={phase2_rate_evidence}, min_swap={phase2_min_swap:.3}, cold_within_move={phase2_within_move:.3})"
+        ));
     }
     diag.step_size = config.row.step_size;
     Ok(PlanKernel::Bridge {
@@ -1824,14 +2612,25 @@ pub fn certify_uncensored_coupled_burnin(
     seed: u64,
     require: bool,
 ) -> CoupledBurnInCertification {
-    let mut cfg = CoupledConfig::from_kernel(eps, n_steps.max(1), Metric::Diag(inv_mass_diag), lag, 1, n_pairs.max(1), seed);
+    let mut cfg = CoupledConfig::from_kernel(
+        eps,
+        n_steps.max(1),
+        Metric::Diag(inv_mass_diag),
+        lag,
+        1,
+        n_pairs.max(1),
+        seed,
+    );
     cfg.max_iters = max_iters.max(cfg.lag + 1);
     let res = run_coupled(target, pi0, &cfg);
     let certified = res.unbiased_complete && res.n_censored == 0 && !res.meeting_times.is_empty();
     let (tv_upper, burn_in) = if certified {
         let max_tau = res.meeting_times.iter().copied().max().unwrap_or(0);
         let t = (0..=max_tau).find(|&t| tv_upper_bound(&res.meeting_times, cfg.lag, t) <= 0.05);
-        (tv_upper_bound(&res.meeting_times, cfg.lag, t.unwrap_or(max_tau)), t)
+        (
+            tv_upper_bound(&res.meeting_times, cfg.lag, t.unwrap_or(max_tau)),
+            t,
+        )
     } else {
         (1.0, None)
     };
@@ -1860,44 +2659,71 @@ struct ChainRun {
     charts: Vec<usize>,
 }
 
-/// Thinning that spends (at most ~90% of) a chain's allowance on `n` kept draws.
-fn thin_for(allowance: u64, n: usize, cost: f64, time_left: f64, secs_per_eval: f64) -> usize {
-    let by_evals = 0.9 * allowance as f64 / (n as f64 * cost.max(1.0));
+/// State-independent uniform thinning stride selected purely from warmup cost and budgets.
+fn thin_for(
+    allowance: u64,
+    n: usize,
+    cost: f64,
+    time_left: f64,
+    secs_per_eval: f64,
+    eval_headroom: f64,
+) -> usize {
+    let by_evals = eval_headroom * allowance as f64 / (n as f64 * cost.max(1.0));
     let by_time = if secs_per_eval > 0.0 && time_left.is_finite() {
-        0.8 * time_left / (secs_per_eval * n as f64 * cost.max(1.0))
+        (eval_headroom * 0.9) * time_left / (secs_per_eval * n as f64 * cost.max(1.0))
     } else {
         f64::INFINITY
     };
     (by_evals.min(by_time).floor() as usize).clamp(1, 16)
 }
 
-fn sample_plan(ctx: &Ctx<'_>, plan: &SotaPlan, secs_per_eval: f64, diag: &mut SotaDiagnostics) -> Vec<ChainRun> {
+fn sample_plan(
+    ctx: &Ctx<'_>,
+    plan: &SotaPlan,
+    secs_per_eval: f64,
+    diag: &mut SotaDiagnostics,
+) -> Vec<ChainRun> {
     let c = ctx.chains();
     let n = ctx.cfg.draws_per_chain.max(1);
     let start = ctx.budget.used();
     let allowance = ctx.budget.cap().saturating_sub(start) / c as u64;
     let time_left = ctx.deadline.map_or(f64::INFINITY, |d| d.remaining());
     // Sequential chains share the clock.
-    let seq_factor = if ctx.cfg.parallel_chains { 1.0 } else { c as f64 };
+    let seq_factor = if ctx.cfg.parallel_chains {
+        1.0
+    } else {
+        c as f64
+    };
     let time_per_chain = time_left / seq_factor;
     let geo = &plan.geometry;
     match &plan.kernel {
         PlanKernel::Row { config, model } => {
             let cost = (config.window_len - 1) as f64;
-            let thin = thin_for(allowance, n, cost, time_per_chain, secs_per_eval);
+            let thin = thin_for(allowance, n, cost, time_per_chain, secs_per_eval, 0.90);
             diag.thin = thin;
             ctx.map_chains(|k| {
-                let guard = BudgetedTarget::new(ctx.target, ctx.budget, u64::MAX, allowance, ctx.deadline);
+                let guard =
+                    BudgetedTarget::new(ctx.target, ctx.budget, u64::MAX, allowance, ctx.deadline);
                 let lt = latent_target(&guard, geo);
                 let mut draws = Vec::with_capacity(n);
                 if let (Ok(sampler), Some(mut st)) = (
-                    RowMhmcSampler::new(&lt, config.clone(), RowIntegrator::SplitHarmonic(model.clone())),
+                    RowMhmcSampler::new(
+                        &lt,
+                        config.clone(),
+                        RowIntegrator::SplitHarmonic(model.clone()),
+                    ),
                     RowState::new(&lt, plan.inits[k].clone()),
                 ) {
                     let mut t = 0u64;
                     'outer: while draws.len() < n {
                         for _ in 0..thin {
-                            let mut rng = sampling::stream(ctx.cfg.seed, PhaseDomain::Production, k as u64, StreamTag::Kernel, t);
+                            let mut rng = sampling::stream(
+                                ctx.cfg.seed,
+                                PhaseDomain::Production,
+                                k as u64,
+                                StreamTag::Kernel,
+                                t,
+                            );
                             t += 1;
                             sampler.transition(&mut st, &mut rng);
                             if guard.exhausted() {
@@ -1907,85 +2733,163 @@ fn sample_plan(ctx: &Ctx<'_>, plan: &SotaPlan, secs_per_eval: f64, diag: &mut So
                         draws.push(geo.to_theta(&st.q));
                     }
                 }
-                ChainRun { draws, n_divergent: 0, swap_accept: Vec::new(), jump_accept: 0.0, within_move: 0.0, charts: Vec::new() }
+                ChainRun {
+                    draws,
+                    n_divergent: 0,
+                    swap_accept: Vec::new(),
+                    jump_accept: 0.0,
+                    within_move: 0.0,
+                    charts: Vec::new(),
+                }
             })
         }
-        PlanKernel::Nuts { inv_mass, step_sizes, config, cost_per_draw } => {
-            let thin = thin_for(allowance, n, *cost_per_draw, time_per_chain, secs_per_eval);
+        PlanKernel::Nuts {
+            inv_mass,
+            step_sizes,
+            config,
+            cost_per_draw,
+        } => {
+            // Variable-cost trajectories: choose a state-independent uniform stride with
+            // evaluation headroom and retain the fixed prefix `(X_s, X_{2s}, ..., X_{ns})` so
+            // stopping times never introduce post-hoc selection bias.
+            let thin = thin_for(
+                allowance,
+                n,
+                *cost_per_draw,
+                time_per_chain,
+                secs_per_eval,
+                0.80,
+            );
             diag.thin = thin;
             ctx.map_chains(|k| {
-                let guard = BudgetedTarget::new(ctx.target, ctx.budget, u64::MAX, allowance, ctx.deadline);
+                let guard =
+                    BudgetedTarget::new(ctx.target, ctx.budget, u64::MAX, allowance, ctx.deadline);
                 let lt = latent_target(&guard, geo);
                 let mut draws = Vec::with_capacity(n);
                 let mut last = plan.inits[k].clone();
                 let mut div = 0u64;
                 let mut chunk_idx = 0u64;
+                let mut seen = 0usize;
                 while draws.len() < n && !guard.exhausted() {
-                    let want = ((n - draws.len()) * thin).min(64.max(thin));
-                    let (rows, _, dv) = nuts_segment(
-                        &lt, &guard, &last, inv_mass, step_sizes[k], 0, want, config,
-                        mix(ctx.cfg.seed, 30 + chunk_idx, k as u64), k as u32,
+                    let rem_transitions = (n - draws.len()) * thin - (seen % thin);
+                    let want = rem_transitions.clamp(1, 64);
+                    let seg = nuts_segment(
+                        &lt,
+                        &guard,
+                        &last,
+                        inv_mass,
+                        step_sizes[k],
+                        0,
+                        want,
+                        config,
+                        mix(ctx.cfg.seed, 30 + chunk_idx, k as u64),
+                        k as u32,
                     );
                     chunk_idx += 1;
-                    if rows.is_empty() {
+                    if seg.draws.is_empty() {
                         break;
                     }
-                    div += dv;
-                    for (i, r) in rows.iter().enumerate() {
-                        if (i + 1) % thin == 0 && draws.len() < n {
+                    div += seg.n_divergent;
+                    last = seg.draws.last().cloned().unwrap_or(last);
+                    for r in &seg.draws {
+                        seen += 1;
+                        if seen % thin == 0 && draws.len() < n {
                             draws.push(geo.to_theta(r));
                         }
                     }
-                    last = rows.last().cloned().unwrap_or(last);
                 }
-                ChainRun { draws, n_divergent: div, swap_accept: Vec::new(), jump_accept: 0.0, within_move: 0.0, charts: Vec::new() }
+                ChainRun {
+                    draws,
+                    n_divergent: div,
+                    swap_accept: Vec::new(),
+                    jump_accept: 0.0,
+                    within_move: 0.0,
+                    charts: Vec::new(),
+                }
             })
         }
-        PlanKernel::Bridge { charts, weights, config, states, cost_per_round } => {
-            let thin = thin_for(allowance, n, *cost_per_round, time_per_chain, secs_per_eval);
+        PlanKernel::Bridge {
+            charts,
+            weights,
+            config,
+            states,
+            cost_per_round,
+        } => {
+            let thin = thin_for(
+                allowance,
+                n,
+                *cost_per_round,
+                time_per_chain,
+                secs_per_eval,
+                0.90,
+            );
             diag.thin = thin;
             ctx.map_chains(|k| {
-                let guard = BudgetedTarget::new(ctx.target, ctx.budget, u64::MAX, allowance, ctx.deadline);
-                let bridge = MultiChartResidualBridge::new(&guard, charts.clone(), weights).expect("validated charts");
+                let guard =
+                    BudgetedTarget::new(ctx.target, ctx.budget, u64::MAX, allowance, ctx.deadline);
+                let bridge = MultiChartResidualBridge::new(&guard, charts.clone(), weights)
+                    .expect("validated charts");
                 let mut st = states[k].clone();
                 let mut draws = Vec::with_capacity(n);
                 let mut kept_charts = Vec::with_capacity(n);
-                let mut swap_sum = vec![0.0; config.betas.len() - 1];
+                let n_edges = config.betas.len() - 1;
+                let mut swap_acc_sum = vec![0.0; n_edges];
+                let mut swap_try_sum = vec![0_usize; n_edges];
                 let mut jump_sum = 0.0;
                 let mut within_sum = 0.0;
-                let mut n_chunks = 0usize;
+                let mut total_rounds = 0usize;
                 let mut chunk_idx = 0u64;
-                while draws.len() < n {
-                    let k_draws = (n - draws.len()).min(8);
-                    let rounds = (k_draws * thin).next_multiple_of(2);
-                    let Ok(run) = bridge.run_deo(&st, config, rounds, mix(ctx.cfg.seed, 40 + chunk_idx, k as u64)) else {
+                let mut seen = 0usize;
+                let mut parity = 0usize;
+                while draws.len() < n && !guard.exhausted() {
+                    let rem_rounds = (n - draws.len()) * thin - (seen % thin);
+                    let rounds = rem_rounds.min(16.max(2 * thin)).max(1);
+                    let chunk_parity = parity;
+                    let Ok(run) = bridge.run_deo_until(
+                        &st,
+                        config,
+                        rounds,
+                        chunk_parity,
+                        mix(ctx.cfg.seed, 40 + chunk_idx, k as u64),
+                        || guard.exhausted(),
+                    ) else {
                         break;
                     };
                     chunk_idx += 1;
-                    if guard.exhausted() {
+                    let completed = run.draws.len();
+                    if completed == 0 {
                         break;
                     }
-                    for (i, (x, ch)) in run.draws.iter().zip(&run.charts).enumerate() {
-                        if (i + 1) % thin == 0 && draws.len() < n {
-                            draws.push(x.clone());
-                            kept_charts.push(*ch);
+                    parity = (chunk_parity + completed) % 2;
+                    for (x, ch) in run.draws.into_iter().zip(run.charts) {
+                        seen += 1;
+                        if seen % thin == 0 && draws.len() < n {
+                            draws.push(x);
+                            kept_charts.push(ch);
                         }
                     }
-                    for (s, a) in swap_sum.iter_mut().zip(&run.swap_accept) {
-                        *s += a;
+                    for e in 0..n_edges {
+                        let tries = deo_edge_tries(completed, chunk_parity, e);
+                        swap_acc_sum[e] += tries as f64 * run.swap_accept[e];
+                        swap_try_sum[e] += tries;
                     }
-                    jump_sum += run.jump_accept;
-                    within_sum += run.within_move;
-                    n_chunks += 1;
+                    let w = completed as f64;
+                    jump_sum += w * run.jump_accept;
+                    within_sum += w * run.within_move;
+                    total_rounds += completed;
                     st = run.states;
                 }
-                let nc = n_chunks.max(1) as f64;
+                let nr = total_rounds.max(1) as f64;
                 ChainRun {
                     draws,
                     n_divergent: 0,
-                    swap_accept: swap_sum.iter().map(|s| s / nc).collect(),
-                    jump_accept: jump_sum / nc,
-                    within_move: within_sum / nc,
+                    swap_accept: swap_acc_sum
+                        .iter()
+                        .zip(&swap_try_sum)
+                        .map(|(&a, &t)| if t > 0 { a / t as f64 } else { 0.0 })
+                        .collect(),
+                    jump_accept: jump_sum / nr,
+                    within_move: within_sum / nr,
                     charts: kept_charts,
                 }
             })
@@ -2108,23 +3012,46 @@ fn run_fitted(
 
     if cfg.require_coupled_burnin {
         let share = (budget.remaining() as f64 * 0.3) as u64;
-        let guard = BudgetedTarget::new(target, budget, budget.used() + share, u64::MAX, ctx.deadline);
+        let guard = BudgetedTarget::new(
+            target,
+            budget,
+            budget.used() + share,
+            u64::MAX,
+            ctx.deadline,
+        );
         let lt = latent_target(&guard, &plan.geometry);
         let pi0 = GaussianProposal::isotropic(vec![0.0; d], 1.0);
         let (eps, inv_mass) = match &plan.kernel {
-            PlanKernel::Nuts { inv_mass, step_sizes, .. } => (
+            PlanKernel::Nuts {
+                inv_mass,
+                step_sizes,
+                ..
+            } => (
                 step_sizes.iter().copied().fold(f64::INFINITY, f64::min),
                 inv_mass.clone(),
             ),
             _ => (0.5 / (d as f64).powf(0.25), vec![1.0; d]),
         };
-        let eps = if eps.is_finite() && eps > 0.0 { eps } else { 0.1 };
+        let eps = if eps.is_finite() && eps > 0.0 {
+            eps
+        } else {
+            0.1
+        };
         let n_steps = ((1.5 / eps).ceil() as usize).clamp(1, 64);
         let n_pairs = cfg.n_chains.max(2);
         let per_iter = (2 * (n_steps + 1) * n_pairs) as u64;
         let max_iters = (share / per_iter.max(1)).max(2) as usize;
         let cert = certify_uncensored_coupled_burnin(
-            &lt, &pi0, eps, n_steps, inv_mass, 1, n_pairs, max_iters, mix(cfg.seed, 50, 0), true,
+            &lt,
+            &pi0,
+            eps,
+            n_steps,
+            inv_mass,
+            1,
+            n_pairs,
+            max_iters,
+            mix(cfg.seed, 50, 0),
+            true,
         );
         let abstain = cert.abstain || guard.exhausted() && !cert.certified;
         diag.coupled = Some(cert);
@@ -2149,8 +3076,10 @@ fn run_fitted(
         diag.bridge_swap_accept = (0..m)
             .map(|i| runs.iter().map(|r| r.swap_accept[i]).sum::<f64>() / runs.len() as f64)
             .collect();
-        diag.bridge_jump_accept = runs.iter().map(|r| r.jump_accept).sum::<f64>() / runs.len() as f64;
-        diag.bridge_within_move = runs.iter().map(|r| r.within_move).sum::<f64>() / runs.len() as f64;
+        diag.bridge_jump_accept =
+            runs.iter().map(|r| r.jump_accept).sum::<f64>() / runs.len() as f64;
+        diag.bridge_within_move =
+            runs.iter().map(|r| r.within_move).sum::<f64>() / runs.len() as f64;
         let mut occ = vec![0.0; charts.len()];
         let total: usize = runs.iter().map(|r| r.charts.len()).sum();
         for r in &runs {
@@ -2167,7 +3096,10 @@ fn run_fitted(
             diag,
         );
     }
-    let chains: Vec<Vec<Vec<f64>>> = runs.into_iter().map(|r| r.draws.into_iter().take(n_out).collect()).collect();
+    let chains: Vec<Vec<Vec<f64>>> = runs
+        .into_iter()
+        .map(|r| r.draws.into_iter().take(n_out).collect())
+        .collect();
     if chains.iter().flatten().flatten().any(|v| !v.is_finite()) {
         return SotaRunOutput::abstain("non-finite pushed-forward draw", diag);
     }
