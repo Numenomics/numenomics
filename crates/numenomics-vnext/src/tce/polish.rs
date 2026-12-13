@@ -190,7 +190,7 @@ fn nth_prime(k: usize) -> usize {
 }
 
 /// Base-`base` radical-inverse (Halton) coordinate in `[0, 1)` for 1-based index `idx`.
-fn halton_value(mut idx: usize, base: usize) -> f64 {
+pub(crate) fn halton_value(mut idx: usize, base: usize) -> f64 {
     let mut f = 1.0_f64;
     let mut r = 0.0_f64;
     let b = base as f64;

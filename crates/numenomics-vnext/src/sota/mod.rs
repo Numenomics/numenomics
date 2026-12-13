@@ -30,5 +30,5 @@ pub use multichart_tail::{
 pub use plan::{
     BudgetedTarget, CoupledBurnInCertification, Deadline, EvalBudget, LatentGeometry, PlanKernel,
     SotaDiagnostics, SotaKernel, SotaPlan, SotaRunConfig, SotaRunOutput, Stopwatch,
-    certify_uncensored_coupled_burnin, fit_sota_plan, run_sota,
+    certify_uncensored_coupled_burnin, fit_sota_plan, run_sota, run_sota_with_plan,
 };

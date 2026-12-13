@@ -665,3 +665,166 @@ fn rotated_ill_cond_100d_gaussian_recovers_tight_moments() {
         assert!((v / var[j] - 1.0).abs() < var_tol, "direction {j}: variance {v} vs {}", var[j]);
     }
 }
+
+fn planar_config() -> SotaRunConfig {
+    SotaRunConfig {
+        max_evals: 240_000,
+        draws_per_chain: 1_000,
+        seed: 42,
+        ..SotaRunConfig::default()
+    }
+}
+
+#[test]
+fn symmetry_axis_and_rotated_2d_funnel_discovers_cgtt_rank_one() {
+    let variance = 1.35_f64.powi(2);
+    for angle in [0.0_f64, 0.73] {
+        let (s, c) = angle.sin_cos();
+        let rotate = move |t: &[f64]| [c * t[0] + s * t[1], c * t[1] - s * t[0]];
+        let evaluate = move |t: &[f64], g: &mut [f64]| {
+            let [x, y] = rotate(t);
+            let precision = (-y).exp();
+            let gx = -precision * x;
+            let gy = -y / variance + 0.5 * (x * x * precision - 1.0);
+            g[0] = c * gx - s * gy;
+            g[1] = s * gx + c * gy;
+            -0.5 * (y * y / variance + y + x * x * precision)
+        };
+        let target = FnTarget::new(2, move |t: &[f64]| evaluate(t, &mut [0.0; 2]), evaluate);
+        // Include an off-axis anchor where neither Hessian eigenvector is the driver.
+        for anchor in [[0.0; 2], [0.7, -0.2]] {
+            // One Lanczos direction at the origin puts every anchor on the symmetry axis.
+            let cfg = DiscoveryConfig {
+                n_lanczos: if anchor == [0.0; 2] { 1 } else { 2 },
+                ..DiscoveryConfig::default()
+            };
+            let rep = discover_conditional_subspace(&target, &anchor, &cfg).unwrap();
+            assert!(rep.certified && rep.rank == 1, "{rep:?}");
+            assert!(rotate(rep.map.w_a())[0].abs() < 1e-6);
+        }
+        let (out, plan) = numenomics_vnext::sota::run_sota_with_plan(&target, &planar_config());
+        let geo = plan.unwrap().geometry;
+        assert_eq!((geo.center().len(), geo.chol().len()), (2, 4));
+        assert_eq!(geo.chol()[3], 1.0);
+        let diag = &out.diagnostics;
+        assert_eq!(diag.cgtt_rank, 1, "{diag:?}");
+        assert!(diag.cgtt_certified);
+        assert_eq!(diag.n_divergent, 0, "{diag:?}");
+        let draws: Vec<Vec<Vec<f64>>> = out
+            .chains
+            .iter()
+            .map(|ch| ch.iter().map(|t| rotate(t).to_vec()).collect())
+            .collect();
+        let (_, vx, _) = pooled_stats(&draws, 0);
+        let (_, vy, _) = pooled_stats(&draws, 1);
+        assert!((vy / variance - 1.0).abs() < 0.15, "driver variance {vy}");
+        assert!(
+            (vx / (0.5 * variance).exp() - 1.0).abs() < 0.25,
+            "fiber variance {vx}"
+        );
+    }
+}
+
+fn fd_target(lp: impl Fn(&[f64]) -> f64 + Copy + Send + Sync) -> impl Target {
+    FnTarget::new(2, lp, move |x: &[f64], g: &mut [f64]| {
+        let mut p = [x[0], x[1]];
+        for j in 0..2 {
+            p[j] = x[j] + 1e-5;
+            let plus = lp(&p);
+            p[j] = x[j] - 1e-5;
+            g[j] = (plus - lp(&p)) / 2e-5;
+            p[j] = x[j];
+        }
+        lp(x)
+    })
+}
+
+#[test]
+fn curved_2d_banana_and_squiggle_with_fd_grad_reject_cgtt_and_sample_cleanly() {
+    let cfg = planar_config();
+    for banana in [true, false] {
+        // X ~ N(0,1), Y = f(X) + N(0, 0.5²). Both bends have zero mean.
+        let target = fd_target(move |x| {
+            let bend = if banana {
+                x[0].powi(2) - 1.0
+            } else {
+                (2.0 * x[0]).sin()
+            };
+            -0.5 * x[0].powi(2) - 2.0 * (x[1] - bend).powi(2)
+        });
+        let out = run_sota(&target, &cfg);
+        let diag = &out.diagnostics;
+        assert_eq!(diag.cgtt_rank, 0, "{diag:?}");
+        assert_eq!(diag.kernel, Some(SotaKernel::WalnutsNuts), "{diag:?}");
+        assert!(diag.step_size > 0.02, "{diag:?}");
+        assert_eq!(diag.draws_per_chain, cfg.draws_per_chain, "{diag:?}");
+        let vy = if banana {
+            2.25
+        } else {
+            0.25 + 0.5 * (1.0 - (-8.0_f64).exp())
+        };
+        for (j, truth) in [1.0, vy].into_iter().enumerate() {
+            let (m, v, _) = pooled_stats(&out.chains, j);
+            assert!(
+                m.abs() < 0.12 && (v / truth - 1.0).abs() < 0.25,
+                "banana={banana} coordinate {j}, mean={m}, variance={v} expected {truth}"
+            );
+        }
+    }
+}
+
+#[test]
+fn connected_2d_donut_ring_is_not_fragmented_into_bridge() {
+    let target = fd_target(|x| -0.5 * ((x[0].hypot(x[1]) - 2.5) / 0.30).powi(2));
+    let out = run_sota(&target, &planar_config());
+    assert_eq!(
+        out.diagnostics.kernel,
+        Some(SotaKernel::WalnutsNuts),
+        "{:?}",
+        out.diagnostics
+    );
+    let mut counts = [0; 4];
+    for x in out.chains.iter().flatten() {
+        counts[usize::from(x[0] > 0.0) + 2 * usize::from(x[1] > 0.0)] += 1;
+    }
+    let n: usize = counts.iter().sum();
+    assert!(
+        counts.iter().all(|&k| k as f64 > 0.18 * n as f64),
+        "{counts:?}"
+    );
+}
+
+#[test]
+fn nested_2d_spike_and_slab_discovers_spike_and_routes_to_bridge() {
+    let target = fd_target(|x| {
+        let component =
+            |dx: f64, dy: f64, sd: f64| -0.5 * (dx * dx + dy * dy) / sd.powi(2) - 2.0 * sd.ln();
+        logsumexp(&[
+            component(x[0], x[1], 1.6),
+            component(x[0] - 1.0, x[1] + 0.8, 0.07),
+        ])
+    });
+    let out = run_sota(&target, &planar_config());
+    let diag = &out.diagnostics;
+    assert!(diag.n_basins_effective >= 2, "{diag:?}");
+    assert_eq!(diag.kernel, Some(SotaKernel::MultiChartBridge), "{diag:?}");
+    let draws = out.pooled();
+    let spike = draws
+        .iter()
+        .filter(|x| (x[0] - 1.0).hypot(x[1] + 0.8) < 0.35)
+        .count();
+    let mass = spike as f64 / draws.len() as f64;
+    assert!((0.38..=0.62).contains(&mass), "spike mass={mass}, {diag:?}");
+}
+
+#[test]
+fn heavy_tailed_2d_student_t_rejects_cgtt_and_routes_to_bridge() {
+    let a = core::f64::consts::FRAC_1_SQRT_2;
+    let q = [a, -a, a, a];
+    let target = rotated_elliptical(&q, &[0.0; 2], &[1.72, 0.28], Some(1.8));
+    let out = run_sota(&target, &planar_config());
+    let diag = &out.diagnostics;
+    assert_eq!(diag.cgtt_rank, 0, "{diag:?}");
+    assert!(diag.heavy_tailed, "{diag:?}");
+    assert_eq!(diag.kernel, Some(SotaKernel::MultiChartBridge));
+}

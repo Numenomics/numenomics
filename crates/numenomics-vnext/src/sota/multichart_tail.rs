@@ -297,6 +297,11 @@ impl BridgeChart {
         &self.center
     }
 
+    /// Lower-triangular scale, row-major.
+    pub fn chol(&self) -> &[f64] {
+        &self.chol
+    }
+
     /// Optional radial tail map.
     pub const fn radial(&self) -> Option<RadialF2> {
         self.radial
@@ -386,6 +391,7 @@ pub struct MultiChartResidualBridge<'t> {
     target: &'t dyn Target,
     charts: Vec<BridgeChart>,
     log_w: Vec<f64>,
+    defensive_step_scale: f64,
 }
 
 impl core::fmt::Debug for MultiChartResidualBridge<'_> {
@@ -444,6 +450,8 @@ pub struct BridgeRun {
     pub jump_accept: f64,
     /// Fraction of within-chart transitions that selected a different window state.
     pub within_move: f64,
+    /// Within-chart move rate at beta = 1 (pooled rate if no cold steps).
+    pub cold_within_move: f64,
     /// Final replica states.
     pub states: Vec<BridgeState>,
 }
@@ -533,8 +541,21 @@ impl<'t> MultiChartResidualBridge<'t> {
             }
             w[0] = floor;
         }
+        // Cache the median mode scale relative to the defensive scale.
+        // Taking ratios in log space avoids overflows for extreme charts.
+        let defensive_step_scale = if charts.len() > 1 {
+            let mut ratios: Vec<_> = charts[1..].iter()
+                .map(|c| ((c.log_det_l - charts[0].log_det_l) / d as f64).exp())
+                .collect();
+            ratios.sort_by(f64::total_cmp);
+            let n = ratios.len();
+            (0.5 * (ratios[(n - 1) / 2] + ratios[n / 2])).clamp(0.15, 1.0)
+        } else {
+            1.0
+        };
         Ok(Self {
             target,
+            defensive_step_scale,
             charts,
             log_w: w.iter().map(|v| v.ln()).collect(),
         })
@@ -563,24 +584,7 @@ impl<'t> MultiChartResidualBridge<'t> {
         }
         let elbos: Vec<f64> = reference.basins.iter().map(|b| b.elbo).collect();
         let w_modes = crate::num::normalize_log_weights(&elbos);
-        // Mixture mean and covariance of the basin Gaussians.
-        let mut mean = vec![0.0; d];
-        for (b, w) in reference.basins.iter().zip(&w_modes) {
-            for (m, v) in mean.iter_mut().zip(&b.q.mean) {
-                *m += w * v;
-            }
-        }
-        let mut cov = vec![0.0; d * d];
-        for (b, w) in reference.basins.iter().zip(&w_modes) {
-            let c = b.q.cov();
-            for i in 0..d {
-                for j in 0..d {
-                    let di = b.q.mean[i] - mean[i];
-                    let dj = b.q.mean[j] - mean[j];
-                    cov[i * d + j] += w * (c[i * d + j] + di * dj);
-                }
-            }
-        }
+        let (mean, mut cov) = basin_moments(reference, &w_modes);
         for v in &mut cov {
             *v *= cfg.defensive_inflation;
         }
@@ -779,7 +783,12 @@ impl<'t> MultiChartResidualBridge<'t> {
             chart: state.chart,
             beta,
         };
-        let sampler = RowMhmcSampler::new(&latent, row.clone(), RowIntegrator::Leapfrog)?;
+        // Fixed for the whole reversible transition, independent of z and p.
+        let mut row = row.clone();
+        if state.chart == 0 && beta > 0.25 {
+            row.step_size *= self.defensive_step_scale;
+        }
+        let sampler = RowMhmcSampler::new(&latent, row, RowIntegrator::Leapfrog)?;
         let Some(mut rs) = RowState::new(&latent, state.z.clone()) else {
             return Ok((0, 0));
         };
@@ -823,6 +832,7 @@ impl<'t> MultiChartResidualBridge<'t> {
         let mut swap_acc = vec![0_usize; m - 1];
         let mut swap_try = vec![0_usize; m - 1];
         let (mut jump_acc, mut jump_try) = (0_usize, 0_usize);
+        let (mut cold_moves, mut cold_steps) = (0_usize, 0_usize);
         let (mut within_moves, mut within_steps) = (0_usize, 0_usize);
         let mut draws = Vec::with_capacity(n_rounds);
         let mut charts = Vec::with_capacity(n_rounds);
@@ -846,6 +856,10 @@ impl<'t> MultiChartResidualBridge<'t> {
                 let (moved, steps) = self.within_chart_counted(st, betas[i], &cfg.row, cfg.n_within, &mut rng)?;
                 within_moves += moved;
                 within_steps += steps;
+                if i == m - 1 {
+                    cold_moves += moved;
+                    cold_steps += steps;
+                }
             }
             // DEO: even rounds swap (0,1), (2,3), ...; odd rounds (1,2), (3,4), ...
             let mut rng = sampling::stream(seed, PhaseDomain::Production, m as u64, StreamTag::Resample, round as u64);
@@ -874,6 +888,7 @@ impl<'t> MultiChartResidualBridge<'t> {
             draws.push(self.position(cold));
             charts.push(cold.chart);
         }
+        let within_move = within_moves as f64 / within_steps.max(1) as f64;
         Ok(BridgeRun {
             draws,
             charts,
@@ -883,8 +898,32 @@ impl<'t> MultiChartResidualBridge<'t> {
                 .map(|(a, t)| if *t > 0 { *a as f64 / *t as f64 } else { 0.0 })
                 .collect(),
             jump_accept: if jump_try > 0 { jump_acc as f64 / jump_try as f64 } else { 0.0 },
-            within_move: within_moves as f64 / within_steps.max(1) as f64,
+            within_move,
+            cold_within_move: if cold_steps > 0 { cold_moves as f64 / cold_steps as f64 } else { within_move },
             states,
         })
     }
+}
+
+/// Mean and total covariance (within and between basins) for normalized weights.
+pub(super) fn basin_moments(reference: &MultipathReference, weights: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let d = reference.basins[0].q.mean.len();
+    let mut mean = vec![0.0; d];
+    for (b, w) in reference.basins.iter().zip(weights) {
+        for (m, v) in mean.iter_mut().zip(&b.q.mean) {
+            *m += w * v;
+        }
+    }
+    let mut cov = vec![0.0; d * d];
+    for (b, w) in reference.basins.iter().zip(weights) {
+        let c = b.q.cov();
+        for i in 0..d {
+            for j in 0..d {
+                let di = b.q.mean[i] - mean[i];
+                let dj = b.q.mean[j] - mean[j];
+                cov[i * d + j] += w * (c[i * d + j] + di * dj);
+            }
+        }
+    }
+    (mean, cov)
 }

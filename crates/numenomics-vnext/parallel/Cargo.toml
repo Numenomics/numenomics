@@ -1,0 +1,20 @@
+[package]
+name = "numenomics-vnext-parallel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+rayon.workspace = true
+numenomics-algo = { path = "../../numenomics-algo", features = ["parallel"] }
+numenomics-cert-pdmp = { path = "../../numenomics-cert-pdmp", features = ["parallel"] }
+numenomics-ir = { path = "../../numenomics-ir", features = ["faer"] }
+numenomics-sbi = { path = "../../numenomics-sbi", features = ["parallel"] }
+
+[lints]
+workspace = true

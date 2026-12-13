@@ -228,8 +228,10 @@ fn discover_rotated(
 ) -> (usize, Vec<f64>, f64, bool) {
     let target = rotated(d, r.to_vec(), f);
     let z0 = mul_t(r, d, x0);
-    let rep = discover_conditional_subspace(&target, &z0, &DiscoveryConfig::default())
-        .expect("discovery");
+    // Exercise the rank-four search explicitly beyond the planner's default cap.
+    let cfg = DiscoveryConfig { max_rank: Some(d / 2), ..DiscoveryConfig::default() };
+    let rep = discover_conditional_subspace(&target, &z0, &cfg).expect("discovery");
+    assert!(rep.commuting_residual <= cfg.exact_tol, "{rep:?}");
     let p_true = conj(r, d, &coordinate_projector(d, truth));
     let err = frob_diff(&rep.driver_projector, &p_true);
     eprintln!(
@@ -272,7 +274,9 @@ fn glmm_rotated_recover_rank_one_and_are_equivariant() {
         let (r1, p1, e1, c1) = discover_rotated(d, &rm, f, &x0, &[0]);
         assert_eq!((r0, r1), (1, 1), "counts = {counts}");
         assert!(e0 < 0.15 && e1 < 0.15, "counts = {counts}: errors {e0} {e1}");
-        assert!(c0 && c1, "counts = {counts}: exact splitting not certified");
+        // Independent conditional GLMM coordinates commute, but the likelihood
+        // changes their scores away from the standard Gaussian law.
+        assert!(!c0 && !c1, "counts = {counts}: non-Gaussian fibers certified");
         let eq = frob_diff(&p1, &conj(&rm, d, &p0));
         eprintln!("glmm counts={counts} equivariance {eq:.3e}");
         assert!(eq < 1e-9, "counts = {counts}: equivariance defect {eq}");

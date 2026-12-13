@@ -9,11 +9,9 @@
 //!    Stage-0 gate declines constant-Hessian (Gaussian) targets in `<= 32` gradients (`r = 0`);
 //!    hierarchies with a driver subspace get a [`MultiDriverCgtt`] (`r >= 1`) after a
 //!    held-out residual and forward/inverse round-trip check, and the target is pulled back through [`CgttTarget`].
-//! 3. **Routing** — several *separated* basins (effective basins whose connecting chords
-//!    drop by more than 3 nats — effective basins without such a barrier are fragments of
-//!    one curved ridge, e.g. a funnel neck, and discovery still runs at the dominant one)
-//!    or heavy tails (HZ-PSIS `k_hat > 0.45` of the basin
-//!    Gaussian, non-hierarchical) select the [`MultiChartResidualBridge`] (defensive chart
+//! 3. **Routing** — separated basins (a barrier above 3 nats on both the mode and mean
+//!    graphs), distinct nested scales, or heavy tails (HZ-PSIS `k_hat > 0.45` confirmed
+//!    by radial decay) select the [`MultiChartResidualBridge`] (defensive chart
 //!    weight `>= 1 / (2 (B + 1))`, [`RadialF2`](crate::sota::RadialF2) tails, DEO ladder sized
 //!    to the sampling budget); a constant Hessian selects `ROW-MHMC` with Newton–Cholesky
 //!    whitening when affordable, otherwise a fitted [`FrozenDplrHarmonic`].
@@ -42,7 +40,7 @@ use crate::sota::harmonic_window::{
     FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState, WindowOrigin,
 };
 use crate::sota::multichart_tail::{
-    BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, MultiChartResidualBridge,
+    BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, MultiChartResidualBridge, basin_moments,
 };
 use crate::target::{Target, TargetEvaluator};
 use crate::tce::coupled::{CoupledConfig, run_coupled, tv_upper_bound};
@@ -499,6 +497,16 @@ impl LatentGeometry {
         self.center.len()
     }
 
+    /// Affine center in CGTT latent coordinates.
+    pub fn center(&self) -> &[f64] {
+        &self.center
+    }
+
+    /// Lower-triangular whitening factor, row-major.
+    pub fn chol(&self) -> &[f64] {
+        &self.chol
+    }
+
     /// The CGTT.
     pub const fn map(&self) -> &MultiDriverCgtt {
         &self.map
@@ -699,93 +707,241 @@ fn regularized_var(draws: &[&Vec<f64>], d: usize) -> Option<Vec<f64>> {
 fn find_basins(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> Option<MultipathReference> {
     let d = ctx.d();
     let pf_cap = 6000_u64.saturating_add(250 * d as u64);
-    let pf_budget = ((0.10 * ctx.cfg.max_evals as f64) as u64).min(pf_cap).min(ctx.warm_left());
+    let pf_budget = ((0.10 * ctx.cfg.max_evals as f64) as u64)
+        .min(pf_cap)
+        .min(ctx.warm_left());
     if pf_budget < 4 * (d as u64 + 1) {
-        diag.notes.push(format!("pathfinder skipped: {pf_budget} evals < 4 (d + 1)"));
+        diag.notes
+            .push(format!("pathfinder skipped: {pf_budget} evals < 4 (d + 1)"));
         return None;
     }
     let guard = ctx.warm_guard(pf_budget);
-    let pcfg = PathfinderConfig::new(pf_budget as usize, mix(ctx.cfg.seed, 1, 0), 0.05);
-    match multipath_basins(&guard, None, &pcfg, 0.1) {
-        Ok(r) if !r.basins.is_empty() => Some(r),
-        Ok(_) => None,
+    let pilot = d <= 16 && pf_budget >= 400;
+    let initial = if pilot {
+        pf_budget * 65 / 100
+    } else {
+        pf_budget
+    };
+    let pcfg = PathfinderConfig::new(initial as usize, mix(ctx.cfg.seed, 1, 0), 0.05);
+    let mut r = match multipath_basins(&guard, None, &pcfg, 0.1) {
+        Ok(r) if !r.basins.is_empty() => r,
+        Ok(_) => return None,
         Err(e) => {
             diag.notes.push(format!("pathfinder failed: {e}"));
-            None
+            return None;
+        }
+    };
+    if pilot {
+        let n = (pf_budget as usize / 14).clamp(96, 320);
+        let mut rng = sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, 1, StreamTag::Proposal, 0);
+        for round in 0..2 {
+            if guard.used() + n as u64 >= pf_budget || guard.exhausted() {
+                break;
+            }
+            let mut draws = Vec::with_capacity(n);
+            let mut lw = Vec::with_capacity(n);
+            for i in 0..n {
+                let x = if d <= 4 && i < n / 2 {
+                    r.basins[0]
+                        .q
+                        .unwhiten(&halton_normal(round * (n / 2) + i + 1, d))
+                } else {
+                    r.mixture.sample(&mut rng)
+                };
+                lw.push(guard.log_density(&x) - r.mixture.log_prob(&x));
+                draws.push(x);
+            }
+            let mut order: Vec<_> = (0..n).filter(|&i| lw[i].is_finite()).collect();
+            order.sort_by(|&i, &j| lw[j].total_cmp(&lw[i]));
+            let Some(&top) = order.first() else { break };
+            if lw[top] - lw[order[order.len() / 2]] <= 1.5
+                && !pareto_k(&lw).is_some_and(|k| k >= 0.5)
+            {
+                break;
+            }
+            let distance = |i: usize| {
+                r.basins
+                    .iter()
+                    .map(|b| {
+                        let z = b.q.whiten(&draws[i]);
+                        linalg::dot(&z, &z)
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let far = order
+                .iter()
+                .take(16)
+                .copied()
+                .max_by(|&i, &j| distance(i).total_cmp(&distance(j)))
+                .unwrap_or(top);
+            // Account for the pilot draws as well as Pathfinder's internal counter.
+            r.config.max_evals = r.n_evals + pf_budget.saturating_sub(guard.used()) as usize;
+            r.restart_from(&guard, &draws[top]);
+            if far != top {
+                r.restart_from(&guard, &draws[far]);
+            }
+        }
+    }
+    Some(r)
+}
+
+fn halton_normal(index: usize, d: usize) -> Vec<f64> {
+    [2, 3, 5, 7, 11, 13, 17, 19][..d]
+        .iter()
+        .map(|&base| crate::num::norm_quantile(crate::tce::polish::halton_value(index, base)))
+        .collect()
+}
+
+fn pareto_k(lw: &[f64]) -> Option<f64> {
+    numenomics_diag::psis::compute_hz_psis(lw, numenomics_diag::psis::TiedWeightsPolicy::Undefined)
+        .k_hat
+}
+
+const EFFECTIVE_WEIGHT: f64 = 0.02;
+
+fn refresh_basins(reference: Option<&MultipathReference>, diag: &mut SotaDiagnostics) {
+    diag.basin_weights = reference.map_or_else(Vec::new, |r| {
+        crate::num::normalize_log_weights(&r.basins.iter().map(|b| b.elbo).collect::<Vec<_>>())
+    });
+    diag.n_basins = diag.basin_weights.len();
+    diag.n_basins_effective = diag
+        .basin_weights
+        .iter()
+        .filter(|&&w| w >= EFFECTIVE_WEIGHT)
+        .count()
+        .max(1);
+    diag.origin_anchor = reference.is_none();
+}
+
+/// Label connected components under all edges except the one being tested.
+fn components(n: usize, edges: &[(usize, usize)], skip: Option<usize>) -> Vec<usize> {
+    let mut labels: Vec<_> = (0..n).collect();
+    for (k, &(i, j)) in edges.iter().enumerate() {
+        if Some(k) != skip {
+            let (a, b) = (labels[i], labels[j]);
+            for l in &mut labels {
+                if *l == b {
+                    *l = a;
+                }
+            }
+        }
+    }
+    labels
+}
+
+/// Probe short local chords along Prim's Euclidean minimum spanning tree.
+/// A blocked edge gets a second chance via the nearest alternative across its cut.
+fn connect_ridge(
+    guard: &BudgetedTarget<'_>,
+    points: &[&[f64]],
+    connected: &mut Vec<(usize, usize)>,
+) {
+    let n = points.len();
+    let mut edges = Vec::new();
+    for i in 0..n {
+        for j in i + 1..n {
+            let dist: f64 = points[i]
+                .iter()
+                .zip(points[j])
+                .map(|(x, y)| (x - y).powi(2))
+                .sum();
+            edges.push((dist, i, j));
+        }
+    }
+    edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut seen = vec![false; n];
+    seen[0] = true;
+    let mut tree = Vec::new();
+    while let Some(&(_, i, j)) = edges.iter().find(|&&(_, i, j)| seen[i] != seen[j]) {
+        tree.push((i, j));
+        seen[i] = true;
+        seen[j] = true;
+    }
+    let lp: Vec<_> = points.iter().map(|x| guard.log_density(x)).collect();
+    let traversable = |i: usize, j: usize| {
+        if !lp[i].is_finite() || !lp[j].is_finite() {
+            return true; // An invalid endpoint provides no evidence of separation.
+        }
+        let mut worst = f64::INFINITY;
+        for k in 1..8 {
+            let t = f64::from(k) / 8.0;
+            let x: Vec<_> = points[i]
+                .iter()
+                .zip(points[j])
+                .map(|(a, b)| a + t * (b - a))
+                .collect();
+            worst = worst.min(guard.log_density(&x));
+        }
+        lp[i].min(lp[j]) - worst <= 3.0
+    };
+    for (k, &(i, j)) in tree.iter().enumerate() {
+        if traversable(i, j) {
+            connected.push((i, j));
+        } else {
+            let labels = components(n, &tree, Some(k));
+            if let Some(&(_, a, b)) = edges
+                .iter()
+                .find(|&&(_, a, b)| (a, b) != (i, j) && labels[a] != labels[b])
+            {
+                if traversable(a, b) {
+                    connected.push((a, b));
+                }
+            }
         }
     }
 }
 
-/// Are the effective basins genuinely separated modes, or fragments of one connected
-/// geometry? Pathfinder can fragment a curved ridge (a funnel neck is the canonical
-/// case) into several Jeffreys-distinct Gaussians along the ridge; routing those to the
-/// bridge would skip the conditional-subspace discovery that flattens the ridge.
-/// A pair counts as separated only when the log density along **both** chords (between
-/// the basin modes and between the basin Gaussian means, 7 interior probes each) falls
-/// by more than 3 nats below the lower endpoint — a ~20-fold density valley. When the
-/// warmup budget cannot afford the probes, or there are fewer than two effective basins
-/// to probe, fall back to *not separated* so unprobed ridge fragments still get CGTT
-/// discovery instead of skipping it for the bridge.
-fn basins_are_separated(
-    ctx: &Ctx<'_>,
-    reference: &MultipathReference,
-    weights: &[f64],
-    diag: &mut SotaDiagnostics,
-) -> bool {
-    let effective: Vec<usize> = weights
+fn basins_are_separated(ctx: &Ctx<'_>, r: &MultipathReference, diag: &SotaDiagnostics) -> bool {
+    let effective: Vec<_> = r
+        .basins
         .iter()
-        .enumerate()
-        .filter(|&(_, &w)| w >= 0.02)
-        .map(|(i, _)| i)
-        .take(4)
+        .zip(&diag.basin_weights)
+        .filter(|&(_, &w)| w >= EFFECTIVE_WEIGHT)
+        .map(|(b, _)| b)
+        .take(12)
         .collect();
-    if effective.len() < 2 {
+    let n = effective.len();
+    if n < 2 {
         return false;
     }
-    let n_probes = 7_u64;
-    let eval_budget = 2 * effective.len() as u64
-        + 2 * n_probes * (effective.len() as u64 - 1);
-    if ctx.warm_left() < eval_budget + 64 {
+    let allowance = (2 * n + 28 * (n - 1)) as u64;
+    if ctx.warm_left() < allowance + 64 {
         return false;
     }
-    let guard = ctx.warm_guard(eval_budget);
-    // drops[kind][j - 1]: chord barrier of effective basin j against the dominant one.
-    let mut drops = vec![vec![0.0; effective.len() - 1]; 2];
-    for kind in 0..2 {
-        let point = |basin: usize| -> &Vec<f64> {
-            let b = &reference.basins[basin];
-            if kind == 0 { &b.mode } else { &b.q.mean }
-        };
-        let lp_dom = guard.log_density(point(effective[0]));
-        for (jj, &bi) in effective.iter().enumerate().skip(1) {
-            let a = point(effective[0]);
-            let b = point(bi);
-            let lp_b = guard.log_density(b);
-            let mut worst = f64::INFINITY;
-            for k in 1..=n_probes {
-                let t = k as f64 / (n_probes + 1) as f64;
-                let x: Vec<f64> = a.iter().zip(b).map(|(u, v)| (1.0 - t) * u + t * v).collect();
-                worst = worst.min(guard.log_density(&x));
-            }
-            drops[kind][jj - 1] = if lp_dom.is_finite() && lp_b.is_finite() {
-                let drop = lp_dom.min(lp_b) - worst;
-                if drop.is_nan() { 0.0 } else { drop }
-            } else {
-                0.0
-            };
+    let guard = ctx.warm_guard(allowance);
+    let mut connected = Vec::new();
+    for modes in [true, false] {
+        let points: Vec<&[f64]> = effective
+            .iter()
+            .map(|b| {
+                if modes {
+                    b.mode.as_slice()
+                } else {
+                    b.q.mean.as_slice()
+                }
+            })
+            .collect();
+        connect_ridge(&guard, &points, &mut connected);
+    }
+    // A cut must be blocked in both representations. Equivalently, the union
+    // of low-barrier edges must still have more than one component.
+    let labels = components(n, &connected, None);
+    !guard.exhausted() && labels.iter().any(|&l| l != labels[0])
+}
+
+fn has_multiscale_basins(r: &MultipathReference, weights: &[f64]) -> bool {
+    let d = r.basins[0].q.mean.len();
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for (b, &w) in r.basins.iter().zip(weights) {
+        if w >= EFFECTIVE_WEIGHT {
+            // Compare log standard deviations. chol_log_det returns log det(LLᵀ).
+            let scale = b.q.log_det_half() / d as f64;
+            lo = lo.min(scale);
+            hi = hi.max(scale);
         }
     }
-    let separated = drops[0]
-        .iter()
-        .zip(&drops[1])
-        .any(|(&mode_drop, &mean_drop)| mode_drop > 3.0 && mean_drop > 3.0);
-    diag.notes.push(format!(
-        "basin barrier check: mode drops {:?}, mean drops {:?} -> {}",
-        drops[0],
-        drops[1],
-        if separated { "separated modes" } else { "one connected geometry (ridge fragments)" }
-    ));
-    separated
+    hi - lo > 1.5
 }
 
 /// Phase 2: CGTT discovery and validation. Returns `(map, constant_hessian)`.
@@ -816,11 +972,15 @@ fn discover(
     }
     diag.cgtt_attempted = true;
     let guard = ctx.warm_guard(allowance);
-    let dcfg = DiscoveryConfig {
+    let mut dcfg = DiscoveryConfig {
         seed: mix(ctx.cfg.seed, 2, 0),
         stage0_rel_tol: if d >= 40 { 1e-3 } else { 1e-6 },
         ..DiscoveryConfig::default()
     };
+    if d > 16 {
+        dcfg.lm_screen_iters = 3;
+        dcfg.lm_full_iters = 24;
+    }
     let rep = match discover_conditional_subspace(&guard, x0, &dcfg) {
         Ok(r) => r,
         Err(e) => {
@@ -842,9 +1002,9 @@ fn discover(
     if rep.rank == 0 || !ctx.cfg.enable_cgtt {
         return (identity, Some(false));
     }
-    if !(rep.heldout_residual <= 1e-6) {
+    if !rep.certified || !(rep.heldout_residual <= 1e-6) {
         diag.notes.push(format!(
-            "cgtt rejected: held-out residual {:.3e} > 1e-6",
+            "cgtt rejected: failed certification (held-out residual {:.3e})",
             rep.heldout_residual
         ));
         return (identity, Some(false));
@@ -883,21 +1043,96 @@ fn psis_k_hat(ctx: &Ctx<'_>, q: &GaussianProposal, n: usize) -> Option<f64> {
     if guard.exhausted() {
         return None;
     }
-    numenomics_diag::psis::compute_hz_psis(&lw, numenomics_diag::psis::TiedWeightsPolicy::Undefined)
-        .k_hat
+    pareto_k(&lw)
+}
+
+/// Distinguish a polynomial tail from a Gaussian that misses a curved ridge.
+fn confirm_polynomial_tail(ctx: &Ctx<'_>, q: &GaussianProposal) -> bool {
+    let guard = ctx.warm_guard(9);
+    let mut rng = sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, 5, StreamTag::Proposal, 0);
+    let lp = guard.log_density(&q.mean);
+    let mut hits = 0;
+    for _ in 0..4 {
+        let u = sampling::std_normal_vec(&mut rng, ctx.d());
+        let norm = linalg::dot(&u, &u).sqrt();
+        let drop = |r: f64| {
+            let z: Vec<_> = u.iter().map(|x| r * x / norm).collect();
+            lp - guard.log_density(&q.unwhiten(&z))
+        };
+        let (d4, d8) = (drop(4.0), drop(8.0));
+        if d4.is_finite() && d8.is_finite() && d4 > 0.5 && d8 / d4 < 1.95 {
+            hits += 1;
+        }
+    }
+    !guard.exhausted() && hits >= 2
+}
+
+/// Stage 0 is local. Check the quadratic prediction throughout the fitted
+/// Gaussian and return the most underestimated point for a possible restart.
+fn gaussian_discrepancy(ctx: &Ctx<'_>, center: &[f64], chol: &[f64]) -> (f64, Option<Vec<f64>>) {
+    let d = ctx.d();
+    let n = if d <= 8 { 128 } else { 32 };
+    let guard = ctx.warm_guard(n + 1);
+    let mut rng = sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, 6, StreamTag::Proposal, 0);
+    let lp = guard.log_density(center);
+    let mut worst = 0.0_f64;
+    let mut best = 1.0;
+    let mut start = None;
+    for i in 1..=n {
+        let z = if d <= 8 {
+            halton_normal(i as usize, d)
+        } else {
+            sampling::std_normal_vec(&mut rng, d)
+        };
+        let mut x = linalg::mul_lower(chol, d, &z);
+        for (xi, mu) in x.iter_mut().zip(center) {
+            *xi += mu;
+        }
+        let delta = guard.log_density(&x) - lp + 0.5 * linalg::dot(&z, &z);
+        if !delta.is_finite() {
+            worst = f64::INFINITY;
+        } else {
+            worst = worst.max(delta.abs());
+            if delta > best {
+                best = delta;
+                start = Some(x);
+            }
+        }
+    }
+    (worst, start)
+}
+
+/// Factor W_a^T L L^T W_a, leaving the standardized fibers untouched.
+fn driver_chol(map: &MultiDriverCgtt, chol: &[f64]) -> Vec<f64> {
+    let (d, r) = (map.dim(), map.rank());
+    let mut out = identity_chol(d);
+    let projected: Vec<_> = (0..r)
+        .map(|k| {
+            let w: Vec<_> = (0..d).map(|i| map.w_a()[i * r + k]).collect();
+            linalg::mul_lower_t(chol, d, &w)
+        })
+        .collect();
+    let mut block = vec![0.0; r * r];
+    for i in 0..r {
+        for j in 0..r {
+            block[i * r + j] = linalg::dot(&projected[i], &projected[j]);
+        }
+    }
+    let (vals, vecs) = linalg::sym_eig(&block, r);
+    let mut block = linalg::eig_rebuild(&vals, &vecs, r, |v| v.clamp(1e-6, 1e6));
+    if linalg::cholesky(&mut block, r).is_ok() {
+        for i in 0..r {
+            out[i * d..=i * d + i].copy_from_slice(&block[i * r..=i * r + i]);
+        }
+    }
+    out
 }
 
 /// Fit the plan within the warmup budget.
 fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
     let d = ctx.d();
-    let reference = find_basins(ctx, diag);
-    let weights: Vec<f64> = reference.as_ref().map_or_else(Vec::new, |r| {
-        crate::num::normalize_log_weights(&r.basins.iter().map(|b| b.elbo).collect::<Vec<_>>())
-    });
-    diag.n_basins = reference.as_ref().map_or(0, |r| r.basins.len());
-    diag.n_basins_effective = weights.iter().filter(|w| **w >= 0.02).count().max(1);
-    diag.basin_weights.clone_from(&weights);
-    diag.origin_anchor = reference.is_none();
+    let mut reference = find_basins(ctx, diag);
+    refresh_basins(reference.as_ref(), diag);
 
     // Dominant basin Gaussian (Laplace when certified).
     let dominant = reference.as_ref().map(|r| {
@@ -911,30 +1146,59 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
     let scale: Vec<f64> = (0..d).map(|i| q_sd(&chol, d, i)).collect();
     // Effective basins only route to the bridge when they are separated modes; ridge
     // fragments (no chord barrier) still get CGTT discovery at the dominant basin.
-    let multimodal = diag.n_basins_effective >= 2
+    let mut multimodal = diag.n_basins_effective >= 2
         && reference
             .as_ref()
-            .is_some_and(|r| basins_are_separated(ctx, r, &weights, diag));
+            .is_some_and(|r| basins_are_separated(ctx, r, diag));
 
-    let (map, constant_hessian) = if multimodal {
+    let (map, mut constant_hessian) = if multimodal {
         (MultiDriverCgtt::identity(d), Some(false))
     } else {
         discover(ctx, &x0, &scale, true, diag)
     };
     let rank = diag.cgtt_rank;
 
-    // Heavy-tail probe (non-hierarchical, unimodal, curvature varies).
-    if !multimodal && rank == 0 && constant_hessian != Some(true) {
+    let mut exact = if constant_hessian == Some(true) {
+        try_exact_hessian_whitening(ctx, &x0, &scale, diag)
+    } else {
+        None
+    };
+    if let Some((center, l)) = exact.as_ref().filter(|_| ctx.warm_left() > 300) {
+        let (error, start) = gaussian_discrepancy(ctx, center, l);
+        if error > 0.15 {
+            diag.notes.push(format!(
+                "global Gaussian check failed (max error {error:.3})"
+            ));
+            constant_hessian = Some(false);
+            diag.cgtt_certified = false;
+            exact = None;
+            if let (Some(r), Some(x)) = (&mut reference, start) {
+                let allowance = (ctx.warm_left() / 4).min(2000);
+                r.config.max_evals = r.n_evals + allowance as usize;
+                r.restart_from(&ctx.warm_guard(allowance), &x);
+                refresh_basins(Some(r), diag);
+                multimodal = basins_are_separated(ctx, r, diag);
+            }
+        }
+    }
+    let multiscale = !multimodal
+        && rank == 0
+        && diag.n_basins_effective >= 2
+        && reference
+            .as_ref()
+            .is_some_and(|r| has_multiscale_basins(r, &diag.basin_weights));
+    if !multimodal && !multiscale && rank == 0 && constant_hessian != Some(true) {
         if let Some(q) = dominant.as_ref() {
             let n = 96usize;
             if ctx.warm_left() > 3 * n as u64 {
                 diag.psis_k_hat = psis_k_hat(ctx, q, n);
-                diag.heavy_tailed = diag.psis_k_hat.is_some_and(|k| k > 0.45);
+                diag.heavy_tailed =
+                    diag.psis_k_hat.is_some_and(|k| k > 0.45) && confirm_polynomial_tail(ctx, q);
             }
         }
     }
 
-    let routed = if (multimodal || diag.heavy_tailed) && reference.is_some() {
+    let routed = if (multimodal || multiscale || diag.heavy_tailed) && reference.is_some() {
         SotaKernel::MultiChartBridge
     } else if constant_hessian == Some(true) {
         SotaKernel::RowMhmc
@@ -946,23 +1210,14 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
         kernel = SotaKernel::WalnutsNuts;
     }
 
-    // A constant precision gives an exact whitening without estimating sample covariance.
-    let exact = if kernel == SotaKernel::RowMhmc && rank == 0 && constant_hessian == Some(true) {
-        try_exact_hessian_whitening(ctx, &x0, &scale, diag)
-    } else {
-        None
-    };
     let exact_whitened = exact.is_some();
-    let geometry = if rank == 0 {
+    let mut geometry = if rank == 0 {
         let (center, chol) = exact.unwrap_or((x0, chol));
         LatentGeometry { map, center, chol }
     } else {
         let center = map.inverse_latent(&x0);
-        LatentGeometry {
-            map,
-            center,
-            chol: identity_chol(d),
-        }
+        let chol = driver_chol(&map, &chol);
+        LatentGeometry { map, center, chol }
     };
 
     if kernel == SotaKernel::MultiChartBridge {
@@ -982,7 +1237,8 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
                     };
                 }
                 Err(e) => {
-                    diag.notes.push(format!("bridge build failed ({e}); falling back to NUTS"));
+                    diag.notes
+                        .push(format!("bridge build failed ({e}); falling back to NUTS"));
                     kernel = SotaKernel::WalnutsNuts;
                 }
             }
@@ -993,7 +1249,28 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
     let (kernel, inits) = if kernel == SotaKernel::RowMhmc {
         fit_row(ctx, &geometry, exact_whitened, diag)
     } else {
-        fit_nuts(ctx, &geometry, diag)
+        let mut starts = Vec::new();
+        if let Some(r) = reference
+            .as_ref()
+            .filter(|_| rank == 0 && diag.n_basins_effective >= 2)
+        {
+            let mut weights = diag.basin_weights.clone();
+            for (b, w) in r.basins.iter().zip(&mut weights) {
+                if *w >= EFFECTIVE_WEIGHT {
+                    starts.push(b.q.mean.as_slice());
+                } else {
+                    *w = 0.0;
+                }
+            }
+            let sum = weights.iter().sum::<f64>();
+            weights.iter_mut().for_each(|w| *w /= sum);
+            let (mean, mut cov) = basin_moments(r, &weights);
+            if linalg::cholesky(&mut cov, d).is_ok() {
+                geometry.center = mean;
+                geometry.chol = cov;
+            }
+        }
+        fit_nuts(ctx, &geometry, &starts, diag)
     };
     diag.kernel_warmup_evals = ctx.budget.used().saturating_sub(k0);
     diag.kernel_warmup_seconds = (ctx.clock.elapsed() - t0).max(0.0);
@@ -1321,13 +1598,24 @@ fn nuts_segment(
 fn fit_nuts(
     ctx: &Ctx<'_>,
     geo: &LatentGeometry,
+    starts: &[&[f64]],
     diag: &mut SotaDiagnostics,
 ) -> (PlanKernel, Vec<Vec<f64>>) {
     let d = ctx.d();
-    let config = walnuts_config();
+    let mut config = walnuts_config();
+    if !starts.is_empty() {
+        // A single metric spanning several local tangents needs a more
+        // conservative integration step in the high-curvature stretches.
+        config.target_accept = 0.95;
+    }
     let c = ctx.chains();
     let per_chain = ctx.warm_left() / c as u64;
-    let inits0 = chain_inits(ctx, 0.5);
+    let mut inits0 = chain_inits(ctx, if starts.is_empty() { 0.5 } else { 0.25 });
+    for (init, mean) in inits0.iter_mut().zip(starts.iter().cycle()) {
+        for (x, mu) in init.iter_mut().zip(geo.from_theta(mean)) {
+            *x += mu;
+        }
+    }
     // Stage A: step-size retune + metric draws under the unit metric (cost guess 16 / step).
     let steps = (per_chain * 6 / 10 / 16) as usize;
     let a_retune = (steps / 2).clamp(10, 150);
@@ -1362,7 +1650,9 @@ fn fit_nuts(
             mix(ctx.cfg.seed, 11, k as u64), k as u32,
         );
         let fallback = stage_a[k].1;
-        let eps = if eps.is_finite() && eps > 0.0 { eps } else { fallback };
+        // A refused retune evaluation behaves like a divergence and can
+        // drive dual averaging to zero. Discard such an incomplete retune.
+        let eps = if !guard.exhausted() && eps.is_finite() && eps > 0.0 { eps } else { fallback };
         (rows.last().cloned().unwrap_or_else(|| inits_b[k].clone()), eps, guard.used())
     });
     let cost_b: u64 = stage_b.iter().map(|s| s.2).sum();
@@ -1373,7 +1663,17 @@ fn fit_nuts(
     };
     let step_sizes: Vec<f64> = stage_b
         .iter()
-        .map(|s| if s.1.is_finite() && s.1 > 0.0 { s.1 } else { 0.1 })
+        .map(|s| {
+            let eps = if s.1.is_finite() && s.1 > 0.0 { s.1 } else { 0.1 };
+            if geo.map.rank() > 0 {
+                // In standardized coordinates the leapfrog energy error
+                // accumulates across the Gaussian fibers. Keep a margin
+                // below the WALNUTS subdivision threshold.
+                eps.min(0.45 / (d as f64).powf(0.25))
+            } else {
+                eps
+            }
+        })
         .collect();
     diag.step_size = step_sizes.iter().sum::<f64>() / c as f64;
     (
@@ -1427,7 +1727,7 @@ fn fit_bridge(
     let row = RowMhmcConfig {
         window_len: if diag.heavy_tailed && !multimodal { 6 } else { 4 },
         step_size: 0.75 / (d as f64).powf(0.25),
-        step_jitter: 0.2,
+        step_jitter: 0.45,
         eta: 0.5,
         origin: WindowOrigin::Uniform,
     };
@@ -1448,6 +1748,10 @@ fn fit_bridge(
             config = trial;
             break;
         }
+    }
+    let trial = BridgeRunConfig { n_within: 2, ..config.clone() };
+    if c * n * bridge_round_cost(&trial) <= 0.85 * sampling {
+        config = trial;
     }
     diag.bridge_betas.clone_from(&config.betas);
     let cost_per_round = bridge_round_cost(&config);
@@ -1471,16 +1775,18 @@ fn fit_bridge(
             let bridge = MultiChartResidualBridge::new(&guard, charts.clone(), &weights).expect("validated charts");
             let seed = mix(ctx.cfg.seed, 21 + phase as u64, k as u64);
             match bridge.run_deo(&states[k], &config, rounds, seed) {
-                Ok(run) if !guard.exhausted() => (run.states, run.within_move),
+                Ok(run) if !guard.exhausted() => (run.states, run.cold_within_move),
                 _ => (states[k].clone(), 0.0),
             }
         });
-        if phase == 0 && phase1 >= 4 {
+        if phase == 0 && phase1 >= 2 {
             let rate = runs.iter().map(|r| r.1).sum::<f64>() / runs.len() as f64;
-            if rate < 0.35 {
+            if rate < 0.20 {
+                config.row.step_size *= 0.30;
+            } else if rate < 0.35 {
                 config.row.step_size *= 0.5;
             } else if rate < 0.45 {
-                config.row.step_size *= 0.65;
+                config.row.step_size *= 0.70;
             } else if rate > 0.90 {
                 config.row.step_size = (config.row.step_size * 1.25).min(1.2);
             }
@@ -1727,26 +2033,56 @@ pub fn fit_sota_plan(
 /// `C` chains of up to `N` draws each, all in `theta` coordinates and never past
 /// `cfg.max_evals` evaluations.
 pub fn run_sota(target: &dyn Target, cfg: &SotaRunConfig) -> SotaRunOutput {
+    run_sota_with_plan(target, cfg).0
+}
+
+/// Run once and retain the frozen plan for inspection. Only pre-fit abstentions
+/// lack a plan.
+pub fn run_sota_with_plan(
+    target: &dyn Target,
+    cfg: &SotaRunConfig,
+) -> (SotaRunOutput, Option<SotaPlan>) {
     let clock = Stopwatch::start();
     let d = target.dim();
     let budget = EvalBudget::new(cfg.max_evals as u64);
-    let mut base_diag = SotaDiagnostics {
+    let base_diag = SotaDiagnostics {
         dim: d,
         max_evals: budget.cap(),
         requested_draws_per_chain: cfg.draws_per_chain,
         ..SotaDiagnostics::default()
     };
     if d == 0 || cfg.n_chains == 0 || cfg.draws_per_chain == 0 {
-        return SotaRunOutput::abstain("empty problem (dim, chains or draws is zero)", base_diag);
+        return (
+            SotaRunOutput::abstain("empty problem (dim, chains or draws is zero)", base_diag),
+            None,
+        );
     }
     // Two draws per chain need at least a handful of evaluations each.
     if cfg.max_evals < 4 * cfg.n_chains + 8 {
-        return SotaRunOutput::abstain(
-            format!("budget of {} evaluations cannot produce 2 draws on {} chains", cfg.max_evals, cfg.n_chains),
-            base_diag,
+        return (
+            SotaRunOutput::abstain(
+                format!(
+                    "budget of {} evaluations cannot produce 2 draws on {} chains",
+                    cfg.max_evals, cfg.n_chains
+                ),
+                base_diag,
+            ),
+            None,
         );
     }
     let plan = fit_sota_plan(target, cfg, &budget, &clock);
+    let output = run_fitted(target, cfg, &budget, &clock, &plan);
+    (output, Some(plan))
+}
+
+fn run_fitted(
+    target: &dyn Target,
+    cfg: &SotaRunConfig,
+    budget: &EvalBudget,
+    clock: &Stopwatch,
+    plan: &SotaPlan,
+) -> SotaRunOutput {
+    let d = target.dim();
     let mut diag = plan.diagnostics.clone();
     diag.warmup_evals = budget.used();
     diag.warmup_seconds = clock.elapsed();
@@ -1761,16 +2097,16 @@ pub fn run_sota(target: &dyn Target, cfg: &SotaRunConfig) -> SotaRunOutput {
     let ctx = Ctx {
         target,
         cfg,
-        budget: &budget,
+        budget,
         warm_stop: budget.used(),
         warm_deadline: None,
         deadline: clock.deadline(cfg.max_seconds),
-        clock: &clock,
+        clock,
     };
 
     if cfg.require_coupled_burnin {
         let share = (budget.remaining() as f64 * 0.3) as u64;
-        let guard = BudgetedTarget::new(target, &budget, budget.used() + share, u64::MAX, ctx.deadline);
+        let guard = BudgetedTarget::new(target, budget, budget.used() + share, u64::MAX, ctx.deadline);
         let lt = latent_target(&guard, &plan.geometry);
         let pi0 = GaussianProposal::isotropic(vec![0.0; d], 1.0);
         let (eps, inv_mass) = match &plan.kernel {
@@ -1801,7 +2137,7 @@ pub fn run_sota(target: &dyn Target, cfg: &SotaRunConfig) -> SotaRunOutput {
     }
 
     let sampling_start = budget.used();
-    let runs = sample_plan(&ctx, &plan, secs_per_eval, &mut diag);
+    let runs = sample_plan(&ctx, plan, secs_per_eval, &mut diag);
     diag.sampling_evals = budget.used() - sampling_start;
     diag.total_evals = budget.used();
     diag.total_seconds = clock.elapsed();
@@ -1824,10 +2160,9 @@ pub fn run_sota(target: &dyn Target, cfg: &SotaRunConfig) -> SotaRunOutput {
     }
     let n_out = runs.iter().map(|r| r.draws.len()).min().unwrap_or(0);
     if n_out < 2 {
-        base_diag = diag;
         return SotaRunOutput::abstain(
             format!("budget exhausted after {n_out} draws per chain (< 2)"),
-            base_diag,
+            diag,
         );
     }
     let chains: Vec<Vec<Vec<f64>>> = runs.into_iter().map(|r| r.draws.into_iter().take(n_out).collect()).collect();
