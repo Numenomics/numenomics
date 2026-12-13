@@ -5,7 +5,7 @@ Numenomics is a Rust library for Bayesian inference. **Cascade** uses the model 
 - For Numenomics v0.5.0, start with [`SotaPlan`](crates/numenomics-vnext/src/sota/plan.rs). For Cascade v0.2-v0.5, see [the Rust entry points and result types](docs/CASCADE.md).
 - To develop the next sampler, read [the vNext experiments](docs/CASCADE-NEXT.md).
 - To run a particular sampler directly, use the NUTS examples below.
-- Compare sampler results on [numenomics-eval](https://numenomics-eval.m0hawk.workers.dev) and the [apin community benchmark](https://apin-flywheel.m0hawk.workers.dev). The [Inference Atlas](https://numenomics-mcmc-viz.m0hawk.workers.dev) illustrates how samplers move in two dimensions.
+- Compare sampler results on [numenomics-eval](https://eval.numenomics.com) and the [apin community benchmark](https://apin.numenomics.com). The [Inference Atlas](https://atlas.numenomics.com) illustrates how samplers move in two dimensions.
 
 ## Rust Quickstart
 
