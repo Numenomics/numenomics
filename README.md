@@ -2,8 +2,8 @@
 
 Numenomics is a Rust library for Bayesian inference. **Cascade** uses the model representation and a computational budget to choose how to estimate posterior quantities. It can return partial results when it cannot meet the requested conditions.
 
-- For Numenomics v0.5.0, start with [`SotaPlan`](crates/numenomics-vnext/src/sota/plan.rs). For Cascade v0.2-v0.5, see [the Rust entry points and result types](docs/CASCADE.md).
-- To develop the next sampler, read [the vNext experiments](docs/CASCADE-NEXT.md).
+- For Numenomics v0.5.1, start with [`SotaPlan`](crates/numenomics-vnext/src/sota/plan.rs). For Cascade v0.2–v0.3, see [the Rust entry points and result types](docs/CASCADE.md).
+- For the archived single-driver coordinate experiments (`001`–`018`), read [the vNext experiment notes](docs/CASCADE-NEXT.md).
 - To run a particular sampler directly, use the NUTS examples below.
 - Compare sampler results on [numenomics-eval](https://eval.numenomics.com) and the [apin community benchmark](https://apin.numenomics.com). The [Inference Atlas](https://atlas.numenomics.com) illustrates how samplers move in two dimensions.
 
@@ -104,7 +104,7 @@ let is_res = run_importance_parallel(
     &ImportanceConfig::new(ProposalDist::isotropic_student_t(2, 1.5, 5.0)),
 )?;
 
-// Jet-Sheaf Atlas (local Taylor charts + RQMC)
+// Jet-Sheaf Atlas (local Taylor charts + spherical rays)
 let js_res = run_jet_sheaf_fd_fallback_parallel(
     InferencePlan::weighted_importance(512, 42).prepare_parallel(&oracle, &device)?,
     &JetSheafConfig::default(),
@@ -256,11 +256,11 @@ cargo check -p numenomics-wasm --target wasm32-unknown-unknown
 
 ---
 
-## Composed SOTA Engine, GPU SoA Kernel & Unified Worker
+## Composed SOTA Engine (`v0.5.1`), GPU SoA Kernel & Unified Worker
 
-The composed budget-adaptive posterior engine lives in `numenomics_vnext::sota` (`crates/numenomics-vnext/src/sota/`): fit a warmup plan with `fit_sota_plan`, then run `run_sota` (exporting `SotaPlan`, `SotaRunConfig`, rotation-equivariant `discover_conditional_subspace`, multi-driver CGTT, split-harmonic ROW-MHMC, WALNUTS-NUTS, and multi-chart $C^2$ radial-tail DEO residual bridge).
+The two-phase budget-adaptive posterior engine lives in `numenomics_vnext::sota` (`crates/numenomics-vnext/src/sota/`). Call `run_sota(target, &cfg)` to fit and execute in one call, `run_sota_with_plan(target, &cfg)` to fit, execute, and retain the frozen `SotaPlan` alongside `SotaRunOutput` for inspection, or `fit_sota_plan` to run only the planning phase (`SotaRunConfig`, rotation-equivariant `discover_conditional_subspace`, 2D/pulled-back fiber multi-driver CGTT certification, split-harmonic ROW-MHMC, WALNUTS-NUTS, and the EMST-connected multi-chart $C^2$ radial-tail DEO residual bridge).
 
-The batched lockstep GPU SoA ROW-MHMC kernel lives in `numenomics-gpu` (`crates/numenomics-gpu/src/vnext_soa.rs`): `RowMhmcSoaConfig` and `run_row_mhmc_soa_batched` over `BatchedSoaTarget`.
+The batched lockstep GPU SoA ROW-MHMC kernel lives in `numenomics_gpu::vnext_soa` (`crates/numenomics-gpu/src/vnext_soa.rs`): `RowMhmcSoaConfig` and `run_row_mhmc_soa_batched` over `BatchedSoaTarget`. The top-level `numenomics_engine` facade also re-exports `infer_vnext`, `infer_vnext_sbi`, `infer_vnext_fast_approx`, and the legacy v0.2 `run_cascade_parallel`.
 
 One unified worker binary (`numenomics-worker`) serves `apin` Broker v1/v2, BridgeStan C-ABI (`libapin_meter.so`), and `shell-audit` modes:
 
@@ -295,8 +295,8 @@ cargo build --release -p numenomics-engine --bin numenomics-worker
 
 ## Workspace Crates
 
-- [`numenomics-vnext`](crates/numenomics-vnext/src/lib.rs) implements `SotaPlan` v0.5.0 and Cascade v0.3. The older `numenomics-algo::cascade` remains a benchmark baseline.
-- [`cascade-next`](crates/cascade-next/src/lib.rs) contains research prototypes. No production binding calls it.
+- [`numenomics-vnext`](crates/numenomics-vnext/src/lib.rs) implements `SotaPlan` v0.5.1 and Cascade v0.3 (`TCE`). The older `numenomics-algo::cascade` remains a v0.2 benchmark baseline.
+- [`cascade-next`](crates/cascade-next/src/lib.rs) preserves the archived rounds `001`–`018` research prototypes for replay; no production binding calls it.
 - [`numenomics-ir`](crates/numenomics-ir/src/lib.rs) represents model structure and compiles reduced problems.
 - [`numenomics-cert-pdmp`](crates/numenomics-cert-pdmp/src/lib.rs) implements certified bounds and piecewise deterministic samplers.
 - [`numenomics-sbi`](crates/numenomics-sbi/src/lib.rs) implements simulation-based inference.

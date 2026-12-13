@@ -1,6 +1,6 @@
 # Exact $\pi$-Invariance and Detailed Balance Proof for Multinomial WALNUTS-NUTS
 
-This document provides a self-contained, theorem-grade proof that, in **exact real arithmetic**, the production transition kernel of **Multinomial WALNUTS-NUTS** implemented in `crates/numenomics-algo/src/nuts.rs` satisfies **exact detailed balance** with respect to the canonical Gibbs measure on phase space and therefore leaves the target posterior $\pi_q$ strictly invariant (see Remark 2.1 for IEEE-754 binary64 floating-point caveats).
+This document gives a self-contained proof that, in exact real arithmetic, the production transition kernel of Multinomial WALNUTS-NUTS implemented in `crates/numenomics-algo/src/nuts.rs` satisfies detailed balance with respect to the canonical Gibbs measure on phase space and therefore leaves the target posterior $\pi_q$ invariant (see Remark 2.1 for IEEE-754 binary64 floating-point caveats; for the machine-checked Lean 4 formalization, see `lean/Cascade/{Walnuts,NutsOrbit,WalnutsNutsBridge}.lean` in `Numenomics/pudding`).
 
 ---
 
@@ -215,7 +215,7 @@ Now compute the transition probability from $z \in \mathcal{T}_d$ to $z' \in \ma
 
 Multiplying by $\tilde{\pi}(z)$ gives the joint probability flux $z \to z'$ via $(\mathcal{T}_d, \mathcal{S}_d)$:
 $$\tilde{\pi}(z)\,P_{(\mathcal{T}_d, \mathcal{S}_d)}(z \to z') = 2^{-(d+1)}\,\mathbf{1}[G(\mathcal{T}_d, \mathcal{S}_d)]\,\frac{\min(W(\mathcal{T}_d), W(\mathcal{S}_d))}{W(\mathcal{T}_d)\,W(\mathcal{S}_d)}\,Q_{\text{stay}}(\mathcal{T}_{d+1})\,\tilde{\pi}(z)\,\tilde{\pi}(z').$$
-Every single factor on the right-hand side is **manifestly invariant under exchanging $(z, \mathcal{T}_d) \leftrightarrow (z', \mathcal{S}_d)$**! Summing over all valid orbit alignments $(\mathcal{T}_d, \mathcal{S}_d)$ joining $z$ and $z'$ and integrating against the Lebesgue-measure-preserving orbit shift maps $\Psi_{+h}^m$ (Lemma 1: $|\det D\Psi_{+h}^m| = 1$ a.e.) establishes
+Every factor on the right-hand side is symmetric under exchanging $(z, \mathcal{T}_d) \leftrightarrow (z', \mathcal{S}_d)$. Summing over all valid orbit alignments $(\mathcal{T}_d, \mathcal{S}_d)$ joining $z$ and $z'$ and integrating against the Lebesgue-measure-preserving orbit shift maps $\Psi_{+h}^m$ (Lemma 1: $|\det D\Psi_{+h}^m| = 1$ a.e.) establishes
 $$\int_{\mathcal{Z}} f(z)\,\bigl(K_{\mathrm{dyn}} g\bigr)(z)\,\pi(\mathrm{d}z) = \int_{\mathcal{Z}} \bigl(K_{\mathrm{dyn}} f\bigr)(z)\,g(z)\,\pi(\mathrm{d}z).$$
 
 **Step 4 (Target $\pi_q$-invariance under momentum refreshment and marginalization).**
@@ -229,16 +229,16 @@ Every assumption, predicate, and algebraic step in Lemmas 1–2 and Theorem 1 ma
 
 | Proof Component | Mathematical Property / Assumption | Implementation in `crates/numenomics-algo/src/nuts.rs` |
 |---|---|---|
-| SPD metric & exact momentum sampling $p \sim \mathcal{N}(0, M)$ | $M^{1/2}(M^{1/2})^\top = M$, $(M^{1/2})^\top M^{-1} M^{1/2} = I_d$, $K(p) = \frac{1}{2}p^\top M^{-1} p = K(-p)$ | `LowRankDiagMetric::kinetic_energy` (L1494–L1556), `LowRankDiagMetric::sample_momentum` (L1564–L1617), frozen before production loop (L4329–L4349) |
-| Elementary symplectic leapfrog $\Phi_\delta$ | Volume-preserving shear composition $A_{\delta/2} \circ B_\delta \circ A_{\delta/2}$, exact $R \circ \Phi_\delta \circ R = \Phi_{-\delta}$ | `leapfrog_step_in_place` (L2943–L3146) |
-| Dyadic level selector $k^*(z; h)$ ($k = 0$, $1 \le k < k_{\max}$, $k = k_{\max}$) | Smallest $k$ with $P^{\mathrm{fb}}_{h, k}(z)$; finite initial $H(z)$ and finite $H(z')$ enforced | `walnuts_leapfrog_step` (L3304–L3486): initial `h_start.is_finite()` (L3339–L3342), $k=0$ fast path (L3345–L3371), $k \in 1..=k_{\max}$ loop (L3374–L3423) |
-| Exact backward coarser-level check ($\forall j < k, \neg P_{h, j}(R(z'))$) | Enforces $z \in D_h \iff \Psi_h(z) \in D_{-h}$ and $k^*(R(z'); h) = k^*(z; h)$ for both $h > 0$ and $h < 0$ | `walnuts_leapfrog_step` backward loop `for j in 0..k` (L3430–L3475), returning `WalnutsStepOutcome::ReversibilityRejected` on violation (L3473) |
-| `ReversibilityRejected` vs `Divergent` subtree rejection | Both set `valid = false`, `log_sum_weight = -inf`, aborting doubling with zero weight; only `Divergent` sets `divergent = true` | `build_tree` (`depth == 0`, L3554–L3601; early return on `!ws.cur_sub.valid`, L3607–L3609; propagation, L3636–L3683) |
-| Symmetric edge divergence guard $E(z_i, z_{i+1})$ | $|H(z_{\text{next}}) - H(z_{\text{prev}})| \le \Delta_{\max}$, invariant to edge orientation | `build_tree` (`depth == 0`, L3515–L3518): `step_delta_h = h1 - ws.start_h`, `step_delta_h.abs() > config.max_delta_h` |
-| Orbit-intrinsic energy diameter guard $\operatorname{diam}_H(\mathcal{B}) \le \Delta_{\max}$ | $\max_{\mathcal{B}} H - \min_{\mathcal{B}} H \le \Delta_{\max}$ on every dyadic subtree and every top-level merge before acceptance | `build_tree` (`depth > 0`, L3664–L3673) and `nuts_transition` merge gate (L3750–L3761) |
-| Generalized no-U-turn predicate $\mathrm{NUT}(\mathcal{B})$ | $(q_+ - q_-)^\top M^{-1} p_- \ge 0 \land (q_+ - q_-)^\top M^{-1} p_+ \ge 0$, symmetric under $R$ | `no_u_turn` (L2624–L2812), checked in `build_tree` (L3674–L3680) and `nuts_transition` (L3794–L3800) |
-| Multinomial subtree selection & biased progressive acceptance | Within-subtree probability $\tilde{\pi}(z')/W(\mathcal{S}_d)$, cross-subtree acceptance $\min(1, W(\mathcal{S}_d)/W(\mathcal{T}_d))$, $h_0$ cancels identically | `build_tree` (`choose_second`, L3635–L3648), `nuts_transition` (`accept_prob`, L3763–L3773) |
-| `macro_alpha` warmup-only isolation | `macro_alpha` only affects `sum_alpha` / `accept_stat` for warmup dual averaging, never production transition probabilities | `build_tree` (L3524–L3530, L3551), discarded in production at `run_nuts_chain_with_progress_and_hook` (L4351) and `run_nuts_chain_with_pretrained_metric_and_hook` (L4580) |
+| SPD metric & exact momentum sampling $p \sim \mathcal{N}(0, M)$ | $M^{1/2}(M^{1/2})^\top = M$, $(M^{1/2})^\top M^{-1} M^{1/2} = I_d$, $K(p) = \frac{1}{2}p^\top M^{-1} p = K(-p)$ | `LowRankDiagMetric::kinetic_energy`, `LowRankDiagMetric::sample_momentum`, frozen before the post-warmup production loop |
+| Elementary symplectic leapfrog $\Phi_\delta$ | Volume-preserving shear composition $A_{\delta/2} \circ B_\delta \circ A_{\delta/2}$, exact $R \circ \Phi_\delta \circ R = \Phi_{-\delta}$ | `leapfrog_step_in_place` |
+| Dyadic level selector $k^*(z; h)$ ($k = 0$, $1 \le k < k_{\max}$, $k = k_{\max}$) | Smallest $k$ with $P^{\mathrm{fb}}_{h, k}(z)$; finite initial $H(z)$ and finite $H(z')$ enforced | `walnuts_leapfrog_step`: initial `h_start.is_finite()` check, $k=0$ fast path, $k \in 1..=k_{\max}$ refinement loop |
+| Exact backward coarser-level check ($\forall j < k, \neg P_{h, j}(R(z'))$) | Enforces $z \in D_h \iff \Psi_h(z) \in D_{-h}$ and $k^*(R(z'); h) = k^*(z; h)$ for both $h > 0$ and $h < 0$ | `walnuts_leapfrog_step` backward loop `for j in 0..k`, returning `WalnutsStepOutcome::ReversibilityRejected` on violation |
+| `ReversibilityRejected` vs `Divergent` subtree rejection | Both set `valid = false`, `log_sum_weight = -inf`, aborting doubling with zero weight; only `Divergent` sets `divergent = true` | `build_tree` (`depth == 0` leaf handling, early return on `!ws.cur_sub.valid`, and subtree propagation) |
+| Symmetric edge divergence guard $E(z_i, z_{i+1})$ | $|H(z_{\text{next}}) - H(z_{\text{prev}})| \le \Delta_{\max}$, invariant to edge orientation | `build_tree` (`depth == 0`): `step_delta_h = h1 - ws.start_h`, `step_delta_h.abs() > config.max_delta_h` |
+| Orbit-intrinsic energy diameter guard $\operatorname{diam}_H(\mathcal{B}) \le \Delta_{\max}$ | $\max_{\mathcal{B}} H - \min_{\mathcal{B}} H \le \Delta_{\max}$ on every dyadic subtree and every top-level merge before acceptance | `build_tree` (`depth > 0`) and `nuts_transition` merge gate |
+| Generalized no-U-turn predicate $\mathrm{NUT}(\mathcal{B})$ | $(q_+ - q_-)^\top M^{-1} p_- \ge 0 \land (q_+ - q_-)^\top M^{-1} p_+ \ge 0$, symmetric under $R$ | `no_u_turn`, checked in `build_tree` and `nuts_transition` |
+| Multinomial subtree selection & biased progressive acceptance | Within-subtree probability $\tilde{\pi}(z')/W(\mathcal{S}_d)$, cross-subtree acceptance $\min(1, W(\mathcal{S}_d)/W(\mathcal{T}_d))$, $h_0$ cancels identically | `build_tree` (`choose_second`) and `nuts_transition` (`accept_prob`) |
+| `macro_alpha` warmup-only isolation | `macro_alpha` only affects `sum_alpha` / `accept_stat` for warmup dual averaging, never production transition probabilities | `build_tree` warmup accumulator, unused in post-warmup production loops (`run_nuts_chain_with_progress_and_hook`, `run_nuts_chain_with_pretrained_metric_and_hook`) |
 
 ---
 
