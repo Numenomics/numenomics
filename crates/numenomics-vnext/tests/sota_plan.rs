@@ -21,7 +21,8 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_vnext::num::{lgamma, logsumexp};
 use numenomics_vnext::sota::{
     DiscoveryConfig, MultiChartResidualBridge, SotaKernel, SotaRunConfig,
-    certify_uncensored_coupled_burnin, discover_conditional_subspace, run_sota,
+    certify_uncensored_coupled_burnin, discover_conditional_subspace,
+    discover_conditional_subspace_with_cancel, run_sota, run_sota_with_plan,
 };
 use numenomics_vnext::target::{FnTarget, Target};
 use numenomics_vnext::tce::proposal::GaussianProposal;
@@ -88,7 +89,8 @@ fn aniso_gaussian(d: usize) -> (impl Target, Vec<f64>, Vec<f64>) {
     let target = FnTarget::new(
         d,
         move |x: &[f64]| {
-            -0.5 * x.iter()
+            -0.5 * x
+                .iter()
                 .zip(&mc)
                 .zip(&vc)
                 .map(|((xi, mi), vi)| (xi - mi).powi(2) / vi)
@@ -98,7 +100,8 @@ fn aniso_gaussian(d: usize) -> (impl Target, Vec<f64>, Vec<f64>) {
             for i in 0..d {
                 g[i] = -(x[i] - mg[i]) / vg[i];
             }
-            -0.5 * x.iter()
+            -0.5 * x
+                .iter()
                 .zip(&mg)
                 .zip(&vg)
                 .map(|((xi, mi), vi)| (xi - mi).powi(2) / vi)
@@ -133,15 +136,27 @@ fn anisotropic_20d_gaussian_declines_cgtt_and_routes_to_row_mhmc() {
         diag.notes
     );
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
-    assert!(diag.cgtt_declined_at_stage0, "constant Hessian must decline at Stage 0: {diag:?}");
+    assert!(
+        diag.cgtt_declined_at_stage0,
+        "constant Hessian must decline at Stage 0: {diag:?}"
+    );
     assert!(
         diag.cgtt_stage0_grad_evals <= 32,
         "stage0 grad evals {} > 32",
         diag.cgtt_stage0_grad_evals
     );
     assert_eq!(diag.cgtt_rank, 0);
-    assert_eq!(diag.kernel, Some(SotaKernel::RowMhmc), "diagnostics: {diag:?}");
-    assert!(diag.total_evals <= cfg.max_evals as u64, "total {} > max {}", diag.total_evals, cfg.max_evals);
+    assert_eq!(
+        diag.kernel,
+        Some(SotaKernel::RowMhmc),
+        "diagnostics: {diag:?}"
+    );
+    assert!(
+        diag.total_evals <= cfg.max_evals as u64,
+        "total {} > max {}",
+        diag.total_evals,
+        cfg.max_evals
+    );
     assert_eq!(out.n_chains(), 4);
     assert!(out.draws_per_chain() >= 2);
     for coord in 0..20 {
@@ -184,7 +199,9 @@ fn funnel_lp_grad_z(z: &[f64], g: &mut [f64]) -> f64 {
 
 /// `Q^T theta` for row-major `Q`.
 fn transpose_mul(q: &[f64], d: usize, theta: &[f64]) -> Vec<f64> {
-    (0..d).map(|j| (0..d).map(|i| q[i * d + j] * theta[i]).sum()).collect()
+    (0..d)
+        .map(|j| (0..d).map(|i| q[i * d + j] * theta[i]).sum())
+        .collect()
 }
 
 fn rotated_funnel(qmat: Vec<f64>) -> impl Target {
@@ -224,7 +241,10 @@ fn rotated_funnel_log_det_stays_affine_beyond_the_discovery_anchors() {
     assert!(alignment.abs() > 0.999, "driver alignment = {alignment}");
     for v in [-8.0, 8.0] {
         let log_det = report.map.log_abs_det(&[v * alignment.signum()]);
-        assert!((log_det - 4.5 * v).abs() < 0.1, "v = {v}, log_det = {log_det}");
+        assert!(
+            (log_det - 4.5 * v).abs() < 0.1,
+            "v = {v}, log_det = {log_det}"
+        );
     }
 }
 
@@ -259,7 +279,10 @@ fn rotated_funnel_discovers_rank_one_driver_and_recovers_driver_marginal() {
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert_eq!(diag.cgtt_rank, 1, "diagnostics: {diag:?}");
     assert!(
-        matches!(diag.kernel, Some(SotaKernel::WalnutsNuts) | Some(SotaKernel::RowMhmc)),
+        matches!(
+            diag.kernel,
+            Some(SotaKernel::WalnutsNuts) | Some(SotaKernel::RowMhmc)
+        ),
         "flattened pullback must route to WalnutsNuts/RowMhmc, got {:?}",
         diag.kernel
     );
@@ -275,7 +298,10 @@ fn rotated_funnel_discovers_rank_one_driver_and_recovers_driver_marginal() {
     let n = drivers.len() as f64;
     let m: f64 = drivers.iter().sum::<f64>() / n;
     let v: f64 = drivers.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1.0);
-    eprintln!("rotfunnel driver: n={} mean={m:.3} var={v:.3} (truth 0 / 9)", drivers.len());
+    eprintln!(
+        "rotfunnel driver: n={} mean={m:.3} var={v:.3} (truth 0 / 9)",
+        drivers.len()
+    );
     assert!(m.abs() < 0.9, "driver mean {m} vs 0");
     assert!((v - 9.0).abs() < 3.5, "driver var {v} vs 9");
 }
@@ -292,7 +318,8 @@ const MU_RIGHT: [f64; 4] = [5.0, 0.0, 0.0, 0.0];
 fn t2_component(x: &[f64], mu: &[f64; 4]) -> (f64, AllocVec) {
     let d = 4.0;
     let delta2: f64 = x.iter().zip(mu).map(|(a, b)| (a - b).powi(2)).sum();
-    let lp = lgamma(f64::midpoint(NU_T, d)) - lgamma(NU_T / 2.0)
+    let lp = lgamma(f64::midpoint(NU_T, d))
+        - lgamma(NU_T / 2.0)
         - 0.5 * d * (NU_T * core::f64::consts::PI).ln()
         - f64::midpoint(NU_T, d) * (delta2 / NU_T).ln_1p();
     let c = -(NU_T + d) / (NU_T + delta2);
@@ -376,7 +403,8 @@ fn separated_bimodal_t2_routes_to_bridge_and_recovers_both_modes() {
         diag.bridge_weights[0]
     );
     assert!(
-        (diag.bridge_weights[0] - MultiChartResidualBridge::defensive_floor(diag.n_basins)).abs() < 1e-9,
+        (diag.bridge_weights[0] - MultiChartResidualBridge::defensive_floor(diag.n_basins)).abs()
+            < 1e-9,
         "defensive weight {} != defensive_floor({})",
         diag.bridge_weights[0],
         diag.n_basins
@@ -410,9 +438,18 @@ fn separated_bimodal_t2_routes_to_bridge_and_recovers_both_modes() {
     );
     assert!(frac_left_tail > 0.10, "left mode mass {frac_left_tail}");
     assert!(frac_right_tail > 0.10, "right mode mass {frac_right_tail}");
-    assert!((mean_r0 - W_LEFT).abs() < 0.08, "E[r0] {mean_r0} vs {W_LEFT}");
-    assert!((cond_left + 5.0).abs() < 0.7, "left conditional mean {cond_left} vs -5");
-    assert!((cond_right - 5.0).abs() < 0.9, "right conditional mean {cond_right} vs +5");
+    assert!(
+        (mean_r0 - W_LEFT).abs() < 0.08,
+        "E[r0] {mean_r0} vs {W_LEFT}"
+    );
+    assert!(
+        (cond_left + 5.0).abs() < 0.7,
+        "left conditional mean {cond_left} vs -5"
+    );
+    assert!(
+        (cond_right - 5.0).abs() < 0.9,
+        "right conditional mean {cond_right} vs +5"
+    );
     assert!((mean_x0 + 2.0).abs() < 1.0, "mean x0 {mean_x0} vs -2");
 }
 
@@ -439,7 +476,11 @@ fn tiny_budget_abstains_honestly_without_exceeding_it() {
     assert!(out.abstain_reason.is_some());
     assert!(out.chains.is_empty());
     assert_eq!(out.diagnostics.max_evals, 12);
-    assert!(out.diagnostics.total_evals <= 12, "total {} exceeds 12", out.diagnostics.total_evals);
+    assert!(
+        out.diagnostics.total_evals <= 12,
+        "total {} exceeds 12",
+        out.diagnostics.total_evals
+    );
 }
 
 #[test]
@@ -449,9 +490,8 @@ fn coupled_burnin_guard_censors_instead_of_conditioning() {
     // A cap of 2 lag iterations on a target separated by 10 units: the coupled pairs
     // cannot have met, so the certificate must fail outright (tv_upper = 1) and — with
     // `require = true` — demand abstention rather than conditioning on tau <= cap.
-    let cert = certify_uncensored_coupled_burnin(
-        &target, &pi0, 0.25, 8, vec![1.0; 4], 1, 4, 2, 123, true,
-    );
+    let cert =
+        certify_uncensored_coupled_burnin(&target, &pi0, 0.25, 8, vec![1.0; 4], 1, 4, 2, 123, true);
     eprintln!("coupled guard: {cert:?}");
     assert!(!cert.certified);
     assert_eq!(cert.tv_upper, 1.0);
@@ -461,7 +501,16 @@ fn coupled_burnin_guard_censors_instead_of_conditioning() {
 
     // Without the requirement there is still no certificate (and no abstention flag).
     let cert2 = certify_uncensored_coupled_burnin(
-        &target, &pi0, 0.25, 8, vec![1.0; 4], 1, 4, 2, 123, false,
+        &target,
+        &pi0,
+        0.25,
+        8,
+        vec![1.0; 4],
+        1,
+        4,
+        2,
+        123,
+        false,
     );
     assert!(!cert2.certified);
     assert_eq!(cert2.tv_upper, 1.0);
@@ -511,8 +560,15 @@ fn ill_cond_100d_gaussian_declines_stage0_in_32_grads_and_routes_to_row() {
     };
     let out = run_sota(&target, &cfg);
     let diag = &out.diagnostics;
-    assert!(diag.cgtt_declined_at_stage0, "expected Stage 0 decline: {diag:?}");
-    assert!(diag.cgtt_grad_evals <= 32, "too many cgtt grad evals: {}", diag.cgtt_grad_evals);
+    assert!(
+        diag.cgtt_declined_at_stage0,
+        "expected Stage 0 decline: {diag:?}"
+    );
+    assert!(
+        diag.cgtt_grad_evals <= 32,
+        "too many cgtt grad evals: {}",
+        diag.cgtt_grad_evals
+    );
     assert_eq!(diag.kernel, Some(SotaKernel::RowMhmc));
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
 
@@ -573,9 +629,19 @@ fn high_d_64d_non_gaussian_skips_so_d_lm_fast() {
     };
     let out = run_sota(&target, &cfg);
     let diag = &out.diagnostics;
-    assert!(!diag.cgtt_declined_at_stage0, "should not decline at stage 0: {diag:?}");
-    assert_eq!(diag.cgtt_rank, 0, "expected rank 0 (SO(d) LM skipped): {diag:?}");
-    assert!(diag.cgtt_grad_evals <= 40, "cgtt grad evals {} > 40 (LM likely ran)", diag.cgtt_grad_evals);
+    assert!(
+        !diag.cgtt_declined_at_stage0,
+        "should not decline at stage 0: {diag:?}"
+    );
+    assert_eq!(
+        diag.cgtt_rank, 0,
+        "expected rank 0 (SO(d) LM skipped): {diag:?}"
+    );
+    assert!(
+        diag.cgtt_grad_evals <= 40,
+        "cgtt grad evals {} > 40 (LM likely ran)",
+        diag.cgtt_grad_evals
+    );
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
 }
 
@@ -639,7 +705,9 @@ fn rotated_ill_cond_100d_gaussian_recovers_tight_moments() {
     let d = 100;
     let q = random_orthogonal(d, 314);
     let mean: Vec<f64> = (0..d).map(|i| 0.1 * i as f64 - 4.5).collect();
-    let var: Vec<f64> = (0..d).map(|i| 10_f64.powf(-2.0 + 4.0 * i as f64 / (d - 1) as f64)).collect();
+    let var: Vec<f64> = (0..d)
+        .map(|i| 10_f64.powf(-2.0 + 4.0 * i as f64 / (d - 1) as f64))
+        .collect();
     let target = rotated_elliptical(&q, &mean, &var, None);
     let cfg = SotaRunConfig {
         max_evals: 20_000,
@@ -655,14 +723,24 @@ fn rotated_ill_cond_100d_gaussian_recovers_tight_moments() {
     assert_eq!(diag.kernel, Some(SotaKernel::RowMhmc));
     assert_eq!(diag.harmonic_rank, 0);
     assert!(diag.total_evals <= cfg.max_evals as u64);
-    let projected: Vec<Vec<Vec<f64>>> = out.chains.iter()
+    let projected: Vec<Vec<Vec<f64>>> = out
+        .chains
+        .iter()
         .map(|chain| chain.iter().map(|x| transpose_mul(&q, d, x)).collect())
         .collect();
     for (j, mean_tol, var_tol) in [(0, 0.03, 0.20), (d - 1, 3.0, 0.25)] {
         let (m, v, n) = pooled_stats(&projected, j);
         assert_eq!(n, 800);
-        assert!((m - mean[j]).abs() < mean_tol, "direction {j}: mean {m} vs {}", mean[j]);
-        assert!((v / var[j] - 1.0).abs() < var_tol, "direction {j}: variance {v} vs {}", var[j]);
+        assert!(
+            (m - mean[j]).abs() < mean_tol,
+            "direction {j}: mean {m} vs {}",
+            mean[j]
+        );
+        assert!(
+            (v / var[j] - 1.0).abs() < var_tol,
+            "direction {j}: variance {v} vs {}",
+            var[j]
+        );
     }
 }
 
@@ -820,7 +898,10 @@ fn squiggle_rejects_cgtt_across_50_seeds() {
                 }
                 if omega == 5.0 && matches!(seed, 7 | 8 | 12 | 42) {
                     // The tighter ridge needs more integration steps per draw.
-                    let cfg = SotaRunConfig { max_evals: 1_000_000, ..cfg };
+                    let cfg = SotaRunConfig {
+                        max_evals: 1_000_000,
+                        ..cfg
+                    };
                     let (out, plan) = run_sota_with_plan(target, &cfg);
                     assert_eq!(plan.unwrap().geometry.map().rank(), 0, "{case}");
                     assert_eq!(out.n_chains(), cfg.n_chains, "{case}");
@@ -890,4 +971,303 @@ fn heavy_tailed_2d_student_t_rejects_cgtt_and_routes_to_bridge() {
     assert_eq!(diag.cgtt_rank, 0, "{diag:?}");
     assert!(diag.heavy_tailed, "{diag:?}");
     assert_eq!(diag.kernel, Some(SotaKernel::MultiChartBridge));
+}
+
+// -------------------------------------------------------------------------------------------
+// Regression tests: GL(d) pre-whitened CGTT, budget-exhaustion step size, cancel, thinning
+// -------------------------------------------------------------------------------------------
+
+/// Two-driver 10D funnel under a general invertible affine map `u = Q diag(s) R z + b`
+/// (`Q, R in O(10)`, `s_i` spanning `[0.4, 2.5]`). Because `R` mixes drivers and fibers before
+/// anisotropic scaling, the fiber subspace is oblique in `u`-space so raw `O(d)` discovery
+/// cannot orthogonalize it, whereas local-Hessian pre-whitening restores exact orthogonality.
+fn gl_two_driver_funnel() -> impl Target {
+    let d = 10_usize;
+    let q = random_orthogonal(d, 2027);
+    let r = random_orthogonal(d, 4099);
+    let s = [0.4, 2.5, 0.5, 1.8, 0.7, 2.2, 0.6, 1.5, 0.9, 2.1];
+    let b = [0.3, -0.5, 0.2, 0.4, -0.3, 0.1, -0.2, 0.6, -0.4, 0.5];
+    let eval = move |u: &[f64], g_u: &mut [f64]| {
+        let delta: Vec<f64> = u.iter().zip(&b).map(|(ui, bi)| ui - bi).collect();
+        let qt_delta = transpose_mul(&q, d, &delta);
+        let scaled: Vec<f64> = qt_delta.iter().zip(&s).map(|(x, si)| x / si).collect();
+        let z = transpose_mul(&r, d, &scaled);
+
+        let e0 = (-z[0]).exp();
+        let e1 = (-z[1]).exp();
+        let s0: f64 = z[2..6].iter().map(|v| v * v).sum();
+        let s1: f64 = z[6..10].iter().map(|v| v * v).sum();
+        let lp = -0.5 * (z[0] * z[0] / 4.0 + z[1] * z[1] / 4.0)
+            - 2.0 * z[0]
+            - 2.0 * z[1]
+            - 0.5 * e0 * s0
+            - 0.5 * e1 * s1;
+        if g_u.len() == d {
+            let mut gz = vec![0.0; d];
+            gz[0] = -z[0] / 4.0 - 2.0 + 0.5 * e0 * s0;
+            gz[1] = -z[1] / 4.0 - 2.0 + 0.5 * e1 * s1;
+            for i in 2..6 {
+                gz[i] = -z[i] * e0;
+            }
+            for i in 6..10 {
+                gz[i] = -z[i] * e1;
+            }
+            // g_u = (A^{-1})^T g_z = Q diag(1/s) R g_z.
+            let mut r_gz = vec![0.0; d];
+            for i in 0..d {
+                r_gz[i] = (0..d).map(|j| r[i * d + j] * gz[j]).sum::<f64>() / s[i];
+            }
+            for i in 0..d {
+                g_u[i] = (0..d).map(|j| q[i * d + j] * r_gz[j]).sum();
+            }
+        }
+        lp
+    };
+    let eval_val = eval.clone();
+    FnTarget::new(d, move |u: &[f64]| eval_val(u, &mut []), eval)
+}
+
+#[test]
+fn gl_anisotropically_scaled_2driver_funnel_discovers_rank_two_via_prewhitening() {
+    let target = gl_two_driver_funnel();
+    let cfg = SotaRunConfig {
+        max_evals: 35_000,
+        n_chains: 4,
+        draws_per_chain: 200,
+        seed: 707,
+        ..SotaRunConfig::default()
+    };
+    let (out, plan) = run_sota_with_plan(&target, &cfg);
+    let plan = plan.expect("fitted plan");
+    let diag = &out.diagnostics;
+    assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+    assert_eq!(
+        diag.cgtt_rank, 2,
+        "expected rank 2 via GL(d) prewhitening: {diag:?}"
+    );
+    assert!(diag.cgtt_certified, "expected certified CGTT: {diag:?}");
+    assert!(
+        plan.geometry.pre().is_some(),
+        "expected outer affine pre-whitener"
+    );
+    assert!(diag.total_evals <= cfg.max_evals as u64);
+
+    // Verify composite LatentGeometry round-trip and exact LatentTarget gradient chain rule.
+    let geo = &plan.geometry;
+    let lt = geo.pullback(&target);
+    let d = target.dim();
+    let mut rng = Substream::new(909, PhaseDomain::Pilot, 0, 0);
+    for _ in 0..8 {
+        let y: Vec<f64> = (0..d).map(|_| 0.5 * rng.normal_f64()).collect();
+        let theta = geo.to_theta(&y);
+        let y_back = geo.from_theta(&theta);
+        let rt_err: f64 = y
+            .iter()
+            .zip(&y_back)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        assert!(rt_err < 1e-8, "round-trip error {rt_err}");
+
+        let mut g = vec![0.0; d];
+        let lp = lt.log_density_grad(&y, &mut g);
+        assert!(lp.is_finite());
+        // Verify exact normalized change-of-variables density:
+        // log p_Y(y) = log p_Theta(to_theta(y)) + log|det J_CGTT(xi)| + log|det L| + log|det pre_L|.
+        let mut expected_lad = plan.geometry.map().log_abs_det(
+            &plan.geometry.map().inverse_latent(&{
+                let mut w = theta.clone();
+                if let Some((pc, pl)) = plan.geometry.pre() {
+                    for (wi, ci) in w.iter_mut().zip(pc) {
+                        *wi -= ci;
+                    }
+                    numenomics_vnext::linalg::solve_lower(pl, d, &mut w);
+                }
+                w
+            })[..diag.cgtt_rank],
+        );
+        let chol = plan.geometry.chol();
+        for i in 0..d {
+            expected_lad += chol[i * d + i].abs().ln();
+        }
+        if let Some((_, pl)) = plan.geometry.pre() {
+            for i in 0..d {
+                expected_lad += pl[i * d + i].abs().ln();
+            }
+        }
+        let lp_expected = target.log_density(&theta) + expected_lad;
+        assert!(
+            (lp - lp_expected).abs() < 1e-9,
+            "pullback log_density {lp} != exact change-of-variables {lp_expected}"
+        );
+        let h = 1e-6;
+        let mut yp = y.clone();
+        for j in 0..d {
+            yp[j] = y[j] + h;
+            let lp_p = lt.log_density(&yp);
+            yp[j] = y[j] - h;
+            let lp_m = lt.log_density(&yp);
+            yp[j] = y[j];
+            let fd = (lp_p - lp_m) / (2.0 * h);
+            let tol = 1e-4 * (1.0 + fd.abs());
+            assert!(
+                (g[j] - fd).abs() <= tol,
+                "coord {j}: analytic grad {} vs fd {fd}",
+                g[j]
+            );
+        }
+    }
+}
+
+#[test]
+fn tight_warmup_budget_does_not_collapse_nuts_step_size() {
+    // Curved 4D banana-like ridge where a very tight warmup budget forces Stage A/B guards
+    // to exhaust mid-retune; dual averaging must break cleanly instead of collapsing to 1e-7.
+    let target = FnTarget::new(
+        4,
+        |x: &[f64]| {
+            let r1 = x[1] - (x[0] * x[0] - 1.0);
+            let r2 = x[2] - 0.5 * x[1];
+            let r3 = x[3] + 0.5 * x[0];
+            -0.5 * x[0] * x[0] - 2.0 * r1 * r1 - 2.0 * r2 * r2 - 2.0 * r3 * r3
+        },
+        |x: &[f64], g: &mut [f64]| {
+            let r1 = x[1] - (x[0] * x[0] - 1.0);
+            let r2 = x[2] - 0.5 * x[1];
+            let r3 = x[3] + 0.5 * x[0];
+            g[0] = -x[0] + 8.0 * r1 * x[0] - 2.0 * r3;
+            g[1] = -4.0 * r1 + 2.0 * r2;
+            g[2] = -4.0 * r2;
+            g[3] = -4.0 * r3;
+            -0.5 * x[0] * x[0] - 2.0 * r1 * r1 - 2.0 * r2 * r2 - 2.0 * r3 * r3
+        },
+    );
+    let cfg = SotaRunConfig {
+        max_evals: 4_000,
+        warmup_frac: 0.10,
+        n_chains: 4,
+        draws_per_chain: 80,
+        seed: 314,
+        force_kernel: Some(SotaKernel::WalnutsNuts),
+        ..SotaRunConfig::default()
+    };
+    let out = run_sota(&target, &cfg);
+    let diag = &out.diagnostics;
+    assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+    assert!(
+        diag.step_size > 1e-4,
+        "NUTS step size collapsed on budget exhaustion: {diag:?}"
+    );
+    assert!(
+        out.draws_per_chain() >= 20,
+        "production draws starved ({} draws): {diag:?}",
+        out.draws_per_chain()
+    );
+    assert!(diag.total_evals <= cfg.max_evals as u64);
+    let (_, v0, _) = pooled_stats(&out.chains, 0);
+    assert!(v0 > 0.05, "chains failed to move (var={v0}): {diag:?}");
+}
+
+#[test]
+fn discover_conditional_subspace_with_cancel_stops_cleanly() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let q = random_orthogonal(10, 77);
+    let target = rotated_funnel(q);
+    let cfg = DiscoveryConfig::default();
+
+    // Immediate cancellation before Stage 0.
+    let rep_imm = discover_conditional_subspace_with_cancel(&target, &[0.0; 10], &cfg, || true)
+        .expect("immediate cancel must return Ok");
+    assert_eq!(rep_imm.rank, 0);
+    assert!(!rep_imm.certified);
+    assert!(rep_imm.map.is_identity());
+    assert_eq!(rep_imm.grad_evals, 0);
+
+    // Mid-run cancellation after a few cancel polls.
+    let polls = AtomicUsize::new(0);
+    let rep_mid = discover_conditional_subspace_with_cancel(&target, &[0.0; 10], &cfg, || {
+        polls.fetch_add(1, Ordering::Relaxed) >= 3
+    })
+    .expect("mid-run cancel must return Ok");
+    assert_eq!(rep_mid.rank, 0);
+    assert!(!rep_mid.certified);
+    assert!(rep_mid.map.is_identity());
+    assert!(
+        rep_mid.grad_evals < 400,
+        "expected early stop before full anchor sweep, got {} grads",
+        rep_mid.grad_evals
+    );
+}
+
+#[test]
+fn pretrained_nuts_until_latches_one_shot_stop_and_bridge_retains_partial_chunk_rounds() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use numenomics_algo::nuts::{
+        LowRankDiagMetric, NutsConfig, run_nuts_chain_with_pretrained_metric_until,
+    };
+    use numenomics_core::golden::StandardNormal;
+    use numenomics_core::oracle::DensityOracle;
+    use numenomics_vnext::sota::{BridgeChart, BridgeRunConfig, RowMhmcConfig, WindowOrigin};
+
+    // One-shot `should_stop` returning true only once during retune must latch and prevent
+    // production draws from resuming on the aborted transition's state.
+    let calls = AtomicUsize::new(0);
+    let oracle = StandardNormal::new(2);
+    let mut ev = oracle.acquire_evaluator().expect("evaluator");
+    let out = run_nuts_chain_with_pretrained_metric_until(
+        &mut ev,
+        &[0.2, -0.3],
+        LowRankDiagMetric::diagonal(&[1.0, 1.0]),
+        0.2,
+        10,
+        15,
+        &NutsConfig::default(),
+        42,
+        0,
+        || calls.fetch_add(1, Ordering::Relaxed) == 3,
+        |_, _| {},
+    )
+    .expect("latched stop must succeed");
+    assert!(
+        out.draws.is_empty(),
+        "latched stop during retune must produce 0 production draws, got {}",
+        out.draws.len() / 2
+    );
+
+    // Bridge `run_deo_until` retains completed rounds when a later round triggers cancellation.
+    let target = bimodal_t2();
+    let charts = vec![
+        BridgeChart::diagonal(vec![0.0; 4], &[4.0; 4], None).expect("broad"),
+        BridgeChart::diagonal(vec![-3.0, 0.0, 0.0, 0.0], &[1.0; 4], None).expect("left"),
+        BridgeChart::diagonal(vec![3.0, 0.0, 0.0, 0.0], &[1.0; 4], None).expect("right"),
+    ];
+    let bridge = MultiChartResidualBridge::new(&target, charts, &[0.2, 0.4, 0.4]).expect("bridge");
+    let bcfg = BridgeRunConfig {
+        betas: vec![0.0, 0.5, 1.0],
+        row: RowMhmcConfig {
+            window_len: 4,
+            step_size: 0.4,
+            step_jitter: 0.3,
+            eta: 0.5,
+            origin: WindowOrigin::Uniform,
+        },
+        n_within: 1,
+        n_jumps: 1,
+    };
+    let mut rng = Substream::new(55, PhaseDomain::Pilot, 0, 0);
+    let init: Vec<_> = bcfg
+        .betas
+        .iter()
+        .map(|_| bridge.exact_reference_draw(&mut rng))
+        .collect();
+    let polls = AtomicUsize::new(0);
+    // Round 0 has 1 pre-round poll + 2 non-zero replicas * 2 polls + 1 swap poll = 6 polls.
+    // Triggering stop during round 2 (poll >= 14) must retain rounds 0 and 1.
+    let run = bridge
+        .run_deo_until(&init, &bcfg, 5, 1, 777, || {
+            polls.fetch_add(1, Ordering::Relaxed) >= 14
+        })
+        .expect("deo_until");
+    assert_eq!(run.draws.len(), 2, "expected 2 retained rounds before stop");
 }

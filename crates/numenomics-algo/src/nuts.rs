@@ -131,9 +131,7 @@ impl NutsConfig {
     #[must_use]
     pub fn production_config(&self, n_warmup: usize, late_warmup_divergences: u64) -> Self {
         let keep_walnuts = self.enable_walnuts_microstep
-            && (self.walnuts_always_in_production
-                || late_warmup_divergences > 0
-                || n_warmup == 0);
+            && (self.walnuts_always_in_production || late_warmup_divergences > 0 || n_warmup == 0);
         Self {
             enable_walnuts_microstep: keep_walnuts,
             ..self.clone()
@@ -5853,7 +5851,7 @@ pub fn run_nuts_chain_with_pretrained_metric<E: GradEvaluator>(
     chain_id: u32,
     on_step: impl FnMut(bool, bool),
 ) -> Result<NutsChainOutput, OracleError> {
-    run_nuts_chain_with_pretrained_metric_and_hook(
+    run_nuts_chain_with_pretrained_metric_until(
         eval,
         initial_theta,
         pretrained_metric,
@@ -5863,6 +5861,46 @@ pub fn run_nuts_chain_with_pretrained_metric<E: GradEvaluator>(
         config,
         seed,
         chain_id,
+        || false,
+        on_step,
+    )
+}
+
+/// Budget-aware variant of [`run_nuts_chain_with_pretrained_metric`]: checks `should_stop()`
+/// before and after every NUTS transition during both step-size retune and production sampling.
+///
+/// Whenever `should_stop()` returns `true` (e.g., an evaluation budget or wall-clock guard was
+/// exhausted mid-trajectory), the aborted transition is discarded cleanly without updating
+/// dual averaging, divergence counts, or the output draw buffer.
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid `NutsConfig`, dimension mismatch, fatal evaluator failure,
+/// or if `initial_theta` is non-finite / outside support.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn run_nuts_chain_with_pretrained_metric_until<E: GradEvaluator>(
+    eval: &mut E,
+    initial_theta: &[f64],
+    pretrained_metric: LowRankDiagMetric,
+    initial_eps: f64,
+    n_retune_warmup: usize,
+    n_draws: usize,
+    config: &NutsConfig,
+    seed: u64,
+    chain_id: u32,
+    should_stop: impl FnMut() -> bool,
+    on_step: impl FnMut(bool, bool),
+) -> Result<NutsChainOutput, OracleError> {
+    run_nuts_chain_with_pretrained_metric_and_hook_until(
+        eval,
+        initial_theta,
+        pretrained_metric,
+        initial_eps,
+        n_retune_warmup,
+        n_draws,
+        config,
+        seed,
+        chain_id,
+        should_stop,
         |_, _, _, _, _, _| Ok(()),
         on_step,
     )
@@ -5886,11 +5924,57 @@ pub(crate) fn run_nuts_chain_with_pretrained_metric_and_hook<E, H, F>(
     config: &NutsConfig,
     seed: u64,
     chain_id: u32,
+    on_post_draw: H,
+    on_step: F,
+) -> Result<NutsChainOutput, OracleError>
+where
+    E: GradEvaluator,
+    H: FnMut(
+        usize,
+        &mut E,
+        &mut [f64],
+        &mut f64,
+        &mut [f64],
+        &mut Substream,
+    ) -> Result<(), OracleError>,
+    F: FnMut(bool, bool),
+{
+    run_nuts_chain_with_pretrained_metric_and_hook_until(
+        eval,
+        initial_theta,
+        pretrained_metric,
+        initial_eps,
+        n_retune_warmup,
+        n_draws,
+        config,
+        seed,
+        chain_id,
+        || false,
+        on_post_draw,
+        on_step,
+    )
+}
+
+/// Internal unified implementation for pretrained-metric NUTS with both an early-stop predicate
+/// and an optional post-draw hook.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_nuts_chain_with_pretrained_metric_and_hook_until<E, S, H, F>(
+    eval: &mut E,
+    initial_theta: &[f64],
+    pretrained_metric: LowRankDiagMetric,
+    initial_eps: f64,
+    n_retune_warmup: usize,
+    n_draws: usize,
+    config: &NutsConfig,
+    seed: u64,
+    chain_id: u32,
+    mut should_stop: S,
     mut on_post_draw: H,
     mut on_step: F,
 ) -> Result<NutsChainOutput, OracleError>
 where
     E: GradEvaluator,
+    S: FnMut() -> bool,
     H: FnMut(
         usize,
         &mut E,
@@ -5975,13 +6059,22 @@ where
 
     let metric = pretrained_metric;
     let mut ws = NutsWorkspace::new(dim, config.max_tree_depth);
+    let mut stop_latched = false;
+    let mut poll_stop = || {
+        if !stop_latched && should_stop() {
+            stop_latched = true;
+        }
+        stop_latched
+    };
 
     let start_eps = if initial_eps.is_finite() && initial_eps > 0.0 {
         initial_eps.clamp(1e-7, 10.0)
     } else if let Some(cfg_eps) = config.initial_step_size {
         cfg_eps.clamp(1e-7, 10.0)
+    } else if poll_stop() {
+        0.1
     } else {
-        find_reasonable_step_size(
+        let found = find_reasonable_step_size(
             eval,
             &theta,
             lp,
@@ -5990,7 +6083,8 @@ where
             config.integrator,
             &mut init_rng,
             &mut ws,
-        )?
+        )?;
+        if poll_stop() { 0.1 } else { found }
     };
 
     let pilot_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Pilot);
@@ -6001,10 +6095,12 @@ where
     // `run_nuts_chain_with_hook` and `PooledChainState`, so a single early-handoff transient
     // (e.g. a larger MAMS step size on step 0) does not force WALNUTS on smooth targets.
     let mut late_retune_divergences = 0_usize;
+    let mut completed_retune_steps = 0_usize;
     let late_retune_start = n_retune_warmup / 2;
     let final_eps = if n_retune_warmup > 0 {
         let warmup_config = NutsConfig {
-            enable_walnuts_microstep: config.enable_walnuts_microstep && config.walnuts_always_in_production,
+            enable_walnuts_microstep: config.enable_walnuts_microstep
+                && config.walnuts_always_in_production,
             ..config.clone()
         };
         let mut da = DualAveraging::new(start_eps, config.target_accept);
@@ -6012,6 +6108,9 @@ where
         let mut eps = start_eps;
 
         for step in 0..n_retune_warmup {
+            if poll_stop() {
+                break;
+            }
             let mut step_rng = Substream::from_phase_key(pilot_key, chain_id, (step + 1) as u64);
             let (accept_stat, divergent, _energy) = nuts_transition(
                 eval,
@@ -6024,18 +6123,27 @@ where
                 &mut step_rng,
                 &mut ws,
             )?;
+            if poll_stop() {
+                break;
+            }
             if divergent && step >= late_retune_start {
                 late_retune_divergences += 1;
             }
             eps = da.update(accept_stat);
+            completed_retune_steps += 1;
             on_step(false, divergent);
         }
-        da.final_step_size()
+        if completed_retune_steps == 0 {
+            start_eps
+        } else {
+            da.final_step_size()
+        }
     } else {
         start_eps
     };
 
-    let prod_config = config.production_config(n_retune_warmup, late_retune_divergences as u64);
+    let prod_config =
+        config.production_config(completed_retune_steps, late_retune_divergences as u64);
 
     // Production draws with WALNUTS enabled whenever retune observed divergences (or no retune ran).
     let mut draws = Vec::with_capacity(n_draws * dim);
@@ -6043,6 +6151,9 @@ where
     let mut n_divergent = 0_u64;
 
     for step in 0..n_draws {
+        if poll_stop() {
+            break;
+        }
         let mut step_rng = Substream::from_phase_key(prod_key, chain_id, step as u64);
         let (_accept_stat, divergent, energy) = nuts_transition(
             eval,
@@ -6055,6 +6166,9 @@ where
             &mut step_rng,
             &mut ws,
         )?;
+        if poll_stop() {
+            break;
+        }
         if divergent {
             n_divergent += 1;
         }
@@ -6918,8 +7032,7 @@ where
     let dim = state.theta.len();
     let final_eps = state.final_step_size();
     let prod_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Production);
-    let prod_config = config
-        .production_config(state.n_warmup_steps, state.late_warmup_divergences);
+    let prod_config = config.production_config(state.n_warmup_steps, state.late_warmup_divergences);
 
     let mut draws = Vec::with_capacity(n_draws * dim);
     let mut energies = Vec::with_capacity(n_draws);

@@ -144,7 +144,11 @@ impl Counter<'_> {
 
     fn hvp(&mut self, x: &[f64], v: &[f64], eps: f64) -> Result<Vec<f64>, VNextError> {
         let (gp, gm) = self.pair(x, v, eps)?;
-        Ok(gp.iter().zip(&gm).map(|(a, b)| (a - b) / (2.0 * eps)).collect())
+        Ok(gp
+            .iter()
+            .zip(&gm)
+            .map(|(a, b)| (a - b) / (2.0 * eps))
+            .collect())
     }
 
     /// Richardson-extrapolated Hessian–vector product (`4` gradients).
@@ -402,7 +406,14 @@ impl FrameProblem<'_> {
     }
 
     /// Levenberg–Marquardt on `V exp(Omega)` (Cayley retraction); returns `(V, cost)`.
-    fn refine(&self, v0: &[f64], hubs: &[usize], iters: usize, tol: f64) -> (Vec<f64>, f64) {
+    fn refine<F: Fn() -> bool>(
+        &self,
+        v0: &[f64],
+        hubs: &[usize],
+        iters: usize,
+        tol: f64,
+        cancel: &F,
+    ) -> (Vec<f64>, f64) {
         let d = self.d;
         let fib = self.fiber(hubs);
         // Parameter index of each rotation plane (a < b), hub-hub planes excluded.
@@ -435,7 +446,7 @@ impl FrameProblem<'_> {
         let mut jtr = vec![0.0; np];
         let mut row: Vec<(usize, f64)> = Vec::with_capacity(2 * d);
         for _ in 0..iters {
-            if cost <= tol {
+            if cost <= tol || cancel() {
                 break;
             }
             jtj.fill(0.0);
@@ -487,6 +498,9 @@ impl FrameProblem<'_> {
             }
             let mut improved = false;
             while lambda < 1e12 {
+                if cancel() {
+                    break;
+                }
                 let mut a = jtj.clone();
                 for p in 0..np {
                     a[p * np + p] += lambda * (jtj[p * np + p] + 1e-14);
@@ -508,7 +522,8 @@ impl FrameProblem<'_> {
                     }
                 }
                 let vn = retract(&v, &omega, d);
-                let msn: Vec<Vec<f64>> = self.family.iter().map(|h| congruence(h, &vn, d)).collect();
+                let msn: Vec<Vec<f64>> =
+                    self.family.iter().map(|h| congruence(h, &vn, d)).collect();
                 let cn = resid_cost(&msn);
                 if cn < cost {
                     v = vn;
@@ -593,7 +608,10 @@ fn orthonormalize_columns(v: &mut [f64], d: usize) {
                 }
             }
         }
-        let n = (0..d).map(|i| v[i * d + j] * v[i * d + j]).sum::<f64>().sqrt();
+        let n = (0..d)
+            .map(|i| v[i * d + j] * v[i * d + j])
+            .sum::<f64>()
+            .sqrt();
         for i in 0..d {
             v[i * d + j] /= n;
         }
@@ -602,40 +620,58 @@ fn orthonormalize_columns(v: &mut [f64], d: usize) {
 
 /// Greedy hub growth from the current frame; returns `(hubs, V, cost)` of the first exact
 /// rank, or the best attempt per rank.
-fn grow_hubs(
+fn grow_hubs<F: Fn() -> bool>(
     problem: &FrameProblem<'_>,
     v0: Vec<f64>,
     r_max: usize,
     cfg: &DiscoveryConfig,
     scale: f64,
+    cancel: &F,
 ) -> Vec<(Vec<usize>, Vec<f64>, f64)> {
     let d = problem.d;
     let tol = cfg.exact_tol * scale;
-    let (v, c0) = problem.refine(&v0, &[], cfg.lm_full_iters, tol);
+    let (v, c0) = problem.refine(&v0, &[], cfg.lm_full_iters, tol, cancel);
     let mut path = vec![(Vec::new(), v, c0)];
     // Joint diagonalization alone cannot certify a constant Hessian.
-    if c0 <= tol && problem.family.len() == 1 {
+    if cancel() || (c0 <= tol && problem.family.len() == 1) {
         return path;
     }
     for _ in 1..=r_max {
+        if cancel() {
+            break;
+        }
         let (hubs, v, _) = path.last().cloned().expect("non-empty path");
-        let mut screened: Vec<(f64, usize, Vec<f64>)> = (0..d)
-            .filter(|c| !hubs.contains(c))
-            .map(|c| {
-                let mut h = hubs.clone();
-                h.push(c);
-                let (vc, cc) = problem.refine(&v, &h, cfg.lm_screen_iters, tol);
-                (cc, c, vc)
-            })
-            .collect();
+        let mut screened: Vec<(f64, usize, Vec<f64>)> = Vec::with_capacity(d);
+        for c in 0..d {
+            if hubs.contains(&c) {
+                continue;
+            }
+            if cancel() {
+                break;
+            }
+            let mut h = hubs.clone();
+            h.push(c);
+            let (vc, cc) = problem.refine(&v, &h, cfg.lm_screen_iters, tol, cancel);
+            screened.push((cc, c, vc));
+        }
+        if screened.is_empty() || cancel() {
+            break;
+        }
         screened.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut best: Option<(f64, f64, Vec<usize>, Vec<f64>)> = None;
         for (_, c, vc) in screened.into_iter().take(cfg.top_candidates.max(1)) {
+            if cancel() {
+                break;
+            }
             let mut h = hubs.clone();
             h.push(c);
-            let (vf, cf) = problem.refine(&vc, &h, cfg.lm_full_iters, tol);
+            let (vf, cf) = problem.refine(&vc, &h, cfg.lm_full_iters, tol, cancel);
             let exact = cf <= tol;
-            let key = if exact { problem.coupling(&vf, &h) } else { f64::INFINITY };
+            let key = if exact {
+                problem.coupling(&vf, &h)
+            } else {
+                f64::INFINITY
+            };
             let better = match &best {
                 None => true,
                 Some((bc, bk, _, _)) => {
@@ -652,10 +688,12 @@ fn grow_hubs(
                 best = Some((cf, key, h, vf));
             }
         }
-        let (cf, _, h, vf) = best.expect("at least one candidate");
+        let Some((cf, _, h, vf)) = best else {
+            break;
+        };
         let exact = cf <= tol;
         path.push((h, vf, cf));
-        if exact {
+        if exact || cancel() {
             break;
         }
     }
@@ -664,17 +702,21 @@ fn grow_hubs(
 
 /// Among exact splittings reachable by single hub↔fiber swaps, descend to the least
 /// hub–fiber coupling energy.
-fn swap_refine(
+fn swap_refine<F: Fn() -> bool>(
     problem: &FrameProblem<'_>,
     mut v: Vec<f64>,
     mut hubs: Vec<usize>,
     cfg: &DiscoveryConfig,
     scale: f64,
+    cancel: &F,
 ) -> (Vec<f64>, Vec<usize>, f64) {
     let tol = cfg.exact_tol * scale;
     let mut best_coupling = problem.coupling(&v, &hubs);
     let mut best_cost = problem.cost(&v, &hubs);
     for _round in 0..(2 * problem.d) {
+        if cancel() {
+            break;
+        }
         let fib = problem.fiber(&hubs);
         let mut trials: Vec<(f64, Vec<usize>)> = Vec::new();
         for (hi, _) in hubs.iter().enumerate() {
@@ -687,7 +729,10 @@ fn swap_refine(
         trials.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut moved = false;
         for (_, h) in trials.into_iter().take(cfg.swap_candidates) {
-            let (vn, cn) = problem.refine(&v, &h, cfg.lm_full_iters, tol);
+            if cancel() {
+                break;
+            }
+            let (vn, cn) = problem.refine(&v, &h, cfg.lm_full_iters, tol, cancel);
             if cn <= tol {
                 let cp = problem.coupling(&vn, &h);
                 if cp < best_coupling * (1.0 - 1e-9) {
@@ -700,7 +745,7 @@ fn swap_refine(
                 }
             }
         }
-        if !moved {
+        if !moved || cancel() {
             break;
         }
     }
@@ -778,7 +823,11 @@ fn fit_child(a_pts: &[Vec<f64>], ell: &[f64], mean: &[f64], r: usize) -> CgttChi
     let mut obj = objective(&theta);
     for _ in 0..50 {
         // Huber IRLS weights from the current residuals.
-        let res: Vec<f64> = a_pts.iter().zip(ell).map(|(a, y)| eval(&theta, a).0 - y).collect();
+        let res: Vec<f64> = a_pts
+            .iter()
+            .zip(ell)
+            .map(|(a, y)| eval(&theta, a).0 - y)
+            .collect();
         let mut absr: Vec<f64> = res.iter().map(|x| x.abs()).collect();
         absr.sort_by(f64::total_cmp);
         let mad = absr[k / 2].max(1e-12);
@@ -786,7 +835,11 @@ fn fit_child(a_pts: &[Vec<f64>], ell: &[f64], mean: &[f64], r: usize) -> CgttChi
         let mut jtj = vec![0.0; np * np];
         let mut jtr = vec![0.0; np];
         for (a, &rr) in a_pts.iter().zip(&res) {
-            let w = if rr.abs() <= delta { 1.0 } else { delta / rr.abs() };
+            let w = if rr.abs() <= delta {
+                1.0
+            } else {
+                delta / rr.abs()
+            };
             let (_, jac) = eval(&theta, a);
             for p in 0..np {
                 jtr[p] += w * jac[p] * rr;
@@ -894,9 +947,46 @@ pub fn discover_conditional_subspace(
     x0: &[f64],
     cfg: &DiscoveryConfig,
 ) -> Result<DiscoveryReport, VNextError> {
+    discover_conditional_subspace_with_cancel(target, x0, cfg, || false)
+}
+
+/// Cancellable variant of [`discover_conditional_subspace`]: polls `cancel()` across Stage-1
+/// anchors, Stage-2 `SO(d)` Levenberg–Marquardt iterations, hub growth, hub↔fiber swaps, and
+/// held-out fiber verification. When cancelled before an exact certified splitting is found,
+/// returns a clean identity [`DiscoveryReport`] with `rank = 0` and `certified = false`.
+///
+/// # Errors
+/// [`VNextError::InvalidInput`] on a dimension mismatch; [`VNextError::Numerical`] when an
+/// anchor leaves the support.
+pub fn discover_conditional_subspace_with_cancel<F: Fn() -> bool>(
+    target: &dyn Target,
+    x0: &[f64],
+    cfg: &DiscoveryConfig,
+    cancel: F,
+) -> Result<DiscoveryReport, VNextError> {
     let d = target.dim();
     if x0.len() != d || d == 0 {
-        return Err(VNextError::InvalidInput("x0 length must equal the target dimension".into()));
+        return Err(VNextError::InvalidInput(
+            "x0 length must equal the target dimension".into(),
+        ));
+    }
+    let cancelled_report =
+        |grad_evals: usize, stage0_grad_evals: usize, stage0_relative_variation: f64| {
+            DiscoveryReport {
+                map: MultiDriverCgtt::identity(d),
+                rank: 0,
+                driver_projector: vec![0.0; d * d],
+                declined_at_stage0: false,
+                stage0_grad_evals,
+                stage0_relative_variation,
+                grad_evals,
+                commuting_residual: f64::INFINITY,
+                heldout_residual: 0.0,
+                certified: false,
+            }
+        };
+    if cancel() {
+        return Ok(cancelled_report(0, 0, 0.0));
     }
     let mut ctr = Counter { target, n: 0 };
 
@@ -911,7 +1001,11 @@ pub fn discover_conditional_subspace(
     let base_norm = base_hv.iter().map(|h| norm(h)).fold(0.0_f64, f64::max);
     let mut variation = 0.0_f64;
     for off in &offsets {
-        let xa: Vec<f64> = x0.iter().zip(off).map(|(a, b)| a + cfg.stage0_offset * b).collect();
+        let xa: Vec<f64> = x0
+            .iter()
+            .zip(off)
+            .map(|(a, b)| a + cfg.stage0_offset * b)
+            .collect();
         let eps = fd_scale(&xa, cfg.fd_step);
         for (v, hb) in probes.iter().zip(&base_hv) {
             let hv = ctr.hvp(&xa, v, eps)?;
@@ -919,7 +1013,11 @@ pub fn discover_conditional_subspace(
             variation = variation.max(norm(&diff));
         }
     }
-    let rel_variation = if base_norm > 0.0 { variation / base_norm } else { variation };
+    let rel_variation = if base_norm > 0.0 {
+        variation / base_norm
+    } else {
+        variation
+    };
     let stage0_evals = ctr.n;
     if rel_variation < cfg.stage0_rel_tol {
         return Ok(DiscoveryReport {
@@ -934,6 +1032,9 @@ pub fn discover_conditional_subspace(
             heldout_residual: 0.0,
             certified: true,
         });
+    }
+    if cancel() {
+        return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
     }
 
     // ---------------- Stage 1: equivariant anchors and Hessians. ----------------------------
@@ -953,7 +1054,13 @@ pub fn discover_conditional_subspace(
     }
     let mut hessians = Vec::with_capacity(anchors.len() - 1);
     for a in &anchors[1..] {
+        if cancel() {
+            return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+        }
         hessians.push(ctr.hessian_in_basis(a, &basis, cfg.fd_step)?);
+    }
+    if cancel() {
+        return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
     }
     let fam = family(&h0, &hessians);
     let fam_scale = fam.len() as f64;
@@ -989,13 +1096,17 @@ pub fn discover_conditional_subspace(
         let data = AnchorData::new(&mut ctr, anchors, h0, hessians, g0)?;
         let mut best = f64::INFINITY;
         for v in frames {
+            if cancel() {
+                break;
+            }
             let Ok(fit) = data.fit(&v, &[0], &[1]) else {
                 continue;
             };
             if !fit.matches_anchors || !fit.span.is_finite() || fit.span < 0.25 {
                 continue;
             }
-            if let Some(err) = verify_pulled_back_fibers(&mut ctr, &fit.map, &fit.drivers) {
+            if let Some(err) = verify_pulled_back_fibers(&mut ctr, &fit.map, &fit.drivers, &cancel)
+            {
                 if err < best {
                     best = err;
                     report.driver_projector = fit.map.driver_projector();
@@ -1005,16 +1116,27 @@ pub fn discover_conditional_subspace(
                 }
             }
         }
+        if !report.certified && cancel() {
+            return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+        }
         report.commuting_residual = 0.0; // No off-diagonal pairs in a scalar fiber.
         report.grad_evals = ctr.n;
         return Ok(report);
     }
-    let path = grow_hubs(&problem, v_init, r_max, cfg, fam_scale);
+    let path = grow_hubs(&problem, v_init, r_max, cfg, fam_scale, &cancel);
     let tol = cfg.exact_tol * fam_scale;
     let exact = path.iter().skip(1).find(|p| p.2 <= tol).cloned();
+    if cancel() && exact.is_none() {
+        return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+    }
     let (mut v, mut hubs, mut cost, certified_exact) = match exact {
         Some((h, v, c)) => (v, h, c, true),
-        None => match path.iter().skip(1).find(|p| p.2 <= cfg.approx_tol * fam_scale).cloned() {
+        None => match path
+            .iter()
+            .skip(1)
+            .find(|p| p.2 <= cfg.approx_tol * fam_scale)
+            .cloned()
+        {
             Some((h, v, c)) => (v, h, c, false),
             None => {
                 let mut eye = vec![0.0; d * d];
@@ -1025,19 +1147,22 @@ pub fn discover_conditional_subspace(
             }
         },
     };
-    if certified_exact && !hubs.is_empty() {
-        let (vs, hs, cs) = swap_refine(&problem, v, hubs, cfg, fam_scale);
+    if certified_exact && !hubs.is_empty() && !cancel() {
+        let (vs, hs, cs) = swap_refine(&problem, v, hubs, cfg, fam_scale, &cancel);
         v = vs;
         hubs = hs;
         cost = cs;
     }
-    if cost.is_finite() {
+    if cost.is_finite() && !cancel() {
         // Polish to the floating-point floor: the searches stop at `exact_tol`, where the
         // frame is only accurate to `sqrt(exact_tol)`; the rotation-equivariance contract
         // needs the converged optimum, not the first point under the threshold.
-        let (vp, cp) = problem.refine(&v, &hubs, cfg.lm_full_iters, 0.0);
+        let (vp, cp) = problem.refine(&v, &hubs, cfg.lm_full_iters, 0.0, &cancel);
         v = vp;
         cost = cp;
+    }
+    if cancel() && !certified_exact {
+        return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
     }
     let r = hubs.len();
     let fib = problem.fiber(&hubs);
@@ -1047,11 +1172,22 @@ pub fn discover_conditional_subspace(
     let mut heldout = 0.0;
     if r > 0 && anchors.len() >= 5 {
         let mids = [
-            anchors[1].iter().zip(&anchors[3]).map(|(a, b)| 0.5 * (a + b)).collect::<Vec<f64>>(),
-            anchors[2].iter().zip(&anchors[4]).map(|(a, b)| 0.5 * (a + b)).collect::<Vec<f64>>(),
+            anchors[1]
+                .iter()
+                .zip(&anchors[3])
+                .map(|(a, b)| 0.5 * (a + b))
+                .collect::<Vec<f64>>(),
+            anchors[2]
+                .iter()
+                .zip(&anchors[4])
+                .map(|(a, b)| 0.5 * (a + b))
+                .collect::<Vec<f64>>(),
         ];
         let mut hh = Vec::new();
         for x in &mids {
+            if cancel() {
+                return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+            }
             hh.push(ctr.hessian_in_basis(x, &basis, cfg.fd_step)?);
         }
         let hfam = family(&h0, &hh);
@@ -1068,7 +1204,9 @@ pub fn discover_conditional_subspace(
         let u_fib: Vec<f64> = (0..d)
             .map(|i| f_cols.iter().map(|f| f[i]).sum::<f64>() / (m as f64).sqrt())
             .collect();
-        let curv_fib = dot(&u_fib, &linalg::matvec(&h0, d, d, &u_fib)).abs().max(1e-12);
+        let curv_fib = dot(&u_fib, &linalg::matvec(&h0, d, d, &u_fib))
+            .abs()
+            .max(1e-12);
         let t_fib = (cfg.anchor_step / curv_fib.sqrt()).min(cfg.anchor_cap);
         let mut b0_frob2 = 0.0;
         for fj in &f_cols {
@@ -1078,10 +1216,20 @@ pub fn discover_conditional_subspace(
             }
         }
         for sign in [1.0, -1.0] {
-            let x_fib: Vec<f64> = x0.iter().zip(&u_fib).map(|(a, b)| a + sign * t_fib * b).collect();
+            if cancel() {
+                return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+            }
+            let x_fib: Vec<f64> = x0
+                .iter()
+                .zip(&u_fib)
+                .map(|(a, b)| a + sign * t_fib * b)
+                .collect();
             let h_fd = fd_scale(&x_fib, cfg.fd_step);
             let mut block = vec![0.0; m * m];
             for (j, fj) in f_cols.iter().enumerate() {
+                if cancel() {
+                    return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+                }
                 let hv = ctr.hvp_richardson(&x_fib, fj, h_fd)?;
                 for i in 0..m {
                     block[i * m + j] = dot(&f_cols[i], &hv);
@@ -1108,14 +1256,23 @@ pub fn discover_conditional_subspace(
     report.commuting_residual = cost / fam_scale;
     report.heldout_residual = heldout;
     if r > 0 {
+        if cancel() {
+            return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+        }
         let data = AnchorData::new(&mut ctr, anchors, h0, hessians, g0)?;
         let fit = data.fit(&v, &hubs, &fib)?;
+        if cancel() {
+            return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+        }
         report.certified = certified_exact
             && heldout <= cfg.certify_tol
             && fit.matches_anchors
             && fit.span.is_finite()
             && fit.span >= 0.20
-            && verify_pulled_back_fibers(&mut ctr, &fit.map, &fit.drivers).is_some();
+            && verify_pulled_back_fibers(&mut ctr, &fit.map, &fit.drivers, &cancel).is_some();
+        if !report.certified && cancel() {
+            return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+        }
         report.driver_projector = fit.map.driver_projector();
         report.map = fit.map;
         report.rank = r;
@@ -1170,12 +1327,7 @@ impl AnchorData {
         })
     }
 
-    fn fit(
-        &self,
-        v: &[f64],
-        hubs: &[usize],
-        fib: &[usize],
-    ) -> Result<AnchorFit, VNextError> {
+    fn fit(&self, v: &[f64], hubs: &[usize], fib: &[usize]) -> Result<AnchorFit, VNextError> {
         let anchors = &self.anchors;
         let (r, m) = (hubs.len(), fib.len());
         let d = r + m;
@@ -1234,7 +1386,12 @@ impl AnchorData {
                         && (log_precision - ell[i]).abs() <= 0.45
                 })
             });
-        Ok(AnchorFit { map, drivers: a_pts, span, matches_anchors })
+        Ok(AnchorFit {
+            map,
+            drivers: a_pts,
+            span,
+            matches_anchors,
+        })
     }
 }
 
@@ -1317,10 +1474,11 @@ fn planar_frames(basis: &[Vec<f64>], cubic: [f64; 4], init: &[f64], h0: &[f64]) 
 
 /// Probe the *fitted* pullback at and beyond its anchors. For standard normal
 /// fibers the score at zero vanishes and the score along u is exactly -t u.
-fn verify_pulled_back_fibers(
+fn verify_pulled_back_fibers<F: Fn() -> bool>(
     ctr: &mut Counter<'_>,
     map: &MultiDriverCgtt,
     a_pts: &[Vec<f64>],
+    cancel: &F,
 ) -> Option<f64> {
     let pulled = CgttTarget::new(ctr.target, map).ok()?;
     let r = map.rank();
@@ -1344,6 +1502,9 @@ fn verify_pulled_back_fibers(
     }
     let mut worst = 0.0_f64;
     for mut z in tests {
+        if cancel() {
+            return None;
+        }
         let mut score = |t: f64| {
             z.truncate(r);
             z.resize(map.dim(), t * u);

@@ -213,7 +213,9 @@ impl RadialF2 {
             if !(next > lo && next < hi) {
                 next = 0.5 * (lo + hi);
             }
-            if (next - r).abs() <= 4.0 * f64::EPSILON * r.max(1.0) || hi - lo <= 4.0 * f64::EPSILON * hi {
+            if (next - r).abs() <= 4.0 * f64::EPSILON * r.max(1.0)
+                || hi - lo <= 4.0 * f64::EPSILON * hi
+            {
                 return next;
             }
             r = next;
@@ -248,13 +250,21 @@ impl BridgeChart {
     /// # Errors
     /// [`VNextError::InvalidInput`] on shape mismatch, non-finite entries, or a non-positive
     /// diagonal.
-    pub fn new(center: Vec<f64>, chol: Vec<f64>, radial: Option<RadialF2>) -> Result<Self, VNextError> {
+    pub fn new(
+        center: Vec<f64>,
+        chol: Vec<f64>,
+        radial: Option<RadialF2>,
+    ) -> Result<Self, VNextError> {
         let d = center.len();
         if chol.len() != d * d || center.iter().chain(&chol).any(|v| !v.is_finite()) {
-            return Err(VNextError::InvalidInput("chart center / scale shape".into()));
+            return Err(VNextError::InvalidInput(
+                "chart center / scale shape".into(),
+            ));
         }
         if (0..d).any(|i| !(chol[i * d + i] > 0.0)) {
-            return Err(VNextError::InvalidInput("chart scale diagonal must be > 0".into()));
+            return Err(VNextError::InvalidInput(
+                "chart scale diagonal must be > 0".into(),
+            ));
         }
         let mut l = chol;
         for i in 0..d {
@@ -275,7 +285,11 @@ impl BridgeChart {
     ///
     /// # Errors
     /// As [`Self::new`].
-    pub fn diagonal(center: Vec<f64>, scales: &[f64], radial: Option<RadialF2>) -> Result<Self, VNextError> {
+    pub fn diagonal(
+        center: Vec<f64>,
+        scales: &[f64],
+        radial: Option<RadialF2>,
+    ) -> Result<Self, VNextError> {
         let d = center.len();
         if scales.len() != d {
             return Err(VNextError::InvalidInput("chart scale length".into()));
@@ -484,7 +498,11 @@ impl Target for ChartLatentTarget<'_, '_> {
         }
         let x = self.bridge.charts[self.chart].forward(z);
         let r = self.bridge.residual(&x);
-        if r.is_finite() { base + self.beta * r } else { f64::NEG_INFINITY }
+        if r.is_finite() {
+            base + self.beta * r
+        } else {
+            f64::NEG_INFINITY
+        }
     }
 
     fn log_density_grad(&self, z: &[f64], grad: &mut [f64]) -> f64 {
@@ -518,17 +536,24 @@ impl<'t> MultiChartResidualBridge<'t> {
     /// # Errors
     /// [`VNextError::InvalidInput`] without charts, on dimension mismatch, or on non-positive /
     /// non-finite weights.
-    pub fn new(target: &'t dyn Target, charts: Vec<BridgeChart>, weights: &[f64]) -> Result<Self, VNextError> {
+    pub fn new(
+        target: &'t dyn Target,
+        charts: Vec<BridgeChart>,
+        weights: &[f64],
+    ) -> Result<Self, VNextError> {
         let d = target.dim();
         if charts.is_empty() || charts.len() != weights.len() {
-            return Err(VNextError::InvalidInput("bridge needs one weight per chart".into()));
+            return Err(VNextError::InvalidInput(
+                "bridge needs one weight per chart".into(),
+            ));
         }
         if charts.iter().any(|c| c.dim() != d) {
             return Err(VNextError::InvalidInput("bridge chart dimension".into()));
         }
         if weights.iter().any(|w| !(*w > 0.0) || !w.is_finite()) {
             return Err(VNextError::InvalidInput(
-                "bridge weights must be finite and > 0 (a zero-weight chart receives no flux)".into(),
+                "bridge weights must be finite and > 0 (a zero-weight chart receives no flux)"
+                    .into(),
             ));
         }
         let total: f64 = weights.iter().sum();
@@ -544,7 +569,8 @@ impl<'t> MultiChartResidualBridge<'t> {
         // Cache the median mode scale relative to the defensive scale.
         // Taking ratios in log space avoids overflows for extreme charts.
         let defensive_step_scale = if charts.len() > 1 {
-            let mut ratios: Vec<_> = charts[1..].iter()
+            let mut ratios: Vec<_> = charts[1..]
+                .iter()
                 .map(|c| ((c.log_det_l - charts[0].log_det_l) / d as f64).exp())
                 .collect();
             ratios.sort_by(f64::total_cmp);
@@ -580,7 +606,9 @@ impl<'t> MultiChartResidualBridge<'t> {
     ) -> Result<Self, VNextError> {
         let d = target.dim();
         if reference.basins.is_empty() {
-            return Err(VNextError::InvalidInput("bridge builder needs at least one basin".into()));
+            return Err(VNextError::InvalidInput(
+                "bridge builder needs at least one basin".into(),
+            ));
         }
         let elbos: Vec<f64> = reference.basins.iter().map(|b| b.elbo).collect();
         let w_modes = crate::num::normalize_log_weights(&elbos);
@@ -593,10 +621,15 @@ impl<'t> MultiChartResidualBridge<'t> {
         }
         linalg::cholesky(&mut cov, d)?;
         let typical = (d as f64).sqrt();
-        let mut charts = vec![BridgeChart::new(mean, cov, Some(RadialF2::new(typical, 0.5)))?];
+        let mut charts = vec![BridgeChart::new(
+            mean,
+            cov,
+            Some(RadialF2::new(typical, 0.5)),
+        )?];
         for (k, b) in reference.basins.iter().enumerate() {
             let plain = BridgeChart::new(b.q.mean.clone(), b.q.chol.clone(), None)?;
-            let mut rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, k as u64, StreamTag::Fit, 0);
+            let mut rng =
+                sampling::stream(cfg.seed, PhaseDomain::Pilot, k as u64, StreamTag::Fit, 0);
             let lw: Vec<f64> = (0..cfg.psis_draws)
                 .map(|_| {
                     let z = sampling::std_normal_vec(&mut rng, d);
@@ -610,8 +643,13 @@ impl<'t> MultiChartResidualBridge<'t> {
             )
             .k_hat
             .unwrap_or(f64::INFINITY);
-            let radial = (k_hat > 0.35).then(|| RadialF2::new(typical, (k_hat - 0.4).clamp(0.1, 1.0)));
-            charts.push(BridgeChart::new(b.q.mean.clone(), b.q.chol.clone(), radial)?);
+            let radial =
+                (k_hat > 0.35).then(|| RadialF2::new(typical, (k_hat - 0.4).clamp(0.1, 1.0)));
+            charts.push(BridgeChart::new(
+                b.q.mean.clone(),
+                b.q.chol.clone(),
+                radial,
+            )?);
         }
         let floor = Self::defensive_floor(reference.basins.len());
         let mut weights = vec![floor];
@@ -703,7 +741,11 @@ impl<'t> MultiChartResidualBridge<'t> {
             return base;
         }
         let r = self.residual(&self.charts[state.chart].forward(&state.z));
-        if r.is_finite() { base + beta * r } else { f64::NEG_INFINITY }
+        if r.is_finite() {
+            base + beta * r
+        } else {
+            f64::NEG_INFINITY
+        }
     }
 
     /// Position `x = T_j(z)` of a state.
@@ -723,7 +765,12 @@ impl<'t> MultiChartResidualBridge<'t> {
     /// Fixed-`z` chart-jump Metropolis–Hastings move with a uniform proposal over the other
     /// charts; the latent density `phi(z)` cancels (`modeJumpAlpha_indep_phi`). Returns
     /// `true` when accepted.
-    pub fn chart_jump_fixed_z(&self, state: &mut BridgeState, beta: f64, rng: &mut Substream) -> bool {
+    pub fn chart_jump_fixed_z(
+        &self,
+        state: &mut BridgeState,
+        beta: f64,
+        rng: &mut Substream,
+    ) -> bool {
         let n = self.charts.len();
         if n < 2 {
             return false;
@@ -752,7 +799,11 @@ impl<'t> MultiChartResidualBridge<'t> {
             return self.log_w[j];
         }
         let r = self.residual(&self.charts[j].forward(z));
-        if r.is_finite() { self.log_w[j] + beta * r } else { f64::NEG_INFINITY }
+        if r.is_finite() {
+            self.log_w[j] + beta * r
+        } else {
+            f64::NEG_INFINITY
+        }
     }
 
     /// Within-chart `ROW-MHMC` transitions targeting `phi(z) exp(beta R(T_j z))`.
@@ -767,7 +818,8 @@ impl<'t> MultiChartResidualBridge<'t> {
         n_steps: usize,
         rng: &mut Substream,
     ) -> Result<(), VNextError> {
-        self.within_chart_counted(state, beta, row, n_steps, rng).map(|_| ())
+        self.within_chart_counted(state, beta, row, n_steps, rng)
+            .map(|_| ())
     }
 
     fn within_chart_counted(
@@ -814,6 +866,25 @@ impl<'t> MultiChartResidualBridge<'t> {
         n_rounds: usize,
         seed: u64,
     ) -> Result<BridgeRun, VNextError> {
+        self.run_deo_until(init, cfg, n_rounds, 0, seed, || false)
+    }
+
+    /// Cancellation-aware DEO parallel tempering starting at swap parity `start_parity & 1`.
+    ///
+    /// Retains every round that completed cleanly before `should_stop()` triggered, discarding
+    /// any partially executed in-flight round when `should_stop()` latches mid-round.
+    ///
+    /// # Errors
+    /// [`VNextError::InvalidInput`] on a malformed ladder or `init`; propagates kernel errors.
+    pub fn run_deo_until(
+        &self,
+        init: &[BridgeState],
+        cfg: &BridgeRunConfig,
+        n_rounds: usize,
+        start_parity: usize,
+        seed: u64,
+        mut should_stop: impl FnMut() -> bool,
+    ) -> Result<BridgeRun, VNextError> {
         let betas = &cfg.betas;
         let m = betas.len();
         let ladder_ok = m >= 2
@@ -825,8 +896,14 @@ impl<'t> MultiChartResidualBridge<'t> {
                 "DEO ladder must satisfy 0 = beta_0 < ... < beta_M = 1".into(),
             ));
         }
-        if init.len() != m || init.iter().any(|s| s.chart >= self.charts.len() || s.z.len() != self.dim()) {
-            return Err(VNextError::InvalidInput("one valid initial state per temperature".into()));
+        if init.len() != m
+            || init
+                .iter()
+                .any(|s| s.chart >= self.charts.len() || s.z.len() != self.dim())
+        {
+            return Err(VNextError::InvalidInput(
+                "one valid initial state per temperature".into(),
+            ));
         }
         let mut states = init.to_vec();
         let mut swap_acc = vec![0_usize; m - 1];
@@ -836,8 +913,26 @@ impl<'t> MultiChartResidualBridge<'t> {
         let (mut within_moves, mut within_steps) = (0_usize, 0_usize);
         let mut draws = Vec::with_capacity(n_rounds);
         let mut charts = Vec::with_capacity(n_rounds);
+        let mut stop_latched = false;
+        let mut poll_stop = || {
+            if !stop_latched && should_stop() {
+                stop_latched = true;
+            }
+            stop_latched
+        };
         for round in 0..n_rounds {
-            for (i, st) in states.iter_mut().enumerate() {
+            if poll_stop() {
+                break;
+            }
+            let mut round_states = states.clone();
+            let mut r_jump_acc = 0_usize;
+            let mut r_jump_try = 0_usize;
+            let mut r_within_moves = 0_usize;
+            let mut r_within_steps = 0_usize;
+            let mut r_cold_moves = 0_usize;
+            let mut r_cold_steps = 0_usize;
+            let mut aborted = false;
+            for (i, st) in round_states.iter_mut().enumerate() {
                 let mut rng = sampling::stream(
                     seed,
                     PhaseDomain::Production,
@@ -850,25 +945,49 @@ impl<'t> MultiChartResidualBridge<'t> {
                     continue;
                 }
                 for _ in 0..cfg.n_jumps {
-                    jump_try += 1;
-                    jump_acc += usize::from(self.chart_jump_fixed_z(st, betas[i], &mut rng));
+                    r_jump_try += 1;
+                    r_jump_acc += usize::from(self.chart_jump_fixed_z(st, betas[i], &mut rng));
                 }
-                let (moved, steps) = self.within_chart_counted(st, betas[i], &cfg.row, cfg.n_within, &mut rng)?;
-                within_moves += moved;
-                within_steps += steps;
+                if poll_stop() {
+                    aborted = true;
+                    break;
+                }
+                let (moved, steps) =
+                    self.within_chart_counted(st, betas[i], &cfg.row, cfg.n_within, &mut rng)?;
+                if poll_stop() {
+                    aborted = true;
+                    break;
+                }
+                r_within_moves += moved;
+                r_within_steps += steps;
                 if i == m - 1 {
-                    cold_moves += moved;
-                    cold_steps += steps;
+                    r_cold_moves += moved;
+                    r_cold_steps += steps;
                 }
             }
-            // DEO: even rounds swap (0,1), (2,3), ...; odd rounds (1,2), (3,4), ...
-            let mut rng = sampling::stream(seed, PhaseDomain::Production, m as u64, StreamTag::Resample, round as u64);
-            let mut i = round % 2;
+            if aborted {
+                break;
+            }
+            // DEO: even parity swaps (0,1), (2,3), ...; odd parity (1,2), (3,4), ...
+            let mut rng = sampling::stream(
+                seed,
+                PhaseDomain::Production,
+                m as u64,
+                StreamTag::Resample,
+                round as u64,
+            );
+            let mut r_swap_acc = vec![0_usize; m - 1];
+            let mut r_swap_try = vec![0_usize; m - 1];
+            let mut i = (start_parity + round) % 2;
             while i + 1 < m {
-                swap_try[i] += 1;
                 let (b0, b1) = (betas[i], betas[i + 1]);
-                let r0 = self.residual(&self.position(&states[i]));
-                let r1 = self.residual(&self.position(&states[i + 1]));
+                let r0 = self.residual(&self.position(&round_states[i]));
+                let r1 = self.residual(&self.position(&round_states[i + 1]));
+                if poll_stop() {
+                    aborted = true;
+                    break;
+                }
+                r_swap_try[i] += 1;
                 // log ratio = (b1 - b0) (R(s_i) - R(s_{i+1})); -inf residuals only occur at
                 // beta = 0 (zero-density draws), which a hotter replica must never receive.
                 let log_alpha = if r0.is_finite() && r1.is_finite() {
@@ -879,10 +998,24 @@ impl<'t> MultiChartResidualBridge<'t> {
                     f64::NEG_INFINITY
                 };
                 if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
-                    states.swap(i, i + 1);
-                    swap_acc[i] += 1;
+                    round_states.swap(i, i + 1);
+                    r_swap_acc[i] += 1;
                 }
                 i += 2;
+            }
+            if aborted {
+                break;
+            }
+            states = round_states;
+            jump_acc += r_jump_acc;
+            jump_try += r_jump_try;
+            within_moves += r_within_moves;
+            within_steps += r_within_steps;
+            cold_moves += r_cold_moves;
+            cold_steps += r_cold_steps;
+            for j in 0..(m - 1) {
+                swap_acc[j] += r_swap_acc[j];
+                swap_try[j] += r_swap_try[j];
             }
             let cold = &states[m - 1];
             draws.push(self.position(cold));
@@ -897,16 +1030,27 @@ impl<'t> MultiChartResidualBridge<'t> {
                 .zip(&swap_try)
                 .map(|(a, t)| if *t > 0 { *a as f64 / *t as f64 } else { 0.0 })
                 .collect(),
-            jump_accept: if jump_try > 0 { jump_acc as f64 / jump_try as f64 } else { 0.0 },
+            jump_accept: if jump_try > 0 {
+                jump_acc as f64 / jump_try as f64
+            } else {
+                0.0
+            },
             within_move,
-            cold_within_move: if cold_steps > 0 { cold_moves as f64 / cold_steps as f64 } else { within_move },
+            cold_within_move: if cold_steps > 0 {
+                cold_moves as f64 / cold_steps as f64
+            } else {
+                within_move
+            },
             states,
         })
     }
 }
 
 /// Mean and total covariance (within and between basins) for normalized weights.
-pub(super) fn basin_moments(reference: &MultipathReference, weights: &[f64]) -> (Vec<f64>, Vec<f64>) {
+pub(super) fn basin_moments(
+    reference: &MultipathReference,
+    weights: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
     let d = reference.basins[0].q.mean.len();
     let mut mean = vec![0.0; d];
     for (b, w) in reference.basins.iter().zip(weights) {

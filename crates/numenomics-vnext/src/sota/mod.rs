@@ -18,7 +18,10 @@ pub mod multichart_tail;
 pub mod plan;
 
 pub use cgtt::{CgttChild, CgttTarget, MultiDriverCgtt};
-pub use discover::{DiscoveryConfig, DiscoveryReport, discover_conditional_subspace};
+pub use discover::{
+    DiscoveryConfig, DiscoveryReport, discover_conditional_subspace,
+    discover_conditional_subspace_with_cancel,
+};
 pub use harmonic_window::{
     AntitheticWindowKernel, FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler,
     RowState, RowTransition, WindowOrigin,
@@ -28,7 +31,7 @@ pub use multichart_tail::{
     MultiChartResidualBridge, RadialF2, RadialProfile,
 };
 pub use plan::{
-    BudgetedTarget, CoupledBurnInCertification, Deadline, EvalBudget, LatentGeometry, PlanKernel,
-    SotaDiagnostics, SotaKernel, SotaPlan, SotaRunConfig, SotaRunOutput, Stopwatch,
+    BudgetedTarget, CoupledBurnInCertification, Deadline, EvalBudget, LatentGeometry, LatentTarget,
+    PlanKernel, SotaDiagnostics, SotaKernel, SotaPlan, SotaRunConfig, SotaRunOutput, Stopwatch,
     certify_uncensored_coupled_burnin, fit_sota_plan, run_sota, run_sota_with_plan,
 };
