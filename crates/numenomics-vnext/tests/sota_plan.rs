@@ -774,6 +774,69 @@ fn curved_2d_banana_and_squiggle_with_fd_grad_reject_cgtt_and_sample_cleanly() {
 }
 
 #[test]
+fn squiggle_rejects_cgtt_across_50_seeds() {
+    use numenomics_vnext::sota::{EvalBudget, Stopwatch, fit_sota_plan, run_sota_with_plan};
+
+    // Atlas passes the first xorshift64 output to SotaRunConfig.
+    fn atlas_seed(seed: u64) -> u64 {
+        let mut x = seed * 0x9E37_79B9 + 1;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^ (x << 17)
+    }
+
+    // Test both a fast oscillation and the wider sine ridge used by Atlas.
+    for (sd, amplitude, omega, noise) in [(1.5, -1.0, 5.0, 0.25), (2.2, 1.4, 1.5, 0.32)] {
+        let lp = move |x: &[f64]| {
+            let u = x[1] - amplitude * (omega * x[0]).sin();
+            -0.5 * (x[0] / sd).powi(2) - 0.5 * (u / noise).powi(2)
+        };
+        let exact = FnTarget::new(2, lp, move |x: &[f64], g: &mut [f64]| {
+            let u = x[1] - amplitude * (omega * x[0]).sin();
+            let iu = u / (noise * noise);
+            g[0] = -x[0] / (sd * sd) + iu * amplitude * omega * (omega * x[0]).cos();
+            g[1] = -iu;
+            lp(x)
+        });
+        let fd = fd_target(lp);
+        for (kind, target) in [("exact", &exact as &dyn Target), ("fd", &fd)] {
+            for seed in 0..50 {
+                let cfg = SotaRunConfig {
+                    max_evals: 120_000,
+                    n_chains: 2,
+                    parallel_chains: false,
+                    seed: if omega == 1.5 { atlas_seed(seed) } else { seed },
+                    ..SotaRunConfig::default()
+                };
+                let budget = EvalBudget::new(cfg.max_evals as u64);
+                let plan = fit_sota_plan(target, &cfg, &budget, &Stopwatch::start());
+                let case = format!("omega={omega}, {kind}, seed={seed}");
+                assert_eq!(plan.geometry.map().rank(), 0, "{case}");
+
+                // On the Atlas ridge the local Laplace metric used to collapse
+                // the step size even with a correctly rejected transport.
+                if omega == 1.5 && kind == "exact" && matches!(seed, 12 | 22 | 47) {
+                    assert!(plan.diagnostics.step_size > 0.02, "{case}");
+                }
+                if omega == 5.0 && matches!(seed, 7 | 8 | 12 | 42) {
+                    // The tighter ridge needs more integration steps per draw.
+                    let cfg = SotaRunConfig { max_evals: 1_000_000, ..cfg };
+                    let (out, plan) = run_sota_with_plan(target, &cfg);
+                    assert_eq!(plan.unwrap().geometry.map().rank(), 0, "{case}");
+                    assert_eq!(out.n_chains(), cfg.n_chains, "{case}");
+                    assert_eq!(out.draws_per_chain(), cfg.draws_per_chain, "{case}");
+                    let (mean, var, _) = pooled_stats(&out.chains, 0);
+                    assert!(
+                        mean.abs() < 0.3 && (var / sd.powi(2) - 1.0).abs() < 0.25,
+                        "{case}, mean={mean}, variance={var}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn connected_2d_donut_ring_is_not_fragmented_into_bridge() {
     let target = fd_target(|x| -0.5 * ((x[0].hypot(x[1]) - 2.5) / 0.30).powi(2));
     let out = run_sota(&target, &planar_config());

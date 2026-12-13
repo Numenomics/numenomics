@@ -989,17 +989,17 @@ pub fn discover_conditional_subspace(
         let data = AnchorData::new(&mut ctr, anchors, h0, hessians, g0)?;
         let mut best = f64::INFINITY;
         for v in frames {
-            let Ok((map, span, pts)) = data.fit(&v, &[0], &[1]) else {
+            let Ok(fit) = data.fit(&v, &[0], &[1]) else {
                 continue;
             };
-            if span < 0.25 || !span.is_finite() || !data.scalar_precision_matches(&map, &pts) {
+            if !fit.matches_anchors || !fit.span.is_finite() || fit.span < 0.25 {
                 continue;
             }
-            if let Some(err) = verify_pulled_back_fibers(&mut ctr, &map, &pts) {
+            if let Some(err) = verify_pulled_back_fibers(&mut ctr, &fit.map, &fit.drivers) {
                 if err < best {
                     best = err;
-                    report.driver_projector = map.driver_projector();
-                    report.map = map;
+                    report.driver_projector = fit.map.driver_projector();
+                    report.map = fit.map;
                     report.rank = 1;
                     report.certified = true;
                 }
@@ -1109,17 +1109,26 @@ pub fn discover_conditional_subspace(
     report.heldout_residual = heldout;
     if r > 0 {
         let data = AnchorData::new(&mut ctr, anchors, h0, hessians, g0)?;
-        let (map, span, pts) = data.fit(&v, &hubs, &fib)?;
-        let fiber_ok = span.is_finite() && span >= 0.20
-            && (m > 1 || data.scalar_precision_matches(&map, &pts))
-            && verify_pulled_back_fibers(&mut ctr, &map, &pts).is_some();
-        report.certified = certified_exact && heldout <= cfg.certify_tol && fiber_ok;
-        report.driver_projector = map.driver_projector();
-        report.map = map;
+        let fit = data.fit(&v, &hubs, &fib)?;
+        report.certified = certified_exact
+            && heldout <= cfg.certify_tol
+            && fit.matches_anchors
+            && fit.span.is_finite()
+            && fit.span >= 0.20
+            && verify_pulled_back_fibers(&mut ctr, &fit.map, &fit.drivers).is_some();
+        report.driver_projector = fit.map.driver_projector();
+        report.map = fit.map;
         report.rank = r;
     }
     report.grad_evals = ctr.n;
     Ok(report)
+}
+
+struct AnchorFit {
+    map: MultiDriverCgtt,
+    drivers: Vec<Vec<f64>>,
+    span: f64,
+    matches_anchors: bool,
 }
 
 struct AnchorData {
@@ -1148,16 +1157,16 @@ impl AnchorData {
         })
     }
 
-    // Symmetric non-Gaussian scores can have zero second difference about
-    // the center. Check local curvature along the fiber at all fit anchors
-    // as well. In one fiber dimension the Jacobian determinant is its scale.
-    fn scalar_precision_matches(&self, map: &MultiDriverCgtt, pts: &[Vec<f64>]) -> bool {
-        let f = map.transverse_frame();
-        let d = map.dim();
-        self.hessians.iter().zip(pts).all(|(h, a)| {
-            let precision = -dot(f, &linalg::matvec(h, d, d, f));
-            let scaled = precision * (2.0 * map.log_abs_det(a)).exp();
-            (0.65..=1.40).contains(&scaled)
+    // A standard normal fiber has score -eps, independent of the driver law.
+    // Allow scale error to grow with |eps|, but check the center separately below.
+    fn scores_match(&self, map: &MultiDriverCgtt) -> bool {
+        self.anchors.iter().zip(&self.grads).all(|(z, g)| {
+            let latent = map.inverse_latent(z);
+            let grad = map.pullback_grad_latent(&latent, g);
+            (map.rank()..map.dim()).all(|j| {
+                let eps = latent[j];
+                (grad[j] + eps).abs() <= 0.25 + 0.30 * eps.abs()
+            })
         })
     }
 
@@ -1166,7 +1175,7 @@ impl AnchorData {
         v: &[f64],
         hubs: &[usize],
         fib: &[usize],
-    ) -> Result<(MultiDriverCgtt, f64, Vec<Vec<f64>>), VNextError> {
+    ) -> Result<AnchorFit, VNextError> {
         let anchors = &self.anchors;
         let (r, m) = (hubs.len(), fib.len());
         let d = r + m;
@@ -1190,12 +1199,16 @@ impl AnchorData {
             .collect();
         let mut span = 0.0_f64;
         let mut children = Vec::with_capacity(m);
+        let mut local = Vec::with_capacity(m);
+        let mut positive = true;
         for j in 0..m {
             let f: Vec<f64> = (0..d).map(|i| w_b[i * m + j]).collect();
             let mut ell = Vec::with_capacity(anchors.len());
             let mut mean = Vec::with_capacity(anchors.len());
             for ((x, h), g) in anchors.iter().zip(&self.hessians).zip(&self.grads) {
-                let lam = (-dot(&f, &linalg::matvec(h, d, d, &f))).max(1e-12);
+                let lam = -dot(&f, &linalg::matvec(h, d, d, &f));
+                positive &= lam > 1e-12;
+                let lam = lam.max(1e-12);
                 ell.push(lam.ln());
                 mean.push(dot(&f, x) + dot(&f, g) / lam);
             }
@@ -1203,13 +1216,25 @@ impl AnchorData {
             let hi = ell.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             span = span.max(hi - lo);
             children.push(fit_child(&a_pts, &ell, &mean, r));
+            local.push((mean, ell));
         }
         let mut q = vec![0.0; m * m];
         for j in 0..m {
             q[j * m + j] = 1.0;
         }
         let map = MultiDriverCgtt::new(d, r, w_a, w_b, q, children)?;
-        Ok((map, span, a_pts))
+        // Reuse the Newton centers and log precisions from the fit. A periodic
+        // center can agree at symmetric probes while missing the fit anchors.
+        let matches_anchors = positive
+            && self.scores_match(&map)
+            && local.iter().enumerate().all(|(j, (mean, ell))| {
+                a_pts.iter().enumerate().all(|(i, a)| {
+                    let (mu, log_precision) = map.child_mean_log_precision(j, a);
+                    (mu - mean[i]).abs() * (0.5 * ell[i]).exp() <= 0.35
+                        && (log_precision - ell[i]).abs() <= 0.45
+                })
+            });
+        Ok(AnchorFit { map, drivers: a_pts, span, matches_anchors })
     }
 }
 
@@ -1309,9 +1334,11 @@ fn verify_pulled_back_fibers(
             .iter()
             .map(|a| (a[k] - a0[k]).abs())
             .fold(0.0, f64::max);
-        for sign in [-1.0, 1.0] {
+        // Break the symmetry when both endpoints land near periodic zeroes.
+        let delta = (1.25 * span).max(0.5);
+        for offset in [-1.0, 1.0, 0.37] {
             let mut a = a0.clone();
-            a[k] += sign * (1.25 * span).max(0.5);
+            a[k] += offset * delta;
             tests.push(a);
         }
     }

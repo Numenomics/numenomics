@@ -316,6 +316,11 @@ impl MultiDriverCgtt {
         }
     }
 
+    pub(super) fn child_mean_log_precision(&self, j: usize, a: &[f64]) -> (f64, f64) {
+        let child = self.eval_child(j, a);
+        (child.mean, child.ell)
+    }
+
     /// `log|det dz/d(a, eps)| = -1/2 sum_j ell_j(a)` at driver value `a`.
     pub fn log_abs_det(&self, a: &[f64]) -> f64 {
         if self.identity {

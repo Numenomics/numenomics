@@ -265,6 +265,30 @@ fn two_scales_rotated_recovers_rank_four_and_is_equivariant() {
 }
 
 #[test]
+fn two_rotated_funnels_certify_both_drivers() {
+    fn funnels(x: &[f64], g: &mut [f64]) -> f64 {
+        let mut lp = 0.0;
+        for (z, grad) in x.chunks_exact(10).zip(g.chunks_exact_mut(10)) {
+            let v = z[0];
+            let precision = (-v).exp();
+            let q = precision * z[1..].iter().map(|y| y * y).sum::<f64>();
+            lp -= 0.5 * (v * v / 9.0 + 9.0 * v + q);
+            grad[0] = -v / 9.0 + 0.5 * (q - 9.0);
+            for j in 1..10 {
+                grad[j] = -precision * z[j];
+            }
+        }
+        lp
+    }
+
+    let x0: Vec<f64> = (0..20).map(|j| (j as f64 + 0.2).sin()).collect();
+    let rotation = random_orthogonal(20, 7);
+    let (rank, _, err, certified) = discover_rotated(20, &rotation, funnels, &x0, &[0, 10]);
+    assert_eq!(rank, 2);
+    assert!(certified && err < 1e-6, "certified={certified}, projector error={err}");
+}
+
+#[test]
 fn glmm_rotated_recover_rank_one_and_are_equivariant() {
     let d = 7;
     let rm = random_orthogonal(d, 11);

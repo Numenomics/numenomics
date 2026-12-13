@@ -1250,9 +1250,11 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
         fit_row(ctx, &geometry, exact_whitened, diag)
     } else {
         let mut starts = Vec::new();
+        // Even a single curved ridge can make the mode's Laplace metric a
+        // poor global fit. Use Pathfinder's proposal when PSIS flags it.
         if let Some(r) = reference
             .as_ref()
-            .filter(|_| rank == 0 && diag.n_basins_effective >= 2)
+            .filter(|_| rank == 0 && (diag.n_basins_effective >= 2 || diag.psis_k_hat.is_some_and(|k| k > 0.45)))
         {
             let mut weights = diag.basin_weights.clone();
             for (b, w) in r.basins.iter().zip(&mut weights) {
