@@ -1,6 +1,6 @@
 # Cascade v0.3 in the Rust engine
 
-The [cascade-v0.3 tag](https://github.com/Numenomics/numenomics/tree/cascade-v0.3) fixes the sampler baseline. Historical crate and function names still contain `vnext`. Workspace package versions are independent of this sampler label. New [vNext research](CASCADE-NEXT.md) lives in a separate crate.
+The [cascade-v0.3 tag](https://github.com/Numenomics/numenomics/tree/cascade-v0.3) pins the Tempered Coupled Ensemble (`TCE`) sampler baseline. Workspace crate versions (`0.5.1`) advance independently of that sampler label: the newer two-phase `SotaPlan` engine lives in [`numenomics_vnext::sota`](../crates/numenomics-vnext/src/sota/mod.rs), while archived coordinate-warp experiments live in [`cascade-next`](CASCADE-NEXT.md).
 
 Use `numenomics_engine::infer_vnext` or its underlying function [`numenomics_vnext::infer`](../crates/numenomics-vnext/src/dispatcher.rs). The name `run_cascade_parallel` selects the older v0.2 implementation. Both appear in the [engine exports](../crates/numenomics-engine/src/lib.rs).
 
@@ -23,7 +23,7 @@ The [ensemble implementation](../crates/numenomics-vnext/src/tce.rs) fits a prop
 
 ## Interpret the benchmarks
 
-- The [posterior runner](../benchmarks/paper_evals/src/runners.rs) gives Cascade an opaque target. These measurements cannot isolate the benefit of graph compilation. Both NUTS rows use the local implementation. The historical `Nutpie` key selects Fisher metric adaptation.
+- The [posterior runner](../benchmarks/paper_evals/src/runners.rs) gives Cascade an opaque target, so those runs do not isolate the effect of factor-graph compilation. Both local NUTS baselines (`RustNuts_Welford` and `RustNuts_FisherGM`, historically keyed as `Nutpie` in archived v0.3 JSON files) call the Rust NUTS implementation in `numenomics-algo`.
 - The [reference suite](../benchmarks/vnext_bakeoff/README.md) compares the current and earlier engines. Its reference-error criterion differs from the dashboard's fixed diagnostic threshold.
 - The [applied benchmark](../benchmarks/friends_benchmark/src/) includes prediction tasks. Classification accuracy alone cannot establish posterior accuracy.
 

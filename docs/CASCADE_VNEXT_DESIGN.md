@@ -1,27 +1,25 @@
-# Numenomics Cascade vNext: Ground-Up Methods Redesign
+# Numenomics Cascade vNext (v0.3): Architecture Specification
 
-> **Status:** Approved Consensus Specification (vNext) — preserves `v0.2.0` (`docs/CASCADE_DESIGN.md`, `archive/v0.2.0`, tag `v0.2.0`, and `numenomics-algo::cascade`) intact as a historical artifact and head-to-head comparison baseline.  
-> **Council:** **Astra** (`GPT-6.2 Astra`, high) · **Fable** (`Claude Fable 5.2`, high) · **Neon** (`Gemini 4 Neon`, high) · **Orchestrator:** Gemini 4 Neon  
-> **Deliberation:** 3 full rounds · **Final Architectural Vote:** **12 / 12 Unanimous AGREE** (zero unresolved architectural disagreements)
+**Status:** Historical v0.3 (`TCE` / IR / PDMP / SBI) design specification referenced by [`Numenomics/pudding` `VNEXT_SPEC_MAPPING.md`](https://github.com/Numenomics/pudding/blob/main/VNEXT_SPEC_MAPPING.md). `numenomics-algo::cascade` (`docs/CASCADE_DESIGN.md`) remains preserved as the v0.2 comparison baseline, and `crates/numenomics-vnext/src/sota/` implements the v0.5.1 `SotaPlan` engine.
 
 ---
 
-## Executive Thesis
+## Design Overview
 
-**Cascade v0.2 tried to outsmart an opaque black-box `GradEvaluator` with 30.7k LOC of heuristic scouting and a six-route pilot gate—and collapsed back into a wrapper around NUTS.**
+Cascade v0.2 wrapped an opaque black-box `GradEvaluator` with heuristic scouting and a six-route pilot gate, often falling back to NUTS after spending thousands of pilot gradients.
 
-**Cascade vNext flips the entire architecture on its head:**
-1. **White-Box Factor-Graph IR First (with `stanc3` MIR Lifting & Opaque Leaf Fallback):** Eliminate exact Gaussian, conjugate, sparse-GMRF, and finite-discrete blocks *before* sampling, hoist constant-basis sufficient statistics ($G = \Phi^\top \Phi, b = \Phi^\top y$), lift domain walls into support charts, and contract nonlinear plates via exact separable collapse + SoftAbs Implicit Laplace Transport (`ILT`) + parallel Block Conditional SIR.
-2. **Two Structural Engines + One Certified Core — Zero Heuristic Pilot Gates:**
-   - **Ensemble Engine (`TCE`):** Unifies Depth-1 IS ($T = 0$), Waste-Free Tempered SMC ($T \ge 1$), stationary MCMC, and $L$-lag `T0` coupling under two continuous, equation-derived controls: **thermodynamic temperature count $T$** and **free parallel width $W$** (selecting **ChEES-HMC** at wide $W$ and **pooled `BdLr`-NUTS** at narrow $W$ on *any* device, CPU or GPU).
-   - **Event Engine (`AutoHorizon-SPDMP`):** Continuous-time Sticky Zig-Zag / Sticky BPS for Dirac spike-and-slab, $d = 10^6$ local sparse graphs, $O(1)$-in-$N$ subsampling, and exploding-gradient barrier hyperplanes, powered by 1D ray Taylor-model certified thinning.
-   - **Certified Core (`CertifiedCore`):** Transport-residual quadratic-Taylor enclosures + verified exterior tail ceilings + Theorem-B finite-sample Hoeffding bounds, strictly when predicted cost $C^* \le B$.
-3. **Zero Magic Numbers:** Every remaining threshold (`W`, `d_c`, `K`, `CESS`, warmup length, PDMP window $\Delta$, `FastApprox` discrepancy) is derived from user prices $(\varepsilon, \alpha, B)$, measured device/model costs, or exact theorem boundaries.
-4. **Co-Built to Crush Both Stan (`CmdStan`/`nutpie`) AND BayesFlow:** Algebraic collapse + wall charts + wide warmup crush Stan/nutpie on structured and hard models (with NUTS on BridgeStan as a no-regression floor), while native `numenomics-sbi` (`CAP` for evaluable-likelihood atomic-block exact amortization + `TailFlow-SBI` for intractable/multi-fidelity/prior-shifted SBI) crushes BayesFlow on amortized/SBI workloads.
+Cascade vNext reorganizes the workspace around explicit model structure and budget-derived controls:
+1. **Factor-Graph IR (`numenomics-ir`, with `stanc3` MIR lifting and opaque leaf fallback):** Eliminate exact Gaussian, conjugate, sparse-GMRF, and finite-discrete blocks before sampling, hoist constant-basis sufficient statistics ($G = \Phi^\top \Phi, b = \Phi^\top y$), lift domain walls into support charts, and contract nonlinear plates via separable collapse, SoftAbs Implicit Laplace Transport (`ILT`), and parallel Block Conditional SIR.
+2. **Two sampling engines and one certified core:**
+   - **Ensemble Engine (`TCE`):** Unifies Depth-1 IS ($T = 0$), Waste-Free Tempered SMC ($T \ge 1$), stationary MCMC, and $L$-lag `T0` coupling under two equation-derived controls: thermodynamic temperature count $T$ and free parallel width $W$ (selecting ChEES-HMC at wide $W$ and pooled `BdLr`-NUTS at narrow $W$).
+   - **Event Engine (`AutoHorizon-SPDMP`):** Continuous-time Sticky Zig-Zag and Sticky BPS for Dirac spike-and-slab, sparse local factor graphs, subsampling, and barrier hyperplanes using 1D ray Taylor-model thinning bounds.
+   - **Certified Core (`CertifiedCore`):** Transport-residual quadratic-Taylor enclosures, verified exterior tail ceilings, and finite-sample Hoeffding bounds when predicted cost $C^* \le B$.
+3. **Derived control parameters:** Thresholds (`W`, `d_c`, `K`, `CESS`, warmup length, PDMP window $\Delta$, `FastApprox` discrepancy) come from user tolerances $(\varepsilon, \alpha, B)$, measured device/model costs, or theorem boundaries (§4).
+4. **Structured and amortized baselines:** Factor-graph reductions, wall charts, and wide warmup target structured posterior models (with NUTS on BridgeStan as a baseline floor), while `numenomics-sbi` (`CAP` for evaluable-likelihood block amortization and `TailFlow-SBI` for heavy-tailed simulation-based inference) targets amortized and simulator-only tasks.
 
 ---
 
-## 1. Stern Post-Mortem of Cascade v0.2
+## 1. Post-Mortem of Cascade v0.2
 
 ### 1.1 The "Cascade" Illusion & Doc-vs-Code Drift
 Under `CascadeConfig::default()` (`crates/numenomics-algo/src/cascade.rs:146-168`) and `select_cascade_route` (`cascade.rs:1228-1253`):
@@ -41,16 +39,16 @@ Under `CascadeConfig::default()` (`crates/numenomics-algo/src/cascade.rs:146-168
 
 ---
 
-## 2. Council Verdicts on Core Methodological Questions
+## 2. Core Methodological Decisions
 
-1. **Synergistic Composition ("1 + 1 > 2"):** True synergy occurs when Phase A transforms Phase B's *mathematical problem* (dimension, measure, domain, or conditioning) while B's exactness never depends on A's accuracy. Raw-space CROWN $\to$ Jet-Sheaf is reversed in practice: transport/elimination comes first, followed by residual enclosures strictly in the eliminated core.
-2. **Interval Arithmetic:** Super-exponentially dead for full-space $d \gtrsim 8$ sampling ($p_{\text{acc}} \approx \exp(-d h^2/6) \implies N_{\text{cells}} = \Omega((c\sqrt{d})^d)$), but a superpower in (a) **1D ray segments** $x(t) + sv$ ($d_{\text{eff}} = 1$) for automatic PDMP thinning bounds and pole horizons at any $d$, and (b) **transport residuals** in eliminated cores / factorized blocks where predicted cost $C^* \le B$.
-3. **Particle Methods & GPU Parallelism:** Empirical probes established that fixed-shape transitions are $5\text{--}13\times$ cheaper per step than lockstep NUTS on GPU, while on ground-truth Bias-ESS per gradient (BlackJAX 1.7.1 official tuners), NUTS leads $2\times$ per sampling gradient on Rosenbrock (`2.16` vs `1.06`) and ties on 100D Gaussian (`2.29` vs `1.90`), while **ChEES-HMC has $10\text{--}43\times$ cheaper warmup** and MAMS's default tuner loses $3\text{--}5\times$. Thus **Free Parallel Width $W$** (not CPU vs. GPU) selects ChEES-HMC vs. NUTS; MAMS stays optional/off by default; funnels are solved by transport, not kernels.
-4. **Analytic Elimination & Fused Kernels:** #1 highest-ROI shift—ordered by fill-in and **preserved plate factorization** (never collapsing global $\beta$ before independent person blocks in DDM).
-5. **Spatial Heterogeneity & Certified Core:** Zero unadjusted state-dependent kernel switching. On disjoint transported-residual strata $\{A_k\}$ with reference masses $Q_k = \varphi(A_k)$, quadratic-Taylor residual bounds $\mathrm{lo}_k \le r(z) \le \mathrm{hi}_k$ ($a_k = Q_k e^{\mathrm{lo}_k}, b_k = Q_k e^{\mathrm{hi}_k}$), and verified exterior ceiling $u_{\text{ext}}$:
-   - **All-Events `T1` TV Certificate (Astra):** $d_{\mathrm{TV}}(p, g/M) \le \frac{U}{M + U}$ where $M = \sum_k a_k > 0$, $U = u_{\text{ext}} + \sum_k(b_k - a_k)$.
-   - **Finite-Sample `T0`/`T1` Variance Certificate (Fable Theorems A & B):** Stratified allocation $n_k \propto b_k - a_k$ with $\Delta = \sum_k(b_k - a_k)$ yields $\mathrm{sd}(\hat{Z}) \le \frac{\Delta}{2\sqrt{n}}$, $\Pr(|\hat{Z} - Z| \ge t) \le 2 e^{-2 n t^2 / \Delta^2}$, exact rejection acceptance $\ge Z/Z_{\mathrm{hi}}$, and cell-local optimal method selection $\arg\min_m \sigma_{m,k}\sqrt{c_{m,k}}$.
-   - Multi-solver heterogeneous atlases stay in `harlequin` research; vNext ships one unified **`StateGraph`** (MBAR + GLS cycle-residual $\chi^2$).
+1. **Compositional structure:** Composition pays off when Phase A simplifies Phase B's problem (dimension, domain, or conditioning) without Phase B's exactness relying on Phase A's approximation error. Transport and analytic elimination come first, followed by residual enclosures in the reduced core.
+2. **Interval arithmetic scope:** Full-space box branch-and-bound scales exponentially above $d \gtrsim 8$ ($p_{\text{acc}} \approx \exp(-d h^2/6) \implies N_{\text{cells}} = \Omega((c\sqrt{d})^d)$), whereas interval enclosures remain practical along (a) **1D ray segments** $x(t) + sv$ ($d_{\text{eff}} = 1$) for PDMP thinning bounds and pole horizons at arbitrary $d$, and (b) **low-dimensional transport residuals** when predicted cost $C^* \le B$.
+3. **Particle methods and GPU parallelism:** Fixed-shape transitions run $5\text{--}13\times$ cheaper per step than lockstep NUTS on GPU, while on Bias-ESS per gradient (BlackJAX 1.7.1 tuners), NUTS leads $2\times$ per sampling gradient on Rosenbrock (`2.16` vs `1.06`) and matches on 100D Gaussian (`2.29` vs `1.90`), whereas ChEES-HMC has $10\text{--}43\times$ cheaper warmup and MAMS's default tuner trails by $3\text{--}5\times$. Free parallel width $W$ (not CPU vs. GPU) therefore selects ChEES-HMC vs. NUTS; MAMS stays optional; funnels are handled by coordinate transport.
+4. **Analytic elimination and fused kernels:** Elimination order follows fill-in and preserves plate factorization (never collapsing global $\beta$ before independent person blocks in DDM).
+5. **Spatial heterogeneity and Certified Core:** No unadjusted state-dependent kernel switching. On disjoint transported-residual strata $\{A_k\}$ with reference masses $Q_k = \varphi(A_k)$, quadratic-Taylor residual bounds $\mathrm{lo}_k \le r(z) \le \mathrm{hi}_k$ ($a_k = Q_k e^{\mathrm{lo}_k}, b_k = Q_k e^{\mathrm{hi}_k}$), and verified exterior ceiling $u_{\text{ext}}$:
+   - **All-Events `T1` TV Certificate:** $d_{\mathrm{TV}}(p, g/M) \le \frac{U}{M + U}$ where $M = \sum_k a_k > 0$, $U = u_{\text{ext}} + \sum_k(b_k - a_k)$.
+   - **Finite-Sample `T0`/`T1` Variance Certificate (Theorems A & B):** Stratified allocation $n_k \propto b_k - a_k$ with $\Delta = \sum_k(b_k - a_k)$ yields $\mathrm{sd}(\hat{Z}) \le \frac{\Delta}{2\sqrt{n}}$, $\Pr(|\hat{Z} - Z| \ge t) \le 2 e^{-2 n t^2 / \Delta^2}$, exact rejection acceptance $\ge Z/Z_{\mathrm{hi}}$, and cell-local method selection $\arg\min_m \sigma_{m,k}\sqrt{c_{m,k}}$.
+   - Multi-solver heterogeneous atlases stay in `harlequin` prototypes; vNext uses one `StateGraph` (MBAR + GLS cycle-residual $\chi^2$).
 6. **Discrete & Ordinal Posteriors:** Native IR variable types (`Continuous`, `Constrained`, `Ordinal`, `Categorical`, `DiracAtom`), handled by exact sum-product contraction $\to$ ordered cutpoint prefix integrals $\to$ `CDO-Kinetic` persistent-momentum lattice updates & locally balanced multi-flips inside `TCE` $\to$ Sticky PDMP for spike-and-slab.
 7. **Binding Evidence Contract (`T0`–`T5`):** Default `infer(...)` enforces the Polishability Bridge strictly—returning `T0`/`T1`/`T2` or `Incomplete { unresolved_claims }` on budget exhaustion. `FastApproxResult` (`T3`/`T4`, attaching mandatory depth-1 IS weights, estimand-unit discrepancy check, and additive $\mathrm{Var}_q(\log w)$ whenever evaluable) and `SbiAmortizedResult` (`T4`/`T5`, with `LC2ST` & split-conformal coverage) are strictly type-separated explicit opt-ins.
 
@@ -91,21 +89,21 @@ Every runtime parameter belongs strictly to: **User Price (`P`: $\varepsilon, \a
 - `crates/numenomics-ir` — Factor-Graph IR, 4 eval semantics, `stanc3` MIR L0/L1/L2 lifter, Stage-0 exact elimination, constant-basis sufficient-statistic hoisting, domain-wall charts, exact Girsanov Wiener drift collapse.
 - `crates/numenomics-vnext` — Ensemble Engine (`TCE`, $T \ge 0$, Free Width $W$ ChEES-HMC & Pooled `BdLr`-NUTS, `StateGraph` MBAR/$\chi^2$, `CDO-Kinetic` + `#12`, `T0` Heng–Jacob coupling), Wall-Chart $\circ$ SoftAbs `ILT` + Block CSIR, `Feynman-PoE-Bridge` learned rung, `MegaKernel Surrogate-SMC` optional DA, strict typestate API.
 - `crates/numenomics-cert-pdmp` — `CertifiedCore` (transport-residual quadratic Taylor enclosures, $U/(M+U)$ TV, Theorem-B Hoeffding stratification, $C^*(h) \le B$ admission) + `AutoHorizon-SPDMP` (1D ray Taylor thinning, analytic log-barriers, Ising release clocks, windowed conservative-parallel Sticky Zig-Zag, Sticky BPS).
-- `crates/numenomics-sbi` — Native BayesFlow-crushing SBI: `CAP` (evaluable-likelihood 2–4D atomic-block exact-density amortizer + Block CSIR uniform ergodicity + self-distillation) + `TailFlow-SBI` (intractable/multi-fidelity $t_\nu$-base flows + prior-free likelihood-ratio head $r_\omega$ + `LC2ST` & split-conformal coverage) + `ExternalProposalAdapter`.
-- `crates/numenomics-algo/src/cascade.rs` — **Preserved untouched as v0.2 artifact & head-to-head comparison baseline.**
+- `crates/numenomics-sbi` — Simulation-based and amortized inference: `CAP` (evaluable-likelihood 2–4D atomic-block exact-density amortizer + Block CSIR uniform ergodicity + self-distillation) + `TailFlow-SBI` (intractable/multi-fidelity $t_\nu$-base flows + prior-free likelihood-ratio head $r_\omega$ + `LC2ST` & split-conformal coverage) + `ExternalProposalAdapter`.
+- `crates/numenomics-algo/src/cascade.rs` — Preserved as the v0.2 comparison baseline.
 
 ---
 
-## 6. Finalized Release Scoring Contract
+## 6. Release Scoring Contract
 
-1. **Primary Gate (Fable's Rule):** Paired wall-clock time to worst-parameter standardized error $\varepsilon$ (across means, scales/variances, tail quantiles, ordinal probabilities, and mode weights), reported **both with and without compile/training time**, counting censored/failed runs, with a **strict no-regression floor vs. `nutpie`** on `posteriordb`.
-2. **Honest ESS/s Metrics:** Report **Ground-Truth Bias-ESS/s** ($1 / (b^2 \cdot t_{\text{total}})$ against independent reference moments/quantiles) alongside **bulk/tail MinESS/s strictly gated on verified convergence**.
-3. **Simulator-Only SBI Bar (vs. BayesFlow / CogFormer):** Proper log scores and credible-set sharpness at matched finite-sample split-conformal coverage + dataset-local `LC2ST` under identical total simulation & compute budgets (in-distribution, prior shift, and misspecification).
+1. **Primary Gate:** Paired wall-clock time to worst-parameter standardized error $\varepsilon$ (across means, scales/variances, tail quantiles, ordinal probabilities, and mode weights), reported both with and without compile/training time, counting censored/failed runs, with a no-regression floor vs. `nutpie` on `posteriordb`.
+2. **ESS/s Metrics:** Report Ground-Truth Bias-ESS/s ($1 / (b^2 \cdot t_{\text{total}})$ against independent reference moments/quantiles) alongside bulk/tail MinESS/s gated on verified convergence.
+3. **Simulator-Only SBI Bar:** Proper log scores and credible-set sharpness at matched finite-sample split-conformal coverage + dataset-local `LC2ST` under identical simulation and compute budgets (in-distribution, prior shift, and misspecification).
 
 ---
 
 ## 7. Companion `Numenomics/harlequin` Research Issues (`#9`–`#23`)
 
-- **Astra:** [#9](https://github.com/Numenomics/harlequin/issues/9) Wiener drift collapse · [#10](https://github.com/Numenomics/harlequin/issues/10) Orbit masses · [#11](https://github.com/Numenomics/harlequin/issues/11) Ordered cutpoint prefix integrals · [#12](https://github.com/Numenomics/harlequin/issues/12) Rhee–Glynn bracket unbiasing · [#13](https://github.com/Numenomics/harlequin/issues/13) Interacting Ising sticky release clocks
-- **Fable:** [#14](https://github.com/Numenomics/harlequin/issues/14) Certified Residual Strata (`CRS`) · [#15](https://github.com/Numenomics/harlequin/issues/15) SoftAbs `ILT` + Block CSIR · [#16](https://github.com/Numenomics/harlequin/issues/16) Windowed conservative-parallel sticky Zig-Zag · [#17](https://github.com/Numenomics/harlequin/issues/17) Compositional Amortised Block Proposals (`CAP`) · [#18](https://github.com/Numenomics/harlequin/issues/18) Tempered Coupled Ensemble (`TCE`) & kernel benchmark
-- **Neon:** [#19](https://github.com/Numenomics/harlequin/issues/19) `TailFlow-SBI` · [#20](https://github.com/Numenomics/harlequin/issues/20) `CDO-Kinetic Flow` · [#21](https://github.com/Numenomics/harlequin/issues/21) `MegaKernel Surrogate-SMC` · [#22](https://github.com/Numenomics/harlequin/issues/22) `AutoHorizon-SPDMP` · [#23](https://github.com/Numenomics/harlequin/issues/23) `Feynman-PoE-Bridge`
+- **Analytic & discrete primitives:** [#9](https://github.com/Numenomics/harlequin/issues/9) Wiener drift collapse · [#10](https://github.com/Numenomics/harlequin/issues/10) Orbit masses · [#11](https://github.com/Numenomics/harlequin/issues/11) Ordered cutpoint prefix integrals · [#12](https://github.com/Numenomics/harlequin/issues/12) Rhee–Glynn bracket unbiasing · [#13](https://github.com/Numenomics/harlequin/issues/13) Interacting Ising sticky release clocks
+- **Transport, ensembles & certificates:** [#14](https://github.com/Numenomics/harlequin/issues/14) Certified Residual Strata (`CRS`) · [#15](https://github.com/Numenomics/harlequin/issues/15) SoftAbs `ILT` + Block CSIR · [#16](https://github.com/Numenomics/harlequin/issues/16) Windowed conservative-parallel sticky Zig-Zag · [#17](https://github.com/Numenomics/harlequin/issues/17) Compositional Amortised Block Proposals (`CAP`) · [#18](https://github.com/Numenomics/harlequin/issues/18) Tempered Coupled Ensemble (`TCE`) & kernel benchmark
+- **Flows, PDMPs & bridges:** [#19](https://github.com/Numenomics/harlequin/issues/19) `TailFlow-SBI` · [#20](https://github.com/Numenomics/harlequin/issues/20) `CDO-Kinetic Flow` · [#21](https://github.com/Numenomics/harlequin/issues/21) `MegaKernel Surrogate-SMC` · [#22](https://github.com/Numenomics/harlequin/issues/22) `AutoHorizon-SPDMP` · [#23](https://github.com/Numenomics/harlequin/issues/23) `Feynman-PoE-Bridge`

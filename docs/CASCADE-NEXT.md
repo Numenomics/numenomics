@@ -1,6 +1,6 @@
-# Cascade vNext experiments
+# Cascade vNext experiments (archived rounds 001–018)
 
-[Production v0.3](CASCADE.md) remains available unchanged. The experimental [cascade-next crate](../crates/cascade-next/src/lib.rs) shares random number generation and linear algebra with the rest of the workspace. It has its own sampler and no dependency on the v0.3 dispatcher. The experiment below tests a choice of coordinates. It leaves the architecture of the eventual sampler open.
+[Cascade v0.3](CASCADE.md) and [`SotaPlan` v0.5.1](../crates/numenomics-vnext/src/sota/plan.rs) remain separate from these experiments. The experimental [`cascade-next` crate](../crates/cascade-next/src/lib.rs) shares random number generation and linear algebra with the workspace, has no dependency on the `numenomics-vnext` dispatcher, and is retained so archived runs (`001`–`018`) remain replayable.
 
 ## 001 · Does a local quadratic fit pay for itself?
 
@@ -212,6 +212,7 @@ transformed proposals reject the trajectory. A nonfinite physical point
 is replaced by a charged dummy evaluation and the result is discarded.
 
 See the [force derivation and assumptions](https://github.com/Numenomics/pudding/blob/main/CASCADE.md)
-and [development protocol](https://github.com/Numenomics/planning/tree/main/research/cascade-next/018).
+and [development protocol and outcome](https://github.com/Numenomics/planning/tree/main/research/cascade-next/018).
 Unit tests cover an oblique map with a non-diagonal factor, reversal,
 fixed gradient use and a symmetric geometry where the driver vanishes.
+On the paired Colab panels, `Adaptation::Warp` reduced marginal distance relative to pooled HMC on three of four groups but outperformed the simpler `Adaptation::Linear` control on only one and recovered no centered or two-scale hierarchy pass; the single-driver warp line was retired after round 018 in favor of multi-driver CGTT discovery in `numenomics_vnext::sota`.

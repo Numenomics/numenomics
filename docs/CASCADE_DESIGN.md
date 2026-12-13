@@ -1,16 +1,15 @@
-# Numenomics Cascade: Architecture Specification (Final v5 — 10/10 Gold Consensus)
+# Numenomics Cascade v0.2: Architecture Specification
 
-**Status:** Final v5 — Resolves every single item from the 10/10 Council pass (Astra `8/10`, Neon `8.5/10`, Fable `8.5/10`).  
-**Name:** **`Numenomics Cascade`** (`numenomics::cascade` in Rust).  
+**Status:** Historical Cascade v0.2 design specification (`numenomics_algo::{transform, cascade}`), preserved as the baseline referenced by [`Numenomics/pudding` `SPEC_MAPPING.md`](https://github.com/Numenomics/pudding/blob/main/SPEC_MAPPING.md). For newer engines, see [`CASCADE_VNEXT_DESIGN.md`](CASCADE_VNEXT_DESIGN.md) (v0.3 `TCE`) and `crates/numenomics-vnext/src/sota/` (`SotaPlan` v0.5.1).  
 **Repositories:**
-- Canonical engine: `Numenomics/numenomics` (branch `feat/flagship-sampler`)
-- Benchmark & sibling arena contenders (referee untouched): `Numenomics/apin` (`contenders_cascade/`, zero edits to `apin_eval/`, `harness/`, `models/`, `data/`)
-- Paper portfolio bake-off: `Numenomics/papers`
-- Interactive WASM showcase: `Numenomics/planning/prototypes/mcmc-wasm-viz`
+- Engine: `Numenomics/numenomics`
+- Benchmark arena & Cascade v0.2 contenders: `Numenomics/apin` (`contenders_cascade/`)
+- Manuscripts: `Numenomics/papers`
+- Interactive 2D WebAssembly visualizer: `Numenomics/harlequin` (`atlas/`, live at <https://atlas.numenomics.com>)
 
 ---
 
-## 0. Complete Resolution of the 10/10 Council Pass (Astra + Neon + Fable)
+## 0. Summary of v0.2 Design Invariants
 
 1. **5-Component Gaussian-Core + Elliptical/Product Cauchy Defensive Mixture $q_0(z)$:**
    - Resolves BOTH high-$d$ Gaussian shell collapse ($d=500$: `0.121 -> 0.563` $\text{ESS}/M$, bounded below by $0.50$ for all $d$!) AND elliptical + independent product heavy tails:
@@ -37,7 +36,7 @@
    - Require $\ge 10$ distinct draws and strictly positive finite variances; shrink in log-space ($w = n/(n+5)$ toward $0$, regularizing $\tilde{v}_z, \tilde{v}_g$ toward $1.0$); clamp $\log m_j^{-1} \in [-\ln 10^3, +\ln 10^3]$; retain previous valid coordinate on any failure; reset/retune dual-averaging step size $\epsilon$ after each metric installation.
    - Present warmup speed and funnel recovery honestly as **benchmark hypotheses**, and add **`nutpie` with `transform_adapt`** as a 7th Stan benchmark arm!
 6. **Disjoint Philox Counter-Lane Seeding & Exact `numenomics` Crate Contracts:**
-   - Keep `root_seed` as the Philox key and pack `(stage_tag << 20) | local_id` into the disjoint `chain_id` counter lane of `numenomics_core::rng::Substream` (zero 128-to-64-bit truncation loss, preserving Philox's full bijective permutation guarantee!) across all 13 tags: `STAGE_SCOUT`, `STAGE_FUNNEL`, `STAGE_CHART`, `STAGE_WHITEN`, `STAGE_QTM`, `STAGE_GATE_PILOT`, `STAGE_TIER0_PROD`, `STAGE_TIER1_PILOT`, `STAGE_TIER1_PROD`, `STAGE_SMC_PILOT`, `STAGE_SMC_PROD`, `STAGE_NUTS`, `STAGE_BRIDGE`.
+   - Keep `root_seed` as the Philox key and pack `(stage_tag << 20) | local_id` into the disjoint `chain_id` counter lane of `numenomics_core::rng::Substream` (avoiding 128-to-64-bit truncation loss and preserving Philox's bijective permutation) across the stage tags in `transform.rs` and `cascade.rs`: `STAGE_SCOUT`, `STAGE_FUNNEL`, `STAGE_CHART`, `STAGE_WHITEN`, `STAGE_QTM`, `STAGE_GATE_PILOT`, `STAGE_TIER0_PROD`, `STAGE_TIER1_PILOT`, `STAGE_TIER1_PROD`, `STAGE_SMC_PILOT`, `STAGE_SMC_PROD`, `STAGE_NUTS`, `STAGE_BRIDGE` (plus `STAGE_BASIN` in `transform.rs`).
    - Primary PSIS diagnostic: `numenomics_diag::psis::compute_hz_psis(log_weights, TiedWeightsPolicy::Undefined)` (flagging `TailIndexQuality::Fail` at $\hat{k} \ge 0.7$, keeping raw evidence intact; observation-specific ratios only for LOO).
    - Certified hand-off: Cascade always emits `GuaranteeLevel::Empirical`. The planner routes `GuaranteeLevel::Certified` requests strictly to `numenomics_algo::{crown_os, stein_sos}` verified by `numenomics_core::cert::{CrownOsVerifier, SteinSosVerifier}` ONLY when the caller supplies an eligible `IntervalBoundTarget` (noting `run_crown_os` samples the box-truncated target up to its proposal cap unless support is contained or an exact exterior sampler is supplied, and `run_stein_sos` certifies a supplied observable).
    - Tier-1 `jet_sheaf` reconciliation: match `sample_truncated_t3` (`df = 3.0`, clamping `target_sf` away from `0.0`/`1.0` in `student_t3_isf` so sampling==density parity is exact), using plain i.i.d. rays (or pair-averaged antithetic weights before `compute_hz_psis`).
@@ -53,8 +52,7 @@ $$\tilde{\ell}_z(z) := \ell_u(T(z)) + \log|\det D T(z)|, \qquad \nabla_z \tilde{
 Since $\log|\det D T_{\text{qtm}}| \equiv 0$ and $\log|\det D T_{\text{aff}}| = \text{const}$, the only state-dependent Jacobian gradient comes from $\nabla \log|\det D T_{\text{nc}}|$ (computed via reverse-topological VJP sweep with overflow-proof `log_add_exp`/`sigmoid`). Any non-finite $T(z)$ returns `EvalOutcome::OutsideSupport` before calling the oracle; any `OracleError` propagates immediately. Production draws map back via $\theta = T(z)$ and all diagnostics ($\hat{R}$, bulk/tail ESS, divergences) are computed in original $\theta$-space.
 
 ### 1.2 Disjoint Philox Counter-Lane Partitioning
-Without altering `PhaseDomain`, keep `root_seed` as the Philox key and partition the counter lane via `chain_id = (stage_tag << 20) | local_id` inside `numenomics_core::rng::Substream` (zero 128-to-64-bit truncation, preserving Philox's exact bijective permutation guarantee) across all 13 disjoint stage tags:
-`STAGE_SCOUT`, `STAGE_FUNNEL`, `STAGE_CHART`, `STAGE_WHITEN`, `STAGE_QTM`, `STAGE_GATE_PILOT`, `STAGE_TIER0_PROD`, `STAGE_TIER1_PILOT`, `STAGE_TIER1_PROD`, `STAGE_SMC_PILOT`, `STAGE_SMC_PROD`, `STAGE_NUTS`, `STAGE_BRIDGE`.  
+Without altering `PhaseDomain`, keep `root_seed` as the Philox key and partition the counter lane via `chain_id = (stage_tag << 20) | local_id` inside `numenomics_core::rng::Substream` across the disjoint stage tags (`STAGE_SCOUT`, `STAGE_FUNNEL`, `STAGE_CHART`, `STAGE_WHITEN`, `STAGE_QTM`, `STAGE_GATE_PILOT`, `STAGE_TIER0_PROD`, `STAGE_TIER1_PILOT`, `STAGE_TIER1_PROD`, `STAGE_SMC_PILOT`, `STAGE_SMC_PROD`, `STAGE_NUTS`, `STAGE_BRIDGE`, and `STAGE_BASIN`).  
 Parallel Rayon dispatch in `numenomics-engine::run_cascade_parallel` keys substreams deterministically by particle/chain index, guaranteeing bit-identical outputs across 1 vs. $N$ threads.
 
 ### 1.3 Phase 1 — Frozen Geometry Plan (`transform.rs`, WASM-Clean, Eval-Budgeted)
