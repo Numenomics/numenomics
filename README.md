@@ -2,10 +2,10 @@
 
 Numenomics is a Rust library for Bayesian inference. **Cascade** uses the model representation and a computational budget to choose how to estimate posterior quantities. It can return partial results when it cannot meet the requested conditions.
 
-- To use Cascade v0.3, start with [the Rust entry points and result types](docs/CASCADE.md).
+- For Numenomics v0.5.0, start with [`SotaPlan`](crates/numenomics-vnext/src/sota/plan.rs). For Cascade v0.2-v0.5, see [the Rust entry points and result types](docs/CASCADE.md).
 - To develop the next sampler, read [the vNext experiments](docs/CASCADE-NEXT.md).
 - To run a particular sampler directly, use the NUTS examples below.
-- To inspect the measurements, open the [benchmark results](https://numenomics-eval.m0hawk.workers.dev). To see how samplers move in two dimensions, open the [Inference Atlas](https://numenomics-mcmc-viz.m0hawk.workers.dev).
+- Compare sampler results on [numenomics-eval](https://numenomics-eval.m0hawk.workers.dev) and the [apin community benchmark](https://apin-flywheel.m0hawk.workers.dev). The [Inference Atlas](https://numenomics-mcmc-viz.m0hawk.workers.dev) illustrates how samplers move in two dimensions.
 
 ## Rust Quickstart
 
@@ -295,7 +295,7 @@ cargo build --release -p numenomics-engine --bin numenomics-worker
 
 ## Workspace Crates
 
-- [`numenomics-vnext`](crates/numenomics-vnext/src/lib.rs) implements Cascade v0.3. The older `numenomics-algo::cascade` remains a benchmark baseline.
+- [`numenomics-vnext`](crates/numenomics-vnext/src/lib.rs) implements `SotaPlan` v0.5.0 and Cascade v0.3. The older `numenomics-algo::cascade` remains a benchmark baseline.
 - [`cascade-next`](crates/cascade-next/src/lib.rs) contains research prototypes. No production binding calls it.
 - [`numenomics-ir`](crates/numenomics-ir/src/lib.rs) represents model structure and compiles reduced problems.
 - [`numenomics-cert-pdmp`](crates/numenomics-cert-pdmp/src/lib.rs) implements certified bounds and piecewise deterministic samplers.

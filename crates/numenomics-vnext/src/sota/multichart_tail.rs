@@ -442,6 +442,8 @@ pub struct BridgeRun {
     pub swap_accept: Vec<f64>,
     /// Acceptance rate of fixed-`z` chart jumps (all replicas with `beta > 0`).
     pub jump_accept: f64,
+    /// Fraction of within-chart transitions that selected a different window state.
+    pub within_move: f64,
     /// Final replica states.
     pub states: Vec<BridgeState>,
 }
@@ -544,7 +546,7 @@ impl<'t> MultiChartResidualBridge<'t> {
     }
 
     /// Build from multi-path Pathfinder basins: one mode chart per basin (its Gaussian, with a
-    /// [`RadialF2`] tail map when the chart's HZ-PSIS `k_hat` against the target exceeds `0.5`),
+    /// [`RadialF2`] tail map when the chart's HZ-PSIS `k_hat` against the target exceeds `0.35`),
     /// mode weights `∝ exp(ELBO_j)`, and a defensive chart centered on the basin-mixture mean
     /// with `defensive_inflation` times its covariance and a radial tail.
     ///
@@ -604,7 +606,7 @@ impl<'t> MultiChartResidualBridge<'t> {
             )
             .k_hat
             .unwrap_or(f64::INFINITY);
-            let radial = (k_hat > 0.5).then(|| RadialF2::new(typical, (k_hat - 0.4).clamp(0.1, 1.0)));
+            let radial = (k_hat > 0.35).then(|| RadialF2::new(typical, (k_hat - 0.4).clamp(0.1, 1.0)));
             charts.push(BridgeChart::new(b.q.mean.clone(), b.q.chol.clone(), radial)?);
         }
         let floor = Self::defensive_floor(reference.basins.len());
@@ -761,6 +763,17 @@ impl<'t> MultiChartResidualBridge<'t> {
         n_steps: usize,
         rng: &mut Substream,
     ) -> Result<(), VNextError> {
+        self.within_chart_counted(state, beta, row, n_steps, rng).map(|_| ())
+    }
+
+    fn within_chart_counted(
+        &self,
+        state: &mut BridgeState,
+        beta: f64,
+        row: &RowMhmcConfig,
+        n_steps: usize,
+        rng: &mut Substream,
+    ) -> Result<(usize, usize), VNextError> {
         let latent = ChartLatentTarget {
             bridge: self,
             chart: state.chart,
@@ -768,13 +781,15 @@ impl<'t> MultiChartResidualBridge<'t> {
         };
         let sampler = RowMhmcSampler::new(&latent, row.clone(), RowIntegrator::Leapfrog)?;
         let Some(mut rs) = RowState::new(&latent, state.z.clone()) else {
-            return Ok(());
+            return Ok((0, 0));
         };
+        let mut moved = 0;
         for _ in 0..n_steps {
-            sampler.transition(&mut rs, rng);
+            let tr = sampler.transition(&mut rs, rng);
+            moved += usize::from(tr.selected != tr.origin);
         }
         state.z = rs.q;
-        Ok(())
+        Ok((moved, n_steps))
     }
 
     /// Deterministic even/odd (DEO) parallel tempering over `cfg.betas`, starting from
@@ -808,6 +823,7 @@ impl<'t> MultiChartResidualBridge<'t> {
         let mut swap_acc = vec![0_usize; m - 1];
         let mut swap_try = vec![0_usize; m - 1];
         let (mut jump_acc, mut jump_try) = (0_usize, 0_usize);
+        let (mut within_moves, mut within_steps) = (0_usize, 0_usize);
         let mut draws = Vec::with_capacity(n_rounds);
         let mut charts = Vec::with_capacity(n_rounds);
         for round in 0..n_rounds {
@@ -827,7 +843,9 @@ impl<'t> MultiChartResidualBridge<'t> {
                     jump_try += 1;
                     jump_acc += usize::from(self.chart_jump_fixed_z(st, betas[i], &mut rng));
                 }
-                self.within_chart(st, betas[i], &cfg.row, cfg.n_within, &mut rng)?;
+                let (moved, steps) = self.within_chart_counted(st, betas[i], &cfg.row, cfg.n_within, &mut rng)?;
+                within_moves += moved;
+                within_steps += steps;
             }
             // DEO: even rounds swap (0,1), (2,3), ...; odd rounds (1,2), (3,4), ...
             let mut rng = sampling::stream(seed, PhaseDomain::Production, m as u64, StreamTag::Resample, round as u64);
@@ -865,6 +883,7 @@ impl<'t> MultiChartResidualBridge<'t> {
                 .map(|(a, t)| if *t > 0 { *a as f64 / *t as f64 } else { 0.0 })
                 .collect(),
             jump_accept: if jump_try > 0 { jump_acc as f64 / jump_try as f64 } else { 0.0 },
+            within_move: within_moves as f64 / within_steps.max(1) as f64,
             states,
         })
     }

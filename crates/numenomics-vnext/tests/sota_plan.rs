@@ -20,8 +20,8 @@
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_vnext::num::{lgamma, logsumexp};
 use numenomics_vnext::sota::{
-    MultiChartResidualBridge, SotaKernel, SotaRunConfig, certify_uncensored_coupled_burnin,
-    run_sota,
+    DiscoveryConfig, MultiChartResidualBridge, SotaKernel, SotaRunConfig,
+    certify_uncensored_coupled_burnin, discover_conditional_subspace, run_sota,
 };
 use numenomics_vnext::target::{FnTarget, Target};
 use numenomics_vnext::tce::proposal::GaussianProposal;
@@ -208,6 +208,24 @@ fn rotated_funnel(qmat: Vec<f64>) -> impl Target {
             lp
         },
     )
+}
+
+#[test]
+fn rotated_funnel_log_det_stays_affine_beyond_the_discovery_anchors() {
+    let q = random_orthogonal(10, 77);
+    let target = rotated_funnel(q.clone());
+    let report = discover_conditional_subspace(&target, &[0.0; 10], &DiscoveryConfig::default())
+        .expect("discover rotated funnel");
+    assert_eq!(report.rank, 1);
+
+    // Orient the discovered driver along the first column of Q. Each of the nine
+    // transverse coordinates contributes v / 2 to the log Jacobian.
+    let alignment = transpose_mul(&q, 10, report.map.w_a())[0];
+    assert!(alignment.abs() > 0.999, "driver alignment = {alignment}");
+    for v in [-8.0, 8.0] {
+        let log_det = report.map.log_abs_det(&[v * alignment.signum()]);
+        assert!((log_det - 4.5 * v).abs() < 0.1, "v = {v}, log_det = {log_det}");
+    }
 }
 
 #[test]
@@ -559,4 +577,91 @@ fn high_d_64d_non_gaussian_skips_so_d_lm_fast() {
     assert_eq!(diag.cgtt_rank, 0, "expected rank 0 (SO(d) LM skipped): {diag:?}");
     assert!(diag.cgtt_grad_evals <= 40, "cgtt grad evals {} > 40 (LM likely ran)", diag.cgtt_grad_evals);
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+}
+
+/// Elliptical densities in the principal frame z = Q^T theta.
+fn rotated_elliptical<'a>(
+    q: &'a [f64],
+    mean: &'a [f64],
+    var: &'a [f64],
+    nu: Option<f64>,
+) -> impl Target + 'a {
+    let d = mean.len();
+    let evaluate = move |theta: &[f64], grad: &mut [f64]| {
+        let mut z = transpose_mul(q, d, theta);
+        let mut radius2 = 0.0;
+        for i in 0..d {
+            let delta = z[i] - mean[i];
+            z[i] = delta / var[i];
+            radius2 += z[i] * delta;
+        }
+        let (lp, factor) = match nu {
+            Some(nu) => (
+                -0.5 * (nu + d as f64) * (radius2 / nu).ln_1p(),
+                -(nu + d as f64) / (nu + radius2),
+            ),
+            None => (-0.5 * radius2, -1.0),
+        };
+        for (g, row) in grad.iter_mut().zip(q.chunks_exact(d)) {
+            *g = factor * numenomics_vnext::linalg::dot(row, &z);
+        }
+        lp
+    };
+    FnTarget::new(d, move |theta: &[f64]| evaluate(theta, &mut []), evaluate)
+}
+
+#[test]
+fn rotated_unimodal_student_t_4d_nu1p5_rejects_cgtt_and_routes_to_bridge() {
+    let q = random_orthogonal(4, 77);
+    let var = [0.5_f64, 1.0, 1.5, 2.0].map(|s| s * s);
+    let target = rotated_elliptical(&q, &[0.0; 4], &var, Some(1.5));
+    let cfg = SotaRunConfig {
+        max_evals: 60_000,
+        n_chains: 4,
+        draws_per_chain: 200,
+        seed: 42,
+        ..SotaRunConfig::default()
+    };
+    let out = run_sota(&target, &cfg);
+    let diag = &out.diagnostics;
+    assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+    assert_eq!(diag.cgtt_rank, 0, "{diag:?}");
+    assert!(!diag.cgtt_certified, "{diag:?}");
+    assert!(diag.heavy_tailed, "{diag:?}");
+    assert_eq!(diag.kernel, Some(SotaKernel::MultiChartBridge));
+    assert_eq!(diag.bridge_betas, [0.0, 0.5, 1.0]);
+    assert!(diag.bridge_within_move > 0.0 && diag.bridge_within_move <= 1.0);
+    assert!(diag.total_evals <= cfg.max_evals as u64);
+}
+
+#[test]
+fn rotated_ill_cond_100d_gaussian_recovers_tight_moments() {
+    let d = 100;
+    let q = random_orthogonal(d, 314);
+    let mean: Vec<f64> = (0..d).map(|i| 0.1 * i as f64 - 4.5).collect();
+    let var: Vec<f64> = (0..d).map(|i| 10_f64.powf(-2.0 + 4.0 * i as f64 / (d - 1) as f64)).collect();
+    let target = rotated_elliptical(&q, &mean, &var, None);
+    let cfg = SotaRunConfig {
+        max_evals: 20_000,
+        n_chains: 4,
+        draws_per_chain: 200,
+        seed: 100,
+        ..SotaRunConfig::default()
+    };
+    let out = run_sota(&target, &cfg);
+    let diag = &out.diagnostics;
+    assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+    assert!(diag.cgtt_declined_at_stage0, "{diag:?}");
+    assert_eq!(diag.kernel, Some(SotaKernel::RowMhmc));
+    assert_eq!(diag.harmonic_rank, 0);
+    assert!(diag.total_evals <= cfg.max_evals as u64);
+    let projected: Vec<Vec<Vec<f64>>> = out.chains.iter()
+        .map(|chain| chain.iter().map(|x| transpose_mul(&q, d, x)).collect())
+        .collect();
+    for (j, mean_tol, var_tol) in [(0, 0.03, 0.20), (d - 1, 3.0, 0.25)] {
+        let (m, v, n) = pooled_stats(&projected, j);
+        assert_eq!(n, 800);
+        assert!((m - mean[j]).abs() < mean_tol, "direction {j}: mean {m} vs {}", mean[j]);
+        assert!((v / var[j] - 1.0).abs() < var_tol, "direction {j}: variance {v} vs {}", var[j]);
+    }
 }

@@ -8,15 +8,16 @@
 //! 2. **Conditional subspace** — [`discover_conditional_subspace`] at the dominant basin. Its
 //!    Stage-0 gate declines constant-Hessian (Gaussian) targets in `<= 32` gradients (`r = 0`);
 //!    hierarchies with a driver subspace get a [`MultiDriverCgtt`] (`r >= 1`) after a
-//!    forward/inverse round-trip check, and the target is pulled back through [`CgttTarget`].
+//!    held-out residual and forward/inverse round-trip check, and the target is pulled back through [`CgttTarget`].
 //! 3. **Routing** — several *separated* basins (effective basins whose connecting chords
 //!    drop by more than 3 nats — effective basins without such a barrier are fragments of
 //!    one curved ridge, e.g. a funnel neck, and discovery still runs at the dominant one)
 //!    or heavy tails (HZ-PSIS `k_hat > 0.45` of the basin
 //!    Gaussian, non-hierarchical) select the [`MultiChartResidualBridge`] (defensive chart
 //!    weight `>= 1 / (2 (B + 1))`, [`RadialF2`](crate::sota::RadialF2) tails, DEO ladder sized
-//!    to the sampling budget); a constant Hessian selects `ROW-MHMC` with a fitted
-//!    [`FrozenDplrHarmonic`]; everything else runs WALNUTS-enabled NUTS (micro-stepping kept on
+//!    to the sampling budget); a constant Hessian selects `ROW-MHMC` with Newton–Cholesky
+//!    whitening when affordable, otherwise a fitted [`FrozenDplrHarmonic`].
+//!    Everything else runs WALNUTS-enabled NUTS (micro-stepping kept on
 //!    in production) in the whitened, pulled-back coordinates.
 //! 4. **Optional coupled burn-in certificate** ([`certify_uncensored_coupled_burnin`]): `L`-lag
 //!    coupled HMC pairs; any censored pair voids the certificate (`tv_upper = 1`), and with
@@ -226,6 +227,9 @@ pub struct SotaDiagnostics {
     pub cgtt_grad_evals: usize,
     /// Held-out certificate of the splitting.
     pub cgtt_certified: bool,
+    /// Largest held-out residual used to screen the proposed splitting.
+    #[serde(default)]
+    pub cgtt_heldout_residual: f64,
     /// Max relative forward/inverse round-trip error.
     pub cgtt_round_trip_err: f64,
     /// HZ-PSIS `k_hat` of the dominant basin Gaussian (when measured).
@@ -242,6 +246,9 @@ pub struct SotaDiagnostics {
     pub bridge_swap_accept: Vec<f64>,
     /// Chart-jump acceptance.
     pub bridge_jump_accept: f64,
+    /// Within-chart ROW-MHMC move rate.
+    #[serde(default)]
+    pub bridge_within_move: f64,
     /// Cold-replica chart occupancy (defensive first).
     pub bridge_cold_chart_occupancy: Vec<f64>,
     /// Low-rank terms of the fitted harmonic model.
@@ -691,7 +698,7 @@ fn regularized_var(draws: &[&Vec<f64>], d: usize) -> Option<Vec<f64>> {
 /// Phase 1: basins.
 fn find_basins(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> Option<MultipathReference> {
     let d = ctx.d();
-    let pf_cap = 4000_u64.saturating_add(40 * d as u64);
+    let pf_cap = 6000_u64.saturating_add(250 * d as u64);
     let pf_budget = ((0.10 * ctx.cfg.max_evals as f64) as u64).min(pf_cap).min(ctx.warm_left());
     if pf_budget < 4 * (d as u64 + 1) {
         diag.notes.push(format!("pathfinder skipped: {pf_budget} evals < 4 (d + 1)"));
@@ -828,10 +835,18 @@ fn discover(
     diag.cgtt_stage0_grad_evals = rep.stage0_grad_evals;
     diag.cgtt_grad_evals = rep.grad_evals;
     diag.cgtt_certified = rep.certified;
+    diag.cgtt_heldout_residual = rep.heldout_residual;
     if rep.declined_at_stage0 {
         return (identity, Some(true));
     }
     if rep.rank == 0 || !ctx.cfg.enable_cgtt {
+        return (identity, Some(false));
+    }
+    if !(rep.heldout_residual <= 1e-6) {
+        diag.notes.push(format!(
+            "cgtt rejected: held-out residual {:.3e} > 1e-6",
+            rep.heldout_residual
+        ));
         return (identity, Some(false));
     }
     // Forward / inverse round trip on points spread around the anchor.
@@ -931,13 +946,16 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
         kernel = SotaKernel::WalnutsNuts;
     }
 
-    // Whitening: the basin Gaussian when no CGTT is active; the identity on the CGTT latent.
+    // A constant precision gives an exact whitening without estimating sample covariance.
+    let exact = if kernel == SotaKernel::RowMhmc && rank == 0 && constant_hessian == Some(true) {
+        try_exact_hessian_whitening(ctx, &x0, &scale, diag)
+    } else {
+        None
+    };
+    let exact_whitened = exact.is_some();
     let geometry = if rank == 0 {
-        LatentGeometry {
-            map,
-            center: x0.clone(),
-            chol: chol.clone(),
-        }
+        let (center, chol) = exact.unwrap_or((x0, chol));
+        LatentGeometry { map, center, chol }
     } else {
         let center = map.inverse_latent(&x0);
         LatentGeometry {
@@ -951,7 +969,7 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
         if let Some(r) = reference.as_ref() {
             let k0 = ctx.budget.used();
             let t0 = ctx.clock.elapsed();
-            match fit_bridge(ctx, r, diag) {
+            match fit_bridge(ctx, r, multimodal, diag) {
                 Ok(k) => {
                     diag.kernel_warmup_evals = ctx.budget.used().saturating_sub(k0);
                     diag.kernel_warmup_seconds = (ctx.clock.elapsed() - t0).max(0.0);
@@ -973,7 +991,7 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
     let k0 = ctx.budget.used();
     let t0 = ctx.clock.elapsed();
     let (kernel, inits) = if kernel == SotaKernel::RowMhmc {
-        fit_row(ctx, &geometry, diag)
+        fit_row(ctx, &geometry, exact_whitened, diag)
     } else {
         fit_nuts(ctx, &geometry, diag)
     };
@@ -1007,24 +1025,84 @@ fn chain_inits(ctx: &Ctx<'_>, spread: f64) -> Vec<Vec<f64>> {
 
 // ---------------------------------------------------------------------------- ROW-MHMC
 
+/// Invert the constant negative Hessian and take one Newton step to the Gaussian mean.
+fn try_exact_hessian_whitening(
+    ctx: &Ctx<'_>,
+    x0: &[f64],
+    scale: &[f64],
+    diag: &mut SotaDiagnostics,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let d = ctx.d();
+    if d > 256 || ctx.warm_left() < 2 * d as u64 + 64 {
+        return None;
+    }
+    let guard = ctx.warm_guard(2 * d as u64 + 2);
+    let mut g0 = vec![0.0; d];
+    let lp0 = guard.log_density_grad(x0, &mut g0);
+    if !lp0.is_finite() {
+        return None;
+    }
+    let mut p_raw = vec![0.0; d * d];
+    let mut x = x0.to_vec();
+    let mut plus = vec![0.0; d];
+    let mut minus = vec![0.0; d];
+    for j in 0..d {
+        let h = 1e-4 * scale[j].clamp(1e-3, 1e3);
+        x[j] = x0[j] + h;
+        if !guard.log_density_grad(&x, &mut plus).is_finite() {
+            return None;
+        }
+        x[j] = x0[j] - h;
+        if !guard.log_density_grad(&x, &mut minus).is_finite() {
+            return None;
+        }
+        x[j] = x0[j];
+        for i in 0..d {
+            p_raw[i * d + j] = (minus[i] - plus[i]) / (2.0 * h);
+        }
+    }
+    if guard.exhausted() || !p_raw.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (vals, vecs) = linalg::sym_eig(&p_raw, d);
+    let max_lam = vals.iter().copied().fold(0.0_f64, f64::max);
+    if !vals.iter().all(|v| v.is_finite()) || max_lam <= 1e-8 {
+        return None;
+    }
+    let floor = (max_lam * 1e-10).max(1e-8);
+    let mut chol = linalg::eig_rebuild(&vals, &vecs, d, |lam| 1.0 / lam.max(floor));
+    let delta = linalg::matvec(&chol, d, d, &g0);
+    let cand_center: Vec<f64> = x0.iter().zip(delta).map(|(a, b)| a + b).collect();
+    let lp_c = guard.log_density(&cand_center);
+    let center = if lp_c.is_finite() && lp_c >= lp0 - 1e-4 { cand_center } else { x0.to_vec() };
+    linalg::cholesky(&mut chol, d).ok()?;
+    diag.notes.push(format!("row exact hessian cholesky whitening ({d}d)"));
+    Some((center, chol))
+}
+
 fn fit_row(
     ctx: &Ctx<'_>,
     geo: &LatentGeometry,
+    exact_whitened: bool,
     diag: &mut SotaDiagnostics,
 ) -> (PlanKernel, Vec<Vec<f64>>) {
     let d = ctx.d();
     let mut config = RowMhmcConfig {
         window_len: 3,
-        step_size: 1.2,
-        step_jitter: 0.3,
+        step_size: if exact_whitened { 1.4 } else { 1.2 },
+        step_jitter: if exact_whitened { 0.2 } else { 0.3 },
         eta: 0.5,
         origin: WindowOrigin::Uniform,
     };
     let mut model = FrozenDplrHarmonic::isotropic(vec![0.0; d], 1.0).expect("unit model");
-    let mut inits = chain_inits(ctx, 0.5);
+    let mut inits = chain_inits(ctx, if exact_whitened { 1.0 } else { 0.5 });
     let cost = (config.window_len - 1) as u64;
     let per_chain = ctx.warm_left() / ctx.chains() as u64;
-    let n_warm = (per_chain / cost).saturating_sub(2).min(150) as usize;
+    let n_warm = if exact_whitened {
+        if per_chain >= 30 { 12 } else { 0 }
+    } else {
+        (per_chain / cost).saturating_sub(2).min(150) as usize
+    };
     if n_warm >= 10 {
         let runs: Vec<(Vec<Vec<f64>>, f64, Vec<f64>)> = ctx.map_chains(|c| {
             let guard = BudgetedTarget::new(ctx.target, ctx.budget, ctx.warm_stop, per_chain, ctx.warm_deadline);
@@ -1059,7 +1137,7 @@ fn fit_row(
         inits = runs.iter().map(|r| r.2.clone()).collect();
         // DPLR fit: precision a I + V diag(lambda) V^T from the pooled warmup covariance.
         let pooled: Vec<&Vec<f64>> = runs.iter().flat_map(|r| r.0.iter().skip(r.0.len() / 4)).collect();
-        if pooled.len() >= 2 * d + 10 {
+        if !exact_whitened && pooled.len() >= 2 * d + 10 {
             if let Some(m) = fit_dplr(&pooled, d) {
                 diag.harmonic_rank = m.1;
                 model = m.0;
@@ -1067,6 +1145,7 @@ fn fit_row(
         }
         // Post-DPLR step-size retune under the fitted harmonic model.
         if diag.harmonic_rank > 0 {
+            let pre_dplr_rate = rate;
             let per_chain2 = ctx.warm_left() / ctx.chains() as u64;
             let n_probe = 16usize;
             if per_chain2 >= 36 {
@@ -1113,7 +1192,11 @@ fn fit_row(
                 });
                 let rate = runs2.iter().map(|r| r.0).sum::<f64>() / runs2.len() as f64;
                 inits = runs2.into_iter().map(|r| r.1).collect();
-                if rate < 0.45 {
+                if rate < 0.40 && pre_dplr_rate >= 0.45 {
+                    model = FrozenDplrHarmonic::isotropic(vec![0.0; d], 1.0).expect("unit model");
+                    diag.harmonic_rank = 0;
+                    diag.notes.push(format!("row rejected dplr: move rate {pre_dplr_rate:.2} -> {rate:.2}"));
+                } else if rate < 0.45 {
                     config.step_size *= 0.65;
                     diag.notes
                         .push(format!("row post-dplr move rate {rate:.2}; step scaled 0.65"));
@@ -1247,8 +1330,8 @@ fn fit_nuts(
     let inits0 = chain_inits(ctx, 0.5);
     // Stage A: step-size retune + metric draws under the unit metric (cost guess 16 / step).
     let steps = (per_chain * 6 / 10 / 16) as usize;
-    let a_retune = (steps / 2).clamp(10, 75);
-    let a_draws = (steps / 2).clamp(10, 75);
+    let a_retune = (steps / 2).clamp(10, 150);
+    let a_draws = (steps / 2).clamp(10, 150);
     let ones = vec![1.0; d];
     let stage_a: Vec<(Vec<Vec<f64>>, f64, u64)> = ctx.map_chains(|k| {
         let guard = BudgetedTarget::new(ctx.target, ctx.budget, ctx.warm_stop, per_chain * 6 / 10, ctx.warm_deadline);
@@ -1270,7 +1353,7 @@ fn fit_nuts(
         .collect();
     // Stage B: retune the step size under the frozen metric.
     let per_chain_b = ctx.warm_left() / c as u64;
-    let b_retune = ((per_chain_b / 12) as usize).clamp(5, 50);
+    let b_retune = ((per_chain_b / 12) as usize).clamp(5, 100);
     let stage_b: Vec<(Vec<f64>, f64, u64)> = ctx.map_chains(|k| {
         let guard = BudgetedTarget::new(ctx.target, ctx.budget, ctx.warm_stop, per_chain_b, ctx.warm_deadline);
         let lt = latent_target(&guard, geo);
@@ -1315,11 +1398,12 @@ fn bridge_round_cost(cfg: &BridgeRunConfig) -> f64 {
 fn fit_bridge(
     ctx: &Ctx<'_>,
     reference: &MultipathReference,
+    multimodal: bool,
     diag: &mut SotaDiagnostics,
 ) -> Result<PlanKernel, String> {
     let d = ctx.d();
     let b = reference.basins.len();
-    let psis_draws = ((ctx.warm_left() / (3 * (b as u64 + 1))) as usize).clamp(16, 128);
+    let psis_draws = ((ctx.warm_left() / (3 * (b as u64 + 1))) as usize).clamp(16, 256);
     let build_guard = ctx.warm_guard((psis_draws * (b + 1)) as u64);
     let built = MultiChartResidualBridge::from_basins(
         &build_guard,
@@ -1333,7 +1417,6 @@ fn fit_bridge(
     .map_err(|e| e.to_string())?;
     let charts = built.charts().to_vec();
     let weights = built.weights();
-    drop(built);
     diag.bridge_weights.clone_from(&weights);
     diag.bridge_radial_charts = charts.iter().filter(|c| c.radial().is_some()).count();
 
@@ -1342,8 +1425,8 @@ fn fit_bridge(
     let n = ctx.cfg.draws_per_chain.max(2) as f64;
     let sampling = ctx.budget.cap().saturating_sub(ctx.warm_stop) as f64;
     let row = RowMhmcConfig {
-        window_len: 4,
-        step_size: 0.45 / (d as f64).powf(0.25),
+        window_len: if diag.heavy_tailed && !multimodal { 6 } else { 4 },
+        step_size: 0.75 / (d as f64).powf(0.25),
         step_jitter: 0.2,
         eta: 0.5,
         origin: WindowOrigin::Uniform,
@@ -1354,8 +1437,9 @@ fn fit_bridge(
         n_within: 1,
         n_jumps: 1,
     };
-    for m in (2..=6usize).rev() {
-        let betas: Vec<f64> = (0..m).map(|i| (i as f64 / (m - 1) as f64).powi(2)).collect();
+    let m_max = if diag.heavy_tailed && !multimodal { 3 } else { 6 };
+    for m in (2..=m_max).rev() {
+        let betas: Vec<f64> = (0..m).map(|i| i as f64 / (m - 1) as f64).collect();
         let trial = BridgeRunConfig {
             betas,
             ..config.clone()
@@ -1371,19 +1455,39 @@ fn fit_bridge(
     // Burn-in from exact reference draws.
     let per_chain = ctx.warm_left() / ctx.chains() as u64;
     let burn = ((per_chain as f64 / cost_per_round) as usize).min(40) & !1;
-    let states: Vec<Vec<BridgeState>> = ctx.map_chains(|k| {
-        let guard = BudgetedTarget::new(ctx.target, ctx.budget, ctx.warm_stop, per_chain, ctx.warm_deadline);
-        let bridge = MultiChartResidualBridge::new(&guard, charts.clone(), &weights).expect("validated charts");
+    let mut states: Vec<Vec<BridgeState>> = ctx.map_chains(|k| {
         let mut rng = sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, 200 + k as u64, StreamTag::Island, 0);
-        let init: Vec<BridgeState> = config.betas.iter().map(|_| bridge.exact_reference_draw(&mut rng)).collect();
-        if burn == 0 {
-            return init;
-        }
-        match bridge.run_deo(&init, &config, burn, mix(ctx.cfg.seed, 21, k as u64)) {
-            Ok(run) if !guard.exhausted() => run.states,
-            _ => init,
-        }
+        config.betas.iter().map(|_| built.exact_reference_draw(&mut rng)).collect()
     });
+    drop(built);
+    let phase1 = burn / 2;
+    for (phase, rounds) in [phase1, burn - phase1].into_iter().enumerate() {
+        if rounds == 0 {
+            continue;
+        }
+        let allowance = ctx.warm_left() / ctx.chains() as u64;
+        let runs = ctx.map_chains(|k| {
+            let guard = BudgetedTarget::new(ctx.target, ctx.budget, ctx.warm_stop, allowance, ctx.warm_deadline);
+            let bridge = MultiChartResidualBridge::new(&guard, charts.clone(), &weights).expect("validated charts");
+            let seed = mix(ctx.cfg.seed, 21 + phase as u64, k as u64);
+            match bridge.run_deo(&states[k], &config, rounds, seed) {
+                Ok(run) if !guard.exhausted() => (run.states, run.within_move),
+                _ => (states[k].clone(), 0.0),
+            }
+        });
+        if phase == 0 && phase1 >= 4 {
+            let rate = runs.iter().map(|r| r.1).sum::<f64>() / runs.len() as f64;
+            if rate < 0.35 {
+                config.row.step_size *= 0.5;
+            } else if rate < 0.45 {
+                config.row.step_size *= 0.65;
+            } else if rate > 0.90 {
+                config.row.step_size = (config.row.step_size * 1.25).min(1.2);
+            }
+        }
+        states = runs.into_iter().map(|r| r.0).collect();
+    }
+    diag.step_size = config.row.step_size;
     Ok(PlanKernel::Bridge {
         charts,
         weights,
@@ -1444,6 +1548,7 @@ struct ChainRun {
     n_divergent: u64,
     swap_accept: Vec<f64>,
     jump_accept: f64,
+    within_move: f64,
     charts: Vec<usize>,
 }
 
@@ -1494,7 +1599,7 @@ fn sample_plan(ctx: &Ctx<'_>, plan: &SotaPlan, secs_per_eval: f64, diag: &mut So
                         draws.push(geo.to_theta(&st.q));
                     }
                 }
-                ChainRun { draws, n_divergent: 0, swap_accept: Vec::new(), jump_accept: 0.0, charts: Vec::new() }
+                ChainRun { draws, n_divergent: 0, swap_accept: Vec::new(), jump_accept: 0.0, within_move: 0.0, charts: Vec::new() }
             })
         }
         PlanKernel::Nuts { inv_mass, step_sizes, config, cost_per_draw } => {
@@ -1525,7 +1630,7 @@ fn sample_plan(ctx: &Ctx<'_>, plan: &SotaPlan, secs_per_eval: f64, diag: &mut So
                     }
                     last = rows.last().cloned().unwrap_or(last);
                 }
-                ChainRun { draws, n_divergent: div, swap_accept: Vec::new(), jump_accept: 0.0, charts: Vec::new() }
+                ChainRun { draws, n_divergent: div, swap_accept: Vec::new(), jump_accept: 0.0, within_move: 0.0, charts: Vec::new() }
             })
         }
         PlanKernel::Bridge { charts, weights, config, states, cost_per_round } => {
@@ -1539,6 +1644,7 @@ fn sample_plan(ctx: &Ctx<'_>, plan: &SotaPlan, secs_per_eval: f64, diag: &mut So
                 let mut kept_charts = Vec::with_capacity(n);
                 let mut swap_sum = vec![0.0; config.betas.len() - 1];
                 let mut jump_sum = 0.0;
+                let mut within_sum = 0.0;
                 let mut n_chunks = 0usize;
                 let mut chunk_idx = 0u64;
                 while draws.len() < n {
@@ -1561,6 +1667,7 @@ fn sample_plan(ctx: &Ctx<'_>, plan: &SotaPlan, secs_per_eval: f64, diag: &mut So
                         *s += a;
                     }
                     jump_sum += run.jump_accept;
+                    within_sum += run.within_move;
                     n_chunks += 1;
                     st = run.states;
                 }
@@ -1570,6 +1677,7 @@ fn sample_plan(ctx: &Ctx<'_>, plan: &SotaPlan, secs_per_eval: f64, diag: &mut So
                     n_divergent: 0,
                     swap_accept: swap_sum.iter().map(|s| s / nc).collect(),
                     jump_accept: jump_sum / nc,
+                    within_move: within_sum / nc,
                     charts: kept_charts,
                 }
             })
@@ -1704,6 +1812,7 @@ pub fn run_sota(target: &dyn Target, cfg: &SotaRunConfig) -> SotaRunOutput {
             .map(|i| runs.iter().map(|r| r.swap_accept[i]).sum::<f64>() / runs.len() as f64)
             .collect();
         diag.bridge_jump_accept = runs.iter().map(|r| r.jump_accept).sum::<f64>() / runs.len() as f64;
+        diag.bridge_within_move = runs.iter().map(|r| r.within_move).sum::<f64>() / runs.len() as f64;
         let mut occ = vec![0.0; charts.len()];
         let total: usize = runs.iter().map(|r| r.charts.len()).sum();
         for r in &runs {

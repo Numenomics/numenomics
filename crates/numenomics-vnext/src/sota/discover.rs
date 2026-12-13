@@ -672,7 +672,7 @@ fn swap_refine(
 fn fit_child(a_pts: &[Vec<f64>], ell: &[f64], mean: &[f64], r: usize) -> CgttChild {
     let k = a_pts.len();
     let np = 2 * (r + 1);
-    // Linear least squares init for branch u; branch v starts as a floor two nats below.
+    // Fit a single affine log precision before introducing a second branch.
     let lin = ridge_ls(
         &a_pts
             .iter()
@@ -685,7 +685,29 @@ fn fit_child(a_pts: &[Vec<f64>], ell: &[f64], mean: &[f64], r: usize) -> CgttChi
         ell,
         1e-8,
     );
-    let floor = ell.iter().copied().fold(f64::INFINITY, f64::min) - 2.0;
+    let max_lin_err = a_pts
+        .iter()
+        .zip(ell)
+        .map(|(a, &y)| (lin[0] + dot(&lin[1..], a) - y).abs())
+        .fold(0.0_f64, f64::max);
+    let mean_bar = mean.iter().sum::<f64>() / k.max(1) as f64;
+    let max_mean_err = mean
+        .iter()
+        .map(|&m| (m - mean_bar).abs())
+        .fold(0.0_f64, f64::max);
+    if max_lin_err <= 1e-2 && max_mean_err <= 1e-2 {
+        // Equal branches preserve the affine slope beyond the anchors at the funnel mouth.
+        let half = core::f64::consts::LN_2;
+        return CgttChild {
+            alpha: lin[0] - half,
+            beta: lin[1..].to_vec(),
+            gamma: lin[0] - half,
+            delta: lin[1..].to_vec(),
+            c: mean_bar,
+            m0: mean_bar,
+        };
+    }
+    let floor = ell.iter().copied().fold(f64::INFINITY, f64::min) - 12.0;
     let mut theta = vec![0.0; np];
     theta[..=r].copy_from_slice(&lin);
     theta[r + 1] = floor;
@@ -708,7 +730,9 @@ fn fit_child(a_pts: &[Vec<f64>], ell: &[f64], mean: &[f64], r: usize) -> CgttChi
             .zip(ell)
             .map(|(a, y)| (eval(th, a).0 - y).powi(2))
             .sum::<f64>()
-            + 1e-8 * th.iter().map(|x| x * x).sum::<f64>()
+            + 1e-8
+                * (th[1..=r].iter().map(|x| x * x).sum::<f64>()
+                    + th[r + 2..].iter().map(|x| x * x).sum::<f64>())
     };
     let mut lambda = 1e-3;
     let mut obj = objective(&theta);
@@ -952,6 +976,53 @@ pub fn discover_conditional_subspace(
         let hfam = family(&h0, &hh);
         let hp = FrameProblem { family: &hfam, d };
         heldout = hp.cost(&v, &hubs) / hfam.len() as f64;
+    }
+    // Midpoints stay in the first two Krylov directions. Radial coupling can be
+    // invisible there, so also probe both signs of an oblique fiber direction.
+    if r > 0 && m >= 2 {
+        let f_cols: Vec<Vec<f64>> = fib
+            .iter()
+            .map(|&f| (0..d).map(|i| v[i * d + f]).collect())
+            .collect();
+        let u_fib: Vec<f64> = (0..d)
+            .map(|i| f_cols.iter().map(|f| f[i]).sum::<f64>() / (m as f64).sqrt())
+            .collect();
+        let curv_fib = dot(&u_fib, &linalg::matvec(&h0, d, d, &u_fib)).abs().max(1e-12);
+        let t_fib = (cfg.anchor_step / curv_fib.sqrt()).min(cfg.anchor_cap);
+        let mut b0_frob2 = 0.0;
+        for fj in &f_cols {
+            let hfj = linalg::matvec(&h0, d, d, fj);
+            for fi in &f_cols {
+                b0_frob2 += dot(fi, &hfj).powi(2);
+            }
+        }
+        for sign in [1.0, -1.0] {
+            let x_fib: Vec<f64> = x0.iter().zip(&u_fib).map(|(a, b)| a + sign * t_fib * b).collect();
+            let h_fd = fd_scale(&x_fib, cfg.fd_step);
+            let mut block = vec![0.0; m * m];
+            for (j, fj) in f_cols.iter().enumerate() {
+                let hv = ctr.hvp_richardson(&x_fib, fj, h_fd)?;
+                for i in 0..m {
+                    block[i * m + j] = dot(&f_cols[i], &hv);
+                }
+            }
+            let mut off = 0.0;
+            let mut tot = b0_frob2;
+            for a in 0..m {
+                for b in a..m {
+                    let s = 0.5 * (block[a * m + b] + block[b * m + a]);
+                    if a == b {
+                        tot += s * s;
+                    } else {
+                        tot += 2.0 * s * s;
+                        off += s * s;
+                    }
+                }
+            }
+            if tot > 0.0 {
+                heldout = heldout.max(off / tot);
+            }
+        }
     }
     let certified = certified_exact && heldout <= cfg.certify_tol;
 

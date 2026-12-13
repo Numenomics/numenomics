@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Block committing any staged blob larger than 1 MiB (1,048,576 bytes).
+# Inspects staged git index blobs directly (never trusting the working tree)
+# and disables rename detection so rename destinations are checked as added blobs.
+MAX_BYTES=1048576
+status=0
+
+while IFS= read -r -d '' file; do
+    # Skip gitlinks/submodules (mode 160000); inspect regular/symlink blobs in index.
+    mode=$(git ls-files -s -- "$file" | awk '{print $1; exit}')
+    if [ -z "$mode" ] || [ "$mode" = "160000" ]; then
+        continue
+    fi
+    blob_size=$(git cat-file -s ":$file")
+    if [ "$blob_size" -gt "$MAX_BYTES" ]; then
+        mib=$(awk "BEGIN { printf \"%.2f\", $blob_size / 1048576.0 }")
+        echo "ERROR: '$file' is ${mib} MiB (${blob_size} bytes) in the index, exceeding the 1 MiB (1,048,576 bytes) pre-commit limit." >&2
+        echo "       Keep large binary tarballs and draw dumps out of Git (gitignored) instead of committing them." >&2
+        status=1
+    fi
+done < <(git diff --cached --no-renames --name-only --diff-filter=ACMT -z)
+
+exit "$status"

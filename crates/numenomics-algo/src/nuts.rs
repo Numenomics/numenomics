@@ -6004,7 +6004,7 @@ where
     let late_retune_start = n_retune_warmup / 2;
     let final_eps = if n_retune_warmup > 0 {
         let warmup_config = NutsConfig {
-            enable_walnuts_microstep: false,
+            enable_walnuts_microstep: config.enable_walnuts_microstep && config.walnuts_always_in_production,
             ..config.clone()
         };
         let mut da = DualAveraging::new(start_eps, config.target_accept);
