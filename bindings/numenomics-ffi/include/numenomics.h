@@ -86,8 +86,9 @@ extern "C" {
 typedef struct NumenomicsOracle    NumenomicsOracle;
 typedef struct NumenomicsResult    NumenomicsResult;
 typedef struct NumenomicsError     NumenomicsError;
-typedef struct NumenomicsSbiModel  NumenomicsSbiModel;
-typedef struct NumenomicsPdeSolver NumenomicsPdeSolver;
+typedef struct NumenomicsSbiModel   NumenomicsSbiModel;
+typedef struct NumenomicsPrismModel NumenomicsPrismModel;
+typedef struct NumenomicsPdeSolver  NumenomicsPdeSolver;
 
 /* ========================================================================= */
 /* Callback Function Pointer Types                                           */
@@ -550,6 +551,114 @@ int numenomics_opt_minimize(
     char **out_result_json,              /* nullable */
     NumenomicsError **out_err
 );
+
+/* ========================================================================= */
+/* Prism Amortized & Simulation-Based Inference                              */
+/* ========================================================================= */
+
+/* Support kind discriminants for Prism support_kinds[] */
+#define NUMENOMICS_SUPPORT_UNBOUNDED     0
+#define NUMENOMICS_SUPPORT_BOUNDED       1
+#define NUMENOMICS_SUPPORT_LOWER_BOUNDED 2
+#define NUMENOMICS_SUPPORT_UPPER_BOUNDED 3
+
+/* Ragged observation schema discriminants for numenomics_prism_fit_sets */
+#define NUMENOMICS_PRISM_SCHEMA_SET      1
+#define NUMENOMICS_PRISM_SCHEMA_SEQUENCE 2
+
+int numenomics_prism_fit_dense(
+    const double *train_y,
+    size_t n_train,
+    size_t d_y,
+    const double *train_theta,
+    size_t d_theta,
+    const int32_t *support_kinds, /* nullable; [d_theta] */
+    const double *support_lo,     /* nullable; [d_theta] */
+    const double *support_hi,     /* nullable; [d_theta] */
+    const char *config_json,      /* nullable -> budget-adaptive defaults */
+    uint64_t seed,
+    NumenomicsPrismModel **out_model,
+    char **out_summary_json,      /* nullable */
+    NumenomicsError **out_err
+);
+
+int numenomics_prism_fit_sets(
+    int32_t schema_kind,          /* 1=ExchangeableSet, 2=Sequence1D */
+    const double *items_flat,
+    const size_t *set_offsets,    /* [n_train + 1] */
+    size_t n_train,
+    size_t item_dim,
+    const double *train_theta,
+    size_t d_theta,
+    const int32_t *support_kinds, /* nullable; [d_theta] */
+    const double *support_lo,     /* nullable; [d_theta] */
+    const double *support_hi,     /* nullable; [d_theta] */
+    const char *config_json,      /* nullable -> budget-adaptive defaults */
+    uint64_t seed,
+    NumenomicsPrismModel **out_model,
+    char **out_summary_json,      /* nullable */
+    NumenomicsError **out_err
+);
+
+int numenomics_prism_sample_dense(
+    const NumenomicsPrismModel *model,
+    const double *eval_y,         /* [n_eval, d_y] row-major */
+    size_t n_eval,
+    size_t n_samples_per_eval,
+    uint64_t seed,
+    double *out_samples,          /* [n_eval, n_samples_per_eval, d_theta] */
+    double *out_log_q,            /* nullable; [n_eval, n_samples_per_eval] */
+    double *out_ood_score,        /* nullable; [n_eval] */
+    NumenomicsError **out_err
+);
+
+int numenomics_prism_sample_sets(
+    const NumenomicsPrismModel *model,
+    const double *items_flat,
+    const size_t *set_offsets,    /* [n_eval + 1] */
+    size_t n_eval,
+    size_t n_samples_per_eval,
+    uint64_t seed,
+    double *out_samples,          /* [n_eval, n_samples_per_eval, d_theta] */
+    double *out_log_q,            /* nullable; [n_eval, n_samples_per_eval] */
+    double *out_ood_score,        /* nullable; [n_eval] */
+    NumenomicsError **out_err
+);
+
+int numenomics_prism_log_prob_dense(
+    const NumenomicsPrismModel *model,
+    const double *eval_y,         /* [n_eval, d_y] row-major */
+    size_t n_eval,
+    const double *eval_theta,     /* [n_eval, n_points_per_eval, d_theta] */
+    size_t n_points_per_eval,
+    double *out_log_q,            /* [n_eval, n_points_per_eval] */
+    NumenomicsError **out_err
+);
+
+int numenomics_prism_log_prob_sets(
+    const NumenomicsPrismModel *model,
+    const double *items_flat,
+    const size_t *set_offsets,    /* [n_eval + 1] */
+    size_t n_eval,
+    const double *eval_theta,     /* [n_eval, n_points_per_eval, d_theta] */
+    size_t n_points_per_eval,
+    double *out_log_q,            /* [n_eval, n_points_per_eval] */
+    NumenomicsError **out_err
+);
+
+int numenomics_prism_to_json(
+    const NumenomicsPrismModel *model,
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+int numenomics_prism_from_json(
+    const char *json,
+    NumenomicsPrismModel **out_model,
+    NumenomicsError **out_err
+);
+
+void numenomics_prism_free(NumenomicsPrismModel *model);
 
 /* ========================================================================= */
 /* Result Inspection & Read-Only Buffer Views                                */

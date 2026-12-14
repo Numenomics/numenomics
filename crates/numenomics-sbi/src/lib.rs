@@ -19,6 +19,10 @@
 //!   local active sequential refinement (`TSNPE`).
 //! - [`pfn`]: [`DeFinettiEpistemicPFN`] for joint response prediction, analytic
 //!   bank conditioning, dyadic scoring and finite-event certificates.
+//! - [`prism`]: **Prism** amortized & simulation-based inference engine combining exact $C^2$
+//!   support bijections, structure-aware observation encoders, chart-mixture neural spline
+//!   flows (`CM-RQS`), local-bank shrinkage KDE, monotone EM log-score stacking, split-conformal
+//!   calibration, and zero-retrain HZ-PSIS prior shift.
 //! - [`calibration`]: Dataset-local [`Lc2stTest`] (`LC2ST`) with exact permutation $p$-values and
 //!   finite-sample [`SplitConformalCalibrator`] with exact order-statistic coverage guarantees,
 //!   proper log score, and credible-set sharpness metrics.
@@ -33,6 +37,7 @@ pub mod pfn;
 // These expressions are frozen at the proof boundary.
 #[allow(clippy::manual_abs_diff, clippy::many_single_char_names)]
 pub(crate) mod pfn_kernels;
+pub mod prism;
 pub mod tailflow;
 
 pub use adapter::{
@@ -53,6 +58,13 @@ pub use cap::{
 pub use pfn::{
     BalancedCoupling, DeFinettiEpistemicPFN, FrozenPfn, JointPrediction, Marginal, PfnCertResult,
     PfnConfig, PfnMode, TrajectoryCalibrator, balanced_coupling_table, verify_finite_events,
+};
+pub use prism::{
+    ChartMixtureRqs, ChartMixtureRqsConfig, ConditionedPrism, LocalBankKde, LocalKdeQuery,
+    ObservationSchema, PRISM_MAX_CHARTS, ParamSupport, PriorShiftDraws, Prism, PrismArtifact,
+    PrismCalibrationSummary, PrismConfig, PrismEncoder, PrismHaarRqs, PrismHaarRqsConfig,
+    PrismLinearGaussian, PrismMdn, PrismMdnConfig, PrismMember, PrismPortfolioSummary,
+    SupportTransform,
 };
 pub use tailflow::{
     BaseDistribution, CoupledControlVariateEstimate, MultiFidelityConfig, NeymanAllocation,

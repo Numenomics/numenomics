@@ -41,6 +41,10 @@ use numenomics_diag::cascade_audit::{
     AuditInput, AuditProbes, BasinSource, CascadeAuditCalibration, CascadeAuditConfig, N_PROBES,
     compute_probes, stein_control_variate_mean,
 };
+use numenomics_engine::prism::{
+    ObservationSchema, ParamSupport, Prism, PrismArtifact, PrismConfig,
+};
+use numenomics_engine::sbi::SbiError;
 pub use numenomics_engine::stan::{StanDomainAdapter, StanDomainEvaluator};
 use numenomics_engine::stan::{gq_seed_from_root, model_construction_seed_from_root};
 use numenomics_engine::{
@@ -4407,4 +4411,912 @@ pub unsafe extern "C" fn numenomics_opt_minimize(
             "panic in numenomics_opt_minimize",
         )
     })
+}
+
+// ============================================================================
+// Prism Amortized & Simulation-Based Inference C ABI
+// ============================================================================
+
+/// Opaque frozen Rust [`PrismArtifact`] amortized posterior handle.
+///
+/// Created by [`numenomics_prism_fit_dense`], [`numenomics_prism_fit_sets`], or
+/// [`numenomics_prism_from_json`], queried repeatedly via `numenomics_prism_sample_*` /
+/// `numenomics_prism_log_prob_*`, serialized via [`numenomics_prism_to_json`], and released
+/// via [`numenomics_prism_free`].
+#[derive(Debug)]
+pub struct NumenomicsPrismModel {
+    artifact: PrismArtifact,
+}
+
+const fn sbi_error_code(err: &SbiError) -> c_int {
+    match err {
+        SbiError::InvalidConfig { .. }
+        | SbiError::DimensionMismatch { .. }
+        | SbiError::InsufficientData { .. } => NUMENOMICS_ERR_INVALID_ARG,
+        SbiError::NumericalFailure { .. } | SbiError::Oracle(_) => NUMENOMICS_ERR_ORACLE_EVAL,
+    }
+}
+
+/// Parse optional C-ABI support arrays into `Option<Vec<ParamSupport>>`.
+///
+/// # Safety
+/// If `support_kinds` is non-null, caller guarantees it points to `d_theta` readable `i32`s,
+/// and `support_lo` / `support_hi` point to `d_theta` readable `f64`s whenever referenced by
+/// a bounded/half-bounded kind.
+unsafe fn parse_prism_supports(
+    support_kinds: *const i32,
+    support_lo: *const f64,
+    support_hi: *const f64,
+    d_theta: usize,
+) -> Result<Option<Vec<ParamSupport>>, (c_int, String)> {
+    if support_kinds.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: Caller guarantees `support_kinds` points to `d_theta` readable `i32`s.
+    let kinds = unsafe { std::slice::from_raw_parts(support_kinds, d_theta) };
+    let needs_lo = kinds.iter().any(|&k| k == 1 || k == 2);
+    let needs_hi = kinds.iter().any(|&k| k == 1 || k == 3);
+    if needs_lo && support_lo.is_null() {
+        return Err((
+            NUMENOMICS_ERR_NULL_POINTER,
+            "support_lo is null when Bounded or LowerBounded support kind is specified".to_owned(),
+        ));
+    }
+    if needs_hi && support_hi.is_null() {
+        return Err((
+            NUMENOMICS_ERR_NULL_POINTER,
+            "support_hi is null when Bounded or UpperBounded support kind is specified".to_owned(),
+        ));
+    }
+    let lo_slice = if needs_lo {
+        // SAFETY: Caller guarantees `support_lo` points to `d_theta` readable `f64`s.
+        unsafe { std::slice::from_raw_parts(support_lo, d_theta) }
+    } else {
+        &[]
+    };
+    let hi_slice = if needs_hi {
+        // SAFETY: Caller guarantees `support_hi` points to `d_theta` readable `f64`s.
+        unsafe { std::slice::from_raw_parts(support_hi, d_theta) }
+    } else {
+        &[]
+    };
+    let mut supports = Vec::with_capacity(d_theta);
+    for (j, &kind) in kinds.iter().enumerate() {
+        let s = match kind {
+            0 => ParamSupport::Unbounded,
+            1 => ParamSupport::Bounded {
+                lo: lo_slice[j],
+                hi: hi_slice[j],
+            },
+            2 => ParamSupport::LowerBounded { lo: lo_slice[j] },
+            3 => ParamSupport::UpperBounded { hi: hi_slice[j] },
+            other => {
+                return Err((
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    format!("unknown support kind {other} at coordinate {j} (expected 0..=3)"),
+                ));
+            }
+        };
+        supports.push(s);
+    }
+    Ok(Some(supports))
+}
+
+/// Parse optional `config_json` C string into [`PrismConfig`], applying `seed` unless
+/// explicitly overridden inside `config_json`.
+///
+/// # Safety
+/// If `config_json` is non-null, it must be a valid NUL-terminated UTF-8 C string.
+unsafe fn parse_prism_config(
+    config_json: *const c_char,
+    seed: u64,
+) -> Result<PrismConfig, (c_int, String)> {
+    if config_json.is_null() {
+        return Ok(PrismConfig {
+            seed,
+            ..PrismConfig::default()
+        });
+    }
+    // SAFETY: Caller guarantees `config_json` is a valid NUL-terminated C string.
+    let s = unsafe { CStr::from_ptr(config_json) }
+        .to_str()
+        .map_err(|e| (NUMENOMICS_ERR_INVALID_ARG, e.to_string()))?;
+    let val: serde_json::Value =
+        serde_json::from_str(s).map_err(|e| (NUMENOMICS_ERR_INVALID_ARG, e.to_string()))?;
+    let has_seed = val.get("seed").is_some();
+    let mut cfg: PrismConfig =
+        serde_json::from_value(val).map_err(|e| (NUMENOMICS_ERR_INVALID_ARG, e.to_string()))?;
+    if !has_seed {
+        cfg.seed = seed;
+    }
+    Ok(cfg)
+}
+
+/// Fit a [`PrismArtifact`] on dense observations `train_y [n_train, d_y]` and parameters
+/// `train_theta [n_train, d_theta]` with optional coordinate support bounds and JSON config.
+///
+/// Caller owns `*out_model` and must free it with [`numenomics_prism_free`].
+/// If `out_summary_json` is non-null, receives a NUL-terminated JSON summary (caller frees
+/// via [`numenomics_string_free`]).
+///
+/// # Safety
+/// - `train_y` must point to `n_train * d_y` readable `double`s.
+/// - `train_theta` must point to `n_train * d_theta` readable `double`s.
+/// - `support_kinds`, if non-null, must point to `d_theta` readable `int32_t`s (`0=Unbounded`,
+///   `1=Bounded`, `2=LowerBounded`, `3=UpperBounded`); `support_lo` / `support_hi` must point to
+///   `d_theta` readable `double`s whenever referenced.
+/// - `config_json`, if non-null, must be a valid NUL-terminated UTF-8 C string.
+/// - `out_model` must be a valid non-null writable pointer.
+/// - `out_summary_json` and `out_err`, if non-null, must be valid writable pointers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_prism_fit_dense(
+    train_y: *const f64,
+    n_train: usize,
+    d_y: usize,
+    train_theta: *const f64,
+    d_theta: usize,
+    support_kinds: *const i32,
+    support_lo: *const f64,
+    support_hi: *const f64,
+    config_json: *const c_char,
+    seed: u64,
+    out_model: *mut *mut NumenomicsPrismModel,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_model.is_null() {
+            // SAFETY: `out_model` is non-null.
+            unsafe {
+                *out_model = ptr::null_mut();
+            }
+        }
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+        if train_y.is_null() || train_theta.is_null() || out_model.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_prism_fit_dense",
+            );
+        }
+        let Some(train_y_len) = n_train.checked_mul(d_y) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_train * d_y overflow",
+            );
+        };
+        let Some(train_th_len) = n_train.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_train * d_theta overflow",
+            );
+        };
+        // SAFETY: Caller guarantees `train_y` and `train_theta` are valid readable slices.
+        let train_y_slice = unsafe { std::slice::from_raw_parts(train_y, train_y_len) };
+        // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
+        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
+
+        // SAFETY: Caller satisfies `support_*` pointer preconditions.
+        let supports =
+            match unsafe { parse_prism_supports(support_kinds, support_lo, support_hi, d_theta) } {
+                Ok(s) => s,
+                Err((code, msg)) => return write_error(out_err, code, msg),
+            };
+        // SAFETY: Caller satisfies `config_json` precondition.
+        let cfg = match unsafe { parse_prism_config(config_json, seed) } {
+            Ok(c) => c,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        let artifact = match Prism::fit_dense(
+            train_y_slice,
+            n_train,
+            d_y,
+            train_th_slice,
+            d_theta,
+            supports,
+            &cfg,
+        ) {
+            Ok(a) => a,
+            Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+        };
+
+        if !out_summary_json.is_null() {
+            let status = write_json_cstring(artifact.summary(), out_summary_json, out_err);
+            if status != NUMENOMICS_OK {
+                return status;
+            }
+        }
+
+        let handle = Box::new(NumenomicsPrismModel { artifact });
+        // SAFETY: `out_model` is non-null and writable.
+        unsafe {
+            *out_model = Box::into_raw(handle);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_prism_fit_dense",
+        )
+    })
+}
+
+/// Fit a [`PrismArtifact`] with `ExchangeableSet` (`schema_kind == 1`) or `Sequence1D`
+/// (`schema_kind == 2`) on CSR-packed ragged observations (`set_offsets` of length `n_train + 1`).
+///
+/// # Safety
+/// - `set_offsets` must point to `n_train + 1` readable `size_t` values (`set_offsets[n_train]`
+///   total items).
+/// - `items_flat` must point to `set_offsets[n_train] * item_dim` readable `double`s.
+/// - `train_theta` must point to `n_train * d_theta` readable `double`s.
+/// - `support_*`, `config_json`, `out_model`, `out_summary_json`, and `out_err` follow the
+///   same safety contracts as [`numenomics_prism_fit_dense`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_prism_fit_sets(
+    schema_kind: i32,
+    items_flat: *const f64,
+    set_offsets: *const usize,
+    n_train: usize,
+    item_dim: usize,
+    train_theta: *const f64,
+    d_theta: usize,
+    support_kinds: *const i32,
+    support_lo: *const f64,
+    support_hi: *const f64,
+    config_json: *const c_char,
+    seed: u64,
+    out_model: *mut *mut NumenomicsPrismModel,
+    out_summary_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_model.is_null() {
+            // SAFETY: `out_model` is non-null.
+            unsafe {
+                *out_model = ptr::null_mut();
+            }
+        }
+        if !out_summary_json.is_null() {
+            // SAFETY: `out_summary_json` is non-null.
+            unsafe {
+                *out_summary_json = ptr::null_mut();
+            }
+        }
+        if items_flat.is_null()
+            || set_offsets.is_null()
+            || train_theta.is_null()
+            || out_model.is_null()
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_prism_fit_sets",
+            );
+        }
+        let schema = match schema_kind {
+            1 => ObservationSchema::ExchangeableSet { item_dim },
+            2 => ObservationSchema::Sequence1D { channels: item_dim },
+            other => {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    format!(
+                        "invalid schema_kind {other} in numenomics_prism_fit_sets (expected 1=ExchangeableSet or 2=Sequence1D)"
+                    ),
+                );
+            }
+        };
+        let Some(offsets_len) = n_train.checked_add(1) else {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_train + 1 overflow");
+        };
+        // SAFETY: Caller guarantees `set_offsets` points to `n_train + 1` readable `usize`s.
+        let offsets_slice = unsafe { std::slice::from_raw_parts(set_offsets, offsets_len) };
+        let total_items = offsets_slice[n_train];
+        let Some(flat_len) = total_items.checked_mul(item_dim) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "total_items * item_dim overflow",
+            );
+        };
+        let Some(train_th_len) = n_train.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_train * d_theta overflow",
+            );
+        };
+        // SAFETY: Caller guarantees `items_flat` points to `flat_len` readable `f64`s.
+        let flat_slice = unsafe { std::slice::from_raw_parts(items_flat, flat_len) };
+        // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
+        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
+
+        // SAFETY: Caller satisfies `support_*` pointer preconditions.
+        let supports =
+            match unsafe { parse_prism_supports(support_kinds, support_lo, support_hi, d_theta) } {
+                Ok(s) => s,
+                Err((code, msg)) => return write_error(out_err, code, msg),
+            };
+        // SAFETY: Caller satisfies `config_json` precondition.
+        let cfg = match unsafe { parse_prism_config(config_json, seed) } {
+            Ok(c) => c,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        let artifact = match Prism::fit_ragged(
+            schema,
+            flat_slice,
+            offsets_slice,
+            train_th_slice,
+            d_theta,
+            supports,
+            &cfg,
+        ) {
+            Ok(a) => a,
+            Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+        };
+
+        if !out_summary_json.is_null() {
+            let status = write_json_cstring(artifact.summary(), out_summary_json, out_err);
+            if status != NUMENOMICS_OK {
+                return status;
+            }
+        }
+
+        let handle = Box::new(NumenomicsPrismModel { artifact });
+        // SAFETY: `out_model` is non-null and writable.
+        unsafe {
+            *out_model = Box::into_raw(handle);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_prism_fit_sets",
+        )
+    })
+}
+
+/// Sample `n_samples_per_eval` posterior draws for each of `n_eval` dense observations
+/// `eval_y [n_eval, d_y]` from a frozen [`NumenomicsPrismModel`].
+///
+/// # Safety
+/// - `model` must be a valid non-null handle returned by Prism fit/deserialization and not freed.
+/// - `eval_y` must point to `n_eval * d_y` readable `double`s (when `n_eval > 0`).
+/// - `out_samples` must point to `n_eval * n_samples_per_eval * d_theta` writable `double`s
+///   (when `n_eval > 0 && n_samples_per_eval > 0`).
+/// - `out_log_q`, if non-null, must point to `n_eval * n_samples_per_eval` writable `double`s.
+/// - `out_ood_score`, if non-null, must point to `n_eval` writable `double`s.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_prism_sample_dense(
+    model: *const NumenomicsPrismModel,
+    eval_y: *const f64,
+    n_eval: usize,
+    n_samples_per_eval: usize,
+    seed: u64,
+    out_samples: *mut f64,
+    out_log_q: *mut f64,
+    out_ood_score: *mut f64,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if model.is_null()
+            || (n_eval > 0 && eval_y.is_null())
+            || (n_eval > 0 && n_samples_per_eval > 0 && out_samples.is_null())
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_prism_sample_dense",
+            );
+        }
+        if n_eval == 0 {
+            return NUMENOMICS_OK;
+        }
+        // SAFETY: `model` is non-null and points to a live `NumenomicsPrismModel`.
+        let handle = unsafe { &*model };
+        let ObservationSchema::DenseVector { dim: d_y } = *handle.artifact.schema() else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "numenomics_prism_sample_dense called on non-DenseVector Prism model",
+            );
+        };
+        let Some(eval_y_len) = n_eval.checked_mul(d_y) else {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval * d_y overflow");
+        };
+        let Some(total_draws) = n_eval.checked_mul(n_samples_per_eval) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_eval * n_samples_per_eval overflow",
+            );
+        };
+        let Some(out_samples_len) = total_draws.checked_mul(handle.artifact.dim()) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "out_samples length overflow",
+            );
+        };
+
+        // SAFETY: Caller guarantees `eval_y` points to `eval_y_len` readable `f64`s.
+        let eval_y_slice = unsafe { std::slice::from_raw_parts(eval_y, eval_y_len) };
+        let (samples, log_q, ood) =
+            match handle
+                .artifact
+                .sample_dense_batch(eval_y_slice, n_eval, n_samples_per_eval, seed)
+            {
+                Ok(t) => t,
+                Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+            };
+
+        if total_draws > 0 {
+            // SAFETY: `out_samples` is non-null with capacity `out_samples_len`.
+            unsafe {
+                ptr::copy_nonoverlapping(samples.as_ptr(), out_samples, out_samples_len);
+            }
+            if !out_log_q.is_null() {
+                // SAFETY: `out_log_q` is non-null with capacity `total_draws`.
+                unsafe {
+                    ptr::copy_nonoverlapping(log_q.as_ptr(), out_log_q, total_draws);
+                }
+            }
+        }
+        if !out_ood_score.is_null() {
+            // SAFETY: `out_ood_score` is non-null with capacity `n_eval`.
+            unsafe {
+                ptr::copy_nonoverlapping(ood.as_ptr(), out_ood_score, n_eval);
+            }
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_prism_sample_dense",
+        )
+    })
+}
+
+/// Sample `n_samples_per_eval` posterior draws for each of `n_eval` CSR-packed ragged
+/// (`ExchangeableSet` / `Sequence1D`) observations from a frozen [`NumenomicsPrismModel`].
+///
+/// # Safety
+/// - `model` must be a valid non-null handle and not yet freed.
+/// - `set_offsets` must point to `n_eval + 1` readable `size_t` values (when `n_eval > 0`).
+/// - `items_flat` must point to `set_offsets[n_eval] * item_dim` readable `double`s.
+/// - `out_samples`, `out_log_q`, and `out_ood_score` follow the same contracts as
+///   [`numenomics_prism_sample_dense`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_prism_sample_sets(
+    model: *const NumenomicsPrismModel,
+    items_flat: *const f64,
+    set_offsets: *const usize,
+    n_eval: usize,
+    n_samples_per_eval: usize,
+    seed: u64,
+    out_samples: *mut f64,
+    out_log_q: *mut f64,
+    out_ood_score: *mut f64,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if model.is_null()
+            || (n_eval > 0 && (items_flat.is_null() || set_offsets.is_null()))
+            || (n_eval > 0 && n_samples_per_eval > 0 && out_samples.is_null())
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_prism_sample_sets",
+            );
+        }
+        if n_eval == 0 {
+            return NUMENOMICS_OK;
+        }
+        // SAFETY: `model` is non-null and points to a live `NumenomicsPrismModel`.
+        let handle = unsafe { &*model };
+        if matches!(
+            handle.artifact.schema(),
+            ObservationSchema::DenseVector { .. }
+        ) {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "numenomics_prism_sample_sets called on DenseVector Prism model",
+            );
+        }
+        let elem_dim = handle.artifact.schema().elem_dim();
+        let Some(offsets_len) = n_eval.checked_add(1) else {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval + 1 overflow");
+        };
+        // SAFETY: Caller guarantees `set_offsets` points to `n_eval + 1` readable `usize`s.
+        let offsets_slice = unsafe { std::slice::from_raw_parts(set_offsets, offsets_len) };
+        let Some(flat_len) = offsets_slice[n_eval].checked_mul(elem_dim) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "total_items * elem_dim overflow",
+            );
+        };
+        let Some(total_draws) = n_eval.checked_mul(n_samples_per_eval) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_eval * n_samples_per_eval overflow",
+            );
+        };
+        let Some(out_samples_len) = total_draws.checked_mul(handle.artifact.dim()) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "out_samples length overflow",
+            );
+        };
+        // SAFETY: Caller guarantees `items_flat` points to `flat_len` readable `f64`s.
+        let flat_slice = unsafe { std::slice::from_raw_parts(items_flat, flat_len) };
+        let (samples, log_q, ood) = match handle.artifact.sample_ragged_batch(
+            flat_slice,
+            offsets_slice,
+            n_eval,
+            n_samples_per_eval,
+            seed,
+        ) {
+            Ok(t) => t,
+            Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+        };
+
+        if total_draws > 0 {
+            // SAFETY: `out_samples` is non-null with capacity `out_samples_len`.
+            unsafe {
+                ptr::copy_nonoverlapping(samples.as_ptr(), out_samples, out_samples_len);
+            }
+            if !out_log_q.is_null() {
+                // SAFETY: `out_log_q` is non-null with capacity `total_draws`.
+                unsafe {
+                    ptr::copy_nonoverlapping(log_q.as_ptr(), out_log_q, total_draws);
+                }
+            }
+        }
+        if !out_ood_score.is_null() {
+            // SAFETY: `out_ood_score` is non-null with capacity `n_eval`.
+            unsafe {
+                ptr::copy_nonoverlapping(ood.as_ptr(), out_ood_score, n_eval);
+            }
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_prism_sample_sets",
+        )
+    })
+}
+
+/// Evaluate exact normalized `log q(theta | y)` at caller-supplied `eval_theta`
+/// `[n_eval, n_points_per_eval, d_theta]` for dense observations `eval_y [n_eval, d_y]`.
+///
+/// # Safety
+/// - `model` must be a valid non-null handle and not yet freed.
+/// - `eval_y` must point to `n_eval * d_y` readable `double`s.
+/// - `eval_theta` must point to `n_eval * n_points_per_eval * d_theta` readable `double`s.
+/// - `out_log_q` must point to `n_eval * n_points_per_eval` writable `double`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_prism_log_prob_dense(
+    model: *const NumenomicsPrismModel,
+    eval_y: *const f64,
+    n_eval: usize,
+    eval_theta: *const f64,
+    n_points_per_eval: usize,
+    out_log_q: *mut f64,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if model.is_null()
+            || (n_eval > 0 && eval_y.is_null())
+            || (n_eval > 0
+                && n_points_per_eval > 0
+                && (eval_theta.is_null() || out_log_q.is_null()))
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_prism_log_prob_dense",
+            );
+        }
+        if n_eval == 0 || n_points_per_eval == 0 {
+            return NUMENOMICS_OK;
+        }
+        // SAFETY: `model` is non-null and points to a live `NumenomicsPrismModel`.
+        let handle = unsafe { &*model };
+        let ObservationSchema::DenseVector { dim: d_y } = *handle.artifact.schema() else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "numenomics_prism_log_prob_dense called on non-DenseVector Prism model",
+            );
+        };
+        let Some(eval_y_len) = n_eval.checked_mul(d_y) else {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval * d_y overflow");
+        };
+        let Some(total_pts) = n_eval.checked_mul(n_points_per_eval) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_eval * n_points_per_eval overflow",
+            );
+        };
+        let Some(eval_th_len) = total_pts.checked_mul(handle.artifact.dim()) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "eval_theta length overflow",
+            );
+        };
+        // SAFETY: Caller guarantees `eval_y` and `eval_theta` are valid readable slices.
+        let eval_y_slice = unsafe { std::slice::from_raw_parts(eval_y, eval_y_len) };
+        // SAFETY: Caller guarantees `eval_theta` points to `eval_th_len` readable `f64`s.
+        let eval_th_slice = unsafe { std::slice::from_raw_parts(eval_theta, eval_th_len) };
+
+        let log_q = match handle.artifact.log_prob_dense_batch(
+            eval_y_slice,
+            n_eval,
+            eval_th_slice,
+            n_points_per_eval,
+        ) {
+            Ok(v) => v,
+            Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+        };
+        // SAFETY: `out_log_q` is non-null with capacity `total_pts`.
+        unsafe {
+            ptr::copy_nonoverlapping(log_q.as_ptr(), out_log_q, total_pts);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_prism_log_prob_dense",
+        )
+    })
+}
+
+/// Evaluate exact normalized `log q(theta | y)` at caller-supplied `eval_theta`
+/// `[n_eval, n_points_per_eval, d_theta]` for CSR-packed ragged observations.
+///
+/// # Safety
+/// - `model` must be a valid non-null handle and not yet freed.
+/// - `set_offsets` must point to `n_eval + 1` readable `size_t` values.
+/// - `items_flat` must point to `set_offsets[n_eval] * item_dim` readable `double`s.
+/// - `eval_theta` must point to `n_eval * n_points_per_eval * d_theta` readable `double`s.
+/// - `out_log_q` must point to `n_eval * n_points_per_eval` writable `double`s.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_prism_log_prob_sets(
+    model: *const NumenomicsPrismModel,
+    items_flat: *const f64,
+    set_offsets: *const usize,
+    n_eval: usize,
+    eval_theta: *const f64,
+    n_points_per_eval: usize,
+    out_log_q: *mut f64,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if model.is_null()
+            || (n_eval > 0 && (items_flat.is_null() || set_offsets.is_null()))
+            || (n_eval > 0
+                && n_points_per_eval > 0
+                && (eval_theta.is_null() || out_log_q.is_null()))
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required input or output pointer is null in numenomics_prism_log_prob_sets",
+            );
+        }
+        if n_eval == 0 || n_points_per_eval == 0 {
+            return NUMENOMICS_OK;
+        }
+        // SAFETY: `model` is non-null and points to a live `NumenomicsPrismModel`.
+        let handle = unsafe { &*model };
+        if matches!(
+            handle.artifact.schema(),
+            ObservationSchema::DenseVector { .. }
+        ) {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "numenomics_prism_log_prob_sets called on DenseVector Prism model",
+            );
+        }
+        let elem_dim = handle.artifact.schema().elem_dim();
+        let Some(offsets_len) = n_eval.checked_add(1) else {
+            return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval + 1 overflow");
+        };
+        // SAFETY: Caller guarantees `set_offsets` points to `n_eval + 1` readable `usize`s.
+        let offsets_slice = unsafe { std::slice::from_raw_parts(set_offsets, offsets_len) };
+        let Some(flat_len) = offsets_slice[n_eval].checked_mul(elem_dim) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "total_items * elem_dim overflow",
+            );
+        };
+        let Some(total_pts) = n_eval.checked_mul(n_points_per_eval) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_eval * n_points_per_eval overflow",
+            );
+        };
+        let Some(eval_th_len) = total_pts.checked_mul(handle.artifact.dim()) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "eval_theta length overflow",
+            );
+        };
+        // SAFETY: Caller guarantees `items_flat` points to `flat_len` readable `f64`s.
+        let flat_slice = unsafe { std::slice::from_raw_parts(items_flat, flat_len) };
+        // SAFETY: Caller guarantees `eval_theta` points to `eval_th_len` readable `f64`s.
+        let eval_th_slice = unsafe { std::slice::from_raw_parts(eval_theta, eval_th_len) };
+
+        let log_q = match handle.artifact.log_prob_ragged_batch(
+            flat_slice,
+            offsets_slice,
+            n_eval,
+            eval_th_slice,
+            n_points_per_eval,
+        ) {
+            Ok(v) => v,
+            Err(e) => return write_error(out_err, sbi_error_code(&e), e.to_string()),
+        };
+        // SAFETY: `out_log_q` is non-null with capacity `total_pts`.
+        unsafe {
+            ptr::copy_nonoverlapping(log_q.as_ptr(), out_log_q, total_pts);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_prism_log_prob_sets",
+        )
+    })
+}
+
+/// Serialize a frozen [`NumenomicsPrismModel`] to a NUL-terminated JSON string.
+/// Caller frees `*out_json` via [`numenomics_string_free`].
+///
+/// # Safety
+/// - `model` must be a valid non-null handle and not yet freed.
+/// - `out_json` must be a valid non-null writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_prism_to_json(
+    model: *const NumenomicsPrismModel,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_json.is_null() {
+            // SAFETY: `out_json` is non-null.
+            unsafe {
+                *out_json = ptr::null_mut();
+            }
+        }
+        if model.is_null() || out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required pointer is null in numenomics_prism_to_json",
+            );
+        }
+        // SAFETY: `model` is non-null and points to a live `NumenomicsPrismModel`.
+        let handle = unsafe { &*model };
+        write_json_cstring(&handle.artifact, out_json, out_err)
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_prism_to_json",
+        )
+    })
+}
+
+/// Deserialize a [`NumenomicsPrismModel`] from a NUL-terminated JSON string produced by
+/// [`numenomics_prism_to_json`]. Caller owns `*out_model` and must free via
+/// [`numenomics_prism_free`].
+///
+/// # Safety
+/// - `json` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `out_model` must be a valid non-null writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_prism_from_json(
+    json: *const c_char,
+    out_model: *mut *mut NumenomicsPrismModel,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if !out_model.is_null() {
+            // SAFETY: `out_model` is non-null.
+            unsafe {
+                *out_model = ptr::null_mut();
+            }
+        }
+        if json.is_null() || out_model.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required pointer is null in numenomics_prism_from_json",
+            );
+        }
+        // SAFETY: Caller guarantees `json` is a valid NUL-terminated C string.
+        let s = match unsafe { CStr::from_ptr(json) }.to_str() {
+            Ok(s) => s,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let artifact: PrismArtifact = match serde_json::from_str(s) {
+            Ok(a) => a,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let handle = Box::new(NumenomicsPrismModel { artifact });
+        // SAFETY: `out_model` is non-null and writable.
+        unsafe {
+            *out_model = Box::into_raw(handle);
+        }
+        NUMENOMICS_OK
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_prism_from_json",
+        )
+    })
+}
+
+/// Free a [`NumenomicsPrismModel`] handle. Passing null is a safe no-op.
+///
+/// # Safety
+/// `model` must be null or a valid handle returned by Prism fit/deserialization and not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_prism_free(model: *mut NumenomicsPrismModel) {
+    if !model.is_null() {
+        // SAFETY: `model` was allocated via `Box::into_raw`.
+        unsafe {
+            drop(Box::from_raw(model));
+        }
+    }
 }

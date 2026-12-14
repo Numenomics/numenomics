@@ -2983,3 +2983,268 @@ int main(void) {
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn prism_ffi_dense_sets_log_prob_and_json_roundtrip() {
+    use numenomics_ffi::{
+        NUMENOMICS_OK, NumenomicsError, NumenomicsPrismModel, numenomics_error_free,
+        numenomics_prism_fit_dense, numenomics_prism_fit_sets, numenomics_prism_free,
+        numenomics_prism_from_json, numenomics_prism_log_prob_dense,
+        numenomics_prism_log_prob_sets, numenomics_prism_sample_dense,
+        numenomics_prism_sample_sets, numenomics_prism_to_json, numenomics_string_free,
+    };
+
+    let cfg_json = CString::new(
+        r#"{"max_epochs":12,"hidden_dim":16,"batch_size":32,"mdn_components":3,"flow_blocks":2,"cm_charts":2,"cm_residual_blocks":1}"#,
+    )
+    .expect("cfg cstr");
+
+    // ------------------------------------------------------------------------
+    // 1. Dense fit (with bounded + lower-bounded supports), sample, log_prob, JSON round-trip
+    // ------------------------------------------------------------------------
+    let n_train = 96_usize;
+    let d_y = 2_usize;
+    let d_theta = 2_usize;
+    let mut train_y = Vec::with_capacity(n_train * d_y);
+    let mut train_theta = Vec::with_capacity(n_train * d_theta);
+    let mut state = 0x1234_5678_9ABC_DEF0_u64;
+    let mut next_u01 = || -> f64 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        ((state >> 11) as f64) / ((1_u64 << 53) as f64)
+    };
+    for _ in 0..n_train {
+        let t0 = 0.05 + 0.90 * next_u01(); // Bounded (0, 1)
+        let t1 = 0.2 + 2.0 * next_u01(); // LowerBounded (0, +inf)
+        train_theta.push(t0);
+        train_theta.push(t1);
+        train_y.push(t0 + 0.1 * (next_u01() - 0.5));
+        train_y.push(t1 + 0.2 * (next_u01() - 0.5));
+    }
+
+    let support_kinds = [1_i32, 2_i32]; // Bounded, LowerBounded
+    let support_lo = [0.0_f64, 0.0_f64];
+    let support_hi = [1.0_f64, 0.0_f64];
+
+    let mut model: *mut NumenomicsPrismModel = ptr::null_mut();
+    let mut summary_json: *mut c_char = ptr::null_mut();
+    let mut err: *mut NumenomicsError = ptr::null_mut();
+
+    // SAFETY: All buffers match passed lengths and out pointers are valid.
+    let rc = unsafe {
+        numenomics_prism_fit_dense(
+            train_y.as_ptr(),
+            n_train,
+            d_y,
+            train_theta.as_ptr(),
+            d_theta,
+            support_kinds.as_ptr(),
+            support_lo.as_ptr(),
+            support_hi.as_ptr(),
+            cfg_json.as_ptr(),
+            42,
+            &raw mut model,
+            &raw mut summary_json,
+            &raw mut err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    assert!(!model.is_null());
+    assert!(!summary_json.is_null());
+    assert!(err.is_null());
+    // SAFETY: `summary_json` is a valid C string returned by FFI.
+    let sum_str = unsafe { CStr::from_ptr(summary_json) }
+        .to_str()
+        .expect("utf8");
+    assert!(sum_str.contains("cal_energy_score"));
+    // SAFETY: Free C string returned by FFI.
+    unsafe { numenomics_string_free(summary_json) };
+
+    // Sample 2 eval observations x 16 draws each.
+    let eval_y = [0.4_f64, 1.1, 0.75, 1.8];
+    let n_eval = 2_usize;
+    let n_samples = 16_usize;
+    let mut out_samples = vec![0.0_f64; n_eval * n_samples * d_theta];
+    let mut out_log_q = vec![0.0_f64; n_eval * n_samples];
+    let mut out_ood = vec![0.0_f64; n_eval];
+
+    // SAFETY: Model is live and output buffers have exact required capacities.
+    let rc = unsafe {
+        numenomics_prism_sample_dense(
+            model,
+            eval_y.as_ptr(),
+            n_eval,
+            n_samples,
+            101,
+            out_samples.as_mut_ptr(),
+            out_log_q.as_mut_ptr(),
+            out_ood.as_mut_ptr(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    for i in 0..(n_eval * n_samples) {
+        let th0 = out_samples[i * d_theta];
+        let th1 = out_samples[i * d_theta + 1];
+        assert!(th0 > 0.0 && th0 < 1.0, "th0 out of (0,1): {th0}");
+        assert!(th1 > 0.0, "th1 out of (0,inf): {th1}");
+        assert!(out_log_q[i].is_finite());
+    }
+    assert!(out_ood.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+    // Score the exact same sampled points via log_prob_dense -> must match out_log_q!
+    let mut out_lp_check = vec![0.0_f64; n_eval * n_samples];
+    // SAFETY: Buffers have exact capacities.
+    let rc = unsafe {
+        numenomics_prism_log_prob_dense(
+            model,
+            eval_y.as_ptr(),
+            n_eval,
+            out_samples.as_ptr(),
+            n_samples,
+            out_lp_check.as_mut_ptr(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    for i in 0..(n_eval * n_samples) {
+        assert!(
+            (out_log_q[i] - out_lp_check[i]).abs() < 1e-10,
+            "log_prob mismatch at {i}: {} vs {}",
+            out_log_q[i],
+            out_lp_check[i]
+        );
+    }
+
+    // JSON serialization round-trip preserves exact log_prob.
+    let mut model_json: *mut c_char = ptr::null_mut();
+    // SAFETY: `model` is live.
+    let rc = unsafe { numenomics_prism_to_json(model, &raw mut model_json, &raw mut err) };
+    assert_eq!(rc, NUMENOMICS_OK);
+    assert!(!model_json.is_null());
+
+    let mut model_rt: *mut NumenomicsPrismModel = ptr::null_mut();
+    // SAFETY: `model_json` is a valid C string returned by `numenomics_prism_to_json`.
+    let rc = unsafe { numenomics_prism_from_json(model_json, &raw mut model_rt, &raw mut err) };
+    assert_eq!(rc, NUMENOMICS_OK);
+    assert!(!model_rt.is_null());
+
+    let mut out_lp_rt = vec![0.0_f64; n_eval * n_samples];
+    // SAFETY: `model_rt` is live.
+    let rc = unsafe {
+        numenomics_prism_log_prob_dense(
+            model_rt,
+            eval_y.as_ptr(),
+            n_eval,
+            out_samples.as_ptr(),
+            n_samples,
+            out_lp_rt.as_mut_ptr(),
+            &raw mut err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    for i in 0..(n_eval * n_samples) {
+        assert!((out_log_q[i] - out_lp_rt[i]).abs() < 1e-12);
+    }
+
+    // SAFETY: Free handles and JSON string.
+    unsafe {
+        numenomics_string_free(model_json);
+        numenomics_prism_free(model_rt);
+        numenomics_prism_free(model);
+        numenomics_error_free(err);
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. Ragged ExchangeableSet fit, sample_sets, log_prob_sets
+    // ------------------------------------------------------------------------
+    let n_sets = 64_usize;
+    let item_dim = 2_usize;
+    let mut items_flat = Vec::new();
+    let mut offsets = vec![0_usize];
+    let mut set_thetas = Vec::with_capacity(n_sets);
+    for i in 0..n_sets {
+        let mu = -1.0 + 2.0 * next_u01();
+        set_thetas.push(mu);
+        let k = 3 + (i % 3);
+        for _ in 0..k {
+            items_flat.push(mu + 0.3 * (next_u01() - 0.5));
+            items_flat.push(-mu + 0.3 * (next_u01() - 0.5));
+        }
+        offsets.push(offsets.last().copied().unwrap_or(0) + k);
+    }
+
+    let mut set_model: *mut NumenomicsPrismModel = ptr::null_mut();
+    let mut set_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: CSR buffers match passed dimensions.
+    let rc = unsafe {
+        numenomics_prism_fit_sets(
+            1, // ExchangeableSet
+            items_flat.as_ptr(),
+            offsets.as_ptr(),
+            n_sets,
+            item_dim,
+            set_thetas.as_ptr(),
+            1,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            cfg_json.as_ptr(),
+            77,
+            &raw mut set_model,
+            ptr::null_mut(),
+            &raw mut set_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    assert!(!set_model.is_null());
+
+    let eval_items = [0.2_f64, -0.2, 0.3, -0.3, 0.1, -0.1, -0.5, 0.5, -0.4, 0.4];
+    let eval_offsets = [0_usize, 3, 5];
+    let mut set_samples = vec![0.0_f64; 2 * 8];
+    let mut set_lqs = vec![0.0_f64; 2 * 8];
+    let mut set_ood = vec![0.0_f64; 2];
+    // SAFETY: Live model and properly sized buffers.
+    let rc = unsafe {
+        numenomics_prism_sample_sets(
+            set_model,
+            eval_items.as_ptr(),
+            eval_offsets.as_ptr(),
+            2,
+            8,
+            99,
+            set_samples.as_mut_ptr(),
+            set_lqs.as_mut_ptr(),
+            set_ood.as_mut_ptr(),
+            &raw mut set_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+
+    let mut set_lqs_check = vec![0.0_f64; 2 * 8];
+    // SAFETY: Live model and properly sized buffers.
+    let rc = unsafe {
+        numenomics_prism_log_prob_sets(
+            set_model,
+            eval_items.as_ptr(),
+            eval_offsets.as_ptr(),
+            2,
+            set_samples.as_ptr(),
+            8,
+            set_lqs_check.as_mut_ptr(),
+            &raw mut set_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    for i in 0..16 {
+        assert!((set_lqs[i] - set_lqs_check[i]).abs() < 1e-10);
+    }
+
+    // SAFETY: Free handle and error pointer.
+    unsafe {
+        numenomics_prism_free(set_model);
+        numenomics_error_free(set_err);
+    }
+}
