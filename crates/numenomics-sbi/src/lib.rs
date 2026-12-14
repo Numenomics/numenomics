@@ -17,8 +17,14 @@
 //!   control-variate training + Neyman allocation, coupled prior-free likelihood-ratio head
 //!   $r_\omega(y, \theta)$ (`NRE`) for zero-retrain prior shift, online OOD detection, and
 //!   local active sequential refinement (`TSNPE`).
-//! - [`pfn`]: [`DeFinettiEpistemicPFN`] for joint response prediction, analytic
-//!   bank conditioning, dyadic scoring and finite-event certificates.
+//! - [`pfn`] fits [`DeFinettiEpistemicPFN`] to whole response blocks. Context-only
+//!   discovery averages linear regressions, stationary and polynomial Gaussian
+//!   processes, Student-t noise scales and eligible AR(1) models by evidence.
+//!   [`JointPrediction::table`] exposes dyadic tickets for sampling and scoring.
+//!   [`JointPrediction::continuous_law`] supplies a joint Gaussian/Student mixture
+//!   for continuous responses in analytic and learned modes. The MIR/Lean proof
+//!   boundary covers discrete scalar kernels. Floating-point inference and the
+//!   continuous law are outside it.
 //! - [`prism`]: **Prism** amortized & simulation-based inference engine combining exact $C^2$
 //!   support bijections, structure-aware observation encoders, chart-mixture neural spline
 //!   flows (`CM-RQS`), local-bank shrinkage KDE, monotone EM log-score stacking, split-conformal

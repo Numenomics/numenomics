@@ -1,8 +1,8 @@
 //! Context-only conjugate updates, fixed working regressions and signed nodes.
 use super::{
     BankCandidate, Context, ContinuousComponent, GATE_WIDTH, HEAD_WIDTH, Query, ResponseKind,
-    ResponseScale, Result, VisibleSpec, attention_keys, check_values, dimension, finite, invalid,
-    nn, numerical, numerics, positive, size,
+    ResponseScale, Result, VisibleSpec, attention_keys, check_values, dimension, finite,
+    gp::Column, invalid, nn, numerical, numerics, positive, size,
 };
 use faer::{
     Mat, Side,
@@ -175,6 +175,53 @@ impl Prior {
     }
 }
 
+pub(super) fn prior_factor(s: &VisibleSpec) -> Result<Mat<f64>> {
+    let h = BankCandidate {
+        prior_weight: 1.,
+        ..BankCandidate::default()
+    };
+    Ok(Prior::new(s, &h)?.lower)
+}
+
+/// Relative Student scale. Context and arbitrary future rows go through
+/// exactly the same map, including the precision normalization in evidence.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct NoiseScale {
+    log_base: f64,
+    shape: Option<(Column, f64, f64)>,
+}
+
+impl NoiseScale {
+    pub(super) fn bank(columns: &[Column]) -> Vec<Self> {
+        let mut scales = vec![];
+        for base in [0.35_f64, 1., 2.5] {
+            let log_base = base.ln();
+            scales.push(Self {
+                log_base,
+                shape: None,
+            });
+            for &column in columns.iter().take(8) {
+                for (b, d) in [(-0.8, 0.), (0.8, 0.), (-0.5, 0.4), (0., 0.4), (0.5, 0.4)] {
+                    scales.push(Self {
+                        log_base,
+                        shape: Some((column, b, d)),
+                    });
+                }
+            }
+        }
+        scales
+    }
+
+    fn precision(self, x: &[f64], weight: f64) -> f64 {
+        let mut log_scale = self.log_base;
+        if let Some((column, b, d)) = self.shape {
+            let z = 3. * (column.value(x) / 3.).tanh();
+            log_scale += b * z + d * (z * z - 1.);
+        }
+        weight * (-2. * log_scale).exp()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Row {
     x: Vec<f64>,
@@ -188,7 +235,7 @@ struct Row {
     innovation: f64,
 }
 
-fn context_rows(c: &Context, h: &BankCandidate, d: usize) -> Result<Vec<Row>> {
+fn context_rows(c: &Context, h: &BankCandidate, d: usize, noise: NoiseScale) -> Result<Vec<Row>> {
     let n = c.outcomes.len();
     dimension(n, h.context_features.len())?;
     if !h.context_rel_precision.is_empty() {
@@ -203,6 +250,7 @@ fn context_rows(c: &Context, h: &BankCandidate, d: usize) -> Result<Vec<Row>> {
             .copied()
             .unwrap_or(1.);
         validate_row(x, d, weight)?;
+        let weight = noise.precision(x, weight);
         rows.push(Row {
             x: x.clone(),
             y: c.outcomes[i],
@@ -331,6 +379,8 @@ pub struct BankPosterior {
     pub(super) candidate: BankCandidate,
     pub(super) states: usize,
     pub(super) student_nu: Option<f64>,
+    noise: NoiseScale,
+    raw_groups: bool,
     token: [f64; GATE_WIDTH],
 }
 
@@ -476,9 +526,11 @@ impl BankPosterior {
         h: BankCandidate,
         states: usize,
         scale: ResponseScale,
+        noise_scale: NoiseScale,
+        raw_groups: bool,
     ) -> Result<Self> {
         let prior = Prior::new(s, &h)?;
-        let mut rows = context_rows(c, &h, s.feature_dim)?;
+        let mut rows = context_rows(c, &h, s.feature_dim, noise_scale)?;
         let binary = s.response_kind == ResponseKind::Bernoulli;
         let (mean, lower, laplace) = if binary || s.student_nu.is_some() {
             let (mean, lower, evidence) = laplace_fit(&prior, &mut rows, s.student_nu)?;
@@ -576,6 +628,8 @@ impl BankPosterior {
             candidate: h,
             states,
             student_nu: s.student_nu,
+            noise: noise_scale,
+            raw_groups,
             token,
         })
     }
@@ -589,6 +643,11 @@ impl BankPosterior {
     /// # Errors
     /// Requires a valid feature row and positive future measurement precision.
     pub fn predictive(&self, x: &[f64], weight: f64) -> Result<AnalyticPrediction> {
+        dimension(self.mean.len(), x.len())?;
+        self.predictive_at(x, self.noise.precision(x, weight))
+    }
+
+    fn predictive_at(&self, x: &[f64], weight: f64) -> Result<AnalyticPrediction> {
         validate_row(x, self.mean.len(), weight)?;
         let whitened = whiten(&self.lower, x)?;
         let factor = 1. / weight + norm2(&whitened);
@@ -702,7 +761,8 @@ impl BankPosterior {
             .get(j)
             .copied()
             .unwrap_or(q.rel_precision);
-        Ok((x, w))
+        dimension(self.mean.len(), x.len())?;
+        Ok((x, self.noise.precision(x, w)))
     }
 
     pub(super) fn component(
@@ -724,7 +784,7 @@ impl BankPosterior {
         };
         for j in 0..queries.len() {
             let (x, w) = self.design(queries, j)?;
-            let pred = self.predictive(x, w)?;
+            let pred = self.predictive_at(x, w)?;
             part.mean.push(pred.location);
             part.factor
                 .push(pred.whitened.iter().map(|v| v * scatter.sqrt()).collect());
@@ -743,10 +803,18 @@ impl BankPosterior {
     ) -> Result<Projection> {
         let q = &queries[j];
         let (x, w) = self.design(queries, j)?;
-        let prediction = self.predictive(x, w)?;
+        let prediction = self.predictive_at(x, w)?;
         let u = &prediction.whitened;
-        let mut factors: Vec<_> = self.directions.iter().map(|axis| dot(u, axis)).collect();
-        let omitted = if self.directions.len() >= u.len() {
+        // A finite context-only gate cannot dedicate a state axis to every
+        // future ID. Integrate its independent prior into this emission.
+        let unseen = self.raw_groups && x[x.len() - 1] > 0.;
+        let shared = &u[..u.len() - usize::from(unseen)];
+        let mut factors: Vec<_> = self
+            .directions
+            .iter()
+            .map(|axis| dot(shared, axis))
+            .collect();
+        let omitted = if !unseen && self.directions.len() >= u.len() {
             0.
         } else {
             (norm2(u) - norm2(&factors)).max(0.)

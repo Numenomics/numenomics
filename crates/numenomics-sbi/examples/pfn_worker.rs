@@ -1,4 +1,4 @@
-//! Native JSON Lines bridge for `numenomics.pfn_worker.v1`.
+//! Native JSON Lines bridge for `numenomics.pfn_worker.v2`.
 use std::io::{self, BufRead, Write};
 
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -81,7 +81,7 @@ impl Worker {
 
     fn handle(&mut self, line: &str) -> Result<Value> {
         let mut response = match serde_json::from_str(line)? {
-            Request::Ping => json!({"protocol":"numenomics.pfn_worker.v1","dyadic_m":DYADIC_M}),
+            Request::Ping => json!({"protocol":"numenomics.pfn_worker.v2","dyadic_m":DYADIC_M}),
             Request::Init { seed, config } => {
                 let mut rng = Substream::new(seed, PhaseDomain::Pilot, 0, 0);
                 let model = DeFinettiEpistemicPFN::new(config, &mut rng)?;
@@ -114,6 +114,9 @@ impl Worker {
                 let prediction = self.predict(&spec, &context, &queries)?;
                 let mut table = serde_json::to_value(prediction.table())?;
                 table["continuous_law"] = serde_json::to_value(prediction.continuous_law())?;
+                if prediction.continuous_law().is_some() {
+                    table["continuous_law"]["kind"] = json!("elliptical_mixture");
+                }
                 table
             }
             Request::EvalProbes {
@@ -203,6 +206,19 @@ mod tests {
     use numenomics_sbi::pfn::synthetic;
 
     #[test]
+    fn disabled_continuous_head_stays_null_on_v2() {
+        let mut worker = Worker::Empty;
+        worker
+            .handle(r#"{"cmd":"init","seed":1,"config":{"emit_continuous_law":false}}"#)
+            .unwrap();
+        let task = synthetic::nig(1);
+        let prediction = worker.handle(&json!({
+            "cmd":"predict", "spec":task.spec, "context":task.context, "queries":task.queries
+        }).to_string()).unwrap();
+        assert_eq!(prediction.get("continuous_law"), Some(&Value::Null));
+    }
+
+    #[test]
     fn protocol_recovers_from_errors_and_replays_frozen_predictions() {
         let mut worker = Worker::Empty;
         assert!(worker.handle("{").is_err());
@@ -212,7 +228,7 @@ mod tests {
         });
         assert!(worker.handle(&request.to_string()).is_err());
         let ping = worker.handle(r#"{"cmd":"ping"}"#).unwrap();
-        assert_eq!(ping["protocol"], "numenomics.pfn_worker.v1");
+        assert_eq!(ping["protocol"], "numenomics.pfn_worker.v2");
         worker
             .handle(r#"{"cmd":"init","seed":123,"config":{}}"#)
             .unwrap();
@@ -224,6 +240,12 @@ mod tests {
         let table = worker.handle(&request.to_string()).unwrap();
         assert_eq!(table["n_queries"], 4);
         assert_eq!(table["dyadic_m"], DYADIC_M);
+        assert_eq!(table["continuous_law"]["kind"], "elliptical_mixture");
+        assert_eq!(frozen["schema"], "numenomics.frozen_pfn.v1");
+        let mut fresh = Worker::Empty;
+        let mut load = json!({"cmd":"load","artifact":frozen["artifact"]});
+        fresh.handle(&load.to_string()).unwrap();
+        assert_eq!(fresh.handle(&request.to_string()).unwrap(), table);
         request["cmd"] = json!("eval_probes");
         request["probe_y"] = json!(task.outcomes);
         request["probe_p"] = json!([0.1, 0.5, 0.9]);
@@ -231,9 +253,6 @@ mod tests {
         request["n_draws"] = json!(8);
         request["draw_seed"] = json!(12345);
         let probes = worker.handle(&request.to_string()).unwrap();
-        let mut fresh = Worker::Empty;
-        let mut load = json!({"cmd":"load","artifact":frozen["artifact"]});
-        fresh.handle(&load.to_string()).unwrap();
         load["artifact"]["schema"] = json!("incompatible");
         assert!(fresh.handle(&load.to_string()).is_err());
         assert_eq!(fresh.handle(&request.to_string()).unwrap(), probes);

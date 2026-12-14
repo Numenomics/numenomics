@@ -3,48 +3,79 @@
 use super::{
     Context, ContinuousComponent, GpKernelKind, GpKernelSpec, Query, Result, VisibleSpec,
     bank::{dot, log_det, whiten},
-    finite, invalid, nn, numerical, numerics, positive, size,
+    check_values, finite, invalid, nn, numerical, numerics, positive,
+    process::Link,
+    size,
 };
 use faer::{Mat, Side};
+use std::sync::Arc;
 
-#[derive(Clone, Debug)]
-pub(super) enum Coordinates {
-    Time,
-    Features,
-    Standardized(Vec<(usize, f64, f64)>),
+/// A frozen affine feature coordinate, fitted without seeing any query.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Column {
+    index: usize,
+    origin: f64,
+    step: f64,
 }
 
-impl Coordinates {
-    fn point(&self, x: &[f64], time: f64) -> Vec<f64> {
-        match self {
-            Self::Time => vec![time],
-            Self::Features => x.to_vec(),
-            Self::Standardized(columns) => {
-                columns.iter().map(|&(i, m, s)| (x[i] - m) / s).collect()
-            }
-        }
+impl Column {
+    pub(super) fn value(self, x: &[f64]) -> f64 {
+        (x[self.index] - self.origin) / self.step
     }
+}
 
-    pub(super) fn discover(c: &Context, d: usize) -> Result<(Self, f64)> {
+pub(super) struct Geometry {
+    pub(super) columns: Vec<Column>,
+    pub(super) clocks: Vec<Column>,
+    pub(super) median: f64,
+}
+
+impl Geometry {
+    pub(super) fn discover(c: &Context, d: usize) -> Result<Self> {
         let n = c.outcomes.len();
         size(n, n)?;
         let mut columns = vec![];
-        for j in 0..d {
-            let count = n.max(1) as f64;
-            let mean = c.features.iter().map(|x| x[j]).sum::<f64>() / count;
-            let sd = (c
-                .features
-                .iter()
-                .map(|x| (x[j] - mean).powi(2))
-                .sum::<f64>()
-                / count)
-                .sqrt();
-            if sd > f64::EPSILON * mean.abs() {
-                columns.push((j, mean, sd));
+        let mut clocks = vec![];
+        let allow_clock = n >= 3 && c.timestamps.windows(2).all(|t| (t[0] - t[1]).abs() <= 0.);
+        for index in 0..d {
+            let mut values: Vec<_> = c.features.iter().map(|x| x[index]).collect();
+            values.sort_unstable_by(f64::total_cmp);
+            if n < 2 || values[0] >= values[n - 1] {
+                continue;
+            }
+            let origin = values.iter().sum::<f64>() / n as f64;
+            let step = (values.iter().map(|x| (x - origin).powi(2)).sum::<f64>() / n as f64).sqrt();
+            if !positive(step) {
+                return Err(numerical());
+            }
+            columns.push(Column {
+                index,
+                origin,
+                step,
+            });
+            if allow_clock && values.windows(2).all(|gap| gap[1] > gap[0]) {
+                // The mean of the strictly positive gaps telescopes.
+                let origin = values[0];
+                let step = (values[n - 1] - origin) / (n - 1) as f64;
+                if positive(step)
+                    && values
+                        .iter()
+                        .enumerate()
+                        .all(|(i, v)| ((v - origin) / step - i as f64).abs() <= 1e-5)
+                {
+                    clocks.push(Column {
+                        index,
+                        origin,
+                        step,
+                    });
+                }
             }
         }
-        let coords = Self::Standardized(columns);
-        let x: Vec<_> = c.features.iter().map(|r| coords.point(r, 0.)).collect();
+        let x: Vec<_> = c
+            .features
+            .iter()
+            .map(|r| standardized(&columns, r))
+            .collect();
         let mut distances = vec![];
         for (i, row) in x.iter().enumerate() {
             for other in &x[..i] {
@@ -58,8 +89,16 @@ impl Coordinates {
             let m = distances.len() / 2;
             distances[m].midpoint(distances[(distances.len() - 1) / 2])
         };
-        Ok((coords, if positive(median) { median } else { 1. }))
+        Ok(Self {
+            columns,
+            clocks,
+            median: if positive(median) { median } else { 1. },
+        })
     }
+}
+
+fn standardized(columns: &[Column], x: &[f64]) -> Vec<f64> {
+    columns.iter().map(|col| col.value(x)).collect()
 }
 
 fn distance2(x: &[f64], y: &[f64]) -> f64 {
@@ -81,11 +120,74 @@ impl GpKernelSpec {
 }
 
 #[derive(Clone, Debug)]
+pub(super) enum Kernel {
+    Explicit {
+        spec: GpKernelSpec,
+        time: bool,
+    },
+    Standardized {
+        spec: GpKernelSpec,
+        columns: Vec<Column>,
+        polynomial: f64,
+    },
+    LinearAr {
+        clock: Column,
+        rho: f64,
+        noise_sd: f64,
+        prior_lower: Arc<Mat<f64>>,
+    },
+}
+
+impl Kernel {
+    fn point(&self, x: &[f64], time: f64) -> Result<Vec<f64>> {
+        let point = match self {
+            Self::Explicit { time: true, .. } => vec![time],
+            Self::Explicit { time: false, .. } => x.to_vec(),
+            Self::Standardized { columns, .. } => standardized(columns, x),
+            Self::LinearAr {
+                clock, prior_lower, ..
+            } => {
+                let mut point = whiten(prior_lower, x)?;
+                point.push(clock.value(x));
+                point
+            }
+        };
+        check_values(&point)?;
+        Ok(point)
+    }
+
+    fn noise_sd(&self) -> f64 {
+        match self {
+            Self::Explicit { spec, .. } | Self::Standardized { spec, .. } => spec.noise_sd,
+            Self::LinearAr { noise_sd, .. } => *noise_sd,
+        }
+    }
+
+    fn covariance(&self, x: &[f64], y: &[f64]) -> f64 {
+        match self {
+            Self::Explicit { spec, .. } => spec.kernel(x, y),
+            Self::Standardized {
+                spec, polynomial, ..
+            } => {
+                let base = 1. + dot(x, y) / x.len().max(1) as f64;
+                spec.kernel(x, y) + polynomial * base.powi(2)
+            }
+            Self::LinearAr { rho, .. } => {
+                let d = x.len() - 1;
+                // The first d coordinates have been whitened by the prior
+                // precision factor, so their inner product is x' P0^-1 y.
+                1. + dot(&x[..d], &y[..d]) + rho.powf((x[d] - y[d]).abs()) / (1. - rho * rho)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Gp {
-    kernel: GpKernelSpec,
-    coords: Coordinates,
+    kernel: Kernel,
     x: Vec<Vec<f64>>,
     lower: Mat<f64>,
+    prior_mean: Vec<f64>,
     response: Vec<f64>,
     scatter: f64,
     df: Option<f64>,
@@ -93,45 +195,61 @@ pub(super) struct Gp {
 }
 
 impl Gp {
-    pub(super) fn fit(
-        c: &Context,
-        s: &VisibleSpec,
-        kernel: GpKernelSpec,
-        coords: Coordinates,
-    ) -> Result<Self> {
+    pub(super) fn fit(c: &Context, s: &VisibleSpec, kernel: Kernel) -> Result<Self> {
         let n = c.outcomes.len();
         size(n, n)?;
-        if !positive(kernel.amplitude)
-            || !positive(kernel.length_scale)
-            || kernel.noise_sd < 0.
-            || !kernel.noise_sd.is_finite()
+        if let Kernel::Explicit { spec, .. } | Kernel::Standardized { spec, .. } = &kernel
+            && (!positive(spec.amplitude)
+                || !positive(spec.length_scale)
+                || spec.noise_sd < 0.
+                || !spec.noise_sd.is_finite())
         {
             return Err(invalid("invalid GP kernel parameters"));
         }
-        let x: Vec<_> = c
+        let prior_mean = if matches!(kernel, Kernel::LinearAr { .. }) {
+            s.prior_mean.clone()
+        } else {
+            vec![]
+        };
+        // Canonicalize the solve as well as the anchor set. Sorting only the
+        // anchors would leave the Schur complement sensitive to roundoff.
+        let mut rows = c
             .features
             .iter()
             .enumerate()
-            .map(|(i, f)| coords.point(f, c.timestamps.get(i).copied().unwrap_or(0.)))
-            .collect();
+            .map(|(i, f)| {
+                let point = kernel.point(f, c.timestamps.get(i).copied().unwrap_or(0.))?;
+                let y = c.outcomes[i] - dot(f, &prior_mean);
+                let weight = c.rel_precision.get(i).copied().unwrap_or(1.);
+                Ok((point, y, weight))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        rows.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        });
         let k = Mat::from_fn(n, n, |i, j| {
             let noise = if i == j {
-                let w = c.rel_precision.get(i).copied().unwrap_or(1.);
-                kernel.noise_sd.powi(2) / w
+                kernel.noise_sd().powi(2) / rows[i].2
             } else {
                 0.
             };
-            kernel.kernel(&x[i], &x[j]) + noise
+            kernel.covariance(&rows[i].0, &rows[j].0) + noise
         });
         let lower = if n == 0 {
             k
         } else {
             k.llt(Side::Lower).map_err(|_| numerical())?.L().to_owned()
         };
-        let response = whiten(&lower, &c.outcomes)?;
+        let y: Vec<_> = rows.iter().map(|row| row.1).collect();
+        let response = whiten(&lower, &y)?;
         let energy = 0.5 * dot(&response, &response);
         let volume = -(n as f64) * nn::HALF_LN_2PI - 0.5 * log_det(&lower);
-        let (evidence, scatter, df) = if matches!(coords, Coordinates::Standardized(_)) {
+        let (evidence, scatter, df) = if matches!(kernel, Kernel::Explicit { .. }) {
+            (volume - energy, 1., None)
+        } else {
             let (a0, b0) = (s.nig_a0, s.nig_b0);
             let a = a0 + 0.5 * n as f64;
             let b = b0 + energy;
@@ -140,14 +258,12 @@ impl Gp {
                 b / a,
                 Some(2. * a),
             )
-        } else {
-            (volume - energy, 1., None)
         };
         Ok(Self {
             kernel,
-            coords,
-            x,
+            x: rows.into_iter().map(|row| row.0).collect(),
             lower,
+            prior_mean,
             response,
             scatter,
             df,
@@ -159,9 +275,24 @@ impl Gp {
         let k: Vec<_> = self
             .x
             .iter()
-            .map(|other| self.kernel.kernel(x, other))
+            .map(|other| self.kernel.covariance(x, other))
             .collect();
         whiten(&self.lower, &k)
+    }
+
+    fn factor(&self, points: &[Vec<f64>], white: &[Vec<f64>]) -> Result<numerics::PsdFactor> {
+        let prior: Vec<_> = points
+            .iter()
+            .map(|x| self.scatter * self.kernel.covariance(x, x))
+            .collect();
+        numerics::psd_basis(
+            |i, j| {
+                self.scatter
+                    * (self.kernel.covariance(&points[i], &points[j]) - dot(&white[i], &white[j]))
+            },
+            points.len(),
+            Some(&prior),
+        )
     }
 
     pub(super) fn predict(
@@ -170,32 +301,33 @@ impl Gp {
         latent: bool,
         log_weight: f64,
         pairs: usize,
-    ) -> Result<(ContinuousComponent, Vec<Vec<f64>>)> {
+    ) -> Result<(ContinuousComponent, Vec<Link>)> {
         let m = queries.len();
         size(m, self.x.len())?;
-        let points: Vec<_> = queries
+        let points = queries
             .iter()
-            .map(|q| self.coords.point(&q.features, q.timestamp))
-            .collect();
+            .map(|q| self.kernel.point(&q.features, q.timestamp))
+            .collect::<Result<Vec<_>>>()?;
         let white = points
             .iter()
             .map(|x| self.cross(x))
             .collect::<Result<Vec<_>>>()?;
-        let cov = |i: usize, j: usize| {
-            self.scatter * (self.kernel.kernel(&points[i], &points[j]) - dot(&white[i], &white[j]))
-        };
-        let factor = numerics::psd_factor(cov, m)?;
+        let factor = self.factor(&points, &white)?.rows;
         let diag_var = if latent {
             vec![0.; m]
         } else {
             queries
                 .iter()
-                .map(|q| self.scatter * self.kernel.noise_sd.powi(2) / q.rel_precision)
+                .map(|q| self.scatter * self.kernel.noise_sd().powi(2) / q.rel_precision)
                 .collect()
         };
         let part = ContinuousComponent {
             log_weight,
-            mean: white.iter().map(|v| dot(v, &self.response)).collect(),
+            mean: white
+                .iter()
+                .zip(queries)
+                .map(|(v, q)| dot(&q.features, &self.prior_mean) + dot(v, &self.response))
+                .collect(),
             factor,
             diag_var,
             df: self.df,
@@ -208,32 +340,29 @@ impl Gp {
             .iter()
             .map(|x| self.cross(x))
             .collect::<Result<Vec<_>>>()?;
-        let chol = numerics::psd_factor(
-            |i, j| {
-                self.scatter
-                    * (self.kernel.kernel(&anchors[i], &anchors[j]) - dot(&basis[i], &basis[j]))
-            },
-            anchors.len(),
-        )?;
+        let chol = self.factor(&anchors, &basis)?;
         let mut links = vec![];
-        for (x, v) in points.iter().zip(white) {
-            let mut row = vec![0.; anchors.len()];
-            for (j, a) in anchors.iter().enumerate() {
-                if chol[j][j] > 0. {
-                    let k = self.scatter * (self.kernel.kernel(x, a) - dot(&v, &basis[j]));
-                    row[j] = (k - dot(&row[..j], &chol[j][..j])) / chol[j][j];
-                }
-            }
-            links.push(row);
+        for (i, x) in points.iter().enumerate() {
+            let row = chol.anchor_row(|j| {
+                self.scatter * (self.kernel.covariance(x, &anchors[j]) - dot(&white[i], &basis[j]))
+            })?;
+            let prior = self.kernel.covariance(x, x);
+            let posterior = prior - dot(&white[i], &white[i]);
+            let variance = if posterior > 64. * f64::EPSILON * prior {
+                self.scatter * posterior
+            } else {
+                0.
+            };
+            links.push(Link::new(row, variance, 0.));
         }
         Ok((part, links))
     }
 
     fn anchors(&self, pairs: usize) -> Vec<Vec<f64>> {
-        if matches!(self.coords, Coordinates::Time) {
+        if let Kernel::Explicit { time: true, spec } = &self.kernel {
             let last = self.x.iter().map(|x| x[0]).reduce(f64::max).unwrap_or(0.);
             return (0..pairs)
-                .map(|k| vec![last + (k + 1) as f64 * 0.5 * self.kernel.length_scale])
+                .map(|k| vec![last + (k + 1) as f64 * 0.5 * spec.length_scale])
                 .collect();
         }
         let count = pairs.min(self.x.len());

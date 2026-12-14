@@ -355,18 +355,37 @@ impl<'a> Conditioned<'a> {
                 let gate = nn::log_sum_exp(&self.gate[first..end]) - design.log_weight;
                 let displacement = (0..m)
                     .map(|j| {
-                        (first..end).map(|r| shifts[r * m + j]).sum::<f64>() / design.states as f64
+                        let shift = (first..end).map(|r| shifts[r * m + j]).sum::<f64>()
+                            / design.states as f64;
+                        0.5 * shift.tanh()
                     })
                     .collect::<Vec<_>>();
-                (gate, displacement)
+                let scatter = forecast
+                    .student
+                    .is_none()
+                    .then(|| (0..m).map(|j| forecast.scatter(j)).collect::<Vec<_>>());
+                (gate, displacement, scatter)
             });
             let components = if let Some(nu) = forecast.student {
                 forecast.part.student_noise(nu)?
             } else {
                 vec![forecast.part]
             };
-            if let (Some(a), Some(delta)) = (&mut adjustments, adjustment) {
-                a.extend(std::iter::repeat_n(delta, components.len()));
+            if let (Some(a), Some((gate, shifts, scatter))) = (&mut adjustments, adjustment) {
+                for part in &components {
+                    let delta = shifts
+                        .iter()
+                        .enumerate()
+                        .map(|(j, shift)| {
+                            shift
+                                * scatter
+                                    .as_ref()
+                                    .map_or_else(|| part.scatter(j), |s| s[j])
+                                    .sqrt()
+                        })
+                        .collect();
+                    a.push((gate, delta));
+                }
             }
             parts.extend(components);
             first = end;

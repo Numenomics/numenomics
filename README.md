@@ -291,7 +291,37 @@ cargo build --release -p numenomics-engine --bin numenomics-worker
 | **Speculative Parallel-in-Time HMC** | `numenomics-gpu` | Parallel-in-time speculative leapfrog verification + Vulkan compute kernels |
 | **Aegis-ABI** | `numenomics-algo` | Prior-disentangled amortized inference, local certification, self-healing calibration & Hodge model comparison |
 | **Single-Pass GenBayes MBAR** | `numenomics-algo` | Generalized Bayes multi-state Bennett acceptance ratio |
+| **Prism** | `numenomics-sbi` | Learn a parameter posterior from simulations, stack density estimators and calibrate intervals |
+| **DeFinettiEpistemicPFN** | `numenomics-sbi` | Predict joint response blocks with context-only model discovery, dyadic scoring and a continuous process law |
 | **HZ-PSIS, Rank-$\hat{R}$, Bulk/Tail ESS** | `numenomics-diag` | Pareto-smoothed importance sampling tail index & finite-sample chain diagnostics |
+
+### Joint prediction and simulation-based inference
+
+Use [`DeFinettiEpistemicPFN`](crates/numenomics-sbi/src/pfn.rs) to predict responses at new sites. A frozen model conditions once on observed features and outcomes. Set `VisibleSpec::auto_discover` to `Some(true)` to average linear, Gaussian process, Student-t and eligible AR(1) models by context evidence. Reordering or dropping queries leaves the remaining predictions unchanged.
+
+```rust
+use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_sbi::{DeFinettiEpistemicPFN, PfnConfig, pfn::synthetic};
+
+let mut rng = Substream::new(42, PhaseDomain::Pilot, 0, 0);
+let model = DeFinettiEpistemicPFN::new(PfnConfig::default(), &mut rng)?.freeze()?;
+let task = synthetic::nig(3);
+let fitted = model.condition(&task.context, &task.spec)?;
+let joint = fitted.predict(&task.queries)?;
+let tickets = joint.table();
+let process = joint.continuous_law();
+```
+
+The dyadic head samples and scores a shared state and conditional response cells using $2^{24}$ tickets per row. For continuous responses, analytic and learned modes also expose a joint mixture of Gaussian and Student-t processes. Shared factors retain cross-site dependence, and latent predictions omit observation noise. The MIR/Lean proof boundary covers the [discrete scalar kernels](crates/numenomics-sbi/src/pfn_kernels.rs). It excludes floating-point fitting, model selection and the continuous mixture.
+
+Build the JSON Lines worker and check its `numenomics.pfn_worker.v2` handshake with
+
+```bash
+cargo build --release -p numenomics-sbi --example pfn_worker
+echo '{"cmd":"ping"}' | ./target/release/examples/pfn_worker
+```
+
+For parameter inference from simulations, [`Prism::fit_dense`](crates/numenomics-sbi/src/prism/portfolio.rs) fits a posterior from paired observation and parameter arrays. Call `artifact.condition_dense(&observed)?` to score or sample parameters for a new observation. Use `Prism::fit_ragged` for variable-length observations.
 
 ## Workspace Crates
 
@@ -299,7 +329,7 @@ cargo build --release -p numenomics-engine --bin numenomics-worker
 - [`cascade-next`](crates/cascade-next/src/lib.rs) preserves the archived rounds `001`–`018` research prototypes for replay; no production binding calls it.
 - [`numenomics-ir`](crates/numenomics-ir/src/lib.rs) represents model structure and compiles reduced problems.
 - [`numenomics-cert-pdmp`](crates/numenomics-cert-pdmp/src/lib.rs) implements certified bounds and piecewise deterministic samplers.
-- [`numenomics-sbi`](crates/numenomics-sbi/src/lib.rs) implements simulation-based inference.
+- [`numenomics-sbi`](crates/numenomics-sbi/src/lib.rs) provides Prism for simulation-based posterior estimation, DeFinettiEpistemicPFN for joint prediction, CAP block proposals, TailFlow-SBI, LC2ST diagnostics and split-conformal calibration.
 - `crates/numenomics-core` — Oracle traits (`DensityOracle`, `SyncOracle`, `SimulatorOracle`), plan validation (`PreparedRun` / `PreparedParallelRun`), `Philox-4x32-10` RNG, result types, and pure-Rust certificate verifiers (`numenomics-core::cert`).
 - `crates/numenomics-diag` — Empirical convergence and tail diagnostics (`HzPsis`, rank-normalized split-$\hat{R}$, bulk/tail ESS).
 - `crates/numenomics-algo` — Native Rayon-parallel CPU inference algorithms (`default = ["parallel"]`; opt-out with `--no-default-features` for `wasm32`).

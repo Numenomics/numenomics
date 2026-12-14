@@ -127,26 +127,105 @@ pub(super) fn noise_nodes(nu: f64, count: usize) -> Result<Vec<(f64, f64)>> {
     Ok(nodes)
 }
 
-/// Square root of a positive *semi*definite covariance. A repeated point
-/// shares the same row, and a deterministic point gets no extra noise.
-pub(super) fn psd_factor(cov: impl Fn(usize, usize) -> f64, n: usize) -> Result<Vec<Vec<f64>>> {
-    size(n, n)?;
-    let mut rows: Vec<Vec<f64>> = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut row = vec![0.; n];
-        for (j, other) in rows.iter().enumerate() {
+/// A square root in original row order, with the pivot order retained
+/// for projecting further sites onto the same fixed anchor basis.
+pub(super) struct PsdFactor {
+    pub(super) rows: Vec<Vec<f64>>,
+    order: Vec<usize>,
+}
+
+impl PsdFactor {
+    pub(super) fn anchor_row(&self, cross: impl Fn(usize) -> f64) -> Result<Vec<f64>> {
+        let mut row = vec![0.; self.order.len()];
+        for (j, &i) in self.order.iter().enumerate() {
+            let other = &self.rows[i];
             if other[j] > 0. {
-                row[j] = finite((cov(i, j) - dot(&row[..j], &other[..j])) / other[j])?;
+                row[j] = finite((cross(i) - dot(&row[..j], &other[..j])) / other[j])?;
             }
         }
-        let diagonal = finite(cov(i, i))?;
-        let remainder = finite(diagonal - dot(&row, &row))?;
-        if remainder > 64. * f64::EPSILON * diagonal.abs() {
-            row[i] = remainder.sqrt();
-        }
-        rows.push(row);
+        Ok(row)
     }
-    Ok(rows)
+}
+
+/// Square root in input order, including singular covariances.
+pub(super) fn psd_factor(cov: impl Fn(usize, usize) -> f64, n: usize) -> Result<Vec<Vec<f64>>> {
+    Ok(psd_basis(cov, n, None)?.rows)
+}
+
+/// Preserve chronological order for AR innovations. For a GP Schur
+/// complement, pivot relative to the *unconditional* site variances. They
+/// set the roundoff scale even when conditioning leaves almost no variance.
+pub(super) fn psd_basis(
+    cov: impl Fn(usize, usize) -> f64,
+    n: usize,
+    prior: Option<&[f64]>,
+) -> Result<PsdFactor> {
+    size(n, n)?;
+    if let Some(scales) = prior {
+        super::dimension(n, scales.len())?;
+        if !scales.iter().copied().all(super::positive) {
+            return Err(numerical());
+        }
+    }
+    let diagonal = (0..n)
+        .map(|i| finite(cov(i, i)))
+        .collect::<Result<Vec<_>>>()?;
+    let scale = diagonal.iter().copied().fold(0., f64::max);
+    let tolerance = |i: usize| 64. * f64::EPSILON * prior.map_or(scale, |v| v[i]);
+    let mut order: Vec<_> = (0..n).collect();
+    let mut rows = vec![vec![0.; n]; n];
+    let mut duplicate = vec![false; n];
+    let mut remaining = diagonal.clone();
+    for k in 0..n {
+        if let Some(scales) = prior {
+            let score = |i: usize| remaining[i] / scales[i];
+            let mut pivot = k;
+            for j in k + 1..n {
+                if score(order[j]) > score(order[pivot]) {
+                    pivot = j;
+                }
+            }
+            order.swap(k, pivot);
+        }
+        let i = order[k];
+        if duplicate[i] {
+            continue;
+        }
+        let remainder = finite(diagonal[i] - dot(&rows[i][..k], &rows[i][..k]))?;
+        if remainder < -tolerance(i) {
+            return Err(numerical());
+        }
+        if remainder > tolerance(i) {
+            rows[i][k] = remainder.sqrt();
+        }
+        for &j in &order[k + 1..] {
+            if duplicate[j] {
+                continue;
+            }
+            let entry = finite(cov(j, i))?;
+            if diagonal[j].to_bits() == diagonal[i].to_bits()
+                && entry.to_bits() == diagonal[i].to_bits()
+                && (0..n).all(|l| cov(j, l).to_bits() == cov(i, l).to_bits())
+            {
+                // An exact copy has no independent innovation, including
+                // roundoff from recomputing the last nonzero entry.
+                let [source, copy] = rows.get_disjoint_mut([i, j]).map_err(|_| numerical())?;
+                copy.copy_from_slice(source);
+                remaining[j] = 0.;
+                duplicate[j] = true;
+                continue;
+            }
+            let residual = finite(entry - dot(&rows[j][..k], &rows[i][..k]))?;
+            if rows[i][k] > 0. {
+                let v = finite(residual / rows[i][k])?;
+                rows[j][k] = v;
+                remaining[j] -= v * v;
+            } else if residual.abs() > tolerance(i).sqrt() * tolerance(j).sqrt() {
+                return Err(numerical());
+            }
+        }
+    }
+    Ok(PsdFactor { rows, order })
 }
 
 pub(super) fn backsolve(lower: &Mat<f64>, rhs: &[f64]) -> Result<Vec<f64>> {
