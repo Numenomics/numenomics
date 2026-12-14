@@ -726,6 +726,7 @@ name = "numenomics-sbi"
 version = "0.5.2"
 dependencies = [
  "faer",
+ "libm",
  "numenomics-core",
  "numenomics-diag",
  "rayon",
