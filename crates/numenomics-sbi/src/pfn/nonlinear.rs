@@ -3,7 +3,9 @@
 use super::{
     Context, ContinuousComponent, Query, Result, VisibleSpec,
     bank::{dot, log_det},
-    check_values, dimension, finite, invalid, nn, numerics, size,
+    check_values, dimension, finite, invalid, nn, numerics,
+    process::Link,
+    size,
 };
 use faer::Mat;
 use std::f64::consts::TAU;
@@ -102,8 +104,15 @@ impl Ar<'_> {
         let mut loss = n * (nn::HALF_LN_2PI + 0.5 * var.ln()) - 0.5 * (-rho * rho).ln_1p()
             + 0.5 * energy / var;
         let free = if self.simplex { 1 } else { beta.len() };
+        // A declared noise SD makes P0 relative to the innovation variance.
+        // With unknown noise the AR model has an independent Gaussian prior.
+        let prior_scale = if self.s.known_noise_sd.is_some() {
+            var
+        } else {
+            1.
+        };
         for i in 0..free {
-            let p = self.s.prior_precision_diag.get(i).copied().unwrap_or(1.);
+            let p = self.s.prior_precision_diag.get(i).copied().unwrap_or(1.) / prior_scale;
             let e = beta[i] - self.s.prior_mean.get(i).copied().unwrap_or(0.);
             loss += nn::HALF_LN_2PI + 0.5 * (p * e * e - p.ln());
             grad[i] = db[i] / var + p * e;
@@ -293,7 +302,7 @@ impl Node {
         latent: bool,
         log_weight: f64,
         pairs: usize,
-    ) -> Result<(ContinuousComponent, Vec<Vec<f64>>)> {
+    ) -> Result<(ContinuousComponent, Vec<Link>)> {
         let m = queries.len();
         let mut part = ContinuousComponent {
             log_weight,
@@ -302,7 +311,7 @@ impl Node {
             diag_var: vec![0.; m],
             df: None,
         };
-        let mut links = vec![vec![]; m];
+        let mut links = vec![Link::default(); m];
         match *self {
             Self::Ar {
                 ref beta,
@@ -325,11 +334,25 @@ impl Node {
                             / (1. - rho * rho)
                     };
                     part.factor = numerics::psd_factor(|i, j| cov(leads[i], leads[j]), m)?;
-                    for (row, &lead) in links.iter_mut().zip(&leads) {
-                        for i in 0..pairs {
-                            let t = i as f64;
-                            row.push((cov(lead, t + 1.) - rho * cov(lead, t)) / variance.sqrt());
-                        }
+                    // C = variance B^-1 B^-T and ||B|| <= 1 + |rho| on
+                    // every chronological prefix. Reserve delta I only for
+                    // dyadic emissions and project the PSD remainder onto
+                    // leads 1..=pairs, regardless of which leads were asked for.
+                    let delta = variance / (1. + rho.abs()).powi(2);
+                    let shared = |a: f64, b: f64| {
+                        cov(a, b)
+                            - if a.to_bits() == b.to_bits() {
+                                delta
+                            } else {
+                                0.
+                            }
+                    };
+                    let anchor = |i: usize| (i + 1) as f64;
+                    let lower =
+                        numerics::psd_basis(|i, j| shared(anchor(i), anchor(j)), pairs, None)?;
+                    for (link, &lead) in links.iter_mut().zip(&leads) {
+                        let row = lower.anchor_row(|j| shared(lead, anchor(j)))?;
+                        *link = Link::new(row, cov(lead, lead), delta);
                     }
                 }
             }

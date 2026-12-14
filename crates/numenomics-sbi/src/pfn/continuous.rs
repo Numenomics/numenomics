@@ -109,8 +109,8 @@ impl EllipticalMixture {
                 weights.push(q.log_weight + logit.tanh());
                 // Latent constraints and atoms are preserved by reweighting only.
                 if !latent {
-                    for (j, shift) in shifts.into_iter().enumerate() {
-                        q.mean[j] = finite(q.mean[j] + 0.5 * q.scatter(j).sqrt() * shift.tanh())?;
+                    for (mean, shift) in q.mean.iter_mut().zip(shifts) {
+                        *mean = finite(*mean + shift)?;
                     }
                 }
             }

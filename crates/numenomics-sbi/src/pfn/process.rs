@@ -3,15 +3,15 @@
 use super::{
     BankCandidate, BankPosterior, Context, ContinuousComponent, GATE_WIDTH, GpKernelKind,
     GpKernelSpec, PfnConfig, PfnMode, Query, ResponseKind, ResponseScale, Result, VisibleSpec,
-    bank::{Projection, dot, norm2},
+    bank::{NoiseScale, Projection, dot, norm2, prior_factor},
     check_values, dimension, finite,
-    gp::{Coordinates, Gp},
+    gp::{Geometry, Gp, Kernel},
     invalid,
     model::log_softmax,
     nonlinear::{self, Node},
     numerics, positive, size,
 };
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 #[derive(Debug)]
 enum Source {
@@ -39,17 +39,53 @@ pub(super) struct Process {
 pub(super) struct Forecast {
     pub(super) part: ContinuousComponent,
     pub(super) student: Option<f64>,
-    links: Vec<Vec<f64>>,
+    links: Vec<Link>,
+}
+
+/// Keep the marginal scatter independent of the factorization of a query
+/// block. Even roundoff in that factorization can change a dyadic ticket.
+#[derive(Clone, Default)]
+pub(super) struct Link {
+    row: Vec<f64>,
+    variance: f64,
+    innovation: f64,
+}
+
+impl Link {
+    pub(super) fn new(mut row: Vec<f64>, variance: f64, floor: f64) -> Self {
+        let energy = norm2(&row);
+        let budget = (variance - floor).max(0.);
+        // The AR bound applies on the integer lattice. A fractional lead
+        // may be arbitrarily close to an anchor, so enforce its budget too.
+        if energy > budget {
+            let shrink = (budget / energy).sqrt();
+            for v in &mut row {
+                *v *= shrink;
+            }
+        }
+        Self {
+            row,
+            variance,
+            innovation: (variance - energy).max(floor),
+        }
+    }
 }
 
 impl Forecast {
+    pub(super) fn scatter(&self, j: usize) -> f64 {
+        self.links.get(j).map_or_else(
+            || self.part.scatter(j),
+            |link| link.variance + self.part.diag_var[j],
+        )
+    }
+
     pub(super) fn variance(&self, j: usize) -> f64 {
         let p = &self.part;
         if let Some(nu) = self.student {
             let noise = if nu > 2. { nu / (nu - 2.) } else { 1. };
             norm2(&p.factor[j]) + noise * p.diag_var[j]
         } else {
-            p.variance_multiplier() * p.scatter(j)
+            p.variance_multiplier() * self.scatter(j)
         }
     }
 }
@@ -94,7 +130,8 @@ fn append_group(row: &mut Vec<f64>, id: u64, groups: &[u64]) {
 }
 
 /// Use supplied indicator columns when present. For raw fixed-effect rows,
-/// construct one random intercept per observed group and a new-group column.
+/// construct one random intercept per observed group. The final zero column
+/// stores the prior scale for independent draws from any unobserved group.
 fn regression_candidates(
     c: &Context,
     s: &mut VisibleSpec,
@@ -193,23 +230,29 @@ fn regression_candidates(
 
 #[derive(Default)]
 struct Candidates {
-    regressions: Vec<(BankCandidate, Option<f64>)>,
+    regressions: Vec<(BankCandidate, Option<f64>, NoiseScale)>,
     extra: Vec<(f64, Source)>,
     groups: Vec<u64>,
 }
 
 impl Candidates {
-    fn gp(
+    fn gp_family(
         &mut self,
         c: &Context,
         s: &VisibleSpec,
-        k: GpKernelSpec,
-        coords: Coordinates,
+        kernels: Vec<Kernel>,
         prior: f64,
     ) -> Result<()> {
-        let gp = Gp::fit(c, s, k, coords)?;
-        self.extra
-            .push((prior.ln() + gp.evidence, Source::Gp(Box::new(gp))));
+        size(
+            self.extra.len() + kernels.len(),
+            size(c.outcomes.len(), c.outcomes.len())?,
+        )?;
+        let weight = (prior / kernels.len() as f64).ln();
+        for kernel in kernels {
+            let gp = Gp::fit(c, s, kernel)?;
+            self.extra
+                .push((weight + gp.evidence, Source::Gp(Box::new(gp))));
+        }
         Ok(())
     }
 
@@ -224,33 +267,64 @@ impl Candidates {
     fn discover(&mut self, c: &Context, s: &mut VisibleSpec) -> Result<()> {
         s.known_noise_sd = None;
         let ar = c.timestamps.len() >= 12 && c.timestamps.windows(2).all(|t| t[1] > t[0]);
-        let total = if ar { 1. } else { 0.9 };
+        let geometry = Geometry::discover(c, s.feature_dim)?;
+        let total = if ar || !geometry.clocks.is_empty() {
+            1.
+        } else {
+            0.9
+        };
         for lambda in [0.1, 1., 10.] {
             let mut h = base(c);
             h.prior_weight = 0.35 / (3. * total);
             h.prior_precision_diag = vec![lambda; s.feature_dim];
-            self.regressions.push((h, None));
+            self.regressions.push((h, None, NoiseScale::default()));
         }
-        let (coords, median) = Coordinates::discover(c, s.feature_dim)?;
-        size(18, size(c.outcomes.len(), c.outcomes.len())?)?;
+        let mut kernels = vec![];
         for kind in [GpKernelKind::Matern32, GpKernelKind::Rbf] {
             for multiplier in [0.25, 0.6, 1.5] {
                 for noise_sd in [0.01, 0.08, 0.3] {
-                    let kernel = GpKernelSpec {
+                    let spec = GpKernelSpec {
                         kind,
-                        length_scale: median * multiplier,
+                        length_scale: geometry.median * multiplier,
                         amplitude: 1.,
                         noise_sd,
                     };
-                    self.gp(c, s, kernel, coords.clone(), 0.40 / (18. * total))?;
+                    for polynomial in [0., 0.5] {
+                        kernels.push(Kernel::Standardized {
+                            spec,
+                            columns: geometry.columns.clone(),
+                            polynomial,
+                        });
+                    }
                 }
             }
         }
-        let mut h = base(c);
-        h.prior_weight = 0.15 / total;
-        self.regressions.push((h, Some(3.)));
+        self.gp_family(c, s, kernels, 0.40 / total)?;
+        let scales = NoiseScale::bank(&geometry.columns);
+        let prior_weight = 0.15 / (total * scales.len() as f64);
+        for scale in scales {
+            let mut h = base(c);
+            h.prior_weight = prior_weight;
+            self.regressions.push((h, Some(3.), scale));
+        }
         if ar {
             self.nodes(0.10, nonlinear::ar(c, s, false)?);
+        } else if !geometry.clocks.is_empty() {
+            let prior_lower = Arc::new(prior_factor(s)?);
+            let mut temporal = vec![];
+            for clock in geometry.clocks {
+                for rho in [0.35, 0.70, 0.90] {
+                    for noise_sd in [0.01, 0.3] {
+                        temporal.push(Kernel::LinearAr {
+                            clock,
+                            rho,
+                            noise_sd,
+                            prior_lower: Arc::clone(&prior_lower),
+                        });
+                    }
+                }
+            }
+            self.gp_family(c, s, temporal, 0.10)?;
         }
         Ok(())
     }
@@ -273,13 +347,12 @@ impl Candidates {
                 1.,
                 nonlinear::ar(c, s, constraint == Some("simplex_donors"))?,
             );
-        } else if let Some(k) = s.gp_kernel {
-            let coords = if c.timestamps.is_empty() {
-                Coordinates::Features
-            } else {
-                Coordinates::Time
+        } else if let Some(spec) = s.gp_kernel {
+            let kernel = Kernel::Explicit {
+                spec,
+                time: !c.timestamps.is_empty(),
             };
-            out.gp(c, s, k, coords, 1.)?;
+            out.gp_family(c, s, vec![kernel], 1.)?;
         } else if s.auto_discover == Some(true)
             && s.bank_candidates.is_empty()
             && s.student_nu.is_none()
@@ -288,7 +361,10 @@ impl Candidates {
         }
         if out.extra.is_empty() {
             let candidates = regression_candidates(c, s, &mut out.groups)?;
-            out.regressions = candidates.into_iter().map(|h| (h, s.student_nu)).collect();
+            out.regressions = candidates
+                .into_iter()
+                .map(|h| (h, s.student_nu, NoiseScale::default()))
+                .collect();
         }
         Ok(out)
     }
@@ -343,9 +419,17 @@ impl Process {
         let mut banks = vec![];
         let mut designs = vec![];
         let mut weights = vec![];
-        for (i, (h, nu)) in candidates.regressions.into_iter().enumerate() {
+        for (i, (h, nu, noise)) in candidates.regressions.into_iter().enumerate() {
             spec.student_nu = nu;
-            let bank = BankPosterior::fit(c, &spec, h, per(i), scale)?;
+            let bank = BankPosterior::fit(
+                c,
+                &spec,
+                h,
+                per(i),
+                scale,
+                noise,
+                !candidates.groups.is_empty(),
+            )?;
             weights.push(bank.candidate.prior_weight.ln() + bank.log_evidence);
             banks.push(bank);
             designs.push(Design {
@@ -426,6 +510,17 @@ impl Process {
             })
             .count();
         size(size(dense, m)?, m)?;
+        let mut unseen = vec![];
+        if !self.groups.is_empty() {
+            unseen.extend(queries.iter().filter_map(|q| {
+                self.groups
+                    .binary_search(&q.group_id)
+                    .is_err()
+                    .then_some(q.group_id)
+            }));
+            unseen.sort_unstable();
+            unseen.dedup();
+        }
         self.designs
             .iter()
             .map(|design| {
@@ -437,7 +532,23 @@ impl Process {
                         if !latent {
                             student = bank.student_nu;
                         }
-                        (bank.component(queries, latent, w)?, vec![])
+                        let mut part = bank.component(queries, latent, w)?;
+                        if unseen.len() > 1 {
+                            // Replicate only the independent prior coordinate.
+                            // Repeated IDs share a factor, distinct IDs have
+                            // zero cross-covariance regardless of query order.
+                            let start = bank.mean.len() - 1;
+                            size(m, start + unseen.len())?;
+                            for (q, row) in queries.iter().zip(&mut part.factor) {
+                                let loading = row[start];
+                                row[start] = 0.;
+                                row.resize(start + unseen.len(), 0.);
+                                if let Ok(k) = unseen.binary_search(&q.group_id) {
+                                    row[start + k] = loading;
+                                }
+                            }
+                        }
+                        (part, vec![])
                     }
                     Source::Gp(gp) => gp.predict(queries, latent, w, pairs)?,
                     Source::Constrained(node) => node.predict(queries, latent, w, pairs)?,
@@ -467,16 +578,15 @@ impl Process {
             return self.banks[i].project(queries, j, ctx, scale, latent);
         }
         let part = &forecast.part;
-        let row = &forecast.links[j];
+        let link = &forecast.links[j];
         let k = part.variance_multiplier();
         let radius = (k * (design.states / 2) as f64).sqrt() / scale.scale;
         let factors = design
             .rotation
             .iter()
-            .map(|axis| dot(row, axis) * radius)
+            .map(|axis| dot(&link.row, axis) * radius)
             .collect();
-        let omitted = (norm2(&part.factor[j]) - norm2(row)).max(0.);
-        let sd = finite((k * (omitted + part.diag_var[j])).sqrt() / scale.scale)?;
+        let sd = finite((k * (link.innovation + part.diag_var[j])).sqrt() / scale.scale)?;
         Ok(Projection::structured(
             scale.standardize(part.mean[j])?,
             factors,
