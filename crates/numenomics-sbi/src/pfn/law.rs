@@ -1,7 +1,7 @@
 //! Scoring and sampling share one immutable validated integer table.
 use super::{
-    DYADIC_M, M, PfnConfig, PhaseDomain, ResponseKind, ResponseScale, Result, Substream,
-    check_values, checked_sum, dimension, finite, invalid, nn, positive, size, ticket,
+    DYADIC_M, EllipticalMixture, M, PfnConfig, PhaseDomain, ResponseKind, ResponseScale, Result,
+    Substream, check_values, checked_sum, dimension, finite, invalid, nn, positive, size, ticket,
 };
 use serde::{Deserialize, Serialize};
 
@@ -224,6 +224,7 @@ pub struct JointPrediction {
     table: PredictionTable,
     conditional: Vec<LinearMoments>,
     events: Vec<Option<u64>>,
+    continuous_law: Option<EllipticalMixture>,
 }
 
 impl JointPrediction {
@@ -264,7 +265,19 @@ impl JointPrediction {
             table,
             conditional,
             events: vec![None; m],
+            continuous_law: None,
         })
+    }
+
+    /// Unquantized joint process, when enabled. Table-only imports omit it.
+    #[must_use]
+    pub fn continuous_law(&self) -> Option<&EllipticalMixture> {
+        self.continuous_law.as_ref()
+    }
+
+    pub(super) fn with_process(mut self, law: Option<EllipticalMixture>) -> Self {
+        self.continuous_law = law;
+        self
     }
 
     pub(super) fn with_events(mut self, events: Vec<Option<u64>>) -> Self {

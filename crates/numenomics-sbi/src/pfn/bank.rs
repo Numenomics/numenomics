@@ -1,8 +1,8 @@
 //! Context-only conjugate updates, fixed working regressions and signed nodes.
 use super::{
-    BankCandidate, Context, GATE_WIDTH, HEAD_WIDTH, Query, ResponseKind, ResponseScale, Result,
-    VisibleSpec, attention_keys, check_values, dimension, finite, invalid, nn, numerical, positive,
-    size,
+    BankCandidate, Context, ContinuousComponent, GATE_WIDTH, HEAD_WIDTH, Query, ResponseKind,
+    ResponseScale, Result, VisibleSpec, attention_keys, check_values, dimension, finite, invalid,
+    nn, numerical, numerics, positive, size,
 };
 use faer::{
     Mat, Side,
@@ -13,7 +13,7 @@ pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-fn norm2(x: &[f64]) -> f64 {
+pub(super) fn norm2(x: &[f64]) -> f64 {
     dot(x, x)
 }
 
@@ -34,12 +34,20 @@ pub(super) fn check_context(c: &Context, d: usize) -> Result<()> {
     size(d, d)?;
     size(n, d)?;
     dimension(n, c.features.len())?;
-    for len in [c.rel_precision.len(), c.group_ids.len(), c.timestamps.len()] {
+    for len in [
+        c.rel_precision.len(),
+        c.group_ids.len(),
+        c.timestamps.len(),
+        c.lag_windows.len(),
+    ] {
         if len != 0 {
             dimension(n, len)?;
         }
     }
     check_values(&c.timestamps)?;
+    for lag in c.lag_windows.iter().flatten() {
+        check_values(lag)?;
+    }
     for (i, f) in c.features.iter().enumerate() {
         validate_row(f, d, c.rel_precision.get(i).copied().unwrap_or(1.))?;
     }
@@ -54,6 +62,9 @@ pub(super) fn check_queries(queries: &[Query], d: usize) -> Result<()> {
     for q in queries {
         validate_row(&q.features, d, q.rel_precision)?;
         finite(q.timestamp)?;
+        for lag in q.lag_windows.iter().chain(&q.policy_lag_windows) {
+            check_values(lag)?;
+        }
         if q.event_id.is_some_and(|id| !ids.insert(id)) {
             return Err(invalid(
                 "deduplicate references to the same event before prediction",
@@ -74,6 +85,18 @@ struct Prior {
 }
 
 impl Prior {
+    fn energy(&self, beta: &[f64]) -> f64 {
+        let delta: Vec<_> = beta.iter().zip(&self.mean).map(|(x, m)| x - m).collect();
+        (0..delta.len())
+            .map(|i| {
+                (i..delta.len())
+                    .map(|j| self.lower[(j, i)] * delta[j])
+                    .sum::<f64>()
+                    .powi(2)
+            })
+            .sum()
+    }
+
     fn new(s: &VisibleSpec, h: &BankCandidate) -> Result<Self> {
         let d = s.feature_dim;
         let mut mean = if h.prior_mean.is_empty() {
@@ -203,7 +226,7 @@ fn context_rows(c: &Context, h: &BankCandidate, d: usize) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-fn log_det(lower: &Mat<f64>) -> f64 {
+pub(super) fn log_det(lower: &Mat<f64>) -> f64 {
     2. * (0..lower.nrows())
         .map(|i| lower[(i, i)].abs().ln())
         .sum::<f64>()
@@ -271,7 +294,7 @@ fn solve(prior: &Prior, rows: &[Row], working: &[(f64, f64)]) -> Result<(Vec<f64
     Ok((mean, lower))
 }
 
-fn whiten(lower: &Mat<f64>, x: &[f64]) -> Result<Vec<f64>> {
+pub(super) fn whiten(lower: &Mat<f64>, x: &[f64]) -> Result<Vec<f64>> {
     let mut v = x.to_vec();
     for i in 0..v.len() {
         let mut sum = v[i];
@@ -307,10 +330,11 @@ pub struct BankPosterior {
     directions: Vec<Vec<f64>>,
     pub(super) candidate: BankCandidate,
     pub(super) states: usize,
+    pub(super) student_nu: Option<f64>,
     token: [f64; GATE_WIDTH],
 }
 
-fn directions(rows: &[Row], d: usize, rank: usize) -> Result<Vec<Vec<f64>>> {
+fn principal_axes(rows: &[Row], d: usize, rank: usize) -> Result<Vec<Vec<f64>>> {
     if rank == 0 {
         return Ok(vec![]);
     }
@@ -346,30 +370,83 @@ fn directions(rows: &[Row], d: usize, rank: usize) -> Result<Vec<Vec<f64>>> {
     Ok(axes)
 }
 
-fn logistic_fit(prior: &Prior, rows: &mut [Row]) -> Result<(Vec<f64>, Mat<f64>)> {
-    let mut mean = prior.mean.clone();
-    let mut lower = prior.lower.clone();
-    for _ in 0..5 {
-        let working: Vec<_> = rows
-            .iter()
-            .map(|r| {
-                let eta = dot(&r.x, &mean);
-                let p = nn::sigmoid(eta);
-                let w = (p * (1. - p)).max(1e-8);
-                (eta + (r.y - p) / w, w * r.weight)
-            })
+fn directions(rows: &[Row], d: usize, pairs: usize) -> Result<Vec<Vec<f64>>> {
+    if pairs == 0 {
+        return Ok(vec![]);
+    }
+    let rotation = numerics::frame(pairs, d)?;
+    if pairs >= d {
+        return Ok(rotation);
+    }
+    let axes = principal_axes(rows, d, pairs)?;
+    Ok(rotation
+        .iter()
+        .map(|row| {
+            (0..d)
+                .map(|j| row.iter().zip(&axes).map(|(x, a)| x * a[j]).sum())
+                .collect()
+        })
+        .collect())
+}
+
+// Exact likelihood derivatives. For Student errors the observed curvature
+// can be negative, so only the optimization step is damped.
+fn laplace_fit(
+    prior: &Prior,
+    rows: &mut [Row],
+    student: Option<f64>,
+) -> Result<(Vec<f64>, Mat<f64>, f64)> {
+    let initial = if student.is_some() {
+        let working: Vec<_> = rows.iter().map(|r| (r.y, r.weight)).collect();
+        solve(prior, rows, &working)?.0
+    } else {
+        prior.mean.clone()
+    };
+    let objective = |beta: &[f64]| {
+        let delta: Vec<_> = beta.iter().zip(&prior.mean).map(|(x, m)| x - m).collect();
+        let mut h = prior.precision.clone();
+        let mut grad: Vec<f64> = (0..beta.len())
+            .map(|i| delta.iter().enumerate().map(|(j, d)| h[(i, j)] * d).sum())
             .collect();
-        let (next, factor) = solve(prior, rows, &working)?;
-        for (m, v) in mean.iter_mut().zip(next) {
-            *m = 0.25 * *m + 0.75 * v;
+        let mut loss = 0.5 * dot(&delta, &grad);
+        for r in rows.iter() {
+            let eta = dot(&r.x, beta);
+            let (slope, curvature) = if let Some(nu) = student {
+                let e = eta - r.y;
+                let u = r.weight * e * e;
+                let k = (nu + 1.) * r.weight / (nu + u);
+                loss += nu.midpoint(1.) * (u / nu).ln_1p();
+                (k * e, k * (nu - u) / (nu + u))
+            } else {
+                let p = nn::sigmoid(eta);
+                loss += r.weight * nn::softplus(if r.y > 0. { -eta } else { eta });
+                (r.weight * (p - r.y), r.weight * p * (1. - p))
+            };
+            for (i, &x) in r.x.iter().enumerate() {
+                grad[i] += slope * x;
+                for j in 0..=i {
+                    h[(i, j)] += curvature * x * r.x[j];
+                }
+            }
         }
-        lower = factor;
+        (loss, grad, h)
+    };
+    let (mean, lower, loss) =
+        numerics::minimize(initial, if student.is_some() { 50 } else { 15 }, objective)?;
+    let mut evidence = 0.5 * (log_det(&prior.lower) - log_det(&lower)) - loss;
+    if let Some(nu) = student {
+        evidence += rows.len() as f64
+            * (nn::ln_gamma(nu.midpoint(1.))
+                - nn::ln_gamma(0.5 * nu)
+                - 0.5 * (nu * std::f64::consts::PI).ln())
+            + 0.5 * rows.iter().map(|r| r.weight.ln()).sum::<f64>();
+    } else {
+        for row in rows {
+            let p = nn::sigmoid(dot(&row.x, &mean));
+            row.weight *= (p * (1. - p)).max(1e-12);
+        }
     }
-    for row in rows {
-        let p = nn::sigmoid(dot(&row.x, &mean));
-        row.weight *= (p * (1. - p)).max(1e-8);
-    }
-    Ok((mean, lower))
+    Ok((mean, lower, finite(evidence)?))
 }
 
 fn robust_fit(prior: &Prior, rows: &[Row], initial: &[f64], variance: f64) -> Result<Vec<f64>> {
@@ -403,24 +480,18 @@ impl BankPosterior {
         let prior = Prior::new(s, &h)?;
         let mut rows = context_rows(c, &h, s.feature_dim)?;
         let binary = s.response_kind == ResponseKind::Bernoulli;
-        let (mean, lower) = if binary {
-            logistic_fit(&prior, &mut rows)?
+        let (mean, lower, laplace) = if binary || s.student_nu.is_some() {
+            let (mean, lower, evidence) = laplace_fit(&prior, &mut rows, s.student_nu)?;
+            (mean, lower, Some(evidence))
         } else {
             let obs: Vec<_> = rows.iter().map(|r| (r.y, r.weight)).collect();
-            solve(&prior, &rows, &obs)?
+            let (mean, lower) = solve(&prior, &rows, &obs)?;
+            (mean, lower, None)
         };
         let n = rows.len() as f64;
         let shape = prior.a + 0.5 * n;
         let log_ratio = log_det(&lower) - log_det(&prior.lower);
-        let delta: Vec<_> = mean.iter().zip(&prior.mean).map(|(a, b)| a - b).collect();
-        let mut energy = (0..mean.len())
-            .map(|i| {
-                (i..mean.len())
-                    .map(|j| prior.lower[(j, i)] * delta[j])
-                    .sum::<f64>()
-                    .powi(2)
-            })
-            .sum::<f64>();
+        let mut energy = prior.energy(&mean);
         for row in &mut rows {
             row.white = whiten(&lower, &row.x)?;
             row.leverage = finite(row.weight * norm2(&row.white))?;
@@ -431,7 +502,9 @@ impl BankPosterior {
         }
         let b = finite(prior.b + 0.5 * energy)?;
         let volume = 0.5 * (rows.iter().map(|r| r.weight.ln()).sum::<f64>() - log_ratio);
-        let log_evidence = finite(if binary || rows.is_empty() {
+        let log_evidence = finite(if let Some(evidence) = laplace {
+            evidence
+        } else if rows.is_empty() {
             0.
         } else if let Some(sd) = prior.noise {
             volume - n * (nn::HALF_LN_2PI + sd.ln()) - 0.5 * energy / sd.powi(2)
@@ -440,12 +513,16 @@ impl BankPosterior {
                 + prior.a * prior.b.ln()
                 - shape * b.ln()
         })?;
-        let noise = if binary { Some(1.) } else { prior.noise };
+        let noise = if laplace.is_some() {
+            Some(1.)
+        } else {
+            prior.noise
+        };
         let variance = noise.map_or(b / shape, |sd| sd * sd);
         if !positive(variance) {
             return Err(numerical());
         }
-        let robust = if binary || rows.is_empty() {
+        let robust = if laplace.is_some() || rows.is_empty() {
             mean.clone()
         } else {
             robust_fit(&prior, &rows, &mean, variance)?
@@ -498,6 +575,7 @@ impl BankPosterior {
             directions,
             candidate: h,
             states,
+            student_nu: s.student_nu,
             token,
         })
     }
@@ -553,9 +631,51 @@ pub(super) struct Projection {
     factors: Vec<f64>,
     pub(super) innovation_sd: f64,
     features: [f64; HEAD_WIDTH - GATE_WIDTH],
+    pub(super) omitted: f64,
 }
 
 impl Projection {
+    pub(super) fn structured(location: f64, factors: Vec<f64>, innovation_sd: f64) -> Self {
+        let mut features = [0.; HEAD_WIDTH - GATE_WIDTH];
+        features[0] = location;
+        features[2] = innovation_sd.max(1e-12).ln();
+        features[3] = norm2(&factors);
+        Self {
+            location,
+            factors,
+            innovation_sd,
+            features,
+            omitted: 0.,
+        }
+    }
+
+    /// Keep a shared shift for each sign pair, adjusting the common
+    /// intercept to integrate the total posterior logit variance.
+    pub(super) fn logit_correction(&self) -> f64 {
+        let variance = self.features[3];
+        let target = self.location / (1. + std::f64::consts::PI * variance / 8.).sqrt();
+        if self.factors.is_empty() {
+            return target - self.location;
+        }
+        let mut center = target;
+        for _ in 0..8 {
+            let mut error = 0.;
+            let mut derivative = 0.;
+            for &v in &self.factors {
+                for shift in [-v, v] {
+                    let p = nn::sigmoid(center + shift);
+                    error += p - nn::sigmoid(target);
+                    derivative += p * (1. - p);
+                }
+            }
+            if error.abs() < 1e-13 || derivative < 1e-15 {
+                break;
+            }
+            center -= (error / derivative).clamp(-4., 4.);
+        }
+        center - self.location
+    }
+
     pub(super) fn node(&self, gate: &[f64; GATE_WIDTH], r: usize) -> ([f64; HEAD_WIDTH], f64) {
         let shift = gate[14] * self.factors.get(r / 2).copied().unwrap_or(0.);
         let mut token = [0.; HEAD_WIDTH];
@@ -567,7 +687,7 @@ impl Projection {
 }
 
 impl BankPosterior {
-    pub(super) fn latent_moments(&self, queries: &[Query], j: usize) -> Result<(f64, f64)> {
+    fn design<'a>(&'a self, queries: &'a [Query], j: usize) -> Result<(&'a [f64], f64)> {
         let q = &queries[j];
         let h = &self.candidate;
         if !h.query_features.is_empty() {
@@ -582,12 +702,35 @@ impl BankPosterior {
             .get(j)
             .copied()
             .unwrap_or(q.rel_precision);
-        let prediction = self.predictive(x, w)?;
-        let kappa = self.variance().unwrap_or(self.scale / self.shape);
-        Ok((
-            prediction.location,
-            finite(kappa * norm2(&prediction.whitened))?,
-        ))
+        Ok((x, w))
+    }
+
+    pub(super) fn component(
+        &self,
+        queries: &[Query],
+        latent: bool,
+        log_weight: f64,
+    ) -> Result<ContinuousComponent> {
+        size(queries.len(), self.mean.len())?;
+        let scatter = self
+            .known_noise_sd
+            .map_or(self.scale / self.shape, |v| v * v);
+        let mut part = ContinuousComponent {
+            log_weight,
+            mean: vec![],
+            factor: vec![],
+            diag_var: vec![],
+            df: self.known_noise_sd.is_none().then_some(2. * self.shape),
+        };
+        for j in 0..queries.len() {
+            let (x, w) = self.design(queries, j)?;
+            let pred = self.predictive(x, w)?;
+            part.mean.push(pred.location);
+            part.factor
+                .push(pred.whitened.iter().map(|v| v * scatter.sqrt()).collect());
+            part.diag_var.push(if latent { 0. } else { scatter / w });
+        }
+        Ok(part)
     }
 
     pub(super) fn project(
@@ -599,23 +742,15 @@ impl BankPosterior {
         latent: bool,
     ) -> Result<Projection> {
         let q = &queries[j];
-        let h = &self.candidate;
-        if !h.query_features.is_empty() {
-            dimension(queries.len(), h.query_features.len())?;
-        }
-        if !h.query_rel_precision.is_empty() {
-            dimension(queries.len(), h.query_rel_precision.len())?;
-        }
-        let x = h.query_features.get(j).unwrap_or(&q.features);
-        let w = h
-            .query_rel_precision
-            .get(j)
-            .copied()
-            .unwrap_or(q.rel_precision);
+        let (x, w) = self.design(queries, j)?;
         let prediction = self.predictive(x, w)?;
         let u = &prediction.whitened;
         let mut factors: Vec<_> = self.directions.iter().map(|axis| dot(u, axis)).collect();
-        let omitted = (norm2(u) - norm2(&factors)).max(0.);
+        let omitted = if self.directions.len() >= u.len() {
+            0.
+        } else {
+            (norm2(u) - norm2(&factors)).max(0.)
+        };
         // At infinite Student variance use the predictive scale as the baseline.
         let kappa = self.variance().unwrap_or(self.scale / self.shape);
         for f in &mut factors {
@@ -626,11 +761,8 @@ impl BankPosterior {
         } else {
             kappa * (1. / w + omitted)
         };
-        let mut innovation_sd = raw_var.sqrt() / q_scale.scale;
-        if latent {
-            innovation_sd = innovation_sd.max(1e-3);
-        }
-        if !positive(innovation_sd) {
+        let innovation_sd = raw_var.sqrt() / q_scale.scale;
+        if !innovation_sd.is_finite() {
             return Err(numerical());
         }
         let location = q_scale.standardize(prediction.location)?;
@@ -673,7 +805,7 @@ impl BankPosterior {
         let features = [
             location,
             0.,
-            innovation_sd.ln(),
+            innovation_sd.max(1e-12).ln(),
             norm2(u),
             omitted,
             local[0],
@@ -699,6 +831,7 @@ impl BankPosterior {
             factors,
             innovation_sd,
             features,
+            omitted,
         })
     }
 }

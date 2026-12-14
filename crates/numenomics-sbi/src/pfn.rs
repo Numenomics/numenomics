@@ -1,6 +1,9 @@
 //! A prior-fitted mixture for whole response blocks. Conditioning consumes only
 //! visible data. Each query has its own emission given a common latent state.
 //! Training differentiates the smooth law, deployment scores the released tickets.
+//! [`JointPrediction::continuous_law`] also exposes an unquantized joint law
+//! for continuous responses in analytic and learned modes. Its component
+//! weights and latent variables are shared across the requested block.
 //!
 //! The analytic offsets assume an exogenous design. Precompute causal features
 //! (including each candidate's query rows) before selecting a forecast block.
@@ -33,13 +36,21 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use serde::{Deserialize, Serialize};
 
 mod bank;
+mod continuous;
+mod gp;
 mod law;
 mod model;
+mod nonlinear;
+mod numerics;
+mod process;
 pub mod synthetic;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v2;
 
 pub use bank::{AnalyticPrediction, BankPosterior};
+pub use continuous::{ContinuousComponent, EllipticalMixture};
 pub use law::{Grid, JointPrediction, LinearMoments, Marginal, PredictionTable};
 pub use model::{BatchStats, Conditioned, DeFinettiEpistemicPFN, FrozenPfn, TrainingState};
 
@@ -115,7 +126,8 @@ pub enum PfnMode {
 #[serde(default, deny_unknown_fields)]
 pub struct PfnConfig {
     /// One for an undisplaced state per design, otherwise an even pilot
-    /// budget. A bank always receives at least one sign pair per design.
+    /// budget. Large banks can expand the budget to retain shared directions.
+    /// A fully specified media node needs no further coefficient directions.
     /// Balanced mode requires a power of two and rounds any expansion up.
     pub n_states: usize,
     pub n_interior_bars: usize,
@@ -133,6 +145,9 @@ pub struct PfnConfig {
     /// Fixed transport strength. If absent, match the analytic variance
     /// between state means on the grid 0, 1/8, ..., 1.
     pub balanced_rho: Option<f64>,
+    /// Include the unquantized process law in analytic and learned predictions.
+    #[serde(default = "default_true")]
+    pub emit_continuous_law: bool,
 }
 
 impl Default for PfnConfig {
@@ -152,6 +167,7 @@ impl Default for PfnConfig {
             max_grad_norm: 1.,
             mode: PfnMode::Learned,
             balanced_rho: None,
+            emit_continuous_law: true,
         }
     }
 }
@@ -186,6 +202,10 @@ impl PfnConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn one() -> f64 {
     1.
 }
@@ -209,6 +229,28 @@ pub struct BankCandidate {
     pub query_rel_precision: Vec<f64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpKernelKind {
+    Rbf,
+    Matern32,
+}
+
+fn default_gp_noise() -> f64 {
+    0.1
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GpKernelSpec {
+    pub kind: GpKernelKind,
+    pub length_scale: f64,
+    #[serde(default = "one")]
+    pub amplitude: f64,
+    #[serde(default = "default_gp_noise")]
+    pub noise_sd: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VisibleSpec {
@@ -226,6 +268,18 @@ pub struct VisibleSpec {
     pub prior_scale: Option<f64>,
     /// Structural linear contrast without future observation noise.
     pub latent: bool,
+    /// Student observation degrees of freedom, with scale 1/sqrt(relative precision).
+    pub student_nu: Option<f64>,
+    /// Use timestamps when supplied, otherwise use feature coordinates.
+    pub gp_kernel: Option<GpKernelSpec>,
+    /// Condition stationary AR(1) innovations on the final context residual.
+    pub residual_ar1: bool,
+    /// Supported constraints are `unconstrained`, `positive_media`, and `simplex_donors`.
+    pub effect_constraint: Option<String>,
+    /// Number of trailing random-effect columns in a grouped design.
+    pub pooling_group_dim: Option<usize>,
+    /// Average over linear, GP, robust and eligible time-series candidates.
+    pub auto_discover: Option<bool>,
     pub bank_candidates: Vec<BankCandidate>,
 }
 
@@ -243,6 +297,12 @@ impl Default for VisibleSpec {
             prior_center: 0.,
             prior_scale: Some(1.),
             latent: false,
+            student_nu: None,
+            gp_kernel: None,
+            residual_ar1: false,
+            effect_constraint: None,
+            pooling_group_dim: None,
+            auto_discover: None,
             bank_candidates: vec![],
         }
     }
@@ -259,6 +319,9 @@ pub struct Context {
     pub group_ids: Vec<u64>,
     #[serde(default)]
     pub timestamps: Vec<f64>,
+    /// Row, lag (current first), then channel.
+    #[serde(default)]
+    pub lag_windows: Vec<Vec<Vec<f64>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -271,6 +334,10 @@ pub struct Query {
     pub group_id: u64,
     #[serde(default)]
     pub timestamp: f64,
+    #[serde(default)]
+    pub lag_windows: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub policy_lag_windows: Vec<Vec<f64>>,
     /// Distinct named events receive order-independent substreams. Deduplicate
     /// repeated references before prediction. Anonymous rows are fresh replicates.
     #[serde(default)]
@@ -285,6 +352,8 @@ impl Query {
             rel_precision: 1.,
             group_id: 0,
             timestamp: 0.,
+            lag_windows: vec![],
+            policy_lag_windows: vec![],
             event_id: None,
         }
     }

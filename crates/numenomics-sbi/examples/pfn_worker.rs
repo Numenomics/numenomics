@@ -110,7 +110,12 @@ impl Worker {
                 spec,
                 context,
                 queries,
-            } => serde_json::to_value(self.predict(&spec, &context, &queries)?.table())?,
+            } => {
+                let prediction = self.predict(&spec, &context, &queries)?;
+                let mut table = serde_json::to_value(prediction.table())?;
+                table["continuous_law"] = serde_json::to_value(prediction.continuous_law())?;
+                table
+            }
             Request::EvalProbes {
                 spec,
                 context,
