@@ -906,8 +906,12 @@ mod tests {
             PrismEncoder::fit_dense_with_train_summaries(&tr_y, n_tr, d_y, &tr_u, d_th)
                 .expect("fit dense oof");
         let s_dim = enc.summary_dim();
-        // Raw 3*8 = 24 + moment targets (2*2 + 1 = 5) = 29.
-        assert_eq!(s_dim, 3 * d_y + 5);
+        // Direct linear coords (`d_y = 8`) + top-10 nonlinear/pairwise coords + R^2-filtered
+        // informative moment targets (`1..=5`), pruning uninformative noise columns.
+        assert!(
+            (d_y + 10 + 1..=d_y + 10 + 5).contains(&s_dim),
+            "unexpected dense v2 summary_dim={s_dim}"
+        );
         assert_eq!(oof_s.len(), n_tr * s_dim);
         assert!(oof_s.iter().all(|v| v.is_finite()));
 
@@ -1089,5 +1093,217 @@ mod tests {
             restored.summary().calibration.ood_q95_threshold.is_finite(),
             "frozen selection-split OOD threshold must be finite prior to calibration"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_phase3_encoder_invariants_and_selection_isolation() {
+        let mut rng = Substream::new(2026_1215, PhaseDomain::Pilot, 101, 0);
+
+        // 1. High-D binary GLM observations (`d_y = 64` binary `{0, 1}`, `d_theta = 4`):
+        //    Deduplicates redundant transforms and omits noisy raw indicator bits.
+        let n_tr = 96;
+        let d_y = 64;
+        let d_th = 4;
+        let mut design = vec![0.0; d_y * d_th];
+        for v in &mut design {
+            *v = 0.7 * rng.normal_f64();
+        }
+        let mut train_u = vec![0.0; n_tr * d_th];
+        let mut train_y = vec![0.0; n_tr * d_y];
+        for i in 0..n_tr {
+            for k in 0..d_th {
+                train_u[i * d_th + k] = rng.normal_f64();
+            }
+            for j in 0..d_y {
+                let mut eta = 0.0;
+                for k in 0..d_th {
+                    eta += design[j * d_th + k] * train_u[i * d_th + k];
+                }
+                let p = 1.0 / (1.0 + (-eta).exp());
+                train_y[i * d_y + j] = if rng.uniform_f64() < p { 1.0 } else { 0.0 };
+            }
+        }
+        let (enc_bin, s_bin) =
+            PrismEncoder::fit_dense_with_train_summaries(&train_y, n_tr, d_y, &train_u, d_th)
+                .expect("fit binary dense encoder");
+        assert!(
+            enc_bin.summary_dim() <= 20,
+            "binary high-D encoder must compress purely to informative projections, got {}",
+            enc_bin.summary_dim()
+        );
+        assert!(s_bin.iter().all(|v| v.is_finite()));
+
+        // 2. ExchangeableSet v2 gated subpopulation pooling:
+        //    Strictly permutation-invariant AND separates choice-conditioned RT distributions
+        //    that share identical global marginal `(mean, std, min, max)`!
+        let mut items = Vec::new();
+        let mut offsets = vec![0_usize];
+        let mut set_u = Vec::new();
+        for _ in 0..24 {
+            let th = rng.normal_f64();
+            set_u.push(th);
+            set_u.push(0.5 * rng.normal_f64());
+            for _t in 0..20 {
+                let choice = if rng.uniform_f64() < 0.5 { 1.0 } else { -1.0 };
+                let rt = 0.4 + (0.25 * th * choice).exp() * (0.2 + 0.1 * rng.uniform_f64());
+                items.push(rt);
+                items.push(choice);
+            }
+            offsets.push(items.len() / 2);
+        }
+        let enc_set = PrismEncoder::fit_ragged(
+            ObservationSchema::ExchangeableSet { item_dim: 2 },
+            &items,
+            &offsets,
+            &set_u,
+            2,
+            42,
+        )
+        .expect("fit set v2");
+        // Dataset A: choice=+1 has fast RT (0.3, 0.5), choice=-1 has slow RT (0.9, 1.1)
+        // Dataset B: choice=+1 has slow RT (0.9, 1.1), choice=-1 has fast RT (0.3, 0.5)
+        // Both have identical marginal RT multiset {0.3, 0.5, 0.9, 1.1} and choice multiset {-1,-1,+1,+1}!
+        let set_a = [0.3, 1.0, 0.5, 1.0, 0.9, -1.0, 1.1, -1.0];
+        let set_a_perm = [1.1, -1.0, 0.5, 1.0, 0.9, -1.0, 0.3, 1.0];
+        let set_b = [0.9, 1.0, 1.1, 1.0, 0.3, -1.0, 0.5, -1.0];
+        let sa = enc_set.encode_ragged(&set_a, 4).expect("encode set_a");
+        let sa_perm = enc_set
+            .encode_ragged(&set_a_perm, 4)
+            .expect("encode set_a_perm");
+        let sb = enc_set.encode_ragged(&set_b, 4).expect("encode set_b");
+        for (x, y) in sa.iter().zip(&sa_perm) {
+            assert!(
+                (x - y).abs() < 1e-12,
+                "ExchangeableSet v2 violated permutation invariance: {sa:?} vs {sa_perm:?}"
+            );
+        }
+        let diff_ab: f64 = sa.iter().zip(&sb).map(|(x, y)| (x - y).abs()).sum();
+        assert!(
+            diff_ab > 1e-2,
+            "Gated subpopulation summary failed to separate mirrored choice-RT sets: diff={diff_ab}"
+        );
+
+        // 3. Sequence1D v2 directed lags & DFT phase distinguish time-reversed oscillations.
+        let mut seq_items = Vec::new();
+        let mut seq_offsets = vec![0_usize];
+        let mut seq_u = Vec::new();
+        for _ in 0..20 {
+            let phase = rng.uniform_f64() * 3.0;
+            seq_u.push(phase);
+            for t in 0..16 {
+                let ang = 0.4 * f64::from(t) + phase;
+                seq_items.push(ang.cos());
+                seq_items.push((ang - 0.8).cos()); // channel 1 lags channel 0
+            }
+            seq_offsets.push(seq_items.len() / 2);
+        }
+        let enc_seq = PrismEncoder::fit_ragged(
+            ObservationSchema::Sequence1D { channels: 2 },
+            &seq_items,
+            &seq_offsets,
+            &seq_u,
+            1,
+            99,
+        )
+        .expect("fit seq v2");
+        let fwd_seq: Vec<f64> = (0..16)
+            .flat_map(|t| {
+                let a = 0.4 * f64::from(t);
+                [a.cos(), (a - 0.8).cos()]
+            })
+            .collect();
+        let rev_seq: Vec<f64> = (0..16)
+            .rev()
+            .flat_map(|t| {
+                let a = 0.4 * f64::from(t);
+                [a.cos(), (a - 0.8).cos()]
+            })
+            .collect();
+        let sf = enc_seq.encode_ragged(&fwd_seq, 16).expect("encode fwd");
+        let sr = enc_seq.encode_ragged(&rev_seq, 16).expect("encode rev");
+        let diff_seq: f64 = sf.iter().zip(&sr).map(|(x, y)| (x - y).abs()).sum();
+        assert!(
+            diff_seq > 1e-2,
+            "Sequence1D v2 failed to distinguish directed lead/lag under time reversal"
+        );
+
+        // 4. LocalBankKde selection-split isolation: perturbing `sel_s, sel_u` leaves KDE unchanged.
+        let kde_a = LocalBankKde::fit(
+            &s_bin,
+            &train_u,
+            n_tr,
+            &s_bin[..16 * enc_bin.summary_dim()],
+            &train_u[..16 * d_th],
+            16,
+            enc_bin.summary_dim(),
+            d_th,
+        )
+        .expect("kde_a");
+        let zeros_s = vec![99.0; 16 * enc_bin.summary_dim()];
+        let zeros_u = vec![-99.0; 16 * d_th];
+        let kde_b = LocalBankKde::fit(
+            &s_bin,
+            &train_u,
+            n_tr,
+            &zeros_s,
+            &zeros_u,
+            16,
+            enc_bin.summary_dim(),
+            d_th,
+        )
+        .expect("kde_b");
+        assert_eq!(
+            kde_a, kde_b,
+            "LocalBankKde must not leak selection-split data into k/bw tuning"
+        );
+
+        // 5. ExchangeableSet extrema retention across larger item_dim (`item_dim = 6`) in both
+        //    small-N (`n_train = 8`) and ridge-selected (`n_train = 24`) branches.
+        for n_sets_ext in [8_usize, 24] {
+            let mut ext_items = Vec::new();
+            let mut ext_offsets = vec![0_usize];
+            let mut ext_u = Vec::new();
+            for _ in 0..n_sets_ext {
+                ext_u.push(rng.normal_f64());
+                for _ in 0..32 {
+                    for _ in 0..6 {
+                        ext_items.push(rng.normal_f64());
+                    }
+                }
+                ext_offsets.push(ext_items.len() / 6);
+            }
+            let enc_ext = PrismEncoder::fit_ragged(
+                ObservationSchema::ExchangeableSet { item_dim: 6 },
+                &ext_items,
+                &ext_offsets,
+                &ext_u,
+                1,
+                123,
+            )
+            .expect("fit item_dim=6 set");
+            // Construct two N=40 sets with identical mean & variance on coord 5, differing ONLY
+            // in symmetric extreme pair (-2.0, +2.0) vs (-1.6, -1.2, +1.2, +1.6) (both sum=0, sum_sq=8!).
+            let mut q_a = vec![0.0; 40 * 6];
+            let mut q_b = vec![0.0; 40 * 6];
+            q_a[5] = -2.0;
+            q_a[6 + 5] = 2.0;
+            // (-1.6)^2 + (-1.2)^2 + 1.2^2 + 1.6^2 = 2.56 + 1.44 + 1.44 + 2.56 = 8.0, sum = 0!
+            q_b[5] = -1.6;
+            q_b[6 + 5] = -1.2;
+            q_b[2 * 6 + 5] = 1.2;
+            q_b[3 * 6 + 5] = 1.6;
+            let ea = enc_ext.encode_ragged(&q_a, 40).expect("ea");
+            let eb = enc_ext.encode_ragged(&q_b, 40).expect("eb");
+            let max_diff = ea
+                .iter()
+                .zip(&eb)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_diff > 1e-2,
+                "ExchangeableSet item_dim=6 n_train={n_sets_ext} dropped exact extrema (max_diff={max_diff})"
+            );
+        }
     }
 }

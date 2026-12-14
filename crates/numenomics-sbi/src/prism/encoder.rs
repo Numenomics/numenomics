@@ -1,16 +1,19 @@
 //! Structure-aware observation encoders (`ObservationSchema`, `PrismEncoder`).
 //!
 //! Supports three observation schemas with train-split-only fitting and zero leakage:
-//! - [`ObservationSchema::DenseVector`]: robust median/IQR-or-std standardization + signed `log1p`,
-//!   plus cross-validated ridge compression onto `[u, u^2]` when `dim > 16`.
+//! - [`ObservationSchema::DenseVector`]: discrete/binary coordinate deduplication, undamped linear
+//!   standardization + heavy-tail `log1p` features, pairwise quadratic cross-products `z_a * z_b`
+//!   (all pairs for `d_y <= 12`, top-informative continuous pairs for `d_y > 12`), and per-target
+//!   5-fold CV ridge compression with out-of-fold $R^2$ pruning and SNR scaling.
 //! - [`ObservationSchema::ExchangeableSet`]: variable-`N` `DeepSet++` permutation-invariant
-//!   encoder combining exact 1st & 2nd empirical moments (mean, std, upper-triangular covariance,
-//!   min, max, count features) with a deterministic multi-scale orthogonal `SiLU` feature bank
-//!   pooled by `(mean, centered_std, max)` and compressed by train-split CV ridge onto
-//!   `[u, u^2, u_a * u_b]`.
-//! - [`ObservationSchema::Sequence1D`]: variable-length `T x channels` summary pooling global
-//!   moments, start/end/peak position, first-difference statistics, lag-1/2 autocovariances,
-//!   quartile segment means, cross-channel covariances, and length features.
+//!   encoder combining exact undamped & robust 1st/2nd moments, exact sample extrema `(min, max)`
+//!   at all sample sizes, 7 quantiles, subpopulation-gated conditional moments (choice/censoring/sign
+//!   stratification + smooth `softplus` gates), and a deterministic multi-scale `SiLU` feature bank
+//!   compressed by per-target CV ridge.
+//! - [`ObservationSchema::Sequence1D`]: variable-length `T x channels` summary combining global &
+//!   differential statistics, dyadic autocovariances, directed lagged cross-channel covariances,
+//!   phase-preserving complex DFT features (real/imag + log-amplitude), quartile segment means, and
+//!   a linearly resampled trajectory grid.
 
 #![allow(
     clippy::many_single_char_names,
@@ -18,6 +21,8 @@
     clippy::needless_range_loop,
     clippy::cast_precision_loss
 )]
+
+use core::f64::consts::PI;
 
 use faer::linalg::matmul::matmul;
 use faer::linalg::solvers::Solve;
@@ -32,8 +37,10 @@ use crate::nn::silu;
 const SUMMARY_CLIP: f64 = 20.0;
 /// Random-feature bank width for `ExchangeableSet`.
 const SET_RF_DIM: usize = 32;
-/// Maximum raw dense dimension before applying ridge compression.
+/// Maximum raw dense dimension before applying high-D compression.
 const DENSE_COMPRESS_THRESHOLD: usize = 16;
+/// Harmonic DFT frequencies extracted per sequence channel.
+const SEQ_DFT_FREQS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
 
 /// Observation structure schema handled by [`PrismEncoder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,27 +149,66 @@ impl SetFeatureBank {
 
 /// Structure-aware observation encoder producing compact, standardized summary vectors `s(Y)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PrismEncoder {
     schema: ObservationSchema,
     /// Per-element robust location (median) computed strictly on train split.
     elem_med: Vec<f64>,
     /// Per-element robust scale (IQR/1.349 or std, floored at 1e-6) computed strictly on train split.
     elem_scale: Vec<f64>,
+    /// Per-element linear mean on train split (`#[serde(default)]` for v1 compatibility).
+    #[serde(default)]
+    elem_mean: Vec<f64>,
+    /// Per-element linear std on train split (`#[serde(default)]` for v1 compatibility).
+    #[serde(default)]
+    elem_std: Vec<f64>,
+    /// Per-element discrete-support indicator (`<= 3` distinct values on train split).
+    #[serde(default)]
+    col_is_discrete: Vec<bool>,
+    /// Dense primary coordinate indices `0..dim` used to form pairwise cross-products `z_a * z_b`.
+    #[serde(default)]
+    dense_interaction_cols: Vec<usize>,
+    /// Whether v2 dense feature layout is active (`false` on deserialized v1 artifacts).
+    #[serde(default)]
+    dense_v2: bool,
+    /// Whether v2 exchangeable-set feature layout is active (`false` on deserialized v1 artifacts).
+    #[serde(default)]
+    set_v2: bool,
+    /// Whether v2 sequence feature layout is active (`false` on deserialized v1 artifacts).
+    #[serde(default)]
+    seq_v2: bool,
+    /// Resampled temporal grid length per channel when `seq_v2` is active.
+    #[serde(default)]
+    seq_grid_len: usize,
+    /// Number of leading coordinates in `s` that are direct linear observation coordinates.
+    #[serde(default)]
+    direct_linear_prefix: usize,
     /// Optional random-feature bank for `ExchangeableSet`.
     set_rf: Option<SetFeatureBank>,
     /// Optional CV ridge projector mapping rich raw features to posterior-moment summaries.
     ridge: Option<RidgeProjector>,
-    /// Indices of top-informative raw features kept alongside `ridge` when input is high-dimensional.
+    /// Indices of top-informative raw features kept alongside `ridge`.
     kept_raw_indices: Vec<usize>,
     /// Output summary mean on train split (for final standardization).
     out_mean: Vec<f64>,
-    /// Output summary std on train split (floored at 1e-6).
+    /// Output summary std on train split (floored at 1e-6, incorporating SNR scaling on ridge cols).
     out_sd: Vec<f64>,
 }
 
 #[inline]
 fn signed_log1p(x: f64) -> f64 {
     x.signum() * x.abs().ln_1p()
+}
+
+#[inline]
+fn softplus_gate(x: f64) -> f64 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        x.exp()
+    } else {
+        x.exp().ln_1p()
+    }
 }
 
 /// Smooth $C^1$ identity-core / logarithmic-tail damping: exact identity for `|z| <= hinge`,
@@ -187,6 +233,11 @@ fn smooth_tail_damp(z: f64) -> f64 {
     smooth_tail_damp_with(z, HINGE, SCALE)
 }
 
+#[inline]
+fn smooth_linear_damp(z: f64) -> f64 {
+    smooth_tail_damp_with(z, 12.0, 4.0)
+}
+
 /// Linearly interpolated quantile `p in [0, 1]` on a pre-sorted non-empty slice.
 #[inline]
 fn sorted_quantile(sorted: &[f64], p: f64) -> f64 {
@@ -205,12 +256,29 @@ fn sorted_quantile(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] + frac * (sorted[hi] - sorted[lo])
 }
 
-/// Compute column-wise robust `(median, scale)` on row-major `[n_rows, dim]` data.
-fn compute_robust_loc_scale(data: &[f64], n_rows: usize, dim: usize) -> (Vec<f64>, Vec<f64>) {
+struct ColumnStats {
+    med: Vec<f64>,
+    rob_scale: Vec<f64>,
+    mean: Vec<f64>,
+    std: Vec<f64>,
+    is_discrete: Vec<bool>,
+}
+
+/// Compute column-wise robust `(median, rob_scale)`, linear `(mean, std)`, and `is_discrete` (`<= 3` distinct values).
+fn compute_column_stats(data: &[f64], n_rows: usize, dim: usize) -> ColumnStats {
     let mut med = vec![0.0; dim];
-    let mut scale = vec![1.0; dim];
+    let mut rob_scale = vec![1.0; dim];
+    let mut mean = vec![0.0; dim];
+    let mut std = vec![1.0; dim];
+    let mut is_discrete = vec![false; dim];
     if n_rows == 0 {
-        return (med, scale);
+        return ColumnStats {
+            med,
+            rob_scale,
+            mean,
+            std,
+            is_discrete,
+        };
     }
     let mut col = Vec::with_capacity(n_rows);
     for j in 0..dim {
@@ -236,38 +304,87 @@ fn compute_robust_loc_scale(data: &[f64], n_rows: usize, dim: usize) -> (Vec<f64
         let q25 = col[n / 4];
         let q75 = col[(3 * n) / 4];
         let iqr_scale = (q75 - q25) / 1.348_979_500_392_163_4;
-        let mean = sum / (n as f64);
-        let var: f64 = col.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>()
+        let m = sum / (n as f64);
+        let var: f64 = col.iter().map(|&v| (v - m) * (v - m)).sum::<f64>()
             / ((n.saturating_sub(1)).max(1) as f64);
-        let sd = var.sqrt();
-        scale[j] = if iqr_scale > 1e-6 {
-            iqr_scale
-        } else {
-            sd.max(1e-6)
-        };
+        let sd = var.sqrt().max(1e-6);
+        mean[j] = m;
+        std[j] = sd;
+        rob_scale[j] = if iqr_scale > 1e-6 { iqr_scale } else { sd };
+
+        if n >= 8 {
+            let mut distinct = 1_usize;
+            let tol = 1e-12 * (1.0 + col[0].abs().max(col[n - 1].abs()));
+            let mut prev = col[0];
+            for &v in &col[1..] {
+                if (v - prev).abs() > tol {
+                    distinct += 1;
+                    prev = v;
+                    if distinct > 3 {
+                        break;
+                    }
+                }
+            }
+            is_discrete[j] = distinct <= 3;
+        }
     }
-    (med, scale)
+    ColumnStats {
+        med,
+        rob_scale,
+        mean,
+        std,
+        is_discrete,
+    }
 }
 
 /// Build target posterior-moment matrix `T` from whitened `u` (`[n, d_u]`):
-/// `[u, u^2]` (plus cross-products `u_a * u_b` when `include_cross && d_u <= 6`).
+/// - `0..d_u`: primary linear posterior-mean targets `u_j`
+/// - next `d_u` (if `include_sat && d_u <= 16`): orthogonalized bounded-score targets `tanh(1.25 * u_j) - c_j * u_j`
+/// - next `d_u`: diagonal second-moment targets `u_j^2 - 1`
+/// - remaining (if `include_cross && d_u <= 10`): off-diagonal cross-moments `u_a * u_b`
 fn build_moment_targets(
     us: &[f64],
     n: usize,
     d_u: usize,
     include_cross: bool,
+    include_sat: bool,
 ) -> (Vec<f64>, usize) {
-    let n_cross = if include_cross && d_u <= 6 {
+    let use_sat = include_sat && d_u <= 16 && n >= 16;
+    let sat_slopes = if use_sat {
+        let mut slopes = vec![0.0; d_u];
+        for j in 0..d_u {
+            let mut num = 0.0;
+            let mut den = 0.0;
+            for i in 0..n {
+                let uj = us[i * d_u + j];
+                let tj = (1.25 * uj).tanh();
+                num += uj * tj;
+                den += uj * uj;
+            }
+            slopes[j] = if den > 1e-12 { num / den } else { 0.0 };
+        }
+        slopes
+    } else {
+        Vec::new()
+    };
+
+    let n_sat = if use_sat { d_u } else { 0 };
+    let n_cross = if include_cross && d_u <= 10 {
         d_u * (d_u.saturating_sub(1)) / 2
     } else {
         0
     };
-    let t_dim = 2 * d_u + n_cross;
+    let t_dim = 2 * d_u + n_sat + n_cross;
     let mut targets = Vec::with_capacity(n * t_dim);
     for i in 0..n {
         let u = &us[i * d_u..(i + 1) * d_u];
         for j in 0..d_u {
             targets.push(u[j]);
+        }
+        if use_sat {
+            for j in 0..d_u {
+                targets.push((1.25 * u[j]).tanh() - sat_slopes[j] * u[j]);
+            }
         }
         for j in 0..d_u {
             targets.push(u[j] * u[j] - 1.0);
@@ -283,19 +400,30 @@ fn build_moment_targets(
     (targets, t_dim)
 }
 
-/// Fit an internal 5-fold cross-validated ridge regression `X [n, p] -> T [n, q]` strictly inside
-/// the train split. Returns `(RidgeProjector, per_feature_importance[p], oof_preds[n * q])`.
-#[allow(clippy::too_many_lines)]
-fn fit_cv_ridge(
+struct RidgeFitOutput {
+    projector: RidgeProjector,
+    importance: Vec<f64>,
+    oof_preds: Vec<f64>,
+    kept_col_r2: Vec<f64>,
+}
+
+/// Fit an internal 5-fold cross-validated multi-lambda ridge regression `X [n, p] -> T [n, q]`
+/// strictly inside the train split, selecting the optimal L2 penalty per target column `c` and
+/// pruning uninformative zero-signal columns so dead moment predictions are never amplified to unit variance.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn fit_cv_ridge_filtered(
     x_flat: &[f64],
     n: usize,
     p: usize,
     t_flat: &[f64],
     q: usize,
-) -> (RidgeProjector, Vec<f64>, Vec<f64>) {
-    // Candidate relative lambdas (scaled by n_fold).
-    const LAMBDAS: [f64; 6] = [1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0];
-    // Center X and T so intercept is unpenalized.
+    primary_cols: usize,
+    min_primary_r2: f64,
+    min_secondary_r2: f64,
+) -> RidgeFitOutput {
+    const LAMBDAS: [f64; 12] = [
+        3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0, 30.0, 100.0,
+    ];
     let mut x_mean = vec![0.0; p];
     let mut t_mean = vec![0.0; q];
     let inv_n = 1.0 / (n.max(1) as f64);
@@ -318,16 +446,18 @@ fn fit_cv_ridge(
 
     let mut x_centered = vec![0.0; n * p];
     let mut t_centered = vec![0.0; n * q];
+    let mut tss_col = vec![0.0; q];
     for i in 0..n {
         for j in 0..p {
             x_centered[i * p + j] = x_flat[i * p + j] - x_mean[j];
         }
-        for j in 0..q {
-            t_centered[i * q + j] = t_flat[i * q + j] - t_mean[j];
+        for c in 0..q {
+            let tc = t_flat[i * q + c] - t_mean[c];
+            t_centered[i * q + c] = tc;
+            tss_col[c] += tc * tc;
         }
     }
 
-    // Helper to solve (X_tr^T X_tr + lambda * n_tr * I) Beta = X_tr^T T_tr via faer LLT.
     let solve_ridge = |xtx: &Mat<f64>, xtt: &Mat<f64>, reg: f64| -> Mat<f64> {
         let mut a = xtx.clone();
         for j in 0..p {
@@ -345,7 +475,6 @@ fn fit_cv_ridge(
         }
     };
 
-    // Precompute full centered X^T X and X^T T.
     let x_all = MatRef::from_row_major_slice(&x_centered, n, p);
     let t_all = MatRef::from_row_major_slice(&t_centered, n, q);
     let mut xtx_full = Mat::<f64>::zeros(p, p);
@@ -367,11 +496,10 @@ fn fit_cv_ridge(
         Par::Seq,
     );
 
-    // 5-fold CV (or 2-fold if tiny n) strictly on train data with exact fold-excluded centering.
     let n_folds = if n >= 25 { 5 } else { 2 };
-    let mut best_lambda = 1.0_f64;
-    let mut best_mse = f64::INFINITY;
-    let mut oof_preds = vec![0.0; n * q];
+    let mut best_lam_idx = vec![7_usize; q]; // default 1.0
+    let mut best_mse_col = vec![f64::INFINITY; q];
+    let mut oof_full = vec![0.0; n * q];
 
     if n >= 8 {
         let mut fold_tr_xtx = Vec::with_capacity(n_folds);
@@ -408,8 +536,6 @@ fn fit_cv_ridge(
                 Par::Seq,
             );
 
-            // Exact fold-excluded mean shifts relative to global mean:
-            // sum_{i not in f} x_c[i] = -sum_{i in f} x_c[i], so dx_tr = -sum_f / n_tr.
             let mut dx_tr = vec![0.0; p];
             let mut dt_tr = vec![0.0; q];
             for i in start..end {
@@ -429,7 +555,6 @@ fn fit_cv_ridge(
                 *v /= n_tr;
             }
 
-            // Parallel-axis correction for exact fold-excluded centered Gram matrices.
             let mut tr_xtx = xtx_full.clone();
             let mut tr_xtt = xtt_full.clone();
             for r in 0..p {
@@ -457,8 +582,9 @@ fn fit_cv_ridge(
             fold_xf_shifted.push(xf_shift);
         }
 
-        for &lam in &LAMBDAS {
-            let mut mse_sum = 0.0;
+        let mut mse_col = vec![0.0; q];
+        for (l_idx, &lam) in LAMBDAS.iter().enumerate() {
+            mse_col.fill(0.0);
             for f in 0..n_folds {
                 let (start, end) = fold_ranges[f];
                 let nf = end - start;
@@ -479,76 +605,157 @@ fn fit_cv_ridge(
                     let tr_row = &t_centered[(start + i) * q..(start + i + 1) * q];
                     for c in 0..q {
                         let diff = (dt_tr[c] + pred[(i, c)]) - tr_row[c];
-                        mse_sum += diff * diff;
+                        mse_col[c] += diff * diff;
                     }
                 }
             }
-            if mse_sum.is_finite() && mse_sum < best_mse {
-                best_mse = mse_sum;
-                best_lambda = lam;
+            for c in 0..q {
+                if mse_col[c].is_finite() && mse_col[c] < best_mse_col[c] {
+                    best_mse_col[c] = mse_col[c];
+                    best_lam_idx[c] = l_idx;
+                }
             }
         }
 
-        // Compute strict out-of-fold predictions at best_lambda.
-        for f in 0..n_folds {
-            let (start, end) = fold_ranges[f];
-            let nf = end - start;
-            let n_tr = (n - nf).max(1) as f64;
-            let beta = solve_ridge(&fold_tr_xtx[f], &fold_tr_xtt[f], best_lambda * n_tr);
-            let xf = MatRef::from_row_major_slice(&fold_xf_shifted[f], nf, p);
-            let mut pred = Mat::<f64>::zeros(nf, q);
-            matmul(
-                pred.as_mut(),
-                Accum::Replace,
-                xf,
-                beta.as_ref(),
-                1.0,
-                Par::Seq,
-            );
-            let dt_tr = &fold_dt_tr[f];
-            for i in 0..nf {
-                let dst = &mut oof_preds[(start + i) * q..(start + i + 1) * q];
-                for c in 0..q {
-                    dst[c] = t_mean[c] + dt_tr[c] + pred[(i, c)];
+        // Compute strict out-of-fold predictions for each distinct chosen lambda.
+        for (l_idx, &lam) in LAMBDAS.iter().enumerate() {
+            if !best_lam_idx.contains(&l_idx) {
+                continue;
+            }
+            for f in 0..n_folds {
+                let (start, end) = fold_ranges[f];
+                let nf = end - start;
+                let n_tr = (n - nf).max(1) as f64;
+                let beta = solve_ridge(&fold_tr_xtx[f], &fold_tr_xtt[f], lam * n_tr);
+                let xf = MatRef::from_row_major_slice(&fold_xf_shifted[f], nf, p);
+                let mut pred = Mat::<f64>::zeros(nf, q);
+                matmul(
+                    pred.as_mut(),
+                    Accum::Replace,
+                    xf,
+                    beta.as_ref(),
+                    1.0,
+                    Par::Seq,
+                );
+                let dt_tr = &fold_dt_tr[f];
+                for i in 0..nf {
+                    let dst = &mut oof_full[(start + i) * q..(start + i + 1) * q];
+                    for c in 0..q {
+                        if best_lam_idx[c] == l_idx {
+                            dst[c] = t_mean[c] + dt_tr[c] + pred[(i, c)];
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Refit on full train split with best_lambda.
-    let beta = solve_ridge(&xtx_full, &xtt_full, best_lambda * (n.max(1) as f64));
+    // Compute per-target-column out-of-fold R^2 and filter uninformative columns.
+    let mut col_r2 = vec![0.0; q];
+    for c in 0..q {
+        if n >= 8 && tss_col[c] > 1e-12 && best_mse_col[c].is_finite() {
+            col_r2[c] = (1.0 - best_mse_col[c] / tss_col[c]).clamp(-1.0, 1.0);
+        } else {
+            col_r2[c] = 0.25;
+        }
+    }
 
-    // Convert Beta [p, q] into row-major W [q, p] and intercept b = t_mean - W * x_mean.
-    let mut w = vec![0.0; q * p];
-    let mut b = vec![0.0; q];
+    let mut kept_cols = Vec::with_capacity(q);
+    for c in 0..q {
+        let thresh = if c < primary_cols {
+            min_primary_r2
+        } else {
+            min_secondary_r2
+        };
+        if col_r2[c] >= thresh {
+            kept_cols.push(c);
+        }
+    }
+    if kept_cols.is_empty() && q > 0 {
+        // Always retain at least the highest-R^2 primary target column.
+        let search_end = primary_cols.clamp(1, q);
+        let mut best_c = 0;
+        for c in 1..search_end {
+            if col_r2[c] > col_r2[best_c] {
+                best_c = c;
+            }
+        }
+        kept_cols.push(best_c);
+    }
+
+    // Refit full-split Beta columns for each distinct chosen lambda among kept_cols.
+    let q_kept = kept_cols.len();
+    let mut beta_kept = Mat::<f64>::zeros(p, q_kept);
+    for (l_idx, &lam) in LAMBDAS.iter().enumerate() {
+        let mut uses_lam = false;
+        for &c in &kept_cols {
+            if best_lam_idx[c] == l_idx {
+                uses_lam = true;
+                break;
+            }
+        }
+        if !uses_lam {
+            continue;
+        }
+        let beta_l = solve_ridge(&xtx_full, &xtt_full, lam * (n.max(1) as f64));
+        for (ko, &c) in kept_cols.iter().enumerate() {
+            if best_lam_idx[c] == l_idx {
+                for j in 0..p {
+                    beta_kept[(j, ko)] = beta_l[(j, c)];
+                }
+            }
+        }
+    }
+
+    // Normalize feature importance by per-target variance / R^2 so high-signal targets dominate.
+    let mut w = vec![0.0; q_kept * p];
+    let mut b = vec![0.0; q_kept];
     let mut importance = vec![0.0; p];
-    for o in 0..q {
+    let mut kept_col_r2 = Vec::with_capacity(q_kept);
+    for (ko, &c) in kept_cols.iter().enumerate() {
+        let r2_pos = col_r2[c].clamp(0.05, 1.0);
+        kept_col_r2.push(r2_pos);
         let mut dot = 0.0;
         for j in 0..p {
-            let v = beta[(j, o)];
-            w[o * p + j] = v;
+            let v = beta_kept[(j, ko)];
+            w[ko * p + j] = v;
             dot += v * x_mean[j];
-            importance[j] += v * v;
+            importance[j] += r2_pos * v * v;
         }
-        b[o] = t_mean[o] - dot;
+        b[ko] = t_mean[c] - dot;
     }
 
     let proj = RidgeProjector {
         in_dim: p,
-        out_dim: q,
+        out_dim: q_kept,
         w,
         b,
     };
-    if n < 8 {
+
+    let mut oof_kept = vec![0.0; n * q_kept];
+    if n >= 8 {
+        for i in 0..n {
+            let src = &oof_full[i * q..(i + 1) * q];
+            let dst = &mut oof_kept[i * q_kept..(i + 1) * q_kept];
+            for (ko, &c) in kept_cols.iter().enumerate() {
+                dst[ko] = src[c];
+            }
+        }
+    } else {
         for i in 0..n {
             proj.project(
                 &x_flat[i * p..(i + 1) * p],
-                &mut oof_preds[i * q..(i + 1) * q],
+                &mut oof_kept[i * q_kept..(i + 1) * q_kept],
             );
         }
     }
 
-    (proj, importance, oof_preds)
+    RidgeFitOutput {
+        projector: proj,
+        importance,
+        oof_preds: oof_kept,
+        kept_col_r2,
+    }
 }
 
 impl PrismEncoder {
@@ -586,50 +793,125 @@ impl PrismEncoder {
             });
         }
 
-        let (elem_med, elem_scale) = compute_robust_loc_scale(train_y, n_train, d_y);
-        let raw_dim = 3 * d_y;
-        let mut raw_feats = vec![0.0; n_train * raw_dim];
-        for i in 0..n_train {
-            let y_row = &train_y[i * d_y..(i + 1) * d_y];
-            let f_row = &mut raw_feats[i * raw_dim..(i + 1) * raw_dim];
-            for j in 0..d_y {
-                let z = smooth_tail_damp((y_row[j] - elem_med[j]) / elem_scale[j]);
-                f_row[j] = z;
-                f_row[d_y + j] = signed_log1p(z);
-                f_row[2 * d_y + j] = (z * z).ln_1p();
-            }
-        }
-
-        let (ridge, kept_raw_indices, oof_preds) = if d_y > DENSE_COMPRESS_THRESHOLD {
-            let (targets, t_dim) = build_moment_targets(train_u, n_train, d_theta, d_theta <= 6);
-            let (proj, importance, oof) =
-                fit_cv_ridge(&raw_feats, n_train, raw_dim, &targets, t_dim);
-            // Keep up to 16 most informative raw features alongside the ridge moment projection
-            // so total summary width stays compact (no MLP overfitting on 100D+ observations).
-            let mut order: Vec<usize> = (0..raw_dim).collect();
-            order.sort_by(|&a, &b| importance[b].total_cmp(&importance[a]));
-            let n_keep = raw_dim.min(16);
-            let mut kept = order[..n_keep].to_vec();
-            kept.sort_unstable();
-            (Some(proj), kept, Some(oof))
-        } else if d_y >= 4 && n_train >= 64 {
-            let (targets, t_dim) = build_moment_targets(train_u, n_train, d_theta, d_theta <= 3);
-            let (proj, _, oof) = fit_cv_ridge(&raw_feats, n_train, raw_dim, &targets, t_dim);
-            (Some(proj), (0..raw_dim).collect(), Some(oof))
-        } else {
-            (None, (0..raw_dim).collect(), None)
-        };
+        let stats = compute_column_stats(train_y, n_train, d_y);
+        let n_cont = stats.is_discrete.iter().filter(|&&d| !d).count();
+        let all_discrete = n_cont == 0;
 
         let mut enc = Self {
             schema,
-            elem_med,
-            elem_scale,
+            elem_med: stats.med,
+            elem_scale: stats.rob_scale,
+            elem_mean: stats.mean,
+            elem_std: stats.std,
+            col_is_discrete: stats.is_discrete,
+            dense_interaction_cols: Vec::new(),
+            dense_v2: true,
+            set_v2: false,
+            seq_v2: false,
+            seq_grid_len: 0,
+            direct_linear_prefix: 0,
             set_rf: None,
-            ridge,
-            kept_raw_indices,
+            ridge: None,
+            kept_raw_indices: Vec::new(),
             out_mean: Vec::new(),
             out_sd: Vec::new(),
         };
+
+        // Determine pairwise interaction columns (strictly on train split):
+        // - For 2 <= d_y <= 12 with >= 2 continuous columns: include all pairs z_a * z_b.
+        // - For d_y > 12 with >= 2 continuous columns and n_train >= 64: run Stage-1 primary
+        //   CV ridge to identify top-10 informative continuous coordinates and form their pairs.
+        if n_cont >= 2 && (2..=12).contains(&d_y) {
+            enc.dense_interaction_cols = (0..d_y).filter(|&j| !enc.col_is_discrete[j]).collect();
+        } else if n_cont >= 2 && d_y > 12 && n_train >= 64 {
+            let prim_dim = enc.dense_raw_dim();
+            let mut prim_feats = vec![0.0; n_train * prim_dim];
+            for i in 0..n_train {
+                enc.extract_dense_raw(
+                    &train_y[i * d_y..(i + 1) * d_y],
+                    &mut prim_feats[i * prim_dim..(i + 1) * prim_dim],
+                );
+            }
+            let (t1, q1) = build_moment_targets(train_u, n_train, d_theta, false, false);
+            let stage1 =
+                fit_cv_ridge_filtered(&prim_feats, n_train, prim_dim, &t1, q1, d_theta, 0.01, 0.02);
+            let mut coord_imp = vec![0.0; d_y];
+            let mut nl_off = d_y;
+            for j in 0..d_y {
+                coord_imp[j] += stage1.importance[j];
+                if !enc.col_is_discrete[j] {
+                    coord_imp[j] += stage1.importance[nl_off] + stage1.importance[nl_off + 1];
+                    nl_off += 2;
+                }
+            }
+            let mut cont_cols: Vec<usize> = (0..d_y).filter(|&j| !enc.col_is_discrete[j]).collect();
+            cont_cols.sort_by(|&a, &b| coord_imp[b].total_cmp(&coord_imp[a]));
+            cont_cols.truncate(10);
+            cont_cols.sort_unstable();
+            enc.dense_interaction_cols = cont_cols;
+        }
+
+        let raw_dim = enc.dense_raw_dim();
+        let mut raw_feats = vec![0.0; n_train * raw_dim];
+        for i in 0..n_train {
+            enc.extract_dense_raw(
+                &train_y[i * d_y..(i + 1) * d_y],
+                &mut raw_feats[i * raw_dim..(i + 1) * raw_dim],
+            );
+        }
+
+        let mut ridge_r2 = Vec::new();
+        let oof_preds = if d_y > DENSE_COMPRESS_THRESHOLD {
+            let (targets, t_dim) =
+                build_moment_targets(train_u, n_train, d_theta, d_theta <= 10, all_discrete);
+            let fit = fit_cv_ridge_filtered(
+                &raw_feats, n_train, raw_dim, &targets, t_dim, d_theta, 0.005, 0.02,
+            );
+            let kept = if all_discrete {
+                // On high-D binary/discrete trials (e.g. Bernoulli GLM), individual single-trial
+                // bits are discontinuous noise while X^T y linear projections are smooth sufficient
+                // statistics. Omit raw noisy bits!
+                Vec::new()
+            } else {
+                let mut order: Vec<usize> = (0..raw_dim).collect();
+                order.sort_by(|&a, &b| fit.importance[b].total_cmp(&fit.importance[a]));
+                let n_keep = raw_dim.min(12);
+                let mut k = order[..n_keep].to_vec();
+                k.sort_unstable();
+                k
+            };
+            enc.ridge = Some(fit.projector);
+            enc.kept_raw_indices = kept;
+            ridge_r2 = fit.kept_col_r2;
+            Some(fit.oof_preds)
+        } else if (d_y >= 2 && n_train >= 64) || raw_dim > 24 {
+            let (targets, t_dim) =
+                build_moment_targets(train_u, n_train, d_theta, d_theta <= 8, all_discrete);
+            let fit = fit_cv_ridge_filtered(
+                &raw_feats, n_train, raw_dim, &targets, t_dim, d_theta, 0.008, 0.02,
+            );
+            // Always retain all `d_y` exact linear coordinates `0..d_y`, plus up to 10 top
+            // nonlinear/interaction coordinates so `summary_dim` stays crisp without losing exact inputs.
+            let mut kept: Vec<usize> = (0..d_y).collect();
+            enc.direct_linear_prefix = d_y;
+            if raw_dim > d_y {
+                let mut extra: Vec<usize> = (d_y..raw_dim).collect();
+                extra.sort_by(|&a, &b| fit.importance[b].total_cmp(&fit.importance[a]));
+                let max_extra = if d_y <= 4 { 12 } else { 10 };
+                extra.truncate(max_extra);
+                extra.sort_unstable();
+                kept.extend(extra);
+            }
+            enc.ridge = Some(fit.projector);
+            enc.kept_raw_indices = kept;
+            ridge_r2 = fit.kept_col_r2;
+            Some(fit.oof_preds)
+        } else {
+            enc.direct_linear_prefix = d_y;
+            enc.kept_raw_indices = (0..raw_dim).collect();
+            None
+        };
+
         let s_dim = enc.raw_output_dim();
         let mut s_all = vec![0.0; n_train * s_dim];
         let n_keep = enc.kept_raw_indices.len();
@@ -647,7 +929,7 @@ impl PrismEncoder {
                 enc.assemble_from_raw(raw_row, s_row);
             }
         }
-        enc.fit_output_standardizer(&s_all, n_train, s_dim);
+        enc.fit_output_standardizer_weighted(&s_all, n_train, s_dim, n_keep, &ridge_r2);
         for i in 0..n_train {
             enc.standardize_output(&mut s_all[i * s_dim..(i + 1) * s_dim]);
         }
@@ -707,8 +989,8 @@ impl PrismEncoder {
         validate_csr_offsets(offsets, items_flat.len(), elem_dim)?;
 
         let total_items = offsets[n_train];
-        let (elem_med, elem_scale) =
-            compute_robust_loc_scale(&items_flat[..total_items * elem_dim], total_items, elem_dim);
+        let stats =
+            compute_column_stats(&items_flat[..total_items * elem_dim], total_items, elem_dim);
 
         let set_rf = match schema {
             ObservationSchema::ExchangeableSet { item_dim } => {
@@ -718,10 +1000,34 @@ impl PrismEncoder {
             ObservationSchema::Sequence1D { .. } | ObservationSchema::DenseVector { .. } => None,
         };
 
+        let seq_grid_len = match schema {
+            ObservationSchema::Sequence1D { channels } => {
+                let max_len = offsets.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(1);
+                let target = if channels <= 2 {
+                    20
+                } else if channels <= 4 {
+                    12
+                } else {
+                    8
+                };
+                target.min(max_len).max(2)
+            }
+            ObservationSchema::ExchangeableSet { .. } | ObservationSchema::DenseVector { .. } => 0,
+        };
+
         let mut enc = Self {
             schema,
-            elem_med,
-            elem_scale,
+            elem_med: stats.med,
+            elem_scale: stats.rob_scale,
+            elem_mean: stats.mean,
+            elem_std: stats.std,
+            col_is_discrete: stats.is_discrete,
+            dense_interaction_cols: Vec::new(),
+            dense_v2: false,
+            set_v2: matches!(schema, ObservationSchema::ExchangeableSet { .. }),
+            seq_v2: matches!(schema, ObservationSchema::Sequence1D { .. }),
+            seq_grid_len,
+            direct_linear_prefix: 0,
             set_rf,
             ridge: None,
             kept_raw_indices: Vec::new(),
@@ -729,8 +1035,7 @@ impl PrismEncoder {
             out_sd: Vec::new(),
         };
 
-        // Extract raw structural features for every training observation.
-        let (raw_dim, keep_prefix) = enc.ragged_feature_layout();
+        let (raw_dim, _) = enc.ragged_feature_layout();
         let mut raw_feats = vec![0.0; n_train * raw_dim];
         for i in 0..n_train {
             let start = offsets[i] * elem_dim;
@@ -743,18 +1048,41 @@ impl PrismEncoder {
             );
         }
 
-        // Fit ridge compression for ExchangeableSet (compressing RF pool + moments) or high-dim Sequence1D.
-        let include_cross = matches!(schema, ObservationSchema::ExchangeableSet { .. });
-        let need_ridge =
-            matches!(schema, ObservationSchema::ExchangeableSet { .. }) || raw_dim > 32;
-        let oof_preds = if need_ridge {
-            let (targets, t_dim) = build_moment_targets(train_u, n_train, d_theta, include_cross);
-            let (proj, _, oof) = fit_cv_ridge(&raw_feats, n_train, raw_dim, &targets, t_dim);
-            enc.ridge = Some(proj);
-            enc.kept_raw_indices = (0..keep_prefix.min(raw_dim)).collect();
-            Some(oof)
+        let pinned = enc.pinned_ragged_raw_indices();
+        let mut ridge_r2 = Vec::new();
+        let oof_preds = if n_train >= 16 {
+            let (targets, t_dim) =
+                build_moment_targets(train_u, n_train, d_theta, d_theta <= 8, false);
+            let fit = fit_cv_ridge_filtered(
+                &raw_feats, n_train, raw_dim, &targets, t_dim, d_theta, 0.008, 0.02,
+            );
+            // Always reserve pinned structural invariants (e.g. exact set extrema & count features),
+            // then fill the remaining 20-feature budget with top importance-ranked features.
+            let mut order: Vec<usize> = (0..raw_dim)
+                .filter(|idx| pinned.binary_search(idx).is_err())
+                .collect();
+            order.sort_by(|&a, &b| fit.importance[b].total_cmp(&fit.importance[a]));
+            let n_extra = order.len().min(20);
+            let mut kept = pinned;
+            kept.extend_from_slice(&order[..n_extra]);
+            kept.sort_unstable();
+            enc.ridge = Some(fit.projector);
+            enc.kept_raw_indices = kept;
+            ridge_r2 = fit.kept_col_r2;
+            Some(fit.oof_preds)
         } else {
-            enc.kept_raw_indices = (0..raw_dim).collect();
+            let target_total = pinned.len() + 20;
+            let mut kept = pinned.clone();
+            for idx in 0..raw_dim {
+                if kept.len() >= target_total {
+                    break;
+                }
+                if pinned.binary_search(&idx).is_err() {
+                    kept.push(idx);
+                }
+            }
+            kept.sort_unstable();
+            enc.kept_raw_indices = kept;
             None
         };
 
@@ -775,7 +1103,7 @@ impl PrismEncoder {
                 enc.assemble_from_raw(raw_row, s_row);
             }
         }
-        enc.fit_output_standardizer(&s_all, n_train, s_dim);
+        enc.fit_output_standardizer_weighted(&s_all, n_train, s_dim, n_keep, &ridge_r2);
         for i in 0..n_train {
             enc.standardize_output(&mut s_all[i * s_dim..(i + 1) * s_dim]);
         }
@@ -811,11 +1139,25 @@ impl PrismEncoder {
         self.out_mean.len()
     }
 
+    /// Number of leading coordinates in `s(Y)` that correspond directly to standardized linear
+    /// observation coordinates (`> 0` for low-to-moderate `DenseVector`).
+    #[must_use]
+    pub const fn direct_linear_prefix_dim(&self) -> usize {
+        self.direct_linear_prefix
+    }
+
     fn raw_output_dim(&self) -> usize {
         self.kept_raw_indices.len() + self.ridge.as_ref().map_or(0, |r| r.out_dim)
     }
 
-    fn fit_output_standardizer(&mut self, s_all: &[f64], n: usize, s_dim: usize) {
+    fn fit_output_standardizer_weighted(
+        &mut self,
+        s_all: &[f64],
+        n: usize,
+        s_dim: usize,
+        n_keep: usize,
+        ridge_r2: &[f64],
+    ) {
         let mut mean = vec![0.0; s_dim];
         let inv_n = 1.0 / (n.max(1) as f64);
         for i in 0..n {
@@ -836,7 +1178,16 @@ impl PrismEncoder {
                 var[j] += d * d;
             }
         }
-        let sd: Vec<f64> = var.iter().map(|&v| (v / denom).sqrt().max(1e-6)).collect();
+        let mut sd = Vec::with_capacity(s_dim);
+        for j in 0..s_dim {
+            let raw_sd = (var[j] / denom).sqrt().max(1e-6);
+            let snr_weight = if j >= n_keep && (j - n_keep) < ridge_r2.len() {
+                ridge_r2[j - n_keep].clamp(0.10, 1.0).sqrt()
+            } else {
+                1.0
+            };
+            sd.push(raw_sd / snr_weight);
+        }
         self.out_mean = mean;
         self.out_sd = sd;
     }
@@ -858,31 +1209,138 @@ impl PrismEncoder {
         }
     }
 
+    fn dense_raw_dim(&self) -> usize {
+        let ObservationSchema::DenseVector { dim } = self.schema else {
+            return 0;
+        };
+        if !self.dense_v2 {
+            return 3 * dim;
+        }
+        let n_cont = self.col_is_discrete.iter().filter(|&&d| !d).count();
+        let m_int = self.dense_interaction_cols.len();
+        let n_pairs = m_int * (m_int.saturating_sub(1)) / 2;
+        dim + 2 * n_cont + n_pairs
+    }
+
+    fn extract_dense_raw(&self, y: &[f64], out: &mut [f64]) {
+        let dim = y.len();
+        if !self.dense_v2 {
+            for j in 0..dim {
+                let z = smooth_tail_damp((y[j] - self.elem_med[j]) / self.elem_scale[j]);
+                out[j] = z;
+                out[dim + j] = signed_log1p(z);
+                out[2 * dim + j] = (z * z).ln_1p();
+            }
+            return;
+        }
+        for j in 0..dim {
+            let mean_j = self
+                .elem_mean
+                .get(j)
+                .copied()
+                .unwrap_or_else(|| self.elem_med[j]);
+            let std_j = self
+                .elem_std
+                .get(j)
+                .copied()
+                .unwrap_or_else(|| self.elem_scale[j]);
+            out[j] = smooth_linear_damp((y[j] - mean_j) / std_j);
+        }
+        let mut pos = dim;
+        for j in 0..dim {
+            if !self.col_is_discrete.get(j).copied().unwrap_or(false) {
+                let zr = smooth_tail_damp((y[j] - self.elem_med[j]) / self.elem_scale[j]);
+                out[pos] = signed_log1p(zr);
+                out[pos + 1] = (zr * zr).ln_1p();
+                pos += 2;
+            }
+        }
+        let m_int = self.dense_interaction_cols.len();
+        for ia in 0..m_int {
+            let za = out[self.dense_interaction_cols[ia]];
+            for ib in (ia + 1)..m_int {
+                let zb = out[self.dense_interaction_cols[ib]];
+                out[pos] = smooth_linear_damp(za * zb);
+                pos += 1;
+            }
+        }
+        debug_assert_eq!(pos, out.len());
+    }
+
+    /// Return sorted raw-feature indices that must always be retained for ragged schemas
+    /// (exact global extrema `min_v`, `max_v`, and sample-size features `[ln(N), 1/sqrt(N)]`).
+    fn pinned_ragged_raw_indices(&self) -> Vec<usize> {
+        match self.schema {
+            ObservationSchema::ExchangeableSet { item_dim } if self.set_v2 => {
+                let cov_len = if item_dim <= 8 {
+                    item_dim * (item_dim + 1) / 2
+                } else {
+                    0
+                };
+                let ext_start = 4 * item_dim + 2 * cov_len;
+                let count_start = 13 * item_dim + 2 * cov_len;
+                let mut pinned = Vec::with_capacity(2 * item_dim + 2);
+                pinned.extend(ext_start..ext_start + 2 * item_dim);
+                pinned.push(count_start);
+                pinned.push(count_start + 1);
+                pinned
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// Return `(total_raw_dim, exact_moment_prefix_len)` for ragged schemas.
     fn ragged_feature_layout(&self) -> (usize, usize) {
         match self.schema {
-            ObservationSchema::DenseVector { dim } => (3 * dim, 3 * dim),
+            ObservationSchema::DenseVector { .. } => {
+                let d = self.dense_raw_dim();
+                (d, d)
+            }
             ObservationSchema::ExchangeableSet { item_dim } => {
                 let cov_len = if item_dim <= 8 {
                     item_dim * (item_dim + 1) / 2
                 } else {
                     0
                 };
-                // mean + std + log_var + upper_tri_cov + min + max + 5 quantiles + [ln(N), 1/sqrt(N)]
-                let moment_len = 10 * item_dim + cov_len + 2;
-                let rf_len = self.set_rf.as_ref().map_or(0, |rf| 3 * rf.out_dim);
-                (moment_len + rf_len, moment_len)
-            }
-            ObservationSchema::Sequence1D { channels } => {
-                // Per channel: 7 global + 2 diff + 2 autocov + 4 quartiles = 15
-                let cross_len = if (2..=6).contains(&channels) {
-                    channels * (channels - 1) / 2
+                if !self.set_v2 {
+                    let moment_len = 10 * item_dim + cov_len + 2;
+                    let rf_len = self.set_rf.as_ref().map_or(0, |rf| 3 * rf.out_dim);
+                    return (moment_len + rf_len, moment_len);
+                }
+                // v2: lin_mean(d) + lin_cov(cov) + rob_mean(d) + rob_std(d) + rob_log_var(d) + rob_cov(cov)
+                //     + exact_min(d) + exact_max(d) + 7 quantiles(7d) + count(2) = 13*d + 2*cov + 2
+                let global_len = 13 * item_dim + 2 * cov_len + 2;
+                let n_gates = if (2..=8).contains(&item_dim) {
+                    item_dim.min(4)
                 } else {
                     0
                 };
-                let total = 15 * channels + cross_len + 2;
-                let keep = total.min(32);
-                (total, keep)
+                // Per gate: frac_pos(1) + pos_stats(6*d) + neg_stats(6*d) + softplus_gated_mean(d) = 1 + 13*d
+                let gated_len = n_gates * (1 + 13 * item_dim);
+                let rf_len = self.set_rf.as_ref().map_or(0, |rf| 3 * rf.out_dim);
+                let moment_len = global_len + gated_len;
+                (moment_len + rf_len, moment_len)
+            }
+            ObservationSchema::Sequence1D { channels } => {
+                if !self.seq_v2 {
+                    let cross_len = if (2..=6).contains(&channels) {
+                        channels * (channels - 1) / 2
+                    } else {
+                        0
+                    };
+                    let total = 15 * channels + cross_len + 2;
+                    return (total, total.min(32));
+                }
+                // v2 per channel: 12 global/diff/rates + 4 dyadic autocov + 4 quartiles + 3*8 DFT + seq_grid_len
+                let per_ch = 20 + 3 * SEQ_DFT_FREQS.len() + self.seq_grid_len;
+                // Directed lagged cross-cov for pairs: lag 0 (1) + lags [1, 2, 4] forward & backward (6) = 7
+                let cross_len = if (2..=6).contains(&channels) {
+                    7 * (channels * (channels - 1) / 2)
+                } else {
+                    0
+                };
+                let total = per_ch * channels + cross_len + 2;
+                (total, total.min(24))
             }
         }
     }
@@ -890,17 +1348,226 @@ impl PrismEncoder {
     fn extract_ragged_raw(&self, items: &[f64], n_items: usize, out: &mut [f64]) {
         match self.schema {
             ObservationSchema::ExchangeableSet { item_dim } => {
-                self.extract_set_raw(items, n_items, item_dim, out);
+                if self.set_v2 {
+                    self.extract_set_raw_v2(items, n_items, item_dim, out);
+                } else {
+                    self.extract_set_raw_v1(items, n_items, item_dim, out);
+                }
             }
             ObservationSchema::Sequence1D { channels } => {
-                self.extract_sequence_raw(items, n_items, channels, out);
+                if self.seq_v2 {
+                    self.extract_sequence_raw_v2(items, n_items, channels, out);
+                } else {
+                    self.extract_sequence_raw_v1(items, n_items, channels, out);
+                }
             }
             ObservationSchema::DenseVector { .. } => {}
         }
     }
 
     #[allow(clippy::too_many_lines)]
-    fn extract_set_raw(&self, items: &[f64], n_items: usize, item_dim: usize, out: &mut [f64]) {
+    fn extract_set_raw_v2(&self, items: &[f64], n_items: usize, item_dim: usize, out: &mut [f64]) {
+        let n_f = n_items as f64;
+        let inv_n = 1.0 / n_f;
+        let mut z_rob = vec![0.0; n_items * item_dim];
+        let mut z_lin = vec![0.0; n_items * item_dim];
+        let mut rob_mean = vec![0.0; item_dim];
+        let mut lin_mean = vec![0.0; item_dim];
+        let mut min_v = vec![f64::INFINITY; item_dim];
+        let mut max_v = vec![f64::NEG_INFINITY; item_dim];
+
+        for i in 0..n_items {
+            let src = &items[i * item_dim..(i + 1) * item_dim];
+            let dst_r = &mut z_rob[i * item_dim..(i + 1) * item_dim];
+            let dst_l = &mut z_lin[i * item_dim..(i + 1) * item_dim];
+            for j in 0..item_dim {
+                let zr = smooth_tail_damp((src[j] - self.elem_med[j]) / self.elem_scale[j]);
+                let mean_j = self
+                    .elem_mean
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| self.elem_med[j]);
+                let std_j = self
+                    .elem_std
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| self.elem_scale[j]);
+                let zl = smooth_linear_damp((src[j] - mean_j) / std_j);
+                dst_r[j] = zr;
+                dst_l[j] = zl;
+                rob_mean[j] += zr;
+                lin_mean[j] += zl;
+                if zl < min_v[j] {
+                    min_v[j] = zl;
+                }
+                if zl > max_v[j] {
+                    max_v[j] = zl;
+                }
+            }
+        }
+        for j in 0..item_dim {
+            rob_mean[j] *= inv_n;
+            lin_mean[j] *= inv_n;
+        }
+
+        let cov_len = if item_dim <= 8 {
+            item_dim * (item_dim + 1) / 2
+        } else {
+            0
+        };
+        let mut rob_var = vec![0.0; item_dim];
+        let mut rob_cov = vec![0.0; cov_len];
+        let mut lin_cov = vec![0.0; cov_len];
+        for i in 0..n_items {
+            let zr = &z_rob[i * item_dim..(i + 1) * item_dim];
+            let zl = &z_lin[i * item_dim..(i + 1) * item_dim];
+            for a in 0..item_dim {
+                let dra = zr[a] - rob_mean[a];
+                rob_var[a] += dra * dra;
+            }
+            if cov_len > 0 {
+                let mut idx = 0;
+                for a in 0..item_dim {
+                    let dra = zr[a] - rob_mean[a];
+                    let dla = zl[a] - lin_mean[a];
+                    for b in a..item_dim {
+                        rob_cov[idx] += dra * (zr[b] - rob_mean[b]);
+                        lin_cov[idx] += dla * (zl[b] - lin_mean[b]);
+                        idx += 1;
+                    }
+                }
+            }
+        }
+
+        let mut pos = 0;
+        out[pos..pos + item_dim].copy_from_slice(&lin_mean);
+        pos += item_dim;
+        for c in &lin_cov {
+            out[pos] = (*c) * inv_n;
+            pos += 1;
+        }
+        out[pos..pos + item_dim].copy_from_slice(&rob_mean);
+        pos += item_dim;
+        for j in 0..item_dim {
+            out[pos] = (rob_var[j] * inv_n).sqrt();
+            pos += 1;
+        }
+        for j in 0..item_dim {
+            out[pos] = (rob_var[j] * inv_n + 1e-6).ln();
+            pos += 1;
+        }
+        for c in &rob_cov {
+            out[pos] = (*c) * inv_n;
+            pos += 1;
+        }
+        // Always emit exact sample extrema `(min_v, max_v)` at all sample sizes `N`!
+        out[pos..pos + item_dim].copy_from_slice(&min_v);
+        pos += item_dim;
+        out[pos..pos + item_dim].copy_from_slice(&max_v);
+        pos += item_dim;
+
+        let mut col = Vec::with_capacity(n_items);
+        let mut global_q50 = vec![0.0; item_dim];
+        for j in 0..item_dim {
+            col.clear();
+            for i in 0..n_items {
+                col.push(z_lin[i * item_dim + j]);
+            }
+            col.sort_by(f64::total_cmp);
+            for (k, &p) in [0.03, 0.10, 0.25, 0.50, 0.75, 0.90, 0.97]
+                .iter()
+                .enumerate()
+            {
+                let qv = sorted_quantile(&col, p);
+                if k == 3 {
+                    global_q50[j] = qv;
+                }
+                out[pos + j * 7 + k] = qv;
+            }
+        }
+        pos += 7 * item_dim;
+        out[pos] = n_f.ln();
+        out[pos + 1] = 1.0 / n_f.sqrt();
+        pos += 2;
+
+        // Permutation-invariant subpopulation-gated conditional moments & order statistics:
+        // Splits items by `z_lin[:, g] > 0` vs `<= 0` (capturing choice-conditioned RT distributions,
+        // censoring indicators, and signed stimulus regimes) plus smooth positive `softplus` gates.
+        let n_gates = if (2..=8).contains(&item_dim) {
+            item_dim.min(4)
+        } else {
+            0
+        };
+        if n_gates > 0 {
+            let mut pos_vals = Vec::with_capacity(n_items);
+            let mut neg_vals = Vec::with_capacity(n_items);
+            for g in 0..n_gates {
+                let mut n_pos = 0_usize;
+                let mut gate_sum = 0.0;
+                let mut soft_mean = vec![0.0; item_dim];
+                for i in 0..n_items {
+                    let zg = z_lin[i * item_dim + g];
+                    if zg > 0.0 {
+                        n_pos += 1;
+                    }
+                    let gw = softplus_gate(1.5 * zg);
+                    gate_sum += gw;
+                    let row = &z_lin[i * item_dim..(i + 1) * item_dim];
+                    for j in 0..item_dim {
+                        soft_mean[j] += gw * row[j];
+                    }
+                }
+                out[pos] = (n_pos as f64) * inv_n;
+                pos += 1;
+
+                // Emit `[mean, std, min, q10, q50, q90]` for positive and non-positive subpopulations.
+                for j in 0..item_dim {
+                    pos_vals.clear();
+                    neg_vals.clear();
+                    for i in 0..n_items {
+                        let v = z_lin[i * item_dim + j];
+                        if z_lin[i * item_dim + g] > 0.0 {
+                            pos_vals.push(v);
+                        } else {
+                            neg_vals.push(v);
+                        }
+                    }
+                    for subset in [&mut pos_vals, &mut neg_vals] {
+                        if subset.is_empty() {
+                            out[pos] = lin_mean[j];
+                            out[pos + 1] = 0.0;
+                            out[pos + 2] = min_v[j];
+                            out[pos + 3] = global_q50[j];
+                            out[pos + 4] = global_q50[j];
+                            out[pos + 5] = global_q50[j];
+                        } else {
+                            subset.sort_by(f64::total_cmp);
+                            let sn = subset.len() as f64;
+                            let sm = subset.iter().sum::<f64>() / sn;
+                            let sv = subset.iter().map(|&x| (x - sm) * (x - sm)).sum::<f64>() / sn;
+                            out[pos] = sm;
+                            out[pos + 1] = sv.sqrt();
+                            out[pos + 2] = subset[0];
+                            out[pos + 3] = sorted_quantile(subset, 0.10);
+                            out[pos + 4] = sorted_quantile(subset, 0.50);
+                            out[pos + 5] = sorted_quantile(subset, 0.90);
+                        }
+                        pos += 6;
+                    }
+                }
+                let inv_gate = 1.0 / gate_sum.max(1e-12);
+                for j in 0..item_dim {
+                    out[pos + j] = soft_mean[j] * inv_gate;
+                }
+                pos += item_dim;
+            }
+        }
+
+        self.append_set_rf_pool(&z_rob, n_items, item_dim, &mut out[pos..]);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn extract_set_raw_v1(&self, items: &[f64], n_items: usize, item_dim: usize, out: &mut [f64]) {
         let n_f = n_items as f64;
         let inv_n = 1.0 / n_f;
         let mut z_items = vec![0.0; n_items * item_dim];
@@ -1004,8 +1671,18 @@ impl PrismEncoder {
         out[pos + 1] = 1.0 / n_f.sqrt();
         pos += 2;
 
-        // Multi-scale random-feature bank pooled by (mean, centered_std, upper-tail/max).
+        self.append_set_rf_pool(&z_items, n_items, item_dim, &mut out[pos..]);
+    }
+
+    fn append_set_rf_pool(
+        &self,
+        z_items: &[f64],
+        n_items: usize,
+        item_dim: usize,
+        dst_rf: &mut [f64],
+    ) {
         if let Some(rf) = &self.set_rf {
+            let inv_n = 1.0 / (n_items as f64);
             let d_rf = rf.out_dim;
             let mut phi_all = vec![0.0; n_items * d_rf];
             let mut rf_mean = vec![0.0; d_rf];
@@ -1050,15 +1727,256 @@ impl PrismEncoder {
                 }
             }
             for o in 0..d_rf {
-                out[pos + o] = rf_mean[o];
-                out[pos + d_rf + o] = (rf_var[o] * inv_n).sqrt();
-                out[pos + 2 * d_rf + o] = rf_max[o];
+                dst_rf[o] = rf_mean[o];
+                dst_rf[d_rf + o] = (rf_var[o] * inv_n).sqrt();
+                dst_rf[2 * d_rf + o] = rf_max[o];
             }
         }
     }
 
     #[allow(clippy::too_many_lines)]
-    fn extract_sequence_raw(&self, data: &[f64], seq_len: usize, channels: usize, out: &mut [f64]) {
+    fn extract_sequence_raw_v2(
+        &self,
+        data: &[f64],
+        seq_len: usize,
+        channels: usize,
+        out: &mut [f64],
+    ) {
+        let t_f = seq_len as f64;
+        let inv_t = 1.0 / t_f;
+        let mut z = vec![0.0; seq_len * channels];
+        for t in 0..seq_len {
+            let src = &data[t * channels..(t + 1) * channels];
+            let dst = &mut z[t * channels..(t + 1) * channels];
+            for c in 0..channels {
+                let mean_c = self
+                    .elem_mean
+                    .get(c)
+                    .copied()
+                    .unwrap_or_else(|| self.elem_med[c]);
+                let std_c = self
+                    .elem_std
+                    .get(c)
+                    .copied()
+                    .unwrap_or_else(|| self.elem_scale[c]);
+                dst[c] = smooth_linear_damp((src[c] - mean_c) / std_c);
+            }
+        }
+
+        let mut means = vec![0.0; channels];
+        let mut pos = 0;
+        let denom_pos = ((seq_len.saturating_sub(1)).max(1)) as f64;
+
+        for c in 0..channels {
+            let mut sum = 0.0;
+            let mut min_v = f64::INFINITY;
+            let mut max_v = f64::NEG_INFINITY;
+            let mut argmin = 0_usize;
+            let mut argmax = 0_usize;
+            for t in 0..seq_len {
+                let v = z[t * channels + c];
+                sum += v;
+                if v < min_v {
+                    min_v = v;
+                    argmin = t;
+                }
+                if v > max_v {
+                    max_v = v;
+                    argmax = t;
+                }
+            }
+            let mean = sum * inv_t;
+            means[c] = mean;
+            let mut var = 0.0;
+            let mut zero_cross = 0_usize;
+            for t in 0..seq_len {
+                let d = z[t * channels + c] - mean;
+                var += d * d;
+                if t > 0 {
+                    let prev_d = z[(t - 1) * channels + c] - mean;
+                    if (prev_d <= 0.0 && d > 0.0) || (prev_d >= 0.0 && d < 0.0) {
+                        zero_cross += 1;
+                    }
+                }
+            }
+            let std = (var * inv_t).sqrt();
+            let start_v = z[c];
+            let end_v = z[(seq_len - 1) * channels + c];
+            let peak_pos = (argmax as f64) / denom_pos;
+            let trough_pos = (argmin as f64) / denom_pos;
+            let zc_rate = (zero_cross as f64) / denom_pos;
+
+            let (mean_abs_dy, std_dy, turn_rate) = if seq_len >= 2 {
+                let n_d = (seq_len - 1) as f64;
+                let mut sum_dy = 0.0;
+                let mut sum_abs = 0.0;
+                let mut turns = 0_usize;
+                let mut prev_dy = 0.0;
+                for t in 0..(seq_len - 1) {
+                    let dy = z[(t + 1) * channels + c] - z[t * channels + c];
+                    sum_dy += dy;
+                    sum_abs += dy.abs();
+                    if t > 0 && ((prev_dy > 0.0 && dy < 0.0) || (prev_dy < 0.0 && dy > 0.0)) {
+                        turns += 1;
+                    }
+                    prev_dy = dy;
+                }
+                let m_dy = sum_dy / n_d;
+                let mut v_dy = 0.0;
+                for t in 0..(seq_len - 1) {
+                    let dy = z[(t + 1) * channels + c] - z[t * channels + c] - m_dy;
+                    v_dy += dy * dy;
+                }
+                let tr = (turns as f64) / ((seq_len.saturating_sub(2)).max(1) as f64);
+                (sum_abs / n_d, (v_dy / n_d).sqrt(), tr)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+
+            let mut acs = [0.0; 4];
+            for (li, &lag) in [1_usize, 2, 4, 8].iter().enumerate() {
+                if seq_len > lag {
+                    let mut acc = 0.0;
+                    for t in 0..(seq_len - lag) {
+                        acc += (z[t * channels + c] - mean) * (z[(t + lag) * channels + c] - mean);
+                    }
+                    acs[li] = acc / ((seq_len - lag) as f64);
+                }
+            }
+
+            let mut q_means = [0.0; 4];
+            for q in 0..4 {
+                let s0 = (q * seq_len) / 4;
+                let s1 = ((q + 1) * seq_len) / 4;
+                if s1 > s0 {
+                    let mut qs = 0.0;
+                    for t in s0..s1 {
+                        qs += z[t * channels + c];
+                    }
+                    q_means[q] = qs / ((s1 - s0) as f64);
+                } else {
+                    let idx = ((q * seq_len) / 4).min(seq_len - 1);
+                    q_means[q] = z[idx * channels + c];
+                }
+            }
+
+            out[pos] = mean;
+            out[pos + 1] = std;
+            out[pos + 2] = min_v;
+            out[pos + 3] = max_v;
+            out[pos + 4] = start_v;
+            out[pos + 5] = end_v;
+            out[pos + 6] = peak_pos;
+            out[pos + 7] = trough_pos;
+            out[pos + 8] = mean_abs_dy;
+            out[pos + 9] = std_dy;
+            out[pos + 10] = zc_rate;
+            out[pos + 11] = turn_rate;
+            out[pos + 12..pos + 16].copy_from_slice(&acs);
+            out[pos + 16..pos + 20].copy_from_slice(&q_means);
+            pos += 20;
+
+            // Phase-preserving complex DFT projections (real, imag, log-amplitude) at harmonic frequencies.
+            for &freq in &SEQ_DFT_FREQS {
+                if seq_len >= 2 * freq {
+                    let omega = 2.0 * PI * (freq as f64) * inv_t;
+                    let mut re = 0.0;
+                    let mut im = 0.0;
+                    for t in 0..seq_len {
+                        let ang = omega * (t as f64);
+                        let zc = z[t * channels + c] - mean;
+                        re += zc * ang.cos();
+                        im -= zc * ang.sin();
+                    }
+                    re *= inv_t;
+                    im *= inv_t;
+                    let amp = re.hypot(im);
+                    out[pos] = re;
+                    out[pos + 1] = im;
+                    out[pos + 2] = amp.ln_1p();
+                } else {
+                    out[pos] = 0.0;
+                    out[pos + 1] = 0.0;
+                    out[pos + 2] = 0.0;
+                }
+                pos += 3;
+            }
+
+            // Linearly resampled trajectory grid (exact lossless samples when `seq_len == seq_grid_len`!).
+            let g_len = self.seq_grid_len;
+            if g_len > 0 {
+                if seq_len == 1 {
+                    for g in 0..g_len {
+                        out[pos + g] = z[c];
+                    }
+                } else if g_len == seq_len {
+                    for g in 0..g_len {
+                        out[pos + g] = z[g * channels + c];
+                    }
+                } else {
+                    let g_denom = (g_len.saturating_sub(1).max(1)) as f64;
+                    let t_max = (seq_len - 1) as f64;
+                    for g in 0..g_len {
+                        let ft = ((g as f64) / g_denom) * t_max;
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let t0 = (ft.floor() as usize).min(seq_len - 1);
+                        let t1 = (t0 + 1).min(seq_len - 1);
+                        let frac = ft - (t0 as f64);
+                        out[pos + g] =
+                            z[t0 * channels + c] * (1.0 - frac) + z[t1 * channels + c] * frac;
+                    }
+                }
+                pos += g_len;
+            }
+        }
+
+        // Zero-lag and directed lagged cross-channel covariances (capturing predator-prey / multichannel phase lag).
+        if (2..=6).contains(&channels) {
+            for a in 0..channels {
+                for b in (a + 1)..channels {
+                    let mut c0 = 0.0;
+                    for t in 0..seq_len {
+                        c0 += (z[t * channels + a] - means[a]) * (z[t * channels + b] - means[b]);
+                    }
+                    out[pos] = c0 * inv_t;
+                    pos += 1;
+
+                    for &lag in &[1_usize, 2, 4] {
+                        if seq_len > lag {
+                            let inv_l = 1.0 / ((seq_len - lag) as f64);
+                            let mut fwd = 0.0;
+                            let mut bwd = 0.0;
+                            for t in 0..(seq_len - lag) {
+                                fwd += (z[t * channels + a] - means[a])
+                                    * (z[(t + lag) * channels + b] - means[b]);
+                                bwd += (z[(t + lag) * channels + a] - means[a])
+                                    * (z[t * channels + b] - means[b]);
+                            }
+                            out[pos] = fwd * inv_l;
+                            out[pos + 1] = bwd * inv_l;
+                        } else {
+                            out[pos] = 0.0;
+                            out[pos + 1] = 0.0;
+                        }
+                        pos += 2;
+                    }
+                }
+            }
+        }
+
+        out[pos] = t_f.ln();
+        out[pos + 1] = 1.0 / t_f.sqrt();
+        debug_assert_eq!(pos + 2, out.len());
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn extract_sequence_raw_v1(
+        &self,
+        data: &[f64],
+        seq_len: usize,
+        channels: usize,
+        out: &mut [f64],
+    ) {
         let t_f = seq_len as f64;
         let inv_t = 1.0 / t_f;
         let mut z = vec![0.0; seq_len * channels];
@@ -1102,7 +2020,6 @@ impl PrismEncoder {
             let end_v = z[(seq_len - 1) * channels + c];
             let peak_pos = (argmax as f64) / denom_pos;
 
-            // First-difference statistics
             let (mean_abs_dy, std_dy) = if seq_len >= 2 {
                 let n_d = (seq_len - 1) as f64;
                 let mut sum_dy = 0.0;
@@ -1123,7 +2040,6 @@ impl PrismEncoder {
                 (0.0, 0.0)
             };
 
-            // Lag-1 and Lag-2 autocovariances
             let ac1 = if seq_len >= 2 {
                 let mut acc = 0.0;
                 for t in 0..(seq_len - 1) {
@@ -1143,7 +2059,6 @@ impl PrismEncoder {
                 0.0
             };
 
-            // 4 temporal-segment quartile means
             let mut q_means = [0.0; 4];
             for q in 0..4 {
                 let s0 = (q * seq_len) / 4;
@@ -1217,13 +2132,8 @@ impl PrismEncoder {
                 actual: s_out.len(),
             });
         }
-        let mut raw = vec![0.0; 3 * dim];
-        for j in 0..dim {
-            let z = smooth_tail_damp((y[j] - self.elem_med[j]) / self.elem_scale[j]);
-            raw[j] = z;
-            raw[dim + j] = signed_log1p(z);
-            raw[2 * dim + j] = (z * z).ln_1p();
-        }
+        let mut raw = vec![0.0; self.dense_raw_dim()];
+        self.extract_dense_raw(y, &mut raw);
         self.assemble_from_raw(&raw, s_out);
         self.standardize_output(s_out);
         Ok(())

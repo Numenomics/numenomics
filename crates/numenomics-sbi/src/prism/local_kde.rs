@@ -197,9 +197,10 @@ impl LocalBankKde {
             bw_scale: 1.0,
         };
 
-        if n_sel >= 4 {
-            // Subsample selection tuning points if very large so tuning stays fast.
-            let n_tune = n_sel.min(128);
+        if kde.n_bank >= 8 {
+            // Tune `(k_neighbors, bw_scale)` strictly inside the training bank via leave-one-out
+            // proper log score so the outer selection split remains 100% untouched for stacking.
+            let n_tune = kde.n_bank.min(128);
             let mut best_k = candidate_ks[0];
             let mut best_bw = 1.0;
             let mut best_nll = f64::INFINITY;
@@ -209,10 +210,10 @@ impl LocalBankKde {
                     let mut nll = 0.0;
                     let mut valid = true;
                     for t in 0..n_tune {
-                        let idx = (t * n_sel) / n_tune;
-                        let s = &sel_s[idx * summary_dim..(idx + 1) * summary_dim];
-                        let u = &sel_u[idx * dim..(idx + 1) * dim];
-                        let q = kde.build_query(s, k, bw);
+                        let idx = (t * kde.n_bank) / n_tune;
+                        let s = &kde.bank_s[idx * summary_dim..(idx + 1) * summary_dim];
+                        let u = &kde.bank_u[idx * dim..(idx + 1) * dim];
+                        let q = kde.build_query_inner(s, k, bw, Some(idx));
                         let lp = q.log_prob_u(u);
                         if !lp.is_finite() {
                             valid = false;
@@ -249,7 +250,7 @@ impl LocalBankKde {
     /// Build a reusable [`LocalKdeQuery`] conditioned on summary `s_obs`.
     #[must_use]
     pub fn query(&self, s_obs: &[f64]) -> LocalKdeQuery {
-        self.build_query(s_obs, self.k_neighbors, self.bw_scale)
+        self.build_query_inner(s_obs, self.k_neighbors, self.bw_scale, None)
     }
 
     /// Evaluate exact normalized `log q_kde(u | s_obs)` directly.
@@ -265,14 +266,28 @@ impl LocalBankKde {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn build_query(&self, s_obs: &[f64], k_req: usize, bw_scale: f64) -> LocalKdeQuery {
+    fn build_query_inner(
+        &self,
+        s_obs: &[f64],
+        k_req: usize,
+        bw_scale: f64,
+        exclude_bank_idx: Option<usize>,
+    ) -> LocalKdeQuery {
         let d_s = self.summary_dim;
         let d_u = self.dim;
-        let k = k_req.min(self.n_bank).max(2);
+        let avail = if exclude_bank_idx.is_some() {
+            self.n_bank.saturating_sub(1)
+        } else {
+            self.n_bank
+        };
+        let k = k_req.min(avail).max(2);
 
         // 1. Squared Euclidean distances in standardized summary space.
-        let mut dists: Vec<(f64, usize)> = Vec::with_capacity(self.n_bank);
+        let mut dists: Vec<(f64, usize)> = Vec::with_capacity(avail);
         for i in 0..self.n_bank {
+            if exclude_bank_idx == Some(i) {
+                continue;
+            }
             let si = &self.bank_s[i * d_s..(i + 1) * d_s];
             let mut sq = 0.0;
             for j in 0..d_s {
@@ -282,7 +297,7 @@ impl LocalBankKde {
             dists.push((sq, i));
         }
 
-        if k < self.n_bank {
+        if k < dists.len() {
             dists.select_nth_unstable_by(k, |a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             dists.truncate(k);
         }
