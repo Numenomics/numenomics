@@ -3,7 +3,9 @@
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::float_cmp
+    clippy::excessive_precision,
+    clippy::float_cmp,
+    clippy::needless_range_loop
 )]
 
 use numenomics_cert_pdmp::cert_core::{
@@ -1555,6 +1557,9 @@ fn test_vnext_f3_norm_cdf_diff_interval_subnormal_tail_soundness() {
     );
 
     // 5. Verify unified HALF_LN_2PI bit pattern matches numenomics-ir.
-    assert_eq!(HALF_LN_2PI.to_bits(), numenomics_ir::special::HALF_LN_2PI.to_bits());
+    assert_eq!(
+        HALF_LN_2PI.to_bits(),
+        numenomics_ir::special::HALF_LN_2PI.to_bits()
+    );
     assert_eq!(HALF_LN_2PI.to_bits(), 0x3fed_67f1_c864_beb5_u64);
 }

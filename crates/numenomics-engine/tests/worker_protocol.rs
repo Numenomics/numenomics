@@ -1,3 +1,18 @@
+#![allow(
+    unknown_lints,
+    clippy::assert_is_empty,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if,
+    clippy::many_single_char_names,
+    clippy::needless_range_loop,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::uninlined_format_args
+)]
+
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -32,6 +47,8 @@ const F_SETFD: i32 = 2;
 const FD_CLOEXEC: i32 = 1;
 
 fn clear_cloexec(fd: i32) {
+    // SAFETY: `fd` is a live Unix socket descriptor created in this test process,
+    // and `fcntl` with `F_GETFD`/`F_SETFD` only reads/updates its descriptor flags.
     unsafe {
         let flags = fcntl(fd, F_GETFD, 0);
         if flags >= 0 {
@@ -61,13 +78,17 @@ fn recv_frame(stream: &mut UnixStream) -> (u8, Vec<u8>) {
     (tag, payload)
 }
 
-
 fn bytes_to_f64s(bytes: &[u8]) -> Vec<f64> {
-    bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
+    bytes
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect()
 }
 fn f64s_to_bytes(xs: &[f64]) -> Vec<u8> {
     let mut out = Vec::with_capacity(xs.len() * 8);
-    for &x in xs { out.extend_from_slice(&x.to_le_bytes()); }
+    for &x in xs {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
     out
 }
 
@@ -82,22 +103,22 @@ impl AnisoGaussian3 {
         // diag variances: 0.5, 2.0, 0.1 => inv 2.0, 0.5, 10.0
         Self {
             mean: [1.0, -2.0, 0.5],
-            inv_cov: [
-                [2.0, 0.0, 0.0],
-                [0.0, 0.5, 0.0],
-                [0.0, 0.0, 10.0],
-            ],
+            inv_cov: [[2.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 10.0]],
         }
     }
 
     fn logp_and_grad(&self, x: &[f64]) -> (f64, [f64; 3]) {
         let mut d = [0.0; 3];
-        for i in 0..3 { d[i] = x[i] - self.mean[i]; }
+        for i in 0..3 {
+            d[i] = x[i] - self.mean[i];
+        }
         let mut q = 0.0;
         let mut g = [0.0; 3];
         for i in 0..3 {
             let mut v = 0.0;
-            for j in 0..3 { v += self.inv_cov[i][j] * d[j]; }
+            for j in 0..3 {
+                v += self.inv_cov[i][j] * d[j];
+            }
             q += d[i] * v;
             g[i] = -v;
         }
@@ -115,7 +136,13 @@ struct MockBroker {
 
 impl MockBroker {
     fn new(stream: UnixStream) -> Self {
-        Self { stream, target: AnisoGaussian3::new(), scalar_grad_seen: false, batch_grad_seen: false, batch_density_seen: false }
+        Self {
+            stream,
+            target: AnisoGaussian3::new(),
+            scalar_grad_seen: false,
+            batch_grad_seen: false,
+            batch_density_seen: false,
+        }
     }
 
     fn read_handshake(&mut self) -> (u8, Vec<u8>) {
@@ -153,11 +180,15 @@ impl MockBroker {
                     let n = x.len() / dim;
                     let mut out = Vec::with_capacity(n);
                     for i in 0..n {
-                        let (lp, _) = self.target.logp_and_grad(&x[i*dim..(i+1)*dim]);
+                        let (lp, _) = self.target.logp_and_grad(&x[i * dim..(i + 1) * dim]);
                         out.push(lp);
                     }
                     self.batch_density_seen = true;
-                    send_frame(&mut self.stream, TAG_VAL_DENSITY_BATCH, &f64s_to_bytes(&out));
+                    send_frame(
+                        &mut self.stream,
+                        TAG_VAL_DENSITY_BATCH,
+                        &f64s_to_bytes(&out),
+                    );
                 }
                 TAG_OP_GRAD_BATCH => {
                     let x = bytes_to_f64s(&payload);
@@ -166,7 +197,7 @@ impl MockBroker {
                     let mut vals = Vec::with_capacity(n);
                     let mut grads = Vec::with_capacity(n * dim);
                     for i in 0..n {
-                        let (lp, g) = self.target.logp_and_grad(&x[i*dim..(i+1)*dim]);
+                        let (lp, g) = self.target.logp_and_grad(&x[i * dim..(i + 1) * dim]);
                         vals.push(lp);
                         grads.extend_from_slice(&g);
                     }
@@ -192,6 +223,7 @@ fn spawn_worker_with_fd(args: &[&str], broker_fd: i32) -> Child {
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     let fd = broker_fd;
+    // SAFETY: The `pre_exec` closure calls only async-signal-safe `fcntl` on `fd`.
     unsafe {
         cmd.pre_exec(move || {
             // ensure fd is inheritable
@@ -226,7 +258,10 @@ fn broker_v1_sota_default_arm_3d_gaussian() {
     let mut broker = MockBroker::new(broker_sock);
     let (_tag, ready) = broker.read_handshake();
     let ready_s = String::from_utf8_lossy(&ready);
-    assert!(ready_s.contains("\"grad_batch\""), "handshake should offer grad_batch: {ready_s}");
+    assert!(
+        ready_s.contains("\"grad_batch\""),
+        "handshake should offer grad_batch: {ready_s}"
+    );
     assert!(ready_s.contains("\"grad\""));
 
     // TAG_CMD_APPROXIMATE: <QQdQ> max_draws, max_evaluations, max_seconds, seed
@@ -238,7 +273,12 @@ fn broker_v1_sota_default_arm_3d_gaussian() {
     send_frame(&mut broker.stream, TAG_CMD_APPROXIMATE, &cmd);
 
     let (tag, payload) = broker.serve_oracle_until_response();
-    assert_eq!(tag, TAG_RESP_APPROX_BIN, "expected approx bin response, got tag {tag} payload len {}", payload.len());
+    assert_eq!(
+        tag,
+        TAG_RESP_APPROX_BIN,
+        "expected approx bin response, got tag {tag} payload len {}",
+        payload.len()
+    );
 
     // decode <III n,dim,has_lw> + draws
     assert!(payload.len() >= 12);
@@ -257,14 +297,21 @@ fn broker_v1_sota_default_arm_3d_gaussian() {
     // mean should be near [1.0, -2.0, 0.5]
     let mut mean = [0.0; 3];
     for i in 0..n {
-        for j in 0..3 { mean[j] += draws[i*3+j]; }
+        for j in 0..3 {
+            mean[j] += draws[i * 3 + j];
+        }
     }
-    for j in 0..3 { mean[j] /= n as f64; }
+    for j in 0..3 {
+        mean[j] /= n as f64;
+    }
     assert!((mean[0] - 1.0).abs() < 1.5, "mean[0] too far: {:?}", mean);
     assert!((mean[1] + 2.0).abs() < 2.0, "mean[1] too far: {:?}", mean);
     assert!((mean[2] - 0.5).abs() < 1.0, "mean[2] too far: {:?}", mean);
 
-    assert!(broker.scalar_grad_seen || broker.batch_grad_seen, "expected some grad queries");
+    assert!(
+        broker.scalar_grad_seen || broker.batch_grad_seen,
+        "expected some grad queries"
+    );
     // batch may be seen depending on SOTA/oracle; handshake offered it.
 
     drop(broker);
@@ -293,7 +340,10 @@ fn broker_v2_non_abstain_4chains_80draws() {
     send_frame(&mut broker.stream, TAG_CMD_APPROXIMATE_V2, &cmd);
 
     let (tag, payload) = broker.serve_oracle_until_response();
-    assert_eq!(tag, TAG_RESP_APPROX_V2_BIN, "expected v2 bin response, got {tag}");
+    assert_eq!(
+        tag, TAG_RESP_APPROX_V2_BIN,
+        "expected v2 bin response, got {tag}"
+    );
 
     assert!(payload.len() >= 16);
     let n_chains = u32::from_le_bytes(payload[0..4].try_into().unwrap());
@@ -303,23 +353,41 @@ fn broker_v2_non_abstain_4chains_80draws() {
     assert_eq!(n_chains, 4);
     assert_eq!(draws_per_chain, 80);
     assert_eq!(dim, 3);
-    assert_ne!(flags & APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON, 0, "missing diagnostics flag");
+    assert_ne!(
+        flags & APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON,
+        0,
+        "missing diagnostics flag"
+    );
     assert_eq!(flags & APPROX_V2_FLAG_ABSTAIN, 0, "unexpected abstain");
-    assert_eq!(flags & APPROX_V2_FLAG_HAS_LOG_WEIGHTS, 0, "sota should not set log weights");
+    assert_eq!(
+        flags & APPROX_V2_FLAG_HAS_LOG_WEIGHTS,
+        0,
+        "sota should not set log weights"
+    );
 
     let draws_bytes = (n_chains as usize) * (draws_per_chain as usize) * (dim as usize) * 8;
     let min_len = 16 + draws_bytes + 4;
-    assert!(payload.len() >= min_len, "payload too small: {} < {}", payload.len(), min_len);
+    assert!(
+        payload.len() >= min_len,
+        "payload too small: {} < {}",
+        payload.len(),
+        min_len
+    );
     let draws = bytes_to_f64s(&payload[16..16 + draws_bytes]);
     assert_eq!(draws.len(), 4 * 80 * 3);
     assert!(draws.iter().all(|v| v.is_finite()));
 
     let diag_len_off = 16 + draws_bytes;
-    let diag_len = u32::from_le_bytes(payload[diag_len_off..diag_len_off + 4].try_into().unwrap()) as usize;
+    let diag_len =
+        u32::from_le_bytes(payload[diag_len_off..diag_len_off + 4].try_into().unwrap()) as usize;
     assert_eq!(payload.len(), diag_len_off + 4 + diag_len);
     let diag_json = std::str::from_utf8(&payload[diag_len_off + 4..]).expect("diagnostics utf8");
     let diag: serde_json::Value = serde_json::from_str(diag_json).expect("diagnostics json");
-    assert_eq!(diag["cgtt_declined_at_stage0"], serde_json::json!(true), "diag: {diag_json}");
+    assert_eq!(
+        diag["cgtt_declined_at_stage0"],
+        serde_json::json!(true),
+        "diag: {diag_json}"
+    );
     assert_eq!(diag["n_chains"], serde_json::json!(4));
     assert_eq!(diag["draws_per_chain"], serde_json::json!(80));
 
@@ -359,7 +427,11 @@ fn broker_v2_honest_abstention_small_budget() {
     assert_eq!(draws_per_chain, 0);
     assert_eq!(dim, 0);
     assert_ne!(flags & APPROX_V2_FLAG_ABSTAIN, 0, "missing abstain flag");
-    assert_ne!(flags & APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON, 0, "missing diagnostics flag");
+    assert_ne!(
+        flags & APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON,
+        0,
+        "missing diagnostics flag"
+    );
     assert_eq!(flags & APPROX_V2_FLAG_HAS_LOG_WEIGHTS, 0);
 
     let reason_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
@@ -369,7 +441,8 @@ fn broker_v2_honest_abstention_small_budget() {
 
     let diag_off = 20 + reason_len;
     let diag_len = u32::from_le_bytes(payload[diag_off..diag_off + 4].try_into().unwrap()) as usize;
-    let diag_json = std::str::from_utf8(&payload[diag_off + 4..diag_off + 4 + diag_len]).expect("diag utf8");
+    let diag_json =
+        std::str::from_utf8(&payload[diag_off + 4..diag_off + 4 + diag_len]).expect("diag utf8");
     let _diag: serde_json::Value = serde_json::from_str(diag_json).expect("diagnostics json");
     assert_eq!(payload.len(), diag_off + 4 + diag_len);
 
@@ -400,7 +473,10 @@ fn positional_legacy_pooled_arm_and_shell_audit_round_trip() {
     send_frame(&mut broker.stream, TAG_CMD_APPROXIMATE, &cmd);
 
     let (tag, payload) = broker.serve_oracle_until_response();
-    assert_eq!(tag, TAG_RESP_APPROX_BIN, "pooled arm should return approx bin, got {tag}");
+    assert_eq!(
+        tag, TAG_RESP_APPROX_BIN,
+        "pooled arm should return approx bin, got {tag}"
+    );
     assert!(payload.len() >= 12);
     let n = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
     let got_dim = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
@@ -432,7 +508,13 @@ fn positional_legacy_pooled_arm_and_shell_audit_round_trip() {
     // close stdin by dropping
     drop(child2.stdin.take());
     let output = child2.wait_with_output().unwrap();
-    assert!(output.status.success(), "shell-audit failed: {:?}\nstdout={} stderr={}", output.status, output.stdout.len(), String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "shell-audit failed: {:?}\nstdout={} stderr={}",
+        output.status,
+        output.stdout.len(),
+        String::from_utf8_lossy(&output.stderr)
+    );
     let out = output.stdout;
     // header: slope, curvature, mean(2), covariance(4) = 8 f64s = 64 bytes
     assert!(out.len() >= 8 * 8, "output too small: {}", out.len());
@@ -444,14 +526,18 @@ fn positional_legacy_pooled_arm_and_shell_audit_round_trip() {
     assert!(vals[2].is_finite());
     assert!(vals[3].is_finite());
     // covariance 4 entries
-    for k in 4..8 { assert!(vals[k].is_finite()); }
+    for k in 4..8 {
+        assert!(vals[k].is_finite());
+    }
     // remaining are proposal rows of (dim + 2) = 4 f64s each
     let rest = &vals[8..];
     assert_eq!(rest.len() % 4, 0, "trailing payload not multiple of dim+2");
     let n_props = rest.len() / 4;
     assert!(n_props > 0, "no proposals emitted");
     for i in 0..n_props {
-        let row = &rest[i*4..(i+1)*4];
-        for v in row { assert!(v.is_finite(), "non-finite in proposal {i}: {row:?}"); }
+        let row = &rest[i * 4..(i + 1) * 4];
+        for v in row {
+            assert!(v.is_finite(), "non-finite in proposal {i}: {row:?}");
+        }
     }
 }

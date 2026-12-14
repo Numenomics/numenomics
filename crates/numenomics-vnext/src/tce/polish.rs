@@ -1339,10 +1339,7 @@ where
         POLISH_STREAM_TAG,
     );
     let picked = sampling::systematic_resample(&mut res_rng, &ordered_w, m_out);
-    let resampled_z: Vec<Vec<f64>> = picked
-        .iter()
-        .map(|&idx| xs_z[order[idx]].clone())
-        .collect();
+    let resampled_z: Vec<Vec<f64>> = picked.iter().map(|&idx| xs_z[order[idx]].clone()).collect();
     let resampled_theta: Vec<Vec<f64>> = picked
         .into_iter()
         .map(|idx| thetas[order[idx]].clone())

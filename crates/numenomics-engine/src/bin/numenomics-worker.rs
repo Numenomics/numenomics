@@ -1,3 +1,29 @@
+#![allow(
+    unknown_lints,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if,
+    clippy::doc_markdown,
+    clippy::if_not_else,
+    clippy::items_after_statements,
+    clippy::manual_let_else,
+    clippy::many_single_char_names,
+    clippy::needless_continue,
+    clippy::needless_pass_by_value,
+    clippy::needless_range_loop,
+    clippy::redundant_closure,
+    clippy::ref_option,
+    clippy::similar_names,
+    clippy::single_match_else,
+    clippy::struct_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::uninlined_format_args,
+    clippy::unnecessary_wraps
+)]
+
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -9,7 +35,7 @@ use std::sync::{Arc, Mutex};
 
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
 use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
-use numenomics_engine::vnext::sota::{run_sota, SotaKernel, SotaRunConfig, SotaRunOutput};
+use numenomics_engine::vnext::sota::{SotaKernel, SotaRunConfig, SotaRunOutput, run_sota};
 use numenomics_engine::vnext::target::{SyncOracleTarget, Target};
 use numenomics_vnext::{HardwareProfile, ModelInput, UserContract, infer as infer_vnext};
 use serde::Deserialize;
@@ -93,7 +119,10 @@ fn recv_exact(stream: &mut UnixStream, buf: &mut [u8]) -> Result<(), WireError> 
                 if got == 0 {
                     return Err(WireError::PeerClosed);
                 }
-                return Err(WireError::Truncated(format!("peer closed after {got} of {} bytes", buf.len())));
+                return Err(WireError::Truncated(format!(
+                    "peer closed after {got} of {} bytes",
+                    buf.len()
+                )));
             }
             Ok(n) => got += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -141,7 +170,9 @@ fn recv_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), WireError> {
     let length = u32::from_le_bytes(len_bytes) as usize;
     let limit = tag_limit(tag);
     if length > limit {
-        return Err(WireError::FrameTooLarge(format!("tag {tag} announces {length} bytes over {limit}")));
+        return Err(WireError::FrameTooLarge(format!(
+            "tag {tag} announces {length} bytes over {limit}"
+        )));
     }
     let mut payload = vec![0u8; length];
     if length > 0 {
@@ -266,7 +297,12 @@ impl cascade_next::Density for BrokerOracle {
         }
         let n = rows.len();
         let flat: Vec<f64> = rows.iter().flat_map(|r| r.iter().copied()).collect();
-        let reply = self.exchange(TAG_OP_GRAD_BATCH, TAG_VAL_GRAD_BATCH, &flat, n * (1 + self.dim));
+        let reply = self.exchange(
+            TAG_OP_GRAD_BATCH,
+            TAG_VAL_GRAD_BATCH,
+            &flat,
+            n * (1 + self.dim),
+        );
         let (values, gradients) = reply.split_at(n);
         values
             .iter()
@@ -280,7 +316,12 @@ impl cascade_next::Density for BrokerOracle {
             return rows.iter().map(|x| self.query(x, &mut [])).collect();
         }
         let flat: Vec<f64> = rows.iter().flat_map(|r| r.iter().copied()).collect();
-        self.exchange(TAG_OP_DENSITY_BATCH, TAG_VAL_DENSITY_BATCH, &flat, rows.len())
+        self.exchange(
+            TAG_OP_DENSITY_BATCH,
+            TAG_VAL_DENSITY_BATCH,
+            &flat,
+            rows.len(),
+        )
     }
 }
 fn encode_approx_v1(draws: &[Vec<f64>], dim: usize, limit: usize) -> Result<Vec<u8>, String> {
@@ -299,13 +340,22 @@ fn encode_approx_v1(draws: &[Vec<f64>], dim: usize, limit: usize) -> Result<Vec<
     payload.extend_from_slice(&(dim as u32).to_le_bytes());
     payload.extend_from_slice(&0u32.to_le_bytes()); // has_lw = 0
     for i in 0..n {
-        let row = if n == 1 { 0 } else { i * (draws.len() - 1) / (n - 1) };
+        let row = if n == 1 {
+            0
+        } else {
+            i * (draws.len() - 1) / (n - 1)
+        };
         payload.extend_from_slice(&bytes_from_f64_slice(&draws[row]));
     }
     Ok(payload)
 }
 
-fn encode_approx_v1_flat(flat: &[f64], n_total: usize, dim: usize, limit: usize) -> Result<Vec<u8>, String> {
+fn encode_approx_v1_flat(
+    flat: &[f64],
+    n_total: usize,
+    dim: usize,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     if n_total < 2 {
         return Err("need at least 2 draws".to_string());
     }
@@ -324,7 +374,11 @@ fn encode_approx_v1_flat(flat: &[f64], n_total: usize, dim: usize, limit: usize)
     payload.extend_from_slice(&(dim as u32).to_le_bytes());
     payload.extend_from_slice(&0u32.to_le_bytes());
     for i in 0..n {
-        let row = if n == 1 { 0 } else { i * (n_total - 1) / (n - 1) };
+        let row = if n == 1 {
+            0
+        } else {
+            i * (n_total - 1) / (n - 1)
+        };
         let start = row * dim;
         payload.extend_from_slice(&bytes_from_f64_slice(&flat[start..start + dim]));
     }
@@ -361,7 +415,11 @@ fn encode_v2_non_abstain(out: &SotaRunOutput, dim: usize) -> Result<Vec<u8>, Str
     if let Some(lw) = &out.log_weights {
         let expected_lw = (n_chains as usize) * (draws_per_chain as usize);
         if lw.len() != expected_lw {
-            return Err(format!("log_weights length {} != {}", lw.len(), expected_lw));
+            return Err(format!(
+                "log_weights length {} != {}",
+                lw.len(),
+                expected_lw
+            ));
         }
         for v in lw {
             payload.extend_from_slice(&v.to_le_bytes());
@@ -398,7 +456,8 @@ fn parse_u64(s: &str, name: &str) -> Result<u64, String> {
     s.parse::<u64>().map_err(|_| format!("invalid {name}: {s}"))
 }
 fn parse_usize(s: &str, name: &str) -> Result<usize, String> {
-    s.parse::<usize>().map_err(|_| format!("invalid {name}: {s}"))
+    s.parse::<usize>()
+        .map_err(|_| format!("invalid {name}: {s}"))
 }
 fn parse_i32(s: &str, name: &str) -> Result<i32, String> {
     s.parse::<i32>().map_err(|_| format!("invalid {name}: {s}"))
@@ -438,7 +497,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     if argv[0] == "shell-audit" {
         // Mode C: shell-audit <affine|shell|cloud> <seed> <dim>
         if argv.len() != 4 {
-            return Err("usage: numenomics-worker shell-audit <affine|shell|cloud> <seed> <dim>".to_string());
+            return Err(
+                "usage: numenomics-worker shell-audit <affine|shell|cloud> <seed> <dim>"
+                    .to_string(),
+            );
         }
         return Ok(Args {
             shell_audit: true,
@@ -454,20 +516,81 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
-            "--broker-fd" => { i += 1; out.broker_fd = Some(parse_i32(argv.get(i).ok_or("--broker-fd needs value")?, "broker-fd")?); }
-            "--dim" => { i += 1; out.dim = Some(parse_usize(argv.get(i).ok_or("--dim needs value")?, "dim")?); }
-            "--arm" => { i += 1; out.arm = Some(argv.get(i).ok_or("--arm needs value")?.clone()); }
-            "--config" => { i += 1; out.config = Some(PathBuf::from(argv.get(i).ok_or("--config needs value")?)); }
-            "--scalar-gradients" => { out.scalar_gradients = true; }
-            "--threads" => { i += 1; out.threads = Some(parse_usize(argv.get(i).ok_or("--threads needs value")?, "threads")?); }
-            "--bridgestan-so" => { i += 1; out.bridgestan_so = Some(PathBuf::from(argv.get(i).ok_or("--bridgestan-so needs value")?)); }
-            "--data" => { i += 1; out.data = Some(argv.get(i).ok_or("--data needs value")?.clone()); }
-            "--max-draws" => { i += 1; out.max_draws = Some(parse_u64(argv.get(i).ok_or("--max-draws needs value")?, "max-draws")?); }
-            "--max-evals" => { i += 1; out.max_evals = Some(parse_u64(argv.get(i).ok_or("--max-evals needs value")?, "max-evals")?); }
-            "--max-seconds" => { i += 1; out.max_seconds = Some(parse_f64(argv.get(i).ok_or("--max-seconds needs value")?, "max-seconds")?); }
-            "--seed" => { i += 1; out.seed = Some(parse_u64(argv.get(i).ok_or("--seed needs value")?, "seed")?); }
-            "--n-chains" => { i += 1; out.n_chains = Some(parse_usize(argv.get(i).ok_or("--n-chains needs value")?, "n-chains")?); }
-            "--out" => { i += 1; out.out = Some(PathBuf::from(argv.get(i).ok_or("--out needs value")?)); }
+            "--broker-fd" => {
+                i += 1;
+                out.broker_fd = Some(parse_i32(
+                    argv.get(i).ok_or("--broker-fd needs value")?,
+                    "broker-fd",
+                )?);
+            }
+            "--dim" => {
+                i += 1;
+                out.dim = Some(parse_usize(argv.get(i).ok_or("--dim needs value")?, "dim")?);
+            }
+            "--arm" => {
+                i += 1;
+                out.arm = Some(argv.get(i).ok_or("--arm needs value")?.clone());
+            }
+            "--config" => {
+                i += 1;
+                out.config = Some(PathBuf::from(argv.get(i).ok_or("--config needs value")?));
+            }
+            "--scalar-gradients" => {
+                out.scalar_gradients = true;
+            }
+            "--threads" => {
+                i += 1;
+                out.threads = Some(parse_usize(
+                    argv.get(i).ok_or("--threads needs value")?,
+                    "threads",
+                )?);
+            }
+            "--bridgestan-so" => {
+                i += 1;
+                out.bridgestan_so = Some(PathBuf::from(
+                    argv.get(i).ok_or("--bridgestan-so needs value")?,
+                ));
+            }
+            "--data" => {
+                i += 1;
+                out.data = Some(argv.get(i).ok_or("--data needs value")?.clone());
+            }
+            "--max-draws" => {
+                i += 1;
+                out.max_draws = Some(parse_u64(
+                    argv.get(i).ok_or("--max-draws needs value")?,
+                    "max-draws",
+                )?);
+            }
+            "--max-evals" => {
+                i += 1;
+                out.max_evals = Some(parse_u64(
+                    argv.get(i).ok_or("--max-evals needs value")?,
+                    "max-evals",
+                )?);
+            }
+            "--max-seconds" => {
+                i += 1;
+                out.max_seconds = Some(parse_f64(
+                    argv.get(i).ok_or("--max-seconds needs value")?,
+                    "max-seconds",
+                )?);
+            }
+            "--seed" => {
+                i += 1;
+                out.seed = Some(parse_u64(argv.get(i).ok_or("--seed needs value")?, "seed")?);
+            }
+            "--n-chains" => {
+                i += 1;
+                out.n_chains = Some(parse_usize(
+                    argv.get(i).ok_or("--n-chains needs value")?,
+                    "n-chains",
+                )?);
+            }
+            "--out" => {
+                i += 1;
+                out.out = Some(PathBuf::from(argv.get(i).ok_or("--out needs value")?));
+            }
             s if s.starts_with("--") => return Err(format!("unknown flag: {s}")),
             s => positional.push(s.to_string()),
         }
@@ -495,7 +618,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
 }
 
 fn load_config(path: &Option<PathBuf>) -> Result<WorkerConfig, String> {
-    let Some(path) = path else { return Ok(WorkerConfig::default()); };
+    let Some(path) = path else {
+        return Ok(WorkerConfig::default());
+    };
     let bytes = fs::read(path).map_err(|e| format!("read config {}: {e}", path.display()))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("parse config {}: {e}", path.display()))
 }
@@ -590,59 +715,166 @@ fn run_legacy_arm(
     let encode = |draws: &[Vec<f64>]| encode_approx_v1(draws, dim, limit);
 
     match arm {
-        "shell" => cascade_next::sample_shell(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::ShellFit::Conditional)
-            .map_err(|_| "shell trajectory failed".to_string())
-            .and_then(|draws| encode(&draws)),
-        "affine" => cascade_next::sample_shell(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::ShellFit::Affine)
-            .map_err(|_| "shell trajectory failed".to_string())
-            .and_then(|draws| encode(&draws)),
-        "cloud" => cascade_next::sample_shell(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::ShellFit::Cloud)
-            .map_err(|_| "shell trajectory failed".to_string())
-            .and_then(|draws| encode(&draws)),
+        "shell" => cascade_next::sample_shell(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::ShellFit::Conditional,
+        )
+        .map_err(|_| "shell trajectory failed".to_string())
+        .and_then(|draws| encode(&draws)),
+        "affine" => cascade_next::sample_shell(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::ShellFit::Affine,
+        )
+        .map_err(|_| "shell trajectory failed".to_string())
+        .and_then(|draws| encode(&draws)),
+        "cloud" => cascade_next::sample_shell(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::ShellFit::Cloud,
+        )
+        .map_err(|_| "shell trajectory failed".to_string())
+        .and_then(|draws| encode(&draws)),
 
-        "coordinate" => cascade_next::sample_slices(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::SliceSearch::Coordinate)
-            .map_err(|_| "slice trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "oblique" => cascade_next::sample_slices(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::SliceSearch::Oblique)
-            .map_err(|_| "slice trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
+        "coordinate" => cascade_next::sample_slices(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::SliceSearch::Coordinate,
+        )
+        .map_err(|_| "slice trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
+        "oblique" => cascade_next::sample_slices(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::SliceSearch::Oblique,
+        )
+        .map_err(|_| "slice trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
 
-        "four" => cascade_next::sample_hmc(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Adaptation::Four)
-            .map_err(|_| "HMC trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "linear" => cascade_next::sample_hmc(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Adaptation::Linear)
-            .map_err(|_| "HMC trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "pooled" => cascade_next::sample_hmc(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Adaptation::Pooled)
-            .map_err(|_| "HMC trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "separate" => cascade_next::sample_hmc(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Adaptation::Separate)
-            .map_err(|_| "HMC trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "warp" => cascade_next::sample_hmc(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Adaptation::Warp)
-            .map_err(|_| "HMC trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
+        "four" => cascade_next::sample_hmc(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Adaptation::Four,
+        )
+        .map_err(|_| "HMC trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
+        "linear" => cascade_next::sample_hmc(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Adaptation::Linear,
+        )
+        .map_err(|_| "HMC trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
+        "pooled" => cascade_next::sample_hmc(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Adaptation::Pooled,
+        )
+        .map_err(|_| "HMC trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
+        "separate" => cascade_next::sample_hmc(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Adaptation::Separate,
+        )
+        .map_err(|_| "HMC trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
+        "warp" => cascade_next::sample_hmc(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Adaptation::Warp,
+        )
+        .map_err(|_| "HMC trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
 
-        "balanced" => cascade_next::sample_scatter(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Scatter::Balanced)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "radii" => cascade_next::sample_scatter(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Scatter::Radii)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "robust" => cascade_next::sample_scatter(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Scatter::Robust)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
+        "balanced" => cascade_next::sample_scatter(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Scatter::Balanced,
+        )
+        .map_err(|_| "transport trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
+        "radii" => cascade_next::sample_scatter(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Scatter::Radii,
+        )
+        .map_err(|_| "transport trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
+        "robust" => cascade_next::sample_scatter(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Scatter::Robust,
+        )
+        .map_err(|_| "transport trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
 
-        "guided" => cascade_next::sample_search(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Search::Guided)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "random_ray" => cascade_next::sample_search(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Search::Random)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
+        "guided" => cascade_next::sample_search(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Search::Guided,
+        )
+        .map_err(|_| "transport trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
+        "random_ray" => cascade_next::sample_search(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Search::Random,
+        )
+        .map_err(|_| "transport trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
 
-        "local_tails" => cascade_next::sample_local_tails(oracle.as_ref(), dim, limit, max_evals, seed)
-            .map_err(|_| "transport trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
+        "local_tails" => {
+            cascade_next::sample_local_tails(oracle.as_ref(), dim, limit, max_evals, seed)
+                .map_err(|_| "transport trajectory failed".to_string())
+                .and_then(|chain| encode(&chain.draws))
+        }
         "ranked" => cascade_next::sample_ranked(oracle.as_ref(), dim, limit, max_evals, seed)
             .map_err(|_| "transport trajectory failed".to_string())
             .and_then(|chain| encode(&chain.draws)),
@@ -669,12 +901,26 @@ fn run_legacy_arm(
             .map_err(|_| "refresh trajectory failed".to_string())
             .and_then(|chain| encode(&chain.draws)),
 
-        "identity" => cascade_next::sample(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Coordinates::Identity)
-            .map_err(|_| "vNext trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
-        "quadratic" => cascade_next::sample(oracle.as_ref(), dim, limit, max_evals, seed, cascade_next::Coordinates::LocalQuadratic)
-            .map_err(|_| "vNext trajectory failed".to_string())
-            .and_then(|chain| encode(&chain.draws)),
+        "identity" => cascade_next::sample(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Coordinates::Identity,
+        )
+        .map_err(|_| "vNext trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
+        "quadratic" => cascade_next::sample(
+            oracle.as_ref(),
+            dim,
+            limit,
+            max_evals,
+            seed,
+            cascade_next::Coordinates::LocalQuadratic,
+        )
+        .map_err(|_| "vNext trajectory failed".to_string())
+        .and_then(|chain| encode(&chain.draws)),
 
         "v03" => {
             let target: Arc<dyn Target> = oracle.clone();
@@ -730,7 +976,8 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     match tag {
         TAG_CMD_APPROXIMATE => {
             if cmd.len() != 32 {
-                let _ = oracle.send_result_frame(TAG_RESP_ERR, b"expected 32-byte approximate command");
+                let _ =
+                    oracle.send_result_frame(TAG_RESP_ERR, b"expected 32-byte approximate command");
                 return Ok(());
             }
             let max_draws = u64::from_le_bytes(cmd[0..8].try_into().unwrap());
@@ -790,7 +1037,8 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         TAG_CMD_APPROXIMATE_V2 => {
             if cmd.len() != 40 {
-                let _ = oracle.send_result_frame(TAG_RESP_ERR, b"expected 40-byte approximate v2 command");
+                let _ = oracle
+                    .send_result_frame(TAG_RESP_ERR, b"expected 40-byte approximate v2 command");
                 return Ok(());
             }
             let max_draws = u64::from_le_bytes(cmd[0..8].try_into().unwrap());
@@ -800,7 +1048,10 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let cmd_n_chains = u32::from_le_bytes(cmd[32..36].try_into().unwrap());
             let _flags = u32::from_le_bytes(cmd[36..40].try_into().unwrap());
 
-            let n_chains = cfg.n_chains.unwrap_or((cmd_n_chains as usize).max(1)).max(1);
+            let n_chains = cfg
+                .n_chains
+                .unwrap_or((cmd_n_chains as usize).max(1))
+                .max(1);
             let draws_per_chain = (max_draws as usize).max(2);
             let sota_cfg = SotaRunConfig {
                 max_evals: (max_evaluations as usize).saturating_sub(8).max(1),
@@ -864,7 +1115,9 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let sota_cfg = SotaRunConfig {
         max_evals: max_evals.saturating_sub(8).max(1),
-        max_seconds: args.max_seconds.and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
+        max_seconds: args
+            .max_seconds
+            .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
         n_chains,
         draws_per_chain: max_draws.max(2),
         warmup_frac: cfg_file.warmup_frac.unwrap_or(0.25),

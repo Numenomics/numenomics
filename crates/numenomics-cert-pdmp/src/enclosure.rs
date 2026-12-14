@@ -22,6 +22,7 @@ const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 const FRAC_1_SQRT_2: f64 = core::f64::consts::FRAC_1_SQRT_2;
 
 /// 1-ULP outward-rounded enclosure of `1 / sqrt(2)` (`0.7071067811865475244...`).
+#[allow(clippy::approx_constant)]
 const FRAC_1_SQRT_2_IV: Interval = Interval {
     lo: 0.707_106_781_186_547_5,
     hi: 0.707_106_781_186_547_6,
@@ -473,7 +474,11 @@ pub fn norm_cdf_diff_interval(lo: f64, hi: f64) -> Interval {
         let diff = erf_b.sub(erf_a).mul(Interval::point(0.5));
         Interval {
             lo: diff.lo.max(0.0),
-            hi: diff.hi.max(f64::from_bits(1)).min(1.0).max(diff.lo.max(0.0)),
+            hi: diff
+                .hi
+                .max(f64::from_bits(1))
+                .min(1.0)
+                .max(diff.lo.max(0.0)),
         }
     }
 }

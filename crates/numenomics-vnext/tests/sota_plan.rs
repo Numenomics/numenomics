@@ -11,10 +11,14 @@
 //!   (no conditioning on `tau <= cap`: `certified = false`, `tv_upper = 1`, abstain).
 
 #![allow(
+    unknown_lints,
+    clippy::assert_is_empty,
     clippy::cast_precision_loss,
     clippy::needless_range_loop,
     clippy::many_single_char_names,
-    clippy::float_cmp
+    clippy::float_cmp,
+    clippy::similar_names,
+    clippy::unnested_or_patterns
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
