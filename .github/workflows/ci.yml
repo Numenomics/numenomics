@@ -56,7 +56,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e7034d06f556bc56f6786eea364de027532b4da5 # 1.89.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.89.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -126,6 +128,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check Python binding (numenomics-py)
         run: cargo check --manifest-path bindings/numenomics-py/Cargo.toml
+      - name: Install R development files for extendr
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-dev
       - name: Check R binding (numenomics-r)
         run: cargo check --manifest-path bindings/numenomics-r/src/rust/Cargo.toml
 
