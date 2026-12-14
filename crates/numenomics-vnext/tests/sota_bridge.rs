@@ -30,7 +30,8 @@ fn log_t2(x: &[f64], mu: &[f64; 2], s: f64) -> (f64, [f64; 2]) {
     let d = 2.0;
     let dx = [x[0] - mu[0], x[1] - mu[1]];
     let delta2 = (dx[0] * dx[0] + dx[1] * dx[1]) / (s * s);
-    let lp = lgamma(f64::midpoint(NU, d)) - lgamma(NU / 2.0)
+    let lp = lgamma(f64::midpoint(NU, d))
+        - lgamma(NU / 2.0)
         - 0.5 * d * (NU * core::f64::consts::PI).ln()
         - d * s.ln()
         - f64::midpoint(NU, d) * (delta2 / NU).ln_1p();
@@ -79,14 +80,16 @@ fn exact_draw(r: &mut Substream) -> Vec<f64> {
 
 /// CDF of the univariate `t_nu` (marginal of the bivariate `t` with scale `s^2 I`).
 fn t_cdf(t: f64) -> f64 {
-    let c = lgamma(f64::midpoint(NU, 1.0)) - lgamma(NU / 2.0) - 0.5 * (NU * core::f64::consts::PI).ln();
+    let c =
+        lgamma(f64::midpoint(NU, 1.0)) - lgamma(NU / 2.0) - 0.5 * (NU * core::f64::consts::PI).ln();
     let pdf = |u: f64| (c - f64::midpoint(NU, 1.0) * (u * u / NU).ln_1p()).exp();
     let half = integrate_adaptive(pdf, 0.0, t.abs(), 1e-10);
     if t >= 0.0 { 0.5 + half } else { 0.5 - half }
 }
 
 fn marginal_cdf(x0: f64) -> f64 {
-    W_MAJOR * t_cdf((x0 - MU[0][0]) / SCALE[0]) + (1.0 - W_MAJOR) * t_cdf((x0 - MU[1][0]) / SCALE[1])
+    W_MAJOR * t_cdf((x0 - MU[0][0]) / SCALE[0])
+        + (1.0 - W_MAJOR) * t_cdf((x0 - MU[1][0]) / SCALE[1])
 }
 
 fn ks_pvalue(mut xs: Vec<f64>, cdf: impl Fn(f64) -> f64) -> f64 {
@@ -110,7 +113,12 @@ fn ks_pvalue(mut xs: Vec<f64>, cdf: impl Fn(f64) -> f64) -> f64 {
 fn bridge(t: &dyn Target) -> MultiChartResidualBridge<'_> {
     let tail = Some(RadialF2::new(2.0_f64.sqrt(), 0.4));
     let charts = vec![
-        BridgeChart::diagonal(vec![0.0, 0.0], &[6.0, 6.0], Some(RadialF2::new(2.0_f64.sqrt(), 0.5))).unwrap(),
+        BridgeChart::diagonal(
+            vec![0.0, 0.0],
+            &[6.0, 6.0],
+            Some(RadialF2::new(2.0_f64.sqrt(), 0.5)),
+        )
+        .unwrap(),
         BridgeChart::diagonal(vec![-3.6, 0.3], &[1.4, 1.2], tail).unwrap(),
         BridgeChart::diagonal(vec![4.2, -0.1], &[0.55, 0.5], tail).unwrap(),
     ];
@@ -162,7 +170,11 @@ fn chart_log_density_and_gradient_match_finite_differences() {
             xp[i] += 1e-6;
             xm[i] -= 1e-6;
             let fd = (b.log_q(&xp) - b.log_q(&xm)) / 2e-6;
-            assert!((fd - g[i]).abs() < 1e-6 * (1.0 + fd.abs()), "grad log q[{i}] {} vs fd {fd}", g[i]);
+            assert!(
+                (fd - g[i]).abs() < 1e-6 * (1.0 + fd.abs()),
+                "grad log q[{i}] {} vs fd {fd}",
+                g[i]
+            );
         }
         for c in b.charts() {
             let z = c.inverse(&x);
@@ -183,7 +195,10 @@ fn chart_log_density_and_gradient_match_finite_differences() {
         acc += (c.log_q(&x) - c0.log_q(&x)).exp();
     }
     let est = acc / f64::from(n);
-    assert!((est - 1.0).abs() < 0.1, "chart normalization estimate {est}");
+    assert!(
+        (est - 1.0).abs() < 0.1,
+        "chart normalization estimate {est}"
+    );
 }
 
 #[test]
@@ -198,11 +213,22 @@ fn chart_jump_matches_metropolis_rates() {
         let trials: u32 = 30_000;
         for k in 0..trials {
             let mut r = Substream::new(31, PhaseDomain::Production, start as u32, u64::from(k));
-            let mut st = BridgeState { chart: start, z: z.clone() };
+            let mut st = BridgeState {
+                chart: start,
+                z: z.clone(),
+            };
             b.chart_jump_fixed_z(&mut st, beta, &mut r);
             counts[st.chart] += 1;
         }
-        let lj = |j: usize| b.log_joint(&BridgeState { chart: j, z: z.clone() }, beta);
+        let lj = |j: usize| {
+            b.log_joint(
+                &BridgeState {
+                    chart: j,
+                    z: z.clone(),
+                },
+                beta,
+            )
+        };
         for k in 0..n_charts {
             if k == start {
                 continue;
@@ -210,10 +236,16 @@ fn chart_jump_matches_metropolis_rates() {
             let p = (1.0 / (n_charts - 1) as f64) * (lj(k) - lj(start)).exp().min(1.0);
             let freq = counts[k] as f64 / f64::from(trials);
             let se = (p * (1.0 - p) / f64::from(trials)).sqrt();
-            assert!((freq - p).abs() < 5.0 * se + 1e-9, "jump {start}->{k}: {freq} vs {p}");
+            assert!(
+                (freq - p).abs() < 5.0 * se + 1e-9,
+                "jump {start}->{k}: {freq} vs {p}"
+            );
             // Detailed balance of the formula itself.
             let p_back = (1.0 / (n_charts - 1) as f64) * (lj(start) - lj(k)).exp().min(1.0);
-            assert!((lj(start).exp() * p - lj(k).exp() * p_back).abs() < 1e-12 * lj(start).exp().max(lj(k).exp()));
+            assert!(
+                (lj(start).exp() * p - lj(k).exp() * p_back).abs()
+                    < 1e-12 * lj(start).exp().max(lj(k).exp())
+            );
         }
     }
 }
@@ -237,7 +269,10 @@ fn bridge_moves_preserve_the_target_exactly() {
             .collect();
         let probs = numenomics_vnext::num::normalize_log_weights(&lw);
         let j = sampling::categorical(&mut r, &probs);
-        let mut st = BridgeState { chart: j, z: b.charts()[j].inverse(&x) };
+        let mut st = BridgeState {
+            chart: j,
+            z: b.charts()[j].inverse(&x),
+        };
         for _ in 0..4 {
             b.chart_jump_fixed_z(&mut st, 1.0, &mut r);
             b.within_chart(&mut st, 1.0, &row(), 2, &mut r).unwrap();
@@ -247,12 +282,18 @@ fn bridge_moves_preserve_the_target_exactly() {
         finals.push(x1[0]);
     }
     let p = ks_pvalue(finals, marginal_cdf);
-    assert!(p > 1e-3, "bridge moves moved the x[0] marginal off pi: KS p = {p}");
+    assert!(
+        p > 1e-3,
+        "bridge moves moved the x[0] marginal off pi: KS p = {p}"
+    );
     // P(x[0] < 0) under pi: the t_{1.5} tails leak across zero, so it is not W_MAJOR.
     let p_neg = marginal_cdf(0.0);
     let frac = major as f64 / n as f64;
     let se = (p_neg * (1.0 - p_neg) / n as f64).sqrt();
-    assert!((frac - p_neg).abs() < 4.5 * se, "x[0] < 0 fraction {frac} vs {p_neg}");
+    assert!(
+        (frac - p_neg).abs() < 4.5 * se,
+        "x[0] < 0 fraction {frac} vs {p_neg}"
+    );
 }
 
 #[test]
@@ -266,14 +307,29 @@ fn deo_bridge_recovers_from_minor_mode_cold_start() {
         n_jumps: 2,
     };
     // Every replica starts at the minor-mode chart center.
-    let init: Vec<BridgeState> = cfg.betas.iter().map(|_| BridgeState { chart: 2, z: vec![0.0, 0.0] }).collect();
+    let init: Vec<BridgeState> = cfg
+        .betas
+        .iter()
+        .map(|_| BridgeState {
+            chart: 2,
+            z: vec![0.0, 0.0],
+        })
+        .collect();
     let rounds = 2500;
     let run = b.run_deo(&init, &cfg, rounds, 2026).expect("deo");
     let burn = 250;
     let kept = &run.draws[burn..];
     let major = kept.iter().map(|x| major_responsibility(x)).sum::<f64>() / kept.len() as f64;
-    assert!((major - W_MAJOR).abs() < 0.08, "major-mode fraction {major} (swap {:?})", run.swap_accept);
-    assert!(run.swap_accept.iter().all(|a| *a > 0.05), "swap acceptance {:?}", run.swap_accept);
+    assert!(
+        (major - W_MAJOR).abs() < 0.08,
+        "major-mode fraction {major} (swap {:?})",
+        run.swap_accept
+    );
+    assert!(
+        run.swap_accept.iter().all(|a| *a > 0.05),
+        "swap acceptance {:?}",
+        run.swap_accept
+    );
     assert!(run.jump_accept > 0.0);
 }
 
@@ -295,7 +351,8 @@ fn builder_from_basins_runs_hz_psis_and_floors_defensive_weight() {
         0.1,
     )
     .expect("reference");
-    let b = MultiChartResidualBridge::from_basins(&t, &reference, &BridgeBuildConfig::default()).expect("builder");
+    let b = MultiChartResidualBridge::from_basins(&t, &reference, &BridgeBuildConfig::default())
+        .expect("builder");
     assert_eq!(b.charts().len(), 3);
     let w = b.weights();
     assert!((w[0] - MultiChartResidualBridge::defensive_floor(2)).abs() < 1e-12);

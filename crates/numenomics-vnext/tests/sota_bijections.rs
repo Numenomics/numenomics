@@ -135,7 +135,10 @@ fn cgtt_identity_is_exact() {
     let (a, e) = map.inverse(&z);
     assert!(a.is_empty());
     assert_eq!(e, eps.to_vec());
-    assert_eq!(map.pullback_grad(&[], &eps, &[1.0, 2.0, 3.0, 4.0, 5.0]), vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(
+        map.pullback_grad(&[], &eps, &[1.0, 2.0, 3.0, 4.0, 5.0]),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0]
+    );
     assert_eq!(map.rank(), 0);
 }
 
@@ -148,7 +151,8 @@ fn cgtt_round_trip_jacobian_and_vjp() {
     let base = FnTarget::new(
         d,
         |z: &[f64]| {
-            -0.5 * z.iter().map(|v| v * v).sum::<f64>() - 0.1 * z.iter().map(|v| v.powi(4)).sum::<f64>()
+            -0.5 * z.iter().map(|v| v * v).sum::<f64>()
+                - 0.1 * z.iter().map(|v| v.powi(4)).sum::<f64>()
                 + 0.3 * z[0] * z[1]
         },
         |z: &[f64], gr: &mut [f64]| {
@@ -157,7 +161,8 @@ fn cgtt_round_trip_jacobian_and_vjp() {
             }
             gr[0] += 0.3 * z[1];
             gr[1] += 0.3 * z[0];
-            -0.5 * z.iter().map(|v| v * v).sum::<f64>() - 0.1 * z.iter().map(|v| v.powi(4)).sum::<f64>()
+            -0.5 * z.iter().map(|v| v * v).sum::<f64>()
+                - 0.1 * z.iter().map(|v| v.powi(4)).sum::<f64>()
                 + 0.3 * z[0] * z[1]
         },
     );
@@ -168,7 +173,12 @@ fn cgtt_round_trip_jacobian_and_vjp() {
         // Round trip.
         let back = map.inverse_latent(&z);
         for i in 0..d {
-            assert!((back[i] - x[i]).abs() < 1e-12, "round trip {} vs {}", back[i], x[i]);
+            assert!(
+                (back[i] - x[i]).abs() < 1e-12,
+                "round trip {} vs {}",
+                back[i],
+                x[i]
+            );
         }
         let z2 = map.forward_latent(&map.inverse_latent(&z)).0;
         for i in 0..d {
@@ -183,7 +193,12 @@ fn cgtt_round_trip_jacobian_and_vjp() {
         pulled.log_density_grad(&x, &mut grad);
         let fd = fd_grad(&|v: &[f64]| pulled.log_density(v), &x, 1e-5);
         for i in 0..d {
-            assert!((fd[i] - grad[i]).abs() < 1e-7, "vjp[{i}] fd {} vs {}", fd[i], grad[i]);
+            assert!(
+                (fd[i] - grad[i]).abs() < 1e-7,
+                "vjp[{i}] fd {} vs {}",
+                fd[i],
+                grad[i]
+            );
         }
     }
 }
@@ -224,7 +239,12 @@ fn cgtt_clamped_scores_have_consistent_zero_derivative() {
         pulled.log_density_grad(&x, &mut grad);
         let fd = fd_grad(&|v: &[f64]| pulled.log_density(v), &x, 1e-6);
         for i in 0..3 {
-            assert!((fd[i] - grad[i]).abs() < 1e-7, "a = {a}: grad[{i}] {} vs fd {}", grad[i], fd[i]);
+            assert!(
+                (fd[i] - grad[i]).abs() < 1e-7,
+                "a = {a}: grad[{i}] {} vs fd {}",
+                grad[i],
+                fd[i]
+            );
         }
         let back = map.inverse_latent(&map.forward_latent(&x).0);
         for i in 0..3 {
@@ -270,14 +290,22 @@ fn radial_f2_round_trip_jacobian_vjp_and_origin() {
             let h = 1e-6 * ynorm.max(1.0);
             let jac = fd_jacobian(&|v: &[f64]| rf.forward(v).0, &y, h);
             let fd_lad = log_abs_det(jac, d);
-            assert!((fd_lad - lad).abs() < 1e-7, "radial log|det| fd {fd_lad} vs {lad} at |y| = {ynorm}");
+            assert!(
+                (fd_lad - lad).abs() < 1e-7,
+                "radial log|det| fd {fd_lad} vs {lad} at |y| = {ynorm}"
+            );
             let mut gz = vec![0.0; d];
             base.log_density_grad(&z, &mut gz);
             let grad = rf.pullback_grad(&y, &gz);
             let fd = fd_grad(&pulled, &y, h);
             for i in 0..d {
                 let tol = 1e-7 * (1.0 + fd[i].abs());
-                assert!((fd[i] - grad[i]).abs() < tol, "radial vjp[{i}] fd {} vs {}", fd[i], grad[i]);
+                assert!(
+                    (fd[i] - grad[i]).abs() < tol,
+                    "radial vjp[{i}] fd {} vs {}",
+                    fd[i],
+                    grad[i]
+                );
             }
         }
     }
@@ -291,7 +319,11 @@ fn radial_f2_round_trip_jacobian_vjp_and_origin() {
         assert!(rf.grad_log_abs_det(&y).iter().all(|v| *v == 0.0));
     }
     // Degenerate parameters are the exact identity.
-    for degenerate in [RadialF2::new(1.0, 0.0), RadialF2::new(f64::INFINITY, 1.0), RadialF2::new(1.0, -2.0)] {
+    for degenerate in [
+        RadialF2::new(1.0, 0.0),
+        RadialF2::new(f64::INFINITY, 1.0),
+        RadialF2::new(1.0, -2.0),
+    ] {
         let y = [3.0, -4.0, 0.5, 9.0];
         assert_eq!(degenerate.forward(&y), (y.to_vec(), 0.0));
         assert_eq!(degenerate.inverse(&y), y.to_vec());
@@ -315,7 +347,10 @@ fn radial_f2_is_c2_across_the_threshold() {
     // And it tracks the analytic f'' = expm1(b (r - R)) further out.
     for r in [2.1, 2.5, 3.0, 4.0] {
         let analytic = rf.profile(r).d2f;
-        assert!((second(r) - analytic).abs() < 1e-5 * (1.0 + analytic), "f''({r})");
+        assert!(
+            (second(r) - analytic).abs() < 1e-5 * (1.0 + analytic),
+            "f''({r})"
+        );
         let df_fd = (f(r + 1e-6) - f(r - 1e-6)) / 2e-6;
         assert!((df_fd - rf.profile(r).df).abs() < 1e-6 * rf.profile(r).df);
         assert!(rf.profile(r).df >= 1.0);
@@ -327,7 +362,12 @@ fn radial_f2_is_c2_across_the_threshold() {
     // G / b^2 ~ 1e-10 here: the two branches agree to ~1e-9 relative.
     assert!(((below.f - r_lo) - (above.f - r_hi)).abs() < 1e-18);
     // df - 1 ~ t^2 / (2 b) ~ 4e-7 changes by ~1e-15 across the gap; rounding on df is 1e-16.
-    assert!((below.df - above.df).abs() < 1e-14, "{} vs {}", below.df, above.df);
+    assert!(
+        (below.df - above.df).abs() < 1e-14,
+        "{} vs {}",
+        below.df,
+        above.df
+    );
     // Far tail inverse stays accurate.
     let far = [80.0, 0.0, 0.0, 0.0];
     let z = rf.forward(&far).0;

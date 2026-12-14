@@ -141,10 +141,17 @@ pub struct MultiDriverCgtt {
     identity: bool,
 }
 
-fn check_orthonormal_cols(mat: &[f64], rows: usize, cols: usize, what: &str) -> Result<(), VNextError> {
+fn check_orthonormal_cols(
+    mat: &[f64],
+    rows: usize,
+    cols: usize,
+    what: &str,
+) -> Result<(), VNextError> {
     for k in 0..cols {
         for l in k..cols {
-            let dot: f64 = (0..rows).map(|i| mat[i * cols + k] * mat[i * cols + l]).sum();
+            let dot: f64 = (0..rows)
+                .map(|i| mat[i * cols + k] * mat[i * cols + l])
+                .sum();
             let want = if k == l { 1.0 } else { 0.0 };
             if !((dot - want).abs() <= ORTHO_TOL) {
                 return Err(VNextError::InvalidInput(format!(
@@ -173,7 +180,9 @@ impl MultiDriverCgtt {
         children: Vec<CgttChild>,
     ) -> Result<Self, VNextError> {
         if r > d {
-            return Err(VNextError::InvalidInput(format!("driver rank {r} > dimension {d}")));
+            return Err(VNextError::InvalidInput(format!(
+                "driver rank {r} > dimension {d}"
+            )));
         }
         let m = d - r;
         if w_a.len() != d * r || w_b.len() != d * m || q.len() != m * m || children.len() != m {
@@ -183,7 +192,9 @@ impl MultiDriverCgtt {
             .iter()
             .any(|c| c.beta.len() != r || c.delta.len() != r)
         {
-            return Err(VNextError::InvalidInput("CGTT child slope length != r".into()));
+            return Err(VNextError::InvalidInput(
+                "CGTT child slope length != r".into(),
+            ));
         }
         let finite = w_a.iter().chain(&w_b).chain(&q).all(|v| v.is_finite())
             && children.iter().all(|c| {
@@ -194,7 +205,9 @@ impl MultiDriverCgtt {
                     && c.beta.iter().chain(&c.delta).all(|v| v.is_finite())
             });
         if !finite {
-            return Err(VNextError::InvalidInput("CGTT parameters must be finite".into()));
+            return Err(VNextError::InvalidInput(
+                "CGTT parameters must be finite".into(),
+            ));
         }
         check_orthonormal_cols(&w_a, d, r, "W_a")?;
         check_orthonormal_cols(&w_b, d, m, "W_b")?;
@@ -292,7 +305,9 @@ impl MultiDriverCgtt {
         let mut p = vec![0.0; d * d];
         for i in 0..d {
             for j in 0..d {
-                p[i * d + j] = (0..r).map(|k| self.w_a[i * r + k] * self.w_a[j * r + k]).sum();
+                p[i * d + j] = (0..r)
+                    .map(|k| self.w_a[i * r + k] * self.w_a[j * r + k])
+                    .sum();
             }
         }
         p
@@ -478,7 +493,11 @@ impl Target for CgttTarget<'_> {
     fn log_density(&self, x: &[f64]) -> f64 {
         let (z, lad) = self.map.forward_latent(x);
         let lp = self.base.log_density(&z);
-        if lp.is_finite() { lp + lad } else { f64::NEG_INFINITY }
+        if lp.is_finite() {
+            lp + lad
+        } else {
+            f64::NEG_INFINITY
+        }
     }
 
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {

@@ -473,7 +473,11 @@ pub fn norm_cdf_diff_interval(lo: f64, hi: f64) -> Interval {
         let diff = erf_b.sub(erf_a).mul(Interval::point(0.5));
         Interval {
             lo: diff.lo.max(0.0),
-            hi: diff.hi.max(f64::from_bits(1)).min(1.0).max(diff.lo.max(0.0)),
+            hi: diff
+                .hi
+                .max(f64::from_bits(1))
+                .min(1.0)
+                .max(diff.lo.max(0.0)),
         }
     }
 }

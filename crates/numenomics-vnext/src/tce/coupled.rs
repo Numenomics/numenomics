@@ -671,11 +671,7 @@ fn summarize(states: Vec<CoupledPairState>, cfg: &CoupledConfig) -> CoupledResul
     } else {
         // F-11 Item 3: never report conditioned `done`-only (`tau <= M`) averages as
         // unbiased `T0` estimates when any pair is censored (or no pairs ran).
-        (
-            vec![f64::NAN; d],
-            vec![f64::NAN; d],
-            vec![f64::NAN; d],
-        )
+        (vec![f64::NAN; d], vec![f64::NAN; d], vec![f64::NAN; d])
     };
     let meeting_times = done.iter().filter_map(|s| s.tau).collect();
     // The persisted frozen share: every state carries the share it ran under; a

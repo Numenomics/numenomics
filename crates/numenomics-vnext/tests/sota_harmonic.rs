@@ -73,7 +73,11 @@ fn split_harmonic_is_exact_on_nonzero_mean_gaussian() {
                 lp = m.split_harmonic_step(&target, &mut z, &mut p, &mut g, h);
             }
             let h1 = -lp + 0.5 * p.iter().map(|v| v * v).sum::<f64>();
-            assert!((h1 - h0).abs() < 1e-13, "|dH| = {} at h = {h}", (h1 - h0).abs());
+            assert!(
+                (h1 - h0).abs() < 1e-13,
+                "|dH| = {} at h = {h}",
+                (h1 - h0).abs()
+            );
         }
     }
 }
@@ -85,12 +89,16 @@ fn split_harmonic_step_is_reversible() {
     // Non-Gaussian target: the residual force is live.
     let target = FnTarget::new(
         d,
-        |z: &[f64]| -0.5 * z.iter().map(|v| v * v).sum::<f64>() - 0.05 * z.iter().map(|v| v.powi(4)).sum::<f64>(),
+        |z: &[f64]| {
+            -0.5 * z.iter().map(|v| v * v).sum::<f64>()
+                - 0.05 * z.iter().map(|v| v.powi(4)).sum::<f64>()
+        },
         |z: &[f64], g: &mut [f64]| {
             for i in 0..z.len() {
                 g[i] = -z[i] - 0.2 * z[i].powi(3);
             }
-            -0.5 * z.iter().map(|v| v * v).sum::<f64>() - 0.05 * z.iter().map(|v| v.powi(4)).sum::<f64>()
+            -0.5 * z.iter().map(|v| v * v).sum::<f64>()
+                - 0.05 * z.iter().map(|v| v.powi(4)).sum::<f64>()
         },
     );
     let mut r = rng(8);
@@ -105,8 +113,14 @@ fn split_harmonic_step_is_reversible() {
         m.split_harmonic_step(&target, &mut z, &mut p, &mut g, h);
         p.iter_mut().for_each(|v| *v = -*v);
         for i in 0..d {
-            assert!((z[i] - z0[i]).abs() < 1e-13, "z[{i}] reversibility at h = {h}");
-            assert!((p[i] - p0[i]).abs() < 1e-13, "p[{i}] reversibility at h = {h}");
+            assert!(
+                (z[i] - z0[i]).abs() < 1e-13,
+                "z[{i}] reversibility at h = {h}"
+            );
+            assert!(
+                (p[i] - p0[i]).abs() < 1e-13,
+                "p[{i}] reversibility at h = {h}"
+            );
         }
     }
 }
@@ -117,7 +131,9 @@ fn antithetic_kernel_is_stochastic_reversible_and_nonnegative() {
     let kernel = AntitheticWindowKernel::new(0.9).expect("eta");
     for _ in 0..20 {
         let l = 7;
-        let positions: Vec<Vec<f64>> = (0..l).map(|_| (0..3).map(|_| 2.0 * r.normal_f64()).collect()).collect();
+        let positions: Vec<Vec<f64>> = (0..l)
+            .map(|_| (0..3).map(|_| 2.0 * r.normal_f64()).collect())
+            .collect();
         let energies: Vec<f64> = (0..l).map(|_| 3.0 * r.normal_f64()).collect();
         let w = AntitheticWindowKernel::boltzmann_weights(&energies);
         let u = AntitheticWindowKernel::features(&positions, &w);
@@ -203,8 +219,14 @@ fn funnel_stationarity_pvalue(origin: WindowOrigin) -> f64 {
 fn row_mhmc_funnel_ks_stationarity_detects_fixed_origin() {
     let p_uniform = funnel_stationarity_pvalue(WindowOrigin::Uniform);
     let p_fixed = funnel_stationarity_pvalue(WindowOrigin::FixedZero);
-    assert!(p_uniform > 1e-3, "uniform-origin ROW-MHMC KS p = {p_uniform}");
-    assert!(p_fixed < 1e-6, "fixed-origin (j = 0) bug KS p = {p_fixed} was not detected");
+    assert!(
+        p_uniform > 1e-3,
+        "uniform-origin ROW-MHMC KS p = {p_uniform}"
+    );
+    assert!(
+        p_fixed < 1e-6,
+        "fixed-origin (j = 0) bug KS p = {p_fixed} was not detected"
+    );
 }
 
 #[test]
