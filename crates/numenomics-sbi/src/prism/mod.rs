@@ -1,0 +1,1093 @@
+//! **Prism** — Numenomics's flagship amortized & simulation-based inference engine.
+//!
+//! Combines five core mechanisms in a WASM-clean, deterministic, `faer`-accelerated pure-Rust stack:
+//! 1. [`support`]: Exact $C^2$ support bijections ([`ParamSupport`]) + train-split shrinkage
+//!    Cholesky whitening ([`SupportTransform`]).
+//! 2. [`encoder`]: Structure-aware observation encoders ([`ObservationSchema`], [`PrismEncoder`])
+//!    for dense vectors (with CV ridge compression for `dim > 16`), variable-`N` exchangeable sets
+//!    (`DeepSet++` 2nd-moment + multi-scale `SiLU` feature bank), and variable-length 1D sequences.
+//! 3. [`chart_mixture_rqs`]: Batched `faer` GEMM neural density heads — [`PrismMdn`],
+//!    [`PrismHaarRqs`], and Prism's signature 2-stage warm-started [`ChartMixtureRqs`] (`CM-RQS`).
+//! 4. [`local_kde`]: Normalized Local-Bank Shrinkage KDE ([`LocalBankKde`]) with Epanechnikov
+//!    weights and local ridge linear adjustment.
+//! 5. [`portfolio`]: Strict 3-way disjoint split (Train / Selection / Calibration), 50-step
+//!    monotone EM log-score stacking with defensive prior floor, untouched held-out split-conformal
+//!    HPD & Energy Score calibration, summary-space OOD detection, zero-retrain HZ-PSIS prior
+//!    shift, and [`crate::ExternalProposalAdapter`] integration for exact TCE oracle debiasing.
+
+pub mod chart_mixture_rqs;
+pub mod encoder;
+pub mod local_kde;
+pub mod portfolio;
+pub mod support;
+
+pub use chart_mixture_rqs::{
+    ChartMixtureRqs, ChartMixtureRqsConfig, PRISM_MAX_CHARTS, PrismHaarRqs, PrismHaarRqsConfig,
+    PrismLinearGaussian, PrismMdn, PrismMdnConfig,
+};
+pub use encoder::{ObservationSchema, PrismEncoder};
+pub use local_kde::{LocalBankKde, LocalKdeQuery};
+pub use portfolio::{
+    ConditionedPrism, PriorShiftDraws, Prism, PrismArtifact, PrismCalibrationSummary, PrismConfig,
+    PrismMember, PrismPortfolioSummary,
+};
+pub use support::{ParamSupport, SupportTransform};
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::cast_precision_loss,
+        clippy::many_single_char_names,
+        clippy::needless_range_loop,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
+
+    use faer::Mat;
+    use numenomics_core::rng::{PhaseDomain, Substream};
+
+    use super::*;
+    use crate::adapter::{
+        DefensiveMixtureAdapter, ExternalProposalAdapter, ProposalContext, ProposalScope,
+        StudentTDefensiveProposal,
+    };
+
+    #[test]
+    fn support_transform_roundtrip_and_fd_jacobian_all_variants() {
+        let supports = vec![
+            ParamSupport::Unbounded,
+            ParamSupport::Bounded { lo: -2.5, hi: 3.5 },
+            ParamSupport::LowerBounded { lo: 0.5 },
+            ParamSupport::UpperBounded { hi: 4.0 },
+        ];
+        let d = supports.len();
+        let n_train = 128;
+        let mut rng = Substream::new(2026, PhaseDomain::Pilot, 1, 0);
+        let mut train_theta = Vec::with_capacity(n_train * d);
+        // Generate correlated w vectors so Cholesky whitening has nontrivial off-diagonals.
+        for _ in 0..n_train {
+            let z0 = rng.normal_f64();
+            let z1 = 0.7 * z0 + 0.7 * rng.normal_f64();
+            let z2 = -0.5 * z1 + 0.8 * rng.normal_f64();
+            let z3 = 0.4 * z0 + 0.6 * z2 + 0.6 * rng.normal_f64();
+            let ws = [z0, z1, z2, z3];
+            for j in 0..d {
+                let (th, _) = supports[j].w_to_theta(ws[j]);
+                train_theta.push(th);
+            }
+        }
+
+        let tr =
+            SupportTransform::fit(supports.clone(), &train_theta, n_train).expect("fit support");
+
+        // Test round-trip and finite-difference Jacobian determinant at an interior point.
+        let theta = vec![0.45, 1.15, 2.25, 1.75];
+        let mut u = vec![0.0; d];
+        let ld_to_u = tr.theta_to_u(&theta, &mut u).expect("theta_to_u");
+        let mut theta_rt = vec![0.0; d];
+        let ld_to_th = tr.u_to_theta(&u, &mut theta_rt).expect("u_to_theta");
+
+        for j in 0..d {
+            assert!(
+                (theta[j] - theta_rt[j]).abs() < 1e-11,
+                "round-trip mismatch dim {j}: {} vs {}",
+                theta[j],
+                theta_rt[j]
+            );
+        }
+        assert!(
+            (ld_to_u + ld_to_th).abs() < 1e-11,
+            "log-Jacobians must cancel: {ld_to_u} + {ld_to_th}"
+        );
+
+        // Numerical finite-difference Jacobian J = du / dtheta.
+        let eps = 1e-6;
+        let mut jac = Mat::<f64>::zeros(d, d);
+        let mut u_p = vec![0.0; d];
+        let mut u_m = vec![0.0; d];
+        for j in 0..d {
+            let mut th_p = theta.clone();
+            let mut th_m = theta.clone();
+            th_p[j] += eps;
+            th_m[j] -= eps;
+            tr.theta_to_u(&th_p, &mut u_p).expect("fd+");
+            tr.theta_to_u(&th_m, &mut u_m).expect("fd-");
+            for i in 0..d {
+                jac[(i, j)] = (u_p[i] - u_m[i]) / (2.0 * eps);
+            }
+        }
+        let det_fd = jac.as_ref().determinant().abs();
+        let ld_fd = det_fd.ln();
+        assert!(
+            (ld_to_u - ld_fd).abs() < 1e-6,
+            "log |det du/dtheta| mismatch: analytic={ld_to_u}, fd={ld_fd}"
+        );
+
+        // Boundary safety: exact boundary values never produce NaN.
+        let boundary = vec![0.0, -2.5, 0.5, 4.0];
+        let mut u_bnd = vec![0.0; d];
+        let ld_bnd = tr.theta_to_u(&boundary, &mut u_bnd).expect("boundary safe");
+        assert!(ld_bnd.is_finite());
+        assert!(u_bnd.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn all_four_heads_integrate_to_one_in_1d_and_2d() {
+        // Synthetic 1D data for fast quadrature integration check.
+        let n_tr = 96;
+        let n_sel = 24;
+        let mut rng = Substream::new(77, PhaseDomain::Pilot, 2, 0);
+        let mut tr_s = Vec::with_capacity(n_tr * 2);
+        let mut tr_u = Vec::with_capacity(n_tr);
+        for _ in 0..n_tr {
+            let u = rng.normal_f64();
+            tr_u.push(u);
+            tr_s.push(0.8 * u + 0.4 * rng.normal_f64());
+            tr_s.push(u * u - 1.0 + 0.4 * rng.normal_f64());
+        }
+        let mut sel_s = Vec::with_capacity(n_sel * 2);
+        let mut sel_u = Vec::with_capacity(n_sel);
+        for _ in 0..n_sel {
+            let u = rng.normal_f64();
+            sel_u.push(u);
+            sel_s.push(0.8 * u + 0.4 * rng.normal_f64());
+            sel_s.push(u * u - 1.0 + 0.4 * rng.normal_f64());
+        }
+
+        let mdn = PrismMdn::fit(
+            &tr_s,
+            &tr_u,
+            n_tr,
+            2,
+            1,
+            &PrismMdnConfig {
+                n_components: 3,
+                df: None,
+                hidden_dim: 16,
+                max_epochs: 12,
+                batch_size: 32,
+                learning_rate: 5e-3,
+                weight_decay: 1e-3,
+                seed: 11,
+            },
+        )
+        .expect("fit mdn");
+
+        let flow = PrismHaarRqs::fit(
+            &tr_s,
+            &tr_u,
+            n_tr,
+            2,
+            1,
+            &PrismHaarRqsConfig {
+                n_blocks: 2,
+                n_bins: 6,
+                bound: 4.0,
+                base_df: None,
+                hidden_dim: 16,
+                max_epochs: 12,
+                batch_size: 32,
+                learning_rate: 5e-3,
+                weight_decay: 1e-3,
+                seed: 22,
+            },
+        )
+        .expect("fit haar rqs");
+
+        let cm = ChartMixtureRqs::fit(
+            &tr_s,
+            &tr_u,
+            n_tr,
+            2,
+            1,
+            &ChartMixtureRqsConfig {
+                n_charts: 3,
+                n_residual_blocks: 2,
+                n_bins: 6,
+                bound: 4.0,
+                chart_hidden_dim: 16,
+                flow_hidden_dim: 16,
+                max_epochs: 15,
+                batch_size: 32,
+                learning_rate: 5e-3,
+                weight_decay: 1e-3,
+                seed: 33,
+            },
+        )
+        .expect("fit cm rqs");
+
+        let lg = PrismLinearGaussian::fit(&tr_s, &tr_u, n_tr, 2, 1).expect("fit linear gaussian");
+        let kde = LocalBankKde::fit(&tr_s, &tr_u, n_tr, &sel_s, &sel_u, n_sel, 2, 1)
+            .expect("fit local kde");
+
+        let s_obs = [0.3, -0.2];
+        // Midpoint quadrature over [-12, 12] with 1200 bins (dx = 0.02).
+        let n_grid = 1200_usize;
+        let lo = -12.0_f64;
+        let hi = 12.0_f64;
+        let dx = (hi - lo) / (n_grid as f64);
+
+        let integrate_1d = |f: &dyn Fn(f64) -> f64| -> f64 {
+            let mut acc = 0.0;
+            for i in 0..n_grid {
+                let x = lo + (i as f64 + 0.5) * dx;
+                acc += f(x).exp() * dx;
+            }
+            acc
+        };
+
+        let i_mdn = integrate_1d(&|u| mdn.log_prob_u(&[u], &s_obs));
+        let i_flow = integrate_1d(&|u| flow.log_prob_u(&[u], &s_obs));
+        let i_cm = integrate_1d(&|u| cm.log_prob_u(&[u], &s_obs));
+        let i_lg = integrate_1d(&|u| lg.log_prob_u(&[u], &s_obs));
+        let i_kde = integrate_1d(&|u| kde.log_prob_u(&[u], &s_obs));
+
+        for (name, val) in [
+            ("PrismMdn", i_mdn),
+            ("PrismHaarRqs", i_flow),
+            ("ChartMixtureRqs", i_cm),
+            ("PrismLinearGaussian", i_lg),
+            ("LocalBankKde", i_kde),
+        ] {
+            assert!(
+                (val - 1.0).abs() < 1e-2,
+                "{name} 1D integral must be 1.0 +/- 1e-2, got {val}"
+            );
+        }
+
+        // 2D quadrature check for ChartMixtureRqs + PrismHaarRqs on correlated 2D synthetic data.
+        let mut tr_u2 = Vec::with_capacity(n_tr * 2);
+        for _ in 0..n_tr {
+            let u0 = rng.normal_f64();
+            let u1 = 0.5 * u0 + 0.8 * rng.normal_f64();
+            tr_u2.push(u0);
+            tr_u2.push(u1);
+        }
+        let cm2 = ChartMixtureRqs::fit(
+            &tr_s,
+            &tr_u2,
+            n_tr,
+            2,
+            2,
+            &ChartMixtureRqsConfig {
+                n_charts: 2,
+                n_residual_blocks: 2,
+                n_bins: 6,
+                bound: 4.0,
+                chart_hidden_dim: 16,
+                flow_hidden_dim: 16,
+                max_epochs: 10,
+                batch_size: 32,
+                learning_rate: 5e-3,
+                weight_decay: 1e-3,
+                seed: 44,
+            },
+        )
+        .expect("fit cm2");
+
+        let g2 = 100_usize;
+        let lo2 = -8.0_f64;
+        let hi2 = 8.0_f64;
+        let d2 = (hi2 - lo2) / (g2 as f64);
+        let mut sum2 = 0.0;
+        for i in 0..g2 {
+            let x0 = lo2 + (i as f64 + 0.5) * d2;
+            for j in 0..g2 {
+                let x1 = lo2 + (j as f64 + 0.5) * d2;
+                sum2 += cm2.log_prob_u(&[x0, x1], &s_obs).exp() * d2 * d2;
+            }
+        }
+        assert!(
+            (sum2 - 1.0).abs() < 1e-2,
+            "ChartMixtureRqs 2D integral must be 1.0 +/- 1e-2, got {sum2}"
+        );
+    }
+
+    #[test]
+    fn constrained_prism_enforces_bounds_and_integrates_to_one() {
+        let n = 128;
+        let mut rng = Substream::new(314, PhaseDomain::Pilot, 3, 0);
+        let mut ys = Vec::with_capacity(n);
+        let mut thetas = Vec::with_capacity(n);
+        for _ in 0..n {
+            // theta in (0.0, 1.0), y = theta + noise
+            let th = 0.05 + 0.90 * rng.uniform_f64();
+            let y = th + 0.15 * rng.normal_f64();
+            thetas.push(th);
+            ys.push(y);
+        }
+        let cfg = PrismConfig {
+            max_epochs: Some(15),
+            hidden_dim: Some(16),
+            batch_size: 32,
+            mdn_components: 3,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed: 314,
+            ..PrismConfig::default()
+        };
+        let art = Prism::fit_dense(
+            &ys,
+            n,
+            1,
+            &thetas,
+            1,
+            Some(vec![ParamSupport::Bounded { lo: 0.0, hi: 1.0 }]),
+            &cfg,
+        )
+        .expect("fit bounded prism");
+
+        let cond = art.condition_dense(&[0.6]).expect("condition");
+        let mut srng = Substream::new(999, PhaseDomain::Production, 1, 0);
+        let (draws, log_qs) = cond.sample(200, &mut srng).expect("sample");
+        for (draw, &lq) in draws.iter().zip(log_qs.iter()) {
+            assert!(
+                draw[0] > 0.0 && draw[0] < 1.0,
+                "draw escaped (0, 1): {}",
+                draw[0]
+            );
+            assert!(lq.is_finite(), "non-finite log_q: {lq}");
+            let lq_check = cond.log_prob(draw).expect("log_prob");
+            assert!(
+                (lq - lq_check).abs() < 1e-10,
+                "sampled log_q {lq} != log_prob {lq_check}"
+            );
+        }
+
+        // Outside support must return -inf.
+        assert_eq!(cond.log_prob(&[-0.1]).expect("oob lo"), f64::NEG_INFINITY);
+        assert_eq!(cond.log_prob(&[1.2]).expect("oob hi"), f64::NEG_INFINITY);
+
+        // Numerical integral over (0, 1) must equal 1.0 +/- 1e-2.
+        let n_grid = 1000_usize;
+        let dx = 1.0 / (n_grid as f64);
+        let mut integral = 0.0;
+        for i in 0..n_grid {
+            let x = (i as f64 + 0.5) * dx;
+            integral += cond.log_prob(&[x]).expect("grid lp").exp() * dx;
+        }
+        assert!(
+            (integral - 1.0).abs() < 1e-2,
+            "Bounded Prism integral over (0, 1) must be 1.0 +/- 1e-2, got {integral}"
+        );
+    }
+
+    #[test]
+    fn chart_mixture_rqs_recovers_symmetric_bimodal_posterior_and_beats_gaussian() {
+        // Symmetric sign-squared model: theta ~ N(0, 1.5^2), y = theta^2 + N(0, 0.15^2).
+        // Given y_obs = 2.25, posterior is bimodal at theta = +/- 1.5!
+        let n_train = 240;
+        let mut rng = Substream::new(888, PhaseDomain::Pilot, 4, 0);
+        let mut tr_y = Vec::with_capacity(n_train);
+        let mut tr_th = Vec::with_capacity(n_train);
+        for _ in 0..n_train {
+            let th = 1.5 * rng.normal_f64();
+            let y = th * th + 0.15 * rng.normal_f64();
+            tr_th.push(th);
+            tr_y.push(y);
+        }
+
+        let sup =
+            SupportTransform::fit(vec![ParamSupport::Unbounded], &tr_th, n_train).expect("support");
+        let mut tr_u = vec![0.0; n_train];
+        for i in 0..n_train {
+            sup.theta_to_u(&[tr_th[i]], &mut tr_u[i..=i]).expect("to_u");
+        }
+        let enc = PrismEncoder::fit_dense(&tr_y, n_train, 1, &tr_u, 1).expect("enc");
+        let s_dim = enc.summary_dim();
+        let mut tr_s = vec![0.0; n_train * s_dim];
+        for i in 0..n_train {
+            enc.encode_dense_into(&[tr_y[i]], &mut tr_s[i * s_dim..(i + 1) * s_dim])
+                .expect("enc row");
+        }
+
+        let cm = ChartMixtureRqs::fit(
+            &tr_s,
+            &tr_u,
+            n_train,
+            s_dim,
+            1,
+            &ChartMixtureRqsConfig {
+                n_charts: 4,
+                n_residual_blocks: 2,
+                n_bins: 8,
+                bound: 4.0,
+                chart_hidden_dim: 24,
+                flow_hidden_dim: 20,
+                max_epochs: 25,
+                batch_size: 32,
+                learning_rate: 6e-3,
+                weight_decay: 5e-4,
+                seed: 888,
+            },
+        )
+        .expect("fit cm");
+
+        let unimodal = PrismMdn::fit(
+            &tr_s,
+            &tr_u,
+            n_train,
+            s_dim,
+            1,
+            &PrismMdnConfig {
+                n_components: 1,
+                df: None,
+                hidden_dim: 24,
+                max_epochs: 25,
+                batch_size: 32,
+                learning_rate: 6e-3,
+                weight_decay: 5e-4,
+                seed: 888,
+            },
+        )
+        .expect("fit unimodal");
+
+        // Evaluate held-out log_prob on 64 fresh pairs from the true model.
+        let mut cm_lp = 0.0;
+        let mut uni_lp = 0.0;
+        let n_eval = 64;
+        for _ in 0..n_eval {
+            let th = 1.5 * rng.normal_f64();
+            let y = th * th + 0.15 * rng.normal_f64();
+            let s = enc.encode_dense(&[y]).expect("s");
+            let mut u = [0.0];
+            let lj = sup.theta_to_u(&[th], &mut u).expect("u");
+            cm_lp += cm.log_prob_u(&u, &s) + lj;
+            uni_lp += unimodal.log_prob_u(&u, &s) + lj;
+        }
+        cm_lp /= f64::from(n_eval);
+        uni_lp /= f64::from(n_eval);
+        assert!(
+            cm_lp > uni_lp + 0.25,
+            "ChartMixtureRqs log_prob ({cm_lp:.3}) must decisively beat unimodal Gaussian ({uni_lp:.3})"
+        );
+
+        // Verify both positive and negative modes are populated at y_obs = 2.25.
+        let s_obs = enc.encode_dense(&[2.25]).expect("s_obs");
+        let mut srng = Substream::new(123, PhaseDomain::Production, 2, 0);
+        let mut n_pos = 0_usize;
+        let mut n_neg = 0_usize;
+        for _ in 0..200 {
+            let u = cm.sample_u(&s_obs, &mut srng);
+            let mut th = [0.0];
+            sup.u_to_theta(&u, &mut th).expect("u_to_theta");
+            if th[0] > 0.5 {
+                n_pos += 1;
+            } else if th[0] < -0.5 {
+                n_neg += 1;
+            }
+        }
+        assert!(
+            n_pos >= 30 && n_neg >= 30,
+            "expected bimodal recovery at +/-1.5, got n_pos={n_pos}, n_neg={n_neg}"
+        );
+    }
+
+    #[test]
+    fn exchangeable_set_permutation_invariance_and_variance_discrimination() {
+        // Variable-N 2D sets with zero mean and theta = [log_sd_x, log_sd_y].
+        let n_total = 96;
+        let item_dim = 2;
+        let d_theta = 2;
+        let mut rng = Substream::new(404, PhaseDomain::Pilot, 5, 0);
+        let mut items_flat = Vec::new();
+        let mut offsets = vec![0_usize];
+        let mut thetas = Vec::with_capacity(n_total * d_theta);
+
+        for i in 0..n_total {
+            let log_sx = -0.5 + 1.2 * rng.uniform_f64();
+            let log_sy = -0.5 + 1.2 * rng.uniform_f64();
+            thetas.push(log_sx);
+            thetas.push(log_sy);
+            let n_items = 4 + (i % 5); // variable cardinality 4..=8
+            for _ in 0..n_items {
+                items_flat.push(log_sx.exp() * rng.normal_f64());
+                items_flat.push(log_sy.exp() * rng.normal_f64());
+            }
+            offsets.push(offsets.last().copied().unwrap_or(0) + n_items);
+        }
+
+        let cfg = PrismConfig {
+            max_epochs: Some(12),
+            hidden_dim: Some(16),
+            batch_size: 32,
+            mdn_components: 3,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed: 404,
+            ..PrismConfig::default()
+        };
+        let art = Prism::fit_ragged(
+            ObservationSchema::ExchangeableSet { item_dim },
+            &items_flat,
+            &offsets,
+            &thetas,
+            d_theta,
+            None,
+            &cfg,
+        )
+        .expect("fit set prism");
+
+        // 1. Exact permutation invariance of summary and log_prob.
+        let set_a = [-1.0, 0.5, 1.0, -0.5, 0.2, 1.2, -0.2, -1.2]; // 4 items, zero mean
+        let set_a_perm = [0.2, 1.2, -1.0, 0.5, -0.2, -1.2, 1.0, -0.5];
+        let cond_a = art.condition_ragged(&set_a, 4).expect("cond_a");
+        let cond_p = art.condition_ragged(&set_a_perm, 4).expect("cond_p");
+
+        for (x, y) in cond_a
+            .summary_vector()
+            .iter()
+            .zip(cond_p.summary_vector().iter())
+        {
+            assert!(
+                (x - y).abs() < 1e-11,
+                "summary not permutation-invariant: {x} vs {y}"
+            );
+        }
+        let probe = [0.1, 0.2];
+        let lp_a = cond_a.log_prob(&probe).expect("lp_a");
+        let lp_p = cond_p.log_prob(&probe).expect("lp_p");
+        assert!(
+            (lp_a - lp_p).abs() < 1e-11,
+            "log_prob not permutation-invariant: {lp_a} vs {lp_p}"
+        );
+
+        // 2. Discriminates two zero-mean sets with different variances!
+        let set_small_var = [-0.1, 0.1, 0.1, -0.1, -0.1, -0.1, 0.1, 0.1];
+        let set_large_var = [-3.0, 3.0, 3.0, -3.0, -3.0, -3.0, 3.0, 3.0];
+        let s_small = art.condition_ragged(&set_small_var, 4).expect("small");
+        let s_large = art.condition_ragged(&set_large_var, 4).expect("large");
+        let diff_norm: f64 = s_small
+            .summary_vector()
+            .iter()
+            .zip(s_large.summary_vector().iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            diff_norm > 0.5,
+            "ExchangeableSet encoder must distinguish variance at zero mean, diff_norm={diff_norm}"
+        );
+    }
+
+    #[test]
+    fn three_way_split_high_dim_dense_prior_shift_json_and_adapter() {
+        // High-dim dense observation (d_y = 24 > 16 triggers CV ridge compression!)
+        let n_total = 100;
+        let d_y = 24;
+        let d_theta = 2;
+        let mut rng = Substream::new(515, PhaseDomain::Pilot, 6, 0);
+        let mut ys = Vec::with_capacity(n_total * d_y);
+        let mut thetas = Vec::with_capacity(n_total * d_theta);
+        for _ in 0..n_total {
+            let t0 = rng.normal_f64();
+            let t1 = rng.normal_f64();
+            thetas.push(t0);
+            thetas.push(t1);
+            for j in 0..d_y {
+                let signal = if j % 2 == 0 { t0 } else { t1 };
+                ys.push(signal + 0.5 * rng.normal_f64());
+            }
+        }
+
+        let cfg = PrismConfig {
+            max_epochs: Some(12),
+            hidden_dim: Some(16),
+            batch_size: 32,
+            mdn_components: 3,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed: 515,
+            ..PrismConfig::default()
+        };
+        let art = Prism::fit_dense(&ys, n_total, d_y, &thetas, d_theta, None, &cfg)
+            .expect("fit high-d prism");
+
+        // Verify strict 3-way split sizes sum to n_total with >= 8 selection & calibration.
+        let sum = art.summary();
+        assert_eq!(sum.n_train + sum.n_selection + sum.n_calibration, n_total);
+        assert!(sum.n_selection >= 8);
+        assert!(sum.n_calibration >= 8);
+        assert!(sum.calibration.cal_mean_log_prob.is_finite());
+        assert!(sum.calibration.cal_energy_score.is_finite());
+        assert!(sum.calibration.conformal_hpd_threshold.is_finite());
+        let w_sum: f64 = art.weights().iter().sum();
+        assert!((w_sum - 1.0).abs() < 1e-10);
+        // Compact ridge-compressed summary dimension (< 2 * d_y = 48).
+        assert!(sum.summary_dim < 2 * d_y);
+
+        // JSON round-trip preserves exact log_prob.
+        let json = serde_json::to_string(&art).expect("serialize");
+        let art_rt: PrismArtifact = serde_json::from_str(&json).expect("deserialize");
+        let y_obs = &ys[0..d_y];
+        let th_obs = &thetas[0..d_theta];
+        let lp1 = art
+            .condition_dense(y_obs)
+            .expect("c1")
+            .log_prob(th_obs)
+            .expect("lp1");
+        let lp2 = art_rt
+            .condition_dense(y_obs)
+            .expect("c2")
+            .log_prob(th_obs)
+            .expect("lp2");
+        assert!((lp1 - lp2).abs() < 1e-12);
+
+        // ExternalProposalAdapter & DefensiveMixtureAdapter integration.
+        let ctx = ProposalContext::global(y_obs);
+        let lp_adapter = art.log_prob(th_obs, ctx).expect("adapter log_prob");
+        assert!((lp1 - lp_adapter).abs() < 1e-12);
+        let def_tail =
+            StudentTDefensiveProposal::isotropic(d_theta, 2.0, 4.0, ProposalScope::Global)
+                .expect("tail");
+        let def_mix = DefensiveMixtureAdapter::new(art.clone(), def_tail, 0.05).expect("def mix");
+        let mut arng = Substream::new(777, PhaseDomain::Production, 3, 0);
+        let def_draws = def_mix.sample(10, ctx, &mut arng).expect("def sample");
+        assert_eq!(def_draws.len(), 10);
+        assert!(
+            def_mix
+                .log_prob(&def_draws[0], ctx)
+                .is_some_and(f64::is_finite)
+        );
+
+        // Zero-retrain prior shift shifts posterior mean toward shifted prior.
+        let cond = art.condition_dense(y_obs).expect("cond");
+        let shifted = cond
+            .sample_with_prior_shift(
+                128,
+                64,
+                |th| -0.5 * (th[0] * th[0] + th[1] * th[1]),
+                |th| -0.5 * ((th[0] - 1.0).powi(2) + (th[1] + 1.0).powi(2)),
+                &mut arng,
+            )
+            .expect("prior shift");
+        assert_eq!(shifted.draws.len(), 64);
+        assert!(shifted.ess > 1.0 && shifted.ess.is_finite());
+    }
+
+    #[test]
+    fn sequence_1d_variable_length_and_chart_mixture_fd_grad() {
+        // Variable-length 2-channel damped-oscillator-like sequences.
+        let n_total = 64;
+        let channels = 2;
+        let mut rng = Substream::new(606, PhaseDomain::Pilot, 7, 0);
+        let mut flat = Vec::new();
+        let mut offsets = vec![0_usize];
+        let mut thetas = Vec::with_capacity(n_total * 2);
+        for i in 0..n_total {
+            let decay = 0.1 + 0.5 * rng.uniform_f64();
+            let freq = 0.3 + 0.7 * rng.uniform_f64();
+            thetas.push(decay);
+            thetas.push(freq);
+            let seq_len = 6 + (i % 7);
+            for t in 0..seq_len {
+                let tf = t as f64;
+                let env = (-decay * tf * 0.25).exp();
+                flat.push(env * (freq * tf).cos() + 0.05 * rng.normal_f64());
+                flat.push(env * (freq * tf).sin() + 0.05 * rng.normal_f64());
+            }
+            offsets.push(offsets.last().copied().unwrap_or(0) + seq_len);
+        }
+        let cfg = PrismConfig {
+            max_epochs: Some(10),
+            hidden_dim: Some(16),
+            batch_size: 32,
+            mdn_components: 2,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed: 606,
+            ..PrismConfig::default()
+        };
+        let art = Prism::fit_ragged(
+            ObservationSchema::Sequence1D { channels },
+            &flat,
+            &offsets,
+            &thetas,
+            2,
+            Some(vec![
+                ParamSupport::LowerBounded { lo: 0.0 },
+                ParamSupport::LowerBounded { lo: 0.0 },
+            ]),
+            &cfg,
+        )
+        .expect("fit sequence1d prism");
+
+        // Evaluate on a fresh length-9 sequence.
+        let mut eval_seq = Vec::new();
+        for t in 0..9 {
+            let tf = f64::from(t);
+            let env = (-0.3 * tf * 0.25).exp();
+            eval_seq.push(env * (0.6 * tf).cos());
+            eval_seq.push(env * (0.6 * tf).sin());
+        }
+        let cond = art.condition_ragged(&eval_seq, 9).expect("cond seq");
+        let mut srng = Substream::new(607, PhaseDomain::Production, 1, 0);
+        let (draws, lqs) = cond.sample(32, &mut srng).expect("sample seq");
+        for (draw, &lq) in draws.iter().zip(lqs.iter()) {
+            assert!(draw[0] > 0.0 && draw[1] > 0.0);
+            assert!(lq.is_finite());
+        }
+    }
+
+    #[test]
+    fn linear_gaussian_6d_near_exact_recovery_and_em_selection() {
+        // 6D conjugate linear-Gaussian model: theta ~ N(0, I_6), y = theta + sigma * eps.
+        // Exact Bayes posterior: theta | y ~ N(y / (1 + sigma^2), (sigma^2 / (1 + sigma^2)) I_6).
+        let n_total = 128;
+        let d = 6;
+        let sigma = 0.35;
+        let mut rng = Substream::new(2027, PhaseDomain::Pilot, 8, 0);
+        let mut ys = Vec::with_capacity(n_total * d);
+        let mut thetas = Vec::with_capacity(n_total * d);
+        for _ in 0..n_total {
+            for _ in 0..d {
+                let th = rng.normal_f64();
+                let y = th + sigma * rng.normal_f64();
+                thetas.push(th);
+                ys.push(y);
+            }
+        }
+
+        let cfg = PrismConfig {
+            max_epochs: Some(6),
+            hidden_dim: Some(12),
+            batch_size: 32,
+            mdn_components: 2,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            enable_linear_gaussian: true,
+            seed: 2027,
+            ..PrismConfig::default()
+        };
+        let art = Prism::fit_dense(&ys, n_total, d, &thetas, d, None, &cfg).expect("fit 6d lg");
+
+        let sum = art.summary();
+        let lg_pos = sum
+            .active_members
+            .iter()
+            .position(|name| name == "prism_linear_gaussian");
+        assert!(
+            lg_pos.is_some(),
+            "PrismLinearGaussian must be selected by EM stacking on 6D linear-Gaussian, active={:?}",
+            sum.active_members
+        );
+        let lg_weight = sum.member_weights[lg_pos.unwrap_or(0)];
+        assert!(
+            lg_weight > 0.25,
+            "PrismLinearGaussian expected substantial stacking weight on 6D linear-Gaussian, got {lg_weight}"
+        );
+
+        // Verify near-exact posterior mean recovery & sample/log_prob consistency.
+        let y_obs = [1.2, -0.8, 0.5, -1.1, 0.9, -0.4];
+        let cond = art.condition_dense(&y_obs).expect("cond 6d");
+        let mut srng = Substream::new(2028, PhaseDomain::Production, 1, 0);
+        let (draws, lqs) = cond.sample(256, &mut srng).expect("sample 6d");
+        let mut mean = vec![0.0; d];
+        for (draw, &lq) in draws.iter().zip(lqs.iter()) {
+            assert!(lq.is_finite());
+            let lq_chk = cond.log_prob(draw).expect("lp check");
+            assert!(
+                (lq - lq_chk).abs() < 1e-10,
+                "cached sample log_q {lq} != log_prob {lq_chk}"
+            );
+            for j in 0..d {
+                mean[j] += draw[j] / 256.0;
+            }
+        }
+        let shrink = 1.0 / (1.0 + sigma * sigma);
+        for j in 0..d {
+            let exact_mean = y_obs[j] * shrink;
+            assert!(
+                (mean[j] - exact_mean).abs() < 0.35,
+                "6D linear-Gaussian posterior mean dim {j} mismatch: got {}, expected {exact_mean}",
+                mean[j]
+            );
+        }
+    }
+
+    #[test]
+    fn ood_contaminated_observation_preserves_normalized_density_and_boosts_tail() {
+        let n_total = 128;
+        let mut rng = Substream::new(909, PhaseDomain::Pilot, 9, 0);
+        let mut ys = Vec::with_capacity(n_total * 2);
+        let mut thetas = Vec::with_capacity(n_total);
+        for _ in 0..n_total {
+            let th = rng.normal_f64();
+            thetas.push(th);
+            ys.push(th + 0.2 * rng.normal_f64());
+            ys.push(0.2 * rng.normal_f64());
+        }
+
+        let cfg = PrismConfig {
+            max_epochs: Some(12),
+            hidden_dim: Some(16),
+            batch_size: 32,
+            mdn_components: 3,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed: 909,
+            ..PrismConfig::default()
+        };
+        let art = Prism::fit_dense(&ys, n_total, 2, &thetas, 1, None, &cfg).expect("fit ood prism");
+
+        // Contaminate observation with a +40.0 outlier spike.
+        let cond = art.condition_dense(&[40.0, 40.0]).expect("cond ood");
+        assert!(
+            cond.ood_score() > 1.25,
+            "contaminated observation must trigger OOD score > 1.25, got {}",
+            cond.ood_score()
+        );
+
+        let mut srng = Substream::new(910, PhaseDomain::Production, 1, 0);
+        let (draws, lqs) = cond.sample(64, &mut srng).expect("sample ood");
+        for (draw, &lq) in draws.iter().zip(lqs.iter()) {
+            assert!(draw[0].is_finite(), "OOD draw must be finite");
+            assert!(lq.is_finite(), "OOD log_q must be finite");
+            let lq_chk = cond.log_prob(draw).expect("ood lp check");
+            assert!(
+                (lq - lq_chk).abs() < 1e-10,
+                "OOD sample log_q {lq} != log_prob {lq_chk}"
+            );
+        }
+
+        // Exact normalized density check via midpoint quadrature on [-25, 25].
+        let n_grid = 2000_usize;
+        let lo = -25.0_f64;
+        let hi = 25.0_f64;
+        let dx = (hi - lo) / (n_grid as f64);
+        let mut integral = 0.0;
+        for i in 0..n_grid {
+            let x = lo + (i as f64 + 0.5) * dx;
+            let lp = cond.log_prob(&[x]).expect("grid lp");
+            assert!(lp.is_finite(), "grid lp must be finite at x={x}");
+            integral += lp.exp() * dx;
+        }
+        assert!(
+            (integral - 1.0).abs() < 0.03,
+            "OOD ConditionedPrism integral must be 1.0 +/- 0.03, got {integral}"
+        );
+    }
+
+    #[test]
+    fn oof_cross_fitted_encoder_set_quantiles_support_clamp_and_determinism() {
+        // 1. SupportTransform half-bounded clamp raised to 700.0 (w = 500.0 stays exact, not clamped at 300.0).
+        let lb = ParamSupport::LowerBounded { lo: 0.0 };
+        let (th_big, ld_big) = lb.w_to_theta(500.0);
+        assert!(th_big.is_finite() && (ld_big - 500.0).abs() < 1e-12);
+        let (w_rt, ld_inv) = lb.theta_to_w(th_big);
+        assert!((w_rt - 500.0).abs() < 1e-10);
+        assert!((ld_big + ld_inv).abs() < 1e-10);
+
+        // 2. Dense encoder OOF cross-fitting for 4 <= d_y <= 16 with n_train >= 64 + smooth tail damping.
+        let n_tr = 80;
+        let d_y = 8;
+        let d_th = 2;
+        let mut rng = Substream::new(1313, PhaseDomain::Pilot, 10, 0);
+        let mut tr_y = Vec::with_capacity(n_tr * d_y);
+        let mut tr_u = Vec::with_capacity(n_tr * d_th);
+        for _ in 0..n_tr {
+            let u0 = rng.normal_f64();
+            let u1 = rng.normal_f64();
+            tr_u.push(u0);
+            tr_u.push(u1);
+            let scale = (0.3 * u1).exp();
+            for j in 0..d_y {
+                let mean = if j % 2 == 0 { u0 } else { -u0 };
+                tr_y.push(mean + scale * rng.normal_f64());
+            }
+        }
+        let (enc, oof_s) =
+            PrismEncoder::fit_dense_with_train_summaries(&tr_y, n_tr, d_y, &tr_u, d_th)
+                .expect("fit dense oof");
+        let s_dim = enc.summary_dim();
+        // Raw 3*8 = 24 + moment targets (2*2 + 1 = 5) = 29.
+        assert_eq!(s_dim, 3 * d_y + 5);
+        assert_eq!(oof_s.len(), n_tr * s_dim);
+        assert!(oof_s.iter().all(|v| v.is_finite()));
+
+        // OOF training summaries must differ from in-sample full-ridge predictions.
+        let mut max_oof_diff = 0.0_f64;
+        for i in 0..n_tr {
+            let insample = enc
+                .encode_dense(&tr_y[i * d_y..(i + 1) * d_y])
+                .expect("insample");
+            for j in 0..s_dim {
+                max_oof_diff = max_oof_diff.max((insample[j] - oof_s[i * s_dim + j]).abs());
+            }
+        }
+        assert!(
+            max_oof_diff > 1e-4,
+            "OOF ridge summaries must differ from in-sample ridge, max_diff={max_oof_diff}"
+        );
+
+        // Extreme outlier spike is smoothly damped and finite.
+        let s_spike = enc.encode_dense(&[250.0; 8]).expect("spike");
+        assert!(s_spike.iter().all(|v| v.is_finite() && v.abs() <= 20.0));
+
+        // 3. ExchangeableSet quantiles & log-variance: permutation invariance + unseen N=160 safety.
+        let n_sets = 40;
+        let mut items = Vec::new();
+        let mut offsets = vec![0_usize];
+        let mut u_sets = Vec::with_capacity(n_sets);
+        for i in 0..n_sets {
+            let u = rng.normal_f64();
+            u_sets.push(u);
+            let n_items = 6 + (i % 7);
+            let sd = (0.4 * u).exp();
+            for _ in 0..n_items {
+                items.push(sd * rng.normal_f64());
+                items.push(sd * rng.normal_f64());
+            }
+            offsets.push(offsets.last().copied().unwrap_or(0) + n_items);
+        }
+        let (set_enc, set_oof_s) = PrismEncoder::fit_ragged_with_train_summaries(
+            ObservationSchema::ExchangeableSet { item_dim: 2 },
+            &items,
+            &offsets,
+            &u_sets,
+            1,
+            1313,
+        )
+        .expect("fit set oof");
+        assert_eq!(set_oof_s.len(), n_sets * set_enc.summary_dim());
+        assert!(set_oof_s.iter().all(|v| v.is_finite()));
+
+        // Unseen cardinality N = 160 stays finite and permutation-invariant.
+        let mut big_set = Vec::with_capacity(160 * 2);
+        for _ in 0..160 {
+            big_set.push(rng.normal_f64());
+            big_set.push(rng.normal_f64());
+        }
+        let mut big_rev = Vec::with_capacity(160 * 2);
+        for i in (0..160).rev() {
+            big_rev.push(big_set[i * 2]);
+            big_rev.push(big_set[i * 2 + 1]);
+        }
+        let s_big1 = set_enc.encode_ragged(&big_set, 160).expect("big1");
+        let s_big2 = set_enc.encode_ragged(&big_rev, 160).expect("big2");
+        for (a, b) in s_big1.iter().zip(s_big2.iter()) {
+            assert!(a.is_finite() && (a - b).abs() < 1e-11);
+        }
+
+        // 4. Bit-identical determinism across repeated Prism::fit_dense calls (seq and parallel).
+        let det_cfg = PrismConfig {
+            max_epochs: Some(4),
+            hidden_dim: Some(12),
+            batch_size: 32,
+            mdn_components: 2,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed: 4242,
+            ..PrismConfig::default()
+        };
+        let n_det = 48;
+        let art1 = Prism::fit_dense(
+            &tr_y[..n_det * d_y],
+            n_det,
+            d_y,
+            &tr_u[..n_det * d_th],
+            d_th,
+            None,
+            &det_cfg,
+        )
+        .expect("art1");
+        let art2 = Prism::fit_dense(
+            &tr_y[..n_det * d_y],
+            n_det,
+            d_y,
+            &tr_u[..n_det * d_th],
+            d_th,
+            None,
+            &det_cfg,
+        )
+        .expect("art2");
+        assert_eq!(
+            art1, art2,
+            "Prism::fit_dense must be bit-identical for identical seeds"
+        );
+    }
+
+    #[test]
+    fn small_scale_support_frozen_ood_calibration_and_small_n_json_roundtrip() {
+        // 1. Small-scale positive/negative interior values below 1e-15 preserve exact log coordinates.
+        let lb = ParamSupport::LowerBounded { lo: 0.0 };
+        let th_small = 1e-25_f64;
+        let (w_lb, lj_to_w) = lb.theta_to_w(th_small);
+        let (th_back, lj_to_th) = lb.w_to_theta(w_lb);
+        assert!((th_back - th_small).abs() / th_small < 1e-12);
+        assert!((lj_to_w + lj_to_th).abs() < 1e-12);
+
+        let ub = ParamSupport::UpperBounded { hi: 0.0 };
+        let (w_ub, lj_ub_w) = ub.theta_to_w(-th_small);
+        let (th_ub_back, lj_ub_th) = ub.w_to_theta(w_ub);
+        assert!((th_ub_back + th_small).abs() / th_small < 1e-12);
+        assert!((lj_ub_w + lj_ub_th).abs() < 1e-12);
+
+        // 2. Small-N (n_total = 24 -> infinite conformal threshold) + small-scale support:
+        //    JSON round-trip succeeds and sampled log_q matches reevaluated log_prob.
+        let n_small = 24;
+        let mut rng = Substream::new(2026_1214, PhaseDomain::Pilot, 99, 0);
+        let mut y_small = Vec::with_capacity(n_small);
+        let mut th_small_bank = Vec::with_capacity(n_small);
+        for _ in 0..n_small {
+            let log_th = -48.0 + 2.0 * rng.normal_f64(); // ~1e-21 scale
+            let th = log_th.exp();
+            th_small_bank.push(th);
+            y_small.push(log_th + 0.1 * rng.normal_f64());
+        }
+        let cfg = PrismConfig {
+            max_epochs: Some(4),
+            hidden_dim: Some(8),
+            batch_size: 16,
+            mdn_components: 2,
+            flow_blocks: 1,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed: 77,
+            ..PrismConfig::default()
+        };
+        let art = Prism::fit_dense(
+            &y_small,
+            n_small,
+            1,
+            &th_small_bank,
+            1,
+            Some(vec![ParamSupport::LowerBounded { lo: 0.0 }]),
+            &cfg,
+        )
+        .expect("fit n=24");
+        assert!(
+            !art.summary()
+                .calibration
+                .conformal_hpd_threshold
+                .is_finite(),
+            "n_total=24 with alpha=0.10 must yield +inf finite-sample conformal threshold"
+        );
+        let json = serde_json::to_string(&art).expect("serialize n=24 artifact");
+        let restored: PrismArtifact =
+            serde_json::from_str(&json).expect("deserialize n=24 artifact with +inf threshold");
+        assert_eq!(restored, art);
+
+        let cond = restored.condition_dense(&[-48.0]).expect("condition");
+        let mut sample_rng = Substream::new(88, PhaseDomain::Production, 1, 0);
+        let (draws, sampled_lqs) = cond.sample(8, &mut sample_rng).expect("sample");
+        for (draw, &lq) in draws.iter().zip(&sampled_lqs) {
+            let reeval = cond.log_prob(draw).expect("reeval log_prob");
+            assert!(
+                (lq - reeval).abs() < 1e-9,
+                "sampled log_q ({lq}) disagreed with reevaluated log_prob ({reeval}) at draw {draw:?}"
+            );
+        }
+        assert!(
+            restored.summary().calibration.ood_q95_threshold.is_finite(),
+            "frozen selection-split OOD threshold must be finite prior to calibration"
+        );
+    }
+}
