@@ -1,29 +1,22 @@
-//! **Numenomics Cascade vNext** — the unified inference crate tying together
+//! **Numenomics Cascade** (`numenomics-vnext`) — unified inference crate tying together
 //! `numenomics-core` (oracles, Philox RNG), `numenomics-ir` (factor-graph IR + Stage-0
 //! exact elimination), `numenomics-diag` (R-hat, ESS, PSIS), `numenomics-algo` (pooled
 //! `BdLr`-NUTS, MAMS), `numenomics-cert-pdmp` (`CertifiedCore`, `AutoHorizon-SPDMP`) and
 //! `numenomics-sbi` (`CAP`, `TailFlow-SBI`).
 //!
-//! # Architecture (design doc `docs/CASCADE_VNEXT_DESIGN.md`)
+//! # Architecture
 //!
-//! * [`laws`] — every former magic number as an equation of user prices
-//!   `(epsilon, alpha, B, M_mem)`, measured facts, or theorem boundaries (§4).
-//! * [`state_graph`] — one `StateGraph`: self-consistent MBAR over arbitrary state
-//!   collections plus weighted GLS reconciliation of pairwise log-ratios with the exact
-//!   cycle-residual (holonomy) chi-square diagnostic.
-//! * [`tce`] — the Ensemble Engine with temperature count `T >= 0` and free width `W`:
-//!   Depth-1 IS (`T = 0`), waste-free tempered SMC with a frozen-ladder production pass,
-//!   stationary continuation (branchless ChEES-HMC vs pooled `BdLr`-NUTS), the optional
-//!   `T0` Heng–Jacob coupled tail, the mixed-measure `CDO-Kinetic` kernel, the
-//!   `Feynman-PoE-Bridge` learned rung and the `MegaKernel Surrogate-SMC` accelerator.
-//! * [`ilt_csir`] — Wall-Chart ∘ SoftAbs Implicit Laplace Transport with Block
-//!   Conditional SIR (Sampler A, many small plate blocks) and joint ensemble HMC on
-//!   `(phi, epsilon)` (Sampler B, one large coupled block).
-//! * [`sota`] — composable machine-checked mechanisms: multi-driver CGTT with
-//!   rotation-equivariant subspace discovery, split-harmonic `ROW-MHMC`, and the `C^2`
-//!   multi-chart residual bridge.
-//! * [`types`] / [`dispatcher`] — the deterministic structural dispatcher and the strict
-//!   typestate API: [`infer`], [`infer_fast_approx`], [`infer_sbi`].
+//! * [`cascade`] — **Cascade v0.5**: two-phase posterior sampler combining multi-driver CGTT
+//!   with rotation-equivariant subspace discovery, split-harmonic `ROW-MHMC`, WALNUTS-NUTS,
+//!   and the `C^2` multi-chart DEO residual bridge ([`cascade::run_cascade`],
+//!   [`cascade::CascadePlan`]).
+//! * [`laws`] — user-contract equations `(epsilon, alpha, B, M_mem)` and theorem boundaries.
+//! * [`state_graph`] — self-consistent MBAR over state collections plus weighted GLS
+//!   reconciliation of pairwise log-ratios with cycle-residual (holonomy) diagnostics.
+//! * [`tce`] — **Cascade v0.3** Tempered Coupled Ensemble (`T >= 0`, free width `W`).
+//! * [`ilt_csir`] — Wall-Chart ∘ SoftAbs Implicit Laplace Transport with Block Conditional SIR.
+//! * [`types`] / [`dispatcher`] — structural dispatcher and typestate API ([`infer`],
+//!   [`infer_fast_approx`], [`infer_sbi`]).
 //!
 //! # Portability
 //! With `--no-default-features` the crate uses zero OS threads, filesystem, sockets, or
@@ -66,6 +59,7 @@
     clippy::suboptimal_flops
 )]
 
+pub mod cascade;
 pub mod dispatcher;
 pub mod error;
 pub mod ilt_csir;
@@ -75,8 +69,25 @@ pub mod nrpt;
 pub mod num;
 pub mod par;
 pub mod sampling;
-pub mod sota;
 pub mod state_graph;
+
+/// Compatibility aliases for callers pinned to the pre-rename `sota` module paths.
+/// Prefer [`cascade`] (`CascadePlan`, `CascadeRunConfig`, `run_cascade`, `fit_cascade_plan`).
+pub mod sota {
+    pub use crate::cascade::{
+        AntitheticWindowKernel, BridgeBuildConfig, BridgeChart, BridgeRun, BridgeRunConfig,
+        BridgeState, BudgetedTarget, CascadeDiagnostics as SotaDiagnostics,
+        CascadeKernel as SotaKernel, CascadePlan as SotaPlan, CascadeRunConfig as SotaRunConfig,
+        CascadeRunOutput as SotaRunOutput, CgttChild, CgttTarget, CoupledBurnInCertification,
+        Deadline, DiscoveryConfig, DiscoveryReport, EvalBudget, FrozenDplrHarmonic, LatentGeometry,
+        LatentTarget, MultiChartResidualBridge, MultiDriverCgtt, PlanKernel, RadialF2,
+        RadialProfile, RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState, RowTransition,
+        Stopwatch, WindowOrigin, certify_uncensored_coupled_burnin, cgtt, discover,
+        discover_conditional_subspace, discover_conditional_subspace_with_cancel,
+        fit_cascade_plan as fit_sota_plan, harmonic_window, multichart_tail, plan,
+        run_cascade as run_sota, run_cascade_with_plan as run_sota_with_plan,
+    };
+}
 pub mod symmetry;
 pub mod target;
 pub mod tce;

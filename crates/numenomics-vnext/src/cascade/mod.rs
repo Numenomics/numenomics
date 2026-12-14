@@ -31,7 +31,8 @@ pub use multichart_tail::{
     MultiChartResidualBridge, RadialF2, RadialProfile,
 };
 pub use plan::{
-    BudgetedTarget, CoupledBurnInCertification, Deadline, EvalBudget, LatentGeometry, LatentTarget,
-    PlanKernel, SotaDiagnostics, SotaKernel, SotaPlan, SotaRunConfig, SotaRunOutput, Stopwatch,
-    certify_uncensored_coupled_burnin, fit_sota_plan, run_sota, run_sota_with_plan,
+    BudgetedTarget, CascadeDiagnostics, CascadeKernel, CascadePlan, CascadeRunConfig,
+    CascadeRunOutput, CoupledBurnInCertification, Deadline, EvalBudget, LatentGeometry,
+    LatentTarget, PlanKernel, Stopwatch, certify_uncensored_coupled_burnin, fit_cascade_plan,
+    run_cascade, run_cascade_with_plan,
 };

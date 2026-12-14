@@ -17,11 +17,11 @@
 
 use numenomics_core::rng::{PhaseDomain, Substream};
 
+use crate::cascade::harmonic_window::{RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState};
 use crate::error::VNextError;
 use crate::linalg;
 use crate::num::{HALF_LN_2PI, logsumexp};
 use crate::sampling::{self, StreamTag};
-use crate::sota::harmonic_window::{RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState};
 use crate::target::Target;
 use crate::tce::pathfinder::MultipathReference;
 

@@ -1,8 +1,8 @@
-//! **`SotaPlan`** — the composed posterior engine: a budget-adaptive warmup (at most
+//! **`CascadePlan`** (Cascade v0.5) — the two-phase posterior engine: a budget-adaptive warmup (at most
 //! `warmup_frac` of the evaluation and wall-clock budgets) that discovers the geometry, then a
 //! fixed-length multi-chain sampling phase on the remaining budget.
 //!
-//! Warmup ([`fit_sota_plan`]):
+//! Warmup ([`fit_cascade_plan`]):
 //! 1. **Basins** — multi-path Pathfinder ([`multipath_basins`]) on ~10% of the budget; a tiny
 //!    budget (`< 4 (d + 1)` evaluations) falls back to an origin anchor.
 //! 2. **Conditional subspace** — [`discover_conditional_subspace`] at the dominant basin. Its
@@ -12,7 +12,7 @@
 //! 3. **Routing** — separated modes, repeatedly folded planar ridges,
 //!    distinct nested scales, or heavy tails (HZ-PSIS `k_hat > 0.45` confirmed
 //!    by radial decay) select the [`MultiChartResidualBridge`] (defensive chart
-//!    weight `>= 1 / (2 (B + 1))`, [`RadialF2`](crate::sota::RadialF2) tails, DEO ladder sized
+//!    weight `>= 1 / (2 (B + 1))`, [`RadialF2`](crate::cascade::RadialF2) tails, DEO ladder sized
 //!    to the sampling budget); a constant Hessian selects `ROW-MHMC` with Newton–Cholesky
 //!    whitening when affordable, otherwise a fitted [`FrozenDplrHarmonic`].
 //!    Everything else runs WALNUTS-enabled NUTS (micro-stepping kept on
@@ -35,17 +35,17 @@ use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::PhaseDomain;
 use serde::{Deserialize, Serialize};
 
-use crate::linalg;
-use crate::sampling::{self, StreamTag};
-use crate::sota::cgtt::MultiDriverCgtt;
-use crate::sota::discover::{DiscoveryConfig, discover_conditional_subspace_with_cancel};
-use crate::sota::harmonic_window::{
+use crate::cascade::cgtt::MultiDriverCgtt;
+use crate::cascade::discover::{DiscoveryConfig, discover_conditional_subspace_with_cancel};
+use crate::cascade::harmonic_window::{
     FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState, WindowOrigin,
 };
-use crate::sota::multichart_tail::{
+use crate::cascade::multichart_tail::{
     BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, MultiChartResidualBridge,
     basin_moments,
 };
+use crate::linalg;
+use crate::sampling::{self, StreamTag};
 use crate::target::{Target, TargetEvaluator};
 use crate::tce::coupled::{CoupledConfig, run_coupled, tv_upper_bound};
 use crate::tce::hmc::Metric;
@@ -139,9 +139,9 @@ pub use clock::{Deadline, Stopwatch};
 // Configuration and output.
 // ------------------------------------------------------------------------------------------
 
-/// Production kernel of a [`SotaPlan`].
+/// Production kernel of a [`CascadePlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SotaKernel {
+pub enum CascadeKernel {
     /// WALNUTS-enabled multinomial NUTS in whitened (pulled-back) coordinates.
     WalnutsNuts,
     /// `ROW-MHMC` with a fitted frozen DPLR split-harmonic integrator.
@@ -150,9 +150,9 @@ pub enum SotaKernel {
     MultiChartBridge,
 }
 
-/// Inputs of [`run_sota`].
+/// Inputs of [`run_cascade`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct SotaRunConfig {
+pub struct CascadeRunConfig {
     /// Hard cap on target evaluations (values and gradients each count one).
     pub max_evals: usize,
     /// Optional wall-clock budget in seconds.
@@ -172,10 +172,10 @@ pub struct SotaRunConfig {
     /// Allow the CGTT pullback (off: identity map, for ablations).
     pub enable_cgtt: bool,
     /// Force a production kernel instead of the routed one.
-    pub force_kernel: Option<SotaKernel>,
+    pub force_kernel: Option<CascadeKernel>,
 }
 
-impl Default for SotaRunConfig {
+impl Default for CascadeRunConfig {
     fn default() -> Self {
         Self {
             max_evals: 100_000,
@@ -215,11 +215,11 @@ pub struct CoupledBurnInCertification {
 
 /// Run diagnostics (serialized into the worker's `diagnostics_json`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct SotaDiagnostics {
+pub struct CascadeDiagnostics {
     /// Target dimension.
     pub dim: usize,
     /// Production kernel.
-    pub kernel: Option<SotaKernel>,
+    pub kernel: Option<CascadeKernel>,
     /// Distinct basins found.
     pub n_basins: usize,
     /// Basins with ELBO weight `>= 2%`.
@@ -307,9 +307,9 @@ pub struct SotaDiagnostics {
     pub notes: Vec<String>,
 }
 
-/// Output of [`run_sota`].
+/// Output of [`run_cascade`].
 #[derive(Clone, Debug, PartialEq)]
-pub struct SotaRunOutput {
+pub struct CascadeRunOutput {
     /// Draws `[C][N][D]` in the original coordinates.
     pub chains: Vec<Vec<Vec<f64>>>,
     /// Optional importance log-weights (`C * N`, chain-major); `None` for exact MCMC.
@@ -319,10 +319,10 @@ pub struct SotaRunOutput {
     /// Why the run abstained.
     pub abstain_reason: Option<String>,
     /// Diagnostics.
-    pub diagnostics: SotaDiagnostics,
+    pub diagnostics: CascadeDiagnostics,
 }
 
-impl SotaRunOutput {
+impl CascadeRunOutput {
     /// Chains `C`.
     pub fn n_chains(&self) -> usize {
         self.chains.len()
@@ -343,7 +343,7 @@ impl SotaRunOutput {
         self.chains.iter().flatten().cloned().collect()
     }
 
-    fn abstain(reason: impl Into<String>, diagnostics: SotaDiagnostics) -> Self {
+    fn abstain(reason: impl Into<String>, diagnostics: CascadeDiagnostics) -> Self {
         Self {
             chains: Vec::new(),
             log_weights: None,
@@ -881,7 +881,7 @@ pub enum PlanKernel {
 
 /// Warmup output: the frozen geometry, kernel and per-chain starting states.
 #[derive(Clone, Debug)]
-pub struct SotaPlan {
+pub struct CascadePlan {
     /// Latent geometry (`y -> theta`).
     pub geometry: LatentGeometry,
     /// Production kernel.
@@ -889,12 +889,12 @@ pub struct SotaPlan {
     /// Per-chain starting points in `y` (unused by the bridge).
     pub inits: Vec<Vec<f64>>,
     /// Warmup diagnostics.
-    pub diagnostics: SotaDiagnostics,
+    pub diagnostics: CascadeDiagnostics,
 }
 
 struct Ctx<'a> {
     target: &'a dyn Target,
-    cfg: &'a SotaRunConfig,
+    cfg: &'a CascadeRunConfig,
     budget: &'a EvalBudget,
     warm_stop: u64,
     warm_deadline: Option<Deadline>,
@@ -963,7 +963,7 @@ fn regularized_var(draws: &[&Vec<f64>], d: usize) -> Option<Vec<f64>> {
 }
 
 /// Phase 1: basins.
-fn find_basins(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> Option<MultipathReference> {
+fn find_basins(ctx: &Ctx<'_>, diag: &mut CascadeDiagnostics) -> Option<MultipathReference> {
     let d = ctx.d();
     let pf_cap = 6000_u64.saturating_add(250 * d as u64);
     let pf_budget = ((0.10 * ctx.cfg.max_evals as f64) as u64)
@@ -1058,7 +1058,7 @@ fn pareto_k(lw: &[f64]) -> Option<f64> {
 
 const EFFECTIVE_WEIGHT: f64 = 0.02;
 
-fn refresh_basins(reference: Option<&MultipathReference>, diag: &mut SotaDiagnostics) {
+fn refresh_basins(reference: Option<&MultipathReference>, diag: &mut CascadeDiagnostics) {
     diag.basin_weights = reference.map_or_else(Vec::new, |r| {
         crate::num::normalize_log_weights(&r.basins.iter().map(|b| b.elbo).collect::<Vec<_>>())
     });
@@ -1215,7 +1215,7 @@ fn repeated_planar_folds(ctx: &Ctx<'_>, r: &MultipathReference) -> bool {
     false
 }
 
-fn basins_are_separated(ctx: &Ctx<'_>, r: &MultipathReference, diag: &SotaDiagnostics) -> bool {
+fn basins_are_separated(ctx: &Ctx<'_>, r: &MultipathReference, diag: &CascadeDiagnostics) -> bool {
     // In the plane the optimizer endpoints can expose a saddle that the
     // Gaussian means straddle. Keep low-weight certified wells in that graph.
     let planar = ctx.d() == 2;
@@ -1314,7 +1314,7 @@ fn discover_on(
     allow_full: bool,
     budget_share: f64,
     disc_dl: Option<Deadline>,
-    diag: &mut SotaDiagnostics,
+    diag: &mut CascadeDiagnostics,
     is_prewhitened: bool,
 ) -> (MultiDriverCgtt, Option<bool>) {
     let d = ctx.d();
@@ -1446,7 +1446,7 @@ fn discover(
     scale: &[f64],
     allow_full: bool,
     disc_dl: Option<Deadline>,
-    diag: &mut SotaDiagnostics,
+    diag: &mut CascadeDiagnostics,
 ) -> (MultiDriverCgtt, Option<bool>) {
     discover_on(
         ctx, ctx.target, x0, scale, allow_full, 0.55, disc_dl, diag, false,
@@ -1645,7 +1645,7 @@ fn driver_chol(map: &MultiDriverCgtt, chol: &[f64]) -> Vec<f64> {
 }
 
 /// Fit the plan within the warmup budget.
-fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
+fn fit(ctx: &Ctx<'_>, diag: &mut CascadeDiagnostics) -> CascadePlan {
     let d = ctx.d();
     let mut reference = find_basins(ctx, diag);
     refresh_basins(reference.as_ref(), diag);
@@ -1836,9 +1836,9 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
 
     let routed =
         if d <= 96 && (multimodal || multiscale || diag.heavy_tailed) && reference.is_some() {
-            SotaKernel::MultiChartBridge
+            CascadeKernel::MultiChartBridge
         } else if constant_hessian == Some(true) {
-            SotaKernel::RowMhmc
+            CascadeKernel::RowMhmc
         } else {
             if d > 96
                 && (multimodal || multiscale || diag.heavy_tailed)
@@ -1848,11 +1848,11 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
                     "bridge bypassed for high dimension ({d}d > 96); routing to NUTS"
                 ));
             }
-            SotaKernel::WalnutsNuts
+            CascadeKernel::WalnutsNuts
         };
     let mut kernel = ctx.cfg.force_kernel.unwrap_or(routed);
-    if kernel == SotaKernel::MultiChartBridge && reference.is_none() {
-        kernel = SotaKernel::WalnutsNuts;
+    if kernel == CascadeKernel::MultiChartBridge && reference.is_none() {
+        kernel = CascadeKernel::WalnutsNuts;
     }
 
     let exact_whitened = exact.is_some();
@@ -1867,7 +1867,7 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
         LatentGeometry::dense(None, map, center, chol)
     };
 
-    if kernel == SotaKernel::MultiChartBridge {
+    if kernel == CascadeKernel::MultiChartBridge {
         if let Some(r) = reference.as_ref() {
             let k0 = ctx.budget.used();
             let t0 = ctx.clock.elapsed();
@@ -1875,8 +1875,8 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
                 Ok(k) => {
                     diag.kernel_warmup_evals = ctx.budget.used().saturating_sub(k0);
                     diag.kernel_warmup_seconds = (ctx.clock.elapsed() - t0).max(0.0);
-                    diag.kernel = Some(SotaKernel::MultiChartBridge);
-                    return SotaPlan {
+                    diag.kernel = Some(CascadeKernel::MultiChartBridge);
+                    return CascadePlan {
                         geometry,
                         kernel: k,
                         inits: Vec::new(),
@@ -1886,14 +1886,14 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
                 Err(e) => {
                     diag.notes
                         .push(format!("bridge build failed ({e}); falling back to NUTS"));
-                    kernel = SotaKernel::WalnutsNuts;
+                    kernel = CascadeKernel::WalnutsNuts;
                 }
             }
         }
     }
     let k0 = ctx.budget.used();
     let t0 = ctx.clock.elapsed();
-    let (kernel, inits) = if kernel == SotaKernel::RowMhmc {
+    let (kernel, inits) = if kernel == CascadeKernel::RowMhmc {
         fit_row(ctx, &geometry, exact_whitened, diag)
     } else {
         let mut starts = Vec::new();
@@ -1948,7 +1948,7 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
     };
     diag.kernel_warmup_evals = ctx.budget.used().saturating_sub(k0);
     diag.kernel_warmup_seconds = (ctx.clock.elapsed() - t0).max(0.0);
-    SotaPlan {
+    CascadePlan {
         geometry,
         kernel,
         inits,
@@ -1990,7 +1990,7 @@ fn try_exact_hessian_whitening(
     ctx: &Ctx<'_>,
     x0: &[f64],
     scale: &[f64],
-    diag: &mut SotaDiagnostics,
+    diag: &mut CascadeDiagnostics,
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let d = ctx.d();
     if d > 256 || ctx.warm_left() < 2 * d as u64 + 64 {
@@ -2049,7 +2049,7 @@ fn fit_row(
     ctx: &Ctx<'_>,
     geo: &LatentGeometry,
     exact_whitened: bool,
-    diag: &mut SotaDiagnostics,
+    diag: &mut CascadeDiagnostics,
 ) -> (PlanKernel, Vec<Vec<f64>>) {
     let d = ctx.d();
     let mut config = RowMhmcConfig {
@@ -2330,7 +2330,7 @@ fn fit_nuts(
     ctx: &Ctx<'_>,
     geo: &LatentGeometry,
     starts: &[&[f64]],
-    diag: &mut SotaDiagnostics,
+    diag: &mut CascadeDiagnostics,
 ) -> (PlanKernel, Vec<Vec<f64>>) {
     let d = ctx.d();
     let mut config = walnuts_config();
@@ -2505,7 +2505,7 @@ fn fit_bridge(
     ctx: &Ctx<'_>,
     reference: &MultipathReference,
     folded: bool,
-    diag: &mut SotaDiagnostics,
+    diag: &mut CascadeDiagnostics,
 ) -> Result<PlanKernel, String> {
     let d = ctx.d();
     let b = reference.basins.len();
@@ -2779,9 +2779,9 @@ fn thin_for(
 
 fn sample_plan(
     ctx: &Ctx<'_>,
-    plan: &SotaPlan,
+    plan: &CascadePlan,
     secs_per_eval: f64,
-    diag: &mut SotaDiagnostics,
+    diag: &mut CascadeDiagnostics,
 ) -> Vec<ChainRun> {
     let c = ctx.chains();
     let n = ctx.cfg.draws_per_chain.max(1);
@@ -2997,13 +2997,13 @@ fn sample_plan(
 // Entry points.
 // ------------------------------------------------------------------------------------------
 
-/// Fit a [`SotaPlan`] on at most `cfg.warmup_frac` of the budgets, charging `budget`.
-pub fn fit_sota_plan(
+/// Fit a [`CascadePlan`] on at most `cfg.warmup_frac` of the budgets, charging `budget`.
+pub fn fit_cascade_plan(
     target: &dyn Target,
-    cfg: &SotaRunConfig,
+    cfg: &CascadeRunConfig,
     budget: &EvalBudget,
     clock: &Stopwatch,
-) -> SotaPlan {
+) -> CascadePlan {
     let frac = cfg.warmup_frac.clamp(0.05, 0.5);
     let ctx = Ctx {
         target,
@@ -3014,55 +3014,55 @@ pub fn fit_sota_plan(
         deadline: clock.deadline(cfg.max_seconds),
         clock,
     };
-    let mut diag = SotaDiagnostics {
+    let mut diag = CascadeDiagnostics {
         dim: target.dim(),
         max_evals: budget.cap(),
         requested_draws_per_chain: cfg.draws_per_chain,
-        ..SotaDiagnostics::default()
+        ..CascadeDiagnostics::default()
     };
     let mut plan = fit(&ctx, &mut diag);
     if plan.diagnostics.kernel.is_none() {
         plan.diagnostics.kernel = Some(match plan.kernel {
-            PlanKernel::Nuts { .. } => SotaKernel::WalnutsNuts,
-            PlanKernel::Row { .. } => SotaKernel::RowMhmc,
-            PlanKernel::Bridge { .. } => SotaKernel::MultiChartBridge,
+            PlanKernel::Nuts { .. } => CascadeKernel::WalnutsNuts,
+            PlanKernel::Row { .. } => CascadeKernel::RowMhmc,
+            PlanKernel::Bridge { .. } => CascadeKernel::MultiChartBridge,
         });
     }
     plan
 }
 
-/// Run the composed engine: warmup ([`fit_sota_plan`]), optional coupled certificate, then
+/// Run the composed engine: warmup ([`fit_cascade_plan`]), optional coupled certificate, then
 /// `C` chains of up to `N` draws each, all in `theta` coordinates and never past
 /// `cfg.max_evals` evaluations.
-pub fn run_sota(target: &dyn Target, cfg: &SotaRunConfig) -> SotaRunOutput {
-    run_sota_with_plan(target, cfg).0
+pub fn run_cascade(target: &dyn Target, cfg: &CascadeRunConfig) -> CascadeRunOutput {
+    run_cascade_with_plan(target, cfg).0
 }
 
 /// Run once and retain the frozen plan for inspection. Only pre-fit abstentions
 /// lack a plan.
-pub fn run_sota_with_plan(
+pub fn run_cascade_with_plan(
     target: &dyn Target,
-    cfg: &SotaRunConfig,
-) -> (SotaRunOutput, Option<SotaPlan>) {
+    cfg: &CascadeRunConfig,
+) -> (CascadeRunOutput, Option<CascadePlan>) {
     let clock = Stopwatch::start();
     let d = target.dim();
     let budget = EvalBudget::new(cfg.max_evals as u64);
-    let base_diag = SotaDiagnostics {
+    let base_diag = CascadeDiagnostics {
         dim: d,
         max_evals: budget.cap(),
         requested_draws_per_chain: cfg.draws_per_chain,
-        ..SotaDiagnostics::default()
+        ..CascadeDiagnostics::default()
     };
     if d == 0 || cfg.n_chains == 0 || cfg.draws_per_chain == 0 {
         return (
-            SotaRunOutput::abstain("empty problem (dim, chains or draws is zero)", base_diag),
+            CascadeRunOutput::abstain("empty problem (dim, chains or draws is zero)", base_diag),
             None,
         );
     }
     // Two draws per chain need at least a handful of evaluations each.
     if cfg.max_evals < 4 * cfg.n_chains + 8 {
         return (
-            SotaRunOutput::abstain(
+            CascadeRunOutput::abstain(
                 format!(
                     "budget of {} evaluations cannot produce 2 draws on {} chains",
                     cfg.max_evals, cfg.n_chains
@@ -3072,18 +3072,18 @@ pub fn run_sota_with_plan(
             None,
         );
     }
-    let plan = fit_sota_plan(target, cfg, &budget, &clock);
+    let plan = fit_cascade_plan(target, cfg, &budget, &clock);
     let output = run_fitted(target, cfg, &budget, &clock, &plan);
     (output, Some(plan))
 }
 
 fn run_fitted(
     target: &dyn Target,
-    cfg: &SotaRunConfig,
+    cfg: &CascadeRunConfig,
     budget: &EvalBudget,
     clock: &Stopwatch,
-    plan: &SotaPlan,
-) -> SotaRunOutput {
+    plan: &CascadePlan,
+) -> CascadeRunOutput {
     let d = target.dim();
     let mut diag = plan.diagnostics.clone();
     diag.warmup_evals = budget.used();
@@ -3154,7 +3154,7 @@ fn run_fitted(
         if abstain {
             diag.total_evals = budget.used();
             diag.total_seconds = clock.elapsed();
-            return SotaRunOutput::abstain(
+            return CascadeRunOutput::abstain(
                 "coupled burn-in not certified: censored pairs (no conditioning on tau <= cap)",
                 diag,
             );
@@ -3189,7 +3189,7 @@ fn run_fitted(
     }
     let n_out = runs.iter().map(|r| r.draws.len()).min().unwrap_or(0);
     if n_out < 2 {
-        return SotaRunOutput::abstain(
+        return CascadeRunOutput::abstain(
             format!("budget exhausted after {n_out} draws per chain (< 2)"),
             diag,
         );
@@ -3199,11 +3199,11 @@ fn run_fitted(
         .map(|r| r.draws.into_iter().take(n_out).collect())
         .collect();
     if chains.iter().flatten().flatten().any(|v| !v.is_finite()) {
-        return SotaRunOutput::abstain("non-finite pushed-forward draw", diag);
+        return CascadeRunOutput::abstain("non-finite pushed-forward draw", diag);
     }
     diag.n_chains = chains.len();
     diag.draws_per_chain = n_out;
-    SotaRunOutput {
+    CascadeRunOutput {
         chains,
         log_weights: None,
         abstained: false,

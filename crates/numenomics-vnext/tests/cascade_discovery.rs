@@ -20,7 +20,7 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_vnext::sota::{DiscoveryConfig, discover_conditional_subspace};
+use numenomics_vnext::cascade::{DiscoveryConfig, discover_conditional_subspace};
 use numenomics_vnext::target::FnTarget;
 
 const Y: [f64; 8] = [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0];
