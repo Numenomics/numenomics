@@ -1,30 +1,69 @@
-# Cascade v0.3 in the Rust engine
+# Cascade versions and Rust guides
 
-The [cascade-v0.3 tag](https://github.com/Numenomics/numenomics/tree/cascade-v0.3) pins the Tempered Coupled Ensemble (`TCE`) sampler baseline. Workspace crate versions (`0.5.1`) advance independently of that sampler label: the newer two-phase `SotaPlan` engine lives in [`numenomics_vnext::sota`](../crates/numenomics-vnext/src/sota/mod.rs), while archived coordinate-warp experiments live in [`cascade-next`](CASCADE-NEXT.md).
+Numenomics organizes **Cascade** under the versioned `numenomics_engine::cascade` namespace. The root module always re-exports the current default release (`v05`), while earlier releases stay addressable under explicit version submodules for reproducibility and side-by-side comparison in [Inference Atlas](https://atlas.numenomics.com) and [APIN](https://apin.numenomics.com).
 
-Use `numenomics_engine::infer_vnext` or its underlying function [`numenomics_vnext::infer`](../crates/numenomics-vnext/src/dispatcher.rs). The name `run_cascade_parallel` selects the older v0.2 implementation. Both appear in the [engine exports](../crates/numenomics-engine/src/lib.rs).
+## Versioned Cascade modules
 
-## Choose the input
+| Module | Release | Entry points | Reference |
+| :--- | :--- | :--- | :--- |
+| `numenomics_engine::cascade` / `cascade::v05` | **Cascade v0.5** (default) | `run_cascade`, `run_cascade_with_plan`, `fit_cascade_plan`, `CascadePlan`, `CascadeRunConfig` | [Paper 16](https://papers.numenomics.com/html/16-sota-posterior-engine.html) |
+| `numenomics_engine::cascade::v04` | **Cascade v0.4** | `shell_plan`, `sample_shell`, `sample_slices`, `sample_hmc` | Frozen-transport & conditional-shell prototypes (`cascade-next`) |
+| `numenomics_engine::cascade::v03` | **Cascade v0.3** | `infer`, `infer_fast_approx`, `infer_sbi`, `dispatch`, `tce::run_tce` | [Paper 15](https://papers.numenomics.com/html/15-cascade.html) |
+| `numenomics_engine::cascade::v02` | **Cascade v0.2** | `run_cascade_parallel`, `run_cascade_local`, `CascadeConfig` | Discrete five-route baseline (`numenomics-algo::cascade`) |
 
-| Available information | Entry point | What it exercises |
-| --- | --- | --- |
-| Log density and gradient | `infer` with `ModelInput::Opaque` | Thermodynamic continuation, including importance sampling, tempering and stationary chains |
-| Factor graph | `ModelInput::from_graph`, then `infer` | Planner, structural reduction and route selection |
-| Spike-and-slab graph | `infer` with `ModelInput::Spdmp` | Sticky process sampler |
-| Simulator | `infer_sbi` | Simulation-based inference with its own diagnostics |
+### Running Cascade v0.5
 
-The [typestate tests](../crates/numenomics-vnext/tests/typestate.rs) include a normalized Gaussian, a heavy-tailed density and a budget too small to complete inference. The [defaults](../crates/numenomics-vnext/src/laws.rs) specify a target tier, accuracy, risk, memory and evaluation budget. A separate wall-clock deadline belongs to the caller.
+```rust
+use numenomics_engine::cascade::{CascadeRunConfig, run_cascade};
+use numenomics_engine::vnext::target::FnTarget;
 
-## Interpret the result
+let target = FnTarget::new(4, |x, mut grad| {
+    let mut lp = 0.0;
+    for (i, &xi) in x.iter().enumerate() {
+        lp -= 0.5 * xi * xi;
+        if let Some(g) = grad.as_deref_mut() {
+            g[i] = -xi;
+        }
+    }
+    lp
+});
 
-Check [`InferenceOutcome`](../crates/numenomics-vnext/src/types.rs) before using draws. Both variants expose `result()`. An incomplete run may contain useful diagnostics and draws while leaving claims unresolved. Inspect the claim and its domain before reporting evidence or a bound. Approximate inference has a separate entry point, `infer_fast_approx`.
+let cfg = CascadeRunConfig {
+    max_evals: 25_000,
+    n_chains: 4,
+    draws_per_chain: 500,
+    seed: 42,
+    ..CascadeRunConfig::default()
+};
+let out = run_cascade(&target, &cfg);
+assert!(!out.abstained);
+```
 
-The [ensemble implementation](../crates/numenomics-vnext/src/tce.rs) fits a proposal, uses pilot data to decide how much tempering is needed, and separates the production randomness from the pilot. For a fitted proposal, the [two-bin test](../crates/numenomics-vnext/tests/pilot_proposal.rs) compares log-space accumulation with direct arithmetic. [Pudding](https://github.com/Numenomics/pudding/blob/main/CASCADE.md) explains the corresponding finite expectation identity and its assumptions.
+### Worker CLI (`numenomics-worker`)
 
-## Interpret the benchmarks
+`numenomics-worker` runs Cascade over `apin` Broker v1/v2 sockets and BridgeStan shared libraries:
 
-- The [posterior runner](../benchmarks/paper_evals/src/runners.rs) gives Cascade an opaque target, so those runs do not isolate the effect of factor-graph compilation. Both local NUTS baselines (`RustNuts_Welford` and `RustNuts_FisherGM`, historically keyed as `Nutpie` in archived v0.3 JSON files) call the Rust NUTS implementation in `numenomics-algo`.
-- The [reference suite](../benchmarks/vnext_bakeoff/README.md) compares the current and earlier engines. Its reference-error criterion differs from the dashboard's fixed diagnostic threshold.
-- The [applied benchmark](../benchmarks/friends_benchmark/src/) includes prediction tasks. Classification accuracy alone cannot establish posterior accuracy.
+```bash
+cargo build --release -p numenomics-engine --bin numenomics-worker
 
-The [current design proposal](CASCADE_VNEXT_DESIGN.md) and [earlier design](CASCADE_DESIGN.md) document intent and alternatives. Check the dispatcher, enabled features and tests for the path a run actually takes.
+# BridgeStan shared library
+./target/release/numenomics-worker \
+  --bridgestan-so path/to/model_model.so \
+  --data data.json \
+  --max-draws 500 \
+  --max-evals 100000 \
+  --n-chains 4 \
+  --seed 42 \
+  --out draws_v2.bin
+
+# APIN broker mode (defaults to --arm cascade; pass --arm v03 for Cascade v0.3)
+./target/release/numenomics-worker --broker-fd 3 --dim 10
+```
+
+## Extended Rust examples
+
+Runnable multi-file examples live in the crate `examples/` directories:
+
+- **Custom `SyncOracle` with multi-chain NUTS:** `cargo run -p numenomics-engine --example nuts_custom_oracle` ([source](../crates/numenomics-engine/examples/nuts_custom_oracle.rs))
+- **Tour of specialized algorithms (Importance + HZ-PSIS, Jet-Sheaf Atlas, Polished INLA, Coalescence HMC, CROWN-OS\*):** `cargo run -p numenomics-engine --example algorithms_tour` ([source](../crates/numenomics-engine/examples/algorithms_tour.rs))
+- **Simulation-based inference (`Prism`) and joint predictive PFNs (`DeFinettiEpistemicPFN`):** `cargo build --release -p numenomics-sbi --example pfn_worker` ([`numenomics-sbi`](../crates/numenomics-sbi/src/lib.rs))

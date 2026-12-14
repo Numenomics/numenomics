@@ -31,9 +31,11 @@
 //!   log-precision `ln(-f_j^T H f_j)` and of the conditional mean
 //!   `y_j + g_j / lambda_j`, then held-out commuting and pulled-back fiber gradient checks.
 
+use crate::cascade::cgtt::{
+    CgttChild, CgttTarget, MultiDriverCgtt, SCORE_CLAMP, logaddexp, sigmoid,
+};
 use crate::error::VNextError;
 use crate::linalg;
-use crate::sota::cgtt::{CgttChild, CgttTarget, MultiDriverCgtt, SCORE_CLAMP, logaddexp, sigmoid};
 use crate::target::Target;
 
 /// Discovery settings.

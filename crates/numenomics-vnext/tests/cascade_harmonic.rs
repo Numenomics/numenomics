@@ -12,11 +12,11 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_vnext::num::norm_cdf;
-use numenomics_vnext::sota::{
+use numenomics_vnext::cascade::{
     AntitheticWindowKernel, FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler,
     RowState, WindowOrigin,
 };
+use numenomics_vnext::num::norm_cdf;
 use numenomics_vnext::target::{FnTarget, Target};
 
 fn rng(seed: u64) -> Substream {

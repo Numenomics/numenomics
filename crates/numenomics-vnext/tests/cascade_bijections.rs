@@ -11,7 +11,7 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_vnext::sota::{CgttChild, CgttTarget, MultiDriverCgtt, RadialF2};
+use numenomics_vnext::cascade::{CgttChild, CgttTarget, MultiDriverCgtt, RadialF2};
 use numenomics_vnext::target::{FnTarget, Target};
 
 fn rng(seed: u64) -> Substream {

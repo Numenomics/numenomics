@@ -1,4 +1,4 @@
-//! Integration suite for the composed `SotaPlan` engine (`run_sota`):
+//! Integration suite for the Cascade v0.5 engine (`run_cascade` / `CascadePlan`):
 //!
 //! * anisotropic 20D Gaussian — CGTT declines at Stage 0 (`r = 0`, `<= 32` gradients),
 //!   routes to `ROW-MHMC`, respects the evaluation budget, recovers mean/variances;
@@ -22,12 +22,12 @@
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_vnext::num::{lgamma, logsumexp};
-use numenomics_vnext::sota::{
-    DiscoveryConfig, MultiChartResidualBridge, SotaKernel, SotaRunConfig,
+use numenomics_vnext::cascade::{
+    CascadeKernel, CascadeRunConfig, DiscoveryConfig, MultiChartResidualBridge,
     certify_uncensored_coupled_burnin, discover_conditional_subspace,
-    discover_conditional_subspace_with_cancel, run_sota, run_sota_with_plan,
+    discover_conditional_subspace_with_cancel, run_cascade, run_cascade_with_plan,
 };
+use numenomics_vnext::num::{lgamma, logsumexp};
 use numenomics_vnext::target::{FnTarget, Target};
 use numenomics_vnext::tce::proposal::GaussianProposal;
 
@@ -118,14 +118,14 @@ fn aniso_gaussian(d: usize) -> (impl Target, Vec<f64>, Vec<f64>) {
 #[test]
 fn anisotropic_20d_gaussian_declines_cgtt_and_routes_to_row_mhmc() {
     let (target, mean, var) = aniso_gaussian(20);
-    let cfg = SotaRunConfig {
+    let cfg = CascadeRunConfig {
         max_evals: 40_000,
         n_chains: 4,
         draws_per_chain: 500,
         seed: 42,
-        ..SotaRunConfig::default()
+        ..CascadeRunConfig::default()
     };
-    let out = run_sota(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     let diag = &out.diagnostics;
     eprintln!(
         "aniso20: abstained={} kernel={:?} declined={} stage0={} rank={} basins={} total_evals={} max={} notes={:?}",
@@ -152,7 +152,7 @@ fn anisotropic_20d_gaussian_declines_cgtt_and_routes_to_row_mhmc() {
     assert_eq!(diag.cgtt_rank, 0);
     assert_eq!(
         diag.kernel,
-        Some(SotaKernel::RowMhmc),
+        Some(CascadeKernel::RowMhmc),
         "diagnostics: {diag:?}"
     );
     assert!(
@@ -257,14 +257,14 @@ fn rotated_funnel_discovers_rank_one_driver_and_recovers_driver_marginal() {
     let d = 10_usize;
     let qmat = random_orthogonal(d, 77);
     let target = rotated_funnel(qmat.clone());
-    let cfg = SotaRunConfig {
+    let cfg = CascadeRunConfig {
         max_evals: 25_000,
         n_chains: 4,
         draws_per_chain: 400,
         seed: 123,
-        ..SotaRunConfig::default()
+        ..CascadeRunConfig::default()
     };
-    let out = run_sota(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     let diag = &out.diagnostics;
     eprintln!(
         "rotfunnel: abstained={} kernel={:?} rank={} declined={} stage0={} basins={} total_evals={} cgtt_grads={} certified={} round_trip={:.3e} notes={:?}",
@@ -285,7 +285,7 @@ fn rotated_funnel_discovers_rank_one_driver_and_recovers_driver_marginal() {
     assert!(
         matches!(
             diag.kernel,
-            Some(SotaKernel::WalnutsNuts) | Some(SotaKernel::RowMhmc)
+            Some(CascadeKernel::WalnutsNuts) | Some(CascadeKernel::RowMhmc)
         ),
         "flattened pullback must route to WalnutsNuts/RowMhmc, got {:?}",
         diag.kernel
@@ -371,14 +371,14 @@ fn bimodal_t2() -> impl Target {
 #[test]
 fn separated_bimodal_t2_routes_to_bridge_and_recovers_both_modes() {
     let target = bimodal_t2();
-    let cfg = SotaRunConfig {
+    let cfg = CascadeRunConfig {
         max_evals: 60_000,
         n_chains: 4,
         draws_per_chain: 400,
         seed: 99,
-        ..SotaRunConfig::default()
+        ..CascadeRunConfig::default()
     };
-    let out = run_sota(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     let diag = &out.diagnostics;
     eprintln!(
         "bimodal: abstained={} kernel={:?} basins={} effective={} weights={:?} bridge_weights={:?} betas={:?} total_evals={} notes={:?}",
@@ -394,7 +394,7 @@ fn separated_bimodal_t2_routes_to_bridge_and_recovers_both_modes() {
     );
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert!(diag.n_basins >= 2, "expected >= 2 basins: {diag:?}");
-    assert_eq!(diag.kernel, Some(SotaKernel::MultiChartBridge));
+    assert_eq!(diag.kernel, Some(CascadeKernel::MultiChartBridge));
     assert!(diag.total_evals <= cfg.max_evals as u64);
 
     // Defensive broad chart carries at least the floor 1 / (2 (B + 1)), B = n_basins.
@@ -464,14 +464,14 @@ fn separated_bimodal_t2_routes_to_bridge_and_recovers_both_modes() {
 #[test]
 fn tiny_budget_abstains_honestly_without_exceeding_it() {
     let (target, _, _) = aniso_gaussian(4);
-    let cfg = SotaRunConfig {
+    let cfg = CascadeRunConfig {
         max_evals: 12,
         n_chains: 4,
         draws_per_chain: 100,
         seed: 1,
-        ..SotaRunConfig::default()
+        ..CascadeRunConfig::default()
     };
-    let out = run_sota(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     eprintln!(
         "tiny: abstained={} reason={:?} total={} max={}",
         out.abstained, out.abstain_reason, out.diagnostics.total_evals, out.diagnostics.max_evals
@@ -555,14 +555,14 @@ fn ill_cond_100d_gaussian_declines_stage0_in_32_grads_and_routes_to_row() {
         },
     );
 
-    let cfg = SotaRunConfig {
+    let cfg = CascadeRunConfig {
         max_evals: 20_000,
         n_chains: 4,
         draws_per_chain: 100,
         seed: 100,
-        ..SotaRunConfig::default()
+        ..CascadeRunConfig::default()
     };
-    let out = run_sota(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     let diag = &out.diagnostics;
     assert!(
         diag.cgtt_declined_at_stage0,
@@ -573,7 +573,7 @@ fn ill_cond_100d_gaussian_declines_stage0_in_32_grads_and_routes_to_row() {
         "too many cgtt grad evals: {}",
         diag.cgtt_grad_evals
     );
-    assert_eq!(diag.kernel, Some(SotaKernel::RowMhmc));
+    assert_eq!(diag.kernel, Some(CascadeKernel::RowMhmc));
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
 
     let stiff = 0usize;
@@ -624,14 +624,14 @@ fn high_d_64d_non_gaussian_skips_so_d_lm_fast() {
             -0.5 * (nu + d as f64) * (1.0 + q / nu).ln()
         },
     );
-    let cfg = SotaRunConfig {
+    let cfg = CascadeRunConfig {
         max_evals: 25_000,
         n_chains: 4,
         draws_per_chain: 100,
         seed: 64,
-        ..SotaRunConfig::default()
+        ..CascadeRunConfig::default()
     };
-    let out = run_sota(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     let diag = &out.diagnostics;
     assert!(
         !diag.cgtt_declined_at_stage0,
@@ -685,20 +685,20 @@ fn rotated_unimodal_student_t_4d_nu1p5_rejects_cgtt_and_routes_to_bridge() {
     let q = random_orthogonal(4, 77);
     let var = [0.5_f64, 1.0, 1.5, 2.0].map(|s| s * s);
     let target = rotated_elliptical(&q, &[0.0; 4], &var, Some(1.5));
-    let cfg = SotaRunConfig {
+    let cfg = CascadeRunConfig {
         max_evals: 60_000,
         n_chains: 4,
         draws_per_chain: 200,
         seed: 42,
-        ..SotaRunConfig::default()
+        ..CascadeRunConfig::default()
     };
-    let out = run_sota(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     let diag = &out.diagnostics;
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert_eq!(diag.cgtt_rank, 0, "{diag:?}");
     assert!(!diag.cgtt_certified, "{diag:?}");
     assert!(diag.heavy_tailed, "{diag:?}");
-    assert_eq!(diag.kernel, Some(SotaKernel::MultiChartBridge));
+    assert_eq!(diag.kernel, Some(CascadeKernel::MultiChartBridge));
     assert_eq!(diag.bridge_betas, [0.0, 0.5, 1.0]);
     assert!(diag.bridge_within_move > 0.0 && diag.bridge_within_move <= 1.0);
     assert!(diag.total_evals <= cfg.max_evals as u64);
@@ -713,18 +713,18 @@ fn rotated_ill_cond_100d_gaussian_recovers_tight_moments() {
         .map(|i| 10_f64.powf(-2.0 + 4.0 * i as f64 / (d - 1) as f64))
         .collect();
     let target = rotated_elliptical(&q, &mean, &var, None);
-    let cfg = SotaRunConfig {
+    let cfg = CascadeRunConfig {
         max_evals: 20_000,
         n_chains: 4,
         draws_per_chain: 200,
         seed: 100,
-        ..SotaRunConfig::default()
+        ..CascadeRunConfig::default()
     };
-    let out = run_sota(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     let diag = &out.diagnostics;
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert!(diag.cgtt_declined_at_stage0, "{diag:?}");
-    assert_eq!(diag.kernel, Some(SotaKernel::RowMhmc));
+    assert_eq!(diag.kernel, Some(CascadeKernel::RowMhmc));
     assert_eq!(diag.harmonic_rank, 0);
     assert!(diag.total_evals <= cfg.max_evals as u64);
     let projected: Vec<Vec<Vec<f64>>> = out
@@ -748,12 +748,12 @@ fn rotated_ill_cond_100d_gaussian_recovers_tight_moments() {
     }
 }
 
-fn planar_config() -> SotaRunConfig {
-    SotaRunConfig {
+fn planar_config() -> CascadeRunConfig {
+    CascadeRunConfig {
         max_evals: 240_000,
         draws_per_chain: 1_000,
         seed: 42,
-        ..SotaRunConfig::default()
+        ..CascadeRunConfig::default()
     }
 }
 
@@ -784,7 +784,8 @@ fn symmetry_axis_and_rotated_2d_funnel_discovers_cgtt_rank_one() {
             assert!(rep.certified && rep.rank == 1, "{rep:?}");
             assert!(rotate(rep.map.w_a())[0].abs() < 1e-6);
         }
-        let (out, plan) = numenomics_vnext::sota::run_sota_with_plan(&target, &planar_config());
+        let (out, plan) =
+            numenomics_vnext::cascade::run_cascade_with_plan(&target, &planar_config());
         let geo = plan.unwrap().geometry;
         assert_eq!((geo.center().len(), geo.chol().len()), (2, 4));
         assert_eq!(geo.chol()[3], 1.0);
@@ -834,10 +835,10 @@ fn curved_2d_banana_and_squiggle_with_fd_grad_reject_cgtt_and_sample_cleanly() {
             };
             -0.5 * x[0].powi(2) - 2.0 * (x[1] - bend).powi(2)
         });
-        let out = run_sota(&target, &cfg);
+        let out = run_cascade(&target, &cfg);
         let diag = &out.diagnostics;
         assert_eq!(diag.cgtt_rank, 0, "{diag:?}");
-        assert_eq!(diag.kernel, Some(SotaKernel::WalnutsNuts), "{diag:?}");
+        assert_eq!(diag.kernel, Some(CascadeKernel::WalnutsNuts), "{diag:?}");
         assert!(diag.step_size > 0.02, "{diag:?}");
         assert_eq!(diag.draws_per_chain, cfg.draws_per_chain, "{diag:?}");
         let vy = if banana {
@@ -857,9 +858,11 @@ fn curved_2d_banana_and_squiggle_with_fd_grad_reject_cgtt_and_sample_cleanly() {
 
 #[test]
 fn squiggle_rejects_cgtt_across_50_seeds() {
-    use numenomics_vnext::sota::{EvalBudget, Stopwatch, fit_sota_plan, run_sota_with_plan};
+    use numenomics_vnext::cascade::{
+        EvalBudget, Stopwatch, fit_cascade_plan, run_cascade_with_plan,
+    };
 
-    // Atlas passes the first xorshift64 output to SotaRunConfig.
+    // Atlas passes the first xorshift64 output to CascadeRunConfig.
     fn atlas_seed(seed: u64) -> u64 {
         let mut x = seed * 0x9E37_79B9 + 1;
         x ^= x << 13;
@@ -883,15 +886,15 @@ fn squiggle_rejects_cgtt_across_50_seeds() {
         let fd = fd_target(lp);
         for (kind, target) in [("exact", &exact as &dyn Target), ("fd", &fd)] {
             for seed in 0..50 {
-                let cfg = SotaRunConfig {
+                let cfg = CascadeRunConfig {
                     max_evals: 120_000,
                     n_chains: 2,
                     parallel_chains: false,
                     seed: if omega == 1.5 { atlas_seed(seed) } else { seed },
-                    ..SotaRunConfig::default()
+                    ..CascadeRunConfig::default()
                 };
                 let budget = EvalBudget::new(cfg.max_evals as u64);
-                let plan = fit_sota_plan(target, &cfg, &budget, &Stopwatch::start());
+                let plan = fit_cascade_plan(target, &cfg, &budget, &Stopwatch::start());
                 let case = format!("omega={omega}, {kind}, seed={seed}");
                 assert_eq!(plan.geometry.map().rank(), 0, "{case}");
 
@@ -902,11 +905,11 @@ fn squiggle_rejects_cgtt_across_50_seeds() {
                 }
                 if omega == 5.0 && matches!(seed, 7 | 8 | 12 | 42) {
                     // The tighter ridge needs more integration steps per draw.
-                    let cfg = SotaRunConfig {
+                    let cfg = CascadeRunConfig {
                         max_evals: 1_000_000,
                         ..cfg
                     };
-                    let (out, plan) = run_sota_with_plan(target, &cfg);
+                    let (out, plan) = run_cascade_with_plan(target, &cfg);
                     assert_eq!(plan.unwrap().geometry.map().rank(), 0, "{case}");
                     assert_eq!(out.n_chains(), cfg.n_chains, "{case}");
                     assert_eq!(out.draws_per_chain(), cfg.draws_per_chain, "{case}");
@@ -923,7 +926,7 @@ fn squiggle_rejects_cgtt_across_50_seeds() {
 
 #[test]
 fn planar_routing_distinguishes_repeated_folds_from_a_single_bend() {
-    use numenomics_vnext::sota::{EvalBudget, PlanKernel, Stopwatch, fit_sota_plan};
+    use numenomics_vnext::cascade::{EvalBudget, PlanKernel, Stopwatch, fit_cascade_plan};
 
     let folded = fd_target(|x| {
         -0.5 * (x[0] / 2.2).powi(2) - 0.5 * ((x[1] - 1.4 * (1.5 * x[0]).sin()) / 0.32).powi(2)
@@ -932,18 +935,18 @@ fn planar_routing_distinguishes_repeated_folds_from_a_single_bend() {
         -0.5 * (x[0] / 1.6).powi(2) - 0.5 * ((x[1] - 0.45 * (x[0].powi(2) - 1.0)) / 0.35).powi(2)
     });
     for seed in [42, 1, 7, 123, 2026] {
-        let cfg = SotaRunConfig {
+        let cfg = CascadeRunConfig {
             max_evals: 120_000,
             n_chains: 2,
             seed,
-            ..SotaRunConfig::default()
+            ..CascadeRunConfig::default()
         };
         for (target, expected) in [
-            (&folded as &dyn Target, SotaKernel::MultiChartBridge),
-            (&bend as &dyn Target, SotaKernel::WalnutsNuts),
+            (&folded as &dyn Target, CascadeKernel::MultiChartBridge),
+            (&bend as &dyn Target, CascadeKernel::WalnutsNuts),
         ] {
             let budget = EvalBudget::new(cfg.max_evals as u64);
-            let plan = fit_sota_plan(target, &cfg, &budget, &Stopwatch::start());
+            let plan = fit_cascade_plan(target, &cfg, &budget, &Stopwatch::start());
             assert_eq!(
                 plan.diagnostics.kernel,
                 Some(expected),
@@ -961,10 +964,10 @@ fn planar_routing_distinguishes_repeated_folds_from_a_single_bend() {
 #[test]
 fn connected_2d_donut_ring_is_not_fragmented_into_bridge() {
     let target = fd_target(|x| -0.5 * ((x[0].hypot(x[1]) - 2.5) / 0.30).powi(2));
-    let out = run_sota(&target, &planar_config());
+    let out = run_cascade(&target, &planar_config());
     assert_eq!(
         out.diagnostics.kernel,
-        Some(SotaKernel::WalnutsNuts),
+        Some(CascadeKernel::WalnutsNuts),
         "{:?}",
         out.diagnostics
     );
@@ -989,10 +992,14 @@ fn nested_2d_spike_and_slab_discovers_spike_and_routes_to_bridge() {
             component(x[0] - 1.0, x[1] + 0.8, 0.07),
         ])
     });
-    let out = run_sota(&target, &planar_config());
+    let out = run_cascade(&target, &planar_config());
     let diag = &out.diagnostics;
     assert!(diag.n_basins_effective >= 2, "{diag:?}");
-    assert_eq!(diag.kernel, Some(SotaKernel::MultiChartBridge), "{diag:?}");
+    assert_eq!(
+        diag.kernel,
+        Some(CascadeKernel::MultiChartBridge),
+        "{diag:?}"
+    );
     let draws = out.pooled();
     let spike = draws
         .iter()
@@ -1007,11 +1014,11 @@ fn heavy_tailed_2d_student_t_rejects_cgtt_and_routes_to_bridge() {
     let a = core::f64::consts::FRAC_1_SQRT_2;
     let q = [a, -a, a, a];
     let target = rotated_elliptical(&q, &[0.0; 2], &[1.72, 0.28], Some(1.8));
-    let out = run_sota(&target, &planar_config());
+    let out = run_cascade(&target, &planar_config());
     let diag = &out.diagnostics;
     assert_eq!(diag.cgtt_rank, 0, "{diag:?}");
     assert!(diag.heavy_tailed, "{diag:?}");
-    assert_eq!(diag.kernel, Some(SotaKernel::MultiChartBridge));
+    assert_eq!(diag.kernel, Some(CascadeKernel::MultiChartBridge));
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1071,14 +1078,14 @@ fn gl_two_driver_funnel() -> impl Target {
 #[test]
 fn gl_anisotropically_scaled_2driver_funnel_discovers_rank_two_via_prewhitening() {
     let target = gl_two_driver_funnel();
-    let cfg = SotaRunConfig {
+    let cfg = CascadeRunConfig {
         max_evals: 35_000,
         n_chains: 4,
         draws_per_chain: 200,
         seed: 707,
-        ..SotaRunConfig::default()
+        ..CascadeRunConfig::default()
     };
-    let (out, plan) = run_sota_with_plan(&target, &cfg);
+    let (out, plan) = run_cascade_with_plan(&target, &cfg);
     let plan = plan.expect("fitted plan");
     let diag = &out.diagnostics;
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
@@ -1183,16 +1190,16 @@ fn tight_warmup_budget_does_not_collapse_nuts_step_size() {
             -0.5 * x[0] * x[0] - 2.0 * r1 * r1 - 2.0 * r2 * r2 - 2.0 * r3 * r3
         },
     );
-    let cfg = SotaRunConfig {
+    let cfg = CascadeRunConfig {
         max_evals: 4_000,
         warmup_frac: 0.10,
         n_chains: 4,
         draws_per_chain: 80,
         seed: 314,
-        force_kernel: Some(SotaKernel::WalnutsNuts),
-        ..SotaRunConfig::default()
+        force_kernel: Some(CascadeKernel::WalnutsNuts),
+        ..CascadeRunConfig::default()
     };
-    let out = run_sota(&target, &cfg);
+    let out = run_cascade(&target, &cfg);
     let diag = &out.diagnostics;
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
     assert!(
@@ -1249,7 +1256,7 @@ fn pretrained_nuts_until_latches_one_shot_stop_and_bridge_retains_partial_chunk_
     };
     use numenomics_core::golden::StandardNormal;
     use numenomics_core::oracle::DensityOracle;
-    use numenomics_vnext::sota::{BridgeChart, BridgeRunConfig, RowMhmcConfig, WindowOrigin};
+    use numenomics_vnext::cascade::{BridgeChart, BridgeRunConfig, RowMhmcConfig, WindowOrigin};
 
     // One-shot `should_stop` returning true only once during retune must latch and prevent
     // production draws from resuming on the aborted transition's state.

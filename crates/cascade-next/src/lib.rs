@@ -1,4 +1,4 @@
-//! Development experiments with frozen Metropolis proposals. See docs/CASCADE-NEXT.md.
+//! Cascade v0.4 frozen-transport and conditional-shell prototypes.
 //! A finite trajectory carries no convergence or evidence claim.
 
 mod hmc;

@@ -33,9 +33,9 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
 
+use numenomics_engine::cascade::{CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade};
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
 use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
-use numenomics_engine::vnext::sota::{SotaKernel, SotaRunConfig, SotaRunOutput, run_sota};
 use numenomics_engine::vnext::target::{SyncOracleTarget, Target};
 use numenomics_vnext::{HardwareProfile, ModelInput, UserContract, infer as infer_vnext};
 use serde::Deserialize;
@@ -73,7 +73,7 @@ struct WorkerConfig {
     require_coupled_burnin: Option<bool>,
     parallel_chains: Option<bool>,
     enable_cgtt: Option<bool>,
-    force_kernel: Option<SotaKernel>,
+    force_kernel: Option<CascadeKernel>,
     scalar_gradients: Option<bool>,
 }
 
@@ -385,7 +385,7 @@ fn encode_approx_v1_flat(
     Ok(payload)
 }
 
-fn encode_v2_non_abstain(out: &SotaRunOutput, dim: usize) -> Result<Vec<u8>, String> {
+fn encode_v2_non_abstain(out: &CascadeRunOutput, dim: usize) -> Result<Vec<u8>, String> {
     let n_chains = out.n_chains() as u32;
     let draws_per_chain = out.draws_per_chain() as u32;
     if n_chains == 0 || draws_per_chain == 0 {
@@ -668,7 +668,7 @@ fn selected_arm(args: &Args, cfg: &WorkerConfig) -> String {
     args.arm
         .clone()
         .or_else(|| cfg.arm.clone())
-        .unwrap_or_else(|| "sota".to_string())
+        .unwrap_or_else(|| "cascade".to_string())
 }
 
 fn is_legacy_cascade_arm(arm: &str) -> bool {
@@ -985,10 +985,10 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             let max_seconds = f64::from_le_bytes(cmd[16..24].try_into().unwrap());
             let seed = u64::from_le_bytes(cmd[24..32].try_into().unwrap());
 
-            if arm == "sota" {
+            if matches!(arm.as_str(), "cascade" | "cascade_v05" | "sota") {
                 let n_chains = cfg.n_chains.unwrap_or(4).max(1);
                 let draws_per_chain = (max_draws as usize).div_ceil(n_chains).max(2);
-                let sota_cfg = SotaRunConfig {
+                let cascade_cfg = CascadeRunConfig {
                     max_evals: (max_evaluations as usize).saturating_sub(8).max(1),
                     max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
                         .then_some((max_seconds * 0.96).max(0.05)),
@@ -1001,13 +1001,13 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     enable_cgtt: cfg.enable_cgtt.unwrap_or(true),
                     force_kernel: cfg.force_kernel,
                 };
-                let out = run_sota(oracle.as_ref(), &sota_cfg);
+                let out = run_cascade(oracle.as_ref(), &cascade_cfg);
                 let total = out.n_chains() * out.draws_per_chain();
                 if out.abstained || total < 2 {
                     let reason = out
                         .abstain_reason
                         .clone()
-                        .unwrap_or_else(|| "sota abstained".to_string());
+                        .unwrap_or_else(|| "cascade abstained".to_string());
                     oracle.send_result_frame(TAG_RESP_ERR, reason.as_bytes())?;
                     return Ok(());
                 }
@@ -1053,7 +1053,7 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or((cmd_n_chains as usize).max(1))
                 .max(1);
             let draws_per_chain = (max_draws as usize).max(2);
-            let sota_cfg = SotaRunConfig {
+            let cascade_cfg = CascadeRunConfig {
                 max_evals: (max_evaluations as usize).saturating_sub(8).max(1),
                 max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
                     .then_some((max_seconds * 0.96).max(0.05)),
@@ -1066,12 +1066,12 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 enable_cgtt: cfg.enable_cgtt.unwrap_or(true),
                 force_kernel: cfg.force_kernel,
             };
-            let out = run_sota(oracle.as_ref(), &sota_cfg);
+            let out = run_cascade(oracle.as_ref(), &cascade_cfg);
             let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
                 let reason = out
                     .abstain_reason
                     .clone()
-                    .unwrap_or_else(|| "sota abstained".to_string());
+                    .unwrap_or_else(|| "cascade abstained".to_string());
                 encode_v2_abstain(&reason, &out.diagnostics).map_err(|e| io::Error::other(e))?
             } else {
                 encode_v2_non_abstain(&out, dim).map_err(|e| io::Error::other(e))?
@@ -1113,7 +1113,7 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         None => thread_safe,
     };
 
-    let sota_cfg = SotaRunConfig {
+    let cascade_cfg = CascadeRunConfig {
         max_evals: max_evals.saturating_sub(8).max(1),
         max_seconds: args
             .max_seconds
@@ -1132,16 +1132,16 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
         let k = args.threads.unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
-        pool.install(|| run_sota(&target, &sota_cfg))
+        pool.install(|| run_cascade(&target, &cascade_cfg))
     } else {
-        run_sota(&target, &sota_cfg)
+        run_cascade(&target, &cascade_cfg)
     };
 
     let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
         let reason = out
             .abstain_reason
             .clone()
-            .unwrap_or_else(|| "sota abstained".to_string());
+            .unwrap_or_else(|| "cascade abstained".to_string());
         encode_v2_abstain(&reason, &out.diagnostics).map_err(|e| io::Error::other(e))?
     } else {
         let dim = target.dim();

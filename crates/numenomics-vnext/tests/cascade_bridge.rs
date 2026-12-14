@@ -13,12 +13,12 @@
 
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_ir::special::integrate_adaptive;
-use numenomics_vnext::num::{lgamma, logsumexp};
-use numenomics_vnext::sampling;
-use numenomics_vnext::sota::{
+use numenomics_vnext::cascade::{
     BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, MultiChartResidualBridge,
     RadialF2, RowMhmcConfig, WindowOrigin,
 };
+use numenomics_vnext::num::{lgamma, logsumexp};
+use numenomics_vnext::sampling;
 use numenomics_vnext::target::{FnTarget, Target};
 use numenomics_vnext::tce::pathfinder::{MultipathReference, PathfinderConfig, PathfinderResult};
 use numenomics_vnext::tce::proposal::GaussianProposal;

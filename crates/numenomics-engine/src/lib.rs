@@ -23,6 +23,42 @@ pub use numenomics_stan as stan;
 pub use numenomics_vnext as vnext;
 pub use vnext_accel::{EngineSoaBackend, StanVNextSession};
 
+/// Versioned **Cascade** posterior inference namespace.
+///
+/// The root [`cascade`] module re-exports the current default engine (**Cascade v0.5**,
+/// [`cascade::CascadePlan`] / [`cascade::run_cascade`]), while historical releases live under
+/// [`cascade::v05`], [`cascade::v04`], [`cascade::v03`], and [`cascade::v02`].
+pub mod cascade {
+    /// Current default Cascade engine (**v0.5**).
+    pub use numenomics_vnext::cascade::*;
+
+    /// Cascade v0.5: two-phase CGTT + ROW-MHMC / WALNUTS-NUTS / Multi-Chart Bridge engine.
+    pub mod v05 {
+        pub use numenomics_vnext::cascade::*;
+    }
+
+    /// Cascade v0.4: frozen-transport and conditional-shell prototypes (`cascade-next`).
+    pub mod v04 {
+        pub use cascade_next::*;
+    }
+
+    /// Cascade v0.3: Tempered Coupled Ensemble (`TCE`) and structural dispatcher (`numenomics-vnext`).
+    pub mod v03 {
+        pub use numenomics_vnext::{
+            CertifiedScope, ClaimDomain, ClaimKind, ClaimResult, EvidenceTier, FastApproxResult,
+            GlsSolution, HardwareProfile, IncompleteResult, InferenceOutcome, MbarSolution,
+            ModelInput, RequestedTier, Route, RouteDecision, SoaBackend, SoaCheesOutput,
+            StateGraph, TceConfig, TceOutput, TvSubject, UnresolvedClaim, UserContract, VNextError,
+            VNextResult, dispatch, infer, infer_fast_approx, infer_sbi, tce,
+        };
+    }
+
+    /// Cascade v0.2: discrete five-route Cascade sampler (`numenomics-algo::cascade`).
+    pub mod v02 {
+        pub use numenomics_algo::cascade::*;
+    }
+}
+
 pub use numenomics_vnext::{
     CertifiedScope, ClaimDomain, FastApproxResult, HardwareProfile, IncompleteResult,
     InferenceOutcome, ModelInput, Route, RouteDecision, TvSubject, UserContract, VNextError,
