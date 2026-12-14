@@ -276,6 +276,135 @@ fn init_chart_center_biases(net: &mut ResMlp, dim: usize, n_charts: usize, rng: 
     }
 }
 
+/// Warm-start `K` chart centers, mixture log-weights, and log-precision diagonals in `net.l2.b`
+/// via deterministic `K`-means++ on training-only `train_u[tr_idx]`.
+#[allow(clippy::too_many_lines)]
+fn warm_start_chart_biases_from_data(
+    net: &mut ResMlp,
+    train_u: &[f64],
+    tr_idx: &[usize],
+    dim: usize,
+    n_charts: usize,
+    rng: &mut Substream,
+) {
+    if n_charts <= 1 || tr_idx.len() < n_charts * 2 || dim == 0 {
+        return;
+    }
+    let n = tr_idx.len();
+    let mut centers = vec![0.0; n_charts * dim];
+
+    // 1. K-means++ seeding on `train_u[tr_idx]`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let first_pick = ((rng.uniform_f64() * (n as f64)).floor() as usize).min(n - 1);
+    let first_row = tr_idx[first_pick];
+    centers[..dim].copy_from_slice(&train_u[first_row * dim..(first_row + 1) * dim]);
+
+    let mut min_sq = vec![f64::INFINITY; n];
+    for c_idx in 1..n_charts {
+        let prev_c = &centers[(c_idx - 1) * dim..c_idx * dim];
+        let mut sum_sq = 0.0;
+        for (i, &row) in tr_idx.iter().enumerate() {
+            let u = &train_u[row * dim..(row + 1) * dim];
+            let mut sq = 0.0;
+            for j in 0..dim {
+                let d = u[j] - prev_c[j];
+                sq += d * d;
+            }
+            if sq < min_sq[i] {
+                min_sq[i] = sq;
+            }
+            sum_sq += min_sq[i];
+        }
+        let picked_i = if sum_sq > 1e-12 && sum_sq.is_finite() {
+            let target = rng.uniform_f64() * sum_sq;
+            let mut acc = 0.0;
+            let mut chosen = n - 1;
+            for (i, &d2) in min_sq.iter().enumerate() {
+                acc += d2;
+                if acc >= target {
+                    chosen = i;
+                    break;
+                }
+            }
+            chosen
+        } else {
+            (c_idx * n) / n_charts
+        };
+        let row = tr_idx[picked_i];
+        centers[c_idx * dim..(c_idx + 1) * dim]
+            .copy_from_slice(&train_u[row * dim..(row + 1) * dim]);
+    }
+
+    // 2. 10 Lloyd iterations to settle centers & cluster variances.
+    let mut assign = vec![0_usize; n];
+    let mut counts = vec![0_usize; n_charts];
+    let mut sums = vec![0.0; n_charts * dim];
+    for _iter in 0..10 {
+        counts.fill(0);
+        sums.fill(0.0);
+        for (i, &row) in tr_idx.iter().enumerate() {
+            let u = &train_u[row * dim..(row + 1) * dim];
+            let mut best_k = 0;
+            let mut best_d2 = f64::INFINITY;
+            for k in 0..n_charts {
+                let ck = &centers[k * dim..(k + 1) * dim];
+                let mut d2 = 0.0;
+                for j in 0..dim {
+                    let d = u[j] - ck[j];
+                    d2 += d * d;
+                }
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_k = k;
+                }
+            }
+            assign[i] = best_k;
+            counts[best_k] += 1;
+            let sk = &mut sums[best_k * dim..(best_k + 1) * dim];
+            for j in 0..dim {
+                sk[j] += u[j];
+            }
+        }
+        for k in 0..n_charts {
+            if counts[k] > 0 {
+                let inv_c = 1.0 / (counts[k] as f64);
+                for j in 0..dim {
+                    centers[k * dim + j] = sums[k * dim + j] * inv_c;
+                }
+            }
+        }
+    }
+
+    let mut vars = vec![0.0; n_charts * dim];
+    for (i, &row) in tr_idx.iter().enumerate() {
+        let k = assign[i];
+        let u = &train_u[row * dim..(row + 1) * dim];
+        let ck = &centers[k * dim..(k + 1) * dim];
+        let vk = &mut vars[k * dim..(k + 1) * dim];
+        for j in 0..dim {
+            let d = u[j] - ck[j];
+            vk[j] += d * d;
+        }
+    }
+
+    let n_f = n as f64;
+    for k in 0..n_charts {
+        let (logit_idx, mu_off, l_off) = chart_offsets(dim, n_charts, k);
+        let frac = ((counts[k] as f64) / n_f).clamp(0.02, 0.98);
+        net.l2.b[logit_idx] = frac.ln();
+        for j in 0..dim {
+            net.l2.b[mu_off + j] = centers[k * dim + j];
+            let v_kj = if counts[k] >= 2 {
+                (vars[k * dim + j] / (counts[k] as f64)).clamp(0.06, 2.25)
+            } else {
+                0.5
+            };
+            // L_k[j, j] = exp(a_{k,j}) ~ 1 / sd_{k,j} => a_{k,j} = -0.5 * ln(var_{k,j}).
+            net.l2.b[l_off + tril_idx(j, j)] = (-0.5 * v_kj.ln()).clamp(-1.0, 1.5);
+        }
+    }
+}
+
 // ============================================================================
 // Reusable Multi-Block Haar-Orthogonal RQS Stack
 // ============================================================================
@@ -785,6 +914,14 @@ impl PrismMdn {
         };
 
         let (mut tr_idx, es_idx) = build_internal_split(n_train, &mut rng);
+        warm_start_chart_biases_from_data(
+            &mut model.net,
+            train_u,
+            &tr_idx,
+            dim,
+            cfg.n_components,
+            &mut rng,
+        );
         let batch_size = cfg.batch_size.clamp(8, tr_idx.len().max(1));
         let max_epochs = cfg.max_epochs.max(1);
         let patience = (max_epochs / 5).clamp(10, 24);
@@ -1467,6 +1604,14 @@ impl ChartMixtureRqs {
         let mut rng = Substream::new(cfg.seed, PhaseDomain::Pilot, 0x434D_5251, 0);
         let mut model = Self::new(summary_dim, dim, cfg, &mut rng)?;
         let (mut tr_idx, es_idx) = build_internal_split(n_train, &mut rng);
+        warm_start_chart_biases_from_data(
+            &mut model.chart_net,
+            train_u,
+            &tr_idx,
+            dim,
+            cfg.n_charts,
+            &mut rng,
+        );
 
         let k_n = cfg.n_charts;
         let raw_dim = chart_raw_dim(dim, k_n);
@@ -1491,6 +1636,13 @@ impl ChartMixtureRqs {
         // ====================================================================
         {
             let mut adam_a = AdamState::new(model.chart_net.param_count());
+            let mut best_a_params = Vec::with_capacity(model.chart_net.param_count());
+            model.chart_net.append_params(&mut best_a_params);
+            let mut best_a_nll = if es_idx.is_empty() {
+                f64::INFINITY
+            } else {
+                model.mean_chart_only_nll_subset(train_s, train_u, &es_idx)
+            };
             let mut comp_lps = vec![0.0; k_n];
             let mut pi_probs = vec![0.0; k_n];
             let mut vs = vec![0.0; k_n * dim];
@@ -1551,6 +1703,10 @@ impl ChartMixtureRqs {
                             let d_mu = &mut before_l[mu_off..mu_off + dim];
                             let d_l = &mut l_and_after[..tril];
                             chart_whiten_backward(u, mu, l_raw, &d_v, d_ld, d_mu, d_l);
+                            for j in 0..dim {
+                                let diag_idx = tril_idx(j, j);
+                                d_l[diag_idx] += inv_b * resp * 2e-4 * l_raw[diag_idx];
+                            }
                         }
                     }
 
@@ -1572,6 +1728,20 @@ impl ChartMixtureRqs {
                             .adam_step(&chart_grads, &mut adam_a, &mut off, step);
                     }
                 }
+
+                if !es_idx.is_empty() {
+                    let a_nll = model.mean_chart_only_nll_subset(train_s, train_u, &es_idx);
+                    if a_nll.is_finite() && a_nll < best_a_nll - 1e-5 {
+                        best_a_nll = a_nll;
+                        best_a_params.clear();
+                        model.chart_net.append_params(&mut best_a_params);
+                    }
+                }
+            }
+
+            if !es_idx.is_empty() {
+                let mut off = 0;
+                model.chart_net.load_params(&best_a_params, &mut off);
             }
         }
 
@@ -1788,6 +1958,39 @@ impl ChartMixtureRqs {
         nll / (indices.len() as f64)
     }
 
+    fn mean_chart_only_nll_subset(&self, all_s: &[f64], all_u: &[f64], indices: &[usize]) -> f64 {
+        if indices.is_empty() {
+            return f64::INFINITY;
+        }
+        let d = self.dim;
+        let k_n = self.n_charts;
+        let tril = tril_count(d);
+        let base_c = -(d as f64) * HALF_LN_2PI;
+        let mut v = vec![0.0; d];
+        let mut comp_lps = [f64::NEG_INFINITY; PRISM_MAX_CHARTS];
+        let mut nll = 0.0;
+        for &idx in indices {
+            let s = &all_s[idx * self.summary_dim..(idx + 1) * self.summary_dim];
+            let u = &all_u[idx * d..(idx + 1) * d];
+            let raw = self.eval_chart_raw(s);
+            let logits = &raw[0..k_n];
+            let lse = log_sum_exp(logits);
+            for k in 0..k_n {
+                let (logit_idx, mu_off, l_off) = chart_offsets(d, k_n, k);
+                let ld = chart_whiten(
+                    u,
+                    &raw[mu_off..mu_off + d],
+                    &raw[l_off..l_off + tril],
+                    &mut v,
+                );
+                let sq: f64 = v.iter().map(|&x| x * x).sum();
+                comp_lps[k] = (raw[logit_idx] - lse) + base_c + ld - 0.5 * sq;
+            }
+            nll -= log_sum_exp(&comp_lps[..k_n]);
+        }
+        nll / (indices.len() as f64)
+    }
+
     /// Pre-evaluate raw chart backbone parameters for a fixed summary `s`.
     #[must_use]
     pub(crate) fn eval_chart_raw(&self, summary: &[f64]) -> Vec<f64> {
@@ -1912,7 +2115,6 @@ impl PrismLinearGaussian {
     ///
     /// # Errors
     /// Returns [`SbiError`] if dimensions are invalid, mismatched, or `n_train < 2`.
-    #[allow(clippy::too_many_lines)]
     pub fn fit(
         train_s: &[f64],
         train_u: &[f64],
@@ -1920,10 +2122,31 @@ impl PrismLinearGaussian {
         summary_dim: usize,
         dim: usize,
     ) -> Result<Self, SbiError> {
-        const LAMBDAS: [f64; 7] = [1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0];
-        if dim == 0 || summary_dim == 0 {
+        Self::fit_prefix(train_s, train_u, n_train, summary_dim, summary_dim, dim)
+    }
+
+    /// Fit a [`PrismLinearGaussian`] restricted to the leading `active_prefix_dim` summary
+    /// coordinates (`1..=summary_dim`), padding inactive regression columns with `0.0`.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if dimensions are invalid, mismatched, or `n_train < 2`.
+    #[allow(clippy::too_many_lines)]
+    pub fn fit_prefix(
+        train_s: &[f64],
+        train_u: &[f64],
+        n_train: usize,
+        summary_dim: usize,
+        active_prefix_dim: usize,
+        dim: usize,
+    ) -> Result<Self, SbiError> {
+        const LAMBDAS: [f64; 14] = [
+            1e-5, 3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1, 1.0, 3.0, 10.0, 100.0,
+        ];
+        if dim == 0 || summary_dim == 0 || active_prefix_dim == 0 || active_prefix_dim > summary_dim
+        {
             return Err(SbiError::InvalidConfig {
-                detail: "PrismLinearGaussian dimensions must be positive".to_owned(),
+                detail: "PrismLinearGaussian dimensions must be positive and prefix <= summary_dim"
+                    .to_owned(),
             });
         }
         if n_train < 2 {
@@ -1938,14 +2161,14 @@ impl PrismLinearGaussian {
             });
         }
 
-        let p = summary_dim;
+        let p = active_prefix_dim;
         let q = dim;
         let inv_n = 1.0 / (n_train as f64);
 
         let mut s_mean = vec![0.0; p];
         let mut u_mean = vec![0.0; q];
         for i in 0..n_train {
-            let sr = &train_s[i * p..(i + 1) * p];
+            let sr = &train_s[i * summary_dim..i * summary_dim + p];
             for j in 0..p {
                 s_mean[j] += sr[j];
             }
@@ -1964,8 +2187,9 @@ impl PrismLinearGaussian {
         let mut s_centered = vec![0.0; n_train * p];
         let mut u_centered = vec![0.0; n_train * q];
         for i in 0..n_train {
+            let sr = &train_s[i * summary_dim..i * summary_dim + p];
             for j in 0..p {
-                s_centered[i * p + j] = train_s[i * p + j] - s_mean[j];
+                s_centered[i * p + j] = sr[j] - s_mean[j];
             }
             for j in 0..q {
                 u_centered[i * q + j] = train_u[i * q + j] - u_mean[j];
@@ -2011,8 +2235,8 @@ impl PrismLinearGaussian {
         );
 
         let n_folds = if n_train >= 25 { 5 } else { 2 };
-        let mut best_lambda = 1.0_f64;
-        let mut best_mse = f64::INFINITY;
+        let mut best_lam_idx = vec![10_usize; q]; // default 1.0
+        let mut best_mse_col = vec![f64::INFINITY; q];
         let mut oof_preds = vec![0.0; n_train * q];
 
         if n_train >= 8 {
@@ -2096,8 +2320,9 @@ impl PrismLinearGaussian {
                 fold_sf_shifted.push(sf_shift);
             }
 
-            for &lam in &LAMBDAS {
-                let mut mse_sum = 0.0;
+            let mut mse_col = vec![0.0; q];
+            for (l_idx, &lam) in LAMBDAS.iter().enumerate() {
+                mse_col.fill(0.0);
                 for f in 0..n_folds {
                     let (start, end) = fold_ranges[f];
                     let nf = end - start;
@@ -2118,50 +2343,73 @@ impl PrismLinearGaussian {
                         let ur = &u_centered[(start + i) * q..(start + i + 1) * q];
                         for c in 0..q {
                             let diff = (du_tr[c] + pred[(i, c)]) - ur[c];
-                            mse_sum += diff * diff;
+                            mse_col[c] += diff * diff;
                         }
                     }
                 }
-                if mse_sum.is_finite() && mse_sum < best_mse {
-                    best_mse = mse_sum;
-                    best_lambda = lam;
+                for c in 0..q {
+                    if mse_col[c].is_finite() && mse_col[c] < best_mse_col[c] {
+                        best_mse_col[c] = mse_col[c];
+                        best_lam_idx[c] = l_idx;
+                    }
                 }
             }
 
-            for f in 0..n_folds {
-                let (start, end) = fold_ranges[f];
-                let nf = end - start;
-                let n_tr = (n_train - nf).max(1) as f64;
-                let beta = solve_ridge(&fold_tr_sts[f], &fold_tr_stu[f], best_lambda * n_tr);
-                let sf = MatRef::from_row_major_slice(&fold_sf_shifted[f], nf, p);
-                let mut pred = Mat::<f64>::zeros(nf, q);
-                matmul(
-                    pred.as_mut(),
-                    Accum::Replace,
-                    sf,
-                    beta.as_ref(),
-                    1.0,
-                    Par::Seq,
-                );
-                let du_tr = &fold_du_tr[f];
-                for i in 0..nf {
-                    let dst = &mut oof_preds[(start + i) * q..(start + i + 1) * q];
-                    for c in 0..q {
-                        dst[c] = u_mean[c] + du_tr[c] + pred[(i, c)];
+            for (l_idx, &lam) in LAMBDAS.iter().enumerate() {
+                if !best_lam_idx.contains(&l_idx) {
+                    continue;
+                }
+                for f in 0..n_folds {
+                    let (start, end) = fold_ranges[f];
+                    let nf = end - start;
+                    let n_tr = (n_train - nf).max(1) as f64;
+                    let beta = solve_ridge(&fold_tr_sts[f], &fold_tr_stu[f], lam * n_tr);
+                    let sf = MatRef::from_row_major_slice(&fold_sf_shifted[f], nf, p);
+                    let mut pred = Mat::<f64>::zeros(nf, q);
+                    matmul(
+                        pred.as_mut(),
+                        Accum::Replace,
+                        sf,
+                        beta.as_ref(),
+                        1.0,
+                        Par::Seq,
+                    );
+                    let du_tr = &fold_du_tr[f];
+                    for i in 0..nf {
+                        let dst = &mut oof_preds[(start + i) * q..(start + i + 1) * q];
+                        for c in 0..q {
+                            if best_lam_idx[c] == l_idx {
+                                dst[c] = u_mean[c] + du_tr[c] + pred[(i, c)];
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Fit full-train (W, b) at best_lambda.
-        let beta = solve_ridge(&sts_full, &stu_full, best_lambda * (n_train as f64));
-        let mut w = vec![0.0; q * p];
+        // Fit full-train (W [q, summary_dim], b [q]) using per-column optimal lambdas.
+        let mut beta_full = Mat::<f64>::zeros(p, q);
+        for (l_idx, &lam) in LAMBDAS.iter().enumerate() {
+            if !best_lam_idx.contains(&l_idx) {
+                continue;
+            }
+            let beta_l = solve_ridge(&sts_full, &stu_full, lam * (n_train as f64));
+            for c in 0..q {
+                if best_lam_idx[c] == l_idx {
+                    for j in 0..p {
+                        beta_full[(j, c)] = beta_l[(j, c)];
+                    }
+                }
+            }
+        }
+
+        let mut w = vec![0.0; q * summary_dim];
         let mut b = vec![0.0; q];
         for o in 0..q {
             let mut dot = 0.0;
             for j in 0..p {
-                let v = beta[(j, o)];
-                w[o * p + j] = v;
+                let v = beta_full[(j, o)];
+                w[o * summary_dim + j] = v;
                 dot += v * s_mean[j];
             }
             b[o] = u_mean[o] - dot;
@@ -2169,10 +2417,10 @@ impl PrismLinearGaussian {
 
         if n_train < 8 {
             for i in 0..n_train {
-                let sr = &train_s[i * p..(i + 1) * p];
+                let sr = &train_s[i * summary_dim..(i + 1) * summary_dim];
                 let dst = &mut oof_preds[i * q..(i + 1) * q];
                 for o in 0..q {
-                    let row = &w[o * p..(o + 1) * p];
+                    let row = &w[o * summary_dim..o * summary_dim + p];
                     let mut acc = b[o];
                     for j in 0..p {
                         acc += row[j] * sr[j];

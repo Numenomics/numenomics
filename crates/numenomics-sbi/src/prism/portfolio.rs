@@ -96,11 +96,11 @@ impl Default for PrismConfig {
             weight_decay: 1e-3,
             mdn_components: 6,
             mdn_df: None,
-            flow_blocks: 6,
-            flow_bins: 8,
+            flow_blocks: 8,
+            flow_bins: 10,
             cm_charts: 6,
-            cm_residual_blocks: 2,
-            cm_bins: 8,
+            cm_residual_blocks: 4,
+            cm_bins: 10,
             enable_mdn: true,
             enable_haar_rqs: true,
             enable_cm_rqs: true,
@@ -363,8 +363,18 @@ pub struct PrismPortfolioSummary {
     /// Stacked portfolio selection-split mean NLL in `theta`-space.
     #[serde(with = "ext_f64")]
     pub stacked_selection_nll: f64,
+    /// Stacked portfolio selection-split empirical Energy Score (`f64::INFINITY` if not evaluated).
+    #[serde(default = "default_pos_inf", with = "ext_f64")]
+    pub selection_energy_score: f64,
+    /// Candidate heads that failed during training `(name, reason)`.
+    #[serde(default)]
+    pub failed_candidates: Vec<(String, String)>,
     /// Held-out untouched calibration split report.
     pub calibration: PrismCalibrationSummary,
+}
+
+const fn default_pos_inf() -> f64 {
+    f64::INFINITY
 }
 
 /// Output of zero-retrain prior-shift importance resampling via [`ConditionedPrism::sample_with_prior_shift`].
@@ -753,8 +763,8 @@ fn fit_portfolio_from_splits(
     };
     let max_epochs = config.max_epochs.unwrap_or(default_epochs);
 
-    // Fit candidate members strictly on train split (LocalBankKde tunes k/bw on selection split).
-    let fit_mdn = || {
+    // Fit candidate members strictly on train split (zero peeking at selection or calibration).
+    let fit_mdn = || -> Option<Result<PrismMember, String>> {
         if !config.enable_mdn {
             return None;
         }
@@ -768,20 +778,23 @@ fn fit_portfolio_from_splits(
             weight_decay: config.weight_decay,
             seed: config.seed.wrapping_add(101),
         };
-        PrismMdn::fit(tr_s, tr_u, n_tr, s_dim, d_theta, &mdn_cfg)
-            .ok()
-            .map(PrismMember::Mdn)
+        Some(
+            PrismMdn::fit(tr_s, tr_u, n_tr, s_dim, d_theta, &mdn_cfg)
+                .map(PrismMember::Mdn)
+                .map_err(|e| e.to_string()),
+        )
     };
 
-    let fit_flow = || {
+    let flow_blocks = if n_tr < 160 && config.hidden_dim.is_none() {
+        config.flow_blocks.clamp(1, 3)
+    } else {
+        config.flow_blocks.max(1)
+    };
+
+    let fit_flow = || -> Option<Result<PrismMember, String>> {
         if !config.enable_haar_rqs {
             return None;
         }
-        let flow_blocks = if n_tr < 160 && config.hidden_dim.is_none() {
-            config.flow_blocks.clamp(1, 3)
-        } else {
-            config.flow_blocks.max(1)
-        };
         let flow_cfg = PrismHaarRqsConfig {
             n_blocks: flow_blocks,
             n_bins: config.flow_bins.clamp(2, 16),
@@ -794,12 +807,37 @@ fn fit_portfolio_from_splits(
             weight_decay: config.weight_decay,
             seed: config.seed.wrapping_add(202),
         };
-        PrismHaarRqs::fit(tr_s, tr_u, n_tr, s_dim, d_theta, &flow_cfg)
-            .ok()
-            .map(PrismMember::HaarRqs)
+        Some(
+            PrismHaarRqs::fit(tr_s, tr_u, n_tr, s_dim, d_theta, &flow_cfg)
+                .map(PrismMember::HaarRqs)
+                .map_err(|e| e.to_string()),
+        )
     };
 
-    let fit_cm = || {
+    let fit_flow_t = || -> Option<Result<PrismMember, String>> {
+        if !config.enable_haar_rqs || n_tr < 256 {
+            return None;
+        }
+        let flow_cfg = PrismHaarRqsConfig {
+            n_blocks: flow_blocks,
+            n_bins: config.flow_bins.clamp(2, 16),
+            bound: 5.0,
+            base_df: Some(7.0),
+            hidden_dim,
+            max_epochs,
+            batch_size: config.batch_size,
+            learning_rate: config.learning_rate,
+            weight_decay: config.weight_decay,
+            seed: config.seed.wrapping_add(257),
+        };
+        Some(
+            PrismHaarRqs::fit(tr_s, tr_u, n_tr, s_dim, d_theta, &flow_cfg)
+                .map(PrismMember::HaarRqs)
+                .map_err(|e| e.to_string()),
+        )
+    };
+
+    let fit_cm = || -> Option<Result<PrismMember, String>> {
         if !config.enable_cm_rqs {
             return None;
         }
@@ -808,9 +846,14 @@ fn fit_portfolio_from_splits(
         } else {
             config.cm_charts.clamp(1, 8)
         };
+        let cm_res_blocks = if n_tr < 160 && config.hidden_dim.is_none() {
+            config.cm_residual_blocks.clamp(1, 2)
+        } else {
+            config.cm_residual_blocks.max(1)
+        };
         let cm_cfg = ChartMixtureRqsConfig {
             n_charts: cm_charts,
-            n_residual_blocks: config.cm_residual_blocks.max(1),
+            n_residual_blocks: cm_res_blocks,
             n_bins: config.cm_bins.clamp(2, 16),
             bound: 4.5,
             chart_hidden_dim: hidden_dim,
@@ -821,37 +864,57 @@ fn fit_portfolio_from_splits(
             weight_decay: config.weight_decay,
             seed: config.seed.wrapping_add(303),
         };
-        ChartMixtureRqs::fit(tr_s, tr_u, n_tr, s_dim, d_theta, &cm_cfg)
-            .ok()
-            .map(PrismMember::ChartMixtureRqs)
+        Some(
+            ChartMixtureRqs::fit(tr_s, tr_u, n_tr, s_dim, d_theta, &cm_cfg)
+                .map(PrismMember::ChartMixtureRqs)
+                .map_err(|e| e.to_string()),
+        )
     };
 
     #[cfg(feature = "parallel")]
-    let (mdn_res, (flow_res, cm_res)) = rayon::join(fit_mdn, || rayon::join(fit_flow, fit_cm));
+    let ((mdn_res, flow_t_res), (flow_res, cm_res)) = rayon::join(
+        || rayon::join(fit_mdn, fit_flow_t),
+        || rayon::join(fit_flow, fit_cm),
+    );
     #[cfg(not(feature = "parallel"))]
-    let (mdn_res, flow_res, cm_res) = (fit_mdn(), fit_flow(), fit_cm());
+    let (mdn_res, flow_t_res, flow_res, cm_res) = (fit_mdn(), fit_flow_t(), fit_flow(), fit_cm());
 
     let mut candidates: Vec<PrismMember> = Vec::new();
-    if let Some(m) = mdn_res {
-        candidates.push(m);
-    }
-    if let Some(f) = flow_res {
-        candidates.push(f);
-    }
-    if let Some(cm) = cm_res {
-        candidates.push(cm);
-    }
-
-    if config.enable_linear_gaussian
-        && let Ok(lg) = PrismLinearGaussian::fit(tr_s, tr_u, n_tr, s_dim, d_theta)
-    {
-        candidates.push(PrismMember::LinearGaussian(lg));
+    let mut failed_candidates: Vec<(String, String)> = Vec::new();
+    for (label, outcome) in [
+        ("prism_mdn", mdn_res),
+        ("prism_haar_rqs", flow_res),
+        ("prism_haar_rqs_t7", flow_t_res),
+        ("chart_mixture_rqs", cm_res),
+    ] {
+        match outcome {
+            Some(Ok(member)) => candidates.push(member),
+            Some(Err(err)) => failed_candidates.push((label.to_owned(), err)),
+            None => {}
+        }
     }
 
-    if config.enable_local_kde
-        && let Ok(kde) = LocalBankKde::fit(tr_s, tr_u, n_tr, sel_s, sel_u, n_sel, s_dim, d_theta)
-    {
-        candidates.push(PrismMember::LocalKde(kde));
+    if config.enable_linear_gaussian {
+        match PrismLinearGaussian::fit(tr_s, tr_u, n_tr, s_dim, d_theta) {
+            Ok(lg) => candidates.push(PrismMember::LinearGaussian(lg)),
+            Err(e) => failed_candidates.push(("prism_linear_gaussian".to_owned(), e.to_string())),
+        }
+        let lin_prefix = encoder.direct_linear_prefix_dim();
+        if lin_prefix > 0 && lin_prefix < s_dim {
+            match PrismLinearGaussian::fit_prefix(tr_s, tr_u, n_tr, s_dim, lin_prefix, d_theta) {
+                Ok(lg_direct) => candidates.push(PrismMember::LinearGaussian(lg_direct)),
+                Err(e) => {
+                    failed_candidates.push(("prism_direct_linear".to_owned(), e.to_string()));
+                }
+            }
+        }
+    }
+
+    if config.enable_local_kde {
+        match LocalBankKde::fit(tr_s, tr_u, n_tr, sel_s, sel_u, n_sel, s_dim, d_theta) {
+            Ok(kde) => candidates.push(PrismMember::LocalKde(kde)),
+            Err(e) => failed_candidates.push(("local_bank_kde".to_owned(), e.to_string())),
+        }
     }
 
     // Always append full-support whitened u-space defensive Student-t prior component.
@@ -889,9 +952,25 @@ fn fit_portfolio_from_splits(
         ));
     }
 
-    // 50 monotone EM steps on Selection split with defensive floor & < 1e-3 pruning.
-    let (raw_weights, stacked_selection_nll) =
-        em_stack_selection(&sel_lps, prior_idx, defensive_floor, 1e-3);
+    // 50 monotone EM steps on Selection split with defensive floor & < 1e-3 pruning,
+    // followed by Energy-Score-aligned convex simplex refinement bounded within 0.05 nats of NLL_opt.
+    let (w_nll, nll_opt) = em_stack_selection(&sel_lps, prior_idx, defensive_floor, 1e-3);
+    let (raw_weights, stacked_selection_nll, selection_energy_score) =
+        refine_weights_energy_constrained(
+            &candidates,
+            &support,
+            sel_s,
+            sel_u,
+            n_sel,
+            s_dim,
+            d_theta,
+            &sel_lps,
+            &w_nll,
+            nll_opt,
+            prior_idx,
+            defensive_floor,
+            config.seed,
+        );
 
     let mut active_members = Vec::new();
     let mut active_weights = Vec::new();
@@ -940,6 +1019,8 @@ fn fit_portfolio_from_splits(
             member_weights: active_weights,
             candidate_selection_nlls,
             stacked_selection_nll,
+            selection_energy_score,
+            failed_candidates,
             calibration: placeholder_cal,
         },
     };
@@ -1116,6 +1197,325 @@ fn em_stack_selection(
     }
 
     (w, best_nll)
+}
+
+/// Refine EM log-score stacking weights `w_nll` on the untouched Selection split by minimizing
+/// the exact convex quadratic mixture Energy Score
+/// `ES(w) = a^T w - 0.5 * w^T D w + 1e-3 * ||w - w_nll||^2`
+/// subject to `w in Delta`, `w[prior_idx] >= defensive_floor`, and `NLL(w) <= nll_opt + 0.05`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn refine_weights_energy_constrained(
+    candidates: &[PrismMember],
+    support: &SupportTransform,
+    sel_s: &[f64],
+    sel_u: &[f64],
+    n_sel: usize,
+    s_dim: usize,
+    d_theta: usize,
+    sel_lps: &[Vec<f64>],
+    w_nll: &[f64],
+    nll_opt: f64,
+    prior_idx: usize,
+    defensive_floor: f64,
+    seed: u64,
+) -> (Vec<f64>, f64, f64) {
+    const N_DRAWS_ES: usize = 32;
+    const NLL_SLACK: f64 = 0.05;
+    let m_tot = candidates.len();
+    if m_tot <= 2 || n_sel < 16 || !nll_opt.is_finite() {
+        return (w_nll.to_vec(), nll_opt, f64::INFINITY);
+    }
+
+    let eval_nll = |weights: &[f64]| -> f64 {
+        let inv_n = 1.0 / (n_sel as f64);
+        let log_w: Vec<f64> = weights
+            .iter()
+            .map(|&v| if v > 0.0 { v.ln() } else { f64::NEG_INFINITY })
+            .collect();
+        let mut terms = vec![f64::NEG_INFINITY; m_tot];
+        let mut nll = 0.0;
+        for i in 0..n_sel {
+            for m in 0..m_tot {
+                terms[m] = if weights[m] > 0.0 {
+                    log_w[m] + sel_lps[m][i]
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+            nll -= log_sum_exp(&terms) * inv_n;
+        }
+        nll
+    };
+
+    // Eligible candidates: finite selection NLL within 6.0 nats of best individual member, plus prior_idx.
+    let inv_sel = 1.0 / (n_sel as f64);
+    let mut member_nlls = vec![f64::INFINITY; m_tot];
+    let mut best_single_nll = f64::INFINITY;
+    for m in 0..m_tot {
+        if sel_lps[m].iter().all(|v| v.is_finite()) {
+            let mnll: f64 = -sel_lps[m].iter().sum::<f64>() * inv_sel;
+            member_nlls[m] = mnll;
+            if m != prior_idx && mnll < best_single_nll {
+                best_single_nll = mnll;
+            }
+        }
+    }
+    let eligible: Vec<bool> = (0..m_tot)
+        .map(|m| {
+            m == prior_idx
+                || (member_nlls[m].is_finite()
+                    && (w_nll[m] > 0.0 || member_nlls[m] <= best_single_nll + 6.0))
+        })
+        .collect();
+    let n_elig_nonprior = eligible
+        .iter()
+        .enumerate()
+        .filter(|&(m, &ok)| m != prior_idx && ok)
+        .count();
+    if n_elig_nonprior <= 1 {
+        return (w_nll.to_vec(), nll_opt, f64::INFINITY);
+    }
+
+    let n_eval = n_sel.min(128);
+    let inv_eval = 1.0 / (n_eval as f64);
+    let mut a_vec = vec![0.0; m_tot];
+    let mut d_mat = vec![0.0; m_tot * m_tot];
+    let mut th_true = vec![0.0; d_theta];
+    let mut draws = vec![vec![0.0; N_DRAWS_ES * d_theta]; m_tot];
+    let mut rng = Substream::new(seed, PhaseDomain::Pilot, 0x4553_5354, 0);
+
+    for t in 0..n_eval {
+        let idx = (t * n_sel) / n_eval;
+        let s_row = &sel_s[idx * s_dim..(idx + 1) * s_dim];
+        let u_true = &sel_u[idx * d_theta..(idx + 1) * d_theta];
+        if support.u_to_theta(u_true, &mut th_true).is_err() {
+            return (w_nll.to_vec(), nll_opt, f64::INFINITY);
+        }
+
+        for m in 0..m_tot {
+            if !eligible[m] {
+                continue;
+            }
+            let cache = candidates[m].prepare_cache(s_row);
+            let m_draws = &mut draws[m];
+            for r in 0..N_DRAWS_ES {
+                let u_d = candidates[m].sample_u(s_row, &cache, &mut rng);
+                let dst = &mut m_draws[r * d_theta..(r + 1) * d_theta];
+                if support.u_to_theta(&u_d, dst).is_err() || !dst.iter().all(|v| v.is_finite()) {
+                    return (w_nll.to_vec(), nll_opt, f64::INFINITY);
+                }
+            }
+        }
+
+        let inv_r = 1.0 / (N_DRAWS_ES as f64);
+        let inv_self = 1.0 / ((N_DRAWS_ES * (N_DRAWS_ES - 1)) as f64);
+        let inv_cross = 1.0 / ((N_DRAWS_ES * N_DRAWS_ES) as f64);
+
+        for m in 0..m_tot {
+            if !eligible[m] {
+                continue;
+            }
+            let dm = &draws[m];
+            let mut sum_truth = 0.0;
+            for r in 0..N_DRAWS_ES {
+                let xm = &dm[r * d_theta..(r + 1) * d_theta];
+                let mut sq = 0.0;
+                for j in 0..d_theta {
+                    let diff = xm[j] - th_true[j];
+                    sq += diff * diff;
+                }
+                sum_truth += sq.sqrt();
+            }
+            a_vec[m] += sum_truth * inv_r * inv_eval;
+
+            // Unbiased U-statistic self-spread for `m == m`.
+            let mut sum_self = 0.0;
+            for r1 in 0..N_DRAWS_ES {
+                let x1 = &dm[r1 * d_theta..(r1 + 1) * d_theta];
+                for r2 in (r1 + 1)..N_DRAWS_ES {
+                    let x2 = &dm[r2 * d_theta..(r2 + 1) * d_theta];
+                    let mut sq = 0.0;
+                    for j in 0..d_theta {
+                        let diff = x1[j] - x2[j];
+                        sq += diff * diff;
+                    }
+                    sum_self += 2.0 * sq.sqrt();
+                }
+            }
+            d_mat[m * m_tot + m] += sum_self * inv_self * inv_eval;
+
+            for n in (m + 1)..m_tot {
+                if !eligible[n] {
+                    continue;
+                }
+                let dn = &draws[n];
+                let mut sum_cross = 0.0;
+                for r1 in 0..N_DRAWS_ES {
+                    let x1 = &dm[r1 * d_theta..(r1 + 1) * d_theta];
+                    for r2 in 0..N_DRAWS_ES {
+                        let x2 = &dn[r2 * d_theta..(r2 + 1) * d_theta];
+                        let mut sq = 0.0;
+                        for j in 0..d_theta {
+                            let diff = x1[j] - x2[j];
+                            sq += diff * diff;
+                        }
+                        sum_cross += sq.sqrt();
+                    }
+                }
+                let val = sum_cross * inv_cross * inv_eval;
+                d_mat[m * m_tot + n] += val;
+                d_mat[n * m_tot + m] += val;
+            }
+        }
+    }
+
+    let eval_es = |weights: &[f64]| -> f64 {
+        let mut lin = 0.0;
+        let mut quad = 0.0;
+        for m in 0..m_tot {
+            let wm = weights[m];
+            if wm == 0.0 {
+                continue;
+            }
+            lin += wm * a_vec[m];
+            for n in 0..m_tot {
+                quad += wm * weights[n] * d_mat[m * m_tot + n];
+            }
+        }
+        lin - 0.5 * quad
+    };
+
+    // Frank-Wolfe minimization of `ES(w) + 1e-3 * ||w - w_nll||^2` over `{w >= 0, sum w = 1, w[prior] >= floor}`.
+    let mut w = w_nll.to_vec();
+    let reg = 1e-3;
+    let mut grad = vec![0.0; m_tot];
+    for step in 0..80_usize {
+        for m in 0..m_tot {
+            if !eligible[m] {
+                grad[m] = f64::INFINITY;
+                continue;
+            }
+            let mut dw = 0.0;
+            for n in 0..m_tot {
+                dw += d_mat[m * m_tot + n] * w[n];
+            }
+            grad[m] = a_vec[m] - dw + 2.0 * reg * (w[m] - w_nll[m]);
+        }
+        let mut best_m = prior_idx;
+        let mut best_g = f64::INFINITY;
+        for m in 0..m_tot {
+            if eligible[m] && grad[m] < best_g {
+                best_g = grad[m];
+                best_m = m;
+            }
+        }
+        // Extreme vertex of `{w >= 0, sum w = 1, w[prior_idx] >= defensive_floor}`:
+        let gamma = 2.0 / ((step + 3) as f64);
+        for m in 0..m_tot {
+            let v_m = if best_m == prior_idx {
+                if m == prior_idx { 1.0 } else { 0.0 }
+            } else if m == prior_idx {
+                defensive_floor
+            } else if m == best_m {
+                1.0 - defensive_floor
+            } else {
+                0.0
+            };
+            w[m] += gamma * (v_m - w[m]);
+        }
+    }
+
+    // Check single-member vertices too so optimization never misses a corner optimum.
+    let mut best_es_cand = w;
+    let mut best_obj = eval_es(&best_es_cand)
+        + reg
+            * best_es_cand
+                .iter()
+                .zip(w_nll)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>();
+    for m in 0..m_tot {
+        if m == prior_idx || !eligible[m] {
+            continue;
+        }
+        let mut v = vec![0.0; m_tot];
+        v[prior_idx] = defensive_floor;
+        v[m] = 1.0 - defensive_floor;
+        let obj = eval_es(&v)
+            + reg
+                * v.iter()
+                    .zip(w_nll)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f64>();
+        if obj < best_obj {
+            best_obj = obj;
+            best_es_cand = v;
+        }
+    }
+
+    // Enforce NLL(w) <= nll_opt + NLL_SLACK via bisection on `(1 - alpha) * w_nll + alpha * best_es_cand`.
+    let mut chosen = if eval_nll(&best_es_cand) <= nll_opt + NLL_SLACK {
+        best_es_cand
+    } else {
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        let mut trial = vec![0.0; m_tot];
+        for _ in 0..24 {
+            let mid = f64::midpoint(lo, hi);
+            for m in 0..m_tot {
+                trial[m] = (1.0 - mid) * w_nll[m] + mid * best_es_cand[m];
+            }
+            if eval_nll(&trial) <= nll_opt + NLL_SLACK {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        for m in 0..m_tot {
+            trial[m] = (1.0 - lo) * w_nll[m] + lo * best_es_cand[m];
+        }
+        trial
+    };
+
+    // Prune negligible non-prior weights `< 1e-3` and renormalize while preserving `defensive_floor`.
+    for m in 0..m_tot {
+        if m != prior_idx && chosen[m] < 1e-3 {
+            chosen[m] = 0.0;
+        }
+    }
+    if chosen[prior_idx] < defensive_floor {
+        chosen[prior_idx] = defensive_floor;
+    }
+    let non_prior_sum: f64 = chosen
+        .iter()
+        .enumerate()
+        .filter(|&(m, _)| m != prior_idx)
+        .map(|(_, &v)| v)
+        .sum();
+    if non_prior_sum > 0.0 {
+        let p_w = chosen[prior_idx].max(defensive_floor);
+        let scale = (1.0 - p_w) / non_prior_sum;
+        for (m, v) in chosen.iter_mut().enumerate() {
+            if m != prior_idx {
+                *v *= scale;
+            }
+        }
+        chosen[prior_idx] = p_w;
+    } else {
+        chosen.fill(0.0);
+        chosen[prior_idx] = 1.0;
+    }
+
+    let final_nll = eval_nll(&chosen);
+    let final_es = eval_es(&chosen);
+    if final_nll.is_finite()
+        && final_nll <= nll_opt + NLL_SLACK + 1e-6
+        && final_es <= eval_es(w_nll)
+    {
+        (chosen, final_nll, final_es)
+    } else {
+        (w_nll.to_vec(), nll_opt, eval_es(w_nll))
+    }
 }
 
 fn build_ood_bank(tr_s: &[f64], n_tr: usize, s_dim: usize) -> (Vec<f64>, usize) {
