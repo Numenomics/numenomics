@@ -1,9 +1,13 @@
 //! Frozen analytic offsets, shared residual heads and smooth block training.
 use super::{
-    BankCandidate, BankPosterior, Context, DYADIC_M, FROZEN_SCHEMA, GATE_WIDTH, HEAD_WIDTH,
+    BankPosterior, Context, DYADIC_M, EllipticalMixture, FROZEN_SCHEMA, GATE_WIDTH, HEAD_WIDTH,
     JointPrediction, M, PfnConfig, PfnMode, PredictionTable, Query, ResponseScale, Result,
     Substream, TrainingTask, VisibleSpec, balanced_coupling_table, bank, check_values, dimension,
-    finite, invalid, law::Grid, nn, numerical, positive, quantize, size,
+    finite, invalid,
+    law::Grid,
+    nn, numerical, numerics, positive,
+    process::{Forecast, Process},
+    quantize, size,
 };
 use crate::SbiError;
 use nn::{AdamState, ResMlp, ResMlpBatchWorkspace, ResMlpGrads};
@@ -16,8 +20,46 @@ struct Artifact {
     config: PfnConfig,
     gate: ResMlp,
     head: ResMlp,
+    #[serde(default)]
+    binary_gate: Option<ResMlp>,
+    #[serde(default)]
+    binary_head: Option<ResMlp>,
+    #[serde(default)]
+    continuous_steps: u64,
     train_steps: u64,
     train_tasks: u64,
+}
+
+impl Artifact {
+    fn trained(&self, binary: bool) -> bool {
+        matches!(self.config.mode, PfnMode::Learned | PfnMode::Diagonal)
+            && (if binary {
+                self.train_steps > 0
+            } else {
+                self.continuous_steps > 0
+            })
+    }
+
+    fn networks(&self, binary: bool) -> (&ResMlp, &ResMlp) {
+        if binary {
+            (
+                self.binary_gate.as_ref().unwrap_or(&self.gate),
+                self.binary_head.as_ref().unwrap_or(&self.head),
+            )
+        } else {
+            (&self.gate, &self.head)
+        }
+    }
+}
+
+// V1 artifacts used the first two outputs of the continuous network.
+fn binary_copy(head: &ResMlp) -> ResMlp {
+    let mut copy = head.clone();
+    copy.out_dim = 2;
+    copy.l2.out_dim = 2;
+    copy.l2.w.truncate(2 * head.hidden_dim);
+    copy.l2.b.truncate(2);
+    copy
 }
 
 fn validate_network(net: &ResMlp, input: usize, hidden: usize, output: usize) -> Result<()> {
@@ -45,8 +87,9 @@ pub struct FrozenPfn(Artifact);
 
 impl TryFrom<Artifact> for FrozenPfn {
     type Error = SbiError;
-    fn try_from(a: Artifact) -> Result<Self> {
-        if a.schema != FROZEN_SCHEMA
+    fn try_from(mut a: Artifact) -> Result<Self> {
+        if a.continuous_steps > a.train_steps
+            || a.schema != FROZEN_SCHEMA
             || a.train_tasks < a.train_steps
             || (a.train_steps == 0 && a.train_tasks != 0)
         {
@@ -56,6 +99,13 @@ impl TryFrom<Artifact> for FrozenPfn {
         cfg.validate()?;
         validate_network(&a.gate, GATE_WIDTH, cfg.hidden_dim, 1)?;
         validate_network(&a.head, HEAD_WIDTH, cfg.hidden_dim, cfg.n_interior_bars + 2)?;
+        if a.binary_head.is_none() {
+            a.continuous_steps = a.train_steps;
+        }
+        let gate = a.binary_gate.get_or_insert_with(|| a.gate.clone());
+        let head = a.binary_head.get_or_insert_with(|| binary_copy(&a.head));
+        validate_network(gate, GATE_WIDTH, cfg.hidden_dim, 1)?;
+        validate_network(head, HEAD_WIDTH, cfg.hidden_dim, 2)?;
         Ok(Self(a))
     }
 }
@@ -64,7 +114,8 @@ impl TryFrom<Artifact> for FrozenPfn {
 #[derive(Debug)]
 pub struct Conditioned<'a> {
     model: &'a Artifact,
-    banks: Vec<BankPosterior>,
+    process: Process,
+    empty: bool,
     scale: ResponseScale,
     grid: Grid,
     dim: usize,
@@ -74,7 +125,7 @@ pub struct Conditioned<'a> {
     gate: Vec<f64>,
 }
 
-fn log_softmax(row: &mut [f64]) -> Result<()> {
+pub(super) fn log_softmax(row: &mut [f64]) -> Result<()> {
     check_values(row)?;
     let max = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     for x in &mut *row {
@@ -121,52 +172,35 @@ impl<'a> Conditioned<'a> {
         }
         bank::check_context(c, s.feature_dim)?;
         let scale = ResponseScale::fit(&c.outcomes, s)?;
-        let candidates = if s.bank_candidates.is_empty() {
-            vec![BankCandidate {
-                prior_weight: 1.,
-                context_features: c.features.clone(),
-                ..BankCandidate::default()
-            }]
-        } else {
-            s.bank_candidates.clone()
-        };
-        let count = candidates.len();
-        // Allocate whole sign pairs. A large bank gets at least one pair per
-        // design, even when the requested pilot budget was smaller.
-        let stride = if cfg.n_states == 1 { 1 } else { 2 };
-        let mut states = cfg.n_states.max(size(count, stride)?);
-        if cfg.mode == PfnMode::Balanced {
-            states = states.next_power_of_two();
-        }
-        size(states, HEAD_WIDTH)?;
-        let pairs = states / stride;
-        let mut banks = Vec::with_capacity(count);
+        let process = Process::fit(c, s, cfg, scale)?;
+        let states = process.designs.iter().map(|d| d.states).sum::<usize>();
         let mut gate_tokens = Vec::with_capacity(states * GATE_WIDTH);
         let mut offsets = Vec::with_capacity(states);
         let mut gate = Vec::with_capacity(states);
-        for (i, candidate) in candidates.into_iter().enumerate() {
-            let n = stride * (pairs / count + usize::from(i < pairs % count));
-            let bank = BankPosterior::fit(c, s, candidate, n, scale)?;
-            for r in 0..n {
-                let (token, offset) = bank.gate(r);
+        for design in &process.designs {
+            for r in 0..design.states {
+                let (token, offset) = process.gate(design, r);
                 gate_tokens.extend(token);
                 offsets.push(offset);
                 if inference {
                     let mut residual = [0.];
-                    if matches!(cfg.mode, PfnMode::Learned | PfnMode::Diagonal) {
-                        model.gate.forward(&token, &mut residual);
+                    if model.trained(grid.binary()) {
+                        model
+                            .networks(grid.binary())
+                            .0
+                            .forward(&token, &mut residual);
                     }
                     gate.push(offset + residual[0]);
                 }
             }
-            banks.push(bank);
         }
         if inference {
             log_softmax(&mut gate)?;
         }
         Ok(Self {
             model,
-            banks,
+            process,
+            empty: c.outcomes.is_empty(),
             scale,
             grid,
             dim: s.feature_dim,
@@ -179,7 +213,7 @@ impl<'a> Conditioned<'a> {
 
     #[must_use]
     pub fn banks(&self) -> &[BankPosterior] {
-        &self.banks
+        &self.process.banks
     }
 
     #[must_use]
@@ -187,76 +221,105 @@ impl<'a> Conditioned<'a> {
         self.scale
     }
 
-    fn query_scales(&self, queries: &[Query]) -> Result<Vec<ResponseScale>> {
-        if !self.latent {
-            return Ok(vec![self.scale; queries.len()]);
+    fn query_scales(&self, forecasts: &[Forecast], m: usize) -> Result<Vec<ResponseScale>> {
+        if self.grid.binary() || self.empty {
+            return Ok(vec![self.scale; m]);
         }
-        let mut bank_logits: Vec<f64> = self
-            .banks
-            .iter()
-            .map(|b| b.log_evidence + b.candidate.prior_weight.ln())
-            .collect();
-        log_softmax(&mut bank_logits)?;
-        let weights = probabilities(&bank_logits);
-        let mut scales = Vec::with_capacity(queries.len());
-        let mut moments = Vec::with_capacity(self.banks.len());
-        for j in 0..queries.len() {
-            moments.clear();
-            let mut shift = 0.;
-            for (bank, &w) in self.banks.iter().zip(&weights) {
-                let (mu, var) = bank.latent_moments(queries, j)?;
-                shift += w * mu;
-                moments.push((w, mu, var));
-            }
-            shift = finite(shift)?;
-            let var = finite(
-                moments
-                    .iter()
-                    .map(|&(w, mu, v)| w * (v + (mu - shift).powi(2)))
-                    .sum(),
-            )?;
-            let (scale, unit_fallback) = if positive(var.sqrt()) {
-                (var.sqrt(), false)
-            } else {
-                (self.scale.scale * 1e-6, true)
-            };
-            if !positive(scale) {
-                return Err(numerical());
-            }
-            scales.push(ResponseScale {
-                shift,
-                scale,
-                unit_fallback,
-            });
-        }
-        Ok(scales)
+        (0..m)
+            .map(|j| {
+                let shift = finite(
+                    forecasts
+                        .iter()
+                        .map(|f| f.part.log_weight.exp() * f.part.mean[j])
+                        .sum(),
+                )?;
+                let var = finite(
+                    forecasts
+                        .iter()
+                        .map(|f| {
+                            f.part.log_weight.exp()
+                                * (f.variance(j) + (f.part.mean[j] - shift).powi(2))
+                        })
+                        .sum(),
+                )?;
+                let scale = if var > 0. {
+                    var.sqrt()
+                } else {
+                    self.scale.scale * 1e-6
+                };
+                if !positive(scale) {
+                    return Err(numerical());
+                }
+                Ok(ResponseScale {
+                    shift,
+                    scale,
+                    unit_fallback: self.scale.unit_fallback || var <= 0.,
+                })
+            })
+            .collect()
     }
 
     fn emissions(&self, queries: &[Query]) -> Result<Emissions> {
         bank::check_queries(queries, self.dim)?;
-        let scales = self.query_scales(queries)?;
-        let n = size(self.offsets.len(), queries.len())?;
+        let queries = self.process.queries(queries);
+        let m = queries.len();
+        let n = size(self.offsets.len(), m)?;
         let k = self.grid.cells();
+        let needs_logits = self.gate.is_empty() || self.model.trained(self.grid.binary());
+        let forecasts = self.process.forecasts(&queries, self.latent)?;
+        let scales = self.query_scales(&forecasts, m)?;
         let mut emission = Emissions {
-            tokens: vec![0.; size(n, HEAD_WIDTH)?],
+            tokens: if needs_logits {
+                vec![0.; size(n, HEAD_WIDTH)?]
+            } else {
+                vec![]
+            },
             logits: vec![0.; size(n, k)?],
             scores: vec![0.; n],
             scales,
+            forecasts,
         };
         let mut first = 0;
-        for bank in &self.banks {
-            for j in 0..queries.len() {
-                let projection =
-                    bank.project(queries, j, self.scale, emission.scales[j], self.latent)?;
-                for r in 0..bank.states {
-                    let (gate, _) = bank.gate(r);
-                    let (token, location) = projection.node(&gate, r);
-                    check_values(&token)?;
-                    let idx = (first + r) * queries.len() + j;
-                    emission.tokens[idx * HEAD_WIDTH..(idx + 1) * HEAD_WIDTH]
-                        .copy_from_slice(&token);
+        for (design, forecast) in self.process.designs.iter().zip(&emission.forecasts) {
+            for j in 0..m {
+                let scale = emission.scales[j];
+                let projection = self.process.project(
+                    design,
+                    forecast,
+                    &queries,
+                    j,
+                    self.scale,
+                    scale,
+                    self.latent,
+                )?;
+                let df = forecast.student.or(forecast.part.df);
+                // The signed shifts use posterior variances. Student CDFs use
+                // scatter, so undo the finite-variance multiplier on innovations.
+                let mut sd = projection.innovation_sd / forecast.part.variance_multiplier().sqrt();
+                if let Some(nu) = forecast.student.filter(|&nu| nu > 2.) {
+                    sd = (sd * sd - 2. * projection.omitted / (nu * scale.scale.powi(2)))
+                        .max(0.)
+                        .sqrt();
+                }
+                let correction = if self.grid.binary() {
+                    projection.logit_correction()
+                } else {
+                    0.
+                };
+                for r in 0..design.states {
+                    let gate =
+                        &self.gate_tokens[(first + r) * GATE_WIDTH..(first + r + 1) * GATE_WIDTH];
+                    let (token, loc) =
+                        projection.node(gate.try_into().map_err(|_| numerical())?, r);
+                    let location = loc + correction;
+                    let idx = (first + r) * m + j;
+                    if needs_logits {
+                        check_values(&token)?;
+                        emission.tokens[idx * HEAD_WIDTH..(idx + 1) * HEAD_WIDTH]
+                            .copy_from_slice(&token);
+                    }
                     let logits = &mut emission.logits[idx * k..(idx + 1) * k];
-                    baseline(&self.grid, location, projection.innovation_sd, logits)?;
+                    baseline(&self.grid, location, sd, df, logits, needs_logits)?;
                     emission.scores[idx] = if self.grid.binary() {
                         nn::sigmoid(location)
                     } else {
@@ -264,9 +327,51 @@ impl<'a> Conditioned<'a> {
                     };
                 }
             }
-            first += bank.states;
+            first += design.states;
         }
         Ok(emission)
+    }
+
+    fn continuous(
+        &self,
+        forecasts: Vec<Forecast>,
+        shifts: &[f64],
+        m: usize,
+    ) -> Result<Option<EllipticalMixture>> {
+        let cfg = &self.model.config;
+        if !cfg.emit_continuous_law
+            || self.grid.binary()
+            || matches!(cfg.mode, PfnMode::Diagonal | PfnMode::Balanced)
+        {
+            return Ok(None);
+        }
+        let mut parts = vec![];
+        let mut adjustments =
+            (cfg.mode == PfnMode::Learned && self.model.continuous_steps > 0).then(Vec::new);
+        let mut first = 0;
+        for (design, forecast) in self.process.designs.iter().zip(forecasts) {
+            let end = first + design.states;
+            let adjustment = adjustments.as_ref().map(|_| {
+                let gate = nn::log_sum_exp(&self.gate[first..end]) - design.log_weight;
+                let displacement = (0..m)
+                    .map(|j| {
+                        (first..end).map(|r| shifts[r * m + j]).sum::<f64>() / design.states as f64
+                    })
+                    .collect::<Vec<_>>();
+                (gate, displacement)
+            });
+            let components = if let Some(nu) = forecast.student {
+                forecast.part.student_noise(nu)?
+            } else {
+                vec![forecast.part]
+            };
+            if let (Some(a), Some(delta)) = (&mut adjustments, adjustment) {
+                a.extend(std::iter::repeat_n(delta, components.len()));
+            }
+            parts.extend(components);
+            first = end;
+        }
+        EllipticalMixture::assemble(parts, self.latent, adjustments).map(Some)
     }
 
     /// # Errors
@@ -276,22 +381,32 @@ impl<'a> Conditioned<'a> {
         let mut data = self.emissions(queries)?;
         let (r, m, k) = (self.gate.len(), queries.len(), self.grid.cells());
         let gate = probabilities(&self.gate);
-        let mut residual = vec![0.; self.model.head.out_dim];
-        for (input, logits) in data
+        let head = self.model.networks(self.grid.binary()).1;
+        let mut residual = vec![0.; head.out_dim];
+        let mut shifts = vec![0.; r * m];
+        for ((input, logits), shift) in data
             .tokens
             .as_chunks::<HEAD_WIDTH>()
             .0
             .iter()
             .zip(data.logits.chunks_exact_mut(k))
+            .zip(&mut shifts)
         {
-            // Fixed row kernel for bitwise invariance under batching and deletion.
-            if matches!(cfg.mode, PfnMode::Learned | PfnMode::Diagonal) {
-                self.model.head.forward(input, &mut residual);
-                for (l, &delta) in logits.iter_mut().zip(&residual) {
-                    *l += delta;
-                }
+            // The first moment of the learned cell tilt gives a query-local
+            // shift. Only trained heads produce tokens at inference.
+            head.forward(input, &mut residual);
+            let mean = |row: &[f64]| -> f64 {
+                row.iter()
+                    .enumerate()
+                    .map(|(i, l)| l.exp() * self.grid.cell(i).mean)
+                    .sum()
+            };
+            *shift = -mean(logits);
+            for (l, &delta) in logits.iter_mut().zip(&residual) {
+                *l += delta;
             }
             log_softmax(logits)?;
+            *shift += mean(logits);
             for l in logits {
                 *l = l.exp();
             }
@@ -348,42 +463,68 @@ impl<'a> Conditioned<'a> {
             grid: self.grid.clone(),
             unit_fallback,
         };
+        let law = self.continuous(data.forecasts, &shifts, m)?;
         Ok(JointPrediction::from_table(table)?
+            .with_process(law)
             .with_events(queries.iter().map(|q| q.event_id).collect()))
     }
 }
 
 struct Emissions {
+    forecasts: Vec<Forecast>,
     tokens: Vec<f64>,
     logits: Vec<f64>,
     scores: Vec<f64>,
     scales: Vec<ResponseScale>,
 }
 
-fn baseline(grid: &Grid, location: f64, sd: f64, logits: &mut [f64]) -> Result<()> {
+pub(super) fn baseline(
+    grid: &Grid,
+    location: f64,
+    sd: f64,
+    df: Option<f64>,
+    row: &mut [f64],
+    as_logits: bool,
+) -> Result<()> {
+    finite(location)?;
     if grid.binary() {
-        logits.copy_from_slice(&[0., location]);
+        if as_logits {
+            row.copy_from_slice(&[0., location]);
+            return log_softmax(row);
+        }
+        row.copy_from_slice(&[nn::sigmoid(-location), nn::sigmoid(location)]);
+    } else if sd == 0. {
+        row.fill(0.);
+        row[grid.grid_edges.partition_point(|&edge| edge <= location)] = 1.;
     } else {
-        // Evaluate positive-side differences as survival differences. The
-        // training floor is separate from the deployed one-ticket minimum.
-        let rate = std::f64::consts::PI / (3f64.sqrt() * sd);
         let mut left = f64::NEG_INFINITY;
-        for (l, right) in logits.iter_mut().zip(
+        let mut previous = 0.;
+        for (mass, right) in row.iter_mut().zip(
             grid.grid_edges
                 .iter()
-                .map(|&x| (x - location) * rate)
+                .map(|x| (x - location) / sd)
                 .chain([f64::INFINITY]),
         ) {
-            let mass = if left > 0. {
-                nn::sigmoid(-left) - nn::sigmoid(-right)
+            let tail = numerics::tail(right, df);
+            let probability = if left >= 0. {
+                previous - tail
+            } else if right <= 0. {
+                tail - previous
             } else {
-                nn::sigmoid(right) - nn::sigmoid(left)
+                1. - previous - tail
             };
-            *l = finite(mass)?.max(1e-12).ln();
+            *mass = finite(probability)?.max(0.);
             left = right;
+            previous = tail;
         }
     }
-    log_softmax(logits)
+    if as_logits {
+        for p in &mut *row {
+            *p = p.max(1e-12).ln();
+        }
+        log_softmax(row)?;
+    }
+    Ok(())
 }
 
 fn balanced(
@@ -480,13 +621,43 @@ pub struct DeFinettiEpistemicPFN(Artifact);
 /// Private workspaces and optimizer moments, deliberately excluded from artifacts.
 #[derive(Clone, Debug)]
 pub struct TrainingState {
+    continuous: Optimizer,
+    binary: Optimizer,
+    dimensions: (usize, usize),
+    step: u64,
+}
+
+#[derive(Clone, Debug)]
+struct Optimizer {
     adam: AdamState,
     gate: ResMlpBatchWorkspace,
     head: ResMlpBatchWorkspace,
     gate_grad: ResMlpGrads,
     head_grad: ResMlpGrads,
-    dimensions: (usize, usize),
-    step: u64,
+}
+
+impl Optimizer {
+    fn new((gate, head): (&ResMlp, &ResMlp)) -> Self {
+        Self {
+            adam: AdamState::new(head.param_count() + gate.param_count()),
+            gate: ResMlpBatchWorkspace::new(),
+            head: ResMlpBatchWorkspace::new(),
+            gate_grad: ResMlpGrads::zeros_like(gate),
+            head_grad: ResMlpGrads::zeros_like(head),
+        }
+    }
+
+    fn update(&mut self, cfg: &PfnConfig, gate: &mut ResMlp, head: &mut ResMlp) -> Result<()> {
+        let sq = finite(self.gate_grad.grad_sq_norm() + self.head_grad.grad_sq_norm())?;
+        let step = self
+            .adam
+            .begin_step(sq, cfg.lr, cfg.weight_decay, cfg.max_grad_norm)
+            .ok_or_else(numerical)?;
+        let mut offset = 0;
+        gate.adam_step(&self.gate_grad, &mut self.adam, &mut offset, step);
+        head.adam_step(&self.head_grad, &mut self.adam, &mut offset, step);
+        dimension(gate.param_count() + head.param_count(), offset)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -538,19 +709,24 @@ impl Batch {
         Ok(())
     }
 
-    fn differentiate(&mut self, model: &Artifact, state: &mut TrainingState) -> Result<f64> {
+    fn differentiate(
+        &mut self,
+        model: &Artifact,
+        state: &mut Optimizer,
+        binary: bool,
+    ) -> Result<f64> {
+        if self.blocks.is_empty() {
+            return Ok(0.);
+        }
+        let (gate_net, head_net) = model.networks(binary);
         let r = self.gate_inputs.len() / GATE_WIDTH;
         let n = self.head_inputs.len() / HEAD_WIDTH;
-        let width = model.head.out_dim;
+        let width = head_net.out_dim;
         size(n, model.config.hidden_dim)?;
         let mut gate = vec![0.; r];
         let mut head = vec![0.; size(n, width)?];
-        model
-            .gate
-            .forward_batch_cached(&self.gate_inputs, r, &mut gate, &mut state.gate);
-        model
-            .head
-            .forward_batch_cached(&self.head_inputs, n, &mut head, &mut state.head);
+        gate_net.forward_batch_cached(&self.gate_inputs, r, &mut gate, &mut state.gate);
+        head_net.forward_batch_cached(&self.head_inputs, n, &mut head, &mut state.head);
         let mut first = 0;
         let mut row = 0;
         let mut total = 0.;
@@ -582,16 +758,8 @@ impl Batch {
             for g in gates {
                 *g *= inv;
             }
-            // The binary head shares the first two outputs. Padded logits have no gradient.
-            emissions.fill(0.);
-            for (grad, out) in block
-                .logits
-                .chunks_exact(block.k)
-                .zip(emissions.chunks_exact_mut(width))
-            {
-                for (x, y) in grad.iter().zip(out) {
-                    *y = x * inv;
-                }
+            for (grad, out) in block.logits.iter().zip(emissions) {
+                *out = *grad * inv;
             }
             first += states;
             row += rows;
@@ -600,7 +768,7 @@ impl Batch {
         state.gate_grad.zero();
         state.head_grad.zero();
         let mut dx = vec![0.; self.head_inputs.len()];
-        model.gate.backward_batch_accum(
+        gate_net.backward_batch_accum(
             &self.gate_inputs,
             &gate,
             r,
@@ -608,7 +776,7 @@ impl Batch {
             &mut state.gate_grad,
             &mut dx[..self.gate_inputs.len()],
         );
-        model.head.backward_batch_accum(
+        head_net.backward_batch_accum(
             &self.head_inputs,
             &head,
             n,
@@ -636,6 +804,9 @@ impl DeFinettiEpistemicPFN {
         Ok(Self(Artifact {
             schema: FROZEN_SCHEMA.into(),
             config,
+            binary_head: Some(binary_copy(&head)),
+            binary_gate: Some(gate.clone()),
+            continuous_steps: 0,
             gate,
             head,
             train_steps: 0,
@@ -647,11 +818,8 @@ impl DeFinettiEpistemicPFN {
     pub fn training_state(&self) -> TrainingState {
         let model = &self.0;
         TrainingState {
-            adam: AdamState::new(model.head.param_count() + model.gate.param_count()),
-            gate: ResMlpBatchWorkspace::new(),
-            head: ResMlpBatchWorkspace::new(),
-            gate_grad: ResMlpGrads::zeros_like(&model.gate),
-            head_grad: ResMlpGrads::zeros_like(&model.head),
+            continuous: Optimizer::new(model.networks(false)),
+            binary: Optimizer::new(model.networks(true)),
             dimensions: (model.head.hidden_dim, model.head.out_dim),
             step: model.train_steps,
         }
@@ -681,24 +849,34 @@ impl DeFinettiEpistemicPFN {
         {
             return Err(invalid("mismatched optimizer state"));
         }
-        let mut batch = Batch::default();
+        let mut continuous = Batch::default();
+        let mut binary = Batch::default();
         for task in tasks {
-            batch.push(model, task)?;
+            if task.spec.response_kind == super::ResponseKind::Bernoulli {
+                binary.push(model, task)?;
+            } else {
+                continuous.push(model, task)?;
+            }
         }
-        let mean_loss = batch.differentiate(model, state)?;
-        let sq = finite(state.gate_grad.grad_sq_norm() + state.head_grad.grad_sq_norm())?;
-        let step = state
-            .adam
-            .begin_step(sq, cfg.lr, cfg.weight_decay, cfg.max_grad_norm)
-            .ok_or_else(numerical)?;
-        let mut offset = 0;
-        model
-            .gate
-            .adam_step(&state.gate_grad, &mut state.adam, &mut offset, step);
-        model
-            .head
-            .adam_step(&state.head_grad, &mut state.adam, &mut offset, step);
-        dimension(model.gate.param_count() + model.head.param_count(), offset)?;
+        let c = continuous.differentiate(model, &mut state.continuous, false)?;
+        let b = binary.differentiate(model, &mut state.binary, true)?;
+        let mean_loss = finite(
+            (c * continuous.blocks.len() as f64 + b * binary.blocks.len() as f64)
+                / tasks.len() as f64,
+        )?;
+        if !continuous.blocks.is_empty() {
+            state
+                .continuous
+                .update(cfg, &mut model.gate, &mut model.head)?;
+            model.continuous_steps += 1;
+        }
+        if !binary.blocks.is_empty() {
+            state.binary.update(
+                cfg,
+                model.binary_gate.as_mut().ok_or_else(numerical)?,
+                model.binary_head.as_mut().ok_or_else(numerical)?,
+            )?;
+        }
         model.train_steps += 1;
         model.train_tasks += tasks.len() as u64;
         state.step = model.train_steps;

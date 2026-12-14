@@ -16,6 +16,7 @@ parallel = ["dep:rayon", "faer/rayon"]
 
 [dependencies]
 faer.workspace = true
+libm = "0.2"
 numenomics-core = { path = "../numenomics-core" }
 numenomics-diag = { path = "../numenomics-diag" }
 rayon = { workspace = true, optional = true }
