@@ -163,8 +163,8 @@ impl StudentTDefensiveProposal {
         let d_f = d as f64;
         let mut sq_mahal = 0.0;
         let mut log_det = 0.0;
-        for j in 0..d {
-            let z = (theta[j] - self.mean[j]) / self.scale[j];
+        for (j, &value) in theta.iter().enumerate() {
+            let z = (value - self.mean[j]) / self.scale[j];
             sq_mahal += z * z;
             log_det += self.scale[j].ln();
         }

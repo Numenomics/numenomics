@@ -17,6 +17,8 @@
 //!   control-variate training + Neyman allocation, coupled prior-free likelihood-ratio head
 //!   $r_\omega(y, \theta)$ (`NRE`) for zero-retrain prior shift, online OOD detection, and
 //!   local active sequential refinement (`TSNPE`).
+//! - [`pfn`]: [`DeFinettiEpistemicPFN`] for joint response prediction, analytic
+//!   bank conditioning, dyadic scoring and finite-event certificates.
 //! - [`calibration`]: Dataset-local [`Lc2stTest`] (`LC2ST`) with exact permutation $p$-values and
 //!   finite-sample [`SplitConformalCalibrator`] with exact order-statistic coverage guarantees,
 //!   proper log score, and credible-set sharpness metrics.
@@ -27,6 +29,10 @@ pub mod adapter;
 pub mod calibration;
 pub mod cap;
 pub(crate) mod nn;
+pub mod pfn;
+// These expressions are frozen at the proof boundary.
+#[allow(clippy::manual_abs_diff, clippy::many_single_char_names)]
+pub(crate) mod pfn_kernels;
 pub mod tailflow;
 
 pub use adapter::{
@@ -43,6 +49,10 @@ pub use cap::{
     BlockCsirResult, CapBlockProposal, CapConfig, CapHeadKind, CapTrainingSummary, DeepSetEncoder,
     RqsCouplingHead, StudentTMixtureHead, block_csir_step, sqrt_alloc_integer_step,
     square_root_allocation_k,
+};
+pub use pfn::{
+    BalancedCoupling, DeFinettiEpistemicPFN, FrozenPfn, JointPrediction, Marginal, PfnCertResult,
+    PfnConfig, PfnMode, TrajectoryCalibrator, balanced_coupling_table, verify_finite_events,
 };
 pub use tailflow::{
     BaseDistribution, CoupledControlVariateEstimate, MultiFidelityConfig, NeymanAllocation,
