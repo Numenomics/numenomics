@@ -2631,6 +2631,10 @@ fn assemble_reparam_result(
 
     let e_bfmi: Vec<f64> = chains.iter().map(|c| compute_e_bfmi(&c.energies)).collect();
     let n_divergent: u64 = chains.iter().map(|c| c.n_divergent).sum();
+    let n_walnuts_reversibility_rejects: u64 = chains
+        .iter()
+        .map(|c| c.n_walnuts_reversibility_rejects)
+        .sum();
 
     let archive = ChainDrawsArchive::new(
         n_draws,
@@ -2657,6 +2661,7 @@ fn assemble_reparam_result(
     let mut notes = vec![
         format!("n_warmup={}", plan.n_warmup),
         format!("n_chains={n_chains}"),
+        format!("n_walnuts_reversibility_rejects={n_walnuts_reversibility_rejects}"),
         format!("reparam_nc_rules={}", diag.n_non_center_rules),
         format!("reparam_ridge_edges={}", diag.n_ridge_edges),
         format!("reparam_aff_active={}", diag.affine_active),

@@ -55,6 +55,10 @@ pub enum SymplecticIntegrator {
     OmelyanMn2,
 }
 
+fn default_walnuts_randomized() -> bool {
+    true
+}
+
 fn default_walnuts_delta_h() -> f64 {
     0.5
 }
@@ -65,6 +69,7 @@ fn default_walnuts_max_halvings() -> u8 {
 
 /// Configuration parameters for Multinomial NUTS.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // Preserve the independent serialized adaptation and WALNUTS switches.
 pub struct NutsConfig {
     /// Target Metropolis acceptance statistic for dual averaging (default `0.8`).
     pub target_accept: f64,
@@ -80,10 +85,13 @@ pub struct NutsConfig {
     /// Cascade uses `FisherGeometricMean`).
     #[serde(default)]
     pub metric_adaptation: MetricAdaptation,
-    /// Enable WALNUTS within-orbit dyadic micro-stepping with exact time-reversibility check
-    /// (default `false` in `NutsConfig::default()`, `true` in `CascadeConfig::default()`).
+    /// Enable WALNUTS within-orbit dyadic micro-stepping (default `false`).
     #[serde(default)]
     pub enable_walnuts_microstep: bool,
+    /// Sample dyadic levels and correct their path probabilities. Set to false for
+    /// the hard threshold and deterministic backward coarsening check.
+    #[serde(default = "default_walnuts_randomized")]
+    pub walnuts_randomized: bool,
     /// Local Hamiltonian energy-error tolerance for WALNUTS micro-stepping (default `0.5`).
     #[serde(default = "default_walnuts_delta_h")]
     pub walnuts_delta_h: f64,
@@ -114,6 +122,7 @@ impl Default for NutsConfig {
             adapt_mass_matrix: true,
             metric_adaptation: MetricAdaptation::WelfordPosition,
             enable_walnuts_microstep: false,
+            walnuts_randomized: default_walnuts_randomized(),
             walnuts_delta_h: default_walnuts_delta_h(),
             walnuts_max_halvings: default_walnuts_max_halvings(),
             integrator: SymplecticIntegrator::Leapfrog,
@@ -152,6 +161,8 @@ pub struct NutsChainOutput {
     pub energies: Vec<f64>,
     /// Count of divergent transitions during post-warmup sampling.
     pub n_divergent: u64,
+    /// Post-warmup transitions stopped by deterministic backward coarsening.
+    pub n_walnuts_reversibility_rejects: u64,
     /// Adapted step size used during production sampling.
     pub final_step_size: f64,
     /// Adapted diagonal inverse mass matrix `M^{-1}`.
@@ -3966,11 +3977,13 @@ struct SubTree {
     grad_minus: Vec<f64>,
     lp_minus: f64,
     h_minus: f64,
+    log_path_minus: f64,
     theta_plus: Vec<f64>,
     p_plus: Vec<f64>,
     grad_plus: Vec<f64>,
     lp_plus: f64,
     h_plus: f64,
+    log_path_plus: f64,
     p_sum: Vec<f64>,
     theta_prop: Vec<f64>,
     lp_prop: f64,
@@ -3993,11 +4006,13 @@ impl SubTree {
             grad_minus: vec![0.0; dim],
             lp_minus: f64::NEG_INFINITY,
             h_minus: f64::INFINITY,
+            log_path_minus: 0.0,
             theta_plus: vec![0.0; dim],
             p_plus: vec![0.0; dim],
             grad_plus: vec![0.0; dim],
             lp_plus: f64::NEG_INFINITY,
             h_plus: f64::INFINITY,
+            log_path_plus: 0.0,
             p_sum: vec![0.0; dim],
             theta_prop: vec![0.0; dim],
             lp_prop: f64::NEG_INFINITY,
@@ -4046,6 +4061,8 @@ struct NutsWorkspace {
     start_grad: Vec<f64>,
     start_lp: f64,
     start_h: f64,
+    start_log_path: f64,
+    n_walnuts_reversibility_rejects: u64,
     cur_sub: SubTree,
     first_stack: Vec<SubTree>,
 }
@@ -4082,6 +4099,8 @@ impl NutsWorkspace {
             start_grad: vec![0.0; dim],
             start_lp: f64::NEG_INFINITY,
             start_h: f64::INFINITY,
+            start_log_path: 0.0,
+            n_walnuts_reversibility_rejects: 0,
             cur_sub: SubTree::new(dim),
             first_stack: (0..max_tree_depth).map(|_| SubTree::new(dim)).collect(),
         }
@@ -4583,10 +4602,11 @@ enum WalnutsStepOutcome {
         lp: f64,
         halvings: u8,
         macro_alpha: Option<f64>,
+        log_ratio: f64,
     },
     /// Rejected by the WALNUTS backward coarser-level reversibility check:
     /// terminates subtree with zero weight (`valid = false`) for exact detailed balance
-    /// and flags `divergent = true` so backward asymmetry aborts are honestly reported.
+    /// and is counted separately from numerical divergences.
     ReversibilityRejected,
     /// Numerical divergence (non-finite state/gradient or outside support).
     Divergent,
@@ -4612,7 +4632,7 @@ pub enum WalnutsProbeOutcome {
     Divergent,
 }
 
-/// Execute a single WALNUTS leapfrog macro-step from `(theta, p)` with step size `h`,
+/// Execute a single deterministic WALNUTS leapfrog macro-step (ignores `walnuts_randomized`) from `(theta, p)` with step size `h`,
 /// returning the exact [`WalnutsProbeOutcome`] (used to verify exact involution/reversibility).
 ///
 /// # Errors
@@ -4639,7 +4659,7 @@ pub fn walnuts_step_probe<E: GradEvaluator>(
     }
 
     let metric = LowRankDiagMetric::diagonal(inv_mass);
-    match walnuts_leapfrog_step(eval, &metric, h, config, &mut ws)? {
+    match walnuts_leapfrog_step(eval, &metric, h, config, None, &mut ws)? {
         WalnutsStepOutcome::Accepted { lp, halvings, .. } => Ok(WalnutsProbeOutcome::Accepted {
             theta: ws.theta_new,
             p: ws.p_new,
@@ -4651,16 +4671,73 @@ pub fn walnuts_step_probe<E: GradEvaluator>(
     }
 }
 
-/// Execute one leapfrog step with optional WALNUTS within-orbit dyadic micro-stepping and
-/// exact time-reversibility check (detailed balance).
-///
-/// Writes the resulting `(theta_new, p_new, grad_new)` into `ws.{theta_new, p_new, grad_new}`.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+/// Cap configured WALNUTS dyadic halving depth at 10 ($2^{10} = 1024$ micro-steps).
+#[inline]
+pub(crate) fn walnuts_cap_halvings(max_halvings: u8) -> u8 {
+    max_halvings.min(10)
+}
+
+/// Number of symplectic micro-steps $2^k$ at WALNUTS dyadic level $k \le 10$.
+#[inline]
+pub(crate) fn walnuts_dyadic_steps(k: u8) -> u32 {
+    1_u32 << k
+}
+
+/// Log probability of continuing past a coarse level. Work in log odds to
+/// retain tiny probabilities even when the acceptance rounds to one.
+fn log_continue(error: f64, tolerance: f64) -> f64 {
+    -log_add_exp(0.0, 6.0 * (tolerance.ln() - error.ln()))
+}
+
+/// Integrate one fixed level from the scratch state, in either time direction.
+/// A failed trial has zero selection probability and leaves the input endpoint intact.
+fn dyadic_trial<E: GradEvaluator>(
+    eval: &mut E,
+    metric: &LowRankDiagMetric,
+    h: f64,
+    k: u8,
+    ws: &mut NutsWorkspace,
+) -> Result<Option<(f64, f64)>, OracleError> {
+    let steps = walnuts_dyadic_steps(k);
+    let dt = h / f64::from(steps);
+    let mut endpoint = None;
+    for _ in 0..steps {
+        let Some(lp) = leapfrog_step_in_place(
+            eval,
+            &ws.walnuts_q,
+            &ws.walnuts_p,
+            &ws.walnuts_g,
+            metric,
+            dt,
+            &mut ws.p_half,
+            &mut ws.vel,
+            &mut ws.walnuts_q_next,
+            &mut ws.walnuts_g_next,
+            &mut ws.walnuts_p_next,
+        )?
+        else {
+            return Ok(None);
+        };
+        let energy = -lp + metric.kinetic_energy(&ws.walnuts_p_next);
+        if !energy.is_finite() {
+            return Ok(None);
+        }
+        endpoint = Some((lp, energy));
+        core::mem::swap(&mut ws.walnuts_q, &mut ws.walnuts_q_next);
+        core::mem::swap(&mut ws.walnuts_p, &mut ws.walnuts_p_next);
+        core::mem::swap(&mut ws.walnuts_g, &mut ws.walnuts_g_next);
+    }
+    Ok(endpoint)
+}
+
+/// Use the deterministic selector when no level RNG is supplied. The selected
+/// level's acceptance cancels by leapfrog reversibility, including the fallback.
 fn walnuts_leapfrog_step<E: GradEvaluator>(
     eval: &mut E,
     metric: &LowRankDiagMetric,
     h: f64,
     config: &NutsConfig,
+    mut level_rng: Option<&mut Substream>,
     ws: &mut NutsWorkspace,
 ) -> Result<WalnutsStepOutcome, OracleError> {
     // Fast path: WALNUTS disabled or k_max == 0 -> single configured symplectic macro-step.
@@ -4684,160 +4761,74 @@ fn walnuts_leapfrog_step<E: GradEvaluator>(
                     lp: lp1,
                     halvings: 0,
                     macro_alpha: None,
+                    log_ratio: 0.0,
                 },
                 None => WalnutsStepOutcome::Divergent,
             },
         );
     }
 
-    let delta_h_tol = config.walnuts_delta_h;
-    let k_max = config.walnuts_max_halvings.min(10);
+    let tolerance = config.walnuts_delta_h;
+    let k_max = walnuts_cap_halvings(config.walnuts_max_halvings);
     let h_start = -ws.start_lp + metric.kinetic_energy(&ws.start_p);
     if !h_start.is_finite() {
         return Ok(WalnutsStepOutcome::Divergent);
     }
-
-    // k = 0: try 1 standard leapfrog step first (zero extra oracle calls on well-behaved regions).
-    let mut k0_alpha = 0.0_f64;
-    if let Some(lp1) = leapfrog_step_in_place(
-        eval,
-        &ws.start_theta,
-        &ws.start_p,
-        &ws.start_grad,
-        metric,
-        h,
-        &mut ws.p_half,
-        &mut ws.vel,
-        &mut ws.theta_new,
-        &mut ws.grad_new,
-        &mut ws.p_new,
-    )? {
-        let h1 = -lp1 + metric.kinetic_energy(&ws.p_new);
-        let err0 = (h1 - h_start).abs();
-        if err0.is_finite() {
-            k0_alpha = (-err0).exp().min(1.0);
-            if err0 <= delta_h_tol {
-                return Ok(WalnutsStepOutcome::Accepted {
-                    lp: lp1,
-                    halvings: 0,
-                    macro_alpha: None,
-                });
-            }
-        }
-    }
-
-    // k = 1..=k_max: dyadic micro-stepping with 2^k steps of size h / 2^k.
-    for k in 1..=k_max {
-        let n_steps = 1_usize << k;
-        let dt = h / (n_steps as f64);
-
+    let mut k0_alpha = 0.0;
+    let mut log_forward = 0.0;
+    for k in 0..=k_max {
+        let u = if k < k_max {
+            level_rng
+                .as_deref_mut()
+                .map(Substream::uniform_f64_half_open)
+        } else {
+            None
+        };
         ws.walnuts_q.copy_from_slice(&ws.start_theta);
         ws.walnuts_p.copy_from_slice(&ws.start_p);
         ws.walnuts_g.copy_from_slice(&ws.start_grad);
-
-        let mut lp_cur = ws.start_lp;
-        let mut h_end = h_start;
-        let mut all_finite = true;
-
-        for _ in 0..n_steps {
-            if let Some(lp_j) = leapfrog_step_in_place(
-                eval,
-                &ws.walnuts_q,
-                &ws.walnuts_p,
-                &ws.walnuts_g,
-                metric,
-                dt,
-                &mut ws.p_half,
-                &mut ws.vel,
-                &mut ws.walnuts_q_next,
-                &mut ws.walnuts_g_next,
-                &mut ws.walnuts_p_next,
-            )? {
-                let h_j = -lp_j + metric.kinetic_energy(&ws.walnuts_p_next);
-                if !h_j.is_finite() {
-                    all_finite = false;
-                    break;
-                }
-                h_end = h_j;
-                lp_cur = lp_j;
-                core::mem::swap(&mut ws.walnuts_q, &mut ws.walnuts_q_next);
-                core::mem::swap(&mut ws.walnuts_p, &mut ws.walnuts_p_next);
-                core::mem::swap(&mut ws.walnuts_g, &mut ws.walnuts_g_next);
-            } else {
-                all_finite = false;
-                break;
-            }
+        let Some((lp, h_end)) = dyadic_trial(eval, metric, h, k, ws)? else {
+            continue;
+        };
+        let error = (h_end - h_start).abs();
+        if k == 0 {
+            k0_alpha = (-error).exp();
         }
+        if let Some(u) = u {
+            if u >= 1.0 / (1.0 + (error / tolerance).powi(6)) {
+                log_forward += log_continue(error, tolerance);
+                continue;
+            }
+        } else if k < k_max && error > tolerance {
+            continue;
+        }
+        core::mem::swap(&mut ws.theta_new, &mut ws.walnuts_q);
+        core::mem::swap(&mut ws.p_new, &mut ws.walnuts_p);
+        core::mem::swap(&mut ws.grad_new, &mut ws.walnuts_g);
 
-        // Consistent endpoint energy-error criterion across k = 0 and k >= 1.
-        // Whenever level k >= 1 is selected (either err_k <= delta_h_tol, or k == k_max fallback),
-        // exact time-reversibility requires that from (q_end, -p_end), integrating forward by +h
-        // at ALL coarser levels j = 0, 1, ..., k - 1 (testing j = 0 first!) MUST violate
-        // delta_h_tol. If ANY j < k would be accepted in reverse, reject for exact symmetry
-        // so that k_rev(q_end, -p_end) == k_fwd(q_start, p_start) identically.
-        let err_k = (h_end - h_start).abs();
-        if all_finite && err_k.is_finite() && (err_k <= delta_h_tol || k == k_max) {
-            // Save accepted forward endpoint into ws.{theta_new, p_new, grad_new} in O(1).
-            core::mem::swap(&mut ws.theta_new, &mut ws.walnuts_q);
-            core::mem::swap(&mut ws.p_new, &mut ws.walnuts_p);
-            core::mem::swap(&mut ws.grad_new, &mut ws.walnuts_g);
-            let lp_end = lp_cur;
-
-            for j in 0..k {
-                let n_coarse = 1_usize << j;
-                let dt_bwd = h / (n_coarse as f64);
-                ws.walnuts_q.copy_from_slice(&ws.theta_new);
-                for (dst, &src) in ws.walnuts_p.iter_mut().zip(ws.p_new.iter()) {
-                    *dst = -src;
-                }
-                ws.walnuts_g.copy_from_slice(&ws.grad_new);
-
-                let mut bwd_h_end = h_end;
-                let mut bwd_all_finite = true;
-                for _ in 0..n_coarse {
-                    if let Some(lp_j) = leapfrog_step_in_place(
-                        eval,
-                        &ws.walnuts_q,
-                        &ws.walnuts_p,
-                        &ws.walnuts_g,
-                        metric,
-                        dt_bwd,
-                        &mut ws.p_half,
-                        &mut ws.vel,
-                        &mut ws.walnuts_q_next,
-                        &mut ws.walnuts_g_next,
-                        &mut ws.walnuts_p_next,
-                    )? {
-                        let h_j = -lp_j + metric.kinetic_energy(&ws.walnuts_p_next);
-                        if !h_j.is_finite() {
-                            bwd_all_finite = false;
-                            break;
-                        }
-                        bwd_h_end = h_j;
-                        core::mem::swap(&mut ws.walnuts_q, &mut ws.walnuts_q_next);
-                        core::mem::swap(&mut ws.walnuts_p, &mut ws.walnuts_p_next);
-                        core::mem::swap(&mut ws.walnuts_g, &mut ws.walnuts_g_next);
-                    } else {
-                        bwd_all_finite = false;
-                        break;
-                    }
-                }
-
-                let bwd_err = (bwd_h_end - h_end).abs();
-                if bwd_all_finite && bwd_err <= delta_h_tol {
-                    // Coarser backward check j < k would have stopped earlier -> reject for exact symmetry.
+        // Only coarser levels need a reverse trial. For k=0 the ratio is
+        // exactly one and the entire step costs one gradient evaluation.
+        let mut log_reverse = 0.0;
+        for j in 0..k {
+            ws.walnuts_q.copy_from_slice(&ws.theta_new);
+            ws.walnuts_p.copy_from_slice(&ws.p_new);
+            ws.walnuts_g.copy_from_slice(&ws.grad_new);
+            if let Some((_, energy)) = dyadic_trial(eval, metric, -h, j, ws)? {
+                let reverse_error = (energy - h_end).abs();
+                if level_rng.is_some() {
+                    log_reverse += log_continue(reverse_error, tolerance);
+                } else if reverse_error <= tolerance {
                     return Ok(WalnutsStepOutcome::ReversibilityRejected);
                 }
             }
-
-            return Ok(WalnutsStepOutcome::Accepted {
-                lp: lp_end,
-                halvings: k,
-                macro_alpha: Some(k0_alpha),
-            });
         }
+        return Ok(WalnutsStepOutcome::Accepted {
+            lp,
+            halvings: k,
+            macro_alpha: (k > 0).then_some(k0_alpha),
+            log_ratio: log_reverse - log_forward,
+        });
     }
-
     Ok(WalnutsStepOutcome::Divergent)
 }
 
@@ -4857,10 +4848,12 @@ fn build_tree<E: GradEvaluator>(
     ws: &mut NutsWorkspace,
 ) -> Result<(), OracleError> {
     if depth == 0 {
-        match walnuts_leapfrog_step(eval, metric, dir * eps, config, ws)? {
+        let level_rng = config.walnuts_randomized.then_some(&mut *rng);
+        match walnuts_leapfrog_step(eval, metric, dir * eps, config, level_rng, ws)? {
             WalnutsStepOutcome::Accepted {
                 lp: lp1,
                 macro_alpha,
+                log_ratio,
                 ..
             } => {
                 let h1 = -lp1 + metric.kinetic_energy(&ws.p_new);
@@ -4872,10 +4865,11 @@ fn build_tree<E: GradEvaluator>(
                 let divergent = !h1.is_finite()
                     || !step_delta_h.is_finite()
                     || step_delta_h.abs() > config.max_delta_h;
+                let next_log_path = ws.start_log_path + log_ratio;
                 let log_w = if divergent {
                     f64::NEG_INFINITY
                 } else {
-                    -delta_h
+                    -delta_h + next_log_path
                 };
                 let alpha = if divergent {
                     0.0
@@ -4898,6 +4892,8 @@ fn build_tree<E: GradEvaluator>(
                 sub.lp_plus = lp1;
                 sub.h_minus = h1;
                 sub.h_plus = h1;
+                sub.log_path_minus = next_log_path;
+                sub.log_path_plus = next_log_path;
                 sub.lp_prop = lp1;
                 sub.energy_prop = h1;
                 sub.min_h = h1;
@@ -4908,10 +4904,10 @@ fn build_tree<E: GradEvaluator>(
                 sub.sum_alpha = alpha;
                 sub.n_alpha = 1;
             }
-            WalnutsStepOutcome::ReversibilityRejected | WalnutsStepOutcome::Divergent => {
-                // Both numerical divergences and WALNUTS backward reversibility rejections
-                // terminate the subtree with zero weight and are counted as divergent so
-                // asymmetry aborts are never silently masked as 0 divergences.
+            failure @ (WalnutsStepOutcome::ReversibilityRejected
+            | WalnutsStepOutcome::Divergent) => {
+                let divergent = matches!(failure, WalnutsStepOutcome::Divergent);
+                ws.n_walnuts_reversibility_rejects += u64::from(!divergent);
                 let sub = &mut ws.cur_sub;
                 sub.theta_minus.copy_from_slice(&ws.start_theta);
                 sub.p_minus.copy_from_slice(&ws.start_p);
@@ -4931,7 +4927,7 @@ fn build_tree<E: GradEvaluator>(
                 sub.max_h = f64::NEG_INFINITY;
                 sub.log_sum_weight = f64::NEG_INFINITY;
                 sub.valid = false;
-                sub.divergent = true;
+                sub.divergent = divergent;
                 sub.sum_alpha = 0.0;
                 sub.n_alpha = 1;
             }
@@ -4954,12 +4950,14 @@ fn build_tree<E: GradEvaluator>(
             ws.start_grad.copy_from_slice(&first.grad_minus);
             ws.start_lp = first.lp_minus;
             ws.start_h = first.h_minus;
+            ws.start_log_path = first.log_path_minus;
         } else {
             ws.start_theta.copy_from_slice(&first.theta_plus);
             ws.start_p.copy_from_slice(&first.p_plus);
             ws.start_grad.copy_from_slice(&first.grad_plus);
             ws.start_lp = first.lp_plus;
             ws.start_h = first.h_plus;
+            ws.start_log_path = first.log_path_plus;
         }
     }
 
@@ -5021,12 +5019,14 @@ fn build_tree<E: GradEvaluator>(
         core::mem::swap(&mut second.grad_plus, &mut first.grad_plus);
         second.lp_plus = first.lp_plus;
         second.h_plus = first.h_plus;
+        second.log_path_plus = first.log_path_plus;
     } else {
         core::mem::swap(&mut second.theta_minus, &mut first.theta_minus);
         core::mem::swap(&mut second.p_minus, &mut first.p_minus);
         core::mem::swap(&mut second.grad_minus, &mut first.grad_minus);
         second.lp_minus = first.lp_minus;
         second.h_minus = first.h_minus;
+        second.log_path_minus = first.log_path_minus;
     }
 
     second.log_sum_weight = combined_log_w;
@@ -5069,6 +5069,8 @@ fn nuts_transition<E: GradEvaluator>(
     ws.h_plus = h0;
     ws.p_sum.copy_from_slice(&ws.p0);
 
+    let mut main_log_path_minus = 0.0;
+    let mut main_log_path_plus = 0.0;
     let mut min_h = h0;
     let mut max_h = h0;
     let mut log_sum_w = 0.0_f64; // log(exp(H0 - H0)) = 0.0
@@ -5096,12 +5098,14 @@ fn nuts_transition<E: GradEvaluator>(
             ws.start_grad.copy_from_slice(&ws.grad_minus);
             ws.start_lp = ws.lp_minus;
             ws.start_h = ws.h_minus;
+            ws.start_log_path = main_log_path_minus;
         } else {
             ws.start_theta.copy_from_slice(&ws.theta_plus);
             ws.start_p.copy_from_slice(&ws.p_plus);
             ws.start_grad.copy_from_slice(&ws.grad_plus);
             ws.start_lp = ws.lp_plus;
             ws.start_h = ws.h_plus;
+            ws.start_log_path = main_log_path_plus;
         }
 
         build_tree(eval, metric, dir, depth, eps, h0, config, rng, ws)?;
@@ -5176,12 +5180,14 @@ fn nuts_transition<E: GradEvaluator>(
             core::mem::swap(&mut ws.grad_minus, &mut ws.cur_sub.grad_minus);
             ws.lp_minus = ws.cur_sub.lp_minus;
             ws.h_minus = ws.cur_sub.h_minus;
+            main_log_path_minus = ws.cur_sub.log_path_minus;
         } else {
             core::mem::swap(&mut ws.theta_plus, &mut ws.cur_sub.theta_plus);
             core::mem::swap(&mut ws.p_plus, &mut ws.cur_sub.p_plus);
             core::mem::swap(&mut ws.grad_plus, &mut ws.cur_sub.grad_plus);
             ws.lp_plus = ws.cur_sub.lp_plus;
             ws.h_plus = ws.cur_sub.h_plus;
+            main_log_path_plus = ws.cur_sub.log_path_plus;
         }
 
         min_h = merged_min_h;
@@ -5791,6 +5797,7 @@ where
     let mut draws = Vec::with_capacity(n_draws * dim);
     let mut energies = Vec::with_capacity(n_draws);
     let mut n_divergent = 0_u64;
+    ws.n_walnuts_reversibility_rejects = 0;
 
     for step in 0..n_draws {
         let mut step_rng = Substream::from_phase_key(prod_key, chain_id, step as u64);
@@ -5823,6 +5830,7 @@ where
         draws,
         energies,
         n_divergent,
+        n_walnuts_reversibility_rejects: ws.n_walnuts_reversibility_rejects,
         final_step_size: final_eps,
         inv_mass_diag: metric.inv_mass_diag,
     })
@@ -6149,12 +6157,14 @@ where
     let mut draws = Vec::with_capacity(n_draws * dim);
     let mut energies = Vec::with_capacity(n_draws);
     let mut n_divergent = 0_u64;
+    ws.n_walnuts_reversibility_rejects = 0;
 
     for step in 0..n_draws {
         if poll_stop() {
             break;
         }
         let mut step_rng = Substream::from_phase_key(prod_key, chain_id, step as u64);
+        let prev_rejects = ws.n_walnuts_reversibility_rejects;
         let (_accept_stat, divergent, energy) = nuts_transition(
             eval,
             &mut theta,
@@ -6167,6 +6177,7 @@ where
             &mut ws,
         )?;
         if poll_stop() {
+            ws.n_walnuts_reversibility_rejects = prev_rejects;
             break;
         }
         if divergent {
@@ -6184,6 +6195,7 @@ where
         draws,
         energies,
         n_divergent,
+        n_walnuts_reversibility_rejects: ws.n_walnuts_reversibility_rejects,
         final_step_size: final_eps,
         inv_mass_diag: metric.inv_mass_diag,
     })
@@ -7037,6 +7049,7 @@ where
     let mut draws = Vec::with_capacity(n_draws * dim);
     let mut energies = Vec::with_capacity(n_draws);
     let mut n_divergent = 0_u64;
+    state.ws.n_walnuts_reversibility_rejects = 0;
 
     for step in 0..n_draws {
         let mut step_rng = Substream::from_phase_key(prod_key, state.chain_id, step as u64);
@@ -7076,6 +7089,7 @@ where
         draws,
         energies,
         n_divergent,
+        n_walnuts_reversibility_rejects: state.ws.n_walnuts_reversibility_rejects,
         final_step_size: final_eps,
         inv_mass_diag: metric.inv_mass_diag.clone(),
     })
@@ -7212,6 +7226,10 @@ pub fn assemble_nuts_result(
 
     let e_bfmi: Vec<f64> = chains.iter().map(|c| compute_e_bfmi(&c.energies)).collect();
     let n_divergent: u64 = chains.iter().map(|c| c.n_divergent).sum();
+    let n_walnuts_reversibility_rejects: u64 = chains
+        .iter()
+        .map(|c| c.n_walnuts_reversibility_rejects)
+        .sum();
 
     let archive = ChainDrawsArchive::new(
         n_draws,
@@ -7238,6 +7256,7 @@ pub fn assemble_nuts_result(
     let notes = vec![
         format!("n_warmup={}", plan.n_warmup),
         format!("n_chains={n_chains}"),
+        format!("n_walnuts_reversibility_rejects={n_walnuts_reversibility_rejects}"),
         format!(
             "final_step_sizes={:?}",
             chains.iter().map(|c| c.final_step_size).collect::<Vec<_>>()
@@ -8640,15 +8659,166 @@ mod tests {
     }
 
     #[test]
-    fn walnuts_reversibility_rejected_marks_subtree_divergent() {
+    fn walnuts_level_zero_cost_and_zero_reverse_mass() {
+        let mut eval = EquicorrelatedGaussian::new(1, 0.0);
+        let metric = LowRankDiagMetric::diagonal(&[1.0]);
+        let cfg = NutsConfig {
+            enable_walnuts_microstep: true,
+            walnuts_max_halvings: 1,
+            walnuts_delta_h: 1e-4,
+            ..NutsConfig::default()
+        };
+        let mut ws = NutsWorkspace::new(1, 1);
+        let mut rng = Substream::new(42, PhaseDomain::Production, 0, 0);
+        ws.start_lp = 0.0;
+        ws.start_h = 0.0;
+        ws.start_log_path = -2.0;
+        build_tree(
+            &mut eval, &metric, 1.0, 0, 0.1, 0.0, &cfg, &mut rng, &mut ws,
+        )
+        .unwrap();
+        assert_eq!(eval.eval_count, 1);
+        assert_eq!(ws.cur_sub.log_sum_weight, -2.0);
+
+        // At h=2 the coarse step has error 7.5. Two half steps give (-2,0),
+        // whose reverse coarse step has exactly zero energy error.
+        ws.start_theta[0] = 1.0;
+        ws.start_grad[0] = -1.0;
+        ws.start_p[0] = -1.5;
+        ws.start_lp = -0.5;
+        ws.start_h = 1.625;
+        build_tree(
+            &mut eval, &metric, 1.0, 0, 2.0, 1.625, &cfg, &mut rng, &mut ws,
+        )
+        .unwrap();
+        assert_eq!(eval.eval_count, 1 + 1 + 2 + 1);
+        assert_eq!(ws.cur_sub.log_sum_weight, f64::NEG_INFINITY);
+        assert!(ws.cur_sub.valid && !ws.cur_sub.divergent);
+        assert_eq!(ws.n_walnuts_reversibility_rejects, 0);
+    }
+
+    #[test]
+    fn walnuts_refined_leaf_inherits_path_and_corrects_both_directions() {
+        let metric = LowRankDiagMetric::diagonal(&[1.0]);
+        let mut eval = DiagGaussian { prec: vec![1.0] };
+        let cfg = NutsConfig {
+            enable_walnuts_microstep: true,
+            walnuts_max_halvings: 1,
+            walnuts_delta_h: 0.25,
+            ..NutsConfig::default()
+        };
+        // At h=2, (1,-1) advances to (-1.5,-0.25) via two half steps.
+        // The rejected forward and reverse coarse trials have errors 4 and 7/8.
+        let continuation = |e: f64| 1.0 - 1.0 / (1.0 + (e / cfg.walnuts_delta_h).powi(6));
+        let ratio = (continuation(0.875) / continuation(4.0)).ln();
+        for dir in [-1.0, 1.0] {
+            let mut rng = Substream::new(1710, PhaseDomain::Production, 0, 0);
+            let mut ws = NutsWorkspace::new(1, 1);
+            ws.start_theta[0] = 1.0;
+            ws.start_grad[0] = -1.0;
+            ws.start_p[0] = -dir;
+            ws.start_lp = -0.5;
+            ws.start_h = 1.0;
+            ws.start_log_path = -0.75;
+            build_tree(
+                &mut eval, &metric, dir, 0, 2.0, 1.0, &cfg, &mut rng, &mut ws,
+            )
+            .unwrap();
+            let sub = &ws.cur_sub;
+            assert!(sub.valid && !sub.divergent);
+            assert!((sub.log_path_minus - (-0.75 + ratio)).abs() < 1e-12);
+            assert_eq!(sub.log_path_minus, sub.log_path_plus);
+            assert!((sub.log_sum_weight - (-0.15625 - 0.75 + ratio)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn randomized_walnuts_quartic_moments_at_large_step() {
+        // For exp(-x^4/4), E[x²] = 2 Γ(3/4)/Γ(1/4) and E[x⁴] = 1.
+        struct Quartic;
+        impl DensityEvaluator for Quartic {
+            fn dim(&self) -> usize {
+                1
+            }
+            fn log_density(&mut self, x: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+                Ok(EvalOutcome::Finite(-0.25 * x[0].powi(4)))
+            }
+        }
+        impl GradEvaluator for Quartic {
+            fn log_density_grad(
+                &mut self,
+                x: &[f64],
+                g: &mut [f64],
+            ) -> Result<EvalOutcome<f64>, OracleError> {
+                g[0] = -x[0].powi(3);
+                self.log_density(x)
+            }
+        }
+
+        let cfg = NutsConfig {
+            enable_walnuts_microstep: true,
+            walnuts_delta_h: 0.2,
+            walnuts_max_halvings: 6,
+            max_tree_depth: 5,
+            ..NutsConfig::default()
+        };
+        let metric = LowRankDiagMetric::diagonal(&[1.0]);
+        let eps = 1.15;
+        let mut flags = 0_usize;
+        let out = run_nuts_chain_with_pretrained_metric(
+            &mut Quartic,
+            &[0.0],
+            metric,
+            eps,
+            0,
+            100_000,
+            &cfg,
+            1710,
+            0,
+            |prod, div| flags += usize::from(prod && div),
+        )
+        .unwrap();
+        assert_eq!(flags, 0);
+        assert_eq!(out.n_divergent, 0);
+        assert_eq!(out.n_walnuts_reversibility_rejects, 0);
+        let xs = &out.draws[1000..];
+        let moment = |p| xs.iter().map(|x| x.powi(p)).sum::<f64>() / xs.len() as f64;
+        assert!(moment(1).abs() < 0.025);
+        assert!((moment(2) - 0.675_978_24).abs() < 0.025);
+        assert!((moment(4) - 1.0).abs() < 0.06);
+
+        // Replay independent single steps from these draws to verify that this
+        // test actually exercises the reverse probabilities at refined levels.
+        let mut rng = Substream::new(1710, PhaseDomain::Pilot, 0, 0);
+        let metric = LowRankDiagMetric::diagonal(&[1.0]);
+        let mut ws = NutsWorkspace::new(1, 1);
+        let mut refined = 0;
+        for &x in &xs[..1000] {
+            ws.start_theta[0] = x;
+            ws.start_grad[0] = -x.powi(3);
+            ws.start_lp = -0.25 * x.powi(4);
+            ws.start_p[0] = rng.normal_f64();
+            let step =
+                walnuts_leapfrog_step(&mut Quartic, &metric, eps, &cfg, Some(&mut rng), &mut ws)
+                    .unwrap();
+            if matches!(step, WalnutsStepOutcome::Accepted { halvings: 1.., .. }) {
+                refined += 1;
+            }
+        }
+        assert!(refined > 200, "only {refined} refined steps");
+    }
+
+    #[test]
+    fn walnuts_reversibility_rejection_stops_subtree_without_divergence() {
         // Exact counterexample: 1D N(0, 1), q = 5.0, p = -1.0, eps = 3.75, walnuts_delta_h = 4.0.
         // Forward selects k = 2, backward accepts j = 0 -> ReversibilityRejected.
-        // build_tree MUST honestly mark the subtree both invalid and divergent!
         let mut eval = DiagGaussian { prec: vec![1.0] };
         let metric = LowRankDiagMetric::diagonal(&[1.0]);
         let cfg = NutsConfig {
             max_tree_depth: 1,
             enable_walnuts_microstep: true,
+            walnuts_randomized: false,
             walnuts_delta_h: 4.0,
             walnuts_max_halvings: 4,
             ..NutsConfig::default()
@@ -8672,9 +8842,33 @@ mod tests {
             !ws.cur_sub.valid,
             "ReversibilityRejected must mark valid=false"
         );
+        assert!(!ws.cur_sub.divergent);
+        assert_eq!(ws.n_walnuts_reversibility_rejects, 1);
+
+        let oracle = numenomics_core::golden::StandardNormal::new(1);
+        let desc = numenomics_core::oracle::LocalOracle::descriptor(&oracle);
+        let plan = InferencePlan::nuts(2, 10, 4, 7);
+        let mk_chain = |rejects| NutsChainOutput {
+            draws: vec![0.0, 0.2, -0.1, 0.3],
+            energies: vec![0.5, 0.6, 0.4, 0.7],
+            n_divergent: 0,
+            n_walnuts_reversibility_rejects: rejects,
+            final_step_size: 0.5,
+            inv_mass_diag: vec![1.0],
+        };
+        let assembled = assemble_nuts_result(
+            &desc,
+            &ExecutionDevice::cpu(),
+            &plan,
+            &[mk_chain(2), mk_chain(3)],
+        )
+        .unwrap();
         assert!(
-            ws.cur_sub.divergent,
-            "ReversibilityRejected must mark divergent=true so asymmetry aborts are never masked"
+            assembled
+                .provenance()
+                .notes
+                .iter()
+                .any(|n| n == "n_walnuts_reversibility_rejects=5")
         );
     }
 

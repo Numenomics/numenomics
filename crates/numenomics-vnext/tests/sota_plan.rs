@@ -918,6 +918,43 @@ fn squiggle_rejects_cgtt_across_50_seeds() {
 }
 
 #[test]
+fn planar_routing_distinguishes_repeated_folds_from_a_single_bend() {
+    use numenomics_vnext::sota::{EvalBudget, PlanKernel, Stopwatch, fit_sota_plan};
+
+    let folded = fd_target(|x| {
+        -0.5 * (x[0] / 2.2).powi(2) - 0.5 * ((x[1] - 1.4 * (1.5 * x[0]).sin()) / 0.32).powi(2)
+    });
+    let bend = fd_target(|x| {
+        -0.5 * (x[0] / 1.6).powi(2) - 0.5 * ((x[1] - 0.45 * (x[0].powi(2) - 1.0)) / 0.35).powi(2)
+    });
+    for seed in [42, 1, 7, 123, 2026] {
+        let cfg = SotaRunConfig {
+            max_evals: 120_000,
+            n_chains: 2,
+            seed,
+            ..SotaRunConfig::default()
+        };
+        for (target, expected) in [
+            (&folded as &dyn Target, SotaKernel::MultiChartBridge),
+            (&bend as &dyn Target, SotaKernel::WalnutsNuts),
+        ] {
+            let budget = EvalBudget::new(cfg.max_evals as u64);
+            let plan = fit_sota_plan(target, &cfg, &budget, &Stopwatch::start());
+            assert_eq!(
+                plan.diagnostics.kernel,
+                Some(expected),
+                "seed {seed}: {:?}",
+                plan.diagnostics
+            );
+            assert!(budget.used() as f64 <= cfg.max_evals as f64 * cfg.warmup_frac);
+            if let PlanKernel::Nuts { config, .. } = plan.kernel {
+                assert!(config.enable_walnuts_microstep && config.walnuts_randomized);
+            }
+        }
+    }
+}
+
+#[test]
 fn connected_2d_donut_ring_is_not_fragmented_into_bridge() {
     let target = fd_target(|x| -0.5 * ((x[0].hypot(x[1]) - 2.5) / 0.30).powi(2));
     let out = run_sota(&target, &planar_config());
