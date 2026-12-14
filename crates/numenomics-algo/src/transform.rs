@@ -70,6 +70,9 @@ pub const STAGE_BASIN: u32 = 14;
 /// Injective on the domain `stage_tag < 2^12` (`0..4096`, upper 12 bits) and
 /// `local_id < 2^20` (`0..1_048_576`, lower 20 bits). Asserts these bounds to
 /// prevent silent counter-lane aliasing.
+///
+/// # Panics
+/// Panics if `stage_tag >= 4096` or `local_id >= 1_048_576`.
 #[inline]
 #[must_use]
 pub const fn stage_chain_id(stage_tag: u32, local_id: u32) -> u32 {
@@ -6485,7 +6488,11 @@ fn run_basin_audit<E: GradEvaluator>(
 ///
 /// # Errors
 /// Returns [`OracleError`] if the oracle fails fatally or no finite point can be located.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::missing_panics_doc,
+    clippy::too_many_lines
+)]
 pub fn build_frozen_transform<E: GradEvaluator>(
     eval_inner: &mut E,
     _desc: &OracleDescriptor,

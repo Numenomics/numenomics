@@ -50,7 +50,9 @@ impl FrozenDplrHarmonic {
     ) -> Result<Self, VNextError> {
         let d = center.len();
         if !(a > 0.0) || !a.is_finite() {
-            return Err(VNextError::InvalidInput(format!("harmonic floor a = {a} must be > 0")));
+            return Err(VNextError::InvalidInput(format!(
+                "harmonic floor a = {a} must be > 0"
+            )));
         }
         if v_cols.len() != lambda.len() || v_cols.iter().any(|v| v.len() != d) {
             return Err(VNextError::InvalidInput("harmonic low-rank shapes".into()));
@@ -117,7 +119,11 @@ impl FrozenDplrHarmonic {
     /// `U_0(z) = 1/2 (z - c)^T A (z - c)`.
     pub fn quadratic_potential(&self, z: &[f64]) -> f64 {
         let dz: Vec<f64> = z.iter().zip(&self.center).map(|(a, b)| a - b).collect();
-        0.5 * dz.iter().zip(self.apply_a(&dz)).map(|(a, b)| a * b).sum::<f64>()
+        0.5 * dz
+            .iter()
+            .zip(self.apply_a(&dz))
+            .map(|(a, b)| a * b)
+            .sum::<f64>()
     }
 
     /// Harmonic Hamiltonian `H_0(z, p) = 1/2 ||p||^2 + U_0(z)`.
@@ -160,7 +166,12 @@ impl FrozenDplrHarmonic {
             dz[i] = c0 * q + s0 / self.omega0 * m;
             p[i] = -self.omega0 * s0 * q + c0 * m;
         }
-        for ((v, w), (al, pm)) in self.v_cols.iter().zip(&self.omega).zip(alpha.iter().zip(&pi)) {
+        for ((v, w), (al, pm)) in self
+            .v_cols
+            .iter()
+            .zip(&self.omega)
+            .zip(alpha.iter().zip(&pi))
+        {
             let (s, c) = (w * h).sin_cos();
             let al2 = c * al + s / w * pm;
             let pm2 = -w * s * al + c * pm;
@@ -261,7 +272,9 @@ impl AntitheticWindowKernel {
     /// [`VNextError::InvalidInput`] unless `0 <= eta < 1`.
     pub fn new(eta: f64) -> Result<Self, VNextError> {
         if !(0.0..1.0).contains(&eta) {
-            return Err(VNextError::InvalidInput(format!("eta = {eta} must lie in [0, 1)")));
+            return Err(VNextError::InvalidInput(format!(
+                "eta = {eta} must lie in [0, 1)"
+            )));
         }
         Ok(Self { eta })
     }
@@ -432,13 +445,19 @@ impl<'t> RowMhmcSampler<'t> {
         integrator: RowIntegrator,
     ) -> Result<Self, VNextError> {
         if config.window_len < 2 {
-            return Err(VNextError::InvalidInput("ROW-MHMC window length must be >= 2".into()));
+            return Err(VNextError::InvalidInput(
+                "ROW-MHMC window length must be >= 2".into(),
+            ));
         }
         if !(config.step_size > 0.0) || !config.step_size.is_finite() {
-            return Err(VNextError::InvalidInput("ROW-MHMC step size must be > 0".into()));
+            return Err(VNextError::InvalidInput(
+                "ROW-MHMC step size must be > 0".into(),
+            ));
         }
         if !(0.0..1.0).contains(&config.step_jitter) {
-            return Err(VNextError::InvalidInput("ROW-MHMC jitter must lie in [0, 1)".into()));
+            return Err(VNextError::InvalidInput(
+                "ROW-MHMC jitter must lie in [0, 1)".into(),
+            ));
         }
         if let RowIntegrator::SplitHarmonic(m) = &integrator
             && m.dim() != target.dim()
@@ -506,7 +525,13 @@ impl<'t> RowMhmcSampler<'t> {
         let w = AntitheticWindowKernel::boltzmann_weights(&energies);
         let positions: Vec<Vec<f64>> = qs
             .iter()
-            .map(|q| if q.is_empty() { vec![0.0; d] } else { q.clone() })
+            .map(|q| {
+                if q.is_empty() {
+                    vec![0.0; d]
+                } else {
+                    q.clone()
+                }
+            })
             .collect();
         let u = AntitheticWindowKernel::features(&positions, &w);
         let row = self.kernel.row(&w, &u, i0);
@@ -555,8 +580,13 @@ impl<'t> RowMhmcSampler<'t> {
             .ok_or_else(|| VNextError::InvalidInput("ROW-MHMC init outside support".into()))?;
         let mut out = Vec::with_capacity(n_steps);
         for t in 0..n_steps {
-            let mut rng =
-                sampling::stream(seed, PhaseDomain::Production, lane, StreamTag::Kernel, t as u64);
+            let mut rng = sampling::stream(
+                seed,
+                PhaseDomain::Production,
+                lane,
+                StreamTag::Kernel,
+                t as u64,
+            );
             self.transition(&mut state, &mut rng);
             out.push(state.q.clone());
         }

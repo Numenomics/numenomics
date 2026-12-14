@@ -1199,7 +1199,16 @@ fn run_chees(
         let before = counter.total();
         let soa = match backend {
             Some(b) if use_backend => {
-                let r = soa_batch(b, &pot, target, &mut chains, &folds, nb, cfg.seed ^ it, rb_map);
+                let r = soa_batch(
+                    b,
+                    &pot,
+                    target,
+                    &mut chains,
+                    &folds,
+                    nb,
+                    cfg.seed ^ it,
+                    rb_map,
+                );
                 if r.is_none() {
                     use_backend = false;
                 }

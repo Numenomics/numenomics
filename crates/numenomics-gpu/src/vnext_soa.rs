@@ -191,8 +191,8 @@ impl SoaParticleBuffer {
         let mut row = vec![0.0; d];
         for p in 0..n {
             buf.read_row_f64(p, &mut row)?;
-            for coord in 0..d {
-                soa.data[coord * soa.stride + p] = row[coord];
+            for (coord, &val) in row.iter().enumerate() {
+                soa.data[coord * soa.stride + p] = val;
             }
         }
         Ok(soa)
@@ -210,8 +210,8 @@ impl SoaParticleBuffer {
             BatchedDeviceBuffer::new(device, self.n_particles, self.dim, BufferDtype::Fp64)?;
         let mut row = vec![0.0; self.dim];
         for p in 0..self.n_particles {
-            for coord in 0..self.dim {
-                row[coord] = self.data[coord * self.stride + p];
+            for (coord, slot) in row.iter_mut().enumerate() {
+                *slot = self.data[coord * self.stride + p];
             }
             out.write_row_f64(p, &row)?;
         }
@@ -3835,9 +3835,11 @@ impl<T: SoaTarget + ?Sized> BatchedSoaTarget for ScalarAsBatchedTarget<'_, T> {
         let mut sub_grad =
             SoaParticleBuffer::new(d, n_active, q.warp_align()).expect("valid SoA shape");
         for coord in 0..d {
-            sub.coord_slice_mut(coord).copy_from_slice(&q.coord_slice(coord)[..n_active]);
+            sub.coord_slice_mut(coord)
+                .copy_from_slice(&q.coord_slice(coord)[..n_active]);
         }
-        self.0.eval_soa(&sub, &mut logp_out[..n_active], &mut sub_grad);
+        self.0
+            .eval_soa(&sub, &mut logp_out[..n_active], &mut sub_grad);
         for coord in 0..d {
             grad_out.coord_slice_mut(coord)[..n_active]
                 .copy_from_slice(sub_grad.coord_slice(coord));
@@ -3925,7 +3927,10 @@ pub struct RowMhmcSoaOutput {
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    clippy::needless_range_loop,
+    clippy::too_many_lines
 )]
 pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
     target: &T,
@@ -3946,7 +3951,7 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
             "window_len must be >= 2".to_owned(),
         ));
     }
-    if !(cfg.step_size > 0.0) || !cfg.step_size.is_finite() {
+    if cfg.step_size <= 0.0 || !cfg.step_size.is_finite() {
         return Err(GpuError::InvalidLaunchShape(
             "step_size must be finite and > 0".to_owned(),
         ));
@@ -3968,7 +3973,7 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
         if cfg
             .inv_mass_diag
             .iter()
-            .any(|&im| !(im > 0.0) || !im.is_finite())
+            .any(|&im| im <= 0.0 || !im.is_finite())
         {
             return Err(GpuError::InvalidLaunchShape(
                 "inv_mass_diag entries must be finite and > 0".to_owned(),
@@ -3991,9 +3996,15 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
     target.eval_grad_batch_soa(q, c_count, &mut lp_cur, &mut grad_cur);
     let mut batch_eval_calls: u64 = 1;
 
-    let mut window_q: Vec<SoaParticleBuffer> = (0..l).map(|_| SoaParticleBuffer::new(d, c_count, align)).collect::<Result<_, _>>()?;
-    let mut window_p: Vec<SoaParticleBuffer> = (0..l).map(|_| SoaParticleBuffer::new(d, c_count, align)).collect::<Result<_, _>>()?;
-    let mut window_grad: Vec<SoaParticleBuffer> = (0..l).map(|_| SoaParticleBuffer::new(d, c_count, align)).collect::<Result<_, _>>()?;
+    let mut window_q: Vec<SoaParticleBuffer> = (0..l)
+        .map(|_| SoaParticleBuffer::new(d, c_count, align))
+        .collect::<Result<_, _>>()?;
+    let mut window_p: Vec<SoaParticleBuffer> = (0..l)
+        .map(|_| SoaParticleBuffer::new(d, c_count, align))
+        .collect::<Result<_, _>>()?;
+    let mut window_grad: Vec<SoaParticleBuffer> = (0..l)
+        .map(|_| SoaParticleBuffer::new(d, c_count, align))
+        .collect::<Result<_, _>>()?;
     let mut cur_q = SoaParticleBuffer::new(d, c_count, align)?;
     let mut cur_p = SoaParticleBuffer::new(d, c_count, align)?;
     let mut cur_grad = SoaParticleBuffer::new(d, c_count, align)?;
@@ -4003,11 +4014,15 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
     let mut grad0_buf = SoaParticleBuffer::new(d, c_count, align)?;
 
     let kinetic = |buf: &SoaParticleBuffer, c: usize| -> f64 {
-        (0..d).map(|coord| 0.5 * inv_mass[coord] * buf.get(coord, c).powi(2)).sum()
+        (0..d)
+            .map(|coord| 0.5 * inv_mass[coord] * buf.get(coord, c).powi(2))
+            .sum()
     };
 
     let phase_key = Philox4x32::derive_phase_key(cfg.seed, PhaseDomain::Production);
-    let mut chains: Vec<Vec<Vec<f64>>> = (0..c_count).map(|_| Vec::with_capacity(cfg.n_steps)).collect();
+    let mut chains: Vec<Vec<Vec<f64>>> = (0..c_count)
+        .map(|_| Vec::with_capacity(cfg.n_steps))
+        .collect();
     let mut total_moves: u64 = 0;
 
     for step in 0..cfg.n_steps {
@@ -4029,7 +4044,9 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
 
         // Snapshot the origin state; window slot `origins[c]` holds it per chain.
         q0_buf.raw_slice_mut().copy_from_slice(q.raw_slice());
-        grad0_buf.raw_slice_mut().copy_from_slice(grad_cur.raw_slice());
+        grad0_buf
+            .raw_slice_mut()
+            .copy_from_slice(grad_cur.raw_slice());
         let mut energies = vec![f64::INFINITY; l * c_count];
         let mut lp_win = vec![f64::NEG_INFINITY; l * c_count];
         for c in 0..c_count {
@@ -4048,7 +4065,9 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
         // Lockstep cursor, seeded at the origin state.
         cur_q.raw_slice_mut().copy_from_slice(q0_buf.raw_slice());
         cur_p.raw_slice_mut().copy_from_slice(p0_buf.raw_slice());
-        cur_grad.raw_slice_mut().copy_from_slice(grad0_buf.raw_slice());
+        cur_grad
+            .raw_slice_mut()
+            .copy_from_slice(grad0_buf.raw_slice());
         let mut fwd_alive = vec![true; c_count];
         let mut bwd_alive = vec![true; c_count];
         let mut lp_tmp = vec![0.0; c_count];
@@ -4203,7 +4222,11 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
                     }
                 }
             }
-            if selected != i0 {
+            if selected == i0 {
+                for coord in 0..d {
+                    p.set(coord, c, p0_buf.get(coord, c));
+                }
+            } else {
                 total_moves += 1;
                 for coord in 0..d {
                     q.set(coord, c, window_q[selected].get(coord, c));
@@ -4211,10 +4234,6 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
                     p.set(coord, c, window_p[selected].get(coord, c));
                 }
                 lp_cur[c] = lp_win[selected * c_count + c];
-            } else {
-                for coord in 0..d {
-                    p.set(coord, c, p0_buf.get(coord, c));
-                }
             }
         }
 
@@ -4226,13 +4245,23 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
     let denom = (c_count * cfg.n_steps) as f64;
     Ok(RowMhmcSoaOutput {
         chains,
-        move_rate: if denom > 0.0 { total_moves as f64 / denom } else { 0.0 },
+        move_rate: if denom > 0.0 {
+            total_moves as f64 / denom
+        } else {
+            0.0
+        },
         batch_eval_calls,
     })
 }
 
 #[cfg(test)]
 mod row_mhmc_soa_tests {
+    #![allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::many_single_char_names,
+        clippy::needless_range_loop
+    )]
     use super::*;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
@@ -4259,7 +4288,8 @@ mod row_mhmc_soa_tests {
             if n_active != q.n_particles() {
                 self.bad_n_active.fetch_add(1, AtomicOrdering::Relaxed);
             }
-            self.inner.eval_grad_batch_soa(q, n_active, logp_out, grad_out);
+            self.inner
+                .eval_grad_batch_soa(q, n_active, logp_out, grad_out);
         }
     }
 
@@ -4275,7 +4305,11 @@ mod row_mhmc_soa_tests {
         for p in 0..c {
             let mut rng = Substream::new(9, PhaseDomain::Production, p as u32, 0);
             for coord in 0..4 {
-                q.set(coord, p, mean[coord] + 0.1 * var[coord].sqrt() * rng.normal_f64());
+                q.set(
+                    coord,
+                    p,
+                    mean[coord] + 0.1 * var[coord].sqrt() * rng.normal_f64(),
+                );
             }
         }
         (target, mean, var)
@@ -4312,7 +4346,11 @@ mod row_mhmc_soa_tests {
         assert_eq!(counting.bad_n_active.load(AtomicOrdering::Relaxed), 0);
         assert_eq!(out.chains.len(), 32);
         assert!(out.chains.iter().all(|ch| ch.len() == cfg.n_steps));
-        assert!(out.move_rate > 0.0 && out.move_rate <= 1.0, "move_rate {}", out.move_rate);
+        assert!(
+            out.move_rate > 0.0 && out.move_rate <= 1.0,
+            "move_rate {}",
+            out.move_rate
+        );
     }
 
     #[test]
@@ -4336,7 +4374,10 @@ mod row_mhmc_soa_tests {
             step_offset: 0,
         };
         let out = run_row_mhmc_soa_batched(&batched, &mut q, &mut p, &cfg).expect("row mhmc soa");
-        assert_eq!(out.batch_eval_calls, 1 + (cfg.n_steps * (cfg.window_len - 1)) as u64);
+        assert_eq!(
+            out.batch_eval_calls,
+            1 + (cfg.n_steps * (cfg.window_len - 1)) as u64
+        );
         let burn = 200;
         for coord in 0..4 {
             let draws: Vec<f64> = out
@@ -4380,13 +4421,18 @@ mod row_mhmc_soa_tests {
             let mut row = vec![0.0; 4];
             q.read_particle(p, &mut row).expect("row");
             let expected_lp: f64 = target.log_norm()
-                - 0.5 * row
-                    .iter()
-                    .zip(&target.inv_var)
-                    .zip(&target.mean)
-                    .map(|((x, iv), mu)| iv * (x - mu).powi(2))
-                    .sum::<f64>();
-            assert!((lp[p] - expected_lp).abs() < 1e-12, "lp[{p}] {} vs {expected_lp}", lp[p]);
+                - 0.5
+                    * row
+                        .iter()
+                        .zip(&target.inv_var)
+                        .zip(&target.mean)
+                        .map(|((x, iv), mu)| iv * (x - mu).powi(2))
+                        .sum::<f64>();
+            assert!(
+                (lp[p] - expected_lp).abs() < 1e-12,
+                "lp[{p}] {} vs {expected_lp}",
+                lp[p]
+            );
             for coord in 0..4 {
                 let expected_g = -target.inv_var[coord] * (row[coord] - target.mean[coord]);
                 assert!((grad.get(coord, p) - expected_g).abs() < 1e-12);
@@ -4425,7 +4471,10 @@ mod row_mhmc_soa_tests {
                 &batched,
                 &mut q,
                 &mut p,
-                &RowMhmcSoaConfig { window_len: 1, ..base.clone() },
+                &RowMhmcSoaConfig {
+                    window_len: 1,
+                    ..base.clone()
+                },
             )
             .is_err()
         );
@@ -4435,7 +4484,10 @@ mod row_mhmc_soa_tests {
                 &batched,
                 &mut q,
                 &mut p,
-                &RowMhmcSoaConfig { eta: 1.0, ..base.clone() },
+                &RowMhmcSoaConfig {
+                    eta: 1.0,
+                    ..base.clone()
+                },
             )
             .is_err()
         );
@@ -4445,7 +4497,10 @@ mod row_mhmc_soa_tests {
                 &batched,
                 &mut q,
                 &mut p,
-                &RowMhmcSoaConfig { step_size: 0.0, ..base.clone() },
+                &RowMhmcSoaConfig {
+                    step_size: 0.0,
+                    ..base.clone()
+                },
             )
             .is_err()
         );
@@ -4455,7 +4510,10 @@ mod row_mhmc_soa_tests {
                 &batched,
                 &mut q,
                 &mut p,
-                &RowMhmcSoaConfig { inv_mass_diag: vec![1.0; 3], ..base }
+                &RowMhmcSoaConfig {
+                    inv_mass_diag: vec![1.0; 3],
+                    ..base
+                }
             )
             .is_err()
         );

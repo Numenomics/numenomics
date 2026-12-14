@@ -8,10 +8,15 @@
 //! * equivariance: `||P_hat(R) - R^T P_hat(I) R||_F < 1e-9`.
 
 #![allow(
+    unknown_lints,
+    clippy::cast_lossless,
     clippy::cast_precision_loss,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::manual_midpoint,
     clippy::needless_range_loop,
     clippy::many_single_char_names,
-    clippy::float_cmp
+    clippy::float_cmp,
+    clippy::type_complexity
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -58,12 +63,16 @@ fn identity(d: usize) -> Vec<f64> {
 
 /// `R z`.
 fn mul(r: &[f64], d: usize, z: &[f64]) -> Vec<f64> {
-    (0..d).map(|i| (0..d).map(|j| r[i * d + j] * z[j]).sum()).collect()
+    (0..d)
+        .map(|i| (0..d).map(|j| r[i * d + j] * z[j]).sum())
+        .collect()
 }
 
 /// `R^T x`.
 fn mul_t(r: &[f64], d: usize, x: &[f64]) -> Vec<f64> {
-    (0..d).map(|j| (0..d).map(|i| r[i * d + j] * x[i]).sum()).collect()
+    (0..d)
+        .map(|j| (0..d).map(|i| r[i * d + j] * x[i]).sum())
+        .collect()
 }
 
 /// `R^T P R`.
@@ -84,7 +93,11 @@ fn conj(r: &[f64], d: usize, p: &[f64]) -> Vec<f64> {
 }
 
 fn frob_diff(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>().sqrt()
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum::<f64>()
+        .sqrt()
 }
 
 fn coordinate_projector(d: usize, idx: &[usize]) -> Vec<f64> {
@@ -229,7 +242,10 @@ fn discover_rotated(
     let target = rotated(d, r.to_vec(), f);
     let z0 = mul_t(r, d, x0);
     // Exercise the rank-four search explicitly beyond the planner's default cap.
-    let cfg = DiscoveryConfig { max_rank: Some(d / 2), ..DiscoveryConfig::default() };
+    let cfg = DiscoveryConfig {
+        max_rank: Some(d / 2),
+        ..DiscoveryConfig::default()
+    };
     let rep = discover_conditional_subspace(&target, &z0, &cfg).expect("discovery");
     assert!(rep.commuting_residual <= cfg.exact_tol, "{rep:?}");
     let p_true = conj(r, d, &coordinate_projector(d, truth));
@@ -242,7 +258,11 @@ fn discover_rotated(
     let (back, lad) = rep.map.forward_latent(&rep.map.inverse_latent(&z0));
     let scale = 1.0 + z0.iter().map(|v| v * v).sum::<f64>().sqrt();
     assert!(lad.is_finite());
-    assert!(frob_diff(&back, &z0) < 1e-10 * scale, "round trip {}", frob_diff(&back, &z0));
+    assert!(
+        frob_diff(&back, &z0) < 1e-10 * scale,
+        "round trip {}",
+        frob_diff(&back, &z0)
+    );
     (rep.rank, rep.driver_projector, err, rep.certified)
 }
 
@@ -285,22 +305,34 @@ fn two_rotated_funnels_certify_both_drivers() {
     let rotation = random_orthogonal(20, 7);
     let (rank, _, err, certified) = discover_rotated(20, &rotation, funnels, &x0, &[0, 10]);
     assert_eq!(rank, 2);
-    assert!(certified && err < 1e-6, "certified={certified}, projector error={err}");
+    assert!(
+        certified && err < 1e-6,
+        "certified={certified}, projector error={err}"
+    );
 }
 
 #[test]
 fn glmm_rotated_recover_rank_one_and_are_equivariant() {
     let d = 7;
     let rm = random_orthogonal(d, 11);
-    for (counts, f) in [(false, binomial_logit as fn(&[f64], &mut [f64]) -> f64), (true, poisson_log)] {
+    for (counts, f) in [
+        (false, binomial_logit as fn(&[f64], &mut [f64]) -> f64),
+        (true, poisson_log),
+    ] {
         let x0 = glmm_x0(counts);
         let (r0, p0, e0, c0) = discover_rotated(d, &identity(d), f, &x0, &[0]);
         let (r1, p1, e1, c1) = discover_rotated(d, &rm, f, &x0, &[0]);
         assert_eq!((r0, r1), (1, 1), "counts = {counts}");
-        assert!(e0 < 0.15 && e1 < 0.15, "counts = {counts}: errors {e0} {e1}");
+        assert!(
+            e0 < 0.15 && e1 < 0.15,
+            "counts = {counts}: errors {e0} {e1}"
+        );
         // Independent conditional GLMM coordinates commute, but the likelihood
         // changes their scores away from the standard Gaussian law.
-        assert!(!c0 && !c1, "counts = {counts}: non-Gaussian fibers certified");
+        assert!(
+            !c0 && !c1,
+            "counts = {counts}: non-Gaussian fibers certified"
+        );
         let eq = frob_diff(&p1, &conj(&rm, d, &p0));
         eprintln!("glmm counts={counts} equivariance {eq:.3e}");
         assert!(eq < 1e-9, "counts = {counts}: equivariance defect {eq}");
@@ -312,7 +344,10 @@ fn aniso_gaussian(
     d: usize,
     seed: u64,
 ) -> (
-    FnTarget<impl Fn(&[f64]) -> f64 + Send + Sync, impl Fn(&[f64], &mut [f64]) -> f64 + Send + Sync>,
+    FnTarget<
+        impl Fn(&[f64]) -> f64 + Send + Sync,
+        impl Fn(&[f64], &mut [f64]) -> f64 + Send + Sync,
+    >,
     Vec<f64>,
 ) {
     let rm = random_orthogonal(d, seed);
