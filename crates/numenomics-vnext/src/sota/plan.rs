@@ -9,8 +9,8 @@
 //!    Stage-0 gate declines constant-Hessian (Gaussian) targets in `<= 32` gradients (`r = 0`);
 //!    hierarchies with a driver subspace get a [`MultiDriverCgtt`] (`r >= 1`) after a
 //!    held-out residual and forward/inverse round-trip check, and the target is pulled back through [`CgttTarget`].
-//! 3. **Routing** — separated basins (a barrier above 3 nats on both the mode and mean
-//!    graphs), distinct nested scales, or heavy tails (HZ-PSIS `k_hat > 0.45` confirmed
+//! 3. **Routing** — separated modes, repeatedly folded planar ridges,
+//!    distinct nested scales, or heavy tails (HZ-PSIS `k_hat > 0.45` confirmed
 //!    by radial decay) select the [`MultiChartResidualBridge`] (defensive chart
 //!    weight `>= 1 / (2 (B + 1))`, [`RadialF2`](crate::sota::RadialF2) tails, DEO ladder sized
 //!    to the sampling budget); a constant Hessian selects `ROW-MHMC` with Newton–Cholesky
@@ -274,6 +274,9 @@ pub struct SotaDiagnostics {
     pub thin: usize,
     /// Production divergences.
     pub n_divergent: u64,
+    /// Production transitions stopped by deterministic WALNUTS backward coarsening.
+    #[serde(default)]
+    pub n_walnuts_reversibility_rejects: u64,
     /// Evaluations spent in warmup.
     pub warmup_evals: u64,
     /// Evaluations spent sampling.
@@ -1090,6 +1093,7 @@ fn components(n: usize, edges: &[(usize, usize)], skip: Option<usize>) -> Vec<us
 fn connect_ridge(
     guard: &BudgetedTarget<'_>,
     points: &[&[f64]],
+    barrier: f64,
     connected: &mut Vec<(usize, usize)>,
 ) {
     let n = points.len();
@@ -1128,7 +1132,7 @@ fn connect_ridge(
                 .collect();
             worst = worst.min(guard.log_density(&x));
         }
-        lp[i].min(lp[j]) - worst <= 3.0
+        lp[i].min(lp[j]) - worst <= barrier
     };
     for (k, &(i, j)) in tree.iter().enumerate() {
         if traversable(i, j) {
@@ -1138,49 +1142,116 @@ fn connect_ridge(
             if let Some(&(_, a, b)) = edges
                 .iter()
                 .find(|&&(_, a, b)| (a, b) != (i, j) && labels[a] != labels[b])
+                && traversable(a, b)
             {
-                if traversable(a, b) {
-                    connected.push((a, b));
-                }
+                connected.push((a, b));
             }
         }
     }
 }
 
+#[inline]
+fn fold_inside_step(inside: bool, below_low: bool, above_high: bool) -> bool {
+    if below_low {
+        false
+    } else if !inside && above_high {
+        true
+    } else {
+        inside
+    }
+}
+
+#[inline]
+fn fold_peaks_step(peaks: usize, inside: bool, below_low: bool, above_high: bool) -> usize {
+    if !below_low && !inside && above_high {
+        peaks + 1
+    } else {
+        peaks
+    }
+}
+
+#[inline]
+fn separation_allowance(n: usize, planar: bool) -> u64 {
+    (n + 14 * (n - 1)) as u64 * if planar { 1 } else { 2 }
+}
+
+/// A straight slice can cross a banana or a ring twice. Three high-density
+/// intervals separated by deep troughs indicate repeated folds or aliases,
+/// even if all the optimizer paths climb to the same maximum. Use the same
+/// origin and scale as the antithetic Pathfinder starts, within the warmup cap.
+fn repeated_planar_folds(ctx: &Ctx<'_>, r: &MultipathReference) -> bool {
+    const LINES: i32 = 8;
+    const HALF: i32 = 64;
+    let cost = (LINES * (2 * HALF + 1) + 1) as u64;
+    if ctx.d() != 2 || ctx.warm_left() < 4 * cost {
+        return false;
+    }
+    let guard = ctx.warm_guard(cost);
+    let anchor = guard.log_density(&r.basins[0].mode);
+    if !anchor.is_finite() {
+        return false;
+    }
+    for line in 0..LINES {
+        let angle = core::f64::consts::PI * f64::from(line) / f64::from(LINES);
+        let (s, c) = angle.sin_cos();
+        let mut peaks = 0;
+        let mut inside = false;
+        for i in -HALF..=HALF {
+            let t = 4.0 * f64::from(i) / f64::from(HALF);
+            let lp = guard.log_density(&[t * c, t * s]);
+            if guard.exhausted() {
+                return false;
+            }
+            // Hysteresis prevents noise near a single contour from splitting it.
+            let below_low = lp < anchor - 6.0;
+            let above_high = lp >= anchor - 3.0;
+            peaks = fold_peaks_step(peaks, inside, below_low, above_high);
+            inside = fold_inside_step(inside, below_low, above_high);
+            if peaks == 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn basins_are_separated(ctx: &Ctx<'_>, r: &MultipathReference, diag: &SotaDiagnostics) -> bool {
-    let effective: Vec<_> = r
+    // In the plane the optimizer endpoints can expose a saddle that the
+    // Gaussian means straddle. Keep low-weight certified wells in that graph.
+    let planar = ctx.d() == 2;
+    let basins: Vec<_> = r
         .basins
         .iter()
         .zip(&diag.basin_weights)
-        .filter(|&(_, &w)| w >= EFFECTIVE_WEIGHT)
+        .filter(|&(b, &w)| w >= EFFECTIVE_WEIGHT || (planar && b.laplace.is_some()))
         .map(|(b, _)| b)
-        .take(12)
+        .take(if planar { r.basins.len() } else { 12 })
         .collect();
-    let n = effective.len();
+    let n = basins.len();
     if n < 2 {
         return false;
     }
-    let allowance = (2 * n + 28 * (n - 1)) as u64;
+    let allowance = separation_allowance(n, planar);
     if ctx.warm_left() < allowance + 64 {
         return false;
     }
     let guard = ctx.warm_guard(allowance);
     let mut connected = Vec::new();
-    for modes in [true, false] {
-        let points: Vec<&[f64]> = effective
-            .iter()
-            .map(|b| {
-                if modes {
-                    b.mode.as_slice()
-                } else {
-                    b.q.mean.as_slice()
-                }
-            })
-            .collect();
-        connect_ridge(&guard, &points, &mut connected);
+    let modes: Vec<_> = basins.iter().map(|b| b.mode.as_slice()).collect();
+    // Lattices can consist of many wells with individually modest barriers.
+    let lattice = planar && basins.iter().filter(|b| b.laplace.is_some()).count() >= 3;
+    connect_ridge(
+        &guard,
+        &modes,
+        if lattice { 1.5 } else { 3.0 },
+        &mut connected,
+    );
+    if !planar {
+        // On higher-dimensional funnels, optimizer paths down the neck can
+        // look disconnected even though the fitted means trace a single ridge.
+        let means: Vec<_> = basins.iter().map(|b| b.q.mean.as_slice()).collect();
+        connect_ridge(&guard, &means, 3.0, &mut connected);
     }
-    // A cut must be blocked in both representations. Equivalently, the union
-    // of low-barrier edges must still have more than one component.
     let labels = components(n, &connected, None);
     !guard.exhausted() && labels.iter().any(|&l| l != labels[0])
 }
@@ -1190,11 +1261,20 @@ fn has_multiscale_basins(r: &MultipathReference, weights: &[f64]) -> bool {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     for (b, &w) in r.basins.iter().zip(weights) {
-        if w >= EFFECTIVE_WEIGHT {
-            // Compare log standard deviations. chol_log_det returns log det(LLᵀ).
+        if w >= EFFECTIVE_WEIGHT || (d == 2 && b.laplace.is_some() && w >= 0.001) {
+            // Different paths to the same mode can have very different ELBO-optimal
+            // scales. Require a gap between the intervals spanned by the path and
+            // Laplace log standard deviations, so a curved ridge counts only once.
             let scale = b.q.log_det_half() / d as f64;
-            lo = lo.min(scale);
-            hi = hi.max(scale);
+            let local = if d == 2 {
+                b.laplace
+                    .as_ref()
+                    .map_or(scale, |q| q.log_det_half() / d as f64)
+            } else {
+                scale
+            };
+            lo = lo.min(scale.max(local));
+            hi = hi.max(scale.min(local));
         }
     }
     hi - lo > 1.5
@@ -1579,12 +1659,10 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
         |q| (q.mean.clone(), q.chol.clone()),
     );
     let scale: Vec<f64> = (0..d).map(|i| q_sd(&chol, d, i)).collect();
-    // Effective basins only route to the bridge when they are separated modes; ridge
-    // fragments (no chord barrier) still get CGTT discovery at the dominant basin.
-    let mut multimodal = diag.n_basins_effective >= 2
-        && reference
-            .as_ref()
-            .is_some_and(|r| basins_are_separated(ctx, r, diag));
+    // ELBO mass is a proposal diagnostic, not a veto on geometric evidence.
+    let mut multimodal = reference
+        .as_ref()
+        .is_some_and(|r| basins_are_separated(ctx, r, diag));
 
     let disc_x0: &[f64] = reference
         .as_ref()
@@ -1725,15 +1803,29 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
             }
         }
     }
+    // Avoid the slice probes on a certified Gaussian or a ridge already
+    // straightened by CGTT. A fold can exist even with just one optimum.
+    let folded = !multimodal
+        && rank == 0
+        && constant_hessian != Some(true)
+        && reference
+            .as_ref()
+            .is_some_and(|r| repeated_planar_folds(ctx, r));
+    multimodal |= folded;
     let multiscale = !multimodal
         && rank == 0
-        && diag.n_basins_effective >= 2
         && reference
             .as_ref()
             .is_some_and(|r| has_multiscale_basins(r, &diag.basin_weights));
     if !multimodal && !multiscale && rank == 0 && constant_hessian != Some(true) {
         if let Some(q) = dominant.as_ref() {
-            let n = 96usize;
+            // A short PSIS pilot can miss the tail of a planar Student-t.
+            // Double it when the same warmup reserve still fits.
+            let n = if d == 2 && ctx.warm_left() > 3 * 192 {
+                192
+            } else {
+                96
+            };
             if ctx.warm_left() > 3 * n as u64 {
                 diag.psis_k_hat = psis_k_hat(ctx, q, n);
                 diag.heavy_tailed =
@@ -1779,7 +1871,7 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
         if let Some(r) = reference.as_ref() {
             let k0 = ctx.budget.used();
             let t0 = ctx.clock.elapsed();
-            match fit_bridge(ctx, r, multimodal, diag) {
+            match fit_bridge(ctx, r, folded, diag) {
                 Ok(k) => {
                     diag.kernel_warmup_evals = ctx.budget.used().saturating_sub(k0);
                     diag.kernel_warmup_seconds = (ctx.clock.elapsed() - t0).max(0.0);
@@ -1826,7 +1918,9 @@ fn fit(ctx: &Ctx<'_>, diag: &mut SotaDiagnostics) -> SotaPlan {
                 }
             }
             let sum = weights.iter().sum::<f64>();
-            weights.iter_mut().for_each(|w| *w /= sum);
+            for w in &mut weights {
+                *w /= sum;
+            }
             let (mean, mut cov) = basin_moments(r, &weights);
             if d > 64 && !exact_whitened {
                 let diag_sd: Vec<f64> = (0..d)
@@ -2164,6 +2258,7 @@ fn walnuts_config() -> NutsConfig {
         max_tree_depth: 9,
         enable_walnuts_microstep: true,
         walnuts_always_in_production: true,
+        walnuts_randomized: true,
         ..NutsConfig::default()
     }
 }
@@ -2172,11 +2267,12 @@ struct NutsSegmentOut {
     draws: Vec<Vec<f64>>,
     final_step_size: f64,
     n_divergent: u64,
+    n_walnuts_reversibility_rejects: u64,
     completed_retune_steps: usize,
 }
 
 /// One NUTS segment from `init`: stops immediately on `guard.exhausted()` so aborted
-/// transitions never poison dual averaging, divergence counts, or production draws.
+/// transitions never poison dual averaging, divergence/rejection counts, or production draws.
 fn nuts_segment(
     lt: &dyn Target,
     guard: &BudgetedTarget<'_>,
@@ -2216,6 +2312,7 @@ fn nuts_segment(
                 draws,
                 final_step_size: out.final_step_size,
                 n_divergent: out.n_divergent,
+                n_walnuts_reversibility_rejects: out.n_walnuts_reversibility_rejects,
                 completed_retune_steps,
             }
         }
@@ -2223,6 +2320,7 @@ fn nuts_segment(
             draws: Vec::new(),
             final_step_size: eps,
             n_divergent: 0,
+            n_walnuts_reversibility_rejects: 0,
             completed_retune_steps: 0,
         },
     }
@@ -2406,7 +2504,7 @@ fn deo_edge_tries(completed_rounds: usize, start_parity: usize, edge: usize) -> 
 fn fit_bridge(
     ctx: &Ctx<'_>,
     reference: &MultipathReference,
-    multimodal: bool,
+    folded: bool,
     diag: &mut SotaDiagnostics,
 ) -> Result<PlanKernel, String> {
     let d = ctx.d();
@@ -2423,7 +2521,14 @@ fn fit_bridge(
         },
     )
     .map_err(|e| e.to_string())?;
-    let charts = built.charts().to_vec();
+    let mut charts = built.charts().to_vec();
+    if folded && diag.n_basins_effective < 3 {
+        // The slice found at least three crossings. Inflating just one or two
+        // narrow local fits can still miss a whole arm. Use the slice probe's
+        // origin and unit scale for the defensive chart, keeping its radial tail.
+        charts[0] = BridgeChart::new(vec![0.0; d], identity_chol(d), charts[0].radial())
+            .map_err(|e| e.to_string())?;
+    }
     let weights = built.weights();
     diag.bridge_weights.clone_from(&weights);
     diag.bridge_radial_charts = charts.iter().filter(|c| c.radial().is_some()).count();
@@ -2433,11 +2538,7 @@ fn fit_bridge(
     let n = ctx.cfg.draws_per_chain.max(2) as f64;
     let sampling = ctx.budget.cap().saturating_sub(ctx.warm_stop) as f64;
     let row = RowMhmcConfig {
-        window_len: if diag.heavy_tailed && !multimodal {
-            6
-        } else {
-            4
-        },
+        window_len: if diag.heavy_tailed { 6 } else { 4 },
         step_size: 0.75 / (d as f64).powf(0.25),
         step_jitter: 0.45,
         eta: 0.5,
@@ -2449,11 +2550,7 @@ fn fit_bridge(
         n_within: 1,
         n_jumps: 1,
     };
-    let m_max = if diag.heavy_tailed && !multimodal {
-        3
-    } else {
-        6
-    };
+    let m_max = if diag.heavy_tailed { 3 } else { 6 };
     for m in (2..=m_max).rev() {
         let betas: Vec<f64> = (0..m).map(|i| i as f64 / (m - 1) as f64).collect();
         let trial = BridgeRunConfig {
@@ -2475,7 +2572,8 @@ fn fit_bridge(
     diag.bridge_betas.clone_from(&config.betas);
     let cost_per_round = bridge_round_cost(&config);
 
-    // Burn-in from exact reference draws.
+    // Reference draws in latent space depend only on weights and dimension.
+    // Burn-in and production both use the same frozen charts above.
     let per_chain = ctx.warm_left() / ctx.chains() as u64;
     let burn = ((per_chain as f64 / cost_per_round) as usize).min(40) & !1;
     let mut states: Vec<Vec<BridgeState>> = ctx.map_chains(|k| {
@@ -2650,9 +2748,11 @@ pub fn certify_uncensored_coupled_burnin(
 // Sampling phase.
 // ------------------------------------------------------------------------------------------
 
+#[derive(Default)]
 struct ChainRun {
     draws: Vec<Vec<f64>>,
     n_divergent: u64,
+    n_walnuts_reversibility_rejects: u64,
     swap_accept: Vec<f64>,
     jump_accept: f64,
     within_move: f64,
@@ -2735,11 +2835,7 @@ fn sample_plan(
                 }
                 ChainRun {
                     draws,
-                    n_divergent: 0,
-                    swap_accept: Vec::new(),
-                    jump_accept: 0.0,
-                    within_move: 0.0,
-                    charts: Vec::new(),
+                    ..ChainRun::default()
                 }
             })
         }
@@ -2768,6 +2864,7 @@ fn sample_plan(
                 let mut draws = Vec::with_capacity(n);
                 let mut last = plan.inits[k].clone();
                 let mut div = 0u64;
+                let mut rejects = 0u64;
                 let mut chunk_idx = 0u64;
                 let mut seen = 0usize;
                 while draws.len() < n && !guard.exhausted() {
@@ -2790,6 +2887,7 @@ fn sample_plan(
                         break;
                     }
                     div += seg.n_divergent;
+                    rejects += seg.n_walnuts_reversibility_rejects;
                     last = seg.draws.last().cloned().unwrap_or(last);
                     for r in &seg.draws {
                         seen += 1;
@@ -2801,10 +2899,8 @@ fn sample_plan(
                 ChainRun {
                     draws,
                     n_divergent: div,
-                    swap_accept: Vec::new(),
-                    jump_accept: 0.0,
-                    within_move: 0.0,
-                    charts: Vec::new(),
+                    n_walnuts_reversibility_rejects: rejects,
+                    ..ChainRun::default()
                 }
             })
         }
@@ -2882,7 +2978,6 @@ fn sample_plan(
                 let nr = total_rounds.max(1) as f64;
                 ChainRun {
                     draws,
-                    n_divergent: 0,
                     swap_accept: swap_acc_sum
                         .iter()
                         .zip(&swap_try_sum)
@@ -2891,6 +2986,7 @@ fn sample_plan(
                     jump_accept: jump_sum / nr,
                     within_move: within_sum / nr,
                     charts: kept_charts,
+                    ..ChainRun::default()
                 }
             })
         }
@@ -3071,6 +3167,8 @@ fn run_fitted(
     diag.total_evals = budget.used();
     diag.total_seconds = clock.elapsed();
     diag.n_divergent = runs.iter().map(|r| r.n_divergent).sum();
+    diag.n_walnuts_reversibility_rejects =
+        runs.iter().map(|r| r.n_walnuts_reversibility_rejects).sum();
     if let PlanKernel::Bridge { charts, .. } = &plan.kernel {
         let m = runs.first().map_or(0, |r| r.swap_accept.len());
         diag.bridge_swap_accept = (0..m)

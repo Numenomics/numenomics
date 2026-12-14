@@ -2906,6 +2906,7 @@ pub fn run_delayed_acceptance_chain<E: GradEvaluator>(
         draws: theta_draws,
         energies,
         n_divergent: 0,
+        n_walnuts_reversibility_rejects: 0,
         final_step_size: final_angle,
         inv_mass_diag: vec![1.0; dim],
     };
@@ -3126,6 +3127,7 @@ where
         draws: theta_draws,
         energies,
         n_divergent: 0,
+        n_walnuts_reversibility_rejects: 0,
         final_step_size: final_angle,
         inv_mass_diag: vec![1.0; dim],
     };
@@ -3652,6 +3654,7 @@ fn run_suwa_todo_pool_chain_with_progress<E: GradEvaluator>(
         draws: theta_draws,
         energies,
         n_divergent: 0,
+        n_walnuts_reversibility_rejects: 0,
         final_step_size: 1.0,
         inv_mass_diag: vec![1.0; dim],
     };
@@ -3848,6 +3851,7 @@ fn map_z_chain_to_theta(
         draws: theta_draws,
         energies: z_chain.energies,
         n_divergent: z_chain.n_divergent,
+        n_walnuts_reversibility_rejects: z_chain.n_walnuts_reversibility_rejects,
         final_step_size: z_chain.final_step_size,
         inv_mass_diag: z_chain.inv_mass_diag,
     };
@@ -4869,6 +4873,7 @@ fn run_flattened_mams_chain_with_imh<E: GradEvaluator>(
         draws: theta_draws,
         energies: log_densities.iter().map(|&lp| -lp).collect(),
         n_divergent,
+        n_walnuts_reversibility_rejects: 0,
         final_step_size,
         inv_mass_diag: scales.iter().map(|&s| s * s).collect(),
     };
@@ -6102,6 +6107,10 @@ fn assemble_cascade_chain_outcome(
 
     let e_bfmi: Vec<f64> = chains.iter().map(|c| compute_e_bfmi(&c.energies)).collect();
     let n_divergent: u64 = chains.iter().map(|c| c.n_divergent).sum();
+    let n_walnuts_reversibility_rejects: u64 = chains
+        .iter()
+        .map(|c| c.n_walnuts_reversibility_rejects)
+        .sum();
 
     let archive = ChainDrawsArchive::new(
         n_draws,
@@ -6134,6 +6143,7 @@ fn assemble_cascade_chain_outcome(
         format!("n_chains={n_chains}"),
         format!("eval_count={eval_count}"),
         format!("n_nonfinite={n_nonfinite}"),
+        format!("n_walnuts_reversibility_rejects={n_walnuts_reversibility_rejects}"),
     ];
     notes.extend(extra_notes.iter().cloned());
     let provenance = make_provenance("Numenomics Cascade", desc, &device, plan, notes);
@@ -6698,6 +6708,7 @@ fn run_highd_mams_prod_from_warmup<E: GradEvaluator>(
         draws: theta_draws,
         energies: z_chain.log_densities.iter().map(|&lp| -lp).collect(),
         n_divergent: z_chain.n_divergent,
+        n_walnuts_reversibility_rejects: 0,
         final_step_size: z_chain.step_size,
         inv_mass_diag: z_chain.scales.iter().map(|&s| s * s).collect(),
     };
@@ -6773,6 +6784,7 @@ fn run_highd_nuts_prod_from_warmup<E: GradEvaluator>(
         draws: theta_draws,
         energies: z_chain.energies,
         n_divergent: z_chain.n_divergent,
+        n_walnuts_reversibility_rejects: z_chain.n_walnuts_reversibility_rejects,
         final_step_size: z_chain.final_step_size,
         inv_mass_diag: z_chain.inv_mass_diag,
     };

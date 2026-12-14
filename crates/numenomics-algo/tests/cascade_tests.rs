@@ -1144,7 +1144,7 @@ fn walnuts_microstep_reduces_divergences_on_curved_ridge_and_zero_overhead_on_ga
     //     everywhere on the ridge (`omega(0) = sqrt(50) ~ 7.07 => 2/omega ~ 0.283 < 0.30`):
     //     E[x0] = 1.0, E[x1] = 2.0. Standard leapfrog suffers heavy divergences and gets trapped
     //     near the origin; WALNUTS dyadic micro-stepping (`walnuts_delta_h = 2.0`) strictly
-    //     reduces divergences (even with `ReversibilityRejected` honestly counted as divergent)
+    //     reduces numerical divergences with randomized level selection
     //     and recovers accurate curved-ridge posterior moments.
     let b = 25.0_f64;
     let ridge = ClosureOracle {
