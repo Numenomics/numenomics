@@ -1,3 +1,18 @@
+#![allow(
+    unknown_lints,
+    clippy::assert_is_empty,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if,
+    clippy::many_single_char_names,
+    clippy::needless_range_loop,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::uninlined_format_args
+)]
+
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -32,6 +47,8 @@ const F_SETFD: i32 = 2;
 const FD_CLOEXEC: i32 = 1;
 
 fn clear_cloexec(fd: i32) {
+    // SAFETY: `fd` is a live Unix socket descriptor created in this test process,
+    // and `fcntl` with `F_GETFD`/`F_SETFD` only reads/updates its descriptor flags.
     unsafe {
         let flags = fcntl(fd, F_GETFD, 0);
         if flags >= 0 {
@@ -206,6 +223,7 @@ fn spawn_worker_with_fd(args: &[&str], broker_fd: i32) -> Child {
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     let fd = broker_fd;
+    // SAFETY: The `pre_exec` closure calls only async-signal-safe `fcntl` on `fd`.
     unsafe {
         cmd.pre_exec(move || {
             // ensure fd is inheritable

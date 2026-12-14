@@ -2,6 +2,8 @@
 //! Jacobian log-determinants and pulled-back gradients, origin safety, and `C^2` continuity.
 
 #![allow(
+    unknown_lints,
+    clippy::assert_is_empty,
     clippy::cast_precision_loss,
     clippy::needless_range_loop,
     clippy::many_single_char_names,

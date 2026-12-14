@@ -191,8 +191,8 @@ impl SoaParticleBuffer {
         let mut row = vec![0.0; d];
         for p in 0..n {
             buf.read_row_f64(p, &mut row)?;
-            for coord in 0..d {
-                soa.data[coord * soa.stride + p] = row[coord];
+            for (coord, &val) in row.iter().enumerate() {
+                soa.data[coord * soa.stride + p] = val;
             }
         }
         Ok(soa)
@@ -210,8 +210,8 @@ impl SoaParticleBuffer {
             BatchedDeviceBuffer::new(device, self.n_particles, self.dim, BufferDtype::Fp64)?;
         let mut row = vec![0.0; self.dim];
         for p in 0..self.n_particles {
-            for coord in 0..self.dim {
-                row[coord] = self.data[coord * self.stride + p];
+            for (coord, slot) in row.iter_mut().enumerate() {
+                *slot = self.data[coord * self.stride + p];
             }
             out.write_row_f64(p, &row)?;
         }
@@ -3927,7 +3927,10 @@ pub struct RowMhmcSoaOutput {
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    clippy::needless_range_loop,
+    clippy::too_many_lines
 )]
 pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
     target: &T,
@@ -3948,7 +3951,7 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
             "window_len must be >= 2".to_owned(),
         ));
     }
-    if !(cfg.step_size > 0.0) || !cfg.step_size.is_finite() {
+    if cfg.step_size <= 0.0 || !cfg.step_size.is_finite() {
         return Err(GpuError::InvalidLaunchShape(
             "step_size must be finite and > 0".to_owned(),
         ));
@@ -3970,7 +3973,7 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
         if cfg
             .inv_mass_diag
             .iter()
-            .any(|&im| !(im > 0.0) || !im.is_finite())
+            .any(|&im| im <= 0.0 || !im.is_finite())
         {
             return Err(GpuError::InvalidLaunchShape(
                 "inv_mass_diag entries must be finite and > 0".to_owned(),
@@ -4219,7 +4222,11 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
                     }
                 }
             }
-            if selected != i0 {
+            if selected == i0 {
+                for coord in 0..d {
+                    p.set(coord, c, p0_buf.get(coord, c));
+                }
+            } else {
                 total_moves += 1;
                 for coord in 0..d {
                     q.set(coord, c, window_q[selected].get(coord, c));
@@ -4227,10 +4234,6 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
                     p.set(coord, c, window_p[selected].get(coord, c));
                 }
                 lp_cur[c] = lp_win[selected * c_count + c];
-            } else {
-                for coord in 0..d {
-                    p.set(coord, c, p0_buf.get(coord, c));
-                }
             }
         }
 
@@ -4253,6 +4256,12 @@ pub fn run_row_mhmc_soa_batched<T: BatchedSoaTarget + ?Sized>(
 
 #[cfg(test)]
 mod row_mhmc_soa_tests {
+    #![allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::many_single_char_names,
+        clippy::needless_range_loop
+    )]
     use super::*;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 

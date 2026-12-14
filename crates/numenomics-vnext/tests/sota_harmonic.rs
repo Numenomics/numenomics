@@ -3,7 +3,10 @@
 //! `j = 0` rule is caught).
 
 #![allow(
+    unknown_lints,
+    clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
+    clippy::needless_for_each,
     clippy::needless_range_loop,
     clippy::many_single_char_names
 )]

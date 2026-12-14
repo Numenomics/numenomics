@@ -1,3 +1,29 @@
+#![allow(
+    unknown_lints,
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if,
+    clippy::doc_markdown,
+    clippy::if_not_else,
+    clippy::items_after_statements,
+    clippy::manual_let_else,
+    clippy::many_single_char_names,
+    clippy::needless_continue,
+    clippy::needless_pass_by_value,
+    clippy::needless_range_loop,
+    clippy::redundant_closure,
+    clippy::ref_option,
+    clippy::similar_names,
+    clippy::single_match_else,
+    clippy::struct_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::uninlined_format_args,
+    clippy::unnecessary_wraps
+)]
+
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};

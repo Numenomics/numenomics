@@ -3,7 +3,9 @@
 #![allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::float_cmp
+    clippy::excessive_precision,
+    clippy::float_cmp,
+    clippy::needless_range_loop
 )]
 
 use numenomics_cert_pdmp::cert_core::{

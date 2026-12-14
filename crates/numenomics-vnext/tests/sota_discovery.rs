@@ -8,10 +8,15 @@
 //! * equivariance: `||P_hat(R) - R^T P_hat(I) R||_F < 1e-9`.
 
 #![allow(
+    unknown_lints,
+    clippy::cast_lossless,
     clippy::cast_precision_loss,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::manual_midpoint,
     clippy::needless_range_loop,
     clippy::many_single_char_names,
-    clippy::float_cmp
+    clippy::float_cmp,
+    clippy::type_complexity
 )]
 
 use numenomics_core::rng::{PhaseDomain, Substream};
