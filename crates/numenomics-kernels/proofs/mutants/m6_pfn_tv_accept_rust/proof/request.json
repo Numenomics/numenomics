@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "..",
+    "crate_root": "src/lib.rs",
+    "crate_name": "pfn",
+    "edition": "2024",
+    "source_files": [
+      "src/lib.rs"
+    ]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "context_key",
+      "prefix_step",
+      "positive_endpoint",
+      "mass_delta",
+      "owns_ticket",
+      "conformal_rank",
+      "tv_term",
+      "tv_accept"
+    ]
+  },
+  "proof": {
+    "source_root": "../../../pfn",
+    "sources": [
+      {
+        "module": "Spec",
+        "path": "Spec.lean",
+        "role": "specification"
+      },
+      {
+        "module": "Proof",
+        "path": "Proof.lean",
+        "role": "proof"
+      }
+    ]
+  }
+}

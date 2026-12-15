@@ -22,6 +22,7 @@ parallel = ["dep:numenomics-vnext-parallel"]
 [dependencies]
 numenomics-core = { path = "../numenomics-core" }
 numenomics-diag = { path = "../numenomics-diag" }
+numenomics-kernels = { path = "../numenomics-kernels" }
 numenomics-ir = { path = "../numenomics-ir", default-features = false }
 numenomics-algo = { path = "../numenomics-algo", default-features = false }
 numenomics-cert-pdmp = { path = "../numenomics-cert-pdmp", default-features = false }

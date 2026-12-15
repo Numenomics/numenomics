@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../src",
+    "crate_root": "stage.rs",
+    "crate_name": "stage",
+    "source_files": ["stage.rs"]
+  },
+  "scope": { "kind": "selected_unit", "roots": ["stage_chain_id"] },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

@@ -1150,25 +1150,8 @@ fn connect_ridge(
     }
 }
 
-#[inline]
-fn fold_inside_step(inside: bool, below_low: bool, above_high: bool) -> bool {
-    if below_low {
-        false
-    } else if !inside && above_high {
-        true
-    } else {
-        inside
-    }
-}
-
-#[inline]
-fn fold_peaks_step(peaks: usize, inside: bool, below_low: bool, above_high: bool) -> usize {
-    if !below_low && !inside && above_high {
-        peaks + 1
-    } else {
-        peaks
-    }
-}
+use numenomics_kernels::cascade::{deo_edge_tries, stage0_fallback_allowance};
+use numenomics_kernels::walnuts::{fold_inside_step, fold_peaks_step};
 
 #[inline]
 fn separation_allowance(n: usize, planar: bool) -> u64 {
@@ -1288,7 +1271,7 @@ fn min_stage1_discovery_evals(d: usize) -> u64 {
 
 /// Warmup evaluations reserved for downstream PSIS tail diagnostics and kernel tuning.
 fn downstream_discovery_reserve(ctx: &Ctx<'_>) -> u64 {
-    300 + 32 * ctx.chains() as u64
+    numenomics_kernels::cascade::downstream_discovery_reserve(ctx.chains())
 }
 
 fn shared_discovery_deadline(ctx: &Ctx<'_>) -> Option<Deadline> {
@@ -1335,7 +1318,11 @@ fn discover_on(
     if is_prewhitened && !full {
         return (identity, Some(false));
     }
-    let allowance = if full { share_cap } else { 32.min(avail) };
+    let allowance = if full {
+        share_cap
+    } else {
+        stage0_fallback_allowance(ctx.warm_left(), reserve)
+    };
     if allowance < 32 {
         return (identity, None);
     }
@@ -2491,14 +2478,6 @@ fn bridge_round_cost(cfg: &BridgeRunConfig) -> f64 {
     let m = cfg.betas.len();
     let per_replica = 2 * cfg.n_jumps + 1 + cfg.n_within * (cfg.row.window_len - 1);
     ((m - 1) * per_replica + 2 * m.div_ceil(2)) as f64
-}
-
-fn deo_edge_tries(completed_rounds: usize, start_parity: usize, edge: usize) -> usize {
-    if (edge & 1) == (start_parity & 1) {
-        completed_rounds.div_ceil(2)
-    } else {
-        completed_rounds / 2
-    }
 }
 
 fn fit_bridge(

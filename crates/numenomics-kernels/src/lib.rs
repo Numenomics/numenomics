@@ -1,0 +1,19 @@
+//! Zero-dependency `#![no_std]` discrete and bit-level primitives verified against
+//! colocated Anneal MIR specifications (`proofs/`).
+#![no_std]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::doc_markdown,
+    clippy::let_and_return,
+    clippy::manual_abs_diff,
+    clippy::many_single_char_names,
+    clippy::must_use_candidate
+)]
+
+pub mod cascade;
+pub mod pfn;
+pub mod philox;
+pub mod slot_pool;
+pub mod soa_index;
+pub mod stage;
+pub mod walnuts;

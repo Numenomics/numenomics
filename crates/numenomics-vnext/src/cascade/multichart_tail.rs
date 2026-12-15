@@ -915,9 +915,10 @@ impl<'t> MultiChartResidualBridge<'t> {
         let mut charts = Vec::with_capacity(n_rounds);
         let mut stop_latched = false;
         let mut poll_stop = || {
-            if !stop_latched && should_stop() {
-                stop_latched = true;
-            }
+            stop_latched = numenomics_kernels::cascade::poll_stop_step(
+                stop_latched,
+                !stop_latched && should_stop(),
+            );
             stop_latched
         };
         for round in 0..n_rounds {

@@ -11,7 +11,8 @@
 [workspace]
 resolver = "3"
 members = [
-    # Layer 0 — Native Rust pure-math core (also portable to wasm32): traits, validation, Philox RNG, result value types, pure-Rust cert verifiers
+    # Layer 0 — Native Rust pure-math core (also portable to wasm32): verified no_std kernels, traits, validation, Philox RNG, result value types, pure-Rust cert verifiers
+    "crates/numenomics-kernels",
     "crates/numenomics-core",
     "crates/numenomics-ir",
 

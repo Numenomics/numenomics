@@ -90,19 +90,17 @@ impl SoaParticleBuffer {
                 "warp_align must be >= 1".to_owned(),
             ));
         }
-        let stride = n_particles
-            .checked_add(warp_align - 1)
-            .map(|x| (x / warp_align) * warp_align)
+        let stride = numenomics_kernels::soa_index::padded_stride(n_particles, warp_align)
             .ok_or_else(|| GpuError::LaunchDimensionOverflow {
                 detail: format!(
                     "stride alignment overflows usize (n={n_particles}, align={warp_align})"
                 ),
             })?;
-        let total_len =
-            dim.checked_mul(stride)
-                .ok_or_else(|| GpuError::LaunchDimensionOverflow {
-                    detail: format!("dim * stride overflows usize ({dim} * {stride})"),
-                })?;
+        let total_len = numenomics_kernels::soa_index::total_len(dim, stride).ok_or_else(|| {
+            GpuError::LaunchDimensionOverflow {
+                detail: format!("dim * stride overflows usize ({dim} * {stride})"),
+            }
+        })?;
         let byte_len = total_len
             .checked_mul(core::mem::size_of::<f64>())
             .filter(|&b| b <= isize::MAX.cast_unsigned())
@@ -258,7 +256,7 @@ impl SoaParticleBuffer {
     #[inline]
     #[must_use]
     pub const fn index(&self, coord: usize, particle: usize) -> usize {
-        coord * self.stride + particle
+        numenomics_kernels::soa_index::flat_index(coord, self.stride, particle)
     }
 
     /// Read element `(coord, particle)`.
@@ -477,7 +475,7 @@ impl<T> ScratchSlotPool<T> {
     pub fn new(capacity: usize, mut init: impl FnMut(usize) -> T) -> Self {
         assert!(capacity > 0, "ScratchSlotPool capacity must be >= 1");
         let slots: Vec<UnsafeCell<T>> = (0..capacity).map(|i| UnsafeCell::new(init(i))).collect();
-        let n_words = capacity.div_ceil(64);
+        let n_words = numenomics_kernels::slot_pool::n_words(capacity);
         let bitmap: Vec<AtomicU64> = (0..n_words).map(|_| AtomicU64::new(0)).collect();
         Self {
             capacity,
@@ -533,11 +531,15 @@ impl<T> ScratchSlotPool<T> {
                 if free == 0 {
                     break;
                 }
-                let bit = free.trailing_zeros() as usize;
-                let mask = 1_u64 << bit;
+                let slot_idx = numenomics_kernels::slot_pool::acquire_slot_index(
+                    self.capacity,
+                    word_idx,
+                    current,
+                );
+                let bit = slot_idx - word_idx * 64;
+                let mask = numenomics_kernels::slot_pool::claim_mask(bit);
                 let prev = word.fetch_or(mask, Ordering::Acquire);
                 if (prev & mask) == 0 {
-                    let slot_idx = word_idx * 64 + bit;
                     let now = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
                     self.peak_in_flight.fetch_max(now, Ordering::Relaxed);
                     self.total_checkouts.fetch_add(1, Ordering::Relaxed);
@@ -568,9 +570,9 @@ impl<T> ScratchSlotPool<T> {
     }
 
     fn release_slot(&self, slot_idx: usize) {
-        let word_idx = slot_idx / 64;
-        let bit = slot_idx % 64;
-        let mask = !(1_u64 << bit);
+        let word_idx = numenomics_kernels::slot_pool::release_word(slot_idx);
+        let bit = numenomics_kernels::slot_pool::release_bit(slot_idx);
+        let mask = numenomics_kernels::slot_pool::release_mask(bit);
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
         self.bitmap[word_idx].fetch_and(mask, Ordering::Release);
     }

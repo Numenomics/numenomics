@@ -13,6 +13,7 @@ vulkan = ["dep:wgpu"]
 [dependencies]
 numenomics-core = { path = "../numenomics-core" }
 numenomics-diag = { path = "../numenomics-diag" }
+numenomics-kernels = { path = "../numenomics-kernels" }
 wgpu = { workspace = true, optional = true }
 rayon.workspace = true
 serde.workspace = true

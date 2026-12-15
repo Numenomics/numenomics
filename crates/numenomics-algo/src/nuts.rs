@@ -4671,17 +4671,7 @@ pub fn walnuts_step_probe<E: GradEvaluator>(
     }
 }
 
-/// Cap configured WALNUTS dyadic halving depth at 10 ($2^{10} = 1024$ micro-steps).
-#[inline]
-pub(crate) fn walnuts_cap_halvings(max_halvings: u8) -> u8 {
-    max_halvings.min(10)
-}
-
-/// Number of symplectic micro-steps $2^k$ at WALNUTS dyadic level $k \le 10$.
-#[inline]
-pub(crate) fn walnuts_dyadic_steps(k: u8) -> u32 {
-    1_u32 << k
-}
+pub(crate) use numenomics_kernels::walnuts::{walnuts_cap_halvings, walnuts_dyadic_steps};
 
 /// Log probability of continuing past a coarse level. Work in log odds to
 /// retain tiny probabilities even when the acceptance rounds to one.
@@ -6069,9 +6059,10 @@ where
     let mut ws = NutsWorkspace::new(dim, config.max_tree_depth);
     let mut stop_latched = false;
     let mut poll_stop = || {
-        if !stop_latched && should_stop() {
-            stop_latched = true;
-        }
+        stop_latched = numenomics_kernels::cascade::poll_stop_step(
+            stop_latched,
+            !stop_latched && should_stop(),
+        );
         stop_latched
     };
 

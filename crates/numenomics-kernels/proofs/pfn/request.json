@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../src",
+    "crate_root": "pfn.rs",
+    "crate_name": "pfn",
+    "source_files": ["pfn.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "context_key",
+      "prefix_step",
+      "positive_endpoint",
+      "mass_delta",
+      "owns_ticket",
+      "conformal_rank",
+      "tv_term",
+      "tv_accept"
+    ]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

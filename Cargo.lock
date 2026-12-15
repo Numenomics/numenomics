@@ -933,6 +933,7 @@ dependencies = [
  "faer",
  "numenomics-core",
  "numenomics-diag",
+ "numenomics-kernels",
  "rayon",
  "serde",
  "serde_json",
@@ -956,6 +957,7 @@ dependencies = [
 name = "numenomics-core"
 version = "0.5.2"
 dependencies = [
+ "numenomics-kernels",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1010,6 +1012,7 @@ version = "0.5.2"
 dependencies = [
  "numenomics-core",
  "numenomics-diag",
+ "numenomics-kernels",
  "rayon",
  "serde",
  "thiserror 2.0.21",
@@ -1028,6 +1031,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "numenomics-kernels"
+version = "0.5.2"
+
+[[package]]
 name = "numenomics-sbi"
 version = "0.5.2"
 dependencies = [
@@ -1035,6 +1042,7 @@ dependencies = [
  "libm",
  "numenomics-core",
  "numenomics-diag",
+ "numenomics-kernels",
  "rayon",
  "serde",
  "serde_json",
@@ -1061,6 +1069,7 @@ dependencies = [
  "numenomics-core",
  "numenomics-diag",
  "numenomics-ir",
+ "numenomics-kernels",
  "numenomics-sbi",
  "numenomics-vnext-parallel",
  "serde",
