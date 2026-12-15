@@ -155,6 +155,19 @@ fn defensive_floor_and_zero_weight_guard() {
     assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12);
     assert!((w[1] / w[2] - 0.5 / 0.49).abs() < 1e-12);
     assert!(MultiChartResidualBridge::new(&t, charts(), &[0.2, 0.8, 0.0]).is_err());
+    let tiny = f64::from_bits(1);
+    for weights in [
+        [tiny, f64::MAX, f64::MAX],
+        [f64::MAX, tiny, tiny],
+        [tiny; 3],
+    ] {
+        let bridge = MultiChartResidualBridge::new(&t, charts(), &weights).unwrap();
+        let w = bridge.weights();
+        assert!(w.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(w[0] >= floor - 1e-14);
+        assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        assert!(bridge.log_q(&[0.0, 0.0]).is_finite());
+    }
 }
 
 #[test]

@@ -556,8 +556,14 @@ impl<'t> MultiChartResidualBridge<'t> {
                     .into(),
             ));
         }
-        let total: f64 = weights.iter().sum();
-        let mut w: Vec<f64> = weights.iter().map(|v| v / total).collect();
+        // Divide before summing. Keep even a subnormal / MAX ratio
+        // representable through the defensive rescaling and log round trip.
+        let max_weight = weights.iter().copied().fold(0.0, f64::max);
+        let mut w: Vec<_> = weights.iter().map(|v| v / max_weight).collect();
+        let total: f64 = w.iter().sum();
+        for v in &mut w {
+            *v = (*v / total).max(f64::MIN_POSITIVE);
+        }
         let floor = Self::defensive_floor(charts.len() - 1);
         if w[0] < floor {
             let rest: f64 = w[1..].iter().sum();

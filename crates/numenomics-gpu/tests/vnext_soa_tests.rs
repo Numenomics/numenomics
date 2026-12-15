@@ -133,6 +133,26 @@ fn lock_free_scratch_pool_concurrent_stress_zero_deadlocks() {
 // ============================================================================
 
 #[test]
+fn double_float_split_near_overflow() {
+    let edge = (f32::MAX / 4097.0).to_bits();
+    for x in [
+        f32::from_bits(edge - 1),
+        f32::from_bits(edge),
+        f32::from_bits(edge + 1),
+        f32::MAX,
+        -f32::MAX,
+    ] {
+        for y in [0.0, 1.0, -0.812_345, 1e-35] {
+            let a = DoubleFloat::from_f32(x);
+            let b = DoubleFloat::from_f32(y);
+            let expected = f64::from(x) * f64::from(y);
+            assert_eq!((a * b).to_f64(), expected);
+            assert_eq!((b * a).to_f64(), expected);
+        }
+    }
+}
+
+#[test]
 fn wgsl_shaders_validate_and_dekker_double_float_matches_f64() {
     let report = validate_vnext_wgsl_shaders().expect("all 3 WGSL mega-kernels must validate");
     println!("WGSL validation report: {report:?}");

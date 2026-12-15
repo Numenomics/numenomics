@@ -935,6 +935,37 @@ fn family(h0: &[f64], others: &[Vec<f64>]) -> Vec<Vec<f64>> {
     fam
 }
 
+/// If the fiber blocks of two Hessians commute, the fiber block of
+/// their commutator has rank at most 2r (two products through the hubs).
+/// The hub rows and columns add at most 2r more. Test this necessary
+/// condition before the much more expensive frame optimization. Singular
+/// values give the same screen in every orthogonal coordinate system.
+fn incompatible_curvatures(a: &[f64], b: &[f64], d: usize, rank: usize) -> bool {
+    if 4 * rank >= d {
+        return false;
+    }
+    let mut comm = vec![0.0; d * d];
+    for i in 0..d {
+        for j in 0..i {
+            let v = dot(&a[i * d..(i + 1) * d], &b[j * d..(j + 1) * d])
+                - dot(&a[j * d..(j + 1) * d], &b[i * d..(i + 1) * d]);
+            comm[i * d + j] = v;
+            comm[j * d + i] = -v;
+        }
+    }
+    // Eigenvalues of C C^T are squared singular values. The Hessians
+    // are normalized, so ignore values near the finite-difference floor.
+    let mut gram = vec![0.0; d * d];
+    for (i, u) in comm.chunks_exact(d).enumerate() {
+        for (j, v) in comm.chunks_exact(d).enumerate().take(i + 1) {
+            gram[i * d + j] = dot(u, v);
+            gram[j * d + i] = gram[i * d + j];
+        }
+    }
+    let (values, _) = linalg::sym_eig(&gram, d);
+    values.iter().filter(|&&s| s > 1e-14).count() > 4 * rank
+}
+
 /// Discover the driver subspace of `target` around the typical point `x0` and fit a
 /// [`MultiDriverCgtt`].
 ///
@@ -1064,7 +1095,22 @@ pub fn discover_conditional_subspace_with_cancel<F: Fn() -> bool>(
     if cancel() {
         return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
     }
+    let default_rank = (d / 2).min(if d > 12 { 3 } else { 6 });
+    let r_max = cfg
+        .max_rank
+        .unwrap_or(default_rank)
+        .min(d.saturating_sub(1));
     let fam = family(&h0, &hessians);
+    if d > 12
+        && (hessians.iter().all(|h| {
+            let diff = h.iter().zip(&h0).map(|(x, y)| (x - y).powi(2)).sum::<f64>();
+            diff < 1e-6 * dot(&h0, &h0)
+        }) || fam
+            .windows(2)
+            .any(|p| incompatible_curvatures(&p[0], &p[1], d, r_max)))
+    {
+        return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+    }
     let fam_scale = fam.len() as f64;
     let problem = FrameProblem { family: &fam, d };
 
@@ -1076,11 +1122,6 @@ pub fn discover_conditional_subspace_with_cancel<F: Fn() -> bool>(
         }
     }
     let (_, v_init) = eig_sorted(&sum, d);
-    let default_rank = (d / 2).min(if d > 12 { 3 } else { 6 });
-    let r_max = cfg
-        .max_rank
-        .unwrap_or(default_rank)
-        .min(d.saturating_sub(1));
     let mut report = DiscoveryReport {
         map: MultiDriverCgtt::identity(d),
         rank: 0,

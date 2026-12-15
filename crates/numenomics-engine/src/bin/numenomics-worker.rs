@@ -26,43 +26,67 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::FromRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process;
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
 use numenomics_engine::cascade::{CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade};
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
 use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
 use numenomics_engine::vnext::target::{SyncOracleTarget, Target};
+#[cfg(unix)]
 use numenomics_vnext::{HardwareProfile, ModelInput, UserContract, infer as infer_vnext};
 use serde::Deserialize;
 
+#[cfg(unix)]
 const TAG_HANDSHAKE_READY: u8 = 2;
+#[cfg(unix)]
 const TAG_WORKER_CONFINED: u8 = 3;
+#[cfg(unix)]
 const TAG_CMD_APPROXIMATE: u8 = 6;
+#[cfg(unix)]
 const TAG_CMD_APPROXIMATE_V2: u8 = 7;
+#[cfg(unix)]
 const TAG_OP_DENSITY: u8 = 10;
+#[cfg(unix)]
 const TAG_OP_GRAD: u8 = 11;
+#[cfg(unix)]
 const TAG_OP_DENSITY_BATCH: u8 = 14;
+#[cfg(unix)]
 const TAG_OP_GRAD_BATCH: u8 = 15;
+#[cfg(unix)]
 const TAG_VAL_DENSITY: u8 = 20;
+#[cfg(unix)]
 const TAG_VAL_GRAD: u8 = 21;
+#[cfg(unix)]
 const TAG_VAL_DENSITY_BATCH: u8 = 24;
+#[cfg(unix)]
 const TAG_VAL_GRAD_BATCH: u8 = 25;
+#[cfg(unix)]
 const TAG_RESP_ERR: u8 = 31;
+#[cfg(unix)]
 const TAG_RESP_APPROX_BIN: u8 = 33;
+#[cfg(unix)]
 const TAG_RESP_APPROX_V2_BIN: u8 = 34;
+#[cfg(unix)]
 const TAG_ERR_BUDGET: u8 = 40;
+
+#[cfg(unix)]
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(unix)]
+const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 
 const APPROX_V2_FLAG_HAS_LOG_WEIGHTS: u32 = 1 << 0;
 const APPROX_V2_FLAG_ABSTAIN: u32 = 1 << 1;
 const APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON: u32 = 1 << 2;
-
-const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
-const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -77,6 +101,7 @@ struct WorkerConfig {
     scalar_gradients: Option<bool>,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 enum WireError {
     PeerClosed,
@@ -85,6 +110,7 @@ enum WireError {
     Io(std::io::Error),
 }
 
+#[cfg(unix)]
 impl std::fmt::Display for WireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -96,8 +122,10 @@ impl std::fmt::Display for WireError {
     }
 }
 
+#[cfg(unix)]
 impl std::error::Error for WireError {}
 
+#[cfg(unix)]
 fn send_all(stream: &mut UnixStream, data: &[u8]) -> Result<(), WireError> {
     let mut off = 0;
     while off < data.len() {
@@ -111,6 +139,7 @@ fn send_all(stream: &mut UnixStream, data: &[u8]) -> Result<(), WireError> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn recv_exact(stream: &mut UnixStream, buf: &mut [u8]) -> Result<(), WireError> {
     let mut got = 0;
     while got < buf.len() {
@@ -132,6 +161,7 @@ fn recv_exact(stream: &mut UnixStream, buf: &mut [u8]) -> Result<(), WireError> 
     Ok(())
 }
 
+#[cfg(unix)]
 fn send_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> Result<(), WireError> {
     if payload.len() > MAX_FRAME_BYTES {
         return Err(WireError::FrameTooLarge(format!("{}", payload.len())));
@@ -150,6 +180,7 @@ fn send_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> Result<(), Wi
     }
 }
 
+#[cfg(unix)]
 fn tag_limit(tag: u8) -> usize {
     match tag {
         TAG_RESP_APPROX_BIN | TAG_RESP_APPROX_V2_BIN => MAX_FRAME_BYTES,
@@ -158,6 +189,7 @@ fn tag_limit(tag: u8) -> usize {
     }
 }
 
+#[cfg(unix)]
 fn recv_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), WireError> {
     let mut first = [0u8; 1];
     recv_exact(stream, &mut first)?;
@@ -184,6 +216,7 @@ fn recv_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), WireError> {
     Ok((tag, payload))
 }
 
+#[cfg(unix)]
 fn bytes_from_f64_slice(xs: &[f64]) -> Vec<u8> {
     let mut out = Vec::with_capacity(xs.len() * 8);
     for &x in xs {
@@ -192,18 +225,21 @@ fn bytes_from_f64_slice(xs: &[f64]) -> Vec<u8> {
     out
 }
 
+#[cfg(unix)]
 fn f64_slice_from_bytes(bytes: &[u8]) -> Vec<f64> {
     bytes
         .chunks_exact(8)
         .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
         .collect()
 }
+#[cfg(unix)]
 struct BrokerOracle {
     scalar_gradients: bool,
     dim: usize,
     socket: Mutex<UnixStream>,
 }
 
+#[cfg(unix)]
 impl BrokerOracle {
     fn new(dim: usize, scalar_gradients: bool, socket: UnixStream) -> Self {
         Self {
@@ -264,6 +300,7 @@ impl BrokerOracle {
     }
 }
 
+#[cfg(unix)]
 impl Target for BrokerOracle {
     fn dim(&self) -> usize {
         self.dim
@@ -276,6 +313,7 @@ impl Target for BrokerOracle {
     }
 }
 
+#[cfg(unix)]
 impl cascade_next::Density for BrokerOracle {
     fn evaluate(&self, x: &[f64], gradient: Option<&mut [f64]>) -> f64 {
         match gradient {
@@ -324,6 +362,7 @@ impl cascade_next::Density for BrokerOracle {
         )
     }
 }
+#[cfg(unix)]
 fn encode_approx_v1(draws: &[Vec<f64>], dim: usize, limit: usize) -> Result<Vec<u8>, String> {
     let n = draws.len().min(limit);
     if n < 2 {
@@ -350,6 +389,7 @@ fn encode_approx_v1(draws: &[Vec<f64>], dim: usize, limit: usize) -> Result<Vec<
     Ok(payload)
 }
 
+#[cfg(unix)]
 fn encode_approx_v1_flat(
     flat: &[f64],
     n_total: usize,
@@ -664,6 +704,7 @@ fn run_shell_audit(arm: &str, seed: u64, dim: usize) -> Result<(), Box<dyn std::
     out.flush()?;
     Ok(())
 }
+#[cfg(unix)]
 fn selected_arm(args: &Args, cfg: &WorkerConfig) -> String {
     args.arm
         .clone()
@@ -671,6 +712,7 @@ fn selected_arm(args: &Args, cfg: &WorkerConfig) -> String {
         .unwrap_or_else(|| "cascade".to_string())
 }
 
+#[cfg(unix)]
 fn is_legacy_cascade_arm(arm: &str) -> bool {
     matches!(
         arm,
@@ -704,6 +746,7 @@ fn is_legacy_cascade_arm(arm: &str) -> bool {
     )
 }
 
+#[cfg(unix)]
 fn run_legacy_arm(
     oracle: &Arc<BrokerOracle>,
     dim: usize,
@@ -941,6 +984,18 @@ fn run_legacy_arm(
         _ => Err(format!("unknown legacy arm: {arm}")),
     }
 }
+fn effective_cascade_max_evals(raw: u64) -> usize {
+    if raw == 0 {
+        0
+    } else {
+        usize::try_from(raw)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(8)
+            .max(1)
+    }
+}
+
+#[cfg(unix)]
 fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let fd = args.broker_fd.ok_or("missing broker fd")?;
     let dim = args.dim.ok_or("missing dim")?;
@@ -989,7 +1044,7 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 let n_chains = cfg.n_chains.unwrap_or(4).max(1);
                 let draws_per_chain = (max_draws as usize).div_ceil(n_chains).max(2);
                 let cascade_cfg = CascadeRunConfig {
-                    max_evals: (max_evaluations as usize).saturating_sub(8).max(1),
+                    max_evals: effective_cascade_max_evals(max_evaluations),
                     max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
                         .then_some((max_seconds * 0.96).max(0.05)),
                     n_chains,
@@ -1024,7 +1079,11 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let limit = usize::try_from(max_draws).unwrap_or(usize::MAX);
-            let budget = usize::try_from(max_evaluations).unwrap_or(usize::MAX);
+            let budget = if max_evaluations == 0 {
+                usize::MAX
+            } else {
+                usize::try_from(max_evaluations).unwrap_or(usize::MAX)
+            };
             match run_legacy_arm(&oracle, dim, limit, budget, seed, &arm) {
                 Ok(payload) => {
                     oracle.send_result_frame(TAG_RESP_APPROX_BIN, &payload)?;
@@ -1054,7 +1113,7 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .max(1);
             let draws_per_chain = (max_draws as usize).max(2);
             let cascade_cfg = CascadeRunConfig {
-                max_evals: (max_evaluations as usize).saturating_sub(8).max(1),
+                max_evals: effective_cascade_max_evals(max_evaluations),
                 max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
                     .then_some((max_seconds * 0.96).max(0.05)),
                 n_chains,
@@ -1085,10 +1144,16 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 }
+
+#[cfg(not(unix))]
+fn run_broker_mode(_: Args) -> Result<(), Box<dyn std::error::Error>> {
+    Err("--broker-fd requires Unix domain sockets".into())
+}
+
 fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let so = args.bridgestan_so.ok_or("missing --bridgestan-so")?;
     let max_draws = args.max_draws.ok_or("missing --max-draws")? as usize;
-    let max_evals = args.max_evals.ok_or("missing --max-evals")? as usize;
+    let max_evals = args.max_evals.ok_or("missing --max-evals")?;
     let out_path = args.out.ok_or("missing --out")?;
     let cfg_file = load_config(&args.config)?;
     let seed = args.seed.unwrap_or(0);
@@ -1114,7 +1179,7 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let cascade_cfg = CascadeRunConfig {
-        max_evals: max_evals.saturating_sub(8).max(1),
+        max_evals: effective_cascade_max_evals(max_evals),
         max_seconds: args
             .max_seconds
             .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 #![allow(
     unknown_lints,
     clippy::assert_is_empty,

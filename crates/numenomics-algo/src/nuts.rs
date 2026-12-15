@@ -547,10 +547,12 @@ impl PairedMetricAdapter {
     /// winsorization (`median +/- 4.5 * 1.4826 * MAD`) protects against heavy-tail / funnel spikes.
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn write_fisher_inv_mass(&self, inv_mass: &mut [f64]) {
+        if !self.has_enough_samples() {
+            return;
+        }
         write_fisher_inv_mass_from_parts(
             &self.pos,
             &self.score,
-            self.n_distinct,
             self.pos_hist(),
             self.grad_hist(),
             inv_mass,
@@ -564,12 +566,11 @@ impl PairedMetricAdapter {
 fn write_fisher_inv_mass_from_parts(
     pos: &WelfordDiag,
     score: &WelfordDiag,
-    n_distinct: usize,
     pos_hist: &[Vec<f64>],
     grad_hist: &[Vec<f64>],
     inv_mass: &mut [f64],
 ) {
-    if n_distinct < 10 || pos.n < 10 {
+    if pos.n < 2 {
         return;
     }
     let max_log = 1_000.0_f64.ln();
@@ -2216,6 +2217,16 @@ impl LowRankDiagMetric {
         grads: &[Vec<f64>],
         inv_mass_diag: &[f64],
     ) -> Self {
+        Self::fit_ranked(positions, grads, inv_mass_diag, FIT_MAX_LOW_RANK_DIRECTIONS)
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn fit_ranked(
+        positions: &[Vec<f64>],
+        grads: &[Vec<f64>],
+        inv_mass_diag: &[f64],
+        rank: usize,
+    ) -> Self {
         let dim = inv_mass_diag.len();
         let base = Self::diagonal(inv_mass_diag);
         if dim < 2 || positions.len() < 12 {
@@ -2359,16 +2370,8 @@ impl LowRankDiagMetric {
             return base;
         }
 
-        let (kept_basis, kept_delta) = fit_low_rank_from_whitened(
-            &w_flat,
-            &g_flat,
-            has_grads,
-            tr_w,
-            tr_g,
-            n,
-            dim,
-            FIT_MAX_LOW_RANK_DIRECTIONS,
-        );
+        let (kept_basis, kept_delta) =
+            fit_low_rank_from_whitened(&w_flat, &g_flat, has_grads, tr_w, tr_g, n, dim, rank);
 
         if kept_basis.is_empty() {
             base
@@ -3423,7 +3426,8 @@ fn apply_lr_right_scaled(
 /// `exp(0.5 * (ln det(M_old^{-1}) - ln det(M_new^{-1})) / d)`.
 #[allow(clippy::cast_precision_loss)]
 #[inline]
-pub(crate) fn metric_scale_ratio(old_log_det: f64, new_log_det: f64, dim: usize) -> f64 {
+#[must_use]
+pub fn metric_scale_ratio(old_log_det: f64, new_log_det: f64, dim: usize) -> f64 {
     if dim == 0 || !old_log_det.is_finite() || !new_log_det.is_finite() {
         return 1.0;
     }
@@ -4063,6 +4067,7 @@ struct NutsWorkspace {
     start_h: f64,
     start_log_path: f64,
     n_walnuts_reversibility_rejects: u64,
+    subdivided: bool,
     cur_sub: SubTree,
     first_stack: Vec<SubTree>,
 }
@@ -4101,6 +4106,7 @@ impl NutsWorkspace {
             start_h: f64::INFINITY,
             start_log_path: 0.0,
             n_walnuts_reversibility_rejects: 0,
+            subdivided: false,
             cur_sub: SubTree::new(dim),
             first_stack: (0..max_tree_depth).map(|_| SubTree::new(dim)).collect(),
         }
@@ -4767,6 +4773,7 @@ fn walnuts_leapfrog_step<E: GradEvaluator>(
     let mut k0_alpha = 0.0;
     let mut log_forward = 0.0;
     for k in 0..=k_max {
+        ws.subdivided |= k > 0;
         let u = if k < k_max {
             level_rng
                 .as_deref_mut()
@@ -5864,6 +5871,119 @@ pub fn run_nuts_chain_with_pretrained_metric<E: GradEvaluator>(
     )
 }
 
+/// Last committed state and warmup evidence of a budgeted NUTS segment.
+/// A segment with no retune is production-only and collects no metric history.
+#[derive(Debug)]
+pub struct NutsSegment {
+    /// Saved draws and frozen step size.
+    pub chain: NutsChainOutput,
+    /// Position at the last completed transition (initial position if none).
+    pub final_theta: Vec<f64>,
+    /// Log density at `final_theta`.
+    pub final_lp: f64,
+    /// Score at `final_theta`.
+    pub final_grad: Vec<f64>,
+    /// Number of completed dual-averaging updates.
+    pub completed_retune_steps: usize,
+    /// Last completed transition with a divergence (one-based, zero if none).
+    pub last_divergence: usize,
+    /// Last completed transition requiring subdivision (one-based, zero if none).
+    pub last_subdivision: usize,
+    moments: Option<PairedMetricAdapter>,
+}
+
+impl NutsSegment {
+    /// Completed transitions including fixed-step draws.
+    #[must_use]
+    pub fn steps(&self) -> usize {
+        self.completed_retune_steps + self.chain.energies.len()
+    }
+
+    /// Per-coordinate (position, score) sample variances from the
+    /// retained non-divergent warmup window. Empty below two observations.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn warmup_variances(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.moments.iter().filter(|m| m.len() >= 2).flat_map(|m| {
+            let denom = (m.len() - 1) as f64;
+            m.pos
+                .m2
+                .iter()
+                .zip(&m.score.m2)
+                .map(move |(q, g)| (q / denom, g / denom))
+        })
+    }
+
+    /// Fit a regularized Fisher diagonal and up to twelve residual directions.
+    /// Pool in chain order, with bounded histories for the subspace fit. Short
+    /// retunes still contribute paired observations even with no saved draws.
+    #[must_use]
+    pub fn pooled_metric<'a>(
+        dim: usize,
+        segments: impl IntoIterator<Item = &'a Self>,
+    ) -> LowRankDiagMetric {
+        let mut pos = WelfordDiag::new(dim);
+        let mut score = WelfordDiag::new(dim);
+        let mut positions = Vec::new();
+        let mut grads = Vec::new();
+        let mut distinct = 0;
+        for m in segments.into_iter().filter_map(|s| s.moments.as_ref()) {
+            if m.pos.mean.len() != dim {
+                continue;
+            }
+            pos.merge_from(&m.pos);
+            score.merge_from(&m.score);
+            distinct += m.n_distinct;
+            positions.extend_from_slice(m.pos_hist());
+            grads.extend_from_slice(m.grad_hist());
+        }
+        let mut diag = vec![1.0; dim];
+        // The standard adapter waits for ten distinct states before a window
+        // update. At a hard cut there may never be another window.
+        if distinct >= 2 {
+            write_fisher_inv_mass_from_parts(&pos, &score, &positions, &grads, &mut diag);
+        }
+        if distinct < 24 {
+            return LowRankDiagMetric::diagonal(&diag);
+        }
+        LowRankDiagMetric::fit_ranked(&positions, &grads, &diag, 12)
+    }
+}
+
+/// Run a budgeted segment, retaining the state and paired warmup moments.
+/// Fixed-step draws following a retune also contribute to the metric pilot.
+///
+/// # Errors
+/// As for [`run_nuts_chain_with_pretrained_metric_until`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_nuts_segment_until<E: GradEvaluator>(
+    eval: &mut E,
+    initial_theta: &[f64],
+    pretrained_metric: LowRankDiagMetric,
+    initial_eps: f64,
+    n_retune_warmup: usize,
+    n_draws: usize,
+    config: &NutsConfig,
+    seed: u64,
+    chain_id: u32,
+    should_stop: impl FnMut() -> bool,
+) -> Result<NutsSegment, OracleError> {
+    run_nuts_chain_with_pretrained_metric_and_hook_until(
+        eval,
+        initial_theta,
+        pretrained_metric,
+        initial_eps,
+        n_retune_warmup,
+        n_draws,
+        config,
+        seed,
+        chain_id,
+        should_stop,
+        |_, _, _, _, _, _| Ok(()),
+        |_, _| {},
+        true,
+    )
+}
+
 /// Budget-aware variant of [`run_nuts_chain_with_pretrained_metric`]: checks `should_stop()`
 /// before and after every NUTS transition during both step-size retune and production sampling.
 ///
@@ -5901,7 +6021,9 @@ pub fn run_nuts_chain_with_pretrained_metric_until<E: GradEvaluator>(
         should_stop,
         |_, _, _, _, _, _| Ok(()),
         on_step,
+        false,
     )
+    .map(|segment| segment.chain)
 }
 
 /// Variant of [`run_nuts_chain_with_pretrained_metric`] supporting an exact per-draw post-transition
@@ -5950,7 +6072,9 @@ where
         || false,
         on_post_draw,
         on_step,
+        false,
     )
+    .map(|segment| segment.chain)
 }
 
 /// Internal unified implementation for pretrained-metric NUTS with both an early-stop predicate
@@ -5969,7 +6093,8 @@ fn run_nuts_chain_with_pretrained_metric_and_hook_until<E, S, H, F>(
     mut should_stop: S,
     mut on_post_draw: H,
     mut on_step: F,
-) -> Result<NutsChainOutput, OracleError>
+    collect_moments: bool,
+) -> Result<NutsSegment, OracleError>
 where
     E: GradEvaluator,
     S: FnMut() -> bool,
@@ -6055,6 +6180,14 @@ where
     let mut theta = initial_theta.to_vec();
     let mut lp = lp0;
 
+    // A trajectory can consume the last evaluation after it has already
+    // selected a candidate. Roll back the entire transition in that case.
+    let mut saved_theta = vec![0.0; dim];
+    let mut saved_grad = vec![0.0; dim];
+    let mut moments =
+        (collect_moments && n_retune_warmup > 0).then(|| PairedMetricAdapter::new(dim));
+    let mut last_divergence = 0;
+    let mut last_subdivision = 0;
     let metric = pretrained_metric;
     let mut ws = NutsWorkspace::new(dim, config.max_tree_depth);
     let mut stop_latched = false;
@@ -6096,6 +6229,34 @@ where
     let mut late_retune_divergences = 0_usize;
     let mut completed_retune_steps = 0_usize;
     let late_retune_start = n_retune_warmup / 2;
+    let mut record =
+        |index: usize, theta: &[f64], grad: &[f64], divergent: bool, subdivided: bool| {
+            if divergent {
+                last_divergence = index;
+            }
+            if subdivided {
+                last_subdivision = index;
+            }
+            if let Some(stats) = &mut moments {
+                // Keep short interrupted prefixes. Once enough observations exist,
+                // retire the initial transient without depending on planned length.
+                if index == 33 && stats.len() >= 24 {
+                    let mut recent = PairedMetricAdapter::new(dim);
+                    for (q, g) in stats
+                        .pos_hist()
+                        .iter()
+                        .zip(stats.grad_hist())
+                        .skip(stats.len() / 2)
+                    {
+                        recent.push(q, g, false);
+                    }
+                    if recent.has_enough_samples() {
+                        *stats = recent;
+                    }
+                }
+                stats.push(theta, grad, divergent);
+            }
+        };
     let final_eps = if n_retune_warmup > 0 {
         let warmup_config = NutsConfig {
             enable_walnuts_microstep: config.enable_walnuts_microstep
@@ -6111,6 +6272,10 @@ where
                 break;
             }
             let mut step_rng = Substream::from_phase_key(pilot_key, chain_id, (step + 1) as u64);
+            saved_theta.copy_from_slice(&theta);
+            saved_grad.copy_from_slice(&grad);
+            let saved_lp = lp;
+            ws.subdivided = false;
             let (accept_stat, divergent, _energy) = nuts_transition(
                 eval,
                 &mut theta,
@@ -6123,6 +6288,9 @@ where
                 &mut ws,
             )?;
             if poll_stop() {
+                theta.copy_from_slice(&saved_theta);
+                grad.copy_from_slice(&saved_grad);
+                lp = saved_lp;
                 break;
             }
             if divergent && step >= late_retune_start {
@@ -6130,6 +6298,13 @@ where
             }
             eps = da.update(accept_stat);
             completed_retune_steps += 1;
+            record(
+                completed_retune_steps,
+                &theta,
+                &grad,
+                divergent,
+                ws.subdivided,
+            );
             on_step(false, divergent);
         }
         if completed_retune_steps == 0 {
@@ -6156,6 +6331,10 @@ where
         }
         let mut step_rng = Substream::from_phase_key(prod_key, chain_id, step as u64);
         let prev_rejects = ws.n_walnuts_reversibility_rejects;
+        saved_theta.copy_from_slice(&theta);
+        saved_grad.copy_from_slice(&grad);
+        let saved_lp = lp;
+        ws.subdivided = false;
         let (_accept_stat, divergent, energy) = nuts_transition(
             eval,
             &mut theta,
@@ -6168,6 +6347,9 @@ where
             &mut ws,
         )?;
         if poll_stop() {
+            theta.copy_from_slice(&saved_theta);
+            grad.copy_from_slice(&saved_grad);
+            lp = saved_lp;
             ws.n_walnuts_reversibility_rejects = prev_rejects;
             break;
         }
@@ -6179,16 +6361,32 @@ where
         on_post_draw(step, eval, &mut theta, &mut lp, &mut grad, &mut hook_rng)?;
         draws.extend_from_slice(&theta);
         energies.push(energy);
+        record(
+            completed_retune_steps + step + 1,
+            &theta,
+            &grad,
+            divergent,
+            ws.subdivided,
+        );
         on_step(true, divergent);
     }
 
-    Ok(NutsChainOutput {
-        draws,
-        energies,
-        n_divergent,
-        n_walnuts_reversibility_rejects: ws.n_walnuts_reversibility_rejects,
-        final_step_size: final_eps,
-        inv_mass_diag: metric.inv_mass_diag,
+    Ok(NutsSegment {
+        final_theta: theta,
+        final_lp: lp,
+        final_grad: grad,
+        completed_retune_steps,
+        last_divergence,
+        last_subdivision,
+        moments,
+        chain: NutsChainOutput {
+            draws,
+            energies,
+            n_divergent,
+            n_walnuts_reversibility_rejects: ws.n_walnuts_reversibility_rejects,
+            final_step_size: final_eps,
+            inv_mass_diag: metric.inv_mass_diag,
+        },
     })
 }
 
@@ -6850,7 +7048,6 @@ pub fn pool_metric_across_chains(
             write_fisher_inv_mass_from_parts(
                 &pooled_pos,
                 &pooled_score,
-                total_distinct,
                 &pooled_pos_hist,
                 &pooled_grad_hist,
                 &mut inv_mass,
