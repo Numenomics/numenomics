@@ -741,10 +741,27 @@ impl DoubleFloat {
     #[must_use]
     fn two_prod(lhs: f32, rhs: f32) -> Self {
         let prod = lhs * rhs;
-        let (lhs_hi, lhs_lo) = Self::split_f32(lhs);
-        let (rhs_hi, rhs_lo) = Self::split_f32(rhs);
-        let err = ((lhs_hi * rhs_hi - prod) + lhs_hi * rhs_lo + lhs_lo * rhs_hi) + lhs_lo * rhs_lo;
-        Self { hi: prod, lo: err }
+        // A split can overflow even for a finite product. Scale the
+        // larger operand *and the rounded product* by an exact power of
+        // two. Undo the scaling only on the residual: the rounded high
+        // half of MAX itself would overflow when scaled back.
+        let (mut a, mut b) = (lhs, rhs);
+        let mut scale = 1.0;
+        if lhs.abs().max(rhs.abs()) >= f32::MAX / 4097.0 || prod.abs() > f32::MAX / 2.0 {
+            scale = 8192.0;
+            if lhs.abs() >= rhs.abs() {
+                a /= scale;
+            } else {
+                b /= scale;
+            }
+        }
+        let (a_hi, a_lo) = Self::split_f32(a);
+        let (b_hi, b_lo) = Self::split_f32(b);
+        let err = ((a_hi * b_hi - prod / scale) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
+        Self {
+            hi: prod,
+            lo: err * scale,
+        }
     }
 }
 
@@ -975,16 +992,27 @@ fn df_two_sum(a: f32, b: f32) -> vec2<f32> {
     return vec2<f32>(s, e);
 }
 
-fn df_two_prod(a: f32, b: f32) -> vec2<f32> {
-    let p = a * b;
+fn df_two_prod(lhs: f32, rhs: f32) -> vec2<f32> {
+    let p = lhs * rhs;
+    var a = lhs;
+    var b = rhs;
+    var scale = 1.0f;
+    if (max(abs(lhs), abs(rhs)) >= 8.3056465e34f || abs(p) > 1.7014117e38f) {
+        scale = 8192.0f;
+        if (abs(lhs) >= abs(rhs)) {
+            a = a / scale;
+        } else {
+            b = b / scale;
+        }
+    }
     let c_a = 4097.0f * a;
     let a_hi = c_a - (c_a - a);
     let a_lo = a - a_hi;
     let c_b = 4097.0f * b;
     let b_hi = c_b - (c_b - b);
     let b_lo = b - b_hi;
-    let err = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
-    return vec2<f32>(p, err);
+    let err = ((a_hi * b_hi - p / scale) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
+    return vec2<f32>(p, err * scale);
 }
 
 // Dekker double-float addition: internal `df_quick_two_sum(a, b)` requires `|a| >= |b|`;

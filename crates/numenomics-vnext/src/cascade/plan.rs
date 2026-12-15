@@ -15,8 +15,8 @@
 //!    weight `>= 1 / (2 (B + 1))`, [`RadialF2`](crate::cascade::RadialF2) tails, DEO ladder sized
 //!    to the sampling budget); a constant Hessian selects `ROW-MHMC` with Newton–Cholesky
 //!    whitening when affordable, otherwise a fitted [`FrozenDplrHarmonic`].
-//!    Everything else runs WALNUTS-enabled NUTS (micro-stepping kept on
-//!    in production) in the whitened, pulled-back coordinates.
+//!    Everything else runs NUTS with a fixed metric and a warmup-selected
+//!    WALNUTS policy in the whitened, pulled-back coordinates.
 //! 4. **Optional coupled burn-in certificate** ([`certify_uncensored_coupled_burnin`]): `L`-lag
 //!    coupled HMC pairs; any censored pair voids the certificate (`tv_upper = 1`), and with
 //!    `require_coupled_burnin` the run abstains instead of conditioning on `tau <= cap`.
@@ -29,7 +29,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use numenomics_algo::nuts::{
-    LowRankDiagMetric, NutsConfig, run_nuts_chain_with_pretrained_metric_until,
+    LowRankDiagMetric, NutsConfig, NutsSegment, metric_scale_ratio, run_nuts_segment_until,
 };
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::PhaseDomain;
@@ -142,7 +142,7 @@ pub use clock::{Deadline, Stopwatch};
 /// Production kernel of a [`CascadePlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CascadeKernel {
-    /// WALNUTS-enabled multinomial NUTS in whitened (pulled-back) coordinates.
+    /// Multinomial NUTS with a warmup-selected WALNUTS policy.
     WalnutsNuts,
     /// `ROW-MHMC` with a fitted frozen DPLR split-harmonic integrator.
     RowMhmc,
@@ -153,7 +153,9 @@ pub enum CascadeKernel {
 /// Inputs of [`run_cascade`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct CascadeRunConfig {
-    /// Hard cap on target evaluations (values and gradients each count one).
+    /// Hard cap on target evaluations (values and gradients each count one), or `0` for
+    /// Cascade's uncapped default warmup/production schedule (metering evaluations without
+    /// mid-run cutoffs and using `thin = 1`).
     pub max_evals: usize,
     /// Optional wall-clock budget in seconds.
     pub max_seconds: Option<f64>,
@@ -846,13 +848,13 @@ fn latent_target<'a>(base: &'a dyn Target, geo: &'a LatentGeometry) -> LatentTar
 /// Production move of a fitted plan.
 #[derive(Clone, Debug)]
 pub enum PlanKernel {
-    /// WALNUTS NUTS with a frozen diagonal metric and per-chain step sizes.
+    /// NUTS with a frozen residual metric and per-chain step sizes.
     Nuts {
-        /// Frozen diagonal inverse mass in `y`.
-        inv_mass: Vec<f64>,
+        /// Frozen diagonal plus low-rank inverse mass in `y`.
+        metric: LowRankDiagMetric,
         /// Per-chain step sizes.
         step_sizes: Vec<f64>,
-        /// NUTS settings (WALNUTS on, kept in production).
+        /// Fixed production settings, including the WALNUTS policy.
         config: NutsConfig,
         /// Warmup cost per transition.
         cost_per_draw: f64,
@@ -902,9 +904,17 @@ struct Ctx<'a> {
     clock: &'a Stopwatch,
 }
 
+/// Internal ceiling (`2^50`, exact in IEEE-754 `f64`) used when `CascadeRunConfig::max_evals == 0`
+/// so evaluation counters continue metering exact oracle usage without imposing a mid-run cutoff.
+const UNCAPPED_EVAL_CEILING: u64 = 1_u64 << 50;
+
 impl Ctx<'_> {
     fn d(&self) -> usize {
         self.target.dim()
+    }
+
+    fn uncapped(&self) -> bool {
+        self.cfg.max_evals == 0
     }
 
     fn warm_left(&self) -> u64 {
@@ -946,29 +956,17 @@ fn identity_chol(d: usize) -> Vec<f64> {
     l
 }
 
-/// Stan-style regularized diagonal variance from pooled draws.
-fn regularized_var(draws: &[&Vec<f64>], d: usize) -> Option<Vec<f64>> {
-    let n = draws.len();
-    if n < 10 {
-        return None;
-    }
-    let nf = n as f64;
-    let mut out = vec![0.0; d];
-    for (i, o) in out.iter_mut().enumerate() {
-        let m = draws.iter().map(|x| x[i]).sum::<f64>() / nf;
-        let v = draws.iter().map(|x| (x[i] - m).powi(2)).sum::<f64>() / (nf - 1.0);
-        *o = (nf / (nf + 5.0)) * v + 1e-3 * (5.0 / (nf + 5.0));
-    }
-    out.iter().all(|v| v.is_finite() && *v > 0.0).then_some(out)
-}
-
 /// Phase 1: basins.
 fn find_basins(ctx: &Ctx<'_>, diag: &mut CascadeDiagnostics) -> Option<MultipathReference> {
     let d = ctx.d();
     let pf_cap = 6000_u64.saturating_add(250 * d as u64);
-    let pf_budget = ((0.10 * ctx.cfg.max_evals as f64) as u64)
-        .min(pf_cap)
-        .min(ctx.warm_left() * 45 / 100);
+    let pf_budget = if ctx.uncapped() {
+        pf_cap
+    } else {
+        ((0.10 * ctx.cfg.max_evals as f64) as u64)
+            .min(pf_cap)
+            .min(ctx.warm_left() * 45 / 100)
+    };
     if pf_budget < 4 * (d as u64 + 1) {
         diag.notes
             .push(format!("pathfinder skipped: {pf_budget} evals < 4 (d + 1)"));
@@ -991,6 +989,9 @@ fn find_basins(ctx: &Ctx<'_>, diag: &mut CascadeDiagnostics) -> Option<Multipath
         }
     };
     if pilot {
+        if r.basins.len() == 1 && pf_budget.saturating_sub(guard.used()) >= 256 {
+            probe_distant_well(&guard, &mut r, pf_budget);
+        }
         let n = (pf_budget as usize / 14).clamp(96, 320);
         let mut rng = sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, 1, StreamTag::Proposal, 0);
         for round in 0..2 {
@@ -1042,6 +1043,56 @@ fn find_basins(ctx: &Ctx<'_>, diag: &mut CascadeDiagnostics) -> Option<Multipath
         }
     }
     Some(r)
+}
+
+/// A locally Gaussian well can have negligible importance-weight variation
+/// even when a second well has equal mass. Probe concentric shells before
+/// the Gaussian fast path. Require a density rebound as well as a positive
+/// Gaussian residual, so a diffuse monotone tail alone cannot trigger a fit.
+fn probe_distant_well(guard: &BudgetedTarget<'_>, r: &mut MultipathReference, budget: u64) {
+    let q = &r.basins[0].q;
+    let d = guard.dim();
+    let peak = guard.log_density(&q.mean);
+    let mut best = None;
+    let mut best_lp = f64::NEG_INFINITY;
+    let mut rng = sampling::stream(r.config.seed, PhaseDomain::Pilot, 7, StreamTag::Proposal, 0);
+    let n_dirs = if d == 1 { 1 } else { 16 };
+    for i in 0..n_dirs {
+        let mut dir = if d == 2 {
+            let (s, c) = (std::f64::consts::PI * i as f64 / 16.0).sin_cos();
+            vec![c, s]
+        } else {
+            sampling::std_normal_vec(&mut rng, d)
+        };
+        let norm = linalg::dot(&dir, &dir).sqrt().max(f64::MIN_POSITIVE);
+        for x in &mut dir {
+            *x /= norm;
+        }
+        for sign in [-1.0, 1.0] {
+            let mut trough = peak;
+            for radius in [4.0, 8.0, 14.0] {
+                if guard.exhausted() {
+                    return;
+                }
+                let z: Vec<_> = dir.iter().map(|x| sign * radius * x).collect();
+                let x = q.unwhiten(&z);
+                let lp = guard.log_density(&x);
+                if lp.is_finite()
+                    && lp > best_lp
+                    && lp > trough + 1.0
+                    && lp - peak + 0.5 * radius * radius > 3.0
+                {
+                    best = Some(x);
+                    best_lp = lp;
+                }
+                trough = trough.min(lp);
+            }
+        }
+    }
+    if let Some(start) = best {
+        r.config.max_evals = r.n_evals + budget.saturating_sub(guard.used()) as usize;
+        r.restart_directed(guard, &start);
+    }
 }
 
 fn halton_normal(index: usize, d: usize) -> Vec<f64> {
@@ -1307,11 +1358,15 @@ fn discover_on(
     }
     let reserve = downstream_discovery_reserve(ctx);
     let avail = ctx.warm_left().saturating_sub(reserve);
-    let share_cap = ((ctx.warm_left() as f64 * budget_share) as u64).min(avail);
+    let share_cap = if ctx.uncapped() {
+        (4 * min_stage1_discovery_evals(d)).max(8_000).min(avail)
+    } else {
+        ((ctx.warm_left() as f64 * budget_share) as u64).min(avail)
+    };
     let full = allow_full
         && d <= 36
         && ctx.cfg.enable_cgtt
-        && ctx.cfg.max_evals >= 1500.max(40 * d)
+        && (ctx.uncapped() || ctx.cfg.max_evals >= 1500.max(40 * d))
         && share_cap >= min_stage1_discovery_evals(d);
     // Without the full gate only Stage 0 fits (exact 32 gradient evaluations): it either
     // declines (constant Hessian) or cancels immediately after Stage 0 before Stage 1 begins.
@@ -1440,37 +1495,16 @@ fn discover(
     )
 }
 
-/// Compute a local SPD inverse-Hessian Cholesky factor `L_pre` at `x_ref` for
-/// `GL(d)`-invariant pre-whitened CGTT discovery (`2 d + 1` gradients).
-fn local_hessian_prewhitener(
-    ctx: &Ctx<'_>,
+/// Central differences shared by the exact Gaussian and CGTT charts.
+fn local_curvature(
+    guard: &BudgetedTarget<'_>,
     x_ref: &[f64],
     scale: &[f64],
-    disc_dl: Option<Deadline>,
-) -> Option<(Vec<f64>, Vec<f64>)> {
-    let d = ctx.d();
-    if d == 0
-        || d > 24
-        || disc_dl.is_some_and(|dl| dl.passed())
-        || !x_ref.iter().all(|v| v.is_finite())
-    {
-        return None;
-    }
-    let need = 2 * d as u64 + 2;
-    let min_after = downstream_discovery_reserve(ctx) + min_stage1_discovery_evals(d);
-    if ctx.warm_left() < need + min_after {
-        return None;
-    }
-    let stop = ctx.budget.used().saturating_add(need).min(ctx.warm_stop);
-    let guard = BudgetedTarget::new(
-        ctx.target,
-        ctx.budget,
-        stop,
-        need,
-        disc_dl.or(ctx.warm_deadline),
-    );
+) -> Option<(f64, Vec<f64>, Vec<f64>)> {
+    let d = x_ref.len();
     let mut g0 = vec![0.0; d];
-    if !guard.log_density_grad(x_ref, &mut g0).is_finite() {
+    let lp = guard.log_density_grad(x_ref, &mut g0);
+    if !lp.is_finite() || !g0.iter().all(|v| v.is_finite()) {
         return None;
     }
     let mut neg_h = vec![0.0; d * d];
@@ -1495,21 +1529,82 @@ fn local_hessian_prewhitener(
     if guard.exhausted() || !neg_h.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let (vals, vecs) = linalg::sym_eig(&neg_h, d);
-    if !vals.iter().all(|v| v.is_finite()) {
+    for i in 0..d {
+        for j in 0..i {
+            let v = f64::midpoint(neg_h[i * d + j], neg_h[j * d + i]);
+            neg_h[i * d + j] = v;
+            neg_h[j * d + i] = v;
+        }
+    }
+    Some((lp, g0, neg_h))
+}
+
+/// Compute a local SPD inverse-Hessian Cholesky factor `L_pre` at `x_ref` for
+/// `GL(d)`-invariant pre-whitened CGTT discovery. An unfinished
+/// Pathfinder path may stop off the conditional ridge, where curvature is
+/// indefinite. Try bounded Newton steps to find a usable local chart. Only
+/// the unregularized, positive-definite Hessian can supply that chart.
+fn local_hessian_prewhitener(
+    ctx: &Ctx<'_>,
+    x_ref: &[f64],
+    scale: &[f64],
+    disc_dl: Option<Deadline>,
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let d = ctx.d();
+    if d == 0
+        || d > 24
+        || disc_dl.is_some_and(|dl| dl.passed())
+        || !x_ref.iter().all(|v| v.is_finite())
+    {
         return None;
     }
-    let max_lam = vals.iter().copied().fold(0.0_f64, f64::max);
-    let min_lam = vals.iter().copied().fold(f64::INFINITY, f64::min);
-    if !(max_lam > 1e-8) || !(min_lam > 0.0) {
+    let need = 2 * d as u64 + 2;
+    let min_after = downstream_discovery_reserve(ctx) + min_stage1_discovery_evals(d);
+    if ctx.warm_left() < need + min_after {
         return None;
     }
-    let mut cov = linalg::eig_rebuild(&vals, &vecs, d, |lam| 1.0 / lam.clamp(1e-8, 1e8));
-    linalg::cholesky(&mut cov, d).ok()?;
-    if !cov.iter().all(|v| v.is_finite()) {
-        return None;
+    let allowance = (10 * need).min(ctx.warm_left() - min_after);
+    let stop = ctx
+        .budget
+        .used()
+        .saturating_add(allowance)
+        .min(ctx.warm_stop);
+    let guard = BudgetedTarget::new(
+        ctx.target,
+        ctx.budget,
+        stop,
+        allowance,
+        disc_dl.or(ctx.warm_deadline),
+    );
+    let mut center = x_ref.to_vec();
+    let mut best = None;
+    for _ in 0..allowance / need {
+        let Some((_, g0, neg_h)) = local_curvature(&guard, &center, scale) else {
+            break;
+        };
+        let (vals, vecs) = linalg::sym_eig(&neg_h, d);
+        if !vals.iter().all(|v| v.is_finite()) {
+            break;
+        }
+        let max_lam = vals.iter().copied().fold(0.0_f64, f64::max);
+        let min_lam = vals.iter().copied().fold(f64::INFINITY, f64::min);
+        if min_lam > 1e-8 && max_lam < 1e8 {
+            let mut cov = linalg::eig_rebuild(&vals, &vecs, d, f64::recip);
+            if linalg::cholesky(&mut cov, d).is_ok() && cov.iter().all(|v| v.is_finite()) {
+                best = Some((center.clone(), cov));
+            }
+        }
+        let inv = linalg::eig_rebuild(&vals, &vecs, d, |lam| lam.abs().max(0.5).recip());
+        let step = linalg::matvec(&inv, d, d, &g0);
+        let len = linalg::dot(&step, &step).sqrt();
+        if len < 1e-6 || max_lam > 1e7 {
+            break;
+        }
+        for (x, dx) in center.iter_mut().zip(step) {
+            *x += dx / len.max(1.0);
+        }
     }
-    Some((x_ref.to_vec(), cov))
+    best
 }
 
 /// Solve `pre_l * X = dom_chol` column-by-column; since both are lower triangular,
@@ -1821,22 +1916,33 @@ fn fit(ctx: &Ctx<'_>, diag: &mut CascadeDiagnostics) -> CascadePlan {
         }
     }
 
-    let routed =
-        if d <= 96 && (multimodal || multiscale || diag.heavy_tailed) && reference.is_some() {
-            CascadeKernel::MultiChartBridge
-        } else if constant_hessian == Some(true) {
-            CascadeKernel::RowMhmc
-        } else {
-            if d > 96
-                && (multimodal || multiscale || diag.heavy_tailed)
-                && ctx.cfg.force_kernel.is_none()
-            {
-                diag.notes.push(format!(
-                    "bridge bypassed for high dimension ({d}d > 96); routing to NUTS"
-                ));
-            }
-            CascadeKernel::WalnutsNuts
-        };
+    // A long list of unfinished optimization paths can look disconnected
+    // under straight-line interpolation. Without two certified peaks a
+    // large chart bank is expensive and poorly supported. Use these paths
+    // as chain starts instead.
+    let diffuse_paths = d > 16
+        && reference.as_ref().is_some_and(|r| {
+            r.basins.len() > 12 && r.basins.iter().filter(|b| b.laplace.is_some()).count() < 2
+        });
+    let routed = if d <= 96
+        && !diffuse_paths
+        && (multimodal || multiscale || diag.heavy_tailed)
+        && reference.is_some()
+    {
+        CascadeKernel::MultiChartBridge
+    } else if constant_hessian == Some(true) && !multimodal {
+        CascadeKernel::RowMhmc
+    } else {
+        if d > 96
+            && (multimodal || multiscale || diag.heavy_tailed)
+            && ctx.cfg.force_kernel.is_none()
+        {
+            diag.notes.push(format!(
+                "bridge bypassed for high dimension ({d}d > 96); routing to NUTS"
+            ));
+        }
+        CascadeKernel::WalnutsNuts
+    };
     let mut kernel = ctx.cfg.force_kernel.unwrap_or(routed);
     if kernel == CascadeKernel::MultiChartBridge && reference.is_none() {
         kernel = CascadeKernel::WalnutsNuts;
@@ -1893,36 +1999,42 @@ fn fit(ctx: &Ctx<'_>, diag: &mut CascadeDiagnostics) -> CascadePlan {
                 .is_some_and(|lap| (r.basins[0].q.log_det_half() - lap.log_det_half()).abs() > 0.5);
             rank == 0
                 && (diag.n_basins_effective >= 2
+                    || (d > 16 && r.basins.len() > 1)
                     || diag.psis_k_hat.is_some_and(|k| k > 0.45)
                     || lap_mismatch)
         }) {
             let mut weights = diag.basin_weights.clone();
+            if d > 16 {
+                starts = r.dispersed_starts(ctx.chains());
+            }
             for (b, w) in r.basins.iter().zip(&mut weights) {
-                if *w >= EFFECTIVE_WEIGHT {
-                    starts.push(b.q.mean.as_slice());
-                } else {
+                if *w < EFFECTIVE_WEIGHT {
                     *w = 0.0;
+                } else if d <= 16 {
+                    starts.push(b.q.mean.as_slice());
                 }
             }
             let sum = weights.iter().sum::<f64>();
-            for w in &mut weights {
-                *w /= sum;
-            }
-            let (mean, mut cov) = basin_moments(r, &weights);
-            if d > 64 && !exact_whitened {
-                let diag_sd: Vec<f64> = (0..d)
-                    .map(|i| {
-                        let v = cov[i * d + i];
-                        if v.is_finite() && v > 0.0 {
-                            v.sqrt().clamp(1e-4, 1e4)
-                        } else {
-                            1.0
-                        }
-                    })
-                    .collect();
-                geometry.set_diagonal(mean, diag_sd);
-            } else if linalg::cholesky(&mut cov, d).is_ok() {
-                geometry.set_dense(mean, cov);
+            if sum > 0.0 {
+                for w in &mut weights {
+                    *w /= sum;
+                }
+                let (mean, mut cov) = basin_moments(r, &weights);
+                if d > 64 && !exact_whitened {
+                    let diag_sd: Vec<f64> = (0..d)
+                        .map(|i| {
+                            let v = cov[i * d + i];
+                            if v.is_finite() && v > 0.0 {
+                                v.sqrt().clamp(1e-4, 1e4)
+                            } else {
+                                1.0
+                            }
+                        })
+                        .collect();
+                    geometry.set_diagonal(mean, diag_sd);
+                } else if linalg::cholesky(&mut cov, d).is_ok() {
+                    geometry.set_dense(mean, cov);
+                }
             }
         } else if d > 64 && rank == 0 && !exact_whitened {
             let diag_sd: Vec<f64> = (0..d)
@@ -1984,33 +2096,7 @@ fn try_exact_hessian_whitening(
         return None;
     }
     let guard = ctx.warm_guard(2 * d as u64 + 2);
-    let mut g0 = vec![0.0; d];
-    let lp0 = guard.log_density_grad(x0, &mut g0);
-    if !lp0.is_finite() {
-        return None;
-    }
-    let mut p_raw = vec![0.0; d * d];
-    let mut x = x0.to_vec();
-    let mut plus = vec![0.0; d];
-    let mut minus = vec![0.0; d];
-    for j in 0..d {
-        let h = 1e-4 * scale[j].clamp(1e-3, 1e3);
-        x[j] = x0[j] + h;
-        if !guard.log_density_grad(&x, &mut plus).is_finite() {
-            return None;
-        }
-        x[j] = x0[j] - h;
-        if !guard.log_density_grad(&x, &mut minus).is_finite() {
-            return None;
-        }
-        x[j] = x0[j];
-        for i in 0..d {
-            p_raw[i * d + j] = (minus[i] - plus[i]) / (2.0 * h);
-        }
-    }
-    if guard.exhausted() || !p_raw.iter().all(|v| v.is_finite()) {
-        return None;
-    }
+    let (lp0, g0, p_raw) = local_curvature(&guard, x0, scale)?;
     let (vals, vecs) = linalg::sym_eig(&p_raw, d);
     let max_lam = vals.iter().copied().fold(0.0_f64, f64::max);
     if !vals.iter().all(|v| v.is_finite()) || max_lam <= 1e-8 {
@@ -2239,10 +2325,12 @@ fn fit_dplr(draws: &[&Vec<f64>], d: usize) -> Option<(FrozenDplrHarmonic, usize)
 
 // ---------------------------------------------------------------------------- NUTS
 
+const PILOT_DEPTH: usize = 5;
+
 fn walnuts_config() -> NutsConfig {
     NutsConfig {
-        target_accept: 0.85,
-        max_tree_depth: 9,
+        target_accept: 0.80,
+        max_tree_depth: PILOT_DEPTH,
         enable_walnuts_microstep: true,
         walnuts_always_in_production: true,
         walnuts_randomized: true,
@@ -2250,67 +2338,78 @@ fn walnuts_config() -> NutsConfig {
     }
 }
 
-struct NutsSegmentOut {
-    draws: Vec<Vec<f64>>,
-    final_step_size: f64,
-    n_divergent: u64,
-    n_walnuts_reversibility_rejects: u64,
-    completed_retune_steps: usize,
+/// A failed initial evaluation is the only case with no checkpoint. In
+/// particular a segment interrupted during retuning still has a position.
+struct Pilot {
+    segment: Option<NutsSegment>,
+    evals: u64,
 }
 
-/// One NUTS segment from `init`: stops immediately on `guard.exhausted()` so aborted
-/// transitions never poison dual averaging, divergence/rejection counts, or production draws.
-fn nuts_segment(
-    lt: &dyn Target,
-    guard: &BudgetedTarget<'_>,
-    init: &[f64],
-    inv_mass: &[f64],
-    eps: f64,
-    n_retune: usize,
-    n_draws: usize,
-    config: &NutsConfig,
-    seed: u64,
-    chain: u32,
-) -> NutsSegmentOut {
-    let d = init.len();
-    let mut ev = TargetEvaluator::new(lt);
-    let mut completed_retune_steps = 0_usize;
-    let res = run_nuts_chain_with_pretrained_metric_until(
-        &mut ev,
-        init,
-        LowRankDiagMetric::diagonal(inv_mass),
-        eps,
-        n_retune,
-        n_draws,
-        config,
-        seed,
-        chain,
-        || guard.exhausted(),
-        |prod, _divergent| {
-            if !prod {
-                completed_retune_steps += 1;
-            }
-        },
-    );
-    match res {
-        Ok(out) => {
-            let draws: Vec<Vec<f64>> = out.draws.chunks_exact(d).map(<[f64]>::to_vec).collect();
-            NutsSegmentOut {
-                draws,
-                final_step_size: out.final_step_size,
-                n_divergent: out.n_divergent,
-                n_walnuts_reversibility_rejects: out.n_walnuts_reversibility_rejects,
-                completed_retune_steps,
-            }
-        }
-        Err(_) => NutsSegmentOut {
-            draws: Vec::new(),
-            final_step_size: eps,
-            n_divergent: 0,
-            n_walnuts_reversibility_rejects: 0,
-            completed_retune_steps: 0,
-        },
+impl Pilot {
+    fn position<'a>(&'a self, initial: &'a [f64]) -> &'a [f64] {
+        self.segment.as_ref().map_or(initial, |s| &s.final_theta)
     }
+
+    fn cost(&self) -> Option<f64> {
+        let n = self.segment.as_ref()?.steps();
+        (n > 0).then(|| self.evals as f64 / n as f64)
+    }
+
+    fn step_size(&self) -> Option<f64> {
+        let s = self.segment.as_ref()?;
+        let eps = s.chain.final_step_size;
+        (s.completed_retune_steps >= 3 && eps.is_finite() && eps > 0.0).then_some(eps)
+    }
+
+    fn late_divergence(&self) -> bool {
+        self.segment
+            .as_ref()
+            .is_some_and(|s| s.last_divergence > s.steps() / 2)
+    }
+}
+
+/// Use only completed warmup evidence. Never move a chain to a sibling's
+/// position or change its step size in production.
+fn rescue_steps(steps: &mut [f64], pilots: &[Pilot]) {
+    let mut healthy: Vec<_> = steps
+        .iter()
+        .zip(pilots)
+        .filter(|(_, p)| !p.late_divergence() && p.step_size().is_some())
+        .map(|(&eps, _)| eps)
+        .collect();
+    if healthy.len() < 3 {
+        return;
+    }
+    healthy.sort_by(f64::total_cmp);
+    let median = healthy[healthy.len() / 2];
+    for (i, eps) in steps.iter_mut().enumerate() {
+        if *eps < median / 4.0
+            && pilots
+                .iter()
+                .enumerate()
+                .all(|(j, p)| i == j || !p.late_divergence())
+        {
+            *eps = median * 0.75;
+        }
+    }
+}
+
+/// Compare the slowest pilot with the budget per retained draw. Each
+/// additional doubling can double cost. Leave slack for occasional deep trees.
+#[cfg(test)]
+fn production_schedule(cost: f64, allowance: f64) -> (usize, f64) {
+    production_schedule_from(PILOT_DEPTH, cost, allowance)
+}
+
+fn production_schedule_from(base_depth: usize, cost: f64, allowance: f64) -> (usize, f64) {
+    let mut depth = base_depth;
+    let mut projected = cost.max(1.0);
+    let limit = if allowance >= 16.0 * projected { 8 } else { 7 }.max(base_depth);
+    while depth < limit && allowance >= 2.5 * projected {
+        depth += 1;
+        projected *= 2.0;
+    }
+    (depth, projected)
 }
 
 fn fit_nuts(
@@ -2321,11 +2420,6 @@ fn fit_nuts(
 ) -> (PlanKernel, Vec<Vec<f64>>) {
     let d = ctx.d();
     let mut config = walnuts_config();
-    if !starts.is_empty() && d <= 64 {
-        // A single metric spanning several local tangents needs a more
-        // conservative integration step in the high-curvature stretches.
-        config.target_accept = 0.95;
-    }
     let c = ctx.chains();
     let mut inits0 = chain_inits(ctx, if starts.is_empty() { 0.5 } else { 0.25 });
     for (init, mean) in inits0.iter_mut().zip(starts.iter().cycle()) {
@@ -2333,142 +2427,246 @@ fn fit_nuts(
             *x += mu;
         }
     }
-    // Partition remaining warmup eval budget: 65% Stage A, guaranteeing >= 35% for Stage B.
-    let stage_a_total = ctx.warm_left() * 65 / 100;
-    let stage_a_stop = ctx
-        .budget
-        .used()
-        .saturating_add(stage_a_total)
-        .min(ctx.warm_stop);
-    let per_chain_a = stage_a_total / c as u64;
-    // Stage A: step-size retune + metric draws under the unit metric (cost guess 16 / step).
-    let steps = (per_chain_a / 16) as usize;
-    let a_retune = (steps / 2).clamp(10, 150);
-    let a_draws = (steps / 2).clamp(10, 150);
-    let ones = vec![1.0; d];
-    let stage_a: Vec<(Vec<Vec<f64>>, f64, usize, u64)> = ctx.map_chains(|k| {
-        let guard = BudgetedTarget::new(
-            ctx.target,
-            ctx.budget,
-            stage_a_stop,
-            per_chain_a,
-            ctx.warm_deadline,
-        );
-        let lt = latent_target(&guard, geo);
-        let seg = nuts_segment(
-            &lt,
-            &guard,
-            &inits0[k],
-            &ones,
-            f64::NAN,
-            a_retune,
-            a_draws,
-            &config,
-            mix(ctx.cfg.seed, 10, k as u64),
-            k as u32,
-        );
-        (
-            seg.draws,
-            seg.final_step_size,
-            seg.completed_retune_steps,
-            guard.used(),
-        )
-    });
-    let cost_a: u64 = stage_a.iter().map(|s| s.3).sum();
-    let steps_a: usize = stage_a.iter().map(|s| s.0.len() + s.2).sum();
-    let pooled: Vec<&Vec<f64>> = stage_a
-        .iter()
-        .flat_map(|s| s.0.iter().skip(s.0.len() / 3))
-        .collect();
-    let inv_mass = regularized_var(&pooled, d).unwrap_or_else(|| ones.clone());
-    let inits_b: Vec<Vec<f64>> = stage_a
-        .iter()
-        .zip(&inits0)
-        .map(|(s, i0)| s.0.last().cloned().unwrap_or_else(|| i0.clone()))
-        .collect();
-    // Stage B: retune the step size under the frozen metric.
-    let per_chain_b = ctx.warm_left() / c as u64;
-    let b_retune = ((per_chain_b / 12) as usize).clamp(5, 100);
-    let stage_b: Vec<(Vec<f64>, f64, usize, u64)> = ctx.map_chains(|k| {
+    // Stage A is evaluation-limited. The transition caps bound memory and
+    // leave unused cheap-target evaluations available to retune and sample.
+    let pilot_start = ctx.clock.elapsed();
+    let pilot_evals_start = ctx.budget.used();
+    let uncapped = ctx.uncapped();
+    let per_chain_a = ctx.warm_left() * 65 / 100 / c as u64;
+    let unit = LowRankDiagMetric::diagonal(&vec![1.0; d]);
+    let pilot = |k: usize,
+                 stage,
+                 allowance,
+                 init: &[f64],
+                 metric: &LowRankDiagMetric,
+                 eps,
+                 retune,
+                 draws,
+                 cfg: &NutsConfig| {
         let guard = BudgetedTarget::new(
             ctx.target,
             ctx.budget,
             ctx.warm_stop,
-            per_chain_b,
+            allowance,
             ctx.warm_deadline,
         );
         let lt = latent_target(&guard, geo);
-        let seg = nuts_segment(
-            &lt,
-            &guard,
-            &inits_b[k],
-            &inv_mass,
-            f64::NAN,
-            b_retune,
-            1,
-            &config,
-            mix(ctx.cfg.seed, 11, k as u64),
-            k as u32,
-        );
-        let fallback = stage_a[k].1;
-        let eps = if seg.completed_retune_steps >= 3
-            && seg.final_step_size.is_finite()
-            && seg.final_step_size > 0.0
-        {
-            seg.final_step_size
-        } else if fallback.is_finite() && fallback > 0.0 {
-            fallback
-        } else if seg.final_step_size.is_finite() && seg.final_step_size > 0.0 {
-            seg.final_step_size
-        } else {
-            0.1
-        };
-        let completed_b = seg.draws.len() + seg.completed_retune_steps;
-        (
-            seg.draws
-                .last()
-                .cloned()
-                .unwrap_or_else(|| inits_b[k].clone()),
+        let segment = run_nuts_segment_until(
+            &mut TargetEvaluator::new(&lt),
+            init,
+            metric.clone(),
             eps,
-            completed_b,
-            guard.used(),
+            retune,
+            draws,
+            cfg,
+            mix(ctx.cfg.seed, stage, k as u64),
+            k as u32,
+            || guard.exhausted(),
+        )
+        .ok();
+        Pilot {
+            segment,
+            evals: guard.used(),
+        }
+    };
+    let mut cfg_a = config.clone();
+    if uncapped {
+        cfg_a.max_tree_depth = 6;
+    }
+    let (retune_a, draws_a) = if uncapped { (150, 150) } else { (128, 128) };
+    let mut a = ctx.map_chains(|k| {
+        pilot(
+            k,
+            10,
+            per_chain_a,
+            &inits0[k],
+            &unit,
+            f64::NAN,
+            retune_a,
+            draws_a,
+            &cfg_a,
         )
     });
-    let cost_b: u64 = stage_b.iter().map(|s| s.3).sum();
-    let steps_b: usize = stage_b.iter().map(|s| s.2).sum();
-    let actual_steps = steps_a + steps_b;
-    let cost_per_draw = if actual_steps > 0 {
-        ((cost_a + cost_b) as f64 / actual_steps as f64).max(1.0)
-    } else {
-        16.0
-    };
-    let step_sizes: Vec<f64> = stage_b
-        .iter()
-        .map(|s| {
-            let eps = if s.1.is_finite() && s.1 > 0.0 {
-                s.1
-            } else {
-                0.1
-            };
+    let mut metric = NutsSegment::pooled_metric(d, a.iter().filter_map(|p| p.segment.as_ref()));
+    let mut scale = metric_scale_ratio(0.0, metric.log_det_inv_mass(), d);
+    let mut inits_after_a: Vec<Vec<f64>> =
+        (0..c).map(|k| a[k].position(&inits0[k]).to_vec()).collect();
+    if a.iter().any(Pilot::late_divergence) {
+        config.target_accept = 0.85;
+    }
+
+    // In uncapped default mode on medium/high-dimensional targets (`d > 16`), run a second
+    // expanding metric window under the Stage-A metric at deeper tree depth before freezing
+    // the residual mass matrix, mirroring multi-window HMC warmup so global ridge directions
+    // are captured after initial scale equilibration.
+    if uncapped && d > 16 {
+        let old_ld = metric.log_det_inv_mass();
+        let stage_a_needs_walnuts = geo.map.rank() > 0
+            || diag.heavy_tailed
+            || diag.n_basins_effective > 1
+            || diag.psis_k_hat.is_some_and(|k| k > 0.45)
+            || a.iter().any(|p| {
+                p.segment.as_ref().is_none_or(|s| {
+                    s.steps() < 8 || s.last_divergence.max(s.last_subdivision) > s.steps() / 2
+                })
+            });
+        let mut cfg_a2 = config.clone();
+        cfg_a2.enable_walnuts_microstep = stage_a_needs_walnuts;
+        cfg_a2.walnuts_always_in_production = stage_a_needs_walnuts;
+        cfg_a2.max_tree_depth = if stage_a_needs_walnuts { 7 } else { 8 };
+        let per_chain_a2 = ctx.warm_left() / c as u64;
+        let a2 = ctx.map_chains(|k| {
+            let eps0 = a[k]
+                .step_size()
+                .map_or(f64::NAN, |eps| (eps * scale).clamp(1e-7, 10.0));
+            pilot(
+                k,
+                12,
+                per_chain_a2,
+                &inits_after_a[k],
+                &metric,
+                eps0,
+                150,
+                250,
+                &cfg_a2,
+            )
+        });
+        if a2
+            .iter()
+            .filter_map(|p| p.segment.as_ref())
+            .map(NutsSegment::steps)
+            .sum::<usize>()
+            >= 64
+        {
+            let refined =
+                NutsSegment::pooled_metric(d, a2.iter().filter_map(|p| p.segment.as_ref()));
+            scale = metric_scale_ratio(old_ld, refined.log_det_inv_mass(), d);
+            metric = refined;
+            inits_after_a = (0..c)
+                .map(|k| a2[k].position(&inits_after_a[k]).to_vec())
+                .collect();
+            if a2.iter().any(Pilot::late_divergence) {
+                config.target_accept = 0.85;
+            }
+            a = a2;
+        }
+    }
+    let cost_a = a.iter().filter_map(Pilot::cost).fold(0.0, f64::max);
+
+    // Stage B spends the remaining warmup budget at the new metric. Use
+    // each chain's measured cost and account for the change in metric volume.
+    let per_chain_b = ctx.warm_left() / c as u64;
+    let rescaled = |k: usize| a[k].step_size().map(|eps| (eps * scale).clamp(1e-7, 10.0));
+    let mut cfg_b = config.clone();
+    if uncapped {
+        let stage_b_walnuts = d <= 32
+            || geo.map.rank() > 0
+            || diag.heavy_tailed
+            || diag.n_basins_effective > 1
+            || diag.psis_k_hat.is_some_and(|k| k > 0.45)
+            || a.iter().any(|p| {
+                p.segment.as_ref().is_none_or(|s| {
+                    s.steps() < 8 || s.last_divergence.max(s.last_subdivision) > s.steps() / 2
+                })
+            });
+        cfg_b.enable_walnuts_microstep = stage_b_walnuts;
+        cfg_b.walnuts_always_in_production = stage_b_walnuts;
+        cfg_b.max_tree_depth = if stage_b_walnuts { 7 } else { 8 };
+    }
+    let b = ctx.map_chains(|k| {
+        let cost = a[k].cost().unwrap_or(cost_a.max(1.0));
+        // Longer windows help high-dimensional scales equilibrate. On
+        // small curved targets leave that budget for independent momenta
+        // under the frozen kernel rather than prolonged dual averaging.
+        let retune = if uncapped {
+            if d <= 16 { 150 } else { 200 }
+        } else {
+            let max_retune = if d <= 16 { 150 } else { 512 };
+            ((per_chain_b as f64 / cost) as usize).clamp(5, max_retune)
+        };
+        pilot(
+            k,
+            11,
+            per_chain_b,
+            &inits_after_a[k],
+            &metric,
+            rescaled(k).unwrap_or(f64::NAN),
+            retune,
+            0,
+            &cfg_b,
+        )
+    });
+    let mut step_sizes: Vec<_> = (0..c)
+        .map(|k| {
+            let eps = b[k].step_size().or_else(|| rescaled(k)).unwrap_or(0.1);
             if geo.map.rank() > 0 {
-                // In standardized coordinates the leapfrog energy error
-                // accumulates across the Gaussian fibers. Keep a margin
-                // below the WALNUTS subdivision threshold.
                 eps.min(0.45 / (d as f64).powf(0.25))
             } else {
                 eps
             }
         })
         .collect();
+    rescue_steps(&mut step_sizes, &b);
+    let inits = (0..c)
+        .map(|k| b[k].position(&inits_after_a[k]).to_vec())
+        .collect();
+    // With zero retune steps the production API preserves the input switch,
+    // so freeze both switches here. No decision depends on a production state.
+    let keep_walnuts = geo.map.rank() > 0
+        || diag.heavy_tailed
+        || diag.n_basins_effective > 1
+        || diag.psis_k_hat.is_some_and(|k| k > 0.45)
+        || a.iter().chain(&b).any(|p| {
+            p.segment.as_ref().is_none_or(|s| {
+                s.steps() < 8
+                    || (d <= 32 && (s.last_divergence > 0 || s.last_subdivision > 0))
+                    || s.last_divergence.max(s.last_subdivision) > s.steps() / 2
+            })
+        });
+    config.enable_walnuts_microstep = keep_walnuts;
+    config.walnuts_always_in_production = keep_walnuts;
+
+    let cost = b
+        .iter()
+        .filter_map(Pilot::cost)
+        .fold(cost_a, f64::max)
+        .max(1.0);
+    // If even the average pilot exceeds the cost of a full pilot-depth
+    // tree by half, dyadic retries dominate. A one-nat threshold still
+    // corrects every randomized level choice in both directions. Freeze it
+    // before sampling and keep the conservative threshold after divergence.
+    let pilot_depth = cfg_b.max_tree_depth;
+    let full_tree = ((1usize << pilot_depth) - 1) as f64;
+    if keep_walnuts && cost > 1.5 * full_tree && !a.iter().chain(&b).any(Pilot::late_divergence) {
+        config.walnuts_delta_h = 1.0;
+    }
+    let mut available = ctx.budget.remaining() as f64;
+    let elapsed = ctx.clock.elapsed() - pilot_start;
+    if let Some(deadline) = ctx.deadline.filter(|_| elapsed > 0.0) {
+        let spent = ctx.budget.used().saturating_sub(pilot_evals_start);
+        available = available.min(deadline.remaining() * spent as f64 / elapsed);
+    }
+    let allowance = available / (c as f64 * ctx.cfg.draws_per_chain.max(1) as f64);
+    let (depth, cost_per_draw) = if uncapped && ctx.deadline.is_none() {
+        let max_depth = if keep_walnuts { 8 } else { 10 };
+        (max_depth, cost)
+    } else {
+        production_schedule_from(pilot_depth, cost, allowance)
+    };
+    config.max_tree_depth = depth;
     diag.step_size = step_sizes.iter().sum::<f64>() / c as f64;
+    diag.notes.push(format!(
+        "NUTS residual rank {}, depth {depth}, WALNUTS {keep_walnuts}, pilot cost {cost:.1}",
+        metric.rank()
+    ));
     (
         PlanKernel::Nuts {
-            inv_mass,
+            metric,
             step_sizes,
             config,
             cost_per_draw,
         },
-        stage_b.into_iter().map(|s| s.0).collect(),
+        inits,
     )
 }
 
@@ -2778,7 +2976,11 @@ fn sample_plan(
     match &plan.kernel {
         PlanKernel::Row { config, model } => {
             let cost = (config.window_len - 1) as f64;
-            let thin = thin_for(allowance, n, cost, time_per_chain, secs_per_eval, 0.90);
+            let thin = if ctx.uncapped() && ctx.deadline.is_none() {
+                1
+            } else {
+                thin_for(allowance, n, cost, time_per_chain, secs_per_eval, 0.90)
+            };
             diag.thin = thin;
             ctx.map_chains(|k| {
                 let guard =
@@ -2819,7 +3021,7 @@ fn sample_plan(
             })
         }
         PlanKernel::Nuts {
-            inv_mass,
+            metric,
             step_sizes,
             config,
             cost_per_draw,
@@ -2827,61 +3029,80 @@ fn sample_plan(
             // Variable-cost trajectories: choose a state-independent uniform stride with
             // evaluation headroom and retain the fixed prefix `(X_s, X_{2s}, ..., X_{ns})` so
             // stopping times never introduce post-hoc selection bias.
-            let thin = thin_for(
-                allowance,
-                n,
-                *cost_per_draw,
-                time_per_chain,
-                secs_per_eval,
-                0.80,
-            );
+            let thin = if ctx.uncapped() && ctx.deadline.is_none() {
+                1
+            } else {
+                thin_for(
+                    allowance,
+                    n,
+                    *cost_per_draw,
+                    time_per_chain,
+                    secs_per_eval,
+                    0.55,
+                )
+            };
             diag.thin = thin;
-            ctx.map_chains(|k| {
-                let guard =
-                    BudgetedTarget::new(ctx.target, ctx.budget, u64::MAX, allowance, ctx.deadline);
-                let lt = latent_target(&guard, geo);
-                let mut draws = Vec::with_capacity(n);
-                let mut last = plan.inits[k].clone();
-                let mut div = 0u64;
-                let mut rejects = 0u64;
-                let mut chunk_idx = 0u64;
-                let mut seen = 0usize;
-                while draws.len() < n && !guard.exhausted() {
-                    let rem_transitions = (n - draws.len()) * thin - (seen % thin);
-                    let want = rem_transitions.clamp(1, 64);
-                    let seg = nuts_segment(
-                        &lt,
-                        &guard,
-                        &last,
-                        inv_mass,
+            // Run the same fixed chunks in lockstep. Unused calls return
+            // to the common budget at each barrier. A slow chain can use
+            // them without racing its siblings or changing their kernels,
+            // RNG streams, or retention indices.
+            let mut last = plan.inits.clone();
+            let mut runs: Vec<_> = (0..c)
+                .map(|_| ChainRun {
+                    draws: Vec::with_capacity(n),
+                    ..ChainRun::default()
+                })
+                .collect();
+            let transitions = n.saturating_mul(thin);
+            for (chunk, start) in (0..transitions).step_by(64).enumerate() {
+                let want = (transitions - start).min(64);
+                let share = ctx.budget.remaining() / c as u64;
+                if share == 0 {
+                    break;
+                }
+                let segments = ctx.map_chains(|k| {
+                    let guard =
+                        BudgetedTarget::new(ctx.target, ctx.budget, u64::MAX, share, ctx.deadline);
+                    let lt = latent_target(&guard, geo);
+                    run_nuts_segment_until(
+                        &mut TargetEvaluator::new(&lt),
+                        &last[k],
+                        metric.clone(),
                         step_sizes[k],
                         0,
                         want,
                         config,
-                        mix(ctx.cfg.seed, 30 + chunk_idx, k as u64),
+                        mix(ctx.cfg.seed, 30 + chunk as u64, k as u64),
                         k as u32,
-                    );
-                    chunk_idx += 1;
-                    if seg.draws.is_empty() {
-                        break;
-                    }
-                    div += seg.n_divergent;
-                    rejects += seg.n_walnuts_reversibility_rejects;
-                    last = seg.draws.last().cloned().unwrap_or(last);
-                    for r in &seg.draws {
-                        seen += 1;
-                        if seen % thin == 0 && draws.len() < n {
-                            draws.push(geo.to_theta(r));
+                        || guard.exhausted(),
+                    )
+                });
+                if segments.iter().any(Result::is_err) {
+                    break;
+                }
+                let mut complete = true;
+                for (k, segment) in segments.into_iter().enumerate() {
+                    let Ok(seg) = segment else {
+                        unreachable!("checked above");
+                    };
+                    complete &= seg.steps() == want;
+                    last[k] = seg.final_theta;
+                    let run = &mut runs[k];
+                    run.n_divergent += seg.chain.n_divergent;
+                    run.n_walnuts_reversibility_rejects +=
+                        seg.chain.n_walnuts_reversibility_rejects;
+                    for (i, q) in seg.chain.draws.chunks_exact(ctx.d()).enumerate() {
+                        if (start + i + 1) % thin == 0 {
+                            run.draws.push(geo.to_theta(q));
                         }
                     }
                 }
-                ChainRun {
-                    draws,
-                    n_divergent: div,
-                    n_walnuts_reversibility_rejects: rejects,
-                    ..ChainRun::default()
+                // Never restart an interrupted trajectory with fresh randomness.
+                if !complete {
+                    break;
                 }
-            })
+            }
+            runs
         }
         PlanKernel::Bridge {
             charts,
@@ -2890,14 +3111,18 @@ fn sample_plan(
             states,
             cost_per_round,
         } => {
-            let thin = thin_for(
-                allowance,
-                n,
-                *cost_per_round,
-                time_per_chain,
-                secs_per_eval,
-                0.90,
-            );
+            let thin = if ctx.uncapped() && ctx.deadline.is_none() {
+                1
+            } else {
+                thin_for(
+                    allowance,
+                    n,
+                    *cost_per_round,
+                    time_per_chain,
+                    secs_per_eval,
+                    0.90,
+                )
+            };
             diag.thin = thin;
             ctx.map_chains(|k| {
                 let guard =
@@ -2984,18 +3209,23 @@ pub fn fit_cascade_plan(
     clock: &Stopwatch,
 ) -> CascadePlan {
     let frac = cfg.warmup_frac.clamp(0.05, 0.5);
+    let warm_stop = if cfg.max_evals == 0 {
+        budget.used().saturating_add(UNCAPPED_EVAL_CEILING / 2)
+    } else {
+        budget.used() + (frac * budget.cap() as f64).floor() as u64
+    };
     let ctx = Ctx {
         target,
         cfg,
         budget,
-        warm_stop: budget.used() + (frac * budget.cap() as f64).floor() as u64,
+        warm_stop,
         warm_deadline: clock.deadline(cfg.max_seconds.map(|s| s * frac)),
         deadline: clock.deadline(cfg.max_seconds),
         clock,
     };
     let mut diag = CascadeDiagnostics {
         dim: target.dim(),
-        max_evals: budget.cap(),
+        max_evals: if cfg.max_evals == 0 { 0 } else { budget.cap() },
         requested_draws_per_chain: cfg.draws_per_chain,
         ..CascadeDiagnostics::default()
     };
@@ -3025,10 +3255,15 @@ pub fn run_cascade_with_plan(
 ) -> (CascadeRunOutput, Option<CascadePlan>) {
     let clock = Stopwatch::start();
     let d = target.dim();
-    let budget = EvalBudget::new(cfg.max_evals as u64);
+    let uncapped = cfg.max_evals == 0;
+    let budget = EvalBudget::new(if uncapped {
+        UNCAPPED_EVAL_CEILING
+    } else {
+        cfg.max_evals as u64
+    });
     let base_diag = CascadeDiagnostics {
         dim: d,
-        max_evals: budget.cap(),
+        max_evals: if uncapped { 0 } else { budget.cap() },
         requested_draws_per_chain: cfg.draws_per_chain,
         ..CascadeDiagnostics::default()
     };
@@ -3039,7 +3274,7 @@ pub fn run_cascade_with_plan(
         );
     }
     // Two draws per chain need at least a handful of evaluations each.
-    if cfg.max_evals < 4 * cfg.n_chains + 8 {
+    if !uncapped && cfg.max_evals < 4 * cfg.n_chains + 8 {
         return (
             CascadeRunOutput::abstain(
                 format!(
@@ -3086,7 +3321,11 @@ fn run_fitted(
     };
 
     if cfg.require_coupled_burnin {
-        let share = (budget.remaining() as f64 * 0.3) as u64;
+        let share = if cfg.max_evals == 0 {
+            250_000
+        } else {
+            (budget.remaining() as f64 * 0.3) as u64
+        };
         let guard = BudgetedTarget::new(
             target,
             budget,
@@ -3098,12 +3337,10 @@ fn run_fitted(
         let pi0 = GaussianProposal::isotropic(vec![0.0; d], 1.0);
         let (eps, inv_mass) = match &plan.kernel {
             PlanKernel::Nuts {
-                inv_mass,
-                step_sizes,
-                ..
+                metric, step_sizes, ..
             } => (
                 step_sizes.iter().copied().fold(f64::INFINITY, f64::min),
-                inv_mass.clone(),
+                metric.inv_mass_diag().to_vec(),
             ),
             _ => (0.5 / (d as f64).powf(0.25), vec![1.0; d]),
         };
@@ -3188,5 +3425,272 @@ fn run_fitted(
         abstained: false,
         abstain_reason: None,
         diagnostics: diag,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::target::FnTarget;
+
+    #[test]
+    fn interrupted_pilots_match_the_last_complete_prefix() {
+        let target = FnTarget::new(
+            2,
+            |q: &[f64]| -0.5 * (4.0 * q[0].powi(2) + 0.25 * q[1].powi(2)),
+            |q: &[f64], g: &mut [f64]| {
+                g[0] = -4.0 * q[0];
+                g[1] = -0.25 * q[1];
+                0.5 * linalg::dot(q, g)
+            },
+        );
+        let initial = [1.5, -2.0];
+        let run = |start: &[f64], metric: &LowRankDiagMetric, stage, cap, retune, draws| {
+            let budget = EvalBudget::new(cap);
+            let guard = BudgetedTarget::new(&target, &budget, cap, cap, None);
+            let segment = run_nuts_segment_until(
+                &mut TargetEvaluator::new(&guard),
+                start,
+                metric.clone(),
+                0.2,
+                retune,
+                draws,
+                &walnuts_config(),
+                mix(101, stage, 0),
+                0,
+                || guard.exhausted(),
+            )
+            .unwrap();
+            assert!(guard.used() <= cap);
+            segment
+        };
+
+        for cap in [95, 173, 229, 347, 513] {
+            let mut metric = LowRankDiagMetric::diagonal(&[1.0; 2]);
+            let mut start = initial.to_vec();
+            for stage in [10, 11] {
+                let seg = run(&start, &metric, stage, cap, 128, 16);
+                assert_eq!(seg.chain.draws.len(), 0);
+                assert!(seg.completed_retune_steps >= 2 && seg.completed_retune_steps < 128);
+                let prefix = run(
+                    &start,
+                    &metric,
+                    stage,
+                    u64::MAX,
+                    seg.completed_retune_steps,
+                    0,
+                );
+                assert_eq!(seg.final_theta, prefix.final_theta);
+                assert_eq!(seg.final_grad, prefix.final_grad);
+                assert_eq!(seg.warmup_variances().count(), 2);
+                assert!(seg.warmup_variances().eq(prefix.warmup_variances()));
+                assert_eq!(seg.final_lp, prefix.final_lp);
+                assert_eq!(seg.chain.final_step_size, prefix.chain.final_step_size);
+                assert_ne!(seg.final_theta, initial);
+                let learned = NutsSegment::pooled_metric(2, [&seg]);
+                assert_eq!(learned, NutsSegment::pooled_metric(2, [&prefix]));
+                assert_ne!(learned.inv_mass_diag(), &[1.0, 1.0]);
+                let pilot = Pilot {
+                    segment: Some(seg),
+                    evals: cap,
+                };
+                start = pilot.position(&start).to_vec();
+                assert_eq!(start, prefix.final_theta);
+                metric = learned;
+            }
+            let prod = run(&start, &metric, 30, cap, 0, 1000);
+            assert_eq!(
+                prod.final_theta,
+                prod.chain.draws.last_chunk::<2>().unwrap()
+            );
+            let mut g = [0.0; 2];
+            assert_eq!(
+                target.log_density_grad(&prod.final_theta, &mut g),
+                prod.final_lp
+            );
+            assert_eq!(g.as_slice(), prod.final_grad);
+        }
+    }
+
+    #[test]
+    fn oblique_pilot_retains_low_rank_and_rescues_only_isolated_small_steps() {
+        let d = 72;
+        // A wide direction oblique to every coordinate in the diagonal chart.
+        let lp = move |q: &[f64]| {
+            let proj = q.iter().sum::<f64>();
+            -0.5 * (linalg::dot(q, q) - (63.0 / 64.0) * proj * proj / d as f64)
+        };
+        let target = FnTarget::new(d, lp, move |q: &[f64], g: &mut [f64]| {
+            let center = (63.0 / 64.0) * q.iter().sum::<f64>() / d as f64;
+            for (gi, qi) in g.iter_mut().zip(q) {
+                *gi = center - qi;
+            }
+            lp(q)
+        });
+        let mut pilots: Vec<_> = (0..4)
+            .map(|k| {
+                let segment = run_nuts_segment_until(
+                    &mut TargetEvaluator::new(&target),
+                    &vec![0.0; d],
+                    LowRankDiagMetric::diagonal(&vec![1.0; d]),
+                    0.3,
+                    100,
+                    40,
+                    &walnuts_config(),
+                    1234,
+                    k,
+                    || false,
+                )
+                .unwrap();
+                Pilot {
+                    segment: Some(segment),
+                    evals: 0,
+                }
+            })
+            .collect();
+        let metric =
+            NutsSegment::pooled_metric(d, pilots.iter().filter_map(|p| p.segment.as_ref()));
+        assert!((1..=12).contains(&metric.rank()));
+        assert!(
+            metric
+                .basis()
+                .iter()
+                .any(|u| u.iter().sum::<f64>().abs() > 0.8 * (d as f64).sqrt())
+        );
+        let mut steps = [0.2, 0.001, 0.2, 0.2];
+        rescue_steps(&mut steps, &pilots);
+        assert!(steps[1] > 0.1);
+        let sibling = pilots[2].segment.as_mut().unwrap();
+        sibling.last_divergence = sibling.steps();
+        steps[1] = 0.001;
+        rescue_steps(&mut steps, &pilots);
+        assert_eq!(steps[1], 0.001);
+    }
+
+    #[test]
+    fn single_well_probe_finds_a_distant_mode_after_random_launch_cap() {
+        use crate::tce::pathfinder::{discovery_launch_cap, pathfinder};
+        let center = [3.0, -4.0];
+        let lp = |x: &[f64]| {
+            let z = linalg::dot(x, &center).abs();
+            -0.5 * (linalg::dot(x, x) + 25.0) + z + (-2.0 * z).exp().ln_1p()
+        };
+        let target = FnTarget::new(2, lp, |x: &[f64], g: &mut [f64]| {
+            let tangent = linalg::dot(x, &center).tanh();
+            for j in 0..2 {
+                g[j] = center[j] * tangent - x[j];
+            }
+            lp(x)
+        });
+        let cfg = PathfinderConfig::new(1000, 7, 0.05);
+        let basin = pathfinder(&target, Some(&center), &cfg).unwrap();
+        let mut reference = MultipathReference::from_basins(vec![basin], cfg, 0.1).unwrap();
+        reference.launches = discovery_launch_cap(reference.config.alpha);
+        let budget = EvalBudget::new(1000);
+        let guard = BudgetedTarget::new(&target, &budget, 1000, 1000, None);
+        probe_distant_well(&guard, &mut reference, 1000);
+        assert_eq!(reference.basins.len(), 2);
+        let means = reference.dispersed_starts(2);
+        assert!(linalg::dot(means[0], means[1]) < -20.0);
+    }
+
+    #[test]
+    fn fixed_batches_share_unused_calls_without_changing_production_draws() {
+        let target = FnTarget::new(
+            1,
+            |q: &[f64]| -0.5 * q[0] * q[0],
+            |q: &[f64], g: &mut [f64]| {
+                g[0] = -q[0];
+                -0.5 * q[0] * q[0]
+            },
+        );
+        let plan = CascadePlan {
+            geometry: LatentGeometry::dense(
+                None,
+                MultiDriverCgtt::identity(1),
+                vec![0.0],
+                vec![1.0],
+            ),
+            kernel: PlanKernel::Nuts {
+                metric: LowRankDiagMetric::diagonal(&[1.0]),
+                step_sizes: vec![0.001, 0.8],
+                config: NutsConfig {
+                    max_tree_depth: 5,
+                    ..NutsConfig::default()
+                },
+                cost_per_draw: 31.0,
+            },
+            inits: vec![vec![0.0]; 2],
+            diagnostics: CascadeDiagnostics::default(),
+        };
+        let sample = |cap, parallel_chains| {
+            let cfg = CascadeRunConfig {
+                n_chains: 2,
+                draws_per_chain: 128,
+                parallel_chains,
+                ..CascadeRunConfig::default()
+            };
+            let budget = EvalBudget::new(cap);
+            let out = run_fitted(&target, &cfg, &budget, &Stopwatch::start(), &plan);
+            assert_eq!(out.diagnostics.thin, 1);
+            assert_eq!(out.draws_per_chain(), 128);
+            assert!(budget.used() <= cap);
+            out.chains
+        };
+        // At depth five the first chain needs nearly 4,000 calls. Half
+        // the tight budget would truncate it despite the cheap sibling.
+        let reference = sample(10_000, false);
+        assert_eq!(sample(6_800, false), reference);
+        assert_eq!(sample(6_800, true), reference);
+    }
+
+    #[test]
+    fn tight_budget_keeps_stride_one_and_short_trees() {
+        let (depth, cost) = production_schedule(45.0, 60.0);
+        assert_eq!(depth, 5);
+        assert_eq!(thin_for(60_000, 1000, cost, f64::INFINITY, 0.0, 0.55), 1);
+        assert_eq!(production_schedule(20.0, 1000.0).0, 8);
+    }
+
+    #[test]
+    fn uncapped_zero_max_evals_uses_stride_one_and_full_draws() {
+        let target = FnTarget::new(
+            20,
+            |q: &[f64]| {
+                -0.5 * q
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| {
+                        let s = 1.0 + 0.25 * i as f64;
+                        (x / s).powi(2)
+                    })
+                    .sum::<f64>()
+            },
+            |q: &[f64], g: &mut [f64]| {
+                let mut lp = 0.0;
+                for (i, (&x, gi)) in q.iter().zip(g.iter_mut()).enumerate() {
+                    let s2 = (1.0 + 0.25 * i as f64).powi(2);
+                    *gi = -x / s2;
+                    lp -= 0.5 * x * x / s2;
+                }
+                lp
+            },
+        );
+        let cfg = CascadeRunConfig {
+            max_evals: 0,
+            max_seconds: None,
+            n_chains: 4,
+            draws_per_chain: 64,
+            parallel_chains: false,
+            force_kernel: Some(CascadeKernel::WalnutsNuts),
+            ..CascadeRunConfig::default()
+        };
+        let out = run_cascade(&target, &cfg);
+        assert!(!out.abstained);
+        assert_eq!(out.n_chains(), 4);
+        assert_eq!(out.draws_per_chain(), 64);
+        assert_eq!(out.diagnostics.thin, 1);
+        assert_eq!(out.diagnostics.max_evals, 0);
+        assert!(out.diagnostics.total_evals > out.diagnostics.warmup_evals);
     }
 }

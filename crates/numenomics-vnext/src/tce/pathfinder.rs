@@ -992,14 +992,43 @@ impl MultipathReference {
         good_turing_unseen_upper(&self.hits, self.config.alpha)
     }
 
+    /// Distinct chain starts in descending ELBO order. A noisy ELBO can
+    /// make a genuine basin's mixture weight round to zero. Only use the
+    /// geometry of the centers to reject near-duplicates here.
+    pub(crate) fn dispersed_starts(&self, count: usize) -> Vec<&[f64]> {
+        let mut starts = Vec::new();
+        for b in &self.basins {
+            if starts.len() == count {
+                break;
+            }
+            if starts.iter().all(|&x| {
+                let z = b.q.whiten(x);
+                linalg::dot(&z, &z) > 1.0
+            }) {
+                starts.push(b.q.mean.as_slice());
+            }
+        }
+        starts
+    }
+
     /// Pilot-tail-guided restart: one Pathfinder launch from `start` (typically the
     /// highest-weight pilot draw of a pilot whose Pareto `k_hat` failed), preferring a
     /// Gaussian novel with respect to the known basins ([`pathfinder_excluding`]). Draws
     /// on the remaining discovery pool and launch cap ([`discovery_launch_cap`]). Returns
     /// `true` (and rebuilds [`Self::mixture`]) iff a new basin was found.
     pub fn restart_from(&mut self, target: &dyn Target, start: &[f64]) -> bool {
+        if self.launches >= discovery_launch_cap(self.config.alpha) {
+            return false;
+        }
+        self.restart_directed(target, start)
+    }
+
+    /// The launch cap bounds the miss probability for random starts. A
+    /// spatial probe with direct evidence of another well can still use the
+    /// remaining evaluation pool after the random search has stopped.
+    pub(crate) fn restart_directed(&mut self, target: &dyn Target, start: &[f64]) -> bool {
         let remaining = self.config.max_evals.saturating_sub(self.n_evals);
-        if remaining == 0 || self.launches >= discovery_launch_cap(self.config.alpha) {
+        if remaining == 0 {
             return false;
         }
         let sub = PathfinderConfig {
