@@ -921,18 +921,18 @@ fn ridge_ls(x: &[Vec<f64>], y: &[f64], rho: f64) -> Vec<f64> {
     linalg::chol_solve(&a, p, &b)
 }
 
-/// Normalized family `{H_0/||H_0||} ∪ {(H_k - H_0)/||H_k - H_0||}`.
-fn family(h0: &[f64], others: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let n0 = frob(h0).max(f64::MIN_POSITIVE);
-    let mut fam = vec![h0.iter().map(|x| x / n0).collect::<Vec<f64>>()];
-    for h in others {
-        let diff: Vec<f64> = h.iter().zip(h0).map(|(a, b)| a - b).collect();
-        let n = frob(&diff);
-        if n > 1e-12 * n0 {
-            fam.push(diff.iter().map(|x| x / n).collect());
+/// Keep the same nontrivial curvature changes for fitting and held-out checks.
+fn normalized_change(h0: &[f64], n0: f64, h: &[f64]) -> Option<Vec<f64>> {
+    let mut diff: Vec<f64> = h.iter().zip(h0).map(|(a, b)| a - b).collect();
+    let n = frob(&diff);
+    if n > 1e-12 * n0 {
+        for x in &mut diff {
+            *x /= n;
         }
+        Some(diff)
+    } else {
+        None
     }
-    fam
 }
 
 /// If the fiber blocks of two Hessians commute, the fiber block of
@@ -1085,29 +1085,35 @@ pub fn discover_conditional_subspace_with_cancel<F: Fn() -> bool>(
         anchors.push(x0.iter().zip(q).map(|(a, b)| a + t * b).collect());
         anchors.push(x0.iter().zip(q).map(|(a, b)| a - t * b).collect());
     }
-    let mut hessians = Vec::with_capacity(anchors.len() - 1);
-    for a in &anchors[1..] {
-        if cancel() {
-            return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
-        }
-        hessians.push(ctr.hessian_in_basis(a, &basis, cfg.fd_step)?);
-    }
-    if cancel() {
-        return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
-    }
     let default_rank = (d / 2).min(if d > 12 { 3 } else { 6 });
     let r_max = cfg
         .max_rank
         .unwrap_or(default_rank)
         .min(d.saturating_sub(1));
-    let fam = family(&h0, &hessians);
-    if d > 12
-        && (hessians.iter().all(|h| {
-            let diff = h.iter().zip(&h0).map(|(x, y)| (x - y).powi(2)).sum::<f64>();
-            diff < 1e-6 * dot(&h0, &h0)
-        }) || fam
-            .windows(2)
-            .any(|p| incompatible_curvatures(&p[0], &p[1], d, r_max)))
+    let n0 = frob(&h0).max(f64::MIN_POSITIVE);
+    let mut fam = vec![h0.iter().map(|x| x / n0).collect::<Vec<f64>>()];
+    let mut hessians = Vec::with_capacity(anchors.len() - 1);
+    for a in &anchors[1..] {
+        if cancel() {
+            return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+        }
+        let h = ctr.hessian_in_basis(a, &basis, cfg.fd_step)?;
+        if let Some(change) = normalized_change(&h0, n0, &h) {
+            // Later anchors cannot repair an incompatible adjacent pair. Screen
+            // as soon as both are available, skipping negligible changes as before.
+            if d > 12 && incompatible_curvatures(&fam[fam.len() - 1], &change, d, r_max) {
+                return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
+            }
+            fam.push(change);
+        }
+        hessians.push(h);
+    }
+    if cancel()
+        || (d > 12
+            && hessians.iter().all(|h| {
+                let diff = h.iter().zip(&h0).map(|(x, y)| (x - y).powi(2)).sum::<f64>();
+                diff < 1e-6 * dot(&h0, &h0)
+            }))
     {
         return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
     }
@@ -1226,14 +1232,16 @@ pub fn discover_conditional_subspace_with_cancel<F: Fn() -> bool>(
                 .map(|(a, b)| 0.5 * (a + b))
                 .collect::<Vec<f64>>(),
         ];
-        let mut hh = Vec::new();
+        let mut hfam = vec![fam[0].clone()];
         for x in &mids {
             if cancel() {
                 return Ok(cancelled_report(ctr.n, stage0_evals, rel_variation));
             }
-            hh.push(ctr.hessian_in_basis(x, &basis, cfg.fd_step)?);
+            let h = ctr.hessian_in_basis(x, &basis, cfg.fd_step)?;
+            if let Some(change) = normalized_change(&h0, n0, &h) {
+                hfam.push(change);
+            }
         }
-        let hfam = family(&h0, &hh);
         let hp = FrameProblem { family: &hfam, d };
         heldout = hp.cost(&v, &hubs) / hfam.len() as f64;
     }

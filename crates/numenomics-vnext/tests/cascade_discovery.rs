@@ -404,3 +404,30 @@ fn anisotropic_gaussians_decline_at_stage_zero() {
         assert!(rep.map.is_identity());
     }
 }
+
+#[test]
+fn incompatible_first_anchor_stops_discovery() {
+    // Each pair contributes a rank-two commutator between the anisotropic
+    // quadratic and the change in curvature along (1, 1).
+    fn paired_quartic(x: &[f64], g: &mut [f64]) -> f64 {
+        let mut lp = 0.0;
+        for (pair, grad) in x.chunks_exact(2).zip(g.chunks_exact_mut(2)) {
+            let (a, b) = (pair[0], pair[1]);
+            let s = a + b;
+            lp -= 0.5 * a * a + b * b + 0.25 * s.powi(4);
+            grad[0] = -a - s.powi(3);
+            grad[1] = -2.0 * b - s.powi(3);
+        }
+        lp
+    }
+
+    let d = 20;
+    let target = FnTarget::new(d, |x| paired_quartic(x, &mut vec![0.0; d]), paired_quartic);
+    let rep = discover_conditional_subspace(&target, &vec![0.25; d], &DiscoveryConfig::default())
+        .expect("discovery");
+    assert!(!rep.declined_at_stage0 && !rep.certified);
+    assert!(rep.map.is_identity());
+    assert_eq!(rep.rank, 0);
+    // One center gradient and two Richardson Hessians (center and first anchor).
+    assert_eq!(rep.grad_evals, rep.stage0_grad_evals + 1 + 8 * d);
+}
