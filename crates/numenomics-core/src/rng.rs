@@ -10,10 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Multiplier constant `M0` for Philox-4x32 (Salmon et al., 2011).
-pub const PHILOX_M4X32_0: u32 = 0xD251_1F53;
-/// Multiplier constant `M1` for Philox-4x32 (Salmon et al., 2011).
-pub const PHILOX_M4X32_1: u32 = 0xCD9E_8D57;
+pub use numenomics_kernels::philox::{PHILOX_M4X32_0, PHILOX_M4X32_1};
 /// Weyl bump constant `W0` for Philox-4x32 (golden ratio).
 pub const PHILOX_W32_0: u32 = 0x9E37_79B9;
 /// Weyl bump constant `W1` for Philox-4x32 (silver ratio / sqrt(3)-1).
@@ -58,17 +55,7 @@ impl Philox4x32 {
     #[inline]
     #[must_use]
     pub const fn round(ctr: [u32; 4], key: [u32; 2]) -> [u32; 4] {
-        let prod0 = (PHILOX_M4X32_0 as u64).wrapping_mul(ctr[0] as u64);
-        #[allow(clippy::cast_possible_truncation)]
-        let lo0 = prod0 as u32;
-        let hi0 = (prod0 >> 32) as u32;
-
-        let prod1 = (PHILOX_M4X32_1 as u64).wrapping_mul(ctr[2] as u64);
-        #[allow(clippy::cast_possible_truncation)]
-        let lo1 = prod1 as u32;
-        let hi1 = (prod1 >> 32) as u32;
-
-        [hi1 ^ ctr[1] ^ key[0], lo1, hi0 ^ ctr[3] ^ key[1], lo0]
+        numenomics_kernels::philox::round(ctr, key)
     }
 
     /// Advance the 64-bit key by the two Weyl constants.

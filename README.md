@@ -83,6 +83,7 @@ let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 | [`numenomics-stan`](crates/numenomics-stan/src/lib.rs) | BridgeStan C ABI loader and process-isolated worker pool |
 | [`numenomics-diag`](crates/numenomics-diag/src/lib.rs) | HZ-PSIS, rank-normalized split-$\hat{R}$, and bulk/tail ESS |
 | [`numenomics-core`](crates/numenomics-core/src/lib.rs) | Oracle traits, run plans, `Philox-4x32-10` RNG, result types, and pure-Rust certificate verifiers |
+| [`numenomics-kernels`](crates/numenomics-kernels/README.md) | `#![no_std]` discrete and bit-level primitives with colocated `cargo-anneal` MIR proofs (`proofs/`) |
 | [`bindings/`](bindings/) | Python (`numenomics-py`), R (`numenomics-r`), C/Julia (`numenomics-ffi`, `julia/`), and WebAssembly (`numenomics-wasm`) |
 
 ## Build and test
@@ -92,6 +93,8 @@ cargo test --workspace
 cargo test -p numenomics-algo --no-default-features
 cargo check -p numenomics-wasm --target wasm32-unknown-unknown
 cargo test -p numenomics-gpu --features vulkan
+cargo +nightly miri test -p numenomics-kernels
+bash crates/numenomics-kernels/proofs/verify.sh
 ```
 
 ## License

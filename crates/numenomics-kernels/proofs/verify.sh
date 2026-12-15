@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+proofs_dir="$(cd "$(dirname "$0")" && pwd)"
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+
+for unit in "$proofs_dir"/{stage,cascade,walnuts,philox,pfn} \
+            "$proofs_dir"/soa_index/flat_index \
+            "$proofs_dir"/slot_pool/{claim_mask,release_mask}; do
+  echo "Verifying $unit"
+  cargo anneal verify --request "$unit/request.json" "$@"
+done
+
+# Every seeded mutant must fail logical proof verification (exit code 1 in phase "audit").
+for mutant in m1_flat_index_rust m2_flat_index_spec m3_claim_mask_rust m4_release_mask_nopre \
+              m5_pfn_owns_ticket_rust m6_pfn_tv_accept_rust; do
+  echo "Checking rejection of $mutant"
+  receipt="$temp/$mutant.json"
+  rc=0
+  cargo anneal verify --request "$proofs_dir/mutants/$mutant/proof/request.json" \
+      --receipt-out "$receipt" "$@" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "$mutant unexpectedly verified" >&2
+    exit 1
+  fi
+  if [ "$rc" -ne 1 ]; then
+    echo "$mutant failed with unexpected exit code $rc (expected 1)" >&2
+    exit 1
+  fi
+  python3 - "$receipt" <<'PY'
+import json, sys
+
+with open(sys.argv[1]) as f:
+    result = json.load(f)
+if (result.get("status"), result.get("phase")) != ("proof_failed", "audit"):
+    sys.exit(f"Expected a failed proof, got {result.get('status')} in {result.get('phase')}")
+blob = json.dumps(result)
+for resource_err in ("heartbeat_limit_exceeded", "recursion_depth_exceeded"):
+    if resource_err in blob:
+        sys.exit(f"Mutant rejection hit resource exhaustion ({resource_err}) rather than logical proof failure")
+PY
+done

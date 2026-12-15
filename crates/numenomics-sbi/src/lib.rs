@@ -40,9 +40,7 @@ pub mod calibration;
 pub mod cap;
 pub(crate) mod nn;
 pub mod pfn;
-// These expressions are frozen at the proof boundary.
-#[allow(clippy::manual_abs_diff, clippy::many_single_char_names)]
-pub(crate) mod pfn_kernels;
+pub(crate) use numenomics_kernels::pfn as pfn_kernels;
 pub mod prism;
 pub mod tailflow;
 

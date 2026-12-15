@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../src",
+    "crate_root": "walnuts.rs",
+    "crate_name": "walnuts",
+    "source_files": ["walnuts.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "walnuts_cap_halvings",
+      "walnuts_dyadic_steps",
+      "fold_inside_step",
+      "fold_peaks_step"
+    ]
+  },
+  "proof": {
+    "source_root": "..",
+    "sources": [
+      { "module": "Spec", "path": "walnuts/Spec.lean", "role": "specification" },
+      { "module": "Steps", "path": "Steps.lean", "role": "proof" },
+      { "module": "Proof", "path": "walnuts/Proof.lean", "role": "proof" }
+    ]
+  }
+}

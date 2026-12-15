@@ -84,7 +84,7 @@ pub const fn stage_chain_id(stage_tag: u32, local_id: u32) -> u32 {
         local_id < (1 << 20),
         "stage_chain_id: local_id must be < 2^20 (1048576)"
     );
-    (stage_tag << 20) | (local_id & 0x000F_FFFF)
+    numenomics_kernels::stage::stage_chain_id(stage_tag, local_id)
 }
 
 /// 4-way unrolled dot product enabling ILP and SIMD vectorization for `n >= 32`,

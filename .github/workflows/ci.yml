@@ -102,8 +102,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check core and diag (wasm32)
-        run: cargo check --locked --target wasm32-unknown-unknown -p numenomics-core -p numenomics-diag
+      - name: Check kernels, core, and diag (wasm32)
+        run: cargo check --locked --target wasm32-unknown-unknown -p numenomics-kernels -p numenomics-core -p numenomics-diag
       - name: Check algo without default features (wasm32)
         run: cargo check --locked --target wasm32-unknown-unknown -p numenomics-algo --no-default-features
       - name: Check numenomics-wasm (wasm32)
@@ -135,6 +135,37 @@ jobs:
       - name: Check R binding (numenomics-r)
         run: cargo check --manifest-path bindings/numenomics-r/src/rust/Cargo.toml
 
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+      - name: Set up Miri sysroot
+        run: cargo miri setup
+      - name: Miri (numenomics-kernels)
+        run: cargo miri test --locked -p numenomics-kernels
+      - name: Miri (Philox RNG substreams)
+        env:
+          MIRIFLAGS: "-Zmiri-deterministic-floats"
+        run: cargo miri test --locked -p numenomics-core --test core_tests -- philox
+      - name: Miri (SoA & lock-free ScratchSlotPool, Stacked Borrows)
+        run: cargo miri test --locked -p numenomics-gpu --test miri_vnext_soa
+      - name: Miri (lock-free ScratchSlotPool, Tree Borrows)
+        env:
+          MIRIFLAGS: "-Zmiri-tree-borrows"
+        run: cargo miri test --locked -p numenomics-gpu --test miri_vnext_soa -- pool_
+      - name: Miri (SBI discrete allocation & conformal rank)
+        env:
+          MIRIFLAGS: "-Zmiri-deterministic-floats"
+        run: cargo miri test --locked -p numenomics-sbi --test miri_sbi
+
   # The ruleset requires this job by its name, `Check`, so adding, splitting
   # or renaming the jobs above needs no ruleset change. Add every new job to
   # `needs`. It runs with always() and fails unless every job succeeded:
@@ -143,7 +174,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [lint, msrv, build-test, wasm, bindings]
+    needs: [lint, msrv, build-test, wasm, bindings, miri]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

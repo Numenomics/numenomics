@@ -1,0 +1,52 @@
+name: Anneal
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/numenomics-kernels/**"
+      - ".github/workflows/anneal.yml"
+  pull_request:
+    paths:
+      - "crates/numenomics-kernels/**"
+      - ".github/workflows/anneal.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: anneal-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  anneal:
+    name: Anneal MIR Verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Configure bubblewrap sandbox prerequisites on Ubuntu 24.04
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap zstd
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Install cargo-anneal and check the pinned toolchain archive
+        run: bash crates/numenomics-kernels/proofs/install.sh
+
+      - name: Verify captured MIR and reject all six mutants
+        run: bash crates/numenomics-kernels/proofs/verify.sh

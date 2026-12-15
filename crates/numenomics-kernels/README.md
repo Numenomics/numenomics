@@ -1,0 +1,30 @@
+# `numenomics-kernels`
+
+Zero-dependency `#![no_std]` leaf crate holding the discrete, bit-level, and index-arithmetic primitives whose compiled MIR is deductively verified by [`cargo-anneal`](https://github.com/google/anneal) (`proofs/`) and dynamically checked under Miri.
+
+Every production crate (`numenomics-core`, `numenomics-algo`, `numenomics-vnext`, `numenomics-gpu`, `numenomics-sbi`) calls directly into `numenomics-kernels`, eliminating cross-repository source copies: the exact `.rs` files compiled into `numenomics` are the exact files `cargo anneal verify` extracts MIR from.
+
+## Verified Modules
+
+| Module |Anneal Spec | Contract |
+| :--- | :--- | :--- |
+| [`src/stage.rs`](src/stage.rs) | [`proofs/stage/Spec.lean`](proofs/stage/Spec.lean) | 32-bit `(stage, local_id)` packing and injectivity for tags $< 2^{12}$ and IDs $< 2^{20}$ |
+| [`src/cascade.rs`](src/cascade.rs) | [`proofs/cascade/Spec.lean`](proofs/cascade/Spec.lean) | Cascade DEO parity edge counts, discovery reserve, Stage-0 fallback allowance, and monotonic stop latch |
+| [`src/walnuts.rs`](src/walnuts.rs) | [`proofs/walnuts/Spec.lean`](proofs/walnuts/Spec.lean) | WALNUTS halving cap ($\min(m, 10)$), dyadic shift ($2^k \in [1, 1024]$), and planar fold hysteresis |
+| [`src/philox.rs`](src/philox.rs) | [`proofs/philox/Spec.lean`](proofs/philox/Spec.lean) | Exact four output words of one `Philox-4x32` round for every counter and key |
+| [`src/pfn.rs`](src/pfn.rs) | [`proofs/pfn/Spec.lean`](proofs/pfn/Spec.lean) | `DeFinettiEpistemicPFN` discrete scalar kernels (visibility mask, dyadic CDF tickets, conformal rank, integer TV) |
+| [`src/soa_index.rs`](src/soa_index.rs) | [`proofs/soa_index/flat_index/Spec.lean`](proofs/soa_index/flat_index/Spec.lean) | `SoaParticleBuffer` warp-aligned stride and flat index bounds/injectivity |
+| [`src/slot_pool.rs`](src/slot_pool.rs) | [`proofs/slot_pool/claim_mask/Spec.lean`](proofs/slot_pool/claim_mask/Spec.lean) | `ScratchSlotPool` `claim_mask` and `release_mask` bitmask invariants |
+
+## Verification
+
+```bash
+# 1. Deductive MIR verification + 6 mutant rejections (Linux x86-64 with bubblewrap & zstd)
+bash crates/numenomics-kernels/proofs/install.sh
+bash crates/numenomics-kernels/proofs/verify.sh
+
+# 2. Miri Undefined Behavior, Tree Borrows, and concurrency checks
+cargo +nightly miri test -p numenomics-kernels
+cargo +nightly miri test -p numenomics-gpu --test miri_vnext_soa
+cargo +nightly miri test -p numenomics-sbi --test miri_sbi
+```
