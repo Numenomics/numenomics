@@ -28,7 +28,7 @@
 //!    unless they reproduce the ensemble's moments; an uncertified ensemble (the reference
 //!    never covered the posterior) cannot veto converged chains that are not trapped in a
 //!    subset of the located basins ([`Readout`]).
-//! 5. Optional **T0** `L`-lag coupled HMC (unbiased expectations + TV bound).
+//! 5. Optional **T0** `L`-lag coupled HMC (unbiased expectations and empirical meeting counts).
 //!
 //! **Unimodal `T2` fast path.** A `T2` request that needs no evidence (no caller `q0`, no
 //! coupling, no forced depth) whose multi-path reference located a **single** basin skips

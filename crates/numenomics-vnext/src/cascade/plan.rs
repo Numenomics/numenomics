@@ -17,9 +17,11 @@
 //!    whitening when affordable, otherwise a fitted [`FrozenDplrHarmonic`].
 //!    Everything else runs NUTS with a fixed metric and a warmup-selected
 //!    WALNUTS policy in the whitened, pulled-back coordinates.
-//! 4. **Optional coupled burn-in certificate** ([`certify_uncensored_coupled_burnin`]): `L`-lag
-//!    coupled HMC pairs; any censored pair voids the certificate (`tv_upper = 1`), and with
-//!    `require_coupled_burnin` the run abstains instead of conditioning on `tau <= cap`.
+//!
+//! [`certify_uncensored_coupled_burnin`] diagnoses a separate coupled kernel. Its
+//! meeting counts give no guarantee for the fitted initial states, transitions or
+//! replica state used here. Requiring a production certificate therefore causes
+//! [`run_cascade`] to abstain before warmup.
 //!
 //! Every target evaluation goes through a [`BudgetedTarget`]: once the evaluation cap or the
 //! deadline is reached it refuses further calls (`-inf`), the transition in flight is
@@ -47,7 +49,7 @@ use crate::cascade::multichart_tail::{
 use crate::linalg;
 use crate::sampling::{self, StreamTag};
 use crate::target::{Target, TargetEvaluator};
-use crate::tce::coupled::{CoupledConfig, run_coupled, tv_upper_bound};
+use crate::tce::coupled::{CoupledConfig, coupled_meeting_times, mean_lagged_meeting_count};
 use crate::tce::hmc::Metric;
 use crate::tce::pathfinder::{MultipathReference, PathfinderConfig, multipath_basins};
 use crate::tce::proposal::{GaussianProposal, Proposal};
@@ -167,7 +169,8 @@ pub struct CascadeRunConfig {
     pub warmup_frac: f64,
     /// Root seed.
     pub seed: u64,
-    /// Require an uncensored `L`-lag coupled burn-in certificate; abstain without it.
+    /// Require a TV certificate for the production chains. Currently this always abstains
+    /// before fitting. For independent diagnostics use [`certify_uncensored_coupled_burnin`].
     pub require_coupled_burnin: bool,
     /// Run chains on Rayon workers (bit-identical to the sequential order).
     pub parallel_chains: bool,
@@ -194,25 +197,70 @@ impl Default for CascadeRunConfig {
     }
 }
 
-/// Outcome of [`certify_uncensored_coupled_burnin`].
+/// Outcome of [`certify_uncensored_coupled_burnin`] for the standalone diagnostic kernel.
+/// A completed batch can have a zero empirical count while its TV guarantee is vacuous.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "BurnInEvidence")]
 pub struct CoupledBurnInCertification {
-    /// Every pair met before its cap (`unbiased_complete`, zero censored pairs).
+    /// All pairs completed and the deterministic TV upper bound reached 0.05 within the cap.
     pub certified: bool,
     /// Lag `L`.
     pub lag: usize,
-    /// Pairs run.
+    /// Pairs requested.
     pub n_pairs: usize,
-    /// Pairs that hit the cap without meeting.
+    /// Pairs without an observed meeting, including invalid starts.
     pub n_censored: usize,
-    /// Meeting times of the pairs that met.
+    /// Observed meeting times.
     pub meeting_times: Vec<usize>,
-    /// Upper bound on `TV(pi_t, pi)` at `t = burn_in` (`1` when not certified).
+    /// TV upper bound at `burn_in` for a fresh marginal of the diagnostic kernel.
+    /// The fallback `1` means no certificate.
     pub tv_upper: f64,
-    /// Smallest `t` with bound `<= 0.05` (`None` when not certified).
+    /// Horizon certified using the caller's domination proof, if available.
     pub burn_in: Option<usize>,
     /// The caller required the certificate and it failed.
     pub abstain: bool,
+    /// Whether a nonempty batch completed without censoring.
+    pub pairs_complete: bool,
+    /// First time the sample mean of lagged counts fell to 0.05 or less.
+    /// Selected on the same batch, this time has no coverage guarantee.
+    pub empirical_burn_in: Option<usize>,
+    /// Sample mean at `empirical_burn_in`, withheld on incomplete batches.
+    pub empirical_mean_count: Option<f64>,
+    /// Per-step minorization coefficient from the frozen independence-MH component.
+    pub imh_minorization: Option<f64>,
+    /// Maximum horizon considered for the diagnostic.
+    pub max_iters: usize,
+}
+
+// Recompute all derived fields on input. In particular, legacy reports labeled the
+// sample mean as tv_upper and have no minorization evidence.
+#[derive(Deserialize)]
+struct BurnInEvidence {
+    lag: usize,
+    n_pairs: usize,
+    n_censored: usize,
+    meeting_times: Vec<usize>,
+    #[serde(default)]
+    max_iters: usize,
+    #[serde(default)]
+    imh_minorization: Option<f64>,
+    certified: bool,
+    abstain: bool,
+}
+
+impl From<BurnInEvidence> for CoupledBurnInCertification {
+    fn from(data: BurnInEvidence) -> Self {
+        Self::from_meetings(
+            data.lag,
+            data.n_pairs,
+            data.n_censored,
+            data.meeting_times,
+            data.max_iters,
+            data.imh_minorization,
+            // A legacy success didn't record whether the certificate was required.
+            data.abstain || data.certified,
+        )
+    }
 }
 
 /// Run diagnostics (serialized into the worker's `diagnostics_json`).
@@ -303,7 +351,7 @@ pub struct CascadeDiagnostics {
     pub draws_per_chain: usize,
     /// Draws per chain requested.
     pub requested_draws_per_chain: usize,
-    /// Coupled burn-in certificate (when run).
+    /// Standalone coupled diagnostics, if available. Retained for older worker reports.
     pub coupled: Option<CoupledBurnInCertification>,
     /// Free-form notes (fallbacks taken).
     pub notes: Vec<String>,
@@ -2876,12 +2924,116 @@ fn fit_bridge(
 }
 
 // ------------------------------------------------------------------------------------------
-// Coupled burn-in certificate.
+// Standalone coupled burn-in diagnostic.
 // ------------------------------------------------------------------------------------------
 
-/// `L`-lag coupled HMC pairs from `pi0` on `target`: certified only when **every** pair met
-/// before `max_iters` (never conditioning on `tau <= cap`). With `require`, a failed
-/// certificate sets `abstain`.
+/// Locate the first crossing of a nonincreasing diagnostic without scanning a large cap.
+fn first_crossing(
+    cap: usize,
+    threshold: f64,
+    value: impl Fn(usize) -> f64,
+) -> Option<(usize, f64)> {
+    if !(value(cap) <= threshold) {
+        return None;
+    }
+    let (mut lo, mut hi) = (0, cap);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if value(mid) <= threshold {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    Some((lo, value(lo)))
+}
+
+/// Upper enclosure of `(1 - beta)^t` by repeated squaring, rounding outwards at each step.
+fn minorization_tv_upper(beta: f64, mut t: usize) -> f64 {
+    let mut factor = (1.0 - beta).next_up().min(1.0);
+    let mut upper = 1.0;
+    while t > 0 {
+        if t % 2 == 1 {
+            upper = (upper * factor).next_up().min(1.0);
+        }
+        factor = (factor * factor).next_up().min(1.0);
+        t /= 2;
+    }
+    upper
+}
+
+impl CoupledBurnInCertification {
+    fn from_meetings(
+        lag: usize,
+        n_pairs: usize,
+        n_censored: usize,
+        meeting_times: Vec<usize>,
+        max_iters: usize,
+        imh_minorization: Option<f64>,
+        require: bool,
+    ) -> Self {
+        // Old reports did not record a cap. Their times can still be described,
+        // but only a positive, recorded horizon can support a certificate.
+        let pairs_complete = lag > 0
+            && n_pairs > 0
+            && n_censored == 0
+            && meeting_times.len() == n_pairs
+            && meeting_times
+                .iter()
+                .all(|&tau| lag < tau && (max_iters == 0 || tau <= max_iters));
+        let empirical = if pairs_complete {
+            let last = meeting_times.iter().copied().max().unwrap_or(0);
+            first_crossing(last, 0.05, |t| {
+                mean_lagged_meeting_count(&meeting_times, lag, t)
+            })
+        } else {
+            None
+        };
+        // Even a perfectly matched independence proposal cannot contribute
+        // more minorization than the probability of choosing its branch.
+        let imh_minorization = imh_minorization
+            .filter(|&b| lag > 0 && b > 0.0 && b <= CoupledConfig::default_rwm_prob(lag));
+        let bound = imh_minorization
+            .filter(|_| pairs_complete && max_iters > 0)
+            .and_then(|b| {
+                first_crossing(max_iters, 0.05_f64.next_down(), |t| {
+                    minorization_tv_upper(b, t)
+                })
+            });
+        Self {
+            certified: bound.is_some(),
+            lag,
+            n_pairs,
+            n_censored,
+            meeting_times,
+            tv_upper: bound.map_or(1.0, |(_, upper)| upper),
+            burn_in: bound.map(|(t, _)| t),
+            abstain: require && bound.is_none(),
+            pairs_complete,
+            empirical_burn_in: empirical.map(|(t, _)| t),
+            empirical_mean_count: empirical.map(|(_, mean)| mean),
+            imh_minorization,
+            max_iters,
+        }
+    }
+}
+
+/// Run `L`-lag pairs from `pi0` and report empirical meeting counts. Pass `require = false`
+/// for diagnostics alone. Invalid initial draws, censoring, invalid dimensions or metric,
+/// and an empty batch all withhold the empirical crossing and certificate.
+///
+/// The only certificate comes from a caller-proved
+/// [`DominationCertificate`](crate::tce::proposal::DominationCertificate) **for this target**.
+/// With `pi / pi0 <= M = C / (1 - lambda)`, independence MH accepts a proposal
+/// `z` with probability at least `pi(z) / (M pi0(z))`. The frozen marginal kernel `K`
+/// therefore dominates `beta * pi`, where `beta = rwm_prob * imh_share / M`. Invariance
+/// gives `TV(mu K^t, pi) <= (1 - beta)^t` from any valid initial law `mu`. The horizon
+/// depends only on this bound and the cap. Observed meeting times cannot tighten it.
+///
+/// This concerns a fresh chain at a fixed horizon under the ideal invariant kernel,
+/// assuming correct target evaluations and proposal sampling. It does not cover the
+/// stopped pairs or any draws from [`run_cascade`]. Without a certificate, `require`
+/// controls abstention and `tv_upper` remains the trivial bound `1`.
 pub fn certify_uncensored_coupled_burnin(
     target: &dyn Target,
     pi0: &dyn Proposal,
@@ -2894,38 +3046,46 @@ pub fn certify_uncensored_coupled_burnin(
     seed: u64,
     require: bool,
 ) -> CoupledBurnInCertification {
+    let lag = lag.max(1);
+    let dim = target.dim();
+    if dim == 0
+        || pi0.dim() != dim
+        || inv_mass_diag.len() != dim
+        || !inv_mass_diag.iter().all(|&m| m.is_finite() && m > 0.0)
+        || !(eps.is_finite() && eps > 0.0)
+        || n_pairs == 0
+        || max_iters <= lag
+    {
+        return CoupledBurnInCertification::from_meetings(
+            lag,
+            n_pairs,
+            n_pairs,
+            Vec::new(),
+            max_iters,
+            None,
+            require,
+        );
+    }
     let mut cfg = CoupledConfig::from_kernel(
         eps,
         n_steps.max(1),
         Metric::Diag(inv_mass_diag),
         lag,
         1,
-        n_pairs.max(1),
+        n_pairs,
         seed,
     );
-    cfg.max_iters = max_iters.max(cfg.lag + 1);
-    let res = run_coupled(target, pi0, &cfg);
-    let certified = res.unbiased_complete && res.n_censored == 0 && !res.meeting_times.is_empty();
-    let (tv_upper, burn_in) = if certified {
-        let max_tau = res.meeting_times.iter().copied().max().unwrap_or(0);
-        let t = (0..=max_tau).find(|&t| tv_upper_bound(&res.meeting_times, cfg.lag, t) <= 0.05);
-        (
-            tv_upper_bound(&res.meeting_times, cfg.lag, t.unwrap_or(max_tau)),
-            t,
-        )
-    } else {
-        (1.0, None)
-    };
-    CoupledBurnInCertification {
-        certified,
-        lag: cfg.lag,
-        n_pairs: cfg.n_pairs,
-        n_censored: res.n_censored,
-        meeting_times: res.meeting_times,
-        tv_upper,
-        burn_in,
-        abstain: require && !certified,
-    }
+    cfg.max_iters = max_iters;
+    let (meeting_times, imh_minorization) = coupled_meeting_times(target, pi0, cfg);
+    CoupledBurnInCertification::from_meetings(
+        lag,
+        n_pairs,
+        n_pairs - meeting_times.len(),
+        meeting_times,
+        max_iters,
+        imh_minorization,
+        require,
+    )
 }
 
 // ------------------------------------------------------------------------------------------
@@ -3247,7 +3407,8 @@ pub fn fit_cascade_plan(
     plan
 }
 
-/// Run the composed engine: warmup ([`fit_cascade_plan`]), optional coupled certificate, then
+/// Run the composed engine. Requiring a production burn-in certificate currently causes
+/// pre-fit abstention. Otherwise warmup ([`fit_cascade_plan`]) is followed by
 /// `C` chains of up to `N` draws each, all in `theta` coordinates and never past
 /// `cfg.max_evals` evaluations.
 pub fn run_cascade(target: &dyn Target, cfg: &CascadeRunConfig) -> CascadeRunOutput {
@@ -3280,6 +3441,17 @@ pub fn run_cascade_with_plan(
             None,
         );
     }
+    if cfg.require_coupled_burnin {
+        // ROW and NUTS use plan.inits. The bridge starts from warmed replica states.
+        // None runs a prefix of the kernel covered by the standalone diagnostic.
+        return (
+            CascadeRunOutput::abstain(
+                "coupled burn-in not certified for production: Cascade uses different initial states and transitions from the coupled diagnostic",
+                base_diag,
+            ),
+            None,
+        );
+    }
     // Two draws per chain need at least a handful of evaluations each.
     if !uncapped && cfg.max_evals < 4 * cfg.n_chains + 8 {
         return (
@@ -3305,7 +3477,6 @@ fn run_fitted(
     clock: &Stopwatch,
     plan: &CascadePlan,
 ) -> CascadeRunOutput {
-    let d = target.dim();
     let mut diag = plan.diagnostics.clone();
     diag.warmup_evals = budget.used();
     diag.warmup_seconds = clock.elapsed();
@@ -3326,63 +3497,6 @@ fn run_fitted(
         deadline: clock.deadline(cfg.max_seconds),
         clock,
     };
-
-    if cfg.require_coupled_burnin {
-        let share = if cfg.max_evals == 0 {
-            250_000
-        } else {
-            (budget.remaining() as f64 * 0.3) as u64
-        };
-        let guard = BudgetedTarget::new(
-            target,
-            budget,
-            budget.used() + share,
-            u64::MAX,
-            ctx.deadline,
-        );
-        let lt = latent_target(&guard, &plan.geometry);
-        let pi0 = GaussianProposal::isotropic(vec![0.0; d], 1.0);
-        let (eps, inv_mass) = match &plan.kernel {
-            PlanKernel::Nuts {
-                metric, step_sizes, ..
-            } => (
-                step_sizes.iter().copied().fold(f64::INFINITY, f64::min),
-                metric.inv_mass_diag().to_vec(),
-            ),
-            _ => (0.5 / (d as f64).powf(0.25), vec![1.0; d]),
-        };
-        let eps = if eps.is_finite() && eps > 0.0 {
-            eps
-        } else {
-            0.1
-        };
-        let n_steps = ((1.5 / eps).ceil() as usize).clamp(1, 64);
-        let n_pairs = cfg.n_chains.max(2);
-        let per_iter = (2 * (n_steps + 1) * n_pairs) as u64;
-        let max_iters = (share / per_iter.max(1)).max(2) as usize;
-        let cert = certify_uncensored_coupled_burnin(
-            &lt,
-            &pi0,
-            eps,
-            n_steps,
-            inv_mass,
-            1,
-            n_pairs,
-            max_iters,
-            mix(cfg.seed, 50, 0),
-            true,
-        );
-        let abstain = cert.abstain || guard.exhausted() && !cert.certified;
-        diag.coupled = Some(cert);
-        if abstain {
-            diag.total_evals = budget.used();
-            diag.total_seconds = clock.elapsed();
-            return CascadeRunOutput::abstain(
-                "coupled burn-in not certified: censored pairs (no conditioning on tau <= cap)",
-                diag,
-            );
-        }
-    }
 
     let sampling_start = budget.used();
     let runs = sample_plan(&ctx, plan, secs_per_eval, &mut diag);

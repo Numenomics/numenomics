@@ -30,7 +30,9 @@
 //! positive multiple of `L`, so
 //! `H_{k:m} = MCMC_{k:m} + sum_{t=k+L}^{tau-1} c(t) / (m-k+1) (h(X_t) - h(Y_{t-L}))` with
 //! `c(t) = #{l in [k, m] : l <= t - L, L | t - l}` ([`bias_correction_weight`]); and
-//! `TV(pi_t, pi) <= E[max(0, ceil((tau - L - t) / L))]`.
+//! under the lagged coupling theorem's hypotheses,
+//! `TV(pi_t, pi) <= E[max(0, ceil((tau - L - t) / L))]`. Only the population expectation
+//! bounds TV. The sample mean can vanish even when both chains miss a distant mode.
 //!
 //! Pairs that hit the iteration cap are kept as [`CoupledPairState`]s (censored) and can be
 //! resumed with [`resume_coupled`] — the estimator is only reported unbiased once every
@@ -44,7 +46,7 @@ use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::hmc::{Metric, Point, TargetPotential, hmc_transition};
-use crate::tce::proposal::Proposal;
+use crate::tce::proposal::{DominationCertificate, Proposal};
 
 /// Coupled-HMC configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +81,10 @@ pub struct CoupledConfig {
 }
 
 impl CoupledConfig {
+    pub(crate) fn default_rwm_prob(lag: usize) -> f64 {
+        1.0 / (1.0 + lag.max(1) as f64)
+    }
+
     /// Defaults from the TCE's tuned kernel: `gamma = 1 / (1 + L)` (one RWM attempt per lag
     /// window on average), `m = 10 k` (Jacob et al.'s efficiency recommendation).
     pub fn from_kernel(
@@ -98,10 +104,10 @@ impl CoupledConfig {
             eps,
             n_steps,
             metric,
-            rwm_prob: 1.0 / (1.0 + lag as f64),
+            rwm_prob: Self::default_rwm_prob(lag),
             imh_share: 0.0,
             n_pairs,
-            max_iters: 1000 * (k.max(1) + lag),
+            max_iters: 1000_usize.saturating_mul(k.max(1).saturating_add(lag)),
             seed,
         }
     }
@@ -255,8 +261,14 @@ pub fn select_imh_share(
 /// without a certificate.
 #[must_use]
 pub fn imh_hazard_floor(pi0: &dyn Proposal) -> Option<f64> {
-    pi0.domination_certificate()
-        .map(|cert| cert.ess_floor().clamp(0.0, 1.0))
+    checked_hazard_floor(pi0.domination_certificate()?)
+}
+
+fn checked_hazard_floor(proof: DominationCertificate) -> Option<f64> {
+    // Third-party proposals can use public fields to bypass the constructor.
+    let proof = DominationCertificate::new(proof.c, proof.defensive_weight).ok()?;
+    let core_weight = (1.0 - proof.defensive_weight).next_down();
+    Some((core_weight / proof.c).next_down().max(0.0))
 }
 
 /// Frozen MCI share actually used by a run: an explicit positive
@@ -265,10 +277,14 @@ pub fn imh_hazard_floor(pi0: &dyn Proposal) -> Option<f64> {
 /// otherwise the reflection branch is retained.
 #[must_use]
 pub fn resolve_imh_share(cfg: &CoupledConfig, pi0: &dyn Proposal) -> f64 {
+    share_from_floor(cfg, imh_hazard_floor(pi0))
+}
+
+fn share_from_floor(cfg: &CoupledConfig, floor: Option<f64>) -> f64 {
     if cfg.imh_share.is_finite() && cfg.imh_share > 0.0 {
         return cfg.imh_share.clamp(0.0, 1.0);
     }
-    match imh_hazard_floor(pi0) {
+    match floor {
         Some(h_floor) => meeting_imh_share(h_floor, 1.0, 0.0, 2.0),
         None => 0.0,
     }
@@ -365,30 +381,39 @@ impl CoupledResult {
         }
     }
 
-    /// Empirical TV upper bound at iteration `t`: `mean(max(0, ceil((tau - L - t) / L)))`.
-    /// Censored pairs enter with their censoring time (a lower value of the bound).
-    pub fn tv_bound(&self, t: usize) -> f64 {
-        tv_upper_bound(&self.meeting_times_with_censoring(), self.lag, t)
+    /// Sample mean of the lagged meeting counts. Withheld on empty or censored batches.
+    pub fn mean_lagged_meeting_count(&self, t: usize) -> Option<f64> {
+        (self.complete() && self.n_censored == 0 && !self.meeting_times.is_empty())
+            .then(|| mean_lagged_meeting_count(&self.meeting_times, self.lag, t))
     }
 
-    fn meeting_times_with_censoring(&self) -> Vec<usize> {
-        self.states
-            .iter()
-            .map(|s| s.tau.unwrap_or(s.t + 1))
-            .collect()
+    /// Legacy empirical statistic. Returns `1` for incomplete batches and gives no TV guarantee.
+    #[deprecated(note = "use mean_lagged_meeting_count; the sample mean does not bound TV")]
+    pub fn tv_bound(&self, t: usize) -> f64 {
+        self.mean_lagged_meeting_count(t).unwrap_or(1.0)
     }
 }
 
-/// `mean_i max(0, ceil((tau_i - L - t) / L))` (Biswas, Jacob & Vanetti 2019, Thm 2.5).
-pub fn tv_upper_bound(taus: &[usize], lag: usize, t: usize) -> f64 {
-    if taus.is_empty() {
-        return 1.0;
-    }
-    let l = lag.max(1) as f64;
+/// Sample mean of `max(0, ceil((tau - L - t) / L))` over a complete batch (`NaN` if empty).
+/// Biswas, Jacob & Vanetti (2019, Thm 2.5) bound TV using the **expectation** of this count.
+/// A finite sample gives no upper confidence bound, even if every pair has met.
+pub fn mean_lagged_meeting_count(taus: &[usize], lag: usize, t: usize) -> f64 {
+    let l = lag.max(1);
     taus.iter()
-        .map(|&tau| ((tau as f64 - l - t as f64) / l).ceil().max(0.0))
+        .map(|&tau| tau.saturating_sub(l).saturating_sub(t).div_ceil(l) as f64)
         .sum::<f64>()
         / taus.len() as f64
+}
+
+/// Legacy name for the sample mean, with a fallback of `1` for an empty batch.
+/// This statistic gives no TV guarantee.
+#[deprecated(note = "use mean_lagged_meeting_count; the sample mean does not bound TV")]
+pub fn tv_upper_bound(taus: &[usize], lag: usize, t: usize) -> f64 {
+    if taus.is_empty() {
+        1.0
+    } else {
+        mean_lagged_meeting_count(taus, lag, t)
+    }
 }
 
 fn h(x: &[f64]) -> Vec<f64> {
@@ -712,36 +737,68 @@ where
     let mut cfg_owned = cfg.clone();
     cfg_owned.imh_share = resolve_imh_share(cfg, pi0);
     let cfg = &cfg_owned;
-    let states: Vec<CoupledPairState> = par_map(cfg.n_pairs, |i| {
-        let mut rng = sampling::stream(
-            cfg.seed,
-            PhaseDomain::CoupledPair,
-            i as u64,
-            StreamTag::Proposal,
-            0,
-        );
-        let draw = |rng: &mut Substream| loop {
-            if let Some(p) = Point::new(&pot, pi0.sample(rng)) {
-                break p;
-            }
-        };
-        let x = draw(&mut rng);
-        let y = draw(&mut rng);
-        let obs_d = map(&x.x).len();
-        let mut st = CoupledPairState {
-            pair: i as u64,
-            x,
-            y,
-            t: 0,
-            tau: None,
-            mcmc_sum: vec![0.0; 2 * obs_d],
-            bc_sum: vec![0.0; 2 * obs_d],
-            imh_share: cfg.imh_share,
-        };
-        accumulate(&mut st, cfg, &map);
-        advance(&pot, st, cfg, cfg.max_iters, &map, Some(pi0))
+    let states = par_map(cfg.n_pairs, |i| {
+        run_pair(&pot, pi0, cfg, i, &map, true).expect("retrying initialization")
     });
     summarize(states, cfg)
+}
+
+/// Observed meeting times and an optional minorization coefficient for the frozen
+/// marginal. A missing time counts as censored, including an invalid starting draw.
+/// Redrawing would change the initial law and may never succeed.
+pub(crate) fn coupled_meeting_times(
+    target: &dyn Target,
+    pi0: &dyn Proposal,
+    mut cfg: CoupledConfig,
+) -> (Vec<usize>, Option<f64>) {
+    let floor = imh_hazard_floor(pi0);
+    cfg.imh_share = share_from_floor(&cfg, floor);
+    cfg.m = cfg.k; // Stop at the meeting. No moment estimation is needed.
+    let imh_prob = (cfg.rwm_prob.clamp(0.0, 1.0) * cfg.imh_share).next_down();
+    let minorization = floor.map(|h| (imh_prob * h).next_down());
+    let pot = TargetPotential(target);
+    let times = par_map(cfg.n_pairs, |i| {
+        run_pair(&pot, pi0, &cfg, i, &|_| Vec::new(), false)?.tau
+    });
+    (times.into_iter().flatten().collect(), minorization)
+}
+
+fn run_pair<F: Fn(&[f64]) -> Vec<f64>>(
+    pot: &TargetPotential<'_>,
+    pi0: &dyn Proposal,
+    cfg: &CoupledConfig,
+    i: usize,
+    map: &F,
+    retry_invalid: bool,
+) -> Option<CoupledPairState> {
+    let mut rng = sampling::stream(
+        cfg.seed,
+        PhaseDomain::CoupledPair,
+        i as u64,
+        StreamTag::Proposal,
+        0,
+    );
+    let mut draw = || loop {
+        let p = Point::new(pot, pi0.sample(&mut rng));
+        if p.is_some() || !retry_invalid {
+            break p;
+        }
+    };
+    let x = draw()?;
+    let y = draw()?;
+    let obs_d = map(&x.x).len();
+    let mut st = CoupledPairState {
+        pair: i as u64,
+        x,
+        y,
+        t: 0,
+        tau: None,
+        mcmc_sum: vec![0.0; 2 * obs_d],
+        bc_sum: vec![0.0; 2 * obs_d],
+        imh_share: cfg.imh_share,
+    };
+    accumulate(&mut st, cfg, map);
+    Some(advance(pot, st, cfg, cfg.max_iters, map, Some(pi0)))
 }
 
 /// The frozen share persisted in a previous result: the per-pair checkpoint share
@@ -1041,6 +1098,27 @@ mod tests {
         assert_eq!(select_imh_share(95, 100, 0, 100, 0.05), 1.0);
         assert_eq!(select_imh_share(0, 100, 95, 100, 0.05), 0.0);
         assert_eq!(select_imh_share(0, 0, 0, 0, 0.05), 0.0);
+    }
+
+    #[test]
+    fn invalid_domination_cannot_supply_a_hazard_floor() {
+        use super::{DominationCertificate, checked_hazard_floor};
+
+        for (c, defensive_weight) in [
+            (0.5, 0.0),
+            (1.0, -0.1),
+            (1.0, 1.0),
+            (f64::INFINITY, 0.0),
+            (1.0, f64::NAN),
+        ] {
+            assert!(
+                checked_hazard_floor(DominationCertificate {
+                    c,
+                    defensive_weight
+                })
+                .is_none()
+            );
+        }
     }
 
     #[test]
@@ -1378,6 +1456,10 @@ mod tests {
         assert!(partial.mean[0].is_nan());
         assert!(partial.second_moment[0].is_nan());
         assert!(partial.mean_se[0].is_nan());
+        assert_eq!(partial.mean_lagged_meeting_count(1000), None);
+        #[allow(deprecated)]
+        let legacy = partial.tv_bound(1000);
+        assert_eq!(legacy.to_bits(), 1.0_f64.to_bits());
         assert!(partial.censored_fraction() > 0.0 && partial.censored_fraction() < 1.0);
 
         // Zero-pair edge case must also not claim unbiased completion.
