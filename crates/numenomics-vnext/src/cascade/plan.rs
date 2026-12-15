@@ -1341,7 +1341,7 @@ fn shared_discovery_deadline(ctx: &Ctx<'_>) -> Option<Deadline> {
 /// or a local-Hessian pre-whitened view). Returns `(map, constant_hessian)`.
 #[allow(clippy::too_many_arguments)]
 fn discover_on(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     target: &dyn Target,
     x0: &[f64],
     scale: &[f64],
@@ -1429,6 +1429,13 @@ fn discover_on(
         return (identity, Some(true));
     }
     if rep.rank == 0 || !ctx.cfg.enable_cgtt {
+        // Keep the planned Stage 1 allowance out of subsequent tuning. Otherwise
+        // an early incompatibility changes the pilot lengths and fitted metric.
+        // Only actual calls are metered, so production can use the savings.
+        if full && !ctx.uncapped() && !eff_dl.is_some_and(|dl| dl.passed()) {
+            let saved = min_stage1_discovery_evals(d).saturating_sub(actual_used as u64);
+            ctx.warm_stop = ctx.warm_stop.saturating_sub(saved);
+        }
         return (identity, Some(false));
     }
     if !rep.certified || !(rep.heldout_residual <= 1e-6) {
@@ -1483,7 +1490,7 @@ fn discover_on(
 }
 
 fn discover(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     x0: &[f64],
     scale: &[f64],
     allow_full: bool,
@@ -1727,7 +1734,7 @@ fn driver_chol(map: &MultiDriverCgtt, chol: &[f64]) -> Vec<f64> {
 }
 
 /// Fit the plan within the warmup budget.
-fn fit(ctx: &Ctx<'_>, diag: &mut CascadeDiagnostics) -> CascadePlan {
+fn fit(ctx: &mut Ctx<'_>, diag: &mut CascadeDiagnostics) -> CascadePlan {
     let d = ctx.d();
     let mut reference = find_basins(ctx, diag);
     refresh_basins(reference.as_ref(), diag);
@@ -3214,7 +3221,7 @@ pub fn fit_cascade_plan(
     } else {
         budget.used() + (frac * budget.cap() as f64).floor() as u64
     };
-    let ctx = Ctx {
+    let mut ctx = Ctx {
         target,
         cfg,
         budget,
@@ -3229,7 +3236,7 @@ pub fn fit_cascade_plan(
         requested_draws_per_chain: cfg.draws_per_chain,
         ..CascadeDiagnostics::default()
     };
-    let mut plan = fit(&ctx, &mut diag);
+    let mut plan = fit(&mut ctx, &mut diag);
     if plan.diagnostics.kernel.is_none() {
         plan.diagnostics.kernel = Some(match plan.kernel {
             PlanKernel::Nuts { .. } => CascadeKernel::WalnutsNuts,
@@ -3432,6 +3439,44 @@ fn run_fitted(
 mod tests {
     use super::*;
     use crate::target::FnTarget;
+
+    #[test]
+    fn skipped_anchors_free_production_budget_without_extending_tuning() {
+        // At zero, the gradient points along the all-positive diagonal.
+        // The first anchor has unchanged curvature. The opposite one gives
+        // a rank-two commutator per pair against the central Hessian.
+        fn log_density(x: &[f64], g: &mut [f64]) -> f64 {
+            let mut lp = 0.0;
+            for (p, grad) in x.as_chunks::<2>().0.iter().zip(g.as_chunks_mut::<2>().0) {
+                let (a, b) = (p[0], p[1]);
+                let s = (a + b).min(0.0);
+                lp += a + b - 0.5 * a * a - b * b - 0.25 * s.powi(4);
+                grad[0] = 1.0 - a - s.powi(3);
+                grad[1] = 1.0 - 2.0 * b - s.powi(3);
+            }
+            lp
+        }
+
+        const D: usize = 20;
+        let target = FnTarget::new(D, |x| log_density(x, &mut [0.0; D]), log_density);
+        let cfg = CascadeRunConfig::default();
+        let budget = EvalBudget::new(cfg.max_evals as u64);
+        let mut ctx = Ctx {
+            target: &target,
+            cfg: &cfg,
+            budget: &budget,
+            warm_stop: 25_000,
+            warm_deadline: None,
+            deadline: None,
+            clock: &Stopwatch::start(),
+        };
+        let mut diag = CascadeDiagnostics::default();
+        let (map, constant) = discover(&mut ctx, &[0.0; D], &[1.0; D], true, None, &mut diag);
+        assert!(map.is_identity());
+        assert_eq!(constant, Some(false));
+        assert_eq!(budget.used(), 33 + 3 * 4 * D as u64);
+        assert_eq!(ctx.warm_left(), 25_000 - min_stage1_discovery_evals(D));
+    }
 
     #[test]
     fn interrupted_pilots_match_the_last_complete_prefix() {
