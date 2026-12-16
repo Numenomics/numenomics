@@ -485,6 +485,12 @@ fn armijo_step(
             return None;
         }
         let xn: Vec<f64> = x.iter().zip(dir).map(|(a, b)| a + t * b).collect();
+        // The sufficient increase can round to zero at a stationary point.
+        // Once the step itself rounds away, further halving cannot move x.
+        // Preserve the remaining evaluations for curvature certification.
+        if xn == x {
+            return None;
+        }
         let (lpn, gn) = st.ev.grad(&xn);
         // Armijo sufficient-increase condition.
         if lpn.is_finite() && lpn >= lp + 1e-4 * t * slope {
@@ -954,31 +960,31 @@ impl MultipathReference {
     }
 
     /// Record a launch result: a known basin gains a hit (and the higher-ELBO
-    /// representative), a new one is appended. Returns `true` for a new basin.
-    fn record(&mut self, pf: PathfinderResult) -> bool {
+    /// representative), a new one is appended. Return any displaced representative.
+    fn record(&mut self, pf: PathfinderResult) -> Option<(usize, PathfinderResult)> {
         self.launches += 1;
         self.n_evals += pf.n_evals;
         if let Some(i) = self.basin_of(&pf) {
             self.hits[i] += 1;
             if pf.elbo > self.basins[i].elbo {
-                self.basins[i] = pf;
+                return Some((i, std::mem::replace(&mut self.basins[i], pf)));
             }
-            false
         } else {
             self.basins.push(pf);
             self.hits.push(1);
-            true
         }
+        None
     }
 
     /// Order basins best-ELBO first (hits follow) and rebuild the mixture.
     fn rebuild(&mut self) -> Result<(), VNextError> {
         let mut order: Vec<usize> = (0..self.basins.len()).collect();
         order.sort_by(|&a, &b| self.basins[b].elbo.total_cmp(&self.basins[a].elbo));
-        let basins = order.iter().map(|&i| self.basins[i].clone()).collect();
+        let basins: Vec<_> = order.iter().map(|&i| self.basins[i].clone()).collect();
+        let mixture = basin_mixture(&basins, self.lambda)?;
         self.hits = order.iter().map(|&i| self.hits[i]).collect();
         self.basins = basins;
-        self.mixture = basin_mixture(&self.basins, self.lambda)?;
+        self.mixture = mixture;
         Ok(())
     }
 
@@ -1015,7 +1021,8 @@ impl MultipathReference {
     /// highest-weight pilot draw of a pilot whose Pareto `k_hat` failed), preferring a
     /// Gaussian novel with respect to the known basins ([`pathfinder_excluding`]). Draws
     /// on the remaining discovery pool and launch cap ([`discovery_launch_cap`]). Returns
-    /// `true` (and rebuilds [`Self::mixture`]) iff a new basin was found.
+    /// `true` iff a new basin was found. An improved representative of a
+    /// known basin also refreshes the mixture and the ELBO ordering.
     pub fn restart_from(&mut self, target: &dyn Target, start: &[f64]) -> bool {
         if self.launches >= discovery_launch_cap(self.config.alpha) {
             return false;
@@ -1041,17 +1048,20 @@ impl MultipathReference {
             self.n_evals = self.config.max_evals;
             return false;
         };
-        if !self.record(pf) {
+        let previous_count = self.basins.len();
+        let replaced = self.record(pf);
+        if self.basins.len() == previous_count && replaced.is_none() {
             return false;
         }
         if self.rebuild().is_err() {
-            // Unreachable for finite Gaussians; keep the previous mixture consistent.
-            let last = self.basins.len() - 1;
-            self.basins.remove(last);
-            self.hits.remove(last);
+            if let Some((i, old)) = replaced {
+                self.basins[i] = old;
+            }
+            self.basins.truncate(previous_count);
+            self.hits.truncate(previous_count);
             return false;
         }
-        true
+        self.basins.len() > previous_count
     }
 }
 

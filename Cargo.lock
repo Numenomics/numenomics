@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-algo"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "faer",
  "numenomics-core",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-cert-pdmp"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "faer",
  "numenomics-algo",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "numenomics-kernels",
  "serde",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-diag"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "numenomics-core",
  "serde",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-engine"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "cascade-next",
  "numenomics-algo",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-ffi"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "libc",
  "numenomics-algo",
@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-gpu"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "numenomics-core",
  "numenomics-diag",
@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-ir"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "faer",
  "numenomics-core",
@@ -1032,11 +1032,11 @@ dependencies = [
 
 [[package]]
 name = "numenomics-kernels"
-version = "0.5.2"
+version = "0.5.3"
 
 [[package]]
 name = "numenomics-sbi"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "faer",
  "libm",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-stan"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "libloading 0.9.1",
  "numenomics-core",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-vnext"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "numenomics-algo",
  "numenomics-cert-pdmp",
@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-vnext-parallel"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "numenomics-algo",
  "numenomics-cert-pdmp",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "numenomics-wasm"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "numenomics-algo",
  "numenomics-core",
