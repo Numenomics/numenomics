@@ -121,7 +121,8 @@ pub enum TvSubject {
     /// `d_TV(p_D, g / M)`: the normalized lower envelope (minorant) `g / M` of a certified
     /// enclosure. Not a statement about any returned draws.
     NormalizedMinorant,
-    /// `TV(pi_t, pi)` of a coupled chain's marginal at iteration `t` (estimated bound).
+    /// `TV(pi_t, pi)` for a chain marginal at a fixed iteration. Older TCE reports
+    /// used this tag for sample means of lagged counts, which give no TV guarantee.
     ChainMarginal,
 }
 
@@ -227,6 +228,22 @@ pub struct RunDiagnostics {
     pub divergences: u64,
     /// Target evaluations (where counted).
     pub n_evals: u64,
+    /// Sample mean of lagged counts at time zero across a complete batch of coupled
+    /// pairs. This measures observed meetings and gives no upper bound on TV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_lagged_meeting_count_at_zero: Option<f64>,
+}
+
+// Earlier TCE results put this empirical statistic in the list of established claims.
+// Discard that legacy claim when loading an archive, preserving other TV subjects.
+fn deserialize_claims<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Vec<ClaimResult>, D::Error> {
+    let mut claims = Vec::<ClaimResult>::deserialize(input)?;
+    claims.retain(|c| {
+        c.tier != EvidenceTier::T0 || c.kind != ClaimKind::TvBound(TvSubject::ChainMarginal)
+    });
+    Ok(claims)
 }
 
 /// Completed (or partial) inference result.
@@ -255,6 +272,7 @@ pub struct VNextResult {
     /// Posterior standard deviations of the sampled coordinates.
     pub sd: Vec<f64>,
     /// Established claims.
+    #[serde(deserialize_with = "deserialize_claims")]
     pub claims: Vec<ClaimResult>,
     /// Diagnostics.
     pub diagnostics: RunDiagnostics,

@@ -1,5 +1,5 @@
 //! Multimodal target through the TCE: mode weights, `ln Z` within 2 SE, `StateGraph` holonomy
-//! calibration, and `T0` `L`-lag coupled HMC (unbiased expectation + TV bound).
+//! calibration, and `T0` `L`-lag coupled HMC (unbiased expectation and meeting counts).
 
 #![allow(clippy::cast_precision_loss)]
 
@@ -108,7 +108,7 @@ fn multimodal_tce_stategraph_and_coupled_hmc() {
         "MBAR ln Z {lz_mbar} +- {se_mbar} over {} rungs",
         k_last + 1
     );
-    // T0 coupled HMC: unbiased E[x0] = 0.7*2 - 0.3*2 = 0.8 and a decreasing TV bound.
+    // T0 coupled HMC: unbiased E[x0] = 0.7*2 - 0.3*2 = 0.8 and decreasing meeting counts.
     let c = out.coupled.as_ref().expect("coupled HMC");
     assert!(c.complete(), "censored pairs: {}", c.n_censored);
     let z = 3.0;
@@ -119,9 +119,11 @@ fn multimodal_tce_stategraph_and_coupled_hmc() {
         c.mean_se[0]
     );
     assert!((c.mean[1]).abs() < z * c.mean_se[1] + 0.05);
-    let tv0 = c.tv_bound(0);
-    let tv_late = c.tv_bound(c.meeting_times.iter().copied().max().unwrap_or(0));
-    assert!(tv_late <= tv0 && tv_late == 0.0);
+    let initial = c.mean_lagged_meeting_count(0).unwrap();
+    let late = c
+        .mean_lagged_meeting_count(c.meeting_times.iter().copied().max().unwrap_or(0))
+        .unwrap();
+    assert!(late <= initial && late == 0.0);
     let _ = Arc::new(0);
 }
 

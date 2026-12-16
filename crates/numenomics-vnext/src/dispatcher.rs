@@ -788,6 +788,7 @@ fn tce_result(
         }
     }
     if let Some(c) = &out.coupled {
+        res.diagnostics.mean_lagged_meeting_count_at_zero = c.mean_lagged_meeting_count(0);
         if c.unbiased_complete
             && c.n_censored == 0
             && !c.states.is_empty()
@@ -805,13 +806,6 @@ fn tce_result(
                     c.lag,
                     c.meeting_times.len()
                 ),
-            ));
-            res.claims.push(ClaimResult::new(
-                ClaimKind::TvBound(TvSubject::ChainMarginal),
-                EvidenceTier::T0,
-                c.tv_bound(0),
-                None,
-                "Biswas–Jacob–Vanetti bound on TV(pi_0, pi) of the coupled chains (estimated)",
             ));
         } else {
             let reason = if c.states.is_empty() {
@@ -2454,7 +2448,7 @@ mod tests {
     }
 
     #[test]
-    fn censored_coupled_run_fails_t0_claim_verification() {
+    fn coupled_t0_claims_require_completion_and_exclude_empirical_tv() {
         use crate::tce::coupled::{CoupledConfig, run_coupled};
         use crate::tce::hmc::Metric;
 
@@ -2470,6 +2464,61 @@ mod tests {
         cfg.coupled = false;
         let mut out = run_tce(&t, &cfg).unwrap();
 
+        // A completed batch supports the expectation claim alone. Its sample mean
+        // of lagged counts can even exceed one and supplies no TV certificate.
+        let q = GaussianProposal::isotropic(vec![0.0], 1.0);
+        let full_cfg = CoupledConfig::from_kernel(1.0, 1, Metric::identity(1), 1, 1, 4, 77);
+        out.coupled = Some(run_coupled(&t, &q, &full_cfg));
+        let (mut res, _) = tce_result(&out, &t, "complete-t0", &contract);
+        assert!(res.claim(ClaimKind::UnbiasedExpectation).is_some());
+        assert_eq!(
+            res.diagnostics.mean_lagged_meeting_count_at_zero,
+            out.coupled.as_ref().unwrap().mean_lagged_meeting_count(0)
+        );
+        assert!(
+            res.claim(ClaimKind::TvBound(TvSubject::ChainMarginal))
+                .is_none()
+        );
+
+        res.claims.push(ClaimResult::new(
+            ClaimKind::TvBound(TvSubject::ChainMarginal),
+            EvidenceTier::T0,
+            0.0,
+            None,
+            "legacy meeting-count mean",
+        ));
+        let saved = serde_json::to_string(&res).unwrap();
+        let restored: VNextResult = serde_json::from_str(&saved).unwrap();
+        assert!(restored.claim(ClaimKind::UnbiasedExpectation).is_some());
+        assert!(
+            restored
+                .claim(ClaimKind::TvBound(TvSubject::ChainMarginal))
+                .is_none()
+        );
+        for (subject, tier) in [
+            (TvSubject::ReturnedDraws, EvidenceTier::T0),
+            (TvSubject::NormalizedMinorant, EvidenceTier::T0),
+            (TvSubject::ChainMarginal, EvidenceTier::T1),
+        ] {
+            res.claims.push(ClaimResult::new(
+                ClaimKind::TvBound(subject),
+                tier,
+                0.1,
+                None,
+                "preserved bound",
+            ));
+        }
+        let saved = serde_json::to_string(&res).unwrap();
+        let restored: VNextResult = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.claims.len() + 1, res.claims.len());
+        assert_eq!(
+            restored
+                .claim(ClaimKind::TvBound(TvSubject::ChainMarginal))
+                .unwrap()
+                .tier,
+            EvidenceTier::T1
+        );
+
         // Inject a partially censored coupled run (some pairs met, some censored).
         let q0 = GaussianProposal::isotropic(vec![6.0], 0.2);
         let mut ccfg = CoupledConfig::from_kernel(0.05, 1, Metric::identity(1), 1, 1, 16, 77);
@@ -2484,6 +2533,7 @@ mod tests {
         out.completed = false;
 
         let (res, un) = tce_result(&out, &t, "censored-t0", &contract);
+        assert_eq!(res.diagnostics.mean_lagged_meeting_count_at_zero, None);
         assert!(
             res.claim(ClaimKind::UnbiasedExpectation).is_none(),
             "censored coupled pairs must never publish a T0 UnbiasedExpectation claim: {:?}",

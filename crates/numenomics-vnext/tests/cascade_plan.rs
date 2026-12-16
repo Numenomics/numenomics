@@ -7,8 +7,8 @@
 //! * separated 4D heavy-tailed bimodal Student-`t_2` — finds `>= 2` basins, routes to
 //!   the multi-chart bridge with its defensive floor weight, recovers both modes and
 //!   the first-coordinate mean;
-//! * tiny-budget honest abstention and the uncensored coupled burn-in censoring guard
-//!   (no conditioning on `tau <= cap`: `certified = false`, `tv_upper = 1`, abstain).
+//! * tiny-budget abstention, empirical meeting counts, and the distinction between
+//!   standalone burn-in certificates and guarantees for production chains.
 
 #![allow(
     unknown_lints,
@@ -23,13 +23,13 @@
 
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_vnext::cascade::{
-    CascadeKernel, CascadeRunConfig, DiscoveryConfig, MultiChartResidualBridge,
-    certify_uncensored_coupled_burnin, discover_conditional_subspace,
+    CascadeKernel, CascadeRunConfig, CoupledBurnInCertification, DiscoveryConfig,
+    MultiChartResidualBridge, certify_uncensored_coupled_burnin, discover_conditional_subspace,
     discover_conditional_subspace_with_cancel, run_cascade, run_cascade_with_plan,
 };
 use numenomics_vnext::num::{lgamma, logsumexp};
 use numenomics_vnext::target::{FnTarget, Target};
-use numenomics_vnext::tce::proposal::GaussianProposal;
+use numenomics_vnext::tce::proposal::{GaussianProposal, MixtureProposal};
 
 fn pooled_stats(chains: &[Vec<Vec<f64>>], coord: usize) -> (f64, f64, usize) {
     let mut n = 0_usize;
@@ -140,6 +140,7 @@ fn anisotropic_20d_gaussian_declines_cgtt_and_routes_to_row_mhmc() {
         diag.notes
     );
     assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+    assert!(diag.coupled.is_none());
     assert!(
         diag.cgtt_declined_at_stage0,
         "constant Hessian must decline at Stage 0: {diag:?}"
@@ -487,6 +488,199 @@ fn tiny_budget_abstains_honestly_without_exceeding_it() {
     );
 }
 
+/// Equal mixture of N(0,1) and N(shift,1), using stable log odds for the remote mode.
+fn shifted_mixture(shift: f64) -> impl Target {
+    let value_score = move |x: f64| {
+        let a = shift * (x - 0.5 * shift);
+        let b = (-a.abs()).exp();
+        let w = if a >= 0.0 {
+            1.0 / (1.0 + b)
+        } else {
+            b / (1.0 + b)
+        };
+        (-0.5 * x * x + a.max(0.0) + b.ln_1p(), -x + shift * w)
+    };
+    FnTarget::new(
+        1,
+        move |x: &[f64]| value_score(x[0]).0,
+        move |x: &[f64], g: &mut [f64]| {
+            let (lp, score) = value_score(x[0]);
+            g[0] = score;
+            lp
+        },
+    )
+}
+
+#[test]
+fn coupled_burnin_completed_pairs_cannot_detect_the_missing_half_of_the_target() {
+    let q = GaussianProposal::isotropic(vec![0.0], 1.0);
+    for seed in 0..10 {
+        let check = |shift, require| {
+            let report = certify_uncensored_coupled_burnin(
+                &shifted_mixture(shift),
+                &q,
+                1.0,
+                1,
+                vec![1.0],
+                1,
+                4,
+                1_000,
+                seed,
+                require,
+            );
+            assert!(report.pairs_complete);
+            assert_eq!(report.meeting_times.len(), 4);
+            assert_eq!(report.n_censored, 0);
+            // With four pairs the smallest positive sample mean is 1/4 > 0.05.
+            assert_eq!(
+                report.empirical_burn_in,
+                report.meeting_times.iter().max().map(|t| t - 1)
+            );
+            assert_eq!(report.empirical_mean_count, Some(0.0));
+            assert_eq!(report.imh_minorization, None);
+            assert!(!report.certified);
+            assert_eq!(report.tv_upper, 1.0);
+            assert_eq!(report.burn_in, None);
+            assert_eq!(report.abstain, require);
+            report.meeting_times
+        };
+        // Same diagnostics as a matched Gaussian despite half the mass beyond x = 50.
+        assert_eq!(check(0.0, false), check(100.0, true));
+    }
+}
+
+#[test]
+fn coupled_burnin_uses_the_proved_mixture_minorization_and_respects_the_cap() {
+    let target = shifted_mixture(0.0);
+    let q = MixtureProposal::defensive(GaussianProposal::isotropic(vec![0.0], 1.0), 0.5)
+        .unwrap()
+        .with_domination(1.0)
+        .unwrap();
+    // The target equals the Gaussian core. M = 2, the IMH step runs with probability
+    // 1/2, and (1 - 1/4)^t first falls below 0.05 at t = 11.
+    let check = |cap, pairs| {
+        certify_uncensored_coupled_burnin(&target, &q, 1.0, 1, vec![1.0], 1, pairs, cap, 0, true)
+    };
+    let report = check(11, 1);
+    assert!(
+        report.pairs_complete && report.certified && !report.abstain,
+        "{report:?}"
+    );
+    assert_eq!(report.burn_in, Some(11));
+    assert!(report.imh_minorization.unwrap() <= 0.25);
+    assert!((0.75_f64.powi(11)..=0.05).contains(&report.tv_upper));
+    let json = serde_json::to_string(&report).unwrap();
+    let saved: CoupledBurnInCertification = serde_json::from_str(&json).unwrap();
+    assert_eq!(saved, report);
+
+    let too_short = check(10, 1);
+    assert!(too_short.pairs_complete && too_short.abstain);
+    assert_eq!(too_short.burn_in, None);
+    assert_eq!(too_short.tv_upper, 1.0);
+    for incomplete in [check(1, 1), check(100, 0)] {
+        assert!(!incomplete.pairs_complete && !incomplete.certified && incomplete.abstain);
+        assert_eq!(incomplete.empirical_mean_count, None);
+        assert_eq!(incomplete.tv_upper, 1.0);
+    }
+}
+
+#[test]
+fn coupled_burnin_invalid_starts_are_incomplete() {
+    let target = FnTarget::new(
+        1,
+        |_: &[f64]| f64::NEG_INFINITY,
+        |_: &[f64], _: &mut [f64]| f64::NEG_INFINITY,
+    );
+    let q = GaussianProposal::isotropic(vec![0.0], 1.0);
+    let report =
+        certify_uncensored_coupled_burnin(&target, &q, 1.0, 1, vec![1.0], 1, 4, 100, 0, true);
+    assert_eq!(report.n_censored, 4);
+    assert!(report.abstain && !report.pairs_complete && !report.certified);
+    assert_eq!(report.empirical_burn_in, None);
+}
+
+#[test]
+fn coupled_burnin_legacy_zero_is_only_empirical() {
+    let old = r#"{"certified":true,"lag":1,"n_pairs":4,"n_censored":0,
+        "meeting_times":[3,7,9,10],"tv_upper":0.0,"burn_in":9,"abstain":false}"#;
+    let report: CoupledBurnInCertification = serde_json::from_str(old).unwrap();
+    assert!(report.pairs_complete && !report.certified && report.abstain);
+    assert_eq!(report.empirical_burn_in, Some(9));
+    assert_eq!(report.empirical_mean_count, Some(0.0));
+    assert_eq!(report.tv_upper, 1.0);
+    assert_eq!(report.burn_in, None);
+}
+
+#[test]
+fn coupled_burnin_rejects_impossible_saved_evidence() {
+    let restore = |lag, time, beta, required| {
+        serde_json::from_value::<CoupledBurnInCertification>(serde_json::json!({
+            "lag":lag, "n_pairs":1, "n_censored":0, "meeting_times":[time],
+            "max_iters":100, "imh_minorization":beta, "certified":required, "abstain":false
+        }))
+        .unwrap()
+    };
+    for (lag, time) in [(0, 2), (10, 10), (10, 101)] {
+        let report = restore(lag, time, 0.05, true);
+        assert!(report.abstain && !report.pairs_complete && !report.certified);
+        assert_eq!(report.empirical_mean_count, None);
+    }
+    for beta in [0.99, -0.5, 0.0] {
+        let report = restore(10, 11, beta, false);
+        assert!(report.pairs_complete && !report.certified && !report.abstain);
+        assert_eq!(report.imh_minorization, None);
+        assert_eq!(report.tv_upper, 1.0);
+    }
+}
+
+#[test]
+fn coupled_burnin_invalid_kernel_parameters_withhold_both_results() {
+    let target = shifted_mixture(0.0);
+    for (eps, metric, dim) in [
+        (0.0, vec![1.0], 1),
+        (f64::NAN, vec![1.0], 1),
+        (1.0, vec![], 1),
+        (1.0, vec![-1.0], 1),
+        (1.0, vec![f64::INFINITY], 1),
+        (1.0, vec![1.0], 2),
+    ] {
+        let q = GaussianProposal::isotropic(vec![0.0; dim], 1.0);
+        let report =
+            certify_uncensored_coupled_burnin(&target, &q, eps, 1, metric, 1, 4, 100, 0, true);
+        assert!(report.abstain && !report.pairs_complete && !report.certified);
+        assert_eq!(report.empirical_mean_count, None);
+    }
+}
+
+#[test]
+fn required_coupled_burnin_abstains_before_fitting_any_production_kernel() {
+    let target = FnTarget::new(
+        1,
+        |_: &[f64]| panic!("unnecessary target evaluation"),
+        |_: &[f64], _: &mut [f64]| panic!("unnecessary gradient evaluation"),
+    );
+    for kernel in [
+        CascadeKernel::WalnutsNuts,
+        CascadeKernel::RowMhmc,
+        CascadeKernel::MultiChartBridge,
+    ] {
+        let cfg = CascadeRunConfig {
+            require_coupled_burnin: true,
+            force_kernel: Some(kernel),
+            ..CascadeRunConfig::default()
+        };
+        let (out, plan) = run_cascade_with_plan(&target, &cfg);
+        assert!(out.abstained && out.chains.is_empty() && plan.is_none());
+        assert!(
+            out.abstain_reason
+                .unwrap()
+                .contains("not certified for production")
+        );
+        assert!(out.diagnostics.coupled.is_none());
+        assert_eq!(out.diagnostics.total_evals, 0);
+    }
+}
+
 #[test]
 fn coupled_burnin_guard_censors_instead_of_conditioning() {
     let target = bimodal_t2();
@@ -502,6 +696,9 @@ fn coupled_burnin_guard_censors_instead_of_conditioning() {
     assert!(cert.abstain);
     assert_eq!(cert.burn_in, None);
     assert!(cert.n_censored > 0, "expected censored pairs: {cert:?}");
+    assert!(!cert.pairs_complete);
+    assert_eq!(cert.empirical_burn_in, None);
+    assert_eq!(cert.empirical_mean_count, None);
 
     // Without the requirement there is still no certificate (and no abstention flag).
     let cert2 = certify_uncensored_coupled_burnin(

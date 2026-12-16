@@ -396,12 +396,15 @@ fn broker_v2_non_abstain_4chains_80draws() {
     let status = child.wait().unwrap();
     assert!(status.success(), "worker failed: {status}");
 }
-#[test]
-fn broker_v2_honest_abstention_small_budget() {
+
+fn broker_abstention(version: u8, max_evaluations: u64, options: &[&str]) -> Vec<u8> {
     let (broker_sock, worker_sock) = UnixStream::pair().unwrap();
     clear_cloexec(worker_sock.as_raw_fd());
     let fd = worker_sock.as_raw_fd();
-    let mut child = spawn_worker_with_fd(&["--broker-fd", &fd.to_string(), "--dim", "3"], fd);
+    let fd_arg = fd.to_string();
+    let mut args = vec!["--broker-fd", &fd_arg, "--dim", "3"];
+    args.extend_from_slice(options);
+    let mut child = spawn_worker_with_fd(&args, fd);
     drop(worker_sock);
 
     let mut broker = MockBroker::new(broker_sock);
@@ -409,16 +412,27 @@ fn broker_v2_honest_abstention_small_budget() {
 
     let mut cmd = [0u8; 40];
     cmd[0..8].copy_from_slice(&(80u64).to_le_bytes()); // max_draws
-    cmd[8..16].copy_from_slice(&(10u64).to_le_bytes()); // max_evaluations (too small)
+    cmd[8..16].copy_from_slice(&max_evaluations.to_le_bytes());
     cmd[16..24].copy_from_slice(&(1.0f64).to_le_bytes()); // max_seconds
     cmd[24..32].copy_from_slice(&(99u64).to_le_bytes()); // seed
     cmd[32..36].copy_from_slice(&(4u32).to_le_bytes()); // n_chains
     cmd[36..40].copy_from_slice(&(0u32).to_le_bytes());
-    send_frame(&mut broker.stream, TAG_CMD_APPROXIMATE_V2, &cmd);
-
+    let (len, expected_tag) = match version {
+        TAG_CMD_APPROXIMATE => (32, TAG_RESP_ERR),
+        TAG_CMD_APPROXIMATE_V2 => (40, TAG_RESP_APPROX_V2_BIN),
+        _ => unreachable!(),
+    };
+    send_frame(&mut broker.stream, version, &cmd[..len]);
     let (tag, payload) = broker.serve_oracle_until_response();
-    assert_eq!(tag, TAG_RESP_APPROX_V2_BIN);
+    assert_eq!(tag, expected_tag);
+    drop(broker);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "worker failed: {status}");
+    payload
+}
 
+fn broker_v2_abstention(max_evaluations: u64, options: &[&str]) -> (String, serde_json::Value) {
+    let payload = broker_abstention(TAG_CMD_APPROXIMATE_V2, max_evaluations, options);
     assert!(payload.len() >= 16);
     let n_chains = u32::from_le_bytes(payload[0..4].try_into().unwrap());
     let draws_per_chain = u32::from_le_bytes(payload[4..8].try_into().unwrap());
@@ -444,13 +458,33 @@ fn broker_v2_honest_abstention_small_budget() {
     let diag_len = u32::from_le_bytes(payload[diag_off..diag_off + 4].try_into().unwrap()) as usize;
     let diag_json =
         std::str::from_utf8(&payload[diag_off + 4..diag_off + 4 + diag_len]).expect("diag utf8");
-    let _diag: serde_json::Value = serde_json::from_str(diag_json).expect("diagnostics json");
+    let diag = serde_json::from_str(diag_json).expect("diagnostics json");
     assert_eq!(payload.len(), diag_off + 4 + diag_len);
 
-    drop(broker);
-    let status = child.wait().unwrap();
-    assert!(status.success(), "worker failed: {status}");
+    (reason.to_owned(), diag)
 }
+
+#[test]
+fn broker_v2_honest_abstention_small_budget() {
+    let (reason, _) = broker_v2_abstention(10, &[]);
+    assert!(reason.contains("budget"), "{reason}");
+}
+
+#[test]
+fn broker_requires_a_bound_for_the_returned_chains() {
+    let config = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/require_coupled_burnin.json"
+    );
+    let options = ["--config", config];
+    let error = broker_abstention(TAG_CMD_APPROXIMATE, 8_000, &options);
+    assert!(std::str::from_utf8(&error).unwrap().contains("burn-in"));
+    let (reason, diag) = broker_v2_abstention(8_000, &options);
+    assert!(reason.contains("burn-in"), "{reason}");
+    assert_eq!(diag["total_evals"], 0);
+    assert!(diag["coupled"].is_null());
+}
+
 #[test]
 fn positional_legacy_pooled_arm_and_shell_audit_round_trip() {
     // Part A: positional legacy syntax with --arm pooled

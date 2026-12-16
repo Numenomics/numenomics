@@ -39,6 +39,14 @@ let out = run_cascade(&target, &cfg);
 assert!(!out.abstained);
 ```
 
+### Coupled burn-in diagnostics
+
+The optional `require_coupled_burnin` flag defaults to `false` in Rust and in the worker's JSON configuration. Setting it to `true` currently returns an abstention before warmup, with no draws. Cascade's production chains start from fitted states and use different transitions from the standalone coupling experiment. A bound for that experiment cannot certify the returned draws.
+
+Use `certify_uncensored_coupled_burnin` with `require = false` to inspect the standalone experiment. The observed meeting times and `empirical_mean_count` describe the simulated pairs. Even a complete batch with a mean count of zero can miss a distant mode. Only a valid caller-supplied domination bound for the same target can support a certificate for the diagnostic kernel. When no certificate is available, `certified` is false, `burn_in` is absent and `tv_upper` is 1.
+
+Older JSON reports keep the observed meeting times. Loading a saved empirical zero can no longer restore a total variation guarantee. Rust callers constructing `CoupledBurnInCertification` or `RunDiagnostics` directly must account for the added fields. Use `..` when matching diagnostic records and `mean_lagged_meeting_count` in place of the deprecated `tv_bound` statistic.
+
 ### Worker CLI (`numenomics-worker`)
 
 `numenomics-worker` runs Cascade over `apin` Broker v1/v2 sockets and BridgeStan shared libraries:

@@ -17,7 +17,7 @@ use numenomics_vnext::laws::{
 use numenomics_vnext::num::{HALF_LN_2PI, chi2_sf, norm_quantile};
 use numenomics_vnext::state_graph::{StateGraph, bar_pair, mbar};
 use numenomics_vnext::tce::cdo::suwa_todo_row;
-use numenomics_vnext::tce::coupled::tv_upper_bound;
+use numenomics_vnext::tce::coupled::mean_lagged_meeting_count;
 use numenomics_vnext::{HardwareProfile, UserContract};
 
 #[test]
@@ -169,11 +169,11 @@ fn suwa_todo_is_balanced_and_rejection_minimal() {
 }
 
 #[test]
-fn coupled_tv_bound_formula() {
-    // tau = L + t + j L  =>  bound j.
-    assert_eq!(tv_upper_bound(&[5, 5], 1, 0), 4.0);
-    assert_eq!(tv_upper_bound(&[5, 5], 1, 10), 0.0);
-    assert_eq!(tv_upper_bound(&[12], 4, 0), 2.0);
+fn coupled_mean_lagged_meeting_count_formula() {
+    // tau = L + t + j L  =>  count j.
+    assert_eq!(mean_lagged_meeting_count(&[5, 5], 1, 0), 4.0);
+    assert_eq!(mean_lagged_meeting_count(&[5, 5], 1, 10), 0.0);
+    assert_eq!(mean_lagged_meeting_count(&[12], 4, 0), 2.0);
 }
 
 #[test]
