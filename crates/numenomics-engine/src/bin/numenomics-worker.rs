@@ -26,9 +26,7 @@
 
 use std::env;
 use std::fs;
-#[cfg(unix)]
-use std::io::Read;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::fd::FromRawFd;
 #[cfg(unix)]

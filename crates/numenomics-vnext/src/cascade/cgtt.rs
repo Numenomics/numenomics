@@ -13,6 +13,8 @@
 //! (both clamped to `[-80, 80]`, derivative zeroed when clamped), log-precision
 //! `ell_j = logaddexp(u_j, v_j)` (`twoBranchLogPrec`), gate `s_j = sigmoid(v_j - u_j)`,
 //! mean `m_j = m0_j + s_j (c_j - m0_j)` and scale `d_j = exp(-ell_j / 2)`.
+//! Discovery may additionally shear each fiber by `b_j . a`. This triangular
+//! translation has unit Jacobian determinant and leaves the drivers unchanged.
 //!
 //! The forward map, its inverse, and the exact pulled-back gradient are each one pass
 //! (`O(d (r + m))` with the frame product `W_b Q` cached); the inverse needs no Newton
@@ -138,6 +140,7 @@ pub struct MultiDriverCgtt {
     /// Cached transverse frame `F = W_b Q`, row-major `d x m`.
     f: Vec<f64>,
     children: Vec<CgttChild>,
+    mean_slopes: Vec<f64>,
     identity: bool,
 }
 
@@ -236,6 +239,7 @@ impl MultiDriverCgtt {
             q,
             f,
             children,
+            mean_slopes: vec![0.0; m * r],
             identity: false,
         })
     }
@@ -255,6 +259,7 @@ impl MultiDriverCgtt {
             q: eye.clone(),
             f: eye,
             children: (0..d).map(|_| CgttChild::unit(0)).collect(),
+            mean_slopes: Vec::new(),
             identity: true,
         }
     }
@@ -299,6 +304,17 @@ impl MultiDriverCgtt {
         &self.children
     }
 
+    /// Additional affine slopes of the conditional means, one row per child.
+    pub fn mean_slopes(&self) -> &[f64] {
+        &self.mean_slopes
+    }
+
+    pub(super) fn with_mean_slopes(mut self, slopes: Vec<f64>) -> Self {
+        debug_assert_eq!(slopes.len(), (self.d - self.r) * self.r);
+        self.mean_slopes = slopes;
+        self
+    }
+
     /// Driver projector `P = W_a W_a^T` (`d x d`, row-major).
     pub fn driver_projector(&self) -> Vec<f64> {
         let (d, r) = (self.d, self.r);
@@ -324,7 +340,13 @@ impl MultiDriverCgtt {
         ChildEval {
             ell,
             s,
-            mean: c.m0 + s * (c.c - c.m0),
+            mean: c.m0
+                + s * (c.c - c.m0)
+                + self.mean_slopes[j * self.r..(j + 1) * self.r]
+                    .iter()
+                    .zip(a)
+                    .map(|(b, x)| b * x)
+                    .sum::<f64>(),
             scale: (-0.5 * ell).exp(),
             du_live,
             dv_live,
@@ -436,7 +458,9 @@ impl MultiDriverCgtt {
             for k in 0..r {
                 let du = if e.du_live { c.beta[k] } else { 0.0 };
                 let dv = if e.dv_live { c.delta[k] } else { 0.0 };
-                out[k] += mean_coef * (dv - du) + ell_coef * ((1.0 - e.s) * du + e.s * dv);
+                out[k] += h * self.mean_slopes[j * r + k]
+                    + mean_coef * (dv - du)
+                    + ell_coef * ((1.0 - e.s) * du + e.s * dv);
             }
         }
         out

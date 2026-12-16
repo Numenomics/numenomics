@@ -2809,6 +2809,7 @@ fn fit_low_rank_from_whitened(
         n_f / (n_f + (dim as f64).max(10.0))
     };
 
+    let mp_edge = (1.0 + (dim as f64 / n_f).sqrt()).powi(2);
     let mut kept_basis: Vec<Vec<f64>> = Vec::with_capacity(k_cand);
     let mut kept_delta: Vec<f64> = Vec::with_capacity(k_cand);
     for (m, u) in candidates.into_iter().enumerate() {
@@ -2820,7 +2821,8 @@ fn fit_low_rank_from_whitened(
             if v_w[m].is_finite() && v_w[m] > 1e-15 && v_g[m].is_finite() && v_g[m] > 1e-15 {
                 let ratio_w = v_w[m] / bulk_w;
                 let ratio_g = bulk_g / v_g[m];
-                let coherence_wide_min = if high_rank { 2.0_f64 } else { 1.5_f64 };
+                let coherence_wide_min =
+                    (if high_rank { 2.0_f64 } else { 1.5_f64 }).max(0.85 * mp_edge);
                 let coherence_stiff_max = coherence_wide_min.recip();
                 let coherent = (ratio_w > coherence_wide_min && ratio_g > coherence_wide_min)
                     || (ratio_w < coherence_stiff_max && ratio_g < coherence_stiff_max);
@@ -2841,7 +2843,8 @@ fn fit_low_rank_from_whitened(
             continue;
         }
         let lam = (w_shrink * raw_lam.ln()).exp();
-        let (dead_lo, dead_hi) = if high_rank { (0.35, 3.0) } else { (0.5, 2.0) };
+        let dead_hi = (if high_rank { 3.0_f64 } else { 2.0_f64 }).max(mp_edge);
+        let dead_lo = dead_hi.recip();
         if lam.is_finite() && !(dead_lo..=dead_hi).contains(&lam) {
             // Paired Fisher geometric-mean eigenvalues are self-bounded by misalignment via `v_g`
             // and can safely use the full `[LOW_RANK_EIG_MIN, LOW_RANK_EIG_MAX]` range; position-only
@@ -5942,7 +5945,12 @@ impl NutsSegment {
         if distinct >= 2 {
             write_fisher_inv_mass_from_parts(&pos, &score, &positions, &grads, &mut diag);
         }
-        if distinct < 24 {
+        // Require at least two retained states per coordinate before fitting
+        // paired Fisher eigenvectors; Marchenko-Pastur scaling inside
+        // `fit_low_rank_from_whitened` guards moderate `d / n` ratios against
+        // finite-sample noise while remaining reachable under the 4x256
+        // pooled history cap for medium-high dimensions (d <= 512).
+        if distinct.min(positions.len()) < 24.max(dim.saturating_mul(2)) {
             return LowRankDiagMetric::diagonal(&diag);
         }
         LowRankDiagMetric::fit_ranked(&positions, &grads, &diag, 12)

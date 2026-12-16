@@ -756,22 +756,25 @@ fn swap_refine<F: Fn() -> bool>(
 
 /// Robust two-branch fit of `ell(a) = logaddexp(alpha + beta.a, gamma + delta.a)` and of the
 /// gated mean `m(a) = m0 + s(a) (c - m0)` to anchor data.
-fn fit_child(a_pts: &[Vec<f64>], ell: &[f64], mean: &[f64], r: usize) -> CgttChild {
+fn fit_child(
+    a_pts: &[Vec<f64>],
+    ell: &[f64],
+    mean: &[f64],
+    r: usize,
+    mean_slope: &mut [f64],
+) -> CgttChild {
     let k = a_pts.len();
     let np = 2 * (r + 1);
     // Fit a single affine log precision before introducing a second branch.
-    let lin = ridge_ls(
-        &a_pts
-            .iter()
-            .map(|a| {
-                let mut row = vec![1.0];
-                row.extend_from_slice(a);
-                row
-            })
-            .collect::<Vec<_>>(),
-        ell,
-        1e-8,
-    );
+    let design: Vec<_> = a_pts
+        .iter()
+        .map(|a| {
+            let mut row = vec![1.0];
+            row.extend_from_slice(a);
+            row
+        })
+        .collect();
+    let lin = ridge_ls(&design, ell, 1e-8);
     let max_lin_err = a_pts
         .iter()
         .zip(ell)
@@ -782,7 +785,26 @@ fn fit_child(a_pts: &[Vec<f64>], ell: &[f64], mean: &[f64], r: usize) -> CgttChi
         .iter()
         .map(|&m| (m - mean_bar).abs())
         .fold(0.0_f64, f64::max);
-    if max_lin_err <= 1e-2 && max_mean_err <= 1e-2 {
+    // After an oblique affine reparameterization even an originally
+    // centered Gaussian fiber can have a driver-dependent linear mean.
+    // Accept a shear only for an accurate fit in conditional SD units.
+    let mut intercept = mean_bar;
+    let mut affine_mean = max_mean_err <= 1e-2;
+    if max_lin_err <= 1e-2 && !affine_mean {
+        let fit = ridge_ls(&design, mean, 1e-10);
+        if fit.iter().all(|v| v.is_finite())
+            && design
+                .iter()
+                .zip(mean)
+                .zip(ell)
+                .all(|((row, y), l)| (dot(row, &fit) - y).abs() * (0.5 * l).exp() < 1e-4)
+        {
+            intercept = fit[0];
+            mean_slope.copy_from_slice(&fit[1..]);
+            affine_mean = true;
+        }
+    }
+    if max_lin_err <= 1e-2 && affine_mean {
         // Equal branches preserve the affine slope beyond the anchors at the funnel mouth.
         let half = core::f64::consts::LN_2;
         return CgttChild {
@@ -790,8 +812,8 @@ fn fit_child(a_pts: &[Vec<f64>], ell: &[f64], mean: &[f64], r: usize) -> CgttChi
             beta: lin[1..].to_vec(),
             gamma: lin[0] - half,
             delta: lin[1..].to_vec(),
-            c: mean_bar,
-            m0: mean_bar,
+            c: intercept,
+            m0: intercept,
         };
     }
     let floor = ell.iter().copied().fold(f64::INFINITY, f64::min) - 12.0;
@@ -1394,6 +1416,7 @@ impl AnchorData {
             .collect();
         let mut span = 0.0_f64;
         let mut children = Vec::with_capacity(m);
+        let mut slopes = vec![0.0; m * r];
         let mut local = Vec::with_capacity(m);
         let mut positive = true;
         for j in 0..m {
@@ -1410,14 +1433,20 @@ impl AnchorData {
             let lo = ell.iter().copied().fold(f64::INFINITY, f64::min);
             let hi = ell.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             span = span.max(hi - lo);
-            children.push(fit_child(&a_pts, &ell, &mean, r));
+            children.push(fit_child(
+                &a_pts,
+                &ell,
+                &mean,
+                r,
+                &mut slopes[j * r..(j + 1) * r],
+            ));
             local.push((mean, ell));
         }
         let mut q = vec![0.0; m * m];
         for j in 0..m {
             q[j * m + j] = 1.0;
         }
-        let map = MultiDriverCgtt::new(d, r, w_a, w_b, q, children)?;
+        let map = MultiDriverCgtt::new(d, r, w_a, w_b, q, children)?.with_mean_slopes(slopes);
         // Reuse the Newton centers and log precisions from the fit. A periodic
         // center can agree at symmetric probes while missing the fit anchors.
         let matches_anchors = positive
@@ -1574,4 +1603,38 @@ fn verify_pulled_back_fibers<F: Fn() -> bool>(
         worst = worst.max(err);
     }
     Some(worst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn affine_fiber_shear_preserves_inverse_and_pullback() {
+        let anchors = vec![vec![-1.0], vec![0.0], vec![1.0]];
+        let mut slope = vec![0.0];
+        let child = fit_child(&anchors, &[1., 0., -1.], &[-1., 1., 3.], 1, &mut slope);
+        let map = MultiDriverCgtt::new(2, 1, vec![1., 0.], vec![0., 1.], vec![1.], vec![child])
+            .unwrap()
+            .with_mean_slopes(slope);
+        assert!((map.mean_slopes()[0] - 2.0).abs() < 1e-8);
+        let x = [0.8, -0.5];
+        let (z, log_det) = map.forward_latent(&x);
+        assert!((z[1] - (1.0 + 2.0 * x[0] + x[1] * (0.5 * x[0]).exp())).abs() < 1e-7);
+        assert!((log_det - 0.5 * x[0]).abs() < 1e-7);
+        let back = map.inverse_latent(&z);
+        assert!(back.iter().zip(x).all(|(a, b)| (a - b).abs() < 1e-12));
+        let grad = map.pullback_grad_latent(&x, &[-z[0], -z[1]]);
+        let value = |x: &[f64]| {
+            let (z, lad) = map.forward_latent(x);
+            lad - 0.5 * dot(&z, &z)
+        };
+        for j in 0..2 {
+            let mut plus = x;
+            let mut minus = x;
+            plus[j] += 1e-5;
+            minus[j] -= 1e-5;
+            assert!((grad[j] - (value(&plus) - value(&minus)) / 2e-5).abs() < 1e-8);
+        }
+    }
 }
