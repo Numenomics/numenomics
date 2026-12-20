@@ -1,7 +1,7 @@
 //! Anneal-verified discrete scalar kernels for `DeFinettiEpistemicPFN`.
 //!
-//! Byte-identical across `numenomics/crates/numenomics-sbi/src/pfn_kernels.rs`
-//! and `pudding/rust-verify/anneal/pfn/lib.rs`.
+//! Re-exported directly into `numenomics-sbi` as `pfn_kernels` and verified
+//! against [`proofs/pfn/Spec.lean`](../proofs/pfn/Spec.lean).
 
 /// True iff `(row, key)` is a legal context cross-attention edge under split `0 < c < n`.
 pub fn context_key(row: u64, key: u64, c: u64, n: u64) -> bool {
