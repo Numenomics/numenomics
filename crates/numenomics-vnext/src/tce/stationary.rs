@@ -1094,9 +1094,10 @@ fn run_chees(
                 let mh = fold.adam_m / (1.0 - 0.9f64.powi(fold.adam_t));
                 let vh = fold.adam_v / (1.0 - 0.999f64.powi(fold.adam_t));
                 fold.log_t += lr * mh / (vh.sqrt() + 1e-8);
-                // Keep the trajectory within the lockstep step cap.
+                // Keep the trajectory within the lockstep step cap without ratcheting `log_t`
+                // upward onto transient early dual-averaging step-size spikes.
                 let cap = (max_steps as f64 * fold.da.eps() / 2.0).ln();
-                fold.log_t = fold.log_t.min(cap).max(fold.da.eps().ln());
+                fold.log_t = fold.log_t.clamp(-20.0, cap);
             }
         }
         for (c, ch) in chains.iter_mut().enumerate() {
@@ -1153,7 +1154,7 @@ fn run_chees(
                         .max(f64::MIN_POSITIVE);
                     let e = (folds[f].da.eps() * (old_scale / new_scale))
                         .clamp(f64::MIN_POSITIVE, QUARTER_PERIOD);
-                    folds[f].da = DualAveraging::new(e, HMC_OPTIMAL_ACCEPT);
+                    folds[f].da = DualAveraging::recenter(e, HMC_OPTIMAL_ACCEPT);
                 }
             }
             window = [Vec::new(), Vec::new()];

@@ -711,6 +711,7 @@ fn layer4_hodge_model_comparison_exact_curl_fault_localization_and_validation() 
     assert!(res_tri.is_two_edge_connected);
     assert!(!res_tri.is_single_edge_identifiable);
     assert!(res_tri.cycle_inconsistency_norm > 0.5);
+    assert_eq!(res_tri.localized_fault_edge, None);
     for &sc in &res_tri.fault_scores {
         assert!((sc - 1.0 / 3.0).abs() < 1e-11, "expected 1/3, got {sc}");
     }

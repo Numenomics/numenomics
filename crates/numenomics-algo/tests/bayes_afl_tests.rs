@@ -593,3 +593,76 @@ fn out_of_range_dim_refuses_cleanly_and_never_passes_with_zero_checks() {
         }
     }
 }
+
+#[test]
+fn ddmin_shrinking_preserves_original_failure_mode() {
+    let cfg = BayesAflConfig {
+        dim: 2,
+        generations: 1,
+        population_size: 4,
+        n_ref_samples: 120,
+        error_threshold: 0.25,
+        silent_rhat_max: 1.05,
+        silent_khat_max: 0.7,
+        enforce_solvability_gate: false,
+        shrink_findings: true,
+        seed: 31415,
+        ..BayesAflConfig::default()
+    };
+
+    // Solver that fails silently on programs with >= 2 layers, emits a flagged failure on
+    // 1-layer programs, and returns non-finite draws on 0-layer programs.
+    // Without failure-mode preservation, ddmin would shrink past the SilentFailure boundary
+    // into FlaggedFailure or NonFiniteOutput.
+    let mode_drifting_solver = |prog: &PushforwardProgram, _rng: &mut Substream| -> SolverOutput {
+        let draws = if prog.layers.is_empty() {
+            vec![vec![f64::NAN, 0.0]; 32]
+        } else {
+            vec![vec![12.0, -12.0]; 32]
+        };
+        let (rhat, n_divergent) = if prog.layers.len() == 1 {
+            (Some(2.5), 10)
+        } else {
+            (Some(1.0), 0)
+        };
+        SolverOutput {
+            draws,
+            log_weights: None,
+            rhat,
+            pareto_khat: Some(0.1),
+            n_divergent,
+            stage_used: 1,
+            n_evals: 0,
+        }
+    };
+
+    let report = run_bayes_afl(&cfg, mode_drifting_solver);
+    assert!(
+        !report.findings.is_empty(),
+        "expected at least one verified finding"
+    );
+    let mut saw_silent = false;
+    for finding in &report.findings {
+        if finding.failure_mode == FailureMode::SilentFailure {
+            saw_silent = true;
+            let shrunk = finding
+                .shrunk_program
+                .as_ref()
+                .expect("shrink_findings=true must populate shrunk_program");
+            assert!(
+                shrunk.layers.len() >= 2,
+                "SilentFailure must not shrink into 1-layer FlaggedFailure or 0-layer NonFiniteOutput: got {} layers",
+                shrunk.layers.len()
+            );
+            let mut s_rng = Substream::new(cfg.seed, PhaseDomain::Production, 0, 0);
+            let out = mode_drifting_solver(shrunk, &mut s_rng);
+            assert_eq!(out.rhat, Some(1.0));
+            assert_eq!(out.n_divergent, 0);
+            assert!(out.draws.iter().all(|r| r.iter().all(|v| v.is_finite())));
+        }
+    }
+    assert!(
+        saw_silent,
+        "expected at least one SilentFailure finding to test mode preservation"
+    );
+}

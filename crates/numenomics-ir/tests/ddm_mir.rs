@@ -423,12 +423,18 @@ fn unsupported_statements_lower_the_level_honestly() {
     // Structure is still known: plates survive.
     assert_eq!(m.graph.plates()[0].count, N);
     // A parameter-dependent ternary degrades only the affected value (L1 opaque leaves).
-    let mir = fixture("ddm.mir").replace(
+    // Normalize CRLF first so the multiline fixture mutation works under Windows autocrlf.
+    let base_mir = fixture("ddm.mir").replace("\r\n", "\n");
+    let mir = base_mir.replace(
         "(TernaryIf\n             ((pattern (Var drift_log))",
         "(TernaryIf\n             ((pattern (Var sigma))",
     );
+    assert_ne!(mir, base_mir, "TernaryIf mutation must match fixture");
     let m1 = lift_stan_mir(&mir, None, &d.json).unwrap();
     assert_eq!(m1.report.level, LiftLevel::L1);
+    let mir_crlf = mir.replace('\n', "\r\n");
+    let m1_crlf = lift_stan_mir(&mir_crlf, None, &d.json).unwrap();
+    assert_eq!(m1_crlf.report.level, LiftLevel::L1);
     // An unsupported parameter transform forces the L0 fallback.
     let mir = fixture("ddm.mir").replacen("(out_trans Identity)", "(out_trans CholeskyCorr)", 1);
     let m0 = lift_stan_mir(&mir, None, &d.json).unwrap();

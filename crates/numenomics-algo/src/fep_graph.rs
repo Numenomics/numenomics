@@ -8,9 +8,11 @@
 //!     `ESS / N >= 0.25` + bidirectional agreement).
 //!   - **Tier B**: Bennett Acceptance Ratio (BAR / Meng–Wong bridge sampling).
 //!   - **Tier C**: Annealed tempered Sequential Monte Carlo (SMC) fallback for low-overlap edges.
-//! - Graph Laplacian Generalized Least Squares (GLS) reconciliation via `faer` Cholesky,
-//!   producing cycle-consistent relative log-evidences `\Delta \log Z_i` relative to a
-//!   designated reference vertex, shared-draw covariance, and cycle-closure `\chi^2` residual.
+//! - Graph Laplacian weighted least squares (diagonal GLS using independent inverse-variance
+//!   weights `w_e = 1 / variance`, ignoring cross-edge shared-draw covariance) via `faer`
+//!   Cholesky, producing cycle-consistent relative log-evidences `\Delta \log Z_i` relative to
+//!   a designated reference vertex, approximate covariance `L_red^{-1}`, and cycle-closure
+//!   `\chi^2` residual.
 //! - Sherman–Morrison leave-one-edge-out (LOEO) outlier / silent mode-drop localization.
 //!
 //! Native Rust core (optional `default-features = false` for `wasm32` with zero OS threads, I/O, or `std::time`).
@@ -928,8 +930,9 @@ fn check_graph_connectivity(
     Ok(())
 }
 
-/// Reconcile raw pairwise edge estimates via Graph Laplacian GLS (`faer`) and localize outliers
-/// via Sherman–Morrison leave-one-edge-out (LOEO).
+/// Reconcile raw pairwise edge estimates via diagonal inverse-variance Graph Laplacian weighted
+/// least squares (`faer`, `w_e = 1 / variance`, ignoring cross-edge shared-draw covariance) and
+/// localize outliers via Sherman–Morrison leave-one-edge-out (LOEO).
 ///
 /// # Errors
 /// Returns [`FepError`] if the graph is disconnected, has invalid vertex indices, or singular Laplacian.

@@ -639,6 +639,7 @@ where
                         1,
                         &mut single_lp_out,
                     )?;
+                    n_batches += 1;
                     total_speculative_evals += 1;
                     single_lp_out[0]
                 };

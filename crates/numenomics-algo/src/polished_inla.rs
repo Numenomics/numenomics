@@ -1,5 +1,6 @@
 //! Paper 08: Polished Black-Box INLA (Laplace/Schur Marginalization + Defensive Student-`t`
-//! Quadrature + Paper 14 `HzPsis` with `TiedWeightsPolicy::Undefined` + Delayed-Acceptance IMH Polish).
+//! Quadrature + Paper 14 `HzPsis` with `TiedWeightsPolicy::Undefined` + Single-Stage Unburned
+//! IMH Polish).
 //!
 //! Uses `faer` Cholesky for conditional latent precision factorization and Schur-complement
 //! marginal precision, stamps derivative provenance honestly, and triggers fresh-proposal
@@ -64,7 +65,7 @@ pub struct PolishedInlaConfig {
     pub fd_step: f64,
     /// Maximum Newton / gradient ascent iterations for mode finding (default `40`).
     pub max_opt_iters: usize,
-    /// Pareto `k_hat` threshold triggering delayed-acceptance IMH polish (default `0.7`).
+    /// Pareto `k_hat` threshold triggering single-stage unburned IMH polish (default `0.7`).
     pub polish_k_threshold: f64,
 }
 
@@ -629,7 +630,8 @@ where
     // 5. Paper 14 HzPsis with Paper 08's mandatory `TiedWeightsPolicy::Undefined`!
     let hz = compute_hz_psis(&log_weights, TiedWeightsPolicy::Undefined);
 
-    // 6. Delayed-acceptance IMH polish when k_hat >= polish_k_threshold (default 0.7) or Fail.
+    // 6. Single-stage unburned IMH polish initialized at the max-weight production particle
+    //    when k_hat >= polish_k_threshold (default 0.7) or Fail.
     let needs_polish = match hz.tail_index {
         TailIndexOutcome::Finite(k) | TailIndexOutcome::TiedWeightsSentinel(k) => {
             k >= config.polish_k_threshold
@@ -781,7 +783,8 @@ where
     // 5. Paper 14 HzPsis with Paper 08's mandatory `TiedWeightsPolicy::Undefined`!
     let hz = compute_hz_psis(&log_weights, TiedWeightsPolicy::Undefined);
 
-    // 6. Delayed-acceptance IMH polish when k_hat >= polish_k_threshold (default 0.7) or Fail.
+    // 6. Single-stage unburned IMH polish initialized at the max-weight production particle
+    //    when k_hat >= polish_k_threshold (default 0.7) or Fail.
     let needs_polish = match hz.tail_index {
         TailIndexOutcome::Finite(k) | TailIndexOutcome::TiedWeightsSentinel(k) => {
             k >= config.polish_k_threshold

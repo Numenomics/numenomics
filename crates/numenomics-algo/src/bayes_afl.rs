@@ -3600,7 +3600,7 @@ where
                                     config.n_ref_samples,
                                     &mut e_rng,
                                 );
-                                classify_failure(&out, &m, config).is_failure()
+                                classify_failure(&out, &m, config) == failure_mode
                             };
                             Some(shrink_failing_program(&program, repro, &mut shrink_rng))
                         } else {

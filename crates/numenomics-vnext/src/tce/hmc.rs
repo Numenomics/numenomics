@@ -767,6 +767,20 @@ impl DualAveraging {
         }
     }
 
+    /// Recenter dual averaging at a metric-update barrier without the jarring `10x` jump
+    /// of [`Self::new`] (mirrors `numenomics_algo::nuts::DualAveraging::soft_recenter`).
+    pub fn recenter(eps0: f64, target: f64) -> Self {
+        let log_e = eps0.ln();
+        Self {
+            mu: log_e,
+            h_bar: 0.0,
+            log_eps: log_e,
+            log_eps_bar: log_e,
+            t: 0.0,
+            target,
+        }
+    }
+
     /// Update with an observed acceptance statistic; returns the new `eps`.
     pub fn update(&mut self, accept: f64) -> f64 {
         self.t += 1.0;
