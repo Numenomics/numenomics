@@ -16,6 +16,7 @@ pub mod discover;
 pub mod harmonic_window;
 pub mod multichart_tail;
 pub mod plan;
+pub mod v06;
 
 pub use cgtt::{CgttChild, CgttTarget, MultiDriverCgtt};
 pub use discover::{

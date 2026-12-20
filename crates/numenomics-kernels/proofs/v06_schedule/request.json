@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../src",
+    "crate_root": "v06_schedule.rs",
+    "crate_name": "v06_schedule",
+    "source_files": ["v06_schedule.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "v06_effective_halving_cap",
+      "v06_dplr_rank_budget",
+      "v06_warmup_stage_end",
+      "v06_basin_elbo_dominates"
+    ]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

@@ -16,4 +16,5 @@ pub mod philox;
 pub mod slot_pool;
 pub mod soa_index;
 pub mod stage;
+pub mod v06_schedule;
 pub mod walnuts;

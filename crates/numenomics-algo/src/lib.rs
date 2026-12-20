@@ -30,4 +30,7 @@ pub mod polished_inla;
 pub mod stein_sos;
 pub mod transform;
 
-pub use nuts::{LowRankDiagMetric, MetricAdaptation, run_nuts_chain_with_pretrained_metric_until};
+pub use nuts::{
+    DenseSpdFactor, LowRankDiagMetric, MAX_DENSE_SPD_DIM, MetricAdaptation,
+    run_nuts_chain_with_pretrained_metric_until,
+};

@@ -32,6 +32,12 @@ pub mod cascade {
     /// Current default Cascade engine (**v0.5**).
     pub use numenomics_vnext::cascade::*;
 
+    /// Cascade v0.6: Layer-1 Black-Box Adaptive-WALNUTS + Multi-Parent Funnel + ELBO Scout
+    /// (with `OutputContract` scaffold for Layer-2 white-box IR in M3).
+    pub mod v06 {
+        pub use numenomics_vnext::cascade::v06::*;
+    }
+
     /// Cascade v0.5: two-phase CGTT + ROW-MHMC / WALNUTS-NUTS / Multi-Chart Bridge engine.
     pub mod v05 {
         pub use numenomics_vnext::cascade::*;
