@@ -1021,7 +1021,14 @@ fn fd_target(lp: impl Fn(&[f64]) -> f64 + Copy + Send + Sync) -> impl Target {
 
 #[test]
 fn curved_2d_banana_and_squiggle_with_fd_grad_reject_cgtt_and_sample_cleanly() {
-    let cfg = planar_config();
+    // Y = X^2 - 1 + N(0, 0.5^2) has kurtosis ~12.5, so 1,000 draws/chain has ~21% relative SE
+    // on Var(Y) (failing ~9/20 seeds against the 25% bound); 4,000 draws/chain keeps the exact
+    // same tolerance while pinning both moments reliably across libm/platform differences.
+    let cfg = CascadeRunConfig {
+        draws_per_chain: 4_000,
+        max_evals: 960_000,
+        ..planar_config()
+    };
     for banana in [true, false] {
         // X ~ N(0,1), Y = f(X) + N(0, 0.5²). Both bends have zero mean.
         let target = fd_target(move |x| {

@@ -3,6 +3,8 @@
 //! - Paper 02: Reversible Spatial-JIT Krylov–Magnus Mixed-Precision HMC
 //! - Paper 11: Speculative Parallel-in-Time Exact HMC (bit-for-bit pathwise equivalence & telemetry)
 
+use std::sync::Arc;
+
 use numenomics_core::golden::{CorrelatedGaussian, StandardNormal, StudentT};
 use numenomics_core::oracle::{
     BatchLogDensityEvaluator, CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics,
@@ -885,12 +887,17 @@ fn paper11_constant_log_density_shift_preserves_stationary_mean() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn paper11_unreachable_suffix_error_does_not_abort_valid_run() {
     // Oracle that fails the batch call when `n_states > 1` (simulating an unreachable
     // speculative suffix row hitting a numerical/domain error), while succeeding on
     // every reachable single-row evaluation.
-    struct SuffixFailingBatchOracle;
-    struct SuffixFailingBatchEval;
+    struct SuffixFailingBatchOracle {
+        batch_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    struct SuffixFailingBatchEval {
+        batch_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
 
     impl LocalOracle for SuffixFailingBatchOracle {
         fn descriptor(&self) -> OracleDescriptor {
@@ -909,7 +916,9 @@ fn paper11_unreachable_suffix_error_does_not_abort_valid_run() {
     impl DensityOracle for SuffixFailingBatchOracle {
         type Evaluator<'a> = SuffixFailingBatchEval;
         fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
-            Ok(SuffixFailingBatchEval)
+            Ok(SuffixFailingBatchEval {
+                batch_calls: Arc::clone(&self.batch_calls),
+            })
         }
     }
     impl DensityEvaluator for SuffixFailingBatchEval {
@@ -932,6 +941,8 @@ fn paper11_unreachable_suffix_error_does_not_abort_valid_run() {
             n_states: usize,
             lps_out: &mut [EvalOutcome<f64>],
         ) -> Result<(), OracleError> {
+            self.batch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Simulate a speculative suffix row past row 0 triggering a hard oracle error.
             if n_states > 1 && states_flat[1..n_states].iter().any(|&x| x.abs() > 1.0) {
                 return Err(OracleError::DomainError {
@@ -945,7 +956,10 @@ fn paper11_unreachable_suffix_error_does_not_abort_valid_run() {
         }
     }
 
-    let oracle = SuffixFailingBatchOracle;
+    let batch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let oracle = SuffixFailingBatchOracle {
+        batch_calls: Arc::clone(&batch_calls),
+    };
     let device = ExecutionDevice::cpu();
     let cfg = SpeculativeHmcConfig {
         n_chains: 2,
@@ -965,6 +979,21 @@ fn paper11_unreachable_suffix_error_does_not_abort_valid_run() {
 
     let spec = run_speculative_hmc(&oracle, &device, &cfg, surr_grad)
         .expect("unreachable suffix error must not abort speculative run");
+    let spec_batch_calls = batch_calls.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        spec.telemetry.n_batches, spec_batch_calls,
+        "n_batches must count both the failed batch call and every singleton fallback call"
+    );
+    assert!(
+        spec.telemetry.n_batches > spec.telemetry.total_committed_steps,
+        "expected fallback singleton calls to push n_batches ({}) above committed steps ({})",
+        spec.telemetry.n_batches,
+        spec.telemetry.total_committed_steps
+    );
+    let expected_mean =
+        f64::from(u32::try_from(spec.telemetry.total_committed_steps).expect("fits u32"))
+            / f64::from(u32::try_from(spec.telemetry.n_batches).expect("fits u32"));
+    assert!((spec.telemetry.mean_committed_per_batch - expected_mean).abs() < 1e-12);
     let seq =
         run_sequential_surrogate_hmc(&oracle, &device, &cfg, surr_grad).expect("sequential run");
 

@@ -4643,7 +4643,8 @@ pub struct HodgeResult {
     pub posterior_model_probs: Vec<f64>,
     /// Single-edge cycle-space matched-filter fault scores per edge.
     pub fault_scores: Vec<f64>,
-    /// Localized faulty edge index (when cycle inconsistency is non-trivial and graph has cycles).
+    /// Localized faulty edge index (when cycle inconsistency is non-trivial, graph has cycles,
+    /// and the winning fault score is strictly separated from ties).
     pub localized_fault_edge: Option<usize>,
     /// `true` iff the graph contains no bridge edges (2-edge-connected).
     pub is_two_edge_connected: bool,
@@ -4927,11 +4928,28 @@ pub fn solve_hodge_model_comparison(
         }
     }
     let localized_fault_edge = if cycle_inconsistency_norm > 1e-12 && degrees_of_freedom > 0 {
-        fault_scores
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .map(|(idx, _)| idx)
+        let mut best: Option<(usize, f64)> = None;
+        let mut second = 0.0_f64;
+        for (idx, &sc) in fault_scores.iter().enumerate() {
+            match best {
+                None => best = Some((idx, sc)),
+                Some((_, best_sc)) if sc > best_sc => {
+                    second = best_sc;
+                    best = Some((idx, sc));
+                }
+                Some(_) if sc > second => second = sc,
+                Some(_) => {}
+            }
+        }
+        best.and_then(|(idx, best_sc)| {
+            // Only report a localized fault edge when strictly separated from runner-up;
+            // tied cycle scores are non-identifiable and must surface honestly as `None`.
+            if best_sc > 0.0 && best_sc - second > 1e-9 * best_sc {
+                Some(idx)
+            } else {
+                None
+            }
+        })
     } else {
         None
     };

@@ -325,6 +325,38 @@ fn marginal_mixture_step<E: GradEvaluator>(
     }
 }
 
+/// Reflect Gaussian noise `z` across a separation vector `e` and form `mu_y + h * z_ref`.
+///
+/// Normalizes `e` by `max_i |e_i|` using division so any finite nonzero separation (including
+/// `0 < ||e|| <= 1e-15` and subnormals) reflects cleanly without underflowing `||e||^2` or
+/// overflowing `1 / max_i |e_i|`. Only exact zero separation reuses `z` unchanged.
+fn reflect_mala_proposal(noise: &[f64], e: &[f64], mu_y: &[f64], h: f64, y_prop: &mut [f64]) {
+    let e_max = e.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+    if e_max > 0.0 {
+        let mut u_norm_sq = 0.0_f64;
+        let mut z_dot_u = 0.0_f64;
+        for (&zi, &ei) in noise.iter().zip(e.iter()) {
+            let ui = ei / e_max;
+            u_norm_sq += ui * ui;
+            z_dot_u += zi * ui;
+        }
+        let proj = 2.0 * z_dot_u / u_norm_sq;
+        for (((dst, &my), &zi), &ei) in y_prop
+            .iter_mut()
+            .zip(mu_y.iter())
+            .zip(noise.iter())
+            .zip(e.iter())
+        {
+            let z_ref = zi - proj * (ei / e_max);
+            *dst = my + h * z_ref;
+        }
+    } else {
+        for ((dst, &my), &zi) in y_prop.iter_mut().zip(mu_y.iter()).zip(noise.iter()) {
+            *dst = my + h * zi;
+        }
+    }
+}
+
 /// Coupled transition kernel `(X, Y) -> (X', Y')` whose marginals are **identically**
 /// [`marginal_mixture_step`]:
 /// - HMC branch (`hmc_prob`): synchronous momentum + shared MH uniform.
@@ -401,18 +433,7 @@ fn coupled_mixture_step<E: GradEvaluator>(
     let maximal_coupled = u_coup.ln() <= log_r;
 
     if !maximal_coupled {
-        let e_norm = e_sq.sqrt();
-        if e_norm > 1e-15 {
-            let proj = 2.0 * z_dot_e / e_sq;
-            for i in 0..dim {
-                let z_ref = ws.noise[i] - proj * ws.e[i];
-                ws.y_prop_theta[i] = ws.mu_y[i] + h * z_ref;
-            }
-        } else {
-            for i in 0..dim {
-                ws.y_prop_theta[i] = ws.mu_y[i] + h * ws.noise[i];
-            }
-        }
+        reflect_mala_proposal(&ws.noise, &ws.e, &ws.mu_y, h, &mut ws.y_prop_theta);
     }
 
     let u_mh = rng.uniform_f64();
@@ -994,4 +1015,41 @@ where
     };
 
     assemble_coalescence_result(&desc, run.device(), plan, config, &outputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reflect_mala_proposal;
+
+    #[test]
+    fn reflect_mala_proposal_reflects_tiny_nonzero_and_handles_zero() {
+        let noise = [1.5, -0.75, 0.25];
+        let mu_y = [0.1, 0.2, 0.3];
+        let h = 0.5;
+        let mut out = [0.0; 3];
+
+        // Tiny nonzero separations well below 1e-15 (including subnormal) must still reflect.
+        for scale in [1e-16_f64, 1e-20, 1e-160, 1e-310] {
+            let e = [scale, 0.0, 0.0];
+            reflect_mala_proposal(&noise, &e, &mu_y, h, &mut out);
+            let expected = [
+                mu_y[0] - h * noise[0],
+                mu_y[1] + h * noise[1],
+                mu_y[2] + h * noise[2],
+            ];
+            for (got, exp) in out.iter().zip(expected.iter()) {
+                assert!(got.is_finite(), "scale={scale:e}: non-finite output {got}");
+                assert!(
+                    (got - exp).abs() < 1e-15,
+                    "scale={scale:e}: expected reflection {exp}, got {got}"
+                );
+            }
+        }
+
+        // Exact zero separation reuses noise without NaN/Inf.
+        reflect_mala_proposal(&noise, &[0.0, 0.0, 0.0], &mu_y, h, &mut out);
+        for ((got, &my), &zi) in out.iter().zip(mu_y.iter()).zip(noise.iter()) {
+            assert_eq!(*got, my + h * zi);
+        }
+    }
 }
