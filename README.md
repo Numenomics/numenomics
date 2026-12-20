@@ -1,9 +1,15 @@
 # Numenomics
 
+<img align="right" src="assets/branding/numenomics-logo.webp" alt="Hand-painted Numenomics logo of a snail pulling a plow under the Big Dipper" width="160" height="160">
+
 Numenomics is a Rust library for Bayesian posterior inference, with bindings for Python, R, Julia, C, BridgeStan, Vulkan GPUs, and WebAssembly.
 
 - **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`) adapts to computational budgets and model geometry, with earlier releases kept under versioned submodules (`cascade::v02`–`cascade::v05`). See [docs/CASCADE.md](docs/CASCADE.md) for version details and extended examples.
 - **Ecosystem:** [numenomics.com](https://numenomics.com) · [APIN benchmarks](https://apin.numenomics.com) · [Inference Atlas](https://atlas.numenomics.com) · [Research papers](https://papers.numenomics.com) · [Mechanized proofs (`pudding`)](https://github.com/Numenomics/pudding)
+
+The logo was painted by my [lovely mom](https://www.artandfun.net/).
+
+<br clear="right">
 
 ## Quickstart by language
 
