@@ -36,6 +36,7 @@ use std::process;
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
+use numenomics_engine::cascade::v06::{V06RunConfig, run_cascade_v06};
 use numenomics_engine::cascade::{CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade};
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
 use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
@@ -423,35 +424,41 @@ fn encode_approx_v1_flat(
     Ok(payload)
 }
 
-fn encode_v2_non_abstain(out: &CascadeRunOutput, dim: usize) -> Result<Vec<u8>, String> {
-    let n_chains = out.n_chains() as u32;
-    let draws_per_chain = out.draws_per_chain() as u32;
-    if n_chains == 0 || draws_per_chain == 0 {
+fn encode_v2_parts(
+    n_chains: usize,
+    draws_per_chain: usize,
+    dim: usize,
+    draws: &[f64],
+    log_weights: Option<&[f64]>,
+    diagnostics: &impl serde::Serialize,
+) -> Result<Vec<u8>, String> {
+    let n_chains_u32 = n_chains as u32;
+    let draws_per_chain_u32 = draws_per_chain as u32;
+    if n_chains_u32 == 0 || draws_per_chain_u32 == 0 {
         return Err("non-abstain v2 requires non-empty chains".to_string());
     }
-    let draws = out.flat_draws();
-    let expected = (n_chains as usize)
-        .checked_mul(draws_per_chain as usize)
+    let expected = n_chains
+        .checked_mul(draws_per_chain)
         .and_then(|v| v.checked_mul(dim))
         .ok_or_else(|| "draw count overflow".to_string())?;
     if draws.len() != expected {
         return Err(format!("flat draw length {} != {}", draws.len(), expected));
     }
     let mut flags = APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON;
-    if out.log_weights.is_some() {
+    if log_weights.is_some() {
         flags |= APPROX_V2_FLAG_HAS_LOG_WEIGHTS;
     }
-    let diag_json = serde_json::to_string(&out.diagnostics).map_err(|e| e.to_string())?;
+    let diag_json = serde_json::to_string(diagnostics).map_err(|e| e.to_string())?;
     let mut payload = Vec::new();
-    payload.extend_from_slice(&n_chains.to_le_bytes());
-    payload.extend_from_slice(&draws_per_chain.to_le_bytes());
+    payload.extend_from_slice(&n_chains_u32.to_le_bytes());
+    payload.extend_from_slice(&draws_per_chain_u32.to_le_bytes());
     payload.extend_from_slice(&(dim as u32).to_le_bytes());
     payload.extend_from_slice(&flags.to_le_bytes());
-    for v in &draws {
+    for v in draws {
         payload.extend_from_slice(&v.to_le_bytes());
     }
-    if let Some(lw) = &out.log_weights {
-        let expected_lw = (n_chains as usize) * (draws_per_chain as usize);
+    if let Some(lw) = log_weights {
+        let expected_lw = n_chains * draws_per_chain;
         if lw.len() != expected_lw {
             return Err(format!(
                 "log_weights length {} != {}",
@@ -466,6 +473,18 @@ fn encode_v2_non_abstain(out: &CascadeRunOutput, dim: usize) -> Result<Vec<u8>, 
     payload.extend_from_slice(&(diag_json.len() as u32).to_le_bytes());
     payload.extend_from_slice(diag_json.as_bytes());
     Ok(payload)
+}
+
+fn encode_v2_non_abstain(out: &CascadeRunOutput, dim: usize) -> Result<Vec<u8>, String> {
+    let draws = out.flat_draws();
+    encode_v2_parts(
+        out.n_chains(),
+        out.draws_per_chain(),
+        dim,
+        &draws,
+        out.log_weights.as_deref(),
+        &out.diagnostics,
+    )
 }
 
 fn encode_v2_abstain(reason: &str, diagnostics: &impl serde::Serialize) -> Result<Vec<u8>, String> {
@@ -1192,6 +1211,62 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let target = SyncOracleTarget::new(oracle);
+    let arm_name = args
+        .arm
+        .clone()
+        .or_else(|| cfg_file.arm.clone())
+        .or_else(|| env::var("NUMENOMICS_CASCADE_ARM").ok());
+    let use_v06 = matches!(
+        arm_name.as_deref(),
+        Some("v06" | "cascade_v06" | "v0.6" | "adaptive_walnuts")
+    );
+
+    if use_v06 {
+        let v06_cfg = V06RunConfig {
+            max_evals: effective_cascade_max_evals(max_evals),
+            max_seconds: args
+                .max_seconds
+                .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
+            n_chains,
+            draws_per_chain: max_draws.max(2),
+            warmup_frac: cfg_file.warmup_frac.unwrap_or(0.30),
+            seed,
+            parallel_chains,
+            ..V06RunConfig::default()
+        };
+        let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
+            let k = args.threads.unwrap();
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
+            pool.install(|| run_cascade_v06(&target, &v06_cfg))
+        } else {
+            run_cascade_v06(&target, &v06_cfg)
+        };
+        let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
+            let reason = out
+                .abstain_reason
+                .clone()
+                .unwrap_or_else(|| "cascade v0.6 abstained".to_string());
+            encode_v2_abstain(&reason, &out.diagnostics).map_err(io::Error::other)?
+        } else {
+            let dim = target.dim();
+            let draws = out.flat_draws();
+            encode_v2_parts(
+                out.n_chains(),
+                out.draws_per_chain(),
+                dim,
+                &draws,
+                out.log_weights.as_deref(),
+                &out.diagnostics,
+            )
+            .map_err(io::Error::other)?
+        };
+        fs::write(&out_path, &payload)?;
+        let sidecar = PathBuf::from(format!("{}.json", out_path.display()));
+        let pretty = serde_json::to_string_pretty(&out.diagnostics)?;
+        fs::write(sidecar, pretty)?;
+        return Ok(());
+    }
+
     let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
         let k = args.threads.unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;

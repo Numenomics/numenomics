@@ -1,6 +1,8 @@
-//! Direct contract and Miri tests across all 21 functions in `numenomics_kernels`.
+//! Direct contract and Miri tests across all 25 functions in `numenomics_kernels`.
 
-use numenomics_kernels::{cascade, pfn, philox, slot_pool, soa_index, stage, walnuts};
+use numenomics_kernels::{
+    cascade, pfn, philox, slot_pool, soa_index, stage, v06_schedule, walnuts,
+};
 
 #[test]
 fn stage_packing_is_injective_on_grid() {
@@ -85,4 +87,79 @@ fn pfn_discrete_kernel_contracts() {
     let d = pfn::tv_term(4, 2, 8, 4);
     assert_eq!(d, 0);
     assert!(pfn::tv_accept(d, 8, 4, 1, 10));
+}
+
+#[test]
+fn v06_schedule_control_contracts() {
+    // v06_effective_halving_cap
+    assert_eq!(v06_schedule::v06_effective_halving_cap(8, 0, 0), 3);
+    assert_eq!(v06_schedule::v06_effective_halving_cap(2, 0, 0), 2);
+    assert_eq!(v06_schedule::v06_effective_halving_cap(8, 0, 1), 4);
+    assert_eq!(v06_schedule::v06_effective_halving_cap(8, 1, 0), 5);
+    assert_eq!(
+        v06_schedule::v06_effective_halving_cap(u32::MAX, u32::MAX, u32::MAX),
+        5
+    );
+    assert_eq!(v06_schedule::v06_effective_halving_cap(0, 5, 1), 0);
+
+    // v06_dplr_rank_budget
+    assert_eq!(v06_schedule::v06_dplr_rank_budget(3, 100, 16), 0);
+    assert_eq!(v06_schedule::v06_dplr_rank_budget(100, 31, 16), 0);
+    assert_eq!(v06_schedule::v06_dplr_rank_budget(100, 100, 0), 0);
+    assert_eq!(v06_schedule::v06_dplr_rank_budget(4, 32, 16), 2);
+    assert_eq!(v06_schedule::v06_dplr_rank_budget(128, 64, 32), 8);
+    assert_eq!(v06_schedule::v06_dplr_rank_budget(128, 1024, 12), 12);
+    assert_eq!(
+        v06_schedule::v06_dplr_rank_budget(u32::MAX, u32::MAX, u32::MAX),
+        u32::MAX / 8
+    );
+
+    // v06_warmup_stage_end monotonicity including boundaries and u32::MAX
+    for n in [
+        0_u32,
+        1,
+        2,
+        3,
+        4,
+        7,
+        8,
+        9,
+        15,
+        16,
+        100,
+        1000,
+        u32::MAX - 1,
+        u32::MAX,
+    ] {
+        let s0 = v06_schedule::v06_warmup_stage_end(n, 0);
+        let s1 = v06_schedule::v06_warmup_stage_end(n, 1);
+        let s2 = v06_schedule::v06_warmup_stage_end(n, 2);
+        let s3 = v06_schedule::v06_warmup_stage_end(n, 3);
+        let s9 = v06_schedule::v06_warmup_stage_end(n, 99);
+        assert!(s0 <= s1);
+        assert!(s1 <= s2);
+        assert!(s2 <= s3);
+        assert_eq!(s3, n);
+        assert_eq!(s9, n);
+    }
+    assert_eq!(v06_schedule::v06_warmup_stage_end(800, 0), 100);
+    assert_eq!(v06_schedule::v06_warmup_stage_end(800, 1), 300);
+    assert_eq!(v06_schedule::v06_warmup_stage_end(800, 2), 600);
+    assert_eq!(v06_schedule::v06_warmup_stage_end(800, 3), 800);
+
+    // v06_basin_elbo_dominates
+    assert_eq!(v06_schedule::v06_basin_elbo_dominates(500, 100, 1), 1);
+    assert_eq!(v06_schedule::v06_basin_elbo_dominates(100, 100, 1), 0);
+    assert_eq!(v06_schedule::v06_basin_elbo_dominates(500, 0, 1), 0);
+    assert_eq!(v06_schedule::v06_basin_elbo_dominates(500, -10, 1), 0);
+    assert_eq!(v06_schedule::v06_basin_elbo_dominates(500, 100, 0), 0);
+    assert_eq!(
+        v06_schedule::v06_basin_elbo_dominates(i64::MAX, i64::MAX - 1, u32::MAX),
+        1
+    );
+    assert_eq!(v06_schedule::v06_basin_elbo_dominates(i64::MIN, 1, 1), 0);
+    assert_eq!(
+        v06_schedule::v06_basin_elbo_dominates(i64::MIN, i64::MIN, 1),
+        0
+    );
 }

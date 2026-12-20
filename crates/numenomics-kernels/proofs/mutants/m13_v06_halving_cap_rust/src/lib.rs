@@ -1,0 +1,62 @@
+/// MUTANT m13: ceiling raised from `5` to `8`, violating `halvingCap <= 5`.
+pub const fn v06_effective_halving_cap(requested: u32, late_divs: u32, uneven_depth: u32) -> u32 {
+    let ceiling = if late_divs > 0 {
+        8
+    } else if uneven_depth != 0 {
+        4
+    } else {
+        3
+    };
+    if requested < ceiling {
+        requested
+    } else {
+        ceiling
+    }
+}
+
+pub const fn v06_dplr_rank_budget(dim: u32, n_samples: u32, max_rank: u32) -> u32 {
+    if dim < 4 || n_samples < 32 || max_rank == 0 {
+        0
+    } else {
+        let dim_cap = dim / 2;
+        let sample_cap = n_samples / 8;
+        let cap = if dim_cap < sample_cap {
+            dim_cap
+        } else {
+            sample_cap
+        };
+        if max_rank < cap {
+            max_rank
+        } else {
+            cap
+        }
+    }
+}
+
+pub const fn v06_warmup_stage_end(n_warmup: u32, stage_idx: u32) -> u32 {
+    if stage_idx == 0 {
+        n_warmup / 8
+    } else if stage_idx == 1 {
+        let q = n_warmup / 8;
+        q + q + q
+    } else if stage_idx == 2 {
+        n_warmup - (n_warmup / 4)
+    } else {
+        n_warmup
+    }
+}
+
+pub const fn v06_basin_elbo_dominates(
+    gap_milli_nats: i64,
+    threshold_milli_nats: i64,
+    has_healthy_donor: u32,
+) -> u32 {
+    if has_healthy_donor != 0
+        && threshold_milli_nats > 0
+        && gap_milli_nats > threshold_milli_nats
+    {
+        1
+    } else {
+        0
+    }
+}

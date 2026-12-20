@@ -11,7 +11,7 @@
 
 /// `SoaParticleBuffer::new`: `n_particles.checked_add(warp_align - 1).map(|x| (x / warp_align) * warp_align)`,
 /// returning `None` when `warp_align == 0` or when `n_particles + (warp_align - 1)` overflows `usize`.
-#[allow(clippy::manual_map)]
+#[allow(clippy::manual_map)] // Explicit match required by Anneal's MIR capture fragment.
 pub fn padded_stride(n_particles: usize, warp_align: usize) -> Option<usize> {
     if warp_align == 0 {
         return None;
