@@ -53,6 +53,8 @@ fn walnuts_and_cascade_control_contracts() {
 
 #[test]
 fn soa_and_slot_pool_bitmask_contracts() {
+    assert_eq!(soa_index::padded_stride(0, 0), None);
+    assert_eq!(soa_index::padded_stride(33, 0), None);
     assert_eq!(soa_index::padded_stride(33, 32), Some(64));
     assert_eq!(soa_index::padded_stride(usize::MAX, 32), None);
     assert_eq!(soa_index::total_len(4, 64), Some(256));

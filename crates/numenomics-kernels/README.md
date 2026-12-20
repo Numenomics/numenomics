@@ -13,13 +13,13 @@ Every production crate (`numenomics-core`, `numenomics-algo`, `numenomics-vnext`
 | [`src/walnuts.rs`](src/walnuts.rs) | [`proofs/walnuts/Spec.lean`](proofs/walnuts/Spec.lean) | WALNUTS halving cap ($\min(m, 10)$), dyadic shift ($2^k \in [1, 1024]$), and planar fold hysteresis |
 | [`src/philox.rs`](src/philox.rs) | [`proofs/philox/Spec.lean`](proofs/philox/Spec.lean) | Exact four output words of one `Philox-4x32` round for every counter and key |
 | [`src/pfn.rs`](src/pfn.rs) | [`proofs/pfn/Spec.lean`](proofs/pfn/Spec.lean) | `DeFinettiEpistemicPFN` discrete scalar kernels (visibility mask, dyadic CDF tickets, conformal rank, integer TV) |
-| [`src/soa_index.rs`](src/soa_index.rs) | [`proofs/soa_index/flat_index/Spec.lean`](proofs/soa_index/flat_index/Spec.lean) | `SoaParticleBuffer` warp-aligned stride and flat index bounds/injectivity |
-| [`src/slot_pool.rs`](src/slot_pool.rs) | [`proofs/slot_pool/claim_mask/Spec.lean`](proofs/slot_pool/claim_mask/Spec.lean) | `ScratchSlotPool` `claim_mask` and `release_mask` bitmask invariants |
+| [`src/soa_index.rs`](src/soa_index.rs) | [`proofs/soa_index/padded_stride/Spec.lean`](proofs/soa_index/padded_stride/Spec.lean), [`total_len`](proofs/soa_index/total_len/Spec.lean), [`flat_index`](proofs/soa_index/flat_index/Spec.lean) | `SoaParticleBuffer` warp-aligned stride (total, zero-safe, overflow-checked), total buffer length, and flat index bounds/injectivity |
+| [`src/slot_pool.rs`](src/slot_pool.rs) | [`proofs/slot_pool/n_words/Spec.lean`](proofs/slot_pool/n_words/Spec.lean), [`acquire_slot_index`](proofs/slot_pool/acquire_slot_index/Spec.lean), [`claim_mask`](proofs/slot_pool/claim_mask/Spec.lean), [`release_word`](proofs/slot_pool/release_word/Spec.lean), [`release_bit`](proofs/slot_pool/release_bit/Spec.lean), [`release_mask`](proofs/slot_pool/release_mask/Spec.lean) | `ScratchSlotPool` word count (`div_ceil(64)`), lowest-free-slot selection and bounds, claim/release bitmasks, and word/bit decomposition laws |
 
 ## Verification
 
 ```bash
-# 1. Deductive MIR verification + 6 mutant rejections (Linux x86-64 with bubblewrap & zstd)
+# 1. Deductive MIR verification (14 units) + 12 mutant rejections (Linux x86-64 with bubblewrap & zstd)
 bash crates/numenomics-kernels/proofs/install.sh
 bash crates/numenomics-kernels/proofs/verify.sh
 

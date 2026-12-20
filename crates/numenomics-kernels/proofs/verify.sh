@@ -5,15 +5,17 @@ temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 
 for unit in "$proofs_dir"/{stage,cascade,walnuts,philox,pfn} \
-            "$proofs_dir"/soa_index/flat_index \
-            "$proofs_dir"/slot_pool/{claim_mask,release_mask}; do
+            "$proofs_dir"/soa_index/{padded_stride,total_len,flat_index} \
+            "$proofs_dir"/slot_pool/{n_words,acquire_slot_index,claim_mask,release_word,release_bit,release_mask}; do
   echo "Verifying $unit"
   cargo anneal verify --request "$unit/request.json" "$@"
 done
 
 # Every seeded mutant must fail logical proof verification (exit code 1 in phase "audit").
 for mutant in m1_flat_index_rust m2_flat_index_spec m3_claim_mask_rust m4_release_mask_nopre \
-              m5_pfn_owns_ticket_rust m6_pfn_tv_accept_rust; do
+              m5_pfn_owns_ticket_rust m6_pfn_tv_accept_rust \
+              m7_padded_stride_rust m8_total_len_rust m9_n_words_rust \
+              m10_acquire_slot_index_rust m11_release_word_rust m12_release_bit_rust; do
   echo "Checking rejection of $mutant"
   receipt="$temp/$mutant.json"
   rc=0
