@@ -11,6 +11,8 @@
 //! 4. Envelope-theorem marginal gradient with central finite differences only over declared
 //!    `prec_parent_core_indices`.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
 use numenomics_ir::{CompiledScalarExpr, TapeScratch};
@@ -219,6 +221,7 @@ pub struct SchurCollapsedTarget<'a, T: Target + ?Sized> {
     spec: SchurCollapseSpec,
     hessian_mode: SchurHessianMode,
     symbolic_diag_prec: Option<Vec<CompiledScalarExpr>>,
+    stationarity_failures: AtomicU64,
 }
 
 impl<T: Target + ?Sized> core::fmt::Debug for SchurCollapsedTarget<'_, T> {
@@ -243,6 +246,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             spec,
             hessian_mode: SchurHessianMode::MeteredHvp,
             symbolic_diag_prec: None,
+            stationarity_failures: AtomicU64::new(0),
         }
     }
 
@@ -255,7 +259,19 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             spec,
             hessian_mode: SchurHessianMode::ExactSecant,
             symbolic_diag_prec: None,
+            stationarity_failures: AtomicU64::new(0),
         }
+    }
+
+    /// Number of conditional-mode stationarity guard failures observed so far.
+    #[must_use]
+    pub fn stationarity_failures(&self) -> u64 {
+        self.stationarity_failures.load(Ordering::Relaxed)
+    }
+
+    /// Reset the stationarity guard failure counter.
+    pub fn reset_stationarity_failures(&self) {
+        self.stationarity_failures.store(0, Ordering::Relaxed);
     }
 
     /// True if verified symbolic diagonal precisions are active (2 metered grads per core step,
@@ -279,49 +295,72 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
     }
 
     /// Verify candidate L2 symbolic diagonal precision expressions `H_{kk}(u_core)` against
-    /// the real target's exact unit-step gradient secant at a non-zero probe core point;
-    /// activates the `O(b)` analytical `log det H_WW` + exact gradient fast path ONLY if every
-    /// entry matches to `< 1e-7` relative error. Returns `(verified, probe_evals_used)`.
+    /// the real target's exact unit-step gradient secant at two distinct seeded spread probe
+    /// points covering different signs and scales; activates the `O(b)` analytical
+    /// `log det H_WW` + exact gradient fast path ONLY if every entry and `log det H_WW` match
+    /// within strict relative tolerance `1e-7`. Returns `(verified, probe_evals_used)`.
     pub fn try_enable_symbolic_diag_prec(&mut self, exprs: Vec<CompiledScalarExpr>) -> (bool, u64) {
         let b = self.spec.elim_dim();
         let c = self.spec.core_dim();
         if !self.spec.is_diagonal || exprs.len() != b {
             return (false, 0);
         }
-        let u_probe: Vec<f64> = (0..c)
+        let u_probe_1: Vec<f64> = (0..c)
             .map(|j| 0.17 * (((j % 5) as f64) - 2.0) + 0.05)
             .collect();
+        let u_probe_2: Vec<f64> = (0..c)
+            .map(|j| -0.73 * (((j % 7) as f64) - 3.0) - 0.31)
+            .collect();
+        let probes = [u_probe_1, u_probe_2];
         let d = self.spec.total_dim;
         let mut x0 = vec![0.0; d];
-        self.assemble(&u_probe, None, &mut x0);
         let mut g0 = vec![0.0; d];
-        let lp0 = self.inner.log_density_grad(&x0, &mut g0);
-        if !lp0.is_finite() {
-            return (false, 1);
-        }
         let mut g_w0 = vec![0.0; b];
-        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
-            g_w0[i] = g0[idx];
-        }
         let mut h_secant = vec![0.0; b];
-        if !self.recover_h_ww_diag_secant(&x0, &g_w0, &mut h_secant) {
-            return (false, 2);
-        }
         let mut scratch = TapeScratch::default();
-        for (i, expr) in exprs.iter().enumerate() {
-            let h_sym = expr.eval_val(&u_probe, &mut scratch);
-            let h_ref = h_secant[i];
-            if !(h_sym > 0.0)
-                || !h_sym.is_finite()
-                || !(h_ref > 0.0)
-                || !h_ref.is_finite()
-                || (h_sym - h_ref).abs() > 1e-7 * (1.0 + h_ref.abs())
+        let mut evals = 0u64;
+
+        for u_probe in &probes {
+            self.assemble(u_probe, None, &mut x0);
+            let lp0 = self.inner.log_density_grad(&x0, &mut g0);
+            evals += 1;
+            if !lp0.is_finite() {
+                return (false, evals);
+            }
+            for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                g_w0[i] = g0[idx];
+            }
+            let ok_secant = self.recover_h_ww_diag_secant(&x0, &g_w0, &mut h_secant);
+            evals += 1;
+            if !ok_secant {
+                return (false, evals);
+            }
+            let mut log_det_sym = 0.0_f64;
+            let mut log_det_ref = 0.0_f64;
+            for (i, expr) in exprs.iter().enumerate() {
+                let h_sym = expr.eval_val(u_probe, &mut scratch);
+                let h_ref = h_secant[i];
+                if !h_sym.is_finite()
+                    || !h_ref.is_finite()
+                    || !(h_sym > 0.0)
+                    || !(h_ref > 0.0)
+                    || (h_sym - h_ref).abs() > 1e-7 * h_ref.abs()
+                {
+                    return (false, evals);
+                }
+                log_det_sym += h_sym.ln();
+                log_det_ref += h_ref.ln();
+            }
+            if !log_det_sym.is_finite()
+                || !log_det_ref.is_finite()
+                || (log_det_sym - log_det_ref).abs()
+                    > 1e-7 * log_det_ref.abs().max((b as f64) * 1e-1)
             {
-                return (false, 2);
+                return (false, evals);
             }
         }
         self.symbolic_diag_prec = Some(exprs);
-        (true, 2)
+        (true, evals)
     }
 
     /// Access the verified collapse specification.
@@ -580,14 +619,19 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             return None;
         }
 
-        // Stationarity guard at the conditional mode `w*`.
-        let g_w_star_inf = self
-            .spec
-            .elim_coords
-            .iter()
-            .map(|&idx| g_star[idx].abs())
-            .fold(0.0_f64, f64::max);
+        // Stationarity guard at the conditional mode `w*` (explicitly rejecting NaN/Inf on
+        // every eliminated component so `f64::max` can never swallow a NaN).
+        let mut g_w_star_inf = 0.0_f64;
+        for &idx in &self.spec.elim_coords {
+            let gv = g_star[idx];
+            if !gv.is_finite() {
+                self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            g_w_star_inf = g_w_star_inf.max(gv.abs());
+        }
         if !g_w_star_inf.is_finite() || g_w_star_inf > 1e-3 * (1.0 + sol.g_w0_inf) {
+            self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
             return None;
         }
 
@@ -606,6 +650,31 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         }
 
         Some((lp_u, g_u_star, sol))
+    }
+
+    /// Compute exact conditional full-coordinate mean `E[x | u]` and covariance matrix of `w`
+    /// `(w_mean_full, cov_w)` for Rao-Blackwellized original-coordinate integral estimation.
+    #[must_use]
+    pub fn conditional_full_moments(&self, u: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+        let sol = self.solve_conditional(u)?;
+        let d = self.spec.total_dim;
+        let b = self.spec.elim_dim();
+        let mut mean_full = vec![0.0; d];
+        self.assemble(u, Some(&sol.w_star), &mut mean_full);
+        let cov_w = match sol.factor {
+            PrecisionFactor::Diagonal(diag) => {
+                let mut m = vec![0.0; b * b];
+                for (i, &h) in diag.iter().enumerate() {
+                    m[i * b + i] = h.recip();
+                }
+                m
+            }
+            PrecisionFactor::Dense(l) => linalg::chol_inverse(&l, b),
+        };
+        if !mean_full.iter().all(|v| v.is_finite()) || !cov_w.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some((mean_full, cov_w))
     }
 
     /// Sample one exact conditional draw `(u, w)` with `w ~ N(w*, H_WW(u)^{-1})`.
@@ -703,161 +772,148 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
             return f64::NEG_INFINITY;
         };
 
-        if !self.spec.prec_parent_core_indices.is_empty() {
-            // Fast path (Fix 2): exact analytical reverse-mode gradient of `-0.5 * sum_i ln H_{ii}(u)`
-            // directly from setup-verified symbolic diagonal precision tapes (zero FD-HVPs!).
-            if let (Some(exprs), PrecisionFactor::Diagonal(diag)) =
-                (&self.symbolic_diag_prec, &sol.factor)
-            {
-                let mut scratch = TapeScratch::default();
-                for (i, expr) in exprs.iter().enumerate() {
-                    let mult = -0.5 / diag[i];
-                    let _ = expr.eval_val_and_accum_grad(u, mult, &mut g_u, &mut scratch);
-                }
-            } else {
-                let d = self.spec.total_dim;
-                let b = self.spec.elim_dim();
-                let mut x_pert = vec![0.0; d];
-                self.assemble(u, None, &mut x_pert);
+        // Fast path (Astra P0.1): ALWAYS differentiate active verified symbolic diagonal
+        // precision tapes, never skipping `-0.5 * sum_i d/du ln H_{ii}(u)` just because
+        // `prec_parent_core_indices` was empty.
+        if let (Some(exprs), PrecisionFactor::Diagonal(diag)) =
+            (&self.symbolic_diag_prec, &sol.factor)
+        {
+            let mut scratch = TapeScratch::default();
+            for (i, expr) in exprs.iter().enumerate() {
+                let mult = -0.5 / diag[i];
+                let _ = expr.eval_val_and_accum_grad(u, mult, &mut g_u, &mut scratch);
+            }
+        } else if !self.spec.prec_parent_core_indices.is_empty() {
+            let d = self.spec.total_dim;
+            let b = self.spec.elim_dim();
+            let mut x_pert = vec![0.0; d];
+            self.assemble(u, None, &mut x_pert);
 
-                match &sol.factor {
-                    PrecisionFactor::Diagonal(diag) => {
-                        let mut h_plus = vec![0.0; b];
-                        let mut h_minus = vec![0.0; b];
-                        let mut g_tmp = vec![0.0; d];
-                        let mut gw_tmp = vec![0.0; b];
-                        for &j in &self.spec.prec_parent_core_indices {
-                            let uj = u[j];
-                            let eps = 1e-5 * (1.0 + uj.abs());
-                            let full_idx = self.spec.core_coords[j];
+            match &sol.factor {
+                PrecisionFactor::Diagonal(diag) => {
+                    let mut h_plus = vec![0.0; b];
+                    let mut h_minus = vec![0.0; b];
+                    let mut g_tmp = vec![0.0; d];
+                    let mut gw_tmp = vec![0.0; b];
+                    for &j in &self.spec.prec_parent_core_indices {
+                        let uj = u[j];
+                        let eps = 1e-5 * (1.0 + uj.abs());
+                        let full_idx = self.spec.core_coords[j];
 
-                            x_pert[full_idx] = uj + eps;
-                            let ok_p = match self.hessian_mode {
-                                SchurHessianMode::ExactSecant => {
-                                    let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
-                                    if !lp.is_finite() {
-                                        false
-                                    } else {
-                                        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
-                                            gw_tmp[i] = g_tmp[idx];
-                                        }
-                                        self.recover_h_ww_diag_secant(&x_pert, &gw_tmp, &mut h_plus)
+                        x_pert[full_idx] = uj + eps;
+                        let ok_p = match self.hessian_mode {
+                            SchurHessianMode::ExactSecant => {
+                                let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
+                                if !lp.is_finite() {
+                                    false
+                                } else {
+                                    for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                                        gw_tmp[i] = g_tmp[idx];
                                     }
+                                    self.recover_h_ww_diag_secant(&x_pert, &gw_tmp, &mut h_plus)
                                 }
-                                SchurHessianMode::MeteredHvp => {
-                                    self.recover_h_ww_diag(&x_pert, &mut h_plus)
-                                }
-                            };
-                            if !ok_p {
-                                grad.fill(0.0);
-                                return f64::NEG_INFINITY;
                             }
-                            x_pert[full_idx] = uj - eps;
-                            let ok_m = match self.hessian_mode {
-                                SchurHessianMode::ExactSecant => {
-                                    let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
-                                    if !lp.is_finite() {
-                                        false
-                                    } else {
-                                        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
-                                            gw_tmp[i] = g_tmp[idx];
-                                        }
-                                        self.recover_h_ww_diag_secant(
-                                            &x_pert,
-                                            &gw_tmp,
-                                            &mut h_minus,
-                                        )
-                                    }
-                                }
-                                SchurHessianMode::MeteredHvp => {
-                                    self.recover_h_ww_diag(&x_pert, &mut h_minus)
-                                }
-                            };
-                            if !ok_m {
-                                grad.fill(0.0);
-                                return f64::NEG_INFINITY;
+                            SchurHessianMode::MeteredHvp => {
+                                self.recover_h_ww_diag(&x_pert, &mut h_plus)
                             }
-                            x_pert[full_idx] = uj;
-
-                            let mut tr = 0.0;
-                            for i in 0..b {
-                                tr += (h_plus[i] - h_minus[i]) / (2.0 * eps * diag[i]);
-                            }
-                            g_u[j] -= 0.5 * tr;
+                        };
+                        if !ok_p {
+                            grad.fill(0.0);
+                            return f64::NEG_INFINITY;
                         }
+                        x_pert[full_idx] = uj - eps;
+                        let ok_m = match self.hessian_mode {
+                            SchurHessianMode::ExactSecant => {
+                                let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
+                                if !lp.is_finite() {
+                                    false
+                                } else {
+                                    for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                                        gw_tmp[i] = g_tmp[idx];
+                                    }
+                                    self.recover_h_ww_diag_secant(&x_pert, &gw_tmp, &mut h_minus)
+                                }
+                            }
+                            SchurHessianMode::MeteredHvp => {
+                                self.recover_h_ww_diag(&x_pert, &mut h_minus)
+                            }
+                        };
+                        if !ok_m {
+                            grad.fill(0.0);
+                            return f64::NEG_INFINITY;
+                        }
+                        x_pert[full_idx] = uj;
+
+                        let mut tr = 0.0;
+                        for i in 0..b {
+                            tr += (h_plus[i] - h_minus[i]) / (2.0 * eps * diag[i]);
+                        }
+                        g_u[j] -= 0.5 * tr;
                     }
-                    PrecisionFactor::Dense(l) => {
-                        let h_inv = linalg::chol_inverse(l, b);
-                        let mut h_plus = vec![0.0; b * b];
-                        let mut h_minus = vec![0.0; b * b];
-                        let mut g_tmp = vec![0.0; d];
-                        let mut gw_tmp = vec![0.0; b];
-                        for &j in &self.spec.prec_parent_core_indices {
-                            let uj = u[j];
-                            let eps = 1e-5 * (1.0 + uj.abs());
-                            let full_idx = self.spec.core_coords[j];
+                }
+                PrecisionFactor::Dense(l) => {
+                    let h_inv = linalg::chol_inverse(l, b);
+                    let mut h_plus = vec![0.0; b * b];
+                    let mut h_minus = vec![0.0; b * b];
+                    let mut g_tmp = vec![0.0; d];
+                    let mut gw_tmp = vec![0.0; b];
+                    for &j in &self.spec.prec_parent_core_indices {
+                        let uj = u[j];
+                        let eps = 1e-5 * (1.0 + uj.abs());
+                        let full_idx = self.spec.core_coords[j];
 
-                            x_pert[full_idx] = uj + eps;
-                            let ok_p = match self.hessian_mode {
-                                SchurHessianMode::ExactSecant => {
-                                    let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
-                                    if !lp.is_finite() {
-                                        false
-                                    } else {
-                                        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
-                                            gw_tmp[i] = g_tmp[idx];
-                                        }
-                                        self.recover_h_ww_dense_secant(
-                                            &x_pert,
-                                            &gw_tmp,
-                                            &mut h_plus,
-                                        )
+                        x_pert[full_idx] = uj + eps;
+                        let ok_p = match self.hessian_mode {
+                            SchurHessianMode::ExactSecant => {
+                                let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
+                                if !lp.is_finite() {
+                                    false
+                                } else {
+                                    for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                                        gw_tmp[i] = g_tmp[idx];
                                     }
+                                    self.recover_h_ww_dense_secant(&x_pert, &gw_tmp, &mut h_plus)
                                 }
-                                SchurHessianMode::MeteredHvp => {
-                                    self.recover_h_ww_dense(&x_pert, &mut h_plus)
-                                }
-                            };
-                            if !ok_p {
-                                grad.fill(0.0);
-                                return f64::NEG_INFINITY;
                             }
-                            x_pert[full_idx] = uj - eps;
-                            let ok_m = match self.hessian_mode {
-                                SchurHessianMode::ExactSecant => {
-                                    let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
-                                    if !lp.is_finite() {
-                                        false
-                                    } else {
-                                        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
-                                            gw_tmp[i] = g_tmp[idx];
-                                        }
-                                        self.recover_h_ww_dense_secant(
-                                            &x_pert,
-                                            &gw_tmp,
-                                            &mut h_minus,
-                                        )
-                                    }
-                                }
-                                SchurHessianMode::MeteredHvp => {
-                                    self.recover_h_ww_dense(&x_pert, &mut h_minus)
-                                }
-                            };
-                            if !ok_m {
-                                grad.fill(0.0);
-                                return f64::NEG_INFINITY;
+                            SchurHessianMode::MeteredHvp => {
+                                self.recover_h_ww_dense(&x_pert, &mut h_plus)
                             }
-                            x_pert[full_idx] = uj;
-
-                            let mut tr = 0.0;
-                            let inv_2eps = 0.5 / eps;
-                            for &(r, col) in &self.spec.support_pairs {
-                                tr += h_inv[r * b + col]
-                                    * (h_plus[r * b + col] - h_minus[r * b + col])
-                                    * inv_2eps;
-                            }
-                            g_u[j] -= 0.5 * tr;
+                        };
+                        if !ok_p {
+                            grad.fill(0.0);
+                            return f64::NEG_INFINITY;
                         }
+                        x_pert[full_idx] = uj - eps;
+                        let ok_m = match self.hessian_mode {
+                            SchurHessianMode::ExactSecant => {
+                                let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
+                                if !lp.is_finite() {
+                                    false
+                                } else {
+                                    for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                                        gw_tmp[i] = g_tmp[idx];
+                                    }
+                                    self.recover_h_ww_dense_secant(&x_pert, &gw_tmp, &mut h_minus)
+                                }
+                            }
+                            SchurHessianMode::MeteredHvp => {
+                                self.recover_h_ww_dense(&x_pert, &mut h_minus)
+                            }
+                        };
+                        if !ok_m {
+                            grad.fill(0.0);
+                            return f64::NEG_INFINITY;
+                        }
+                        x_pert[full_idx] = uj;
+
+                        let mut tr = 0.0;
+                        let inv_2eps = 0.5 / eps;
+                        for &(r, col) in &self.spec.support_pairs {
+                            tr += h_inv[r * b + col]
+                                * (h_plus[r * b + col] - h_minus[r * b + col])
+                                * inv_2eps;
+                        }
+                        g_u[j] -= 0.5 * tr;
                     }
                 }
             }
@@ -1300,7 +1356,7 @@ mod tests {
             .collect();
         let (ok_exact, probe_evals) = collapsed.try_enable_symbolic_diag_prec(exact_exprs);
         assert!(ok_exact);
-        assert_eq!(probe_evals, 2);
+        assert_eq!(probe_evals, 4);
         assert!(collapsed.has_symbolic_diag_prec());
 
         let before = counter.total();
@@ -1327,5 +1383,139 @@ mod tests {
         let x = collapsed.lift_draw(&u, &mut rng).expect("lift ok");
         assert_eq!(x.len(), 2 + b);
         assert_eq!(counter.total() - before_lift, 1);
+    }
+
+    #[test]
+    fn adversarial_std_normal_exp_u_w_exact_marginal_grad_even_with_empty_parents() {
+        // Astra P0.1: `u ~ N(0,1); exp(u)*w_i ~ N(0,1)` for i=0..4 ->
+        //   int prod_i exp(-0.5 * exp(2u) * w_i^2) dw = (2pi)^2 * exp(-4u)
+        //   => marginal grad d/du = -u - 4.0 at u = 0.3 => -4.3!
+        use numenomics_ir::graph::Expr;
+
+        struct ScaledStdNormal;
+        impl Target for ScaledStdNormal {
+            fn dim(&self) -> usize {
+                5
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut g = [0.0; 5];
+                self.log_density_grad(x, &mut g)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let u = x[0];
+                let e2u = (2.0 * u).exp();
+                let mut lp = -0.5 * u * u;
+                let mut gu = -u;
+                for i in 0..4 {
+                    let w = x[1 + i];
+                    lp -= 0.5 * e2u * w * w;
+                    gu -= e2u * w * w;
+                    grad[1 + i] = -e2u * w;
+                }
+                grad[0] = gu;
+                lp
+            }
+        }
+
+        let target = ScaledStdNormal;
+        // Deliberately pass empty `prec_parent_core_indices` to prove active symbolic
+        // precision tapes are ALWAYS differentiated!
+        let spec = SchurCollapseSpec::new(
+            5,
+            vec![1, 2, 3, 4],
+            vec![0],
+            (0..4).map(|i| (i, i)).collect(),
+            vec![0; 4],
+            1,
+            vec![],
+            1,
+            0,
+        )
+        .expect("spec valid");
+        let mut collapsed = SchurCollapsedTarget::new_exact_secant(&target, spec);
+        let sym: Vec<CompiledScalarExpr> = (0..4)
+            .map(|_| CompiledScalarExpr::from_expr(&(Expr::c(2.0) * Expr::Slot(0)).exp()))
+            .collect();
+        let (ok, _) = collapsed.try_enable_symbolic_diag_prec(sym);
+        assert!(ok);
+
+        let mut g = [0.0; 1];
+        let lp = collapsed.log_density_grad(&[0.3], &mut g);
+        assert!(lp.is_finite());
+        assert!((g[0] - (-4.3)).abs() < 1e-10, "expected -4.3, got {}", g[0]);
+    }
+
+    #[test]
+    fn adversarial_tiny_precision_mismatch_and_nan_stationarity_guard() {
+        use numenomics_ir::graph::Expr;
+
+        // Precision 1e-12 vs symbolic 1e-8 (diff ~1e-8 << 1.0 additive slack, >> 1e-7 relative).
+        struct TinyPrecTarget;
+        impl Target for TinyPrecTarget {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut g = [0.0; 2];
+                self.log_density_grad(x, &mut g)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                grad[0] = -x[0];
+                grad[1] = -1e-12 * x[1];
+                -0.5 * x[0] * x[0] - 0.5 * 1e-12 * x[1] * x[1]
+            }
+        }
+        let tiny = TinyPrecTarget;
+        let spec_tiny =
+            SchurCollapseSpec::new(2, vec![1], vec![0], vec![(0, 0)], vec![0], 1, vec![], 1, 0)
+                .unwrap();
+        let mut schur_tiny = SchurCollapsedTarget::new_exact_secant(&tiny, spec_tiny);
+        let bad_sym = vec![CompiledScalarExpr::from_expr(&Expr::c(1e-8))];
+        let (ok, _) = schur_tiny.try_enable_symbolic_diag_prec(bad_sym);
+        assert!(
+            !ok,
+            "Astra P0.3: 1e-8 must be rejected when true precision is 1e-12"
+        );
+
+        // NaN gradient component at conditional mode w* must fail stationarity guard (never swallowed by f64::max).
+        struct NanModeGradTarget;
+        impl Target for NanModeGradTarget {
+            fn dim(&self) -> usize {
+                3
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2])
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                grad[0] = -x[0];
+                grad[1] = -x[1];
+                grad[2] = if x[1].abs() < 1e-9 && x[2].abs() < 1e-9 {
+                    f64::NAN
+                } else {
+                    -x[2]
+                };
+                -0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2])
+            }
+        }
+        let nan_t = NanModeGradTarget;
+        let spec_nan = SchurCollapseSpec::new(
+            3,
+            vec![1, 2],
+            vec![0],
+            vec![(0, 0), (1, 1)],
+            vec![0, 0],
+            1,
+            vec![],
+            1,
+            0,
+        )
+        .unwrap();
+        let schur_nan = SchurCollapsedTarget::new_exact_secant(&nan_t, spec_nan);
+        // At (u, w)=(0.2, 0.0, 0.0): g_w0 = [0, NaN] -> rejected immediately or on mode check.
+        // Force w0 != 0 so w* = (0, 0) triggers NaN specifically in `eval_marginal_core`!
+        let mut grad = [0.0; 1];
+        let lp = schur_nan.log_density_grad(&[0.2], &mut grad);
+        assert!(!lp.is_finite());
+        assert_eq!(schur_nan.log_density(&[0.2]), f64::NEG_INFINITY);
     }
 }

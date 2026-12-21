@@ -186,6 +186,29 @@ pub fn normal_lccdf(x: f64) -> f64 {
     normal_lcdf(-x)
 }
 
+/// Stable `ln (e^a + e^b)` handling `-inf` endpoints and extreme separation without NaN.
+#[must_use]
+#[allow(clippy::float_cmp)]
+pub fn log_add_exp(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    if a == f64::INFINITY || b == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    if a >= b {
+        a + (b - a).exp().ln_1p()
+    } else {
+        b + (a - b).exp().ln_1p()
+    }
+}
+
 /// Stable `ln (e^a - e^b)` for `b < a` (Stan `log_diff_exp`): `-inf` for `b == a`, `NaN`
 /// for `b > a` (the difference is then non-positive and its logarithm undefined).
 #[must_use]

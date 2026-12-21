@@ -546,6 +546,7 @@ struct Args {
     mir_file: Option<PathBuf>,
     info_file: Option<PathBuf>,
     stanc: Option<PathBuf>,
+    no_whitebox: bool,
     max_draws: Option<u64>,
     max_evals: Option<u64>,
     max_seconds: Option<f64>,
@@ -634,6 +635,9 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--stanc" => {
                 i += 1;
                 out.stanc = Some(PathBuf::from(argv.get(i).ok_or("--stanc needs value")?));
+            }
+            "--no-whitebox" => {
+                out.no_whitebox = true;
             }
             "--max-draws" => {
                 i += 1;
@@ -1242,7 +1246,7 @@ fn load_data_json_text(data_arg: Option<&str>) -> Option<String> {
 }
 
 fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
-    if env::var("NUMENOMICS_V06_WHITEBOX").ok().as_deref() == Some("0") {
+    if args.no_whitebox || env::var("NUMENOMICS_V06_WHITEBOX").ok().as_deref() == Some("0") {
         return None;
     }
     let data_json = load_data_json_text(args.data.as_deref())?;

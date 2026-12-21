@@ -2871,8 +2871,24 @@ impl LowRankDiagMetric {
 
         let dim = inv_mass_diag.len();
         let has_grads = grads.len() == positions.len();
+        let fallback_rank = |n_valid: usize| {
+            if apply_v06_budget {
+                let dim_u32 = u32::try_from(dim).unwrap_or(u32::MAX);
+                let n_u32 = u32::try_from(n_valid).unwrap_or(u32::MAX);
+                let max_u32 = u32::try_from(max_rank).unwrap_or(u32::MAX);
+                numenomics_kernels::v06_schedule::v06_dplr_rank_budget(dim_u32, n_u32, max_u32)
+                    as usize
+            } else {
+                max_rank
+            }
+        };
         if !has_grads || !(4..=2048).contains(&dim) || positions.len() < 48 {
-            return Self::fit_from_history(positions, grads, inv_mass_diag);
+            return Self::fit_ranked(
+                positions,
+                grads,
+                inv_mass_diag,
+                fallback_rank(positions.len()),
+            );
         }
 
         let base = Self::diagonal(inv_mass_diag);
@@ -2885,7 +2901,7 @@ impl LowRankDiagMetric {
         }
         let n = valid_idx.len();
         if n < 48 {
-            return Self::fit_from_history(positions, grads, inv_mass_diag);
+            return Self::fit_ranked(positions, grads, inv_mass_diag, fallback_rank(n));
         }
 
         let denom = (n as f64) - 1.0;
@@ -3266,7 +3282,7 @@ fn fit_low_rank_from_whitened(
     max_directions: usize,
     v06_balanced: bool,
 ) -> (Vec<Vec<f64>>, Vec<f64>) {
-    if max_directions == 0 {
+    if max_directions == 0 || n < 2 || dim == 0 {
         return (Vec::new(), Vec::new());
     }
     let n_f = n as f64;
@@ -3277,21 +3293,27 @@ fn fit_low_rank_from_whitened(
     // the candidate subspace <= dim / 2 so the residual bulk scale stays well-estimated.
     let dim_frac_cap = if v06_balanced { dim / 4 } else { dim / 8 };
     let sample_cap = if v06_balanced { n / 10 } else { n / 15 };
+    let min_floor = 4.min(max_directions);
     let max_cand = max_directions
-        .min(dim_frac_cap.clamp(4, max_directions))
-        .min(sample_cap.max(4))
+        .min(dim_frac_cap.clamp(min_floor, max_directions))
+        .min(sample_cap.max(min_floor))
         .min((dim / 2).max(1));
     let r_grad_cap = if has_grads && tr_g.is_finite() && tr_g > 1e-18 {
+        let g_floor = 2.min(max_cand);
         if v06_balanced {
-            (max_cand / 2).max(2)
+            (max_cand / 2).max(g_floor).min(max_cand)
         } else {
-            (max_cand / 3).max(2).min(max_cand / 2)
+            (max_cand / 3).max(g_floor).min(max_cand / 2).min(max_cand)
         }
     } else {
         0
     };
     let r_pos = (max_cand - r_grad_cap).min(n - 1);
-    let pos_dirs = subspace_top_k(w_flat, n, dim, r_pos, 0x4C52_504F_535F_0001_u64);
+    let pos_dirs = if r_pos > 0 {
+        subspace_top_k(w_flat, n, dim, r_pos, 0x4C52_504F_535F_0001_u64)
+    } else {
+        Vec::new()
+    };
     let grad_dirs = if r_grad_cap > 0 {
         let r_grad = r_grad_cap.min(n - 1);
         subspace_top_k(g_flat, n, dim, r_grad, 0x4C52_4752_4144_0002_u64)
