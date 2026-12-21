@@ -1989,11 +1989,10 @@ unsafe fn affine_update_checked_avx2(
 #[inline]
 #[must_use]
 pub fn all_finite(xs: &[f64]) -> bool {
-    let n = xs.len();
     #[cfg(target_arch = "x86_64")]
-    if n >= 8 && has_avx2_fma() {
-        // SAFETY: runtime check confirmed AVX2 + FMA; `xs` has length `n`.
-        return unsafe { all_finite_avx2(xs.as_ptr(), n) };
+    if xs.len() >= 8 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; `xs` has length `xs.len()`.
+        return unsafe { all_finite_avx2(xs.as_ptr(), xs.len()) };
     }
     let mut a0 = 0.0_f64;
     let mut a1 = 0.0_f64;
