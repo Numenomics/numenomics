@@ -28,15 +28,13 @@ numenomics-algo = { path = "../numenomics-algo", default-features = false }
 numenomics-cert-pdmp = { path = "../numenomics-cert-pdmp", default-features = false }
 numenomics-sbi = { path = "../numenomics-sbi" }
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 # Cargo features are additive across targets. Forward native-only dependency
 # features via a target-specific optional dependency, keeping wasm32 serial.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 numenomics-vnext-parallel = { path = "parallel", optional = true }
-
-[dev-dependencies]
-serde_json.workspace = true
 
 [lints]
 workspace = true

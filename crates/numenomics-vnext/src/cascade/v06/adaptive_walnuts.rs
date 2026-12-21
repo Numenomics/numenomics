@@ -11,8 +11,7 @@
 //! - Continuous draw+gradient Fisher geometric-mean adaptation with **zero `d > 64` diagonal cliff**:
 //!   regularized dense Fisher SPD (`d <= 100` when `n >= 6 * d`) and balanced high-rank
 //!   Block-Diagonal + Low-Rank (`BdLr`, up to `rank = 36` with 50/50 stiff/wide split),
-//! - Warmup-only black-box funnel flattening: axis-aligned [`MultiParentFunnel`] or
-//!   100% rotation-equivariant [`SubspaceFunnel`], both gated on strict split-half validation,
+//! - Warmup-only black-box funnel flattening ([`SubspaceFunnel`]), gated on held-out draws,
 //! - Strictly frozen metric, transform, step size, and bounded WALNUTS policy in production
 //!   (`AdaptiveWalnutsV06.lean`) with straight-through per-chain Rayon parallelism (zero 64-draw
 //!   lockstep barriers in uncapped mode) and zero-allocation hot-path gradient evaluation.
@@ -32,13 +31,14 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_kernels::v06_schedule::{
-    v06_basin_elbo_dominates, v06_effective_halving_cap, v06_warmup_stage_end,
+    v06_basin_elbo_dominates, v06_divergences_escalate, v06_effective_halving_cap,
+    v06_warmup_stage_end,
 };
 
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
-use crate::cascade::v06::funnel::MultiParentFunnel;
 use crate::cascade::v06::scout::{DEAD_TRAP_ELBO_GAP_NATS, DiscoveredBasin};
 use crate::cascade::v06::subspace_funnel::SubspaceFunnel;
+use crate::cascade::v06::trace;
 use crate::cascade::v06::{V06Diagnostics, V06Kernel, V06RunConfig};
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
@@ -60,72 +60,37 @@ pub struct AdaptiveWalnutsOutput {
     pub abstain_reason: Option<String>,
 }
 
-/// Unified frozen Layer-1 diffeomorphism (zero-overhead dispatch).
-enum V06Transform {
-    Identity,
-    AxisFunnel(MultiParentFunnel),
-    Subspace(SubspaceFunnel),
-}
-
-impl V06Transform {
-    #[inline]
-    fn is_identity(&self) -> bool {
-        match self {
-            Self::Identity => true,
-            Self::AxisFunnel(f) => f.is_identity(),
-            Self::Subspace(s) => s.is_identity(),
-        }
-    }
-
-    #[inline]
-    fn forward_into(&self, w: &[f64], theta_out: &mut [f64]) -> f64 {
-        match self {
-            Self::Identity => {
-                theta_out.copy_from_slice(w);
-                0.0
-            }
-            Self::AxisFunnel(f) => f.forward_into(w, theta_out),
-            Self::Subspace(s) => s.forward_into(w, theta_out),
-        }
-    }
-
-    #[inline]
-    fn inverse(&self, theta: &[f64]) -> Vec<f64> {
-        match self {
-            Self::Identity => theta.to_vec(),
-            Self::AxisFunnel(f) => f.inverse(theta),
-            Self::Subspace(s) => s.inverse(theta),
-        }
-    }
-
-    #[inline]
-    fn pullback_grad_into(&self, theta: &[f64], grad_theta: &mut [f64], grad_w_out: &mut [f64]) {
-        match self {
-            Self::Identity => grad_w_out.copy_from_slice(grad_theta),
-            Self::AxisFunnel(f) => f.pullback_grad_into(theta, grad_theta, grad_w_out),
-            Self::Subspace(s) => s.pullback_grad_into(theta, grad_theta, grad_w_out),
-        }
-    }
-}
-
-/// Zero-allocation [`GradEvaluator`] pulling back `Target` through a frozen `V06Transform`.
+/// Zero-allocation [`GradEvaluator`] of `target` in the coordinates of the innermost of
+/// `funnels`, which are composed outermost first: `z = T_0(T_1(...(w)))`.
 struct V06TargetEval<'a, T: Target + ?Sized> {
     target: &'a T,
-    transform: &'a V06Transform,
-    theta_buf: Vec<f64>,
-    grad_theta_buf: Vec<f64>,
+    funnels: &'a [SubspaceFunnel],
+    /// `points[k] = T_k(points[k + 1])`, with `w` below the last one.
+    points: Vec<Vec<f64>>,
+    grad: Vec<f64>,
 }
 
 impl<'a, T: Target + ?Sized> V06TargetEval<'a, T> {
-    fn new(target: &'a T, transform: &'a V06Transform) -> Self {
+    fn new(target: &'a T, funnels: &'a [SubspaceFunnel]) -> Self {
         let d = target.dim();
         Self {
             target,
-            transform,
-            theta_buf: vec![0.0_f64; d],
-            grad_theta_buf: vec![0.0_f64; d],
+            funnels,
+            points: vec![vec![0.0_f64; d]; funnels.len()],
+            grad: vec![0.0_f64; d],
         }
     }
+}
+
+/// Fill `points` as in [`V06TargetEval`]; returns the total `ln|det|`.
+fn unflatten(funnels: &[SubspaceFunnel], w: &[f64], points: &mut [Vec<f64>]) -> f64 {
+    let mut log_det = 0.0;
+    for k in (0..funnels.len()).rev() {
+        let (outer, inner) = points.split_at_mut(k + 1);
+        let from = inner.first().map_or(w, Vec::as_slice);
+        log_det += funnels[k].forward_into(from, &mut outer[k]);
+    }
+    log_det
 }
 
 impl<T: Target + ?Sized> DensityEvaluator for V06TargetEval<'_, T> {
@@ -137,19 +102,12 @@ impl<T: Target + ?Sized> DensityEvaluator for V06TargetEval<'_, T> {
         if !w.iter().all(|v| v.is_finite()) {
             return Ok(EvalOutcome::OutsideSupport);
         }
-        if self.transform.is_identity() {
-            let lp = self.target.log_density(w);
-            return Ok(if lp.is_finite() {
-                EvalOutcome::Finite(lp)
-            } else {
-                EvalOutcome::OutsideSupport
-            });
-        }
-        let lad = self.transform.forward_into(w, &mut self.theta_buf);
-        if !lad.is_finite() || !self.theta_buf.iter().all(|v| v.is_finite()) {
+        let log_det = unflatten(self.funnels, w, &mut self.points);
+        let z = self.points.first().map_or(w, Vec::as_slice);
+        if !log_det.is_finite() || !z.iter().all(|v| v.is_finite()) {
             return Ok(EvalOutcome::OutsideSupport);
         }
-        let total = self.target.log_density(&self.theta_buf) + lad;
+        let total = self.target.log_density(z) + log_det;
         Ok(if total.is_finite() {
             EvalOutcome::Finite(total)
         } else {
@@ -164,37 +122,20 @@ impl<T: Target + ?Sized> GradEvaluator for V06TargetEval<'_, T> {
         w: &[f64],
         grad_out: &mut [f64],
     ) -> Result<EvalOutcome<f64>, OracleError> {
-        if !w.iter().all(|v| v.is_finite()) {
-            grad_out.fill(0.0);
-            return Ok(EvalOutcome::OutsideSupport);
+        let mut total = f64::NAN;
+        if w.iter().all(|v| v.is_finite()) {
+            let log_det = unflatten(self.funnels, w, &mut self.points);
+            let z = self.points.first().map_or(w, Vec::as_slice);
+            if log_det.is_finite() && z.iter().all(|v| v.is_finite()) {
+                total = self.target.log_density_grad(z, grad_out) + log_det;
+                for (k, funnel) in self.funnels.iter().enumerate() {
+                    self.grad.copy_from_slice(grad_out);
+                    let from = self.points.get(k + 1).map_or(w, Vec::as_slice);
+                    funnel.pullback_grad_into(from, &self.grad, grad_out);
+                }
+            }
         }
-        if self.transform.is_identity() {
-            let lp = self.target.log_density_grad(w, grad_out);
-            return Ok(
-                if lp.is_finite() && grad_out.iter().all(|g| g.is_finite()) {
-                    EvalOutcome::Finite(lp)
-                } else {
-                    grad_out.fill(0.0);
-                    EvalOutcome::OutsideSupport
-                },
-            );
-        }
-        let lad = self.transform.forward_into(w, &mut self.theta_buf);
-        if !lad.is_finite() || !self.theta_buf.iter().all(|v| v.is_finite()) {
-            grad_out.fill(0.0);
-            return Ok(EvalOutcome::OutsideSupport);
-        }
-        let lp = self
-            .target
-            .log_density_grad(&self.theta_buf, &mut self.grad_theta_buf);
-        let total = lp + lad;
-        if !total.is_finite() || !self.grad_theta_buf.iter().all(|g| g.is_finite()) {
-            grad_out.fill(0.0);
-            return Ok(EvalOutcome::OutsideSupport);
-        }
-        self.transform
-            .pullback_grad_into(&self.theta_buf, &mut self.grad_theta_buf, grad_out);
-        if grad_out.iter().all(|g| g.is_finite()) {
+        if total.is_finite() && grad_out.iter().all(|g| g.is_finite()) {
             Ok(EvalOutcome::Finite(total))
         } else {
             grad_out.fill(0.0);
@@ -306,15 +247,16 @@ fn collect_pooled_histories(
 ///   50/50 stiff/wide split, `v06_dplr_rank_budget`).
 fn fit_v06_metric(
     states: &[PooledChainState],
-    dim: usize,
+    incumbent: &LowRankDiagMetric,
     allow_dense: bool,
     max_dense_dim: usize,
     diag_only: bool,
     conservative_blocks: bool,
 ) -> LowRankDiagMetric {
+    let dim = incumbent.dim();
     let (pos, grad) = collect_pooled_histories(states, 1024);
     let diag = if pos.len() >= 8 {
-        fit_fisher_diagonal_from_history(&pos, &grad, dim)
+        fit_fisher_diagonal_from_history(&pos, &grad, incumbent.inv_mass_diag())
     } else {
         pooled_fisher_diag(states, dim)
     };
@@ -373,7 +315,6 @@ fn run_typical_set_basin_explorers<T: Target + Sync>(
 ) -> (Vec<Vec<f64>>, Option<Vec<f64>>, usize) {
     const N_EXPLORERS: usize = 16;
     let d = target.dim();
-    let id_tf = V06Transform::Identity;
     let exp_cfg = NutsConfig {
         target_accept: 0.80,
         max_tree_depth: 6,
@@ -425,7 +366,7 @@ fn run_typical_set_basin_explorers<T: Target + Sync>(
                 inner: &guard,
                 beta: 0.25,
             };
-            let mut t_eval = V06TargetEval::new(&temp_target, &id_tf);
+            let mut t_eval = V06TargetEval::new(&temp_target, &[]);
             let zero = vec![0.0; d];
             let cands: [&[f64]; 2] = [&init_q, &zero];
             if let Ok(mut st_t) =
@@ -458,7 +399,7 @@ fn run_typical_set_basin_explorers<T: Target + Sync>(
         };
 
         // Run 75 steps at beta = 1.0 (35 fast -> diagonal Fisher -> 40 typical-set steps).
-        let mut eval = V06TargetEval::new(&guard, &id_tf);
+        let mut eval = V06TargetEval::new(&guard, &[]);
         let zero = vec![0.0; d];
         let cands: [&[f64]; 2] = [&cool_start, &zero];
         let Ok(mut st) = init_pooled_chain(
@@ -492,7 +433,7 @@ fn run_typical_set_basin_explorers<T: Target + Sync>(
             || guard.exhausted(),
         );
         let scales1 = chain_local_fisher_scales(&st, d).unwrap_or_else(|| vec![1.0; d]);
-        let diag1: Vec<f64> = scales1.iter().map(|&s| (s * s).clamp(1e-6, 1e6)).collect();
+        let diag1: Vec<f64> = scales1.iter().map(|&s| s * s).collect();
         let met1 = LowRankDiagMetric::diagonal(&diag1);
         let sc_ratio = metric_scale_ratio(0.0, met1.log_det_inv_mass(), d);
         st.reset_adapter_after_reparam();
@@ -524,7 +465,7 @@ fn run_typical_set_basin_explorers<T: Target + Sync>(
 
         let med_lp = median_finite(&st.window_lps).unwrap_or(st.lp);
         let final_scales = chain_local_fisher_scales(&st, d).unwrap_or(scales1);
-        let sum_log_s: f64 = final_scales.iter().map(|&s| s.clamp(1e-4, 1e4).ln()).sum();
+        let sum_log_s: f64 = final_scales.iter().map(|&s| s.ln()).sum();
         let elbo = med_lp + sum_log_s;
         ExplorerOut {
             theta: st.theta,
@@ -584,11 +525,11 @@ fn run_typical_set_basin_explorers<T: Target + Sync>(
     let inv_s = 1.0 / (survivors.len() as f64);
     for s in &survivors {
         for j in 0..d {
-            avg_scale[j] += s.diag_scale[j].clamp(1e-3, 1e3).ln() * inv_s;
+            avg_scale[j] += s.diag_scale[j].ln() * inv_s;
         }
     }
     for v in &mut avg_scale {
-        *v = v.exp().clamp(1e-2, 1e2);
+        *v = v.exp();
     }
 
     (chosen, Some(avg_scale), N_EXPLORERS)
@@ -624,7 +565,7 @@ fn entropy_adjusted_rescue_plan(
 
         let elbo = match (med_lp, scales) {
             (Some(lp), Some(sc)) => {
-                let sum_log_s: f64 = sc.iter().map(|&v| v.clamp(1e-4, 1e4).ln()).sum();
+                let sum_log_s: f64 = sc.iter().map(|&v| v.ln()).sum();
                 let e = lp + sum_log_s;
                 e.is_finite().then_some(e)
             }
@@ -710,7 +651,7 @@ fn entropy_adjusted_rescue_plan(
 
 fn execute_rescue_plan<T: Target + Sync>(
     target: &T,
-    transform: &V06Transform,
+    funnels: &[SubspaceFunnel],
     states: &mut [PooledChainState],
     plan: &[Option<(usize, Vec<f64>)>],
     budget: &EvalBudget,
@@ -732,7 +673,7 @@ fn execute_rescue_plan<T: Target + Sync>(
         if let Some((donor_idx, proposed)) = &plan[k] {
             let (d_theta, d_lp, d_grad) = &donor_snapshots[*donor_idx];
             let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
-            let mut eval = V06TargetEval::new(&guard, transform);
+            let mut eval = V06TargetEval::new(&guard, funnels);
             if apply_chain_rescue(st, d_theta, *d_lp, d_grad, proposed, healthy_eps, &mut eval)
                 .is_ok()
             {
@@ -753,7 +694,7 @@ fn execute_rescue_plan<T: Target + Sync>(
 #[allow(clippy::too_many_arguments)]
 fn run_window_across_chains<T: Target + Sync>(
     target: &T,
-    transform: &V06Transform,
+    funnels: &[SubspaceFunnel],
     states: &mut [PooledChainState],
     metric: &LowRankDiagMetric,
     start_step: usize,
@@ -776,7 +717,7 @@ fn run_window_across_chains<T: Target + Sync>(
 
     let run_one = |k: usize, st: &mut PooledChainState| {
         let guard = BudgetedTarget::new(target, budget, stop, per_chain_allowance, deadline);
-        let mut eval = V06TargetEval::new(&guard, transform);
+        let mut eval = V06TargetEval::new(&guard, funnels);
         let completed = run_pooled_warmup_window_until(
             st,
             &mut eval,
@@ -818,7 +759,7 @@ fn run_window_across_chains<T: Target + Sync>(
 #[allow(clippy::too_many_arguments)]
 fn refresh_steps_across_chains<T: Target + Sync>(
     target: &T,
-    transform: &V06Transform,
+    funnels: &[SubspaceFunnel],
     states: &mut [PooledChainState],
     metric: &LowRankDiagMetric,
     scale_ratio: f64,
@@ -833,7 +774,7 @@ fn refresh_steps_across_chains<T: Target + Sync>(
 ) {
     let run_one = |_k: usize, st: &mut PooledChainState| {
         let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
-        let mut eval = V06TargetEval::new(&guard, transform);
+        let mut eval = V06TargetEval::new(&guard, funnels);
         let _ = adjust_step_size_after_metric_update(
             st,
             &mut eval,
@@ -855,48 +796,128 @@ fn refresh_steps_across_chains<T: Target + Sync>(
     clamp_pooled_step_sizes_after_refresh(states);
 }
 
+/// Look for a funnel in the draws of the last window. If there is one, append the change of
+/// coordinates that flattens it to `funnels`, move the chains there and re-equilibrate them
+/// for [`FUNNEL_REEQUIL_STEPS`] transitions under a unit metric, which is the scale of the new
+/// coordinates. Returns the `(transitions, evals)` per chain, or `None` if nothing changed.
+///
+/// Costs no evaluations unless a funnel is found.
 #[allow(clippy::too_many_arguments)]
-fn map_chains_into_transform<T: Target + Sync>(
+fn flatten_funnel<T: Target + Sync>(
     target: &T,
-    transform: &V06Transform,
+    funnels: &mut Vec<SubspaceFunnel>,
+    states: &mut [PooledChainState],
+    metric: &mut LowRankDiagMetric,
+    start_step: usize,
+    seed: u64,
+    config: &NutsConfig,
+    budget: &EvalBudget,
+    stop: u64,
+    per_chain_allowance: u64,
+    deadline: Option<Deadline>,
+    parallel: bool,
+) -> Option<Vec<(usize, u64)>> {
+    let histories: Vec<_> = states
+        .iter()
+        .map(PooledChainState::adapter_histories)
+        .collect();
+    let found = SubspaceFunnel::fit(&histories);
+    if found.is_empty() {
+        return None;
+    }
+    let known = funnels.len();
+    funnels.extend(found);
+    if !map_chains_into_funnels(
+        target, funnels, known, states, budget, stop, deadline, parallel,
+    ) {
+        funnels.truncate(known);
+        return None;
+    }
+    *metric = LowRankDiagMetric::diagonal(&vec![1.0; metric.dim()]);
+    for st in states.iter_mut() {
+        st.clear_late_divergences();
+    }
+    refresh_steps_across_chains(
+        target,
+        funnels,
+        states,
+        metric,
+        1.0,
+        true,
+        seed,
+        10 + funnels.len() as u64,
+        config,
+        budget,
+        stop,
+        deadline,
+        parallel,
+    );
+    let mut config = config.clone();
+    config.max_tree_depth = 7;
+    let end = start_step + FUNNEL_REEQUIL_STEPS;
+    Some(run_window_across_chains(
+        target,
+        funnels,
+        states,
+        metric,
+        start_step,
+        end,
+        start_step + 30,
+        end,
+        start_step + 20,
+        mix(seed, 205, funnels.len() as u64),
+        &config,
+        budget,
+        stop,
+        per_chain_allowance,
+        deadline,
+        parallel,
+    ))
+}
+
+/// Move all chains from the coordinates of the first `known` of `funnels` to those of all of
+/// them. Either every chain moves or none does (then `false`).
+#[allow(clippy::too_many_arguments)]
+fn map_chains_into_funnels<T: Target + Sync>(
+    target: &T,
+    funnels: &[SubspaceFunnel],
+    known: usize,
     states: &mut [PooledChainState],
     budget: &EvalBudget,
     stop: u64,
     deadline: Option<Deadline>,
     parallel: bool,
 ) -> bool {
-    // Strictly transactional (Astra P0.5): evaluate ALL remapped chains into a temporary
-    // buffer first, and ONLY commit if every chain succeeds.
     let eval_one = |k: usize| -> Option<(Vec<f64>, f64, Vec<f64>)> {
-        let w = transform.inverse(&states[k].theta);
-        if !w.iter().all(|v| v.is_finite()) {
-            return None;
-        }
+        let w = funnels[known..]
+            .iter()
+            .fold(states[k].theta.clone(), |z, f| f.inverse(&z));
         let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
-        let mut eval = V06TargetEval::new(&guard, transform);
+        let mut eval = V06TargetEval::new(&guard, funnels);
         let mut gw = vec![0.0_f64; w.len()];
-        if let Ok(EvalOutcome::Finite(lp_w)) = eval.log_density_grad(&w, &mut gw)
-            && lp_w.is_finite()
-            && gw.iter().all(|v| v.is_finite())
-        {
-            Some((w, lp_w, gw))
-        } else {
-            None
+        match eval.log_density_grad(&w, &mut gw) {
+            Ok(EvalOutcome::Finite(lp_w)) => Some((w, lp_w, gw)),
+            _ => None,
         }
     };
-    let mapped: Vec<Option<(Vec<f64>, f64, Vec<f64>)>> = if parallel {
-        par_map(states.len(), eval_one)
+    let mapped: Option<Vec<_>> = if parallel {
+        par_map(states.len(), eval_one).into_iter().collect()
     } else {
         (0..states.len()).map(eval_one).collect()
     };
-    if mapped.iter().any(Option::is_none) {
-        return false;
-    }
-    for (st, entry) in states.iter_mut().zip(mapped) {
-        let (w, lp_w, gw) = entry.expect("checked all Some");
+    let Some(mapped) = mapped else { return false };
+    for (st, (w, lp_w, gw)) in states.iter_mut().zip(mapped) {
         st.set_state_after_reparam(w, lp_w, gw);
     }
     true
+}
+
+/// Whether divergences in a window with `stats = (transitions, evals)` per chain are frequent
+/// enough to call the target rough (`v06_divergences_escalate`). A single stray one is not.
+fn divergences_escalate(divergences: u64, stats: &[(usize, u64)]) -> bool {
+    let transitions: u64 = stats.iter().map(|&(steps, _)| steps as u64).sum();
+    let clip = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+    v06_divergences_escalate(clip(divergences), clip(transitions)) == 1
 }
 
 /// Execute Layer-1 Black-Box Adaptive-WALNUTS given surviving Phase-0 basins.
@@ -1042,16 +1063,12 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         ..NutsConfig::default()
     };
 
-    let mut transform = V06Transform::Identity;
+    let mut funnels: Vec<SubspaceFunnel> = Vec::new();
     let mut metric = if let Some(sc) = explorer_scales {
-        let diag_var: Vec<f64> = sc.iter().map(|&s| (s * s).clamp(1e-4, 1e4)).collect();
+        let diag_var: Vec<f64> = sc.iter().map(|&s| s * s).collect();
         LowRankDiagMetric::diagonal(&diag_var)
     } else if let Some(b0) = basins.first() {
-        let diag_var: Vec<f64> = b0
-            .diag_scale
-            .iter()
-            .map(|&s| (s * s).clamp(1e-4, 1e4))
-            .collect();
+        let diag_var: Vec<f64> = b0.diag_scale.iter().map(|&s| s * s).collect();
         LowRankDiagMetric::diagonal(&diag_var)
     } else {
         LowRankDiagMetric::diagonal(&vec![1.0; d])
@@ -1060,7 +1077,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
     let init_results: Vec<Result<PooledChainState, String>> = {
         let init_one = |k: usize| -> Result<PooledChainState, String> {
             let guard = BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
-            let mut eval = V06TargetEval::new(&guard, &transform);
+            let mut eval = V06TargetEval::new(&guard, &[]);
             let cand: &[f64] = &init_starts[k];
             let fallback_zero = vec![0.0; d];
             let cands: [&[f64]; 2] = [cand, &fallback_zero];
@@ -1119,9 +1136,9 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         } else {
             warm_stop.saturating_sub(budget.used()) / (c as u64 * 4).max(1)
         };
-        let _ = run_window_across_chains(
+        let cost = run_window_across_chains(
             target,
-            &transform,
+            &funnels,
             &mut states,
             &metric,
             0,
@@ -1138,9 +1155,10 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
             parallel,
         );
         step_cursor = s0;
+        trace::stage(cfg.trace.as_ref(), "stage0", &states, &metric, &cost);
 
         let old_ld = metric.log_det_inv_mass();
-        let new_metric = fit_v06_metric(&states, d, false, 0, true, false);
+        let new_metric = fit_v06_metric(&states, &metric, false, 0, true, false);
         let scale = metric_scale_ratio(old_ld, new_metric.log_det_inv_mass(), d);
         metric = new_metric;
         for st in &mut states {
@@ -1148,7 +1166,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         }
         refresh_steps_across_chains(
             target,
-            &transform,
+            &funnels,
             &mut states,
             &metric,
             scale,
@@ -1166,7 +1184,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
     // ------------------------------------------------------------------------
     // Stage 1 (`s0..s1`, max_tree_depth = 7):
     //   - Entropy-adjusted ELBO dead-trap chain rescue
-    //   - Black-box funnel check (axis-aligned MultiParentFunnel OR rotation-equivariant SubspaceFunnel)
+    //   - Black-box funnel check (`SubspaceFunnel`)
     //   - First Dense / high-rank BdLr Fisher metric install
     // ------------------------------------------------------------------------
     if s1 > step_cursor && !warm_deadline.is_some_and(|dl| dl.passed()) {
@@ -1177,9 +1195,9 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         } else {
             warm_stop.saturating_sub(budget.used()) / (c as u64 * 3).max(1)
         };
-        let _ = run_window_across_chains(
+        let cost = run_window_across_chains(
             target,
-            &transform,
+            &funnels,
             &mut states,
             &metric,
             step_cursor,
@@ -1196,11 +1214,12 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
             parallel,
         );
         step_cursor = s1;
+        trace::stage(cfg.trace.as_ref(), "stage1", &states, &metric, &cost);
 
         let rplan = entropy_adjusted_rescue_plan(&states, &metric, warm_seed, 1);
         n_rescues += execute_rescue_plan(
             target,
-            &transform,
+            &funnels,
             &mut states,
             &rplan,
             budget,
@@ -1209,97 +1228,24 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
             parallel,
         );
 
-        // Black-box funnel non-centering (strictly warmup-only, zero extra target evals!).
-        if cfg.enable_funnel {
-            let (pos_hist, grad_hist) = collect_pooled_histories(&states, 1024);
-            let axis_cand = MultiParentFunnel::fit_from_pooled(&pos_hist, &grad_hist, d);
-            let candidate = if !axis_cand.is_identity() {
-                Some(V06Transform::AxisFunnel(axis_cand))
-            } else {
-                let sub_cand = SubspaceFunnel::fit_from_pooled(&pos_hist, &grad_hist, d);
-                if !sub_cand.is_identity() {
-                    Some(V06Transform::Subspace(sub_cand))
-                } else {
-                    None
-                }
-            };
-
-            if let Some(cand_tf) = candidate {
-                let all_inv_ok = states
-                    .iter()
-                    .all(|st| cand_tf.inverse(&st.theta).iter().all(|v| v.is_finite()));
-                if all_inv_ok
-                    && map_chains_into_transform(
-                        target,
-                        &cand_tf,
-                        &mut states,
-                        budget,
-                        warm_stop,
-                        warm_deadline,
-                        parallel,
-                    )
-                {
-                    match &cand_tf {
-                        V06Transform::AxisFunnel(f) => {
-                            diag.funnel_children = f.n_children();
-                            diag.funnel_two_parent_children = f.n_two_parent_children();
-                            diag.notes.push(format!(
-                                "Black-box MultiParentFunnel active: {} children ({} two-parent)",
-                                diag.funnel_children, diag.funnel_two_parent_children
-                            ));
-                        }
-                        V06Transform::Subspace(s) => {
-                            diag.funnel_children = s.child_rank();
-                            diag.subspace_funnel_active = true;
-                            diag.notes.push(format!(
-                                "Black-box SubspaceFunnel active: child_rank={} val_r2={:.3}",
-                                s.child_rank(),
-                                s.val_r2
-                            ));
-                        }
-                        V06Transform::Identity => {}
-                    }
-                    transform = cand_tf;
-                    metric = LowRankDiagMetric::diagonal(&vec![1.0; d]);
-                    refresh_steps_across_chains(
-                        target,
-                        &transform,
-                        &mut states,
-                        &metric,
-                        1.0,
-                        true,
-                        warm_seed,
-                        2,
-                        &base_cfg,
-                        budget,
-                        warm_stop,
-                        warm_deadline,
-                        parallel,
-                    );
-                    let reeq_end = step_cursor + FUNNEL_REEQUIL_STEPS;
-                    let mut cfg_rq = base_cfg.clone();
-                    cfg_rq.max_tree_depth = 7;
-                    let _ = run_window_across_chains(
-                        target,
-                        &transform,
-                        &mut states,
-                        &metric,
-                        step_cursor,
-                        reeq_end,
-                        step_cursor + 30,
-                        reeq_end,
-                        step_cursor + 20,
-                        mix(cfg.seed, 205, 0),
-                        &cfg_rq,
-                        budget,
-                        warm_stop,
-                        allow1,
-                        warm_deadline,
-                        parallel,
-                    );
-                    step_cursor = reeq_end;
-                }
-            }
+        if cfg.enable_funnel
+            && flatten_funnel(
+                target,
+                &mut funnels,
+                &mut states,
+                &mut metric,
+                step_cursor,
+                warm_seed,
+                &base_cfg,
+                budget,
+                warm_stop,
+                allow1,
+                warm_deadline,
+                parallel,
+            )
+            .is_some()
+        {
+            step_cursor += FUNNEL_REEQUIL_STEPS;
         }
 
         let old_ld = metric.log_det_inv_mass();
@@ -1308,7 +1254,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         let s1_divs: u64 = states.iter().map(|s| s.late_warmup_divergences).sum();
         let new_metric = fit_v06_metric(
             &states,
-            d,
+            &metric,
             cfg.allow_dense_metric,
             cfg.max_dense_dim,
             false,
@@ -1325,7 +1271,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         }
         refresh_steps_across_chains(
             target,
-            &transform,
+            &funnels,
             &mut states,
             &metric,
             scale,
@@ -1348,7 +1294,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
     // ------------------------------------------------------------------------
     let stage2_len = s2.saturating_sub(s1);
     let stage2_end = step_cursor + stage2_len;
-    let mut stage2_had_divs = false;
+    let mut stage2_rough = false;
     if stage2_len > 0 && !warm_deadline.is_some_and(|dl| dl.passed()) {
         let mut cfg2 = base_cfg.clone();
         cfg2.max_tree_depth = if uncapped { 9 } else { 8 };
@@ -1359,7 +1305,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         };
         let s2_stats = run_window_across_chains(
             target,
-            &transform,
+            &funnels,
             &mut states,
             &metric,
             step_cursor,
@@ -1376,6 +1322,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
             parallel,
         );
         step_cursor = stage2_end;
+        trace::stage(cfg.trace.as_ref(), "stage2", &states, &metric, &s2_stats);
 
         let mut total_s2_steps = 0_usize;
         let mut total_s2_evals = 0_u64;
@@ -1392,7 +1339,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         let rplan2 = entropy_adjusted_rescue_plan(&states, &metric, warm_seed, 2);
         n_rescues += execute_rescue_plan(
             target,
-            &transform,
+            &funnels,
             &mut states,
             &rplan2,
             budget,
@@ -1401,14 +1348,38 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
             parallel,
         );
 
+        // Stage 1 can be too short to resolve a funnel that Stage 2 shows. If so, what matters
+        // is how rough the target still is in the new coordinates.
+        let flattened = cfg
+            .enable_funnel
+            .then(|| {
+                flatten_funnel(
+                    target,
+                    &mut funnels,
+                    &mut states,
+                    &mut metric,
+                    step_cursor,
+                    warm_seed,
+                    &base_cfg,
+                    budget,
+                    warm_stop,
+                    allow2,
+                    warm_deadline,
+                    parallel,
+                )
+            })
+            .flatten();
+        if flattened.is_some() {
+            step_cursor += FUNNEL_REEQUIL_STEPS;
+        }
         let stage2_divs: u64 = states.iter().map(|s| s.late_warmup_divergences).sum();
-        stage2_had_divs = stage2_divs > 0;
+        stage2_rough = divergences_escalate(stage2_divs, flattened.as_ref().unwrap_or(&s2_stats));
         let high_d_stiff_funnel = d > 100 && (avg_s2_cost > 120.0 || stage2_divs >= 6);
-        if d <= 64 && stage2_divs > 0 {
+        if d <= 64 && stage2_rough {
             base_cfg.target_accept = 0.88;
-        } else if d <= 100 && stage2_divs > 0 {
+        } else if d <= 100 && stage2_rough {
             base_cfg.target_accept = if stage2_divs >= 8 { 0.88 } else { 0.85 };
-        } else if stage2_divs > 0 && !high_d_stiff_funnel {
+        } else if stage2_rough && !high_d_stiff_funnel {
             base_cfg.target_accept = 0.85;
         }
 
@@ -1417,7 +1388,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         let old_rank = metric.rank();
         let final_metric = fit_v06_metric(
             &states,
-            d,
+            &metric,
             cfg.allow_dense_metric,
             cfg.max_dense_dim,
             false,
@@ -1434,7 +1405,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         }
         refresh_steps_across_chains(
             target,
-            &transform,
+            &funnels,
             &mut states,
             &metric,
             scale,
@@ -1457,7 +1428,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
             for st in &mut states {
                 st.reset_dual_averaging_for_target_accept(st.eps, base_cfg.target_accept);
             }
-        } else if stage2_divs > 0 {
+        } else if stage2_rough {
             for st in &mut states {
                 st.reset_dual_averaging_for_target_accept(st.eps, base_cfg.target_accept);
             }
@@ -1480,7 +1451,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
     };
     let s3_stats = run_window_across_chains(
         target,
-        &transform,
+        &funnels,
         &mut states,
         &metric,
         step_cursor,
@@ -1496,6 +1467,8 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         warm_deadline,
         parallel,
     );
+
+    trace::stage(cfg.trace.as_ref(), "stage3", &states, &metric, &s3_stats);
 
     let mut fastest_cost = f64::INFINITY;
     let mut slowest_cost = 0.0_f64;
@@ -1528,8 +1501,13 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
     } else {
         1.60
     };
-    let need_strong_walnuts =
-        late_divs > 0 || stage2_had_divs || uneven_depth || base_cfg.enable_walnuts_microstep;
+    // Stage 3 ran the kernel that production runs, so only roughness seen there calls for the
+    // tight energy tolerance. Stage 2 still had a provisional metric and step size: if it was
+    // rough, keep the deeper halving cap in reserve, which costs nothing while it is not used.
+    let production_rough = divergences_escalate(late_divs, &s3_stats)
+        || uneven_depth
+        || base_cfg.enable_walnuts_microstep;
+    let need_strong_walnuts = production_rough || stage2_rough;
     let requested_cap: u32 = if !need_strong_walnuts {
         3
     } else if d <= 100 {
@@ -1555,7 +1533,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
     prod_cfg.walnuts_always_in_production = halving_cap > 0;
     prod_cfg.walnuts_randomized = true;
     prod_cfg.walnuts_max_halvings = halving_cap as u8;
-    prod_cfg.walnuts_delta_h = if !need_strong_walnuts {
+    prod_cfg.walnuts_delta_h = if !production_rough {
         (base_dh + 0.55).min(1.75)
     } else {
         base_dh
@@ -1579,6 +1557,15 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         .map(PooledChainState::final_step_size)
         .sum::<f64>()
         / (c as f64);
+
+    if !funnels.is_empty() {
+        let ranks: Vec<usize> = funnels.iter().map(SubspaceFunnel::n_children).collect();
+        diag.funnel_children = ranks.iter().sum();
+        diag.subspace_funnel_active = true;
+        diag.notes.push(format!(
+            "Black-box SubspaceFunnel active: child ranks {ranks:?}"
+        ));
+    }
 
     // ------------------------------------------------------------------------
     // Frozen Production Sampling (strictly pi-invariant, zero adaptation!)
@@ -1608,7 +1595,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         )| {
             let guard =
                 BudgetedTarget::new(target, budget, u64::MAX, per_chain_prod_allowance, deadline);
-            let mut eval = V06TargetEval::new(&guard, &transform);
+            let mut eval = V06TargetEval::new(&guard, &funnels);
             let res = run_pooled_production_until(
                 pair.0,
                 &mut eval,
@@ -1660,14 +1647,10 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         let got = ch.draws.len() / d;
         min_len = min_len.min(got);
         let mut chain_draws = Vec::with_capacity(got);
-        let mut theta_buf = vec![0.0_f64; d];
+        let mut points = vec![vec![0.0_f64; d]; funnels.len()];
         for w in ch.draws.chunks_exact(d) {
-            if transform.is_identity() {
-                chain_draws.push(w.to_vec());
-            } else {
-                let _ = transform.forward_into(w, &mut theta_buf);
-                chain_draws.push(theta_buf.clone());
-            }
+            let _ = unflatten(&funnels, w, &mut points);
+            chain_draws.push(points.first().map_or(w, Vec::as_slice).to_vec());
         }
         chains.push(chain_draws);
     }
@@ -1718,6 +1701,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cascade::v06::subspace_funnel::FunnelBlock;
 
     struct IsoGauss2;
     impl Target for IsoGauss2 {
@@ -1735,10 +1719,9 @@ mod tests {
     }
 
     #[test]
-    fn adversarial_map_chains_into_transform_is_transactional_on_budget_exhaustion() {
+    fn mapping_chains_into_a_funnel_is_all_or_nothing() {
         let target = IsoGauss2;
         let orig_thetas = [vec![1.0, -2.0], vec![-0.5, 3.0], vec![2.5, 0.25]];
-        let id_tf = V06Transform::Identity;
         let cfg = NutsConfig::default();
         let init_budget = EvalBudget::new(u64::MAX);
         let mut states: Vec<PooledChainState> = orig_thetas
@@ -1746,7 +1729,7 @@ mod tests {
             .enumerate()
             .map(|(k, q)| {
                 let guard = BudgetedTarget::new(&target, &init_budget, u64::MAX, u64::MAX, None);
-                let mut eval = V06TargetEval::new(&guard, &id_tf);
+                let mut eval = V06TargetEval::new(&guard, &[]);
                 init_pooled_chain(&mut eval, 2, k as u32, 42 + k as u64, &cfg, &[q.as_slice()])
                     .expect("init ok")
             })
@@ -1758,13 +1741,74 @@ mod tests {
 
         // Budget allows only 1 of 3 chains to remap; transaction MUST roll back completely.
         let budget = EvalBudget::new(1);
-        let tf = V06Transform::Identity;
-        let ok = map_chains_into_transform(&target, &tf, &mut states, &budget, 1, None, false);
+        let ok = map_chains_into_funnels(
+            &target,
+            &two_funnels(),
+            0,
+            &mut states,
+            &budget,
+            1,
+            None,
+            false,
+        );
         assert!(!ok);
         for (st, (orig_t, orig_lp, orig_g)) in states.iter().zip(before.iter()) {
             assert_eq!(&st.theta, orig_t);
             assert_eq!(st.lp, *orig_lp);
             assert_eq!(&st.grad, orig_g);
         }
+    }
+
+    fn two_funnels() -> [SubspaceFunnel; 2] {
+        let block = FunnelBlock {
+            driver: vec![0.6, 0.8],
+            slope: 0.7,
+            intercept: 0.2,
+            children: vec![vec![-0.8, 0.6]],
+        };
+        [
+            SubspaceFunnel::new(vec![0.5, -1.0], vec![2.0, 0.0, 0.3, 0.7], block.clone()),
+            SubspaceFunnel::new(vec![-0.2, 0.1], vec![0.4, 0.0, -0.6, 1.5], block),
+        ]
+        .map(|f| f.expect("orthonormal"))
+    }
+
+    #[test]
+    fn composed_funnels_give_the_density_and_gradient_of_the_composition() {
+        let target = IsoGauss2;
+        let funnels = two_funnels();
+        let w = [0.3, -0.9];
+        let (mut mid, mut z) = (vec![0.0; 2], vec![0.0; 2]);
+        let log_det = funnels[1].forward_into(&w, &mut mid) + funnels[0].forward_into(&mid, &mut z);
+
+        let mut eval = V06TargetEval::new(&target, &funnels);
+        let mut grad = [0.0; 2];
+        let value = |out| match out {
+            Ok(EvalOutcome::Finite(v)) => v,
+            other => panic!("{other:?}"),
+        };
+        let lp = value(eval.log_density_grad(&w, &mut grad));
+        assert!((lp - (target.log_density(&z) + log_det)).abs() < 1e-12);
+        for j in 0..2 {
+            let h = 1e-6;
+            let mut at = |sign: f64| {
+                let mut w = w;
+                w[j] += sign * h;
+                value(eval.log_density(&w))
+            };
+            let numeric = (at(1.0) - at(-1.0)) / (2.0 * h);
+            assert!((grad[j] - numeric).abs() < 1e-7, "{} vs {numeric}", grad[j]);
+        }
+    }
+
+    #[test]
+    fn one_stray_divergence_does_not_call_for_the_rough_policy() {
+        let stats = [(60, 900); 4];
+        assert!(!divergences_escalate(0, &stats));
+        assert!(!divergences_escalate(1, &stats));
+        assert!(!divergences_escalate(2, &stats));
+        assert!(divergences_escalate(3, &stats));
+        assert!(divergences_escalate(1, &[(25, 300); 4]));
+        assert!(divergences_escalate(u64::MAX, &stats));
     }
 }

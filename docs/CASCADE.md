@@ -62,9 +62,19 @@ Cascade v0.6 enforces an explicit contract boundary between sample generation an
 
 When a Stan program (`.stan`) or pre-dumped `stanc3 --debug-mir` + data JSON is available, `ModelGraph::from_stan_mir` automatically runs strictly sound structural passes before falling back seamlessly to Layer-1 black-box inference:
 
-- **Pass 0 (Affine peeling):** peels leading `u = A * z + b` transforms to restore axis-aligned sparsity.
+- **Pass 0 (Affine peeling):** peels leading `u = A * z + b` transforms, and compositions of them, to restore axis-aligned sparsity.
 - **Pass 1 (Structural hierarchical non-centering):** extracts exact lower-triangular scale-location DAG bijections (including Regularized Horseshoe and chained bivariate Cholesky blocks) with exact analytical VJP pullbacks.
 - **Pass 2 (Certified conditional-Gaussian Schur collapse):** requires zero opaque leaves (Astra §2.1), verified by `numenomics-kernels`'s Anneal-proved checkers, and evaluates diagonal conditional precision via exact unit-step gradient secant (`ExactSecant`) + setup-verified symbolic diagonal precisions (`SymbolicDiagPrec`) at 2 metered gradient evaluations per reduced step and 1 per exact lift.
+
+A target that adds an expression the lifter cannot read keeps the structure of all its other terms: only that term becomes an opaque leaf.
+
+### Layer-1 black-box funnels
+
+Without a model, `v06::subspace_funnel` looks for funnels in the warmup draws and their gradients. A direction that is Gaussian given the others, with scale `exp(phi)`, satisfies `exp(-phi) (a.x + c) + exp(phi) (s.b) = 0` at every draw, in any affine frame. For a given `phi` this is a canonical correlation problem, and `phi` is fitted to bring the first correlation closest to one. A funnel is undone only if that narrows the range of scales at least twofold on draws the fit has not seen. `enable_funnel = false` switches it off.
+
+### Tracing a run
+
+`numenomics-worker --trace DIR` (or `NUMENOMICS_V06_TRACE=DIR`) writes the warmup draws, gradients and routing decisions of a run to `DIR`. It does not change the run.
 
 ### Running Cascade v0.5 (addressable legacy release)
 

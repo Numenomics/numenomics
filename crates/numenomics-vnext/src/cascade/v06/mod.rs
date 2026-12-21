@@ -28,11 +28,11 @@
 //!     estimation with replicate MCSE (`v06_output_contract_allows_rqmc(1) == 1`).
 
 pub mod adaptive_walnuts;
-pub mod funnel;
 pub mod integral_estimate;
 pub mod schur;
 pub mod scout;
 pub mod subspace_funnel;
+pub mod trace;
 pub mod whitebox;
 
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -58,7 +58,6 @@ use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target};
 
-pub use funnel::{FunnelNode, FunnelPulledTarget, FunnelTargetEvaluator, MultiParentFunnel};
 pub use integral_estimate::{
     FactorizedLeafLift, IntegralEstimateSummary as V06IntegralEstimateSummary, LeafBlockCandidates,
     eval_factorized_leaf_lift,
@@ -69,7 +68,8 @@ pub use schur::{
 pub use scout::{
     DEAD_TRAP_ELBO_GAP_NATS, DiscoveredBasin, ScoutConfig as V06ScoutConfig, ScoutReport,
 };
-pub use subspace_funnel::{SubspaceFunnel, SubspaceFunnelEvaluator};
+pub use subspace_funnel::{FunnelBlock, SubspaceFunnel};
+pub use trace::{Trace, TraceSink};
 pub use whitebox::StructuralPulledTarget as V06StructuralPulledTarget;
 
 /// Caller-facing statistical output contract (Astra soundness guardrail).
@@ -117,7 +117,8 @@ pub struct V06RunConfig {
     pub parallel_chains: bool,
     /// Output contract (`IndependentBatch` default).
     pub output_contract: OutputContract,
-    /// Enable black-box multi-parent funnel non-centering during warmup.
+    /// Look for funnels in the warmup draws and sample in coordinates that flatten them
+    /// ([`SubspaceFunnel`]).
     pub enable_funnel: bool,
     /// Enable regularized dense Fisher SPD metric for `d <= max_dense_dim` when `n >= 8 * d`.
     pub allow_dense_metric: bool,
@@ -135,6 +136,8 @@ pub struct V06RunConfig {
     pub enable_whitebox_schur: bool,
     /// Maximum CPR HVP colors admitted for metered BridgeStan Schur collapse (`1` = diagonal only).
     pub max_schur_hvp_colors: usize,
+    /// Report scouting, routing and warmup internals to a sink (see [`trace`]).
+    pub trace: Option<Trace>,
 }
 
 impl Default for V06RunConfig {
@@ -148,7 +151,7 @@ impl Default for V06RunConfig {
             seed: 0,
             parallel_chains: true,
             output_contract: OutputContract::IndependentBatch,
-            enable_funnel: false,
+            enable_funnel: true,
             allow_dense_metric: true,
             max_dense_dim: 100,
             use_omelyan_mn2: false,
@@ -157,6 +160,7 @@ impl Default for V06RunConfig {
             enable_whitebox_funnel: true,
             enable_whitebox_schur: true,
             max_schur_hvp_colors: 1,
+            trace: None,
         }
     }
 }
@@ -201,11 +205,11 @@ pub struct V06Diagnostics {
     pub n_warmup_rescues: usize,
     /// Constant-Hessian fast path triggered.
     pub constant_hessian: bool,
-    /// Black-box funnel transformed child count (axis-aligned or rotation-equivariant subspace rank).
+    /// Number of child directions that the black-box [`SubspaceFunnel`] rescales.
     pub funnel_children: usize,
     /// Funnel children with 2 active scale parents (axis-aligned mode).
     pub funnel_two_parent_children: usize,
-    /// True if rotation-equivariant subspace funnel is active.
+    /// True if a black-box [`SubspaceFunnel`] is active.
     pub subspace_funnel_active: bool,
     /// Number of warmup-only typical-set basin explorers run (0 when smooth/unimodal).
     pub n_basin_explorers: usize,
@@ -485,6 +489,28 @@ fn run_v06_core<T: Target + Sync>(
         None if clean_equal_mass_multimodal => V06Kernel::MultiChartBridge,
         None => V06Kernel::AdaptiveWalnuts,
     };
+
+    trace::event(cfg.trace.as_ref(), "scout", || {
+        serde_json::json!({
+            "evals": scout.evals_used,
+            "raw_clusters": scout.n_raw_clusters,
+            "pruned_traps": scout.n_pruned_traps,
+            "multimodal": scout.multimodal,
+            "barrier_nats": scout.barrier_nats,
+            "constant_hessian": scout.constant_hessian,
+            "exhausted": scout_exhausted,
+            "kernel": selected,
+            "basins": scout.basins.iter().map(|b| serde_json::json!({
+                "mode_lp": b.mode_lp,
+                "elbo": b.elbo,
+                "weight": b.weight,
+                "hits": b.hit_count,
+                "converged": b.converged,
+                "scale_min": b.diag_scale.iter().copied().fold(f64::INFINITY, f64::min),
+                "scale_max": b.diag_scale.iter().copied().fold(0.0, f64::max),
+            })).collect::<Vec<_>>(),
+        })
+    });
 
     if matches!(selected, V06Kernel::RowMhmc | V06Kernel::MultiChartBridge) {
         let rem_evals = if budget_cap == u64::MAX {

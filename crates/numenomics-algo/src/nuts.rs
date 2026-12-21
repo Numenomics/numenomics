@@ -540,9 +540,8 @@ impl PairedMetricAdapter {
     }
 
     /// Update diagonal inverse mass matrix `M^{-1}` in-place via Fisher geometric mean
-    /// (`sqrt(v_z / v_g)`), shrinking in log-space (`w = n / (n + 5)` toward `0`, regularizing
-    /// `v_z, v_g` toward `1.0`), clamping `log(m_j^{-1}) in [-ln(10^3), +ln(10^3)]`, and retaining
-    /// `inv_mass[j]` on any failure.
+    /// (`sqrt(v_z / v_g)`), shrinking in log-space with weight `5 / (n + 5)` toward the incumbent
+    /// `inv_mass[j]`, which is also retained on any failure.
     ///
     /// When `>= 16` samples are retained in the current window history, per-coordinate MAD/Huber
     /// winsorization (`median +/- 4.5 * 1.4826 * MAD`) protects against heavy-tail / funnel spikes.
@@ -561,6 +560,27 @@ impl PairedMetricAdapter {
     }
 }
 
+/// Smallest and largest inverse mass kept by a diagonal metric. These only guard against
+/// overflow: a tighter absolute bound would make adaptation depend on the units of a parameter
+/// (a coefficient with posterior sd `1e-3` has variance `1e-6`).
+const INV_MASS_MIN: f64 = 1e-18;
+const INV_MASS_MAX: f64 = 1e18;
+
+/// Fisher geometric mean `sqrt(v_z / v_g)` shrunk in log space toward `incumbent` with weight
+/// `1 - w`. Rescaling a coordinate rescales `incumbent`, `v_z` and `1 / v_g` alike, so the
+/// result rescales with them.
+fn shrink_inv_mass(incumbent: f64, v_z: f64, v_g: f64, w: f64) -> f64 {
+    let prior = if incumbent.is_finite() && incumbent > 0.0 {
+        incumbent
+    } else {
+        1.0
+    };
+    let log_fit = 0.5 * (v_z.ln() - v_g.ln());
+    (w * log_fit + (1.0 - w) * prior.ln())
+        .exp()
+        .clamp(INV_MASS_MIN, INV_MASS_MAX)
+}
+
 /// Shared Fisher geometric-mean diagonal inverse-mass estimator operating on Welford
 /// accumulators plus retained paired `(pos_hist, grad_hist)` samples.
 #[allow(clippy::cast_precision_loss)]
@@ -574,7 +594,6 @@ fn write_fisher_inv_mass_from_parts(
     if pos.n < 2 {
         return;
     }
-    let max_log = 1_000.0_f64.ln();
     let n_hist = pos_hist.len().min(grad_hist.len());
     let dim = inv_mass.len();
 
@@ -653,13 +672,7 @@ fn write_fisher_inv_mass_from_parts(
             };
 
             if v_z.is_finite() && v_z > 0.0 && v_g.is_finite() && v_g > 0.0 {
-                let log_var_pos = w * v_z.ln();
-                let log_var_score = w * v_g.ln();
-                let log_inv_m = (0.5 * (log_var_pos - log_var_score)).clamp(-max_log, max_log);
-                let val = log_inv_m.exp();
-                if val.is_finite() && val > 0.0 {
-                    *slot = val;
-                }
+                *slot = shrink_inv_mass(*slot, v_z, v_g, w);
             }
         }
         return;
@@ -669,13 +682,7 @@ fn write_fisher_inv_mass_from_parts(
         let v_z = pos.m2[j] / welford_denom;
         let v_g = score.m2[j] / welford_denom;
         if v_z.is_finite() && v_z > 0.0 && v_g.is_finite() && v_g > 0.0 {
-            let log_var_pos = w * v_z.ln();
-            let log_var_score = w * v_g.ln();
-            let log_inv_m = (0.5 * (log_var_pos - log_var_score)).clamp(-max_log, max_log);
-            let val = log_inv_m.exp();
-            if val.is_finite() && val > 0.0 {
-                *slot = val;
-            }
+            *slot = shrink_inv_mass(*slot, v_z, v_g, w);
         }
     }
 }
@@ -1210,7 +1217,7 @@ impl LowRankDiagMetric {
         let mut sqrt_mass = Vec::with_capacity(inv_mass_diag.len());
         for &v in inv_mass_diag {
             let safe = if v.is_finite() && v > 0.0 {
-                v.clamp(1e-9, 1e9)
+                v.clamp(INV_MASS_MIN, INV_MASS_MAX)
             } else {
                 1.0
             };
@@ -1441,7 +1448,7 @@ impl LowRankDiagMetric {
             .zip(inv_mass_diag.iter())
         {
             let safe = if v.is_finite() && v > 0.0 {
-                v.clamp(1e-9, 1e9)
+                v.clamp(INV_MASS_MIN, INV_MASS_MAX)
             } else {
                 1.0
             };
@@ -7487,14 +7494,16 @@ pub fn apply_chain_rescue<E: GradEvaluator>(
 }
 
 /// Compute the Fisher geometric-mean diagonal inverse mass matrix directly from paired
-/// `(positions, grads)` slices using [`WelfordDiag`] and [`write_fisher_inv_mass_from_parts`].
+/// `(positions, grads)` slices using [`WelfordDiag`] and [`write_fisher_inv_mass_from_parts`],
+/// shrinking toward the `incumbent` inverse mass (`5` pseudo-observations).
 #[must_use]
 pub fn fit_fisher_diagonal_from_history(
     positions: &[Vec<f64>],
     grads: &[Vec<f64>],
-    dim: usize,
+    incumbent: &[f64],
 ) -> Vec<f64> {
-    let mut inv_mass = vec![1.0_f64; dim];
+    let mut inv_mass = incumbent.to_vec();
+    let dim = inv_mass.len();
     if dim == 0 {
         return inv_mass;
     }
@@ -10806,6 +10815,35 @@ mod tests {
     }
 
     #[test]
+    fn fisher_diagonal_follows_the_units_of_the_parameters() {
+        // One coordinate with an sd of 1e-3 (a well-identified coefficient) and one of 1e5.
+        // Clamped or shrunk toward 1, the first used to come out 1000 times too large.
+        let mut rng = Substream::new(11, PhaseDomain::Pilot, 0, 0);
+        let base: Vec<[f64; 2]> = (0..40)
+            .map(|_| [rng.normal_f64(), rng.normal_f64()])
+            .collect();
+        let fit = |unit: [f64; 2]| {
+            let pos: Vec<Vec<f64>> = base
+                .iter()
+                .map(|z| vec![z[0] * unit[0], z[1] * unit[1]])
+                .collect();
+            let grad: Vec<Vec<f64>> = base
+                .iter()
+                .map(|z| vec![-z[0] / unit[0], -z[1] / unit[1]])
+                .collect();
+            let incumbent = [2.0 * unit[0].powi(2), 0.5 * unit[1].powi(2)];
+            fit_fisher_diagonal_from_history(&pos, &grad, &incumbent)
+        };
+        let reference = fit([1.0, 1.0]);
+        let scaled = fit([1e-3, 1e5]);
+        for (j, unit) in [1e-3_f64, 1e5].into_iter().enumerate() {
+            let ratio = scaled[j] / unit.powi(2) / reference[j];
+            assert!((ratio - 1.0).abs() < 1e-9, "coordinate {j}: {ratio}");
+            assert!((0.5..2.0).contains(&reference[j]));
+        }
+    }
+
+    #[test]
     #[allow(
         clippy::cast_precision_loss,
         clippy::similar_names,
@@ -10917,7 +10955,7 @@ mod tests {
             iso_pos.push(z.clone());
             iso_grad.push(g);
         }
-        let iso_diag = fit_fisher_diagonal_from_history(&iso_pos, &iso_grad, d);
+        let iso_diag = fit_fisher_diagonal_from_history(&iso_pos, &iso_grad, &vec![1.0; d]);
         let iso_fit =
             LowRankDiagMetric::fit_dense_fisher_from_history(&iso_pos, &iso_grad, &iso_diag);
         assert!(
@@ -10960,7 +10998,7 @@ mod tests {
             grads.push(g);
         }
 
-        let inv_mass_diag = fit_fisher_diagonal_from_history(&positions, &grads, d);
+        let inv_mass_diag = fit_fisher_diagonal_from_history(&positions, &grads, &vec![1.0; d]);
         let metric = LowRankDiagMetric::fit_block_diag_low_rank_with_budget(
             &positions,
             &grads,

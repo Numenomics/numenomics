@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use numenomics_engine::cascade::v05::{
     CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade,
 };
-use numenomics_engine::cascade::{V06RunConfig, run_cascade_v06_with_model};
+use numenomics_engine::cascade::{Trace, TraceSink, V06RunConfig, run_cascade_v06_with_model};
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
 use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
@@ -508,7 +508,7 @@ fn usage() -> String {
     "usage: numenomics-worker shell-audit <affine|shell|cloud> <seed> <dim>\n\
      | numenomics-worker --broker-fd <fd> --dim <dim> [--arm <arm>] [--config <path.json>] [--scalar-gradients] [--threads <k>]\n\
      | numenomics-worker <fd> <dim> [--scalar-gradients] [--arm <arm>] [--config <path.json>] [--threads <k>]\n\
-     | numenomics-worker --bridgestan-so <path.so> [--data <data.json>] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--config <path.json>] --out <out_v2.bin>"
+     | numenomics-worker --bridgestan-so <path.so> [--data <data.json>] --max-draws <N> --max-evals <B> [--max-seconds <S>] [--seed <u64>] [--n-chains <C>] [--threads <k>] [--config <path.json>] [--trace <dir>] --out <out_v2.bin>"
         .to_string()
 }
 
@@ -545,6 +545,7 @@ struct Args {
     stan_file: Option<PathBuf>,
     mir_file: Option<PathBuf>,
     info_file: Option<PathBuf>,
+    trace: Option<PathBuf>,
     stanc: Option<PathBuf>,
     no_whitebox: bool,
     max_draws: Option<u64>,
@@ -627,6 +628,12 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--mir-file" => {
                 i += 1;
                 out.mir_file = Some(PathBuf::from(argv.get(i).ok_or("--mir-file needs value")?));
+            }
+            "--trace" => {
+                i += 1;
+                out.trace = Some(PathBuf::from(
+                    argv.get(i).ok_or("--trace needs a directory")?,
+                ));
             }
             "--info-file" => {
                 i += 1;
@@ -1245,6 +1252,42 @@ fn load_data_json_text(data_arg: Option<&str>) -> Option<String> {
     fs::read_to_string(trimmed).ok()
 }
 
+/// `--trace DIR` (or `NUMENOMICS_V06_TRACE=DIR`): `DIR/trace.jsonl` holds one JSON object per
+/// event; `DIR/<stage>_c<chain>.f64` holds each warmup history as little-endian `f64`:
+/// `[n, d]`, then `n x d` positions, then `n x d` gradients.
+struct TraceDir(PathBuf);
+
+impl TraceDir {
+    fn create(dir: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("trace.jsonl"), b"")?;
+        Ok(Self(dir))
+    }
+}
+
+/// Write errors are ignored: a full disk must not fail an inference run.
+impl TraceSink for TraceDir {
+    fn event(&self, name: &str, data: serde_json::Value) {
+        let line = serde_json::json!({ "event": name, "data": data });
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .open(self.0.join("trace.jsonl"));
+        if let Ok(mut f) = file {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    fn history(&self, stage: &str, chain: usize, positions: &[Vec<f64>], grads: &[Vec<f64>]) {
+        let dim = positions.first().map_or(0, Vec::len);
+        let bytes: Vec<u8> = [positions.len() as f64, dim as f64]
+            .iter()
+            .chain(positions.iter().chain(grads).flatten())
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let _ = fs::write(self.0.join(format!("{stage}_c{chain}.f64")), bytes);
+    }
+}
+
 fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
     if args.no_whitebox || env::var("NUMENOMICS_V06_WHITEBOX").ok().as_deref() == Some("0") {
         return None;
@@ -1262,32 +1305,17 @@ fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
             return None;
         }
         let stanc = discover_stanc_binary(args.stanc.as_ref())?;
-        // Run `--debug-mir` and `--info` concurrently to halve stanc3 startup latency.
-        let (mir_out, info_out) = std::thread::scope(|s| {
-            let h_mir = s.spawn(|| {
-                process::Command::new(&stanc)
-                    .arg("--debug-mir")
-                    .arg(stan_path)
-                    .output()
-            });
-            let h_info = s.spawn(|| {
-                process::Command::new(&stanc)
-                    .arg("--info")
-                    .arg(stan_path)
-                    .output()
-            });
-            (h_mir.join().ok(), h_info.join().ok())
-        });
-        let mir_out = mir_out?.ok()?;
+        // `stanc --info` only annotates the lift report, never the `ModelGraph`, so the
+        // worker does not pay for a second compiler process.
+        let mir_out = process::Command::new(&stanc)
+            .arg("--debug-mir")
+            .arg(stan_path)
+            .output()
+            .ok()?;
         if !mir_out.status.success() {
             return None;
         }
-        let mir = String::from_utf8(mir_out.stdout).ok()?;
-        let info = info_out
-            .and_then(Result::ok)
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok());
-        (mir, info)
+        (String::from_utf8(mir_out.stdout).ok()?, None)
     } else {
         return None;
     };
@@ -1368,7 +1396,14 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(default_v06.max_schur_hvp_colors);
+        let trace = args
+            .trace
+            .clone()
+            .or_else(|| env::var_os("NUMENOMICS_V06_TRACE").map(PathBuf::from))
+            .map(|dir| TraceDir::create(dir).map(Trace::new))
+            .transpose()?;
         let v06_cfg = V06RunConfig {
+            trace,
             max_evals: effective_cascade_max_evals(max_evals),
             max_seconds: args
                 .max_seconds
@@ -1391,6 +1426,7 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 default_v06.enable_whitebox_schur,
             ),
             max_schur_hvp_colors: max_schur_colors,
+            enable_funnel: env_bool_override("NUMENOMICS_V06_BB_FUNNEL", default_v06.enable_funnel),
             ..default_v06
         };
         let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
