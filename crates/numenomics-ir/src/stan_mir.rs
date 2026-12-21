@@ -986,6 +986,7 @@ struct Exec {
     index_arrays: BTreeSet<String>,
     unsupported_dists: BTreeSet<String>,
     has_log_sum_exp: bool,
+    in_user_fn: bool,
     peel_enabled: bool,
     affine_peel: Option<AffinePeel>,
     budget: usize,
@@ -1011,6 +1012,7 @@ impl Exec {
             index_arrays: BTreeSet::new(),
             unsupported_dists: BTreeSet::new(),
             has_log_sum_exp: false,
+            in_user_fn: false,
             peel_enabled: false,
             affine_peel: None,
             budget: OP_BUDGET,
@@ -1644,7 +1646,7 @@ impl Exec {
                     .field("decl_adtype")
                     .and_then(Sexp::atom)
                     .unwrap_or("DataOnly");
-                if self.mode == Mode::Model {
+                if self.mode == Mode::Model && !self.in_user_fn {
                     if ad == "AutoDiffable" {
                         self.autodiffable.insert(name.clone());
                     } else {
@@ -1836,7 +1838,8 @@ impl Exec {
                 match f.head() {
                     Some("CompilerInternal") => Ok(()),
                     Some("StanLib") => match f.list().and_then(|x| x.get(1)).and_then(Sexp::atom) {
-                        Some("print" | "reject" | "fatal_error") => Ok(()),
+                        Some("print") => Ok(()),
+                        Some("reject" | "fatal_error") => Err(unsupported("reject/fatal_error")),
                         other => Err(unsupported(format!("statement {}", other.unwrap_or("?")))),
                     },
                     _ => Err(unsupported(format!("statement {}", f.show()))),
@@ -2038,6 +2041,8 @@ impl Exec {
                             arg_scope.insert(param_name, Val::T(val));
                         }
                         let saved_scopes = std::mem::replace(&mut self.scopes, vec![arg_scope]);
+                        let saved_param_vals = std::mem::take(&mut self.param_vals);
+                        let saved_in_user_fn = std::mem::replace(&mut self.in_user_fn, true);
                         let saved_ret = self.return_val.take();
                         let mut err = None;
                         for stmt in &uf.body {
@@ -2050,6 +2055,8 @@ impl Exec {
                             }
                         }
                         let ret = std::mem::replace(&mut self.return_val, saved_ret);
+                        self.in_user_fn = saved_in_user_fn;
+                        self.param_vals = saved_param_vals;
                         self.scopes = saved_scopes;
                         if let Some(e) = err {
                             return Err(e);
@@ -2656,9 +2663,9 @@ fn expr_nodes_exceed(e: &Expr, limit: usize) -> bool {
     false
 }
 
-/// Stable `ln(e^a + e^b) = a + softplus(b - a)` (exact, smooth, all four semantics).
+/// Stable `ln(e^a + e^b)` handling `-inf` endpoints and extreme separation cleanly.
 fn log_add_exp(a: Expr, b: Expr) -> Expr {
-    a.clone() + (b - a).softplus()
+    a.log_add_exp(b)
 }
 
 /// Expression-valued (summed, vectorized) log-density for use inside other expressions
@@ -3590,6 +3597,14 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
                 return Err(unsupported("vectorized log_mix"));
             }
             let th = theta.data[0].clone();
+            if let Some(tv) = th.as_const() {
+                if tv == 0.0 {
+                    return Ok(Tensor::scalar(l2.data[0].clone(), false));
+                }
+                if tv.to_bits() == 1.0_f64.to_bits() {
+                    return Ok(Tensor::scalar(l1.data[0].clone(), false));
+                }
+            }
             let a = th.clone().ln() + l1.data[0].clone();
             let b = (-th).apply(UnOp::Ln1p) + l2.data[0].clone();
             Ok(Tensor::scalar(log_add_exp(a, b), false))

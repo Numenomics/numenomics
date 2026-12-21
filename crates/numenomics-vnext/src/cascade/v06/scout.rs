@@ -463,7 +463,7 @@ fn probe_constant_hessian<T: Target + ?Sized>(
     (true, evals)
 }
 
-/// Estimate entropy-adjusted Laplace ELBO at one basin via `K = 8` common-random-number probes
+/// Estimate entropy-adjusted Laplace ELBO at one basin via `k_probes` common-random-number probes
 /// around `mode` with diagonal scale `diag_scale` (choosing best global scale factor in `{0.5, 1.0}`).
 #[allow(clippy::cast_precision_loss)]
 fn estimate_basin_elbo<T: Target + ?Sized>(
@@ -471,15 +471,16 @@ fn estimate_basin_elbo<T: Target + ?Sized>(
     mode: &[f64],
     diag_scale: &[f64],
     mode_lp: f64,
+    k_probes: usize,
     rng: &mut Substream,
 ) -> (f64, Vec<f64>, usize) {
-    const K: usize = 8;
+    let k_n = k_probes.max(8);
     let d = mode.len();
     let d_f = d as f64;
     let half_log_2pi_plus_1 = 0.5 * ((2.0 * std::f64::consts::PI).ln() + 1.0);
 
     // Pre-draw standard normal directions (common random numbers across scale factors).
-    let mut zs = vec![0.0_f64; K * d];
+    let mut zs = vec![0.0_f64; k_n * d];
     for v in &mut zs {
         *v = rng.normal_f64();
     }
@@ -493,7 +494,7 @@ fn estimate_basin_elbo<T: Target + ?Sized>(
     for &mult in &[1.0_f64, 0.35_f64] {
         let mut sum_lp = 0.0_f64;
         let mut valid_k = 0_usize;
-        for k in 0..K {
+        for k in 0..k_n {
             let z = &zs[k * d..(k + 1) * d];
             for j in 0..d {
                 x[j] = mode[j] + mult * diag_scale[j] * z[j];
@@ -505,7 +506,7 @@ fn estimate_basin_elbo<T: Target + ?Sized>(
                 valid_k += 1;
             }
         }
-        if valid_k >= K / 2 {
+        if valid_k >= k_n / 2 {
             let mean_lp = sum_lp / (valid_k as f64);
             let sum_log_s: f64 = diag_scale.iter().map(|&s| (mult * s).ln()).sum();
             let elbo = mean_lp + sum_log_s + d_f * half_log_2pi_plus_1;
@@ -601,11 +602,18 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
     let n_raw_clusters = clusters.len();
     let mut elbo_rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, 777, StreamTag::Fit, 2);
 
+    // Scale probe count with dimension when budget permits (matching adaptive_walnuts.rs).
+    let k_probes = if cfg.max_evals_per_start >= 16 {
+        d.clamp(8, 24)
+    } else {
+        8
+    };
+
     // Score each distinct cluster with entropy-adjusted Laplace ELBO.
     let mut scored: Vec<DiscoveredBasin> = Vec::with_capacity(n_raw_clusters);
     for (mode, diag_scale, mode_lp, hit_count, converged) in clusters {
         let (elbo, refined_scale, ev) =
-            estimate_basin_elbo(target, &mode, &diag_scale, mode_lp, &mut elbo_rng);
+            estimate_basin_elbo(target, &mode, &diag_scale, mode_lp, k_probes, &mut elbo_rng);
         evals_used += ev;
         scored.push(DiscoveredBasin {
             mode,
@@ -620,8 +628,10 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
     scored.sort_by(|a, b| b.elbo.total_cmp(&a.elbo));
 
     // Prune spurious dead local traps using the Anneal-verified dominance predicate.
+    // Scale threshold with dimension (matching `adaptive_walnuts.rs:582`).
     let best_elbo = scored[0].elbo;
-    let thresh_milli = (DEAD_TRAP_ELBO_GAP_NATS * 1000.0) as i64;
+    let thresh_nats = DEAD_TRAP_ELBO_GAP_NATS.max(0.35 * (d as f64));
+    let thresh_milli = (thresh_nats * 1000.0) as i64;
     let mut survivors: Vec<DiscoveredBasin> = Vec::with_capacity(scored.len());
     let mut n_pruned_traps = 0_usize;
     for (idx, b) in scored.into_iter().enumerate() {

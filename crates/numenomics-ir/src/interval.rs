@@ -483,6 +483,9 @@ impl Real for Interval {
     fn polygamma(&self, n: u32) -> Self {
         self.polygamma_enclosure(n)
     }
+    fn log_add_exp(a: &Self, b: &Self) -> Self {
+        Self::logsumexp(&[*a, *b])
+    }
     fn logsumexp(xs: &[Self]) -> Self {
         if xs.is_empty() {
             return Self::point(f64::NEG_INFINITY);

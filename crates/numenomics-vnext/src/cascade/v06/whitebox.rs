@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_ir::{
     AffinePeel, ModelGraph, StructuralFunnelEdge, TapeScratch, apply_funnel_forward,
-    apply_funnel_vjp,
+    apply_funnel_vjp_with_mask,
 };
 
 use crate::target::Target;
@@ -53,6 +53,7 @@ pub struct StructuralPulledTarget<'a, T: Target + ?Sized> {
     dim: usize,
     peel: Option<AffinePeel>,
     funnel_edges: Vec<StructuralFunnelEdge>,
+    funnel_is_child: Vec<bool>,
     pool: Mutex<Vec<WhiteBoxScratch>>,
 }
 
@@ -86,15 +87,32 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
             None
         };
         let funnel_edges = if enable_funnel && mg.dim == dim {
-            mg.funnel_edges.clone()
+            mg.funnel_edges
+                .iter()
+                .filter(|e| {
+                    // Astra P0.2: never apply a post-peel funnel edge to raw `z` coordinates.
+                    peel.is_some()
+                        || !(e.requires_affine_peel
+                            || mg.requires_affine_peel
+                            || mg.affine_peel.is_some())
+                })
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         };
+        let mut funnel_is_child = vec![false; dim];
+        for e in &funnel_edges {
+            if e.child < dim {
+                funnel_is_child[e.child] = true;
+            }
+        }
         Self {
             inner,
             dim,
             peel,
             funnel_edges,
+            funnel_is_child,
             pool: Mutex::new(Vec::new()),
         }
     }
@@ -109,6 +127,12 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
     #[must_use]
     pub const fn has_affine_peel(&self) -> bool {
         self.peel.is_some()
+    }
+
+    /// Borrow the active Pass 0 affine peel transform, if any.
+    #[must_use]
+    pub const fn affine_peel(&self) -> Option<&AffinePeel> {
+        self.peel.as_ref()
     }
 
     /// Number of active Pass 1 structural funnel edges.
@@ -297,8 +321,9 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
             if self.funnel_edges.is_empty() {
                 grad.copy_from_slice(&sc.grad_u);
             } else {
-                apply_funnel_vjp(
+                apply_funnel_vjp_with_mask(
                     &self.funnel_edges,
+                    &self.funnel_is_child,
                     &sc.u,
                     &sc.grad_u,
                     grad,

@@ -42,7 +42,7 @@ use crate::cascade::v06::subspace_funnel::SubspaceFunnel;
 use crate::cascade::v06::{V06Diagnostics, V06Kernel, V06RunConfig};
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
-use crate::target::Target;
+use crate::target::{EvalCounter, Target};
 
 /// Default uncapped warmup transitions per chain (fast 4-chain pooled convergence).
 const UNCAPPED_WARMUP_STEPS: usize = 640;
@@ -865,11 +865,12 @@ fn map_chains_into_transform<T: Target + Sync>(
     deadline: Option<Deadline>,
     parallel: bool,
 ) -> bool {
-    let ok_count = AtomicU64::new(0);
-    let run_one = |_k: usize, st: &mut PooledChainState| {
-        let w = transform.inverse(&st.theta);
+    // Strictly transactional (Astra P0.5): evaluate ALL remapped chains into a temporary
+    // buffer first, and ONLY commit if every chain succeeds.
+    let eval_one = |k: usize| -> Option<(Vec<f64>, f64, Vec<f64>)> {
+        let w = transform.inverse(&states[k].theta);
         if !w.iter().all(|v| v.is_finite()) {
-            return;
+            return None;
         }
         let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
         let mut eval = V06TargetEval::new(&guard, transform);
@@ -878,18 +879,24 @@ fn map_chains_into_transform<T: Target + Sync>(
             && lp_w.is_finite()
             && gw.iter().all(|v| v.is_finite())
         {
-            st.set_state_after_reparam(w, lp_w, gw);
-            ok_count.fetch_add(1, Ordering::Relaxed);
+            Some((w, lp_w, gw))
+        } else {
+            None
         }
     };
-    if parallel {
-        par_for_each_mut(states, run_one);
+    let mapped: Vec<Option<(Vec<f64>, f64, Vec<f64>)>> = if parallel {
+        par_map(states.len(), eval_one)
     } else {
-        for (k, st) in states.iter_mut().enumerate() {
-            run_one(k, st);
-        }
+        (0..states.len()).map(eval_one).collect()
+    };
+    if mapped.iter().any(Option::is_none) {
+        return false;
     }
-    ok_count.load(Ordering::Relaxed) as usize == states.len()
+    for (st, entry) in states.iter_mut().zip(mapped) {
+        let (w, lp_w, gw) = entry.expect("checked all Some");
+        st.set_state_after_reparam(w, lp_w, gw);
+    }
+    true
 }
 
 /// Execute Layer-1 Black-Box Adaptive-WALNUTS given surviving Phase-0 basins.
@@ -899,6 +906,36 @@ pub fn run_adaptive_walnuts<T: Target + Sync>(
     cfg: &V06RunConfig,
     basins: &[DiscoveredBasin],
     budget: &EvalBudget,
+    clock: Stopwatch,
+    deadline: Option<Deadline>,
+    warm_deadline: Option<Deadline>,
+    warm_stop: u64,
+    diag: V06Diagnostics,
+) -> AdaptiveWalnutsOutput {
+    run_adaptive_walnuts_with_counter(
+        target,
+        cfg,
+        basins,
+        budget,
+        None,
+        clock,
+        deadline,
+        warm_deadline,
+        warm_stop,
+        diag,
+    )
+}
+
+/// Execute Layer-1 Black-Box Adaptive-WALNUTS, optionally snapshotting `inner_counter`
+/// directly at the warmup/sampling boundary for exact inner-eval accounting (e.g. under
+/// Schur collapse).
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
+    target: &T,
+    cfg: &V06RunConfig,
+    basins: &[DiscoveredBasin],
+    budget: &EvalBudget,
+    inner_counter: Option<&EvalCounter>,
     clock: Stopwatch,
     deadline: Option<Deadline>,
     warm_deadline: Option<Deadline>,
@@ -1054,8 +1091,8 @@ pub fn run_adaptive_walnuts<T: Target + Sync>(
         match r {
             Ok(st) => states.push(st),
             Err(reason) => {
-                diag.warmup_evals = budget.used();
-                diag.total_evals = budget.used();
+                diag.warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+                diag.total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
                 diag.total_seconds = clock.elapsed();
                 return AdaptiveWalnutsOutput {
                     chains: Vec::new(),
@@ -1525,10 +1562,11 @@ pub fn run_adaptive_walnuts<T: Target + Sync>(
     };
 
     let warmup_end = clock.elapsed();
-    let warmup_evals = budget.used();
+    let warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+    let warmup_core_evals = budget.used();
     diag.warmup_evals = warmup_evals;
     diag.warmup_seconds = warmup_end;
-    diag.kernel_warmup_evals = warmup_evals.saturating_sub(kernel_warm_evals_start);
+    diag.kernel_warmup_evals = warmup_core_evals.saturating_sub(kernel_warm_evals_start);
     diag.kernel_warmup_seconds = (warmup_end - kernel_warm_start).max(0.0);
     diag.metric_dense = metric.has_dense();
     diag.metric_rank = metric.rank();
@@ -1674,5 +1712,59 @@ pub fn run_adaptive_walnuts<T: Target + Sync>(
         chains,
         diagnostics: diag,
         abstain_reason: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct IsoGauss2;
+    impl Target for IsoGauss2 {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            -0.5 * (x[0] * x[0] + x[1] * x[1])
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            grad[0] = -x[0];
+            grad[1] = -x[1];
+            self.log_density(x)
+        }
+    }
+
+    #[test]
+    fn adversarial_map_chains_into_transform_is_transactional_on_budget_exhaustion() {
+        let target = IsoGauss2;
+        let orig_thetas = [vec![1.0, -2.0], vec![-0.5, 3.0], vec![2.5, 0.25]];
+        let id_tf = V06Transform::Identity;
+        let cfg = NutsConfig::default();
+        let init_budget = EvalBudget::new(u64::MAX);
+        let mut states: Vec<PooledChainState> = orig_thetas
+            .iter()
+            .enumerate()
+            .map(|(k, q)| {
+                let guard = BudgetedTarget::new(&target, &init_budget, u64::MAX, u64::MAX, None);
+                let mut eval = V06TargetEval::new(&guard, &id_tf);
+                init_pooled_chain(&mut eval, 2, k as u32, 42 + k as u64, &cfg, &[q.as_slice()])
+                    .expect("init ok")
+            })
+            .collect();
+        let before: Vec<(Vec<f64>, f64, Vec<f64>)> = states
+            .iter()
+            .map(|s| (s.theta.clone(), s.lp, s.grad.clone()))
+            .collect();
+
+        // Budget allows only 1 of 3 chains to remap; transaction MUST roll back completely.
+        let budget = EvalBudget::new(1);
+        let tf = V06Transform::Identity;
+        let ok = map_chains_into_transform(&target, &tf, &mut states, &budget, 1, None, false);
+        assert!(!ok);
+        for (st, (orig_t, orig_lp, orig_g)) in states.iter().zip(before.iter()) {
+            assert_eq!(&st.theta, orig_t);
+            assert_eq!(st.lp, *orig_lp);
+            assert_eq!(&st.grad, orig_g);
+        }
     }
 }

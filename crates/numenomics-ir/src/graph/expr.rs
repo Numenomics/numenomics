@@ -63,6 +63,8 @@ pub enum BinOp {
     Mul,
     /// `a / b`.
     Div,
+    /// `ln (e^a + e^b)` handling `-inf` endpoints and extreme separation cleanly.
+    LogAddExp,
     /// `ln (e^a - e^b)` for `b < a` (Stan `log_diff_exp`).
     LogDiffExp,
 }
@@ -159,6 +161,11 @@ impl Expr {
     pub fn normal_lccdf(self) -> Self {
         self.un(UnOp::NormalLccdf)
     }
+    /// Stable `ln (e^a + e^b)` handling `-inf` endpoints and extreme separation cleanly.
+    #[must_use]
+    pub fn log_add_exp(self, other: Self) -> Self {
+        bin(BinOp::LogAddExp, self, other)
+    }
     /// `ln (e^a - e^b)` for `b < a` (stable log-difference-of-exponentials).
     #[must_use]
     pub fn log_diff_exp(self, other: Self) -> Self {
@@ -236,9 +243,9 @@ fn fold_unary(op: UnOp, x: f64) -> Option<f64> {
 // Exact algebraic identities (`x + 0`, `x * 1`) are intentionally exact comparisons.
 #[allow(clippy::float_cmp, clippy::redundant_guards)]
 fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
-    // Preserve special-function binary ops (e.g. LogDiffExp) so outward interval
+    // Preserve special-function binary ops (e.g. LogAddExp / LogDiffExp) so outward interval
     // enclosures are never bypassed by point constant folding.
-    if !matches!(op, BinOp::LogDiffExp)
+    if !matches!(op, BinOp::LogAddExp | BinOp::LogDiffExp)
         && let (Some(x), Some(y)) = (a.as_const(), b.as_const())
     {
         return Expr::Const(apply_bin(op, x, y));
@@ -315,6 +322,7 @@ fn apply_bin<T: Real>(op: BinOp, a: T, b: T) -> T {
         BinOp::Sub => a - b,
         BinOp::Mul => a * b,
         BinOp::Div => a / b,
+        BinOp::LogAddExp => T::log_add_exp(&a, &b),
         BinOp::LogDiffExp => T::log_diff_exp(&a, &b),
     }
 }
@@ -523,6 +531,25 @@ impl LocalTape {
                         BinOp::Div => {
                             adj[a as usize] += g / vb;
                             adj[b as usize] -= (g * (va / vb)) / vb;
+                        }
+                        BinOp::LogAddExp => {
+                            let (da, db) = if va.is_nan() || vb.is_nan() {
+                                (f64::NAN, f64::NAN)
+                            } else if va == f64::NEG_INFINITY {
+                                (0.0, 1.0)
+                            } else if vb == f64::NEG_INFINITY {
+                                (1.0, 0.0)
+                            } else if va >= vb {
+                                let e = (vb - va).exp();
+                                let inv = (1.0 + e).recip();
+                                (inv, e * inv)
+                            } else {
+                                let e = (va - vb).exp();
+                                let inv = (1.0 + e).recip();
+                                (e * inv, inv)
+                            };
+                            adj[a as usize] += g * da;
+                            adj[b as usize] += g * db;
                         }
                         BinOp::LogDiffExp => {
                             let da = apply_bin(op, Dual::seed(va, 1.0), Dual::cst(vb)).d;

@@ -1,4 +1,4 @@
-//! Mutant m9: `n_words` uses truncating division instead of `div_ceil`.
+//! Mutant m9: `n_words` divides by 32 instead of 64.
 
 pub fn n_words(capacity: usize) -> usize {
     capacity.div_ceil(32) // MUTANT

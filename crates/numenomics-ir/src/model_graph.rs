@@ -70,6 +70,9 @@ impl CompiledScalarExpr {
                     BinOp::Sub => scratch.vals[a as usize] - scratch.vals[b as usize],
                     BinOp::Mul => scratch.vals[a as usize] * scratch.vals[b as usize],
                     BinOp::Div => scratch.vals[a as usize] / scratch.vals[b as usize],
+                    BinOp::LogAddExp => {
+                        f64::log_add_exp(&scratch.vals[a as usize], &scratch.vals[b as usize])
+                    }
                     BinOp::LogDiffExp => {
                         f64::log_diff_exp(&scratch.vals[a as usize], &scratch.vals[b as usize])
                     }
@@ -138,6 +141,10 @@ pub struct StructuralFunnelEdge {
     pub loc_expr: Option<CompiledScalarExpr>,
     /// Smooth log-scale expression `phi(u_parents)`.
     pub log_scale_expr: CompiledScalarExpr,
+    /// `true` iff `parents`/`child`/expressions are expressed in post-affine-peel coordinates `u`
+    /// rather than raw target coordinates `z`.
+    #[serde(default)]
+    pub requires_affine_peel: bool,
 }
 
 impl StructuralFunnelEdge {
@@ -211,12 +218,29 @@ pub fn apply_funnel_vjp(
     scratch: &mut TapeScratch,
 ) {
     let dim = u.len();
+    let mut is_child = vec![false; dim];
+    for e in edges {
+        is_child[e.child] = true;
+    }
+    apply_funnel_vjp_with_mask(edges, &is_child, u, grad_lp_u, grad_v, adj_u, scratch);
+}
+
+/// Zero-allocation reverse-topological VJP pullback using a precomputed `is_child` mask
+/// (`is_child[j] == true` iff coordinate `j` is the child of some edge in `edges`).
+pub fn apply_funnel_vjp_with_mask(
+    edges: &[StructuralFunnelEdge],
+    is_child: &[bool],
+    u: &[f64],
+    grad_lp_u: &[f64],
+    grad_v: &mut [f64],
+    adj_u: &mut [f64],
+    scratch: &mut TapeScratch,
+) {
+    let dim = u.len();
     adj_u.copy_from_slice(grad_lp_u);
     grad_v.fill(0.0);
-    let mut is_child = vec![false; dim];
     for e in edges.iter().rev() {
         let c = e.child;
-        is_child[c] = true;
         let g_c = adj_u[c];
         let phi = e.log_scale_expr.eval_val(u, scratch);
         let mu = e
@@ -260,6 +284,14 @@ pub struct CertifiedSchurBlock {
     /// computes `log det H_WW` and its exact reverse-mode gradient in `O(b)` without FD-HVPs).
     #[serde(default)]
     pub diag_prec_exprs: Option<Vec<CompiledScalarExpr>>,
+    /// `true` iff this block's coordinates and symbolic expressions are bound to the
+    /// post-affine-peel frame `u` rather than raw target coordinates `z`.
+    #[serde(default)]
+    pub requires_affine_peel: bool,
+    /// `true` iff strict positive definiteness of `H_WW` was structurally certified
+    /// (not merely positive diagonal terms).
+    #[serde(default)]
+    pub precision_spd_certified: bool,
 }
 
 /// PPL-agnostic structural model graph consumed by Cascade v0.6 passes.
@@ -273,6 +305,11 @@ pub struct ModelGraph {
     pub lift_level: LiftLevel,
     /// Leading affine reparameterization `u = A * z + b` peeled by Pass 0, if any.
     pub affine_peel: Option<AffinePeel>,
+    /// `true` iff this graph's structural certificates (`funnel_edges`, `schur_blocks`)
+    /// are defined in the post-affine-peel frame `u` and must be invalidated if peeling is
+    /// disabled or rejected at runtime.
+    #[serde(default)]
+    pub requires_affine_peel: bool,
     /// Certified structural funnel edges in strict topological order (Kahn's algorithm).
     pub funnel_edges: Vec<StructuralFunnelEdge>,
     /// Astra §2.1 certified Schur elimination blocks.
@@ -302,7 +339,17 @@ impl ModelGraph {
         )?;
         let mut mg = Self::from_factor_graph("stan", lifted.graph);
         mg.lift_level = lifted.report.level;
+        let has_peel = lifted.affine_peel.is_some();
         mg.affine_peel = lifted.affine_peel;
+        mg.requires_affine_peel = has_peel;
+        if has_peel {
+            for e in &mut mg.funnel_edges {
+                e.requires_affine_peel = true;
+            }
+            for b in &mut mg.schur_blocks {
+                b.requires_affine_peel = true;
+            }
+        }
         mg.has_log_sum_exp = lifted.report.has_log_sum_exp;
         Ok(mg)
     }
@@ -328,6 +375,7 @@ impl ModelGraph {
             source_ppl: source_ppl.into(),
             lift_level,
             affine_peel: None,
+            requires_affine_peel: false,
             funnel_edges,
             schur_blocks,
             has_log_sum_exp: false,
@@ -421,6 +469,7 @@ fn make_bin(op: BinOp, a: Expr, b: Expr) -> Expr {
         BinOp::Sub => a - b,
         BinOp::Mul => a * b,
         BinOp::Div => a / b,
+        BinOp::LogAddExp => a.log_add_exp(b),
         BinOp::LogDiffExp => a.log_diff_exp(b),
     }
 }
@@ -514,17 +563,21 @@ fn simplify_ln(e: &Expr) -> Expr {
             simplify_expr(&(Expr::c(2.0) * simplify_ln(&base)))
         }
         Expr::Bin(BinOp::Mul, a, b) => {
-            if prove_strictly_negative(&a) && prove_strictly_negative(&b) {
+            if prove_strictly_positive(&a) && prove_strictly_positive(&b) {
+                simplify_expr(&(simplify_ln(&a) + simplify_ln(&b)))
+            } else if prove_strictly_negative(&a) && prove_strictly_negative(&b) {
                 simplify_expr(&(simplify_ln(&-*a) + simplify_ln(&-*b)))
             } else {
-                simplify_expr(&(simplify_ln(&a) + simplify_ln(&b)))
+                Expr::Bin(BinOp::Mul, a, b).ln()
             }
         }
         Expr::Bin(BinOp::Div, a, b) => {
-            if prove_strictly_negative(&a) && prove_strictly_negative(&b) {
+            if prove_strictly_positive(&a) && prove_strictly_positive(&b) {
+                simplify_expr(&(simplify_ln(&a) - simplify_ln(&b)))
+            } else if prove_strictly_negative(&a) && prove_strictly_negative(&b) {
                 simplify_expr(&(simplify_ln(&-*a) - simplify_ln(&-*b)))
             } else {
-                simplify_expr(&(simplify_ln(&a) - simplify_ln(&b)))
+                Expr::Bin(BinOp::Div, a, b).ln()
             }
         }
         other => other.ln(),
@@ -759,6 +812,7 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
                         parents,
                         loc_expr,
                         log_scale_expr,
+                        requires_affine_peel: false,
                     },
                 );
             }
@@ -975,6 +1029,7 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
                     parents,
                     loc_expr,
                     log_scale_expr,
+                    requires_affine_peel: false,
                 },
             );
         }
@@ -1158,7 +1213,9 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
 
     let mut has_structural_cert = true;
     let mut precision_spd_ok = true;
+    let mut non_diag_terms_psd = true;
     let mut has_positive_quad_diag = vec![false; elim_dim];
+    let mut solo_diag_spd = vec![false; elim_dim];
     let mut diag_prec_acc: Option<Vec<Expr>> = Some(vec![Expr::c(0.0); elim_dim]);
     let mut support_set: BTreeSet<(usize, usize)> = (0..elim_dim).map(|i| (i, i)).collect();
     let mut prec_parent_core: BTreeSet<usize> = BTreeSet::new();
@@ -1207,10 +1264,14 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                 }
                 if locals.len() == 1 {
                     let (k, cnode) = form.terms[0];
-                    if let (Some(acc), Some(ce)) =
-                        (diag_prec_acc.as_mut(), unc_expr_in_core(&tape, cnode))
-                    {
-                        acc[k] = simplify_expr(&(acc[k].clone() + ce.square()));
+                    if let Some(ce) = unc_expr_in_core(&tape, cnode) {
+                        let ce_s = simplify_expr(&ce);
+                        if prove_strictly_positive(&ce_s) || prove_strictly_negative(&ce_s) {
+                            solo_diag_spd[k] = true;
+                        }
+                        if let Some(acc) = diag_prec_acc.as_mut() {
+                            acc[k] = simplify_expr(&(acc[k].clone() + ce_s.square()));
+                        }
                     } else {
                         diag_prec_acc = None;
                     }
@@ -1218,6 +1279,9 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                     diag_prec_acc = None;
                 }
                 add_clique(&locals);
+                for &(_, cnode) in &form.terms {
+                    record_prec_parents(&tape.slots_of(cnode));
+                }
             }
             FactorKind::Normal if f.args.len() == 3 => {
                 if f.tape.depends_on(f.args[2], &is_w) {
@@ -1263,10 +1327,16 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                         (None, Some(Some(b))) => Some(simplify_expr(&-b)),
                         _ => None,
                     };
-                    if let (Some(acc), Some(ce), Some(se)) =
-                        (diag_prec_acc.as_mut(), coeff_opt, sig)
-                    {
-                        acc[k] = simplify_expr(&(acc[k].clone() + (ce / se).square()));
+                    if let (Some(ce), Some(se)) = (coeff_opt, sig) {
+                        let se_s = simplify_expr(&se);
+                        if (prove_strictly_positive(&ce) || prove_strictly_negative(&ce))
+                            && prove_strictly_positive(&se_s)
+                        {
+                            solo_diag_spd[k] = true;
+                        }
+                        if let Some(acc) = diag_prec_acc.as_mut() {
+                            acc[k] = simplify_expr(&(acc[k].clone() + (ce / se_s).square()));
+                        }
                     } else {
                         diag_prec_acc = None;
                     }
@@ -1304,6 +1374,9 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                         has_structural_cert = false;
                         break;
                     };
+                    for &(_, cnode) in &form.terms {
+                        record_prec_parents(&tape.slots_of(cnode));
+                    }
                     locals.extend(form.terms.iter().map(|&(k, _)| k));
                 }
                 if !has_structural_cert {
@@ -1336,6 +1409,9 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                         has_structural_cert = false;
                         break;
                     };
+                    for &(_, cnode) in &form.terms {
+                        record_prec_parents(&tape.slots_of(cnode));
+                    }
                     locals.extend(form.terms.iter().map(|&(k, _)| k));
                 }
                 if !has_structural_cert {
@@ -1343,6 +1419,9 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                 }
                 locals.sort_unstable();
                 locals.dedup();
+                if locals.len() > 1 || !matches!(mvn.prec, PrecisionKind::Diagonal) {
+                    non_diag_terms_psd = false;
+                }
                 if matches!(
                     mvn.prec,
                     PrecisionKind::Diagonal | PrecisionKind::DenseScaled { .. }
@@ -1392,13 +1471,21 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                                 let wr = wt.push_expr(&w_s);
                                 unc_expr_in_core(&wt, wr)
                             };
-                            if let (Some(acc), Some(we), Some(ce)) = (
-                                diag_prec_acc.as_mut(),
-                                w_in_core,
-                                unc_expr_in_core(&tape, cnode),
-                            ) {
-                                let contrib = simplify_expr(&(Expr::c(-2.0) * we * ce.square()));
-                                acc[k] = simplify_expr(&(acc[k].clone() + contrib));
+                            if let (Some(we), Some(ce)) =
+                                (w_in_core, unc_expr_in_core(&tape, cnode))
+                            {
+                                let ce_s = simplify_expr(&ce);
+                                if prove_strictly_negative(&w_s)
+                                    && (prove_strictly_positive(&ce_s)
+                                        || prove_strictly_negative(&ce_s))
+                                {
+                                    solo_diag_spd[k] = true;
+                                }
+                                if let Some(acc) = diag_prec_acc.as_mut() {
+                                    let contrib =
+                                        simplify_expr(&(Expr::c(-2.0) * we * ce_s.square()));
+                                    acc[k] = simplify_expr(&(acc[k].clone() + contrib));
+                                }
                             } else {
                                 diag_prec_acc = None;
                             }
@@ -1435,21 +1522,28 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
         }
     }
 
-    if !has_positive_quad_diag.iter().all(|&ok| ok) {
-        precision_spd_ok = false;
-    }
+    let support_pairs: Vec<(usize, usize)> = support_set.into_iter().collect();
+    let is_diagonal = support_pairs.iter().all(|&(a, b)| a == b);
+
+    // Separate structural eligibility from established SPD: for diagonal blocks positive
+    // quadratic diagonals suffice; for non-diagonal blocks require provably PD diagonal
+    // dominance (every coordinate has a strictly positive solo quadratic term and every
+    // off-diagonal coupling term is provably PSD).
+    let precision_spd_certified = precision_spd_ok
+        && if is_diagonal {
+            has_positive_quad_diag.iter().all(|&ok| ok)
+        } else {
+            non_diag_terms_psd && solo_diag_spd.iter().all(|&ok| ok)
+        };
 
     if v06_ir_pass_admit_structural(
         u32::from(has_structural_cert),
         u32::from(has_opaque_touching),
-        u32::from(precision_spd_ok),
+        u32::from(precision_spd_certified),
     ) != 1
     {
         return None;
     }
-
-    let support_pairs: Vec<(usize, usize)> = support_set.into_iter().collect();
-    let is_diagonal = support_pairs.iter().all(|&(a, b)| a == b);
 
     let mut adj = vec![Vec::new(); elim_dim];
     for &(a, b) in &support_pairs {
@@ -1486,11 +1580,21 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
             exprs
                 .iter()
                 .map(|e| CompiledScalarExpr::from_expr(&simplify_expr(e)))
-                .collect()
+                .collect::<Vec<_>>()
         })
     } else {
         None
     };
+
+    // Always union core variable dependencies directly from `diag_prec_exprs` so precision
+    // parents can never be silently omitted.
+    if let Some(exprs) = &diag_prec_exprs {
+        for expr in exprs {
+            for &ci in &expr.deps {
+                prec_parent_core.insert(ci);
+            }
+        }
+    }
 
     Some(CertifiedSchurBlock {
         elim_coords: elim_coords.to_vec(),
@@ -1501,6 +1605,8 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
         prec_parent_core_indices: prec_parent_core.into_iter().collect(),
         is_diagonal,
         diag_prec_exprs,
+        requires_affine_peel: false,
+        precision_spd_certified,
     })
 }
 

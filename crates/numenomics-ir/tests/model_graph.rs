@@ -738,3 +738,164 @@ fn hmm_dot_self_left_associated_product_extracts_funnels() {
         assert!(edge.parents.contains(&2), "must depend on log_tau");
     }
 }
+
+#[test]
+fn adversarial_user_fn_local_does_not_shadow_model_parameter() {
+    // Helium #1 P0-1: A local variable `mu` inside a user-defined function MUST NOT
+    // alias the top-level model parameter `mu`.
+    let mir = r"
+    ((functions_block
+      (((fdrt (ReturnType (UReal)))
+        (fdname shadow_fn)
+        (fdsuffix Fun_kind_none)
+        (fdargs ((AutoDiffable x (UReal))))
+        (fdbody
+         (Some
+          (Block
+           ((Decl (decl_adtype AutoDiffable) (decl_id mu) (decl_type (Sized SReal))
+             (initialize (Assign (Lit Real 5.0))))
+            (Return (Some (FunApp (StanLib Plus__) ((Var x) (Var mu)))))))))
+        (fdloc <opaque>))))
+     (input_vars ())
+     (prepare_data ())
+     (log_prob
+      ((Decl (decl_adtype AutoDiffable) (decl_id mu) (decl_type (Sized SReal)) (initialize Unassigned))
+       (TargetPE (FunApp (UserDefined shadow_fn Fun_kind_none) ((Var mu))))))
+     (output_vars
+      ((mu <opaque> ((out_unconstrained_st SReal) (out_constrained_st SReal) (out_block Parameters) (out_trans Identity))))))
+    ";
+    let mg = ModelGraph::from_stan_mir(mir, None, "{}").unwrap();
+    let lp = mg.graph.eval_log_density(&[2.0]).unwrap();
+    // Correct: 2.0 + 5.0 = 7.0 (if shadowed, it would evaluate to 2.0 + 2.0 = 4.0).
+    assert!((lp - 7.0).abs() < 1e-12, "lp={lp} expected 7.0");
+}
+
+#[test]
+fn adversarial_reject_and_fatal_error_fall_back_to_l0() {
+    // Helium #1 P1-1: `reject()` and `fatal_error()` must NOT silently become `Ok(())`.
+    for stmt in ["reject", "fatal_error"] {
+        let mir = format!(
+            r#"
+            ((functions_block ())
+             (input_vars ())
+             (prepare_data ())
+             (log_prob
+              ((Decl (decl_adtype AutoDiffable) (decl_id x) (decl_type (Sized SReal)) (initialize Unassigned))
+               (NRFunApp (StanLib {stmt}) ((Lit Str "bad")))
+               (TargetPE (FunApp (StanLib std_normal_lpdf) ((Var x))))))
+             (output_vars
+              ((x <opaque> ((out_unconstrained_st SReal) (out_constrained_st SReal) (out_block Parameters) (out_trans Identity))))))
+            "#
+        );
+        let mg = ModelGraph::from_stan_mir(&mir, None, "{}").unwrap();
+        assert_eq!(
+            mg.lift_level,
+            numenomics_ir::LiftLevel::L0,
+            "{stmt} must fall back to L0, got {:?}",
+            mg.lift_level
+        );
+    }
+}
+
+#[test]
+fn adversarial_log_mix_zero_weight_has_no_nan() {
+    // Astra P1.11: exact zero mixing weight (`-inf` endpoint) must return exact finite lp2.
+    let mir = r"
+    ((functions_block ())
+     (input_vars ())
+     (prepare_data ())
+     (log_prob
+      ((Decl (decl_adtype AutoDiffable) (decl_id x) (decl_type (Sized SReal)) (initialize Unassigned))
+       (TargetPE (FunApp (StanLib log_mix)
+         ((Lit Real 0.0)
+          (FunApp (StanLib normal_lpdf) ((Var x) (Lit Real 10.0) (Lit Real 1.0)))
+          (FunApp (StanLib std_normal_lpdf) ((Var x))))))))
+     (output_vars
+      ((x <opaque> ((out_unconstrained_st SReal) (out_constrained_st SReal) (out_block Parameters) (out_trans Identity))))))
+    ";
+    let mg = ModelGraph::from_stan_mir(mir, None, "{}").unwrap();
+    let x = 0.5_f64;
+    let lp = mg.graph.eval_log_density(&[x]).unwrap();
+    let expected = -0.5 * x * x - 0.5 * (2.0 * core::f64::consts::PI).ln();
+    assert!(lp.is_finite(), "log_mix(0.0, ..) produced non-finite {lp}");
+    assert!((lp - expected).abs() < 1e-12, "lp={lp} expected {expected}");
+    let mut grad = [0.0_f64; 1];
+    let _ = mg.graph.eval_log_density_grad(&[x], &mut grad).unwrap();
+    assert!(grad[0].is_finite());
+    assert!((grad[0] - (-x)).abs() < 1e-12);
+}
+
+#[test]
+fn adversarial_simplify_ln_preserves_negative_branch_of_product_scale() {
+    // Helium #1 P0-2 & Astra P0.4: `Normal(0, (u+1)*(u+1))` must preserve support at `u = -2`.
+    let mut g = FactorGraph::new();
+    let blk = g.add_block("p", VarType::Continuous, &[2], false).unwrap();
+    let u = g.var(blk, 0);
+    let y = g.var(blk, 1);
+    let scale = (u.clone() + Expr::c(1.0)) * (u.clone() + Expr::c(1.0));
+    g.add_factor("prior_u", FactorKind::StdNormal, core::slice::from_ref(&u))
+        .unwrap();
+    g.add_factor("child_y", FactorKind::Normal, &[y, Expr::c(0.0), scale])
+        .unwrap();
+
+    let mg = ModelGraph::from_factor_graph("manual", g);
+    assert_eq!(mg.funnel_edges.len(), 1);
+    let mut scratch = TapeScratch::default();
+    let mut u_out = [0.0_f64; 2];
+    let log_det = mg.funnel_forward(&[-2.0, 0.7], &mut u_out, &mut scratch);
+    assert!(
+        log_det.is_finite(),
+        "log_det at u=-2 must be finite, got {log_det}"
+    );
+    assert!(
+        log_det.abs() < 1e-12,
+        "scale=(-1)^2=1 -> log_det=0, got {log_det}"
+    );
+    assert!((u_out[1] - 0.7).abs() < 1e-12);
+}
+
+#[test]
+fn adversarial_std_normal_scaled_records_precision_parent_core_indices() {
+    // Astra P0.1: `StdNormal(exp(u) * w_i)` must record `u` (core index 0) as a precision parent.
+    let mut g = FactorGraph::new();
+    let u_blk = g.add_block("u", VarType::Continuous, &[], false).unwrap();
+    let w_blk = g.add_block("w", VarType::Continuous, &[4], false).unwrap();
+    let u = g.var(u_blk, 0);
+    g.add_factor("prior_u", FactorKind::StdNormal, core::slice::from_ref(&u))
+        .unwrap();
+    for i in 0..4 {
+        let term = u.clone().exp() * g.var(w_blk, i);
+        g.add_factor(format!("w_{i}"), FactorKind::StdNormal, &[term])
+            .unwrap();
+    }
+    let mg = ModelGraph::from_factor_graph("manual", g);
+    assert_eq!(mg.schur_blocks.len(), 1);
+    let blk = &mg.schur_blocks[0];
+    assert_eq!(blk.core_coords, vec![0]);
+    assert_eq!(blk.prec_parent_core_indices, vec![0]);
+    assert!(blk.diag_prec_exprs.is_some());
+}
+
+#[test]
+fn adversarial_non_diagonal_schur_without_solo_diag_spd_is_rejected() {
+    // Astra P1.10: A coupled rank-deficient quadratic factor over (w0, w1) has positive
+    // diagonal entries in isolation but is NOT SPD and must NOT be admitted.
+    let mut g = FactorGraph::new();
+    let u_blk = g.add_block("u", VarType::Continuous, &[], false).unwrap();
+    let w_blk = g.add_block("w", VarType::Continuous, &[2], false).unwrap();
+    g.add_factor("prior_u", FactorKind::StdNormal, &[g.var(u_blk, 0)])
+        .unwrap();
+    // Only `(w0 + w1)^2` — diagonals are both `+1`, off-diag is `+1`, eigenvalues are `{0, 2}` (singular!).
+    g.add_factor(
+        "coupled",
+        FactorKind::StdNormal,
+        &[g.var(w_blk, 0) + g.var(w_blk, 1)],
+    )
+    .unwrap();
+    let mg = ModelGraph::from_factor_graph("manual", g);
+    assert!(
+        mg.schur_blocks.is_empty(),
+        "singular non-diagonal block must NOT be certified SPD: {:?}",
+        mg.schur_blocks
+    );
+}

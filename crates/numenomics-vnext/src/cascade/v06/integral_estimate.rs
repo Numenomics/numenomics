@@ -6,6 +6,7 @@
 //! [`OutputContract::IndependentBatch`] (`tag = 0`) is always rejected before any RQMC or
 //! antithetic draw is produced.
 
+use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 use numenomics_kernels::v06_checkers::{
@@ -44,15 +45,22 @@ pub const fn output_contract_tag(contract: OutputContract) -> u32 {
 /// Summary of a frozen two-round [`OutputContract::IntegralEstimate`] run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntegralEstimateSummary {
-    /// Unbiased-in-`Z` log-evidence estimate `ln(mean_r Z_r)`.
+    /// Target normalization provenance reported by the wrapped [`Target`].
+    pub normalization_provenance: NormalizationProvenance,
+    /// `true` iff `normalization_provenance == NormalizationProvenance::Exact` and
+    /// `log_z_hat` is an absolute log-evidence estimate rather than a relative/unnormalized integral.
+    pub is_absolute_evidence: bool,
+    /// Absolute log-evidence estimate (`Some(log_z_hat)` iff `is_absolute_evidence == true`).
+    pub absolute_log_z_hat: Option<f64>,
+    /// Unbiased-in-`Z` log-integral estimate `ln(mean_r Z_r)` of the raw target density.
     pub log_z_hat: f64,
     /// Delta-method Monte Carlo standard error of `log_z_hat` across replicates.
     pub log_z_mcse: f64,
-    /// Grand mean estimate across independent replicates.
+    /// Grand mean estimate across independent replicates (in original coordinates when mapped).
     pub mean_estimate: Vec<f64>,
     /// Honest replicate-level MCSE `std(mean_r) / sqrt(R_0)`.
     pub mean_mcse: Vec<f64>,
-    /// Grand second-moment estimate `E[x_j^2]` across independent replicates.
+    /// Grand second-moment estimate `E[x_j^2]` across independent replicates (in original coordinates when mapped).
     pub second_moment_estimate: Vec<f64>,
     /// Combined Kish ESS across all Round-2 draws.
     pub kish_ess: f64,
@@ -94,32 +102,42 @@ pub struct FactorizedLeafLift {
 
 /// Exact factorized non-Gaussian leaf lifting (`FactorizedLiftAndFrozenIsV06.lean`, Astra §2.2).
 ///
-/// Given `log_g_over_q_u = ln(g(u) / q_U(u))` and `J` independent leaf blocks each containing
-/// `K_j >= 1` candidates drawn from `r_j(·|u)` with importance log-weights
-/// `ln(f_j(u, z_{ji}) / r_j(z_{ji} | u))`:
-/// - computes `I_hat_j = (1 / K_j) sum_i w_{ji}` per block,
-/// - selects one candidate per block proportional to `w_{ji}`,
-/// - returns `A = (g(u) / q_U(u)) * prod_j I_hat_j` (returning `0.0` cleanly if any block sums
-///   to zero).
+/// Accumulates block log-estimates directly in log space so extreme positive/negative log-weights
+/// (e.g. `[800.0, -800.0]`) cancel exactly without intermediate linear overflow/underflow.
+/// Returns `None` on invalid block dimensions, `NaN`, or `+inf` overflow; returns
+/// `outer_weight = 0.0, log_outer_weight = -inf` only for genuine zero mass.
 #[must_use]
 pub fn eval_factorized_leaf_lift(
     log_g_over_q_u: f64,
     blocks: &[LeafBlockCandidates<'_>],
     rng: &mut Substream,
 ) -> Option<FactorizedLeafLift> {
+    if log_g_over_q_u.is_nan() || log_g_over_q_u == f64::INFINITY {
+        return None;
+    }
     let mut selected_leaves = Vec::with_capacity(blocks.len());
     let mut selected_indices = Vec::with_capacity(blocks.len());
     let mut block_integral_estimates = Vec::with_capacity(blocks.len());
     let mut log_prod_i_hat = 0.0_f64;
-    let mut zero_block = !log_g_over_q_u.is_finite();
+    let mut zero_block = log_g_over_q_u == f64::NEG_INFINITY;
 
     for block in blocks {
         let k = block.candidates.len();
         if k == 0 || k != block.log_weights.len() {
             return None;
         }
+        if block
+            .log_weights
+            .iter()
+            .any(|w| w.is_nan() || *w == f64::INFINITY)
+        {
+            return None;
+        }
         let lse = logsumexp(block.log_weights);
-        if !lse.is_finite() {
+        if lse.is_nan() || lse == f64::INFINITY {
+            return None;
+        }
+        if lse == f64::NEG_INFINITY {
             zero_block = true;
             block_integral_estimates.push(0.0);
             selected_indices.push(0);
@@ -128,11 +146,8 @@ pub fn eval_factorized_leaf_lift(
         }
         let log_i_hat = lse - (k as f64).ln();
         let i_hat = log_i_hat.exp();
-        if !(i_hat > 0.0) || !i_hat.is_finite() {
-            zero_block = true;
-        } else {
-            log_prod_i_hat += log_i_hat;
-        }
+        // Accumulate strictly in log space so `[800.0, -800.0]` yields `0.0` (`exp(0) == 1.0`).
+        log_prod_i_hat += log_i_hat;
         let probs = normalize_log_weights(block.log_weights);
         let chosen = sampling::categorical(rng, &probs);
         block_integral_estimates.push(i_hat);
@@ -144,10 +159,13 @@ pub fn eval_factorized_leaf_lift(
         (f64::NEG_INFINITY, 0.0)
     } else {
         let lo = log_g_over_q_u + log_prod_i_hat;
-        if lo.is_finite() {
-            (lo, lo.exp())
-        } else {
+        if lo.is_nan() || lo == f64::INFINITY {
+            return None;
+        }
+        if lo == f64::NEG_INFINITY {
             (f64::NEG_INFINITY, 0.0)
+        } else {
+            (lo, lo.exp())
         }
     };
 
@@ -453,6 +471,35 @@ pub fn run_integral_estimate<T: Target + Sync>(
     seed: u64,
     budget: u64,
 ) -> Result<IntegralEstimateSummary, VNextError> {
+    let dim = target.dim();
+    run_integral_estimate_mapped(target, pilot_draws, contract, seed, budget, dim, |x| {
+        let m2 = x.iter().map(|v| v * v).collect();
+        Ok((x.to_vec(), m2))
+    })
+}
+
+/// Run the frozen two-round defensive digital-shift RQMC + antithetic integral estimator,
+/// mapping each sampling-space point `x` to original-coordinate conditional first and second
+/// moments `(E[z | x], E[z^2 | x])` of length `moment_dim` (e.g. exact Rao-Blackwellized
+/// moments under Schur collapse or forward-pushed draws under structural non-centering).
+///
+/// # Errors
+/// Returns [`VNextError::InvalidInput`] if called under [`OutputContract::IndependentBatch`] or
+/// on a zero-dimensional target/moment vector, or [`VNextError::Numerical`] if proposal fitting
+/// fails, mapped moments are non-finite, or importance weights vanish in any replicate.
+pub fn run_integral_estimate_mapped<T, F>(
+    target: &T,
+    pilot_draws: &[Vec<f64>],
+    contract: OutputContract,
+    seed: u64,
+    budget: u64,
+    moment_dim: usize,
+    map_moments: F,
+) -> Result<IntegralEstimateSummary, VNextError>
+where
+    T: Target + Sync,
+    F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError>,
+{
     if v06_output_contract_allows_rqmc(output_contract_tag(contract)) != 1 {
         return Err(VNextError::InvalidInput(
             "RQMC/antithetic integral estimation is forbidden under OutputContract::IndependentBatch"
@@ -461,9 +508,11 @@ pub fn run_integral_estimate<T: Target + Sync>(
     }
 
     let dim = target.dim();
-    if dim == 0 {
+    if dim == 0 || moment_dim == 0 {
         return Err(VNextError::InvalidInput("zero-dimensional target".into()));
     }
+    let normalization_provenance = target.normalization();
+    let is_absolute_evidence = matches!(normalization_provenance, NormalizationProvenance::Exact);
     let n_replicates = DEFAULT_N_REPLICATES;
     if budget < (n_replicates as u64) * 4 {
         return Err(VNextError::InvalidInput(
@@ -596,8 +645,8 @@ pub fn run_integral_estimate<T: Target + Sync>(
     let sobol = SobolNet::new(sobol_dims);
 
     let mut rep_log_z = Vec::with_capacity(n_replicates);
-    let mut rep_means = vec![Vec::with_capacity(n_replicates); dim];
-    let mut rep_m2 = vec![Vec::with_capacity(n_replicates); dim];
+    let mut rep_means = vec![Vec::with_capacity(n_replicates); moment_dim];
+    let mut rep_m2 = vec![Vec::with_capacity(n_replicates); moment_dim];
     let mut all_lw = Vec::with_capacity(n_replicates * points_per_rep);
 
     let mut theta_p = vec![0.0; dim];
@@ -666,24 +715,55 @@ pub fn run_integral_estimate<T: Target + Sync>(
         }
 
         let log_z_r = logsumexp(&rep_lw) - (points_per_rep as f64).ln();
+        if !log_z_r.is_finite() {
+            return Err(VNextError::Numerical(format!(
+                "importance weights vanished or became non-finite in RQMC replicate {r} (log_z_r={log_z_r})"
+            )));
+        }
         rep_log_z.push(log_z_r);
         let w_r = normalize_log_weights(&rep_lw);
-        for j in 0..dim {
-            let mut m1 = 0.0;
-            let mut m2 = 0.0;
-            for (x, &wi) in rep_xs.iter().zip(w_r.iter()) {
-                m1 += wi * x[j];
-                m2 += wi * x[j] * x[j];
+        if w_r.iter().any(|w| !w.is_finite()) || w_r.iter().sum::<f64>() <= 0.0 {
+            return Err(VNextError::Numerical(format!(
+                "normalized importance weights undefined in RQMC replicate {r}"
+            )));
+        }
+        let mut m1_acc = vec![0.0_f64; moment_dim];
+        let mut m2_acc = vec![0.0_f64; moment_dim];
+        for (x, &wi) in rep_xs.iter().zip(w_r.iter()) {
+            if wi == 0.0 {
+                continue;
             }
-            rep_means[j].push(m1);
-            rep_m2[j].push(m2);
+            let (m1_x, m2_x) = map_moments(x)?;
+            if m1_x.len() != moment_dim || m2_x.len() != moment_dim {
+                return Err(VNextError::InvalidInput(
+                    "mapped moment dimension mismatch".into(),
+                ));
+            }
+            for j in 0..moment_dim {
+                if !m1_x[j].is_finite() || !m2_x[j].is_finite() {
+                    return Err(VNextError::Numerical(
+                        "non-finite mapped moment in RQMC replicate".into(),
+                    ));
+                }
+                m1_acc[j] += wi * m1_x[j];
+                m2_acc[j] += wi * m2_x[j];
+            }
+        }
+        for j in 0..moment_dim {
+            rep_means[j].push(m1_acc[j]);
+            rep_m2[j].push(m2_acc[j]);
         }
         all_lw.extend_from_slice(&rep_lw);
     }
 
     let r_f = n_replicates as f64;
     let log_z_hat = logsumexp(&rep_log_z) - r_f.ln();
-    let log_z_mcse = if n_replicates >= 2 && log_z_hat.is_finite() {
+    if !log_z_hat.is_finite() {
+        return Err(VNextError::Numerical(
+            "overall importance weights vanished or became non-finite".into(),
+        ));
+    }
+    let log_z_mcse = if n_replicates >= 2 {
         let rel_var: f64 = rep_log_z
             .iter()
             .map(|&lz| {
@@ -697,10 +777,10 @@ pub fn run_integral_estimate<T: Target + Sync>(
         f64::NAN
     };
 
-    let mut mean_estimate = Vec::with_capacity(dim);
-    let mut mean_mcse = Vec::with_capacity(dim);
-    let mut second_moment_estimate = Vec::with_capacity(dim);
-    for j in 0..dim {
+    let mut mean_estimate = Vec::with_capacity(moment_dim);
+    let mut mean_mcse = Vec::with_capacity(moment_dim);
+    let mut second_moment_estimate = Vec::with_capacity(moment_dim);
+    for j in 0..moment_dim {
         mean_estimate.push(rep_means[j].iter().sum::<f64>() / r_f);
         mean_mcse.push(variance(&rep_means[j]).sqrt() / r_f.sqrt());
         second_moment_estimate.push(rep_m2[j].iter().sum::<f64>() / r_f);
@@ -712,6 +792,9 @@ pub fn run_integral_estimate<T: Target + Sync>(
         .unwrap_or(f64::NAN);
 
     Ok(IntegralEstimateSummary {
+        normalization_provenance,
+        is_absolute_evidence,
+        absolute_log_z_hat: is_absolute_evidence.then_some(log_z_hat),
         log_z_hat,
         log_z_mcse,
         mean_estimate,
@@ -918,5 +1001,68 @@ mod tests {
         .expect("zero-sum safe");
         assert_eq!(zero_lift.outer_weight, 0.0);
         assert_eq!(zero_lift.log_outer_weight, f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn adversarial_factorized_leaf_lift_accumulates_in_log_space() {
+        // Astra P0.6: [800.0, -800.0] must cancel cleanly in log space to 1.0 (not inf * 0 = 0).
+        let c0 = vec![vec![0.0]];
+        let c1 = vec![vec![1.0]];
+        let blocks = [
+            LeafBlockCandidates {
+                candidates: &c0,
+                log_weights: &[800.0],
+            },
+            LeafBlockCandidates {
+                candidates: &c1,
+                log_weights: &[-800.0],
+            },
+        ];
+        let mut rng = Substream::new(13, PhaseDomain::Production, 0, 0);
+        let lift = eval_factorized_leaf_lift(0.0, &blocks, &mut rng).expect("must not overflow");
+        assert!((lift.log_outer_weight - 0.0).abs() < 1e-12);
+        assert!((lift.outer_weight - 1.0).abs() < 1e-12);
+
+        // NaN or +inf must return None rather than masquerading as zero mass.
+        let bad = [LeafBlockCandidates {
+            candidates: &c0,
+            log_weights: &[f64::NAN],
+        }];
+        assert!(eval_factorized_leaf_lift(0.0, &bad, &mut rng).is_none());
+        let inf_bad = [LeafBlockCandidates {
+            candidates: &c0,
+            log_weights: &[f64::INFINITY],
+        }];
+        assert!(eval_factorized_leaf_lift(0.0, &inf_bad, &mut rng).is_none());
+    }
+
+    #[test]
+    fn adversarial_zero_weight_uniform_returns_error_not_zero_mean() {
+        // Astra P0.7: Uniform(1e6, 1e6+1) with pilot near 0 gives all -inf weights;
+        // must return Err rather than Ok(mean_estimate = [0.0]).
+        struct FarUniform;
+        impl Target for FarUniform {
+            fn dim(&self) -> usize {
+                1
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                if (1_000_000.0..=1_000_001.0).contains(&x[0]) {
+                    0.0
+                } else {
+                    f64::NEG_INFINITY
+                }
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                grad[0] = 0.0;
+                self.log_density(x)
+            }
+        }
+        let target = FarUniform;
+        let pilot = vec![vec![0.0], vec![0.1], vec![-0.1], vec![0.2]];
+        let res = run_integral_estimate(&target, &pilot, OutputContract::IntegralEstimate, 7, 1024);
+        assert!(
+            res.is_err(),
+            "zero-weight IntegralEstimate must return Err, got {res:?}"
+        );
     }
 }

@@ -93,6 +93,30 @@ pub trait Real:
     fn normal_lccdf(&self) -> Self {
         (-self.clone()).normal_lcdf()
     }
+    /// Stable `ln (e^a + e^b)` handling `-inf` endpoints and extreme separation cleanly.
+    #[must_use]
+    #[allow(clippy::float_cmp)]
+    fn log_add_exp(a: &Self, b: &Self) -> Self {
+        let av = a.value();
+        let bv = b.value();
+        if av.is_nan() || bv.is_nan() {
+            return Self::cst(f64::NAN);
+        }
+        if av == f64::NEG_INFINITY {
+            return b.clone();
+        }
+        if bv == f64::NEG_INFINITY {
+            return a.clone();
+        }
+        if av == f64::INFINITY || bv == f64::INFINITY {
+            return Self::cst(f64::INFINITY);
+        }
+        if av >= bv {
+            a.clone() + (b.clone() - a.clone()).exp().ln_1p()
+        } else {
+            b.clone() + (a.clone() - b.clone()).exp().ln_1p()
+        }
+    }
     /// Stable `ln (e^a - e^b)` for `b < a` (Stan `log_diff_exp`), branching only on
     /// `value()` so every semantics (point, dual, jet, interval enclosure) follows the
     /// same exact identity `a + ln(1 - e^{b-a})`.
@@ -253,6 +277,10 @@ impl Real for f64 {
     #[inline]
     fn normal_lcdf(&self) -> Self {
         special::normal_lcdf(*self)
+    }
+    #[inline]
+    fn log_add_exp(a: &Self, b: &Self) -> Self {
+        special::log_add_exp(*a, *b)
     }
     #[inline]
     fn log_diff_exp(a: &Self, b: &Self) -> Self {
