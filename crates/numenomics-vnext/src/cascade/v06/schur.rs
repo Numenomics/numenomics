@@ -31,6 +31,62 @@ use crate::target::Target;
 /// Maximum elimination block dimension accepted by [`SchurCollapseSpec::new`].
 pub const MAX_SCHUR_BLOCK_DIM: u32 = 4096;
 
+/// Maximum tolerable relative rounding error `eps * max(|g0|, |g1|) / H_{ii}` when recovering
+/// conditional precisions via exact unit-step gradient secants. This is a screening threshold
+/// against catastrophic cancellation when `|g_W(u, 0)| >> |H(u) v_c|` (retaining `>= ~7`
+/// significant digits on diagonal entries; dense blocks additionally check `||H^{-1}||_inf * ||ΔH||_inf`).
+const MAX_SECANT_REL_ROUND_ERR: f64 = 1e-7;
+
+#[inline]
+fn secant_diag_well_conditioned(g0: f64, g1: f64, diff: f64) -> bool {
+    if !g0.is_finite() || !g1.is_finite() || !diff.is_finite() || !(diff > 0.0) {
+        return false;
+    }
+    let scale = g0.abs().max(g1.abs());
+    if scale > 0.0 && f64::EPSILON * scale > MAX_SECANT_REL_ROUND_ERR * diff {
+        return false;
+    }
+    true
+}
+
+/// Verify that a recovered dense precision matrix `H` is well-conditioned relative to its
+/// row-wise entrywise recovery uncertainty `row_delta`:
+/// `||H^{-1}||_2 * ||ΔH||_2 <= ||H^{-1}||_inf * ||ΔH||_inf <= MAX_SECANT_REL_ROUND_ERR`.
+/// Rejects blocks where small entry rounding errors dominate weak eigenvalues (and therefore
+/// conditional variances in `H^{-1}`).
+fn dense_cond_well_conditioned(
+    h_inv: &[f64],
+    b: usize,
+    support_pairs: &[(usize, usize)],
+    row_delta: &[f64],
+) -> bool {
+    if h_inv.len() < b * b || row_delta.len() < b || h_inv.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let mut h_inv_inf = 0.0_f64;
+    for r in 0..b {
+        let mut row_sum = 0.0_f64;
+        for c in 0..b {
+            row_sum += h_inv[r * b + c].abs();
+        }
+        h_inv_inf = h_inv_inf.max(row_sum);
+    }
+    let mut dh_row_sums = vec![0.0_f64; b];
+    for &(r, c) in support_pairs {
+        let d = if r == c {
+            row_delta[r]
+        } else {
+            row_delta[r].max(row_delta[c])
+        };
+        dh_row_sums[r] += d;
+    }
+    let dh_inf = dh_row_sums.into_iter().fold(0.0_f64, f64::max);
+    if !h_inv_inf.is_finite() || !dh_inf.is_finite() {
+        return false;
+    }
+    h_inv_inf * dh_inf <= MAX_SECANT_REL_ROUND_ERR
+}
+
 /// Verified specification for conditional-Gaussian Schur collapse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchurCollapseSpec {
@@ -298,6 +354,7 @@ pub struct SchurCollapsedTarget<'a, T: Target + ?Sized> {
     hessian_mode: SchurHessianMode,
     symbolic_diag_prec: Option<Vec<SymDiagPrecGroup>>,
     stationarity_failures: AtomicU64,
+    recovery_failures: AtomicU64,
 }
 
 impl<T: Target + ?Sized> core::fmt::Debug for SchurCollapsedTarget<'_, T> {
@@ -323,6 +380,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             hessian_mode: SchurHessianMode::MeteredHvp,
             symbolic_diag_prec: None,
             stationarity_failures: AtomicU64::new(0),
+            recovery_failures: AtomicU64::new(0),
         }
     }
 
@@ -336,6 +394,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             hessian_mode: SchurHessianMode::ExactSecant,
             symbolic_diag_prec: None,
             stationarity_failures: AtomicU64::new(0),
+            recovery_failures: AtomicU64::new(0),
         }
     }
 
@@ -348,6 +407,24 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
     /// Reset the stationarity guard failure counter.
     pub fn reset_stationarity_failures(&self) {
         self.stationarity_failures.store(0, Ordering::Relaxed);
+    }
+
+    /// Number of numerical precision recovery / conditioning failures observed outside setup
+    /// probes (e.g., rejected `ExactSecant` cancellations, ill-conditioned dense solves, or
+    /// non-PD factorizations at in-support points).
+    #[must_use]
+    pub fn recovery_failures(&self) -> u64 {
+        self.recovery_failures.load(Ordering::Relaxed)
+    }
+
+    /// Reset the numerical recovery failure counter.
+    pub fn reset_recovery_failures(&self) {
+        self.recovery_failures.store(0, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_recovery_failure(&self) {
+        self.recovery_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// True if verified symbolic diagonal precisions are active (2 metered grads per core step,
@@ -503,8 +580,10 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             return false;
         }
         for i in 0..b {
-            let val = g_w0[i] - g1[self.spec.elim_coords[i]];
-            if !val.is_finite() {
+            let g0_i = g_w0[i];
+            let g1_i = g1[self.spec.elim_coords[i]];
+            let val = g0_i - g1_i;
+            if !secant_diag_well_conditioned(g0_i, g1_i, val) {
                 return false;
             }
             diag_out[i] = val;
@@ -513,10 +592,20 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
     }
 
     /// Recover `H_WW(x)` via `n_colors` exact unit-step gradient secant calls.
-    fn recover_h_ww_dense_secant(&self, x0: &[f64], g_w0: &[f64], h_out: &mut [f64]) -> bool {
+    ///
+    /// On success, returns per-row entrywise rounding uncertainty bounds
+    /// `f64::EPSILON * max(|g_W(u, 0)_r|, |g_W(u, v_c)_r|, |H_{rr}|)` for downstream dense
+    /// conditioning checks.
+    fn recover_h_ww_dense_secant(
+        &self,
+        x0: &[f64],
+        g_w0: &[f64],
+        h_out: &mut [f64],
+    ) -> Option<Vec<f64>> {
         let d = self.spec.total_dim;
         let b = self.spec.elim_dim();
         h_out.fill(0.0);
+        let mut row_max_g_scale: Vec<f64> = g_w0.iter().map(|v| v.abs()).collect();
         let mut x1 = vec![0.0; d];
         let mut g1 = vec![0.0; d];
         for (color, cols) in self.spec.color_groups.iter().enumerate() {
@@ -526,17 +615,37 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             }
             let lp1 = self.inner.log_density_grad(&x1, &mut g1);
             if !lp1.is_finite() {
-                return false;
+                return None;
             }
             for &(row, col) in &self.spec.support_pairs {
                 if self.spec.cpr_colors[col] == color {
-                    let val = g_w0[row] - g1[self.spec.elim_coords[row]];
-                    if !val.is_finite() {
-                        return false;
+                    let g0_r = g_w0[row];
+                    let g1_r = g1[self.spec.elim_coords[row]];
+                    let val = g0_r - g1_r;
+                    if !g0_r.is_finite() || !g1_r.is_finite() || !val.is_finite() {
+                        return None;
                     }
+                    if row == col && !secant_diag_well_conditioned(g0_r, g1_r, val) {
+                        return None;
+                    }
+                    row_max_g_scale[row] = row_max_g_scale[row].max(g1_r.abs());
                     h_out[row * b + col] = val;
                 }
             }
+        }
+        // Guard every row (including off-diagonal entries, which may legitimately be 0.0)
+        // against rounding noise from extreme linear gradients `|g_W| >> H_{rr}`.
+        let mut row_delta = vec![0.0_f64; b];
+        for r in 0..b {
+            let h_diag = h_out[r * b + r];
+            if !h_diag.is_finite()
+                || !(h_diag > 0.0)
+                || (row_max_g_scale[r] > 0.0
+                    && f64::EPSILON * row_max_g_scale[r] > MAX_SECANT_REL_ROUND_ERR * h_diag)
+            {
+                return None;
+            }
+            row_delta[r] = f64::EPSILON * row_max_g_scale[r].max(h_diag.abs());
         }
         for &(row, col) in &self.spec.support_pairs {
             if row < col {
@@ -545,7 +654,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 h_out[col * b + row] = avg;
             }
         }
-        true
+        Some(row_delta)
     }
 
     /// Recover diagonal entries of `H_WW(x)` via a single metered HVP (`is_diagonal` fast path).
@@ -637,6 +746,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
             let gv = g0[idx];
             if !gv.is_finite() {
+                self.record_recovery_failure();
                 return None;
             }
             g_w0[i] = gv;
@@ -661,6 +771,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     SchurHessianMode::MeteredHvp => self.recover_h_ww_diag(&x0, &mut diag),
                 };
                 if !ok {
+                    self.record_recovery_failure();
                     return None;
                 }
             }
@@ -669,10 +780,12 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             for i in 0..b {
                 let h = diag[i];
                 if !(h > 0.0) || !h.is_finite() {
+                    self.record_recovery_failure();
                     return None;
                 }
                 w_star[i] = g_w0[i] / h;
                 if !w_star[i].is_finite() {
+                    self.record_recovery_failure();
                     return None;
                 }
                 log_det_h += h.ln();
@@ -685,22 +798,43 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             })
         } else {
             let mut h_mat = vec![0.0; b * b];
-            let ok = match self.hessian_mode {
+            let row_delta = match self.hessian_mode {
                 SchurHessianMode::ExactSecant => {
-                    self.recover_h_ww_dense_secant(&x0, &g_w0, &mut h_mat)
+                    let Some(delta) = self.recover_h_ww_dense_secant(&x0, &g_w0, &mut h_mat) else {
+                        self.record_recovery_failure();
+                        return None;
+                    };
+                    delta
                 }
-                SchurHessianMode::MeteredHvp => self.recover_h_ww_dense(&x0, &mut h_mat),
+                SchurHessianMode::MeteredHvp => {
+                    if !self.recover_h_ww_dense(&x0, &mut h_mat) {
+                        self.record_recovery_failure();
+                        return None;
+                    }
+                    (0..b)
+                        .map(|r| f64::EPSILON * h_mat[r * b + r].abs())
+                        .collect()
+                }
             };
-            if !ok {
+            if linalg::cholesky(&mut h_mat, b).is_err() {
+                self.record_recovery_failure();
                 return None;
             }
-            linalg::cholesky(&mut h_mat, b).ok()?;
+            // Control inverse conditioning relative to recovery uncertainty so small entry
+            // rounding errors cannot dominate weak eigenvalues or conditional variances.
+            let h_inv = linalg::chol_inverse(&h_mat, b);
+            if !dense_cond_well_conditioned(&h_inv, b, &self.spec.support_pairs, &row_delta) {
+                self.record_recovery_failure();
+                return None;
+            }
             let log_det_h = linalg::chol_log_det(&h_mat, b);
             if !log_det_h.is_finite() {
+                self.record_recovery_failure();
                 return None;
             }
             let w_star = linalg::chol_solve(&h_mat, b, &g_w0);
             if w_star.iter().any(|v| !v.is_finite()) {
+                self.record_recovery_failure();
                 return None;
             }
             Some(ConditionalSolution {
@@ -747,6 +881,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
                 let gv = g0[idx];
                 if !gv.is_finite() {
+                    self.record_recovery_failure();
                     if let Some(g) = grad_out {
                         g.fill(0.0);
                     }
@@ -760,6 +895,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             for (gi, grp) in groups.iter().enumerate() {
                 let h = grp.expr.eval_val(u, &mut sc.tape);
                 if !(h > 0.0) || !h.is_finite() {
+                    self.record_recovery_failure();
                     if let Some(g) = grad_out {
                         g.fill(0.0);
                     }
@@ -771,6 +907,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 for &i in &grp.members {
                     let wi = sc.g_w0[i] * inv_h;
                     if !wi.is_finite() {
+                        self.record_recovery_failure();
                         if let Some(g) = grad_out {
                             g.fill(0.0);
                         }
@@ -785,6 +922,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             let g_star = &mut sc.g_star[..d];
             let lp_star = self.inner.log_density_grad(x_star, g_star);
             if !lp_star.is_finite() {
+                self.record_recovery_failure();
                 if let Some(g) = grad_out {
                     g.fill(0.0);
                 }
@@ -814,6 +952,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
 
             let lp_u = lp_star + (b as f64) * HALF_LN_2PI - 0.5 * log_det_h;
             if !lp_u.is_finite() {
+                self.record_recovery_failure();
                 if let Some(g) = grad_out {
                     g.fill(0.0);
                 }
@@ -825,6 +964,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 for (j, &idx) in self.spec.core_coords.iter().enumerate() {
                     let gv = g_star[idx];
                     if !gv.is_finite() {
+                        self.record_recovery_failure();
                         grad.fill(0.0);
                         return f64::NEG_INFINITY;
                     }
@@ -836,6 +976,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     let _ = grp.expr.eval_val_and_accum_grad(u, mult, g_u, &mut sc.tape);
                 }
                 if !simd::all_finite(g_u) {
+                    self.record_recovery_failure();
                     grad.fill(0.0);
                     return f64::NEG_INFINITY;
                 }
@@ -858,6 +999,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let mut g_star = vec![0.0; d];
         let lp_star = self.inner.log_density_grad(&x_star, &mut g_star);
         if !lp_star.is_finite() {
+            self.record_recovery_failure();
             return None;
         }
 
@@ -881,6 +1023,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         for (j, &idx) in self.spec.core_coords.iter().enumerate() {
             let gv = g_star[idx];
             if !gv.is_finite() {
+                self.record_recovery_failure();
                 return None;
             }
             g_u_star[j] = gv;
@@ -888,6 +1031,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
 
         let lp_u = lp_star + (b as f64) * HALF_LN_2PI - 0.5 * sol.log_det_h;
         if !lp_u.is_finite() {
+            self.record_recovery_failure();
             return None;
         }
 
@@ -914,6 +1058,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             PrecisionFactor::Dense(l) => linalg::chol_inverse(&l, b),
         };
         if !mean_full.iter().all(|v| v.is_finite()) || !cov_w.iter().all(|v| v.is_finite()) {
+            self.record_recovery_failure();
             return None;
         }
         Some((mean_full, cov_w))
@@ -934,6 +1079,9 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             .collect();
         let mut x = vec![0.0; self.spec.total_dim];
         self.assemble(u, Some(&w), &mut x);
+        if !x.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         Some(x)
     }
 
@@ -974,6 +1122,9 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let mut x_minus = vec![0.0; self.spec.total_dim];
         self.assemble(u, Some(&w_plus), &mut x_plus);
         self.assemble(u, Some(&w_minus), &mut x_minus);
+        if !x_plus.iter().all(|v| v.is_finite()) || !x_minus.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         Some((x_plus, x_minus))
     }
 
@@ -1055,6 +1206,7 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
                             }
                         };
                         if !ok_p {
+                            self.record_recovery_failure();
                             grad.fill(0.0);
                             return f64::NEG_INFINITY;
                         }
@@ -1076,6 +1228,7 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
                             }
                         };
                         if !ok_m {
+                            self.record_recovery_failure();
                             grad.fill(0.0);
                             return f64::NEG_INFINITY;
                         }
@@ -1110,6 +1263,7 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
                                         gw_tmp[i] = g_tmp[idx];
                                     }
                                     self.recover_h_ww_dense_secant(&x_pert, &gw_tmp, &mut h_plus)
+                                        .is_some()
                                 }
                             }
                             SchurHessianMode::MeteredHvp => {
@@ -1117,6 +1271,7 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
                             }
                         };
                         if !ok_p {
+                            self.record_recovery_failure();
                             grad.fill(0.0);
                             return f64::NEG_INFINITY;
                         }
@@ -1131,6 +1286,7 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
                                         gw_tmp[i] = g_tmp[idx];
                                     }
                                     self.recover_h_ww_dense_secant(&x_pert, &gw_tmp, &mut h_minus)
+                                        .is_some()
                                 }
                             }
                             SchurHessianMode::MeteredHvp => {
@@ -1138,6 +1294,7 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
                             }
                         };
                         if !ok_m {
+                            self.record_recovery_failure();
                             grad.fill(0.0);
                             return f64::NEG_INFINITY;
                         }
@@ -1157,6 +1314,7 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
         }
 
         if g_u.iter().any(|v| !v.is_finite()) {
+            self.record_recovery_failure();
             grad.fill(0.0);
             return f64::NEG_INFINITY;
         }
@@ -1754,5 +1912,170 @@ mod tests {
         let lp = schur_nan.log_density_grad(&[0.2], &mut grad);
         assert!(!lp.is_finite());
         assert_eq!(schur_nan.log_density(&[0.2]), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn adversarial_exact_secant_rejects_catastrophic_cancellation() {
+        use numenomics_ir::graph::Expr;
+
+        // Quadratic target `lp(u, w) = -0.5 * u^2 - 0.5 * h * w^2 + lin * w` where `lin >> h`.
+        // At `lin = 1e14, h = 1.01`, `ulp(1e14) = 1/64 = 0.015625`, so `g(0) - g(1)` rounds
+        // inaccurately while remaining strictly positive (`~1.015625`); at `lin = 2^54, h = 1.0`,
+        // it cancels to exact `0.0`.
+        struct HugeLinearQuad {
+            h: f64,
+            lin: f64,
+        }
+        impl Target for HugeLinearQuad {
+            fn dim(&self) -> usize {
+                2
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * x[0] * x[0] - 0.5 * self.h * x[1] * x[1] + self.lin * x[1]
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                grad[0] = -x[0];
+                grad[1] = self.lin - self.h * x[1];
+                self.log_density(x)
+            }
+        }
+
+        for (h, lin) in [(1.01_f64, 1e14_f64), (1.0_f64, (1_u64 << 54) as f64)] {
+            let t = HugeLinearQuad { h, lin };
+            let spec =
+                SchurCollapseSpec::new(2, vec![1], vec![0], vec![(0, 0)], vec![0], 1, vec![], 1, 0)
+                    .unwrap();
+            let mut schur = SchurCollapsedTarget::new_exact_secant(&t, spec);
+            let mut g = [0.0; 1];
+            assert!(
+                !schur.log_density_grad(&[0.0], &mut g).is_finite(),
+                "h={h}, lin={lin}: cancelled ExactSecant must fail closed"
+            );
+            assert!(
+                schur.recovery_failures() > 0,
+                "h={h}, lin={lin}: rejected secant must record recovery_failures"
+            );
+            schur.reset_recovery_failures();
+            assert!(schur.solve_conditional(&[0.0]).is_none());
+            assert!(schur.recovery_failures() > 0);
+            schur.reset_recovery_failures();
+            let (ok_sym, _) = schur
+                .try_enable_symbolic_diag_prec(vec![CompiledScalarExpr::from_expr(&Expr::c(h))]);
+            assert!(
+                !ok_sym,
+                "h={h}, lin={lin}: symbolic verification must reject cancelled secant"
+            );
+            assert_eq!(
+                schur.recovery_failures(),
+                0,
+                "setup probes must not increment recovery_failures"
+            );
+        }
+
+        // Dense 2x2 block with extreme linear gradient on row 0 must also reject.
+        struct HugeLinearDense {
+            lin: f64,
+        }
+        impl Target for HugeLinearDense {
+            fn dim(&self) -> usize {
+                3
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let r0 = x[1];
+                let r1 = x[2];
+                -0.5 * x[0] * x[0] - 0.5 * (2.0 * r0 * r0 - r0 * r1 + 2.0 * r1 * r1) + self.lin * r0
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let r0 = x[1];
+                let r1 = x[2];
+                grad[0] = -x[0];
+                grad[1] = self.lin - 2.0 * r0 + 0.5 * r1;
+                grad[2] = 0.5 * r0 - 2.0 * r1;
+                self.log_density(x)
+            }
+        }
+        let dense = HugeLinearDense { lin: 1e14 };
+        let dense_spec = SchurCollapseSpec::new(
+            3,
+            vec![1, 2],
+            vec![0],
+            vec![(0, 0), (0, 1), (1, 0), (1, 1)],
+            vec![0, 1],
+            2,
+            vec![],
+            1,
+            0,
+        )
+        .unwrap();
+        let dense_schur = SchurCollapsedTarget::new_exact_secant(&dense, dense_spec);
+        let mut g = [0.0; 1];
+        assert!(!dense_schur.log_density_grad(&[0.0], &mut g).is_finite());
+
+        // Well-conditioned linear gradients (`|g0| / H << 1e8`) continue to pass accurately.
+        let ok_t = HugeLinearQuad { h: 1.0, lin: 1e4 };
+        let ok_spec =
+            SchurCollapseSpec::new(2, vec![1], vec![0], vec![(0, 0)], vec![0], 1, vec![], 1, 0)
+                .unwrap();
+        let ok_schur = SchurCollapsedTarget::new_exact_secant(&ok_t, ok_spec);
+        assert!(ok_schur.solve_conditional(&[0.0]).is_some());
+
+        // Very flat precision with modest shift (`scale / h = 1e3`) also passes.
+        let flat_t = HugeLinearQuad { h: 1e-8, lin: 1e-5 };
+        let flat_spec =
+            SchurCollapseSpec::new(2, vec![1], vec![0], vec![(0, 0)], vec![0], 1, vec![], 1, 0)
+                .unwrap();
+        let flat_schur = SchurCollapsedTarget::new_exact_secant(&flat_t, flat_spec);
+        assert!(flat_schur.solve_conditional(&[0.0]).is_some());
+    }
+
+    #[test]
+    fn adversarial_ill_conditioned_dense_two_color_block_is_rejected() {
+        // Astra follow-up finding #2: H = [[1, 1 - 9*2^-29], [1 - 9*2^-29, 1]], g = (2^28, 2^28).
+        // Row-wise checks and Cholesky pass, yet rounding error dominates the weak eigenvalue
+        // 9*2^-29 and underestimates Var((w1 - w2)/sqrt(2)) by ~44%.
+        struct IllCondDense2Color;
+        impl IllCondDense2Color {
+            const OFF: f64 = 1.0 - 9.0 / ((1_u64 << 29) as f64);
+            const LIN: f64 = (1_u64 << 28) as f64;
+        }
+        impl Target for IllCondDense2Color {
+            fn dim(&self) -> usize {
+                3
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let (u, w1, w2) = (x[0], x[1], x[2]);
+                let q = w1 * w1 + 2.0 * Self::OFF * w1 * w2 + w2 * w2;
+                -0.5 * u * u - 0.5 * q + Self::LIN * (w1 + w2)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let (u, w1, w2) = (x[0], x[1], x[2]);
+                grad[0] = -u;
+                grad[1] = Self::LIN - w1 - Self::OFF * w2;
+                grad[2] = Self::LIN - Self::OFF * w1 - w2;
+                self.log_density(x)
+            }
+        }
+
+        let target = IllCondDense2Color;
+        let spec = SchurCollapseSpec::new(
+            3,
+            vec![1, 2],
+            vec![0],
+            vec![(0, 0), (0, 1), (1, 0), (1, 1)],
+            vec![0, 1],
+            2,
+            vec![],
+            1,
+            0,
+        )
+        .expect("valid 2-color spec");
+        let schur = SchurCollapsedTarget::new_exact_secant(&target, spec);
+        assert!(
+            schur.conditional_full_moments(&[0.0]).is_none(),
+            "ill-conditioned 2-color dense block must be rejected instead of underestimating variance"
+        );
+        assert!(schur.recovery_failures() > 0);
+        let mut g = [0.0; 1];
+        assert!(!schur.log_density_grad(&[0.0], &mut g).is_finite());
     }
 }

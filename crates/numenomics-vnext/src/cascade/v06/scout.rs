@@ -560,23 +560,25 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
     // Sort descending by mode_lp so the highest-density representative anchors each cluster.
     valid_eps.sort_by(|a, b| b.mode_lp.total_cmp(&a.mode_lp));
 
-    // Cluster endpoints: merge two endpoints if their scale-normalized RMS distance is < 1.5
-    // OR the midpoint between them has no genuine valley dip (>= min(lp_a, lp_b) - 2.0).
+    // Cluster endpoints: merge two endpoints if their scale-normalized Euclidean distance is
+    // < 1.5 OR the midpoint between them has no genuine valley dip (>= min(lp_a, lp_b) - 2.0).
+    // Using unscaled L2 rather than RMS avoids 1/sqrt(d) dilution when modes separate along a
+    // low-dimensional subspace embedded in higher dimension.
     let mut clusters: Vec<(Vec<f64>, Vec<f64>, f64, usize, bool)> = Vec::new();
     let mut mid = vec![0.0_f64; d];
     for ep in valid_eps {
         let mut merged = false;
         for cl in &mut clusters {
-            let mut rms_sq = 0.0_f64;
+            let mut l2_sq = 0.0_f64;
             for j in 0..d {
                 let sc = cl.1[j].max(ep.diag_scale[j]).max(1e-2);
                 let diff = (ep.mode[j] - cl.0[j]) / sc;
-                rms_sq += diff * diff;
+                l2_sq += diff * diff;
             }
-            let rms = (rms_sq / (d as f64)).sqrt();
-            let same_basin = if rms < 1.5 {
+            let l2_sep = l2_sq.sqrt();
+            let same_basin = if l2_sep < 1.5 {
                 true
-            } else if rms < 12.0 {
+            } else {
                 // Midpoint valley test (1 density eval): no barrier => same basin.
                 for j in 0..d {
                     mid[j] = 0.5 * (cl.0[j] + ep.mode[j]);
@@ -584,12 +586,9 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
                 let lp_mid = target.log_density(&mid);
                 evals_used += 1;
                 lp_mid.is_finite() && lp_mid >= cl.2.min(ep.mode_lp) - 2.0
-            } else {
-                false
             };
             if same_basin {
                 cl.3 += 1;
-                cl.4 = cl.4 || ep.converged;
                 merged = true;
                 break;
             }
@@ -664,25 +663,27 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
     }
 
     // Verify genuine multimodality: at least 2 converged stationary modes with comparable mass
-    // (`weight >= 0.05`), genuine scale-normalized separation (`rms >= 2.5`), and a deep valley
-    // barrier (`> 6.0 nats`) so curved unimodal funnel ridges never falsely trigger MultiChartBridge.
+    // (`weight >= 0.05`), genuine scale-normalized L2 separation (`l2_sep >= 2.5`), and a deep
+    // valley barrier (`> 6.0 nats`) so curved unimodal funnel ridges never falsely trigger
+    // MultiChartBridge, while subspace-separated modes in higher dimension are not diluted by
+    // `1/sqrt(d)`.
     let mut multimodal = false;
     if survivors.len() >= 2
         && survivors[1].weight >= 0.05
         && survivors[0].converged
         && survivors[1].converged
     {
-        let mut rms_sq = 0.0_f64;
+        let mut l2_sq = 0.0_f64;
         for j in 0..d {
             let sc = survivors[0].diag_scale[j]
                 .max(survivors[1].diag_scale[j])
                 .max(1e-2);
             let diff = (survivors[0].mode[j] - survivors[1].mode[j]) / sc;
-            rms_sq += diff * diff;
+            l2_sq += diff * diff;
             mid[j] = 0.5 * (survivors[0].mode[j] + survivors[1].mode[j]);
         }
-        let rms = (rms_sq / (d as f64)).sqrt();
-        if rms >= 2.5 {
+        let l2_sep = l2_sq.sqrt();
+        if l2_sep >= 2.5 {
             let lp_mid = target.log_density(&mid);
             evals_used += 1;
             if !lp_mid.is_finite() || lp_mid < survivors[0].mode_lp.min(survivors[1].mode_lp) - 6.0
@@ -719,4 +720,139 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
 #[inline]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     numenomics_core::simd::dot(a, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 10D target with two symmetric modes separated only along a single coordinate
+    /// (plus 9 standard-normal nuisance dimensions) under a deterministic orthogonal rotation.
+    /// Under the old `1/sqrt(d)` RMS metric, a 6-sigma separation in 10D diluted to
+    /// `6 / sqrt(10) = 1.90 < 2.5` and missed `multimodal = true`.
+    struct SubspaceBimodal10D {
+        sep: f64,
+        q: [[f64; 10]; 10],
+    }
+
+    impl SubspaceBimodal10D {
+        fn new(sep: f64) -> Self {
+            // Build an orthogonal matrix via a product of Givens rotations across all 10 coords.
+            let mut q = [[0.0_f64; 10]; 10];
+            for (i, row) in q.iter_mut().enumerate() {
+                row[i] = 1.0;
+            }
+            for step in 0..9 {
+                let theta = 0.53 + 0.17 * (step as f64);
+                let (s, c) = theta.sin_cos();
+                for col in 0..10 {
+                    let a = q[step][col];
+                    let b = q[step + 1][col];
+                    q[step][col] = c * a - s * b;
+                    q[step + 1][col] = s * a + c * b;
+                }
+            }
+            Self { sep, q }
+        }
+    }
+
+    impl Target for SubspaceBimodal10D {
+        fn dim(&self) -> usize {
+            10
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            let mut g = [0.0; 10];
+            self.log_density_grad(x, &mut g)
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            let mut w = [0.0_f64; 10];
+            for i in 0..10 {
+                let mut acc = 0.0;
+                for j in 0..10 {
+                    acc += self.q[i][j] * x[j];
+                }
+                w[i] = acc;
+            }
+            let a = -0.5 * (w[0] - self.sep).powi(2);
+            let b = -0.5 * (w[0] + self.sep).powi(2);
+            let m = a.max(b);
+            let ea = (a - m).exp();
+            let eb = (b - m).exp();
+            let lse = m + (ea + eb).ln() - core::f64::consts::LN_2;
+            let pa = ea / (ea + eb);
+            let pb = eb / (ea + eb);
+
+            let mut gw = [0.0_f64; 10];
+            gw[0] = -pa * (w[0] - self.sep) - pb * (w[0] + self.sep);
+            let mut lp = lse;
+            for j in 1..10 {
+                lp -= 0.5 * w[j] * w[j];
+                gw[j] = -w[j];
+            }
+            for j in 0..10 {
+                let mut acc = 0.0;
+                for i in 0..10 {
+                    acc += self.q[i][j] * gw[i];
+                }
+                grad[j] = acc;
+            }
+            lp
+        }
+    }
+
+    #[test]
+    fn scout_detects_rotated_subspace_bimodal_without_dim_dilution() {
+        // Separation = 2 * 3.8 = 7.6 sigma along a single rotated direction in 10D
+        // (fails the old 1/sqrt(d) RMS threshold, passes unscaled L2).
+        let target = SubspaceBimodal10D::new(3.8);
+        let cfg = ScoutConfig::for_dim(10, 0, 42, false);
+        let report = run_parallel_scout(&target, cfg);
+        assert!(
+            report.basins.len() >= 2,
+            "expected >= 2 basins, got {}",
+            report.basins.len()
+        );
+        assert!(
+            report.multimodal,
+            "rotated 10D subspace bimodal target must set multimodal = true (basins={:?})",
+            report.basins.len()
+        );
+    }
+
+    #[test]
+    fn scout_does_not_misclassify_96d_unimodal_banana_as_multimodal() {
+        // Astra regression probe: x_0 ~ N(0, 3^2), x_1 | x_0 ~ N(x_0^2, 0.1^2),
+        // x_{2..95} ~ N(0, 1) with seed 2. Previously, an unconverged anchor on the curved
+        // ridge inherited `converged = true` from a merged endpoint and triggered multimodal.
+        struct Banana96D;
+        impl Target for Banana96D {
+            fn dim(&self) -> usize {
+                96
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut g = [0.0; 96];
+                self.log_density_grad(x, &mut g)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let x0 = x[0];
+                let r = x[1] - x0 * x0;
+                let inv_v0 = 1.0 / 9.0;
+                let inv_v1 = 100.0;
+                let mut lp = -0.5 * x0 * x0 * inv_v0 - 0.5 * r * r * inv_v1;
+                grad[0] = -x0 * inv_v0 + 2.0 * x0 * r * inv_v1;
+                grad[1] = -r * inv_v1;
+                for i in 2..96 {
+                    lp -= 0.5 * x[i] * x[i];
+                    grad[i] = -x[i];
+                }
+                lp
+            }
+        }
+        let cfg = ScoutConfig::for_dim(96, 0, 2, false);
+        let report = run_parallel_scout(&Banana96D, cfg);
+        assert!(
+            !report.multimodal,
+            "unimodal 96D banana must not set multimodal = true"
+        );
+    }
 }
