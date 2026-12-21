@@ -19,6 +19,7 @@ faer = ["dep:faer"]
 
 [dependencies]
 numenomics-core = { path = "../numenomics-core" }
+numenomics-kernels = { path = "../numenomics-kernels" }
 faer = { workspace = true, optional = true }
 serde.workspace = true
 # Exact (round-trip) float parsing of Stan JSON data.

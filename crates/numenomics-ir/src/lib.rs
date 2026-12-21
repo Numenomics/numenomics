@@ -35,6 +35,7 @@ pub mod error;
 pub mod graph;
 pub mod interval;
 pub mod linalg;
+pub mod model_graph;
 pub mod oracle;
 pub mod planner;
 pub mod scalar;
@@ -46,7 +47,13 @@ pub mod wiener;
 pub use error::{IrError, IrResult};
 pub use graph::{FactorGraph, FactorKind, Plate};
 pub use interval::{Interval, RayTaylor1, TaylorJet2};
+pub use model_graph::{
+    CertifiedSchurBlock, CompiledScalarExpr, ModelGraph, StructuralFunnelEdge, TapeScratch,
+    apply_funnel_forward, apply_funnel_inverse, apply_funnel_vjp,
+};
 pub use oracle::GraphOracle;
 pub use planner::{BackSampler, CompiledModelPlan, PlannerConfig, compile};
 pub use schema::{SupportConstraint, VarType};
-pub use stan_mir::{LiftLevel, LiftedModel, lift_stan_mir};
+pub use stan_mir::{
+    AffinePeel, LiftLevel, LiftOptions, LiftedModel, lift_stan_mir, lift_stan_mir_with_options,
+};

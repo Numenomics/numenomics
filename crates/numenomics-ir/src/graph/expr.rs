@@ -14,6 +14,8 @@ use crate::scalar::{Dual, Real};
 pub enum UnOp {
     /// `-x`.
     Neg,
+    /// `|x|`.
+    Abs,
     /// `e^x`.
     Exp,
     /// `ln x`.
@@ -102,6 +104,11 @@ impl Expr {
         Self::Un(op, Box::new(self))
     }
 
+    /// `|x|`.
+    #[must_use]
+    pub fn abs(self) -> Self {
+        self.un(UnOp::Abs)
+    }
     /// `e^x`.
     #[must_use]
     pub fn exp(self) -> Self {
@@ -220,6 +227,7 @@ impl Expr {
 fn fold_unary(op: UnOp, x: f64) -> Option<f64> {
     match op {
         UnOp::Neg => Some(-x),
+        UnOp::Abs => Some(x.abs()),
         UnOp::Square => Some(x * x),
         _ => None,
     }
@@ -280,6 +288,7 @@ impl Neg for Expr {
 pub(crate) fn apply_un<T: Real>(op: UnOp, x: &T) -> T {
     match op {
         UnOp::Neg => -x.clone(),
+        UnOp::Abs => x.abs_val(),
         UnOp::Exp => x.exp(),
         UnOp::Ln => x.ln(),
         UnOp::Sqrt => x.sqrt(),

@@ -1025,6 +1025,7 @@ version = "0.5.3"
 dependencies = [
  "faer",
  "numenomics-core",
+ "numenomics-kernels",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

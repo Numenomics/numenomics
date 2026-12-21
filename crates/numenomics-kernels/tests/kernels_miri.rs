@@ -1,7 +1,7 @@
-//! Direct contract and Miri tests across all 25 functions in `numenomics_kernels`.
+//! Direct contract and Miri tests across all 31 functions in `numenomics_kernels`.
 
 use numenomics_kernels::{
-    cascade, pfn, philox, slot_pool, soa_index, stage, v06_schedule, walnuts,
+    cascade, pfn, philox, slot_pool, soa_index, stage, v06_checkers, v06_schedule, walnuts,
 };
 
 #[test]
@@ -160,6 +160,93 @@ fn v06_schedule_control_contracts() {
     assert_eq!(v06_schedule::v06_basin_elbo_dominates(i64::MIN, 1, 1), 0);
     assert_eq!(
         v06_schedule::v06_basin_elbo_dominates(i64::MIN, i64::MIN, 1),
+        0
+    );
+}
+
+#[test]
+fn v06_checkers_contracts() {
+    // v06_ir_pass_admit_structural
+    assert_eq!(v06_checkers::v06_ir_pass_admit_structural(1, 0, 1), 1);
+    assert_eq!(
+        v06_checkers::v06_ir_pass_admit_structural(u32::MAX, 0, u32::MAX),
+        1
+    );
+    assert_eq!(v06_checkers::v06_ir_pass_admit_structural(0, 0, 1), 0);
+    assert_eq!(v06_checkers::v06_ir_pass_admit_structural(1, 1, 1), 0);
+    assert_eq!(
+        v06_checkers::v06_ir_pass_admit_structural(1, u32::MAX, 1),
+        0
+    );
+    assert_eq!(v06_checkers::v06_ir_pass_admit_structural(1, 0, 0), 0);
+
+    // v06_cpr_color_conflict
+    assert_eq!(v06_checkers::v06_cpr_color_conflict(1, 2, 5, 3, 3), 1);
+    assert_eq!(v06_checkers::v06_cpr_color_conflict(1, 5, 2, 3, 3), 1);
+    assert_eq!(v06_checkers::v06_cpr_color_conflict(0, 2, 5, 3, 3), 0);
+    assert_eq!(v06_checkers::v06_cpr_color_conflict(1, 2, 2, 3, 3), 0);
+    assert_eq!(v06_checkers::v06_cpr_color_conflict(1, 2, 5, 3, 4), 0);
+    assert_eq!(
+        v06_checkers::v06_cpr_color_conflict(u32::MAX, 0, u32::MAX, u32::MAX, u32::MAX),
+        1
+    );
+
+    // v06_schur_block_dims_valid (including overflow/underflow boundaries)
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(10, 7, 3, 4), 1);
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(4, 0, 4, 4), 1);
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(10, 10, 0, 4), 0);
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(10, 5, 5, 4), 0);
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(3, 0, 4, 10), 0);
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(10, 6, 3, 4), 0);
+    assert_eq!(
+        v06_checkers::v06_schur_block_dims_valid(u32::MAX, 0, u32::MAX, u32::MAX),
+        1
+    );
+    assert_eq!(
+        v06_checkers::v06_schur_block_dims_valid(u32::MAX - 1, 0, u32::MAX, u32::MAX),
+        0
+    );
+
+    // v06_output_contract_allows_rqmc
+    assert_eq!(v06_checkers::v06_output_contract_allows_rqmc(0), 0);
+    assert_eq!(v06_checkers::v06_output_contract_allows_rqmc(1), 1);
+    assert_eq!(v06_checkers::v06_output_contract_allows_rqmc(2), 0);
+    assert_eq!(v06_checkers::v06_output_contract_allows_rqmc(u32::MAX), 0);
+
+    // v06_sobol_digital_shift_xor (involution, identity, self-inverse, commutativity)
+    for point in [0_u32, 1, 0x1234_5678, 0xDEAD_BEEF, u32::MAX] {
+        assert_eq!(v06_checkers::v06_sobol_digital_shift_xor(point, 0), point);
+        assert_eq!(v06_checkers::v06_sobol_digital_shift_xor(point, point), 0);
+        for shift in [0_u32, 1, 0x5555_AAAA, 0xFFFF_0000, u32::MAX] {
+            let shifted = v06_checkers::v06_sobol_digital_shift_xor(point, shift);
+            assert_eq!(
+                v06_checkers::v06_sobol_digital_shift_xor(shifted, shift),
+                point
+            );
+            assert_eq!(
+                shifted,
+                v06_checkers::v06_sobol_digital_shift_xor(shift, point)
+            );
+        }
+    }
+
+    // v06_defensive_alpha_bps_valid
+    assert_eq!(v06_checkers::v06_defensive_alpha_bps_valid(500, 100), 1);
+    assert_eq!(v06_checkers::v06_defensive_alpha_bps_valid(1, 1), 1);
+    assert_eq!(
+        v06_checkers::v06_defensive_alpha_bps_valid(10_000, 10_000),
+        1
+    );
+    assert_eq!(v06_checkers::v06_defensive_alpha_bps_valid(100, 0), 0);
+    assert_eq!(
+        v06_checkers::v06_defensive_alpha_bps_valid(10_000, 10_001),
+        0
+    );
+    assert_eq!(v06_checkers::v06_defensive_alpha_bps_valid(99, 100), 0);
+    assert_eq!(v06_checkers::v06_defensive_alpha_bps_valid(10_001, 100), 0);
+    assert_eq!(v06_checkers::v06_defensive_alpha_bps_valid(u32::MAX, 1), 0);
+    assert_eq!(
+        v06_checkers::v06_defensive_alpha_bps_valid(u32::MAX, u32::MAX),
         0
     );
 }

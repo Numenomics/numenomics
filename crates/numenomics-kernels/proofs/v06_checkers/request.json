@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../src",
+    "crate_root": "v06_checkers.rs",
+    "crate_name": "v06_checkers",
+    "source_files": ["v06_checkers.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "v06_ir_pass_admit_structural",
+      "v06_cpr_color_conflict",
+      "v06_schur_block_dims_valid",
+      "v06_output_contract_allows_rqmc",
+      "v06_sobol_digital_shift_xor",
+      "v06_defensive_alpha_bps_valid"
+    ]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}
