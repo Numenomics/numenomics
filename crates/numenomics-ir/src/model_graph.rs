@@ -575,11 +575,11 @@ fn simplify_ln(e: &Expr) -> Expr {
         Expr::Un(UnOp::Sqrt, inner) => simplify_expr(&(Expr::c(0.5) * simplify_ln(&inner))),
         Expr::Un(UnOp::Square | UnOp::PowI(2), inner) => {
             let base = if prove_strictly_positive(&inner) {
-                *inner
+                (*inner).clone()
             } else if prove_strictly_negative(&inner) {
-                -*inner
+                -(*inner).clone()
             } else {
-                inner.abs()
+                (*inner).clone().abs()
             };
             simplify_expr(&(Expr::c(2.0) * simplify_ln(&base)))
         }
@@ -587,7 +587,7 @@ fn simplify_ln(e: &Expr) -> Expr {
             if prove_strictly_positive(&a) && prove_strictly_positive(&b) {
                 simplify_expr(&(simplify_ln(&a) + simplify_ln(&b)))
             } else if prove_strictly_negative(&a) && prove_strictly_negative(&b) {
-                simplify_expr(&(simplify_ln(&-*a) + simplify_ln(&-*b)))
+                simplify_expr(&(simplify_ln(&-(*a).clone()) + simplify_ln(&-(*b).clone())))
             } else {
                 Expr::Bin(BinOp::Mul, a, b).ln()
             }
@@ -596,7 +596,7 @@ fn simplify_ln(e: &Expr) -> Expr {
             if prove_strictly_positive(&a) && prove_strictly_positive(&b) {
                 simplify_expr(&(simplify_ln(&a) - simplify_ln(&b)))
             } else if prove_strictly_negative(&a) && prove_strictly_negative(&b) {
-                simplify_expr(&(simplify_ln(&-*a) - simplify_ln(&-*b)))
+                simplify_expr(&(simplify_ln(&-(*a).clone()) - simplify_ln(&-(*b).clone())))
             } else {
                 Expr::Bin(BinOp::Div, a, b).ln()
             }
@@ -796,19 +796,20 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
     for f in graph.factors() {
         match &f.kind {
             FactorKind::Normal if f.args.len() == 3 => {
-                let (Some(x_u), Some(mu_u), Some(sig_u)) = (
-                    tape_root_to_unc_expr(graph, &f.tape, f.args[0]),
-                    tape_root_to_unc_expr(graph, &f.tape, f.args[1]),
-                    tape_root_to_unc_expr(graph, &f.tape, f.args[2]),
-                ) else {
-                    continue;
-                };
-                let Expr::Slot(c) = simplify_expr(&x_u) else {
+                let Some(Expr::Slot(c)) =
+                    tape_root_to_unc_expr(graph, &f.tape, f.args[0]).map(|x| simplify_expr(&x))
+                else {
                     continue;
                 };
                 if edges_by_child.contains_key(&c) {
                     continue;
                 }
+                let (Some(mu_u), Some(sig_u)) = (
+                    tape_root_to_unc_expr(graph, &f.tape, f.args[1]),
+                    tape_root_to_unc_expr(graph, &f.tape, f.args[2]),
+                ) else {
+                    continue;
+                };
                 let mu_s = simplify_expr(&mu_u);
                 let phi_s = simplify_ln(&sig_u);
                 let mu_deps = expr_slots(&mu_s);

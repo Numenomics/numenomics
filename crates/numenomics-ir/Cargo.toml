@@ -21,7 +21,7 @@ faer = ["dep:faer"]
 numenomics-core = { path = "../numenomics-core" }
 numenomics-kernels = { path = "../numenomics-kernels" }
 faer = { workspace = true, optional = true }
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 # Exact (round-trip) float parsing of Stan JSON data.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true

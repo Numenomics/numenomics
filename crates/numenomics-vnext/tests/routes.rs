@@ -521,7 +521,10 @@ fn s27_overflow_safe_ir_constant_evaluator_keeps_feasible_level() {
     // (avoiding Expr constant folding) so the tape actually holds UnOp::Sigmoid + UnOp::Ln.
     let e0 = Expr::Un(
         UnOp::Ln,
-        Box::new(Expr::Un(UnOp::Sigmoid, Box::new(Expr::c(-720.0)))),
+        std::sync::Arc::new(Expr::Un(
+            UnOp::Sigmoid,
+            std::sync::Arc::new(Expr::c(-720.0)),
+        )),
     ) + Expr::c(720.0);
     g.add_factor(
         "z_table",

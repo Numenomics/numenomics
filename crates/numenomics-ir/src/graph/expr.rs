@@ -3,6 +3,8 @@
 
 use core::ops::{Add, Div, Mul, Neg, Sub};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +71,11 @@ pub enum BinOp {
     LogDiffExp,
 }
 
-/// Owned expression tree over constrained slots (builder-facing representation).
+/// Expression over constrained slots (builder-facing representation).
+///
+/// Children are reference counted, so cloning an expression is `O(1)` and values that are
+/// reused by later statements share their subexpressions. Traversals are still tree-sized
+/// unless they memoize on [`Arc`] identity.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     /// Constant.
@@ -79,9 +85,9 @@ pub enum Expr {
     /// Placeholder bound at evaluation time (used by marginal factors that integrate a slot).
     Hole,
     /// Unary application.
-    Un(UnOp, Box<Expr>),
+    Un(UnOp, Arc<Expr>),
     /// Binary application.
-    Bin(BinOp, Box<Expr>, Box<Expr>),
+    Bin(BinOp, Arc<Expr>, Arc<Expr>),
 }
 
 impl Expr {
@@ -103,7 +109,7 @@ impl Expr {
         {
             return Self::Const(v);
         }
-        Self::Un(op, Box::new(self))
+        Self::Un(op, Arc::new(self))
     }
 
     /// `|x|`.
@@ -197,9 +203,9 @@ impl Expr {
     pub fn map_slots(&self, f: &dyn Fn(usize) -> usize) -> Self {
         match self {
             Self::Slot(s) => Self::Slot(f(*s)),
-            Self::Un(op, a) => Self::Un(*op, Box::new(a.map_slots(f))),
+            Self::Un(op, a) => Self::Un(*op, Arc::new(a.map_slots(f))),
             Self::Bin(op, a, b) => {
-                Self::Bin(*op, Box::new(a.map_slots(f)), Box::new(b.map_slots(f)))
+                Self::Bin(*op, Arc::new(a.map_slots(f)), Arc::new(b.map_slots(f)))
             }
             Self::Const(_) | Self::Hole => self.clone(),
         }
@@ -257,7 +263,7 @@ fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
         (BinOp::Mul | BinOp::Div, _, Some(o)) if o == 1.0 => return a,
         _ => {}
     }
-    Expr::Bin(op, Box::new(a), Box::new(b))
+    Expr::Bin(op, Arc::new(a), Arc::new(b))
 }
 
 impl Add for Expr {
@@ -350,6 +356,42 @@ pub trait SlotSource<T> {
     fn disc(&self, s: usize) -> i64;
 }
 
+/// Multiply-rotate hasher for the small in-memory node keys of a tape. Lowering a model
+/// hashes every expression node several times, which dominates with the default hasher.
+#[derive(Clone, Copy, Debug, Default)]
+struct NodeHasher(u64);
+
+type NodeHash = BuildHasherDefault<NodeHasher>;
+
+impl Hasher for NodeHasher {
+    fn finish(&self) -> u64 {
+        // The table indexes with the low bits, which a multiplication mixes least.
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(u64::from(x));
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+
+    fn write_isize(&mut self, x: isize) {
+        self.write_usize(x.cast_unsigned());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TNodeKey {
     Const(u64),
@@ -377,7 +419,7 @@ pub struct LocalTape {
     /// Nodes in topological order.
     pub nodes: Vec<TNode>,
     #[serde(skip)]
-    cse_cache: HashMap<TNodeKey, u32>,
+    cse_cache: HashMap<TNodeKey, u32, NodeHash>,
 }
 
 /// Affine form `offset + sum_k coef_k * w_k` over eliminated coordinates, as tape node ids.
@@ -660,18 +702,35 @@ impl LocalTape {
         out
     }
 
-    /// Expand the sub-program rooted at `root` back into an expression tree.
+    /// Expand the sub-program rooted at `root` back into an expression. Tape nodes used more
+    /// than once are shared, so the result has as many nodes as the reachable sub-program.
     #[must_use]
     pub fn to_expr(&self, root: u32) -> Expr {
-        match self.nodes[root as usize] {
-            TNode::Const(x) => Expr::Const(x),
-            TNode::Slot(s) => Expr::Slot(s),
-            TNode::Hole => Expr::Hole,
-            TNode::Un(op, a) => Expr::Un(op, Box::new(self.to_expr(a))),
-            TNode::Bin(op, a, b) => {
-                Expr::Bin(op, Box::new(self.to_expr(a)), Box::new(self.to_expr(b)))
+        fn child(
+            nodes: &[TNode],
+            id: u32,
+            memo: &mut HashMap<u32, Arc<Expr>, NodeHash>,
+        ) -> Arc<Expr> {
+            if let Some(e) = memo.get(&id) {
+                return Arc::clone(e);
+            }
+            let e = Arc::new(build(nodes, id, memo));
+            memo.insert(id, Arc::clone(&e));
+            e
+        }
+        fn build(nodes: &[TNode], id: u32, memo: &mut HashMap<u32, Arc<Expr>, NodeHash>) -> Expr {
+            match nodes[id as usize] {
+                TNode::Const(x) => Expr::Const(x),
+                TNode::Slot(s) => Expr::Slot(s),
+                TNode::Hole => Expr::Hole,
+                TNode::Un(op, a) => Expr::Un(op, child(nodes, a, memo)),
+                TNode::Bin(op, a, b) => {
+                    let a = child(nodes, a, memo);
+                    Expr::Bin(op, a, child(nodes, b, memo))
+                }
             }
         }
+        build(&self.nodes, root, &mut HashMap::default())
     }
 
     /// Rebuild the tape substituting every slot `s` by the expression `f(s)`; returns the

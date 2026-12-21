@@ -13,6 +13,8 @@
 //!    exact triangular Jacobian `log |det J| = lambda * s + beta`): ports v0.2's `lambda*`
 //!    partial non-centering rule into the IR.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use super::{DecisionKind, PassRecord, PlanDecision, Restorer, skeleton};
@@ -142,11 +144,11 @@ fn tape_node_to_expr(nodes: &[TNode], root: u32, f_sub: &dyn Fn(usize) -> Expr) 
         TNode::Const(v) => Some(Expr::Const(v)),
         TNode::Slot(s) => Some(f_sub(s)),
         TNode::Hole => None,
-        TNode::Un(op, a) => Some(Expr::Un(op, Box::new(tape_node_to_expr(nodes, a, f_sub)?))),
+        TNode::Un(op, a) => Some(Expr::Un(op, Arc::new(tape_node_to_expr(nodes, a, f_sub)?))),
         TNode::Bin(op, a, b) => Some(Expr::Bin(
             op,
-            Box::new(tape_node_to_expr(nodes, a, f_sub)?),
-            Box::new(tape_node_to_expr(nodes, b, f_sub)?),
+            Arc::new(tape_node_to_expr(nodes, a, f_sub)?),
+            Arc::new(tape_node_to_expr(nodes, b, f_sub)?),
         )),
     }
 }
