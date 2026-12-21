@@ -10,3 +10,4 @@ pub mod oracle;
 pub mod plan;
 pub mod result;
 pub mod rng;
+pub mod simd;

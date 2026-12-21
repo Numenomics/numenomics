@@ -748,11 +748,7 @@ impl MultiParentFunnel {
 
 #[inline]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    let mut s = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        s += x * y;
-    }
-    s
+    numenomics_core::simd::dot(a, b)
 }
 
 #[inline]

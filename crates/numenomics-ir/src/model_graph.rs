@@ -56,34 +56,44 @@ impl CompiledScalarExpr {
     }
 
     /// Evaluate the scalar value at unconstrained point `u`.
+    #[inline]
     pub fn eval_val(&self, u: &[f64], scratch: &mut TapeScratch) -> f64 {
-        let n = self.tape.nodes.len();
-        scratch.vals.resize(n, 0.0);
-        for (i, node) in self.tape.nodes.iter().enumerate() {
-            scratch.vals[i] = match *node {
+        let nodes = &self.tape.nodes;
+        let root = self.root as usize;
+        // Fast path for single-node tapes (e.g. direct `Slot(p)` or `Const(c)`).
+        match nodes[root] {
+            TNode::Const(x) => return x,
+            TNode::Slot(s) => return u[s],
+            TNode::Hole => return f64::NAN,
+            _ => {}
+        }
+        let n = nodes.len();
+        if scratch.vals.len() < n {
+            scratch.vals.resize(n, 0.0);
+        }
+        let vals = &mut scratch.vals[..n];
+        for (i, node) in nodes.iter().enumerate() {
+            vals[i] = match *node {
                 TNode::Const(x) => x,
                 TNode::Slot(s) => u[s],
                 TNode::Hole => f64::NAN,
-                TNode::Un(op, a) => apply_un(op, &scratch.vals[a as usize]),
+                TNode::Un(op, a) => apply_un(op, &vals[a as usize]),
                 TNode::Bin(op, a, b) => match op {
-                    BinOp::Add => scratch.vals[a as usize] + scratch.vals[b as usize],
-                    BinOp::Sub => scratch.vals[a as usize] - scratch.vals[b as usize],
-                    BinOp::Mul => scratch.vals[a as usize] * scratch.vals[b as usize],
-                    BinOp::Div => scratch.vals[a as usize] / scratch.vals[b as usize],
-                    BinOp::LogAddExp => {
-                        f64::log_add_exp(&scratch.vals[a as usize], &scratch.vals[b as usize])
-                    }
-                    BinOp::LogDiffExp => {
-                        f64::log_diff_exp(&scratch.vals[a as usize], &scratch.vals[b as usize])
-                    }
+                    BinOp::Add => vals[a as usize] + vals[b as usize],
+                    BinOp::Sub => vals[a as usize] - vals[b as usize],
+                    BinOp::Mul => vals[a as usize] * vals[b as usize],
+                    BinOp::Div => vals[a as usize] / vals[b as usize],
+                    BinOp::LogAddExp => f64::log_add_exp(&vals[a as usize], &vals[b as usize]),
+                    BinOp::LogDiffExp => f64::log_diff_exp(&vals[a as usize], &vals[b as usize]),
                 },
             };
         }
-        scratch.vals[self.root as usize]
+        vals[root]
     }
 
     /// Evaluate `val = f(u)` and accumulate `grad_u[i] += mult * df/du_i` with zero heap
     /// allocations once `scratch` is warmed up.
+    #[inline]
     pub fn eval_val_and_accum_grad(
         &self,
         u: &[f64],
@@ -91,16 +101,30 @@ impl CompiledScalarExpr {
         grad_u: &mut [f64],
         scratch: &mut TapeScratch,
     ) -> f64 {
+        let root = self.root as usize;
+        match self.tape.nodes[root] {
+            TNode::Const(x) => return x,
+            TNode::Slot(s) => {
+                if mult != 0.0 {
+                    grad_u[s] += mult;
+                }
+                return u[s];
+            }
+            TNode::Hole => return f64::NAN,
+            _ => {}
+        }
         let val = self.eval_val(u, scratch);
         if mult == 0.0 {
             return val;
         }
         let n = self.tape.nodes.len();
-        scratch.adj.clear();
-        scratch.adj.resize(n, 0.0);
-        scratch.adj[self.root as usize] = mult;
+        if scratch.adj.len() < n {
+            scratch.adj.resize(n, 0.0);
+        }
+        scratch.adj[..n].fill(0.0);
+        scratch.adj[root] = mult;
         self.tape
-            .reverse_grad(&scratch.vals, &mut scratch.adj, grad_u);
+            .reverse_grad(&scratch.vals[..n], &mut scratch.adj[..n], grad_u);
         val
     }
 
@@ -242,18 +266,15 @@ pub fn apply_funnel_vjp_with_mask(
     for e in edges.iter().rev() {
         let c = e.child;
         let g_c = adj_u[c];
-        let phi = e.log_scale_expr.eval_val(u, scratch);
-        let mu = e
-            .loc_expr
-            .as_ref()
-            .map_or(0.0, |loc| loc.eval_val(u, scratch));
-        grad_v[c] = g_c * phi.exp();
-        if let Some(loc) = &e.loc_expr {
-            loc.eval_val_and_accum_grad(u, g_c, adj_u, scratch);
-        }
+        let mu = match &e.loc_expr {
+            Some(loc) => loc.eval_val_and_accum_grad(u, g_c, adj_u, scratch),
+            None => 0.0,
+        };
         let mult_phi = g_c * (u[c] - mu) + 1.0;
-        e.log_scale_expr
+        let phi = e
+            .log_scale_expr
             .eval_val_and_accum_grad(u, mult_phi, adj_u, scratch);
+        grad_v[c] = g_c * phi.exp();
     }
     for j in 0..dim {
         if !is_child[j] {

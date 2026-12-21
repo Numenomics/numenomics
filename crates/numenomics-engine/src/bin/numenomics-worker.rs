@@ -1262,20 +1262,29 @@ fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
             return None;
         }
         let stanc = discover_stanc_binary(args.stanc.as_ref())?;
-        let mir_out = process::Command::new(&stanc)
-            .arg("--debug-mir")
-            .arg(stan_path)
-            .output()
-            .ok()?;
+        // Run `--debug-mir` and `--info` concurrently to halve stanc3 startup latency.
+        let (mir_out, info_out) = std::thread::scope(|s| {
+            let h_mir = s.spawn(|| {
+                process::Command::new(&stanc)
+                    .arg("--debug-mir")
+                    .arg(stan_path)
+                    .output()
+            });
+            let h_info = s.spawn(|| {
+                process::Command::new(&stanc)
+                    .arg("--info")
+                    .arg(stan_path)
+                    .output()
+            });
+            (h_mir.join().ok(), h_info.join().ok())
+        });
+        let mir_out = mir_out?.ok()?;
         if !mir_out.status.success() {
             return None;
         }
         let mir = String::from_utf8(mir_out.stdout).ok()?;
-        let info = process::Command::new(&stanc)
-            .arg("--info")
-            .arg(stan_path)
-            .output()
-            .ok()
+        let info = info_out
+            .and_then(Result::ok)
             .filter(|o| o.status.success())
             .and_then(|o| String::from_utf8(o.stdout).ok());
         (mir, info)
