@@ -11,10 +11,12 @@
 //! 4. Envelope-theorem marginal gradient with central finite differences only over declared
 //!    `prec_parent_core_indices`.
 
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
+use numenomics_core::simd;
 use numenomics_ir::{CompiledScalarExpr, TapeScratch};
 use numenomics_kernels::v06_checkers::{
     v06_cpr_color_conflict, v06_ir_pass_admit_structural, v06_output_contract_allows_rqmc,
@@ -213,6 +215,80 @@ pub enum SchurHessianMode {
     ExactSecant,
 }
 
+/// Deduplicated symbolic diagonal precision group: one unique expression shared by
+/// `members` eliminated coordinates in `0..b`.
+struct SymDiagPrecGroup {
+    expr: CompiledScalarExpr,
+    members: Vec<usize>,
+}
+
+/// Thread-local zero-allocation scratch buffers for [`SchurCollapsedTarget`].
+struct SchurScratch {
+    x0: Vec<f64>,
+    g0: Vec<f64>,
+    x1: Vec<f64>,
+    g1: Vec<f64>,
+    x_star: Vec<f64>,
+    g_star: Vec<f64>,
+    g_w0: Vec<f64>,
+    w_star: Vec<f64>,
+    diag: Vec<f64>,
+    group_h: Vec<f64>,
+    h_mat: Vec<f64>,
+    g_u: Vec<f64>,
+    tape: TapeScratch,
+}
+
+impl SchurScratch {
+    fn new() -> Self {
+        Self {
+            x0: Vec::new(),
+            g0: Vec::new(),
+            x1: Vec::new(),
+            g1: Vec::new(),
+            x_star: Vec::new(),
+            g_star: Vec::new(),
+            g_w0: Vec::new(),
+            w_star: Vec::new(),
+            diag: Vec::new(),
+            group_h: Vec::new(),
+            h_mat: Vec::new(),
+            g_u: Vec::new(),
+            tape: TapeScratch::default(),
+        }
+    }
+
+    #[inline]
+    fn ensure_dims(&mut self, d: usize, b: usize, c: usize, n_groups: usize, need_dense: bool) {
+        if self.x0.len() < d {
+            self.x0.resize(d, 0.0);
+            self.g0.resize(d, 0.0);
+            self.x1.resize(d, 0.0);
+            self.g1.resize(d, 0.0);
+            self.x_star.resize(d, 0.0);
+            self.g_star.resize(d, 0.0);
+        }
+        if self.g_w0.len() < b {
+            self.g_w0.resize(b, 0.0);
+            self.w_star.resize(b, 0.0);
+            self.diag.resize(b, 0.0);
+        }
+        if self.g_u.len() < c {
+            self.g_u.resize(c, 0.0);
+        }
+        if self.group_h.len() < n_groups {
+            self.group_h.resize(n_groups, 0.0);
+        }
+        if need_dense && self.h_mat.len() < b * b {
+            self.h_mat.resize(b * b, 0.0);
+        }
+    }
+}
+
+thread_local! {
+    static SCHUR_TLS: RefCell<SchurScratch> = RefCell::new(SchurScratch::new());
+}
+
 /// Marginalized [`Target`] obtained by analytically integrating out a certified
 /// conditionally Gaussian block `w` over metered Hessian-vector products or exact unit-step
 /// gradient secants (optionally accelerated with setup-verified symbolic diagonal precisions).
@@ -220,7 +296,7 @@ pub struct SchurCollapsedTarget<'a, T: Target + ?Sized> {
     inner: &'a T,
     spec: SchurCollapseSpec,
     hessian_mode: SchurHessianMode,
-    symbolic_diag_prec: Option<Vec<CompiledScalarExpr>>,
+    symbolic_diag_prec: Option<Vec<SymDiagPrecGroup>>,
     stationarity_failures: AtomicU64,
 }
 
@@ -359,8 +435,38 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 return (false, evals);
             }
         }
-        self.symbolic_diag_prec = Some(exprs);
+        let mut groups: Vec<SymDiagPrecGroup> = Vec::new();
+        for (i, expr) in exprs.into_iter().enumerate() {
+            if let Some(g) = groups.iter_mut().find(|g| g.expr == expr) {
+                g.members.push(i);
+            } else {
+                groups.push(SymDiagPrecGroup {
+                    expr,
+                    members: vec![i],
+                });
+            }
+        }
+        self.symbolic_diag_prec = Some(groups);
         (true, evals)
+    }
+
+    #[inline]
+    fn with_scratch<R>(&self, f: impl FnOnce(&mut SchurScratch) -> R) -> R {
+        let d = self.spec.total_dim;
+        let b = self.spec.elim_dim();
+        let c = self.spec.core_dim();
+        let n_groups = self.symbolic_diag_prec.as_ref().map_or(0, Vec::len);
+        let need_dense = !self.spec.is_diagonal;
+        SCHUR_TLS.with(|cell| {
+            if let Ok(mut sc) = cell.try_borrow_mut() {
+                sc.ensure_dims(d, b, c, n_groups, need_dense);
+                f(&mut sc)
+            } else {
+                let mut sc = SchurScratch::new();
+                sc.ensure_dims(d, b, c, n_groups, need_dense);
+                f(&mut sc)
+            }
+        })
     }
 
     /// Access the verified collapse specification.
@@ -539,10 +645,13 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
 
         if self.spec.is_diagonal {
             let mut diag = vec![0.0; b];
-            if let Some(exprs) = &self.symbolic_diag_prec {
+            if let Some(groups) = &self.symbolic_diag_prec {
                 let mut scratch = TapeScratch::default();
-                for (i, expr) in exprs.iter().enumerate() {
-                    diag[i] = expr.eval_val(u, &mut scratch);
+                for g in groups {
+                    let h = g.expr.eval_val(u, &mut scratch);
+                    for &i in &g.members {
+                        diag[i] = h;
+                    }
                 }
             } else {
                 let ok = match self.hessian_mode {
@@ -601,6 +710,139 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 log_det_h,
             })
         }
+    }
+
+    /// Zero-allocation fast path for diagonal symbolic precision evaluation (log-density and
+    /// optional exact gradient), evaluating each deduplicated precision tape ONCE.
+    fn eval_symbolic_diag_fast(&self, u: &[f64], grad_out: Option<&mut [f64]>) -> f64 {
+        let d = self.spec.total_dim;
+        let b = self.spec.elim_dim();
+        let c = self.spec.core_dim();
+        if u.len() != c || !simd::all_finite(u) {
+            if let Some(g) = grad_out {
+                g.fill(0.0);
+            }
+            return f64::NEG_INFINITY;
+        }
+        let Some(groups) = &self.symbolic_diag_prec else {
+            if let Some(g) = grad_out {
+                g.fill(0.0);
+            }
+            return f64::NEG_INFINITY;
+        };
+
+        self.with_scratch(|sc| {
+            let x0 = &mut sc.x0[..d];
+            self.assemble(u, None, x0);
+            let g0 = &mut sc.g0[..d];
+            let lp0 = self.inner.log_density_grad(x0, g0);
+            if !lp0.is_finite() {
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            let mut g_w0_inf = 0.0_f64;
+            for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                let gv = g0[idx];
+                if !gv.is_finite() {
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                sc.g_w0[i] = gv;
+                g_w0_inf = g_w0_inf.max(gv.abs());
+            }
+
+            let mut log_det_h = 0.0_f64;
+            for (gi, grp) in groups.iter().enumerate() {
+                let h = grp.expr.eval_val(u, &mut sc.tape);
+                if !(h > 0.0) || !h.is_finite() {
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                sc.group_h[gi] = h;
+                let inv_h = h.recip();
+                log_det_h += (grp.members.len() as f64) * h.ln();
+                for &i in &grp.members {
+                    let wi = sc.g_w0[i] * inv_h;
+                    if !wi.is_finite() {
+                        if let Some(g) = grad_out {
+                            g.fill(0.0);
+                        }
+                        return f64::NEG_INFINITY;
+                    }
+                    sc.w_star[i] = wi;
+                }
+            }
+
+            let x_star = &mut sc.x_star[..d];
+            self.assemble(u, Some(&sc.w_star[..b]), x_star);
+            let g_star = &mut sc.g_star[..d];
+            let lp_star = self.inner.log_density_grad(x_star, g_star);
+            if !lp_star.is_finite() {
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            // Stationarity guard at conditional mode `w*` (rejecting any non-finite entry).
+            let mut g_w_star_inf = 0.0_f64;
+            for &idx in &self.spec.elim_coords {
+                let gv = g_star[idx];
+                if !gv.is_finite() {
+                    self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                g_w_star_inf = g_w_star_inf.max(gv.abs());
+            }
+            if !g_w_star_inf.is_finite() || g_w_star_inf > 1e-3 * (1.0 + g_w0_inf) {
+                self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            let lp_u = lp_star + (b as f64) * HALF_LN_2PI - 0.5 * log_det_h;
+            if !lp_u.is_finite() {
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            if let Some(grad) = grad_out {
+                let g_u = &mut sc.g_u[..c];
+                for (j, &idx) in self.spec.core_coords.iter().enumerate() {
+                    let gv = g_star[idx];
+                    if !gv.is_finite() {
+                        grad.fill(0.0);
+                        return f64::NEG_INFINITY;
+                    }
+                    g_u[j] = gv;
+                }
+                // Differentiate each deduplicated symbolic precision group ONCE.
+                for (gi, grp) in groups.iter().enumerate() {
+                    let mult = -0.5 * (grp.members.len() as f64) / sc.group_h[gi];
+                    let _ = grp.expr.eval_val_and_accum_grad(u, mult, g_u, &mut sc.tape);
+                }
+                if !simd::all_finite(g_u) {
+                    grad.fill(0.0);
+                    return f64::NEG_INFINITY;
+                }
+                grad.copy_from_slice(g_u);
+            }
+            lp_u
+        })
     }
 
     /// Core stabilized marginal evaluation returning `(lp_u, g_u_star, sol)`.
@@ -757,6 +999,9 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
     }
 
     fn log_density(&self, u: &[f64]) -> f64 {
+        if self.symbolic_diag_prec.is_some() {
+            return self.eval_symbolic_diag_fast(u, None);
+        }
         self.eval_marginal_core(u)
             .map_or(f64::NEG_INFINITY, |(lp_u, _, _)| lp_u)
     }
@@ -767,23 +1012,15 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
             grad.fill(0.0);
             return f64::NEG_INFINITY;
         }
+        if self.symbolic_diag_prec.is_some() {
+            return self.eval_symbolic_diag_fast(u, Some(grad));
+        }
         let Some((lp_u, mut g_u, sol)) = self.eval_marginal_core(u) else {
             grad.fill(0.0);
             return f64::NEG_INFINITY;
         };
 
-        // Fast path (Astra P0.1): ALWAYS differentiate active verified symbolic diagonal
-        // precision tapes, never skipping `-0.5 * sum_i d/du ln H_{ii}(u)` just because
-        // `prec_parent_core_indices` was empty.
-        if let (Some(exprs), PrecisionFactor::Diagonal(diag)) =
-            (&self.symbolic_diag_prec, &sol.factor)
-        {
-            let mut scratch = TapeScratch::default();
-            for (i, expr) in exprs.iter().enumerate() {
-                let mult = -0.5 / diag[i];
-                let _ = expr.eval_val_and_accum_grad(u, mult, &mut g_u, &mut scratch);
-            }
-        } else if !self.spec.prec_parent_core_indices.is_empty() {
+        if !self.spec.prec_parent_core_indices.is_empty() {
             let d = self.spec.total_dim;
             let b = self.spec.elim_dim();
             let mut x_pert = vec![0.0; d];

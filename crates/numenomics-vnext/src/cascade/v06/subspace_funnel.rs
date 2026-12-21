@@ -736,18 +736,12 @@ impl<T: Target + ?Sized> GradEvaluator for SubspaceFunnelEvaluator<'_, T> {
 
 #[inline]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    let mut s = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        s += x * y;
-    }
-    s
+    numenomics_core::simd::dot(a, b)
 }
 
 #[inline]
 fn axpy(dst: &mut [f64], alpha: f64, src: &[f64]) {
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d += alpha * s;
-    }
+    numenomics_core::simd::axpy(dst, alpha, src);
 }
 
 #[cfg(test)]

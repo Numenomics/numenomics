@@ -3,73 +3,37 @@
 //! pseudo-inverses. Blocks here are small (plate blocks, MBAR state counts, PoE experts);
 //! large hoisted Gaussian blocks are factorized inside `numenomics-ir`.
 
+use numenomics_core::simd;
+
 use crate::error::VNextError;
 
-/// Unrolled dot product (four independent accumulators, so the reduction vectorizes).
+/// Multi-accumulator SIMD dot product (AVX2+FMA on `x86_64` with portable 4-way fallback).
 #[inline]
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
-    let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let mut acc = [0.0_f64; 4];
-    let (ca, ra) = a.as_chunks::<4>();
-    let (cb, rb) = b.as_chunks::<4>();
-    for (x, y) in ca.iter().zip(cb.iter()) {
-        acc[0] += x[0] * y[0];
-        acc[1] += x[1] * y[1];
-        acc[2] += x[2] * y[2];
-        acc[3] += x[3] * y[3];
-    }
-    let tail: f64 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
-    (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
+    simd::dot(a, b)
 }
 
 /// In-place lower Cholesky `A = L L^T` (upper triangle zeroed).
 ///
-/// Row-oriented (Cholesky–Banachiewicz): every inner product runs over two contiguous
-/// row prefixes, so the `n^3 / 6` multiply-adds stream through cache and vectorize.
+/// Row-oriented (Cholesky–Banachiewicz) with 4-row batched prefix dots sharing `row_i`
+/// loads across four rows of `L`, streaming through cache with AVX2+FMA.
 ///
 /// # Errors
 /// Returns [`VNextError::Numerical`] if `A` is not positive definite.
 pub fn cholesky(a: &mut [f64], n: usize) -> Result<(), VNextError> {
-    for i in 0..n {
-        let (done, rest) = a.split_at_mut(i * n);
-        let row_i = &mut rest[..n];
-        for j in 0..i {
-            let row_j = &done[(j * n)..=(j * n + j)];
-            let s = row_i[j] - dot(&row_i[..j], &row_j[..j]);
-            row_i[j] = s / row_j[j];
-        }
-        let d = row_i[i] - dot(&row_i[..i], &row_i[..i]);
-        if !(d > 0.0) || !d.is_finite() {
-            return Err(VNextError::Numerical(format!(
-                "matrix not positive definite at pivot {i} ({d})"
-            )));
-        }
-        row_i[i] = d.sqrt();
-        for v in &mut row_i[i + 1..] {
-            *v = 0.0;
-        }
-    }
-    Ok(())
+    simd::cholesky_in_place(a, n).map_err(|(i, d)| {
+        VNextError::Numerical(format!("matrix not positive definite at pivot {i} ({d})"))
+    })
 }
 
 /// Solve `L x = b` in place (lower triangular).
 pub fn solve_lower(l: &[f64], n: usize, b: &mut [f64]) {
-    for i in 0..n {
-        let s = b[i] - dot(&l[i * n..i * n + i], &b[..i]);
-        b[i] = s / l[i * n + i];
-    }
+    simd::solve_lower_in_place(l, n, b);
 }
 
-/// Solve `L^T x = b` in place.
+/// Solve `L^T x = b` in place using unit-stride row-oriented updates (`axpy`).
 pub fn solve_upper_t(l: &[f64], n: usize, b: &mut [f64]) {
-    for i in (0..n).rev() {
-        let mut s = b[i];
-        for k in i + 1..n {
-            s -= l[k * n + i] * b[k];
-        }
-        b[i] = s / l[i * n + i];
-    }
+    simd::solve_upper_t_in_place(l, n, b);
 }
 
 /// `y = L^T x`.
@@ -79,13 +43,13 @@ pub fn mul_lower_t(l: &[f64], n: usize, x: &[f64]) -> Vec<f64> {
     y
 }
 
-/// `y = L^T x` into `y` (no allocation; row-major `L` is traversed row by row).
+/// `y = L^T x` into `y` (no allocation; row-major `L` is traversed row by row with SIMD axpy).
 pub fn mul_lower_t_into(l: &[f64], n: usize, x: &[f64], y: &mut [f64]) {
     y[..n].fill(0.0);
     for k in 0..n {
         let xk = x[k];
-        for (yi, lki) in y[..=k].iter_mut().zip(&l[(k * n)..=(k * n + k)]) {
-            *yi += lki * xk;
+        if xk != 0.0 {
+            simd::axpy(&mut y[..=k], xk, &l[(k * n)..=(k * n + k)]);
         }
     }
 }
@@ -97,11 +61,9 @@ pub fn mul_lower(l: &[f64], n: usize, x: &[f64]) -> Vec<f64> {
     y
 }
 
-/// `y = L x` into `y` (no allocation).
+/// `y = L x` into `y` (no allocation; 4-row-unrolled SIMD lower-triangular matvec).
 pub fn mul_lower_into(l: &[f64], n: usize, x: &[f64], y: &mut [f64]) {
-    for i in 0..n {
-        y[i] = dot(&l[i * n..=i * n + i], &x[..=i]);
-    }
+    simd::lower_tri_matvec(l, n, x, y);
 }
 
 /// `ln det(L L^T) = 2 sum ln L_ii`.
@@ -117,15 +79,25 @@ pub fn chol_solve(l: &[f64], n: usize, b: &[f64]) -> Vec<f64> {
     x
 }
 
+/// Solve `A x = b` in place with a Cholesky factor `L` of `A` (zero allocation).
+pub fn chol_solve_in_place(l: &[f64], n: usize, b: &mut [f64]) {
+    solve_lower(l, n, b);
+    solve_upper_t(l, n, b);
+}
+
 /// `A^{-1}` from a Cholesky factor of `A`.
 pub fn chol_inverse(l: &[f64], n: usize) -> Vec<f64> {
     let mut inv = vec![0.0; n * n];
+    let mut col = vec![0.0; n];
     for c in 0..n {
-        let mut e = vec![0.0; n];
-        e[c] = 1.0;
-        let x = chol_solve(l, n, &e);
+        col[..c].fill(0.0);
+        col[c] = 1.0 / l[c * n + c];
+        for i in (c + 1)..n {
+            col[i] = -simd::dot(&l[i * n + c..i * n + i], &col[c..i]) / l[i * n + i];
+        }
+        solve_upper_t(l, n, &mut col);
         for r in 0..n {
-            inv[r * n + c] = x[r];
+            inv[r * n + c] = col[r];
         }
     }
     inv
@@ -133,19 +105,15 @@ pub fn chol_inverse(l: &[f64], n: usize) -> Vec<f64> {
 
 /// `y = A x` for row-major `A` (`rows x cols`).
 pub fn matvec(a: &[f64], rows: usize, cols: usize, x: &[f64]) -> Vec<f64> {
-    (0..rows)
-        .map(|r| dot(&a[r * cols..(r + 1) * cols], &x[..cols]))
-        .collect()
+    let mut y = vec![0.0; rows];
+    simd::gemv_row_major(a, rows, cols, x, &mut y);
+    y
 }
 
 /// `y = A^T x` for row-major `A` (`rows x cols`).
 pub fn matvec_t(a: &[f64], rows: usize, cols: usize, x: &[f64]) -> Vec<f64> {
     let mut y = vec![0.0; cols];
-    for r in 0..rows {
-        for c in 0..cols {
-            y[c] += a[r * cols + c] * x[r];
-        }
-    }
+    simd::gemv_t_accum_strided(a, rows, cols, cols, x, &mut y);
     y
 }
 

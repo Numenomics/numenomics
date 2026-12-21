@@ -1,0 +1,2307 @@
+//! Hardware-aware multi-accumulator SIMD linear algebra and fused HMC/NUTS kernels.
+//!
+//! Dispatches to explicit 256-bit AVX2 + FMA (`vfmadd231pd`) on `x86_64` CPUs at runtime via
+//! `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")` while preserving
+//! portable builds (including `wasm32-unknown-unknown` and `aarch64`) via 4/8-way unrolled
+//! scalar fallbacks.
+//!
+//! Every reduction uses a fixed, symmetric tree accumulation order so:
+//! - `dot(a, b) == dot(b, a)` bit-for-bit,
+//! - `dot(-a, b) == -dot(a, b)` bit-for-bit (preserving exact HMC/WALNUTS reversibility),
+//! - results are 100% deterministic across threads and calls.
+
+#![allow(
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::missing_panics_doc
+)]
+
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{
+    __m256d, _mm_add_pd, _mm_add_sd, _mm_cvtsd_f64, _mm_unpackhi_pd, _mm256_add_pd,
+    _mm256_castpd256_pd128, _mm256_extractf128_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_mul_pd,
+    _mm256_set1_pd, _mm256_setzero_pd, _mm256_storeu_pd, _mm256_sub_pd,
+};
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2_fma() -> bool {
+    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn hsum256_pd(v: __m256d) -> f64 {
+    let hi = _mm256_extractf128_pd::<1>(v);
+    let lo = _mm256_castpd256_pd128(v);
+    let sum2 = _mm_add_pd(lo, hi);
+    let shuf = _mm_unpackhi_pd(sum2, sum2);
+    _mm_cvtsd_f64(_mm_add_sd(sum2, shuf))
+}
+
+/// Returns `+0.0` for every finite `f64` and `NaN` for `±inf` or `NaN`.
+#[inline]
+#[allow(clippy::eq_op)]
+#[must_use]
+pub fn finite_zero(x: f64) -> f64 {
+    x - x
+}
+
+// ============================================================================
+// Core Vector Primitives: dot, norm_sq, norm_sq_and_dot, dot2, dot3, axpy, axpy4
+// ============================================================================
+
+/// Inner product `<a, b>` over `n = a.len().min(b.len())`.
+#[inline]
+#[must_use]
+pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let a = &a[..n];
+    let b = &b[..n];
+    if n < 4 {
+        let mut s = 0.0_f64;
+        for i in 0..n {
+            s += a[i] * b[i];
+        }
+        return s;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; `a` and `b` both have length `n`.
+        return unsafe { dot_avx2(a.as_ptr(), b.as_ptr(), n) };
+    }
+    dot_scalar(a, b)
+}
+
+#[inline]
+fn dot_scalar(a: &[f64], b: &[f64]) -> f64 {
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    for (x, y) in ac.iter().zip(bc) {
+        s0 += x[0] * y[0];
+        s1 += x[1] * y[1];
+        s2 += x[2] * y[2];
+        s3 += x[3] * y[3];
+    }
+    let mut tail = 0.0_f64;
+    for (&x, &y) in ar.iter().zip(br) {
+        tail += x * y;
+    }
+    ((s0 + s1) + (s2 + s3)) + tail
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn dot_avx2(a: *const f64, b: *const f64, n: usize) -> f64 {
+    let mut i = 0_usize;
+    let mut acc0 = _mm256_setzero_pd();
+    if n >= 16 {
+        let mut acc1 = _mm256_setzero_pd();
+        let mut acc2 = _mm256_setzero_pd();
+        let mut acc3 = _mm256_setzero_pd();
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n`, so all four 4-element loads are in bounds for `a` and `b`.
+            unsafe {
+                acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(a.add(i)), _mm256_loadu_pd(b.add(i)), acc0);
+                acc1 = _mm256_fmadd_pd(
+                    _mm256_loadu_pd(a.add(i + 4)),
+                    _mm256_loadu_pd(b.add(i + 4)),
+                    acc1,
+                );
+                acc2 = _mm256_fmadd_pd(
+                    _mm256_loadu_pd(a.add(i + 8)),
+                    _mm256_loadu_pd(b.add(i + 8)),
+                    acc2,
+                );
+                acc3 = _mm256_fmadd_pd(
+                    _mm256_loadu_pd(a.add(i + 12)),
+                    _mm256_loadu_pd(b.add(i + 12)),
+                    acc3,
+                );
+            }
+            i += 16;
+        }
+        acc0 = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`, so loads at `i..i+4` are in bounds.
+        unsafe {
+            acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(a.add(i)), _mm256_loadu_pd(b.add(i)), acc0);
+        }
+        i += 4;
+    }
+    let mut sum = hsum256_pd(acc0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            sum += *a.add(i) * *b.add(i);
+        }
+        i += 1;
+    }
+    sum
+}
+
+/// Squared L2 norm `||v||^2`.
+#[inline]
+#[must_use]
+pub fn norm_sq(v: &[f64]) -> f64 {
+    let n = v.len();
+    if n < 4 {
+        let mut s = 0.0_f64;
+        for &x in v {
+            s += x * x;
+        }
+        return s;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; `v` has length `n`.
+        return unsafe { norm_sq_avx2(v.as_ptr(), n) };
+    }
+    norm_sq_scalar(v)
+}
+
+#[inline]
+fn norm_sq_scalar(v: &[f64]) -> f64 {
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let (vc, vr) = v.as_chunks::<4>();
+    for x in vc {
+        s0 += x[0] * x[0];
+        s1 += x[1] * x[1];
+        s2 += x[2] * x[2];
+        s3 += x[3] * x[3];
+    }
+    let mut tail = 0.0_f64;
+    for &x in vr {
+        tail += x * x;
+    }
+    ((s0 + s1) + (s2 + s3)) + tail
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn norm_sq_avx2(v: *const f64, n: usize) -> f64 {
+    let mut i = 0_usize;
+    let mut acc0 = _mm256_setzero_pd();
+    if n >= 16 {
+        let mut acc1 = _mm256_setzero_pd();
+        let mut acc2 = _mm256_setzero_pd();
+        let mut acc3 = _mm256_setzero_pd();
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n`.
+            unsafe {
+                let x0 = _mm256_loadu_pd(v.add(i));
+                let x1 = _mm256_loadu_pd(v.add(i + 4));
+                let x2 = _mm256_loadu_pd(v.add(i + 8));
+                let x3 = _mm256_loadu_pd(v.add(i + 12));
+                acc0 = _mm256_fmadd_pd(x0, x0, acc0);
+                acc1 = _mm256_fmadd_pd(x1, x1, acc1);
+                acc2 = _mm256_fmadd_pd(x2, x2, acc2);
+                acc3 = _mm256_fmadd_pd(x3, x3, acc3);
+            }
+            i += 16;
+        }
+        acc0 = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let x0 = _mm256_loadu_pd(v.add(i));
+            acc0 = _mm256_fmadd_pd(x0, x0, acc0);
+        }
+        i += 4;
+    }
+    let mut sum = hsum256_pd(acc0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let x = *v.add(i);
+            sum += x * x;
+        }
+        i += 1;
+    }
+    sum
+}
+
+/// Fused `(||a||^2, <a, b>)` in a single pass.
+#[inline]
+#[must_use]
+pub fn norm_sq_and_dot(a: &[f64], b: &[f64]) -> (f64, f64) {
+    let n = a.len().min(b.len());
+    let a = &a[..n];
+    let b = &b[..n];
+    if n < 4 {
+        let mut ns = 0.0_f64;
+        let mut dp = 0.0_f64;
+        for i in 0..n {
+            ns += a[i] * a[i];
+            dp += a[i] * b[i];
+        }
+        return (ns, dp);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; both slices have length `n`.
+        return unsafe { norm_sq_and_dot_avx2(a.as_ptr(), b.as_ptr(), n) };
+    }
+    let mut n0 = 0.0_f64;
+    let mut n1 = 0.0_f64;
+    let mut n2 = 0.0_f64;
+    let mut n3 = 0.0_f64;
+    let mut d0 = 0.0_f64;
+    let mut d1 = 0.0_f64;
+    let mut d2 = 0.0_f64;
+    let mut d3 = 0.0_f64;
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    for (xa, xb) in ac.iter().zip(bc) {
+        n0 += xa[0] * xa[0];
+        n1 += xa[1] * xa[1];
+        n2 += xa[2] * xa[2];
+        n3 += xa[3] * xa[3];
+        d0 += xa[0] * xb[0];
+        d1 += xa[1] * xb[1];
+        d2 += xa[2] * xb[2];
+        d3 += xa[3] * xb[3];
+    }
+    let mut nt = 0.0_f64;
+    let mut dt = 0.0_f64;
+    for (&x, &y) in ar.iter().zip(br) {
+        nt += x * x;
+        dt += x * y;
+    }
+    (((n0 + n1) + (n2 + n3)) + nt, ((d0 + d1) + (d2 + d3)) + dt)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn norm_sq_and_dot_avx2(a: *const f64, b: *const f64, n: usize) -> (f64, f64) {
+    let mut i = 0_usize;
+    let mut n0 = _mm256_setzero_pd();
+    let mut d0 = _mm256_setzero_pd();
+    if n >= 16 {
+        let mut n1 = _mm256_setzero_pd();
+        let mut n2 = _mm256_setzero_pd();
+        let mut n3 = _mm256_setzero_pd();
+        let mut d1 = _mm256_setzero_pd();
+        let mut d2 = _mm256_setzero_pd();
+        let mut d3 = _mm256_setzero_pd();
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n`.
+            unsafe {
+                let a0 = _mm256_loadu_pd(a.add(i));
+                let a1 = _mm256_loadu_pd(a.add(i + 4));
+                let a2 = _mm256_loadu_pd(a.add(i + 8));
+                let a3 = _mm256_loadu_pd(a.add(i + 12));
+                n0 = _mm256_fmadd_pd(a0, a0, n0);
+                n1 = _mm256_fmadd_pd(a1, a1, n1);
+                n2 = _mm256_fmadd_pd(a2, a2, n2);
+                n3 = _mm256_fmadd_pd(a3, a3, n3);
+                d0 = _mm256_fmadd_pd(a0, _mm256_loadu_pd(b.add(i)), d0);
+                d1 = _mm256_fmadd_pd(a1, _mm256_loadu_pd(b.add(i + 4)), d1);
+                d2 = _mm256_fmadd_pd(a2, _mm256_loadu_pd(b.add(i + 8)), d2);
+                d3 = _mm256_fmadd_pd(a3, _mm256_loadu_pd(b.add(i + 12)), d3);
+            }
+            i += 16;
+        }
+        n0 = _mm256_add_pd(_mm256_add_pd(n0, n1), _mm256_add_pd(n2, n3));
+        d0 = _mm256_add_pd(_mm256_add_pd(d0, d1), _mm256_add_pd(d2, d3));
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let a0 = _mm256_loadu_pd(a.add(i));
+            n0 = _mm256_fmadd_pd(a0, a0, n0);
+            d0 = _mm256_fmadd_pd(a0, _mm256_loadu_pd(b.add(i)), d0);
+        }
+        i += 4;
+    }
+    let mut ns = hsum256_pd(n0);
+    let mut dp = hsum256_pd(d0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let x = *a.add(i);
+            ns += x * x;
+            dp += x * *b.add(i);
+        }
+        i += 1;
+    }
+    (ns, dp)
+}
+
+/// Fused 2-way dot product `(<u, a>, <u, b>)` reading `u` once.
+#[inline]
+#[must_use]
+pub fn dot2(u: &[f64], a: &[f64], b: &[f64]) -> (f64, f64) {
+    let n = u.len();
+    assert_eq!(a.len(), n);
+    assert_eq!(b.len(), n);
+    if n < 4 {
+        let mut sa = 0.0_f64;
+        let mut sb = 0.0_f64;
+        for i in 0..n {
+            sa += u[i] * a[i];
+            sb += u[i] * b[i];
+        }
+        return (sa, sb);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; all slices have length `n`.
+        return unsafe { dot2_avx2(u.as_ptr(), a.as_ptr(), b.as_ptr(), n) };
+    }
+    (dot_scalar(u, a), dot_scalar(u, b))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn dot2_avx2(u: *const f64, a: *const f64, b: *const f64, n: usize) -> (f64, f64) {
+    let mut i = 0_usize;
+    let mut a0 = _mm256_setzero_pd();
+    let mut b0 = _mm256_setzero_pd();
+    if n >= 8 {
+        let mut a1 = _mm256_setzero_pd();
+        let mut b1 = _mm256_setzero_pd();
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            unsafe {
+                let u0 = _mm256_loadu_pd(u.add(i));
+                let u1 = _mm256_loadu_pd(u.add(i + 4));
+                a0 = _mm256_fmadd_pd(u0, _mm256_loadu_pd(a.add(i)), a0);
+                a1 = _mm256_fmadd_pd(u1, _mm256_loadu_pd(a.add(i + 4)), a1);
+                b0 = _mm256_fmadd_pd(u0, _mm256_loadu_pd(b.add(i)), b0);
+                b1 = _mm256_fmadd_pd(u1, _mm256_loadu_pd(b.add(i + 4)), b1);
+            }
+            i += 8;
+        }
+        a0 = _mm256_add_pd(a0, a1);
+        b0 = _mm256_add_pd(b0, b1);
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let u0 = _mm256_loadu_pd(u.add(i));
+            a0 = _mm256_fmadd_pd(u0, _mm256_loadu_pd(a.add(i)), a0);
+            b0 = _mm256_fmadd_pd(u0, _mm256_loadu_pd(b.add(i)), b0);
+        }
+        i += 4;
+    }
+    let mut sa = hsum256_pd(a0);
+    let mut sb = hsum256_pd(b0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let ui = *u.add(i);
+            sa += ui * *a.add(i);
+            sb += ui * *b.add(i);
+        }
+        i += 1;
+    }
+    (sa, sb)
+}
+
+/// Fused 3-way dot product `(<basis, v0>, <basis, v1>, <basis, v2>)` reading `basis` once.
+#[inline]
+#[must_use]
+pub fn dot3(basis: &[f64], v0: &[f64], v1: &[f64], v2: &[f64]) -> (f64, f64, f64) {
+    let n = basis.len();
+    assert_eq!(v0.len(), n);
+    assert_eq!(v1.len(), n);
+    assert_eq!(v2.len(), n);
+    if n < 4 {
+        let mut a = 0.0_f64;
+        let mut b = 0.0_f64;
+        let mut c = 0.0_f64;
+        for i in 0..n {
+            let u = basis[i];
+            a += u * v0[i];
+            b += u * v1[i];
+            c += u * v2[i];
+        }
+        return (a, b, c);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; all four slices have length `n`.
+        return unsafe { dot3_avx2(basis.as_ptr(), v0.as_ptr(), v1.as_ptr(), v2.as_ptr(), n) };
+    }
+    let mut a0 = 0.0_f64;
+    let mut a1 = 0.0_f64;
+    let mut a2 = 0.0_f64;
+    let mut a3 = 0.0_f64;
+    let mut b0 = 0.0_f64;
+    let mut b1 = 0.0_f64;
+    let mut b2 = 0.0_f64;
+    let mut b3 = 0.0_f64;
+    let mut c0 = 0.0_f64;
+    let mut c1 = 0.0_f64;
+    let mut c2 = 0.0_f64;
+    let mut c3 = 0.0_f64;
+    let (uc, ur) = basis.as_chunks::<4>();
+    let (v0c, v0r) = v0.as_chunks::<4>();
+    let (v1c, v1r) = v1.as_chunks::<4>();
+    let (v2c, v2r) = v2.as_chunks::<4>();
+    for (((xu, xa), xb), xc) in uc.iter().zip(v0c).zip(v1c).zip(v2c) {
+        a0 += xu[0] * xa[0];
+        a1 += xu[1] * xa[1];
+        a2 += xu[2] * xa[2];
+        a3 += xu[3] * xa[3];
+        b0 += xu[0] * xb[0];
+        b1 += xu[1] * xb[1];
+        b2 += xu[2] * xb[2];
+        b3 += xu[3] * xb[3];
+        c0 += xu[0] * xc[0];
+        c1 += xu[1] * xc[1];
+        c2 += xu[2] * xc[2];
+        c3 += xu[3] * xc[3];
+    }
+    let mut at = 0.0_f64;
+    let mut bt = 0.0_f64;
+    let mut ct = 0.0_f64;
+    for (((&ui, &ai), &bi), &ci) in ur.iter().zip(v0r).zip(v1r).zip(v2r) {
+        at += ui * ai;
+        bt += ui * bi;
+        ct += ui * ci;
+    }
+    (
+        ((a0 + a1) + (a2 + a3)) + at,
+        ((b0 + b1) + (b2 + b3)) + bt,
+        ((c0 + c1) + (c2 + c3)) + ct,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn dot3_avx2(
+    u: *const f64,
+    v0: *const f64,
+    v1: *const f64,
+    v2: *const f64,
+    n: usize,
+) -> (f64, f64, f64) {
+    let mut i = 0_usize;
+    let mut a0 = _mm256_setzero_pd();
+    let mut b0 = _mm256_setzero_pd();
+    let mut c0 = _mm256_setzero_pd();
+    if n >= 8 {
+        let mut a1 = _mm256_setzero_pd();
+        let mut b1 = _mm256_setzero_pd();
+        let mut c1 = _mm256_setzero_pd();
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            unsafe {
+                let u0 = _mm256_loadu_pd(u.add(i));
+                let u1 = _mm256_loadu_pd(u.add(i + 4));
+                a0 = _mm256_fmadd_pd(u0, _mm256_loadu_pd(v0.add(i)), a0);
+                a1 = _mm256_fmadd_pd(u1, _mm256_loadu_pd(v0.add(i + 4)), a1);
+                b0 = _mm256_fmadd_pd(u0, _mm256_loadu_pd(v1.add(i)), b0);
+                b1 = _mm256_fmadd_pd(u1, _mm256_loadu_pd(v1.add(i + 4)), b1);
+                c0 = _mm256_fmadd_pd(u0, _mm256_loadu_pd(v2.add(i)), c0);
+                c1 = _mm256_fmadd_pd(u1, _mm256_loadu_pd(v2.add(i + 4)), c1);
+            }
+            i += 8;
+        }
+        a0 = _mm256_add_pd(a0, a1);
+        b0 = _mm256_add_pd(b0, b1);
+        c0 = _mm256_add_pd(c0, c1);
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let u0 = _mm256_loadu_pd(u.add(i));
+            a0 = _mm256_fmadd_pd(u0, _mm256_loadu_pd(v0.add(i)), a0);
+            b0 = _mm256_fmadd_pd(u0, _mm256_loadu_pd(v1.add(i)), b0);
+            c0 = _mm256_fmadd_pd(u0, _mm256_loadu_pd(v2.add(i)), c0);
+        }
+        i += 4;
+    }
+    let mut sa = hsum256_pd(a0);
+    let mut sb = hsum256_pd(b0);
+    let mut sc = hsum256_pd(c0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let ui = *u.add(i);
+            sa += ui * *v0.add(i);
+            sb += ui * *v1.add(i);
+            sc += ui * *v2.add(i);
+        }
+        i += 1;
+    }
+    (sa, sb, sc)
+}
+
+/// `dst[i] += coeff * src[i]`.
+#[inline]
+pub fn axpy(dst: &mut [f64], coeff: f64, src: &[f64]) {
+    let n = dst.len();
+    assert_eq!(src.len(), n);
+    if n < 4 {
+        for i in 0..n {
+            dst[i] += coeff * src[i];
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; `dst` and `src` have length `n` and do not alias.
+        unsafe { axpy_avx2(dst.as_mut_ptr(), coeff, src.as_ptr(), n) };
+        return;
+    }
+    for i in 0..n {
+        dst[i] += coeff * src[i];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn axpy_avx2(dst: *mut f64, coeff: f64, src: *const f64, n: usize) {
+    let vc = _mm256_set1_pd(coeff);
+    let mut i = 0_usize;
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n`.
+        unsafe {
+            let d0 = _mm256_loadu_pd(dst.add(i));
+            let d1 = _mm256_loadu_pd(dst.add(i + 4));
+            let d2 = _mm256_loadu_pd(dst.add(i + 8));
+            let d3 = _mm256_loadu_pd(dst.add(i + 12));
+            _mm256_storeu_pd(
+                dst.add(i),
+                _mm256_fmadd_pd(vc, _mm256_loadu_pd(src.add(i)), d0),
+            );
+            _mm256_storeu_pd(
+                dst.add(i + 4),
+                _mm256_fmadd_pd(vc, _mm256_loadu_pd(src.add(i + 4)), d1),
+            );
+            _mm256_storeu_pd(
+                dst.add(i + 8),
+                _mm256_fmadd_pd(vc, _mm256_loadu_pd(src.add(i + 8)), d2),
+            );
+            _mm256_storeu_pd(
+                dst.add(i + 12),
+                _mm256_fmadd_pd(vc, _mm256_loadu_pd(src.add(i + 12)), d3),
+            );
+        }
+        i += 16;
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let d0 = _mm256_loadu_pd(dst.add(i));
+            _mm256_storeu_pd(
+                dst.add(i),
+                _mm256_fmadd_pd(vc, _mm256_loadu_pd(src.add(i)), d0),
+            );
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *dst.add(i) += coeff * *src.add(i);
+        }
+        i += 1;
+    }
+}
+
+/// Fused 4-source AXPY: `dst[i] += c0*s0[i] + c1*s1[i] + c2*s2[i] + c3*s3[i]`.
+/// Reads and writes `dst` once per 4 source vectors instead of 4 times.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn axpy4(
+    dst: &mut [f64],
+    c0: f64,
+    s0: &[f64],
+    c1: f64,
+    s1: &[f64],
+    c2: f64,
+    s2: &[f64],
+    c3: f64,
+    s3: &[f64],
+) {
+    let n = dst.len();
+    assert_eq!(s0.len(), n);
+    assert_eq!(s1.len(), n);
+    assert_eq!(s2.len(), n);
+    assert_eq!(s3.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; all slices have length `n`.
+        unsafe {
+            axpy4_avx2(
+                dst.as_mut_ptr(),
+                c0,
+                s0.as_ptr(),
+                c1,
+                s1.as_ptr(),
+                c2,
+                s2.as_ptr(),
+                c3,
+                s3.as_ptr(),
+                n,
+            );
+        }
+        return;
+    }
+    for i in 0..n {
+        dst[i] += c0 * s0[i] + c1 * s1[i] + c2 * s2[i] + c3 * s3[i];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn axpy4_avx2(
+    dst: *mut f64,
+    c0: f64,
+    s0: *const f64,
+    c1: f64,
+    s1: *const f64,
+    c2: f64,
+    s2: *const f64,
+    c3: f64,
+    s3: *const f64,
+    n: usize,
+) {
+    let vc0 = _mm256_set1_pd(c0);
+    let vc1 = _mm256_set1_pd(c1);
+    let vc2 = _mm256_set1_pd(c2);
+    let vc3 = _mm256_set1_pd(c3);
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`.
+        unsafe {
+            let mut d0 = _mm256_loadu_pd(dst.add(i));
+            let mut d1 = _mm256_loadu_pd(dst.add(i + 4));
+            d0 = _mm256_fmadd_pd(vc0, _mm256_loadu_pd(s0.add(i)), d0);
+            d1 = _mm256_fmadd_pd(vc0, _mm256_loadu_pd(s0.add(i + 4)), d1);
+            d0 = _mm256_fmadd_pd(vc1, _mm256_loadu_pd(s1.add(i)), d0);
+            d1 = _mm256_fmadd_pd(vc1, _mm256_loadu_pd(s1.add(i + 4)), d1);
+            d0 = _mm256_fmadd_pd(vc2, _mm256_loadu_pd(s2.add(i)), d0);
+            d1 = _mm256_fmadd_pd(vc2, _mm256_loadu_pd(s2.add(i + 4)), d1);
+            d0 = _mm256_fmadd_pd(vc3, _mm256_loadu_pd(s3.add(i)), d0);
+            d1 = _mm256_fmadd_pd(vc3, _mm256_loadu_pd(s3.add(i + 4)), d1);
+            _mm256_storeu_pd(dst.add(i), d0);
+            _mm256_storeu_pd(dst.add(i + 4), d1);
+        }
+        i += 8;
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let mut d0 = _mm256_loadu_pd(dst.add(i));
+            d0 = _mm256_fmadd_pd(vc0, _mm256_loadu_pd(s0.add(i)), d0);
+            d0 = _mm256_fmadd_pd(vc1, _mm256_loadu_pd(s1.add(i)), d0);
+            d0 = _mm256_fmadd_pd(vc2, _mm256_loadu_pd(s2.add(i)), d0);
+            d0 = _mm256_fmadd_pd(vc3, _mm256_loadu_pd(s3.add(i)), d0);
+            _mm256_storeu_pd(dst.add(i), d0);
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *dst.add(i) += c0 * *s0.add(i) + c1 * *s1.add(i) + c2 * *s2.add(i) + c3 * *s3.add(i);
+        }
+        i += 1;
+    }
+}
+
+/// Weighted squared norm `sum_i diag[i] * p[i]^2`.
+#[inline]
+#[must_use]
+pub fn weighted_norm_sq(diag: &[f64], p: &[f64]) -> f64 {
+    let n = diag.len().min(p.len());
+    let diag = &diag[..n];
+    let p = &p[..n];
+    if n < 4 {
+        let mut s = 0.0_f64;
+        for i in 0..n {
+            s += diag[i] * (p[i] * p[i]);
+        }
+        return s;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; both slices have length `n`.
+        return unsafe { weighted_norm_sq_avx2(diag.as_ptr(), p.as_ptr(), n) };
+    }
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let (dc, dr) = diag.as_chunks::<4>();
+    let (pc, pr) = p.as_chunks::<4>();
+    for (xd, xp) in dc.iter().zip(pc) {
+        s0 += xd[0] * (xp[0] * xp[0]);
+        s1 += xd[1] * (xp[1] * xp[1]);
+        s2 += xd[2] * (xp[2] * xp[2]);
+        s3 += xd[3] * (xp[3] * xp[3]);
+    }
+    let mut tail = 0.0_f64;
+    for (&di, &pi) in dr.iter().zip(pr) {
+        tail += di * (pi * pi);
+    }
+    ((s0 + s1) + (s2 + s3)) + tail
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn weighted_norm_sq_avx2(diag: *const f64, p: *const f64, n: usize) -> f64 {
+    let mut i = 0_usize;
+    let mut acc0 = _mm256_setzero_pd();
+    if n >= 16 {
+        let mut acc1 = _mm256_setzero_pd();
+        let mut acc2 = _mm256_setzero_pd();
+        let mut acc3 = _mm256_setzero_pd();
+        while i + 16 <= n {
+            // SAFETY: `i + 16 <= n`.
+            unsafe {
+                let p0 = _mm256_loadu_pd(p.add(i));
+                let p1 = _mm256_loadu_pd(p.add(i + 4));
+                let p2 = _mm256_loadu_pd(p.add(i + 8));
+                let p3 = _mm256_loadu_pd(p.add(i + 12));
+                let p0sq = _mm256_mul_pd(p0, p0);
+                let p1sq = _mm256_mul_pd(p1, p1);
+                let p2sq = _mm256_mul_pd(p2, p2);
+                let p3sq = _mm256_mul_pd(p3, p3);
+                acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(diag.add(i)), p0sq, acc0);
+                acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(diag.add(i + 4)), p1sq, acc1);
+                acc2 = _mm256_fmadd_pd(_mm256_loadu_pd(diag.add(i + 8)), p2sq, acc2);
+                acc3 = _mm256_fmadd_pd(_mm256_loadu_pd(diag.add(i + 12)), p3sq, acc3);
+            }
+            i += 16;
+        }
+        acc0 = _mm256_add_pd(_mm256_add_pd(acc0, acc1), _mm256_add_pd(acc2, acc3));
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let p0 = _mm256_loadu_pd(p.add(i));
+            let p0sq = _mm256_mul_pd(p0, p0);
+            acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(diag.add(i)), p0sq, acc0);
+        }
+        i += 4;
+    }
+    let mut sum = hsum256_pd(acc0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let pi = *p.add(i);
+            sum += *diag.add(i) * (pi * pi);
+        }
+        i += 1;
+    }
+    sum
+}
+
+/// Fused diagonal U-turn dots `(sum rho[i]*diag[i]*p_minus[i], sum rho[i]*diag[i]*p_plus[i])`.
+#[inline]
+#[must_use]
+pub fn diag_uturn_dots(rho: &[f64], p_minus: &[f64], p_plus: &[f64], diag: &[f64]) -> (f64, f64) {
+    let n = rho.len();
+    assert_eq!(p_minus.len(), n);
+    assert_eq!(p_plus.len(), n);
+    assert_eq!(diag.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; all slices have length `n`.
+        return unsafe {
+            diag_uturn_dots_avx2(
+                rho.as_ptr(),
+                p_minus.as_ptr(),
+                p_plus.as_ptr(),
+                diag.as_ptr(),
+                n,
+            )
+        };
+    }
+    let mut dm0 = 0.0_f64;
+    let mut dm1 = 0.0_f64;
+    let mut dm2 = 0.0_f64;
+    let mut dm3 = 0.0_f64;
+    let mut dp0 = 0.0_f64;
+    let mut dp1 = 0.0_f64;
+    let mut dp2 = 0.0_f64;
+    let mut dp3 = 0.0_f64;
+    let (rc, rr) = rho.as_chunks::<4>();
+    let (pmc, pmr) = p_minus.as_chunks::<4>();
+    let (ppc, ppr) = p_plus.as_chunks::<4>();
+    let (dc, dr) = diag.as_chunks::<4>();
+    for (((xr, xpm), xpp), xd) in rc.iter().zip(pmc).zip(ppc).zip(dc) {
+        let s0 = xr[0] * xd[0];
+        let s1 = xr[1] * xd[1];
+        let s2 = xr[2] * xd[2];
+        let s3 = xr[3] * xd[3];
+        dm0 += s0 * xpm[0];
+        dm1 += s1 * xpm[1];
+        dm2 += s2 * xpm[2];
+        dm3 += s3 * xpm[3];
+        dp0 += s0 * xpp[0];
+        dp1 += s1 * xpp[1];
+        dp2 += s2 * xpp[2];
+        dp3 += s3 * xpp[3];
+    }
+    let mut dmt = 0.0_f64;
+    let mut dpt = 0.0_f64;
+    for (((&ri, &pmi), &ppi), &di) in rr.iter().zip(pmr).zip(ppr).zip(dr) {
+        let s = ri * di;
+        dmt += s * pmi;
+        dpt += s * ppi;
+    }
+    (
+        ((dm0 + dm1) + (dm2 + dm3)) + dmt,
+        ((dp0 + dp1) + (dp2 + dp3)) + dpt,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn diag_uturn_dots_avx2(
+    rho: *const f64,
+    pm: *const f64,
+    pp: *const f64,
+    diag: *const f64,
+    n: usize,
+) -> (f64, f64) {
+    let mut i = 0_usize;
+    let mut dm0 = _mm256_setzero_pd();
+    let mut dp0 = _mm256_setzero_pd();
+    if n >= 8 {
+        let mut dm1 = _mm256_setzero_pd();
+        let mut dp1 = _mm256_setzero_pd();
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            unsafe {
+                let s0 = _mm256_mul_pd(_mm256_loadu_pd(rho.add(i)), _mm256_loadu_pd(diag.add(i)));
+                let s1 = _mm256_mul_pd(
+                    _mm256_loadu_pd(rho.add(i + 4)),
+                    _mm256_loadu_pd(diag.add(i + 4)),
+                );
+                dm0 = _mm256_fmadd_pd(s0, _mm256_loadu_pd(pm.add(i)), dm0);
+                dm1 = _mm256_fmadd_pd(s1, _mm256_loadu_pd(pm.add(i + 4)), dm1);
+                dp0 = _mm256_fmadd_pd(s0, _mm256_loadu_pd(pp.add(i)), dp0);
+                dp1 = _mm256_fmadd_pd(s1, _mm256_loadu_pd(pp.add(i + 4)), dp1);
+            }
+            i += 8;
+        }
+        dm0 = _mm256_add_pd(dm0, dm1);
+        dp0 = _mm256_add_pd(dp0, dp1);
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let s0 = _mm256_mul_pd(_mm256_loadu_pd(rho.add(i)), _mm256_loadu_pd(diag.add(i)));
+            dm0 = _mm256_fmadd_pd(s0, _mm256_loadu_pd(pm.add(i)), dm0);
+            dp0 = _mm256_fmadd_pd(s0, _mm256_loadu_pd(pp.add(i)), dp0);
+        }
+        i += 4;
+    }
+    let mut sm = hsum256_pd(dm0);
+    let mut sp = hsum256_pd(dp0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let s = *rho.add(i) * *diag.add(i);
+            sm += s * *pm.add(i);
+            sp += s * *pp.add(i);
+        }
+        i += 1;
+    }
+    (sm, sp)
+}
+
+// ============================================================================
+// Fused Matrix-Vector & Triangular Kernels (4-row unrolled AVX2 + FMA)
+// ============================================================================
+
+/// Row-major dense matrix-vector multiply `y[0..rows] = A[0..rows*cols] * x[0..cols]`.
+///
+/// Uses 4-row-unrolled AVX2+FMA so each load of `x` is reused across 4 rows of `A`,
+/// saturating Zen 3's dual FMA pipes.
+#[inline]
+pub fn gemv_row_major(a: &[f64], rows: usize, cols: usize, x: &[f64], y: &mut [f64]) {
+    assert!(a.len() >= rows * cols);
+    assert!(x.len() >= cols);
+    assert!(y.len() >= rows);
+    #[cfg(target_arch = "x86_64")]
+    if cols >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        unsafe { gemv_row_major_avx2(a.as_ptr(), rows, cols, x.as_ptr(), y.as_mut_ptr()) };
+        return;
+    }
+    for r in 0..rows {
+        y[r] = dot_scalar(&a[r * cols..(r + 1) * cols], &x[..cols]);
+    }
+}
+
+/// Accumulating row-major GEMV: `y[0..rows] += A[0..rows*cols] * x[0..cols]`, where `A` has
+/// row stride `stride >= cols`.
+#[inline]
+pub fn gemv_row_major_accum_strided(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    stride: usize,
+    x: &[f64],
+    y: &mut [f64],
+) {
+    assert!(stride >= cols);
+    assert!(rows == 0 || a.len() >= (rows - 1) * stride + cols);
+    assert!(x.len() >= cols);
+    assert!(y.len() >= rows);
+    #[cfg(target_arch = "x86_64")]
+    if cols >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        unsafe {
+            gemv_row_major_accum_strided_avx2(
+                a.as_ptr(),
+                rows,
+                cols,
+                stride,
+                x.as_ptr(),
+                y.as_mut_ptr(),
+            );
+        }
+        return;
+    }
+    for r in 0..rows {
+        y[r] += dot_scalar(&a[r * stride..r * stride + cols], &x[..cols]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemv_row_major_avx2(a: *const f64, rows: usize, cols: usize, x: *const f64, y: *mut f64) {
+    let mut r = 0_usize;
+    while r + 4 <= rows {
+        // SAFETY: `r + 4 <= rows`, all row pointers lie inside `a[0..rows*cols]`.
+        unsafe {
+            let r0 = a.add(r * cols);
+            let r1 = a.add((r + 1) * cols);
+            let r2 = a.add((r + 2) * cols);
+            let r3 = a.add((r + 3) * cols);
+
+            let mut a00 = _mm256_setzero_pd();
+            let mut a10 = _mm256_setzero_pd();
+            let mut a20 = _mm256_setzero_pd();
+            let mut a30 = _mm256_setzero_pd();
+            let mut c = 0_usize;
+            if cols >= 8 {
+                let mut a01 = _mm256_setzero_pd();
+                let mut a11 = _mm256_setzero_pd();
+                let mut a21 = _mm256_setzero_pd();
+                let mut a31 = _mm256_setzero_pd();
+                while c + 8 <= cols {
+                    let x0 = _mm256_loadu_pd(x.add(c));
+                    let x1 = _mm256_loadu_pd(x.add(c + 4));
+                    a00 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(c)), x0, a00);
+                    a01 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(c + 4)), x1, a01);
+                    a10 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(c)), x0, a10);
+                    a11 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(c + 4)), x1, a11);
+                    a20 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(c)), x0, a20);
+                    a21 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(c + 4)), x1, a21);
+                    a30 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(c)), x0, a30);
+                    a31 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(c + 4)), x1, a31);
+                    c += 8;
+                }
+                a00 = _mm256_add_pd(a00, a01);
+                a10 = _mm256_add_pd(a10, a11);
+                a20 = _mm256_add_pd(a20, a21);
+                a30 = _mm256_add_pd(a30, a31);
+            }
+            while c + 4 <= cols {
+                let x0 = _mm256_loadu_pd(x.add(c));
+                a00 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(c)), x0, a00);
+                a10 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(c)), x0, a10);
+                a20 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(c)), x0, a20);
+                a30 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(c)), x0, a30);
+                c += 4;
+            }
+            let mut s0 = hsum256_pd(a00);
+            let mut s1 = hsum256_pd(a10);
+            let mut s2 = hsum256_pd(a20);
+            let mut s3 = hsum256_pd(a30);
+            while c < cols {
+                let xc = *x.add(c);
+                s0 += *r0.add(c) * xc;
+                s1 += *r1.add(c) * xc;
+                s2 += *r2.add(c) * xc;
+                s3 += *r3.add(c) * xc;
+                c += 1;
+            }
+            *y.add(r) = s0;
+            *y.add(r + 1) = s1;
+            *y.add(r + 2) = s2;
+            *y.add(r + 3) = s3;
+        }
+        r += 4;
+    }
+    while r < rows {
+        // SAFETY: `r < rows`.
+        unsafe {
+            *y.add(r) = dot_avx2(a.add(r * cols), x, cols);
+        }
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemv_row_major_accum_strided_avx2(
+    a: *const f64,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+    x: *const f64,
+    y: *mut f64,
+) {
+    let mut r = 0_usize;
+    while r + 4 <= rows {
+        // SAFETY: `r + 4 <= rows`, all row slices `0..cols` lie in bounds.
+        unsafe {
+            let r0 = a.add(r * stride);
+            let r1 = a.add((r + 1) * stride);
+            let r2 = a.add((r + 2) * stride);
+            let r3 = a.add((r + 3) * stride);
+
+            let mut a00 = _mm256_setzero_pd();
+            let mut a10 = _mm256_setzero_pd();
+            let mut a20 = _mm256_setzero_pd();
+            let mut a30 = _mm256_setzero_pd();
+            let mut c = 0_usize;
+            if cols >= 8 {
+                let mut a01 = _mm256_setzero_pd();
+                let mut a11 = _mm256_setzero_pd();
+                let mut a21 = _mm256_setzero_pd();
+                let mut a31 = _mm256_setzero_pd();
+                while c + 8 <= cols {
+                    let x0 = _mm256_loadu_pd(x.add(c));
+                    let x1 = _mm256_loadu_pd(x.add(c + 4));
+                    a00 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(c)), x0, a00);
+                    a01 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(c + 4)), x1, a01);
+                    a10 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(c)), x0, a10);
+                    a11 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(c + 4)), x1, a11);
+                    a20 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(c)), x0, a20);
+                    a21 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(c + 4)), x1, a21);
+                    a30 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(c)), x0, a30);
+                    a31 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(c + 4)), x1, a31);
+                    c += 8;
+                }
+                a00 = _mm256_add_pd(a00, a01);
+                a10 = _mm256_add_pd(a10, a11);
+                a20 = _mm256_add_pd(a20, a21);
+                a30 = _mm256_add_pd(a30, a31);
+            }
+            while c + 4 <= cols {
+                let x0 = _mm256_loadu_pd(x.add(c));
+                a00 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(c)), x0, a00);
+                a10 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(c)), x0, a10);
+                a20 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(c)), x0, a20);
+                a30 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(c)), x0, a30);
+                c += 4;
+            }
+            let mut s0 = hsum256_pd(a00);
+            let mut s1 = hsum256_pd(a10);
+            let mut s2 = hsum256_pd(a20);
+            let mut s3 = hsum256_pd(a30);
+            while c < cols {
+                let xc = *x.add(c);
+                s0 += *r0.add(c) * xc;
+                s1 += *r1.add(c) * xc;
+                s2 += *r2.add(c) * xc;
+                s3 += *r3.add(c) * xc;
+                c += 1;
+            }
+            *y.add(r) += s0;
+            *y.add(r + 1) += s1;
+            *y.add(r + 2) += s2;
+            *y.add(r + 3) += s3;
+        }
+        r += 4;
+    }
+    while r < rows {
+        // SAFETY: `r < rows`.
+        unsafe {
+            *y.add(r) += dot_avx2(a.add(r * stride), x, cols);
+        }
+        r += 1;
+    }
+}
+
+/// Accumulating transposed row-major GEMV: `y[0..cols] += sum_{r=0..rows} coeff[r] * A[r, 0..cols]`
+/// where row `r` starts at `a[r * stride]`. Uses 4-way batched `axpy4`.
+#[inline]
+pub fn gemv_t_accum_strided(
+    a: &[f64],
+    rows: usize,
+    cols: usize,
+    stride: usize,
+    coeff: &[f64],
+    y: &mut [f64],
+) {
+    assert!(stride >= cols);
+    assert!(rows == 0 || a.len() >= (rows - 1) * stride + cols);
+    assert!(coeff.len() >= rows);
+    assert!(y.len() >= cols);
+    let y = &mut y[..cols];
+    let mut r = 0_usize;
+    while r + 4 <= rows {
+        let s0 = &a[r * stride..r * stride + cols];
+        let s1 = &a[(r + 1) * stride..(r + 1) * stride + cols];
+        let s2 = &a[(r + 2) * stride..(r + 2) * stride + cols];
+        let s3 = &a[(r + 3) * stride..(r + 3) * stride + cols];
+        axpy4(
+            y,
+            coeff[r],
+            s0,
+            coeff[r + 1],
+            s1,
+            coeff[r + 2],
+            s2,
+            coeff[r + 3],
+            s3,
+        );
+        r += 4;
+    }
+    while r < rows {
+        axpy(y, coeff[r], &a[r * stride..r * stride + cols]);
+        r += 1;
+    }
+}
+
+/// Row-major upper-triangular matvec `y[i] = sum_{j=i..n} U[i*n + j] * x[j]`.
+///
+/// Uses 4-row-unrolled AVX2+FMA over the shared suffix `j >= i + 4` so `x` loads are shared
+/// across 4 rows.
+#[inline]
+pub fn upper_tri_matvec(u: &[f64], n: usize, x: &[f64], y: &mut [f64]) {
+    assert!(u.len() >= n * n);
+    assert!(x.len() >= n);
+    assert!(y.len() >= n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        unsafe { upper_tri_matvec_avx2(u.as_ptr(), n, x.as_ptr(), y.as_mut_ptr()) };
+        return;
+    }
+    for i in 0..n {
+        y[i] = dot(&u[i * n + i..i * n + n], &x[i..n]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn upper_tri_matvec_avx2(u: *const f64, n: usize, x: *const f64, y: *mut f64) {
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`, all row accesses stay within `u[0..n*n]` and `x[0..n]`.
+        unsafe {
+            let r0 = u.add(i * n);
+            let r1 = u.add((i + 1) * n);
+            let r2 = u.add((i + 2) * n);
+            let r3 = u.add((i + 3) * n);
+
+            let xi0 = *x.add(i);
+            let xi1 = *x.add(i + 1);
+            let xi2 = *x.add(i + 2);
+            let xi3 = *x.add(i + 3);
+
+            // Small upper-triangular 4x4 corner
+            let mut s0 = *r0.add(i) * xi0
+                + *r0.add(i + 1) * xi1
+                + *r0.add(i + 2) * xi2
+                + *r0.add(i + 3) * xi3;
+            let mut s1 = *r1.add(i + 1) * xi1 + *r1.add(i + 2) * xi2 + *r1.add(i + 3) * xi3;
+            let mut s2 = *r2.add(i + 2) * xi2 + *r2.add(i + 3) * xi3;
+            let mut s3 = *r3.add(i + 3) * xi3;
+
+            let mut j = i + 4;
+            let mut a0 = _mm256_setzero_pd();
+            let mut a1 = _mm256_setzero_pd();
+            let mut a2 = _mm256_setzero_pd();
+            let mut a3 = _mm256_setzero_pd();
+            if j + 8 <= n {
+                let mut b0 = _mm256_setzero_pd();
+                let mut b1 = _mm256_setzero_pd();
+                let mut b2 = _mm256_setzero_pd();
+                let mut b3 = _mm256_setzero_pd();
+                while j + 8 <= n {
+                    let x0 = _mm256_loadu_pd(x.add(j));
+                    let x1 = _mm256_loadu_pd(x.add(j + 4));
+                    a0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j)), x0, a0);
+                    b0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j + 4)), x1, b0);
+                    a1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j)), x0, a1);
+                    b1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j + 4)), x1, b1);
+                    a2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j)), x0, a2);
+                    b2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j + 4)), x1, b2);
+                    a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j)), x0, a3);
+                    b3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j + 4)), x1, b3);
+                    j += 8;
+                }
+                a0 = _mm256_add_pd(a0, b0);
+                a1 = _mm256_add_pd(a1, b1);
+                a2 = _mm256_add_pd(a2, b2);
+                a3 = _mm256_add_pd(a3, b3);
+            }
+            while j + 4 <= n {
+                let x0 = _mm256_loadu_pd(x.add(j));
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j)), x0, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j)), x0, a1);
+                a2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j)), x0, a2);
+                a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j)), x0, a3);
+                j += 4;
+            }
+            s0 += hsum256_pd(a0);
+            s1 += hsum256_pd(a1);
+            s2 += hsum256_pd(a2);
+            s3 += hsum256_pd(a3);
+            while j < n {
+                let xj = *x.add(j);
+                s0 += *r0.add(j) * xj;
+                s1 += *r1.add(j) * xj;
+                s2 += *r2.add(j) * xj;
+                s3 += *r3.add(j) * xj;
+                j += 1;
+            }
+            *y.add(i) = s0;
+            *y.add(i + 1) = s1;
+            *y.add(i + 2) = s2;
+            *y.add(i + 3) = s3;
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *y.add(i) = dot_avx2(u.add(i * n + i), x.add(i), n - i);
+        }
+        i += 1;
+    }
+}
+
+/// Fused `||U * x||^2 = sum_{i=0..n} (sum_{j=i..n} U[i*n + j] * x[j])^2` for row-major
+/// upper-triangular `U` with zero temporary buffer writes.
+#[inline]
+#[must_use]
+pub fn upper_tri_matvec_norm_sq(u: &[f64], n: usize, x: &[f64]) -> f64 {
+    assert!(u.len() >= n * n);
+    assert!(x.len() >= n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        return unsafe { upper_tri_matvec_norm_sq_avx2(u.as_ptr(), n, x.as_ptr()) };
+    }
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        let v = dot(&u[i * n + i..i * n + n], &x[i..n]);
+        sum += v * v;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn upper_tri_matvec_norm_sq_avx2(u: *const f64, n: usize, x: *const f64) -> f64 {
+    let mut total = 0.0_f64;
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let r0 = u.add(i * n);
+            let r1 = u.add((i + 1) * n);
+            let r2 = u.add((i + 2) * n);
+            let r3 = u.add((i + 3) * n);
+
+            let xi0 = *x.add(i);
+            let xi1 = *x.add(i + 1);
+            let xi2 = *x.add(i + 2);
+            let xi3 = *x.add(i + 3);
+
+            let mut s0 = *r0.add(i) * xi0
+                + *r0.add(i + 1) * xi1
+                + *r0.add(i + 2) * xi2
+                + *r0.add(i + 3) * xi3;
+            let mut s1 = *r1.add(i + 1) * xi1 + *r1.add(i + 2) * xi2 + *r1.add(i + 3) * xi3;
+            let mut s2 = *r2.add(i + 2) * xi2 + *r2.add(i + 3) * xi3;
+            let mut s3 = *r3.add(i + 3) * xi3;
+
+            let mut j = i + 4;
+            let mut a0 = _mm256_setzero_pd();
+            let mut a1 = _mm256_setzero_pd();
+            let mut a2 = _mm256_setzero_pd();
+            let mut a3 = _mm256_setzero_pd();
+            if j + 8 <= n {
+                let mut b0 = _mm256_setzero_pd();
+                let mut b1 = _mm256_setzero_pd();
+                let mut b2 = _mm256_setzero_pd();
+                let mut b3 = _mm256_setzero_pd();
+                while j + 8 <= n {
+                    let x0 = _mm256_loadu_pd(x.add(j));
+                    let x1 = _mm256_loadu_pd(x.add(j + 4));
+                    a0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j)), x0, a0);
+                    b0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j + 4)), x1, b0);
+                    a1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j)), x0, a1);
+                    b1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j + 4)), x1, b1);
+                    a2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j)), x0, a2);
+                    b2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j + 4)), x1, b2);
+                    a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j)), x0, a3);
+                    b3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j + 4)), x1, b3);
+                    j += 8;
+                }
+                a0 = _mm256_add_pd(a0, b0);
+                a1 = _mm256_add_pd(a1, b1);
+                a2 = _mm256_add_pd(a2, b2);
+                a3 = _mm256_add_pd(a3, b3);
+            }
+            while j + 4 <= n {
+                let x0 = _mm256_loadu_pd(x.add(j));
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j)), x0, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j)), x0, a1);
+                a2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j)), x0, a2);
+                a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j)), x0, a3);
+                j += 4;
+            }
+            s0 += hsum256_pd(a0);
+            s1 += hsum256_pd(a1);
+            s2 += hsum256_pd(a2);
+            s3 += hsum256_pd(a3);
+            while j < n {
+                let xj = *x.add(j);
+                s0 += *r0.add(j) * xj;
+                s1 += *r1.add(j) * xj;
+                s2 += *r2.add(j) * xj;
+                s3 += *r3.add(j) * xj;
+                j += 1;
+            }
+            total += (s0 * s0 + s1 * s1) + (s2 * s2 + s3 * s3);
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let v = dot_avx2(u.add(i * n + i), x.add(i), n - i);
+            total += v * v;
+        }
+        i += 1;
+    }
+    total
+}
+
+/// Fused 3-vector upper-triangular matvec reading `U` once:
+/// `y0 = U * x0`, `y1 = U * x1`, `y2 = U * x2`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn upper_tri_matvec3(
+    u: &[f64],
+    n: usize,
+    x0: &[f64],
+    x1: &[f64],
+    x2: &[f64],
+    y0: &mut [f64],
+    y1: &mut [f64],
+    y2: &mut [f64],
+) {
+    assert!(u.len() >= n * n);
+    assert!(x0.len() >= n && x1.len() >= n && x2.len() >= n);
+    assert!(y0.len() >= n && y1.len() >= n && y2.len() >= n);
+    for i in 0..n {
+        let row = &u[i * n + i..i * n + n];
+        let (a, b, c) = dot3(row, &x0[i..n], &x1[i..n], &x2[i..n]);
+        y0[i] = a;
+        y1[i] = b;
+        y2[i] = c;
+    }
+}
+
+/// Fused 2-vector upper-triangular matvec reading `U` once:
+/// `y0 = U * x0`, `y1 = U * x1`.
+#[inline]
+pub fn upper_tri_matvec2(
+    u: &[f64],
+    n: usize,
+    x0: &[f64],
+    x1: &[f64],
+    y0: &mut [f64],
+    y1: &mut [f64],
+) {
+    assert!(u.len() >= n * n);
+    assert!(x0.len() >= n && x1.len() >= n);
+    assert!(y0.len() >= n && y1.len() >= n);
+    for i in 0..n {
+        let row = &u[i * n + i..i * n + n];
+        let (a, b) = dot2(row, &x0[i..n], &x1[i..n]);
+        y0[i] = a;
+        y1[i] = b;
+    }
+}
+
+/// Row-major lower-triangular matvec `y[i] = sum_{j=0..=i} L[i*n + j] * x[j]`.
+#[inline]
+pub fn lower_tri_matvec(l: &[f64], n: usize, x: &[f64], y: &mut [f64]) {
+    assert!(l.len() >= n * n);
+    assert!(x.len() >= n);
+    assert!(y.len() >= n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        unsafe { lower_tri_matvec_avx2(l.as_ptr(), n, x.as_ptr(), y.as_mut_ptr()) };
+        return;
+    }
+    for i in 0..n {
+        y[i] = dot(&l[i * n..=i * n + i], &x[..=i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn lower_tri_matvec_avx2(l: *const f64, n: usize, x: *const f64, y: *mut f64) {
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let r0 = l.add(i * n);
+            let r1 = l.add((i + 1) * n);
+            let r2 = l.add((i + 2) * n);
+            let r3 = l.add((i + 3) * n);
+
+            let mut a0 = _mm256_setzero_pd();
+            let mut a1 = _mm256_setzero_pd();
+            let mut a2 = _mm256_setzero_pd();
+            let mut a3 = _mm256_setzero_pd();
+            let mut j = 0_usize;
+            if i >= 8 {
+                let mut b0 = _mm256_setzero_pd();
+                let mut b1 = _mm256_setzero_pd();
+                let mut b2 = _mm256_setzero_pd();
+                let mut b3 = _mm256_setzero_pd();
+                while j + 8 <= i {
+                    let x0 = _mm256_loadu_pd(x.add(j));
+                    let x1 = _mm256_loadu_pd(x.add(j + 4));
+                    a0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j)), x0, a0);
+                    b0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j + 4)), x1, b0);
+                    a1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j)), x0, a1);
+                    b1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j + 4)), x1, b1);
+                    a2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j)), x0, a2);
+                    b2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j + 4)), x1, b2);
+                    a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j)), x0, a3);
+                    b3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j + 4)), x1, b3);
+                    j += 8;
+                }
+                a0 = _mm256_add_pd(a0, b0);
+                a1 = _mm256_add_pd(a1, b1);
+                a2 = _mm256_add_pd(a2, b2);
+                a3 = _mm256_add_pd(a3, b3);
+            }
+            while j + 4 <= i {
+                let x0 = _mm256_loadu_pd(x.add(j));
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j)), x0, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j)), x0, a1);
+                a2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j)), x0, a2);
+                a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j)), x0, a3);
+                j += 4;
+            }
+            let mut s0 = hsum256_pd(a0);
+            let mut s1 = hsum256_pd(a1);
+            let mut s2 = hsum256_pd(a2);
+            let mut s3 = hsum256_pd(a3);
+            while j < i {
+                let xj = *x.add(j);
+                s0 += *r0.add(j) * xj;
+                s1 += *r1.add(j) * xj;
+                s2 += *r2.add(j) * xj;
+                s3 += *r3.add(j) * xj;
+                j += 1;
+            }
+            // Lower-triangular 4x4 diagonal block
+            let xi0 = *x.add(i);
+            let xi1 = *x.add(i + 1);
+            let xi2 = *x.add(i + 2);
+            let xi3 = *x.add(i + 3);
+            *y.add(i) = s0 + *r0.add(i) * xi0;
+            *y.add(i + 1) = s1 + *r1.add(i) * xi0 + *r1.add(i + 1) * xi1;
+            *y.add(i + 2) = s2 + *r2.add(i) * xi0 + *r2.add(i + 1) * xi1 + *r2.add(i + 2) * xi2;
+            *y.add(i + 3) = s3
+                + *r3.add(i) * xi0
+                + *r3.add(i + 1) * xi1
+                + *r3.add(i + 2) * xi2
+                + *r3.add(i + 3) * xi3;
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *y.add(i) = dot_avx2(l.add(i * n), x, i + 1);
+        }
+        i += 1;
+    }
+}
+
+/// Solve lower-triangular `L x = b` in place with single-dispatch AVX2+FMA.
+#[inline]
+pub fn solve_lower_in_place(l: &[f64], n: usize, b: &mut [f64]) {
+    assert!(l.len() >= n * n);
+    assert!(b.len() >= n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        unsafe { solve_lower_in_place_avx2(l.as_ptr(), n, b.as_mut_ptr()) };
+        return;
+    }
+    for i in 0..n {
+        let s = b[i] - dot_scalar(&l[i * n..i * n + i], &b[..i]);
+        b[i] = s / l[i * n + i];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn solve_lower_in_place_avx2(l: *const f64, n: usize, b: *mut f64) {
+    for i in 0..n {
+        // SAFETY: `i < n`, row `i` covers `0..=i`, `b` covers `0..n`.
+        unsafe {
+            let row = l.add(i * n);
+            let s = *b.add(i) - dot_avx2(row, b, i);
+            *b.add(i) = s / *row.add(i);
+        }
+    }
+}
+
+/// Solve `L^T x = b` in place using unit-stride row-oriented AVX2+FMA `axpy` updates.
+#[inline]
+pub fn solve_upper_t_in_place(l: &[f64], n: usize, b: &mut [f64]) {
+    assert!(l.len() >= n * n);
+    assert!(b.len() >= n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        unsafe { solve_upper_t_in_place_avx2(l.as_ptr(), n, b.as_mut_ptr()) };
+        return;
+    }
+    for k in (0..n).rev() {
+        let xk = b[k] / l[k * n + k];
+        b[k] = xk;
+        let row = &l[k * n..k * n + k];
+        for i in 0..k {
+            b[i] -= xk * row[i];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn solve_upper_t_in_place_avx2(l: *const f64, n: usize, b: *mut f64) {
+    for k in (0..n).rev() {
+        // SAFETY: `k < n`, row `k` covers `0..=k`, `b` covers `0..n`.
+        unsafe {
+            let row = l.add(k * n);
+            let xk = *b.add(k) / *row.add(k);
+            *b.add(k) = xk;
+            if k > 0 {
+                axpy_avx2(b, -xk, row, k);
+            }
+        }
+    }
+}
+
+/// In-place lower Cholesky `A = L L^T` (upper triangle zeroed) with single-dispatch
+/// 4-row-batched AVX2+FMA Banachiewicz kernel.
+///
+/// Returns `Err((pivot_idx, bad_diag))` if `A` is not positive definite.
+///
+/// # Errors
+/// Returns `(pivot, diag)` when the Schur complement diagonal is non-positive or non-finite.
+pub fn cholesky_in_place(a: &mut [f64], n: usize) -> Result<(), (usize, f64)> {
+    assert!(a.len() >= n * n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; `a` has length >= `n * n`.
+        return unsafe { cholesky_in_place_avx2(a.as_mut_ptr(), n) };
+    }
+    for i in 0..n {
+        let (done, rest) = a.split_at_mut(i * n);
+        let row_i = &mut rest[..n];
+        for j in 0..i {
+            let row_j = &done[(j * n)..=(j * n + j)];
+            let s = row_i[j] - dot_scalar(&row_i[..j], &row_j[..j]);
+            row_i[j] = s / row_j[j];
+        }
+        let d = row_i[i] - norm_sq_scalar(&row_i[..i]);
+        if !d.is_finite() || d <= 0.0 {
+            return Err((i, d));
+        }
+        row_i[i] = d.sqrt();
+        row_i[i + 1..].fill(0.0);
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn cholesky_in_place_avx2(a: *mut f64, n: usize) -> Result<(), (usize, f64)> {
+    for i in 0..n {
+        // SAFETY: `i < n`, `row_i` is disjoint from all previous rows `0..i`.
+        unsafe {
+            let row_i = a.add(i * n);
+            let mut j = 0_usize;
+            while j + 4 <= i {
+                let r0 = a.add(j * n);
+                let r1 = a.add((j + 1) * n);
+                let r2 = a.add((j + 2) * n);
+                let r3 = a.add((j + 3) * n);
+
+                let mut a0 = _mm256_setzero_pd();
+                let mut a1 = _mm256_setzero_pd();
+                let mut a2 = _mm256_setzero_pd();
+                let mut a3 = _mm256_setzero_pd();
+                let mut c = 0_usize;
+                if j >= 8 {
+                    let mut b0 = _mm256_setzero_pd();
+                    let mut b1 = _mm256_setzero_pd();
+                    let mut b2 = _mm256_setzero_pd();
+                    let mut b3 = _mm256_setzero_pd();
+                    while c + 8 <= j {
+                        let x0 = _mm256_loadu_pd(row_i.add(c));
+                        let x1 = _mm256_loadu_pd(row_i.add(c + 4));
+                        a0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(c)), x0, a0);
+                        b0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(c + 4)), x1, b0);
+                        a1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(c)), x0, a1);
+                        b1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(c + 4)), x1, b1);
+                        a2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(c)), x0, a2);
+                        b2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(c + 4)), x1, b2);
+                        a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(c)), x0, a3);
+                        b3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(c + 4)), x1, b3);
+                        c += 8;
+                    }
+                    a0 = _mm256_add_pd(a0, b0);
+                    a1 = _mm256_add_pd(a1, b1);
+                    a2 = _mm256_add_pd(a2, b2);
+                    a3 = _mm256_add_pd(a3, b3);
+                }
+                while c + 4 <= j {
+                    let x0 = _mm256_loadu_pd(row_i.add(c));
+                    a0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(c)), x0, a0);
+                    a1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(c)), x0, a1);
+                    a2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(c)), x0, a2);
+                    a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(c)), x0, a3);
+                    c += 4;
+                }
+                let mut d0 = hsum256_pd(a0);
+                let mut d1 = hsum256_pd(a1);
+                let mut d2 = hsum256_pd(a2);
+                let mut d3 = hsum256_pd(a3);
+                while c < j {
+                    let xc = *row_i.add(c);
+                    d0 += *r0.add(c) * xc;
+                    d1 += *r1.add(c) * xc;
+                    d2 += *r2.add(c) * xc;
+                    d3 += *r3.add(c) * xc;
+                    c += 1;
+                }
+
+                let x0 = (*row_i.add(j) - d0) / *r0.add(j);
+                *row_i.add(j) = x0;
+                let x1 = (*row_i.add(j + 1) - (d1 + *r1.add(j) * x0)) / *r1.add(j + 1);
+                *row_i.add(j + 1) = x1;
+                let x2 = (*row_i.add(j + 2) - (d2 + *r2.add(j) * x0 + *r2.add(j + 1) * x1))
+                    / *r2.add(j + 2);
+                *row_i.add(j + 2) = x2;
+                let x3 = (*row_i.add(j + 3)
+                    - (d3 + *r3.add(j) * x0 + *r3.add(j + 1) * x1 + *r3.add(j + 2) * x2))
+                    / *r3.add(j + 3);
+                *row_i.add(j + 3) = x3;
+                j += 4;
+            }
+            while j < i {
+                let row_j = a.add(j * n);
+                let s = *row_i.add(j) - dot_avx2(row_i, row_j, j);
+                *row_i.add(j) = s / *row_j.add(j);
+                j += 1;
+            }
+            let d = *row_i.add(i) - norm_sq_avx2(row_i, i);
+            if !d.is_finite() || d <= 0.0 {
+                return Err((i, d));
+            }
+            *row_i.add(i) = d.sqrt();
+            let mut k = i + 1;
+            while k < n {
+                *row_i.add(k) = 0.0;
+                k += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Fused Leapfrog & Checked Vector Kernels
+// ============================================================================
+
+/// Fused diagonal leapfrog kick + drift + branchless finiteness check:
+/// - `p_half[i] = p[i] + half_eps * grad[i]`
+/// - `theta_new[i] = theta[i] + eps * inv_mass[i] * p_half[i]`
+///
+/// Returns `true` iff every computed `p_half[i]` and `theta_new[i]` is finite.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn leapfrog_diag_kick_drift(
+    theta: &[f64],
+    p: &[f64],
+    grad: &[f64],
+    inv_mass: &[f64],
+    half_eps: f64,
+    eps: f64,
+    p_half: &mut [f64],
+    theta_new: &mut [f64],
+) -> bool {
+    let n = theta.len();
+    assert_eq!(p.len(), n);
+    assert_eq!(grad.len(), n);
+    assert_eq!(inv_mass.len(), n);
+    assert_eq!(p_half.len(), n);
+    assert_eq!(theta_new.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; all slices have length `n`.
+        return unsafe {
+            leapfrog_diag_kick_drift_avx2(
+                theta.as_ptr(),
+                p.as_ptr(),
+                grad.as_ptr(),
+                inv_mass.as_ptr(),
+                half_eps,
+                eps,
+                p_half.as_mut_ptr(),
+                theta_new.as_mut_ptr(),
+                n,
+            )
+        };
+    }
+    let mut nan_acc = 0.0_f64;
+    for i in 0..n {
+        let ph = p[i] + half_eps * grad[i];
+        let tn = theta[i] + eps * inv_mass[i] * ph;
+        p_half[i] = ph;
+        theta_new[i] = tn;
+        nan_acc += finite_zero(ph) + finite_zero(tn);
+    }
+    nan_acc.is_finite()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn leapfrog_diag_kick_drift_avx2(
+    theta: *const f64,
+    p: *const f64,
+    grad: *const f64,
+    inv_mass: *const f64,
+    half_eps: f64,
+    eps: f64,
+    p_half: *mut f64,
+    theta_new: *mut f64,
+    n: usize,
+) -> bool {
+    let vhe = _mm256_set1_pd(half_eps);
+    let ve = _mm256_set1_pd(eps);
+    let mut nan0 = _mm256_setzero_pd();
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`.
+        unsafe {
+            let ph0 = _mm256_fmadd_pd(vhe, _mm256_loadu_pd(grad.add(i)), _mm256_loadu_pd(p.add(i)));
+            let ph1 = _mm256_fmadd_pd(
+                vhe,
+                _mm256_loadu_pd(grad.add(i + 4)),
+                _mm256_loadu_pd(p.add(i + 4)),
+            );
+            let mv0 = _mm256_mul_pd(_mm256_loadu_pd(inv_mass.add(i)), ph0);
+            let mv1 = _mm256_mul_pd(_mm256_loadu_pd(inv_mass.add(i + 4)), ph1);
+            let tn0 = _mm256_fmadd_pd(ve, mv0, _mm256_loadu_pd(theta.add(i)));
+            let tn1 = _mm256_fmadd_pd(ve, mv1, _mm256_loadu_pd(theta.add(i + 4)));
+            _mm256_storeu_pd(p_half.add(i), ph0);
+            _mm256_storeu_pd(p_half.add(i + 4), ph1);
+            _mm256_storeu_pd(theta_new.add(i), tn0);
+            _mm256_storeu_pd(theta_new.add(i + 4), tn1);
+            let z0 = _mm256_add_pd(_mm256_sub_pd(ph0, ph0), _mm256_sub_pd(tn0, tn0));
+            let z1 = _mm256_add_pd(_mm256_sub_pd(ph1, ph1), _mm256_sub_pd(tn1, tn1));
+            nan0 = _mm256_add_pd(nan0, _mm256_add_pd(z0, z1));
+        }
+        i += 8;
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let ph0 = _mm256_fmadd_pd(vhe, _mm256_loadu_pd(grad.add(i)), _mm256_loadu_pd(p.add(i)));
+            let mv0 = _mm256_mul_pd(_mm256_loadu_pd(inv_mass.add(i)), ph0);
+            let tn0 = _mm256_fmadd_pd(ve, mv0, _mm256_loadu_pd(theta.add(i)));
+            _mm256_storeu_pd(p_half.add(i), ph0);
+            _mm256_storeu_pd(theta_new.add(i), tn0);
+            nan0 = _mm256_add_pd(
+                nan0,
+                _mm256_add_pd(_mm256_sub_pd(ph0, ph0), _mm256_sub_pd(tn0, tn0)),
+            );
+        }
+        i += 4;
+    }
+    let mut nan_s = hsum256_pd(nan0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let ph = *p.add(i) + half_eps * *grad.add(i);
+            let tn = *theta.add(i) + eps * *inv_mass.add(i) * ph;
+            *p_half.add(i) = ph;
+            *theta_new.add(i) = tn;
+            nan_s += finite_zero(ph) + finite_zero(tn);
+        }
+        i += 1;
+    }
+    nan_s.is_finite()
+}
+
+/// Fused checked affine update `out[i] = base[i] + scale * dir[i]` checking finiteness of
+/// `dir[i]` (when `check_dir`) and `out[i]`.
+#[inline]
+#[must_use]
+pub fn affine_update_checked(
+    base: &[f64],
+    dir: &[f64],
+    scale: f64,
+    out: &mut [f64],
+    check_dir: bool,
+) -> bool {
+    let n = base.len();
+    assert_eq!(dir.len(), n);
+    assert_eq!(out.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; all slices have length `n`.
+        return unsafe {
+            affine_update_checked_avx2(
+                base.as_ptr(),
+                dir.as_ptr(),
+                scale,
+                out.as_mut_ptr(),
+                n,
+                check_dir,
+            )
+        };
+    }
+    let mut nan_acc = 0.0_f64;
+    for i in 0..n {
+        let di = dir[i];
+        let oi = base[i] + scale * di;
+        out[i] = oi;
+        nan_acc += finite_zero(oi);
+        if check_dir {
+            nan_acc += finite_zero(di);
+        }
+    }
+    nan_acc.is_finite()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn affine_update_checked_avx2(
+    base: *const f64,
+    dir: *const f64,
+    scale: f64,
+    out: *mut f64,
+    n: usize,
+    check_dir: bool,
+) -> bool {
+    let vs = _mm256_set1_pd(scale);
+    let mut nan0 = _mm256_setzero_pd();
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`.
+        unsafe {
+            let d0 = _mm256_loadu_pd(dir.add(i));
+            let d1 = _mm256_loadu_pd(dir.add(i + 4));
+            let o0 = _mm256_fmadd_pd(vs, d0, _mm256_loadu_pd(base.add(i)));
+            let o1 = _mm256_fmadd_pd(vs, d1, _mm256_loadu_pd(base.add(i + 4)));
+            _mm256_storeu_pd(out.add(i), o0);
+            _mm256_storeu_pd(out.add(i + 4), o1);
+            let mut z = _mm256_add_pd(_mm256_sub_pd(o0, o0), _mm256_sub_pd(o1, o1));
+            if check_dir {
+                z = _mm256_add_pd(
+                    z,
+                    _mm256_add_pd(_mm256_sub_pd(d0, d0), _mm256_sub_pd(d1, d1)),
+                );
+            }
+            nan0 = _mm256_add_pd(nan0, z);
+        }
+        i += 8;
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let d0 = _mm256_loadu_pd(dir.add(i));
+            let o0 = _mm256_fmadd_pd(vs, d0, _mm256_loadu_pd(base.add(i)));
+            _mm256_storeu_pd(out.add(i), o0);
+            let mut z = _mm256_sub_pd(o0, o0);
+            if check_dir {
+                z = _mm256_add_pd(z, _mm256_sub_pd(d0, d0));
+            }
+            nan0 = _mm256_add_pd(nan0, z);
+        }
+        i += 4;
+    }
+    let mut nan_s = hsum256_pd(nan0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let di = *dir.add(i);
+            let oi = *base.add(i) + scale * di;
+            *out.add(i) = oi;
+            nan_s += finite_zero(oi);
+            if check_dir {
+                nan_s += finite_zero(di);
+            }
+        }
+        i += 1;
+    }
+    nan_s.is_finite()
+}
+
+/// Branchless SIMD finiteness check over a slice.
+#[inline]
+#[must_use]
+pub fn all_finite(xs: &[f64]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if xs.len() >= 8 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; `xs` has length `xs.len()`.
+        return unsafe { all_finite_avx2(xs.as_ptr(), xs.len()) };
+    }
+    let mut a0 = 0.0_f64;
+    let mut a1 = 0.0_f64;
+    let mut a2 = 0.0_f64;
+    let mut a3 = 0.0_f64;
+    let (chunks, rem) = xs.as_chunks::<4>();
+    for c in chunks {
+        a0 += finite_zero(c[0]);
+        a1 += finite_zero(c[1]);
+        a2 += finite_zero(c[2]);
+        a3 += finite_zero(c[3]);
+    }
+    let mut tail = 0.0_f64;
+    for &x in rem {
+        tail += finite_zero(x);
+    }
+    (((a0 + a1) + (a2 + a3)) + tail).is_finite()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn all_finite_avx2(xs: *const f64, n: usize) -> bool {
+    let mut i = 0_usize;
+    let mut z0 = _mm256_setzero_pd();
+    let mut z1 = _mm256_setzero_pd();
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`.
+        unsafe {
+            let x0 = _mm256_loadu_pd(xs.add(i));
+            let x1 = _mm256_loadu_pd(xs.add(i + 4));
+            z0 = _mm256_add_pd(z0, _mm256_sub_pd(x0, x0));
+            z1 = _mm256_add_pd(z1, _mm256_sub_pd(x1, x1));
+        }
+        i += 8;
+    }
+    z0 = _mm256_add_pd(z0, z1);
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let x0 = _mm256_loadu_pd(xs.add(i));
+            z0 = _mm256_add_pd(z0, _mm256_sub_pd(x0, x0));
+        }
+        i += 4;
+    }
+    let mut s = hsum256_pd(z0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            s += finite_zero(*xs.add(i));
+        }
+        i += 1;
+    }
+    s.is_finite()
+}
+
+/// Fused contiguous funnel plate forward: `u[i] = mu + exp_phi * v[i]`.
+#[inline]
+pub fn funnel_plate_forward(v: &[f64], mu: f64, exp_phi: f64, u: &mut [f64]) {
+    let n = v.len();
+    assert_eq!(u.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; `v` and `u` have length `n`.
+        unsafe { funnel_plate_forward_avx2(v.as_ptr(), mu, exp_phi, u.as_mut_ptr(), n) };
+        return;
+    }
+    for (ui, &vi) in u.iter_mut().zip(v.iter()) {
+        *ui = mu + exp_phi * vi;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn funnel_plate_forward_avx2(v: *const f64, mu: f64, exp_phi: f64, u: *mut f64, n: usize) {
+    let vmu = _mm256_set1_pd(mu);
+    let vep = _mm256_set1_pd(exp_phi);
+    let mut i = 0_usize;
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n`.
+        unsafe {
+            _mm256_storeu_pd(
+                u.add(i),
+                _mm256_fmadd_pd(vep, _mm256_loadu_pd(v.add(i)), vmu),
+            );
+            _mm256_storeu_pd(
+                u.add(i + 4),
+                _mm256_fmadd_pd(vep, _mm256_loadu_pd(v.add(i + 4)), vmu),
+            );
+            _mm256_storeu_pd(
+                u.add(i + 8),
+                _mm256_fmadd_pd(vep, _mm256_loadu_pd(v.add(i + 8)), vmu),
+            );
+            _mm256_storeu_pd(
+                u.add(i + 12),
+                _mm256_fmadd_pd(vep, _mm256_loadu_pd(v.add(i + 12)), vmu),
+            );
+        }
+        i += 16;
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            _mm256_storeu_pd(
+                u.add(i),
+                _mm256_fmadd_pd(vep, _mm256_loadu_pd(v.add(i)), vmu),
+            );
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *u.add(i) = mu + exp_phi * *v.add(i);
+        }
+        i += 1;
+    }
+}
+
+/// Fused contiguous funnel plate VJP:
+/// - `grad_v[i] = adj_u[i] * exp_phi`
+/// - returns `(sum_i adj_u[i], sum_i adj_u[i] * (u[i] - mu))`
+#[inline]
+#[must_use]
+pub fn funnel_plate_vjp(
+    adj_u: &[f64],
+    u: &[f64],
+    mu: f64,
+    exp_phi: f64,
+    grad_v: &mut [f64],
+) -> (f64, f64) {
+    let n = adj_u.len();
+    assert_eq!(u.len(), n);
+    assert_eq!(grad_v.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; all slices have length `n`.
+        return unsafe {
+            funnel_plate_vjp_avx2(
+                adj_u.as_ptr(),
+                u.as_ptr(),
+                mu,
+                exp_phi,
+                grad_v.as_mut_ptr(),
+                n,
+            )
+        };
+    }
+    let mut sum_gc = 0.0_f64;
+    let mut sum_gc_u = 0.0_f64;
+    for ((gv, &gc), &uc) in grad_v.iter_mut().zip(adj_u.iter()).zip(u.iter()) {
+        *gv = gc * exp_phi;
+        sum_gc += gc;
+        sum_gc_u += gc * (uc - mu);
+    }
+    (sum_gc, sum_gc_u)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn funnel_plate_vjp_avx2(
+    adj_u: *const f64,
+    u: *const f64,
+    mu: f64,
+    exp_phi: f64,
+    grad_v: *mut f64,
+    n: usize,
+) -> (f64, f64) {
+    let vmu = _mm256_set1_pd(mu);
+    let vep = _mm256_set1_pd(exp_phi);
+    let mut sg0 = _mm256_setzero_pd();
+    let mut sgu0 = _mm256_setzero_pd();
+    let mut i = 0_usize;
+    if n >= 8 {
+        let mut sg1 = _mm256_setzero_pd();
+        let mut sgu1 = _mm256_setzero_pd();
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            unsafe {
+                let g0 = _mm256_loadu_pd(adj_u.add(i));
+                let g1 = _mm256_loadu_pd(adj_u.add(i + 4));
+                let u0 = _mm256_sub_pd(_mm256_loadu_pd(u.add(i)), vmu);
+                let u1 = _mm256_sub_pd(_mm256_loadu_pd(u.add(i + 4)), vmu);
+                _mm256_storeu_pd(grad_v.add(i), _mm256_mul_pd(g0, vep));
+                _mm256_storeu_pd(grad_v.add(i + 4), _mm256_mul_pd(g1, vep));
+                sg0 = _mm256_add_pd(sg0, g0);
+                sg1 = _mm256_add_pd(sg1, g1);
+                sgu0 = _mm256_fmadd_pd(g0, u0, sgu0);
+                sgu1 = _mm256_fmadd_pd(g1, u1, sgu1);
+            }
+            i += 8;
+        }
+        sg0 = _mm256_add_pd(sg0, sg1);
+        sgu0 = _mm256_add_pd(sgu0, sgu1);
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let g0 = _mm256_loadu_pd(adj_u.add(i));
+            let u0 = _mm256_sub_pd(_mm256_loadu_pd(u.add(i)), vmu);
+            _mm256_storeu_pd(grad_v.add(i), _mm256_mul_pd(g0, vep));
+            sg0 = _mm256_add_pd(sg0, g0);
+            sgu0 = _mm256_fmadd_pd(g0, u0, sgu0);
+        }
+        i += 4;
+    }
+    let mut sum_gc = hsum256_pd(sg0);
+    let mut sum_gc_u = hsum256_pd(sgu0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let gc = *adj_u.add(i);
+            *grad_v.add(i) = gc * exp_phi;
+            sum_gc += gc;
+            sum_gc_u += gc * (*u.add(i) - mu);
+        }
+        i += 1;
+    }
+    (sum_gc, sum_gc_u)
+}
+
+#[cfg(test)]
+#[allow(clippy::cast_precision_loss, clippy::cast_lossless)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_is_exact_symmetric_and_odd_across_lengths() {
+        for n in [
+            0, 1, 2, 3, 4, 5, 7, 8, 10, 15, 16, 17, 31, 32, 49, 100, 199, 244,
+        ] {
+            let a: Vec<f64> = (0..n).map(|i| (((i + 1) as f64) * 0.37).sin()).collect();
+            let b: Vec<f64> = (0..n).map(|i| (((i + 1) as f64) * 0.71).cos()).collect();
+            let neg_a: Vec<f64> = a.iter().map(|&x| -x).collect();
+            let ab = dot(&a, &b);
+            let ba = dot(&b, &a);
+            let nab = dot(&neg_a, &b);
+            assert_eq!(ab.to_bits(), ba.to_bits(), "symmetry failed at n={n}");
+            if n > 0 {
+                assert_eq!((-ab).to_bits(), nab.to_bits(), "sign flip failed at n={n}");
+            } else {
+                assert_eq!(ab.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(nab.to_bits(), 0.0_f64.to_bits());
+            }
+            let ref_sum: f64 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            assert!((ab - ref_sum).abs() < 1e-12 * (1.0 + ref_sum.abs()));
+        }
+    }
+
+    #[test]
+    fn gemv_and_triangular_match_reference() {
+        for n in [1, 3, 4, 7, 8, 10, 17, 49] {
+            let mut a = vec![0.0; n * n];
+            let mut u = vec![0.0; n * n];
+            let mut l = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    let v = ((i * 7 + j * 13) as f64 * 0.1).sin();
+                    a[i * n + j] = v;
+                    if j >= i {
+                        u[i * n + j] = v;
+                    }
+                    if j <= i {
+                        l[i * n + j] = v;
+                    }
+                }
+            }
+            let x: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.29).cos()).collect();
+            let mut y = vec![0.0; n];
+            gemv_row_major(&a, n, n, &x, &mut y);
+            for i in 0..n {
+                let expected: f64 = (0..n).map(|j| a[i * n + j] * x[j]).sum();
+                assert!((y[i] - expected).abs() < 1e-12);
+            }
+
+            let mut yu = vec![0.0; n];
+            upper_tri_matvec(&u, n, &x, &mut yu);
+            let mut expected_norm_sq = 0.0;
+            for i in 0..n {
+                let expected: f64 = (i..n).map(|j| u[i * n + j] * x[j]).sum();
+                assert!((yu[i] - expected).abs() < 1e-12);
+                expected_norm_sq += expected * expected;
+            }
+            let got_ns = upper_tri_matvec_norm_sq(&u, n, &x);
+            assert!((got_ns - expected_norm_sq).abs() < 1e-11 * (1.0 + expected_norm_sq));
+
+            let mut yl = vec![0.0; n];
+            lower_tri_matvec(&l, n, &x, &mut yl);
+            for i in 0..n {
+                let expected: f64 = (0..=i).map(|j| l[i * n + j] * x[j]).sum();
+                assert!((yl[i] - expected).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn leapfrog_diag_and_finite_guard_work() {
+        let theta = vec![1.0; 25];
+        let p = vec![0.5; 25];
+        let g = vec![-0.25; 25];
+        let m = vec![2.0; 25];
+        let mut ph = vec![0.0; 25];
+        let mut tn = vec![0.0; 25];
+        assert!(leapfrog_diag_kick_drift(
+            &theta, &p, &g, &m, 0.05, 0.1, &mut ph, &mut tn
+        ));
+        let mut g_bad = g.clone();
+        g_bad[17] = f64::NAN;
+        assert!(!leapfrog_diag_kick_drift(
+            &theta, &p, &g_bad, &m, 0.05, 0.1, &mut ph, &mut tn
+        ));
+    }
+}

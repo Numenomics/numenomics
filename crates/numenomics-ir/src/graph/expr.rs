@@ -509,7 +509,52 @@ impl LocalTape {
                     slot_grad[s] += g;
                 }
                 TNode::Un(op, a) => {
-                    let d = apply_un(op, &Dual::seed(vals[a as usize], 1.0)).d;
+                    let va = vals[a as usize];
+                    let vi = vals[i];
+                    let d = match op {
+                        UnOp::Neg => -1.0,
+                        UnOp::Exp => vi,
+                        UnOp::Ln => va.recip(),
+                        UnOp::Sqrt => 0.5 / vi,
+                        UnOp::Square | UnOp::PowI(2) => 2.0 * va,
+                        UnOp::Recip => -(vi * vi),
+                        UnOp::Abs => {
+                            if va > 0.0 {
+                                1.0
+                            } else if va < 0.0 {
+                                -1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        UnOp::Sin => va.cos(),
+                        UnOp::Cos => -va.sin(),
+                        UnOp::Ln1p => (1.0 + va).recip(),
+                        UnOp::Expm1 => vi + 1.0,
+                        UnOp::Sigmoid => vi * (1.0 - vi),
+                        UnOp::Softplus => {
+                            if va >= 0.0 {
+                                (1.0 + (-va).exp()).recip()
+                            } else {
+                                let e = va.exp();
+                                e / (1.0 + e)
+                            }
+                        }
+                        UnOp::LogSigmoid => {
+                            if va >= 0.0 {
+                                let e = (-va).exp();
+                                e / (1.0 + e)
+                            } else {
+                                (1.0 + va.exp()).recip()
+                            }
+                        }
+                        UnOp::PowI(0) => 0.0,
+                        UnOp::PowI(1) => 1.0,
+                        UnOp::PowI(n) => f64::from(n) * va.powi(n - 1),
+                        UnOp::Erf | UnOp::NormalLcdf | UnOp::NormalLccdf | UnOp::Lgamma => {
+                            apply_un(op, &Dual::seed(va, 1.0)).d
+                        }
+                    };
                     adj[a as usize] += g * d;
                 }
                 TNode::Bin(op, a, b) => {
