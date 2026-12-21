@@ -43,10 +43,7 @@ fn secant_diag_well_conditioned(g0: f64, g1: f64, diff: f64) -> bool {
         return false;
     }
     let scale = g0.abs().max(g1.abs());
-    if scale > 0.0 && f64::EPSILON * scale > MAX_SECANT_REL_ROUND_ERR * diff {
-        return false;
-    }
-    true
+    !(scale > 0.0 && f64::EPSILON * scale > MAX_SECANT_REL_ROUND_ERR * diff)
 }
 
 /// Verify that a recovered dense precision matrix `H` is well-conditioned relative to its
