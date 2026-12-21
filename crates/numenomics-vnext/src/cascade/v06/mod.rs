@@ -35,6 +35,8 @@ pub mod scout;
 pub mod subspace_funnel;
 pub mod whitebox;
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use numenomics_core::rng::PhaseDomain;
 use numenomics_ir::{CertifiedSchurBlock, ModelGraph};
 use numenomics_kernels::v06_checkers::v06_output_contract_allows_rqmc;
@@ -313,6 +315,103 @@ fn select_schur_block(mg: &ModelGraph, max_colors: usize) -> Option<&CertifiedSc
         .max_by_key(|b| b.elim_coords.len())
 }
 
+/// Lift all core draws back into original coordinates using exact conditional Gaussian draws,
+/// reserving `lift_cost` atomically against `max_lift_evals` before each lift. Refuses to return
+/// any partial batch on reservation shortage, lift failure, or non-finite mapped draw.
+fn lift_schur_chains<T: Target + Sync>(
+    schur: &SchurCollapsedTarget<'_, T>,
+    peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
+    core_chains: &[Vec<Vec<f64>>],
+    cfg: &V06RunConfig,
+    max_lift_evals: u64,
+    lift_cost: u64,
+) -> Result<Vec<Vec<Vec<f64>>>, String> {
+    if core_chains.is_empty() {
+        return Err("Layer-2 Schur produced no core chains to lift".to_owned());
+    }
+    let lift_budget_left = AtomicU64::new(max_lift_evals);
+    let lift_one_chain = |chain_idx: usize, ch: &Vec<Vec<f64>>| {
+        let mut rng = sampling::stream(
+            cfg.seed,
+            PhaseDomain::Production,
+            chain_idx as u64,
+            StreamTag::BackSample,
+            0x5343_4855,
+        );
+        let mut out_ch = Vec::with_capacity(ch.len());
+        let mut failed = 0_usize;
+        let mut truncated = 0_usize;
+        for u_core in ch {
+            let reserved = if max_lift_evals == u64::MAX {
+                true
+            } else {
+                loop {
+                    let rem = lift_budget_left.load(Ordering::Relaxed);
+                    let Some(next) = rem.checked_sub(lift_cost) else {
+                        break false;
+                    };
+                    if lift_budget_left
+                        .compare_exchange_weak(rem, next, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        break true;
+                    }
+                }
+            };
+            if !reserved {
+                truncated += 1;
+                continue;
+            }
+            if let Some(full_u) = schur.lift_draw(u_core, &mut rng) {
+                let draw = peeled.push_forward_draw(&full_u);
+                if draw.iter().all(|v| v.is_finite()) {
+                    out_ch.push(draw);
+                } else {
+                    failed += 1;
+                }
+            } else {
+                failed += 1;
+            }
+        }
+        (out_ch, ch.len(), failed, truncated)
+    };
+    let lifted: Vec<(Vec<Vec<f64>>, usize, usize, usize)> = if cfg.parallel_chains {
+        par_map(core_chains.len(), |idx| {
+            lift_one_chain(idx, &core_chains[idx])
+        })
+    } else {
+        core_chains
+            .iter()
+            .enumerate()
+            .map(|(idx, ch)| lift_one_chain(idx, ch))
+            .collect()
+    };
+    let mut chains = Vec::with_capacity(lifted.len());
+    let mut total_core_draws = 0_usize;
+    let mut total_lift_failures = 0_usize;
+    let mut total_budget_truncated = 0_usize;
+    for (out_ch, n_core, failed, truncated) in lifted {
+        total_core_draws += n_core;
+        total_lift_failures += failed;
+        total_budget_truncated += truncated;
+        chains.push(out_ch);
+    }
+    if total_lift_failures > 0 {
+        return Err(format!(
+            "Layer-2 Schur conditional lift failed on {total_lift_failures} of {total_core_draws} draw(s); refusing to return biased truncated chains"
+        ));
+    }
+    if total_budget_truncated > 0 {
+        return Err(format!(
+            "Layer-2 Schur conditional lift exhausted evaluation budget ({total_budget_truncated} of {total_core_draws} draw(s) unlifted); refusing to return truncated chains"
+        ));
+    }
+    if chains.is_empty() || chains.iter().any(|ch| ch.len() < 2) {
+        return Err("Layer-2 Schur produced fewer than 2 draws per chain".to_owned());
+    }
+    Ok(chains)
+}
+
 /// Core Layer-1 execution on an already-prepared (possibly peeled / non-centered / Schur-collapsed)
 /// target `work_target`.
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
@@ -370,11 +469,19 @@ fn run_v06_core<T: Target + Sync>(
     }
 
     // Route selection (respecting optional `force_kernel`).
-    let clean_equal_mass_multimodal =
-        scout.multimodal && d <= 96 && !(scout.n_raw_clusters >= 3 && scout.n_pruned_traps > 0);
+    // Never trust multimodal or constant-Hessian probes if the scout guard exhausted its budget
+    // or deadline (a refused midpoint call returns `-inf`, which would otherwise look like a
+    // deep valley barrier).
+    let scout_exhausted = scout_guard.exhausted();
+    let clean_equal_mass_multimodal = !scout_exhausted
+        && scout.multimodal
+        && d <= 96
+        && !(scout.n_raw_clusters >= 3 && scout.n_pruned_traps > 0);
     let selected = match cfg.force_kernel {
         Some(k) => k,
-        None if scout.constant_hessian && !scout.multimodal && d <= 256 => V06Kernel::RowMhmc,
+        None if !scout_exhausted && scout.constant_hessian && !scout.multimodal && d <= 256 => {
+            V06Kernel::RowMhmc
+        }
         None if clean_equal_mass_multimodal => V06Kernel::MultiChartBridge,
         None => V06Kernel::AdaptiveWalnuts,
     };
@@ -561,15 +668,54 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
                 // `libapin_meter.so` 1:1 with zero undercounting!
                 let counted_peeled = Counted::new(&peeled_for_schur, &inner_counter);
                 let mut schur = SchurCollapsedTarget::new_exact_secant(&counted_peeled, spec);
+                // Check budget affordability BEFORE spending up to 4 setup probe evaluations so
+                // tiny caps (`max_evals = 1, 2, 3`) are never exceeded during Schur setup.
+                let probe_cost: u64 = if block.diag_prec_exprs.is_some() {
+                    4
+                } else {
+                    0
+                };
+                let min_lift_cost: u64 = if block.diag_prec_exprs.is_some() {
+                    1
+                } else {
+                    1 + (block.n_colors as u64)
+                };
+                let min_lift_reserve = (cfg.n_chains.max(1) as u64)
+                    .saturating_mul(n as u64)
+                    .saturating_mul(min_lift_cost);
+                let can_afford_setup = cfg.max_evals == 0
+                    || (cfg.max_evals as u64)
+                        >= probe_cost
+                            .saturating_add(min_lift_reserve)
+                            .saturating_add(2);
                 let mut sym_active = false;
-                if let Some(exprs) = block.diag_prec_exprs.clone() {
+                let mut sym_probe_failed = false;
+                if can_afford_setup && let Some(exprs) = block.diag_prec_exprs.clone() {
+                    let pre_probe_faults = inner_counter.n_faults();
                     let (verified, _probe_evals) = schur.try_enable_symbolic_diag_prec(exprs);
-                    sym_active = verified;
+                    let probe_faulted = inner_counter.n_faults() > pre_probe_faults;
+                    sym_active = verified && !probe_faulted;
+                    sym_probe_failed = !sym_active;
                 }
-                // Only commit to Schur when symbolic diagonal precision verified (2 grads/step) OR
-                // there are 0 precision parents (constant H_WW, 2 grads/step).
+                if !can_afford_setup {
+                    diag.notes.push(
+                        "Layer-2 Schur skipped before setup probes: insufficient evaluation budget"
+                            .to_owned(),
+                    );
+                } else if sym_probe_failed {
+                    diag.notes.push(
+                        "Layer-2 Schur skipped: symbolic diagonal precision probe failed; refusing unreliable secant route"
+                            .to_owned(),
+                    );
+                }
+                // Only commit to Schur when setup was affordable, symbolic diagonal precision
+                // verified (2 grads/step), OR no symbolic probe failed and there are 0 precision
+                // parents (constant H_WW).
                 let probe_evals_used = inner_counter.total();
-                if sym_active || block.prec_parent_core_indices.is_empty() {
+                if can_afford_setup
+                    && (sym_active
+                        || (!sym_probe_failed && block.prec_parent_core_indices.is_empty()))
+                {
                     let evals_per_core: u64 = if sym_active {
                         2
                     } else {
@@ -609,6 +755,7 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
                             peeled_for_schur.has_affine_peel()
                         ));
 
+                        let pre_schur_faults = inner_counter.n_faults();
                         let (core_chains, log_weights, abstain_reason, mut schur_diag) =
                             run_v06_core(
                                 &schur,
@@ -618,64 +765,95 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
                                 clock,
                                 schur_diag,
                             );
-                        if schur.stationarity_failures() > 0 {
+                        let core_faults = inner_counter.n_faults().saturating_sub(pre_schur_faults);
+                        if schur.stationarity_failures() > 0
+                            || schur.recovery_failures() > 0
+                            || core_faults > 0
+                        {
                             diag.notes.push(format!(
-                                "Layer-2 Schur aborted after {} stationarity guard failure(s); falling back",
-                                schur.stationarity_failures()
+                                "Layer-2 Schur aborted after {} stationarity, {} recovery, and {} oracle fault(s); falling back",
+                                schur.stationarity_failures(),
+                                schur.recovery_failures(),
+                                core_faults
                             ));
                         } else {
-                            let mut chains = Vec::with_capacity(core_chains.len());
-                            if abstain_reason.is_none() && !core_chains.is_empty() {
-                                let lift_one_chain = |chain_idx: usize, ch: &Vec<Vec<f64>>| {
-                                    let mut rng = sampling::stream(
-                                        cfg.seed,
-                                        PhaseDomain::Production,
-                                        chain_idx as u64,
-                                        StreamTag::BackSample,
-                                        0x5343_4855,
-                                    );
-                                    let mut out_ch = Vec::with_capacity(ch.len());
-                                    for u_core in ch {
-                                        if cfg.max_evals > 0
-                                            && inner_counter.total().saturating_add(lift_cost)
-                                                > cfg.max_evals as u64
-                                        {
-                                            break;
-                                        }
-                                        if let Some(full_u) = schur.lift_draw(u_core, &mut rng) {
-                                            out_ch
-                                                .push(peeled_for_schur.push_forward_draw(&full_u));
-                                        }
-                                    }
-                                    out_ch
-                                };
-                                let lifted: Vec<Vec<Vec<f64>>> = if cfg.parallel_chains {
-                                    par_map(core_chains.len(), |idx| {
-                                        lift_one_chain(idx, &core_chains[idx])
-                                    })
+                            let mut chains = Vec::new();
+                            let mut effective_abstain_reason = abstain_reason;
+                            if effective_abstain_reason.is_none() {
+                                let max_lift_evals = if cfg.max_evals == 0 {
+                                    u64::MAX
                                 } else {
-                                    core_chains
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(idx, ch)| lift_one_chain(idx, ch))
-                                        .collect()
+                                    (cfg.max_evals as u64).saturating_sub(inner_counter.total())
                                 };
-                                chains = lifted;
+                                match lift_schur_chains(
+                                    &schur,
+                                    &peeled_for_schur,
+                                    &core_chains,
+                                    cfg,
+                                    max_lift_evals,
+                                    lift_cost,
+                                ) {
+                                    Ok(lifted) => chains = lifted,
+                                    Err(msg) => {
+                                        schur_diag.notes.push(msg.clone());
+                                        effective_abstain_reason = Some(msg);
+                                    }
+                                }
                             }
-                            let ie_rem_inner = if cfg.max_evals == 0 {
-                                u64::MAX
+                            let mut abstained = effective_abstain_reason.is_some()
+                                || chains.is_empty()
+                                || chains.iter().any(|ch| ch.len() < 2);
+                            let mut integral_estimate = if abstained {
+                                None
                             } else {
-                                (cfg.max_evals as u64).saturating_sub(inner_counter.total())
+                                let ie_rem_inner = if cfg.max_evals == 0 {
+                                    u64::MAX
+                                } else {
+                                    (cfg.max_evals as u64).saturating_sub(inner_counter.total())
+                                };
+                                maybe_run_schur_integral_estimate(
+                                    &schur,
+                                    &peeled_for_schur,
+                                    &core_chains,
+                                    cfg,
+                                    ie_rem_inner,
+                                    evals_per_core.saturating_add(lift_cost),
+                                    &mut schur_diag,
+                                )
                             };
-                            let integral_estimate = maybe_run_schur_integral_estimate(
-                                &schur,
-                                &peeled_for_schur,
-                                &core_chains,
-                                cfg,
-                                ie_rem_inner,
-                                evals_per_core.saturating_add(lift_cost),
-                                &mut schur_diag,
-                            );
+                            // Also guard against silent zero-weighting if a secant/recovery,
+                            // stationarity, or Counted oracle fault occurred during lifting or
+                            // RQMC integral estimation.
+                            let post_faults =
+                                inner_counter.n_faults().saturating_sub(pre_schur_faults);
+                            if !abstained
+                                && (schur.stationarity_failures() > 0
+                                    || schur.recovery_failures() > 0
+                                    || post_faults > 0)
+                            {
+                                let msg = format!(
+                                    "Layer-2 Schur aborted after {} stationarity, {} recovery, and {} oracle fault(s) during post-sampling stage",
+                                    schur.stationarity_failures(),
+                                    schur.recovery_failures(),
+                                    post_faults
+                                );
+                                schur_diag.notes.push(msg.clone());
+                                effective_abstain_reason = Some(msg);
+                                chains.clear();
+                                integral_estimate = None;
+                                abstained = true;
+                            } else if let Some(ref summary) = integral_estimate {
+                                schur_diag.notes.push(format!(
+                                    "IntegralEstimate (Schur orig-coord {}D) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
+                                    d,
+                                    summary.log_z_hat,
+                                    summary.log_z_mcse,
+                                    summary.is_absolute_evidence,
+                                    summary.kish_ess,
+                                    summary.psis_khat,
+                                    summary.defensive_alpha
+                                ));
+                            }
                             let true_total_evals = inner_counter.total();
                             schur_diag.warmup_evals = schur_diag.warmup_evals.min(true_total_evals);
                             schur_diag.total_evals = true_total_evals;
@@ -684,15 +862,14 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
                             schur_diag.total_seconds = clock.elapsed();
                             schur_diag.sampling_seconds =
                                 (schur_diag.total_seconds - schur_diag.warmup_seconds).max(0.0);
-                            let abstained = abstain_reason.is_some()
-                                || chains.is_empty()
-                                || chains.iter().any(|ch| ch.len() < 2);
+                            schur_diag.n_chains = chains.len();
+                            schur_diag.draws_per_chain = chains.first().map_or(0, Vec::len);
                             return V06RunOutput {
                                 chains,
-                                log_weights,
+                                log_weights: if abstained { None } else { log_weights },
                                 integral_estimate,
                                 abstained,
-                                abstain_reason,
+                                abstain_reason: effective_abstain_reason,
                                 diagnostics: schur_diag,
                             };
                         }
@@ -956,19 +1133,7 @@ fn maybe_run_schur_integral_estimate<T: Target + Sync>(
             }
         },
     ) {
-        Ok(summary) => {
-            diag.notes.push(format!(
-                "IntegralEstimate (Schur orig-coord {}D) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
-                d,
-                summary.log_z_hat,
-                summary.log_z_mcse,
-                summary.is_absolute_evidence,
-                summary.kish_ess,
-                summary.psis_khat,
-                summary.defensive_alpha
-            ));
-            Some(summary)
-        }
+        Ok(summary) => Some(summary),
         Err(err) => {
             diag.notes.push(format!("IntegralEstimate skipped: {err}"));
             None
@@ -1357,5 +1522,574 @@ mod tests {
                 out.diagnostics.total_evals
             );
         }
+    }
+
+    #[test]
+    fn adversarial_schur_lift_failure_abstains_instead_of_dropping_draws() {
+        use core::sync::atomic::AtomicUsize;
+
+        let base = CenteredFunnel { k: 4 };
+        let mut g = FactorGraph::new();
+        let blk = g.add_block("u", VarType::Continuous, &[5], false).unwrap();
+        let lt = g.var(blk, 0);
+        g.add_factor(
+            "prior_lt",
+            FactorKind::StdNormal,
+            core::slice::from_ref(&lt),
+        )
+        .unwrap();
+        for j in 1..=4 {
+            g.add_factor(
+                format!("child_{j}"),
+                FactorKind::Normal,
+                &[g.var(blk, j), Expr::c(0.0), lt.clone().exp()],
+            )
+            .unwrap();
+        }
+        let mg = ModelGraph::from_factor_graph("test", g);
+        // Baseline run establishes the exact total evaluation count (including the 40 final lifts).
+        let cfg = V06RunConfig {
+            n_chains: 2,
+            draws_per_chain: 20,
+            seed: 11,
+            parallel_chains: false,
+            output_contract: OutputContract::IndependentBatch,
+            ..V06RunConfig::default()
+        };
+        let ib_ok = run_cascade_v06_with_model(&base, Some(&mg), &cfg);
+        assert!(!ib_ok.abstained);
+        assert_eq!(ib_ok.diagnostics.whitebox_schur_eliminated, 4);
+        assert_eq!(ib_ok.n_chains(), 2);
+        assert_eq!(ib_ok.draws_per_chain(), 20);
+        let ib_total = ib_ok.diagnostics.total_evals as usize;
+        assert!(ib_total > 40);
+
+        // Wrapper that fails strictly during the production Schur lift phase (leaving >= 2 draws
+        // per chain if failed lifts were silently dropped).
+        struct FailLiftAt {
+            inner: CenteredFunnel,
+            calls: AtomicUsize,
+            fail_call: usize,
+        }
+        impl Target for FailLiftAt {
+            fn dim(&self) -> usize {
+                self.inner.dim()
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.log_density(x)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let idx = self.calls.fetch_add(1, Ordering::Relaxed);
+                if idx == self.fail_call {
+                    grad.fill(f64::NAN);
+                    return f64::NEG_INFINITY;
+                }
+                self.inner.log_density_grad(x, grad)
+            }
+        }
+
+        // Fail 10th-from-last call (strictly inside the 40-draw lift loop).
+        let failing = FailLiftAt {
+            inner: CenteredFunnel { k: 4 },
+            calls: AtomicUsize::new(0),
+            fail_call: ib_total - 10,
+        };
+        let fail_out = run_cascade_v06_with_model(&failing, Some(&mg), &cfg);
+        assert!(
+            fail_out.abstained,
+            "lift failure must abstain rather than silently dropping a draw"
+        );
+        assert!(
+            fail_out
+                .abstain_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("conditional lift failed")),
+            "unexpected abstain_reason: {:?}",
+            fail_out.abstain_reason
+        );
+        assert_eq!(fail_out.chains.len(), 0);
+        assert_eq!(fail_out.diagnostics.n_chains, 0);
+        assert_eq!(fail_out.diagnostics.draws_per_chain, 0);
+        assert!(fail_out.integral_estimate.is_none());
+    }
+
+    #[test]
+    fn adversarial_huge_mean_shift_never_silently_truncates_core_marginal() {
+        // Astra follow-up finding #1: u ~ N(0, 1), w_i | u ~ N(2^33 * u^2, 1), i = 1..=4.
+        // The true marginal on u is standard normal. Previously, failed symbolic verification
+        // still admitted ExactSecant (0 precision parents), and the secant guard returned -inf
+        // without incrementing stationarity_failures, silently truncating |u| <= 0.22897.
+        struct HugeQuadraticMeanShift;
+        impl HugeQuadraticMeanShift {
+            const SCALE: f64 = (1_u64 << 33) as f64;
+        }
+        impl Target for HugeQuadraticMeanShift {
+            fn dim(&self) -> usize {
+                5
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut g = [0.0; 5];
+                self.log_density_grad(x, &mut g)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let u = x[0];
+                let mu = Self::SCALE * u * u;
+                let dmu = 2.0 * Self::SCALE * u;
+                let mut lp = -0.5 * u * u;
+                let mut gu = -u;
+                for i in 1..5 {
+                    let r = x[i] - mu;
+                    lp -= 0.5 * r * r;
+                    gu += r * dmu;
+                    grad[i] = -r;
+                }
+                grad[0] = gu;
+                lp
+            }
+        }
+
+        let mut g = FactorGraph::new();
+        let blk = g.add_block("u", VarType::Continuous, &[5], false).unwrap();
+        let u0 = g.var(blk, 0);
+        g.add_factor("p0", FactorKind::StdNormal, core::slice::from_ref(&u0))
+            .unwrap();
+        let mu = Expr::c(HugeQuadraticMeanShift::SCALE) * u0.clone() * u0;
+        for j in 1..=4 {
+            g.add_factor(
+                format!("child_{j}"),
+                FactorKind::Normal,
+                &[g.var(blk, j), mu.clone(), Expr::c(1.0)],
+            )
+            .unwrap();
+        }
+        let mg = ModelGraph::from_factor_graph("test", g);
+        assert_eq!(mg.schur_blocks.len(), 1);
+        assert_eq!(mg.schur_blocks[0].prec_parent_core_indices.len(), 0);
+
+        let cfg = V06RunConfig {
+            n_chains: 2,
+            draws_per_chain: 100,
+            seed: 11,
+            parallel_chains: false,
+            ..V06RunConfig::default()
+        };
+        let out = run_cascade_v06_with_model(&HugeQuadraticMeanShift, Some(&mg), &cfg);
+        assert_eq!(
+            out.diagnostics.whitebox_schur_eliminated, 0,
+            "failed symbolic probe must refuse to admit the unreliable secant route"
+        );
+        assert!(
+            out.diagnostics
+                .notes
+                .iter()
+                .any(|n| n.contains("refusing unreliable secant route")),
+            "expected refusal note, got: {:?}",
+            out.diagnostics.notes
+        );
+
+        // Even when `diag_prec_exprs` is absent (no setup probe), a runtime secant rejection
+        // MUST record recovery_failures and abort Schur rather than silently truncating |u|.
+        let mut mg_no_sym = mg;
+        mg_no_sym.schur_blocks[0].diag_prec_exprs = None;
+        let out_no_sym =
+            run_cascade_v06_with_model(&HugeQuadraticMeanShift, Some(&mg_no_sym), &cfg);
+        assert_eq!(
+            out_no_sym.diagnostics.whitebox_schur_eliminated, 0,
+            "runtime secant recovery failure must abort Schur rather than silently truncating"
+        );
+        assert!(
+            out_no_sym
+                .diagnostics
+                .notes
+                .iter()
+                .any(|n| n.contains("Layer-2 Schur aborted after")),
+            "expected recovery-failure fallback note, got: {:?}",
+            out_no_sym.diagnostics.notes
+        );
+    }
+
+    #[test]
+    fn adversarial_symbolic_precision_overflow_never_silently_truncates() {
+        // Astra re-audit blocker: u ~ N(0, 1), w_i | u ~ N(0, exp(s(u))^2), i = 1..=4 with
+        // s(u) = -400 / (1 + exp(10 * (u + shift))). Tests both:
+        //   - `raw_nan_grad = true`: `grad[i] = -w * inv_var` gives `0.0 * inf = NaN`, caught by
+        //     `Counted::log_density_grad` via `inner_counter.n_faults()`.
+        //   - `raw_nan_grad = false`: zero-guarded `grad[i] = 0.0` at `w = 0`, caught directly
+        //     by `eval_symbolic_diag_fast` via `schur.recovery_failures()`.
+        struct SymbolicOverflowTarget {
+            shift: f64,
+            slope: f64,
+            raw_nan_grad: bool,
+        }
+        impl SymbolicOverflowTarget {
+            fn log_std_and_deriv(&self, u: f64) -> (f64, f64) {
+                let z = self.slope * (u + self.shift);
+                let ez = z.exp();
+                let denom = 1.0 + ez;
+                let s = -400.0 / denom;
+                let ds = if ez.is_finite() {
+                    400.0 * self.slope * ez / (denom * denom)
+                } else {
+                    0.0
+                };
+                (s, ds)
+            }
+        }
+        impl Target for SymbolicOverflowTarget {
+            fn dim(&self) -> usize {
+                5
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut g = [0.0; 5];
+                self.log_density_grad(x, &mut g)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let u = x[0];
+                let (s, ds) = self.log_std_and_deriv(u);
+                let inv_var = (-2.0 * s).exp();
+                let mut lp = -0.5 * u * u;
+                let mut gu = -u;
+                for i in 1..5 {
+                    let w = x[i];
+                    let q = if w == 0.0 { 0.0 } else { w * w * inv_var };
+                    lp += -0.5 * q - s;
+                    gu += (q - 1.0) * ds;
+                    grad[i] = if !self.raw_nan_grad && w == 0.0 {
+                        0.0
+                    } else {
+                        -w * inv_var
+                    };
+                }
+                grad[0] = gu;
+                lp
+            }
+        }
+
+        let build_mg = |shift: f64, slope: f64| {
+            let mut g = FactorGraph::new();
+            let blk = g.add_block("u", VarType::Continuous, &[5], false).unwrap();
+            let u0 = g.var(blk, 0);
+            g.add_factor("p0", FactorKind::StdNormal, core::slice::from_ref(&u0))
+                .unwrap();
+            let z = Expr::c(slope) * (u0 + Expr::c(shift));
+            let s = Expr::c(-400.0) / (Expr::c(1.0) + Expr::exp(z));
+            let sigma = Expr::exp(s);
+            for j in 1..=4 {
+                g.add_factor(
+                    format!("child_{j}"),
+                    FactorKind::Normal,
+                    &[g.var(blk, j), Expr::c(0.0), sigma.clone()],
+                )
+                .unwrap();
+            }
+            let mg = ModelGraph::from_factor_graph("sym_overflow", g);
+            assert_eq!(mg.schur_blocks.len(), 1);
+            assert!(mg.schur_blocks[0].diag_prec_exprs.is_some());
+            mg
+        };
+
+        // Case 1 (shift = 1.0, slope = 10.0, exact Astra reproducer): overflow occurs around
+        // u < -1.20627. Must abort Schur for BOTH raw `0*inf=NaN` gradients (Counted fault)
+        // and zero-guarded gradients (symbolic recovery failure) under both output contracts.
+        let mg_core = build_mg(1.0, 10.0);
+        for raw_nan_grad in [true, false] {
+            let target_core = SymbolicOverflowTarget {
+                shift: 1.0,
+                slope: 10.0,
+                raw_nan_grad,
+            };
+            for contract in [
+                OutputContract::IndependentBatch,
+                OutputContract::IntegralEstimate,
+            ] {
+                let cfg = V06RunConfig {
+                    n_chains: 2,
+                    draws_per_chain: 100,
+                    seed: 11,
+                    parallel_chains: false,
+                    output_contract: contract,
+                    ..V06RunConfig::default()
+                };
+                let out = run_cascade_v06_with_model(&target_core, Some(&mg_core), &cfg);
+                assert_eq!(
+                    out.diagnostics.whitebox_schur_eliminated, 0,
+                    "symbolic precision overflow (raw_nan_grad={raw_nan_grad}, {contract:?}) must abort Schur"
+                );
+                assert!(
+                    out.diagnostics
+                        .notes
+                        .iter()
+                        .any(|n| n.contains("Layer-2 Schur aborted after")),
+                    "expected Schur abort note (raw_nan_grad={raw_nan_grad}, {contract:?}), got: {:?}",
+                    out.diagnostics.notes
+                );
+            }
+        }
+
+        // Case 2: Deterministically inject a Counted oracle NaN-gradient fault strictly during
+        // the post-sampling IntegralEstimate stage (after core sampling and conditional lifts
+        // have succeeded with Schur active). Verify that the post-estimation guard abstains,
+        // clears chains and integral_estimate, and omits the misleading logZ success note.
+        struct DelayedFaultTarget {
+            inner: CenteredFunnel,
+            calls: AtomicU64,
+            fault_at: u64,
+        }
+        impl Target for DelayedFaultTarget {
+            fn dim(&self) -> usize {
+                self.inner.dim()
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                self.inner.log_density(x)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let n = self.calls.fetch_add(1, Ordering::Relaxed);
+                let lp = self.inner.log_density_grad(x, grad);
+                if n == self.fault_at {
+                    grad[1] = f64::NAN;
+                }
+                lp
+            }
+        }
+        let mut g_ie = FactorGraph::new();
+        let blk_ie = g_ie
+            .add_block("u", VarType::Continuous, &[5], false)
+            .unwrap();
+        let lt_ie = g_ie.var(blk_ie, 0);
+        g_ie.add_factor(
+            "prior_lt",
+            FactorKind::StdNormal,
+            core::slice::from_ref(&lt_ie),
+        )
+        .unwrap();
+        for j in 1..=4 {
+            g_ie.add_factor(
+                format!("x_{j}"),
+                FactorKind::Normal,
+                &[g_ie.var(blk_ie, j), Expr::c(0.0), Expr::exp(lt_ie.clone())],
+            )
+            .unwrap();
+        }
+        let mg_ie = ModelGraph::from_factor_graph("delayed_fault_funnel", g_ie);
+        let baseline_cfg = V06RunConfig {
+            n_chains: 2,
+            draws_per_chain: 20,
+            seed: 11,
+            parallel_chains: false,
+            output_contract: OutputContract::IndependentBatch,
+            ..V06RunConfig::default()
+        };
+        let baseline_out = run_cascade_v06_with_model(
+            &DelayedFaultTarget {
+                inner: CenteredFunnel { k: 4 },
+                calls: AtomicU64::new(0),
+                fault_at: u64::MAX,
+            },
+            Some(&mg_ie),
+            &baseline_cfg,
+        );
+        assert_eq!(baseline_out.diagnostics.whitebox_schur_eliminated, 4);
+        assert!(!baseline_out.abstained);
+
+        let ie_cfg = V06RunConfig {
+            output_contract: OutputContract::IntegralEstimate,
+            ..baseline_cfg
+        };
+        let out_ie = run_cascade_v06_with_model(
+            &DelayedFaultTarget {
+                inner: CenteredFunnel { k: 4 },
+                calls: AtomicU64::new(0),
+                fault_at: baseline_out.diagnostics.total_evals + 5,
+            },
+            Some(&mg_ie),
+            &ie_cfg,
+        );
+        assert_eq!(
+            out_ie.diagnostics.whitebox_schur_eliminated, 4,
+            "delayed fault must trigger during integral-estimation stage with Schur active (notes={:?})",
+            out_ie.diagnostics.notes
+        );
+        assert!(
+            out_ie.abstained,
+            "integral-stage symbolic overflow must abstain rather than return biased logZ"
+        );
+        assert!(out_ie.integral_estimate.is_none());
+        assert_eq!(out_ie.chains.len(), 0);
+        assert!(
+            !out_ie
+                .diagnostics
+                .notes
+                .iter()
+                .any(|n| n.starts_with("IntegralEstimate (Schur orig-coord")),
+            "discarded integral estimate must not leave a misleading success note: {:?}",
+            out_ie.diagnostics.notes
+        );
+        assert!(
+            out_ie
+                .diagnostics
+                .notes
+                .iter()
+                .any(|n| n.contains("during post-sampling stage")),
+            "expected post-sampling abort note, got: {:?}",
+            out_ie.diagnostics.notes
+        );
+    }
+
+    #[test]
+    fn adversarial_exhausted_scout_never_fabricates_multimodal_valley() {
+        // Astra regression probe #3: 32D isotropic Gaussian with variance 1e6, seed 42,
+        // max_evals = 7. Refused midpoint evaluations from an exhausted BudgetedTarget
+        // must never be interpreted as deep multimodal valleys.
+        struct WideGaussian32D;
+        impl Target for WideGaussian32D {
+            fn dim(&self) -> usize {
+                32
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * 1e-6 * x.iter().map(|v| v * v).sum::<f64>()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let mut sum_sq = 0.0;
+                for (g, &v) in grad.iter_mut().zip(x.iter()) {
+                    sum_sq += v * v;
+                    *g = -1e-6 * v;
+                }
+                -0.5 * 1e-6 * sum_sq
+            }
+        }
+        let cfg = V06RunConfig {
+            max_evals: 7,
+            n_chains: 2,
+            draws_per_chain: 4,
+            seed: 42,
+            parallel_chains: false,
+            ..V06RunConfig::default()
+        };
+        let out = run_cascade_v06(&WideGaussian32D, &cfg);
+        assert_ne!(
+            out.diagnostics.kernel,
+            Some(V06Kernel::MultiChartBridge),
+            "exhausted scout budget must never fabricate a multimodal barrier"
+        );
+        assert!(
+            out.diagnostics.total_evals <= 7,
+            "total_evals={} exceeded cap 7",
+            out.diagnostics.total_evals
+        );
+    }
+
+    #[test]
+    fn adversarial_schur_tiny_max_evals_never_exceeds_cap() {
+        // Astra follow-up finding #3: setup probes must check affordability before calling target.
+        let target = CenteredFunnel { k: 4 };
+        let mut g = FactorGraph::new();
+        let blk = g.add_block("u", VarType::Continuous, &[5], false).unwrap();
+        let lt = g.var(blk, 0);
+        g.add_factor(
+            "prior_lt",
+            FactorKind::StdNormal,
+            core::slice::from_ref(&lt),
+        )
+        .unwrap();
+        for j in 1..=4 {
+            g.add_factor(
+                format!("child_{j}"),
+                FactorKind::Normal,
+                &[g.var(blk, j), Expr::c(0.0), lt.clone().exp()],
+            )
+            .unwrap();
+        }
+        let mg = ModelGraph::from_factor_graph("test", g);
+        for cap in [1_usize, 2, 3] {
+            let counter = EvalCounter::new();
+            let counted = Counted::new(&target, &counter);
+            let cfg = V06RunConfig {
+                max_evals: cap,
+                n_chains: 2,
+                draws_per_chain: 20,
+                seed: 11,
+                parallel_chains: false,
+                ..V06RunConfig::default()
+            };
+            let out = run_cascade_v06_with_model(&counted, Some(&mg), &cfg);
+            assert!(
+                counter.total() <= cap as u64,
+                "cap={cap}: independent counter saw {} evals",
+                counter.total()
+            );
+            assert!(
+                out.diagnostics.total_evals <= cap as u64,
+                "cap={cap}: diagnostics reported {} evals",
+                out.diagnostics.total_evals
+            );
+        }
+    }
+
+    #[test]
+    fn adversarial_parallel_schur_lift_one_reservation_short_abstains_whole_batch() {
+        let base = CenteredFunnel { k: 4 };
+        let mut g = FactorGraph::new();
+        let blk = g.add_block("u", VarType::Continuous, &[5], false).unwrap();
+        let lt = g.var(blk, 0);
+        g.add_factor(
+            "prior_lt",
+            FactorKind::StdNormal,
+            core::slice::from_ref(&lt),
+        )
+        .unwrap();
+        for j in 1..=4 {
+            g.add_factor(
+                format!("child_{j}"),
+                FactorKind::Normal,
+                &[g.var(blk, j), Expr::c(0.0), lt.clone().exp()],
+            )
+            .unwrap();
+        }
+        let mg = ModelGraph::from_factor_graph("test", g);
+        let peeled = StructuralPulledTarget::from_model_graph(&base, &mg, false, false);
+        let spec = SchurCollapseSpec::new(
+            5,
+            vec![1, 2, 3, 4],
+            vec![0],
+            (0..4).map(|i| (i, i)).collect(),
+            vec![0; 4],
+            1,
+            vec![0],
+            1,
+            0,
+        )
+        .expect("valid spec");
+        let mut schur = SchurCollapsedTarget::new_exact_secant(&base, spec);
+        let exprs = (0..4)
+            .map(|_| {
+                numenomics_ir::CompiledScalarExpr::from_expr(&(Expr::c(-2.0) * Expr::Slot(0)).exp())
+            })
+            .collect();
+        let (ok, _) = schur.try_enable_symbolic_diag_prec(exprs);
+        assert!(ok);
+        assert_eq!(schur.lift_draw_eval_cost(), 1);
+
+        let core_chains: Vec<Vec<Vec<f64>>> = (0..4)
+            .map(|c| {
+                (0..20)
+                    .map(|i| vec![0.05 * ((c + i) as f64 - 10.0)])
+                    .collect()
+            })
+            .collect();
+        let cfg = V06RunConfig {
+            n_chains: 4,
+            draws_per_chain: 20,
+            seed: 42,
+            parallel_chains: true,
+            ..V06RunConfig::default()
+        };
+        // 80 draws at cost 1 each, with only 79 reservations available across 4 threads.
+        let res = lift_schur_chains(&schur, &peeled, &core_chains, &cfg, 79, 1);
+        let err = res.expect_err("one-reservation-short parallel lift must abstain whole batch");
+        assert!(
+            err.contains("exhausted evaluation budget"),
+            "unexpected error: {err}"
+        );
     }
 }
