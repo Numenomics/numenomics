@@ -1,4 +1,4 @@
-//! Direct contract and Miri tests across all 31 functions in `numenomics_kernels`.
+//! Direct contract and Miri tests across all 32 functions in `numenomics_kernels`.
 
 use numenomics_kernels::{
     cascade, pfn, philox, slot_pool, soa_index, stage, v06_checkers, v06_schedule, walnuts,
@@ -162,6 +162,44 @@ fn v06_schedule_control_contracts() {
         v06_schedule::v06_basin_elbo_dominates(i64::MIN, i64::MIN, 1),
         0
     );
+}
+
+#[test]
+fn v06_divergences_escalate_contracts() {
+    for (divergences, transitions, expected) in [
+        (0_u32, 0_u32, 0_u32),
+        (0, 1, 0),
+        (0, u32::MAX, 0),
+        (1, 0, 1),
+        (1, 100, 1),
+        (1, 101, 0),
+        (2, 200, 1),
+        (2, 201, 0),
+        (2, u32::MAX, 0),
+        (3, u32::MAX, 1),
+        (u32::MAX, 0, 1),
+        (u32::MAX, u32::MAX, 1),
+    ] {
+        assert_eq!(
+            v06_schedule::v06_divergences_escalate(divergences, transitions),
+            expected,
+            "divergences = {divergences}, transitions = {transitions}"
+        );
+    }
+
+    // Exhaustive small range against a u64 reference. Miri gets a smaller grid.
+    let (max_d, max_t) = if cfg!(miri) { (5, 320) } else { (64, 8192) };
+    for divergences in 0..=max_d {
+        for transitions in 0..=max_t {
+            let (d, t) = (u64::from(divergences), u64::from(transitions));
+            let reference = d >= 3 || (d > 0 && d * 100 >= t);
+            assert_eq!(
+                v06_schedule::v06_divergences_escalate(divergences, transitions),
+                u32::from(reference),
+                "divergences = {divergences}, transitions = {transitions}"
+            );
+        }
+    }
 }
 
 #[test]

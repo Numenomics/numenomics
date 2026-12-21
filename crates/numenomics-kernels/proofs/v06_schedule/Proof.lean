@@ -238,6 +238,16 @@ private theorem u32_cmp_ne {a b : Nat} (ha : a < u32Mod) (hb : b < u32Mod) :
     | false => rfl
     | true => exact False.elim (h (Int.ofNat.inj (int_beq_iff_eq.mp he)))
 
+private theorem u32_cmp_ge {a b : Nat} (ha : a < u32Mod) (hb : b < u32Mod) :
+    evalBinOp .ge (u32Word a) (u32Word b) = .ok (.bool (decide (b ≤ a))) := by
+  unfold u32Word
+  rw [(evalBinOp_cmp_eq .i32 false _ _).2.2.2.2.2, decode_u32 ha, decode_u32 hb]
+  apply congrArg Except.ok; apply congrArg Val.bool
+  change decide (Int.ofNat b ≤ Int.ofNat a) = decide (b ≤ a)
+  by_cases h : b ≤ a
+  · rw [decide_eq_true ((int_ofNat_le_iff b a).2 h), decide_eq_true h]
+  · rw [decide_eq_false (fun h' => h ((int_ofNat_le_iff b a).1 h')), decide_eq_false h]
+
 private theorem i64_cmp_gt {a b : Nat} (ha : a < i64Mod) (hb : b < i64Mod) :
     evalBinOp .gt (i64Word a) (i64Word b) = .ok (.bool (decide (toI64 b < toI64 a))) := by
   unfold i64Word
@@ -284,6 +294,12 @@ private theorem u32_sub {a b : Nat} (ha : a < u32Mod) (hb : b < u32Mod) (hle : b
     change ((a - b) + u32Mod) % u32Mod = a - b
     rw [Nat.add_mod_right, Nat.mod_eq_of_lt hSubLt]
   rw [hSum, hMod]
+
+private theorem u32_mul {a b : Nat} (ha : a < u32Mod) (hb : b < u32Mod) (hfit : a * b < u32Mod) :
+    evalBinOp .mul (u32Word a) (u32Word b) = .ok (u32Word (a * b)) := by
+  unfold u32Word
+  rw [evalBinOp_mul_unsigned_eq .i32 (ltMod32 ha) (ltMod32 hb)]
+  rw [toNat32 ha, toNat32 hb, nmod (show a * b < intWidthModulus .i32 from hfit)]
 
 /-! ### Reusable step helpers for Profile v1 `Executes` -/
 
@@ -994,7 +1010,98 @@ private theorem exec_body_3 (gap thr h : Nat)
     refine exec_goto rfl rfl rfl rfl ?_
     exact hret0 .dead .dead rfl rfl
 
-/-! ### Lift all 4 bodies into `WellFormed` and `Spec.returns` -/
+/-! ### Body 4: `v06_divergences_escalate` -/
+
+private theorem exec_body_4 (d t : Nat) (hd : d < u32Mod) (ht : t < u32Mod) :
+    Executes Captured.body_4
+      (mkState 0 0 (initLocalsLoop Captured.body_4
+        [u32Word d, u32Word t] 0 Captured.body_4.locals))
+      (u32Word (divergencesEscalate d t)) := by
+  have h0 : 0 < u32Mod := by unfold u32Mod; decide
+  have h1 : 1 < u32Mod := by unfold u32Mod; decide
+  have h3 : 3 < u32Mod := by unfold u32Mod; decide
+  have h100 : 100 < u32Mod := by unfold u32Mod; decide
+  have hinit4 : initLocalsLoop Captured.body_4 [u32Word d, u32Word t] 0 Captured.body_4.locals =
+      [.immediate none, .immediate (some (u32Word d)), .immediate (some (u32Word t)),
+       .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead] := by
+    simp [Captured.body_4, initLocalsLoop, hasStorageAnnotation, stmtHasStorageMarker,
+      liveUninitSlot, Trusted.MirSemantics.getElem?]
+  rw [hinit4]
+  -- Block 0: `divergences >= 3`
+  refine .next rfl ?_
+  refine .next rfl ?_
+  refine exec_assign rfl rfl rfl rfl (wp_u32 hd rfl rfl) ?_
+  refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 3 h3) (u32_cmp_ge hd h3) (wp_bool rfl rfl) ?_
+  refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+  unfold divergencesEscalate
+  by_cases hge : 3 ≤ d
+  · rw [decide_eq_true hge, ite_eq_left (rfl : true = true), ite_eq_left (by simp)]
+    refine exec_storage_dead rfl rfl rfl ?_
+    refine exec_goto rfl rfl rfl rfl ?_
+    refine exec_assign rfl rfl rfl (const_u32_ok 1 h1 (tys := Captured.body_4.locals)) (wp_u32 h1 rfl rfl) ?_
+    refine exec_goto rfl rfl rfl rfl ?_
+    refine exec_storage_dead rfl rfl rfl ?_
+    refine exec_storage_dead rfl rfl rfl ?_
+    refine exec_storage_dead rfl rfl rfl ?_
+    exact exec_return rfl rfl rfl rfl rfl
+  · rw [decide_eq_false hge, ite_eq_right (by decide : ¬ false = true)]
+    -- Block 2: `divergences > 0`
+    refine exec_storage_dead rfl rfl rfl ?_
+    refine exec_storage_live rfl rfl rfl ?_
+    refine exec_storage_live rfl rfl rfl ?_
+    refine exec_assign rfl rfl rfl rfl (wp_u32 hd rfl rfl) ?_
+    refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 0 h0) (u32_cmp_gt hd h0) (wp_bool rfl rfl) ?_
+    refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+    by_cases hpos : 0 < d
+    · rw [decide_eq_true hpos, ite_eq_left (rfl : true = true)]
+      -- Block 3: here `d < 3`, so `d * 100` cannot overflow
+      have hmul : d * 100 < u32Mod := by unfold u32Mod; omega
+      refine exec_storage_dead rfl rfl rfl ?_
+      refine exec_storage_live rfl rfl rfl ?_
+      refine exec_storage_live rfl rfl rfl ?_
+      refine exec_storage_live rfl rfl rfl ?_
+      refine exec_assign rfl rfl rfl rfl (wp_u32 hd rfl rfl) ?_
+      refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 100 h100)
+        (u32_mul hd h100 hmul) (wp_u32 hmul rfl rfl) ?_
+      refine exec_storage_dead rfl rfl rfl ?_
+      refine exec_storage_live rfl rfl rfl ?_
+      refine exec_assign rfl rfl rfl rfl (wp_u32 ht rfl rfl) ?_
+      refine exec_assign_bin rfl rfl rfl move_ok move_ok (u32_cmp_ge hmul ht) (wp_bool rfl rfl) ?_
+      refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+      by_cases hrate : t ≤ d * 100
+      · rw [decide_eq_true hrate, ite_eq_left (rfl : true = true), ite_eq_left (by simp [hpos, hrate])]
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_goto rfl rfl rfl rfl ?_
+        refine exec_assign rfl rfl rfl (const_u32_ok 1 h1 (tys := Captured.body_4.locals)) (wp_u32 h1 rfl rfl) ?_
+        refine exec_goto rfl rfl rfl rfl ?_
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_storage_dead rfl rfl rfl ?_
+        exact exec_return rfl rfl rfl rfl rfl
+      · rw [decide_eq_false hrate, ite_eq_right (by decide : ¬ false = true),
+          ite_eq_right (by simp [hge, hrate])]
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_goto rfl rfl rfl rfl ?_
+        refine exec_assign rfl rfl rfl (const_u32_ok 0 h0 (tys := Captured.body_4.locals)) (wp_u32 h0 rfl rfl) ?_
+        refine exec_goto rfl rfl rfl rfl ?_
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_storage_dead rfl rfl rfl ?_
+        exact exec_return rfl rfl rfl rfl rfl
+    · rw [decide_eq_false hpos, ite_eq_right (by decide : ¬ false = true),
+        ite_eq_right (by simp [hge, hpos])]
+      refine exec_storage_dead rfl rfl rfl ?_
+      refine exec_goto rfl rfl rfl rfl ?_
+      refine exec_assign rfl rfl rfl (const_u32_ok 0 h0 (tys := Captured.body_4.locals)) (wp_u32 h0 rfl rfl) ?_
+      refine exec_goto rfl rfl rfl rfl ?_
+      refine exec_storage_dead rfl rfl rfl ?_
+      refine exec_storage_dead rfl rfl rfl ?_
+      refine exec_storage_dead rfl rfl rfl ?_
+      exact exec_return rfl rfl rfl rfl rfl
+
+/-! ### Lift all 5 bodies into `WellFormed` and `Spec.returns` -/
 
 private theorem ok_0 :
     (∀ args, ValidEntryArgs Captured.body_0 args →
@@ -1070,6 +1177,23 @@ private theorem ok_3 :
     | [_, _], h => simp [ValidEntryArgs, Captured.body_3, checkArgsMatch] at h
     | _ :: _ :: _ :: _ :: _, h => simp [ValidEntryArgs, Captured.body_3, checkArgsMatch] at h
 
+private theorem ok_4 :
+    (∀ args, ValidEntryArgs Captured.body_4 args →
+      WellFormed (entryProgForBody Captured.program 4) { args := args }) ∧
+    Spec.returns Captured.program 4 divergencesEscalateResult :=
+  body_ok (defId := 4) rfl (by decide) (by decide) fun args hValid => by
+    match args, hValid with
+    | [v0, v1], h =>
+      simp only [ValidEntryArgs, Captured.body_4, List.append, List.drop, List.take,
+        checkArgsMatch, Bool.and_eq_true, Bool.and_true] at h
+      obtain ⟨a0, rfl, ha0⟩ := asU32 h.1
+      obtain ⟨a1, rfl, ha1⟩ := asU32 h.2
+      simp only [divergencesEscalateResult, u32Word, toNat32 ha0, toNat32 ha1]
+      exact exec_body_4 a0 a1 ha0 ha1
+    | [], h => simp [ValidEntryArgs, Captured.body_4, checkArgsMatch] at h
+    | [_], h => simp [ValidEntryArgs, Captured.body_4, checkArgsMatch] at h
+    | _ :: _ :: _ :: _, h => simp [ValidEntryArgs, Captured.body_4, checkArgsMatch] at h
+
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
   · intro i body found
@@ -1090,8 +1214,12 @@ public theorem verify : Expected.claim := by
       have he : Captured.body_3 = body := Option.some.inj found
       subst body
       exact ⟨found, by decide, fun args hv _ => ok_3.1 args hv⟩
-    | _ + 4 => cases found
-  · refine ⟨ok_0.2, ok_1.2, ok_2.2, ok_3.2, ?_, ?_, ?_, ?_⟩
+    | 4 =>
+      have he : Captured.body_4 = body := Option.some.inj found
+      subst body
+      exact ⟨found, by decide, fun args hv _ => ok_4.1 args hv⟩
+    | _ + 5 => cases found
+  · refine ⟨ok_0.2, ok_1.2, ok_2.2, ok_3.2, ok_4.2, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro req late uneven
       unfold halvingCap
       dsimp only
@@ -1153,5 +1281,18 @@ public theorem verify : Expected.claim := by
             have hpg : toI64 thr < toI64 gap := by omega
             simp [hh, hpt, hpg, show ¬ (toI64 thr ≤ 0) by omega,
               show ¬ (toI64 gap ≤ toI64 thr) by omega]
+    · intro d t
+      unfold divergencesEscalate
+      split <;> rename_i h <;>
+        simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h <;> simp [h]
+    · intro d d' t hdd
+      have hmul : d * 100 ≤ d' * 100 := Nat.mul_le_mul_right 100 hdd
+      unfold divergencesEscalate
+      split <;> rename_i h
+      · simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h
+        rw [ite_eq_left (show (decide (3 ≤ d') || (decide (0 < d') && decide (t ≤ d' * 100))) = true by
+          simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
+        exact Nat.le_refl 1
+      · exact Nat.zero_le _
 
 end Proof

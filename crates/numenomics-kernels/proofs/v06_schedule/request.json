@@ -12,7 +12,8 @@
       "v06_effective_halving_cap",
       "v06_dplr_rank_budget",
       "v06_warmup_stage_end",
-      "v06_basin_elbo_dominates"
+      "v06_basin_elbo_dominates",
+      "v06_divergences_escalate"
     ]
   },
   "proof": {

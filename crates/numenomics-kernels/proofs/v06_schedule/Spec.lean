@@ -36,6 +36,10 @@ def basinElboDominates (gapBits thrBits hasHealthy : Nat) : Nat :=
   let thr := toI64 thrBits
   if hasHealthy != 0 && decide (0 < thr) && decide (thr < gap) then 1 else 0
 
+def divergencesEscalate (divergences transitions : Nat) : Nat :=
+  if decide (3 ≤ divergences) ||
+      (decide (0 < divergences) && decide (transitions ≤ divergences * 100)) then 1 else 0
+
 /-- Each return is exact on every valid entry in MIR Profile v1. -/
 noncomputable def returns (p : Program) (i : Nat) (f : List Val → Val) : Prop :=
   ∃ body, Trusted.MirSemantics.getElem? p.bodies i = some body ∧
@@ -62,6 +66,11 @@ def basinElboDominatesResult : List Val → Val
       u32Word (basinElboDominates gap.bits.toNat thr.bits.toNat hasHealthy.bits.toNat)
   | _ => .unit
 
+def divergencesEscalateResult : List Val → Val
+  | [.scalar divergences, .scalar transitions] =>
+      u32Word (divergencesEscalate divergences.bits.toNat transitions.bits.toNat)
+  | _ => .unit
+
 noncomputable def specs : Specs := {
   safety := fun _ _ => True
   property := fun p =>
@@ -69,6 +78,7 @@ noncomputable def specs : Specs := {
     returns p 1 dplrRankResult ∧
     returns p 2 warmupStageEndResult ∧
     returns p 3 basinElboDominatesResult ∧
+    returns p 4 divergencesEscalateResult ∧
     -- Halving cap algebraic invariants
     (∀ req late uneven,
       halvingCap req late uneven ≤ 5 ∧
@@ -95,7 +105,12 @@ noncomputable def specs : Specs := {
       (h = 0 → basinElboDominates gap thr h = 0) ∧
       (toI64 thr ≤ 0 → basinElboDominates gap thr h = 0) ∧
       (toI64 gap ≤ toI64 thr → basinElboDominates gap thr h = 0) ∧
-      (h ≠ 0 → 0 < toI64 thr → toI64 thr < toI64 gap → basinElboDominates gap thr h = 1))
+      (h ≠ 0 → 0 < toI64 thr → toI64 thr < toI64 gap → basinElboDominates gap thr h = 1)) ∧
+    -- Divergence escalation: complete characterization and monotonicity in the divergence count
+    (∀ d t,
+      (divergencesEscalate d t = 0 ∨ divergencesEscalate d t = 1) ∧
+      (divergencesEscalate d t = 1 ↔ 3 ≤ d ∨ (0 < d ∧ t ≤ d * 100))) ∧
+    (∀ d d' t, d ≤ d' → divergencesEscalate d t ≤ divergencesEscalate d' t)
 }
 
 end Spec

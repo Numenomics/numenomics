@@ -17,7 +17,8 @@ for mutant in m1_flat_index_rust m2_flat_index_spec m3_claim_mask_rust m4_releas
               m7_padded_stride_rust m8_total_len_rust m9_n_words_rust \
               m10_acquire_slot_index_rust m11_release_word_rust m12_release_bit_rust \
               m13_v06_halving_cap_rust m14_v06_warmup_stage_rust \
-              m15_ir_pass_admit_rust m16_contract_rqmc_rust m17_schur_dims_rust; do
+              m15_ir_pass_admit_rust m16_contract_rqmc_rust m17_schur_dims_rust \
+              m18_v06_divergences_escalate_rust; do
   echo "Checking rejection of $mutant"
   receipt="$temp/$mutant.json"
   rc=0

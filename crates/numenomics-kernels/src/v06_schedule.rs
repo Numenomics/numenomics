@@ -74,3 +74,19 @@ pub const fn v06_basin_elbo_dominates(
         0
     }
 }
+
+/// Divergence escalation predicate for the expensive WALNUTS policy.
+///
+/// Returns `1` iff `divergences >= 3`, or `divergences > 0` and the divergence rate
+/// `divergences / transitions` is at least 1% (`divergences * 100 >= transitions`), else `0`.
+/// One stray warmup divergence in several hundred transitions therefore does not escalate,
+/// while a persistent rate does.
+///
+/// The product is evaluated only for `divergences < 3`, so it cannot overflow `u32`.
+pub const fn v06_divergences_escalate(divergences: u32, transitions: u32) -> u32 {
+    if divergences >= 3 || (divergences > 0 && divergences * 100 >= transitions) {
+        1
+    } else {
+        0
+    }
+}

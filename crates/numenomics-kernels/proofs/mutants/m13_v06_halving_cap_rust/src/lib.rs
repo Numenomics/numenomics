@@ -60,3 +60,11 @@ pub const fn v06_basin_elbo_dominates(
         0
     }
 }
+
+pub const fn v06_divergences_escalate(divergences: u32, transitions: u32) -> u32 {
+    if divergences >= 3 || (divergences > 0 && divergences * 100 >= transitions) {
+        1
+    } else {
+        0
+    }
+}
