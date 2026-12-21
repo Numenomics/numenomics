@@ -438,6 +438,12 @@ impl EvalBudget {
     pub fn remaining(&self) -> u64 {
         self.cap.saturating_sub(self.used())
     }
+
+    /// Charge `n` gradient-equivalent evaluations directly (e.g. metered HVP probes or
+    /// conditional Schur lifts performed outside [`BudgetedTarget`]).
+    pub fn add(&self, n: u64) {
+        self.used.fetch_add(n, Ordering::Relaxed);
+    }
 }
 
 /// Budget-guarded view of a target: each call takes one evaluation from the shared
@@ -496,29 +502,43 @@ impl<'a> BudgetedTarget<'a> {
         self.local_used.load(Ordering::Relaxed)
     }
 
+    /// Atomically reserve `n` evaluations from both local and shared budgets.
     #[allow(deprecated)] // `fetch_update` renamed to `try_update` in newer toolchains; MSRV keeps the old name.
-    fn take(&self) -> bool {
+    fn take_n(&self, n: u64) -> bool {
         if self.exhausted() {
             return false;
         }
-        let ok = !self.deadline.is_some_and(|d| d.passed())
-            && self
-                .local_used
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
-                    (u < self.local_cap).then_some(u + 1)
-                })
-                .is_ok()
-            && self
-                .budget
-                .used
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
-                    (u < self.stop_at).then_some(u + 1)
-                })
-                .is_ok();
-        if !ok {
+        if self.deadline.is_some_and(|d| d.passed()) {
             self.exhausted.store(true, Ordering::Relaxed);
+            return false;
         }
-        ok
+        let local_ok = self
+            .local_used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
+                u.checked_add(n).filter(|&next| next <= self.local_cap)
+            })
+            .is_ok();
+        if !local_ok {
+            self.exhausted.store(true, Ordering::Relaxed);
+            return false;
+        }
+        let budget_ok = self
+            .budget
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
+                u.checked_add(n).filter(|&next| next <= self.stop_at)
+            })
+            .is_ok();
+        if !budget_ok {
+            self.local_used.fetch_sub(n, Ordering::Relaxed);
+            self.exhausted.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn take(&self) -> bool {
+        self.take_n(1)
     }
 }
 
@@ -541,6 +561,23 @@ impl Target for BudgetedTarget<'_> {
         } else {
             grad.fill(0.0);
             f64::NEG_INFINITY
+        }
+    }
+
+    fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+        // `apin#79` metering rule: 1 HVP = 2 evals.
+        if !self.take_n(2) {
+            hvp_out.fill(0.0);
+            return Some(f64::NEG_INFINITY);
+        }
+        match self.inner.log_density_hvp(x, v, hvp_out) {
+            Some(lp) => Some(lp),
+            None => {
+                // Target does not support HVP; refund the reservation.
+                self.local_used.fetch_sub(2, Ordering::Relaxed);
+                self.budget.used.fetch_sub(2, Ordering::Relaxed);
+                None
+            }
         }
     }
 }

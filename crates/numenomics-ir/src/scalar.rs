@@ -48,6 +48,9 @@ pub trait Real:
     fn is_enclosure() -> bool {
         false
     }
+    /// `|x|`.
+    #[must_use]
+    fn abs_val(&self) -> Self;
     /// `e^x`.
     #[must_use]
     fn exp(&self) -> Self;
@@ -198,6 +201,10 @@ impl Real for f64 {
     #[inline]
     fn upper(&self) -> f64 {
         *self
+    }
+    #[inline]
+    fn abs_val(&self) -> Self {
+        f64::abs(*self)
     }
     #[inline]
     fn exp(&self) -> Self {
@@ -388,6 +395,21 @@ impl<T: Real> Real for Jet2<T> {
     }
     fn is_enclosure() -> bool {
         T::is_enclosure()
+    }
+    fn abs_val(&self) -> Self {
+        let s = self.v.value();
+        let (d, dd) = if s > 0.0 {
+            (self.d.clone(), self.dd.clone())
+        } else if s < 0.0 {
+            (-self.d.clone(), -self.dd.clone())
+        } else {
+            (T::cst(0.0), T::cst(0.0))
+        };
+        Self {
+            v: self.v.abs_val(),
+            d,
+            dd,
+        }
     }
     fn exp(&self) -> Self {
         let e = self.v.exp();
@@ -639,6 +661,20 @@ impl<T: Real> Real for Dual<T> {
     }
     fn is_enclosure() -> bool {
         T::is_enclosure()
+    }
+    fn abs_val(&self) -> Self {
+        let s = self.v.value();
+        let d = if s > 0.0 {
+            self.d.clone()
+        } else if s < 0.0 {
+            -self.d.clone()
+        } else {
+            T::cst(0.0)
+        };
+        Self {
+            v: self.v.abs_val(),
+            d,
+        }
     }
     fn exp(&self) -> Self {
         let e = self.v.exp();

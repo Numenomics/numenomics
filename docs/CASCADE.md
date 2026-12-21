@@ -1,20 +1,75 @@
 # Cascade versions and Rust guides
 
-Numenomics organizes **Cascade** under the versioned `numenomics_engine::cascade` namespace. The root module always re-exports the current default release (`v05`), while earlier releases stay addressable under explicit version submodules for reproducibility and side-by-side comparison in [Inference Atlas](https://atlas.numenomics.com) and [APIN](https://apin.numenomics.com).
+Numenomics organizes **Cascade** under the versioned `numenomics_engine::cascade` namespace. The root module always re-exports the current default release (`v06`), while earlier releases stay addressable under explicit version submodules (`v05`, `v04`, `v03`, `v02`) for reproducibility and side-by-side comparison in [Inference Atlas](https://atlas.numenomics.com) and [APIN](https://apin.numenomics.com).
 
 ## Versioned Cascade modules
 
 | Module | Release | Entry points | Reference |
 | :--- | :--- | :--- | :--- |
-| `numenomics_engine::cascade` / `cascade::v05` | **Cascade v0.5** (default) | `run_cascade`, `run_cascade_with_plan`, `fit_cascade_plan`, `CascadePlan`, `CascadeRunConfig` | [Paper 16](https://papers.numenomics.com/html/16-sota-posterior-engine.html) |
+| `numenomics_engine::cascade` / `cascade::v06` | **Cascade v0.6** (default) | `run_cascade_v06`, `run_cascade_v06_with_model`, `V06RunConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS + Layer-2 Always-On White-Box IR (`stanc3 --debug-mir` → `ModelGraph`) |
+| `numenomics_engine::cascade::v05` | **Cascade v0.5** | `run_cascade`, `run_cascade_with_plan`, `fit_cascade_plan`, `CascadePlan`, `CascadeRunConfig` | [Paper 16](https://papers.numenomics.com/html/16-sota-posterior-engine.html) |
 | `numenomics_engine::cascade::v04` | **Cascade v0.4** | `shell_plan`, `sample_shell`, `sample_slices`, `sample_hmc` | Frozen-transport & conditional-shell prototypes (`cascade-next`) |
 | `numenomics_engine::cascade::v03` | **Cascade v0.3** | `infer`, `infer_fast_approx`, `infer_sbi`, `dispatch`, `tce::run_tce` | [Paper 15](https://papers.numenomics.com/html/15-cascade.html) |
 | `numenomics_engine::cascade::v02` | **Cascade v0.2** | `run_cascade_parallel`, `run_cascade_local`, `CascadeConfig` | Discrete five-route baseline (`numenomics-algo::cascade`) |
 
-### Running Cascade v0.5
+### Running Cascade v0.6 (default)
 
 ```rust
-use numenomics_engine::cascade::{CascadeRunConfig, run_cascade};
+use numenomics_engine::cascade::{
+    OutputContract, V06RunConfig, run_cascade_v06, run_cascade_v06_with_model,
+};
+use numenomics_engine::ir::ModelGraph;
+use numenomics_engine::vnext::target::FnTarget;
+
+let target = FnTarget::new(4, |x, mut grad| {
+    let mut lp = 0.0;
+    for (i, &xi) in x.iter().enumerate() {
+        lp -= 0.5 * xi * xi;
+        if let Some(g) = grad.as_deref_mut() {
+            g[i] = -xi;
+        }
+    }
+    lp
+});
+
+let cfg = V06RunConfig {
+    max_evals: 25_000,
+    n_chains: 4,
+    draws_per_chain: 500,
+    seed: 42,
+    output_contract: OutputContract::IndependentBatch,
+    ..V06RunConfig::default()
+};
+
+// Layer-1 black-box entry point:
+let out = run_cascade_v06(&target, &cfg);
+assert!(!out.abstained);
+
+// Layer-2 white-box entry point (passes optional PPL-agnostic `ModelGraph`):
+let model: Option<ModelGraph> = None;
+let out_wb = run_cascade_v06_with_model(&target, model.as_ref(), &cfg);
+assert!(!out_wb.abstained);
+```
+
+### Explicit `OutputContract` separation
+
+Cascade v0.6 enforces an explicit contract boundary between sample generation and expectation estimation:
+
+- **`OutputContract::IndependentBatch` (default):** returns fresh MCMC draws or exact conditional-Gaussian lifts only. Antithetic pairs and digital-shift RQMC sequences are statically forbidden (`numenomics_kernels::v06_output_contract_allows_rqmc`) so downstream callers never receive negatively correlated pairs masquerading as i.i.d. draws.
+- **`OutputContract::IntegralEstimate`:** unlocks frozen two-round defensive Student-t + Gaussian mixture importance sampling with Owen-scrambled / XOR digital-shift Sobol nets (`R_0 = 8`), antithetic pairs, and replicate MCSE reporting in `out.integral_estimate`.
+
+### Layer-2 always-on white-box `ModelGraph` passes
+
+When a Stan program (`.stan`) or pre-dumped `stanc3 --debug-mir` + data JSON is available, `ModelGraph::from_stan_mir` automatically runs strictly sound structural passes before falling back seamlessly to Layer-1 black-box inference:
+
+- **Pass 0 (Affine peeling):** peels leading `u = A * z + b` transforms to restore axis-aligned sparsity.
+- **Pass 1 (Structural hierarchical non-centering):** extracts exact lower-triangular scale-location DAG bijections (including Regularized Horseshoe and chained bivariate Cholesky blocks) with exact analytical VJP pullbacks.
+- **Pass 2 (Certified conditional-Gaussian Schur collapse):** requires zero opaque leaves (Astra §2.1), verified by `numenomics-kernels`'s Anneal-proved checkers, and evaluates diagonal conditional precision via exact unit-step gradient secant (`ExactSecant`) + setup-verified symbolic diagonal precisions (`SymbolicDiagPrec`) at 2 metered gradient evaluations per reduced step and 1 per exact lift.
+
+### Running Cascade v0.5 (addressable legacy release)
+
+```rust
+use numenomics_engine::cascade::v05::{CascadeRunConfig, run_cascade};
 use numenomics_engine::vnext::target::FnTarget;
 
 let target = FnTarget::new(4, |x, mut grad| {
@@ -54,9 +109,10 @@ Older JSON reports keep the observed meeting times. Loading a saved empirical ze
 ```bash
 cargo build --release -p numenomics-engine --bin numenomics-worker
 
-# BridgeStan shared library
+# BridgeStan shared library (defaults to Cascade v0.6; pass `--stan-file` for Layer-2 white-box IR, or `--arm v05` for Cascade v0.5)
 ./target/release/numenomics-worker \
   --bridgestan-so path/to/model_model.so \
+  --stan-file path/to/model.stan \
   --data data.json \
   --max-draws 500 \
   --max-evals 100000 \

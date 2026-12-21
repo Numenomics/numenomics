@@ -25,15 +25,18 @@ pub use vnext_accel::{EngineSoaBackend, StanVNextSession};
 
 /// Versioned **Cascade** posterior inference namespace.
 ///
-/// The root [`cascade`] module re-exports the current default engine (**Cascade v0.5**,
-/// [`cascade::CascadePlan`] / [`cascade::run_cascade`]), while historical releases live under
+/// The root [`cascade`] module re-exports the current default engine (**Cascade v0.6**,
+/// [`cascade::V06RunConfig`] / [`cascade::run_cascade_v06`] /
+/// [`cascade::run_cascade_v06_with_model`]), while historical releases live under
 /// [`cascade::v05`], [`cascade::v04`], [`cascade::v03`], and [`cascade::v02`].
 pub mod cascade {
-    /// Current default Cascade engine (**v0.5**).
-    pub use numenomics_vnext::cascade::*;
+    /// Current default Cascade engine (**v0.6**): Layer-1 Adaptive-WALNUTS + Multi-Parent
+    /// Funnel + ELBO Scout stacked with Layer-2 always-on white-box `ModelGraph` structural
+    /// passes (Pass 0 affine peeling, Pass 1 structural non-centering, Pass 2 certified
+    /// conditional-Gaussian Schur collapse) and explicit `OutputContract` separation.
+    pub use numenomics_vnext::cascade::v06::*;
 
-    /// Cascade v0.6: Layer-1 Black-Box Adaptive-WALNUTS + Multi-Parent Funnel + ELBO Scout
-    /// (with `OutputContract` scaffold for Layer-2 white-box IR in M3).
+    /// Cascade v0.6 (explicit versioned submodule matching the default [`cascade`] root).
     pub mod v06 {
         pub use numenomics_vnext::cascade::v06::*;
     }

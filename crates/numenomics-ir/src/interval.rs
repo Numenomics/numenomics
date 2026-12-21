@@ -367,6 +367,21 @@ impl Real for Interval {
     fn sq(&self) -> Self {
         self.square()
     }
+    fn abs_val(&self) -> Self {
+        if self.lo >= 0.0 {
+            *self
+        } else if self.hi <= 0.0 {
+            Self {
+                lo: -self.hi,
+                hi: -self.lo,
+            }
+        } else {
+            Self {
+                lo: 0.0,
+                hi: (-self.lo).max(self.hi),
+            }
+        }
+    }
     fn exp(&self) -> Self {
         self.monotone_inc(
             f64::exp,

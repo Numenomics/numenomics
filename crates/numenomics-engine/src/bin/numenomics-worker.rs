@@ -36,11 +36,14 @@ use std::process;
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
-use numenomics_engine::cascade::v06::{V06RunConfig, run_cascade_v06};
-use numenomics_engine::cascade::{CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade};
+use numenomics_engine::cascade::v05::{
+    CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade,
+};
+use numenomics_engine::cascade::{V06RunConfig, run_cascade_v06_with_model};
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
+use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
-use numenomics_engine::vnext::target::{SyncOracleTarget, Target};
+use numenomics_engine::vnext::target::{SyncHvpOracleTarget, Target};
 #[cfg(unix)]
 use numenomics_vnext::{HardwareProfile, ModelInput, UserContract, infer as infer_vnext};
 use serde::Deserialize;
@@ -539,6 +542,10 @@ struct Args {
 
     bridgestan_so: Option<PathBuf>,
     data: Option<String>,
+    stan_file: Option<PathBuf>,
+    mir_file: Option<PathBuf>,
+    info_file: Option<PathBuf>,
+    stanc: Option<PathBuf>,
     max_draws: Option<u64>,
     max_evals: Option<u64>,
     max_seconds: Option<f64>,
@@ -611,6 +618,22 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--data" => {
                 i += 1;
                 out.data = Some(argv.get(i).ok_or("--data needs value")?.clone());
+            }
+            "--stan-file" => {
+                i += 1;
+                out.stan_file = Some(PathBuf::from(argv.get(i).ok_or("--stan-file needs value")?));
+            }
+            "--mir-file" => {
+                i += 1;
+                out.mir_file = Some(PathBuf::from(argv.get(i).ok_or("--mir-file needs value")?));
+            }
+            "--info-file" => {
+                i += 1;
+                out.info_file = Some(PathBuf::from(argv.get(i).ok_or("--info-file needs value")?));
+            }
+            "--stanc" => {
+                i += 1;
+                out.stanc = Some(PathBuf::from(argv.get(i).ok_or("--stanc needs value")?));
             }
             "--max-draws" => {
                 i += 1;
@@ -1167,17 +1190,119 @@ fn run_broker_mode(_: Args) -> Result<(), Box<dyn std::error::Error>> {
     Err("--broker-fd requires Unix domain sockets".into())
 }
 
+fn discover_stanc_binary(explicit: Option<&PathBuf>) -> Option<PathBuf> {
+    if let Some(p) = explicit
+        && p.is_file()
+    {
+        return Some(p.clone());
+    }
+    if let Ok(env_p) = env::var("NUMENOMICS_STANC") {
+        let p = PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            for bin in ["stanc3", "stanc"] {
+                let cand = dir.join(bin);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let home_p = PathBuf::from(home);
+        for base in [".bridgestan", ".cmdstan"] {
+            let dir = home_p.join(base);
+            if let Ok(entries) = fs::read_dir(&dir) {
+                let mut versions: Vec<PathBuf> = entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path().join("bin").join("stanc"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                versions.sort();
+                if let Some(latest) = versions.pop() {
+                    return Some(latest);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_data_json_text(data_arg: Option<&str>) -> Option<String> {
+    let raw = data_arg?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return Some(trimmed.to_owned());
+    }
+    fs::read_to_string(trimmed).ok()
+}
+
+fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
+    if env::var("NUMENOMICS_V06_WHITEBOX").ok().as_deref() == Some("0") {
+        return None;
+    }
+    let data_json = load_data_json_text(args.data.as_deref())?;
+    let (mir_text, info_text) = if let Some(mir_path) = &args.mir_file {
+        let mir = fs::read_to_string(mir_path).ok()?;
+        let info = args
+            .info_file
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok());
+        (mir, info)
+    } else if let Some(stan_path) = &args.stan_file {
+        if !stan_path.is_file() {
+            return None;
+        }
+        let stanc = discover_stanc_binary(args.stanc.as_ref())?;
+        let mir_out = process::Command::new(&stanc)
+            .arg("--debug-mir")
+            .arg(stan_path)
+            .output()
+            .ok()?;
+        if !mir_out.status.success() {
+            return None;
+        }
+        let mir = String::from_utf8(mir_out.stdout).ok()?;
+        let info = process::Command::new(&stanc)
+            .arg("--info")
+            .arg(stan_path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok());
+        (mir, info)
+    } else {
+        return None;
+    };
+    ModelGraph::from_stan_mir(&mir_text, info_text.as_deref(), &data_json).ok()
+}
+
+fn env_bool_override(name: &str, default: bool) -> bool {
+    match env::var(name).ok().as_deref() {
+        Some("1" | "true" | "TRUE") => true,
+        Some("0" | "false" | "FALSE") => false,
+        _ => default,
+    }
+}
+
 fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
-    let so = args.bridgestan_so.ok_or("missing --bridgestan-so")?;
+    let so = args
+        .bridgestan_so
+        .clone()
+        .ok_or("missing --bridgestan-so")?;
     let max_draws = args.max_draws.ok_or("missing --max-draws")? as usize;
     let max_evals = args.max_evals.ok_or("missing --max-evals")?;
-    let out_path = args.out.ok_or("missing --out")?;
+    let out_path = args.out.clone().ok_or("missing --out")?;
     let cfg_file = load_config(&args.config)?;
     let seed = args.seed.unwrap_or(0);
     let n_chains = args.n_chains.or(cfg_file.n_chains).unwrap_or(4).max(1);
 
     let mut bs_cfg = BridgeStanConfig::new(so);
-    if let Some(data) = args.data {
+    if let Some(data) = args.data.clone() {
         bs_cfg = bs_cfg.with_data_json(data);
     }
     // Use seed for both construction and gq base deterministically.
@@ -1210,18 +1335,26 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         force_kernel: cfg_file.force_kernel,
     };
 
-    let target = SyncOracleTarget::new(oracle);
+    let target = SyncHvpOracleTarget::new(oracle);
     let arm_name = args
         .arm
         .clone()
         .or_else(|| cfg_file.arm.clone())
         .or_else(|| env::var("NUMENOMICS_CASCADE_ARM").ok());
-    let use_v06 = matches!(
-        arm_name.as_deref(),
-        Some("v06" | "cascade_v06" | "v0.6" | "adaptive_walnuts")
-    );
+    let use_v05 = matches!(arm_name.as_deref(), Some("v05" | "cascade_v05" | "v0.5"));
+    let use_v06 = !use_v05
+        && matches!(
+            arm_name.as_deref(),
+            None | Some("cascade" | "v06" | "cascade_v06" | "v0.6" | "adaptive_walnuts")
+        );
 
     if use_v06 {
+        let model_graph = try_extract_model_graph(&args);
+        let default_v06 = V06RunConfig::default();
+        let max_schur_colors = env::var("NUMENOMICS_V06_SCHUR_MAX_COLORS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(default_v06.max_schur_hvp_colors);
         let v06_cfg = V06RunConfig {
             max_evals: effective_cascade_max_evals(max_evals),
             max_seconds: args
@@ -1232,14 +1365,27 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             warmup_frac: cfg_file.warmup_frac.unwrap_or(0.30),
             seed,
             parallel_chains,
-            ..V06RunConfig::default()
+            enable_whitebox_peel: env_bool_override(
+                "NUMENOMICS_V06_PEEL",
+                default_v06.enable_whitebox_peel,
+            ),
+            enable_whitebox_funnel: env_bool_override(
+                "NUMENOMICS_V06_FUNNEL",
+                default_v06.enable_whitebox_funnel,
+            ),
+            enable_whitebox_schur: env_bool_override(
+                "NUMENOMICS_V06_SCHUR",
+                default_v06.enable_whitebox_schur,
+            ),
+            max_schur_hvp_colors: max_schur_colors,
+            ..default_v06
         };
         let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
             let k = args.threads.unwrap();
             let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
-            pool.install(|| run_cascade_v06(&target, &v06_cfg))
+            pool.install(|| run_cascade_v06_with_model(&target, model_graph.as_ref(), &v06_cfg))
         } else {
-            run_cascade_v06(&target, &v06_cfg)
+            run_cascade_v06_with_model(&target, model_graph.as_ref(), &v06_cfg)
         };
         let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
             let reason = out

@@ -550,6 +550,31 @@ pub struct ParamBinding {
     pub replicated: bool,
 }
 
+/// Row-major leading affine reparameterization `u = A * z + b` peeled from `log_prob` (Pass 0).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AffinePeel {
+    /// Problem dimension `D`.
+    pub dim: usize,
+    /// Row-major `D x D` linear map `A`.
+    pub matrix_a: Vec<f64>,
+    /// Row-major `D x D` verified inverse `A^{-1}`.
+    pub matrix_a_inv: Vec<f64>,
+    /// Translation vector `b` of length `D`.
+    pub shift_b: Vec<f64>,
+    /// `ln |det A|`.
+    pub log_abs_det_a: f64,
+    /// Name of the peeled variable `u`.
+    pub peeled_var: String,
+}
+
+/// Options controlling `stanc3` MIR lifting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiftOptions {
+    /// When `true`, peel a leading affine change of variables `u = A * z + b` (Pass 0)
+    /// so the rest of `log_prob` executes in sparse `u`-coordinates.
+    pub peel_leading_affine: bool,
+}
+
 /// Lifting report.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LiftReport {
@@ -567,6 +592,9 @@ pub struct LiftReport {
     pub index_arrays: Vec<String>,
     /// Distributions used outside the L2 whitelist.
     pub unsupported_distributions: Vec<String>,
+    /// `true` if `log_sum_exp` or `log_mix` was evaluated in `log_prob`.
+    #[serde(default)]
+    pub has_log_sum_exp: bool,
     /// `--info` metadata, if supplied.
     pub info: Option<StanInfo>,
 }
@@ -580,6 +608,9 @@ pub struct LiftedModel {
     pub report: LiftReport,
     /// Parameter bindings in Stan order.
     pub parameters: Vec<ParamBinding>,
+    /// Peeled leading affine transform `u = A * z + b`, if Pass 0 fired.
+    #[serde(default)]
+    pub affine_peel: Option<AffinePeel>,
 }
 
 /// Lift a Stan model from its `--debug-mir` text, optional `--info` JSON, and Stan JSON data.
@@ -590,6 +621,19 @@ pub struct LiftedModel {
 /// interpreted. Unsupported `log_prob` constructs and parameter transforms never error:
 /// they lower the lifting level (L1 opaque leaves, or the L0 fallback).
 pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult<LiftedModel> {
+    lift_stan_mir_with_options(mir, info, data_json, LiftOptions::default())
+}
+
+/// Lift a Stan model with explicit [`LiftOptions`] (e.g., enabling Pass 0 affine peeling).
+///
+/// # Errors
+/// Same as [`lift_stan_mir`].
+pub fn lift_stan_mir_with_options(
+    mir: &str,
+    info: Option<&str>,
+    data_json: &str,
+    options: LiftOptions,
+) -> IrResult<LiftedModel> {
     let prog = Sexp::parse(mir)?.strip_meta();
     let info = info.map(parse_info).transpose()?;
     let data: Json = serde_json::from_str(data_json).map_err(|e| IrError::Parse {
@@ -608,6 +652,11 @@ pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult
     let outputs = section("output_vars").ok_or_else(|| unsupported("missing output_vars"))?;
 
     let mut ex = Exec::new();
+    ex.peel_enabled = options.peel_leading_affine;
+    // User-defined functions.
+    if let Some(fns) = section("functions_block") {
+        parse_functions_block(fns, &mut ex.user_fns);
+    }
     // Input declarations.
     for v in input_vars.list().unwrap_or(&[]) {
         let l = v.list().unwrap_or(&[]);
@@ -654,13 +703,8 @@ pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult
     if l0_reason.is_none() {
         ex.mode = Mode::Model;
         ex.scopes.push(BTreeMap::new());
-        let mut result = Ok(());
-        for s in log_prob.list().unwrap_or(&[]) {
-            result = ex.exec(s);
-            if result.is_err() {
-                break;
-            }
-        }
+        let stmts = log_prob.list().unwrap_or(&[]);
+        let result = ex.exec_log_prob_stmts(stmts, &[]);
         if let Err(e) = result {
             l0_reason = Some(e.to_string());
         }
@@ -673,6 +717,7 @@ pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult
         autodiffable: ex.autodiffable.iter().cloned().collect(),
         index_arrays: ex.index_arrays.iter().cloned().collect(),
         unsupported_distributions: ex.unsupported_dists.iter().cloned().collect(),
+        has_log_sum_exp: ex.has_log_sum_exp,
         info: info.clone(),
     };
     if let Some(info) = &info {
@@ -689,7 +734,8 @@ pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult
             }
         }
     }
-    let (mut graph, parameters) = if let Some(reason) = l0_reason {
+    let affine_peel = ex.affine_peel.take();
+    let (mut graph, parameters, affine_peel) = if let Some(reason) = l0_reason {
         report.level = LiftLevel::L0;
         report.l0_reason = Some(reason);
         report.statements.clear();
@@ -703,7 +749,7 @@ pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult
             }),
             &all,
         )?;
-        (g, bindings)
+        (g, bindings, None)
     } else {
         if ex.graph.has_opaque() {
             report.level = LiftLevel::L1;
@@ -711,6 +757,7 @@ pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult
         (
             std::mem::take(&mut ex.graph),
             std::mem::take(&mut ex.bindings),
+            affine_peel,
         )
     };
     graph.detect_plates();
@@ -718,6 +765,7 @@ pub fn lift_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult
         graph,
         report,
         parameters,
+        affine_peel,
     })
 }
 
@@ -765,9 +813,168 @@ enum Mode {
     Model,
 }
 
+#[derive(Clone, Debug)]
+struct UserFn {
+    args: Vec<String>,
+    body: Vec<Sexp>,
+}
+
+fn parse_functions_block(fns: &Sexp, out: &mut BTreeMap<String, UserFn>) {
+    for fdef in fns.list().unwrap_or(&[]) {
+        let Some(name) = fdef.field("fdname").and_then(Sexp::atom) else {
+            continue;
+        };
+        let args: Vec<String> = fdef
+            .field("fdargs")
+            .and_then(Sexp::list)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|a| a.list().and_then(|al| al.get(1)).and_then(Sexp::atom))
+            .map(String::from)
+            .collect();
+        let Some(raw_body) = fdef.field("fdbody") else {
+            continue;
+        };
+        let unwrapped = match raw_body {
+            Sexp::Atom(a) if a == "None" => continue,
+            Sexp::List(l) if l.is_empty() => continue,
+            Sexp::List(l) if l.len() == 2 && l[0].atom() == Some("Some") => &l[1],
+            Sexp::List(l)
+                if l.len() == 1
+                    && l[0].head().is_some_and(|h| {
+                        matches!(
+                            h,
+                            "Block" | "SList" | "Return" | "Decl" | "For" | "IfElse" | "Assignment"
+                        )
+                    }) =>
+            {
+                &l[0]
+            }
+            other => other,
+        };
+        let body = match unwrapped.head() {
+            Some("Block" | "SList") => unwrapped
+                .list()
+                .and_then(|l| l.get(1))
+                .and_then(Sexp::list)
+                .unwrap_or(&[])
+                .to_vec(),
+            _ => vec![unwrapped.clone()],
+        };
+        out.insert(name.to_string(), UserFn { args, body });
+    }
+}
+
+/// Invert a row-major `d x d` matrix via Gaussian elimination with partial pivoting.
+/// Returns `(matrix_a_inv, log_abs_det_a)` iff `||A * A_inv - I||_inf < 1e-8` and finite.
+fn invert_matrix_row_major(a: &[f64], d: usize) -> Option<(Vec<f64>, f64)> {
+    if a.len() != d * d || d == 0 || a.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    let mut aug = vec![0.0; d * 2 * d];
+    for i in 0..d {
+        for j in 0..d {
+            aug[i * 2 * d + j] = a[i * d + j];
+        }
+        aug[i * 2 * d + d + i] = 1.0;
+    }
+    let mut log_abs_det = 0.0;
+    for col in 0..d {
+        let mut piv_row = col;
+        let mut piv_abs = aug[col * 2 * d + col].abs();
+        for r in (col + 1)..d {
+            let v = aug[r * 2 * d + col].abs();
+            if v > piv_abs {
+                piv_abs = v;
+                piv_row = r;
+            }
+        }
+        if !piv_abs.is_finite() || piv_abs == 0.0 {
+            return None;
+        }
+        if piv_row != col {
+            for k in 0..(2 * d) {
+                aug.swap(col * 2 * d + k, piv_row * 2 * d + k);
+            }
+        }
+        let piv = aug[col * 2 * d + col];
+        log_abs_det += piv.abs().ln();
+        for k in col..(2 * d) {
+            aug[col * 2 * d + k] /= piv;
+        }
+        for r in 0..d {
+            if r == col {
+                continue;
+            }
+            let factor = aug[r * 2 * d + col];
+            if factor == 0.0 {
+                continue;
+            }
+            for k in col..(2 * d) {
+                aug[r * 2 * d + k] -= factor * aug[col * 2 * d + k];
+            }
+        }
+    }
+    let mut inv = vec![0.0; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            let v = aug[i * 2 * d + d + j];
+            if !v.is_finite() {
+                return None;
+            }
+            inv[i * d + j] = v;
+        }
+    }
+    let mut max_err = 0.0_f64;
+    for i in 0..d {
+        for j in 0..d {
+            let mut s = 0.0;
+            for k in 0..d {
+                s += a[i * d + k] * inv[k * d + j];
+            }
+            let target = if i == j { 1.0 } else { 0.0 };
+            let err = (s - target).abs();
+            if !err.is_finite() {
+                return None;
+            }
+            max_err = max_err.max(err);
+        }
+    }
+    if max_err < 1e-8 && log_abs_det.is_finite() {
+        Some((inv, log_abs_det))
+    } else {
+        None
+    }
+}
+
+fn sexp_uses_var(s: &Sexp, name: &str) -> bool {
+    let mut stack = vec![s];
+    while let Some(x) = stack.pop() {
+        if let Some(l) = x.list() {
+            if l.len() == 2
+                && (l[0].atom() == Some("Var") || l[0].atom() == Some("LVariable"))
+                && l[1].atom() == Some(name)
+            {
+                return true;
+            }
+            stack.extend(l.iter());
+        }
+    }
+    false
+}
+
+fn stmt_slices_use_var(rest: &[Sexp], outer: &[&[Sexp]], name: &str) -> bool {
+    rest.iter().any(|s| sexp_uses_var(s, name))
+        || outer
+            .iter()
+            .any(|sl| sl.iter().any(|s| sexp_uses_var(s, name)))
+}
+
 struct Exec {
     scopes: Vec<BTreeMap<String, Val>>,
     inputs: BTreeMap<String, Sexp>,
+    user_fns: BTreeMap<String, UserFn>,
+    return_val: Option<Tensor>,
     data: Option<Json>,
     mode: Mode,
     graph: FactorGraph,
@@ -778,6 +985,9 @@ struct Exec {
     autodiffable: BTreeSet<String>,
     index_arrays: BTreeSet<String>,
     unsupported_dists: BTreeSet<String>,
+    has_log_sum_exp: bool,
+    peel_enabled: bool,
+    affine_peel: Option<AffinePeel>,
     budget: usize,
 }
 
@@ -788,6 +998,8 @@ impl Exec {
         Self {
             scopes: vec![BTreeMap::new()],
             inputs: BTreeMap::new(),
+            user_fns: BTreeMap::new(),
+            return_val: None,
             data: None,
             mode: Mode::Data,
             graph: FactorGraph::new(),
@@ -798,6 +1010,9 @@ impl Exec {
             autodiffable: BTreeSet::new(),
             index_arrays: BTreeSet::new(),
             unsupported_dists: BTreeSet::new(),
+            has_log_sum_exp: false,
+            peel_enabled: false,
+            affine_peel: None,
             budget: OP_BUDGET,
         }
     }
@@ -1121,10 +1336,269 @@ impl Exec {
 
     // ------------------------------------------------------------------ statements
 
+    fn exec_log_prob_stmts(&mut self, stmts: &[Sexp], outer: &[&[Sexp]]) -> IrResult<()> {
+        for (idx, s) in stmts.iter().enumerate() {
+            if self.return_val.is_some() {
+                break;
+            }
+            let rest = &stmts[idx + 1..];
+            match s.head() {
+                Some("Block" | "SList") => {
+                    let inner = s
+                        .list()
+                        .and_then(|l| l.get(1))
+                        .and_then(Sexp::list)
+                        .unwrap_or(&[]);
+                    self.scopes.push(BTreeMap::new());
+                    let mut next_outer: Vec<&[Sexp]> = Vec::with_capacity(outer.len() + 1);
+                    next_outer.push(rest);
+                    next_outer.extend_from_slice(outer);
+                    let r = self.exec_log_prob_stmts(inner, &next_outer);
+                    self.scopes.pop();
+                    r?;
+                }
+                Some("Decl") if self.peel_enabled && self.affine_peel.is_none() => {
+                    let name = s
+                        .field("decl_id")
+                        .and_then(Sexp::atom)
+                        .ok_or_else(|| unsupported("Decl without id"))?
+                        .to_string();
+                    let ad = s
+                        .field("decl_adtype")
+                        .and_then(Sexp::atom)
+                        .unwrap_or("DataOnly");
+                    let init_expr = s.field("initialize").and_then(|i| {
+                        if i.head() == Some("Assign") {
+                            i.list().and_then(|l| l.get(1))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(rhs) = init_expr
+                        && self.try_peel_affine(&name, rhs, rest, outer)
+                    {
+                        if ad == "AutoDiffable" {
+                            self.autodiffable.insert(name);
+                        } else {
+                            self.data_only.insert(name);
+                        }
+                    } else {
+                        self.exec(s)?;
+                    }
+                }
+                Some("Assignment") if self.peel_enabled && self.affine_peel.is_none() => {
+                    let l = s.list().unwrap_or(&[]);
+                    let peeled = if let (Some(lhs), Some(rhs)) = (l.get(1), l.last()) {
+                        let lv = lhs.list().unwrap_or(&[]);
+                        let target = lv.first();
+                        let idx_list = lv.get(1).and_then(Sexp::list).unwrap_or(&[]);
+                        if idx_list.is_empty()
+                            && let Some(t) = target
+                            && t.head() == Some("LVariable")
+                            && let Some(name) =
+                                t.list().and_then(|tl| tl.get(1)).and_then(Sexp::atom)
+                        {
+                            self.try_peel_affine(name, rhs, rest, outer)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !peeled {
+                        self.exec(s)?;
+                    }
+                }
+                _ => {
+                    self.exec(s)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_peel_affine(
+        &mut self,
+        target_name: &str,
+        rhs: &Sexp,
+        rest: &[Sexp],
+        outer: &[&[Sexp]],
+    ) -> bool {
+        if !self.peel_enabled || self.affine_peel.is_some() || !self.graph.factors().is_empty() {
+            return false;
+        }
+        if self.bindings.len() != 1 {
+            return false;
+        }
+        let b = &self.bindings[0];
+        let blk = &self.graph.blocks()[b.block.0];
+        if !matches!(blk.ty, VarType::Continuous)
+            || blk.con_dim != blk.unc_dim
+            || blk.unc_dim < 2
+            || blk.con_offset != 0
+            || blk.unc_offset != 0
+        {
+            return false;
+        }
+        let d = blk.unc_dim;
+        let z_name = b.name.clone();
+        if target_name == z_name {
+            return false;
+        }
+        // Ensure z is not referenced in any statement after this assignment.
+        if stmt_slices_use_var(rest, outer, &z_name) {
+            return false;
+        }
+        // Ensure no other live variable already references any slot of z.
+        for scope in &self.scopes {
+            for (k, v) in scope {
+                if k == &z_name {
+                    continue;
+                }
+                let slots = match v {
+                    Val::T(t) => t.slots(),
+                    Val::Opaque(ds) => ds.clone(),
+                };
+                if slots.iter().any(|&s| s < d) {
+                    return false;
+                }
+            }
+        }
+        let Some((matrix_a, shift_b)) = self.match_leading_affine(rhs, &z_name, d) else {
+            return false;
+        };
+        let Some((matrix_a_inv, log_abs_det_a)) = invert_matrix_row_major(&matrix_a, d) else {
+            return false;
+        };
+        self.affine_peel = Some(AffinePeel {
+            dim: d,
+            matrix_a,
+            matrix_a_inv,
+            shift_b,
+            log_abs_det_a,
+            peeled_var: target_name.to_string(),
+        });
+        let u_tensor = Tensor {
+            kind: Kind::Vector,
+            shape: vec![d],
+            data: (0..d).map(Expr::Slot).collect(),
+            int: false,
+        };
+        self.set(target_name, Val::T(u_tensor));
+        true
+    }
+
+    fn match_leading_affine(
+        &mut self,
+        rhs: &Sexp,
+        z_name: &str,
+        d: usize,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let is_var_z = |e: &Sexp| -> bool {
+            e.head() == Some("Var")
+                && e.list().and_then(|l| l.get(1)).and_then(Sexp::atom) == Some(z_name)
+        };
+        let eval_const_mat = |ex: &mut Self, e: &Sexp| -> Option<Vec<f64>> {
+            let t = ex.eval(e).ok()?;
+            if t.kind != Kind::Matrix || t.shape != [d, d] {
+                return None;
+            }
+            let col_major = t.consts().ok()?;
+            if col_major.len() != d * d || col_major.iter().any(|x| !x.is_finite()) {
+                return None;
+            }
+            let mut row_major = vec![0.0; d * d];
+            for i in 0..d {
+                for j in 0..d {
+                    row_major[i * d + j] = col_major[i + d * j];
+                }
+            }
+            Some(row_major)
+        };
+        let eval_const_vec = |ex: &mut Self, e: &Sexp| -> Option<Vec<f64>> {
+            let t = ex.eval(e).ok()?;
+            let c = t.consts().ok()?;
+            if c.iter().any(|x| !x.is_finite()) {
+                return None;
+            }
+            if c.len() == d {
+                Some(c)
+            } else if c.len() == 1 {
+                Some(vec![c[0]; d])
+            } else {
+                None
+            }
+        };
+        let match_az = |ex: &mut Self, e: &Sexp| -> Option<Vec<f64>> {
+            let l = e.list()?;
+            if e.head() != Some("FunApp") {
+                return None;
+            }
+            let f = l.get(1)?;
+            if f.head() != Some("StanLib")
+                || f.list().and_then(|x| x.get(1)).and_then(Sexp::atom) != Some("Times__")
+            {
+                return None;
+            }
+            let args = l.get(2)?.list()?;
+            if args.len() != 2 || !is_var_z(&args[1]) {
+                return None;
+            }
+            eval_const_mat(ex, &args[0])
+        };
+        if let Some(a) = match_az(self, rhs) {
+            return Some((a, vec![0.0; d]));
+        }
+        let l = rhs.list()?;
+        if rhs.head() != Some("FunApp") {
+            return None;
+        }
+        let f = l.get(1)?;
+        if f.head() != Some("StanLib") {
+            return None;
+        }
+        let op = f.list().and_then(|x| x.get(1)).and_then(Sexp::atom)?;
+        let args = l.get(2)?.list()?;
+        if args.len() != 2 {
+            return None;
+        }
+        match op {
+            "Plus__" => {
+                if let Some(a) = match_az(self, &args[0])
+                    && let Some(b) = eval_const_vec(self, &args[1])
+                {
+                    Some((a, b))
+                } else if let Some(a) = match_az(self, &args[1])
+                    && let Some(b) = eval_const_vec(self, &args[0])
+                {
+                    Some((a, b))
+                } else {
+                    None
+                }
+            }
+            "Minus__" => {
+                if let Some(a) = match_az(self, &args[0])
+                    && let Some(mut b) = eval_const_vec(self, &args[1])
+                {
+                    for x in &mut b {
+                        *x = -*x;
+                    }
+                    Some((a, b))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn exec_block(&mut self, stmts: &Sexp) -> IrResult<()> {
         self.scopes.push(BTreeMap::new());
         let mut r = Ok(());
         for s in stmts.list().unwrap_or(&[]) {
+            if self.return_val.is_some() {
+                break;
+            }
             r = self.exec(s);
             if r.is_err() {
                 break;
@@ -1314,6 +1788,9 @@ impl Exec {
                     .as_int()?;
                 let body = s.field("body").ok_or_else(|| unsupported("For"))?.clone();
                 for k in lo..=hi {
+                    if self.return_val.is_some() {
+                        break;
+                    }
                     self.scopes.push(BTreeMap::new());
                     #[allow(clippy::cast_precision_loss)]
                     self.declare(&var, Val::T(Tensor::scalar(Expr::Const(k as f64), true)));
@@ -1335,6 +1812,24 @@ impl Exec {
                 } else {
                     Ok(())
                 }
+            }
+            Some("Return") => {
+                let expr_opt = l.get(1).and_then(|arg| match arg {
+                    Sexp::Atom(a) if a == "None" => None,
+                    Sexp::List(inner) if inner.is_empty() => None,
+                    Sexp::List(inner) if inner.len() == 2 && inner[0].atom() == Some("Some") => {
+                        Some(&inner[1])
+                    }
+                    Sexp::List(inner) if inner.len() == 1 && matches!(inner[0], Sexp::List(_)) => {
+                        Some(&inner[0])
+                    }
+                    other => Some(other),
+                });
+                if let Some(expr) = expr_opt {
+                    let v = self.eval(expr)?;
+                    self.return_val = Some(v);
+                }
+                Ok(())
             }
             Some("NRFunApp") => {
                 let f = l.get(1).ok_or_else(|| unsupported("NRFunApp"))?;
@@ -1494,13 +1989,74 @@ impl Exec {
                             .and_then(Sexp::atom)
                             .unwrap_or("")
                             .to_string();
+                        if self.mode == Mode::Model && (name == "log_sum_exp" || name == "log_mix")
+                        {
+                            self.has_log_sum_exp = true;
+                        }
                         let vals = args
                             .iter()
                             .map(|a| self.eval(a))
                             .collect::<IrResult<Vec<_>>>()?;
                         let n: usize = vals.iter().map(Tensor::numel).sum();
                         self.tick(n)?;
-                        stanlib(&name, &vals)
+                        let res = stanlib(&name, &vals)?;
+                        let limit = if name == "log_sum_exp" || name == "log_mix" {
+                            1024
+                        } else {
+                            65_536
+                        };
+                        if res.data.iter().any(|ex| expr_nodes_exceed(ex, limit)) {
+                            return Err(unsupported(format!(
+                                "symbolic expression for `{name}` exceeds node limit"
+                            )));
+                        }
+                        Ok(res)
+                    }
+                    Some("UserDefined") => {
+                        let name = f
+                            .list()
+                            .and_then(|x| x.get(1))
+                            .and_then(Sexp::atom)
+                            .ok_or_else(|| unsupported("UserDefined without name"))?
+                            .to_string();
+                        let uf = self.user_fns.get(&name).cloned().ok_or_else(|| {
+                            unsupported(format!("unknown user function `{name}`"))
+                        })?;
+                        if args.len() != uf.args.len() {
+                            return Err(unsupported(format!(
+                                "user function `{name}` expects {} args, got {}",
+                                uf.args.len(),
+                                args.len()
+                            )));
+                        }
+                        let vals = args
+                            .iter()
+                            .map(|a| self.eval(a))
+                            .collect::<IrResult<Vec<_>>>()?;
+                        let mut arg_scope = BTreeMap::new();
+                        for (param_name, val) in uf.args.into_iter().zip(vals) {
+                            arg_scope.insert(param_name, Val::T(val));
+                        }
+                        let saved_scopes = std::mem::replace(&mut self.scopes, vec![arg_scope]);
+                        let saved_ret = self.return_val.take();
+                        let mut err = None;
+                        for stmt in &uf.body {
+                            if self.return_val.is_some() {
+                                break;
+                            }
+                            if let Err(e) = self.exec(stmt) {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                        let ret = std::mem::replace(&mut self.return_val, saved_ret);
+                        self.scopes = saved_scopes;
+                        if let Some(e) = err {
+                            return Err(e);
+                        }
+                        ret.ok_or_else(|| {
+                            unsupported(format!("user function `{name}` did not return a value"))
+                        })
                     }
                     Some("CompilerInternal") => {
                         let which = f
@@ -2078,6 +2634,28 @@ fn glm_eta(x: &Tensor, n: usize, alpha: &Tensor, beta: &Tensor, r: usize) -> Exp
         + sum_e((0..k).map(|j| mul_e(x.data[glm_index(x, n, r, j)].clone(), beta.data[j].clone())))
 }
 
+/// Bound symbolic `Expr` tree size so recursive loops (e.g. HMM forward `log_sum_exp`)
+/// lower cleanly to L1 `OpaqueLeaf` in milliseconds instead of growing exponentially.
+fn expr_nodes_exceed(e: &Expr, limit: usize) -> bool {
+    let mut count = 0usize;
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        count += 1;
+        if count > limit {
+            return true;
+        }
+        match cur {
+            Expr::Un(_, a) => stack.push(a),
+            Expr::Bin(_, a, b) => {
+                stack.push(a);
+                stack.push(b);
+            }
+            Expr::Const(_) | Expr::Slot(_) | Expr::Hole => {}
+        }
+    }
+    false
+}
+
 /// Stable `ln(e^a + e^b) = a + softplus(b - a)` (exact, smooth, all four semantics).
 fn log_add_exp(a: Expr, b: Expr) -> Expr {
     a.clone() + (b - a).softplus()
@@ -2092,7 +2670,7 @@ fn lpdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
         .find_map(|suf| name.strip_suffix(suf))?;
     let arity = match base {
         "std_normal" => 1,
-        "exponential" => 2,
+        "exponential" | "bernoulli_logit" | "poisson_log" => 2,
         "normal" | "cauchy" | "lognormal" | "gamma" | "inv_gamma" | "beta" => 3,
         "student_t" => 4,
         _ => return None,
@@ -2147,6 +2725,8 @@ fn lpdf_sum(name: &str, base: &str, arity: usize, v: &[Tensor]) -> IrResult<Tens
                 c(-0.5) * z.square() - a(2).ln() - c(crate::special::HALF_LN_2PI) - lx
             }
             "exponential" => a(1).ln() - a(1) * a(0),
+            "bernoulli_logit" => a(0) * a(1) - a(1).softplus(),
+            "poisson_log" => a(0) * a(1) - a(1).exp() - lg(a(0) + c(1.0)),
             "gamma" => a(1) * a(2).ln() - lg(a(1)) + (a(1) - c(1.0)) * a(0).ln() - a(2) * a(0),
             "inv_gamma" => a(1) * a(2).ln() - lg(a(1)) - (a(1) + c(1.0)) * a(0).ln() - a(2) / a(0),
             "beta" => {
@@ -2716,16 +3296,27 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             let ab = zip(arg(0)?, arg(1)?, &mul_e, false)?;
             zip(&ab, arg(2)?, &|x, y| x + y, false)
         }
-        "abs" | "fabs" => {
-            let t = arg(0)?;
-            let c = t
-                .consts()
-                .map_err(|_| unsupported("abs of a parameter (non-smooth)"))?;
-            Ok(Tensor {
-                data: c.into_iter().map(|x| Expr::Const(x.abs())).collect(),
-                ..t.clone()
-            })
-        }
+        "pi" => Ok(Tensor::scalar(Expr::Const(core::f64::consts::PI), false)),
+        "log2" if v.is_empty() => Ok(Tensor::scalar(Expr::Const(core::f64::consts::LN_2), false)),
+        "log2" => Ok(arg(0)?.map(&|e| e.ln() * Expr::c(core::f64::consts::LOG2_E))),
+        "tanh" => Ok(arg(0)?.map(&|e| Expr::c(2.0) * (Expr::c(2.0) * e).sigmoid() - Expr::c(1.0))),
+        "cosh" => Ok(arg(0)?.map(&|e| {
+            ((Expr::c(2.0) * e.clone()).softplus() - e - Expr::c(core::f64::consts::LN_2)).exp()
+        })),
+        "log1m_exp" => Ok(arg(0)?.map(&|e| Expr::c(0.0).log_diff_exp(e))),
+        "fmin" => zip(
+            arg(0)?,
+            arg(1)?,
+            &|a, b| Expr::c(0.5) * (a.clone() + b.clone() - (a - b).apply(UnOp::Abs)),
+            false,
+        ),
+        "fmax" => zip(
+            arg(0)?,
+            arg(1)?,
+            &|a, b| Expr::c(0.5) * (a.clone() + b.clone() + (a - b).apply(UnOp::Abs)),
+            false,
+        ),
+        "abs" | "fabs" => un(UnOp::Abs),
         "sum" => {
             let t = arg(0)?;
             Ok(Tensor::scalar(sum_e(t.data.iter().cloned()), t.int))
@@ -2744,6 +3335,10 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             };
             Ok(Tensor::scalar(val, false))
         }
+        "dot_self" => Ok(Tensor::scalar(
+            sum_e(arg(0)?.data.iter().map(|e| e.clone().square())),
+            false,
+        )),
         "dot_product" => {
             let (a, b) = (arg(0)?, arg(1)?);
             if a.numel() != b.numel() {
@@ -2817,21 +3412,95 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
                 x.int && kind == Kind::Array,
             ))
         }
+        "to_matrix" => {
+            let t = arg(0)?;
+            if v.len() == 3 {
+                let r = usize::try_from(arg(1)?.as_int()?)
+                    .map_err(|_| IrError::Data("negative size".into()))?;
+                let c = usize::try_from(arg(2)?.as_int()?)
+                    .map_err(|_| IrError::Data("negative size".into()))?;
+                if t.numel() != r * c {
+                    return Err(IrError::Data(format!(
+                        "to_matrix: {} elements cannot reshape to [{r}, {c}]",
+                        t.numel()
+                    )));
+                }
+                Ok(Tensor {
+                    kind: Kind::Matrix,
+                    shape: vec![r, c],
+                    data: t.data.clone(),
+                    int: false,
+                })
+            } else if v.len() == 1 {
+                let shape = match t.kind {
+                    Kind::Matrix => t.shape.clone(),
+                    Kind::RowVector => vec![1, t.numel()],
+                    Kind::Vector | Kind::Array => vec![t.numel(), 1],
+                    Kind::Scalar => return Err(unsupported("to_matrix of a scalar")),
+                };
+                Ok(Tensor {
+                    kind: Kind::Matrix,
+                    shape,
+                    data: t.data.clone(),
+                    int: false,
+                })
+            } else {
+                Err(unsupported("to_matrix signature"))
+            }
+        }
         "rep_matrix" => {
             let x = arg(0)?;
-            let r = usize::try_from(arg(1)?.as_int()?)
-                .map_err(|_| IrError::Data("negative size".into()))?;
-            let c = usize::try_from(arg(2)?.as_int()?)
-                .map_err(|_| IrError::Data("negative size".into()))?;
-            if !x.is_scalar() {
-                return Err(unsupported("rep_matrix of a vector"));
+            if v.len() == 2 {
+                let n = usize::try_from(arg(1)?.as_int()?)
+                    .map_err(|_| IrError::Data("negative size".into()))?;
+                match x.kind {
+                    Kind::RowVector => {
+                        let c = x.numel();
+                        let mut data = Vec::with_capacity(n * c);
+                        for j in 0..c {
+                            for _ in 0..n {
+                                data.push(x.data[j].clone());
+                            }
+                        }
+                        Ok(Tensor {
+                            kind: Kind::Matrix,
+                            shape: vec![n, c],
+                            data,
+                            int: false,
+                        })
+                    }
+                    Kind::Vector => {
+                        let r = x.numel();
+                        let mut data = Vec::with_capacity(r * n);
+                        for _ in 0..n {
+                            data.extend(x.data.iter().cloned());
+                        }
+                        Ok(Tensor {
+                            kind: Kind::Matrix,
+                            shape: vec![r, n],
+                            data,
+                            int: false,
+                        })
+                    }
+                    _ => Err(unsupported(
+                        "2-arg rep_matrix expects a vector or row_vector",
+                    )),
+                }
+            } else {
+                let r = usize::try_from(arg(1)?.as_int()?)
+                    .map_err(|_| IrError::Data("negative size".into()))?;
+                let c = usize::try_from(arg(2)?.as_int()?)
+                    .map_err(|_| IrError::Data("negative size".into()))?;
+                if !x.is_scalar() {
+                    return Err(unsupported("rep_matrix of a vector"));
+                }
+                Ok(Tensor {
+                    kind: Kind::Matrix,
+                    shape: vec![r, c],
+                    data: vec![x.data[0].clone(); r * c],
+                    int: false,
+                })
             }
-            Ok(Tensor {
-                kind: Kind::Matrix,
-                shape: vec![r, c],
-                data: vec![x.data[0].clone(); r * c],
-                int: false,
-            })
         }
         "diag_pre_multiply" | "diag_post_multiply" => {
             let (d, m) = if name == "diag_pre_multiply" {

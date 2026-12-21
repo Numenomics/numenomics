@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_algo::transform::{FrozenTransform, TransformWorkspace};
 use numenomics_core::oracle::{
-    DensityEvaluator, EvalOutcome, GradEvaluator, NormalizationProvenance, OracleError, SyncOracle,
+    DensityEvaluator, EvalOutcome, GradEvaluator, HvpEvaluator, NormalizationProvenance,
+    OracleError, SyncOracle,
 };
 use numenomics_ir::graph::FactorGraph;
 use numenomics_ir::schema::VarType;
@@ -33,6 +34,11 @@ pub trait Target: Send + Sync {
     fn log_density(&self, x: &[f64]) -> f64;
     /// `ln p(x)` and its gradient written to `grad` (`-inf` outside the support).
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64;
+    /// Optional Hessian-vector product `H(x) v` written into `hvp_out`, returning `Some(ln p(x))`
+    /// when supported (`None` by default for first-order-only targets).
+    fn log_density_hvp(&self, _x: &[f64], _v: &[f64], _hvp_out: &mut [f64]) -> Option<f64> {
+        None
+    }
     /// Normalization provenance of `ln p` (gates evidence claims).
     fn normalization(&self) -> NormalizationProvenance {
         NormalizationProvenance::Unknown
@@ -53,6 +59,9 @@ impl<T: Target + ?Sized> Target for &T {
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         (**self).log_density_grad(x, grad)
     }
+    fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+        (**self).log_density_hvp(x, v, hvp_out)
+    }
     fn normalization(&self) -> NormalizationProvenance {
         (**self).normalization()
     }
@@ -70,6 +79,9 @@ impl<T: Target + ?Sized> Target for Arc<T> {
     }
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         (**self).log_density_grad(x, grad)
+    }
+    fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+        (**self).log_density_hvp(x, v, hvp_out)
     }
     fn normalization(&self) -> NormalizationProvenance {
         (**self).normalization()
@@ -235,6 +247,16 @@ impl<T: Target + ?Sized> Target for Counted<'_, T> {
             return f64::NEG_INFINITY;
         }
         v
+    }
+    fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+        let lp = self.inner.log_density_hvp(x, v, hvp_out)?;
+        // `apin#79` metering rule: 1 HVP = 2 gradient-equivalents.
+        self.counter.add_grads(2);
+        if lp.is_nan() || (lp.is_finite() && hvp_out.iter().any(|h| !h.is_finite())) {
+            self.counter.fault();
+            return Some(f64::NEG_INFINITY);
+        }
+        Some(lp)
     }
     fn normalization(&self) -> NormalizationProvenance {
         self.inner.normalization()
@@ -554,6 +576,65 @@ where
     }
     fn normalization(&self) -> NormalizationProvenance {
         self.normalization.clone()
+    }
+}
+
+/// Adapter from a `numenomics-core` [`SyncOracle`] whose worker evaluator implements
+/// [`GradEvaluator`] + [`HvpEvaluator`] to a [`Target`] with metered Hessian-vector products.
+pub struct SyncHvpOracleTarget<O: SyncOracle> {
+    inner: SyncOracleTarget<O>,
+}
+
+impl<O: SyncOracle> core::fmt::Debug for SyncHvpOracleTarget<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SyncHvpOracleTarget")
+            .field("dim", &self.inner.dim)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<O> SyncHvpOracleTarget<O>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator + HvpEvaluator + Send,
+{
+    /// Wrap a thread-safe HVP-capable oracle.
+    pub fn new(oracle: O) -> Self {
+        Self {
+            inner: SyncOracleTarget::new(oracle),
+        }
+    }
+}
+
+impl<O> Target for SyncHvpOracleTarget<O>
+where
+    O: SyncOracle,
+    O::WorkerEvaluator: GradEvaluator + HvpEvaluator + Send,
+{
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    fn log_density(&self, x: &[f64]) -> f64 {
+        self.inner.log_density(x)
+    }
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.inner.log_density_grad(x, grad)
+    }
+    fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+        match self.inner.with_eval(|e| e.log_density_hvp(x, v, hvp_out)) {
+            Some(Ok(EvalOutcome::Finite(val)))
+                if val.is_finite() && hvp_out.iter().all(|h| h.is_finite()) =>
+            {
+                Some(val)
+            }
+            _ => {
+                hvp_out.fill(0.0);
+                Some(f64::NEG_INFINITY)
+            }
+        }
+    }
+    fn normalization(&self) -> NormalizationProvenance {
+        self.inner.normalization()
     }
 }
 
