@@ -1,6 +1,23 @@
 # Generated for numenomics R package
 useDynLib(numenomics, .registration = TRUE)
+
+export(as_stanfit)
+export(brm_cascade)
+export(numenomics_brms_fit)
+export(numenomics_check_stan_syntax)
+export(numenomics_compile_stan)
 export(numenomics_sample_golden)
+export(numenomics_sample_golden_cascade)
 export(numenomics_sample_stan)
-importFrom(jsonlite, fromJSON)
+export(numenomics_sample_stan_cascade)
+export(numenomics_sample_stan_code)
+export(numenomics_write_stan_json)
+
+S3method(as_stanfit, draws_array)
+S3method(as_stanfit, numenomics_fit)
+
+importFrom(jsonlite, fromJSON, write_json)
+importFrom(methods, new)
 importFrom(posterior, as_draws_array)
+importFrom(tools, md5sum)
+importFrom(utils, getS3method, packageVersion)

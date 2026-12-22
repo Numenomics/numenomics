@@ -202,6 +202,10 @@ pub struct BridgeStanOracle {
     base_gq_seed: u32,
     next_worker_id: AtomicU32,
     constrained_dim: usize,
+    param_names_p: Vec<String>,
+    param_names_tp: Vec<String>,
+    param_names_gq: Vec<String>,
+    param_names_tp_gq: Vec<String>,
     attestation: Option<ConstantAttestation>,
 }
 
@@ -257,6 +261,10 @@ impl BridgeStanOracle {
         let unc_dim = probe_model.unc_dim();
         let constrained_dim = probe_model.constrained_dim();
         let param_unc_names = probe_model.param_unc_names().to_vec();
+        let param_names_p = probe_model.param_names(false, false)?;
+        let param_names_tp = probe_model.param_names(true, false)?;
+        let param_names_gq = probe_model.param_names(false, true)?;
+        let param_names_tp_gq = probe_model.param_names(true, true)?;
 
         let (backend, affinity) = if build_flags.stan_threads {
             (
@@ -348,6 +356,10 @@ impl BridgeStanOracle {
             base_gq_seed: config.gq_seed,
             next_worker_id: AtomicU32::new(0),
             constrained_dim,
+            param_names_p,
+            param_names_tp,
+            param_names_gq,
+            param_names_tp_gq,
             attestation: config.normalization_attestation,
         })
     }
@@ -388,6 +400,25 @@ impl BridgeStanOracle {
     #[must_use]
     pub const fn constrained_dim(&self) -> usize {
         self.constrained_dim
+    }
+
+    /// Return the constrained parameter names for the requested `(include_tp, include_gq)`
+    /// combination, matching `BridgeStan::bs_param_names(include_tp, include_gq)`.
+    #[must_use]
+    pub fn param_names_for(&self, include_tp: bool, include_gq: bool) -> &[String] {
+        match (include_tp, include_gq) {
+            (false, false) => &self.param_names_p,
+            (true, false) => &self.param_names_tp,
+            (false, true) => &self.param_names_gq,
+            (true, true) => &self.param_names_tp_gq,
+        }
+    }
+
+    /// Return the constrained parameter count for the requested `(include_tp, include_gq)`
+    /// combination, matching `BridgeStan::bs_param_num(include_tp, include_gq)`.
+    #[must_use]
+    pub fn param_num_for(&self, include_tp: bool, include_gq: bool) -> usize {
+        self.param_names_for(include_tp, include_gq).len()
     }
 
     /// Return `true` if this Oracle routes evaluations through isolated `numenomics-stan-worker` processes.

@@ -234,13 +234,17 @@ int numenomics_r_eval_protected(
 /*
  * Deferred unwind helper invoked at the outermost C/R `.Call` boundary ONLY AFTER
  * all Rust stack frames have returned and dropped their resources.
+ *
+ * Calls `R_CheckUserInterrupt()` (sanctioned public R C API) and falls back to
+ * `Rf_error()` if R already cleared the pending interrupt flag on R 4.5+.
  */
 void numenomics_r_finalize_pending_interrupt(void) {
     if (g_numenomics_r_pending_interrupt) {
         g_numenomics_r_pending_interrupt = 0;
         g_numenomics_r_pending_error = 0;
         /* Now safe to unwind to R's top-level REPL: zero Rust frames are on the stack. */
-        Rf_onintr();
+        R_CheckUserInterrupt();
+        Rf_error("numenomics execution interrupted");
     }
     if (g_numenomics_r_pending_error) {
         char local_msg[512];
