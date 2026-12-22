@@ -9,12 +9,18 @@ use numenomics_kernels::v06_checkers::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::compiled_density::CompiledDensity;
 use crate::error::IrResult;
 use crate::graph::expr::apply_un;
 use crate::graph::{BinOp, Expr, FactorGraph, FactorKind, LocalTape, PrecisionKind, TNode, UnOp};
 use crate::scalar::Real;
 use crate::schema::{SupportConstraint, VarType};
-use crate::stan_mir::{AffinePeel, LiftLevel, LiftOptions, lift_stan_mir_with_options};
+use crate::stan_mir::{
+    AffinePeel, LiftLevel, LiftOptions, lift_density, lift_stan_mir_with_options,
+};
+
+/// Mean tape length beyond which a model is compiled from its source instead of its graph.
+const MAX_NODES_PER_FACTOR: usize = 64;
 
 /// Default upper bound passed to [`v06_schur_block_dims_valid`].
 const DEFAULT_MAX_SCHUR_BLOCK_DIM: u32 = 4096;
@@ -370,6 +376,10 @@ pub struct ModelGraph {
     pub hoisted_linear_predictors: usize,
     /// Underlying typed factor graph.
     pub graph: FactorGraph,
+    /// Density compiled from the model source, or why that failed, where [`Self::graph`] is
+    /// not the complete density in the original coordinates.
+    #[serde(skip)]
+    source_density: Option<Result<CompiledDensity, String>>,
 }
 
 impl ModelGraph {
@@ -404,6 +414,9 @@ impl ModelGraph {
             }
         }
         mg.has_log_sum_exp = lifted.report.has_log_sum_exp;
+        if has_peel || !compiles_well(&mg.graph) {
+            mg.source_density = Some(lift_density(mir, data_json));
+        }
         Ok(mg)
     }
 
@@ -436,6 +449,19 @@ impl ModelGraph {
             has_log_sum_exp: false,
             hoisted_linear_predictors,
             graph,
+            source_density: None,
+        }
+    }
+
+    /// Compile the model's log-density over its unconstrained coordinates.
+    ///
+    /// # Errors
+    /// Returns the reason if some part of the model is not covered.
+    pub fn compile_density(&self) -> Result<CompiledDensity, String> {
+        match &self.source_density {
+            Some(density) => density.clone(),
+            None if self.graph.factors().is_empty() => Err("a model without factors".into()),
+            None => CompiledDensity::compile(&self.graph),
         }
     }
 
@@ -460,6 +486,16 @@ impl ModelGraph {
     ) {
         apply_funnel_vjp(&self.funnel_edges, u, grad_lp_u, grad_v, adj_u, scratch);
     }
+}
+
+/// Whether [`CompiledDensity::compile`] covers `graph` and gives a program about as small as
+/// the source. A graph spells out every factor on its own, so quantities that all observations
+/// share, such as a trend over time, show as long tapes.
+fn compiles_well(graph: &FactorGraph) -> bool {
+    let nodes: usize = graph.factors().iter().map(|f| f.tape.len()).sum();
+    !graph.has_opaque()
+        && nodes <= MAX_NODES_PER_FACTOR * graph.factors().len()
+        && graph.blocks().iter().all(|b| b.ty.is_elementwise())
 }
 
 // =======================================================================================
@@ -1284,6 +1320,40 @@ fn extract_certified_schur_blocks(graph: &FactorGraph) -> Vec<CertifiedSchurBloc
     out
 }
 
+/// Diagonal precision of a candidate block, summed over factors. Observations of one plate
+/// contribute equal terms, which are counted instead of appended.
+struct DiagonalPrecision {
+    tape: LocalTape,
+    /// Number of occurrences of each term, per eliminated coordinate.
+    counts: Vec<BTreeMap<u32, f64>>,
+}
+
+impl DiagonalPrecision {
+    fn new(elim_dim: usize) -> Self {
+        Self {
+            tape: LocalTape::new(),
+            counts: vec![BTreeMap::new(); elim_dim],
+        }
+    }
+
+    fn add(&mut self, k: usize, term: &Expr) {
+        let id = self.tape.push_expr(&simplify_expr(term));
+        *self.counts[k].entry(id).or_default() += 1.0;
+    }
+
+    fn finish(self) -> Vec<CompiledScalarExpr> {
+        let sum = |counts: &BTreeMap<u32, f64>| {
+            counts.iter().fold(Expr::c(0.0), |acc, (&id, &n)| {
+                acc + Expr::c(n) * self.tape.to_expr(id)
+            })
+        };
+        self.counts
+            .iter()
+            .map(|t| CompiledScalarExpr::from_expr(&simplify_expr(&sum(t))))
+            .collect()
+    }
+}
+
 fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<CertifiedSchurBlock> {
     let dim = graph.dim();
     let elim_dim = elim_coords.len();
@@ -1338,7 +1408,7 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
     let mut non_diag_terms_psd = true;
     let mut has_positive_quad_diag = vec![false; elim_dim];
     let mut solo_diag_spd = vec![false; elim_dim];
-    let mut diag_prec_acc: Option<Vec<Expr>> = Some(vec![Expr::c(0.0); elim_dim]);
+    let mut diag_prec_acc = Some(DiagonalPrecision::new(elim_dim));
     let mut support_set: BTreeSet<(usize, usize)> = (0..elim_dim).map(|i| (i, i)).collect();
     let mut prec_parent_core: BTreeSet<usize> = BTreeSet::new();
 
@@ -1392,7 +1462,7 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                             solo_diag_spd[k] = true;
                         }
                         if let Some(acc) = diag_prec_acc.as_mut() {
-                            acc[k] = simplify_expr(&(acc[k].clone() + ce_s.square()));
+                            acc.add(k, &ce_s.square());
                         }
                     } else {
                         diag_prec_acc = None;
@@ -1457,7 +1527,7 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                             solo_diag_spd[k] = true;
                         }
                         if let Some(acc) = diag_prec_acc.as_mut() {
-                            acc[k] = simplify_expr(&(acc[k].clone() + (ce / se_s).square()));
+                            acc.add(k, &(ce / se_s).square());
                         }
                     } else {
                         diag_prec_acc = None;
@@ -1604,9 +1674,7 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                                     solo_diag_spd[k] = true;
                                 }
                                 if let Some(acc) = diag_prec_acc.as_mut() {
-                                    let contrib =
-                                        simplify_expr(&(Expr::c(-2.0) * we * ce_s.square()));
-                                    acc[k] = simplify_expr(&(acc[k].clone() + contrib));
+                                    acc.add(k, &(Expr::c(-2.0) * we * ce_s.square()));
                                 }
                             } else {
                                 diag_prec_acc = None;
@@ -1698,12 +1766,7 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
     }
 
     let diag_prec_exprs = if is_diagonal {
-        diag_prec_acc.map(|exprs| {
-            exprs
-                .iter()
-                .map(|e| CompiledScalarExpr::from_expr(&simplify_expr(e)))
-                .collect::<Vec<_>>()
-        })
+        diag_prec_acc.map(DiagonalPrecision::finish)
     } else {
         None
     };

@@ -1671,6 +1671,10 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 default_v06.enable_whitebox_schur,
             ),
             max_schur_hvp_colors: max_schur_colors,
+            enable_compiled_density: env_bool_override(
+                "NUMENOMICS_V06_COMPILED",
+                default_v06.enable_compiled_density,
+            ),
             enable_funnel: env_bool_override("NUMENOMICS_V06_BB_FUNNEL", default_v06.enable_funnel),
             ..default_v06
         };

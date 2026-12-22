@@ -69,6 +69,25 @@ When a Stan program (`.stan`) or pre-dumped `stanc3 --debug-mir` + data JSON is 
 
 A target that adds an expression the lifter cannot read keeps the structure of all its other terms: only that term becomes an opaque leaf.
 
+### Compiled density
+
+A model whose source can be lowered completely is sampled on a native density instead of the caller's target (usually Stan's autodiff). `numenomics_ir::CompiledDensity` is a batched reverse-mode program in which Gaussian likelihoods are replaced by exact summaries (cell means, a triangular QR factor), so the cost of a gradient follows the number of coefficients and groups, not the number of observations.
+
+`ModelGraph::compile_density` builds it from the lifted graph, or straight from the model source where the graph is no good starting point: user functions, ordered and Cholesky-correlation parameters, matrix functions (Cholesky factors, symmetric eigendecompositions, products, `gp_exp_quad_cov`), long recurrences and `integrate_ode_rk45`. The latter repeats Stan's solver step for step, because at the tolerances models use two correct solvers differ by far more than the check below allows. Anything not covered (for example simplex and discrete parameters, or a support that cannot be proved from the structure) is refused with a reason, never approximated, and the run stays on the target.
+
+The target still decides what is sampled:
+
+- **After the run** the compiled value and gradient must match the target at 16 draws of every chain, without exception. The log-densities may differ by at most `1e-4`, up to one additive constant. On any mismatch all draws are discarded, and the run repeats on the target without the lifted graph, because a graph that contradicts the target gives no reliable structure either.
+- **Before the run** 8 random points must match as well, so that a wrong density is not sampled in vain. Only here is a mismatch excused if rounding explains it: a wrong lift differs from the target by a smooth function, rounding by erratic amounts. At least 4 points must still match.
+- **Values outrank gradients.** If only the gradients differ, finite differences of both log-densities decide which one is right. Stan's gradient of `eigenvectors_sym` is wrong for repeated eigenvalues, for example; a note in the diagnostics reports such cases. This applies only where gradients merely guide proposals. When coordinates were integrated out (Schur or Woodbury collapse), their conditional means come from gradients, so both gradients must agree, to `1e-4` posterior standard deviations.
+- **The budget covers everything:** the checks, a discarded run and its repetition. If nothing is left for the repetition, the run abstains.
+
+The rule that releases draws, the choice of the audited draws and the budget arithmetic are proven (`numenomics_kernels::v06_density_gate`). The floating-point comparison behind each verdict is only tested, and an audit cannot see an error in a region that the sampler never visits.
+
+`V06Diagnostics::compiled_density_active` says which density was sampled. `total_evals` counts every evaluation, compiled and discarded ones included; `oracle_evals` counts the calls to the target. An external call meter sees only the latter, so evaluation budgets and ESS per evaluation must use `total_evals`.
+
+Set `V06RunConfig::enable_compiled_density = false` or `NUMENOMICS_V06_COMPILED=0` to always sample the target.
+
 ### Layer-1 black-box funnels & smooth fast paths
 
 Without a model (and when `whitebox_funnel_edges == 0`, `d <= 64`), `v06::cond_gaussian` first probes for exponential-precision conditional-Gaussian drivers (`35 + 4d` metered gradient probes) using rank-3 second-difference score-subspace intersection and constructs a bounded exact conditional-Gaussian transport `(t, z)`. When declined, `v06::subspace_funnel` looks for funnels in the warmup draws and their gradients across three disjoint folds (fit, select, and deployed bounded gate), undoing a funnel only if it narrows the range of scales at least twofold on held-out draws. `enable_funnel = false` switches both off.

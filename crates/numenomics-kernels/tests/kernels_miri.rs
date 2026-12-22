@@ -1,7 +1,8 @@
 //! Direct contract and Miri tests across all 34 functions in `numenomics_kernels`.
 
 use numenomics_kernels::{
-    cascade, pfn, philox, slot_pool, soa_index, stage, v06_checkers, v06_schedule, walnuts,
+    cascade, pfn, philox, slot_pool, soa_index, stage, v06_checkers, v06_density_gate,
+    v06_schedule, walnuts,
 };
 
 #[test]
@@ -326,4 +327,37 @@ fn v06_checkers_contracts() {
         v06_checkers::v06_defensive_alpha_bps_valid(u32::MAX, u32::MAX),
         0
     );
+}
+
+#[test]
+fn density_gate_kernels_match_contracts() {
+    use v06_density_gate::{
+        v06_audit_index, v06_audit_releases, v06_gate_affordable, v06_remaining_evals,
+    };
+
+    assert_eq!(v06_audit_releases(0, 0), 0);
+    assert_eq!(v06_audit_releases(8, 8), 1);
+    assert_eq!(v06_audit_releases(8, 7), 0);
+    assert_eq!(v06_audit_releases(u64::MAX, u64::MAX), 1);
+
+    for (audits, len) in [(1, 1), (1, 9), (7, 7), (7, 9), (16, 1000), (3, u64::MAX)] {
+        let at: Vec<u64> = (0..audits)
+            .map(|k| v06_audit_index(k, audits, len))
+            .collect();
+        assert!(at.is_sorted_by(|a, b| a < b), "{at:?}");
+        assert_eq!(at.last(), Some(&(len - 1)));
+        // No stretch of the chain is skipped.
+        let longest = at.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+        assert!(longest <= len.div_ceil(audits), "{at:?}");
+    }
+    assert_eq!(v06_audit_index(0, 0, 5), 0);
+    assert_eq!(v06_audit_index(5, 5, 9), 0);
+    assert_eq!(v06_audit_index(1, 5, 4), 0);
+
+    assert_eq!(v06_gate_affordable(99, 10), 0);
+    assert_eq!(v06_gate_affordable(100, 10), 1);
+    assert_eq!(v06_gate_affordable(u64::MAX, u64::MAX), 0);
+    assert_eq!(v06_remaining_evals(10, 3), 7);
+    assert_eq!(v06_remaining_evals(3, 3), 0);
+    assert_eq!(v06_remaining_evals(3, 10), 0);
 }

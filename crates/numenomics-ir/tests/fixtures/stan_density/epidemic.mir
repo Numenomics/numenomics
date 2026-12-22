@@ -1,0 +1,534 @@
+((functions_block
+  (((fdrt (ReturnType (UArray UReal))) (fdname sir) (fdsuffix FnPlain)
+    (fdargs
+     ((AutoDiffable t UReal) (AutoDiffable z (UArray UReal))
+      (AutoDiffable theta (UArray UReal)) (AutoDiffable x_r (UArray UReal))
+      (AutoDiffable x_i (UArray UInt))))
+    (fdbody
+     (((pattern
+        (Block
+         (((pattern
+            (Decl (decl_adtype AutoDiffable) (decl_id infections)
+             (decl_type (Sized SReal)) (initialize Default)))
+           (meta <opaque>))
+          ((pattern
+            (Assignment ((LVariable infections) ()) UReal
+             ((pattern
+               (FunApp (StanLib Divide__ FnPlain AoS)
+                (((pattern
+                   (FunApp (StanLib Times__ FnPlain AoS)
+                    (((pattern
+                       (FunApp (StanLib Times__ FnPlain AoS)
+                        (((pattern
+                           (FunApp (StanLib Times__ FnPlain AoS)
+                            (((pattern
+                               (Indexed
+                                ((pattern (Var theta))
+                                 (meta
+                                  ((type_ (UArray UReal)) (loc <opaque>)
+                                   (adlevel AutoDiffable))))
+                                ((Single
+                                  ((pattern (Lit Int 1))
+                                   (meta
+                                    ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))
+                              (meta
+                               ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))
+                             ((pattern
+                               (FunApp (StanLib Plus__ FnPlain AoS)
+                                (((pattern
+                                   (Promotion
+                                    ((pattern (Lit Int 1))
+                                     (meta
+                                      ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                                    UReal DataOnly))
+                                  (meta
+                                   ((type_ UReal) (loc <opaque>) (adlevel DataOnly))))
+                                 ((pattern
+                                   (FunApp (StanLib Times__ FnPlain AoS)
+                                    (((pattern
+                                       (Indexed
+                                        ((pattern (Var x_r))
+                                         (meta
+                                          ((type_ (UArray UReal)) (loc <opaque>)
+                                           (adlevel AutoDiffable))))
+                                        ((Single
+                                          ((pattern (Lit Int 1))
+                                           (meta
+                                            ((type_ UInt) (loc <opaque>)
+                                             (adlevel DataOnly))))))))
+                                      (meta
+                                       ((type_ UReal) (loc <opaque>)
+                                        (adlevel AutoDiffable))))
+                                     ((pattern
+                                       (FunApp (StanLib sin FnPlain AoS)
+                                        (((pattern (Var t))
+                                          (meta
+                                           ((type_ UReal) (loc <opaque>)
+                                            (adlevel AutoDiffable)))))))
+                                      (meta
+                                       ((type_ UReal) (loc <opaque>)
+                                        (adlevel AutoDiffable)))))))
+                                  (meta
+                                   ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))
+                              (meta
+                               ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))
+                          (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))
+                         ((pattern
+                           (Indexed
+                            ((pattern (Var z))
+                             (meta
+                              ((type_ (UArray UReal)) (loc <opaque>)
+                               (adlevel AutoDiffable))))
+                            ((Single
+                              ((pattern (Lit Int 1))
+                               (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))
+                          (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))
+                      (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))
+                     ((pattern
+                       (Indexed
+                        ((pattern (Var z))
+                         (meta
+                          ((type_ (UArray UReal)) (loc <opaque>) (adlevel AutoDiffable))))
+                        ((Single
+                          ((pattern (Lit Int 2))
+                           (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))
+                      (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))
+                  (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))
+                 ((pattern
+                   (Promotion
+                    ((pattern
+                      (Indexed
+                       ((pattern (Var x_i))
+                        (meta ((type_ (UArray UInt)) (loc <opaque>) (adlevel DataOnly))))
+                       ((Single
+                         ((pattern (Lit Int 1))
+                          (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))
+                     (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                    UReal DataOnly))
+                  (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly)))))))
+              (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))))
+           (meta <opaque>))
+          ((pattern
+            (Return
+             (((pattern
+                (FunApp (CompilerInternal FnMakeArray)
+                 (((pattern
+                    (FunApp (StanLib PMinus__ FnPlain AoS)
+                     (((pattern (Var infections))
+                       (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))
+                   (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))
+                  ((pattern
+                    (FunApp (StanLib Minus__ FnPlain AoS)
+                     (((pattern (Var infections))
+                       (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))
+                      ((pattern
+                        (FunApp (StanLib Times__ FnPlain AoS)
+                         (((pattern
+                            (Indexed
+                             ((pattern (Var theta))
+                              (meta
+                               ((type_ (UArray UReal)) (loc <opaque>)
+                                (adlevel AutoDiffable))))
+                             ((Single
+                               ((pattern (Lit Int 2))
+                                (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))
+                           (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))
+                          ((pattern
+                            (Indexed
+                             ((pattern (Var z))
+                              (meta
+                               ((type_ (UArray UReal)) (loc <opaque>)
+                                (adlevel AutoDiffable))))
+                             ((Single
+                               ((pattern (Lit Int 2))
+                                (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))
+                           (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))
+                       (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))
+                   (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel AutoDiffable)))))))
+           (meta <opaque>)))))
+       (meta <opaque>))))
+    (fdloc <opaque>))))
+ (input_vars
+  ((N <opaque> SInt)
+   (ts <opaque>
+    (SArray SReal
+     ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))
+   (y <opaque>
+    (SArray SReal
+     ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))
+ (prepare_data
+  (((pattern
+     (Decl (decl_adtype DataOnly) (decl_id N) (decl_type (Sized SInt))
+      (initialize Default)))
+    (meta <opaque>))
+   ((pattern
+     (NRFunApp
+      (CompilerInternal
+       (FnCheck
+        (trans
+         (Lower
+          ((pattern (Lit Int 1)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))
+        (var_name N)
+        (var ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+      (((pattern (Lit Int 1)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+    (meta <opaque>))
+   ((pattern
+     (NRFunApp (CompilerInternal FnValidateSize)
+      (((pattern (Lit Str ts)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+       ((pattern (Lit Str N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+       ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+    (meta <opaque>))
+   ((pattern
+     (Decl (decl_adtype DataOnly) (decl_id ts)
+      (decl_type
+       (Sized
+        (SArray SReal
+         ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+      (initialize Default)))
+    (meta <opaque>))
+   ((pattern
+     (NRFunApp (CompilerInternal FnValidateSize)
+      (((pattern (Lit Str y)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+       ((pattern (Lit Str N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+       ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+    (meta <opaque>))
+   ((pattern
+     (Decl (decl_adtype DataOnly) (decl_id y)
+      (decl_type
+       (Sized
+        (SArray SReal
+         ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+      (initialize Default)))
+    (meta <opaque>))
+   ((pattern
+     (NRFunApp
+      (CompilerInternal
+       (FnCheck
+        (trans
+         (Lower
+          ((pattern (Lit Int 0)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))
+        (var_name y)
+        (var
+         ((pattern (Var y))
+          (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel DataOnly)))))))
+      (((pattern (Lit Int 0)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+    (meta <opaque>))
+   ((pattern
+     (Decl (decl_adtype DataOnly) (decl_id season)
+      (decl_type
+       (Sized
+        (SArray SReal
+         ((pattern (Lit Int 1)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+      (initialize Default)))
+    (meta <opaque>))
+   ((pattern
+     (Assignment ((LVariable season) ()) (UArray UReal)
+      ((pattern
+        (FunApp (CompilerInternal FnMakeArray)
+         (((pattern (Lit Real 0.3))
+           (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly)))))))
+       (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel DataOnly))))))
+    (meta <opaque>))
+   ((pattern
+     (Decl (decl_adtype DataOnly) (decl_id people)
+      (decl_type
+       (Sized
+        (SArray SInt
+         ((pattern (Lit Int 1)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+      (initialize Default)))
+    (meta <opaque>))
+   ((pattern
+     (Assignment ((LVariable people) ()) (UArray UInt)
+      ((pattern
+        (FunApp (CompilerInternal FnMakeArray)
+         (((pattern (Lit Int 100))
+           (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+       (meta ((type_ (UArray UInt)) (loc <opaque>) (adlevel DataOnly))))))
+    (meta <opaque>))))
+ (log_prob
+  (((pattern
+     (Decl (decl_adtype AutoDiffable) (decl_id theta)
+      (decl_type
+       (Sized
+        (SArray SReal
+         ((pattern (Lit Int 2)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+      (initialize Default)))
+    (meta <opaque>))
+   ((pattern
+     (Decl (decl_adtype AutoDiffable) (decl_id first) (decl_type (Sized SReal))
+      (initialize Default)))
+    (meta <opaque>))
+   ((pattern
+     (Block
+      (((pattern
+         (NRFunApp (CompilerInternal FnValidateSize)
+          (((pattern (Lit Str loose))
+            (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+           ((pattern (Lit Str N))
+            (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+           ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+        (meta <opaque>))
+       ((pattern
+         (Decl (decl_adtype AutoDiffable) (decl_id loose)
+          (decl_type
+           (Sized
+            (SArray
+             (SArray SReal
+              ((pattern (Lit Int 2))
+               (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))
+             ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+          (initialize Default)))
+        (meta <opaque>))
+       ((pattern
+         (Assignment ((LVariable loose) ()) (UArray (UArray UReal))
+          ((pattern
+            (FunApp (StanLib integrate_ode_rk45 FnPlain AoS)
+             (((pattern (Var sir))
+               (meta
+                ((type_
+                  (UFun
+                   (((AutoDiffable UReal) (AutoDiffable (UArray UReal))
+                     (AutoDiffable (UArray UReal)) (AutoDiffable (UArray UReal))
+                     (AutoDiffable (UArray UInt)))
+                    (ReturnType (UArray UReal)) FnPlain AoS)))
+                 (loc <opaque>) (adlevel AutoDiffable))))
+              ((pattern
+                (FunApp (CompilerInternal FnMakeArray)
+                 (((pattern
+                    (Promotion
+                     ((pattern (Lit Int 99))
+                      (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                     UReal AutoDiffable))
+                   (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))
+                  ((pattern (Var first))
+                   (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable)))))))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel AutoDiffable))))
+              ((pattern
+                (Promotion
+                 ((pattern (Lit Int 0))
+                  (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                 UReal DataOnly))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern (Var ts))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern (Var theta))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel AutoDiffable))))
+              ((pattern (Var season))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern (Var people))
+               (meta ((type_ (UArray UInt)) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern (Lit Real 1e-3))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern (Lit Real 1e-3))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern
+                (Promotion
+                 ((pattern (Lit Int 8))
+                  (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                 UReal DataOnly))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly)))))))
+           (meta ((type_ (UArray (UArray UReal))) (loc <opaque>) (adlevel AutoDiffable))))))
+        (meta <opaque>))
+       ((pattern
+         (NRFunApp (CompilerInternal FnValidateSize)
+          (((pattern (Lit Str tight))
+            (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+           ((pattern (Lit Str N))
+            (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+           ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+        (meta <opaque>))
+       ((pattern
+         (Decl (decl_adtype AutoDiffable) (decl_id tight)
+          (decl_type
+           (Sized
+            (SArray
+             (SArray SReal
+              ((pattern (Lit Int 2))
+               (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))
+             ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+          (initialize Default)))
+        (meta <opaque>))
+       ((pattern
+         (Assignment ((LVariable tight) ()) (UArray (UArray UReal))
+          ((pattern
+            (FunApp (StanLib integrate_ode_rk45 FnPlain AoS)
+             (((pattern (Var sir))
+               (meta
+                ((type_
+                  (UFun
+                   (((AutoDiffable UReal) (AutoDiffable (UArray UReal))
+                     (AutoDiffable (UArray UReal)) (AutoDiffable (UArray UReal))
+                     (AutoDiffable (UArray UInt)))
+                    (ReturnType (UArray UReal)) FnPlain AoS)))
+                 (loc <opaque>) (adlevel AutoDiffable))))
+              ((pattern
+                (FunApp (CompilerInternal FnMakeArray)
+                 (((pattern (Lit Real 99.0))
+                   (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly))))
+                  ((pattern (Lit Real 1.0))
+                   (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly)))))))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern
+                (Promotion
+                 ((pattern (Lit Int 0))
+                  (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                 UReal DataOnly))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern (Var ts))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern (Var theta))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel AutoDiffable))))
+              ((pattern (Var season))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern (Var people))
+               (meta ((type_ (UArray UInt)) (loc <opaque>) (adlevel DataOnly)))))))
+           (meta ((type_ (UArray (UArray UReal))) (loc <opaque>) (adlevel AutoDiffable))))))
+        (meta <opaque>))
+       ((pattern
+         (TargetPE
+          ((pattern
+            (FunApp (StanLib lognormal_lpdf (FnLpdf true) AoS)
+             (((pattern (Var theta))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel AutoDiffable))))
+              ((pattern
+                (Promotion
+                 ((pattern (Lit Int 0))
+                  (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                 UReal DataOnly))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern
+                (Promotion
+                 ((pattern (Lit Int 1))
+                  (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                 UReal DataOnly))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly)))))))
+           (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))))
+        (meta <opaque>))
+       ((pattern
+         (TargetPE
+          ((pattern
+            (FunApp (StanLib lognormal_lpdf (FnLpdf true) AoS)
+             (((pattern (Var first))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))
+              ((pattern
+                (Promotion
+                 ((pattern (Lit Int 0))
+                  (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                 UReal DataOnly))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern
+                (Promotion
+                 ((pattern (Lit Int 1))
+                  (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                 UReal DataOnly))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly)))))))
+           (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))))
+        (meta <opaque>))
+       ((pattern
+         (TargetPE
+          ((pattern
+            (FunApp (StanLib normal_lpdf (FnLpdf true) AoS)
+             (((pattern (Var y))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern
+                (Indexed
+                 ((pattern (Var loose))
+                  (meta
+                   ((type_ (UArray (UArray UReal))) (loc <opaque>)
+                    (adlevel AutoDiffable))))
+                 (All
+                  (Single
+                   ((pattern (Lit Int 2))
+                    (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel AutoDiffable))))
+              ((pattern
+                (Promotion
+                 ((pattern (Lit Int 5))
+                  (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                 UReal DataOnly))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly)))))))
+           (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))))
+        (meta <opaque>))
+       ((pattern
+         (TargetPE
+          ((pattern
+            (FunApp (StanLib normal_lpdf (FnLpdf true) AoS)
+             (((pattern (Var y))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel DataOnly))))
+              ((pattern
+                (Indexed
+                 ((pattern (Var tight))
+                  (meta
+                   ((type_ (UArray (UArray UReal))) (loc <opaque>)
+                    (adlevel AutoDiffable))))
+                 (All
+                  (Single
+                   ((pattern (Lit Int 1))
+                    (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))
+               (meta ((type_ (UArray UReal)) (loc <opaque>) (adlevel AutoDiffable))))
+              ((pattern
+                (Promotion
+                 ((pattern (Lit Int 40))
+                  (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+                 UReal DataOnly))
+               (meta ((type_ UReal) (loc <opaque>) (adlevel DataOnly)))))))
+           (meta ((type_ UReal) (loc <opaque>) (adlevel AutoDiffable))))))
+        (meta <opaque>)))))
+    (meta <opaque>))))
+ (reverse_mode_log_prob ())
+ (generate_quantities
+  (((pattern
+     (Decl (decl_adtype DataOnly) (decl_id theta)
+      (decl_type
+       (Sized
+        (SArray SReal
+         ((pattern (Lit Int 2)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+      (initialize Default)))
+    (meta <opaque>))
+   ((pattern
+     (Decl (decl_adtype DataOnly) (decl_id first) (decl_type (Sized SReal))
+      (initialize Default)))
+    (meta <opaque>))
+   ((pattern
+     (IfElse
+      ((pattern
+        (FunApp (StanLib PNot__ FnPlain AoS)
+         (((pattern
+            (EOr
+             ((pattern (Var emit_transformed_parameters__))
+              (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+             ((pattern (Var emit_generated_quantities__))
+              (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))
+           (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+       (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+      ((pattern (Return ())) (meta <opaque>)) ()))
+    (meta <opaque>))
+   ((pattern
+     (IfElse
+      ((pattern
+        (FunApp (StanLib PNot__ FnPlain AoS)
+         (((pattern (Var emit_generated_quantities__))
+           (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))))
+       (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))
+      ((pattern (Return ())) (meta <opaque>)) ()))
+    (meta <opaque>))))
+ (transform_inits ()) (unconstrain_array ())
+ (output_vars
+  ((theta <opaque>
+    ((out_unconstrained_st
+      (SArray SReal
+       ((pattern (Lit Int 2)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))
+     (out_constrained_st
+      (SArray SReal
+       ((pattern (Lit Int 2)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))
+     (out_block Parameters)
+     (out_trans
+      (Lower
+       ((pattern (Lit Int 0)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))
+   (first <opaque>
+    ((out_unconstrained_st SReal) (out_constrained_st SReal) (out_block Parameters)
+     (out_trans
+      (Lower
+       ((pattern (Lit Int 0)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly))))))))))
+ (prog_name epidemic_model) (prog_path epidemic.stan))

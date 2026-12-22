@@ -4,6 +4,7 @@
 #![allow(
     clippy::cast_possible_truncation,
     clippy::doc_markdown,
+    clippy::implicit_saturating_sub,
     clippy::let_and_return,
     clippy::manual_abs_diff,
     clippy::many_single_char_names,
@@ -17,5 +18,6 @@ pub mod slot_pool;
 pub mod soa_index;
 pub mod stage;
 pub mod v06_checkers;
+pub mod v06_density_gate;
 pub mod v06_schedule;
 pub mod walnuts;

@@ -34,6 +34,7 @@
 //!     estimation with replicate MCSE (`v06_output_contract_allows_rqmc(1) == 1`).
 
 pub mod adaptive_walnuts;
+mod compiled_target;
 pub mod cond_gaussian;
 pub mod integral_estimate;
 pub mod schur;
@@ -49,6 +50,7 @@ use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_ir::{CertifiedSchurBlock, ModelGraph, WoodburyLinearBlock};
 use numenomics_kernels::v06_checkers::v06_output_contract_allows_rqmc;
+use numenomics_kernels::v06_density_gate::{v06_gate_affordable, v06_remaining_evals};
 use serde::{Deserialize, Serialize};
 
 use crate::cascade::plan::{
@@ -58,6 +60,7 @@ use crate::cascade::plan::{
 use crate::cascade::v06::adaptive_walnuts::{
     Stage1RecenterFn, collect_pooled_histories, run_adaptive_walnuts_mut,
 };
+use crate::cascade::v06::compiled_target::CompiledTarget;
 use crate::cascade::v06::integral_estimate::{
     IntegralEstimateSummary, output_contract_tag, run_integral_estimate,
     run_integral_estimate_mapped,
@@ -150,6 +153,10 @@ pub struct V06RunConfig {
     pub enable_whitebox_schur: bool,
     /// Maximum CPR HVP colors admitted for metered BridgeStan Schur collapse (`1` = diagonal only).
     pub max_schur_hvp_colors: usize,
+    /// Sample on the compiled density of a fully lifted [`ModelGraph`] when it reproduces
+    /// `target` at probe points before the run and at released draws after it. The evaluation
+    /// cap then limits compiled evaluations as well.
+    pub enable_compiled_density: bool,
     /// Report scouting, routing and warmup internals to a sink (see [`trace`]).
     pub trace: Option<Trace>,
 }
@@ -174,6 +181,7 @@ impl Default for V06RunConfig {
             enable_whitebox_funnel: true,
             enable_whitebox_schur: true,
             max_schur_hvp_colors: 1,
+            enable_compiled_density: true,
             trace: None,
         }
     }
@@ -209,6 +217,12 @@ pub struct V06Diagnostics {
     pub whitebox_has_log_sum_exp: bool,
     /// Number of hoistable linear predictors detected in the IR.
     pub whitebox_hoisted_linear_predictors: usize,
+    /// True if the draws were sampled on the compiled density of the lifted model.
+    #[serde(default)]
+    pub compiled_density_active: bool,
+    /// Evaluations of `total_evals` that called the caller's target.
+    #[serde(default)]
+    pub oracle_evals: u64,
     /// Distinct raw clusters found by Phase-0 scout.
     pub n_basins: usize,
     /// Surviving basins after dead-trap ELBO pruning.
@@ -776,6 +790,8 @@ fn run_v06_core_mut<T: Target + Sync>(
             &[]
         };
         let (out, _plan) = run_cascade_with_seeded_basins_and_plan(&*work_target, &v05_cfg, seeded);
+        // The kernel kept its own count; what follows must see what is left.
+        budget.add(out.diagnostics.total_evals);
         diag.kernel = Some(selected);
         diag.step_size = out.diagnostics.step_size;
         diag.thin = out.diagnostics.thin;
@@ -838,13 +854,122 @@ pub fn run_cascade_v06<T: Target + Sync>(target: &T, cfg: &V06RunConfig) -> V06R
 /// conditional-Gaussian Schur collapse over metered HVPs when enabled, Pass 3 `log_sum_exp`
 /// scouting metadata) while keeping 100% of evaluations metered through `target`. When
 /// `model_graph` is `None`, falls back seamlessly to Layer-1 black-box `Adaptive-WALNUTS`.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+///
+/// A fully lifted model is sampled on its compiled density
+/// ([`V06RunConfig::enable_compiled_density`]); `target` then only certifies and audits it.
 pub fn run_cascade_v06_with_model<T: Target + Sync>(
     target: &T,
     model_graph: Option<&ModelGraph>,
     cfg: &V06RunConfig,
 ) -> V06RunOutput {
     let clock = Stopwatch::start();
+    let target: &dyn Target = target;
+    let cap = if cfg.max_evals == 0 {
+        u64::MAX
+    } else {
+        cfg.max_evals as u64
+    };
+    // Each check evaluates both densities.
+    let reserve = (CompiledTarget::max_checks(cfg.n_chains.max(1)) as u64).saturating_mul(2);
+    let affordable = v06_gate_affordable(cap, reserve) == 1;
+    let density = model_graph
+        .filter(|mg| cfg.enable_compiled_density && affordable && mg.dim == target.dim())
+        .map(ModelGraph::compile_density);
+    let density = match density {
+        Some(Ok(density)) => density,
+        not_compiled => {
+            let mut out = run_on_target(&target, model_graph, cfg, clock);
+            let diag = &mut out.diagnostics;
+            diag.oracle_evals = diag.total_evals;
+            if let Some(Err(e)) = not_compiled {
+                diag.notes.push(format!("Compiled density not used: {e}"));
+            }
+            return out;
+        }
+    };
+
+    // The configuration for a run after `spent` evaluations; `None` if nothing is left.
+    let remaining_cfg = |spent: u64| -> Option<V06RunConfig> {
+        let max_evals = match (cfg.max_evals, v06_remaining_evals(cap, spent)) {
+            (0, _) => 0,
+            (_, 0) => return None,
+            (_, left) => usize::try_from(left).unwrap_or(usize::MAX),
+        };
+        Some(V06RunConfig {
+            max_evals,
+            ..cfg.clone()
+        })
+    };
+    let mut compiled = CompiledTarget::new(target, density);
+    let mut discarded = None;
+    let rejected = match (compiled.certify(cfg.seed), remaining_cfg(reserve)) {
+        (Ok(()), Some(checked_cfg)) => {
+            let mut out = run_on_target(&compiled, model_graph, &checked_cfg, clock);
+            // Without draws there is nothing to audit or release.
+            let audit = if out.chains.iter().all(Vec::is_empty) {
+                Ok(())
+            } else {
+                compiled.audit(&out.chains, out.diagnostics.whitebox_schur_eliminated > 0)
+            };
+            match audit {
+                Ok(()) => {
+                    let diag = &mut out.diagnostics;
+                    diag.compiled_density_active = true;
+                    diag.oracle_evals = compiled.checks() + compiled.hvp_evals();
+                    diag.total_evals += compiled.check_evals();
+                    diag.max_evals = cfg.max_evals as u64;
+                    diag.total_seconds = clock.elapsed();
+                    if compiled.overruled() > 0 {
+                        diag.notes.push(format!(
+                            "The target's gradient contradicts finite differences of its own \
+                             log-density at {} compared points; the compiled gradient agrees \
+                             with them",
+                            compiled.overruled()
+                        ));
+                    }
+                    return out;
+                }
+                Err(e) => {
+                    discarded = Some(out);
+                    format!("Compiled density discarded after sampling: {e}")
+                }
+            }
+        }
+        (Ok(()), None) => "Compiled density not used: no evaluations left".to_owned(),
+        (Err(e), _) => format!("Compiled density not used: {e}"),
+    };
+    // The lift is wrong somewhere, so the certificates of the graph are not to be trusted either.
+    let sampled = discarded.as_ref().map_or(0, |o| o.diagnostics.total_evals);
+    let spent = sampled + compiled.check_evals();
+    let mut out = match (remaining_cfg(spent), discarded) {
+        (None, Some(mut out)) => {
+            out.chains.clear();
+            out.log_weights = None;
+            out.integral_estimate = None;
+            out.abstained = true;
+            out.abstain_reason = Some(format!("{rejected}; no evaluations left to repeat the run"));
+            out.diagnostics.total_evals = 0;
+            out
+        }
+        // An affordable budget is never used up by certification alone.
+        (left, _) => run_on_target(&target, None, left.as_ref().unwrap_or(cfg), clock),
+    };
+    let diag = &mut out.diagnostics;
+    diag.oracle_evals = diag.total_evals + compiled.checks() + compiled.hvp_evals();
+    diag.total_evals += spent;
+    diag.max_evals = cfg.max_evals as u64;
+    diag.notes.push(rejected);
+    out
+}
+
+/// Run every layer on `target`, timed from `clock`.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn run_on_target<T: Target + Sync>(
+    target: &T,
+    model_graph: Option<&ModelGraph>,
+    cfg: &V06RunConfig,
+    clock: Stopwatch,
+) -> V06RunOutput {
     let d = target.dim();
     let n = cfg.draws_per_chain.max(2);
 
@@ -1487,9 +1612,13 @@ fn maybe_run_integral_estimate<T: Target + Sync>(
             .push("IntegralEstimate skipped: insufficient remaining budget".to_owned());
         return None;
     }
-    match run_integral_estimate(target, &pilot, cfg.output_contract, cfg.seed, ie_budget) {
+    let counter = EvalCounter::new();
+    let counted = Counted::new(target, &counter);
+    let result = run_integral_estimate(&counted, &pilot, cfg.output_contract, cfg.seed, ie_budget);
+    // A failed estimate has used evaluations as well.
+    diag.total_evals = diag.total_evals.saturating_add(counter.total());
+    match result {
         Ok(summary) => {
-            diag.total_evals = diag.total_evals.saturating_add(summary.total_evals);
             diag.notes.push(format!(
                 "IntegralEstimate RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
                 summary.log_z_hat,
@@ -1535,8 +1664,9 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
         return None;
     }
     let orig_dim = pulled.dim();
-    match run_integral_estimate_mapped(
-        pulled,
+    let counter = EvalCounter::new();
+    let result = run_integral_estimate_mapped(
+        &Counted::new(pulled, &counter),
         &pilot,
         cfg.output_contract,
         cfg.seed,
@@ -1547,9 +1677,11 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
             let m2 = z.iter().map(|x| x * x).collect();
             Ok((z, m2))
         },
-    ) {
+    );
+    // A failed estimate has used evaluations as well.
+    diag.total_evals = diag.total_evals.saturating_add(counter.total());
+    match result {
         Ok(summary) => {
-            diag.total_evals = diag.total_evals.saturating_add(summary.total_evals);
             diag.notes.push(format!(
                 "IntegralEstimate (orig-coord) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
                 summary.log_z_hat,
@@ -2147,6 +2279,9 @@ mod tests {
             seed: 11,
             parallel_chains: false,
             output_contract: OutputContract::IndependentBatch,
+            // The fault is injected by call number on the target itself, so the sampler has to
+            // run on it; a compiled density would replace nearly all of those calls.
+            enable_compiled_density: false,
             ..V06RunConfig::default()
         };
         let ib_ok = run_cascade_v06_with_model(&base, Some(&mg), &cfg);
@@ -2265,6 +2400,8 @@ mod tests {
             draws_per_chain: 100,
             seed: 11,
             parallel_chains: false,
+            // Keep Schur on the target; its values are too large to certify a lift.
+            enable_compiled_density: false,
             ..V06RunConfig::default()
         };
         let out = run_cascade_v06_with_model(&HugeQuadraticMeanShift, Some(&mg), &cfg);
@@ -2402,6 +2539,8 @@ mod tests {
                     seed: 11,
                     parallel_chains: false,
                     output_contract: contract,
+                    // Keep Schur on the target; its values are too large to certify a lift.
+                    enable_compiled_density: false,
                     ..V06RunConfig::default()
                 };
                 let out = run_cascade_v06_with_model(&target_core, Some(&mg_core), &cfg);
@@ -2471,6 +2610,9 @@ mod tests {
             seed: 11,
             parallel_chains: false,
             output_contract: OutputContract::IndependentBatch,
+            // The fault is injected by call number on the target itself, so the sampler has to
+            // run on it; a compiled density would replace nearly all of those calls.
+            enable_compiled_density: false,
             ..V06RunConfig::default()
         };
         let baseline_out = run_cascade_v06_with_model(
@@ -2616,6 +2758,31 @@ mod tests {
                 "cap={cap}: diagnostics reported {} evals",
                 out.diagnostics.total_evals
             );
+        }
+    }
+
+    /// The integral estimate gets only what the scout and the v0.5 kernel left over.
+    #[test]
+    fn integral_estimate_after_a_v05_kernel_stays_within_the_budget() {
+        let value = |x: &[f64]| -0.5 * x.iter().map(|x| x * x).sum::<f64>();
+        let target = crate::target::FnTarget::new(4, value, move |x: &[f64], grad: &mut [f64]| {
+            grad.iter_mut().zip(x).for_each(|(g, x)| *g = -x);
+            value(x)
+        });
+        for kernel in [V06Kernel::RowMhmc, V06Kernel::MultiChartBridge] {
+            let counter = EvalCounter::new();
+            let cfg = V06RunConfig {
+                max_evals: 10_000,
+                n_chains: 2,
+                draws_per_chain: 100_000,
+                seed: 5,
+                force_kernel: Some(kernel),
+                output_contract: OutputContract::IntegralEstimate,
+                ..V06RunConfig::default()
+            };
+            let out = run_cascade_v06(&Counted::new(&target, &counter), &cfg);
+            assert!(counter.total() <= 10_000, "{kernel:?}: {}", counter.total());
+            assert_eq!(out.diagnostics.total_evals, counter.total(), "{kernel:?}");
         }
     }
 

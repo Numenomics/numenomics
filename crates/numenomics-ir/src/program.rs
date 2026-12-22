@@ -1,0 +1,1540 @@
+//! Batched straight-line programs: the shared engine of [`CompiledDensity`] and [`ExprBatch`].
+//!
+//! Expressions of a statistical model repeat the same few operations over plates. A
+//! [`Program`] therefore groups equal operations of a hash-consed tape into batches and
+//! orders each batch so that its operands are contiguous ranges or one repeated value wherever
+//! possible ([`Index`]); those run as plain vector loops, and only the rest gathers and
+//! scatters. Matrix operations are single [`ArrayMap`] calls, and stretches with nothing to
+//! batch (recurrences over time) run as a list of scalar [`Step`]s.
+//!
+//! [`CompiledDensity`]: crate::CompiledDensity
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use numenomics_core::vmath::{self, Operand};
+
+use crate::array_map::ArrayMap;
+use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
+use crate::graph::{BinOp, Expr, LocalTape, TNode, UnOp};
+use crate::model_graph::CompiledScalarExpr;
+
+/// Shortest stretch of contiguous or repeated operands that is run as its own batch.
+const MIN_STRETCH: usize = 16;
+/// Groups of fewer equal operations are not worth a batch.
+const MIN_BATCH: usize = 4;
+
+/// Shortest recurrence worth its own operation.
+const MIN_CHAIN: u32 = 16;
+
+/// The interval without information.
+const ANY: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
+/// Positions in the value vector read by consecutive elements of a batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Index {
+    /// `start, start + 1, ...`.
+    Run(usize),
+    /// The same position for every element.
+    Same(usize),
+    /// Anything else.
+    List(Vec<u32>),
+}
+
+impl Index {
+    pub(crate) fn new(ids: &[u32]) -> Self {
+        if ids.windows(2).all(|w| w[1] == w[0] + 1) {
+            Self::Run(ids.first().map_or(0, |&i| i as usize))
+        } else if ids.windows(2).all(|w| w[1] == w[0]) {
+            Self::Same(ids[0] as usize)
+        } else {
+            Self::List(ids.to_vec())
+        }
+    }
+
+    /// The `n` values read; `buf` holds them if they are not contiguous.
+    pub(crate) fn read<'a>(&self, vals: &'a [f64], n: usize, buf: &'a mut Vec<f64>) -> Operand<'a> {
+        match self {
+            Self::Run(s) => Operand::Slice(&vals[*s..*s + n]),
+            Self::Same(i) => Operand::Same(vals[*i]),
+            Self::List(ids) => {
+                buf.clear();
+                buf.extend(ids.iter().map(|&i| vals[i as usize]));
+                Operand::Slice(buf)
+            }
+        }
+    }
+
+    /// The `n` values read, as a slice.
+    pub(crate) fn slice<'a>(&self, vals: &'a [f64], n: usize, buf: &'a mut Vec<f64>) -> &'a [f64] {
+        if let Self::Same(i) = self {
+            buf.clear();
+            buf.resize(n, vals[*i]);
+            return buf;
+        }
+        match self.read(vals, n, buf) {
+            Operand::Slice(s) => s,
+            Operand::Same(_) => unreachable!("handled above"),
+        }
+    }
+
+    /// Transpose of [`Self::read`]: add `g[i] * k[i]` to the position of element `i`.
+    pub(crate) fn scatter_add(&self, adj: &mut [f64], g: &[f64], k: Operand) {
+        match self {
+            Self::Run(s) => vmath::add_product(&mut adj[*s..*s + g.len()], g, k),
+            Self::Same(i) => adj[*i] += vmath::sum_product(g, k),
+            Self::List(ids) => match k {
+                Operand::Slice(k) => {
+                    for ((&i, &g), &k) in ids.iter().zip(g).zip(k) {
+                        adj[i as usize] += g * k;
+                    }
+                }
+                Operand::Same(k) => {
+                    for (&i, &g) in ids.iter().zip(g) {
+                        adj[i as usize] += g * k;
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Consecutive elements whose operand columns each have one [`Index`].
+pub(crate) struct Segment {
+    pub(crate) range: core::ops::Range<usize>,
+    pub(crate) columns: Vec<Index>,
+}
+
+/// Order elements (rows of `columns`) so that long stretches read contiguous or repeated
+/// positions in every column. Returns the permutation and its segments.
+pub(crate) fn arrange(columns: &[Vec<u32>]) -> (Vec<usize>, Vec<Segment>) {
+    let n = columns.first().map_or(0, Vec::len);
+    let identity: Vec<usize> = (0..n).collect();
+    let mut best = (split(columns, &identity), identity.clone());
+    let structured = |s: &[Segment]| -> usize {
+        s.iter()
+            .filter(|s| s.columns.iter().all(|c| !matches!(c, Index::List(_))))
+            .map(|s| s.range.len())
+            .sum()
+    };
+    // Grouping by one column turns the others into runs when it holds a repeated value.
+    for lead in 0..columns.len() {
+        if structured(&best.0) == n {
+            break;
+        }
+        let mut order = identity.clone();
+        order.sort_by_key(|&i| {
+            let rest = columns.iter().map(|c| c[i]);
+            (columns[lead][i], rest.collect::<Vec<u32>>())
+        });
+        let segments = split(columns, &order);
+        if structured(&segments) > structured(&best.0) {
+            best = (segments, order);
+        }
+    }
+    (best.1, best.0)
+}
+
+fn split(columns: &[Vec<u32>], order: &[usize]) -> Vec<Segment> {
+    let n = order.len();
+    let columns: Vec<Vec<u32>> = columns
+        .iter()
+        .map(|c| order.iter().map(|&i| c[i]).collect())
+        .collect();
+    let segment = |range: core::ops::Range<usize>| Segment {
+        columns: columns
+            .iter()
+            .map(|c| Index::new(&c[range.clone()]))
+            .collect(),
+        range,
+    };
+    let mut out = Vec::new();
+    let (mut pending, mut i) = (0, 0);
+    while i < n {
+        // Longest stretch from `i` that is a run or a repeat in every column.
+        let mut end = n;
+        for c in &columns {
+            let step = c.get(i + 1).map_or(0, |b| b.wrapping_sub(c[i]));
+            let len = if step <= 1 {
+                1 + c[i..]
+                    .windows(2)
+                    .take_while(|w| w[1].wrapping_sub(w[0]) == step)
+                    .count()
+            } else {
+                1
+            };
+            end = end.min(i + len);
+        }
+        if end - i >= MIN_STRETCH {
+            if pending < i {
+                out.push(segment(pending..i));
+            }
+            out.push(segment(i..end));
+            pending = end;
+        }
+        i = end;
+    }
+    if pending < n {
+        out.push(segment(pending..n));
+    }
+    out
+}
+
+/// One scalar operation on value positions; `b` is unused by unary ones.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Step {
+    op: OpKind,
+    a: u32,
+    b: u32,
+}
+
+/// Operations whose operands are all computed before the batch starts. Results occupy
+/// `out..out + n` in the value vector.
+#[derive(Clone, Debug, PartialEq)]
+enum Op {
+    Un(UnOp, Index),
+    Bin(BinOp, Index, Index),
+    /// Unrelated operations in order; a step may read the results of earlier ones.
+    Steps(Vec<Step>),
+    Map(Arc<ArrayMap>, Index),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Batch {
+    op: Op,
+    out: usize,
+    n: usize,
+    /// Offset of the intermediate results kept for the reverse pass.
+    aux: usize,
+}
+
+/// Derivatives stored per element by the forward pass.
+const fn n_aux(op: OpKind) -> usize {
+    match op {
+        OpKind::Un(UnOp::Softplus | UnOp::Sigmoid) => 1,
+        OpKind::Bin(BinOp::LogAddExp) => 2,
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum OpKind {
+    Un(UnOp),
+    Bin(BinOp),
+}
+
+/// Buffers of a [`Program`]. After [`Program::forward`], `vals` holds the slots, the constants
+/// and every result.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProgramScratch {
+    pub(crate) vals: Vec<f64>,
+    pub(crate) adj: Vec<f64>,
+    aux: Vec<f64>,
+    pub(crate) ta: Vec<f64>,
+    pub(crate) tb: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Program {
+    n_slots: usize,
+    constants: Vec<f64>,
+    n_vals: usize,
+    n_aux: usize,
+    batches: Vec<Batch>,
+}
+
+impl Program {
+    /// Scalar operations per evaluation.
+    pub(crate) fn operations(&self) -> usize {
+        self.batches.iter().map(|b| b.n).sum()
+    }
+
+    /// Fill `scratch.vals` from the slot values written by `slots`.
+    pub(crate) fn forward(&self, scratch: &mut ProgramScratch, slots: impl FnOnce(&mut [f64])) {
+        self.prepare(scratch);
+        slots(&mut scratch.vals[..self.n_slots]);
+        self.run(scratch);
+    }
+
+    /// Size the buffers and store the constants.
+    pub(crate) fn prepare(&self, scratch: &mut ProgramScratch) {
+        scratch.vals.resize(self.n_vals, 0.0);
+        scratch.aux.resize(self.n_aux, 0.0);
+        scratch.vals[self.n_slots..][..self.constants.len()].copy_from_slice(&self.constants);
+    }
+
+    /// Compute every result from the slots in `scratch.vals`, after [`Self::prepare`].
+    pub(crate) fn run(&self, scratch: &mut ProgramScratch) {
+        let ProgramScratch {
+            vals, aux, ta, tb, ..
+        } = scratch;
+        for batch in &self.batches {
+            let n = batch.n;
+            let (done, rest) = vals.split_at_mut(batch.out);
+            let out = &mut rest[..n];
+            match &batch.op {
+                Op::Un(op, a) => {
+                    let a = a.slice(done, n, ta);
+                    let (x, none) = (Operand::Slice(a), Operand::Same(0.0));
+                    match op {
+                        UnOp::Exp => vmath::exp(a, out),
+                        UnOp::Ln => vmath::ln(a, out),
+                        UnOp::Softplus => {
+                            vmath::softplus(a, out, &mut aux[batch.aux..batch.aux + n]);
+                        }
+                        UnOp::Sigmoid => {
+                            vmath::softplus(a, &mut aux[batch.aux..batch.aux + n], out);
+                        }
+                        UnOp::Neg => vmath::zip_with(|x, _| -x, x, none, out),
+                        UnOp::Square => vmath::zip_with(|x, _| x * x, x, none, out),
+                        UnOp::Sqrt => vmath::zip_with(|x, _| x.sqrt(), x, none, out),
+                        UnOp::Recip => vmath::zip_with(|x, _| 1.0 / x, x, none, out),
+                        _ => {
+                            for (o, a) in out.iter_mut().zip(a) {
+                                *o = apply_un(*op, a);
+                            }
+                        }
+                    }
+                }
+                Op::Bin(BinOp::LogAddExp, a, b) => {
+                    let (a, b) = (a.slice(done, n, ta), b.slice(done, n, tb));
+                    let (da, db) = aux[batch.aux..batch.aux + 2 * n].split_at_mut(n);
+                    vmath::log_add_exp(a, b, out, da, db);
+                }
+                Op::Bin(op, a, b) => {
+                    let (a, b) = (a.read(done, n, ta), b.read(done, n, tb));
+                    match op {
+                        BinOp::Add => vmath::zip_with(|x, y| x + y, a, b, out),
+                        BinOp::Sub => vmath::zip_with(|x, y| x - y, a, b, out),
+                        BinOp::Mul => vmath::zip_with(|x, y| x * y, a, b, out),
+                        BinOp::Div => vmath::zip_with(|x, y| x / y, a, b, out),
+                        BinOp::LogAddExp | BinOp::LogDiffExp => {
+                            vmath::zip_with(|x, y| apply_bin(*op, x, y), a, b, out);
+                        }
+                    }
+                }
+                Op::Steps(steps) => {
+                    for (at, s) in (batch.out..).zip(steps) {
+                        let a = vals[s.a as usize];
+                        vals[at] = match s.op {
+                            OpKind::Un(op) => apply_un(op, &a),
+                            OpKind::Bin(op) => apply_bin(op, a, vals[s.b as usize]),
+                        };
+                    }
+                }
+                Op::Map(map, args) => {
+                    let x = args.slice(done, map.n_in(), ta);
+                    map.forward(x, out, &mut aux[batch.aux..batch.aux + map.n_work()]);
+                }
+            }
+        }
+    }
+
+    /// Zeroed adjoints of every value.
+    pub(crate) fn clear_adjoints(&self, scratch: &mut ProgramScratch) {
+        scratch.adj.clear();
+        scratch.adj.resize(self.n_vals, 0.0);
+    }
+
+    /// Propagate the adjoints back to the slots.
+    pub(crate) fn reverse(&self, scratch: &mut ProgramScratch) {
+        let ProgramScratch {
+            vals,
+            adj,
+            aux,
+            ta,
+            tb,
+        } = scratch;
+        // Constants need no adjoint.
+        let constants = self.n_slots..self.n_slots + self.constants.len();
+        let active = |i: &Index| match i {
+            Index::Run(s) | Index::Same(s) => !constants.contains(s),
+            Index::List(_) => true,
+        };
+        for batch in self.batches.iter().rev() {
+            let n = batch.n;
+            let (done, rest) = adj.split_at_mut(batch.out);
+            let g = &mut rest[..n];
+            let out = &vals[batch.out..batch.out + n];
+            let one = Operand::Same(1.0);
+            match &batch.op {
+                Op::Un(UnOp::Exp, a) => a.scatter_add(done, g, Operand::Slice(out)),
+                Op::Un(UnOp::Softplus, a) => {
+                    a.scatter_add(done, g, Operand::Slice(&aux[batch.aux..batch.aux + n]));
+                }
+                Op::Un(UnOp::Neg, a) => a.scatter_add(done, g, Operand::Same(-1.0)),
+                Op::Un(op, a) => {
+                    let x = a.slice(vals, n, ta);
+                    tb.clear();
+                    // An unused result may sit where the derivative is infinite.
+                    tb.extend(x.iter().zip(out).zip(&*g).map(|((&x, &v), &g)| {
+                        if g == 0.0 {
+                            0.0
+                        } else {
+                            un_derivative(*op, x, v)
+                        }
+                    }));
+                    a.scatter_add(done, g, Operand::Slice(tb));
+                }
+                Op::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) => {
+                    if active(a) {
+                        a.scatter_add(done, g, one);
+                    }
+                    if active(b) {
+                        let sign = if *op == BinOp::Add { 1.0 } else { -1.0 };
+                        b.scatter_add(done, g, Operand::Same(sign));
+                    }
+                }
+                Op::Bin(BinOp::Mul, a, b) => {
+                    if active(a) {
+                        a.scatter_add(done, g, b.read(vals, n, ta));
+                    }
+                    if active(b) {
+                        b.scatter_add(done, g, a.read(vals, n, ta));
+                    }
+                }
+                Op::Bin(BinOp::Div, a, b) => {
+                    // d(x / y) = dx / y - (x / y) dy / y.
+                    let y = b.read(vals, n, ta);
+                    tb.resize(n, 0.0);
+                    vmath::zip_with(|g, y| g / y, Operand::Slice(g), y, tb);
+                    if active(a) {
+                        a.scatter_add(done, tb, one);
+                    }
+                    if active(b) {
+                        for t in tb.iter_mut() {
+                            *t = -*t;
+                        }
+                        b.scatter_add(done, tb, Operand::Slice(out));
+                    }
+                }
+                Op::Bin(BinOp::LogDiffExp, a, b) => {
+                    // d/dx ln(e^x - e^y) = 1 / (1 - e^(y - x)).
+                    tb.resize(n, 0.0);
+                    let mut buf = Vec::new();
+                    let (x, y) = (a.read(vals, n, ta), b.read(vals, n, &mut buf));
+                    vmath::zip_with(|x, y| -1.0 / (y - x).exp_m1(), x, y, tb);
+                    a.scatter_add(done, g, Operand::Slice(tb));
+                    for t in tb.iter_mut() {
+                        *t = 1.0 - *t;
+                    }
+                    b.scatter_add(done, g, Operand::Slice(tb));
+                }
+                Op::Bin(BinOp::LogAddExp, a, b) => {
+                    let (da, db) = aux[batch.aux..batch.aux + 2 * n].split_at(n);
+                    a.scatter_add(done, g, Operand::Slice(da));
+                    b.scatter_add(done, g, Operand::Slice(db));
+                }
+                Op::Steps(steps) => {
+                    for (at, s) in (batch.out..batch.out + n).zip(steps).rev() {
+                        let g = adj[at];
+                        // As above: a zero adjoint must not meet an infinite derivative.
+                        if g == 0.0 {
+                            continue;
+                        }
+                        let a = vals[s.a as usize];
+                        match s.op {
+                            OpKind::Un(op) => {
+                                adj[s.a as usize] += g * un_derivative(op, a, vals[at]);
+                            }
+                            OpKind::Bin(op) => {
+                                let (da, db) = bin_derivatives(op, a, vals[s.b as usize]);
+                                adj[s.a as usize] += g * da;
+                                adj[s.b as usize] += g * db;
+                            }
+                        }
+                    }
+                }
+                Op::Map(map, args) => {
+                    if g.iter().all(|&g| g == 0.0) {
+                        continue;
+                    }
+                    let n_in = map.n_in();
+                    let x = args.slice(vals, n_in, ta);
+                    tb.clear();
+                    tb.resize(n_in, 0.0);
+                    let work = &mut aux[batch.aux..batch.aux + map.n_work()];
+                    map.vjp(x, out, work, g, tb);
+                    args.scatter_add(done, tb, one);
+                }
+            }
+        }
+    }
+}
+
+/// `c + sum_k coef_k z_{atom_k}` with atoms ascending.
+#[derive(Clone, Debug)]
+pub(crate) struct Row {
+    pub(crate) c: f64,
+    pub(crate) terms: Vec<(u32, f64)>,
+}
+
+/// One [`ArrayMap`] applied to earlier nodes. Its outputs are the slots
+/// `first..first + map.n_out()`, numbered after the slots of the program.
+#[derive(Clone, Debug)]
+struct Call {
+    map: Arc<ArrayMap>,
+    args: Vec<u32>,
+    first: usize,
+}
+
+/// Hash-consed tape under construction, simplified as it grows.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProgramBuilder {
+    tape: LocalTape,
+    n_slots: usize,
+    /// Known intervals of the slots; unknown past the end.
+    slot_ranges: Vec<(f64, f64)>,
+    calls: Vec<Call>,
+    /// Intervals of the first nodes; the rest is computed on demand.
+    ranges: Vec<(f64, f64)>,
+}
+
+impl ProgramBuilder {
+    /// A program of `n_slots` inputs, input `i` known to lie in `slot_ranges[i]`.
+    pub(crate) fn new(n_slots: usize, slot_ranges: Vec<(f64, f64)>) -> Self {
+        Self {
+            n_slots,
+            slot_ranges,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn node(&self, id: u32) -> TNode {
+        self.tape.nodes[id as usize]
+    }
+
+    pub(crate) fn as_const(&self, id: u32) -> Option<f64> {
+        match self.node(id) {
+            TNode::Const(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn constant(&mut self, x: f64) -> u32 {
+        self.tape.push_const(x)
+    }
+
+    pub(crate) fn slot(&mut self, s: usize) -> u32 {
+        self.tape.push_expr(&Expr::Slot(s))
+    }
+
+    /// Apply `map`; returns one node per output.
+    pub(crate) fn call(&mut self, map: ArrayMap, args: Vec<u32>) -> Vec<u32> {
+        debug_assert_eq!(args.len(), map.n_in());
+        let n_out = map.n_out();
+        let same = |c: &&Call| c.args == args && *c.map == map;
+        let first = if let Some(c) = self.calls.iter().find(same) {
+            c.first
+        } else {
+            let last = self.calls.last();
+            let first = last.map_or(self.n_slots, |c| c.first + c.map.n_out());
+            self.calls.push(Call {
+                map: Arc::new(map),
+                args,
+                first,
+            });
+            first
+        };
+        (first..first + n_out).map(|s| self.slot(s)).collect()
+    }
+
+    /// Call and output number behind a node, if it is the result of an [`ArrayMap`].
+    pub(crate) fn output_of(&self, id: u32) -> Option<(&ArrayMap, &[u32], usize)> {
+        let TNode::Slot(s) = self.node(id) else {
+            return None;
+        };
+        let c = &self.calls[self.call_index(s)?];
+        Some((&c.map, &c.args, s - c.first))
+    }
+
+    fn call_index(&self, slot: usize) -> Option<usize> {
+        self.calls
+            .partition_point(|c| c.first <= slot)
+            .checked_sub(1)
+    }
+
+    pub(crate) fn un(&mut self, op: UnOp, a: u32) -> u32 {
+        if let Some(x) = self.as_const(a) {
+            return self.constant(apply_un(op, &x));
+        }
+        match (op, self.node(a)) {
+            (UnOp::Neg, TNode::Un(UnOp::Neg, x)) | (UnOp::Ln, TNode::Un(UnOp::Exp, x)) => x,
+            (UnOp::Ln, _) if self.splits_under_ln(a, 4) => self.split_ln(a),
+            (UnOp::Square, TNode::Un(UnOp::Sqrt, x)) if self.range(x).0 >= 0.0 => x,
+            (UnOp::PowI(0), _) => self.constant(1.0),
+            (UnOp::PowI(1), _) => a,
+            (UnOp::PowI(2), _) => self.un(UnOp::Square, a),
+            (UnOp::PowI(-1), _) => self.un(UnOp::Recip, a),
+            // `ln sigmoid(x) = x - softplus(x)` shares its kernel with softplus.
+            (UnOp::LogSigmoid, _) => {
+                let s = self.tape.push_un(UnOp::Softplus, a);
+                self.tape.push_bin(BinOp::Sub, a, s)
+            }
+            _ => self.tape.push_un(op, a),
+        }
+    }
+
+    /// Whether `ln` of this node is a combination of logarithms that are as cheap and more
+    /// likely to be shared: powers, exponentials, and products of those with inputs and
+    /// constants. Every factor must be known to be nonnegative.
+    fn splits_under_ln(&mut self, id: u32, depth: u32) -> bool {
+        match self.node(id) {
+            TNode::Un(UnOp::Sqrt | UnOp::Exp, _) => true,
+            TNode::Un(UnOp::Square | UnOp::PowI(_), x) => self.range(x).0 >= 0.0,
+            TNode::Bin(BinOp::Mul | BinOp::Div, a, b) if depth > 0 => [a, b].into_iter().all(|x| {
+                let input = matches!(self.node(x), TNode::Const(_) | TNode::Slot(_));
+                self.range(x).0 >= 0.0 && (input || self.splits_under_ln(x, depth - 1))
+            }),
+            _ => false,
+        }
+    }
+
+    /// `ln` of a node accepted by [`Self::splits_under_ln`].
+    fn split_ln(&mut self, id: u32) -> u32 {
+        let (k, x) = match self.node(id) {
+            TNode::Un(UnOp::Sqrt, x) => (0.5, x),
+            TNode::Un(UnOp::Square, x) => (2.0, x),
+            TNode::Un(UnOp::PowI(k), x) => (f64::from(k), x),
+            TNode::Bin(op, a, b) => {
+                let (a, b) = (self.un(UnOp::Ln, a), self.un(UnOp::Ln, b));
+                let combine = if op == BinOp::Mul {
+                    BinOp::Add
+                } else {
+                    BinOp::Sub
+                };
+                return self.bin(combine, a, b);
+            }
+            node => unreachable!("{node:?} does not split"),
+        };
+        let (k, l) = (self.constant(k), self.un(UnOp::Ln, x));
+        self.bin(BinOp::Mul, k, l)
+    }
+
+    #[allow(clippy::float_cmp)] // Exact algebraic identities.
+    pub(crate) fn bin(&mut self, op: BinOp, a: u32, b: u32) -> u32 {
+        // One order for commuting operands (constants last) finds more equal operations and
+        // makes the operands of a batch more regular.
+        let key = |id: u32| (self.as_const(id).is_some(), id);
+        let swap = matches!(op, BinOp::Add | BinOp::Mul) && key(a) > key(b);
+        let (a, b) = if swap { (b, a) } else { (a, b) };
+        match (op, self.as_const(a), self.as_const(b)) {
+            (_, Some(x), Some(y)) => self.constant(apply_bin(op, x, y)),
+            (BinOp::Add | BinOp::Sub, _, Some(0.0)) | (BinOp::Mul | BinOp::Div, _, Some(1.0)) => a,
+            _ => self.tape.push_bin(op, a, b),
+        }
+    }
+
+    /// Expression standing for a node, understood by [`Self::expr`]. Using it in place of the
+    /// expression the node was built from keeps expressions small however long the
+    /// computation gets.
+    pub(crate) fn handle(&self, id: u32) -> Expr {
+        match self.node(id) {
+            TNode::Const(x) => Expr::Const(x),
+            TNode::Slot(s) if s < self.n_slots => Expr::Slot(s),
+            _ => Expr::Slot(self.n_slots + id as usize),
+        }
+    }
+
+    /// Node behind slot `s` of an expression: an input, or a node named by [`Self::handle`].
+    fn resolve(&mut self, s: usize) -> u32 {
+        match s.checked_sub(self.n_slots) {
+            None => self.slot(s),
+            Some(id) => node_id(id),
+        }
+    }
+
+    /// Append an expression.
+    ///
+    /// # Errors
+    /// Returns the reason if the expression has an unbound hole.
+    pub(crate) fn expr(&mut self, e: &Expr) -> Result<u32, String> {
+        if let Some(id) = self.shallow(e, 6) {
+            return Ok(id);
+        }
+        let mut tape = LocalTape::new();
+        let root = tape.push_expr(e);
+        Ok(self.import(&tape)?[root as usize])
+    }
+
+    /// Append an expression of limited depth without the bookkeeping for shared parts.
+    fn shallow(&mut self, e: &Expr, depth: u32) -> Option<u32> {
+        match e {
+            Expr::Const(x) => Some(self.constant(*x)),
+            Expr::Slot(s) => Some(self.resolve(*s)),
+            Expr::Un(op, a) if depth > 0 => {
+                let a = self.shallow(a, depth - 1)?;
+                Some(self.un(*op, a))
+            }
+            Expr::Bin(op, a, b) if depth > 0 => {
+                let a = self.shallow(a, depth - 1)?;
+                let b = self.shallow(b, depth - 1)?;
+                Some(self.bin(*op, a, b))
+            }
+            _ => None,
+        }
+    }
+
+    /// Interval containing the node's value whenever it is not NaN. Rounding is monotone, so
+    /// the endpoints computed for `+ - * /` and `sqrt` bound the rounded results as well.
+    pub(crate) fn range(&mut self, id: u32) -> (f64, f64) {
+        while self.ranges.len() <= id as usize {
+            let (lo, hi) = self.node_range(self.tape.nodes[self.ranges.len()]);
+            let known = !(lo.is_nan() || hi.is_nan());
+            self.ranges.push(if known { (lo, hi) } else { ANY });
+        }
+        self.ranges[id as usize]
+    }
+
+    /// Interval of a node from those of its operands.
+    fn node_range(&self, node: TNode) -> (f64, f64) {
+        const NONNEGATIVE: (f64, f64) = (0.0, f64::INFINITY);
+        let at = |id: u32| self.ranges[id as usize];
+        match node {
+            TNode::Const(x) => (x, x),
+            TNode::Hole => ANY,
+            TNode::Slot(s) => match self.call_index(s) {
+                Some(c) => self.calls[c].map.range(s - self.calls[c].first),
+                None => self.slot_ranges.get(s).copied().unwrap_or(ANY),
+            },
+            TNode::Un(op, a) => {
+                let (lo, hi) = at(a);
+                match op {
+                    UnOp::Neg => (-hi, -lo),
+                    UnOp::Sqrt => (lo.max(0.0).sqrt(), hi.sqrt()),
+                    UnOp::Square | UnOp::Abs if lo >= 0.0 => (apply_un(op, &lo), apply_un(op, &hi)),
+                    UnOp::Square | UnOp::Abs | UnOp::Exp | UnOp::Softplus => NONNEGATIVE,
+                    UnOp::Sigmoid => (0.0, 1.0),
+                    UnOp::PowI(k) if k > 0 && lo >= 0.0 && hi <= 1.0 => (0.0, 1.0),
+                    UnOp::PowI(_) | UnOp::Recip | UnOp::Ln1p if lo >= 0.0 => NONNEGATIVE,
+                    UnOp::Sin | UnOp::Cos => (-1.0, 1.0),
+                    _ => ANY,
+                }
+            }
+            TNode::Bin(op, a, b) => {
+                let ((al, ah), (bl, bh)) = (at(a), at(b));
+                match op {
+                    BinOp::Add => (al + bl, ah + bh),
+                    BinOp::Sub => (al - bh, ah - bl),
+                    BinOp::Mul => {
+                        // `0 * inf` is only reached at the closed end of an interval.
+                        let mul = |x: f64, y: f64| if x == 0.0 || y == 0.0 { 0.0 } else { x * y };
+                        let p = [mul(al, bl), mul(al, bh), mul(ah, bl), mul(ah, bh)];
+                        let min = p.iter().copied().fold(f64::INFINITY, f64::min);
+                        (min, p.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+                    }
+                    BinOp::Div if al >= 0.0 && bl >= 0.0 => NONNEGATIVE,
+                    _ => ANY,
+                }
+            }
+        }
+    }
+
+    /// Nodes for the derivatives of `root` with respect to the nodes `wrt`; `None` where the
+    /// derivative is identically zero.
+    ///
+    /// # Errors
+    /// Names the operation without a symbolic derivative.
+    pub(crate) fn gradient(&mut self, root: u32, wrt: &[u32]) -> Result<Vec<Option<u32>>, String> {
+        let mut pending = BTreeMap::from([(root, self.constant(1.0))]);
+        let mut out = vec![None; wrt.len()];
+        // Operands precede their node, so the largest pending adjoint is complete.
+        while let Some((id, g)) = pending.pop_last() {
+            if let Some(i) = wrt.iter().position(|&w| w == id) {
+                out[i] = Some(g);
+                continue;
+            }
+            let mut parts: Vec<(u32, u32)> = Vec::with_capacity(2);
+            match self.node(id) {
+                TNode::Const(_) | TNode::Slot(_) | TNode::Hole => {}
+                TNode::Un(op, x) => {
+                    let one = self.constant(1.0);
+                    let d = match op {
+                        UnOp::Neg => self.constant(-1.0),
+                        UnOp::Exp => id,
+                        UnOp::Ln => self.un(UnOp::Recip, x),
+                        UnOp::Sqrt => {
+                            let half = self.constant(0.5);
+                            self.bin(BinOp::Div, half, id)
+                        }
+                        UnOp::Square => self.bin(BinOp::Add, x, x),
+                        UnOp::Recip => {
+                            let sq = self.un(UnOp::Square, id);
+                            self.un(UnOp::Neg, sq)
+                        }
+                        UnOp::PowI(k) => {
+                            let (k, p) =
+                                (self.constant(f64::from(k)), self.un(UnOp::PowI(k - 1), x));
+                            self.bin(BinOp::Mul, k, p)
+                        }
+                        UnOp::Sin => self.un(UnOp::Cos, x),
+                        UnOp::Cos => {
+                            let s = self.un(UnOp::Sin, x);
+                            self.un(UnOp::Neg, s)
+                        }
+                        UnOp::Ln1p => {
+                            let y = self.bin(BinOp::Add, one, x);
+                            self.un(UnOp::Recip, y)
+                        }
+                        UnOp::Expm1 => self.bin(BinOp::Add, id, one),
+                        UnOp::Softplus => self.un(UnOp::Sigmoid, x),
+                        UnOp::Sigmoid => {
+                            let q = self.bin(BinOp::Sub, one, id);
+                            self.bin(BinOp::Mul, id, q)
+                        }
+                        op => return Err(format!("no symbolic derivative of {op:?}")),
+                    };
+                    parts.push((x, self.bin(BinOp::Mul, g, d)));
+                }
+                TNode::Bin(op, a, b) => match op {
+                    BinOp::Add => parts.extend([(a, g), (b, g)]),
+                    BinOp::Sub => parts.extend([(a, g), (b, self.un(UnOp::Neg, g))]),
+                    BinOp::Mul => {
+                        parts.push((a, self.bin(BinOp::Mul, g, b)));
+                        parts.push((b, self.bin(BinOp::Mul, g, a)));
+                    }
+                    BinOp::Div => {
+                        let ga = self.bin(BinOp::Div, g, b);
+                        let gv = self.bin(BinOp::Mul, ga, id);
+                        parts.extend([(a, ga), (b, self.un(UnOp::Neg, gv))]);
+                    }
+                    op => return Err(format!("no symbolic derivative of {op:?}")),
+                },
+            }
+            for (x, d) in parts {
+                let sum = match pending.get(&x) {
+                    Some(&s) => self.bin(BinOp::Add, s, d),
+                    None => d,
+                };
+                pending.insert(x, sum);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Rewrite `sum_k coef_k node_k` as a constant plus coefficients of nodes that are not
+    /// themselves linear combinations.
+    pub(crate) fn linearize(&self, seeds: &[(u32, f64)]) -> Row {
+        let mut work: BTreeMap<u32, f64> = BTreeMap::new();
+        let mut row = Row {
+            c: 0.0,
+            terms: Vec::new(),
+        };
+        for &(id, k) in seeds {
+            *work.entry(id).or_default() += k;
+        }
+        // Operands precede their node, so the largest pending id has its final coefficient.
+        while let Some((id, k)) = work.pop_last() {
+            if k == 0.0 {
+                continue;
+            }
+            let mut add = |id: u32, k: f64| *work.entry(id).or_default() += k;
+            match self.node(id) {
+                TNode::Const(x) => row.c += k * x,
+                TNode::Un(UnOp::Neg, a) => add(a, -k),
+                TNode::Bin(BinOp::Add, a, b) => {
+                    add(a, k);
+                    add(b, k);
+                }
+                TNode::Bin(BinOp::Sub, a, b) => {
+                    add(a, k);
+                    add(b, -k);
+                }
+                TNode::Bin(BinOp::Mul, a, b) if self.as_const(a).is_some() => {
+                    add(b, k * self.as_const(a).unwrap_or_default());
+                }
+                TNode::Bin(BinOp::Mul, a, b) if self.as_const(b).is_some() => {
+                    add(a, k * self.as_const(b).unwrap_or_default());
+                }
+                TNode::Bin(BinOp::Div, a, b) if self.as_const(b).is_some() => {
+                    add(a, k / self.as_const(b).unwrap_or_default());
+                }
+                _ => row.terms.push((id, k)),
+            }
+        }
+        row.terms.reverse();
+        row
+    }
+
+    /// Node computing `row`.
+    pub(crate) fn materialize(&mut self, row: &Row) -> u32 {
+        let mut acc = self.constant(row.c);
+        for &(id, k) in &row.terms {
+            let k = self.constant(k);
+            let t = self.bin(BinOp::Mul, k, id);
+            acc = self.bin(BinOp::Add, acc, t);
+        }
+        acc
+    }
+
+    /// Append another tape; returns the node of each of its nodes.
+    pub(crate) fn import(&mut self, tape: &LocalTape) -> Result<Vec<u32>, String> {
+        let mut map: Vec<u32> = Vec::with_capacity(tape.nodes.len());
+        for n in &tape.nodes {
+            let id = match *n {
+                TNode::Const(x) => self.constant(x),
+                TNode::Slot(s) => self.resolve(s),
+                TNode::Hole => return Err("unbound hole".into()),
+                TNode::Un(op, a) => self.un(op, map[a as usize]),
+                TNode::Bin(op, a, b) => self.bin(op, map[a as usize], map[b as usize]),
+            };
+            map.push(id);
+        }
+        Ok(map)
+    }
+
+    /// Lay out everything `roots` depend on. Returns the program and the value position of
+    /// each node (`u32::MAX` for unused ones).
+    pub(crate) fn finish(mut self, roots: &[u32]) -> (Program, Vec<u32>) {
+        let n = self.tape.nodes.len();
+        let replaced = self.fuse_recurrences();
+        if replaced.is_empty() {
+            return self.lay_out(roots);
+        }
+        let (fused, new_id) = self.substituted(roots, &replaced);
+        let new_roots: Vec<u32> = roots.iter().map(|&r| new_id[r as usize]).collect();
+        let (program, position) = fused.lay_out(&new_roots);
+        let old_position = |&id: &u32| position.get(id as usize).copied().unwrap_or(u32::MAX);
+        (program, new_id[..n].iter().map(old_position).collect())
+    }
+
+    /// Operands of a node.
+    fn operands(&self, node: TNode) -> &[u32] {
+        match node {
+            TNode::Slot(s) => self.call_index(s).map_or(&[], |c| &self.calls[c].args),
+            _ => &[],
+        }
+    }
+
+    /// Find chains `x_t = a_t + b x_(t-1)`, which offer nothing to batch, and compute each by
+    /// one [`ArrayMap::Recurrence`]. Returns the replacement of each `x_t`, `t >= 1`.
+    fn fuse_recurrences(&mut self) -> HashMap<u32, u32> {
+        let n = node_id(self.tape.nodes.len());
+        let mut depth: Vec<u32> = Vec::with_capacity(n as usize);
+        for &node in &self.tape.nodes {
+            let below = |id: u32| depth[id as usize];
+            let d = match node {
+                TNode::Un(_, a) => 1 + below(a),
+                TNode::Bin(_, a, b) => 1 + below(a).max(below(b)),
+                _ => self
+                    .operands(node)
+                    .iter()
+                    .map(|&a| 1 + below(a))
+                    .max()
+                    .unwrap_or(0),
+            };
+            depth.push(d);
+        }
+        let mut replaced = HashMap::new();
+        if depth.iter().all(|&d| d < 2 * MIN_CHAIN) {
+            return replaced;
+        }
+        // Link `x -> (previous x, b, k, a)` for `x = a + k b (previous x)`. Only values that
+        // are multiplied themselves can continue a chain.
+        let mut links: BTreeMap<u32, Link> = BTreeMap::new();
+        for id in 0..n {
+            let TNode::Bin(BinOp::Mul, p, q) = self.node(id) else {
+                continue;
+            };
+            for (b, x) in [(p, q), (q, p)] {
+                if depth[x as usize] > 1
+                    && !links.contains_key(&x)
+                    && let Some(link) = self.recurrence_step(x, b)
+                {
+                    links.insert(x, link);
+                }
+            }
+        }
+        // Follow every chain from its last element back.
+        while let Some((&end, _)) = links.last_key_value() {
+            let mut chain: Vec<(u32, Link)> = Vec::new();
+            let mut x = end;
+            while let Some(link) = links.remove(&x) {
+                if let Some((_, l)) = chain.last()
+                    && (l.b, l.k.to_bits()) != (link.b, link.k.to_bits())
+                {
+                    links.insert(x, link);
+                    break;
+                }
+                let previous = link.previous;
+                chain.push((x, link));
+                x = previous;
+            }
+            chain.reverse();
+            if chain.len() < MIN_CHAIN as usize || self.feeds_back(&chain) {
+                continue;
+            }
+            let Link { b, k, .. } = chain[0].1;
+            let mut args = vec![
+                x,
+                self.materialize(&Row {
+                    c: 0.0,
+                    terms: vec![(b, k)],
+                }),
+            ];
+            let rows = chain.iter().map(|(_, l)| self.materialize(&l.rest));
+            args.extend(rows.collect::<Vec<u32>>());
+            let out = self.call(ArrayMap::Recurrence { n: chain.len() }, args);
+            replaced.extend(chain.iter().map(|&(x, _)| x).zip(out));
+        }
+        replaced
+    }
+
+    /// Write `x = rest + k b previous` if that is its form.
+    fn recurrence_step(&self, x: u32, b: u32) -> Option<Link> {
+        let mut rest = self.linearize(&[(x, 1.0)]);
+        let previous = |&(id, _): &(u32, f64)| match self.node(id) {
+            TNode::Bin(BinOp::Mul, p, q) if p == b => Some(q),
+            TNode::Bin(BinOp::Mul, p, q) if q == b => Some(p),
+            _ => None,
+        };
+        let i = rest.terms.iter().position(|t| previous(t).is_some())?;
+        let term = rest.terms.remove(i);
+        Some(Link {
+            previous: previous(&term)?,
+            b,
+            k: term.1,
+            rest,
+        })
+    }
+
+    /// Whether some `a_t` or `b` depends on an `x_t` of the chain.
+    fn feeds_back(&self, chain: &[(u32, Link)]) -> bool {
+        let first = chain[0].0 as usize;
+        let last = chain[chain.len() - 1].0 as usize;
+        let mut depends = vec![false; last + 1 - first];
+        for (x, _) in chain {
+            depends[*x as usize - first] = true;
+        }
+        let at = |depends: &[bool], id: u32| {
+            (id as usize)
+                .checked_sub(first)
+                .is_some_and(|i| depends.get(i).copied().unwrap_or(false))
+        };
+        for i in first..=last {
+            let node = self.tape.nodes[i];
+            let hit = match node {
+                TNode::Un(_, a) => at(&depends, a),
+                TNode::Bin(_, a, b) => at(&depends, a) || at(&depends, b),
+                _ => self.operands(node).iter().any(|&a| at(&depends, a)),
+            };
+            depends[i - first] |= hit;
+        }
+        chain
+            .iter()
+            .any(|(_, l)| at(&depends, l.b) || l.rest.terms.iter().any(|&(id, _)| at(&depends, id)))
+    }
+
+    /// Rebuild everything `roots` depend on with some nodes replaced by later ones. Returns
+    /// the new program and the new id of each node (`u32::MAX` for unused ones).
+    fn substituted(&self, roots: &[u32], replaced: &HashMap<u32, u32>) -> (Self, Vec<u32>) {
+        let mut out = Self::new(self.n_slots, self.slot_ranges.clone());
+        let mut new_id = vec![u32::MAX; self.tape.nodes.len()];
+        let mut outputs: Vec<Vec<u32>> = vec![Vec::new(); self.calls.len()];
+        let mut stack: Vec<u32> = roots.iter().rev().copied().collect();
+        while let Some(&id) = stack.last() {
+            if new_id[id as usize] != u32::MAX {
+                stack.pop();
+                continue;
+            }
+            let waiting = stack.len();
+            let node = self.node(id);
+            let mut need = |dep: u32| {
+                if new_id[dep as usize] == u32::MAX {
+                    stack.push(dep);
+                }
+            };
+            if let Some(&other) = replaced.get(&id) {
+                need(other);
+            } else {
+                match node {
+                    TNode::Un(_, a) => need(a),
+                    TNode::Bin(_, a, b) => [a, b].into_iter().for_each(need),
+                    _ => self.operands(node).iter().copied().for_each(need),
+                }
+            }
+            if stack.len() > waiting {
+                continue;
+            }
+            stack.pop();
+            let at = |id: u32| new_id[id as usize];
+            let new = if let Some(&other) = replaced.get(&id) {
+                at(other)
+            } else {
+                match node {
+                    TNode::Const(x) => out.constant(x),
+                    TNode::Un(op, a) => out.tape.push_un(op, at(a)),
+                    TNode::Bin(op, a, b) => out.tape.push_bin(op, at(a), at(b)),
+                    TNode::Hole => unreachable!("holes are refused on import"),
+                    TNode::Slot(s) => match self.call_index(s) {
+                        None => out.slot(s),
+                        Some(c) => {
+                            let Call { map, args, first } = &self.calls[c];
+                            if outputs[c].is_empty() {
+                                let args = args.iter().map(|&a| at(a)).collect();
+                                outputs[c] = out.call((**map).clone(), args);
+                            }
+                            outputs[c][s - first]
+                        }
+                    },
+                }
+            };
+            new_id[id as usize] = new;
+        }
+        (out, new_id)
+    }
+
+    fn lay_out(&self, roots: &[u32]) -> (Program, Vec<u32>) {
+        let n_slots = self.n_slots;
+        let nodes = &self.tape.nodes;
+        let mut needed = vec![false; nodes.len()];
+        for &r in roots {
+            needed[r as usize] = true;
+        }
+        for i in (0..nodes.len()).rev() {
+            if needed[i] {
+                match nodes[i] {
+                    TNode::Un(_, a) => needed[a as usize] = true,
+                    TNode::Bin(_, a, b) => {
+                        needed[a as usize] = true;
+                        needed[b as usize] = true;
+                    }
+                    TNode::Slot(s) => {
+                        for &a in self.call_index(s).iter().flat_map(|&c| &self.calls[c].args) {
+                            needed[a as usize] = true;
+                        }
+                    }
+                    TNode::Const(_) | TNode::Hole => {}
+                }
+            }
+        }
+        let mut position = vec![u32::MAX; nodes.len()];
+        let mut level = vec![0_u32; nodes.len()];
+        // Groups in execution order: every operand has a smaller level.
+        let mut groups: Vec<(u32, GroupKind, Vec<u32>)> = Vec::new();
+        let mut group_of: HashMap<(u32, GroupKind), usize> = HashMap::new();
+        for (i, n) in nodes.iter().enumerate().filter(|&(i, _)| needed[i]) {
+            let after =
+                |args: &[u32]| 1 + args.iter().map(|&a| level[a as usize]).max().unwrap_or(0);
+            let (kind, lv) = match *n {
+                TNode::Slot(s) => match self.call_index(s) {
+                    None => {
+                        position[i] = node_id(s);
+                        continue;
+                    }
+                    Some(c) => (GroupKind::Call(c), after(&self.calls[c].args)),
+                },
+                TNode::Const(_) => continue,
+                TNode::Hole => unreachable!("holes are refused on import"),
+                TNode::Un(op, a) => (GroupKind::Scalar(OpKind::Un(op)), after(&[a])),
+                TNode::Bin(op, a, b) => (GroupKind::Scalar(OpKind::Bin(op)), after(&[a, b])),
+            };
+            level[i] = lv;
+            let g = *group_of.entry((lv, kind)).or_insert_with(|| {
+                groups.push((lv, kind, Vec::new()));
+                groups.len() - 1
+            });
+            groups[g].2.push(node_id(i));
+        }
+        groups.sort_by_key(|g| g.0);
+        // One operand of every member of a scalar group.
+        let operand = |ids: &[u32], second: bool| -> Vec<u32> {
+            let of = |&id: &u32| match nodes[id as usize] {
+                TNode::Bin(_, _, b) if second => b,
+                TNode::Un(_, a) | TNode::Bin(_, a, _) => a,
+                _ => unreachable!("only operations are grouped"),
+            };
+            ids.iter().map(of).collect()
+        };
+        // Constants come before every result. The different constants a batch reads as one
+        // operand get copies in that order, so that they are contiguous; all others share one.
+        let mut constants: Vec<f64> = Vec::new();
+        let mut constant_runs: HashMap<(usize, bool), usize> = HashMap::new();
+        for (g, (_, kind, ids)) in groups.iter().enumerate() {
+            if !matches!(kind, GroupKind::Scalar(_)) || ids.len() < MIN_BATCH {
+                continue;
+            }
+            for second in [false, true] {
+                let mut ids = operand(ids, second);
+                ids.retain(|&id| self.as_const(id).is_some());
+                if ids.iter().any(|&id| id != ids[0]) {
+                    constant_runs.insert((g, second), n_slots + constants.len());
+                    constants.extend(ids.into_iter().filter_map(|id| self.as_const(id)));
+                }
+            }
+        }
+        for (i, n) in nodes.iter().enumerate().filter(|&(i, _)| needed[i]) {
+            if let TNode::Const(x) = n {
+                position[i] = node_id(n_slots + constants.len());
+                constants.push(*x);
+            }
+        }
+        let mut program = Program {
+            n_slots,
+            n_vals: n_slots + constants.len(),
+            constants,
+            n_aux: 0,
+            batches: Vec::with_capacity(groups.len()),
+        };
+        for (g, (_, kind, ids)) in groups.into_iter().enumerate() {
+            match kind {
+                GroupKind::Call(c) => {
+                    let Call { map, args, first } = &self.calls[c];
+                    for &id in &ids {
+                        if let TNode::Slot(s) = nodes[id as usize] {
+                            position[id as usize] = node_id(program.n_vals + s - first);
+                        }
+                    }
+                    let args: Vec<u32> = args.iter().map(|&a| position[a as usize]).collect();
+                    let op = Op::Map(Arc::clone(map), Index::new(&args));
+                    program.push(op, map.n_out(), map.n_work());
+                }
+                GroupKind::Scalar(op) if ids.len() < MIN_BATCH => {
+                    for id in ids {
+                        let (a, b) = match nodes[id as usize] {
+                            TNode::Bin(_, a, b) => (a, b),
+                            TNode::Un(_, a) => (a, a),
+                            _ => unreachable!("only operations are grouped"),
+                        };
+                        position[id as usize] = node_id(program.n_vals);
+                        let (a, b) = (position[a as usize], position[b as usize]);
+                        program.push_step(Step { op, a, b });
+                    }
+                }
+                GroupKind::Scalar(op) => {
+                    let column = |second: bool| -> Vec<u32> {
+                        let mut run = constant_runs.get(&(g, second)).map(|&r| r..);
+                        let at = |id: u32| match (&mut run, self.as_const(id)) {
+                            (Some(run), Some(_)) => run.next().map_or(u32::MAX, node_id),
+                            _ => position[id as usize],
+                        };
+                        operand(&ids, second).into_iter().map(at).collect()
+                    };
+                    let columns = match op {
+                        OpKind::Un(_) => vec![column(false)],
+                        OpKind::Bin(_) => vec![column(false), column(true)],
+                    };
+                    let (order, segments) = arrange(&columns);
+                    for (k, &i) in order.iter().enumerate() {
+                        position[ids[i] as usize] = node_id(program.n_vals + k);
+                    }
+                    for s in segments {
+                        let n = s.range.len();
+                        let mut columns = s.columns.into_iter();
+                        let mut next = || columns.next().expect("one index per operand");
+                        let batch = match op {
+                            OpKind::Un(op) => Op::Un(op, next()),
+                            OpKind::Bin(op) => Op::Bin(op, next(), next()),
+                        };
+                        program.push(batch, n, n * n_aux(op));
+                    }
+                }
+            }
+        }
+        (program, position)
+    }
+}
+
+/// `x = rest + k b previous`.
+#[derive(Clone, Debug)]
+struct Link {
+    previous: u32,
+    b: u32,
+    k: f64,
+    rest: Row,
+}
+
+/// What a group of nodes on one level becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GroupKind {
+    Scalar(OpKind),
+    Call(usize),
+}
+
+impl Program {
+    fn push(&mut self, op: Op, n: usize, n_aux: usize) {
+        self.batches.push(Batch {
+            op,
+            out: self.n_vals,
+            n,
+            aux: self.n_aux,
+        });
+        self.n_vals += n;
+        self.n_aux += n_aux;
+    }
+
+    /// Append one scalar operation, to the last batch if that is a list of steps.
+    fn push_step(&mut self, step: Step) {
+        if let Some(Batch {
+            op: Op::Steps(steps),
+            n,
+            ..
+        }) = self.batches.last_mut()
+        {
+            steps.push(step);
+            *n += 1;
+            self.n_vals += 1;
+        } else {
+            self.push(Op::Steps(vec![step]), 1, 0);
+        }
+    }
+}
+
+pub(crate) fn node_id(i: usize) -> u32 {
+    u32::try_from(i).expect("more than u32::MAX nodes")
+}
+
+/// Many scalar expressions of the same coordinates, evaluated and differentiated together.
+#[derive(Clone, Debug)]
+pub struct ExprBatch {
+    program: Program,
+    outputs: Index,
+    n: usize,
+}
+
+/// Reusable buffers of [`ExprBatch`].
+#[derive(Clone, Debug, Default)]
+pub struct ExprBatchScratch(ProgramScratch);
+
+impl ExprBatch {
+    /// Compile `exprs` over `dim` coordinates.
+    ///
+    /// # Errors
+    /// Returns the reason if an expression has an unbound hole.
+    pub fn compile<'a>(
+        exprs: impl IntoIterator<Item = &'a CompiledScalarExpr>,
+        dim: usize,
+    ) -> Result<Self, String> {
+        let mut b = ProgramBuilder::new(dim, Vec::new());
+        let roots = exprs
+            .into_iter()
+            .map(|e| Ok(b.import(&e.tape)?[e.root as usize]))
+            .collect::<Result<Vec<u32>, String>>()?;
+        let (program, position) = b.finish(&roots);
+        let outputs: Vec<u32> = roots.iter().map(|&r| position[r as usize]).collect();
+        Ok(Self {
+            program,
+            outputs: Index::new(&outputs),
+            n: outputs.len(),
+        })
+    }
+
+    /// Write the value of every expression at `u` to `out`.
+    ///
+    /// # Panics
+    /// Panics if `u` or `out` do not have the compiled length.
+    pub fn eval(&self, u: &[f64], out: &mut [f64], scratch: &mut ExprBatchScratch) {
+        let sc = &mut scratch.0;
+        self.program.forward(sc, |slots| slots.copy_from_slice(u));
+        out.copy_from_slice(self.outputs.slice(&sc.vals, self.n, &mut sc.ta));
+    }
+
+    /// Add `sum_i seeds[i] * d expr_i / du` to `grad`, at the point of the last [`Self::eval`]
+    /// with this `scratch`.
+    ///
+    /// # Panics
+    /// Panics if `seeds` or `grad` do not have the compiled length.
+    pub fn accumulate_vjp(&self, seeds: &[f64], grad: &mut [f64], scratch: &mut ExprBatchScratch) {
+        assert_eq!((seeds.len(), grad.len()), (self.n, self.program.n_slots));
+        let sc = &mut scratch.0;
+        self.program.clear_adjoints(sc);
+        self.outputs
+            .scatter_add(&mut sc.adj, seeds, Operand::Same(1.0));
+        self.program.reverse(sc);
+        for (g, a) in grad.iter_mut().zip(&sc.adj) {
+            *g += a;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use numenomics_core::rng::{PhaseDomain, Substream};
+
+    use super::*;
+
+    const UNIT: (f64, f64) = (0.0, 1.0);
+
+    /// Values of `roots` at `x`, and the gradient of their sum by the reverse pass.
+    fn run(b: &ProgramBuilder, roots: &[u32], x: &[f64]) -> (Program, Vec<f64>, Vec<f64>) {
+        let (program, position) = b.clone().finish(roots);
+        let mut sc = ProgramScratch::default();
+        program.forward(&mut sc, |slots| slots.copy_from_slice(x));
+        let at: Vec<usize> = roots
+            .iter()
+            .map(|&r| position[r as usize] as usize)
+            .collect();
+        let values = at.iter().map(|&p| sc.vals[p]).collect();
+        program.clear_adjoints(&mut sc);
+        for &p in &at {
+            sc.adj[p] += 1.0;
+        }
+        program.reverse(&mut sc);
+        let gradient = sc.adj[..x.len()].to_vec();
+        (program, values, gradient)
+    }
+
+    fn assert_close(got: &[f64], want: &[f64], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}");
+        let top = want.iter().fold(1.0_f64, |m, w| m.max(w.abs()));
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!((g - w).abs() <= 1e-11 * top, "{what}[{i}]: {g} vs {w}");
+        }
+    }
+
+    fn recurrences(p: &Program) -> usize {
+        let fused = |b: &&Batch| matches!(&b.op, Op::Map(m, _) if matches!(**m, ArrayMap::Recurrence { .. }));
+        p.batches.iter().filter(fused).count()
+    }
+
+    #[test]
+    fn random_programs_match_direct_evaluation_and_the_symbolic_gradient() {
+        let mut rng = Substream::new(7, PhaseDomain::Production, 0, 0);
+        let mut below = |n: usize| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let k = (rng.uniform_f64() * n as f64) as usize;
+            k.min(n - 1)
+        };
+        for round in 0..40 {
+            let n_slots = 3 + below(20);
+            let x: Vec<f64> = (0..n_slots).map(|i| (1.0 + i as f64).sin()).collect();
+            let at = |s: usize| x[s];
+            let mut pool: Vec<Expr> = (0..n_slots).map(Expr::Slot).collect();
+            pool.extend((0..6).map(|k| Expr::c(0.5 * f64::from(k) - 1.0)));
+            // Plates of one formula, so that there is something to batch.
+            for _ in 0..12 {
+                let formula = below(9);
+                let (i, j, stride) = (below(pool.len()), below(pool.len()), below(3));
+                let old = pool.clone();
+                for k in 0..=below(30) {
+                    let a = old[(i + k * stride) % old.len()].clone();
+                    let b = old[(j + k) % old.len()].clone();
+                    pool.push(match formula {
+                        0 => a + b,
+                        1 => a - b,
+                        2 => a.sigmoid() * b,
+                        3 => a / (Expr::c(1.5) + b.square()),
+                        4 => (Expr::c(-0.1) * a.square()).exp() * b.sigmoid(),
+                        5 => (a.softplus() * b.exp().sqrt()).ln(),
+                        6 => a.softplus() - Expr::Un(UnOp::Sin, b.into()),
+                        7 => Expr::Un(UnOp::Ln1p, a.square().into()) * b.sigmoid(),
+                        _ => {
+                            Expr::Un(UnOp::PowI(-2), (Expr::c(2.0) + a.square()).into())
+                                + b.sigmoid()
+                        }
+                    });
+                    if pool.last().is_some_and(|e| e.eval_f64(&at).abs() > 1e3) {
+                        pool.pop();
+                    }
+                }
+            }
+            let outputs = &pool[pool.len().saturating_sub(40)..];
+            let mut b = ProgramBuilder::new(n_slots, Vec::new());
+            let roots: Vec<u32> = outputs.iter().map(|e| b.expr(e).unwrap()).collect();
+            let want: Vec<f64> = outputs.iter().map(|e| e.eval_f64(&at)).collect();
+            let (_, values, gradient) = run(&b, &roots, &x);
+            assert_close(&values, &want, &format!("round {round}: value"));
+
+            let slots: Vec<u32> = (0..n_slots).map(|s| b.slot(s)).collect();
+            let mut total = b.constant(0.0);
+            for &r in &roots {
+                total = b.bin(BinOp::Add, total, r);
+            }
+            let zero = b.constant(0.0);
+            let symbolic = b.gradient(total, &slots).unwrap();
+            let symbolic: Vec<u32> = symbolic.iter().map(|d| d.unwrap_or(zero)).collect();
+            let (_, want, _) = run(&b, &symbolic, &x);
+            assert_close(&gradient, &want, &format!("round {round}: gradient"));
+        }
+    }
+
+    #[test]
+    fn a_linear_recurrence_becomes_one_operation() {
+        // x_t = s_t - 0.5 b x_(t-1), with s_t taken from slots 1.. and b = slot 0.
+        let n = 60;
+        let x: Vec<f64> = (0..=n).map(|i| (0.7 * i as f64).cos()).collect();
+        let mut b = ProgramBuilder::new(n + 1, Vec::new());
+        let mut state = Expr::Slot(1);
+        let mut want = vec![x[1]];
+        let mut roots = Vec::new();
+        for t in 2..=n {
+            let next = Expr::Slot(t) - Expr::c(0.5) * (Expr::Slot(0) * state);
+            let id = b.expr(&next).unwrap();
+            roots.push(b.un(UnOp::Square, id));
+            state = b.handle(id);
+            want.push(x[t] - 0.5 * x[0] * want[want.len() - 1]);
+        }
+        let want: Vec<f64> = want[1..].iter().map(|x| x * x).collect();
+        let (program, values, gradient) = run(&b, &roots, &x);
+        assert_eq!(recurrences(&program), 1);
+        assert!(program.batches.len() < 10, "{}", program.batches.len());
+        assert_close(&values, &want, "fused");
+        let slots: Vec<u32> = (0..=n).map(|s| b.slot(s)).collect();
+        let mut total = b.constant(0.0);
+        for &r in &roots {
+            total = b.bin(BinOp::Add, total, r);
+        }
+        let symbolic: Vec<u32> = b
+            .gradient(total, &slots)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
+        let (_, want, _) = run(&b, &symbolic, &x);
+        assert_close(&gradient, &want, "fused gradient");
+    }
+
+    #[test]
+    fn a_recurrence_whose_input_depends_on_its_state_is_left_alone() {
+        // x_t = sigmoid(x_(t-1)) + b x_(t-1).
+        let mut b = ProgramBuilder::new(2, Vec::new());
+        let (mut state, mut want) = (Expr::Slot(1), 0.3_f64);
+        for _ in 0..50 {
+            let next = state.clone().sigmoid() + Expr::Slot(0) * state;
+            let id = b.expr(&next).unwrap();
+            state = b.handle(id);
+            want = 1.0 / (1.0 + (-want).exp()) - 0.8 * want;
+        }
+        let root = b.expr(&state).unwrap();
+        let (program, values, _) = run(&b, &[root], &[-0.8, 0.3]);
+        assert_eq!(recurrences(&program), 0);
+        assert_close(&values, &[want], "value");
+    }
+
+    #[test]
+    fn logarithms_split_only_over_factors_known_to_be_nonnegative() {
+        let mut b = ProgramBuilder::new(3, vec![UNIT, (0.0, f64::INFINITY)]);
+        let (p, q, any) = (Expr::Slot(0), Expr::Slot(1), Expr::Slot(2));
+        let ln = |b: &mut ProgramBuilder, e: Expr| b.expr(&e.ln()).unwrap();
+        let split = ln(&mut b, p.clone() * q.clone().sqrt());
+        let expected = p.clone().ln() + Expr::c(0.5) * q.clone().ln();
+        assert_eq!(split, b.expr(&expected).unwrap());
+        assert_eq!(ln(&mut b, any.clone().exp()), b.slot(2));
+        // ln(x^2) is defined for x < 0, 2 ln(x) is not.
+        for e in [any.clone().square(), any.clone() * p.clone()] {
+            let id = ln(&mut b, e);
+            assert!(matches!(b.node(id), TNode::Un(UnOp::Ln, _)));
+        }
+        // Likewise sqrt(x)^2 = x needs x >= 0.
+        assert_eq!(b.expr(&q.sqrt().square()).unwrap(), b.slot(1));
+        let kept = b.expr(&any.sqrt().square()).unwrap();
+        assert!(matches!(b.node(kept), TNode::Un(UnOp::Square, _)));
+    }
+
+    #[test]
+    fn intervals_contain_every_value() {
+        let cases: [(Expr, (f64, f64)); 6] = [
+            (Expr::c(1.0) - Expr::Slot(0), UNIT),
+            (Expr::Slot(0) * Expr::Slot(0), UNIT),
+            (Expr::Un(UnOp::PowI(3), Expr::Slot(0).into()), UNIT),
+            (Expr::Slot(0) * Expr::c(-2.0), (-2.0, 0.0)),
+            (Expr::Slot(1).exp() * Expr::Slot(0), (0.0, f64::INFINITY)),
+            (Expr::Slot(1) * Expr::Slot(0), ANY),
+        ];
+        let mut b = ProgramBuilder::new(2, vec![UNIT]);
+        for (e, want) in cases {
+            let id = b.expr(&e).unwrap();
+            assert_eq!(b.range(id), want, "{e:?}");
+        }
+    }
+}
