@@ -40,20 +40,51 @@ const MAX_SECANT_REL_ROUND_ERR: f64 = 1e-7;
 /// Maximum eliminated coefficient dimension `P` accepted by [`WoodburyLinearSpec`].
 pub const MAX_WOODBURY_P_DIM: usize = 256;
 
-/// Deterministic non-constant Rademacher probe directions in eliminated space `R^b`.
+/// Number of bit-plane `±1` probe vectors for dimension `b`: `ceil(log2(b)).min(8)`.
+const fn bit_plane_probe_count(b: usize) -> usize {
+    if b < 2 {
+        return 0;
+    }
+    let mut bits = 0usize;
+    let mut x = b - 1;
+    while x > 0 && bits < 8 {
+        bits += 1;
+        x >>= 1;
+    }
+    bits
+}
+
+/// Exact number of directions returned by [`non_constant_probe_dirs`].
+const fn non_constant_probe_count(b: usize) -> usize {
+    if b < 2 {
+        0
+    } else if b < 3 {
+        bit_plane_probe_count(b)
+    } else {
+        bit_plane_probe_count(b) + 1
+    }
+}
+
+/// Deterministic non-constant probe directions in eliminated space `R^b`.
 ///
-/// Always includes alternating signs `[+1, -1, +1, -1, ...]` for `b >= 2`, and a second
-/// deterministic splitmix64 Rademacher direction distinct from `±1` and `±alt` for `b >= 3`
-/// (falling back to `[+1, +1, -1, -1, ...]` if a collision ever occurs on tiny `b`).
+/// Generates bit-plane `±1` vectors for `k = 0..ceil(log2(b)).min(8)` so that for all
+/// `b <= 256`, every distinct coordinate pair `(i, j)` differs on at least one bit-plane
+/// probe (deterministically catching every graph-Laplacian edge `(e_i - e_j)(e_i - e_j)^T`),
+/// plus 1 seeded splitmix64 Rademacher vector for `b >= 3`.
 fn non_constant_probe_dirs(b: usize) -> Vec<Vec<f64>> {
     if b < 2 {
         return Vec::new();
     }
-    let alt: Vec<f64> = (0..b)
-        .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
-        .collect();
+    let n_bits = bit_plane_probe_count(b);
+    let mut dirs = Vec::with_capacity(non_constant_probe_count(b));
+    for k in 0..n_bits {
+        let v: Vec<f64> = (0..b)
+            .map(|i| if ((i >> k) & 1) == 0 { 1.0 } else { -1.0 })
+            .collect();
+        dirs.push(v);
+    }
     if b < 3 {
-        return vec![alt];
+        return dirs;
     }
     let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ (b as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let mut hashed = Vec::with_capacity(b);
@@ -65,15 +96,50 @@ fn non_constant_probe_dirs(b: usize) -> Vec<Vec<f64>> {
         z ^= z >> 31;
         hashed.push(if (z & 1) == 0 { 1.0 } else { -1.0 });
     }
-    let is_const = hashed.iter().all(|&v| v == hashed[0]);
-    let is_alt_or_neg = hashed.iter().zip(&alt).all(|(&a, &b)| a == b)
-        || hashed.iter().zip(&alt).all(|(&a, &b)| a == -b);
-    if is_const || is_alt_or_neg {
-        hashed = (0..b)
-            .map(|i| if (i / 2) % 2 == 0 { 1.0 } else { -1.0 })
+    let collides = |cand: &[f64]| -> bool {
+        cand.iter().all(|&v| v == cand[0])
+            || dirs.iter().any(|d| {
+                cand.iter().zip(d).all(|(&a, &b)| a == b)
+                    || cand.iter().zip(d).all(|(&a, &b)| a == -b)
+            })
+    };
+    if collides(&hashed) {
+        let fallback: Vec<f64> = (0..b)
+            .map(|i| {
+                let s = (i / 2) ^ (i / 4);
+                if (s & 1) == 0 { 1.0 } else { -1.0 }
+            })
             .collect();
+        if !collides(&fallback) {
+            hashed = fallback;
+        }
     }
-    vec![alt, hashed]
+    dirs.push(hashed);
+    dirs
+}
+
+/// Stationarity check at conditional mode `w*`, scaling the allowed residual by the
+/// floating-point roundoff bound `eps * h_max * 1e4 * (1 + ||u||_inf + ||x||_inf)` so extreme
+/// funnel points (`h_max ~ 1e13` under `AffinePeel`) do not falsely trip structural failures
+/// while moderate-`h_max` mismatches remain strictly rejected.
+#[inline]
+fn stationarity_ok(g_w_star_inf: f64, g_w0_inf: f64, h_max: f64, u_norm: f64, x_norm: f64) -> bool {
+    if !g_w_star_inf.is_finite()
+        || !g_w0_inf.is_finite()
+        || !h_max.is_finite()
+        || !u_norm.is_finite()
+        || !x_norm.is_finite()
+    {
+        return false;
+    }
+    let tol =
+        1e-3 * (1.0 + g_w0_inf) + f64::EPSILON * h_max.max(0.0) * 1e4 * (1.0 + u_norm + x_norm);
+    g_w_star_inf <= tol
+}
+
+#[inline]
+fn inf_norm(xs: &[f64]) -> f64 {
+    xs.iter().fold(0.0_f64, |m, v| m.max(v.abs()))
 }
 
 /// Verify that `g_w(u, 0) - g_w(u, v) == expected_action` entrywise for a probe direction `v`.
@@ -321,6 +387,7 @@ enum PrecisionFactor {
 struct ConditionalSolution {
     w_star: Vec<f64>,
     g_w0_inf: f64,
+    h_max: f64,
     factor: PrecisionFactor,
     log_det_h: f64,
 }
@@ -518,14 +585,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
     /// [`SchurCollapsedTarget::try_enable_symbolic_diag_prec`] for an eliminated block of size `b`.
     #[must_use]
     pub const fn symbolic_diag_probe_cost(elim_dim: usize) -> u64 {
-        let extra = if elim_dim < 2 {
-            0
-        } else if elim_dim < 3 {
-            1
-        } else {
-            2
-        };
-        2 * (2 + extra)
+        2 * (2 + non_constant_probe_count(elim_dim) as u64)
     }
 
     /// Verify candidate L2 symbolic diagonal precision expressions `H_{kk}(u_core)` against
@@ -891,12 +951,14 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             }
             let mut w_star = vec![0.0; b];
             let mut log_det_h = 0.0;
+            let mut h_max = 0.0_f64;
             for i in 0..b {
                 let h = diag[i];
                 if !(h > 0.0) || !h.is_finite() {
                     self.record_recovery_failure();
                     return None;
                 }
+                h_max = h_max.max(h);
                 w_star[i] = g_w0[i] / h;
                 if !w_star[i].is_finite() {
                     self.record_recovery_failure();
@@ -907,6 +969,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             Some(ConditionalSolution {
                 w_star,
                 g_w0_inf,
+                h_max,
                 factor: PrecisionFactor::Diagonal(diag),
                 log_det_h,
             })
@@ -930,6 +993,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                         .collect()
                 }
             };
+            let h_max = inf_norm(&h_mat);
             if linalg::cholesky(&mut h_mat, b).is_err() {
                 self.record_recovery_failure();
                 return None;
@@ -954,6 +1018,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             Some(ConditionalSolution {
                 w_star,
                 g_w0_inf,
+                h_max,
                 factor: PrecisionFactor::Dense(h_mat),
                 log_det_h,
             })
@@ -1006,6 +1071,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             }
 
             let mut log_det_h = 0.0_f64;
+            let mut h_max = 0.0_f64;
             for (gi, grp) in groups.iter().enumerate() {
                 let h = grp.expr.eval_val(u, &mut sc.tape);
                 if !(h > 0.0) || !h.is_finite() {
@@ -1015,6 +1081,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     }
                     return f64::NEG_INFINITY;
                 }
+                h_max = h_max.max(h);
                 sc.group_h[gi] = h;
                 let inv_h = h.recip();
                 log_det_h += (grp.members.len() as f64) * h.ln();
@@ -1056,7 +1123,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 }
                 g_w_star_inf = g_w_star_inf.max(gv.abs());
             }
-            if !g_w_star_inf.is_finite() || g_w_star_inf > 1e-3 * (1.0 + g_w0_inf) {
+            if !stationarity_ok(g_w_star_inf, g_w0_inf, h_max, inf_norm(u), inf_norm(x_star)) {
                 self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
                 if let Some(g) = grad_out {
                     g.fill(0.0);
@@ -1128,7 +1195,13 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             }
             g_w_star_inf = g_w_star_inf.max(gv.abs());
         }
-        if !g_w_star_inf.is_finite() || g_w_star_inf > 1e-3 * (1.0 + sol.g_w0_inf) {
+        if !stationarity_ok(
+            g_w_star_inf,
+            sol.g_w0_inf,
+            sol.h_max,
+            inf_norm(u),
+            inf_norm(&x_star),
+        ) {
             self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
             return None;
         }
@@ -1559,6 +1632,7 @@ struct WoodburySolution {
     sigma2_vec: Vec<f64>,
     w_star: Vec<f64>,
     g_w0_inf: f64,
+    h_max: f64,
     /// Cholesky factor `L_M` (`N x N`) of `M = Sigma + X D X^T`.
     chol_m: Vec<f64>,
     log_det_p: f64,
@@ -1851,11 +1925,26 @@ impl<'a, T: Target + ?Sized> WoodburyCollapsedTarget<'a, T> {
             return None;
         }
 
+        let mut h_max = d_vec.iter().fold(0.0_f64, |m, &dj| m.max(dj.recip()));
+        let mut xtx_row_inf = vec![0.0_f64; p];
+        for i in 0..n {
+            let row = &x[i * p..(i + 1) * p];
+            let row_l1: f64 = row.iter().map(|v| v.abs()).sum();
+            let scale = row_l1 * sigma2_vec[i].recip();
+            for j in 0..p {
+                xtx_row_inf[j] += row[j].abs() * scale;
+            }
+        }
+        for j in 0..p {
+            h_max = h_max.max(d_vec[j].recip() + xtx_row_inf[j]);
+        }
+
         Some(WoodburySolution {
             d_vec,
             sigma2_vec,
             w_star,
             g_w0_inf,
+            h_max,
             chol_m: m_mat,
             log_det_p,
         })
@@ -1898,7 +1987,13 @@ impl<'a, T: Target + ?Sized> WoodburyCollapsedTarget<'a, T> {
             }
             g_w_star_inf = g_w_star_inf.max(gv.abs());
         }
-        if !g_w_star_inf.is_finite() || g_w_star_inf > 1e-3 * (1.0 + sol.g_w0_inf) {
+        if !stationarity_ok(
+            g_w_star_inf,
+            sol.g_w0_inf,
+            sol.h_max,
+            inf_norm(u),
+            inf_norm(&x_star),
+        ) {
             self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
             if let Some(g) = grad_out {
                 g.fill(0.0);
@@ -2524,7 +2619,7 @@ mod tests {
             probe_evals,
             SchurCollapsedTarget::<Counted<'_, DiagCondGaussian>>::symbolic_diag_probe_cost(b)
         );
-        assert_eq!(probe_evals, 8);
+        assert_eq!(probe_evals, 12);
         assert!(collapsed.has_symbolic_diag_prec());
 
         let before = counter.total();
@@ -3080,7 +3175,7 @@ mod tests {
         // Multi-direction non-constant setup probes must pass.
         let (ok, probe_evals) = wb.try_verify_probes();
         assert!(ok, "Woodbury probes must pass on exact target");
-        assert_eq!(probe_evals, 8);
+        assert_eq!(probe_evals, 20);
 
         // Exact marginal log-density matches brute-force P x P Cholesky to < 1e-10.
         let u = [0.25, -0.35, 0.15];
@@ -3172,5 +3267,115 @@ mod tests {
             (emp_var - true_var).abs() < 0.15 * true_var,
             "emp_var={emp_var} true_var={true_var}"
         );
+    }
+
+    #[test]
+    fn bit_plane_probes_reject_d5_e1_minus_e3_laplacian_coupling() {
+        use numenomics_ir::graph::Expr;
+
+        // Astra P0-1 counterexample: d = 5 eliminated coordinates with hidden Laplacian coupling
+        // K = (e_1 - e_3)(e_1 - e_3)^T (0-indexed coordinates 0 and 2).
+        // Old [+++++, +-+-+, +-++-] probes agreed on indices 0 and 2 so K * v = 0 on every probe.
+        struct CoupledD5;
+        impl Target for CoupledD5 {
+            fn dim(&self) -> usize {
+                6
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut g = [0.0; 6];
+                self.log_density_grad(x, &mut g)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let u = x[0];
+                let w = &x[1..6];
+                let tau = (-2.0 * u).exp();
+                let mut lp = -0.5 * u * u;
+                let mut gu = -u;
+                for i in 0..5 {
+                    lp += -0.5 * tau * w[i] * w[i];
+                    gu += tau * w[i] * w[i];
+                    grad[1 + i] = -tau * w[i];
+                }
+                // Hidden coupling term: -0.5 * (w[0] - w[2])^2
+                let d02 = w[0] - w[2];
+                lp += -0.5 * d02 * d02;
+                grad[1] -= d02;
+                grad[3] += d02;
+                grad[0] = gu;
+                lp
+            }
+        }
+
+        // Verify deterministic pairwise separation for all pairs up to b = 256.
+        let dirs_5 = non_constant_probe_dirs(5);
+        for i in 0..5 {
+            for j in (i + 1)..5 {
+                assert!(
+                    dirs_5.iter().any(|v| v[i] != v[j]),
+                    "bit-plane probes must separate ({i}, {j})"
+                );
+            }
+        }
+        let dirs_256 = non_constant_probe_dirs(256);
+        assert_eq!(dirs_256.len(), 9);
+        for i in 0..256 {
+            for j in (i + 1)..256 {
+                assert!(
+                    dirs_256.iter().any(|v| v[i] != v[j]),
+                    "bit-plane probes must separate ({i}, {j}) at b = 256"
+                );
+            }
+        }
+
+        let target = CoupledD5;
+        let schur_spec = SchurCollapseSpec::new(
+            6,
+            vec![1, 2, 3, 4, 5],
+            vec![0],
+            (0..5).map(|i| (i, i)).collect(),
+            vec![0; 5],
+            1,
+            vec![0],
+            1,
+            0,
+        )
+        .expect("valid diag spec");
+        let mut collapsed = SchurCollapsedTarget::new_exact_secant(&target, schur_spec);
+        let sym_exprs: Vec<CompiledScalarExpr> = (0..5)
+            .map(|_| CompiledScalarExpr::from_expr(&(Expr::c(-2.0) * Expr::Slot(0)).exp()))
+            .collect();
+        let (ok_schur, evals_schur) = collapsed.try_enable_symbolic_diag_prec(sym_exprs);
+        assert!(
+            !ok_schur,
+            "bit-plane probes MUST reject hidden K = (e_1 - e_3)(e_1 - e_3)^T coupling"
+        );
+        assert!(evals_schur > 0);
+        assert!(!collapsed.has_symbolic_diag_prec());
+
+        let wb_spec = WoodburyLinearSpec::new(
+            6,
+            vec![1, 2, 3, 4, 5],
+            vec![0],
+            1,
+            5,
+            vec![0.0; 5],
+            (0..5)
+                .map(|_| CompiledScalarExpr::from_expr(&(Expr::c(2.0) * Expr::Slot(0)).exp()))
+                .collect(),
+            vec![CompiledScalarExpr::from_expr(&Expr::c(1.0))],
+        )
+        .expect("valid woodbury spec");
+        let wb = WoodburyCollapsedTarget::new(&target, wb_spec);
+        let (ok_wb, _) = wb.try_verify_probes();
+        assert!(
+            !ok_wb,
+            "Woodbury bit-plane probes MUST reject hidden K = (e_1 - e_3)(e_1 - e_3)^T coupling"
+        );
+
+        // Stationarity guard must still fail loudly at moderate h_max, while tolerating
+        // roundoff scaled by extreme h_max ~ 1e13.
+        assert!(!stationarity_ok(1e-2, 0.0, 10.0, 1.0, 1.0));
+        assert!(stationarity_ok(1e-2, 0.0, 1e13, 30.0, 30.0));
+        assert!(!stationarity_ok(f64::NAN, 0.0, 1e13, 30.0, 30.0));
     }
 }

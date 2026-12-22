@@ -1222,6 +1222,7 @@ struct Exec {
     unsupported_dists: BTreeSet<String>,
     has_log_sum_exp: bool,
     in_user_fn: bool,
+    in_target_expr: bool,
     peel_enabled: bool,
     affine_peel: Option<AffinePeel>,
     budget: usize,
@@ -1397,6 +1398,7 @@ impl Exec {
             unsupported_dists: BTreeSet::new(),
             has_log_sum_exp: false,
             in_user_fn: false,
+            in_target_expr: false,
             peel_enabled: false,
             affine_peel: None,
             budget: DATA_OP_BUDGET,
@@ -1507,6 +1509,73 @@ impl Exec {
             stack.extend(l.iter());
         }
         false
+    }
+
+    /// Transitively test whether `expr` may touch `target` (including via `_lp` / unknown /
+    /// ambiguous user-defined functions or `reject` / `fatal_error`).
+    fn expr_may_touch_target(&self, expr: &Sexp, visited_fns: &mut BTreeSet<String>) -> bool {
+        self.stmt_may_touch_target(expr, visited_fns)
+    }
+
+    /// Collect all parameter slots reachable from `e`, falling back to all slots when any
+    /// referenced variable cannot be resolved or no slots are found.
+    fn opaque_deps_for_expr(&self, e: &Sexp) -> Vec<usize> {
+        let mut out = BTreeSet::new();
+        let mut incomplete = false;
+        let mut stack = vec![e];
+        while let Some(x) = stack.pop() {
+            if let Some(l) = x.list() {
+                if l.len() == 2
+                    && l[0].atom() == Some("Var")
+                    && let Some(name) = l[1].atom()
+                {
+                    if let Some(v) = self.variable(name) {
+                        out.extend(v.slots().iter().copied());
+                    } else {
+                        incomplete = true;
+                    }
+                }
+                stack.extend(l.iter());
+            }
+        }
+        if incomplete || out.is_empty() {
+            (0..self.graph.n_slots()).collect()
+        } else {
+            out.into_iter().collect()
+        }
+    }
+
+    /// If `expr` may touch `target` (directly or transitively via `_lp`, ambiguous, or unknown
+    /// user functions, or `reject`/`fatal_error`), emit a conservative `OpaqueLeaf` covering all
+    /// reachable parameter slots so Schur certification can never drop hidden side effects.
+    fn emit_opaque_target_effect(&mut self, expr: &Sexp, context: &str) -> IrResult<()> {
+        if self.mode != Mode::Model {
+            return Ok(());
+        }
+        let mut visited_fns = BTreeSet::new();
+        if !self.expr_may_touch_target(expr, &mut visited_fns) {
+            return Ok(());
+        }
+        let slots = self.opaque_deps_for_expr(expr);
+        let index = self.statements.len();
+        let label = format!("opaque#{index}[{}]", self.graph.factors().len());
+        self.graph.add_factor(
+            label,
+            FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                name: format!("hidden target effect in {context}"),
+                handle: None,
+            }),
+            &slots.into_iter().map(Expr::Slot).collect::<Vec<_>>(),
+        )?;
+        if !self.in_user_fn {
+            self.statements.push(StatementLift {
+                index,
+                description: format!("hidden target effect ({context})"),
+                factors: 1,
+                opaque_reason: Some(format!("potential target side effect in {context}")),
+            });
+        }
+        Ok(())
     }
 
     fn havoc_loop(&mut self, body: &Sexp, reason: &str) -> IrResult<()> {
@@ -2318,7 +2387,10 @@ impl Exec {
                         .and_then(|v| self.check_recurrence_growth(&name, v))
                     {
                         Ok(t) => Val::T(t),
-                        Err(_) if self.mode == Mode::Model => Val::Opaque(self.deps(e)),
+                        Err(_) if self.mode == Mode::Model => {
+                            self.emit_opaque_target_effect(e, &format!("decl `{name}`"))?;
+                            Val::Opaque(self.deps(e))
+                        }
                         Err(err) => return Err(err),
                     }
                 } else {
@@ -2350,6 +2422,7 @@ impl Exec {
                     Ok(v) => v,
                     Err(e) if self.mode == Mode::Data => return Err(e),
                     Err(_) => {
+                        self.emit_opaque_target_effect(rhs, &format!("assignment to `{name}`"))?;
                         let reads = self.deps(rhs);
                         self.make_opaque(&name, reads);
                         return Ok(());
@@ -2443,9 +2516,23 @@ impl Exec {
             Some("NRFunApp") => {
                 let f = l.get(1).ok_or_else(|| unsupported("NRFunApp"))?;
                 match f.head() {
-                    Some("CompilerInternal") => Ok(()),
+                    Some("CompilerInternal") => {
+                        if let Some(args) = l.get(2).and_then(Sexp::list) {
+                            for arg in args {
+                                self.emit_opaque_target_effect(arg, "compiler internal arg")?;
+                            }
+                        }
+                        Ok(())
+                    }
                     Some("StanLib") => match f.list().and_then(|x| x.get(1)).and_then(Sexp::atom) {
-                        Some("print") => Ok(()),
+                        Some("print") => {
+                            if let Some(args) = l.get(2).and_then(Sexp::list) {
+                                for arg in args {
+                                    self.emit_opaque_target_effect(arg, "print arg")?;
+                                }
+                            }
+                            Ok(())
+                        }
                         Some("reject" | "fatal_error") => Err(unsupported("reject/fatal_error")),
                         other => Err(unsupported(format!("statement {}", other.unwrap_or("?")))),
                     },
@@ -2457,7 +2544,10 @@ impl Exec {
                     return Err(unsupported("target += outside log_prob"));
                 }
                 let e = l.get(1).ok_or_else(|| unsupported("TargetPE"))?;
-                self.target(e, l.get(2).and_then(Sexp::atom) == Some(SCALAR_TARGET))
+                let saved = std::mem::replace(&mut self.in_target_expr, true);
+                let res = self.target(e, l.get(2).and_then(Sexp::atom) == Some(SCALAR_TARGET));
+                self.in_target_expr = saved;
+                res
             }
             Some("Skip") => Ok(()),
             Some(other) => Err(unsupported(format!("statement {other}"))),
@@ -2613,10 +2703,19 @@ impl Exec {
                         {
                             self.has_log_sum_exp = true;
                         }
-                        let vals = args
+                        let vals = match args
                             .iter()
                             .map(|a| self.eval(a))
-                            .collect::<IrResult<Vec<_>>>()?;
+                            .collect::<IrResult<Vec<_>>>()
+                        {
+                            Ok(v) => v,
+                            Err(err) => {
+                                if !self.in_target_expr {
+                                    self.emit_opaque_target_effect(e, &format!("call `{name}`"))?;
+                                }
+                                return Err(err);
+                            }
+                        };
                         let n: usize = vals.iter().map(Tensor::numel).sum();
                         self.tick(n.saturating_add(matmul_cost(&name, &vals)))?;
                         let res = stanlib(&name, &vals)?;
@@ -2633,34 +2732,69 @@ impl Exec {
                         Ok(res)
                     }
                     Some("UserDefined") => {
-                        let name = f
+                        let name = match f
                             .list()
                             .and_then(|x| x.get(1))
                             .and_then(Sexp::atom)
-                            .ok_or_else(|| unsupported("UserDefined without name"))?
-                            .to_string();
+                            .ok_or_else(|| unsupported("UserDefined without name"))
+                        {
+                            Ok(n) => n.to_string(),
+                            Err(err) => {
+                                if !self.in_target_expr {
+                                    self.emit_opaque_target_effect(e, "user fn")?;
+                                }
+                                return Err(err);
+                            }
+                        };
                         let uf = match self.user_fns.get(&name) {
                             Some(UserFnEntry::Unique(uf)) => uf.clone(),
                             Some(UserFnEntry::Ambiguous { .. }) => {
+                                if !self.in_target_expr {
+                                    self.emit_opaque_target_effect(
+                                        e,
+                                        &format!("overloaded user fn `{name}`"),
+                                    )?;
+                                }
                                 return Err(unsupported(format!(
                                     "overloaded/ambiguous user function `{name}`"
                                 )));
                             }
                             None => {
+                                if !self.in_target_expr {
+                                    self.emit_opaque_target_effect(
+                                        e,
+                                        &format!("unknown user fn `{name}`"),
+                                    )?;
+                                }
                                 return Err(unsupported(format!("unknown user function `{name}`")));
                             }
                         };
                         if args.len() != uf.args.len() {
+                            if !self.in_target_expr {
+                                self.emit_opaque_target_effect(e, &format!("user fn `{name}`"))?;
+                            }
                             return Err(unsupported(format!(
                                 "user function `{name}` expects {} args, got {}",
                                 uf.args.len(),
                                 args.len()
                             )));
                         }
-                        let vals = args
+                        let vals = match args
                             .iter()
                             .map(|a| self.eval(a))
-                            .collect::<IrResult<Vec<_>>>()?;
+                            .collect::<IrResult<Vec<_>>>()
+                        {
+                            Ok(v) => v,
+                            Err(err) => {
+                                if !self.in_target_expr {
+                                    self.emit_opaque_target_effect(
+                                        e,
+                                        &format!("user fn `{name}`"),
+                                    )?;
+                                }
+                                return Err(err);
+                            }
+                        };
                         let mut arg_scope = Scope::new();
                         for (param_name, val) in uf.args.into_iter().zip(vals) {
                             arg_scope.insert(param_name, Val::T(val).into());
@@ -2685,8 +2819,11 @@ impl Exec {
                         self.unrolling = saved_unrolling;
                         self.param_vals = saved_param_vals;
                         self.scopes = saved_scopes;
-                        if let Some(e) = err {
-                            return Err(e);
+                        if let Some(err) = err {
+                            if !self.in_target_expr {
+                                self.emit_opaque_target_effect(e, &format!("user fn `{name}`"))?;
+                            }
+                            return Err(err);
                         }
                         ret.ok_or_else(|| {
                             unsupported(format!("user function `{name}` did not return a value"))
@@ -2697,10 +2834,22 @@ impl Exec {
                             .list()
                             .and_then(|x| x.get(1))
                             .map_or("", |x| x.atom().or_else(|| x.head()).unwrap_or(""));
-                        let vals = args
+                        let vals = match args
                             .iter()
                             .map(|a| self.eval(a))
-                            .collect::<IrResult<Vec<_>>>()?;
+                            .collect::<IrResult<Vec<_>>>()
+                        {
+                            Ok(v) => v,
+                            Err(err) => {
+                                if !self.in_target_expr {
+                                    self.emit_opaque_target_effect(
+                                        e,
+                                        &format!("compiler internal `{which}`"),
+                                    )?;
+                                }
+                                return Err(err);
+                            }
+                        };
                         match which {
                             "FnMakeArray" | "FnMakeRowVec" => {
                                 if vals.iter().any(|v| !v.is_scalar()) {

@@ -1766,9 +1766,12 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
             continue;
         }
 
-        // Fast constant-Hessian probe only for unimodal targets (reusing early check if done).
+        // Fast constant-Hessian probe only for unimodal targets (reusing early check only when
+        // a single surviving basin remains).
         let constant_hessian = if !multimodal && !survivors.is_empty() {
-            if let Some(cached) = early_constant_hessian {
+            if survivors.len() == 1
+                && let Some(cached) = early_constant_hessian
+            {
                 cached
             } else {
                 let (is_const, ev) = probe_constant_hessian(

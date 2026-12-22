@@ -223,7 +223,7 @@ pub struct V06Diagnostics {
     pub funnel_children: usize,
     /// Legacy field kept always-zero for JSON wire compatibility with `apin`.
     pub funnel_two_parent_children: usize,
-    /// True if a black-box [`SubspaceFunnel`] or [`cond_gaussian::CondGaussianTransport`] is active.
+    /// True if a black-box [`SubspaceFunnel`] is active.
     pub subspace_funnel_active: bool,
     /// True if a black-box [`cond_gaussian::CondGaussianTransport`] activated.
     #[serde(default)]
@@ -543,6 +543,7 @@ impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
 
 /// Optional Stage-1 partial non-centering callback for white-box `StructuralPulledTarget`.
 /// Keeps `all_alpha_one` untouched when all empirical contraction exponents remain at `1.0`.
+#[allow(dead_code)]
 fn stage1_partial_recenter<T: Target + Sync>(
     pulled: &mut StructuralPulledTarget<'_, T>,
     states: &mut [PooledChainState],
@@ -1375,12 +1376,11 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
                 pulled.n_funnel_edges(),
                 mg.has_log_sum_exp
             ));
-            let recenter: Option<Stage1RecenterFn<StructuralPulledTarget<'_, T>>> =
-                if pulled.n_funnel_edges() > 0 {
-                    Some(stage1_partial_recenter::<T>)
-                } else {
-                    None
-                };
+            // Automatic Stage-1 partial recentering is disabled pending a held-out deployment gate:
+            // sqrt(var_v / var_g) spuriously re-centered collinear/heavy-tailed coordinates on
+            // Horseshoe and BNN targets. `StructuralPulledTarget::set_alpha` / `remap_alpha` /
+            // `fit_partial_centering_alpha` remain intact for explicit callers and tests.
+            let recenter: Option<Stage1RecenterFn<StructuralPulledTarget<'_, T>>> = None;
             let (v_chains, log_weights, abstain_reason, mut diag) = run_v06_core_mut(
                 &mut pulled,
                 cfg,

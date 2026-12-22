@@ -717,23 +717,32 @@ impl Columns {
     }
 
     /// Block-norm log-scale `0.25 * ln(sum x_j^2 / sum s_j^2)` over the first `r` coordinates.
-    /// Avoids 1D zero-crossing spikes when `r >= 2`, and uses safe clamped log differences when `r == 1`.
+    /// Avoids 1D zero-crossing spikes when `r >= 2`, uses max-scaled reductions to avoid
+    /// overflow/underflow (`[1e200, 1e200]` -> `0.0`), and uses safe clamped log differences
+    /// when `r == 1`.
     fn block_log_scale(&self, r: usize) -> Vec<f64> {
         if r == 1 {
             return log_scales(&self.x[0], &self.s[0]);
         }
+        let log_norm_sq = |cols: &[Vec<f64>], i: usize| -> f64 {
+            let m = cols[..r].iter().map(|c| c[i].abs()).fold(0.0_f64, f64::max);
+            if m == 0.0 {
+                return 1e-300_f64.ln();
+            }
+            if !m.is_finite() {
+                return f64::INFINITY;
+            }
+            let scaled_sum: f64 = cols[..r]
+                .iter()
+                .map(|c| {
+                    let q = c[i] / m;
+                    q * q
+                })
+                .sum();
+            2.0 * (m.ln() + 0.5 * scaled_sum.ln())
+        };
         (0..self.n)
-            .map(|i| {
-                let mut x2 = 0.0_f64;
-                let mut s2 = 0.0_f64;
-                for j in 0..r {
-                    let x = self.x[j][i];
-                    let s = self.s[j][i];
-                    x2 += x * x;
-                    s2 += s * s;
-                }
-                0.25 * (x2.max(1e-300).ln() - s2.max(1e-300).ln())
-            })
+            .map(|i| 0.25 * (log_norm_sq(&self.x, i) - log_norm_sq(&self.s, i)))
             .collect()
     }
 
@@ -2150,5 +2159,16 @@ mod tests {
             (x, g)
         });
         assert_eq!(fit(&data), []);
+    }
+
+    #[test]
+    fn block_log_scale_handles_huge_magnitudes_without_nan() {
+        let cols = Columns {
+            n: 2,
+            x: vec![vec![1e200, 0.0], vec![1e200, 0.0]],
+            s: vec![vec![1e200, 0.0], vec![1e200, 0.0]],
+        };
+        let got = cols.block_log_scale(2);
+        assert_eq!(got, vec![0.0, 0.0]);
     }
 }

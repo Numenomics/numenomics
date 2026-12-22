@@ -316,3 +316,112 @@ fn affine_peel_validates_shift_and_finiteness() {
     inf_det.log_abs_det_a = f64::INFINITY;
     assert!(inf_det.after(&good).is_none());
 }
+
+/// 8. Overloaded `_lp` function in an unused `Decl` (`real unused = bump_lp(w[1] - w[3]);`)
+///    must emit an opaque leaf covering `w` so Schur certification is blocked.
+#[test]
+fn overloaded_lp_in_unused_decl_blocks_schur_certification() {
+    let mir = r"
+((functions_block
+  (((fdrt (ReturnType UReal)) (fdname bump_lp) (fdsuffix FnPlain)
+    (fdargs ((DataOnly x UInt)))
+    (fdbody (Block ((Return (Lit Real 0.0)))))
+    (fdloc <opaque>))
+   ((fdrt (ReturnType UReal)) (fdname bump_lp) (fdsuffix FnPlain)
+    (fdargs ((AutoDiffable x UReal)))
+    (fdbody
+     (Block
+      ((TargetPE (FunApp (StanLib Times__ FnPlain AoS) ((Lit Real -0.5) (FunApp (StanLib square FnPlain AoS) ((Var x))))) SCALAR_TARGET)
+       (Return (Lit Real 0.0)))))
+    (fdloc <opaque>))))
+ (input_vars ())
+ (prepare_data ())
+ (log_prob
+  ((Decl (decl_adtype AutoDiffable) (decl_id u) (decl_type (Sized SReal)) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id w) (decl_type (Sized (SVector AoS (Lit Int 5)))) (initialize Default))
+   (TargetPE (FunApp (StanLib std_normal_lpdf (FnLpdf false) AoS) ((Var u))))
+   (TargetPE (FunApp (StanLib normal_lpdf (FnLpdf false) AoS) ((Var w) (Lit Real 0.0) (FunApp (StanLib exp FnPlain AoS) ((Var u))))))
+   (Decl (decl_adtype AutoDiffable) (decl_id unused)
+    (decl_type (Sized SReal))
+    (initialize
+     (Assign
+      (FunApp (UserDefined bump_lp FnPlain)
+       ((FunApp (StanLib Minus__ FnPlain AoS)
+         ((Indexed (Var w) ((Single (Lit Int 1))))
+          (Indexed (Var w) ((Single (Lit Int 3)))))))))))))
+ (output_vars
+  ((u <opaque> ((out_constrained_st SReal) (out_unconstrained_st SReal) (out_block Parameters) (out_trans Identity)))
+   (w <opaque> ((out_constrained_st (SVector AoS (Lit Int 5))) (out_unconstrained_st (SVector AoS (Lit Int 5))) (out_block Parameters) (out_trans Identity))))))
+";
+    let mg = lift(mir, "{}");
+    assert_eq!(
+        mg.lift_level,
+        LiftLevel::L1,
+        "overloaded bump_lp in unused Decl must downgrade model to L1"
+    );
+    let opaque_factors: Vec<_> = mg
+        .graph
+        .factors()
+        .iter()
+        .filter(|f| is_opaque(&f.kind))
+        .collect();
+    assert!(!opaque_factors.is_empty(), "must emit opaque leaf");
+    assert!(
+        opaque_factors
+            .iter()
+            .any(|f| f.scope.contains(&1) && f.scope.contains(&3)),
+        "opaque leaf must cover w[1] (slot 1) and w[3] (slot 3), got {:?}",
+        opaque_factors.iter().map(|f| &f.scope).collect::<Vec<_>>()
+    );
+}
+
+/// 9. Overloaded `_lp` function inside `print(bump_lp(w[1]));` must emit an opaque leaf
+///    covering `w` so Schur certification is blocked.
+#[test]
+fn overloaded_lp_inside_print_blocks_schur_certification() {
+    let mir = r"
+((functions_block
+  (((fdrt (ReturnType UReal)) (fdname bump_lp) (fdsuffix FnPlain)
+    (fdargs ((DataOnly x UInt)))
+    (fdbody (Block ((Return (Lit Real 0.0)))))
+    (fdloc <opaque>))
+   ((fdrt (ReturnType UReal)) (fdname bump_lp) (fdsuffix FnPlain)
+    (fdargs ((AutoDiffable x UReal)))
+    (fdbody
+     (Block
+      ((TargetPE (FunApp (StanLib Times__ FnPlain AoS) ((Lit Real -0.5) (FunApp (StanLib square FnPlain AoS) ((Var x))))) SCALAR_TARGET)
+       (Return (Lit Real 0.0)))))
+    (fdloc <opaque>))))
+ (input_vars ())
+ (prepare_data ())
+ (log_prob
+  ((Decl (decl_adtype AutoDiffable) (decl_id u) (decl_type (Sized SReal)) (initialize Default))
+   (Decl (decl_adtype AutoDiffable) (decl_id w) (decl_type (Sized (SVector AoS (Lit Int 5)))) (initialize Default))
+   (TargetPE (FunApp (StanLib std_normal_lpdf (FnLpdf false) AoS) ((Var u))))
+   (TargetPE (FunApp (StanLib normal_lpdf (FnLpdf false) AoS) ((Var w) (Lit Real 0.0) (FunApp (StanLib exp FnPlain AoS) ((Var u))))))
+   (NRFunApp (CompilerInternal FnPrint)
+    ((FunApp (UserDefined bump_lp FnPlain)
+      ((Indexed (Var w) ((Single (Lit Int 1))))))))))
+ (output_vars
+  ((u <opaque> ((out_constrained_st SReal) (out_unconstrained_st SReal) (out_block Parameters) (out_trans Identity)))
+   (w <opaque> ((out_constrained_st (SVector AoS (Lit Int 5))) (out_unconstrained_st (SVector AoS (Lit Int 5))) (out_block Parameters) (out_trans Identity))))))
+";
+    let mg = lift(mir, "{}");
+    assert_eq!(
+        mg.lift_level,
+        LiftLevel::L1,
+        "overloaded bump_lp inside print() must downgrade model to L1"
+    );
+    let opaque_factors: Vec<_> = mg
+        .graph
+        .factors()
+        .iter()
+        .filter(|f| is_opaque(&f.kind))
+        .collect();
+    assert!(!opaque_factors.is_empty(), "must emit opaque leaf");
+    assert!(
+        opaque_factors.iter().any(|f| f.scope.contains(&1)),
+        "opaque leaf must cover w[1] (slot 1), got {:?}",
+        opaque_factors.iter().map(|f| &f.scope).collect::<Vec<_>>()
+    );
+}

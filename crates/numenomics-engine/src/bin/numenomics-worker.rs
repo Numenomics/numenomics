@@ -1407,6 +1407,10 @@ fn sha256_hex(data: &[u8]) -> String {
 
 fn stanc_cache_key(stan_path: &std::path::Path, stanc_path: &std::path::Path) -> Option<String> {
     let src = fs::read(stan_path).ok()?;
+    // Bypass cache whenever source contains `#include` since included files are not hashed.
+    if src.windows(b"#include".len()).any(|w| w == b"#include") {
+        return None;
+    }
     let src_hash = sha256_hex(&src);
     let meta = fs::metadata(stanc_path).ok();
     let mtime_ns = meta
@@ -1420,6 +1424,84 @@ fn stanc_cache_key(stan_path: &std::path::Path, stanc_path: &std::path::Path) ->
         "{src_hash}-{}",
         &sha256_hex(stanc_id.as_bytes())[..16]
     ))
+}
+
+#[cfg(unix)]
+fn current_unix_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self")
+        .ok()
+        .map(|m| m.uid())
+        .or_else(|| env::var("UID").ok().and_then(|s| s.parse::<u32>().ok()))
+}
+
+fn ensure_secure_mir_cache_dir() -> Option<PathBuf> {
+    let base = env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("numenomics").join("mir"))
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".cache").join("numenomics").join("mir"))
+        });
+
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let uid = current_unix_uid();
+        let dir = base
+            .or_else(|| uid.map(|u| env::temp_dir().join(format!("numenomics-mir-cache-{u}"))))?;
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return None;
+                }
+                if let Some(u) = uid
+                    && meta.uid() != u
+                {
+                    return None;
+                }
+                if (meta.mode() & 0o077) != 0
+                    && fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err()
+                {
+                    return None;
+                }
+            }
+            Err(_) => {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(&dir).ok()?;
+                let meta = fs::symlink_metadata(&dir).ok()?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return None;
+                }
+                if let Some(u) = uid
+                    && meta.uid() != u
+                {
+                    return None;
+                }
+                if (meta.mode() & 0o077) != 0
+                    && fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err()
+                {
+                    return None;
+                }
+            }
+        }
+        dir
+    };
+
+    #[cfg(not(unix))]
+    let dir = {
+        let dir = base?;
+        fs::create_dir_all(&dir).ok()?;
+        dir
+    };
+
+    Some(dir)
 }
 
 fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
@@ -1439,12 +1521,18 @@ fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
             return None;
         }
         let stanc = discover_stanc_binary(args.stanc.as_ref())?;
-        let cache_file = stanc_cache_key(stan_path, &stanc)
-            .map(|key| PathBuf::from("/tmp/numenomics-mir-cache").join(format!("{key}.mir")));
-        if let Some(cf) = &cache_file
-            && let Ok(cached) = fs::read_to_string(cf)
-            && !cached.is_empty()
-        {
+        let cache_file = stanc_cache_key(stan_path, &stanc).and_then(|key| {
+            ensure_secure_mir_cache_dir().map(|dir| dir.join(format!("{key}.mir")))
+        });
+        let cached_opt = cache_file.as_ref().and_then(|cf| {
+            let meta = fs::symlink_metadata(cf).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let cached = fs::read_to_string(cf).ok()?;
+            (!cached.is_empty()).then_some(cached)
+        });
+        if let Some(cached) = cached_opt {
             (cached, None)
         } else {
             // `stanc --info` only annotates the lift report, never the `ModelGraph`, so the
@@ -1458,13 +1546,17 @@ fn try_extract_model_graph(args: &Args) -> Option<ModelGraph> {
                 return None;
             }
             let text = String::from_utf8(mir_out.stdout).ok()?;
-            if let Some(cf) = &cache_file
-                && let Some(parent) = cf.parent()
-                && fs::create_dir_all(parent).is_ok()
-            {
-                let tmp = cf.with_extension(format!("mir.{}.tmp", process::id()));
+            if let Some(cf) = &cache_file {
+                static TMP_COUNTER: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp = cf.with_extension(format!("mir.{}.{seq}.tmp", process::id()));
                 if fs::write(&tmp, text.as_bytes()).is_ok() {
-                    let _ = fs::rename(&tmp, cf);
+                    if fs::rename(&tmp, cf).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp);
                 }
             }
             (text, None)

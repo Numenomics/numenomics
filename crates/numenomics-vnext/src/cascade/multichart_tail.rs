@@ -423,19 +423,19 @@ pub struct StudentTComponent {
 }
 
 impl StudentTComponent {
-    /// Construct a multivariate Student-`t` component.
+    /// Construct a multivariate Student-`t` component with degrees of freedom `nu >= 1.0`.
     ///
     /// # Errors
-    /// [`VNextError::InvalidInput`] on invalid shape, non-positive `nu`, or non-positive diagonal.
+    /// [`VNextError::InvalidInput`] on invalid shape, `nu < 1.0` / non-finite, or non-positive diagonal.
     pub fn new(center: Vec<f64>, chol: Vec<f64>, nu: f64) -> Result<Self, VNextError> {
         let d = center.len();
         if chol.len() != d * d
             || !nu.is_finite()
-            || !(nu > 0.0)
+            || nu < 1.0
             || center.iter().chain(&chol).any(|v| !v.is_finite())
         {
             return Err(VNextError::InvalidInput(
-                "student-t component shape/nu".into(),
+                "student-t component shape/nu (requires nu >= 1.0)".into(),
             ));
         }
         if (0..d).any(|i| !(chol[i * d + i] > 0.0)) {
@@ -476,7 +476,14 @@ impl StudentTComponent {
     pub fn sample(&self, rng: &mut Substream) -> Vec<f64> {
         let d = self.center.len();
         let z = sampling::std_normal_vec(rng, d);
-        let w = sampling::chi2_over_nu(rng, self.nu).max(1e-18);
+        // Reject exact-zero or non-finite chi2/nu underflow draws instead of clamping to an
+        // artificial floor that would distort the proposal density in the tails.
+        let w = loop {
+            let cand = sampling::chi2_over_nu(rng, self.nu);
+            if cand.is_finite() && cand > 0.0 {
+                break cand;
+            }
+        };
         let inv_sqrt_w = w.sqrt().recip();
         let lz = linalg::mul_lower(&self.chol, d, &z);
         self.center
@@ -490,9 +497,9 @@ impl StudentTComponent {
 /// Frozen multivariate Student-`t` mixture proposal for exact independence-MH (IMH) moves
 /// lifted onto the augmented `(j, z)` bridge state space.
 ///
-/// Using the *conservative* (lower confidence bound) `nu_j` keeps proposal tails at least as
-/// heavy as target tails (`sup pi / g < infinity`), preserving geometric ergodicity while
-/// mixing globally across separated heavy-tailed modes with zero extra gradient evaluations.
+/// Using the *conservative* (lower confidence bound) `nu_j` improves empirical tail coverage
+/// while mixing globally across separated heavy-tailed modes with zero extra gradient
+/// evaluations (it does not guarantee geometric ergodicity for arbitrary targets).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StudentTMixture {
     components: Vec<StudentTComponent>,
@@ -1451,6 +1458,9 @@ impl<'t> MultiChartResidualBridge<'t> {
             let probs = crate::num::normalize_log_weights(&terms);
             let j_prop = sampling::categorical(rng, &probs);
             let z_prop = self.charts[j_prop].inverse(&x_prop);
+            if !z_prop.iter().all(|v| v.is_finite()) {
+                return false;
+            }
             cs.state = BridgeState {
                 chart: j_prop,
                 z: z_prop,

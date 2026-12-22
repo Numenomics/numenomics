@@ -388,6 +388,7 @@ fn fit_v06_metric(
     max_dense_dim: usize,
     diag_only: bool,
     corr_thresh_override: Option<f64>,
+    max_rank_override: Option<usize>,
     plate_blocks: Option<&[Vec<usize>]>,
 ) -> LowRankDiagMetric {
     let dim = incumbent.dim();
@@ -421,7 +422,7 @@ fn fit_v06_metric(
             return cand;
         }
     }
-    let max_rank = if dim > 100 { 48 } else { 36 };
+    let max_rank = max_rank_override.unwrap_or(if dim > 100 { 48 } else { 36 });
     let corr_thresh = corr_thresh_override.unwrap_or(if pos.len() >= 240 { 0.25 } else { 0.32 });
     LowRankDiagMetric::fit_block_diag_low_rank_with_budget(
         &pos,
@@ -433,11 +434,14 @@ fn fit_v06_metric(
 }
 
 /// Scale- & translation-invariant check that per-chain log-density histories contain no
-/// extreme spikes or heavy negative tails.
+/// extreme spikes or heavy negative tails. Requires every chain to have at least 8 finite
+/// observations.
 #[allow(clippy::cast_precision_loss)]
 fn check_energy_tail_ok(states: &[PooledChainState], dim: usize) -> bool {
+    if states.is_empty() {
+        return false;
+    }
     let thresh = (6.0 * (0.5 * (dim.max(1) as f64)).sqrt()).max(18.0);
-    let mut any_checked = false;
     for st in states {
         let mut lps: Vec<f64> = st
             .window_lps
@@ -446,9 +450,8 @@ fn check_energy_tail_ok(states: &[PooledChainState], dim: usize) -> bool {
             .filter(|v| v.is_finite())
             .collect();
         if lps.len() < 8 {
-            continue;
+            return false;
         }
-        any_checked = true;
         lps.sort_by(f64::total_cmp);
         let mid = lps.len() / 2;
         let med = if lps.len() % 2 == 1 {
@@ -467,14 +470,22 @@ fn check_energy_tail_ok(states: &[PooledChainState], dim: usize) -> bool {
             return false;
         }
     }
-    any_checked
+    true
 }
 
-/// Check if the Stage-1 metric and freshly fit candidate metric agree closely in both
-/// global scale and per-coordinate diagonal variances.
+/// Check if the Stage-1 metric and freshly fit candidate metric agree closely in global scale,
+/// structure (rank/blocks/dense/plate), per-coordinate diagonal variances, and deterministic
+/// non-axis directional quadratic forms.
+#[allow(clippy::cast_precision_loss)]
 fn metric_is_stable(old: &LowRankDiagMetric, new: &LowRankDiagMetric) -> bool {
     let d = old.dim();
-    if d == 0 || old.has_dense() != new.has_dense() || old.has_plate() != new.has_plate() {
+    if d == 0
+        || d != new.dim()
+        || old.has_dense() != new.has_dense()
+        || old.has_plate() != new.has_plate()
+        || old.rank() != new.rank()
+        || old.num_blocks() != new.num_blocks()
+    {
         return false;
     }
     let scale = metric_scale_ratio(old.log_det_inv_mass(), new.log_det_inv_mass(), d);
@@ -487,6 +498,48 @@ fn metric_is_stable(old: &LowRankDiagMetric, new: &LowRankDiagMetric) -> bool {
         }
         if (vn / vo).ln().abs() > 0.40 {
             return false;
+        }
+    }
+    if d >= 2 {
+        let inv_sqrt2 = core::f64::consts::FRAC_1_SQRT_2;
+        let mut v = vec![0.0_f64; d];
+        let mut out_old = vec![0.0_f64; d];
+        let mut out_new = vec![0.0_f64; d];
+        let check_dir = |v: &[f64], out_old: &mut [f64], out_new: &mut [f64]| -> bool {
+            old.apply_inv_mass(v, out_old);
+            new.apply_inv_mass(v, out_new);
+            let q_old: f64 = v.iter().zip(out_old.iter()).map(|(a, b)| a * b).sum();
+            let q_new: f64 = v.iter().zip(out_new.iter()).map(|(a, b)| a * b).sum();
+            q_old.is_finite()
+                && q_new.is_finite()
+                && q_old > 0.0
+                && q_new > 0.0
+                && (q_new / q_old).ln().abs() <= 0.40
+        };
+        let step = (d / 16).max(1);
+        for i in (0..d - 1).step_by(step) {
+            for sign in [1.0_f64, -1.0_f64] {
+                v[i] = inv_sqrt2;
+                v[i + 1] = sign * inv_sqrt2;
+                let ok = check_dir(&v, &mut out_old, &mut out_new);
+                v[i] = 0.0;
+                v[i + 1] = 0.0;
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        let inv_sqrt_d = (d as f64).sqrt().recip();
+        for pat in 0..4_u64 {
+            for (i, vi) in v.iter_mut().enumerate() {
+                let bit = ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ pat.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    >> 63;
+                *vi = if bit == 0 { inv_sqrt_d } else { -inv_sqrt_d };
+            }
+            if !check_dir(&v, &mut out_old, &mut out_new) {
+                return false;
+            }
         }
     }
     true
@@ -1078,7 +1131,7 @@ fn refresh_steps_across_chains<T: Target + Sync>(
 }
 
 /// Try to discover and install a black-box [`CondGaussianTransport`] using strictly metered
-/// gradient probes (`35 + 4d`). On acceptance, remaps all chains all-or-nothing into `(t, z)`
+/// gradient probes (`80 + 6d`). On acceptance, remaps all chains all-or-nothing into `(t, z)`
 /// coordinates and runs [`FUNNEL_REEQUIL_STEPS`] re-equilibration steps.
 #[allow(clippy::too_many_arguments)]
 fn try_install_cond_gaussian<T: Target + Sync>(
@@ -1099,7 +1152,7 @@ fn try_install_cond_gaussian<T: Target + Sync>(
 ) -> Option<(Vec<WindowChainStat>, String)> {
     let d = target.dim();
     let c = states.len();
-    if !uncapped && stop.saturating_sub(budget.used()) < (35 + 4 * d + c) as u64 {
+    if !uncapped && stop.saturating_sub(budget.used()) < (80 + 6 * d + c) as u64 {
         return None;
     }
     let (warmup_positions, _) = collect_pooled_histories(states, 512);
@@ -1638,7 +1691,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         trace::stage(cfg.trace.as_ref(), "stage0", &states, &metric, &cost);
 
         let old_ld = metric.log_det_inv_mass();
-        let new_metric = fit_v06_metric(&states, &metric, false, 0, true, None, None);
+        let new_metric = fit_v06_metric(&states, &metric, false, 0, true, None, None, None);
         let scale = metric_scale_ratio(old_ld, new_metric.log_det_inv_mass(), d);
         metric = new_metric;
         for st in &mut states {
@@ -1833,6 +1886,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             cfg.max_dense_dim,
             false,
             if s1_divs >= 6 { Some(0.45) } else { None },
+            None,
             plate_blocks,
         );
         let scale = metric_scale_ratio(old_ld, new_metric.log_det_inv_mass(), d);
@@ -1894,6 +1948,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             && stage2_len >= 64
             && d <= 128;
 
+        let stage2_start = step_cursor;
+        let stage2_div_start = stage2_start + (stage2_end - stage2_start) / 2;
+        debug_assert_eq!(usize::midpoint(stage2_start, stage2_end), stage2_div_start);
+
         let mut s2_ws: Vec<WindowChainStat> = Vec::new();
         if can_check_early_exit {
             let probe_len = 256_usize
@@ -1909,9 +1967,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 &metric,
                 step_cursor,
                 probe_end,
-                step_cursor,
+                stage2_start,
                 stage2_end,
-                step_cursor,
+                stage2_start,
                 warm_seed,
                 &cfg2,
                 budget,
@@ -1922,6 +1980,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             );
             step_cursor = probe_end;
 
+            let s2a_elig: u64 = ws2a.iter().map(|w| w.stats.eligible_transitions).sum();
             let s2a_divs: u64 = ws2a.iter().map(|w| w.stats.divergences).sum();
             let cand_metric = fit_v06_metric(
                 &states,
@@ -1930,6 +1989,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 cfg.max_dense_dim,
                 false,
                 None,
+                None,
                 plate_blocks,
             );
             let metric_stable = u32::from(metric_is_stable(&metric, &cand_metric));
@@ -1937,14 +1997,15 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             let no_energy_spikes = u32::from(check_energy_tail_ok(&states, d));
             let no_funnel_accepted = u32::from(funnels.is_empty() && cond_gaussian.is_none());
             let rhat_clean = u32::from(window_lp_rhat_clean(&states));
-            if v06_early_warmup_exit(
-                metric_stable,
-                eps_aligned,
-                no_energy_spikes,
-                no_funnel_accepted,
-                rhat_clean,
-                s2a_divs.min(u32::MAX as u64) as u32,
-            ) == 1
+            if s2a_elig >= 32
+                && v06_early_warmup_exit(
+                    metric_stable,
+                    eps_aligned,
+                    no_energy_spikes,
+                    no_funnel_accepted,
+                    rhat_clean,
+                    s2a_divs.min(u32::MAX as u64) as u32,
+                ) == 1
             {
                 early_exit_taken = true;
                 stage2_probe_clean = true;
@@ -1972,9 +2033,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 &metric,
                 step_cursor,
                 stage2_end,
-                step_cursor,
+                stage2_start,
                 stage2_end,
-                step_cursor,
+                stage2_start,
                 warm_seed,
                 &cfg2,
                 budget,
@@ -2067,13 +2128,12 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             let old_dense = metric.has_dense();
             let old_plate = metric.has_plate();
             let old_rank = metric.rank();
-            let corr_override = if high_d_stiff_funnel {
-                Some(0.30)
-            } else if stage2_divs_total >= 6 {
+            let corr_override = if high_d_stiff_funnel || stage2_divs_total >= 6 {
                 Some(0.45)
             } else {
                 None
             };
+            let max_rank_override = high_d_stiff_funnel.then_some(36);
             let final_metric = fit_v06_metric(
                 &states,
                 &metric,
@@ -2081,6 +2141,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 cfg.max_dense_dim,
                 false,
                 corr_override,
+                max_rank_override,
                 plate_blocks,
             );
             let scale = metric_scale_ratio(old_ld, final_metric.log_det_inv_mass(), d);
@@ -2181,8 +2242,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             &metric,
             step_cursor,
             stage3_end,
-            stage3_end,
-            stage3_end,
+            step_cursor,
+            step_cursor,
             step_cursor,
             warm_seed,
             &cfg3,
@@ -2228,6 +2289,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     // - `d > 200`: `delta_h = 1.60` + `cap = 2` so full `max_tree_depth = 10` trajectories stay
     //   fast while suppressing funnel divergences by 20x-50x.
     let smooth_disable = !high_d_stiff_funnel
+        && funnels.is_empty()
+        && cond_gaussian.is_none()
         && v06_walnuts_smooth_disable(
             u32::from(stage2_rough),
             u32::from(stage3_rough),
@@ -2293,15 +2356,14 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         .sum::<f64>()
         / (c as f64);
 
+    diag.cond_gaussian_active = cond_gaussian.is_some();
+    diag.subspace_funnel_active = !funnels.is_empty();
     if let Some(note) = cg_note {
-        diag.cond_gaussian_active = true;
-        diag.subspace_funnel_active = true;
         diag.notes.push(note);
     }
     if !funnels.is_empty() {
         let ranks: Vec<usize> = funnels.iter().map(SubspaceFunnel::n_children).collect();
         diag.funnel_children = ranks.iter().sum();
-        diag.subspace_funnel_active = true;
         diag.notes.push(format!(
             "Black-box SubspaceFunnel active: child ranks {ranks:?}"
         ));
@@ -2568,5 +2630,19 @@ mod tests {
         assert!(divergences_escalate(3, &stats));
         assert!(divergences_escalate(1, &[(25, 300); 4]));
         assert!(divergences_escalate(u64::MAX, &stats));
+    }
+
+    #[test]
+    fn metric_is_stable_detects_off_diagonal_sign_flip() {
+        let pos = LowRankDiagMetric::from_dense_cholesky(
+            &[1.0, 1.0],
+            &[1.0, 0.0, 0.99, (1.0_f64 - 0.99 * 0.99).sqrt()],
+        );
+        let neg = LowRankDiagMetric::from_dense_cholesky(
+            &[1.0, 1.0],
+            &[1.0, 0.0, -0.99, (1.0_f64 - 0.99 * 0.99).sqrt()],
+        );
+        assert!(metric_is_stable(&pos, &pos));
+        assert!(!metric_is_stable(&pos, &neg));
     }
 }

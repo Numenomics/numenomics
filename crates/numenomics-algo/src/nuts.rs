@@ -4032,7 +4032,6 @@ fn fit_low_rank_from_whitened(
                         let v_a = evd_a.U();
                         let w_shrink = n_f / (n_f + (2.0 * (k_cand as f64)).max(10.0));
                         let high_rank_thresh = if v06_balanced && n >= 256 { 24 } else { 6 };
-                        let mp_sqrt = mp_edge.sqrt();
                         let mut kept_basis: Vec<Vec<f64>> = Vec::with_capacity(k_cand);
                         let mut kept_delta: Vec<f64> = Vec::with_capacity(k_cand);
                         let mut order: Vec<usize> = (0..k_cand).collect();
@@ -4046,14 +4045,47 @@ fn fit_low_rank_from_whitened(
                             if !raw_lam.is_finite() || raw_lam <= 0.0 {
                                 continue;
                             }
-                            let lam = (w_shrink * raw_lam.ln()).exp();
                             let high_rank = kept_basis.len() >= high_rank_thresh;
-                            let dead_hi = if high_rank {
-                                1.75_f64.max(mp_sqrt)
-                            } else if v06_balanced {
-                                1.25_f64.max(0.85 * mp_sqrt)
+                            let base_coh = if v06_balanced && !high_rank {
+                                1.35_f64
+                            } else if high_rank {
+                                2.0_f64
                             } else {
-                                1.35_f64.max(mp_sqrt)
+                                1.5_f64
+                            };
+                            let mp_factor = if v06_balanced { 0.65 } else { 0.85 };
+                            let coh = base_coh.max(mp_factor * mp_edge);
+                            // Directional Fisher coherence check: accept an eigenvector only if
+                            // position variance and inverse gradient variance agree in direction.
+                            let mut r_c = 0.0_f64;
+                            let mut g_quad = 0.0_f64;
+                            for i in 0..k_cand {
+                                let vi = v_a[(i, idx)];
+                                let mut ci = 0.0_f64;
+                                let mut gi = 0.0_f64;
+                                for j in 0..k_cand {
+                                    let vj = v_a[(j, idx)];
+                                    ci += c_sub[(i, j)] * vj;
+                                    gi += g_sub[(i, j)] * vj;
+                                }
+                                r_c += vi * ci;
+                                g_quad += vi * gi;
+                            }
+                            let r_g = g_quad.max(1e-12).recip();
+                            let coherent = r_c.is_finite()
+                                && r_g.is_finite()
+                                && ((r_c > coh && r_g > coh)
+                                    || (r_c < coh.recip() && r_g < coh.recip()));
+                            // Shrink incoherent directions toward 1.0 (filtered out by deadband).
+                            let lam = if coherent {
+                                (w_shrink * raw_lam.ln()).exp()
+                            } else {
+                                1.0
+                            };
+                            let dead_hi = if high_rank {
+                                2.5_f64.max(mp_edge)
+                            } else {
+                                1.65_f64.max(0.75 * mp_edge)
                             };
                             let dead_lo = dead_hi.recip();
                             if !lam.is_finite() || (dead_lo..=dead_hi).contains(&lam) {
@@ -5870,10 +5902,10 @@ fn build_tree<E: GradEvaluator>(
                 let alpha = if divergent {
                     0.0
                 } else if stage3_walnuts_da && halvings > 0 {
-                    // During Stage-3 dual averaging under WALNUTS, tune `eps` to the accepted
-                    // subdivided step's energy error with a mild monotone subdivision penalty
-                    // so `eps` adapts to WALNUTS' bulk scale instead of collapsing to the neck.
-                    ((-step_delta_h.abs()).exp() * 0.90_f64.powi(i32::from(halvings))).min(1.0)
+                    // Stage 3 runs the production WALNUTS micro-stepping kernel so chains traverse
+                    // narrow necks cleanly, while dual averaging tracks macro-step acceptance so
+                    // `eps` never inflates into halving-cap exhaustion.
+                    macro_alpha.unwrap_or_else(|| (-delta_h).exp().min(1.0))
                 } else if let Some(ma) = macro_alpha {
                     ma
                 } else {
@@ -12066,5 +12098,51 @@ mod tests {
         clamp_pooled_step_sizes_after_refresh(&mut pair);
         // Because da.m > 0, clamp inspects da.final_step_size() (= 0.5), NOT noisy eps (= 0.01).
         assert!((pair[0].da.final_step_size() - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn stage3_walnuts_executes_subdivision_when_slow_end_is_stage3_start() {
+        // Stiff target where a single leapfrog step at eps = 0.5 exceeds walnuts_delta_h = 0.05.
+        let dim = 2_usize;
+        let mut eval = DiagGaussian {
+            prec: vec![1.0, 200.0],
+        };
+        let cfg = NutsConfig {
+            enable_walnuts_microstep: true,
+            walnuts_always_in_production: true,
+            walnuts_randomized: false,
+            walnuts_max_halvings: 3,
+            walnuts_delta_h: 0.05,
+            max_tree_depth: 4,
+            ..NutsConfig::default()
+        };
+        let metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
+        let mut state = init_pooled_chain(&mut eval, dim, 0, 2026_1225, &cfg, &[]).expect("init");
+        state.eps = 0.5;
+        state.da.soft_recenter(0.5);
+        state.ws.subdivided = false;
+
+        // Match adaptive_walnuts.rs Stage-3 call: slow_start = slow_end = stage3_start = 100.
+        let win_stats = run_pooled_warmup_window_stats_until(
+            &mut state,
+            &mut eval,
+            &metric,
+            100,
+            110,
+            100,
+            100,
+            100,
+            2026_1225,
+            &cfg,
+            |_, _| {},
+            || false,
+        )
+        .expect("stage3 stats");
+        assert_eq!(win_stats.completed, 10);
+        assert_eq!(win_stats.eligible_transitions, 10);
+        assert!(
+            state.ws.subdivided,
+            "Stage 3 with slow_start=slow_end=stage3_start must execute WALNUTS microsteps"
+        );
     }
 }
