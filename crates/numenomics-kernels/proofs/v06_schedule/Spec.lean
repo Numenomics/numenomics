@@ -40,6 +40,16 @@ def divergencesEscalate (divergences transitions : Nat) : Nat :=
   if decide (3 ≤ divergences) ||
       (decide (0 < divergences) && decide (transitions ≤ divergences * 100)) then 1 else 0
 
+def earlyWarmupExit
+    (metricStable epsAligned noEnergySpikes noFunnelAccepted rhatClean lateDivs : Nat) : Nat :=
+  if (metricStable == 1) && (epsAligned == 1) && (noEnergySpikes == 1) &&
+      (noFunnelAccepted == 1) && (rhatClean == 1) && (lateDivs == 0) then 1 else 0
+
+def walnutsSmoothDisable
+    (stage2Rough stage3Rough lateDivs unevenDepth maxEnergyTailOk : Nat) : Nat :=
+  if (stage2Rough == 0) && (stage3Rough == 0) && (lateDivs == 0) &&
+      (unevenDepth == 0) && (maxEnergyTailOk == 1) then 1 else 0
+
 /-- Each return is exact on every valid entry in MIR Profile v1. -/
 noncomputable def returns (p : Program) (i : Nat) (f : List Val → Val) : Prop :=
   ∃ body, Trusted.MirSemantics.getElem? p.bodies i = some body ∧
@@ -71,6 +81,19 @@ def divergencesEscalateResult : List Val → Val
       u32Word (divergencesEscalate divergences.bits.toNat transitions.bits.toNat)
   | _ => .unit
 
+def earlyWarmupExitResult : List Val → Val
+  | [.scalar ms, .scalar ea, .scalar nes, .scalar nfa, .scalar rc, .scalar ld] =>
+      u32Word (earlyWarmupExit
+        ms.bits.toNat ea.bits.toNat nes.bits.toNat
+        nfa.bits.toNat rc.bits.toNat ld.bits.toNat)
+  | _ => .unit
+
+def walnutsSmoothDisableResult : List Val → Val
+  | [.scalar s2, .scalar s3, .scalar ld, .scalar ud, .scalar tail] =>
+      u32Word (walnutsSmoothDisable
+        s2.bits.toNat s3.bits.toNat ld.bits.toNat ud.bits.toNat tail.bits.toNat)
+  | _ => .unit
+
 noncomputable def specs : Specs := {
   safety := fun _ _ => True
   property := fun p =>
@@ -79,6 +102,8 @@ noncomputable def specs : Specs := {
     returns p 2 warmupStageEndResult ∧
     returns p 3 basinElboDominatesResult ∧
     returns p 4 divergencesEscalateResult ∧
+    returns p 5 earlyWarmupExitResult ∧
+    returns p 6 walnutsSmoothDisableResult ∧
     -- Halving cap algebraic invariants
     (∀ req late uneven,
       halvingCap req late uneven ≤ 5 ∧
@@ -110,7 +135,17 @@ noncomputable def specs : Specs := {
     (∀ d t,
       (divergencesEscalate d t = 0 ∨ divergencesEscalate d t = 1) ∧
       (divergencesEscalate d t = 1 ↔ 3 ≤ d ∨ (0 < d ∧ t ≤ d * 100))) ∧
-    (∀ d d' t, d ≤ d' → divergencesEscalate d t ≤ divergencesEscalate d' t)
+    (∀ d d' t, d ≤ d' → divergencesEscalate d t ≤ divergencesEscalate d' t) ∧
+    -- Early warmup exit: strict conjunction of all 5 smoothness flags and zero late divergences
+    (∀ ms ea nes nfa rc ld,
+      (earlyWarmupExit ms ea nes nfa rc ld = 0 ∨ earlyWarmupExit ms ea nes nfa rc ld = 1) ∧
+      (earlyWarmupExit ms ea nes nfa rc ld = 1 ↔
+        ms = 1 ∧ ea = 1 ∧ nes = 1 ∧ nfa = 1 ∧ rc = 1 ∧ ld = 0)) ∧
+    -- WALNUTS smooth disable: strict conjunction of 4 zero roughness flags and tail ok flag
+    (∀ s2 s3 ld ud tail,
+      (walnutsSmoothDisable s2 s3 ld ud tail = 0 ∨ walnutsSmoothDisable s2 s3 ld ud tail = 1) ∧
+      (walnutsSmoothDisable s2 s3 ld ud tail = 1 ↔
+        s2 = 0 ∧ s3 = 0 ∧ ld = 0 ∧ ud = 0 ∧ tail = 1))
 }
 
 end Spec

@@ -13,7 +13,9 @@
       "v06_dplr_rank_budget",
       "v06_warmup_stage_end",
       "v06_basin_elbo_dominates",
-      "v06_divergences_escalate"
+      "v06_divergences_escalate",
+      "v06_early_warmup_exit",
+      "v06_walnuts_smooth_disable"
     ]
   },
   "proof": {

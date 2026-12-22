@@ -48,5 +48,5 @@ jobs:
       - name: Install cargo-anneal and check the pinned toolchain archive
         run: bash crates/numenomics-kernels/proofs/install.sh
 
-      - name: Verify captured MIR and reject all 18 mutants
+      - name: Verify captured MIR and reject all 19 mutants
         run: bash crates/numenomics-kernels/proofs/verify.sh

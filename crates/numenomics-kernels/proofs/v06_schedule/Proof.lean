@@ -1101,6 +1101,307 @@ private theorem exec_body_4 (d t : Nat) (hd : d < u32Mod) (ht : t < u32Mod) :
       refine exec_storage_dead rfl rfl rfl ?_
       exact exec_return rfl rfl rfl rfl rfl
 
+/-! ### Body 5: `v06_early_warmup_exit` -/
+
+private theorem exec_body_5 (ms ea nes nfa rc ld : Nat)
+    (hms : ms < u32Mod) (hea : ea < u32Mod) (hnes : nes < u32Mod)
+    (hnfa : nfa < u32Mod) (hrc : rc < u32Mod) (hld : ld < u32Mod) :
+    Executes Captured.body_5
+      (mkState 0 0 (initLocalsLoop Captured.body_5
+        [u32Word ms, u32Word ea, u32Word nes, u32Word nfa, u32Word rc, u32Word ld]
+        0 Captured.body_5.locals))
+      (u32Word (earlyWarmupExit ms ea nes nfa rc ld)) := by
+  have h0 : 0 < u32Mod := by unfold u32Mod; decide
+  have h1 : 1 < u32Mod := by unfold u32Mod; decide
+  have hret0 : ∀ (l7 l9 l11 l13 l15 l17 : LocalSlot),
+      deallocateLocal entryMemory l7 = .ok entryMemory →
+      deallocateLocal entryMemory l9 = .ok entryMemory →
+      deallocateLocal entryMemory l11 = .ok entryMemory →
+      deallocateLocal entryMemory l13 = .ok entryMemory →
+      deallocateLocal entryMemory l15 = .ok entryMemory →
+      deallocateLocal entryMemory l17 = .ok entryMemory →
+      Executes Captured.body_5
+        (mkState 13 0 [
+          .immediate none,
+          .immediate (some (u32Word ms)), .immediate (some (u32Word ea)),
+          .immediate (some (u32Word nes)), .immediate (some (u32Word nfa)),
+          .immediate (some (u32Word rc)), .immediate (some (u32Word ld)),
+          l7, .dead, l9, .dead, l11, .dead, l13, .dead, l15, .dead, l17, .dead])
+        (u32Word 0) := by
+    intro l7 l9 l11 l13 l15 l17 d7 d9 d11 d13 d15 d17
+    refine exec_assign rfl rfl rfl (const_u32_ok 0 h0 (tys := Captured.body_5.locals)) (wp_u32 h0 rfl rfl) ?_
+    refine exec_goto rfl rfl rfl rfl ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d17) ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d15) ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d13) ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d11) ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d9) ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d7) ?_
+    exact exec_return rfl rfl rfl rfl rfl
+  have hinit5 : initLocalsLoop Captured.body_5
+      [u32Word ms, u32Word ea, u32Word nes, u32Word nfa, u32Word rc, u32Word ld]
+      0 Captured.body_5.locals =
+      [.immediate none,
+       .immediate (some (u32Word ms)), .immediate (some (u32Word ea)),
+       .immediate (some (u32Word nes)), .immediate (some (u32Word nfa)),
+       .immediate (some (u32Word rc)), .immediate (some (u32Word ld)),
+       .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead] := by
+    simp [Captured.body_5, initLocalsLoop, hasStorageAnnotation, stmtHasStorageMarker,
+      liveUninitSlot, Trusted.MirSemantics.getElem?]
+  rw [hinit5]
+  unfold earlyWarmupExit
+  -- Block 0: ms == 1
+  refine .next rfl ?_
+  refine .next rfl ?_
+  refine exec_assign rfl rfl rfl rfl (wp_u32 hms rfl rfl) ?_
+  refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 1 h1) (u32_cmp_eq hms h1) (wp_bool rfl rfl) ?_
+  refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+  by_cases h_ms : ms = 1
+  · subst h_ms
+    rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+    -- Block 1: ea == 1
+    refine exec_storage_dead rfl rfl rfl ?_
+    refine exec_storage_live rfl rfl rfl ?_
+    refine exec_storage_live rfl rfl rfl ?_
+    refine exec_assign rfl rfl rfl rfl (wp_u32 hea rfl rfl) ?_
+    refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 1 h1) (u32_cmp_eq hea h1) (wp_bool rfl rfl) ?_
+    refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+    by_cases h_ea : ea = 1
+    · subst h_ea
+      rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+      -- Block 2: nes == 1
+      refine exec_storage_dead rfl rfl rfl ?_
+      refine exec_storage_live rfl rfl rfl ?_
+      refine exec_storage_live rfl rfl rfl ?_
+      refine exec_assign rfl rfl rfl rfl (wp_u32 hnes rfl rfl) ?_
+      refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 1 h1) (u32_cmp_eq hnes h1) (wp_bool rfl rfl) ?_
+      refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+      by_cases h_nes : nes = 1
+      · subst h_nes
+        rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+        -- Block 3: nfa == 1
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_storage_live rfl rfl rfl ?_
+        refine exec_storage_live rfl rfl rfl ?_
+        refine exec_assign rfl rfl rfl rfl (wp_u32 hnfa rfl rfl) ?_
+        refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 1 h1) (u32_cmp_eq hnfa h1) (wp_bool rfl rfl) ?_
+        refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+        by_cases h_nfa : nfa = 1
+        · subst h_nfa
+          rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+          -- Block 4: rc == 1
+          refine exec_storage_dead rfl rfl rfl ?_
+          refine exec_storage_live rfl rfl rfl ?_
+          refine exec_storage_live rfl rfl rfl ?_
+          refine exec_assign rfl rfl rfl rfl (wp_u32 hrc rfl rfl) ?_
+          refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 1 h1) (u32_cmp_eq hrc h1) (wp_bool rfl rfl) ?_
+          refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+          by_cases h_rc : rc = 1
+          · subst h_rc
+            rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+            -- Block 5: ld == 0
+            refine exec_storage_dead rfl rfl rfl ?_
+            refine exec_storage_live rfl rfl rfl ?_
+            refine exec_storage_live rfl rfl rfl ?_
+            refine exec_assign rfl rfl rfl rfl (wp_u32 hld rfl rfl) ?_
+            refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 0 h0) (u32_cmp_eq hld h0) (wp_bool rfl rfl) ?_
+            refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+            by_cases h_ld : ld = 0
+            · subst h_ld
+              rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+              simp only [beq_self_eq_true, Bool.and_self, ite_true]
+              refine exec_storage_dead rfl rfl rfl ?_
+              refine exec_assign rfl rfl rfl (const_u32_ok 1 h1 (tys := Captured.body_5.locals)) (wp_u32 h1 rfl rfl) ?_
+              refine exec_goto rfl rfl rfl rfl ?_
+              refine exec_storage_dead rfl rfl rfl ?_
+              refine exec_storage_dead rfl rfl rfl ?_
+              refine exec_storage_dead rfl rfl rfl ?_
+              refine exec_storage_dead rfl rfl rfl ?_
+              refine exec_storage_dead rfl rfl rfl ?_
+              refine exec_storage_dead rfl rfl rfl ?_
+              exact exec_return rfl rfl rfl rfl rfl
+            · rw [decide_eq_false h_ld, ite_eq_right (by decide : ¬ false = true)]
+              have hbeq : (ld == 0) = false := by simp [h_ld]
+              simp only [beq_self_eq_true, hbeq, Bool.and_false, ite_false]
+              refine exec_storage_dead rfl rfl rfl ?_
+              refine exec_goto rfl rfl rfl rfl ?_
+              exact hret0 (.immediate none) (.immediate none) (.immediate none)
+                (.immediate none) (.immediate none) (.immediate none) rfl rfl rfl rfl rfl rfl
+          · rw [decide_eq_false h_rc, ite_eq_right (by decide : ¬ false = true)]
+            have hbeq : (rc == 1) = false := by simp [h_rc]
+            simp only [beq_self_eq_true, hbeq, Bool.and_false, Bool.false_and, ite_false]
+            refine exec_storage_dead rfl rfl rfl ?_
+            refine exec_goto rfl rfl rfl rfl ?_
+            exact hret0 (.immediate none) (.immediate none) (.immediate none)
+              (.immediate none) (.immediate none) .dead rfl rfl rfl rfl rfl rfl
+        · rw [decide_eq_false h_nfa, ite_eq_right (by decide : ¬ false = true)]
+          have hbeq : (nfa == 1) = false := by simp [h_nfa]
+          simp only [beq_self_eq_true, hbeq, Bool.and_false, Bool.false_and, ite_false]
+          refine exec_storage_dead rfl rfl rfl ?_
+          refine exec_goto rfl rfl rfl rfl ?_
+          exact hret0 (.immediate none) (.immediate none) (.immediate none)
+            (.immediate none) .dead .dead rfl rfl rfl rfl rfl rfl
+      · rw [decide_eq_false h_nes, ite_eq_right (by decide : ¬ false = true)]
+        have hbeq : (nes == 1) = false := by simp [h_nes]
+        simp only [beq_self_eq_true, hbeq, Bool.and_false, Bool.false_and, ite_false]
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_goto rfl rfl rfl rfl ?_
+        exact hret0 (.immediate none) (.immediate none) (.immediate none)
+          .dead .dead .dead rfl rfl rfl rfl rfl rfl
+    · rw [decide_eq_false h_ea, ite_eq_right (by decide : ¬ false = true)]
+      have hbeq : (ea == 1) = false := by simp [h_ea]
+      simp only [beq_self_eq_true, hbeq, Bool.and_false, Bool.false_and, ite_false]
+      refine exec_storage_dead rfl rfl rfl ?_
+      refine exec_goto rfl rfl rfl rfl ?_
+      exact hret0 (.immediate none) (.immediate none) .dead
+        .dead .dead .dead rfl rfl rfl rfl rfl rfl
+  · rw [decide_eq_false h_ms, ite_eq_right (by decide : ¬ false = true)]
+    have hbeq : (ms == 1) = false := by simp [h_ms]
+    simp only [hbeq, Bool.false_and, ite_false]
+    refine exec_storage_dead rfl rfl rfl ?_
+    refine exec_goto rfl rfl rfl rfl ?_
+    exact hret0 (.immediate none) .dead .dead .dead .dead .dead rfl rfl rfl rfl rfl rfl
+
+/-! ### Body 6: `v06_walnuts_smooth_disable` -/
+
+private theorem exec_body_6 (s2 s3 ld ud tail : Nat)
+    (hs2 : s2 < u32Mod) (hs3 : s3 < u32Mod) (hld : ld < u32Mod)
+    (hud : ud < u32Mod) (htail : tail < u32Mod) :
+    Executes Captured.body_6
+      (mkState 0 0 (initLocalsLoop Captured.body_6
+        [u32Word s2, u32Word s3, u32Word ld, u32Word ud, u32Word tail]
+        0 Captured.body_6.locals))
+      (u32Word (walnutsSmoothDisable s2 s3 ld ud tail)) := by
+  have h0 : 0 < u32Mod := by unfold u32Mod; decide
+  have h1 : 1 < u32Mod := by unfold u32Mod; decide
+  have hret0 : ∀ (l6 l8 l10 l12 l14 : LocalSlot),
+      deallocateLocal entryMemory l6 = .ok entryMemory →
+      deallocateLocal entryMemory l8 = .ok entryMemory →
+      deallocateLocal entryMemory l10 = .ok entryMemory →
+      deallocateLocal entryMemory l12 = .ok entryMemory →
+      deallocateLocal entryMemory l14 = .ok entryMemory →
+      Executes Captured.body_6
+        (mkState 11 0 [
+          .immediate none,
+          .immediate (some (u32Word s2)), .immediate (some (u32Word s3)),
+          .immediate (some (u32Word ld)), .immediate (some (u32Word ud)),
+          .immediate (some (u32Word tail)),
+          l6, .dead, l8, .dead, l10, .dead, l12, .dead, l14, .dead])
+        (u32Word 0) := by
+    intro l6 l8 l10 l12 l14 d6 d8 d10 d12 d14
+    refine exec_assign rfl rfl rfl (const_u32_ok 0 h0 (tys := Captured.body_6.locals)) (wp_u32 h0 rfl rfl) ?_
+    refine exec_goto rfl rfl rfl rfl ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d14) ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d12) ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d10) ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d8) ?_
+    refine exec_storage_dead rfl rfl rfl (hde := d6) ?_
+    exact exec_return rfl rfl rfl rfl rfl
+  have hinit6 : initLocalsLoop Captured.body_6
+      [u32Word s2, u32Word s3, u32Word ld, u32Word ud, u32Word tail]
+      0 Captured.body_6.locals =
+      [.immediate none,
+       .immediate (some (u32Word s2)), .immediate (some (u32Word s3)),
+       .immediate (some (u32Word ld)), .immediate (some (u32Word ud)),
+       .immediate (some (u32Word tail)),
+       .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead, .dead] := by
+    simp [Captured.body_6, initLocalsLoop, hasStorageAnnotation, stmtHasStorageMarker,
+      liveUninitSlot, Trusted.MirSemantics.getElem?]
+  rw [hinit6]
+  unfold walnutsSmoothDisable
+  -- Block 0: s2 == 0
+  refine .next rfl ?_
+  refine .next rfl ?_
+  refine exec_assign rfl rfl rfl rfl (wp_u32 hs2 rfl rfl) ?_
+  refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 0 h0) (u32_cmp_eq hs2 h0) (wp_bool rfl rfl) ?_
+  refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+  by_cases h_s2 : s2 = 0
+  · subst h_s2
+    rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+    -- Block 1: s3 == 0
+    refine exec_storage_dead rfl rfl rfl ?_
+    refine exec_storage_live rfl rfl rfl ?_
+    refine exec_storage_live rfl rfl rfl ?_
+    refine exec_assign rfl rfl rfl rfl (wp_u32 hs3 rfl rfl) ?_
+    refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 0 h0) (u32_cmp_eq hs3 h0) (wp_bool rfl rfl) ?_
+    refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+    by_cases h_s3 : s3 = 0
+    · subst h_s3
+      rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+      -- Block 2: ld == 0
+      refine exec_storage_dead rfl rfl rfl ?_
+      refine exec_storage_live rfl rfl rfl ?_
+      refine exec_storage_live rfl rfl rfl ?_
+      refine exec_assign rfl rfl rfl rfl (wp_u32 hld rfl rfl) ?_
+      refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 0 h0) (u32_cmp_eq hld h0) (wp_bool rfl rfl) ?_
+      refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+      by_cases h_ld : ld = 0
+      · subst h_ld
+        rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+        -- Block 3: ud == 0
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_storage_live rfl rfl rfl ?_
+        refine exec_storage_live rfl rfl rfl ?_
+        refine exec_assign rfl rfl rfl rfl (wp_u32 hud rfl rfl) ?_
+        refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 0 h0) (u32_cmp_eq hud h0) (wp_bool rfl rfl) ?_
+        refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+        by_cases h_ud : ud = 0
+        · subst h_ud
+          rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+          -- Block 4: tail == 1
+          refine exec_storage_dead rfl rfl rfl ?_
+          refine exec_storage_live rfl rfl rfl ?_
+          refine exec_storage_live rfl rfl rfl ?_
+          refine exec_assign rfl rfl rfl rfl (wp_u32 htail rfl rfl) ?_
+          refine exec_assign_bin rfl rfl rfl move_ok (const_u32_ok 1 h1) (u32_cmp_eq htail h1) (wp_bool rfl rfl) ?_
+          refine exec_switch_bool rfl rfl rfl rfl move_ok ?_
+          by_cases h_tail : tail = 1
+          · subst h_tail
+            rw [decide_eq_true rfl, ite_eq_left (rfl : true = true)]
+            simp only [beq_self_eq_true, Bool.and_self, ite_true]
+            refine exec_storage_dead rfl rfl rfl ?_
+            refine exec_assign rfl rfl rfl (const_u32_ok 1 h1 (tys := Captured.body_6.locals)) (wp_u32 h1 rfl rfl) ?_
+            refine exec_goto rfl rfl rfl rfl ?_
+            refine exec_storage_dead rfl rfl rfl ?_
+            refine exec_storage_dead rfl rfl rfl ?_
+            refine exec_storage_dead rfl rfl rfl ?_
+            refine exec_storage_dead rfl rfl rfl ?_
+            refine exec_storage_dead rfl rfl rfl ?_
+            exact exec_return rfl rfl rfl rfl rfl
+          · rw [decide_eq_false h_tail, ite_eq_right (by decide : ¬ false = true)]
+            have hbeq : (tail == 1) = false := by simp [h_tail]
+            simp only [beq_self_eq_true, hbeq, Bool.and_false, ite_false]
+            refine exec_storage_dead rfl rfl rfl ?_
+            refine exec_goto rfl rfl rfl rfl ?_
+            exact hret0 (.immediate none) (.immediate none) (.immediate none)
+              (.immediate none) (.immediate none) rfl rfl rfl rfl rfl
+        · rw [decide_eq_false h_ud, ite_eq_right (by decide : ¬ false = true)]
+          have hbeq : (ud == 0) = false := by simp [h_ud]
+          simp only [beq_self_eq_true, hbeq, Bool.and_false, Bool.false_and, ite_false]
+          refine exec_storage_dead rfl rfl rfl ?_
+          refine exec_goto rfl rfl rfl rfl ?_
+          exact hret0 (.immediate none) (.immediate none) (.immediate none)
+            (.immediate none) .dead rfl rfl rfl rfl rfl
+      · rw [decide_eq_false h_ld, ite_eq_right (by decide : ¬ false = true)]
+        have hbeq : (ld == 0) = false := by simp [h_ld]
+        simp only [beq_self_eq_true, hbeq, Bool.and_false, Bool.false_and, ite_false]
+        refine exec_storage_dead rfl rfl rfl ?_
+        refine exec_goto rfl rfl rfl rfl ?_
+        exact hret0 (.immediate none) (.immediate none) (.immediate none)
+          .dead .dead rfl rfl rfl rfl rfl
+    · rw [decide_eq_false h_s3, ite_eq_right (by decide : ¬ false = true)]
+      have hbeq : (s3 == 0) = false := by simp [h_s3]
+      simp only [beq_self_eq_true, hbeq, Bool.and_false, Bool.false_and, ite_false]
+      refine exec_storage_dead rfl rfl rfl ?_
+      refine exec_goto rfl rfl rfl rfl ?_
+      exact hret0 (.immediate none) (.immediate none) .dead .dead .dead rfl rfl rfl rfl rfl
+  · rw [decide_eq_false h_s2, ite_eq_right (by decide : ¬ false = true)]
+    have hbeq : (s2 == 0) = false := by simp [h_s2]
+    simp only [hbeq, Bool.false_and, ite_false]
+    refine exec_storage_dead rfl rfl rfl ?_
+    refine exec_goto rfl rfl rfl rfl ?_
+    exact hret0 (.immediate none) .dead .dead .dead .dead rfl rfl rfl rfl rfl
+
 /-! ### Lift all 5 bodies into `WellFormed` and `Spec.returns` -/
 
 private theorem ok_0 :
@@ -1194,6 +1495,58 @@ private theorem ok_4 :
     | [_], h => simp [ValidEntryArgs, Captured.body_4, checkArgsMatch] at h
     | _ :: _ :: _ :: _, h => simp [ValidEntryArgs, Captured.body_4, checkArgsMatch] at h
 
+private theorem ok_5 :
+    (∀ args, ValidEntryArgs Captured.body_5 args →
+      WellFormed (entryProgForBody Captured.program 5) { args := args }) ∧
+    Spec.returns Captured.program 5 earlyWarmupExitResult :=
+  body_ok (defId := 5) rfl (by decide) (by decide) fun args hValid => by
+    match args, hValid with
+    | [v0, v1, v2, v3, v4, v5], h =>
+      simp only [ValidEntryArgs, Captured.body_5, List.append, List.drop, List.take,
+        checkArgsMatch, Bool.and_eq_true, Bool.and_true] at h
+      obtain ⟨a0, rfl, ha0⟩ := asU32 h.1
+      obtain ⟨a1, rfl, ha1⟩ := asU32 h.2.1
+      obtain ⟨a2, rfl, ha2⟩ := asU32 h.2.2.1
+      obtain ⟨a3, rfl, ha3⟩ := asU32 h.2.2.2.1
+      obtain ⟨a4, rfl, ha4⟩ := asU32 h.2.2.2.2.1
+      obtain ⟨a5, rfl, ha5⟩ := asU32 h.2.2.2.2.2
+      simp only [earlyWarmupExitResult, u32Word,
+        toNat32 ha0, toNat32 ha1, toNat32 ha2, toNat32 ha3, toNat32 ha4, toNat32 ha5]
+      exact exec_body_5 a0 a1 a2 a3 a4 a5 ha0 ha1 ha2 ha3 ha4 ha5
+    | [], h => simp [ValidEntryArgs, Captured.body_5, checkArgsMatch] at h
+    | [_], h => simp [ValidEntryArgs, Captured.body_5, checkArgsMatch] at h
+    | [_, _], h => simp [ValidEntryArgs, Captured.body_5, checkArgsMatch] at h
+    | [_, _, _], h => simp [ValidEntryArgs, Captured.body_5, checkArgsMatch] at h
+    | [_, _, _, _], h => simp [ValidEntryArgs, Captured.body_5, checkArgsMatch] at h
+    | [_, _, _, _, _], h => simp [ValidEntryArgs, Captured.body_5, checkArgsMatch] at h
+    | _ :: _ :: _ :: _ :: _ :: _ :: _ :: _, h =>
+        simp [ValidEntryArgs, Captured.body_5, checkArgsMatch] at h
+
+private theorem ok_6 :
+    (∀ args, ValidEntryArgs Captured.body_6 args →
+      WellFormed (entryProgForBody Captured.program 6) { args := args }) ∧
+    Spec.returns Captured.program 6 walnutsSmoothDisableResult :=
+  body_ok (defId := 6) rfl (by decide) (by decide) fun args hValid => by
+    match args, hValid with
+    | [v0, v1, v2, v3, v4], h =>
+      simp only [ValidEntryArgs, Captured.body_6, List.drop, List.take,
+        checkArgsMatch, Bool.and_eq_true, Bool.and_true] at h
+      obtain ⟨a0, rfl, ha0⟩ := asU32 h.1
+      obtain ⟨a1, rfl, ha1⟩ := asU32 h.2.1
+      obtain ⟨a2, rfl, ha2⟩ := asU32 h.2.2.1
+      obtain ⟨a3, rfl, ha3⟩ := asU32 h.2.2.2.1
+      obtain ⟨a4, rfl, ha4⟩ := asU32 h.2.2.2.2
+      simp only [walnutsSmoothDisableResult, u32Word,
+        toNat32 ha0, toNat32 ha1, toNat32 ha2, toNat32 ha3, toNat32 ha4]
+      exact exec_body_6 a0 a1 a2 a3 a4 ha0 ha1 ha2 ha3 ha4
+    | [], h => simp [ValidEntryArgs, Captured.body_6, checkArgsMatch] at h
+    | [_], h => simp [ValidEntryArgs, Captured.body_6, checkArgsMatch] at h
+    | [_, _], h => simp [ValidEntryArgs, Captured.body_6, checkArgsMatch] at h
+    | [_, _, _], h => simp [ValidEntryArgs, Captured.body_6, checkArgsMatch] at h
+    | [_, _, _, _], h => simp [ValidEntryArgs, Captured.body_6, checkArgsMatch] at h
+    | _ :: _ :: _ :: _ :: _ :: _ :: _, h =>
+        simp [ValidEntryArgs, Captured.body_6, checkArgsMatch] at h
+
 public theorem verify : Expected.claim := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_⟩
   · intro i body found
@@ -1218,8 +1571,16 @@ public theorem verify : Expected.claim := by
       have he : Captured.body_4 = body := Option.some.inj found
       subst body
       exact ⟨found, by decide, fun args hv _ => ok_4.1 args hv⟩
-    | _ + 5 => cases found
-  · refine ⟨ok_0.2, ok_1.2, ok_2.2, ok_3.2, ok_4.2, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    | 5 =>
+      have he : Captured.body_5 = body := Option.some.inj found
+      subst body
+      exact ⟨found, by decide, fun args hv _ => ok_5.1 args hv⟩
+    | 6 =>
+      have he : Captured.body_6 = body := Option.some.inj found
+      subst body
+      exact ⟨found, by decide, fun args hv _ => ok_6.1 args hv⟩
+    | _ + 7 => cases found
+  · refine ⟨ok_0.2, ok_1.2, ok_2.2, ok_3.2, ok_4.2, ok_5.2, ok_6.2, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro req late uneven
       unfold halvingCap
       dsimp only
@@ -1294,5 +1655,25 @@ public theorem verify : Expected.claim := by
           simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]; omega)]
         exact Nat.le_refl 1
       · exact Nat.zero_le _
+    · intro ms ea nes nfa rc ld
+      unfold earlyWarmupExit
+      by_cases h : (ms == 1) && (ea == 1) && (nes == 1) && (nfa == 1) && (rc == 1) && (ld == 0)
+      · rw [ite_eq_left h]
+        simp only [Bool.and_eq_true, beq_iff_eq] at h
+        simp [h]
+      · rw [ite_eq_right h]
+        refine ⟨Or.inl rfl, ⟨by omega, fun h' => ?_⟩⟩
+        obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ := h'
+        simp at h
+    · intro s2 s3 ld ud tail
+      unfold walnutsSmoothDisable
+      by_cases h : (s2 == 0) && (s3 == 0) && (ld == 0) && (ud == 0) && (tail == 1)
+      · rw [ite_eq_left h]
+        simp only [Bool.and_eq_true, beq_iff_eq] at h
+        simp [h]
+      · rw [ite_eq_right h]
+        refine ⟨Or.inl rfl, ⟨by omega, fun h' => ?_⟩⟩
+        obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := h'
+        simp at h
 
 end Proof
