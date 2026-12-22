@@ -61,3 +61,51 @@ pub const fn v06_basin_elbo_dominates(
         0
     }
 }
+
+pub const fn v06_divergences_escalate(divergences: u32, transitions: u32) -> u32 {
+    if divergences >= 3 || (divergences > 0 && divergences * 100 >= transitions) {
+        1
+    } else {
+        0
+    }
+}
+
+pub const fn v06_early_warmup_exit(
+    metric_stable: u32,
+    eps_aligned: u32,
+    no_energy_spikes: u32,
+    no_funnel_accepted: u32,
+    rhat_clean: u32,
+    late_divs: u32,
+) -> u32 {
+    if metric_stable == 1
+        && eps_aligned == 1
+        && no_energy_spikes == 1
+        && no_funnel_accepted == 1
+        && rhat_clean == 1
+        && late_divs == 0
+    {
+        1
+    } else {
+        0
+    }
+}
+
+pub const fn v06_walnuts_smooth_disable(
+    stage2_rough: u32,
+    stage3_rough: u32,
+    late_divs: u32,
+    uneven_depth: u32,
+    max_energy_tail_ok: u32,
+) -> u32 {
+    if stage2_rough == 0
+        && stage3_rough == 0
+        && late_divs == 0
+        && uneven_depth == 0
+        && max_energy_tail_ok == 1
+    {
+        1
+    } else {
+        0
+    }
+}

@@ -1,4 +1,4 @@
-//! **Cascade v0.6** — Two-Layer SOTA Engine (`Layer-1 Black-Box Adaptive-WALNUTS` +
+//! **Cascade v0.7** — Two-Layer SOTA Engine (`Layer-1 Black-Box Adaptive-WALNUTS` +
 //! `Layer-2 Always-On White-Box Connector` + explicit [`OutputContract`] soundness split).
 //!
 //! Keeps [`crate::cascade::plan`] (`v05`) addressable for side-by-side comparison.
@@ -9,14 +9,20 @@
 //!     sampling so dense coordinate salts never obscure structural sparsity.
 //!   - **Pass 1 — Structural hierarchical non-centering / funnel bijection:** compiles
 //!     acyclic smooth `LocalTape` scale-location maps (single-parent hierarchies, Regularized
-//!     Horseshoe, chained bivariate Cholesky LKJ) into a zero-alloc exact global diffeomorphism.
-//!   - **Pass 2 — Certified conditional-Gaussian Schur collapse (Astra §2.1):** eliminates
-//!     structurally certified log-quadratic blocks over metered HVPs (`1 HVP = 2` grad-equivs)
-//!     verified by `numenomics-kernels::v06_checkers`, lifting core draws back via exact
-//!     conditional Gaussian draws.
+//!     Horseshoe, chained bivariate Cholesky LKJ) into a zero-alloc exact global diffeomorphism,
+//!     with optional Stage-1 partial non-centering (`alpha_c`).
+//!   - **Pass 2 — Certified conditional-Gaussian Schur & Woodbury collapse (Astra §2.1):**
+//!     eliminates structurally certified log-quadratic blocks (diagonal/CPR Schur or `N < P <= 256`
+//!     Woodbury regression) verified by `numenomics-kernels::v06_checkers` and metered probes,
+//!     lifting core draws back via exact conditional Gaussian draws.
 //!   - **Pass 3 — Normalized `F_β = LSE(β a)/β` intra-`logsumexp` scouting:** detects
 //!     `log_sum_exp` / `log_mix` structures from the IR and logs scouting provenance.
 //!   - Falls back 100% seamlessly to Layer-1 black-box whenever `model_graph` is `None`.
+//! - **Layer 1 (Black-Box SOTA):**
+//!   1. Phase-0 parallel multi-start scout + entropy-adjusted Laplace ELBO dead-trap pruning.
+//!   2. Exact Gaussian fast path (`RowMhmc`), genuine equal-mass multimodal path
+//!      (`MultiChartBridge` seeded directly with `scout.basins`), or continuous expanding-window
+//!      `Adaptive-WALNUTS` with black-box `CondGaussianTransport` and `SubspaceFunnel`.
 //! - **Layer 1 (Black-Box SOTA):**
 //!   1. Phase-0 parallel multi-start scout + entropy-adjusted Laplace ELBO dead-trap pruning.
 //!   2. Exact Gaussian fast path (`RowMhmc`), genuine equal-mass multimodal path
@@ -28,29 +34,37 @@
 //!     estimation with replicate MCSE (`v06_output_contract_allows_rqmc(1) == 1`).
 
 pub mod adaptive_walnuts;
-pub mod funnel;
+pub mod cond_gaussian;
 pub mod integral_estimate;
 pub mod schur;
 pub mod scout;
 pub mod subspace_funnel;
+pub mod trace;
 pub mod whitebox;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use numenomics_core::rng::PhaseDomain;
-use numenomics_ir::{CertifiedSchurBlock, ModelGraph};
+use numenomics_algo::nuts::{MAX_DENSE_SPD_DIM, PooledChainState};
+use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_ir::{CertifiedSchurBlock, ModelGraph, WoodburyLinearBlock};
 use numenomics_kernels::v06_checkers::v06_output_contract_allows_rqmc;
 use serde::{Deserialize, Serialize};
 
 use crate::cascade::plan::{
-    BudgetedTarget, CascadeKernel, CascadeRunConfig, EvalBudget, Stopwatch, run_cascade,
+    BudgetedTarget, CascadeKernel, CascadeRunConfig, Deadline, EvalBudget, Stopwatch,
+    run_cascade_with_seeded_basins_and_plan,
 };
-use crate::cascade::v06::adaptive_walnuts::run_adaptive_walnuts_with_counter;
+use crate::cascade::v06::adaptive_walnuts::{
+    Stage1RecenterFn, collect_pooled_histories, run_adaptive_walnuts_mut,
+};
 use crate::cascade::v06::integral_estimate::{
     IntegralEstimateSummary, output_contract_tag, run_integral_estimate,
     run_integral_estimate_mapped,
 };
-use crate::cascade::v06::schur::{SchurCollapseSpec, SchurCollapsedTarget};
+use crate::cascade::v06::schur::{
+    MAX_WOODBURY_P_DIM, SchurCollapseSpec, SchurCollapsedTarget, WoodburyCollapsedTarget,
+};
 use crate::cascade::v06::scout::{ScoutConfig, run_parallel_scout};
 use crate::cascade::v06::whitebox::StructuralPulledTarget;
 use crate::error::VNextError;
@@ -58,7 +72,6 @@ use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target};
 
-pub use funnel::{FunnelNode, FunnelPulledTarget, FunnelTargetEvaluator, MultiParentFunnel};
 pub use integral_estimate::{
     FactorizedLeafLift, IntegralEstimateSummary as V06IntegralEstimateSummary, LeafBlockCandidates,
     eval_factorized_leaf_lift,
@@ -69,7 +82,8 @@ pub use schur::{
 pub use scout::{
     DEAD_TRAP_ELBO_GAP_NATS, DiscoveredBasin, ScoutConfig as V06ScoutConfig, ScoutReport,
 };
-pub use subspace_funnel::{SubspaceFunnel, SubspaceFunnelEvaluator};
+pub use subspace_funnel::{FunnelBlock, SubspaceFunnel};
+pub use trace::{Trace, TraceSink};
 pub use whitebox::StructuralPulledTarget as V06StructuralPulledTarget;
 
 /// Caller-facing statistical output contract (Astra soundness guardrail).
@@ -117,7 +131,8 @@ pub struct V06RunConfig {
     pub parallel_chains: bool,
     /// Output contract (`IndependentBatch` default).
     pub output_contract: OutputContract,
-    /// Enable black-box multi-parent funnel non-centering during warmup.
+    /// Look for funnels in the warmup draws and sample in coordinates that flatten them
+    /// ([`SubspaceFunnel`]).
     pub enable_funnel: bool,
     /// Enable regularized dense Fisher SPD metric for `d <= max_dense_dim` when `n >= 8 * d`.
     pub allow_dense_metric: bool,
@@ -135,6 +150,8 @@ pub struct V06RunConfig {
     pub enable_whitebox_schur: bool,
     /// Maximum CPR HVP colors admitted for metered BridgeStan Schur collapse (`1` = diagonal only).
     pub max_schur_hvp_colors: usize,
+    /// Report scouting, routing and warmup internals to a sink (see [`trace`]).
+    pub trace: Option<Trace>,
 }
 
 impl Default for V06RunConfig {
@@ -148,7 +165,7 @@ impl Default for V06RunConfig {
             seed: 0,
             parallel_chains: true,
             output_contract: OutputContract::IndependentBatch,
-            enable_funnel: false,
+            enable_funnel: true,
             allow_dense_metric: true,
             max_dense_dim: 100,
             use_omelyan_mn2: false,
@@ -157,6 +174,7 @@ impl Default for V06RunConfig {
             enable_whitebox_funnel: true,
             enable_whitebox_schur: true,
             max_schur_hvp_colors: 1,
+            trace: None,
         }
     }
 }
@@ -201,12 +219,15 @@ pub struct V06Diagnostics {
     pub n_warmup_rescues: usize,
     /// Constant-Hessian fast path triggered.
     pub constant_hessian: bool,
-    /// Black-box funnel transformed child count (axis-aligned or rotation-equivariant subspace rank).
+    /// Number of child directions that the black-box [`SubspaceFunnel`] rescales.
     pub funnel_children: usize,
-    /// Funnel children with 2 active scale parents (axis-aligned mode).
+    /// Legacy field kept always-zero for JSON wire compatibility with `apin`.
     pub funnel_two_parent_children: usize,
-    /// True if rotation-equivariant subspace funnel is active.
+    /// True if a black-box [`SubspaceFunnel`] is active.
     pub subspace_funnel_active: bool,
+    /// True if a black-box [`cond_gaussian::CondGaussianTransport`] activated.
+    #[serde(default)]
+    pub cond_gaussian_active: bool,
     /// Number of warmup-only typical-set basin explorers run (0 when smooth/unimodal).
     pub n_basin_explorers: usize,
     /// Whether dense Fisher SPD metric is active.
@@ -315,19 +336,79 @@ fn select_schur_block(mg: &ModelGraph, max_colors: usize) -> Option<&CertifiedSc
         .max_by_key(|b| b.elim_coords.len())
 }
 
-/// Lift all core draws back into original coordinates using exact conditional Gaussian draws,
-/// reserving `lift_cost` atomically against `max_lift_evals` before each lift. Refuses to return
-/// any partial batch on reservation shortage, lift failure, or non-finite mapped draw.
-fn lift_schur_chains<T: Target + Sync>(
-    schur: &SchurCollapsedTarget<'_, T>,
+/// Select the highest-value certified Woodbury low-rank regression block (`N < P <= 256`).
+fn select_woodbury_block(mg: &ModelGraph) -> Option<&WoodburyLinearBlock> {
+    mg.woodbury_blocks
+        .iter()
+        .filter(|b| {
+            b.n_obs >= 1
+                && b.n_obs < b.p_dim
+                && b.p_dim >= 4
+                && b.p_dim <= MAX_WOODBURY_P_DIM
+                && b.elim_coords.len() == b.p_dim
+                && !b.core_coords.is_empty()
+        })
+        .max_by_key(|b| b.p_dim)
+}
+
+/// Detect the largest uniform exchangeable plate (`K >= 2`, `4 <= m <= MAX_DENSE_SPD_DIM`)
+/// from `ModelGraph` for plate-shared block metric adaptation (`I_K ⊗ B`).
+fn select_uniform_plate_blocks(mg: &ModelGraph, dim: usize) -> Option<Vec<Vec<usize>>> {
+    let mut best: Option<(usize, Vec<Vec<usize>>)> = None;
+    for plate in mg.graph.plates() {
+        let k = plate.local_vars.len();
+        if k < 2 {
+            continue;
+        }
+        let m = plate.local_vars[0].len();
+        if !(4..=MAX_DENSE_SPD_DIM).contains(&m) {
+            continue;
+        }
+        if plate.local_vars.iter().any(|inst| inst.len() != m) {
+            continue;
+        }
+        let mut seen = vec![false; dim];
+        let mut disjoint_and_valid = true;
+        for inst in &plate.local_vars {
+            for &idx in inst {
+                if idx >= dim || seen[idx] {
+                    disjoint_and_valid = false;
+                    break;
+                }
+                seen[idx] = true;
+            }
+            if !disjoint_and_valid {
+                break;
+            }
+        }
+        if !disjoint_and_valid {
+            continue;
+        }
+        let coverage = k * m;
+        if best.as_ref().is_none_or(|(c, _)| coverage > *c) {
+            best = Some((coverage, plate.local_vars.clone()));
+        }
+    }
+    best.map(|(_, blocks)| blocks)
+}
+
+/// Lift all core draws back into original coordinates using `lift_one`, reserving `lift_cost`
+/// atomically against `max_lift_evals` before each lift. Refuses to return any partial batch
+/// on reservation shortage, lift failure, or non-finite mapped draw.
+fn lift_collapsed_chains<F>(
+    label: &str,
+    lift_one: F,
     peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
     core_chains: &[Vec<Vec<f64>>],
     cfg: &V06RunConfig,
     max_lift_evals: u64,
     lift_cost: u64,
-) -> Result<Vec<Vec<Vec<f64>>>, String> {
+) -> Result<Vec<Vec<Vec<f64>>>, String>
+where
+    F: Fn(&[f64], &mut Substream) -> Option<Vec<f64>> + Sync,
+{
     if core_chains.is_empty() {
-        return Err("Layer-2 Schur produced no core chains to lift".to_owned());
+        return Err(format!("Layer-2 {label} produced no core chains to lift"));
     }
     let lift_budget_left = AtomicU64::new(max_lift_evals);
     let lift_one_chain = |chain_idx: usize, ch: &Vec<Vec<f64>>| {
@@ -362,7 +443,7 @@ fn lift_schur_chains<T: Target + Sync>(
                 truncated += 1;
                 continue;
             }
-            if let Some(full_u) = schur.lift_draw(u_core, &mut rng) {
+            if let Some(full_u) = lift_one(u_core, &mut rng) {
                 let draw = peeled.push_forward_draw(&full_u);
                 if draw.iter().all(|v| v.is_finite()) {
                     out_ch.push(draw);
@@ -398,18 +479,127 @@ fn lift_schur_chains<T: Target + Sync>(
     }
     if total_lift_failures > 0 {
         return Err(format!(
-            "Layer-2 Schur conditional lift failed on {total_lift_failures} of {total_core_draws} draw(s); refusing to return biased truncated chains"
+            "Layer-2 {label} conditional lift failed on {total_lift_failures} of {total_core_draws} draw(s); refusing to return biased truncated chains"
         ));
     }
     if total_budget_truncated > 0 {
         return Err(format!(
-            "Layer-2 Schur conditional lift exhausted evaluation budget ({total_budget_truncated} of {total_core_draws} draw(s) unlifted); refusing to return truncated chains"
+            "Layer-2 {label} conditional lift exhausted evaluation budget ({total_budget_truncated} of {total_core_draws} draw(s) unlifted); refusing to return truncated chains"
         ));
     }
     if chains.is_empty() || chains.iter().any(|ch| ch.len() < 2) {
-        return Err("Layer-2 Schur produced fewer than 2 draws per chain".to_owned());
+        return Err(format!(
+            "Layer-2 {label} produced fewer than 2 draws per chain"
+        ));
     }
     Ok(chains)
+}
+
+/// Lift all core draws back into original coordinates using exact conditional Gaussian draws.
+fn lift_schur_chains<T: Target + Sync>(
+    schur: &SchurCollapsedTarget<'_, T>,
+    peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
+    core_chains: &[Vec<Vec<f64>>],
+    cfg: &V06RunConfig,
+    max_lift_evals: u64,
+    lift_cost: u64,
+) -> Result<Vec<Vec<Vec<f64>>>, String> {
+    lift_collapsed_chains(
+        "Schur",
+        |u_core, rng| schur.lift_draw(u_core, rng),
+        peeled,
+        core_chains,
+        cfg,
+        max_lift_evals,
+        lift_cost,
+    )
+}
+
+/// Zero-overhead wrapper allowing immutable `&T` to flow through `run_v06_core_mut`.
+struct RefTarget<'a, T: ?Sized>(&'a T);
+
+impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+    #[inline]
+    fn log_density(&self, x: &[f64]) -> f64 {
+        self.0.log_density(x)
+    }
+    #[inline]
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.0.log_density_grad(x, grad)
+    }
+    #[inline]
+    fn normalization(&self) -> NormalizationProvenance {
+        self.0.normalization()
+    }
+    #[inline]
+    fn param_names(&self) -> Vec<String> {
+        self.0.param_names()
+    }
+}
+
+/// Optional Stage-1 partial non-centering callback for white-box `StructuralPulledTarget`.
+/// Keeps `all_alpha_one` untouched when all empirical contraction exponents remain at `1.0`.
+#[allow(dead_code)]
+fn stage1_partial_recenter<T: Target + Sync>(
+    pulled: &mut StructuralPulledTarget<'_, T>,
+    states: &mut [PooledChainState],
+    budget: &EvalBudget,
+    stop: u64,
+    deadline: Option<Deadline>,
+    parallel: bool,
+) -> bool {
+    if pulled.n_funnel_edges() == 0 {
+        return false;
+    }
+    let (pos, grad) = collect_pooled_histories(states, 1024);
+    if pos.len() < 32 {
+        return false;
+    }
+    let old_alpha = pulled.alpha();
+    let new_alpha = pulled.fit_partial_centering_alpha(&pos, &grad, &old_alpha);
+    let changed = old_alpha
+        .iter()
+        .zip(new_alpha.iter())
+        .any(|(&a, &b)| (a - b).abs() > 0.05);
+    if !changed {
+        return false;
+    }
+    let new_thetas: Vec<Vec<f64>> = states
+        .iter()
+        .map(|st| pulled.remap_alpha(&st.theta, &old_alpha, &new_alpha))
+        .collect();
+    if new_thetas.iter().any(|v| v.iter().any(|x| !x.is_finite())) {
+        return false;
+    }
+    pulled.set_alpha(&new_alpha);
+    let eval_one = |k: usize| -> Option<(f64, Vec<f64>)> {
+        let guard = BudgetedTarget::new(&*pulled, budget, stop, u64::MAX, deadline);
+        let v = &new_thetas[k];
+        let mut g = vec![0.0_f64; v.len()];
+        let lp = guard.log_density_grad(v, &mut g);
+        if lp.is_finite() && g.iter().all(|x| x.is_finite()) {
+            Some((lp, g))
+        } else {
+            None
+        }
+    };
+    let mapped: Option<Vec<_>> = if parallel {
+        par_map(states.len(), eval_one).into_iter().collect()
+    } else {
+        (0..states.len()).map(eval_one).collect()
+    };
+    let Some(mapped) = mapped else {
+        pulled.set_alpha(&old_alpha);
+        return false;
+    };
+    for ((st, v_new), (lp, g)) in states.iter_mut().zip(new_thetas).zip(mapped) {
+        st.set_state_after_reparam(v_new, lp, g);
+    }
+    true
 }
 
 /// Core Layer-1 execution on an already-prepared (possibly peeled / non-centered / Schur-collapsed)
@@ -421,6 +611,39 @@ fn run_v06_core<T: Target + Sync>(
     budget: &EvalBudget,
     inner_counter: Option<&EvalCounter>,
     clock: Stopwatch,
+    diag: V06Diagnostics,
+) -> (
+    Vec<Vec<Vec<f64>>>,
+    Option<Vec<f64>>,
+    Option<String>,
+    V06Diagnostics,
+) {
+    let mut wrapped = RefTarget(work_target);
+    run_v06_core_mut(
+        &mut wrapped,
+        cfg,
+        budget,
+        inner_counter,
+        clock,
+        None,
+        None,
+        diag,
+    )
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
+fn run_v06_core_mut<T: Target + Sync>(
+    work_target: &mut T,
+    cfg: &V06RunConfig,
+    budget: &EvalBudget,
+    inner_counter: Option<&EvalCounter>,
+    clock: Stopwatch,
+    plate_blocks: Option<&[Vec<usize>]>,
+    stage1_recenter: Option<Stage1RecenterFn<T>>,
     mut diag: V06Diagnostics,
 ) -> (
     Vec<Vec<Vec<f64>>>,
@@ -452,7 +675,8 @@ fn run_v06_core<T: Target + Sync>(
         warm_stop as usize
     };
     let scout_cfg = ScoutConfig::for_dim(d, scout_budget_cap, cfg.seed, cfg.parallel_chains);
-    let scout_guard = BudgetedTarget::new(work_target, budget, warm_stop, u64::MAX, warm_deadline);
+    let scout_guard =
+        BudgetedTarget::new(&*work_target, budget, warm_stop, u64::MAX, warm_deadline);
     let scout = run_parallel_scout(&scout_guard, scout_cfg);
 
     diag.scout_evals = budget.used();
@@ -485,6 +709,28 @@ fn run_v06_core<T: Target + Sync>(
         None if clean_equal_mass_multimodal => V06Kernel::MultiChartBridge,
         None => V06Kernel::AdaptiveWalnuts,
     };
+
+    trace::event(cfg.trace.as_ref(), "scout", || {
+        serde_json::json!({
+            "evals": scout.evals_used,
+            "raw_clusters": scout.n_raw_clusters,
+            "pruned_traps": scout.n_pruned_traps,
+            "multimodal": scout.multimodal,
+            "barrier_nats": scout.barrier_nats,
+            "constant_hessian": scout.constant_hessian,
+            "exhausted": scout_exhausted,
+            "kernel": selected,
+            "basins": scout.basins.iter().map(|b| serde_json::json!({
+                "mode_lp": b.mode_lp,
+                "elbo": b.elbo,
+                "weight": b.weight,
+                "hits": b.hit_count,
+                "converged": b.converged,
+                "scale_min": b.diag_scale.iter().copied().fold(f64::INFINITY, f64::min),
+                "scale_max": b.diag_scale.iter().copied().fold(0.0, f64::max),
+            })).collect::<Vec<_>>(),
+        })
+    });
 
     if matches!(selected, V06Kernel::RowMhmc | V06Kernel::MultiChartBridge) {
         let rem_evals = if budget_cap == u64::MAX {
@@ -523,7 +769,13 @@ fn run_v06_core<T: Target + Sync>(
                 V06Kernel::AdaptiveWalnuts => unreachable!(),
             }),
         };
-        let out = run_cascade(work_target, &v05_cfg);
+        // Direct scout.basins -> MultiChartBridge handoff (bypasses redundant `find_basins()`).
+        let seeded = if selected == V06Kernel::MultiChartBridge {
+            scout.basins.as_slice()
+        } else {
+            &[]
+        };
+        let (out, _plan) = run_cascade_with_seeded_basins_and_plan(&*work_target, &v05_cfg, seeded);
         diag.kernel = Some(selected);
         diag.step_size = out.diagnostics.step_size;
         diag.thin = out.diagnostics.thin;
@@ -555,7 +807,7 @@ fn run_v06_core<T: Target + Sync>(
         return (out.chains, out.log_weights, out.abstain_reason, diag);
     }
 
-    let aw = run_adaptive_walnuts_with_counter(
+    let aw = run_adaptive_walnuts_mut(
         work_target,
         cfg,
         &scout.basins,
@@ -565,6 +817,8 @@ fn run_v06_core<T: Target + Sync>(
         deadline,
         warm_deadline,
         warm_stop,
+        plate_blocks,
+        stage1_recenter,
         diag,
     );
     (aw.chains, None, aw.abstain_reason, aw.diagnostics)
@@ -595,7 +849,7 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
     let n = cfg.draws_per_chain.max(2);
 
     let mut diag = V06Diagnostics {
-        cascade_version: "0.6.0".to_owned(),
+        cascade_version: "0.7.0".to_owned(),
         output_contract: cfg.output_contract,
         dim: d,
         max_evals: cfg.max_evals as u64,
@@ -668,10 +922,10 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
                 // `libapin_meter.so` 1:1 with zero undercounting!
                 let counted_peeled = Counted::new(&peeled_for_schur, &inner_counter);
                 let mut schur = SchurCollapsedTarget::new_exact_secant(&counted_peeled, spec);
-                // Check budget affordability BEFORE spending up to 4 setup probe evaluations so
-                // tiny caps (`max_evals = 1, 2, 3`) are never exceeded during Schur setup.
+                // Check budget affordability BEFORE spending all metered setup probe evaluations
+                // so tiny caps (`max_evals = 1..7`) are never exceeded during Schur setup.
                 let probe_cost: u64 = if block.diag_prec_exprs.is_some() {
-                    4
+                    SchurCollapsedTarget::<T>::symbolic_diag_probe_cost(block.elim_coords.len())
                 } else {
                     0
                 };
@@ -883,6 +1137,215 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
             }
         }
 
+        // Pass 2b candidate: certified Woodbury low-rank regression collapse (`N < P <= 256`)
+        // when no 1-color diagonal Schur block already activated.
+        if cfg.enable_whitebox_schur
+            && let Some(wb) = select_woodbury_block(mg)
+        {
+            let wb_cert_valid = peeled_for_schur.has_affine_peel()
+                || !(wb.requires_affine_peel
+                    || mg.requires_affine_peel
+                    || mg.affine_peel.is_some());
+            if !wb_cert_valid {
+                diag.notes.push(
+                    "Layer-2 Woodbury certificate invalidated: requires_affine_peel but affine peel is disabled/unavailable"
+                        .to_owned(),
+                );
+            } else {
+                let counted_peeled = Counted::new(&peeled_for_schur, &inner_counter);
+                if let Some(wb_target) =
+                    WoodburyCollapsedTarget::from_model_block(&counted_peeled, d, wb)
+                {
+                    let probe_cost = SchurCollapsedTarget::<T>::symbolic_diag_probe_cost(wb.p_dim);
+                    let lift_cost: u64 = 1;
+                    let lift_reserve = (cfg.n_chains.max(1) as u64)
+                        .saturating_mul(n as u64)
+                        .saturating_mul(lift_cost);
+                    let spent_before = inner_counter.total();
+                    let can_afford_setup = cfg.max_evals == 0
+                        || (cfg.max_evals as u64)
+                            >= spent_before
+                                .saturating_add(probe_cost)
+                                .saturating_add(lift_reserve)
+                                .saturating_add(2);
+                    if !can_afford_setup {
+                        diag.notes.push(
+                            "Layer-2 Woodbury skipped before setup probes: insufficient evaluation budget"
+                                .to_owned(),
+                        );
+                    } else {
+                        let pre_probe_faults = inner_counter.n_faults();
+                        let (verified, _probe_evals) = wb_target.try_verify_probes();
+                        let probe_faulted = inner_counter.n_faults() > pre_probe_faults;
+                        if !verified || probe_faulted {
+                            diag.notes.push(
+                                "Layer-2 Woodbury skipped: precision probe verification failed; falling back"
+                                    .to_owned(),
+                            );
+                        } else {
+                            let evals_per_core: u64 = 2;
+                            let probe_evals_used = inner_counter.total();
+                            let wb_cap = if cfg.max_evals == 0 {
+                                u64::MAX
+                            } else {
+                                let avail = (cfg.max_evals as u64)
+                                    .saturating_sub(probe_evals_used)
+                                    .saturating_sub(lift_reserve);
+                                let ie_reserve =
+                                    if cfg.output_contract == OutputContract::IntegralEstimate {
+                                        (avail / 5).min(4_096)
+                                    } else {
+                                        0
+                                    };
+                                avail.saturating_sub(ie_reserve) / evals_per_core
+                            };
+                            if wb_cap >= 1 {
+                                let wb_budget = EvalBudget::new(wb_cap);
+                                let mut wb_diag = diag.clone();
+                                wb_diag.whitebox_active = true;
+                                wb_diag.whitebox_affine_peeled = peeled_for_schur.has_affine_peel();
+                                wb_diag.whitebox_schur_eliminated = wb.p_dim;
+                                wb_diag.whitebox_schur_hvp_colors = 0;
+                                wb_diag.notes.push(format!(
+                                    "Layer-2 Woodbury collapse active: n={} p={} core={} peeled={}",
+                                    wb.n_obs,
+                                    wb.p_dim,
+                                    wb.core_coords.len(),
+                                    peeled_for_schur.has_affine_peel()
+                                ));
+
+                                let pre_wb_faults = inner_counter.n_faults();
+                                let (core_chains, log_weights, abstain_reason, mut wb_diag) =
+                                    run_v06_core(
+                                        &wb_target,
+                                        cfg,
+                                        &wb_budget,
+                                        Some(&inner_counter),
+                                        clock,
+                                        wb_diag,
+                                    );
+                                let core_faults =
+                                    inner_counter.n_faults().saturating_sub(pre_wb_faults);
+                                if wb_target.stationarity_failures() > 0
+                                    || wb_target.recovery_failures() > 0
+                                    || core_faults > 0
+                                {
+                                    diag.notes.push(format!(
+                                        "Layer-2 Woodbury aborted after {} stationarity, {} recovery, and {} oracle fault(s); falling back",
+                                        wb_target.stationarity_failures(),
+                                        wb_target.recovery_failures(),
+                                        core_faults
+                                    ));
+                                } else {
+                                    let mut chains = Vec::new();
+                                    let mut effective_abstain_reason = abstain_reason;
+                                    if effective_abstain_reason.is_none() {
+                                        let max_lift_evals = if cfg.max_evals == 0 {
+                                            u64::MAX
+                                        } else {
+                                            (cfg.max_evals as u64)
+                                                .saturating_sub(inner_counter.total())
+                                        };
+                                        match lift_collapsed_chains(
+                                            "Woodbury",
+                                            |u_core, rng| wb_target.lift_draw(u_core, rng),
+                                            &peeled_for_schur,
+                                            &core_chains,
+                                            cfg,
+                                            max_lift_evals,
+                                            lift_cost,
+                                        ) {
+                                            Ok(lifted) => chains = lifted,
+                                            Err(msg) => {
+                                                wb_diag.notes.push(msg.clone());
+                                                effective_abstain_reason = Some(msg);
+                                            }
+                                        }
+                                    }
+                                    let mut abstained = effective_abstain_reason.is_some()
+                                        || chains.is_empty()
+                                        || chains.iter().any(|ch| ch.len() < 2);
+                                    let mut integral_estimate = if abstained {
+                                        None
+                                    } else {
+                                        let ie_rem_inner = if cfg.max_evals == 0 {
+                                            u64::MAX
+                                        } else {
+                                            (cfg.max_evals as u64)
+                                                .saturating_sub(inner_counter.total())
+                                        };
+                                        maybe_run_woodbury_integral_estimate(
+                                            &wb_target,
+                                            &peeled_for_schur,
+                                            &core_chains,
+                                            cfg,
+                                            ie_rem_inner,
+                                            evals_per_core.saturating_add(lift_cost),
+                                            &mut wb_diag,
+                                        )
+                                    };
+                                    let post_faults =
+                                        inner_counter.n_faults().saturating_sub(pre_wb_faults);
+                                    if !abstained
+                                        && (wb_target.stationarity_failures() > 0
+                                            || wb_target.recovery_failures() > 0
+                                            || post_faults > 0)
+                                    {
+                                        let msg = format!(
+                                            "Layer-2 Woodbury aborted after {} stationarity, {} recovery, and {} oracle fault(s) during post-sampling stage",
+                                            wb_target.stationarity_failures(),
+                                            wb_target.recovery_failures(),
+                                            post_faults
+                                        );
+                                        wb_diag.notes.push(msg.clone());
+                                        effective_abstain_reason = Some(msg);
+                                        chains.clear();
+                                        integral_estimate = None;
+                                        abstained = true;
+                                    } else if let Some(ref summary) = integral_estimate {
+                                        wb_diag.notes.push(format!(
+                                            "IntegralEstimate (Woodbury orig-coord {}D) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
+                                            d,
+                                            summary.log_z_hat,
+                                            summary.log_z_mcse,
+                                            summary.is_absolute_evidence,
+                                            summary.kish_ess,
+                                            summary.psis_khat,
+                                            summary.defensive_alpha
+                                        ));
+                                    }
+                                    let true_total_evals = inner_counter.total();
+                                    wb_diag.warmup_evals =
+                                        wb_diag.warmup_evals.min(true_total_evals);
+                                    wb_diag.total_evals = true_total_evals;
+                                    wb_diag.sampling_evals =
+                                        true_total_evals.saturating_sub(wb_diag.warmup_evals);
+                                    wb_diag.total_seconds = clock.elapsed();
+                                    wb_diag.sampling_seconds =
+                                        (wb_diag.total_seconds - wb_diag.warmup_seconds).max(0.0);
+                                    wb_diag.n_chains = chains.len();
+                                    wb_diag.draws_per_chain = chains.first().map_or(0, Vec::len);
+                                    return V06RunOutput {
+                                        chains,
+                                        log_weights: if abstained { None } else { log_weights },
+                                        integral_estimate,
+                                        abstained,
+                                        abstain_reason: effective_abstain_reason,
+                                        diagnostics: wb_diag,
+                                    };
+                                }
+                            } else {
+                                diag.notes.push(
+                                    "Layer-2 Woodbury skipped: insufficient remaining budget after probe & lift reserve"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Charge any probe/aborted-Schur inner evals against the shared outer budget.
         let spent_in_schur = inner_counter.total();
         if spent_in_schur > 0 {
@@ -890,12 +1353,17 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
         }
 
         // Pass 0 (Affine Peel) + Pass 1 (Structural Hierarchical Non-Centering / Funnel Bijection).
-        let pulled = StructuralPulledTarget::from_model_graph(
+        let mut pulled = StructuralPulledTarget::from_model_graph(
             target,
             mg,
             cfg.enable_whitebox_peel,
             cfg.enable_whitebox_funnel,
         );
+        let uniform_plates = if pulled.has_affine_peel() || !mg.requires_affine_peel {
+            select_uniform_plate_blocks(mg, d)
+        } else {
+            None
+        };
         if !pulled.is_identity() {
             diag.whitebox_active = true;
             diag.whitebox_affine_peeled = pulled.has_affine_peel();
@@ -908,8 +1376,21 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
                 pulled.n_funnel_edges(),
                 mg.has_log_sum_exp
             ));
-            let (v_chains, log_weights, abstain_reason, mut diag) =
-                run_v06_core(&pulled, cfg, &budget, None, clock, diag);
+            // Automatic Stage-1 partial recentering is disabled pending a held-out deployment gate:
+            // sqrt(var_v / var_g) spuriously re-centered collinear/heavy-tailed coordinates on
+            // Horseshoe and BNN targets. `StructuralPulledTarget::set_alpha` / `remap_alpha` /
+            // `fit_partial_centering_alpha` remain intact for explicit callers and tests.
+            let recenter: Option<Stage1RecenterFn<StructuralPulledTarget<'_, T>>> = None;
+            let (v_chains, log_weights, abstain_reason, mut diag) = run_v06_core_mut(
+                &mut pulled,
+                cfg,
+                &budget,
+                None,
+                clock,
+                uniform_plates.as_deref(),
+                recenter,
+                diag,
+            );
             let ie_rem = if cfg.max_evals == 0 {
                 4_096
             } else {
@@ -918,6 +1399,35 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
             let integral_estimate =
                 maybe_run_mapped_integral_estimate(&pulled, &v_chains, cfg, ie_rem, &mut diag);
             let chains = pulled.push_forward_chains(v_chains);
+            let abstained = abstain_reason.is_some() || chains.is_empty();
+            return V06RunOutput {
+                chains,
+                log_weights,
+                integral_estimate,
+                abstained,
+                abstain_reason,
+                diagnostics: diag,
+            };
+        }
+        if uniform_plates.is_some() {
+            let mut wrapped = RefTarget(target);
+            let (chains, log_weights, abstain_reason, mut diag) = run_v06_core_mut(
+                &mut wrapped,
+                cfg,
+                &budget,
+                None,
+                clock,
+                uniform_plates.as_deref(),
+                None,
+                diag,
+            );
+            let ie_rem = if cfg.max_evals == 0 {
+                4_096
+            } else {
+                budget.remaining()
+            };
+            let integral_estimate =
+                maybe_run_integral_estimate(target, &chains, cfg, ie_rem, &mut diag);
             let abstained = abstain_reason.is_some() || chains.is_empty();
             return V06RunOutput {
                 chains,
@@ -1051,6 +1561,89 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
             ));
             Some(summary)
         }
+        Err(err) => {
+            diag.notes.push(format!("IntegralEstimate skipped: {err}"));
+            None
+        }
+    }
+}
+
+/// Run `IntegralEstimate` under Woodbury collapse using exact Rao-Blackwellized conditional
+/// moments `E[z | u_core]` and `E[z_j^2 | u_core]` in full original `D`-dimensional coordinates.
+fn maybe_run_woodbury_integral_estimate<T: Target + Sync>(
+    wb: &WoodburyCollapsedTarget<'_, T>,
+    peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
+    core_chains: &[Vec<Vec<f64>>],
+    cfg: &V06RunConfig,
+    rem_inner_budget: u64,
+    inner_per_eval: u64,
+    diag: &mut V06Diagnostics,
+) -> Option<IntegralEstimateSummary> {
+    if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
+        return None;
+    }
+    let pilot: Vec<Vec<f64>> = core_chains.iter().flatten().cloned().collect();
+    if pilot.len() < 8 {
+        return None;
+    }
+    let ie_budget = if cfg.max_evals == 0 {
+        4_096
+    } else {
+        (rem_inner_budget / inner_per_eval.max(1)).min(4_096)
+    };
+    if ie_budget < 32 {
+        diag.notes
+            .push("IntegralEstimate skipped: insufficient remaining budget".to_owned());
+        return None;
+    }
+    let spec = wb.spec();
+    let d = spec.total_dim;
+    let b = spec.elim_dim();
+    match run_integral_estimate_mapped(
+        wb,
+        &pilot,
+        cfg.output_contract,
+        cfg.seed,
+        ie_budget,
+        d,
+        |u_core| {
+            let (mean_u, cov_w) = wb.conditional_full_moments(u_core).ok_or_else(|| {
+                VNextError::Numerical("woodbury conditional moments failed".into())
+            })?;
+            if let Some(peel) = peeled.affine_peel() {
+                let mut mean_z = vec![0.0_f64; d];
+                let mut m2_z = vec![0.0_f64; d];
+                for r in 0..d {
+                    let row_off = r * d;
+                    let mut m = 0.0_f64;
+                    for col in 0..d {
+                        m += peel.matrix_a_inv[row_off + col] * (mean_u[col] - peel.shift_b[col]);
+                    }
+                    let mut var_r = 0.0_f64;
+                    for i in 0..b {
+                        let ai = peel.matrix_a_inv[row_off + spec.elim_coords[i]];
+                        if ai == 0.0 {
+                            continue;
+                        }
+                        for j in 0..b {
+                            let aj = peel.matrix_a_inv[row_off + spec.elim_coords[j]];
+                            var_r += ai * cov_w[i * b + j] * aj;
+                        }
+                    }
+                    mean_z[r] = m;
+                    m2_z[r] = m * m + var_r;
+                }
+                Ok((mean_z, m2_z))
+            } else {
+                let mut m2_u: Vec<f64> = mean_u.iter().map(|m| m * m).collect();
+                for i in 0..b {
+                    m2_u[spec.elim_coords[i]] += cov_w[i * b + i];
+                }
+                Ok((mean_u, m2_u))
+            }
+        },
+    ) {
+        Ok(summary) => Some(summary),
         Err(err) => {
             diag.notes.push(format!("IntegralEstimate skipped: {err}"));
             None

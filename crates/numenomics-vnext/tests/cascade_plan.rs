@@ -896,7 +896,14 @@ fn rotated_unimodal_student_t_4d_nu1p5_rejects_cgtt_and_routes_to_bridge() {
     assert!(!diag.cgtt_certified, "{diag:?}");
     assert!(diag.heavy_tailed, "{diag:?}");
     assert_eq!(diag.kernel, Some(CascadeKernel::MultiChartBridge));
-    assert_eq!(diag.bridge_betas, [0.0, 0.5, 1.0]);
+    assert_eq!(diag.bridge_betas.first(), Some(&0.0));
+    assert_eq!(diag.bridge_betas.last(), Some(&1.0));
+    assert!(
+        (2..=6).contains(&diag.bridge_betas.len())
+            && diag.bridge_betas.windows(2).all(|w| w[0] < w[1]),
+        "invalid adaptive bridge ladder: {:?}",
+        diag.bridge_betas
+    );
     assert!(diag.bridge_within_move > 0.0 && diag.bridge_within_move <= 1.0);
     assert!(diag.total_evals <= cfg.max_evals as u64);
 }

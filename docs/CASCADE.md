@@ -6,13 +6,13 @@ Numenomics organizes **Cascade** under the versioned `numenomics_engine::cascade
 
 | Module | Release | Entry points | Reference |
 | :--- | :--- | :--- | :--- |
-| `numenomics_engine::cascade` / `cascade::v06` | **Cascade v0.6** (default) | `run_cascade_v06`, `run_cascade_v06_with_model`, `V06RunConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS + Layer-2 Always-On White-Box IR (`stanc3 --debug-mir` → `ModelGraph`) |
+| `numenomics_engine::cascade` / `cascade::v06` | **Cascade v0.7** (default) | `run_cascade_v06`, `run_cascade_v06_with_model`, `V06RunConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS (black-box `CondGaussianTransport` + `SubspaceFunnel`, smooth early exit & WALNUTS disable) + Layer-2 Always-On White-Box IR (`stanc3 --debug-mir` → `ModelGraph`, Schur + Woodbury collapse, plate-shared metrics) |
 | `numenomics_engine::cascade::v05` | **Cascade v0.5** | `run_cascade`, `run_cascade_with_plan`, `fit_cascade_plan`, `CascadePlan`, `CascadeRunConfig` | [Paper 16](https://papers.numenomics.com/html/16-sota-posterior-engine.html) |
 | `numenomics_engine::cascade::v04` | **Cascade v0.4** | `shell_plan`, `sample_shell`, `sample_slices`, `sample_hmc` | Frozen-transport & conditional-shell prototypes (`cascade-next`) |
 | `numenomics_engine::cascade::v03` | **Cascade v0.3** | `infer`, `infer_fast_approx`, `infer_sbi`, `dispatch`, `tce::run_tce` | [Paper 15](https://papers.numenomics.com/html/15-cascade.html) |
 | `numenomics_engine::cascade::v02` | **Cascade v0.2** | `run_cascade_parallel`, `run_cascade_local`, `CascadeConfig` | Discrete five-route baseline (`numenomics-algo::cascade`) |
 
-### Running Cascade v0.6 (default)
+### Running Cascade v0.7 (default)
 
 ```rust
 use numenomics_engine::cascade::{
@@ -53,7 +53,7 @@ assert!(!out_wb.abstained);
 
 ### Explicit `OutputContract` separation
 
-Cascade v0.6 enforces an explicit contract boundary between sample generation and expectation estimation:
+Cascade v0.7 enforces an explicit contract boundary between sample generation and expectation estimation:
 
 - **`OutputContract::IndependentBatch` (default):** returns fresh MCMC draws or exact conditional-Gaussian lifts only. Antithetic pairs and digital-shift RQMC sequences are statically forbidden (`numenomics_kernels::v06_output_contract_allows_rqmc`) so downstream callers never receive negatively correlated pairs masquerading as i.i.d. draws.
 - **`OutputContract::IntegralEstimate`:** unlocks frozen two-round defensive Student-t + Gaussian mixture importance sampling with Owen-scrambled / XOR digital-shift Sobol nets (`R_0 = 8`), antithetic pairs, and replicate MCSE reporting in `out.integral_estimate`.
@@ -62,9 +62,22 @@ Cascade v0.6 enforces an explicit contract boundary between sample generation an
 
 When a Stan program (`.stan`) or pre-dumped `stanc3 --debug-mir` + data JSON is available, `ModelGraph::from_stan_mir` automatically runs strictly sound structural passes before falling back seamlessly to Layer-1 black-box inference:
 
-- **Pass 0 (Affine peeling):** peels leading `u = A * z + b` transforms to restore axis-aligned sparsity.
-- **Pass 1 (Structural hierarchical non-centering):** extracts exact lower-triangular scale-location DAG bijections (including Regularized Horseshoe and chained bivariate Cholesky blocks) with exact analytical VJP pullbacks.
-- **Pass 2 (Certified conditional-Gaussian Schur collapse):** requires zero opaque leaves (Astra §2.1), verified by `numenomics-kernels`'s Anneal-proved checkers, and evaluates diagonal conditional precision via exact unit-step gradient secant (`ExactSecant`) + setup-verified symbolic diagonal precisions (`SymbolicDiagPrec`) at 2 metered gradient evaluations per reduced step and 1 per exact lift.
+- **Pass 0 (Affine peeling):** peels leading `u = A * z + b` transforms, and compositions of them, to restore axis-aligned sparsity.
+- **Pass 1 (Structural hierarchical non-centering):** extracts exact lower-triangular scale-location DAG bijections (including Regularized Horseshoe and chained bivariate Cholesky blocks) with exact analytical VJP pullbacks and optional Stage-1 empirical partial non-centering (`alpha_c`).
+- **Pass 2 (Certified conditional-Gaussian Schur & Woodbury collapse):** requires zero opaque leaves (Astra §2.1), verified by `numenomics-kernels`'s Anneal-proved checkers, and eliminates either diagonal/CPR blocks via exact unit-step gradient secant + setup-verified symbolic diagonal precisions (`SchurCollapsedTarget`, 2 metered gradient evaluations per reduced step, 1 per exact lift) or certified `N < P <= 256` regression blocks via exact matrix-determinant/Woodbury marginalization (`WoodburyCollapsedTarget`, 2 metered gradient evaluations per reduced step, 1 per Matheron lift).
+- **Plate-shared block metrics:** detects uniform exchangeable plates (`K >= 2`, `4 <= m <= 100`) from `ModelGraph` and fits `D^{1/2} (I_K ⊗ B) D^{1/2}` metrics for `d > 100`.
+
+A target that adds an expression the lifter cannot read keeps the structure of all its other terms: only that term becomes an opaque leaf.
+
+### Layer-1 black-box funnels & smooth fast paths
+
+Without a model (and when `whitebox_funnel_edges == 0`, `d <= 64`), `v06::cond_gaussian` first probes for exponential-precision conditional-Gaussian drivers (`35 + 4d` metered gradient probes) using rank-3 second-difference score-subspace intersection and constructs a bounded exact conditional-Gaussian transport `(t, z)`. When declined, `v06::subspace_funnel` looks for funnels in the warmup draws and their gradients across three disjoint folds (fit, select, and deployed bounded gate), undoing a funnel only if it narrows the range of scales at least twofold on held-out draws. `enable_funnel = false` switches both off.
+
+On multimodal targets, Phase-0 `scout.basins` (including saved local Cholesky factors) are handed directly to `MultiChartBridge` via `run_cascade_with_seeded_basins_and_plan` without re-running `find_basins()`. On verified smooth targets, Anneal-verified `v06_early_warmup_exit` exits warmup early (~step 256) and `v06_walnuts_smooth_disable` disables WALNUTS micro-stepping in production.
+
+### Tracing a run
+
+`numenomics-worker --trace DIR` (or `NUMENOMICS_V06_TRACE=DIR`) writes the warmup draws, gradients and routing decisions of a run to `DIR`. It does not change the run.
 
 ### Running Cascade v0.5 (addressable legacy release)
 
@@ -109,7 +122,7 @@ Older JSON reports keep the observed meeting times. Loading a saved empirical ze
 ```bash
 cargo build --release -p numenomics-engine --bin numenomics-worker
 
-# BridgeStan shared library (defaults to Cascade v0.6; pass `--stan-file` for Layer-2 white-box IR, or `--arm v05` for Cascade v0.5)
+# BridgeStan shared library (defaults to Cascade v0.7; pass `--stan-file` for Layer-2 white-box IR, or `--arm v05` for Cascade v0.5)
 ./target/release/numenomics-worker \
   --bridgestan-so path/to/model_model.so \
   --stan-file path/to/model.stan \

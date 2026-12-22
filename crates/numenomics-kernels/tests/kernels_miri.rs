@@ -1,4 +1,4 @@
-//! Direct contract and Miri tests across all 31 functions in `numenomics_kernels`.
+//! Direct contract and Miri tests across all 34 functions in `numenomics_kernels`.
 
 use numenomics_kernels::{
     cascade, pfn, philox, slot_pool, soa_index, stage, v06_checkers, v06_schedule, walnuts,
@@ -162,6 +162,83 @@ fn v06_schedule_control_contracts() {
         v06_schedule::v06_basin_elbo_dominates(i64::MIN, i64::MIN, 1),
         0
     );
+}
+
+#[test]
+fn v06_early_warmup_exit_and_walnuts_smooth_disable_contracts() {
+    // Only exact (1, 1, 1, 1, 1, 0) allows early warmup exit.
+    assert_eq!(v06_schedule::v06_early_warmup_exit(1, 1, 1, 1, 1, 0), 1);
+    for idx in 0..6_u32 {
+        let mut args = [1_u32, 1, 1, 1, 1, 0];
+        args[idx as usize] = u32::from(idx >= 5);
+        assert_eq!(
+            v06_schedule::v06_early_warmup_exit(
+                args[0], args[1], args[2], args[3], args[4], args[5]
+            ),
+            0,
+            "failed to block exit on arg {idx}"
+        );
+    }
+    assert_eq!(v06_schedule::v06_early_warmup_exit(2, 1, 1, 1, 1, 0), 0);
+    assert_eq!(
+        v06_schedule::v06_early_warmup_exit(1, 1, 1, 1, 1, u32::MAX),
+        0
+    );
+
+    // Only exact (0, 0, 0, 0, 1) allows WALNUTS smooth disable.
+    assert_eq!(v06_schedule::v06_walnuts_smooth_disable(0, 0, 0, 0, 1), 1);
+    for idx in 0..5_u32 {
+        let mut args = [0_u32, 0, 0, 0, 1];
+        args[idx as usize] = u32::from(idx < 4);
+        assert_eq!(
+            v06_schedule::v06_walnuts_smooth_disable(args[0], args[1], args[2], args[3], args[4]),
+            0,
+            "failed to keep WALNUTS enabled on arg {idx}"
+        );
+    }
+    assert_eq!(v06_schedule::v06_walnuts_smooth_disable(0, 0, 0, 0, 2), 0);
+    assert_eq!(
+        v06_schedule::v06_walnuts_smooth_disable(0, 0, u32::MAX, 0, 1),
+        0
+    );
+}
+
+#[test]
+fn v06_divergences_escalate_contracts() {
+    for (divergences, transitions, expected) in [
+        (0_u32, 0_u32, 0_u32),
+        (0, 1, 0),
+        (0, u32::MAX, 0),
+        (1, 0, 1),
+        (1, 100, 1),
+        (1, 101, 0),
+        (2, 200, 1),
+        (2, 201, 0),
+        (2, u32::MAX, 0),
+        (3, u32::MAX, 1),
+        (u32::MAX, 0, 1),
+        (u32::MAX, u32::MAX, 1),
+    ] {
+        assert_eq!(
+            v06_schedule::v06_divergences_escalate(divergences, transitions),
+            expected,
+            "divergences = {divergences}, transitions = {transitions}"
+        );
+    }
+
+    // Exhaustive small range against a u64 reference. Miri gets a smaller grid.
+    let (max_d, max_t) = if cfg!(miri) { (5, 320) } else { (64, 8192) };
+    for divergences in 0..=max_d {
+        for transitions in 0..=max_t {
+            let (d, t) = (u64::from(divergences), u64::from(transitions));
+            let reference = d >= 3 || (d > 0 && d * 100 >= t);
+            assert_eq!(
+                v06_schedule::v06_divergences_escalate(divergences, transitions),
+                u32::from(reference),
+                "divergences = {divergences}, transitions = {transitions}"
+            );
+        }
+    }
 }
 
 #[test]
