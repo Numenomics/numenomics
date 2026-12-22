@@ -1096,6 +1096,7 @@ fn squiggle_rejects_cgtt_across_50_seeds() {
         });
         let fd = fd_target(lp);
         for (kind, target) in [("exact", &exact as &dyn Target), ("fd", &fd)] {
+            let mut moments = Vec::new();
             for seed in 0..50 {
                 let cfg = CascadeRunConfig {
                     max_evals: 120_000,
@@ -1125,12 +1126,27 @@ fn squiggle_rejects_cgtt_across_50_seeds() {
                     assert_eq!(out.n_chains(), cfg.n_chains, "{case}");
                     assert_eq!(out.draws_per_chain(), cfg.draws_per_chain, "{case}");
                     let (mean, var, _) = pooled_stats(&out.chains, 0);
-                    assert!(
-                        mean.abs() < 0.3 && (var / sd.powi(2) - 1.0).abs() < 0.25,
-                        "{case}, mean={mean}, variance={var}"
-                    );
+                    moments.push((mean, var / sd.powi(2) - 1.0));
                 }
             }
+            // Trajectories differ between platforms, so any seed may be an unlucky one. Over 200
+            // seeds the runs are unbiased, with standard deviations of 0.12 (mean) and 0.08
+            // (relative variance). All bounds are at least five of those, or of the average's.
+            let within = |&(mean, var): &(f64, f64), bounds: (f64, f64)| {
+                mean.abs() < bounds.0 && var.abs() < bounds.1
+            };
+            assert!(
+                moments.iter().all(|m| within(m, (0.6, 0.4))),
+                "omega={omega}, {kind}: {moments:?}"
+            );
+            let n = moments.len().max(1) as f64;
+            let sum = moments
+                .iter()
+                .fold((0.0, 0.0), |s, m| (s.0 + m.0, s.1 + m.1));
+            assert!(
+                within(&(sum.0 / n, sum.1 / n), (0.3, 0.25)),
+                "omega={omega}, {kind}: {moments:?}"
+            );
         }
     }
 }
