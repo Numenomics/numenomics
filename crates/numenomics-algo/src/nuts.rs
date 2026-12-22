@@ -912,6 +912,7 @@ impl DenseSpdFactor {
     /// Exact `ln det(A) = 2 * sum_i ln(L_{ii})`.
     #[inline]
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
     pub fn log_det_inv_mass(&self) -> f64 {
         let d = self.dim;
         let mut acc = 0.0_f64;
@@ -1049,6 +1050,7 @@ impl SpdBlock {
     /// Exact `ln det(M_block^{-1}) = 2 * sum_i ln(L_{ii})`.
     #[inline]
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
     pub fn log_det_inv_mass(&self) -> f64 {
         let b = self.indices.len();
         let mut acc = 0.0_f64;
@@ -1159,6 +1161,216 @@ impl SpdBlock {
     }
 }
 
+/// Plate-shared block-diagonal SPD factor (`I_K ⊗ B`) in diagonal-whitened coordinates.
+///
+/// Pools `K * n` whitened samples from `K` exchangeable coordinate blocks of equal size `m`
+/// (e.g. `K = 8` BNN hidden units of size `m = 30`) into a SINGLE regularized `m × m` SPD
+/// Fisher geometric-mean block `B = L L^T`, applied identically to every plate unit in
+/// `O(K m^2)` time with zero heap allocations on the hot path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlateSharedBlockMetric {
+    /// `K` disjoint coordinate blocks, each of length `block_dim`.
+    block_indices: Vec<Vec<usize>>,
+    /// Equal block size `m` (`2 <= m <= MAX_DENSE_SPD_DIM`).
+    block_dim: usize,
+    /// Shared row-major `m × m` lower-triangular Cholesky factor `L` (`B = L L^T`).
+    chol_inv_mass: Vec<f64>,
+    /// Pre-transposed row-major `m × m` upper-triangular factor `L^T`.
+    chol_inv_mass_t: Vec<f64>,
+    /// Shared row-major `m × m` upper-triangular inverse transpose `R = L^{-T}` (`B^{-1} = R R^T`).
+    chol_mass: Vec<f64>,
+    /// Precomputed row-major symmetric `B = L L^T` for single-pass `apply_inv_mass`.
+    inv_mass_block: Vec<f64>,
+}
+
+impl PlateSharedBlockMetric {
+    /// Construct from disjoint equal-length `block_indices` and a row-major `m × m`
+    /// lower-triangular Cholesky factor `L` (`B = L L^T`).
+    #[must_use]
+    pub fn from_lower_cholesky(
+        dim: usize,
+        block_indices: Vec<Vec<usize>>,
+        chol_inv_mass: &[f64],
+    ) -> Option<Self> {
+        let k_blocks = block_indices.len();
+        if k_blocks == 0 {
+            return None;
+        }
+        let m = block_indices[0].len();
+        if !(2..=MAX_DENSE_SPD_DIM).contains(&m) || chol_inv_mass.len() != m * m {
+            return None;
+        }
+        let mut used = vec![false; dim];
+        for blk in &block_indices {
+            if blk.len() != m {
+                return None;
+            }
+            for &idx in blk {
+                if idx >= dim || used[idx] {
+                    return None;
+                }
+                used[idx] = true;
+            }
+        }
+        let df = DenseSpdFactor::from_lower_cholesky(m, chol_inv_mass)?;
+        let mut inv_mass_block = vec![0.0_f64; m * m];
+        for i in 0..m {
+            let row_i = i * m;
+            for j in 0..=i {
+                let row_j = j * m;
+                let aij = simd::dot(
+                    &df.chol_inv_mass[row_i..=row_i + j],
+                    &df.chol_inv_mass[row_j..=row_j + j],
+                );
+                inv_mass_block[row_i + j] = aij;
+                inv_mass_block[row_j + i] = aij;
+            }
+        }
+        Some(Self {
+            block_indices,
+            block_dim: m,
+            chol_inv_mass: df.chol_inv_mass,
+            chol_inv_mass_t: df.chol_inv_mass_t,
+            chol_mass: df.chol_mass,
+            inv_mass_block,
+        })
+    }
+
+    /// Number of exchangeable plate units `K`.
+    #[inline]
+    #[must_use]
+    pub fn num_units(&self) -> usize {
+        self.block_indices.len()
+    }
+
+    /// Block dimension `m` per plate unit.
+    #[inline]
+    #[must_use]
+    pub const fn block_dim(&self) -> usize {
+        self.block_dim
+    }
+
+    /// Exact `ln det(I_K ⊗ B) = K * 2 * sum_i ln(L_{ii})`.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn log_det_inv_mass(&self) -> f64 {
+        let m = self.block_dim;
+        let mut acc = 0.0_f64;
+        for i in 0..m {
+            acc += self.chol_inv_mass[i * m + i].ln();
+        }
+        (self.block_indices.len() as f64) * 2.0 * acc
+    }
+
+    #[inline]
+    fn apply_block_l_in_place(&self, v: &mut [f64]) {
+        let m = self.block_dim;
+        let mut x = [0.0_f64; MAX_DENSE_SPD_DIM];
+        let mut y = [0.0_f64; MAX_DENSE_SPD_DIM];
+        for blk in &self.block_indices {
+            for (r, &idx) in blk.iter().enumerate() {
+                x[r] = v[idx];
+            }
+            simd::lower_tri_matvec(&self.chol_inv_mass, m, &x[..m], &mut y[..m]);
+            for (r, &idx) in blk.iter().enumerate() {
+                v[idx] = y[r];
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_block_lt_in_place(&self, v: &mut [f64]) {
+        let m = self.block_dim;
+        let mut x = [0.0_f64; MAX_DENSE_SPD_DIM];
+        let mut y = [0.0_f64; MAX_DENSE_SPD_DIM];
+        for blk in &self.block_indices {
+            for (r, &idx) in blk.iter().enumerate() {
+                x[r] = v[idx];
+            }
+            simd::upper_tri_matvec(&self.chol_inv_mass_t, m, &x[..m], &mut y[..m]);
+            for (r, &idx) in blk.iter().enumerate() {
+                v[idx] = y[r];
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_block_r_in_place(&self, v: &mut [f64]) {
+        let m = self.block_dim;
+        let mut x = [0.0_f64; MAX_DENSE_SPD_DIM];
+        let mut y = [0.0_f64; MAX_DENSE_SPD_DIM];
+        for blk in &self.block_indices {
+            for (r, &idx) in blk.iter().enumerate() {
+                x[r] = v[idx];
+            }
+            simd::upper_tri_matvec(&self.chol_mass, m, &x[..m], &mut y[..m]);
+            for (r, &idx) in blk.iter().enumerate() {
+                v[idx] = y[r];
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_block_rt_in_place(&self, v: &mut [f64]) {
+        let m = self.block_dim;
+        let mut x = [0.0_f64; MAX_DENSE_SPD_DIM];
+        let mut y = [0.0_f64; MAX_DENSE_SPD_DIM];
+        for blk in &self.block_indices {
+            for (r, &idx) in blk.iter().enumerate() {
+                x[r] = v[idx];
+            }
+            y[..m].fill(0.0);
+            for (j, &xj) in x[..m].iter().enumerate() {
+                let row = j * m;
+                axpy_slice(&mut y[j..m], xj, &self.chol_mass[row + j..row + m]);
+            }
+            for (r, &idx) in blk.iter().enumerate() {
+                v[idx] = y[r];
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_inv_mass_scaled(&self, p: &[f64], scales: &[f64], out: &mut [f64]) {
+        let m = self.block_dim;
+        let mut x = [0.0_f64; MAX_DENSE_SPD_DIM];
+        let mut y = [0.0_f64; MAX_DENSE_SPD_DIM];
+        for (i, (&si, &pi)) in scales.iter().zip(p).enumerate() {
+            out[i] = si * si * pi;
+        }
+        for blk in &self.block_indices {
+            for (r, &idx) in blk.iter().enumerate() {
+                x[r] = scales[idx] * p[idx];
+            }
+            simd::gemv_row_major(&self.inv_mass_block, m, m, &x[..m], &mut y[..m]);
+            for (r, &idx) in blk.iter().enumerate() {
+                out[idx] = scales[idx] * y[r];
+            }
+        }
+    }
+
+    #[inline]
+    fn kinetic_energy_delta(&self, p: &[f64], scales: &[f64]) -> f64 {
+        let m = self.block_dim;
+        let mut d_p = [0.0_f64; MAX_DENSE_SPD_DIM];
+        let mut lt_p = [0.0_f64; MAX_DENSE_SPD_DIM];
+        let mut delta = 0.0_f64;
+        for blk in &self.block_indices {
+            let mut old_sq = 0.0_f64;
+            for (r, &idx) in blk.iter().enumerate() {
+                let sp = scales[idx] * p[idx];
+                d_p[r] = sp;
+                old_sq += sp * sp;
+            }
+            simd::upper_tri_matvec(&self.chol_inv_mass_t, m, &d_p[..m], &mut lt_p[..m]);
+            let new_sq = simd::norm_sq(&lt_p[..m]);
+            delta += new_sq - old_sq;
+        }
+        delta
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct DenseMetricCache {
     factor: DenseSpdFactor,
@@ -1190,6 +1402,8 @@ pub struct LowRankDiagMetric {
     /// Optional boxed full dense SPD factor + fused `M^{-1}` / `L^T D^{1/2}` caches
     /// (`d <= MAX_DENSE_SPD_DIM`). Boxed so diagonal/BdLr metrics stay compact.
     dense: Option<Box<DenseMetricCache>>,
+    /// Optional boxed plate-shared block-diagonal SPD factor (`I_K ⊗ B`).
+    plate: Option<Box<PlateSharedBlockMetric>>,
     /// Optional disjoint small SPD blocks (`b <= 12`) applied in diagonal-whitened coordinates.
     blocks: Vec<SpdBlock>,
     /// Up to `k <= 16` orthonormal rank-1 directions `u_m` in block-whitened coordinates.
@@ -1229,6 +1443,7 @@ impl LowRankDiagMetric {
         Self {
             inv_mass_diag: clean,
             dense: None,
+            plate: None,
             blocks: Vec::new(),
             basis: Vec::new(),
             eig_delta: Vec::new(),
@@ -1280,8 +1495,8 @@ impl LowRankDiagMetric {
     /// setting `inv_mass_diag[j] = scales[j] * scales[j]`.
     #[must_use]
     pub fn from_diag_scales(scales: &[f64]) -> Self {
-        let min_s = 1e-9_f64.sqrt();
-        let max_s = 1e9_f64.sqrt();
+        let min_s = INV_MASS_MIN.sqrt();
+        let max_s = INV_MASS_MAX.sqrt();
         let mut clean = Vec::with_capacity(scales.len());
         let mut sqrt_inv_mass = Vec::with_capacity(scales.len());
         let mut sqrt_mass = Vec::with_capacity(scales.len());
@@ -1298,6 +1513,7 @@ impl LowRankDiagMetric {
         Self {
             inv_mass_diag: clean,
             dense: None,
+            plate: None,
             blocks: Vec::new(),
             basis: Vec::new(),
             eig_delta: Vec::new(),
@@ -1307,6 +1523,183 @@ impl LowRankDiagMetric {
             inv_sqrt_eig_delta: Vec::new(),
             sqrt_eig_delta: Vec::new(),
         }
+    }
+
+    /// Construct a metric carrying a frozen plate-shared block-diagonal SPD factor
+    /// (`M^{-1} = D^{1/2} (I_K ⊗ B) D^{1/2}` where `B = L L^T`).
+    ///
+    /// Falls back to [`Self::diagonal`] if validation or Cholesky inversion fails.
+    #[must_use]
+    pub fn from_plate_shared_blocks(
+        inv_mass_diag: &[f64],
+        block_indices: Vec<Vec<usize>>,
+        chol_block: &[f64],
+    ) -> Self {
+        let mut metric = Self::diagonal(inv_mass_diag);
+        if let Some(plate) = PlateSharedBlockMetric::from_lower_cholesky(
+            inv_mass_diag.len(),
+            block_indices,
+            chol_block,
+        ) {
+            metric.plate = Some(Box::new(plate));
+        }
+        metric
+    }
+
+    /// Pool `K * n` whitened samples across `K` exchangeable coordinate blocks of equal size `m`
+    /// into a single regularized `m × m` SPD Fisher geometric-mean block `B`, returning the
+    /// frozen plate-shared metric `D^{1/2} (I_K ⊗ B) D^{1/2}` (`O(K m^2)` per step).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    pub fn fit_plate_shared_fisher_from_history(
+        positions: &[Vec<f64>],
+        grads: &[Vec<f64>],
+        inv_mass_diag: &[f64],
+        block_indices: &[Vec<usize>],
+    ) -> Self {
+        let dim = inv_mass_diag.len();
+        let base = Self::diagonal(inv_mass_diag);
+        let k_blocks = block_indices.len();
+        if k_blocks == 0 || grads.len() != positions.len() {
+            return base;
+        }
+        let m = block_indices[0].len();
+        if !(2..=MAX_DENSE_SPD_DIM).contains(&m) || block_indices.iter().any(|b| b.len() != m) {
+            return base;
+        }
+        let mut valid_idx: Vec<usize> = Vec::with_capacity(positions.len());
+        for (t, q) in positions.iter().enumerate() {
+            if q.len() == dim && all_finite(q) && grads[t].len() == dim && all_finite(&grads[t]) {
+                valid_idx.push(t);
+            }
+        }
+        let n = valid_idx.len();
+        let total_samples = k_blocks.saturating_mul(n);
+        if n < 2 || total_samples < (2 * m).max(16) {
+            return base;
+        }
+
+        let (w_flat, g_flat, _norm_u_sq, _norm_v_sq) =
+            prepare_whitened_history_with_norms(positions, grads, &valid_idx, &base);
+        let mut u_pool = vec![0.0_f64; total_samples * m];
+        let mut g_pool = vec![0.0_f64; total_samples * m];
+        let mut row_out = 0_usize;
+        for blk in block_indices {
+            for t in 0..n {
+                let src_row = t * dim;
+                let dst_row = row_out * m;
+                for (r, &idx) in blk.iter().enumerate() {
+                    if idx >= dim {
+                        return base;
+                    }
+                    u_pool[dst_row + r] = w_flat[src_row + idx];
+                    g_pool[dst_row + r] = g_flat[src_row + idx];
+                }
+                row_out += 1;
+            }
+        }
+        let n_eff = total_samples as f64;
+        let inv_denom = (n_eff - 1.0).recip();
+        let u_mat = faer::MatRef::from_row_major_slice(&u_pool, total_samples, m);
+        let v_mat = faer::MatRef::from_row_major_slice(&g_pool, total_samples, m);
+        let mut c_q = Mat::zeros(m, m);
+        let mut c_g = Mat::zeros(m, m);
+        faer::linalg::matmul::matmul(
+            c_q.as_mut(),
+            faer::Accum::Replace,
+            u_mat.transpose(),
+            u_mat,
+            inv_denom,
+            faer::Par::Seq,
+        );
+        faer::linalg::matmul::matmul(
+            c_g.as_mut(),
+            faer::Accum::Replace,
+            v_mat.transpose(),
+            v_mat,
+            inv_denom,
+            faer::Par::Seq,
+        );
+        symmetrize_mat_in_place(&mut c_q);
+        symmetrize_mat_in_place(&mut c_g);
+        if !all_finite_mat(&c_q) || !all_finite_mat(&c_g) {
+            return base;
+        }
+
+        let ridge = ((m as f64) / ((total_samples + m) as f64)).clamp(1e-4, 0.40);
+        let keep = 1.0 - ridge;
+        for i in 0..m {
+            for j in 0..m {
+                c_q[(i, j)] *= keep;
+                c_g[(i, j)] *= keep;
+            }
+            c_q[(i, i)] += ridge;
+            c_g[(i, i)] += ridge;
+        }
+
+        let Ok(evd_q) = c_q.self_adjoint_eigen(Side::Lower) else {
+            return base;
+        };
+        let s_q = evd_q.S().column_vector();
+        let w_q: Vec<f64> = (0..m).map(|k| s_q[k].max(1e-8).sqrt()).collect();
+        let cq_half = reconstruct_sym_from_evd(evd_q.U(), &w_q);
+
+        let t_mat = sym_sandwich_faer(&cq_half, &c_g);
+        if !all_finite_mat(&t_mat) {
+            return base;
+        }
+        let Ok(evd_t) = t_mat.self_adjoint_eigen(Side::Lower) else {
+            return base;
+        };
+        let s_t = evd_t.S().column_vector();
+        let w_t: Vec<f64> = (0..m).map(|k| s_t[k].max(1e-8).sqrt().recip()).collect();
+        let t_inv_half = reconstruct_sym_from_evd(evd_t.U(), &w_t);
+
+        let m_inv_raw = sym_sandwich_faer(&cq_half, &t_inv_half);
+        if !all_finite_mat(&m_inv_raw) {
+            return base;
+        }
+        let Ok(evd_m) = m_inv_raw.self_adjoint_eigen(Side::Lower) else {
+            return base;
+        };
+
+        let w = n_eff / (n_eff + 2.0 * (m as f64));
+        let s_m = evd_m.S().column_vector();
+        let mut max_dev = 0.0_f64;
+        let mut lam_shrunk = Vec::with_capacity(m);
+        for k in 0..m {
+            let raw_lam = s_m[k].max(1e-8);
+            let lam = (w * raw_lam.ln())
+                .exp()
+                .clamp(LOW_RANK_EIG_MIN, LOW_RANK_EIG_MAX);
+            if !lam.is_finite() {
+                return base;
+            }
+            max_dev = max_dev.max((lam - 1.0).abs());
+            lam_shrunk.push(lam);
+        }
+        if max_dev < 0.05 {
+            return base;
+        }
+        let b_mat = reconstruct_sym_from_evd(evd_m.U(), &lam_shrunk);
+        if !all_finite_mat(&b_mat) {
+            return base;
+        }
+        let Ok(llt) = b_mat.llt(Side::Lower) else {
+            return base;
+        };
+        let l_ref = llt.L();
+        let mut l_flat = vec![0.0_f64; m * m];
+        for i in 0..m {
+            let diag = l_ref[(i, i)];
+            if !diag.is_finite() || diag <= 1e-12 {
+                return base;
+            }
+            for j in 0..=i {
+                l_flat[i * m + j] = l_ref[(i, j)];
+            }
+        }
+        Self::from_plate_shared_blocks(inv_mass_diag, block_indices.to_vec(), &l_flat)
     }
 
     /// Construct a metric carrying a full dense SPD factor (`M^{-1} = D^{1/2} L L^T D^{1/2}`)
@@ -1458,6 +1851,7 @@ impl LowRankDiagMetric {
             *dst_m = s.recip();
         }
         self.dense = None;
+        self.plate = None;
         self.blocks.clear();
         self.basis.clear();
         self.basis_flat.clear();
@@ -1522,12 +1916,22 @@ impl LowRankDiagMetric {
         self.dense.is_some()
     }
 
-    /// Returns `true` when neither a dense factor, SPD blocks, nor low-rank directions are active
+    /// Returns `true` when a plate-shared block-diagonal SPD factor (`I_K ⊗ B`) is active.
+    #[inline]
+    #[must_use]
+    pub fn has_plate(&self) -> bool {
+        self.plate.is_some()
+    }
+
+    /// Returns `true` when neither a dense factor, plate-shared factor, SPD blocks, nor low-rank directions are active
     /// (purely diagonal fast path).
     #[inline]
     #[must_use]
     pub fn is_diagonal(&self) -> bool {
-        self.basis.is_empty() && self.blocks.is_empty() && self.dense.is_none()
+        self.basis.is_empty()
+            && self.blocks.is_empty()
+            && self.dense.is_none()
+            && self.plate.is_none()
     }
 
     /// Number of active low-rank directions `k` (`0 <= k <= 16`).
@@ -1537,17 +1941,19 @@ impl LowRankDiagMetric {
         self.basis.len()
     }
 
-    /// Exact `ln det(M^{-1}) = sum_i ln(D_ii) + ln det(A_dense) + sum_B 2 * sum_r ln(L_{B,rr}) + sum_m ln(lambda_m)`.
+    /// Exact `ln det(M^{-1}) = sum_i ln(D_ii) + ln det(A_dense) + ln det(I_K ⊗ B) + sum_B 2 * sum_r ln(L_{B,rr}) + sum_m ln(lambda_m)`.
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
     pub fn log_det_inv_mass(&self) -> f64 {
         let diag_log: f64 = self.inv_mass_diag.iter().map(|&v| v.ln()).sum();
         let dense_log: f64 = self
             .dense
             .as_ref()
             .map_or(0.0, |c| c.factor.log_det_inv_mass());
+        let plate_log: f64 = self.plate.as_ref().map_or(0.0, |p| p.log_det_inv_mass());
         let blk_log: f64 = self.blocks.iter().map(SpdBlock::log_det_inv_mass).sum();
         let lr_log: f64 = self.eig_delta.iter().map(|&d| (1.0 + d).ln()).sum();
-        diag_log + dense_log + blk_log + lr_log
+        diag_log + dense_log + plate_log + blk_log + lr_log
     }
 
     /// Compute `out = M^{-1} p` in `O(k d + sum b^2)` time with zero heap allocations.
@@ -1563,6 +1969,11 @@ impl LowRankDiagMetric {
 
         if let Some(dc) = &self.dense {
             simd::gemv_row_major(&dc.inv_mass_full, n, n, p, out);
+            return;
+        }
+
+        if let Some(pl) = &self.plate {
+            pl.apply_inv_mass_scaled(p, &self.sqrt_inv_mass[..n], out);
             return;
         }
 
@@ -1705,6 +2116,17 @@ impl LowRankDiagMetric {
             }
             return;
         }
+        if let Some(pl) = &self.plate {
+            let n = self.sqrt_mass.len();
+            assert_eq!(z.len(), n);
+            assert_eq!(out.len(), n);
+            out.copy_from_slice(z);
+            pl.apply_block_r_in_place(out);
+            for (dst, &sm) in out.iter_mut().zip(&self.sqrt_mass) {
+                *dst *= sm;
+            }
+            return;
+        }
         if self.blocks.is_empty() {
             apply_lr_left_scaled(
                 z,
@@ -1759,6 +2181,16 @@ impl LowRankDiagMetric {
             dc.factor.apply_rt_in_place(out);
             return;
         }
+        if let Some(pl) = &self.plate {
+            let n = self.sqrt_mass.len();
+            assert_eq!(v.len(), n);
+            assert_eq!(out.len(), n);
+            for i in 0..n {
+                out[i] = self.sqrt_mass[i] * v[i];
+            }
+            pl.apply_block_rt_in_place(out);
+            return;
+        }
         if self.blocks.is_empty() {
             apply_lr_right_scaled(
                 v,
@@ -1810,6 +2242,17 @@ impl LowRankDiagMetric {
             assert_eq!(out.len(), n);
             out.copy_from_slice(x);
             dc.factor.apply_l_in_place(out);
+            for (dst, &s) in out.iter_mut().zip(&self.sqrt_inv_mass) {
+                *dst *= s;
+            }
+            return;
+        }
+        if let Some(pl) = &self.plate {
+            let n = self.sqrt_inv_mass.len();
+            assert_eq!(x.len(), n);
+            assert_eq!(out.len(), n);
+            out.copy_from_slice(x);
+            pl.apply_block_l_in_place(out);
             for (dst, &s) in out.iter_mut().zip(&self.sqrt_inv_mass) {
                 *dst *= s;
             }
@@ -1869,6 +2312,16 @@ impl LowRankDiagMetric {
             dc.factor.apply_lt_in_place(out);
             return;
         }
+        if let Some(pl) = &self.plate {
+            let n = self.sqrt_inv_mass.len();
+            assert_eq!(grad_theta.len(), n);
+            assert_eq!(out.len(), n);
+            for i in 0..n {
+                out[i] = self.sqrt_inv_mass[i] * grad_theta[i];
+            }
+            pl.apply_block_lt_in_place(out);
+            return;
+        }
         if self.blocks.is_empty() {
             apply_lr_right_scaled(
                 grad_theta,
@@ -1925,7 +2378,7 @@ impl LowRankDiagMetric {
         let u = &u[..dim];
         let theta_out = &mut theta_out[..dim];
 
-        if self.dense.is_some() || !self.blocks.is_empty() {
+        if self.dense.is_some() || self.plate.is_some() || !self.blocks.is_empty() {
             for i in 0..dim {
                 x[i] += drift * u[i];
             }
@@ -2035,7 +2488,7 @@ impl LowRankDiagMetric {
         let x_out = &mut x_out[..dim];
         let theta_out = &mut theta_out[..dim];
 
-        if self.dense.is_some() || !self.blocks.is_empty() {
+        if self.dense.is_some() || self.plate.is_some() || !self.blocks.is_empty() {
             for i in 0..dim {
                 x_out[i] = x_src[i] + drift * u[i];
             }
@@ -2147,7 +2600,7 @@ impl LowRankDiagMetric {
         let vel = &vel[..dim];
         let force = &mut force_out[..dim];
 
-        if self.dense.is_some() || !self.blocks.is_empty() {
+        if self.dense.is_some() || self.plate.is_some() || !self.blocks.is_empty() {
             if !all_finite(grads) {
                 return (false, 0.0, 0.0);
             }
@@ -2356,6 +2809,11 @@ impl LowRankDiagMetric {
             return 0.5 * simd::upper_tri_matvec_norm_sq(&dc.lt_scaled, n, p);
         }
 
+        if let Some(pl) = &self.plate {
+            let base = simd::weighted_norm_sq(&self.inv_mass_diag, p);
+            return f64::midpoint(base, pl.kinetic_energy_delta(p, &self.sqrt_inv_mass[..n]));
+        }
+
         if self.blocks.is_empty() && self.basis.is_empty() {
             return 0.5 * simd::weighted_norm_sq(&self.inv_mass_diag, p);
         }
@@ -2469,6 +2927,15 @@ impl LowRankDiagMetric {
         if let Some(dc) = &self.dense {
             rng.fill_normal_f64(out);
             dc.factor.apply_r_in_place(out);
+            for i in 0..n {
+                out[i] *= sqrt_mass[i];
+            }
+            return;
+        }
+
+        if let Some(pl) = &self.plate {
+            rng.fill_normal_f64(out);
+            pl.apply_block_r_in_place(out);
             for i in 0..n {
                 out[i] *= sqrt_mass[i];
             }
@@ -2854,7 +3321,7 @@ impl LowRankDiagMetric {
         }
 
         // Ridge / Ledoit-Wolf shrinkage before geometric mean keeps both factors strictly SPD.
-        let ridge = ((dim as f64) / ((n + dim) as f64)).clamp(0.02, 0.40);
+        let ridge = ((dim as f64) / ((n + dim) as f64)).clamp(1e-4, 0.40);
         let keep = 1.0 - ridge;
         for i in 0..dim {
             for j in 0..dim {
@@ -3456,7 +3923,7 @@ fn fit_low_rank_from_whitened(
         }
         v_w[m] = acc_w / denom;
     }
-    if has_grads {
+    let proj_g_opt = if has_grads {
         let g_view = faer::MatRef::from_row_major_slice(g_flat, n, dim);
         let mut proj_g = Mat::zeros(n, k_cand);
         faer::linalg::matmul::matmul(
@@ -3475,7 +3942,10 @@ fn fit_low_rank_from_whitened(
             }
             v_g[m] = acc_g / denom;
         }
-    }
+        Some(proj_g)
+    } else {
+        None
+    };
 
     // Estimate residual bulk scale orthogonal to the candidate subspace so directional
     // ratios measure true anisotropy relative to the ambient diagonal bulk.
@@ -3503,49 +3973,121 @@ fn fit_low_rank_from_whitened(
         (1.0, 1.0)
     };
 
-    let w_shrink = if has_grads {
-        n_f / (n_f + 10.0)
-    } else {
-        n_f / (n_f + (dim as f64).max(10.0))
-    };
-
     let mp_edge = (1.0 + (dim as f64 / n_f).sqrt()).powi(2);
+
+    // When gradients are available, compute the exact small subspace matrix geometric mean
+    // `A = C^{1/2} (C^{1/2} G C^{1/2})^{-1/2} C^{1/2}` on the orthonormal candidate subspace `U`
+    // (`C = U^T C_q U / bulk_w`, `G = U^T C_g U / bulk_g`) instead of discarding coupled
+    // directions where scalar position and inverse-score thresholds disagree.
+    if let Some(proj_g) = proj_g_opt {
+        let mut c_sub = Mat::zeros(k_cand, k_cand);
+        let mut g_sub = Mat::zeros(k_cand, k_cand);
+        faer::linalg::matmul::matmul(
+            c_sub.as_mut(),
+            faer::Accum::Replace,
+            proj_w.transpose(),
+            proj_w.as_ref(),
+            (denom * bulk_w).recip(),
+            faer::Par::Seq,
+        );
+        faer::linalg::matmul::matmul(
+            g_sub.as_mut(),
+            faer::Accum::Replace,
+            proj_g.transpose(),
+            proj_g.as_ref(),
+            (denom * bulk_g).recip(),
+            faer::Par::Seq,
+        );
+        symmetrize_mat_in_place(&mut c_sub);
+        symmetrize_mat_in_place(&mut g_sub);
+        if all_finite_mat(&c_sub) && all_finite_mat(&g_sub) {
+            let ridge = ((k_cand as f64) / ((n + k_cand) as f64)).clamp(1e-4, 0.40);
+            let keep = 1.0 - ridge;
+            for i in 0..k_cand {
+                for j in 0..k_cand {
+                    c_sub[(i, j)] *= keep;
+                    g_sub[(i, j)] *= keep;
+                }
+                c_sub[(i, i)] += ridge;
+                g_sub[(i, i)] += ridge;
+            }
+            if let Ok(evd_q) = c_sub.self_adjoint_eigen(Side::Lower) {
+                let s_q = evd_q.S().column_vector();
+                let w_q: Vec<f64> = (0..k_cand).map(|k| s_q[k].max(1e-8).sqrt()).collect();
+                let cq_half = reconstruct_sym_from_evd(evd_q.U(), &w_q);
+                let t_mat = sym_sandwich_faer(&cq_half, &g_sub);
+                if all_finite_mat(&t_mat)
+                    && let Ok(evd_t) = t_mat.self_adjoint_eigen(Side::Lower)
+                {
+                    let s_t = evd_t.S().column_vector();
+                    let w_t: Vec<f64> = (0..k_cand)
+                        .map(|k| s_t[k].max(1e-8).sqrt().recip())
+                        .collect();
+                    let t_inv_half = reconstruct_sym_from_evd(evd_t.U(), &w_t);
+                    let a_mat = sym_sandwich_faer(&cq_half, &t_inv_half);
+                    if all_finite_mat(&a_mat)
+                        && let Ok(evd_a) = a_mat.self_adjoint_eigen(Side::Lower)
+                    {
+                        let s_a = evd_a.S().column_vector();
+                        let v_a = evd_a.U();
+                        let w_shrink = n_f / (n_f + (2.0 * (k_cand as f64)).max(10.0));
+                        let high_rank_thresh = if v06_balanced && n >= 256 { 24 } else { 6 };
+                        let mp_sqrt = mp_edge.sqrt();
+                        let mut kept_basis: Vec<Vec<f64>> = Vec::with_capacity(k_cand);
+                        let mut kept_delta: Vec<f64> = Vec::with_capacity(k_cand);
+                        let mut order: Vec<usize> = (0..k_cand).collect();
+                        order.sort_by(|&a, &b| {
+                            let da = s_a[a].max(1e-12).ln().abs();
+                            let db = s_a[b].max(1e-12).ln().abs();
+                            db.total_cmp(&da)
+                        });
+                        for idx in order {
+                            let raw_lam = s_a[idx];
+                            if !raw_lam.is_finite() || raw_lam <= 0.0 {
+                                continue;
+                            }
+                            let lam = (w_shrink * raw_lam.ln()).exp();
+                            let high_rank = kept_basis.len() >= high_rank_thresh;
+                            let dead_hi = if high_rank {
+                                1.75_f64.max(mp_sqrt)
+                            } else if v06_balanced {
+                                1.25_f64.max(0.85 * mp_sqrt)
+                            } else {
+                                1.35_f64.max(mp_sqrt)
+                            };
+                            let dead_lo = dead_hi.recip();
+                            if !lam.is_finite() || (dead_lo..=dead_hi).contains(&lam) {
+                                continue;
+                            }
+                            let mut u_rot = vec![0.0_f64; dim];
+                            for m in 0..k_cand {
+                                axpy_slice(&mut u_rot, v_a[(m, idx)], &candidates[m]);
+                            }
+                            let norm = norm_sq_slice(&u_rot).sqrt();
+                            if norm.is_finite() && norm > 1e-6 {
+                                let inv_norm = norm.recip();
+                                for ui in &mut u_rot {
+                                    *ui *= inv_norm;
+                                }
+                                let clamped = lam.clamp(LOW_RANK_EIG_MIN, LOW_RANK_EIG_MAX);
+                                kept_basis.push(u_rot);
+                                kept_delta.push(clamped - 1.0);
+                            }
+                        }
+                        return (kept_basis, kept_delta);
+                    }
+                }
+            }
+        }
+        return (Vec::new(), Vec::new());
+    }
+
+    let w_shrink = n_f / (n_f + (dim as f64).max(10.0));
     let mut kept_basis: Vec<Vec<f64>> = Vec::with_capacity(k_cand);
     let mut kept_delta: Vec<f64> = Vec::with_capacity(k_cand);
     for (m, u) in candidates.into_iter().enumerate() {
-        // Higher ranks (k >= 6) require stricter directional Fisher coherence and stronger
-        // eigenvalue separation so trailing ranks 7..16 only activate on unmistakable coherent
-        // multi-mode structure and never on finite-sample noise.
-        let high_rank_thresh = if v06_balanced && has_grads && n >= 256 {
-            24
-        } else {
-            6
-        };
-        let high_rank = kept_basis.len() >= high_rank_thresh;
-        let raw_lam = if has_grads {
-            if v_w[m].is_finite() && v_w[m] > 1e-15 && v_g[m].is_finite() && v_g[m] > 1e-15 {
-                let ratio_w = v_w[m] / bulk_w;
-                let ratio_g = bulk_g / v_g[m];
-                let base_coh = if v06_balanced && !high_rank {
-                    1.35_f64
-                } else if high_rank {
-                    2.0_f64
-                } else {
-                    1.5_f64
-                };
-                let mp_factor = if v06_balanced { 0.65 } else { 0.85 };
-                let coherence_wide_min = base_coh.max(mp_factor * mp_edge);
-                let coherence_stiff_max = coherence_wide_min.recip();
-                let coherent = (ratio_w > coherence_wide_min && ratio_g > coherence_wide_min)
-                    || (ratio_w < coherence_stiff_max && ratio_g < coherence_stiff_max);
-                if !coherent {
-                    continue;
-                }
-                (ratio_w * ratio_g).sqrt()
-            } else {
-                continue;
-            }
-        } else if v_w[m].is_finite() && v_w[m] > 1e-15 {
+        let high_rank = kept_basis.len() >= 6;
+        let raw_lam = if v_w[m].is_finite() && v_w[m] > 1e-15 {
             v_w[m] / bulk_w
         } else {
             continue;
@@ -3555,22 +4097,10 @@ fn fit_low_rank_from_whitened(
             continue;
         }
         let lam = (w_shrink * raw_lam.ln()).exp();
-        let dead_hi = if v06_balanced && has_grads && !high_rank {
-            1.65_f64.max(0.75 * mp_edge)
-        } else {
-            (if high_rank { 3.0_f64 } else { 2.0_f64 }).max(mp_edge)
-        };
+        let dead_hi = (if high_rank { 3.0_f64 } else { 2.0_f64 }).max(mp_edge);
         let dead_lo = dead_hi.recip();
         if lam.is_finite() && !(dead_lo..=dead_hi).contains(&lam) {
-            // Paired Fisher geometric-mean eigenvalues are self-bounded by misalignment via `v_g`
-            // and can safely use the full `[LOW_RANK_EIG_MIN, LOW_RANK_EIG_MAX]` range; position-only
-            // mode stays conservatively clamped to `[0.05, 20.0]`.
-            let (eig_min, eig_max) = if has_grads {
-                (LOW_RANK_EIG_MIN, LOW_RANK_EIG_MAX)
-            } else {
-                (0.05, 20.0)
-            };
-            let clamped = lam.clamp(eig_min, eig_max);
+            let clamped = lam.clamp(0.05, 20.0);
             kept_basis.push(u);
             kept_delta.push(clamped - 1.0);
         }
@@ -3768,6 +4298,7 @@ fn norm_sq_and_dot_slice(a: &[f64], b: &[f64]) -> (f64, f64) {
 }
 
 /// Fused 3-way dot product `(<basis, v0>, <basis, v1>, <basis, v2>)` reading `basis` once.
+#[cfg(test)]
 #[inline]
 fn dot3_slice(basis: &[f64], v0: &[f64], v1: &[f64], v2: &[f64]) -> (f64, f64, f64) {
     simd::dot3(basis, v0, v1, v2)
@@ -4247,6 +4778,7 @@ fn subspace_top_k(
 ///
 /// Strictly invariant under orbit reversal `(rho, p_minus, p_plus) -> (-rho, -p_plus, -p_minus)`.
 /// Executes in `O(k d)` time with zero heap allocations.
+#[cfg(test)]
 #[inline]
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 fn no_u_turn_rho(rho: &[f64], p_minus: &[f64], p_plus: &[f64], metric: &LowRankDiagMetric) -> bool {
@@ -4263,6 +4795,13 @@ fn no_u_turn_rho(rho: &[f64], p_minus: &[f64], p_plus: &[f64], metric: &LowRankD
         let v = &mut m_inv_rho[..n];
         simd::gemv_row_major(&dc.inv_mass_full, n, n, r_sl, v);
         let (dot_minus, dot_plus) = simd::dot2(v, p_lo, p_hi);
+        return dot_minus >= 0.0 && dot_plus >= 0.0;
+    }
+
+    if let Some(pl) = &metric.plate {
+        let mut v_buf = vec![0.0_f64; n];
+        pl.apply_inv_mass_scaled(r_sl, &metric.sqrt_inv_mass[..n], &mut v_buf);
+        let (dot_minus, dot_plus) = simd::dot2(&v_buf, p_lo, p_hi);
         return dot_minus >= 0.0 && dot_plus >= 0.0;
     }
 
@@ -4475,39 +5014,43 @@ fn no_u_turn_rho(rho: &[f64], p_minus: &[f64], p_plus: &[f64], metric: &LowRankD
     dot_minus >= 0.0 && dot_plus >= 0.0
 }
 
-/// Full merged + cross-boundary generalized U-turn check on `(left, right)` subtrees.
-/// Writes `left_p_sum + right_p_sum` into `tmp` (if `check_cross`, reuses `tmp` for cross sums).
+/// Full merged + cross-boundary generalized U-turn check on `(left, right)` subtrees
+/// using precomputed cached velocities `v = M^{-1} p` (`O(d)` SIMD dot products, zero GEMVs!).
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn check_merged_no_u_turn(
-    left_p_minus: &[f64],
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+fn check_merged_no_u_turn_cached(
+    left_v_minus: &[f64],
     left_p_plus: &[f64],
+    left_v_plus: &[f64],
     left_p_sum: &[f64],
     right_p_minus: &[f64],
-    right_p_plus: &[f64],
+    right_v_minus: &[f64],
+    right_v_plus: &[f64],
     right_p_sum: &[f64],
     check_cross: bool,
-    metric: &LowRankDiagMetric,
     tmp: &mut [f64],
 ) -> bool {
     let n = left_p_sum.len();
     for i in 0..n {
         tmp[i] = left_p_sum[i] + right_p_sum[i];
     }
-    if !no_u_turn_rho(tmp, left_p_minus, right_p_plus, metric) {
+    let (dm, dp) = simd::dot2(tmp, left_v_minus, right_v_plus);
+    if dm < 0.0 || dp < 0.0 {
         return false;
     }
     if check_cross {
         for i in 0..n {
             tmp[i] = left_p_sum[i] + right_p_minus[i];
         }
-        if !no_u_turn_rho(tmp, left_p_minus, right_p_minus, metric) {
+        let (cm, cp) = simd::dot2(tmp, left_v_minus, right_v_minus);
+        if cm < 0.0 || cp < 0.0 {
             return false;
         }
         for i in 0..n {
             tmp[i] = left_p_plus[i] + right_p_sum[i];
         }
-        if !no_u_turn_rho(tmp, left_p_plus, right_p_plus, metric) {
+        let (cm2, cp2) = simd::dot2(tmp, left_v_plus, right_v_plus);
+        if cm2 < 0.0 || cp2 < 0.0 {
             return false;
         }
     }
@@ -4519,12 +5062,16 @@ fn check_merged_no_u_turn(
 struct SubTree {
     theta_minus: Vec<f64>,
     p_minus: Vec<f64>,
+    /// Cached whitened velocity `M^{-1} p_minus` for O(d) U-turn checks.
+    vel_minus: Vec<f64>,
     grad_minus: Vec<f64>,
     lp_minus: f64,
     h_minus: f64,
     log_path_minus: f64,
     theta_plus: Vec<f64>,
     p_plus: Vec<f64>,
+    /// Cached whitened velocity `M^{-1} p_plus` for O(d) U-turn checks.
+    vel_plus: Vec<f64>,
     grad_plus: Vec<f64>,
     lp_plus: f64,
     h_plus: f64,
@@ -4548,12 +5095,14 @@ impl SubTree {
         Self {
             theta_minus: vec![0.0; dim],
             p_minus: vec![0.0; dim],
+            vel_minus: vec![0.0; dim],
             grad_minus: vec![0.0; dim],
             lp_minus: f64::NEG_INFINITY,
             h_minus: f64::INFINITY,
             log_path_minus: 0.0,
             theta_plus: vec![0.0; dim],
             p_plus: vec![0.0; dim],
+            vel_plus: vec![0.0; dim],
             grad_plus: vec![0.0; dim],
             lp_plus: f64::NEG_INFINITY,
             h_plus: f64::INFINITY,
@@ -4591,11 +5140,13 @@ struct NutsWorkspace {
     vel: Vec<f64>,
     theta_minus: Vec<f64>,
     p_minus: Vec<f64>,
+    vel_minus: Vec<f64>,
     grad_minus: Vec<f64>,
     lp_minus: f64,
     h_minus: f64,
     theta_plus: Vec<f64>,
     p_plus: Vec<f64>,
+    vel_plus: Vec<f64>,
     grad_plus: Vec<f64>,
     lp_plus: f64,
     h_plus: f64,
@@ -4630,11 +5181,13 @@ impl NutsWorkspace {
             vel: vec![0.0; dim],
             theta_minus: vec![0.0; dim],
             p_minus: vec![0.0; dim],
+            vel_minus: vec![0.0; dim],
             grad_minus: vec![0.0; dim],
             lp_minus: f64::NEG_INFINITY,
             h_minus: f64::INFINITY,
             theta_plus: vec![0.0; dim],
             p_plus: vec![0.0; dim],
+            vel_plus: vec![0.0; dim],
             grad_plus: vec![0.0; dim],
             lp_plus: f64::NEG_INFINITY,
             h_plus: f64::INFINITY,
@@ -5277,6 +5830,7 @@ fn build_tree<E: GradEvaluator>(
     eps: f64,
     h0: f64,
     config: &NutsConfig,
+    stage3_walnuts_da: bool,
     rng: &mut Substream,
     ws: &mut NutsWorkspace,
 ) -> Result<(), OracleError> {
@@ -5294,9 +5848,9 @@ fn build_tree<E: GradEvaluator>(
             WalnutsStepOutcome::Accepted {
                 lp: lp1,
                 energy,
+                halvings,
                 macro_alpha,
                 log_ratio,
-                ..
             } => {
                 let h1 = energy.unwrap_or_else(|| -lp1 + metric.kinetic_energy(&ws.p_new));
                 let delta_h = h1 - h0;
@@ -5315,6 +5869,11 @@ fn build_tree<E: GradEvaluator>(
                 };
                 let alpha = if divergent {
                     0.0
+                } else if stage3_walnuts_da && halvings > 0 {
+                    // During Stage-3 dual averaging under WALNUTS, tune `eps` to the accepted
+                    // subdivided step's energy error with a mild monotone subdivision penalty
+                    // so `eps` adapts to WALNUTS' bulk scale instead of collapsing to the neck.
+                    ((-step_delta_h.abs()).exp() * 0.90_f64.powi(i32::from(halvings))).min(1.0)
                 } else if let Some(ma) = macro_alpha {
                     ma
                 } else {
@@ -5327,6 +5886,8 @@ fn build_tree<E: GradEvaluator>(
                 sub.p_minus.copy_from_slice(&ws.p_new);
                 sub.p_sum.copy_from_slice(&ws.p_new);
                 core::mem::swap(&mut sub.p_plus, &mut ws.p_new);
+                metric.apply_inv_mass(&sub.p_minus, &mut sub.vel_minus);
+                sub.vel_plus.copy_from_slice(&sub.vel_minus);
                 sub.grad_minus.copy_from_slice(&ws.grad_new);
                 sub.grad_plus.copy_from_slice(&ws.grad_new);
                 core::mem::swap(&mut sub.grad_prop, &mut ws.grad_new);
@@ -5377,7 +5938,18 @@ fn build_tree<E: GradEvaluator>(
         return Ok(());
     }
 
-    build_tree(eval, metric, dir, depth - 1, eps, h0, config, rng, ws)?;
+    build_tree(
+        eval,
+        metric,
+        dir,
+        depth - 1,
+        eps,
+        h0,
+        config,
+        stage3_walnuts_da,
+        rng,
+        ws,
+    )?;
     if !ws.cur_sub.valid {
         return Ok(());
     }
@@ -5403,7 +5975,18 @@ fn build_tree<E: GradEvaluator>(
         }
     }
 
-    build_tree(eval, metric, dir, depth - 1, eps, h0, config, rng, ws)?;
+    build_tree(
+        eval,
+        metric,
+        dir,
+        depth - 1,
+        eps,
+        h0,
+        config,
+        stage3_walnuts_da,
+        rng,
+        ws,
+    )?;
 
     let first = &mut ws.first_stack[depth - 1];
     let second = &mut ws.cur_sub;
@@ -5438,15 +6021,16 @@ fn build_tree<E: GradEvaluator>(
             } else {
                 (&*first, &*second)
             };
-            second.valid = check_merged_no_u_turn(
-                &left.p_minus,
+            second.valid = check_merged_no_u_turn_cached(
+                &left.vel_minus,
                 &left.p_plus,
+                &left.vel_plus,
                 &left.p_sum,
                 &right.p_minus,
-                &right.p_plus,
+                &right.vel_minus,
+                &right.vel_plus,
                 &right.p_sum,
                 depth >= 2,
-                metric,
                 &mut ws.p_sum_tmp,
             );
         }
@@ -5458,6 +6042,7 @@ fn build_tree<E: GradEvaluator>(
     if dir < 0.0 {
         core::mem::swap(&mut second.theta_plus, &mut first.theta_plus);
         core::mem::swap(&mut second.p_plus, &mut first.p_plus);
+        core::mem::swap(&mut second.vel_plus, &mut first.vel_plus);
         core::mem::swap(&mut second.grad_plus, &mut first.grad_plus);
         second.lp_plus = first.lp_plus;
         second.h_plus = first.h_plus;
@@ -5465,6 +6050,7 @@ fn build_tree<E: GradEvaluator>(
     } else {
         core::mem::swap(&mut second.theta_minus, &mut first.theta_minus);
         core::mem::swap(&mut second.p_minus, &mut first.p_minus);
+        core::mem::swap(&mut second.vel_minus, &mut first.vel_minus);
         core::mem::swap(&mut second.grad_minus, &mut first.grad_minus);
         second.lp_minus = first.lp_minus;
         second.h_minus = first.h_minus;
@@ -5496,8 +6082,30 @@ fn nuts_transition<E: GradEvaluator>(
     rng: &mut Substream,
     ws: &mut NutsWorkspace,
 ) -> Result<(f64, bool, f64), OracleError> {
+    nuts_transition_with_walnuts_da(eval, theta, lp, grad, metric, eps, config, false, rng, ws)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss
+)]
+fn nuts_transition_with_walnuts_da<E: GradEvaluator>(
+    eval: &mut E,
+    theta: &mut Vec<f64>,
+    lp: &mut f64,
+    grad: &mut Vec<f64>,
+    metric: &LowRankDiagMetric,
+    eps: f64,
+    config: &NutsConfig,
+    stage3_walnuts_da: bool,
+    rng: &mut Substream,
+    ws: &mut NutsWorkspace,
+) -> Result<(f64, bool, f64), OracleError> {
     metric.sample_momentum(rng, &mut ws.p0);
-    let h0 = -(*lp) + metric.kinetic_energy(&ws.p0);
+    metric.apply_inv_mass(&ws.p0, &mut ws.vel_minus);
+    ws.vel_plus.copy_from_slice(&ws.vel_minus);
+    let h0 = -(*lp) + 0.5 * simd::dot(&ws.p0, &ws.vel_minus);
 
     ws.theta_minus.copy_from_slice(theta);
     ws.p_minus.copy_from_slice(&ws.p0);
@@ -5550,7 +6158,18 @@ fn nuts_transition<E: GradEvaluator>(
             ws.start_log_path = main_log_path_plus;
         }
 
-        build_tree(eval, metric, dir, depth, eps, h0, config, rng, ws)?;
+        build_tree(
+            eval,
+            metric,
+            dir,
+            depth,
+            eps,
+            h0,
+            config,
+            stage3_walnuts_da,
+            rng,
+            ws,
+        )?;
 
         sum_alpha += ws.cur_sub.sum_alpha;
         n_alpha += ws.cur_sub.n_alpha;
@@ -5585,27 +6204,29 @@ fn nuts_transition<E: GradEvaluator>(
 
         let turn_ok = if ws.cur_sub.valid {
             if dir < 0.0 {
-                check_merged_no_u_turn(
-                    &ws.cur_sub.p_minus,
+                check_merged_no_u_turn_cached(
+                    &ws.cur_sub.vel_minus,
                     &ws.cur_sub.p_plus,
+                    &ws.cur_sub.vel_plus,
                     &ws.cur_sub.p_sum,
                     &ws.p_minus,
-                    &ws.p_plus,
+                    &ws.vel_minus,
+                    &ws.vel_plus,
                     &ws.p_sum,
                     depth >= 1,
-                    metric,
                     &mut ws.p_sum_tmp,
                 )
             } else {
-                check_merged_no_u_turn(
-                    &ws.p_minus,
+                check_merged_no_u_turn_cached(
+                    &ws.vel_minus,
                     &ws.p_plus,
+                    &ws.vel_plus,
                     &ws.p_sum,
                     &ws.cur_sub.p_minus,
-                    &ws.cur_sub.p_plus,
+                    &ws.cur_sub.vel_minus,
+                    &ws.cur_sub.vel_plus,
                     &ws.cur_sub.p_sum,
                     depth >= 1,
-                    metric,
                     &mut ws.p_sum_tmp,
                 )
             }
@@ -5619,6 +6240,7 @@ fn nuts_transition<E: GradEvaluator>(
         if dir < 0.0 {
             core::mem::swap(&mut ws.theta_minus, &mut ws.cur_sub.theta_minus);
             core::mem::swap(&mut ws.p_minus, &mut ws.cur_sub.p_minus);
+            core::mem::swap(&mut ws.vel_minus, &mut ws.cur_sub.vel_minus);
             core::mem::swap(&mut ws.grad_minus, &mut ws.cur_sub.grad_minus);
             ws.lp_minus = ws.cur_sub.lp_minus;
             ws.h_minus = ws.cur_sub.h_minus;
@@ -5626,6 +6248,7 @@ fn nuts_transition<E: GradEvaluator>(
         } else {
             core::mem::swap(&mut ws.theta_plus, &mut ws.cur_sub.theta_plus);
             core::mem::swap(&mut ws.p_plus, &mut ws.cur_sub.p_plus);
+            core::mem::swap(&mut ws.vel_plus, &mut ws.cur_sub.vel_plus);
             core::mem::swap(&mut ws.grad_plus, &mut ws.cur_sub.grad_plus);
             ws.lp_plus = ws.cur_sub.lp_plus;
             ws.h_plus = ws.cur_sub.h_plus;
@@ -7176,17 +7799,30 @@ pub fn run_pooled_warmup_window<E: GradEvaluator, F: FnMut(bool, bool)>(
     Ok(())
 }
 
-/// Budget-aware variant of [`run_pooled_warmup_window`].
+/// Exact transition and divergence accounting returned by [`run_pooled_warmup_window_stats_until`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PooledWarmupStats {
+    /// Total warmup transitions completed during this window call.
+    pub completed: usize,
+    /// Exact count of completed transitions in the counted post-midpoint window
+    /// (`step >= late_warmup_start`).
+    pub eligible_transitions: u64,
+    /// Exact count of divergent transitions in the counted post-midpoint window
+    /// (`step >= late_warmup_start`).
+    pub divergences: u64,
+}
+
+/// Budget-aware variant of [`run_pooled_warmup_window`] returning exact post-midpoint
+/// divergence-window counts alongside the number of completed warmup steps.
 ///
-/// Checks `should_stop()` before and after each transition. If `should_stop()` fires after a
-/// transition completes, that transition is cleanly discarded (rolling back `(theta, lp, grad)`
-/// without updating adapter, window stats, dual averaging, or `n_warmup_steps`). Returns the
-/// number of completed warmup steps.
+/// Enables WALNUTS micro-stepping during Stage 3 (`config.enable_walnuts_microstep && step >= slow_end`)
+/// so dual averaging tunes `eps` to the production kernel's bulk scale rather than collapsing
+/// to plain leapfrog's worst-case neck scale.
 ///
 /// # Errors
 /// Propagates any fatal [`OracleError`] from `eval`.
 #[allow(clippy::too_many_arguments)]
-pub fn run_pooled_warmup_window_until<
+pub fn run_pooled_warmup_window_stats_until<
     E: GradEvaluator,
     F: FnMut(bool, bool),
     S: FnMut() -> bool,
@@ -7203,23 +7839,23 @@ pub fn run_pooled_warmup_window_until<
     config: &NutsConfig,
     mut on_step: F,
     mut should_stop: S,
-) -> Result<usize, OracleError> {
+) -> Result<PooledWarmupStats, OracleError> {
     state.window_lps.clear();
     state.window_disp_sq = 0.0;
     state.window_moves = 0;
 
     if start_step >= end_step {
-        return Ok(0);
+        return Ok(PooledWarmupStats::default());
     }
 
     let pilot_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Pilot);
-    let warmup_config = NutsConfig {
+    let plain_warmup_config = NutsConfig {
         enable_walnuts_microstep: false,
         ..config.clone()
     };
     let early_warmup_config = NutsConfig {
         max_tree_depth: config.max_tree_depth.min(5),
-        ..warmup_config.clone()
+        ..plain_warmup_config.clone()
     };
     let late_warmup_start = if slow_end > slow_start {
         usize::midpoint(slow_start, slow_end)
@@ -7230,20 +7866,26 @@ pub fn run_pooled_warmup_window_until<
     let mut prev_theta = state.theta.clone();
     let mut prev_grad = state.grad.clone();
     let mut completed = 0_usize;
+    let mut eligible_transitions = 0_u64;
+    let mut divergences = 0_u64;
     for step in start_step..end_step {
         if should_stop() {
             break;
         }
         let mut step_rng = Substream::from_phase_key(pilot_key, state.chain_id, (step + 1) as u64);
+        let stage3_walnuts =
+            config.enable_walnuts_microstep && step >= slow_end && step >= early_depth_end;
         let step_cfg = if step < early_depth_end {
             &early_warmup_config
+        } else if stage3_walnuts {
+            config
         } else {
-            &warmup_config
+            &plain_warmup_config
         };
         prev_theta.copy_from_slice(&state.theta);
         prev_grad.copy_from_slice(&state.grad);
         let prev_lp = state.lp;
-        let (accept_stat, divergent, _energy) = nuts_transition(
+        let (accept_stat, divergent, _energy) = nuts_transition_with_walnuts_da(
             eval,
             &mut state.theta,
             &mut state.lp,
@@ -7251,6 +7893,7 @@ pub fn run_pooled_warmup_window_until<
             metric,
             state.eps,
             step_cfg,
+            stage3_walnuts,
             &mut step_rng,
             &mut state.ws,
         )?;
@@ -7277,8 +7920,12 @@ pub fn run_pooled_warmup_window_until<
         if step >= slow_start && step < slow_end {
             state.adapter.push(&state.theta, &state.grad, divergent);
         }
-        if divergent && step >= late_warmup_start {
-            state.late_warmup_divergences += 1;
+        if step >= late_warmup_start {
+            eligible_transitions += 1;
+            if divergent {
+                divergences += 1;
+                state.late_warmup_divergences += 1;
+            }
         }
 
         state.eps = state.da.update(accept_stat);
@@ -7287,7 +7934,56 @@ pub fn run_pooled_warmup_window_until<
         on_step(false, divergent);
     }
 
-    Ok(completed)
+    Ok(PooledWarmupStats {
+        completed,
+        eligible_transitions,
+        divergences,
+    })
+}
+
+/// Budget-aware variant of [`run_pooled_warmup_window`].
+///
+/// Checks `should_stop()` before and after each transition. If `should_stop()` fires after a
+/// transition completes, that transition is cleanly discarded (rolling back `(theta, lp, grad)`
+/// without updating adapter, window stats, dual averaging, or `n_warmup_steps`). Returns the
+/// number of completed warmup steps.
+///
+/// # Errors
+/// Propagates any fatal [`OracleError`] from `eval`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_pooled_warmup_window_until<
+    E: GradEvaluator,
+    F: FnMut(bool, bool),
+    S: FnMut() -> bool,
+>(
+    state: &mut PooledChainState,
+    eval: &mut E,
+    metric: &LowRankDiagMetric,
+    start_step: usize,
+    end_step: usize,
+    slow_start: usize,
+    slow_end: usize,
+    early_depth_end: usize,
+    seed: u64,
+    config: &NutsConfig,
+    on_step: F,
+    should_stop: S,
+) -> Result<usize, OracleError> {
+    run_pooled_warmup_window_stats_until(
+        state,
+        eval,
+        metric,
+        start_step,
+        end_step,
+        slow_start,
+        slow_end,
+        early_depth_end,
+        seed,
+        config,
+        on_step,
+        should_stop,
+    )
+    .map(|stats| stats.completed)
 }
 
 /// Compute the median of finite values in `xs`, returning `None` if empty.
@@ -7592,9 +8288,33 @@ fn collect_pooled_histories(
 /// Compute the pooled Fisher geometric-mean diagonal inverse mass matrix across `states`.
 #[must_use]
 pub fn pooled_fisher_diag(states: &[PooledChainState], dim: usize) -> Vec<f64> {
+    pooled_fisher_diag_with_incumbent(states, dim, None)
+}
+
+/// Compute the pooled Fisher geometric-mean diagonal inverse mass matrix across `states`,
+/// retaining `incumbent` (clamped to `[INV_MASS_MIN, INV_MASS_MAX]`) when fewer than 8
+/// valid samples are available instead of reverting to `1.0`.
+#[must_use]
+pub fn pooled_fisher_diag_with_incumbent(
+    states: &[PooledChainState],
+    dim: usize,
+    incumbent: Option<&[f64]>,
+) -> Vec<f64> {
     const POOLED_MAX_HISTORY: usize = 1024;
 
-    let mut inv_mass = vec![1.0_f64; dim];
+    let mut inv_mass = match incumbent {
+        Some(inc) if inc.len() == dim => inc
+            .iter()
+            .map(|&v| {
+                if v.is_finite() && v > 0.0 {
+                    v.clamp(INV_MASS_MIN, INV_MASS_MAX)
+                } else {
+                    1.0
+                }
+            })
+            .collect(),
+        _ => vec![1.0_f64; dim],
+    };
     if dim == 0 || states.is_empty() {
         return inv_mass;
     }
@@ -7608,7 +8328,8 @@ pub fn pooled_fisher_diag(states: &[PooledChainState], dim: usize) -> Vec<f64> {
             total_hist += state.adapter.pos_hist().len();
         }
     }
-    if pooled_pos.n < 2 {
+    let min_samples = if incumbent.is_some() { 8 } else { 2 };
+    if pooled_pos.n < min_samples {
         return inv_mass;
     }
     let (pooled_pos_hist, pooled_grad_hist) =
@@ -7829,11 +8550,19 @@ pub fn clamp_pooled_step_sizes_after_refresh(states: &mut [PooledChainState]) {
     if states.len() < 2 {
         return;
     }
+    let effective_eps = |s: &PooledChainState| {
+        if s.da.m > 0 {
+            s.da.final_step_size()
+        } else {
+            s.eps
+        }
+    };
     let mut log_eps: Vec<f64> = states
         .iter()
         .filter_map(|s| {
-            if s.eps.is_finite() && s.eps > 0.0 {
-                Some(s.eps.ln())
+            let e = effective_eps(s);
+            if e.is_finite() && e > 0.0 {
+                Some(e.ln())
             } else {
                 None
             }
@@ -7856,9 +8585,10 @@ pub fn clamp_pooled_step_sizes_after_refresh(states: &mut [PooledChainState]) {
     let lo = (0.35 * median_eps).clamp(1e-7, 10.0);
     let hi = (3.0 * median_eps).clamp(1e-7, 10.0);
     for state in states.iter_mut() {
-        if !state.eps.is_finite() || state.eps < lo || state.eps > hi {
-            let clamped = if state.eps.is_finite() {
-                state.eps.clamp(lo, hi)
+        let eps_i = effective_eps(state);
+        if !eps_i.is_finite() || eps_i < lo || eps_i > hi {
+            let clamped = if eps_i.is_finite() {
+                eps_i.clamp(lo, hi)
             } else {
                 median_eps.clamp(1e-7, 10.0)
             };
@@ -9341,6 +10071,7 @@ mod tests {
             1.5,
             h0,
             &cfg_sym,
+            false,
             &mut rng_bt,
             &mut ws,
         )
@@ -9365,6 +10096,7 @@ mod tests {
             1.5,
             h1,
             &cfg_sym,
+            false,
             &mut rng_bt,
             &mut ws,
         )
@@ -9596,7 +10328,7 @@ mod tests {
         ws.start_h = 0.0;
         ws.start_log_path = -2.0;
         build_tree(
-            &mut eval, &metric, 1.0, 0, 0.1, 0.0, &cfg, &mut rng, &mut ws,
+            &mut eval, &metric, 1.0, 0, 0.1, 0.0, &cfg, false, &mut rng, &mut ws,
         )
         .unwrap();
         assert_eq!(eval.eval_count, 1);
@@ -9610,7 +10342,7 @@ mod tests {
         ws.start_lp = -0.5;
         ws.start_h = 1.625;
         build_tree(
-            &mut eval, &metric, 1.0, 0, 2.0, 1.625, &cfg, &mut rng, &mut ws,
+            &mut eval, &metric, 1.0, 0, 2.0, 1.625, &cfg, false, &mut rng, &mut ws,
         )
         .unwrap();
         assert_eq!(eval.eval_count, 1 + 1 + 2 + 1);
@@ -9643,7 +10375,7 @@ mod tests {
             ws.start_h = 1.0;
             ws.start_log_path = -0.75;
             build_tree(
-                &mut eval, &metric, dir, 0, 2.0, 1.0, &cfg, &mut rng, &mut ws,
+                &mut eval, &metric, dir, 0, 2.0, 1.0, &cfg, false, &mut rng, &mut ws,
             )
             .unwrap();
             let sub = &ws.cur_sub;
@@ -9757,7 +10489,7 @@ mod tests {
         ws.start_h = 13.0;
         let mut rng = Substream::new(2026_0901, PhaseDomain::Production, 0, 0);
         build_tree(
-            &mut eval, &metric, 1.0, 0, 3.75, 13.0, &cfg, &mut rng, &mut ws,
+            &mut eval, &metric, 1.0, 0, 3.75, 13.0, &cfg, false, &mut rng, &mut ws,
         )
         .unwrap();
         assert!(
@@ -11153,5 +11885,186 @@ mod tests {
         state.late_warmup_divergences = 5;
         state.clear_late_divergences();
         assert_eq!(state.late_warmup_divergences, 0);
+    }
+
+    #[test]
+    fn from_diag_scales_uses_full_inv_mass_range() {
+        let tiny = 1e-8_f64;
+        let huge = 1e8_f64;
+        let metric = LowRankDiagMetric::from_diag_scales(&[tiny, 1.0, huge]);
+        assert!((metric.inv_mass_diag()[0] - tiny * tiny).abs() / (tiny * tiny) < 1e-12);
+        assert!((metric.inv_mass_diag()[1] - 1.0).abs() < 1e-12);
+        assert!((metric.inv_mass_diag()[2] - huge * huge).abs() / (huge * huge) < 1e-12);
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::many_single_char_names,
+        clippy::similar_names
+    )]
+    fn plate_shared_block_metric_algebra_and_fit() {
+        // K = 3 exchangeable blocks of size m = 4 (dim = 12).
+        let dim = 12_usize;
+        let blocks = vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10, 11]];
+        let chol_b = vec![
+            1.2, 0.0, 0.0, 0.0, //
+            0.3, 0.9, 0.0, 0.0, //
+            -0.2, 0.4, 1.1, 0.0, //
+            0.1, -0.3, 0.2, 0.8, //
+        ];
+        let diag: Vec<f64> = (0..dim).map(|i| 0.5 + 0.1 * (i as f64)).collect();
+        let metric = LowRankDiagMetric::from_plate_shared_blocks(&diag, blocks.clone(), &chol_b);
+        assert!(metric.has_plate());
+        assert!(!metric.is_diagonal());
+
+        let p: Vec<f64> = (0..dim).map(|i| ((i as f64) * 0.37).sin()).collect();
+        let mut v = vec![0.0_f64; dim];
+        metric.apply_inv_mass(&p, &mut v);
+        let ke = metric.kinetic_energy(&p);
+        let ke_ref = 0.5 * simd::dot(&p, &v);
+        assert!((ke - ke_ref).abs() < 1e-12, "ke={ke} vs {ke_ref}");
+
+        // Exact inverse: apply_whiten_forward(apply_sqrt_mass_transpose(x)) == x.
+        let mut w = vec![0.0_f64; dim];
+        let mut back = vec![0.0_f64; dim];
+        metric.apply_sqrt_mass_transpose(&p, &mut w);
+        metric.apply_whiten_forward(&w, &mut back);
+        for (a, b) in back.iter().zip(&p) {
+            assert!((a - b).abs() < 1e-11, "roundtrip {a} vs {b}");
+        }
+
+        // Exact adjoint: <S x, g> == <x, S^T g>.
+        let g: Vec<f64> = (0..dim).map(|i| ((i as f64) * 0.73).cos()).collect();
+        let mut sx = vec![0.0_f64; dim];
+        let mut stg = vec![0.0_f64; dim];
+        metric.apply_whiten_forward(&p, &mut sx);
+        metric.apply_whiten_force(&g, &mut stg);
+        let lhs = simd::dot(&sx, &g);
+        let rhs = simd::dot(&p, &stg);
+        assert!((lhs - rhs).abs() < 1e-11, "adjoint {lhs} vs {rhs}");
+
+        // Reversal invariance of U-turn check.
+        let pm = p.clone();
+        let pp: Vec<f64> = p.iter().map(|x| x * 0.5 + 0.2).collect();
+        let rho: Vec<f64> = pm.iter().zip(&pp).map(|(a, b)| a + b).collect();
+        let rev_rho: Vec<f64> = rho.iter().map(|x| -x).collect();
+        let rev_pm: Vec<f64> = pp.iter().map(|x| -x).collect();
+        let rev_pp: Vec<f64> = pm.iter().map(|x| -x).collect();
+        assert_eq!(
+            no_u_turn_rho(&rho, &pm, &pp, &metric),
+            no_u_turn_rho(&rev_rho, &rev_pm, &rev_pp, &metric)
+        );
+
+        // Fit plate-shared Fisher block from correlated synthetic samples across all K units.
+        let mut rng = Substream::new(2026_1222, PhaseDomain::Pilot, 0, 0);
+        let n = 60_usize;
+        let mut pos = Vec::with_capacity(n);
+        let mut grd = Vec::with_capacity(n);
+        let rho_corr = 0.85_f64;
+        let s_orth = (1.0 - rho_corr * rho_corr).sqrt();
+        for _ in 0..n {
+            let mut q = vec![0.0_f64; dim];
+            let mut g_vec = vec![0.0_f64; dim];
+            for blk in &blocks {
+                let z0 = rng.normal_f64();
+                let z1 = rng.normal_f64();
+                let z2 = rng.normal_f64();
+                let z3 = rng.normal_f64();
+                let x0 = z0;
+                let x1 = rho_corr * z0 + s_orth * z1;
+                q[blk[0]] = x0;
+                q[blk[1]] = x1;
+                q[blk[2]] = z2;
+                q[blk[3]] = z3;
+                // Exact negative-gradient of N(0, Sigma) with Sigma_{01} = rho_corr.
+                let inv_det = (1.0 - rho_corr * rho_corr).recip();
+                g_vec[blk[0]] = -(x0 - rho_corr * x1) * inv_det;
+                g_vec[blk[1]] = -(x1 - rho_corr * x0) * inv_det;
+                g_vec[blk[2]] = -z2;
+                g_vec[blk[3]] = -z3;
+            }
+            pos.push(q);
+            grd.push(g_vec);
+        }
+        let unit = vec![1.0_f64; dim];
+        let fitted =
+            LowRankDiagMetric::fit_plate_shared_fisher_from_history(&pos, &grd, &unit, &blocks);
+        assert!(fitted.has_plate(), "expected fitted plate-shared SPD block");
+        let mut e0 = vec![0.0_f64; dim];
+        e0[0] = 1.0;
+        let mut col0 = vec![0.0_f64; dim];
+        fitted.apply_inv_mass(&e0, &mut col0);
+        assert!(
+            col0[1] > 0.5,
+            "expected strong recovered correlation, got {}",
+            col0[1]
+        );
+        assert!(
+            col0[4].abs() < 1e-12,
+            "blocks must remain strictly decoupled"
+        );
+    }
+
+    #[test]
+    fn pooled_fisher_diag_with_incumbent_retains_when_few_samples() {
+        let dim = 3_usize;
+        let mut eval = DiagGaussian {
+            prec: vec![1.0, 2.0, 4.0],
+        };
+        let cfg = NutsConfig::default();
+        let state = init_pooled_chain(&mut eval, dim, 0, 2026_1223, &cfg, &[]).expect("init");
+        let incumbent = [2.5_f64, 0.25, 9.0];
+        let got =
+            pooled_fisher_diag_with_incumbent(std::slice::from_ref(&state), dim, Some(&incumbent));
+        assert_eq!(got, incumbent);
+    }
+
+    #[test]
+    fn clamp_pooled_step_sizes_uses_da_final_step_size_and_warmup_stats_exact() {
+        let dim = 3_usize;
+        let mut eval = DiagGaussian {
+            prec: vec![1.0, 1.0, 1.0],
+        };
+        let cfg = NutsConfig {
+            enable_walnuts_microstep: true,
+            ..NutsConfig::default()
+        };
+        let mut s0 = init_pooled_chain(&mut eval, dim, 0, 2026_1224, &cfg, &[]).expect("init 0");
+        let mut s1 = init_pooled_chain(&mut eval, dim, 1, 2026_1224, &cfg, &[]).expect("init 1");
+
+        // Run Stage 3 (start=10 >= slow_end=10) so WALNUTS micro-stepping + exact stats run.
+        let metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
+        let stats = run_pooled_warmup_window_stats_until(
+            &mut s0,
+            &mut eval,
+            &metric,
+            0,
+            20,
+            0,
+            10,
+            0,
+            2026_1224,
+            &cfg,
+            |_, _| {},
+            || false,
+        )
+        .expect("stats");
+        assert_eq!(stats.completed, 20);
+        // late_warmup_start = midpoint(0, 10) = 5 -> steps 5..20 => 15 eligible transitions.
+        assert_eq!(stats.eligible_transitions, 15);
+        assert_eq!(stats.divergences, s0.late_warmup_divergences);
+
+        // Give s0 a converged log_eps_bar around 0.5 with a noisy dip in instantaneous s0.eps = 0.01.
+        s0.da.soft_recenter(0.5);
+        s0.da.m = 100;
+        s0.eps = 0.01;
+        s1.da.soft_recenter(0.5);
+        s1.da.m = 100;
+        s1.eps = 0.5;
+        let mut pair = [s0, s1];
+        clamp_pooled_step_sizes_after_refresh(&mut pair);
+        // Because da.m > 0, clamp inspects da.final_step_size() (= 0.5), NOT noisy eps (= 0.01).
+        assert!((pair[0].da.final_step_size() - 0.5).abs() < 1e-12);
     }
 }

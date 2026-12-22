@@ -14,6 +14,8 @@
 //!   `numenomics-core` [`GradEvaluator`] so `numenomics-algo` kernels (pooled `BdLr`-NUTS,
 //!   MAMS) run unchanged on vNext targets.
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -499,20 +501,29 @@ impl GradEvaluator for TargetEvaluator<'_> {
     }
 }
 
+static NEXT_ORACLE_ID: AtomicU64 = AtomicU64::new(1);
+
+const MAX_TLS_ORACLE_CACHE: usize = 16;
+
+thread_local! {
+    static TLS_ORACLE_EVALUATORS: RefCell<Vec<(u64, Box<dyn Any>)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Adapter from any `numenomics-core` [`SyncOracle`] to a [`Target`]: worker evaluators are
-/// pooled behind a mutex-guarded free list so concurrent particles each check out their
-/// own evaluator (independent parallel dispatch requires `ConcurrentWorkers` affinity,
-/// which `SyncOracle` certifies).
+/// cached in a bounded thread-local LRU slot keyed by a monotonic `oracle_id`, eliminating
+/// mutex lock acquisitions on every gradient evaluation (independent parallel dispatch
+/// requires `ConcurrentWorkers` affinity, which `SyncOracle` certifies).
 pub struct SyncOracleTarget<O: SyncOracle> {
     oracle: O,
+    oracle_id: u64,
     dim: usize,
-    pool: Mutex<Vec<O::WorkerEvaluator>>,
     normalization: NormalizationProvenance,
 }
 
 impl<O: SyncOracle> core::fmt::Debug for SyncOracleTarget<O> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SyncOracleTarget")
+            .field("oracle_id", &self.oracle_id)
             .field("dim", &self.dim)
             .finish_non_exhaustive()
     }
@@ -534,22 +545,40 @@ where
             });
         Self {
             dim: d.dim,
+            oracle_id: NEXT_ORACLE_ID.fetch_add(1, Ordering::Relaxed),
             oracle,
-            pool: Mutex::new(Vec::new()),
             normalization,
         }
     }
 
     fn with_eval<R>(&self, f: impl FnOnce(&mut O::WorkerEvaluator) -> R) -> Option<R> {
-        let popped = self.pool.lock().ok().and_then(|mut p| p.pop());
-        let mut ev = match popped {
-            Some(e) => e,
-            None => self.oracle.spawn_worker_evaluator().ok()?,
+        let oracle_id = self.oracle_id;
+        // Take any cached evaluator out of TLS so the RefCell is never held across user/oracle code.
+        let cached = TLS_ORACLE_EVALUATORS.with(|cell| {
+            let Ok(mut cache) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let pos = cache.iter().position(|(id, _)| *id == oracle_id)?;
+            Some(cache.swap_remove(pos).1)
+        });
+        let mut boxed: Box<dyn Any> = match cached {
+            Some(b) if b.is::<O::WorkerEvaluator>() => b,
+            _ => Box::new(self.oracle.spawn_worker_evaluator().ok()?),
         };
-        let r = f(&mut ev);
-        if let Ok(mut p) = self.pool.lock() {
-            p.push(ev);
-        }
+        let ev = boxed.downcast_mut::<O::WorkerEvaluator>()?;
+        let r = f(ev);
+        let _ = TLS_ORACLE_EVALUATORS.try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                if let Some(pos) = cache.iter().position(|(id, _)| *id == oracle_id) {
+                    cache[pos].1 = boxed;
+                } else {
+                    if cache.len() >= MAX_TLS_ORACLE_CACHE {
+                        cache.remove(0);
+                    }
+                    cache.push((oracle_id, boxed));
+                }
+            }
+        });
         Some(r)
     }
 }
