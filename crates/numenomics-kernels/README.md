@@ -17,11 +17,12 @@ Every production crate (`numenomics-core`, `numenomics-algo`, `numenomics-vnext`
 | [`src/slot_pool.rs`](src/slot_pool.rs) | [`proofs/slot_pool/n_words/Spec.lean`](proofs/slot_pool/n_words/Spec.lean), [`acquire_slot_index`](proofs/slot_pool/acquire_slot_index/Spec.lean), [`claim_mask`](proofs/slot_pool/claim_mask/Spec.lean), [`release_word`](proofs/slot_pool/release_word/Spec.lean), [`release_bit`](proofs/slot_pool/release_bit/Spec.lean), [`release_mask`](proofs/slot_pool/release_mask/Spec.lean) | `ScratchSlotPool` word count (`div_ceil(64)`), lowest-free-slot selection and bounds, claim/release bitmasks, and word/bit decomposition laws |
 | [`src/v06_schedule.rs`](src/v06_schedule.rs) | [`proofs/v06_schedule/Spec.lean`](proofs/v06_schedule/Spec.lean) | Cascade v0.6 halving cap ($\le 5$, $\le 3$ calm), sample-size-aware DPLR rank budget, monotonic 4-stage warmup boundaries, warmup-only dead-trap ELBO dominance predicate, divergence escalation gate ($\ge 3$ divergences, or a nonzero count at a rate $\ge 1\%$), strict smooth early-warmup exit gate, and evidence-gated WALNUTS smooth disable predicate |
 | [`src/v06_checkers.rs`](src/v06_checkers.rs) | [`proofs/v06_checkers/Spec.lean`](proofs/v06_checkers/Spec.lean) | Cascade v0.6 IR pass structural admission, `OutputContract` RQMC gate, Schur block dimension validity, CPR distance-2 color conflict checker, defensive mixture weight validity, and Sobol digital-shift XOR involutivity |
+| [`src/v06_density_gate.rs`](src/v06_density_gate.rs) | [`proofs/v06_density_gate/Spec.lean`](proofs/v06_density_gate/Spec.lean) | Draws sampled on a compiled density are released iff at least one was audited and all audited ones were confirmed; audited positions are distinct, in range and include the last draw; checks, a discarded run and its repetition together stay within the evaluation budget |
 
 ## Verification
 
 ```bash
-# 1. Deductive MIR verification (16 units) + 19 mutant rejections (Linux x86-64 with bubblewrap & zstd)
+# 1. Deductive MIR verification (17 units, every function of the crate) + 21 mutant rejections (Linux x86-64 with bubblewrap & zstd)
 bash crates/numenomics-kernels/proofs/install.sh
 bash crates/numenomics-kernels/proofs/verify.sh
 

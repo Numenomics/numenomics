@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "..",
+    "crate_root": "src/lib.rs",
+    "crate_name": "v06_density_gate",
+    "source_files": ["src/lib.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "v06_audit_releases",
+      "v06_audit_index",
+      "v06_gate_affordable",
+      "v06_remaining_evals"
+    ]
+  },
+  "proof": {
+    "source_root": "../../../v06_density_gate",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

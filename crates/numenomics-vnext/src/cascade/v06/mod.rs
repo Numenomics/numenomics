@@ -50,6 +50,7 @@ use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_ir::{CertifiedSchurBlock, ModelGraph, WoodburyLinearBlock};
 use numenomics_kernels::v06_checkers::v06_output_contract_allows_rqmc;
+use numenomics_kernels::v06_density_gate::{v06_gate_affordable, v06_remaining_evals};
 use serde::{Deserialize, Serialize};
 
 use crate::cascade::plan::{
@@ -861,9 +862,14 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
 ) -> V06RunOutput {
     let clock = Stopwatch::start();
     let target: &dyn Target = target;
-    // The checks must stay a small part of a finite evaluation budget even at their worst.
-    let checks = CompiledTarget::max_checks(cfg.n_chains);
-    let affordable = cfg.max_evals == 0 || cfg.max_evals >= 10 * checks;
+    let cap = if cfg.max_evals == 0 {
+        u64::MAX
+    } else {
+        cfg.max_evals as u64
+    };
+    // Each check evaluates both densities.
+    let reserve = 2 * CompiledTarget::max_checks(cfg.n_chains.max(1)) as u64;
+    let affordable = v06_gate_affordable(cap, reserve) == 1;
     let density = model_graph
         .filter(|mg| cfg.enable_compiled_density && affordable && mg.dim == target.dim())
         .map(ModelGraph::compile_density);
@@ -880,20 +886,35 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
         }
     };
 
-    let checked_cfg = V06RunConfig {
-        max_evals: cfg.max_evals.saturating_sub(checks),
-        ..cfg.clone()
+    // The configuration for a run after `spent` evaluations; `None` if nothing is left.
+    let remaining_cfg = |spent: u64| -> Option<V06RunConfig> {
+        let max_evals = match (cfg.max_evals, v06_remaining_evals(cap, spent)) {
+            (0, _) => 0,
+            (_, 0) => return None,
+            (_, left) => usize::try_from(left).unwrap_or(usize::MAX),
+        };
+        Some(V06RunConfig {
+            max_evals,
+            ..cfg.clone()
+        })
     };
     let mut compiled = CompiledTarget::new(target, density);
-    let rejected = match compiled.certify(cfg.seed) {
-        Ok(()) => {
+    let mut discarded = None;
+    let rejected = match (compiled.certify(cfg.seed), remaining_cfg(reserve)) {
+        (Ok(()), Some(checked_cfg)) => {
             let mut out = run_on_target(&compiled, model_graph, &checked_cfg, clock);
-            match compiled.audit(&out.chains) {
+            // Without draws there is nothing to audit or release.
+            let audit = if out.chains.iter().all(Vec::is_empty) {
+                Ok(())
+            } else {
+                compiled.audit(&out.chains)
+            };
+            match audit {
                 Ok(()) => {
                     let diag = &mut out.diagnostics;
                     diag.compiled_density_active = true;
                     diag.oracle_evals = compiled.checks() + compiled.hvp_evals();
-                    diag.total_evals += compiled.checks();
+                    diag.total_evals += 2 * compiled.checks();
                     diag.max_evals = cfg.max_evals as u64;
                     diag.total_seconds = clock.elapsed();
                     if compiled.overruled() > 0 {
@@ -906,15 +927,34 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
                     }
                     return out;
                 }
-                Err(e) => format!("Compiled density discarded after sampling: {e}"),
+                Err(e) => {
+                    discarded = Some(out);
+                    format!("Compiled density discarded after sampling: {e}")
+                }
             }
         }
-        Err(e) => format!("Compiled density not used: {e}"),
+        (Ok(()), None) => "Compiled density not used: no evaluations left".to_owned(),
+        (Err(e), _) => format!("Compiled density not used: {e}"),
     };
-    let mut out = run_on_target(&target, model_graph, &checked_cfg, clock);
+    // The lift is wrong somewhere, so the certificates of the graph are not to be trusted either.
+    let sampled = discarded.as_ref().map_or(0, |o| o.diagnostics.total_evals);
+    let spent = sampled + 2 * compiled.checks();
+    let mut out = match (remaining_cfg(spent), discarded) {
+        (None, Some(mut out)) => {
+            out.chains.clear();
+            out.log_weights = None;
+            out.integral_estimate = None;
+            out.abstained = true;
+            out.abstain_reason = Some(format!("{rejected}; no evaluations left to repeat the run"));
+            out.diagnostics.total_evals = 0;
+            out
+        }
+        // An affordable budget is never used up by certification alone.
+        (left, _) => run_on_target(&target, None, left.as_ref().unwrap_or(cfg), clock),
+    };
     let diag = &mut out.diagnostics;
-    diag.total_evals += compiled.checks();
-    diag.oracle_evals = diag.total_evals;
+    diag.oracle_evals = diag.total_evals + compiled.checks() + compiled.hvp_evals();
+    diag.total_evals += spent;
     diag.max_evals = cfg.max_evals as u64;
     diag.notes.push(rejected);
     out
@@ -2351,6 +2391,8 @@ mod tests {
             draws_per_chain: 100,
             seed: 11,
             parallel_chains: false,
+            // Keep Schur on the target; its values are too large to certify a lift.
+            enable_compiled_density: false,
             ..V06RunConfig::default()
         };
         let out = run_cascade_v06_with_model(&HugeQuadraticMeanShift, Some(&mg), &cfg);
@@ -2488,6 +2530,8 @@ mod tests {
                     seed: 11,
                     parallel_chains: false,
                     output_contract: contract,
+                    // Keep Schur on the target; its values are too large to certify a lift.
+                    enable_compiled_density: false,
                     ..V06RunConfig::default()
                 };
                 let out = run_cascade_v06_with_model(&target_core, Some(&mg_core), &cfg);
