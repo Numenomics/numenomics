@@ -403,11 +403,15 @@ impl Tensor {
                 Expr::Slot(s) => {
                     slots.insert(*s);
                 }
-                Expr::Un(_, a) => stack.push(a),
+                Expr::Un(_, a) => {
+                    if seen.insert(Arc::as_ptr(a)) {
+                        stack.push(a);
+                    }
+                }
                 Expr::Bin(_, a, b) => {
                     // Shared subexpressions (matrix products, recurrences) are visited once.
                     for c in [a, b] {
-                        if !matches!(**c, Expr::Bin(..)) || seen.insert(Arc::as_ptr(c)) {
+                        if seen.insert(Arc::as_ptr(c)) {
                             stack.push(c);
                         }
                     }
@@ -442,7 +446,23 @@ fn mul_e(a: Expr, b: Expr) -> Expr {
 }
 
 fn sum_e(it: impl IntoIterator<Item = Expr>) -> Expr {
-    it.into_iter().fold(Expr::Const(0.0), |a, b| a + b)
+    let mut level: Vec<Expr> = it.into_iter().collect();
+    if level.is_empty() {
+        return Expr::Const(0.0);
+    }
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut drain = level.into_iter();
+        while let Some(a) = drain.next() {
+            if let Some(b) = drain.next() {
+                next.push(a + b);
+            } else {
+                next.push(a);
+            }
+        }
+        level = next;
+    }
+    level.pop().expect("non-empty")
 }
 
 #[derive(Clone, Debug)]
@@ -606,10 +626,17 @@ pub struct AffinePeel {
 }
 
 impl AffinePeel {
-    /// The map `z -> A z + b`, or `None` unless `A` has a numerically verified inverse.
+    /// The map `z -> A z + b`, or `None` unless `A` has a numerically verified inverse and
+    /// `shift_b` is finite of length `dim`.
     #[must_use]
     pub fn new(matrix_a: Vec<f64>, shift_b: Vec<f64>, dim: usize, var: &str) -> Option<Self> {
+        if shift_b.len() != dim || shift_b.iter().any(|x| !x.is_finite()) {
+            return None;
+        }
         let (matrix_a_inv, log_abs_det_a) = invert_matrix_row_major(&matrix_a, dim)?;
+        if !log_abs_det_a.is_finite() {
+            return None;
+        }
         Some(Self {
             dim,
             matrix_a,
@@ -621,12 +648,31 @@ impl AffinePeel {
     }
 
     /// The composition `self . first`, i.e. `z -> A2 (A1 z + b1) + b2`, with inverse
-    /// `A1^{-1} A2^{-1}` and `ln|det A2| + ln|det A1|`. `None` if the composed inverse does
-    /// not verify numerically.
+    /// `A1^{-1} A2^{-1}` and `ln|det A2| + ln|det A1|`. `None` if dimensions mismatch, any
+    /// entry is non-finite, or the composed inverse does not verify numerically.
     #[must_use]
     pub fn after(&self, first: &Self) -> Option<Self> {
         let d = self.dim;
-        if first.dim != d {
+        if d == 0
+            || first.dim != d
+            || self.matrix_a.len() != d * d
+            || first.matrix_a.len() != d * d
+            || self.matrix_a_inv.len() != d * d
+            || first.matrix_a_inv.len() != d * d
+            || self.shift_b.len() != d
+            || first.shift_b.len() != d
+        {
+            return None;
+        }
+        if self.matrix_a.iter().any(|x| !x.is_finite())
+            || first.matrix_a.iter().any(|x| !x.is_finite())
+            || self.matrix_a_inv.iter().any(|x| !x.is_finite())
+            || first.matrix_a_inv.iter().any(|x| !x.is_finite())
+            || self.shift_b.iter().any(|x| !x.is_finite())
+            || first.shift_b.iter().any(|x| !x.is_finite())
+            || !self.log_abs_det_a.is_finite()
+            || !first.log_abs_det_a.is_finite()
+        {
             return None;
         }
         let matrix_a = matmul_row_major(&self.matrix_a, &first.matrix_a, d);
@@ -638,16 +684,20 @@ impl AffinePeel {
                 self.shift_b[i] + shift
             })
             .collect::<Vec<_>>();
-        (is_inverse(&matrix_a, &matrix_a_inv, d) && shift_b.iter().all(|x| x.is_finite())).then(
-            || Self {
-                dim: d,
-                matrix_a,
-                matrix_a_inv,
-                shift_b,
-                log_abs_det_a: self.log_abs_det_a + first.log_abs_det_a,
-                peeled_var: self.peeled_var.clone(),
-            },
-        )
+        let log_abs_det_a = self.log_abs_det_a + first.log_abs_det_a;
+        (matrix_a.iter().all(|x| x.is_finite())
+            && matrix_a_inv.iter().all(|x| x.is_finite())
+            && shift_b.iter().all(|x| x.is_finite())
+            && log_abs_det_a.is_finite()
+            && is_inverse(&matrix_a, &matrix_a_inv, d))
+        .then(|| Self {
+            dim: d,
+            matrix_a,
+            matrix_a_inv,
+            shift_b,
+            log_abs_det_a,
+            peeled_var: self.peeled_var.clone(),
+        })
     }
 }
 
@@ -948,9 +998,57 @@ enum Mode {
 struct UserFn {
     args: Vec<String>,
     body: Vec<Sexp>,
+    may_touch_target: bool,
 }
 
-fn parse_functions_block(fns: &Sexp, out: &mut BTreeMap<String, UserFn>) {
+#[derive(Clone, Debug)]
+enum UserFnEntry {
+    Unique(UserFn),
+    /// Multiple definitions share the same name (Stan overloading); treat conservatively as
+    /// opaque because we do not perform full type-signature resolution.
+    Ambiguous {
+        may_touch_target: bool,
+    },
+}
+
+fn sexp_syntactic_may_touch_target(s: &Sexp) -> bool {
+    let mut stack = vec![s];
+    while let Some(cur) = stack.pop() {
+        let Some(l) = cur.list() else { continue };
+        match cur.head() {
+            Some("TargetPE") => return true,
+            Some("FunApp" | "NRFunApp") => {
+                if let Some(f) = l.get(1) {
+                    match f.head() {
+                        Some("UserDefined") => {
+                            if f.list()
+                                .and_then(|x| x.get(1))
+                                .and_then(Sexp::atom)
+                                .is_some_and(|n| n.ends_with("_lp"))
+                            {
+                                return true;
+                            }
+                        }
+                        Some("StanLib") => {
+                            if matches!(
+                                f.list().and_then(|x| x.get(1)).and_then(Sexp::atom),
+                                Some("reject" | "fatal_error")
+                            ) {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        stack.extend(l.iter());
+    }
+    false
+}
+
+fn parse_functions_block(fns: &Sexp, out: &mut BTreeMap<String, UserFnEntry>) {
     for fdef in fns.list().unwrap_or(&[]) {
         let Some(name) = fdef.field("fdname").and_then(Sexp::atom) else {
             continue;
@@ -992,7 +1090,32 @@ fn parse_functions_block(fns: &Sexp, out: &mut BTreeMap<String, UserFn>) {
                 .to_vec(),
             _ => vec![unwrapped.clone()],
         };
-        out.insert(name.to_string(), UserFn { args, body });
+        let this_touches =
+            name.ends_with("_lp") || body.iter().any(sexp_syntactic_may_touch_target);
+        match out.get_mut(name) {
+            Some(UserFnEntry::Ambiguous { may_touch_target }) => {
+                *may_touch_target |= this_touches;
+            }
+            Some(UserFnEntry::Unique(existing)) => {
+                let prev = existing.may_touch_target;
+                out.insert(
+                    name.to_string(),
+                    UserFnEntry::Ambiguous {
+                        may_touch_target: prev || this_touches,
+                    },
+                );
+            }
+            None => {
+                out.insert(
+                    name.to_string(),
+                    UserFnEntry::Unique(UserFn {
+                        args,
+                        body,
+                        may_touch_target: this_touches,
+                    }),
+                );
+            }
+        }
     }
 }
 
@@ -1075,11 +1198,6 @@ fn sexp_uses_var(s: &Sexp, name: &str) -> bool {
     false
 }
 
-fn contains_head(s: &Sexp, head: &str) -> bool {
-    s.list()
-        .is_some_and(|l| s.head() == Some(head) || l.iter().any(|x| contains_head(x, head)))
-}
-
 fn stmt_slices_use_var(rest: &[Sexp], outer: &[&[Sexp]], name: &str) -> bool {
     rest.iter().any(|s| sexp_uses_var(s, name))
         || outer
@@ -1090,7 +1208,7 @@ fn stmt_slices_use_var(rest: &[Sexp], outer: &[&[Sexp]], name: &str) -> bool {
 struct Exec {
     scopes: Vec<Scope>,
     inputs: BTreeMap<String, Sexp>,
-    user_fns: BTreeMap<String, UserFn>,
+    user_fns: BTreeMap<String, UserFnEntry>,
     return_val: Option<Tensor>,
     data: Option<Json>,
     mode: Mode,
@@ -1121,10 +1239,14 @@ const STATEMENT_OP_BUDGET: usize = 5_000_000;
 /// Largest expression tree a lifted value may have.
 const EXPR_NODE_LIMIT: usize = 65_536;
 
+/// Maximum AST depth allowed for a symbolic expression before tripping the circuit breaker
+/// (prevents stack overflow on long scalar accumulators such as `for (i in 1:30000) a += x;`).
+const MAX_EXPR_DEPTH: usize = 512;
+
 /// Largest expression tree a loop-carried value may grow to. Unrolling `x[t] = f(x[t-1])`
 /// grows the tree of `x[t]` with every iteration (exponentially when `f` reads `x[t-1]` more
 /// than once), and no structural pass can use such a chain.
-const RECURRENCE_NODE_LIMIT: usize = 4_096;
+const RECURRENCE_NODE_LIMIT: usize = 512;
 
 /// Variables of the outermost `for` loop being unrolled that feed back into themselves.
 #[derive(Debug, Default)]
@@ -1330,6 +1452,63 @@ impl Exec {
         result
     }
 
+    /// Transitively test whether `s` may touch `target` (including via `_lp` / unknown /
+    /// ambiguous user-defined functions or `reject` / `fatal_error`).
+    fn stmt_may_touch_target(&self, s: &Sexp, visited_fns: &mut BTreeSet<String>) -> bool {
+        let mut stack = vec![s];
+        while let Some(cur) = stack.pop() {
+            let Some(l) = cur.list() else { continue };
+            match cur.head() {
+                Some("TargetPE") => return true,
+                Some("FunApp" | "NRFunApp") => {
+                    if let Some(f) = l.get(1) {
+                        match f.head() {
+                            Some("UserDefined") => {
+                                let Some(name) =
+                                    f.list().and_then(|x| x.get(1)).and_then(Sexp::atom)
+                                else {
+                                    return true;
+                                };
+                                if name.ends_with("_lp") {
+                                    return true;
+                                }
+                                if visited_fns.insert(name.to_string()) {
+                                    match self.user_fns.get(name) {
+                                        None | Some(UserFnEntry::Ambiguous { .. }) => {
+                                            return true;
+                                        }
+                                        Some(UserFnEntry::Unique(uf)) => {
+                                            if uf.may_touch_target {
+                                                return true;
+                                            }
+                                            for stmt in &uf.body {
+                                                if self.stmt_may_touch_target(stmt, visited_fns) {
+                                                    return true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Some("StanLib") => {
+                                if matches!(
+                                    f.list().and_then(|x| x.get(1)).and_then(Sexp::atom),
+                                    Some("reject" | "fatal_error")
+                                ) {
+                                    return true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            stack.extend(l.iter());
+        }
+        false
+    }
+
     fn havoc_loop(&mut self, body: &Sexp, reason: &str) -> IrResult<()> {
         let mut reads = self.deps(body);
         let assigned: BTreeSet<&str> = assignments(body).into_iter().map(|(n, _)| n).collect();
@@ -1345,7 +1524,8 @@ impl Exec {
                 self.set(name, Val::Opaque(reads.clone()));
             }
         }
-        if contains_head(body, "TargetPE") {
+        let mut visited_fns = BTreeSet::new();
+        if self.stmt_may_touch_target(body, &mut visited_fns) {
             let index = self.statements.len();
             self.graph.add_factor(
                 format!("opaque#{index}"),
@@ -1372,9 +1552,10 @@ impl Exec {
             return Ok(value);
         };
         let limit = if let Some(updates) = carried.accumulators.get_mut(name) {
-            // Checking at doubling update counts keeps the total cost linear.
+            // Checking at doubling update counts keeps the total cost linear, and checking
+            // every 64 updates past MAX_EXPR_DEPTH caps accumulator depth strictly.
             *updates += 1;
-            if !updates.is_power_of_two() {
+            if !updates.is_power_of_two() && (*updates < MAX_EXPR_DEPTH || *updates % 64 != 0) {
                 return Ok(value);
             }
             EXPR_NODE_LIMIT
@@ -1385,7 +1566,7 @@ impl Exec {
         };
         if value.data.iter().any(|e| expr_nodes_exceed(e, limit)) {
             return Err(unsupported(format!(
-                "loop-carried `{name}` exceeds {limit} expression nodes"
+                "loop-carried `{name}` exceeds {limit} expression nodes or depth {MAX_EXPR_DEPTH}"
             )));
         }
         Ok(value)
@@ -1790,7 +1971,7 @@ impl Exec {
                         }
                     });
                     if let Some(rhs) = init_expr
-                        && self.try_peel_affine(&name, rhs, rest, outer)
+                        && self.try_peel_affine(&name, rhs, rest, outer, true)
                     {
                         if ad == "AutoDiffable" {
                             self.autodiffable.insert(name);
@@ -1813,7 +1994,7 @@ impl Exec {
                             && let Some(name) =
                                 t.list().and_then(|tl| tl.get(1)).and_then(Sexp::atom)
                         {
-                            self.try_peel_affine(name, rhs, rest, outer)
+                            self.try_peel_affine(name, rhs, rest, outer, false)
                         } else {
                             false
                         }
@@ -1837,14 +2018,17 @@ impl Exec {
     ///
     /// Successive maps compose, `(A2, b2) . (A1, b1) = (A2 A1, A2 b1 + b2)`, and slots
     /// `0..d` then denote the new variable. That is only valid while nothing else is
-    /// expressed in the old coordinates, so `source` must not be read afterwards (unless this
-    /// statement overwrites it) and no factor or live variable may depend on the slots yet.
+    /// expressed in the old coordinates, so `source` must still hold exact identity slots
+    /// `0..d`, the parameter must have `Identity` transform on the first peel, `source` must
+    /// not be read afterwards (unless this statement overwrites it in the same scope), and
+    /// no factor or live variable may depend on the slots yet.
     fn try_peel_affine(
         &mut self,
         target_name: &str,
         rhs: &Sexp,
         rest: &[Sexp],
         outer: &[&[Sexp]],
+        is_decl: bool,
     ) -> bool {
         if !self.peel_enabled || !self.graph.factors().is_empty() {
             return false;
@@ -1862,6 +2046,11 @@ impl Exec {
         {
             return false;
         }
+        // Reject non-identity parameter transforms (e.g. `<offset=...>`, `<multiplier=...>`)
+        // on the first peel so we never drop an affine offset/multiplier baked into the block.
+        if self.affine_peel.is_none() && b.transform != "Identity" {
+            return false;
+        }
         let d = blk.unc_dim;
         let z_name = b.name.clone();
         if target_name == z_name {
@@ -1871,7 +2060,33 @@ impl Exec {
             .affine_peel
             .as_ref()
             .map_or_else(|| z_name.clone(), |p| p.peeled_var.clone());
-        if target_name != source && stmt_slices_use_var(rest, outer, &source) {
+        // Require `source` to hold the exact unmodified identity vector `[Slot(0), ..., Slot(d-1)]`.
+        match self.lookup(&source) {
+            Some(Val::T(src_t))
+                if src_t.kind == Kind::Vector
+                    && src_t.shape == [d]
+                    && src_t.data.len() == d
+                    && src_t
+                        .data
+                        .iter()
+                        .enumerate()
+                        .all(|(i, e)| *e == Expr::Slot(i)) => {}
+            _ => return false,
+        }
+        if is_decl {
+            // A local `Decl` only shadows within the current `Block`; outer statements still
+            // observe the pre-block bindings of both `source` and any shadowed `target_name`.
+            if stmt_slices_use_var(&[], outer, &source) {
+                return false;
+            }
+            if target_name != source && stmt_slices_use_var(rest, &[], &source) {
+                return false;
+            }
+            if self.variable(target_name).is_some() && stmt_slices_use_var(&[], outer, target_name)
+            {
+                return false;
+            }
+        } else if target_name != source && stmt_slices_use_var(rest, outer, &source) {
             return false;
         }
         // Nothing read later may be expressed in the slots yet. Earlier links of a chain of
@@ -1905,7 +2120,11 @@ impl Exec {
             data: (0..d).map(Expr::Slot).collect(),
             int: false,
         };
-        self.set(target_name, Val::T(u_tensor));
+        if is_decl {
+            self.declare(target_name, Val::T(u_tensor));
+        } else {
+            self.set(target_name, Val::T(u_tensor));
+        }
         true
     }
 
@@ -2420,9 +2639,17 @@ impl Exec {
                             .and_then(Sexp::atom)
                             .ok_or_else(|| unsupported("UserDefined without name"))?
                             .to_string();
-                        let uf = self.user_fns.get(&name).cloned().ok_or_else(|| {
-                            unsupported(format!("unknown user function `{name}`"))
-                        })?;
+                        let uf = match self.user_fns.get(&name) {
+                            Some(UserFnEntry::Unique(uf)) => uf.clone(),
+                            Some(UserFnEntry::Ambiguous { .. }) => {
+                                return Err(unsupported(format!(
+                                    "overloaded/ambiguous user function `{name}`"
+                                )));
+                            }
+                            None => {
+                                return Err(unsupported(format!("unknown user function `{name}`")));
+                            }
+                        };
                         if args.len() != uf.args.len() {
                             return Err(unsupported(format!(
                                 "user function `{name}` expects {} args, got {}",
@@ -2558,6 +2785,11 @@ impl Exec {
             }
             None => self.eval(e).and_then(|t| {
                 let s = sum_e(t.data);
+                if expr_nodes_exceed(&s, EXPR_NODE_LIMIT) {
+                    return Err(unsupported(
+                        "non-scalar target += expression exceeds node or depth limit",
+                    ));
+                }
                 // Constant terms are kept as a slot-free log-offset factor: they shift
                 // `ln p` (and the absolute evidence) exactly as Stan's `target` does.
                 if s.as_const() != Some(0.0) {
@@ -2624,7 +2856,15 @@ impl Exec {
             });
             match lifted {
                 Ok(x) => {
-                    let n = expr_nodes(&x, EXPR_NODE_LIMIT);
+                    let (n, depth_exceeded) =
+                        x.bounded_size_and_depth(EXPR_NODE_LIMIT, MAX_EXPR_DEPTH);
+                    if depth_exceeded || n > EXPR_NODE_LIMIT {
+                        opaque.push((
+                            self.deps(term),
+                            "summand exceeds expression node or depth limit".to_string(),
+                        ));
+                        continue;
+                    }
                     match chunks.last_mut() {
                         Some((acc, size)) if *size + n < EXPR_NODE_LIMIT => {
                             *acc = if negated {
@@ -3125,31 +3365,12 @@ fn glm_eta(x: &Tensor, n: usize, alpha: &Tensor, beta: &Tensor, r: usize) -> Exp
         + sum_e((0..k).map(|j| mul_e(x.data[glm_index(x, n, r, j)].clone(), beta.data[j].clone())))
 }
 
-/// Tree size of `e`, counting at most `limit + 1` nodes.
-fn expr_nodes(e: &Expr, limit: usize) -> usize {
-    let mut count = 0usize;
-    let mut stack = vec![e];
-    while let Some(cur) = stack.pop() {
-        count += 1;
-        if count > limit {
-            break;
-        }
-        match cur {
-            Expr::Un(_, a) => stack.push(a),
-            Expr::Bin(_, a, b) => {
-                stack.push(a);
-                stack.push(b);
-            }
-            Expr::Const(_) | Expr::Slot(_) | Expr::Hole => {}
-        }
-    }
-    count
-}
-
-/// Bound symbolic `Expr` tree size so recursive loops (e.g. HMM forward `log_sum_exp`)
-/// lower cleanly to L1 `OpaqueLeaf` in milliseconds instead of growing exponentially.
+/// Bound symbolic `Expr` tree size and depth so recursive loops (e.g. HMM forward
+/// `log_sum_exp`) and deep scalar accumulators lower cleanly to L1 `OpaqueLeaf` in
+/// milliseconds without overflowing the stack.
 fn expr_nodes_exceed(e: &Expr, limit: usize) -> bool {
-    expr_nodes(e, limit) > limit
+    let (size, depth_exceeded) = e.bounded_size_and_depth(limit, MAX_EXPR_DEPTH);
+    depth_exceeded || size > limit
 }
 
 /// Scalar products formed by `Times__` on two non-scalar operands (`0` for anything else).

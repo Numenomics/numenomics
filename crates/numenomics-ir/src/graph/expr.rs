@@ -2,7 +2,7 @@
 //! local tapes ([`LocalTape`]) with generic evaluation and symbolic affine decomposition.
 
 use core::ops::{Add, Div, Mul, Neg, Sub};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
@@ -198,42 +198,193 @@ impl Expr {
         }
     }
 
-    /// Rename slots.
+    /// Rename slots iteratively, preserving shared subexpression identity.
     #[must_use]
     pub fn map_slots(&self, f: &dyn Fn(usize) -> usize) -> Self {
-        match self {
-            Self::Slot(s) => Self::Slot(f(*s)),
-            Self::Un(op, a) => Self::Un(*op, Arc::new(a.map_slots(f))),
-            Self::Bin(op, a, b) => {
-                Self::Bin(*op, Arc::new(a.map_slots(f)), Arc::new(b.map_slots(f)))
-            }
-            Self::Const(_) | Self::Hole => self.clone(),
+        enum Frame<'a> {
+            Enter(&'a Expr),
+            ExitUn(&'a Expr, UnOp, &'a Expr),
+            ExitBin(&'a Expr, BinOp, &'a Expr, &'a Expr),
         }
+        let mut memo: HashMap<*const Self, Arc<Self>, NodeHash> = HashMap::default();
+        let mut stack = vec![Frame::Enter(self)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(e) => {
+                    let key = std::ptr::from_ref(e);
+                    if memo.contains_key(&key) {
+                        continue;
+                    }
+                    match e {
+                        Self::Slot(s) => {
+                            memo.insert(key, Arc::new(Self::Slot(f(*s))));
+                        }
+                        Self::Const(_) | Self::Hole => {
+                            memo.insert(key, Arc::new(e.clone()));
+                        }
+                        Self::Un(op, a) => {
+                            stack.push(Frame::ExitUn(e, *op, a));
+                            stack.push(Frame::Enter(a));
+                        }
+                        Self::Bin(op, a, b) => {
+                            stack.push(Frame::ExitBin(e, *op, a, b));
+                            stack.push(Frame::Enter(b));
+                            stack.push(Frame::Enter(a));
+                        }
+                    }
+                }
+                Frame::ExitUn(e, op, a) => {
+                    let ma = Arc::clone(&memo[&std::ptr::from_ref::<Self>(a)]);
+                    memo.insert(std::ptr::from_ref(e), Arc::new(Self::Un(op, ma)));
+                }
+                Frame::ExitBin(e, op, a, b) => {
+                    let ma = Arc::clone(&memo[&std::ptr::from_ref::<Self>(a)]);
+                    let mb = Arc::clone(&memo[&std::ptr::from_ref::<Self>(b)]);
+                    memo.insert(std::ptr::from_ref(e), Arc::new(Self::Bin(op, ma, mb)));
+                }
+            }
+        }
+        memo.remove(&std::ptr::from_ref(self)).map_or_else(
+            || self.clone(),
+            |arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()),
+        )
     }
 
-    /// Collect referenced slots.
+    /// Collect referenced slots iteratively, memoizing shared `Un`/`Bin` nodes.
     pub fn collect_slots(&self, out: &mut Vec<usize>) {
-        match self {
-            Self::Slot(s) => out.push(*s),
-            Self::Un(_, a) => a.collect_slots(out),
-            Self::Bin(_, a, b) => {
-                a.collect_slots(out);
-                b.collect_slots(out);
+        let mut seen: HashSet<*const Self, NodeHash> = HashSet::default();
+        let mut stack = vec![self];
+        while let Some(e) = stack.pop() {
+            match e {
+                Self::Slot(s) => out.push(*s),
+                Self::Un(_, a) => {
+                    if seen.insert(Arc::as_ptr(a)) {
+                        stack.push(a);
+                    }
+                }
+                Self::Bin(_, a, b) => {
+                    for c in [b, a] {
+                        if seen.insert(Arc::as_ptr(c)) {
+                            stack.push(c);
+                        }
+                    }
+                }
+                Self::Const(_) | Self::Hole => {}
             }
-            Self::Const(_) | Self::Hole => {}
         }
     }
 
-    /// Evaluate with `f64` slot values (convenience for data interpretation and tests).
+    /// Return bounded tree size (saturating at `limit + 1`) and whether tree depth exceeds
+    /// `depth_limit`, iteratively and memoized over shared `Arc<Expr>` identity (`O(|DAG|)`).
+    #[must_use]
+    pub fn bounded_size_and_depth(&self, limit: usize, depth_limit: usize) -> (usize, bool) {
+        enum Frame<'a> {
+            Enter(&'a Expr),
+            ExitUn(&'a Expr, &'a Expr),
+            ExitBin(&'a Expr, &'a Expr, &'a Expr),
+        }
+        // `(tree_size_saturated, depth_saturated)`
+        let cap = limit.saturating_add(1);
+        let dcap = depth_limit.saturating_add(1);
+        let mut memo: HashMap<*const Self, (usize, usize), NodeHash> = HashMap::default();
+        let mut stack = vec![Frame::Enter(self)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(e) => {
+                    let key = std::ptr::from_ref(e);
+                    if memo.contains_key(&key) {
+                        continue;
+                    }
+                    match e {
+                        Self::Const(_) | Self::Slot(_) | Self::Hole => {
+                            memo.insert(key, (1, 1));
+                        }
+                        Self::Un(_, a) => {
+                            stack.push(Frame::ExitUn(e, a));
+                            stack.push(Frame::Enter(a));
+                        }
+                        Self::Bin(_, a, b) => {
+                            stack.push(Frame::ExitBin(e, a, b));
+                            stack.push(Frame::Enter(b));
+                            stack.push(Frame::Enter(a));
+                        }
+                    }
+                }
+                Frame::ExitUn(e, a) => {
+                    let (sa, da) = memo[&std::ptr::from_ref::<Self>(a)];
+                    let s = sa.saturating_add(1).min(cap);
+                    let d = da.saturating_add(1).min(dcap);
+                    if d > depth_limit || s > limit {
+                        return (s, d > depth_limit);
+                    }
+                    memo.insert(std::ptr::from_ref(e), (s, d));
+                }
+                Frame::ExitBin(e, a, b) => {
+                    let (sa, da) = memo[&std::ptr::from_ref::<Self>(a)];
+                    let (sb, db) = memo[&std::ptr::from_ref::<Self>(b)];
+                    let s = sa.saturating_add(sb).saturating_add(1).min(cap);
+                    let d = da.max(db).saturating_add(1).min(dcap);
+                    if d > depth_limit || s > limit {
+                        return (s, d > depth_limit);
+                    }
+                    memo.insert(std::ptr::from_ref(e), (s, d));
+                }
+            }
+        }
+        let (s, d) = memo[&std::ptr::from_ref(self)];
+        (s, d > depth_limit)
+    }
+
+    /// Evaluate with `f64` slot values iteratively, memoizing shared `Un`/`Bin` nodes.
     #[must_use]
     pub fn eval_f64(&self, slots: &dyn Fn(usize) -> f64) -> f64 {
-        match self {
-            Self::Const(x) => *x,
-            Self::Slot(s) => slots(*s),
-            Self::Hole => f64::NAN,
-            Self::Un(op, a) => apply_un(*op, &a.eval_f64(slots)),
-            Self::Bin(op, a, b) => apply_bin(*op, a.eval_f64(slots), b.eval_f64(slots)),
+        enum Frame<'a> {
+            Enter(&'a Expr),
+            ExitUn(&'a Expr, UnOp, &'a Expr),
+            ExitBin(&'a Expr, BinOp, &'a Expr, &'a Expr),
         }
+        let mut memo: HashMap<*const Self, f64, NodeHash> = HashMap::default();
+        let mut stack = vec![Frame::Enter(self)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(e) => {
+                    let key = std::ptr::from_ref(e);
+                    if memo.contains_key(&key) {
+                        continue;
+                    }
+                    match e {
+                        Self::Const(x) => {
+                            memo.insert(key, *x);
+                        }
+                        Self::Slot(s) => {
+                            memo.insert(key, slots(*s));
+                        }
+                        Self::Hole => {
+                            memo.insert(key, f64::NAN);
+                        }
+                        Self::Un(op, a) => {
+                            stack.push(Frame::ExitUn(e, *op, a));
+                            stack.push(Frame::Enter(a));
+                        }
+                        Self::Bin(op, a, b) => {
+                            stack.push(Frame::ExitBin(e, *op, a, b));
+                            stack.push(Frame::Enter(b));
+                            stack.push(Frame::Enter(a));
+                        }
+                    }
+                }
+                Frame::ExitUn(e, op, a) => {
+                    let va = memo[&std::ptr::from_ref::<Self>(a)];
+                    memo.insert(std::ptr::from_ref(e), apply_un(op, &va));
+                }
+                Frame::ExitBin(e, op, a, b) => {
+                    let va = memo[&std::ptr::from_ref::<Self>(a)];
+                    let vb = memo[&std::ptr::from_ref::<Self>(b)];
+                    memo.insert(std::ptr::from_ref(e), apply_bin(op, va, vb));
+                }
+            }
+        }
+        memo[&std::ptr::from_ref(self)]
     }
 }
 
@@ -466,22 +617,66 @@ impl LocalTape {
         self.push(TNode::Const(x))
     }
 
-    /// Compile an expression tree, returning its root node.
+    /// Compile an expression tree/DAG iteratively, memoizing shared `Un`/`Bin` nodes.
     pub fn push_expr(&mut self, e: &Expr) -> u32 {
         match e {
-            Expr::Const(x) => self.push(TNode::Const(*x)),
-            Expr::Slot(s) => self.push(TNode::Slot(*s)),
-            Expr::Hole => self.push(TNode::Hole),
-            Expr::Un(op, a) => {
-                let a = self.push_expr(a);
-                self.push(TNode::Un(*op, a))
-            }
-            Expr::Bin(op, a, b) => {
-                let a = self.push_expr(a);
-                let b = self.push_expr(b);
-                self.push(TNode::Bin(*op, a, b))
+            Expr::Const(x) => return self.push(TNode::Const(*x)),
+            Expr::Slot(s) => return self.push(TNode::Slot(*s)),
+            Expr::Hole => return self.push(TNode::Hole),
+            _ => {}
+        }
+        enum Frame<'a> {
+            Enter(&'a Expr),
+            ExitUn(&'a Expr, UnOp, &'a Expr),
+            ExitBin(&'a Expr, BinOp, &'a Expr, &'a Expr),
+        }
+        let mut memo: HashMap<*const Expr, u32, NodeHash> = HashMap::default();
+        let mut stack = vec![Frame::Enter(e)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(cur) => {
+                    let key = std::ptr::from_ref(cur);
+                    if memo.contains_key(&key) {
+                        continue;
+                    }
+                    match cur {
+                        Expr::Const(x) => {
+                            let id = self.push(TNode::Const(*x));
+                            memo.insert(key, id);
+                        }
+                        Expr::Slot(s) => {
+                            let id = self.push(TNode::Slot(*s));
+                            memo.insert(key, id);
+                        }
+                        Expr::Hole => {
+                            let id = self.push(TNode::Hole);
+                            memo.insert(key, id);
+                        }
+                        Expr::Un(op, a) => {
+                            stack.push(Frame::ExitUn(cur, *op, a));
+                            stack.push(Frame::Enter(a));
+                        }
+                        Expr::Bin(op, a, b) => {
+                            stack.push(Frame::ExitBin(cur, *op, a, b));
+                            stack.push(Frame::Enter(b));
+                            stack.push(Frame::Enter(a));
+                        }
+                    }
+                }
+                Frame::ExitUn(cur, op, a) => {
+                    let aid = memo[&std::ptr::from_ref::<Expr>(a)];
+                    let id = self.push(TNode::Un(op, aid));
+                    memo.insert(std::ptr::from_ref(cur), id);
+                }
+                Frame::ExitBin(cur, op, a, b) => {
+                    let aid = memo[&std::ptr::from_ref::<Expr>(a)];
+                    let bid = memo[&std::ptr::from_ref::<Expr>(b)];
+                    let id = self.push(TNode::Bin(op, aid, bid));
+                    memo.insert(std::ptr::from_ref(cur), id);
+                }
             }
         }
+        memo[&std::ptr::from_ref(e)]
     }
 
     /// Append a binary node.
