@@ -1422,11 +1422,7 @@ fn has_funnel_signal(draws: &Draws) -> bool {
     }
     let norm_med = median(&mut s_norms);
     let norm_sd = sd(&s_norms);
-    if norm_med.is_finite() && norm_med > 1e-30 && norm_sd.is_finite() && norm_sd / norm_med > 0.70
-    {
-        return true;
-    }
-    false
+    norm_med.is_finite() && norm_med > 1e-30 && norm_sd.is_finite() && norm_sd / norm_med > 0.70
 }
 
 /// An orthonormal `basis` of the span of some vectors, and each of its elements as a combination
