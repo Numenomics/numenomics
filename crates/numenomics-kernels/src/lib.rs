@@ -11,6 +11,7 @@
     clippy::must_use_candidate
 )]
 
+pub mod basin_evidence;
 pub mod cascade;
 pub mod pfn;
 pub mod philox;

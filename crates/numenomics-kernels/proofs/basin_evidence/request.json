@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../src",
+    "crate_root": "basin_evidence.rs",
+    "crate_name": "basin_evidence",
+    "source_files": ["basin_evidence.rs"]
+  },
+  "scope": { "kind": "selected_unit", "roots": ["basin_evidence_excludes"] },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

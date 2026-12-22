@@ -1,0 +1,1076 @@
+//! How much posterior mass the basin holds that a set of chains explored.
+//!
+//! Chains that sit in different basins of a multimodal posterior each look converged, and
+//! nothing measured inside one basin tells whether it matters. What decides is the mass of
+//! the basin, `Z_B = ∫_B exp(lp)`. [`log_mass`] estimates it by bridge sampling (Meng & Wong
+//! 1996) between the draws and a reference density of known mass:
+//!
+//! - The reference is the posterior predictive of a Gaussian fitted to the draws, a
+//!   multivariate t whose spread grows by itself when draws are scarce. The estimate is
+//!   therefore exactly invariant under affine maps of the parameters. Scores built from
+//!   per-coordinate scales are not: for a Gaussian basin with covariance `S` they are off by
+//!   `¼ Σ_j ln(S_jj / (S⁻¹)_jj) − ½ ln det S`, tens of nats for a rotated ridge.
+//! - It is cross-fitted over time: the first half of every chain fits the reference that the
+//!   second half is weighed against, and vice versa. A chain that still drifts disagrees with
+//!   itself and reports a wide interval.
+//!
+//! # Error bound
+//!
+//! With `r = exp(lp) / q`, draws from `q` average `r` to the mass of the whole posterior, and
+//! the bridge identity `Z E_p[h / (h + r)] = h E_q[r / (h + r)]` ties the mass `Z` of a basin to
+//! the draws `p` inside it. From either one follows, for every candidate mass, a product over the
+//! draws whose expectation is at most one if the candidate is right ([`log_e_total`],
+//! [`log_e_basin`]). By Markov's inequality it exceeds `1 / p` with probability at most `p`, so
+//! the candidates for which it does not are a confidence interval, at every sample size and for
+//! every shape of the basin. No variance has to be estimated, which is what misleads a standard
+//! error when the overlap is small: the interval then becomes wide instead.
+//!
+//! The lower bound is one on the whole posterior and needs nothing from the chains. The upper
+//! bound on a basin does. Every chain is judged on its own and the widest bound counts, so the
+//! chains need not have mixed: each may sample a part of the basin with an unknown share of its
+//! mass. The mean over the draws of all chains would assume those shares, and can be off by any
+//! amount if the chains disagree. `BasinEvidence.lean` in `pudding` proves the identity, the
+//! bounds under exactly these premises, and how much mass is lost by dropping basins on them.
+//!
+//! What remains is that the draws of a chain are counted by their effective number, as if they
+//! were that many independent ones. A chain still on its way has few, which widens the bound.
+//! The bounds are those of one decision with given groups of chains, not of all rounds taken
+//! together, and a part of the basin that no chain entered is beyond any such statement.
+//!
+//! [`negligible`] drops a basin only if the bounds prove it negligible, by a rule verified
+//! with `cargo anneal` (`numenomics_kernels::basin_evidence`). A basin that cannot be weighed
+//! is never dropped.
+
+use numenomics_core::rng::Substream;
+use numenomics_diag::ess::bulk_tail_ess;
+use numenomics_ir::special::digamma;
+use numenomics_kernels::basin_evidence::basin_evidence_excludes;
+
+use crate::linalg;
+use crate::num::lgamma;
+use crate::sampling;
+
+/// True log-mass gap in nats beyond which a basin is negligible: `exp(-15) < 3.1e-7`.
+pub(crate) const NEGLIGIBLE_GAP_NATS: f64 = 15.0;
+
+/// Largest probability, per decision, of dropping a given basin that is not negligible. It takes
+/// a failure of the lower bound on the mass of the posterior or of the upper one on that of the
+/// basin, and each gets one half.
+const WRONG_DROP_PROBABILITY: f64 = 1e-3;
+
+/// Reference draws per draw of a chain. They cost one evaluation, a transition costs dozens.
+const REFERENCE_DRAWS: usize = 4;
+
+/// Largest drop below the lower of two centres, in nats, that still counts as one basin.
+const CONNECTED_DROP_NATS: f64 = super::scout::MERGE_BARRIER_NATS;
+
+/// Chance of telling two chains of one basin apart. Affects only the effort: see
+/// [`group_chains`].
+const FALSE_SPLIT_PROBABILITY: f64 = 0.05;
+
+/// Degrees of freedom above which the reference keeps no heavier tails.
+const MAX_REFERENCE_DOF: f64 = 8.0;
+
+/// What the draws in a basin tell about its log mass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LogMass {
+    /// Estimate.
+    pub(crate) value: f64,
+    /// Lower bound on the log mass of the whole posterior. It rests on draws from the reference
+    /// alone, which may reach into other basins, and on no assumption about the chains.
+    pub(crate) lower: f64,
+    /// Upper bound on the log mass of the basin.
+    pub(crate) upper: f64,
+}
+
+/// Draws, over `n_chains` chains of equal length, that should weigh a `d`-dimensional basin well.
+///
+/// The bounds tighten once enough draws fall where the basin and its reference overlap. For a
+/// Gaussian basin, the divergence between the two depends on nothing but `d` and the number of
+/// draws `n` behind the reference ([`predictive_divergence`]), and `exp(−KL / 2)` stands in for the
+/// overlap. This is the least `n` that leaves each chain as many draws there as its bound asks for,
+/// twice for both halves. It grows like `d²`. Only the effort depends on it: with fewer draws, or a
+/// basin that is far from Gaussian, the bounds are wider but hold all the same.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn draws_to_weigh(d: usize, n_chains: usize) -> usize {
+    let per_chain = |n: usize| n as f64 / n_chains as f64;
+    let mut n = d + 2;
+    while per_chain(n) * (-0.5 * predictive_divergence(n, d)).exp()
+        < (2.0 / WRONG_DROP_PROBABILITY).ln()
+    {
+        n += 1 + n / 32;
+    }
+    2 * n
+}
+
+/// Expected `KL(N(m, S) ‖ q)` when `q` is the posterior predictive of a `d`-dimensional
+/// Gaussian given `n` of its draws. Exact, and the same for every `m` and `S`.
+#[allow(clippy::cast_precision_loss)]
+fn predictive_divergence(n: usize, d: usize) -> f64 {
+    let (n_f, d_f) = (n as f64, d as f64);
+    let rest = 0.5 * (n - d) as f64;
+    let log_det: f64 = (1..=d).map(|i| digamma(0.5 * (n - i) as f64)).sum();
+    lgamma(rest) - lgamma(0.5 * n_f)
+        + 0.5 * (d_f * (n_f.recip().ln_1p() - 1.0) + log_det)
+        + 0.5 * n_f * (digamma(0.5 * n_f) - digamma(rest))
+}
+
+/// Estimate the log mass of the basin explored by `chains`, one of `n_basins` to be compared, given
+/// each chain's draws in time order. Costs about [`REFERENCE_DRAWS`] calls of `log_density` per
+/// draw.
+///
+/// `None` if the draws do not determine a reference: too few, or in a subspace.
+pub(crate) fn log_mass(
+    chains: &[&[Vec<f64>]],
+    n_basins: usize,
+    mut log_density: impl FnMut(&[f64]) -> f64,
+    rng: &mut Substream,
+) -> Option<LogMass> {
+    let d = chains.iter().find_map(|c| c.first())?.len();
+    let mut halves = [Half::default(), Half::default()];
+    for chain in chains {
+        let (a, b) = chain.split_at(chain.len() / 2);
+        halves[0].push(a, &mut log_density);
+        halves[1].push(b, &mut log_density);
+    }
+    let [first, second] = halves;
+    let a = bridge(&first, &second, d, n_basins, &mut log_density, rng)?;
+    let b = bridge(&second, &first, d, n_basins, &mut log_density, rng)?;
+    Some(LogMass {
+        value: 0.5 * (a.value + b.value),
+        lower: a.lower.max(b.lower),
+        upper: a.upper.max(b.upper),
+    })
+}
+
+/// Draws of one time half with their log-densities, by chain.
+#[derive(Default)]
+struct Half<'a> {
+    draws: Vec<&'a [Vec<f64>]>,
+    log_density: Vec<Vec<f64>>,
+}
+
+impl<'a> Half<'a> {
+    fn push(&mut self, draws: &'a [Vec<f64>], log_density: &mut impl FnMut(&[f64]) -> f64) {
+        self.log_density
+            .push(draws.iter().map(|x| log_density(x)).collect());
+        self.draws.push(draws);
+    }
+
+    fn len(&self) -> usize {
+        self.draws.iter().map(|c| c.len()).sum()
+    }
+}
+
+/// Multivariate t density `t_dof(mean, L Lᵀ)`.
+struct Reference {
+    mean: Vec<f64>,
+    chol: Vec<f64>,
+    dof: f64,
+    log_norm: f64,
+}
+
+impl Reference {
+    /// Posterior predictive of a Gaussian under the invariant prior, given the draws of
+    /// `half`: `t_{n-d}(mean, (n+1) / (n (n-d)) S)` with the scatter matrix `S`.
+    #[allow(clippy::cast_precision_loss)]
+    fn fit(half: &Half<'_>, d: usize) -> Option<Self> {
+        let n = half.len();
+        if n < d + 2 {
+            return None;
+        }
+        let n_f = n as f64;
+        let draws = || half.draws.iter().copied().flatten();
+        let mut mean = vec![0.0_f64; d];
+        for x in draws() {
+            for (m, v) in mean.iter_mut().zip(x) {
+                *m += v / n_f;
+            }
+        }
+        let mut chol = vec![0.0_f64; d * d];
+        let mut centred = vec![0.0_f64; d];
+        for x in draws() {
+            for ((c, v), m) in centred.iter_mut().zip(x).zip(&mean) {
+                *c = v - m;
+            }
+            for i in 0..d {
+                for j in 0..=i {
+                    chol[i * d + j] += centred[i] * centred[j];
+                }
+            }
+        }
+        let spread = (n_f + 1.0) / (n_f * (n - d) as f64);
+        for i in 0..d {
+            for j in 0..=i {
+                let v = chol[i * d + j] * spread;
+                chol[i * d + j] = v;
+                chol[j * d + i] = v;
+            }
+        }
+        linalg::cholesky(&mut chol, d).ok()?;
+        let dof = ((n - d) as f64).min(MAX_REFERENCE_DOF);
+        let d_f = d as f64;
+        let log_norm = lgamma(0.5 * (dof + d_f))
+            - lgamma(0.5 * dof)
+            - 0.5 * d_f * (dof * std::f64::consts::PI).ln()
+            - 0.5 * linalg::chol_log_det(&chol, d);
+        log_norm.is_finite().then_some(Self {
+            mean,
+            chol,
+            dof,
+            log_norm,
+        })
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let d = self.mean.len();
+        let mut z: Vec<f64> = x.iter().zip(&self.mean).map(|(a, b)| a - b).collect();
+        linalg::solve_lower(&self.chol, d, &mut z);
+        let r2 = linalg::dot(&z, &z);
+        self.log_norm - 0.5 * (self.dof + d as f64) * (r2 / self.dof).ln_1p()
+    }
+
+    fn draw(&self, rng: &mut Substream) -> Vec<f64> {
+        let d = self.mean.len();
+        let z: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+        let chi2 = 2.0 * sampling::gamma(rng, 0.5 * self.dof);
+        let stretch = (self.dof / chi2).sqrt();
+        linalg::mul_lower(&self.chol, d, &z)
+            .iter()
+            .zip(&self.mean)
+            .map(|(step, m)| m + stretch * step)
+            .collect()
+    }
+}
+
+/// Bridge estimate of the log mass behind the draws of `half`, against the reference fitted to
+/// those of `fitted`.
+#[allow(clippy::cast_precision_loss)]
+fn bridge(
+    fitted: &Half<'_>,
+    half: &Half<'_>,
+    d: usize,
+    n_basins: usize,
+    log_density: &mut impl FnMut(&[f64]) -> f64,
+    rng: &mut Substream,
+) -> Option<LogMass> {
+    let reference = Reference::fit(fitted, d)?;
+    // `ln r`, by chain.
+    let log_ratios = |half: &Half<'_>| -> Vec<Vec<f64>> {
+        half.draws
+            .iter()
+            .zip(&half.log_density)
+            .filter(|(xs, _)| !xs.is_empty())
+            .map(|(xs, lps)| {
+                xs.iter()
+                    .zip(lps)
+                    .map(|(x, lp)| lp - reference.log_density(x))
+                    .collect()
+            })
+            .collect()
+    };
+    let own = log_ratios(half);
+    let n = half.len();
+    let of_reference: Vec<f64> = (0..REFERENCE_DRAWS * n)
+        .map(|_| {
+            let y = reference.draw(rng);
+            let lp = log_density(&y);
+            if lp.is_finite() {
+                lp - reference.log_density(&y)
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
+        .collect();
+    let pooled: Vec<f64> = own.iter().flatten().copied().collect();
+
+    // The variance is least at `c = Z n_q / n_p`, a contraction in `ln c`.
+    let balance = (REFERENCE_DRAWS as f64).ln();
+    let mean_q = |c: f64| log_mean_logistic(of_reference.iter().map(|r| r - c));
+    let mean_p = |c: f64| log_mean_logistic(pooled.iter().map(|r| c - r));
+    let mut c = median(pooled.clone())? + balance;
+    for _ in 0..200 {
+        let next = c + mean_q(c) - mean_p(c) + balance;
+        if !next.is_finite() {
+            return None;
+        }
+        let done = (next - c).abs() < 1e-8;
+        c = next;
+        if done {
+            break;
+        }
+    }
+
+    // The best of the lower bounds counts, over all basins and both halves, so each may fail
+    // with only a share of the probability. Of the upper ones the worse half counts.
+    let value = c + mean_q(c) - mean_p(c);
+    let level = ((4 * n_basins) as f64 / WRONG_DROP_PROBABILITY).ln();
+    let lower = last_before(value, -1.0, |z| log_e_total(&of_reference, z) < level);
+    let level = (2.0 / WRONG_DROP_PROBABILITY).ln();
+    let effective = own
+        .iter()
+        .map(|rs| effective_draws(rs))
+        .fold(f64::INFINITY, f64::min);
+    let upper = last_before(value, 1.0, |z| {
+        log_e_basin(&of_reference, &own, effective, z) < level
+    });
+    Some(LogMass {
+        value,
+        lower,
+        upper,
+    })
+}
+
+/// Evidence against `ln Z <= z` for the mass `Z` of the whole posterior, given `ln r` at draws
+/// from the reference: the log of `mean_t Π_i (1 − t + t r_i / exp(z))`.
+///
+/// `E_q[r] = Z`, so every product is at most one on average if `Z <= exp(z)`. This is a bet on
+/// `r` exceeding `exp(z)`, with a stake `t`; the mean over stakes spares the choice of one.
+/// Decreases in `z`.
+fn log_e_total(of_reference: &[f64], z: f64) -> f64 {
+    const N_STAKES: i32 = 10;
+    let evidence: Vec<f64> = (1..=N_STAKES)
+        .map(|k| {
+            let stake = f64::from(-k).exp2();
+            let (keep, stake) = ((-stake).ln_1p(), stake.ln());
+            of_reference
+                .iter()
+                .map(|r| log_add_exp(keep, stake + r - z))
+                .sum()
+        })
+        .collect();
+    log_mean_exp(&evidence)
+}
+
+/// Evidence against `ln Z >= z` for the mass `Z` of a basin, given `ln r` at draws from the
+/// reference and at those of each chain in the basin, which count as `effective` ones each.
+///
+/// With `s = r / h`, `ln h = z + ln(n_q / effective)`, and `b > 0`, a draw from the reference
+/// contributes the factor `(1 + s) / (1 + e^b s)` and one from the basin `(1 + s) / (e^-b + s)`. By
+/// the bridge identity, what the one gains on average the other loses, so their product is at most
+/// one on average if `Z >= exp(z)`. That holds for at least one of the chains whatever their shares
+/// of the basin, so the one with the least evidence counts. All chains have to share `effective`,
+/// or `h` would differ and the last step fail. The mean over `b` spares the choice of one.
+/// Increases in `z`.
+#[allow(clippy::cast_precision_loss)]
+fn log_e_basin(of_reference: &[f64], own: &[Vec<f64>], effective: f64, z: f64) -> f64 {
+    const TILTS: [f64; 7] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+    let log_h = z + (of_reference.len() as f64 / effective).ln();
+    let evidence = TILTS.map(|b| {
+        let of_reference: f64 = of_reference
+            .iter()
+            .map(|r| r - log_h)
+            .map(|s| log_add_exp(0.0, s) - log_add_exp(0.0, s + b))
+            .sum();
+        let of_chains = own.iter().map(|rs| {
+            let sum: f64 = rs
+                .iter()
+                .map(|r| r - log_h)
+                .map(|s| log_add_exp(0.0, s) - log_add_exp(-b, s))
+                .sum();
+            effective * sum / rs.len() as f64
+        });
+        of_reference + of_chains.fold(f64::INFINITY, f64::min)
+    });
+    log_mean_exp(&evidence)
+}
+
+/// Where the interval on which `holds` ends in the direction of `sign`, at most a thousandth
+/// too far, or infinity if that is not close to `start`.
+fn last_before(start: f64, sign: f64, holds: impl Fn(f64) -> bool) -> f64 {
+    const PRECISION: f64 = 1e-3;
+    const FARTHEST: f64 = 1e4;
+    let (mut inside, mut outside) = (start, start);
+    let mut step = 1.0;
+    // `start` is an estimate, and may lie past the end itself.
+    let back = !holds(start);
+    while step <= FARTHEST {
+        if back {
+            inside -= sign * step;
+            if holds(inside) {
+                break;
+            }
+            outside = inside;
+        } else {
+            outside += sign * step;
+            if !holds(outside) {
+                break;
+            }
+            inside = outside;
+        }
+        step *= 2.0;
+    }
+    if step > FARTHEST {
+        return sign * f64::INFINITY;
+    }
+    // Neighbouring numbers are further apart than that if they are huge.
+    let precision = PRECISION.max(1e-12 * outside.abs());
+    while (outside - inside).abs() > precision {
+        let middle = f64::midpoint(inside, outside);
+        if holds(middle) {
+            inside = middle;
+        } else {
+            outside = middle;
+        }
+    }
+    outside
+}
+
+/// `ln` of the mean of `exp(x)`.
+#[allow(clippy::cast_precision_loss)]
+fn log_mean_exp(xs: &[f64]) -> f64 {
+    log_sum_exp(xs.iter().copied()) - (xs.len() as f64).ln()
+}
+
+/// `ln` of the mean of `1 / (1 + exp(−x))`.
+#[allow(clippy::cast_precision_loss)]
+fn log_mean_logistic(xs: impl ExactSizeIterator<Item = f64>) -> f64 {
+    let n = xs.len() as f64;
+    log_sum_exp(xs.map(|x| -log_add_exp(0.0, -x))) - n.ln()
+}
+
+fn log_add_exp(a: f64, b: f64) -> f64 {
+    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+    if lo == f64::NEG_INFINITY {
+        hi
+    } else {
+        hi + (lo - hi).exp().ln_1p()
+    }
+}
+
+fn log_sum_exp(xs: impl Iterator<Item = f64>) -> f64 {
+    xs.fold(f64::NEG_INFINITY, log_add_exp)
+}
+
+/// Which basins provably hold a negligible share of the mass of the posterior, by the best lower
+/// bound on it.
+pub(crate) fn negligible(masses: &[Option<LogMass>]) -> Vec<bool> {
+    // Milli-nats that allow for rounding when bounds become integers.
+    const ROUNDING: u32 = 1;
+    let whole = masses
+        .iter()
+        .flatten()
+        .fold(f64::NEG_INFINITY, |best, m| best.max(m.lower));
+    masses
+        .iter()
+        .map(|mass| {
+            mass.is_some_and(|m| {
+                let gap = saturate((whole - m.upper) * 1e3);
+                basin_evidence_excludes(gap, ROUNDING, saturate(NEGLIGIBLE_GAP_NATS * 1e3)) == 1
+            })
+        })
+        .collect()
+}
+
+/// Which basins need more draws before it is settled which ones to drop. `masses` are those of
+/// the basins that remain, so none is proven negligible.
+///
+/// Each is compared with the one of the largest lower bound. What separates their estimated gap
+/// from the threshold is the slack. If the lighter one seems negligible, more draws may prove
+/// it. If it seems to matter, both masses are needed to spread the chains, and the pair is settled
+/// once the errors add up to less than the slack. A basin needs draws unless its own error
+/// is below half of the slack, so an unsettled pair has at least one that does, and a basin that
+/// is already known well enough is left alone.
+pub(crate) fn needs_draws(masses: &[Option<LogMass>]) -> Vec<bool> {
+    if masses.len() < 2 {
+        return vec![false; masses.len()];
+    }
+    let mut needs: Vec<bool> = masses.iter().map(Option::is_none).collect();
+    let weighed: Vec<(usize, LogMass)> = masses
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.map(|m| (i, m)))
+        .collect();
+    let Some(best) = weighed
+        .iter()
+        .max_by(|(_, a), (_, b)| a.lower.total_cmp(&b.lower))
+    else {
+        return needs;
+    };
+    for other in weighed.iter().filter(|(i, _)| *i != best.0) {
+        let slack = (best.1.value - other.1.value).abs() - NEGLIGIBLE_GAP_NATS;
+        let errors = [best, other].map(|(i, m)| {
+            // An estimate can be off by as much as the bounds are apart. A lower bound that
+            // exceeds it is due to the mass of other basins.
+            let low = if slack > 0.0 {
+                m.lower.min(m.value)
+            } else {
+                m.value
+            };
+            (*i, m.upper - low)
+        });
+        if slack > 0.0 || errors[0].1 + errors[1].1 >= -slack {
+            for (i, error) in errors {
+                needs[i] |= error >= 0.5 * slack.abs();
+            }
+        }
+    }
+    needs
+}
+
+/// Round down into the range of `u32`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn saturate(x: f64) -> u32 {
+    x as u32
+}
+
+/// Assign `n_chains` chains to basins in proportion to their mass, by systematic resampling
+/// with offset `u` in `(0, 1)`: basin `i` with share `w_i` gets `n w_i` chains, rounded up or
+/// down so that the expected number is exact. Basins without a mass get none.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64) -> Vec<usize> {
+    let total = log_sum_exp(masses.iter().flatten().map(|m| m.value));
+    let mut assigned = Vec::with_capacity(n_chains);
+    let mut cumulative = 0.0;
+    let mut last = None;
+    for (i, m) in masses.iter().enumerate() {
+        let Some(m) = m else { continue };
+        cumulative += (m.value - total).exp() * n_chains as f64;
+        while assigned.len() < n_chains && (assigned.len() as f64) + u < cumulative {
+            assigned.push(i);
+        }
+        if last.is_none_or(|(_, best)| m.value > best) {
+            last = Some((i, m.value));
+        }
+    }
+    // Rounding may leave the last chain unassigned.
+    if let Some((heaviest, _)) = last {
+        assigned.resize(n_chains, heaviest);
+    }
+    assigned
+}
+
+/// Group chains that explore the same basin, so that they are weighed together. Returns the
+/// group of each chain, numbered in order of appearance.
+///
+/// Two chains belong together if no barrier separates them ([`path_height`]) and their draws
+/// look like draws from one law ([`same_level`]). The first does not imply the second: a
+/// chain on its way up a slope, or stuck on a shoulder, has a clear path to the peak, and to
+/// others. Taken together with chains that have arrived it would spoil their estimate, and
+/// widen the bounds of [`log_mass`] until they decide nothing.
+///
+/// So chains are placed from the highest to the lowest, and each joins one group at most.
+/// This errs on the side of splitting a basin, which costs draws but is otherwise harmless:
+/// its parts weigh alike, and none is dropped on account of another.
+pub(crate) fn group_chains(
+    chains: &[&[Vec<f64>]],
+    mut log_density: impl FnMut(&[f64]) -> f64,
+) -> Vec<usize> {
+    let centres: Vec<Vec<f64>> = chains.iter().map(|c| centre(c)).collect();
+    let heights: Vec<f64> = centres.iter().map(|c| log_density(c)).collect();
+    let levels: Vec<Vec<f64>> = chains
+        .iter()
+        .map(|c| c.iter().map(|x| log_density(x)).collect())
+        .collect();
+    let mut order: Vec<usize> = (0..chains.len()).collect();
+    order.sort_by(|&i, &j| heights[j].total_cmp(&heights[i]));
+    // Every group is named after its highest chain.
+    let mut group: Vec<usize> = (0..chains.len()).collect();
+    for (rank, &i) in order.iter().enumerate() {
+        let mut best = f64::NEG_INFINITY;
+        for &j in &order[..rank] {
+            if !same_level(&levels[i], &levels[group[j]]) {
+                continue;
+            }
+            let floor = heights[i] - CONNECTED_DROP_NATS;
+            if let Some(height) = path_height(&centres[i], &centres[j], floor, &mut log_density)
+                && height > best
+            {
+                best = height;
+                group[i] = group[j];
+            }
+        }
+    }
+    let mut seen: Vec<usize> = Vec::new();
+    group
+        .iter()
+        .map(|g| {
+            seen.iter().position(|s| s == g).unwrap_or_else(|| {
+                seen.push(*g);
+                seen.len() - 1
+            })
+        })
+        .collect()
+}
+
+/// Mean log-density along the straight line from `a` to `b`, if it stays above `floor`.
+///
+/// To be used between the mean positions of chains rather than single draws. In `d` dimensions
+/// the line between two draws gains about `d / 4` nats from averaging, which would hide
+/// barriers.
+#[allow(clippy::cast_precision_loss)]
+fn path_height(
+    a: &[f64],
+    b: &[f64],
+    floor: f64,
+    log_density: &mut impl FnMut(&[f64]) -> f64,
+) -> Option<f64> {
+    const INTERIOR_POINTS: usize = 7;
+    let mut mean = 0.0;
+    for k in 1..=INTERIOR_POINTS {
+        let t = k as f64 / (INTERIOR_POINTS + 1) as f64;
+        let x: Vec<f64> = a.iter().zip(b).map(|(a, b)| a + t * (b - a)).collect();
+        let height = log_density(&x);
+        if !(floor.is_finite() && height >= floor) {
+            return None;
+        }
+        mean += height / INTERIOR_POINTS as f64;
+    }
+    Some(mean)
+}
+
+/// Whether two chains move at the same level of log-density, as chains of one law do. The
+/// share of each that lies above their common median is then a half on average. It must not be
+/// all or nothing, and not further from a half than chance allows for the effective number of
+/// draws, by the Chernoff bound `P(kl(share, 1/2) >= t) <= 2 exp(−n t)`.
+#[allow(clippy::cast_precision_loss)]
+fn same_level(a: &[f64], b: &[f64]) -> bool {
+    let Some(median) = median(a.iter().chain(b).copied().collect()) else {
+        return false;
+    };
+    [a, b].into_iter().all(|levels| {
+        let count = |side: fn(&f64, &f64) -> bool| -> f64 {
+            levels.iter().filter(|v| side(v, &median)).count() as f64
+        };
+        let (above, below) = (count(f64::gt), count(f64::lt));
+        let above = (0.5 + 0.5 * (above - below) / levels.len() as f64).clamp(0.0, 1.0);
+        let divergence =
+            std::f64::consts::LN_2 + above * above.ln() + (1.0 - above) * (1.0 - above).ln();
+        above > 0.0
+            && above < 1.0
+            && effective_draws(levels) * divergence <= (2.0 / FALSE_SPLIT_PROBABILITY).ln()
+    })
+}
+
+/// Median, or `None` if there are no values or some are not finite.
+fn median(mut xs: Vec<f64>) -> Option<f64> {
+    if xs.is_empty() || !xs.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    xs.sort_by(f64::total_cmp);
+    Some(f64::midpoint(xs[(xs.len() - 1) / 2], xs[xs.len() / 2]))
+}
+
+/// Effective number of draws of a chain, at least one.
+#[allow(clippy::cast_precision_loss)]
+fn effective_draws(chain: &[f64]) -> f64 {
+    let effective = bulk_tail_ess(&[chain]).ess_bulk;
+    if effective.is_finite() {
+        effective.clamp(1.0, chain.len() as f64)
+    } else {
+        1.0
+    }
+}
+
+/// Mean position of a chain's draws.
+#[allow(clippy::cast_precision_loss)]
+fn centre(draws: &[Vec<f64>]) -> Vec<f64> {
+    let n = draws.len() as f64;
+    let mut mean = vec![0.0; draws.first().map_or(0, Vec::len)];
+    for x in draws {
+        for (m, v) in mean.iter_mut().zip(x) {
+            *m += v / n;
+        }
+    }
+    mean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_core::rng::PhaseDomain;
+
+    fn rng(seed: u64) -> Substream {
+        Substream::new(seed, PhaseDomain::Pilot, 0, 0)
+    }
+
+    /// Draws of `N(mean, L Lᵀ)`.
+    fn gaussian(rng: &mut Substream, n: usize, mean: &[f64], l: &[f64]) -> Vec<Vec<f64>> {
+        let d = mean.len();
+        (0..n)
+            .map(|_| {
+                let z: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+                let step = linalg::mul_lower(l, d, &z);
+                step.iter().zip(mean).map(|(s, m)| s + m).collect()
+            })
+            .collect()
+    }
+
+    fn gaussian_log_kernel(x: &[f64], mean: &[f64], l: &[f64]) -> f64 {
+        let mut z: Vec<f64> = x.iter().zip(mean).map(|(a, b)| a - b).collect();
+        linalg::solve_lower(l, mean.len(), &mut z);
+        -0.5 * linalg::dot(&z, &z)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn gaussian_log_mass(l: &[f64], d: usize) -> f64 {
+        0.5 * d as f64 * (2.0 * std::f64::consts::PI).ln() + 0.5 * linalg::chol_log_det(l, d)
+    }
+
+    fn identity(d: usize, scale: f64) -> Vec<f64> {
+        let mut l = vec![0.0; d * d];
+        for i in 0..d {
+            l[i * d + i] = scale;
+        }
+        l
+    }
+
+    /// Cholesky factor of `I + c 1 1ᵀ`, a ridge along the diagonal of the cube.
+    fn ridge(d: usize, c: f64) -> Vec<f64> {
+        let mut s = vec![c; d * d];
+        for i in 0..d {
+            s[i * d + i] += 1.0;
+        }
+        linalg::cholesky(&mut s, d).expect("positive definite");
+        s
+    }
+
+    fn weigh(draws: &[Vec<f64>], lp: impl FnMut(&[f64]) -> f64, seed: u64) -> LogMass {
+        log_mass(&[draws], 1, lp, &mut rng(seed)).expect("enough draws")
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn known(value: f64, half_width: f64) -> Option<LogMass> {
+        Some(LogMass {
+            value,
+            lower: value - half_width,
+            upper: value + half_width,
+        })
+    }
+
+    #[test]
+    fn weighs_gaussians_of_any_shape_within_its_bounds() {
+        for (d, l) in [
+            (1, identity(1, 3.0)),
+            (5, identity(5, 1e-3)),
+            (3, ridge(3, 99.0)),
+            (20, ridge(20, 1e4)),
+            (40, ridge(40, 100.0)),
+        ] {
+            let mean = vec![2.0; d];
+            for seed in 0..5 {
+                let draws = gaussian(&mut rng(100 + seed), draws_to_weigh(d, 1), &mean, &l);
+                let m = weigh(&draws, |x| gaussian_log_kernel(x, &mean, &l), seed);
+                let truth = gaussian_log_mass(&l, d);
+                assert!(
+                    m.lower <= truth && truth <= m.upper,
+                    "d={d}: {m:?} vs {truth}"
+                );
+                assert!((m.value - truth).abs() < 2.0, "d={d}: {m:?} vs {truth}");
+            }
+        }
+    }
+
+    /// An affine map changes the mass by the log of its determinant and nothing else. The
+    /// score that this replaces, median log-density plus the logs of the coordinate scales,
+    /// moves by up to tens of nats.
+    #[test]
+    fn affine_maps_shift_the_mass_by_their_log_determinant() {
+        let d = 6;
+        let (unit, map) = (identity(d, 1.0), ridge(d, 400.0));
+        let origin = vec![0.0; d];
+        let draws = gaussian(&mut rng(1), 400, &origin, &unit);
+        let mapped: Vec<Vec<f64>> = draws
+            .iter()
+            .map(|z| linalg::mul_lower(&map, d, z))
+            .collect();
+        let a = weigh(&draws, |x| gaussian_log_kernel(x, &origin, &unit), 7);
+        let b = weigh(&mapped, |x| gaussian_log_kernel(x, &origin, &map), 7);
+        let log_det = 0.5 * linalg::chol_log_det(&map, d);
+        assert!((b.value - a.value - log_det).abs() < 1e-6);
+        assert!((b.upper - a.upper - log_det).abs() < 1e-6);
+        assert!((b.lower - a.lower - log_det).abs() < 1e-6);
+    }
+
+    #[test]
+    fn weighs_heavy_tails_and_curved_basins() {
+        let mut r = rng(3);
+        // Student t with 4 degrees of freedom in 5 dimensions.
+        let d = 5;
+        let t4: Vec<Vec<f64>> = (0..400)
+            .map(|_| {
+                let s = (4.0 / (2.0 * sampling::gamma(&mut r, 2.0))).sqrt();
+                (0..d).map(|_| s * r.normal_f64()).collect()
+            })
+            .collect();
+        let m = weigh(&t4, |x| -4.5 * (linalg::dot(x, x) / 4.0).ln_1p(), 1);
+        let truth = lgamma(2.0) - lgamma(4.5) + 2.5 * (4.0 * std::f64::consts::PI).ln();
+        assert!(m.lower <= truth && truth <= m.upper && (m.value - truth).abs() < 0.5);
+        // `y ~ N(x², 1)` over `x ~ N(0, 1)`.
+        let banana: Vec<Vec<f64>> = (0..400)
+            .map(|_| {
+                let x = r.normal_f64();
+                vec![x, x * x + r.normal_f64()]
+            })
+            .collect();
+        let lp = |v: &[f64]| -0.5 * (v[0] * v[0] + (v[1] - v[0] * v[0]).powi(2));
+        let m = weigh(&banana, lp, 1);
+        let truth = (2.0 * std::f64::consts::PI).ln();
+        assert!(m.lower <= truth && truth <= m.upper && (m.value - truth).abs() < 0.5);
+    }
+
+    /// With 25 draws per half in 20 dimensions the reference hardly overlaps the basin, and
+    /// the estimate can be off by nats. The bounds must say so.
+    #[test]
+    fn too_few_draws_make_the_bounds_wide() {
+        let d = 20;
+        let (origin, l) = (vec![0.0; d], identity(d, 1.0));
+        for seed in 0..20 {
+            let draws = gaussian(&mut rng(seed), 50, &origin, &l);
+            let m = weigh(&draws, |x| gaussian_log_kernel(x, &origin, &l), seed);
+            let truth = gaussian_log_mass(&l, d);
+            assert!(m.lower <= truth && truth <= m.upper, "{m:?} vs {truth}");
+            assert!(m.upper - m.lower > 0.5 * NEGLIGIBLE_GAP_NATS, "{m:?}");
+        }
+        let draws = gaussian(&mut rng(0), 30, &origin, &l);
+        assert_eq!(log_mass(&[&draws], 1, |_| 0.0, &mut rng(0)), None);
+    }
+
+    #[test]
+    fn a_chain_that_has_not_arrived_widens_its_bounds() {
+        let d = 10;
+        let (origin, l) = (vec![0.0; d], identity(d, 1.0));
+        let lp = |x: &[f64]| gaussian_log_kernel(x, &origin, &l);
+        let mut drifting = gaussian(&mut rng(5), 300, &origin, &l);
+        let settled = weigh(&drifting, lp, 2);
+        for (i, x) in drifting.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let away = 12.0 * (-(i as f64) / 60.0).exp();
+            x.iter_mut().for_each(|v| *v += away);
+        }
+        let drifting = weigh(&drifting, lp, 2);
+        let truth = gaussian_log_mass(&l, d);
+        assert!(
+            drifting.lower <= truth && truth <= drifting.upper,
+            "{drifting:?}"
+        );
+        assert!(drifting.upper - drifting.lower > 3.0 * (settled.upper - settled.lower));
+    }
+
+    /// Three chains sit in a part that holds `exp(-lead)` of the mass and one in the part that
+    /// holds the rest. The estimate follows the majority and is far too low. The bounds must
+    /// hold all the same, or the basin would be dropped.
+    #[test]
+    fn bounds_hold_if_the_chains_sit_in_different_parts() {
+        let l = identity(6, 1.0);
+        let part = |x: f64| {
+            let mut mean = vec![0.0; 6];
+            mean[0] = x;
+            mean
+        };
+        let mut misled = 0;
+        for lead in [5.0, 20.0, 60.0] {
+            let lp = |x: &[f64]| {
+                log_add_exp(
+                    lead + gaussian_log_kernel(x, &part(-5.0), &l),
+                    gaussian_log_kernel(x, &part(5.0), &l),
+                )
+            };
+            let truth = lead + (-lead).exp().ln_1p() + gaussian_log_mass(&l, 6);
+            for seed in 0..5 {
+                let mut r = rng(40 + seed);
+                let chains = [-5.0, 5.0, 5.0, 5.0].map(|x| gaussian(&mut r, 120, &part(x), &l));
+                let chains: Vec<&[Vec<f64>]> = chains.iter().map(Vec::as_slice).collect();
+                let m = log_mass(&chains, 1, lp, &mut rng(seed)).expect("enough draws");
+                assert!(m.lower <= truth && truth <= m.upper, "{m:?} vs {truth}");
+                misled += usize::from(m.value < truth - 3.0);
+            }
+        }
+        assert!(misled >= 5, "the estimate was misled {misled} times only");
+    }
+
+    /// Both are at most one on average at the true mass, so they exceed 20 at most one time in
+    /// 20, whatever the overlap. The chains sit in two parts of a basin with shares 0.8 and 0.2.
+    #[test]
+    fn evidence_rarely_rejects_the_true_mass() {
+        const LOG_20: f64 = 2.995_732_273_553_991;
+        // `q = N(0, spread²)` and `p = 0.8 N(-shift, 1) + 0.2 N(shift, 1)`, of mass 1.
+        for (spread, shift) in [(1.0, 0.5), (0.5, 1.0), (3.0, 3.0)] {
+            let log_ratio = |x: f64| {
+                let near = |m: f64| -0.5 * (x - m) * (x - m);
+                let p = log_add_exp(0.8_f64.ln() + near(-shift), 0.2_f64.ln() + near(shift));
+                p + 0.5 * (x / spread).powi(2) + spread.ln()
+            };
+            let (mut total, mut basin) = (0, 0);
+            for seed in 0..1000 {
+                let mut r = rng(seed);
+                let mut ratios = |n: usize, mean: f64, sd: f64| -> Vec<f64> {
+                    (0..n)
+                        .map(|_| log_ratio(mean + sd * r.normal_f64()))
+                        .collect()
+                };
+                let of_reference = ratios(80, 0.0, spread);
+                let own = [ratios(20, -shift, 1.0), ratios(20, shift, 1.0)];
+                let at = |z: f64| {
+                    (
+                        log_e_total(&of_reference, z),
+                        log_e_basin(&of_reference, &own, 20.0, z),
+                    )
+                };
+                let truth = at(0.0);
+                total += usize::from(truth.0 > LOG_20);
+                basin += usize::from(truth.1 > LOG_20);
+                let above = at(0.7);
+                assert!(above.0 <= truth.0 && above.1 >= truth.1);
+            }
+            assert!(total <= 50 && basin <= 50, "{total} and {basin} of 1000");
+        }
+    }
+
+    #[test]
+    fn finds_the_end_of_an_interval_from_either_side() {
+        for start in [-40.0, 0.0, 2.9, 3.1, 700.0] {
+            let end = last_before(start, 1.0, |z| z < 3.0);
+            assert!((3.0..3.001).contains(&end), "{end}");
+            let end = last_before(start, -1.0, |z| z > 3.0);
+            assert!(end > 2.999 && end <= 3.0, "{end}");
+        }
+        assert_eq!(last_before(0.0, 1.0, |_| true), f64::INFINITY);
+        assert_eq!(last_before(0.0, -1.0, |_| false), f64::NEG_INFINITY);
+    }
+
+    /// Against the values of an independent implementation (SciPy), itself checked by
+    /// simulation.
+    #[test]
+    fn predictive_divergence_matches_reference_values() {
+        for (d, n, kl) in [
+            (5, 24, 0.48),
+            (42, 80, 9.41),
+            (42, 256, 2.07),
+            (80, 160, 16.03),
+        ] {
+            let got = predictive_divergence(n, d);
+            assert!((got - kl).abs() < 0.006, "d={d} n={n}: {got} vs {kl}");
+        }
+        assert!(draws_to_weigh(80, 1) > 2 * draws_to_weigh(40, 1));
+    }
+
+    #[test]
+    fn drops_only_what_is_provably_negligible() {
+        // A gap of 20 nats is proven to exceed 15 with errors of 2 + 2, not with 3 + 3.
+        assert_eq!(
+            negligible(&[known(0.0, 2.0), known(-20.0, 2.0)]),
+            [false, true]
+        );
+        assert_eq!(
+            negligible(&[known(0.0, 3.0), known(-20.0, 3.0)]),
+            [false, false]
+        );
+        // An unweighed basin stays, and so does one with infinite bounds.
+        let wide = Some(LogMass {
+            value: -500.0,
+            lower: f64::NEG_INFINITY,
+            upper: f64::INFINITY,
+        });
+        assert_eq!(
+            negligible(&[known(0.0, 0.1), None, wide]),
+            [false, false, false]
+        );
+        // A large but uncertain mass does not displace a certain one.
+        assert_eq!(
+            negligible(&[known(40.0, 60.0), known(0.0, 0.1), known(-30.0, 0.1)]),
+            [false, false, true]
+        );
+        assert_eq!(negligible(&[None, None]), [false, false]);
+    }
+
+    #[test]
+    fn asks_for_draws_only_where_they_can_settle_a_pair() {
+        let two =
+            |gap: f64, best: f64, other: f64| needs_draws(&[known(0.0, best), known(-gap, other)]);
+        // Both matter, or one is about to be dropped.
+        assert_eq!(two(3.0, 1.0, 1.0), [false, false]);
+        assert_eq!(two(30.0, 1.0, 1.0), [false, false]);
+        // Undecided: both, or only the one that is known badly.
+        assert_eq!(two(14.0, 1.0, 1.0), [true, true]);
+        assert_eq!(two(25.0, 1.0, 40.0), [false, true]);
+        assert_eq!(two(25.0, 40.0, 1.0), [true, false]);
+        assert_eq!(needs_draws(&[known(0.0, 0.1), None]), [false, true]);
+        assert_eq!(needs_draws(&[None, None]), [true, true]);
+        assert_eq!(needs_draws(&[None]), [false]);
+        // An undecided pair always asks for something.
+        for gap in 0..60 {
+            for (a, b) in [(0.5, 20.0), (5.0, 5.0), (20.0, 0.5)] {
+                let m = [known(0.0, a), known(-f64::from(gap), b)];
+                let matters = f64::from(gap) + a + b < NEGLIGIBLE_GAP_NATS;
+                if !matters && !negligible(&m)[1] {
+                    assert!(needs_draws(&m).contains(&true), "gap {gap}, {a}, {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn assigns_chains_in_proportion_to_mass() {
+        let half = known(0.0, 0.1);
+        for u in [0.01, 0.3, 0.99] {
+            assert_eq!(assign_chains(&[half, None, half], 4, u), [0, 0, 2, 2]);
+            assert_eq!(assign_chains(&[known(-40.0, 0.1), half], 3, u), [1, 1, 1]);
+        }
+        // Three quarters of the mass get three chains of four in the mean.
+        let masses = [known(3.0_f64.ln(), 0.1), known(0.0, 0.1)];
+        let first = |u| {
+            assign_chains(&masses, 4, u)
+                .iter()
+                .filter(|b| **b == 0)
+                .count()
+        };
+        assert_eq!(
+            (0..100)
+                .map(|k| first((f64::from(k) + 0.5) / 100.0))
+                .sum::<usize>(),
+            300
+        );
+        assert_eq!(assign_chains(&[None], 4, 0.5), [0_usize; 0]);
+    }
+
+    #[test]
+    fn groups_chains_that_share_a_basin_and_have_arrived() {
+        // Two unit Gaussians 8 apart in 30 dimensions.
+        let d = 30;
+        let lp = |x: &[f64]| {
+            let rest = linalg::dot(&x[1..], &x[1..]);
+            let near = |m: f64| -0.5 * ((x[0] - m).powi(2) + rest);
+            log_add_exp(near(-4.0), near(4.0))
+        };
+        let mut r = rng(8);
+        let mut around = |x0: f64, x1: f64| {
+            let mut mean = vec![0.0; d];
+            (mean[0], mean[1]) = (x0, x1);
+            gaussian(&mut r, 60, &mean, &identity(d, 1.0))
+        };
+        // The straggler sees a clear path to both peaks. It joins neither, nor does it join
+        // them to each other.
+        let (left, right, straggler) = (around(-4.0, 0.0), around(4.0, 0.0), around(0.1, 9.0));
+        let again = around(-4.0, 0.0);
+        let to_peak = |a: &[Vec<f64>], b: &[Vec<f64>]| {
+            path_height(&centre(a), &centre(b), lp(&centre(a)) - 1.0, &mut { lp })
+        };
+        assert!(to_peak(&straggler, &left).is_some() && to_peak(&straggler, &right).is_some());
+        assert!(to_peak(&left, &right).is_none());
+        assert_eq!(
+            group_chains(&[&straggler, &left, &right, &again], lp),
+            [0, 1, 2, 1]
+        );
+        assert_eq!(group_chains(&[&left, &right], |_| 0.0), [0, 0]);
+        assert_eq!(group_chains(&[], lp), [0_usize; 0]);
+    }
+
+    #[test]
+    fn chains_of_one_law_move_at_the_same_level() {
+        let mut r = rng(4);
+        let mut level =
+            |mean: f64| -> Vec<f64> { (0..55).map(|_| mean + r.normal_f64()).collect() };
+        let same = (0..200)
+            .filter(|_| same_level(&level(0.0), &level(0.0)))
+            .count();
+        assert!(same >= 180, "{same} of 200");
+        let apart = (0..200)
+            .filter(|_| same_level(&level(0.0), &level(2.0)))
+            .count();
+        assert!(apart <= 20, "{apart} of 200");
+        assert!(!same_level(&level(0.0), &level(9.0)));
+        assert!(!same_level(&[], &level(0.0)));
+    }
+}

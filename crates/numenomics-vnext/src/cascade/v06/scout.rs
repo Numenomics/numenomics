@@ -4,9 +4,11 @@
 //! Strictly warmup-only (before the frozen-plan barrier):
 //! - Runs `M` short parallel L-BFGS scouts across Rayon workers (bit-identical in WASM serial mode).
 //! - Clusters converged endpoints by scale-normalized distance + midpoint valley check.
-//! - Scores each cluster via the scale-invariant entropy-adjusted ELBO proved in
-//!   `pudding/lean/src/Cascade/Transforms/MultiParentFunnelAndBasinV06.lean`
-//!   (`entropyAdjustedElbo_eq_log_Z`).
+//! - Scores each cluster by an entropy-adjusted ELBO. It equals the log mass for a Gaussian
+//!   with a diagonal covariance (`entropyAdjustedElbo_eq_log_Z` in
+//!   `pudding/lean/src/Cascade/Transforms/MultiParentFunnelAndBasinV06.lean`). For correlated
+//!   basins its error has no bound (`BasinEvidence.lean`, `scoreBias_unbounded`), so the
+//!   sampler weighs the basins again before it commits to any (`basin_explorers`).
 //! - Filters dead spurious local traps (e.g., collapsed HMM regimes `-35` nats or ODE
 //!   flip-flop traps `-163` nats) via the `cargo-anneal` verified predicate
 //!   [`numenomics_kernels::v06_schedule::v06_basin_elbo_dominates`], while preserving genuine
@@ -52,6 +54,9 @@ pub struct DiscoveredBasin {
 pub struct ScoutReport {
     /// Surviving basins after dead-trap ELBO filtering (sorted by descending ELBO).
     pub basins: Vec<DiscoveredBasin>,
+    /// Basins that scored too far below the best one. The score compares single points, so
+    /// this is a guess: see `basin_explorers`.
+    pub pruned: Vec<DiscoveredBasin>,
     /// Total distinct clusters found before dead-trap filtering.
     pub n_raw_clusters: usize,
     /// Number of spurious dead traps pruned by `v06_basin_elbo_dominates`.
@@ -1375,6 +1380,7 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
     if initial_clusters.is_empty() {
         return ScoutReport {
             basins: Vec::new(),
+            pruned: Vec::new(),
             n_raw_clusters: 0,
             n_pruned_traps: 0,
             multimodal: false,
@@ -1538,6 +1544,7 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
     if clusters.is_empty() {
         return ScoutReport {
             basins: Vec::new(),
+            pruned: Vec::new(),
             n_raw_clusters: 0,
             n_pruned_traps: 0,
             multimodal: false,
@@ -1556,7 +1563,7 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
     };
     let mut n_raw_clusters = clusters.len();
     let mut survivors: Vec<DiscoveredBasin>;
-    let mut n_pruned_traps: usize;
+    let mut pruned: Vec<DiscoveredBasin>;
     let mut barrier_nats: Option<f64>;
     let mut multimodal: bool;
 
@@ -1631,7 +1638,7 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
         let thresh_milli = (thresh_nats * 1000.0) as i64;
         survivors = Vec::with_capacity(scored.len());
         let mut survivor_lap: Vec<Option<f64>> = Vec::with_capacity(scored.len());
-        n_pruned_traps = 0;
+        pruned = Vec::new();
         for (idx, item) in scored.into_iter().enumerate() {
             if idx == 0 {
                 survivor_lap.push(item.1);
@@ -1645,7 +1652,7 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
                 i64::MAX
             };
             if v06_basin_elbo_dominates(gap_milli, thresh_milli, 1) == 1 {
-                n_pruned_traps += 1;
+                pruned.push(item.0);
             } else {
                 survivor_lap.push(item.1);
                 survivors.push(item.0);
@@ -1789,8 +1796,9 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
 
         return ScoutReport {
             basins: survivors,
+            n_pruned_traps: pruned.len(),
+            pruned,
             n_raw_clusters,
-            n_pruned_traps,
             multimodal,
             barrier_nats,
             constant_hessian,
@@ -1800,6 +1808,7 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
 
     ScoutReport {
         basins: Vec::new(),
+        pruned: Vec::new(),
         n_raw_clusters,
         n_pruned_traps: 0,
         multimodal: false,

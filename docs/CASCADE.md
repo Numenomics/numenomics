@@ -94,6 +94,16 @@ Without a model (and when `whitebox_funnel_edges == 0`, `d <= 64`), `v06::cond_g
 
 On multimodal targets, Phase-0 `scout.basins` (including saved local Cholesky factors) are handed directly to `MultiChartBridge` via `run_cascade_with_seeded_basins_and_plan` without re-running `find_basins()`. On verified smooth targets, Anneal-verified `v06_early_warmup_exit` exits warmup early (~step 256) and `v06_walnuts_smooth_disable` disables WALNUTS micro-stepping in production.
 
+### Choosing between basins
+
+Chains that sit in different basins each look converged, so basins have to be weighed against each other. When the scout sees more than one basin and `d <= 80`, `v06::basin_explorers` runs a tournament before warmup: short chains start from tempered, dispersed and scouted positions, and those that explore the same basin are weighed together: no barrier separates them, and their draws reach the same log-density. The second condition matters, because a chain that is still climbing, or stuck on a shoulder, often has a clear path to the peak. `v06::basin_evidence` estimates the log mass of each by bridge sampling. The production chains then start in the remaining basins in proportion to mass. Chains are tested the same way between the warmup stages.
+
+A basin is dropped only if it is provably negligible: the upper bound on its log mass has to lie more than 15 nats below a lower bound on that of the whole posterior, so that it holds at most `3.1e-7` of it. For every candidate mass, a product over the draws has an expectation of at most one if the candidate is right, and by Markov's inequality it is rarely large. Candidates for which it is large are ruled out. This holds at every sample size and for basins of any shape, and needs no variance estimate and no tuned margin. Each decision drops a given basin that is not negligible with probability at most `1e-3` ([`BasinEvidence.lean`](https://github.com/Numenomics/pudding/blob/main/lean/src/Cascade/Transforms/BasinEvidence.lean), `wrong_drop_measure_le`).
+
+The lower bound rests on independent draws from a fitted reference density and assumes nothing about the chains. The upper bound does: it counts a chain's draws by their effective number, as if they were that many independent ones, which simulations support but no theorem covers. The chains need not have mixed. Each is judged on its own and the widest bound counts, because an average over all of their draws would be wrong by an unknown amount if they sit in different parts of the basin. The number of draws, about `d² / 10` per basin, affects only the effort.
+
+If the bounds do not settle the matter within the search, the basin stays, and chains are assigned by the estimates. A basin, or a part of one, that no chain entered cannot be weighed. The notes of a run give an estimated bound on the probability that one more start would have found a new one.
+
 ### Tracing a run
 
 `numenomics-worker --trace DIR` (or `NUMENOMICS_V06_TRACE=DIR`) writes the warmup draws, gradients and routing decisions of a run to `DIR`. It does not change the run.

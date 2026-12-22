@@ -361,3 +361,37 @@ fn density_gate_kernels_match_contracts() {
     assert_eq!(v06_remaining_evals(3, 3), 0);
     assert_eq!(v06_remaining_evals(3, 10), 0);
 }
+
+/// The rule in integers that cannot wrap, over every combination of edge values.
+#[test]
+fn basin_evidence_excludes_contracts() {
+    use numenomics_kernels::basin_evidence::basin_evidence_excludes;
+    let edges = [
+        0,
+        1,
+        2,
+        14_999,
+        15_000,
+        15_001,
+        20_000,
+        u32::MAX - 1,
+        u32::MAX,
+    ];
+    for gap in edges {
+        for margin in edges {
+            for threshold in edges {
+                let exact = u64::from(gap) > u64::from(threshold) + u64::from(margin);
+                assert_eq!(
+                    basin_evidence_excludes(gap, margin, threshold),
+                    u32::from(exact),
+                    "gap={gap} margin={margin} threshold={threshold}"
+                );
+            }
+        }
+        // An unbounded error excludes nothing.
+        assert_eq!(basin_evidence_excludes(gap, u32::MAX, 0), 0);
+    }
+    // A gap of 20 nats counts as more than 15 with an error of up to 5, exclusive.
+    assert_eq!(basin_evidence_excludes(20_000, 4_999, 15_000), 1);
+    assert_eq!(basin_evidence_excludes(20_000, 5_000, 15_000), 0);
+}
