@@ -978,7 +978,7 @@ fn run_on_target<T: Target + Sync>(
     let n = cfg.draws_per_chain.max(2);
 
     let mut diag = V06Diagnostics {
-        cascade_version: "0.7.0".to_owned(),
+        cascade_version: "0.7.1".to_owned(),
         output_contract: cfg.output_contract,
         dim: d,
         max_evals: cfg.max_evals as u64,
