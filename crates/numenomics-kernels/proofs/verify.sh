@@ -28,13 +28,22 @@ for path in receipts:
     module = receipt["configuration"]["crate_root"]
     # Constants are evaluated at compile time and appear as values in the verified functions.
     items = [i for i in receipt["census"] if i["has_body"] and "Const" not in i["kind"]]
-    found[module] = {(module, item["path"]) for item in items}
+    found.setdefault(module, set()).update((module, item["path"]) for item in items)
     proven |= {(module, item["path"]) for item in receipt["selected"]}
-modules = {p.name: p.read_text() for p in pathlib.Path(source).rglob("*.rs")}
-if re.search(r"\bfn\s+\w", modules.pop("lib.rs")):
-    sys.exit("lib.rs holds a function; only modules are verified")
-if missing := modules.keys() - found.keys():
+# The root is not compiled for a proof, so it may hold nothing but lint settings and modules.
+source = pathlib.Path(source)
+root = re.sub(r"^\s*//.*$", "", (source / "lib.rs").read_text(), flags=re.M)
+root = re.sub(r"#!\[(no_std|allow\([\w:,\s]*\))\]", "", root)
+if not re.fullmatch(r"(\s*pub mod \w+;)+\s*", root):
+    sys.exit("lib.rs holds more than module declarations; only modules are verified")
+modules = {f"{name}.rs" for name in re.findall(r"pub mod (\w+);", root)}
+if missing := modules - found.keys():
     sys.exit(f"Modules without a proof: {sorted(missing)}")
+if extra := {str(p.relative_to(source)) for p in source.rglob("*.rs")} - modules - {"lib.rs"}:
+    sys.exit(f"Files that are not modules of lib.rs: {sorted(extra)}")
+# The compiler does not report what it was configured to leave out.
+if conditional := [m for m in sorted(modules) if re.search(r"\bcfg", (source / m).read_text())]:
+    sys.exit(f"Modules with conditional code: {conditional}")
 functions = set().union(*found.values())
 if missing := functions - proven:
     sys.exit(f"Functions without a proof: {sorted(missing)}")

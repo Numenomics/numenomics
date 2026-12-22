@@ -18,7 +18,10 @@
 //!
 //! The oracle's gradient can be wrong while its log-density is right. (Stan's adjoint of
 //! `eigenvectors_sym` is, for repeated eigenvalues.) So where only the gradients differ, finite
-//! differences of both log-densities decide which gradient to believe.
+//! differences of both log-densities decide which gradient to believe. That is good enough for a
+//! sampler that accepts its proposals by the log-density. It is not where coordinates were
+//! integrated out, because their conditional means and variances come from gradients. Such draws
+//! need the oracle's gradient to agree, in units of the posterior's spread.
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -64,6 +67,7 @@ pub(crate) struct CompiledTarget<'a> {
     density: CompiledDensity,
     offset: f64,
     checks: u64,
+    check_evals: u64,
     hvps: AtomicU64,
     overruled: usize,
 }
@@ -76,6 +80,7 @@ impl<'a> CompiledTarget<'a> {
             density,
             offset: 0.0,
             checks: 0,
+            check_evals: 0,
             hvps: AtomicU64::new(0),
             overruled: 0,
         }
@@ -91,6 +96,11 @@ impl<'a> CompiledTarget<'a> {
     /// Oracle calls spent so far on comparisons.
     pub(crate) const fn checks(&self) -> u64 {
         self.checks
+    }
+
+    /// Evaluations of either density spent so far on comparisons.
+    pub(crate) const fn check_evals(&self) -> u64 {
+        self.check_evals
     }
 
     /// Gradient evaluations' worth of Hessian-vector products that went to the oracle.
@@ -132,7 +142,7 @@ impl<'a> CompiledTarget<'a> {
         let mut confirmed = 0;
         for (x, pair) in &mut probes {
             pair.compiled_lp += offset;
-            match self.confirm(x, pair) {
+            match self.confirm(x, pair, None) {
                 Ok(()) => confirmed += 1,
                 Err(_) if self.rounding_explains(x, pair) => {}
                 Err(e) => return Err(e),
@@ -144,11 +154,17 @@ impl<'a> CompiledTarget<'a> {
         Ok(())
     }
 
-    /// Compare with the oracle at draws spread over every chain.
+    /// Compare with the oracle at draws spread over every chain. `collapsed` says that some
+    /// coordinates were integrated out and drawn from the conditional that the gradients imply.
     ///
     /// # Errors
     /// Returns the first draw that is not confirmed; all draws must then be discarded.
-    pub(crate) fn audit(&mut self, chains: &[Vec<Vec<f64>>]) -> Result<(), String> {
+    pub(crate) fn audit(
+        &mut self,
+        chains: &[Vec<Vec<f64>>],
+        collapsed: bool,
+    ) -> Result<(), String> {
+        let sd = collapsed.then(|| standard_deviations(chains));
         let mut draws = chains.iter().flat_map(|chain| {
             let len = chain.len() as u64;
             let n = len.min(AUDITS_PER_CHAIN);
@@ -158,7 +174,7 @@ impl<'a> CompiledTarget<'a> {
         let (mut compared, mut confirmed) = (0, 0);
         let mismatch = draws.find_map(|x| {
             let pair = self.evaluate(x);
-            let result = self.confirm(x, &pair);
+            let result = self.confirm(x, &pair, sd.as_deref());
             compared += 1;
             confirmed += u64::from(result.is_ok());
             result.err()
@@ -172,6 +188,7 @@ impl<'a> CompiledTarget<'a> {
     fn evaluate(&mut self, x: &[f64]) -> Pair {
         let (mut oracle_grad, mut compiled_grad) = (vec![0.0; x.len()], vec![0.0; x.len()]);
         self.checks += 1;
+        self.check_evals += 2;
         Pair {
             oracle_lp: self.oracle.log_density_grad(x, &mut oracle_grad),
             compiled_lp: self.log_density_grad(x, &mut compiled_grad),
@@ -181,7 +198,12 @@ impl<'a> CompiledTarget<'a> {
     }
 
     /// The log-densities agree at `x`, and the compiled gradient is right.
-    fn confirm(&mut self, x: &[f64], pair: &Pair) -> Result<(), String> {
+    ///
+    /// `sd` are the standard deviations of the draws if these depend on the gradient itself. An
+    /// error `e` of the gradient then moves a conditional mean by at most `sum_i |e_i| sd_i`
+    /// conditional standard deviations, in whatever linear coordinates the collapse works: that
+    /// sum bounds the standard deviation of `e . x`, and conditioning only lowers it.
+    fn confirm(&mut self, x: &[f64], pair: &Pair, sd: Option<&[f64]>) -> Result<(), String> {
         let mismatch = |what: &str, diff: f64| {
             Err(format!(
                 "{what} differs by {diff:e} from the oracle's, at log-density {}",
@@ -192,7 +214,16 @@ impl<'a> CompiledTarget<'a> {
             return mismatch("log-density", pair.lp_diff());
         }
         let grad_diff = max_abs(pair.grad_diffs());
-        if within(grad_diff, GRAD_TOL * pair.grad_scale()) {
+        let agrees = within(grad_diff, GRAD_TOL * pair.grad_scale());
+        if let Some(sd) = sd {
+            let shift = pair.grad_diffs().zip(sd).map(|(e, sd)| e.abs() * sd).sum();
+            return if agrees && within(shift, LP_TOL) {
+                Ok(())
+            } else {
+                mismatch("gradient", grad_diff)
+            };
+        }
+        if agrees {
             return Ok(());
         }
         // The compiled gradient fits the compiled values, and those fit the oracle's.
@@ -231,7 +262,9 @@ impl<'a> CompiledTarget<'a> {
         GradScan {
             slope: scan.slope,
             erratic: scan.erratic,
-            compiled_grad_fits: within((scan.compiled_slope - claimed).abs(), tol),
+            // Without a direction the scan says nothing.
+            compiled_grad_fits: norm.is_normal()
+                && within((scan.compiled_slope - claimed).abs(), tol),
             tol,
         }
     }
@@ -242,6 +275,7 @@ impl<'a> CompiledTarget<'a> {
     fn fails_by_rounding(&mut self, x: &[f64]) -> bool {
         let at = |t: f64| -> Vec<f64> { x.iter().map(|x| t * x).collect() };
         self.checks += EDGE_CALLS as u64;
+        self.check_evals += EDGE_CALLS as u64;
         let (mut inside, mut outside) = (0.0, 1.0);
         for _ in 0..EDGE_CALLS {
             let t = 0.5 * (inside + outside);
@@ -262,6 +296,7 @@ impl<'a> CompiledTarget<'a> {
     fn scan(&mut self, x: &[f64], v: &[f64], pair: &Pair) -> Scan {
         const HALF: usize = SCAN_CALLS / 2;
         self.checks += SCAN_CALLS as u64;
+        self.check_evals += 2 * SCAN_CALLS as u64;
         let mut diff = [pair.lp_diff(); SCAN_CALLS + 1];
         let mut compiled = [pair.compiled_lp; SCAN_CALLS + 1];
         for k in (0..=SCAN_CALLS).filter(|k| *k != HALF) {
@@ -340,6 +375,24 @@ impl Pair {
     }
 }
 
+/// Standard deviation of every coordinate over the draws of all chains.
+#[allow(clippy::cast_precision_loss)]
+fn standard_deviations(chains: &[Vec<Vec<f64>>]) -> Vec<f64> {
+    let draws = || chains.iter().flatten();
+    let n = draws().count() as f64;
+    let mut mean = vec![0.0; draws().next().map_or(0, Vec::len)];
+    let mut variance = mean.clone();
+    for x in draws() {
+        mean.iter_mut().zip(x).for_each(|(m, x)| *m += x / n);
+    }
+    for x in draws() {
+        for ((v, m), x) in variance.iter_mut().zip(&mean).zip(x) {
+            *v += (x - m).powi(2) / n;
+        }
+    }
+    variance.into_iter().map(f64::sqrt).collect()
+}
+
 /// `diff <= bound` for finite numbers; NaN and infinities never pass.
 fn within(diff: f64, bound: f64) -> bool {
     diff <= bound && bound.is_finite()
@@ -383,6 +436,7 @@ mod tests {
 
     use super::*;
     use crate::cascade::v06::{V06RunConfig, V06RunOutput, run_cascade_v06_with_model};
+    use crate::target::FnTarget;
 
     /// `x_0 ~ normal(8, 1)`, `x_{1..3} ~ normal(0, exp(x_0 / 8))`.
     fn model() -> FactorGraph {
@@ -555,7 +609,7 @@ mod tests {
             let (mut compiled, result) = certified(&oracle);
             assert_eq!(result, Ok(()));
             let draws = vec![vec![vec![8.0, 0.1, 0.2, 0.3]]];
-            let error = compiled.audit(&draws).unwrap_err();
+            let error = compiled.audit(&draws, false).unwrap_err();
             assert!(error.contains("gradient"), "{error}");
         }
     }
@@ -567,11 +621,69 @@ mod tests {
         assert_eq!(result, Ok(()));
         let x = [8.0, 0.1, 0.2, 0.3];
         let mut pair = compiled.evaluate(&x);
-        assert_eq!(compiled.confirm(&x, &pair), Ok(()));
+        assert_eq!(compiled.confirm(&x, &pair, None), Ok(()));
         pair.compiled_grad[1] += 0.5;
-        assert!(compiled.confirm(&x, &pair).is_err());
+        assert!(compiled.confirm(&x, &pair, None).is_err());
         assert!(!compiled.rounding_explains(&x, &pair));
         assert_eq!(compiled.overruled(), 0);
+    }
+
+    /// A gradient too large to tell a direction from is no evidence for the lift.
+    #[test]
+    fn overflowing_gradient_difference_is_rejected() {
+        let oracle = oracle(0.0, 0.0);
+        let (mut compiled, result) = certified(&oracle);
+        assert_eq!(result, Ok(()));
+        let x = [8.0, 0.1, 0.2, 0.3];
+        let mut pair = compiled.evaluate(&x);
+        pair.compiled_grad[1] = 1e200;
+        assert!(compiled.confirm(&x, &pair, None).is_err());
+        assert!(!compiled.rounding_explains(&x, &pair));
+    }
+
+    /// `x_0 ~ normal(8, 1)`, and four wide coordinates that the sampler integrates out. Their
+    /// conditional means come from the gradient at 0, so that `grad_error` moves them.
+    fn run_collapsed(grad_error: f64) -> V06RunOutput {
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", VarType::Continuous, &[5], false).unwrap();
+        let args = [g.var(x, 0), Expr::c(8.0), Expr::c(1.0)];
+        g.add_factor("x0", FactorKind::Normal, &args).unwrap();
+        for j in 1..5 {
+            let scale = Expr::c(1e6) * (g.var(x, 0) * Expr::c(0.125)).exp();
+            let args = [g.var(x, j), Expr::c(0.0), scale];
+            g.add_factor(format!("x{j}"), FactorKind::Normal, &args)
+                .unwrap();
+        }
+        let lifted = ModelGraph::from_factor_graph("test", g.clone());
+        let grad = move |x: &[f64], grad: &mut [f64]| {
+            let lp = g.eval_log_density_grad(x, grad).unwrap();
+            grad[1] += grad_error;
+            lp
+        };
+        let value = grad.clone();
+        let target = FnTarget::new(5, move |x: &[f64]| value(x, &mut [0.0; 5]), grad);
+        let cfg = V06RunConfig {
+            n_chains: 2,
+            draws_per_chain: 200,
+            seed: 3,
+            ..V06RunConfig::default()
+        };
+        run_cascade_v06_with_model(&target, Some(&lifted), &cfg)
+    }
+
+    #[test]
+    fn collapsed_draws_need_a_gradient_that_is_exact_on_the_scale_of_the_posterior() {
+        let out = run_collapsed(0.0);
+        assert!(out.diagnostics.compiled_density_active, "{out:?}");
+        assert_eq!(out.diagnostics.whitebox_schur_eliminated, 4);
+        // Tiny next to the other gradient entries, but a hundredth of a standard deviation; and
+        // an error that finite differences would blame on the target.
+        for grad_error in [5e-9, 1e-3] {
+            let out = run_collapsed(grad_error);
+            assert!(!out.diagnostics.compiled_density_active, "{grad_error}");
+            assert!(has_note(&out, "gradient differs"), "{out:?}");
+            assert_eq!(out.diagnostics.whitebox_schur_eliminated, 0);
+        }
     }
 
     #[test]
@@ -584,7 +696,7 @@ mod tests {
         let (mut compiled, result) = certified(&correct);
         assert_eq!(result, Ok(()));
         let draws = vec![vec![vec![8.0, 0.1, 0.2, 0.3]; 100]];
-        let error = compiled.audit(&draws).unwrap_err();
+        let error = compiled.audit(&draws, false).unwrap_err();
         assert!(error.contains("log-density differs"), "{error}");
         // A probe is not excused if it differs by more than the noise.
         assert!(certified(&noisy(0.1)).1.is_err());
@@ -601,9 +713,9 @@ mod tests {
         let (mut compiled, result) = certified(&oracle);
         assert_eq!(result, Ok(()));
         let draws = vec![vec![vec![0.5; 4], vec![4.0, 0.1, 0.2, 0.3]]];
-        assert!(compiled.audit(&draws).is_err());
-        assert_eq!(compiled.audit(&[vec![vec![0.5; 4]]]), Ok(()));
-        assert!(compiled.audit(&[vec![]]).is_err());
+        assert!(compiled.audit(&draws, false).is_err());
+        assert_eq!(compiled.audit(&[vec![vec![0.5; 4]]], false), Ok(()));
+        assert!(compiled.audit(&[vec![]], false).is_err());
     }
 
     #[test]
@@ -618,7 +730,7 @@ mod tests {
             // One good draw does not make up for it, nor does another chain.
             let bad = vec![vec![7.0, 0.1, 0.2, 0.3], vec![x0, 0.1, 0.2, 0.3]];
             let good = vec![vec![7.0, 0.1, 0.2, 0.3]; 20];
-            assert!(compiled.audit(&[good, bad]).is_err());
+            assert!(compiled.audit(&[good, bad], false).is_err());
         }
     }
 

@@ -790,6 +790,8 @@ fn run_v06_core_mut<T: Target + Sync>(
             &[]
         };
         let (out, _plan) = run_cascade_with_seeded_basins_and_plan(&*work_target, &v05_cfg, seeded);
+        // The kernel kept its own count; what follows must see what is left.
+        budget.add(out.diagnostics.total_evals);
         diag.kernel = Some(selected);
         diag.step_size = out.diagnostics.step_size;
         diag.thin = out.diagnostics.thin;
@@ -868,7 +870,7 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
         cfg.max_evals as u64
     };
     // Each check evaluates both densities.
-    let reserve = 2 * CompiledTarget::max_checks(cfg.n_chains.max(1)) as u64;
+    let reserve = (CompiledTarget::max_checks(cfg.n_chains.max(1)) as u64).saturating_mul(2);
     let affordable = v06_gate_affordable(cap, reserve) == 1;
     let density = model_graph
         .filter(|mg| cfg.enable_compiled_density && affordable && mg.dim == target.dim())
@@ -907,14 +909,14 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
             let audit = if out.chains.iter().all(Vec::is_empty) {
                 Ok(())
             } else {
-                compiled.audit(&out.chains)
+                compiled.audit(&out.chains, out.diagnostics.whitebox_schur_eliminated > 0)
             };
             match audit {
                 Ok(()) => {
                     let diag = &mut out.diagnostics;
                     diag.compiled_density_active = true;
                     diag.oracle_evals = compiled.checks() + compiled.hvp_evals();
-                    diag.total_evals += 2 * compiled.checks();
+                    diag.total_evals += compiled.check_evals();
                     diag.max_evals = cfg.max_evals as u64;
                     diag.total_seconds = clock.elapsed();
                     if compiled.overruled() > 0 {
@@ -938,7 +940,7 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
     };
     // The lift is wrong somewhere, so the certificates of the graph are not to be trusted either.
     let sampled = discarded.as_ref().map_or(0, |o| o.diagnostics.total_evals);
-    let spent = sampled + 2 * compiled.checks();
+    let spent = sampled + compiled.check_evals();
     let mut out = match (remaining_cfg(spent), discarded) {
         (None, Some(mut out)) => {
             out.chains.clear();
@@ -1610,9 +1612,13 @@ fn maybe_run_integral_estimate<T: Target + Sync>(
             .push("IntegralEstimate skipped: insufficient remaining budget".to_owned());
         return None;
     }
-    match run_integral_estimate(target, &pilot, cfg.output_contract, cfg.seed, ie_budget) {
+    let counter = EvalCounter::new();
+    let counted = Counted::new(target, &counter);
+    let result = run_integral_estimate(&counted, &pilot, cfg.output_contract, cfg.seed, ie_budget);
+    // A failed estimate has used evaluations as well.
+    diag.total_evals = diag.total_evals.saturating_add(counter.total());
+    match result {
         Ok(summary) => {
-            diag.total_evals = diag.total_evals.saturating_add(summary.total_evals);
             diag.notes.push(format!(
                 "IntegralEstimate RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
                 summary.log_z_hat,
@@ -1658,8 +1664,9 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
         return None;
     }
     let orig_dim = pulled.dim();
-    match run_integral_estimate_mapped(
-        pulled,
+    let counter = EvalCounter::new();
+    let result = run_integral_estimate_mapped(
+        &Counted::new(pulled, &counter),
         &pilot,
         cfg.output_contract,
         cfg.seed,
@@ -1670,9 +1677,11 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
             let m2 = z.iter().map(|x| x * x).collect();
             Ok((z, m2))
         },
-    ) {
+    );
+    // A failed estimate has used evaluations as well.
+    diag.total_evals = diag.total_evals.saturating_add(counter.total());
+    match result {
         Ok(summary) => {
-            diag.total_evals = diag.total_evals.saturating_add(summary.total_evals);
             diag.notes.push(format!(
                 "IntegralEstimate (orig-coord) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
                 summary.log_z_hat,
@@ -2749,6 +2758,31 @@ mod tests {
                 "cap={cap}: diagnostics reported {} evals",
                 out.diagnostics.total_evals
             );
+        }
+    }
+
+    /// The integral estimate gets only what the scout and the v0.5 kernel left over.
+    #[test]
+    fn integral_estimate_after_a_v05_kernel_stays_within_the_budget() {
+        let value = |x: &[f64]| -0.5 * x.iter().map(|x| x * x).sum::<f64>();
+        let target = crate::target::FnTarget::new(4, value, move |x: &[f64], grad: &mut [f64]| {
+            grad.iter_mut().zip(x).for_each(|(g, x)| *g = -x);
+            value(x)
+        });
+        for kernel in [V06Kernel::RowMhmc, V06Kernel::MultiChartBridge] {
+            let counter = EvalCounter::new();
+            let cfg = V06RunConfig {
+                max_evals: 10_000,
+                n_chains: 2,
+                draws_per_chain: 100_000,
+                seed: 5,
+                force_kernel: Some(kernel),
+                output_contract: OutputContract::IntegralEstimate,
+                ..V06RunConfig::default()
+            };
+            let out = run_cascade_v06(&Counted::new(&target, &counter), &cfg);
+            assert!(counter.total() <= 10_000, "{kernel:?}: {}", counter.total());
+            assert_eq!(out.diagnostics.total_evals, counter.total(), "{kernel:?}");
         }
     }
 
