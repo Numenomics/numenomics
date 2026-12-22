@@ -1,0 +1,267 @@
+name: Nightly Releases
+
+# Builds and publishes rolling nightly prebuilt binaries to the `nightly`
+# GitHub pre-release:
+#   - Native CLI + C/Julia FFI archives (`numenomics-worker`, `numenomics-stan-worker`,
+#     `libnumenomics_ffi`, `include/numenomics.h`) for Linux x86_64, macOS arm64, Windows x86_64
+#   - Python wheels (`numenomics-*.whl`) for Linux x86_64 (manylinux), macOS arm64, Windows x86_64
+#   - R binary packages (`.tar.gz` / `.tgz` / `.zip`) and source tarball for Linux, macOS arm64, Windows x86_64
+#   - SHA-256 checksums (`SHA256SUMS.txt`)
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/nightly.yml"
+      - "bindings/numenomics-r/src/Makevars.win"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    name: Native (${{ matrix.target }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            lib_name: libnumenomics_ffi.so
+            exe_ext: ""
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            lib_name: libnumenomics_ffi.dylib
+            exe_ext: ""
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            lib_name: numenomics_ffi.dll
+            exe_ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build CLI binaries and C/Julia FFI library
+        shell: bash
+        run: |
+          cargo build --locked --release \
+            -p numenomics-engine --bin numenomics-worker \
+            -p numenomics-stan --bin numenomics-stan-worker
+          cargo build --locked --release -p numenomics-ffi --lib
+      - name: Package native archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+          LIB_NAME: ${{ matrix.lib_name }}
+          EXE_EXT: ${{ matrix.exe_ext }}
+        run: |
+          stage="dist/numenomics-nightly-${TARGET}"
+          mkdir -p "${stage}/bin" "${stage}/lib" "${stage}/include"
+          cp "target/release/numenomics-worker${EXE_EXT}" "${stage}/bin/"
+          cp "target/release/numenomics-stan-worker${EXE_EXT}" "${stage}/bin/"
+          cp "target/release/${LIB_NAME}" "${stage}/lib/"
+          cp "bindings/numenomics-ffi/include/numenomics.h" "${stage}/include/"
+          cp LICENSE README.md "${stage}/"
+          mkdir -p artifacts
+          if [[ "${ARCHIVE}" == "tar.gz" ]]; then
+            tar -czf "artifacts/numenomics-nightly-${TARGET}.tar.gz" -C dist "numenomics-nightly-${TARGET}"
+          else
+            (cd dist && 7z a -tzip "../artifacts/numenomics-nightly-${TARGET}.zip" "numenomics-nightly-${TARGET}")
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  python:
+    name: Python wheel (${{ matrix.os }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64
+            manylinux: auto
+            args: --release --out ../../artifacts --find-interpreter
+          - os: macos-15
+            target: aarch64
+            manylinux: ""
+            args: --release --out ../../artifacts
+          - os: windows-2022
+            target: x64
+            manylinux: ""
+            args: --release --out ../../artifacts
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Build Python wheel(s)
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          working-directory: bindings/numenomics-py
+          args: ${{ matrix.args }}
+          manylinux: ${{ matrix.manylinux }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-${{ matrix.os }}
+          path: artifacts/*.whl
+          if-no-files-found: error
+
+  r-package:
+    name: R package (${{ matrix.os }})
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform_tag: linux-x86_64
+            rust_target: ""
+            build_source: "true"
+          - os: macos-15
+            platform_tag: macos-arm64
+            rust_target: ""
+            build_source: "false"
+          - os: windows-2022
+            platform_tag: windows-x86_64
+            rust_target: x86_64-pc-windows-gnu
+            build_source: "false"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            bindings/numenomics-r/src/rust -> bindings/numenomics-r/src/rust/target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2
+        with:
+          use-public-rspm: true
+      - name: Install R dependencies
+        shell: bash
+        run: |
+          Rscript -e 'install.packages(c("posterior", "jsonlite"), repos = "https://cloud.r-project.org")'
+      - name: Build R binary package
+        shell: bash
+        env:
+          PLATFORM_TAG: ${{ matrix.platform_tag }}
+          BUILD_SOURCE: ${{ matrix.build_source }}
+        run: |
+          mkdir -p artifacts
+          if [[ "${BUILD_SOURCE}" == "true" ]]; then
+            (cd artifacts && R CMD build --no-build-vignettes ../bindings/numenomics-r)
+          fi
+          mkdir -p r-build-out
+          (cd r-build-out && R CMD INSTALL --build --no-multiarch ../bindings/numenomics-r)
+          shopt -s nullglob
+          for f in r-build-out/numenomics_*; do
+            base=$(basename "$f")
+            case "$base" in
+              *.tgz)
+                cp "$f" "artifacts/numenomics-nightly-r-${PLATFORM_TAG}.tgz"
+                ;;
+              *.zip)
+                cp "$f" "artifacts/numenomics-nightly-r-${PLATFORM_TAG}.zip"
+                ;;
+              *.tar.gz)
+                cp "$f" "artifacts/numenomics-nightly-r-${PLATFORM_TAG}.tar.gz"
+                ;;
+            esac
+          done
+          ls -la artifacts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r-package-${{ matrix.platform_tag }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish nightly release
+    if: >-
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main'
+    needs: [native, python, r-package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish rolling nightly pre-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          build_date=$(date -u +"%Y-%m-%d")
+          short_sha="${GITHUB_SHA:0:7}"
+          notes=$(cat <<EOF
+          Rolling nightly build from \`main\` commit \`${short_sha}\` (${build_date} UTC).
+
+          ### Included assets
+          - **CLI & C/Julia FFI** (\`numenomics-nightly-<target>.{tar.gz,zip}\`): \`numenomics-worker\`, \`numenomics-stan-worker\`, \`libnumenomics_ffi\`, and \`include/numenomics.h\`
+          - **Python wheels** (\`numenomics-*.whl\`): install with \`pip install <wheel-url>\`
+          - **R packages** (\`numenomics-nightly-r-<platform>.{tar.gz,tgz,zip}\` + source tarball): install with \`install.packages("<url>", repos = NULL)\`
+          - **Checksums**: \`SHA256SUMS.txt\`
+          EOF
+          )
+          if gh release view nightly --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit nightly \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Nightly (${build_date})" \
+              --notes "${notes}"
+            gh release upload nightly release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+          else
+            gh release create nightly release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --prerelease \
+              --title "Nightly (${build_date})" \
+              --notes "${notes}"
+          fi
