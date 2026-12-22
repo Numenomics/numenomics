@@ -34,6 +34,8 @@
 //!     estimation with replicate MCSE (`v06_output_contract_allows_rqmc(1) == 1`).
 
 pub mod adaptive_walnuts;
+mod basin_evidence;
+mod basin_explorers;
 mod compiled_target;
 pub mod cond_gaussian;
 pub mod integral_estimate;
@@ -734,7 +736,8 @@ fn run_v06_core_mut<T: Target + Sync>(
             "constant_hessian": scout.constant_hessian,
             "exhausted": scout_exhausted,
             "kernel": selected,
-            "basins": scout.basins.iter().map(|b| serde_json::json!({
+            "basins": scout.basins.iter().chain(&scout.pruned).map(|b| serde_json::json!({
+                "mode": b.mode,
                 "mode_lp": b.mode_lp,
                 "elbo": b.elbo,
                 "weight": b.weight,
@@ -827,6 +830,7 @@ fn run_v06_core_mut<T: Target + Sync>(
         work_target,
         cfg,
         &scout.basins,
+        &scout.pruned,
         budget,
         inner_counter,
         clock,

@@ -3,12 +3,11 @@
 //! Combines:
 //! - Expanding-window synchronized multi-chain warmup governed by `cargo-anneal` verified
 //!   control kernels (`v06_warmup_stage_end`, `v06_dplr_rank_budget`,
-//!   `v06_effective_halving_cap`, `v06_basin_elbo_dominates`, `v06_divergences_escalate`,
-//!   `v06_early_warmup_exit`, `v06_walnuts_smooth_disable`),
-//! - Warmup-only typical-set multi-explorer basin discovery (including tempered $\beta = 0.25 \to 1$
-//!   explorers) on rough/multimodal landscapes (`n_raw_clusters >= 3 && d <= 80`) so chains
-//!   escape collapsed local traps via scale-invariant typical-set entropy-adjusted ELBO
-//!   (`MultiParentFunnelAndBasinV06.lean`) without chasing zero-volume funnel spikes,
+//!   `v06_effective_halving_cap`, `v06_divergences_escalate`, `v06_early_warmup_exit`,
+//!   `v06_walnuts_smooth_disable`),
+//! - A warmup-only tournament (`basin_explorers`) whenever the scout saw more than one basin
+//!   and `d <= 80`. It weighs the basins by bridge sampling and drops one only if its share of
+//!   the mass is provably negligible (`basin_evidence`, `BasinEvidence.lean`),
 //! - Continuous draw+gradient Fisher geometric-mean adaptation with **zero `d > 64` diagonal cliff**:
 //!   regularized dense Fisher SPD (`d <= 100` when `n >= 6 * d`), exchangeable plate-shared
 //!   block metric (`I_K ⊗ B` for `d > 100` when uniform plates are supplied), and balanced
@@ -25,25 +24,25 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use numenomics_algo::nuts::{
     LowRankDiagMetric, MAX_DENSE_SPD_DIM, MetricAdaptation, NutsConfig, PooledChainState,
     PooledWarmupStats, SymplecticIntegrator, adjust_step_size_after_metric_update,
-    apply_chain_rescue, chain_local_fisher_scales, clamp_pooled_step_sizes_after_refresh,
-    fit_fisher_diagonal_from_history, healthy_geometric_mean_eps, init_pooled_chain,
-    metric_scale_ratio, pooled_fisher_diag_with_incumbent, rescue_plan_for_barrier,
-    run_pooled_production_until, run_pooled_warmup_window_stats_until,
-    run_pooled_warmup_window_until,
+    apply_chain_rescue, clamp_pooled_step_sizes_after_refresh, fit_fisher_diagonal_from_history,
+    healthy_geometric_mean_eps, init_pooled_chain, metric_scale_ratio,
+    pooled_fisher_diag_with_incumbent, run_pooled_production_until,
+    run_pooled_warmup_window_stats_until,
 };
 use numenomics_core::oracle::{
     DensityEvaluator, EvalOutcome, GradEvaluator, NormalizationProvenance, OracleError,
 };
-use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::rng::PhaseDomain;
 use numenomics_core::simd;
 use numenomics_kernels::v06_schedule::{
-    v06_basin_elbo_dominates, v06_divergences_escalate, v06_early_warmup_exit,
-    v06_effective_halving_cap, v06_walnuts_smooth_disable, v06_warmup_stage_end,
+    v06_divergences_escalate, v06_early_warmup_exit, v06_effective_halving_cap,
+    v06_walnuts_smooth_disable, v06_warmup_stage_end,
 };
 
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
+use crate::cascade::v06::basin_explorers::{MAX_EXPLORED_DIM, explore_basins, rescue_plan};
 use crate::cascade::v06::cond_gaussian::CondGaussianTransport;
-use crate::cascade::v06::scout::{DEAD_TRAP_ELBO_GAP_NATS, DiscoveredBasin};
+use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::cascade::v06::subspace_funnel::SubspaceFunnel;
 use crate::cascade::v06::trace;
 use crate::cascade::v06::{V06Diagnostics, V06Kernel, V06RunConfig};
@@ -103,7 +102,7 @@ pub(crate) type Stage1RecenterFn<T> =
 /// `cond_gaussian` (outermost, optional) and `funnels` (`x = T_cg(T_0(T_1(...(w))))`).
 ///
 /// Restores the direct identity SIMD fast path when `funnels.is_empty() && cond_gaussian.is_none()`.
-struct V06TargetEval<'a, T: Target + ?Sized> {
+pub(super) struct V06TargetEval<'a, T: Target + ?Sized> {
     target: &'a T,
     cond_gaussian: Option<&'a CondGaussianTransport>,
     funnels: &'a [SubspaceFunnel],
@@ -115,7 +114,7 @@ struct V06TargetEval<'a, T: Target + ?Sized> {
 }
 
 impl<'a, T: Target + ?Sized> V06TargetEval<'a, T> {
-    fn new(
+    pub(super) fn new(
         target: &'a T,
         cond_gaussian: Option<&'a CondGaussianTransport>,
         funnels: &'a [SubspaceFunnel],
@@ -137,6 +136,16 @@ impl<'a, T: Target + ?Sized> V06TargetEval<'a, T> {
             } else {
                 Vec::new()
             },
+        }
+    }
+}
+
+impl<T: Target + ?Sized> V06TargetEval<'_, T> {
+    /// Log-density at `w`, `-inf` outside the support.
+    fn log_density_or_neg_inf(&mut self, w: &[f64]) -> f64 {
+        match self.log_density(w) {
+            Ok(EvalOutcome::Finite(lp)) => lp,
+            _ => f64::NEG_INFINITY,
         }
     }
 }
@@ -241,50 +250,9 @@ impl<T: Target + ?Sized> GradEvaluator for V06TargetEval<'_, T> {
     }
 }
 
-/// Tempered target wrapper `beta * log p(x) - 0.5 * (1 - beta) * ||x||^2 / 4` used strictly
-/// inside warmup-only explorer Phase 0 to traverse barriers before cooling to `beta = 1.0`.
-struct TemperedTarget<'a, T: Target + ?Sized> {
-    inner: &'a T,
-    beta: f64,
-}
-
-impl<T: Target + ?Sized> Target for TemperedTarget<'_, T> {
-    fn dim(&self) -> usize {
-        self.inner.dim()
-    }
-
-    fn log_density(&self, x: &[f64]) -> f64 {
-        let lp = self.inner.log_density(x);
-        if !lp.is_finite() {
-            return f64::NEG_INFINITY;
-        }
-        let reg: f64 = x.iter().map(|&v| v * v).sum::<f64>() * (0.125 * (1.0 - self.beta));
-        self.beta * lp - reg
-    }
-
-    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
-        let lp = self.inner.log_density_grad(x, grad);
-        if !lp.is_finite() {
-            grad.fill(0.0);
-            return f64::NEG_INFINITY;
-        }
-        let k_reg = 0.25 * (1.0 - self.beta);
-        let mut norm_sq = 0.0_f64;
-        for (g, &xi) in grad.iter_mut().zip(x) {
-            *g = self.beta * (*g) - k_reg * xi;
-            norm_sq += xi * xi;
-        }
-        self.beta * lp - 0.5 * k_reg * norm_sq
-    }
-
-    fn normalization(&self) -> NormalizationProvenance {
-        NormalizationProvenance::Unknown
-    }
-}
-
 /// Deterministic seed mixer matching `v05::plan`.
 #[inline]
-fn mix(seed: u64, tag: u64, lane: u64) -> u64 {
+pub(super) fn mix(seed: u64, tag: u64, lane: u64) -> u64 {
     let mut x =
         seed ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ lane.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -400,19 +368,46 @@ fn fit_v06_metric(
     } else {
         pooled_fisher_diag_with_incumbent(states, dim, Some(incumbent.inv_mass_diag()))
     };
-    if diag_only || pos.len() < 48 || dim < 2 {
+    if diag_only {
         return LowRankDiagMetric::diagonal(&diag);
+    }
+    fit_structured_metric(
+        &pos,
+        &grad,
+        &diag,
+        allow_dense,
+        max_dense_dim,
+        corr_thresh_override,
+        max_rank_override,
+        plate_blocks,
+    )
+}
+
+/// Fit the off-diagonal structure that the number of draws supports on top of `diag`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fit_structured_metric(
+    pos: &[Vec<f64>],
+    grad: &[Vec<f64>],
+    diag: &[f64],
+    allow_dense: bool,
+    max_dense_dim: usize,
+    corr_thresh_override: Option<f64>,
+    max_rank_override: Option<usize>,
+    plate_blocks: Option<&[Vec<usize>]>,
+) -> LowRankDiagMetric {
+    let dim = diag.len();
+    if pos.len() < 48 || dim < 2 {
+        return LowRankDiagMetric::diagonal(diag);
     }
     let dense_cap = max_dense_dim.min(MAX_DENSE_SPD_DIM);
     let dense_min = (6 * dim).max(64);
     if allow_dense && dim <= dense_cap && pos.len() >= dense_min {
-        return LowRankDiagMetric::fit_dense_fisher_from_history(&pos, &grad, &diag);
+        return LowRankDiagMetric::fit_dense_fisher_from_history(pos, grad, diag);
     }
     if dim > 100
         && let Some(blocks) = plate_blocks
     {
-        let cand =
-            LowRankDiagMetric::fit_plate_shared_fisher_from_history(&pos, &grad, &diag, blocks);
+        let cand = LowRankDiagMetric::fit_plate_shared_fisher_from_history(pos, grad, diag, blocks);
         if cand.has_plate()
             && cand.log_det_inv_mass().is_finite()
             && cand
@@ -425,13 +420,7 @@ fn fit_v06_metric(
     }
     let max_rank = max_rank_override.unwrap_or(if dim > 100 { 48 } else { 36 });
     let corr_thresh = corr_thresh_override.unwrap_or(if pos.len() >= 240 { 0.25 } else { 0.32 });
-    LowRankDiagMetric::fit_block_diag_low_rank_with_budget(
-        &pos,
-        &grad,
-        &diag,
-        max_rank,
-        corr_thresh,
-    )
+    LowRankDiagMetric::fit_block_diag_low_rank_with_budget(pos, grad, diag, max_rank, corr_thresh)
 }
 
 /// Scale- & translation-invariant check that per-chain log-density histories contain no
@@ -583,376 +572,6 @@ fn window_lp_rhat_clean(states: &[PooledChainState]) -> bool {
     let refs: Vec<&[f64]> = tails.iter().map(Vec::as_slice).collect();
     let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
     rhat.is_finite() && rhat <= 1.05
-}
-
-fn median_finite(xs: &[f64]) -> Option<f64> {
-    let mut vals: Vec<f64> = xs.iter().copied().filter(|v| v.is_finite()).collect();
-    if vals.is_empty() {
-        return None;
-    }
-    vals.sort_by(f64::total_cmp);
-    let mid = vals.len() / 2;
-    if vals.len() % 2 == 1 {
-        Some(vals[mid])
-    } else {
-        Some(0.5 * (vals[mid - 1] + vals[mid]))
-    }
-}
-
-/// Warmup-only typical-set multi-explorer basin discovery for rough/multimodal landscapes
-/// (`n_raw_clusters >= 3 && d <= 80`).
-///
-/// Launches `E = 12` short parallel NUTS explorers (4 tempered `beta = 0.25 -> 1.0`,
-/// 4 dispersed `beta = 1.0`, 4 scout-seeded `beta = 1.0`), scores each explorer's
-/// **actual MCMC typical-set entropy-adjusted ELBO** `median_lp + sum_j ln(hat_s_j)`
-/// (completely immune to zero-volume funnel spikes!), prunes spurious dead local traps via
-/// Anneal-verified `v06_basin_elbo_dominates(gap_milli_nats, 15_000, 1)`, and returns
-/// `(selected_inits_for_C_chains, optional_initial_diag_scales)`.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-fn run_typical_set_basin_explorers<T: Target + Sync>(
-    target: &T,
-    cfg: &V06RunConfig,
-    basins: &[DiscoveredBasin],
-    n_chains: usize,
-    budget: &EvalBudget,
-    warm_stop: u64,
-    warm_deadline: Option<Deadline>,
-    parallel: bool,
-) -> (Vec<Vec<f64>>, Option<Vec<f64>>, usize) {
-    const N_EXPLORERS: usize = 16;
-    let d = target.dim();
-    let exp_cfg = NutsConfig {
-        target_accept: 0.80,
-        max_tree_depth: 6,
-        adapt_mass_matrix: true,
-        metric_adaptation: MetricAdaptation::FisherGeometricMean,
-        enable_walnuts_microstep: false,
-        walnuts_always_in_production: false,
-        ..NutsConfig::default()
-    };
-
-    struct ExplorerOut {
-        theta: Vec<f64>,
-        diag_scale: Vec<f64>,
-        elbo: f64,
-        valid: bool,
-    }
-
-    let run_one = |e_idx: usize| -> ExplorerOut {
-        let mut rng = sampling::stream(
-            cfg.seed,
-            PhaseDomain::Pilot,
-            10_000 + e_idx as u64,
-            StreamTag::Island,
-            0,
-        );
-        let init_q: Vec<f64> = if e_idx < 6 {
-            // Tempered explorers start broadly dispersed to escape collapsed traps.
-            let sc = if e_idx < 3 { 1.0 } else { 1.6 };
-            (0..d).map(|_| sc * rng.normal_f64()).collect()
-        } else if e_idx < 12 || basins.is_empty() {
-            // Direct dispersed explorers.
-            let sc = if e_idx % 2 == 0 { 0.65 } else { 1.40 };
-            (0..d).map(|_| sc * rng.normal_f64()).collect()
-        } else {
-            // Scout-seeded explorers with substantial jitter.
-            let b = &basins[(e_idx - 12) % basins.len()];
-            (0..d)
-                .map(|j| b.mode[j] + 0.5 * b.diag_scale[j].clamp(0.1, 3.0) * rng.normal_f64())
-                .collect()
-        };
-
-        let unit = LowRankDiagMetric::diagonal(&vec![1.0; d]);
-        let guard = BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
-        let seed_e = mix(cfg.seed, 555, e_idx as u64);
-
-        // Explorers 0..6 first run 28 tempered steps at beta = 0.25 to jump barriers.
-        let cool_start: Vec<f64> = if e_idx < 6 {
-            let temp_target = TemperedTarget {
-                inner: &guard,
-                beta: 0.25,
-            };
-            let mut t_eval = V06TargetEval::new(&temp_target, None, &[]);
-            let zero = vec![0.0; d];
-            let cands: [&[f64]; 2] = [&init_q, &zero];
-            if let Ok(mut st_t) =
-                init_pooled_chain(&mut t_eval, d, e_idx as u32, seed_e, &exp_cfg, &cands)
-            {
-                let _ = run_pooled_warmup_window_until(
-                    &mut st_t,
-                    &mut t_eval,
-                    &unit,
-                    0,
-                    28,
-                    28,
-                    28,
-                    28,
-                    seed_e,
-                    &exp_cfg,
-                    |_, _| {},
-                    || guard.exhausted(),
-                );
-                if st_t.theta.iter().all(|v| v.is_finite()) {
-                    st_t.theta
-                } else {
-                    init_q
-                }
-            } else {
-                init_q
-            }
-        } else {
-            init_q
-        };
-
-        // Run 75 steps at beta = 1.0 (35 fast -> diagonal Fisher -> 40 typical-set steps).
-        let mut eval = V06TargetEval::new(&guard, None, &[]);
-        let zero = vec![0.0; d];
-        let cands: [&[f64]; 2] = [&cool_start, &zero];
-        let Ok(mut st) = init_pooled_chain(
-            &mut eval,
-            d,
-            e_idx as u32,
-            mix(cfg.seed, 556, e_idx as u64),
-            &exp_cfg,
-            &cands,
-        ) else {
-            return ExplorerOut {
-                theta: vec![0.0; d],
-                diag_scale: vec![1.0; d],
-                elbo: f64::NEG_INFINITY,
-                valid: false,
-            };
-        };
-
-        let _ = run_pooled_warmup_window_until(
-            &mut st,
-            &mut eval,
-            &unit,
-            0,
-            35,
-            10,
-            35,
-            35,
-            mix(cfg.seed, 557, e_idx as u64),
-            &exp_cfg,
-            |_, _| {},
-            || guard.exhausted(),
-        );
-        let scales1 = chain_local_fisher_scales(&st, d).unwrap_or_else(|| vec![1.0; d]);
-        let diag1: Vec<f64> = scales1.iter().map(|&s| s * s).collect();
-        let met1 = LowRankDiagMetric::diagonal(&diag1);
-        let sc_ratio = metric_scale_ratio(0.0, met1.log_det_inv_mass(), d);
-        st.reset_adapter_after_reparam();
-        let _ = adjust_step_size_after_metric_update(
-            &mut st,
-            &mut eval,
-            &met1,
-            sc_ratio,
-            !(0.35..=3.0).contains(&sc_ratio),
-            mix(cfg.seed, 558, e_idx as u64),
-            1,
-            &exp_cfg,
-        );
-
-        let _ = run_pooled_warmup_window_until(
-            &mut st,
-            &mut eval,
-            &met1,
-            35,
-            90,
-            35,
-            90,
-            35,
-            mix(cfg.seed, 559, e_idx as u64),
-            &exp_cfg,
-            |_, _| {},
-            || guard.exhausted(),
-        );
-
-        let med_lp = median_finite(&st.window_lps).unwrap_or(st.lp);
-        let final_scales = chain_local_fisher_scales(&st, d).unwrap_or(scales1);
-        let sum_log_s: f64 = final_scales.iter().map(|&s| s.ln()).sum();
-        let elbo = med_lp + sum_log_s;
-        ExplorerOut {
-            theta: st.theta,
-            diag_scale: final_scales,
-            elbo,
-            valid: elbo.is_finite() && st.window_moves >= 4,
-        }
-    };
-
-    let mut outs: Vec<ExplorerOut> = if parallel {
-        par_map(N_EXPLORERS, run_one)
-    } else {
-        (0..N_EXPLORERS).map(run_one).collect()
-    };
-    outs.retain(|o| o.valid);
-    if outs.is_empty() {
-        return (Vec::new(), None, N_EXPLORERS);
-    }
-    outs.sort_by(|a, b| b.elbo.total_cmp(&a.elbo));
-
-    // Prune dead local traps using Anneal-verified `v06_basin_elbo_dominates` (> 15 nats gap).
-    let best_elbo = outs[0].elbo;
-    let thresh_milli = (DEAD_TRAP_ELBO_GAP_NATS * 1000.0) as i64;
-    let mut survivors: Vec<ExplorerOut> = Vec::with_capacity(outs.len());
-    for (idx, o) in outs.into_iter().enumerate() {
-        if idx == 0 {
-            survivors.push(o);
-            continue;
-        }
-        let gap_milli = ((best_elbo - o.elbo).clamp(-1e9, 1e9) * 1000.0) as i64;
-        if v06_basin_elbo_dominates(gap_milli, thresh_milli, 1) == 0 {
-            survivors.push(o);
-        }
-    }
-
-    // Build `n_chains` initial positions cycling across the surviving global-basin explorers
-    // with small local-scale jitter so sibling chains remain dispersed inside the surviving basin(s).
-    let mut chosen = Vec::with_capacity(n_chains);
-    for k in 0..n_chains {
-        let src = &survivors[k % survivors.len()];
-        let mut rng = sampling::stream(
-            cfg.seed,
-            PhaseDomain::Pilot,
-            20_000 + k as u64,
-            StreamTag::Proposal,
-            1,
-        );
-        let jitter_scale = if k < survivors.len() { 0.05 } else { 0.20 };
-        let q: Vec<f64> = (0..d)
-            .map(|j| src.theta[j] + jitter_scale * src.diag_scale[j] * rng.normal_f64())
-            .collect();
-        chosen.push(q);
-    }
-
-    // Average diagonal scales across surviving explorers for a clean Stage-0 starting metric.
-    let mut avg_scale = vec![0.0_f64; d];
-    let inv_s = 1.0 / (survivors.len() as f64);
-    for s in &survivors {
-        for j in 0..d {
-            avg_scale[j] += s.diag_scale[j].ln() * inv_s;
-        }
-    }
-    for v in &mut avg_scale {
-        *v = v.exp();
-    }
-
-    (chosen, Some(avg_scale), N_EXPLORERS)
-}
-
-/// Warmup-only entropy-adjusted ELBO dead-trap rescue (strictly before the frozen-plan barrier!).
-#[allow(clippy::cast_precision_loss)]
-fn entropy_adjusted_rescue_plan(
-    states: &[PooledChainState],
-    metric: &LowRankDiagMetric,
-    seed: u64,
-    barrier_idx: u64,
-) -> Vec<Option<(usize, Vec<f64>)>> {
-    let c = states.len();
-    let mut plan = rescue_plan_for_barrier(states, metric, seed, barrier_idx);
-    if c <= 1 {
-        return plan;
-    }
-    let d = metric.dim();
-
-    let mut elbos: Vec<Option<f64>> = Vec::with_capacity(c);
-    let mut med_lps: Vec<Option<f64>> = Vec::with_capacity(c);
-    let mut active_flags: Vec<bool> = Vec::with_capacity(c);
-    let mut best_elbo = f64::NEG_INFINITY;
-    let mut best_lp = f64::NEG_INFINITY;
-
-    for (i, s) in states.iter().enumerate() {
-        let med_lp = median_finite(&s.window_lps).or_else(|| s.lp.is_finite().then_some(s.lp));
-        let scales = chain_local_fisher_scales(s, d);
-        let active = plan[i].is_none() && s.window_moves >= 4 && s.window_disp_sq > 1e-10;
-        active_flags.push(active);
-        med_lps.push(med_lp);
-
-        let elbo = match (med_lp, scales) {
-            (Some(lp), Some(sc)) => {
-                let sum_log_s: f64 = sc.iter().map(|&v| v.ln()).sum();
-                let e = lp + sum_log_s;
-                e.is_finite().then_some(e)
-            }
-            (Some(lp), None) => Some(lp),
-            _ => None,
-        };
-        if active
-            && let Some(e) = elbo
-            && e > best_elbo
-        {
-            best_elbo = e;
-            if let Some(lp) = med_lp {
-                best_lp = lp;
-            }
-        }
-        elbos.push(elbo);
-    }
-
-    if !best_elbo.is_finite() {
-        return plan;
-    }
-
-    // Scale ELBO dead-trap threshold with dimension to prevent finite-sample `sum_j ln(s_j)`
-    // noise from triggering spurious rescues on high-D unimodal targets, and also require a
-    // genuine log-density deficit or stalled motion.
-    let thresh_nats = DEAD_TRAP_ELBO_GAP_NATS.max(0.35 * (d as f64));
-    let thresh_milli = (thresh_nats * 1000.0) as i64;
-    let mut donors: Vec<usize> = Vec::with_capacity(c);
-    let mut elbo_trapped: Vec<usize> = Vec::new();
-    for i in 0..c {
-        if plan[i].is_some() {
-            continue;
-        }
-        match elbos[i] {
-            Some(e) => {
-                let gap = best_elbo - e;
-                let gap_milli = (gap.clamp(-1e9, 1e9) * 1000.0) as i64;
-                let lp_deficit = med_lps[i].map_or(f64::INFINITY, |lp| best_lp - lp);
-                let genuinely_trapped =
-                    lp_deficit > 8.0 || states[i].window_moves < 4 || gap > 2.5 * thresh_nats;
-                if genuinely_trapped && v06_basin_elbo_dominates(gap_milli, thresh_milli, 1) == 1 {
-                    elbo_trapped.push(i);
-                } else if active_flags[i] {
-                    donors.push(i);
-                }
-            }
-            None => elbo_trapped.push(i),
-        }
-    }
-
-    if donors.is_empty() || elbo_trapped.is_empty() {
-        return plan;
-    }
-    let already_rescued = plan.iter().filter(|p| p.is_some()).count();
-    if already_rescued + elbo_trapped.len() >= c {
-        return plan;
-    }
-
-    let mut z = vec![0.0_f64; d];
-    let mut jitter = vec![0.0_f64; d];
-    for idx in elbo_trapped {
-        let donor_idx = donors[(idx + (barrier_idx as usize)) % donors.len()];
-        let donor_theta = &states[donor_idx].theta;
-        let mut rng = Substream::new(
-            seed ^ 0x454C_424F_5245_5343_u64,
-            PhaseDomain::Pilot,
-            states[idx].chain_id,
-            barrier_idx,
-        );
-        rng.fill_normal_f64(&mut z);
-        metric.apply_whiten_forward(&z, &mut jitter);
-        let mut proposed = Vec::with_capacity(d);
-        for j in 0..d {
-            proposed.push(donor_theta[j] + 0.12 * jitter[j]);
-        }
-        if !proposed.iter().all(|v| v.is_finite()) {
-            proposed.copy_from_slice(donor_theta);
-        }
-        plan[idx] = Some((donor_idx, proposed));
-    }
-    plan
 }
 
 fn execute_rescue_plan<T: Target + Sync>(
@@ -1455,6 +1074,7 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         &mut wrapped,
         cfg,
         basins,
+        &[],
         budget,
         inner_counter,
         clock,
@@ -1478,6 +1098,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     target: &mut T,
     cfg: &V06RunConfig,
     basins: &[DiscoveredBasin],
+    pruned_basins: &[DiscoveredBasin],
     budget: &EvalBudget,
     inner_counter: Option<&EvalCounter>,
     clock: Stopwatch,
@@ -1498,34 +1119,50 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
     diag.kernel = Some(V06Kernel::AdaptiveWalnuts);
 
-    // On rough/multimodal landscapes with multiple dead local traps (`n_basins >= 4 &&
-    // n_pruned_traps >= 2 && d <= 80`, e.g., HMM regime switching or stiff multi-basin ODEs),
-    // run warmup-only typical-set multi-explorer discovery with tempered explorers so we never
-    // get trapped by zero-volume L-BFGS funnel spikes or collapsed modes!
-    let (init_starts, explorer_scales) = if uncapped
-        && diag.n_basins >= 4
-        && diag.n_pruned_traps >= 2
-        && d <= 80
+    // If the scout saw more than one basin, weigh them before committing the chains to any. The
+    // scout's own scores compare single points and cannot settle which basin holds the mass, so
+    // those that it would drop take part as well.
+    let scouted: Vec<&DiscoveredBasin> = basins.iter().chain(pruned_basins).collect();
+    let starts = if uncapped
+        && scouted.len() >= 2
+        && d <= MAX_EXPLORED_DIM
         && !warm_deadline.is_some_and(|dl| dl.passed())
     {
-        let (exp_inits, exp_scales, n_exp) = run_typical_set_basin_explorers(
+        let (starts, report) = explore_basins(
             &*target,
-            cfg,
-            basins,
+            cfg.seed,
+            &scouted,
             c,
             budget,
             warm_stop,
             warm_deadline,
             parallel,
         );
-        diag.n_basin_explorers = n_exp;
-        if exp_inits.len() == c {
-            (exp_inits, exp_scales)
-        } else {
-            (Vec::new(), None)
-        }
+        trace::event(cfg.trace.as_ref(), "explorers", || {
+            serde_json::json!({
+                "explorers": report.n_explorers,
+                "basins": report.n_basins,
+                "negligible": report.n_negligible,
+                "runner_up_gap": report.runner_up_gap,
+                "undiscovered": report.undiscovered,
+                "rounds": report.rounds.iter().map(|r| serde_json::json!({
+                    "explore_evals": r.explore_evals,
+                    "weigh_evals": r.weigh_evals,
+                    "basins": r.basins.iter().map(|(n, m)| serde_json::json!({
+                        "explorers": n,
+                        "log_mass": m.map(|m| [m.lower, m.value, m.upper]),
+                    })).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+                "evals": budget.used().saturating_sub(kernel_warm_evals_start),
+                "seconds": clock.elapsed() - kernel_warm_start,
+                "decided": starts.is_some(),
+            })
+        });
+        diag.n_basin_explorers = report.n_explorers;
+        diag.notes.push(report.to_string());
+        starts
     } else {
-        (Vec::new(), None)
+        None
     };
 
     // Determine warmup transition budget per chain (slightly longer after multi-basin exploration
@@ -1546,6 +1183,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let s2 = v06_warmup_stage_end(n_warmup as u32, 2) as usize;
     let s3 = v06_warmup_stage_end(n_warmup as u32, 3) as usize;
 
+    let (init_starts, explored_metric) = match starts {
+        Some(s) => (s.positions, Some(s.metric)),
+        None => (Vec::new(), None),
+    };
     let init_starts: Vec<Vec<f64>> = if init_starts.len() == c {
         init_starts
     } else {
@@ -1591,10 +1232,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let mut cond_gaussian: Option<CondGaussianTransport> = None;
     let mut cg_note: Option<String> = None;
     let mut funnels: Vec<SubspaceFunnel> = Vec::new();
-    let mut metric = if let Some(sc) = explorer_scales {
-        let clamped = clamp_relative_scales(&sc);
-        let diag_var: Vec<f64> = clamped.iter().map(|&s| s * s).collect();
-        LowRankDiagMetric::diagonal(&diag_var)
+    let explored = explored_metric.is_some();
+    let mut metric = if let Some(m) = explored_metric {
+        m
     } else if let Some(b0) = basins.first() {
         let clamped = clamp_relative_scales(&b0.diag_scale);
         let diag_var: Vec<f64> = clamped.iter().map(|&s| s * s).collect();
@@ -1692,7 +1332,12 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         trace::stage(cfg.trace.as_ref(), "stage0", &states, &metric, &cost);
 
         let old_ld = metric.log_det_inv_mass();
-        let new_metric = fit_v06_metric(&states, &metric, false, 0, true, None, None, None);
+        // The search has fitted a metric to more draws than this stage has.
+        let new_metric = if explored {
+            metric.clone()
+        } else {
+            fit_v06_metric(&states, &metric, false, 0, true, None, None, None)
+        };
         let scale = metric_scale_ratio(old_ld, new_metric.log_det_inv_mass(), d);
         metric = new_metric;
         for st in &mut states {
@@ -1718,7 +1363,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
     // ------------------------------------------------------------------------
     // Stage 1 (`s0..s1`, max_tree_depth = 7):
-    //   - Entropy-adjusted ELBO dead-trap chain rescue
+    //   - Rescue of chains that stalled or sit in a basin of negligible mass
     //   - Optional white-box partial non-centering (`alpha_c` adaptation)
     //   - Black-box CondGaussianTransport (`35 + 4d` metered probes), falling back
     //     to SubspaceFunnel when declined
@@ -1755,7 +1400,18 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let cost = window_cost_pairs(&ws1);
         trace::stage(cfg.trace.as_ref(), "stage1", &states, &metric, &cost);
 
-        let rplan = entropy_adjusted_rescue_plan(&states, &metric, warm_seed, 1);
+        let rplan = {
+            let guard = BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
+            let mut eval = V06TargetEval::new(&guard, cond_gaussian.as_ref(), &funnels);
+            rescue_plan(
+                &states,
+                &metric,
+                warm_seed,
+                1,
+                |w| eval.log_density_or_neg_inf(w),
+                || guard.exhausted(),
+            )
+        };
         n_rescues += execute_rescue_plan(
             &*target,
             cond_gaussian.as_ref(),
@@ -1923,7 +1579,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     //   - Optional strict smooth early-warmup exit checkpoint (~step 256..272) via
     //     Anneal-verified `v06_early_warmup_exit`
     //   - Main pooled metric-estimation window under the Stage-1 metric
-    //   - Second entropy-adjusted ELBO dead-trap rescue
+    //   - Second rescue
     //   - Fit & FREEZE final metric permanently!
     // ------------------------------------------------------------------------
     let stage2_len = s2.saturating_sub(s1);
@@ -2074,7 +1730,19 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 0.0
             };
 
-            let rplan2 = entropy_adjusted_rescue_plan(&states, &metric, warm_seed, 2);
+            let rplan2 = {
+                let guard =
+                    BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
+                let mut eval = V06TargetEval::new(&guard, cond_gaussian.as_ref(), &funnels);
+                rescue_plan(
+                    &states,
+                    &metric,
+                    warm_seed,
+                    2,
+                    |w| eval.log_density_or_neg_inf(w),
+                    || guard.exhausted(),
+                )
+            };
             n_rescues += execute_rescue_plan(
                 &*target,
                 cond_gaussian.as_ref(),
