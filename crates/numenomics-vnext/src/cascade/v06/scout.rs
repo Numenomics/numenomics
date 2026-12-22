@@ -41,6 +41,10 @@ pub struct DiscoveredBasin {
     pub hit_count: usize,
     /// `true` iff the cluster's anchor endpoint converged to a true stationary point.
     pub converged: bool,
+    /// Local inverse-Hessian lower Cholesky factor `L` (row-major `d x d`) computed by
+    /// `laplace_log_mass` when `d <= 32` and curvature is positive definite.
+    /// Reused by transverse-score search and `MultiChartBridge` at zero extra evals.
+    pub local_chol: Option<Vec<f64>>,
 }
 
 /// Output of Phase-0 parallel multi-start basin discovery.
@@ -146,12 +150,18 @@ struct PathPoint {
 const PATH_CANDIDATES: usize = 8;
 const PATH_PROBES: usize = 8;
 
-/// Where one ascent starts: a normal draw about `center` with per-coordinate sd `scale`.
+/// Where one ascent starts: a draw about `center` with per-coordinate sd `scale` (or
+/// whitened Cholesky factor `chol` when available).
 struct Start<'a> {
     center: &'a [f64],
     scale: &'a [f64],
+    /// Optional lower-triangular Cholesky factor `L` (row-major `d x d`) for Mahalanobis starts.
+    chol: Option<&'a [f64]>,
     /// Multiplies the draw. The two signs give an antithetic pair for one `stream`.
     radius: f64,
+    /// When `true`, normalize the Gaussian draw onto the unit sphere `S^{d-1}` so `radius`
+    /// controls the actual Mahalanobis distance independent of dimension `d`.
+    normalize_by_dim: bool,
     /// RNG stream of the draw.
     stream: u64,
     /// RNG stream of the evidence probes.
@@ -194,10 +204,34 @@ fn lbfgs_scout_one<T: Target + ?Sized>(
     let mut evals = 0_usize;
     let mut lp = f64::NEG_INFINITY;
 
+    let mut z_draw = vec![0.0_f64; d];
     for attempt in 0..4 {
         let sc = start.radius * 0.5_f64.powi(attempt);
-        for ((xi, c), s) in x.iter_mut().zip(start.center).zip(start.scale) {
-            *xi = c + rng.normal_f64() * sc * s;
+        for v in &mut z_draw {
+            *v = rng.normal_f64();
+        }
+        if start.normalize_by_dim {
+            let z_norm = dot(&z_draw, &z_draw).sqrt();
+            if z_norm > 1e-12 && z_norm.is_finite() {
+                let inv = z_norm.recip();
+                for v in &mut z_draw {
+                    *v *= inv;
+                }
+            }
+        }
+        if let Some(l) = start.chol {
+            let step = linalg::mul_lower(l, d, &z_draw);
+            for ((xi, c), dx) in x.iter_mut().zip(start.center).zip(step) {
+                *xi = c + sc * dx;
+            }
+        } else {
+            for ((xi, c), (s, &zj)) in x
+                .iter_mut()
+                .zip(start.center)
+                .zip(start.scale.iter().zip(&z_draw))
+            {
+                *xi = c + zj * sc * s;
+            }
         }
         lp = target.log_density_grad(&x, &mut g);
         evals += 1;
@@ -341,6 +375,9 @@ fn lbfgs_ascend<T: Target + ?Sized>(
     let mut x_try = vec![0.0_f64; d];
     let mut g_try = vec![0.0_f64; d];
     let mut q_buf = vec![0.0_f64; d];
+    // Scale-normalized fallback step length when `s_hist` is empty (non-convex heavy tails
+    // where `sy <= 0` and `||g||` can be tiny). Expands when Armijo accepts at `step = 1.0`.
+    let mut fallback_step = 1.0_f64;
 
     for _iter in 0..cfg.max_iters {
         if evals + 2 > cfg.max_evals_per_start {
@@ -374,10 +411,12 @@ fn lbfgs_ascend<T: Target + ?Sized>(
             if yy > 0.0 && sy > 0.0 {
                 bounded_scale(sy / yy)
             } else {
-                1.0
+                fallback_step / g_norm.max(1e-30)
             }
         } else {
-            (1.0 / g_norm.max(1.0)).clamp(1e-4, 1.0)
+            // In flat/heavy-tail regions with empty curvature history, normalize the initial
+            // step by `fallback_step / ||g||` rather than capping `gamma <= 1.0` on tiny `||g||`.
+            (fallback_step / g_norm.max(1e-30)).min(longest / g_norm.max(1e-30))
         };
         for j in 0..d {
             dir[j] = gamma * q_buf[j];
@@ -396,7 +435,7 @@ fn lbfgs_ascend<T: Target + ?Sized>(
             s_hist.clear();
             y_hist.clear();
             rho_hist.clear();
-            let sc = (1.0 / g_norm.max(1.0)).clamp(1e-4, 1.0);
+            let sc = (fallback_step / g_norm.max(1e-30)).min(longest / g_norm.max(1e-30));
             for j in 0..d {
                 dir[j] = sc * g[j];
             }
@@ -415,7 +454,8 @@ fn lbfgs_ascend<T: Target + ?Sized>(
         // Armijo backtracking line search (at most 5 halvings).
         let mut step = 1.0_f64;
         let mut accepted = false;
-        for _bt in 0..5 {
+        let used_fallback = s_hist.is_empty();
+        for bt in 0..5 {
             if evals >= cfg.max_evals_per_start {
                 break;
             }
@@ -434,7 +474,8 @@ fn lbfgs_ascend<T: Target + ?Sized>(
                     s_vec[j] = x_try[j] - x[j];
                     y_vec[j] = g[j] - g_try[j]; // -Δgrad_lp = Δgrad(-lp)
                 }
-                longest = max_step.max(STEP_GROWTH * dot(&s_vec, &s_vec).sqrt());
+                let s_len = dot(&s_vec, &s_vec).sqrt();
+                longest = max_step.max(STEP_GROWTH * s_len);
                 let sy = dot(&s_vec, &y_vec);
                 let secant = path.is_some().then(|| (s_vec.clone(), y_vec.clone()));
                 if sy
@@ -452,6 +493,14 @@ fn lbfgs_ascend<T: Target + ?Sized>(
                     s_hist.push(s_vec);
                     y_hist.push(y_vec);
                     rho_hist.push(sy.recip());
+                } else if used_fallback {
+                    // Curvature is still non-convex / flat: expand step aggressively on clean
+                    // first-try Armijo accepts, shrink if backtracking was needed.
+                    if bt == 0 {
+                        fallback_step = (s_len * 2.0).max(fallback_step).min(longest);
+                    } else {
+                        fallback_step = s_len.max(1e-6);
+                    }
                 }
                 x.copy_from_slice(&x_try);
                 g.copy_from_slice(&g_try);
@@ -600,7 +649,9 @@ fn probe_constant_hessian<T: Target + ?Sized>(
 }
 
 /// Laplace approximation of the log mass around a mode, `lp + (d/2) ln 2pi - ln det(-H) / 2`,
-/// and the evaluations spent. `None` if the curvature is not positive definite.
+/// the local inverse-Hessian lower Cholesky factor `L` (when `d <= 32`), and the evaluations spent.
+/// Returns `(None, None, evals)` if the curvature is not positive definite or an evaluation leaves
+/// the finite support.
 ///
 /// Unlike the ELBO of a diagonal Gaussian this has no Monte Carlo noise and does not depend on
 /// how correlated the basin is. The Hessian comes from gradient differences half a `scale`
@@ -611,7 +662,7 @@ fn laplace_log_mass<T: Target + ?Sized>(
     mode: &[f64],
     scale: &[f64],
     mode_lp: f64,
-) -> (Option<f64>, usize) {
+) -> (Option<f64>, Option<Vec<f64>>, usize) {
     const H: f64 = 0.5;
     let d = mode.len();
     let mut x = mode.to_vec();
@@ -620,10 +671,17 @@ fn laplace_log_mass<T: Target + ?Sized>(
     let mut curvature = vec![0.0_f64; d * d];
     for i in 0..d {
         x[i] = mode[i] + H * scale[i];
-        target.log_density_grad(&x, &mut up);
+        let lp_up = target.log_density_grad(&x, &mut up);
         x[i] = mode[i] - H * scale[i];
-        target.log_density_grad(&x, &mut down);
+        let lp_dn = target.log_density_grad(&x, &mut down);
         x[i] = mode[i];
+        if !lp_up.is_finite()
+            || !lp_dn.is_finite()
+            || !up.iter().all(|v| v.is_finite())
+            || !down.iter().all(|v| v.is_finite())
+        {
+            return (None, None, (i + 1) * 2);
+        }
         for j in 0..d {
             let c = (down[j] - up[j]) * scale[j] / (4.0 * H);
             curvature[i * d + j] += c;
@@ -632,17 +690,37 @@ fn laplace_log_mass<T: Target + ?Sized>(
     }
     let evals = 2 * d;
     if !curvature.iter().all(|c| c.is_finite()) || linalg::cholesky(&mut curvature, d).is_err() {
-        return (None, evals);
+        return (None, None, evals);
     }
     let half_log_det: f64 = (0..d)
         .map(|i| curvature[i * d + i].ln() - scale[i].ln())
         .sum();
     let log_mass = mode_lp + 0.5 * d as f64 * (2.0 * std::f64::consts::PI).ln() - half_log_det;
-    (log_mass.is_finite().then_some(log_mass), evals)
+    if !log_mass.is_finite() {
+        return (None, None, evals);
+    }
+    let local_chol = if d <= 32 {
+        // `curvature` now holds L_c where D_s (-H) D_s = L_c L_c^T.
+        // Thus (-H)^{-1} = D_s L_c^{-T} L_c^{-1} D_s.
+        let mut cov = linalg::chol_inverse(&curvature, d);
+        for i in 0..d {
+            for j in 0..d {
+                cov[i * d + j] *= scale[i] * scale[j];
+            }
+        }
+        if cov.iter().all(|v| v.is_finite()) && linalg::cholesky(&mut cov, d).is_ok() {
+            Some(cov)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (Some(log_mass), local_chol, evals)
 }
 
 /// Estimate entropy-adjusted Laplace ELBO at one basin via `k_probes` common-random-number probes
-/// around `mode` with diagonal scale `diag_scale` (choosing best global scale factor in `{0.5, 1.0}`).
+/// around `mode` with diagonal scale `diag_scale` (choosing best global scale factor in `{0.35, 1.0}`).
 #[allow(clippy::cast_precision_loss)]
 fn estimate_basin_elbo<T: Target + ?Sized>(
     target: &T,
@@ -763,20 +841,32 @@ impl<T: Target + ?Sized> Target for OnHyperplane<'_, T> {
     }
 }
 
-/// Barrier in nats between basins `a` and `b`, and the evaluations spent.
+/// Classification returned by the finite-query separating-plane barrier check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarrierStatus {
+    Connected,
+    Separated,
+    Unknown,
+}
+
+/// Barrier in nats between basins `a` and `b`, optional constrained peak location on the
+/// separating plane (for promoting a hidden 3rd mode lying between `a` and `b`), and the
+/// evaluations spent.
 ///
-/// Every continuous path from `a` to `b` crosses each hyperplane that separates them, so
-/// `min(lp_a, lp_b) - sup_plane lp` is a lower bound on the drop along *any* path
-/// (`barrier_lower_bound` in `PrincipledFixesV063.lean`). The straight chord alone only gives
-/// an upper bound, which mistakes curved ridges for two modes. The plane is placed at the
-/// lowest of a few chord points, and its supremum is found by ascent within the plane.
-#[allow(clippy::cast_precision_loss)]
+/// NOTE: Finite-query hyperplane ascent is a geometric heuristic for detecting low-density
+/// valleys between basins — NOT a certified global upper bound on the true barrier height `H`.
+/// Every continuous path from `a` to `b` crosses each separating hyperplane, so when the true
+/// supremum on the plane is found, `min(lp_a, lp_b) - sup_plane lp` is a lower bound on the drop
+/// along any path (`barrier_lower_bound` in `PrincipledFixesV063.lean`). If the chord midpoint
+/// lands on a stationary saddle (e.g., an annular ridge), up to 2 short tangential restarts on
+/// the separating plane probe around the saddle.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn separating_barrier<T: Target + ?Sized>(
     target: &T,
     a: &DiscoveredBasin,
     b: &DiscoveredBasin,
     cfg: ScoutConfig,
-) -> (f64, usize) {
+) -> (BarrierStatus, f64, Option<Vec<f64>>, usize) {
     const CHORD_POINTS: usize = 9;
     let d = target.dim();
     let scale: Vec<f64> = (0..d)
@@ -784,12 +874,16 @@ fn separating_barrier<T: Target + ?Sized>(
         .collect();
     let mut normal: Vec<f64> = (0..d).map(|j| (b.mode[j] - a.mode[j]) / scale[j]).collect();
     let len = dot(&normal, &normal).sqrt();
+    if !(len > 0.0 && len.is_finite()) {
+        return (BarrierStatus::Connected, 0.0, None, 0);
+    }
     for v in &mut normal {
         *v /= len;
     }
     let top = a.mode_lp.min(b.mode_lp);
     let mut evals = 0;
     let mut lowest = (f64::INFINITY, a.mode.clone());
+    let mut chord_pts: Vec<(f64, Vec<f64>)> = Vec::with_capacity(CHORD_POINTS);
     for k in 1..=CHORD_POINTS {
         let t = k as f64 / (CHORD_POINTS + 1) as f64;
         let x: Vec<f64> = (0..d)
@@ -801,27 +895,391 @@ fn separating_barrier<T: Target + ?Sized>(
             continue;
         }
         if lp < lowest.0 {
-            lowest = (lp, x);
+            lowest = (lp, x.clone());
+        }
+        chord_pts.push((lp, x));
+    }
+    if !lowest.0.is_finite() {
+        return (BarrierStatus::Unknown, f64::INFINITY, None, evals);
+    }
+    // Track any interior local maximum along the chord (e.g., a 3rd collinear mode
+    // sitting between two valleys, as in `student_t_mix_10d`).
+    let mut chord_peak: Option<(f64, Vec<f64>)> = None;
+    if chord_pts.len() >= 3 {
+        for idx in 1..(chord_pts.len() - 1) {
+            let cur = chord_pts[idx].0;
+            if cur.is_finite()
+                && cur > chord_pts[idx - 1].0
+                && cur > chord_pts[idx + 1].0
+                && cur - lowest.0 > MERGE_BARRIER_NATS
+                && chord_peak.as_ref().is_none_or(|(best, _)| cur > *best)
+            {
+                chord_peak = Some((cur, chord_pts[idx].1.clone()));
+            }
         }
     }
     if top - lowest.0 <= MERGE_BARRIER_NATS {
-        return (top - lowest.0, evals);
+        return (
+            BarrierStatus::Connected,
+            top - lowest.0,
+            Some(chord_peak.map_or(lowest.1, |(_, x)| x)),
+            evals,
+        );
     }
     let plane = OnHyperplane {
         target,
         origin: lowest.1,
-        normal,
-        scale,
+        normal: normal.clone(),
+        scale: scale.clone(),
     };
-    let y = vec![0.0_f64; d];
+    let y0 = vec![0.0_f64; d];
     let mut g = vec![0.0_f64; d];
-    let lp = plane.log_density_grad(&y, &mut g);
+    let lp0 = plane.log_density_grad(&y0, &mut g);
     evals += 1;
-    if !lp.is_finite() || !g.iter().all(|v| v.is_finite()) {
-        return (top - lowest.0, evals);
+    let mut best_peak_lp = f64::NEG_INFINITY;
+    let mut best_peak_x: Option<Vec<f64>> = None;
+    let mut any_valid = false;
+    if lp0.is_finite() && g.iter().all(|v| v.is_finite()) {
+        let peak = lbfgs_ascend(&plane, y0, lp0, g, cfg, 4.0 * (d as f64).sqrt(), 0, None);
+        evals += peak.evals;
+        if peak.valid && peak.mode_lp > best_peak_lp {
+            best_peak_lp = peak.mode_lp;
+            best_peak_x = Some(plane.point(&peak.mode));
+            any_valid = true;
+        }
     }
-    let peak = lbfgs_ascend(&plane, y, lp, g, cfg, 4.0 * (d as f64).sqrt(), 0, None);
-    (top - peak.mode_lp, evals + peak.evals)
+
+    // Curved / annular ridge probe: if the chord-midpoint ascent still looks separated
+    // (e.g., it sat on a stationary saddle at the center of a ring), launch perturbed starts
+    // tangentially on the separating hyperplane.
+    if d >= 2 && (!any_valid || top - best_peak_lp > MERGE_BARRIER_NATS) {
+        let mut rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, 888, StreamTag::Fit, 4);
+        let probe_cfg = ScoutConfig {
+            max_iters: cfg.max_iters.min(30),
+            max_evals_per_start: cfg.max_evals_per_start.min(64),
+            ..cfg
+        };
+        let radii = [1.0_f64, 2.5_f64];
+        for (idx, &rad) in radii.iter().enumerate() {
+            let mut t = vec![0.0_f64; d];
+            for v in &mut t {
+                *v = rng.normal_f64();
+            }
+            let along = dot(&t, &normal);
+            for (v, &n) in t.iter_mut().zip(&normal) {
+                *v -= along * n;
+            }
+            let t_norm = dot(&t, &t).sqrt();
+            if !(t_norm > 1e-12 && t_norm.is_finite()) {
+                continue;
+            }
+            let sign = if idx % 2 == 0 { 1.0 } else { -1.0 };
+            let y: Vec<f64> = t.iter().map(|&v| sign * rad * v / t_norm).collect();
+            let mut gt = vec![0.0_f64; d];
+            let lpt = plane.log_density_grad(&y, &mut gt);
+            evals += 1;
+            if !lpt.is_finite() || !gt.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let peak = lbfgs_ascend(
+                &plane,
+                y,
+                lpt,
+                gt,
+                probe_cfg,
+                4.0 * (d as f64).sqrt(),
+                0,
+                None,
+            );
+            evals += peak.evals;
+            if peak.valid && peak.mode_lp > best_peak_lp {
+                best_peak_lp = peak.mode_lp;
+                best_peak_x = Some(plane.point(&peak.mode));
+                any_valid = true;
+            }
+            if top - best_peak_lp <= MERGE_BARRIER_NATS {
+                break;
+            }
+        }
+    }
+
+    if !any_valid {
+        let barrier = top - lowest.0;
+        return (
+            if barrier > MERGE_BARRIER_NATS {
+                BarrierStatus::Separated
+            } else {
+                BarrierStatus::Connected
+            },
+            barrier,
+            Some(plane.origin),
+            evals,
+        );
+    }
+    let barrier = top - best_peak_lp;
+    let status = if barrier.is_finite() {
+        if barrier > MERGE_BARRIER_NATS {
+            BarrierStatus::Separated
+        } else {
+            BarrierStatus::Connected
+        }
+    } else {
+        BarrierStatus::Unknown
+    };
+    let promote_peak = match (&chord_peak, &best_peak_x) {
+        (Some((clp, cx)), Some(_)) if !any_valid || *clp > best_peak_lp => Some(cx.clone()),
+        (Some((_, cx)), None) => Some(cx.clone()),
+        _ => best_peak_x,
+    };
+    (status, barrier, promote_peak, evals)
+}
+
+/// Orthonormalize `vecs` in place via modified Gram-Schmidt, dropping near-dependent vectors.
+fn orthonormalize(vecs: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    let mut basis: Vec<Vec<f64>> = Vec::new();
+    for mut v in vecs {
+        for q in &basis {
+            let p = dot(&v, q);
+            for (vi, &qi) in v.iter_mut().zip(q) {
+                *vi -= p * qi;
+            }
+        }
+        let n = dot(&v, &v).sqrt();
+        if n > 1e-8 && n.is_finite() {
+            let inv = n.recip();
+            for vi in &mut v {
+                *vi *= inv;
+            }
+            basis.push(v);
+        }
+    }
+    basis
+}
+
+/// Leading right singular vector `v` and singular value `sigma_1` of row matrix `rows`
+/// via deterministic power iteration on `M^T (M v)`.
+fn leading_right_singular_vector(rows: &[Vec<f64>], d: usize) -> Option<(Vec<f64>, f64)> {
+    if rows.is_empty() || d == 0 {
+        return None;
+    }
+    let mut best_row = &rows[0];
+    let mut best_norm_sq = dot(best_row, best_row);
+    for r in &rows[1..] {
+        let ns = dot(r, r);
+        if ns > best_norm_sq {
+            best_norm_sq = ns;
+            best_row = r;
+        }
+    }
+    if !(best_norm_sq > 1e-16 && best_norm_sq.is_finite()) {
+        return None;
+    }
+    let inv = best_norm_sq.sqrt().recip();
+    let mut v: Vec<f64> = best_row.iter().map(|&x| x * inv).collect();
+    let mut next = vec![0.0_f64; d];
+    let mut sigma = 0.0_f64;
+    for _ in 0..20 {
+        next.fill(0.0);
+        let mut norm_mv_sq = 0.0_f64;
+        for r in rows {
+            let c = dot(r, &v);
+            norm_mv_sq += c * c;
+            for (nj, &rj) in next.iter_mut().zip(r) {
+                *nj += c * rj;
+            }
+        }
+        let n = dot(&next, &next).sqrt();
+        if !(n > 1e-16 && n.is_finite()) {
+            return None;
+        }
+        sigma = norm_mv_sq.sqrt();
+        let inv_n = n.recip();
+        for (vj, &nj) in v.iter_mut().zip(&next) {
+            *vj = nj * inv_n;
+        }
+    }
+    Some((v, sigma))
+}
+
+/// Transverse-score mode discovery around `anchor` using its whitened local frame `L`
+/// (reusing the Cholesky factor saved by `laplace_log_mass` when available, else diagonal
+/// `diag_scale`).
+///
+/// Probes 2 random orthogonal frames and their antipodes at scaled radii (`∝ sqrt(d)`),
+/// removes the radial component from each whitened score, projects out the span of already-
+/// discovered mode displacements (`m_j - m_0`), takes the leading right singular vector of
+/// the residual transverse scores, and launches `±` ascents from the centroid of discovered
+/// modes. Repeats briefly while transverse residual energy stays strong and budget permits.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn transverse_score_discovery<T: Target + ?Sized>(
+    target: &T,
+    anchor_mode: &[f64],
+    anchor_scale: &[f64],
+    anchor_chol: Option<&[f64]>,
+    known_modes: &[Vec<f64>],
+    cfg: ScoutConfig,
+    max_evals_budget: usize,
+) -> (Vec<RawScoutEndpoint>, usize) {
+    let d = target.dim();
+    if d < 2 || max_evals_budget < 16 {
+        return (Vec::new(), 0);
+    }
+    let mut rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, 555, StreamTag::Fit, 5);
+    let mut found: Vec<RawScoutEndpoint> = Vec::new();
+    let mut all_modes: Vec<Vec<f64>> = known_modes.to_vec();
+    let mut evals_used = 0_usize;
+    let k_per_frame = d.clamp(2, 4);
+    let frame_radii = [
+        (2.0 * (d as f64).sqrt()).min(12.0),
+        (3.8 * (d as f64).sqrt()).min(20.0),
+    ];
+    let apply_l = |u: &[f64]| -> Vec<f64> {
+        if let Some(l) = anchor_chol {
+            linalg::mul_lower(l, d, u)
+        } else {
+            u.iter().zip(anchor_scale).map(|(ui, s)| ui * s).collect()
+        }
+    };
+    let apply_lt = |g: &[f64]| -> Vec<f64> {
+        if let Some(l) = anchor_chol {
+            linalg::mul_lower_t(l, d, g)
+        } else {
+            g.iter().zip(anchor_scale).map(|(gi, s)| gi * s).collect()
+        }
+    };
+    let solve_l = |dx: &[f64]| -> Vec<f64> {
+        if let Some(l) = anchor_chol {
+            let mut u = dx.to_vec();
+            linalg::solve_lower(l, d, &mut u);
+            u
+        } else {
+            dx.iter()
+                .zip(anchor_scale)
+                .map(|(di, s)| di / s.max(1e-12))
+                .collect()
+        }
+    };
+    let mut g_buf = vec![0.0_f64; d];
+    let ascent_cfg = ScoutConfig {
+        max_iters: cfg.max_iters.min(35),
+        max_evals_per_start: cfg.max_evals_per_start.min(72),
+        ..cfg
+    };
+    let max_step = 4.0 * dot(anchor_scale, anchor_scale).sqrt();
+
+    for _round in 0..3 {
+        if evals_used + 8 * k_per_frame > max_evals_budget {
+            break;
+        }
+        // Orthonormal basis of whitened displacements from anchor to already-discovered modes.
+        let disp: Vec<Vec<f64>> = all_modes
+            .iter()
+            .filter_map(|m| {
+                let dx: Vec<f64> = m.iter().zip(anchor_mode).map(|(a, b)| a - b).collect();
+                let u = solve_l(&dx);
+                let n = dot(&u, &u).sqrt();
+                (n > 0.5 && n.is_finite()).then_some(u)
+            })
+            .collect();
+        let known_basis = orthonormalize(disp);
+
+        let mut rows: Vec<Vec<f64>> = Vec::new();
+        let mut radial_sum = 0.0_f64;
+        let mut radial_cnt = 0_usize;
+        for &rad in &frame_radii {
+            let raw_vecs: Vec<Vec<f64>> = (0..k_per_frame)
+                .map(|_| (0..d).map(|_| rng.normal_f64()).collect())
+                .collect();
+            let frame = orthonormalize(raw_vecs);
+            for q in frame {
+                for sign in [1.0_f64, -1.0_f64] {
+                    if evals_used >= max_evals_budget {
+                        break;
+                    }
+                    let u: Vec<f64> = q.iter().map(|&qi| sign * rad * qi).collect();
+                    let dx = apply_l(&u);
+                    let x: Vec<f64> = anchor_mode.iter().zip(&dx).map(|(a, b)| a + b).collect();
+                    let lp = target.log_density_grad(&x, &mut g_buf);
+                    evals_used += 1;
+                    if !lp.is_finite() || !g_buf.iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    let mut s = apply_lt(&g_buf);
+                    let uu = dot(&u, &u);
+                    if uu <= 1e-18 || !uu.is_finite() {
+                        continue;
+                    }
+                    let radial = dot(&s, &u) / uu;
+                    radial_sum += (radial * uu.sqrt()).abs();
+                    radial_cnt += 1;
+                    for (sj, &uj) in s.iter_mut().zip(&u) {
+                        *sj -= radial * uj;
+                    }
+                    for qb in &known_basis {
+                        let p = dot(&s, qb);
+                        for (sj, &qbj) in s.iter_mut().zip(qb) {
+                            *sj -= p * qbj;
+                        }
+                    }
+                    if s.iter().all(|v| v.is_finite()) {
+                        rows.push(s);
+                    }
+                }
+            }
+        }
+        let Some((v1, sigma1)) = leading_right_singular_vector(&rows, d) else {
+            break;
+        };
+        let avg_radial = (radial_sum / radial_cnt.max(1) as f64).max(1e-12);
+        if sigma1 < 1e-2 || sigma1 / avg_radial < 0.02 {
+            break;
+        }
+        // Centroid of currently discovered modes in x-space.
+        let mut centroid = vec![0.0_f64; d];
+        let inv_m = (all_modes.len().max(1) as f64).recip();
+        for m in &all_modes {
+            for (c, &mj) in centroid.iter_mut().zip(m) {
+                *c += mj * inv_m;
+            }
+        }
+        let dir_x = apply_l(&v1);
+        let mut added_this_round = false;
+        let launch_rad = 4.0_f64;
+        for sign in [1.0_f64, -1.0_f64] {
+            if evals_used + 8 > max_evals_budget {
+                break;
+            }
+            let start_x: Vec<f64> = centroid
+                .iter()
+                .zip(&dir_x)
+                .map(|(c, dxi)| c + sign * launch_rad * dxi)
+                .collect();
+            let mut g_start = vec![0.0_f64; d];
+            let lp_start = target.log_density_grad(&start_x, &mut g_start);
+            evals_used += 1;
+            if !lp_start.is_finite() || !g_start.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let ep = lbfgs_ascend(
+                target, start_x, lp_start, g_start, ascent_cfg, max_step, 0, None,
+            );
+            evals_used += ep.evals;
+            if ep.valid && ep.converged {
+                let is_new = all_modes
+                    .iter()
+                    .all(|m| scaled_l2(m, anchor_scale, &ep.mode, &ep.diag_scale) >= 1.5);
+                if is_new {
+                    all_modes.push(ep.mode.clone());
+                    found.push(ep);
+                    added_this_round = true;
+                }
+            }
+        }
+        if !added_this_round {
+            break;
+        }
+    }
+    (found, evals_used)
 }
 
 /// Run Phase-0 parallel multi-start basin discovery, entropy-adjusted ELBO scoring,
@@ -844,6 +1302,7 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
         .map(|idx| Start {
             center: &origin,
             scale: &unit,
+            chol: None,
             radius: match idx % 4 {
                 0 if idx == 0 => 0.15,
                 0 => 0.40,
@@ -851,19 +1310,122 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
                 2 => 1.50,
                 _ => 2.20,
             },
+            normalize_by_dim: false,
             stream: idx as u64,
             probe_stream: idx as u64,
         })
         .collect();
-    let mut raw = ascend_all(&starts);
+    let raw = ascend_all(&starts);
+    let mut evals_used: usize = raw.iter().map(|r| r.evals).sum();
 
-    // Look for further modes around the best one found, in its own units.
-    let found = raw
+    // Cluster the initial origin endpoints before deciding whether to run redispersion
+    // and transverse-score search.
+    let cluster_endpoints =
+        |eps: Vec<RawScoutEndpoint>, evals_acc: &mut usize| -> Vec<(RawScoutEndpoint, usize)> {
+            let mut valid: Vec<RawScoutEndpoint> = eps.into_iter().filter(|r| r.valid).collect();
+            valid.sort_by(|a, b| b.mode_lp.total_cmp(&a.mode_lp));
+            let mut clusters: Vec<(RawScoutEndpoint, usize)> = Vec::new();
+            let mut mid = vec![0.0_f64; d];
+            for ep in valid {
+                let mut merged = false;
+                for (cl, hits) in &mut clusters {
+                    let same_basin = if scaled_distance(cl, &ep) < 1.5 {
+                        true
+                    } else {
+                        // Check t = 0.5, then t = 0.25 and t = 0.75 if t = 0.5 looks high.
+                        // A single midpoint test can falsely merge two outer modes in a collinear
+                        // 3-mode mixture (e.g., -10, 0, +10) when t = 0.5 lands on the middle mode!
+                        let thresh = cl.mode_lp.min(ep.mode_lp) - MERGE_BARRIER_NATS;
+                        let mut connected = true;
+                        for &t in &[0.5_f64, 0.25, 0.75] {
+                            for j in 0..d {
+                                mid[j] = cl.mode[j] + t * (ep.mode[j] - cl.mode[j]);
+                            }
+                            let lp_t = target.log_density(&mid);
+                            *evals_acc += 1;
+                            if !lp_t.is_finite() || lp_t < thresh {
+                                connected = false;
+                                break;
+                            }
+                        }
+                        connected
+                    };
+                    if same_basin {
+                        *hits += 1;
+                        if let (Some(a), Some(b)) = (cl.elbo, ep.elbo)
+                            && b > a
+                        {
+                            cl.mode.clone_from(&ep.mode);
+                            cl.diag_scale.clone_from(&ep.diag_scale);
+                            cl.mode_lp = ep.mode_lp;
+                            cl.elbo = ep.elbo;
+                        }
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    clusters.push((ep, 1));
+                }
+            }
+            clusters
+        };
+
+    let initial_clusters = cluster_endpoints(raw, &mut evals_used);
+    if initial_clusters.is_empty() {
+        return ScoutReport {
+            basins: Vec::new(),
+            n_raw_clusters: 0,
+            n_pruned_traps: 0,
+            multimodal: false,
+            barrier_nats: None,
+            constant_hessian: false,
+            evals_used,
+        };
+    }
+
+    // Check constant Hessian early when only 1 initial cluster is found so high-dimensional
+    // exact Gaussians (e.g., `ill_cond_gaussian_100d`) skip all redispersion and
+    // transverse-score ascents immediately. In low dimensions (`d < 16`), keep redispersion
+    // alive because a local HVP probe within 0.75 sigma cannot see a well-separated second
+    // Gaussian mode (e.g., 8 sigma away).
+    let mut early_constant_hessian: Option<bool> = None;
+    if initial_clusters.len() == 1 && initial_clusters[0].0.converged {
+        let (is_const, ev) = probe_constant_hessian(
+            target,
+            &initial_clusters[0].0.mode,
+            &initial_clusters[0].0.diag_scale,
+            cfg.seed,
+        );
+        evals_used += ev;
+        early_constant_hessian = Some(is_const);
+    }
+    let skip_redispersion = early_constant_hessian == Some(true) && d >= 16;
+
+    // Look for further modes around the best converged one found, using unit-sphere
+    // Mahalanobis-normalized radii so high-d starts do not blow up by sqrt(d).
+    let mut raw_extra: Vec<RawScoutEndpoint> = Vec::new();
+    let mut cached_anchor_laplace: Option<(Vec<f64>, Option<f64>, Option<Vec<f64>>)> = None;
+    let best_anchor = initial_clusters
         .iter()
+        .map(|(ep, _)| ep)
         .filter(|r| r.valid && r.converged)
         .max_by(|a, b| a.mode_lp.total_cmp(&b.mode_lp))
-        .map(|r| (r.mode.clone(), r.diag_scale.clone()));
-    if let Some((center, scale)) = &found {
+        .map(|r| (r.mode.clone(), r.diag_scale.clone(), r.mode_lp));
+
+    if !skip_redispersion && let Some((center, scale, mode_lp)) = &best_anchor {
+        // Compute anchor local Cholesky once (reused for redispersion, transverse-score
+        // search, final basin scoring, and MultiChartBridge).
+        let anchor_chol = if d <= 32 && 2 * d <= cfg.n_starts * cfg.max_evals_per_start {
+            let (mass, chol, ev) = laplace_log_mass(target, center, scale, *mode_lp);
+            evals_used += ev;
+            cached_anchor_laplace = Some((center.clone(), mass, chol.clone()));
+            chol
+        } else {
+            None
+        };
+
+        let anchor_chol_ref = anchor_chol.as_deref();
         let first = cfg.n_starts as u64;
         let again: Vec<Start<'_>> = REDISPERSION_RADII
             .iter()
@@ -876,209 +1438,370 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
                     .map(move |(radius, side)| Start {
                         center,
                         scale,
+                        chol: anchor_chol_ref,
                         radius,
+                        normalize_by_dim: true,
                         stream: first + k,
                         probe_stream: first + 2 * k + side,
                     })
             })
             .collect();
-        raw.extend(ascend_all(&again));
+        let redisp = ascend_all(&again);
+        evals_used += redisp.iter().map(|r| r.evals).sum::<usize>();
+        raw_extra.extend(redisp);
+
+        // Transverse-score discovery for rotated / elliptical mixtures.
+        let ts_budget = (cfg.n_starts * cfg.max_evals_per_start / 2).max(32);
+        let mut known_modes: Vec<Vec<f64>> = initial_clusters
+            .iter()
+            .filter(|(ep, _)| ep.converged)
+            .map(|(ep, _)| ep.mode.clone())
+            .collect();
+        for ep in &raw_extra {
+            if ep.valid
+                && ep.converged
+                && known_modes
+                    .iter()
+                    .all(|m| scaled_l2(m, scale, &ep.mode, &ep.diag_scale) >= 1.5)
+            {
+                known_modes.push(ep.mode.clone());
+            }
+        }
+        let (ts_eps, ts_ev) = transverse_score_discovery(
+            target,
+            center,
+            scale,
+            anchor_chol.as_deref(),
+            &known_modes,
+            cfg,
+            ts_budget,
+        );
+        evals_used += ts_ev;
+        raw_extra.extend(ts_eps);
+
+        // Collinear antipodal reflection probe: if distinct modes `a, b` were found,
+        // transverse-score projection removes `span(b - a)` and would miss a 3rd collinear
+        // mode lying beyond `a` at `2 a - b` (or beyond `b` at `2 b - a`).
+        // Re-cluster first so a duplicate/unmerged endpoint never disables the probe.
+        let mut refl_modes: Vec<Vec<f64>> = Vec::new();
+        for m in &known_modes {
+            if refl_modes
+                .iter()
+                .all(|rm| scaled_l2(rm, scale, m, scale) >= 2.5)
+            {
+                refl_modes.push(m.clone());
+            }
+        }
+        for ep in &raw_extra {
+            if ep.valid
+                && ep.converged
+                && refl_modes
+                    .iter()
+                    .all(|rm| scaled_l2(rm, scale, &ep.mode, &ep.diag_scale) >= 2.5)
+            {
+                refl_modes.push(ep.mode.clone());
+            }
+        }
+        if (2..=4).contains(&refl_modes.len()) {
+            let max_step = 4.0 * dot(scale, scale).sqrt();
+            let refl_cfg = ScoutConfig {
+                max_iters: cfg.max_iters.min(35),
+                max_evals_per_start: cfg.max_evals_per_start.min(72),
+                ..cfg
+            };
+            let m0 = &refl_modes[0];
+            let m1 = &refl_modes[1];
+            for (a, b) in [(m0, m1), (m1, m0)] {
+                let start_x: Vec<f64> = a.iter().zip(b).map(|(ai, bi)| 2.0 * ai - bi).collect();
+                let mut gs = vec![0.0_f64; d];
+                let lps = target.log_density_grad(&start_x, &mut gs);
+                evals_used += 1;
+                if lps.is_finite() && gs.iter().all(|v| v.is_finite()) {
+                    let ep = lbfgs_ascend(target, start_x, lps, gs, refl_cfg, max_step, 0, None);
+                    evals_used += ep.evals;
+                    if ep.valid {
+                        raw_extra.push(ep);
+                    }
+                }
+            }
+        }
     }
 
-    let mut evals_used: usize = raw.iter().map(|r| r.evals).sum();
-    let mut valid_eps: Vec<RawScoutEndpoint> = raw.into_iter().filter(|r| r.valid).collect();
-    if valid_eps.is_empty() {
+    let mut clusters = if raw_extra.is_empty() {
+        initial_clusters
+    } else {
+        let mut all_eps: Vec<RawScoutEndpoint> =
+            initial_clusters.into_iter().map(|(ep, _)| ep).collect();
+        all_eps.extend(raw_extra);
+        cluster_endpoints(all_eps, &mut evals_used)
+    };
+    if clusters.is_empty() {
         return ScoutReport {
             basins: Vec::new(),
             n_raw_clusters: 0,
             n_pruned_traps: 0,
             multimodal: false,
             barrier_nats: None,
-            constant_hessian: false,
+            constant_hessian: early_constant_hessian.unwrap_or(false),
             evals_used,
         };
     }
 
-    // Sort descending by mode_lp so the highest-density representative anchors each cluster.
-    valid_eps.sort_by(|a, b| b.mode_lp.total_cmp(&a.mode_lp));
-
-    // Cluster endpoints: merge two endpoints if their scale-normalized Euclidean distance is
-    // < 1.5 OR the midpoint is at most `MERGE_BARRIER_NATS` below the lower of them.
-    // Using unscaled L2 rather than RMS avoids 1/sqrt(d) dilution when modes separate along a
-    // low-dimensional subspace embedded in higher dimension.
-    let mut clusters: Vec<(RawScoutEndpoint, usize)> = Vec::new();
-    let mut mid = vec![0.0_f64; d];
-    for ep in valid_eps {
-        let mut merged = false;
-        for (cl, hits) in &mut clusters {
-            let same_basin = if scaled_distance(cl, &ep) < 1.5 {
-                true
-            } else {
-                // Midpoint valley test (1 density eval): no barrier => same basin.
-                for j in 0..d {
-                    mid[j] = 0.5 * (cl.mode[j] + ep.mode[j]);
-                }
-                let lp_mid = target.log_density(&mid);
-                evals_used += 1;
-                lp_mid.is_finite() && lp_mid >= cl.mode_lp.min(ep.mode_lp) - MERGE_BARRIER_NATS
-            };
-            if same_basin {
-                *hits += 1;
-                // Without a mode the evidence, not the density, ranks representatives.
-                if let (Some(a), Some(b)) = (cl.elbo, ep.elbo)
-                    && b > a
-                {
-                    cl.mode.clone_from(&ep.mode);
-                    cl.diag_scale.clone_from(&ep.diag_scale);
-                    cl.mode_lp = ep.mode_lp;
-                    cl.elbo = ep.elbo;
-                }
-                merged = true;
-                break;
-            }
-        }
-        if !merged {
-            clusters.push((ep, 1));
-        }
-    }
-
-    let n_raw_clusters = clusters.len();
-
-    // Scale probe count with dimension when budget permits (matching adaptive_walnuts.rs).
+    // Re-run scoring + dead-trap pruning + pairwise barriers helper (also invoked if a
+    // constrained peak on a separating plane is promoted into a new mode).
     let k_probes = if cfg.max_evals_per_start >= 16 {
         d.clamp(8, 24)
     } else {
         8
     };
+    let mut n_raw_clusters = clusters.len();
+    let mut survivors: Vec<DiscoveredBasin>;
+    let mut n_pruned_traps: usize;
+    let mut barrier_nats: Option<f64>;
+    let mut multimodal: bool;
 
-    // Score each distinct cluster with entropy-adjusted Laplace ELBO.
-    let mut scored: Vec<DiscoveredBasin> = Vec::with_capacity(n_raw_clusters);
-    for (cluster, hit_count) in clusters {
-        let RawScoutEndpoint {
-            mode,
-            diag_scale,
-            mode_lp,
-            converged,
-            ..
-        } = cluster;
-        // Only differences between basins matter, so all of them get the same probes.
-        let mut probe_rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, 777, StreamTag::Fit, 2);
-        let (elbo, refined_scale, ev) = estimate_basin_elbo(
-            target,
-            &mode,
-            &diag_scale,
-            mode_lp,
-            k_probes,
-            &mut probe_rng,
-        );
-        evals_used += ev;
-        scored.push(DiscoveredBasin {
-            mode,
-            diag_scale: refined_scale,
-            mode_lp,
-            elbo,
-            weight: 0.0,
-            hit_count,
-            converged,
-        });
-    }
-    scored.sort_by(|a, b| b.elbo.total_cmp(&a.elbo));
+    // At most 2 promotion passes (e.g., collinear 3-mode mixture promotes the middle mode
+    // on pass 0, then re-checks barriers on pass 1).
+    for pass in 0..3 {
+        n_raw_clusters = clusters.len();
+        let affordable = 2 * d * n_raw_clusters <= cfg.n_starts * cfg.max_evals_per_start;
+        let compute_all_laplace =
+            n_raw_clusters >= 2 && affordable && clusters.iter().all(|(ep, _)| ep.converged);
 
-    // Prune spurious dead local traps using the Anneal-verified dominance predicate.
-    // Scale threshold with dimension (matching `adaptive_walnuts.rs:582`).
-    let best_elbo = scored[0].elbo;
-    let thresh_nats = DEAD_TRAP_ELBO_GAP_NATS.max(0.35 * (d as f64));
-    let thresh_milli = (thresh_nats * 1000.0) as i64;
-    let mut survivors: Vec<DiscoveredBasin> = Vec::with_capacity(scored.len());
-    let mut n_pruned_traps = 0_usize;
-    for (idx, b) in scored.into_iter().enumerate() {
-        if idx == 0 {
-            survivors.push(b);
-            continue;
-        }
-        let gap_nats = best_elbo - b.elbo;
-        let gap_milli = if gap_nats.is_finite() {
-            (gap_nats.clamp(-1e9, 1e9) * 1000.0) as i64
-        } else {
-            i64::MAX
-        };
-        if v06_basin_elbo_dominates(gap_milli, thresh_milli, 1) == 1 {
-            n_pruned_traps += 1;
-        } else {
-            survivors.push(b);
-        }
-    }
-
-    // Softmax weights across surviving basins. The mass of a mode is its Laplace mass, unless
-    // that would cost more than the ascents did.
-    let affordable = 2 * d * survivors.len() <= cfg.n_starts * cfg.max_evals_per_start;
-    let log_mass: Vec<f64> = survivors
-        .iter()
-        .map(|b| {
-            if survivors.len() < 2 || !b.converged || !affordable {
-                return b.elbo;
-            }
-            let (mass, ev) = laplace_log_mass(target, &b.mode, &b.diag_scale, b.mode_lp);
+        // Score each distinct cluster consistently (avoiding mixing Laplace masses and
+        // diagonal ELBOs when pruning comparable converged basins).
+        let mut scored: Vec<(DiscoveredBasin, Option<f64>)> = Vec::with_capacity(n_raw_clusters);
+        for (cluster, hit_count) in &clusters {
+            let mut probe_rng =
+                sampling::stream(cfg.seed, PhaseDomain::Pilot, 777, StreamTag::Fit, 2);
+            let (elbo, refined_scale, ev) = estimate_basin_elbo(
+                target,
+                &cluster.mode,
+                &cluster.diag_scale,
+                cluster.mode_lp,
+                k_probes,
+                &mut probe_rng,
+            );
             evals_used += ev;
-            mass.unwrap_or(b.elbo)
-        })
-        .collect();
-    let max_e = log_mass.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let raw_w: Vec<f64> = log_mass
-        .iter()
-        .map(|m| (m - max_e).clamp(-50.0, 0.0).exp())
-        .collect();
-    let sum_w: f64 = raw_w.iter().sum::<f64>().max(1e-300);
-    for (b, w) in survivors.iter_mut().zip(raw_w) {
-        b.weight = w / sum_w;
-    }
+            let (lap_mass, local_chol) = if let Some((ref cm, cmass, ref cchol)) =
+                cached_anchor_laplace
+                && scaled_l2(cm, &refined_scale, &cluster.mode, &refined_scale) < 1e-6
+            {
+                (cmass, cchol.clone())
+            } else if cluster.converged
+                && (compute_all_laplace
+                    || (d <= 32 && affordable && n_raw_clusters == 1 && !skip_redispersion))
+            {
+                let (m, l, ev_l) =
+                    laplace_log_mass(target, &cluster.mode, &refined_scale, cluster.mode_lp);
+                evals_used += ev_l;
+                (m, l)
+            } else {
+                (None, None)
+            };
+            scored.push((
+                DiscoveredBasin {
+                    mode: cluster.mode.clone(),
+                    diag_scale: refined_scale,
+                    mode_lp: cluster.mode_lp,
+                    elbo,
+                    weight: 0.0,
+                    hit_count: *hit_count,
+                    converged: cluster.converged,
+                    local_chol,
+                },
+                lap_mass,
+            ));
+        }
 
-    // Two basins are separate modes if both are stationary, carry comparable mass, lie apart,
-    // and every path between them has to cross a barrier that a chain rarely climbs. The
-    // measured barrier is a lower bound, so one separated pair is enough: a third mode near the
-    // plane between two others hides the barrier of that pair but not those of its own.
-    let modes: Vec<&DiscoveredBasin> = survivors
-        .iter()
-        .filter(|b| b.weight >= 0.05 && b.converged)
-        .take(4)
-        .collect();
-    let mut barrier_nats: Option<f64> = None;
-    'pairs: for (i, b) in modes.iter().enumerate() {
-        for a in &modes[..i] {
-            if basin_distance(a, b) < 2.5 {
+        // Only use Laplace for pruning when ALL clusters have finite Laplace masses;
+        // otherwise compare ELBOs across all clusters consistently.
+        let use_laplace_for_pruning = scored.len() >= 2 && scored.iter().all(|(_, m)| m.is_some());
+        let score_of = |(b, m): &(DiscoveredBasin, Option<f64>)| -> f64 {
+            if use_laplace_for_pruning {
+                m.unwrap_or(b.elbo)
+            } else {
+                b.elbo
+            }
+        };
+        scored.sort_by(|a, b| score_of(b).total_cmp(&score_of(a)));
+
+        let best_score = score_of(&scored[0]);
+        let thresh_nats = DEAD_TRAP_ELBO_GAP_NATS.max(0.35 * (d as f64));
+        let thresh_milli = (thresh_nats * 1000.0) as i64;
+        survivors = Vec::with_capacity(scored.len());
+        let mut survivor_lap: Vec<Option<f64>> = Vec::with_capacity(scored.len());
+        n_pruned_traps = 0;
+        for (idx, item) in scored.into_iter().enumerate() {
+            if idx == 0 {
+                survivor_lap.push(item.1);
+                survivors.push(item.0);
                 continue;
             }
-            let (barrier, used) = separating_barrier(target, a, b, cfg);
-            evals_used += used;
-            barrier_nats = Some(barrier_nats.map_or(barrier, |m| m.max(barrier)));
-            if barrier > MERGE_BARRIER_NATS {
-                break 'pairs;
+            let gap_nats = best_score - score_of(&item);
+            let gap_milli = if gap_nats.is_finite() {
+                (gap_nats.clamp(-1e9, 1e9) * 1000.0) as i64
+            } else {
+                i64::MAX
+            };
+            if v06_basin_elbo_dominates(gap_milli, thresh_milli, 1) == 1 {
+                n_pruned_traps += 1;
+            } else {
+                survivor_lap.push(item.1);
+                survivors.push(item.0);
             }
         }
-    }
-    let multimodal = barrier_nats.is_some_and(|b| b > MERGE_BARRIER_NATS);
 
-    // Fast constant-Hessian probe only for unimodal targets (Gaussian fast path -> ROW-MHMC).
-    let constant_hessian = if !multimodal && !survivors.is_empty() {
-        let (is_const, ev) = probe_constant_hessian(
-            target,
-            &survivors[0].mode,
-            &survivors[0].diag_scale,
-            cfg.seed,
-        );
-        evals_used += ev;
-        is_const
-    } else {
-        false
-    };
+        // Softmax weights across surviving basins (preferring Laplace mass whenever all
+        // comparable converged survivors have it, else consistent ELBOs).
+        let mut log_mass: Vec<f64> = Vec::with_capacity(survivors.len());
+        let survivors_len = survivors.len();
+        for (b, m) in survivors.iter_mut().zip(survivor_lap.iter_mut()) {
+            if survivors_len >= 2 && b.converged && affordable && m.is_none() {
+                let (nm, nl, ev_l) = laplace_log_mass(target, &b.mode, &b.diag_scale, b.mode_lp);
+                evals_used += ev_l;
+                *m = nm;
+                if b.local_chol.is_none() {
+                    b.local_chol = nl;
+                }
+            }
+            log_mass.push(m.unwrap_or(b.elbo));
+        }
+        let all_surv_lap = survivors.len() >= 2 && survivor_lap.iter().all(Option::is_some);
+        if !all_surv_lap {
+            log_mass = survivors.iter().map(|b| b.elbo).collect();
+        }
+        let max_e = log_mass.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let raw_w: Vec<f64> = log_mass
+            .iter()
+            .map(|m| (m - max_e).clamp(-50.0, 0.0).exp())
+            .collect();
+        let sum_w: f64 = raw_w.iter().sum::<f64>().max(1e-300);
+        for (b, w) in survivors.iter_mut().zip(raw_w) {
+            b.weight = w / sum_w;
+        }
+
+        // Pairwise separating-plane barriers + constrained peak promotion (Astra P1 #5).
+        let modes: Vec<&DiscoveredBasin> = survivors
+            .iter()
+            .filter(|b| b.weight >= 0.05 && b.converged)
+            .take(4)
+            .collect();
+        barrier_nats = None;
+        let mut any_separated = false;
+        let mut promoted: Option<RawScoutEndpoint> = None;
+        'pairs: for (i, b) in modes.iter().enumerate() {
+            for a in &modes[..i] {
+                if basin_distance(a, b) < 2.5 {
+                    continue;
+                }
+                let (status, barrier, peak_opt, used) = separating_barrier(target, a, b, cfg);
+                evals_used += used;
+                if barrier.is_finite() {
+                    barrier_nats = Some(barrier_nats.map_or(barrier, |m| m.max(barrier)));
+                }
+                // Check if the constrained peak on the separating plane lies distant from all
+                // existing basins and polishes to a new true local maximum (SPD negative Hessian).
+                if promoted.is_none()
+                    && let Some(peak_x) = peak_opt
+                {
+                    let ref_scale: Vec<f64> = (0..d)
+                        .map(|j| a.diag_scale[j].max(b.diag_scale[j]))
+                        .collect();
+                    let distant = survivors
+                        .iter()
+                        .all(|s| scaled_l2(&peak_x, &ref_scale, &s.mode, &s.diag_scale) >= 1.5);
+                    if distant {
+                        let mut g_p = vec![0.0_f64; d];
+                        let lp_p = target.log_density_grad(&peak_x, &mut g_p);
+                        evals_used += 1;
+                        if lp_p.is_finite() && g_p.iter().all(|v| v.is_finite()) {
+                            let g_norm = dot(&g_p, &g_p).sqrt();
+                            let small_grad = g_norm < 1.0 * (d as f64).sqrt();
+                            if barrier <= MERGE_BARRIER_NATS || small_grad {
+                                let max_step = 4.0 * dot(&ref_scale, &ref_scale).sqrt();
+                                let polished =
+                                    lbfgs_ascend(target, peak_x, lp_p, g_p, cfg, max_step, 0, None);
+                                evals_used += polished.evals;
+                                if polished.valid && polished.converged {
+                                    let still_distant = survivors.iter().all(|s| {
+                                        scaled_l2(
+                                            &polished.mode,
+                                            &polished.diag_scale,
+                                            &s.mode,
+                                            &s.diag_scale,
+                                        ) >= 1.5
+                                    });
+                                    if still_distant {
+                                        // Require negative-definite Hessian so saddles are never
+                                        // promoted as spurious modes.
+                                        let (pmass, _pchol, ev_l) = laplace_log_mass(
+                                            target,
+                                            &polished.mode,
+                                            &polished.diag_scale,
+                                            polished.mode_lp,
+                                        );
+                                        evals_used += ev_l;
+                                        if pmass.is_some() {
+                                            promoted = Some(polished);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if status == BarrierStatus::Separated {
+                    any_separated = true;
+                    break 'pairs;
+                }
+            }
+        }
+        multimodal = any_separated;
+
+        if pass < 2
+            && let Some(new_mode) = promoted
+        {
+            clusters.push((new_mode, 1));
+            continue;
+        }
+
+        // Fast constant-Hessian probe only for unimodal targets (reusing early check if done).
+        let constant_hessian = if !multimodal && !survivors.is_empty() {
+            if let Some(cached) = early_constant_hessian {
+                cached
+            } else {
+                let (is_const, ev) = probe_constant_hessian(
+                    target,
+                    &survivors[0].mode,
+                    &survivors[0].diag_scale,
+                    cfg.seed,
+                );
+                evals_used += ev;
+                is_const
+            }
+        } else {
+            false
+        };
+
+        return ScoutReport {
+            basins: survivors,
+            n_raw_clusters,
+            n_pruned_traps,
+            multimodal,
+            barrier_nats,
+            constant_hessian,
+            evals_used,
+        };
+    }
 
     ScoutReport {
-        basins: survivors,
+        basins: Vec::new(),
         n_raw_clusters,
-        n_pruned_traps,
-        multimodal,
-        barrier_nats,
-        constant_hessian,
+        n_pruned_traps: 0,
+        multimodal: false,
+        barrier_nats: None,
+        constant_hessian: false,
         evals_used,
     }
 }
@@ -1374,8 +2097,9 @@ mod tests {
         });
         let det: f64 = 2.0 * (0.5 - 0.09) - 0.9 * 0.45;
         let exact = 7.0 + 1.5 * (2.0 * std::f64::consts::PI).ln() - 0.5 * det.ln();
-        let (mass, evals) = laplace_log_mass(&t, &m, &[0.1, 5.0, 40.0], 7.0);
+        let (mass, chol, evals) = laplace_log_mass(&t, &m, &[0.1, 5.0, 40.0], 7.0);
         assert!((mass.expect("positive definite") - exact).abs() < 1e-9);
+        assert!(chol.is_some());
         assert_eq!(evals, 6);
         let saddle = Density(2, |x: &[f64], g: &mut [f64]| {
             (g[0], g[1]) = (x[0], -x[1]);
@@ -1385,6 +2109,244 @@ mod tests {
             laplace_log_mass(&saddle, &[0.0; 2], &[1.0; 2], 0.0)
                 .0
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn separating_barrier_promotes_collinear_third_mode() {
+        // 3 equal Gaussian modes along axis 0 at -10, 0, +10 in 10D (like student_t_mix_10d).
+        // Even if the initial scout only passes modes at -10 and +10, separating_barrier
+        // must locate the 3rd mode at 0 on the separating plane.
+        let t = Density(10, |x: &[f64], g: &mut [f64]| {
+            let centers = [-10.0_f64, 0.0, 10.0];
+            let mut lps = [0.0_f64; 3];
+            for (k, &c) in centers.iter().enumerate() {
+                let mut lp = -0.5 * (x[0] - c).powi(2);
+                for j in 1..10 {
+                    lp -= 0.5 * x[j] * x[j];
+                }
+                lps[k] = lp;
+            }
+            let top = lps[0].max(lps[1]).max(lps[2]);
+            let ws: [f64; 3] = [
+                (lps[0] - top).exp(),
+                (lps[1] - top).exp(),
+                (lps[2] - top).exp(),
+            ];
+            let sum_w = ws[0] + ws[1] + ws[2];
+            g[0] = (0..3)
+                .map(|k| (ws[k] / sum_w) * (centers[k] - x[0]))
+                .sum::<f64>();
+            for j in 1..10 {
+                g[j] = -x[j];
+            }
+            top + sum_w.ln() - 3.0_f64.ln()
+        });
+        let make_basin = |c: f64| DiscoveredBasin {
+            mode: {
+                let mut m = vec![0.0; 10];
+                m[0] = c;
+                m
+            },
+            diag_scale: vec![1.0; 10],
+            mode_lp: -(3.0_f64.ln()),
+            elbo: 0.0,
+            weight: 0.5,
+            hit_count: 1,
+            converged: true,
+            local_chol: None,
+        };
+        let a = make_basin(-10.0);
+        let b = make_basin(10.0);
+        let cfg = ScoutConfig::for_dim(10, 0, 7, false);
+        let (_status, barrier, peak_opt, _ev) = separating_barrier(&t, &a, &b, cfg);
+        let peak = peak_opt.expect("must return constrained peak on separating plane");
+        assert!(
+            barrier > MERGE_BARRIER_NATS,
+            "valley separating -10 from 0 and +10 has barrier ~8, got {barrier}"
+        );
+        assert!(
+            peak[0].abs() < 0.25,
+            "promoted interior peak should lie near x[0]=0, got {peak:?}"
+        );
+        let rest_norm: f64 = peak[1..].iter().map(|v| v * v).sum::<f64>().sqrt();
+        assert!(
+            rest_norm < 0.25,
+            "rest coords should be near 0, got {rest_norm}"
+        );
+        // Also verify full scout discovers and retains all 3 collinear modes.
+        let report = run_parallel_scout(&t, cfg);
+        assert!(
+            report.basins.len() >= 3,
+            "expected all 3 collinear modes, got {} (raw={} pruned={} barrier={:?}): {:?}",
+            report.basins.len(),
+            report.n_raw_clusters,
+            report.n_pruned_traps,
+            report.barrier_nats,
+            report
+                .basins
+                .iter()
+                .map(|b| (b.mode[0], b.weight, b.elbo, b.converged))
+                .collect::<Vec<_>>()
+        );
+        assert!(report.multimodal);
+    }
+
+    #[test]
+    fn annular_ridge_is_not_fragmented_into_fake_modes() {
+        // log p(x, y) = -100 * (x^2 + y^2 - 1)^2 - y^2:
+        // Two peaks at (+-1, 0) with lp = 0 connected by a curved ring at (0, +-1) with lp = -1.
+        // The straight chord hits the deep saddle (0, 0) at lp = -100, grad = 0.
+        let t = Density(2, |x: &[f64], g: &mut [f64]| {
+            let r2 = x[0] * x[0] + x[1] * x[1];
+            let d = r2 - 1.0;
+            g[0] = -400.0 * d * x[0];
+            g[1] = -400.0 * d * x[1] - 2.0 * x[1];
+            -100.0 * d * d - x[1] * x[1]
+        });
+        let a = DiscoveredBasin {
+            mode: vec![-1.0, 0.0],
+            diag_scale: vec![0.035, 0.7],
+            mode_lp: 0.0,
+            elbo: 0.0,
+            weight: 0.5,
+            hit_count: 1,
+            converged: true,
+            local_chol: None,
+        };
+        let b = DiscoveredBasin {
+            mode: vec![1.0, 0.0],
+            diag_scale: vec![0.035, 0.7],
+            mode_lp: 0.0,
+            elbo: 0.0,
+            weight: 0.5,
+            hit_count: 1,
+            converged: true,
+            local_chol: None,
+        };
+        let (status, barrier, _peak, _ev) =
+            separating_barrier(&t, &a, &b, ScoutConfig::for_dim(2, 0, 11, false));
+        assert_eq!(
+            status,
+            BarrierStatus::Connected,
+            "annular ridge must be Connected, got {status:?} with barrier={barrier}"
+        );
+        assert!(barrier <= MERGE_BARRIER_NATS, "barrier={barrier}");
+        // Also verify full scout does not classify it as multimodal.
+        let report = scout(&t, 11);
+        assert!(
+            !report.multimodal,
+            "annular ridge must not set multimodal = true (barrier={:?})",
+            report.barrier_nats
+        );
+    }
+
+    #[test]
+    fn transverse_score_discovers_rotated_three_mode_elliptical_mixture() {
+        // Rotated 3-mode elliptical mixture in 4D with modes forming an equilateral triangle
+        // of side ~10 sigma (far enough apart that origin starts miss at least one mode).
+        let mut q = [[0.0_f64; 4]; 4];
+        for i in 0..4 {
+            q[i][i] = 1.0;
+        }
+        for step in 0..3 {
+            let (s, c) = (0.45 + 0.31 * step as f64).sin_cos();
+            for col in 0..4 {
+                let (a, b) = (q[step][col], q[step + 1][col]);
+                q[step][col] = c * a - s * b;
+                q[step + 1][col] = s * a + c * b;
+            }
+        }
+        let centers_u = [
+            [0.0_f64, 0.0, 0.0, 0.0],
+            [8.0, 0.0, 0.0, 0.0],
+            [4.0, 7.0, 0.0, 0.0],
+        ];
+        let scales_u = [1.0_f64, 0.8, 1.2, 0.9];
+        let t = Density(4, move |x: &[f64], g: &mut [f64]| {
+            let mut u = [0.0_f64; 4];
+            for i in 0..4 {
+                u[i] = (0..4).map(|j| q[i][j] * x[j]).sum();
+            }
+            let mut lps = [0.0_f64; 3];
+            for k in 0..3 {
+                lps[k] = (0..4)
+                    .map(|j| -0.5 * ((u[j] - centers_u[k][j]) / scales_u[j]).powi(2))
+                    .sum();
+            }
+            let top = lps[0].max(lps[1]).max(lps[2]);
+            let ws = [
+                (lps[0] - top).exp(),
+                (lps[1] - top).exp(),
+                (lps[2] - top).exp(),
+            ];
+            let sw = ws[0] + ws[1] + ws[2];
+            let mut gu = [0.0_f64; 4];
+            for j in 0..4 {
+                let iv = 1.0 / (scales_u[j] * scales_u[j]);
+                gu[j] = (0..3)
+                    .map(|k| (ws[k] / sw) * (centers_u[k][j] - u[j]) * iv)
+                    .sum();
+            }
+            for j in 0..4 {
+                g[j] = (0..4).map(|i| q[i][j] * gu[i]).sum();
+            }
+            top + sw.ln()
+        });
+        let report = scout(&t, 42);
+        assert!(
+            report.basins.len() >= 3,
+            "expected all 3 rotated elliptical modes, got {} ({:?})",
+            report.basins.len(),
+            report.basins.iter().map(|b| &b.mode).collect::<Vec<_>>()
+        );
+        assert!(report.multimodal);
+    }
+
+    #[test]
+    fn constant_hessian_gaussian_skips_redispersion() {
+        // 32D ill-conditioned Gaussian: redispersion would spend ~8 extra full L-BFGS ascents.
+        let d = 32;
+        let t = Density(d, move |x: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for j in 0..d {
+                let sd = 10.0_f64.powf((j as f64) / (d as f64) - 0.5);
+                let iv = 1.0 / (sd * sd);
+                lp -= 0.5 * x[j] * x[j] * iv;
+                g[j] = -x[j] * iv;
+            }
+            lp
+        });
+        let cfg = ScoutConfig::for_dim(d, 0, 5, false);
+        let report = run_parallel_scout(&t, cfg);
+        assert!(report.constant_hessian, "must certify constant Hessian");
+        assert!(!report.multimodal);
+        assert_eq!(report.basins.len(), 1);
+        // Compare against a 16-start isotropic Gaussian vs redispersion (8 extra starts):
+        // With redispersion skipped, evals_used is strictly under 16 * ~50 + overhead (850),
+        // whereas 8 extra full L-BFGS ascents in 32D push it well over 1000.
+        assert!(
+            report.evals_used < 850,
+            "expected redispersion to be skipped, but evals_used={}",
+            report.evals_used
+        );
+        // Verify on an isotropic 32D Gaussian where each L-BFGS start converges cleanly
+        // in ~8 evals that total evals stay minimal (no redispersion or transverse search).
+        let iso = Density(d, move |x: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for j in 0..d {
+                lp -= 0.5 * x[j] * x[j];
+                g[j] = -x[j];
+            }
+            lp
+        });
+        let iso_report = run_parallel_scout(&iso, cfg);
+        assert!(iso_report.constant_hessian);
+        assert!(!iso_report.multimodal);
+        assert!(
+            iso_report.evals_used < 220,
+            "expected isotropic 32D Gaussian to skip redispersion, got {}",
+            iso_report.evals_used
         );
     }
 }

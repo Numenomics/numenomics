@@ -44,8 +44,9 @@ use crate::cascade::harmonic_window::{
 };
 use crate::cascade::multichart_tail::{
     BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, MultiChartResidualBridge,
-    basin_moments,
+    StudentTMixture, basin_moments,
 };
+use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::linalg;
 use crate::sampling::{self, StreamTag};
 use crate::target::{Target, TargetEvaluator};
@@ -957,6 +958,8 @@ pub enum PlanKernel {
         charts: Vec<BridgeChart>,
         /// Normalized chart weights (defensive floor applied).
         weights: Vec<f64>,
+        /// Optional frozen conservative-`nu` Student-`t` mixture IMH proposal.
+        imh_proposal: Option<StudentTMixture>,
         /// DEO settings.
         config: BridgeRunConfig,
         /// Per-chain replica states after burn-in.
@@ -1931,9 +1934,55 @@ fn driver_chol(map: &MultiDriverCgtt, chol: &[f64]) -> Vec<f64> {
     out
 }
 
-/// Fit the plan within the warmup budget.
-fn fit(ctx: &mut Ctx<'_>, diag: &mut CascadeDiagnostics) -> CascadePlan {
+/// Fit the plan within the warmup budget, optionally reusing Cascade v0.6
+/// [`DiscoveredBasin`]s (with their saved local Cholesky factors) directly in
+/// `MultiChartResidualBridge` without re-running `find_basins()`.
+fn fit_with_seeded(
+    ctx: &mut Ctx<'_>,
+    diag: &mut CascadeDiagnostics,
+    seeded_basins: &[DiscoveredBasin],
+) -> CascadePlan {
     let d = ctx.d();
+    // Fast direct handoff: when Cascade v0.6 hands us validated scout basins for the
+    // MultiChartBridge kernel, bypass v0.5's `find_basins()` Pathfinder search entirely
+    // (saving ~10k wasted warmup evals and guaranteeing no discovered mode is dropped).
+    if !seeded_basins.is_empty()
+        && d <= 96
+        && matches!(
+            ctx.cfg.force_kernel,
+            None | Some(CascadeKernel::MultiChartBridge)
+        )
+    {
+        diag.n_basins = seeded_basins.len();
+        diag.basin_weights = seeded_basins.iter().map(|b| b.weight).collect();
+        diag.n_basins_effective = seeded_basins.iter().filter(|b| b.weight >= 0.02).count();
+        let geometry = LatentGeometry::dense(
+            None,
+            MultiDriverCgtt::identity(d),
+            vec![0.0; d],
+            identity_chol(d),
+        );
+        let k0 = ctx.budget.used();
+        let t0 = ctx.clock.elapsed();
+        match fit_bridge_from_scout_basins(ctx, seeded_basins, diag) {
+            Ok(k) => {
+                diag.kernel_warmup_evals = ctx.budget.used().saturating_sub(k0);
+                diag.kernel_warmup_seconds = (ctx.clock.elapsed() - t0).max(0.0);
+                diag.kernel = Some(CascadeKernel::MultiChartBridge);
+                return CascadePlan {
+                    geometry,
+                    kernel: k,
+                    inits: Vec::new(),
+                    diagnostics: diag.clone(),
+                };
+            }
+            Err(e) => {
+                diag.notes.push(format!(
+                    "seeded bridge build failed ({e}); falling back to standard warmup"
+                ));
+            }
+        }
+    }
     let mut reference = find_basins(ctx, diag);
     refresh_basins(reference.as_ref(), diag);
 
@@ -2906,10 +2955,73 @@ fn fit_nuts(
 
 // ---------------------------------------------------------------------------- bridge
 
-fn bridge_round_cost(cfg: &BridgeRunConfig) -> f64 {
+/// Estimated target evaluations per DEO round with bit-identical state caching active.
+fn bridge_round_cost(cfg: &BridgeRunConfig, has_imh: bool) -> f64 {
     let m = cfg.betas.len();
-    let per_replica = 2 * cfg.n_jumps + 1 + cfg.n_within * (cfg.row.window_len - 1);
-    ((m - 1) * per_replica + 2 * m.div_ceil(2)) as f64
+    // Current residual & grad_r are cached across chart jumps, within-chart entry, and swaps.
+    // The `+ 1` conservatively accounts for occasional chart-jump cache invalidations.
+    let per_replica =
+        cfg.n_jumps + usize::from(has_imh) + 1 + cfg.n_within * (cfg.row.window_len - 1);
+    ((m - 1) * per_replica + 1) as f64
+}
+
+/// Redistribute `new_m` inverse temperatures `0 = beta_0 < ... < beta_{new_m - 1} = 1`
+/// using cumulative empirical swap rejection rates `r_e = 1 - swap_accept[e]`
+/// (Syed et al. 2022 optimal communication-barrier spacing).
+fn grow_barrier_ladder(betas: &[f64], swap_accept: &[f64], new_m: usize) -> Vec<f64> {
+    let k = betas.len();
+    if new_m <= k || k < 2 {
+        return betas.to_vec();
+    }
+    let n_edges = k - 1;
+    let mut cum = Vec::with_capacity(k);
+    cum.push(0.0_f64);
+    for e in 0..n_edges {
+        let rej = (1.0 - swap_accept.get(e).copied().unwrap_or(0.0)).clamp(0.05, 1.0);
+        cum.push(cum[e] + rej);
+    }
+    let total = cum[n_edges].max(1e-12);
+    let mut next = Vec::with_capacity(new_m);
+    next.push(0.0);
+    for i in 1..(new_m - 1) {
+        let target = total * (i as f64) / ((new_m - 1) as f64);
+        let mut idx = 0;
+        while idx + 1 < n_edges && cum[idx + 1] < target {
+            idx += 1;
+        }
+        let span = (cum[idx + 1] - cum[idx]).max(1e-12);
+        let frac = ((target - cum[idx]) / span).clamp(0.0, 1.0);
+        let b = betas[idx] + frac * (betas[idx + 1] - betas[idx]);
+        let prev = *next.last().unwrap_or(&0.0);
+        next.push(b.max(prev + 1e-4).min(1.0 - 1e-4 * (new_m - 1 - i) as f64));
+    }
+    next.push(1.0);
+    next
+}
+
+/// Resize each chain's replica states when growing the DEO ladder from `old_betas` to
+/// `new_betas`, cloning the nearest warmed replica state for each new slot.
+fn resize_bridge_states(
+    states: Vec<Vec<BridgeState>>,
+    old_betas: &[f64],
+    new_betas: &[f64],
+) -> Vec<Vec<BridgeState>> {
+    states
+        .into_iter()
+        .map(|chain| {
+            new_betas
+                .iter()
+                .map(|&nb| {
+                    let best_idx = old_betas
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| ((*a - nb).abs()).total_cmp(&(*b - nb).abs()))
+                        .map_or(0, |(idx, _)| idx);
+                    chain[best_idx].clone()
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn fit_bridge(
@@ -2932,6 +3044,39 @@ fn fit_bridge(
         },
     )
     .map_err(|e| e.to_string())?;
+    fit_bridge_from_built(ctx, built, folded, d, diag)
+}
+
+fn fit_bridge_from_scout_basins(
+    ctx: &Ctx<'_>,
+    basins: &[DiscoveredBasin],
+    diag: &mut CascadeDiagnostics,
+) -> Result<PlanKernel, String> {
+    let d = ctx.d();
+    let b = basins.len();
+    let psis_draws = ((ctx.warm_left() / (3 * (b as u64 + 1))) as usize).clamp(16, 256);
+    let build_guard = ctx.warm_guard((psis_draws * (b + 1)) as u64);
+    let built = MultiChartResidualBridge::from_scout_basins(
+        &build_guard,
+        basins,
+        &BridgeBuildConfig {
+            psis_draws,
+            seed: mix(ctx.cfg.seed, 20, 0),
+            ..BridgeBuildConfig::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    fit_bridge_from_built(ctx, built, false, d, diag)
+}
+
+#[allow(clippy::too_many_lines)]
+fn fit_bridge_from_built(
+    ctx: &Ctx<'_>,
+    built: MultiChartResidualBridge<'_>,
+    folded: bool,
+    d: usize,
+    diag: &mut CascadeDiagnostics,
+) -> Result<PlanKernel, String> {
     let mut charts = built.charts().to_vec();
     if folded && diag.n_basins_effective < 3 {
         // The slice found at least three crossings. Inflating just one or two
@@ -2941,10 +3086,18 @@ fn fit_bridge(
             .map_err(|e| e.to_string())?;
     }
     let weights = built.weights();
+    let imh_proposal = built.imh_proposal().cloned();
+    let has_imh = imh_proposal.is_some();
+    if built.heavy_tail_detected() {
+        diag.heavy_tailed = true;
+    }
     diag.bridge_weights.clone_from(&weights);
     diag.bridge_radial_charts = charts.iter().filter(|c| c.radial().is_some()).count();
 
-    // Ladder sized to the sampling budget: the most temperatures whose cost covers N draws.
+    // Adaptive communication-barrier ladder: start lean at M = 2, n_within = 1, n_jumps = 1
+    // and only escalate M (up to 6) / n_within (up to 2) when empirical swap acceptance or
+    // cold within-chart move rate stays below 0.35 and predicted round-trips per eval fit
+    // inside the sampling budget. Freeze before production.
     let c = ctx.chains() as f64;
     let n = ctx.cfg.draws_per_chain.max(2) as f64;
     let sampling = ctx.budget.cap().saturating_sub(ctx.warm_stop) as f64;
@@ -2961,32 +3114,9 @@ fn fit_bridge(
         n_within: 1,
         n_jumps: 1,
     };
-    let m_max = if diag.heavy_tailed { 3 } else { 6 };
-    for m in (2..=m_max).rev() {
-        let betas: Vec<f64> = (0..m).map(|i| i as f64 / (m - 1) as f64).collect();
-        let trial = BridgeRunConfig {
-            betas,
-            ..config.clone()
-        };
-        if c * n * bridge_round_cost(&trial) <= 0.9 * sampling || m == 2 {
-            config = trial;
-            break;
-        }
-    }
-    let trial = BridgeRunConfig {
-        n_within: 2,
-        ..config.clone()
-    };
-    if c * n * bridge_round_cost(&trial) <= 0.85 * sampling {
-        config = trial;
-    }
-    diag.bridge_betas.clone_from(&config.betas);
-    let cost_per_round = bridge_round_cost(&config);
+    let m_max = 6_usize;
 
-    // Reference draws in latent space depend only on weights and dimension.
-    // Burn-in and production both use the same frozen charts above.
-    let per_chain = ctx.warm_left() / ctx.chains() as u64;
-    let burn = ((per_chain as f64 / cost_per_round) as usize).min(40) & !1;
+    // Initial reference draws at beta = [0.0, 1.0].
     let mut states: Vec<Vec<BridgeState>> = ctx.map_chains(|k| {
         let mut rng = sampling::stream(
             ctx.cfg.seed,
@@ -3002,19 +3132,16 @@ fn fit_bridge(
             .collect()
     });
     drop(built);
-    let phase1 = burn / 2;
-    let phase2_rounds = burn - phase1;
-    let mut phase2_completed = phase2_rounds == 0;
-    let mut phase2_rate_evidence = false;
-    let mut phase2_min_swap = 0.0_f64;
-    let mut phase2_within_move = 0.0_f64;
-    for (phase, rounds) in [phase1, phase2_rounds].into_iter().enumerate() {
-        if rounds == 0 {
-            continue;
-        }
-        let start_parity = if phase == 0 { 0 } else { phase1 & 1 };
+
+    // Helper to execute one warmup wave across all chains with the current frozen config.
+    let run_wave = |states: &[Vec<BridgeState>],
+                    config: &BridgeRunConfig,
+                    rounds: usize,
+                    start_parity: usize,
+                    wave_tag: u64|
+     -> Vec<(Vec<BridgeState>, f64, Vec<f64>, usize)> {
         let allowance = ctx.warm_left() / ctx.chains() as u64;
-        let runs: Vec<(Vec<BridgeState>, f64, Vec<f64>, usize)> = ctx.map_chains(|k| {
+        ctx.map_chains(|k| {
             let guard = BudgetedTarget::new(
                 ctx.target,
                 ctx.budget,
@@ -3023,9 +3150,10 @@ fn fit_bridge(
                 ctx.warm_deadline,
             );
             let bridge = MultiChartResidualBridge::new(&guard, charts.clone(), &weights)
-                .expect("validated charts");
-            let seed = mix(ctx.cfg.seed, 21 + phase as u64, k as u64);
-            match bridge.run_deo_until(&states[k], &config, rounds, start_parity, seed, || {
+                .expect("validated charts")
+                .with_imh(imh_proposal.clone());
+            let seed = mix(ctx.cfg.seed, 21 + wave_tag, k as u64);
+            match bridge.run_deo_until(&states[k], config, rounds, start_parity, seed, || {
                 guard.exhausted()
             }) {
                 Ok(run) if !run.draws.is_empty() => (
@@ -3036,56 +3164,169 @@ fn fit_bridge(
                 ),
                 _ => (states[k].clone(), 0.0, Vec::new(), 0),
             }
-        });
-        if phase == 0 && phase1 >= 2 {
-            let total_r: usize = runs.iter().map(|r| r.3).sum();
-            if total_r > 0 {
-                let rate = runs.iter().map(|r| r.1 * r.3 as f64).sum::<f64>() / total_r as f64;
-                if rate < 0.20 {
-                    config.row.step_size *= 0.30;
-                } else if rate < 0.35 {
-                    config.row.step_size *= 0.5;
-                } else if rate < 0.45 {
-                    config.row.step_size *= 0.70;
-                } else if rate > 0.90 {
-                    config.row.step_size = (config.row.step_size * 1.25).min(1.2);
-                }
+        })
+    };
+
+    let summarize_wave = |runs: &[(Vec<BridgeState>, f64, Vec<f64>, usize)],
+                          n_edges: usize,
+                          start_parity: usize|
+     -> (bool, bool, f64, f64, Vec<f64>) {
+        let mut edge_acc = vec![0.0_f64; n_edges];
+        let mut edge_try = vec![0_usize; n_edges];
+        let mut cold_move_weighted = 0.0_f64;
+        let mut cold_rounds = 0_usize;
+        for r in runs {
+            if r.3 == 0 {
+                continue;
+            }
+            cold_move_weighted += r.1 * r.3 as f64;
+            cold_rounds += r.3;
+            for e in 0..n_edges {
+                let tries = deo_edge_tries(r.3, start_parity, e);
+                edge_acc[e] += tries as f64 * r.2.get(e).copied().unwrap_or(0.0);
+                edge_try[e] += tries;
             }
         }
-        if phase == 1 {
-            phase2_completed = runs.iter().any(|r| r.3 == rounds);
-            let n_edges = config.betas.len().saturating_sub(1);
-            let mut edge_acc = vec![0.0_f64; n_edges];
-            let mut edge_try = vec![0_usize; n_edges];
-            let mut cold_move_weighted = 0.0_f64;
-            let mut cold_rounds = 0_usize;
-            for r in &runs {
-                if r.3 == 0 {
-                    continue;
-                }
-                cold_move_weighted += r.1 * r.3 as f64;
-                cold_rounds += r.3;
-                for e in 0..n_edges {
-                    let tries = deo_edge_tries(r.3, start_parity, e);
-                    edge_acc[e] += tries as f64 * r.2.get(e).copied().unwrap_or(0.0);
-                    edge_try[e] += tries;
-                }
-            }
-            if cold_rounds > 0 && edge_try.iter().all(|&t| t > 0) {
-                phase2_rate_evidence = true;
-                phase2_within_move = cold_move_weighted / cold_rounds as f64;
-                phase2_min_swap = edge_acc
-                    .iter()
-                    .zip(&edge_try)
-                    .map(|(&a, &t)| a / t as f64)
-                    .fold(1.0_f64, f64::min);
-            }
+        let completed = cold_rounds > 0;
+        let rate_ev = completed && edge_try.iter().all(|&t| t > 0);
+        let within_move = if completed {
+            cold_move_weighted / cold_rounds as f64
+        } else {
+            0.0
+        };
+        let edge_rates: Vec<f64> = edge_acc
+            .iter()
+            .zip(&edge_try)
+            .map(|(&a, &t)| if t > 0 { a / t as f64 } else { 0.0 })
+            .collect();
+        let min_swap = edge_rates.iter().copied().fold(1.0_f64, f64::min);
+        (completed, rate_ev, min_swap, within_move, edge_rates)
+    };
+
+    // Wave 0..: adaptive communication-barrier ladder escalation starting at M = 2.
+    let mut wave_idx = 0_u64;
+    let mut parity = 0_usize;
+    let mut last_completed = true;
+    let mut last_rate_ev = false;
+    let mut last_min_swap = 0.0_f64;
+    let mut last_within_move = 0.0_f64;
+    let mut total_burn_rounds = 0_usize;
+    let mut adapted_step = false;
+
+    loop {
+        let cost = bridge_round_cost(&config, has_imh);
+        let per_chain = ctx.warm_left() / ctx.chains() as u64;
+        let max_affordable = (per_chain as f64 / cost) as usize;
+        let rounds = max_affordable.min(16) & !1;
+        if rounds < 2 {
+            break;
         }
+        let start_parity = parity;
+        let runs = run_wave(&states, &config, rounds, start_parity, wave_idx);
+        wave_idx += 1;
+        parity = (parity + rounds) & 1;
+        total_burn_rounds += rounds;
+        let n_edges = config.betas.len().saturating_sub(1);
+        let (completed, rate_ev, min_swap, within_move, edge_rates) =
+            summarize_wave(&runs, n_edges, start_parity);
+        last_completed = completed;
+        last_rate_ev = rate_ev;
+        last_min_swap = min_swap;
+        last_within_move = within_move;
         states = runs.into_iter().map(|r| r.0).collect();
+
+        // Adapt ROW-MHMC step size on the first completed wave.
+        if !adapted_step && completed {
+            adapted_step = true;
+            if within_move < 0.20 {
+                config.row.step_size *= 0.30;
+            } else if within_move < 0.35 {
+                config.row.step_size *= 0.5;
+            } else if within_move < 0.45 {
+                config.row.step_size *= 0.70;
+            } else if within_move > 0.90 {
+                config.row.step_size = (config.row.step_size * 1.25).min(1.2);
+            }
+        }
+
+        if !completed || !rate_ev {
+            break;
+        }
+
+        // Check Syed et al. (2022) barrier criterion: grow M only when an edge swap rate is
+        // below 0.35 and predicted round-trips per eval improve within the sampling budget.
+        let cur_m = config.betas.len();
+        let cur_lambda: f64 = edge_rates.iter().map(|&a| (1.0 - a).clamp(0.0, 1.0)).sum();
+        let cur_rt_per_eval =
+            1.0 / (2.0 * (1.0 + cur_lambda) * bridge_round_cost(&config, has_imh));
+        let mut escalated = false;
+        if min_swap < 0.35 && cur_m < m_max && wave_idx < 4 {
+            let new_m = if cur_m == 2 && min_swap < 0.12 {
+                4.min(m_max)
+            } else {
+                (cur_m + 1).min(m_max)
+            };
+            let new_betas = grow_barrier_ladder(&config.betas, &edge_rates, new_m);
+            let trial = BridgeRunConfig {
+                betas: new_betas.clone(),
+                ..config.clone()
+            };
+            let trial_cost = bridge_round_cost(&trial, has_imh);
+            // Predict barrier drop assuming edges split uniformly in rejection rate.
+            let pred_edge_rej = (cur_lambda / (new_m - 1) as f64).min(0.95);
+            let pred_rt_per_eval =
+                1.0 / (2.0 * (1.0 + (new_m - 1) as f64 * pred_edge_rej) * trial_cost);
+            let fits_budget = c * n * trial_cost <= 0.9 * sampling;
+            if fits_budget && (min_swap < 0.25 || pred_rt_per_eval >= 0.75 * cur_rt_per_eval) {
+                states = resize_bridge_states(states, &config.betas, &new_betas);
+                config = trial;
+                escalated = true;
+            }
+        } else if within_move < 0.35 && config.n_within < 2 && wave_idx < 4 {
+            let trial = BridgeRunConfig {
+                n_within: 2,
+                ..config.clone()
+            };
+            if c * n * bridge_round_cost(&trial, has_imh) <= 0.85 * sampling {
+                config = trial;
+                escalated = true;
+            }
+        }
+        if !escalated {
+            break;
+        }
     }
+
+    // Freeze M, beta, n_within, step_size, and imh_proposal before production.
+    diag.bridge_betas.clone_from(&config.betas);
+    let cost_per_round = bridge_round_cost(&config, has_imh);
+    let phase2_rounds =
+        (((ctx.warm_left() / ctx.chains() as u64) as f64 / cost_per_round) as usize).min(20) & !1;
+    let phase2_completed;
+    let phase2_rate_evidence;
+    let phase2_min_swap;
+    let phase2_within_move;
+    if phase2_rounds >= 2 {
+        let start_parity = parity;
+        let runs = run_wave(&states, &config, phase2_rounds, start_parity, wave_idx);
+        let n_edges = config.betas.len().saturating_sub(1);
+        let (comp, ev, ms, wm, _) = summarize_wave(&runs, n_edges, start_parity);
+        phase2_completed = comp;
+        phase2_rate_evidence = ev;
+        phase2_min_swap = ms;
+        phase2_within_move = wm;
+        states = runs.into_iter().map(|r| r.0).collect();
+        total_burn_rounds += phase2_rounds;
+    } else {
+        phase2_completed = last_completed;
+        phase2_rate_evidence = last_rate_ev;
+        phase2_min_swap = last_min_swap;
+        phase2_within_move = last_within_move;
+    }
+
     if ctx.cfg.force_kernel.is_none()
         && ((!phase2_completed && phase2_rounds > 0)
-            || (burn >= 4
+            || (total_burn_rounds >= 4
                 && (!phase2_rate_evidence || phase2_min_swap < 0.02 || phase2_within_move < 0.02)))
     {
         return Err(format!(
@@ -3096,6 +3337,7 @@ fn fit_bridge(
     Ok(PlanKernel::Bridge {
         charts,
         weights,
+        imh_proposal,
         config,
         states,
         cost_per_round,
@@ -3322,7 +3564,7 @@ fn sample_plan(
     match &plan.kernel {
         PlanKernel::Row { config, model } => {
             let cost = (config.window_len - 1) as f64;
-            let thin = if ctx.uncapped() && ctx.deadline.is_none() {
+            let thin = if ctx.uncapped() {
                 1
             } else {
                 thin_for(allowance, n, cost, time_per_chain, secs_per_eval, 0.90)
@@ -3375,7 +3617,7 @@ fn sample_plan(
             // Variable-cost trajectories: choose a state-independent uniform stride with
             // evaluation headroom and retain the fixed prefix `(X_s, X_{2s}, ..., X_{ns})` so
             // stopping times never introduce post-hoc selection bias.
-            let thin = if ctx.uncapped() && ctx.deadline.is_none() {
+            let thin = if ctx.uncapped() {
                 1
             } else {
                 thin_for(
@@ -3453,11 +3695,12 @@ fn sample_plan(
         PlanKernel::Bridge {
             charts,
             weights,
+            imh_proposal,
             config,
             states,
             cost_per_round,
         } => {
-            let thin = if ctx.uncapped() && ctx.deadline.is_none() {
+            let thin = if ctx.uncapped() {
                 // On polynomial tails retain after a full even/odd swap
                 // cycle, so every retained state has had a cold exchange.
                 if diag.heavy_tailed { 2 } else { 1 }
@@ -3476,7 +3719,8 @@ fn sample_plan(
                 let guard =
                     BudgetedTarget::new(ctx.target, ctx.budget, u64::MAX, allowance, ctx.deadline);
                 let bridge = MultiChartResidualBridge::new(&guard, charts.clone(), weights)
-                    .expect("validated charts");
+                    .expect("validated charts")
+                    .with_imh(imh_proposal.clone());
                 let mut st = states[k].clone();
                 let mut draws = Vec::with_capacity(n);
                 let mut kept_charts = Vec::with_capacity(n);
@@ -3556,6 +3800,18 @@ pub fn fit_cascade_plan(
     budget: &EvalBudget,
     clock: &Stopwatch,
 ) -> CascadePlan {
+    fit_cascade_plan_with_seeded_basins(target, cfg, budget, clock, &[])
+}
+
+/// Fit a [`CascadePlan`] reusing Cascade v0.6 [`DiscoveredBasin`]s directly in
+/// `MultiChartResidualBridge` (bypassing redundant `find_basins()` Pathfinder calls).
+pub fn fit_cascade_plan_with_seeded_basins(
+    target: &dyn Target,
+    cfg: &CascadeRunConfig,
+    budget: &EvalBudget,
+    clock: &Stopwatch,
+    seeded_basins: &[DiscoveredBasin],
+) -> CascadePlan {
     let frac = cfg.warmup_frac.clamp(0.05, 0.5);
     let warm_stop = if cfg.max_evals == 0 {
         budget.used().saturating_add(UNCAPPED_EVAL_CEILING / 2)
@@ -3577,7 +3833,7 @@ pub fn fit_cascade_plan(
         requested_draws_per_chain: cfg.draws_per_chain,
         ..CascadeDiagnostics::default()
     };
-    let mut plan = fit(&mut ctx, &mut diag);
+    let mut plan = fit_with_seeded(&mut ctx, &mut diag, seeded_basins);
     if plan.diagnostics.kernel.is_none() {
         plan.diagnostics.kernel = Some(match plan.kernel {
             PlanKernel::Nuts { .. } => CascadeKernel::WalnutsNuts,
@@ -3596,11 +3852,30 @@ pub fn run_cascade(target: &dyn Target, cfg: &CascadeRunConfig) -> CascadeRunOut
     run_cascade_with_plan(target, cfg).0
 }
 
+/// Run the composed engine seeded with Cascade v0.6 [`DiscoveredBasin`]s directly in
+/// `MultiChartResidualBridge` (eliminating redundant `find_basins()` calls).
+pub fn run_cascade_with_seeded_basins(
+    target: &dyn Target,
+    cfg: &CascadeRunConfig,
+    seeded_basins: &[DiscoveredBasin],
+) -> CascadeRunOutput {
+    run_cascade_with_seeded_basins_and_plan(target, cfg, seeded_basins).0
+}
+
 /// Run once and retain the frozen plan for inspection. Only pre-fit abstentions
 /// lack a plan.
 pub fn run_cascade_with_plan(
     target: &dyn Target,
     cfg: &CascadeRunConfig,
+) -> (CascadeRunOutput, Option<CascadePlan>) {
+    run_cascade_with_seeded_basins_and_plan(target, cfg, &[])
+}
+
+/// As [`run_cascade_with_plan`], seeded with Cascade v0.6 [`DiscoveredBasin`]s.
+pub fn run_cascade_with_seeded_basins_and_plan(
+    target: &dyn Target,
+    cfg: &CascadeRunConfig,
+    seeded_basins: &[DiscoveredBasin],
 ) -> (CascadeRunOutput, Option<CascadePlan>) {
     let clock = Stopwatch::start();
     let d = target.dim();
@@ -3646,7 +3921,7 @@ pub fn run_cascade_with_plan(
             None,
         );
     }
-    let plan = fit_cascade_plan(target, cfg, &budget, &clock);
+    let plan = fit_cascade_plan_with_seeded_basins(target, cfg, &budget, &clock, seeded_basins);
     let output = run_fitted(target, cfg, &budget, &clock, &plan);
     (output, Some(plan))
 }
@@ -4127,5 +4402,203 @@ mod tests {
         assert_eq!(out.diagnostics.thin, 1);
         assert_eq!(out.diagnostics.max_evals, 0);
         assert!(out.diagnostics.total_evals > out.diagnostics.warmup_evals);
+    }
+
+    #[test]
+    fn adaptive_bridge_starts_at_m2_on_easy_bimodal_under_60k_evals() {
+        let target = FnTarget::new(
+            4,
+            |x: &[f64]| {
+                let a = -0.5 * ((x[0] + 4.0).powi(2) + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
+                let b = -0.5 * ((x[0] - 4.0).powi(2) + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
+                crate::num::logsumexp(&[a, b])
+            },
+            |x: &[f64], g: &mut [f64]| {
+                let a = -0.5 * ((x[0] + 4.0).powi(2) + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
+                let b = -0.5 * ((x[0] - 4.0).powi(2) + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]);
+                let m = crate::num::logsumexp(&[a, b]);
+                let (pa, pb) = ((a - m).exp(), (b - m).exp());
+                g[0] = -pa * (x[0] + 4.0) - pb * (x[0] - 4.0);
+                g[1] = -x[1];
+                g[2] = -x[2];
+                g[3] = -x[3];
+                m
+            },
+        );
+        let mut eye = vec![0.0; 16];
+        for i in 0..4 {
+            eye[i * 4 + i] = 1.0;
+        }
+        let seeded = vec![
+            DiscoveredBasin {
+                mode: vec![-4.0, 0.0, 0.0, 0.0],
+                diag_scale: vec![1.0; 4],
+                mode_lp: 0.0,
+                elbo: 0.0,
+                weight: 0.5,
+                hit_count: 8,
+                converged: true,
+                local_chol: Some(eye.clone()),
+            },
+            DiscoveredBasin {
+                mode: vec![4.0, 0.0, 0.0, 0.0],
+                diag_scale: vec![1.0; 4],
+                mode_lp: 0.0,
+                elbo: 0.0,
+                weight: 0.5,
+                hit_count: 8,
+                converged: true,
+                local_chol: Some(eye),
+            },
+        ];
+        let cfg = CascadeRunConfig {
+            max_evals: 0,
+            max_seconds: None,
+            n_chains: 4,
+            draws_per_chain: 500,
+            parallel_chains: false,
+            seed: 19,
+            force_kernel: Some(CascadeKernel::MultiChartBridge),
+            ..CascadeRunConfig::default()
+        };
+        let (out, plan) = run_cascade_with_seeded_basins_and_plan(&target, &cfg, &seeded);
+        assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+        let plan = plan.expect("plan");
+        assert_eq!(
+            out.diagnostics.kernel,
+            Some(CascadeKernel::MultiChartBridge)
+        );
+        assert!(
+            out.diagnostics.bridge_betas.len() <= 3,
+            "easy bimodal should keep M <= 3, got betas={:?}",
+            out.diagnostics.bridge_betas
+        );
+        assert!(
+            out.diagnostics.total_evals < 60_000,
+            "expected < 60k total evals, got {}",
+            out.diagnostics.total_evals
+        );
+        // Check split R-hat <= 1.01 on x[0].
+        let chain_x0: Vec<Vec<f64>> = out
+            .chains
+            .iter()
+            .map(|c| c.iter().map(|d| d[0]).collect())
+            .collect();
+        let refs: Vec<&[f64]> = chain_x0.iter().map(Vec::as_slice).collect();
+        let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
+        assert!(
+            rhat <= 1.01,
+            "expected R-hat <= 1.01 on easy bimodal, got {rhat} (betas={:?})",
+            out.diagnostics.bridge_betas
+        );
+        assert!(matches!(plan.kernel, PlanKernel::Bridge { .. }));
+    }
+
+    #[test]
+    fn seeded_heavy_tailed_three_mode_mixture_balances_modes_with_t_imh() {
+        let d = 10_usize;
+        let nu = 3.0_f64;
+        let target = FnTarget::new(
+            d,
+            move |x: &[f64]| {
+                let centers = [-8.0_f64, 0.0, 8.0];
+                let mut lps = [0.0_f64; 3];
+                for (k, &c) in centers.iter().enumerate() {
+                    let mut r2 = (x[0] - c).powi(2);
+                    for j in 1..d {
+                        r2 += x[j] * x[j];
+                    }
+                    lps[k] = -0.5 * (nu + d as f64) * (r2 / nu).ln_1p();
+                }
+                crate::num::logsumexp(&lps)
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let centers = [-8.0_f64, 0.0, 8.0];
+                let mut lps = [0.0_f64; 3];
+                let mut r2s = [0.0_f64; 3];
+                for (k, &c) in centers.iter().enumerate() {
+                    let mut r2 = (x[0] - c).powi(2);
+                    for j in 1..d {
+                        r2 += x[j] * x[j];
+                    }
+                    r2s[k] = r2;
+                    lps[k] = -0.5 * (nu + d as f64) * (r2 / nu).ln_1p();
+                }
+                let m = crate::num::logsumexp(&lps);
+                let ps: [f64; 3] = [(lps[0] - m).exp(), (lps[1] - m).exp(), (lps[2] - m).exp()];
+                g.fill(0.0);
+                for (k, &c) in centers.iter().enumerate() {
+                    let coef = -ps[k] * (nu + d as f64) / (nu + r2s[k]);
+                    g[0] += coef * (x[0] - c);
+                    for j in 1..d {
+                        g[j] += coef * x[j];
+                    }
+                }
+                m
+            },
+        );
+        let mut eye = vec![0.0; d * d];
+        for i in 0..d {
+            eye[i * d + i] = 1.0;
+        }
+        let seeded: Vec<DiscoveredBasin> = [-8.0_f64, 0.0, 8.0]
+            .into_iter()
+            .map(|c| DiscoveredBasin {
+                mode: {
+                    let mut m = vec![0.0; d];
+                    m[0] = c;
+                    m
+                },
+                diag_scale: vec![1.0; d],
+                mode_lp: 0.0,
+                elbo: 0.0,
+                weight: 1.0 / 3.0,
+                hit_count: 5,
+                converged: true,
+                local_chol: Some(eye.clone()),
+            })
+            .collect();
+        let cfg = CascadeRunConfig {
+            max_evals: 0,
+            max_seconds: None,
+            n_chains: 4,
+            draws_per_chain: 400,
+            parallel_chains: false,
+            seed: 4,
+            force_kernel: Some(CascadeKernel::MultiChartBridge),
+            ..CascadeRunConfig::default()
+        };
+        let (out, plan) = run_cascade_with_seeded_basins_and_plan(&target, &cfg, &seeded);
+        assert!(!out.abstained, "abstained: {:?}", out.abstain_reason);
+        assert!(out.diagnostics.heavy_tailed, "must flag heavy_tailed");
+        let plan = plan.expect("plan");
+        let PlanKernel::Bridge { imh_proposal, .. } = plan.kernel else {
+            panic!("expected Bridge kernel");
+        };
+        assert!(
+            imh_proposal.is_some(),
+            "heavy-tailed 3-mode mixture must activate frozen StudentTMixture IMH"
+        );
+        let mut counts = [0_usize; 3];
+        let mut total = 0_usize;
+        for chain in &out.chains {
+            for draw in chain {
+                total += 1;
+                if draw[0] < -4.0 {
+                    counts[0] += 1;
+                } else if draw[0] > 4.0 {
+                    counts[2] += 1;
+                } else {
+                    counts[1] += 1;
+                }
+            }
+        }
+        for (k, &cnt) in counts.iter().enumerate() {
+            let frac = cnt as f64 / total as f64;
+            assert!(
+                (frac - 1.0 / 3.0).abs() < 0.08,
+                "mode {k} fraction {frac:.3} out of balance (counts={counts:?})"
+            );
+        }
     }
 }

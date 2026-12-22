@@ -15,12 +15,15 @@
 //!   fixed-`z` chart jumps (`modeJump_detailed_balance`), within-chart [`RowMhmcSampler`], and
 //!   deterministic even/odd (DEO) adjacent swaps across `0 = beta_0 < ... < beta_M = 1`.
 
+use std::sync::Mutex;
+
 use numenomics_core::rng::{PhaseDomain, Substream};
 
 use crate::cascade::harmonic_window::{RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState};
+use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::error::VNextError;
 use crate::linalg;
-use crate::num::{HALF_LN_2PI, logsumexp};
+use crate::num::{HALF_LN_2PI, lgamma, logsumexp};
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::pathfinder::MultipathReference;
@@ -400,12 +403,253 @@ impl Default for BridgeBuildConfig {
     }
 }
 
+/// Candidate Student-`t` degrees of freedom grid for conservative heavy-tail refitting.
+const NU_GRID: [f64; 11] = [1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 7.0, 10.0, 15.0, 25.0, 50.0];
+
+/// Wilks 95% profile-likelihood ratio cutoff `chi^2_{1, 0.95} / 2`.
+const WILKS_95_HALF: f64 = 1.92;
+
+/// One multivariate Student-`t_nu(center, L L^T)` component.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudentTComponent {
+    /// Center `mu`.
+    pub center: Vec<f64>,
+    /// Lower Cholesky factor `L` (row-major `d x d`).
+    pub chol: Vec<f64>,
+    /// Degrees of freedom `nu > 0`.
+    pub nu: f64,
+    /// Precomputed `lgamma((nu+d)/2) - lgamma(nu/2) - (d/2) ln(nu pi) - sum_i ln L_ii`.
+    norm_const: f64,
+}
+
+impl StudentTComponent {
+    /// Construct a multivariate Student-`t` component.
+    ///
+    /// # Errors
+    /// [`VNextError::InvalidInput`] on invalid shape, non-positive `nu`, or non-positive diagonal.
+    pub fn new(center: Vec<f64>, chol: Vec<f64>, nu: f64) -> Result<Self, VNextError> {
+        let d = center.len();
+        if chol.len() != d * d
+            || !nu.is_finite()
+            || !(nu > 0.0)
+            || center.iter().chain(&chol).any(|v| !v.is_finite())
+        {
+            return Err(VNextError::InvalidInput(
+                "student-t component shape/nu".into(),
+            ));
+        }
+        if (0..d).any(|i| !(chol[i * d + i] > 0.0)) {
+            return Err(VNextError::InvalidInput(
+                "student-t scale diagonal must be > 0".into(),
+            ));
+        }
+        let mut l = chol;
+        for i in 0..d {
+            for j in i + 1..d {
+                l[i * d + j] = 0.0;
+            }
+        }
+        let log_det_l: f64 = (0..d).map(|i| l[i * d + i].ln()).sum();
+        let d_f = d as f64;
+        let norm_const = lgamma(0.5 * (nu + d_f))
+            - lgamma(0.5 * nu)
+            - 0.5 * d_f * (nu * core::f64::consts::PI).ln()
+            - log_det_l;
+        Ok(Self {
+            center,
+            chol: l,
+            nu,
+            norm_const,
+        })
+    }
+
+    /// Log density `log t_nu(x; center, L L^T)`.
+    pub fn log_density(&self, x: &[f64]) -> f64 {
+        let d = self.center.len();
+        let mut u: Vec<f64> = x.iter().zip(&self.center).map(|(a, b)| a - b).collect();
+        linalg::solve_lower(&self.chol, d, &mut u);
+        let r2 = dot(&u, &u);
+        self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p()
+    }
+
+    /// Exact draw `x = center + (L z) / sqrt(chi2(nu) / nu)`.
+    pub fn sample(&self, rng: &mut Substream) -> Vec<f64> {
+        let d = self.center.len();
+        let z = sampling::std_normal_vec(rng, d);
+        let w = sampling::chi2_over_nu(rng, self.nu).max(1e-18);
+        let inv_sqrt_w = w.sqrt().recip();
+        let lz = linalg::mul_lower(&self.chol, d, &z);
+        self.center
+            .iter()
+            .zip(lz)
+            .map(|(c, v)| c + v * inv_sqrt_w)
+            .collect()
+    }
+}
+
+/// Frozen multivariate Student-`t` mixture proposal for exact independence-MH (IMH) moves
+/// lifted onto the augmented `(j, z)` bridge state space.
+///
+/// Using the *conservative* (lower confidence bound) `nu_j` keeps proposal tails at least as
+/// heavy as target tails (`sup pi / g < infinity`), preserving geometric ergodicity while
+/// mixing globally across separated heavy-tailed modes with zero extra gradient evaluations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudentTMixture {
+    components: Vec<StudentTComponent>,
+    log_w: Vec<f64>,
+    weights: Vec<f64>,
+}
+
+impl StudentTMixture {
+    /// Build a normalized Student-`t` mixture proposal.
+    ///
+    /// # Errors
+    /// [`VNextError::InvalidInput`] on empty components, shape mismatch, or invalid weights.
+    pub fn new(components: Vec<StudentTComponent>, weights: &[f64]) -> Result<Self, VNextError> {
+        if components.is_empty() || components.len() != weights.len() {
+            return Err(VNextError::InvalidInput(
+                "student-t mixture needs one weight per component".into(),
+            ));
+        }
+        let d = components[0].center.len();
+        if components.iter().any(|c| c.center.len() != d) {
+            return Err(VNextError::InvalidInput(
+                "student-t mixture dimension".into(),
+            ));
+        }
+        if weights.iter().any(|w| !(*w > 0.0) || !w.is_finite()) {
+            return Err(VNextError::InvalidInput(
+                "student-t mixture weights must be finite and > 0".into(),
+            ));
+        }
+        let max_w = weights.iter().copied().fold(0.0, f64::max);
+        let mut norm_w: Vec<f64> = weights.iter().map(|w| w / max_w).collect();
+        let sum_w: f64 = norm_w.iter().sum();
+        for w in &mut norm_w {
+            *w = (*w / sum_w).max(f64::MIN_POSITIVE);
+        }
+        Ok(Self {
+            components,
+            log_w: norm_w.iter().map(|w| w.ln()).collect(),
+            weights: norm_w,
+        })
+    }
+
+    /// Components of this mixture proposal.
+    pub fn components(&self) -> &[StudentTComponent] {
+        &self.components
+    }
+
+    /// Mixture log density `logsumexp_k (log w_k + log t_{nu_k}(x))`.
+    pub fn log_density(&self, x: &[f64]) -> f64 {
+        let terms: Vec<f64> = self
+            .components
+            .iter()
+            .zip(&self.log_w)
+            .map(|(c, lw)| lw + c.log_density(x))
+            .collect();
+        logsumexp(&terms)
+    }
+
+    /// Exact draw from the mixture.
+    pub fn sample(&self, rng: &mut Substream) -> Vec<f64> {
+        let k = sampling::categorical(rng, &self.weights);
+        self.components[k].sample(rng)
+    }
+}
+
+/// Fit a conservative Student-`t` degrees of freedom `nu_cons` from importance-weighted
+/// squared Mahalanobis radii `(r2_i, lw_i)` for a `d`-dimensional chart.
+///
+/// Returns `(nu_mle, nu_conservative, heavy_tail_flag)`. `nu_conservative` is the smallest
+/// candidate in the 95% Wilks profile-likelihood confidence set using the effective sample
+/// size `n_eff`, ensuring proposal tails remain at least as heavy as target tails.
+fn fit_conservative_nu(r2s: &[f64], lws: &[f64], d: usize) -> (f64, f64, bool) {
+    if r2s.len() < 8 || r2s.len() != lws.len() {
+        return (NU_GRID[0], NU_GRID[0], false);
+    }
+    let finite: Vec<(f64, f64)> = r2s
+        .iter()
+        .zip(lws)
+        .filter(|(r2, lw)| r2.is_finite() && **r2 >= 0.0 && lw.is_finite())
+        .map(|(&r2, &lw)| (r2, lw))
+        .collect();
+    if finite.len() < 8 {
+        return (NU_GRID[0], NU_GRID[0], true);
+    }
+    let lw_max = finite
+        .iter()
+        .map(|(_, lw)| *lw)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let raw_w: Vec<f64> = finite.iter().map(|(_, lw)| (lw - lw_max).exp()).collect();
+    let sum_w: f64 = raw_w.iter().sum::<f64>().max(1e-300);
+    let p: Vec<f64> = raw_w.iter().map(|w| w / sum_w).collect();
+    let sum_p2: f64 = p.iter().map(|pi| pi * pi).sum::<f64>().max(1e-300);
+    let n_eff = (1.0 / sum_p2).max(1.0);
+
+    let d_f = d as f64;
+    let mut lls = [0.0_f64; NU_GRID.len()];
+    let mut best_ll = f64::NEG_INFINITY;
+    let mut best_idx = NU_GRID.len() - 1;
+    for (idx, &nu) in NU_GRID.iter().enumerate() {
+        let c = lgamma(0.5 * (nu + d_f))
+            - lgamma(0.5 * nu)
+            - 0.5 * d_f * (nu * core::f64::consts::PI).ln();
+        let ll: f64 = finite
+            .iter()
+            .zip(&p)
+            .map(|((r2, _), pi)| pi * (c - 0.5 * (nu + d_f) * (r2 / nu).ln_1p()))
+            .sum();
+        lls[idx] = ll;
+        if ll.is_finite() && ll > best_ll {
+            best_ll = ll;
+            best_idx = idx;
+        }
+    }
+    let nu_mle = NU_GRID[best_idx];
+    let mut nu_cons = nu_mle;
+    for (idx, &nu) in NU_GRID.iter().enumerate() {
+        if n_eff * (best_ll - lls[idx]) <= WILKS_95_HALF {
+            nu_cons = nu;
+            break;
+        }
+    }
+
+    // Check log-radius dispersion vs Gaussian chi^2_d baseline (trigamma(d/2) ≈ 2/d for large d).
+    let log_r2s: Vec<(f64, f64)> = finite
+        .iter()
+        .zip(&p)
+        .filter(|((r2, _), _)| *r2 > 1e-12)
+        .map(|((r2, _), &pi)| (r2.ln(), pi))
+        .collect();
+    let high_disp = if log_r2s.len() >= 8 {
+        let wsum: f64 = log_r2s.iter().map(|(_, w)| *w).sum::<f64>().max(1e-300);
+        let mean: f64 = log_r2s.iter().map(|(x, w)| x * w / wsum).sum();
+        let var: f64 = log_r2s
+            .iter()
+            .map(|(x, w)| (x - mean).powi(2) * w / wsum)
+            .sum();
+        let gauss_var = (2.0 / d_f.max(1.0)).max(2.0 / (d_f + 1.0));
+        var.sqrt() > 1.35 * gauss_var.sqrt()
+    } else {
+        false
+    };
+    let heavy = nu_mle <= 15.0 || nu_cons <= 10.0 || high_disp;
+    (nu_mle, nu_cons.clamp(1.5, 30.0), heavy)
+}
+
 /// Multi-chart latent residual bridge over a target (chart `0` is defensive).
 pub struct MultiChartResidualBridge<'t> {
     target: &'t dyn Target,
     charts: Vec<BridgeChart>,
     log_w: Vec<f64>,
     defensive_step_scale: f64,
+    /// Optional frozen conservative-`nu` Student-`t` mixture IMH proposal (active on heavy tails).
+    imh_proposal: Option<StudentTMixture>,
+    /// Fitted conservative Student-`t` degrees of freedom per chart (when measured).
+    chart_nu: Vec<Option<f64>>,
+    /// Whether heavy tails were detected during bridge construction.
+    heavy_tail_detected: bool,
 }
 
 impl core::fmt::Debug for MultiChartResidualBridge<'_> {
@@ -470,11 +714,55 @@ pub struct BridgeRun {
     pub states: Vec<BridgeState>,
 }
 
+/// Cached beta-independent evaluation recorded during a `ChartLatentTarget` gradient call.
+struct ResidualEntry {
+    z: Vec<f64>,
+    x: Vec<f64>,
+    target_lp: f64,
+    log_q: f64,
+    residual: f64,
+    grad_r: Vec<f64>,
+}
+
+/// Internal replica state with bit-identical lazy cache for `(x, lp, log_q, residual, grad_r)`.
+/// Public [`BridgeState`] stays `{ chart, z }` so external callers keep exact compatibility.
+#[derive(Clone)]
+struct CachedState {
+    state: BridgeState,
+    x: Option<Vec<f64>>,
+    target_lp: Option<f64>,
+    log_q: Option<f64>,
+    residual: Option<f64>,
+    grad_r: Option<Vec<f64>>,
+}
+
+impl CachedState {
+    fn from_state(state: BridgeState) -> Self {
+        Self {
+            state,
+            x: None,
+            target_lp: None,
+            log_q: None,
+            residual: None,
+            grad_r: None,
+        }
+    }
+
+    fn clear_cache(&mut self) {
+        self.x = None;
+        self.target_lp = None;
+        self.log_q = None;
+        self.residual = None;
+        self.grad_r = None;
+    }
+}
+
 /// Latent within-chart target `log phi(z) + beta R(T_j z)` (drops constants).
 pub struct ChartLatentTarget<'b, 't> {
     bridge: &'b MultiChartResidualBridge<'t>,
     chart: usize,
     beta: f64,
+    cache: Option<&'b Mutex<Vec<ResidualEntry>>>,
 }
 
 impl core::fmt::Debug for ChartLatentTarget<'_, '_> {
@@ -515,12 +803,24 @@ impl Target for ChartLatentTarget<'_, '_> {
         }
         let chart = &self.bridge.charts[self.chart];
         let x = chart.forward(z);
-        let (r, gx) = self.bridge.residual_grad(&x);
+        let (target_lp, log_q, r, gx) = self.bridge.residual_grad_parts(&x);
         if !r.is_finite() || gx.iter().any(|g| !g.is_finite()) {
             grad.fill(0.0);
             return f64::NEG_INFINITY;
         }
         let gz = chart.jac_t_vec(z, &gx);
+        if let Some(cache) = self.cache
+            && let Ok(mut guard) = cache.lock()
+        {
+            guard.push(ResidualEntry {
+                z: z.to_vec(),
+                x,
+                target_lp,
+                log_q,
+                residual: r,
+                grad_r: gz.clone(),
+            });
+        }
         for ((g, v), gr) in grad.iter_mut().zip(z).zip(gz) {
             *g = -v + self.beta * gr;
         }
@@ -585,17 +885,135 @@ impl<'t> MultiChartResidualBridge<'t> {
         } else {
             1.0
         };
+        let n_charts = charts.len();
         Ok(Self {
             target,
             defensive_step_scale,
             charts,
             log_w: w.iter().map(|v| v.ln()).collect(),
+            imh_proposal: None,
+            chart_nu: vec![None; n_charts],
+            heavy_tail_detected: false,
         })
+    }
+
+    /// Attach a frozen conservative-`nu` Student-`t` mixture IMH proposal.
+    #[must_use]
+    pub fn with_imh(mut self, imh: Option<StudentTMixture>) -> Self {
+        self.imh_proposal = imh;
+        self
+    }
+
+    /// Frozen Student-`t` mixture IMH proposal, if active.
+    pub const fn imh_proposal(&self) -> Option<&StudentTMixture> {
+        self.imh_proposal.as_ref()
+    }
+
+    /// Per-chart conservative Student-`t` degrees of freedom fitted during construction.
+    pub fn chart_nu(&self) -> &[Option<f64>] {
+        &self.chart_nu
+    }
+
+    /// `true` iff heavy tails were detected during chart construction.
+    pub const fn heavy_tail_detected(&self) -> bool {
+        self.heavy_tail_detected
     }
 
     /// Defensive weight floor `1 / (2 (B + 1))` for `B` mode charts.
     pub fn defensive_floor(n_modes: usize) -> f64 {
         1.0 / (2.0 * (n_modes + 1) as f64)
+    }
+
+    /// Build from Cascade v0.6 [`DiscoveredBasin`]s directly, reusing any saved local
+    /// inverse-Hessian Cholesky factor `local_chol` at zero extra target evaluations.
+    ///
+    /// Eliminates redundant `v05::find_basins()` Pathfinder calls and guarantees no
+    /// scout-discovered mode is dropped before bridge construction.
+    ///
+    /// # Errors
+    /// [`VNextError::InvalidInput`] without valid basins; propagates chart construction errors.
+    pub fn from_scout_basins(
+        target: &'t dyn Target,
+        basins: &[DiscoveredBasin],
+        cfg: &BridgeBuildConfig,
+    ) -> Result<Self, VNextError> {
+        let d = target.dim();
+        let valid: Vec<&DiscoveredBasin> = basins
+            .iter()
+            .filter(|b| {
+                b.mode.len() == d
+                    && b.diag_scale.len() == d
+                    && b.mode.iter().all(|v| v.is_finite())
+                    && b.diag_scale.iter().all(|v| v.is_finite() && *v > 0.0)
+            })
+            .collect();
+        if valid.is_empty() {
+            return Err(VNextError::InvalidInput(
+                "from_scout_basins needs at least one valid basin".into(),
+            ));
+        }
+        let elbos: Vec<f64> = valid
+            .iter()
+            .map(|b| if b.elbo.is_finite() { b.elbo } else { 0.0 })
+            .collect();
+        let w_modes = crate::num::normalize_log_weights(&elbos);
+
+        // Reuse saved local Cholesky factors from `scout.rs` when valid; else diagonal.
+        let mode_chols: Vec<Vec<f64>> = valid
+            .iter()
+            .map(|b| {
+                if let Some(ref l) = b.local_chol
+                    && l.len() == d * d
+                    && l.iter().all(|v| v.is_finite())
+                    && (0..d).all(|i| l[i * d + i] > 0.0)
+                {
+                    l.clone()
+                } else {
+                    let mut l = vec![0.0_f64; d * d];
+                    for i in 0..d {
+                        l[i * d + i] = b.diag_scale[i].max(1e-9);
+                    }
+                    l
+                }
+            })
+            .collect();
+
+        // Weighted mixture mean & total covariance across discovered basins.
+        let mut mean = vec![0.0_f64; d];
+        for (b, &w) in valid.iter().zip(&w_modes) {
+            for (m, &v) in mean.iter_mut().zip(&b.mode) {
+                *m += w * v;
+            }
+        }
+        let mut cov = vec![0.0_f64; d * d];
+        for ((b, l), &w) in valid.iter().zip(&mode_chols).zip(&w_modes) {
+            for i in 0..d {
+                let di = b.mode[i] - mean[i];
+                for j in 0..d {
+                    let dj = b.mode[j] - mean[j];
+                    let mut c_ij = 0.0_f64;
+                    let k_end = i.min(j);
+                    for k in 0..=k_end {
+                        c_ij += l[i * d + k] * l[j * d + k];
+                    }
+                    cov[i * d + j] += w * (c_ij + di * dj);
+                }
+            }
+        }
+        for v in &mut cov {
+            *v *= cfg.defensive_inflation;
+        }
+        for i in 0..d {
+            cov[i * d + i] += 1e-9;
+        }
+        linalg::cholesky(&mut cov, d)?;
+
+        let mode_specs: Vec<(Vec<f64>, Vec<f64>)> = valid
+            .iter()
+            .zip(mode_chols)
+            .map(|(b, l)| (b.mode.clone(), l))
+            .collect();
+        Self::build_with_tail_refit(target, mean, cov, &mode_specs, &w_modes, cfg)
     }
 
     /// Build from multi-path Pathfinder basins: one mode chart per basin (its Gaussian, with a
@@ -626,41 +1044,113 @@ impl<'t> MultiChartResidualBridge<'t> {
             cov[i * d + i] += 1e-9;
         }
         linalg::cholesky(&mut cov, d)?;
+        let mode_specs: Vec<(Vec<f64>, Vec<f64>)> = reference
+            .basins
+            .iter()
+            .map(|b| (b.q.mean.clone(), b.q.chol.clone()))
+            .collect();
+        Self::build_with_tail_refit(target, mean, cov, &mode_specs, &w_modes, cfg)
+    }
+
+    /// Shared builder with HZ-PSIS tail check and conservative Student-`t` `nu` refitting.
+    fn build_with_tail_refit(
+        target: &'t dyn Target,
+        def_mean: Vec<f64>,
+        def_chol: Vec<f64>,
+        mode_specs: &[(Vec<f64>, Vec<f64>)],
+        w_modes: &[f64],
+        cfg: &BridgeBuildConfig,
+    ) -> Result<Self, VNextError> {
+        let d = target.dim();
         let typical = (d as f64).sqrt();
         let mut charts = vec![BridgeChart::new(
-            mean,
-            cov,
+            def_mean.clone(),
+            def_chol.clone(),
             Some(RadialF2::new(typical, 0.5)),
         )?];
-        for (k, b) in reference.basins.iter().enumerate() {
-            let plain = BridgeChart::new(b.q.mean.clone(), b.q.chol.clone(), None)?;
+        let mut chart_nu: Vec<Option<f64>> = vec![None];
+        let mut any_heavy = false;
+        let mut mode_nus: Vec<f64> = Vec::with_capacity(mode_specs.len());
+
+        for (k, (m, chol)) in mode_specs.iter().enumerate() {
+            let plain = BridgeChart::new(m.clone(), chol.clone(), None)?;
             let mut rng =
                 sampling::stream(cfg.seed, PhaseDomain::Pilot, k as u64, StreamTag::Fit, 0);
-            let lw: Vec<f64> = (0..cfg.psis_draws)
-                .map(|_| {
-                    let z = sampling::std_normal_vec(&mut rng, d);
-                    let x = plain.forward(&z);
-                    target.log_density(&x) - plain.log_q(&x)
-                })
-                .collect();
+            let mut lw = Vec::with_capacity(cfg.psis_draws);
+            let mut r2s = Vec::with_capacity(cfg.psis_draws);
+            for _ in 0..cfg.psis_draws {
+                let z = sampling::std_normal_vec(&mut rng, d);
+                let r2 = dot(&z, &z);
+                let x = plain.forward(&z);
+                lw.push(target.log_density(&x) - plain.log_q(&x));
+                r2s.push(r2);
+            }
             let k_hat = numenomics_diag::psis::compute_hz_psis(
                 &lw,
                 numenomics_diag::psis::TiedWeightsPolicy::Undefined,
             )
             .k_hat
             .unwrap_or(f64::INFINITY);
-            let radial =
-                (k_hat > 0.35).then(|| RadialF2::new(typical, (k_hat - 0.4).clamp(0.1, 1.0)));
-            charts.push(BridgeChart::new(
-                b.q.mean.clone(),
-                b.q.chol.clone(),
-                radial,
-            )?);
+            let (_nu_mle, mut nu_cons, heavy_chart) = fit_conservative_nu(&r2s, &lw, d);
+            // Gaussian draws undersample polynomial tails; when HZ-PSIS k_hat > 0.35,
+            // conservatively cap `nu_cons` via the Pareto tail index bound `~2 / k_hat`.
+            if k_hat > 0.35 {
+                let khat_cap = if k_hat.is_finite() {
+                    (2.0 / k_hat.max(0.4)).clamp(1.5, 5.0)
+                } else {
+                    2.0
+                };
+                nu_cons = nu_cons.min(khat_cap);
+            }
+            let is_heavy = k_hat > 0.35 || heavy_chart;
+            any_heavy |= is_heavy;
+            chart_nu.push(Some(nu_cons));
+            mode_nus.push(nu_cons);
+            let radial = is_heavy.then(|| {
+                let rate = if k_hat.is_finite() {
+                    (k_hat - 0.4).clamp(0.15, 1.0)
+                } else {
+                    0.5
+                };
+                RadialF2::new(typical, rate)
+            });
+            charts.push(BridgeChart::new(m.clone(), chol.clone(), radial)?);
         }
-        let floor = Self::defensive_floor(reference.basins.len());
+
+        let floor = Self::defensive_floor(mode_specs.len());
         let mut weights = vec![floor];
         weights.extend(w_modes.iter().map(|w| (w * (1.0 - floor)).max(1e-300)));
-        Self::new(target, charts, &weights)
+
+        let mut bridge = Self::new(target, charts, &weights)?;
+        let min_nu = mode_nus.iter().copied().fold(30.0_f64, f64::min);
+        chart_nu[0] = Some(min_nu.min(if any_heavy { 3.0 } else { min_nu }));
+        bridge.chart_nu = chart_nu;
+        bridge.heavy_tail_detected = any_heavy;
+
+        // When heavy tails are detected, freeze a conservative-`nu` Student-`t` mixture IMH
+        // proposal matching the bridge charts (zero extra gradient evaluations).
+        if any_heavy {
+            let mut comps = Vec::with_capacity(mode_specs.len() + 1);
+            let def_nu = min_nu.clamp(1.5, 3.0);
+            if let Ok(dc) = StudentTComponent::new(def_mean, def_chol, def_nu) {
+                comps.push(dc);
+                let mut ok = true;
+                for ((m, chol), &nu) in mode_specs.iter().zip(&mode_nus) {
+                    if let Ok(mc) =
+                        StudentTComponent::new(m.clone(), chol.clone(), nu.clamp(1.5, 30.0))
+                    {
+                        comps.push(mc);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && let Ok(mix) = StudentTMixture::new(comps, &bridge.weights()) {
+                    bridge.imh_proposal = Some(mix);
+                }
+            }
+        }
+        Ok(bridge)
     }
 
     /// Dimension.
@@ -726,18 +1216,34 @@ impl<'t> MultiChartResidualBridge<'t> {
         lp - self.log_q(x)
     }
 
-    /// `(R(x), grad R(x))`.
-    pub fn residual_grad(&self, x: &[f64]) -> (f64, Vec<f64>) {
+    /// `(target_lp, log_q, R(x), grad R(x))`.
+    fn residual_grad_parts(&self, x: &[f64]) -> (f64, f64, f64, Vec<f64>) {
         let mut g = vec![0.0; x.len()];
         let lp = self.target.log_density_grad(x, &mut g);
         if !lp.is_finite() {
-            return (f64::NEG_INFINITY, g);
+            return (lp, f64::NAN, f64::NEG_INFINITY, g);
         }
         let (lq, gq) = self.log_q_grad(x);
         for (a, b) in g.iter_mut().zip(gq) {
             *a -= b;
         }
-        (lp - lq, g)
+        (lp, lq, lp - lq, g)
+    }
+
+    /// `(target_lp, log_q, R(x))` without gradient.
+    fn residual_parts(&self, x: &[f64]) -> (f64, f64, f64) {
+        let lp = self.target.log_density(x);
+        if !lp.is_finite() {
+            return (lp, f64::NAN, f64::NEG_INFINITY);
+        }
+        let lq = self.log_q(x);
+        (lp, lq, lp - lq)
+    }
+
+    /// `(R(x), grad R(x))`.
+    pub fn residual_grad(&self, x: &[f64]) -> (f64, Vec<f64>) {
+        let (_, _, r, g) = self.residual_grad_parts(x);
+        (r, g)
     }
 
     /// Unnormalized `ln Pi_beta(j, z) = ln w_j + log phi(z) + beta R(T_j z)` (constants dropped).
@@ -812,6 +1318,152 @@ impl<'t> MultiChartResidualBridge<'t> {
         }
     }
 
+    /// Cached fixed-`z` chart-jump move: reuses `cs.residual` when available and transfers
+    /// `(x, target_lp, log_q, residual)` onto `cs` if accepted. Bit-identical to
+    /// [`Self::chart_jump_fixed_z`].
+    fn chart_jump_fixed_z_cached(
+        &self,
+        cs: &mut CachedState,
+        beta: f64,
+        rng: &mut Substream,
+    ) -> bool {
+        let n = self.charts.len();
+        if n < 2 {
+            return false;
+        }
+        let mut k = ((rng.uniform_f64() * (n - 1) as f64) as usize).min(n - 2);
+        if k >= cs.state.chart {
+            k += 1;
+        }
+        let cur = if beta == 0.0 {
+            self.log_w[cs.state.chart]
+        } else {
+            let r = if let Some(rc) = cs.residual {
+                rc
+            } else {
+                let x = self.charts[cs.state.chart].forward(&cs.state.z);
+                let (lp, lq, rc) = self.residual_parts(&x);
+                cs.x = Some(x);
+                cs.target_lp = Some(lp);
+                cs.log_q = Some(lq);
+                cs.residual = Some(rc);
+                rc
+            };
+            if r.is_finite() {
+                self.log_w[cs.state.chart] + beta * r
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
+        let (prop, prop_cache) = if beta == 0.0 {
+            (self.log_w[k], None)
+        } else {
+            let x_p = self.charts[k].forward(&cs.state.z);
+            let (lp_p, lq_p, r_p) = self.residual_parts(&x_p);
+            let score = if r_p.is_finite() {
+                self.log_w[k] + beta * r_p
+            } else {
+                f64::NEG_INFINITY
+            };
+            (score, Some((x_p, lp_p, lq_p, r_p)))
+        };
+        let log_alpha = prop - cur;
+        let accept = if cur == f64::NEG_INFINITY {
+            prop > f64::NEG_INFINITY
+        } else {
+            log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha
+        };
+        if accept {
+            cs.state.chart = k;
+            cs.grad_r = None;
+            if let Some((x_p, lp_p, lq_p, r_p)) = prop_cache {
+                cs.x = Some(x_p);
+                cs.target_lp = Some(lp_p);
+                cs.log_q = Some(lq_p);
+                cs.residual = Some(r_p);
+            } else {
+                cs.clear_cache();
+            }
+        }
+        accept
+    }
+
+    /// Exact independence Metropolis–Hastings (IMH) move from the frozen `StudentTMixture`
+    /// proposal `imh`, lifted onto the augmented `(j, z)` bridge state space with exact
+    /// detailed balance for `Pi_beta(j, z) ∝ w_j phi(z) exp(beta R(T_j z))`.
+    fn imh_student_t_cached(
+        &self,
+        cs: &mut CachedState,
+        beta: f64,
+        imh: &StudentTMixture,
+        rng: &mut Substream,
+    ) -> bool {
+        if beta == 0.0 {
+            return false;
+        }
+        // Ensure current `(x, target_lp, log_q)` are cached (0 evals when already warm).
+        if cs.x.is_none() || cs.target_lp.is_none() || cs.log_q.is_none() {
+            let x = self.charts[cs.state.chart].forward(&cs.state.z);
+            let (lp, lq, r) = self.residual_parts(&x);
+            cs.x = Some(x);
+            cs.target_lp = Some(lp);
+            cs.log_q = Some(lq);
+            cs.residual = Some(r);
+        }
+        let x_cur = cs.x.as_ref().expect("just cached");
+        let lp_cur = cs.target_lp.expect("just cached");
+        let lq_cur = cs.log_q.expect("just cached");
+        let lg_cur = imh.log_density(x_cur);
+
+        let x_prop = imh.sample(rng);
+        let lp_prop = self.target.log_density(&x_prop);
+        if !lp_prop.is_finite() {
+            return false;
+        }
+        let terms: Vec<f64> = self
+            .charts
+            .iter()
+            .zip(&self.log_w)
+            .map(|(c, lw)| lw + c.log_q(&x_prop))
+            .collect();
+        let lq_prop = logsumexp(&terms);
+        let lg_prop = imh.log_density(&x_prop);
+        let score = |lp: f64, lq: f64, lg: f64| -> f64 {
+            if !lp.is_finite() || !lg.is_finite() {
+                f64::NEG_INFINITY
+            } else if beta == 1.0 {
+                lp - lg
+            } else if lq.is_finite() {
+                beta * lp + (1.0 - beta) * lq - lg
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
+        let cur_s = score(lp_cur, lq_cur, lg_cur);
+        let prop_s = score(lp_prop, lq_prop, lg_prop);
+        let accept = if cur_s == f64::NEG_INFINITY {
+            prop_s > f64::NEG_INFINITY
+        } else {
+            let log_alpha = prop_s - cur_s;
+            log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha
+        };
+        if accept {
+            let probs = crate::num::normalize_log_weights(&terms);
+            let j_prop = sampling::categorical(rng, &probs);
+            let z_prop = self.charts[j_prop].inverse(&x_prop);
+            cs.state = BridgeState {
+                chart: j_prop,
+                z: z_prop,
+            };
+            cs.x = Some(x_prop);
+            cs.target_lp = Some(lp_prop);
+            cs.log_q = Some(lq_prop);
+            cs.residual = Some(lp_prop - lq_prop);
+            cs.grad_r = None;
+        }
+        accept
+    }
+
     /// Within-chart `ROW-MHMC` transitions targeting `phi(z) exp(beta R(T_j z))`.
     ///
     /// # Errors
@@ -840,6 +1492,7 @@ impl<'t> MultiChartResidualBridge<'t> {
             bridge: self,
             chart: state.chart,
             beta,
+            cache: None,
         };
         // Fixed for the whole reversible transition, independent of z and p.
         let mut row = row.clone();
@@ -856,6 +1509,76 @@ impl<'t> MultiChartResidualBridge<'t> {
             moved += usize::from(tr.selected != tr.origin);
         }
         state.z = rs.q;
+        Ok((moved, n_steps))
+    }
+
+    /// Cached, bit-identical within-chart `ROW-MHMC` transition: reconstructs the entry
+    /// `RowState` from `(residual, grad_r)` when available (saving 1 full gradient eval per
+    /// replica per round, even across DEO temperature swaps) and updates the exact cache from
+    /// the trajectory endpoint.
+    fn within_chart_cached(
+        &self,
+        cs: &mut CachedState,
+        beta: f64,
+        row: &RowMhmcConfig,
+        n_steps: usize,
+        rng: &mut Substream,
+    ) -> Result<(usize, usize), VNextError> {
+        let cache = Mutex::new(Vec::new());
+        let latent = ChartLatentTarget {
+            bridge: self,
+            chart: cs.state.chart,
+            beta,
+            cache: Some(&cache),
+        };
+        let mut row = row.clone();
+        if cs.state.chart == 0 && beta > 0.25 {
+            row.step_size *= self.defensive_step_scale;
+        }
+        let sampler = RowMhmcSampler::new(&latent, row, RowIntegrator::Leapfrog)?;
+        let mut rs = if beta > 0.0
+            && let (Some(r), Some(grad_r)) = (cs.residual, cs.grad_r.as_ref())
+            && r.is_finite()
+            && grad_r.iter().all(|g| g.is_finite())
+        {
+            let base = -0.5 * dot(&cs.state.z, &cs.state.z);
+            let grad: Vec<f64> = cs
+                .state
+                .z
+                .iter()
+                .zip(grad_r)
+                .map(|(v, gr)| -v + beta * gr)
+                .collect();
+            RowState {
+                q: cs.state.z.clone(),
+                lp: base + beta * r,
+                grad,
+            }
+        } else {
+            let Some(rs) = RowState::new(&latent, cs.state.z.clone()) else {
+                return Ok((0, 0));
+            };
+            rs
+        };
+        let mut moved = 0;
+        for _ in 0..n_steps {
+            let tr = sampler.transition(&mut rs, rng);
+            moved += usize::from(tr.selected != tr.origin);
+        }
+        cs.state.z = rs.q;
+        if let Ok(entries) = cache.into_inner() {
+            if let Some(hit) = entries.into_iter().rev().find(|e| e.z == cs.state.z) {
+                cs.x = Some(hit.x);
+                cs.target_lp = Some(hit.target_lp);
+                cs.log_q = Some(hit.log_q);
+                cs.residual = Some(hit.residual);
+                cs.grad_r = Some(hit.grad_r);
+            } else if moved > 0 {
+                cs.clear_cache();
+            }
+        } else if moved > 0 {
+            cs.clear_cache();
+        }
         Ok((moved, n_steps))
     }
 
@@ -876,6 +1599,9 @@ impl<'t> MultiChartResidualBridge<'t> {
     }
 
     /// Cancellation-aware DEO parallel tempering starting at swap parity `start_parity & 1`.
+    ///
+    /// Uses bit-identical lazy caching of `(x, target_lp, log_q, residual, grad_r)` across
+    /// chart jumps, within-chart `ROW-MHMC` transitions, and DEO temperature swaps.
     ///
     /// Retains every round that completed cleanly before `should_stop()` triggered, discarding
     /// any partially executed in-flight round when `should_stop()` latches mid-round.
@@ -911,7 +1637,8 @@ impl<'t> MultiChartResidualBridge<'t> {
                 "one valid initial state per temperature".into(),
             ));
         }
-        let mut states = init.to_vec();
+        let mut states: Vec<CachedState> =
+            init.iter().cloned().map(CachedState::from_state).collect();
         let mut swap_acc = vec![0_usize; m - 1];
         let mut swap_try = vec![0_usize; m - 1];
         let (mut jump_acc, mut jump_try) = (0_usize, 0_usize);
@@ -939,7 +1666,7 @@ impl<'t> MultiChartResidualBridge<'t> {
             let mut r_cold_moves = 0_usize;
             let mut r_cold_steps = 0_usize;
             let mut aborted = false;
-            for (i, st) in round_states.iter_mut().enumerate() {
+            for (i, cs) in round_states.iter_mut().enumerate() {
                 let mut rng = sampling::stream(
                     seed,
                     PhaseDomain::Production,
@@ -948,19 +1675,33 @@ impl<'t> MultiChartResidualBridge<'t> {
                     round as u64,
                 );
                 if betas[i] == 0.0 {
-                    *st = self.exact_reference_draw(&mut rng);
+                    cs.state = self.exact_reference_draw(&mut rng);
+                    cs.clear_cache();
                     continue;
                 }
                 for _ in 0..cfg.n_jumps {
                     r_jump_try += 1;
-                    r_jump_acc += usize::from(self.chart_jump_fixed_z(st, betas[i], &mut rng));
+                    r_jump_acc +=
+                        usize::from(self.chart_jump_fixed_z_cached(cs, betas[i], &mut rng));
+                }
+                if let Some(ref imh) = self.imh_proposal {
+                    let mut imh_rng = sampling::stream(
+                        seed,
+                        PhaseDomain::Production,
+                        i as u64,
+                        StreamTag::Proposal,
+                        round as u64,
+                    );
+                    r_jump_try += 1;
+                    r_jump_acc +=
+                        usize::from(self.imh_student_t_cached(cs, betas[i], imh, &mut imh_rng));
                 }
                 if poll_stop() {
                     aborted = true;
                     break;
                 }
                 let (moved, steps) =
-                    self.within_chart_counted(st, betas[i], &cfg.row, cfg.n_within, &mut rng)?;
+                    self.within_chart_cached(cs, betas[i], &cfg.row, cfg.n_within, &mut rng)?;
                 if poll_stop() {
                     aborted = true;
                     break;
@@ -988,8 +1729,28 @@ impl<'t> MultiChartResidualBridge<'t> {
             let mut i = (start_parity + round) % 2;
             while i + 1 < m {
                 let (b0, b1) = (betas[i], betas[i + 1]);
-                let r0 = self.residual(&self.position(&round_states[i]));
-                let r1 = self.residual(&self.position(&round_states[i + 1]));
+                let r0 = if let Some(rc) = round_states[i].residual {
+                    rc
+                } else {
+                    let x = self.position(&round_states[i].state);
+                    let (lp, lq, rc) = self.residual_parts(&x);
+                    round_states[i].x = Some(x);
+                    round_states[i].target_lp = Some(lp);
+                    round_states[i].log_q = Some(lq);
+                    round_states[i].residual = Some(rc);
+                    rc
+                };
+                let r1 = if let Some(rc) = round_states[i + 1].residual {
+                    rc
+                } else {
+                    let x = self.position(&round_states[i + 1].state);
+                    let (lp, lq, rc) = self.residual_parts(&x);
+                    round_states[i + 1].x = Some(x);
+                    round_states[i + 1].target_lp = Some(lp);
+                    round_states[i + 1].log_q = Some(lq);
+                    round_states[i + 1].residual = Some(rc);
+                    rc
+                };
                 if poll_stop() {
                     aborted = true;
                     break;
@@ -1023,6 +1784,107 @@ impl<'t> MultiChartResidualBridge<'t> {
             for j in 0..(m - 1) {
                 swap_acc[j] += r_swap_acc[j];
                 swap_try[j] += r_swap_try[j];
+            }
+            let cold = &states[m - 1];
+            let cold_x = cold.x.clone().unwrap_or_else(|| self.position(&cold.state));
+            draws.push(cold_x);
+            charts.push(cold.state.chart);
+        }
+        let within_move = within_moves as f64 / within_steps.max(1) as f64;
+        Ok(BridgeRun {
+            draws,
+            charts,
+            swap_accept: swap_acc
+                .iter()
+                .zip(&swap_try)
+                .map(|(a, t)| if *t > 0 { *a as f64 / *t as f64 } else { 0.0 })
+                .collect(),
+            jump_accept: if jump_try > 0 {
+                jump_acc as f64 / jump_try as f64
+            } else {
+                0.0
+            },
+            within_move,
+            cold_within_move: if cold_steps > 0 {
+                cold_moves as f64 / cold_steps as f64
+            } else {
+                within_move
+            },
+            states: states.into_iter().map(|cs| cs.state).collect(),
+        })
+    }
+
+    /// Reference uncached DEO runner (used to verify bit-equivalence with [`Self::run_deo_until`]).
+    #[cfg(test)]
+    fn run_deo_until_uncached(
+        &self,
+        init: &[BridgeState],
+        cfg: &BridgeRunConfig,
+        n_rounds: usize,
+        start_parity: usize,
+        seed: u64,
+    ) -> Result<BridgeRun, VNextError> {
+        let betas = &cfg.betas;
+        let m = betas.len();
+        let mut states = init.to_vec();
+        let mut swap_acc = vec![0_usize; m - 1];
+        let mut swap_try = vec![0_usize; m - 1];
+        let (mut jump_acc, mut jump_try) = (0_usize, 0_usize);
+        let (mut cold_moves, mut cold_steps) = (0_usize, 0_usize);
+        let (mut within_moves, mut within_steps) = (0_usize, 0_usize);
+        let mut draws = Vec::with_capacity(n_rounds);
+        let mut charts = Vec::with_capacity(n_rounds);
+        for round in 0..n_rounds {
+            for (i, st) in states.iter_mut().enumerate() {
+                let mut rng = sampling::stream(
+                    seed,
+                    PhaseDomain::Production,
+                    i as u64,
+                    StreamTag::Island,
+                    round as u64,
+                );
+                if betas[i] == 0.0 {
+                    *st = self.exact_reference_draw(&mut rng);
+                    continue;
+                }
+                for _ in 0..cfg.n_jumps {
+                    jump_try += 1;
+                    jump_acc += usize::from(self.chart_jump_fixed_z(st, betas[i], &mut rng));
+                }
+                let (moved, steps) =
+                    self.within_chart_counted(st, betas[i], &cfg.row, cfg.n_within, &mut rng)?;
+                within_moves += moved;
+                within_steps += steps;
+                if i == m - 1 {
+                    cold_moves += moved;
+                    cold_steps += steps;
+                }
+            }
+            let mut rng = sampling::stream(
+                seed,
+                PhaseDomain::Production,
+                m as u64,
+                StreamTag::Resample,
+                round as u64,
+            );
+            let mut i = (start_parity + round) % 2;
+            while i + 1 < m {
+                let (b0, b1) = (betas[i], betas[i + 1]);
+                let r0 = self.residual(&self.position(&states[i]));
+                let r1 = self.residual(&self.position(&states[i + 1]));
+                swap_try[i] += 1;
+                let log_alpha = if r0.is_finite() && r1.is_finite() {
+                    (b1 - b0) * (r0 - r1)
+                } else if r0.is_finite() {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                };
+                if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
+                    states.swap(i, i + 1);
+                    swap_acc[i] += 1;
+                }
+                i += 2;
             }
             let cold = &states[m - 1];
             draws.push(self.position(cold));
@@ -1077,4 +1939,203 @@ pub(super) fn basin_moments(
         }
     }
     (mean, cov)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::cascade::harmonic_window::WindowOrigin;
+    use crate::target::FnTarget;
+
+    #[test]
+    fn cached_deo_is_bit_identical_to_uncached_and_saves_evals() {
+        let evals_cached = AtomicUsize::new(0);
+        let evals_uncached = AtomicUsize::new(0);
+        let t_lp_c = |x: &[f64]| {
+            evals_cached.fetch_add(1, Ordering::Relaxed);
+            let a = -0.5 * ((x[0] + 3.0).powi(2) + x[1] * x[1]);
+            let b = -0.5 * ((x[0] - 3.0).powi(2) + x[1] * x[1]);
+            logsumexp(&[a, b])
+        };
+        let t_g_c = |x: &[f64], g: &mut [f64]| {
+            evals_cached.fetch_add(1, Ordering::Relaxed);
+            let a = -0.5 * ((x[0] + 3.0).powi(2) + x[1] * x[1]);
+            let b = -0.5 * ((x[0] - 3.0).powi(2) + x[1] * x[1]);
+            let m = logsumexp(&[a, b]);
+            let (pa, pb) = ((a - m).exp(), (b - m).exp());
+            g[0] = -pa * (x[0] + 3.0) - pb * (x[0] - 3.0);
+            g[1] = -x[1];
+            m
+        };
+        let t_lp_u = |x: &[f64]| {
+            evals_uncached.fetch_add(1, Ordering::Relaxed);
+            let a = -0.5 * ((x[0] + 3.0).powi(2) + x[1] * x[1]);
+            let b = -0.5 * ((x[0] - 3.0).powi(2) + x[1] * x[1]);
+            logsumexp(&[a, b])
+        };
+        let t_g_u = |x: &[f64], g: &mut [f64]| {
+            evals_uncached.fetch_add(1, Ordering::Relaxed);
+            let a = -0.5 * ((x[0] + 3.0).powi(2) + x[1] * x[1]);
+            let b = -0.5 * ((x[0] - 3.0).powi(2) + x[1] * x[1]);
+            let m = logsumexp(&[a, b]);
+            let (pa, pb) = ((a - m).exp(), (b - m).exp());
+            g[0] = -pa * (x[0] + 3.0) - pb * (x[0] - 3.0);
+            g[1] = -x[1];
+            m
+        };
+        let tc = FnTarget::new(2, t_lp_c, t_g_c);
+        let tu = FnTarget::new(2, t_lp_u, t_g_u);
+        let charts = vec![
+            BridgeChart::diagonal(vec![0.0, 0.0], &[4.0, 2.0], None).unwrap(),
+            BridgeChart::diagonal(vec![-3.0, 0.0], &[1.0, 1.0], None).unwrap(),
+            BridgeChart::diagonal(vec![3.0, 0.0], &[1.0, 1.0], None).unwrap(),
+        ];
+        let bc = MultiChartResidualBridge::new(&tc, charts.clone(), &[0.2, 0.4, 0.4]).unwrap();
+        let bu = MultiChartResidualBridge::new(&tu, charts, &[0.2, 0.4, 0.4]).unwrap();
+        let cfg = BridgeRunConfig {
+            betas: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+            row: RowMhmcConfig {
+                window_len: 4,
+                step_size: 0.45,
+                step_jitter: 0.3,
+                eta: 0.5,
+                origin: WindowOrigin::Uniform,
+            },
+            n_within: 2,
+            n_jumps: 2,
+        };
+        let init: Vec<BridgeState> = cfg
+            .betas
+            .iter()
+            .map(|_| BridgeState {
+                chart: 1,
+                z: vec![0.1, -0.2],
+            })
+            .collect();
+        let rc = bc
+            .run_deo_until(&init, &cfg, 40, 0, 12345, || false)
+            .unwrap();
+        let ru = bu
+            .run_deo_until_uncached(&init, &cfg, 40, 0, 12345)
+            .unwrap();
+        assert_eq!(rc, ru, "cached DEO must be bit-identical to uncached DEO");
+        let ec = evals_cached.load(Ordering::Relaxed);
+        let eu = evals_uncached.load(Ordering::Relaxed);
+        assert!(
+            ec < eu,
+            "cached DEO must use fewer evals than uncached ({ec} vs {eu})"
+        );
+    }
+
+    #[test]
+    fn from_scout_basins_reuses_chol_and_fits_conservative_student_t_imh() {
+        let nu_true = 3.0_f64;
+        let d = 4_usize;
+        let t = FnTarget::new(
+            d,
+            move |x: &[f64]| {
+                let c1 = [-4.0, 0.0, 0.0, 0.0];
+                let c2 = [4.0, 0.0, 0.0, 0.0];
+                let lt = |c: &[f64]| {
+                    let r2: f64 = x.iter().zip(c).map(|(a, b)| (a - b).powi(2)).sum();
+                    -0.5 * (nu_true + d as f64) * (r2 / nu_true).ln_1p()
+                };
+                logsumexp(&[lt(&c1), lt(&c2)])
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let c1 = [-4.0, 0.0, 0.0, 0.0];
+                let c2 = [4.0, 0.0, 0.0, 0.0];
+                let lt = |c: &[f64]| {
+                    let r2: f64 = x.iter().zip(c).map(|(a, b)| (a - b).powi(2)).sum();
+                    -0.5 * (nu_true + d as f64) * (r2 / nu_true).ln_1p()
+                };
+                let (l1, l2) = (lt(&c1), lt(&c2));
+                let m = logsumexp(&[l1, l2]);
+                let (p1, p2) = ((l1 - m).exp(), (l2 - m).exp());
+                let r2_1: f64 = x.iter().zip(&c1).map(|(a, b)| (a - b).powi(2)).sum();
+                let r2_2: f64 = x.iter().zip(&c2).map(|(a, b)| (a - b).powi(2)).sum();
+                for j in 0..d {
+                    g[j] = -p1 * (nu_true + d as f64) * (x[j] - c1[j]) / (nu_true + r2_1)
+                        - p2 * (nu_true + d as f64) * (x[j] - c2[j]) / (nu_true + r2_2);
+                }
+                m
+            },
+        );
+        let mut eye = vec![0.0; d * d];
+        for i in 0..d {
+            eye[i * d + i] = 1.0;
+        }
+        let basins = vec![
+            DiscoveredBasin {
+                mode: vec![-4.0, 0.0, 0.0, 0.0],
+                diag_scale: vec![1.0; d],
+                mode_lp: 0.0,
+                elbo: 0.0,
+                weight: 0.5,
+                hit_count: 5,
+                converged: true,
+                local_chol: Some(eye.clone()),
+            },
+            DiscoveredBasin {
+                mode: vec![4.0, 0.0, 0.0, 0.0],
+                diag_scale: vec![1.0; d],
+                mode_lp: 0.0,
+                elbo: 0.0,
+                weight: 0.5,
+                hit_count: 5,
+                converged: true,
+                local_chol: Some(eye),
+            },
+        ];
+        let bridge =
+            MultiChartResidualBridge::from_scout_basins(&t, &basins, &BridgeBuildConfig::default())
+                .expect("build from scout basins");
+        assert_eq!(bridge.charts().len(), 3);
+        assert!(
+            bridge.heavy_tail_detected(),
+            "must detect heavy-tailed Student-t"
+        );
+        let imh = bridge
+            .imh_proposal()
+            .expect("must activate StudentTMixture IMH");
+        assert!(
+            bridge
+                .chart_nu()
+                .iter()
+                .all(|nu| nu.is_some_and(|v| v <= 5.0)),
+            "expected conservative nu <= 5, got {:?}",
+            bridge.chart_nu()
+        );
+        assert_eq!(imh.components().len(), 3);
+        // Verify exact detailed balance by running DEO from a cold start at mode 1.
+        let cfg = BridgeRunConfig {
+            betas: vec![0.0, 0.5, 1.0],
+            row: RowMhmcConfig {
+                window_len: 4,
+                step_size: 0.4,
+                step_jitter: 0.3,
+                eta: 0.5,
+                origin: WindowOrigin::Uniform,
+            },
+            n_within: 1,
+            n_jumps: 1,
+        };
+        let init: Vec<BridgeState> = cfg
+            .betas
+            .iter()
+            .map(|_| BridgeState {
+                chart: 1,
+                z: vec![0.0; d],
+            })
+            .collect();
+        let run = bridge.run_deo(&init, &cfg, 400, 77).expect("deo with imh");
+        let right = run.draws[50..].iter().filter(|x| x[0] > 0.0).count() as f64
+            / (run.draws.len() - 50) as f64;
+        assert!(
+            (right - 0.5).abs() < 0.12,
+            "heavy-tailed bimodal IMH bridge should balance modes ~0.5, got {right}"
+        );
+    }
 }

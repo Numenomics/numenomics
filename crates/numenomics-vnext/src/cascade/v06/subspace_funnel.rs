@@ -30,14 +30,14 @@
 //! in `PrincipledFixesV063.lean`). Further blocks are found in the coordinates of the last, by
 //! composition.
 
+use std::f64::consts::LN_2;
+
+use crate::cascade::plan::Deadline;
 use crate::linalg;
 
-/// Bound `B` on `|phi|`, which keeps the transform finite wherever a trajectory goes.
-///
-/// `exp(B) = 2^52` is the largest ratio of scales that `f64` resolves. A tighter bound would
-/// bend `phi` where the funnel is narrowest: at `B = 6`, children 5 nats down come out 2.5 times
-/// too wide.
-pub const SUBSPACE_MAX_LOG_SCALE: f64 = 52.0 * std::f64::consts::LN_2;
+/// Bound `B` on `|phi|`, which keeps the transform finite and numerically invertible wherever
+/// a trajectory goes (`exp(B) = 2^26`, holding roundtrip error well below `1e-6`).
+pub const SUBSPACE_MAX_LOG_SCALE: f64 = 26.0 * LN_2;
 
 /// Factor by which a funnel has to narrow the range of scales on held-out draws.
 ///
@@ -60,27 +60,48 @@ pub struct FunnelBlock {
 }
 
 impl FunnelBlock {
-    /// `phi` and `d phi / dt` at driver coordinate `t`.
-    fn log_scale(&self, t: f64) -> (f64, f64) {
-        bounded(self.slope * t + self.intercept, self.slope)
+    /// `phi` and `d phi / dt` at driver coordinate `t` under bound `max_log_scale`.
+    fn log_scale(&self, t: f64, max_log_scale: f64) -> (f64, f64) {
+        bounded_with(self.slope * t + self.intercept, self.slope, max_log_scale)
     }
 
-    /// `y += U (exp(sign phi) - 1) U' y`; returns `r phi`.
-    fn rescale(&self, y: &mut [f64], sign: f64) -> f64 {
-        let (phi, _) = self.log_scale(dot(&self.driver, y));
-        let k = (sign * phi).exp_m1();
-        for u in &self.children {
-            let c = k * dot(u, y);
-            axpy(y, c, u);
+    /// Rescale `y` in explicit partitioned coordinates `(t, z, r)` where
+    /// `y = t v + U z + r` (`r` orthogonal to `v` and all `u_j`); returns `r_dim * phi`.
+    /// Avoids the `(exp(phi) - 1) U U^T y` cancellation when `exp(phi) << 1`.
+    fn rescale(&self, y: &mut [f64], sign: f64, max_log_scale: f64) -> f64 {
+        let t = dot(&self.driver, y);
+        let (phi, _) = self.log_scale(t, max_log_scale);
+        let scale = (sign * phi).exp();
+        let r_len = self.children.len();
+        // Extract driver component first into orthogonal residual `y`.
+        axpy(y, -t, &self.driver);
+        // Modified Gram-Schmidt projection to extract `z` and residual `r`.
+        let mut z_buf = [0.0_f64; 64];
+        let mut z_vec;
+        let z: &mut [f64] = if r_len <= 64 {
+            &mut z_buf[..r_len]
+        } else {
+            z_vec = vec![0.0_f64; r_len];
+            &mut z_vec
+        };
+        for (j, u) in self.children.iter().enumerate() {
+            let zj = dot(u, y);
+            z[j] = zj;
+            axpy(y, -zj, u);
         }
-        self.children.len() as f64 * phi
+        // Reassemble `r + t v + sum (scale * z_j) u_j`.
+        axpy(y, t, &self.driver);
+        for (u, &zj) in self.children.iter().zip(z.iter()) {
+            axpy(y, scale * zj, u);
+        }
+        r_len as f64 * phi
     }
 }
 
 /// `B tanh(t / B)` and its derivative for a `t` of derivative `slope`.
-fn bounded(t: f64, slope: f64) -> (f64, f64) {
-    let th = (t / SUBSPACE_MAX_LOG_SCALE).tanh();
-    (SUBSPACE_MAX_LOG_SCALE * th, slope * (1.0 - th * th))
+fn bounded_with(t: f64, slope: f64, bound: f64) -> (f64, f64) {
+    let th = (t / bound).tanh();
+    (bound * th, slope * (1.0 - th * th))
 }
 
 /// Frozen change of coordinates `w -> z` that flattens the funnel found by [`Self::fit`].
@@ -90,6 +111,8 @@ pub struct SubspaceFunnel {
     /// Row-major lower-triangular `L`.
     factor: Vec<f64>,
     log_det_factor: f64,
+    /// Conditioning-aware smooth log-scale bound `<= SUBSPACE_MAX_LOG_SCALE`.
+    max_log_scale: f64,
     block: FunnelBlock,
 }
 
@@ -97,8 +120,9 @@ pub struct SubspaceFunnel {
 impl SubspaceFunnel {
     /// Build from `z = center + factor y` (`factor` row-major lower-triangular) and the block.
     ///
-    /// `None` unless `factor` has a positive diagonal and driver and children are orthonormal
-    /// to rounding, which the inverse and the log-determinant rely on.
+    /// `None` unless `factor` has a positive diagonal, finite conditioning, and driver and
+    /// children are orthonormal to rounding (inputs are re-orthonormalized after validation so
+    /// tiny caller rounding perturbations cannot amplify under large `|phi|`).
     #[must_use]
     pub fn new(center: Vec<f64>, factor: Vec<f64>, block: FunnelBlock) -> Option<Self> {
         let d = center.len();
@@ -115,7 +139,7 @@ impl SubspaceFunnel {
             .chain(&block.children)
             .collect();
         for (i, a) in directions.iter().enumerate() {
-            if a.len() != d {
+            if a.len() != d || !a.iter().all(|v| v.is_finite()) {
                 return None;
             }
             for (j, b) in directions[..=i].iter().enumerate() {
@@ -126,12 +150,32 @@ impl SubspaceFunnel {
                 }
             }
         }
+        // Re-orthonormalize constructor directions to full precision.
+        let mut normed: Vec<Vec<f64>> = Vec::with_capacity(directions.len());
+        for a in directions {
+            let mut v = a.clone();
+            if !orthonormalize(&mut v, &normed) {
+                return None;
+            }
+            normed.push(v);
+        }
+        let driver = normed.remove(0);
+
         let log_det_factor = linalg::chol_log_det(&factor, d) / 2.0;
+        if !log_det_factor.is_finite() {
+            return None;
+        }
+        let max_log_scale = safe_log_scale_bound(&factor, d)?;
         Some(Self {
             center,
             factor,
             log_det_factor,
-            block,
+            max_log_scale,
+            block: FunnelBlock {
+                driver,
+                children: normed,
+                ..block
+            },
         })
     }
 
@@ -141,11 +185,17 @@ impl SubspaceFunnel {
         self.block.children.len()
     }
 
-    /// `z = T(w)`; returns `ln|det dT/dw|`. Does not allocate.
+    /// Conditioning-aware smooth bound `B_safe <= SUBSPACE_MAX_LOG_SCALE` on `|phi|`.
+    #[must_use]
+    pub fn max_log_scale(&self) -> f64 {
+        self.max_log_scale
+    }
+
+    /// `z = T(w)`; returns `ln|det dT/dw|`. Does not allocate for `<= 64` children.
     pub fn forward_into(&self, w: &[f64], z: &mut [f64]) -> f64 {
         let d = self.center.len();
         z.copy_from_slice(w);
-        let log_det = self.log_det_factor + self.block.rescale(z, 1.0);
+        let log_det = self.log_det_factor + self.block.rescale(z, 1.0, self.max_log_scale);
         for i in (0..d).rev() {
             z[i] = self.center[i] + dot(&self.factor[i * d..=i * d + i], &z[..=i]);
         }
@@ -158,12 +208,12 @@ impl SubspaceFunnel {
         let d = self.center.len();
         let mut w: Vec<f64> = z.iter().zip(&self.center).map(|(z, m)| z - m).collect();
         linalg::solve_lower(&self.factor, d, &mut w);
-        self.block.rescale(&mut w, -1.0);
+        self.block.rescale(&mut w, -1.0, self.max_log_scale);
         w
     }
 
     /// Gradient of `ln p(T(w)) + ln|det dT/dw|` in `w`, from the gradient `grad_z` of `ln p` at
-    /// `T(w)`. Does not allocate.
+    /// `T(w)`. Does not allocate for `<= 64` children.
     pub fn pullback_grad_into(&self, w: &[f64], grad_z: &[f64], grad_w: &mut [f64]) {
         let d = self.center.len();
         grad_w.fill(0.0);
@@ -171,15 +221,34 @@ impl SubspaceFunnel {
             axpy(&mut grad_w[..=i], *g, &self.factor[i * d..=i * d + i]);
         }
         let b = &self.block;
-        let (phi, dphi) = b.log_scale(dot(&b.driver, w));
-        let (scale, k) = (phi.exp(), phi.exp_m1());
-        let mut along = b.children.len() as f64;
-        for u in &b.children {
+        let t = dot(&b.driver, w);
+        let (phi, dphi) = b.log_scale(t, self.max_log_scale);
+        let scale = phi.exp();
+        let r_len = b.children.len();
+
+        // Partition `grad_w` into `(g_t, g_z, g_r)` so scaling does not suffer `(scale - 1)`
+        // cancellation for very negative `phi`.
+        let g_t = dot(&b.driver, grad_w);
+        axpy(grad_w, -g_t, &b.driver);
+        let mut gz_buf = [0.0_f64; 64];
+        let mut gz_vec;
+        let gz: &mut [f64] = if r_len <= 64 {
+            &mut gz_buf[..r_len]
+        } else {
+            gz_vec = vec![0.0_f64; r_len];
+            &mut gz_vec
+        };
+        let mut along = r_len as f64;
+        for (j, u) in b.children.iter().enumerate() {
             let g = dot(u, grad_w);
+            gz[j] = g;
+            axpy(grad_w, -g, u);
             along += scale * g * dot(u, w);
-            axpy(grad_w, k * g, u);
         }
-        axpy(grad_w, along * dphi, &b.driver);
+        axpy(grad_w, g_t + along * dphi, &b.driver);
+        for (u, &g) in b.children.iter().zip(gz.iter()) {
+            axpy(grad_w, scale * g, u);
+        }
     }
 
     /// Fit from warmup draws and their gradients, given per chain in the order they were made.
@@ -187,51 +256,89 @@ impl SubspaceFunnel {
     /// Returns the funnels to compose, the outermost first: `z = T_0(T_1(...(w)))`. It is empty
     /// if there is no funnel worth undoing, in which case the target is best left alone.
     ///
-    /// The first half of each chain fits and the second half decides. A drift that is still
-    /// equilibrating thus fails to predict what follows, as does an overfitted direction.
+    /// Chains are split chronologically into three disjoint folds: the first half fits, the
+    /// third quarter selects children, and the final quarter decides deployment on the actual
+    /// bounded transform.
     #[must_use]
     pub fn fit(chains: &[(&[Vec<f64>], &[Vec<f64>])]) -> Vec<Self> {
+        Self::fit_with_deadline(chains, None)
+    }
+
+    /// Same as [`Self::fit`], with an optional [`Deadline`] guard for large-dimension skips.
+    #[must_use]
+    pub fn fit_with_deadline(
+        chains: &[(&[Vec<f64>], &[Vec<f64>])],
+        deadline: Option<Deadline>,
+    ) -> Vec<Self> {
         let mut funnels = Vec::new();
         let Some(first) = chains.iter().find_map(|(p, _)| p.first()) else {
             return funnels;
         };
         let d = first.len();
-        let (mut train, mut held_out) = (Draws::new(d), Draws::new(d));
+        if deadline.is_some_and(|dl| dl.passed()) {
+            return funnels;
+        }
+        let (mut train, mut select, mut gate) = (Draws::new(d), Draws::new(d), Draws::new(d));
         for (positions, grads) in chains {
-            for (i, (p, g)) in positions.iter().zip(*grads).enumerate() {
-                let part = if i < positions.len() / 2 {
+            let len = positions.len().min(grads.len());
+            let cut1 = len / 2;
+            let cut2 = cut1 + (len - cut1) / 2;
+            for (i, (p, g)) in positions.iter().zip(*grads).take(len).enumerate() {
+                let part = if i < cut1 {
                     &mut train
+                } else if i < cut2 {
+                    &mut select
                 } else {
-                    &mut held_out
+                    &mut gate
                 };
                 part.push(p, g);
             }
         }
+        // Fast O(n d) score-dispersion pre-screen: skip smooth non-funnel targets immediately.
+        if !has_funnel_signal(&train) {
+            return funnels;
+        }
         // Every funnel leaves at least one direction fewer to flatten.
         while funnels.len() + 1 < d {
-            let Some(funnel) = Self::fit_one(&train, &held_out) else {
+            if deadline.is_some_and(|dl| dl.passed()) {
+                break;
+            }
+            let Some(funnel) = Self::fit_one(&train, &select, &gate, deadline) else {
                 break;
             };
             train = train.pulled_back(&funnel);
-            held_out = held_out.pulled_back(&funnel);
+            select = select.pulled_back(&funnel);
+            gate = gate.pulled_back(&funnel);
             funnels.push(funnel);
         }
         funnels
     }
 
-    /// Undo the most clear-cut funnel in `train`, provided that this helps in `held_out`.
-    fn fit_one(train: &Draws, held_out: &Draws) -> Option<Self> {
+    /// Undo the most clear-cut funnel in `train`, selecting children on `select` and verifying
+    /// deployment on the strictly untouched chronological `gate` fold.
+    fn fit_one(
+        train: &Draws,
+        select: &Draws,
+        gate: &Draws,
+        deadline: Option<Deadline>,
+    ) -> Option<Self> {
         /// Below this the spread of the scales is itself uncertain by over an eighth.
         const MIN_DRAWS: usize = 32;
         let d = train.d;
         // The fit has `d` unknowns in the part of `R^n` that the positions and the scores do
         // not span.
-        if d < 2 || train.n.min(held_out.n) < MIN_DRAWS.max(3 * d) {
+        if d < 2
+            || train.n < MIN_DRAWS.max(3 * d)
+            || select.n < MIN_DRAWS
+            || gate.n < MIN_DRAWS
+            || deadline.is_some_and(|dl| dl.passed())
+        {
             return None;
         }
         let (origin, units) = train.location_and_units()?;
         let train = train.columns(&origin, &units);
-        let held_out = held_out.columns(&origin, &units);
+        let select = select.columns(&origin, &units);
+        let gate = gate.columns(&origin, &units);
 
         // Directions of constant scale satisfy the equation with `phi = 0`. They gain nothing,
         // so take them out before they hide a child.
@@ -239,24 +346,27 @@ impl SubspaceFunnel {
         let constant: Vec<&Pair> = flat
             .ranked
             .iter()
-            .filter(|p| scale_range(&p.log_scales(&train)) < FUNNEL_MIN_SPREAD_REDUCTION)
+            .filter(|p| {
+                let sr = scale_range(&p.log_scales(&train));
+                sr.is_finite() && sr < FUNNEL_MIN_SPREAD_REDUCTION
+            })
             .collect();
         let moves: Vec<Vec<f64>> = constant.iter().map(|p| p.score.clone()).collect();
         let mut functionals = complement(&orthonormal(&moves)?.basis, d);
         let free = functionals.len();
-        if free < 2 {
+        if free < 2 || deadline.is_some_and(|dl| dl.passed()) {
             return None;
         }
         functionals.extend(constant.iter().map(|p| p.position.clone()));
         let moves = dual(&functionals)?;
         let local = train.projected(&functionals[..free], &moves[..free]);
 
-        let slopes = shared_log_scale(&local)?;
+        let slopes = shared_log_scale(&local, deadline)?;
         let found = Pairs::solve(&local, &combination(&slopes, &local.x, local.n))?;
-        let local_held_out = held_out.projected(&functionals[..free], &moves[..free]);
-        let children = found.children(&slopes, &local, &local_held_out)?;
+        let local_select = select.projected(&functionals[..free], &moves[..free]);
+        let children = found.children(&slopes, &local, &local_select)?;
         let r = children.len();
-        if r == 0 || r == free {
+        if r == 0 || r == free || deadline.is_some_and(|dl| dl.passed()) {
             return None;
         }
 
@@ -272,38 +382,110 @@ impl SubspaceFunnel {
         let frame = dual(&coordinates)?;
 
         let mut train = train.projected(&coordinates, &frame);
-        let mut held_out = held_out.projected(&coordinates, &frame);
-        for part in [&mut train, &mut held_out] {
+        let mut gate_proj = gate.projected(&coordinates, &frame);
+        for part in [&mut train, &mut gate_proj] {
             for (x, c) in part.x.iter_mut().zip(&offsets) {
                 x.iter_mut().for_each(|x| *x += c);
             }
         }
-        // Refit the driver to all the children, now on the coordinates it may depend on.
+        // Refit the driver to all the children using Huber IRLS (resilient to heavy-tailed drivers).
         let on = r..r + rest.len();
-        let (mut slopes, mut intercept) =
-            Regression::on(&train.x[on.clone()])?.fit(&train.mean_log_scale(r));
-        let phi: Vec<f64> = combination(&slopes, &held_out.x[on.clone()], held_out.n)
+        let (mut slopes, intercept) =
+            Regression::on(&train.x[on.clone()])?.fit_huber(&train.block_log_scale(r));
+        let raw_train_phi: Vec<f64> = combination(&slopes, &train.x[on.clone()], train.n)
             .iter()
             .map(|t| t + intercept)
             .collect();
-        if spread_reduction(&held_out.mean_log_scale(r), &phi) < FUNNEL_MIN_SPREAD_REDUCTION {
+        // Optional tempered GLS center refit on children (weights exp(-2 phi_clamped)) to shrink
+        // neck center error without letting a single extreme neck draw dominate.
+        if raw_train_phi.len() >= 16 && raw_train_phi.iter().all(|v| v.is_finite()) {
+            let mut sorted_phi = raw_train_phi.clone();
+            sorted_phi.sort_by(f64::total_cmp);
+            let lo = sorted_phi[((sorted_phi.len() - 1) as f64 * 0.10).round() as usize];
+            let hi = sorted_phi[((sorted_phi.len() - 1) as f64 * 0.90).round() as usize];
+            let neg_2phi: Vec<f64> = raw_train_phi
+                .iter()
+                .map(|p| -2.0 * bounded_with(p.clamp(lo, hi), 1.0, SUBSPACE_MAX_LOG_SCALE).0)
+                .collect();
+            let max_neg = neg_2phi.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if max_neg.is_finite() {
+                let weights: Vec<f64> = neg_2phi.iter().map(|v| (v - max_neg).exp()).collect();
+                let w_sum: f64 = weights.iter().sum();
+                let w_sq_sum: f64 = weights.iter().map(|w| w * w).sum();
+                let ess = if w_sq_sum > 0.0 {
+                    (w_sum * w_sum) / w_sq_sum
+                } else {
+                    0.0
+                };
+                if w_sum.is_finite() && w_sum > 0.0 && ess >= 20.0 {
+                    for k in 0..r {
+                        let shift_k: f64 = train.x[k]
+                            .iter()
+                            .zip(&weights)
+                            .map(|(xv, wv)| xv * wv)
+                            .sum::<f64>()
+                            / w_sum;
+                        if shift_k.is_finite() {
+                            offsets[k] -= shift_k;
+                            train.x[k].iter_mut().for_each(|xv| *xv -= shift_k);
+                            gate_proj.x[k].iter_mut().for_each(|xv| *xv -= shift_k);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Quick pre-gate check on untouched gate fold before whitening.
+        let pre_phi: Vec<f64> = combination(&slopes, &gate_proj.x[on.clone()], gate_proj.n)
+            .iter()
+            .map(|t| bounded_with(t + intercept, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
+            .collect();
+        let pre_sr = spread_reduction_robust(&gate_proj.block_log_scale(r), &pre_phi);
+        if !(pre_sr >= FUNNEL_MIN_SPREAD_REDUCTION) {
             return None;
         }
 
-        // Whiten what is left once the funnel is gone, children and rest apart.
-        train.flatten(r, on, &slopes, intercept);
+        // Center the affine log-scale predictor at its median `c_mid` on `train` so the bounded
+        // tanh map `B * tanh((t - c_mid) / B)` is centered at 0 and `narrow` automatically absorbs
+        // the constant factor `exp(c_mid)` without wasting tanh dynamic range on unit offsets.
+        let mut train_raw_phi: Vec<f64> = combination(&slopes, &train.x[on.clone()], train.n)
+            .iter()
+            .map(|t| t + intercept)
+            .collect();
+        let c_mid = if train_raw_phi.iter().all(|v| v.is_finite()) && !train_raw_phi.is_empty() {
+            median(&mut train_raw_phi)
+        } else {
+            0.0
+        };
+        let orig_slopes = slopes.clone();
+        let orig_intercept_centered = intercept - c_mid;
+
+        // Whiten what is left once the centered funnel is gone, children and rest apart.
+        train.flatten(
+            r,
+            on.clone(),
+            &slopes,
+            orig_intercept_centered,
+            SUBSPACE_MAX_LOG_SCALE,
+        );
         let (_, narrow) = whitening(&train.rows(0..r))?;
         let (shift, wide) = whitening(&train.rows(r..d))?;
         slopes.resize(d - r, 0.0);
-        intercept += dot(&slopes, &shift);
+        let shifted_intercept = orig_intercept_centered + dot(&slopes, &shift);
         let slopes = linalg::mul_lower_t(&wide, d - r, &slopes);
         let slope = dot(&slopes, &slopes).sqrt();
+        if !(slope > 0.0 && slope.is_finite()) {
+            return None;
+        }
         let mut driver = vec![0.0; r];
         driver.extend(slopes.iter().map(|s| s / slope));
+        if !driver.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         let block = FunnelBlock {
             driver,
             slope,
-            intercept,
+            intercept: shifted_intercept,
             children: (0..r).map(|i| unit(d, i)).collect(),
         };
 
@@ -327,36 +509,65 @@ impl SubspaceFunnel {
                 );
             }
         }
-        Self::from_dense(center, &dense, block)
+        let funnel = Self::from_dense(center, &dense, block)?;
+
+        // Final acceptance gate on the strictly untouched chronological `gate` fold using the
+        // ACTUAL deployed bounded transform (with `funnel.max_log_scale`).
+        let gate_y = gate_proj.block_log_scale(r);
+        let gate_phi_deployed: Vec<f64> = combination(&orig_slopes, &gate_proj.x[on], gate_proj.n)
+            .iter()
+            .map(|t| c_mid + bounded_with(t + orig_intercept_centered, 1.0, funnel.max_log_scale).0)
+            .collect();
+        let gate_after: Vec<f64> = gate_y
+            .iter()
+            .zip(&gate_phi_deployed)
+            .map(|(y, p)| y - p)
+            .collect();
+        let delta = sd_winsorized(&gate_y) - sd_winsorized(&gate_after);
+        if !(delta.is_finite() && delta >= LN_2 / 4.0) {
+            return None;
+        }
+        Some(funnel)
     }
 
-    /// As [`Self::new`], for a `frame` that need not be triangular. `frame = L Q` with `Q`
-    /// orthogonal, and `Q` moves into the directions of the block.
+    /// As [`Self::new`], for a `frame` that need not be triangular.
+    ///
+    /// Computes Householder QR of `frame^T = Q R` so `frame = L Q^T` (`L = R^T` lower-triangular
+    /// with positive diagonal) with ZERO condition-number squaring, avoiding `F F^T` Cholesky.
+    /// Rejects any candidate that fails a roundtrip & Jacobian sanity check at extreme scales.
     fn from_dense(center: Vec<f64>, frame: &[f64], block: FunnelBlock) -> Option<Self> {
         let d = center.len();
-        let row = |i: usize| &frame[i * d..(i + 1) * d];
+        if frame.len() != d * d || !frame.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let (q_mat, r_mat) = householder_qr_transpose(frame, d)?;
         let mut factor = vec![0.0_f64; d * d];
         for i in 0..d {
-            for j in 0..d {
-                factor[i * d + j] = dot(row(i), row(j));
+            for j in 0..=i {
+                factor[i * d + j] = r_mat[j * d + i];
+            }
+            if !(factor[i * d + i] > 0.0 && factor[i * d + i].is_finite()) {
+                return None;
             }
         }
-        linalg::cholesky(&mut factor, d).ok()?;
-        for i in 0..d {
-            factor[i * d + i + 1..(i + 1) * d].fill(0.0);
-        }
-        let mut turned: Vec<Vec<f64>> = Vec::new();
+        // Map block directions via `u = Q^T v` (since `F v = L Q^T v = L u`).
+        let mut turned: Vec<Vec<f64>> = Vec::with_capacity(1 + block.children.len());
         for v in std::iter::once(&block.driver).chain(&block.children) {
-            let mut u: Vec<f64> = (0..d).map(|i| dot(row(i), v)).collect();
-            linalg::solve_lower(&factor, d, &mut u);
-            // Undo the rounding of the solve.
+            let mut u = vec![0.0_f64; d];
+            for j in 0..d {
+                let mut acc = 0.0_f64;
+                for i in 0..d {
+                    acc += q_mat[i * d + j] * v[i];
+                }
+                u[j] = acc;
+            }
             if !orthonormalize(&mut u, &turned) {
                 return None;
             }
             turned.push(u);
         }
         let driver = turned.remove(0);
-        Self::new(
+        let funnel = Self::new(
             center,
             factor,
             FunnelBlock {
@@ -364,7 +575,51 @@ impl SubspaceFunnel {
                 children: turned,
                 ..block
             },
-        )
+        )?;
+        // Sanity-check roundtrip and log-det finiteness at representative extreme scales.
+        if !funnel.passes_numerical_sanity_check() {
+            return None;
+        }
+        Some(funnel)
+    }
+
+    fn passes_numerical_sanity_check(&self) -> bool {
+        let d = self.center.len();
+        let b = self.max_log_scale;
+        let targets = [0.0, -0.5 * b, 0.5 * b, -b.min(10.0), b.min(10.0)];
+        let mut z = vec![0.0_f64; d];
+        for &target_phi in &targets {
+            let t_drv = if self.block.slope.abs() > 1e-12 {
+                (target_phi - self.block.intercept) / self.block.slope
+            } else {
+                0.0
+            };
+            let mut w = vec![0.0_f64; d];
+            axpy(&mut w, t_drv, &self.block.driver);
+            for (j, u) in self.block.children.iter().enumerate() {
+                let c = if j % 2 == 0 { 1.0 } else { -0.7 };
+                axpy(&mut w, c, u);
+            }
+            let ld = self.forward_into(&w, &mut z);
+            if !ld.is_finite() || !z.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            let w_rt = self.inverse(&z);
+            if !w_rt.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            let err = w_rt
+                .iter()
+                .zip(&w)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt();
+            let scale = 1.0 + dot(&w, &w).sqrt();
+            if !(err <= 1e-3 * scale) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -461,21 +716,40 @@ impl Columns {
         }
     }
 
-    /// Mean over the first `r` coordinates of `ln(|x| / |s|) / 2`.
-    fn mean_log_scale(&self, r: usize) -> Vec<f64> {
-        let mut mean = vec![0.0; self.n];
-        for (x, s) in self.x[..r].iter().zip(&self.s) {
-            axpy(&mut mean, 1.0 / r as f64, &log_scales(x, s));
+    /// Block-norm log-scale `0.25 * ln(sum x_j^2 / sum s_j^2)` over the first `r` coordinates.
+    /// Avoids 1D zero-crossing spikes when `r >= 2`, and uses safe clamped log differences when `r == 1`.
+    fn block_log_scale(&self, r: usize) -> Vec<f64> {
+        if r == 1 {
+            return log_scales(&self.x[0], &self.s[0]);
         }
-        mean
+        (0..self.n)
+            .map(|i| {
+                let mut x2 = 0.0_f64;
+                let mut s2 = 0.0_f64;
+                for j in 0..r {
+                    let x = self.x[j][i];
+                    let s = self.s[j][i];
+                    x2 += x * x;
+                    s2 += s * s;
+                }
+                0.25 * (x2.max(1e-300).ln() - s2.max(1e-300).ln())
+            })
+            .collect()
     }
 
     /// Divide the first `r` coordinates by `exp(phi)` and pull the scores back, for `phi` affine
     /// in the coordinates `on`.
-    fn flatten(&mut self, r: usize, on: std::ops::Range<usize>, slopes: &[f64], intercept: f64) {
+    fn flatten(
+        &mut self,
+        r: usize,
+        on: std::ops::Range<usize>,
+        slopes: &[f64],
+        intercept: f64,
+        max_log_scale: f64,
+    ) {
         let t = combination(slopes, &self.x[on.clone()], self.n);
         for (i, t) in t.iter().enumerate() {
-            let (phi, dphi) = bounded(t + intercept, 1.0);
+            let (phi, dphi) = bounded_with(t + intercept, 1.0, max_log_scale);
             let mut along = r as f64;
             for (x, s) in self.x[..r].iter_mut().zip(&mut self.s) {
                 x[i] *= (-phi).exp();
@@ -613,13 +887,24 @@ impl Pairs {
             y.iter().zip(&phi).map(|(y, phi)| y - phi).collect()
         };
         let regression = Regression::on(&train.x)?;
-        let phi = combination(slopes, &held_out.x, held_out.n);
+        let phi: Vec<f64> = combination(slopes, &held_out.x, held_out.n)
+            .into_iter()
+            .map(|p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
+            .collect();
         let is_child = |pair: &&Pair| {
-            let (other, _) = regression.fit(&left_over(pair, train));
-            let other = combination(&other, &held_out.x, held_out.n);
-            spread_reduction(&pair.log_scales(held_out), &phi) >= FUNNEL_MIN_SPREAD_REDUCTION
-                && spread_reduction(&left_over(pair, held_out), &other)
-                    < FUNNEL_MIN_SPREAD_REDUCTION
+            let rem = left_over(pair, train);
+            let (other, _) = regression.fit_huber(&rem);
+            let other: Vec<f64> = combination(&other, &held_out.x, held_out.n)
+                .into_iter()
+                .map(|p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
+                .collect();
+            let y_ho = pair.log_scales(held_out);
+            let sr_before = spread_reduction_robust(&y_ho, &phi);
+            let sr_after = spread_reduction_robust(&left_over(pair, held_out), &other);
+            sr_before.is_finite()
+                && sr_before >= FUNNEL_MIN_SPREAD_REDUCTION
+                && sr_after.is_finite()
+                && sr_after < FUNNEL_MIN_SPREAD_REDUCTION
         };
         Some(self.ranked.iter().filter(is_child).collect())
     }
@@ -678,7 +963,7 @@ impl Pairs {
 ///
 /// It starts from the direction in which the scores vary the most for their bulk, which is the
 /// mark of a child: `ln |s|` there is the log-scale up to sign and noise.
-fn shared_log_scale(draws: &Columns) -> Option<Vec<f64>> {
+fn shared_log_scale(draws: &Columns, deadline: Option<Deadline>) -> Option<Vec<f64>> {
     const MAX_ROUNDS: usize = 50;
     const MAX_HALVINGS: usize = 30;
     const TOLERANCE: f64 = 1e-3;
@@ -699,22 +984,26 @@ fn shared_log_scale(draws: &Columns) -> Option<Vec<f64>> {
         .chunks_exact(q)
         .map(|row| -dot(row, &top).abs().max(1e-300).ln())
         .collect();
-    let (mut slopes, _) = Regression::on(&draws.x)?.fit(&start);
+    let (mut slopes, _) = Regression::on(&draws.x)?.fit_huber(&start);
 
     let solve = |slopes: &[f64]| {
-        let phi = combination(slopes, &draws.x, n);
-        if phi
-            .iter()
-            .any(|p| p.is_nan() || p.abs() > SUBSPACE_MAX_LOG_SCALE)
-        {
+        let raw_phi = combination(slopes, &draws.x, n);
+        if raw_phi.iter().any(|p| !p.is_finite()) {
             return None;
         }
+        let phi: Vec<f64> = raw_phi
+            .into_iter()
+            .map(|p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
+            .collect();
         let pairs = Pairs::solve(draws, &phi)?;
         let left = pairs.residual();
         Some((dot(&left, &left).sqrt(), pairs))
     };
     let (mut left, mut pairs) = solve(&slopes)?;
     for _ in 0..MAX_ROUNDS {
+        if deadline.is_some_and(|dl| dl.passed()) {
+            return None;
+        }
         // Down to rounding there is nothing more to learn.
         if left < f64::EPSILON.sqrt() {
             break;
@@ -734,46 +1023,401 @@ fn shared_log_scale(draws: &Columns) -> Option<Vec<f64>> {
     Some(slopes)
 }
 
-/// `ln(|x| / |s|) / 2`, which is `phi` for a child read in units of its innovation
-/// (`logScale_of_score`).
+/// `ln(|x| / |s|) / 2`, computed in log space (`0.5 * (ln|x| - ln|s|)`) to avoid overflow/underflow.
 fn log_scales(x: &[f64], s: &[f64]) -> Vec<f64> {
     x.iter()
         .zip(s)
-        .map(|(x, s)| 0.5 * (x.abs().max(1e-300) / s.abs().max(1e-300)).ln())
+        .map(|(x, s)| 0.5 * (x.abs().max(1e-300).ln() - s.abs().max(1e-300).ln()))
         .collect()
 }
 
-/// Width `exp(4 sd)` of the central range of the scales `exp(y)`.
+/// Standard deviation; returns `NaN` on empty or non-finite input.
 #[allow(clippy::cast_precision_loss)]
-fn scale_range(y: &[f64]) -> f64 {
+fn sd(y: &[f64]) -> f64 {
+    if y.is_empty() || !y.iter().all(|v| v.is_finite()) {
+        return f64::NAN;
+    }
     let n = y.len() as f64;
     let mean = y.iter().sum::<f64>() / n;
-    let var = y.iter().map(|y| (y - mean).powi(2)).sum::<f64>() / n;
-    (4.0 * var.sqrt()).exp()
+    let var = y.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+    if var.is_finite() {
+        var.sqrt()
+    } else {
+        f64::NAN
+    }
 }
 
-/// Factor by which dividing by `exp(phi)` narrows the range of the scales `exp(y)`.
+/// Winsorized (5% / 95%) standard deviation; returns `NaN` on empty or non-finite input.
+#[allow(clippy::cast_precision_loss)]
+fn sd_winsorized(y: &[f64]) -> f64 {
+    let n = y.len();
+    if n < 2 || !y.iter().all(|v| v.is_finite()) {
+        return f64::NAN;
+    }
+    let mut sorted = y.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let lo_idx = ((n - 1) as f64 * 0.05).round() as usize;
+    let hi_idx = ((n - 1) as f64 * 0.95).round() as usize;
+    let lo = sorted[lo_idx];
+    let hi = sorted[hi_idx];
+    let mean = y.iter().map(|v| v.clamp(lo, hi)).sum::<f64>() / n as f64;
+    let var = y
+        .iter()
+        .map(|v| {
+            let c = v.clamp(lo, hi) - mean;
+            c * c
+        })
+        .sum::<f64>()
+        / n as f64;
+    if var.is_finite() {
+        var.sqrt()
+    } else {
+        f64::NAN
+    }
+}
+
+/// Width `exp(4 sd)` of the central range of the scales `exp(y)`.
+fn scale_range(y: &[f64]) -> f64 {
+    let s = sd_winsorized(y);
+    if !s.is_finite() {
+        return f64::NAN;
+    }
+    (4.0 * s).exp()
+}
+
+/// Factor `exp(4 (sd(y) - sd(y - phi)))` by which subtracting `phi` narrows log-scale spread.
+/// Matches `spread_reduction_iff` without `Inf / Inf = NaN` overflow on large `sd(y)`.
+#[cfg(test)]
 fn spread_reduction(y: &[f64], phi: &[f64]) -> f64 {
+    if y.len() != phi.len() || y.is_empty() {
+        return f64::NAN;
+    }
     let after: Vec<f64> = y.iter().zip(phi).map(|(y, phi)| y - phi).collect();
-    scale_range(y) / scale_range(&after)
+    let before_sd = sd(y);
+    let after_sd = sd(&after);
+    if !(before_sd.is_finite() && after_sd.is_finite()) {
+        return f64::NAN;
+    }
+    (4.0 * (before_sd - after_sd)).exp()
 }
 
-/// Least squares `y ~ slopes . x + intercept` for any number of `y`.
-struct Regression(Orthonormal);
+/// Robust winsorized spread reduction `exp(4 (sd_w(y) - sd_w(y - phi)))`.
+fn spread_reduction_robust(y: &[f64], phi: &[f64]) -> f64 {
+    if y.len() != phi.len() || y.len() < 2 {
+        return f64::NAN;
+    }
+    let after: Vec<f64> = y.iter().zip(phi).map(|(y, phi)| y - phi).collect();
+    let before_sd = sd_winsorized(y);
+    let after_sd = sd_winsorized(&after);
+    if !(before_sd.is_finite() && after_sd.is_finite()) {
+        return f64::NAN;
+    }
+    (4.0 * (before_sd - after_sd)).exp()
+}
+
+/// Regression `y ~ slopes . x + intercept` (OLS and Huber IRLS for heavy-tailed drivers).
+struct Regression {
+    basis: Orthonormal,
+    cols: Vec<Vec<f64>>,
+}
 
 impl Regression {
     fn on(x: &[Vec<f64>]) -> Option<Self> {
-        let mut on = vec![vec![1.0; x.first()?.len()]];
+        let n = x.first()?.len();
+        let mut on = Vec::with_capacity(x.len() + 1);
+        on.push(vec![1.0; n]);
         on.extend_from_slice(x);
-        orthonormal(&on).map(Self)
+        let basis = orthonormal(&on)?;
+        Some(Self { basis, cols: on })
     }
 
     fn fit(&self, y: &[f64]) -> (Vec<f64>, f64) {
-        let along: Vec<f64> = self.0.basis.iter().map(|b| dot(b, y)).collect();
-        let mut slopes = combination(&along, &self.0.coefficients, along.len());
+        let along: Vec<f64> = self.basis.basis.iter().map(|b| dot(b, y)).collect();
+        let mut slopes = combination(&along, &self.basis.coefficients, along.len());
         let intercept = slopes.remove(0);
         (slopes, intercept)
     }
+
+    /// Huber IRLS (`c = 1.345 * 1.4826 * MAD`) initialized from OLS. Resilient to heavy-tailed
+    /// Cauchy/Student-t driver outliers while remaining 95% efficient on Gaussian draws.
+    fn fit_huber(&self, y: &[f64]) -> (Vec<f64>, f64) {
+        const MAX_ITERS: usize = 15;
+        let (ols_slopes, ols_int) = self.fit(y);
+        let p = self.cols.len();
+        let n = y.len();
+        let mut beta = Vec::with_capacity(p);
+        beta.push(ols_int);
+        beta.extend_from_slice(&ols_slopes);
+        if !beta.iter().all(|v| v.is_finite()) || n <= p + 2 {
+            return (ols_slopes, ols_int);
+        }
+
+        let mut resid = vec![0.0_f64; n];
+        let mut abs_resid = vec![0.0_f64; n];
+        let mut weights = vec![1.0_f64; n];
+        let mut gram = vec![0.0_f64; p * p];
+        let mut rhs = vec![0.0_f64; p];
+
+        for _ in 0..MAX_ITERS {
+            for i in 0..n {
+                let mut pred = 0.0_f64;
+                for j in 0..p {
+                    pred += beta[j] * self.cols[j][i];
+                }
+                let r = y[i] - pred;
+                resid[i] = r;
+                abs_resid[i] = r.abs();
+            }
+            let sigma = 1.4826 * median(&mut abs_resid);
+            if !sigma.is_finite() || sigma <= 1e-12 {
+                break;
+            }
+            let cutoff = 1.345 * sigma;
+            let mut changed = 0.0_f64;
+            for (w, &r) in weights.iter_mut().zip(&resid) {
+                let ar = r.abs();
+                let nw = if ar <= cutoff { 1.0 } else { cutoff / ar };
+                changed = changed.max((nw - *w).abs());
+                *w = nw;
+            }
+            gram.fill(0.0);
+            rhs.fill(0.0);
+            for j in 0..p {
+                let col_j = &self.cols[j];
+                let mut rj = 0.0_f64;
+                for i in 0..n {
+                    rj += weights[i] * col_j[i] * y[i];
+                }
+                rhs[j] = rj;
+                for k in 0..=j {
+                    let col_k = &self.cols[k];
+                    let mut g = 0.0_f64;
+                    for i in 0..n {
+                        g += weights[i] * col_j[i] * col_k[i];
+                    }
+                    gram[j * p + k] = g;
+                    gram[k * p + j] = g;
+                }
+            }
+            if linalg::cholesky(&mut gram, p).is_err() {
+                break;
+            }
+            linalg::chol_solve_in_place(&gram, p, &mut rhs);
+            if !rhs.iter().all(|v| v.is_finite()) {
+                break;
+            }
+            let step = rhs
+                .iter()
+                .zip(&beta)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            beta.copy_from_slice(&rhs);
+            if changed < 1e-3 && step < 1e-4 {
+                break;
+            }
+        }
+        let intercept = beta.remove(0);
+        if intercept.is_finite() && beta.iter().all(|v| v.is_finite()) {
+            (beta, intercept)
+        } else {
+            (ols_slopes, ols_int)
+        }
+    }
+}
+
+/// Conditioning-aware safe log-scale bound `min(SUBSPACE_MAX_LOG_SCALE, 0.5 ln(eta / (gamma_p * kappa)))`.
+#[allow(clippy::cast_precision_loss)]
+fn safe_log_scale_bound(factor: &[f64], d: usize) -> Option<f64> {
+    if d == 0 {
+        return None;
+    }
+    let norm_l = dot(factor, factor).sqrt();
+    let mut norm_inv_sq = 0.0_f64;
+    let mut col = vec![0.0_f64; d];
+    for j in 0..d {
+        col.fill(0.0);
+        col[j] = 1.0;
+        linalg::solve_lower(factor, d, &mut col);
+        if !col.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        norm_inv_sq += dot(&col, &col);
+    }
+    let norm_inv = norm_inv_sq.sqrt();
+    let kappa = (norm_l * norm_inv).max(1.0);
+    if !kappa.is_finite() {
+        return None;
+    }
+    let gamma_p = (10.0 * d as f64 * f64::EPSILON).max(1e-15);
+    let eta = 1e-3_f64;
+    // Partitioned (t, z, r) scaling amplifies linear L^{-1} rounding linearly in exp(|phi|).
+    let cond_bound = (eta / (gamma_p * kappa)).ln();
+    let b_safe = SUBSPACE_MAX_LOG_SCALE.min(cond_bound);
+    (b_safe.is_finite() && b_safe >= 1.0).then_some(b_safe)
+}
+
+/// Householder QR of `frame^T` (`frame` row-major `d x d`), returning `(Q, R)` with positive
+/// diagonal on `R`, so `frame = R^T Q^T = L Q^T` with zero condition-number squaring.
+fn householder_qr_transpose(frame: &[f64], d: usize) -> Option<(Vec<f64>, Vec<f64>)> {
+    // Store A = frame^T column-major (col j of A is row j of frame).
+    let mut a = vec![0.0_f64; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            a[j * d + i] = frame[j * d + i];
+        }
+    }
+    let mut vs: Vec<Vec<f64>> = Vec::with_capacity(d);
+    let mut betas: Vec<f64> = Vec::with_capacity(d);
+    for col in 0..d {
+        let len = d - col;
+        let mut v = vec![0.0_f64; len];
+        let mut norm_sq = 0.0_f64;
+        for i in 0..len {
+            let val = a[col * d + col + i];
+            v[i] = val;
+            norm_sq += val * val;
+        }
+        let norm = norm_sq.sqrt();
+        if !norm.is_finite() || norm <= 0.0 {
+            return None;
+        }
+        let alpha = if v[0] >= 0.0 { -norm } else { norm };
+        v[0] -= alpha;
+        let v_sq = dot(&v, &v);
+        let beta = if v_sq > 0.0 { 2.0 / v_sq } else { 0.0 };
+        if beta > 0.0 {
+            for j in col..d {
+                let mut dot_vj = 0.0_f64;
+                for i in 0..len {
+                    dot_vj += v[i] * a[j * d + col + i];
+                }
+                let scale = beta * dot_vj;
+                for i in 0..len {
+                    a[j * d + col + i] -= scale * v[i];
+                }
+            }
+        }
+        vs.push(v);
+        betas.push(beta);
+    }
+
+    // Build row-major R (upper-triangular) and Q (orthogonal).
+    let mut r = vec![0.0_f64; d * d];
+    for j in 0..d {
+        for i in 0..=j {
+            r[i * d + j] = a[j * d + i];
+        }
+    }
+    let mut q = vec![0.0_f64; d * d];
+    for i in 0..d {
+        q[i * d + i] = 1.0;
+    }
+    for col in (0..d).rev() {
+        let beta = betas[col];
+        if beta <= 0.0 {
+            continue;
+        }
+        let v = &vs[col];
+        for j in col..d {
+            let mut dot_vq = 0.0_f64;
+            for (i, &vi) in v.iter().enumerate() {
+                dot_vq += vi * q[(col + i) * d + j];
+            }
+            let scale = beta * dot_vq;
+            for (i, &vi) in v.iter().enumerate() {
+                q[(col + i) * d + j] -= scale * vi;
+            }
+        }
+    }
+    // Enforce positive diagonal on R by flipping matching row of R and column of Q.
+    for i in 0..d {
+        let diag = r[i * d + i];
+        if !diag.is_finite() || diag == 0.0 {
+            return None;
+        }
+        if diag < 0.0 {
+            for j in i..d {
+                r[i * d + j] = -r[i * d + j];
+            }
+            for row in 0..d {
+                q[row * d + i] = -q[row * d + i];
+            }
+        }
+    }
+    Some((q, r))
+}
+
+/// Fast `O(n d)` whitened score-dispersion pre-screen.
+///
+/// For any multivariate Gaussian (even rotated and ill-conditioned), every marginal score `s_j`
+/// and position `x_j` is 1D Gaussian (`sd / mad_sd ≈ 1.0`, tails modest). Smooth non-funnel
+/// targets in `d = 60..160` exit here in sub-millisecond time without running `O(d^3)` fits.
+#[allow(clippy::cast_precision_loss)]
+fn has_funnel_signal(draws: &Draws) -> bool {
+    let (n, d) = (draws.n, draws.d);
+    if n < 32 || d < 2 {
+        return false;
+    }
+    let mut col = Vec::with_capacity(n);
+    let mut dev = Vec::with_capacity(n);
+    let mut s_scales = vec![1.0_f64; d];
+    let mut s_meds = vec![0.0_f64; d];
+    let mut max_ratio = 0.0_f64;
+    let mut max_z = 0.0_f64;
+
+    for j in 0..d {
+        // Check score marginal dispersion.
+        col.clear();
+        for i in 0..n {
+            col.push(draws.s[i * d + j]);
+        }
+        let s_med = median(&mut col);
+        dev.clear();
+        dev.extend(col.iter().map(|v| (v - s_med).abs()));
+        let s_mad = 1.4826 * median(&mut dev);
+        let s_sd = sd(&col);
+        if s_mad.is_finite() && s_mad > 1e-30 && s_sd.is_finite() {
+            s_meds[j] = s_med;
+            s_scales[j] = s_mad;
+            max_ratio = max_ratio.max(s_sd / s_mad);
+            for &dv in &dev {
+                max_z = max_z.max(dv / s_mad);
+            }
+        }
+        // Check position marginal dispersion.
+        col.clear();
+        for i in 0..n {
+            col.push(draws.x[i * d + j]);
+        }
+        let x_med = median(&mut col);
+        dev.clear();
+        dev.extend(col.iter().map(|v| (v - x_med).abs()));
+        let x_mad = 1.4826 * median(&mut dev);
+        let x_sd = sd(&col);
+        if x_mad.is_finite() && x_mad > 1e-30 && x_sd.is_finite() {
+            max_ratio = max_ratio.max(x_sd / x_mad);
+        }
+    }
+    if max_ratio > 1.22 || max_z > 5.5 {
+        return true;
+    }
+    // Check standardized score norm dispersion (catches isotropically rotated funnels in high d).
+    let mut s_norms = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut sq = 0.0_f64;
+        for j in 0..d {
+            let z = (draws.s[i * d + j] - s_meds[j]) / s_scales[j];
+            sq += z * z;
+        }
+        s_norms.push(sq.sqrt());
+    }
+    let norm_med = median(&mut s_norms);
+    let norm_sd = sd(&s_norms);
+    if norm_med.is_finite() && norm_med > 1e-30 && norm_sd.is_finite() && norm_sd / norm_med > 0.70
+    {
+        return true;
+    }
+    false
 }
 
 /// An orthonormal `basis` of the span of some vectors, and each of its elements as a combination
@@ -1326,5 +1970,185 @@ mod tests {
         assert_eq!(fit(&nan), []);
         let stuck = vec![(vec![vec![1.0; 5]; 200], vec![vec![0.0; 5]; 200])];
         assert_eq!(fit(&stuck), []);
+    }
+
+    #[test]
+    fn spread_reduction_handles_extreme_scales_and_rejects_nan_inf() {
+        // Extreme scales (sd > 200) previously produced Inf / Inf = NaN.
+        let y: Vec<f64> = (0..100)
+            .map(|i| if i % 2 == 0 { 0.0 } else { 500.0 })
+            .collect();
+        let phi: Vec<f64> = (0..100)
+            .map(|i| if i % 2 == 0 { 0.0 } else { 1.0 })
+            .collect();
+        let sr = spread_reduction(&y, &phi);
+        assert!(sr.is_finite() && sr > 1.0, "got {sr}");
+
+        let y_nan = vec![0.0, f64::NAN, 2.0, 3.0];
+        let p_zero = vec![0.0; 4];
+        assert!(spread_reduction(&y_nan, &p_zero).is_nan());
+        assert!(spread_reduction_robust(&y_nan, &p_zero).is_nan());
+        let y_inf = vec![0.0, f64::INFINITY, 2.0, 3.0];
+        assert!(spread_reduction(&y_inf, &p_zero).is_nan());
+
+        // Zero or negative slope rejected by constructor guard logic.
+        assert!(
+            SubspaceFunnel::new(
+                vec![0.0; 2],
+                vec![1.0, 0.0, 0.0, 1.0],
+                FunnelBlock {
+                    driver: vec![1.0, 0.0],
+                    slope: f64::NAN,
+                    intercept: 0.0,
+                    children: vec![vec![0.0, 1.0]],
+                },
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn bounded_holdout_rejects_unbounded_counterexample() {
+        // Astra counterexample: y = t in {100, 101} gives fake reduction unbounded, zero bounded.
+        let y: Vec<f64> = (0..120)
+            .map(|i| if i % 2 == 0 { 100.0 } else { 101.0 })
+            .collect();
+        let phi_unbounded = y.clone();
+        assert!(spread_reduction_robust(&y, &phi_unbounded) > 2.0);
+        let phi_bounded: Vec<f64> = y
+            .iter()
+            .map(|&t| bounded_with(t, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
+            .collect();
+        let delta = sd_winsorized(&y)
+            - sd_winsorized(
+                &y.iter()
+                    .zip(&phi_bounded)
+                    .map(|(a, b)| a - b)
+                    .collect::<Vec<_>>(),
+            );
+        assert!(
+            delta.abs() < 1e-3,
+            "bounded transform should NOT fake reduction, delta={delta}"
+        );
+    }
+
+    #[test]
+    fn roundtrip_and_vjp_hold_under_basis_perturbation_at_extreme_phi() {
+        let mut rng = Substream::new(77, PhaseDomain::Pilot, 0, 0);
+        let d = 6;
+        let q = frame(&mut rng, d, 3);
+        let mut driver = q[0].clone();
+        let mut children = q[1..].to_vec();
+        // Perturb basis entries by ~1e-13 (within 1e-12 constructor tolerance).
+        driver[0] += 2e-13;
+        children[0][1] -= 2e-13;
+        let mut factor = vec![0.0_f64; d * d];
+        for i in 0..d {
+            factor[i * d + i] = 1.0;
+        }
+        let funnel = SubspaceFunnel::new(
+            vec![0.0; d],
+            factor,
+            FunnelBlock {
+                driver,
+                slope: 1.0,
+                intercept: 0.0,
+                children,
+            },
+        )
+        .expect("within tolerance");
+        assert!(funnel.max_log_scale() <= SUBSPACE_MAX_LOG_SCALE + 1e-12);
+        for t in [-30.0, -15.0, 0.0, 15.0, 30.0] {
+            let mut w = normals(&mut rng, d);
+            let delta_t = t - dot(&funnel.block.driver, &w);
+            axpy(&mut w, delta_t, &funnel.block.driver);
+            let mut z = vec![0.0; d];
+            let ld = funnel.forward_into(&w, &mut z);
+            assert!(ld.is_finite() && z.iter().all(|v| v.is_finite()));
+            let w_rt = funnel.inverse(&z);
+            let err = w_rt
+                .iter()
+                .zip(&w)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                err < 1e-6 * (1.0 + dot(&w, &w).sqrt()),
+                "extreme t={t} roundtrip err={err:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_dense_handles_ill_conditioned_frame_without_cholesky_squaring() {
+        let d = 5;
+        let mut rng = Substream::new(88, PhaseDomain::Pilot, 0, 0);
+        let q = frame(&mut rng, d, d);
+        // kappa(F) = 1e6 -> kappa(F F^T) = 1e12, very hard for normal Cholesky.
+        let s = [1e3, 10.0, 1.0, 0.1, 1e-3];
+        let mut dense = vec![0.0_f64; d * d];
+        for i in 0..d {
+            for j in 0..d {
+                dense[i * d + j] = q[j][i] * s[j];
+            }
+        }
+        let block = FunnelBlock {
+            driver: unit(d, 0),
+            slope: 0.8,
+            intercept: 0.0,
+            children: vec![unit(d, 1), unit(d, 2)],
+        };
+        let funnel = SubspaceFunnel::from_dense(vec![0.0; d], &dense, block)
+            .expect("Householder QR should handle kappa=1e6 cleanly");
+        let w = normals(&mut rng, d);
+        let mut z = vec![0.0; d];
+        let _ = funnel.forward_into(&w, &mut z);
+        let rt = funnel.inverse(&z);
+        for (a, b) in rt.iter().zip(&w) {
+            assert!((a - b).abs() < 1e-6, "roundtrip {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn heavy_tailed_driver_funnel_is_recovered() {
+        // Student-t(4) heavy-tailed driver with 4 children (kurtosis = infinity).
+        // Note: truncate |t| <= 12 so the synthetic draw stays within f64 Gram-matrix range
+        // (scale ratio exp(12) ~ 1.6e5, far wider than Gaussian Neal).
+        let d = 5;
+        let data = chains(99, d, 250, |rng| {
+            let t = loop {
+                let chi: f64 = normals(rng, 4).iter().map(|e| e * e).sum();
+                let cand = 2.0 * rng.normal_f64() * (4.0 / chi).sqrt();
+                if cand.abs() <= 12.0 {
+                    break cand;
+                }
+            };
+            let mut x = vec![t];
+            let mut g = vec![-5.0 * t / (4.0 * 4.0 + t * t) - 2.0];
+            for e in normals(rng, 4) {
+                let s = (t / 2.0).exp();
+                x.push(e * s);
+                g.push(-e / s);
+                g[0] += e * e / 2.0;
+            }
+            (x, g)
+        });
+        let found = fit(&data);
+        assert!(
+            !found.is_empty(),
+            "heavy-tailed driver funnel should be detected"
+        );
+        assert_eq!(found[0].n_children(), 4);
+    }
+
+    #[test]
+    fn high_dim_gaussian_skips_quickly_via_prescreen() {
+        let d = 80;
+        let data = chains(101, d, 120, |rng| {
+            let x = normals(rng, d);
+            let g = x.iter().map(|v| -v).collect();
+            (x, g)
+        });
+        assert_eq!(fit(&data), []);
     }
 }

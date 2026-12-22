@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
 use numenomics_core::simd;
-use numenomics_ir::{CompiledScalarExpr, TapeScratch};
+use numenomics_ir::{CompiledScalarExpr, TapeScratch, WoodburyLinearBlock};
 use numenomics_kernels::v06_checkers::{
     v06_cpr_color_conflict, v06_ir_pass_admit_structural, v06_output_contract_allows_rqmc,
     v06_schur_block_dims_valid,
@@ -36,6 +36,76 @@ pub const MAX_SCHUR_BLOCK_DIM: u32 = 4096;
 /// against catastrophic cancellation when `|g_W(u, 0)| >> |H(u) v_c|` (retaining `>= ~7`
 /// significant digits on diagonal entries; dense blocks additionally check `||H^{-1}||_inf * ||ΔH||_inf`).
 const MAX_SECANT_REL_ROUND_ERR: f64 = 1e-7;
+
+/// Maximum eliminated coefficient dimension `P` accepted by [`WoodburyLinearSpec`].
+pub const MAX_WOODBURY_P_DIM: usize = 256;
+
+/// Deterministic non-constant Rademacher probe directions in eliminated space `R^b`.
+///
+/// Always includes alternating signs `[+1, -1, +1, -1, ...]` for `b >= 2`, and a second
+/// deterministic splitmix64 Rademacher direction distinct from `±1` and `±alt` for `b >= 3`
+/// (falling back to `[+1, +1, -1, -1, ...]` if a collision ever occurs on tiny `b`).
+fn non_constant_probe_dirs(b: usize) -> Vec<Vec<f64>> {
+    if b < 2 {
+        return Vec::new();
+    }
+    let alt: Vec<f64> = (0..b)
+        .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+        .collect();
+    if b < 3 {
+        return vec![alt];
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ (b as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mut hashed = Vec::with_capacity(b);
+    for _ in 0..b {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        hashed.push(if (z & 1) == 0 { 1.0 } else { -1.0 });
+    }
+    let is_const = hashed.iter().all(|&v| v == hashed[0]);
+    let is_alt_or_neg = hashed.iter().zip(&alt).all(|(&a, &b)| a == b)
+        || hashed.iter().zip(&alt).all(|(&a, &b)| a == -b);
+    if is_const || is_alt_or_neg {
+        hashed = (0..b)
+            .map(|i| if (i / 2) % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+    }
+    vec![alt, hashed]
+}
+
+/// Verify that `g_w(u, 0) - g_w(u, v) == expected_action` entrywise for a probe direction `v`.
+fn check_probe_grad_diff(
+    g_w0: &[f64],
+    g1_full: &[f64],
+    elim_coords: &[usize],
+    expected_action: &[f64],
+    scale_hint: f64,
+) -> bool {
+    for (i, &idx) in elim_coords.iter().enumerate() {
+        let g0_i = g_w0[i];
+        let g1_i = g1_full[idx];
+        let diff = g0_i - g1_i;
+        let exp_i = expected_action[i];
+        if !g0_i.is_finite() || !g1_i.is_finite() || !diff.is_finite() || !exp_i.is_finite() {
+            return false;
+        }
+        let round_scale = g0_i.abs().max(g1_i.abs());
+        if round_scale > 0.0
+            && exp_i.abs() > 0.0
+            && f64::EPSILON * round_scale > MAX_SECANT_REL_ROUND_ERR * exp_i.abs()
+        {
+            return false;
+        }
+        let tol = 1e-7 * exp_i.abs().max(scale_hint);
+        if (diff - exp_i).abs() > tol {
+            return false;
+        }
+    }
+    true
+}
 
 #[inline]
 fn secant_diag_well_conditioned(g0: f64, g1: f64, diff: f64) -> bool {
@@ -444,11 +514,27 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         }
     }
 
+    /// Exact metered evaluation count performed by
+    /// [`SchurCollapsedTarget::try_enable_symbolic_diag_prec`] for an eliminated block of size `b`.
+    #[must_use]
+    pub const fn symbolic_diag_probe_cost(elim_dim: usize) -> u64 {
+        let extra = if elim_dim < 2 {
+            0
+        } else if elim_dim < 3 {
+            1
+        } else {
+            2
+        };
+        2 * (2 + extra)
+    }
+
     /// Verify candidate L2 symbolic diagonal precision expressions `H_{kk}(u_core)` against
     /// the real target's exact unit-step gradient secant at two distinct seeded spread probe
-    /// points covering different signs and scales; activates the `O(b)` analytical
-    /// `log det H_WW` + exact gradient fast path ONLY if every entry and `log det H_WW` match
-    /// within strict relative tolerance `1e-7`. Returns `(verified, probe_evals_used)`.
+    /// points covering different signs and scales, AND along deterministic non-constant
+    /// orthogonal/Rademacher directions (catching missing graph-Laplacian couplings `K` with
+    /// `K 1 = 0`). Activates the `O(b)` analytical `log det H_WW` + exact gradient fast path
+    /// ONLY if every entry, full gradient-difference vector, and `log det H_WW` match within
+    /// strict relative tolerance `1e-7`. Returns `(verified, probe_evals_used)`.
     pub fn try_enable_symbolic_diag_prec(&mut self, exprs: Vec<CompiledScalarExpr>) -> (bool, u64) {
         let b = self.spec.elim_dim();
         let c = self.spec.core_dim();
@@ -462,11 +548,16 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             .map(|j| -0.73 * (((j % 7) as f64) - 3.0) - 0.31)
             .collect();
         let probes = [u_probe_1, u_probe_2];
+        let extra_dirs = non_constant_probe_dirs(b);
         let d = self.spec.total_dim;
         let mut x0 = vec![0.0; d];
+        let mut x1 = vec![0.0; d];
         let mut g0 = vec![0.0; d];
+        let mut g1 = vec![0.0; d];
         let mut g_w0 = vec![0.0; b];
         let mut h_secant = vec![0.0; b];
+        let mut h_sym_vec = vec![0.0; b];
+        let mut expected_action = vec![0.0; b];
         let mut scratch = TapeScratch::default();
         let mut evals = 0u64;
 
@@ -487,6 +578,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             }
             let mut log_det_sym = 0.0_f64;
             let mut log_det_ref = 0.0_f64;
+            let mut max_h = 0.0_f64;
             for (i, expr) in exprs.iter().enumerate() {
                 let h_sym = expr.eval_val(u_probe, &mut scratch);
                 let h_ref = h_secant[i];
@@ -498,6 +590,8 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 {
                     return (false, evals);
                 }
+                h_sym_vec[i] = h_sym;
+                max_h = max_h.max(h_sym.abs());
                 log_det_sym += h_sym.ln();
                 log_det_ref += h_ref.ln();
             }
@@ -507,6 +601,29 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     > 1e-7 * log_det_ref.abs().max((b as f64) * 1e-1)
             {
                 return (false, evals);
+            }
+            // Check full gradient-difference vector along non-constant orthogonal/Rademacher
+            // directions to catch any missing off-diagonal coupling K with K * 1 = 0.
+            let scale_hint = max_h * 1e-9;
+            for dir in &extra_dirs {
+                x1.copy_from_slice(&x0);
+                for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                    x1[idx] += dir[i];
+                    expected_action[i] = h_sym_vec[i] * dir[i];
+                }
+                let lp1 = self.inner.log_density_grad(&x1, &mut g1);
+                evals += 1;
+                if !lp1.is_finite()
+                    || !check_probe_grad_diff(
+                        &g_w0,
+                        &g1,
+                        &self.spec.elim_coords,
+                        &expected_action,
+                        scale_hint,
+                    )
+                {
+                    return (false, evals);
+                }
             }
         }
         let mut groups: Vec<SymDiagPrecGroup> = Vec::new();
@@ -1333,6 +1450,661 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
     }
 }
 
+// =======================================================================================
+// Certified Woodbury low-rank Gaussian conditional block (N < P <= 256)
+// =======================================================================================
+
+/// Validated specification for a conditionally Gaussian block with precision
+/// `P(u) = D(u)^{-1} + X^T Sigma(u)^{-1} X`, `X in R^{N x P}`, `N < P <= 256`.
+#[derive(Clone, Debug)]
+pub struct WoodburyLinearSpec {
+    /// Total parameter dimension `d = core_coords.len() + elim_coords.len()`.
+    pub total_dim: usize,
+    /// Indices of eliminated regression coefficients `w` (`len == p_dim`).
+    pub elim_coords: Vec<usize>,
+    /// Indices of retained core parameters `u`.
+    pub core_coords: Vec<usize>,
+    /// Number of observations `N`.
+    pub n_obs: usize,
+    /// Number of eliminated regression coefficients `P`.
+    pub p_dim: usize,
+    /// Row-major `N x P` design matrix `X`.
+    pub design_x: Vec<f64>,
+    /// Strictly positive diagonal prior variance expressions `d_j(u)` (`len == p_dim`).
+    pub prior_var_exprs: Vec<CompiledScalarExpr>,
+    /// Strictly positive diagonal observation variance expressions `sigma_i^2(u)`
+    /// (`len == 1` for scalar shared variance or `len == n_obs` for heteroscedastic noise).
+    pub obs_var_exprs: Vec<CompiledScalarExpr>,
+}
+
+impl WoodburyLinearSpec {
+    /// Validate and construct a [`WoodburyLinearSpec`].
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new(
+        total_dim: usize,
+        elim_coords: Vec<usize>,
+        core_coords: Vec<usize>,
+        n_obs: usize,
+        p_dim: usize,
+        design_x: Vec<f64>,
+        prior_var_exprs: Vec<CompiledScalarExpr>,
+        obs_var_exprs: Vec<CompiledScalarExpr>,
+    ) -> Option<Self> {
+        if n_obs == 0
+            || n_obs >= p_dim
+            || p_dim > MAX_WOODBURY_P_DIM
+            || elim_coords.len() != p_dim
+            || prior_var_exprs.len() != p_dim
+            || (obs_var_exprs.len() != 1 && obs_var_exprs.len() != n_obs)
+            || design_x.len() != n_obs.checked_mul(p_dim)?
+            || design_x.iter().any(|x| !x.is_finite())
+            || core_coords.is_empty()
+            || core_coords.len().checked_add(p_dim)? != total_dim
+        {
+            return None;
+        }
+        let mut seen = vec![false; total_dim];
+        for &idx in elim_coords.iter().chain(core_coords.iter()) {
+            if idx >= total_dim || seen[idx] {
+                return None;
+            }
+            seen[idx] = true;
+        }
+        if seen.iter().any(|&s| !s) {
+            return None;
+        }
+        Some(Self {
+            total_dim,
+            elim_coords,
+            core_coords,
+            n_obs,
+            p_dim,
+            design_x,
+            prior_var_exprs,
+            obs_var_exprs,
+        })
+    }
+
+    /// Construct from an IR [`WoodburyLinearBlock`].
+    #[must_use]
+    pub fn from_model_block(total_dim: usize, block: &WoodburyLinearBlock) -> Option<Self> {
+        Self::new(
+            total_dim,
+            block.elim_coords.clone(),
+            block.core_coords.clone(),
+            block.n_obs,
+            block.p_dim,
+            block.design_x.clone(),
+            block.prior_var_exprs.clone(),
+            block.obs_var_exprs.clone(),
+        )
+    }
+
+    /// Number of eliminated regression coefficients `P`.
+    #[must_use]
+    pub const fn elim_dim(&self) -> usize {
+        self.p_dim
+    }
+
+    /// Number of retained core coordinates.
+    #[must_use]
+    pub const fn core_dim(&self) -> usize {
+        self.core_coords.len()
+    }
+}
+
+struct WoodburySolution {
+    d_vec: Vec<f64>,
+    sigma2_vec: Vec<f64>,
+    w_star: Vec<f64>,
+    g_w0_inf: f64,
+    /// Cholesky factor `L_M` (`N x N`) of `M = Sigma + X D X^T`.
+    chol_m: Vec<f64>,
+    log_det_p: f64,
+}
+
+/// Marginalized [`Target`] collapsing a `P`-dimensional conditionally Gaussian regression
+/// block (`N < P <= 256`) via the Woodbury identity and matrix determinant lemma in
+/// `O(N^2 P + N^3)` time per evaluation.
+pub struct WoodburyCollapsedTarget<'a, T: Target + ?Sized> {
+    inner: &'a T,
+    spec: WoodburyLinearSpec,
+    stationarity_failures: AtomicU64,
+    recovery_failures: AtomicU64,
+}
+
+impl<T: Target + ?Sized> core::fmt::Debug for WoodburyCollapsedTarget<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WoodburyCollapsedTarget")
+            .field("core_dim", &self.spec.core_dim())
+            .field("n_obs", &self.spec.n_obs)
+            .field("p_dim", &self.spec.p_dim)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a, T: Target + ?Sized> WoodburyCollapsedTarget<'a, T> {
+    /// Wrap `inner` with a validated [`WoodburyLinearSpec`].
+    #[must_use]
+    pub const fn new(inner: &'a T, spec: WoodburyLinearSpec) -> Self {
+        Self {
+            inner,
+            spec,
+            stationarity_failures: AtomicU64::new(0),
+            recovery_failures: AtomicU64::new(0),
+        }
+    }
+
+    /// Construct directly from an IR [`WoodburyLinearBlock`].
+    #[must_use]
+    pub fn from_model_block(
+        inner: &'a T,
+        total_dim: usize,
+        block: &WoodburyLinearBlock,
+    ) -> Option<Self> {
+        let spec = WoodburyLinearSpec::from_model_block(total_dim, block)?;
+        Some(Self::new(inner, spec))
+    }
+
+    /// Access the underlying specification.
+    #[must_use]
+    pub const fn spec(&self) -> &WoodburyLinearSpec {
+        &self.spec
+    }
+
+    /// Number of conditional-mode stationarity guard failures observed so far.
+    #[must_use]
+    pub fn stationarity_failures(&self) -> u64 {
+        self.stationarity_failures.load(Ordering::Relaxed)
+    }
+
+    /// Number of numerical failures observed so far.
+    #[must_use]
+    pub fn recovery_failures(&self) -> u64 {
+        self.recovery_failures.load(Ordering::Relaxed)
+    }
+
+    fn assemble(&self, u: &[f64], w: Option<&[f64]>, out: &mut [f64]) {
+        out.fill(0.0);
+        for (&idx, &val) in self.spec.core_coords.iter().zip(u.iter()) {
+            out[idx] = val;
+        }
+        if let Some(wv) = w {
+            for (&idx, &val) in self.spec.elim_coords.iter().zip(wv.iter()) {
+                out[idx] = val;
+            }
+        }
+    }
+
+    fn eval_variances(&self, u: &[f64], scratch: &mut TapeScratch) -> Option<(Vec<f64>, Vec<f64>)> {
+        let n = self.spec.n_obs;
+        let p = self.spec.p_dim;
+        let mut d_vec = Vec::with_capacity(p);
+        for expr in &self.spec.prior_var_exprs {
+            let v = expr.eval_val(u, scratch);
+            if !v.is_finite() || !(v > 0.0) {
+                return None;
+            }
+            d_vec.push(v);
+        }
+        let sigma2_vec: Vec<f64> = if self.spec.obs_var_exprs.len() == 1 {
+            let s2 = self.spec.obs_var_exprs[0].eval_val(u, scratch);
+            if !s2.is_finite() || !(s2 > 0.0) {
+                return None;
+            }
+            vec![s2; n]
+        } else {
+            let mut out = Vec::with_capacity(n);
+            for expr in &self.spec.obs_var_exprs {
+                let s2 = expr.eval_val(u, scratch);
+                if !s2.is_finite() || !(s2 > 0.0) {
+                    return None;
+                }
+                out.push(s2);
+            }
+            out
+        };
+        Some((d_vec, sigma2_vec))
+    }
+
+    /// Compute the exact precision action `(D^{-1} + X^T Sigma^{-1} X) v`.
+    fn precision_action(&self, d_vec: &[f64], sigma2_vec: &[f64], v: &[f64], out: &mut [f64]) {
+        let n = self.spec.n_obs;
+        let p = self.spec.p_dim;
+        let x = &self.spec.design_x;
+        let mut xv = vec![0.0; n];
+        for i in 0..n {
+            let row = &x[i * p..(i + 1) * p];
+            let mut s = 0.0;
+            for j in 0..p {
+                s += row[j] * v[j];
+            }
+            xv[i] = s / sigma2_vec[i];
+        }
+        for j in 0..p {
+            out[j] = v[j] / d_vec[j];
+        }
+        for i in 0..n {
+            let row = &x[i * p..(i + 1) * p];
+            let wi = xv[i];
+            for j in 0..p {
+                out[j] += row[j] * wi;
+            }
+        }
+    }
+
+    /// Verify the Woodbury block's precision `P(u) = D(u)^{-1} + X^T Sigma(u)^{-1} X` against
+    /// `self.inner.log_density_grad` at two distinct seeded probe points using the constant
+    /// vector and deterministic non-constant orthogonal/Rademacher directions (metered through
+    /// `self.inner`). Returns `(verified, probe_evals_used)`.
+    pub fn try_verify_probes(&self) -> (bool, u64) {
+        let c = self.spec.core_dim();
+        let p = self.spec.p_dim;
+        let d = self.spec.total_dim;
+        let u_probe_1: Vec<f64> = (0..c)
+            .map(|j| 0.17 * (((j % 5) as f64) - 2.0) + 0.05)
+            .collect();
+        let u_probe_2: Vec<f64> = (0..c)
+            .map(|j| -0.73 * (((j % 7) as f64) - 3.0) - 0.31)
+            .collect();
+        let mut dirs = vec![vec![1.0; p]];
+        dirs.extend(non_constant_probe_dirs(p));
+
+        let mut x0 = vec![0.0; d];
+        let mut x1 = vec![0.0; d];
+        let mut g0 = vec![0.0; d];
+        let mut g1 = vec![0.0; d];
+        let mut g_w0 = vec![0.0; p];
+        let mut expected = vec![0.0; p];
+        let mut scratch = TapeScratch::default();
+        let mut evals = 0u64;
+
+        for u_probe in [&u_probe_1, &u_probe_2] {
+            let Some((d_vec, sigma2_vec)) = self.eval_variances(u_probe, &mut scratch) else {
+                return (false, evals);
+            };
+            self.assemble(u_probe, None, &mut x0);
+            let lp0 = self.inner.log_density_grad(&x0, &mut g0);
+            evals += 1;
+            if !lp0.is_finite() {
+                return (false, evals);
+            }
+            for (j, &idx) in self.spec.elim_coords.iter().enumerate() {
+                g_w0[j] = g0[idx];
+            }
+            for dir in &dirs {
+                self.precision_action(&d_vec, &sigma2_vec, dir, &mut expected);
+                let max_e = expected.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                let scale_hint = max_e * 1e-9;
+                x1.copy_from_slice(&x0);
+                for (j, &idx) in self.spec.elim_coords.iter().enumerate() {
+                    x1[idx] += dir[j];
+                }
+                let lp1 = self.inner.log_density_grad(&x1, &mut g1);
+                evals += 1;
+                if !lp1.is_finite()
+                    || !check_probe_grad_diff(
+                        &g_w0,
+                        &g1,
+                        &self.spec.elim_coords,
+                        &expected,
+                        scale_hint,
+                    )
+                {
+                    return (false, evals);
+                }
+            }
+        }
+        (true, evals)
+    }
+
+    fn solve_woodbury(&self, u: &[f64], scratch: &mut TapeScratch) -> Option<WoodburySolution> {
+        let d = self.spec.total_dim;
+        let n = self.spec.n_obs;
+        let p = self.spec.p_dim;
+        if u.len() != self.spec.core_dim() || !simd::all_finite(u) {
+            return None;
+        }
+        let (d_vec, sigma2_vec) = self.eval_variances(u, scratch)?;
+
+        let mut x0 = vec![0.0; d];
+        self.assemble(u, None, &mut x0);
+        let mut g0 = vec![0.0; d];
+        let lp0 = self.inner.log_density_grad(&x0, &mut g0);
+        if !lp0.is_finite() {
+            return None;
+        }
+        let mut g_w0 = vec![0.0; p];
+        let mut g_w0_inf = 0.0_f64;
+        for (j, &idx) in self.spec.elim_coords.iter().enumerate() {
+            let gv = g0[idx];
+            if !gv.is_finite() {
+                self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            g_w0[j] = gv;
+            g_w0_inf = g_w0_inf.max(gv.abs());
+        }
+
+        // Form M = Sigma + X D X^T (symmetric N x N).
+        let x = &self.spec.design_x;
+        let mut m_mat = vec![0.0; n * n];
+        for i in 0..n {
+            m_mat[i * n + i] = sigma2_vec[i];
+        }
+        for i in 0..n {
+            let row_i = &x[i * p..(i + 1) * p];
+            for k in i..n {
+                let row_k = &x[k * p..(k + 1) * p];
+                let mut acc = 0.0;
+                for j in 0..p {
+                    acc += row_i[j] * d_vec[j] * row_k[j];
+                }
+                m_mat[i * n + k] += acc;
+                if k != i {
+                    m_mat[k * n + i] += acc;
+                }
+            }
+        }
+        if linalg::cholesky(&mut m_mat, n).is_err() {
+            self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        // log|P| = log|M| - log|Sigma| - log|D| (matrix determinant lemma).
+        let log_det_m = linalg::chol_log_det(&m_mat, n);
+        let log_det_sigma: f64 = sigma2_vec.iter().map(|s2| s2.ln()).sum();
+        let log_det_d: f64 = d_vec.iter().map(|dj| dj.ln()).sum();
+        let log_det_p = log_det_m - log_det_sigma - log_det_d;
+        if !log_det_p.is_finite() {
+            self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        // w* = D g_0 - D X^T M^{-1} (X D g_0).
+        let mut dg0 = vec![0.0; p];
+        for j in 0..p {
+            dg0[j] = d_vec[j] * g_w0[j];
+        }
+        let mut rhs = vec![0.0; n];
+        for i in 0..n {
+            let row = &x[i * p..(i + 1) * p];
+            let mut acc = 0.0;
+            for j in 0..p {
+                acc += row[j] * dg0[j];
+            }
+            rhs[i] = acc;
+        }
+        linalg::chol_solve_in_place(&m_mat, n, &mut rhs);
+
+        let mut w_star = dg0;
+        for i in 0..n {
+            let row = &x[i * p..(i + 1) * p];
+            let ri = rhs[i];
+            for j in 0..p {
+                w_star[j] -= d_vec[j] * row[j] * ri;
+            }
+        }
+        if !simd::all_finite(&w_star) {
+            self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+
+        Some(WoodburySolution {
+            d_vec,
+            sigma2_vec,
+            w_star,
+            g_w0_inf,
+            chol_m: m_mat,
+            log_det_p,
+        })
+    }
+
+    fn eval_marginal(&self, u: &[f64], grad_out: Option<&mut [f64]>) -> f64 {
+        let d = self.spec.total_dim;
+        let n = self.spec.n_obs;
+        let p = self.spec.p_dim;
+        let c = self.spec.core_dim();
+        let mut scratch = TapeScratch::default();
+        let Some(sol) = self.solve_woodbury(u, &mut scratch) else {
+            if let Some(g) = grad_out {
+                g.fill(0.0);
+            }
+            return f64::NEG_INFINITY;
+        };
+
+        let mut x_star = vec![0.0; d];
+        self.assemble(u, Some(&sol.w_star), &mut x_star);
+        let mut g_star = vec![0.0; d];
+        let lp_star = self.inner.log_density_grad(&x_star, &mut g_star);
+        if !lp_star.is_finite() {
+            self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+            if let Some(g) = grad_out {
+                g.fill(0.0);
+            }
+            return f64::NEG_INFINITY;
+        }
+
+        let mut g_w_star_inf = 0.0_f64;
+        for &idx in &self.spec.elim_coords {
+            let gv = g_star[idx];
+            if !gv.is_finite() {
+                self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+            g_w_star_inf = g_w_star_inf.max(gv.abs());
+        }
+        if !g_w_star_inf.is_finite() || g_w_star_inf > 1e-3 * (1.0 + sol.g_w0_inf) {
+            self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
+            if let Some(g) = grad_out {
+                g.fill(0.0);
+            }
+            return f64::NEG_INFINITY;
+        }
+
+        let lp_u = lp_star + (p as f64) * HALF_LN_2PI - 0.5 * sol.log_det_p;
+        if !lp_u.is_finite() {
+            self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+            if let Some(g) = grad_out {
+                g.fill(0.0);
+            }
+            return f64::NEG_INFINITY;
+        }
+
+        if let Some(grad) = grad_out {
+            if grad.len() != c {
+                grad.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+            for (j, &idx) in self.spec.core_coords.iter().enumerate() {
+                let gv = g_star[idx];
+                if !gv.is_finite() {
+                    self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                    grad.fill(0.0);
+                    return f64::NEG_INFINITY;
+                }
+                grad[j] = gv;
+            }
+
+            // Compute L_M^{-1} X (N x P) to get x_j^T M^{-1} x_j = ||z_j||^2.
+            let x = &self.spec.design_x;
+            let mut col_buf = vec![0.0; n];
+            for j in 0..p {
+                for i in 0..n {
+                    col_buf[i] = x[i * p + j];
+                }
+                linalg::solve_lower(&sol.chol_m, n, &mut col_buf);
+                let quad: f64 = col_buf.iter().map(|v| v * v).sum();
+                let d_log_det_dd = quad - sol.d_vec[j].recip();
+                let mult = -0.5 * d_log_det_dd;
+                let _ = self.spec.prior_var_exprs[j].eval_val_and_accum_grad(
+                    u,
+                    mult,
+                    grad,
+                    &mut scratch,
+                );
+            }
+
+            // Compute diag(M^{-1}) = sum_k (L_M^{-1})_{ki}^2 via M^{-1} = chol_inverse.
+            let m_inv = linalg::chol_inverse(&sol.chol_m, n);
+            if self.spec.obs_var_exprs.len() == 1 {
+                let mut mult_sum = 0.0;
+                for i in 0..n {
+                    mult_sum += -0.5 * (m_inv[i * n + i] - sol.sigma2_vec[i].recip());
+                }
+                let _ = self.spec.obs_var_exprs[0].eval_val_and_accum_grad(
+                    u,
+                    mult_sum,
+                    grad,
+                    &mut scratch,
+                );
+            } else {
+                for i in 0..n {
+                    let mult = -0.5 * (m_inv[i * n + i] - sol.sigma2_vec[i].recip());
+                    let _ = self.spec.obs_var_exprs[i].eval_val_and_accum_grad(
+                        u,
+                        mult,
+                        grad,
+                        &mut scratch,
+                    );
+                }
+            }
+
+            if !simd::all_finite(grad) {
+                self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                grad.fill(0.0);
+                return f64::NEG_INFINITY;
+            }
+        }
+        lp_u
+    }
+
+    /// Compute exact conditional mean `E[x | u]` and covariance `Cov(w | u) = D - D X^T M^{-1} X D`.
+    #[must_use]
+    pub fn conditional_full_moments(&self, u: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+        let mut scratch = TapeScratch::default();
+        let sol = self.solve_woodbury(u, &mut scratch)?;
+        let d = self.spec.total_dim;
+        let n = self.spec.n_obs;
+        let p = self.spec.p_dim;
+        let mut mean_full = vec![0.0; d];
+        self.assemble(u, Some(&sol.w_star), &mut mean_full);
+
+        // Compute ZD = L_M^{-1} X D (N x P), then Cov = D - (ZD)^T (ZD).
+        let x = &self.spec.design_x;
+        let mut zd = vec![0.0; n * p];
+        let mut col_buf = vec![0.0; n];
+        for j in 0..p {
+            let dj = sol.d_vec[j];
+            for i in 0..n {
+                col_buf[i] = x[i * p + j] * dj;
+            }
+            linalg::solve_lower(&sol.chol_m, n, &mut col_buf);
+            for i in 0..n {
+                zd[i * p + j] = col_buf[i];
+            }
+        }
+        let mut cov_w = vec![0.0; p * p];
+        for j in 0..p {
+            cov_w[j * p + j] = sol.d_vec[j];
+        }
+        for i in 0..n {
+            let row = &zd[i * p..(i + 1) * p];
+            for j in 0..p {
+                let rj = row[j];
+                for k in j..p {
+                    cov_w[j * p + k] -= rj * row[k];
+                }
+            }
+        }
+        for j in 0..p {
+            for k in (j + 1)..p {
+                cov_w[k * p + j] = cov_w[j * p + k];
+            }
+        }
+        if !simd::all_finite(&mean_full) || !simd::all_finite(&cov_w) {
+            self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some((mean_full, cov_w))
+    }
+
+    /// Exact conditional Gaussian draw `w ~ N(w*, P^{-1})` in `O(N P + N^2)` time via the
+    /// Matheron / Bhattacharya identity (zero `P x P` Cholesky factorization).
+    #[must_use]
+    pub fn lift_draw(&self, u: &[f64], rng: &mut Substream) -> Option<Vec<f64>> {
+        let mut scratch = TapeScratch::default();
+        let sol = self.solve_woodbury(u, &mut scratch)?;
+        let n = self.spec.n_obs;
+        let p = self.spec.p_dim;
+        let x = &self.spec.design_x;
+
+        let eps_w: Vec<f64> = (0..p)
+            .map(|j| sol.d_vec[j].sqrt() * rng.normal_f64())
+            .collect();
+        let mut rhs: Vec<f64> = (0..n)
+            .map(|i| {
+                let row = &x[i * p..(i + 1) * p];
+                let mut acc = sol.sigma2_vec[i].sqrt() * rng.normal_f64();
+                for j in 0..p {
+                    acc += row[j] * eps_w[j];
+                }
+                acc
+            })
+            .collect();
+        linalg::chol_solve_in_place(&sol.chol_m, n, &mut rhs);
+
+        let mut w = sol.w_star;
+        for j in 0..p {
+            w[j] += eps_w[j];
+        }
+        for i in 0..n {
+            let row = &x[i * p..(i + 1) * p];
+            let ri = rhs[i];
+            for j in 0..p {
+                w[j] -= sol.d_vec[j] * row[j] * ri;
+            }
+        }
+        let mut full = vec![0.0; self.spec.total_dim];
+        self.assemble(u, Some(&w), &mut full);
+        if !simd::all_finite(&full) {
+            return None;
+        }
+        Some(full)
+    }
+}
+
+impl<T: Target + ?Sized> Target for WoodburyCollapsedTarget<'_, T> {
+    fn dim(&self) -> usize {
+        self.spec.core_dim()
+    }
+
+    fn log_density(&self, u: &[f64]) -> f64 {
+        self.eval_marginal(u, None)
+    }
+
+    fn log_density_grad(&self, u: &[f64], grad: &mut [f64]) -> f64 {
+        self.eval_marginal(u, Some(grad))
+    }
+
+    fn normalization(&self) -> NormalizationProvenance {
+        self.inner.normalization()
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        let parent_names = self.inner.param_names();
+        self.spec
+            .core_coords
+            .iter()
+            .map(|&idx| parent_names[idx].clone())
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1748,7 +2520,11 @@ mod tests {
             .collect();
         let (ok_exact, probe_evals) = collapsed.try_enable_symbolic_diag_prec(exact_exprs);
         assert!(ok_exact);
-        assert_eq!(probe_evals, 4);
+        assert_eq!(
+            probe_evals,
+            SchurCollapsedTarget::<Counted<'_, DiagCondGaussian>>::symbolic_diag_probe_cost(b)
+        );
+        assert_eq!(probe_evals, 8);
         assert!(collapsed.has_symbolic_diag_prec());
 
         let before = counter.total();
@@ -2074,5 +2850,327 @@ mod tests {
         assert!(schur.recovery_failures() > 0);
         let mut g = [0.0; 1];
         assert!(!schur.log_density_grad(&[0.0], &mut g).is_finite());
+    }
+
+    #[test]
+    fn non_constant_probe_rejects_missing_graph_laplacian_coupling() {
+        use numenomics_ir::graph::Expr;
+
+        // Target has H = diag(h) + K where K is a ring graph Laplacian with K * 1 = 0.
+        // A constant probe (+1, +1, ..., +1) sees exact diag(h) and passes!
+        // The non-constant Rademacher probes MUST catch and reject the missing Laplacian K.
+        struct LaplacianHiddenTarget {
+            b: usize,
+            h_diag: f64,
+            kappa: f64,
+        }
+        impl Target for LaplacianHiddenTarget {
+            fn dim(&self) -> usize {
+                1 + self.b
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let u = x[0];
+                let mut lp = -0.5 * u * u;
+                for i in 0..self.b {
+                    let wi = x[1 + i];
+                    let wn = x[1 + (i + 1) % self.b];
+                    lp -= 0.5 * self.h_diag * wi * wi;
+                    lp -= 0.5 * self.kappa * (wi - wn) * (wi - wn);
+                }
+                lp
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                grad[0] = -x[0];
+                for i in 0..self.b {
+                    let wi = x[1 + i];
+                    let wp = x[1 + (i + self.b - 1) % self.b];
+                    let wn = x[1 + (i + 1) % self.b];
+                    grad[1 + i] = -self.h_diag * wi - self.kappa * (2.0 * wi - wp - wn);
+                }
+                self.log_density(x)
+            }
+        }
+
+        let b = 6;
+        let t = LaplacianHiddenTarget {
+            b,
+            h_diag: 2.0,
+            kappa: 0.75,
+        };
+        let spec = SchurCollapseSpec::new(
+            1 + b,
+            (1..=b).collect(),
+            vec![0],
+            (0..b).map(|i| (i, i)).collect(),
+            vec![0; b],
+            1,
+            vec![],
+            1,
+            0,
+        )
+        .unwrap();
+        let mut schur = SchurCollapsedTarget::new_exact_secant(&t, spec);
+        let claimed_diag: Vec<CompiledScalarExpr> = (0..b)
+            .map(|_| CompiledScalarExpr::from_expr(&Expr::c(2.0)))
+            .collect();
+        let (ok, evals) = schur.try_enable_symbolic_diag_prec(claimed_diag);
+        assert!(
+            !ok,
+            "missing graph-Laplacian coupling K (K*1=0) must be rejected by non-constant setup probes"
+        );
+        assert!(!schur.has_symbolic_diag_prec());
+        assert!(evals >= 3);
+    }
+
+    #[test]
+    fn woodbury_n80_p120_exact_marginal_grad_moments_and_lift() {
+        use numenomics_ir::graph::Expr;
+
+        // Synthetic horseshoe-like high-dimensional regression: N = 80, P = 120.
+        // Core params u = [log_tau, log_sigma, log_lambda_shift] (c = 3)
+        //   d_j(u) = exp(2 * u[0] + alpha_j * u[2])  for j = 0..P
+        //   sigma^2(u) = exp(2 * u[1])
+        //   y ~ N(X w, sigma^2 I_N), w_j ~ N(0, d_j(u))
+        let n = 80usize;
+        let p = 120usize;
+        let c = 3usize;
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next_f = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            ((z >> 11) as f64) / ((1_u64 << 53) as f64) * 2.0 - 1.0
+        };
+        let design_x: Vec<f64> = (0..n * p).map(|_| 0.25 * next_f()).collect();
+        let y: Vec<f64> = (0..n).map(|_| next_f()).collect();
+        let alpha: Vec<f64> = (0..p).map(|j| 0.3 + 0.01 * (j as f64)).collect();
+
+        struct HorseshoeReg {
+            n: usize,
+            p: usize,
+            x: Vec<f64>,
+            y: Vec<f64>,
+            alpha: Vec<f64>,
+        }
+        impl HorseshoeReg {
+            fn d_vec(&self, u: &[f64]) -> Vec<f64> {
+                self.alpha
+                    .iter()
+                    .map(|&a| (2.0 * u[0] + a * u[2]).exp())
+                    .collect()
+            }
+            fn sigma2(u: &[f64]) -> f64 {
+                (2.0 * u[1]).exp()
+            }
+            fn brute_marginal_lp(&self, u: &[f64]) -> f64 {
+                // Exact P x P Cholesky reference for marginal log density.
+                let (n, p) = (self.n, self.p);
+                let d_vec = self.d_vec(u);
+                let s2 = Self::sigma2(u);
+                let mut prec = vec![0.0; p * p];
+                let mut g0 = vec![0.0; p];
+                for j in 0..p {
+                    prec[j * p + j] = d_vec[j].recip();
+                }
+                for i in 0..n {
+                    let row = &self.x[i * p..(i + 1) * p];
+                    let inv_s2 = s2.recip();
+                    let yi = self.y[i];
+                    for j in 0..p {
+                        g0[j] += row[j] * yi * inv_s2;
+                        for k in j..p {
+                            let v = row[j] * row[k] * inv_s2;
+                            prec[j * p + k] += v;
+                            if k != j {
+                                prec[k * p + j] += v;
+                            }
+                        }
+                    }
+                }
+                linalg::cholesky(&mut prec, p).unwrap();
+                let log_det_p = linalg::chol_log_det(&prec, p);
+                let w_star = linalg::chol_solve(&prec, p, &g0);
+                let mut full = vec![0.0; 3 + p];
+                full[..3].copy_from_slice(u);
+                full[3..].copy_from_slice(&w_star);
+                self.log_density(&full) + (p as f64) * HALF_LN_2PI - 0.5 * log_det_p
+            }
+        }
+        impl Target for HorseshoeReg {
+            fn dim(&self) -> usize {
+                3 + self.p
+            }
+            fn log_density(&self, z: &[f64]) -> f64 {
+                let mut g = vec![0.0; self.dim()];
+                self.log_density_grad(z, &mut g)
+            }
+            fn log_density_grad(&self, z: &[f64], grad: &mut [f64]) -> f64 {
+                let u = &z[..3];
+                let w = &z[3..];
+                let d_vec = self.d_vec(u);
+                let s2 = Self::sigma2(u);
+                let inv_s2 = s2.recip();
+                let (n, p) = (self.n, self.p);
+                let mut lp = -0.5 * (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+                grad.fill(0.0);
+                grad[0] = -u[0];
+                grad[1] = -u[1];
+                grad[2] = -u[2];
+                for j in 0..p {
+                    let dj = d_vec[j];
+                    let wj = w[j];
+                    let q = wj * wj / dj;
+                    lp += -0.5 * q - 0.5 * dj.ln() - HALF_LN_2PI;
+                    grad[0] += q - 1.0;
+                    grad[2] += 0.5 * self.alpha[j] * (q - 1.0);
+                    grad[3 + j] = -wj / dj;
+                }
+                for i in 0..n {
+                    let row = &self.x[i * p..(i + 1) * p];
+                    let mut eta = 0.0;
+                    for j in 0..p {
+                        eta += row[j] * w[j];
+                    }
+                    let r = self.y[i] - eta;
+                    let q = r * r * inv_s2;
+                    lp += -0.5 * q - 0.5 * s2.ln() - HALF_LN_2PI;
+                    grad[1] += q - 1.0;
+                    let g_eta = r * inv_s2;
+                    for j in 0..p {
+                        grad[3 + j] += row[j] * g_eta;
+                    }
+                }
+                lp
+            }
+        }
+
+        let target = HorseshoeReg {
+            n,
+            p,
+            x: design_x.clone(),
+            y: y.clone(),
+            alpha: alpha.clone(),
+        };
+        let prior_var_exprs: Vec<CompiledScalarExpr> = alpha
+            .iter()
+            .map(|&a| {
+                CompiledScalarExpr::from_expr(
+                    &(Expr::c(2.0) * Expr::Slot(0) + Expr::c(a) * Expr::Slot(2)).exp(),
+                )
+            })
+            .collect();
+        let obs_var_exprs = vec![CompiledScalarExpr::from_expr(
+            &(Expr::c(2.0) * Expr::Slot(1)).exp(),
+        )];
+        let spec = WoodburyLinearSpec::new(
+            c + p,
+            (c..c + p).collect(),
+            (0..c).collect(),
+            n,
+            p,
+            design_x,
+            prior_var_exprs,
+            obs_var_exprs,
+        )
+        .expect("valid woodbury spec");
+        let wb = WoodburyCollapsedTarget::new(&target, spec);
+
+        // Multi-direction non-constant setup probes must pass.
+        let (ok, probe_evals) = wb.try_verify_probes();
+        assert!(ok, "Woodbury probes must pass on exact target");
+        assert_eq!(probe_evals, 8);
+
+        // Exact marginal log-density matches brute-force P x P Cholesky to < 1e-10.
+        let u = [0.25, -0.35, 0.15];
+        let mut grad = [0.0; 3];
+        let lp_wb = wb.log_density_grad(&u, &mut grad);
+        let lp_ref = target.brute_marginal_lp(&u);
+        assert!(
+            (lp_wb - lp_ref).abs() < 1e-10,
+            "Woodbury lp={lp_wb} brute={lp_ref} diff={}",
+            (lp_wb - lp_ref).abs()
+        );
+
+        // Exact gradient matches central finite differences to < 1e-8.
+        let eps = 1e-5;
+        for j in 0..c {
+            let mut up = u;
+            let mut um = u;
+            up[j] += eps;
+            um[j] -= eps;
+            let fd = (wb.log_density(&up) - wb.log_density(&um)) / (2.0 * eps);
+            assert!(
+                (grad[j] - fd).abs() < 1e-8,
+                "grad[{j}]={} fd={fd} diff={}",
+                grad[j],
+                (grad[j] - fd).abs()
+            );
+        }
+
+        // Exact conditional mean & covariance match brute-force P^{-1} to < 1e-10.
+        let (mean_full, cov_w) = wb.conditional_full_moments(&u).expect("moments ok");
+        let d_vec = target.d_vec(&u);
+        let s2 = HorseshoeReg::sigma2(&u);
+        let mut prec = vec![0.0; p * p];
+        let mut g0 = vec![0.0; p];
+        for j in 0..p {
+            prec[j * p + j] = d_vec[j].recip();
+        }
+        for i in 0..n {
+            let row = &target.x[i * p..(i + 1) * p];
+            let inv_s2 = s2.recip();
+            for j in 0..p {
+                g0[j] += row[j] * y[i] * inv_s2;
+                for k in j..p {
+                    let v = row[j] * row[k] * inv_s2;
+                    prec[j * p + k] += v;
+                    if k != j {
+                        prec[k * p + j] += v;
+                    }
+                }
+            }
+        }
+        linalg::cholesky(&mut prec, p).unwrap();
+        let w_ref = linalg::chol_solve(&prec, p, &g0);
+        let cov_ref = linalg::chol_inverse(&prec, p);
+        for j in 0..p {
+            assert!(
+                (mean_full[c + j] - w_ref[j]).abs() < 1e-10,
+                "mean[{j}] diff={}",
+                (mean_full[c + j] - w_ref[j]).abs()
+            );
+            for k in 0..p {
+                assert!(
+                    (cov_w[j * p + k] - cov_ref[j * p + k]).abs() < 1e-10,
+                    "cov[{j},{k}] diff={}",
+                    (cov_w[j * p + k] - cov_ref[j * p + k]).abs()
+                );
+            }
+        }
+
+        // Matheron O(NP + N^2) lift_draw empirical mean & variance check.
+        let n_draws = 1_500usize;
+        let mut sum0 = 0.0;
+        let mut sumsq0 = 0.0;
+        for s in 0..n_draws {
+            let mut rng = Substream::new(777, PhaseDomain::Production, s as u32, 0);
+            let draw = wb.lift_draw(&u, &mut rng).expect("lift ok");
+            let diff = draw[c] - mean_full[c];
+            sum0 += diff;
+            sumsq0 += diff * diff;
+        }
+        let emp_mean = sum0 / (n_draws as f64);
+        let emp_var = sumsq0 / (n_draws as f64) - emp_mean * emp_mean;
+        let true_var = cov_w[0];
+        assert!(
+            emp_mean.abs() < 0.1 * true_var.sqrt(),
+            "emp_mean={emp_mean}"
+        );
+        assert!(
+            (emp_var - true_var).abs() < 0.15 * true_var,
+            "emp_var={emp_var} true_var={true_var}"
+        );
     }
 }
