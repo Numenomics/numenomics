@@ -1121,3 +1121,39 @@ fn consecutive_gq_constrain_calls_advance_rng_state() {
         "consecutive worker GQ draws must keep advancing PRNG state"
     );
 }
+
+#[test]
+fn param_names_for_matches_include_tp_and_gq_across_inprocess_and_worker() {
+    let libs = mock_libs();
+    let inproc = BridgeStanOracle::open(BridgeStanConfig::new(&libs.threaded_ad))
+        .expect("open threaded oracle");
+    let worker = BridgeStanOracle::open(
+        BridgeStanConfig::new(&libs.nonthreaded_fd).with_non_threaded_policy(
+            NonThreadedPolicy::WorkerProcessPool(StanPoolConfig {
+                worker_binary: Some(PathBuf::from(WORKER_BIN)),
+                ..StanPoolConfig::default()
+            }),
+        ),
+    )
+    .expect("open worker oracle");
+
+    for oracle in [&inproc, &worker] {
+        assert_eq!(oracle.param_names_for(false, false), &["mu", "sigma"]);
+        assert_eq!(oracle.param_num_for(false, false), 2);
+        assert_eq!(
+            oracle.param_names_for(true, false),
+            &["mu", "sigma", "tp_sum"]
+        );
+        assert_eq!(oracle.param_num_for(true, false), 3);
+        assert_eq!(
+            oracle.param_names_for(false, true),
+            &["mu", "sigma", "gq_draw"]
+        );
+        assert_eq!(oracle.param_num_for(false, true), 3);
+        assert_eq!(
+            oracle.param_names_for(true, true),
+            &["mu", "sigma", "tp_sum", "gq_draw"]
+        );
+        assert_eq!(oracle.param_num_for(true, true), 4);
+    }
+}

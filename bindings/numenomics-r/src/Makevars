@@ -9,6 +9,7 @@ all: $(SHLIB)
 
 $(SHLIB): $(STATLIB) $(OBJECTS)
 
+.PHONY: $(STATLIB)
 $(STATLIB):
 	cargo build --release --manifest-path=rust/Cargo.toml --target-dir=$(TARGET_DIR) --features r-runtime
 

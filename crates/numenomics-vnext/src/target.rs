@@ -529,6 +529,14 @@ impl<O: SyncOracle> core::fmt::Debug for SyncOracleTarget<O> {
     }
 }
 
+impl<O: SyncOracle> SyncOracleTarget<O> {
+    /// Borrow the underlying [`SyncOracle`].
+    #[must_use]
+    pub const fn oracle(&self) -> &O {
+        &self.oracle
+    }
+}
+
 impl<O> SyncOracleTarget<O>
 where
     O: SyncOracle,
