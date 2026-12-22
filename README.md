@@ -4,7 +4,7 @@
 
 Numenomics is a Rust library for Bayesian posterior inference, with bindings for Python, R, Julia, C, BridgeStan, Vulkan GPUs, and WebAssembly.
 
-- **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`) adapts to computational budgets and model geometry, with earlier releases kept under versioned submodules (`cascade::v02`–`cascade::v05`). See [docs/CASCADE.md](docs/CASCADE.md) for version details and extended examples.
+- **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`, currently v0.7) adapts to computational budgets and model geometry, with versioned submodules (`cascade::v02`–`cascade::v06`) kept for reproducibility. See [docs/CASCADE.md](docs/CASCADE.md) for version details and extended examples.
 - **Ecosystem:** [numenomics.com](https://numenomics.com) · [APIN benchmarks](https://apin.numenomics.com) · [Inference Atlas](https://atlas.numenomics.com) · [Research papers](https://papers.numenomics.com) · [Mechanized proofs (`pudding`)](https://github.com/Numenomics/pudding)
 
 The logo was painted by my [lovely mom](https://www.artandfun.net/).
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For custom log-density oracles, Cascade (`run_cascade`), simulation-based inference (`Prism`, `DeFinettiEpistemicPFN`), and specialized samplers, see [docs/CASCADE.md](docs/CASCADE.md) and [`crates/numenomics-engine/examples/`](crates/numenomics-engine/examples/).
+For custom log-density oracles, Cascade (`run_cascade_v06` / `run_cascade_v06_with_model`), simulation-based inference (`Prism`, `DeFinettiEpistemicPFN`), and specialized samplers, see [docs/CASCADE.md](docs/CASCADE.md) and [`crates/numenomics-engine/examples/`](crates/numenomics-engine/examples/).
 
 ### Python
 
@@ -42,14 +42,31 @@ funnel = numenomics.run_nuts_golden("neals_funnel", dim=10, n_chains=4, n_draws=
 
 ### R
 
-Results convert directly to `posterior::draws_array`:
+Install the R package from source (`R CMD INSTALL bindings/numenomics-r`, requires Cargo / `rustc >= 1.89`). Results convert directly to `posterior::draws_array`:
 
 ```r
-res <- numenomics::numenomics_sample_stan(
-  "model_model.so", data_json = "data.json", n_chains = 4L, n_warmup = 250L, n_draws = 1000L
+# Latest Cascade sampler on a BridgeStan-compiled model (returns constrained draws + lp__)
+res <- numenomics::numenomics_sample_stan_cascade(
+  "model_model.so", data_json = "data.json", n_chains = 4L, draws_per_chain = 1000L, cores = 4L
 )
 posterior::summarise_draws(res$draws)
 ```
+
+To fit `brms` models with Cascade (requires `brms`, `rstan`, and [`bridgestan`](https://roualdes.github.io/bridgestan/R)):
+
+```r
+fit <- numenomics::brm_cascade(
+  y ~ x + (1 | group),
+  data = my_data,
+  chains = 4L,
+  iter = 2000L,
+  cores = 4L
+)
+summary(fit)
+brms::pp_check(fit)
+```
+
+For NUTS on BridgeStan models, `numenomics::numenomics_sample_stan()` is also available.
 
 ### Julia & C ABI
 
@@ -79,7 +96,7 @@ let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 | Crate | Role |
 | :--- | :--- |
 | [`numenomics-engine`](crates/numenomics-engine/src/lib.rs) | Top-level Rust facade, versioned `cascade` module, `numenomics-worker` binary, and runnable examples |
-| [`numenomics-vnext`](crates/numenomics-vnext/src/lib.rs) | Cascade v0.5 (`cascade`) and Cascade v0.3 (`tce`, structural dispatcher, `StateGraph` MBAR) |
+| [`numenomics-vnext`](crates/numenomics-vnext/src/lib.rs) | Cascade v0.7 (`cascade::v06`, default), Cascade v0.5 (`cascade`), and Cascade v0.3 (`tce`, structural dispatcher, `StateGraph` MBAR) |
 | [`numenomics-algo`](crates/numenomics-algo/src/lib.rs) | NUTS, MAMS, Jet-Sheaf Atlas, Polished INLA, Coalescence HMC, Compiler-Reparam HMC, CROWN-OS\*, Stein-SOS, Aegis-ABI, GenBayes, Bayes-AFL, Lévy-Curl, and Cascade v0.2 |
 | [`cascade-next`](crates/cascade-next/src/lib.rs) | Cascade v0.4 frozen-transport and conditional-shell kernels |
 | [`numenomics-sbi`](crates/numenomics-sbi/src/lib.rs) | `Prism` simulation-based posterior estimation and `DeFinettiEpistemicPFN` joint predictive networks |
@@ -90,7 +107,7 @@ let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 | [`numenomics-diag`](crates/numenomics-diag/src/lib.rs) | HZ-PSIS, rank-normalized split-$\hat{R}$, and bulk/tail ESS |
 | [`numenomics-core`](crates/numenomics-core/src/lib.rs) | Oracle traits, run plans, `Philox-4x32-10` RNG, result types, and pure-Rust certificate verifiers |
 | [`numenomics-kernels`](crates/numenomics-kernels/README.md) | `#![no_std]` discrete and bit-level primitives with colocated `cargo-anneal` MIR proofs (`proofs/`) |
-| [`bindings/`](bindings/) | Python (`numenomics-py`), R (`numenomics-r`), C/Julia (`numenomics-ffi`, `julia/`), and WebAssembly (`numenomics-wasm`) |
+| [`bindings/`](bindings/) | Python (`numenomics-py`), R (`numenomics-r`, with Cascade and `brms` support), C/Julia (`numenomics-ffi`, `julia/`), and WebAssembly (`numenomics-wasm`) |
 
 ## Build and test
 
