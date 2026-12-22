@@ -5,9 +5,11 @@
 //! Zero OS threads, filesystem, sockets, `libloading`, GPU runtimes, BLAS/LAPACK, or `std::time`.
 
 pub mod cert;
+pub mod dense;
 pub mod golden;
 pub mod oracle;
 pub mod plan;
 pub mod result;
 pub mod rng;
 pub mod simd;
+pub mod vmath;

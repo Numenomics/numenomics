@@ -473,7 +473,57 @@ pub(crate) fn apply_un<T: Real>(op: UnOp, x: &T) -> T {
     }
 }
 
-fn apply_bin<T: Real>(op: BinOp, a: T, b: T) -> T {
+/// `d op(x) / dx` at `x = va`, given `vi = op(va)`.
+pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
+    match op {
+        UnOp::Neg => -1.0,
+        UnOp::Exp => vi,
+        UnOp::Ln => va.recip(),
+        // Zero at zero, as in Stan: a radicand that underflows is flat, not infinitely steep.
+        UnOp::Sqrt if vi == 0.0 => 0.0,
+        UnOp::Sqrt => 0.5 / vi,
+        UnOp::Square | UnOp::PowI(2) => 2.0 * va,
+        UnOp::Recip => -(vi * vi),
+        UnOp::Abs => {
+            if va > 0.0 {
+                1.0
+            } else if va < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        }
+        UnOp::Sin => va.cos(),
+        UnOp::Cos => -va.sin(),
+        UnOp::Ln1p => (1.0 + va).recip(),
+        UnOp::Expm1 => vi + 1.0,
+        UnOp::Sigmoid => vi * (1.0 - vi),
+        UnOp::Softplus => {
+            if va >= 0.0 {
+                (1.0 + (-va).exp()).recip()
+            } else {
+                let e = va.exp();
+                e / (1.0 + e)
+            }
+        }
+        UnOp::LogSigmoid => {
+            if va >= 0.0 {
+                let e = (-va).exp();
+                e / (1.0 + e)
+            } else {
+                (1.0 + va.exp()).recip()
+            }
+        }
+        UnOp::PowI(0) => 0.0,
+        UnOp::PowI(1) => 1.0,
+        UnOp::PowI(n) => f64::from(n) * va.powi(n - 1),
+        UnOp::Erf | UnOp::NormalLcdf | UnOp::NormalLccdf | UnOp::Lgamma => {
+            apply_un(op, &Dual::seed(va, 1.0)).d
+        }
+    }
+}
+
+pub(crate) fn apply_bin<T: Real>(op: BinOp, a: T, b: T) -> T {
     match op {
         BinOp::Add => a + b,
         BinOp::Sub => a - b,
@@ -481,6 +531,38 @@ fn apply_bin<T: Real>(op: BinOp, a: T, b: T) -> T {
         BinOp::Div => a / b,
         BinOp::LogAddExp => T::log_add_exp(&a, &b),
         BinOp::LogDiffExp => T::log_diff_exp(&a, &b),
+    }
+}
+
+/// `(d op(a, b) / da, d op(a, b) / db)`.
+#[inline]
+pub(crate) fn bin_derivatives(op: BinOp, a: f64, b: f64) -> (f64, f64) {
+    match op {
+        BinOp::Add => (1.0, 1.0),
+        BinOp::Sub => (1.0, -1.0),
+        BinOp::Mul => (b, a),
+        BinOp::Div => (b.recip(), -(a / b) / b),
+        BinOp::LogAddExp => {
+            if a.is_nan() || b.is_nan() {
+                (f64::NAN, f64::NAN)
+            } else if a == f64::NEG_INFINITY {
+                (0.0, 1.0)
+            } else if b == f64::NEG_INFINITY {
+                (1.0, 0.0)
+            } else {
+                let e = (-(a - b).abs()).exp();
+                let inv = (1.0 + e).recip();
+                if a >= b {
+                    (inv, e * inv)
+                } else {
+                    (e * inv, inv)
+                }
+            }
+        }
+        BinOp::LogDiffExp => (
+            apply_bin(op, Dual::seed(a, 1.0), Dual::cst(b)).d,
+            apply_bin(op, Dual::cst(a), Dual::seed(b, 1.0)).d,
+        ),
     }
 }
 
@@ -748,98 +830,15 @@ impl LocalTape {
                 TNode::Un(op, a) => {
                     let va = vals[a as usize];
                     let vi = vals[i];
-                    let d = match op {
-                        UnOp::Neg => -1.0,
-                        UnOp::Exp => vi,
-                        UnOp::Ln => va.recip(),
-                        UnOp::Sqrt => 0.5 / vi,
-                        UnOp::Square | UnOp::PowI(2) => 2.0 * va,
-                        UnOp::Recip => -(vi * vi),
-                        UnOp::Abs => {
-                            if va > 0.0 {
-                                1.0
-                            } else if va < 0.0 {
-                                -1.0
-                            } else {
-                                0.0
-                            }
-                        }
-                        UnOp::Sin => va.cos(),
-                        UnOp::Cos => -va.sin(),
-                        UnOp::Ln1p => (1.0 + va).recip(),
-                        UnOp::Expm1 => vi + 1.0,
-                        UnOp::Sigmoid => vi * (1.0 - vi),
-                        UnOp::Softplus => {
-                            if va >= 0.0 {
-                                (1.0 + (-va).exp()).recip()
-                            } else {
-                                let e = va.exp();
-                                e / (1.0 + e)
-                            }
-                        }
-                        UnOp::LogSigmoid => {
-                            if va >= 0.0 {
-                                let e = (-va).exp();
-                                e / (1.0 + e)
-                            } else {
-                                (1.0 + va.exp()).recip()
-                            }
-                        }
-                        UnOp::PowI(0) => 0.0,
-                        UnOp::PowI(1) => 1.0,
-                        UnOp::PowI(n) => f64::from(n) * va.powi(n - 1),
-                        UnOp::Erf | UnOp::NormalLcdf | UnOp::NormalLccdf | UnOp::Lgamma => {
-                            apply_un(op, &Dual::seed(va, 1.0)).d
-                        }
-                    };
+                    let d = un_derivative(op, va, vi);
                     adj[a as usize] += g * d;
                 }
                 TNode::Bin(op, a, b) => {
                     let va = vals[a as usize];
                     let vb = vals[b as usize];
-                    match op {
-                        BinOp::Add => {
-                            adj[a as usize] += g;
-                            adj[b as usize] += g;
-                        }
-                        BinOp::Sub => {
-                            adj[a as usize] += g;
-                            adj[b as usize] -= g;
-                        }
-                        BinOp::Mul => {
-                            adj[a as usize] += g * vb;
-                            adj[b as usize] += g * va;
-                        }
-                        BinOp::Div => {
-                            adj[a as usize] += g / vb;
-                            adj[b as usize] -= (g * (va / vb)) / vb;
-                        }
-                        BinOp::LogAddExp => {
-                            let (da, db) = if va.is_nan() || vb.is_nan() {
-                                (f64::NAN, f64::NAN)
-                            } else if va == f64::NEG_INFINITY {
-                                (0.0, 1.0)
-                            } else if vb == f64::NEG_INFINITY {
-                                (1.0, 0.0)
-                            } else if va >= vb {
-                                let e = (vb - va).exp();
-                                let inv = (1.0 + e).recip();
-                                (inv, e * inv)
-                            } else {
-                                let e = (va - vb).exp();
-                                let inv = (1.0 + e).recip();
-                                (e * inv, inv)
-                            };
-                            adj[a as usize] += g * da;
-                            adj[b as usize] += g * db;
-                        }
-                        BinOp::LogDiffExp => {
-                            let da = apply_bin(op, Dual::seed(va, 1.0), Dual::cst(vb)).d;
-                            let db = apply_bin(op, Dual::cst(va), Dual::seed(vb, 1.0)).d;
-                            adj[a as usize] += g * da;
-                            adj[b as usize] += g * db;
-                        }
-                    }
+                    let (da, db) = bin_derivatives(op, va, vb);
+                    adj[a as usize] += g * da;
+                    adj[b as usize] += g * db;
                 }
             }
         }

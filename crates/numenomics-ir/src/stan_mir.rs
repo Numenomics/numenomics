@@ -30,6 +30,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
+mod density;
+
+use crate::compiled_density::{CompiledDensity, DensityBuilder};
 use crate::error::{IrError, IrResult};
 use crate::graph::{
     BlockId, Expr, FactorGraph, FactorKind, LinearGaussianSpec, LocalTape, NoiseKind, OffsetKind,
@@ -37,6 +40,7 @@ use crate::graph::{
 };
 use crate::schema::{SupportConstraint, VarType};
 use crate::wiener::Boundary;
+use density::Curved;
 
 // =======================================================================================
 // S-expressions
@@ -788,80 +792,19 @@ pub fn lift_stan_mir_with_options(
     data_json: &str,
     options: LiftOptions,
 ) -> IrResult<LiftedModel> {
-    let prog = Sexp::parse(mir)?.strip_meta();
     let info = info.map(parse_info).transpose()?;
-    let data: Json = serde_json::from_str(data_json).map_err(|e| IrError::Parse {
-        offset: e.column(),
-        message: e.to_string(),
-    })?;
-    let section = |name: &str| -> Option<&Sexp> {
-        prog.list()?
-            .iter()
-            .find(|s| s.head() == Some(name))
-            .and_then(|s| s.list()?.get(1))
-    };
-    let input_vars = section("input_vars").ok_or_else(|| unsupported("missing input_vars"))?;
-    let prepare = section("prepare_data").ok_or_else(|| unsupported("missing prepare_data"))?;
-    let log_prob = section("log_prob").ok_or_else(|| unsupported("missing log_prob"))?;
-    let outputs = section("output_vars").ok_or_else(|| unsupported("missing output_vars"))?;
-
-    let mut ex = Exec::new();
+    let Prepared {
+        mut ex,
+        params,
+        log_prob,
+    } = Prepared::new(mir, data_json)?;
     ex.peel_enabled = options.peel_leading_affine;
-    // User-defined functions.
-    if let Some(fns) = section("functions_block") {
-        parse_functions_block(fns, &mut ex.user_fns);
-    }
-    // Input declarations.
-    for v in input_vars.list().unwrap_or(&[]) {
-        let l = v.list().unwrap_or(&[]);
-        if let (Some(name), Some(ty)) = (l.first().and_then(Sexp::atom), l.get(2)) {
-            ex.inputs.insert(name.to_string(), ty.clone());
-        }
-    }
-    ex.data = Some(data);
-    ex.mode = Mode::Data;
-    for s in prepare.list().unwrap_or(&[]) {
-        ex.exec(s)?;
-    }
-    for name in ex.scopes[0].keys() {
-        ex.data_only.insert(name.clone());
-    }
-    // Parameters.
-    let mut params = Vec::new();
-    for v in outputs.list().unwrap_or(&[]) {
-        let l = v.list().unwrap_or(&[]);
-        let (Some(name), Some(fields)) = (l.first().and_then(Sexp::atom), l.get(2)) else {
-            continue;
-        };
-        if fields.field("out_block").and_then(Sexp::atom) != Some("Parameters") {
-            continue;
-        }
-        params.push((
-            name.to_string(),
-            fields
-                .field("out_constrained_st")
-                .cloned()
-                .unwrap_or(Sexp::Atom("SReal".into())),
-            fields
-                .field("out_unconstrained_st")
-                .cloned()
-                .unwrap_or(Sexp::Atom("SReal".into())),
-            fields
-                .field("out_trans")
-                .cloned()
-                .unwrap_or(Sexp::Atom("Identity".into())),
-        ));
-    }
     let typed = ex.bind_parameters(&params);
     let mut l0_reason = typed.as_ref().err().map(ToString::to_string);
-    if l0_reason.is_none() {
-        ex.mode = Mode::Model;
-        ex.scopes.push(BTreeMap::new());
-        let stmts = log_prob.list().unwrap_or(&[]);
-        let result = ex.exec_log_prob_stmts(stmts, &[]);
-        if let Err(e) = result {
-            l0_reason = Some(e.to_string());
-        }
+    if l0_reason.is_none()
+        && let Err(e) = ex.exec_log_prob(&log_prob)
+    {
+        l0_reason = Some(e.to_string());
     }
     let mut report = LiftReport {
         level: LiftLevel::L2,
@@ -923,7 +866,113 @@ pub fn lift_stan_mir_with_options(
     })
 }
 
-const WHITELIST: [&str; 24] = [
+/// Unconstrained and constrained types and the transform of one parameter, in that order after
+/// the name: `(name, constrained type, unconstrained type, transform)`.
+type ParamDecl = (String, Sexp, Sexp, Sexp);
+
+/// A parsed program after `prepare_data` has run.
+struct Prepared {
+    ex: Exec,
+    params: Vec<ParamDecl>,
+    log_prob: Sexp,
+}
+
+impl Prepared {
+    fn new(mir: &str, data_json: &str) -> IrResult<Self> {
+        let prog = Sexp::parse(mir)?.strip_meta();
+        let data: Json = serde_json::from_str(data_json).map_err(|e| IrError::Parse {
+            offset: e.column(),
+            message: e.to_string(),
+        })?;
+        let section = |name: &str| -> Option<&Sexp> {
+            prog.list()?
+                .iter()
+                .find(|s| s.head() == Some(name))
+                .and_then(|s| s.list()?.get(1))
+        };
+        let input_vars = section("input_vars").ok_or_else(|| unsupported("missing input_vars"))?;
+        let prepare = section("prepare_data").ok_or_else(|| unsupported("missing prepare_data"))?;
+        let log_prob = section("log_prob").ok_or_else(|| unsupported("missing log_prob"))?;
+        let outputs = section("output_vars").ok_or_else(|| unsupported("missing output_vars"))?;
+
+        let mut ex = Exec::new();
+        // User-defined functions.
+        if let Some(fns) = section("functions_block") {
+            parse_functions_block(fns, &mut ex.user_fns);
+        }
+        // Input declarations.
+        for v in input_vars.list().unwrap_or(&[]) {
+            let l = v.list().unwrap_or(&[]);
+            if let (Some(name), Some(ty)) = (l.first().and_then(Sexp::atom), l.get(2)) {
+                ex.inputs.insert(name.to_string(), ty.clone());
+            }
+        }
+        ex.data = Some(data);
+        ex.mode = Mode::Data;
+        for s in prepare.list().unwrap_or(&[]) {
+            ex.exec(s)?;
+        }
+        for name in ex.scopes[0].keys() {
+            ex.data_only.insert(name.clone());
+        }
+        // Parameters.
+        let mut params = Vec::new();
+        for v in outputs.list().unwrap_or(&[]) {
+            let l = v.list().unwrap_or(&[]);
+            let (Some(name), Some(fields)) = (l.first().and_then(Sexp::atom), l.get(2)) else {
+                continue;
+            };
+            if fields.field("out_block").and_then(Sexp::atom) != Some("Parameters") {
+                continue;
+            }
+            params.push((
+                name.to_string(),
+                fields
+                    .field("out_constrained_st")
+                    .cloned()
+                    .unwrap_or(Sexp::Atom("SReal".into())),
+                fields
+                    .field("out_unconstrained_st")
+                    .cloned()
+                    .unwrap_or(Sexp::Atom("SReal".into())),
+                fields
+                    .field("out_trans")
+                    .cloned()
+                    .unwrap_or(Sexp::Atom("Identity".into())),
+            ));
+        }
+        Ok(Self {
+            ex,
+            params,
+            log_prob: log_prob.clone(),
+        })
+    }
+}
+
+/// Compile the log-density of a Stan model for evaluation alone.
+///
+/// [`lift_stan_mir`] keeps a model symbolic, because structural passes read its expressions.
+/// Here only the value matters, so results are computed once and referred to by name. That
+/// covers what has no symbolic form of useful size: matrix factorizations, initial value
+/// problems and long recurrences.
+///
+/// # Errors
+/// Returns what the compiled density does not cover. Nothing is approximated.
+pub(crate) fn lift_density(mir: &str, data_json: &str) -> Result<CompiledDensity, String> {
+    let lift = || -> IrResult<DensityBuilder> {
+        let mut p = Prepared::new(mir, data_json)?;
+        p.ex.density_only = true;
+        p.ex.bind_parameters(&p.params)?;
+        p.ex.exec_log_prob(&p.log_prob)?;
+        p.ex.density
+            .take()
+            .ok_or_else(|| unsupported("a model without parameters"))
+    };
+    lift().map_err(|e| e.to_string())?.finish()
+}
+
+const WHITELIST: [&str; 25] = [
+    "bernoulli",
     "normal",
     "std_normal",
     "student_t",
@@ -1206,6 +1255,10 @@ fn stmt_slices_use_var(rest: &[Sexp], outer: &[&[Sexp]], name: &str) -> bool {
 }
 
 struct Exec {
+    /// Lower for evaluation ([`lift_density`]) instead of structure.
+    density_only: bool,
+    /// Receives every factor and value of a density lift, once the parameters are known.
+    density: Option<DensityBuilder>,
     scopes: Vec<Scope>,
     inputs: BTreeMap<String, Sexp>,
     user_fns: BTreeMap<String, UserFnEntry>,
@@ -1382,6 +1435,8 @@ fn is_accumulation(name: &str, rhs: &Sexp) -> bool {
 impl Exec {
     fn new() -> Self {
         Self {
+            density_only: false,
+            density: None,
             scopes: vec![BTreeMap::new()],
             inputs: BTreeMap::new(),
             user_fns: BTreeMap::new(),
@@ -1404,6 +1459,30 @@ impl Exec {
             budget: DATA_OP_BUDGET,
             unrolling: None,
         }
+    }
+
+    fn exec_log_prob(&mut self, log_prob: &Sexp) -> IrResult<()> {
+        self.mode = Mode::Model;
+        self.scopes.push(BTreeMap::new());
+        self.exec_log_prob_stmts(log_prob.list().unwrap_or(&[]), &[])
+    }
+
+    fn n_factors(&self) -> usize {
+        self.graph.factors().len()
+    }
+
+    /// Add a factor to the graph, or to the density of a density lift. The latter has no place
+    /// for opaque leaves: they fail with their reason.
+    fn add_factor(&mut self, label: String, kind: FactorKind, args: &[Expr]) -> IrResult<()> {
+        if !self.density_only {
+            return self.graph.add_factor(label, kind, args).map(|_| ());
+        }
+        if let FactorKind::OpaqueLeaf(spec) = &kind {
+            return Err(unsupported(spec.name.clone()));
+        }
+        self.builder()?
+            .add_factor(&kind, args)
+            .map_err(|e| unsupported(format!("factor `{label}`: {e}")))
     }
 
     fn tick(&mut self, n: usize) -> IrResult<()> {
@@ -1446,6 +1525,7 @@ impl Exec {
             self.unrolling = None;
             if self.budget == 0
                 && !self.in_user_fn
+                && !self.density_only
                 && let Err(err) = &result
             {
                 return self.havoc_loop(body, &err.to_string());
@@ -1558,8 +1638,8 @@ impl Exec {
         }
         let slots = self.opaque_deps_for_expr(expr);
         let index = self.statements.len();
-        let label = format!("opaque#{index}[{}]", self.graph.factors().len());
-        self.graph.add_factor(
+        let label = format!("opaque#{index}[{}]", self.n_factors());
+        self.add_factor(
             label,
             FactorKind::OpaqueLeaf(OpaqueLeafSpec {
                 name: format!("hidden target effect in {context}"),
@@ -1596,7 +1676,7 @@ impl Exec {
         let mut visited_fns = BTreeSet::new();
         if self.stmt_may_touch_target(body, &mut visited_fns) {
             let index = self.statements.len();
-            self.graph.add_factor(
+            self.add_factor(
                 format!("opaque#{index}"),
                 FactorKind::OpaqueLeaf(OpaqueLeafSpec {
                     name: format!("loop: {reason}"),
@@ -1617,6 +1697,10 @@ impl Exec {
     /// Reject the new value of a loop-carried variable once its expression tree has grown
     /// past what a structural pass can use, so that unrolling a recurrence stays linear.
     fn check_recurrence_growth(&mut self, name: &str, value: Tensor) -> IrResult<Tensor> {
+        if self.density_only {
+            // Values are already bound; no expression grows with the loop.
+            return Ok(value);
+        }
         let Some(carried) = &mut self.unrolling else {
             return Ok(value);
         };
@@ -1882,11 +1966,27 @@ impl Exec {
     }
 
     /// Create typed blocks and bind parameter values (L1/L2).
-    fn bind_parameters(&mut self, params: &[(String, Sexp, Sexp, Sexp)]) -> IrResult<()> {
+    fn bind_parameters(&mut self, params: &[ParamDecl]) -> IrResult<()> {
         let mut subst: Vec<(String, Sexp, Sexp, usize)> = Vec::new();
+        let mut curved: Vec<(String, Curved, Tensor)> = Vec::new();
         for (name, cst, _, tr) in params {
             let (kind, shape, _) = self.sized_type(cst)?;
             let replicated = Self::data_dependent_extent(cst);
+            if self.density_only
+                && let Some(c) = Curved::of(tr)
+            {
+                let n = c.unconstrained_len(kind, &shape)?;
+                let real = VarType::Continuous;
+                let id = self.graph.add_block(name.clone(), real, &[n], replicated)?;
+                let off = self.graph.blocks()[id.0].con_offset;
+                let raw = (off..off + n).map(Expr::Slot).collect();
+                let raw = Tensor {
+                    data: raw,
+                    ..Tensor::zeros(kind, shape, false)
+                };
+                curved.push((name.clone(), c, raw));
+                continue;
+            }
             let (vt, sub) = self.transform_of(tr)?;
             let ty = vt.unwrap_or(VarType::Continuous);
             if matches!(ty, VarType::Constrained(SupportConstraint::Simplex))
@@ -1913,6 +2013,13 @@ impl Exec {
             if let Some((k, args)) = sub {
                 subst.push((name.clone(), k, args, off));
             }
+        }
+        if self.density_only {
+            self.density = Some(DensityBuilder::new(&self.graph).map_err(unsupported)?);
+        }
+        for (name, c, raw) in curved {
+            let value = self.constrain(&name, c, raw)?;
+            self.param_vals.insert(name, value);
         }
         // Parameter-dependent bounds and offset/multiplier transforms: exact substitution
         // with explicit log-Jacobian factors (after all raw blocks exist).
@@ -1964,23 +2071,16 @@ impl Exec {
             }
             let jsum = sum_e(jac);
             if jsum.as_const().is_none_or(|c| c.abs() > 0.0) {
-                self.graph.add_factor(
-                    format!("jacobian({name})"),
-                    FactorKind::Expression,
-                    &[jsum],
-                )?;
+                self.add_factor(format!("jacobian({name})"), FactorKind::Expression, &[jsum])?;
             }
-            let t = Tensor { data: vals, ..raw };
+            let t = self.settle(Tensor { data: vals, ..raw })?;
             self.param_vals.insert(name, t);
         }
         self.scopes.pop();
         Ok(())
     }
 
-    fn l0_blocks(
-        &mut self,
-        params: &[(String, Sexp, Sexp, Sexp)],
-    ) -> IrResult<(FactorGraph, Vec<ParamBinding>)> {
+    fn l0_blocks(&mut self, params: &[ParamDecl]) -> IrResult<(FactorGraph, Vec<ParamBinding>)> {
         let mut g = FactorGraph::new();
         let mut b = Vec::new();
         for (name, cst, unc, tr) in params {
@@ -2387,7 +2487,7 @@ impl Exec {
                         .and_then(|v| self.check_recurrence_growth(&name, v))
                     {
                         Ok(t) => Val::T(t),
-                        Err(_) if self.mode == Mode::Model => {
+                        Err(_) if self.mode == Mode::Model && !self.density_only => {
                             self.emit_opaque_target_effect(e, &format!("decl `{name}`"))?;
                             Val::Opaque(self.deps(e))
                         }
@@ -2420,7 +2520,7 @@ impl Exec {
                     .and_then(|v| self.check_recurrence_growth(&name, v))
                 {
                     Ok(v) => v,
-                    Err(e) if self.mode == Mode::Data => return Err(e),
+                    Err(e) if self.mode == Mode::Data || self.density_only => return Err(e),
                     Err(_) => {
                         self.emit_opaque_target_effect(rhs, &format!("assignment to `{name}`"))?;
                         let reads = self.deps(rhs);
@@ -2703,6 +2803,9 @@ impl Exec {
                         {
                             self.has_log_sum_exp = true;
                         }
+                        if self.density_only && name == "integrate_ode_rk45" {
+                            return self.integrate_ode(&args);
+                        }
                         let vals = match args
                             .iter()
                             .map(|a| self.eval(a))
@@ -2717,6 +2820,10 @@ impl Exec {
                             }
                         };
                         let n: usize = vals.iter().map(Tensor::numel).sum();
+                        if self.density.is_some() {
+                            self.tick(n)?;
+                            return self.density_function(&name, &vals);
+                        }
                         self.tick(n.saturating_add(matmul_cost(&name, &vals)))?;
                         let res = stanlib(&name, &vals)?;
                         let limit = if name == "log_sum_exp" || name == "log_mix" {
@@ -2795,39 +2902,11 @@ impl Exec {
                                 return Err(err);
                             }
                         };
-                        let mut arg_scope = Scope::new();
-                        for (param_name, val) in uf.args.into_iter().zip(vals) {
-                            arg_scope.insert(param_name, Val::T(val).into());
+                        let result = self.call_user_function(&name, uf, vals);
+                        if result.is_err() && !self.in_target_expr {
+                            self.emit_opaque_target_effect(e, &format!("user fn `{name}`"))?;
                         }
-                        let saved_scopes = std::mem::replace(&mut self.scopes, vec![arg_scope]);
-                        let saved_param_vals = std::mem::take(&mut self.param_vals);
-                        let saved_in_user_fn = std::mem::replace(&mut self.in_user_fn, true);
-                        let saved_ret = self.return_val.take();
-                        let saved_unrolling = self.unrolling.take();
-                        let mut err = None;
-                        for stmt in &uf.body {
-                            if self.return_val.is_some() {
-                                break;
-                            }
-                            if let Err(e) = self.exec(stmt) {
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                        let ret = std::mem::replace(&mut self.return_val, saved_ret);
-                        self.in_user_fn = saved_in_user_fn;
-                        self.unrolling = saved_unrolling;
-                        self.param_vals = saved_param_vals;
-                        self.scopes = saved_scopes;
-                        if let Some(err) = err {
-                            if !self.in_target_expr {
-                                self.emit_opaque_target_effect(e, &format!("user fn `{name}`"))?;
-                            }
-                            return Err(err);
-                        }
-                        ret.ok_or_else(|| {
-                            unsupported(format!("user function `{name}` did not return a value"))
-                        })
+                        result
                     }
                     Some("CompilerInternal") => {
                         let which = f
@@ -2853,7 +2932,7 @@ impl Exec {
                         match which {
                             "FnMakeArray" | "FnMakeRowVec" => {
                                 if vals.iter().any(|v| !v.is_scalar()) {
-                                    return Err(unsupported("array of non-scalars"));
+                                    return stack(which == "FnMakeArray", &vals);
                                 }
                                 let int = vals.iter().all(|v| v.int);
                                 let kind = if which == "FnMakeArray" {
@@ -2877,6 +2956,39 @@ impl Exec {
         }
     }
 
+    /// Run a user function on evaluated arguments, one per parameter.
+    fn call_user_function(
+        &mut self,
+        name: &str,
+        uf: UserFn,
+        vals: Vec<Tensor>,
+    ) -> IrResult<Tensor> {
+        let params = uf.args.into_iter().zip(vals);
+        let arg_scope: Scope = params.map(|(p, v)| (p, Val::T(v).into())).collect();
+        let saved_scopes = std::mem::replace(&mut self.scopes, vec![arg_scope]);
+        let saved_param_vals = std::mem::take(&mut self.param_vals);
+        let saved_in_user_fn = std::mem::replace(&mut self.in_user_fn, true);
+        let saved_ret = self.return_val.take();
+        let saved_unrolling = self.unrolling.take();
+        let mut result = Ok(());
+        for stmt in &uf.body {
+            if self.return_val.is_some() {
+                break;
+            }
+            result = self.exec(stmt);
+            if result.is_err() {
+                break;
+            }
+        }
+        let ret = std::mem::replace(&mut self.return_val, saved_ret);
+        self.in_user_fn = saved_in_user_fn;
+        self.unrolling = saved_unrolling;
+        self.param_vals = saved_param_vals;
+        self.scopes = saved_scopes;
+        result?;
+        ret.ok_or_else(|| unsupported(format!("user function `{name}` did not return a value")))
+    }
+
     // ------------------------------------------------------------------ target +=
 
     fn target(&mut self, e: &Sexp, scalar: bool) -> IrResult<()> {
@@ -2896,13 +3008,13 @@ impl Exec {
         let description = dist
             .clone()
             .unwrap_or_else(|| "target += expression".to_string());
-        let before = self.graph.factors().len();
+        let before = self.n_factors();
         if dist.is_none() && scalar {
             let opaque_reason = self.target_additive(e, index)?;
             self.statements.push(StatementLift {
                 index,
                 description,
-                factors: self.graph.factors().len() - before,
+                factors: self.n_factors() - before,
                 opaque_reason,
             });
             return Ok(());
@@ -2942,11 +3054,7 @@ impl Exec {
                 // Constant terms are kept as a slot-free log-offset factor: they shift
                 // `ln p` (and the absolute evidence) exactly as Stan's `target` does.
                 if s.as_const() != Some(0.0) {
-                    self.graph.add_factor(
-                        format!("target#{index}"),
-                        FactorKind::Expression,
-                        &[s],
-                    )?;
+                    self.add_factor(format!("target#{index}"), FactorKind::Expression, &[s])?;
                 }
                 Ok(())
             }),
@@ -2963,7 +3071,7 @@ impl Exec {
                 if let Some(d) = &dist {
                     self.unsupported_dists.insert(d.clone());
                 }
-                self.graph.add_factor(
+                self.add_factor(
                     format!("opaque#{index}"),
                     FactorKind::OpaqueLeaf(OpaqueLeafSpec {
                         name: format!("{description}: {err}"),
@@ -2977,7 +3085,7 @@ impl Exec {
         self.statements.push(StatementLift {
             index,
             description,
-            factors: self.graph.factors().len() - before,
+            factors: self.n_factors() - before,
             opaque_reason,
         });
         Ok(())
@@ -3039,7 +3147,7 @@ impl Exec {
                 } else {
                     format!("target#{index}[{}]", k + 1)
                 };
-                self.graph.add_factor(label, FactorKind::Expression, &[x])?;
+                self.add_factor(label, FactorKind::Expression, &[x])?;
             }
         }
         let n_opaque = opaque.len();
@@ -3050,7 +3158,7 @@ impl Exec {
             } else {
                 format!("opaque#{index}[{}]", k + 1)
             };
-            self.graph.add_factor(
+            self.add_factor(
                 label,
                 FactorKind::OpaqueLeaf(OpaqueLeafSpec {
                     name: format!("target += summand: {reason}"),
@@ -3177,11 +3285,14 @@ impl Exec {
             }
             return self.add_all(d, index, specs);
         }
-        if d == "normal" {
+        if self.density_only && self.density_distribution(d, vals, index)? {
+            return Ok(());
+        }
+        if d == "normal" && !self.density_only {
             need(3)?;
             if let Some(lg) = recognize_linear_gaussian(&vals[0], &vals[1], &vals[2]) {
                 let (spec, args) = lg;
-                self.graph.add_factor(
+                self.add_factor(
                     format!("normal#{index}"),
                     FactorKind::LinearGaussian(Box::new(spec)),
                     &args,
@@ -3202,7 +3313,7 @@ impl Exec {
             "std_normal" => 1,
             "student_t" => 4,
             "wiener" => 5,
-            "poisson" | "poisson_log" | "bernoulli_logit" | "exponential" => 2,
+            "poisson" | "poisson_log" | "bernoulli" | "bernoulli_logit" | "exponential" => 2,
             _ => {
                 return Err(unsupported(format!(
                     "distribution {d} outside the L2 whitelist"
@@ -3254,8 +3365,14 @@ impl Exec {
                     (FactorKind::Poisson { k }, vec![lam])
                 }
                 _ => {
-                    let y = konst(0)?;
-                    (FactorKind::BernoulliLogit { y: y > 0.5 }, vec![a(1)])
+                    let y = konst(0)? > 0.5;
+                    let kind = if d == "bernoulli" {
+                        let y = u64::from(y);
+                        FactorKind::Binomial { y, n: 1 }
+                    } else {
+                        FactorKind::BernoulliLogit { y }
+                    };
+                    (kind, vec![a(1)])
                 }
             };
             specs.push(spec);
@@ -3310,7 +3427,7 @@ impl Exec {
                 noise,
                 hoisted: None,
             };
-            self.graph.add_factor(
+            self.add_factor(
                 format!("normal_id_glm#{index}"),
                 FactorKind::LinearGaussian(Box::new(spec)),
                 &args,
@@ -3436,16 +3553,11 @@ impl Exec {
             } else {
                 format!("{d}#{index}[{}]", i + 1)
             };
-            self.graph
-                .add_factor(
-                    label,
-                    FactorKind::OpaqueLeaf(OpaqueLeafSpec {
-                        name: format!("{d}_lpdf: {err}"),
-                        handle: None,
-                    }),
-                    &args,
-                )
-                .ok()?;
+            let leaf = FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                name: format!("{d}_lpdf: {err}"),
+                handle: None,
+            });
+            self.add_factor(label, leaf, &args).ok()?;
         }
         Some(())
     }
@@ -3463,7 +3575,7 @@ impl Exec {
             } else {
                 format!("{d}#{index}[{}]", i + 1)
             };
-            self.graph.add_factor(label, kind, &args)?;
+            self.add_factor(label, kind, &args)?;
         }
         Ok(())
     }
@@ -4003,6 +4115,46 @@ fn zip(a: &Tensor, b: &Tensor, f: &dyn Fn(Expr, Expr) -> Expr, int: bool) -> IrR
     })
 }
 
+/// `{a, b, ...}` of equally shaped containers, or the matrix with rows `[a; b; ...]`.
+fn stack(array: bool, parts: &[Tensor]) -> IrResult<Tensor> {
+    let first = &parts[0];
+    if parts
+        .iter()
+        .any(|p| (p.kind, &p.shape) != (first.kind, &first.shape))
+    {
+        return Err(unsupported("container of differently shaped values"));
+    }
+    if array {
+        // Arrays are stored row-major throughout, matrices inside them included.
+        let rows = |p: &Tensor| match p.kind {
+            Kind::Matrix => transpose(p).map(|t| t.data),
+            _ => Ok(p.data.clone()),
+        };
+        return Ok(Tensor {
+            kind: Kind::Array,
+            shape: [&[parts.len()], &first.shape[..]].concat(),
+            data: parts
+                .iter()
+                .map(rows)
+                .collect::<IrResult<Vec<_>>>()?
+                .concat(),
+            int: parts.iter().all(|p| p.int),
+        });
+    }
+    if first.kind != Kind::RowVector {
+        return Err(unsupported("matrix of rows that are not row vectors"));
+    }
+    let cols = first.numel();
+    Ok(Tensor {
+        kind: Kind::Matrix,
+        shape: vec![parts.len(), cols],
+        data: (0..cols)
+            .flat_map(|j| parts.iter().map(move |p| p.data[j].clone()))
+            .collect(),
+        int: false,
+    })
+}
+
 fn cmp(a: &Tensor, b: &Tensor, f: fn(f64, f64) -> bool) -> IrResult<Tensor> {
     let (x, y) = (a.as_const()?, b.as_const()?);
     Ok(Tensor::scalar(
@@ -4172,7 +4324,7 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             }
             zip(a, b, &|x, y| (y * x.ln()).exp(), false)
         }
-        "Transpose__" => transpose(arg(0)?),
+        "Transpose__" | "transpose" => transpose(arg(0)?),
         "Less__" => cmp(arg(0)?, arg(1)?, |a, b| a < b),
         "Leq__" => cmp(arg(0)?, arg(1)?, |a, b| a <= b),
         "Greater__" => cmp(arg(0)?, arg(1)?, |a, b| a > b),
@@ -4290,6 +4442,17 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             };
             #[allow(clippy::cast_precision_loss)]
             Ok(Tensor::scalar(Expr::Const(n as f64), true))
+        }
+        "dims" => {
+            #[allow(clippy::cast_precision_loss)]
+            let dims = arg(0)?.shape.iter().map(|&n| Expr::Const(n as f64));
+            Ok(Tensor::vector(Kind::Array, dims.collect(), true))
+        }
+        "prod" => {
+            let t = arg(0)?;
+            let product = t.data.iter().cloned().reduce(mul_e);
+            let product = product.unwrap_or(Expr::Const(1.0));
+            Ok(Tensor::scalar(product, t.int))
         }
         "min" | "max" => {
             let vals: Vec<f64> = if v.len() == 1 {

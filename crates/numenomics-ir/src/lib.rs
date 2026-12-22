@@ -31,19 +31,24 @@
     clippy::type_complexity
 )]
 
+mod array_map;
+pub mod compiled_density;
 pub mod error;
 pub mod graph;
 pub mod interval;
 pub mod linalg;
 pub mod model_graph;
+mod ode;
 pub mod oracle;
 pub mod planner;
+mod program;
 pub mod scalar;
 pub mod schema;
 pub mod special;
 pub mod stan_mir;
 pub mod wiener;
 
+pub use compiled_density::{CompiledDensity, CompiledDensityStats, DensityScratch};
 pub use error::{IrError, IrResult};
 pub use graph::{FactorGraph, FactorKind, Plate};
 pub use interval::{Interval, RayTaylor1, TaylorJet2};
@@ -54,6 +59,7 @@ pub use model_graph::{
 };
 pub use oracle::GraphOracle;
 pub use planner::{BackSampler, CompiledModelPlan, PlannerConfig, compile};
+pub use program::{ExprBatch, ExprBatchScratch};
 pub use schema::{SupportConstraint, VarType};
 pub use stan_mir::{
     AffinePeel, LiftLevel, LiftOptions, LiftedModel, lift_stan_mir, lift_stan_mir_with_options,

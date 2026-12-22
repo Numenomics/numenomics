@@ -17,7 +17,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
 use numenomics_core::simd;
-use numenomics_ir::{CompiledScalarExpr, TapeScratch, WoodburyLinearBlock};
+use numenomics_ir::{
+    CompiledScalarExpr, ExprBatch, ExprBatchScratch, TapeScratch, WoodburyLinearBlock,
+};
 use numenomics_kernels::v06_checkers::{
     v06_cpr_color_conflict, v06_ir_pass_admit_structural, v06_output_contract_allows_rqmc,
     v06_schur_block_dims_valid,
@@ -405,11 +407,11 @@ pub enum SchurHessianMode {
     ExactSecant,
 }
 
-/// Deduplicated symbolic diagonal precision group: one unique expression shared by
-/// `members` eliminated coordinates in `0..b`.
-struct SymDiagPrecGroup {
-    expr: CompiledScalarExpr,
-    members: Vec<usize>,
+/// Symbolic diagonal precision: the distinct expressions, evaluated in one batch, and the
+/// eliminated coordinates in `0..b` that share each of them.
+struct SymDiagPrec {
+    exprs: ExprBatch,
+    members: Vec<Vec<usize>>,
 }
 
 /// Thread-local zero-allocation scratch buffers for [`SchurCollapsedTarget`].
@@ -426,7 +428,8 @@ struct SchurScratch {
     group_h: Vec<f64>,
     h_mat: Vec<f64>,
     g_u: Vec<f64>,
-    tape: TapeScratch,
+    exprs: ExprBatchScratch,
+    group_seed: Vec<f64>,
 }
 
 impl SchurScratch {
@@ -444,7 +447,8 @@ impl SchurScratch {
             group_h: Vec::new(),
             h_mat: Vec::new(),
             g_u: Vec::new(),
-            tape: TapeScratch::default(),
+            exprs: ExprBatchScratch::default(),
+            group_seed: Vec::new(),
         }
     }
 
@@ -468,6 +472,7 @@ impl SchurScratch {
         }
         if self.group_h.len() < n_groups {
             self.group_h.resize(n_groups, 0.0);
+            self.group_seed.resize(n_groups, 0.0);
         }
         if need_dense && self.h_mat.len() < b * b {
             self.h_mat.resize(b * b, 0.0);
@@ -486,7 +491,7 @@ pub struct SchurCollapsedTarget<'a, T: Target + ?Sized> {
     inner: &'a T,
     spec: SchurCollapseSpec,
     hessian_mode: SchurHessianMode,
-    symbolic_diag_prec: Option<Vec<SymDiagPrecGroup>>,
+    symbolic_diag_prec: Option<SymDiagPrec>,
     stationarity_failures: AtomicU64,
     recovery_failures: AtomicU64,
 }
@@ -686,18 +691,20 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 }
             }
         }
-        let mut groups: Vec<SymDiagPrecGroup> = Vec::new();
+        let mut distinct: Vec<CompiledScalarExpr> = Vec::new();
+        let mut members: Vec<Vec<usize>> = Vec::new();
         for (i, expr) in exprs.into_iter().enumerate() {
-            if let Some(g) = groups.iter_mut().find(|g| g.expr == expr) {
-                g.members.push(i);
+            if let Some(g) = distinct.iter().position(|e| *e == expr) {
+                members[g].push(i);
             } else {
-                groups.push(SymDiagPrecGroup {
-                    expr,
-                    members: vec![i],
-                });
+                distinct.push(expr);
+                members.push(vec![i]);
             }
         }
-        self.symbolic_diag_prec = Some(groups);
+        let Ok(exprs) = ExprBatch::compile(&distinct, self.spec.core_dim()) else {
+            return (false, evals);
+        };
+        self.symbolic_diag_prec = Some(SymDiagPrec { exprs, members });
         (true, evals)
     }
 
@@ -706,7 +713,10 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let d = self.spec.total_dim;
         let b = self.spec.elim_dim();
         let c = self.spec.core_dim();
-        let n_groups = self.symbolic_diag_prec.as_ref().map_or(0, Vec::len);
+        let n_groups = self
+            .symbolic_diag_prec
+            .as_ref()
+            .map_or(0, |p| p.members.len());
         let need_dense = !self.spec.is_diagonal;
         SCHUR_TLS.with(|cell| {
             if let Ok(mut sc) = cell.try_borrow_mut() {
@@ -929,11 +939,12 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
 
         if self.spec.is_diagonal {
             let mut diag = vec![0.0; b];
-            if let Some(groups) = &self.symbolic_diag_prec {
-                let mut scratch = TapeScratch::default();
-                for g in groups {
-                    let h = g.expr.eval_val(u, &mut scratch);
-                    for &i in &g.members {
+            if let Some(prec) = &self.symbolic_diag_prec {
+                let mut group_h = vec![0.0; prec.members.len()];
+                prec.exprs
+                    .eval(u, &mut group_h, &mut ExprBatchScratch::default());
+                for (members, h) in prec.members.iter().zip(group_h) {
+                    for &i in members {
                         diag[i] = h;
                     }
                 }
@@ -1026,7 +1037,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
     }
 
     /// Zero-allocation fast path for diagonal symbolic precision evaluation (log-density and
-    /// optional exact gradient), evaluating each deduplicated precision tape ONCE.
+    /// optional exact gradient), evaluating the distinct precisions in one batch.
     fn eval_symbolic_diag_fast(&self, u: &[f64], grad_out: Option<&mut [f64]>) -> f64 {
         let d = self.spec.total_dim;
         let b = self.spec.elim_dim();
@@ -1037,7 +1048,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             }
             return f64::NEG_INFINITY;
         }
-        let Some(groups) = &self.symbolic_diag_prec else {
+        let Some(prec) = &self.symbolic_diag_prec else {
             if let Some(g) = grad_out {
                 g.fill(0.0);
             }
@@ -1072,8 +1083,9 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
 
             let mut log_det_h = 0.0_f64;
             let mut h_max = 0.0_f64;
-            for (gi, grp) in groups.iter().enumerate() {
-                let h = grp.expr.eval_val(u, &mut sc.tape);
+            let group_h = &mut sc.group_h[..prec.members.len()];
+            prec.exprs.eval(u, group_h, &mut sc.exprs);
+            for (members, &h) in prec.members.iter().zip(group_h.iter()) {
                 if !(h > 0.0) || !h.is_finite() {
                     self.record_recovery_failure();
                     if let Some(g) = grad_out {
@@ -1082,10 +1094,9 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     return f64::NEG_INFINITY;
                 }
                 h_max = h_max.max(h);
-                sc.group_h[gi] = h;
                 let inv_h = h.recip();
-                log_det_h += (grp.members.len() as f64) * h.ln();
-                for &i in &grp.members {
+                log_det_h += (members.len() as f64) * h.ln();
+                for &i in members {
                     let wi = sc.g_w0[i] * inv_h;
                     if !wi.is_finite() {
                         self.record_recovery_failure();
@@ -1151,11 +1162,12 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                     }
                     g_u[j] = gv;
                 }
-                // Differentiate each deduplicated symbolic precision group ONCE.
-                for (gi, grp) in groups.iter().enumerate() {
-                    let mult = -0.5 * (grp.members.len() as f64) / sc.group_h[gi];
-                    let _ = grp.expr.eval_val_and_accum_grad(u, mult, g_u, &mut sc.tape);
+                // d(-ln det H / 2) = -sum_g n_g dh_g / (2 h_g), in one reverse pass.
+                let seeds = &mut sc.group_seed[..prec.members.len()];
+                for ((s, members), h) in seeds.iter_mut().zip(&prec.members).zip(group_h.iter()) {
+                    *s = -0.5 * (members.len() as f64) / h;
                 }
+                prec.exprs.accumulate_vjp(seeds, g_u, &mut sc.exprs);
                 if !simd::all_finite(g_u) {
                     self.record_recovery_failure();
                     grad.fill(0.0);

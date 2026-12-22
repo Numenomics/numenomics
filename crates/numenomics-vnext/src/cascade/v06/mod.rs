@@ -34,6 +34,7 @@
 //!     estimation with replicate MCSE (`v06_output_contract_allows_rqmc(1) == 1`).
 
 pub mod adaptive_walnuts;
+mod compiled_target;
 pub mod cond_gaussian;
 pub mod integral_estimate;
 pub mod schur;
@@ -58,6 +59,7 @@ use crate::cascade::plan::{
 use crate::cascade::v06::adaptive_walnuts::{
     Stage1RecenterFn, collect_pooled_histories, run_adaptive_walnuts_mut,
 };
+use crate::cascade::v06::compiled_target::CompiledTarget;
 use crate::cascade::v06::integral_estimate::{
     IntegralEstimateSummary, output_contract_tag, run_integral_estimate,
     run_integral_estimate_mapped,
@@ -150,6 +152,10 @@ pub struct V06RunConfig {
     pub enable_whitebox_schur: bool,
     /// Maximum CPR HVP colors admitted for metered BridgeStan Schur collapse (`1` = diagonal only).
     pub max_schur_hvp_colors: usize,
+    /// Sample on the compiled density of a fully lifted [`ModelGraph`] when it reproduces
+    /// `target` at probe points before the run and at released draws after it. The evaluation
+    /// cap then limits compiled evaluations as well.
+    pub enable_compiled_density: bool,
     /// Report scouting, routing and warmup internals to a sink (see [`trace`]).
     pub trace: Option<Trace>,
 }
@@ -174,6 +180,7 @@ impl Default for V06RunConfig {
             enable_whitebox_funnel: true,
             enable_whitebox_schur: true,
             max_schur_hvp_colors: 1,
+            enable_compiled_density: true,
             trace: None,
         }
     }
@@ -209,6 +216,12 @@ pub struct V06Diagnostics {
     pub whitebox_has_log_sum_exp: bool,
     /// Number of hoistable linear predictors detected in the IR.
     pub whitebox_hoisted_linear_predictors: usize,
+    /// True if the draws were sampled on the compiled density of the lifted model.
+    #[serde(default)]
+    pub compiled_density_active: bool,
+    /// Evaluations of `total_evals` that called the caller's target.
+    #[serde(default)]
+    pub oracle_evals: u64,
     /// Distinct raw clusters found by Phase-0 scout.
     pub n_basins: usize,
     /// Surviving basins after dead-trap ELBO pruning.
@@ -838,13 +851,83 @@ pub fn run_cascade_v06<T: Target + Sync>(target: &T, cfg: &V06RunConfig) -> V06R
 /// conditional-Gaussian Schur collapse over metered HVPs when enabled, Pass 3 `log_sum_exp`
 /// scouting metadata) while keeping 100% of evaluations metered through `target`. When
 /// `model_graph` is `None`, falls back seamlessly to Layer-1 black-box `Adaptive-WALNUTS`.
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+///
+/// A fully lifted model is sampled on its compiled density
+/// ([`V06RunConfig::enable_compiled_density`]); `target` then only certifies and audits it.
 pub fn run_cascade_v06_with_model<T: Target + Sync>(
     target: &T,
     model_graph: Option<&ModelGraph>,
     cfg: &V06RunConfig,
 ) -> V06RunOutput {
     let clock = Stopwatch::start();
+    let target: &dyn Target = target;
+    // The checks must stay a small part of a finite evaluation budget even at their worst.
+    let checks = CompiledTarget::max_checks(cfg.n_chains);
+    let affordable = cfg.max_evals == 0 || cfg.max_evals >= 10 * checks;
+    let density = model_graph
+        .filter(|mg| cfg.enable_compiled_density && affordable && mg.dim == target.dim())
+        .map(ModelGraph::compile_density);
+    let density = match density {
+        Some(Ok(density)) => density,
+        not_compiled => {
+            let mut out = run_on_target(&target, model_graph, cfg, clock);
+            let diag = &mut out.diagnostics;
+            diag.oracle_evals = diag.total_evals;
+            if let Some(Err(e)) = not_compiled {
+                diag.notes.push(format!("Compiled density not used: {e}"));
+            }
+            return out;
+        }
+    };
+
+    let checked_cfg = V06RunConfig {
+        max_evals: cfg.max_evals.saturating_sub(checks),
+        ..cfg.clone()
+    };
+    let mut compiled = CompiledTarget::new(target, density);
+    let rejected = match compiled.certify(cfg.seed) {
+        Ok(()) => {
+            let mut out = run_on_target(&compiled, model_graph, &checked_cfg, clock);
+            match compiled.audit(&out.chains) {
+                Ok(()) => {
+                    let diag = &mut out.diagnostics;
+                    diag.compiled_density_active = true;
+                    diag.oracle_evals = compiled.checks() + compiled.hvp_evals();
+                    diag.total_evals += compiled.checks();
+                    diag.max_evals = cfg.max_evals as u64;
+                    diag.total_seconds = clock.elapsed();
+                    if compiled.overruled() > 0 {
+                        diag.notes.push(format!(
+                            "The target's gradient contradicts finite differences of its own \
+                             log-density at {} compared points; the compiled gradient agrees \
+                             with them",
+                            compiled.overruled()
+                        ));
+                    }
+                    return out;
+                }
+                Err(e) => format!("Compiled density discarded after sampling: {e}"),
+            }
+        }
+        Err(e) => format!("Compiled density not used: {e}"),
+    };
+    let mut out = run_on_target(&target, model_graph, &checked_cfg, clock);
+    let diag = &mut out.diagnostics;
+    diag.total_evals += compiled.checks();
+    diag.oracle_evals = diag.total_evals;
+    diag.max_evals = cfg.max_evals as u64;
+    diag.notes.push(rejected);
+    out
+}
+
+/// Run every layer on `target`, timed from `clock`.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn run_on_target<T: Target + Sync>(
+    target: &T,
+    model_graph: Option<&ModelGraph>,
+    cfg: &V06RunConfig,
+    clock: Stopwatch,
+) -> V06RunOutput {
     let d = target.dim();
     let n = cfg.draws_per_chain.max(2);
 
@@ -2147,6 +2230,9 @@ mod tests {
             seed: 11,
             parallel_chains: false,
             output_contract: OutputContract::IndependentBatch,
+            // The fault is injected by call number on the target itself, so the sampler has to
+            // run on it; a compiled density would replace nearly all of those calls.
+            enable_compiled_density: false,
             ..V06RunConfig::default()
         };
         let ib_ok = run_cascade_v06_with_model(&base, Some(&mg), &cfg);
@@ -2471,6 +2557,9 @@ mod tests {
             seed: 11,
             parallel_chains: false,
             output_contract: OutputContract::IndependentBatch,
+            // The fault is injected by call number on the target itself, so the sampler has to
+            // run on it; a compiled density would replace nearly all of those calls.
+            enable_compiled_density: false,
             ..V06RunConfig::default()
         };
         let baseline_out = run_cascade_v06_with_model(

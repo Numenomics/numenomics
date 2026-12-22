@@ -35,6 +35,7 @@ use numenomics_core::oracle::{
     DensityEvaluator, EvalOutcome, GradEvaluator, NormalizationProvenance, OracleError,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd;
 use numenomics_kernels::v06_schedule::{
     v06_basin_elbo_dominates, v06_divergences_escalate, v06_early_warmup_exit,
     v06_effective_halving_cap, v06_walnuts_smooth_disable, v06_warmup_stage_end,
@@ -157,7 +158,7 @@ impl<T: Target + ?Sized> DensityEvaluator for V06TargetEval<'_, T> {
     }
 
     fn log_density(&mut self, w: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
-        if !w.iter().all(|v| v.is_finite()) {
+        if !simd::all_finite(w) {
             return Ok(EvalOutcome::OutsideSupport);
         }
         // Identity SIMD fast path when no black-box transform is active.
@@ -171,12 +172,12 @@ impl<T: Target + ?Sized> DensityEvaluator for V06TargetEval<'_, T> {
         }
         let mut log_det = unflatten(self.funnels, w, &mut self.points);
         let y = self.points.first().map_or(w, Vec::as_slice);
-        if !log_det.is_finite() || !y.iter().all(|v| v.is_finite()) {
+        if !log_det.is_finite() || !simd::all_finite(y) {
             return Ok(EvalOutcome::OutsideSupport);
         }
         let z = if let Some(cg) = self.cond_gaussian {
             log_det += cg.forward_into(y, &mut self.cg_point);
-            if !log_det.is_finite() || !self.cg_point.iter().all(|v| v.is_finite()) {
+            if !log_det.is_finite() || !simd::all_finite(&self.cg_point) {
                 return Ok(EvalOutcome::OutsideSupport);
             }
             self.cg_point.as_slice()
@@ -198,14 +199,14 @@ impl<T: Target + ?Sized> GradEvaluator for V06TargetEval<'_, T> {
         w: &[f64],
         grad_out: &mut [f64],
     ) -> Result<EvalOutcome<f64>, OracleError> {
-        if !w.iter().all(|v| v.is_finite()) {
+        if !simd::all_finite(w) {
             grad_out.fill(0.0);
             return Ok(EvalOutcome::OutsideSupport);
         }
         // Identity SIMD fast path when no black-box transform is active.
         if self.funnels.is_empty() && self.cond_gaussian.is_none() {
             let total = self.target.log_density_grad(w, grad_out);
-            return if total.is_finite() && grad_out.iter().all(|g| g.is_finite()) {
+            return if total.is_finite() && simd::all_finite(grad_out) {
                 Ok(EvalOutcome::Finite(total))
             } else {
                 grad_out.fill(0.0);
@@ -215,10 +216,10 @@ impl<T: Target + ?Sized> GradEvaluator for V06TargetEval<'_, T> {
         let mut total = f64::NAN;
         let mut log_det = unflatten(self.funnels, w, &mut self.points);
         let y = self.points.first().map_or(w, Vec::as_slice);
-        if log_det.is_finite() && y.iter().all(|v| v.is_finite()) {
+        if log_det.is_finite() && simd::all_finite(y) {
             if let Some(cg) = self.cond_gaussian {
                 log_det += cg.forward_into(y, &mut self.cg_point);
-                if log_det.is_finite() && self.cg_point.iter().all(|v| v.is_finite()) {
+                if log_det.is_finite() && simd::all_finite(&self.cg_point) {
                     total = self.target.log_density_grad(&self.cg_point, &mut self.grad) + log_det;
                     cg.pullback_grad_into(y, &self.grad, grad_out);
                 }
@@ -231,7 +232,7 @@ impl<T: Target + ?Sized> GradEvaluator for V06TargetEval<'_, T> {
                 funnel.pullback_grad_into(from, &self.grad, grad_out);
             }
         }
-        if total.is_finite() && grad_out.iter().all(|g| g.is_finite()) {
+        if total.is_finite() && simd::all_finite(grad_out) {
             Ok(EvalOutcome::Finite(total))
         } else {
             grad_out.fill(0.0);
