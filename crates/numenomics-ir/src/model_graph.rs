@@ -486,6 +486,7 @@ impl ModelGraph {
     /// `u = A * z + b`, omitting the leading `A * z + b` matrix-vector product.
     ///
     /// Returns `None` when [`Self::affine_peel`] is `None`.
+    #[must_use]
     pub fn compile_peeled_density(&self) -> Option<Result<CompiledDensity, String>> {
         self.affine_peel.as_ref()?;
         match &self.peeled_source_density {

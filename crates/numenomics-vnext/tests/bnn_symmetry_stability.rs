@@ -8,6 +8,8 @@
 //!    copies achieves 0 divergences and `symmetry_rhat <= 1.05` across 8 seeds with
 //!    `enable_symmetry = true`.
 
+#![allow(clippy::many_single_char_names, clippy::cast_precision_loss)]
+
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_vnext::cascade::v06::adaptive_walnuts::{CoordinateSymmetry, SignedPermutation};
 use numenomics_vnext::cascade::v06::{V06RunConfig, run_cascade_v06};

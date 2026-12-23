@@ -283,7 +283,7 @@ fn wide_secondary_basin_2d() -> impl Target {
             for k in 0..3 {
                 let dx = (x[0] - comps[k].1[0]) / comps[k].2[0];
                 let dy = (x[1] - comps[k].1[1]) / comps[k].2[1];
-                lps[k] = log_norm[k] - 0.5 * (dx * dx + dy * dy);
+                lps[k] = log_norm[k] - f64::midpoint(dx * dx, dy * dy);
             }
             let top = lps[0].max(lps[1]).max(lps[2]);
             top + ((lps[0] - top).exp() + (lps[1] - top).exp() + (lps[2] - top).exp()).ln()
@@ -293,7 +293,7 @@ fn wide_secondary_basin_2d() -> impl Target {
             for k in 0..3 {
                 let dx = (x[0] - comps[k].1[0]) / comps[k].2[0];
                 let dy = (x[1] - comps[k].1[1]) / comps[k].2[1];
-                lps[k] = log_norm[k] - 0.5 * (dx * dx + dy * dy);
+                lps[k] = log_norm[k] - f64::midpoint(dx * dx, dy * dy);
             }
             let top = lps[0].max(lps[1]).max(lps[2]);
             let mut ws = [0.0_f64; 3];
