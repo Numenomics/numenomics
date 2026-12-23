@@ -46,6 +46,7 @@ use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_ir::special::digamma;
 use numenomics_kernels::basin_evidence::basin_evidence_excludes;
 
+use super::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use crate::linalg;
 use crate::num::lgamma;
 use crate::sampling;
@@ -68,8 +69,23 @@ const CONNECTED_DROP_NATS: f64 = super::scout::MERGE_BARRIER_NATS;
 /// [`group_chains`].
 const FALSE_SPLIT_PROBABILITY: f64 = 0.05;
 
+/// Draws that a chain keeps at least when its burn-in is dropped, see [`settled_from`].
+const MIN_SETTLED: usize = 16;
+
+/// Share of the allowed error that a chain gives up with every half that it drops.
+const CUT: f64 = 0.1;
+
 /// Degrees of freedom above which the reference keeps no heavier tails.
 const MAX_REFERENCE_DOF: f64 = 8.0;
+
+/// Draws of one chain in time order, with the log-density of each.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Chain<'a> {
+    pub(crate) draws: &'a [Vec<f64>],
+    pub(crate) levels: &'a [f64],
+    /// How often its older half was dropped, see [`settled_from`].
+    pub(crate) cuts: u32,
+}
 
 /// What the draws in a basin tell about its log mass.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -115,27 +131,29 @@ fn predictive_divergence(n: usize, d: usize) -> f64 {
         + 0.5 * n_f * (digamma(0.5 * n_f) - digamma(rest))
 }
 
-/// Estimate the log mass of the basin explored by `chains`, one of `n_basins` to be compared, given
-/// each chain's draws in time order. Costs about [`REFERENCE_DRAWS`] calls of `log_density` per
-/// draw.
+/// Estimate the log mass of the basin explored by `chains`, one of `n_basins` to be compared. Costs
+/// about [`REFERENCE_DRAWS`] calls of `log_density` per draw.
 ///
 /// `None` if the draws do not determine a reference: too few, or in a subspace.
 pub(crate) fn log_mass(
-    chains: &[&[Vec<f64>]],
+    chains: &[Chain<'_>],
     n_basins: usize,
     mut log_density: impl FnMut(&[f64]) -> f64,
     rng: &mut Substream,
 ) -> Option<LogMass> {
-    let d = chains.iter().find_map(|c| c.first())?.len();
+    let d = chains.iter().find_map(|c| c.draws.first())?.len();
     let mut halves = [Half::default(), Half::default()];
     for chain in chains {
-        let (a, b) = chain.split_at(chain.len() / 2);
-        halves[0].push(a, &mut log_density);
-        halves[1].push(b, &mut log_density);
+        let half = chain.draws.len() / 2;
+        halves[0].draws.push(&chain.draws[..half]);
+        halves[0].log_density.push(&chain.levels[..half]);
+        halves[1].draws.push(&chain.draws[half..]);
+        halves[1].log_density.push(&chain.levels[half..]);
     }
+    let cuts = chains.iter().map(|c| c.cuts).max().unwrap_or(0);
     let [first, second] = halves;
-    let a = bridge(&first, &second, d, n_basins, &mut log_density, rng)?;
-    let b = bridge(&second, &first, d, n_basins, &mut log_density, rng)?;
+    let a = bridge(&first, &second, d, n_basins, cuts, &mut log_density, rng)?;
+    let b = bridge(&second, &first, d, n_basins, cuts, &mut log_density, rng)?;
     Some(LogMass {
         value: 0.5 * (a.value + b.value),
         lower: a.lower.max(b.lower),
@@ -147,16 +165,10 @@ pub(crate) fn log_mass(
 #[derive(Default)]
 struct Half<'a> {
     draws: Vec<&'a [Vec<f64>]>,
-    log_density: Vec<Vec<f64>>,
+    log_density: Vec<&'a [f64]>,
 }
 
-impl<'a> Half<'a> {
-    fn push(&mut self, draws: &'a [Vec<f64>], log_density: &mut impl FnMut(&[f64]) -> f64) {
-        self.log_density
-            .push(draws.iter().map(|x| log_density(x)).collect());
-        self.draws.push(draws);
-    }
-
+impl Half<'_> {
     fn len(&self) -> usize {
         self.draws.iter().map(|c| c.len()).sum()
     }
@@ -245,13 +257,14 @@ impl Reference {
 }
 
 /// Bridge estimate of the log mass behind the draws of `half`, against the reference fitted to
-/// those of `fitted`.
+/// those of `fitted`. Half of each chain was dropped up to `cuts` times.
 #[allow(clippy::cast_precision_loss)]
 fn bridge(
     fitted: &Half<'_>,
     half: &Half<'_>,
     d: usize,
     n_basins: usize,
+    cuts: u32,
     log_density: &mut impl FnMut(&[f64]) -> f64,
     rng: &mut Substream,
 ) -> Option<LogMass> {
@@ -264,7 +277,7 @@ fn bridge(
             .filter(|(xs, _)| !xs.is_empty())
             .map(|(xs, lps)| {
                 xs.iter()
-                    .zip(lps)
+                    .zip(*lps)
                     .map(|(x, lp)| lp - reference.log_density(x))
                     .collect()
             })
@@ -307,7 +320,11 @@ fn bridge(
     let value = c + mean_q(c) - mean_p(c);
     let level = ((4 * n_basins) as f64 / WRONG_DROP_PROBABILITY).ln();
     let lower = last_before(value, -1.0, |z| log_e_total(&of_reference, z) < level);
-    let level = (2.0 / WRONG_DROP_PROBABILITY).ln();
+    // The draws themselves told how many to drop. Failing for the window that they chose takes
+    // failing for one of all possible windows. These share the probability, `k` cuts with a weight
+    // of `(1 - CUT) CUT^k` (`selected_window_evidence`, `geometric_levels_le`).
+    let share = (1.0 - CUT).ln() + f64::from(cuts) * CUT.ln();
+    let level = (2.0 / WRONG_DROP_PROBABILITY).ln() - share;
     let effective = own
         .iter()
         .map(|rs| effective_draws(rs))
@@ -554,15 +571,11 @@ pub(crate) fn assign_chains(masses: &[Option<LogMass>], n_chains: usize, u: f64)
 /// This errs on the side of splitting a basin, which costs draws but is otherwise harmless:
 /// its parts weigh alike, and none is dropped on account of another.
 pub(crate) fn group_chains(
-    chains: &[&[Vec<f64>]],
+    chains: &[Chain<'_>],
     mut log_density: impl FnMut(&[f64]) -> f64,
 ) -> Vec<usize> {
-    let centres: Vec<Vec<f64>> = chains.iter().map(|c| centre(c)).collect();
+    let centres: Vec<Vec<f64>> = chains.iter().map(|c| centre(c.draws)).collect();
     let heights: Vec<f64> = centres.iter().map(|c| log_density(c)).collect();
-    let levels: Vec<Vec<f64>> = chains
-        .iter()
-        .map(|c| c.iter().map(|x| log_density(x)).collect())
-        .collect();
     let mut order: Vec<usize> = (0..chains.len()).collect();
     order.sort_by(|&i, &j| heights[j].total_cmp(&heights[i]));
     // Every group is named after its highest chain.
@@ -570,7 +583,7 @@ pub(crate) fn group_chains(
     for (rank, &i) in order.iter().enumerate() {
         let mut best = f64::NEG_INFINITY;
         for &j in &order[..rank] {
-            if !same_level(&levels[i], &levels[group[j]]) {
+            if !same_level(chains[i].levels, chains[group[j]].levels) {
                 continue;
             }
             let floor = heights[i] - CONNECTED_DROP_NATS;
@@ -592,6 +605,96 @@ pub(crate) fn group_chains(
             })
         })
         .collect()
+}
+
+/// For each chain, the symmetry of the density that moves it into the same copy as the others,
+/// `None` where it can stay.
+pub(crate) fn align_chains(
+    chains: &[&[Vec<f64>]],
+    symmetry: &CoordinateSymmetry,
+    log_density: impl FnMut(&[f64]) -> f64,
+) -> Vec<Option<SignedPermutation>> {
+    let centres = chains.iter().map(|c| centre(c)).collect();
+    place(centres, symmetry, false, log_density).0
+}
+
+/// For each point, the first point that a symmetry moves into the same basin: itself, unless it
+/// lies in another copy of the basin of an earlier one.
+pub(crate) fn first_copies(
+    points: Vec<Vec<f64>>,
+    symmetry: &CoordinateSymmetry,
+    log_density: impl FnMut(&[f64]) -> f64,
+) -> Vec<usize> {
+    let (_, basin) = place(points, symmetry, true, log_density);
+    basin
+        .iter()
+        .map(|b| basin.iter().position(|other| other == b).unwrap_or(*b))
+        .collect()
+}
+
+/// For each point, the symmetry that moves it into the same copy as the others, and which point
+/// stands for the basin that it is in then.
+///
+/// Points are placed from the highest to the lowest. Each moves next to a point placed before it
+/// that no barrier then separates from it ([`path_height`]), and failing that, as close to the
+/// highest point as it gets. With `copies_only`, points of one basin are not joined unless
+/// different symmetries moved them there.
+fn place(
+    mut centres: Vec<Vec<f64>>,
+    symmetry: &CoordinateSymmetry,
+    copies_only: bool,
+    mut log_density: impl FnMut(&[f64]) -> f64,
+) -> (Vec<Option<SignedPermutation>>, Vec<usize>) {
+    let n = centres.len();
+    let heights: Vec<f64> = centres.iter().map(|c| log_density(c)).collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| heights[j].total_cmp(&heights[i]));
+    let mut moves: Vec<Option<SignedPermutation>> = vec![None; n];
+    let mut stands_for: Vec<usize> = (0..n).collect();
+    // One point of each basin found so far.
+    let mut found: Vec<usize> = Vec::new();
+    for &i in &order {
+        let floor = heights[i] - CONNECTED_DROP_NATS;
+        let mut nearest = None;
+        let mut joined = false;
+        for &j in &found {
+            let step = symmetry.align(&centres[i], &centres[j]);
+            let moved = step
+                .as_ref()
+                .map_or_else(|| centres[i].clone(), |g| g.apply(&centres[i]));
+            joined = (step != moves[j] || !copies_only)
+                && path_height(&moved, &centres[j], floor, &mut log_density).is_some();
+            if joined || nearest.is_none() {
+                nearest = Some((step, moved));
+            }
+            if joined {
+                stands_for[i] = j;
+                break;
+            }
+        }
+        if !joined {
+            found.push(i);
+        }
+        if let Some((step, moved)) = nearest {
+            moves[i] = step;
+            centres[i] = moved;
+        }
+    }
+    (moves, stands_for)
+}
+
+/// Whether `g` leaves the basin around `at` in place: no barrier separates it from its image.
+pub(crate) fn keeps_basin(
+    g: &SignedPermutation,
+    at: &[f64],
+    mut log_density: impl FnMut(&[f64]) -> f64,
+) -> bool {
+    let image = g.apply(at);
+    if image == at {
+        return true;
+    }
+    let floor = log_density(at) - CONNECTED_DROP_NATS;
+    path_height(at, &image, floor, &mut log_density).is_some()
 }
 
 /// Mean log-density along the straight line from `a` to `b`, if it stays above `floor`.
@@ -643,6 +746,32 @@ fn same_level(a: &[f64], b: &[f64]) -> bool {
     })
 }
 
+/// Index of the draw from which a chain has settled, and the number of halves dropped to get there,
+/// given the log-density of each of its draws:
+/// the older half is dropped for as long as the two halves do not move at the [`same_level`].
+///
+/// A chain that starts far out drags its way there along. The mean of its draws then lies in no
+/// basin at all, and [`group_chains`] sees no barrier between it and any other chain. Enough draws
+/// are kept to weigh a basin in `d` dimensions, so a chain that never settles is still judged by
+/// its end.
+///
+/// The draws decide which of them count, so [`log_mass`] asks for more evidence with every half
+/// that is dropped.
+pub(crate) fn settled_from(levels: &[f64], d: usize) -> (usize, u32) {
+    // Each half of what is left has to fit a reference density.
+    let least = MIN_SETTLED.max(2 * (d + 2));
+    let (mut from, mut cuts) = (0, 0);
+    loop {
+        let rest = &levels[from..];
+        let half = rest.len() / 2;
+        if half < least || same_level(&rest[..half], &rest[half..]) {
+            return (from, cuts);
+        }
+        from += half;
+        cuts += 1;
+    }
+}
+
 /// Median, or `None` if there are no values or some are not finite.
 fn median(mut xs: Vec<f64>) -> Option<f64> {
     if xs.is_empty() || !xs.iter().all(|x| x.is_finite()) {
@@ -665,7 +794,7 @@ fn effective_draws(chain: &[f64]) -> f64 {
 
 /// Mean position of a chain's draws.
 #[allow(clippy::cast_precision_loss)]
-fn centre(draws: &[Vec<f64>]) -> Vec<f64> {
+pub(crate) fn centre(draws: &[Vec<f64>]) -> Vec<f64> {
     let n = draws.len() as f64;
     let mut mean = vec![0.0; draws.first().map_or(0, Vec::len)];
     for x in draws {
@@ -680,6 +809,34 @@ fn centre(draws: &[Vec<f64>]) -> Vec<f64> {
 mod tests {
     use super::*;
     use numenomics_core::rng::PhaseDomain;
+
+    fn with_levels<'a>(chains: &[&'a [Vec<f64>]], levels: &'a [Vec<f64>]) -> Vec<Chain<'a>> {
+        let chain = |(draws, levels): (&&'a [Vec<f64>], &'a Vec<f64>)| Chain {
+            draws,
+            levels,
+            cuts: 0,
+        };
+        chains.iter().zip(levels).map(chain).collect()
+    }
+
+    fn weigh_chains(
+        chains: &[&[Vec<f64>]],
+        n_basins: usize,
+        mut lp: impl FnMut(&[f64]) -> f64,
+        rng: &mut Substream,
+    ) -> Option<LogMass> {
+        let levels: Vec<Vec<f64>> = (chains.iter())
+            .map(|c| c.iter().map(|x| lp(x)).collect())
+            .collect();
+        log_mass(&with_levels(chains, &levels), n_basins, lp, rng)
+    }
+
+    fn group(chains: &[&[Vec<f64>]], lp: impl Fn(&[f64]) -> f64) -> Vec<usize> {
+        let levels: Vec<Vec<f64>> = (chains.iter())
+            .map(|c| c.iter().map(|x| lp(x)).collect())
+            .collect();
+        group_chains(&with_levels(chains, &levels), lp)
+    }
 
     fn rng(seed: u64) -> Substream {
         Substream::new(seed, PhaseDomain::Pilot, 0, 0)
@@ -727,7 +884,7 @@ mod tests {
     }
 
     fn weigh(draws: &[Vec<f64>], lp: impl FnMut(&[f64]) -> f64, seed: u64) -> LogMass {
-        log_mass(&[draws], 1, lp, &mut rng(seed)).expect("enough draws")
+        weigh_chains(&[draws], 1, lp, &mut rng(seed)).expect("enough draws")
     }
 
     #[allow(clippy::unnecessary_wraps)]
@@ -824,7 +981,7 @@ mod tests {
             assert!(m.upper - m.lower > 0.5 * NEGLIGIBLE_GAP_NATS, "{m:?}");
         }
         let draws = gaussian(&mut rng(0), 30, &origin, &l);
-        assert_eq!(log_mass(&[&draws], 1, |_| 0.0, &mut rng(0)), None);
+        assert_eq!(weigh_chains(&[&draws], 1, |_| 0.0, &mut rng(0)), None);
     }
 
     #[test]
@@ -872,7 +1029,7 @@ mod tests {
                 let mut r = rng(40 + seed);
                 let chains = [-5.0, 5.0, 5.0, 5.0].map(|x| gaussian(&mut r, 120, &part(x), &l));
                 let chains: Vec<&[Vec<f64>]> = chains.iter().map(Vec::as_slice).collect();
-                let m = log_mass(&chains, 1, lp, &mut rng(seed)).expect("enough draws");
+                let m = weigh_chains(&chains, 1, lp, &mut rng(seed)).expect("enough draws");
                 assert!(m.lower <= truth && truth <= m.upper, "{m:?} vs {truth}");
                 misled += usize::from(m.value < truth - 3.0);
             }
@@ -1050,11 +1207,36 @@ mod tests {
         assert!(to_peak(&straggler, &left).is_some() && to_peak(&straggler, &right).is_some());
         assert!(to_peak(&left, &right).is_none());
         assert_eq!(
-            group_chains(&[&straggler, &left, &right, &again], lp),
+            group(&[&straggler, &left, &right, &again], lp),
             [0, 1, 2, 1]
         );
-        assert_eq!(group_chains(&[&left, &right], |_| 0.0), [0, 0]);
-        assert_eq!(group_chains(&[], lp), [0_usize; 0]);
+        assert_eq!(group(&[&left, &right], |_| 0.0), [0, 0]);
+        assert_eq!(group(&[], lp), [0_usize; 0]);
+    }
+
+    #[test]
+    fn a_chain_drops_its_burn_in_and_nothing_else() {
+        let mut r = rng(5);
+        let mut chain = |climb: usize, n: usize| -> Vec<f64> {
+            (0..n)
+                .map(|i| r.normal_f64() - 0.5 * climb.saturating_sub(i) as f64)
+                .collect()
+        };
+        // A stationary chain loses draws no more often than two chains of one law are split.
+        let kept = (0..200)
+            .filter(|_| settled_from(&chain(0, 200), 2) == (0, 0))
+            .count();
+        assert!(kept >= 180, "{kept} of 200");
+        for _ in 0..20 {
+            let (from, _) = settled_from(&chain(100, 400), 2);
+            assert!((100..=300).contains(&from), "{from}");
+        }
+        // One that never settles is left with its end.
+        let rising: Vec<f64> = (0..400).map(f64::from).collect();
+        let left = rising.len() - settled_from(&rising, 2).0;
+        assert!((MIN_SETTLED..=2 * MIN_SETTLED).contains(&left), "{left}");
+        assert!(rising.len() - settled_from(&rising, 50).0 >= 104);
+        assert_eq!(settled_from(&[], 2), (0, 0));
     }
 
     #[test]

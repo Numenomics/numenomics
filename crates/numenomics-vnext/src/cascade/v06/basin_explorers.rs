@@ -9,6 +9,10 @@
 //!
 //! [`rescue_plan`] applies the same test to the production chains between warmup stages.
 //!
+//! Where the density has a [`CoordinateSymmetry`], every basin has copies of equal mass, and
+//! explorers are moved into one of them before they are compared. Otherwise the tournament would
+//! weigh each copy as if it were a basin, and leave the chains in different ones.
+//!
 //! Neither can weigh a basin that no chain ever entered. [`BasinReport::undiscovered`]
 //! estimates how likely that is.
 //!
@@ -25,8 +29,10 @@ use numenomics_core::rng::PhaseDomain;
 
 use super::adaptive_walnuts::{V06TargetEval, fit_structured_metric, mix};
 use super::basin_evidence::{
-    LogMass, assign_chains, draws_to_weigh, group_chains, log_mass, needs_draws, negligible,
+    Chain, LogMass, align_chains, assign_chains, centre, draws_to_weigh, group_chains, keeps_basin,
+    log_mass, needs_draws, negligible, settled_from,
 };
+use super::coordinate_symmetry::CoordinateSymmetry;
 use super::scout::DiscoveredBasin;
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget};
 use crate::par::{par_for_each_mut, par_map};
@@ -164,11 +170,34 @@ impl<T: Target + ?Sized> Target for TemperedTarget<'_, T> {
 /// A short chain and its draws that count.
 struct Explorer {
     state: PooledChainState,
-    metric: LowRankDiagMetric,
+    /// Diagonal and log determinant of the inverse mass that its step size belongs to.
+    inv_mass: Vec<f64>,
+    log_det_inv_mass: f64,
     draws: Vec<Vec<f64>>,
     grads: Vec<Vec<f64>>,
+    /// Log-density of each draw.
+    levels: Vec<f64>,
+    /// How often its older half was dropped.
+    cuts: u32,
     /// Dispersed starts that ended where this one did, itself included.
     starts: usize,
+}
+
+impl Explorer {
+    fn chain(&self) -> Chain<'_> {
+        Chain {
+            draws: &self.draws,
+            levels: &self.levels,
+            cuts: self.cuts,
+        }
+    }
+
+    fn forget_draws(&mut self) {
+        self.draws.clear();
+        self.grads.clear();
+        self.levels.clear();
+        self.cuts = 0;
+    }
 }
 
 /// The target under the warmup budget, with what every explorer shares.
@@ -180,6 +209,7 @@ struct Tournament<'a, T: Target + Sync> {
     deadline: Option<Deadline>,
     parallel: bool,
     nuts: NutsConfig,
+    symmetry: Option<&'a CoordinateSymmetry>,
 }
 
 impl<T: Target + Sync> Tournament<'_, T> {
@@ -261,15 +291,18 @@ impl<T: Target + Sync> Tournament<'_, T> {
         .ok()?;
         let mut explorer = Explorer {
             state,
-            metric: unit,
+            inv_mass: vec![1.0; d],
+            log_det_inv_mass: 0.0,
             draws: Vec::new(),
             grads: Vec::new(),
+            levels: Vec::new(),
+            cuts: 0,
             starts: usize::from(idx < N_DISPERSED),
         };
         let _ = run_pooled_warmup_window_until(
             &mut explorer.state,
             &mut eval,
-            &explorer.metric,
+            &unit,
             0,
             APPROACH_STEPS,
             10,
@@ -309,11 +342,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
         let mut eval = V06TargetEval::new(&guard, None, &[]);
         let state = &mut explorer.state;
         let seed = mix(self.seed, 558 + 2 * round, lane);
-        let ratio = metric_scale_ratio(
-            explorer.metric.log_det_inv_mass(),
-            metric.log_det_inv_mass(),
-            d,
-        );
+        let ratio = metric_scale_ratio(explorer.log_det_inv_mass, metric.log_det_inv_mass(), d);
         state.reset_adapter_after_reparam();
         let _ = adjust_step_size_after_metric_update(
             state,
@@ -325,7 +354,8 @@ impl<T: Target + Sync> Tournament<'_, T> {
             1 + round,
             &self.nuts,
         );
-        explorer.metric = metric;
+        explorer.inv_mass = metric.inv_mass_diag().to_vec();
+        explorer.log_det_inv_mass = metric.log_det_inv_mass();
         let mut from = 0;
         while from < settle + steps {
             let to = if from < settle {
@@ -338,7 +368,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
             let _ = run_pooled_warmup_window_until(
                 state,
                 &mut eval,
-                &explorer.metric,
+                &metric,
                 from,
                 to,
                 record_from,
@@ -350,6 +380,9 @@ impl<T: Target + Sync> Tournament<'_, T> {
                 || guard.exhausted(),
             );
             let (draws, grads) = state.adapter_histories();
+            // Symmetries keep them, so they are good for as long as the draws are.
+            let levels = draws.iter().map(|x| guard.log_density(x));
+            explorer.levels.extend(levels);
             explorer.draws.extend_from_slice(draws);
             explorer.grads.extend_from_slice(grads);
             if guard.exhausted() {
@@ -363,10 +396,39 @@ impl<T: Target + Sync> Tournament<'_, T> {
         }
     }
 
-    /// Group explorers by basin and weigh each one.
-    fn weigh(&self, explorers: &[Explorer], round: u64) -> Vec<Basin> {
+    /// Drop the draws that an explorer made before it settled.
+    fn drop_burn_in(&self, explorers: &mut [Explorer]) {
+        for explorer in explorers {
+            let (from, cuts) = settled_from(&explorer.levels, self.target.dim());
+            explorer.draws.drain(..from);
+            explorer.grads.drain(..from);
+            explorer.levels.drain(..from);
+            explorer.cuts += cuts;
+        }
+    }
+
+    /// Move explorers of copies of one basin into the same copy.
+    fn align(&self, explorers: &mut [Explorer]) {
+        let Some(symmetry) = self.symmetry else {
+            return;
+        };
         let guard = self.guard();
         let chains: Vec<&[Vec<f64>]> = explorers.iter().map(|e| e.draws.as_slice()).collect();
+        let moves = align_chains(&chains, symmetry, |x| guard.log_density(x));
+        for (explorer, g) in explorers.iter_mut().zip(moves) {
+            let Some(g) = g else { continue };
+            explorer.state.map_coordinates(|x| g.apply(x));
+            for x in explorer.draws.iter_mut().chain(&mut explorer.grads) {
+                *x = g.apply(x);
+            }
+            explorer.inv_mass = g.permute(&explorer.inv_mass);
+        }
+    }
+
+    /// Group explorers by basin and weigh each one, with all its copies.
+    fn weigh(&self, explorers: &[Explorer], round: u64) -> Vec<Basin> {
+        let guard = self.guard();
+        let chains: Vec<Chain<'_>> = explorers.iter().map(Explorer::chain).collect();
         let groups = group_chains(&chains, |x| guard.log_density(x));
         let n = groups.iter().max().map_or(0, |g| g + 1);
         let mut basins: Vec<Basin> = vec![Basin::default(); n];
@@ -376,11 +438,8 @@ impl<T: Target + Sync> Tournament<'_, T> {
         if n > 1 {
             let masses = self.map(n, |g| {
                 let guard = self.guard();
-                let chains: Vec<&[Vec<f64>]> = basins[g]
-                    .members
-                    .iter()
-                    .map(|&i| explorers[i].draws.as_slice())
-                    .collect();
+                let members = basins[g].members.iter();
+                let chains: Vec<Chain<'_>> = members.map(|&i| explorers[i].chain()).collect();
                 let mut rng = sampling::stream(
                     self.seed,
                     PhaseDomain::Pilot,
@@ -388,8 +447,17 @@ impl<T: Target + Sync> Tournament<'_, T> {
                     StreamTag::Proposal,
                     round,
                 );
-                log_mass(&chains, n, |x| guard.log_density(x), &mut rng)
-                    .filter(|_| !guard.exhausted())
+                let mut mass = log_mass(&chains, n, |x| guard.log_density(x), &mut rng)?;
+                if let Some(symmetry) = self.symmetry {
+                    // How many copies there are is an estimate, that there are no more than
+                    // symmetries is not. The lower bound is one on the whole posterior, copies
+                    // included, and must not be raised (`drop_orbit`, `lower_shift_unsound`).
+                    let at = centre(chains[0].draws);
+                    mass.value +=
+                        symmetry.ln_copies(&at, |g| keeps_basin(g, &at, |x| guard.log_density(x)));
+                    mass.upper += symmetry.ln_order();
+                }
+                (!guard.exhausted()).then_some(mass)
             });
             for (basin, mass) in basins.iter_mut().zip(masses) {
                 basin.mass = mass;
@@ -416,7 +484,7 @@ impl Basin {
                 .collect()
         };
         let (draws, grads) = (pooled(|e| &e.draws), pooled(|e| &e.grads));
-        let incumbent = explorers[self.members[0]].metric.inv_mass_diag();
+        let incumbent = &explorers[self.members[0]].inv_mass;
         let diag = fit_fisher_diagonal_from_history(&draws, &grads, incumbent);
         fit_structured_metric(
             &draws,
@@ -444,6 +512,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
     stop: u64,
     deadline: Option<Deadline>,
     parallel: bool,
+    symmetry: Option<&CoordinateSymmetry>,
 ) -> (Option<BasinStarts>, BasinReport) {
     let d = target.dim();
     let run = Tournament {
@@ -462,6 +531,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
             walnuts_always_in_production: false,
             ..NutsConfig::default()
         },
+        symmetry,
     };
     let before = budget.used();
     let n_explorers = N_DISPERSED + scouted.len().min(MAX_SCOUTED);
@@ -499,6 +569,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
     }
 
     let explored = budget.used();
+    run.align(&mut explorers);
     let mut basins = run.weigh(&explorers, 0);
     report.rounds.push(Round::new(
         &basins,
@@ -556,8 +627,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
             if round == 1 {
                 // Those of the first round may still be on their way into the typical set.
                 for e in &mut members {
-                    e.draws.clear();
-                    e.grads.clear();
+                    e.forget_draws();
                 }
             }
             let wanted = draws_to_weigh(d, members.len()) << (round - 1);
@@ -592,6 +662,8 @@ pub(super) fn explore_basins<T: Target + Sync>(
             return (None, report);
         }
         let explored = budget.used();
+        run.drop_burn_in(&mut explorers);
+        run.align(&mut explorers);
         basins = run.weigh(&explorers, round as u64);
         report.rounds.push(Round::new(
             &basins,
@@ -657,12 +729,14 @@ fn gap_to_runner_up(masses: &[Option<LogMass>]) -> Option<f64> {
 
 /// Chains to move at a warmup barrier, each with its donor and new position: those that
 /// stalled, and those in a basin that holds a negligible share of the mass that the others
-/// found. `log_density` is that of the coordinates in which the chains currently move.
+/// found. `log_density` is that of the coordinates in which the chains currently move, and
+/// `ln_copies` bounds the number of copies of a basin.
 pub(super) fn rescue_plan(
     states: &[PooledChainState],
     metric: &LowRankDiagMetric,
     seed: u64,
     barrier: u64,
+    ln_copies: f64,
     mut log_density: impl FnMut(&[f64]) -> f64,
     exhausted: impl Fn() -> bool,
 ) -> Vec<Option<(usize, Vec<f64>)>> {
@@ -671,7 +745,19 @@ pub(super) fn rescue_plan(
         .filter(|&i| plan[i].is_none() && !states[i].adapter_histories().0.is_empty())
         .collect();
     let draws = |i: usize| states[i].adapter_histories().0;
-    let chains: Vec<&[Vec<f64>]> = moving.iter().map(|&i| draws(i)).collect();
+    let levels: Vec<Vec<f64>> = (states.iter())
+        .enumerate()
+        .map(|(i, _)| match plan[i] {
+            None => draws(i).iter().map(|x| log_density(x)).collect(),
+            Some(_) => Vec::new(),
+        })
+        .collect();
+    let chain = |i: usize| Chain {
+        draws: draws(i),
+        levels: &levels[i],
+        cuts: 0,
+    };
+    let chains: Vec<Chain<'_>> = moving.iter().map(|&i| chain(i)).collect();
     let groups = group_chains(&chains, &mut log_density);
     let n = groups.iter().max().map_or(0, |g| g + 1);
     if n < 2 {
@@ -686,7 +772,7 @@ pub(super) fn rescue_plan(
     };
     let masses: Vec<Option<LogMass>> = (0..n)
         .map(|g| {
-            let chains: Vec<&[Vec<f64>]> = members(g).into_iter().map(draws).collect();
+            let chains: Vec<Chain<'_>> = members(g).into_iter().map(chain).collect();
             let mut rng = sampling::stream(
                 seed,
                 PhaseDomain::Pilot,
@@ -694,7 +780,9 @@ pub(super) fn rescue_plan(
                 StreamTag::Proposal,
                 barrier,
             );
-            log_mass(&chains, n, &mut log_density, &mut rng).filter(|_| !exhausted())
+            let mut mass = log_mass(&chains, n, &mut log_density, &mut rng)?;
+            mass.upper += ln_copies;
+            (!exhausted()).then_some(mass)
         })
         .collect();
     let out = negligible(&masses);
@@ -831,6 +919,7 @@ mod tests {
             u64::MAX,
             None,
             true,
+            None,
         )
     }
 
@@ -921,11 +1010,27 @@ mod tests {
             let states = chains(&target, &[round.clone(), ridge, round], 200);
             assert!(!target.in_round_basin(&states[1].theta));
             let unit = LowRankDiagMetric::diagonal(&[1.0; 4]);
-            let plan = rescue_plan(&states, &unit, 1, 1, |x| target.log_density(x), || false);
+            let plan = rescue_plan(
+                &states,
+                &unit,
+                1,
+                1,
+                0.0,
+                |x| target.log_density(x),
+                || false,
+            );
             assert!(plan[0].is_none() && plan[2].is_none());
             assert_eq!(plan[1].is_some(), moved, "gap {gap}");
             // Without a budget to weigh basins, the density reads as zero and proves nothing.
-            let spent = rescue_plan(&states, &unit, 1, 1, |x| target.log_density(x), || true);
+            let spent = rescue_plan(
+                &states,
+                &unit,
+                1,
+                1,
+                0.0,
+                |x| target.log_density(x),
+                || true,
+            );
             assert!(spent.iter().all(Option::is_none));
             if let Some((donor, x)) = &plan[1] {
                 assert_ne!(*donor, 1);

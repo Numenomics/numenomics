@@ -20,11 +20,15 @@
 //!   - Falls back 100% seamlessly to Layer-1 black-box whenever `model_graph` is `None`.
 //! - **Layer 1 (Black-Box SOTA):**
 //!   1. Phase-0 parallel multi-start scout + entropy-adjusted Laplace ELBO dead-trap pruning.
+//!      Basins that are copies of each other under a signed permutation of the coordinates count
+//!      as one; the draws are spread over the copies afterwards (`coordinate_symmetry`).
 //!   2. Exact Gaussian fast path (`RowMhmc`), genuine equal-mass multimodal path
 //!      (`MultiChartBridge` seeded directly with `scout.basins`), or continuous expanding-window
 //!      `Adaptive-WALNUTS` with black-box `CondGaussianTransport` and `SubspaceFunnel`.
 //! - **Layer 1 (Black-Box SOTA):**
 //!   1. Phase-0 parallel multi-start scout + entropy-adjusted Laplace ELBO dead-trap pruning.
+//!      Basins that are copies of each other under a signed permutation of the coordinates count
+//!      as one; the draws are spread over the copies afterwards (`coordinate_symmetry`).
 //!   2. Exact Gaussian fast path (`RowMhmc`), genuine equal-mass multimodal path
 //!      (`MultiChartBridge`), or continuous expanding-window `Adaptive-WALNUTS`.
 //! - **Explicit [`OutputContract`]:**
@@ -38,6 +42,7 @@ mod basin_evidence;
 mod basin_explorers;
 mod compiled_target;
 pub mod cond_gaussian;
+mod coordinate_symmetry;
 pub mod integral_estimate;
 pub mod schur;
 pub mod scout;
@@ -63,6 +68,7 @@ use crate::cascade::v06::adaptive_walnuts::{
     Stage1RecenterFn, collect_pooled_histories, run_adaptive_walnuts_mut,
 };
 use crate::cascade::v06::compiled_target::CompiledTarget;
+use crate::cascade::v06::coordinate_symmetry::CoordinateSymmetry;
 use crate::cascade::v06::integral_estimate::{
     IntegralEstimateSummary, output_contract_tag, run_integral_estimate,
     run_integral_estimate_mapped,
@@ -70,7 +76,7 @@ use crate::cascade::v06::integral_estimate::{
 use crate::cascade::v06::schur::{
     MAX_WOODBURY_P_DIM, SchurCollapseSpec, SchurCollapsedTarget, WoodburyCollapsedTarget,
 };
-use crate::cascade::v06::scout::{ScoutConfig, run_parallel_scout};
+use crate::cascade::v06::scout::{ScoutConfig, run_parallel_scout, with_all_copies};
 use crate::cascade::v06::whitebox::StructuralPulledTarget;
 use crate::error::VNextError;
 use crate::par::par_map;
@@ -159,6 +165,10 @@ pub struct V06RunConfig {
     /// `target` at probe points before the run and at released draws after it. The evaluation
     /// cap then limits compiled evaluations as well.
     pub enable_compiled_density: bool,
+    /// Look for signed permutations of the coordinates that preserve the density, such as those of
+    /// the hidden units of a neural network. If there are any, warm up in one copy of the posterior
+    /// and spread the draws over all of them.
+    pub enable_symmetry: bool,
     /// Report scouting, routing and warmup internals to a sink (see [`trace`]).
     pub trace: Option<Trace>,
 }
@@ -184,6 +194,7 @@ impl Default for V06RunConfig {
             enable_whitebox_schur: true,
             max_schur_hvp_colors: 1,
             enable_compiled_density: true,
+            enable_symmetry: true,
             trace: None,
         }
     }
@@ -246,6 +257,19 @@ pub struct V06Diagnostics {
     pub cond_gaussian_active: bool,
     /// Number of warmup-only typical-set basin explorers run (0 when smooth/unimodal).
     pub n_basin_explorers: usize,
+    /// Log of the number of signed permutations of the coordinates found to preserve the density.
+    #[serde(default)]
+    pub symmetry_ln_order: f64,
+    /// Evaluations spent on finding them.
+    #[serde(default)]
+    pub symmetry_evals: u64,
+    /// True if the draws were spread over the copies of the posterior that they imply.
+    #[serde(default)]
+    pub symmetry_spread: bool,
+    /// Largest R-hat of functions that no symmetry changes. After the draws are spread, R-hat and
+    /// ESS of a coordinate say little about whether the chains mixed.
+    #[serde(default)]
+    pub symmetry_rhat: f64,
     /// Whether dense Fisher SPD metric is active.
     pub metric_dense: bool,
     /// Active low-rank directions `k`.
@@ -264,7 +288,7 @@ pub struct V06Diagnostics {
     pub n_divergent: u64,
     /// Production WALNUTS reversibility rejects.
     pub n_walnuts_reversibility_rejects: u64,
-    /// Evaluations spent in Phase-0 scout.
+    /// Evaluations spent in Phase 0: the scout and the search for symmetries.
     pub scout_evals: u64,
     /// Evaluations spent in warmup (scout + kernel warmup).
     pub warmup_evals: u64,
@@ -618,6 +642,19 @@ fn stage1_partial_recenter<T: Target + Sync>(
     true
 }
 
+/// Largest R-hat of the functions of the draws that no symmetry changes, zero without draws.
+fn invariant_rhat(symmetry: &CoordinateSymmetry, chains: &[Vec<Vec<f64>>]) -> f64 {
+    let invariants = symmetry.invariants();
+    let rhat = |f: &dyn Fn(&[f64]) -> f64| {
+        let values: Vec<Vec<f64>> = (chains.iter())
+            .map(|c| c.iter().map(|x| f(x)).collect())
+            .collect();
+        let values: Vec<&[f64]> = values.iter().map(Vec::as_slice).collect();
+        numenomics_diag::rhat::rank_split_rhat(&values).value
+    };
+    invariants.iter().map(|f| rhat(&**f)).fold(0.0, f64::max)
+}
+
 /// Core Layer-1 execution on an already-prepared (possibly peeled / non-centered / Schur-collapsed)
 /// target `work_target`.
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
@@ -667,6 +704,8 @@ fn run_v06_core_mut<T: Target + Sync>(
     Option<String>,
     V06Diagnostics,
 ) {
+    // For a run that starts over.
+    let blank = diag.clone();
     let d = work_target.dim();
     let c = cfg.n_chains.max(1);
     let n = cfg.draws_per_chain.max(2);
@@ -693,7 +732,38 @@ fn run_v06_core_mut<T: Target + Sync>(
     let scout_cfg = ScoutConfig::for_dim(d, scout_budget_cap, cfg.seed, cfg.parallel_chains);
     let scout_guard =
         BudgetedTarget::new(&*work_target, budget, warm_stop, u64::MAX, warm_deadline);
-    let scout = run_parallel_scout(&scout_guard, scout_cfg);
+    let mut scout = run_parallel_scout(&scout_guard, scout_cfg);
+    // `MultiChartBridge` jumps between basins, and needs a chart for each copy that is known:
+    // basins with more copies hold more mass, which no spread of the draws makes up for
+    // (`spread_restores_iff`).
+    let mut charts = scout.basins.clone();
+
+    // Basins that are copies of each other under a symmetry of the density are one basin. Sampling
+    // it and spreading the draws covers them all with equal weight, so nothing has to cross between
+    // them.
+    let symmetry = if cfg.enable_symmetry && cfg.max_evals == 0 && !scout.constant_hessian {
+        let before = budget.used();
+        let mut rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, 0, StreamTag::Coupled, 50_000);
+        let basins: Vec<(&[f64], &[f64])> = (scout.basins.iter().chain(&scout.pruned))
+            .map(|b| (&b.mode[..], &b.diag_scale[..]))
+            .collect();
+        let grad = |x: &[f64], g: &mut [f64]| scout_guard.log_density_grad(x, g);
+        let found = CoordinateSymmetry::find(d, &basins, grad, &mut rng);
+        if let Some(symmetry) = &found {
+            let log_density = |x: &[f64]| scout_guard.log_density(x);
+            scout.fold_copies(symmetry, log_density);
+            if scout.multimodal
+                && let Some(all) = with_all_copies(&scout.basins, symmetry, log_density)
+            {
+                charts = all;
+            }
+            diag.symmetry_ln_order = symmetry.ln_order();
+        }
+        diag.symmetry_evals = budget.used() - before;
+        found
+    } else {
+        None
+    };
 
     diag.scout_evals = budget.used();
     diag.n_basins = scout.n_raw_clusters;
@@ -749,99 +819,158 @@ fn run_v06_core_mut<T: Target + Sync>(
         })
     });
 
-    if matches!(selected, V06Kernel::RowMhmc | V06Kernel::MultiChartBridge) {
-        let rem_evals = if budget_cap == u64::MAX {
-            0
+    let (mut chains, log_weights, abstain_reason, refuted, mut diag) =
+        if matches!(selected, V06Kernel::RowMhmc | V06Kernel::MultiChartBridge) {
+            let rem_evals = if budget_cap == u64::MAX {
+                0
+            } else {
+                let rem = budget.remaining();
+                if rem == 0 {
+                    // Helium #1 P1-3: NEVER forward `0` to v0.5 when capped (v0.5 treats `0` as uncapped!).
+                    diag.kernel = Some(selected);
+                    diag.warmup_evals =
+                        inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+                    diag.total_evals =
+                        inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+                    diag.total_seconds = clock.elapsed();
+                    return (
+                        Vec::new(),
+                        None,
+                        Some("evaluation budget exhausted during Phase-0 scout".to_owned()),
+                        diag,
+                    );
+                }
+                rem as usize
+            };
+            let rem_secs = deadline.map(|dl| dl.remaining().max(0.05));
+            let v05_cfg = CascadeRunConfig {
+                max_evals: rem_evals,
+                max_seconds: rem_secs,
+                n_chains: c,
+                draws_per_chain: n,
+                warmup_frac,
+                seed: cfg.seed,
+                require_coupled_burnin: false,
+                parallel_chains: cfg.parallel_chains,
+                enable_cgtt: true,
+                force_kernel: Some(match selected {
+                    V06Kernel::RowMhmc => CascadeKernel::RowMhmc,
+                    V06Kernel::MultiChartBridge => CascadeKernel::MultiChartBridge,
+                    V06Kernel::AdaptiveWalnuts => unreachable!(),
+                }),
+            };
+            // Direct scout.basins -> MultiChartBridge handoff (bypasses redundant `find_basins()`).
+            let seeded = if selected == V06Kernel::MultiChartBridge {
+                charts.as_slice()
+            } else {
+                &[]
+            };
+            let (out, _plan) =
+                run_cascade_with_seeded_basins_and_plan(&*work_target, &v05_cfg, seeded);
+            // The kernel kept its own count; what follows must see what is left.
+            budget.add(out.diagnostics.total_evals);
+            diag.kernel = Some(selected);
+            diag.step_size = out.diagnostics.step_size;
+            diag.thin = out.diagnostics.thin;
+            diag.n_divergent = out.diagnostics.n_divergent;
+            diag.warmup_evals = inner_counter.map_or_else(
+                || diag.scout_evals + out.diagnostics.warmup_evals,
+                |ic| {
+                    let total = ic.total();
+                    let frac = if out.diagnostics.total_evals > 0 {
+                        (out.diagnostics.warmup_evals as f64) / (out.diagnostics.total_evals as f64)
+                    } else {
+                        warmup_frac
+                    };
+                    ((total as f64) * frac).round().min(total as f64) as u64
+                },
+            );
+            diag.kernel_warmup_evals = out.diagnostics.kernel_warmup_evals;
+            diag.sampling_evals = out.diagnostics.sampling_evals;
+            diag.total_evals = inner_counter.map_or_else(
+                || diag.scout_evals + out.diagnostics.total_evals,
+                EvalCounter::total,
+            );
+            diag.total_seconds = clock.elapsed();
+            diag.warmup_seconds = out.diagnostics.warmup_seconds;
+            diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
+            diag.n_chains = out.diagnostics.n_chains;
+            diag.draws_per_chain = out.diagnostics.draws_per_chain;
+            diag.notes.extend(out.diagnostics.notes);
+            (out.chains, out.log_weights, out.abstain_reason, false, diag)
         } else {
-            let rem = budget.remaining();
-            if rem == 0 {
-                // Helium #1 P1-3: NEVER forward `0` to v0.5 when capped (v0.5 treats `0` as uncapped!).
-                diag.kernel = Some(selected);
-                diag.warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
-                diag.total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
-                diag.total_seconds = clock.elapsed();
-                return (
-                    Vec::new(),
-                    None,
-                    Some("evaluation budget exhausted during Phase-0 scout".to_owned()),
-                    diag,
-                );
-            }
-            rem as usize
+            let aw = run_adaptive_walnuts_mut(
+                work_target,
+                cfg,
+                &scout.basins,
+                &scout.pruned,
+                budget,
+                inner_counter,
+                clock,
+                deadline,
+                warm_deadline,
+                warm_stop,
+                plate_blocks,
+                stage1_recenter,
+                symmetry.as_ref(),
+                diag,
+            );
+            let refuted = aw.symmetry_refuted;
+            (aw.chains, None, aw.abstain_reason, refuted, aw.diagnostics)
         };
-        let rem_secs = deadline.map(|dl| dl.remaining().max(0.05));
-        let v05_cfg = CascadeRunConfig {
-            max_evals: rem_evals,
-            max_seconds: rem_secs,
-            n_chains: c,
-            draws_per_chain: n,
-            warmup_frac,
-            seed: cfg.seed,
-            require_coupled_burnin: false,
-            parallel_chains: cfg.parallel_chains,
-            enable_cgtt: true,
-            force_kernel: Some(match selected {
-                V06Kernel::RowMhmc => CascadeKernel::RowMhmc,
-                V06Kernel::MultiChartBridge => CascadeKernel::MultiChartBridge,
-                V06Kernel::AdaptiveWalnuts => unreachable!(),
-            }),
-        };
-        // Direct scout.basins -> MultiChartBridge handoff (bypasses redundant `find_basins()`).
-        let seeded = if selected == V06Kernel::MultiChartBridge {
-            scout.basins.as_slice()
-        } else {
-            &[]
-        };
-        let (out, _plan) = run_cascade_with_seeded_basins_and_plan(&*work_target, &v05_cfg, seeded);
-        // The kernel kept its own count; what follows must see what is left.
-        budget.add(out.diagnostics.total_evals);
-        diag.kernel = Some(selected);
-        diag.step_size = out.diagnostics.step_size;
-        diag.thin = out.diagnostics.thin;
-        diag.n_divergent = out.diagnostics.n_divergent;
-        diag.warmup_evals = inner_counter.map_or_else(
-            || diag.scout_evals + out.diagnostics.warmup_evals,
-            |ic| {
-                let total = ic.total();
-                let frac = if out.diagnostics.total_evals > 0 {
-                    (out.diagnostics.warmup_evals as f64) / (out.diagnostics.total_evals as f64)
-                } else {
-                    warmup_frac
-                };
-                ((total as f64) * frac).round().min(total as f64) as u64
-            },
-        );
-        diag.kernel_warmup_evals = out.diagnostics.kernel_warmup_evals;
-        diag.sampling_evals = out.diagnostics.sampling_evals;
-        diag.total_evals = inner_counter.map_or_else(
-            || diag.scout_evals + out.diagnostics.total_evals,
-            EvalCounter::total,
-        );
-        diag.total_seconds = clock.elapsed();
-        diag.warmup_seconds = out.diagnostics.warmup_seconds;
-        diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
-        diag.n_chains = out.diagnostics.n_chains;
-        diag.draws_per_chain = out.diagnostics.draws_per_chain;
-        diag.notes.extend(out.diagnostics.notes);
-        return (out.chains, out.log_weights, out.abstain_reason, diag);
-    }
 
-    let aw = run_adaptive_walnuts_mut(
-        work_target,
-        cfg,
-        &scout.basins,
-        &scout.pruned,
-        budget,
-        inner_counter,
-        clock,
-        deadline,
-        warm_deadline,
-        warm_stop,
-        plate_blocks,
-        stage1_recenter,
-        diag,
-    );
-    (aw.chains, None, aw.abstain_reason, aw.diagnostics)
+    // Copies hold equal mass, whichever of them the chains visited.
+    if let Some(symmetry) = symmetry.filter(|_| refuted || !chains.is_empty()) {
+        let total = || inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+        let before = total();
+        // No deadline: a run that stopped at it still has to check its draws.
+        let guard = BudgetedTarget::new(&*work_target, budget, u64::MAX, u64::MAX, None);
+        let seed = adaptive_walnuts::mix(cfg.seed, 300, 0);
+        diag.symmetry_rhat = invariant_rhat(&symmetry, &chains);
+        diag.symmetry_spread =
+            !refuted && symmetry.spread(&mut chains, seed, |x| guard.log_density(x));
+        let note = format!(
+            "Symmetry: e^{:.1} signed permutations of the coordinates preserve the density, found \
+             with {} evaluations; {}. Largest R-hat of what they leave unchanged: {:.3}",
+            diag.symmetry_ln_order,
+            diag.symmetry_evals,
+            if diag.symmetry_spread {
+                "the draws are spread over all copies"
+            } else {
+                "not confirmed by the draws, so the run is repeated without it"
+            },
+            diag.symmetry_rhat
+        );
+        if !diag.symmetry_spread {
+            // Nothing of the first run may shape the second, not even its seed: it was refuted
+            // for what it drew. Its evaluations are counted, as part of the scout's.
+            let cfg = V06RunConfig {
+                enable_symmetry: false,
+                seed: adaptive_walnuts::mix(cfg.seed, 301, 0),
+                ..cfg.clone()
+            };
+            let mut diag = blank;
+            diag.notes.push(note);
+            return run_v06_core_mut(
+                work_target,
+                &cfg,
+                budget,
+                inner_counter,
+                clock,
+                plate_blocks,
+                stage1_recenter,
+                diag,
+            );
+        }
+        diag.notes.push(note);
+        let evals = total() - before;
+        diag.total_evals += evals;
+        diag.sampling_evals += evals;
+        let seconds = clock.elapsed() - diag.total_seconds;
+        diag.total_seconds += seconds;
+        diag.sampling_seconds += seconds;
+    }
+    (chains, log_weights, abstain_reason, diag)
 }
 
 /// Run Cascade v0.6 Layer-1 Black-Box inference on `target` (equivalent to
@@ -978,7 +1107,7 @@ fn run_on_target<T: Target + Sync>(
     let n = cfg.draws_per_chain.max(2);
 
     let mut diag = V06Diagnostics {
-        cascade_version: "0.7.1".to_owned(),
+        cascade_version: "0.7.2".to_owned(),
         output_contract: cfg.output_contract,
         dim: d,
         max_evals: cfg.max_evals as u64,
@@ -2011,23 +2140,245 @@ mod tests {
         assert!(out.log_weights.is_none());
     }
 
+    /// Equal mixture of Gaussians `N(m_k, diag s_k^2)`.
+    struct GaussianMixture(Vec<(Vec<f64>, Vec<f64>)>);
+
+    impl Target for GaussianMixture {
+        fn dim(&self) -> usize {
+            self.0[0].0.len()
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            let mut g = vec![0.0; x.len()];
+            self.log_density_grad(x, &mut g)
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            let logs: Vec<f64> = self
+                .0
+                .iter()
+                .map(|(m, s)| {
+                    let z = x.iter().zip(m).zip(s).map(|((x, m), s)| (x - m) / s);
+                    -0.5 * z.map(|z| z * z).sum::<f64>() - s.iter().map(|s| s.ln()).sum::<f64>()
+                })
+                .collect();
+            let top = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let total: f64 = logs.iter().map(|l| (l - top).exp()).sum();
+            grad.fill(0.0);
+            for ((m, s), l) in self.0.iter().zip(&logs) {
+                let share = (l - top).exp() / total;
+                for i in 0..x.len() {
+                    grad[i] -= share * (x[i] - m[i]) / (s[i] * s[i]);
+                }
+            }
+            top + total.ln()
+        }
+        fn normalization(&self) -> NormalizationProvenance {
+            NormalizationProvenance::Unknown
+        }
+    }
+
+    fn run_mixture(parts: &[(&[f64], &[f64])], enable_symmetry: bool) -> V06RunOutput {
+        let parts = parts.iter().map(|(m, s)| (m.to_vec(), s.to_vec()));
+        let cfg = V06RunConfig {
+            n_chains: 2,
+            draws_per_chain: 400,
+            seed: 7,
+            parallel_chains: false,
+            enable_symmetry,
+            ..V06RunConfig::default()
+        };
+        let out = run_cascade_v06(&GaussianMixture(parts.collect()), &cfg);
+        assert!(!out.abstained);
+        out
+    }
+
+    /// Share of each chain where `hit` holds.
+    fn shares(out: &V06RunOutput, hit: impl Fn(&[f64]) -> bool) -> Vec<f64> {
+        let share = |c: &Vec<Vec<f64>>| c.iter().filter(|x| hit(x)).count() as f64 / c.len() as f64;
+        out.chains.iter().map(share).collect()
+    }
+
     #[test]
-    fn v06_routes_symmetric_bimodal_to_multichart_bridge() {
+    fn v06_samples_one_of_two_mirrored_basins_and_spreads_the_draws() {
         let target = SymmetricBimodal { dim: 4, shift: 5.0 };
         let cfg = V06RunConfig {
             n_chains: 2,
-            draws_per_chain: 80,
+            draws_per_chain: 400,
             seed: 7,
             parallel_chains: false,
             ..V06RunConfig::default()
         };
         let out = run_cascade_v06(&target, &cfg);
         assert!(!out.abstained);
+        assert_eq!(out.diagnostics.kernel, Some(V06Kernel::AdaptiveWalnuts));
+        assert_eq!(out.diagnostics.n_basins_effective, 1);
+        assert!(out.diagnostics.symmetry_spread);
+        for share in shares(&out, |x| x[0] > 0.0) {
+            assert!((share - 0.5).abs() < 0.1, "{share}");
+        }
+        // Without it, the basins are two.
+        let cfg = V06RunConfig {
+            enable_symmetry: false,
+            ..cfg
+        };
+        let out = run_cascade_v06(&target, &cfg);
         assert_eq!(out.diagnostics.kernel, Some(V06Kernel::MultiChartBridge));
         assert!(out.diagnostics.n_basins_effective >= 2);
-        assert!(out.integral_estimate.is_none());
-        assert_eq!(out.n_chains(), 2);
-        assert!(out.draws_per_chain() >= 2);
+    }
+
+    /// Two components with a location and a scale each, as in a mixture model: exchanging the
+    /// labels exchanges the coordinates in pairs.
+    #[test]
+    fn v06_covers_both_labellings_of_a_mixture() {
+        let out = run_mixture(
+            &[
+                (&[-4.0, 4.0, 1.0, 2.5], &[0.4, 0.6, 0.2, 0.3]),
+                (&[4.0, -4.0, 2.5, 1.0], &[0.6, 0.4, 0.3, 0.2]),
+            ],
+            true,
+        );
+        assert_eq!(out.diagnostics.kernel, Some(V06Kernel::AdaptiveWalnuts));
+        for share in shares(&out, |x| x[0] > 0.0) {
+            assert!((share - 0.5).abs() < 0.1, "{share}");
+        }
+        // A labelling is exchanged as a whole.
+        let whole = |x: &[f64]| (x[0] > 0.0) == (x[1] < 0.0) && (x[0] > 0.0) == (x[2] > x[3]);
+        assert!(shares(&out, whole).iter().all(|&s| s > 0.99));
+    }
+
+    #[test]
+    fn v06_keeps_basins_that_no_symmetry_relates() {
+        let parts: [(&[f64], &[f64]); 2] = [
+            (&[5.0, 1.0, 0.0], &[1.0, 0.8, 1.2]),
+            (&[-5.0, -1.0, 2.0], &[0.8, 1.2, 1.0]),
+        ];
+        let with = run_mixture(&parts, true);
+        assert_eq!(with.diagnostics.kernel, Some(V06Kernel::MultiChartBridge));
+        assert_eq!(with.diagnostics.n_basins_effective, 2);
+        assert!(!with.diagnostics.symmetry_spread);
+        assert_eq!(with.chains, run_mixture(&parts, false).chains);
+    }
+
+    /// A basin of its own mirror image, and one that has another. Two thirds of the mass lie in
+    /// the pair, although the draws may come from one of its copies only.
+    #[test]
+    fn v06_weighs_basins_with_all_their_copies() {
+        for seed in [1, 2, 7] {
+            let parts = [[0.0, -7.0], [6.0, 4.0], [-6.0, 4.0]];
+            let parts = parts.iter().map(|m| (m.to_vec(), vec![0.7; 2])).collect();
+            let cfg = V06RunConfig {
+                n_chains: 2,
+                draws_per_chain: 500,
+                seed,
+                parallel_chains: false,
+                ..V06RunConfig::default()
+            };
+            let out = run_cascade_v06(&GaussianMixture(parts), &cfg);
+            assert!(out.diagnostics.symmetry_spread);
+            let (up, right) = (shares(&out, |x| x[1] > 0.0), shares(&out, |x| x[0] > 3.0));
+            for (up, right) in up.iter().zip(&right) {
+                assert!((up - 2.0 / 3.0).abs() < 0.07, "{seed}: {up}");
+                assert!((right - 1.0 / 3.0).abs() < 0.07, "{seed}: {right}");
+            }
+        }
+    }
+
+    /// A tilt that hides near the mirror axis, and a constant of a size that would hide it anywhere.
+    #[test]
+    fn v06_ignores_the_additive_constant() {
+        struct Tilted(f64);
+        impl Target for Tilted {
+            fn dim(&self) -> usize {
+                1
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                self.log_density_grad(x, &mut [0.0])
+            }
+            fn log_density_grad(&self, x: &[f64], g: &mut [f64]) -> f64 {
+                let (a, t) = (x[0], (1e6 * x[0].powi(3)).tanh());
+                g[0] = -a.powi(3) + 4.0 * a + 3e6 * a * a * (1.0 - t * t);
+                -0.25 * (a * a - 4.0).powi(2) + t + self.0
+            }
+            fn normalization(&self) -> NormalizationProvenance {
+                NormalizationProvenance::Unknown
+            }
+        }
+        for constant in [0.0, -1e9] {
+            let cfg = V06RunConfig {
+                n_chains: 2,
+                draws_per_chain: 400,
+                seed: 7,
+                parallel_chains: false,
+                ..V06RunConfig::default()
+            };
+            let out = run_cascade_v06(&Tilted(constant), &cfg);
+            assert!(!out.diagnostics.symmetry_spread);
+            // e / (e + 1/e)
+            for share in shares(&out, |x| x[0] > 0.0) {
+                assert!((share - 0.88).abs() < 0.06, "{constant}: {share}");
+            }
+        }
+    }
+
+    /// Even in the first coordinate up to 2.5, but not beyond, which a few points miss.
+    struct AlmostEven;
+
+    impl Target for AlmostEven {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            self.log_density_grad(x, &mut [0.0; 2])
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            let past = (x[0] - 2.5).max(0.0);
+            let r = (1.0 + x[0] * x[0]).sqrt();
+            grad[0] = -x[0] / r - 6.0 * past * past;
+            grad[1] = 1.0 - x[1];
+            -r - 0.5 * (x[1] - 1.0).powi(2) - 2.0 * past.powi(3)
+        }
+        fn normalization(&self) -> NormalizationProvenance {
+            NormalizationProvenance::Unknown
+        }
+    }
+
+    #[test]
+    fn v06_repeats_the_run_if_the_draws_refute_a_symmetry() {
+        let cfg = V06RunConfig {
+            n_chains: 2,
+            draws_per_chain: 400,
+            seed: 7,
+            parallel_chains: false,
+            ..V06RunConfig::default()
+        };
+        let out = run_cascade_v06(&AlmostEven, &cfg);
+        let note = |s: &str| out.diagnostics.notes.iter().any(|n| n.contains(s));
+        assert!(note("repeated without it"), "{:?}", out.diagnostics.notes);
+        assert!(!out.abstained && !out.diagnostics.symmetry_spread);
+        assert!(out.diagnostics.symmetry_ln_order == 0.0 && out.diagnostics.symmetry_evals == 0);
+        assert_eq!(out.draws_per_chain(), 400);
+        let (low, high) = (|x: &[f64]| x[0] < -3.0, |x: &[f64]| x[0] > 3.0);
+        let total = |v: Vec<f64>| v.iter().sum::<f64>();
+        assert!(total(shares(&out, low)) > total(shares(&out, high)));
+    }
+
+    /// Two kinds of basin, each with a mirror image: neither kind may be lost.
+    #[test]
+    fn v06_folds_only_the_copies() {
+        let out = run_mixture(
+            &[
+                (&[6.0, 0.0], &[1.0, 1.0]),
+                (&[-6.0, 0.0], &[1.0, 1.0]),
+                (&[6.0, 9.0], &[1.0, 1.0]),
+                (&[-6.0, 9.0], &[1.0, 1.0]),
+            ],
+            true,
+        );
+        assert_eq!(out.diagnostics.n_basins_effective, 2);
+        let chain_mean = |v: Vec<f64>| v.iter().sum::<f64>() / v.len() as f64;
+        for hit in [|x: &[f64]| x[0] > 0.0, |x: &[f64]| x[1] > 4.5] {
+            let share = chain_mean(shares(&out, hit));
+            assert!((share - 0.5).abs() < 0.12, "{share}");
+        }
     }
 
     #[test]

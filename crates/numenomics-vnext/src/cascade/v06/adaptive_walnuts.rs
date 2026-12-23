@@ -40,8 +40,10 @@ use numenomics_kernels::v06_schedule::{
 };
 
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
+use crate::cascade::v06::basin_evidence::align_chains;
 use crate::cascade::v06::basin_explorers::{MAX_EXPLORED_DIM, explore_basins, rescue_plan};
 use crate::cascade::v06::cond_gaussian::CondGaussianTransport;
+use crate::cascade::v06::coordinate_symmetry::CoordinateSymmetry;
 use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::cascade::v06::subspace_funnel::SubspaceFunnel;
 use crate::cascade::v06::trace;
@@ -64,6 +66,8 @@ pub struct AdaptiveWalnutsOutput {
     pub diagnostics: V06Diagnostics,
     /// Honest abstention reason if production failed to yield >= 2 draws/chain.
     pub abstain_reason: Option<String>,
+    /// True if draws of the warmup refute the symmetry. There are no chains then.
+    pub symmetry_refuted: bool,
 }
 
 /// Zero-overhead wrapper allowing an immutable `&T` to be passed into `run_adaptive_walnuts_mut`.
@@ -572,6 +576,25 @@ fn window_lp_rhat_clean(states: &[PooledChainState]) -> bool {
     let refs: Vec<&[f64]> = tails.iter().map(Vec::as_slice).collect();
     let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
     rhat.is_finite() && rhat <= 1.05
+}
+
+/// Move chains into one copy of the posterior, so that the metric fitted to all of them fits each.
+fn align_states(
+    states: &mut [PooledChainState],
+    symmetry: Option<&CoordinateSymmetry>,
+    log_density: impl FnMut(&[f64]) -> f64,
+) {
+    let Some(symmetry) = symmetry else { return };
+    let chains: Vec<&[Vec<f64>]> = states.iter().map(|s| s.adapter_histories().0).collect();
+    if chains.iter().any(|c| c.is_empty()) {
+        return;
+    }
+    let moves = align_chains(&chains, symmetry, log_density);
+    for (state, g) in states.iter_mut().zip(moves) {
+        if let Some(g) = g {
+            state.map_coordinates(|x| g.apply(x));
+        }
+    }
 }
 
 fn execute_rescue_plan<T: Target + Sync>(
@@ -1083,12 +1106,16 @@ pub fn run_adaptive_walnuts_with_counter<T: Target + Sync>(
         warm_stop,
         None,
         None,
+        None,
         diag,
     )
 }
 
 /// Full internal entry point supporting exchangeable `plate_blocks` and an optional Stage-1
 /// white-box partial non-centering hook invoked with exclusive `&mut T`.
+///
+/// Given a symmetry, the chains warm up in one copy of the posterior and mostly stay there: the
+/// caller has to spread the draws ([`CoordinateSymmetry::spread`]).
 #[allow(
     clippy::cast_precision_loss,
     clippy::too_many_lines,
@@ -1107,6 +1134,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     warm_stop: u64,
     plate_blocks: Option<&[Vec<usize>]>,
     stage1_recenter: Option<Stage1RecenterFn<T>>,
+    symmetry: Option<&CoordinateSymmetry>,
     mut diag: V06Diagnostics,
 ) -> AdaptiveWalnutsOutput {
     let d = target.dim();
@@ -1123,6 +1151,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     // scout's own scores compare single points and cannot settle which basin holds the mass, so
     // those that it would drop take part as well.
     let scouted: Vec<&DiscoveredBasin> = basins.iter().chain(pruned_basins).collect();
+    let ln_copies = symmetry.map_or(0.0, CoordinateSymmetry::ln_order);
     let starts = if uncapped
         && scouted.len() >= 2
         && d <= MAX_EXPLORED_DIM
@@ -1137,6 +1166,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             warm_stop,
             warm_deadline,
             parallel,
+            symmetry,
         );
         trace::event(cfg.trace.as_ref(), "explorers", || {
             serde_json::json!({
@@ -1287,6 +1317,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     chains: Vec::new(),
                     diagnostics: diag,
                     abstain_reason: Some(format!("Adaptive-WALNUTS chain init failed: {reason}")),
+                    symmetry_refuted: false,
                 };
             }
         }
@@ -1400,6 +1431,27 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let cost = window_cost_pairs(&ws1);
         trace::stage(cfg.trace.as_ref(), "stage1", &states, &metric, &cost);
 
+        if let Some(symmetry) = symmetry {
+            let guard = BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
+            let draws: Vec<&Vec<f64>> = (states.iter())
+                .flat_map(|s| s.adapter_histories().0)
+                .collect();
+            let holds = symmetry.holds_at(&draws, warm_seed, |x| guard.log_density(x));
+            // Without evaluations there is no telling.
+            if !holds && !guard.exhausted() {
+                return AdaptiveWalnutsOutput {
+                    chains: Vec::new(),
+                    diagnostics: diag,
+                    abstain_reason: None,
+                    symmetry_refuted: true,
+                };
+            }
+        }
+        {
+            let guard = BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
+            align_states(&mut states, symmetry, |x| guard.log_density(x));
+        }
+
         let rplan = {
             let guard = BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
             let mut eval = V06TargetEval::new(&guard, cond_gaussian.as_ref(), &funnels);
@@ -1408,6 +1460,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 &metric,
                 warm_seed,
                 1,
+                ln_copies,
                 |w| eval.log_density_or_neg_inf(w),
                 || guard.exhausted(),
             )
@@ -1718,6 +1771,13 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             let cost = window_cost_pairs(&s2_ws);
             trace::stage(cfg.trace.as_ref(), "stage2", &states, &metric, &cost);
 
+            // The transforms have coordinates of their own, in which the symmetry is another map.
+            if cond_gaussian.is_none() && funnels.is_empty() {
+                let guard =
+                    BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
+                align_states(&mut states, symmetry, |x| guard.log_density(x));
+            }
+
             let mut total_s2_steps = 0_usize;
             let mut total_s2_evals = 0_u64;
             for w in &s2_ws {
@@ -1739,6 +1799,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     &metric,
                     warm_seed,
                     2,
+                    ln_copies,
                     |w| eval.log_density_or_neg_inf(w),
                     || guard.exhausted(),
                 )
@@ -2113,6 +2174,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 chains: Vec::new(),
                 diagnostics: diag,
                 abstain_reason: Some("Adaptive-WALNUTS production chain error".to_owned()),
+                symmetry_refuted: false,
             };
         };
         total_divs += ch.n_divergent;
@@ -2148,6 +2210,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             chains: Vec::new(),
             diagnostics: diag,
             abstain_reason: Some("fewer than 2 completed draws per chain".to_owned()),
+            symmetry_refuted: false,
         };
     }
     for ch in &mut chains {
@@ -2183,6 +2246,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         chains,
         diagnostics: diag,
         abstain_reason: None,
+        symmetry_refuted: false,
     }
 }
 

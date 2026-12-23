@@ -395,3 +395,46 @@ fn basin_evidence_excludes_contracts() {
     assert_eq!(basin_evidence_excludes(20_000, 4_999, 15_000), 1);
     assert_eq!(basin_evidence_excludes(20_000, 5_000, 15_000), 0);
 }
+
+#[test]
+fn symmetry_choice_contracts() {
+    use numenomics_kernels::coordinate_symmetry::symmetry_choice;
+    let words = [
+        0,
+        1,
+        0x5555_5555,
+        0x5555_5556,
+        0x7FFF_FFFF,
+        0x8000_0000,
+        0xAAAA_AAAA,
+        0xAAAA_AAAB,
+        u32::MAX - 1,
+        u32::MAX,
+    ];
+    for n in [0, 1, 2, 3, 7, 48, 65_537, 1 << 31, u32::MAX] {
+        for word in words {
+            let k = symmetry_choice(word, n);
+            assert_eq!(u128::from(k), (u128::from(word) * u128::from(n)) >> 32);
+            assert!(k < n || n == 0, "word={word} n={n}");
+        }
+        // The words that choose an index form a range whose length is right up to one word.
+        let first = |k: u64| (k << 32).div_ceil(u64::from(n));
+        for k in [0, n / 2, n.saturating_sub(1)].map(u64::from) {
+            if n == 0 {
+                continue;
+            }
+            let (start, end) = (first(k), first(k + 1));
+            let share = (1u64 << 32) / u64::from(n);
+            assert!(end - start == share || end - start == share + 1);
+            assert_eq!(
+                u64::from(symmetry_choice(u32::try_from(start).unwrap(), n)),
+                k
+            );
+            assert_eq!(
+                u64::from(symmetry_choice(u32::try_from(end - 1).unwrap(), n)),
+                k
+            );
+        }
+    }
+    assert_eq!(symmetry_choice(u32::MAX, 0), 0);
+}

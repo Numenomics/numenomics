@@ -94,6 +94,23 @@ Without a model (and when `whitebox_funnel_edges == 0`, `d <= 64`), `v06::cond_g
 
 On multimodal targets, Phase-0 `scout.basins` (including saved local Cholesky factors) are handed directly to `MultiChartBridge` via `run_cascade_with_seeded_basins_and_plan` without re-running `find_basins()`. On verified smooth targets, Anneal-verified `v06_early_warmup_exit` exits warmup early (~step 256) and `v06_walnuts_smooth_disable` disables WALNUTS micro-stepping in production.
 
+### Copies of one basin
+
+Many posteriors come in copies. Exchanging the labels of two mixture components, flipping the sign of a latent factor together with its loadings, or relabelling the hidden units of a network leaves the density as it is. The copies hold equal mass, but no chain crosses between them, and a scout takes them for basins of their own.
+
+After the scout, and before a kernel is chosen, `v06::coordinate_symmetry` looks for signed permutations of the coordinates that preserve the density. It takes 2 to 4 gradients to see that there are none, unless some coordinates look interchangeable at first, and up to about `40 d` plus two per basin and coordinate to find them. If there are any:
+
+- they are completed to the group that they generate;
+- scouted basins that are copies of each other are folded into one, so that a posterior whose only modes are copies is sampled as a unimodal one;
+- warmup moves the chains into one copy, so that they share a metric;
+- each draw is moved by a symmetry of its own, drawn uniformly from the group, which covers every copy with equal weight.
+
+The last step repairs any imbalance between copies and nothing else (`spread_restores_iff` in [`CoordinateSymmetry.lean`](https://github.com/Numenomics/pudding/blob/main/lean/src/Cascade/Transforms/CoordinateSymmetry.lean)): basins that are no copies of each other have to get the right share of the draws before. A basin with more copies holds more mass, so `MultiChartBridge` gets a chart for every copy (up to 24 in total, and those that the scout saw if there are more), and the masses that place chains count the copies.
+
+Every candidate has to reproduce the density and its gradient at random points around the origin and inside each scouted basin. 64 draws and their images are compared in warmup, and up to 256 at the end. If they disagree, the run starts over without the symmetry. Up to rounding, the Lean file proves what the method rests on, and the integer rule that picks a symmetry is verified with `cargo anneal`.
+
+The search finds a symmetry only if that is a signed permutation of the *unconstrained* coordinates. Exchanging components under a free simplex of three or more weights is not, because the simplex transform is not symmetric. Runs with an evaluation cap skip the search. R-hat and effective sample size of a coordinate that the symmetry moves say nothing about mixing after the draws are spread. Look at functions that it preserves, such as the log density or predictions: `symmetry_rhat` is the largest R-hat of a set of them. `enable_symmetry = false` switches all of this off.
+
 ### Choosing between basins
 
 Chains that sit in different basins each look converged, so basins have to be weighed against each other. When the scout sees more than one basin and `d <= 80`, `v06::basin_explorers` runs a tournament before warmup: short chains start from tempered, dispersed and scouted positions, and those that explore the same basin are weighed together: no barrier separates them, and their draws reach the same log-density. The second condition matters, because a chain that is still climbing, or stuck on a shoulder, often has a clear path to the peak. `v06::basin_evidence` estimates the log mass of each by bridge sampling. The production chains then start in the remaining basins in proportion to mass. Chains are tested the same way between the warmup stages.
@@ -101,6 +118,8 @@ Chains that sit in different basins each look converged, so basins have to be we
 A basin is dropped only if it is provably negligible: the upper bound on its log mass has to lie more than 15 nats below a lower bound on that of the whole posterior, so that it holds at most `3.1e-7` of it. For every candidate mass, a product over the draws has an expectation of at most one if the candidate is right, and by Markov's inequality it is rarely large. Candidates for which it is large are ruled out. This holds at every sample size and for basins of any shape, and needs no variance estimate and no tuned margin. Each decision drops a given basin that is not negligible with probability at most `1e-3` ([`BasinEvidence.lean`](https://github.com/Numenomics/pudding/blob/main/lean/src/Cascade/Transforms/BasinEvidence.lean), `wrong_drop_measure_le`).
 
 The lower bound rests on independent draws from a fitted reference density and assumes nothing about the chains. The upper bound does: it counts a chain's draws by their effective number, as if they were that many independent ones, which simulations support but no theorem covers. The chains need not have mixed. Each is judged on its own and the widest bound counts, because an average over all of their draws would be wrong by an unknown amount if they sit in different parts of the basin. The number of draws, about `d² / 10` per basin, affects only the effort.
+
+A chain that starts far out climbs for a while before it settles. Those draws belong to no basin, and their mean lies in none, so each round drops the older half of a chain as long as its two halves do not move at the same level of log density. That choice looks at the draws, so every cut makes the test that follows stricter by a factor of ten, and the error probabilities of all windows that could have been left still add up to the one above (`selected_window_evidence`).
 
 If the bounds do not settle the matter within the search, the basin stays, and chains are assigned by the estimates. A basin, or a part of one, that no chain entered cannot be weighed. The notes of a run give an estimated bound on the probability that one more start would have found a new one.
 

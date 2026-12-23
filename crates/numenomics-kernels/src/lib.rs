@@ -13,6 +13,7 @@
 
 pub mod basin_evidence;
 pub mod cascade;
+pub mod coordinate_symmetry;
 pub mod pfn;
 pub mod philox;
 pub mod slot_pool;

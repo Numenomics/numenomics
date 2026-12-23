@@ -17,6 +17,8 @@
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_kernels::v06_schedule::v06_basin_elbo_dominates;
 
+use super::basin_evidence::{first_copies, keeps_basin};
+use super::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use crate::linalg;
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
@@ -49,6 +51,38 @@ pub struct DiscoveredBasin {
     pub local_chol: Option<Vec<f64>>,
 }
 
+impl DiscoveredBasin {
+    /// The copy of the basin to which a symmetry of the density maps it.
+    fn image(&self, g: &SignedPermutation) -> Option<Self> {
+        let d = self.mode.len();
+        let local_chol = match &self.local_chol {
+            None => None,
+            Some(l) => {
+                // `P L` is a root of the image of `L Lᵀ`, but not a triangular one.
+                let columns: Vec<Vec<f64>> = (0..d)
+                    .map(|k| g.apply(&(0..d).map(|i| l[i * d + k]).collect::<Vec<_>>()))
+                    .collect();
+                let mut image = vec![0.0; d * d];
+                for c in &columns {
+                    for i in 0..d {
+                        for j in 0..d {
+                            image[i * d + j] += c[i] * c[j];
+                        }
+                    }
+                }
+                linalg::cholesky(&mut image, d).ok()?;
+                Some(image)
+            }
+        };
+        Some(Self {
+            mode: g.apply(&self.mode),
+            diag_scale: g.permute(&self.diag_scale),
+            local_chol,
+            ..self.clone()
+        })
+    }
+}
+
 /// Output of Phase-0 parallel multi-start basin discovery.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScoutReport {
@@ -70,6 +104,80 @@ pub struct ScoutReport {
     pub constant_hessian: bool,
     /// Total target evaluations consumed by the scout.
     pub evals_used: usize,
+}
+
+impl ScoutReport {
+    /// Keep one basin of each set of basins that are copies of each other under `symmetry`.
+    pub(crate) fn fold_copies(
+        &mut self,
+        symmetry: &CoordinateSymmetry,
+        log_density: impl FnMut(&[f64]) -> f64,
+    ) {
+        let n_basins = self.basins.len();
+        let all: Vec<DiscoveredBasin> =
+            self.basins.drain(..).chain(self.pruned.drain(..)).collect();
+        let modes = all.iter().map(|b| b.mode.clone()).collect();
+        let first = first_copies(modes, symmetry, log_density);
+        for (i, basin) in all.iter().enumerate() {
+            if first[i] == i {
+                // Survivors come first, so a copy of one is a survivor.
+                let copies = || all.iter().zip(&first).filter(|&(_, &f)| f == i);
+                let folded = DiscoveredBasin {
+                    weight: copies().map(|(b, _)| b.weight).sum(),
+                    hit_count: copies().map(|(b, _)| b.hit_count).sum(),
+                    ..basin.clone()
+                };
+                if i < n_basins {
+                    self.basins.push(folded);
+                } else {
+                    self.pruned.push(folded);
+                }
+            }
+        }
+        let n_copies = all.len() - self.basins.len() - self.pruned.len();
+        if n_copies > 0 {
+            self.n_raw_clusters = self.n_raw_clusters.saturating_sub(n_copies).max(1);
+            self.n_pruned_traps = self.n_pruned_traps.min(self.pruned.len());
+            self.multimodal &= self.basins.len() >= 2;
+        }
+    }
+}
+
+/// `basins` with every copy that `symmetry` implies, whether the scout saw it or not. `None` if there
+/// are too many.
+pub(crate) fn with_all_copies(
+    basins: &[DiscoveredBasin],
+    symmetry: &CoordinateSymmetry,
+    mut log_density: impl FnMut(&[f64]) -> f64,
+) -> Option<Vec<DiscoveredBasin>> {
+    const MAX_ELEMENTS: usize = 128;
+    const MAX_BASINS: usize = 24;
+    let elements = symmetry.elements(MAX_ELEMENTS)?;
+    let mut all = Vec::new();
+    for basin in basins {
+        let kept: Vec<bool> = elements
+            .iter()
+            .map(|g| keeps_basin(g, &basin.mode, &mut log_density))
+            .collect();
+        // `g` and `h` lead to the same copy if `h⁻¹ g` keeps the basin.
+        let mut copies: Vec<&SignedPermutation> = Vec::new();
+        for g in &elements {
+            let known = copies.iter().any(|h| {
+                let between = h.inverse().after(g);
+                elements.iter().zip(&kept).any(|(e, &k)| k && *e == between)
+            });
+            if !known {
+                copies.push(g);
+            }
+        }
+        if all.len() + copies.len() > MAX_BASINS {
+            return None;
+        }
+        for g in copies {
+            all.push(basin.image(g)?);
+        }
+    }
+    Some(all)
 }
 
 /// Configuration for [`run_parallel_scout`].
