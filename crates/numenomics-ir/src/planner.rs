@@ -472,7 +472,22 @@ impl BackSampler<'_> {
 }
 
 /// Hoist constant-basis sufficient statistics in place (coordinates unchanged).
-fn hoist_pass(g: &FactorGraph, decisions: &mut Vec<PlanDecision>) -> Option<(FactorGraph, usize)> {
+///
+/// Covers two exact sufficient-statistic reductions:
+/// 1. Data-only [`FactorKind::LinearGaussian`] designs (`G = A^T A`, `A^T y`, `A^T 1`, `y^T y`).
+/// 2. Per-group / varying-`sigma` Gaussian plates: `m >= 2` [`FactorKind::Normal`] factors with
+///    constant observations `y_i` sharing `(mu_g, sigma_g)` collapse via Welford's exact
+///    decomposition `sum (y_i - mu_g)^2 = m (bar_y - mu_g)^2 + S_g` into one `Normal` factor at
+///    `(bar_y, mu_g, sigma_g / sqrt(m))` plus one `sigma_g`-only residual term.
+fn hoist_pass(
+    g: &FactorGraph,
+    decisions: &mut Vec<PlanDecision>,
+) -> IrResult<Option<(FactorGraph, usize)>> {
+    use std::collections::BTreeMap;
+
+    use crate::graph::TNode;
+    use crate::special::HALF_LN_2PI;
+
     let mut out = g.clone();
     let mut rows = 0;
     for f in out.factors_mut() {
@@ -493,7 +508,87 @@ fn hoist_pass(g: &FactorGraph, decisions: &mut Vec<PlanDecision>) -> Option<(Fac
             }
         }
     }
-    (rows > 0).then_some((out, rows))
+
+    // Group constant-outcome Normal factors sharing identical (mu, sigma) expressions.
+    let mut normal_groups: BTreeMap<String, Vec<(usize, f64)>> = BTreeMap::new();
+    for (i, f) in out.factors().iter().enumerate() {
+        if !matches!(f.kind, FactorKind::Normal) {
+            continue;
+        }
+        let TNode::Const(y) = f.tape.nodes[f.args[0] as usize] else {
+            continue;
+        };
+        if !y.is_finite() {
+            continue;
+        }
+        let mu = f.tape.to_expr(f.args[1]);
+        let sigma = f.tape.to_expr(f.args[2]);
+        let key = format!("{mu:?}|{sigma:?}");
+        normal_groups.entry(key).or_default().push((i, y));
+    }
+
+    let mut consumed = vec![false; out.factors().len()];
+    let mut collapsed: Vec<(usize, usize, f64, f64)> = Vec::new();
+    for members in normal_groups.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        // Welford mean and within-group sum of squared deviations.
+        let mut mean = 0.0;
+        let mut ss = 0.0;
+        for (k, &(fi, y)) in members.iter().enumerate() {
+            consumed[fi] = true;
+            #[allow(clippy::cast_precision_loss)]
+            let kf = (k + 1) as f64;
+            let delta = y - mean;
+            mean += delta / kf;
+            ss += delta * (y - mean);
+        }
+        collapsed.push((members[0].0, members.len(), mean, ss));
+        rows += members.len();
+    }
+
+    if collapsed.is_empty() {
+        return Ok((rows > 0).then_some((out, rows)));
+    }
+
+    let mut sk = skeleton(&out, &|_| false)?;
+    copy_factors(&out, &mut sk, &consumed)?;
+    for (template_idx, m, mean, ss) in collapsed {
+        let template = &out.factors()[template_idx];
+        let mu = template.tape.to_expr(template.args[1]);
+        let sigma = template.tape.to_expr(template.args[2]);
+        #[allow(clippy::cast_precision_loss)]
+        let mf = m as f64;
+        let label = format!(
+            "hoisted_normal[{}]",
+            template.label.chars().take(48).collect::<String>()
+        );
+        // sum_{i=1}^m ln N(y_i | mu, sigma)
+        //   = ln N(mean | mu, sigma / sqrt(m))
+        //     - (m - 1) ln(sigma) - ss / (2 sigma^2) - (m - 1) HALF_LN_2PI - 0.5 ln(m)
+        let scaled_sigma = sigma.clone() / Expr::Const(mf.sqrt());
+        sk.graph.add_factor(
+            label.clone(),
+            FactorKind::Normal,
+            &[Expr::Const(mean), mu, scaled_sigma],
+        )?;
+        let mut rem = Expr::Const(-(mf - 1.0) * HALF_LN_2PI - 0.5 * mf.ln())
+            - Expr::Const(mf - 1.0) * sigma.clone().ln();
+        if ss > 0.0 {
+            rem = rem - Expr::Const(0.5 * ss) / sigma.square();
+        }
+        sk.graph
+            .add_factor(format!("{label}#ss"), FactorKind::Expression, &[rem])?;
+        decisions.push(PlanDecision::new(
+            DecisionKind::Hoisted,
+            &template.label,
+            &format!(
+                "per-group Gaussian sufficient statistics (n = {m}, mean = {mean:.4}, ss = {ss:.4}) hoisted once: per-evaluation cost O(1), independent of group size"
+            ),
+        ));
+    }
+    Ok(Some((sk.graph, rows)))
 }
 
 /// Run the Stage-0 compiler.
@@ -506,7 +601,7 @@ pub fn compile(graph: &FactorGraph, cfg: &PlannerConfig) -> IrResult<CompiledMod
     let mut decisions = Vec::new();
     let mut hoisted_rows = 0;
     if cfg.hoist_sufficient_statistics
-        && let Some((g, rows)) = hoist_pass(graphs.last().unwrap_or(graph), &mut decisions)
+        && let Some((g, rows)) = hoist_pass(graphs.last().unwrap_or(graph), &mut decisions)?
     {
         passes.push(PassRecord::identity("hoist_sufficient_statistics", &g));
         graphs.push(g);

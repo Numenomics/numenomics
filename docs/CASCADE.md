@@ -21,16 +21,18 @@ use numenomics_engine::cascade::{
 use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::vnext::target::FnTarget;
 
-let target = FnTarget::new(4, |x, mut grad| {
-    let mut lp = 0.0;
-    for (i, &xi) in x.iter().enumerate() {
-        lp -= 0.5 * xi * xi;
-        if let Some(g) = grad.as_deref_mut() {
-            g[i] = -xi;
+let target = FnTarget::new(
+    4,
+    |x| -0.5 * x.iter().map(|&xi| xi * xi).sum::<f64>(),
+    |x, grad| {
+        let mut lp = 0.0;
+        for (i, &xi) in x.iter().enumerate() {
+            lp -= 0.5 * xi * xi;
+            grad[i] = -xi;
         }
-    }
-    lp
-});
+        lp
+    },
+);
 
 let cfg = V06RunConfig {
     max_evals: 25_000,
@@ -53,7 +55,7 @@ assert!(!out_wb.abstained);
 
 ### Explicit `OutputContract` separation
 
-Cascade v0.7 enforces an explicit contract boundary between sample generation and expectation estimation:
+Cascade v0.8 enforces an explicit contract boundary between sample generation and expectation estimation:
 
 - **`OutputContract::IndependentBatch` (default):** returns fresh MCMC draws or exact conditional-Gaussian lifts only. Antithetic pairs and digital-shift RQMC sequences are statically forbidden (`numenomics_kernels::v06_output_contract_allows_rqmc`) so downstream callers never receive negatively correlated pairs masquerading as i.i.d. draws.
 - **`OutputContract::IntegralEstimate`:** unlocks frozen two-round defensive Student-t + Gaussian mixture importance sampling with Owen-scrambled / XOR digital-shift Sobol nets (`R_0 = 8`), antithetic pairs, and replicate MCSE reporting in `out.integral_estimate`.
@@ -135,16 +137,18 @@ If the bounds do not settle the matter within the search, the basin stays, and c
 use numenomics_engine::cascade::v05::{CascadeRunConfig, run_cascade};
 use numenomics_engine::vnext::target::FnTarget;
 
-let target = FnTarget::new(4, |x, mut grad| {
-    let mut lp = 0.0;
-    for (i, &xi) in x.iter().enumerate() {
-        lp -= 0.5 * xi * xi;
-        if let Some(g) = grad.as_deref_mut() {
-            g[i] = -xi;
+let target = FnTarget::new(
+    4,
+    |x| -0.5 * x.iter().map(|&xi| xi * xi).sum::<f64>(),
+    |x, grad| {
+        let mut lp = 0.0;
+        for (i, &xi) in x.iter().enumerate() {
+            lp -= 0.5 * xi * xi;
+            grad[i] = -xi;
         }
-    }
-    lp
-});
+        lp
+    },
+);
 
 let cfg = CascadeRunConfig {
     max_evals: 25_000,
@@ -172,7 +176,7 @@ Older JSON reports keep the observed meeting times. Loading a saved empirical ze
 ```bash
 cargo build --release -p numenomics-engine --bin numenomics-worker
 
-# BridgeStan shared library (defaults to Cascade v0.7; pass `--stan-file` for Layer-2 white-box IR, or `--arm v05` for Cascade v0.5)
+# BridgeStan shared library (defaults to Cascade v0.8; pass `--stan-file` for Layer-2 white-box IR, or `--arm v05` for Cascade v0.5)
 ./target/release/numenomics-worker \
   --bridgestan-so path/to/model_model.so \
   --stan-file path/to/model.stan \

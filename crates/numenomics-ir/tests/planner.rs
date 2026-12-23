@@ -977,3 +977,111 @@ fn wiener_walls_share_min_rt_only_for_equal_ndt_expressions() {
     let lp = g.eval_log_density(&[1.5f64.ln(), 0.0]).unwrap();
     assert!(lp.is_finite(), "valid point has finite density: {lp}");
 }
+
+#[test]
+fn per_group_varying_sigma_gaussian_plate_hoists_and_collapses_exactly() {
+    use numenomics_ir::{CompiledDensity, DensityScratch};
+
+    let groups = 5usize;
+    let group_sizes = [20usize, 35, 15, 40, 25];
+    let total_obs: usize = group_sizes.iter().sum();
+    let mut r = rng(2026);
+
+    let mut g = FactorGraph::new();
+    let mu = g
+        .add_block("mu", VarType::Continuous, &[groups], false)
+        .unwrap();
+    let sigma = g
+        .add_block(
+            "sigma",
+            VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+            &[groups],
+            false,
+        )
+        .unwrap();
+    for j in 0..groups {
+        g.add_factor(
+            format!("mu_prior[{j}]"),
+            FactorKind::Normal,
+            &[g.var(mu, j), Expr::c(0.0), Expr::c(2.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            format!("sigma_prior[{j}]"),
+            FactorKind::LogNormal,
+            &[g.var(sigma, j), Expr::c(0.0), Expr::c(0.5)],
+        )
+        .unwrap();
+        for k in 0..group_sizes[j] {
+            let y = 0.5 * j as f64 + 1.3 * r.normal_f64();
+            g.add_factor(
+                format!("y[{j},{k}]"),
+                FactorKind::Normal,
+                &[Expr::c(y), g.var(mu, j), g.var(sigma, j)],
+            )
+            .unwrap();
+        }
+    }
+
+    // 1. Hoisting alone (no Schur collapse) reduces O(N) Normal factors to O(G) and matches
+    //    unhoisted density, gradient, finite differences, and CompiledDensity to < 1e-11.
+    let hoist_only = compile(
+        &g,
+        &PlannerConfig {
+            eliminate_gaussian: false,
+            ..PlannerConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(hoist_only.summary.hoisted_rows, total_obs);
+    assert_eq!(
+        hoist_only.decisions_of(DecisionKind::Hoisted).count(),
+        groups
+    );
+    let red = hoist_only.reduced();
+    // 5 mu priors + 5 sigma priors + 5 hoisted Normal + 5 ss Expression = 20 (vs 145 original).
+    assert_eq!(red.factors().len(), 4 * groups);
+
+    let compiled = CompiledDensity::compile(red).unwrap();
+    let mut scratch = DensityScratch::default();
+    let d = g.dim();
+    for scale in [0.2, 0.7, 1.3] {
+        let theta: Vec<f64> = (0..d).map(|i| scale * (0.4 * i as f64 - 0.8)).collect();
+        let mut g0 = vec![0.0; d];
+        let mut g1 = vec![0.0; d];
+        let mut gc = vec![0.0; d];
+        let d0 = g.eval_log_density_grad(&theta, &mut g0).unwrap();
+        let d1 = red.eval_log_density_grad(&theta, &mut g1).unwrap();
+        let dc = compiled.log_density_grad(&theta, &mut gc, &mut scratch);
+        assert_rel(d1, d0, 1e-11, "hoisted per-group Normal density");
+        assert_rel(dc, d0, 1e-11, "compiled hoisted per-group Normal density");
+        for i in 0..d {
+            assert_rel(g1[i], g0[i], 1e-11, "hoisted per-group Normal grad");
+            assert_rel(
+                gc[i],
+                g0[i],
+                1e-11,
+                "compiled hoisted per-group Normal grad",
+            );
+        }
+        check_gradient(&|t| red.eval_log_density(t).unwrap(), &g1, &theta, 1e-6);
+    }
+
+    // 2. Full Stage-0 compile still eliminates `mu` via Schur collapse after hoisting.
+    let full = compile(&g, &PlannerConfig::default()).unwrap();
+    let full_unhoisted = compile(
+        &g,
+        &PlannerConfig {
+            hoist_sufficient_statistics: false,
+            ..PlannerConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(full.summary.reduced_dim, groups);
+    assert_eq!(full_unhoisted.summary.reduced_dim, groups);
+    for theta in [vec![0.0; groups], vec![-0.4, 0.2, 0.7, -0.9, 0.1]] {
+        let lp_h = full.reduced().eval_log_density(&theta).unwrap();
+        let lp_u = full_unhoisted.reduced().eval_log_density(&theta).unwrap();
+        assert_rel(lp_h, lp_u, 1e-11, "hoisted vs unhoisted Schur marginal");
+    }
+}

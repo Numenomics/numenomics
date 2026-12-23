@@ -106,6 +106,45 @@ fn exp_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
     }
 }
 
+/// Branch-free `tanh(x)`: `[7/6]` Padé on `|x| < 0.25` (eliminates cancellation near zero)
+/// and `(1 - exp(-2|x|)) / (1 + exp(-2|x|))` otherwise, sharing one division.
+#[inline(always)]
+fn tanh_one<const FMA: bool>(x: f64) -> f64 {
+    let a = x.abs();
+    let t = a * a;
+    let p_num = madd::<FMA>(t, madd::<FMA>(t, t + 378.0, 17_325.0), 135_135.0);
+    let num_small = a * p_num;
+    let den_small = madd::<FMA>(
+        t,
+        madd::<FMA>(t, madd::<FMA>(t, 28.0, 3_150.0), 62_370.0),
+        135_135.0,
+    );
+    // `exp_one` flushes inputs `< -708` (including `-inf`) to `0.0`, so `a >= 20` saturates to
+    // `1.0` without overflow, and `NaN` propagates cleanly.
+    let e = exp_one::<FMA>(-2.0 * a);
+    let num_large = 1.0 - e;
+    let den_large = 1.0 + e;
+    let small = a < 0.25;
+    let num = if small { num_small } else { num_large };
+    let den = if small { den_small } else { den_large };
+    (num / den).copysign(x)
+}
+
+#[inline(always)]
+fn tanh_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    for (o, &xi) in out.iter_mut().zip(x) {
+        *o = tanh_one::<FMA>(xi);
+    }
+}
+
+#[inline(always)]
+fn add_tanh_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) {
+    for ((d, &gi), &ti) in dst.iter_mut().zip(g).zip(out) {
+        let deriv = madd::<FMA>(-ti, ti, 1.0);
+        *d = madd::<FMA>(gi, deriv, *d);
+    }
+}
+
 /// Two short passes per block: as one loop body, the dependency chain of `exp` followed by the
 /// logarithm is too long for the CPU to overlap consecutive elements, which costs a third.
 #[inline(always)]
@@ -177,6 +216,14 @@ macro_rules! dispatch {
 dispatch!(
     /// `out[i] = exp(x[i])`.
     exp, exp_loop, (x: &[f64], out: &mut [f64])
+);
+dispatch!(
+    /// `out[i] = tanh(x[i])`.
+    tanh, tanh_loop, (x: &[f64], out: &mut [f64])
+);
+dispatch!(
+    /// `dst[i] += g[i] * (1 - out[i]^2)`, the reverse-mode VJP of [`tanh`].
+    add_tanh_grad, add_tanh_grad_loop, (dst: &mut [f64], g: &[f64], out: &[f64])
 );
 dispatch!(
     /// `out[i] = ln(x[i])`; NaN for negative `x[i]`.
@@ -350,6 +397,62 @@ mod tests {
             close(f, x.exp(), x);
             close(p, x.exp(), x);
         }
+    }
+
+    #[test]
+    fn tanh_matches_std_and_special_values() {
+        let mut xs: Vec<f64> = (-20_000..=20_000).map(|i| f64::from(i) * 0.005).collect();
+        xs.extend([
+            0.0,
+            -0.0,
+            1e-300,
+            -1e-300,
+            5e-324,
+            -5e-324,
+            1e-16,
+            -1e-16,
+            1e-8,
+            -1e-8,
+            0.249_999,
+            -0.249_999,
+            0.25,
+            -0.25,
+            0.250_001,
+            -0.250_001,
+            19.99,
+            -19.99,
+            20.0,
+            -20.0,
+            50.0,
+            -50.0,
+            100.0,
+            -100.0,
+            1e9,
+            -1e9,
+            f64::MAX,
+            f64::MIN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ]);
+        let (mut fast, mut portable) = (vec![0.0; xs.len()], vec![0.0; xs.len()]);
+        tanh(&xs, &mut fast);
+        tanh_loop::<false>(&xs, &mut portable);
+        for ((&x, &f), &p) in xs.iter().zip(&fast).zip(&portable) {
+            let want = x.tanh();
+            assert_eq!(f.is_sign_negative(), want.is_sign_negative(), "sign x={x}");
+            assert_eq!(p.is_sign_negative(), want.is_sign_negative(), "sign x={x}");
+            assert!(
+                (f - want).abs() <= 1e-14 * want.abs().max(1e-300),
+                "fast x={x}: {f:e} vs {want:e}"
+            );
+            assert!(
+                (p - want).abs() <= 1e-14 * want.abs().max(1e-300),
+                "portable x={x}: {p:e} vs {want:e}"
+            );
+        }
+        let mut nan = [0.0];
+        tanh(&[f64::NAN], &mut nan);
+        assert!(nan[0].is_nan());
     }
 
     #[test]

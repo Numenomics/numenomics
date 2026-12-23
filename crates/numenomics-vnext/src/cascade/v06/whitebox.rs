@@ -129,6 +129,10 @@ pub struct StructuralPulledTarget<'a, T: Target + ?Sized> {
     inner: &'a T,
     dim: usize,
     peel: Option<AffinePeel>,
+    /// True when `inner` already operates in post-affine-peel coordinates `u = A * z + b`
+    /// (including the `-ln|det A|` Jacobian), so evaluation skips `A^{-1}` / `A^{-T}` matvecs
+    /// while [`Self::push_forward_draw`] / [`Self::push_forward_chains`] still map `u -> z`.
+    peel_already_applied: bool,
     funnel_edges: Vec<StructuralFunnelEdge>,
     /// Per-edge frozen partial non-centering exponent `alpha_c in [0, 1]`, indexed by child coordinate.
     /// Defaults to `1.0` for all coordinates (fully non-centered).
@@ -147,6 +151,7 @@ impl<T: Target + ?Sized> core::fmt::Debug for StructuralPulledTarget<'_, T> {
         f.debug_struct("StructuralPulledTarget")
             .field("dim", &self.dim)
             .field("peeled", &self.peel.is_some())
+            .field("peel_already_applied", &self.peel_already_applied)
             .field("funnel_edges", &self.funnel_edges.len())
             .finish_non_exhaustive()
     }
@@ -161,6 +166,24 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
         mg: &ModelGraph,
         enable_peel: bool,
         enable_funnel: bool,
+    ) -> Self {
+        Self::from_model_graph_with_peeled_inner(inner, mg, enable_peel, enable_funnel, false)
+    }
+
+    /// Construct from a [`ModelGraph`] where `inner` may already operate directly in
+    /// post-affine-peel coordinates `u = A * z + b` (e.g. a peeled [`CompiledDensity`]).
+    ///
+    /// When `peel_already_applied` is `true` and a valid affine peel is active, `log_density`,
+    /// `log_density_grad`, and `log_density_hvp` skip the `A^{-1}` / `A^{-T}` matvecs while
+    /// [`Self::push_forward_draw`] and [`Self::push_forward_chains`] still map draws back to
+    /// original `z`-space.
+    #[must_use]
+    pub fn from_model_graph_with_peeled_inner(
+        inner: &'a T,
+        mg: &ModelGraph,
+        enable_peel: bool,
+        enable_funnel: bool,
+        peel_already_applied: bool,
     ) -> Self {
         let dim = inner.dim();
         let peel = if enable_peel {
@@ -271,11 +294,13 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
             })
             .collect();
 
+        let peel_already_applied = peel_already_applied && peel.is_some();
         let child_alpha = vec![1.0_f64; dim];
         Self {
             inner,
             dim,
             peel,
+            peel_already_applied,
             funnel_edges,
             child_alpha,
             all_alpha_one: true,
@@ -507,6 +532,12 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
     #[must_use]
     pub const fn has_affine_peel(&self) -> bool {
         self.peel.is_some()
+    }
+
+    /// True if `inner` already operates in post-affine-peel coordinates `u = A * z + b`.
+    #[must_use]
+    pub const fn peel_already_applied(&self) -> bool {
+        self.peel_already_applied
     }
 
     /// Borrow the active Pass 0 affine peel transform, if any.
@@ -868,6 +899,14 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
         if v.len() != self.dim || !simd::all_finite(v) {
             return f64::NEG_INFINITY;
         }
+        if self.funnel_edges.is_empty() && self.peel_already_applied {
+            let lp = self.inner.log_density(v);
+            return if lp.is_finite() {
+                lp
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
         self.with_scratch(|sc| {
             let mut log_det = 0.0_f64;
             if self.funnel_edges.is_empty() {
@@ -878,7 +917,7 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
             if !log_det.is_finite() || !simd::all_finite(&sc.u) {
                 return f64::NEG_INFINITY;
             }
-            let lp = if let Some(peel) = &self.peel {
+            let lp = if let Some(peel) = self.peel.as_ref().filter(|_| !self.peel_already_applied) {
                 Self::apply_peel_forward(peel, &sc.u, &mut sc.u_diff, &mut sc.z);
                 if !simd::all_finite(&sc.z) {
                     return f64::NEG_INFINITY;
@@ -905,6 +944,14 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
             grad.fill(0.0);
             return f64::NEG_INFINITY;
         }
+        if self.funnel_edges.is_empty() && self.peel_already_applied {
+            let lp = self.inner.log_density_grad(v, grad);
+            if lp.is_finite() && simd::all_finite(grad) {
+                return lp;
+            }
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
         self.with_scratch(|sc| {
             let mut log_det = 0.0_f64;
             if self.funnel_edges.is_empty() {
@@ -916,7 +963,7 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
                 grad.fill(0.0);
                 return f64::NEG_INFINITY;
             }
-            let lp = if let Some(peel) = &self.peel {
+            let lp = if let Some(peel) = self.peel.as_ref().filter(|_| !self.peel_already_applied) {
                 Self::apply_peel_forward(peel, &sc.u, &mut sc.u_diff, &mut sc.z);
                 if !simd::all_finite(&sc.z) {
                     grad.fill(0.0);
@@ -962,7 +1009,7 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
         if !self.funnel_edges.is_empty() {
             return None;
         }
-        if self.peel.is_none() {
+        if self.peel.is_none() || self.peel_already_applied {
             return self.inner.log_density_hvp(v, dir, hvp_out);
         }
         if v.len() != self.dim

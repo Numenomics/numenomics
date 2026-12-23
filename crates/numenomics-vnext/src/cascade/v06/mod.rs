@@ -1,4 +1,4 @@
-//! **Cascade v0.7** — Two-Layer SOTA Engine (`Layer-1 Black-Box Adaptive-WALNUTS` +
+//! **Cascade v0.8** — Two-Layer SOTA Engine (`Layer-1 Black-Box Adaptive-WALNUTS` +
 //! `Layer-2 Always-On White-Box Connector` + explicit [`OutputContract`] soundness split).
 //!
 //! Keeps [`crate::cascade::plan`] (`v05`) addressable for side-by-side comparison.
@@ -23,14 +23,9 @@
 //!      Basins that are copies of each other under a signed permutation of the coordinates count
 //!      as one; the draws are spread over the copies afterwards (`coordinate_symmetry`).
 //!   2. Exact Gaussian fast path (`RowMhmc`), genuine equal-mass multimodal path
-//!      (`MultiChartBridge` seeded directly with `scout.basins`), or continuous expanding-window
-//!      `Adaptive-WALNUTS` with black-box `CondGaussianTransport` and `SubspaceFunnel`.
-//! - **Layer 1 (Black-Box SOTA):**
-//!   1. Phase-0 parallel multi-start scout + entropy-adjusted Laplace ELBO dead-trap pruning.
-//!      Basins that are copies of each other under a signed permutation of the coordinates count
-//!      as one; the draws are spread over the copies afterwards (`coordinate_symmetry`).
-//!   2. Exact Gaussian fast path (`RowMhmc`), genuine equal-mass multimodal path
-//!      (`MultiChartBridge`), or continuous expanding-window `Adaptive-WALNUTS`.
+//!      (`FrozenStudentImh` / `MultiChartBridge` seeded directly with `scout.basins`), or
+//!      continuous expanding-window `Adaptive-WALNUTS` with black-box `CondGaussianTransport`
+//!      and `SubspaceFunnel`.
 //! - **Explicit [`OutputContract`]:**
 //!   - [`OutputContract::IndependentBatch`] (default): fresh MCMC / exact conditional draws;
 //!     strictly forbids antithetic or RQMC mixing (`v06_output_contract_allows_rqmc(0) == 0`).
@@ -751,6 +746,7 @@ fn run_v06_core_mut<T: Target + Sync>(
     // it and spreading the draws covers them all with equal weight, so nothing has to cross between
     // them.
     let symmetry = if cfg.enable_symmetry && cfg.max_evals == 0 && !scout.constant_hessian {
+        scout_guard.flush();
         let before = budget.used();
         let mut rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, 0, StreamTag::Coupled, 50_000);
         let basins: Vec<(&[f64], &[f64])> = (scout.basins.iter().chain(&scout.pruned))
@@ -769,12 +765,14 @@ fn run_v06_core_mut<T: Target + Sync>(
             }
             diag.symmetry_ln_order = symmetry.ln_order();
         }
+        scout_guard.flush();
         diag.symmetry_evals = budget.used() - before;
         found
     } else {
         None
     };
 
+    scout_guard.flush();
     diag.scout_evals = budget.used();
     diag.n_basins = scout.n_raw_clusters;
     diag.n_basins_effective = scout.basins.len();
@@ -793,6 +791,7 @@ fn run_v06_core_mut<T: Target + Sync>(
     // or deadline (a refused midpoint call returns `-inf`, which would otherwise look like a
     // deep valley barrier).
     let scout_exhausted = scout_guard.exhausted();
+    drop(scout_guard);
     let clean_equal_mass_multimodal = !scout_exhausted
         && scout.multimodal
         && d <= 96
@@ -866,11 +865,12 @@ fn run_v06_core_mut<T: Target + Sync>(
             }
             (cur_warm_stop, cur_warm_deadline)
         };
-    let (mut warm_stop, mut warm_deadline) = if try_imh && frozen_imh_plan.is_none() {
-        recompute_warm_window(warm_stop, warm_deadline)
-    } else {
-        (warm_stop, warm_deadline)
-    };
+    let (mut warm_stop, mut warm_deadline) =
+        if (try_imh || scout_exhausted) && frozen_imh_plan.is_none() {
+            recompute_warm_window(warm_stop, warm_deadline)
+        } else {
+            (warm_stop, warm_deadline)
+        };
     let mut selected = match cfg.force_kernel {
         Some(V06Kernel::FrozenStudentImh) if frozen_imh_plan.is_some() => {
             V06Kernel::FrozenStudentImh
@@ -1054,6 +1054,7 @@ fn run_v06_core_mut<T: Target + Sync>(
         diag.symmetry_rhat = invariant_rhat(&symmetry, &chains);
         diag.symmetry_spread =
             !refuted && symmetry.spread(&mut chains, seed, |x| guard.log_density(x));
+        drop(guard);
         let note = format!(
             "Symmetry: e^{:.1} signed permutations of the coordinates preserve the density, found \
              with {} evaluations; {}. Largest R-hat of what they leave unchanged: {:.3}",
@@ -1137,6 +1138,11 @@ const FROZEN_IMH_MIN_ACCEPT_MILLI: u32 = 700;
 const FROZEN_IMH_MIN_REL_ESS: f64 = 0.35;
 /// Fixed, state-independent stride for lightweight pi-invariant RWMH local rescue steps.
 const FROZEN_IMH_RESCUE_STRIDE: usize = 16;
+/// Maximum dimension for extending `FrozenStudentImh` to clean light-tailed multimodal mixtures.
+const FROZEN_IMH_LIGHT_TAIL_MAX_DIM: usize = 16;
+/// High degrees of freedom (`nu = 30.0`, near-Gaussian with safe polynomial tail dominance) used
+/// for clean light-tailed multimodal mixture proposals.
+const FROZEN_IMH_LIGHT_TAIL_NU: f64 = 30.0;
 
 /// Deterministic `O(n log n)` empirical stationary IMH acceptance rate from held-out
 /// unnormalized log-weights `lws`:
@@ -1238,6 +1244,7 @@ fn try_admit_frozen_student_imh(
     let n_probe = valid.len().min(FROZEN_IMH_MAX_PROBED_BASINS);
     let mut probed_nu_hats = Vec::with_capacity(n_probe);
     let mut probed_nu_cons = Vec::with_capacity(n_probe);
+    let mut light_tail_multimodal = false;
     for (j, b) in valid.iter().take(n_probe).enumerate() {
         let (chol_j, scale_j) = chol_for(b);
         let mut probe_rng =
@@ -1326,25 +1333,45 @@ fn try_admit_frozen_student_imh(
             return None;
         }
         if !forced && !probe_routed {
+            // Clean multimodal light-tailed mixtures (`valid.len() >= 2`, `d <= 16`) can still
+            // achieve high-acceptance frozen IMH using a high-`nu` (`nu = 30.0`) mixture + 5%
+            // defensive `nu = 3.0` component, gated by the far-shell dominance check and the exact
+            // same 96-draw held-out pilot (`emp_stat_acc >= 0.70`, `ess >= 0.35`, `k_hat <= 0.50`).
+            if j == 0
+                && valid.len() >= 2
+                && d <= FROZEN_IMH_LIGHT_TAIL_MAX_DIM
+                && !probe.is_heavy_tailed
+                && !probe.rejected_by_product_t_guard
+            {
+                light_tail_multimodal = true;
+                break;
+            }
             return None;
         }
         probed_nu_hats.push(probe.nu_hat.unwrap_or(3.0));
         probed_nu_cons.push(probe.nu_conservative.unwrap_or(3.0).clamp(0.5, 30.0));
     }
-    let nu_hat = probed_nu_hats[0];
-    let min_nu_cons = probed_nu_cons
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min)
-        .clamp(0.5, 30.0);
-    let mut valid_with_nu: Vec<(DiscoveredBasin, f64)> = valid
-        .into_iter()
-        .enumerate()
-        .map(|(j, b)| {
-            let nu_j = probed_nu_cons.get(j).copied().unwrap_or(min_nu_cons);
-            (b, nu_j)
-        })
-        .collect();
+    let (nu_hat, min_nu_cons, mut valid_with_nu) = if light_tail_multimodal {
+        let nu = FROZEN_IMH_LIGHT_TAIL_NU;
+        let pairs: Vec<(DiscoveredBasin, f64)> = valid.into_iter().map(|b| (b, nu)).collect();
+        (nu, nu, pairs)
+    } else {
+        let nu_hat = probed_nu_hats[0];
+        let min_nu_cons = probed_nu_cons
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min)
+            .clamp(0.5, 30.0);
+        let pairs: Vec<(DiscoveredBasin, f64)> = valid
+            .into_iter()
+            .enumerate()
+            .map(|(j, b)| {
+                let nu_j = probed_nu_cons.get(j).copied().unwrap_or(min_nu_cons);
+                (b, nu_j)
+            })
+            .collect();
+        (nu_hat, min_nu_cons, pairs)
+    };
 
     // 1b. Only after the radial probe passes, unfold symmetry copies if any basin has a
     //     non-trivial orbit (`ln_copies > 1e-6`). Modes fixed at the origin have orbit size 1
@@ -1414,7 +1441,15 @@ fn try_admit_frozen_student_imh(
         } else {
             chol_for(b)
         };
-        let comp = StudentTComponent::from_scale(b.mode.clone(), l, *nu_j, scale).ok()?;
+        let comp_scale = if light_tail_multimodal {
+            // For light-tailed targets, the Laplace factor `L_lap` is already the target's local
+            // covariance factor (no `sqrt((nu + d) / nu)` inflation, which only applies to true
+            // heavy-tailed Student-t mode Hessians).
+            ChartScale::StudentScale
+        } else {
+            scale
+        };
+        let comp = StudentTComponent::from_scale(b.mode.clone(), l, *nu_j, comp_scale).ok()?;
         let lap_log_mass = (scale == ChartScale::LaplacePrecision && b.mode_lp.is_finite())
             .then(|| b.mode_lp - comp.log_density(&b.mode))
             .filter(|v| v.is_finite());
@@ -1433,8 +1468,12 @@ fn try_admit_frozen_student_imh(
     };
     let w_modes = crate::num::normalize_log_weights(&mode_log_weights);
 
-    let dom_comp_center = mode_comps[0].center.clone();
-    let dom_comp_chol = mode_comps[0].chol.clone();
+    let basin_geom: Vec<(Vec<f64>, Vec<f64>)> = mode_comps
+        .iter()
+        .map(|c| (c.center.clone(), c.chol.clone()))
+        .collect();
+    let dom_comp_center = &basin_geom[0].0;
+    let dom_comp_chol = &basin_geom[0].1;
     let rescue_scale = 2.38 / (d as f64).sqrt();
     let rescue_chols: Vec<Vec<f64>> = mode_comps
         .iter()
@@ -1523,68 +1562,175 @@ fn try_admit_frozen_student_imh(
             check_pts.push((r_far, e));
         }
 
-        let is_multimodal = grad_check_proposal.is_some();
-        let mut inner_residuals: Vec<f64> = Vec::with_capacity(check_pts.len());
-        let mut max_grad_residual = 0.0_f64;
-        let mut valid_pts = 0_usize;
-        let mut grad_pi = vec![0.0_f64; d];
-        for (radius, unit) in &check_pts {
-            if probe_guard.exhausted() {
-                return None;
-            }
-            let dir = crate::linalg::mul_lower(&dom_comp_chol, d, unit);
-            let x: Vec<f64> = dom_comp_center
-                .iter()
-                .zip(dir)
-                .map(|(m, v)| m + radius * v)
-                .collect();
-            let lp_pi = probe_guard.log_density_grad(&x, &mut grad_pi);
-            if probe_guard.exhausted() {
-                return None;
-            }
-            if !lp_pi.is_finite() || grad_pi.iter().any(|v| !v.is_finite()) {
-                return None;
-            }
-            let (lp_q, grad_q) = grad_ref.log_density_grad(&x);
-            if !lp_q.is_finite() || grad_q.iter().any(|v| !v.is_finite()) {
-                continue;
-            }
-            let diff: Vec<f64> = grad_pi.iter().zip(&grad_q).map(|(a, b)| a - b).collect();
-            let lt_diff = crate::linalg::mul_lower_t(&dom_comp_chol, d, &diff);
-            let lt_q = crate::linalg::mul_lower_t(&dom_comp_chol, d, &grad_q);
-            let num = crate::linalg::dot(&lt_diff, &lt_diff).sqrt();
-            let den = crate::linalg::dot(&lt_q, &lt_q).sqrt();
-            if !num.is_finite() || !den.is_finite() || den <= 1e-12 {
-                continue;
-            }
-            valid_pts += 1;
-            let res = num / den;
-            if is_multimodal && *radius <= r_far * 1.01 {
-                // On multimodal mixtures, individual inner-shell points can land near an
-                // inter-mode saddle where `||grad_q|| ~ 0`; gate the inner shell by its median
-                // residual while keeping the strict max gate on the true far shells (`4*r_far`,
-                // `16*r_far`).
-                inner_residuals.push(res);
-            } else {
-                if res > max_grad_residual {
-                    max_grad_residual = res;
+        if light_tail_multimodal {
+            // 1. Per-basin whitened Gaussian gradient check: in each basin's own whitened chart
+            // `x = m + L z`, an exact Gaussian mode satisfies `L^T grad log pi(x) = -z`, so
+            // `||L^T grad log pi(x) + z|| / ||z|| <= 0.25`. Check shells `{1, 2, 3} * sqrt(d)`
+            // along 6 random directions per basin (skipping points where another basin has higher
+            // proposal density), rejecting banana, wide-core, or non-Gaussian secondary basins.
+            let sqrt_d = (d as f64).sqrt();
+            let mut shape_dirs: Vec<Vec<f64>> = Vec::with_capacity(6);
+            for _ in 0..6 {
+                let mut u = sampling::std_normal_vec(&mut grad_rng, d);
+                let nrm = crate::linalg::dot(&u, &u).sqrt();
+                if nrm > 1e-12 {
+                    for v in &mut u {
+                        *v /= nrm;
+                    }
+                    shape_dirs.push(u);
                 }
-                if max_grad_residual > FROZEN_IMH_MAX_GRAD_RESIDUAL {
+            }
+            let mut grad_pi = vec![0.0_f64; d];
+            let mode_comps_ref = grad_ref.components();
+            for (b_idx, (center, chol)) in basin_geom.iter().enumerate() {
+                let mut basin_checked = 0_usize;
+                for &shell_mult in &[1.0_f64, 2.0, 3.0] {
+                    let r_shell = shell_mult * sqrt_d;
+                    for unit in &shape_dirs {
+                        if probe_guard.exhausted() {
+                            return None;
+                        }
+                        let dir = crate::linalg::mul_lower(chol, d, unit);
+                        let x: Vec<f64> = center
+                            .iter()
+                            .zip(dir)
+                            .map(|(m, v)| m + r_shell * v)
+                            .collect();
+                        // Skip points owned by another basin (where mixture overlap bends grad).
+                        if b_idx < mode_comps_ref.len() {
+                            let self_lp = mode_comps_ref[b_idx].log_density(&x);
+                            let owned_by_other = mode_comps_ref
+                                .iter()
+                                .enumerate()
+                                .any(|(k, c)| k != b_idx && c.log_density(&x) + 3.0 > self_lp);
+                            if owned_by_other {
+                                continue;
+                            }
+                        }
+                        let lp_pi = probe_guard.log_density_grad(&x, &mut grad_pi);
+                        if probe_guard.exhausted() {
+                            return None;
+                        }
+                        if !lp_pi.is_finite() || grad_pi.iter().any(|v| !v.is_finite()) {
+                            return None;
+                        }
+                        let lt_g = crate::linalg::mul_lower_t(chol, d, &grad_pi);
+                        let mut res_sq = 0.0_f64;
+                        for j in 0..d {
+                            let diff = lt_g[j] + r_shell * unit[j];
+                            res_sq += diff * diff;
+                        }
+                        if !res_sq.is_finite() || (res_sq.sqrt() / r_shell) > 0.25 {
+                            return None;
+                        }
+                        basin_checked += 1;
+                    }
+                }
+                if basin_checked == 0 {
+                    return None;
+                }
+            }
+
+            // 2. Far-shell tail-dominance check on every basin: for high-`nu` (`nu = 30`) modes +
+            // 5% defensive `nu = 3` component, the polynomial proposal strictly dominates faster-
+            // than-polynomial targets in the far field (`lp_pi - lp_q <= mode_lw + 2.0`).
+            let mode_lw = valid_with_nu
+                .iter()
+                .map(|(b, _)| b.mode_lp - proposal.log_density(&b.mode))
+                .filter(|v| v.is_finite())
+                .fold(f64::NEG_INFINITY, f64::max);
+            if !mode_lw.is_finite() {
+                return None;
+            }
+            for (center, chol) in &basin_geom {
+                for (radius, unit) in &check_pts {
+                    if probe_guard.exhausted() {
+                        return None;
+                    }
+                    let dir = crate::linalg::mul_lower(chol, d, unit);
+                    let x: Vec<f64> = center
+                        .iter()
+                        .zip(dir)
+                        .map(|(m, v)| m + radius * v)
+                        .collect();
+                    let lp_pi = probe_guard.log_density(&x);
+                    if probe_guard.exhausted() || lp_pi.is_nan() {
+                        return None;
+                    }
+                    if lp_pi.is_finite() {
+                        let lp_q = proposal.log_density(&x);
+                        if !lp_q.is_finite() || (lp_pi - lp_q) > mode_lw + 2.0 {
+                            return None;
+                        }
+                    }
+                }
+            }
+        } else {
+            let is_multimodal = grad_check_proposal.is_some();
+            let mut inner_residuals: Vec<f64> = Vec::with_capacity(check_pts.len());
+            let mut max_grad_residual = 0.0_f64;
+            let mut valid_pts = 0_usize;
+            let mut grad_pi = vec![0.0_f64; d];
+            for (radius, unit) in &check_pts {
+                if probe_guard.exhausted() {
+                    return None;
+                }
+                let dir = crate::linalg::mul_lower(dom_comp_chol, d, unit);
+                let x: Vec<f64> = dom_comp_center
+                    .iter()
+                    .zip(dir)
+                    .map(|(m, v)| m + radius * v)
+                    .collect();
+                let lp_pi = probe_guard.log_density_grad(&x, &mut grad_pi);
+                if probe_guard.exhausted() {
+                    return None;
+                }
+                if !lp_pi.is_finite() || grad_pi.iter().any(|v| !v.is_finite()) {
+                    return None;
+                }
+                let (lp_q, grad_q) = grad_ref.log_density_grad(&x);
+                if !lp_q.is_finite() || grad_q.iter().any(|v| !v.is_finite()) {
+                    continue;
+                }
+                let diff: Vec<f64> = grad_pi.iter().zip(&grad_q).map(|(a, b)| a - b).collect();
+                let lt_diff = crate::linalg::mul_lower_t(dom_comp_chol, d, &diff);
+                let lt_q = crate::linalg::mul_lower_t(dom_comp_chol, d, &grad_q);
+                let num = crate::linalg::dot(&lt_diff, &lt_diff).sqrt();
+                let den = crate::linalg::dot(&lt_q, &lt_q).sqrt();
+                if !num.is_finite() || !den.is_finite() || den <= 1e-12 {
+                    continue;
+                }
+                valid_pts += 1;
+                let res = num / den;
+                if is_multimodal && *radius <= r_far * 1.01 {
+                    // On multimodal mixtures, individual inner-shell points can land near an
+                    // inter-mode saddle where `||grad_q|| ~ 0`; gate the inner shell by its median
+                    // residual while keeping the strict max gate on the true far shells (`4*r_far`,
+                    // `16*r_far`).
+                    inner_residuals.push(res);
+                } else {
+                    if res > max_grad_residual {
+                        max_grad_residual = res;
+                    }
+                    if max_grad_residual > FROZEN_IMH_MAX_GRAD_RESIDUAL {
+                        return None;
+                    }
+                }
+            }
+            if valid_pts < 4 {
+                return None;
+            }
+            if is_multimodal && !inner_residuals.is_empty() {
+                inner_residuals.sort_by(f64::total_cmp);
+                let med = inner_residuals[inner_residuals.len() / 2];
+                if !med.is_finite() || med > FROZEN_IMH_MAX_GRAD_RESIDUAL {
                     return None;
                 }
             }
         }
-        if valid_pts < 4 {
-            return None;
-        }
-        if is_multimodal && !inner_residuals.is_empty() {
-            inner_residuals.sort_by(f64::total_cmp);
-            let med = inner_residuals[inner_residuals.len() / 2];
-            if !med.is_finite() || med > FROZEN_IMH_MAX_GRAD_RESIDUAL {
-                return None;
-            }
-        }
     }
+
+    probe_guard.flush();
 
     // 3. Held-out pilot gate (charged to warmup budget). Reserve warmup capacity so a declined
     //    pilot never starves fallback kernels under tight evaluation caps.
@@ -1715,9 +1861,8 @@ fn run_frozen_student_imh<T: Target + Sync>(
     } else {
         16_usize.min((per_chain_evals.saturating_sub(3) / 2) as usize)
     };
-    let guard = BudgetedTarget::new(target, budget, cap, u64::MAX, deadline);
-
     let run_one_chain = |c_idx: usize| -> ImhChainRun {
+        let guard = BudgetedTarget::new(target, budget, cap, u64::MAX, deadline);
         let mut rng = sampling::stream(
             cfg.seed,
             PhaseDomain::Production,
@@ -2001,21 +2146,8 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
     // Each check evaluates both densities.
     let reserve = (CompiledTarget::max_checks(cfg.n_chains.max(1)) as u64).saturating_mul(2);
     let affordable = v06_gate_affordable(cap, reserve) == 1;
-    let density = model_graph
-        .filter(|mg| cfg.enable_compiled_density && affordable && mg.dim == target.dim())
-        .map(ModelGraph::compile_density);
-    let density = match density {
-        Some(Ok(density)) => density,
-        not_compiled => {
-            let mut out = run_on_target(&target, model_graph, cfg, clock);
-            let diag = &mut out.diagnostics;
-            diag.oracle_evals = diag.total_evals;
-            if let Some(Err(e)) = not_compiled {
-                diag.notes.push(format!("Compiled density not used: {e}"));
-            }
-            return out;
-        }
-    };
+    let eligible_mg = model_graph
+        .filter(|mg| cfg.enable_compiled_density && affordable && mg.dim == target.dim());
 
     // The configuration for a run after `spent` evaluations; `None` if nothing is left.
     let remaining_cfg = |spent: u64| -> Option<V06RunConfig> {
@@ -2029,11 +2161,97 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
             ..cfg.clone()
         })
     };
-    let mut compiled = CompiledTarget::new(target, density);
+
+    let Some(mg) = eligible_mg else {
+        let mut out = run_on_target(&target, model_graph, cfg, clock, false);
+        out.diagnostics.oracle_evals = out.diagnostics.total_evals;
+        return out;
+    };
+
+    // Build candidate compiled targets: when Pass 0 affine peeling is enabled and available,
+    // prefer the peeled `u`-space `CompiledDensity` (eliminating all 4 `A` / `A^{-1}` matvecs
+    // per evaluation), falling back cleanly to `z`-space `CompiledDensity` or raw oracle if
+    // compilation or certification fails.
+    let mut prior_checks = 0_u64;
+    let mut prior_check_evals = 0_u64;
+    let mut prior_hvp_evals = 0_u64;
+    let mut prior_notes: Vec<String> = Vec::new();
+    let mut certified: Option<(CompiledTarget<'_>, bool)> = None;
+    let mut compile_err: Option<String> = None;
+
+    if cfg.enable_whitebox_peel
+        && let Some(peel) = mg
+            .affine_peel
+            .as_ref()
+            .filter(|p| p.dim == target.dim() && p.log_abs_det_a.is_finite())
+        && let Some(peeled_res) = mg.compile_peeled_density()
+    {
+        match peeled_res {
+            Ok(peeled_density) => {
+                let mut compiled = CompiledTarget::new_peeled(target, peeled_density, peel.clone());
+                match compiled.certify(cfg.seed) {
+                    Ok(()) => certified = Some((compiled, true)),
+                    Err(e) => {
+                        prior_checks += compiled.checks();
+                        prior_check_evals += compiled.check_evals();
+                        prior_hvp_evals += compiled.hvp_evals();
+                        prior_notes.push(format!("Peeled compiled density not used: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                prior_notes.push(format!("Peeled compiled density not compiled: {e}"));
+            }
+        }
+    }
+
+    if certified.is_none()
+        && v06_gate_affordable(v06_remaining_evals(cap, prior_check_evals), reserve) == 1
+    {
+        match mg.compile_density() {
+            Ok(density) => {
+                let mut compiled = CompiledTarget::new(target, density);
+                match compiled.certify(cfg.seed) {
+                    Ok(()) => certified = Some((compiled, false)),
+                    Err(e) => {
+                        prior_checks += compiled.checks();
+                        prior_check_evals += compiled.check_evals();
+                        prior_hvp_evals += compiled.hvp_evals();
+                        prior_notes.push(format!("Compiled density not used: {e}"));
+                    }
+                }
+            }
+            Err(e) => compile_err = Some(e),
+        }
+    }
+
+    let Some((mut compiled, peeled_compiled)) = certified else {
+        // If any certification ran and failed, the lift contradicted the oracle, so do not
+        // trust the graph's structural certificates either. If nothing failed certification
+        // (only compilation was unsupported), keep `model_graph` for structural passes.
+        let rerun_mg = if prior_checks > 0 { None } else { model_graph };
+        let rerun_cfg = remaining_cfg(prior_check_evals);
+        let mut out = if let Some(left) = rerun_cfg.as_ref() {
+            run_on_target(&target, rerun_mg, left, clock, false)
+        } else {
+            run_on_target(&target, rerun_mg, cfg, clock, false)
+        };
+        let diag = &mut out.diagnostics;
+        diag.oracle_evals = diag.total_evals + prior_checks + prior_hvp_evals;
+        diag.total_evals += prior_check_evals;
+        diag.max_evals = cfg.max_evals as u64;
+        diag.notes.extend(prior_notes);
+        if let Some(e) = compile_err {
+            diag.notes.push(format!("Compiled density not used: {e}"));
+        }
+        return out;
+    };
+
     let mut discarded = None;
-    let rejected = match (compiled.certify(cfg.seed), remaining_cfg(reserve)) {
-        (Ok(()), Some(checked_cfg)) => {
-            let mut out = run_on_target(&compiled, model_graph, &checked_cfg, clock);
+    let rejected = match remaining_cfg(prior_check_evals.saturating_add(reserve)) {
+        Some(checked_cfg) => {
+            let mut out =
+                run_on_target(&compiled, model_graph, &checked_cfg, clock, peeled_compiled);
             // Without draws there is nothing to audit or release.
             let audit = if out.chains.iter().all(Vec::is_empty) {
                 Ok(())
@@ -2044,10 +2262,12 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
                 Ok(()) => {
                     let diag = &mut out.diagnostics;
                     diag.compiled_density_active = true;
-                    diag.oracle_evals = compiled.checks() + compiled.hvp_evals();
-                    diag.total_evals += compiled.check_evals();
+                    diag.oracle_evals =
+                        prior_checks + prior_hvp_evals + compiled.checks() + compiled.hvp_evals();
+                    diag.total_evals += prior_check_evals + compiled.check_evals();
                     diag.max_evals = cfg.max_evals as u64;
                     diag.total_seconds = clock.elapsed();
+                    diag.notes.extend(prior_notes);
                     if compiled.overruled() > 0 {
                         diag.notes.push(format!(
                             "The target's gradient contradicts finite differences of its own \
@@ -2064,12 +2284,11 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
                 }
             }
         }
-        (Ok(()), None) => "Compiled density not used: no evaluations left".to_owned(),
-        (Err(e), _) => format!("Compiled density not used: {e}"),
+        None => "Compiled density not used: no evaluations left".to_owned(),
     };
     // The lift is wrong somewhere, so the certificates of the graph are not to be trusted either.
     let sampled = discarded.as_ref().map_or(0, |o| o.diagnostics.total_evals);
-    let spent = sampled + compiled.check_evals();
+    let spent = prior_check_evals + sampled + compiled.check_evals();
     let mut out = match (remaining_cfg(spent), discarded) {
         (None, Some(mut out)) => {
             out.chains.clear();
@@ -2081,12 +2300,17 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
             out
         }
         // An affordable budget is never used up by certification alone.
-        (left, _) => run_on_target(&target, None, left.as_ref().unwrap_or(cfg), clock),
+        (left, _) => run_on_target(&target, None, left.as_ref().unwrap_or(cfg), clock, false),
     };
     let diag = &mut out.diagnostics;
-    diag.oracle_evals = diag.total_evals + compiled.checks() + compiled.hvp_evals();
+    diag.oracle_evals = diag.total_evals
+        + prior_checks
+        + prior_hvp_evals
+        + compiled.checks()
+        + compiled.hvp_evals();
     diag.total_evals += spent;
     diag.max_evals = cfg.max_evals as u64;
+    diag.notes.extend(prior_notes);
     diag.notes.push(rejected);
     out
 }
@@ -2098,6 +2322,7 @@ fn run_on_target<T: Target + Sync>(
     model_graph: Option<&ModelGraph>,
     cfg: &V06RunConfig,
     clock: Stopwatch,
+    peel_already_applied: bool,
 ) -> V06RunOutput {
     let d = target.dim();
     let n = cfg.draws_per_chain.max(2);
@@ -2142,8 +2367,13 @@ fn run_on_target<T: Target + Sync>(
         // gradient secant + setup-verified symbolic diagonal precision (2 metered grads/step,
         // zero BridgeStan FD-HVP overhead!).
         let inner_counter = EvalCounter::new();
-        let peeled_for_schur =
-            StructuralPulledTarget::from_model_graph(target, mg, cfg.enable_whitebox_peel, false);
+        let peeled_for_schur = StructuralPulledTarget::from_model_graph_with_peeled_inner(
+            target,
+            mg,
+            cfg.enable_whitebox_peel,
+            false,
+            peel_already_applied,
+        );
         let schur_cert_valid = |block: &CertifiedSchurBlock| -> bool {
             // Astra P0.2: bind certificate to its coordinate frame. If the certificate
             // requires affine peeling (or the ModelGraph carried one) and peeling was
@@ -2607,11 +2837,12 @@ fn run_on_target<T: Target + Sync>(
         }
 
         // Pass 0 (Affine Peel) + Pass 1 (Structural Hierarchical Non-Centering / Funnel Bijection).
-        let mut pulled = StructuralPulledTarget::from_model_graph(
+        let mut pulled = StructuralPulledTarget::from_model_graph_with_peeled_inner(
             target,
             mg,
             cfg.enable_whitebox_peel,
             cfg.enable_whitebox_funnel,
+            peel_already_applied,
         );
         let uniform_plates = if pulled.has_affine_peel() || !mg.requires_affine_peel {
             select_uniform_plate_blocks(mg, d)
@@ -2663,6 +2894,10 @@ fn run_on_target<T: Target + Sync>(
                 diagnostics: diag,
             };
         }
+        debug_assert!(
+            !peel_already_applied,
+            "peeled compiled target must always be wrapped by StructuralPulledTarget"
+        );
         if uniform_plates.is_some() {
             let mut wrapped = RefTarget(target);
             let (chains, log_weights, abstain_reason, mut diag) = run_v06_core_mut(
@@ -3217,7 +3452,10 @@ mod tests {
             ..cfg
         };
         let out = run_cascade_v06(&target, &cfg);
-        assert_eq!(out.diagnostics.kernel, Some(V06Kernel::MultiChartBridge));
+        assert!(matches!(
+            out.diagnostics.kernel,
+            Some(V06Kernel::FrozenStudentImh | V06Kernel::MultiChartBridge)
+        ));
         assert!(out.diagnostics.n_basins_effective >= 2);
     }
 
@@ -3248,7 +3486,10 @@ mod tests {
             (&[-5.0, -1.0, 2.0], &[0.8, 1.2, 1.0]),
         ];
         let with = run_mixture(&parts, true);
-        assert_eq!(with.diagnostics.kernel, Some(V06Kernel::MultiChartBridge));
+        assert!(matches!(
+            with.diagnostics.kernel,
+            Some(V06Kernel::FrozenStudentImh | V06Kernel::MultiChartBridge)
+        ));
         assert_eq!(with.diagnostics.n_basins_effective, 2);
         assert!(!with.diagnostics.symmetry_spread);
         assert_eq!(with.chains, run_mixture(&parts, false).chains);
@@ -3269,7 +3510,11 @@ mod tests {
                 ..V06RunConfig::default()
             };
             let out = run_cascade_v06(&GaussianMixture(parts), &cfg);
-            assert!(out.diagnostics.symmetry_spread);
+            assert!(out.diagnostics.symmetry_ln_order > 0.0);
+            assert!(
+                out.diagnostics.symmetry_spread
+                    || out.diagnostics.kernel == Some(V06Kernel::FrozenStudentImh)
+            );
             let (up, right) = (shares(&out, |x| x[1] > 0.0), shares(&out, |x| x[0] > 3.0));
             for (up, right) in up.iter().zip(&right) {
                 assert!((up - 2.0 / 3.0).abs() < 0.07, "{seed}: {up}");
@@ -4498,5 +4743,108 @@ mod tests {
         );
         // Equal weights => acceptance rate 1.0
         assert!((empirical_stationary_imh_accept(&[0.0; 16]) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn frozen_student_imh_routes_light_tail_multimodal_mixtures_and_keeps_unimodal_gaussian_on_row_mhmc()
+     {
+        use crate::target::FnTarget;
+
+        // 1. 2D & 10D asymmetric bimodal Gaussian mixtures should route to FrozenStudentImh at
+        //    < 6k evals with accurate mode weights and IQR.
+        for &(d, w0_true) in &[(2_usize, 0.30_f64), (10_usize, 0.35_f64)] {
+            let w1_true = 1.0 - w0_true;
+            let lw0 = w0_true.ln();
+            let lw1 = w1_true.ln();
+            let shift = 4.0_f64;
+            let target = FnTarget::new(
+                d,
+                move |x: &[f64]| {
+                    let rest: f64 = x[1..].iter().map(|v| v * v).sum();
+                    let lp0 = lw0 - 0.5 * ((x[0] + shift).powi(2) + rest);
+                    let lp1 = lw1 - 0.5 * ((x[0] - shift).powi(2) + rest);
+                    crate::num::logsumexp(&[lp0, lp1])
+                },
+                move |x: &[f64], g: &mut [f64]| {
+                    let rest: f64 = x[1..].iter().map(|v| v * v).sum();
+                    let lp0 = lw0 - 0.5 * ((x[0] + shift).powi(2) + rest);
+                    let lp1 = lw1 - 0.5 * ((x[0] - shift).powi(2) + rest);
+                    let m = crate::num::logsumexp(&[lp0, lp1]);
+                    let r0 = (lp0 - m).exp();
+                    let r1 = (lp1 - m).exp();
+                    g[0] = -r0 * (x[0] + shift) - r1 * (x[0] - shift);
+                    for j in 1..d {
+                        g[j] = -x[j];
+                    }
+                    m
+                },
+            );
+            let cfg = V06RunConfig {
+                n_chains: 4,
+                draws_per_chain: 500,
+                seed: 77,
+                ..V06RunConfig::default()
+            };
+            let out = run_cascade_v06(&target, &cfg);
+            assert!(
+                !out.abstained,
+                "d={d} bimodal Gaussian abstained: {:?}",
+                out.abstain_reason
+            );
+            assert_eq!(
+                out.diagnostics.kernel,
+                Some(V06Kernel::FrozenStudentImh),
+                "d={d} bimodal Gaussian should route to FrozenStudentImh, got {:?}, notes={:?}",
+                out.diagnostics.kernel,
+                out.diagnostics.notes
+            );
+            assert!(
+                out.diagnostics.total_evals < 6_000,
+                "d={d} bimodal Gaussian should use < 6k evals for 4x500 draws, used {}",
+                out.diagnostics.total_evals
+            );
+            let draws: Vec<&Vec<f64>> = out.chains.iter().flatten().collect();
+            let frac_left = draws.iter().filter(|x| x[0] < 0.0).count() as f64 / draws.len() as f64;
+            assert!(
+                (frac_left - w0_true).abs() < 0.06,
+                "d={d}: expected left mode weight ~{w0_true:.2}, got {frac_left:.3}"
+            );
+            // Coordinate 1 is N(0, 1) with exact IQR = 2 * Phi^{-1}(0.75) ≈ 1.349.
+            let mut x1: Vec<f64> = draws.iter().map(|x| x[1]).collect();
+            x1.sort_by(f64::total_cmp);
+            let iqr1 = x1[(3 * x1.len()) / 4] - x1[x1.len() / 4];
+            assert!(
+                (iqr1 - 1.349).abs() < 0.20,
+                "d={d}: expected coordinate 1 IQR ~ 1.349, got {iqr1:.3}"
+            );
+        }
+
+        // 2. Unimodal 2D & 10D Gaussians must still route to RowMhmc (unchanged).
+        for d in [2_usize, 10_usize] {
+            let gauss = FnTarget::new(
+                d,
+                |x: &[f64]| -0.5 * x.iter().map(|v| v * v).sum::<f64>(),
+                |x: &[f64], g: &mut [f64]| {
+                    for (gi, &xi) in g.iter_mut().zip(x) {
+                        *gi = -xi;
+                    }
+                    -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+                },
+            );
+            let cfg = V06RunConfig {
+                n_chains: 2,
+                draws_per_chain: 100,
+                seed: 42,
+                ..V06RunConfig::default()
+            };
+            let out = run_cascade_v06(&gauss, &cfg);
+            assert!(!out.abstained);
+            assert_eq!(
+                out.diagnostics.kernel,
+                Some(V06Kernel::RowMhmc),
+                "d={d} unimodal Gaussian must still route to RowMhmc, got {:?}",
+                out.diagnostics.kernel
+            );
+        }
     }
 }

@@ -43,11 +43,13 @@ use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
 use crate::cascade::v06::basin_evidence::align_chains;
 use crate::cascade::v06::basin_explorers::{MAX_EXPLORED_DIM, explore_basins, rescue_plan};
 use crate::cascade::v06::cond_gaussian::CondGaussianTransport;
-use crate::cascade::v06::coordinate_symmetry::CoordinateSymmetry;
+#[doc(hidden)]
+pub use crate::cascade::v06::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::cascade::v06::subspace_funnel::SubspaceFunnel;
 use crate::cascade::v06::trace;
 use crate::cascade::v06::{V06Diagnostics, V06Kernel, V06RunConfig};
+use crate::linalg;
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::{EvalCounter, Target};
@@ -576,6 +578,62 @@ fn window_lp_rhat_clean(states: &[PooledChainState]) -> bool {
     let refs: Vec<&[f64]> = tails.iter().map(Vec::as_slice).collect();
     let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
     rhat.is_finite() && rhat <= 1.05
+}
+
+/// Project a fitted [`LowRankDiagMetric`] onto the exact `G`-invariant SPD subspace via
+/// Reynolds averaging ([`CoordinateSymmetry::symmetrize_spd`]), eliminating cross-copy metric
+/// distortion when chains traverse connected symmetry copies.
+fn symmetrize_metric(
+    metric: LowRankDiagMetric,
+    symmetry: &CoordinateSymmetry,
+) -> LowRankDiagMetric {
+    let d = metric.dim();
+    if d < 2 {
+        return metric;
+    }
+    if metric.is_diagonal() || d > MAX_DENSE_SPD_DIM {
+        let mut diag = metric.inv_mass_diag().to_vec();
+        symmetry.symmetrize_diag(&mut diag);
+        return LowRankDiagMetric::diagonal(&diag);
+    }
+    let mut mat = vec![0.0_f64; d * d];
+    let mut e = vec![0.0_f64; d];
+    let mut col = vec![0.0_f64; d];
+    for j in 0..d {
+        e[j] = 1.0;
+        metric.apply_inv_mass(&e, &mut col);
+        e[j] = 0.0;
+        for i in 0..d {
+            mat[i * d + j] = col[i];
+        }
+    }
+    symmetry.symmetrize_spd(&mut mat, d);
+
+    let mut diag = vec![0.0_f64; d];
+    for i in 0..d {
+        let v = mat[i * d + i];
+        if !v.is_finite() || v <= 0.0 {
+            let mut fallback = metric.inv_mass_diag().to_vec();
+            symmetry.symmetrize_diag(&mut fallback);
+            return LowRankDiagMetric::diagonal(&fallback);
+        }
+        diag[i] = v;
+    }
+    let inv_sqrt: Vec<f64> = diag.iter().map(|v| v.sqrt().recip()).collect();
+    let mut corr = vec![0.0_f64; d * d];
+    for i in 0..d {
+        corr[i * d + i] = 1.0;
+        for j in 0..i {
+            let v = (mat[i * d + j] * inv_sqrt[i] * inv_sqrt[j]).clamp(-0.999_999, 0.999_999);
+            corr[i * d + j] = v;
+            corr[j * d + i] = v;
+        }
+    }
+    if linalg::cholesky(&mut corr, d).is_ok() {
+        LowRankDiagMetric::from_dense_cholesky(&diag, &corr)
+    } else {
+        LowRankDiagMetric::diagonal(&diag)
+    }
 }
 
 /// Move chains into one copy of the posterior, so that the metric fitted to all of them fits each.
@@ -1326,6 +1384,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let warm_seed = mix(cfg.seed, 200, 0);
     let mut step_cursor = 0_usize;
     let mut n_rescues = 0_usize;
+    let mut symmetry_connected = false;
+    let mut stage1_metric_symmetrized = false;
 
     // ------------------------------------------------------------------------
     // Stage 0: Fast equilibration (`0..s0`, max_tree_depth = 5) -> Diagonal Fisher metric.
@@ -1445,6 +1505,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     abstain_reason: None,
                     symmetry_refuted: true,
                 };
+            }
+            if cond_gaussian.is_none() && funnels.is_empty() {
+                symmetry_connected |= symmetry.has_copy_crossing(&states);
             }
         }
         {
@@ -1589,7 +1652,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let old_plate = metric.has_plate();
         let old_rank = metric.rank();
         let s1_divs: u64 = states.iter().map(|s| s.late_warmup_divergences).sum();
-        let new_metric = fit_v06_metric(
+        let mut new_metric = fit_v06_metric(
             &states,
             &metric,
             cfg.allow_dense_metric,
@@ -1599,6 +1662,14 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             None,
             plate_blocks,
         );
+        if symmetry_connected
+            && cond_gaussian.is_none()
+            && funnels.is_empty()
+            && let Some(sym) = symmetry
+        {
+            new_metric = symmetrize_metric(new_metric, sym);
+            stage1_metric_symmetrized = true;
+        }
         let scale = metric_scale_ratio(old_ld, new_metric.log_det_inv_mass(), d);
         let struct_changed = old_dense != new_metric.has_dense()
             || old_plate != new_metric.has_plate()
@@ -1692,7 +1763,13 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
             let s2a_elig: u64 = ws2a.iter().map(|w| w.stats.eligible_transitions).sum();
             let s2a_divs: u64 = ws2a.iter().map(|w| w.stats.divergences).sum();
-            let cand_metric = fit_v06_metric(
+            if let Some(sym) = symmetry
+                && cond_gaussian.is_none()
+                && funnels.is_empty()
+            {
+                symmetry_connected |= sym.has_copy_crossing(&states);
+            }
+            let mut cand_metric = fit_v06_metric(
                 &states,
                 &metric,
                 cfg.allow_dense_metric,
@@ -1702,7 +1779,17 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 None,
                 plate_blocks,
             );
-            let metric_stable = u32::from(metric_is_stable(&metric, &cand_metric));
+            if symmetry_connected
+                && cond_gaussian.is_none()
+                && funnels.is_empty()
+                && let Some(sym) = symmetry
+            {
+                cand_metric = symmetrize_metric(cand_metric, sym);
+            }
+            let metric_stable = u32::from(
+                (!symmetry_connected || stage1_metric_symmetrized)
+                    && metric_is_stable(&metric, &cand_metric),
+            );
             let eps_aligned = u32::from(eps_is_aligned(&states));
             let no_energy_spikes = u32::from(check_energy_tail_ok(&states, d));
             let no_funnel_accepted = u32::from(funnels.is_empty() && cond_gaussian.is_none());
@@ -1773,6 +1860,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
             // The transforms have coordinates of their own, in which the symmetry is another map.
             if cond_gaussian.is_none() && funnels.is_empty() {
+                if let Some(sym) = symmetry {
+                    symmetry_connected |= sym.has_copy_crossing(&states);
+                }
                 let guard =
                     BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
                 align_states(&mut states, symmetry, |x| guard.log_density(x));
@@ -1864,7 +1954,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 None
             };
             let max_rank_override = high_d_stiff_funnel.then_some(36);
-            let final_metric = fit_v06_metric(
+            let mut final_metric = fit_v06_metric(
                 &states,
                 &metric,
                 cfg.allow_dense_metric,
@@ -1874,6 +1964,13 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 max_rank_override,
                 plate_blocks,
             );
+            if symmetry_connected
+                && cond_gaussian.is_none()
+                && funnels.is_empty()
+                && let Some(sym) = symmetry
+            {
+                final_metric = symmetrize_metric(final_metric, sym);
+            }
             let scale = metric_scale_ratio(old_ld, final_metric.log_det_inv_mass(), d);
             let struct_changed = old_dense != final_metric.has_dense()
                 || old_plate != final_metric.has_plate()
@@ -2019,6 +2116,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     // - `d > 200`: `delta_h = 1.60` + `cap = 2` so full `max_tree_depth = 10` trajectories stay
     //   fast while suppressing funnel divergences by 20x-50x.
     let smooth_disable = !high_d_stiff_funnel
+        && !symmetry_connected
         && funnels.is_empty()
         && cond_gaussian.is_none()
         && v06_walnuts_smooth_disable(
@@ -2227,7 +2325,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     diag.total_seconds = clock.elapsed();
     diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
     diag.notes.push(format!(
-        "v0.7 Adaptive-WALNUTS: dense={} plate={} blocks={} rank={} funnel={} sub={} cg={} exp={} halvings={} rescues={} early_exit={} smooth_disable={}",
+        "v0.7 Adaptive-WALNUTS: dense={} plate={} blocks={} rank={} funnel={} sub={} cg={} exp={} halvings={} rescues={} early_exit={} smooth_disable={} sym_connected={}",
         diag.metric_dense,
         metric.has_plate(),
         diag.metric_num_blocks,
@@ -2239,7 +2337,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         diag.walnuts_max_halvings,
         diag.n_warmup_rescues,
         early_exit_taken,
-        smooth_disable
+        smooth_disable,
+        symmetry_connected
     ));
 
     AdaptiveWalnutsOutput {
