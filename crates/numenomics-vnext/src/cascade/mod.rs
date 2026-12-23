@@ -14,6 +14,7 @@
 pub mod cgtt;
 pub mod discover;
 pub mod harmonic_window;
+pub mod heavy_tail_probe;
 pub mod multichart_tail;
 pub mod plan;
 pub mod v06;
@@ -27,8 +28,9 @@ pub use harmonic_window::{
     AntitheticWindowKernel, FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler,
     RowState, RowTransition, WindowOrigin,
 };
+pub use heavy_tail_probe::{HeavyTailProbeResult, probe_affine_radial_score};
 pub use multichart_tail::{
-    BridgeBuildConfig, BridgeChart, BridgeRun, BridgeRunConfig, BridgeState,
+    BridgeBuildConfig, BridgeChart, BridgeRun, BridgeRunConfig, BridgeState, ChartScale,
     MultiChartResidualBridge, RadialF2, RadialProfile,
 };
 pub use plan::{

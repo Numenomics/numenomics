@@ -42,9 +42,10 @@ use crate::cascade::discover::{DiscoveryConfig, discover_conditional_subspace_wi
 use crate::cascade::harmonic_window::{
     FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState, WindowOrigin,
 };
+use crate::cascade::heavy_tail_probe::{HeavyTailProbeResult, probe_affine_radial_score};
 use crate::cascade::multichart_tail::{
-    BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, MultiChartResidualBridge,
-    StudentTMixture, basin_moments,
+    BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, ChartScale,
+    MultiChartResidualBridge, StudentTMixture, basin_moments,
 };
 use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::linalg;
@@ -1852,25 +1853,25 @@ fn psis_k_hat(ctx: &Ctx<'_>, q: &GaussianProposal, n: usize) -> Option<f64> {
     pareto_k(&lw)
 }
 
-/// Distinguish a polynomial tail from a Gaussian that misses a curved ridge.
-fn confirm_polynomial_tail(ctx: &Ctx<'_>, q: &GaussianProposal) -> bool {
-    let guard = ctx.warm_guard(9);
+/// Distinguish a polynomial tail from a Gaussian or exponential/hyperbolic tail using the
+/// scale-invariant two-radius affine radial score probe (works in any dimension `d`).
+fn confirm_polynomial_tail(
+    ctx: &Ctx<'_>,
+    reference: Option<&MultipathReference>,
+    q: &GaussianProposal,
+) -> Option<HeavyTailProbeResult> {
+    let guard = ctx.warm_guard(32);
     let mut rng = sampling::stream(ctx.cfg.seed, PhaseDomain::Pilot, 5, StreamTag::Proposal, 0);
-    let lp = guard.log_density(&q.mean);
-    let mut hits = 0;
-    for _ in 0..4 {
-        let u = sampling::std_normal_vec(&mut rng, ctx.d());
-        let norm = linalg::dot(&u, &u).sqrt();
-        let drop = |r: f64| {
-            let z: Vec<_> = u.iter().map(|x| r * x / norm).collect();
-            lp - guard.log_density(&q.unwhiten(&z))
-        };
-        let (d4, d8) = (drop(4.0), drop(8.0));
-        if d4.is_finite() && d8.is_finite() && d4 > 0.5 && d8 / d4 < 1.95 {
-            hits += 1;
-        }
-    }
-    !guard.exhausted() && hits >= 2
+    let (center, chol, scale) = if let Some(lap) = reference
+        .and_then(|r| r.basins.first())
+        .and_then(|b| b.laplace.as_ref())
+    {
+        (&lap.mean[..], &lap.chol[..], ChartScale::LaplacePrecision)
+    } else {
+        (&q.mean[..], &q.chol[..], ChartScale::StudentScale)
+    };
+    let res = probe_affine_radial_score(&guard, center, chol, scale, &mut rng);
+    (!guard.exhausted()).then_some(res)
 }
 
 /// Stage 0 is local. Check the quadratic prediction throughout the fitted
@@ -2164,8 +2165,17 @@ fn fit_with_seeded(
             };
             if ctx.warm_left() > 3 * n as u64 {
                 diag.psis_k_hat = psis_k_hat(ctx, q, n);
-                diag.heavy_tailed =
-                    diag.psis_k_hat.is_some_and(|k| k > 0.45) && confirm_polynomial_tail(ctx, q);
+                // Gaussian draws from a Laplace covariance undersample polynomial tails,
+                // so `psis_k_hat` can occasionally dip below 0.45 on true heavy-tailed
+                // targets (e.g. Student-t with small df). Run the scale-free two-radius
+                // affine radial score probe (up to 32 evals) directly: require >=2/4 hits
+                // when PSIS agrees, or >=3/4 unanimous-style polynomial hits across
+                // independent random directions.
+                let probe = confirm_polynomial_tail(ctx, reference.as_ref(), q);
+                diag.heavy_tailed = probe.is_some_and(|p| {
+                    (diag.psis_k_hat.is_some_and(|k| k > 0.45) && p.random_hits >= 2)
+                        || p.is_heavy_tailed
+                });
             }
         }
     }

@@ -60,6 +60,10 @@ use numenomics_kernels::v06_checkers::v06_output_contract_allows_rqmc;
 use numenomics_kernels::v06_density_gate::{v06_gate_affordable, v06_remaining_evals};
 use serde::{Deserialize, Serialize};
 
+use crate::cascade::heavy_tail_probe::{
+    probe_affine_radial_score, probe_affine_radial_score_at_radius,
+};
+use crate::cascade::multichart_tail::{ChartScale, StudentTComponent, StudentTMixture};
 use crate::cascade::plan::{
     BudgetedTarget, CascadeKernel, CascadeRunConfig, Deadline, EvalBudget, Stopwatch,
     run_cascade_with_seeded_basins_and_plan,
@@ -76,7 +80,9 @@ use crate::cascade::v06::integral_estimate::{
 use crate::cascade::v06::schur::{
     MAX_WOODBURY_P_DIM, SchurCollapseSpec, SchurCollapsedTarget, WoodburyCollapsedTarget,
 };
-use crate::cascade::v06::scout::{ScoutConfig, run_parallel_scout, with_all_copies};
+use crate::cascade::v06::scout::{
+    ScoutConfig, keeps_basin_for_unfold, run_parallel_scout, with_all_copies,
+};
 use crate::cascade::v06::whitebox::StructuralPulledTarget;
 use crate::error::VNextError;
 use crate::par::par_map;
@@ -121,6 +127,9 @@ pub enum V06Kernel {
     RowMhmc,
     /// Multi-chart residual bridge with DEO tempering for genuine equal-mass multimodality.
     MultiChartBridge,
+    /// Frozen conservative Student-`t` mixture Independence-MH with periodic pi-invariant
+    /// local rescue steps for certified elliptical heavy-tailed targets.
+    FrozenStudentImh,
 }
 
 /// Inputs of [`run_cascade_v06`] and [`run_cascade_v06_with_model`].
@@ -753,7 +762,8 @@ fn run_v06_core_mut<T: Target + Sync>(
             let log_density = |x: &[f64]| scout_guard.log_density(x);
             scout.fold_copies(symmetry, log_density);
             if scout.multimodal
-                && let Some(all) = with_all_copies(&scout.basins, symmetry, log_density)
+                && let Some(all) =
+                    with_all_copies(&scout.basins, symmetry, |x| scout_guard.log_density(x))
             {
                 charts = all;
             }
@@ -787,8 +797,93 @@ fn run_v06_core_mut<T: Target + Sync>(
         && scout.multimodal
         && d <= 96
         && !(scout.n_raw_clusters >= 3 && scout.n_pruned_traps > 0);
-    let selected = match cfg.force_kernel {
+    // When `scout.multimodal` is true, `charts` is already unfolded over all symmetry copies;
+    // otherwise pass `symmetry` into `try_admit_frozen_student_imh` so unfolding happens only
+    // after the radial probe confirms an elliptical heavy tail (avoiding eager orbit scans on
+    // unimodal symmetric non-Student-t targets).
+    let imh_basins: &[DiscoveredBasin] = if scout.multimodal {
+        charts.as_slice()
+    } else {
+        scout.basins.as_slice()
+    };
+    let imh_symmetry = if scout.multimodal {
+        None
+    } else {
+        symmetry.as_ref()
+    };
+    let mut frozen_imh_plan: Option<FrozenImhPlan> = None;
+    let has_pruned_traps = scout.n_raw_clusters >= 3 && scout.n_pruned_traps > 0;
+    let try_imh = !scout_exhausted
+        && d <= 96
+        && !imh_basins.is_empty()
+        && !has_pruned_traps
+        && match cfg.force_kernel {
+            None => {
+                !scout.constant_hessian
+                    && (imh_basins[0].local_chol.is_some() || imh_basins[0].converged)
+            }
+            Some(V06Kernel::FrozenStudentImh) => true,
+            Some(_) => false,
+        };
+    if try_imh {
+        let forced = cfg.force_kernel == Some(V06Kernel::FrozenStudentImh);
+        if let Some(plan) = try_admit_frozen_student_imh(
+            &*work_target,
+            imh_basins,
+            imh_symmetry,
+            budget,
+            warm_stop,
+            warm_deadline,
+            cfg.seed,
+            forced,
+        ) {
+            frozen_imh_plan = Some(plan);
+        }
+    }
+    // If IMH admission was declined (or chain initialization fails later) under a tight
+    // evaluation cap and exhausted (or nearly exhausted) the original warmup window, recompute
+    // `warm_stop` and `warm_deadline` cleanly from the remaining budget so fallback kernels never
+    // abstain at initialization.
+    let recompute_warm_window =
+        |cur_warm_stop: u64, cur_warm_deadline: Option<Deadline>| -> (u64, Option<Deadline>) {
+            if budget_cap != u64::MAX {
+                let rem = budget.remaining();
+                if rem > 0 && cur_warm_stop.saturating_sub(budget.used()) < 256 {
+                    let new_warm_stop = budget.used().saturating_add(
+                        ((rem as f64) * warmup_frac)
+                            .round()
+                            .max(1.0)
+                            .min(rem as f64) as u64,
+                    );
+                    let new_warm_deadline = deadline.map(|dl| {
+                        let rem_s = dl.remaining().max(0.05);
+                        clock
+                            .deadline(Some(clock.elapsed() + rem_s * warmup_frac))
+                            .unwrap_or(dl)
+                    });
+                    return (new_warm_stop, new_warm_deadline);
+                }
+            }
+            (cur_warm_stop, cur_warm_deadline)
+        };
+    let (mut warm_stop, mut warm_deadline) = if try_imh && frozen_imh_plan.is_none() {
+        recompute_warm_window(warm_stop, warm_deadline)
+    } else {
+        (warm_stop, warm_deadline)
+    };
+    let mut selected = match cfg.force_kernel {
+        Some(V06Kernel::FrozenStudentImh) if frozen_imh_plan.is_some() => {
+            V06Kernel::FrozenStudentImh
+        }
+        Some(V06Kernel::FrozenStudentImh) => {
+            if clean_equal_mass_multimodal {
+                V06Kernel::MultiChartBridge
+            } else {
+                V06Kernel::AdaptiveWalnuts
+            }
+        }
         Some(k) => k,
+        None if frozen_imh_plan.is_some() => V06Kernel::FrozenStudentImh,
         None if !scout_exhausted && scout.constant_hessian && !scout.multimodal && d <= 256 => {
             V06Kernel::RowMhmc
         }
@@ -819,8 +914,37 @@ fn run_v06_core_mut<T: Target + Sync>(
         })
     });
 
+    let imh_out = if selected == V06Kernel::FrozenStudentImh {
+        let plan = frozen_imh_plan.expect("FrozenStudentImh selected only when admitted");
+        if let Some(res) = run_frozen_student_imh(
+            &*work_target,
+            &plan,
+            cfg,
+            budget,
+            inner_counter,
+            clock,
+            deadline,
+            &mut diag,
+        ) {
+            Some(res)
+        } else {
+            (warm_stop, warm_deadline) = recompute_warm_window(warm_stop, warm_deadline);
+            selected = if clean_equal_mass_multimodal {
+                V06Kernel::MultiChartBridge
+            } else {
+                V06Kernel::AdaptiveWalnuts
+            };
+            None
+        }
+    } else {
+        None
+    };
+
     let (mut chains, log_weights, abstain_reason, refuted, mut diag) =
-        if matches!(selected, V06Kernel::RowMhmc | V06Kernel::MultiChartBridge) {
+        if let Some((chains, lw, abstain)) = imh_out {
+            (chains, lw, abstain, false, diag)
+        } else if matches!(selected, V06Kernel::RowMhmc | V06Kernel::MultiChartBridge) {
+            let pre_kernel_evals = budget.used();
             let rem_evals = if budget_cap == u64::MAX {
                 0
             } else {
@@ -856,7 +980,7 @@ fn run_v06_core_mut<T: Target + Sync>(
                 force_kernel: Some(match selected {
                     V06Kernel::RowMhmc => CascadeKernel::RowMhmc,
                     V06Kernel::MultiChartBridge => CascadeKernel::MultiChartBridge,
-                    V06Kernel::AdaptiveWalnuts => unreachable!(),
+                    V06Kernel::AdaptiveWalnuts | V06Kernel::FrozenStudentImh => unreachable!(),
                 }),
             };
             // Direct scout.basins -> MultiChartBridge handoff (bypasses redundant `find_basins()`).
@@ -874,7 +998,7 @@ fn run_v06_core_mut<T: Target + Sync>(
             diag.thin = out.diagnostics.thin;
             diag.n_divergent = out.diagnostics.n_divergent;
             diag.warmup_evals = inner_counter.map_or_else(
-                || diag.scout_evals + out.diagnostics.warmup_evals,
+                || pre_kernel_evals + out.diagnostics.warmup_evals,
                 |ic| {
                     let total = ic.total();
                     let frac = if out.diagnostics.total_evals > 0 {
@@ -887,10 +1011,7 @@ fn run_v06_core_mut<T: Target + Sync>(
             );
             diag.kernel_warmup_evals = out.diagnostics.kernel_warmup_evals;
             diag.sampling_evals = out.diagnostics.sampling_evals;
-            diag.total_evals = inner_counter.map_or_else(
-                || diag.scout_evals + out.diagnostics.total_evals,
-                EvalCounter::total,
-            );
+            diag.total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
             diag.total_seconds = clock.elapsed();
             diag.warmup_seconds = out.diagnostics.warmup_seconds;
             diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
@@ -920,7 +1041,11 @@ fn run_v06_core_mut<T: Target + Sync>(
         };
 
     // Copies hold equal mass, whichever of them the chains visited.
-    if let Some(symmetry) = symmetry.filter(|_| refuted || !chains.is_empty()) {
+    // `FrozenStudentImh` already constructs its proposal over the full unfolded orbit, so skip
+    // post-production spreading for it.
+    if let Some(symmetry) = symmetry
+        .filter(|_| selected != V06Kernel::FrozenStudentImh && (refuted || !chains.is_empty()))
+    {
         let total = || inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
         let before = total();
         // No deadline: a run that stopped at it still has to check its draws.
@@ -971,6 +1096,877 @@ fn run_v06_core_mut<T: Target + Sync>(
         diag.sampling_seconds += seconds;
     }
     (chains, log_weights, abstain_reason, diag)
+}
+
+/// Frozen Student-`t` IMH proposal and held-out pilot diagnostics admitted by
+/// [`try_admit_frozen_student_imh`].
+struct FrozenImhPlan {
+    proposal: StudentTMixture,
+    /// Per-mode Student-`t` Cholesky factors scaled by `2.38 / sqrt(d)` for state-independent
+    /// mixture RWMH rescue steps.
+    rescue_chols: Vec<Vec<f64>>,
+    /// Normalized mixture weights corresponding to `rescue_chols`.
+    rescue_weights: Vec<f64>,
+    /// Fallback center if initial draws are non-finite.
+    fallback_center: Vec<f64>,
+    nu_hat: f64,
+    nu_cons: f64,
+    pilot_rel_ess: f64,
+    pilot_imh_accept: f64,
+    pilot_max_lw_excess: f64,
+    pilot_k_hat: f64,
+}
+
+/// Maximum number of surviving basins individually probed by [`probe_affine_radial_score`].
+const FROZEN_IMH_MAX_PROBED_BASINS: usize = 8;
+/// Maximum normalized far-field gradient residual `||L^T (grad_pi - grad_q)|| / ||L^T grad_q||`
+/// admitted for [`V06Kernel::FrozenStudentImh`].
+const FROZEN_IMH_MAX_GRAD_RESIDUAL: f64 = 0.25;
+/// Maximum held-out pilot Pareto `k_hat` admitted for [`V06Kernel::FrozenStudentImh`].
+const FROZEN_IMH_MAX_PILOT_KHAT: f64 = 0.50;
+/// Maximum held-out pilot max-to-mean weight ratio `max_w / mean_w` admitted for
+/// [`V06Kernel::FrozenStudentImh`].
+const FROZEN_IMH_MAX_PILOT_W_RATIO: f64 = 5.0;
+/// Held-out pilot size for admitting [`V06Kernel::FrozenStudentImh`].
+const FROZEN_IMH_PILOT_DRAWS: usize = 96;
+/// Minimum held-out pilot IMH transitions required for admission (`16 - 1`).
+const FROZEN_IMH_MIN_PILOT_TRIALS: u32 = 15;
+/// Minimum cold IMH acceptance rate on the held-out pilot in milli-units (`700` = `0.70`).
+const FROZEN_IMH_MIN_ACCEPT_MILLI: u32 = 700;
+/// Minimum held-out relative ESS to admit `FrozenStudentImh`.
+const FROZEN_IMH_MIN_REL_ESS: f64 = 0.35;
+/// Fixed, state-independent stride for lightweight pi-invariant RWMH local rescue steps.
+const FROZEN_IMH_RESCUE_STRIDE: usize = 16;
+
+/// Deterministic `O(n log n)` empirical stationary IMH acceptance rate from held-out
+/// unnormalized log-weights `lws`:
+/// `A_hat = (1 / n) * sum_{k=0}^{n-1} (2 * (n - k) - 1) * w_(k)`
+/// where `w_(0) <= ... <= w_(n-1)` are the sorted normalized weights (`sum w_k = 1`).
+#[allow(clippy::cast_precision_loss)]
+fn empirical_stationary_imh_accept(lws: &[f64]) -> f64 {
+    let n = lws.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let lw_max = lws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !lw_max.is_finite() {
+        return 0.0;
+    }
+    let mut w: Vec<f64> = lws.iter().map(|lw| (lw - lw_max).exp()).collect();
+    let sum_w: f64 = w.iter().sum();
+    if !(sum_w.is_finite() && sum_w > 0.0) {
+        return 0.0;
+    }
+    for wi in &mut w {
+        *wi /= sum_w;
+    }
+    w.sort_by(f64::total_cmp);
+    let mut acc_sum = 0.0_f64;
+    for (k, &wk) in w.iter().enumerate() {
+        let mult = (2 * (n - k) - 1) as f64;
+        acc_sum += mult * wk;
+    }
+    (acc_sum / (n as f64)).clamp(0.0, 1.0)
+}
+
+/// Probe elliptical heavy-tail geometry and run a held-out pilot to decide whether to admit
+/// [`V06Kernel::FrozenStudentImh`]. Uses dedicated RNG substreams so non-admitted routes remain
+/// bit-identical.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn try_admit_frozen_student_imh(
+    target: &dyn Target,
+    basins: &[DiscoveredBasin],
+    symmetry: Option<&CoordinateSymmetry>,
+    budget: &EvalBudget,
+    warm_stop: u64,
+    warm_deadline: Option<Deadline>,
+    seed: u64,
+    forced: bool,
+) -> Option<FrozenImhPlan> {
+    let d = target.dim();
+    if d == 0 || basins.is_empty() {
+        return None;
+    }
+    let valid_basins = |src: &[DiscoveredBasin]| -> Vec<DiscoveredBasin> {
+        src.iter()
+            .filter(|b| {
+                b.mode.len() == d
+                    && b.diag_scale.len() == d
+                    && b.mode.iter().all(|v| v.is_finite())
+                    && b.diag_scale.iter().all(|v| v.is_finite() && *v > 0.0)
+            })
+            .cloned()
+            .collect()
+    };
+    let valid = valid_basins(basins);
+    if valid.is_empty() {
+        return None;
+    }
+
+    let chol_for = |b: &DiscoveredBasin| -> (Vec<f64>, ChartScale) {
+        let has_laplace = u32::from(b.local_chol.is_some());
+        let factor_valid = u32::from(b.local_chol.as_ref().is_some_and(|l| {
+            l.len() == d * d
+                && l.iter().all(|v| v.is_finite())
+                && (0..d).all(|i| l[i * d + i] > 0.0)
+        }));
+        if numenomics_kernels::heavy_tail::tail_geometry_is_laplace(has_laplace, factor_valid) == 1
+        {
+            (
+                b.local_chol.as_ref().expect("checked").clone(),
+                ChartScale::LaplacePrecision,
+            )
+        } else {
+            let mut l = vec![0.0_f64; d * d];
+            for i in 0..d {
+                l[i * d + i] = b.diag_scale[i].max(1e-9);
+            }
+            (l, ChartScale::StudentScale)
+        }
+    };
+
+    // 1. Scale-invariant two-radius affine radial score probe on every surviving basin
+    //    (capped at `FROZEN_IMH_MAX_PROBED_BASINS`). Every probed basin gets its own
+    //    `nu_cons_j`; if any surviving basin fails `probe_routed` (when not forced), decline
+    //    `FrozenStudentImh` cleanly so hybrid heavy-tail + trap mixtures are never falsely
+    //    admitted.
+    let probe_guard = BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
+    let n_probe = valid.len().min(FROZEN_IMH_MAX_PROBED_BASINS);
+    let mut probed_nu_hats = Vec::with_capacity(n_probe);
+    let mut probed_nu_cons = Vec::with_capacity(n_probe);
+    for (j, b) in valid.iter().take(n_probe).enumerate() {
+        let (chol_j, scale_j) = chol_for(b);
+        let mut probe_rng =
+            sampling::stream(seed, PhaseDomain::Pilot, 97, StreamTag::Proposal, j as u64);
+        let mut probe =
+            probe_affine_radial_score(&probe_guard, &b.mode, &chol_j, scale_j, &mut probe_rng);
+        if probe_guard.exhausted() {
+            return None;
+        }
+        // In a heterogeneous multimodal mixture (`valid.len() >= 2`), a narrower/lighter-tailed
+        // basin's default outer radius `2 * r1` can cross into a broader/heavier-tailed neighbor,
+        // causing `s(2 r1) <= s(r1)` (`random_hits < 3`). Retry once inside basin `j`'s Voronoi
+        // cell (`2 * r1_voronoi <= 0.55 * nearest_neighbor_dist`) when not rejected by the
+        // product-t guard.
+        if !probe.is_elliptical_student_t && !probe.rejected_by_product_t_guard && valid.len() >= 2
+        {
+            let nearest_dist = valid
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| k != j)
+                .map(|(_, other)| {
+                    b.mode
+                        .iter()
+                        .zip(&other.mode)
+                        .map(|(a, c)| (a - c).powi(2))
+                        .sum::<f64>()
+                        .sqrt()
+                })
+                .fold(f64::INFINITY, f64::min);
+            let chol_rms = (chol_j.iter().map(|v| v * v).sum::<f64>() / (d as f64)).sqrt();
+            let default_r1 = 3.0 * (d as f64).sqrt().max(2.0);
+            let min_r1_for_dim = 1.5 * (d as f64).sqrt().max(2.0);
+            if nearest_dist.is_finite() && chol_rms.is_finite() && chol_rms > 1e-12 {
+                let r1_voronoi = (0.275 * nearest_dist / chol_rms).min(default_r1 * 0.75);
+                if r1_voronoi >= min_r1_for_dim && r1_voronoi < default_r1 * 0.95 {
+                    let mut retry_rng = sampling::stream(
+                        seed,
+                        PhaseDomain::Pilot,
+                        95,
+                        StreamTag::Proposal,
+                        j as u64,
+                    );
+                    let retry = probe_affine_radial_score_at_radius(
+                        &probe_guard,
+                        &b.mode,
+                        &chol_j,
+                        scale_j,
+                        Some(r1_voronoi),
+                        &mut retry_rng,
+                    );
+                    if probe_guard.exhausted() {
+                        return None;
+                    }
+                    if retry.is_elliptical_student_t {
+                        probe = retry;
+                    }
+                }
+            }
+            // If 2 of 4 random directions passed at default_r1 (the other 2 obstructed by
+            // neighboring modes in a multi-mode mixture), try one fresh direction draw.
+            if !probe.is_elliptical_student_t && probe.random_hits == 2 {
+                let mut retry_rng =
+                    sampling::stream(seed, PhaseDomain::Pilot, 94, StreamTag::Proposal, j as u64);
+                let retry = probe_affine_radial_score(
+                    &probe_guard,
+                    &b.mode,
+                    &chol_j,
+                    scale_j,
+                    &mut retry_rng,
+                );
+                if probe_guard.exhausted() {
+                    return None;
+                }
+                if retry.is_elliptical_student_t {
+                    probe = retry;
+                }
+            }
+        }
+        let probe_routed = numenomics_kernels::heavy_tail::heavy_tail_route(
+            u32::from(probe.is_elliptical_student_t),
+            1,
+            1,
+            u32::from(probe_guard.exhausted()),
+        ) == 1;
+        if probe_guard.exhausted() {
+            return None;
+        }
+        if !forced && !probe_routed {
+            return None;
+        }
+        probed_nu_hats.push(probe.nu_hat.unwrap_or(3.0));
+        probed_nu_cons.push(probe.nu_conservative.unwrap_or(3.0).clamp(0.5, 30.0));
+    }
+    let nu_hat = probed_nu_hats[0];
+    let min_nu_cons = probed_nu_cons
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min)
+        .clamp(0.5, 30.0);
+    let mut valid_with_nu: Vec<(DiscoveredBasin, f64)> = valid
+        .into_iter()
+        .enumerate()
+        .map(|(j, b)| {
+            let nu_j = probed_nu_cons.get(j).copied().unwrap_or(min_nu_cons);
+            (b, nu_j)
+        })
+        .collect();
+
+    // 1b. Only after the radial probe passes, unfold symmetry copies if any basin has a
+    //     non-trivial orbit (`ln_copies > 1e-6`). Modes fixed at the origin have orbit size 1
+    //     and skip unfolding with 0 extra target evaluations. Each symmetry copy inherits its
+    //     parent basin's `nu_cons_j`.
+    if let Some(sym) = symmetry {
+        let all_fixed = valid_with_nu.iter().all(|(b, _)| {
+            sym.ln_copies(&b.mode, |g| {
+                keeps_basin_for_unfold(g, b, &mut |x| probe_guard.log_density(x))
+            }) <= 1e-6
+        });
+        if probe_guard.exhausted() {
+            return None;
+        }
+        if !all_fixed {
+            let mut unfolded_with_nu = Vec::new();
+            for (b, nu_j) in &valid_with_nu {
+                let copies =
+                    with_all_copies(std::slice::from_ref(b), sym, |x| probe_guard.log_density(x))?;
+                if probe_guard.exhausted() {
+                    return None;
+                }
+                for copy in valid_basins(&copies) {
+                    unfolded_with_nu.push((copy, *nu_j));
+                }
+                if unfolded_with_nu.len() > 24 {
+                    return None;
+                }
+            }
+            if unfolded_with_nu.is_empty() {
+                return None;
+            }
+            valid_with_nu = unfolded_with_nu;
+        }
+    }
+
+    // 2. Build the frozen Student-t mixture proposal (plus small defensive component if multimodal).
+    // If a basin lacked a certified Laplace factor during scout (e.g. d > 32 or multimodal with an
+    // unconverged auxiliary cluster), compute its local Laplace Hessian on demand now that the
+    // scale-free affine probe has confirmed an elliptical heavy tail.
+    let mut mode_comps = Vec::with_capacity(valid_with_nu.len());
+    let mut mode_laplace_masses: Vec<Option<f64>> = Vec::with_capacity(valid_with_nu.len());
+    let mut mode_raw_elbos: Vec<f64> = Vec::with_capacity(valid_with_nu.len());
+    for (b, nu_j) in &valid_with_nu {
+        let (l, scale) = if b.local_chol.is_some() {
+            chol_for(b)
+        } else if d <= 96 && !probe_guard.exhausted() {
+            let (_lap_mass, lap_chol, _) =
+                scout::laplace_log_mass(&probe_guard, &b.mode, &b.diag_scale, b.mode_lp);
+            if probe_guard.exhausted() {
+                return None;
+            }
+            if let Some(lc) = lap_chol
+                && numenomics_kernels::heavy_tail::tail_geometry_is_laplace(
+                    1,
+                    u32::from(
+                        lc.len() == d * d
+                            && lc.iter().all(|v| v.is_finite())
+                            && (0..d).all(|i| lc[i * d + i] > 0.0),
+                    ),
+                ) == 1
+            {
+                (lc, ChartScale::LaplacePrecision)
+            } else {
+                chol_for(b)
+            }
+        } else {
+            chol_for(b)
+        };
+        let comp = StudentTComponent::from_scale(b.mode.clone(), l, *nu_j, scale).ok()?;
+        let lap_log_mass = (scale == ChartScale::LaplacePrecision && b.mode_lp.is_finite())
+            .then(|| b.mode_lp - comp.log_density(&b.mode))
+            .filter(|v| v.is_finite());
+        mode_comps.push(comp);
+        mode_laplace_masses.push(lap_log_mass);
+        mode_raw_elbos.push(if b.elbo.is_finite() { b.elbo } else { 0.0 });
+    }
+    // Use a consistent log-weight basis across ALL basins (never mixing Laplace masses with ELBOs).
+    let mode_log_weights: Vec<f64> = if mode_laplace_masses.iter().all(Option::is_some) {
+        mode_laplace_masses
+            .into_iter()
+            .map(|m| m.expect("checked"))
+            .collect()
+    } else {
+        mode_raw_elbos
+    };
+    let w_modes = crate::num::normalize_log_weights(&mode_log_weights);
+
+    let dom_comp_center = mode_comps[0].center.clone();
+    let dom_comp_chol = mode_comps[0].chol.clone();
+    let rescue_scale = 2.38 / (d as f64).sqrt();
+    let rescue_chols: Vec<Vec<f64>> = mode_comps
+        .iter()
+        .map(|c| c.chol.iter().map(|v| v * rescue_scale).collect())
+        .collect();
+    let rescue_weights = w_modes.clone();
+    let fallback_center = valid_with_nu[0].0.mode.clone();
+
+    let (proposal, grad_check_proposal) = if mode_comps.len() == 1 {
+        let p = StudentTMixture::new(mode_comps, &[1.0]).ok()?;
+        (p, None)
+    } else {
+        let mode_only = StudentTMixture::new(mode_comps.clone(), &w_modes).ok()?;
+        // Compute ELBO-weighted mixture mean and 2x-inflated covariance for a small (5%)
+        // defensive component so multimodal tails and weight discrepancies stay well-covered.
+        let mut mean = vec![0.0_f64; d];
+        for (c, &w) in mode_comps.iter().zip(&w_modes) {
+            for (m, &v) in mean.iter_mut().zip(&c.center) {
+                *m += w * v;
+            }
+        }
+        let mut cov = vec![0.0_f64; d * d];
+        for (c, &w) in mode_comps.iter().zip(&w_modes) {
+            for i in 0..d {
+                let di = c.center[i] - mean[i];
+                for j in 0..d {
+                    let dj = c.center[j] - mean[j];
+                    let mut c_ij = 0.0_f64;
+                    let k_end = i.min(j);
+                    for k in 0..=k_end {
+                        c_ij += c.chol[i * d + k] * c.chol[j * d + k];
+                    }
+                    cov[i * d + j] += w * (c_ij + di * dj);
+                }
+            }
+        }
+        for v in &mut cov {
+            *v *= 2.0;
+        }
+        for i in 0..d {
+            cov[i * d + i] += 1e-9;
+        }
+        crate::linalg::cholesky(&mut cov, d).ok()?;
+        let def_comp = StudentTComponent::new(mean, cov, min_nu_cons.clamp(0.5, 3.0)).ok()?;
+        let def_w = 0.05;
+        let mut comps = Vec::with_capacity(mode_comps.len() + 1);
+        comps.push(def_comp);
+        comps.extend(mode_comps);
+        let mut weights = Vec::with_capacity(comps.len());
+        weights.push(def_w);
+        weights.extend(w_modes.iter().map(|w| (w * (1.0 - def_w)).max(1e-6)));
+        (StudentTMixture::new(comps, &weights).ok()?, Some(mode_only))
+    };
+
+    // 2b. Proposal Gradient Residual Gate (Fix A + far-shell checks): verify that the actual
+    //     frozen mixture gradient matches the target gradient in the far field along 4 random
+    //     directions and coordinate axes at `r_far`, plus 2 random directions at `4.0 * r_far`
+    //     and 2 random directions at `16.0 * r_far`. Rejects low-D rotated product-t, Hadamard
+    //     product-t, mixed-tail, and contaminated far-tail traps before the pilot ever runs.
+    if !forced {
+        let grad_ref = grad_check_proposal.as_ref().unwrap_or(&proposal);
+        let r_far = 3.0 * (d as f64).sqrt().max(2.0);
+        let mut grad_rng = sampling::stream(seed, PhaseDomain::Pilot, 96, StreamTag::Proposal, 0);
+        let mut check_pts: Vec<(f64, Vec<f64>)> = Vec::with_capacity(8 + d.min(20));
+        let mut push_rand_dir = |radius: f64| {
+            let u = sampling::std_normal_vec(&mut grad_rng, d);
+            let nrm = crate::linalg::dot(&u, &u).sqrt();
+            if nrm.is_finite() && nrm > 0.0 {
+                check_pts.push((radius, u.into_iter().map(|v| v / nrm).collect()));
+            }
+        };
+        for _ in 0..4 {
+            push_rand_dir(r_far);
+        }
+        for _ in 0..2 {
+            push_rand_dir(4.0 * r_far);
+        }
+        for _ in 0..2 {
+            push_rand_dir(16.0 * r_far);
+        }
+        let n_axes = if d <= 20 { d } else { 16 };
+        for k in 0..n_axes {
+            let idx = (k * d) / n_axes;
+            let mut e = vec![0.0_f64; d];
+            e[idx] = 1.0;
+            check_pts.push((r_far, e));
+        }
+
+        let is_multimodal = grad_check_proposal.is_some();
+        let mut inner_residuals: Vec<f64> = Vec::with_capacity(check_pts.len());
+        let mut max_grad_residual = 0.0_f64;
+        let mut valid_pts = 0_usize;
+        let mut grad_pi = vec![0.0_f64; d];
+        for (radius, unit) in &check_pts {
+            if probe_guard.exhausted() {
+                return None;
+            }
+            let dir = crate::linalg::mul_lower(&dom_comp_chol, d, unit);
+            let x: Vec<f64> = dom_comp_center
+                .iter()
+                .zip(dir)
+                .map(|(m, v)| m + radius * v)
+                .collect();
+            let lp_pi = probe_guard.log_density_grad(&x, &mut grad_pi);
+            if probe_guard.exhausted() {
+                return None;
+            }
+            if !lp_pi.is_finite() || grad_pi.iter().any(|v| !v.is_finite()) {
+                return None;
+            }
+            let (lp_q, grad_q) = grad_ref.log_density_grad(&x);
+            if !lp_q.is_finite() || grad_q.iter().any(|v| !v.is_finite()) {
+                continue;
+            }
+            let diff: Vec<f64> = grad_pi.iter().zip(&grad_q).map(|(a, b)| a - b).collect();
+            let lt_diff = crate::linalg::mul_lower_t(&dom_comp_chol, d, &diff);
+            let lt_q = crate::linalg::mul_lower_t(&dom_comp_chol, d, &grad_q);
+            let num = crate::linalg::dot(&lt_diff, &lt_diff).sqrt();
+            let den = crate::linalg::dot(&lt_q, &lt_q).sqrt();
+            if !num.is_finite() || !den.is_finite() || den <= 1e-12 {
+                continue;
+            }
+            valid_pts += 1;
+            let res = num / den;
+            if is_multimodal && *radius <= r_far * 1.01 {
+                // On multimodal mixtures, individual inner-shell points can land near an
+                // inter-mode saddle where `||grad_q|| ~ 0`; gate the inner shell by its median
+                // residual while keeping the strict max gate on the true far shells (`4*r_far`,
+                // `16*r_far`).
+                inner_residuals.push(res);
+            } else {
+                if res > max_grad_residual {
+                    max_grad_residual = res;
+                }
+                if max_grad_residual > FROZEN_IMH_MAX_GRAD_RESIDUAL {
+                    return None;
+                }
+            }
+        }
+        if valid_pts < 4 {
+            return None;
+        }
+        if is_multimodal && !inner_residuals.is_empty() {
+            inner_residuals.sort_by(f64::total_cmp);
+            let med = inner_residuals[inner_residuals.len() / 2];
+            if !med.is_finite() || med > FROZEN_IMH_MAX_GRAD_RESIDUAL {
+                return None;
+            }
+        }
+    }
+
+    // 3. Held-out pilot gate (charged to warmup budget). Reserve warmup capacity so a declined
+    //    pilot never starves fallback kernels under tight evaluation caps.
+    if !forced
+        && warm_stop != u64::MAX
+        && warm_stop.saturating_sub(budget.used()) < (FROZEN_IMH_PILOT_DRAWS as u64 + 128)
+    {
+        return None;
+    }
+    let pilot_guard = BudgetedTarget::new(target, budget, warm_stop, u64::MAX, warm_deadline);
+    let mut pilot_rng = sampling::stream(seed, PhaseDomain::Pilot, 98, StreamTag::Proposal, 0);
+    let mut lws = Vec::with_capacity(FROZEN_IMH_PILOT_DRAWS);
+    let mut all_finite = true;
+    for _ in 0..FROZEN_IMH_PILOT_DRAWS {
+        let (x, lq) = proposal.sample_with_log_density(&mut pilot_rng);
+        let lp = pilot_guard.log_density(&x);
+        if !lp.is_finite() || !lq.is_finite() {
+            all_finite = false;
+            if pilot_guard.exhausted() {
+                break;
+            }
+            continue;
+        }
+        lws.push(lp - lq);
+    }
+    if pilot_guard.exhausted() || lws.len() < 16 {
+        return None;
+    }
+    if !forced && !all_finite {
+        return None;
+    }
+
+    let lw_max = lws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let log_mean_w = crate::num::logsumexp(&lws) - (lws.len() as f64).ln();
+    let pilot_max_lw_excess = lw_max - log_mean_w;
+    let pilot_max_w_ratio = pilot_max_lw_excess.exp();
+    let raw_w: Vec<f64> = lws.iter().map(|lw| (lw - lw_max).exp()).collect();
+    let sum_w: f64 = raw_w.iter().sum::<f64>().max(1e-300);
+    let sum_w2: f64 = raw_w.iter().map(|w| w * w).sum::<f64>().max(1e-300);
+    let pilot_rel_ess = (sum_w * sum_w / sum_w2) / (lws.len() as f64);
+    let pilot_k_hat = if lws.len() >= 25 {
+        numenomics_diag::psis::compute_hz_psis(
+            &lws,
+            numenomics_diag::psis::TiedWeightsPolicy::Undefined,
+        )
+        .k_hat
+        .unwrap_or(f64::INFINITY)
+    } else {
+        0.0
+    };
+
+    // Deterministic O(n log n) empirical stationary IMH acceptance rate on the held-out pilot
+    // draws (0 extra target evals, zero Monte Carlo jitter).
+    let pilot_imh_accept = empirical_stationary_imh_accept(&lws);
+    let emp_acc_milli = (pilot_imh_accept.clamp(0.0, 1.0) * 1000.0).floor() as u32;
+    let imh_acc_admitted = numenomics_kernels::heavy_tail::imh_admit(
+        emp_acc_milli,
+        1000,
+        FROZEN_IMH_MIN_PILOT_TRIALS,
+        FROZEN_IMH_MIN_ACCEPT_MILLI,
+        u32::from(pilot_guard.exhausted()),
+    ) == 1;
+    if !forced
+        && (!imh_acc_admitted
+            || pilot_rel_ess < FROZEN_IMH_MIN_REL_ESS
+            || !pilot_max_w_ratio.is_finite()
+            || pilot_max_w_ratio > FROZEN_IMH_MAX_PILOT_W_RATIO
+            || (lws.len() >= 25
+                && (!pilot_k_hat.is_finite() || pilot_k_hat > FROZEN_IMH_MAX_PILOT_KHAT)))
+    {
+        return None;
+    }
+
+    Some(FrozenImhPlan {
+        proposal,
+        rescue_chols,
+        rescue_weights,
+        fallback_center,
+        nu_hat,
+        nu_cons: min_nu_cons,
+        pilot_rel_ess,
+        pilot_imh_accept,
+        pilot_max_lw_excess,
+        pilot_k_hat,
+    })
+}
+
+/// Per-chain output for [`run_frozen_student_imh`].
+struct ImhChainRun {
+    draws: Vec<Vec<f64>>,
+    prop_lws: Vec<f64>,
+    imh_acc: usize,
+    imh_try: usize,
+    rw_acc: usize,
+    rw_try: usize,
+    init_failed: bool,
+}
+
+/// Production [`V06Kernel::FrozenStudentImh`] sampler: cached IMH transitions (1 `log_density`
+/// eval and 0 gradients per step, `thin = 1`) interleaved with a strictly state-independent
+/// fixed-schedule mixture-of-basins symmetric RWMH rescue step every `FROZEN_IMH_RESCUE_STRIDE`
+/// steps. Returns `None` if any chain fails to find a finite initial point so the caller can
+/// fall back cleanly to `MultiChartBridge` / `AdaptiveWalnuts`.
+#[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
+fn run_frozen_student_imh<T: Target + Sync>(
+    target: &T,
+    plan: &FrozenImhPlan,
+    cfg: &V06RunConfig,
+    budget: &EvalBudget,
+    inner_counter: Option<&EvalCounter>,
+    clock: Stopwatch,
+    deadline: Option<Deadline>,
+    diag: &mut V06Diagnostics,
+) -> Option<(Vec<Vec<Vec<f64>>>, Option<Vec<f64>>, Option<String>)> {
+    let d = target.dim();
+    let c = cfg.n_chains.max(1);
+    let n = cfg.draws_per_chain.max(2);
+    let warmup_evals_end = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+    let warmup_secs = clock.elapsed();
+    let cap = budget.cap();
+    let per_chain_evals = if cap == u64::MAX {
+        u64::MAX
+    } else {
+        budget.remaining() / (c as u64)
+    };
+    let burnin_steps = if per_chain_evals == u64::MAX {
+        16_usize
+    } else {
+        16_usize.min((per_chain_evals.saturating_sub(3) / 2) as usize)
+    };
+    let guard = BudgetedTarget::new(target, budget, cap, u64::MAX, deadline);
+
+    let run_one_chain = |c_idx: usize| -> ImhChainRun {
+        let mut rng = sampling::stream(
+            cfg.seed,
+            PhaseDomain::Production,
+            c_idx as u64,
+            StreamTag::Proposal,
+            0,
+        );
+        let mut chain_evals = 0_u64;
+        let chain_done = |used: u64| guard.exhausted() || used >= per_chain_evals;
+
+        // Initialize chain state `(x, lp_cur, lq_cur)`.
+        let mut x = plan.fallback_center.clone();
+        let mut lp_cur = f64::NEG_INFINITY;
+        let mut lq_cur = f64::NEG_INFINITY;
+        for _ in 0..16 {
+            if chain_done(chain_evals) {
+                break;
+            }
+            let (cand, lq) = plan.proposal.sample_with_log_density(&mut rng);
+            let lp = guard.log_density(&cand);
+            chain_evals += 1;
+            if lp.is_finite() && lq.is_finite() {
+                x = cand;
+                lp_cur = lp;
+                lq_cur = lq;
+                break;
+            }
+        }
+        if !lp_cur.is_finite() && !chain_done(chain_evals) {
+            lp_cur = guard.log_density(&x);
+            chain_evals += 1;
+            lq_cur = plan.proposal.log_density(&x);
+        }
+        if !lp_cur.is_finite() || !lq_cur.is_finite() || guard.exhausted() {
+            return ImhChainRun {
+                draws: Vec::new(),
+                prop_lws: Vec::new(),
+                imh_acc: 0,
+                imh_try: 0,
+                rw_acc: 0,
+                rw_try: 0,
+                init_failed: true,
+            };
+        }
+
+        // Tiny burn-in so chains start well into the stationary regime.
+        for _ in 0..burnin_steps {
+            if chain_done(chain_evals) {
+                break;
+            }
+            let (x_prop, lq_prop) = plan.proposal.sample_with_log_density(&mut rng);
+            let lp_prop = guard.log_density(&x_prop);
+            chain_evals += 1;
+            if !lp_prop.is_finite() || !lq_prop.is_finite() {
+                continue;
+            }
+            let log_alpha = (lp_prop - lq_prop) - (lp_cur - lq_cur);
+            if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
+                x = x_prop;
+                lp_cur = lp_prop;
+                lq_cur = lq_prop;
+            }
+        }
+
+        let mut draws = Vec::with_capacity(n);
+        let mut prop_lws = Vec::with_capacity(n);
+        let (mut imh_acc, mut imh_try) = (0_usize, 0_usize);
+        let (mut rw_acc, mut rw_try) = (0_usize, 0_usize);
+        for step in 0..n {
+            if chain_done(chain_evals) {
+                break;
+            }
+            if numenomics_kernels::heavy_tail::rescue_due(
+                (step + 1) as u32,
+                FROZEN_IMH_RESCUE_STRIDE as u32,
+            ) == 1
+            {
+                // Strictly state-independent mixture-of-basins symmetric RWMH rescue step
+                // (pi-invariant, 1 log_density eval, 0 gradients).
+                rw_try += 1;
+                let rescue_idx = if plan.rescue_chols.len() <= 1 {
+                    0
+                } else {
+                    let u = rng.uniform_f64();
+                    let mut cdf = 0.0_f64;
+                    let mut chosen = plan.rescue_chols.len() - 1;
+                    for (k, &w) in plan.rescue_weights.iter().enumerate() {
+                        cdf += w;
+                        if u < cdf {
+                            chosen = k;
+                            break;
+                        }
+                    }
+                    chosen
+                };
+                let z = sampling::std_normal_vec(&mut rng, d);
+                let delta = crate::linalg::mul_lower(&plan.rescue_chols[rescue_idx], d, &z);
+                let x_prop: Vec<f64> = x.iter().zip(delta).map(|(a, b)| a + b).collect();
+                let lp_prop = guard.log_density(&x_prop);
+                chain_evals += 1;
+                if guard.exhausted() {
+                    break;
+                }
+                if lp_prop.is_finite() {
+                    let log_alpha = lp_prop - lp_cur;
+                    if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
+                        let lq_prop = plan.proposal.log_density(&x_prop);
+                        if lq_prop.is_finite() {
+                            x = x_prop;
+                            lp_cur = lp_prop;
+                            lq_cur = lq_prop;
+                            rw_acc += 1;
+                        }
+                    }
+                }
+            } else {
+                // Cached Student-t IMH transition (1 log_density eval, 0 gradients).
+                imh_try += 1;
+                let (x_prop, lq_prop) = plan.proposal.sample_with_log_density(&mut rng);
+                let lp_prop = guard.log_density(&x_prop);
+                chain_evals += 1;
+                if guard.exhausted() {
+                    break;
+                }
+                if lp_prop.is_finite() && lq_prop.is_finite() {
+                    let lw_prop = lp_prop - lq_prop;
+                    prop_lws.push(lw_prop);
+                    let log_alpha = lw_prop - (lp_cur - lq_cur);
+                    if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
+                        x = x_prop;
+                        lp_cur = lp_prop;
+                        lq_cur = lq_prop;
+                        imh_acc += 1;
+                    }
+                }
+            }
+            draws.push(x.clone());
+        }
+        ImhChainRun {
+            draws,
+            prop_lws,
+            imh_acc,
+            imh_try,
+            rw_acc,
+            rw_try,
+            init_failed: false,
+        }
+    };
+    let chain_results = if cfg.parallel_chains {
+        par_map(c, run_one_chain)
+    } else {
+        (0..c).map(run_one_chain).collect()
+    };
+
+    if chain_results.iter().any(|r| r.init_failed) {
+        diag.notes.push(
+            "FrozenStudentImh: chain failed to find a finite initial point; falling back"
+                .to_owned(),
+        );
+        return None;
+    }
+
+    let min_draws = chain_results
+        .iter()
+        .map(|r| r.draws.len())
+        .min()
+        .unwrap_or(0);
+
+    // Zero-cost diagnostic Pareto-k_hat over all independent IMH proposals (strictly diagnostic;
+    // never rejects post-production, avoiding selection bias and short-run PSIS floor rejections).
+    let prop_lws: Vec<f64> = chain_results
+        .iter()
+        .flat_map(|r| r.prop_lws.iter().copied())
+        .collect();
+    let prod_k_hat = if prop_lws.len() >= 25 {
+        numenomics_diag::psis::compute_hz_psis(
+            &prop_lws,
+            numenomics_diag::psis::TiedWeightsPolicy::Undefined,
+        )
+        .k_hat
+        .unwrap_or(f64::NAN)
+    } else {
+        f64::NAN
+    };
+
+    let total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+    let total_secs = clock.elapsed();
+
+    diag.kernel = Some(V06Kernel::FrozenStudentImh);
+    diag.thin = 1;
+    diag.step_size = 2.38 / (d as f64).sqrt();
+    diag.warmup_evals = warmup_evals_end;
+    diag.kernel_warmup_evals = warmup_evals_end.saturating_sub(diag.scout_evals);
+    diag.sampling_evals = total_evals.saturating_sub(warmup_evals_end);
+    diag.total_evals = total_evals;
+    diag.warmup_seconds = warmup_secs;
+    diag.kernel_warmup_seconds = warmup_secs;
+    diag.sampling_seconds = (total_secs - warmup_secs).max(0.0);
+    diag.total_seconds = total_secs;
+
+    let tot_imh_acc: usize = chain_results.iter().map(|r| r.imh_acc).sum();
+    let tot_imh_try: usize = chain_results.iter().map(|r| r.imh_try).sum();
+    let tot_rw_acc: usize = chain_results.iter().map(|r| r.rw_acc).sum();
+    let tot_rw_try: usize = chain_results.iter().map(|r| r.rw_try).sum();
+    let prod_imh_acc = if tot_imh_try > 0 {
+        tot_imh_acc as f64 / tot_imh_try as f64
+    } else {
+        0.0
+    };
+    let prod_rw_acc = if tot_rw_try > 0 {
+        tot_rw_acc as f64 / tot_rw_try as f64
+    } else {
+        0.0
+    };
+    diag.notes.push(format!(
+        "FrozenStudentImh: nu_hat={:.2}, nu_cons={:.2}, pilot_ess={:.2}, pilot_acc={:.2}, \
+         pilot_k_hat={:.2}, max_lw_excess={:.2}, prod_imh_acc={:.3}, prod_rw_acc={:.3}, \
+         prod_k_hat={:.2}",
+        plan.nu_hat,
+        plan.nu_cons,
+        plan.pilot_rel_ess,
+        plan.pilot_imh_accept,
+        plan.pilot_k_hat,
+        plan.pilot_max_lw_excess,
+        prod_imh_acc,
+        prod_rw_acc,
+        prod_k_hat
+    ));
+
+    if min_draws < 2 {
+        diag.n_chains = 0;
+        diag.draws_per_chain = 0;
+        return Some((
+            Vec::new(),
+            None,
+            Some("FrozenStudentImh: budget exhausted before 2 draws per chain completed".into()),
+        ));
+    }
+
+    let chains: Vec<Vec<Vec<f64>>> = chain_results
+        .into_iter()
+        .map(|mut r| {
+            r.draws.truncate(min_draws);
+            r.draws
+        })
+        .collect();
+    diag.n_chains = chains.len();
+    diag.draws_per_chain = min_draws;
+    Some((chains, None, None))
 }
 
 /// Run Cascade v0.6 Layer-1 Black-Box inference on `target` (equivalent to
@@ -1107,7 +2103,7 @@ fn run_on_target<T: Target + Sync>(
     let n = cfg.draws_per_chain.max(2);
 
     let mut diag = V06Diagnostics {
-        cascade_version: "0.7.2".to_owned(),
+        cascade_version: "0.8.0".to_owned(),
         output_contract: cfg.output_contract,
         dim: d,
         max_evals: cfg.max_evals as u64,
@@ -3206,5 +4202,301 @@ mod tests {
             err.contains("exhausted evaluation budget"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn frozen_student_imh_routes_and_samples_4d_t15_and_10d_t3_efficiently() {
+        use crate::target::FnTarget;
+        for &(d, nu_true) in &[(4usize, 1.5f64), (10usize, 3.0f64)] {
+            let target = FnTarget::new(
+                d,
+                move |x: &[f64]| {
+                    let r2: f64 = x.iter().map(|v| v * v).sum();
+                    -0.5 * (nu_true + d as f64) * (r2 / nu_true).ln_1p()
+                },
+                move |x: &[f64], g: &mut [f64]| {
+                    let r2: f64 = x.iter().map(|v| v * v).sum();
+                    let factor = -(nu_true + d as f64) / (nu_true + r2);
+                    for (gi, &xi) in g.iter_mut().zip(x) {
+                        *gi = factor * xi;
+                    }
+                    -0.5 * (nu_true + d as f64) * (r2 / nu_true).ln_1p()
+                },
+            );
+            let cfg = V06RunConfig {
+                n_chains: 4,
+                draws_per_chain: 1000,
+                seed: 123,
+                ..V06RunConfig::default()
+            };
+            let out = run_cascade_v06(&target, &cfg);
+            assert!(
+                !out.abstained,
+                "d={d}, nu={nu_true} abstained: {:?}",
+                out.abstain_reason
+            );
+            assert_eq!(
+                out.diagnostics.kernel,
+                Some(V06Kernel::FrozenStudentImh),
+                "d={d}, nu={nu_true} should route to FrozenStudentImh, got {:?}, notes={:?}",
+                out.diagnostics.kernel,
+                out.diagnostics.notes
+            );
+            assert!(
+                out.diagnostics.total_evals < 15_000,
+                "d={d}, nu={nu_true} should use < 15k evals for 4x1000 draws, used {}",
+                out.diagnostics.total_evals
+            );
+            let mut xs0: Vec<f64> = out.chains.iter().flatten().map(|x| x[0]).collect();
+            let n_tot = xs0.len() as f64;
+            xs0.sort_by(f64::total_cmp);
+            let median0 = xs0[xs0.len() / 2];
+            assert!(
+                median0.abs() < 0.15,
+                "d={d}, nu={nu_true}: expected median0 ~ 0, got {median0}"
+            );
+            if nu_true > 2.0 {
+                let mean0: f64 = xs0.iter().sum::<f64>() / n_tot;
+                assert!(
+                    mean0.abs() < 0.25,
+                    "d={d}, nu={nu_true}: expected mean0 ~ 0, got {mean0}"
+                );
+                let var0: f64 = xs0.iter().map(|&x| (x - mean0).powi(2)).sum::<f64>() / n_tot;
+                let exact_var = nu_true / (nu_true - 2.0);
+                assert!(
+                    (var0 - exact_var).abs() < 0.75,
+                    "d={d}, nu={nu_true}: expected var0 ~ {exact_var}, got {var0}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_student_imh_routes_and_balances_three_mode_t3_mixture() {
+        use crate::target::FnTarget;
+        let d = 3_usize;
+        let nu = 3.0_f64;
+        let centers = [
+            [-5.0_f64, 0.0, 0.0],
+            [5.0_f64, 0.0, 0.0],
+            [0.0_f64, 5.0, 0.0],
+        ];
+        let target = FnTarget::new(
+            d,
+            move |x: &[f64]| {
+                let mut lps = [0.0; 3];
+                for (k, c) in centers.iter().enumerate() {
+                    let r2: f64 = x.iter().zip(c).map(|(a, b)| (a - b).powi(2)).sum();
+                    lps[k] = -0.5 * (nu + d as f64) * (r2 / nu).ln_1p();
+                }
+                crate::num::logsumexp(&lps)
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let mut lps = [0.0; 3];
+                let mut r2s = [0.0; 3];
+                for (k, c) in centers.iter().enumerate() {
+                    let r2: f64 = x.iter().zip(c).map(|(a, b)| (a - b).powi(2)).sum();
+                    r2s[k] = r2;
+                    lps[k] = -0.5 * (nu + d as f64) * (r2 / nu).ln_1p();
+                }
+                let m = crate::num::logsumexp(&lps);
+                g.fill(0.0);
+                for (k, c) in centers.iter().enumerate() {
+                    let w = (lps[k] - m).exp();
+                    let factor = -w * (nu + d as f64) / (nu + r2s[k]);
+                    for j in 0..d {
+                        g[j] += factor * (x[j] - c[j]);
+                    }
+                }
+                m
+            },
+        );
+        let cfg = V06RunConfig {
+            n_chains: 4,
+            draws_per_chain: 500,
+            seed: 99,
+            ..V06RunConfig::default()
+        };
+        let out = run_cascade_v06(&target, &cfg);
+        assert!(
+            !out.abstained,
+            "3-mode t_3 abstained: {:?}",
+            out.abstain_reason
+        );
+        assert_eq!(
+            out.diagnostics.kernel,
+            Some(V06Kernel::FrozenStudentImh),
+            "3-mode t_3 should route to FrozenStudentImh, got {:?}, notes={:?}",
+            out.diagnostics.kernel,
+            out.diagnostics.notes
+        );
+        let mut counts = [0_usize; 3];
+        for draw in out.chains.iter().flatten() {
+            let best = centers
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da: f64 = draw.iter().zip(*a).map(|(x, c)| (x - c).powi(2)).sum();
+                    let db: f64 = draw.iter().zip(*b).map(|(x, c)| (x - c).powi(2)).sum();
+                    da.total_cmp(&db)
+                })
+                .unwrap()
+                .0;
+            counts[best] += 1;
+        }
+        let total = counts.iter().sum::<usize>() as f64;
+        for (k, &cnt) in counts.iter().enumerate() {
+            let frac = cnt as f64 / total;
+            assert!(
+                (frac - 1.0 / 3.0).abs() < 0.08,
+                "mode {k} fraction {frac:.3} not balanced around 0.333 (counts={counts:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_student_imh_zero_false_routes_on_traps() {
+        use crate::target::FnTarget;
+        let base_cfg = V06RunConfig {
+            n_chains: 2,
+            draws_per_chain: 100,
+            seed: 42,
+            ..V06RunConfig::default()
+        };
+
+        // 1. Axis-aligned Product-t_3 (4D)
+        let d = 4_usize;
+        let nu = 3.0_f64;
+        let prod_t = FnTarget::new(
+            d,
+            move |x: &[f64]| {
+                x.iter()
+                    .map(|&xi| -0.5 * (nu + 1.0) * (xi * xi / nu).ln_1p())
+                    .sum()
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let mut lp = 0.0;
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    lp += -0.5 * (nu + 1.0) * (xi * xi / nu).ln_1p();
+                    *gi = -(nu + 1.0) * xi / (nu + xi * xi);
+                }
+                lp
+            },
+        );
+        let out_prod = run_cascade_v06(&prod_t, &base_cfg);
+        assert_ne!(
+            out_prod.diagnostics.kernel,
+            Some(V06Kernel::FrozenStudentImh),
+            "product-t_3 must NOT route to FrozenStudentImh"
+        );
+
+        // 2. Rotated Product-t_3 (4D, Hadamard orthogonal rotation H = 0.5 * [[1,1,1,1], ...])
+        let h_mat: [[f64; 4]; 4] = [
+            [0.5, 0.5, 0.5, 0.5],
+            [0.5, -0.5, 0.5, -0.5],
+            [0.5, 0.5, -0.5, -0.5],
+            [0.5, -0.5, -0.5, 0.5],
+        ];
+        let rot_prod_t = FnTarget::new(
+            4,
+            move |x: &[f64]| {
+                let mut lp = 0.0;
+                for row in &h_mat {
+                    let y: f64 = row.iter().zip(x).map(|(a, b)| a * b).sum();
+                    lp += -0.5 * (nu + 1.0) * (y * y / nu).ln_1p();
+                }
+                lp
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let mut lp = 0.0;
+                let mut gy = [0.0; 4];
+                for (i, row) in h_mat.iter().enumerate() {
+                    let y: f64 = row.iter().zip(x).map(|(a, b)| a * b).sum();
+                    lp += -0.5 * (nu + 1.0) * (y * y / nu).ln_1p();
+                    gy[i] = -(nu + 1.0) * y / (nu + y * y);
+                }
+                g.fill(0.0);
+                for (i, row) in h_mat.iter().enumerate() {
+                    for j in 0..4 {
+                        g[j] += row[j] * gy[i];
+                    }
+                }
+                lp
+            },
+        );
+        let out_rot = run_cascade_v06(&rot_prod_t, &base_cfg);
+        assert_ne!(
+            out_rot.diagnostics.kernel,
+            Some(V06Kernel::FrozenStudentImh),
+            "rotated product-t_3 must NOT route to FrozenStudentImh"
+        );
+
+        // 3. Hyperbolic (exponential tail, 4D)
+        let hyp = FnTarget::new(
+            4,
+            |x: &[f64]| -(1.0 + x.iter().map(|v| v * v).sum::<f64>()).sqrt(),
+            |x: &[f64], g: &mut [f64]| {
+                let s = (1.0 + x.iter().map(|v| v * v).sum::<f64>()).sqrt();
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    *gi = -xi / s;
+                }
+                -s
+            },
+        );
+        let out_hyp = run_cascade_v06(&hyp, &base_cfg);
+        assert_ne!(
+            out_hyp.diagnostics.kernel,
+            Some(V06Kernel::FrozenStudentImh),
+            "hyperbolic target must NOT route to FrozenStudentImh"
+        );
+
+        // 4. Gaussian (4D)
+        let gauss = FnTarget::new(
+            4,
+            |x: &[f64]| -0.5 * x.iter().map(|v| v * v).sum::<f64>(),
+            |x: &[f64], g: &mut [f64]| {
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    *gi = -xi;
+                }
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            },
+        );
+        let out_gauss = run_cascade_v06(&gauss, &base_cfg);
+        assert_eq!(
+            out_gauss.diagnostics.kernel,
+            Some(V06Kernel::RowMhmc),
+            "Gaussian must route to RowMhmc"
+        );
+
+        // 5. Neal's funnel (5D)
+        let funnel = CenteredFunnel { k: 4 };
+        let out_funnel = run_cascade_v06(&funnel, &base_cfg);
+        assert_eq!(
+            out_funnel.diagnostics.kernel,
+            Some(V06Kernel::AdaptiveWalnuts),
+            "Neal's funnel must route to AdaptiveWalnuts"
+        );
+    }
+
+    #[test]
+    fn empirical_stationary_imh_accept_matches_quadratic() {
+        let lws = [-3.2_f64, -0.5, 1.1, 0.0, -1.7, 2.4, -0.1, 0.8, -2.0];
+        let fast = empirical_stationary_imh_accept(&lws);
+        let lw_max = lws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let w: Vec<f64> = lws.iter().map(|lw| (lw - lw_max).exp()).collect();
+        let sum_w: f64 = w.iter().sum();
+        let mut quad = 0.0_f64;
+        for &wi in &w {
+            for &wj in &w {
+                quad += wi.min(wj);
+            }
+        }
+        let exact = quad / ((w.len() as f64) * sum_w);
+        assert!(
+            (fast - exact).abs() < 1e-12,
+            "O(n log n)={fast} != O(n^2)={exact}"
+        );
+        // Equal weights => acceptance rate 1.0
+        assert!((empirical_stationary_imh_accept(&[0.0; 16]) - 1.0).abs() < 1e-12);
     }
 }

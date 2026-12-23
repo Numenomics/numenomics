@@ -6,13 +6,13 @@ Numenomics organizes **Cascade** under the versioned `numenomics_engine::cascade
 
 | Module | Release | Entry points | Reference |
 | :--- | :--- | :--- | :--- |
-| `numenomics_engine::cascade` / `cascade::v06` | **Cascade v0.7** (default) | `run_cascade_v06`, `run_cascade_v06_with_model`, `V06RunConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS (black-box `CondGaussianTransport` + `SubspaceFunnel`, smooth early exit & WALNUTS disable) + Layer-2 Always-On White-Box IR (`stanc3 --debug-mir` → `ModelGraph`, Schur + Woodbury collapse, plate-shared metrics) |
+| `numenomics_engine::cascade` / `cascade::v06` | **Cascade v0.8** (default) | `run_cascade_v06`, `run_cascade_v06_with_model`, `V06RunConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS + `FrozenStudentImh` heavy-tail fast path (black-box `CondGaussianTransport` + `SubspaceFunnel`, smooth early exit & WALNUTS disable) + Layer-2 Always-On White-Box IR (`stanc3 --debug-mir` → `ModelGraph`, Schur + Woodbury collapse, plate-shared metrics) |
 | `numenomics_engine::cascade::v05` | **Cascade v0.5** | `run_cascade`, `run_cascade_with_plan`, `fit_cascade_plan`, `CascadePlan`, `CascadeRunConfig` | [Paper 16](https://papers.numenomics.com/html/16-sota-posterior-engine.html) |
 | `numenomics_engine::cascade::v04` | **Cascade v0.4** | `shell_plan`, `sample_shell`, `sample_slices`, `sample_hmc` | Frozen-transport & conditional-shell prototypes (`cascade-next`) |
 | `numenomics_engine::cascade::v03` | **Cascade v0.3** | `infer`, `infer_fast_approx`, `infer_sbi`, `dispatch`, `tce::run_tce` | [Paper 15](https://papers.numenomics.com/html/15-cascade.html) |
 | `numenomics_engine::cascade::v02` | **Cascade v0.2** | `run_cascade_parallel`, `run_cascade_local`, `CascadeConfig` | Discrete five-route baseline (`numenomics-algo::cascade`) |
 
-### Running Cascade v0.7 (default)
+### Running Cascade v0.8 (default)
 
 ```rust
 use numenomics_engine::cascade::{
@@ -93,6 +93,8 @@ Set `V06RunConfig::enable_compiled_density = false` or `NUMENOMICS_V06_COMPILED=
 Without a model (and when `whitebox_funnel_edges == 0`, `d <= 64`), `v06::cond_gaussian` first probes for exponential-precision conditional-Gaussian drivers (`35 + 4d` metered gradient probes) using rank-3 second-difference score-subspace intersection and constructs a bounded exact conditional-Gaussian transport `(t, z)`. When declined, `v06::subspace_funnel` looks for funnels in the warmup draws and their gradients across three disjoint folds (fit, select, and deployed bounded gate), undoing a funnel only if it narrows the range of scales at least twofold on held-out draws. `enable_funnel = false` switches both off.
 
 On multimodal targets, Phase-0 `scout.basins` (including saved local Cholesky factors) are handed directly to `MultiChartBridge` via `run_cascade_with_seeded_basins_and_plan` without re-running `find_basins()`. On verified smooth targets, Anneal-verified `v06_early_warmup_exit` exits warmup early (~step 256) and `v06_walnuts_smooth_disable` disables WALNUTS micro-stepping in production.
+
+In Cascade v0.8, verified elliptical Student-t and multimodal Student-t posteriors (`d <= 96`) route to `V06Kernel::FrozenStudentImh`: a scale-free two-radius affine radial score probe, multi-shell far-field gradient residual checks, and a held-out 96-draw pilot (`rel_ess >= 0.35`, cold IMH acceptance `>= 0.70`, `max_w / mean_w <= 5.0`, Pareto `k_hat <= 0.50`) admit a frozen `StudentTMixture` proposal before production, which then runs 1-eval cached IMH transitions interleaved with fixed-stride RWMH rescue steps.
 
 ### Copies of one basin
 

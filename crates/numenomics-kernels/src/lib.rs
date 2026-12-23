@@ -7,6 +7,7 @@
     clippy::implicit_saturating_sub,
     clippy::let_and_return,
     clippy::manual_abs_diff,
+    clippy::manual_is_multiple_of,
     clippy::many_single_char_names,
     clippy::must_use_candidate
 )]
@@ -14,6 +15,7 @@
 pub mod basin_evidence;
 pub mod cascade;
 pub mod coordinate_symmetry;
+pub mod heavy_tail;
 pub mod pfn;
 pub mod philox;
 pub mod slot_pool;

@@ -143,6 +143,34 @@ impl ScoutReport {
     }
 }
 
+/// Fast check whether `g` keeps `basin` in the same basin: short-circuits with 0 target
+/// evaluations when `g(mode)` is within `1e-2` local `diag_scale` units of `mode` (e.g., a mode
+/// fixed at the origin up to L-BFGS numerical tolerance).
+pub(crate) fn keeps_basin_for_unfold(
+    g: &SignedPermutation,
+    basin: &DiscoveredBasin,
+    log_density: &mut impl FnMut(&[f64]) -> f64,
+) -> bool {
+    let image = g.apply(&basin.mode);
+    if image == basin.mode {
+        return true;
+    }
+    let sq_dist: f64 = basin
+        .mode
+        .iter()
+        .zip(&image)
+        .zip(&basin.diag_scale)
+        .map(|((&a, &b), &s)| {
+            let d = (a - b) / s.max(1e-9);
+            d * d
+        })
+        .sum();
+    if sq_dist <= 1e-4 {
+        return true;
+    }
+    keeps_basin(g, &basin.mode, log_density)
+}
+
 /// `basins` with every copy that `symmetry` implies, whether the scout saw it or not. `None` if there
 /// are too many.
 pub(crate) fn with_all_copies(
@@ -152,12 +180,20 @@ pub(crate) fn with_all_copies(
 ) -> Option<Vec<DiscoveredBasin>> {
     const MAX_ELEMENTS: usize = 128;
     const MAX_BASINS: usize = 24;
-    let elements = symmetry.elements(MAX_ELEMENTS)?;
+    let Some(elements) = symmetry.elements(MAX_ELEMENTS) else {
+        // Large symmetry group (e.g. B_d for an isotropic unimodal target centered at 0):
+        // if every basin is fixed by the entire group (`ln_copies == 0`), there are no
+        // extra copies to unfold.
+        let all_fixed = basins.iter().all(|b| {
+            symmetry.ln_copies(&b.mode, |g| keeps_basin_for_unfold(g, b, &mut log_density)) <= 1e-6
+        });
+        return all_fixed.then(|| basins.to_vec());
+    };
     let mut all = Vec::new();
     for basin in basins {
         let kept: Vec<bool> = elements
             .iter()
-            .map(|g| keeps_basin(g, &basin.mode, &mut log_density))
+            .map(|g| keeps_basin_for_unfold(g, basin, &mut log_density))
             .collect();
         // `g` and `h` lead to the same copy if `h⁻¹ g` keeps the basin.
         let mut copies: Vec<&SignedPermutation> = Vec::new();
@@ -770,7 +806,7 @@ fn probe_constant_hessian<T: Target + ?Sized>(
 /// how correlated the basin is. The Hessian comes from gradient differences half a `scale`
 /// away on either side, so it describes the bulk and not just a cusp at the mode.
 #[allow(clippy::cast_precision_loss)]
-fn laplace_log_mass<T: Target + ?Sized>(
+pub(super) fn laplace_log_mass<T: Target + ?Sized>(
     target: &T,
     mode: &[f64],
     scale: &[f64],
@@ -812,7 +848,7 @@ fn laplace_log_mass<T: Target + ?Sized>(
     if !log_mass.is_finite() {
         return (None, None, evals);
     }
-    let local_chol = if d <= 32 {
+    let local_chol = if d <= 96 {
         // `curvature` now holds L_c where D_s (-H) D_s = L_c L_c^T.
         // Thus (-H)^{-1} = D_s L_c^{-T} L_c^{-1} D_s.
         let mut cov = linalg::chol_inverse(&curvature, d);

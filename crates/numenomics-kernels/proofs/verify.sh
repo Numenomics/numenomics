@@ -5,7 +5,7 @@ temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 receipts=()
 
-for unit in "$proofs_dir"/{stage,cascade,walnuts,philox,pfn,v06_schedule,v06_checkers,v06_density_gate,basin_evidence,coordinate_symmetry} \
+for unit in "$proofs_dir"/{stage,cascade,walnuts,philox,pfn,v06_schedule,v06_checkers,v06_density_gate,basin_evidence,coordinate_symmetry,heavy_tail} \
             "$proofs_dir"/soa_index/{padded_stride,total_len,flat_index} \
             "$proofs_dir"/slot_pool/{n_words,acquire_slot_index,claim_mask,release_word,release_bit,release_mask}; do
   echo "Verifying $unit"
@@ -59,7 +59,8 @@ for mutant in m1_flat_index_rust m2_flat_index_spec m3_claim_mask_rust m4_releas
               m15_ir_pass_admit_rust m16_contract_rqmc_rust m17_schur_dims_rust \
               m18_v06_divergences_escalate_rust m19_v06_early_warmup_exit_rust \
               m20_audit_releases_rust m21_audit_index_rust \
-              m22_basin_evidence_margin_rust m23_symmetry_choice_rust; do
+              m22_basin_evidence_margin_rust m23_symmetry_choice_rust \
+              m24_radial_doubling_lower_rust m25_imh_admit_strict_rust; do
   echo "Checking rejection of $mutant"
   receipt="$temp/$mutant.json"
   rc=0

@@ -438,3 +438,187 @@ fn symmetry_choice_contracts() {
     }
     assert_eq!(symmetry_choice(u32::MAX, 0), 0);
 }
+
+#[test]
+fn heavy_tail_routing_and_provenance_contracts() {
+    use numenomics_kernels::heavy_tail::{
+        heavy_tail_route, radial_doubling_is_tail, tail_geometry_is_laplace,
+    };
+
+    // radial_doubling_is_tail: boundary, lower-bound (s2 >= s1), and saturation checks
+    assert_eq!(radial_doubling_is_tail(0, 100, 1000), 0);
+    assert_eq!(radial_doubling_is_tail(100, 0, 1000), 0);
+    assert_eq!(radial_doubling_is_tail(100, 100, 0), 0);
+    assert_eq!(radial_doubling_is_tail(u32::MAX, 1, u32::MAX), 0);
+    assert_eq!(radial_doubling_is_tail(100, u32::MAX, u32::MAX), 0);
+    assert_eq!(radial_doubling_is_tail(u32::MAX - 1, u32::MAX - 1, 1000), 1);
+    assert_eq!(radial_doubling_is_tail(u32::MAX - 1, u32::MAX - 1, 999), 0);
+    assert_eq!(
+        radial_doubling_is_tail(u32::MAX - 1, u32::MAX - 1, u32::MAX),
+        1
+    );
+    // Decreasing radial score (s2 < s1) must be rejected (mode interference guard)
+    assert_eq!(radial_doubling_is_tail(1000, 500, 500), 0);
+    assert_eq!(radial_doubling_is_tail(1000, 999, 2000), 0);
+    assert_eq!(radial_doubling_is_tail(1000, 1000, 1000), 1);
+    assert_eq!(radial_doubling_is_tail(1000, 1500, 1500), 1);
+    assert_eq!(radial_doubling_is_tail(1000, 1501, 1500), 0);
+
+    // Exhaustive small grid + edge values for radial_doubling_is_tail
+    let vals = [0_u32, 1, 2, 5, 10, 1000, u32::MAX - 1, u32::MAX];
+    for s1 in vals {
+        for s2 in vals {
+            for r in vals {
+                let exact = s1 > 0
+                    && s2 >= s1
+                    && s1 < u32::MAX
+                    && s2 < u32::MAX
+                    && r > 0
+                    && u128::from(s2) * 1000 <= u128::from(s1) * u128::from(r);
+                assert_eq!(
+                    radial_doubling_is_tail(s1, s2, r),
+                    u32::from(exact),
+                    "s1={s1} s2={s2} r={r}"
+                );
+            }
+        }
+    }
+    // Antitone in s2 for s2 >= s1, non-saturated inputs
+    let max_s = if cfg!(miri) { 12 } else { 32 };
+    for s1 in 1..=max_s {
+        for r in [1_u32, 500, 1000, 1500, 2500] {
+            for s2 in s1..max_s {
+                assert!(
+                    radial_doubling_is_tail(s1, s2 + 1, r) <= radial_doubling_is_tail(s1, s2, r),
+                    "antitone violated: s1={s1} s2={s2} r={r}"
+                );
+            }
+        }
+    }
+
+    // heavy_tail_route: exhaustive edge grid
+    let route_vals = [0_u32, 1, 2, 5, u32::MAX];
+    for hits in route_vals {
+        for valid in route_vals {
+            for needed in route_vals {
+                for exhausted in [0_u32, 1, 2, u32::MAX] {
+                    let exact = exhausted == 0 && needed > 0 && hits <= valid && hits >= needed;
+                    assert_eq!(
+                        heavy_tail_route(hits, valid, needed, exhausted),
+                        u32::from(exact),
+                        "hits={hits} valid={valid} needed={needed} exhausted={exhausted}"
+                    );
+                }
+            }
+        }
+    }
+
+    // tail_geometry_is_laplace: strict binary provenance gate
+    for has_laplace in [0_u32, 1, 2, u32::MAX] {
+        for factor_valid in [0_u32, 1, 2, u32::MAX] {
+            let exact = has_laplace == 1 && factor_valid == 1;
+            assert_eq!(
+                tail_geometry_is_laplace(has_laplace, factor_valid),
+                u32::from(exact),
+                "has_laplace={has_laplace} factor_valid={factor_valid}"
+            );
+        }
+    }
+}
+
+#[test]
+fn heavy_tail_imh_rescue_thin_and_anneal_contracts() {
+    use numenomics_kernels::heavy_tail::{anneal_stage, frozen_thin, imh_admit, rescue_due};
+
+    // imh_admit: exhaustive edge grid
+    let imh_vals = [0_u32, 1, 5, 10, u32::MAX];
+    let thr_vals = [0_u32, 1, 250, 500, 1000, 1001, u32::MAX];
+    for accepts in imh_vals {
+        for trials in imh_vals {
+            for min_trials in [0_u32, 1, 5, u32::MAX] {
+                for thr_milli in thr_vals {
+                    for exhausted in [0_u32, 1, u32::MAX] {
+                        let exact = exhausted == 0
+                            && min_trials > 0
+                            && trials >= min_trials
+                            && accepts <= trials
+                            && thr_milli <= 1000
+                            && u128::from(accepts) * 1000
+                                >= u128::from(trials) * u128::from(thr_milli);
+                        assert_eq!(
+                            imh_admit(accepts, trials, min_trials, thr_milli, exhausted),
+                            u32::from(exact),
+                            "accepts={accepts} trials={trials} min={min_trials} thr={thr_milli} exh={exhausted}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // rescue_due: fixed-period schedule including period == 0 and u32::MAX
+    for step in [0_u32, 1, 2, 5, 10, u32::MAX - 1, u32::MAX] {
+        assert_eq!(rescue_due(step, 0), 0);
+        assert_eq!(rescue_due(step, 1), 1);
+        for period in [2_u32, 3, 5, 10, u32::MAX] {
+            assert_eq!(
+                rescue_due(step, period),
+                u32::from(step % period == 0),
+                "step={step} period={period}"
+            );
+        }
+    }
+
+    // frozen_thin: overflow-safe exact floor division against u128 reference
+    let thin_vals = [0_u32, 1, 2, 4, 16, 100, 65_535, u32::MAX];
+    for remaining in thin_vals {
+        for chains in [0_u32, 1, 2, 8, u32::MAX] {
+            for draws in [0_u32, 1, 2, 10, u32::MAX] {
+                for cost in [0_u32, 1, 2, 5, u32::MAX] {
+                    let denom = u128::from(chains) * u128::from(draws) * u128::from(cost);
+                    let expected = u128::from(remaining)
+                        .checked_div(denom)
+                        .map_or(0_u32, |q| u32::try_from(q).unwrap());
+                    let got = frozen_thin(remaining, chains, draws, cost);
+                    assert_eq!(
+                        got, expected,
+                        "rem={remaining} chains={chains} draws={draws} cost={cost}"
+                    );
+                    if got > 0 {
+                        assert!(u128::from(got) * denom <= u128::from(remaining));
+                        assert!((u128::from(got) + 1) * denom > u128::from(remaining));
+                    }
+                }
+            }
+        }
+    }
+
+    // anneal_stage: bounded, monotone, reaches m on final full interval, 0 on zero args
+    for step in [0_u32, 1, 10, u32::MAX] {
+        assert_eq!(anneal_stage(step, 0, 100), 0);
+        assert_eq!(anneal_stage(step, 10, 0), 0);
+        assert_eq!(anneal_stage(step, 0, 0), 0);
+    }
+    let stage_vals = [0_u32, 1, 2, 3, 4, 7, 8, 10, 25, 100, u32::MAX - 1, u32::MAX];
+    for t_int in [1_u32, 2, 3, 10, 25, u32::MAX] {
+        for t_max in stage_vals {
+            let m = (t_max / t_int).saturating_sub(1);
+            let mut prev = 0_u32;
+            for step in stage_vals {
+                let s = anneal_stage(step, t_int, t_max);
+                assert!(
+                    s <= m,
+                    "step={step} t_int={t_int} t_max={t_max} s={s} m={m}"
+                );
+                assert!(s >= prev, "not monotone: step={step} prev={prev} s={s}");
+                let expected = (step / t_int).min(m);
+                assert_eq!(s, expected);
+                prev = s;
+            }
+            // Reaches m on the final full interval when t_max >= t_int.
+            if t_max >= t_int {
+                assert_eq!(anneal_stage(m * t_int, t_int, t_max), m);
+            }
+        }
+    }
+}
