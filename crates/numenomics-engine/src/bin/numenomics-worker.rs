@@ -1676,6 +1676,10 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 default_v06.enable_compiled_density,
             ),
             enable_funnel: env_bool_override("NUMENOMICS_V06_BB_FUNNEL", default_v06.enable_funnel),
+            enable_symmetry: env_bool_override(
+                "NUMENOMICS_V06_SYMMETRY",
+                default_v06.enable_symmetry,
+            ),
             ..default_v06
         };
         let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {

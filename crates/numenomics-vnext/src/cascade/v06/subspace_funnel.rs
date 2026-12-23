@@ -901,19 +901,18 @@ impl Pairs {
             .map(|p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
             .collect();
         let is_child = |pair: &&Pair| {
-            let rem = left_over(pair, train);
-            let (other, _) = regression.fit_huber(&rem);
+            // The test that costs little comes first: most pairs fail it.
+            let before = spread_reduction_robust(&pair.log_scales(held_out), &phi);
+            if !(before.is_finite() && before >= FUNNEL_MIN_SPREAD_REDUCTION) {
+                return false;
+            }
+            let (other, _) = regression.fit_huber(&left_over(pair, train));
             let other: Vec<f64> = combination(&other, &held_out.x, held_out.n)
                 .into_iter()
                 .map(|p| bounded_with(p, 1.0, SUBSPACE_MAX_LOG_SCALE).0)
                 .collect();
-            let y_ho = pair.log_scales(held_out);
-            let sr_before = spread_reduction_robust(&y_ho, &phi);
-            let sr_after = spread_reduction_robust(&left_over(pair, held_out), &other);
-            sr_before.is_finite()
-                && sr_before >= FUNNEL_MIN_SPREAD_REDUCTION
-                && sr_after.is_finite()
-                && sr_after < FUNNEL_MIN_SPREAD_REDUCTION
+            let after = spread_reduction_robust(&left_over(pair, held_out), &other);
+            after.is_finite() && after < FUNNEL_MIN_SPREAD_REDUCTION
         };
         Some(self.ranked.iter().filter(is_child).collect())
     }

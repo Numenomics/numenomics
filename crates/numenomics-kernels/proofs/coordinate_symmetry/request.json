@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../src",
+    "crate_root": "coordinate_symmetry.rs",
+    "crate_name": "coordinate_symmetry",
+    "source_files": ["coordinate_symmetry.rs"]
+  },
+  "scope": { "kind": "selected_unit", "roots": ["symmetry_choice"] },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

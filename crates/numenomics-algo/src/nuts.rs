@@ -493,6 +493,20 @@ impl PairedMetricAdapter {
         &self.grad_hist[..self.hist_len]
     }
 
+    /// Replace all samples by their images under `map`, a signed permutation of the coordinates.
+    fn map_coordinates(&mut self, map: impl Fn(&[f64]) -> Vec<f64>) {
+        for moments in [&mut self.pos, &mut self.score] {
+            moments.mean = map(&moments.mean);
+            // Sums of squares have no sign.
+            moments.m2 = map(&moments.m2).iter().map(|v| v.abs()).collect();
+        }
+        self.last_pos = map(&self.last_pos);
+        let positions = self.pos_hist[..self.hist_len].iter_mut();
+        for x in positions.chain(&mut self.grad_hist[..self.hist_len]) {
+            *x = map(x);
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.pos.n
     }
@@ -7510,6 +7524,15 @@ impl PooledChainState {
         self.window_lps.clear();
         self.window_disp_sq = 0.0;
         self.window_moves = 0;
+    }
+
+    /// Move the chain and what its adapter has seen by `map`, a signed permutation of the
+    /// coordinates that preserves the target. Positions and gradients transform alike under such a map, and
+    /// `lp` does not change. For use during warmup.
+    pub fn map_coordinates(&mut self, map: impl Fn(&[f64]) -> Vec<f64>) {
+        self.theta = map(&self.theta);
+        self.grad = map(&self.grad);
+        self.adapter.map_coordinates(map);
     }
 
     /// Softly recenter step size and dual-averaging state around `new_eps` with zero oracle
