@@ -497,7 +497,12 @@ pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
         UnOp::Cos => -va.sin(),
         UnOp::Ln1p => (1.0 + va).recip(),
         UnOp::Expm1 => vi + 1.0,
-        UnOp::Sigmoid => vi * (1.0 - vi),
+        UnOp::Sigmoid => {
+            // Exact for all `va`: avoids catastrophic cancellation in `1 - vi` when `va >> 1`.
+            let e = (-va.abs()).exp();
+            let s = (1.0 + e).recip();
+            e * s * s
+        }
         UnOp::Softplus => {
             if va >= 0.0 {
                 (1.0 + (-va).exp()).recip()
@@ -1131,5 +1136,20 @@ mod tests {
         let mut t3 = LocalTape::new();
         let r3 = t3.push_expr(&e3);
         assert!(t3.affine(r3, &wi).is_none());
+    }
+
+    #[test]
+    fn sigmoid_derivative_avoids_cancellation_for_large_inputs() {
+        for x in [-40.0, -20.0, 0.0, 20.0, 40.0] {
+            let v = apply_un(UnOp::Sigmoid, &x);
+            let d = un_derivative(UnOp::Sigmoid, x, v);
+            let e = (-x.abs()).exp();
+            let want = e / ((1.0 + e) * (1.0 + e));
+            assert!(
+                (d - want).abs() <= 2e-15 * want,
+                "x={x}: got {d:e} want {want:e}"
+            );
+            assert!(d > 0.0, "x={x}: derivative underflowed to zero");
+        }
     }
 }
