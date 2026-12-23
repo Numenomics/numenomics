@@ -838,7 +838,7 @@ impl DensityBuilder {
             let mut expanded = false;
             for &(id, k) in &row.terms {
                 match self.program.output_of(id) {
-                    Some((ArrayMap::ConstMatVec(m), args, i)) if m.cols < n => {
+                    Some((ArrayMap::ConstMatMul { m, c: 1 }, args, i)) if m.cols < n => {
                         seeds.extend(args.iter().zip(m.row(i)).map(|(&a, x)| (a, k * x)));
                         expanded = true;
                     }

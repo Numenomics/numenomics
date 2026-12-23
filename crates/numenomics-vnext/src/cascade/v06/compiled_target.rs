@@ -8,20 +8,25 @@
 //!
 //! **The audit alone releases draws, and it makes no exceptions:** every audited draw must be
 //! [confirmed](CompiledTarget::confirm). `numenomics_kernels::v06_density_gate` holds that rule
-//! and the evaluation budget around it, with proofs. The verdict on one point is floating-point
-//! code and only tested. An error far from all audited draws goes unnoticed, as would any region
-//! the sampler misses.
+//! and the evaluation budget around it, with Anneal MIR proofs. The statistical and numerical
+//! error bounds behind the per-draw policy (`compiled_tv`, `compiled_kl`, `compiled_hellinger`,
+//! `local_discrepancy`, `conditional_shift_bound`, `richardson_error`, `arbitration_sound`) are
+//! formalized in `pudding` (`Cascade.Certificates.CompiledDensityAuditV071`). A finite
+//! deterministic audit cannot rule out a smooth discrepancy supported strictly outside its
+//! evaluated points; it detects evidence against the global `|delta| <= LP_TOL` contract.
 //!
-//! Certification merely saves the cost of sampling a wrong density. There a mismatch is excused
-//! if [rounding explains it](CompiledTarget::rounding_explains), because random points are often
-//! worse conditioned than draws.
+//! Certification merely saves the cost of sampling a wrong density. There a value mismatch or
+//! boundary rejection is excused if [rounding explains it](CompiledTarget::rounding_explains),
+//! because random points are often worse conditioned than draws.
 //!
-//! The oracle's gradient can be wrong while its log-density is right. (Stan's adjoint of
-//! `eigenvectors_sym` is, for repeated eigenvalues.) So where only the gradients differ, finite
-//! differences of both log-densities decide which gradient to believe. That is good enough for a
-//! sampler that accepts its proposals by the log-density. It is not where coordinates were
-//! integrated out, because their conditional means and variances come from gradients. Such draws
-//! need the oracle's gradient to agree, in units of the posterior's spread.
+//! The oracle's gradient can disagree with its own log-density (e.g. Stan's adjoint of
+//! `eigenvectors_sym` for repeated eigenvalues, or Stan Math's `bernoulli_logit_lpmf` truncating
+//! partials at `|ntheta| > 20`). Rather than comparing gradients against an arbitrary relative
+//! threshold, uncollapsed draws screen the linearized log-density discrepancy over posterior
+//! displacements against the single accuracy contract `LP_TOL`, and escalate only when that
+//! budget is exceeded to nested Richardson directional arbitration in a one-nat local trust
+//! region plus direct checks at the extremizing observed draws. Collapsed draws enforce the
+//! posterior-scale gradient bound `sum_i |e_i| sd_i <= LP_TOL` with no FD override.
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -40,25 +45,120 @@ const PROBE_SCALES: [f64; 8] = [0.1, 0.1, 0.3, 0.3, 1.0, 1.0, 2.0, 2.0];
 const MIN_PROBES: usize = 4;
 /// Audited draws per chain, or all draws of a shorter chain.
 const AUDITS_PER_CHAIN: u64 = 16;
-/// Largest accepted difference between the log-densities, up to one additive constant. It
-/// bounds the relative error of the sampled density, whatever the size of the log-density.
+/// Explicit log-density accuracy contract `eps`: a global bound `|delta| <= eps` implies
+/// `TV(P_O, P_C) <= tanh(eps / 2) ≈ 5e-5`, `KL <= eps^2 / 2`, and `H^2 <= 1 - sech(eps / 2)`.
 const LP_TOL: f64 = 1e-4;
-/// Largest accepted difference between the gradients, relative to the largest entry.
-const GRAD_TOL: f64 = 1e-8;
 /// Oracle calls that locate the edge of its support, to one part in `2^EDGE_CALLS`.
 const EDGE_CALLS: usize = 8;
-/// Oracle calls of one [`CompiledTarget::scan`].
+/// Maximum oracle calls of one directional arbitration or certification noise scan.
 const SCAN_CALLS: usize = 8;
-/// Distance between its points, relative to the direction vector.
+/// Distance between certification value-noise scan points, relative to the probe vector.
 const SCAN_STEP: f64 = 0.01;
-/// A difference below this multiple of its erratic part may be rounding.
+/// A certification value mismatch below this multiple of its erratic part may be rounding.
 const NOISE_FACTOR: f64 = 10.0;
-/// Largest accepted error of a finite difference, relative to the largest gradient entry, and
-/// relative to the difference between the two gradients.
-const SLOPE_TOL: (f64, f64) = (1e-4, 1e-2);
+/// Machine unit roundoff `u = 2^-53` for IEEE-754 `f64`.
+const UNIT_ROUNDOFF: f64 = 0.5 * f64::EPSILON;
 
 thread_local! {
     static SCRATCH: RefCell<DensityScratch> = RefCell::default();
+}
+
+/// Root-mean-square scale of the probe design `S_0 = (1/8 sum_k s_k^2) I`.
+fn probe_ref_sd() -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let second_moment: f64 =
+        PROBE_SCALES.iter().map(|&s| s * s).sum::<f64>() / PROBE_SCALES.len() as f64;
+    second_moment.sqrt()
+}
+
+/// Empirical geometry of returned draws used to express gradient discrepancies in units of
+/// log-density change (`LP_TOL`).
+pub(crate) struct AuditGeometry<'a> {
+    chains: &'a [Vec<Vec<f64>>],
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+    sd: Vec<f64>,
+    collapsed: bool,
+}
+
+impl<'a> AuditGeometry<'a> {
+    #[allow(clippy::cast_precision_loss)]
+    fn from_chains(chains: &'a [Vec<Vec<f64>>], collapsed: bool) -> Self {
+        let draws = || chains.iter().flatten();
+        let d = draws().next().map_or(0, Vec::len);
+        let n = draws().count() as f64;
+        let mut lo = vec![f64::INFINITY; d];
+        let mut hi = vec![f64::NEG_INFINITY; d];
+        let mut sum = vec![0.0; d];
+        for x in draws() {
+            for (((l, h), s), &xi) in lo.iter_mut().zip(&mut hi).zip(&mut sum).zip(x) {
+                *l = l.min(xi);
+                *h = h.max(xi);
+                *s += xi;
+            }
+        }
+        let mean: Vec<f64> = sum.into_iter().map(|s| s / n).collect();
+        let mut variance = vec![0.0; d];
+        for x in draws() {
+            for ((v, &m), &xi) in variance.iter_mut().zip(&mean).zip(x) {
+                *v += (xi - m).powi(2);
+            }
+        }
+        let sd: Vec<f64> = variance
+            .into_iter()
+            .zip(&lo)
+            .zip(&hi)
+            .map(|((v, &l), &h)| if h <= l { 0.0 } else { (v / n).sqrt() })
+            .collect();
+        Self {
+            chains,
+            lo,
+            hi,
+            sd,
+            collapsed,
+        }
+    }
+
+    /// Cheap coordinate-box upper bound on `max_j |e . (x_j - x)|`.
+    fn box_bound(&self, x: &[f64], e: &[f64]) -> f64 {
+        e.iter()
+            .zip(x)
+            .zip(&self.lo)
+            .zip(&self.hi)
+            .map(|(((&ei, &xi), &li), &hi)| ei.abs() * (xi - li).max(hi - xi).max(0.0))
+            .sum()
+    }
+
+    /// Exact `B_x = max_j |e . (x_j - x)|` and the two extremizing observed draws `[min, max]`.
+    fn observed_extrema(&self, x: &[f64], e: &[f64]) -> (f64, [Option<&'a [f64]>; 2]) {
+        let (mut min_val, mut max_val) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_draw, mut max_draw) = (None, None);
+        for y in self.chains.iter().flatten() {
+            let proj: f64 = e
+                .iter()
+                .zip(y)
+                .zip(x)
+                .map(|((&ei, &yi), &xi)| ei * (yi - xi))
+                .sum();
+            if !proj.is_finite() {
+                return (f64::INFINITY, [None, None]);
+            }
+            if proj < min_val {
+                min_val = proj;
+                min_draw = Some(y.as_slice());
+            }
+            if proj > max_val {
+                max_val = proj;
+                max_draw = Some(y.as_slice());
+            }
+        }
+        let bx = if min_draw.is_some() {
+            min_val.abs().max(max_val.abs())
+        } else {
+            0.0
+        };
+        (bx, [min_draw, max_draw])
+    }
 }
 
 /// A target that evaluates the compiled density, shifted to the oracle's additive constant.
@@ -164,7 +264,7 @@ impl<'a> CompiledTarget<'a> {
         chains: &[Vec<Vec<f64>>],
         collapsed: bool,
     ) -> Result<(), String> {
-        let sd = collapsed.then(|| standard_deviations(chains));
+        let geom = AuditGeometry::from_chains(chains, collapsed);
         let mut draws = chains.iter().flat_map(|chain| {
             let len = chain.len() as u64;
             let n = len.min(AUDITS_PER_CHAIN);
@@ -174,7 +274,7 @@ impl<'a> CompiledTarget<'a> {
         let (mut compared, mut confirmed) = (0, 0);
         let mismatch = draws.find_map(|x| {
             let pair = self.evaluate(x);
-            let result = self.confirm(x, &pair, sd.as_deref());
+            let result = self.confirm(x, &pair, Some(&geom));
             compared += 1;
             confirmed += u64::from(result.is_ok());
             result.err()
@@ -197,13 +297,24 @@ impl<'a> CompiledTarget<'a> {
         }
     }
 
-    /// The log-densities agree at `x`, and the compiled gradient is right.
+    fn evaluate_values(&mut self, x: &[f64]) -> (f64, f64) {
+        self.checks += 1;
+        self.check_evals += 2;
+        (self.oracle.log_density(x), self.log_density(x))
+    }
+
+    /// Confirm that the log-densities agree at `x` within `LP_TOL` and that any gradient
+    /// discrepancy either fits inside the posterior log-density budget or is resolved by
+    /// directional Richardson arbitration.
     ///
-    /// `sd` are the standard deviations of the draws if these depend on the gradient itself. An
-    /// error `e` of the gradient then moves a conditional mean by at most `sum_i |e_i| sd_i`
-    /// conditional standard deviations, in whatever linear coordinates the collapse works: that
-    /// sum bounds the standard deviation of `e . x`, and conditioning only lowers it.
-    fn confirm(&mut self, x: &[f64], pair: &Pair, sd: Option<&[f64]>) -> Result<(), String> {
+    /// For collapsed draws (`geom.collapsed == true`), enforces `sum_i |e_i| sd_i <= LP_TOL`
+    /// with no finite-difference override and rejects unresolved zero-spread coordinates.
+    fn confirm(
+        &mut self,
+        x: &[f64],
+        pair: &Pair,
+        geom: Option<&AuditGeometry<'_>>,
+    ) -> Result<(), String> {
         let mismatch = |what: &str, diff: f64| {
             Err(format!(
                 "{what} differs by {diff:e} from the oracle's, at log-density {}",
@@ -213,30 +324,209 @@ impl<'a> CompiledTarget<'a> {
         if !pair.same_value() {
             return mismatch("log-density", pair.lp_diff());
         }
-        let grad_diff = max_abs(pair.grad_diffs());
-        let agrees = within(grad_diff, GRAD_TOL * pair.grad_scale());
-        if let Some(sd) = sd {
-            let shift = pair.grad_diffs().zip(sd).map(|(e, sd)| e.abs() * sd).sum();
-            return if agrees && within(shift, LP_TOL) {
+        if !pair.oracle_grad.iter().all(|g| g.is_finite())
+            || !pair.compiled_grad.iter().all(|g| g.is_finite())
+        {
+            return mismatch("gradient", max_abs(pair.grad_diffs()));
+        }
+        let e: Vec<f64> = pair.grad_diffs().collect();
+        let grad_diff = max_abs(e.iter().copied());
+
+        if let Some(geom) = geom
+            && geom.collapsed
+        {
+            let unresolved = e
+                .iter()
+                .zip(&geom.sd)
+                .any(|(&ei, &s)| ei != 0.0 && !(s > 0.0 && s.is_finite()));
+            let shift: f64 = e.iter().zip(&geom.sd).map(|(&ei, &s)| ei.abs() * s).sum();
+            return if !unresolved && within(shift, LP_TOL) {
                 Ok(())
             } else {
                 mismatch("gradient", grad_diff)
             };
         }
-        if agrees {
+
+        let delta_abs = pair.lp_diff().abs();
+        let b_ref = probe_ref_sd() * scaled_norm(&e);
+        if let Some(geom) = geom {
+            // Fast O(d) bounding-box screen before scanning all draws.
+            let b_box = geom.box_bound(x, &e);
+            if within(delta_abs + b_box.max(b_ref), LP_TOL) {
+                return Ok(());
+            }
+            let (b_x, extrema) = geom.observed_extrema(x, &e);
+            if within(delta_abs + b_x.max(b_ref), LP_TOL) {
+                return Ok(());
+            }
+            return self.arbitrate_gradient(x, pair, &e, extrema).map_err(|()| {
+                format!(
+                    "gradient differs by {grad_diff:e} from the oracle's, at log-density {}",
+                    pair.oracle_lp
+                )
+            });
+        }
+
+        if within(delta_abs + b_ref, LP_TOL) {
             return Ok(());
         }
-        // The compiled gradient fits the compiled values, and those fit the oracle's.
-        let scan = self.scan_disagreement(x, pair);
-        if scan.compiled_grad_fits && within(scan.slope.abs(), scan.tol) {
-            self.overruled += 1;
-            return Ok(());
-        }
-        mismatch("gradient", grad_diff)
+        self.arbitrate_gradient(x, pair, &e, [None, None])
+            .map_err(|()| {
+                format!(
+                    "gradient differs by {grad_diff:e} from the oracle's, at log-density {}",
+                    pair.oracle_lp
+                )
+            })
     }
 
-    /// Whether the unconfirmed point `x` says nothing about the lift. A wrong lift differs from
-    /// the oracle by a smooth function, rounding by erratic amounts.
+    /// Resolve a gradient disagreement using at most `SCAN_CALLS` (8) paired oracle evaluations:
+    /// up to 2 direct value checks at the extremizing observed draws plus 3 nested symmetric
+    /// Richardson pairs along the one-nat trust-region vector `w = v / max(1, |g_C . v|)`.
+    /// When fewer than 2 distinct extremizing draws are available (certification or singleton
+    /// audit), spends the spare 2 calls on one outer symmetric value-agreement pair.
+    #[allow(clippy::cast_precision_loss)]
+    fn arbitrate_gradient(
+        &mut self,
+        x: &[f64],
+        pair: &Pair,
+        e: &[f64],
+        extrema: [Option<&[f64]>; 2],
+    ) -> Result<(), ()> {
+        let Some((_norm, v)) = scaled_unit_direction(e) else {
+            return Err(());
+        };
+        let claimed_c_v: f64 = pair
+            .compiled_grad
+            .iter()
+            .zip(&v)
+            .map(|(&g, &vi)| g * vi)
+            .sum();
+        let claimed_o_v: f64 = pair
+            .oracle_grad
+            .iter()
+            .zip(&v)
+            .map(|(&g, &vi)| g * vi)
+            .sum();
+        if !claimed_c_v.is_finite() || !claimed_o_v.is_finite() {
+            return Err(());
+        }
+
+        // Direct posterior-scale value checks at the extremizing observed draws.
+        let mut distinct_extrema: Vec<&[f64]> = Vec::with_capacity(2);
+        for y in extrema.into_iter().flatten() {
+            if y != x && !distinct_extrema.contains(&y) {
+                distinct_extrema.push(y);
+            }
+        }
+        for y in &distinct_extrema {
+            let (olp, clp) = self.evaluate_values(y);
+            if !within((olp - clp).abs(), LP_TOL) {
+                return Err(());
+            }
+        }
+
+        // One-nat local trust-region scaling along `v`.
+        let scale = 1.0_f64.max(claimed_c_v.abs());
+        let w: Vec<f64> = v.iter().map(|&vi| vi / scale).collect();
+        let claimed_c = claimed_c_v / scale;
+        let claimed_o = claimed_o_v / scale;
+
+        // Optimal step minimizing `M_5 (h/2)^4 / 288 + 3 eta / (h/2)` at 1-nat nominal `M_5 = 1`.
+        let eta_c = UNIT_ROUNDOFF * 1.0_f64.max(pair.compiled_lp.abs());
+        let eta_o = UNIT_ROUNDOFF * 1.0_f64.max(pair.oracle_lp.abs());
+        let eta = eta_c.max(eta_o);
+        let eta_delta = eta_c + eta_o;
+        let h = (6912.0 * eta).powf(0.2).min(1.0);
+        if !(h > 0.0 && h.is_finite()) {
+            return Err(());
+        }
+
+        // If no distinct extremizing draws were checked, spend the remaining 2 calls on an outer
+        // symmetric value check at `min(1, 2h)` so certification / singleton audits also test
+        // paired value agreement beyond the Richardson stencil.
+        if distinct_extrema.is_empty() {
+            let outer = (2.0 * h).min(1.0);
+            for sign in [1.0, -1.0] {
+                let y: Vec<f64> = x
+                    .iter()
+                    .zip(&w)
+                    .map(|(&xi, &wi)| xi + sign * outer * wi)
+                    .collect();
+                if y == x || !y.iter().all(|v| v.is_finite()) {
+                    return Err(());
+                }
+                let (olp, clp) = self.evaluate_values(&y);
+                if !within((olp - clp).abs(), LP_TOL) {
+                    return Err(());
+                }
+            }
+        }
+
+        // Three nested symmetric pairs: `h`, `h/2`, `h/4` (6 calls).
+        let radii = [h, 0.5 * h, 0.25 * h];
+        let mut d_c = [0.0; 3];
+        let mut d_delta = [0.0; 3];
+        let mut node_err_c = [0.0; 3];
+        let mut node_err_d = [0.0; 3];
+        for (k, &r) in radii.iter().enumerate() {
+            let y_plus: Vec<f64> = x.iter().zip(&w).map(|(&xi, &wi)| xi + r * wi).collect();
+            let y_minus: Vec<f64> = x.iter().zip(&w).map(|(&xi, &wi)| xi - r * wi).collect();
+            if y_plus == x
+                || y_minus == x
+                || !y_plus.iter().all(|v| v.is_finite())
+                || !y_minus.iter().all(|v| v.is_finite())
+            {
+                return Err(());
+            }
+            let (olp_p, clp_p) = self.evaluate_values(&y_plus);
+            let (olp_m, clp_m) = self.evaluate_values(&y_minus);
+            let dp = olp_p - clp_p;
+            let dm = olp_m - clp_m;
+            if !within(dp.abs(), LP_TOL) || !within(dm.abs(), LP_TOL) {
+                return Err(());
+            }
+            d_c[k] = (clp_p - clp_m) / (2.0 * r);
+            d_delta[k] = (dp - dm) / (2.0 * r);
+            let mut err_c = 0.0;
+            let mut err_d = 0.0;
+            for i in 0..x.len() {
+                let pos_err =
+                    ((y_plus[i] - x[i]) - r * w[i]).abs() + ((x[i] - y_minus[i]) - r * w[i]).abs();
+                err_c += pos_err * pair.compiled_grad[i].abs();
+                err_d += pos_err * e[i].abs();
+            }
+            node_err_c[k] = err_c / (2.0 * r);
+            node_err_d[k] = err_d / (2.0 * r);
+        }
+
+        let r_c_coarse = (4.0 * d_c[1] - d_c[0]) / 3.0;
+        let r_c_fine = (4.0 * d_c[2] - d_c[1]) / 3.0;
+        let r_d_coarse = (4.0 * d_delta[1] - d_delta[0]) / 3.0;
+        let r_d_fine = (4.0 * d_delta[2] - d_delta[1]) / 3.0;
+
+        let u_c = (r_c_fine - r_c_coarse).abs() / 15.0
+            + 3.0 * eta_c / (0.5 * h)
+            + (4.0 * node_err_c[2] + node_err_c[1]) / 3.0
+            + (x.len() as f64) * UNIT_ROUNDOFF * claimed_c.abs();
+        let u_d = (r_d_fine - r_d_coarse).abs() / 15.0
+            + 3.0 * eta_delta / (0.5 * h)
+            + (4.0 * node_err_d[2] + node_err_d[1]) / 3.0;
+
+        let rem_budget = LP_TOL - pair.lp_diff().abs();
+        let delta_ok = within(r_d_fine.abs() + u_d, rem_budget);
+        let force_ok = within((r_c_fine - claimed_c).abs() + u_c, LP_TOL);
+        if delta_ok && force_ok {
+            if (r_c_fine - claimed_o).abs() > u_c + u_d + LP_TOL {
+                self.overruled += 1;
+            }
+            return Ok(());
+        }
+        Err(())
+    }
+
+    /// Whether the unconfirmed certification probe `x` says nothing about the lift. A wrong lift
+    /// differs from the oracle by a smooth function, rounding by erratic amounts. A failed
+    /// compiled-force check is never excused as oracle noise.
     fn rounding_explains(&mut self, x: &[f64], pair: &Pair) -> bool {
         if !pair.oracle_lp.is_finite() && !pair.compiled_lp.is_finite() {
             return true;
@@ -245,28 +535,10 @@ impl<'a> CompiledTarget<'a> {
             return self.fails_by_rounding(x);
         }
         if !pair.same_value() {
-            let scan = self.scan(x, x, pair);
-            return within(pair.lp_diff().abs(), NOISE_FACTOR * scan.erratic);
+            let erratic = self.value_noise_scan(x, pair);
+            return within(pair.lp_diff().abs(), NOISE_FACTOR * erratic);
         }
-        let scan = self.scan_disagreement(x, pair);
-        scan.compiled_grad_fits && within(scan.slope.abs(), NOISE_FACTOR * scan.erratic / SCAN_STEP)
-    }
-
-    /// Scan in the direction in which the gradients differ; across it they agree.
-    fn scan_disagreement(&mut self, x: &[f64], pair: &Pair) -> GradScan {
-        let norm = pair.grad_diffs().map(|g| g * g).sum::<f64>().sqrt();
-        let v: Vec<f64> = pair.grad_diffs().map(|g| g / norm).collect();
-        let claimed: f64 = pair.compiled_grad.iter().zip(&v).map(|(g, v)| g * v).sum();
-        let scan = self.scan(x, &v, pair);
-        let tol = (SLOPE_TOL.0 * pair.grad_scale()).min(SLOPE_TOL.1 * norm);
-        GradScan {
-            slope: scan.slope,
-            erratic: scan.erratic,
-            // Without a direction the scan says nothing.
-            compiled_grad_fits: norm.is_normal()
-                && within((scan.compiled_slope - claimed).abs(), tol),
-            tol,
-        }
+        false
     }
 
     /// Whether the oracle, which rejects `x`, does so for lack of precision: walking from the
@@ -288,31 +560,23 @@ impl<'a> CompiledTarget<'a> {
         // Not so close that the scan crosses the edge.
         let x = at(0.95 * inside);
         let pair = self.evaluate(&x);
-        let scan = self.scan(&x, &x, &pair);
-        !pair.same_value() && within(pair.lp_diff().abs(), NOISE_FACTOR * scan.erratic)
+        let erratic = self.value_noise_scan(&x, &pair);
+        !pair.same_value() && within(pair.lp_diff().abs(), NOISE_FACTOR * erratic)
     }
 
-    /// Evaluate both log-densities on a grid through `x` along `v`; `pair` holds them at `x`.
-    fn scan(&mut self, x: &[f64], v: &[f64], pair: &Pair) -> Scan {
+    /// Estimate the erratic (fourth-difference) part of `oracle_lp - compiled_lp` along `x`,
+    /// used only during certification to distinguish rounding noise from a smooth mismatch.
+    fn value_noise_scan(&mut self, x: &[f64], pair: &Pair) -> f64 {
         const HALF: usize = SCAN_CALLS / 2;
         self.checks += SCAN_CALLS as u64;
         self.check_evals += 2 * SCAN_CALLS as u64;
         let mut diff = [pair.lp_diff(); SCAN_CALLS + 1];
-        let mut compiled = [pair.compiled_lp; SCAN_CALLS + 1];
         for k in (0..=SCAN_CALLS).filter(|k| *k != HALF) {
             #[allow(clippy::cast_precision_loss)]
             let t = (k as f64 - HALF as f64) * SCAN_STEP;
-            let y: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + t * v).collect();
-            compiled[k] = self.log_density(&y);
-            diff[k] = self.oracle.log_density(&y) - compiled[k];
+            let y: Vec<f64> = x.iter().map(|&xi| xi + t * xi).collect();
+            diff[k] = self.oracle.log_density(&y) - self.log_density(&y);
         }
-        // Central difference of order eight.
-        let slope = |f: &[f64]| -> f64 {
-            let weights = [4.0 / 5.0, -1.0 / 5.0, 4.0 / 105.0, -1.0 / 280.0];
-            let terms = weights.iter().zip(1..);
-            let terms = terms.map(|(w, k)| w * (f[HALF + k] - f[HALF - k]));
-            terms.sum::<f64>() / SCAN_STEP
-        };
         // Fourth differences cancel what is smooth and amplify independent errors, by the
         // factor sqrt(1 + 16 + 36 + 16 + 1).
         let fourth = diff.windows(5).map(|d| {
@@ -321,31 +585,8 @@ impl<'a> CompiledTarget<'a> {
         });
         #[allow(clippy::cast_precision_loss)]
         let n = (SCAN_CALLS - 3) as f64;
-        Scan {
-            slope: slope(&diff),
-            compiled_slope: slope(&compiled),
-            erratic: (fourth.sum::<f64>() / n).sqrt(),
-        }
+        (fourth.sum::<f64>() / n).sqrt()
     }
-}
-
-/// Finite differences along a line.
-struct Scan {
-    /// Slope of the oracle's log-density minus the compiled one.
-    slope: f64,
-    /// Standard deviation of the erratic part of the same difference.
-    erratic: f64,
-    compiled_slope: f64,
-}
-
-/// A [`Scan`] along the difference between the gradients.
-struct GradScan {
-    slope: f64,
-    erratic: f64,
-    /// The compiled gradient agrees with finite differences of the compiled log-density.
-    compiled_grad_fits: bool,
-    /// Largest accepted error of a slope.
-    tol: f64,
 }
 
 /// Both evaluations at one point.
@@ -369,28 +610,33 @@ impl Pair {
         let grads = self.oracle_grad.iter().zip(&self.compiled_grad);
         grads.map(|(a, b)| a - b)
     }
-
-    fn grad_scale(&self) -> f64 {
-        1.0 + max_abs(self.oracle_grad.iter().copied())
-    }
 }
 
-/// Standard deviation of every coordinate over the draws of all chains.
-#[allow(clippy::cast_precision_loss)]
-fn standard_deviations(chains: &[Vec<Vec<f64>>]) -> Vec<f64> {
-    let draws = || chains.iter().flatten();
-    let n = draws().count() as f64;
-    let mut mean = vec![0.0; draws().next().map_or(0, Vec::len)];
-    let mut variance = mean.clone();
-    for x in draws() {
-        mean.iter_mut().zip(x).for_each(|(m, x)| *m += x / n);
+/// Scaled Euclidean norm avoiding intermediate overflow/underflow; returns `NaN` or `inf` if any
+/// entry is non-finite.
+fn scaled_norm(xs: &[f64]) -> f64 {
+    let top = max_abs(xs.iter().copied());
+    if !top.is_finite() || top == 0.0 {
+        return top;
     }
-    for x in draws() {
-        for ((v, m), x) in variance.iter_mut().zip(&mean).zip(x) {
-            *v += (x - m).powi(2) / n;
-        }
+    let sum_sq: f64 = xs.iter().map(|&x| (x / top).powi(2)).sum();
+    top * sum_sq.sqrt()
+}
+
+/// Scaled norm and unit direction `xs / ||xs||_2`; `None` if zero, subnormal, or non-finite.
+fn scaled_unit_direction(xs: &[f64]) -> Option<(f64, Vec<f64>)> {
+    let top = max_abs(xs.iter().copied());
+    if !top.is_normal() {
+        return None;
     }
-    variance.into_iter().map(f64::sqrt).collect()
+    let scaled: Vec<f64> = xs.iter().map(|&x| x / top).collect();
+    let unit_norm = scaled.iter().map(|&s| s * s).sum::<f64>().sqrt();
+    let full_norm = top * unit_norm;
+    if !(unit_norm.is_normal() && full_norm.is_normal()) {
+        return None;
+    }
+    let dir = scaled.into_iter().map(|s| s / unit_norm).collect();
+    Some((full_norm, dir))
 }
 
 /// `diff <= bound` for finite numbers; NaN and infinities never pass.
@@ -768,5 +1014,84 @@ mod tests {
         #[allow(clippy::cast_precision_loss)]
         let mean = xs().sum::<f64>() / xs().count() as f64;
         assert!(out.abstained || mean < 7.2, "{mean}");
+    }
+
+    #[test]
+    fn sub_micro_oracle_gradient_truncation_does_not_discard_exact_lift() {
+        // Mirrors Stan Math's `bernoulli_logit_lpmf` `cutoff = 20.0` partial truncation (~2e-7).
+        let truncated = Oracle {
+            grad_error: 3e-7,
+            ..oracle(0.0, 0.0)
+        };
+        let (out, mean, calls) = run_on(truncated, 0);
+        assert!(out.diagnostics.compiled_density_active, "{out:?}");
+        assert_eq!(calls, CALLS);
+        assert!((mean - 8.0).abs() < 0.2, "{mean}");
+    }
+
+    #[test]
+    fn collapsed_rejects_unresolved_zero_spread_coordinate() {
+        let truncated = Oracle {
+            grad_error: 1e-6,
+            ..oracle(0.0, 0.0)
+        };
+        let (mut compiled, result) = certified(&truncated);
+        assert_eq!(result, Ok(()));
+        // Constant chain has zero spread on coordinate 0 while `e[0] != 0`.
+        let draws = vec![vec![vec![8.0, 0.1, 0.2, 0.3]; 10]];
+        assert!(compiled.audit(&draws, true).is_err());
+    }
+
+    #[test]
+    fn steep_gradient_arbitration_uses_one_nat_trust_region() {
+        // Steep curvature (gradient ~ 1e6) with a 5e-4 oracle gradient error exceeding the
+        // posterior budget: fixed `h = 0.01` would step ~1e4 nats, whereas 1-nat trust-region
+        // Richardson arbitration confirms the exact compiled lift cleanly.
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", VarType::Continuous, &[2], false).unwrap();
+        g.add_factor(
+            "x0",
+            FactorKind::Normal,
+            &[g.var(x, 0), Expr::c(0.0), Expr::c(1e-3)],
+        )
+        .unwrap();
+        g.add_factor(
+            "x1",
+            FactorKind::Normal,
+            &[g.var(x, 1), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+        let g_eval = g.clone();
+        let grad = move |pt: &[f64], out: &mut [f64]| {
+            let lp = g_eval.eval_log_density_grad(pt, out).unwrap();
+            out[0] += 5e-4;
+            lp
+        };
+        let value = grad.clone();
+        let target = FnTarget::new(2, move |pt: &[f64]| value(pt, &mut [0.0; 2]), grad);
+        let density = CompiledDensity::compile(&g).unwrap();
+        let mut compiled = CompiledTarget::new(&target, density);
+        let draws = vec![vec![vec![1.0, 0.0], vec![1.0 + 1e-3, 0.2]]];
+        assert_eq!(compiled.audit(&draws, false), Ok(()));
+    }
+
+    #[test]
+    fn extremizing_observed_draw_exposes_discrepancy_hidden_locally() {
+        // Exact at `x_0 = 0.0` (with an oracle gradient perturbation triggering arbitration),
+        // wrong only at another returned draw `x_0 = 8.0` that is the extremizing draw in `B_x`.
+        let oracle = Oracle {
+            grad_error: 0.5,
+            ..oracle(50.0, 7.0)
+        };
+        let (mut compiled, result) = certified(&oracle);
+        assert_eq!(result, Ok(()));
+        // Only index 0 (`x_0 = 0.0`) is audited first; index 1 (`x_0 = 8.0`) is caught by the
+        // extremizing-draw check during arbitration at index 0.
+        let draws = vec![vec![
+            vec![0.0, 0.1, 0.2, 0.3],
+            vec![8.0, 0.1, 0.2, 0.3],
+            vec![0.1, 0.1, 0.2, 0.3],
+        ]];
+        assert!(compiled.audit(&draws, false).is_err());
     }
 }

@@ -269,12 +269,12 @@ impl Exec {
         if r * k * c < MIN_PRODUCT || sparse || active == [false, false] {
             return Ok(None);
         }
-        let data = if c == 1 && !active[0] {
-            let x = ConstMatrix::new(r, k, a.consts()?);
-            self.call(ArrayMap::ConstMatVec(x), &b.data)?
-        } else {
+        let data = if active[0] {
             let args = [&a.data[..], &b.data].concat();
             self.call(ArrayMap::MatMul { r, k, c, active }, &args)?
+        } else {
+            let x = ConstMatrix::new(r, k, a.consts()?);
+            self.call(ArrayMap::ConstMatMul { m: x, c }, &b.data)?
         };
         let (kind, shape) = match (a.kind, b.kind) {
             (Kind::Matrix, Kind::Matrix) => (Kind::Matrix, vec![r, c]),

@@ -63,8 +63,8 @@ pub(crate) enum ArrayMap {
         c: usize,
         active: [bool; 2],
     },
-    /// `X v` for a constant `X`.
-    ConstMatVec(ConstMatrix),
+    /// `X B` for a constant `X` (`r x k`) and active `B` (`k x c`, `c = 1` for matrix-vector).
+    ConstMatMul { m: ConstMatrix, c: usize },
     /// `x_1..x_n` with `x_t = a_t + b x_(t-1)`; arguments `x_0, b, a_1..a_n`.
     Recurrence { n: usize },
     /// States at the output times, by time, of an initial value problem.
@@ -79,7 +79,7 @@ impl ArrayMap {
             }
             Self::SolveLower { n } => packed(*n, 0) + *n,
             Self::MatMul { r, k, c, .. } => (*r + *c) * *k,
-            Self::ConstMatVec(m) => m.cols,
+            Self::ConstMatMul { m, c } => m.cols * *c,
             Self::Recurrence { n } => *n + 2,
             Self::Rk45(ode) => ode.n_in(),
         }
@@ -91,7 +91,7 @@ impl ArrayMap {
             Self::SolveLower { n } | Self::Recurrence { n } => *n,
             Self::Eigen { n } => *n * (*n + 1),
             Self::MatMul { r, c, .. } => *r * *c,
-            Self::ConstMatVec(m) => m.rows,
+            Self::ConstMatMul { m, c } => m.rows * *c,
             Self::Rk45(ode) => ode.n_out(),
         }
     }
@@ -153,9 +153,9 @@ impl ArrayMap {
                 gemm_add((*r, *k, *c), a, b, out);
                 true
             }
-            Self::ConstMatVec(m) => {
+            Self::ConstMatMul { m, c } => {
                 out.fill(0.0);
-                gemm_add((m.rows, m.cols, 1), &m.x, x, out);
+                gemm_add((m.rows, m.cols, *c), &m.x, x, out);
                 true
             }
             Self::Recurrence { .. } => {
@@ -221,7 +221,7 @@ impl ArrayMap {
                     gemm_add((k, r, c), at, g_out, g_b);
                 }
             }
-            Self::ConstMatVec(m) => gemm_add((m.cols, m.rows, 1), &m.xt, g_out, g_in),
+            Self::ConstMatMul { m, c } => gemm_add((m.cols, m.rows, *c), &m.xt, g_out, g_in),
             Self::Recurrence { n } => {
                 // `g` is the full adjoint of `x_t`, `later` its part from the later values.
                 let (mut later, mut g_b) = (0.0, 0.0);
@@ -393,7 +393,8 @@ mod tests {
             (ArrayMap::SolveLower { n }, solve_args),
             (ArrayMap::Eigen { n }, spd),
             (matmul([true, true]), normals(32, 4)),
-            (ArrayMap::ConstMatVec(x), normals(3, 5)),
+            (ArrayMap::ConstMatMul { m: x.clone(), c: 1 }, normals(3, 5)),
+            (ArrayMap::ConstMatMul { m: x, c: 4 }, normals(12, 8)),
             (ArrayMap::Recurrence { n: 9 }, normals(11, 7)),
         ] {
             check_vjp(&map, &x, &normals(map.n_out(), 6), 1e-7);
