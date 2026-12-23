@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../src",
+    "crate_root": "heavy_tail.rs",
+    "crate_name": "heavy_tail",
+    "source_files": ["heavy_tail.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "radial_doubling_is_tail",
+      "heavy_tail_route",
+      "tail_geometry_is_laplace",
+      "imh_admit",
+      "rescue_due",
+      "frozen_thin",
+      "anneal_stage"
+    ]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}
