@@ -1065,6 +1065,7 @@ dependencies = [
 name = "numenomics-vnext"
 version = "0.5.3"
 dependencies = [
+ "faer",
  "numenomics-algo",
  "numenomics-cert-pdmp",
  "numenomics-core",

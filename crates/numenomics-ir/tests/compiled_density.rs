@@ -280,3 +280,56 @@ fn unproven_supports_and_uncovered_parts_are_refused() {
     let e = CompiledDensity::compile(&g).unwrap_err();
     assert!(e.contains("variable `x`"), "{e}");
 }
+
+#[test]
+fn reusing_density_scratch_across_different_densities_is_exact() {
+    let mut g1 = FactorGraph::new();
+    let b1 = block(
+        &mut g1,
+        "b1",
+        VarType::Constrained(SupportConstraint::Bounded { lo: -1.0, hi: 2.0 }),
+        3,
+    );
+    let p1 = block(&mut g1, "p1", POS, 2);
+    for i in 0..3 {
+        let args = [g1.var(b1, i), c(0.25 * i as f64), g1.var(p1, i % 2)];
+        factor(&mut g1, FactorKind::Normal, &args);
+    }
+
+    let mut g2 = FactorGraph::new();
+    let u2 = block(
+        &mut g2,
+        "u2",
+        VarType::Constrained(SupportConstraint::UpperBound(3.0)),
+        2,
+    );
+    let r2 = block(&mut g2, "r2", REAL, 1);
+    let args = [g2.var(u2, 0), g2.var(r2, 0) + c(1.5), c(0.8)];
+    factor(&mut g2, FactorKind::Normal, &args);
+    let args = [g2.var(u2, 1), c(-0.7), c(1.2)];
+    factor(&mut g2, FactorKind::Normal, &args);
+
+    let c1 = CompiledDensity::compile(&g1).unwrap();
+    let c2 = CompiledDensity::compile(&g2).unwrap();
+    let mut scratch = DensityScratch::default();
+
+    let x1 = [0.3, -0.8, 1.1, -0.4, 0.6];
+    let x2 = [-0.5, 0.9, 0.2];
+    for _ in 0..3 {
+        let (mut want1, mut got1) = (vec![0.0; x1.len()], vec![0.0; x1.len()]);
+        let lp1 = g1.eval_log_density_grad(&x1, &mut want1).unwrap();
+        let v1 = c1.log_density_grad(&x1, &mut got1, &mut scratch);
+        assert!((v1 - lp1).abs() < 1e-11 * (1.0 + lp1.abs()));
+        for (a, b) in got1.iter().zip(&want1) {
+            assert!((a - b).abs() < 1e-11 * (1.0 + b.abs()));
+        }
+
+        let (mut want2, mut got2) = (vec![0.0; x2.len()], vec![0.0; x2.len()]);
+        let lp2 = g2.eval_log_density_grad(&x2, &mut want2).unwrap();
+        let v2 = c2.log_density_grad(&x2, &mut got2, &mut scratch);
+        assert!((v2 - lp2).abs() < 1e-11 * (1.0 + lp2.abs()));
+        for (a, b) in got2.iter().zip(&want2) {
+            assert!((a - b).abs() < 1e-11 * (1.0 + b.abs()));
+        }
+    }
+}

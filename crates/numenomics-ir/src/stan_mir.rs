@@ -971,6 +971,36 @@ pub(crate) fn lift_density(mir: &str, data_json: &str) -> Result<CompiledDensity
     lift().map_err(|e| e.to_string())?.finish()
 }
 
+/// Compile the log-density of a Stan model directly in peeled coordinates `u = A * z + b`,
+/// skipping the leading affine map `A * z + b` and verifying that the peeled transform
+/// matches `expected_peel` identically.
+///
+/// # Errors
+/// Returns why the model could not be compiled in peeled coordinates or why its leading
+/// affine map did not match `expected_peel`.
+pub(crate) fn lift_density_peeled(
+    mir: &str,
+    data_json: &str,
+    expected_peel: &AffinePeel,
+) -> Result<CompiledDensity, String> {
+    let lift = || -> IrResult<DensityBuilder> {
+        let mut p = Prepared::new(mir, data_json)?;
+        p.ex.density_only = true;
+        p.ex.peel_enabled = true;
+        p.ex.bind_parameters(&p.params)?;
+        p.ex.exec_log_prob(&p.log_prob)?;
+        if p.ex.affine_peel.as_ref() != Some(expected_peel) {
+            return Err(unsupported(
+                "peeled density affine map did not match structural peel",
+            ));
+        }
+        p.ex.density
+            .take()
+            .ok_or_else(|| unsupported("a model without parameters"))
+    };
+    lift().map_err(|e| e.to_string())?.finish()
+}
+
 const WHITELIST: [&str; 25] = [
     "bernoulli",
     "normal",
@@ -1259,6 +1289,8 @@ struct Exec {
     density_only: bool,
     /// Receives every factor and value of a density lift, once the parameters are known.
     density: Option<DensityBuilder>,
+    /// Number of factors added to [`Self::density`] in [`Self::density_only`] mode.
+    density_factors: usize,
     scopes: Vec<Scope>,
     inputs: BTreeMap<String, Sexp>,
     user_fns: BTreeMap<String, UserFnEntry>,
@@ -1437,6 +1469,7 @@ impl Exec {
         Self {
             density_only: false,
             density: None,
+            density_factors: 0,
             scopes: vec![BTreeMap::new()],
             inputs: BTreeMap::new(),
             user_fns: BTreeMap::new(),
@@ -1468,7 +1501,11 @@ impl Exec {
     }
 
     fn n_factors(&self) -> usize {
-        self.graph.factors().len()
+        if self.density_only {
+            self.density_factors
+        } else {
+            self.graph.factors().len()
+        }
     }
 
     /// Add a factor to the graph, or to the density of a density lift. The latter has no place
@@ -1482,7 +1519,9 @@ impl Exec {
         }
         self.builder()?
             .add_factor(&kind, args)
-            .map_err(|e| unsupported(format!("factor `{label}`: {e}")))
+            .map_err(|e| unsupported(format!("factor `{label}`: {e}")))?;
+        self.density_factors += 1;
+        Ok(())
     }
 
     fn tick(&mut self, n: usize) -> IrResult<()> {
@@ -2199,7 +2238,7 @@ impl Exec {
         outer: &[&[Sexp]],
         is_decl: bool,
     ) -> bool {
-        if !self.peel_enabled || !self.graph.factors().is_empty() {
+        if !self.peel_enabled || self.n_factors() != 0 {
             return false;
         }
         if self.bindings.len() != 1 {
@@ -2263,7 +2302,7 @@ impl Exec {
         for (k, v) in self.scopes.iter().flatten() {
             if *k != z_name
                 && *k != source
-                && v.slots().iter().any(|&s| s < d)
+                && v.slots().iter().any(|&s| s < d || self.density_only)
                 && stmt_slices_use_var(rest, outer, k)
             {
                 return false;

@@ -5201,6 +5201,7 @@ struct NutsWorkspace {
     theta_new: Vec<f64>,
     grad_new: Vec<f64>,
     p_new: Vec<f64>,
+    vel_new: Vec<f64>,
     walnuts_q: Vec<f64>,
     walnuts_p: Vec<f64>,
     walnuts_g: Vec<f64>,
@@ -5231,6 +5232,7 @@ impl NutsWorkspace {
             theta_new: vec![0.0; dim],
             grad_new: vec![0.0; dim],
             p_new: vec![0.0; dim],
+            vel_new: vec![0.0; dim],
             walnuts_q: vec![0.0; dim],
             walnuts_p: vec![0.0; dim],
             walnuts_g: vec![0.0; dim],
@@ -5693,6 +5695,7 @@ fn dyadic_trial<E: GradEvaluator>(
     metric: &LowRankDiagMetric,
     h: f64,
     k: u8,
+    compute_vel: bool,
     ws: &mut NutsWorkspace,
 ) -> Result<Option<(f64, f64)>, OracleError> {
     let steps = walnuts_dyadic_steps(k);
@@ -5720,7 +5723,13 @@ fn dyadic_trial<E: GradEvaluator>(
         core::mem::swap(&mut ws.walnuts_p, &mut ws.walnuts_p_next);
         core::mem::swap(&mut ws.walnuts_g, &mut ws.walnuts_g_next);
     }
-    let energy = -last_lp + metric.kinetic_energy(&ws.walnuts_p);
+    let ke = if compute_vel {
+        metric.apply_inv_mass(&ws.walnuts_p, &mut ws.vel_new);
+        0.5 * simd::dot(&ws.walnuts_p, &ws.vel_new)
+    } else {
+        metric.kinetic_energy(&ws.walnuts_p)
+    };
+    let energy = -last_lp + ke;
     if !energy.is_finite() {
         return Ok(None);
     }
@@ -5816,7 +5825,8 @@ fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
             else {
                 continue;
             };
-            let e0 = -lp0 + metric.kinetic_energy(&ws.p_new);
+            metric.apply_inv_mass(&ws.p_new, &mut ws.vel_new);
+            let e0 = -lp0 + 0.5 * simd::dot(&ws.p_new, &ws.vel_new);
             if !e0.is_finite() {
                 continue;
             }
@@ -5825,7 +5835,7 @@ fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
             ws.walnuts_q.copy_from_slice(&ws.start.theta);
             ws.walnuts_p.copy_from_slice(&ws.start.p);
             ws.walnuts_g.copy_from_slice(&ws.start.grad);
-            let Some(res) = dyadic_trial(eval, metric, h, k, ws)? else {
+            let Some(res) = dyadic_trial(eval, metric, h, k, true, ws)? else {
                 continue;
             };
             res
@@ -5855,7 +5865,7 @@ fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
             ws.walnuts_q.copy_from_slice(&ws.theta_new);
             ws.walnuts_p.copy_from_slice(&ws.p_new);
             ws.walnuts_g.copy_from_slice(&ws.grad_new);
-            if let Some((_, energy)) = dyadic_trial(eval, metric, -h, j, ws)? {
+            if let Some((_, energy)) = dyadic_trial(eval, metric, -h, j, false, ws)? {
                 let reverse_error = (energy - h_end).abs();
                 if level_rng.is_some() {
                     log_reverse += log_continue(reverse_error, tolerance);
@@ -5909,7 +5919,10 @@ fn build_tree<E: GradEvaluator>(
                 macro_alpha,
                 log_ratio,
             } => {
-                let h1 = energy.unwrap_or_else(|| -lp1 + metric.kinetic_energy(&ws.p_new));
+                let h1 = energy.unwrap_or_else(|| {
+                    metric.apply_inv_mass(&ws.p_new, &mut ws.vel_new);
+                    -lp1 + 0.5 * simd::dot(&ws.p_new, &ws.vel_new)
+                });
                 let delta_h = h1 - h0;
                 // Strictly edge-symmetric divergence guard: |H(z_next) - H(z_prev)| <= max_delta_h,
                 // paired with orbit-intrinsic dyadic subtree/merged-tree diameter guards
@@ -5941,6 +5954,7 @@ fn build_tree<E: GradEvaluator>(
                     theta_new,
                     p_new,
                     grad_new,
+                    vel_new,
                     cur_sub: sub,
                     ..
                 } = ws;
@@ -5948,7 +5962,7 @@ fn build_tree<E: GradEvaluator>(
                     core::mem::swap(&mut st.theta, theta_new);
                     core::mem::swap(&mut st.p, p_new);
                     core::mem::swap(&mut st.grad, grad_new);
-                    metric.apply_inv_mass(&st.p, &mut st.vel);
+                    core::mem::swap(&mut st.vel, vel_new);
                     st.lp = lp1;
                     st.h = h1;
                     st.log_path = next_log_path;
@@ -10306,7 +10320,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(eval.eval_count, 1);
-        assert_eq!(ws.cur_sub.log_sum_weight, -2.0);
+        assert_eq!(ws.cur_sub.log_sum_weight.to_bits(), (-2.0_f64).to_bits());
 
         // At h=2 the coarse step has error 7.5. Two half steps give (-2,0),
         // whose reverse coarse step has exactly zero energy error.
@@ -10316,7 +10330,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(eval.eval_count, 1 + 1 + 2 + 1);
-        assert_eq!(ws.cur_sub.log_sum_weight, f64::NEG_INFINITY);
+        assert_eq!(
+            ws.cur_sub.log_sum_weight.to_bits(),
+            f64::NEG_INFINITY.to_bits()
+        );
         assert!(ws.cur_sub.valid && !ws.cur_sub.divergent);
         assert_eq!(ws.n_walnuts_reversibility_rejects, 0);
     }
@@ -10346,7 +10363,7 @@ mod tests {
             let sub = &ws.cur_sub;
             assert!(sub.valid && !sub.divergent);
             assert!((sub.minus.log_path - (-0.75 + ratio)).abs() < 1e-12);
-            assert_eq!(sub.minus.log_path, sub.plus.log_path);
+            assert_eq!(sub.minus.log_path.to_bits(), sub.plus.log_path.to_bits());
             assert!((sub.log_sum_weight - (-0.15625 - 0.75 + ratio)).abs() < 1e-12);
         }
     }
@@ -12077,5 +12094,170 @@ mod tests {
             state.ws.subdivided,
             "Stage 3 with slow_start=slow_end=stage3_start must execute WALNUTS microsteps"
         );
+    }
+
+    struct CountingDiagGaussian {
+        prec: Vec<f64>,
+        evals: usize,
+    }
+    impl DensityEvaluator for CountingDiagGaussian {
+        fn dim(&self) -> usize {
+            self.prec.len()
+        }
+        fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+            let lp: f64 = theta
+                .iter()
+                .zip(self.prec.iter())
+                .map(|(&x, &p)| -0.5 * p * x * x)
+                .sum();
+            Ok(EvalOutcome::Finite(lp))
+        }
+    }
+    impl GradEvaluator for CountingDiagGaussian {
+        fn log_density_grad(
+            &mut self,
+            theta: &[f64],
+            grad_out: &mut [f64],
+        ) -> Result<EvalOutcome<f64>, OracleError> {
+            self.evals += 1;
+            let mut lp = 0.0;
+            for ((&p, &x), g) in self.prec.iter().zip(theta).zip(grad_out) {
+                let gi = -p * x;
+                *g = gi;
+                lp += 0.5 * gi * x;
+            }
+            Ok(EvalOutcome::Finite(lp))
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn kinetic_energy_matches_half_dot_vel_all_variants_and_dense_64d_nuts() {
+        let mut rng = Substream::new(2026_1226, PhaseDomain::Production, 0, 0);
+
+        let check_metric = |metric: &LowRankDiagMetric, rng: &mut Substream| {
+            let dim = metric.dim();
+            let mut p = vec![0.0; dim];
+            let mut vel = vec![0.0; dim];
+            metric.sample_momentum(rng, &mut p);
+            metric.apply_inv_mass(&p, &mut vel);
+            let ke_dot = 0.5 * simd::dot(&p, &vel);
+            let ke_ref = metric.kinetic_energy(&p);
+            assert!(
+                (ke_dot - ke_ref).abs() <= 1e-11 * (1.0 + ke_ref.abs()),
+                "ke_dot={ke_dot} vs ke_ref={ke_ref} (dim={dim})"
+            );
+        };
+
+        // 1. Diagonal
+        let diag_m = LowRankDiagMetric::diagonal(&[0.5, 1.2, 2.3, 0.8, 3.1, 0.4]);
+        check_metric(&diag_m, &mut rng);
+
+        // 2. Dense 64D
+        let d64 = 64_usize;
+        let inv_diag64: Vec<f64> = (0..d64).map(|i| 0.5 + 0.03 * (i as f64)).collect();
+        let mut chol64 = vec![0.0; d64 * d64];
+        for i in 0..d64 {
+            chol64[i * d64 + i] = 1.0 + 0.01 * (i as f64);
+            for j in 0..i {
+                chol64[i * d64 + j] = 0.02 / (1.0 + (i - j) as f64);
+            }
+        }
+        let dense64 = LowRankDiagMetric::from_dense_cholesky(&inv_diag64, &chol64);
+        assert!(dense64.has_dense());
+        check_metric(&dense64, &mut rng);
+
+        // 3. Low-rank only
+        let u0: Vec<f64> = (0..d64)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 } / (d64 as f64).sqrt())
+            .collect();
+        let lr_m = LowRankDiagMetric::from_parts(&inv_diag64, vec![u0.clone()], &[4.5]);
+        check_metric(&lr_m, &mut rng);
+
+        // 4. Blocks only
+        let blk = SpdBlock::from_lower_cholesky(
+            vec![0, 1, 2, 3],
+            &[
+                1.0, 0.0, 0.0, 0.0, 0.3, 0.9, 0.0, 0.0, -0.2, 0.1, 1.1, 0.0, 0.15, -0.25, 0.2, 0.95,
+            ],
+        )
+        .expect("block");
+        let blk_m = LowRankDiagMetric::from_parts_with_blocks(
+            &inv_diag64,
+            vec![blk.clone()],
+            Vec::new(),
+            &[],
+        );
+        check_metric(&blk_m, &mut rng);
+
+        // 5. Blocks + Low-rank (BdLr)
+        let bdlr_m =
+            LowRankDiagMetric::from_parts_with_blocks(&inv_diag64, vec![blk], vec![u0], &[3.2]);
+        check_metric(&bdlr_m, &mut rng);
+
+        // 6. Plate
+        let plate_chol = vec![1.0, 0.0, 0.0, 0.25, 0.95, 0.0, -0.15, 0.2, 1.05];
+        let plate_blocks = vec![vec![0, 1, 2], vec![3, 4, 5], vec![6, 7, 8]];
+        let plate_m = LowRankDiagMetric::from_plate_shared_blocks(
+            &inv_diag64[..12],
+            plate_blocks,
+            &plate_chol,
+        );
+        check_metric(&plate_m, &mut rng);
+
+        // 7. End-to-end 64D dense-metric NUTS & WALNUTS transitions verify exact cached velocity.
+        verify_dense_64d_nuts_cached_velocity(&dense64, d64);
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn verify_dense_64d_nuts_cached_velocity(dense64: &LowRankDiagMetric, d64: usize) {
+        for enable_walnuts in [false, true] {
+            let mut eval = CountingDiagGaussian {
+                prec: vec![1.0; d64],
+                evals: 0,
+            };
+            let cfg = NutsConfig {
+                max_tree_depth: 6,
+                enable_walnuts_microstep: enable_walnuts,
+                walnuts_max_halvings: if enable_walnuts { 2 } else { 0 },
+                ..NutsConfig::default()
+            };
+            let mut theta = vec![0.1; d64];
+            let mut grad = vec![0.0; d64];
+            let EvalOutcome::Finite(mut lp) = eval.log_density_grad(&theta, &mut grad).unwrap()
+            else {
+                panic!("finite");
+            };
+            eval.evals = 0;
+            let mut ws = NutsWorkspace::new(d64, cfg.max_tree_depth);
+            let mut tr_rng = Substream::new(2026_1227, PhaseDomain::Production, 0, 0);
+            let t0 = std::time::Instant::now();
+            for _ in 0..40 {
+                let (_, div, _) = nuts_transition(
+                    &mut eval,
+                    &mut theta,
+                    &mut lp,
+                    &mut grad,
+                    dense64,
+                    0.25,
+                    &cfg,
+                    &mut tr_rng,
+                    &mut ws,
+                )
+                .unwrap();
+                assert!(!div, "unexpected divergence (walnuts={enable_walnuts})");
+                let mut expected_vel = vec![0.0; d64];
+                dense64.apply_inv_mass(&ws.plus.p, &mut expected_vel);
+                for (a, b) in ws.plus.vel.iter().zip(&expected_vel) {
+                    assert!((a - b).abs() < 1e-12);
+                }
+            }
+            let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;
+            let us_per_eval = elapsed_us / (eval.evals.max(1) as f64);
+            eprintln!(
+                "dense_64d (walnuts={enable_walnuts}): evals={} total={elapsed_us:.1}us us/eval={us_per_eval:.3}",
+                eval.evals
+            );
+        }
     }
 }

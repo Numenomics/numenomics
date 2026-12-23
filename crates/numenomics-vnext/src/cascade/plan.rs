@@ -448,6 +448,10 @@ impl EvalBudget {
     }
 }
 
+/// Batch flush threshold for uncapped [`BudgetedTarget`] instances so parallel chains do not
+/// contend on `EvalBudget`'s shared `AtomicU64` cache line on every evaluation.
+const BUDGET_BATCH_FLUSH: u64 = 32;
+
 /// Budget-guarded view of a target: each call takes one evaluation from the shared
 /// [`EvalBudget`] (never past `stop_at` nor the hard cap), from an optional local allowance,
 /// and only before the deadline. A refused call returns `-inf` and latches
@@ -458,8 +462,15 @@ pub struct BudgetedTarget<'a> {
     stop_at: u64,
     local_used: AtomicU64,
     local_cap: u64,
+    pending: AtomicU64,
     deadline: Option<Deadline>,
     exhausted: AtomicBool,
+}
+
+impl Drop for BudgetedTarget<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 impl core::fmt::Debug for BudgetedTarget<'_> {
@@ -489,8 +500,17 @@ impl<'a> BudgetedTarget<'a> {
             stop_at: stop_at.min(budget.cap),
             local_used: AtomicU64::new(0),
             local_cap,
+            pending: AtomicU64::new(0),
             deadline,
             exhausted: AtomicBool::new(false),
+        }
+    }
+
+    /// Flush any batched uncapped evaluations into the shared [`EvalBudget`].
+    pub fn flush(&self) {
+        let flushed = self.pending.swap(0, Ordering::Relaxed);
+        if flushed > 0 {
+            self.budget.used.fetch_add(flushed, Ordering::Relaxed);
         }
     }
 
@@ -513,6 +533,27 @@ impl<'a> BudgetedTarget<'a> {
         if self.deadline.is_some_and(|d| d.passed()) {
             self.exhausted.store(true, Ordering::Relaxed);
             return false;
+        }
+        if self.stop_at == u64::MAX {
+            if self.local_cap == u64::MAX {
+                self.local_used.fetch_add(n, Ordering::Relaxed);
+            } else {
+                let local_ok = self
+                    .local_used
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
+                        u.checked_add(n).filter(|&next| next <= self.local_cap)
+                    })
+                    .is_ok();
+                if !local_ok {
+                    self.exhausted.store(true, Ordering::Relaxed);
+                    return false;
+                }
+            }
+            let prev = self.pending.fetch_add(n, Ordering::Relaxed);
+            if prev.saturating_add(n) >= BUDGET_BATCH_FLUSH {
+                self.flush();
+            }
+            return true;
         }
         let local_ok = self
             .local_used
@@ -541,6 +582,33 @@ impl<'a> BudgetedTarget<'a> {
 
     fn take(&self) -> bool {
         self.take_n(1)
+    }
+
+    /// Refund `n` previously reserved evaluations without transiently underflowing
+    /// `EvalBudget::used` when uncapped batches are pending or concurrently flushed.
+    #[allow(deprecated)] // `fetch_update` renamed to `try_update` in newer toolchains; MSRV keeps the old name.
+    fn refund_n(&self, n: u64) {
+        self.local_used.fetch_sub(n, Ordering::Relaxed);
+        if self.stop_at == u64::MAX {
+            let mut taken = 0_u64;
+            let _ = self
+                .pending
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                    taken = p.min(n);
+                    Some(p - taken)
+                });
+            let rem = n - taken;
+            if rem > 0 {
+                let _ = self
+                    .budget
+                    .used
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
+                        Some(u.saturating_sub(rem))
+                    });
+            }
+        } else {
+            self.budget.used.fetch_sub(n, Ordering::Relaxed);
+        }
     }
 }
 
@@ -575,9 +643,9 @@ impl Target for BudgetedTarget<'_> {
         match self.inner.log_density_hvp(x, v, hvp_out) {
             Some(lp) => Some(lp),
             None => {
-                // Target does not support HVP; refund the reservation.
-                self.local_used.fetch_sub(2, Ordering::Relaxed);
-                self.budget.used.fetch_sub(2, Ordering::Relaxed);
+                // Target does not support HVP; refund the reservation without underflowing
+                // `EvalBudget::used` under concurrent uncapped batches.
+                self.refund_n(2);
                 None
             }
         }
@@ -4610,5 +4678,69 @@ mod tests {
                 "mode {k} fraction {frac:.3} out of balance (counts={counts:?})"
             );
         }
+    }
+
+    #[test]
+    fn budgeted_target_uncapped_batches_and_flushes_exact_count() {
+        let target = FnTarget::new(
+            2,
+            |x: &[f64]| -0.5 * (x[0] * x[0] + x[1] * x[1]),
+            |x: &[f64], g: &mut [f64]| {
+                g[0] = -x[0];
+                g[1] = -x[1];
+                -0.5 * (x[0] * x[0] + x[1] * x[1])
+            },
+        );
+        // 1. Uncapped guard batches increments and flushes on threshold, explicit flush, and Drop.
+        let budget = EvalBudget::new(u64::MAX);
+        {
+            let guard = BudgetedTarget::new(&target, &budget, u64::MAX, u64::MAX, None);
+            let mut g = [0.0; 2];
+            for _ in 0..10 {
+                let _ = guard.log_density_grad(&[0.5, -0.5], &mut g);
+            }
+            assert_eq!(guard.used(), 10);
+            assert_eq!(budget.used(), 0, "below batch threshold should stay local");
+            guard.flush();
+            assert_eq!(budget.used(), 10);
+
+            for _ in 0..40 {
+                let _ = guard.log_density(&[0.5, -0.5]);
+            }
+            assert_eq!(guard.used(), 50);
+            assert!(
+                budget.used() >= 42 && budget.used() < 50,
+                "threshold flush should leave only remainder pending, got {}",
+                budget.used()
+            );
+        }
+        assert_eq!(budget.used(), 50, "Drop must flush exact remaining count");
+
+        // 2. Parallel threads with per-thread uncapped guards flush exact total on Drop.
+        let par_budget = EvalBudget::new(u64::MAX);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let guard = BudgetedTarget::new(&target, &par_budget, u64::MAX, u64::MAX, None);
+                    for _ in 0..75 {
+                        let _ = guard.log_density(&[0.1, 0.2]);
+                    }
+                });
+            }
+        });
+        assert_eq!(par_budget.used(), 300);
+
+        // 3. Capped guard remains exact to the single evaluation without batching.
+        let capped_budget = EvalBudget::new(17);
+        let guard = BudgetedTarget::new(&target, &capped_budget, 17, u64::MAX, None);
+        let mut accepted = 0_u64;
+        for _ in 0..25 {
+            if guard.log_density(&[0.0, 0.0]).is_finite() {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 17);
+        assert!(guard.exhausted());
+        assert_eq!(capped_budget.used(), 17);
     }
 }

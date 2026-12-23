@@ -30,10 +30,35 @@
 //! in `PrincipledFixesV063.lean`). Further blocks are found in the coordinates of the last, by
 //! composition.
 
+use std::cell::RefCell;
 use std::f64::consts::LN_2;
+
+use numenomics_core::simd;
 
 use crate::cascade::plan::Deadline;
 use crate::linalg;
+
+const FUNNEL_STACK_CAP: usize = 64;
+
+thread_local! {
+    static FUNNEL_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn with_funnel_scratch<R>(n: usize, f: impl FnOnce(&mut [f64]) -> R) -> R {
+    if n <= FUNNEL_STACK_CAP {
+        let mut buf = [0.0_f64; FUNNEL_STACK_CAP];
+        f(&mut buf[..n])
+    } else {
+        FUNNEL_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < n {
+                buf.resize(n, 0.0);
+            }
+            f(&mut buf[..n])
+        })
+    }
+}
 
 /// Bound `B` on `|phi|`, which keeps the transform finite and numerically invertible wherever
 /// a trajectory goes (`exp(B) = 2^26`, holding roundtrip error well below `1e-6`).
@@ -68,32 +93,30 @@ impl FunnelBlock {
     /// Rescale `y` in explicit partitioned coordinates `(t, z, r)` where
     /// `y = t v + U z + r` (`r` orthogonal to `v` and all `u_j`); returns `r_dim * phi`.
     /// Avoids the `(exp(phi) - 1) U U^T y` cancellation when `exp(phi) << 1`.
-    fn rescale(&self, y: &mut [f64], sign: f64, max_log_scale: f64) -> f64 {
+    fn rescale(&self, children_flat: &[f64], y: &mut [f64], sign: f64, max_log_scale: f64) -> f64 {
+        let d = y.len();
         let t = dot(&self.driver, y);
         let (phi, _) = self.log_scale(t, max_log_scale);
         let scale = (sign * phi).exp();
         let r_len = self.children.len();
         // Extract driver component first into orthogonal residual `y`.
-        axpy(y, -t, &self.driver);
-        // Modified Gram-Schmidt projection to extract `z` and residual `r`.
-        let mut z_buf = [0.0_f64; 64];
-        let mut z_vec;
-        let z: &mut [f64] = if r_len <= 64 {
-            &mut z_buf[..r_len]
-        } else {
-            z_vec = vec![0.0_f64; r_len];
-            &mut z_vec
-        };
-        for (j, u) in self.children.iter().enumerate() {
-            let zj = dot(u, y);
-            z[j] = zj;
-            axpy(y, -zj, u);
-        }
-        // Reassemble `r + t v + sum (scale * z_j) u_j`.
-        axpy(y, t, &self.driver);
-        for (u, &zj) in self.children.iter().zip(z.iter()) {
-            axpy(y, scale * zj, u);
-        }
+        simd::axpy(y, -t, &self.driver);
+        // SIMD projection onto the orthonormal child basis `U` (`r_len x d` row-major),
+        // subtracting `U^T z` to form the orthogonal residual `r`, then reassembling
+        // `r + t v + U^T (scale * z)` with zero heap allocations.
+        with_funnel_scratch(r_len, |z| {
+            simd::gemv_row_major(children_flat, r_len, d, y, z);
+            for zj in z.iter_mut() {
+                *zj = -*zj;
+            }
+            simd::gemv_t_accum_strided(children_flat, r_len, d, d, z, y);
+            simd::axpy(y, t, &self.driver);
+            let neg_scale = -scale;
+            for zj in z.iter_mut() {
+                *zj *= neg_scale;
+            }
+            simd::gemv_t_accum_strided(children_flat, r_len, d, d, z, y);
+        });
         r_len as f64 * phi
     }
 }
@@ -114,6 +137,8 @@ pub struct SubspaceFunnel {
     /// Conditioning-aware smooth log-scale bound `<= SUBSPACE_MAX_LOG_SCALE`.
     max_log_scale: f64,
     block: FunnelBlock,
+    /// Row-major packed child directions (`r_len * d`) for SIMD GEMV / GEMV^T.
+    children_flat: Vec<f64>,
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -166,6 +191,10 @@ impl SubspaceFunnel {
             return None;
         }
         let max_log_scale = safe_log_scale_bound(&factor, d)?;
+        let mut children_flat = Vec::with_capacity(normed.len() * d);
+        for u in &normed {
+            children_flat.extend_from_slice(u);
+        }
         Some(Self {
             center,
             factor,
@@ -176,6 +205,7 @@ impl SubspaceFunnel {
                 children: normed,
                 ..block
             },
+            children_flat,
         })
     }
 
@@ -191,11 +221,14 @@ impl SubspaceFunnel {
         self.max_log_scale
     }
 
-    /// `z = T(w)`; returns `ln|det dT/dw|`. Does not allocate for `<= 64` children.
+    /// `z = T(w)`; returns `ln|det dT/dw|`. Zero heap allocations per call.
     pub fn forward_into(&self, w: &[f64], z: &mut [f64]) -> f64 {
         let d = self.center.len();
         z.copy_from_slice(w);
-        let log_det = self.log_det_factor + self.block.rescale(z, 1.0, self.max_log_scale);
+        let log_det = self.log_det_factor
+            + self
+                .block
+                .rescale(&self.children_flat, z, 1.0, self.max_log_scale);
         for i in (0..d).rev() {
             z[i] = self.center[i] + dot(&self.factor[i * d..=i * d + i], &z[..=i]);
         }
@@ -208,18 +241,16 @@ impl SubspaceFunnel {
         let d = self.center.len();
         let mut w: Vec<f64> = z.iter().zip(&self.center).map(|(z, m)| z - m).collect();
         linalg::solve_lower(&self.factor, d, &mut w);
-        self.block.rescale(&mut w, -1.0, self.max_log_scale);
+        self.block
+            .rescale(&self.children_flat, &mut w, -1.0, self.max_log_scale);
         w
     }
 
     /// Gradient of `ln p(T(w)) + ln|det dT/dw|` in `w`, from the gradient `grad_z` of `ln p` at
-    /// `T(w)`. Does not allocate for `<= 64` children.
+    /// `T(w)`. Zero heap allocations per call.
     pub fn pullback_grad_into(&self, w: &[f64], grad_z: &[f64], grad_w: &mut [f64]) {
         let d = self.center.len();
-        grad_w.fill(0.0);
-        for (i, g) in grad_z.iter().enumerate() {
-            axpy(&mut grad_w[..=i], *g, &self.factor[i * d..=i * d + i]);
-        }
+        linalg::mul_lower_t_into(&self.factor, d, grad_z, grad_w);
         let b = &self.block;
         let t = dot(&b.driver, w);
         let (phi, dphi) = b.log_scale(t, self.max_log_scale);
@@ -229,26 +260,23 @@ impl SubspaceFunnel {
         // Partition `grad_w` into `(g_t, g_z, g_r)` so scaling does not suffer `(scale - 1)`
         // cancellation for very negative `phi`.
         let g_t = dot(&b.driver, grad_w);
-        axpy(grad_w, -g_t, &b.driver);
-        let mut gz_buf = [0.0_f64; 64];
-        let mut gz_vec;
-        let gz: &mut [f64] = if r_len <= 64 {
-            &mut gz_buf[..r_len]
-        } else {
-            gz_vec = vec![0.0_f64; r_len];
-            &mut gz_vec
-        };
-        let mut along = r_len as f64;
-        for (j, u) in b.children.iter().enumerate() {
-            let g = dot(u, grad_w);
-            gz[j] = g;
-            axpy(grad_w, -g, u);
-            along += scale * g * dot(u, w);
-        }
-        axpy(grad_w, g_t + along * dphi, &b.driver);
-        for (u, &g) in b.children.iter().zip(gz.iter()) {
-            axpy(grad_w, scale * g, u);
-        }
+        simd::axpy(grad_w, -g_t, &b.driver);
+        with_funnel_scratch(2 * r_len, |scratch| {
+            let (gz, wz) = scratch.split_at_mut(r_len);
+            simd::gemv_row_major(&self.children_flat, r_len, d, grad_w, gz);
+            simd::gemv_row_major(&self.children_flat, r_len, d, w, wz);
+            let along = r_len as f64 + scale * simd::dot(gz, wz);
+            for g in gz.iter_mut() {
+                *g = -*g;
+            }
+            simd::gemv_t_accum_strided(&self.children_flat, r_len, d, d, gz, grad_w);
+            simd::axpy(grad_w, g_t + along * dphi, &b.driver);
+            let neg_scale = -scale;
+            for g in gz.iter_mut() {
+                *g *= neg_scale;
+            }
+            simd::gemv_t_accum_strided(&self.children_flat, r_len, d, d, gz, grad_w);
+        });
     }
 
     /// Fit from warmup draws and their gradients, given per chain in the order they were made.
@@ -1687,9 +1715,8 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 
 #[inline]
 fn axpy(y: &mut [f64], a: f64, x: &[f64]) {
-    for (y, x) in y.iter_mut().zip(x) {
-        *y += a * x;
-    }
+    let n = y.len().min(x.len());
+    simd::axpy(&mut y[..n], a, &x[..n]);
 }
 
 #[cfg(test)]
@@ -2165,5 +2192,59 @@ mod tests {
         };
         let got = cols.block_log_scale(2);
         assert_eq!(got, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn simd_rescale_and_pullback_exact_above_stack_cap() {
+        let d = 76;
+        let r_len = 70;
+        let mut rng = Substream::new(2026, PhaseDomain::Pilot, 0, 0);
+        let q = frame(&mut rng, d, r_len + 1);
+        let mut factor = vec![0.0_f64; d * d];
+        for i in 0..d {
+            factor[i * d + i] = 1.0 + 0.01 * i as f64;
+            if i > 0 {
+                factor[i * d + i - 1] = 0.05;
+            }
+        }
+        let block = FunnelBlock {
+            driver: q[0].clone(),
+            slope: 0.7,
+            intercept: -0.25,
+            children: q[1..].to_vec(),
+        };
+        let funnel =
+            SubspaceFunnel::new(normals(&mut rng, d), factor, block).expect("valid large funnel");
+        let w = normals(&mut rng, d);
+        let mut z = vec![0.0_f64; d];
+        let ld = funnel.forward_into(&w, &mut z);
+        assert!(ld.is_finite());
+        let w_rt = funnel.inverse(&z);
+        for (a, b) in w_rt.iter().zip(&w) {
+            assert!((a - b).abs() < 1e-11, "large roundtrip {a} vs {b}");
+        }
+        // Check pullback gradient against finite differences on a few coordinates.
+        let grad_z: Vec<f64> = z.iter().map(|v| -v).collect();
+        let mut grad_w = vec![0.0_f64; d];
+        funnel.pullback_grad_into(&w, &grad_z, &mut grad_w);
+        let h = 1e-6;
+        for j in [0, 1, 33, 69, 75] {
+            let mut wp = w.clone();
+            let mut wm = w.clone();
+            wp[j] += h;
+            wm[j] -= h;
+            let mut zp = vec![0.0_f64; d];
+            let mut zm = vec![0.0_f64; d];
+            let ldp = funnel.forward_into(&wp, &mut zp);
+            let ldm = funnel.forward_into(&wm, &mut zm);
+            let fp = -0.5 * dot(&zp, &zp) + ldp;
+            let fm = -0.5 * dot(&zm, &zm) + ldm;
+            let num = (fp - fm) / (2.0 * h);
+            assert!(
+                (grad_w[j] - num).abs() < 1e-5 * (1.0 + num.abs()),
+                "large pullback grad[{j}]: {} vs {num}",
+                grad_w[j]
+            );
+        }
     }
 }

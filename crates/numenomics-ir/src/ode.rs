@@ -7,7 +7,26 @@
 //! Boost.Odeint's controlled dense-output Dormand-Prince 5(4) stepper: the same tableau, error
 //! norm (over states and sensitivities), step controller, first step and interpolation.
 
+use core::cell::RefCell;
+
 use crate::program::{Program, ProgramScratch};
+
+thread_local! {
+    /// Reusable RHS scratch per thread so repeated [`Rk45::solve`] calls perform zero heap
+    /// allocations while remaining thread-safe and re-entrant.
+    static ODE_SCRATCH: RefCell<ProgramScratch> = RefCell::new(ProgramScratch::default());
+}
+
+fn with_ode_scratch<R>(f: impl FnOnce(&mut ProgramScratch) -> R) -> R {
+    ODE_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut fallback = ProgramScratch::default();
+            f(&mut fallback)
+        }
+    })
+}
 
 /// Boost's `failed_step_checker`: a step fails after this many rejected trials.
 const MAX_REJECTIONS: usize = 500;
@@ -48,13 +67,12 @@ pub(crate) struct Rk45 {
 /// Right-hand side of the coupled system: `n` states, then the sensitivities of each state.
 struct Coupled<'a> {
     ode: &'a Rk45,
-    scratch: ProgramScratch,
+    scratch: &'a mut ProgramScratch,
 }
 
 impl<'a> Coupled<'a> {
-    fn new(ode: &'a Rk45, theta: &[f64]) -> Self {
-        let mut scratch = ProgramScratch::default();
-        ode.rhs.prepare(&mut scratch);
+    fn new(ode: &'a Rk45, theta: &[f64], scratch: &'a mut ProgramScratch) -> Self {
+        ode.rhs.prepare(scratch);
         scratch.vals[1 + ode.n_states..][..theta.len()].copy_from_slice(theta);
         Self { ode, scratch }
     }
@@ -64,7 +82,7 @@ impl<'a> Coupled<'a> {
         let ns = self.ode.n_sens();
         self.scratch.vals[0] = t;
         self.scratch.vals[1..=n].copy_from_slice(&x[..n]);
-        self.ode.rhs.run(&mut self.scratch);
+        self.ode.rhs.run(self.scratch);
         let vals = &self.scratch.vals;
         for (d, &p) in dx.iter_mut().zip(&self.ode.derivatives) {
             *d = vals[p as usize];
@@ -124,12 +142,22 @@ impl Rk45 {
     /// Write `z(ts)` to `out` and its Jacobian to the front of `work`. Returns `false` where
     /// Stan reports a failed integration.
     pub(crate) fn solve(&self, arg: &[f64], out: &mut [f64], work: &mut [f64]) -> bool {
-        let (n, ns, m) = (self.n_states, self.n_sens(), self.coupled_len());
-        let (z0, theta) = arg.split_at(n);
         if arg.iter().any(|x| !x.is_finite()) {
             return false;
         }
-        let mut f = Coupled::new(self, theta);
+        with_ode_scratch(|scratch| self.solve_with_scratch(arg, out, work, scratch))
+    }
+
+    fn solve_with_scratch(
+        &self,
+        arg: &[f64],
+        out: &mut [f64],
+        work: &mut [f64],
+        scratch: &mut ProgramScratch,
+    ) -> bool {
+        let (n, ns, m) = (self.n_states, self.n_sens(), self.coupled_len());
+        let (z0, theta) = arg.split_at(n);
+        let mut f = Coupled::new(self, theta, scratch);
         let (jac, rest) = work.split_at_mut(self.n_out() * ns);
         let mut buffers = rest.chunks_exact_mut(m);
         let mut next = || buffers.next().expect("eleven buffers");

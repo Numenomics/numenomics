@@ -16,7 +16,8 @@ use crate::graph::{BinOp, Expr, FactorGraph, FactorKind, LocalTape, PrecisionKin
 use crate::scalar::Real;
 use crate::schema::{SupportConstraint, VarType};
 use crate::stan_mir::{
-    AffinePeel, LiftLevel, LiftOptions, lift_density, lift_stan_mir_with_options,
+    AffinePeel, LiftLevel, LiftOptions, lift_density, lift_density_peeled,
+    lift_stan_mir_with_options,
 };
 
 /// Mean tape length beyond which a model is compiled from its source instead of its graph.
@@ -380,6 +381,10 @@ pub struct ModelGraph {
     /// not the complete density in the original coordinates.
     #[serde(skip)]
     source_density: Option<Result<CompiledDensity, String>>,
+    /// Density compiled directly in post-affine-peel coordinates `u = A * z + b`, when
+    /// [`Self::affine_peel`] is `Some`.
+    #[serde(skip)]
+    peeled_source_density: Option<Result<CompiledDensity, String>>,
 }
 
 impl ModelGraph {
@@ -417,6 +422,17 @@ impl ModelGraph {
         if has_peel || !compiles_well(&mg.graph) {
             mg.source_density = Some(lift_density(mir, data_json));
         }
+        if let Some(peel) = &mg.affine_peel {
+            let graph_peeled = if compiles_well(&mg.graph) && !mg.graph.factors().is_empty() {
+                CompiledDensity::compile(&mg.graph)
+            } else {
+                Err("graph does not compile directly".into())
+            };
+            mg.peeled_source_density = Some(match graph_peeled {
+                Ok(density) => Ok(density),
+                Err(_) => lift_density_peeled(mir, data_json, peel),
+            });
+        }
         Ok(mg)
     }
 
@@ -450,6 +466,7 @@ impl ModelGraph {
             hoisted_linear_predictors,
             graph,
             source_density: None,
+            peeled_source_density: None,
         }
     }
 
@@ -462,6 +479,20 @@ impl ModelGraph {
             Some(density) => density.clone(),
             None if self.graph.factors().is_empty() => Err("a model without factors".into()),
             None => CompiledDensity::compile(&self.graph),
+        }
+    }
+
+    /// Compile the model's log-density directly in post-affine-peel coordinates
+    /// `u = A * z + b`, omitting the leading `A * z + b` matrix-vector product.
+    ///
+    /// Returns `None` when [`Self::affine_peel`] is `None`.
+    #[must_use]
+    pub fn compile_peeled_density(&self) -> Option<Result<CompiledDensity, String>> {
+        self.affine_peel.as_ref()?;
+        match &self.peeled_source_density {
+            Some(density) => Some(density.clone()),
+            None if self.graph.factors().is_empty() => Some(Err("a model without factors".into())),
+            None => Some(CompiledDensity::compile(&self.graph)),
         }
     }
 
@@ -2037,4 +2068,142 @@ fn extract_woodbury_blocks(graph: &FactorGraph) -> Vec<WoodburyLinearBlock> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiled_density::DensityScratch;
+
+    fn dense_salt_json(d: usize) -> (Vec<f64>, Vec<f64>, String, String) {
+        let mut a = vec![0.0_f64; d * d];
+        let mut b = vec![0.0_f64; d];
+        for i in 0..d {
+            b[i] = 0.25 * ((i as f64) * 0.37).sin() - 0.1;
+            for j in 0..d {
+                let off = 0.04 * (((i * 7 + j * 13) as f64) * 0.23).sin() / (d as f64).sqrt();
+                a[i * d + j] = if i == j {
+                    1.2 + 0.3 * ((i as f64) * 0.19).cos() + off
+                } else {
+                    off
+                };
+            }
+        }
+        let rows: Vec<String> = (0..d)
+            .map(|i| {
+                let row: Vec<String> = (0..d).map(|j| format!("{}", a[i * d + j])).collect();
+                format!("[{}]", row.join(","))
+            })
+            .collect();
+        let b_str: Vec<String> = b.iter().map(|v| format!("{v}")).collect();
+        (
+            a,
+            b,
+            format!("[{}]", rows.join(",")),
+            format!("[{}]", b_str.join(",")),
+        )
+    }
+
+    #[test]
+    fn peeled_compiled_density_matches_unpeeled_for_salted_bnn_and_funnel() {
+        // 1. Salted BNN (P=8, H=10, N=48 => D=90) where `!compiles_well(&mg.graph)` exercises
+        //    `lift_density_peeled` directly.
+        let (n, p, h) = (48_usize, 8_usize, 10_usize);
+        let d = (p + 1) * h;
+        let (a, b, a_json, b_json) = dense_salt_json(d);
+        let x_rows: Vec<String> = (0..n)
+            .map(|i| {
+                let row: Vec<String> = (0..p)
+                    .map(|j| format!("{:.12}", (((i * 11 + j * 5) as f64) * 0.31).sin()))
+                    .collect();
+                format!("[{}]", row.join(","))
+            })
+            .collect();
+        let y_vals: Vec<String> = (0..n)
+            .map(|i| format!("{:.12}", ((i as f64) * 0.43).cos()))
+            .collect();
+        let mir = r"
+        ((input_vars
+          ((D <opaque> SInt)
+           (N <opaque> SInt)
+           (P <opaque> SInt)
+           (H <opaque> SInt)
+           (A <opaque> (SMatrix AoS (Var D) (Var D)))
+           (b <opaque> (SVector AoS (Var D)))
+           (X <opaque> (SMatrix AoS (Var N) (Var P)))
+           (y <opaque> (SVector AoS (Var N)))))
+         (prepare_data
+          ((Decl (decl_adtype DataOnly) (decl_id D) (decl_type (Sized SInt)) (initialize Default))
+           (Decl (decl_adtype DataOnly) (decl_id N) (decl_type (Sized SInt)) (initialize Default))
+           (Decl (decl_adtype DataOnly) (decl_id P) (decl_type (Sized SInt)) (initialize Default))
+           (Decl (decl_adtype DataOnly) (decl_id H) (decl_type (Sized SInt)) (initialize Default))
+           (Decl (decl_adtype DataOnly) (decl_id A) (decl_type (Sized (SMatrix AoS (Var D) (Var D)))) (initialize Default))
+           (Decl (decl_adtype DataOnly) (decl_id b) (decl_type (Sized (SVector AoS (Var D)))) (initialize Default))
+           (Decl (decl_adtype DataOnly) (decl_id X) (decl_type (Sized (SMatrix AoS (Var N) (Var P)))) (initialize Default))
+           (Decl (decl_adtype DataOnly) (decl_id y) (decl_type (Sized (SVector AoS (Var N)))) (initialize Default))))
+         (log_prob
+          ((Decl (decl_adtype AutoDiffable) (decl_id z) (decl_type (Sized (SVector AoS (Var D)))) (initialize Unassigned))
+           (Decl (decl_adtype AutoDiffable) (decl_id u) (decl_type (Sized (SVector AoS (Var D))))
+            (initialize (Assign (FunApp (StanLib Plus__) ((FunApp (StanLib Times__) ((Var A) (Var z))) (Var b))))))
+           (Decl (decl_adtype AutoDiffable) (decl_id W1) (decl_type (Sized (SMatrix AoS (Var P) (Var H))))
+            (initialize (Assign (FunApp (StanLib to_matrix)
+             ((Indexed (Var u) ((Between (Lit Int 1) (FunApp (StanLib Times__) ((Var P) (Var H))))))
+              (Var P) (Var H))))))
+           (Decl (decl_adtype AutoDiffable) (decl_id w2) (decl_type (Sized (SVector AoS (Var H))))
+            (initialize (Assign (Indexed (Var u)
+             ((Between (FunApp (StanLib Plus__) ((FunApp (StanLib Times__) ((Var P) (Var H))) (Lit Int 1))) (Var D)))))))
+           (Decl (decl_adtype AutoDiffable) (decl_id hidden) (decl_type (Sized (SMatrix AoS (Var N) (Var H))))
+            (initialize (Assign (FunApp (StanLib tanh) ((FunApp (StanLib Times__) ((Var X) (Var W1))))))))
+           (Decl (decl_adtype AutoDiffable) (decl_id pred) (decl_type (Sized (SVector AoS (Var N))))
+            (initialize (Assign (FunApp (StanLib Times__) ((Var hidden) (Var w2))))))
+           (TargetPE (FunApp (StanLib normal_lpdf) ((Var u) (Lit Real 0.0) (Lit Real 1.0))))
+           (TargetPE (FunApp (StanLib normal_lpdf) ((Var y) (Var pred) (Lit Real 0.5))))))
+         (output_vars
+          ((z <opaque> ((out_unconstrained_st (SVector AoS (Var D)))
+               (out_constrained_st (SVector AoS (Var D)))
+               (out_block Parameters)
+               (out_trans Identity))))))
+        ";
+        let data = format!(
+            r#"{{"D":{d},"N":{n},"P":{p},"H":{h},"A":{a_json},"b":{b_json},"X":[{}],"y":[{}]}}"#,
+            x_rows.join(","),
+            y_vals.join(",")
+        );
+        let mg = ModelGraph::from_stan_mir(mir, None, &data).unwrap();
+        assert!(mg.affine_peel.is_some());
+        assert!(
+            !compiles_well(&mg.graph),
+            "salted BNN must exercise lift_density_peeled"
+        );
+        let z_density = mg.compile_density().unwrap();
+        let u_density = mg.compile_peeled_density().unwrap().unwrap();
+        assert!(
+            u_density.stats().operations < z_density.stats().operations,
+            "peeled BNN should omit the leading affine matvec ops: {} vs {}",
+            u_density.stats().operations,
+            z_density.stats().operations
+        );
+
+        let mut sc = DensityScratch::default();
+        let z: Vec<f64> = (0..d)
+            .map(|i| 0.3 * ((i as f64) * 0.41).sin() - 0.05)
+            .collect();
+        let mut u = vec![0.0; d];
+        for i in 0..d {
+            u[i] = b[i] + (0..d).map(|j| a[i * d + j] * z[j]).sum::<f64>();
+        }
+        let mut grad_z = vec![0.0; d];
+        let mut grad_u = vec![0.0; d];
+        let lp_z = z_density.log_density_grad(&z, &mut grad_z, &mut sc);
+        let lp_u = u_density.log_density_grad(&u, &mut grad_u, &mut sc);
+        assert!((lp_z - lp_u).abs() < 1e-11, "lp_z={lp_z} vs lp_u={lp_u}");
+        for j in 0..d {
+            let expected_gz: f64 = (0..d).map(|i| a[i * d + j] * grad_u[i]).sum();
+            assert!(
+                (grad_z[j] - expected_gz).abs() < 1e-11,
+                "grad[{j}]: {} vs {expected_gz}",
+                grad_z[j]
+            );
+        }
+    }
 }

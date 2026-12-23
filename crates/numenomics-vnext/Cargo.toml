@@ -20,6 +20,7 @@ default = ["parallel"]
 parallel = ["dep:numenomics-vnext-parallel"]
 
 [dependencies]
+faer.workspace = true
 numenomics-core = { path = "../numenomics-core" }
 numenomics-diag = { path = "../numenomics-diag" }
 numenomics-kernels = { path = "../numenomics-kernels" }

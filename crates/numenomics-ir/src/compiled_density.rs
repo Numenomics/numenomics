@@ -58,6 +58,7 @@ impl Transform {
     }
 
     /// `(x, dx/dy, ln|dx/dy|, d ln|dx/dy| / dy)`.
+    #[inline]
     fn apply(self, y: f64) -> (f64, f64, f64, f64) {
         match self {
             Self::Lower(lo) => {
@@ -159,7 +160,11 @@ pub struct CompiledDensityStats {
 
 /// Reusable buffers of [`CompiledDensity`]; one per thread. A buffer fits any density.
 #[derive(Clone, Debug, Default)]
-pub struct DensityScratch(ProgramScratch);
+pub struct DensityScratch {
+    program: ProgramScratch,
+    /// Cached `(dx/dy, d ln|dx/dy| / dy)` for each entry of `CompiledDensity::transforms`.
+    transform_derivs: Vec<(f64, f64)>,
+}
 
 /// Compiled log-density over unconstrained coordinates. See the [module docs](self).
 #[derive(Clone, Debug)]
@@ -210,7 +215,7 @@ impl CompiledDensity {
     /// Panics if `theta.len() != dim()`.
     #[must_use]
     pub fn log_density(&self, theta: &[f64], scratch: &mut DensityScratch) -> f64 {
-        let lj = self.forward(theta, scratch);
+        let lj = self.forward::<false>(theta, scratch);
         finite_or_rejected(self.objective::<false>(lj, scratch))
     }
 
@@ -226,18 +231,17 @@ impl CompiledDensity {
         scratch: &mut DensityScratch,
     ) -> f64 {
         assert_eq!(grad.len(), self.dim);
-        let lj = self.forward(theta, scratch);
-        self.program.clear_adjoints(&mut scratch.0);
+        let lj = self.forward::<true>(theta, scratch);
+        self.program.clear_adjoints(&mut scratch.program);
         let value = finite_or_rejected(self.objective::<true>(lj, scratch));
         if value == f64::NEG_INFINITY {
             grad.fill(0.0);
             return value;
         }
-        self.program.reverse(&mut scratch.0);
-        grad.copy_from_slice(&scratch.0.adj[..self.dim]);
-        for &(c, t) in &self.transforms {
+        self.program.reverse(&mut scratch.program);
+        grad.copy_from_slice(&scratch.program.adj[..self.dim]);
+        for (&(c, _), &(dx, dlj)) in self.transforms.iter().zip(&scratch.transform_derivs) {
             let c = c as usize;
-            let (_, dx, _, dlj) = t.apply(theta[c]);
             grad[c] = grad[c] * dx + dlj;
         }
         if simd::all_finite(grad) {
@@ -249,15 +253,26 @@ impl CompiledDensity {
     }
 
     /// Run the program at `theta`; returns the log-Jacobian.
-    fn forward(&self, theta: &[f64], scratch: &mut DensityScratch) -> f64 {
+    ///
+    /// When `GRAD` is `true`, caches `(dx/dy, d ln|dx/dy| / dy)` for every constrained
+    /// coordinate so the reverse pass reuses them without re-evaluating the transforms.
+    fn forward<const GRAD: bool>(&self, theta: &[f64], scratch: &mut DensityScratch) -> f64 {
         assert_eq!(theta.len(), self.dim);
         let mut lj = 0.0;
-        self.program.forward(&mut scratch.0, |slots| {
+        let derivs = &mut scratch.transform_derivs;
+        if GRAD {
+            derivs.clear();
+            derivs.reserve(self.transforms.len());
+        }
+        self.program.forward(&mut scratch.program, |slots| {
             slots.copy_from_slice(theta);
             for &(c, t) in &self.transforms {
-                let (x, _, l, _) = t.apply(theta[c as usize]);
+                let (x, dx, l, dlj) = t.apply(theta[c as usize]);
                 slots[c as usize] = x;
                 lj += l;
+                if GRAD {
+                    derivs.push((dx, dlj));
+                }
             }
         });
         lj
@@ -267,7 +282,7 @@ impl CompiledDensity {
     fn objective<const GRAD: bool>(&self, lj: f64, scratch: &mut DensityScratch) -> f64 {
         let ProgramScratch {
             vals, adj, ta, tb, ..
-        } = &mut scratch.0;
+        } = &mut scratch.program;
         let mut lp = self.offset + lj;
         for t in &self.linear {
             let k = t.coefs.operand();

@@ -49,6 +49,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use numenomics_algo::nuts::PooledChainState;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_kernels::coordinate_symmetry::symmetry_choice;
 use numenomics_kernels::v06_density_gate::{v06_audit_index, v06_audit_releases};
@@ -75,7 +76,7 @@ const MAX_CHECKED_GENERATORS: usize = 6;
 
 /// `(g x)_i = ± x_{source_i}`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SignedPermutation {
+pub struct SignedPermutation {
     source: Vec<usize>,
     negative: Vec<bool>,
 }
@@ -89,7 +90,7 @@ impl SignedPermutation {
     }
 
     /// Image of a point, or of a gradient: the map is orthogonal, so both move alike.
-    pub(crate) fn apply(&self, x: &[f64]) -> Vec<f64> {
+    pub fn apply(&self, x: &[f64]) -> Vec<f64> {
         self.source
             .iter()
             .zip(&self.negative)
@@ -170,7 +171,7 @@ type Literal = (usize, bool);
 /// A group of verified symmetries of a density, arranged so that every one of them is the product
 /// of one choice per level (or none) in exactly one way.
 #[derive(Clone, Debug)]
-pub(crate) struct CoordinateSymmetry {
+pub struct CoordinateSymmetry {
     /// The choices of a level move its base point, and keep those of the levels before.
     levels: Vec<Vec<SignedPermutation>>,
     /// What [`Self::align`] tries.
@@ -183,7 +184,7 @@ impl CoordinateSymmetry {
     ///
     /// `basins` holds the centre and the scales of each basin known. Rounding hides a part of the
     /// density that is small where one looks, so candidates are verified inside each basin too.
-    pub(crate) fn find(
+    pub fn find(
         d: usize,
         basins: &[(&[f64], &[f64])],
         log_density_grad: impl FnMut(&[f64], &mut [f64]) -> f64,
@@ -271,7 +272,7 @@ impl CoordinateSymmetry {
 
     /// Log of the number of symmetries.
     #[allow(clippy::cast_precision_loss)]
-    pub(crate) fn ln_order(&self) -> f64 {
+    pub fn ln_order(&self) -> f64 {
         self.levels.iter().map(|l| (l.len() as f64).ln_1p()).sum()
     }
 
@@ -366,7 +367,7 @@ impl CoordinateSymmetry {
     }
 
     /// Every element of the group, if there are at most `most`.
-    pub(crate) fn elements(&self, most: usize) -> Option<Vec<SignedPermutation>> {
+    pub fn elements(&self, most: usize) -> Option<Vec<SignedPermutation>> {
         #[allow(clippy::cast_precision_loss)]
         if self.ln_order() > (most as f64).ln() + 1e-9 {
             return None;
@@ -466,6 +467,168 @@ impl CoordinateSymmetry {
             }
         }
         released
+    }
+
+    /// Whether any chain's warmup history crosses between distinct symmetry copies.
+    ///
+    /// Separated symmetric modes (e.g. a bimodal mixture with high barriers) keep every chain
+    /// inside a single copy so this returns `false`, preserving per-copy metric adaptation.
+    /// Connected symmetric posteriors (such as `tanh` BNNs linked through zero-weight saddles)
+    /// cross between copies during warmup, returning `true`.
+    pub(crate) fn has_copy_crossing(&self, states: &[PooledChainState]) -> bool {
+        let chains: Vec<&[Vec<f64>]> = states.iter().map(|s| s.adapter_histories().0).collect();
+        self.has_copy_crossing_chains(&chains)
+    }
+
+    /// Chain-slice variant of [`Self::has_copy_crossing`].
+    pub fn has_copy_crossing_chains(&self, chains: &[&[Vec<f64>]]) -> bool {
+        const MAX_SAMPLES_PER_CHAIN: usize = 64;
+        const MIN_CROSSING_SAMPLES: usize = 2;
+
+        for &chain in chains {
+            if chain.len() < 4 {
+                continue;
+            }
+            let sample_count = chain.len().min(MAX_SAMPLES_PER_CHAIN);
+            let samples: Vec<&Vec<f64>> = if chain.len() <= sample_count {
+                chain.iter().collect()
+            } else {
+                (0..sample_count)
+                    .map(|k| &chain[(k * chain.len()) / sample_count])
+                    .collect()
+            };
+            // Anchor on the largest-norm draw in the chain so the reference sits firmly inside
+            // one copy rather than on a zero-weight saddle.
+            let Some(&reference) = samples
+                .iter()
+                .max_by(|a, b| sum_sq(a).total_cmp(&sum_sq(b)))
+            else {
+                continue;
+            };
+            if !(sum_sq(reference) > 0.0) {
+                continue;
+            }
+            let mut non_identity = 0_usize;
+            for &x in &samples {
+                if self.align(x, reference).is_some() {
+                    non_identity += 1;
+                    if non_identity >= MIN_CROSSING_SAMPLES {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Exact Reynolds projection of a `d × d` row-major symmetric matrix onto the `G`-invariant
+    /// subspace: `M_G = (1 / |G|) Σ_{g ∈ G} g M gᵀ`.
+    ///
+    /// Runs in `O(d² · |generators|)` via orbit traversal on signed index pairs `(i, j, ±1)`
+    /// without enumerating `|G|`. Because `M_G` is a convex combination of orthogonal congruences
+    /// `g M gᵀ`, if `M` is strictly SPD then `M_G` is strictly SPD with
+    /// `λ_min(M) ≤ λ_min(M_G) ≤ λ_max(M_G) ≤ λ_max(M)` and `g M_G gᵀ = M_G` for every `g ∈ G`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn symmetrize_spd(&self, mat: &mut [f64], d: usize) {
+        if d == 0 || mat.len() < d * d {
+            return;
+        }
+        // Symmetrize input first to remove any floating-point asymmetry.
+        for i in 0..d {
+            for j in (i + 1)..d {
+                let avg = 0.5 * (mat[i * d + j] + mat[j * d + i]);
+                mat[i * d + j] = avg;
+                mat[j * d + i] = avg;
+            }
+        }
+        let inverses: Vec<SignedPermutation> = self
+            .levels
+            .iter()
+            .flatten()
+            .map(SignedPermutation::inverse)
+            .collect();
+        if inverses.is_empty() || inverses[0].source.len() != d {
+            return;
+        }
+
+        // Bit 0 (1): pair visited with sign +1; Bit 1 (2): pair visited with sign -1.
+        let mut state = vec![0_u8; d * d];
+        let mut queue: Vec<(usize, usize, bool)> = Vec::new();
+        let mut orbit_pairs: Vec<(usize, usize, bool)> = Vec::new();
+
+        for i in 0..d {
+            for j in 0..d {
+                let start_idx = i * d + j;
+                if state[start_idx] != 0 {
+                    continue;
+                }
+                queue.clear();
+                orbit_pairs.clear();
+                state[start_idx] = 1;
+                queue.push((i, j, false));
+                orbit_pairs.push((i, j, false));
+                let mut flips = false;
+                let mut head = 0_usize;
+
+                while head < queue.len() {
+                    let (a, b, neg) = queue[head];
+                    head += 1;
+                    for inv in &inverses {
+                        let na = inv.source[a];
+                        let nb = inv.source[b];
+                        let nneg = neg ^ inv.negative[a] ^ inv.negative[b];
+                        let bit = if nneg { 2_u8 } else { 1_u8 };
+                        let idx = na * d + nb;
+                        if (state[idx] & bit) == 0 {
+                            if state[idx] == 0 {
+                                orbit_pairs.push((na, nb, nneg));
+                            } else {
+                                flips = true;
+                            }
+                            state[idx] |= bit;
+                            queue.push((na, nb, nneg));
+                        }
+                    }
+                }
+
+                if flips {
+                    for &(a, b, _) in &orbit_pairs {
+                        mat[a * d + b] = 0.0;
+                    }
+                } else {
+                    let sum: f64 = orbit_pairs
+                        .iter()
+                        .map(|&(a, b, neg)| {
+                            let v = mat[a * d + b];
+                            if neg { -v } else { v }
+                        })
+                        .sum();
+                    let avg = sum / (orbit_pairs.len() as f64);
+                    for &(a, b, neg) in &orbit_pairs {
+                        mat[a * d + b] = if neg { -avg } else { avg };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Exact Reynolds projection of a diagonal inverse-mass vector onto the `G`-invariant
+    /// subspace: averages `diag[j]` over each coordinate orbit.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn symmetrize_diag(&self, diag: &mut [f64]) {
+        let d = diag.len();
+        if d == 0 {
+            return;
+        }
+        for (orbit, _) in self.orbits() {
+            if orbit.is_empty() || orbit.iter().any(|&j| j >= d) {
+                continue;
+            }
+            let avg = orbit.iter().map(|&j| diag[j]).sum::<f64>() / (orbit.len() as f64);
+            for j in orbit {
+                diag[j] = avg;
+            }
+        }
     }
 }
 
@@ -1323,5 +1486,42 @@ mod tests {
             .map(|&n| (f64::from(n) - 200.0).powi(2) / 200.0)
             .sum();
         assert!(chi2 < 90.0, "{chi2}");
+    }
+
+    #[test]
+    fn has_copy_crossing_distinguishes_connected_from_isolated_chains() {
+        let sym = Net::new(&[2, 3, 1], false).find().0.expect("symmetries");
+        let mut r = rng();
+        let d = 13;
+        let base: Vec<f64> = (0..d).map(|i| 1.5 + 0.2 * f64::from(i as u32)).collect();
+
+        // Isolated: two chains, each fluctuating tightly around its own copy.
+        let flipped = sym.randomize(&base, &mut r);
+        let iso_a: Vec<Vec<f64>> = (0..32)
+            .map(|_| base.iter().map(|&v| v + 0.05 * r.normal_f64()).collect())
+            .collect();
+        let iso_b: Vec<Vec<f64>> = (0..32)
+            .map(|_| flipped.iter().map(|&v| v + 0.05 * r.normal_f64()).collect())
+            .collect();
+        assert!(
+            !sym.has_copy_crossing_chains(&[&iso_a, &iso_b]),
+            "isolated copies must not trigger copy-crossing"
+        );
+
+        // Connected: one chain crosses into another copy mid-window.
+        let mut conn = iso_a.clone();
+        let other = sym
+            .elements(64)
+            .expect("48 elements")
+            .into_iter()
+            .find(|g| !g.support().is_empty())
+            .expect("nontrivial symmetry");
+        for draw in &mut conn[24..] {
+            *draw = other.apply(draw);
+        }
+        assert!(
+            sym.has_copy_crossing_chains(&[&conn, &iso_b]),
+            "intra-chain copy crossing must be detected"
+        );
     }
 }

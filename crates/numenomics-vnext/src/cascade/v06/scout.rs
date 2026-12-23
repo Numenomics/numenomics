@@ -698,7 +698,15 @@ fn lbfgs_ascend<T: Target + ?Sized>(
     }
 }
 
-/// Fast 16-eval Stage-0 constant-Hessian probe around `anchor` (returns `(is_constant, evals)`).
+/// Constant-Hessian probe around `anchor` (returns `(is_constant, evals)`).
+///
+/// Combines three quadratic invariants in `diag_scale`-whitened gradient coordinates:
+/// 1. Local directional HVP agreement between `anchor` and `anchor2 = anchor + 0.75 * v`.
+/// 2. 3-point skew symmetry `g(x + w) + g(x - w) == 2 * g(x)` (both locally at `±eps_fd * v`
+///    with 0 extra evals and at far shells `±3.0 * v`, `±6.0 * v`).
+/// 3. Far-shell linear scaling `g(anchor ± s * v) - g(anchor) == ±(s / 0.75) * (g(anchor + 0.75 * v) - g(anchor))`
+///    at `s in {3.0, 6.0}`, catching separated modes, funnels, and heavy/skewed tails.
+#[allow(clippy::too_many_lines)]
 fn probe_constant_hessian<T: Target + ?Sized>(
     target: &T,
     anchor: &[f64],
@@ -711,6 +719,30 @@ fn probe_constant_hessian<T: Target + ?Sized>(
     }
     let mut rng = sampling::stream(seed, PhaseDomain::Pilot, 999, StreamTag::Fit, 1);
     let mut evals = 0_usize;
+
+    let mut g_anchor = vec![0.0_f64; d];
+    let lp_anchor = target.log_density_grad(anchor, &mut g_anchor);
+    evals += 1;
+    if !lp_anchor.is_finite() || !g_anchor.iter().all(|x| x.is_finite()) {
+        return (false, evals);
+    }
+
+    let whitened_rel_err = |a: &[f64], b: &[f64]| -> Option<f64> {
+        let mut diff_sq = 0.0_f64;
+        let mut ref_sq = 0.0_f64;
+        for j in 0..d {
+            let s = diag_scale[j];
+            let wa = s * a[j];
+            let wb = s * b[j];
+            let diff = wa - wb;
+            diff_sq += diff * diff;
+            ref_sq += wa * wa + wb * wb;
+        }
+        if !diff_sq.is_finite() || !ref_sq.is_finite() || ref_sq <= 1e-18 {
+            return None;
+        }
+        Some((diff_sq / (0.5 * ref_sq)).sqrt())
+    };
 
     // Pick a second test point displaced by ~0.75 * diag_scale along a random unit vector.
     let mut delta = vec![0.0_f64; d];
@@ -732,11 +764,16 @@ fn probe_constant_hessian<T: Target + ?Sized>(
     let mut x_m = vec![0.0_f64; d];
     let mut hv1 = vec![0.0_f64; d];
     let mut hv2 = vec![0.0_f64; d];
+    let mut d_base = vec![0.0_f64; d];
+    let mut d_pos = vec![0.0_f64; d];
+    let mut d_neg = vec![0.0_f64; d];
+    let mut expected = vec![0.0_f64; d];
     let mut v = vec![0.0_f64; d];
 
-    // 4 directional central-difference HVPs at anchor and anchor2 (16 gradient evals total).
+    // 4 random directions: local HVPs + local 3-point skew symmetry + far-shell linearity/skew.
     let eps_fd = 1e-4;
-    let rel_tol = if d >= 40 { 1e-3 } else { 5e-4 };
+    let rel_tol = 5e-4;
+    let base_shell = 0.75_f64;
     for _dir in 0..4 {
         let mut vn_sq = 0.0_f64;
         for j in 0..d {
@@ -749,7 +786,7 @@ fn probe_constant_hessian<T: Target + ?Sized>(
             v[j] *= inv_vn * diag_scale[j];
         }
 
-        // HVP at anchor
+        // HVP at anchor + local 3-point skew symmetry check (0 extra evals).
         for j in 0..d {
             x_p[j] = anchor[j] + eps_fd * v[j];
             x_m[j] = anchor[j] - eps_fd * v[j];
@@ -757,11 +794,28 @@ fn probe_constant_hessian<T: Target + ?Sized>(
         let lp1 = target.log_density_grad(&x_p, &mut g_p);
         let lm1 = target.log_density_grad(&x_m, &mut g_m);
         evals += 2;
-        if !lp1.is_finite() || !lm1.is_finite() {
+        if !lp1.is_finite()
+            || !lm1.is_finite()
+            || !g_p.iter().all(|x| x.is_finite())
+            || !g_m.iter().all(|x| x.is_finite())
+        {
             return (false, evals);
         }
+        let mut skew_sq = 0.0_f64;
+        let mut lin_sq = 0.0_f64;
         for j in 0..d {
+            let s = diag_scale[j];
+            let sk = s * (g_p[j] + g_m[j] - 2.0 * g_anchor[j]);
+            let ln = s * 0.5 * (g_p[j] - g_m[j]);
+            skew_sq += sk * sk;
+            lin_sq += ln * ln;
             hv1[j] = (g_p[j] - g_m[j]) / (2.0 * eps_fd);
+        }
+        if !skew_sq.is_finite() || !lin_sq.is_finite() || lin_sq <= 1e-24 {
+            return (false, evals);
+        }
+        if (skew_sq / lin_sq).sqrt() > rel_tol {
+            return (false, evals);
         }
 
         // HVP at anchor2
@@ -772,26 +826,96 @@ fn probe_constant_hessian<T: Target + ?Sized>(
         let lp2 = target.log_density_grad(&x_p, &mut g_p);
         let lm2 = target.log_density_grad(&x_m, &mut g_m);
         evals += 2;
-        if !lp2.is_finite() || !lm2.is_finite() {
+        if !lp2.is_finite()
+            || !lm2.is_finite()
+            || !g_p.iter().all(|x| x.is_finite())
+            || !g_m.iter().all(|x| x.is_finite())
+        {
             return (false, evals);
         }
         for j in 0..d {
             hv2[j] = (g_p[j] - g_m[j]) / (2.0 * eps_fd);
         }
+        let Some(rel_hv) = whitened_rel_err(&hv1, &hv2) else {
+            return (false, evals);
+        };
+        if rel_hv > rel_tol {
+            return (false, evals);
+        }
 
-        let mut diff_sq = 0.0_f64;
-        let mut ref_sq = 0.0_f64;
+        // Base macroscopic step at `0.75 * v`: verify agreement with local HVP.
         for j in 0..d {
-            let diff = hv1[j] - hv2[j];
-            diff_sq += diff * diff;
-            ref_sq += hv1[j] * hv1[j] + hv2[j] * hv2[j];
+            x_p[j] = anchor[j] + base_shell * v[j];
         }
-        if !diff_sq.is_finite() || ref_sq <= 1e-18 {
+        let lp_base = target.log_density_grad(&x_p, &mut g_p);
+        evals += 1;
+        if !lp_base.is_finite() || !g_p.iter().all(|x| x.is_finite()) {
             return (false, evals);
         }
-        let rel = (diff_sq / (0.5 * ref_sq)).sqrt();
-        if rel > rel_tol {
+        for j in 0..d {
+            d_base[j] = g_p[j] - g_anchor[j];
+            expected[j] = base_shell * hv1[j];
+        }
+        let Some(rel_base) = whitened_rel_err(&d_base, &expected) else {
             return (false, evals);
+        };
+        if rel_base > rel_tol {
+            return (false, evals);
+        }
+
+        // Far-shell quadratic agreement & 3-point skew symmetry at dimension-scaled shells
+        // (`>= sqrt(d)` and `>= 2 * sqrt(d)` so probes always reach outside the typical set).
+        let r_typ = (d as f64).sqrt();
+        for shell in [3.0_f64.max(r_typ), 6.0_f64.max(2.0 * r_typ)] {
+            for j in 0..d {
+                x_p[j] = anchor[j] + shell * v[j];
+                x_m[j] = anchor[j] - shell * v[j];
+            }
+            let lpp = target.log_density_grad(&x_p, &mut g_p);
+            let lpm = target.log_density_grad(&x_m, &mut g_m);
+            evals += 2;
+            if !lpp.is_finite()
+                || !lpm.is_finite()
+                || !g_p.iter().all(|x| x.is_finite())
+                || !g_m.iter().all(|x| x.is_finite())
+            {
+                return (false, evals);
+            }
+            let ratio = shell / base_shell;
+            let mut far_skew_sq = 0.0_f64;
+            let mut far_ref_sq = 0.0_f64;
+            for j in 0..d {
+                d_pos[j] = g_p[j] - g_anchor[j];
+                d_neg[j] = g_m[j] - g_anchor[j];
+                expected[j] = ratio * d_base[j];
+                let s = diag_scale[j];
+                let wp = s * d_pos[j];
+                let wm = s * d_neg[j];
+                let sk = wp + wm;
+                far_skew_sq += sk * sk;
+                far_ref_sq += wp * wp + wm * wm;
+            }
+            if !far_skew_sq.is_finite() || !far_ref_sq.is_finite() || far_ref_sq <= 1e-18 {
+                return (false, evals);
+            }
+            if (far_skew_sq / (0.5 * far_ref_sq)).sqrt() > rel_tol {
+                return (false, evals);
+            }
+            let Some(rel_pos) = whitened_rel_err(&d_pos, &expected) else {
+                return (false, evals);
+            };
+            if rel_pos > rel_tol {
+                return (false, evals);
+            }
+            for j in 0..d {
+                expected[j] = -ratio * d_base[j];
+            }
+            let Some(rel_neg) = whitened_rel_err(&d_neg, &expected) else {
+                return (false, evals);
+            };
+            if rel_neg > rel_tol {
+                return (false, evals);
+            }
         }
     }
     (true, evals)
@@ -1534,26 +1658,9 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
         };
     }
 
-    // Check constant Hessian early when only 1 initial cluster is found so high-dimensional
-    // exact Gaussians (e.g., `ill_cond_gaussian_100d`) skip all redispersion and
-    // transverse-score ascents immediately. In low dimensions (`d < 16`), keep redispersion
-    // alive because a local HVP probe within 0.75 sigma cannot see a well-separated second
-    // Gaussian mode (e.g., 8 sigma away).
-    let mut early_constant_hessian: Option<bool> = None;
-    if initial_clusters.len() == 1 && initial_clusters[0].0.converged {
-        let (is_const, ev) = probe_constant_hessian(
-            target,
-            &initial_clusters[0].0.mode,
-            &initial_clusters[0].0.diag_scale,
-            cfg.seed,
-        );
-        evals_used += ev;
-        early_constant_hessian = Some(is_const);
-    }
-    let skip_redispersion = early_constant_hessian == Some(true) && d >= 16;
-
-    // Look for further modes around the best converged one found, using unit-sphere
-    // Mahalanobis-normalized radii so high-d starts do not blow up by sqrt(d).
+    // Always run dispersed starts around the best converged mode in black-box scouting:
+    // a locally quadratic mode cannot rule out a separated second mode (e.g., an unequal-scale
+    // Gaussian mixture) without actually probing away from the first basin.
     let mut raw_extra: Vec<RawScoutEndpoint> = Vec::new();
     let mut cached_anchor_laplace: Option<(Vec<f64>, Option<f64>, Option<Vec<f64>>)> = None;
     let best_anchor = initial_clusters
@@ -1563,7 +1670,7 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
         .max_by(|a, b| a.mode_lp.total_cmp(&b.mode_lp))
         .map(|r| (r.mode.clone(), r.diag_scale.clone(), r.mode_lp));
 
-    if !skip_redispersion && let Some((center, scale, mode_lp)) = &best_anchor {
+    if let Some((center, scale, mode_lp)) = &best_anchor {
         // Compute anchor local Cholesky once (reused for redispersion, transverse-score
         // search, final basin scoring, and MultiChartBridge).
         let anchor_chol = if d <= 32 && 2 * d <= cfg.n_starts * cfg.max_evals_per_start {
@@ -1599,6 +1706,37 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
         let redisp = ascend_all(&again);
         evals_used += redisp.iter().map(|r| r.evals).sum::<usize>();
         raw_extra.extend(redisp);
+
+        // Origin-antipodal reflection probe: if all initial starts collapsed to a single
+        // displaced mode `center` (e.g., an unequal-scale separated mixture where the wider
+        // mode dominates near the origin), probe across the origin (`-center`, `-1.5 * center`)
+        // so a narrower separated mode cannot hide in a small solid angle.
+        if initial_clusters.len() == 1 && scaled_l2(center, scale, &origin, scale) >= 2.0 {
+            let max_step = 4.0 * dot(scale, scale).sqrt();
+            let anti_cfg = ScoutConfig {
+                max_iters: cfg.max_iters.min(35),
+                max_evals_per_start: cfg.max_evals_per_start.min(72),
+                ..cfg
+            };
+            for &alpha in &[1.0_f64, 1.5_f64] {
+                let start_x: Vec<f64> = center.iter().map(|&c| -alpha * c).collect();
+                let mut gs = vec![0.0_f64; d];
+                let lps = target.log_density_grad(&start_x, &mut gs);
+                evals_used += 1;
+                if lps.is_finite() && gs.iter().all(|v| v.is_finite()) {
+                    let ep = lbfgs_ascend(target, start_x, lps, gs, anti_cfg, max_step, 0, None);
+                    evals_used += ep.evals;
+                    if ep.valid {
+                        let found_distinct = ep.converged
+                            && scaled_l2(center, scale, &ep.mode, &ep.diag_scale) >= 2.0;
+                        raw_extra.push(ep);
+                        if found_distinct {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         // Transverse-score discovery for rotated / elliptical mixtures.
         let ts_budget = (cfg.n_starts * cfg.max_evals_per_start / 2).max(32);
@@ -1693,7 +1831,7 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
             n_pruned_traps: 0,
             multimodal: false,
             barrier_nats: None,
-            constant_hessian: early_constant_hessian.unwrap_or(false),
+            constant_hessian: false,
             evals_used,
         };
     }
@@ -1740,8 +1878,7 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
             {
                 (cmass, cchol.clone())
             } else if cluster.converged
-                && (compute_all_laplace
-                    || (d <= 32 && affordable && n_raw_clusters == 1 && !skip_redispersion))
+                && (compute_all_laplace || (d <= 32 && affordable && n_raw_clusters == 1))
             {
                 let (m, l, ev_l) =
                     laplace_log_mass(target, &cluster.mode, &refined_scale, cluster.mode_lp);
@@ -1833,9 +1970,11 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
         }
 
         // Pairwise separating-plane barriers + constrained peak promotion (Astra P1 #5).
+        // Include minority surviving basins down to 0.5% weight so separated asymmetric mixtures
+        // (e.g. 96/4 or 98/2) are never silently dropped as unimodal.
         let modes: Vec<&DiscoveredBasin> = survivors
             .iter()
-            .filter(|b| b.weight >= 0.05 && b.converged)
+            .filter(|b| b.weight >= 0.005 && b.converged)
             .take(4)
             .collect();
         barrier_nats = None;
@@ -1917,23 +2056,17 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
             continue;
         }
 
-        // Fast constant-Hessian probe only for unimodal targets (reusing early check only when
-        // a single surviving basin remains).
-        let constant_hessian = if !multimodal && !survivors.is_empty() {
-            if survivors.len() == 1
-                && let Some(cached) = early_constant_hessian
-            {
-                cached
-            } else {
-                let (is_const, ev) = probe_constant_hessian(
-                    target,
-                    &survivors[0].mode,
-                    &survivors[0].diag_scale,
-                    cfg.seed,
-                );
-                evals_used += ev;
-                is_const
-            }
+        // Constant-Hessian probe only for strictly single-basin unimodal targets after dispersed
+        // scouting completes. Never certify `constant_hessian` when multiple basins survived.
+        let constant_hessian = if !multimodal && survivors.len() == 1 {
+            let (is_const, ev) = probe_constant_hessian(
+                target,
+                &survivors[0].mode,
+                &survivors[0].diag_scale,
+                cfg.seed,
+            );
+            evals_used += ev;
+            is_const
         } else {
             false
         };
@@ -2460,8 +2593,10 @@ mod tests {
     }
 
     #[test]
-    fn constant_hessian_gaussian_skips_redispersion() {
-        // 32D ill-conditioned Gaussian: redispersion would spend ~8 extra full L-BFGS ascents.
+    fn constant_hessian_gaussian_certifies_after_redispersion() {
+        // 32D ill-conditioned Gaussian and isotropic Gaussian: black-box scouting always runs
+        // dispersed starts to guard against separated modes, and still certifies exact Gaussians
+        // as constant-Hessian unimodal targets.
         let d = 32;
         let t = Density(d, move |x: &[f64], g: &mut [f64]| {
             let mut lp = 0.0;
@@ -2478,16 +2613,7 @@ mod tests {
         assert!(report.constant_hessian, "must certify constant Hessian");
         assert!(!report.multimodal);
         assert_eq!(report.basins.len(), 1);
-        // Compare against a 16-start isotropic Gaussian vs redispersion (8 extra starts):
-        // With redispersion skipped, evals_used is strictly under 16 * ~50 + overhead (850),
-        // whereas 8 extra full L-BFGS ascents in 32D push it well over 1000.
-        assert!(
-            report.evals_used < 850,
-            "expected redispersion to be skipped, but evals_used={}",
-            report.evals_used
-        );
-        // Verify on an isotropic 32D Gaussian where each L-BFGS start converges cleanly
-        // in ~8 evals that total evals stay minimal (no redispersion or transverse search).
+
         let iso = Density(d, move |x: &[f64], g: &mut [f64]| {
             let mut lp = 0.0;
             for j in 0..d {
@@ -2499,10 +2625,6 @@ mod tests {
         let iso_report = run_parallel_scout(&iso, cfg);
         assert!(iso_report.constant_hessian);
         assert!(!iso_report.multimodal);
-        assert!(
-            iso_report.evals_used < 220,
-            "expected isotropic 32D Gaussian to skip redispersion, got {}",
-            iso_report.evals_used
-        );
+        assert_eq!(iso_report.basins.len(), 1);
     }
 }

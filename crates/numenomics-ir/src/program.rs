@@ -9,6 +9,7 @@
 //!
 //! [`CompiledDensity`]: crate::CompiledDensity
 
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -193,6 +194,8 @@ struct Step {
 #[derive(Clone, Debug, PartialEq)]
 enum Op {
     Un(UnOp, Index),
+    /// Fused `tanh(x)` recognized from `2 * sigmoid(2 * x) - 1`.
+    Tanh(Index),
     Bin(BinOp, Index, Index),
     /// Unrelated operations in order; a step may read the results of earlier ones.
     Steps(Vec<Step>),
@@ -220,7 +223,16 @@ const fn n_aux(op: OpKind) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum OpKind {
     Un(UnOp),
+    Tanh,
     Bin(BinOp),
+}
+
+/// Monotonic identifier for [`Program`] instances so [`ProgramScratch`] copies immutable
+/// constants only when first bound to a program (`0` is reserved for an unbound scratch).
+static NEXT_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_program_id() -> u64 {
+    NEXT_PROGRAM_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Buffers of a [`Program`]. After [`Program::forward`], `vals` holds the slots, the constants
@@ -232,15 +244,28 @@ pub(crate) struct ProgramScratch {
     aux: Vec<f64>,
     pub(crate) ta: Vec<f64>,
     pub(crate) tb: Vec<f64>,
+    /// Identifier of the [`Program`] whose constants are currently loaded in `vals`.
+    bound_program_id: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct Program {
+    id: u64,
     n_slots: usize,
     constants: Vec<f64>,
     n_vals: usize,
     n_aux: usize,
     batches: Vec<Batch>,
+}
+
+impl PartialEq for Program {
+    fn eq(&self, other: &Self) -> bool {
+        self.n_slots == other.n_slots
+            && self.constants == other.constants
+            && self.n_vals == other.n_vals
+            && self.n_aux == other.n_aux
+            && self.batches == other.batches
+    }
 }
 
 impl Program {
@@ -256,11 +281,16 @@ impl Program {
         self.run(scratch);
     }
 
-    /// Size the buffers and store the constants.
+    /// Size the buffers and store the constants. Skipped when `scratch` is already bound to
+    /// this program because constants are read-only and never overwritten by [`Self::run`].
     pub(crate) fn prepare(&self, scratch: &mut ProgramScratch) {
+        if scratch.bound_program_id == self.id && scratch.vals.len() == self.n_vals {
+            return;
+        }
         scratch.vals.resize(self.n_vals, 0.0);
         scratch.aux.resize(self.n_aux, 0.0);
         scratch.vals[self.n_slots..][..self.constants.len()].copy_from_slice(&self.constants);
+        scratch.bound_program_id = self.id;
     }
 
     /// Compute every result from the slots in `scratch.vals`, after [`Self::prepare`].
@@ -296,6 +326,10 @@ impl Program {
                         }
                     }
                 }
+                Op::Tanh(a) => {
+                    let a = a.slice(done, n, ta);
+                    vmath::tanh(a, out);
+                }
                 Op::Bin(BinOp::LogAddExp, a, b) => {
                     let (a, b) = (a.slice(done, n, ta), b.slice(done, n, tb));
                     let (da, db) = aux[batch.aux..batch.aux + 2 * n].split_at_mut(n);
@@ -318,6 +352,7 @@ impl Program {
                         let a = vals[s.a as usize];
                         vals[at] = match s.op {
                             OpKind::Un(op) => apply_un(op, &a),
+                            OpKind::Tanh => a.tanh(),
                             OpKind::Bin(op) => apply_bin(op, a, vals[s.b as usize]),
                         };
                     }
@@ -332,8 +367,12 @@ impl Program {
 
     /// Zeroed adjoints of every value.
     pub(crate) fn clear_adjoints(&self, scratch: &mut ProgramScratch) {
-        scratch.adj.clear();
-        scratch.adj.resize(self.n_vals, 0.0);
+        if scratch.adj.len() == self.n_vals {
+            scratch.adj.fill(0.0);
+        } else {
+            scratch.adj.clear();
+            scratch.adj.resize(self.n_vals, 0.0);
+        }
     }
 
     /// Propagate the adjoints back to the slots.
@@ -344,6 +383,7 @@ impl Program {
             aux,
             ta,
             tb,
+            ..
         } = scratch;
         // Constants need no adjoint.
         let constants = self.n_slots..self.n_slots + self.constants.len();
@@ -376,6 +416,21 @@ impl Program {
                     }));
                     a.scatter_add(done, g, Operand::Slice(tb));
                 }
+                Op::Tanh(a) => match a {
+                    Index::Run(s) => vmath::add_tanh_grad(&mut done[*s..*s + n], g, out),
+                    Index::Same(i) => {
+                        let mut sum = 0.0;
+                        for (&gi, &ti) in g.iter().zip(out) {
+                            sum += gi * ti.mul_add(-ti, 1.0);
+                        }
+                        done[*i] += sum;
+                    }
+                    Index::List(ids) => {
+                        for ((&i, &gi), &ti) in ids.iter().zip(&*g).zip(out) {
+                            done[i as usize] += gi * ti.mul_add(-ti, 1.0);
+                        }
+                    }
+                },
                 Op::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) => {
                     if active(a) {
                         a.scatter_add(done, g, one);
@@ -437,6 +492,10 @@ impl Program {
                             OpKind::Un(op) => {
                                 adj[s.a as usize] += g * un_derivative(op, a, vals[at]);
                             }
+                            OpKind::Tanh => {
+                                let t = vals[at];
+                                adj[s.a as usize] += g * t.mul_add(-t, 1.0);
+                            }
                             OpKind::Bin(op) => {
                                 let (da, db) = bin_derivatives(op, a, vals[s.b as usize]);
                                 adj[s.a as usize] += g * da;
@@ -451,11 +510,15 @@ impl Program {
                     }
                     let n_in = map.n_in();
                     let x = args.slice(vals, n_in, ta);
-                    tb.clear();
-                    tb.resize(n_in, 0.0);
                     let work = &mut aux[batch.aux..batch.aux + map.n_work()];
-                    map.vjp(x, out, work, g, tb);
-                    args.scatter_add(done, tb, one);
+                    if let Index::Run(s) = args {
+                        map.vjp(x, out, work, g, &mut done[*s..*s + n_in]);
+                    } else {
+                        tb.clear();
+                        tb.resize(n_in, 0.0);
+                        map.vjp(x, out, work, g, tb);
+                        args.scatter_add(done, tb, one);
+                    }
                 }
             }
         }
@@ -885,17 +948,207 @@ impl ProgramBuilder {
 
     /// Lay out everything `roots` depend on. Returns the program and the value position of
     /// each node (`u32::MAX` for unused ones).
-    pub(crate) fn finish(mut self, roots: &[u32]) -> (Program, Vec<u32>) {
+    pub(crate) fn finish(self, roots: &[u32]) -> (Program, Vec<u32>) {
         let n = self.tape.nodes.len();
-        let replaced = self.fuse_recurrences();
-        if replaced.is_empty() {
-            return self.lay_out(roots);
+        let mut id_map: Vec<u32> = (0..node_id(n)).collect();
+        let mut cur_roots = roots.to_vec();
+        let mut builder = self;
+        for pass in [Self::fuse_recurrences_pass, Self::fuse_log_sum_exp_pass] {
+            let replaced = pass(&mut builder, &cur_roots);
+            if !replaced.is_empty() {
+                let (next_builder, new_id) = builder.substituted(&cur_roots, &replaced);
+                for id in &mut id_map {
+                    if *id != u32::MAX {
+                        *id = new_id.get(*id as usize).copied().unwrap_or(u32::MAX);
+                    }
+                }
+                cur_roots = cur_roots.iter().map(|&r| new_id[r as usize]).collect();
+                builder = next_builder;
+            }
         }
-        let (fused, new_id) = self.substituted(roots, &replaced);
-        let new_roots: Vec<u32> = roots.iter().map(|&r| new_id[r as usize]).collect();
-        let (program, position) = fused.lay_out(&new_roots);
+        let (program, position) = builder.lay_out(&cur_roots);
         let old_position = |&id: &u32| position.get(id as usize).copied().unwrap_or(u32::MAX);
-        (program, new_id[..n].iter().map(old_position).collect())
+        (program, id_map.iter().map(old_position).collect())
+    }
+
+    fn fuse_recurrences_pass(&mut self, _roots: &[u32]) -> HashMap<u32, u32> {
+        self.fuse_recurrences()
+    }
+
+    /// Find chains/trees of `BinOp::LogAddExp` with `>= 3` leaves and fuse equal-width
+    /// independent rows into one [`ArrayMap::LogSumExpRows`] call.
+    fn fuse_log_sum_exp_pass(&mut self, roots: &[u32]) -> HashMap<u32, u32> {
+        if !self
+            .tape
+            .nodes
+            .iter()
+            .any(|node| matches!(node, TNode::Bin(BinOp::LogAddExp, _, _)))
+        {
+            return HashMap::new();
+        }
+        let n = self.tape.nodes.len();
+        let mut reachable = vec![false; n];
+        for &r in roots {
+            reachable[r as usize] = true;
+        }
+        for i in (0..n).rev() {
+            if !reachable[i] {
+                continue;
+            }
+            match self.tape.nodes[i] {
+                TNode::Un(_, a) => reachable[a as usize] = true,
+                TNode::Bin(_, a, b) => {
+                    reachable[a as usize] = true;
+                    reachable[b as usize] = true;
+                }
+                TNode::Slot(s) => {
+                    if let Some(c) = self.call_index(s) {
+                        for &a in &self.calls[c].args {
+                            reachable[a as usize] = true;
+                        }
+                    }
+                }
+                TNode::Const(_) | TNode::Hole => {}
+            }
+        }
+        let mut use_count = vec![0_u32; n];
+        let mut non_lse_user = vec![false; n];
+        for &r in roots {
+            non_lse_user[r as usize] = true;
+        }
+        let mut call_counted = vec![false; self.calls.len()];
+        for i in 0..n {
+            if !reachable[i] {
+                continue;
+            }
+            match self.tape.nodes[i] {
+                TNode::Un(_, a) => {
+                    use_count[a as usize] += 1;
+                    non_lse_user[a as usize] = true;
+                }
+                TNode::Bin(BinOp::LogAddExp, a, b) => {
+                    use_count[a as usize] += 1;
+                    use_count[b as usize] += 1;
+                }
+                TNode::Bin(_, a, b) => {
+                    use_count[a as usize] += 1;
+                    use_count[b as usize] += 1;
+                    non_lse_user[a as usize] = true;
+                    non_lse_user[b as usize] = true;
+                }
+                TNode::Slot(s) => {
+                    if let Some(c) = self.call_index(s)
+                        && !call_counted[c]
+                    {
+                        call_counted[c] = true;
+                        for &a in &self.calls[c].args {
+                            use_count[a as usize] += 1;
+                            non_lse_user[a as usize] = true;
+                        }
+                    }
+                }
+                TNode::Const(_) | TNode::Hole => {}
+            }
+        }
+        let mut fusible: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut is_fusible_root = vec![false; n];
+        for i in 0..n {
+            if !reachable[i]
+                || !matches!(self.tape.nodes[i], TNode::Bin(BinOp::LogAddExp, _, _))
+                || !(non_lse_user[i] || use_count[i] > 1)
+            {
+                continue;
+            }
+            let r = node_id(i);
+            let mut leaves = Vec::new();
+            let mut stack = vec![r];
+            while let Some(cur) = stack.pop() {
+                if cur != r && (non_lse_user[cur as usize] || use_count[cur as usize] > 1) {
+                    leaves.push(cur);
+                    continue;
+                }
+                if let TNode::Bin(BinOp::LogAddExp, a, b) = self.node(cur) {
+                    stack.push(b);
+                    stack.push(a);
+                } else {
+                    leaves.push(cur);
+                }
+            }
+            if leaves.len() >= 3 {
+                is_fusible_root[i] = true;
+                fusible.push((r, leaves));
+            }
+        }
+        if fusible.is_empty() {
+            return HashMap::new();
+        }
+        // Rank each node by the longest chain of fusible LSE roots strictly below it, so all
+        // roots in the same `(rank, cols)` group are mutually independent.
+        let mut lse_rank = vec![0_u32; n];
+        for i in 0..n {
+            if !reachable[i] {
+                continue;
+            }
+            let dep_rank =
+                |dep: u32| lse_rank[dep as usize] + u32::from(is_fusible_root[dep as usize]);
+            lse_rank[i] = match self.tape.nodes[i] {
+                TNode::Un(_, a) => dep_rank(a),
+                TNode::Bin(_, a, b) => dep_rank(a).max(dep_rank(b)),
+                TNode::Slot(s) => self.call_index(s).map_or(0, |c| {
+                    self.calls[c]
+                        .args
+                        .iter()
+                        .map(|&a| dep_rank(a))
+                        .max()
+                        .unwrap_or(0)
+                }),
+                TNode::Const(_) | TNode::Hole => 0,
+            };
+        }
+        let mut groups: BTreeMap<(u32, usize), Vec<(u32, Vec<u32>)>> = BTreeMap::new();
+        for (r, leaves) in fusible {
+            groups
+                .entry((lse_rank[r as usize], leaves.len()))
+                .or_default()
+                .push((r, leaves));
+        }
+        let mut replaced = HashMap::new();
+        for ((_, cols), group) in groups {
+            let rows = group.len();
+            let mut args = Vec::with_capacity(rows * cols);
+            for (_, leaves) in &group {
+                args.extend_from_slice(leaves);
+            }
+            let out = self.call(ArrayMap::LogSumExpRows { rows, cols }, args);
+            replaced.extend(group.into_iter().map(|(r, _)| r).zip(out));
+        }
+        replaced
+    }
+
+    /// If `id` computes `2 * sigmoid(2 * x) - 1`, return `Some(x)`.
+    #[allow(clippy::float_cmp)] // Exact algebraic identity for `tanh(x)`.
+    fn match_tanh(&self, id: u32) -> Option<u32> {
+        let two_s = match self.node(id) {
+            TNode::Bin(BinOp::Sub, a, b) if self.as_const(b) == Some(1.0) => a,
+            TNode::Bin(BinOp::Add, a, b) if self.as_const(b) == Some(-1.0) => a,
+            TNode::Bin(BinOp::Add, a, b) if self.as_const(a) == Some(-1.0) => b,
+            _ => return None,
+        };
+        let s = match self.node(two_s) {
+            TNode::Bin(BinOp::Mul, a, b) if self.as_const(b) == Some(2.0) => a,
+            TNode::Bin(BinOp::Mul, a, b) if self.as_const(a) == Some(2.0) => b,
+            TNode::Bin(BinOp::Add, a, b) if a == b => a,
+            _ => return None,
+        };
+        let TNode::Un(UnOp::Sigmoid, two_x) = self.node(s) else {
+            return None;
+        };
+        match self.node(two_x) {
+            TNode::Bin(BinOp::Mul, a, b) if self.as_const(b) == Some(2.0) => Some(a),
+            TNode::Bin(BinOp::Mul, a, b) if self.as_const(a) == Some(2.0) => Some(b),
+            TNode::Bin(BinOp::Add, a, b) if a == b => Some(a),
+            _ => None,
+        }
     }
 
     /// Operands of a node.
@@ -1087,12 +1340,19 @@ impl ProgramBuilder {
     fn lay_out(&self, roots: &[u32]) -> (Program, Vec<u32>) {
         let n_slots = self.n_slots;
         let nodes = &self.tape.nodes;
+        let tanh_arg: Vec<Option<u32>> = (0..nodes.len())
+            .map(|i| self.match_tanh(node_id(i)))
+            .collect();
         let mut needed = vec![false; nodes.len()];
         for &r in roots {
             needed[r as usize] = true;
         }
         for i in (0..nodes.len()).rev() {
             if needed[i] {
+                if let Some(x) = tanh_arg[i] {
+                    needed[x as usize] = true;
+                    continue;
+                }
                 match nodes[i] {
                     TNode::Un(_, a) => needed[a as usize] = true,
                     TNode::Bin(_, a, b) => {
@@ -1116,18 +1376,22 @@ impl ProgramBuilder {
         for (i, n) in nodes.iter().enumerate().filter(|&(i, _)| needed[i]) {
             let after =
                 |args: &[u32]| 1 + args.iter().map(|&a| level[a as usize]).max().unwrap_or(0);
-            let (kind, lv) = match *n {
-                TNode::Slot(s) => match self.call_index(s) {
-                    None => {
-                        position[i] = node_id(s);
-                        continue;
-                    }
-                    Some(c) => (GroupKind::Call(c), after(&self.calls[c].args)),
-                },
-                TNode::Const(_) => continue,
-                TNode::Hole => unreachable!("holes are refused on import"),
-                TNode::Un(op, a) => (GroupKind::Scalar(OpKind::Un(op)), after(&[a])),
-                TNode::Bin(op, a, b) => (GroupKind::Scalar(OpKind::Bin(op)), after(&[a, b])),
+            let (kind, lv) = if let Some(x) = tanh_arg[i] {
+                (GroupKind::Scalar(OpKind::Tanh), after(&[x]))
+            } else {
+                match *n {
+                    TNode::Slot(s) => match self.call_index(s) {
+                        None => {
+                            position[i] = node_id(s);
+                            continue;
+                        }
+                        Some(c) => (GroupKind::Call(c), after(&self.calls[c].args)),
+                    },
+                    TNode::Const(_) => continue,
+                    TNode::Hole => unreachable!("holes are refused on import"),
+                    TNode::Un(op, a) => (GroupKind::Scalar(OpKind::Un(op)), after(&[a])),
+                    TNode::Bin(op, a, b) => (GroupKind::Scalar(OpKind::Bin(op)), after(&[a, b])),
+                }
             };
             level[i] = lv;
             let g = *group_of.entry((lv, kind)).or_insert_with(|| {
@@ -1139,10 +1403,15 @@ impl ProgramBuilder {
         groups.sort_by_key(|g| g.0);
         // One operand of every member of a scalar group.
         let operand = |ids: &[u32], second: bool| -> Vec<u32> {
-            let of = |&id: &u32| match nodes[id as usize] {
-                TNode::Bin(_, _, b) if second => b,
-                TNode::Un(_, a) | TNode::Bin(_, a, _) => a,
-                _ => unreachable!("only operations are grouped"),
+            let of = |&id: &u32| {
+                if let Some(x) = tanh_arg[id as usize] {
+                    return x;
+                }
+                match nodes[id as usize] {
+                    TNode::Bin(_, _, b) if second => b,
+                    TNode::Un(_, a) | TNode::Bin(_, a, _) => a,
+                    _ => unreachable!("only operations are grouped"),
+                }
             };
             ids.iter().map(of).collect()
         };
@@ -1155,6 +1424,9 @@ impl ProgramBuilder {
                 continue;
             }
             for second in [false, true] {
+                if second && !matches!(kind, GroupKind::Scalar(OpKind::Bin(_))) {
+                    continue;
+                }
                 let mut ids = operand(ids, second);
                 ids.retain(|&id| self.as_const(id).is_some());
                 if ids.iter().any(|&id| id != ids[0]) {
@@ -1170,6 +1442,7 @@ impl ProgramBuilder {
             }
         }
         let mut program = Program {
+            id: next_program_id(),
             n_slots,
             n_vals: n_slots + constants.len(),
             constants,
@@ -1191,10 +1464,14 @@ impl ProgramBuilder {
                 }
                 GroupKind::Scalar(op) if ids.len() < MIN_BATCH => {
                     for id in ids {
-                        let (a, b) = match nodes[id as usize] {
-                            TNode::Bin(_, a, b) => (a, b),
-                            TNode::Un(_, a) => (a, a),
-                            _ => unreachable!("only operations are grouped"),
+                        let (a, b) = if let Some(x) = tanh_arg[id as usize] {
+                            (x, x)
+                        } else {
+                            match nodes[id as usize] {
+                                TNode::Bin(_, a, b) => (a, b),
+                                TNode::Un(_, a) => (a, a),
+                                _ => unreachable!("only operations are grouped"),
+                            }
                         };
                         position[id as usize] = node_id(program.n_vals);
                         let (a, b) = (position[a as usize], position[b as usize]);
@@ -1211,7 +1488,7 @@ impl ProgramBuilder {
                         operand(&ids, second).into_iter().map(at).collect()
                     };
                     let columns = match op {
-                        OpKind::Un(_) => vec![column(false)],
+                        OpKind::Un(_) | OpKind::Tanh => vec![column(false)],
                         OpKind::Bin(_) => vec![column(false), column(true)],
                     };
                     let (order, segments) = arrange(&columns);
@@ -1224,6 +1501,7 @@ impl ProgramBuilder {
                         let mut next = || columns.next().expect("one index per operand");
                         let batch = match op {
                             OpKind::Un(op) => Op::Un(op, next()),
+                            OpKind::Tanh => Op::Tanh(next()),
                             OpKind::Bin(op) => Op::Bin(op, next(), next()),
                         };
                         program.push(batch, n, n * n_aux(op));
@@ -1536,5 +1814,128 @@ mod tests {
             let id = b.expr(&e).unwrap();
             assert_eq!(b.range(id), want, "{e:?}");
         }
+    }
+
+    #[test]
+    fn scratch_constants_are_cached_per_program_and_reloaded_across_programs() {
+        let mut b1 = ProgramBuilder::new(2, Vec::new());
+        let r1 = b1
+            .expr(&(Expr::c(3.5) * Expr::Slot(0) + Expr::c(-1.25) * Expr::Slot(1) + Expr::c(7.0)))
+            .unwrap();
+        let (p1, pos1) = b1.finish(&[r1]);
+
+        let mut b2 = ProgramBuilder::new(2, Vec::new());
+        let r2 = b2
+            .expr(&(Expr::c(-2.0) * Expr::Slot(0) + Expr::c(4.75) * Expr::Slot(1) + Expr::c(0.5)))
+            .unwrap();
+        let (p2, pos2) = b2.finish(&[r2]);
+        assert_ne!(p1.id, p2.id);
+
+        let mut sc = ProgramScratch::default();
+        assert_eq!(sc.bound_program_id, 0);
+
+        let eval = |p: &Program, pos: &[u32], root: u32, x: &[f64], sc: &mut ProgramScratch| {
+            p.forward(sc, |slots| slots.copy_from_slice(x));
+            let at = pos[root as usize] as usize;
+            let v = sc.vals[at];
+            p.clear_adjoints(sc);
+            sc.adj[at] = 1.0;
+            p.reverse(sc);
+            (v, sc.adj[..2].to_vec())
+        };
+
+        let (v1a, g1a) = eval(&p1, &pos1, r1, &[1.0, 2.0], &mut sc);
+        assert_eq!(sc.bound_program_id, p1.id);
+        assert_close(&[v1a], &[3.5 - 2.5 + 7.0], "p1 first");
+        assert_close(&g1a, &[3.5, -1.25], "p1 first grad");
+
+        // Second evaluation reuses cached constants without recopying.
+        let (v1b, g1b) = eval(&p1, &pos1, r1, &[-3.0, 4.0], &mut sc);
+        assert_eq!(sc.bound_program_id, p1.id);
+        assert_close(&[v1b], &[-10.5 - 5.0 + 7.0], "p1 second");
+        assert_close(&g1b, &[3.5, -1.25], "p1 second grad");
+
+        // Switching to a different program reloads constants cleanly.
+        let (v2, g2) = eval(&p2, &pos2, r2, &[1.0, 2.0], &mut sc);
+        assert_eq!(sc.bound_program_id, p2.id);
+        assert_close(&[v2], &[-2.0 + 9.5 + 0.5], "p2");
+        assert_close(&g2, &[-2.0, 4.75], "p2 grad");
+
+        // Switching back to p1 reloads p1's constants cleanly.
+        let (v1c, g1c) = eval(&p1, &pos1, r1, &[2.0, -1.0], &mut sc);
+        assert_eq!(sc.bound_program_id, p1.id);
+        assert_close(&[v1c], &[7.0 + 1.25 + 7.0], "p1 third");
+        assert_close(&g1c, &[3.5, -1.25], "p1 third grad");
+    }
+
+    #[test]
+    fn tanh_pattern_fuses_into_single_op_and_matches_exact_derivatives() {
+        let n = 64;
+        let x: Vec<f64> = (0..n).map(|i| -4.0 + 8.0 * i as f64 / n as f64).collect();
+        let mut b = ProgramBuilder::new(n, Vec::new());
+        let mut roots = Vec::with_capacity(n);
+        for s in 0..n {
+            let e = Expr::c(2.0) * (Expr::c(2.0) * Expr::Slot(s)).sigmoid() - Expr::c(1.0);
+            roots.push(b.expr(&e).unwrap());
+        }
+        let (program, values, gradient) = run(&b, &roots, &x);
+        let tanh_batches = program
+            .batches
+            .iter()
+            .filter(|batch| matches!(batch.op, Op::Tanh(_)))
+            .count();
+        assert_eq!(tanh_batches, 1, "expected 1 fused Op::Tanh batch");
+        assert_eq!(program.n_aux, 0, "fused tanh needs zero aux storage");
+        let want_val: Vec<f64> = x.iter().map(|v| v.tanh()).collect();
+        let want_grad: Vec<f64> = want_val.iter().map(|t| 1.0 - t * t).collect();
+        assert_close(&values, &want_val, "fused tanh values");
+        assert_close(&gradient, &want_grad, "fused tanh grad");
+    }
+
+    #[test]
+    fn log_add_exp_chains_fuse_into_log_sum_exp_rows() {
+        let (rows, cols) = (20, 10);
+        let n = rows * cols;
+        let x: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.37).sin() * 3.0).collect();
+        let mut b = ProgramBuilder::new(n, Vec::new());
+        let mut roots = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut acc = Expr::Slot(r * cols);
+            for j in 1..cols {
+                acc = acc.log_add_exp(Expr::Slot(r * cols + j));
+            }
+            roots.push(b.expr(&acc).unwrap());
+        }
+        let (program, values, gradient) = run(&b, &roots, &x);
+        let lse_maps = program
+            .batches
+            .iter()
+            .filter(|batch| {
+                matches!(
+                    &batch.op,
+                    Op::Map(m, _) if **m == ArrayMap::LogSumExpRows { rows, cols }
+                )
+            })
+            .count();
+        assert_eq!(lse_maps, 1, "expected 1 fused LogSumExpRows batch");
+        assert_eq!(
+            program.n_aux,
+            rows * cols,
+            "LogSumExpRows caches softmax weights (rows * cols, ~44% less than sequential LogAddExp)"
+        );
+
+        let mut want_val = Vec::with_capacity(rows);
+        let mut want_grad = vec![0.0; n];
+        for r in 0..rows {
+            let row = &x[r * cols..(r + 1) * cols];
+            let m = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let lse = m + row.iter().map(|&v| (v - m).exp()).sum::<f64>().ln();
+            want_val.push(lse);
+            for j in 0..cols {
+                want_grad[r * cols + j] = (row[j] - lse).exp();
+            }
+        }
+        assert_close(&values, &want_val, "fused lse values");
+        assert_close(&gradient, &want_grad, "fused lse grad");
     }
 }

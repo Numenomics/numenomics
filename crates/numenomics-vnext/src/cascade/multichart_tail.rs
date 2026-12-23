@@ -15,6 +15,7 @@
 //!   fixed-`z` chart jumps (`modeJump_detailed_balance`), within-chart [`RowMhmcSampler`], and
 //!   deterministic even/odd (DEO) adjacent swaps across `0 = beta_0 < ... < beta_M = 1`.
 
+use std::cell::RefCell;
 use std::sync::Mutex;
 
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -28,6 +29,38 @@ use crate::num::{HALF_LN_2PI, lgamma, logsumexp};
 use crate::sampling::{self, StreamTag};
 use crate::target::Target;
 use crate::tce::pathfinder::MultipathReference;
+
+/// Stack scratch capacity before falling back to thread-local reusable buffers.
+const STACK_SCRATCH_CAP: usize = 128;
+
+thread_local! {
+    /// Leaf-level scratch (`StudentTComponent`, `BridgeChart`).
+    static SCRATCH_A: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    /// Mixture / bridge log-weight term scratch (`StudentTMixture`, `MultiChartResidualBridge`).
+    static SCRATCH_B: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+    /// Mixture / bridge packed gradient scratch (`n_components * d`).
+    static SCRATCH_C: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn with_scratch<R>(
+    tls: &'static std::thread::LocalKey<RefCell<Vec<f64>>>,
+    n: usize,
+    f: impl FnOnce(&mut [f64]) -> R,
+) -> R {
+    if n <= STACK_SCRATCH_CAP {
+        let mut buf = [0.0_f64; STACK_SCRATCH_CAP];
+        f(&mut buf[..n])
+    } else {
+        tls.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < n {
+                buf.resize(n, 0.0);
+            }
+            f(&mut buf[..n])
+        })
+    }
+}
 
 /// Below this `t = b (r - R)` the Taylor series replace `G` and `G'`.
 const SERIES_T: f64 = 1e-3;
@@ -94,17 +127,25 @@ impl RadialF2 {
 
     /// Forward map `y -> (z, log|det dz/dy|)`.
     pub fn forward(&self, y: &[f64]) -> (Vec<f64>, f64) {
+        let mut out = vec![0.0_f64; y.len()];
+        let lad = self.forward_into(y, &mut out);
+        (out, lad)
+    }
+
+    /// Forward map into `out`, returning `log|det dz/dy|` with zero allocations.
+    fn forward_into(&self, y: &[f64], out: &mut [f64]) -> f64 {
         let r = norm(y);
         if self.is_identity() || r <= self.radius_r {
-            return (y.to_vec(), 0.0);
+            out.copy_from_slice(y);
+            return 0.0;
         }
         let p = self.profile(r);
         let scale = p.f / r;
         let d = y.len() as f64;
-        (
-            y.iter().map(|v| scale * v).collect(),
-            p.df.ln() + (d - 1.0) * (p.f.ln() - r.ln()),
-        )
+        for (o, &v) in out.iter_mut().zip(y) {
+            *o = scale * v;
+        }
+        p.df.ln() + (d - 1.0) * (p.f.ln() - r.ln())
     }
 
     /// `log|det dz/dy|` at `y`.
@@ -128,14 +169,49 @@ impl RadialF2 {
 
     /// `J(y)^T g` (the Jacobian `J = (f/r) I + (f' - f/r) y y^T / r^2` is symmetric).
     pub fn jac_t_vec(&self, y: &[f64], g: &[f64]) -> Vec<f64> {
+        let mut out = g.to_vec();
+        self.jac_t_vec_in_place(y, &mut out);
+        out
+    }
+
+    /// In-place `g <- J(y)^T g` with zero allocations.
+    fn jac_t_vec_in_place(&self, y: &[f64], g: &mut [f64]) {
         let r = norm(y);
         if self.is_identity() || r <= self.radius_r {
-            return g.to_vec();
+            return;
         }
         let p = self.profile(r);
         let a = p.f / r;
         let c = (p.df - a) * dot(y, g) / (r * r);
-        y.iter().zip(g).map(|(yi, gi)| a * gi + c * yi).collect()
+        for (gi, &yi) in g.iter_mut().zip(y) {
+            *gi = a * *gi + c * yi;
+        }
+    }
+
+    /// Compute `log|det dz/dy|` and write `J(z)^{-T} (-z - grad_log_abs_det(z))` into `out`
+    /// with zero allocations.
+    fn log_q_grad_terms_into(&self, z: &[f64], out: &mut [f64]) -> f64 {
+        let r = norm(z);
+        if self.is_identity() || r <= self.radius_r {
+            for (o, &zi) in out.iter_mut().zip(z) {
+                *o = -zi;
+            }
+            return 0.0;
+        }
+        let p = self.profile(r);
+        let d = z.len();
+        let lad = p.df.ln() + (d as f64 - 1.0) * (p.f.ln() - r.ln());
+        let dpsi = p.d2f / p.df + (d as f64 - 1.0) * (p.df / p.f - 1.0 / r);
+        let s = dpsi / r;
+        for (o, &zi) in out.iter_mut().zip(z) {
+            *o = -zi - s * zi;
+        }
+        let a = r / p.f;
+        let c = (1.0 / p.df - a) * dot(z, out) / (r * r);
+        for (oi, &zi) in out.iter_mut().zip(z) {
+            *oi = a * *oi + c * zi;
+        }
+        lad
     }
 
     /// `J(y)^{-T} v` with `J^{-1} = (r/f) I + (1/f' - r/f) y y^T / r^2`.
@@ -177,13 +253,22 @@ impl RadialF2 {
     /// Inverse map `z -> y` by bracketed Halley iteration on `f(r) = |z|` over `[R, |z|]`
     /// (relative accuracy `~1e-15`).
     pub fn inverse(&self, z: &[f64]) -> Vec<f64> {
+        let mut out = z.to_vec();
+        self.inverse_in_place(&mut out);
+        out
+    }
+
+    /// In-place inverse map `z <- F^{-1}(z)` with zero allocations.
+    fn inverse_in_place(&self, z: &mut [f64]) {
         let rho = norm(z);
         if self.is_identity() || rho <= self.radius_r {
-            return z.to_vec();
+            return;
         }
         let r = self.inverse_radius(rho);
         let s = r / rho;
-        z.iter().map(|v| s * v).collect()
+        for v in z.iter_mut() {
+            *v *= s;
+        }
     }
 
     /// Solve `f(r) = rho` for `r` (`rho > R`).
@@ -327,59 +412,96 @@ impl BridgeChart {
 
     /// `x = T(z)`.
     pub fn forward(&self, z: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0_f64; self.dim()];
+        self.forward_into(z, &mut out);
+        out
+    }
+
+    /// `out = T(z)` with zero heap allocations.
+    fn forward_into(&self, z: &[f64], out: &mut [f64]) {
         let d = self.dim();
-        let u = match &self.radial {
-            Some(rf) => rf.forward(z).0,
-            None => z.to_vec(),
-        };
-        let lu = linalg::mul_lower(&self.chol, d, &u);
-        self.center.iter().zip(lu).map(|(c, v)| c + v).collect()
+        match &self.radial {
+            Some(rf) => with_scratch(&SCRATCH_A, d, |u| {
+                rf.forward_into(z, u);
+                linalg::mul_lower_into(&self.chol, d, u, out);
+            }),
+            None => {
+                linalg::mul_lower_into(&self.chol, d, z, out);
+            }
+        }
+        for (o, &c) in out.iter_mut().zip(&self.center) {
+            *o += c;
+        }
     }
 
     /// `z = T^{-1}(x)`.
     pub fn inverse(&self, x: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0_f64; self.dim()];
+        self.inverse_into(x, &mut out);
+        out
+    }
+
+    /// `out = T^{-1}(x)` with zero heap allocations.
+    fn inverse_into(&self, x: &[f64], out: &mut [f64]) {
         let d = self.dim();
-        let mut u: Vec<f64> = x.iter().zip(&self.center).map(|(a, b)| a - b).collect();
-        linalg::solve_lower(&self.chol, d, &mut u);
-        match &self.radial {
-            Some(rf) => rf.inverse(&u),
-            None => u,
+        for ((o, &xi), &ci) in out.iter_mut().zip(x).zip(&self.center) {
+            *o = xi - ci;
+        }
+        linalg::solve_lower(&self.chol, d, out);
+        if let Some(rf) = &self.radial {
+            rf.inverse_in_place(out);
         }
     }
 
     /// `J_T(z)^T g = J_F(z)^T L^T g`.
     pub fn jac_t_vec(&self, z: &[f64], g: &[f64]) -> Vec<f64> {
-        let lt = linalg::mul_lower_t(&self.chol, self.dim(), g);
-        match &self.radial {
-            Some(rf) => rf.jac_t_vec(z, &lt),
-            None => lt,
+        let mut out = vec![0.0_f64; self.dim()];
+        self.jac_t_vec_into(z, g, &mut out);
+        out
+    }
+
+    /// `out = J_T(z)^T g` with zero heap allocations.
+    fn jac_t_vec_into(&self, z: &[f64], g: &[f64], out: &mut [f64]) {
+        linalg::mul_lower_t_into(&self.chol, self.dim(), g, out);
+        if let Some(rf) = &self.radial {
+            rf.jac_t_vec_in_place(z, out);
         }
     }
 
     /// `log q(x)` of the chart density `q = T_# N(0, I)`.
     pub fn log_q(&self, x: &[f64]) -> f64 {
-        let z = self.inverse(x);
-        let lad = self.radial.map_or(0.0, |rf| rf.log_abs_det(&z));
-        -0.5 * dot(&z, &z) - HALF_LN_2PI * self.dim() as f64 - lad - self.log_det_l
+        let d = self.dim();
+        with_scratch(&SCRATCH_A, d, |z| {
+            self.inverse_into(x, z);
+            let lad = self.radial.map_or(0.0, |rf| rf.log_abs_det(z));
+            -0.5 * dot(z, z) - HALF_LN_2PI * d as f64 - lad - self.log_det_l
+        })
     }
 
     /// `(log q(x), grad_x log q(x))`.
     pub fn log_q_grad(&self, x: &[f64]) -> (f64, Vec<f64>) {
+        let mut grad = vec![0.0_f64; self.dim()];
+        let lq = self.log_q_grad_into(x, &mut grad);
+        (lq, grad)
+    }
+
+    /// Compute `log q(x)` and write `grad_x log q(x)` into `grad` with zero heap allocations.
+    fn log_q_grad_into(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         let d = self.dim();
-        let z = self.inverse(x);
-        let (lad, mut gz) = match &self.radial {
-            Some(rf) => {
-                let glad = rf.grad_log_abs_det(&z);
-                let gz: Vec<f64> = z.iter().zip(&glad).map(|(zi, gi)| -zi - gi).collect();
-                (rf.log_abs_det(&z), rf.inv_jac_t_vec(&z, &gz))
-            }
-            None => (0.0, z.iter().map(|v| -v).collect()),
-        };
-        linalg::solve_upper_t(&self.chol, d, &mut gz);
-        (
-            -0.5 * dot(&z, &z) - HALF_LN_2PI * d as f64 - lad - self.log_det_l,
-            gz,
-        )
+        with_scratch(&SCRATCH_A, d, |z| {
+            self.inverse_into(x, z);
+            let lad = match &self.radial {
+                Some(rf) => rf.log_q_grad_terms_into(z, grad),
+                None => {
+                    for (g, &zi) in grad.iter_mut().zip(z.iter()) {
+                        *g = -zi;
+                    }
+                    0.0
+                }
+            };
+            linalg::solve_upper_t(&self.chol, d, grad);
+            -0.5 * dot(z, z) - HALF_LN_2PI * d as f64 - lad - self.log_det_l
+        })
     }
 }
 
@@ -517,52 +639,65 @@ impl StudentTComponent {
     /// Log density `log t_nu(x; center, L L^T)`.
     pub fn log_density(&self, x: &[f64]) -> f64 {
         let d = self.center.len();
-        let mut u: Vec<f64> = x.iter().zip(&self.center).map(|(a, b)| a - b).collect();
-        linalg::solve_lower(&self.chol, d, &mut u);
-        let r2 = dot(&u, &u);
-        self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p()
+        with_scratch(&SCRATCH_A, d, |u| {
+            for ((ui, &xi), &ci) in u.iter_mut().zip(x).zip(&self.center) {
+                *ui = xi - ci;
+            }
+            linalg::solve_lower(&self.chol, d, u);
+            let r2 = dot(u, u);
+            self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p()
+        })
+    }
+
+    /// Log density and gradient into `grad` with zero heap allocations.
+    fn log_density_grad_into(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let d = self.center.len();
+        for ((ui, &xi), &ci) in grad.iter_mut().zip(x).zip(&self.center) {
+            *ui = xi - ci;
+        }
+        linalg::solve_lower(&self.chol, d, grad);
+        let r2 = dot(grad, grad);
+        let d_f = d as f64;
+        let lp = self.norm_const - 0.5 * (self.nu + d_f) * (r2 / self.nu).ln_1p();
+        let factor = -(self.nu + d_f) / (self.nu + r2);
+        linalg::solve_upper_t(&self.chol, d, grad);
+        for v in grad.iter_mut() {
+            *v *= factor;
+        }
+        lp
     }
 
     /// Log density and gradient `(log t_nu(x), grad_x log t_nu(x))`.
     pub fn log_density_grad(&self, x: &[f64]) -> (f64, Vec<f64>) {
-        let d = self.center.len();
-        let mut u: Vec<f64> = x.iter().zip(&self.center).map(|(a, b)| a - b).collect();
-        linalg::solve_lower(&self.chol, d, &mut u);
-        let r2 = dot(&u, &u);
-        let d_f = d as f64;
-        let lp = self.norm_const - 0.5 * (self.nu + d_f) * (r2 / self.nu).ln_1p();
-        let factor = -(self.nu + d_f) / (self.nu + r2);
-        linalg::solve_upper_t(&self.chol, d, &mut u);
-        for v in &mut u {
-            *v *= factor;
-        }
-        (lp, u)
+        let mut grad = vec![0.0_f64; self.center.len()];
+        let lp = self.log_density_grad_into(x, &mut grad);
+        (lp, grad)
     }
 
     /// Exact draw `x = center + (L z) / sqrt(chi2(nu) / nu)` together with `log t_nu(x)`
     /// computed directly from `r^2 = ||z||^2 / w` with zero triangular solves.
     pub fn sample_with_log_density(&self, rng: &mut Substream) -> (Vec<f64>, f64) {
         let d = self.center.len();
-        let z = sampling::std_normal_vec(rng, d);
-        // Reject exact-zero or non-finite chi2/nu underflow draws instead of clamping to an
-        // artificial floor that would distort the proposal density in the tails.
-        let w = loop {
-            let cand = sampling::chi2_over_nu(rng, self.nu);
-            if cand.is_finite() && cand > 0.0 {
-                break cand;
+        with_scratch(&SCRATCH_A, d, |z| {
+            rng.fill_normal_f64(z);
+            // Reject exact-zero or non-finite chi2/nu underflow draws instead of clamping to an
+            // artificial floor that would distort the proposal density in the tails.
+            let w = loop {
+                let cand = sampling::chi2_over_nu(rng, self.nu);
+                if cand.is_finite() && cand > 0.0 {
+                    break cand;
+                }
+            };
+            let r2 = dot(z, z) / w;
+            let lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
+            let inv_sqrt_w = w.sqrt().recip();
+            let mut x = vec![0.0_f64; d];
+            linalg::mul_lower_into(&self.chol, d, z, &mut x);
+            for (xi, &c) in x.iter_mut().zip(&self.center) {
+                *xi = c + *xi * inv_sqrt_w;
             }
-        };
-        let r2 = dot(&z, &z) / w;
-        let lp = self.norm_const - 0.5 * (self.nu + d as f64) * (r2 / self.nu).ln_1p();
-        let inv_sqrt_w = w.sqrt().recip();
-        let lz = linalg::mul_lower(&self.chol, d, &z);
-        let x = self
-            .center
-            .iter()
-            .zip(lz)
-            .map(|(c, v)| c + v * inv_sqrt_w)
-            .collect();
-        (x, lp)
+            (x, lp)
+        })
     }
 
     /// Exact draw `x = center + (L z) / sqrt(chi2(nu) / nu)`.
@@ -626,13 +761,13 @@ impl StudentTMixture {
 
     /// Mixture log density `logsumexp_k (log w_k + log t_{nu_k}(x))`.
     pub fn log_density(&self, x: &[f64]) -> f64 {
-        let terms: Vec<f64> = self
-            .components
-            .iter()
-            .zip(&self.log_w)
-            .map(|(c, lw)| lw + c.log_density(x))
-            .collect();
-        logsumexp(&terms)
+        let k = self.components.len();
+        with_scratch(&SCRATCH_B, k, |terms| {
+            for ((slot, c), &lw) in terms.iter_mut().zip(&self.components).zip(&self.log_w) {
+                *slot = lw + c.log_density(x);
+            }
+            logsumexp(terms)
+        })
     }
 
     /// Mixture log density and gradient `(log q(x), grad_x log q(x))`.
@@ -640,27 +775,31 @@ impl StudentTMixture {
         if self.components.len() == 1 {
             return self.components[0].log_density_grad(x);
         }
+        let k = self.components.len();
         let d = x.len();
-        let mut terms = Vec::with_capacity(self.components.len());
-        let mut grads = Vec::with_capacity(self.components.len());
-        for (c, &lw) in self.components.iter().zip(&self.log_w) {
-            let (lp, g) = c.log_density_grad(x);
-            terms.push(lw + lp);
-            grads.push(g);
-        }
-        let lse = logsumexp(&terms);
-        if !lse.is_finite() {
-            return (f64::NEG_INFINITY, vec![0.0; d]);
-        }
         let mut grad = vec![0.0_f64; d];
-        for (term, g) in terms.iter().zip(&grads) {
-            let resp = (term - lse).exp();
-            if resp > 0.0 {
-                for (out, &gi) in grad.iter_mut().zip(g) {
-                    *out += resp * gi;
+        let lse = with_scratch(&SCRATCH_B, k, |terms| {
+            with_scratch(&SCRATCH_C, k * d, |grads| {
+                for (j, (c, &lw)) in self.components.iter().zip(&self.log_w).enumerate() {
+                    let lp = c.log_density_grad_into(x, &mut grads[j * d..(j + 1) * d]);
+                    terms[j] = lw + lp;
                 }
-            }
-        }
+                let lse = logsumexp(terms);
+                if !lse.is_finite() {
+                    return f64::NEG_INFINITY;
+                }
+                for (j, &term) in terms.iter().enumerate() {
+                    let resp = (term - lse).exp();
+                    if resp > 0.0 {
+                        let g = &grads[j * d..(j + 1) * d];
+                        for (out, &gi) in grad.iter_mut().zip(g) {
+                            *out += resp * gi;
+                        }
+                    }
+                }
+                lse
+            })
+        });
         (lse, grad)
     }
 
@@ -672,20 +811,23 @@ impl StudentTMixture {
         }
         let k = sampling::categorical(rng, &self.weights);
         let (x, lp_k) = self.components[k].sample_with_log_density(rng);
-        let terms: Vec<f64> = self
-            .components
-            .iter()
-            .zip(&self.log_w)
-            .enumerate()
-            .map(|(j, (c, lw))| {
-                if j == k {
+        let n = self.components.len();
+        let lq = with_scratch(&SCRATCH_B, n, |terms| {
+            for (j, ((slot, c), &lw)) in terms
+                .iter_mut()
+                .zip(&self.components)
+                .zip(&self.log_w)
+                .enumerate()
+            {
+                *slot = if j == k {
                     lw + lp_k
                 } else {
                     lw + c.log_density(&x)
-                }
-            })
-            .collect();
-        (x, logsumexp(&terms))
+                };
+            }
+            logsumexp(terms)
+        });
+        (x, lq)
     }
 
     /// Exact draw from the mixture.
@@ -1370,41 +1512,75 @@ impl<'t> MultiChartResidualBridge<'t> {
 
     /// `log q(x) = logsumexp_j (ln w_j + log q_j(x))`.
     pub fn log_q(&self, x: &[f64]) -> f64 {
-        let terms: Vec<f64> = self
-            .charts
-            .iter()
-            .zip(&self.log_w)
-            .map(|(c, lw)| lw + c.log_q(x))
-            .collect();
-        logsumexp(&terms)
+        let k = self.charts.len();
+        with_scratch(&SCRATCH_B, k, |terms| {
+            for ((slot, c), &lw) in terms.iter_mut().zip(&self.charts).zip(&self.log_w) {
+                *slot = lw + c.log_q(x);
+            }
+            logsumexp(terms)
+        })
     }
 
     /// `(log q(x), grad log q(x))`.
     pub fn log_q_grad(&self, x: &[f64]) -> (f64, Vec<f64>) {
+        let mut g = vec![0.0_f64; self.dim()];
+        let lq = self.log_q_grad_into(x, &mut g);
+        (lq, g)
+    }
+
+    /// Compute `log q(x)` and write `grad log q(x)` into `g` with zero heap allocations.
+    fn log_q_grad_into(&self, x: &[f64], g: &mut [f64]) -> f64 {
+        let k = self.charts.len();
         let d = self.dim();
-        let parts: Vec<(f64, Vec<f64>)> = self
-            .charts
-            .iter()
-            .zip(&self.log_w)
-            .map(|(c, lw)| {
-                let (l, g) = c.log_q_grad(x);
-                (lw + l, g)
-            })
-            .collect();
-        let terms: Vec<f64> = parts.iter().map(|p| p.0).collect();
-        let lq = logsumexp(&terms);
-        let mut g = vec![0.0; d];
-        if lq.is_finite() {
-            for (l, gk) in &parts {
-                let r = (l - lq).exp();
-                if r > 0.0 {
-                    for (o, v) in g.iter_mut().zip(gk) {
-                        *o += r * v;
+        g.fill(0.0);
+        with_scratch(&SCRATCH_B, k, |terms| {
+            with_scratch(&SCRATCH_C, k * d, |grads| {
+                for (j, (c, &lw)) in self.charts.iter().zip(&self.log_w).enumerate() {
+                    let l = c.log_q_grad_into(x, &mut grads[j * d..(j + 1) * d]);
+                    terms[j] = lw + l;
+                }
+                let lq = logsumexp(terms);
+                if lq.is_finite() {
+                    for (j, &l) in terms.iter().enumerate() {
+                        let r = (l - lq).exp();
+                        if r > 0.0 {
+                            let gk = &grads[j * d..(j + 1) * d];
+                            for (o, &v) in g.iter_mut().zip(gk) {
+                                *o += r * v;
+                            }
+                        }
                     }
                 }
-            }
-        }
-        (lq, g)
+                lq
+            })
+        })
+    }
+
+    /// Compute `log q(x)` and subtract `grad log q(x)` from `g` in place (zero heap allocations).
+    fn log_q_grad_sub_from(&self, x: &[f64], g: &mut [f64]) -> f64 {
+        let k = self.charts.len();
+        let d = self.dim();
+        with_scratch(&SCRATCH_B, k, |terms| {
+            with_scratch(&SCRATCH_C, k * d, |grads| {
+                for (j, (c, &lw)) in self.charts.iter().zip(&self.log_w).enumerate() {
+                    let l = c.log_q_grad_into(x, &mut grads[j * d..(j + 1) * d]);
+                    terms[j] = lw + l;
+                }
+                let lq = logsumexp(terms);
+                if lq.is_finite() {
+                    for (j, &l) in terms.iter().enumerate() {
+                        let r = (l - lq).exp();
+                        if r > 0.0 {
+                            let gk = &grads[j * d..(j + 1) * d];
+                            for (o, &v) in g.iter_mut().zip(gk) {
+                                *o -= r * v;
+                            }
+                        }
+                    }
+                }
+                lq
+            })
+        })
     }
 
     /// Residual `R(x) = log pi(x) - log q(x)` (`-inf` outside the support).
@@ -1423,10 +1599,7 @@ impl<'t> MultiChartResidualBridge<'t> {
         if !lp.is_finite() {
             return (lp, f64::NAN, f64::NEG_INFINITY, g);
         }
-        let (lq, gq) = self.log_q_grad(x);
-        for (a, b) in g.iter_mut().zip(gq) {
-            *a -= b;
-        }
+        let lq = self.log_q_grad_sub_from(x, &mut g);
         (lp, lq, lp - lq, g)
     }
 
@@ -2511,5 +2684,70 @@ mod tests {
             (mc_scout.chol[0] - expected_scout_0).abs() < 1e-10,
             "from_scout_basins with local_chol must rescale with LaplacePrecision"
         );
+    }
+
+    #[test]
+    fn zero_alloc_tls_scratch_exact_above_stack_cap() {
+        let d = 140_usize;
+        let mut l = vec![0.0_f64; d * d];
+        for i in 0..d {
+            l[i * d + i] = 1.0 + 0.005 * i as f64;
+            if i > 0 {
+                l[i * d + i - 1] = 0.02;
+            }
+        }
+        let center1: Vec<f64> = (0..d).map(|i| 0.01 * i as f64).collect();
+        let center2: Vec<f64> = (0..d).map(|i| -0.01 * i as f64).collect();
+        let radial = Some(RadialF2::new(10.0, 0.25));
+        let chart = BridgeChart::new(center1.clone(), l.clone(), radial).unwrap();
+        let z: Vec<f64> = (0..d)
+            .map(|i| if i % 2 == 0 { 1.2 } else { -0.9 })
+            .collect();
+        let x = chart.forward(&z);
+        let z_rt = chart.inverse(&x);
+        for (a, b) in z_rt.iter().zip(&z) {
+            assert!((a - b).abs() < 1e-11, "chart roundtrip {a} vs {b}");
+        }
+        let lq = chart.log_q(&x);
+        let (lq_g, grad) = chart.log_q_grad(&x);
+        assert!((lq - lq_g).abs() < 1e-13, "log_q {lq} vs {lq_g}");
+        let h = 1e-6;
+        for j in [0, 1, 70, 139] {
+            let mut xp = x.clone();
+            let mut xm = x.clone();
+            xp[j] += h;
+            xm[j] -= h;
+            let num = (chart.log_q(&xp) - chart.log_q(&xm)) / (2.0 * h);
+            assert!(
+                (grad[j] - num).abs() < 1e-5 * (1.0 + num.abs()),
+                "chart grad[{j}]: {} vs {num}",
+                grad[j]
+            );
+        }
+
+        let c1 = StudentTComponent::new(center1, l.clone(), 4.0).unwrap();
+        let c2 = StudentTComponent::new(center2, l, 6.0).unwrap();
+        let mix = StudentTMixture::new(vec![c1, c2], &[0.4, 0.6]).unwrap();
+        let mut rng = sampling::stream(42, PhaseDomain::Pilot, 0, StreamTag::Proposal, 0);
+        let (xs, lps) = mix.sample_with_log_density(&mut rng);
+        let lp_check = mix.log_density(&xs);
+        assert!(
+            (lps - lp_check).abs() < 1e-11,
+            "sample_with_log_density {lps} vs {lp_check}"
+        );
+        let (lp_g, mix_grad) = mix.log_density_grad(&xs);
+        assert!((lp_g - lp_check).abs() < 1e-13);
+        for j in [0, 64, 139] {
+            let mut xp = xs.clone();
+            let mut xm = xs.clone();
+            xp[j] += h;
+            xm[j] -= h;
+            let num = (mix.log_density(&xp) - mix.log_density(&xm)) / (2.0 * h);
+            assert!(
+                (mix_grad[j] - num).abs() < 1e-5 * (1.0 + num.abs()),
+                "mix grad[{j}]: {} vs {num}",
+                mix_grad[j]
+            );
+        }
     }
 }

@@ -6,7 +6,7 @@
 //! arguments fills its output with NaN, which makes the density reject the point.
 
 use numenomics_core::dense::{gemm_add, symmetric_eigen, transpose};
-use numenomics_core::simd;
+use numenomics_core::{simd, vmath};
 
 use crate::ode::Rk45;
 
@@ -67,6 +67,9 @@ pub(crate) enum ArrayMap {
     ConstMatMul { m: ConstMatrix, c: usize },
     /// `x_1..x_n` with `x_t = a_t + b x_(t-1)`; arguments `x_0, b, a_1..a_n`.
     Recurrence { n: usize },
+    /// Row-wise `log_sum_exp`: `rows` contiguous rows of length `cols`, producing `rows`
+    /// outputs `lse[i] = m_i + ln(sum_j exp(x[i, j] - m_i))`.
+    LogSumExpRows { rows: usize, cols: usize },
     /// States at the output times, by time, of an initial value problem.
     Rk45(Box<Rk45>),
 }
@@ -81,6 +84,7 @@ impl ArrayMap {
             Self::MatMul { r, k, c, .. } => (*r + *c) * *k,
             Self::ConstMatMul { m, c } => m.cols * *c,
             Self::Recurrence { n } => *n + 2,
+            Self::LogSumExpRows { rows, cols } => *rows * *cols,
             Self::Rk45(ode) => ode.n_in(),
         }
     }
@@ -92,6 +96,7 @@ impl ArrayMap {
             Self::Eigen { n } => *n * (*n + 1),
             Self::MatMul { r, c, .. } => *r * *c,
             Self::ConstMatMul { m, c } => m.rows * *c,
+            Self::LogSumExpRows { rows, .. } => *rows,
             Self::Rk45(ode) => ode.n_out(),
         }
     }
@@ -101,7 +106,11 @@ impl ArrayMap {
     pub(crate) const fn n_work(&self) -> usize {
         match self {
             Self::Eigen { n } => 3 * *n * *n + 2 * *n,
+            #[cfg(feature = "faer")]
+            Self::MatMul { .. } => 0,
+            #[cfg(not(feature = "faer"))]
             Self::MatMul { r, k, c, .. } => (*r + *c) * *k,
+            Self::LogSumExpRows { rows, cols } if *cols >= 2 => *rows * *cols,
             Self::Rk45(ode) => ode.n_work(),
             _ => 0,
         }
@@ -149,13 +158,11 @@ impl ArrayMap {
             }
             Self::MatMul { r, k, c, .. } => {
                 let (a, b) = x.split_at(r * k);
-                out.fill(0.0);
-                gemm_add((*r, *k, *c), a, b, out);
+                matmul_forward(*r, *k, *c, a, b, out);
                 true
             }
             Self::ConstMatMul { m, c } => {
-                out.fill(0.0);
-                gemm_add((m.rows, m.cols, *c), &m.x, x, out);
+                matmul_forward(m.rows, m.cols, *c, &m.x, x, out);
                 true
             }
             Self::Recurrence { .. } => {
@@ -164,6 +171,10 @@ impl ArrayMap {
                     last = a + x[1] * last;
                     *o = last;
                 }
+                true
+            }
+            Self::LogSumExpRows { rows, cols } => {
+                log_sum_exp_rows_forward(*rows, *cols, x, out, work);
                 true
             }
             Self::Rk45(ode) => ode.solve(x, out, work),
@@ -211,17 +222,9 @@ impl ArrayMap {
                 let (r, k, c) = (*r, *k, *c);
                 let (a, b) = x.split_at(r * k);
                 let (g_a, g_b) = g_in.split_at_mut(r * k);
-                let (at, bt) = work.split_at_mut(r * k);
-                if active[0] {
-                    transpose(k, c, b, bt);
-                    gemm_add((r, c, k), g_out, bt, g_a);
-                }
-                if active[1] {
-                    transpose(r, k, a, at);
-                    gemm_add((k, r, c), at, g_out, g_b);
-                }
+                matmul_vjp(r, k, c, *active, a, b, work, g_out, g_a, g_b);
             }
-            Self::ConstMatMul { m, c } => gemm_add((m.cols, m.rows, *c), &m.xt, g_out, g_in),
+            Self::ConstMatMul { m, c } => const_matmul_vjp(m, *c, g_out, g_in),
             Self::Recurrence { n } => {
                 // `g` is the full adjoint of `x_t`, `later` its part from the later values.
                 let (mut later, mut g_b) = (0.0, 0.0);
@@ -234,7 +237,340 @@ impl ArrayMap {
                 g_in[0] += later;
                 g_in[1] += g_b;
             }
+            Self::LogSumExpRows { rows, cols } => {
+                log_sum_exp_rows_vjp(*rows, *cols, work, g_out, g_in);
+            }
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
+        }
+    }
+}
+
+/// Column-major matrix product `out = A B`, `A` of shape `r x k`, `B` of shape `k x c`.
+fn matmul_forward(r: usize, k: usize, c: usize, a: &[f64], b: &[f64], out: &mut [f64]) {
+    if r == 0 || c == 0 {
+        return;
+    }
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    if r == 1 {
+        for (o, col) in out.iter_mut().zip(b.chunks_exact(k)) {
+            *o = simd::dot(a, col);
+        }
+        return;
+    }
+    if c == 1 {
+        out.fill(0.0);
+        gemm_add((r, k, 1), a, b, out);
+        return;
+    }
+    #[cfg(feature = "faer")]
+    {
+        let a_mat = faer::MatRef::from_column_major_slice(a, r, k);
+        let b_mat = faer::MatRef::from_column_major_slice(b, k, c);
+        let out_mat = faer::MatMut::from_column_major_slice_mut(out, r, c);
+        faer::linalg::matmul::matmul(
+            out_mat,
+            faer::Accum::Replace,
+            a_mat,
+            b_mat,
+            1.0,
+            faer::Par::Seq,
+        );
+    }
+    #[cfg(not(feature = "faer"))]
+    {
+        out.fill(0.0);
+        gemm_add((r, k, c), a, b, out);
+    }
+}
+
+/// Column-major VJP of `out = A B`: `g_a += g_out B'`, `g_b += A' g_out`.
+#[allow(clippy::too_many_arguments)]
+fn matmul_vjp(
+    r: usize,
+    k: usize,
+    c: usize,
+    active: [bool; 2],
+    a: &[f64],
+    b: &[f64],
+    work: &mut [f64],
+    g_out: &[f64],
+    g_a: &mut [f64],
+    g_b: &mut [f64],
+) {
+    if r == 0 || k == 0 || c == 0 {
+        return;
+    }
+    if c == 1 {
+        if active[0] {
+            for (col, &bl) in g_a.chunks_exact_mut(r).zip(b) {
+                simd::axpy(col, bl, g_out);
+            }
+        }
+        if active[1] {
+            for (gb, col) in g_b.iter_mut().zip(a.chunks_exact(r)) {
+                *gb += simd::dot(col, g_out);
+            }
+        }
+        return;
+    }
+    if r == 1 {
+        if active[0] {
+            for (&gj, col) in g_out.iter().zip(b.chunks_exact(k)) {
+                simd::axpy(g_a, gj, col);
+            }
+        }
+        if active[1] {
+            for (col, &gj) in g_b.chunks_exact_mut(k).zip(g_out) {
+                simd::axpy(col, gj, a);
+            }
+        }
+        return;
+    }
+    #[cfg(feature = "faer")]
+    {
+        let _ = work;
+        let g_out_mat = faer::MatRef::from_column_major_slice(g_out, r, c);
+        if active[0] {
+            let b_mat = faer::MatRef::from_column_major_slice(b, k, c);
+            let g_a_mat = faer::MatMut::from_column_major_slice_mut(g_a, r, k);
+            faer::linalg::matmul::matmul(
+                g_a_mat,
+                faer::Accum::Add,
+                g_out_mat,
+                b_mat.transpose(),
+                1.0,
+                faer::Par::Seq,
+            );
+        }
+        if active[1] {
+            let a_mat = faer::MatRef::from_column_major_slice(a, r, k);
+            let g_b_mat = faer::MatMut::from_column_major_slice_mut(g_b, k, c);
+            faer::linalg::matmul::matmul(
+                g_b_mat,
+                faer::Accum::Add,
+                a_mat.transpose(),
+                g_out_mat,
+                1.0,
+                faer::Par::Seq,
+            );
+        }
+    }
+    #[cfg(not(feature = "faer"))]
+    {
+        let (at, bt) = work.split_at_mut(r * k);
+        if active[0] {
+            transpose(k, c, b, bt);
+            gemm_add((r, c, k), g_out, bt, g_a);
+        }
+        if active[1] {
+            transpose(r, k, a, at);
+            gemm_add((k, r, c), at, g_out, g_b);
+        }
+    }
+}
+
+/// Column-major VJP of `out = X B`: `g_in += X' g_out`.
+fn const_matmul_vjp(m: &ConstMatrix, c: usize, g_out: &[f64], g_in: &mut [f64]) {
+    if m.rows == 0 || m.cols == 0 || c == 0 {
+        return;
+    }
+    if c == 1 {
+        for (gi, col) in g_in.iter_mut().zip(m.x.chunks_exact(m.rows)) {
+            *gi += simd::dot(col, g_out);
+        }
+        return;
+    }
+    #[cfg(feature = "faer")]
+    {
+        let x_mat = faer::MatRef::from_column_major_slice(&m.x, m.rows, m.cols);
+        let g_out_mat = faer::MatRef::from_column_major_slice(g_out, m.rows, c);
+        let g_in_mat = faer::MatMut::from_column_major_slice_mut(g_in, m.cols, c);
+        faer::linalg::matmul::matmul(
+            g_in_mat,
+            faer::Accum::Add,
+            x_mat.transpose(),
+            g_out_mat,
+            1.0,
+            faer::Par::Seq,
+        );
+    }
+    #[cfg(not(feature = "faer"))]
+    gemm_add((m.cols, m.rows, c), &m.xt, g_out, g_in);
+}
+
+#[inline]
+fn row_max_nan_propagating(row: &[f64]) -> f64 {
+    let mut m = row[0];
+    for &v in &row[1..] {
+        if v.is_nan() || v > m {
+            m = v;
+        }
+    }
+    m
+}
+
+/// Row-wise `lse[i] = m_i + ln(sum_j exp(x[i, j] - m_i))` with batched AVX2+FMA `vmath::exp`
+/// and `vmath::ln`. Caches normalized softmax weights `exp(x[i, j] - m_i) / sum_i` in `work`
+/// so the reverse pass needs zero exponentials (and still uses ~44% less aux memory than
+/// `cols - 1` sequential `LogAddExp` passes).
+fn log_sum_exp_rows_forward(
+    rows: usize,
+    cols: usize,
+    x: &[f64],
+    out: &mut [f64],
+    work: &mut [f64],
+) {
+    if rows == 0 {
+        return;
+    }
+    if cols == 0 {
+        out.fill(f64::NEG_INFINITY);
+        return;
+    }
+    if cols == 1 {
+        out.copy_from_slice(x);
+        return;
+    }
+    const BUF: usize = 1024;
+    let mut shifted = [0.0_f64; BUF];
+    if cols <= BUF {
+        let rows_per_batch = (BUF / cols).max(1);
+        // `cols >= 2` implies `rows_per_batch <= BUF / 2`.
+        let mut maxes = [0.0_f64; BUF / 2];
+        let mut sums = [0.0_f64; BUF / 2];
+        let mut ln_sums = [0.0_f64; BUF / 2];
+        for ((row_chunk, out_chunk), work_chunk) in x
+            .chunks(rows_per_batch * cols)
+            .zip(out.chunks_mut(rows_per_batch))
+            .zip(work.chunks_mut(rows_per_batch * cols))
+        {
+            let nr = out_chunk.len();
+            let mut all_finite = true;
+            for r in 0..nr {
+                let row = &row_chunk[r * cols..(r + 1) * cols];
+                let m = row_max_nan_propagating(row);
+                maxes[r] = m;
+                all_finite &= m.is_finite();
+            }
+            if all_finite {
+                let total = nr * cols;
+                for r in 0..nr {
+                    let m = maxes[r];
+                    let row = &row_chunk[r * cols..(r + 1) * cols];
+                    let dst = &mut shifted[r * cols..(r + 1) * cols];
+                    for (d, &v) in dst.iter_mut().zip(row) {
+                        *d = v - m;
+                    }
+                }
+                vmath::exp(&shifted[..total], &mut work_chunk[..total]);
+                for r in 0..nr {
+                    let w_row = &mut work_chunk[r * cols..(r + 1) * cols];
+                    let sum: f64 = w_row.iter().sum();
+                    sums[r] = sum;
+                    let inv = 1.0 / sum;
+                    for p in w_row {
+                        *p *= inv;
+                    }
+                }
+                vmath::ln(&sums[..nr], &mut ln_sums[..nr]);
+                for r in 0..nr {
+                    out_chunk[r] = maxes[r] + ln_sums[r];
+                }
+            } else {
+                for r in 0..nr {
+                    let m = maxes[r];
+                    let w_row = &mut work_chunk[r * cols..(r + 1) * cols];
+                    if m.is_finite() {
+                        let row = &row_chunk[r * cols..(r + 1) * cols];
+                        for (d, &v) in shifted[..cols].iter_mut().zip(row) {
+                            *d = v - m;
+                        }
+                        vmath::exp(&shifted[..cols], w_row);
+                        let sum: f64 = w_row.iter().sum();
+                        let inv = 1.0 / sum;
+                        for p in w_row {
+                            *p *= inv;
+                        }
+                        out_chunk[r] = m + sum.ln();
+                    } else if m == f64::NEG_INFINITY {
+                        w_row.fill(0.0);
+                        out_chunk[r] = f64::NEG_INFINITY;
+                    } else {
+                        w_row.fill(f64::NAN);
+                        out_chunk[r] = m;
+                    }
+                }
+            }
+        }
+    } else {
+        for ((row, o), w_row) in x
+            .chunks_exact(cols)
+            .zip(out.iter_mut())
+            .zip(work.chunks_exact_mut(cols))
+        {
+            let m = row_max_nan_propagating(row);
+            if !m.is_finite() {
+                if m == f64::NEG_INFINITY {
+                    w_row.fill(0.0);
+                } else {
+                    w_row.fill(f64::NAN);
+                }
+                *o = m;
+                continue;
+            }
+            let mut sum = 0.0_f64;
+            for (chunk, w_chunk) in row.chunks(BUF).zip(w_row.chunks_mut(BUF)) {
+                let k = chunk.len();
+                for (s, &v) in shifted[..k].iter_mut().zip(chunk) {
+                    *s = v - m;
+                }
+                vmath::exp(&shifted[..k], w_chunk);
+                sum += w_chunk.iter().sum::<f64>();
+            }
+            let inv = 1.0 / sum;
+            for p in w_row {
+                *p *= inv;
+            }
+            *o = m + sum.ln();
+        }
+    }
+}
+
+/// VJP of [`log_sum_exp_rows_forward`]: `g_in[i, j] += g_out[i] * softmax[i, j]`.
+fn log_sum_exp_rows_vjp(rows: usize, cols: usize, work: &[f64], g_out: &[f64], g_in: &mut [f64]) {
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    if cols == 1 {
+        for (gi, &go) in g_in.iter_mut().zip(g_out) {
+            *gi += go;
+        }
+        return;
+    }
+    if cols >= 16 {
+        for ((&g, w_row), g_row) in g_out
+            .iter()
+            .zip(work.chunks_exact(cols))
+            .zip(g_in.chunks_exact_mut(cols))
+        {
+            if g != 0.0 {
+                simd::axpy(g_row, g, w_row);
+            }
+        }
+    } else {
+        for ((&g, w_row), g_row) in g_out
+            .iter()
+            .zip(work.chunks_exact(cols))
+            .zip(g_in.chunks_exact_mut(cols))
+        {
+            if g != 0.0 {
+                for (gx, &p) in g_row.iter_mut().zip(w_row) {
+                    *gx += g * p;
+                }
+            }
         }
     }
 }
@@ -477,5 +813,207 @@ mod tests {
             let want = -2.0 * x[i] * simd::dot(&x, &u);
             assert!((got - want).abs() < 1e-12, "{i}: {got} vs {want}");
         }
+    }
+
+    #[test]
+    fn matmul_and_const_matmul_match_naive_and_fd_for_bnn_shapes() {
+        for (r, k, c) in [
+            (1, 8, 10),
+            (8, 6, 1),
+            (64, 8, 10),
+            (500, 64, 8),
+            (16, 16, 16),
+        ] {
+            let a = normals(r * k, 101);
+            let b = normals(k * c, 102);
+            let g_out = normals(r * c, 103);
+            let x = [a.clone(), b.clone()].concat();
+
+            // Naive column-major reference forward & VJP.
+            let mut ref_out = vec![0.0; r * c];
+            for j in 0..c {
+                for i in 0..r {
+                    let mut s = 0.0;
+                    for l in 0..k {
+                        s += a[i + r * l] * b[l + k * j];
+                    }
+                    ref_out[i + r * j] = s;
+                }
+            }
+            let mut ref_ga = vec![0.0; r * k];
+            let mut ref_gb = vec![0.0; k * c];
+            for l in 0..k {
+                for i in 0..r {
+                    let mut s = 0.0;
+                    for j in 0..c {
+                        s += g_out[i + r * j] * b[l + k * j];
+                    }
+                    ref_ga[i + r * l] = s;
+                }
+            }
+            for j in 0..c {
+                for l in 0..k {
+                    let mut s = 0.0;
+                    for i in 0..r {
+                        s += a[i + r * l] * g_out[i + r * j];
+                    }
+                    ref_gb[l + k * j] = s;
+                }
+            }
+
+            let map = ArrayMap::MatMul {
+                r,
+                k,
+                c,
+                active: [true, true],
+            };
+            let mut out = vec![0.0; r * c];
+            let mut work = vec![0.0; map.n_work()];
+            map.forward(&x, &mut out, &mut work);
+            let top_out = ref_out.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            for (got, want) in out.iter().zip(&ref_out) {
+                assert!(
+                    (got - want).abs() <= 1e-12 * top_out,
+                    "({r},{k},{c}) fwd: {got} vs {want}"
+                );
+            }
+
+            // Pre-seed g_in to verify Accum::Add semantics (must accumulate, not overwrite).
+            let init = normals(r * k + k * c, 104);
+            let mut g_in = init.clone();
+            map.vjp(&x, &out, &mut work, &mut g_out.clone(), &mut g_in);
+            let top_ga = ref_ga.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            for i in 0..r * k {
+                let got = g_in[i] - init[i];
+                assert!(
+                    (got - ref_ga[i]).abs() <= 1e-12 * top_ga,
+                    "({r},{k},{c}) g_a[{i}]: {got} vs {}",
+                    ref_ga[i]
+                );
+            }
+            let top_gb = ref_gb.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            for i in 0..k * c {
+                let got = g_in[r * k + i] - init[r * k + i];
+                assert!(
+                    (got - ref_gb[i]).abs() <= 1e-12 * top_gb,
+                    "({r},{k},{c}) g_b[{i}]: {got} vs {}",
+                    ref_gb[i]
+                );
+            }
+
+            // ConstMatMul parity.
+            let cmap = ArrayMap::ConstMatMul {
+                m: ConstMatrix::new(r, k, a),
+                c,
+            };
+            let mut cout = vec![0.0; r * c];
+            let mut cwork = vec![0.0; cmap.n_work()];
+            cmap.forward(&b, &mut cout, &mut cwork);
+            for (got, want) in cout.iter().zip(&ref_out) {
+                assert!((got - want).abs() <= 1e-12 * top_out);
+            }
+            let mut cg = init[r * k..].to_vec();
+            cmap.vjp(&b, &cout, &mut cwork, &mut g_out.clone(), &mut cg);
+            for i in 0..k * c {
+                let got = cg[i] - init[r * k + i];
+                assert!((got - ref_gb[i]).abs() <= 1e-12 * top_gb);
+            }
+        }
+
+        // Finite-difference check on rectangular MatMul (12x5 @ 5x7) and vector cases.
+        for (r, k, c) in [(1, 5, 6), (6, 5, 1), (12, 5, 7)] {
+            let map = ArrayMap::MatMul {
+                r,
+                k,
+                c,
+                active: [true, true],
+            };
+            check_vjp(&map, &normals((r + c) * k, 105), &normals(r * c, 106), 1e-7);
+        }
+    }
+
+    #[test]
+    fn log_sum_exp_rows_matches_sequential_log_add_exp_and_fd() {
+        for (rows, cols) in [(500, 10), (4, 1), (4, 2), (4, 3), (3, 300)] {
+            let x = normals(rows * cols, 201);
+            let g_out = normals(rows, 202);
+            let map = ArrayMap::LogSumExpRows { rows, cols };
+            let mut out = vec![0.0; rows];
+            let mut work = vec![0.0; map.n_work()];
+            map.forward(&x, &mut out, &mut work);
+            let mut g_in = vec![0.0; rows * cols];
+            map.vjp(&x, &out, &mut work, &mut g_out.clone(), &mut g_in);
+
+            // Sequential `log_add_exp` reference per row.
+            for r in 0..rows {
+                let row = &x[r * cols..(r + 1) * cols];
+                let mut acc = row[0];
+                for &v in &row[1..] {
+                    let (hi, lo) = (acc.max(v), acc.min(v));
+                    acc = hi + (lo - hi).exp().ln_1p();
+                }
+                assert!(
+                    (out[r] - acc).abs() <= 1e-13 * (1.0 + acc.abs()),
+                    "({rows},{cols}) row {r}: {} vs {acc}",
+                    out[r]
+                );
+                for (j, &v) in row.iter().enumerate() {
+                    let want_g = g_out[r] * (v - acc).exp();
+                    assert!(
+                        (g_in[r * cols + j] - want_g).abs() <= 1e-13 * (1.0 + want_g.abs()),
+                        "({rows},{cols}) grad[{r},{j}]: {} vs {want_g}",
+                        g_in[r * cols + j]
+                    );
+                }
+            }
+        }
+
+        // Extreme shifts [-1000, +1000] and special values (-inf, +inf, NaN).
+        let extreme = vec![
+            -1000.0,
+            -999.5,
+            -1001.0, // all very negative
+            1000.0,
+            999.0,
+            1000.5, // all very positive
+            -1000.0,
+            0.0,
+            1000.0, // wide spread
+            f64::NEG_INFINITY,
+            -5.0,
+            f64::NEG_INFINITY, // -inf mixed
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY, // all -inf
+        ];
+        let map = ArrayMap::LogSumExpRows { rows: 5, cols: 3 };
+        let mut out = vec![0.0; 5];
+        let mut work = vec![0.0; map.n_work()];
+        map.forward(&extreme, &mut out, &mut work);
+        assert!(
+            (out[0] - (-999.5 + (1.0 + (-0.5_f64).exp() + (-1.5_f64).exp()).ln())).abs() < 1e-12
+        );
+        assert!(
+            (out[1] - (1000.5 + (1.0 + (-0.5_f64).exp() + (-1.5_f64).exp()).ln())).abs() < 1e-12
+        );
+        assert!((out[2] - 1000.0).abs() < 1e-12);
+        assert!((out[3] - (-5.0)).abs() < 1e-13);
+        assert_eq!(out[4].to_bits(), f64::NEG_INFINITY.to_bits());
+
+        let mut g_in = vec![0.0; 15];
+        map.vjp(&extreme, &out, &mut work, &mut [1.0; 5], &mut g_in);
+        for r in 0..4 {
+            let sum_p: f64 = g_in[r * 3..(r + 1) * 3].iter().sum();
+            assert!((sum_p - 1.0).abs() < 1e-13, "row {r} softmax sum={sum_p}");
+        }
+        assert_eq!(&g_in[12..15], &[0.0, 0.0, 0.0]);
+
+        // Finite-difference check on 12x10 LogSumExpRows.
+        check_vjp(
+            &ArrayMap::LogSumExpRows { rows: 12, cols: 10 },
+            &normals(120, 203),
+            &normals(12, 204),
+            1e-7,
+        );
     }
 }

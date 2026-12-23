@@ -29,6 +29,9 @@ struct Aggregation {
     template: usize,
     /// Replacement kind, or `None` for an identical-factor cell.
     replacement: Option<FactorKind>,
+    /// Optional positive constant scale applied to argument 0 of the replacement (used by
+    /// Poisson sum sufficiency: `sum_i Poisson(k_i | lam) = Poisson(K | m * lam) + const`).
+    arg0_scale: Option<f64>,
     /// Constant correction keeping the total log-density exact (`0.0` for cells).
     correction: f64,
     /// Multiplicity / trial count of the cell.
@@ -147,6 +150,7 @@ pub(crate) fn pass(
                 y: y_total,
                 n: n_total,
             }),
+            arg0_scale: None,
             correction,
             count: members.len() as u64,
             detail: format!(
@@ -186,6 +190,7 @@ pub(crate) fn pass(
                 y: y_total,
                 n: n_total,
             }),
+            arg0_scale: None,
             correction,
             count: members.len() as u64,
             detail: format!(
@@ -240,16 +245,76 @@ pub(crate) fn pass(
         aggs.push(Aggregation {
             template: members[0],
             replacement: Some(if logit {
-                FactorKind::MultinomialLogit { counts: counts.clone() }
+                FactorKind::MultinomialLogit {
+                    counts: counts.clone(),
+                }
             } else {
-                FactorKind::Multinomial { counts: counts.clone() }
+                FactorKind::Multinomial {
+                    counts: counts.clone(),
+                }
             }),
+            arg0_scale: None,
             correction,
             count: members.len() as u64,
             detail: format!(
                 "{} categorical trials share one {} vector over {n_cat} categories: collapsed to a multinomial cell with counts {counts:?}",
                 members.len(),
                 if logit { "logit" } else { "probability" }
+            ),
+        });
+    }
+
+    // -- Mode B4: Poisson trials sharing one rate expression. ------------------------
+    let mut pois: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, f) in g.factors().iter().enumerate() {
+        if matches!(f.kind, FactorKind::Poisson { .. }) {
+            pois.entry(tape_key(f)).or_default().push(i);
+        }
+    }
+    for members in pois.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let mut k_total = 0u64;
+        let mut const_sum = 0.0f64;
+        let mut overflow = false;
+        for &i in &members {
+            let FactorKind::Poisson { k } = g.factors()[i].kind else {
+                unreachable!("family membership")
+            };
+            let Some(sum) = k_total.checked_add(k) else {
+                overflow = true;
+                break;
+            };
+            k_total = sum;
+            #[allow(clippy::cast_precision_loss)]
+            let kf = k as f64;
+            const_sum -= crate::special::lgamma(kf + 1.0);
+        }
+        if overflow {
+            continue;
+        }
+        let m = members.len() as u64;
+        #[allow(clippy::cast_precision_loss)]
+        let (kf, mf) = (k_total as f64, m as f64);
+        // sum_i [k_i ln(lam) - lam - ln(k_i!)]
+        //   = [K ln(m lam) - m lam - ln(K!)] + [ln(K!) - K ln(m) - sum_i ln(k_i!)]
+        let correction = if k_total == 0 {
+            0.0
+        } else {
+            crate::special::lgamma(kf + 1.0) - kf * mf.ln() + const_sum
+        };
+        for &i in &members {
+            consumed[i] = true;
+        }
+        aggs.push(Aggregation {
+            template: members[0],
+            replacement: Some(FactorKind::Poisson { k: k_total }),
+            arg0_scale: Some(mf),
+            correction,
+            count: m,
+            detail: format!(
+                "{m} Poisson trials share one rate: collapsed to poisson(k={k_total}, rate={m}*lambda)"
             ),
         });
     }
@@ -272,6 +337,7 @@ pub(crate) fn pass(
         aggs.push(Aggregation {
             template: members[0],
             replacement: None,
+            arg0_scale: None,
             correction: 0.0,
             count: members.len() as u64,
             detail: format!(
@@ -310,11 +376,14 @@ pub(crate) fn pass(
                 sk.graph.add_compiled_factor(node)?;
             }
             Some(kind) => {
-                let args: Vec<Expr> = template
+                let mut args: Vec<Expr> = template
                     .args
                     .iter()
                     .map(|&r| template.tape.to_expr(r))
                     .collect();
+                if let Some(scale) = agg.arg0_scale {
+                    args[0] = Expr::Const(scale) * args[0].clone();
+                }
                 sk.graph.add_factor(label.clone(), kind.clone(), &args)?;
                 if agg.correction != 0.0 {
                     sk.graph.add_factor(
@@ -499,5 +568,70 @@ mod tests {
         );
         let d1 = red.eval_log_density(&theta).unwrap();
         assert!((d0 - d1).abs() < 1e-12, "{d0} vs {d1}");
+    }
+
+    #[test]
+    fn poisson_trials_sharing_one_rate_collapse_exactly() {
+        let mut g = FactorGraph::new();
+        let eta = g
+            .add_block("eta", VarType::Continuous, &[3], false)
+            .unwrap();
+        // Cell 0: varying nonzero counts; Cell 1: all-zero counts; Cell 2: single trial.
+        let cell0_counts = [0u64, 1, 3, 2, 0, 5, 4, 1];
+        for (i, &k) in cell0_counts.iter().enumerate() {
+            g.add_factor(format!("p0_{i}"), FK::Poisson { k }, &[g.var(eta, 0).exp()])
+                .unwrap();
+        }
+        for i in 0..6 {
+            g.add_factor(
+                format!("p1_{i}"),
+                FK::Poisson { k: 0 },
+                &[g.var(eta, 1).exp()],
+            )
+            .unwrap();
+        }
+        g.add_factor("p2_0", FK::Poisson { k: 7 }, &[g.var(eta, 2).exp()])
+            .unwrap();
+
+        let plan = compile(&g, &PlannerConfig::default()).unwrap();
+        let red = plan.reduced();
+        let poisson_factors: Vec<u64> = red
+            .factors()
+            .iter()
+            .filter_map(|f| match f.kind {
+                FK::Poisson { k } => Some(k),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(poisson_factors.len(), 3, "expected 3 collapsed cells");
+        assert!(poisson_factors.contains(&16)); // sum(cell0_counts) = 16
+        assert!(poisson_factors.contains(&0));
+        assert!(poisson_factors.contains(&7));
+
+        let compiled = crate::CompiledDensity::compile(red).unwrap();
+        let mut scratch = crate::DensityScratch::default();
+        for theta in [[-0.4, 0.2, 1.1], [1.3, -1.5, -0.2], [0.0, 0.0, 0.0]] {
+            let mut g0 = [0.0; 3];
+            let mut g1 = [0.0; 3];
+            let mut gc = [0.0; 3];
+            let d0 = g.eval_log_density_grad(&theta, &mut g0).unwrap();
+            let d1 = red.eval_log_density_grad(&theta, &mut g1).unwrap();
+            let dc = compiled.log_density_grad(&theta, &mut gc, &mut scratch);
+            assert!((d0 - d1).abs() < 1e-11 * (1.0 + d0.abs()), "{d0} vs {d1}");
+            assert!((d0 - dc).abs() < 1e-11 * (1.0 + d0.abs()), "{d0} vs {dc}");
+            for j in 0..3 {
+                assert!((g0[j] - g1[j]).abs() < 1e-11 * (1.0 + g0[j].abs()));
+                assert!((g0[j] - gc[j]).abs() < 1e-11 * (1.0 + g0[j].abs()));
+                // Central finite difference check.
+                let eps = 1e-6;
+                let mut tp = theta;
+                let mut tm = theta;
+                tp[j] += eps;
+                tm[j] -= eps;
+                let fd = (red.eval_log_density(&tp).unwrap() - red.eval_log_density(&tm).unwrap())
+                    / (2.0 * eps);
+                assert!((g1[j] - fd).abs() < 1e-6 * (1.0 + fd.abs()));
+            }
+        }
     }
 }
