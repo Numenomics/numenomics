@@ -1456,7 +1456,7 @@ fn correlated_k100_high_lapse_trap_rejects_imh_and_prunes_trap() {
         out.diagnostics.notes
     );
     let draws: Vec<&Vec<f64>> = out.chains.iter().flatten().collect();
-    assert!(!draws.is_empty());
+    assert_ne!(draws.len(), 0, "expected non-empty draws");
     assert!(draws.iter().all(|v| v.iter().all(|x| x.is_finite())));
 
     // All posterior mass is in the main mode around 0; none should be stuck in the lapse trap
