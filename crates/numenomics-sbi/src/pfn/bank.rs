@@ -637,7 +637,7 @@ impl BankPosterior {
     fn variance(&self) -> Option<f64> {
         self.known_noise_sd
             .map(|sd| sd * sd)
-            .or_else(|| (self.shape > 1.).then(|| self.scale / (self.shape - 1.)))
+            .or_else(|| (self.shape > 1.).then_some(self.scale / (self.shape - 1.)))
     }
 
     /// # Errors
