@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../src",
+    "crate_root": "child_funnels.rs",
+    "crate_name": "child_funnels",
+    "source_files": ["child_funnels.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "v06_probe_evals",
+      "v06_child_fit_affordable",
+      "v06_child_funnels_admit"
+    ]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

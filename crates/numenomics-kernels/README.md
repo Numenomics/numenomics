@@ -20,11 +20,12 @@ Every production crate (`numenomics-core`, `numenomics-algo`, `numenomics-vnext`
 | [`src/v06_density_gate.rs`](src/v06_density_gate.rs) | [`proofs/v06_density_gate/Spec.lean`](proofs/v06_density_gate/Spec.lean) | Draws sampled on a compiled density are released iff at least one was audited and all audited ones were confirmed; audited positions are distinct, in range and include the last draw; checks, a discarded run and its repetition together stay within the evaluation budget |
 | [`src/basin_evidence.rs`](src/basin_evidence.rs) | [`proofs/basin_evidence/Spec.lean`](proofs/basin_evidence/Spec.lean) | Rule that drops a basin of the posterior: fires iff the gap in log mass exceeds threshold plus margin over the integers, so never when the true gap is within the threshold, for every input including saturated ones |
 | [`src/coordinate_symmetry.rs`](src/coordinate_symmetry.rs) | [`proofs/coordinate_symmetry/Spec.lean`](proofs/coordinate_symmetry/Spec.lean) | Choice of one of `n` symmetries from a 32-bit word: `floor(word * n / 2^32)` without wrap-around, below `n` for `n > 0`, and every index is chosen by `floor(2^32 / n)` words or one more |
+| [`src/child_funnels.rs`](src/child_funnels.rs) | [`proofs/child_funnels/Spec.lean`](proofs/child_funnels/Spec.lean) | Search for funnel children: gradients that it costs, without wrap-around; a fit runs only if it leaves three quarters of the evaluations; its transport is installed iff there are both children and drivers and the spread of the log-scales at unseen points at least halves |
 
 ## Verification
 
 ```bash
-# 1. Deductive MIR verification (19 units, every function of the crate) + 23 mutant rejections (Linux x86-64 with bubblewrap & zstd)
+# 1. Deductive MIR verification (21 units, every function of the crate) + 26 mutant rejections (Linux x86-64 with bubblewrap & zstd)
 bash crates/numenomics-kernels/proofs/install.sh
 bash crates/numenomics-kernels/proofs/verify.sh
 

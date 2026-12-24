@@ -362,6 +362,31 @@ fn density_gate_kernels_match_contracts() {
     assert_eq!(v06_remaining_evals(3, 10), 0);
 }
 
+#[test]
+fn child_funnels_kernels_match_contracts() {
+    use numenomics_kernels::child_funnels::{
+        v06_child_fit_affordable, v06_child_funnels_admit, v06_probe_evals,
+    };
+    let limit = 1 << 20;
+    assert_eq!(v06_probe_evals(24, 244), 24 * 489);
+    assert_eq!(v06_probe_evals(0, limit), 0);
+    assert_eq!(v06_probe_evals(limit, limit), limit * (2 * limit + 1));
+    for (points, directions) in [(limit + 1, 1), (1, limit + 1), (u64::MAX, u64::MAX)] {
+        let cost = v06_probe_evals(points, directions);
+        assert_eq!(cost, u64::MAX);
+        assert_eq!(v06_child_fit_affordable(u64::MAX, cost), 0);
+    }
+    assert_eq!(v06_child_fit_affordable(40, 10), 1);
+    assert_eq!(v06_child_fit_affordable(39, 10), 0);
+    assert_eq!(v06_child_fit_affordable(0, 0), 1);
+
+    assert_eq!(v06_child_funnels_admit(113, 244, 650, 325), 1);
+    assert_eq!(v06_child_funnels_admit(113, 244, 650, 326), 0);
+    assert_eq!(v06_child_funnels_admit(0, 244, 650, 1), 0);
+    assert_eq!(v06_child_funnels_admit(244, 244, 650, 1), 0);
+    assert_eq!(v06_child_funnels_admit(1, 2, u64::MAX, u64::MAX), 0);
+}
+
 /// The rule in integers that cannot wrap, over every combination of edge values.
 #[test]
 fn basin_evidence_excludes_contracts() {
