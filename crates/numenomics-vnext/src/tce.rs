@@ -781,18 +781,19 @@ fn continuation(
         .map_or(0, |b| occupied_basins(draws, b));
     let superchains = (chains / 2).clamp(2, 4).max(n_occupied.min(chains / 2));
     let inits = stratified_seeds(draws, basins, superchains);
+    let kernel = if force_pooled_nuts {
+        crate::laws::StationaryKernel::PooledNuts
+    } else {
+        dec.as_ref()
+            .map_or(crate::laws::StationaryKernel::PooledNuts, |w| w.kernel)
+    };
     let scfg = StationaryConfig {
-        kernel: if force_pooled_nuts {
-            crate::laws::StationaryKernel::PooledNuts
-        } else {
-            dec.as_ref()
-                .map_or(crate::laws::StationaryKernel::PooledNuts, |w| w.kernel)
-        },
+        kernel,
         use_mams: !force_pooled_nuts && cfg.use_mams,
         chains,
         superchains,
         n_req,
-        n_warmup: if force_pooled_nuts {
+        n_warmup: if kernel == crate::laws::StationaryKernel::PooledNuts {
             optimal_warmup_length(d, n_req).max(150)
         } else {
             optimal_warmup_length(d, n_req).max(50)

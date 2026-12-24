@@ -39,7 +39,7 @@ jobs:
             archive: tar.gz
             lib_name: libnumenomics_ffi.so
             exe_ext: ""
-          - os: macos-15
+          - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
             lib_name: libnumenomics_ffi.dylib
@@ -105,7 +105,7 @@ jobs:
             target: x86_64
             manylinux: auto
             args: --release --out ../../artifacts --find-interpreter
-          - os: macos-15
+          - os: macos-latest
             target: aarch64
             manylinux: ""
             args: --release --out ../../artifacts
@@ -145,7 +145,7 @@ jobs:
             platform_tag: linux-x86_64
             rust_target: ""
             build_source: "true"
-          - os: macos-15
+          - os: macos-latest
             platform_tag: macos-arm64
             rust_target: ""
             build_source: "false"
@@ -249,6 +249,11 @@ jobs:
           EOF
           )
           if gh release view nightly --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # GitHub ignores target_commitish when updating a release whose tag already exists;
+            # move the tag explicitly so source archives and uploaded binaries match GITHUB_SHA.
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" \
+              -f sha="${GITHUB_SHA}" \
+              -F force=true >/dev/null
             gh release edit nightly \
               --repo "${GITHUB_REPOSITORY}" \
               --target "${GITHUB_SHA}" \
