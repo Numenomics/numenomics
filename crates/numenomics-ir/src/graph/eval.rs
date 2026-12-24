@@ -203,10 +203,11 @@ impl FactorGraph {
 
     /// Semantics 2: log-density and exact gradient.
     ///
-    /// First-order forward mode ([`Dual`]) per coordinate over the factors touching it, with
-    /// the analytic reverse-mode adjoint for planner Gaussian marginals (one `f64` Cholesky
-    /// per marginal and call) and the value taken from the same pass. Outside the support
-    /// (non-finite value) the gradient is zero.
+    /// One reverse sweep per factor, so the cost does not grow with the number of coordinates
+    /// a factor reads: tape factors go through `factor::reverse_grad` and planner Gaussian
+    /// marginals through their analytic adjoint (one `f64` Cholesky per marginal and call).
+    /// Factors without a reverse rule use forward mode ([`Dual`]) per coordinate. The value
+    /// comes from the same pass. Outside the support (non-finite value) the gradient is zero.
     ///
     /// # Errors
     /// See [`FactorGraph::eval_log_density`]; opaque leaves need a gradient extension.
@@ -311,14 +312,43 @@ impl FactorGraph {
     ) -> IrResult<f64> {
         let n_factors = self.factors.len();
         let mut vals: Vec<Option<f64>> = vec![None; n_factors];
-        let mut adjoints: Vec<Option<MarginalAdjoint>> =
-            core::iter::repeat_with(|| None).take(n_factors).collect();
-        let mut marginal_slot_grads: Vec<Option<Vec<f64>>> = vec![None; n_factors];
         let f64_src = VecSource {
             slots: base,
             disc,
             graph: self,
         };
+        // Reverse sweep, once per factor in factor order (so a subset accumulates the slot
+        // adjoints it reads in the same order as the full gradient, bit for bit). Factors
+        // without a reverse rule stay in `forward` and are differentiated per coordinate.
+        let mut needed = vec![coords.is_none(); n_factors];
+        for &j in coords.unwrap_or(&[]) {
+            for &fi in &self.coord_factors[j] {
+                needed[fi] = true;
+            }
+        }
+        let mut slot_adj = vec![0.0_f64; base.len()];
+        let mut forward = vec![false; n_factors];
+        let mut adjoints: Vec<Option<MarginalAdjoint>> =
+            core::iter::repeat_with(|| None).take(n_factors).collect();
+        for (fi, f) in self.factors.iter().enumerate() {
+            if !needed[fi] || f.scope.is_empty() {
+                continue;
+            }
+            if let FactorKind::GaussianMarginal(spec) = &f.kind {
+                let adj = MarginalAdjoint::new(spec, &f64_src)?;
+                vals[fi] = Some(adj.value);
+                // A declined reverse pass leaves `slot_adj` untouched.
+                if !adj.try_slot_grads(spec, &f64_src, &mut slot_adj)? {
+                    forward[fi] = true;
+                    adjoints[fi] = Some(adj);
+                }
+            } else if let Some(v) = factor::reverse_grad(f, &f64_src, &mut slot_adj)? {
+                vals[fi] = Some(v);
+            } else {
+                forward[fi] = true;
+            }
+        }
+        let any_forward = forward.contains(&true);
         let mut seeds: Vec<Dual<f64>> = Vec::new();
         let mut slots: Vec<Dual<f64>> = Vec::new();
         for (i, o) in out.iter_mut().enumerate() {
@@ -353,32 +383,26 @@ impl FactorGraph {
             };
             let active = |s: usize| range.contains(&s) && slots[s - start].d != 0.0;
             let mut d = ljd.d;
-            for &fi in &self.coord_factors[j] {
-                let f = &self.factors[fi];
-                if let FactorKind::GaussianMarginal(spec) = &f.kind {
-                    if adjoints[fi].is_none() {
-                        let adj = MarginalAdjoint::new(spec, &f64_src)?;
-                        vals[fi] = Some(adj.value);
-                        let mut sg = vec![0.0_f64; base.len()];
-                        if adj.try_slot_grads(spec, &f64_src, &mut sg)? {
-                            marginal_slot_grads[fi] = Some(sg);
-                        }
-                        adjoints[fi] = Some(adj);
-                    }
-                    if let Some(sg) = &marginal_slot_grads[fi] {
-                        for s in range.clone() {
-                            d += sg[s] * slots[s - start].d;
-                        }
-                    } else {
-                        let adj = adjoints[fi].as_mut().unwrap();
+            for s in range.clone() {
+                let t = slots[s - start].d;
+                if t != 0.0 {
+                    d += slot_adj[s] * t;
+                }
+            }
+            if any_forward {
+                for &fi in self.coord_factors[j].iter().filter(|&&fi| forward[fi]) {
+                    let f = &self.factors[fi];
+                    if let (FactorKind::GaussianMarginal(spec), Some(adj)) =
+                        (&f.kind, adjoints[fi].as_mut())
+                    {
                         d += adj.directional(spec, &src, &active)?;
+                    } else {
+                        let r = factor::log_density(f, &src)?;
+                        if vals[fi].is_none() {
+                            vals[fi] = Some(r.v);
+                        }
+                        d += r.d;
                     }
-                } else {
-                    let r = factor::log_density(f, &src)?;
-                    if vals[fi].is_none() {
-                        vals[fi] = Some(r.v);
-                    }
-                    d += r.d;
                 }
             }
             *o = d;

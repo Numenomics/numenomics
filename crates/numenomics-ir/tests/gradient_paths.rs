@@ -599,3 +599,59 @@ fn gradient_only_opaque_leaves_differentiate_first_order() {
         Err(IrError::SemanticsUnavailable { .. })
     ));
 }
+
+// ------------------------------------------------------------------------------------
+// Reverse mode through plain tape factors: few arguments, many coordinates per factor.
+// ------------------------------------------------------------------------------------
+
+#[test]
+fn factors_reading_many_coordinates_match_jet() {
+    let p = 7;
+    let mut r = rng(41);
+    let mut g = FactorGraph::new();
+    let b = g.add_block("b", VarType::Continuous, &[p], false).unwrap();
+    let s = g.add_block("s", POS, &[], false).unwrap();
+    let q = VarType::Constrained(SupportConstraint::Simplex);
+    let q = g.add_block("q", q, &[4], false).unwrap();
+    let mut eta = |g: &FactorGraph| {
+        (0..p).fold(Expr::c(0.2), |e, j| {
+            e + g.var(b, j) * Expr::c(r.normal_f64())
+        })
+    };
+    for i in 0..6_u64 {
+        let e = eta(&g);
+        let y = i % 2 == 0;
+        g.add_factor(format!("bern{i}"), FactorKind::BernoulliLogit { y }, &[e])
+            .unwrap();
+        let e = eta(&g);
+        g.add_factor(format!("pois{i}"), FactorKind::Poisson { k: i }, &[e.exp()])
+            .unwrap();
+        // The mean and the scale share slots, and one root is used for two arguments.
+        let e = eta(&g);
+        let sd = g.var(s, 0) * (g.var(b, 0) * Expr::c(0.3)).exp();
+        g.add_factor(
+            format!("norm{i}"),
+            FactorKind::Normal,
+            &[Expr::c(0.4), e, sd],
+        )
+        .unwrap();
+        let e = eta(&g);
+        g.add_factor(
+            format!("same{i}"),
+            FactorKind::Normal,
+            &[e.clone(), Expr::c(0.0), e.exp()],
+        )
+        .unwrap();
+    }
+    // Simplex slots: the adjoint has to go back through a non-elementwise transform.
+    let mix = (0..4).fold(Expr::c(0.0), |e, k| {
+        e + g.var(q, k) * Expr::c(0.5 + k as f64)
+    });
+    g.add_factor("mix", FactorKind::Expression, &[mix.ln()])
+        .unwrap();
+    let mut r = rng(43);
+    for _ in 0..5 {
+        let theta: Vec<f64> = (0..g.dim()).map(|_| 0.5 * r.normal_f64()).collect();
+        assert_engines_agree(&g, &theta, 1e-11, "many coordinates per factor");
+    }
+}

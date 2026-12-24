@@ -776,6 +776,11 @@ impl LocalTape {
         self.push(TNode::Un(op, a))
     }
 
+    /// `true` if node `id` is a literal constant.
+    pub(crate) fn is_const(&self, id: u32) -> bool {
+        matches!(self.nodes[id as usize], TNode::Const(_))
+    }
+
     /// Distinct slots referenced by the tape.
     #[must_use]
     pub fn slots(&self) -> Vec<usize> {
