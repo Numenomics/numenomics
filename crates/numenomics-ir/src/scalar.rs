@@ -6,7 +6,7 @@
 //! | Scalar              | Semantics                                                  |
 //! |---------------------|------------------------------------------------------------|
 //! | `f64`               | `eval_log_density`                                         |
-//! | [`Dual<f64>`]       | `eval_log_density_grad` / `eval_subset_grad_coords` (exact first-order forward mode; Gaussian marginals use an analytic reverse-mode adjoint) |
+//! | [`Dual<f64>`]       | `eval_log_density_grad` / `eval_subset_grad_coords` (exact first-order; reverse mode per factor where cheaper, else forward mode; Gaussian marginals use an analytic adjoint) |
 //! | [`Jet2<f64>`]       | `eval_taylor_jet` (exact forward-mode `f, f', f''` along one direction) |
 //! | [`Interval`]        | `eval_interval_enclosure` (outward-rounded)                |
 //! | [`Jet2<Interval>`]  | 1D ray Taylor models ([`crate::interval::RayTaylor1`])     |

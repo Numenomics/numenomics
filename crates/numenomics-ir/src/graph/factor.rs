@@ -5,7 +5,7 @@ use super::{
     FactorKind, FactorNode, LinearGaussianSpec, MvnPrecSpec, NoiseKind, OffsetKind, PrecisionKind,
 };
 use crate::error::{IrError, IrResult};
-use crate::scalar::Real;
+use crate::scalar::{Dual, Real};
 use crate::special::{self, HALF_LN_2PI};
 use crate::wiener::{self, Boundary};
 
@@ -45,6 +45,81 @@ pub(crate) fn log_density<T: Real>(f: &FactorNode, src: &dyn SlotSource<T>) -> I
     }
     let vals = f.tape.eval(src, None)?;
     log_density_from_vals(f, &vals, src)
+}
+
+/// Value of `f` with its slot gradient added to `slot_grad`, by reverse mode through the
+/// tape. Only the density in its own arguments is differentiated forward, one pass per
+/// distinct argument, so a GLM row costs `O(|tape|)` whatever its number of predictors.
+///
+/// Returns `None`, with `slot_grad` untouched, when forward mode per coordinate is the
+/// better or only choice: planner marginals, opaque leaves, and factors that read no more
+/// than one coordinate beyond their live argument count. The choice never depends on the point.
+///
+/// # Errors
+/// See [`log_density`].
+pub(crate) fn reverse_grad(
+    f: &FactorNode,
+    src: &dyn SlotSource<f64>,
+    slot_grad: &mut [f64],
+) -> IrResult<Option<f64>> {
+    // Two forward passes cost no more than a value, one argument pass and a reverse sweep.
+    if f.scope.len() <= 2 {
+        return Ok(None);
+    }
+    // An aggregated cell is `count` copies of its member template.
+    let (node, scale) = match &f.kind {
+        #[allow(clippy::cast_precision_loss)]
+        FactorKind::AggregatedCell(cell) => (&*cell.member, cell.count as f64),
+        _ => (f, 1.0),
+    };
+    if node.kind.is_marginal()
+        || matches!(
+            node.kind,
+            FactorKind::OpaqueLeaf(_) | FactorKind::AggregatedCell(_)
+        )
+    {
+        return Ok(None);
+    }
+    let mut roots: Vec<u32> = node
+        .args
+        .iter()
+        .copied()
+        .filter(|&a| !node.tape.is_const(a))
+        .collect();
+    roots.sort_unstable();
+    roots.dedup();
+    if roots.len() + 1 >= f.scope.len() {
+        return Ok(None);
+    }
+    let vals = node.tape.eval(src, None)?;
+    let value = log_density_from_vals(node, &vals, src)?;
+    let mut duals: Vec<Dual<f64>> = vals.iter().map(|&v| Dual::constant(v)).collect();
+    let mut adj = vec![0.0; vals.len()];
+    let dual_src = Primal(src);
+    for &r in &roots {
+        let r = r as usize;
+        duals[r].d = 1.0;
+        adj[r] = scale * log_density_from_vals(node, &duals, &dual_src)?.d;
+        duals[r].d = 0.0;
+    }
+    node.tape.reverse_grad(&vals, &mut adj, slot_grad);
+    Ok(Some(if matches!(f.kind, FactorKind::AggregatedCell(_)) {
+        value.scale(scale)
+    } else {
+        value
+    }))
+}
+
+/// `f64` slots seen as constants of the forward pass over a factor's arguments.
+struct Primal<'a>(&'a dyn SlotSource<f64>);
+
+impl SlotSource<Dual<f64>> for Primal<'_> {
+    fn slot(&self, s: usize) -> Dual<f64> {
+        Dual::constant(self.0.slot(s))
+    }
+    fn disc(&self, s: usize) -> i64 {
+        self.0.disc(s)
+    }
 }
 
 /// Log-density given pre-evaluated tape values.
