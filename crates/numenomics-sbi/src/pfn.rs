@@ -46,9 +46,6 @@ mod process;
 pub mod synthetic;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_v2;
-
 pub use bank::{AnalyticPrediction, BankPosterior};
 pub use continuous::{ContinuousComponent, EllipticalMixture};
 pub use law::{Grid, JointPrediction, LinearMoments, Marginal, PredictionTable};

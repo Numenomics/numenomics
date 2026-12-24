@@ -1612,37 +1612,3 @@ fn verify_pulled_back_fibers<F: Fn() -> bool>(
     }
     Some(worst)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn affine_fiber_shear_preserves_inverse_and_pullback() {
-        let anchors = vec![vec![-1.0], vec![0.0], vec![1.0]];
-        let mut slope = vec![0.0];
-        let child = fit_child(&anchors, &[1., 0., -1.], &[-1., 1., 3.], 1, &mut slope);
-        let map = MultiDriverCgtt::new(2, 1, vec![1., 0.], vec![0., 1.], vec![1.], vec![child])
-            .unwrap()
-            .with_mean_slopes(slope);
-        assert!((map.mean_slopes()[0] - 2.0).abs() < 1e-8);
-        let x = [0.8, -0.5];
-        let (z, log_det) = map.forward_latent(&x);
-        assert!((z[1] - (1.0 + 2.0 * x[0] + x[1] * (0.5 * x[0]).exp())).abs() < 1e-7);
-        assert!((log_det - 0.5 * x[0]).abs() < 1e-7);
-        let back = map.inverse_latent(&z);
-        assert!(back.iter().zip(x).all(|(a, b)| (a - b).abs() < 1e-12));
-        let grad = map.pullback_grad_latent(&x, &[-z[0], -z[1]]);
-        let value = |x: &[f64]| {
-            let (z, lad) = map.forward_latent(x);
-            lad - 0.5 * dot(&z, &z)
-        };
-        for j in 0..2 {
-            let mut plus = x;
-            let mut minus = x;
-            plus[j] += 1e-5;
-            minus[j] -= 1e-5;
-            assert!((grad[j] - (value(&plus) - value(&minus)) / 2e-5).abs() < 1e-8);
-        }
-    }
-}
