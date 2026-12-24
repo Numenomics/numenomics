@@ -24,8 +24,8 @@
 //!      as one; the draws are spread over the copies afterwards (`coordinate_symmetry`).
 //!   2. Exact Gaussian fast path (`RowMhmc`), genuine equal-mass multimodal path
 //!      (`FrozenStudentImh` / `MultiChartBridge` seeded directly with `scout.basins`), or
-//!      continuous expanding-window `Adaptive-WALNUTS` with black-box `CondGaussianTransport`
-//!      and `SubspaceFunnel`.
+//!      continuous expanding-window `Adaptive-WALNUTS` with black-box `CondGaussianTransport`,
+//!      `SubspaceFunnel` and `ChildFunnels`.
 //! - **Explicit [`OutputContract`]:**
 //!   - [`OutputContract::IndependentBatch`] (default): fresh MCMC / exact conditional draws;
 //!     strictly forbids antithetic or RQMC mixing (`v06_output_contract_allows_rqmc(0) == 0`).
@@ -35,6 +35,7 @@
 pub mod adaptive_walnuts;
 mod basin_evidence;
 mod basin_explorers;
+pub mod child_funnels;
 mod compiled_target;
 pub mod cond_gaussian;
 mod coordinate_symmetry;
@@ -259,6 +260,10 @@ pub struct V06Diagnostics {
     /// True if a black-box [`cond_gaussian::CondGaussianTransport`] activated.
     #[serde(default)]
     pub cond_gaussian_active: bool,
+    /// Number of children that a black-box [`child_funnels::ChildFunnels`] rescales, each by a
+    /// scale of its own (`0` if inactive).
+    #[serde(default)]
+    pub child_funnels: usize,
     /// Number of warmup-only typical-set basin explorers run (0 when smooth/unimodal).
     pub n_basin_explorers: usize,
     /// Log of the number of signed permutations of the coordinates found to preserve the density.

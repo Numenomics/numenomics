@@ -14,6 +14,7 @@
 
 pub mod basin_evidence;
 pub mod cascade;
+pub mod child_funnels;
 pub mod coordinate_symmetry;
 pub mod heavy_tail;
 pub mod pfn;

@@ -1,7 +1,7 @@
 //! Dedicated `numenomics-stan-worker` helper binary for process-isolated evaluation
 //! of non-`STAN_THREADS` `BridgeStan` shared libraries.
 
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 use std::path::Path;
 
 use numenomics_stan::abi::{BridgeStanError, BridgeStanLibrary, BridgeStanModel};
@@ -405,7 +405,7 @@ fn main() -> io::Result<()> {
     let mut writer = BufWriter::new(stdout.lock());
 
     let stdin = io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
+    let mut reader = stdin.lock();
 
     // 1. One-time JSON-lines startup handshake.
     let mut line = String::new();

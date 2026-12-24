@@ -388,7 +388,10 @@ impl CoupledResult {
     }
 
     /// Legacy empirical statistic. Returns `1` for incomplete batches and gives no TV guarantee.
-    #[deprecated(note = "use mean_lagged_meeting_count; the sample mean does not bound TV")]
+    #[deprecated(
+        since = "0.5.2",
+        note = "use mean_lagged_meeting_count; the sample mean does not bound TV"
+    )]
     pub fn tv_bound(&self, t: usize) -> f64 {
         self.mean_lagged_meeting_count(t).unwrap_or(1.0)
     }
@@ -407,7 +410,10 @@ pub fn mean_lagged_meeting_count(taus: &[usize], lag: usize, t: usize) -> f64 {
 
 /// Legacy name for the sample mean, with a fallback of `1` for an empty batch.
 /// This statistic gives no TV guarantee.
-#[deprecated(note = "use mean_lagged_meeting_count; the sample mean does not bound TV")]
+#[deprecated(
+    since = "0.5.2",
+    note = "use mean_lagged_meeting_count; the sample mean does not bound TV"
+)]
 pub fn tv_upper_bound(taus: &[usize], lag: usize, t: usize) -> f64 {
     if taus.is_empty() {
         1.0

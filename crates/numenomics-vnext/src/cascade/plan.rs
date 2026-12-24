@@ -2697,7 +2697,7 @@ impl Pilot {
 
     fn cost(&self) -> Option<f64> {
         let n = self.segment.as_ref()?.steps();
-        (n > 0).then(|| self.evals as f64 / n as f64)
+        (n > 0).then_some(self.evals as f64 / n as f64)
     }
 
     fn step_size(&self) -> Option<f64> {
