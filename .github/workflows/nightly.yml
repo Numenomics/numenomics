@@ -179,6 +179,8 @@ jobs:
         env:
           PLATFORM_TAG: ${{ matrix.platform_tag }}
           BUILD_SOURCE: ${{ matrix.build_source }}
+          # Oldest macOS that CRAN's R supports. The default is the version of the runner.
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           mkdir -p artifacts
           if [[ "${BUILD_SOURCE}" == "true" ]]; then
