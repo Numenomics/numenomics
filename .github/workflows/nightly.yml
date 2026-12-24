@@ -39,7 +39,7 @@ jobs:
             archive: tar.gz
             lib_name: libnumenomics_ffi.so
             exe_ext: ""
-          - os: macos-15
+          - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
             lib_name: libnumenomics_ffi.dylib
@@ -105,7 +105,7 @@ jobs:
             target: x86_64
             manylinux: auto
             args: --release --out ../../artifacts --find-interpreter
-          - os: macos-15
+          - os: macos-latest
             target: aarch64
             manylinux: ""
             args: --release --out ../../artifacts
@@ -145,7 +145,7 @@ jobs:
             platform_tag: linux-x86_64
             rust_target: ""
             build_source: "true"
-          - os: macos-15
+          - os: macos-latest
             platform_tag: macos-arm64
             rust_target: ""
             build_source: "false"
