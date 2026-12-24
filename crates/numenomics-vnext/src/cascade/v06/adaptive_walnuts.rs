@@ -1510,7 +1510,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 symmetry_connected |= symmetry.has_copy_crossing(&states);
             }
         }
-        {
+        if !symmetry_connected {
             let guard = BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
             align_states(&mut states, symmetry, |x| guard.log_density(x));
         }
@@ -1863,9 +1863,11 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 if let Some(sym) = symmetry {
                     symmetry_connected |= sym.has_copy_crossing(&states);
                 }
-                let guard =
-                    BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
-                align_states(&mut states, symmetry, |x| guard.log_density(x));
+                if !symmetry_connected {
+                    let guard =
+                        BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
+                    align_states(&mut states, symmetry, |x| guard.log_density(x));
+                }
             }
 
             let mut total_s2_steps = 0_usize;

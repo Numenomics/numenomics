@@ -249,6 +249,11 @@ jobs:
           EOF
           )
           if gh release view nightly --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            # GitHub ignores target_commitish when updating a release whose tag already exists;
+            # move the tag explicitly so source archives and uploaded binaries match GITHUB_SHA.
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" \
+              -f sha="${GITHUB_SHA}" \
+              -F force=true >/dev/null
             gh release edit nightly \
               --repo "${GITHUB_REPOSITORY}" \
               --target "${GITHUB_SHA}" \
