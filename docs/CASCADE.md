@@ -6,7 +6,7 @@ Numenomics organizes **Cascade** under the versioned `numenomics_engine::cascade
 
 | Module | Release | Entry points | Reference |
 | :--- | :--- | :--- | :--- |
-| `numenomics_engine::cascade` / `cascade::v06` | **Cascade v0.8** (default) | `run_cascade_v06`, `run_cascade_v06_with_model`, `V06RunConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS + `FrozenStudentImh` heavy-tail fast path (black-box `CondGaussianTransport` + `SubspaceFunnel`, smooth early exit & WALNUTS disable) + Layer-2 Always-On White-Box IR (`stanc3 --debug-mir` → `ModelGraph`, Schur + Woodbury collapse, plate-shared metrics) |
+| `numenomics_engine::cascade` / `cascade::v06` | **Cascade v0.8** (default) | `run_cascade_v06`, `run_cascade_v06_with_model`, `V06RunConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS + `FrozenStudentImh` heavy-tail fast path (black-box `CondGaussianTransport` + `SubspaceFunnel` + `ChildFunnels`, smooth early exit & WALNUTS disable) + Layer-2 Always-On White-Box IR (`stanc3 --debug-mir` → `ModelGraph`, Schur + Woodbury collapse, plate-shared metrics) |
 | `numenomics_engine::cascade::v05` | **Cascade v0.5** | `run_cascade`, `run_cascade_with_plan`, `fit_cascade_plan`, `CascadePlan`, `CascadeRunConfig` | [Paper 16](https://papers.numenomics.com/html/16-sota-posterior-engine.html) |
 | `numenomics_engine::cascade::v04` | **Cascade v0.4** | `shell_plan`, `sample_shell`, `sample_slices`, `sample_hmc` | Frozen-transport & conditional-shell prototypes (`cascade-next`) |
 | `numenomics_engine::cascade::v03` | **Cascade v0.3** | `infer`, `infer_fast_approx`, `infer_sbi`, `dispatch`, `tce::run_tce` | [Paper 15](https://papers.numenomics.com/html/15-cascade.html) |
@@ -92,7 +92,15 @@ Set `V06RunConfig::enable_compiled_density = false` or `NUMENOMICS_V06_COMPILED=
 
 ### Layer-1 black-box funnels & smooth fast paths
 
-Without a model (and when `whitebox_funnel_edges == 0`, `d <= 64`), `v06::cond_gaussian` first probes for exponential-precision conditional-Gaussian drivers (`35 + 4d` metered gradient probes) using rank-3 second-difference score-subspace intersection and constructs a bounded exact conditional-Gaussian transport `(t, z)`. When declined, `v06::subspace_funnel` looks for funnels in the warmup draws and their gradients across three disjoint folds (fit, select, and deployed bounded gate), undoing a funnel only if it narrows the range of scales at least twofold on held-out draws. `enable_funnel = false` switches both off.
+Without a model (and when `whitebox_funnel_edges == 0`, `d <= 64`), `v06::cond_gaussian` first probes for exponential-precision conditional-Gaussian drivers (`35 + 4d` metered gradient probes) using rank-3 second-difference score-subspace intersection and constructs a bounded exact conditional-Gaussian transport `(t, z)`. When declined, `v06::subspace_funnel` looks for funnels in the warmup draws and their gradients across three disjoint folds (fit, select, and deployed bounded gate), undoing a funnel only if it narrows the range of scales at least twofold on held-out draws. `enable_funnel = false` switches all of them off.
+
+When neither finds a scale shared by several coefficients, `v06::child_funnels` looks for posteriors in which every coefficient has a scale of its own, such as a regularized horseshoe. It works in any dimension and any rotation, from gradients alone:
+
+1. Four Hessians show whether any precision varies between draws. If not, the search ends there. Twenty more, jointly diagonalized, give the coefficients ("children").
+2. Gradients on both sides of 40 draws along each child give its precision and how that depends on every other coordinate, and separate the children from each other. This repeats until the error at the points of the Hessians, which the fit does not see, stops falling.
+3. Each child is probed once more deep in its own neck, where its direction shows most precisely.
+
+The transport then divides each child by its scale. It is installed only if it at least halves the spread of the scales at held-out points, and fitted again later in warmup, when the chains have seen more, unless nothing varies in its coordinates any more. A fit may take at most a quarter of the evaluations and of the time that warmup has left, and of the work it could save. The children have to be clearly narrower than the coordinates that drive them. Otherwise nothing is installed. The mathematics is proven in [`ChildFunnels.lean`](https://github.com/Numenomics/pudding/blob/main/lean/src/Cascade/Transforms/ChildFunnels.lean), and the budget and admission rules are verified with Anneal (`numenomics_kernels::child_funnels`).
 
 On multimodal targets, Phase-0 `scout.basins` (including saved local Cholesky factors) are handed directly to `MultiChartBridge` via `run_cascade_with_seeded_basins_and_plan` without re-running `find_basins()`. On verified smooth targets, Anneal-verified `v06_early_warmup_exit` exits warmup early (~step 256) and `v06_walnuts_smooth_disable` disables WALNUTS micro-stepping in production.
 

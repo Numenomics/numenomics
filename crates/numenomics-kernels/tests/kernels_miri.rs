@@ -1,4 +1,4 @@
-//! Direct contract and Miri tests across all 34 functions in `numenomics_kernels`.
+//! Direct contract and Miri tests of the functions in `numenomics_kernels`.
 
 use numenomics_kernels::{
     cascade, pfn, philox, slot_pool, soa_index, stage, v06_checkers, v06_density_gate,

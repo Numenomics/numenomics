@@ -34,6 +34,7 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::rng::PhaseDomain;
 use numenomics_core::simd;
+use numenomics_kernels::child_funnels::v06_child_fit_affordable;
 use numenomics_kernels::v06_schedule::{
     v06_divergences_escalate, v06_early_warmup_exit, v06_effective_halving_cap,
     v06_walnuts_smooth_disable, v06_warmup_stage_end,
@@ -42,6 +43,7 @@ use numenomics_kernels::v06_schedule::{
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
 use crate::cascade::v06::basin_evidence::align_chains;
 use crate::cascade::v06::basin_explorers::{MAX_EXPLORED_DIM, explore_basins, rescue_plan};
+use crate::cascade::v06::child_funnels::{self, ChildFunnels};
 use crate::cascade::v06::cond_gaussian::CondGaussianTransport;
 #[doc(hidden)]
 pub use crate::cascade::v06::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
@@ -104,13 +106,52 @@ impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
 pub(crate) type Stage1RecenterFn<T> =
     fn(&mut T, &mut [PooledChainState], &EvalBudget, u64, Option<Deadline>, bool) -> bool;
 
+/// Transport that rescales Gaussian children given the coordinates that drive their precision.
+#[derive(Clone, Debug)]
+pub(super) enum ConditionalTransport {
+    /// One driver shared by all other coordinates.
+    OneDriver(Box<CondGaussianTransport>),
+    /// Many children, each with drivers of its own.
+    ManyChildren(Box<ChildFunnels>),
+}
+
+impl ConditionalTransport {
+    fn forward_into(&self, u: &[f64], x: &mut [f64]) -> f64 {
+        match self {
+            Self::OneDriver(t) => t.forward_into(u, x),
+            Self::ManyChildren(t) => t.forward_into(u, x),
+        }
+    }
+
+    fn inverse(&self, x: &[f64]) -> Vec<f64> {
+        match self {
+            Self::OneDriver(t) => t.inverse(x),
+            Self::ManyChildren(t) => t.inverse(x),
+        }
+    }
+
+    fn pullback_grad_into(&self, u: &[f64], grad_x: &[f64], grad_u: &mut [f64]) {
+        match self {
+            Self::OneDriver(t) => t.pullback_grad_into(u, grad_x, grad_u),
+            Self::ManyChildren(t) => t.pullback_grad_into(u, grad_x, grad_u),
+        }
+    }
+
+    fn n_children(&self) -> usize {
+        match self {
+            Self::OneDriver(_) => 0,
+            Self::ManyChildren(t) => t.n_children(),
+        }
+    }
+}
+
 /// Zero-allocation [`GradEvaluator`] of `target` in the coordinates of the innermost of
 /// `cond_gaussian` (outermost, optional) and `funnels` (`x = T_cg(T_0(T_1(...(w))))`).
 ///
 /// Restores the direct identity SIMD fast path when `funnels.is_empty() && cond_gaussian.is_none()`.
 pub(super) struct V06TargetEval<'a, T: Target + ?Sized> {
     target: &'a T,
-    cond_gaussian: Option<&'a CondGaussianTransport>,
+    cond_gaussian: Option<&'a ConditionalTransport>,
     funnels: &'a [SubspaceFunnel],
     /// `points[k] = T_k(points[k + 1])`, with `w` below the last one.
     points: Vec<Vec<f64>>,
@@ -122,7 +163,7 @@ pub(super) struct V06TargetEval<'a, T: Target + ?Sized> {
 impl<'a, T: Target + ?Sized> V06TargetEval<'a, T> {
     pub(super) fn new(
         target: &'a T,
-        cond_gaussian: Option<&'a CondGaussianTransport>,
+        cond_gaussian: Option<&'a ConditionalTransport>,
         funnels: &'a [SubspaceFunnel],
     ) -> Self {
         let d = target.dim();
@@ -657,7 +698,7 @@ fn align_states(
 
 fn execute_rescue_plan<T: Target + Sync>(
     target: &T,
-    cond_gaussian: Option<&CondGaussianTransport>,
+    cond_gaussian: Option<&ConditionalTransport>,
     funnels: &[SubspaceFunnel],
     states: &mut [PooledChainState],
     plan: &[Option<(usize, Vec<f64>)>],
@@ -708,7 +749,7 @@ struct WindowChainStat {
 #[allow(clippy::too_many_arguments)]
 fn run_window_across_chains<T: Target + Sync>(
     target: &T,
-    cond_gaussian: Option<&CondGaussianTransport>,
+    cond_gaussian: Option<&ConditionalTransport>,
     funnels: &[SubspaceFunnel],
     states: &mut [PooledChainState],
     metric: &LowRankDiagMetric,
@@ -793,7 +834,7 @@ fn window_cost_pairs(ws: &[WindowChainStat]) -> Vec<(usize, u64)> {
 #[allow(clippy::too_many_arguments)]
 fn refresh_steps_across_chains<T: Target + Sync>(
     target: &T,
-    cond_gaussian: Option<&CondGaussianTransport>,
+    cond_gaussian: Option<&ConditionalTransport>,
     funnels: &[SubspaceFunnel],
     states: &mut [PooledChainState],
     metric: &LowRankDiagMetric,
@@ -837,7 +878,7 @@ fn refresh_steps_across_chains<T: Target + Sync>(
 #[allow(clippy::too_many_arguments)]
 fn try_install_cond_gaussian<T: Target + Sync>(
     target: &T,
-    cond_gaussian: &mut Option<CondGaussianTransport>,
+    cond_gaussian: &mut Option<ConditionalTransport>,
     funnels: &[SubspaceFunnel],
     states: &mut [PooledChainState],
     metric: &mut LowRankDiagMetric,
@@ -873,9 +914,10 @@ fn try_install_cond_gaussian<T: Target + Sync>(
             None
         }
     });
-    let cg = found?;
+    let cg = ConditionalTransport::OneDriver(Box::new(found?));
+    let here: Vec<Vec<f64>> = states.iter().map(|s| s.theta.clone()).collect();
     if !map_chains_into_cond_gaussian(
-        target, &cg, funnels, states, budget, stop, deadline, parallel,
+        target, &cg, &here, funnels, states, budget, stop, deadline, parallel,
     ) {
         return None;
     }
@@ -884,42 +926,17 @@ fn try_install_cond_gaussian<T: Target + Sync>(
         cg_diag.recovered_k, cg_diag.probes_used, cg_diag.lines_accepted, cg_diag.spread_reduction
     );
     *cond_gaussian = Some(cg);
-    *metric = LowRankDiagMetric::diagonal(&vec![1.0; metric.dim()]);
-    for st in states.iter_mut() {
-        st.clear_late_divergences();
-    }
-    refresh_steps_across_chains(
-        target,
-        cond_gaussian.as_ref(),
-        funnels,
-        states,
-        metric,
-        1.0,
-        true,
-        seed,
-        9,
-        config,
-        budget,
-        stop,
-        deadline,
-        parallel,
-    );
-    let mut cfg_rq = config.clone();
-    cfg_rq.max_tree_depth = 7;
-    let end = start_step + FUNNEL_REEQUIL_STEPS;
-    let ws = run_window_across_chains(
+    let ws = settle_after_transform(
         target,
         cond_gaussian.as_ref(),
         funnels,
         states,
         metric,
         start_step,
-        end,
-        start_step + 30,
-        end,
-        start_step + 20,
+        seed,
+        9,
         mix(seed, 204, 1),
-        &cfg_rq,
+        config,
         budget,
         stop,
         per_chain_allowance,
@@ -929,11 +946,192 @@ fn try_install_cond_gaussian<T: Target + Sync>(
     Some((ws, note))
 }
 
-/// Move all chains from target coordinates into `cg`'s `(t, z)` coordinates all-or-nothing.
+/// Look for children with a scale each around the draws of the last window and install the
+/// transport that undoes them, in place of the one that is active. Remaps all chains or none.
+/// Afterwards as in [`flatten_funnel`]. `round` tells repeated calls apart.
+///
+/// Costs four Hessians if the precisions hardly vary between draws. The whole fit has to cost at
+/// most a quarter of the evaluations left, of the time left at `seconds_per_eval`, and of the
+/// `work` in evaluations that a better transport could save.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+#[allow(clippy::too_many_arguments)]
+fn install_child_funnels<T: Target + Sync>(
+    target: &T,
+    cond_gaussian: &mut Option<ConditionalTransport>,
+    states: &mut [PooledChainState],
+    metric: &mut LowRankDiagMetric,
+    start_step: usize,
+    seed: u64,
+    round: u64,
+    work: u64,
+    seconds_per_eval: f64,
+    config: &NutsConfig,
+    budget: &EvalBudget,
+    stop: u64,
+    per_chain_allowance: u64,
+    deadline: Option<Deadline>,
+    parallel: bool,
+) -> Option<(Vec<WindowChainStat>, String)> {
+    let d = target.dim();
+    let left = stop.saturating_sub(budget.used()).min(work);
+    let cost = child_funnels::fit_evals(d);
+    let micros = |seconds: f64| (1e6 * seconds) as u64;
+    let time_left = deadline.map_or(f64::INFINITY, |dl| dl.remaining());
+    if v06_child_fit_affordable(left, cost) == 0
+        || v06_child_fit_affordable(micros(time_left), micros(cost as f64 * seconds_per_eval)) == 0
+    {
+        return None;
+    }
+    let to_target = |transport: Option<&ConditionalTransport>, u: &[f64]| match transport {
+        Some(t) => {
+            let mut x = vec![0.0_f64; d];
+            t.forward_into(u, &mut x);
+            x
+        }
+        None => u.to_vec(),
+    };
+    // Draws far into the window have forgotten where their chain started.
+    let points: Vec<Vec<f64>> = states
+        .iter()
+        .flat_map(|s| {
+            let draws = s.adapter_histories().0;
+            &draws[draws.len() / 3..]
+        })
+        .map(|u| to_target(cond_gaussian.as_ref(), u))
+        .collect();
+    let found = {
+        let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
+        let grad = |x: &[f64]| {
+            if guard.exhausted() {
+                return None;
+            }
+            let mut g = vec![0.0_f64; d];
+            guard.log_density_grad(x, &mut g).is_finite().then_some(g)
+        };
+        match cond_gaussian {
+            Some(ConditionalTransport::ManyChildren(active)) => active.refit(&points, &grad),
+            _ => ChildFunnels::fit(&points, &grad),
+        }?
+    };
+    let (before, after) = found.spread();
+    let note = format!(
+        "Black-box ChildFunnels active: {} children, spread of log-scales {before:.2} -> {after:.2}",
+        found.n_children()
+    );
+    let next = ConditionalTransport::ManyChildren(Box::new(found));
+    let here: Vec<Vec<f64>> = states
+        .iter()
+        .map(|s| to_target(cond_gaussian.as_ref(), &s.theta))
+        .collect();
+    if !map_chains_into_cond_gaussian(
+        target,
+        &next,
+        &here,
+        &[],
+        states,
+        budget,
+        stop,
+        deadline,
+        parallel,
+    ) {
+        return None;
+    }
+    *cond_gaussian = Some(next);
+    let ws = settle_after_transform(
+        target,
+        cond_gaussian.as_ref(),
+        &[],
+        states,
+        metric,
+        start_step,
+        seed,
+        20 + round,
+        mix(seed, 206, round),
+        config,
+        budget,
+        stop,
+        per_chain_allowance,
+        deadline,
+        parallel,
+    );
+    Some((ws, note))
+}
+
+/// Re-equilibrate chains that have just moved to new coordinates, for [`FUNNEL_REEQUIL_STEPS`]
+/// transitions under a unit metric, which is the scale of those coordinates.
+#[allow(clippy::too_many_arguments)]
+fn settle_after_transform<T: Target + Sync>(
+    target: &T,
+    cond_gaussian: Option<&ConditionalTransport>,
+    funnels: &[SubspaceFunnel],
+    states: &mut [PooledChainState],
+    metric: &mut LowRankDiagMetric,
+    start_step: usize,
+    seed: u64,
+    barrier_idx: u64,
+    window_seed: u64,
+    config: &NutsConfig,
+    budget: &EvalBudget,
+    stop: u64,
+    per_chain_allowance: u64,
+    deadline: Option<Deadline>,
+    parallel: bool,
+) -> Vec<WindowChainStat> {
+    *metric = LowRankDiagMetric::diagonal(&vec![1.0; metric.dim()]);
+    for st in states.iter_mut() {
+        st.clear_late_divergences();
+    }
+    refresh_steps_across_chains(
+        target,
+        cond_gaussian,
+        funnels,
+        states,
+        metric,
+        1.0,
+        true,
+        seed,
+        barrier_idx,
+        config,
+        budget,
+        stop,
+        deadline,
+        parallel,
+    );
+    let mut config = config.clone();
+    config.max_tree_depth = 7;
+    let end = start_step + FUNNEL_REEQUIL_STEPS;
+    run_window_across_chains(
+        target,
+        cond_gaussian,
+        funnels,
+        states,
+        metric,
+        start_step,
+        end,
+        start_step + 30,
+        end,
+        start_step + 20,
+        window_seed,
+        &config,
+        budget,
+        stop,
+        per_chain_allowance,
+        deadline,
+        parallel,
+    )
+}
+
+/// Move all chains, which stand at `here` in target coordinates, into those of `cg`,
+/// all-or-nothing.
 #[allow(clippy::too_many_arguments)]
 fn map_chains_into_cond_gaussian<T: Target + Sync>(
     target: &T,
-    cg: &CondGaussianTransport,
+    cg: &ConditionalTransport,
+    here: &[Vec<f64>],
     funnels: &[SubspaceFunnel],
     states: &mut [PooledChainState],
     budget: &EvalBudget,
@@ -942,7 +1140,7 @@ fn map_chains_into_cond_gaussian<T: Target + Sync>(
     parallel: bool,
 ) -> bool {
     let eval_one = |k: usize| -> Option<(Vec<f64>, f64, Vec<f64>)> {
-        let u = cg.inverse(&states[k].theta);
+        let u = cg.inverse(&here[k]);
         if !u.iter().all(|v| v.is_finite()) {
             return None;
         }
@@ -966,16 +1164,148 @@ fn map_chains_into_cond_gaussian<T: Target + Sync>(
     true
 }
 
-/// Look for a funnel in the draws of the last window. If there is one, append the change of
-/// coordinates that flattens it to `funnels`, move the chains there and re-equilibrate them
-/// for [`FUNNEL_REEQUIL_STEPS`] transitions under a unit metric, which is the scale of the new
-/// coordinates. Returns the per-chain [`WindowChainStat`], or `None` if nothing changed.
+/// Outcome of [`undo_funnels`].
+struct FunnelsUndone {
+    /// Windows after the last change of coordinates.
+    windows: Vec<WindowChainStat>,
+    /// Transitions per chain that the changes took.
+    steps: usize,
+    note: Option<String>,
+}
+
+/// Look for funnels in the draws of the last window, in which a transition took `evals_per_step`,
+/// and undo them. `None` if nothing changed.
 ///
-/// Costs no evaluations unless a funnel is found.
+/// Children that share a driver are cheapest to undo together, and finding them costs no
+/// evaluations. Only if there are none, `search_children` allows to look for children with a scale
+/// each. Once those are active, this refits them.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+#[allow(clippy::too_many_arguments)]
+fn undo_funnels<T: Target + Sync>(
+    target: &T,
+    cond_gaussian: &mut Option<ConditionalTransport>,
+    funnels: &mut Vec<SubspaceFunnel>,
+    states: &mut [PooledChainState],
+    metric: &mut LowRankDiagMetric,
+    search_children: bool,
+    evals_per_step: f64,
+    steps_left: usize,
+    start_step: usize,
+    seed: u64,
+    first_round: u64,
+    clock: &Stopwatch,
+    config: &NutsConfig,
+    budget: &EvalBudget,
+    stop: u64,
+    per_chain_allowance: u64,
+    deadline: Option<Deadline>,
+    parallel: bool,
+) -> Option<FunnelsUndone> {
+    let many =
+        |t: &Option<ConditionalTransport>| matches!(t, Some(ConditionalTransport::ManyChildren(_)));
+    let refit = many(cond_gaussian);
+    if cond_gaussian.is_some() && !refit {
+        return None;
+    }
+    let found = if refit {
+        Vec::new()
+    } else {
+        let histories: Vec<_> = states
+            .iter()
+            .map(PooledChainState::adapter_histories)
+            .collect();
+        SubspaceFunnel::fit_with_deadline(&histories, deadline)
+    };
+    let shared = found.iter().any(|f| f.n_children() > 1);
+    let mut undone: Option<FunnelsUndone> = None;
+    if refit || (search_children && funnels.is_empty() && !shared) {
+        // The first fit sees only what the chains reached in the original coordinates, so it is
+        // followed by another.
+        let rounds = if refit { 1 } else { 2 };
+        for round in 0..rounds {
+            let steps = round * FUNNEL_REEQUIL_STEPS;
+            let work = if many(cond_gaussian) {
+                u64::MAX
+            } else {
+                (evals_per_step * (states.len() * steps_left) as f64) as u64
+            };
+            let Some((windows, note)) = install_child_funnels(
+                target,
+                cond_gaussian,
+                states,
+                metric,
+                start_step + steps,
+                seed,
+                first_round + round as u64,
+                work,
+                clock.elapsed() / budget.used().max(1) as f64,
+                config,
+                budget,
+                stop,
+                per_chain_allowance,
+                deadline,
+                parallel,
+            ) else {
+                break;
+            };
+            undone = Some(FunnelsUndone {
+                windows,
+                steps: steps + FUNNEL_REEQUIL_STEPS,
+                note: Some(note),
+            });
+        }
+    }
+    if undone.is_some() || many(cond_gaussian) {
+        return undone;
+    }
+    let windows = flatten_funnel(
+        target,
+        found,
+        cond_gaussian.as_ref(),
+        funnels,
+        states,
+        metric,
+        start_step,
+        seed,
+        config,
+        budget,
+        stop,
+        per_chain_allowance,
+        deadline,
+        parallel,
+    )?;
+    Some(FunnelsUndone {
+        windows,
+        steps: FUNNEL_REEQUIL_STEPS,
+        note: None,
+    })
+}
+
+/// Evaluations per transition.
+#[allow(clippy::cast_precision_loss)]
+fn mean_cost(windows: &[WindowChainStat]) -> f64 {
+    let steps: usize = windows.iter().map(|w| w.stats.completed).sum();
+    let evals: u64 = windows.iter().map(|w| w.evals).sum();
+    if steps > 0 {
+        evals as f64 / steps as f64
+    } else {
+        0.0
+    }
+}
+
+/// Append the changes of coordinates in `found` to `funnels`, move the chains there and
+/// re-equilibrate them for [`FUNNEL_REEQUIL_STEPS`] transitions under a unit metric, which is the
+/// scale of the new coordinates. Returns the per-chain [`WindowChainStat`], or `None` if nothing
+/// changed.
 #[allow(clippy::too_many_arguments)]
 fn flatten_funnel<T: Target + Sync>(
     target: &T,
-    cond_gaussian: Option<&CondGaussianTransport>,
+    found: Vec<SubspaceFunnel>,
+    cond_gaussian: Option<&ConditionalTransport>,
     funnels: &mut Vec<SubspaceFunnel>,
     states: &mut [PooledChainState],
     metric: &mut LowRankDiagMetric,
@@ -988,11 +1318,6 @@ fn flatten_funnel<T: Target + Sync>(
     deadline: Option<Deadline>,
     parallel: bool,
 ) -> Option<Vec<WindowChainStat>> {
-    let histories: Vec<_> = states
-        .iter()
-        .map(PooledChainState::adapter_histories)
-        .collect();
-    let found = SubspaceFunnel::fit_with_deadline(&histories, deadline);
     if found.is_empty() {
         return None;
     }
@@ -1012,42 +1337,17 @@ fn flatten_funnel<T: Target + Sync>(
         funnels.truncate(known);
         return None;
     }
-    *metric = LowRankDiagMetric::diagonal(&vec![1.0; metric.dim()]);
-    for st in states.iter_mut() {
-        st.clear_late_divergences();
-    }
-    refresh_steps_across_chains(
-        target,
-        cond_gaussian,
-        funnels,
-        states,
-        metric,
-        1.0,
-        true,
-        seed,
-        10 + funnels.len() as u64,
-        config,
-        budget,
-        stop,
-        deadline,
-        parallel,
-    );
-    let mut config = config.clone();
-    config.max_tree_depth = 7;
-    let end = start_step + FUNNEL_REEQUIL_STEPS;
-    Some(run_window_across_chains(
+    Some(settle_after_transform(
         target,
         cond_gaussian,
         funnels,
         states,
         metric,
         start_step,
-        end,
-        start_step + 30,
-        end,
-        start_step + 20,
+        seed,
+        10 + funnels.len() as u64,
         mix(seed, 205, funnels.len() as u64),
-        &config,
+        config,
         budget,
         stop,
         per_chain_allowance,
@@ -1061,7 +1361,7 @@ fn flatten_funnel<T: Target + Sync>(
 #[allow(clippy::too_many_arguments)]
 fn map_chains_into_funnels<T: Target + Sync>(
     target: &T,
-    cond_gaussian: Option<&CondGaussianTransport>,
+    cond_gaussian: Option<&ConditionalTransport>,
     funnels: &[SubspaceFunnel],
     known: usize,
     states: &mut [PooledChainState],
@@ -1317,7 +1617,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         ..NutsConfig::default()
     };
 
-    let mut cond_gaussian: Option<CondGaussianTransport> = None;
+    let mut cond_gaussian: Option<ConditionalTransport> = None;
     let mut cg_note: Option<String> = None;
     let mut funnels: Vec<SubspaceFunnel> = Vec::new();
     let explored = explored_metric.is_some();
@@ -1625,15 +1925,19 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 transform_installed = true;
             }
             if !transform_installed
-                && cond_gaussian.is_none()
-                && flatten_funnel(
+                && let Some(undone) = undo_funnels(
                     &*target,
-                    cond_gaussian.as_ref(),
+                    &mut cond_gaussian,
                     &mut funnels,
                     &mut states,
                     &mut metric,
+                    diag.whitebox_funnel_edges == 0,
+                    mean_cost(&ws1),
+                    n + s3.saturating_sub(step_cursor),
                     step_cursor,
                     warm_seed,
+                    0,
+                    &clock,
                     &base_cfg,
                     budget,
                     warm_stop,
@@ -1641,9 +1945,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     warm_deadline,
                     parallel,
                 )
-                .is_some()
             {
-                step_cursor += FUNNEL_REEQUIL_STEPS;
+                step_cursor += undone.steps;
+                cg_note = undone.note;
             }
         }
 
@@ -1870,18 +2174,6 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 }
             }
 
-            let mut total_s2_steps = 0_usize;
-            let mut total_s2_evals = 0_u64;
-            for w in &s2_ws {
-                total_s2_steps += w.stats.completed;
-                total_s2_evals += w.evals;
-            }
-            let avg_s2_cost = if total_s2_steps > 0 {
-                (total_s2_evals as f64) / (total_s2_steps as f64)
-            } else {
-                0.0
-            };
-
             let rplan2 = {
                 let guard =
                     BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
@@ -1910,15 +2202,20 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
             // Stage 1 can be too short to resolve a funnel that Stage 2 shows. If so, what matters
             // is how rough the target still is in the new coordinates.
-            let flattened = if cfg.enable_funnel && cond_gaussian.is_none() {
-                flatten_funnel(
+            let undone = if cfg.enable_funnel {
+                undo_funnels(
                     &*target,
-                    cond_gaussian.as_ref(),
+                    &mut cond_gaussian,
                     &mut funnels,
                     &mut states,
                     &mut metric,
+                    diag.whitebox_funnel_edges == 0,
+                    mean_cost(&s2_ws),
+                    n + s3.saturating_sub(s2),
                     step_cursor,
                     warm_seed,
+                    2,
+                    &clock,
                     &base_cfg,
                     budget,
                     warm_stop,
@@ -1929,10 +2226,14 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             } else {
                 None
             };
-            if flattened.is_some() {
-                step_cursor += FUNNEL_REEQUIL_STEPS;
+            if let Some(undone) = &undone {
+                step_cursor += undone.steps;
+                cg_note = undone.note.clone().or(cg_note);
             }
-            let eff_s2 = flattened.as_ref().unwrap_or(&s2_ws);
+            let eff_s2 = undone.as_ref().map_or(&s2_ws, |u| &u.windows);
+            // Children on their own scales are cheap in the new coordinates, whatever they were.
+            let many = matches!(cond_gaussian, Some(ConditionalTransport::ManyChildren(_)));
+            let avg_s2_cost = mean_cost(if many { eff_s2 } else { &s2_ws });
             let s2_divs_exact: u64 = eff_s2.iter().map(|w| w.stats.divergences).sum();
             let s2_elig_exact: u64 = eff_s2.iter().map(|w| w.stats.eligible_transitions).sum();
             let stage2_divs_total: u64 = states.iter().map(|s| s.late_warmup_divergences).sum();
@@ -2186,7 +2487,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         .sum::<f64>()
         / (c as f64);
 
-    diag.cond_gaussian_active = cond_gaussian.is_some();
+    diag.child_funnels = cond_gaussian
+        .as_ref()
+        .map_or(0, ConditionalTransport::n_children);
+    diag.cond_gaussian_active = cond_gaussian.is_some() && diag.child_funnels == 0;
     diag.subspace_funnel_active = !funnels.is_empty();
     if let Some(note) = cg_note {
         diag.notes.push(note);
