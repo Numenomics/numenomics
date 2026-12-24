@@ -552,13 +552,16 @@ pub fn convergence(chains: &[Vec<Vec<f64>>], superchain_of: &[usize], n_req: usi
 /// 1. **Strict mode trap:** chains have mixed internally (`within_rhat <= 1.05`,
 ///    `within_ess >= n_req`) while `nested_rhat > 1.25` misses the `1 / n` decay twice in a
 ///    row.
-/// 2. **Metastable / rare-tunneling trap:** `max(nested_rhat, split_rhat) > 1.25` misses
-///    the `1 / n` decay four consecutive batches in a row (covers rare barrier jumps where a
-///    single jumping chain inflates `within_rhat` and depresses `within_ess`, preventing the
-///    strict check from firing while the across-chain discrepancy remains stalled).
+/// 2. **Metastable / rare-tunneling trap:** `nested_rhat > 1.25` misses the `1 / n` decay
+///    four consecutive batches in a row (covers rare barrier jumps where a single jumping
+///    chain inflates `within_rhat` and depresses `within_ess`, preventing the strict check
+///    from firing while the across-superchain discrepancy remains stalled). Requiring
+///    `nested_rhat > 1.25` (rather than `split_rhat`) prevents false positives on unimodal
+///    curved manifolds where superchains agree (`nested_rhat <= 1.25`) while individual
+///    chains are still traversing slowly (`within_rhat` / `split_rhat > 1.25`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct TrapMonitor {
-    prev: Option<(f64, f64, usize)>,
+    prev: Option<(f64, usize)>,
     plateaus: u32,
     stalled: u32,
 }
@@ -567,22 +570,20 @@ impl TrapMonitor {
     /// Feed the diagnostics after a batch (`n` draws per chain); `true` = trapped.
     fn update(&mut self, c: &Convergence, n_req: usize, n: usize) -> bool {
         let excess = c.nested_rhat * c.nested_rhat - 1.0;
-        let r_across = c.nested_rhat.max(c.split_rhat);
-        let excess_across = r_across * r_across - 1.0;
-        // Requiring R-hat > 1.25 (between-chain variance > 56% of within-chain variance)
-        // prevents false positives on unimodal Monte Carlo fluctuations near 1.01-1.05.
+        // Requiring nested R-hat > 1.25 (between-superchain variance > 56% of within-chain
+        // variance) prevents false positives on unimodal curved manifolds where within-chain
+        // slow mixing inflates split_rhat even though superchains agree.
         let within_mixed = c.within_rhat <= 1.05 && c.within_ess >= n_req as f64;
         let across_open = c.nested_rhat > 1.25;
-        let stalled_open = r_across > 1.25;
         match self.prev {
-            Some((x_prev, xa_prev, n_prev)) if n > n_prev => {
+            Some((x_prev, n_prev)) if n > n_prev => {
                 let ratio = n_prev as f64 / n as f64;
                 if within_mixed && across_open && excess > x_prev * ratio {
                     self.plateaus += 1;
                 } else {
                     self.plateaus = 0;
                 }
-                if stalled_open && excess_across > xa_prev * ratio {
+                if across_open && excess > x_prev * ratio {
                     self.stalled += 1;
                 } else {
                     self.stalled = 0;
@@ -593,7 +594,7 @@ impl TrapMonitor {
                 self.stalled = 0;
             }
         }
-        self.prev = Some((excess, excess_across, n));
+        self.prev = Some((excess, n));
         self.plateaus >= 2 || self.stalled >= 4
     }
 }
@@ -2437,5 +2438,59 @@ mod tests {
                 out.n_evals
             );
         }
+    }
+
+    #[test]
+    fn trap_monitor_distinguishes_unimodal_drift_from_separated_modes() {
+        use super::{Convergence, TrapMonitor};
+
+        // Unimodal curved manifold (e.g. banana): superchains agree (nested_rhat <= 1.25)
+        // while slow within-chain traversal inflates within_rhat and split_rhat. Must never
+        // falsely trip the trapped-mode early stop.
+        let mut unimodal = TrapMonitor::default();
+        let slow_unimodal = Convergence {
+            nested_rhat: 1.12,
+            split_rhat: 1.32,
+            ess_bulk: 12.0,
+            rhat_target: 1.01,
+            within_rhat: 1.77,
+            within_ess: 180.0,
+        };
+        for batch in 1..=8 {
+            assert!(
+                !unimodal.update(&slow_unimodal, 100, batch * 50),
+                "false trap on batch {batch}"
+            );
+        }
+
+        // Strict mode trap: chains mixed within themselves while nested_rhat plateaus > 1.25.
+        let mut strict = TrapMonitor::default();
+        let strict_trap = Convergence {
+            nested_rhat: 2.1,
+            split_rhat: 2.1,
+            ess_bulk: 5.0,
+            rhat_target: 1.01,
+            within_rhat: 1.02,
+            within_ess: 200.0,
+        };
+        assert!(!strict.update(&strict_trap, 100, 50));
+        assert!(!strict.update(&strict_trap, 100, 100));
+        assert!(strict.update(&strict_trap, 100, 150));
+
+        // Metastable / rare-tunneling trap: a single jump inflates within_rhat, yet
+        // across-superchain nested_rhat stays stalled > 1.25 across 4 batches.
+        let mut metastable = TrapMonitor::default();
+        let rare_jump = Convergence {
+            nested_rhat: 1.8,
+            split_rhat: 1.9,
+            ess_bulk: 8.0,
+            rhat_target: 1.01,
+            within_rhat: 1.4,
+            within_ess: 40.0,
+        };
+        for batch in 1..=4 {
+            assert!(!metastable.update(&rare_jump, 100, batch * 50));
+        }
+        assert!(metastable.update(&rare_jump, 100, 250));
     }
 }
