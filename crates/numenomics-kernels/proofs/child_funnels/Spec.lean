@@ -23,6 +23,10 @@ def fitAffordable (left cost : Nat) : Nat := if cost ≤ left / 4 then 1 else 0
 def admits (children dim before after : Nat) : Nat :=
   if 0 < children ∧ children < dim ∧ after ≤ before / 2 then 1 else 0
 
+/-- `children * (spread / 1000)² ≥ 1`, in integers. -/
+def worthwhile (children spread : Nat) : Nat :=
+  if children ≤ argLimit ∧ spread ≤ argLimit ∧ 1000000 ≤ children * (spread * spread) then 1 else 0
+
 /-- Each return is exact on every valid entry in MIR Profile v1. -/
 noncomputable def returns (p : Program) (i : Nat) (f : List Val → Val) : Prop :=
   ∃ body, Trusted.MirSemantics.getElem? p.bodies i = some body ∧
@@ -43,12 +47,18 @@ def admitsResult : List Val → Val
       u32Word (admits children.bits.toNat dim.bits.toNat before.bits.toNat after.bits.toNat)
   | _ => .unit
 
+def worthwhileResult : List Val → Val
+  | [.scalar children, .scalar spread] =>
+      u32Word (worthwhile children.bits.toNat spread.bits.toNat)
+  | _ => .unit
+
 noncomputable def specs : Specs := {
   safety := fun _ _ => True
   property := fun p =>
     returns p 0 probeEvalsResult ∧
     returns p 1 fitAffordableResult ∧
     returns p 2 admitsResult ∧
+    returns p 3 worthwhileResult ∧
     -- A count that overflows is never affordable.
     (∀ left points directions, left < u64Mod →
       fitAffordable left (probeEvals points directions) = 1 →
@@ -57,7 +67,11 @@ noncomputable def specs : Specs := {
     (∀ left cost, fitAffordable left cost = 1 → cost ≤ left ∧ 3 * left ≤ 4 * (left - cost)) ∧
     -- An installed transport has children and drivers, and at least halves the spread.
     (∀ children dim before after, admits children dim before after = 1 ↔
-      0 < children ∧ children < dim ∧ 2 * after ≤ before)
+      0 < children ∧ children < dim ∧ 2 * after ≤ before) ∧
+    -- More children or more spread never count against a transport.
+    (∀ children children' spread spread', children ≤ children' → children' ≤ argLimit →
+      spread ≤ spread' → spread' ≤ argLimit →
+      worthwhile children spread = 1 → worthwhile children' spread' = 1)
 }
 
 end Spec
