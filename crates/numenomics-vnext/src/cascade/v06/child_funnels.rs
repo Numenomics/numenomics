@@ -21,9 +21,20 @@
 //! spread of the scales at points that the fit did not see. The mathematics is proven in
 //! [`ChildFunnels.lean`](https://github.com/Numenomics/pudding/blob/main/lean/src/Cascade/Transforms/ChildFunnels.lean),
 //! the integer decisions in `numenomics_kernels::child_funnels`.
+//!
+//! Mild funnels are left alone: a change of coordinates resets the metric and takes a part of
+//! warmup. A child whose log-scale is normal with variance `σ²` is `σ²` nats (expected
+//! Kullback-Leibler divergence) from the best Gaussian of constant scale, and `p` such children
+//! are `p σ²` nats away. The first transport has to be worth at least one nat. On hierarchies like
+//! those of the tests, the slowest coordinate gains hardly anything below half a nat, whatever `p`
+//! is, and about a quarter at one. On small networks and hierarchical models, transports worth less
+//! than one nat reduced the effective sample size per gradient of that coordinate by 30%. Later
+//! fits only replace a transport that has passed, and need not pass again.
 
 use numenomics_core::simd;
-use numenomics_kernels::child_funnels::{v06_child_funnels_admit, v06_probe_evals};
+use numenomics_kernels::child_funnels::{
+    v06_child_funnels_admit, v06_child_funnels_worthwhile, v06_probe_evals,
+};
 
 use crate::linalg;
 use crate::par::par_map;
@@ -97,6 +108,12 @@ pub fn fit_evals(dim: usize) -> u64 {
         .saturating_add(v06_probe_evals(3 * PROBE_POINTS as u64, dim as u64 / 2))
 }
 
+/// A spread in the units of the kernels that compare them.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn thousandths(v: f64) -> u64 {
+    (1000.0 * v).round().clamp(0.0, 1e12) as u64
+}
+
 /// `-½ ln(exp κ + exp u)` and the share of `exp u` in the sum.
 #[inline]
 fn log_scale(floor: f64, u: f64) -> (f64, f64) {
@@ -107,11 +124,15 @@ fn log_scale(floor: f64, u: f64) -> (f64, f64) {
 
 impl ChildFunnels {
     /// Look for children around `points`, which should be draws of the warmup, and fit their
-    /// scales. `None` if there are none, if they are not Gaussian given the drivers, or if the
-    /// fit does not hold at points that it did not see.
+    /// scales. `None` if there are none, if they are not Gaussian given the drivers, if the fit
+    /// does not hold at points that it did not see, or if the scales vary too little to be worth
+    /// a change of coordinates.
     #[must_use]
     pub fn fit(points: &[Vec<f64>], grad: &GradFn<'_>) -> Option<Self> {
-        Search::new(points, grad)?.run(None)
+        Search::new(points, grad)?.run(None).filter(|found| {
+            let (children, spread) = (found.n_children as u64, thousandths(found.spread_before));
+            v06_child_funnels_worthwhile(children, spread) == 1
+        })
     }
 
     /// Fit again around better `points`, starting from the children of this transport. `None` also
@@ -825,7 +846,6 @@ impl<'a> Search<'a> {
     }
 
     /// Standardize the coordinates and check the result.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn build(
         &self,
         children: &Children,
@@ -837,13 +857,12 @@ impl<'a> Search<'a> {
         let spreads = self.check(children, &scales, hess);
         let spread_before = median(spreads.iter().map(|s| s.0).collect());
         let spread_after = median(spreads.iter().map(|s| s.1).collect());
-        let milli = |v: f64| (1000.0 * v).round().clamp(0.0, 1e12) as u64;
         if !spread_after.is_finite()
             || v06_child_funnels_admit(
                 p as u64,
                 d as u64,
-                milli(spread_before),
-                milli(spread_after),
+                thousandths(spread_before),
+                thousandths(spread_after),
             ) == 0
         {
             return None;
@@ -1760,6 +1779,20 @@ mod tests {
             .refit(&points, &|x| Some(model.grad(x)))
             .expect("a fit");
         assert_eq!(again.n_children(), 6);
+    }
+
+    #[test]
+    fn only_a_refit_undoes_mild_funnels() {
+        let model = Hierarchy::new(6, 3);
+        let mut known = fit(&model);
+        known.n_children = 5;
+        let points = model.points(400, 0.55, 5);
+        let grad = |x: &[f64]| Some(model.grad(x));
+        assert!(ChildFunnels::fit(&points, &grad).is_none());
+        let again = known.refit(&points, &grad).expect("a fit");
+        let (spread, _) = again.spread();
+        assert_eq!(again.n_children(), 6);
+        assert!(6.0 * spread * spread < 1.0, "{spread}");
     }
 
     #[test]
