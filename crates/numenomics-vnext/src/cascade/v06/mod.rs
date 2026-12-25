@@ -54,6 +54,7 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_ir::{CertifiedSchurBlock, ModelGraph, WoodburyLinearBlock};
 use numenomics_kernels::v06_checkers::v06_output_contract_allows_rqmc;
 use numenomics_kernels::v06_density_gate::{v06_gate_affordable, v06_remaining_evals};
+use numenomics_kernels::v08_envelope::v06_row_exact_hessian_affordable;
 use serde::{Deserialize, Serialize};
 
 use crate::cascade::heavy_tail_probe::{
@@ -398,6 +399,213 @@ fn select_woodbury_block(mg: &ModelGraph) -> Option<&WoodburyLinearBlock> {
                 && !b.core_coords.is_empty()
         })
         .max_by_key(|b| b.p_dim)
+}
+
+/// Maximum per-unit block size extracted from [`CoordinateSymmetry`] for `PlateShared` metrics.
+const MAX_SYM_PLATE_BLOCK_DIM: usize = 128;
+
+/// Decode a [`SignedPermutation`](crate::cascade::v06::coordinate_symmetry::SignedPermutation)
+/// into `(source, negative)` via its action on `[1, 2, ..., dim]`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+pub(crate) fn decode_signed_perm(
+    g: &crate::cascade::v06::coordinate_symmetry::SignedPermutation,
+    dim: usize,
+) -> Option<(Vec<usize>, Vec<bool>)> {
+    let probe: Vec<f64> = (1..=dim).map(|k| k as f64).collect();
+    let img = g.apply(&probe);
+    if img.len() != dim {
+        return None;
+    }
+    let mut source = Vec::with_capacity(dim);
+    let mut negative = Vec::with_capacity(dim);
+    for &v in &img {
+        let idx1 = v.abs().round() as usize;
+        if idx1 == 0 || idx1 > dim {
+            return None;
+        }
+        source.push(idx1 - 1);
+        negative.push(v < 0.0);
+    }
+    Some((source, negative))
+}
+
+/// Find the minimal-support pure diagonal sign flip in `symmetry` negating coordinate `j`,
+/// returning its sorted support `B` (`j in B`), or `None` if no pure sign flip negates `j`.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn minimal_pure_sign_flip_support(
+    symmetry: &CoordinateSymmetry,
+    dim: usize,
+    j: usize,
+) -> Option<Vec<usize>> {
+    let big = 4.0 * (dim as f64).sqrt().max(4.0);
+    let mut x = Vec::with_capacity(dim);
+    for i in 0..dim {
+        let h = ((i.wrapping_mul(2_654_435_761) >> 16) & 1023) as f64 / 1024.0;
+        x.push(1.0 + 3.0 * h);
+    }
+    let mut reference = x.clone();
+    x[j] = big;
+    reference[j] = -big;
+    let g = symmetry.align(&x, &reference)?;
+    let (source, negative) = decode_signed_perm(&g, dim)?;
+    if !negative[j] || source.iter().enumerate().any(|(i, &s)| s != i) {
+        return None;
+    }
+    let support: Vec<usize> = negative
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &neg)| neg.then_some(i))
+        .collect();
+    Some(support)
+}
+
+/// Extract the largest exchangeable signed-block family (`H >= 2` disjoint congruent blocks of
+/// equal size `2 <= m <= 128`) from a [`CoordinateSymmetry`] group `S_H ⋉ (Z/2)^H`, with every
+/// block aligned to the exact same internal coordinate order and uniform block sign.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub(crate) fn select_symmetry_plate_blocks(
+    symmetry: &CoordinateSymmetry,
+    dim: usize,
+) -> Option<Vec<Vec<usize>>> {
+    if dim < 4 {
+        return None;
+    }
+    let max_m = MAX_SYM_PLATE_BLOCK_DIM.min(MAX_DENSE_SPD_DIM);
+    let mut owner = vec![usize::MAX; dim];
+    let mut raw_blocks: Vec<Vec<usize>> = Vec::new();
+    let mut overlapped = vec![false; dim];
+
+    for j in 0..dim {
+        if owner[j] != usize::MAX || overlapped[j] {
+            continue;
+        }
+        let Some(support) = minimal_pure_sign_flip_support(symmetry, dim, j) else {
+            continue;
+        };
+        if !(2..=max_m).contains(&support.len()) {
+            continue;
+        }
+        if support
+            .iter()
+            .any(|&i| owner[i] != usize::MAX || overlapped[i])
+        {
+            for &i in &support {
+                overlapped[i] = true;
+            }
+            continue;
+        }
+        let blk_id = raw_blocks.len();
+        for &i in &support {
+            owner[i] = blk_id;
+        }
+        raw_blocks.push(support);
+    }
+
+    let clean_blocks: Vec<Vec<usize>> = raw_blocks
+        .into_iter()
+        .filter(|blk| blk.iter().all(|&i| !overlapped[i]))
+        .collect();
+    if clean_blocks.len() < 2 {
+        return None;
+    }
+
+    let mut orbit_p1: Vec<f64> = (0..dim)
+        .map(|i| 2.0 + ((i as f64 + 1.0) * 1.618_033_988_749_895).sin())
+        .collect();
+    let mut orbit_p2: Vec<f64> = (0..dim)
+        .map(|i| 2.0 + ((i as f64 + 1.0) * core::f64::consts::E).cos())
+        .collect();
+    symmetry.symmetrize_diag(&mut orbit_p1);
+    symmetry.symmetrize_diag(&mut orbit_p2);
+
+    let n_blks = clean_blocks.len();
+    let mut grouped = vec![false; n_blks];
+    let mut best: Option<(usize, Vec<Vec<usize>>)> = None;
+    let big = 4.0 * (dim as f64).sqrt().max(4.0);
+
+    for a in 0..n_blks {
+        if grouped[a] {
+            continue;
+        }
+        grouped[a] = true;
+        let base = &clean_blocks[a];
+        let m = base.len();
+        let mut group: Vec<Vec<usize>> = vec![base.clone()];
+        let mut in_base = vec![usize::MAX; dim];
+        for (pos, &idx) in base.iter().enumerate() {
+            in_base[idx] = pos;
+        }
+
+        for b in (a + 1)..n_blks {
+            if grouped[b] || clean_blocks[b].len() != m {
+                continue;
+            }
+            let cand = &clean_blocks[b];
+            let mut aligned: Option<Vec<usize>> = None;
+            let mut x = vec![0.0_f64; dim];
+            x[base[0]] = big;
+            for sign in [1.0_f64, -1.0_f64] {
+                let mut reference = vec![0.0_f64; dim];
+                for &idx in cand {
+                    reference[idx] = sign * big;
+                }
+                let Some(g) = symmetry.align(&x, &reference) else {
+                    continue;
+                };
+                let Some((source, negative)) = decode_signed_perm(&g, dim) else {
+                    continue;
+                };
+                let mut ordered = vec![usize::MAX; m];
+                let mut block_neg: Option<bool> = None;
+                let mut ok = true;
+                for &dst in cand {
+                    let src = source[dst];
+                    let pos = in_base[src];
+                    if pos == usize::MAX || ordered[pos] != usize::MAX {
+                        ok = false;
+                        break;
+                    }
+                    if let Some(prev_neg) = block_neg {
+                        if prev_neg != negative[dst] {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        block_neg = Some(negative[dst]);
+                    }
+                    if (orbit_p1[dst] - orbit_p1[src]).abs() > 1e-10
+                        || (orbit_p2[dst] - orbit_p2[src]).abs() > 1e-10
+                    {
+                        ok = false;
+                        break;
+                    }
+                    ordered[pos] = dst;
+                }
+                if ok && ordered.iter().all(|&idx| idx != usize::MAX) {
+                    aligned = Some(ordered);
+                    break;
+                }
+            }
+            if let Some(ordered) = aligned {
+                grouped[b] = true;
+                group.push(ordered);
+            }
+        }
+        if group.len() >= 2 {
+            // `base` is the minimal-support pure sign flip of `base[0]`; no strict non-empty
+            // subset `S ⊂ base` can be a pure sign flip (otherwise either `S` or `base \ S`
+            // would be a strictly smaller pure sign flip containing `base[0]`).
+            let coverage = group.len() * m;
+            if best.as_ref().is_none_or(|(c, _)| coverage > *c) {
+                best = Some((coverage, group));
+            }
+        }
+    }
+    best.map(|(_, blocks)| blocks)
 }
 
 /// Detect the largest uniform exchangeable plate (`K >= 2`, `4 <= m <= MAX_DENSE_SPD_DIM`)
@@ -939,6 +1147,11 @@ fn run_v06_core_mut<T: Target + Sync>(
         } else {
             (warm_stop, warm_deadline)
         };
+    let row_warm_left = if budget_cap == u64::MAX {
+        u64::MAX
+    } else {
+        warm_stop.saturating_sub(budget.used())
+    };
     let mut selected = match cfg.force_kernel {
         Some(V06Kernel::FrozenStudentImh) if frozen_imh_plan.is_some() => {
             V06Kernel::FrozenStudentImh
@@ -952,7 +1165,11 @@ fn run_v06_core_mut<T: Target + Sync>(
         }
         Some(k) => k,
         None if frozen_imh_plan.is_some() => V06Kernel::FrozenStudentImh,
-        None if !scout_exhausted && scout.constant_hessian && !scout.multimodal && d <= 256 => {
+        None if !scout_exhausted
+            && scout.constant_hessian
+            && !scout.multimodal
+            && v06_row_exact_hessian_affordable(d as u64, row_warm_left, 1024) == 1 =>
+        {
             V06Kernel::RowMhmc
         }
         None if clean_equal_mass_multimodal => V06Kernel::MultiChartBridge,
@@ -1051,9 +1268,11 @@ fn run_v06_core_mut<T: Target + Sync>(
                     V06Kernel::AdaptiveWalnuts | V06Kernel::FrozenStudentImh => unreachable!(),
                 }),
             };
-            // Direct scout.basins -> MultiChartBridge handoff (bypasses redundant `find_basins()`).
+            // Direct scout.basins -> MultiChartBridge / RowMhmc handoff (bypasses redundant `find_basins()`).
             let seeded = if selected == V06Kernel::MultiChartBridge {
                 charts.as_slice()
+            } else if selected == V06Kernel::RowMhmc && !scout.basins.is_empty() {
+                &scout.basins[..1]
             } else {
                 &[]
             };
@@ -1088,6 +1307,14 @@ fn run_v06_core_mut<T: Target + Sync>(
             diag.notes.extend(out.diagnostics.notes);
             (out.chains, out.log_weights, out.abstain_reason, false, diag)
         } else {
+            let sym_plate_blocks = if plate_blocks.is_none() {
+                symmetry
+                    .as_ref()
+                    .and_then(|sym| select_symmetry_plate_blocks(sym, d))
+            } else {
+                None
+            };
+            let effective_plate_blocks = plate_blocks.or(sym_plate_blocks.as_deref());
             let aw = run_adaptive_walnuts_mut(
                 work_target,
                 cfg,
@@ -1099,7 +1326,7 @@ fn run_v06_core_mut<T: Target + Sync>(
                 deadline,
                 warm_deadline,
                 warm_stop,
-                plate_blocks,
+                effective_plate_blocks,
                 stage1_recenter,
                 symmetry.as_ref(),
                 diag,

@@ -39,6 +39,7 @@ use numenomics_kernels::v06_schedule::{
     v06_divergences_escalate, v06_early_warmup_exit, v06_effective_halving_cap,
     v06_walnuts_smooth_disable, v06_warmup_stage_end,
 };
+use numenomics_kernels::v08_envelope::v06_cond_gauss_affordable;
 
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
 use crate::cascade::v06::basin_evidence::align_chains;
@@ -451,7 +452,8 @@ pub(super) fn fit_structured_metric(
     if allow_dense && dim <= dense_cap && pos.len() >= dense_min {
         return LowRankDiagMetric::fit_dense_fisher_from_history(pos, grad, diag);
     }
-    if dim > 100
+    if allow_dense
+        && dim > 100
         && let Some(blocks) = plate_blocks
     {
         let cand = LowRankDiagMetric::fit_plate_shared_fisher_from_history(pos, grad, diag, blocks);
@@ -621,21 +623,193 @@ fn window_lp_rhat_clean(states: &[PooledChainState]) -> bool {
     rhat.is_finite() && rhat <= 1.05
 }
 
+/// Symmetrize a `PlateShared` block-diagonal metric (`M^{-1} = D^{1/2} (I_K ⊗ B) D^{1/2}`)
+/// in `O(K m^2 + m^3)` time with zero `d x d` dense allocation, preserving exact `G`-invariance
+/// even when `d > MAX_DENSE_SPD_DIM`.
+#[allow(clippy::cast_precision_loss)]
+fn symmetrize_plate_metric(
+    metric: &LowRankDiagMetric,
+    symmetry: &CoordinateSymmetry,
+    blocks: &[Vec<usize>],
+) -> Option<LowRankDiagMetric> {
+    let d = metric.dim();
+    if !metric.has_plate() || blocks.len() < 2 {
+        return None;
+    }
+    let m = blocks[0].len();
+    if !(2..=MAX_DENSE_SPD_DIM).contains(&m) || blocks.iter().any(|b| b.len() != m) {
+        return None;
+    }
+    let mut seen = vec![false; d];
+    for blk in blocks {
+        for &idx in blk {
+            if idx >= d || seen[idx] {
+                return None;
+            }
+            seen[idx] = true;
+        }
+    }
+
+    // Two independent orbit probes verify cross-block orbit alignment and flag any intra-block
+    // coordinate orbit collisions in O(d).
+    let mut p1: Vec<f64> = (0..d)
+        .map(|i| 2.0 + ((i as f64 + 1.0) * 1.618_033_988_749_895).sin())
+        .collect();
+    let mut p2: Vec<f64> = (0..d)
+        .map(|i| 2.0 + ((i as f64 + 1.0) * core::f64::consts::E).cos())
+        .collect();
+    symmetry.symmetrize_diag(&mut p1);
+    symmetry.symmetrize_diag(&mut p2);
+
+    let base = &blocks[0];
+    for blk in blocks.iter().skip(1) {
+        for r in 0..m {
+            if (p1[blk[r]] - p1[base[r]]).abs() > 1e-10 || (p2[blk[r]] - p2[base[r]]).abs() > 1e-10
+            {
+                return None;
+            }
+        }
+    }
+
+    // Extract the shared `m x m` whitened block `B` directly from `metric` on `blocks[0]`.
+    let scales = metric.diag_scales();
+    let mut e = vec![0.0_f64; d];
+    let mut col = vec![0.0_f64; d];
+    let mut b_shared = vec![0.0_f64; m * m];
+    for c in 0..m {
+        let idx_c = base[c];
+        let sc = scales[idx_c];
+        if !sc.is_finite() || sc <= 0.0 {
+            return None;
+        }
+        e[idx_c] = 1.0;
+        metric.apply_inv_mass(&e, &mut col);
+        e[idx_c] = 0.0;
+        for r in 0..m {
+            let idx_r = base[r];
+            let sr = scales[idx_r];
+            if !sr.is_finite() || sr <= 0.0 {
+                return None;
+            }
+            b_shared[r * m + c] = col[idx_r] / (sr * sc);
+        }
+    }
+
+    // Exact block-averaged SPD matrix `M_bar = (1/K) sum_h M_hh`.
+    let inv_k = (blocks.len() as f64).recip();
+    let mut m_bar = vec![0.0_f64; m * m];
+    for r in 0..m {
+        for c in 0..=r {
+            let mut s_prod = 0.0_f64;
+            for blk in blocks {
+                s_prod += scales[blk[r]] * scales[blk[c]];
+            }
+            let b_rc = 0.5 * (b_shared[r * m + c] + b_shared[c * m + r]);
+            let val = b_rc * (s_prod * inv_k);
+            m_bar[r * m + c] = val;
+            m_bar[c * m + r] = val;
+        }
+    }
+
+    // Zero any off-diagonal entry inside `M_bar` whose coordinates either have differing minimal
+    // sign-flip supports or collide in an intra-block permutation orbit (preserving strict SPD
+    // and guaranteeing exact `G`-invariance).
+    let mut intra_collision = vec![false; m];
+    for r in 0..m {
+        for c in (r + 1)..m {
+            if (p1[base[r]] - p1[base[c]]).abs() <= 1e-10
+                && (p2[base[r]] - p2[base[c]]).abs() <= 1e-10
+            {
+                intra_collision[r] = true;
+                intra_collision[c] = true;
+            }
+        }
+    }
+    // Verify uniform block sign-flip invariance in O(1) `align` calls when `base` is itself
+    // the minimal-support pure sign flip of `base[0]` (no strict subset `S ⊂ base` can be a
+    // pure sign flip, else `S` or `base \ S` would strictly beat minimality). Fall back to
+    // per-coordinate support checks only for externally supplied `ModelGraph` plates.
+    let mut base_sorted = base.clone();
+    base_sorted.sort_unstable();
+    let uniform_block_flip =
+        crate::cascade::v06::minimal_pure_sign_flip_support(symmetry, d, base[0])
+            .is_some_and(|sup| sup == base_sorted);
+    let sign_supports: Option<Vec<Option<Vec<usize>>>> = if uniform_block_flip {
+        None
+    } else {
+        Some(
+            base.iter()
+                .map(|&idx| crate::cascade::v06::minimal_pure_sign_flip_support(symmetry, d, idx))
+                .collect(),
+        )
+    };
+    for r in 0..m {
+        for c in (r + 1)..m {
+            let sign_mismatch = sign_supports
+                .as_ref()
+                .is_some_and(|sups| sups[r].is_none() || sups[r] != sups[c]);
+            if intra_collision[r] || intra_collision[c] || sign_mismatch {
+                m_bar[r * m + c] = 0.0;
+                m_bar[c * m + r] = 0.0;
+            }
+        }
+    }
+
+    let mut diag_sym = metric.inv_mass_diag().to_vec();
+    symmetry.symmetrize_diag(&mut diag_sym);
+    for r in 0..m {
+        let d_rr = if intra_collision[r] {
+            diag_sym[base[r]]
+        } else {
+            m_bar[r * m + r]
+        };
+        if !d_rr.is_finite() || d_rr <= 0.0 {
+            return None;
+        }
+        m_bar[r * m + r] = d_rr;
+        for blk in blocks {
+            diag_sym[blk[r]] = d_rr;
+        }
+    }
+    let inv_sqrt: Vec<f64> = (0..m).map(|r| m_bar[r * m + r].sqrt().recip()).collect();
+    let mut corr = vec![0.0_f64; m * m];
+    for r in 0..m {
+        corr[r * m + r] = 1.0;
+        for c in 0..r {
+            let v = (m_bar[r * m + c] * inv_sqrt[r] * inv_sqrt[c]).clamp(-0.999_999, 0.999_999);
+            corr[r * m + c] = v;
+            corr[c * m + r] = v;
+        }
+    }
+    linalg::cholesky(&mut corr, m).ok()?;
+    let out = LowRankDiagMetric::from_plate_shared_blocks(&diag_sym, blocks.to_vec(), &corr);
+    out.has_plate().then_some(out)
+}
+
 /// Project a fitted [`LowRankDiagMetric`] onto the exact `G`-invariant SPD subspace via
 /// Reynolds averaging ([`CoordinateSymmetry::symmetrize_spd`]), eliminating cross-copy metric
 /// distortion when chains traverse connected symmetry copies.
 ///
-/// Respects `allow_dense` and the fitted metric structure via the Anneal-verified
+/// For `PlateShared` block-diagonal metrics (including `d > MAX_DENSE_SPD_DIM`), preserves and
+/// averages the shared `m x m` block in `O(K m^2 + m^3)` instead of collapsing to diagonal.
+/// Otherwise respects `allow_dense` and the fitted metric structure via the Anneal-verified
 /// `symmetrize_metric_use_dense` gate: only materializes a dense `d × d` Reynolds projection when
 /// `allow_dense` is true and `metric.has_dense()` holds.
 fn symmetrize_metric(
     metric: LowRankDiagMetric,
     symmetry: &CoordinateSymmetry,
     allow_dense: bool,
+    plate_blocks: Option<&[Vec<usize>]>,
 ) -> LowRankDiagMetric {
     let d = metric.dim();
     if d < 2 {
         return metric;
+    }
+    if metric.has_plate()
+        && let Some(blocks) = plate_blocks
+        && let Some(sym_plate) = symmetrize_plate_metric(&metric, symmetry, blocks)
+    {
+        return sym_plate;
     }
     let use_dense = numenomics_kernels::coordinate_symmetry::symmetrize_metric_use_dense(
         u32::from(allow_dense),
@@ -1908,8 +2082,13 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
         if cfg.enable_funnel {
             let mut transform_installed = false;
+            let cg_warm_left = if uncapped {
+                u64::MAX
+            } else {
+                warm_stop.saturating_sub(budget.used())
+            };
             if diag.whitebox_funnel_edges == 0
-                && d <= 64
+                && v06_cond_gauss_affordable(d as u64, cg_warm_left) != 0
                 && cond_gaussian.is_none()
                 && funnels.is_empty()
                 && let Some((_ws_cg, note)) = try_install_cond_gaussian(
@@ -1980,7 +2159,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             && funnels.is_empty()
             && let Some(sym) = symmetry
         {
-            new_metric = symmetrize_metric(new_metric, sym, cfg.allow_dense_metric);
+            new_metric = symmetrize_metric(new_metric, sym, cfg.allow_dense_metric, plate_blocks);
             stage1_metric_symmetrized = true;
         }
         let scale = metric_scale_ratio(old_ld, new_metric.log_det_inv_mass(), d);
@@ -2213,7 +2392,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     && funnels.is_empty()
                     && let Some(sym) = symmetry
                 {
-                    cand_metric = symmetrize_metric(cand_metric, sym, cfg.allow_dense_metric);
+                    cand_metric =
+                        symmetrize_metric(cand_metric, sym, cfg.allow_dense_metric, plate_blocks);
                 }
                 metric_is_stable(&metric, &cand_metric)
             };
@@ -2440,7 +2620,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 && funnels.is_empty()
                 && let Some(sym) = symmetry
             {
-                final_metric = symmetrize_metric(final_metric, sym, cfg.allow_dense_metric);
+                final_metric =
+                    symmetrize_metric(final_metric, sym, cfg.allow_dense_metric, plate_blocks);
             }
             let scale = metric_scale_ratio(old_ld, final_metric.log_det_inv_mass(), d);
             let struct_changed = old_dense != final_metric.has_dense()
@@ -2957,5 +3138,136 @@ mod tests {
         );
         assert!(metric_is_stable(&pos, &pos));
         assert!(!metric_is_stable(&pos, &neg));
+    }
+
+    #[test]
+    fn symmetrize_metric_preserves_plate_shared_gt_200d_and_exact_g_invariance() {
+        // 1-hidden-layer tanh BNN: H = 8, d_in = 26 => m = 28, d = 8 * 28 + 1 = 225 > 200.
+        let h = 8_usize;
+        let d_in = 26_usize;
+        let n_w1 = h * d_in;
+        let d = n_w1 + 2 * h + 1;
+        let mut rng = sampling::stream(77, PhaseDomain::Pilot, 0, StreamTag::Fit, 1);
+        let data: Vec<(Vec<f64>, f64)> = (0..12)
+            .map(|_| {
+                let x: Vec<f64> = (0..d_in).map(|_| rng.normal_f64()).collect();
+                (x, rng.normal_f64())
+            })
+            .collect();
+        let eval_bnn = |u: &[f64], g: &mut [f64], break_unit0: bool| -> f64 {
+            let mut lp = -0.5 * u.iter().map(|v| v * v).sum::<f64>();
+            for (gi, &ui) in g.iter_mut().zip(u) {
+                *gi = -ui;
+            }
+            if break_unit0 {
+                // Asymmetric bias shift on unit 0 only.
+                lp += 0.9 * u[n_w1];
+                g[n_w1] += 0.9;
+            }
+            for (x, y) in &data {
+                let mut pred = u[n_w1 + 2 * h];
+                let mut acts = [0.0_f64; 8];
+                for k in 0..h {
+                    let mut pre = u[n_w1 + k];
+                    let base = k * d_in;
+                    for j in 0..d_in {
+                        pre += x[j] * u[base + j];
+                    }
+                    let a = pre.tanh();
+                    acts[k] = a;
+                    pred += a * u[n_w1 + h + k];
+                }
+                let r = y - pred;
+                lp -= 0.5 * r * r;
+                g[n_w1 + 2 * h] += r;
+                for k in 0..h {
+                    let a = acts[k];
+                    g[n_w1 + h + k] += r * a;
+                    let back = r * u[n_w1 + h + k] * (1.0 - a * a);
+                    g[n_w1 + k] += back;
+                    let base = k * d_in;
+                    for j in 0..d_in {
+                        g[base + j] += back * x[j];
+                    }
+                }
+            }
+            lp
+        };
+
+        let sym = CoordinateSymmetry::find(d, &[], |u, g| eval_bnn(u, g, false), &mut rng)
+            .expect("S_8 ⋉ (Z/2)^8 symmetry");
+        let blocks = crate::cascade::v06::select_symmetry_plate_blocks(&sym, d)
+            .expect("plate blocks from S_8 ⋉ (Z/2)^8");
+        assert_eq!(blocks.len(), h);
+        assert!(blocks.iter().all(|b| b.len() == d_in + 2));
+
+        // Build a non-invariant PlateShared metric (different diagonal scales across units
+        // plus strong off-diagonal correlation inside the shared block).
+        let m = d_in + 2;
+        let mut corr = vec![0.0_f64; m * m];
+        for i in 0..m {
+            for j in 0..m {
+                corr[i * m + j] = 0.7_f64.powi((i as i32 - j as i32).abs());
+            }
+        }
+        linalg::cholesky(&mut corr, m).expect("spd corr");
+        let diag: Vec<f64> = (0..d).map(|i| 0.5 + 0.1 * ((i % 13) as f64)).collect();
+        let plate_metric =
+            LowRankDiagMetric::from_plate_shared_blocks(&diag, blocks.clone(), &corr);
+        assert!(plate_metric.has_plate());
+
+        // `symmetrize_metric` MUST preserve `PlateShared` even though `d = 225 > MAX_DENSE_SPD_DIM`.
+        let sym_metric = symmetrize_metric(plate_metric, &sym, true, Some(&blocks));
+        assert!(
+            sym_metric.has_plate(),
+            "symmetrize_metric must preserve PlateShared for d={d} > MAX_DENSE_SPD_DIM"
+        );
+        assert!(!sym_metric.is_diagonal());
+
+        // Verify exact G-invariance: for every symmetry move `g` found by aligning random points,
+        // `g (M (g^{-1} v)) == M v` (equivalently `P M P^T == M`).
+        let mut v: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+        let mut mv = vec![0.0_f64; d];
+        sym_metric.apply_inv_mass(&v, &mut mv);
+        let mut tmp = vec![0.0_f64; d];
+        for trial in 0..8 {
+            let mut x = vec![0.0_f64; d];
+            for (k, val) in x.iter_mut().enumerate() {
+                *val = ((k + 1 + trial * 7) as f64).sin();
+            }
+            let target_ref: Vec<f64> = x.iter().rev().copied().collect();
+            if let Some(g) = sym.align(&x, &target_ref) {
+                let g_inv = g.inverse();
+                let v_rot = g_inv.apply(&v);
+                sym_metric.apply_inv_mass(&v_rot, &mut tmp);
+                let conj_mv = g.apply(&tmp);
+                let max_err = conj_mv
+                    .iter()
+                    .zip(&mv)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_err < 1e-11,
+                    "PlateShared metric violates exact G-invariance: max_err={max_err:.3e}"
+                );
+            }
+            v[trial % d] += 0.3;
+            sym_metric.apply_inv_mass(&v, &mut mv);
+        }
+
+        // Broken symmetry on unit 0: unit 0 must NOT be included in the symmetric plate blocks.
+        let broken_sym = CoordinateSymmetry::find(d, &[], |u, g| eval_bnn(u, g, true), &mut rng);
+        if let Some(bsym) = broken_sym
+            && let Some(bblocks) = crate::cascade::v06::select_symmetry_plate_blocks(&bsym, d)
+        {
+            assert!(
+                bblocks.len() < h,
+                "broken unit 0 must not be grouped with symmetric units"
+            );
+            assert!(
+                bblocks.iter().all(|blk| !blk.contains(&n_w1)),
+                "asymmetric unit 0 bias index {n_w1} must not appear in plate blocks"
+            );
+        }
     }
 }

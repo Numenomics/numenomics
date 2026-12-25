@@ -718,7 +718,7 @@ fn probe_constant_hessian<T: Target + ?Sized>(
     seed: u64,
 ) -> (bool, usize) {
     let d = target.dim();
-    if d == 0 || d > 256 {
+    if d == 0 || d > 1024 {
         return (false, 0);
     }
     let mut rng = sampling::stream(seed, PhaseDomain::Pilot, 999, StreamTag::Fit, 1);
