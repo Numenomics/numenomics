@@ -14,7 +14,17 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use faer::{Mat, Side};
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+use faer::linalg::matmul::matmul;
+use faer::linalg::triangular_solve::{
+    solve_lower_triangular_in_place, solve_upper_triangular_in_place,
+};
+use faer::{Accum, Mat, MatMut, MatRef, Par, Spec};
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::OracleError;
 use numenomics_core::plan::{ExecutionDevice, ExecutionPrecision};
@@ -209,6 +219,28 @@ pub struct GenBayesRunOutput {
     pub path: Vec<GenBayesGridPoint>,
 }
 
+/// Compute eigenvalues only of a self-adjoint matrix (lower triangle) with explicit `Par::Seq`.
+fn self_adjoint_eigenvalues_seq(a: &Mat<f64>) -> Option<Vec<f64>> {
+    let n = a.nrows();
+    let mut s = Diag::<f64>::zeros(n);
+    let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
+        n,
+        ComputeEigenvectors::No,
+        Par::Seq,
+        Spec::default(),
+    ));
+    self_adjoint_evd(
+        a.as_ref(),
+        s.as_mut(),
+        None,
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
+    Some(s.column_vector().iter().copied().collect())
+}
+
 /// Solve MBAR relative free energies `f_1 = 0, f_2, ..., f_M` for anchor weights `w_k`.
 ///
 /// Target log-density at anchor `k` is `w_k * total_ll_m` (prior + Jacobian cancel across anchors).
@@ -235,43 +267,95 @@ fn solve_mbar_free_energies(
     let log_counts: Vec<f64> = anchor_counts.iter().map(|&c| (c as f64).ln()).collect();
     let mut f = vec![0.0; m];
 
-    // Fixed-point warmup (30 iterations) followed by damped Newton-Raphson in R^{M-1}.
-    let compute_update = |f_cur: &[f64]| -> Option<(Vec<f64>, Vec<f64>)> {
-        let mut log_denom = Vec::with_capacity(n);
-        let mut terms = vec![0.0; m];
-        for &ll in total_log_liks {
+    // Hoisted scratch buffers shared across fixed-point warmup, Newton steps, and line search.
+    let mut terms = vec![0.0; m];
+    let mut exp_buf = vec![0.0; m];
+    let mut log_denom = vec![0.0; n];
+    let mut col_sums = vec![0.0; m];
+    let mut f_new = vec![0.0; m];
+    let mut f_try = vec![0.0; m];
+    let mut f_try_upd = vec![0.0; m];
+    let mut fallback_buf = Vec::new();
+    let mut w_mat_buf: Vec<f64> = Vec::new();
+
+    // Single-pass responsibility accumulation + MBAR fixed-point identity:
+    //   f_new[k] = f_cur[k] + ln(N_k) - ln(sum_n W_{n,k})
+    // falling back to exact `-log_sum_exp(w_k * ll_n - log_denom[n])` only if `sum_n W_{n,k}`
+    // underflows to 0.0.
+    let mut single_pass_update = |f_cur: &[f64],
+                                  f_out: &mut [f64],
+                                  col_sums_out: &mut [f64],
+                                  mut w_mat_opt: Option<&mut [f64]>|
+     -> Option<()> {
+        col_sums_out.fill(0.0);
+        for (idx, &ll) in total_log_liks.iter().enumerate() {
+            let mut max_t = f64::NEG_INFINITY;
             for k in 0..m {
-                terms[k] = log_counts[k] + anchor_weights[k] * ll + f_cur[k];
+                let tk = log_counts[k] + anchor_weights[k] * ll + f_cur[k];
+                terms[k] = tk;
+                if tk > max_t {
+                    max_t = tk;
+                }
             }
-            let ld = log_sum_exp(&terms);
-            if !ld.is_finite() {
+            if !max_t.is_finite() {
                 return None;
             }
-            log_denom.push(ld);
-        }
-        let mut f_new = vec![0.0; m];
-        let mut buf = Vec::with_capacity(n);
-        for k in 0..m {
-            buf.clear();
-            for (idx, &ll) in total_log_liks.iter().enumerate() {
-                buf.push(anchor_weights[k] * ll - log_denom[idx]);
+            let mut sum_exp = 0.0;
+            for k in 0..m {
+                let e = (terms[k] - max_t).exp();
+                exp_buf[k] = e;
+                sum_exp += e;
             }
-            f_new[k] = -log_sum_exp(&buf);
+            let ld = max_t + sum_exp.ln();
+            if !ld.is_finite() || sum_exp <= 0.0 {
+                return None;
+            }
+            log_denom[idx] = ld;
+            let inv_sum = 1.0 / sum_exp;
+            if let Some(ref mut w_mat) = w_mat_opt {
+                let row = &mut w_mat[idx * m..(idx + 1) * m];
+                for k in 0..m {
+                    let w_nk = exp_buf[k] * inv_sum;
+                    row[k] = w_nk;
+                    col_sums_out[k] += w_nk;
+                }
+            } else {
+                for k in 0..m {
+                    col_sums_out[k] += exp_buf[k] * inv_sum;
+                }
+            }
         }
-        let gauge = f_new[0];
-        for v in &mut f_new {
+        for k in 0..m {
+            let sk = col_sums_out[k];
+            if sk > 0.0 && sk.is_finite() {
+                f_out[k] = f_cur[k] + log_counts[k] - sk.ln();
+            } else {
+                fallback_buf.clear();
+                fallback_buf.reserve(n.saturating_sub(fallback_buf.capacity()));
+                for (idx, &ll) in total_log_liks.iter().enumerate() {
+                    fallback_buf.push(anchor_weights[k] * ll - log_denom[idx]);
+                }
+                f_out[k] = -log_sum_exp(&fallback_buf);
+            }
+        }
+        let gauge = f_out[0];
+        if !gauge.is_finite() {
+            return None;
+        }
+        for v in f_out.iter_mut() {
             *v -= gauge;
         }
-        Some((f_new, log_denom))
+        Some(())
     };
 
+    // Fixed-point warmup (30 iterations).
     for _ in 0..30 {
-        let (f_new, _) = compute_update(&f)?;
+        single_pass_update(&f, &mut f_new, &mut col_sums, None)?;
         let res = f
             .iter()
             .zip(f_new.iter())
             .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
-        f = f_new;
+        f.copy_from_slice(&f_new);
         if res < 1e-12 {
             return Some((f, res));
         }
@@ -280,60 +364,63 @@ fn solve_mbar_free_energies(
     // Damped Newton-Raphson on the strictly convex MBAR negative log-likelihood Phi(f), f_0 = 0.
     let n_f = n as f64;
     let dim_nr = m - 1;
-    let mut w_resp = vec![0.0; m];
+    w_mat_buf.resize(n * m, 0.0);
+    let mut wtw: Mat<f64> = Mat::zeros(m, m);
+    let mut grad = vec![0.0; dim_nr];
+    let mut neg_grad = vec![0.0; dim_nr];
+    let mut hess: Mat<f64> = Mat::zeros(dim_nr, dim_nr);
+    let mut try_col_sums = vec![0.0; m];
+
     for _ in 0..100 {
-        let (f_upd, log_denom) = compute_update(&f)?;
+        single_pass_update(&f, &mut f_new, &mut col_sums, Some(&mut w_mat_buf))?;
         let res = f
             .iter()
-            .zip(f_upd.iter())
+            .zip(f_new.iter())
             .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
         if res < 1e-11 {
-            return Some((f_upd, res));
+            return Some((f_new, res));
         }
 
-        // Gradient g_k = (1/N) sum_m W_{k,m} - S_k / N, Hessian H_{kl} = (1/N) sum_m (delta_{kl} W_{k,m} - W_{k,m} W_{l,m})
-        let mut grad = vec![0.0; dim_nr];
-        let mut hess: Mat<f64> = Mat::zeros(dim_nr, dim_nr);
-        for (idx, &ll) in total_log_liks.iter().enumerate() {
-            let ld = log_denom[idx];
-            for k in 0..m {
-                w_resp[k] = (log_counts[k] + anchor_weights[k] * ll + f[k] - ld).exp();
-            }
-            for i in 0..dim_nr {
-                let wi = w_resp[i + 1];
-                grad[i] += wi;
-                hess[(i, i)] += wi * (1.0 - wi);
-                for j in (i + 1)..dim_nr {
-                    let off = -wi * w_resp[j + 1];
-                    hess[(i, j)] += off;
-                    hess[(j, i)] += off;
-                }
-            }
-        }
+        // BLAS-3 Gram matrix W^T W (`Par::Seq`) for exact Hessian H = (1/N)(diag(W^T 1) - W^T W).
+        let w_ref = MatRef::from_row_major_slice(&w_mat_buf, n, m);
+        matmul(
+            wtw.as_mut(),
+            Accum::Replace,
+            w_ref.transpose(),
+            w_ref,
+            1.0,
+            Par::Seq,
+        );
+
+        let inv_n = 1.0 / n_f;
         for i in 0..dim_nr {
-            grad[i] = grad[i] / n_f - (anchor_counts[i + 1] as f64) / n_f;
-            for j in 0..dim_nr {
-                hess[(i, j)] /= n_f;
+            let si = col_sums[i + 1];
+            grad[i] = si * inv_n - (anchor_counts[i + 1] as f64) * inv_n;
+            neg_grad[i] = -grad[i];
+            hess[(i, i)] = (si - wtw[(i + 1, i + 1)]) * inv_n;
+            for j in (i + 1)..dim_nr {
+                let off = -f64::midpoint(wtw[(i + 1, j + 1)], wtw[(j + 1, i + 1)]) * inv_n;
+                hess[(i, j)] = off;
+                hess[(j, i)] = off;
             }
         }
 
         if let Some((chol_h, _)) = stabilized_cholesky(&hess) {
-            let neg_grad: Vec<f64> = grad.iter().map(|&g| -g).collect();
             let step = solve_chol_vec(&chol_h, &neg_grad);
             let mut alpha = 1.0;
             let mut accepted = false;
             for _ in 0..12 {
-                let mut f_try = f.clone();
+                f_try.copy_from_slice(&f);
                 for i in 0..dim_nr {
                     f_try[i + 1] += alpha * step[i];
                 }
-                if let Some((f_try_upd, _)) = compute_update(&f_try) {
+                if single_pass_update(&f_try, &mut f_try_upd, &mut try_col_sums, None).is_some() {
                     let try_res = f_try
                         .iter()
                         .zip(f_try_upd.iter())
                         .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
                     if try_res < res {
-                        f = f_try;
+                        f.copy_from_slice(&f_try);
                         accepted = true;
                         break;
                     }
@@ -341,25 +428,25 @@ fn solve_mbar_free_energies(
                 alpha *= 0.5;
             }
             if !accepted {
-                f = f_upd;
+                f.copy_from_slice(&f_new);
             }
         } else {
-            f = f_upd;
+            f.copy_from_slice(&f_new);
         }
     }
 
-    let (f_upd, _) = compute_update(&f)?;
+    single_pass_update(&f, &mut f_new, &mut col_sums, None)?;
     let res = f
         .iter()
-        .zip(f_upd.iter())
+        .zip(f_new.iter())
         .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
-    Some((f_upd, res))
+    Some((f_new, res))
 }
 
 /// Verify MBAR identifiability: check that the anchor responsibility overlap graph is connected
 /// and that the reduced MBAR Fisher information matrix `H \in R^{(M-1) x (M-1)}` is strictly
 /// positive definite and well-conditioned (rejects disjoint / non-overlapping anchor groups).
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn verify_mbar_identifiability(
     anchor_weights: &[f64],
     anchor_counts: &[usize],
@@ -378,39 +465,53 @@ fn verify_mbar_identifiability(
     let dim_nr = m - 1;
     let log_counts: Vec<f64> = anchor_counts.iter().map(|&c| (c as f64).ln()).collect();
 
-    let mut hess: Mat<f64> = Mat::zeros(dim_nr, dim_nr);
-    let mut overlap = vec![vec![0.0_f64; m]; m];
+    let mut w_mat_buf = vec![0.0_f64; n * m];
+    let mut col_sums = vec![0.0_f64; m];
     let mut terms = vec![0.0_f64; m];
-    let mut w_resp = vec![0.0_f64; m];
+    let mut exp_buf = vec![0.0_f64; m];
 
-    for &ll in total_log_liks {
+    for (idx, &ll) in total_log_liks.iter().enumerate() {
+        let mut max_t = f64::NEG_INFINITY;
         for k in 0..m {
-            terms[k] = log_counts[k] + anchor_weights[k] * ll + f_hat[k];
+            let tk = log_counts[k] + anchor_weights[k] * ll + f_hat[k];
+            terms[k] = tk;
+            if tk > max_t {
+                max_t = tk;
+            }
         }
-        let ld = log_sum_exp(&terms);
-        if !ld.is_finite() {
+        if !max_t.is_finite() {
             return Err("non-finite MBAR log-denominator".to_owned());
         }
+        let mut sum_exp = 0.0;
         for k in 0..m {
-            w_resp[k] = (terms[k] - ld).exp();
+            let e = (terms[k] - max_t).exp();
+            exp_buf[k] = e;
+            sum_exp += e;
         }
+        let ld = max_t + sum_exp.ln();
+        if !ld.is_finite() || sum_exp <= 0.0 {
+            return Err("non-finite MBAR log-denominator".to_owned());
+        }
+        let inv_sum = 1.0 / sum_exp;
+        let row = &mut w_mat_buf[idx * m..(idx + 1) * m];
         for k in 0..m {
-            for l in (k + 1)..m {
-                let prod = w_resp[k] * w_resp[l];
-                overlap[k][l] += prod;
-                overlap[l][k] += prod;
-            }
-        }
-        for i in 0..dim_nr {
-            let wi = w_resp[i + 1];
-            hess[(i, i)] += wi * (1.0 - wi);
-            for j in (i + 1)..dim_nr {
-                let off = -wi * w_resp[j + 1];
-                hess[(i, j)] += off;
-                hess[(j, i)] += off;
-            }
+            let w_nk = exp_buf[k] * inv_sum;
+            row[k] = w_nk;
+            col_sums[k] += w_nk;
         }
     }
+
+    // Overlap matrix and reduced Fisher Hessian share a single BLAS-3 W^T W (`Par::Seq`).
+    let mut wtw: Mat<f64> = Mat::zeros(m, m);
+    let w_ref = MatRef::from_row_major_slice(&w_mat_buf, n, m);
+    matmul(
+        wtw.as_mut(),
+        Accum::Replace,
+        w_ref.transpose(),
+        w_ref,
+        1.0,
+        Par::Seq,
+    );
 
     // 1. Check connectedness of the MBAR anchor overlap graph.
     let mut visited = vec![false; m];
@@ -421,7 +522,7 @@ fn verify_mbar_identifiability(
     while let Some(u) = queue.pop_front() {
         reachable += 1;
         for v in 0..m {
-            if !visited[v] && overlap[u][v] > 1e-8 {
+            if u != v && !visited[v] && wtw[(u, v)] > 1e-8 {
                 visited[v] = true;
                 queue.push_back(v);
             }
@@ -434,20 +535,23 @@ fn verify_mbar_identifiability(
     }
 
     // 2. Check strict positive definiteness & conditioning of reduced Fisher information matrix.
+    let inv_n = 1.0 / n_f;
+    let mut hess: Mat<f64> = Mat::zeros(dim_nr, dim_nr);
     for i in 0..dim_nr {
-        for j in 0..dim_nr {
-            hess[(i, j)] /= n_f;
+        hess[(i, i)] = (col_sums[i + 1] - wtw[(i + 1, i + 1)]) * inv_n;
+        for j in (i + 1)..dim_nr {
+            let off = -f64::midpoint(wtw[(i + 1, j + 1)], wtw[(j + 1, i + 1)]) * inv_n;
+            hess[(i, j)] = off;
+            hess[(j, i)] = off;
         }
     }
-    let evd = hess
-        .self_adjoint_eigen(Side::Lower)
-        .map_err(|_| "failed eigendecomposition of MBAR Fisher information matrix".to_owned())?;
-    let s = evd.S();
+    let eigvals = self_adjoint_eigenvalues_seq(&hess)
+        .ok_or_else(|| "failed eigendecomposition of MBAR Fisher information matrix".to_owned())?;
     let mut min_eig = f64::INFINITY;
     let mut max_eig = f64::NEG_INFINITY;
-    for k in 0..dim_nr {
-        min_eig = min_eig.min(s[k]);
-        max_eig = max_eig.max(s[k]);
+    for &ev in &eigvals {
+        min_eig = min_eig.min(ev);
+        max_eig = max_eig.max(ev);
     }
     if !min_eig.is_finite()
         || !max_eig.is_finite()
@@ -463,7 +567,7 @@ fn verify_mbar_identifiability(
 }
 
 /// Strict SPD Cholesky check WITHOUT silent jitter fallback: rejects non-PD, zero-diagonal,
-/// or ill-conditioned correlation matrices.
+/// or ill-conditioned correlation matrices. Uses explicit `Par::Seq` eigenvalues-only EVD and LLT.
 fn strict_spd_cholesky(a: &Mat<f64>, min_corr_eig_ratio: f64) -> Option<(Mat<f64>, f64)> {
     let d = a.nrows();
     if d == 0 {
@@ -488,21 +592,24 @@ fn strict_spd_cholesky(a: &Mat<f64>, min_corr_eig_ratio: f64) -> Option<(Mat<f64
         }
     }
 
-    // Scale-invariant correlation matrix conditioning check.
+    // Scale-invariant correlation matrix conditioning check (eigenvalues only, Par::Seq).
     if d > 1 {
         let mut corr = Mat::zeros(d, d);
-        for i in 0..d {
-            for j in 0..d {
-                corr[(i, j)] = sym[(i, j)] / (std_diag[i] * std_diag[j]);
+        for j in 0..d {
+            let inv_sj = 1.0 / std_diag[j];
+            corr[(j, j)] = 1.0;
+            for i in (j + 1)..d {
+                let c = sym[(i, j)] * inv_sj / std_diag[i];
+                corr[(i, j)] = c;
+                corr[(j, i)] = c;
             }
         }
-        let evd = corr.self_adjoint_eigen(Side::Lower).ok()?;
-        let s = evd.S();
+        let eigvals = self_adjoint_eigenvalues_seq(&corr)?;
         let mut min_eig = f64::INFINITY;
         let mut max_eig = f64::NEG_INFINITY;
-        for k in 0..d {
-            min_eig = min_eig.min(s[k]);
-            max_eig = max_eig.max(s[k]);
+        for &ev in &eigvals {
+            min_eig = min_eig.min(ev);
+            max_eig = max_eig.max(ev);
         }
         if !min_eig.is_finite()
             || !max_eig.is_finite()
@@ -513,36 +620,51 @@ fn strict_spd_cholesky(a: &Mat<f64>, min_corr_eig_ratio: f64) -> Option<(Mat<f64
         }
     }
 
-    let llt = sym.llt(Side::Lower).ok()?;
-    let l_ref = llt.L();
+    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+        d,
+        Par::Seq,
+        Spec::default(),
+    ));
+    cholesky_in_place(
+        sym.as_mut(),
+        LltRegularization::default(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
     let mut l_mat = Mat::zeros(d, d);
     let mut log_det = 0.0;
     for i in 0..d {
-        let diag = l_ref[(i, i)];
+        let diag = sym[(i, i)];
         if !diag.is_finite() || diag <= 0.0 {
             return None;
         }
         log_det += 2.0 * diag.ln();
         for j in 0..=i {
-            l_mat[(i, j)] = l_ref[(i, j)];
+            l_mat[(i, j)] = sym[(i, j)];
         }
     }
     Some((l_mat, log_det))
 }
 
-/// Invert an SPD matrix given its lower Cholesky factor `L` (`A = L L^T`).
+/// Invert an SPD matrix given its lower Cholesky factor `L` (`A = L L^T`) via BLAS-3 TRSM + GEMM.
 fn invert_from_chol(l: &Mat<f64>) -> Mat<f64> {
     let d = l.nrows();
-    let mut inv = Mat::zeros(d, d);
-    let mut e = vec![0.0; d];
-    for col in 0..d {
-        e.fill(0.0);
-        e[col] = 1.0;
-        let sol = solve_chol_vec(l, &e);
-        for row in 0..d {
-            inv[(row, col)] = sol[row];
-        }
+    let mut l_inv = Mat::zeros(d, d);
+    for i in 0..d {
+        l_inv[(i, i)] = 1.0;
     }
+    solve_lower_triangular_in_place(l.as_ref(), l_inv.as_mut(), Par::Seq);
+    let mut inv = Mat::zeros(d, d);
+    matmul(
+        inv.as_mut(),
+        Accum::Replace,
+        l_inv.transpose(),
+        l_inv.as_ref(),
+        1.0,
+        Par::Seq,
+    );
     for i in 0..d {
         for j in (i + 1)..d {
             let avg = f64::midpoint(inv[(i, j)], inv[(j, i)]);
@@ -551,6 +673,24 @@ fn invert_from_chol(l: &Mat<f64>) -> Mat<f64> {
         }
     }
     inv
+}
+
+/// Compute per-observation leverages `tr(H_tot^{-1} H_i)` for all `i = 0..n_obs` via a single
+/// flattened BLAS-3 GEMV (`Par::Seq`).
+fn compute_obs_traces(h_tot_inv: &Mat<f64>, obs_h: &[f64], n_obs: usize, dim: usize) -> Vec<f64> {
+    let dd = dim * dim;
+    let mut h_flat = vec![0.0_f64; dd];
+    for b in 0..dim {
+        for a in 0..dim {
+            h_flat[b * dim + a] = h_tot_inv[(a, b)];
+        }
+    }
+    let mut traces = vec![0.0_f64; n_obs];
+    let obs_ref = MatRef::from_row_major_slice(obs_h, n_obs, dd);
+    let h_ref = MatRef::from_column_major_slice(&h_flat, dd, 1);
+    let tr_mut = MatMut::from_column_major_slice_mut(&mut traces, n_obs, 1);
+    matmul(tr_mut, Accum::Replace, obs_ref, h_ref, 1.0, Par::Seq);
+    traces
 }
 
 /// Compute sandwich meat matrix `J` under the configured [`SandwichMeatMode`].
@@ -565,7 +705,7 @@ fn compute_meat_matrix(
     dim: usize,
     n_obs: usize,
     w: f64,
-    h_tot_inv: &Mat<f64>,
+    h_tot_inv: Option<&Mat<f64>>,
     mode: &SandwichMeatMode,
 ) -> Result<Mat<f64>, String> {
     if eval.scores.len() != n_obs * dim {
@@ -574,13 +714,16 @@ fn compute_meat_matrix(
     match mode {
         SandwichMeatMode::Hc0 => {
             let mut j_mat = Mat::zeros(dim, dim);
-            for i in 0..n_obs {
-                let g = &eval.scores[i * dim..(i + 1) * dim];
-                for a in 0..dim {
-                    for b in 0..dim {
-                        j_mat[(a, b)] += g[a] * g[b];
-                    }
-                }
+            if n_obs > 0 {
+                let g_ref = MatRef::from_row_major_slice(&eval.scores, n_obs, dim);
+                matmul(
+                    j_mat.as_mut(),
+                    Accum::Replace,
+                    g_ref.transpose(),
+                    g_ref,
+                    1.0,
+                    Par::Seq,
+                );
             }
             Ok(j_mat)
         }
@@ -606,25 +749,33 @@ fn compute_meat_matrix(
             if obs_h.iter().any(|v| !v.is_finite()) {
                 return Err("HC2 obs_neg_hessians contains non-finite values".to_owned());
             }
+            let h_inv =
+                h_tot_inv.ok_or_else(|| "internal error: Hc2 requires H_tot^{-1}".to_owned())?;
             let cap = *leverage_cap;
             let mut j_mat = Mat::zeros(dim, dim);
-            for i in 0..n_obs {
-                let g = &eval.scores[i * dim..(i + 1) * dim];
-                let base = i * dim * dim;
-                let mut tr = 0.0;
-                for a in 0..dim {
-                    for b in 0..dim {
-                        tr += h_tot_inv[(a, b)] * obs_h[base + b * dim + a];
-                    }
-                }
+            if n_obs == 0 {
+                return Ok(j_mat);
+            }
+            let traces = compute_obs_traces(h_inv, obs_h, n_obs, dim);
+            let mut g_w = vec![0.0_f64; n_obs * dim];
+            for (i, &tr) in traces.iter().enumerate() {
                 let h_ii = (w * tr).clamp(0.0, cap);
-                let weight = 1.0 / (1.0 - h_ii);
+                let inv_sqrt = 1.0 / (1.0 - h_ii).sqrt();
+                let src = &eval.scores[i * dim..(i + 1) * dim];
+                let dst = &mut g_w[i * dim..(i + 1) * dim];
                 for a in 0..dim {
-                    for b in 0..dim {
-                        j_mat[(a, b)] += weight * g[a] * g[b];
-                    }
+                    dst[a] = inv_sqrt * src[a];
                 }
             }
+            let gw_ref = MatRef::from_row_major_slice(&g_w, n_obs, dim);
+            matmul(
+                j_mat.as_mut(),
+                Accum::Replace,
+                gw_ref.transpose(),
+                gw_ref,
+                1.0,
+                Par::Seq,
+            );
             Ok(j_mat)
         }
         SandwichMeatMode::BartlettHac { lag } => {
@@ -634,7 +785,7 @@ fn compute_meat_matrix(
             // Paper 13 (`mbar_bridge.py:805`): compute leverage-adjusted scores
             //   s_adj[i] = scores[i] / sqrt(1 - h_ii),  h_ii = clip(w * tr(H_tot^{-1} H_i), 0, 0.75)
             // and use `s_adj` for both lag-l autocovariances and Andrews bandwidth selection.
-            let mut s_adj = eval.scores.clone();
+            let mut s_adj_owned: Option<Vec<f64>> = None;
             if let Some(ref obs_h) = eval.obs_neg_hessians {
                 let expected_h_len = n_obs.saturating_mul(dim).saturating_mul(dim);
                 if obs_h.len() != expected_h_len {
@@ -648,48 +799,56 @@ fn compute_meat_matrix(
                         "BartlettHac obs_neg_hessians contains non-finite values".to_owned()
                     );
                 }
-                for i in 0..n_obs {
-                    let base = i * dim * dim;
-                    let mut tr = 0.0;
-                    for a in 0..dim {
-                        for b in 0..dim {
-                            tr += h_tot_inv[(a, b)] * obs_h[base + b * dim + a];
-                        }
-                    }
+                let h_inv = h_tot_inv.ok_or_else(|| {
+                    "internal error: BartlettHac obs_h requires H_tot^{-1}".to_owned()
+                })?;
+                let traces = compute_obs_traces(h_inv, obs_h, n_obs, dim);
+                let mut s_adj = eval.scores.clone();
+                for (i, &tr) in traces.iter().enumerate() {
                     let h_ii = (w * tr).clamp(0.0, 0.75);
                     let inv_sqrt = 1.0 / (1.0 - h_ii).sqrt();
-                    for a in 0..dim {
-                        s_adj[i * dim + a] *= inv_sqrt;
+                    let row = &mut s_adj[i * dim..(i + 1) * dim];
+                    for v in row.iter_mut() {
+                        *v *= inv_sqrt;
                     }
                 }
+                s_adj_owned = Some(s_adj);
             }
+            let s_adj: &[f64] = s_adj_owned.as_deref().unwrap_or(&eval.scores);
 
-            let gamma_l = |l: usize| -> Mat<f64> {
-                let mut mat = Mat::zeros(dim, dim);
-                for i in l..n_obs {
-                    let g_i = &s_adj[i * dim..(i + 1) * dim];
-                    let g_prev = &s_adj[(i - l) * dim..(i - l + 1) * dim];
-                    for a in 0..dim {
-                        for b in 0..dim {
-                            mat[(a, b)] += g_i[a] * g_prev[b];
-                        }
-                    }
-                }
-                mat
+            let gamma_l_into = |l: usize, out: &mut Mat<f64>| {
+                let rows = n_obs - l;
+                let a_ref = MatRef::from_row_major_slice(&s_adj[l * dim..n_obs * dim], rows, dim);
+                let b_ref = MatRef::from_row_major_slice(&s_adj[0..rows * dim], rows, dim);
+                matmul(
+                    out.as_mut(),
+                    Accum::Replace,
+                    a_ref.transpose(),
+                    b_ref,
+                    1.0,
+                    Par::Seq,
+                );
             };
 
-            let g0 = gamma_l(0);
+            let mut j_mat = Mat::zeros(dim, dim);
+            gamma_l_into(0, &mut j_mat);
+
+            let mut gl = Mat::zeros(dim, dim);
             let bandwidth = if let Some(fixed_lag) = lag {
                 *fixed_lag as f64
             } else {
                 // Automatic Andrews (1991) precision-whitened continuous-window bandwidth.
-                let g1 = gamma_l(1);
+                let h_inv = h_tot_inv.ok_or_else(|| {
+                    "internal error: Andrews bandwidth requires H_tot^{-1}".to_owned()
+                })?;
+                gamma_l_into(1, &mut gl);
                 let mut tr0 = 0.0;
                 let mut tr1 = 0.0;
-                for a in 0..dim {
-                    for b in 0..dim {
-                        tr0 += h_tot_inv[(a, b)] * g0[(b, a)];
-                        tr1 += h_tot_inv[(a, b)] * g1[(b, a)];
+                for b in 0..dim {
+                    for a in 0..dim {
+                        let hab = h_inv[(a, b)];
+                        tr0 += hab * j_mat[(b, a)];
+                        tr1 += hab * gl[(b, a)];
                     }
                 }
                 let rho = if tr0 > 0.0 {
@@ -707,15 +866,14 @@ fn compute_meat_matrix(
             };
 
             let max_l = (bandwidth.ceil() as usize).min(n_obs - 1);
-            let mut j_mat = g0;
             for l in 1..=max_l {
                 let weight = (1.0 - (l as f64) / (bandwidth + 1.0)).max(0.0);
                 if weight <= 0.0 {
                     continue;
                 }
-                let gl = gamma_l(l);
-                for a in 0..dim {
-                    for b in 0..dim {
+                gamma_l_into(l, &mut gl);
+                for b in 0..dim {
+                    for a in 0..dim {
                         j_mat[(a, b)] += weight * (gl[(a, b)] + gl[(b, a)]);
                     }
                 }
@@ -743,24 +901,27 @@ fn compute_meat_matrix(
             if n_clusters < 2 {
                 return Err("ClusterCr1 requires at least 2 distinct clusters".to_owned());
             }
-            let mut cluster_sums = vec![vec![0.0; dim]; n_clusters];
+            let mut cluster_sums = vec![0.0_f64; n_clusters * dim];
             for (i, &cid) in cluster_ids.iter().enumerate() {
                 let c_idx = unique_ids.binary_search(&cid).unwrap_or(0);
                 let g = &eval.scores[i * dim..(i + 1) * dim];
+                let dst = &mut cluster_sums[c_idx * dim..(c_idx + 1) * dim];
                 for a in 0..dim {
-                    cluster_sums[c_idx][a] += g[a];
+                    dst[a] += g[a];
                 }
             }
             let scale = ((n_clusters as f64) / ((n_clusters - 1) as f64))
                 * (((n_obs - 1) as f64) / ((n_obs - dim) as f64));
             let mut j_mat = Mat::zeros(dim, dim);
-            for s_g in &cluster_sums {
-                for a in 0..dim {
-                    for b in 0..dim {
-                        j_mat[(a, b)] += scale * s_g[a] * s_g[b];
-                    }
-                }
-            }
+            let c_ref = MatRef::from_row_major_slice(&cluster_sums, n_clusters, dim);
+            matmul(
+                j_mat.as_mut(),
+                Accum::Replace,
+                c_ref.transpose(),
+                c_ref,
+                scale,
+                Par::Seq,
+            );
             Ok(j_mat)
         }
     }
@@ -832,7 +993,7 @@ fn evaluate_at_weight<O: PointwiseLogLikOracle>(
         norm_w.push(nlw.exp());
     }
 
-    // Weighted posterior mean and covariance.
+    // Weighted posterior mean and covariance via BLAS-3 weighted Gram X_w^T X_w (`Par::Seq`).
     let mut mu = vec![0.0; d];
     for (m, &wm) in norm_w.iter().enumerate().take(n) {
         let row = &reference.draws[m * d..(m + 1) * d];
@@ -840,15 +1001,26 @@ fn evaluate_at_weight<O: PointwiseLogLikOracle>(
             mu[j] += wm * row[j];
         }
     }
-    let mut sigma_post = Mat::zeros(d, d);
+    let mut xw_buf = vec![0.0_f64; n * d];
     for (m, &wm) in norm_w.iter().enumerate().take(n) {
-        let row = &reference.draws[m * d..(m + 1) * d];
-        for a in 0..d {
-            let da = row[a] - mu[a];
-            for b in 0..d {
-                sigma_post[(a, b)] += wm * da * (row[b] - mu[b]);
-            }
+        let sw = wm.max(0.0).sqrt();
+        let src = &reference.draws[m * d..(m + 1) * d];
+        let dst = &mut xw_buf[m * d..(m + 1) * d];
+        for j in 0..d {
+            dst[j] = sw * (src[j] - mu[j]);
         }
+    }
+    let mut sigma_post = Mat::zeros(d, d);
+    if n > 0 {
+        let xw_ref = MatRef::from_row_major_slice(&xw_buf, n, d);
+        matmul(
+            sigma_post.as_mut(),
+            Accum::Replace,
+            xw_ref.transpose(),
+            xw_ref,
+            1.0,
+            Par::Seq,
+        );
     }
 
     let Some((chol_post, log_det_post)) =
@@ -890,10 +1062,23 @@ fn evaluate_at_weight<O: PointwiseLogLikOracle>(
             failure_detail: Some("total curvature H_tot(w) is non-PD or degenerate".to_owned()),
         });
     };
-    let h_tot_inv = invert_from_chol(&chol_h);
 
-    let j_mat = match compute_meat_matrix(&pw, d, oracle.n_obs(), w, &h_tot_inv, &config.meat_mode)
-    {
+    let needs_h_tot_inv = matches!(config.criterion, CalibrationCriterion::Determinant)
+        || matches!(config.meat_mode, SandwichMeatMode::Hc2 { .. })
+        || matches!(
+            config.meat_mode,
+            SandwichMeatMode::BartlettHac { lag } if lag.is_none() || pw.obs_neg_hessians.is_some()
+        );
+    let h_tot_inv_opt = needs_h_tot_inv.then(|| invert_from_chol(&chol_h));
+
+    let j_mat = match compute_meat_matrix(
+        &pw,
+        d,
+        oracle.n_obs(),
+        w,
+        h_tot_inv_opt.as_ref(),
+        &config.meat_mode,
+    ) {
         Ok(m) => m,
         Err(msg) => {
             return Ok(PointEvalOutcome {
@@ -908,41 +1093,86 @@ fn evaluate_at_weight<O: PointwiseLogLikOracle>(
         }
     };
 
-    // Sandwich covariance Sigma_sand(w) = H_tot^{-1} (w^2 J) H_tot^{-1}.
     let w2 = w * w;
-    let mut tmp = Mat::zeros(d, d);
-    for a in 0..d {
-        for b in 0..d {
-            let mut s = 0.0;
-            for c in 0..d {
-                s += h_tot_inv[(a, c)] * (w2 * j_mat[(c, b)]);
-            }
-            tmp[(a, b)] = s;
-        }
-    }
-    let mut sigma_sand = Mat::zeros(d, d);
-    for a in 0..d {
-        for b in 0..d {
-            let mut s = 0.0;
-            for c in 0..d {
-                s += tmp[(a, c)] * h_tot_inv[(c, b)];
-            }
-            sigma_sand[(a, b)] = s;
-        }
-    }
-
     let ratio = match config.criterion {
         CalibrationCriterion::MahalanobisTrace => {
-            let sigma_post_inv = invert_from_chol(&chol_post);
-            let mut tr = 0.0;
-            for a in 0..d {
-                for b in 0..d {
-                    tr += sigma_post_inv[(a, b)] * sigma_sand[(b, a)];
+            // Cyclic trace identity:
+            //   tr(Sigma^{-1} H^{-1} (w^2 J) H^{-1}) = w^2 * <X, J X>_F
+            // where B = L_post^{-1} and X = H^{-1} B^T.
+            let mut b_mat = Mat::zeros(d, d);
+            for i in 0..d {
+                b_mat[(i, i)] = 1.0;
+            }
+            solve_lower_triangular_in_place(chol_post.as_ref(), b_mat.as_mut(), Par::Seq);
+
+            let mut x_mat = Mat::zeros(d, d);
+            if let Some(ref h_inv) = h_tot_inv_opt {
+                matmul(
+                    x_mat.as_mut(),
+                    Accum::Replace,
+                    h_inv.as_ref(),
+                    b_mat.transpose(),
+                    1.0,
+                    Par::Seq,
+                );
+            } else {
+                for j in 0..d {
+                    for i in 0..d {
+                        x_mat[(i, j)] = b_mat[(j, i)];
+                    }
+                }
+                solve_lower_triangular_in_place(chol_h.as_ref(), x_mat.as_mut(), Par::Seq);
+                solve_upper_triangular_in_place(chol_h.transpose(), x_mat.as_mut(), Par::Seq);
+            }
+
+            let mut jx = Mat::zeros(d, d);
+            matmul(
+                jx.as_mut(),
+                Accum::Replace,
+                j_mat.as_ref(),
+                x_mat.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            let mut frob = 0.0;
+            for col in 0..d {
+                for row in 0..d {
+                    frob += x_mat[(row, col)] * jx[(row, col)];
                 }
             }
-            tr / (d as f64)
+            (w2 * frob) / (d as f64)
         }
         CalibrationCriterion::Determinant => {
+            let Some(ref h_tot_inv) = h_tot_inv_opt else {
+                return Ok(PointEvalOutcome {
+                    ratio: None,
+                    k_hat,
+                    ess,
+                    spd_ok: false,
+                    smoothed_log_weights,
+                    hz_diag,
+                    failure_detail: Some("missing H_tot^{-1} for Determinant criterion".to_owned()),
+                });
+            };
+            // Sandwich covariance Sigma_sand(w) = H_tot^{-1} (w^2 J) H_tot^{-1} via BLAS-3 GEMM.
+            let mut tmp = Mat::zeros(d, d);
+            matmul(
+                tmp.as_mut(),
+                Accum::Replace,
+                h_tot_inv.as_ref(),
+                j_mat.as_ref(),
+                w2,
+                Par::Seq,
+            );
+            let mut sigma_sand = Mat::zeros(d, d);
+            matmul(
+                sigma_sand.as_mut(),
+                Accum::Replace,
+                tmp.as_ref(),
+                h_tot_inv.as_ref(),
+                1.0,
+                Par::Seq,
+            );
             let Some((_, log_det_sand)) =
                 strict_spd_cholesky(&sigma_sand, config.min_corr_eig_ratio)
             else {
@@ -1534,4 +1764,237 @@ pub fn run_genbayes<O: PointwiseLogLikOracle>(
         path,
         Some(calibrated_particles),
     )
+}
+
+#[cfg(test)]
+mod win20_unit_parity {
+    use super::*;
+    use numenomics_core::rng::{PhaseDomain, Substream};
+
+    fn scalar_hc0(scores: &[f64], n_obs: usize, dim: usize) -> Mat<f64> {
+        let mut j = Mat::zeros(dim, dim);
+        for i in 0..n_obs {
+            let g = &scores[i * dim..(i + 1) * dim];
+            for a in 0..dim {
+                for b in 0..dim {
+                    j[(a, b)] += g[a] * g[b];
+                }
+            }
+        }
+        j
+    }
+
+    fn scalar_hc2(
+        scores: &[f64],
+        obs_h: &[f64],
+        n_obs: usize,
+        dim: usize,
+        w: f64,
+        h_inv: &Mat<f64>,
+        cap: f64,
+    ) -> Mat<f64> {
+        let mut j = Mat::zeros(dim, dim);
+        for i in 0..n_obs {
+            let g = &scores[i * dim..(i + 1) * dim];
+            let base = i * dim * dim;
+            let mut tr = 0.0;
+            for a in 0..dim {
+                for b in 0..dim {
+                    tr += h_inv[(a, b)] * obs_h[base + b * dim + a];
+                }
+            }
+            let weight = 1.0 / (1.0 - (w * tr).clamp(0.0, cap));
+            for a in 0..dim {
+                for b in 0..dim {
+                    j[(a, b)] += weight * g[a] * g[b];
+                }
+            }
+        }
+        j
+    }
+
+    fn max_mat_diff(a: &Mat<f64>, b: &Mat<f64>) -> f64 {
+        assert_eq!(a.nrows(), b.nrows());
+        assert_eq!(a.ncols(), b.ncols());
+        let mut m = 0.0_f64;
+        for i in 0..a.nrows() {
+            for j in 0..a.ncols() {
+                m = m.max((a[(i, j)] - b[(i, j)]).abs());
+            }
+        }
+        m
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn genbayes_meat_cyclic_trace_and_mbar_scalar_parity() {
+        faer::set_global_parallelism(faer::Par::Seq);
+        let d = 12usize;
+        let n_obs = 40usize;
+        let mut rng = Substream::new(1301, PhaseDomain::Pilot, 1, 0);
+        let mut scores = vec![0.0; n_obs * d];
+        rng.fill_normal_f64(&mut scores);
+        let mut obs_h = vec![0.0; n_obs * d * d];
+        let mut total_h = vec![0.0; d * d];
+        let mut prior_p = vec![0.0; d * d];
+        for i in 0..n_obs {
+            let base = i * d * d;
+            for a in 0..d {
+                let diag = 1.5 + 0.03 * ((i + a) % 5) as f64;
+                obs_h[base + a * d + a] = diag;
+                total_h[a * d + a] += diag;
+                if a + 1 < d {
+                    obs_h[base + a * d + a + 1] = 0.1;
+                    obs_h[base + (a + 1) * d + a] = 0.1;
+                    total_h[a * d + a + 1] += 0.1;
+                    total_h[(a + 1) * d + a] += 0.1;
+                }
+            }
+        }
+        for a in 0..d {
+            prior_p[a * d + a] = 2.0;
+        }
+        let pw = PointwiseEval {
+            log_liks: vec![-1.0; n_obs],
+            scores: scores.clone(),
+            obs_neg_hessians: Some(obs_h.clone()),
+            total_neg_hessian: total_h.clone(),
+            prior_precision: prior_p.clone(),
+        };
+        let w = 0.75;
+        let mut h_tot = Mat::zeros(d, d);
+        for a in 0..d {
+            for b in 0..d {
+                h_tot[(a, b)] = w * total_h[a * d + b] + prior_p[a * d + b];
+            }
+        }
+        let (chol_h, _) = strict_spd_cholesky(&h_tot, 1e-12).unwrap();
+        let h_inv = invert_from_chol(&chol_h);
+
+        // Verify H * H_inv == I.
+        let mut prod = Mat::zeros(d, d);
+        matmul(
+            prod.as_mut(),
+            Accum::Replace,
+            h_tot.as_ref(),
+            h_inv.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        for a in 0..d {
+            for b in 0..d {
+                let target = if a == b { 1.0 } else { 0.0 };
+                assert!((prod[(a, b)] - target).abs() < 1e-12);
+            }
+        }
+
+        // HC0 & HC2 parity against scalar reference.
+        let j_hc0 = compute_meat_matrix(&pw, d, n_obs, w, None, &SandwichMeatMode::Hc0).unwrap();
+        assert!(max_mat_diff(&j_hc0, &scalar_hc0(&scores, n_obs, d)) < 1e-12);
+
+        let j_hc2 = compute_meat_matrix(
+            &pw,
+            d,
+            n_obs,
+            w,
+            Some(&h_inv),
+            &SandwichMeatMode::Hc2 { leverage_cap: 0.75 },
+        )
+        .unwrap();
+        assert!(
+            max_mat_diff(
+                &j_hc2,
+                &scalar_hc2(&scores, &obs_h, n_obs, d, w, &h_inv, 0.75)
+            ) < 1e-12
+        );
+
+        // Cyclic trace parity against explicit Sigma_post^{-1} Sigma_sand.
+        let mut sigma_post = Mat::zeros(d, d);
+        for a in 0..d {
+            sigma_post[(a, a)] = 0.5 + 0.05 * a as f64;
+            if a + 1 < d {
+                sigma_post[(a, a + 1)] = 0.05;
+                sigma_post[(a + 1, a)] = 0.05;
+            }
+        }
+        let (chol_p, _) = strict_spd_cholesky(&sigma_post, 1e-12).unwrap();
+        let sigma_inv = invert_from_chol(&chol_p);
+        let mut tmp = Mat::zeros(d, d);
+        let mut sand = Mat::zeros(d, d);
+        matmul(
+            tmp.as_mut(),
+            Accum::Replace,
+            h_inv.as_ref(),
+            j_hc0.as_ref(),
+            w * w,
+            Par::Seq,
+        );
+        matmul(
+            sand.as_mut(),
+            Accum::Replace,
+            tmp.as_ref(),
+            h_inv.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        let mut tr_ref = 0.0;
+        for a in 0..d {
+            for b in 0..d {
+                tr_ref += sigma_inv[(a, b)] * sand[(b, a)];
+            }
+        }
+        let mut b_mat = Mat::zeros(d, d);
+        for i in 0..d {
+            b_mat[(i, i)] = 1.0;
+        }
+        solve_lower_triangular_in_place(chol_p.as_ref(), b_mat.as_mut(), Par::Seq);
+        let mut x_mat = Mat::zeros(d, d);
+        for j in 0..d {
+            for i in 0..d {
+                x_mat[(i, j)] = b_mat[(j, i)];
+            }
+        }
+        solve_lower_triangular_in_place(chol_h.as_ref(), x_mat.as_mut(), Par::Seq);
+        solve_upper_triangular_in_place(chol_h.transpose(), x_mat.as_mut(), Par::Seq);
+        let mut jx = Mat::zeros(d, d);
+        matmul(
+            jx.as_mut(),
+            Accum::Replace,
+            j_hc0.as_ref(),
+            x_mat.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        let mut frob = 0.0;
+        for c in 0..d {
+            for r in 0..d {
+                frob += x_mat[(r, c)] * jx[(r, c)];
+            }
+        }
+        let tr_cyc = w * w * frob;
+        assert!((tr_cyc - tr_ref).abs() <= 1e-12 * tr_ref.abs().max(1.0));
+
+        // MBAR with extreme log-lik offsets (+1e4 shift invariance).
+        let anchor_weights = vec![0.5, 1.0, 1.5];
+        let anchor_counts = vec![40, 40, 40];
+        let mut lls = Vec::with_capacity(120);
+        for &wk in &anchor_weights {
+            for _ in 0..40 {
+                let z = rng.normal_f64();
+                lls.push(-0.5 * z * z / wk);
+            }
+        }
+        let (f1, r1) = solve_mbar_free_energies(&anchor_weights, &anchor_counts, &lls).unwrap();
+        assert!(r1 < 1e-10);
+        verify_mbar_identifiability(&anchor_weights, &anchor_counts, &lls, &f1).unwrap();
+
+        let lls_shifted: Vec<f64> = lls.iter().map(|&v| v + 1e4).collect();
+        let (f2, r2) =
+            solve_mbar_free_energies(&anchor_weights, &anchor_counts, &lls_shifted).unwrap();
+        assert!(r2 < 1e-10);
+        for k in 0..anchor_weights.len() {
+            let expected = f1[k] - (anchor_weights[k] - anchor_weights[0]) * 1e4;
+            assert!((f2[k] - expected).abs() < 1e-8);
+        }
+    }
 }
