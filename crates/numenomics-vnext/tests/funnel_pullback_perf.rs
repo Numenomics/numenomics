@@ -25,6 +25,10 @@ use numenomics_vnext::target::{FnTarget, Target};
 
 type Chain = (Vec<Vec<f64>>, Vec<Vec<f64>>);
 
+/// Test sizes scale with the build profile (matching `tests/common/mod.rs`) so debug CI stays
+/// fast while release runs full high-dimensional checks.
+const RELEASE: bool = !cfg!(debug_assertions);
+
 fn normals(rng: &mut Substream, n: usize) -> Vec<f64> {
     (0..n).map(|_| rng.normal_f64()).collect()
 }
@@ -659,8 +663,9 @@ fn bench_win3_all() {
 
 #[test]
 fn cond_gaussian_high_dim_above_stack_cap_fd_and_roundtrip_exact() {
-    // Exercises `m > 64` (D=100 -> m=99) thread-local scratch and fused `W = U V` / `W^T` GEMV.
-    let d = 100;
+    // Exercises `m > 64` (D=100 in release, D=70 in debug -> m=69 > 64) thread-local scratch
+    // and fused `W = U V` / `W^T` GEMV.
+    let d = if RELEASE { 100 } else { 70 };
     let tgt = RotatedHierarchyTarget::new(d, 5100);
     let warmup = tgt.mouth_warmup(80, 5101);
     let (opt, diag) = CondGaussianTransport::discover_and_fit(&warmup, &mut |z| {
@@ -668,7 +673,7 @@ fn cond_gaussian_high_dim_above_stack_cap_fd_and_roundtrip_exact() {
         let lp = tgt.log_density_grad(z, &mut g);
         Some((lp, g))
     });
-    let transport = opt.unwrap_or_else(|| panic!("D=100 CondGaussian fit failed: {diag:?}"));
+    let transport = opt.unwrap_or_else(|| panic!("D={d} CondGaussian fit failed: {diag:?}"));
     let mut rng = Substream::new(5102, PhaseDomain::Pilot, 0, 0);
     let mut u = normals(&mut rng, d);
     u[0] = 0.2 * transport.bound_t();
@@ -681,7 +686,7 @@ fn cond_gaussian_high_dim_above_stack_cap_fd_and_roundtrip_exact() {
     for j in 0..d {
         assert!(
             (u_rt[j] - u[j]).abs() < 1e-8 * (1.0 + u[j].abs()),
-            "D=100 roundtrip j={j}: {} vs {}",
+            "D={d} roundtrip j={j}: {} vs {}",
             u_rt[j],
             u[j]
         );
@@ -697,7 +702,7 @@ fn cond_gaussian_high_dim_above_stack_cap_fd_and_roundtrip_exact() {
         -0.025 * dot(&xp, &xp) + ldp
     };
     let h = 1e-4;
-    for j in [0, 1, 33, 64, 65, 99] {
+    for j in [0, 1, 33, 64, 65, d - 1] {
         let fd_step = |step: f64| {
             let mut up = u.clone();
             let mut um = u.clone();
@@ -709,7 +714,7 @@ fn cond_gaussian_high_dim_above_stack_cap_fd_and_roundtrip_exact() {
         let rel = (gu[j] - num).abs() / (1.0 + num.abs());
         assert!(
             rel < 1e-9,
-            "D=100 CondGaussian FD j={j}: got={} vs num={num} (rel={rel:.3e})",
+            "D={d} CondGaussian FD j={j}: got={} vs num={num} (rel={rel:.3e})",
             gu[j]
         );
     }
@@ -717,8 +722,13 @@ fn cond_gaussian_high_dim_above_stack_cap_fd_and_roundtrip_exact() {
 
 #[test]
 fn multi_driver_cgtt_high_dim_fd_parity_and_reentrant_scratch() {
-    // Exercises `m > 64` (D=100, r=3 -> m=97; and D=200, r=2 -> m=198) + nested CgttTarget!
-    for &(d, r) in &[(100_usize, 3_usize), (200_usize, 2_usize)] {
+    // Exercises `m > 64` (D=100, D=200 in release; D=70 in debug -> m=67 > 64) + nested CgttTarget!
+    let cases: &[(usize, usize)] = if RELEASE {
+        &[(100, 3), (200, 2)]
+    } else {
+        &[(70, 3)]
+    };
+    for &(d, r) in cases {
         let map = build_cgtt(d, r, 6000 + d as u64);
         let mut rng = Substream::new(6100 + d as u64, PhaseDomain::Pilot, 0, 0);
         let x: Vec<f64> = normals(&mut rng, d).into_iter().map(|v| 0.25 * v).collect();
@@ -785,7 +795,7 @@ fn multi_driver_cgtt_high_dim_fd_parity_and_reentrant_scratch() {
 
         // Nested `CgttTarget` wrapping another `CgttTarget`: verifies take/return scratch never
         // panics on re-entrancy!
-        if d == 100 {
+        if d <= 100 {
             let outer_map = build_cgtt(d, 2, 6999);
             let nested = CgttTarget::new(&pulled, &outer_map).expect("dims");
             let mut g_nested = vec![0.0; d];
@@ -797,33 +807,34 @@ fn multi_driver_cgtt_high_dim_fd_parity_and_reentrant_scratch() {
 
 #[test]
 fn subspace_funnel_detects_rotated_funnel_rejects_student_t_and_caps_16_chains() {
-    // 1. Genuine rotated funnel at D=50 is detected and undone cleanly.
-    let d = 50;
+    // 1. Genuine rotated funnel is detected and undone cleanly (D=50 in release, D=18 in debug).
+    let d = if RELEASE { 50 } else { 18 };
+    let n_per = if RELEASE { 200 } else { 100 };
     let tgt = RotatedFunnelTarget::new(d, 7001);
-    let chains = tgt.sample_chains(4, 200, 7002);
+    let chains = tgt.sample_chains(4, n_per, 7002);
     let views: Vec<_> = chains
         .iter()
         .map(|(p, g)| (p.as_slice(), g.as_slice()))
         .collect();
     let found = SubspaceFunnel::fit_with_deadline(&views, None);
-    assert_eq!(found.len(), 1, "rotated funnel D=50 must be detected");
+    assert_eq!(found.len(), 1, "rotated funnel D={d} must be detected");
     assert_eq!(found[0].n_children(), d - 1);
 
-    // 2. Non-funnel StudentT(5) and Gaussian at D=50 are strictly rejected.
-    let st_chains = sample_student_t_chains(d, 5, 4, 200, 7003);
+    // 2. Non-funnel StudentT(5) and Gaussian are strictly rejected.
+    let st_chains = sample_student_t_chains(d, 5, 4, n_per, 7003);
     let st_views: Vec<_> = st_chains
         .iter()
         .map(|(p, g)| (p.as_slice(), g.as_slice()))
         .collect();
     assert!(
         SubspaceFunnel::fit_with_deadline(&st_views, None).is_empty(),
-        "StudentT(5) D=50 must be rejected"
+        "StudentT(5) D={d} must be rejected"
     );
 
     let mut rng = Substream::new(7004, PhaseDomain::Pilot, 0, 0);
     let gauss_chains: Vec<Chain> = (0..4)
         .map(|_| {
-            (0..200)
+            (0..n_per)
                 .map(|_| {
                     let x = normals(&mut rng, d);
                     let g: Vec<f64> = x.iter().map(|v| -v).collect();
@@ -838,18 +849,23 @@ fn subspace_funnel_detects_rotated_funnel_rejects_student_t_and_caps_16_chains()
         .collect();
     assert!(
         SubspaceFunnel::fit_with_deadline(&g_views, None).is_empty(),
-        "Gaussian D=50 must be rejected"
+        "Gaussian D={d} must be rejected"
     );
 
-    // 3. Oversized 16 chains x 240 draws = 3840 draws stays fast & deterministic!
-    let mc_chains = tgt.sample_chains(16, 240, 7005);
+    // 3. Oversized 16 chains (3,840 draws in release, 1,920 > 640 in debug) stays fast & deterministic!
+    let mc_per = if RELEASE { 240 } else { 120 };
+    let mc_chains = tgt.sample_chains(16, mc_per, 7005);
     let mc_views: Vec<_> = mc_chains
         .iter()
         .map(|(p, g)| (p.as_slice(), g.as_slice()))
         .collect();
     let f1 = SubspaceFunnel::fit_with_deadline(&mc_views, None);
     let f2 = SubspaceFunnel::fit_with_deadline(&mc_views, None);
-    assert_eq!(f1.len(), 1, "16-chain rotated funnel D=50 must be detected");
+    assert_eq!(
+        f1.len(),
+        1,
+        "16-chain rotated funnel D={d} must be detected"
+    );
     assert_eq!(f1[0].n_children(), d - 1);
     assert_eq!(
         f1, f2,
