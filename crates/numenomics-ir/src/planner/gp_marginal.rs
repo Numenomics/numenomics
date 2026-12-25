@@ -52,6 +52,21 @@ impl GpKernel {
         }
     }
 
+    /// Evaluate `k(sqrt(r2); alpha, ell)` from squared Euclidean distance `r2 >= 0`
+    /// (avoids `sqrt` for [`Self::SquaredExponential`]).
+    #[must_use]
+    pub fn eval_sq_f64(self, r2: f64, alpha: f64, ell: f64) -> f64 {
+        let a2 = alpha * alpha;
+        match self {
+            Self::SquaredExponential => a2 * (-0.5 * r2 / (ell * ell)).exp(),
+            Self::Matern12 => a2 * (-r2.sqrt() / ell).exp(),
+            Self::Matern32 => {
+                let u = SQRT_3 * r2.sqrt() / ell;
+                a2 * (1.0 + u) * (-u).exp()
+            }
+        }
+    }
+
     /// Evaluate `(k, dk/dalpha, dk/dell)` for Euclidean distance `r >= 0`.
     #[must_use]
     pub fn eval_grad_f64(self, r: f64, alpha: f64, ell: f64) -> (f64, f64, f64) {
@@ -130,6 +145,10 @@ pub struct GpMarginalModel {
     pub y: Vec<f64>,
     /// Kernel family.
     pub kernel: GpKernel,
+    /// Cached row-major `n * n` pairwise squared Euclidean distances (recomputed lazily
+    /// if deserialized without it).
+    #[serde(skip)]
+    dist_sq: Vec<f64>,
 }
 
 impl GpMarginalModel {
@@ -150,24 +169,43 @@ impl GpMarginalModel {
                 actual: xs.len(),
             });
         }
+        let mut dist_sq = vec![0.0; n * n];
+        for i in 0..n {
+            let a = &xs[i * input_dim..(i + 1) * input_dim];
+            for j in 0..i {
+                let b = &xs[j * input_dim..(j + 1) * input_dim];
+                let mut s2 = 0.0;
+                for (&ai, &bi) in a.iter().zip(b) {
+                    let d = ai - bi;
+                    s2 += d * d;
+                }
+                dist_sq[i * n + j] = s2;
+                dist_sq[j * n + i] = s2;
+            }
+        }
         Ok(Self {
             xs,
             n,
             input_dim,
             y,
             kernel,
+            dist_sq,
         })
     }
 
-    fn dist(&self, i: usize, j: usize) -> f64 {
+    #[inline]
+    fn pair_dist_sq(&self, i: usize, j: usize) -> f64 {
+        if self.dist_sq.len() == self.n * self.n {
+            return self.dist_sq[i * self.n + j];
+        }
         let a = &self.xs[i * self.input_dim..(i + 1) * self.input_dim];
         let b = &self.xs[j * self.input_dim..(j + 1) * self.input_dim];
         let mut s2 = 0.0;
-        for (ai, bi) in a.iter().zip(b) {
+        for (&ai, &bi) in a.iter().zip(b) {
             let d = ai - bi;
             s2 += d * d;
         }
-        s2.sqrt()
+        s2
     }
 
     fn residual(&self, mean: Option<&[f64]>) -> IrResult<Vec<f64>> {
@@ -185,17 +223,53 @@ impl GpMarginalModel {
         }
     }
 
+    fn build_kernel_mat(&self, alpha: f64, ell: f64) -> Vec<f64> {
+        let n = self.n;
+        let mut k_mat = vec![0.0; n * n];
+        let a2 = alpha * alpha;
+        let has_cache = self.dist_sq.len() == n * n;
+        match self.kernel {
+            GpKernel::SquaredExponential => {
+                let neg_inv_2ell2 = -0.5 / (ell * ell);
+                for i in 0..n {
+                    k_mat[i * n + i] = a2;
+                    for j in 0..i {
+                        let r2 = if has_cache {
+                            self.dist_sq[i * n + j]
+                        } else {
+                            self.pair_dist_sq(i, j)
+                        };
+                        let k = a2 * (r2 * neg_inv_2ell2).exp();
+                        k_mat[i * n + j] = k;
+                        k_mat[j * n + i] = k;
+                    }
+                }
+            }
+            GpKernel::Matern12 | GpKernel::Matern32 => {
+                for i in 0..n {
+                    k_mat[i * n + i] = a2;
+                    for j in 0..i {
+                        let r2 = if has_cache {
+                            self.dist_sq[i * n + j]
+                        } else {
+                            self.pair_dist_sq(i, j)
+                        };
+                        let k = self.kernel.eval_sq_f64(r2, alpha, ell);
+                        k_mat[i * n + j] = k;
+                        k_mat[j * n + i] = k;
+                    }
+                }
+            }
+        }
+        k_mat
+    }
+
     fn build_cov(&self, alpha: f64, ell: f64, sigma: f64) -> Vec<f64> {
         let n = self.n;
-        let mut c = vec![0.0; n * n];
+        let mut c = self.build_kernel_mat(alpha, ell);
         let s2 = sigma * sigma;
         for i in 0..n {
-            c[i * n + i] = alpha * alpha + s2;
-            for j in 0..i {
-                let k = self.kernel.eval_f64(self.dist(i, j), alpha, ell);
-                c[i * n + j] = k;
-                c[j * n + i] = k;
-            }
+            c[i * n + i] += s2;
         }
         c
     }
@@ -238,7 +312,12 @@ impl GpMarginalModel {
         validate_hyperparams(alpha, ell, sigma)?;
         let n = self.n;
         let mut v = self.residual(mean)?;
-        let mut l = self.build_cov(alpha, ell, sigma);
+        let k_mat = self.build_kernel_mat(alpha, ell);
+        let mut l = k_mat.clone();
+        let s2 = sigma * sigma;
+        for i in 0..n {
+            l[i * n + i] += s2;
+        }
         linalg::cholesky_f64(&mut l, n)?;
         linalg::solve_lower(&l, n, &mut v);
         let quad: f64 = v.iter().map(|&x| x * x).sum();
@@ -253,23 +332,51 @@ impl GpMarginalModel {
         let mut c_inv = vec![0.0; n * n];
         linalg::chol_inverse_sym(&l, n, &mut c_inv);
 
-        let mut d_alpha = 0.0;
-        let mut d_ell = 0.0;
+        // Reuse `K` and cached `dist_sq` to avoid recomputing kernel exponentials.
+        let mut d_alpha_sum = 0.0;
+        let mut d_ell_sum = 0.0;
         let mut tr_c_inv = 0.0;
         let mut beta_sq = 0.0;
+        let a2 = alpha * alpha;
+        let has_cache = self.dist_sq.len() == n * n;
         for i in 0..n {
-            tr_c_inv += c_inv[i * n + i];
-            beta_sq += beta[i] * beta[i];
-            let adj_ii = 0.5 * (beta[i] * beta[i] - c_inv[i * n + i]);
-            let (_, dk_da, _) = self.kernel.eval_grad_f64(0.0, alpha, ell);
-            d_alpha += adj_ii * dk_da;
+            let bi = beta[i];
+            let cii = c_inv[i * n + i];
+            tr_c_inv += cii;
+            beta_sq += bi * bi;
+            d_alpha_sum += 0.5 * (bi * bi - cii) * a2;
+            let k_row = &k_mat[i * n..(i + 1) * n];
+            let cinv_row = &c_inv[i * n..(i + 1) * n];
             for j in 0..i {
-                let adj_ij = beta[i] * beta[j] - c_inv[i * n + j];
-                let (_, dk_da, dk_dl) = self.kernel.eval_grad_f64(self.dist(i, j), alpha, ell);
-                d_alpha += adj_ij * dk_da;
-                d_ell += adj_ij * dk_dl;
+                let adj_ij = bi * beta[j] - cinv_row[j];
+                let k_ij = k_row[j];
+                d_alpha_sum += adj_ij * k_ij;
+                let r2 = if has_cache {
+                    self.dist_sq[i * n + j]
+                } else {
+                    self.pair_dist_sq(i, j)
+                };
+                match self.kernel {
+                    GpKernel::SquaredExponential => {
+                        d_ell_sum += adj_ij * k_ij * r2;
+                    }
+                    GpKernel::Matern12 => {
+                        d_ell_sum += adj_ij * k_ij * r2.sqrt();
+                    }
+                    GpKernel::Matern32 => {
+                        let r = r2.sqrt();
+                        let u = SQRT_3 * r / ell;
+                        d_ell_sum += adj_ij * k_ij * (r2 / (1.0 + u));
+                    }
+                }
             }
         }
+        let d_alpha = (2.0 / alpha) * d_alpha_sum;
+        let d_ell = match self.kernel {
+            GpKernel::SquaredExponential => d_ell_sum / (ell * ell * ell),
+            GpKernel::Matern12 => d_ell_sum / (ell * ell),
+            GpKernel::Matern32 => 3.0 * d_ell_sum / (ell * ell * ell),
+        };
         let d_sigma = sigma * (beta_sq - tr_c_inv);
 
         Ok(GpMarginalGrad {
@@ -283,6 +390,12 @@ impl GpMarginalModel {
 
     /// Exact conditional mean and covariance `(mu_{f|y}, Sigma_{f|y})` of `f | y, theta`.
     ///
+    /// Uses the exact identities `mu_{f|y} = y - sigma^2 beta` and
+    /// `Sigma_{f|y} = sigma^2 I - sigma^4 C^{-1}` when `sigma <= 4 * alpha` (losing at most
+    /// ~4 bits relative to `alpha^2`), and falls back to the unconditionally PSD Cholesky
+    /// TRSM/SYRK factorization `V = L^{-1} K`, `Sigma_{f|y} = K - V^T V` in high-noise
+    /// regimes (`sigma > 4 * alpha`) to prevent catastrophic cancellation.
+    ///
     /// # Errors
     /// Returns [`IrError`] if hyperparameters are non-positive or Cholesky fails.
     pub fn conditional(
@@ -295,56 +408,110 @@ impl GpMarginalModel {
         validate_hyperparams(alpha, ell, sigma)?;
         let n = self.n;
         let r = self.residual(mean)?;
-        let mut l = self.build_cov(alpha, ell, sigma);
+        let s2 = sigma * sigma;
+
+        if sigma <= 4.0 * alpha {
+            let mut l = self.build_cov(alpha, ell, sigma);
+            linalg::cholesky_f64(&mut l, n)?;
+
+            let mut beta = r.clone();
+            linalg::solve_lower(&l, n, &mut beta);
+            linalg::solve_upper_t(&l, n, &mut beta);
+
+            let cond_mean: Vec<f64> = match mean {
+                Some(m) => (0..n).map(|i| m[i] + (r[i] - s2 * beta[i])).collect(),
+                None => (0..n).map(|i| self.y[i] - s2 * beta[i]).collect(),
+            };
+
+            let mut c_inv = vec![0.0; n * n];
+            linalg::chol_inverse_sym(&l, n, &mut c_inv);
+
+            let s4 = s2 * s2;
+            let mut cond_cov = vec![0.0; n * n];
+            for i in 0..n {
+                cond_cov[i * n + i] = s2 - s4 * c_inv[i * n + i];
+                for j in 0..i {
+                    let v = -s4 * c_inv[i * n + j];
+                    cond_cov[i * n + j] = v;
+                    cond_cov[j * n + i] = v;
+                }
+            }
+            return Ok((cond_mean, cond_cov));
+        }
+
+        // High-noise regime (`sigma > 4 * alpha`): avoid cancellation in `sigma^2 I - sigma^4 C^{-1}`
+        // via exact `mu = m + K beta` and `Sigma = K - V^T V` where `L V = K`.
+        let k_mat = self.build_kernel_mat(alpha, ell);
+        let mut l = k_mat.clone();
+        for i in 0..n {
+            l[i * n + i] += s2;
+        }
         linalg::cholesky_f64(&mut l, n)?;
 
         let mut beta = r;
         linalg::solve_lower(&l, n, &mut beta);
         linalg::solve_upper_t(&l, n, &mut beta);
 
-        let mut c_inv = vec![0.0; n * n];
-        linalg::chol_inverse_sym(&l, n, &mut c_inv);
-
-        let mut k_mat = vec![0.0; n * n];
-        for i in 0..n {
-            k_mat[i * n + i] = alpha * alpha;
-            for j in 0..i {
-                let k = self.kernel.eval_f64(self.dist(i, j), alpha, ell);
-                k_mat[i * n + j] = k;
-                k_mat[j * n + i] = k;
-            }
-        }
-
         let mut cond_mean = vec![0.0; n];
         for i in 0..n {
+            let k_row = &k_mat[i * n..(i + 1) * n];
             let mut s = mean.map_or(0.0, |m| m[i]);
-            for j in 0..n {
-                s += k_mat[i * n + j] * beta[j];
+            for (&kij, &bj) in k_row.iter().zip(&beta) {
+                s += kij * bj;
             }
             cond_mean[i] = s;
         }
 
-        // Sigma_{f|y} = K - K C^{-1} K. Compute M = C^{-1} K, then K - K^T M.
-        let mut c_inv_k = vec![0.0; n * n];
-        for i in 0..n {
-            for j in 0..n {
-                let mut s = 0.0;
-                for m in 0..n {
-                    s += c_inv[i * n + m] * k_mat[m * n + j];
+        let mut cond_cov = k_mat;
+        #[cfg(feature = "faer")]
+        {
+            use faer::linalg::matmul::triangular::{BlockStructure, matmul as tri_matmul};
+            use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
+            use faer::{Accum, MatMut, MatRef, Par};
+
+            let mut v_mat = cond_cov.clone();
+            solve_lower_triangular_in_place(
+                MatRef::from_row_major_slice(&l, n, n),
+                MatMut::from_row_major_slice_mut(&mut v_mat, n, n),
+                Par::Seq,
+            );
+            let v_ref = MatRef::from_row_major_slice(&v_mat, n, n);
+            tri_matmul(
+                MatMut::from_row_major_slice_mut(&mut cond_cov, n, n),
+                BlockStructure::TriangularLower,
+                Accum::Add,
+                v_ref.transpose(),
+                BlockStructure::Rectangular,
+                v_ref,
+                BlockStructure::Rectangular,
+                -1.0,
+                Par::Seq,
+            );
+            for i in 0..n {
+                for j in 0..i {
+                    cond_cov[j * n + i] = cond_cov[i * n + j];
                 }
-                c_inv_k[i * n + j] = s;
             }
         }
-        let mut cond_cov = vec![0.0; n * n];
-        for i in 0..n {
-            for j in 0..=i {
-                let mut kc_inv_k = 0.0;
-                for m in 0..n {
-                    kc_inv_k += k_mat[i * n + m] * c_inv_k[m * n + j];
+        #[cfg(not(feature = "faer"))]
+        {
+            // Store V^T row-major: row `j` holds `L^{-1} K_{:, j}` (equal to `L^{-1} K_{j, :}`).
+            let mut vt = cond_cov.clone();
+            for j in 0..n {
+                linalg::solve_lower(&l, n, &mut vt[j * n..(j + 1) * n]);
+            }
+            for i in 0..n {
+                let vi = &vt[i * n..(i + 1) * n];
+                for j in 0..=i {
+                    let vj = &vt[j * n..(j + 1) * n];
+                    let mut dot = 0.0;
+                    for (&a, &b) in vi.iter().zip(vj) {
+                        dot += a * b;
+                    }
+                    let val = cond_cov[i * n + j] - dot;
+                    cond_cov[i * n + j] = val;
+                    cond_cov[j * n + i] = val;
                 }
-                let v = k_mat[i * n + j] - kc_inv_k;
-                cond_cov[i * n + j] = v;
-                cond_cov[j * n + i] = v;
             }
         }
         Ok((cond_mean, cond_cov))
@@ -367,25 +534,23 @@ impl GpMarginalModel {
         let _ = self.residual(mean)?;
         let n = self.n;
 
-        let mut k_mat = vec![0.0; n * n];
+        let k_mat = self.build_kernel_mat(alpha, ell);
+        let mut l_c = k_mat.clone();
+        let s2 = sigma * sigma;
         for i in 0..n {
-            k_mat[i * n + i] = alpha * alpha;
-            for j in 0..i {
-                let k = self.kernel.eval_f64(self.dist(i, j), alpha, ell);
-                k_mat[i * n + j] = k;
-                k_mat[j * n + i] = k;
-            }
+            l_c[i * n + i] += s2;
         }
-
-        let mut l_c = self.build_cov(alpha, ell, sigma);
         linalg::cholesky_f64(&mut l_c, n)?;
 
-        // Deduplicate exact coincident inputs (dist == 0) before pivoted Cholesky so duplicate
+        // Deduplicate exact coincident inputs (dist_sq == 0) before pivoted Cholesky so duplicate
         // rows never enter factorization and remain bitwise identical throughout sampling.
         let mut unique_idx: Vec<usize> = Vec::with_capacity(n);
         let mut rep: Vec<usize> = Vec::with_capacity(n);
         for i in 0..n {
-            if let Some(u) = unique_idx.iter().position(|&j| self.dist(i, j) == 0.0) {
+            if let Some(u) = unique_idx
+                .iter()
+                .position(|&j| self.pair_dist_sq(i, j) == 0.0)
+            {
                 rep.push(u);
             } else {
                 rep.push(unique_idx.len());
