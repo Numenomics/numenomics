@@ -145,6 +145,14 @@ pub struct V06RunConfig {
     pub seed: u64,
     /// Run chains and scouts on Rayon workers (bit-identical to serial order).
     pub parallel_chains: bool,
+    /// Run chains and scouts on Rayon workers once a lifted pure-Rust [`CompiledDensity`]
+    /// certifies against `target`, even when `parallel_chains` is `false` (for example,
+    /// non-`STAN_THREADS` BridgeStan `.so` oracles serialized by `ProcessGlobalLock`).
+    ///
+    /// Defaults to `false` to preserve strict serial execution for callers passing
+    /// `parallel_chains: false, ..Default::default()`. Certification, post-sampling audit,
+    /// and any black-box fallback always keep `parallel_chains` unchanged.
+    pub parallel_chains_when_compiled: bool,
     /// Output contract (`IndependentBatch` default).
     pub output_contract: OutputContract,
     /// Look for funnels in the warmup draws and sample in coordinates that flatten them
@@ -188,6 +196,7 @@ impl Default for V06RunConfig {
             warmup_frac: 0.30,
             seed: 0,
             parallel_chains: true,
+            parallel_chains_when_compiled: false,
             output_contract: OutputContract::IndependentBatch,
             enable_funnel: true,
             allow_dense_metric: true,
@@ -201,6 +210,20 @@ impl Default for V06RunConfig {
             enable_compiled_density: true,
             enable_symmetry: true,
             trace: None,
+        }
+    }
+}
+
+impl V06RunConfig {
+    /// Effective parallel-chain flag given whether a pure-Rust `CompiledTarget` is active.
+    ///
+    /// Formalized in `pudding` (`Cascade.Bridges.CompiledParallelAffinity.v06SamplingParallel`).
+    #[must_use]
+    pub const fn effective_parallel_chains(&self, compiled_certified: bool) -> bool {
+        if compiled_certified {
+            self.parallel_chains || self.parallel_chains_when_compiled
+        } else {
+            self.parallel_chains
         }
     }
 }
@@ -2254,7 +2277,8 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
 
     let mut discarded = None;
     let rejected = match remaining_cfg(prior_check_evals.saturating_add(reserve)) {
-        Some(checked_cfg) => {
+        Some(mut checked_cfg) => {
+            checked_cfg.parallel_chains = cfg.effective_parallel_chains(true);
             let mut out =
                 run_on_target(&compiled, model_graph, &checked_cfg, clock, peeled_compiled);
             // Without draws there is nothing to audit or release.

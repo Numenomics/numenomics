@@ -1575,6 +1575,43 @@ fn env_bool_override(name: &str, default: bool) -> bool {
     }
 }
 
+/// Execution-affinity parallel-chain policy for `numenomics-worker --bridgestan-so`.
+///
+/// Mirrors `Cascade.Bridges.CompiledParallelAffinity` in `pudding`:
+/// - Serializes black-box calls whenever the oracle is not thread-safe (`!thread_safe`),
+/// - Unlocks parallel chains once pure-Rust `CompiledDensity` certifies unless the user
+///   forbade parallelism (`--threads 0|1`, `parallel_chains: false`) or disabled the
+///   `NUMENOMICS_V06_PARALLEL_COMPILED` kill switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParallelChainPolicy {
+    parallel_chains: bool,
+    parallel_chains_when_compiled: bool,
+}
+
+impl ParallelChainPolicy {
+    const fn resolve(
+        threads: Option<usize>,
+        cfg_parallel_chains: Option<bool>,
+        thread_safe: bool,
+        allow_compiled_parallel: bool,
+    ) -> Self {
+        let threads_allow = !matches!(threads, Some(0 | 1));
+        let cfg_allows = !matches!(cfg_parallel_chains, Some(false));
+        let user_allows_parallel = threads_allow && cfg_allows;
+        Self {
+            parallel_chains: user_allows_parallel && thread_safe,
+            parallel_chains_when_compiled: user_allows_parallel
+                && !thread_safe
+                && allow_compiled_parallel,
+        }
+    }
+
+    const fn needs_v06_pool(self, enable_compiled_density: bool, has_model_graph: bool) -> bool {
+        self.parallel_chains
+            || (self.parallel_chains_when_compiled && enable_compiled_density && has_model_graph)
+    }
+}
+
 fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let so = args
         .bridgestan_so
@@ -1599,12 +1636,14 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let oracle = BridgeStanOracle::open(bs_cfg).map_err(|e| io::Error::other(e.to_string()))?;
     let desc = oracle.descriptor();
     let thread_safe = desc.affinity == ExecutionAffinity::ConcurrentWorkers;
-    let parallel_chains = match args.threads {
-        Some(1) => false,
-        Some(k) if k > 1 => thread_safe,
-        Some(_) => false,
-        None => thread_safe,
-    };
+    let allow_compiled_parallel = env_bool_override("NUMENOMICS_V06_PARALLEL_COMPILED", true);
+    let par_policy = ParallelChainPolicy::resolve(
+        args.threads,
+        cfg_file.parallel_chains,
+        thread_safe,
+        allow_compiled_parallel,
+    );
+    let parallel_chains = par_policy.parallel_chains;
 
     let cascade_cfg = CascadeRunConfig {
         max_evals: effective_cascade_max_evals(max_evals),
@@ -1658,6 +1697,7 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             warmup_frac: cfg_file.warmup_frac.unwrap_or(0.30),
             seed,
             parallel_chains,
+            parallel_chains_when_compiled: par_policy.parallel_chains_when_compiled,
             enable_whitebox_peel: env_bool_override(
                 "NUMENOMICS_V06_PEEL",
                 default_v06.enable_whitebox_peel,
@@ -1682,7 +1722,9 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             ),
             ..default_v06
         };
-        let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
+        let needs_pool =
+            par_policy.needs_v06_pool(v06_cfg.enable_compiled_density, model_graph.is_some());
+        let out = if needs_pool && matches!(args.threads, Some(k) if k > 1) {
             let k = args.threads.unwrap();
             let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
             pool.install(|| run_cascade_v06_with_model(&target, model_graph.as_ref(), &v06_cfg))
@@ -1766,5 +1808,56 @@ fn main() {
     if let Err(e) = res {
         eprintln!("numenomics-worker: {e}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ParallelChainPolicy;
+
+    #[test]
+    fn parallel_policy_matches_affinity_and_gates() {
+        // Non-threaded oracle, default threads (None), kill switch enabled -> parallel when compiled.
+        let p = ParallelChainPolicy::resolve(None, None, false, true);
+        assert!(!p.parallel_chains);
+        assert!(p.parallel_chains_when_compiled);
+        assert!(p.needs_v06_pool(true, true));
+        assert!(!p.needs_v06_pool(true, false));
+        assert!(!p.needs_v06_pool(false, true));
+
+        // Explicit --threads 4 on non-threaded oracle -> parallel when compiled.
+        let p4 = ParallelChainPolicy::resolve(Some(4), None, false, true);
+        assert!(!p4.parallel_chains);
+        assert!(p4.parallel_chains_when_compiled);
+        assert!(p4.needs_v06_pool(true, true));
+
+        // --threads 1 or --threads 0 forbids parallelism unconditionally.
+        for t in [Some(0), Some(1)] {
+            for ts in [false, true] {
+                let pt = ParallelChainPolicy::resolve(t, None, ts, true);
+                assert!(!pt.parallel_chains);
+                assert!(!pt.parallel_chains_when_compiled);
+                assert!(!pt.needs_v06_pool(true, true));
+            }
+        }
+
+        // Config `parallel_chains: Some(false)` forbids parallelism unconditionally.
+        for ts in [false, true] {
+            let pc = ParallelChainPolicy::resolve(Some(4), Some(false), ts, true);
+            assert!(!pc.parallel_chains);
+            assert!(!pc.parallel_chains_when_compiled);
+            assert!(!pc.needs_v06_pool(true, true));
+        }
+
+        // Kill switch `NUMENOMICS_V06_PARALLEL_COMPILED=0` disables compiled parallelism only.
+        let pk_nonthread = ParallelChainPolicy::resolve(Some(4), None, false, false);
+        assert!(!pk_nonthread.parallel_chains);
+        assert!(!pk_nonthread.parallel_chains_when_compiled);
+        assert!(!pk_nonthread.needs_v06_pool(true, true));
+
+        let pk_thread = ParallelChainPolicy::resolve(Some(4), None, true, false);
+        assert!(pk_thread.parallel_chains);
+        assert!(!pk_thread.parallel_chains_when_compiled);
+        assert!(pk_thread.needs_v06_pool(false, false));
     }
 }
