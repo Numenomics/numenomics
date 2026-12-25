@@ -35,65 +35,259 @@ fn assignments(cards: &[usize]) -> usize {
     cards.iter().product()
 }
 
-/// Decode a row-major index into per-variable values.
-fn decode(mut idx: usize, cards: &[usize], out: &mut [usize]) {
-    for k in (0..cards.len()).rev() {
-        out[k] = idx % cards[k];
-        idx /= cards[k];
-    }
-}
-
 fn encode(vals: &[usize], cards: &[usize]) -> usize {
     vals.iter().zip(cards).fold(0, |acc, (&v, &c)| acc * c + v)
 }
 
 impl<T: Real> Potential<T> {
     fn product(pots: &[&Self], all_cards: &[usize]) -> Self {
+        if pots.is_empty() {
+            return Self {
+                vars: Vec::new(),
+                cards: Vec::new(),
+                vals: vec![T::cst(0.0)],
+            };
+        }
         let mut vars: Vec<usize> = pots.iter().flat_map(|p| p.vars.iter().copied()).collect();
         vars.sort_unstable();
         vars.dedup();
+        if pots.len() == 1 && pots[0].vars == vars {
+            return pots[0].clone();
+        }
         let cards: Vec<usize> = vars.iter().map(|&v| all_cards[v]).collect();
         let n = assignments(&cards);
-        let mut vals = Vec::with_capacity(n);
-        let mut a = vec![0usize; vars.len()];
-        for idx in 0..n {
-            decode(idx, &cards, &mut a);
-            let mut s = T::cst(0.0);
-            for p in pots {
-                let sub: Vec<usize> = p
-                    .vars
-                    .iter()
-                    .map(|v| a[vars.binary_search(v).unwrap_or(0)])
-                    .collect();
-                s = s + p.vals[encode(&sub, &p.cards)].clone();
+        let mut vals = vec![T::cst(0.0); n];
+        if n == 0 {
+            return Self { vars, cards, vals };
+        }
+        let n_dims = vars.len();
+        let mut a_stack = [0usize; 8];
+        let mut s_stack = [0usize; 8];
+        let mut a_heap = Vec::new();
+        let mut s_heap = Vec::new();
+        let (a, strides): (&mut [usize], &mut [usize]) = if n_dims <= 8 {
+            (&mut a_stack[..n_dims], &mut s_stack[..n_dims])
+        } else {
+            a_heap.resize(n_dims, 0);
+            s_heap.resize(n_dims, 0);
+            (&mut a_heap, &mut s_heap)
+        };
+        for (pi, p) in pots.iter().enumerate() {
+            if p.vars.is_empty() {
+                let c = &p.vals[0];
+                if pi == 0 {
+                    vals.fill(c.clone());
+                } else {
+                    for out in &mut vals {
+                        *out = out.clone() + c.clone();
+                    }
+                }
+                continue;
             }
-            vals.push(s);
+            if p.vars == vars {
+                if pi == 0 {
+                    vals.clone_from_slice(&p.vals);
+                } else {
+                    for (out, v) in vals.iter_mut().zip(&p.vals) {
+                        *out = out.clone() + v.clone();
+                    }
+                }
+                continue;
+            }
+            // Fast broadcast path for a unary potential into a 2-variable clique (chains/trees).
+            if n_dims == 2 && p.vars.len() == 1 {
+                let (c0, c1) = (cards[0], cards[1]);
+                if p.vars[0] == vars[0] {
+                    for i in 0..c0 {
+                        let pv = &p.vals[i];
+                        let row = &mut vals[i * c1..(i + 1) * c1];
+                        if pi == 0 {
+                            row.fill(pv.clone());
+                        } else {
+                            for out in row {
+                                *out = out.clone() + pv.clone();
+                            }
+                        }
+                    }
+                    continue;
+                } else if p.vars[0] == vars[1] {
+                    for i in 0..c0 {
+                        let row = &mut vals[i * c1..(i + 1) * c1];
+                        if pi == 0 {
+                            row.clone_from_slice(&p.vals);
+                        } else {
+                            for (out, pv) in row.iter_mut().zip(&p.vals) {
+                                *out = out.clone() + pv.clone();
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Precompute per-joint-variable strides into `p.vals` once (zero inner binary_search
+            // or heap allocation).
+            strides.fill(0);
+            let mut s = 1usize;
+            for (&v, &c) in p.vars.iter().zip(&p.cards).rev() {
+                if let Ok(j) = vars.binary_search(&v) {
+                    strides[j] += s;
+                }
+                s *= c;
+            }
+            a.fill(0);
+            let mut p_idx = 0usize;
+            for out in &mut vals {
+                if pi == 0 {
+                    *out = p.vals[p_idx].clone();
+                } else {
+                    *out = out.clone() + p.vals[p_idx].clone();
+                }
+                for k in (0..n_dims).rev() {
+                    a[k] += 1;
+                    p_idx += strides[k];
+                    if a[k] < cards[k] {
+                        break;
+                    }
+                    p_idx -= a[k] * strides[k];
+                    a[k] = 0;
+                }
+            }
         }
         Self { vars, cards, vals }
     }
 
     fn sum_out(&self, x: usize) -> Self {
-        let pos = self.vars.iter().position(|&v| v == x).unwrap_or(0);
+        let Some(pos) = self.vars.iter().position(|&v| v == x) else {
+            return self.clone();
+        };
         let mut vars = self.vars.clone();
         vars.remove(pos);
         let mut cards = self.cards.clone();
         let kx = cards.remove(pos);
-        let n = assignments(&cards);
-        let mut vals = Vec::with_capacity(n);
-        let mut a = vec![0usize; vars.len()];
-        let mut full = vec![0usize; self.vars.len()];
-        for idx in 0..n {
-            decode(idx, &cards, &mut a);
-            let mut terms = Vec::with_capacity(kx);
-            for xv in 0..kx {
-                full[..pos].copy_from_slice(&a[..pos]);
-                full[pos] = xv;
-                full[pos + 1..].copy_from_slice(&a[pos..]);
-                terms.push(self.vals[encode(&full, &self.cards)].clone());
+        let outer = assignments(&self.cards[..pos]);
+        let inner = assignments(&self.cards[pos + 1..]);
+        let mut vals = Vec::with_capacity(outer * inner);
+        if inner == 1 {
+            for o in 0..outer {
+                let start = o * kx;
+                vals.push(T::logsumexp(&self.vals[start..start + kx]));
             }
-            vals.push(T::logsumexp(&terms));
+        } else {
+            let mut terms = Vec::with_capacity(kx);
+            for o in 0..outer {
+                let base = o * kx * inner;
+                for i in 0..inner {
+                    terms.clear();
+                    for xv in 0..kx {
+                        terms.push(self.vals[base + xv * inner + i].clone());
+                    }
+                    vals.push(T::logsumexp(&terms));
+                }
+            }
         }
         Self { vars, cards, vals }
+    }
+}
+
+impl Potential<f64> {
+    /// Marginalize `self` (assumed to have sorted `self.vars`) onto the intersection of
+    /// `self.vars` and sorted `target_vars` in a single stride-odometer sweep.
+    fn marginalize_to(&self, target_vars: &[usize], all_cards: &[usize]) -> Self {
+        let kept: Vec<usize> = self
+            .vars
+            .iter()
+            .copied()
+            .filter(|v| target_vars.binary_search(v).is_ok())
+            .collect();
+        if kept.len() == self.vars.len() {
+            return self.clone();
+        }
+        if kept.is_empty() {
+            return Self {
+                vars: Vec::new(),
+                cards: Vec::new(),
+                vals: vec![special::logsumexp(&self.vals)],
+            };
+        }
+        if self.vars.len() == kept.len() + 1 {
+            let drop_v = self
+                .vars
+                .iter()
+                .copied()
+                .find(|v| kept.binary_search(v).is_err())
+                .expect("exactly one dropped variable");
+            return self.sum_out(drop_v);
+        }
+        let cards: Vec<usize> = kept.iter().map(|&v| all_cards[v]).collect();
+        let n_out = assignments(&cards);
+        if n_out == 0 {
+            return Self {
+                vars: kept,
+                cards,
+                vals: Vec::new(),
+            };
+        }
+        // Compute row-major strides in the target table.
+        let mut out_strides = vec![1usize; kept.len()];
+        for k in (0..kept.len().saturating_sub(1)).rev() {
+            out_strides[k] = out_strides[k + 1] * cards[k + 1];
+        }
+        let t_strides: Vec<usize> = self
+            .vars
+            .iter()
+            .map(|v| kept.binary_search(v).map_or(0, |j| out_strides[j]))
+            .collect();
+
+        // Pass 1: NaN-propagating maximum per target bucket.
+        let mut maxes = vec![f64::NEG_INFINITY; n_out];
+        let mut a = vec![0usize; self.vars.len()];
+        let mut t_idx = 0usize;
+        for &val in &self.vals {
+            let m = &mut maxes[t_idx];
+            if val.is_nan() || val > *m {
+                *m = val;
+            }
+            for k in (0..self.vars.len()).rev() {
+                a[k] += 1;
+                t_idx += t_strides[k];
+                if a[k] < self.cards[k] {
+                    break;
+                }
+                t_idx -= a[k] * t_strides[k];
+                a[k] = 0;
+            }
+        }
+
+        // Pass 2: shifted sum of exponentials per target bucket.
+        let mut sums = vec![0.0_f64; n_out];
+        a.fill(0);
+        t_idx = 0;
+        for &val in &self.vals {
+            let m = maxes[t_idx];
+            if m.is_finite() {
+                sums[t_idx] += (val - m).exp();
+            }
+            for k in (0..self.vars.len()).rev() {
+                a[k] += 1;
+                t_idx += t_strides[k];
+                if a[k] < self.cards[k] {
+                    break;
+                }
+                t_idx -= a[k] * t_strides[k];
+                a[k] = 0;
+            }
+        }
+
+        let vals: Vec<f64> = maxes
+            .iter()
+            .zip(&sums)
+            .map(|(&m, &s)| if m.is_finite() { m + s.ln() } else { m })
+            .collect();
+        Self {
+            vars: kept,
+            cards,
+            vals,
+        }
     }
 }
 
@@ -208,8 +402,12 @@ pub fn sample_conditional(
         .collect())
 }
 
-/// Exact single-variable conditional marginals `P(x_k = v | rest)` (forward-backward by
-/// brute-force re-elimination with each variable eliminated last).
+/// Exact single-variable conditional marginals `P(x_k = v | rest)` via two-pass
+/// Shafer–Shenoy sum-product message passing over the elimination clique tree (generalized
+/// forward-backward; Lean `IrDiscreteAndJetIdentities.chainNormalizedMarginal_eq`).
+///
+/// Exact for arbitrary discrete factor graphs (chains, trees, cyclic/loopy graphs,
+/// disconnected components, and `-inf` hard constraints) without message division.
 ///
 /// # Errors
 /// Propagates tape errors.
@@ -217,51 +415,145 @@ pub fn conditional_marginals(
     spec: &DiscreteMarginalSpec,
     src: &dyn SlotSource<f64>,
 ) -> IrResult<Vec<Vec<f64>>> {
-    let total = eliminate(spec, src, None)?;
-    let mut out = Vec::with_capacity(spec.cards.len());
-    for x in 0..spec.cards.len() {
-        let mut probs = Vec::with_capacity(spec.cards[x]);
-        for v in 0..spec.cards[x] {
-            // Clamp x = v by adding a -inf indicator table.
-            let mut s2 = spec.clone();
-            s2.order.retain(|&y| y != x);
-            let mut pots: Vec<Potential<f64>> = s2
-                .tables
-                .iter()
-                .map(|t| table_potential(t, src))
-                .collect::<IrResult<_>>()?;
-            for p in &mut pots {
-                if let Some(pos) = p.vars.iter().position(|&y| y == x) {
-                    let mut a = vec![0usize; p.vars.len()];
-                    for idx in 0..p.vals.len() {
-                        decode(idx, &p.cards, &mut a);
-                        if a[pos] != v {
-                            p.vals[idx] = f64::NEG_INFINITY;
-                        }
-                    }
+    let n_vars = spec.cards.len();
+    if n_vars == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Validate/complete elimination order so every variable 0..n_vars has a unique position.
+    let mut seen = vec![false; n_vars];
+    let mut order = Vec::with_capacity(n_vars);
+    for &v in &spec.order {
+        if v < n_vars && !seen[v] {
+            seen[v] = true;
+            order.push(v);
+        }
+    }
+    for (v, &is_seen) in seen.iter().enumerate() {
+        if !is_seen {
+            order.push(v);
+        }
+    }
+    let mut elim_pos = vec![0usize; n_vars];
+    for (k, &v) in order.iter().enumerate() {
+        elim_pos[v] = k;
+    }
+
+    // Evaluate each factor table once and assign it to the earliest eliminated variable in its scope.
+    let mut buckets: Vec<Vec<Potential<f64>>> = vec![Vec::new(); n_vars];
+    let mut const_log_z = 0.0_f64;
+    for t in &spec.tables {
+        let p = table_potential(t, src)?;
+        if let Some(first_k) = p.vars.iter().map(|&v| elim_pos[v]).min() {
+            buckets[first_k].push(p);
+        } else {
+            const_log_z += p.vals[0];
+        }
+    }
+
+    // Upward pass (elimination order): build local potentials, clique joints, and upward messages.
+    let mut local_phi: Vec<Potential<f64>> = Vec::with_capacity(n_vars);
+    let mut joint: Vec<Potential<f64>> = Vec::with_capacity(n_vars);
+    let mut up: Vec<Potential<f64>> = Vec::with_capacity(n_vars);
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n_vars];
+    let mut root_log_z = 0.0_f64;
+
+    for k in 0..n_vars {
+        let x = order[k];
+        let bucket_refs: Vec<&Potential<f64>> = buckets[k].iter().collect();
+        let mut phi = Potential::product(&bucket_refs, &spec.cards);
+        if !phi.vars.contains(&x) && children[k].is_empty() {
+            // Variable with no table or incoming child message: uniform over its support.
+            let uniform = Potential {
+                vars: vec![x],
+                cards: vec![spec.cards[x]],
+                vals: vec![0.0_f64; spec.cards[x]],
+            };
+            phi = Potential::product(&[&phi, &uniform], &spec.cards);
+        }
+        let j = if children[k].is_empty() {
+            phi.clone()
+        } else {
+            let mut refs: Vec<&Potential<f64>> = Vec::with_capacity(1 + children[k].len());
+            refs.push(&phi);
+            for &c in &children[k] {
+                refs.push(&up[c]);
+            }
+            Potential::product(&refs, &spec.cards)
+        };
+        let msg = j.sum_out(x);
+        if let Some(parent_k) = msg.vars.iter().map(|&v| elim_pos[v]).min() {
+            children[parent_k].push(k);
+        } else {
+            root_log_z += msg.vals[0];
+        }
+        local_phi.push(phi);
+        joint.push(j);
+        up.push(msg);
+    }
+
+    let total_log_z = const_log_z + root_log_z;
+
+    // Downward pass (reverse elimination order): propagate downward messages without division
+    // (Shafer–Shenoy prefix/suffix exclusion) and read each variable's exact marginal.
+    let mut down: Vec<Option<Potential<f64>>> = vec![None; n_vars];
+    let mut out: Vec<Vec<f64>> = vec![Vec::new(); n_vars];
+
+    for k in (0..n_vars).rev() {
+        let x = order[k];
+        let log_m = if let Some(d) = &down[k] {
+            let belief = Potential::product(&[&joint[k], d], &spec.cards);
+            belief.marginalize_to(&[x], &spec.cards)
+        } else {
+            joint[k].marginalize_to(&[x], &spec.cards)
+        };
+        if total_log_z.is_finite() {
+            let lse = special::logsumexp(&log_m.vals);
+            out[x] = log_m.vals.iter().map(|&v| (v - lse).exp()).collect();
+        } else {
+            out[x] = vec![f64::NAN; spec.cards[x]];
+        }
+
+        let ch = &children[k];
+        if ch.is_empty() {
+            continue;
+        }
+        let base_k = if let Some(d) = &down[k] {
+            Potential::product(&[&local_phi[k], d], &spec.cards)
+        } else {
+            local_phi[k].clone()
+        };
+        if ch.len() == 1 {
+            let c = ch[0];
+            down[c] = Some(base_k.marginalize_to(&up[c].vars, &spec.cards));
+        } else {
+            let m = ch.len();
+            let mut pref: Vec<Potential<f64>> = Vec::with_capacity(m);
+            pref.push(base_k);
+            for i in 0..m - 1 {
+                let next = Potential::product(&[&pref[i], &up[ch[i]]], &spec.cards);
+                pref.push(next);
+            }
+            let mut suff: Option<Potential<f64>> = None;
+            for i in (0..m).rev() {
+                let c = ch[i];
+                let excl = if let Some(s) = &suff {
+                    Potential::product(&[&pref[i], s], &spec.cards)
+                } else {
+                    pref[i].clone()
+                };
+                down[c] = Some(excl.marginalize_to(&up[c].vars, &spec.cards));
+                if i > 0 {
+                    suff = Some(if let Some(s) = &suff {
+                        Potential::product(&[&up[c], s], &spec.cards)
+                    } else {
+                        up[c].clone()
+                    });
                 }
             }
-            let mut acc = pots;
-            for &y in &s2.order {
-                let (touch, rest): (Vec<Potential<f64>>, Vec<Potential<f64>>) =
-                    acc.into_iter().partition(|p| p.vars.contains(&y));
-                let refs: Vec<&Potential<f64>> = touch.iter().collect();
-                let joint = Potential::product(&refs, &spec.cards);
-                let msg = if joint.vars.contains(&y) {
-                    joint.sum_out(y)
-                } else {
-                    joint
-                };
-                acc = rest;
-                acc.push(msg);
-            }
-            let refs: Vec<&Potential<f64>> = acc.iter().collect();
-            let last = Potential::product(&refs, &spec.cards);
-            let lse = special::logsumexp(&last.vals);
-            probs.push((lse - total).exp());
         }
-        out.push(probs);
     }
+
     Ok(out)
 }
 

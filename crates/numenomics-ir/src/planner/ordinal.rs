@@ -18,6 +18,9 @@
 //! `s_j ~ w_j H_{j-1}` on `(lo, s_{j+1})`, by bisection on the interpolated `H_j`.
 
 use core::f64::consts::PI;
+use core::ops::Deref;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -55,7 +58,49 @@ pub(crate) struct ChebRule {
     pub(crate) cumint: Vec<f64>,
 }
 
+/// Highest polynomial degree served from the lock-free inline `OnceLock` cache.
+const INLINE_CHEB_CACHE_MAX_DEG: usize = 64;
+
+static INLINE_CHEB_CACHE: [OnceLock<ChebRule>; INLINE_CHEB_CACHE_MAX_DEG + 1] =
+    [const { OnceLock::new() }; INLINE_CHEB_CACHE_MAX_DEG + 1];
+
+static OVERFLOW_CHEB_CACHE: OnceLock<Mutex<BTreeMap<usize, Arc<ChebRule>>>> = OnceLock::new();
+
+/// Borrowed handle to a cached [`ChebRule`].
+pub(crate) enum CachedChebRule {
+    Static(&'static ChebRule),
+    Owned(Arc<ChebRule>),
+}
+
+impl Deref for CachedChebRule {
+    type Target = ChebRule;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Static(r) => r,
+            Self::Owned(r) => r,
+        }
+    }
+}
+
 impl ChebRule {
+    /// Cached Chebyshev–Lobatto rule for polynomial degree `n` (lock-free for `n <= 64`,
+    /// deterministic, zero `unsafe`, WASM-clean).
+    pub(crate) fn cached(n: usize) -> CachedChebRule {
+        if let Some(slot) = INLINE_CHEB_CACHE.get(n) {
+            return CachedChebRule::Static(slot.get_or_init(|| Self::new(n)));
+        }
+        let cache = OVERFLOW_CHEB_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rule = guard
+            .entry(n)
+            .or_insert_with(|| Arc::new(Self::new(n)))
+            .clone();
+        CachedChebRule::Owned(rule)
+    }
+
     pub(crate) fn new(n: usize) -> Self {
         #[allow(clippy::cast_precision_loss)]
         let nf = n as f64;
@@ -182,6 +227,7 @@ pub(crate) fn forward<T: Real>(
     spec: &OrderedPrefixSpec,
     src: &dyn SlotSource<T>,
     rule: &ChebRule,
+    record_levels: bool,
 ) -> IrResult<Prefix<T>> {
     let bvals = spec.bound_tape.eval(src, None)?;
     let lo = bvals[spec.lo_root as usize].clone();
@@ -205,10 +251,15 @@ pub(crate) fn forward<T: Real>(
         }
     }
     let mut prev: Vec<T> = vec![T::cst(1.0); xs.len()];
-    let mut levels = Vec::with_capacity(spec.m);
+    let mut levels = if record_levels {
+        Vec::with_capacity(spec.m)
+    } else {
+        Vec::with_capacity(usize::from(spec.m > 0))
+    };
     let mut log_scale = Vec::with_capacity(spec.m);
     let mut total_shift = 0.0;
-    for members in &spec.weights {
+    let last_idx = spec.weights.len().saturating_sub(1);
+    for (lvl, members) in spec.weights.iter().enumerate() {
         let lw: Vec<T> = xs
             .iter()
             .map(|x| log_weight(members, src, x))
@@ -243,8 +294,15 @@ pub(crate) fn forward<T: Real>(
         }
         total_shift += shift;
         log_scale.push(total_shift);
-        levels.push(cur.clone());
-        prev = cur;
+        if record_levels {
+            levels.push(cur.clone());
+            prev = cur;
+        } else if lvl == last_idx {
+            levels.push(cur);
+            break;
+        } else {
+            prev = cur;
+        }
     }
     Ok(Prefix {
         lo,
@@ -299,8 +357,8 @@ pub(crate) fn marginal_log_density<T: Real>(
         #[allow(clippy::cast_precision_loss)]
         return Ok(width.ln().scale(spec.m as f64) - T::cst(ln_fact));
     }
-    let rule = ChebRule::new(spec.degree);
-    let pre = forward(spec, src, &rule)?;
+    let rule = ChebRule::cached(spec.degree);
+    let pre = forward(spec, src, &rule, false)?;
     let last = pre
         .h
         .last()
@@ -358,8 +416,8 @@ pub fn sample_conditional(
         }
         return Ok(out);
     }
-    let rule = ChebRule::new(spec.degree);
-    let pre = forward(spec, src, &rule)?;
+    let rule = ChebRule::cached(spec.degree);
+    let pre = forward(spec, src, &rule, true)?;
     let mut out = vec![0.0; spec.m];
     let mut upper = pre.hi;
     for j in (0..spec.m).rev() {
