@@ -27,16 +27,26 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  anneal:
-    name: Anneal MIR Verification
+  anneal-units:
+    name: "Anneal: Kernel Proofs"
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
+    env:
+      ANNEAL_JOBS: "4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Restore cached cargo-anneal binary and toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-anneal
+            ~/.cache/anneal
+          key: anneal-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/numenomics-kernels/proofs/install.sh') }}
 
       - name: Configure bubblewrap sandbox prerequisites on Ubuntu 24.04
         run: |
@@ -48,5 +58,55 @@ jobs:
       - name: Install cargo-anneal and check the pinned toolchain archive
         run: bash crates/numenomics-kernels/proofs/install.sh
 
-      - name: Verify the MIR of every kernel and reject all mutants
-        run: bash crates/numenomics-kernels/proofs/verify.sh
+      - name: Verify the MIR of every kernel
+        run: bash crates/numenomics-kernels/proofs/verify.sh --units-only
+
+  anneal-mutants:
+    name: "Anneal: Mutant Rejection"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ANNEAL_JOBS: "4"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Restore cached cargo-anneal binary and toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-anneal
+            ~/.cache/anneal
+          key: anneal-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/numenomics-kernels/proofs/install.sh') }}
+
+      - name: Configure bubblewrap sandbox prerequisites on Ubuntu 24.04
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap zstd
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Install cargo-anneal and check the pinned toolchain archive
+        run: bash crates/numenomics-kernels/proofs/install.sh
+
+      - name: Reject all seeded mutants
+        run: bash crates/numenomics-kernels/proofs/verify.sh --mutants-only
+
+  # Keeps the existing required check name `Anneal MIR Verification` while
+  # running positive proofs and mutant rejections concurrently.
+  anneal:
+    name: Anneal MIR Verification
+    if: ${{ always() }}
+    needs: [anneal-units, anneal-mutants]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every Anneal job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success")' > /dev/null
