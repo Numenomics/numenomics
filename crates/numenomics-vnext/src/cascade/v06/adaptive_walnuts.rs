@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_algo::nuts::{
     LowRankDiagMetric, MAX_DENSE_SPD_DIM, MetricAdaptation, NutsConfig, PooledChainState,
-    PooledWarmupStats, SymplecticIntegrator, adjust_step_size_after_metric_update,
+    PooledWarmupStats, SymplecticIntegrator, adjust_step_size_after_metric_update_until,
     apply_chain_rescue, clamp_pooled_step_sizes_after_refresh, fit_fisher_diagonal_from_history,
     healthy_geometric_mean_eps, init_pooled_chain_with_metric, metric_scale_ratio,
     pooled_fisher_diag_with_incumbent, run_pooled_production_until,
@@ -1033,10 +1033,19 @@ fn refresh_steps_across_chains<T: Target + Sync>(
     deadline: Option<Deadline>,
     parallel: bool,
 ) {
+    let effective_stop = stop.min(budget.cap());
     let run_one = |_k: usize, st: &mut PooledChainState| {
+        // Guard against warmup deadline / budget exhaustion before running Algorithm 4:
+        // a refused evaluation returns `-inf`, which would otherwise halve `eps` 20x straight
+        // down to the `1e-5` clamp floor and wipe adapted dual-averaging state
+        // (`StepSizeRefreshGuard.lean`).
+        if deadline.is_some_and(|dl| dl.passed()) || budget.used() >= effective_stop {
+            st.shift_step_size_scale(scale_ratio);
+            return;
+        }
         let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
         let mut eval = V06TargetEval::new(&guard, cond_gaussian, funnels);
-        let _ = adjust_step_size_after_metric_update(
+        let _ = adjust_step_size_after_metric_update_until(
             st,
             &mut eval,
             metric,
@@ -1045,6 +1054,7 @@ fn refresh_steps_across_chains<T: Target + Sync>(
             seed,
             barrier_idx,
             config,
+            || guard.exhausted(),
         );
     };
     if parallel {
@@ -1828,7 +1838,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             let cand: &[f64] = &init_starts[k];
             let fallback_zero = vec![0.0; d];
             let cands: [&[f64]; 2] = [cand, &fallback_zero];
-            init_pooled_chain_with_metric(
+            let mut st = init_pooled_chain_with_metric(
                 &mut eval,
                 d,
                 k as u32,
@@ -1837,7 +1847,16 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 &cands,
                 m_ref,
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            if guard.exhausted() {
+                // `find_reasonable_step_size` inside `init_pooled_chain_with_metric` was aborted
+                // by warmup deadline / budget exhaustion and fell back to the `1e-5` floor.
+                // Replace the poisoned floor with a metric-preconditioned default step size
+                // (`0.25 * d^{-1/4}`).
+                let fallback_eps = (0.25 / (d.max(1) as f64).powf(0.25)).clamp(1e-4, 1.0);
+                st.soft_recenter_step_size(fallback_eps);
+            }
+            Ok(st)
         };
         if parallel {
             par_map(c, init_one)
