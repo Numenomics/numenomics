@@ -1563,3 +1563,494 @@ fn test_vnext_f3_norm_cdf_diff_interval_subnormal_tail_soundness() {
     );
     assert_eq!(HALF_LN_2PI.to_bits(), 0x3fed_67f1_c864_beb5_u64);
 }
+
+// ============================================================================
+// 12. 10WH Bad-Condition Regression Tests (Windowed-Par, Sticky BPS, Cholesky, Non-Const Kappa)
+// ============================================================================
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_windowed_parallel_bit_identical_bad_conditions() {
+    use numenomics_cert_pdmp::spdmp::SparseGraphIsingOracle;
+
+    let assert_bit_identical =
+        |label: &str,
+         seq: &numenomics_cert_pdmp::spdmp::SpdmpResult,
+         par: &numenomics_cert_pdmp::spdmp::SpdmpResult| {
+            assert_eq!(seq.n_events, par.n_events, "{label}: n_events mismatch");
+            assert_eq!(
+                seq.n_reflections, par.n_reflections,
+                "{label}: n_reflections mismatch"
+            );
+            assert_eq!(seq.n_sticks, par.n_sticks, "{label}: n_sticks mismatch");
+            assert_eq!(
+                seq.n_unsticks, par.n_unsticks,
+                "{label}: n_unsticks mismatch"
+            );
+            assert_eq!(
+                seq.n_thinning_violations, 0,
+                "{label}: seq thinning violations"
+            );
+            assert_eq!(
+                par.n_thinning_violations, 0,
+                "{label}: par thinning violations"
+            );
+            assert_eq!(
+                seq.event_trace.len(),
+                par.event_trace.len(),
+                "{label}: trace len mismatch"
+            );
+            for (k, (&a, &b)) in seq
+                .event_trace
+                .iter()
+                .zip(par.event_trace.iter())
+                .enumerate()
+            {
+                assert_eq!(a.1, b.1, "{label}: coord mismatch at event {k}");
+                assert_eq!(a.2, b.2, "{label}: kind mismatch at event {k}");
+                assert_eq!(
+                    a.0.to_bits(),
+                    b.0.to_bits(),
+                    "{label}: time mismatch at event {k}"
+                );
+            }
+            for i in 0..seq.final_x.len() {
+                assert_eq!(
+                    seq.final_x[i].to_bits(),
+                    par.final_x[i].to_bits(),
+                    "{label}: final_x[{i}] mismatch"
+                );
+                assert_eq!(
+                    seq.inclusion_probs[i].to_bits(),
+                    par.inclusion_probs[i].to_bits(),
+                    "{label}: inclusion_probs[{i}] mismatch"
+                );
+            }
+        };
+
+    // 1. 32x32 Ising lattice across tiny delta (1e-12), normal delta, and huge delta (1e6).
+    let ising32 = ImplicitIsingLatticeOracle::new(32, 32, 1.0, 0.25, 0.5, 0.0, 0.35);
+    for &delta in &[1e-12_f64, 1e-6, 0.25, 10.0, 1e6] {
+        let cfg = SpdmpConfig {
+            total_time: 1.5,
+            burnin_time: 0.2,
+            seed: 4242,
+            record_trace: true,
+            initial_window_delta: delta,
+            ..Default::default()
+        };
+        let seq = run_sequential_sticky_zigzag(&ising32, &cfg);
+        let par = run_windowed_parallel_sticky_zigzag(&ising32, &cfg);
+        assert_bit_identical(&format!("32x32_delta={delta:e}"), &seq, &par);
+    }
+
+    // 2. Dense complete graph K_12 (every coordinate coupled to every other coordinate!)
+    //    with both tiny and huge windows.
+    let d_dense = 12_usize;
+    let adj_complete: Vec<Vec<usize>> = (0..d_dense)
+        .map(|i| (0..d_dense).filter(|&j| j != i).collect())
+        .collect();
+    let dense_oracle = SparseGraphIsingOracle::new(adj_complete, 1.5, 0.3, 0.6, 0.1, 0.25);
+    for &delta in &[1e-10_f64, 10.0] {
+        let cfg = SpdmpConfig {
+            total_time: 4.0,
+            burnin_time: 0.5,
+            seed: 7070,
+            record_trace: true,
+            initial_window_delta: delta,
+            ..Default::default()
+        };
+        let seq = run_sequential_sticky_zigzag(&dense_oracle, &cfg);
+        let par = run_windowed_parallel_sticky_zigzag(&dense_oracle, &cfg);
+        assert_bit_identical(&format!("complete_K12_delta={delta:e}"), &seq, &par);
+    }
+
+    // 3. SparseCholeskyBarrierOracle bit-identity between seq and par on p = 1, 2, 16.
+    for &p in &[1_usize, 2, 16] {
+        let mut scatter = vec![0.0_f64; p * p];
+        for r in 0..p {
+            scatter[r * p + r] = 25.0 + (r as f64);
+            if r + 1 < p {
+                scatter[r * p + (r + 1)] = -4.0;
+                scatter[(r + 1) * p + r] = -4.0;
+            }
+        }
+        let chol = SparseCholeskyBarrierOracle::new(p, 50, scatter, 2.0, 0.2);
+        let cfg = SpdmpConfig {
+            total_time: 3.0,
+            burnin_time: 0.5,
+            seed: 5151 + p as u64,
+            record_trace: true,
+            ..Default::default()
+        };
+        let seq = run_sequential_sticky_zigzag(&chol, &cfg);
+        let par = run_windowed_parallel_sticky_zigzag(&chol, &cfg);
+        assert_bit_identical(&format!("cholesky_barrier_p={p}"), &seq, &par);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_sticky_bps_lazy_incremental_parity_fallback_and_edge_cases() {
+    struct StateDepStickyBps;
+    impl StickyBpsTarget for StateDepStickyBps {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn grad_u(&self, x: &[f64], g: &mut [f64]) {
+            g[0] = x[0];
+            g[1] = x[1];
+        }
+        fn ray_rate_bound(&self, x: &[f64], v: &[f64]) -> (LinearRateBound, f64) {
+            let a = x[0] * v[0] + x[1] * v[1];
+            let b = v[0] * v[0] + v[1] * v[1];
+            (LinearRateBound::new(a, b), f64::INFINITY)
+        }
+        fn sticky_rate(&self, coord: usize, x: &[f64]) -> f64 {
+            let other = x[1 - coord].abs();
+            f64::midpoint(1.0, other.min(5.0))
+        }
+    }
+    struct DiagQuadInc {
+        dim: usize,
+        tau: f64,
+        kappa: f64,
+    }
+    impl StickyBpsTarget for DiagQuadInc {
+        fn dim(&self) -> usize {
+            self.dim
+        }
+        fn grad_u(&self, x: &[f64], grad_out: &mut [f64]) {
+            for i in 0..self.dim {
+                grad_out[i] = self.tau * x[i];
+            }
+        }
+        fn ray_rate_bound(&self, x: &[f64], v: &[f64]) -> (LinearRateBound, f64) {
+            let mut a = 0.0;
+            let mut b = 0.0;
+            for i in 0..self.dim {
+                if v[i] != 0.0 {
+                    a += self.tau * x[i] * v[i];
+                    b += self.tau * v[i] * v[i];
+                }
+            }
+            (LinearRateBound::new(a, b), f64::INFINITY)
+        }
+        fn sticky_rate(&self, _coord: usize, _x: &[f64]) -> f64 {
+            self.kappa
+        }
+        fn has_local_sticky_rate(&self) -> bool {
+            true
+        }
+        fn update_ray_bound_on_coord_change(
+            &self,
+            _coord: usize,
+            old_x: f64,
+            old_v: f64,
+            new_x: f64,
+            new_v: f64,
+            prev_bound: LinearRateBound,
+            prev_horizon: f64,
+            dt: f64,
+        ) -> Option<(LinearRateBound, f64)> {
+            let a_shifted = prev_bound.a + prev_bound.b * dt;
+            let new_a = a_shifted - self.tau * old_x * old_v + self.tau * new_x * new_v;
+            let new_b = prev_bound.b - self.tau * old_v * old_v + self.tau * new_v * new_v;
+            Some((LinearRateBound::new(new_a, new_b), prev_horizon))
+        }
+    }
+
+    // Fallback target that does NOT override update_ray_bound_on_coord_change or has_local_sticky_rate.
+    struct DiagQuadFallback {
+        dim: usize,
+        tau: f64,
+        kappa: f64,
+    }
+    impl StickyBpsTarget for DiagQuadFallback {
+        fn dim(&self) -> usize {
+            self.dim
+        }
+        fn grad_u(&self, x: &[f64], grad_out: &mut [f64]) {
+            for i in 0..self.dim {
+                grad_out[i] = self.tau * x[i];
+            }
+        }
+        fn ray_rate_bound(&self, x: &[f64], v: &[f64]) -> (LinearRateBound, f64) {
+            let mut a = 0.0;
+            let mut b = 0.0;
+            for i in 0..self.dim {
+                if v[i] != 0.0 {
+                    a += self.tau * x[i] * v[i];
+                    b += self.tau * v[i] * v[i];
+                }
+            }
+            (LinearRateBound::new(a, b), f64::INFINITY)
+        }
+        fn sticky_rate(&self, _coord: usize, _x: &[f64]) -> f64 {
+            self.kappa
+        }
+    }
+
+    // 1. Exact parity between incremental O(1) path and default fallback path across D = 1, 2, 500, 2000.
+    for &(dim, total_time) in &[(1_usize, 50.0_f64), (2, 50.0), (500, 4.0), (2000, 2.0)] {
+        let inc_target = DiagQuadInc {
+            dim,
+            tau: 1.5,
+            kappa: 0.5,
+        };
+        let fb_target = DiagQuadFallback {
+            dim,
+            tau: 1.5,
+            kappa: 0.5,
+        };
+        let cfg = StickyBpsConfig {
+            total_time,
+            burnin_time: total_time * 0.2,
+            refresh_rate: 1.0,
+            max_events: 2_000_000,
+            seed: 3141 + dim as u64,
+            init_x: None,
+        };
+        let r_inc = run_sticky_bps(&inc_target, &cfg);
+        let r_fb = run_sticky_bps(&fb_target, &cfg);
+        assert_eq!(r_inc.n_events, r_fb.n_events, "D={dim}: n_events mismatch");
+        assert_eq!(
+            r_inc.n_reflections, r_fb.n_reflections,
+            "D={dim}: n_reflections mismatch"
+        );
+        assert_eq!(
+            r_inc.n_refreshes, r_fb.n_refreshes,
+            "D={dim}: n_refreshes mismatch"
+        );
+        assert_eq!(r_inc.n_sticks, r_fb.n_sticks, "D={dim}: n_sticks mismatch");
+        assert_eq!(
+            r_inc.n_unsticks, r_fb.n_unsticks,
+            "D={dim}: n_unsticks mismatch"
+        );
+        for i in 0..dim {
+            let mean_diff = (r_inc.posterior_means[i] - r_fb.posterior_means[i]).abs();
+            assert!(
+                mean_diff < 1e-13,
+                "D={dim} coord {i}: posterior_mean diff {mean_diff:e} >= 1e-13"
+            );
+            let m2_diff =
+                (r_inc.posterior_second_moments[i] - r_fb.posterior_second_moments[i]).abs();
+            assert!(
+                m2_diff < 1e-13,
+                "D={dim} coord {i}: second_moment diff {m2_diff:e} >= 1e-13"
+            );
+        }
+    }
+
+    // 2. All-stuck initial state (x = 0, kappa > 0) + zero refresh_rate edge case.
+    let all_stuck_res = run_sticky_bps(
+        &DiagQuadInc {
+            dim: 8,
+            tau: 1.0,
+            kappa: 1.0,
+        },
+        &StickyBpsConfig {
+            total_time: 10.0,
+            burnin_time: 1.0,
+            refresh_rate: 0.0,
+            max_events: 100_000,
+            seed: 909,
+            init_x: Some(vec![0.0; 8]),
+        },
+    );
+    assert!(!all_stuck_res.budget_exhausted);
+    assert_eq!(all_stuck_res.n_refreshes, 0);
+    assert!(
+        all_stuck_res.n_unsticks > 0,
+        "all-stuck coordinates must unstick even when refresh_rate == 0"
+    );
+
+    // 3. Immediate-reflection edge case: stiff curvature tau = 1e6, init_x = [1.0, -1.0].
+    let stiff_res = run_sticky_bps(
+        &DiagQuadInc {
+            dim: 2,
+            tau: 1e6,
+            kappa: 0.5,
+        },
+        &StickyBpsConfig {
+            total_time: 0.05,
+            burnin_time: 0.0,
+            refresh_rate: 1.0,
+            max_events: 20_000,
+            seed: 777,
+            init_x: Some(vec![1.0, -1.0]),
+        },
+    );
+    assert!(stiff_res.n_reflections > 0);
+    assert!(stiff_res.posterior_means.iter().all(|v| v.is_finite()));
+    assert!(stiff_res.final_x.iter().all(|v| v.is_finite()));
+
+    // 4. Non-default target with state-dependent sticky_rate (reads other coords of x):
+    //    verifies fallback syncs all coords before querying sticky_rate.
+    let dep_res = run_sticky_bps(
+        &StateDepStickyBps,
+        &StickyBpsConfig {
+            total_time: 20.0,
+            burnin_time: 2.0,
+            refresh_rate: 1.0,
+            max_events: 100_000,
+            seed: 444,
+            init_x: Some(vec![0.5, -0.5]),
+        },
+    );
+    assert!(!dep_res.budget_exhausted);
+    assert!(dep_res.n_sticks > 0 && dep_res.n_unsticks > 0);
+}
+
+#[test]
+fn test_sparse_cholesky_barrier_ill_conditioned_stress_and_reanchor() {
+    // Construct an ill-conditioned SPD scatter matrix S with condition number 1e6
+    // and run > 50,000 events (50+ 1024-event re-anchors), verifying zero thinning violations
+    // and bit-identical seq vs par output.
+    let p = 20_usize;
+    let mut u = vec![0.0_f64; p];
+    let mut norm2 = 0.0_f64;
+    for (i, ui) in u.iter_mut().enumerate() {
+        *ui = ((i as f64) + 1.0).cos() + 0.7;
+        norm2 += *ui * *ui;
+    }
+    let inv_norm = 1.0 / norm2.sqrt();
+    for ui in &mut u {
+        *ui *= inv_norm;
+    }
+    let mut q = vec![0.0_f64; p * p];
+    for r in 0..p {
+        for c in 0..p {
+            q[r * p + c] = if r == c { 1.0 } else { 0.0 } - 2.0 * u[r] * u[c];
+        }
+    }
+    let mut scatter = vec![0.0_f64; p * p];
+    for k in 0..p {
+        let lam = 1e6_f64.powf((k as f64) / ((p - 1) as f64));
+        for r in 0..p {
+            let q_rk = q[r * p + k] * lam;
+            for c in 0..p {
+                scatter[r * p + c] += q_rk * q[c * p + k];
+            }
+        }
+    }
+    for r in 0..p {
+        for c in (r + 1)..p {
+            let avg = f64::midpoint(scatter[r * p + c], scatter[c * p + r]);
+            scatter[r * p + c] = avg;
+            scatter[c * p + r] = avg;
+        }
+    }
+
+    let oracle = SparseCholeskyBarrierOracle::new(p, 500, scatter, 2.0, 0.1);
+    let cfg = SpdmpConfig {
+        total_time: 1.5,
+        burnin_time: 0.1,
+        max_events: 5_000_000,
+        seed: 8080,
+        track_moments: true,
+        record_trace: false,
+        ..Default::default()
+    };
+    let seq = run_sequential_sticky_zigzag(&oracle, &cfg);
+    let par = run_windowed_parallel_sticky_zigzag(&oracle, &cfg);
+
+    assert!(
+        seq.n_events > 50_000,
+        "barrier Cholesky stress test must exceed 50,000 events, got {}",
+        seq.n_events
+    );
+    assert_eq!(
+        seq.n_thinning_violations, 0,
+        "ill-conditioned cond=1e6 barrier Cholesky must have zero thinning violations"
+    );
+    assert_eq!(seq.n_events, par.n_events);
+    assert_eq!(seq.n_reflections, par.n_reflections);
+    assert_eq!(seq.n_sticks, par.n_sticks);
+    assert_eq!(seq.n_unsticks, par.n_unsticks);
+    for (idx, &(row, col)) in oracle.coords.iter().enumerate() {
+        assert_eq!(seq.final_x[idx].to_bits(), par.final_x[idx].to_bits());
+        assert_eq!(
+            seq.posterior_means[idx].to_bits(),
+            par.posterior_means[idx].to_bits()
+        );
+        if row == col {
+            assert!(
+                seq.final_x[idx] > 0.0 && seq.final_x[idx].is_finite(),
+                "diagonal ({row},{col}) violated positivity: {}",
+                seq.final_x[idx]
+            );
+        }
+    }
+}
+
+#[test]
+fn test_non_constant_kappa_reschedules_stuck_coordinate_on_neighbor_flip() {
+    use numenomics_cert_pdmp::spdmp::{LazyCoordView, SpdmpOracle};
+    use numenomics_core::rng::Substream;
+
+    // Custom 2D oracle where coord 0 starts stuck at x_0 = 0 with kappa = 1e-12 while
+    // neighbor coord 1 is moving toward zero (x_1 = 0.05, v_1 = -1.0 -> sticks at t = 0.05).
+    // Once coord 1 sticks (v_1 == 0 && x_1 == 0), coord 0's sticky_rate jumps to 100.0!
+    // If stuck coordinates were wrongly skipped for non-constant kappa, coord 0 would NEVER
+    // unstick within T = 2.0 (expected wait 1e12). Because `has_constant_sticky_rate()` defaults
+    // to `false`, coord 0 MUST be rescheduled at t = 0.05 and unstick well before T = 2.0!
+    struct SwitchingKappaOracle;
+    impl SpdmpOracle for SwitchingKappaOracle {
+        fn dim(&self) -> usize {
+            2
+        }
+        fn for_each_neighbor(&self, coord: usize, f: &mut dyn FnMut(usize)) {
+            f(1 - coord);
+        }
+        fn partial_deriv_lazy(
+            &self,
+            coord: usize,
+            state: &LazyCoordView<'_>,
+            _rng: &mut Substream,
+        ) -> f64 {
+            state.pos(coord)
+        }
+        fn event_bound_and_horizon_lazy(
+            &self,
+            coord: usize,
+            state: &LazyCoordView<'_>,
+        ) -> (LinearRateBound, f64) {
+            let xi = state.pos(coord);
+            let vi = state.vel(coord);
+            (LinearRateBound::new(vi * xi, vi * vi), f64::INFINITY)
+        }
+        fn sticky_rate_lazy(&self, coord: usize, state: &LazyCoordView<'_>) -> f64 {
+            if coord == 0 {
+                let nbr_stuck = state.pos(1) == 0.0 && state.vel(1) == 0.0;
+                if nbr_stuck { 100.0 } else { 1e-12 }
+            } else {
+                0.01
+            }
+        }
+    }
+
+    let cfg = SpdmpConfig {
+        total_time: 2.0,
+        burnin_time: 0.0,
+        max_events: 100_000,
+        seed: 2026,
+        track_moments: true,
+        record_trace: true,
+        initial_window_delta: 0.25,
+        init_x: Some(vec![0.0, 0.05]),
+        init_sign: Some(vec![1.0, -1.0]),
+    };
+
+    let seq = run_sequential_sticky_zigzag(&SwitchingKappaOracle, &cfg);
+    let par = run_windowed_parallel_sticky_zigzag(&SwitchingKappaOracle, &cfg);
+
+    assert_eq!(seq.n_events, par.n_events);
+    assert_eq!(seq.event_trace, par.event_trace);
+    assert!(
+        seq.n_unsticks >= 1 && seq.inclusion_probs[0] > 0.5,
+        "coord 0 MUST be rescheduled when neighbor 1 sticks (non-constant kappa!), got n_unsticks={}, p_inc0={}",
+        seq.n_unsticks,
+        seq.inclusion_probs[0]
+    );
+}
