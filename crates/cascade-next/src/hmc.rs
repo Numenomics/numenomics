@@ -1,8 +1,9 @@
 //! Standalone, batched Euclidean HMC for the fallback study. All tuning
 //! ends before sampling. The broker still charges each gradient separately.
-use super::shell::chart::Chart;
-use super::{Density, Failure, PhaseDomain, Substream, norm2};
-use numenomics_ir::linalg::cholesky_f64;
+use super::shell::{chart::Chart, transpose_lower};
+use super::{Density, Failure, PhaseDomain, Substream};
+use faer::{Accum, MatMut, MatRef, Par};
+use numenomics_core::simd;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Adaptation {
@@ -30,6 +31,7 @@ struct State {
 
 struct Metric {
     lower: Vec<f64>,
+    upper_t: Vec<f64>,
     log_step: f64,
     history: Vec<Vec<f64>>,
     updates: u32,
@@ -45,8 +47,10 @@ impl Metric {
         for i in 0..dim {
             lower[i * dim + i] = 1.;
         }
+        let upper_t = lower.clone();
         Self {
             lower,
+            upper_t,
             log_step: 0.01_f64.ln(),
             history: Vec::new(),
             updates: 0,
@@ -60,20 +64,32 @@ impl Metric {
     }
 
     fn refit(&mut self, dim: usize) -> Result<(), Failure> {
-        let n = number(self.history.len());
+        let m = self.history.len();
+        let n = number(m);
         let mut mean = vec![0.; dim];
         for x in &self.history {
-            for (m, v) in mean.iter_mut().zip(x) {
-                *m += v / n;
+            for (mu, v) in mean.iter_mut().zip(x) {
+                *mu += v / n;
             }
         }
-        let mut cov = vec![0.; dim * dim];
-        for x in self.history.drain(..) {
-            for i in 0..dim {
-                for j in 0..=i {
-                    cov[i * dim + j] += (x[i] - mean[i]) * (x[j] - mean[j]) / (n - 1.);
-                }
+        let mut x_flat = vec![0.0; m * dim];
+        for (dst_row, x) in x_flat.chunks_exact_mut(dim).zip(self.history.drain(..)) {
+            for ((dst, v), &mu) in dst_row.iter_mut().zip(x).zip(&mean) {
+                *dst = v - mu;
             }
+        }
+        let mut cov = vec![0.0; dim * dim];
+        {
+            let x_mat = MatRef::from_row_major_slice(&x_flat, m, dim);
+            let cov_mat = MatMut::from_row_major_slice_mut(&mut cov, dim, dim);
+            faer::linalg::matmul::matmul(
+                cov_mat,
+                Accum::Replace,
+                x_mat.transpose(),
+                x_mat,
+                1.0 / (n - 1.0),
+                Par::Seq,
+            );
         }
         // Shrink correlations and add a small identity ridge.
         let shrink = n / (n + number(dim));
@@ -84,7 +100,8 @@ impl Metric {
             }
             cov[i * dim + i] += 1e-6;
         }
-        cholesky_f64(&mut cov, dim).map_err(|_| Failure::Numerical)?;
+        simd::cholesky_in_place(&mut cov, dim).map_err(|_| Failure::Numerical)?;
+        self.upper_t = transpose_lower(&cov, dim);
         self.lower = cov;
         self.log_step = 0.2_f64.ln();
         self.updates = 0;
@@ -92,19 +109,17 @@ impl Metric {
     }
 
     // Work in q = L^{-1} x and p ~ N(0,I). The stored position is x.
-    fn kick(&self, p: &mut [f64], grad: &[f64]) {
+    fn kick_scaled(&self, p: &mut [f64], grad: &[f64], dt: f64, scratch: &mut [f64]) {
         let d = p.len();
-        let half = 0.5 * self.log_step.exp();
-        for (j, v) in p.iter_mut().enumerate() {
-            *v += half * (j..d).map(|i| self.lower[i * d + j] * grad[i]).sum::<f64>();
-        }
+        simd::upper_tri_matvec(&self.upper_t, d, grad, scratch);
+        simd::axpy(p, dt, &scratch[..d]);
     }
 
-    fn drift(&self, x: &mut [f64], p: &[f64]) -> bool {
+    fn drift_with_scratch(&self, x: &mut [f64], p: &[f64], step: f64, scratch: &mut [f64]) -> bool {
         let d = x.len();
-        let step = self.log_step.exp();
-        for (i, dst) in x.iter_mut().enumerate() {
-            let dx = step * (0..=i).map(|j| self.lower[i * d + j] * p[j]).sum::<f64>();
+        simd::lower_tri_matvec(&self.lower, d, p, scratch);
+        for (dst, &v) in x.iter_mut().zip(&scratch[..d]) {
+            let dx = step * v;
             // A reversed drift has the same absolute displacement. Reject
             // the entire path if a single drift exceeds the numerical guard.
             if !dx.is_finite() || dx.abs() > 16. {
@@ -116,6 +131,18 @@ impl Metric {
             }
         }
         true
+    }
+
+    #[cfg(test)]
+    fn kick(&self, p: &mut [f64], grad: &[f64]) {
+        let mut scratch = vec![0.0; p.len()];
+        self.kick_scaled(p, grad, 0.5 * self.log_step.exp(), &mut scratch);
+    }
+
+    #[cfg(test)]
+    fn drift(&self, x: &mut [f64], p: &[f64]) -> bool {
+        let mut scratch = vec![0.0; x.len()];
+        self.drift_with_scratch(x, p, self.log_step.exp(), &mut scratch)
     }
 }
 
@@ -169,42 +196,61 @@ fn step(
     rng: &mut Substream,
 ) -> Result<(Vec<f64>, usize), Failure> {
     let n = states.len();
+    let dim = states[0].x.len();
     let mut trial = states.to_vec();
     let mut ps: Vec<Vec<_>> = states
         .iter()
         .map(|s| s.x.iter().map(|_| rng.normal_f64()).collect())
         .collect();
-    let kinetic: Vec<_> = ps.iter().map(|p| 0.5 * norm2(p)).collect();
+    let kinetic: Vec<_> = ps.iter().map(|p| 0.5 * simd::norm_sq(p)).collect();
     let mut alive = vec![true; n];
-    for _ in 0..length {
-        let mut rows = Vec::with_capacity(n);
-        for (i, s) in trial.iter_mut().enumerate() {
-            let metric = &metrics[i % metrics.len()];
-            if alive[i] {
-                metric.kick(&mut ps[i], &s.grad);
-                alive[i] = metric.drift(&mut s.x, &ps[i]);
-            }
-            // Keep a fixed batch size and charge even rejected lanes.
-            rows.push(if alive[i] {
-                s.x.clone()
-            } else {
-                states[i].x.clone()
-            });
+    if length > 0 {
+        let steps: Vec<f64> = metrics.iter().map(|m| m.log_step.exp()).collect();
+        let mut scratch = vec![0.0; dim];
+        let mut rows: Vec<Vec<f64>> = (0..n).map(|_| vec![0.0; dim]).collect();
+        // Fused KDK leapfrog: one initial half-kick, (length - 1) full interior kicks,
+        // and one final half-kick. Algebraically identical and time-reversible.
+        for (i, s) in trial.iter().enumerate() {
+            let m_idx = i % metrics.len();
+            metrics[m_idx].kick_scaled(&mut ps[i], &s.grad, 0.5 * steps[m_idx], &mut scratch);
         }
-        for (i, (lp, grad)) in latent_batch(target, chart, &rows)?.into_iter().enumerate() {
-            if alive[i] && lp.is_finite() && grad.iter().all(|v| v.is_finite()) {
-                metrics[i % metrics.len()].kick(&mut ps[i], &grad);
-                trial[i].lp = lp;
-                trial[i].grad = grad;
-            } else {
-                alive[i] = false;
+        for s_idx in 0..length {
+            for (i, s) in trial.iter_mut().enumerate() {
+                if alive[i] {
+                    let m_idx = i % metrics.len();
+                    alive[i] = metrics[m_idx].drift_with_scratch(
+                        &mut s.x,
+                        &ps[i],
+                        steps[m_idx],
+                        &mut scratch,
+                    );
+                }
+                // Keep a fixed batch size and charge even rejected lanes.
+                let src = if alive[i] { &s.x } else { &states[i].x };
+                rows[i].copy_from_slice(src);
+            }
+            let is_last = s_idx + 1 == length;
+            for (i, (lp, grad)) in latent_batch(target, chart, &rows)?.into_iter().enumerate() {
+                if alive[i] && lp.is_finite() && simd::all_finite(&grad) {
+                    let m_idx = i % metrics.len();
+                    let dt = if is_last {
+                        0.5 * steps[m_idx]
+                    } else {
+                        steps[m_idx]
+                    };
+                    metrics[m_idx].kick_scaled(&mut ps[i], &grad, dt, &mut scratch);
+                    trial[i].lp = lp;
+                    trial[i].grad = grad;
+                } else {
+                    alive[i] = false;
+                }
             }
         }
     }
     let mut probabilities = Vec::with_capacity(n);
     let mut accepted = 0;
     for (i, next) in trial.into_iter().enumerate() {
-        let ratio = next.lp - states[i].lp + kinetic[i] - 0.5 * norm2(&ps[i]);
+        let ratio = next.lp - states[i].lp + kinetic[i] - 0.5 * simd::norm_sq(&ps[i]);
         let prob = if alive[i] && ratio.is_finite() {
             ratio.min(0.).exp()
         } else {
@@ -347,7 +393,7 @@ mod tests {
                     *v = -*w;
                 }
             }
-            -0.5 * norm2(x)
+            -0.5 * simd::norm_sq(x)
         }
     }
 
@@ -421,8 +467,10 @@ mod tests {
 
     #[test]
     fn a_nondiagonal_step_reverses() {
+        let lower = vec![2., 0., -0.7, 1.3];
         let metric = Metric {
-            lower: vec![2., 0., -0.7, 1.3],
+            upper_t: transpose_lower(&lower, 2),
+            lower,
             ..Metric::new(2)
         };
         let mut x = [0.25, 1.5];
@@ -435,6 +483,116 @@ mod tests {
         }
         for (u, v) in x.into_iter().chain(p).zip([0.25, 1.5, -1.2, 0.8]) {
             assert!((u - v).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn win27_fused_kdk_reversibility_and_parity() {
+        struct AnisoQuad;
+        impl Density for AnisoQuad {
+            fn evaluate(&self, x: &[f64], gradient: Option<&mut [f64]>) -> f64 {
+                let mut lp = 0.0;
+                if let Some(g) = gradient {
+                    for (i, (&xi, gi)) in x.iter().zip(g.iter_mut()).enumerate() {
+                        let w = 1.0 + 0.25 * f64::from(u32::try_from(i).unwrap());
+                        *gi = -w * xi;
+                        lp -= 0.5 * w * xi * xi;
+                    }
+                } else {
+                    for (i, &xi) in x.iter().enumerate() {
+                        let w = 1.0 + 0.25 * f64::from(u32::try_from(i).unwrap());
+                        lp -= 0.5 * w * xi * xi;
+                    }
+                }
+                lp
+            }
+        }
+
+        for &d in &[1_usize, 2, 16, 64] {
+            let mut rng = Substream::new(27, PhaseDomain::Pilot, 14, d as u64);
+            // Construct an ill-conditioned dense lower triangular L.
+            let mut lower = vec![0.0; d * d];
+            for i in 0..d {
+                for j in 0..i {
+                    lower[i * d + j] = 0.03 * rng.normal_f64();
+                }
+                lower[i * d + i] = if i % 2 == 0 { 1.5 } else { 0.05 };
+            }
+            let eps = 0.04_f64;
+            let metric = Metric {
+                upper_t: transpose_lower(&lower, d),
+                lower,
+                log_step: eps.ln(),
+                history: Vec::new(),
+                updates: 0,
+            };
+
+            let x0: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+            let p0: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+            let mut g0 = vec![0.0; d];
+            let lp0 = AnisoQuad.evaluate(&x0, Some(&mut g0));
+            let h0 = -lp0 + 0.5 * simd::norm_sq(&p0);
+
+            for &length in &[1_usize, 2, 7, 15] {
+                // Fused rollout
+                let mut xf = x0.clone();
+                let mut pf = p0.clone();
+                let mut gf = g0.clone();
+                let mut scratch = vec![0.0; d];
+                metric.kick_scaled(&mut pf, &gf, 0.5 * eps, &mut scratch);
+                for s in 0..length {
+                    assert!(metric.drift_with_scratch(&mut xf, &pf, eps, &mut scratch));
+                    AnisoQuad.evaluate(&xf, Some(&mut gf));
+                    let dt = if s + 1 == length { 0.5 * eps } else { eps };
+                    metric.kick_scaled(&mut pf, &gf, dt, &mut scratch);
+                }
+
+                // Unfused reference rollout
+                let mut xu = x0.clone();
+                let mut pu = p0.clone();
+                let mut gu = g0.clone();
+                for _ in 0..length {
+                    metric.kick(&mut pu, &gu);
+                    assert!(metric.drift(&mut xu, &pu));
+                    AnisoQuad.evaluate(&xu, Some(&mut gu));
+                    metric.kick(&mut pu, &gu);
+                }
+
+                // Exact parity between fused and unfused trajectories
+                for (a, b) in xf.iter().zip(&xu) {
+                    assert!((a - b).abs() < 1e-12);
+                }
+                for (a, b) in pf.iter().zip(&pu) {
+                    assert!((a - b).abs() < 1e-12);
+                }
+
+                // Bounded symplectic energy drift on quadratic Hamiltonian
+                let lpf = AnisoQuad.evaluate(&xf, None);
+                let hf = -lpf + 0.5 * simd::norm_sq(&pf);
+                assert!((hf - h0).abs() < 0.05 * (1.0 + h0.abs()));
+
+                // Exact time reversibility: flip p, run fused rollout again, flip p back
+                for v in &mut pf {
+                    *v = -*v;
+                }
+                AnisoQuad.evaluate(&xf, Some(&mut gf));
+                metric.kick_scaled(&mut pf, &gf, 0.5 * eps, &mut scratch);
+                for s in 0..length {
+                    assert!(metric.drift_with_scratch(&mut xf, &pf, eps, &mut scratch));
+                    AnisoQuad.evaluate(&xf, Some(&mut gf));
+                    let dt = if s + 1 == length { 0.5 * eps } else { eps };
+                    metric.kick_scaled(&mut pf, &gf, dt, &mut scratch);
+                }
+                for v in &mut pf {
+                    *v = -*v;
+                }
+                for (a, b) in xf.iter().zip(&x0) {
+                    assert!((a - b).abs() < 1e-12);
+                }
+                for (a, b) in pf.iter().zip(&p0) {
+                    assert!((a - b).abs() < 1e-12);
+                }
+            }
         }
     }
 }

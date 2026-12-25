@@ -4,6 +4,7 @@ mod scatter;
 pub use scatter::Scatter;
 
 use super::{Substream, dimension, norm2, normal};
+use numenomics_core::simd;
 
 /// Use one row per separate final MH move, with the block independent of all
 /// starting states and fresh acceptance uniforms. Never feed successive rows
@@ -48,36 +49,74 @@ fn frame(rng: &mut Substream, count: usize, dim: usize) -> Option<Vec<Vec<f64>>>
     basis((0..dim).map(|_| normal(rng, count)), true)
 }
 
+fn sum_slice(v: &[f64]) -> f64 {
+    let (chunks, rem) = v.as_chunks::<4>();
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut s3 = 0.0;
+    for c in chunks {
+        s0 += c[0];
+        s1 += c[1];
+        s2 += c[2];
+        s3 += c[3];
+    }
+    let mut tail = 0.0;
+    for &x in rem {
+        tail += x;
+    }
+    ((s0 + s1) + (s2 + s3)) + tail
+}
+
 fn basis(vectors: impl Iterator<Item = Vec<f64>>, center: bool) -> Option<Vec<Vec<f64>>> {
-    let mut columns: Vec<Vec<f64>> = Vec::new();
-    for mut v in vectors {
-        let original = norm2(&v);
-        // Repeat modified Gram-Schmidt to recover orthogonality near full rank.
+    let mut iter = vectors.peekable();
+    let Some(first) = iter.peek() else {
+        return Some(Vec::new());
+    };
+    let n = first.len();
+    let inv_n = if n > 0 { 1.0 / dimension(n) } else { 0.0 };
+    let (_, upper) = iter.size_hint();
+    let cap = upper.unwrap_or(8);
+    let mut q_flat: Vec<f64> = Vec::with_capacity(cap.saturating_mul(n));
+    let mut proj: Vec<f64> = Vec::with_capacity(cap);
+
+    for (count, mut v) in iter.enumerate() {
+        if v.len() != n {
+            return None;
+        }
+        let original = simd::norm_sq(&v);
+        if !original.is_finite() || original == 0.0 {
+            return None;
+        }
+        // Two passes of Classical Gram-Schmidt (CGS2) with contiguous 4-way AVX2 GEMV
+        // recover machine-precision orthogonality even near full rank.
         for _ in 0..2 {
-            if center {
-                let mean = v.iter().sum::<f64>() / dimension(v.len());
+            if center && n > 0 {
+                let mean = sum_slice(&v) * inv_n;
                 for x in &mut v {
                     *x -= mean;
                 }
             }
-            for q in &columns {
-                let projection: f64 = v.iter().zip(q).map(|(x, y)| x * y).sum();
-                for (x, y) in v.iter_mut().zip(q) {
-                    *x -= projection * y;
+            if count > 0 {
+                proj.resize(count, 0.0);
+                simd::gemv_row_major(&q_flat, count, n, &v, &mut proj);
+                for c in &mut proj {
+                    *c = -*c;
                 }
+                simd::gemv_t_accum_strided(&q_flat, count, n, n, &proj, &mut v);
             }
         }
-        let residual = norm2(&v);
+        let residual = simd::norm_sq(&v);
         if !residual.is_finite() || residual <= f64::EPSILON * original {
             return None;
         }
-        let length = residual.sqrt();
+        let inv_len = 1.0 / residual.sqrt();
         for x in &mut v {
-            *x /= length;
+            *x *= inv_len;
         }
-        columns.push(v);
+        q_flat.extend_from_slice(&v);
     }
-    Some(columns)
+    Some(q_flat.chunks_exact(n).map(<[f64]>::to_vec).collect())
 }
 
 use super::{Density, Failure, PhaseDomain, Proposal};
@@ -299,5 +338,54 @@ mod tests {
             let expected: Vec<_> = (0..count).map(|_| normal(&mut rng, dim)).collect();
             assert_eq!(innovations(&mut stream(4), count, dim), expected);
         }
+    }
+
+    #[test]
+    fn win27_cgs2_basis_parity_and_rank_deficiency() {
+        // 1. Orthonormality + centering across d = 1, 2, 32 and near-collinear stress.
+        for &(n, k) in &[(1_usize, 1_usize), (2, 1), (2, 2), (32, 16), (32, 31)] {
+            let mut rng = stream(270 + u32::try_from(n + k).unwrap());
+            let vecs: Vec<Vec<f64>> = (0..k).map(|_| normal(&mut rng, n)).collect();
+            for &center in &[false, true] {
+                let got = basis(vecs.clone().into_iter(), center);
+                if (center && k >= n) || (!center && k > n) {
+                    assert!(
+                        got.is_none(),
+                        "expected None for n={n} k={k} center={center}"
+                    );
+                    continue;
+                }
+                let cols = got.expect("full-rank basis should succeed");
+                assert_eq!(cols.len(), k);
+                for (i, q) in cols.iter().enumerate() {
+                    if center {
+                        assert!(q.iter().sum::<f64>().abs() < 1e-13);
+                    }
+                    assert!((simd::norm_sq(q) - 1.0).abs() < 1e-13);
+                    for p in &cols[..i] {
+                        assert!(simd::dot(p, q).abs() < 1e-13);
+                    }
+                }
+            }
+        }
+
+        // 2. Collinear / rank-deficient vectors and k > n must return None.
+        let v0 = vec![1.0, 2.0, -3.0, 4.0];
+        let v1 = vec![2.0, 4.0, -6.0, 8.0];
+        assert!(basis(vec![v0.clone(), v1].into_iter(), false).is_none());
+        assert!(basis(vec![vec![0.0; 4]].into_iter(), false).is_none());
+        // k = 5 > d = 4
+        let mut rng = stream(299);
+        let over: Vec<Vec<f64>> = (0..5).map(|_| normal(&mut rng, 4)).collect();
+        assert!(basis(over.into_iter(), false).is_none());
+
+        // 3. Near-collinear columns recover < 1e-13 orthogonality via CGS2.
+        let base = normal(&mut rng, 32);
+        let pert = normal(&mut rng, 32);
+        let near: Vec<f64> = base.iter().zip(&pert).map(|(a, b)| a + 1e-6 * b).collect();
+        let cols = basis(vec![base, near].into_iter(), true).unwrap();
+        assert!(simd::dot(&cols[0], &cols[1]).abs() < 1e-13);
+        assert!((simd::norm_sq(&cols[0]) - 1.0).abs() < 1e-13);
+        assert!((simd::norm_sq(&cols[1]) - 1.0).abs() < 1e-13);
     }
 }
