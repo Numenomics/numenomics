@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 use numenomics_core::simd;
 use numenomics_core::vmath::{self, Operand};
 
-use crate::array_map::ArrayMap;
+use crate::array_map::{ArrayMap, ConstMatrix};
 use crate::graph::{
     BinOp, Expr, FactorGraph, FactorKind, LinearGaussianSpec, NoiseKind, OffsetKind, TNode, UnOp,
 };
@@ -449,6 +449,9 @@ pub(crate) struct DensityBuilder {
     groups: BTreeMap<u32, RowGroup>,
     /// Gaussian rows already divided by their constant scale.
     unit_rows: Vec<Row>,
+    /// Deferred `binomial_logit` / `bernoulli_logit` terms `(eta, y, n)` so shared-predictor
+    /// GLM rows fuse into one [`ArrayMap::ConstMatMul`].
+    logit_rows: Vec<(u32, f64, f64)>,
     offset: f64,
     factors: usize,
 }
@@ -480,6 +483,7 @@ impl DensityBuilder {
             linear: BTreeMap::new(),
             groups: BTreeMap::new(),
             unit_rows: Vec::new(),
+            logit_rows: Vec::new(),
             offset: 0.0,
             factors: 0,
         }
@@ -563,10 +567,48 @@ impl DensityBuilder {
     }
 
     fn linear_gaussian(&mut self, spec: &LinearGaussianSpec, a: &[u32]) -> Result<(), String> {
-        if !matches!(spec.noise, NoiseKind::SharedSigma) {
-            return Err("per-row noise".into());
-        }
         let p = spec.p;
+        let n = spec.n;
+        if matches!(spec.noise, NoiseKind::PerRowLogVariance) {
+            let offset_len = match spec.offset {
+                OffsetKind::None => 0,
+                OffsetKind::Scalar => 1,
+                OffsetKind::PerRow => n,
+            };
+            let noise_start = p + offset_len;
+            let mut x_col_major = vec![0.0; n * p];
+            for r in 0..n {
+                for j in 0..p {
+                    x_col_major[r + n * j] = spec.design[r * p + j];
+                }
+            }
+            let xb = self.program.call(
+                ArrayMap::ConstMatMul {
+                    m: ConstMatrix::new(n, p, x_col_major),
+                    c: 1,
+                },
+                a[..p].to_vec(),
+            );
+            for (r, &y) in spec.y.iter().enumerate() {
+                let mut mean = xb[r];
+                match spec.offset {
+                    OffsetKind::None => {}
+                    OffsetKind::Scalar => mean = self.bin(BinOp::Add, mean, a[p]),
+                    OffsetKind::PerRow => mean = self.bin(BinOp::Add, mean, a[p + r]),
+                }
+                let yc = self.program.constant(y);
+                let res = self.bin(BinOp::Sub, yc, mean);
+                let r2 = self.un(UnOp::Square, res);
+                let lv = a[noise_start + r];
+                let neg_lv = self.un(UnOp::Neg, lv);
+                let inv_var = self.un(UnOp::Exp, neg_lv);
+                let quad = self.bin(BinOp::Mul, r2, inv_var);
+                self.term(quad, -0.5);
+                self.term(lv, -0.5);
+                self.offset -= HALF_LN_2PI;
+            }
+            return Ok(());
+        }
         let sigma = a[a.len() - 1];
         let mut seeds: Vec<(u32, f64)> = Vec::with_capacity(p + 1);
         for (r, &y) in spec.y.iter().enumerate() {
@@ -725,11 +767,59 @@ impl DensityBuilder {
         Ok(())
     }
 
-    /// `y eta - n softplus(eta)`. Trials with equal `eta` share one softplus.
+    /// `y eta - n softplus(eta)`. Deferred to [`Self::lower_logit_rows`] so shared-predictor
+    /// GLM rows fuse into one [`ArrayMap::ConstMatMul`] while identical `eta` still share one
+    /// softplus.
     fn binomial_logit(&mut self, eta: u32, y: f64, n: f64) {
-        let s = self.un(UnOp::Softplus, eta);
-        self.term(eta, y);
-        self.term(s, -n);
+        self.logit_rows.push((eta, y, n));
+    }
+
+    fn lower_logit_rows(&mut self) {
+        let rows = core::mem::take(&mut self.logit_rows);
+        if rows.is_empty() {
+            return;
+        }
+        // Group linearized rows by their atom support so shared-design GLM predictors
+        // (`alpha + X * beta`) become a single `ConstMatMul` call.
+        let mut by_support: BTreeMap<Vec<u32>, Vec<(usize, Row)>> = BTreeMap::new();
+        for (idx, &(eta, _, _)) in rows.iter().enumerate() {
+            let lin = self.program.linearize(&[(eta, 1.0)]);
+            let support: Vec<u32> = lin.terms.iter().map(|&(a, _)| a).collect();
+            by_support.entry(support).or_default().push((idx, lin));
+        }
+        for (atoms, group) in by_support {
+            let k = atoms.len();
+            let nr = group.len();
+            if k >= 2 && nr * k >= 64 {
+                let mut x_col_major = vec![0.0; nr * k];
+                for (r, (_, lin)) in group.iter().enumerate() {
+                    for (j, &(_, coef)) in lin.terms.iter().enumerate() {
+                        x_col_major[r + nr * j] = coef;
+                    }
+                }
+                let m = ConstMatrix::new(nr, k, x_col_major);
+                let out = self.program.call(ArrayMap::ConstMatMul { m, c: 1 }, atoms);
+                for ((idx, lin), node) in group.into_iter().zip(out) {
+                    let (_, y, n) = rows[idx];
+                    let eta = if lin.c == 0.0 {
+                        node
+                    } else {
+                        let c = self.program.constant(lin.c);
+                        self.bin(BinOp::Add, node, c)
+                    };
+                    let s = self.un(UnOp::Softplus, eta);
+                    self.term(eta, y);
+                    self.term(s, -n);
+                }
+            } else {
+                for (idx, _) in group {
+                    let (eta, y, n) = rows[idx];
+                    let s = self.un(UnOp::Softplus, eta);
+                    self.term(eta, y);
+                    self.term(s, -n);
+                }
+            }
+        }
     }
 
     /// `((x - mu) / sigma)^2`.
@@ -765,6 +855,7 @@ impl DensityBuilder {
 
     /// Reduce the rows and lay out the program.
     pub(crate) fn finish(mut self) -> Result<CompiledDensity, String> {
+        self.lower_logit_rows();
         let mut gaussian_rows = self.unit_rows.len();
         let mut reduced: Vec<(Option<u32>, f64, ReducedRows)> = Vec::new();
         for (sigma, g) in core::mem::take(&mut self.groups) {
