@@ -17,7 +17,7 @@ use crate::graph::expr::apply_un;
 use crate::graph::{BinOp, Expr, FactorGraph, FactorKind, LocalTape, PrecisionKind, TNode, UnOp};
 use crate::scalar::Real;
 use crate::schema::{SupportConstraint, VarType};
-use crate::stan_mir::{AffinePeel, LiftLevel, LiftOptions, Prepared};
+use crate::stan_mir::{AffinePeel, LiftLevel, LiftOptions, Prepared, RawUncollapsedGp};
 
 /// Mean tape length beyond which a model is compiled from its source instead of its graph.
 const MAX_NODES_PER_FACTOR: usize = 64;
@@ -392,6 +392,42 @@ impl std::fmt::Debug for LazySourceDensity {
     }
 }
 
+/// Candidate specification for exact uncollapsed-GP marginal collapse:
+/// `z_gp ~ N(0, I_N)`, `f = alpha(u) * (cholesky_decompose(R(u)) * z_gp)`,
+/// `y | z_gp, u ~ N(mu(u) + f, sigma(u)^2 I_N)` where
+/// `R_{ij}(u) = r_scale(u) * exp(r_rate(u) * sq_dist_{ij}) + diag_jitter_i * delta_{ij}`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UncollapsedGpSpec {
+    /// Number of GP observations `N` (`N == elim_coords.len()`).
+    pub n_obs: usize,
+    /// Eliminated unconstrained coordinates `z_gp` (len `N`).
+    pub elim_coords: Vec<usize>,
+    /// Retained core unconstrained coordinates `u` (len `dim - N`).
+    pub core_coords: Vec<usize>,
+    /// Row-major `N x N` symmetric nonnegative squared-distance matrix (`diag == 0`).
+    pub sq_dist: Vec<f64>,
+    /// Per-diagonal additive nugget/jitter `diag_jitter_i >= 0` (len `N`).
+    pub diag_jitter: Vec<f64>,
+    /// Base kernel multiplier `r_scale(u_core)`.
+    pub r_scale_expr: CompiledScalarExpr,
+    /// Kernel rate `r_rate(u_core)`.
+    pub r_rate_expr: CompiledScalarExpr,
+    /// Outer GP amplitude multiplier `alpha(u_core)` in `A(u) = alpha(u) * chol(R(u))`.
+    pub alpha_expr: CompiledScalarExpr,
+    /// Residual offset expressions `r_0(u_core) = y - mu(u_core)` (len `N`).
+    pub residual_offset_exprs: Vec<CompiledScalarExpr>,
+    /// Observation noise variance `sigma(u_core)^2` (strictly positive).
+    pub sigma2_expr: CompiledScalarExpr,
+    /// `true` iff the GP likelihood was a full `normal_lpdf` (so `-N * (log sigma + half_ln_2pi)`
+    /// is NOT inside `core_prior_graph`); `false` iff it was quadratic-only (`dot_self`).
+    pub includes_normal_norm: bool,
+    /// Non-GP core prior factor graph over unconstrained `core_coords` (`0..core_coords.len()`).
+    pub core_prior_graph: FactorGraph,
+    /// `true` iff this spec's coordinates and expressions are bound to the post-affine-peel frame.
+    #[serde(default)]
+    pub requires_affine_peel: bool,
+}
+
 /// PPL-agnostic structural model graph consumed by Cascade v0.6 passes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelGraph {
@@ -415,6 +451,9 @@ pub struct ModelGraph {
     /// Certified Woodbury low-rank conditionally Gaussian regression blocks (`N < P <= 256`).
     #[serde(default)]
     pub woodbury_blocks: Vec<WoodburyLinearBlock>,
+    /// Candidate exact uncollapsed-GP marginal collapse specification, if recognized.
+    #[serde(default)]
+    pub uncollapsed_gp: Option<UncollapsedGpSpec>,
     /// `true` if `log_sum_exp` or `log_mix` appeared in the model body.
     pub has_log_sum_exp: bool,
     /// Number of hoistable `LinearGaussian` linear predictors in the graph.
@@ -450,6 +489,7 @@ impl ModelGraph {
         let has_peel = lifted.affine_peel.is_some();
         mg.affine_peel = lifted.affine_peel;
         mg.requires_affine_peel = has_peel;
+        mg.uncollapsed_gp = extract_uncollapsed_gp(&mg.graph, &lifted.uncollapsed_gps, has_peel);
         if has_peel {
             for e in &mut mg.funnel_edges {
                 e.requires_affine_peel = true;
@@ -505,6 +545,7 @@ impl ModelGraph {
             funnel_edges,
             schur_blocks,
             woodbury_blocks,
+            uncollapsed_gp: None,
             has_log_sum_exp: false,
             hoisted_linear_predictors,
             graph,
@@ -2913,6 +2954,207 @@ fn extract_woodbury_blocks(graph: &FactorGraph) -> Vec<WoodburyLinearBlock> {
         });
     }
     out
+}
+
+// =======================================================================================
+// Exact uncollapsed-GP marginal collapse extraction
+// =======================================================================================
+
+/// Convert an expression over constrained `FactorGraph` slots into an expression over
+/// unconstrained `core_coords` (`0..core_pos.len()`). Returns `None` if any slot maps
+/// outside `core_pos` or belongs to a non-elementwise transform block.
+fn expr_to_unc_core(
+    graph: &FactorGraph,
+    expr: &Expr,
+    core_pos: &BTreeMap<usize, usize>,
+) -> Option<Expr> {
+    let mut tape = LocalTape::new();
+    let root = tape.push_expr(expr);
+    let unc = tape_root_to_unc_expr(graph, &tape, root)?;
+    let slots = expr_slots(&unc);
+    if !slots.iter().all(|c| core_pos.contains_key(c)) {
+        return None;
+    }
+    Some(simplify_expr(&unc.map_slots(&|c| core_pos[&c])))
+}
+
+/// Build an [`UncollapsedGpSpec`] from a single raw uncollapsed-GP likelihood candidate,
+/// verifying:
+/// 1. Every latent `z_gp[i]` is unconstrained continuous and carries exact `StdNormal` prior.
+/// 2. No other non-GP factor touches any `z_gp[i]` and no other `OpaqueLeaf` exists.
+/// 3. All kernel / mean / noise expressions depend solely on `core_coords`.
+/// 4. The residual core prior graph compiles cleanly to a [`CompiledDensity`].
+fn extract_uncollapsed_gp(
+    graph: &FactorGraph,
+    raws: &[RawUncollapsedGp],
+    requires_affine_peel: bool,
+) -> Option<UncollapsedGpSpec> {
+    if raws.len() != 1 {
+        return None;
+    }
+    let raw = &raws[0];
+    let n = raw.n_obs;
+    let dim = graph.dim();
+    if !(4..=512).contains(&n)
+        || n >= dim
+        || raw.z_slots.len() != n
+        || raw.sq_dist.len() != n * n
+        || raw.diag_jitter.len() != n
+        || raw.residual_offset.len() != n
+        || raw.opaque_factor_idx >= graph.factors().len()
+    {
+        return None;
+    }
+    // Map latent slots `z_slots` to distinct unconstrained continuous coordinates.
+    let mut elim_coords = Vec::with_capacity(n);
+    let mut elim_set = BTreeSet::new();
+    for &s in &raw.z_slots {
+        if s >= graph.n_slots() {
+            return None;
+        }
+        let blk = &graph.blocks()[graph.block_of_slot(s).0];
+        if !matches!(blk.ty, VarType::Continuous) {
+            return None;
+        }
+        let coord = blk.unc_offset + (s - blk.con_offset);
+        if coord >= dim || !elim_set.insert(coord) {
+            return None;
+        }
+        elim_coords.push(coord);
+    }
+    let core_coords: Vec<usize> = (0..dim).filter(|c| !elim_set.contains(c)).collect();
+    if core_coords.is_empty() {
+        return None;
+    }
+    let core_pos: BTreeMap<usize, usize> = core_coords
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (c, i))
+        .collect();
+
+    // Verify exact `StdNormal(z_gp[i])` prior on every eliminated coordinate, and ensure
+    // no other factor touches `elim_coords` and no other `OpaqueLeaf` exists.
+    let mut std_normal_seen = vec![false; n];
+    let mut std_normal_factors = BTreeSet::new();
+    let elim_local: BTreeMap<usize, usize> = elim_coords
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| (c, i))
+        .collect();
+
+    for (fi, f) in graph.factors().iter().enumerate() {
+        if fi == raw.opaque_factor_idx {
+            if !matches!(f.kind, FactorKind::OpaqueLeaf(_)) {
+                return None;
+            }
+            continue;
+        }
+        if matches!(f.kind, FactorKind::OpaqueLeaf(_)) {
+            return None;
+        }
+        let touches_elim = f.scope.iter().any(|c| elim_set.contains(c));
+        if touches_elim {
+            if matches!(f.kind, FactorKind::StdNormal)
+                && f.args.len() == 1
+                && let Some(Expr::Slot(c)) =
+                    tape_root_to_unc_expr(graph, &f.tape, f.args[0]).map(|e| simplify_expr(&e))
+                && let Some(&local_i) = elim_local.get(&c)
+                && !std_normal_seen[local_i]
+            {
+                std_normal_seen[local_i] = true;
+                std_normal_factors.insert(fi);
+            } else {
+                return None;
+            }
+        }
+    }
+    if std_normal_seen.iter().any(|&seen| !seen) {
+        return None;
+    }
+
+    // Compile kernel, scaling, offset, and noise expressions in unconstrained `core_coords`.
+    let r_scale_expr =
+        CompiledScalarExpr::from_expr(&expr_to_unc_core(graph, &raw.r_scale, &core_pos)?);
+    let r_rate_expr =
+        CompiledScalarExpr::from_expr(&expr_to_unc_core(graph, &raw.r_rate, &core_pos)?);
+    let alpha_expr =
+        CompiledScalarExpr::from_expr(&expr_to_unc_core(graph, &raw.alpha, &core_pos)?);
+    let sigma2_expr =
+        CompiledScalarExpr::from_expr(&expr_to_unc_core(graph, &raw.sigma2, &core_pos)?);
+    let mut residual_offset_exprs = Vec::with_capacity(n);
+    for off in &raw.residual_offset {
+        residual_offset_exprs.push(CompiledScalarExpr::from_expr(&expr_to_unc_core(
+            graph, off, &core_pos,
+        )?));
+    }
+
+    // Assemble the core-only prior `FactorGraph` over unconstrained `core_coords` (`0..c`),
+    // adding elementwise transform Jacobians for any constrained core parameters.
+    let mut core_prior_graph = FactorGraph::new();
+    core_prior_graph
+        .add_block("u_core", VarType::Continuous, &[core_coords.len()], false)
+        .ok()?;
+    for (j, &c) in core_coords.iter().enumerate() {
+        let blk = &graph.blocks()[graph.block_of_coord(c).0];
+        let jac_expr = match blk.ty {
+            VarType::Continuous => None,
+            VarType::Constrained(
+                SupportConstraint::LowerBound(_) | SupportConstraint::UpperBound(_),
+            ) => Some(Expr::Slot(j)),
+            VarType::Constrained(SupportConstraint::Bounded { lo, hi }) => {
+                let width = hi - lo;
+                if !(width > 0.0 && width.is_finite()) {
+                    return None;
+                }
+                let y = Expr::Slot(j);
+                Some(Expr::c(width.ln()) - (-y.clone()).softplus() - y.softplus())
+            }
+            _ => return None,
+        };
+        if let Some(je) = jac_expr {
+            core_prior_graph
+                .add_factor(format!("core_jacobian[{j}]"), FactorKind::Expression, &[je])
+                .ok()?;
+        }
+    }
+    for (fi, f) in graph.factors().iter().enumerate() {
+        if fi == raw.opaque_factor_idx || std_normal_factors.contains(&fi) {
+            continue;
+        }
+        let mut mapped_args = Vec::with_capacity(f.args.len());
+        for &arg in &f.args {
+            let unc = tape_root_to_unc_expr(graph, &f.tape, arg)?;
+            let slots = expr_slots(&unc);
+            if !slots.iter().all(|c| core_pos.contains_key(c)) {
+                return None;
+            }
+            mapped_args.push(simplify_expr(&unc.map_slots(&|c| core_pos[&c])));
+        }
+        core_prior_graph
+            .add_factor(f.label.clone(), f.kind.clone(), &mapped_args)
+            .ok()?;
+    }
+
+    // Verify the core prior graph compiles cleanly before advertising the spec.
+    if CompiledDensity::compile(&core_prior_graph).is_err() {
+        return None;
+    }
+
+    Some(UncollapsedGpSpec {
+        n_obs: n,
+        elim_coords,
+        core_coords,
+        sq_dist: raw.sq_dist.clone(),
+        diag_jitter: raw.diag_jitter.clone(),
+        r_scale_expr,
+        r_rate_expr,
+        alpha_expr,
+        residual_offset_exprs,
+        sigma2_expr,
+        includes_normal_norm: raw.includes_normal_norm,
+        core_prior_graph,
+        requires_affine_peel,
+    })
 }
 
 #[cfg(test)]
