@@ -170,6 +170,10 @@ pub struct V06RunConfig {
     /// `target` at probe points before the run and at released draws after it. The evaluation
     /// cap then limits compiled evaluations as well.
     pub enable_compiled_density: bool,
+    /// Use the [`ModelGraph`] only if its compiled density has been certified against `target`.
+    /// Otherwise the run is a black-box run, and [`V06Diagnostics::notes`] says why. For callers
+    /// that cannot vouch that the graph and `target` describe the same model.
+    pub require_certified_lift: bool,
     /// Look for signed permutations of the coordinates that preserve the density, such as those of
     /// the hidden units of a neural network. If there are any, warm up in one copy of the posterior
     /// and spread the draws over all of them.
@@ -199,6 +203,7 @@ impl Default for V06RunConfig {
             enable_whitebox_schur: true,
             max_schur_hvp_colors: 1,
             enable_compiled_density: true,
+            require_certified_lift: false,
             enable_symmetry: true,
             trace: None,
         }
@@ -2168,8 +2173,20 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
     };
 
     let Some(mg) = eligible_mg else {
-        let mut out = run_on_target(&target, model_graph, cfg, clock, false);
+        let trusted_mg = model_graph.filter(|_| !cfg.require_certified_lift);
+        let mut out = run_on_target(&target, trusted_mg, cfg, clock, false);
         out.diagnostics.oracle_evals = out.diagnostics.total_evals;
+        if let Some(mg) = model_graph.filter(|_| cfg.require_certified_lift) {
+            out.diagnostics.notes.push(if mg.dim == target.dim() {
+                "Lifted model not used: the compiled density is disabled, or the evaluation budget cannot pay for its checks".to_owned()
+            } else {
+                format!(
+                    "Lifted model not used: its dimension {} is not {}",
+                    mg.dim,
+                    target.dim()
+                )
+            });
+        }
         return out;
     };
 
@@ -2234,7 +2251,11 @@ pub fn run_cascade_v06_with_model<T: Target + Sync>(
         // If any certification ran and failed, the lift contradicted the oracle, so do not
         // trust the graph's structural certificates either. If nothing failed certification
         // (only compilation was unsupported), keep `model_graph` for structural passes.
-        let rerun_mg = if prior_checks > 0 { None } else { model_graph };
+        let rerun_mg = if prior_checks > 0 || cfg.require_certified_lift {
+            None
+        } else {
+            model_graph
+        };
         let rerun_cfg = remaining_cfg(prior_check_evals);
         let mut out = if let Some(left) = rerun_cfg.as_ref() {
             run_on_target(&target, rerun_mg, left, clock, false)
