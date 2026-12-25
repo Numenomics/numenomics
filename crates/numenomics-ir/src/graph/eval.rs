@@ -355,6 +355,27 @@ impl FactorGraph {
             let j = coords.map_or(i, |c| c[i]);
             let b = &self.blocks[self.coord_block(j)];
             let local = j - b.unc_offset;
+            let coord_has_forward =
+                any_forward && self.coord_factors[j].iter().any(|&fi| forward[fi]);
+            // Closed-form VJP for `Ordered` when no factor on `j` needs forward duals:
+            // avoids `O(K^2)` `exp` calls across the cutpoint block while staying bit-identical
+            // between full and subset gradients.
+            if !coord_has_forward
+                && matches!(b.ty, VarType::Constrained(SupportConstraint::Ordered))
+            {
+                let (mut d, t) = if local == 0 {
+                    (0.0, 1.0)
+                } else {
+                    (1.0, theta[j].exp())
+                };
+                if t != 0.0 {
+                    for s in (b.con_offset + local)..(b.con_offset + b.con_dim) {
+                        d += slot_adj[s] * t;
+                    }
+                }
+                *o = d;
+                continue;
+            }
             // Seed the transform: one coordinate for element-wise types, else the block.
             let (range, ljd) = if elementwise(&b.ty) {
                 seeds.clear();

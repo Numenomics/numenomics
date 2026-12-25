@@ -587,28 +587,21 @@ impl MarginalAdjoint {
     }
 
     /// Compute exact `d ln Z / d slot[s]` for all constrained slots in a single reverse pass.
-    /// Returns `Ok(true)` if handled, or `Ok(false)` to fall back to `directional`.
+    /// Handles all [`MemberForm`] variants (`Scalar`, hoisted & row-loop `LinearGaussian`,
+    /// and all `Mvn` precision forms) using Fisher's identity / EM Q-function adjoints:
+    ///
+    /// ```text
+    /// d ln Z / d theta = d/d theta [ c + w^T b - 1/2 w^T P w - 1/2 tr(Sigma P) ]_{w, Sigma fixed}.
+    /// ```
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn try_slot_grads(
         &self,
         spec: &GaussianMarginalSpec,
         src: &dyn SlotSource<f64>,
         slot_grad: &mut [f64],
     ) -> IrResult<bool> {
-        for form in &spec.forms {
-            match form {
-                MemberForm::Mvn { .. } => return Ok(false),
-                MemberForm::LinearGaussian { .. } | MemberForm::Scalar { .. } => {}
-            }
-        }
-        for (m, form) in spec.members.iter().zip(&spec.forms) {
-            if let MemberForm::LinearGaussian { .. } = form {
-                let FactorKind::LinearGaussian(lg) = &m.kind else {
-                    return Err(IrError::InvalidGraph("member form/kind mismatch".into()));
-                };
-                if lg.hoisted.is_some() {
-                    return Ok(false);
-                }
-            }
+        if !self.value.is_finite() {
+            return Ok(true);
         }
         let d = spec.dim;
         for (m, form) in spec.members.iter().zip(&spec.forms) {
@@ -676,7 +669,7 @@ impl MarginalAdjoint {
                 }
                 MemberForm::LinearGaussian { cols } => {
                     let FactorKind::LinearGaussian(lg) = &m.kind else {
-                        unreachable!()
+                        return Err(IrError::InvalidGraph("member form/kind mismatch".into()));
                     };
                     let off_count = match lg.offset {
                         OffsetKind::None => 0,
@@ -696,67 +689,280 @@ impl MarginalAdjoint {
                         .filter_map(|(j, c)| c.is_none().then_some(j))
                         .collect();
 
-                    for r in 0..lg.n {
-                        let row = &lg.design[r * lg.p..(r + 1) * lg.p];
-                        let mut r0 = lg.y[r];
-                        match lg.offset {
-                            OffsetKind::None => {}
-                            OffsetKind::Scalar => r0 -= vals[m.args[lg.p] as usize],
-                            OffsetKind::PerRow => r0 -= vals[m.args[lg.p + r] as usize],
+                    if let (Some(h), true, NoiseKind::SharedSigma) =
+                        (&lg.hoisted, lg.hoistable(), lg.noise)
+                    {
+                        let p = lg.p;
+                        #[allow(clippy::cast_precision_loss)]
+                        let nf = lg.n as f64;
+                        let s_node = m.args[noise0];
+                        let sigma = vals[s_node as usize];
+                        let tau = 1.0 / (sigma * sigma);
+                        let o = matches!(lg.offset, OffsetKind::Scalar)
+                            .then(|| vals[m.args[p] as usize]);
+                        // Joint coefficient vector `z`: eliminated entries use `w[k]`, kept use `arg[j]`.
+                        let z: Vec<f64> = cols
+                            .iter()
+                            .enumerate()
+                            .map(|(j, c)| match *c {
+                                Some(k) => self.w[k],
+                                None => vals[m.args[j] as usize],
+                            })
+                            .collect();
+                        // Single `O(p^2)` Gram matvec `gz = G z`.
+                        let mut gz = vec![0.0; p];
+                        for j in 0..p {
+                            let grow = &h.gram[j * p..(j + 1) * p];
+                            let mut acc = 0.0;
+                            for (&gjl, &zl) in grow.iter().zip(&z) {
+                                acc += gjl * zl;
+                            }
+                            gz[j] = acc;
                         }
+                        // Kept coordinate adjoints: `d E / d x_j = tau * (g_j - (G z)_j)`.
                         for &j in &kept_cols {
-                            let aij = row[j];
-                            if aij != 0.0 {
-                                r0 -= aij * vals[m.args[j] as usize];
-                            }
+                            let gj = h.aty[j] - o.map_or(0.0, |ov| ov * h.at1[j]);
+                            adj[m.args[j] as usize] += tau * (gj - gz[j]);
                         }
-                        let mut u = 0.0;
-                        let mut csc = 0.0;
-                        for &(j1, k1) in &elim_cols {
-                            let a1 = row[j1];
-                            if a1 == 0.0 {
-                                continue;
-                            }
-                            u -= a1 * self.w[k1];
-                            let srow = &self.sigma[k1 * d..(k1 + 1) * d];
-                            let mut sc = 0.0;
-                            for &(j2, k2) in &elim_cols {
-                                sc += srow[k2] * row[j2];
-                            }
-                            csc += a1 * sc;
+                        // Scalar offset adjoint: `d E / d o = tau * (sum_y - n * o - (A^T 1)^T z)`.
+                        if let Some(ov) = o {
+                            let at1_dot_z: f64 = h.at1.iter().zip(&z).map(|(&a, &zv)| a * zv).sum();
+                            adj[m.args[p] as usize] += tau * (h.sum_y - nf * ov - at1_dot_z);
                         }
-                        let res_m = r0 + u;
-                        let quad_term = res_m * res_m + csc;
-                        let gamma = match lg.noise {
-                            NoiseKind::SharedSigma => {
-                                let s_node = m.args[noise0];
-                                let s = vals[s_node as usize];
-                                let g = 1.0 / (s * s);
-                                adj[s_node as usize] += (g * quad_term - 1.0) / s;
-                                g
+                        // Noise scale adjoint: `d E / d sigma = (tau * (Q(z, o) + tr(G_EE Sigma)) - n) / sigma`.
+                        if !m.tape.is_const(s_node) {
+                            let mut quad_mean =
+                                h.yty + o.map_or(0.0, |ov| -2.0 * ov * h.sum_y + nf * ov * ov);
+                            for j in 0..p {
+                                let gj = h.aty[j] - o.map_or(0.0, |ov| ov * h.at1[j]);
+                                quad_mean += z[j] * (gz[j] - 2.0 * gj);
                             }
-                            NoiseKind::PerRowLogVariance => {
-                                let lv_node = m.args[noise0 + r];
-                                let g = (-vals[lv_node as usize]).exp();
-                                adj[lv_node as usize] += -0.5 + 0.5 * g * quad_term;
-                                g
+                            let mut tr_term = 0.0;
+                            for &(j1, k1) in &elim_cols {
+                                let grow = &h.gram[j1 * p..(j1 + 1) * p];
+                                let srow = &self.sigma[k1 * d..(k1 + 1) * d];
+                                let mut acc = 0.0;
+                                for &(j2, k2) in &elim_cols {
+                                    acc += grow[j2] * srow[k2];
+                                }
+                                tr_term += acc;
                             }
-                        };
-                        let d_off = gamma * res_m;
-                        match lg.offset {
-                            OffsetKind::None => {}
-                            OffsetKind::Scalar => adj[m.args[lg.p] as usize] += d_off,
-                            OffsetKind::PerRow => adj[m.args[lg.p + r] as usize] += d_off,
+                            adj[s_node as usize] += (tau * (quad_mean + tr_term) - nf) / sigma;
                         }
-                        for &j in &kept_cols {
-                            let aij = row[j];
-                            if aij != 0.0 {
-                                adj[m.args[j] as usize] += d_off * aij;
+                    } else {
+                        for r in 0..lg.n {
+                            let row = &lg.design[r * lg.p..(r + 1) * lg.p];
+                            let mut r0 = lg.y[r];
+                            match lg.offset {
+                                OffsetKind::None => {}
+                                OffsetKind::Scalar => r0 -= vals[m.args[lg.p] as usize],
+                                OffsetKind::PerRow => r0 -= vals[m.args[lg.p + r] as usize],
+                            }
+                            for &j in &kept_cols {
+                                let aij = row[j];
+                                if aij != 0.0 {
+                                    r0 -= aij * vals[m.args[j] as usize];
+                                }
+                            }
+                            let mut u = 0.0;
+                            let mut csc = 0.0;
+                            for &(j1, k1) in &elim_cols {
+                                let a1 = row[j1];
+                                if a1 == 0.0 {
+                                    continue;
+                                }
+                                u -= a1 * self.w[k1];
+                                let srow = &self.sigma[k1 * d..(k1 + 1) * d];
+                                let mut sc = 0.0;
+                                for &(j2, k2) in &elim_cols {
+                                    sc += srow[k2] * row[j2];
+                                }
+                                csc += a1 * sc;
+                            }
+                            let res_m = r0 + u;
+                            let quad_term = res_m * res_m + csc;
+                            let gamma = match lg.noise {
+                                NoiseKind::SharedSigma => {
+                                    let s_node = m.args[noise0];
+                                    let s = vals[s_node as usize];
+                                    let g = 1.0 / (s * s);
+                                    adj[s_node as usize] += (g * quad_term - 1.0) / s;
+                                    g
+                                }
+                                NoiseKind::PerRowLogVariance => {
+                                    let lv_node = m.args[noise0 + r];
+                                    let g = (-vals[lv_node as usize]).exp();
+                                    adj[lv_node as usize] += -0.5 + 0.5 * g * quad_term;
+                                    g
+                                }
+                            };
+                            let d_off = gamma * res_m;
+                            match lg.offset {
+                                OffsetKind::None => {}
+                                OffsetKind::Scalar => adj[m.args[lg.p] as usize] += d_off,
+                                OffsetKind::PerRow => adj[m.args[lg.p + r] as usize] += d_off,
+                            }
+                            for &j in &kept_cols {
+                                let aij = row[j];
+                                if aij != 0.0 {
+                                    adj[m.args[j] as usize] += d_off * aij;
+                                }
                             }
                         }
                     }
                 }
-                MemberForm::Mvn { .. } => unreachable!(),
+                MemberForm::Mvn { r } => {
+                    let FactorKind::MultiNormalPrec(mv) = &m.kind else {
+                        return Err(IrError::InvalidGraph("member form/kind mismatch".into()));
+                    };
+                    let dm = mv.d;
+                    match &mv.prec {
+                        PrecisionKind::Diagonal => {
+                            for i in 0..dm {
+                                let qi_node = m.args[2 * dm + i];
+                                let qi = vals[qi_node as usize];
+                                let ri = &r[i];
+                                let r0 = vals[ri.offset as usize];
+                                let mut u = 0.0;
+                                for &(k, c) in &ri.terms {
+                                    u += self.w[k] * vals[c as usize];
+                                }
+                                let mut csc = 0.0;
+                                for &(k1, c1) in &ri.terms {
+                                    let v1 = vals[c1 as usize];
+                                    let srow = &self.sigma[k1 * d..(k1 + 1) * d];
+                                    let mut s = 0.0;
+                                    for &(k2, c2) in &ri.terms {
+                                        s += srow[k2] * vals[c2 as usize];
+                                    }
+                                    csc += v1 * s;
+                                }
+                                let res_m = r0 + u;
+                                adj[qi_node as usize] += 0.5 * (1.0 / qi - (res_m * res_m + csc));
+                                adj[ri.offset as usize] += -qi * res_m;
+                                for &(k1, c1) in &ri.terms {
+                                    let srow = &self.sigma[k1 * d..(k1 + 1) * d];
+                                    let mut sigma_c = 0.0;
+                                    for &(k2, c2) in &ri.terms {
+                                        sigma_c += srow[k2] * vals[c2 as usize];
+                                    }
+                                    adj[c1 as usize] += -qi * (res_m * self.w[k1] + sigma_c);
+                                }
+                            }
+                        }
+                        PrecisionKind::DenseScaled { q0, .. }
+                        | PrecisionKind::SemiDefiniteScaled { q0, .. } => {
+                            #[allow(clippy::cast_precision_loss)]
+                            let rf = match &mv.prec {
+                                PrecisionKind::DenseScaled { .. } => dm as f64,
+                                PrecisionKind::SemiDefiniteScaled { rank, .. } => *rank as f64,
+                                PrecisionKind::Diagonal => unreachable!(),
+                            };
+                            let s_node = m.args[2 * dm];
+                            let s = vals[s_node as usize];
+                            // Residual mean `res_i = r0_i + sum_{(k, c)} c_{ik} w_k`.
+                            let mut res = vec![0.0; dm];
+                            for i in 0..dm {
+                                let mut v = vals[r[i].offset as usize];
+                                for &(k, c) in &r[i].terms {
+                                    v += vals[c as usize] * self.w[k];
+                                }
+                                res[i] = v;
+                            }
+                            // `q_res = Q0 * res` and `quad_mean = res^T Q0 res` (skips zero entries).
+                            let mut q_res = vec![0.0; dm];
+                            let mut quad_mean = 0.0;
+                            for i in 0..dm {
+                                let qrow = &q0[i * dm..(i + 1) * dm];
+                                let mut qri = 0.0;
+                                for j in 0..dm {
+                                    let qij = qrow[j];
+                                    if qij != 0.0 {
+                                        qri += qij * res[j];
+                                    }
+                                }
+                                q_res[i] = qri;
+                                quad_mean += res[i] * qri;
+                                adj[r[i].offset as usize] += -s * qri;
+                            }
+                            let any_nonconst_c = r
+                                .iter()
+                                .any(|f| f.terms.iter().any(|&(_, c)| !m.tape.is_const(c)));
+                            let all_single = r.iter().all(|f| f.terms.len() <= 1);
+                            if !any_nonconst_c && all_single {
+                                if !m.tape.is_const(s_node) {
+                                    let single: Vec<Option<(usize, f64)>> = r
+                                        .iter()
+                                        .map(|f| {
+                                            f.terms.first().map(|&(k, c)| (k, vals[c as usize]))
+                                        })
+                                        .collect();
+                                    let mut tr_term = 0.0;
+                                    for i in 0..dm {
+                                        let Some((ki, ci)) = single[i] else {
+                                            continue;
+                                        };
+                                        let qrow = &q0[i * dm..(i + 1) * dm];
+                                        let srow = &self.sigma[ki * d..(ki + 1) * d];
+                                        let mut acc = 0.0;
+                                        for j in 0..dm {
+                                            let qij = qrow[j];
+                                            if qij != 0.0
+                                                && let Some((kj, cj)) = single[j]
+                                            {
+                                                acc += qij * cj * srow[kj];
+                                            }
+                                        }
+                                        tr_term += ci * acc;
+                                    }
+                                    adj[s_node as usize] += 0.5 * (rf / s - (quad_mean + tr_term));
+                                }
+                            } else {
+                                // General sparse `C`: compute `(C Sigma)_{i, l}` for active `w`
+                                // coordinates `l`, then `(Q0 C Sigma)_{i, k}` for every `(k, c)`.
+                                let mut active_w: Vec<usize> = r
+                                    .iter()
+                                    .flat_map(|f| f.terms.iter().map(|&(k, _)| k))
+                                    .collect();
+                                active_w.sort_unstable();
+                                active_w.dedup();
+                                let a = active_w.len();
+                                let mut cs = vec![0.0; dm * a];
+                                for i in 0..dm {
+                                    let cs_row = &mut cs[i * a..(i + 1) * a];
+                                    for &(k, c) in &r[i].terms {
+                                        let cv = vals[c as usize];
+                                        let srow = &self.sigma[k * d..(k + 1) * d];
+                                        for (loc_l, &wl) in active_w.iter().enumerate() {
+                                            cs_row[loc_l] += cv * srow[wl];
+                                        }
+                                    }
+                                }
+                                let mut tr_term = 0.0;
+                                for i in 0..dm {
+                                    let qrow = &q0[i * dm..(i + 1) * dm];
+                                    for &(k, c) in &r[i].terms {
+                                        let loc_k = active_w
+                                            .binary_search(&k)
+                                            .expect("active_w contains every term index");
+                                        let mut qcs_ik = 0.0;
+                                        for j in 0..dm {
+                                            let qij = qrow[j];
+                                            if qij != 0.0 {
+                                                qcs_ik += qij * cs[j * a + loc_k];
+                                            }
+                                        }
+                                        tr_term += vals[c as usize] * qcs_ik;
+                                        adj[c as usize] += -s * (q_res[i] * self.w[k] + qcs_ik);
+                                    }
+                                }
+                                if !m.tape.is_const(s_node) {
+                                    adj[s_node as usize] += 0.5 * (rf / s - (quad_mean + tr_term));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             m.tape.reverse_grad(&vals, &mut adj, slot_grad);
         }

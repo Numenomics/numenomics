@@ -498,3 +498,180 @@ fn heteroscedastic_per_row_log_variance_recovers_log_sigma_intercept() {
         "mu_g mean {mu_mean} should recover ~{mu_g_true} (not 2x)"
     );
 }
+
+/// End-to-end `run_cascade_v06` benchmark for 10WH Win #4 (IR `LinearGaussian`, `MultiNormalPrec`, `GpMarginal`).
+/// Run with:
+/// `cargo test --release -p numenomics-vnext --test gp_models bench_e2e_cascade_v06_ir_models -- --ignored --nocapture`
+#[test]
+#[ignore = "microbenchmark"]
+fn bench_e2e_cascade_v06_ir_models() {
+    use numenomics_ir::graph::{MvnPrecSpec, PrecisionKind};
+    use numenomics_ir::planner::gp_marginal::{GpKernel, GpMarginalModel};
+    use numenomics_vnext::cascade::v06::{V06RunConfig, run_cascade_v06};
+    use numenomics_vnext::target::{GraphTarget, Target};
+    use std::time::Instant;
+
+    let mut r = rng(4242);
+    let cfg = V06RunConfig {
+        n_chains: 2,
+        draws_per_chain: 40,
+        seed: 7,
+        parallel_chains: false,
+        ..V06RunConfig::default()
+    };
+
+    // 1. End-to-end `run_cascade_v06` on IR hoisted LinearGaussian (P=60, N=1000)
+    {
+        let (n, p) = (1000, 60);
+        let design: Vec<f64> = (0..n * p).map(|_| 0.25 * r.normal_f64()).collect();
+        let y: Vec<f64> = (0..n).map(|_| r.normal_f64()).collect();
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", VarType::Continuous, &[p], false).unwrap();
+        let sigma = g
+            .add_block(
+                "sigma",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        for j in 0..p {
+            g.add_factor(format!("xp[{j}]"), FactorKind::StdNormal, &[g.var(x, j)])
+                .unwrap();
+        }
+        g.add_factor(
+            "sp",
+            FactorKind::Normal,
+            &[g.var(sigma, 0), Expr::c(1.0), Expr::c(0.5)],
+        )
+        .unwrap();
+        let mut args: Vec<Expr> = (0..p).map(|j| g.var(x, j)).collect();
+        args.push(g.var(sigma, 0));
+        let mut spec = LinearGaussianSpec {
+            y,
+            design,
+            n,
+            p,
+            offset: OffsetKind::None,
+            noise: NoiseKind::SharedSigma,
+            hoisted: None,
+        };
+        spec.hoist();
+        g.add_factor("y", FactorKind::LinearGaussian(Box::new(spec)), &args)
+            .unwrap();
+        let target = GraphTarget::new(std::sync::Arc::new(g));
+        let t0 = Instant::now();
+        let out = run_cascade_v06(&target, &cfg);
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let n_draws: usize = out.chains.iter().map(Vec::len).sum();
+        println!(
+            "E2E run_cascade_v06 LinearGaussian (P={p}, N={n}): {ms:.1} ms (evals={}, draws={n_draws})",
+            out.diagnostics.total_evals,
+        );
+    }
+
+    // 2. End-to-end `run_cascade_v06` on IR MultiNormalPrec (D=60)
+    {
+        let d = 60;
+        let mut q0 = vec![0.0; d * d];
+        for i in 0..d {
+            q0[i * d + i] = 2.5;
+            if i + 1 < d {
+                q0[i * d + i + 1] = -0.7;
+                q0[(i + 1) * d + i] = -0.7;
+            }
+        }
+        let mut l = q0.clone();
+        numenomics_ir::linalg::cholesky_f64(&mut l, d).unwrap();
+        let log_det_q0 = numenomics_ir::linalg::chol_log_det(&l, d);
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", VarType::Continuous, &[d], false).unwrap();
+        let s = g
+            .add_block(
+                "s",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        g.add_factor(
+            "sp",
+            FactorKind::Normal,
+            &[g.var(s, 0), Expr::c(1.0), Expr::c(0.5)],
+        )
+        .unwrap();
+        let mut args: Vec<Expr> = (0..d).map(|i| g.var(x, i)).collect();
+        args.extend((0..d).map(|_| Expr::c(0.0)));
+        args.push(g.var(s, 0));
+        g.add_factor(
+            "mvn",
+            FactorKind::MultiNormalPrec(Box::new(MvnPrecSpec {
+                d,
+                prec: PrecisionKind::DenseScaled { q0, log_det_q0 },
+            })),
+            &args,
+        )
+        .unwrap();
+        let target = GraphTarget::new(std::sync::Arc::new(g));
+        let t0 = Instant::now();
+        let out = run_cascade_v06(&target, &cfg);
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let n_draws: usize = out.chains.iter().map(Vec::len).sum();
+        println!(
+            "E2E run_cascade_v06 MultiNormalPrec (D={d}): {ms:.1} ms (evals={}, draws={n_draws})",
+            out.diagnostics.total_evals,
+        );
+    }
+
+    // 3. End-to-end `run_cascade_v06` on GpMarginalModel (N=120) hyperparameter target + conditional readout
+    {
+        struct GpHyperTarget(GpMarginalModel);
+        impl Target for GpHyperTarget {
+            fn dim(&self) -> usize {
+                3
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let (a, l, s) = (x[0].exp(), x[1].exp(), x[2].exp());
+                let prior = -0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+                self.0
+                    .marginal_log_density(None, a, l, s)
+                    .map_or(f64::NEG_INFINITY, |lz| lz + prior)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let (a, l, s) = (x[0].exp(), x[1].exp(), x[2].exp());
+                let prior = -0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+                if let Ok(g) = self.0.marginal_log_density_grad(None, a, l, s) {
+                    grad[0] = g.d_alpha * a - x[0];
+                    grad[1] = g.d_ell * l - x[1];
+                    grad[2] = g.d_sigma * s - x[2];
+                    g.log_z + prior
+                } else {
+                    grad.fill(0.0);
+                    f64::NEG_INFINITY
+                }
+            }
+        }
+        let n = 120_usize;
+        let xs: Vec<f64> = (0..n).map(|i| i as f64 / n as f64).collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| (4.0 * i as f64 / n as f64).sin() + 0.15 * r.normal_f64())
+            .collect();
+        let model = GpMarginalModel::new(xs, 1, y, GpKernel::SquaredExponential).unwrap();
+        let target = GpHyperTarget(model);
+        let t0 = Instant::now();
+        let out = run_cascade_v06(&target, &cfg);
+        let sample_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        for d in out.chains.iter().flatten().take(20) {
+            let _ = target
+                .0
+                .conditional(None, d[0].exp(), d[1].exp(), d[2].exp())
+                .unwrap();
+        }
+        let cond_ms = t1.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "E2E run_cascade_v06 GpMarginal (N={n}): sample={sample_ms:.1} ms (evals={}), 20x conditional={cond_ms:.1} ms",
+            out.diagnostics.total_evals
+        );
+    }
+}

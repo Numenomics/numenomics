@@ -47,13 +47,31 @@ pub(crate) fn log_density<T: Real>(f: &FactorNode, src: &dyn SlotSource<T>) -> I
     log_density_from_vals(f, &vals, src)
 }
 
+/// `true` if `kind` has a closed-form `O(cost(value))` reverse-mode argument adjoint.
+const fn has_analytic_reverse(kind: &FactorKind) -> bool {
+    matches!(
+        kind,
+        FactorKind::LinearGaussian(_)
+            | FactorKind::MultiNormalPrec(_)
+            | FactorKind::MultinomialLogit { .. }
+            | FactorKind::Multinomial { .. }
+            | FactorKind::CategoricalLogit { .. }
+            | FactorKind::Categorical { .. }
+            | FactorKind::OrderedLogistic { .. }
+            | FactorKind::OrderedProbit { .. }
+    )
+}
+
 /// Value of `f` with its slot gradient added to `slot_grad`, by reverse mode through the
-/// tape. Only the density in its own arguments is differentiated forward, one pass per
-/// distinct argument, so a GLM row costs `O(|tape|)` whatever its number of predictors.
+/// tape. Vector/matrix factor families compute exact closed-form argument adjoints in a
+/// single pass; remaining tape factors differentiate the density in its own live arguments
+/// forward (one pass per distinct argument), so a GLM row costs `O(|tape|)` whatever its
+/// number of predictors.
 ///
 /// Returns `None`, with `slot_grad` untouched, when forward mode per coordinate is the
-/// better or only choice: planner marginals, opaque leaves, and factors that read no more
-/// than one coordinate beyond their live argument count. The choice never depends on the point.
+/// better or only choice: planner marginals, opaque leaves, and non-analytic factors that
+/// read no more than one coordinate beyond their live argument count. The choice never
+/// depends on the point or on any subset of requested coordinates.
 ///
 /// # Errors
 /// See [`log_density`].
@@ -62,10 +80,6 @@ pub(crate) fn reverse_grad(
     src: &dyn SlotSource<f64>,
     slot_grad: &mut [f64],
 ) -> IrResult<Option<f64>> {
-    // Two forward passes cost no more than a value, one argument pass and a reverse sweep.
-    if f.scope.len() <= 2 {
-        return Ok(None);
-    }
     // An aggregated cell is `count` copies of its member template.
     let (node, scale) = match &f.kind {
         #[allow(clippy::cast_precision_loss)]
@@ -78,6 +92,26 @@ pub(crate) fn reverse_grad(
             FactorKind::OpaqueLeaf(_) | FactorKind::AggregatedCell(_)
         )
     {
+        return Ok(None);
+    }
+    if has_analytic_reverse(&node.kind) {
+        if f.scope.is_empty() {
+            return Ok(None);
+        }
+        let vals = node.tape.eval(src, None)?;
+        let mut adj = vec![0.0; vals.len()];
+        let value = analytic_reverse_args(node, scale, &vals, &mut adj);
+        if value.is_finite() {
+            node.tape.reverse_grad(&vals, &mut adj, slot_grad);
+        }
+        return Ok(Some(if matches!(f.kind, FactorKind::AggregatedCell(_)) {
+            value.scale(scale)
+        } else {
+            value
+        }));
+    }
+    // Two forward passes cost no more than a value, one argument pass and a reverse sweep.
+    if f.scope.len() <= 2 {
         return Ok(None);
     }
     let mut roots: Vec<u32> = node
@@ -108,6 +142,441 @@ pub(crate) fn reverse_grad(
     } else {
         value
     }))
+}
+
+/// Exact `d/dx ln Phi(x) = phi(x) / Phi(x)`, computed stably in log space.
+#[inline]
+fn normal_lcdf_deriv(x: f64, lp: f64) -> f64 {
+    ((-0.5 * x * x) - lp).exp() * (-HALF_LN_2PI).exp()
+}
+
+/// Closed-form single-pass value and argument adjoints for multi-argument factor families.
+///
+/// The primal value matches [`log_density_from_vals::<f64>`] operation for operation so
+/// `eval_log_density_grad` stays bit-identical to `eval_log_density`.
+#[allow(clippy::too_many_lines)]
+fn analytic_reverse_args(node: &FactorNode, scale: f64, vals: &[f64], adj: &mut [f64]) -> f64 {
+    let args = &node.args;
+    let a = |i: usize| vals[args[i] as usize];
+    match &node.kind {
+        FactorKind::LinearGaussian(spec) => linear_gaussian_reverse(spec, args, scale, vals, adj),
+        FactorKind::MultiNormalPrec(spec) => mvn_prec_reverse(spec, args, scale, vals, adj),
+        FactorKind::MultinomialLogit { counts } => {
+            let k_len = counts.len();
+            let etas: Vec<f64> = (0..k_len).map(a).collect();
+            let total = etas.iter().enumerate().fold(0.0, |acc, (i, &e)| {
+                #[allow(clippy::cast_precision_loss)]
+                let ci = counts[i] as f64;
+                acc + e * ci
+            });
+            #[allow(clippy::cast_precision_loss)]
+            let n_total = counts.iter().sum::<u64>() as f64;
+            let lse = special::logsumexp(&etas);
+            let lp = multinomial_const(counts) + total - lse * n_total;
+            if lp.is_finite() && lse.is_finite() {
+                for (i, &ci_u) in counts.iter().enumerate() {
+                    #[allow(clippy::cast_precision_loss)]
+                    let ci = ci_u as f64;
+                    let p_i = (etas[i] - lse).exp();
+                    adj[args[i] as usize] += scale * (ci - n_total * p_i);
+                }
+            }
+            lp
+        }
+        FactorKind::Multinomial { counts } => {
+            let lp = multinomial_const(counts) + term_sum(counts, &|i| a(i).ln());
+            if lp.is_finite() {
+                for (i, &ci) in counts.iter().enumerate() {
+                    if ci > 0 {
+                        #[allow(clippy::cast_precision_loss)]
+                        let cf = ci as f64;
+                        adj[args[i] as usize] += scale * (cf / a(i));
+                    }
+                }
+            }
+            lp
+        }
+        FactorKind::CategoricalLogit { k, n_cat } => {
+            let etas: Vec<f64> = (0..*n_cat).map(a).collect();
+            let lse = special::logsumexp(&etas);
+            let lp = etas[*k - 1] - lse;
+            if lp.is_finite() && lse.is_finite() {
+                for (i, &eta_i) in etas.iter().enumerate() {
+                    let p_i = (eta_i - lse).exp();
+                    let ind = if i + 1 == *k { 1.0 } else { 0.0 };
+                    adj[args[i] as usize] += scale * (ind - p_i);
+                }
+            }
+            lp
+        }
+        FactorKind::Categorical { k, .. } => {
+            let p = a(*k - 1);
+            let lp = p.ln();
+            if lp.is_finite() {
+                adj[args[*k - 1] as usize] += scale / p;
+            }
+            lp
+        }
+        FactorKind::OrderedLogistic { k, n_cat } => {
+            let (k, n_cat) = (*k, *n_cat);
+            let eta = a(0);
+            if k == 1 {
+                let x = a(1) - eta;
+                let lp = x.log_sigmoid();
+                if lp.is_finite() {
+                    let g = scale * special::sigmoid(-x);
+                    adj[args[1] as usize] += g;
+                    adj[args[0] as usize] -= g;
+                }
+                lp
+            } else if k == n_cat {
+                let x = eta - a(n_cat - 1);
+                let lp = x.log_sigmoid();
+                if lp.is_finite() {
+                    let g = scale * special::sigmoid(-x);
+                    adj[args[0] as usize] += g;
+                    adj[args[n_cat - 1] as usize] -= g;
+                }
+                lp
+            } else {
+                let d_lo = eta - a(k - 1);
+                let d_hi = eta - a(k);
+                let lo = d_lo.log_sigmoid();
+                let hi = d_hi.log_sigmoid();
+                let diff = hi - lo;
+                let lp = lo + log1m_exp(&diff);
+                if lp.is_finite() {
+                    let w = if diff > -core::f64::consts::LN_2 {
+                        diff.exp() / (-diff.exp_m1())
+                    } else {
+                        let e = diff.exp();
+                        e / (1.0 - e)
+                    };
+                    // Multiply `(1 + w)` by `sigmoid(-d_lo)` before scaling so extreme positive
+                    // tails never overflow `scale * w`.
+                    let g_lo = (1.0 + w) * special::sigmoid(-d_lo);
+                    let g_hi = -w * special::sigmoid(-d_hi);
+                    adj[args[0] as usize] += scale * (g_lo + g_hi);
+                    adj[args[k - 1] as usize] -= scale * g_lo;
+                    adj[args[k] as usize] -= scale * g_hi;
+                }
+                lp
+            }
+        }
+        FactorKind::OrderedProbit { k, n_cat } => {
+            let (k, n_cat) = (*k, *n_cat);
+            let eta = a(0);
+            if k == 1 {
+                let x = a(1) - eta;
+                let lp = x.normal_lcdf();
+                if lp.is_finite() {
+                    let g = scale * normal_lcdf_deriv(x, lp);
+                    adj[args[1] as usize] += g;
+                    adj[args[0] as usize] -= g;
+                }
+                lp
+            } else if k == n_cat {
+                let x = eta - a(n_cat - 1);
+                let lp = x.normal_lcdf();
+                if lp.is_finite() {
+                    let g = scale * normal_lcdf_deriv(x, lp);
+                    adj[args[0] as usize] += g;
+                    adj[args[n_cat - 1] as usize] -= g;
+                }
+                lp
+            } else {
+                let d_lo = a(k - 1) - eta;
+                let d_hi = a(k) - eta;
+                let lp = if d_lo > 0.0 {
+                    let hi = d_lo.normal_lccdf();
+                    let lo = d_hi.normal_lccdf();
+                    f64::log_diff_exp(&hi, &lo)
+                } else {
+                    let lo = d_lo.normal_lcdf();
+                    let hi = d_hi.normal_lcdf();
+                    f64::log_diff_exp(&hi, &lo)
+                };
+                if lp.is_finite() {
+                    // Exact log-space ratios `phi(d_hi) / (Phi(d_hi) - Phi(d_lo))` and
+                    // `phi(d_lo) / (Phi(d_hi) - Phi(d_lo))`, avoiding overflow in extreme tails.
+                    let g_hi = ((-0.5 * d_hi * d_hi) - HALF_LN_2PI - lp).exp();
+                    let g_lo = ((-0.5 * d_lo * d_lo) - HALF_LN_2PI - lp).exp();
+                    adj[args[k] as usize] += scale * g_hi;
+                    adj[args[k - 1] as usize] -= scale * g_lo;
+                    adj[args[0] as usize] += scale * (g_lo - g_hi);
+                }
+                lp
+            }
+        }
+        _ => unreachable!("analytic_reverse_args called on unsupported factor kind"),
+    }
+}
+
+/// Single-sweep value + reverse argument adjoints for [`LinearGaussianSpec`].
+fn linear_gaussian_reverse(
+    spec: &LinearGaussianSpec,
+    args: &[u32],
+    scale: f64,
+    vals: &[f64],
+    adj: &mut [f64],
+) -> f64 {
+    let (n, p) = (spec.n, spec.p);
+    #[allow(clippy::cast_precision_loss)]
+    let nf = n as f64;
+    let n_off = match spec.offset {
+        OffsetKind::None => 0,
+        OffsetKind::Scalar => 1,
+        OffsetKind::PerRow => n,
+    };
+    let x: Vec<f64> = (0..p).map(|j| vals[args[j] as usize]).collect();
+    let noise0 = p + n_off;
+    match spec.noise {
+        NoiseKind::SharedSigma => {
+            let sigma = vals[args[noise0] as usize];
+            if let (Some(h), true) = (&spec.hoisted, spec.hoistable()) {
+                let o = match spec.offset {
+                    OffsetKind::Scalar => Some(vals[args[p] as usize]),
+                    _ => None,
+                };
+                let mut rr = h.yty;
+                let mut lin = 0.0;
+                let mut gx = vec![0.0; p];
+                let mut coefs = vec![0.0; p];
+                for j in 0..p {
+                    let mut coef = h.aty[j];
+                    if let Some(ov) = o {
+                        coef -= ov * h.at1[j];
+                    }
+                    coefs[j] = coef;
+                    lin += coef * x[j];
+                    let grow = &h.gram[j * p..(j + 1) * p];
+                    let mut row = 0.0;
+                    for k in 0..p {
+                        let g = grow[k];
+                        if g != 0.0 {
+                            row += x[k] * g;
+                        }
+                    }
+                    gx[j] = row;
+                    rr += row * x[j];
+                }
+                rr -= lin * 2.0;
+                if let Some(ov) = o {
+                    rr = rr - ov * (2.0 * h.sum_y) + (ov * ov) * nf;
+                }
+                let lp = -sigma.ln() * nf - (nf * HALF_LN_2PI) - rr / ((sigma * sigma) * 2.0);
+                if lp.is_finite() {
+                    let inv_s2 = 1.0 / (sigma * sigma);
+                    let s_tau = scale * inv_s2;
+                    for j in 0..p {
+                        adj[args[j] as usize] += s_tau * (coefs[j] - gx[j]);
+                    }
+                    if let Some(ov) = o {
+                        let at1_dot_x: f64 = h.at1.iter().zip(&x).map(|(&a, &xj)| a * xj).sum();
+                        adj[args[p] as usize] += s_tau * (h.sum_y - nf * ov - at1_dot_x);
+                    }
+                    adj[args[noise0] as usize] += scale * (inv_s2 * rr - nf) / sigma;
+                }
+                lp
+            } else {
+                let mut rr = 0.0;
+                let mut at_res = vec![0.0; p];
+                let mut sum_res = 0.0;
+                let mut res_per_row = if matches!(spec.offset, OffsetKind::PerRow) {
+                    Vec::with_capacity(n)
+                } else {
+                    Vec::new()
+                };
+                for r in 0..n {
+                    let row = &spec.design[r * p..(r + 1) * p];
+                    let mut m = match spec.offset {
+                        OffsetKind::None => 0.0,
+                        OffsetKind::Scalar => vals[args[p] as usize],
+                        OffsetKind::PerRow => vals[args[p + r] as usize],
+                    };
+                    for (aij, &xj) in row.iter().zip(&x) {
+                        if *aij != 0.0 {
+                            m += xj * *aij;
+                        }
+                    }
+                    let res = spec.y[r] - m;
+                    rr += res * res;
+                    sum_res += res;
+                    if matches!(spec.offset, OffsetKind::PerRow) {
+                        res_per_row.push(res);
+                    }
+                    for (acc, &aij) in at_res.iter_mut().zip(row) {
+                        *acc += aij * res;
+                    }
+                }
+                let lp = -sigma.ln() * nf - (nf * HALF_LN_2PI) - rr / ((sigma * sigma) * 2.0);
+                if lp.is_finite() {
+                    let inv_s2 = 1.0 / (sigma * sigma);
+                    let s_tau = scale * inv_s2;
+                    for j in 0..p {
+                        adj[args[j] as usize] += s_tau * at_res[j];
+                    }
+                    match spec.offset {
+                        OffsetKind::None => {}
+                        OffsetKind::Scalar => adj[args[p] as usize] += s_tau * sum_res,
+                        OffsetKind::PerRow => {
+                            for (r, &res) in res_per_row.iter().enumerate() {
+                                adj[args[p + r] as usize] += s_tau * res;
+                            }
+                        }
+                    }
+                    adj[args[noise0] as usize] += scale * (inv_s2 * rr - nf) / sigma;
+                }
+                lp
+            }
+        }
+        NoiseKind::PerRowLogVariance => {
+            let mut lp = -nf * HALF_LN_2PI;
+            let mut x_adj = vec![0.0; p];
+            let mut scalar_off_adj = 0.0;
+            // Defer writing into `adj` until `lp.is_finite()` is known.
+            let mut row_lv_adj = Vec::with_capacity(n);
+            let mut row_off_adj = if matches!(spec.offset, OffsetKind::PerRow) {
+                Vec::with_capacity(n)
+            } else {
+                Vec::new()
+            };
+            for r in 0..n {
+                let row = &spec.design[r * p..(r + 1) * p];
+                let mut m = match spec.offset {
+                    OffsetKind::None => 0.0,
+                    OffsetKind::Scalar => vals[args[p] as usize],
+                    OffsetKind::PerRow => vals[args[p + r] as usize],
+                };
+                for (aij, &xj) in row.iter().zip(&x) {
+                    if *aij != 0.0 {
+                        m += xj * *aij;
+                    }
+                }
+                let lv = vals[args[noise0 + r] as usize];
+                let res = spec.y[r] - m;
+                let res2 = res * res;
+                let inv_v = (-lv).exp();
+                lp = lp - lv * 0.5 - (res2 * inv_v) * 0.5;
+                row_lv_adj.push(scale * (-0.5 + 0.5 * res2 * inv_v));
+                let g_m = scale * res * inv_v;
+                match spec.offset {
+                    OffsetKind::None => {}
+                    OffsetKind::Scalar => scalar_off_adj += g_m,
+                    OffsetKind::PerRow => row_off_adj.push(g_m),
+                }
+                for (acc, &aij) in x_adj.iter_mut().zip(row) {
+                    *acc += g_m * aij;
+                }
+            }
+            if lp.is_finite() {
+                for j in 0..p {
+                    adj[args[j] as usize] += x_adj[j];
+                }
+                match spec.offset {
+                    OffsetKind::None => {}
+                    OffsetKind::Scalar => adj[args[p] as usize] += scalar_off_adj,
+                    OffsetKind::PerRow => {
+                        for (r, &g_m) in row_off_adj.iter().enumerate() {
+                            adj[args[p + r] as usize] += g_m;
+                        }
+                    }
+                }
+                for (r, &g_lv) in row_lv_adj.iter().enumerate() {
+                    adj[args[noise0 + r] as usize] += g_lv;
+                }
+            }
+            lp
+        }
+    }
+}
+
+/// Single-sweep value + reverse argument adjoints for [`MvnPrecSpec`].
+fn mvn_prec_reverse(
+    spec: &MvnPrecSpec,
+    args: &[u32],
+    scale: f64,
+    vals: &[f64],
+    adj: &mut [f64],
+) -> f64 {
+    let d = spec.d;
+    #[allow(clippy::cast_precision_loss)]
+    let df = d as f64;
+    let r: Vec<f64> = (0..d)
+        .map(|i| vals[args[i] as usize] - vals[args[d + i] as usize])
+        .collect();
+    match &spec.prec {
+        PrecisionKind::Diagonal => {
+            let mut lp = -df * HALF_LN_2PI;
+            for (i, &ri) in r.iter().enumerate() {
+                let q = vals[args[2 * d + i] as usize];
+                lp = lp + q.ln() * 0.5 - (q * (ri * ri)) * 0.5;
+            }
+            if lp.is_finite() {
+                for (i, &ri) in r.iter().enumerate() {
+                    let q = vals[args[2 * d + i] as usize];
+                    let gr = -scale * q * ri;
+                    adj[args[i] as usize] += gr;
+                    adj[args[d + i] as usize] -= gr;
+                    adj[args[2 * d + i] as usize] += scale * (0.5 / q - 0.5 * ri * ri);
+                }
+            }
+            lp
+        }
+        PrecisionKind::DenseScaled { q0, log_det_q0 } => {
+            mvn_scaled_reverse(d, df, q0, *log_det_q0, &r, args, scale, vals, adj)
+        }
+        PrecisionKind::SemiDefiniteScaled {
+            q0,
+            rank,
+            log_pdet_q0,
+        } => {
+            #[allow(clippy::cast_precision_loss)]
+            let rf = *rank as f64;
+            mvn_scaled_reverse(d, rf, q0, *log_pdet_q0, &r, args, scale, vals, adj)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mvn_scaled_reverse(
+    d: usize,
+    rf: f64,
+    q0: &[f64],
+    log_det: f64,
+    r: &[f64],
+    args: &[u32],
+    scale: f64,
+    vals: &[f64],
+    adj: &mut [f64],
+) -> f64 {
+    let s = vals[args[2 * d] as usize];
+    let mut quad = 0.0;
+    let mut qr = vec![0.0; d];
+    for i in 0..d {
+        let qrow = &q0[i * d..(i + 1) * d];
+        let mut row = 0.0;
+        for j in 0..d {
+            let q = qrow[j];
+            if q != 0.0 {
+                row += r[j] * q;
+            }
+        }
+        qr[i] = row;
+        quad += row * r[i];
+    }
+    #[allow(clippy::manual_midpoint)]
+    let lp = (s.ln() * rf + log_det) * 0.5 - (rf * HALF_LN_2PI) - (s * quad) * 0.5;
+    if lp.is_finite() {
+        let neg_ss = -scale * s;
+        for i in 0..d {
+            let gr = neg_ss * qr[i];
+            adj[args[i] as usize] += gr;
+            adj[args[d + i] as usize] -= gr;
+        }
+        adj[args[2 * d] as usize] += scale * 0.5 * (rf / s - quad);
+    }
+    lp
 }
 
 /// `f64` slots seen as constants of the forward pass over a factor's arguments.
