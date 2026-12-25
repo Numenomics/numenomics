@@ -84,7 +84,7 @@ PY
 
 if [ "$mode" = "all" ] || [ "$mode" = "units" ]; then
   units=(
-    "$proofs_dir"/{stage,cascade,walnuts,philox,pfn,v06_schedule,v06_checkers,v06_density_gate,basin_evidence,coordinate_symmetry,child_funnels,heavy_tail}
+    "$proofs_dir"/{stage,cascade,walnuts,philox,pfn,v06_schedule,v06_checkers,v06_density_gate,v08_envelope,basin_evidence,coordinate_symmetry,child_funnels,heavy_tail}
     "$proofs_dir"/soa_index/{padded_stride,total_len,flat_index}
     "$proofs_dir"/slot_pool/{n_words,acquire_slot_index,claim_mask,release_word,release_bit,release_mask}
   )

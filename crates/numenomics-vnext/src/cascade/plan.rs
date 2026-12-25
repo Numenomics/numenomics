@@ -2012,6 +2012,17 @@ fn fit_with_seeded(
     seeded_basins: &[DiscoveredBasin],
 ) -> CascadePlan {
     let d = ctx.d();
+    // Fast direct handoff: when Cascade v0.6 hands us a constant-Hessian scout mode for
+    // `RowMhmc`, run exact Hessian Cholesky whitening + global Gaussian check directly from
+    // `seeded_basins[0]` and skip v0.5's redundant Pathfinder (`find_basins`) and CGTT (`discover`).
+    if !seeded_basins.is_empty()
+        && d <= 1024
+        && ctx.cfg.force_kernel == Some(CascadeKernel::RowMhmc)
+    {
+        if let Some(plan) = fit_row_from_seeded_basin(ctx, &seeded_basins[0], diag) {
+            return plan;
+        }
+    }
     // Fast direct handoff: when Cascade v0.6 hands us validated scout basins for the
     // MultiChartBridge kernel, bypass v0.5's `find_basins()` Pathfinder search entirely
     // (saving ~10k wasted warmup evals and guaranteeing no discovered mode is dropped).
@@ -2416,7 +2427,66 @@ fn chain_inits(ctx: &Ctx<'_>, spread: f64) -> Vec<Vec<f64>> {
 
 // ---------------------------------------------------------------------------- ROW-MHMC
 
+/// Direct handoff from a Cascade v0.6 constant-Hessian [`DiscoveredBasin`] to exact
+/// Hessian Cholesky whitening + [`fit_row`], bypassing redundant Pathfinder (`find_basins`)
+/// and CGTT (`discover`). Returns `None` if whitening fails or the global Gaussian check rejects.
+fn fit_row_from_seeded_basin(
+    ctx: &Ctx<'_>,
+    basin: &DiscoveredBasin,
+    diag: &mut CascadeDiagnostics,
+) -> Option<CascadePlan> {
+    let d = ctx.d();
+    if basin.mode.len() != d || !basin.mode.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let scale: Vec<f64> = if basin.diag_scale.len() == d {
+        basin
+            .diag_scale
+            .iter()
+            .map(|&s| {
+                if s.is_finite() && s > 0.0 {
+                    s.clamp(1e-4, 1e4)
+                } else {
+                    1.0
+                }
+            })
+            .collect()
+    } else {
+        vec![1.0; d]
+    };
+    let (center, chol) = try_exact_hessian_whitening(ctx, &basin.mode, &scale, diag)?;
+    if ctx.warm_left() > 64 {
+        let (error, _start) = gaussian_discrepancy(ctx, &center, &chol);
+        if error > 0.15 {
+            diag.notes.push(format!(
+                "seeded row global Gaussian check failed (max error {error:.3}); falling back to standard warmup"
+            ));
+            return None;
+        }
+    }
+    diag.n_basins = 1;
+    diag.n_basins_effective = 1;
+    diag.basin_weights = vec![1.0];
+    let geometry = LatentGeometry::dense(None, MultiDriverCgtt::identity(d), center, chol);
+    let k0 = ctx.budget.used();
+    let t0 = ctx.clock.elapsed();
+    let (kernel, inits) = fit_row(ctx, &geometry, true, diag);
+    diag.kernel_warmup_evals = ctx.budget.used().saturating_sub(k0);
+    diag.kernel_warmup_seconds = (ctx.clock.elapsed() - t0).max(0.0);
+    diag.kernel = Some(CascadeKernel::RowMhmc);
+    Some(CascadePlan {
+        geometry,
+        kernel,
+        inits,
+        diagnostics: diag.clone(),
+    })
+}
+
 /// Invert the constant negative Hessian and take one Newton step to the Gaussian mean.
+///
+/// Uses an `O(d^3 / 3)` Cholesky precision-inversion fast path (`P = L_P L_P^T`,
+/// `Sigma = L_P^{-T} L_P^{-1} = L L^T`, `delta = P^{-1} g_0`) with automatic fallback to
+/// `sym_eig` + `eig_rebuild` only when `P` is indefinite or near-singular.
 fn try_exact_hessian_whitening(
     ctx: &Ctx<'_>,
     x0: &[f64],
@@ -2424,19 +2494,51 @@ fn try_exact_hessian_whitening(
     diag: &mut CascadeDiagnostics,
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let d = ctx.d();
-    if d > 256 || ctx.warm_left() < 2 * d as u64 + 64 {
+    if d == 0 || d > 1024 || ctx.warm_left() < 2 * d as u64 + 64 {
         return None;
     }
     let guard = ctx.warm_guard(2 * d as u64 + 2);
     let (lp0, g0, p_raw) = local_curvature(&guard, x0, scale)?;
-    let (vals, vecs) = linalg::sym_eig(&p_raw, d);
-    let max_lam = vals.iter().copied().fold(0.0_f64, f64::max);
-    if !vals.iter().all(|v| v.is_finite()) || max_lam <= 1e-8 {
-        return None;
-    }
-    let floor = (max_lam * 1e-10).max(1e-8);
-    let mut chol = linalg::eig_rebuild(&vals, &vecs, d, |lam| 1.0 / lam.max(floor));
-    let delta = linalg::matvec(&chol, d, d, &g0);
+
+    // Fast path: direct Cholesky of `P` -> `chol_solve` + `chol_inverse` -> Cholesky of `Sigma`.
+    let cholesky_fast = || -> Option<(Vec<f64>, Vec<f64>)> {
+        let mut p_chol = p_raw.clone();
+        linalg::cholesky(&mut p_chol, d).ok()?;
+        let delta = linalg::chol_solve(&p_chol, d, &g0);
+        if !delta.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut cov = linalg::chol_inverse(&p_chol, d);
+        for i in 0..d {
+            for j in 0..i {
+                let v = f64::midpoint(cov[i * d + j], cov[j * d + i]);
+                cov[i * d + j] = v;
+                cov[j * d + i] = v;
+            }
+        }
+        if !cov.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        linalg::cholesky(&mut cov, d).ok()?;
+        Some((cov, delta))
+    };
+
+    let (chol, delta) = if let Some(fast) = cholesky_fast() {
+        fast
+    } else {
+        // Spectral fallback for indefinite or near-singular Hessians.
+        let (vals, vecs) = linalg::sym_eig(&p_raw, d);
+        let max_lam = vals.iter().copied().fold(0.0_f64, f64::max);
+        if !vals.iter().all(|v| v.is_finite()) || max_lam <= 1e-8 {
+            return None;
+        }
+        let floor = (max_lam * 1e-10).max(1e-8);
+        let mut chol = linalg::eig_rebuild(&vals, &vecs, d, |lam| 1.0 / lam.max(floor));
+        let delta = linalg::matvec(&chol, d, d, &g0);
+        linalg::cholesky(&mut chol, d).ok()?;
+        (chol, delta)
+    };
+
     let cand_center: Vec<f64> = x0.iter().zip(delta).map(|(a, b)| a + b).collect();
     let lp_c = guard.log_density(&cand_center);
     let center = if lp_c.is_finite() && lp_c >= lp0 - 1e-4 {
@@ -2444,7 +2546,6 @@ fn try_exact_hessian_whitening(
     } else {
         x0.to_vec()
     };
-    linalg::cholesky(&mut chol, d).ok()?;
     diag.notes
         .push(format!("row exact hessian cholesky whitening ({d}d)"));
     Some((center, chol))

@@ -703,3 +703,87 @@ fn coordinate_symmetry_gate_contracts() {
         }
     }
 }
+
+#[test]
+fn v08_envelope_gates_exact_and_overflow_free() {
+    use numenomics_kernels::v08_envelope::{
+        v06_cond_gauss_affordable, v06_row_exact_hessian_affordable,
+    };
+
+    // v06_row_exact_hessian_affordable: exact equivalence to
+    // `1 <= dim <= max_dim && 2 * dim + 128 <= warm_left` over u128, including u64::MAX edges.
+    let dims = [
+        0_u64,
+        1,
+        2,
+        64,
+        256,
+        257,
+        512,
+        1024,
+        1025,
+        u64::MAX / 2,
+        u64::MAX,
+    ];
+    let warms = [
+        0_u64,
+        127,
+        128,
+        129,
+        130,
+        640,
+        641,
+        642,
+        1152,
+        2175,
+        2176,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let max_dims = [0_u64, 1, 256, 1024, u64::MAX];
+    for &dim in &dims {
+        for &warm in &warms {
+            for &max_dim in &max_dims {
+                let expected = u32::from(
+                    dim >= 1 && dim <= max_dim && u128::from(dim) * 2 + 128 <= u128::from(warm),
+                );
+                assert_eq!(
+                    v06_row_exact_hessian_affordable(dim, warm, max_dim),
+                    expected,
+                    "dim={dim} warm={warm} max_dim={max_dim}"
+                );
+            }
+        }
+    }
+
+    // v06_cond_gauss_affordable: exact equivalence to
+    // `2 <= dim <= 256 && 80 + 6 * dim <= warm_left / 4` over u128, including u64::MAX edges.
+    let cg_dims = [0_u64, 1, 2, 3, 64, 65, 150, 256, 257, u64::MAX];
+    let cg_warms = [
+        0_u64,
+        367,
+        368,
+        371,
+        372,
+        1855,
+        1856,
+        3919,
+        3920,
+        6463,
+        6464,
+        u64::MAX - 3,
+        u64::MAX,
+    ];
+    for &dim in &cg_dims {
+        for &warm in &cg_warms {
+            let expected = u32::from(
+                (2..=256).contains(&dim) && 80 + 6 * u128::from(dim) <= u128::from(warm / 4),
+            );
+            assert_eq!(
+                v06_cond_gauss_affordable(dim, warm),
+                expected,
+                "dim={dim} warm={warm}"
+            );
+        }
+    }
+}
