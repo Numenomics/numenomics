@@ -217,18 +217,299 @@ dispatch!(
     /// `out[i] = exp(x[i])`.
     exp, exp_loop, (x: &[f64], out: &mut [f64])
 );
-dispatch!(
-    /// `out[i] = tanh(x[i])`.
-    tanh, tanh_loop, (x: &[f64], out: &mut [f64])
-);
+
+/// `out[i] = tanh(x[i])`.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn tanh(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if x.len() >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: Runtime check confirmed AVX2 + FMA; `x` and `out` have equal length.
+        unsafe { tanh_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(x: &[f64], out: &mut [f64]) {
+            tanh_loop::<true>(x, out);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(x, out) };
+            return;
+        }
+    }
+    tanh_loop::<false>(x, out);
+}
+
 dispatch!(
     /// `dst[i] += g[i] * (1 - out[i]^2)`, the reverse-mode VJP of [`tanh`].
     add_tanh_grad, add_tanh_grad_loop, (dst: &mut [f64], g: &[f64], out: &[f64])
 );
-dispatch!(
-    /// `out[i] = ln(x[i])`; NaN for negative `x[i]`.
-    ln, ln_loop, (x: &[f64], out: &mut [f64])
-);
+
+/// `out[i] = ln(x[i])`; NaN for negative `x[i]`.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn ln(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if x.len() >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: Runtime check confirmed AVX2 + FMA; `x` and `out` have equal length.
+        unsafe { ln_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(x: &[f64], out: &mut [f64]) {
+            ln_loop::<true>(x, out);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(x, out) };
+            return;
+        }
+    }
+    ln_loop::<false>(x, out);
+}
+
+/// 2×4 unrolled AVX2+FMA `ln` with a branch-free normal-positive fast path.
+///
+/// Whenever all 8 lanes in a block are finite positive normal `f64` values (`MIN_POSITIVE <= x < +inf`),
+/// skips subnormal scaling and special-value blends and interleaves two 4-wide FreeBSD `msun`
+/// reduction+polynomial chains to hide `vdivpd` latency. Any block containing `0`, subnormals,
+/// negative numbers, `±inf`, or `NaN` falls back elementwise to [`ln_one`].
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines)]
+unsafe fn ln_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_GE_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd, _mm256_and_si256,
+        _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_fmadd_pd,
+        _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_si256, _mm256_set1_epi64x,
+        _mm256_set1_pd, _mm256_srli_epi64, _mm256_storeu_pd, _mm256_sub_epi64, _mm256_sub_pd,
+    };
+
+    let min_pos = _mm256_set1_pd(f64::MIN_POSITIVE);
+    let pos_inf = _mm256_set1_pd(f64::INFINITY);
+    let sqrt_half_bits = _mm256_set1_epi64x(0x3fe6_a09e_667f_3bcd_u64.cast_signed());
+    let bias_1024 = _mm256_set1_epi64x((1024_u64 << 52).cast_signed());
+    let exp_magic_i = _mm256_set1_epi64x(0x4330_0000_0000_0000_u64.cast_signed());
+    let exp_magic_f = _mm256_set1_pd(4_503_599_627_370_496.0 + 1024.0);
+    let exp_mask = _mm256_set1_epi64x((0xfff_u64 << 52).cast_signed());
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let half = _mm256_set1_pd(0.5);
+    let ln2_hi = _mm256_set1_pd(LN2_HI);
+    let ln2_lo = _mm256_set1_pd(LN2_LO);
+    let c6 = _mm256_set1_pd(1.479_819_860_511_658_6e-1);
+    let c5 = _mm256_set1_pd(1.531_383_769_920_937_3e-1);
+    let c4 = _mm256_set1_pd(1.818_357_216_161_805e-1);
+    let c3 = _mm256_set1_pd(2.222_219_843_214_978_4e-1);
+    let c2 = _mm256_set1_pd(2.857_142_874_366_239e-1);
+    let c1 = _mm256_set1_pd(3.999_999_999_940_942e-1);
+    let c0 = _mm256_set1_pd(6.666_666_666_666_735e-1);
+
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so loads/stores at `i..i+8` are in bounds.
+        unsafe {
+            let x0 = _mm256_loadu_pd(x.add(i));
+            let x1 = _mm256_loadu_pd(x.add(i + 4));
+            let ok0 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(x0, min_pos),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(x0, pos_inf),
+            );
+            let ok1 = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(x1, min_pos),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(x1, pos_inf),
+            );
+            if _mm256_movemask_pd(_mm256_and_pd(ok0, ok1)) == 0b1111 {
+                let xi0 = _mm256_castpd_si256(x0);
+                let xi1 = _mm256_castpd_si256(x1);
+                let off0 = _mm256_sub_epi64(xi0, sqrt_half_bits);
+                let off1 = _mm256_sub_epi64(xi1, sqrt_half_bits);
+                let biased0 = _mm256_srli_epi64::<52>(_mm256_add_epi64(off0, bias_1024));
+                let biased1 = _mm256_srli_epi64::<52>(_mm256_add_epi64(off1, bias_1024));
+                let k0 = _mm256_sub_pd(
+                    _mm256_castsi256_pd(_mm256_or_si256(biased0, exp_magic_i)),
+                    exp_magic_f,
+                );
+                let k1 = _mm256_sub_pd(
+                    _mm256_castsi256_pd(_mm256_or_si256(biased1, exp_magic_i)),
+                    exp_magic_f,
+                );
+                let m0 =
+                    _mm256_castsi256_pd(_mm256_sub_epi64(xi0, _mm256_and_si256(off0, exp_mask)));
+                let m1 =
+                    _mm256_castsi256_pd(_mm256_sub_epi64(xi1, _mm256_and_si256(off1, exp_mask)));
+                let f0 = _mm256_sub_pd(m0, one);
+                let f1 = _mm256_sub_pd(m1, one);
+                let s0 = _mm256_div_pd(f0, _mm256_add_pd(two, f0));
+                let s1 = _mm256_div_pd(f1, _mm256_add_pd(two, f1));
+                let z0 = _mm256_mul_pd(s0, s0);
+                let z1 = _mm256_mul_pd(s1, s1);
+
+                let mut p0 = _mm256_fmadd_pd(z0, c6, c5);
+                let mut p1 = _mm256_fmadd_pd(z1, c6, c5);
+                p0 = _mm256_fmadd_pd(z0, p0, c4);
+                p1 = _mm256_fmadd_pd(z1, p1, c4);
+                p0 = _mm256_fmadd_pd(z0, p0, c3);
+                p1 = _mm256_fmadd_pd(z1, p1, c3);
+                p0 = _mm256_fmadd_pd(z0, p0, c2);
+                p1 = _mm256_fmadd_pd(z1, p1, c2);
+                p0 = _mm256_fmadd_pd(z0, p0, c1);
+                p1 = _mm256_fmadd_pd(z1, p1, c1);
+                p0 = _mm256_fmadd_pd(z0, p0, c0);
+                p1 = _mm256_fmadd_pd(z1, p1, c0);
+
+                let hsq0 = _mm256_mul_pd(half, _mm256_mul_pd(f0, f0));
+                let hsq1 = _mm256_mul_pd(half, _mm256_mul_pd(f1, f1));
+                let r0 =
+                    _mm256_fmadd_pd(s0, _mm256_fmadd_pd(z0, p0, hsq0), _mm256_mul_pd(k0, ln2_lo));
+                let r1 =
+                    _mm256_fmadd_pd(s1, _mm256_fmadd_pd(z1, p1, hsq1), _mm256_mul_pd(k1, ln2_lo));
+                let res0 = _mm256_sub_pd(
+                    _mm256_mul_pd(k0, ln2_hi),
+                    _mm256_sub_pd(_mm256_sub_pd(hsq0, r0), f0),
+                );
+                let res1 = _mm256_sub_pd(
+                    _mm256_mul_pd(k1, ln2_hi),
+                    _mm256_sub_pd(_mm256_sub_pd(hsq1, r1), f1),
+                );
+                _mm256_storeu_pd(out.add(i), res0);
+                _mm256_storeu_pd(out.add(i + 4), res1);
+            } else {
+                for k in 0..8 {
+                    *out.add(i + k) = ln_one::<true>(*x.add(i + k));
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = ln_one::<true>(*x.add(i));
+        }
+        i += 1;
+    }
+}
+
+/// 2×4 unrolled AVX2+FMA `tanh` with a `|x| >= 0.25` fast path that skips the small-argument
+/// `[7/6]` Padé branch whenever all 8 lanes have `|x| >= 0.25` (including `±inf`, excluding `NaN`).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines)]
+unsafe fn tanh_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_GE_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd, _mm256_andnot_pd,
+        _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_fmadd_pd,
+        _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_pd,
+        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_slli_epi64, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+
+    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed()));
+    let sign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
+    let thresh = _mm256_set1_pd(0.25);
+    let neg_two = _mm256_set1_pd(-2.0);
+    let log2_e = _mm256_set1_pd(core::f64::consts::LOG2_E);
+    let round_magic = _mm256_set1_pd(ROUND_MAGIC);
+    let ln2_hi = _mm256_set1_pd(LN2_HI);
+    let ln2_lo = _mm256_set1_pd(LN2_LO);
+    let exp_min = _mm256_set1_pd(EXP_MIN);
+    let bias_1022 = _mm256_set1_epi64x(1022);
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let e4 = _mm256_set1_pd(4.138_136_797_057_238_5e-8);
+    let e3 = _mm256_set1_pd(-1.653_390_220_546_525_2e-6);
+    let e2 = _mm256_set1_pd(6.613_756_321_437_934e-5);
+    let e1 = _mm256_set1_pd(-2.777_777_777_701_559_3e-3);
+    let e0 = _mm256_set1_pd(1.666_666_666_666_660_2e-1);
+
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`, so loads/stores at `i..i+8` are in bounds.
+        unsafe {
+            let x0 = _mm256_loadu_pd(x.add(i));
+            let x1 = _mm256_loadu_pd(x.add(i + 4));
+            let a0 = _mm256_and_pd(x0, abs_mask);
+            let a1 = _mm256_and_pd(x1, abs_mask);
+            let ge0 = _mm256_cmp_pd::<_CMP_GE_OQ>(a0, thresh);
+            let ge1 = _mm256_cmp_pd::<_CMP_GE_OQ>(a1, thresh);
+            if _mm256_movemask_pd(_mm256_and_pd(ge0, ge1)) == 0b1111 {
+                let y0 = _mm256_mul_pd(neg_two, a0);
+                let y1 = _mm256_mul_pd(neg_two, a1);
+                let sh0 = _mm256_fmadd_pd(y0, log2_e, round_magic);
+                let sh1 = _mm256_fmadd_pd(y1, log2_e, round_magic);
+                let k0 = _mm256_sub_pd(sh0, round_magic);
+                let k1 = _mm256_sub_pd(sh1, round_magic);
+                let hi0 = _mm256_fnmadd_pd(k0, ln2_hi, y0);
+                let hi1 = _mm256_fnmadd_pd(k1, ln2_hi, y1);
+                let lo0 = _mm256_mul_pd(k0, ln2_lo);
+                let lo1 = _mm256_mul_pd(k1, ln2_lo);
+                let r0 = _mm256_sub_pd(hi0, lo0);
+                let r1 = _mm256_sub_pd(hi1, lo1);
+                let t0 = _mm256_mul_pd(r0, r0);
+                let t1 = _mm256_mul_pd(r1, r1);
+
+                let mut p0 = _mm256_fmadd_pd(t0, e4, e3);
+                let mut p1 = _mm256_fmadd_pd(t1, e4, e3);
+                p0 = _mm256_fmadd_pd(t0, p0, e2);
+                p1 = _mm256_fmadd_pd(t1, p1, e2);
+                p0 = _mm256_fmadd_pd(t0, p0, e1);
+                p1 = _mm256_fmadd_pd(t1, p1, e1);
+                p0 = _mm256_fmadd_pd(t0, p0, e0);
+                p1 = _mm256_fmadd_pd(t1, p1, e0);
+
+                let c0 = _mm256_fnmadd_pd(t0, p0, r0);
+                let c1 = _mm256_fnmadd_pd(t1, p1, r1);
+                let q0 = _mm256_div_pd(_mm256_mul_pd(r0, c0), _mm256_sub_pd(two, c0));
+                let q1 = _mm256_div_pd(_mm256_mul_pd(r1, c1), _mm256_sub_pd(two, c1));
+                let ey0 = _mm256_sub_pd(one, _mm256_sub_pd(_mm256_sub_pd(lo0, q0), hi0));
+                let ey1 = _mm256_sub_pd(one, _mm256_sub_pd(_mm256_sub_pd(lo1, q1), hi1));
+
+                let hs0 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
+                    _mm256_castpd_si256(sh0),
+                    bias_1022,
+                )));
+                let hs1 = _mm256_castsi256_pd(_mm256_slli_epi64::<52>(_mm256_add_epi64(
+                    _mm256_castpd_si256(sh1),
+                    bias_1022,
+                )));
+                let sc0 = _mm256_mul_pd(_mm256_mul_pd(ey0, hs0), two);
+                let sc1 = _mm256_mul_pd(_mm256_mul_pd(ey1, hs1), two);
+                let exp0 = _mm256_andnot_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(y0, exp_min), sc0);
+                let exp1 = _mm256_andnot_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(y1, exp_min), sc1);
+
+                let mag0 = _mm256_div_pd(_mm256_sub_pd(one, exp0), _mm256_add_pd(one, exp0));
+                let mag1 = _mm256_div_pd(_mm256_sub_pd(one, exp1), _mm256_add_pd(one, exp1));
+                let res0 = _mm256_or_pd(mag0, _mm256_and_pd(x0, sign_mask));
+                let res1 = _mm256_or_pd(mag1, _mm256_and_pd(x1, sign_mask));
+                _mm256_storeu_pd(out.add(i), res0);
+                _mm256_storeu_pd(out.add(i + 4), res1);
+            } else {
+                for k in 0..8 {
+                    *out.add(i + k) = tanh_one::<true>(*x.add(i + k));
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = tanh_one::<true>(*x.add(i));
+        }
+        i += 1;
+    }
+}
 dispatch!(
     /// `out[i] = ln(1 + exp(x[i]))` and its derivative `sigmoid[i] = 1 / (1 + exp(-x[i]))`.
     softplus, softplus_loop, (x: &[f64], out: &mut [f64], sigmoid: &mut [f64])

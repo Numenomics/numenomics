@@ -278,6 +278,7 @@ fn matmul_forward(r: usize, k: usize, c: usize, a: &[f64], b: &[f64], out: &mut 
             1.0,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
     }
     #[cfg(not(feature = "faer"))]
     {
@@ -357,6 +358,9 @@ fn matmul_vjp(
                 faer::Par::Seq,
             );
         }
+        if active[0] || active[1] {
+            simd::vzeroupper();
+        }
     }
     #[cfg(not(feature = "faer"))]
     {
@@ -396,6 +400,7 @@ fn const_matmul_vjp(m: &ConstMatrix, c: usize, g_out: &[f64], g_in: &mut [f64]) 
             1.0,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
     }
     #[cfg(not(feature = "faer"))]
     gemm_add((m.cols, m.rows, c), &m.xt, g_out, g_in);
