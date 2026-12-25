@@ -659,3 +659,47 @@ fn heavy_tail_imh_rescue_thin_and_anneal_contracts() {
         }
     }
 }
+
+#[test]
+fn coordinate_symmetry_gate_contracts() {
+    use numenomics_kernels::coordinate_symmetry::{
+        imh_before_symmetry_gate, symmetrize_metric_use_dense,
+    };
+
+    // Only exact (0, 0, 1, 0, 1, 1) enables IMH-before-symmetry.
+    assert_eq!(imh_before_symmetry_gate(0, 0, 1, 0, 1, 1), 1);
+    for bad in [
+        [1, 0, 1, 0, 1, 1],
+        [0, 1, 1, 0, 1, 1],
+        [0, 0, 0, 0, 1, 1],
+        [0, 0, 2, 0, 1, 1],
+        [0, 0, 1, 1, 1, 1],
+        [0, 0, 1, 0, 0, 1],
+        [0, 0, 1, 0, 2, 1],
+        [0, 0, 1, 0, 1, 0],
+        [0, 0, 1, 0, 1, u32::MAX],
+        [u32::MAX, 0, 1, 0, 1, 1],
+    ] {
+        assert_eq!(
+            imh_before_symmetry_gate(bad[0], bad[1], bad[2], bad[3], bad[4], bad[5]),
+            0,
+            "must block IMH-before-symmetry on {bad:?}"
+        );
+    }
+
+    // Dense Reynolds projection requires allow_dense == 1, metric_has_dense == 1, 2 <= dim <= max_dense_dim.
+    for ad in [0_u32, 1, 2, u32::MAX] {
+        for hd in [0_u32, 1, 2, u32::MAX] {
+            for dim in [0_u32, 1, 2, 20, 100, 101, u32::MAX] {
+                for max_d in [0_u32, 1, 2, 100, u32::MAX] {
+                    let expected = u32::from(ad == 1 && hd == 1 && dim >= 2 && dim <= max_d);
+                    assert_eq!(
+                        symmetrize_metric_use_dense(ad, hd, dim, max_d),
+                        expected,
+                        "ad={ad} hd={hd} dim={dim} max_d={max_d}"
+                    );
+                }
+            }
+        }
+    }
+}

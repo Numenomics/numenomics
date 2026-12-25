@@ -6,7 +6,14 @@
     "crate_name": "coordinate_symmetry",
     "source_files": ["src/lib.rs"]
   },
-  "scope": { "kind": "selected_unit", "roots": ["symmetry_choice"] },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "symmetry_choice",
+      "imh_before_symmetry_gate",
+      "symmetrize_metric_use_dense"
+    ]
+  },
   "proof": {
     "source_root": "../../../coordinate_symmetry",
     "sources": [

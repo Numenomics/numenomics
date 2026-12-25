@@ -46,7 +46,7 @@
 //! integer rule [`symmetry_choice`], verified with `cargo anneal`. What remains is equality up to
 //! rounding: the tolerances below are not proven.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
 use numenomics_algo::nuts::PooledChainState;
@@ -54,6 +54,7 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_kernels::coordinate_symmetry::symmetry_choice;
 use numenomics_kernels::v06_density_gate::{v06_audit_index, v06_audit_releases};
 
+use crate::cascade::plan::Deadline;
 use crate::sampling::{self, StreamTag};
 
 /// Relative difference up to which two gradient entries count as equal.
@@ -70,7 +71,11 @@ const N_VERIFY: usize = 3;
 /// Above this many moves, products of two of them are not tried when chains are aligned.
 const MAX_MOVES_WITH_PRODUCTS: usize = 48;
 /// Moves tried at most when chains are aligned.
-const MAX_MOVES: usize = 20_000;
+const MAX_MOVES: usize = 4_096;
+/// Maximum total Schreier table cells (`sum_l |orbit_l| * d`) materialized in [`complete`].
+/// Allows full groups up to `B_200` / `S_280` while aborting cleanly before multi-hundred-MB
+/// allocations on `d ~ 1000` exchangeable plates.
+const MAX_SCHREIER_CELLS: usize = 8_000_000;
 /// Above this many generators of a subgroup, that many random elements stand in for them.
 const MAX_CHECKED_GENERATORS: usize = 6;
 
@@ -125,43 +130,114 @@ impl SignedPermutation {
         inv
     }
 
-    /// Where the signed coordinate `(j, negated)` goes.
-    fn image(&self, (j, negated): Literal) -> Literal {
-        let i = self.source.iter().position(|&s| s == j).unwrap_or(j);
-        (i, negated != self.negative[i])
-    }
-
     /// Whether the coordinate `j` stays where it is, with its sign.
     fn fixes(&self, j: usize) -> bool {
         self.source[j] == j && !self.negative[j]
     }
 
     /// Coordinates that do not stay where they are.
+    #[cfg(test)]
     fn support(&self) -> Vec<usize> {
         (0..self.source.len()).filter(|&j| !self.fixes(j)).collect()
     }
 }
 
-/// A symmetry to try when a point is aligned.
+/// Sparse representation of a non-identity signed permutation: sorted `(i, source_i, neg_i)`
+/// for every coordinate `i` that is not fixed (`source_i != i || neg_i`).
+type SparseEntries = Vec<(usize, usize, bool)>;
+
+fn sparse_entries(g: &SignedPermutation) -> SparseEntries {
+    g.source
+        .iter()
+        .zip(&g.negative)
+        .enumerate()
+        .filter_map(|(i, (&s, &neg))| (s != i || neg).then_some((i, s, neg)))
+        .collect()
+}
+
+/// Exact sparse representation of `c ∘ g ∘ c⁻¹` in `O(|supp(g)| log |supp(g)|)` time, using
+/// `c_inv = c.inverse()`.
+fn conjugate_sparse(entries: &[(usize, usize, bool)], c_inv: &SignedPermutation) -> SparseEntries {
+    let mut out: SparseEntries = entries
+        .iter()
+        .map(|&(k, m, neg_g)| {
+            let i = c_inv.source[k];
+            let src = c_inv.source[m];
+            let neg = c_inv.negative[k] ^ neg_g ^ c_inv.negative[m];
+            (i, src, neg)
+        })
+        .collect();
+    out.sort_unstable_by_key(|e| e.0);
+    out
+}
+
+/// A symmetry to try when a point is aligned, stored sparsely on its support.
 #[derive(Clone, Debug)]
 struct Move {
-    g: SignedPermutation,
-    /// Coordinates that it changes: few, for most symmetries of large groups.
-    support: Vec<usize>,
+    /// Non-fixed entries `(i, source_i, neg_i)` sorted by `i`.
+    entries: SparseEntries,
     /// Number of levels, from the first, whose base point it keeps.
     keeps: usize,
 }
 
 impl Move {
-    /// By how much the overlap of `x` with `reference` grows.
-    fn gain(&self, x: &[f64], reference: &[f64]) -> f64 {
-        self.support
+    fn from_sparse(entries: SparseEntries, base_pos: &[usize], n_levels: usize) -> Self {
+        let keeps = entries
             .iter()
-            .map(|&i| {
-                let v = x[self.g.source[i]];
-                (if self.g.negative[i] { -v } else { v } - x[i]) * reference[i]
+            .map(|&(i, _, _)| base_pos[i])
+            .min()
+            .unwrap_or(n_levels);
+        Self { entries, keeps }
+    }
+
+    /// By how much the overlap of `x` with `reference` grows.
+    #[inline]
+    fn gain(&self, x: &[f64], reference: &[f64]) -> f64 {
+        self.entries
+            .iter()
+            .map(|&(i, src, neg)| {
+                let v = x[src];
+                (if neg { -v } else { v } - x[i]) * reference[i]
             })
             .sum()
+    }
+
+    /// Apply this move in-place to `x` using `scratch`.
+    fn apply_in_place(&self, x: &mut [f64], scratch: &mut Vec<f64>) {
+        scratch.clear();
+        for &(_, src, neg) in &self.entries {
+            let v = x[src];
+            scratch.push(if neg { -v } else { v });
+        }
+        for (&(i, _, _), &val) in self.entries.iter().zip(scratch.iter()) {
+            x[i] = val;
+        }
+    }
+
+    /// Replace `total` with `self ∘ total` in-place using `scratch`.
+    fn apply_after_in_place(
+        &self,
+        total: &mut SignedPermutation,
+        scratch: &mut Vec<(usize, bool)>,
+    ) {
+        scratch.clear();
+        for &(_, src, neg) in &self.entries {
+            scratch.push((total.source[src], neg != total.negative[src]));
+        }
+        for (&(i, _, _), &(src, neg)) in self.entries.iter().zip(scratch.iter()) {
+            total.source[i] = src;
+            total.negative[i] = neg;
+        }
+    }
+
+    #[cfg(test)]
+    fn to_perm(&self, d: usize) -> SignedPermutation {
+        let mut g = SignedPermutation::identity(d);
+        for &(i, src, neg) in &self.entries {
+            g.source[i] = src;
+            g.negative[i] = neg;
+        }
+        g
     }
 }
 
@@ -174,7 +250,11 @@ type Literal = (usize, bool);
 pub struct CoordinateSymmetry {
     /// The choices of a level move its base point, and keep those of the levels before.
     levels: Vec<Vec<SignedPermutation>>,
-    /// What [`Self::align`] tries.
+    /// Generating set of the group (`O(d)` elements), used for `O(d² · avg_deg)` Reynolds
+    /// projection and orbit queries.
+    generators: Vec<SignedPermutation>,
+    /// What [`Self::align`] tries, sorted by `keeps` descending so `align_from(level, ..)` scans
+    /// only a prefix slice.
     moves: Vec<Move>,
 }
 
@@ -190,84 +270,201 @@ impl CoordinateSymmetry {
         log_density_grad: impl FnMut(&[f64], &mut [f64]) -> f64,
         rng: &mut Substream,
     ) -> Option<Self> {
+        Self::find_with_deadline(d, basins, log_density_grad, rng, None)
+    }
+
+    /// Wall-clock-bounded variant of [`Self::find`]. If `deadline` expires during search,
+    /// Schreier-Sims completion, or move construction, aborts cleanly and returns `None` (trivial
+    /// symmetry, preserving exact target invariance).
+    pub fn find_with_deadline(
+        d: usize,
+        basins: &[(&[f64], &[f64])],
+        log_density_grad: impl FnMut(&[f64], &mut [f64]) -> f64,
+        rng: &mut Substream,
+        deadline: Option<Deadline>,
+    ) -> Option<Self> {
+        if d == 0 || deadline.is_some_and(|dl| dl.passed()) {
+            return None;
+        }
         let mut search = Search {
             log_density_grad,
             basins,
             probes: Vec::new(),
             left: 400 + (40 + 2 * basins.len()) * d,
             grad: vec![0.0; d],
+            deadline,
         };
         // Signs first. A kink at zero, as in a ReLU, hides them and with them the permutations,
         // which can still be found from a point without zeros.
         let found = match search.generators(vec![0; d], rng) {
             Some(found) if found.all_differ || !found.generators.is_empty() => found,
+            _ if deadline.is_some_and(|dl| dl.passed()) => return None,
             _ => search.generators(vec![1; d], rng)?,
         };
         let Found {
             base, generators, ..
         } = found;
-        if generators.is_empty() {
+        if generators.is_empty() || deadline.is_some_and(|dl| dl.passed()) {
             return None;
         }
-        Self::new(&base, generators, rng)
+        Self::new_with_deadline(&base, generators, rng, deadline)
     }
 
     /// The group that `generators` generate. `None` if one of its elements keeps every point of
     /// `base` and yet is not the identity. The search has shown that no symmetry does, so then one
     /// of the generators is none.
+    #[cfg(test)]
     fn new(
         base: &[usize],
         generators: Vec<SignedPermutation>,
         rng: &mut Substream,
     ) -> Option<Self> {
-        let (levels, generators) = complete(base, generators, rng)?;
-        let mut base = base.iter().zip(&levels).filter(|(_, l)| !l.is_empty());
-        let base: Vec<usize> = base.by_ref().map(|(&b, _)| b).collect();
+        Self::new_with_deadline(base, generators, rng, None)
+    }
+
+    fn new_with_deadline(
+        base: &[usize],
+        generators: Vec<SignedPermutation>,
+        rng: &mut Substream,
+        deadline: Option<Deadline>,
+    ) -> Option<Self> {
+        let (levels, generators) = complete(base, generators, rng, deadline)?;
+        if deadline.is_some_and(|dl| dl.passed()) {
+            return None;
+        }
+        let d = generators.first()?.source.len();
+        let mut base_zip = base.iter().zip(&levels).filter(|(_, l)| !l.is_empty());
+        let base: Vec<usize> = base_zip.by_ref().map(|(&b, _)| b).collect();
         let levels: Vec<_> = levels.into_iter().filter(|l| !l.is_empty()).collect();
 
-        let mut seen: HashSet<SignedPermutation> = HashSet::new();
-        let mut moves: Vec<SignedPermutation> = Vec::new();
-        let mut add = |g: SignedPermutation, moves: &mut Vec<SignedPermutation>| {
-            if moves.len() < MAX_MOVES && !g.support().is_empty() && seen.insert(g.clone()) {
-                moves.push(g);
+        // Deduplicate non-identity generators (kept as O(d) generating set for Reynolds & orbits).
+        let mut unique_gens: Vec<SignedPermutation> = Vec::with_capacity(generators.len());
+        let mut seen_gens: HashSet<SparseEntries> = HashSet::new();
+        for g in generators {
+            let sp = sparse_entries(&g);
+            if !sp.is_empty() && seen_gens.insert(sp) {
+                unique_gens.push(g);
+            }
+        }
+        if unique_gens.is_empty() {
+            return None;
+        }
+
+        let n_levels = base.len();
+        let mut base_pos = vec![n_levels; d];
+        for (l, &b) in base.iter().enumerate() {
+            base_pos[b] = l;
+        }
+
+        let total_level_elems: usize = levels.iter().map(Vec::len).sum();
+        let mut seen: HashSet<SparseEntries> = HashSet::new();
+        let mut raw_moves: Vec<SparseEntries> = Vec::new();
+        let mut add_sparse = |sp: SparseEntries, raw_moves: &mut Vec<SparseEntries>| -> bool {
+            if raw_moves.len() < MAX_MOVES && !sp.is_empty() && seen.insert(sp.clone()) {
+                raw_moves.push(sp);
+                true
+            } else {
+                false
             }
         };
-        for g in levels.iter().flatten() {
-            add(g.clone(), &mut moves);
-            add(g.inverse(), &mut moves);
-        }
-        if moves.len() <= MAX_MOVES_WITH_PRODUCTS {
-            let singles = moves.clone();
-            for a in &singles {
-                for b in &singles {
-                    add(a.after(b), &mut moves);
+
+        if total_level_elems * 2 <= MAX_MOVES_WITH_PRODUCTS {
+            let mut perms: Vec<SignedPermutation> = Vec::new();
+            for g in levels.iter().flatten() {
+                if add_sparse(sparse_entries(g), &mut raw_moves) {
+                    perms.push(g.clone());
+                }
+                let inv = g.inverse();
+                if add_sparse(sparse_entries(&inv), &mut raw_moves) {
+                    perms.push(inv);
+                }
+            }
+            if raw_moves.len() <= MAX_MOVES_WITH_PRODUCTS {
+                let singles = perms;
+                for a in &singles {
+                    for b in &singles {
+                        add_sparse(sparse_entries(&a.after(b)), &mut raw_moves);
+                    }
                 }
             }
         } else {
-            // A conjugate moves as few coordinates as the original: with one exchange of two
-            // units come all others, which is what sorting them takes.
-            let conjugators: Vec<_> = generators.iter().map(|g| (g, g.inverse())).collect();
-            let mut at: Vec<SignedPermutation> = generators.clone();
-            while let Some(g) = at.pop() {
-                for (c, inverse) in &conjugators {
-                    let conjugate = c.after(&g).after(inverse);
-                    let before = moves.len();
-                    add(conjugate.clone(), &mut moves);
-                    if moves.len() > before {
-                        at.push(conjugate);
+            // Large groups: sparse conjugation BFS seeded with generators (smallest support first),
+            // conjugating ONLY by generators whose support overlaps the move's support (disjoint
+            // supports commute, so `c g c⁻¹ = g` is a no-op).
+            let gen_invs: Vec<SignedPermutation> =
+                unique_gens.iter().map(SignedPermutation::inverse).collect();
+            let mut touched_by: Vec<Vec<usize>> = vec![Vec::new(); d];
+            let mut gen_sparse: Vec<SparseEntries> = Vec::with_capacity(unique_gens.len());
+            for (idx, g) in unique_gens.iter().enumerate() {
+                let sp = sparse_entries(g);
+                for &(k, _, _) in &sp {
+                    touched_by[k].push(idx);
+                }
+                gen_sparse.push(sp);
+            }
+            // Seed with generators and their inverses, ordered by support size ascending so
+            // single-coordinate sign flips and pairwise transpositions are explored first.
+            let mut seeds: Vec<SparseEntries> = Vec::with_capacity(unique_gens.len() * 2);
+            for (g_sp, inv) in gen_sparse.iter().zip(&gen_invs) {
+                seeds.push(g_sp.clone());
+                seeds.push(sparse_entries(inv));
+            }
+            seeds.sort_unstable_by_key(Vec::len);
+
+            let mut queue: VecDeque<SparseEntries> = VecDeque::new();
+            for sp in seeds {
+                if add_sparse(sp.clone(), &mut raw_moves) {
+                    queue.push_back(sp);
+                }
+            }
+            let mut seen_conj_stamp = vec![0_u32; unique_gens.len()];
+            let mut stamp = 0_u32;
+            let mut steps = 0_usize;
+            while let Some(sp) = queue.pop_front() {
+                if raw_moves.len() >= MAX_MOVES {
+                    break;
+                }
+                steps += 1;
+                if steps.is_multiple_of(64) && deadline.is_some_and(|dl| dl.passed()) {
+                    return None;
+                }
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    seen_conj_stamp.fill(0);
+                    stamp = 1;
+                }
+                for &(k, _, _) in &sp {
+                    for &c_idx in &touched_by[k] {
+                        if seen_conj_stamp[c_idx] == stamp {
+                            continue;
+                        }
+                        seen_conj_stamp[c_idx] = stamp;
+                        let conj = conjugate_sparse(&sp, &gen_invs[c_idx]);
+                        if add_sparse(conj.clone(), &mut raw_moves) {
+                            queue.push_back(conj);
+                            if raw_moves.len() >= MAX_MOVES {
+                                break;
+                            }
+                        }
+                    }
+                    if raw_moves.len() >= MAX_MOVES {
+                        break;
                     }
                 }
             }
         }
-        let moves = moves
+
+        let mut moves: Vec<Move> = raw_moves
             .into_iter()
-            .map(|g| Move {
-                support: g.support(),
-                keeps: base.iter().take_while(|&&b| g.fixes(b)).count(),
-                g,
-            })
+            .map(|sp| Move::from_sparse(sp, &base_pos, n_levels))
             .collect();
-        Some(Self { levels, moves })
+        // Sort by `keeps` descending so `align_from(level, ..)` scans a contiguous prefix.
+        moves.sort_unstable_by_key(|a| std::cmp::Reverse(a.keeps));
+        Some(Self {
+            levels,
+            generators: unique_gens,
+            moves,
+        })
     }
 
     /// Log of the number of symmetries.
@@ -311,25 +508,33 @@ impl CoordinateSymmetry {
 
     /// [`Self::align`] with the symmetries that keep the base points of all levels before `level`.
     fn align_from(&self, level: usize, x: &[f64], reference: &[f64]) -> Option<SignedPermutation> {
+        let end = self.moves.partition_point(|m| m.keeps >= level);
+        let eligible = &self.moves[..end];
+        if eligible.is_empty() {
+            return None;
+        }
         let least = 1e-9 * (sum_sq(x) * sum_sq(reference)).sqrt();
         let mut total: Option<SignedPermutation> = None;
         let mut at = x.to_vec();
+        let mut val_scratch: Vec<f64> = Vec::new();
+        let mut perm_scratch: Vec<(usize, bool)> = Vec::new();
         // Every step increases the overlap, so no symmetry is visited twice.
         loop {
-            let (best, gain) = self
-                .moves
-                .iter()
-                .filter(|m| m.keeps >= level)
-                .map(|m| (&m.g, m.gain(&at, reference)))
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))?;
-            if !(gain > least) {
-                return total;
+            let mut best: Option<&Move> = None;
+            let mut best_gain = least;
+            for m in eligible {
+                let gain = m.gain(&at, reference);
+                if gain > best_gain {
+                    best_gain = gain;
+                    best = Some(m);
+                }
             }
-            at = best.apply(&at);
-            total = Some(match total {
-                Some(t) => best.after(&t),
-                None => best.clone(),
-            });
+            let Some(best) = best else {
+                return total;
+            };
+            best.apply_in_place(&mut at, &mut val_scratch);
+            let acc = total.get_or_insert_with(|| SignedPermutation::identity(x.len()));
+            best.apply_after_in_place(acc, &mut perm_scratch);
         }
     }
 
@@ -372,7 +577,7 @@ impl CoordinateSymmetry {
         if self.ln_order() > (most as f64).ln() + 1e-9 {
             return None;
         }
-        let d = self.moves.first()?.g.source.len();
+        let d = self.generators.first()?.source.len();
         let mut all = vec![SignedPermutation::identity(d)];
         for level in self.levels.iter().rev() {
             let products = level.iter().flat_map(|t| all.iter().map(|g| t.after(g)));
@@ -394,7 +599,7 @@ impl CoordinateSymmetry {
                     orbit.iter().zip(&signs).map(|(&j, s)| s * x[j]).sum()
                 }));
             }
-            if orbit.len() > 1 || self.moves.iter().any(|m| m.support.contains(&orbit[0])) {
+            if orbit.len() > 1 || self.generators.iter().any(|g| !g.fixes(orbit[0])) {
                 invariants.push(Box::new(move |x| orbit.iter().map(|&j| x[j] * x[j]).sum()));
             }
         }
@@ -405,18 +610,54 @@ impl CoordinateSymmetry {
     /// relative to the first, or `None` if the group negates them in place.
     #[allow(clippy::type_complexity)]
     fn orbits(&self) -> Vec<(Vec<usize>, Option<Vec<f64>>)> {
-        let generators: Vec<_> = self.levels.iter().flatten().cloned().collect();
-        let d = generators.first().map_or(0, |g| g.source.len());
+        let d = self.generators.first().map_or(0, |g| g.source.len());
+        if d == 0 {
+            return Vec::new();
+        }
+        let inverses: Vec<SignedPermutation> = self
+            .generators
+            .iter()
+            .map(SignedPermutation::inverse)
+            .collect();
+        let mut touched_by: Vec<Vec<usize>> = vec![Vec::new(); d];
+        for (idx, inv) in inverses.iter().enumerate() {
+            for j in 0..d {
+                if inv.source[j] != j || inv.negative[j] {
+                    touched_by[j].push(idx);
+                }
+            }
+        }
         let mut seen = vec![false; d];
         let mut orbits = Vec::new();
+        let mut queue: Vec<Literal> = Vec::new();
+        let mut visited = vec![false; 2 * d];
         for j in 0..d {
             if seen[j] {
                 continue;
             }
-            let images = orbit_of((j, false), &generators, d);
-            let mut signs: Vec<(usize, f64)> = Vec::new();
+            queue.clear();
+            let start = (j, false);
+            visited[2 * j] = true;
+            queue.push(start);
+            let mut head = 0_usize;
+            while head < queue.len() {
+                let (cur, neg) = queue[head];
+                head += 1;
+                for &g_idx in &touched_by[cur] {
+                    let inv = &inverses[g_idx];
+                    let nxt = inv.source[cur];
+                    let nneg = neg ^ inv.negative[cur];
+                    let slot = 2 * nxt + usize::from(nneg);
+                    if !visited[slot] {
+                        visited[slot] = true;
+                        queue.push((nxt, nneg));
+                    }
+                }
+            }
+            let mut signs: Vec<(usize, f64)> = Vec::with_capacity(queue.len());
             let mut flips = false;
-            for ((i, negated), _) in images {
+            for &(i, negated) in &queue {
+                visited[2 * i + usize::from(negated)] = false;
                 flips |= core::mem::replace(&mut seen[i], true);
                 signs.push((i, if negated { -1.0 } else { 1.0 }));
             }
@@ -524,10 +765,13 @@ impl CoordinateSymmetry {
     /// Exact Reynolds projection of a `d × d` row-major symmetric matrix onto the `G`-invariant
     /// subspace: `M_G = (1 / |G|) Σ_{g ∈ G} g M gᵀ`.
     ///
-    /// Runs in `O(d² · |generators|)` via orbit traversal on signed index pairs `(i, j, ±1)`
-    /// without enumerating `|G|`. Because `M_G` is a convex combination of orthogonal congruences
-    /// `g M gᵀ`, if `M` is strictly SPD then `M_G` is strictly SPD with
-    /// `λ_min(M) ≤ λ_min(M_G) ≤ λ_max(M_G) ≤ λ_max(M)` and `g M_G gᵀ = M_G` for every `g ∈ G`.
+    /// Runs in `O(d² · avg_deg)` via generator-BFS orbit traversal on signed index pairs
+    /// `(i, j, ±1)` without enumerating `|G|` or flattening the `O(d²)` Schreier-Sims levels
+    /// (proven equivalent to the exact Reynolds average in `CoordinateSymmetry.lean`:
+    /// `reynolds_signed_pair_orbit_avg` / `reynolds_signed_pair_zero_of_flip`). Because `M_G` is a
+    /// convex combination of orthogonal congruences `g M gᵀ`, if `M` is strictly SPD then `M_G` is
+    /// strictly SPD with `λ_min(M) ≤ λ_min(M_G) ≤ λ_max(M_G) ≤ λ_max(M)` and `g M_G gᵀ = M_G` for
+    /// every `g ∈ G`.
     #[allow(clippy::cast_precision_loss)]
     pub fn symmetrize_spd(&self, mat: &mut [f64], d: usize) {
         if d == 0 || mat.len() < d * d {
@@ -541,14 +785,22 @@ impl CoordinateSymmetry {
                 mat[j * d + i] = avg;
             }
         }
+        if self.generators.is_empty() || self.generators[0].source.len() != d {
+            return;
+        }
         let inverses: Vec<SignedPermutation> = self
-            .levels
+            .generators
             .iter()
-            .flatten()
             .map(SignedPermutation::inverse)
             .collect();
-        if inverses.is_empty() || inverses[0].source.len() != d {
-            return;
+        // Only generators that move `a` or `b` can move `(a, b, neg)`; all others act as identity.
+        let mut touched_by: Vec<Vec<usize>> = vec![Vec::new(); d];
+        for (idx, inv) in inverses.iter().enumerate() {
+            for c in 0..d {
+                if inv.source[c] != c || inv.negative[c] {
+                    touched_by[c].push(idx);
+                }
+            }
         }
 
         // Bit 0 (1): pair visited with sign +1; Bit 1 (2): pair visited with sign -1.
@@ -573,7 +825,7 @@ impl CoordinateSymmetry {
                 while head < queue.len() {
                     let (a, b, neg) = queue[head];
                     head += 1;
-                    for inv in &inverses {
+                    let mut visit_gen = |inv: &SignedPermutation| {
                         let na = inv.source[a];
                         let nb = inv.source[b];
                         let nneg = neg ^ inv.negative[a] ^ inv.negative[b];
@@ -587,6 +839,14 @@ impl CoordinateSymmetry {
                             }
                             state[idx] |= bit;
                             queue.push((na, nb, nneg));
+                        }
+                    };
+                    for &g_idx in &touched_by[a] {
+                        visit_gen(&inverses[g_idx]);
+                    }
+                    if b != a {
+                        for &g_idx in &touched_by[b] {
+                            visit_gen(&inverses[g_idx]);
                         }
                     }
                 }
@@ -664,6 +924,7 @@ struct Search<'a, F> {
     /// Evaluations left.
     left: usize,
     grad: Vec<f64>,
+    deadline: Option<Deadline>,
 }
 
 /// Coordinates sorted by what singling them out does.
@@ -689,8 +950,12 @@ struct Path {
 }
 
 impl<F: FnMut(&[f64], &mut [f64]) -> f64> Search<'_, F> {
-    /// Density at `x`, with its gradient in `self.grad`. `None` if out of evaluations or range.
+    /// Density at `x`, with its gradient in `self.grad`. `None` if out of evaluations, past
+    /// deadline, or out of range.
     fn evaluate(&mut self, x: &[f64]) -> Option<f64> {
+        if self.deadline.is_some_and(|dl| dl.passed()) {
+            return None;
+        }
         self.left = self.left.checked_sub(1)?;
         let lp = (self.log_density_grad)(x, &mut self.grad);
         (lp.is_finite() && self.grad.iter().all(|g| g.is_finite())).then_some(lp)
@@ -771,32 +1036,63 @@ impl<F: FnMut(&[f64], &mut [f64]) -> f64> Search<'_, F> {
                 ..Found::default()
             });
         }
+        let d = root.len();
         let mut generators: Vec<SignedPermutation> = Vec::new();
+        let mut gen_invs: Vec<SignedPermutation> = Vec::new();
+        let mut touched_by: Vec<Vec<usize>> = vec![Vec::new(); d];
         let Some(path) = self.descend(&root) else {
-            return Some(Found::default());
+            return (!self.deadline.is_some_and(|dl| dl.passed())).then(Found::default);
         };
 
         // From the last choice up, so that what is known about later ones spares tests.
+        let mut in_orbit = vec![false; 2 * d];
+        let mut queue: Vec<Literal> = Vec::new();
         for level in (0..path.base.len()).rev() {
+            if self.deadline.is_some_and(|dl| dl.passed()) {
+                return None;
+            }
             let base = path.base[level];
             let before = &path.before[level];
             let kinds = &path.kinds[level].of;
-            let mut orbit = orbit_of((base, false), &generators, root.len());
-            let candidates: Vec<Literal> = (0..root.len())
+            fill_orbit_literals(
+                (base, false),
+                &gen_invs,
+                &touched_by,
+                &mut in_orbit,
+                &mut queue,
+            );
+            let candidates: Vec<Literal> = (0..d)
                 .filter(|&j| kinds[j] == kinds[base])
                 .flat_map(|j| [(j, false), (j, true)])
                 .filter(|&(j, neg)| (if neg { -before[j] } else { before[j] }) == before[base])
                 .collect();
             for literal in candidates {
-                if orbit.iter().any(|(l, _)| *l == literal) {
+                if in_orbit[2 * literal.0 + usize::from(literal.1)] {
                     continue;
+                }
+                if self.deadline.is_some_and(|dl| dl.passed()) {
+                    return None;
                 }
                 if self.left == 0 {
                     break;
                 }
                 if let Some(g) = self.symmetry_to(&path, level, literal, rng) {
+                    let g_idx = generators.len();
+                    let inv = g.inverse();
+                    for j in 0..d {
+                        if inv.source[j] != j || inv.negative[j] {
+                            touched_by[j].push(g_idx);
+                        }
+                    }
                     generators.push(g);
-                    orbit = orbit_of((base, false), &generators, root.len());
+                    gen_invs.push(inv);
+                    fill_orbit_literals(
+                        (base, false),
+                        &gen_invs,
+                        &touched_by,
+                        &mut in_orbit,
+                        &mut queue,
+                    );
                 }
             }
         }
@@ -1021,35 +1317,168 @@ fn same_trace(a: &Trace, b: &Trace) -> bool {
             .all(|(x, y)| x.0 == y.0 && (x.1 - y.1).abs() <= 1e2 * SAME * top)
 }
 
-/// Every signed coordinate that products of `generators` map `start` to, each with one such product.
-/// `start` comes first.
-fn orbit_of(
+/// Mark every signed coordinate reachable from `start` under `gen_invs` in `in_orbit`
+/// (size `2 * d`), without constructing group-element products.
+fn fill_orbit_literals(
+    start: Literal,
+    gen_invs: &[SignedPermutation],
+    touched_by: &[Vec<usize>],
+    in_orbit: &mut [bool],
+    queue: &mut Vec<Literal>,
+) {
+    in_orbit.fill(false);
+    queue.clear();
+    in_orbit[2 * start.0 + usize::from(start.1)] = true;
+    queue.push(start);
+    let mut head = 0_usize;
+    while head < queue.len() {
+        let (j, negated) = queue[head];
+        head += 1;
+        for &g_idx in &touched_by[j] {
+            let inv = &gen_invs[g_idx];
+            let nxt = inv.source[j];
+            let nneg = negated != inv.negative[j];
+            let slot = 2 * nxt + usize::from(nneg);
+            if !in_orbit[slot] {
+                in_orbit[slot] = true;
+                queue.push((nxt, nneg));
+            }
+        }
+    }
+}
+
+/// Every signed coordinate that products of `generators` map `start` to, each with one such product,
+/// together with a `2 * d` lookup table and sparse inverse representations for `O(|supp|)` sifting.
+/// `start` comes first. Returns `None` if `deadline` expires.
+#[allow(clippy::type_complexity)]
+fn orbit_of_indexed(
     start: Literal,
     generators: &[SignedPermutation],
     d: usize,
-) -> Vec<(Literal, SignedPermutation)> {
-    // The inverse knows where a coordinate goes.
-    let inverses: Vec<_> = generators.iter().map(SignedPermutation::inverse).collect();
+    deadline: Option<Deadline>,
+) -> Option<(
+    Vec<(Literal, SignedPermutation)>,
+    Vec<u32>,
+    Vec<SparseEntries>,
+)> {
+    let inverses: Vec<SignedPermutation> =
+        generators.iter().map(SignedPermutation::inverse).collect();
+    let mut touched_by: Vec<Vec<usize>> = vec![Vec::new(); d];
+    for (idx, inv) in inverses.iter().enumerate() {
+        for j in 0..d {
+            if inv.source[j] != j || inv.negative[j] {
+                touched_by[j].push(idx);
+            }
+        }
+    }
     let mut orbit = vec![(start, SignedPermutation::identity(d))];
-    let mut known = HashSet::from([start]);
-    let mut at = 0;
+    let mut lookup = vec![u32::MAX; 2 * d];
+    lookup[2 * start.0 + usize::from(start.1)] = 0;
+    let mut inv_sparse = vec![Vec::new()];
+    let mut at = 0_usize;
     while at < orbit.len() {
-        for (g, inverse) in generators.iter().zip(&inverses) {
-            let (j, negated) = orbit[at].0;
-            let image = (inverse.source[j], negated != inverse.negative[j]);
-            if known.insert(image) {
-                let product = g.after(&orbit[at].1);
+        if at.is_multiple_of(32) && deadline.is_some_and(|dl| dl.passed()) {
+            return None;
+        }
+        let (j, negated) = orbit[at].0;
+        for &g_idx in &touched_by[j] {
+            let inv = &inverses[g_idx];
+            let image = (inv.source[j], negated != inv.negative[j]);
+            let slot = 2 * image.0 + usize::from(image.1);
+            if lookup[slot] == u32::MAX {
+                let product = generators[g_idx].after(&orbit[at].1);
+                let prod_inv_sp = sparse_entries(&product.inverse());
+                #[allow(clippy::cast_possible_truncation)]
+                let idx = orbit.len() as u32;
+                lookup[slot] = idx;
                 orbit.push((image, product));
+                inv_sparse.push(prod_inv_sp);
             }
         }
         at += 1;
     }
-    orbit
+    Some((orbit, lookup, inv_sparse))
+}
+
+/// Reusable scratch buffers for zero-allocation Schreier-Sims sifting in [`reduce_fast`].
+struct ReduceScratch {
+    source: Vec<usize>,
+    negative: Vec<bool>,
+    pos: Vec<usize>,
+    step_buf: Vec<(usize, bool)>,
+}
+
+impl ReduceScratch {
+    fn new(d: usize) -> Self {
+        Self {
+            source: vec![0; d],
+            negative: vec![false; d],
+            pos: vec![0; d],
+            step_buf: Vec::new(),
+        }
+    }
+
+    /// Load `s ∘ t` into `self` and sift through `base[level..]`. Returns `Some(rest)` if the
+    /// sifted residual is non-identity, `None` if it reduced completely to the identity.
+    fn reduce_product(
+        &mut self,
+        s: &SignedPermutation,
+        t: &SignedPermutation,
+        lookups: &[Vec<u32>],
+        inv_sparses: &[Vec<SparseEntries>],
+        base: &[usize],
+    ) -> Option<SignedPermutation> {
+        let d = s.source.len();
+        for i in 0..d {
+            let si = s.source[i];
+            let src = t.source[si];
+            self.source[i] = src;
+            self.negative[i] = s.negative[i] != t.negative[si];
+            self.pos[src] = i;
+        }
+        for ((lookup, inv_sp_list), &b) in lookups.iter().zip(inv_sparses).zip(base) {
+            if self.source[b] == b && !self.negative[b] {
+                continue;
+            }
+            let img_coord = self.pos[b];
+            let img_neg = self.negative[img_coord];
+            let idx = lookup[2 * img_coord + usize::from(img_neg)];
+            if idx == u32::MAX {
+                break;
+            }
+            let sp = &inv_sp_list[idx as usize];
+            self.step_buf.clear();
+            for &(_, src, neg) in sp {
+                self.step_buf
+                    .push((self.source[src], neg != self.negative[src]));
+            }
+            for (&(i, _, _), &(src, neg)) in sp.iter().zip(self.step_buf.iter()) {
+                self.source[i] = src;
+                self.negative[i] = neg;
+                self.pos[src] = i;
+            }
+        }
+        let is_id = self
+            .source
+            .iter()
+            .zip(&self.negative)
+            .enumerate()
+            .all(|(i, (&src, &neg))| src == i && !neg);
+        if is_id {
+            None
+        } else {
+            Some(SignedPermutation {
+                source: self.source.clone(),
+                negative: self.negative.clone(),
+            })
+        }
+    }
 }
 
 /// The group that `generators` generate, by one level per point of `base`, and generators to which
 /// those of every level are added. An element is the product of one choice per level (the choices
-/// of a level lack the identity). `None` if an element other than the identity keeps all of `base`.
+/// of a level lack the identity). `None` if an element other than the identity keeps all of `base`,
+/// if `deadline` expires, or if the Schreier table exceeds [`MAX_SCHREIER_CELLS`].
 ///
 /// This is the algorithm of Schreier and Sims. A level holds one element for each image of its base
 /// point. If no generator of it leads out of the products of one choice per level, these are the
@@ -1062,13 +1491,21 @@ fn complete(
     base: &[usize],
     mut generators: Vec<SignedPermutation>,
     rng: &mut Substream,
+    deadline: Option<Deadline>,
 ) -> Option<(Vec<Vec<SignedPermutation>>, Vec<SignedPermutation>)> {
     let d = generators.first()?.source.len();
     // The level of an element is the first whose base point it moves.
     let level_of = |g: &SignedPermutation| base.iter().position(|&b| !g.fixes(b));
     let mut orbits: Vec<Vec<(Literal, SignedPermutation)>> = vec![Vec::new(); base.len()];
+    let mut lookups: Vec<Vec<u32>> = vec![Vec::new(); base.len()];
+    let mut inv_sparses: Vec<Vec<SparseEntries>> = vec![Vec::new(); base.len()];
+    let mut scratch = ReduceScratch::new(d);
+    let mut total_cells = 0_usize;
     let mut level = base.len();
     'levels: while level > 0 {
+        if deadline.is_some_and(|dl| dl.passed()) {
+            return None;
+        }
         level -= 1;
         let (mut here, mut below) = (Vec::new(), Vec::new());
         for g in &generators {
@@ -1080,7 +1517,18 @@ fn complete(
         }
         let own = here.len();
         here.append(&mut below);
-        orbits[level] = orbit_of((base[level], false), &here, d);
+        let prev_cells = orbits[level].len().saturating_mul(d);
+        let (orb, lkp, isp) = orbit_of_indexed((base[level], false), &here, d, deadline)?;
+        let new_cells = orb.len().saturating_mul(d);
+        total_cells = total_cells
+            .saturating_sub(prev_cells)
+            .saturating_add(new_cells);
+        if total_cells > MAX_SCHREIER_CELLS {
+            return None;
+        }
+        orbits[level] = orb;
+        lookups[level] = lkp;
+        inv_sparses[level] = isp;
         if own == 0 {
             // Nothing moves the base point, so there is nothing to add.
             continue;
@@ -1097,15 +1545,24 @@ fn complete(
                 g
             }));
         }
+        let mut checks = 0_usize;
         for s in &here {
             for (_, t) in &orbits[level] {
-                let rest = reduce(s.after(t), &orbits[level..], &base[level..]);
-                if rest.support().is_empty() {
-                    continue;
+                checks += 1;
+                if checks.is_multiple_of(64) && deadline.is_some_and(|dl| dl.passed()) {
+                    return None;
                 }
-                level = level_of(&rest)? + 1;
-                generators.push(rest);
-                continue 'levels;
+                if let Some(rest) = scratch.reduce_product(
+                    s,
+                    t,
+                    &lookups[level..],
+                    &inv_sparses[level..],
+                    &base[level..],
+                ) {
+                    level = level_of(&rest)? + 1;
+                    generators.push(rest);
+                    continue 'levels;
+                }
             }
         }
     }
@@ -1114,26 +1571,6 @@ fn complete(
         .map(|orbit| orbit.into_iter().skip(1).map(|(_, g)| g).collect())
         .collect();
     Some((levels, generators))
-}
-
-/// Take from `g` its choice on each level for as long as there is one. The identity is left of an
-/// element that is a product of such choices.
-fn reduce(
-    mut g: SignedPermutation,
-    orbits: &[Vec<(Literal, SignedPermutation)>],
-    base: &[usize],
-) -> SignedPermutation {
-    for (orbit, &b) in orbits.iter().zip(base) {
-        if g.fixes(b) {
-            continue;
-        }
-        let image = g.image((b, false));
-        let Some((_, t)) = orbit.iter().find(|(l, _)| *l == image) else {
-            break;
-        };
-        g = t.inverse().after(&g);
-    }
-    g
 }
 
 #[cfg(test)]
@@ -1370,7 +1807,7 @@ mod tests {
             for a in &all {
                 assert!(all.iter().all(|b| set.contains(&a.after(b))));
             }
-            assert!(s.moves.iter().all(|m| set.contains(&m.g)));
+            assert!(s.moves.iter().all(|m| set.contains(&m.to_perm(d))));
         }
     }
 
@@ -1523,5 +1960,190 @@ mod tests {
             sym.has_copy_crossing_chains(&[&conn, &iso_b]),
             "intra-chain copy crossing must be detected"
         );
+    }
+
+    /// Exact equivalence of generator-BFS `symmetrize_spd` vs full-group brute-force Reynolds
+    /// average `(1/|G|) Σ_{g ∈ G} g M gᵀ` on non-abelian dihedral, hyperoctahedral (`B_3`, `B_4`),
+    /// and wreath-product groups.
+    #[test]
+    fn generator_bfs_symmetrize_spd_matches_exact_reynolds_on_non_abelian_groups() {
+        let swap = |d: usize, a: usize, b: usize, neg: bool| {
+            let mut g = SignedPermutation::identity(d);
+            g.source.swap(a, b);
+            (g.negative[a], g.negative[b]) = (neg, neg);
+            g
+        };
+        let flip = |d: usize, a: usize| {
+            let mut g = SignedPermutation::identity(d);
+            g.negative[a] = true;
+            g
+        };
+        let cycle = |d: usize| SignedPermutation {
+            source: (0..d).map(|i| (i + 1) % d).collect(),
+            negative: vec![false; d],
+        };
+        // Dihedral D_5 on 5 coords: 5-cycle + reflection reversing (1,4) and (2,3).
+        let d5_reflect = SignedPermutation {
+            source: vec![0, 4, 3, 2, 1],
+            negative: vec![false; 5],
+        };
+        // Signed dihedral on 4 coords (order 16): 4-cycle with 1 sign flip + reflection.
+        let d4_signed_rot = SignedPermutation {
+            source: vec![1, 2, 3, 0],
+            negative: vec![false, false, false, true],
+        };
+        let d4_reflect = SignedPermutation {
+            source: vec![0, 3, 2, 1],
+            negative: vec![false, true, false, true],
+        };
+        // Wreath product S_3 ≀ C_2 on 6 coords (3 blocks of 2 coords, each block can flip or swap).
+        let w_swap01 = SignedPermutation {
+            source: vec![2, 3, 0, 1, 4, 5],
+            negative: vec![false; 6],
+        };
+        let w_swap12 = SignedPermutation {
+            source: vec![0, 1, 4, 5, 2, 3],
+            negative: vec![false; 6],
+        };
+        let w_flip0 = SignedPermutation {
+            source: vec![0, 1, 2, 3, 4, 5],
+            negative: vec![true, true, false, false, false, false],
+        };
+
+        let cases: Vec<(&str, usize, Vec<SignedPermutation>, usize)> = vec![
+            ("D_5", 5, vec![cycle(5), d5_reflect], 10),
+            ("signed_D_4", 4, vec![d4_signed_rot, d4_reflect], 64),
+            (
+                "B_3",
+                3,
+                vec![flip(3, 0), swap(3, 0, 1, false), swap(3, 1, 2, false)],
+                48,
+            ),
+            (
+                "B_4",
+                4,
+                vec![
+                    flip(4, 0),
+                    swap(4, 0, 1, false),
+                    swap(4, 1, 2, false),
+                    swap(4, 2, 3, false),
+                ],
+                384,
+            ),
+            ("S_3_wreath_C_2", 6, vec![w_swap01, w_swap12, w_flip0], 48),
+        ];
+
+        let mut r = rng();
+        for (name, d, gens, expected_order) in cases {
+            let base: Vec<usize> = (0..d).collect();
+            let sym = CoordinateSymmetry::new(&base, gens, &mut r).expect(name);
+            let elements = sym.elements(500).expect(name);
+            assert_eq!(elements.len(), expected_order, "{name}: wrong group order");
+
+            // Random strictly SPD matrix M = Aᵀ A + 0.5 I.
+            let a: Vec<f64> = (0..d * d).map(|_| r.normal_f64()).collect();
+            let mut m = vec![0.0_f64; d * d];
+            for i in 0..d {
+                for j in 0..d {
+                    let mut s = if i == j { 0.5 } else { 0.0 };
+                    for k in 0..d {
+                        s += a[k * d + i] * a[k * d + j];
+                    }
+                    m[i * d + j] = s;
+                }
+            }
+
+            let mut m_fast = m.clone();
+            sym.symmetrize_spd(&mut m_fast, d);
+
+            // Brute-force exact Reynolds average (1/|G|) Σ_{g ∈ G} g M gᵀ.
+            let mut m_exact = vec![0.0_f64; d * d];
+            #[allow(clippy::cast_precision_loss)]
+            let inv_n = 1.0 / (elements.len() as f64);
+            for g in &elements {
+                for i in 0..d {
+                    let si = g.source[i];
+                    let sgn_i = if g.negative[i] { -1.0 } else { 1.0 };
+                    for j in 0..d {
+                        let sj = g.source[j];
+                        let sgn_j = if g.negative[j] { -1.0 } else { 1.0 };
+                        m_exact[i * d + j] += inv_n * sgn_i * sgn_j * m[si * d + sj];
+                    }
+                }
+            }
+
+            let max_err = m_fast
+                .iter()
+                .zip(&m_exact)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                max_err < 1e-13,
+                "{name}: generator-BFS symmetrize_spd differed from exact Reynolds average by {max_err:.3e}"
+            );
+            let mut chol = m_fast.clone();
+            crate::linalg::cholesky(&mut chol, d)
+                .unwrap_or_else(|_| panic!("{name}: symmetrized matrix must remain strictly SPD"));
+        }
+    }
+
+    /// False-positive symmetry trap: 19 exchangeable coordinates + 1 broken coordinate whose
+    /// asymmetry vanishes near zero; the broken coordinate must not be merged into the symmetry
+    /// group.
+    #[test]
+    fn false_positive_single_broken_coordinate_is_rejected() {
+        let d = 20;
+        let sym = CoordinateSymmetry::find(
+            d,
+            &[],
+            |x, g| {
+                let mut lp = 0.0;
+                for (i, (gi, &xi)) in g.iter_mut().zip(x).enumerate() {
+                    if i == d - 1 {
+                        // Slightly shifted & skewed cubic breaks exchangeability & sign flip.
+                        *gi = -xi - 0.15 * xi * xi + 0.08;
+                        lp += -0.5 * xi * xi - 0.05 * xi.powi(3) + 0.08 * xi;
+                    } else {
+                        *gi = -xi;
+                        lp -= 0.5 * xi * xi;
+                    }
+                }
+                lp
+            },
+            &mut rng(),
+        )
+        .expect("19 exchangeable coordinates still form B_19");
+        // Coordinate d - 1 must be fixed by every generator in the group.
+        assert!(
+            sym.generators.iter().all(|g| g.fixes(d - 1)),
+            "broken coordinate must be fixed by every discovered symmetry"
+        );
+        // Order must be strictly B_19 (not B_20).
+        #[allow(clippy::cast_precision_loss)]
+        let expected_b19: f64 = (1..=19).map(|k| (2.0 * k as f64).ln()).sum();
+        assert!(
+            (sym.ln_order() - expected_b19).abs() < 1e-9,
+            "expected B_19 ({expected_b19:.3}), got {:.3}",
+            sym.ln_order()
+        );
+    }
+
+    /// Tight wall-clock deadline (`50 ms`) on a `d = 600` exchangeable target must abort cleanly
+    /// without hanging.
+    #[test]
+    fn find_with_deadline_respects_tight_deadline_on_high_dim_exchangeable() {
+        let d = 600;
+        let clock = crate::cascade::plan::Stopwatch::start();
+        let dl = clock.deadline(Some(0.05));
+        let found = CoordinateSymmetry::find_with_deadline(d, &[], exchangeable, &mut rng(), dl);
+        let elapsed = clock.elapsed();
+        assert!(
+            elapsed < 1.0,
+            "find_with_deadline hung for {elapsed:.3}s past 50ms deadline"
+        );
+        // Either cleanly aborted (`None`) or finished within deadline.
+        if let Some(sym) = found {
+            assert!(sym.ln_order() > 0.0);
+        }
     }
 }
