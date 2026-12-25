@@ -27,22 +27,69 @@ pub const SPECIAL_ULPS: u32 = 64;
 /// Additional absolute slack for special functions near their zeros (`lgamma(1) = 0`, ...).
 pub const SPECIAL_ABS_SLACK: f64 = 1e-14;
 
+/// IEEE-754 `f64` sign-bit mask.
+const SIGN_BIT: u64 = 1u64 << 63;
+/// Signed rank magnitude of IEEE-754 `f64::INFINITY` (`0x7FF0_0000_0000_0000`).
+const INF_RANK: i64 = 0x7FF0_0000_0000_0000;
+
+/// `O(1)` bit-exact equivalent of applying [`f64::next_down`] `k` times.
+///
+/// Uses the signed-magnitude ↔ monotonic signed-rank bijection (Lean
+/// `IrQuadratureAndIntervalIdentities.nextDownN_eq_iterate`), matching `k` iterated calls
+/// to `f64::next_down` bit-for-bit on every `f64` bit pattern including `+0.0`/`-0.0`
+/// crossing (`+5e-324 → +0.0 → -5e-324`), subnormals, `±f64::MAX → ±inf`, `±inf`, and `NaN`.
+#[inline]
+#[must_use]
+pub fn next_down_n(x: f64, k: u32) -> f64 {
+    if k == 0 || x.is_nan() {
+        return x;
+    }
+    let bits = x.to_bits();
+    // High bit is cleared, so the magnitude fits non-negatively in `i64` (<= INF_RANK).
+    let mag = (bits & !SIGN_BIT).cast_signed();
+    let rank = if (bits & SIGN_BIT) != 0 { -mag } else { mag };
+    let next_rank = (rank - i64::from(k)).max(-INF_RANK);
+    let next_bits = if next_rank < 0 {
+        SIGN_BIT | next_rank.unsigned_abs()
+    } else {
+        next_rank.unsigned_abs()
+    };
+    f64::from_bits(next_bits)
+}
+
+/// `O(1)` bit-exact equivalent of applying [`f64::next_up`] `k` times.
+///
+/// Uses the signed-magnitude ↔ monotonic signed-rank bijection (Lean
+/// `IrQuadratureAndIntervalIdentities.nextUpN_eq_iterate`), matching `k` iterated calls to
+/// `f64::next_up` bit-for-bit on every `f64` bit pattern including `-0.0`/`+0.0` crossing
+/// (`-5e-324 → -0.0 → +5e-324`), subnormals, `±f64::MAX → ±inf`, `±inf`, and `NaN`.
+#[inline]
+#[must_use]
+pub fn next_up_n(x: f64, k: u32) -> f64 {
+    if k == 0 || x.is_nan() {
+        return x;
+    }
+    let bits = x.to_bits();
+    // High bit is cleared, so the magnitude fits non-negatively in `i64` (<= INF_RANK).
+    let mag = (bits & !SIGN_BIT).cast_signed();
+    let rank = if (bits & SIGN_BIT) != 0 { -mag } else { mag };
+    let next_rank = (rank + i64::from(k)).min(INF_RANK);
+    let next_bits = if next_rank > 0 {
+        next_rank.unsigned_abs()
+    } else {
+        SIGN_BIT | next_rank.unsigned_abs()
+    };
+    f64::from_bits(next_bits)
+}
+
 #[inline]
 fn down(x: f64, k: u32) -> f64 {
-    let mut y = x;
-    for _ in 0..k {
-        y = y.next_down();
-    }
-    y
+    next_down_n(x, k)
 }
 
 #[inline]
 fn up(x: f64, k: u32) -> f64 {
-    let mut y = x;
-    for _ in 0..k {
-        y = y.next_up();
-    }
-    y
+    next_up_n(x, k)
 }
 
 #[inline]
@@ -490,11 +537,35 @@ impl Real for Interval {
         if xs.is_empty() {
             return Self::point(f64::NEG_INFINITY);
         }
-        let los: Vec<f64> = xs.iter().map(|x| x.lo).collect();
-        let his: Vec<f64> = xs.iter().map(|x| x.hi).collect();
+        let mut m_lo = f64::NEG_INFINITY;
+        let mut m_hi = f64::NEG_INFINITY;
+        for x in xs {
+            m_lo = m_lo.max(x.lo);
+            m_hi = m_hi.max(x.hi);
+        }
+        let (lo, hi) = if m_lo.is_finite() && m_hi.is_finite() {
+            let (mut s_lo, mut s_hi) = (0.0, 0.0);
+            for x in xs {
+                s_lo += (x.lo - m_lo).exp();
+                s_hi += (x.hi - m_hi).exp();
+            }
+            (m_lo + s_lo.ln(), m_hi + s_hi.ln())
+        } else {
+            let lo = if m_lo == f64::NEG_INFINITY || !m_lo.is_finite() {
+                m_lo
+            } else {
+                let s: f64 = xs.iter().map(|x| (x.lo - m_lo).exp()).sum();
+                m_lo + s.ln()
+            };
+            let hi = if m_hi == f64::NEG_INFINITY || !m_hi.is_finite() {
+                m_hi
+            } else {
+                let s: f64 = xs.iter().map(|x| (x.hi - m_hi).exp()).sum();
+                m_hi + s.ln()
+            };
+            (lo, hi)
+        };
         let k = TRANSCENDENTAL_ULPS * 2 + u32::try_from(xs.len()).unwrap_or(u32::MAX).min(4096);
-        let lo = special::logsumexp(&los);
-        let hi = special::logsumexp(&his);
         Self::sanitize(
             down(lo, k) - SPECIAL_ABS_SLACK,
             up(hi, k) + SPECIAL_ABS_SLACK,

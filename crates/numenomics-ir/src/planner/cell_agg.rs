@@ -18,11 +18,12 @@
 //! for replicated trial designs (hmetad-style confidence trials, brms categorical
 //! families with repeated covariate patterns).
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use super::{DecisionKind, PassRecord, PlanDecision, copy_factors, skeleton};
 use crate::error::IrResult;
-use crate::graph::{AggregatedCellSpec, Expr, FactorGraph, FactorKind, FactorNode};
+use crate::graph::{AggregatedCellSpec, Expr, FactorGraph, FactorKind, FactorNode, TNode};
 
 struct Aggregation {
     /// Template factor index in the input graph.
@@ -40,18 +41,210 @@ struct Aggregation {
     detail: String,
 }
 
-fn tape_key(f: &FactorNode) -> String {
-    format!("{:?}|{:?}", f.tape.nodes, f.args)
+/// Fast deterministic Fx-style hasher for in-memory structural keys (WASM-clean, zero deps).
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl FastHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
 }
 
-fn kind_key(f: &FactorNode) -> String {
-    format!(
-        "{}|{:?}|{:?}|{:?}",
-        f.kind.name(),
-        f.kind,
-        f.tape.nodes,
-        f.args
-    )
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &arr in chunks {
+            self.mix(u64::from_ne_bytes(arr));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (8 * i);
+            }
+            self.mix(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+/// Zero-allocation borrowed structural key for a factor's compiled tape and argument roots.
+#[derive(Clone, Copy)]
+struct TapeKey<'a> {
+    nodes: &'a [TNode],
+    args: &'a [u32],
+}
+
+#[inline]
+fn tnode_eq(a: &TNode, b: &TNode) -> bool {
+    match (a, b) {
+        (TNode::Const(x), TNode::Const(y)) => x.to_bits() == y.to_bits(),
+        (TNode::Slot(x), TNode::Slot(y)) => x == y,
+        (TNode::Hole, TNode::Hole) => true,
+        (TNode::Un(op1, i1), TNode::Un(op2, i2)) => op1 == op2 && i1 == i2,
+        (TNode::Bin(op1, a1, b1), TNode::Bin(op2, a2, b2)) => op1 == op2 && a1 == a2 && b1 == b2,
+        _ => false,
+    }
+}
+
+impl PartialEq for TapeKey<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.args == other.args
+            && self.nodes.len() == other.nodes.len()
+            && self
+                .nodes
+                .iter()
+                .zip(other.nodes)
+                .all(|(a, b)| tnode_eq(a, b))
+    }
+}
+
+impl Eq for TapeKey<'_> {}
+
+impl Hash for TapeKey<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.args.len().hash(state);
+        for &a in self.args {
+            a.hash(state);
+        }
+        self.nodes.len().hash(state);
+        for n in self.nodes {
+            match n {
+                TNode::Const(x) => {
+                    0u8.hash(state);
+                    x.to_bits().hash(state);
+                }
+                TNode::Slot(s) => {
+                    1u8.hash(state);
+                    s.hash(state);
+                }
+                TNode::Hole => {
+                    2u8.hash(state);
+                }
+                TNode::Un(op, i) => {
+                    3u8.hash(state);
+                    op.hash(state);
+                    i.hash(state);
+                }
+                TNode::Bin(op, a, b) => {
+                    4u8.hash(state);
+                    op.hash(state);
+                    a.hash(state);
+                    b.hash(state);
+                }
+            }
+        }
+    }
+}
+
+/// Borrowed structural key for Mode A (identical eligible factors not covered by Modes B1–B4).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum EligibleKindKey<'a> {
+    Normal,
+    StdNormal,
+    StudentT,
+    Gamma,
+    Beta,
+    Cauchy,
+    LogNormal,
+    InvGamma,
+    Exponential,
+    Poisson(u64),
+    OrderedLogistic { k: usize, n_cat: usize },
+    OrderedProbit { k: usize, n_cat: usize },
+    Multinomial(&'a [u64]),
+    MultinomialLogit(&'a [u64]),
+    LogBarrier(u64),
+    Expression,
+}
+
+/// Unified single-pass grouping key across Modes B1–B4 and Mode A.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum GroupKey<'a> {
+    BernLogit(TapeKey<'a>),
+    Binom(TapeKey<'a>),
+    Cat {
+        logit: bool,
+        tape: TapeKey<'a>,
+    },
+    Pois(TapeKey<'a>),
+    Identical {
+        kind: EligibleKindKey<'a>,
+        tape: TapeKey<'a>,
+    },
+}
+
+enum GroupAcc {
+    BernLogit {
+        y_total: u64,
+        n_total: u64,
+        const_sum: f64,
+    },
+    Binom {
+        y_total: u64,
+        n_total: u64,
+        const_sum: f64,
+    },
+    Cat {
+        logit: bool,
+        counts: Vec<u64>,
+    },
+    Pois {
+        k_total: u64,
+        const_sum: f64,
+        overflow: bool,
+    },
+    Identical,
+}
+
+struct Group {
+    template: usize,
+    count: u64,
+    acc: GroupAcc,
+}
+
+impl Group {
+    const fn mode_order(&self) -> u8 {
+        match self.acc {
+            GroupAcc::BernLogit { .. } => 0,
+            GroupAcc::Binom { .. } => 1,
+            GroupAcc::Cat { .. } => 2,
+            GroupAcc::Pois { .. } => 3,
+            GroupAcc::Identical => 4,
+        }
+    }
 }
 
 fn binomial_const(y: u64, n: u64) -> f64 {
@@ -74,279 +267,381 @@ fn multinomial_const(counts: &[u64]) -> f64 {
     acc
 }
 
-/// Kinds eligible for identical-factor cells (no opaque handles, no nested marginals,
-/// no data-only designs whose cost is already hoisted).
-fn cell_eligible(kind: &FactorKind) -> bool {
-    matches!(
-        kind,
-        FactorKind::Normal
-            | FactorKind::StdNormal
-            | FactorKind::StudentT
-            | FactorKind::Gamma
-            | FactorKind::Beta
-            | FactorKind::Cauchy
-            | FactorKind::LogNormal
-            | FactorKind::InvGamma
-            | FactorKind::Exponential
-            | FactorKind::Poisson { .. }
-            | FactorKind::BernoulliLogit { .. }
-            | FactorKind::OrderedLogistic { .. }
-            | FactorKind::OrderedProbit { .. }
-            | FactorKind::Categorical { .. }
-            | FactorKind::CategoricalLogit { .. }
-            | FactorKind::Multinomial { .. }
-            | FactorKind::MultinomialLogit { .. }
-            | FactorKind::Binomial { .. }
-            | FactorKind::BinomialLogit { .. }
-            | FactorKind::LogBarrier { .. }
-            | FactorKind::Expression
-    )
+fn classify_factor(f: &FactorNode) -> Option<GroupKey<'_>> {
+    let tape = TapeKey {
+        nodes: &f.tape.nodes,
+        args: &f.args,
+    };
+    let kind = match &f.kind {
+        FactorKind::BernoulliLogit { .. } | FactorKind::BinomialLogit { .. } => {
+            return Some(GroupKey::BernLogit(tape));
+        }
+        FactorKind::Binomial { .. } => {
+            return Some(GroupKey::Binom(tape));
+        }
+        FactorKind::Categorical { .. } => {
+            return Some(GroupKey::Cat { logit: false, tape });
+        }
+        FactorKind::CategoricalLogit { .. } => {
+            return Some(GroupKey::Cat { logit: true, tape });
+        }
+        FactorKind::Poisson { .. } => {
+            return Some(GroupKey::Pois(tape));
+        }
+        FactorKind::Normal => EligibleKindKey::Normal,
+        FactorKind::StdNormal => EligibleKindKey::StdNormal,
+        FactorKind::StudentT => EligibleKindKey::StudentT,
+        FactorKind::Gamma => EligibleKindKey::Gamma,
+        FactorKind::Beta => EligibleKindKey::Beta,
+        FactorKind::Cauchy => EligibleKindKey::Cauchy,
+        FactorKind::LogNormal => EligibleKindKey::LogNormal,
+        FactorKind::InvGamma => EligibleKindKey::InvGamma,
+        FactorKind::Exponential => EligibleKindKey::Exponential,
+        FactorKind::OrderedLogistic { k, n_cat } => EligibleKindKey::OrderedLogistic {
+            k: *k,
+            n_cat: *n_cat,
+        },
+        FactorKind::OrderedProbit { k, n_cat } => EligibleKindKey::OrderedProbit {
+            k: *k,
+            n_cat: *n_cat,
+        },
+        FactorKind::Multinomial { counts } => EligibleKindKey::Multinomial(counts),
+        FactorKind::MultinomialLogit { counts } => EligibleKindKey::MultinomialLogit(counts),
+        FactorKind::LogBarrier { n } => EligibleKindKey::LogBarrier(n.to_bits()),
+        FactorKind::Expression => EligibleKindKey::Expression,
+        _ => return None,
+    };
+    Some(GroupKey::Identical { kind, tape })
+}
+
+fn new_group_acc(kind: &FactorKind) -> GroupAcc {
+    match kind {
+        FactorKind::BernoulliLogit { y } => GroupAcc::BernLogit {
+            y_total: u64::from(*y),
+            n_total: 1,
+            const_sum: 0.0,
+        },
+        FactorKind::BinomialLogit { y, n } => GroupAcc::BernLogit {
+            y_total: *y,
+            n_total: *n,
+            const_sum: binomial_const(*y, *n),
+        },
+        FactorKind::Binomial { y, n } => GroupAcc::Binom {
+            y_total: *y,
+            n_total: *n,
+            const_sum: binomial_const(*y, *n),
+        },
+        FactorKind::Categorical { k, n_cat } => {
+            let mut counts = vec![0u64; *n_cat];
+            counts[*k - 1] = 1;
+            GroupAcc::Cat {
+                logit: false,
+                counts,
+            }
+        }
+        FactorKind::CategoricalLogit { k, n_cat } => {
+            let mut counts = vec![0u64; *n_cat];
+            counts[*k - 1] = 1;
+            GroupAcc::Cat {
+                logit: true,
+                counts,
+            }
+        }
+        FactorKind::Poisson { k } => {
+            #[allow(clippy::cast_precision_loss)]
+            let kf = *k as f64;
+            GroupAcc::Pois {
+                k_total: *k,
+                const_sum: -crate::special::lgamma(kf + 1.0),
+                overflow: false,
+            }
+        }
+        _ => GroupAcc::Identical,
+    }
+}
+
+fn update_group_acc(acc: &mut GroupAcc, kind: &FactorKind) {
+    match (acc, kind) {
+        (
+            GroupAcc::BernLogit {
+                y_total, n_total, ..
+            },
+            FactorKind::BernoulliLogit { y },
+        ) => {
+            *n_total += 1;
+            *y_total += u64::from(*y);
+        }
+        (
+            GroupAcc::BernLogit {
+                y_total,
+                n_total,
+                const_sum,
+            },
+            FactorKind::BinomialLogit { y, n },
+        )
+        | (
+            GroupAcc::Binom {
+                y_total,
+                n_total,
+                const_sum,
+            },
+            FactorKind::Binomial { y, n },
+        ) => {
+            *n_total += *n;
+            *y_total += *y;
+            *const_sum += binomial_const(*y, *n);
+        }
+        (
+            GroupAcc::Cat { counts, .. },
+            FactorKind::Categorical { k, .. } | FactorKind::CategoricalLogit { k, .. },
+        ) => {
+            counts[*k - 1] += 1;
+        }
+        (
+            GroupAcc::Pois {
+                k_total,
+                const_sum,
+                overflow,
+            },
+            FactorKind::Poisson { k },
+        ) => {
+            if !*overflow {
+                if let Some(sum) = k_total.checked_add(*k) {
+                    *k_total = sum;
+                    #[allow(clippy::cast_precision_loss)]
+                    let kf = *k as f64;
+                    *const_sum -= crate::special::lgamma(kf + 1.0);
+                } else {
+                    *overflow = true;
+                }
+            }
+        }
+        (GroupAcc::Identical, _) => {}
+        _ => unreachable!("family membership"),
+    }
 }
 
 /// Run the cell-aggregation pass. Coordinates are unchanged.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn pass(
     g: &FactorGraph,
     decisions: &mut Vec<PlanDecision>,
 ) -> IrResult<Option<(FactorGraph, PassRecord)>> {
-    let mut consumed = vec![false; g.factors().len()];
-    let mut aggs: Vec<Aggregation> = Vec::new();
+    let factors = g.factors();
+    let n_factors = factors.len();
+    if n_factors < 2 {
+        return Ok(None);
+    }
 
-    // -- Mode B1: Bernoulli/binomial-logit trials sharing one linear predictor. ------
-    let mut bern: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, f) in g.factors().iter().enumerate() {
-        if matches!(
-            f.kind,
-            FactorKind::BernoulliLogit { .. } | FactorKind::BinomialLogit { .. }
-        ) {
-            bern.entry(tape_key(f)).or_default().push(i);
+    // Single pass with zero-allocation borrowed structural keys (Lean
+    // `IrQuadratureAndIntervalIdentities.groupList_render_eq_groupList_key`).
+    const NO_GROUP: usize = usize::MAX;
+    let mut factor_group = vec![NO_GROUP; n_factors];
+    let mut index_by_key: FastMap<GroupKey<'_>, usize> = FastMap::default();
+    let mut groups: Vec<Group> = Vec::new();
+
+    for (i, f) in factors.iter().enumerate() {
+        let Some(key) = classify_factor(f) else {
+            continue;
+        };
+        if let Some(&gid) = index_by_key.get(&key) {
+            let grp = &mut groups[gid];
+            grp.count += 1;
+            update_group_acc(&mut grp.acc, &f.kind);
+            factor_group[i] = gid;
+        } else {
+            let gid = groups.len();
+            groups.push(Group {
+                template: i,
+                count: 1,
+                acc: new_group_acc(&f.kind),
+            });
+            index_by_key.insert(key, gid);
+            factor_group[i] = gid;
         }
     }
-    for members in bern.into_values() {
-        if members.len() < 2 {
+
+    // Check which groups actually collapse (`count >= 2`, and non-overflowing for Poisson).
+    let mut group_active = vec![false; groups.len()];
+    let mut has_pois_overflow = false;
+    let mut active_gids: Vec<usize> = Vec::new();
+    for (gid, grp) in groups.iter().enumerate() {
+        if grp.count < 2 {
             continue;
         }
-        let (mut y_total, mut n_total, mut const_sum) = (0u64, 0u64, 0.0f64);
-        for &i in &members {
-            match g.factors()[i].kind {
-                FactorKind::BernoulliLogit { y } => {
-                    n_total += 1;
-                    y_total += u64::from(y);
-                }
-                FactorKind::BinomialLogit { y, n } => {
-                    n_total += n;
-                    y_total += y;
-                    const_sum += binomial_const(y, n);
-                }
-                _ => unreachable!("family membership"),
+        if matches!(grp.acc, GroupAcc::Pois { overflow: true, .. }) {
+            has_pois_overflow = true;
+            continue;
+        }
+        group_active[gid] = true;
+        active_gids.push(gid);
+    }
+
+    // Deterministic output order: Mode B1, B2, B3, B4, then Mode A; first-seen within each mode.
+    active_gids.sort_by_key(|&gid| (groups[gid].mode_order(), gid));
+
+    let mut consumed = vec![false; n_factors];
+    for (i, &gid) in factor_group.iter().enumerate() {
+        if gid != NO_GROUP && group_active[gid] {
+            consumed[i] = true;
+        }
+    }
+
+    let mut aggs: Vec<Aggregation> = Vec::with_capacity(active_gids.len());
+    for gid in active_gids {
+        let grp = &groups[gid];
+        let count = grp.count;
+        match &grp.acc {
+            GroupAcc::BernLogit {
+                y_total,
+                n_total,
+                const_sum,
+            } => {
+                let correction = *const_sum - binomial_const(*y_total, *n_total);
+                aggs.push(Aggregation {
+                    template: grp.template,
+                    replacement: Some(FactorKind::BinomialLogit {
+                        y: *y_total,
+                        n: *n_total,
+                    }),
+                    arg0_scale: None,
+                    correction,
+                    count,
+                    detail: format!(
+                        "{count} Bernoulli/binomial-logit trials share one linear predictor: collapsed to binomial_logit(y={y_total}, n={n_total})"
+                    ),
+                });
+            }
+            GroupAcc::Binom {
+                y_total,
+                n_total,
+                const_sum,
+            } => {
+                let correction = *const_sum - binomial_const(*y_total, *n_total);
+                aggs.push(Aggregation {
+                    template: grp.template,
+                    replacement: Some(FactorKind::Binomial {
+                        y: *y_total,
+                        n: *n_total,
+                    }),
+                    arg0_scale: None,
+                    correction,
+                    count,
+                    detail: format!(
+                        "{count} binomial trials share one probability: collapsed to binomial(y={y_total}, n={n_total})"
+                    ),
+                });
+            }
+            GroupAcc::Cat { logit, counts } => {
+                let n_cat = counts.len();
+                let correction = -multinomial_const(counts);
+                aggs.push(Aggregation {
+                    template: grp.template,
+                    replacement: Some(if *logit {
+                        FactorKind::MultinomialLogit {
+                            counts: counts.clone(),
+                        }
+                    } else {
+                        FactorKind::Multinomial {
+                            counts: counts.clone(),
+                        }
+                    }),
+                    arg0_scale: None,
+                    correction,
+                    count,
+                    detail: format!(
+                        "{count} categorical trials share one {} vector over {n_cat} categories: collapsed to a multinomial cell with counts {counts:?}",
+                        if *logit { "logit" } else { "probability" }
+                    ),
+                });
+            }
+            GroupAcc::Pois {
+                k_total, const_sum, ..
+            } => {
+                #[allow(clippy::cast_precision_loss)]
+                let (kf, mf) = (*k_total as f64, count as f64);
+                let correction = if *k_total == 0 {
+                    0.0
+                } else {
+                    crate::special::lgamma(kf + 1.0) - kf * mf.ln() + *const_sum
+                };
+                aggs.push(Aggregation {
+                    template: grp.template,
+                    replacement: Some(FactorKind::Poisson { k: *k_total }),
+                    arg0_scale: Some(mf),
+                    correction,
+                    count,
+                    detail: format!(
+                        "{count} Poisson trials share one rate: collapsed to poisson(k={k_total}, rate={count}*lambda)"
+                    ),
+                });
+            }
+            GroupAcc::Identical => {
+                let template = &factors[grp.template];
+                aggs.push(Aggregation {
+                    template: grp.template,
+                    replacement: None,
+                    arg0_scale: None,
+                    correction: 0.0,
+                    count,
+                    detail: format!(
+                        "{count} structurally identical `{}` factors share one cell (multiplicity {count}); exact identity sum = n_c * l",
+                        template.kind.name()
+                    ),
+                });
             }
         }
-        let correction = const_sum - binomial_const(y_total, n_total);
-        for &i in &members {
-            consumed[i] = true;
-        }
-        aggs.push(Aggregation {
-            template: members[0],
-            replacement: Some(FactorKind::BinomialLogit {
-                y: y_total,
-                n: n_total,
-            }),
-            arg0_scale: None,
-            correction,
-            count: members.len() as u64,
-            detail: format!(
-                "{} Bernoulli/binomial-logit trials share one linear predictor: collapsed to binomial_logit(y={y_total}, n={n_total})",
-                members.len()
-            ),
-        });
     }
 
-    // -- Mode B2: binomial trials sharing one success probability. -------------------
-    let mut binom: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, f) in g.factors().iter().enumerate() {
-        if matches!(f.kind, FactorKind::Binomial { .. }) {
-            binom.entry(tape_key(f)).or_default().push(i);
+    // Rare fallback: if a Poisson sum overflowed `u64`, identical `Poisson { k }` trials
+    // in that group can still collapse via Mode A.
+    if has_pois_overflow {
+        let mut fallback: FastMap<(EligibleKindKey<'_>, TapeKey<'_>), Vec<usize>> =
+            FastMap::default();
+        let mut order: Vec<(EligibleKindKey<'_>, TapeKey<'_>)> = Vec::new();
+        for (i, f) in factors.iter().enumerate() {
+            if !consumed[i]
+                && let FactorKind::Poisson { k } = f.kind
+            {
+                let key = (
+                    EligibleKindKey::Poisson(k),
+                    TapeKey {
+                        nodes: &f.tape.nodes,
+                        args: &f.args,
+                    },
+                );
+                fallback
+                    .entry(key)
+                    .or_insert_with(|| {
+                        order.push(key);
+                        Vec::new()
+                    })
+                    .push(i);
+            }
         }
-    }
-    for members in binom.into_values() {
-        if members.len() < 2 {
-            continue;
+        for key in order {
+            let members = &fallback[&key];
+            if members.len() < 2 {
+                continue;
+            }
+            for &i in members {
+                consumed[i] = true;
+            }
+            let template = &factors[members[0]];
+            aggs.push(Aggregation {
+                template: members[0],
+                replacement: None,
+                arg0_scale: None,
+                correction: 0.0,
+                count: members.len() as u64,
+                detail: format!(
+                    "{} structurally identical `{}` factors share one cell (multiplicity {}); exact identity sum = n_c * l",
+                    members.len(),
+                    template.kind.name(),
+                    members.len()
+                ),
+            });
         }
-        let (mut y_total, mut n_total, mut const_sum) = (0u64, 0u64, 0.0f64);
-        for &i in &members {
-            let FactorKind::Binomial { y, n } = g.factors()[i].kind else {
-                unreachable!("family membership")
-            };
-            n_total += n;
-            y_total += y;
-            const_sum += binomial_const(y, n);
-        }
-        let correction = const_sum - binomial_const(y_total, n_total);
-        for &i in &members {
-            consumed[i] = true;
-        }
-        aggs.push(Aggregation {
-            template: members[0],
-            replacement: Some(FactorKind::Binomial {
-                y: y_total,
-                n: n_total,
-            }),
-            arg0_scale: None,
-            correction,
-            count: members.len() as u64,
-            detail: format!(
-                "{} binomial trials share one probability: collapsed to binomial(y={y_total}, n={n_total})",
-                members.len()
-            ),
-        });
-    }
-
-    // -- Mode B3: categorical(-logit) trials sharing one probability/logit vector. --
-    let mut cat: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, f) in g.factors().iter().enumerate() {
-        if matches!(
-            f.kind,
-            FactorKind::Categorical { .. } | FactorKind::CategoricalLogit { .. }
-        ) {
-            // Probability and logit families never mix: the tape key is shared, so
-            // tag the family in the key.
-            let tag = if matches!(f.kind, FactorKind::Categorical { .. }) {
-                "p"
-            } else {
-                "l"
-            };
-            cat.entry(format!("{tag}|{}", tape_key(f)))
-                .or_default()
-                .push(i);
-        }
-    }
-    for members in cat.into_values() {
-        if members.len() < 2 {
-            continue;
-        }
-        let first = &g.factors()[members[0]];
-        let (n_cat, logit) = match first.kind {
-            FactorKind::Categorical { n_cat, .. } => (n_cat, false),
-            FactorKind::CategoricalLogit { n_cat, .. } => (n_cat, true),
-            _ => unreachable!("family membership"),
-        };
-        let mut counts = vec![0u64; n_cat];
-        for &i in &members {
-            let (FactorKind::Categorical { k, .. } | FactorKind::CategoricalLogit { k, .. }) =
-                g.factors()[i].kind
-            else {
-                unreachable!("family membership")
-            };
-            counts[k - 1] += 1;
-        }
-        let correction = -multinomial_const(&counts);
-        for &i in &members {
-            consumed[i] = true;
-        }
-        aggs.push(Aggregation {
-            template: members[0],
-            replacement: Some(if logit {
-                FactorKind::MultinomialLogit {
-                    counts: counts.clone(),
-                }
-            } else {
-                FactorKind::Multinomial {
-                    counts: counts.clone(),
-                }
-            }),
-            arg0_scale: None,
-            correction,
-            count: members.len() as u64,
-            detail: format!(
-                "{} categorical trials share one {} vector over {n_cat} categories: collapsed to a multinomial cell with counts {counts:?}",
-                members.len(),
-                if logit { "logit" } else { "probability" }
-            ),
-        });
-    }
-
-    // -- Mode B4: Poisson trials sharing one rate expression. ------------------------
-    let mut pois: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, f) in g.factors().iter().enumerate() {
-        if matches!(f.kind, FactorKind::Poisson { .. }) {
-            pois.entry(tape_key(f)).or_default().push(i);
-        }
-    }
-    for members in pois.into_values() {
-        if members.len() < 2 {
-            continue;
-        }
-        let mut k_total = 0u64;
-        let mut const_sum = 0.0f64;
-        let mut overflow = false;
-        for &i in &members {
-            let FactorKind::Poisson { k } = g.factors()[i].kind else {
-                unreachable!("family membership")
-            };
-            let Some(sum) = k_total.checked_add(k) else {
-                overflow = true;
-                break;
-            };
-            k_total = sum;
-            #[allow(clippy::cast_precision_loss)]
-            let kf = k as f64;
-            const_sum -= crate::special::lgamma(kf + 1.0);
-        }
-        if overflow {
-            continue;
-        }
-        let m = members.len() as u64;
-        #[allow(clippy::cast_precision_loss)]
-        let (kf, mf) = (k_total as f64, m as f64);
-        // sum_i [k_i ln(lam) - lam - ln(k_i!)]
-        //   = [K ln(m lam) - m lam - ln(K!)] + [ln(K!) - K ln(m) - sum_i ln(k_i!)]
-        let correction = if k_total == 0 {
-            0.0
-        } else {
-            crate::special::lgamma(kf + 1.0) - kf * mf.ln() + const_sum
-        };
-        for &i in &members {
-            consumed[i] = true;
-        }
-        aggs.push(Aggregation {
-            template: members[0],
-            replacement: Some(FactorKind::Poisson { k: k_total }),
-            arg0_scale: Some(mf),
-            correction,
-            count: m,
-            detail: format!(
-                "{m} Poisson trials share one rate: collapsed to poisson(k={k_total}, rate={m}*lambda)"
-            ),
-        });
-    }
-
-    // -- Mode A: structurally identical factors (any eligible kind). -----------------
-    let mut cells: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (i, f) in g.factors().iter().enumerate() {
-        if !consumed[i] && cell_eligible(&f.kind) {
-            cells.entry(kind_key(f)).or_default().push(i);
-        }
-    }
-    for members in cells.into_values() {
-        if members.len() < 2 {
-            continue;
-        }
-        for &i in &members {
-            consumed[i] = true;
-        }
-        let template = &g.factors()[members[0]];
-        aggs.push(Aggregation {
-            template: members[0],
-            replacement: None,
-            arg0_scale: None,
-            correction: 0.0,
-            count: members.len() as u64,
-            detail: format!(
-                "{} structurally identical `{}` factors share one cell (multiplicity {}); exact identity sum = n_c * l",
-                members.len(),
-                template.kind.name(),
-                members.len()
-            ),
-        });
     }
 
     if aggs.is_empty() {
@@ -356,7 +651,7 @@ pub(crate) fn pass(
     copy_factors(g, &mut sk, &consumed)?;
     let map = sk.slot_map.clone();
     for agg in &aggs {
-        let template = g.factors()[agg.template].clone();
+        let template = factors[agg.template].clone();
         let label = format!(
             "cell[{}]",
             template.label.chars().take(48).collect::<String>()
@@ -396,7 +691,7 @@ pub(crate) fn pass(
         }
         decisions.push(PlanDecision::new(
             DecisionKind::Hoisted,
-            &g.factors()[agg.template].label,
+            &factors[agg.template].label,
             &agg.detail,
         ));
     }
