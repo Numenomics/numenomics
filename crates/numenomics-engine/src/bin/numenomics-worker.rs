@@ -1872,6 +1872,10 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 "NUMENOMICS_V06_FUNNEL",
                 default_v06.enable_whitebox_funnel,
             ),
+            enable_group_whitening: env_bool_override(
+                "NUMENOMICS_V06_GROUP_WHITENING",
+                default_v06.enable_group_whitening,
+            ),
             enable_whitebox_schur: env_bool_override(
                 "NUMENOMICS_V06_SCHUR",
                 default_v06.enable_whitebox_schur,
