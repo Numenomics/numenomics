@@ -18,8 +18,9 @@ use thiserror::Error;
 
 use crate::enclosure::{
     HALF_LN_2PI, Interval, ReferenceMeasureKind, ResidualEnclosure, ResidualEnclosureTarget,
-    compute_cell_mass_bounds, sample_cell_constant_ref, sample_cell_proposal,
-    sample_cell_proposal_antithetic,
+    compute_cell_mass_bounds, inv_norm_cdf_f64, norm_cdf_f64, sample_cell_constant_ref,
+    sample_cell_proposal, sample_cell_proposal_antithetic, sample_tilted_1d,
+    sample_truncated_normal_1d_rng,
 };
 
 /// Scope of the domain claim requested by the caller.
@@ -791,6 +792,346 @@ pub fn run_certified_core(
     }))
 }
 
+/// Cell-invariant per-axis proposal parameters hoisted out of the per-draw sampling loop
+/// in [`run_theorem_b_stratified`] to avoid recomputing `(mu, sigma, cdf_a, cdf_b)` on every
+/// draw while preserving bit-identical output to [`sample_cell_proposal`].
+enum PreparedTruncNorm {
+    Central {
+        mu: f64,
+        sigma: f64,
+        lo: f64,
+        hi: f64,
+        cdf_a: f64,
+        cdf_diff: f64,
+    },
+    Fallback {
+        mu: f64,
+        sigma: f64,
+        lo: f64,
+        hi: f64,
+    },
+}
+
+impl PreparedTruncNorm {
+    fn new(mu: f64, sigma: f64, lo: f64, hi: f64) -> Self {
+        if sigma <= 0.0 || !sigma.is_finite() || hi <= lo {
+            return Self::Fallback { mu, sigma, lo, hi };
+        }
+        let z_lo = {
+            let diff = lo - mu;
+            if diff.is_finite() {
+                diff / sigma
+            } else {
+                lo / sigma - mu / sigma
+            }
+        };
+        let z_hi = {
+            let diff = hi - mu;
+            if diff.is_finite() {
+                diff / sigma
+            } else {
+                hi / sigma - mu / sigma
+            }
+        };
+        if !z_lo.is_finite() || !z_hi.is_finite() || z_lo >= 5.0 || z_hi <= -5.0 {
+            return Self::Fallback { mu, sigma, lo, hi };
+        }
+        let cdf_a = norm_cdf_f64(z_lo);
+        let cdf_b = norm_cdf_f64(z_hi);
+        let cdf_diff = cdf_b - cdf_a;
+        if cdf_diff > 1e-12 {
+            Self::Central {
+                mu,
+                sigma,
+                lo,
+                hi,
+                cdf_a,
+                cdf_diff,
+            }
+        } else {
+            Self::Fallback { mu, sigma, lo, hi }
+        }
+    }
+
+    #[inline]
+    fn sample(&self, rng: &mut Substream) -> f64 {
+        match *self {
+            Self::Central {
+                mu,
+                sigma,
+                lo,
+                hi,
+                cdf_a,
+                cdf_diff,
+            } => {
+                let u = rng.uniform_f64();
+                let prob = cdf_a + u * cdf_diff;
+                let z_draw = inv_norm_cdf_f64(prob.clamp(1e-15, 1.0 - 1e-15));
+                let x = sigma.mul_add(z_draw, mu);
+                if x.is_finite() {
+                    x.clamp(lo, hi)
+                } else {
+                    let half = (0.5 * sigma).mul_add(z_draw, 0.5 * mu);
+                    (2.0 * half).clamp(lo, hi)
+                }
+            }
+            Self::Fallback { mu, sigma, lo, hi } => {
+                sample_truncated_normal_1d_rng(mu, sigma, lo, hi, rng)
+            }
+        }
+    }
+}
+
+enum PreparedAxisProposal {
+    ConstStdNorm(PreparedTruncNorm),
+    ConstLebesgue {
+        lo: f64,
+        width: f64,
+    },
+    QuadStdNormConcave {
+        shift_c: f64,
+        alpha: f64,
+        qj: f64,
+        sampler: PreparedTruncNorm,
+    },
+    QuadStdNormTilted {
+        shift_c: f64,
+        lo: f64,
+        hi: f64,
+        slope: f64,
+        base_const: f64,
+        use_base_const: bool,
+    },
+    QuadLebConcave {
+        shift_c: f64,
+        alpha: f64,
+        qj: f64,
+        sampler: PreparedTruncNorm,
+    },
+    QuadLebTilted {
+        shift_c: f64,
+        lo: f64,
+        hi: f64,
+        slope: f64,
+        base_shift: f64,
+        has_base_shift: bool,
+    },
+}
+
+#[allow(clippy::too_many_lines)]
+fn prepare_cell_proposal(
+    measure: ReferenceMeasureKind,
+    cell: &CertifiedCell,
+    out: &mut Vec<PreparedAxisProposal>,
+) -> f64 {
+    out.clear();
+    let d = cell.lower.len();
+    match &cell.enclosure {
+        ResidualEnclosure::Constant(rem) => {
+            for j in 0..d {
+                let lo = cell.lower[j];
+                let hi = cell.upper[j];
+                let axis = match measure {
+                    ReferenceMeasureKind::StandardNormal => {
+                        PreparedAxisProposal::ConstStdNorm(PreparedTruncNorm::new(0.0, 1.0, lo, hi))
+                    }
+                    ReferenceMeasureKind::Lebesgue => {
+                        PreparedAxisProposal::ConstLebesgue { lo, width: hi - lo }
+                    }
+                };
+                out.push(axis);
+            }
+            rem.hi
+        }
+        ResidualEnclosure::QuadraticTaylor {
+            center,
+            const_term,
+            linear,
+            quad_diag,
+            remainder,
+        } => {
+            for j in 0..d {
+                let lo = cell.lower[j];
+                let hi = cell.upper[j];
+                let cj = center[j];
+                let lj = linear[j];
+                let qj = quad_diag[j];
+                let alpha = lj - qj * cj;
+                let shift_c = -lj * cj + 0.5 * qj * cj * cj;
+                let axis = match measure {
+                    ReferenceMeasureKind::StandardNormal => {
+                        let tau = 1.0 - qj;
+                        if tau > 1e-14 {
+                            let mu = alpha / tau;
+                            let sigma = 1.0 / tau.sqrt();
+                            PreparedAxisProposal::QuadStdNormConcave {
+                                shift_c,
+                                alpha,
+                                qj,
+                                sampler: PreparedTruncNorm::new(mu, sigma, lo, hi),
+                            }
+                        } else if tau >= -1e-14 {
+                            PreparedAxisProposal::QuadStdNormTilted {
+                                shift_c,
+                                lo,
+                                hi,
+                                slope: alpha,
+                                base_const: 0.0,
+                                use_base_const: false,
+                            }
+                        } else {
+                            let pos_quad = -0.5 * tau;
+                            let mid = f64::midpoint(lo, hi);
+                            let dev_max = (hi - mid).max(mid - lo);
+                            let lin_slope = alpha + 2.0 * pos_quad * mid;
+                            let base_shift = -pos_quad * mid * mid + pos_quad * dev_max * dev_max;
+                            PreparedAxisProposal::QuadStdNormTilted {
+                                shift_c,
+                                lo,
+                                hi,
+                                slope: lin_slope,
+                                base_const: base_shift,
+                                use_base_const: true,
+                            }
+                        }
+                    }
+                    ReferenceMeasureKind::Lebesgue => {
+                        if qj == 0.0 {
+                            PreparedAxisProposal::QuadLebTilted {
+                                shift_c,
+                                lo,
+                                hi,
+                                slope: alpha,
+                                base_shift: 0.0,
+                                has_base_shift: false,
+                            }
+                        } else if qj.abs() <= 1e-14 {
+                            let mid = f64::midpoint(lo, hi);
+                            let dev_max = (hi - mid).max(mid - lo);
+                            let lin_slope = alpha + qj * mid;
+                            let quad_hi = (0.5 * qj * dev_max * dev_max).max(0.0);
+                            let base_shift = -0.5 * qj * mid * mid + quad_hi;
+                            PreparedAxisProposal::QuadLebTilted {
+                                shift_c,
+                                lo,
+                                hi,
+                                slope: lin_slope,
+                                base_shift,
+                                has_base_shift: true,
+                            }
+                        } else if qj < 0.0 {
+                            let tau = -qj;
+                            let mu = alpha / tau;
+                            let sigma = 1.0 / tau.sqrt();
+                            PreparedAxisProposal::QuadLebConcave {
+                                shift_c,
+                                alpha,
+                                qj,
+                                sampler: PreparedTruncNorm::new(mu, sigma, lo, hi),
+                            }
+                        } else {
+                            let pos_quad = 0.5 * qj;
+                            let mid = f64::midpoint(lo, hi);
+                            let dev_max = (hi - mid).max(mid - lo);
+                            let lin_slope = alpha + 2.0 * pos_quad * mid;
+                            let base_shift = -pos_quad * mid * mid + pos_quad * dev_max * dev_max;
+                            PreparedAxisProposal::QuadLebTilted {
+                                shift_c,
+                                lo,
+                                hi,
+                                slope: lin_slope,
+                                base_shift,
+                                has_base_shift: true,
+                            }
+                        }
+                    }
+                };
+                out.push(axis);
+            }
+            *const_term + remainder.hi
+        }
+    }
+}
+
+#[inline]
+fn sample_prepared_proposal(
+    init_log_unnorm: f64,
+    axes: &[PreparedAxisProposal],
+    log_cell_prop_mass: f64,
+    rng: &mut Substream,
+    z_buf: &mut [f64],
+) -> f64 {
+    let mut log_unnorm = init_log_unnorm;
+    for (j, axis) in axes.iter().enumerate() {
+        let zj = match axis {
+            PreparedAxisProposal::ConstStdNorm(sampler) => {
+                let v = sampler.sample(rng);
+                log_unnorm += -0.5 * v * v - HALF_LN_2PI;
+                v
+            }
+            PreparedAxisProposal::ConstLebesgue { lo, width } => lo + rng.uniform_f64() * width,
+            PreparedAxisProposal::QuadStdNormConcave {
+                shift_c,
+                alpha,
+                qj,
+                sampler,
+            } => {
+                log_unnorm += shift_c;
+                let v = sampler.sample(rng);
+                log_unnorm += -0.5 * v * v - HALF_LN_2PI + alpha * v + 0.5 * qj * v * v;
+                v
+            }
+            PreparedAxisProposal::QuadStdNormTilted {
+                shift_c,
+                lo,
+                hi,
+                slope,
+                base_const,
+                use_base_const,
+            } => {
+                log_unnorm += shift_c;
+                let v = sample_tilted_1d(*lo, *hi, *slope, rng.uniform_f64());
+                if *use_base_const {
+                    log_unnorm += -HALF_LN_2PI + base_const + slope * v;
+                } else {
+                    log_unnorm += -HALF_LN_2PI + slope * v;
+                }
+                v
+            }
+            PreparedAxisProposal::QuadLebConcave {
+                shift_c,
+                alpha,
+                qj,
+                sampler,
+            } => {
+                log_unnorm += shift_c;
+                let v = sampler.sample(rng);
+                log_unnorm += alpha * v + 0.5 * qj * v * v;
+                v
+            }
+            PreparedAxisProposal::QuadLebTilted {
+                shift_c,
+                lo,
+                hi,
+                slope,
+                base_shift,
+                has_base_shift,
+            } => {
+                log_unnorm += shift_c;
+                let v = sample_tilted_1d(*lo, *hi, *slope, rng.uniform_f64());
+                if *has_base_shift {
+                    log_unnorm += base_shift + slope * v;
+                } else {
+                    log_unnorm += slope * v;
+                }
+                v
+            }
+        };
+        z_buf[j] = zj;
+    }
+    log_unnorm - log_cell_prop_mass
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn run_theorem_b_stratified(
     target: &dyn ResidualEnclosureTarget,
@@ -833,33 +1174,37 @@ fn run_theorem_b_stratified(
     }
 
     let measure = target.reference_measure();
+    let d = target.dim();
     let n_all = counts.iter().sum::<usize>() as f64;
     let mut z_hat = 0.0_f64;
     let mut hoeffding_var = 0.0_f64;
     // Per-cell `(pi_k, E[X | k] = I_k / pi_k, Var(X | k) = sigma_k^2 / pi_k^2)`.
     let mut strata = Vec::with_capacity(k);
+    let mut prepared_axes: Vec<PreparedAxisProposal> = Vec::with_capacity(d);
+    let mut z_buf = vec![0.0_f64; d];
 
     for (cell_idx, cell) in cells.iter().enumerate() {
         let nk = counts[cell_idx];
         let g = gaps[cell_idx];
         hoeffding_var += (g * g) / (nk as f64);
 
+        let init_log_unnorm = prepare_cell_proposal(measure, cell, &mut prepared_axes);
+
         // Welford running mean / sum of squared deviations of the cell's weights (the plain
         // sum still drives `z_hat`, bit-for-bit as before).
         let mut cell_sum = 0.0_f64;
         let (mut cell_mean, mut cell_m2) = (0.0_f64, 0.0_f64);
+        let cell_u32 = u32::try_from(cell_idx).unwrap_or(u32::MAX);
         for draw_idx in 0..nk {
-            let cell_u32 = u32::try_from(cell_idx).unwrap_or(u32::MAX);
             let mut rng = Substream::new(seed, PhaseDomain::Production, cell_u32, draw_idx as u64);
-            let (z, log_q_norm) = sample_cell_proposal(
-                measure,
-                &cell.lower,
-                &cell.upper,
-                &cell.enclosure,
+            let log_q_norm = sample_prepared_proposal(
+                init_log_unnorm,
+                &prepared_axes,
                 cell.log_prop_mass,
                 &mut rng,
+                &mut z_buf,
             );
-            let log_p = eval_log_target_point(target, &z).ok_or_else(|| {
+            let log_p = eval_log_target_point(target, &z_buf).ok_or_else(|| {
                 RefusalReason::InvalidTarget {
                     detail: format!(
                         "eval_log_target_point returned None in stratified cell {cell_idx} draw {draw_idx}"
@@ -981,6 +1326,10 @@ pub struct BlockwiseCertifiedResult {
 
 /// Certify `N` conditionally independent low-`d` blocks using [`run_certified_core`].
 ///
+/// Under the `parallel` feature (enabled by default), evaluates independent blocks in parallel
+/// via Rayon and collects outcomes in deterministic block index order `0..blocks.len()`,
+/// producing bit-identical results and error precedence to the serial path.
+///
 /// Refuses immediately if any block is refused.
 ///
 /// # Errors
@@ -990,18 +1339,47 @@ pub fn run_certified_core_blockwise(
     blocks: &[(&dyn ResidualEnclosureTarget, &[f64], &[f64])],
     config: &CertifiedCoreConfig,
 ) -> Result<BlockwiseCertifiedResult, RefusalReason> {
+    let eval_block =
+        |b_idx: usize, (target, lo, hi): &(&dyn ResidualEnclosureTarget, &[f64], &[f64])| {
+            let mut blk_cfg = config.clone();
+            blk_cfg.seed = config
+                .seed
+                .wrapping_add((b_idx as u64).wrapping_mul(0x9E37_79B9));
+            run_certified_core(*target, lo, hi, &blk_cfg)
+        };
+
+    #[cfg(feature = "parallel")]
+    let raw_outcomes: Vec<CertifiedCoreOutcome> = if blocks.len() > 1 {
+        use rayon::prelude::*;
+        blocks
+            .par_iter()
+            .with_max_len(1)
+            .enumerate()
+            .map(|(b_idx, blk)| eval_block(b_idx, blk))
+            .collect()
+    } else {
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(b_idx, blk)| eval_block(b_idx, blk))
+            .collect()
+    };
+
+    #[cfg(not(feature = "parallel"))]
+    let raw_outcomes: Vec<CertifiedCoreOutcome> = blocks
+        .iter()
+        .enumerate()
+        .map(|(b_idx, blk)| eval_block(b_idx, blk))
+        .collect();
+
     let mut outcomes = Vec::with_capacity(blocks.len());
     let mut total_log_z_lo = 0.0_f64;
     let mut total_log_z_hi = 0.0_f64;
     let mut total_log_z_hat = 0.0_f64;
     let mut survival_tv = 1.0_f64;
 
-    for (b_idx, &(target, lo, hi)) in blocks.iter().enumerate() {
-        let mut blk_cfg = config.clone();
-        blk_cfg.seed = config
-            .seed
-            .wrapping_add((b_idx as u64).wrapping_mul(0x9E37_79B9));
-        match run_certified_core(target, lo, hi, &blk_cfg) {
+    for outcome in raw_outcomes {
+        match outcome {
             CertifiedCoreOutcome::Certified(res) => {
                 total_log_z_lo += res.z_lo.max(1e-300).ln();
                 total_log_z_hi += res.z_hi.max(1e-300).ln();

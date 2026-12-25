@@ -903,92 +903,560 @@ fn boxes_overlap_strictly(a_lo: &[f64], a_hi: &[f64], b_lo: &[f64], b_hi: &[f64]
     true
 }
 
-/// Exact recursive axis-aligned BSP coverage verification.
-///
-/// Given pairwise-disjoint cells contained inside `[box_lo, box_hi]`, returns `true` iff
-/// the union of `cells` covers `[box_lo, box_hi]` with zero holes (up to measure-zero boundaries).
-/// Eliminates all volume-sum cheating.
-fn verify_exact_box_coverage(
+#[inline]
+fn normalize_zero(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+/// Compact flat arena of axis-aligned boxes `[lo_0..lo_{d-1}, hi_0..hi_{d-1}]`
+/// with `-0.0` normalized to `+0.0` so `f64::total_cmp` matches real order `<`.
+struct BoxArena {
+    dim: usize,
+    coords: Vec<f64>,
+}
+
+impl BoxArena {
+    fn with_capacity(dim: usize, cap_boxes: usize) -> Self {
+        Self {
+            dim,
+            coords: Vec::with_capacity(cap_boxes.saturating_mul(2 * dim)),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.coords.len() / (2 * self.dim)
+    }
+
+    fn push_cell(&mut self, lower: &[f64], upper: &[f64]) -> usize {
+        let id = self.len();
+        self.coords.extend(lower.iter().map(|&v| normalize_zero(v)));
+        self.coords.extend(upper.iter().map(|&v| normalize_zero(v)));
+        id
+    }
+
+    fn push_clamped_hi(&mut self, src_id: usize, axis: usize, split_val: f64) -> usize {
+        let id = self.len();
+        let stride = 2 * self.dim;
+        let base = src_id * stride;
+        let start = self.coords.len();
+        self.coords.extend_from_within(base..base + stride);
+        self.coords[start + self.dim + axis] = split_val;
+        id
+    }
+
+    fn push_clamped_lo(&mut self, src_id: usize, axis: usize, split_val: f64) -> usize {
+        let id = self.len();
+        let stride = 2 * self.dim;
+        let base = src_id * stride;
+        let start = self.coords.len();
+        self.coords.extend_from_within(base..base + stride);
+        self.coords[start + axis] = split_val;
+        id
+    }
+
+    #[inline]
+    fn truncate(&mut self, num_boxes: usize) {
+        self.coords.truncate(num_boxes * 2 * self.dim);
+    }
+
+    #[inline]
+    fn lo(&self, id: usize, axis: usize) -> f64 {
+        self.coords[id * 2 * self.dim + axis]
+    }
+
+    #[inline]
+    fn hi(&self, id: usize, axis: usize) -> f64 {
+        self.coords[id * 2 * self.dim + self.dim + axis]
+    }
+
+    #[inline]
+    fn lo_slice(&self, id: usize) -> &[f64] {
+        let base = id * 2 * self.dim;
+        &self.coords[base..base + self.dim]
+    }
+
+    #[inline]
+    fn hi_slice(&self, id: usize) -> &[f64] {
+        let base = id * 2 * self.dim + self.dim;
+        &self.coords[base..base + self.dim]
+    }
+
+    #[inline]
+    fn covers(&self, id: usize, box_lo: &[f64], box_hi: &[f64]) -> bool {
+        let lo = self.lo_slice(id);
+        let hi = self.hi_slice(id);
+        for j in 0..self.dim {
+            if lo[j] > box_lo[j] || hi[j] < box_hi[j] {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn overlap_strictly(&self, a: usize, b: usize) -> bool {
+        boxes_overlap_strictly(
+            self.lo_slice(a),
+            self.hi_slice(a),
+            self.lo_slice(b),
+            self.hi_slice(b),
+        )
+    }
+}
+
+/// 1D sweep-line endpoint event. Closings (`is_open = false`) sort BEFORE openings
+/// (`is_open = true`) at identical coordinates (Lean `sweep_active_eq_straddling_card`).
+#[derive(Clone, Copy)]
+struct SweepEvent {
+    coord: f64,
+    box_id: usize,
+    is_open: bool,
+}
+
+impl SweepEvent {
+    #[inline]
+    fn cmp_sweep(&self, other: &Self) -> core::cmp::Ordering {
+        self.coord
+            .total_cmp(&other.coord)
+            .then_with(|| self.is_open.cmp(&other.is_open))
+    }
+}
+
+struct BspScratch {
+    side_marks: Vec<u8>,
+    event_scratch: Vec<SweepEvent>,
+    box_scratch: Vec<usize>,
+    node_budget: usize,
+}
+
+/// Exact 2-box partition check for disjoint non-degenerate boxes `a, b` contained in
+/// `[box_lo, box_hi]`.
+#[allow(clippy::float_cmp)]
+fn two_boxes_cover_exact(
+    arena: &BoxArena,
+    a: usize,
+    b: usize,
     box_lo: &[f64],
     box_hi: &[f64],
-    cells: &[&CrownOsCell],
-    node_budget: &mut usize,
 ) -> bool {
-    if *node_budget == 0 || cells.is_empty() {
-        return false;
-    }
-    *node_budget -= 1;
+    let dim = arena.dim;
+    let a_lo = arena.lo_slice(a);
+    let a_hi = arena.hi_slice(a);
+    let b_lo = arena.lo_slice(b);
+    let b_hi = arena.hi_slice(b);
 
-    let dim = box_lo.len();
-
-    // Base case: any single cell completely covers [box_lo, box_hi].
-    for c in cells {
-        if (0..dim).all(|j| c.lower[j] <= box_lo[j] && c.upper[j] >= box_hi[j]) {
-            return true;
-        }
-    }
-
-    // Find a splitting hyperplane x_j = split strictly inside (box_lo[j], box_hi[j])
-    // from the face coordinates of `cells`. Prefer a guillotine cut (one that splits no cell).
-    let mut best_cut: Option<(usize, f64, bool)> = None;
-    for j in 0..dim {
-        let mut coords: Vec<f64> = Vec::with_capacity(cells.len() * 2);
-        for c in cells {
-            if c.lower[j] > box_lo[j] && c.lower[j] < box_hi[j] {
-                coords.push(c.lower[j]);
-            }
-            if c.upper[j] > box_lo[j] && c.upper[j] < box_hi[j] {
-                coords.push(c.upper[j]);
-            }
-        }
-        if coords.is_empty() {
+    for k in 0..dim {
+        let ab_touch = a_lo[k] <= box_lo[k] && a_hi[k] == b_lo[k] && b_hi[k] >= box_hi[k];
+        let ba_touch = b_lo[k] <= box_lo[k] && b_hi[k] == a_lo[k] && a_hi[k] >= box_hi[k];
+        if !ab_touch && !ba_touch {
             continue;
         }
-        coords.sort_by(f64::total_cmp);
-        coords.dedup_by(|a, b| a.to_bits() == b.to_bits());
-
-        // Check for a guillotine cut (no cell strictly straddles `s`).
-        let mut found_guillotine = None;
-        for &s in &coords {
-            let straddles = cells.iter().any(|c| c.lower[j] < s && c.upper[j] > s);
-            if !straddles {
-                found_guillotine = Some(s);
+        let mut other_axes_full = true;
+        for j in 0..dim {
+            if j == k {
+                continue;
+            }
+            if a_lo[j] > box_lo[j]
+                || a_hi[j] < box_hi[j]
+                || b_lo[j] > box_lo[j]
+                || b_hi[j] < box_hi[j]
+            {
+                other_axes_full = false;
                 break;
             }
         }
-        if let Some(s) = found_guillotine {
-            best_cut = Some((j, s, true));
-            break;
+        if other_axes_full {
+            return true;
         }
-        if best_cut.is_none() {
-            let mid = coords[coords.len() / 2];
-            best_cut = Some((j, mid, false));
+    }
+    false
+}
+
+/// Unified `O(N log N)` sweep-line balanced-BSP exact disjoint partition verifier.
+///
+/// Precondition: every box in `active_boxes` is non-degenerate (`lo[j] < hi[j]`) and
+/// contained in `[box_lo, box_hi]`, and `axis_events[k]` contains the exact sorted
+/// `(lo, open)` and `(hi, close)` events for `active_boxes` along axis `k`.
+///
+/// Guarantees exact error precedence: `OverlappingOrInvalidCell` ALWAYS takes precedence
+/// over `UncoveredDomainPartition`, matching the original disjoint-first semantics.
+#[allow(clippy::too_many_lines, clippy::float_cmp)]
+fn verify_bsp_exact_partition_rec(
+    arena: &mut BoxArena,
+    active_boxes: &mut [usize],
+    axis_events: &mut [&mut [SweepEvent]],
+    box_lo: &mut [f64],
+    box_hi: &mut [f64],
+    depth: usize,
+    scratch: &mut BspScratch,
+) -> Result<(), UncertifiedReason> {
+    if scratch.node_budget == 0 {
+        return Err(UncertifiedReason::UncoveredDomainPartition);
+    }
+    scratch.node_budget -= 1;
+
+    let m = active_boxes.len();
+    if m == 0 {
+        return Err(UncertifiedReason::UncoveredDomainPartition);
+    }
+    if m == 1 {
+        return if arena.covers(active_boxes[0], box_lo, box_hi) {
+            Ok(())
+        } else {
+            Err(UncertifiedReason::UncoveredDomainPartition)
+        };
+    }
+    if m == 2 {
+        let a = active_boxes[0];
+        let b = active_boxes[1];
+        if arena.overlap_strictly(a, b) {
+            return Err(UncertifiedReason::OverlappingOrInvalidCell);
+        }
+        return if two_boxes_cover_exact(arena, a, b, box_lo, box_hi) {
+            Ok(())
+        } else {
+            Err(UncertifiedReason::UncoveredDomainPartition)
+        };
+    }
+
+    // Leaf duplicate soundness (`leaf_duplicate_implies_overlap`):
+    // if m >= 2 and any box completely covers [box_lo, box_hi], it strictly overlaps every
+    // other non-degenerate box contained in [box_lo, box_hi].
+    for &id in active_boxes.iter() {
+        if arena.covers(id, box_lo, box_hi) {
+            return Err(UncertifiedReason::OverlappingOrInvalidCell);
         }
     }
 
-    let Some((split_dim, split_val, _)) = best_cut else {
-        // No internal face coordinate exists, yet no single cell covers the box -> hole!
-        return false;
+    let dim = arena.dim;
+    // Best guillotine cut: (axis, split_coord, left_count, imbalance).
+    let mut best_guillotine: Option<(usize, f64, usize, usize)> = None;
+    // Best non-guillotine fallback: (axis, split_coord, straddlers, imbalance).
+    let mut best_fallback: Option<(usize, f64, usize, usize)> = None;
+
+    for offset in 0..dim {
+        let axis = (depth + offset) % dim;
+        let evs = &axis_events[axis];
+        let mut active: isize = 0;
+        let mut closed: usize = 0;
+        let mut idx = 0;
+
+        while idx < evs.len() {
+            let coord = evs[idx].coord;
+            // Closings (-1) are sorted before openings (+1) at equal coordinates.
+            while idx < evs.len() && evs[idx].coord == coord && !evs[idx].is_open {
+                active -= 1;
+                closed += 1;
+                idx += 1;
+            }
+            if coord > box_lo[axis] && coord < box_hi[axis] {
+                let straddlers = usize::try_from(active).unwrap_or(0);
+                if straddlers == 0 {
+                    let imbalance = closed.abs_diff(m - closed);
+                    let is_nontrivial = closed > 0 && closed < m;
+                    let replace = match best_guillotine {
+                        None => true,
+                        Some((_, _, best_closed, best_imb)) => {
+                            let best_nontrivial = best_closed > 0 && best_closed < m;
+                            (is_nontrivial && !best_nontrivial)
+                                || (is_nontrivial == best_nontrivial && imbalance < best_imb)
+                        }
+                    };
+                    if replace {
+                        best_guillotine = Some((axis, coord, closed, imbalance));
+                    }
+                } else if best_guillotine.is_none() {
+                    let left_count = closed + straddlers;
+                    let right_count = m - closed;
+                    let imbalance = left_count.abs_diff(right_count);
+                    let replace = match best_fallback {
+                        None => true,
+                        Some((_, _, best_strad, best_imb)) => {
+                            straddlers < best_strad
+                                || (straddlers == best_strad && imbalance < best_imb)
+                        }
+                    };
+                    if replace {
+                        best_fallback = Some((axis, coord, straddlers, imbalance));
+                    }
+                }
+            }
+            while idx < evs.len() && evs[idx].coord == coord {
+                active += 1;
+                idx += 1;
+            }
+        }
+
+        // Exact balanced guillotine cut found on this axis: no need to scan remaining axes.
+        if let Some((_, _, best_closed, best_imb)) = best_guillotine
+            && best_closed > 0
+            && best_closed < m
+            && best_imb <= 1
+        {
+            break;
+        }
+    }
+
+    if let Some((split_axis, split_val, left_count, _)) = best_guillotine {
+        // Guillotine cut (`guillotine_exact_partition_iff`): partition active_boxes and
+        // every presorted axis_events[k] in-place in O(d * m) with zero heap allocations.
+        if scratch.side_marks.len() < arena.len() {
+            scratch.side_marks.resize(arena.len(), 0);
+        }
+        scratch.box_scratch.clear();
+        let mut w_left = 0_usize;
+        for r in 0..m {
+            let id = active_boxes[r];
+            if arena.hi(id, split_axis) <= split_val {
+                scratch.side_marks[id] = 0;
+                active_boxes[w_left] = id;
+                w_left += 1;
+            } else {
+                scratch.side_marks[id] = 1;
+                scratch.box_scratch.push(id);
+            }
+        }
+        debug_assert_eq!(w_left, left_count);
+        active_boxes[w_left..].copy_from_slice(&scratch.box_scratch);
+        scratch.box_scratch.clear();
+        let (left_boxes, right_boxes) = active_boxes.split_at_mut(w_left);
+
+        let left_ev_len = 2 * w_left;
+        for evs in axis_events.iter_mut() {
+            scratch.event_scratch.clear();
+            let mut ew_left = 0_usize;
+            for r in 0..evs.len() {
+                let ev = evs[r];
+                if scratch.side_marks[ev.box_id] == 0 {
+                    evs[ew_left] = ev;
+                    ew_left += 1;
+                } else {
+                    scratch.event_scratch.push(ev);
+                }
+            }
+            debug_assert_eq!(ew_left, left_ev_len);
+            evs[ew_left..].copy_from_slice(&scratch.event_scratch);
+            scratch.event_scratch.clear();
+        }
+
+        // Split mutable slices into left/right views across all axes.
+        let mut left_axis_refs: Vec<&mut [SweepEvent]> = Vec::with_capacity(dim);
+        let mut right_axis_refs: Vec<&mut [SweepEvent]> = Vec::with_capacity(dim);
+        for evs in axis_events.iter_mut() {
+            let (l, r) = evs.split_at_mut(left_ev_len);
+            left_axis_refs.push(l);
+            right_axis_refs.push(r);
+        }
+
+        let saved_hi = box_hi[split_axis];
+        box_hi[split_axis] = split_val;
+        let left_res = verify_bsp_exact_partition_rec(
+            arena,
+            left_boxes,
+            &mut left_axis_refs,
+            box_lo,
+            box_hi,
+            depth + 1,
+            scratch,
+        );
+        box_hi[split_axis] = saved_hi;
+        if let Err(UncertifiedReason::OverlappingOrInvalidCell) = left_res {
+            return left_res;
+        }
+
+        let saved_lo = box_lo[split_axis];
+        box_lo[split_axis] = split_val;
+        let right_res = verify_bsp_exact_partition_rec(
+            arena,
+            right_boxes,
+            &mut right_axis_refs,
+            box_lo,
+            box_hi,
+            depth + 1,
+            scratch,
+        );
+        box_lo[split_axis] = saved_lo;
+        if let Err(UncertifiedReason::OverlappingOrInvalidCell) = right_res {
+            return right_res;
+        }
+        return left_res.and(right_res);
+    }
+
+    let Some((split_axis, split_val, _, _)) = best_fallback else {
+        return Err(UncertifiedReason::UncoveredDomainPartition);
     };
 
-    let mut left_hi = box_hi.to_vec();
-    left_hi[split_dim] = split_val;
-    let mut right_lo = box_lo.to_vec();
-    right_lo[split_dim] = split_val;
+    // Non-guillotine fallback (`clamped_cut_exact_partition_iff`, e.g. pinwheel tiling):
+    // clamp straddling boxes to B_L and B_R and recurse on both halves.
+    let saved_arena_len = arena.len();
+    let mut left_boxes: Vec<usize> = Vec::with_capacity(m);
+    let mut right_boxes: Vec<usize> = Vec::with_capacity(m);
 
-    let left_cells: Vec<&CrownOsCell> = cells
-        .iter()
-        .copied()
-        .filter(|c| boxes_overlap_strictly(box_lo, &left_hi, &c.lower, &c.upper))
-        .collect();
-    let right_cells: Vec<&CrownOsCell> = cells
-        .iter()
-        .copied()
-        .filter(|c| boxes_overlap_strictly(&right_lo, box_hi, &c.lower, &c.upper))
-        .collect();
+    for &id in active_boxes.iter() {
+        let lo = arena.lo(id, split_axis);
+        let hi = arena.hi(id, split_axis);
+        if lo < split_val {
+            if hi <= split_val {
+                left_boxes.push(id);
+            } else {
+                left_boxes.push(arena.push_clamped_hi(id, split_axis, split_val));
+            }
+        }
+        if hi > split_val {
+            if lo >= split_val {
+                right_boxes.push(id);
+            } else {
+                right_boxes.push(arena.push_clamped_lo(id, split_axis, split_val));
+            }
+        }
+    }
 
-    verify_exact_box_coverage(box_lo, &left_hi, &left_cells, node_budget)
-        && verify_exact_box_coverage(&right_lo, box_hi, &right_cells, node_budget)
+    let build_events = |arena: &BoxArena, boxes: &[usize]| -> Vec<Vec<SweepEvent>> {
+        let mut all = Vec::with_capacity(dim);
+        for axis in 0..dim {
+            let mut evs = Vec::with_capacity(boxes.len() * 2);
+            for &id in boxes {
+                evs.push(SweepEvent {
+                    coord: arena.lo(id, axis),
+                    box_id: id,
+                    is_open: true,
+                });
+                evs.push(SweepEvent {
+                    coord: arena.hi(id, axis),
+                    box_id: id,
+                    is_open: false,
+                });
+            }
+            evs.sort_unstable_by(SweepEvent::cmp_sweep);
+            all.push(evs);
+        }
+        all
+    };
+
+    let mut left_ev_vecs = build_events(arena, &left_boxes);
+    let mut left_ev_refs: Vec<&mut [SweepEvent]> =
+        left_ev_vecs.iter_mut().map(Vec::as_mut_slice).collect();
+    let saved_hi = box_hi[split_axis];
+    box_hi[split_axis] = split_val;
+    let left_res = verify_bsp_exact_partition_rec(
+        arena,
+        &mut left_boxes,
+        &mut left_ev_refs,
+        box_lo,
+        box_hi,
+        depth + 1,
+        scratch,
+    );
+    box_hi[split_axis] = saved_hi;
+    if let Err(UncertifiedReason::OverlappingOrInvalidCell) = left_res {
+        arena.truncate(saved_arena_len);
+        return left_res;
+    }
+
+    let mut right_ev_vecs = build_events(arena, &right_boxes);
+    let mut right_ev_refs: Vec<&mut [SweepEvent]> =
+        right_ev_vecs.iter_mut().map(Vec::as_mut_slice).collect();
+    let saved_lo = box_lo[split_axis];
+    box_lo[split_axis] = split_val;
+    let right_res = verify_bsp_exact_partition_rec(
+        arena,
+        &mut right_boxes,
+        &mut right_ev_refs,
+        box_lo,
+        box_hi,
+        depth + 1,
+        scratch,
+    );
+    box_lo[split_axis] = saved_lo;
+    arena.truncate(saved_arena_len);
+
+    if let Err(UncertifiedReason::OverlappingOrInvalidCell) = right_res {
+        return right_res;
+    }
+    left_res.and(right_res)
+}
+
+/// Verify that `cells` (each already validated as non-degenerate and contained in
+/// `[domain_lower, domain_upper]`) form a pairwise interior-disjoint exact covering of
+/// `[domain_lower, domain_upper]` in `O(d * N log N)` time.
+fn verify_exact_disjoint_box_partition(
+    domain_lower: &[f64],
+    domain_upper: &[f64],
+    cells: &[CrownOsCell],
+) -> Result<(), UncertifiedReason> {
+    let dim = domain_lower.len();
+    let n = cells.len();
+    if n == 0 {
+        return Err(UncertifiedReason::UncoveredDomainPartition);
+    }
+
+    let mut arena = BoxArena::with_capacity(dim, n);
+    let mut active_boxes = Vec::with_capacity(n);
+    for cell in cells {
+        let id = arena.push_cell(&cell.lower, &cell.upper);
+        active_boxes.push(id);
+    }
+
+    let mut box_lo: Vec<f64> = domain_lower.iter().map(|&v| normalize_zero(v)).collect();
+    let mut box_hi: Vec<f64> = domain_upper.iter().map(|&v| normalize_zero(v)).collect();
+
+    // Fast path for tiny partitions (N <= 2) without allocating sweep buffers.
+    if n == 1 {
+        return if arena.covers(0, &box_lo, &box_hi) {
+            Ok(())
+        } else {
+            Err(UncertifiedReason::UncoveredDomainPartition)
+        };
+    }
+    if n == 2 {
+        if arena.overlap_strictly(0, 1) {
+            return Err(UncertifiedReason::OverlappingOrInvalidCell);
+        }
+        return if two_boxes_cover_exact(&arena, 0, 1, &box_lo, &box_hi) {
+            Ok(())
+        } else {
+            Err(UncertifiedReason::UncoveredDomainPartition)
+        };
+    }
+
+    let mut axis_event_vecs: Vec<Vec<SweepEvent>> = Vec::with_capacity(dim);
+    for axis in 0..dim {
+        let mut evs = Vec::with_capacity(2 * n);
+        for id in 0..n {
+            evs.push(SweepEvent {
+                coord: arena.lo(id, axis),
+                box_id: id,
+                is_open: true,
+            });
+            evs.push(SweepEvent {
+                coord: arena.hi(id, axis),
+                box_id: id,
+                is_open: false,
+            });
+        }
+        evs.sort_unstable_by(SweepEvent::cmp_sweep);
+        axis_event_vecs.push(evs);
+    }
+    let mut axis_event_refs: Vec<&mut [SweepEvent]> =
+        axis_event_vecs.iter_mut().map(Vec::as_mut_slice).collect();
+
+    let mut scratch = BspScratch {
+        side_marks: vec![0_u8; n],
+        event_scratch: Vec::with_capacity(2 * n),
+        box_scratch: Vec::with_capacity(n),
+        node_budget: 100_000_usize.max(n.saturating_mul(8)),
+    };
+
+    verify_bsp_exact_partition_rec(
+        &mut arena,
+        &mut active_boxes,
+        &mut axis_event_refs,
+        &mut box_lo,
+        &mut box_hi,
+        0,
+        &mut scratch,
+    )
 }
 
 /// Compute outward-rounded lower and upper bounds on `int_{cell} exp(log_target(x)) dx`
@@ -1166,37 +1634,67 @@ impl CrownOsVerifier {
             }
         }
 
-        // Check every cell's dimensions, containment in domain, pairwise disjointness,
-        // target-proven affine upper bound, and accumulate outward-rounded lower & upper mass bounds.
-        let mut total_mass_lo = 0.0_f64;
-        let mut total_mass_hi = 0.0_f64;
-
-        for (i, cell) in proof.cells.iter().enumerate() {
-            let (computed_cell_lower, computed_cell_upper) = crown_cell_mass_bounds(
-                cell,
-                dim,
-                proof.transcendental_error_envelope,
-                target.target.as_ref(),
-            )?;
-
-            // Check containment in domain box.
+        // Pass 1 (O(N * d)): Validate cell geometry, finiteness, and domain containment.
+        for cell in &proof.cells {
+            if cell.lower.len() != dim
+                || cell.upper.len() != dim
+                || cell.linear_slope.len() != dim
+                || !cell.linear_intercept.is_finite()
+                || !cell.claimed_cell_mass_upper.is_finite()
+                || cell.claimed_cell_mass_upper < 0.0
+            {
+                return Err(CertVerifyError::new(
+                    UncertifiedReason::OverlappingOrInvalidCell,
+                ));
+            }
             for j in 0..dim {
-                if cell.lower[j] < target.domain_lower[j] || cell.upper[j] > target.domain_upper[j]
+                let lo = cell.lower[j];
+                let hi = cell.upper[j];
+                let slope = cell.linear_slope[j];
+                if !lo.is_finite()
+                    || !hi.is_finite()
+                    || !slope.is_finite()
+                    || lo >= hi
+                    || lo < target.domain_lower[j]
+                    || hi > target.domain_upper[j]
                 {
                     return Err(CertVerifyError::new(
                         UncertifiedReason::OverlappingOrInvalidCell,
                     ));
                 }
             }
+        }
 
-            // Check pairwise disjointness with earlier cells.
-            for prev in &proof.cells[..i] {
-                if boxes_overlap_strictly(&prev.lower, &prev.upper, &cell.lower, &cell.upper) {
-                    return Err(CertVerifyError::new(
-                        UncertifiedReason::OverlappingOrInvalidCell,
-                    ));
-                }
+        // Pass 2 (O(N log N)): Unified sweep-line balanced-BSP exact disjointness + partition
+        // coverage check. Immediately report OverlappingOrInvalidCell before per-cell bound
+        // checks, while deferring UncoveredDomainPartition until after per-cell bound checks
+        // to preserve exact original error precedence.
+        let partition_uncovered = match verify_exact_disjoint_box_partition(
+            &target.domain_lower,
+            &target.domain_upper,
+            &proof.cells,
+        ) {
+            Ok(()) => false,
+            Err(UncertifiedReason::OverlappingOrInvalidCell) => {
+                return Err(CertVerifyError::new(
+                    UncertifiedReason::OverlappingOrInvalidCell,
+                ));
             }
+            Err(UncertifiedReason::UncoveredDomainPartition) => true,
+            Err(other) => return Err(CertVerifyError::new(other)),
+        };
+
+        // Pass 3 (O(N * d)): Target-proven affine upper bounds and outward-rounded mass sums.
+        let mut total_mass_lo = 0.0_f64;
+        let mut total_mass_hi = 0.0_f64;
+
+        for cell in &proof.cells {
+            let (computed_cell_lower, computed_cell_upper) = crown_cell_mass_bounds(
+                cell,
+                dim,
+                proof.transcendental_error_envelope,
+                target.target.as_ref(),
+            )?;
 
             // Claimed cell upper bound must not understate the verified outward-rounded upper bound.
             if cell.claimed_cell_mass_upper < computed_cell_upper {
@@ -1207,15 +1705,7 @@ impl CrownOsVerifier {
             total_mass_hi = (total_mass_hi + cell.claimed_cell_mass_upper).next_up();
         }
 
-        // Exact disjoint partition coverage via recursive BSP subdivision (zero volume-sum cheating).
-        let cell_refs: Vec<&CrownOsCell> = proof.cells.iter().collect();
-        let mut node_budget = 100_000_usize;
-        if !verify_exact_box_coverage(
-            &target.domain_lower,
-            &target.domain_upper,
-            &cell_refs,
-            &mut node_budget,
-        ) {
+        if partition_uncovered {
             return Err(CertVerifyError::new(
                 UncertifiedReason::UncoveredDomainPartition,
             ));
