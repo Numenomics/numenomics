@@ -624,15 +624,26 @@ fn window_lp_rhat_clean(states: &[PooledChainState]) -> bool {
 /// Project a fitted [`LowRankDiagMetric`] onto the exact `G`-invariant SPD subspace via
 /// Reynolds averaging ([`CoordinateSymmetry::symmetrize_spd`]), eliminating cross-copy metric
 /// distortion when chains traverse connected symmetry copies.
+///
+/// Respects `allow_dense` and the fitted metric structure via the Anneal-verified
+/// `symmetrize_metric_use_dense` gate: only materializes a dense `d × d` Reynolds projection when
+/// `allow_dense` is true and `metric.has_dense()` holds.
 fn symmetrize_metric(
     metric: LowRankDiagMetric,
     symmetry: &CoordinateSymmetry,
+    allow_dense: bool,
 ) -> LowRankDiagMetric {
     let d = metric.dim();
     if d < 2 {
         return metric;
     }
-    if metric.is_diagonal() || d > MAX_DENSE_SPD_DIM {
+    let use_dense = numenomics_kernels::coordinate_symmetry::symmetrize_metric_use_dense(
+        u32::from(allow_dense),
+        u32::from(metric.has_dense()),
+        u32::try_from(d).unwrap_or(u32::MAX),
+        u32::try_from(MAX_DENSE_SPD_DIM).unwrap_or(u32::MAX),
+    ) == 1;
+    if !use_dense {
         let mut diag = metric.inv_mass_diag().to_vec();
         symmetry.symmetrize_diag(&mut diag);
         return LowRankDiagMetric::diagonal(&diag);
@@ -1971,7 +1982,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             && funnels.is_empty()
             && let Some(sym) = symmetry
         {
-            new_metric = symmetrize_metric(new_metric, sym);
+            new_metric = symmetrize_metric(new_metric, sym, cfg.allow_dense_metric);
             stage1_metric_symmetrized = true;
         }
         let scale = metric_scale_ratio(old_ld, new_metric.log_det_inv_mass(), d);
@@ -2088,7 +2099,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 && funnels.is_empty()
                 && let Some(sym) = symmetry
             {
-                cand_metric = symmetrize_metric(cand_metric, sym);
+                cand_metric = symmetrize_metric(cand_metric, sym, cfg.allow_dense_metric);
             }
             let metric_stable = u32::from(
                 (!symmetry_connected || stage1_metric_symmetrized)
@@ -2272,7 +2283,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 && funnels.is_empty()
                 && let Some(sym) = symmetry
             {
-                final_metric = symmetrize_metric(final_metric, sym);
+                final_metric = symmetrize_metric(final_metric, sym, cfg.allow_dense_metric);
             }
             let scale = metric_scale_ratio(old_ld, final_metric.log_det_inv_mass(), d);
             let struct_changed = old_dense != final_metric.has_dense()

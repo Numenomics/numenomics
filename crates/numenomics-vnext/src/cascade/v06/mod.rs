@@ -747,18 +747,81 @@ fn run_v06_core_mut<T: Target + Sync>(
     // (`spread_restores_iff`).
     let mut charts = scout.basins.clone();
 
+    // Check whether the single discovered basin is fixed at the origin under EVERY signed
+    // permutation (`4 * ||m||^2 <= 1e-4 * min_k(s_k)^2`, certified by
+    // `signedPerm_displacement_sq_le` in `CoordinateSymmetry.lean`). When so, no subgroup of
+    // signed permutations can unfold any second basin copy, so trying `FrozenStudentImh` BEFORE
+    // `CoordinateSymmetry::find` avoids seconds of Schreier-Sims work on high-D radially
+    // symmetric heavy-tail targets while NEVER bypassing symmetry for off-origin modes.
+    scout_guard.flush();
+    let scout_exhausted_pre_sym = scout_guard.exhausted();
+    let has_pruned_traps = scout.n_raw_clusters >= 3 && scout.n_pruned_traps > 0;
+    let imh_eligible_pre_sym = d <= 96
+        && !scout.basins.is_empty()
+        && match cfg.force_kernel {
+            None => {
+                !scout.constant_hessian
+                    && (scout.basins[0].local_chol.is_some() || scout.basins[0].converged)
+            }
+            Some(V06Kernel::FrozenStudentImh) => true,
+            Some(_) => false,
+        };
+    let origin_fixed = scout.basins.first().is_some_and(mode_fixed_at_origin);
+    let try_imh_first = numenomics_kernels::coordinate_symmetry::imh_before_symmetry_gate(
+        u32::from(scout_exhausted_pre_sym),
+        u32::from(scout.multimodal),
+        u32::try_from(scout.basins.len()).unwrap_or(u32::MAX),
+        u32::from(has_pruned_traps),
+        u32::from(origin_fixed),
+        u32::from(imh_eligible_pre_sym),
+    ) == 1;
+
+    let mut frozen_imh_plan: Option<FrozenImhPlan> = None;
+    let mut imh_already_tried = false;
+    if try_imh_first {
+        imh_already_tried = true;
+        let forced = cfg.force_kernel == Some(V06Kernel::FrozenStudentImh);
+        if let Some(plan) = try_admit_frozen_student_imh(
+            &*work_target,
+            scout.basins.as_slice(),
+            None,
+            budget,
+            warm_stop,
+            warm_deadline,
+            cfg.seed,
+            forced,
+        ) {
+            frozen_imh_plan = Some(plan);
+        }
+    }
+
     // Basins that are copies of each other under a symmetry of the density are one basin. Sampling
     // it and spreading the draws covers them all with equal weight, so nothing has to cross between
-    // them.
-    let symmetry = if cfg.enable_symmetry && cfg.max_evals == 0 && !scout.constant_hessian {
+    // them. Skip symmetry discovery when an origin-fixed unimodal `FrozenStudentImh` plan has
+    // already been admitted (`imh_skip_symmetry_invariant` in `CoordinateSymmetry.lean`).
+    let symmetry = if frozen_imh_plan.is_none()
+        && cfg.enable_symmetry
+        && cfg.max_evals == 0
+        && !scout.constant_hessian
+    {
         scout_guard.flush();
         let before = budget.used();
         let mut rng = sampling::stream(cfg.seed, PhaseDomain::Pilot, 0, StreamTag::Coupled, 50_000);
         let basins: Vec<(&[f64], &[f64])> = (scout.basins.iter().chain(&scout.pruned))
             .map(|b| (&b.mode[..], &b.diag_scale[..]))
             .collect();
+        let sym_deadline = warm_deadline.map(|wdl| {
+            let rem = wdl.remaining();
+            if rem <= 0.0 {
+                wdl
+            } else {
+                let sym_budget = (rem * 0.25).min(2.0);
+                clock.deadline_from_now(Some(sym_budget)).unwrap_or(wdl)
+            }
+        });
         let grad = |x: &[f64], g: &mut [f64]| scout_guard.log_density_grad(x, g);
-        let found = CoordinateSymmetry::find(d, &basins, grad, &mut rng);
+        let found =
+            CoordinateSymmetry::find_with_deadline(d, &basins, grad, &mut rng, sym_deadline);
         if let Some(symmetry) = &found {
             let log_density = |x: &[f64]| scout_guard.log_density(x);
             scout.fold_copies(symmetry, log_density);
@@ -815,9 +878,8 @@ fn run_v06_core_mut<T: Target + Sync>(
     } else {
         symmetry.as_ref()
     };
-    let mut frozen_imh_plan: Option<FrozenImhPlan> = None;
-    let has_pruned_traps = scout.n_raw_clusters >= 3 && scout.n_pruned_traps > 0;
-    let try_imh = !scout_exhausted
+    let try_imh = !imh_already_tried
+        && !scout_exhausted
         && d <= 96
         && !imh_basins.is_empty()
         && !has_pruned_traps
@@ -844,6 +906,7 @@ fn run_v06_core_mut<T: Target + Sync>(
             frozen_imh_plan = Some(plan);
         }
     }
+    let attempted_imh = imh_already_tried || try_imh;
     // If IMH admission was declined (or chain initialization fails later) under a tight
     // evaluation cap and exhausted (or nearly exhausted) the original warmup window, recompute
     // `warm_stop` and `warm_deadline` cleanly from the remaining budget so fallback kernels never
@@ -871,7 +934,7 @@ fn run_v06_core_mut<T: Target + Sync>(
             (cur_warm_stop, cur_warm_deadline)
         };
     let (mut warm_stop, mut warm_deadline) =
-        if (try_imh || scout_exhausted) && frozen_imh_plan.is_none() {
+        if (attempted_imh || scout_exhausted) && frozen_imh_plan.is_none() {
             recompute_warm_window(warm_stop, warm_deadline)
         } else {
             (warm_stop, warm_deadline)
@@ -1102,6 +1165,27 @@ fn run_v06_core_mut<T: Target + Sync>(
         diag.sampling_seconds += seconds;
     }
     (chains, log_weights, abstain_reason, diag)
+}
+
+/// Returns `true` iff `basin.mode` lies close enough to the origin that every signed permutation
+/// `g ∈ B_d` maps `mode` within `1e-4` squared diagonal-scale units of `mode` (matching
+/// `keeps_basin_for_unfold`), certified by `‖g(m) - m‖² ≤ 4 ‖m‖²` (`signedPerm_displacement_sq_le`
+/// in `CoordinateSymmetry.lean`).
+fn mode_fixed_at_origin(basin: &DiscoveredBasin) -> bool {
+    if basin.mode.is_empty() || basin.mode.len() != basin.diag_scale.len() {
+        return false;
+    }
+    let mut min_scale = f64::INFINITY;
+    let mut norm_sq = 0.0_f64;
+    for (&m, &s) in basin.mode.iter().zip(&basin.diag_scale) {
+        if !m.is_finite() || !s.is_finite() || s <= 0.0 {
+            return false;
+        }
+        min_scale = min_scale.min(s);
+        norm_sq += m * m;
+    }
+    let s_min = min_scale.max(1e-9);
+    4.0 * norm_sq <= 1e-4 * s_min * s_min
 }
 
 /// Frozen Student-`t` IMH proposal and held-out pilot diagnostics admitted by
@@ -4851,5 +4935,34 @@ mod tests {
                 out.diagnostics.kernel
             );
         }
+    }
+
+    #[test]
+    fn v06_mode_fixed_at_origin_scale_invariant() {
+        let mk = |mode: Vec<f64>, diag_scale: Vec<f64>| DiscoveredBasin {
+            mode,
+            mode_lp: 0.0,
+            diag_scale,
+            local_chol: None,
+            elbo: 0.0,
+            weight: 1.0,
+            hit_count: 1,
+            converged: true,
+        };
+        assert!(mode_fixed_at_origin(&mk(vec![0.0; 4], vec![1.0; 4])));
+        assert!(mode_fixed_at_origin(&mk(
+            vec![1e-4, -1e-4, 0.0, 2e-4],
+            vec![1.0; 4]
+        )));
+        // Off-origin unit-scale mode must NOT be treated as origin-fixed.
+        assert!(!mode_fixed_at_origin(&mk(
+            vec![0.5, 0.0, 0.0, 0.0],
+            vec![1.0; 4]
+        )));
+        // Tiny-scale off-origin mode (20 standard deviations from origin) must NOT pass.
+        assert!(!mode_fixed_at_origin(&mk(vec![0.002], vec![1e-4])));
+        // Non-finite or empty basin must return false.
+        assert!(!mode_fixed_at_origin(&mk(vec![f64::NAN], vec![1.0])));
+        assert!(!mode_fixed_at_origin(&mk(vec![], vec![])));
     }
 }

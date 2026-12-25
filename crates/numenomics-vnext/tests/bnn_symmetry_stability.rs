@@ -312,3 +312,150 @@ fn connected_tanh_bnn_symmetry_zero_divergences_across_seeds() {
         );
     }
 }
+
+/// Regression: `allow_dense_metric = false` with `enable_symmetry = true` on a connected symmetric
+/// BNN must NEVER materialize a dense `d × d` metric during `symmetrize_metric`.
+#[test]
+fn connected_tanh_bnn_respects_allow_dense_metric_false() {
+    let bnn = TanhBnnTarget::new(4, 3, 32, 0.6, 23);
+    let cfg = V06RunConfig {
+        seed: 3,
+        n_chains: 4,
+        draws_per_chain: 300,
+        parallel_chains: true,
+        enable_symmetry: true,
+        allow_dense_metric: false,
+        ..V06RunConfig::default()
+    };
+    let out = run_cascade_v06(&bnn, &cfg);
+    assert!(
+        out.abstain_reason.is_none(),
+        "abstained with allow_dense_metric=false: {:?}",
+        out.abstain_reason
+    );
+    assert!(
+        !out.diagnostics.metric_dense,
+        "symmetrize_metric must NOT materialize a dense metric when allow_dense_metric=false"
+    );
+    assert!(
+        (out.diagnostics.symmetry_ln_order - 48.0_f64.ln()).abs() < 1e-6,
+        "expected symmetry order 48, got ln_order={}",
+        out.diagnostics.symmetry_ln_order
+    );
+    assert!(
+        out.diagnostics.symmetry_spread,
+        "symmetry spread must still run when allow_dense_metric=false"
+    );
+}
+
+/// Bad condition: an off-origin bimodal symmetric Student-t (`±12 e_0`, `d = 8`, `nu = 3`) must
+/// NEVER bypass symmetry discovery into a 1-mode IMH proposal even if scout finds only 1 mode.
+#[test]
+fn off_origin_bimodal_student_t_does_not_bypass_symmetry_into_single_mode_imh() {
+    use numenomics_vnext::num::logsumexp;
+    use numenomics_vnext::target::FnTarget;
+
+    let d = 8_usize;
+    let nu = 3.0_f64;
+    let d_f = d as f64;
+    let sep = 12.0_f64;
+    let target = FnTarget::new(
+        d,
+        move |x: &[f64]| {
+            let rest: f64 = x[1..].iter().map(|v| v * v).sum();
+            let q0 = (x[0] - sep).powi(2) + rest;
+            let q1 = (x[0] + sep).powi(2) + rest;
+            logsumexp(&[
+                -0.5 * (nu + d_f) * (q0 / nu).ln_1p(),
+                -0.5 * (nu + d_f) * (q1 / nu).ln_1p(),
+            ])
+        },
+        move |x: &[f64], g: &mut [f64]| {
+            let rest: f64 = x[1..].iter().map(|v| v * v).sum();
+            let q0 = (x[0] - sep).powi(2) + rest;
+            let q1 = (x[0] + sep).powi(2) + rest;
+            let lp0 = -0.5 * (nu + d_f) * (q0 / nu).ln_1p();
+            let lp1 = -0.5 * (nu + d_f) * (q1 / nu).ln_1p();
+            let lse = logsumexp(&[lp0, lp1]);
+            let r0 = (lp0 - lse).exp();
+            let r1 = (lp1 - lse).exp();
+            let f0 = -r0 * (nu + d_f) / (nu + q0);
+            let f1 = -r1 * (nu + d_f) / (nu + q1);
+            g[0] = f0 * (x[0] - sep) + f1 * (x[0] + sep);
+            for j in 1..d {
+                g[j] = (f0 + f1) * x[j];
+            }
+            lse
+        },
+    );
+
+    for seed in [0_u64, 1, 7] {
+        let cfg = V06RunConfig {
+            seed,
+            n_chains: 4,
+            draws_per_chain: 400,
+            parallel_chains: true,
+            enable_symmetry: true,
+            ..V06RunConfig::default()
+        };
+        let out = run_cascade_v06(&target, &cfg);
+        assert!(
+            out.abstain_reason.is_none(),
+            "seed {seed} abstained: {:?}",
+            out.abstain_reason
+        );
+        assert!(
+            out.diagnostics.symmetry_ln_order > 0.0,
+            "seed {seed}: off-origin bimodal Student-t must run symmetry discovery (got ln_order=0)"
+        );
+        let draws: Vec<&Vec<f64>> = out.chains.iter().flatten().collect();
+        let pos_share =
+            draws.iter().filter(|v| v[0] > 0.0).count() as f64 / (draws.len().max(1) as f64);
+        assert!(
+            (pos_share - 0.5).abs() < 0.12,
+            "seed {seed}: missed symmetric copy! pos_share={pos_share:.3} (kernel={:?}, spread={})",
+            out.diagnostics.kernel,
+            out.diagnostics.symmetry_spread
+        );
+    }
+}
+
+/// Bad condition: tight wall-clock deadline (`max_seconds = Some(0.05)`) on a `d = 600`
+/// exchangeable target must never hang in `CoordinateSymmetry::find`.
+#[test]
+fn tight_deadline_high_dim_exchangeable_does_not_hang() {
+    use numenomics_vnext::target::FnTarget;
+    use std::time::Instant;
+
+    let d = 600_usize;
+    let target = FnTarget::new(
+        d,
+        |x: &[f64]| x.iter().map(|v| -0.5 * v * v).sum(),
+        |x: &[f64], g: &mut [f64]| {
+            let mut lp = 0.0;
+            for (gi, &xi) in g.iter_mut().zip(x) {
+                *gi = -xi;
+                lp -= 0.5 * xi * xi;
+            }
+            lp
+        },
+    );
+    let cfg = V06RunConfig {
+        seed: 0,
+        n_chains: 2,
+        draws_per_chain: 50,
+        max_seconds: Some(0.05),
+        parallel_chains: true,
+        enable_symmetry: true,
+        ..V06RunConfig::default()
+    };
+    let t0 = Instant::now();
+    let out = run_cascade_v06(&target, &cfg);
+    let elapsed = t0.elapsed().as_secs_f64();
+    assert!(
+        elapsed < 2.0,
+        "tight deadline (50ms) on d=600 exchangeable hung for {elapsed:.2}s (sym_evals={}, abstain={:?})",
+        out.diagnostics.symmetry_evals,
+        out.abstain_reason
+    );
+}
