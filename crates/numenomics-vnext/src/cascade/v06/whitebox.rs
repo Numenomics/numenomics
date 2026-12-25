@@ -16,112 +16,43 @@ use core::cell::RefCell;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::simd;
 use numenomics_ir::{
-    AffinePeel, CompiledScalarExpr, ModelGraph, StructuralFunnelEdge, TapeScratch,
+    AffinePeel, FunnelMap, FunnelMapScratch, ModelGraph, StructuralFunnelEdge, TapeScratch,
 };
 
 use crate::target::Target;
 
+#[derive(Default)]
 struct WhiteBoxScratch {
     u: Vec<f64>,
     z: Vec<f64>,
     grad_z: Vec<f64>,
     grad_u: Vec<f64>,
-    adj_u: Vec<f64>,
     dir_z: Vec<f64>,
     hvp_z: Vec<f64>,
     u_diff: Vec<f64>,
-    /// Cached per-unique root-only `log_scale` values `phi` and `exp(phi)`.
-    uniq_scale_phi: Vec<f64>,
-    uniq_scale_exp: Vec<f64>,
-    /// Cached per-unique root-only `loc` values `mu`.
-    uniq_loc_mu: Vec<f64>,
-    /// Accumulated VJP multipliers for unique root-only expressions.
-    uniq_scale_mult: Vec<f64>,
-    uniq_loc_mult: Vec<f64>,
-    /// Per-edge cached `(exp_alpha_phi, mu)` for chained (non-root) funnel edges.
-    edge_exp_phi: Vec<f64>,
-    edge_mu: Vec<f64>,
-    /// Per-child cached `exp(alpha_c * phi_c)` when partial non-centering (`!all_alpha_one`) is active.
-    child_exp_phi: Vec<f64>,
-    tape: TapeScratch,
+    funnel: FunnelMapScratch,
 }
 
 impl WhiteBoxScratch {
-    fn new() -> Self {
-        Self {
-            u: Vec::new(),
-            z: Vec::new(),
-            grad_z: Vec::new(),
-            grad_u: Vec::new(),
-            adj_u: Vec::new(),
-            dir_z: Vec::new(),
-            hvp_z: Vec::new(),
-            u_diff: Vec::new(),
-            uniq_scale_phi: Vec::new(),
-            uniq_scale_exp: Vec::new(),
-            uniq_loc_mu: Vec::new(),
-            uniq_scale_mult: Vec::new(),
-            uniq_loc_mult: Vec::new(),
-            edge_exp_phi: Vec::new(),
-            edge_mu: Vec::new(),
-            child_exp_phi: Vec::new(),
-            tape: TapeScratch::default(),
-        }
-    }
-
-    #[inline]
-    fn ensure_len(&mut self, dim: usize, n_edges: usize, n_uniq_scale: usize, n_uniq_loc: usize) {
+    fn ensure_len(&mut self, dim: usize) {
         if self.u.len() != dim {
-            self.u.resize(dim, 0.0);
-            self.z.resize(dim, 0.0);
-            self.grad_z.resize(dim, 0.0);
-            self.grad_u.resize(dim, 0.0);
-            self.adj_u.resize(dim, 0.0);
-            self.dir_z.resize(dim, 0.0);
-            self.hvp_z.resize(dim, 0.0);
-            self.u_diff.resize(dim, 0.0);
-            self.child_exp_phi.resize(dim, 1.0);
-        }
-        if self.edge_exp_phi.len() < n_edges {
-            self.edge_exp_phi.resize(n_edges, 0.0);
-            self.edge_mu.resize(n_edges, 0.0);
-        }
-        if self.uniq_scale_phi.len() < n_uniq_scale {
-            self.uniq_scale_phi.resize(n_uniq_scale, 0.0);
-            self.uniq_scale_exp.resize(n_uniq_scale, 0.0);
-            self.uniq_scale_mult.resize(n_uniq_scale, 0.0);
-        }
-        if self.uniq_loc_mu.len() < n_uniq_loc {
-            self.uniq_loc_mu.resize(n_uniq_loc, 0.0);
-            self.uniq_loc_mult.resize(n_uniq_loc, 0.0);
+            for buf in [
+                &mut self.u,
+                &mut self.z,
+                &mut self.grad_z,
+                &mut self.grad_u,
+                &mut self.dir_z,
+                &mut self.hvp_z,
+                &mut self.u_diff,
+            ] {
+                buf.resize(dim, 0.0);
+            }
         }
     }
 }
 
 thread_local! {
-    static WHITEBOX_TLS: RefCell<WhiteBoxScratch> = RefCell::new(WhiteBoxScratch::new());
-}
-
-/// Children belonging to a root-only plate group sharing identical `(scale_group, loc_group)`.
-enum PlateChildren {
-    Contiguous(core::ops::Range<usize>),
-    Indexed(Vec<usize>),
-}
-
-/// Batched root-only plate group sharing one `(scale_group, loc_group)` pair.
-struct RootPlateGroup {
-    scale_group: usize,
-    loc_group: Option<usize>,
-    children: PlateChildren,
-}
-
-/// Non-root (chained) funnel edge depending on an earlier funnel child.
-struct ChainedEdge {
-    child: usize,
-    scale_group: Option<usize>,
-    loc_group: Option<usize>,
-    chained_scale: Option<CompiledScalarExpr>,
-    chained_loc: Option<CompiledScalarExpr>,
+    static WHITEBOX_TLS: RefCell<WhiteBoxScratch> = RefCell::new(WhiteBoxScratch::default());
 }
 
 /// Exact Layer-2 white-box pulled-back target `v -> u(v) -> z(u(v))`.
@@ -134,16 +65,11 @@ pub struct StructuralPulledTarget<'a, T: Target + ?Sized> {
     /// while [`Self::push_forward_draw`] / [`Self::push_forward_chains`] still map `u -> z`.
     peel_already_applied: bool,
     funnel_edges: Vec<StructuralFunnelEdge>,
-    /// Per-edge frozen partial non-centering exponent `alpha_c in [0, 1]`, indexed by child coordinate.
-    /// Defaults to `1.0` for all coordinates (fully non-centered).
-    child_alpha: Vec<f64>,
-    /// True when every active funnel edge has `alpha_c == 1.0`, enabling the zero-overhead SIMD plate fast path.
-    all_alpha_one: bool,
-    funnel_is_child: Vec<bool>,
-    uniq_scale: Vec<CompiledScalarExpr>,
-    uniq_loc: Vec<CompiledScalarExpr>,
-    root_plates: Vec<RootPlateGroup>,
-    chained_edges: Vec<ChainedEdge>,
+    /// Frozen partial non-centering exponent `alpha_c in [0, 1]` of each edge; `1.0`, fully
+    /// non-centered, by default.
+    alpha: Vec<f64>,
+    /// `funnel_edges` with these exponents; `None` iff there are no edges.
+    funnel: Option<FunnelMap>,
 }
 
 impl<T: Target + ?Sized> core::fmt::Debug for StructuralPulledTarget<'_, T> {
@@ -209,150 +135,56 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
         } else {
             Vec::new()
         };
-        let mut funnel_is_child = vec![false; dim];
-        for e in &funnel_edges {
-            if e.child < dim {
-                funnel_is_child[e.child] = true;
-            }
-        }
-
-        // Deduplicate root-only scale and location expressions and batch root-only children
-        // into compact contiguous/indexed plate groups (zero per-edge struct bloat or branching!).
-        let mut uniq_scale: Vec<CompiledScalarExpr> = Vec::new();
-        let mut uniq_loc: Vec<CompiledScalarExpr> = Vec::new();
-        let mut raw_plates: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
-        let mut chained_edges: Vec<ChainedEdge> = Vec::new();
-
-        let is_root_only = |expr: &CompiledScalarExpr| -> bool {
-            expr.deps.iter().all(|&s| s < dim && !funnel_is_child[s])
+        let alpha = vec![1.0; funnel_edges.len()];
+        // Edges that are no triangular map are left out; non-centering is optional.
+        let funnel = FunnelMap::compile(&funnel_edges, &alpha, dim)
+            .ok()
+            .filter(|_| !funnel_edges.is_empty());
+        let (funnel_edges, alpha) = if funnel.is_some() {
+            (funnel_edges, alpha)
+        } else {
+            (Vec::new(), Vec::new())
         };
-
-        for e in &funnel_edges {
-            let (scale_group, chained_scale) = if is_root_only(&e.log_scale_expr) {
-                let g = uniq_scale
-                    .iter()
-                    .position(|u| u == &e.log_scale_expr)
-                    .unwrap_or_else(|| {
-                        uniq_scale.push(e.log_scale_expr.clone());
-                        uniq_scale.len() - 1
-                    });
-                (Some(g), None)
-            } else {
-                (None, Some(e.log_scale_expr.clone()))
-            };
-
-            let (loc_group, chained_loc) = match &e.loc_expr {
-                Some(loc) if is_root_only(loc) => {
-                    let g = uniq_loc.iter().position(|u| u == loc).unwrap_or_else(|| {
-                        uniq_loc.push(loc.clone());
-                        uniq_loc.len() - 1
-                    });
-                    (Some(g), None)
-                }
-                Some(loc) => (None, Some(loc.clone())),
-                None => (None, None),
-            };
-
-            if let (Some(sg), None) = (scale_group, &chained_loc) {
-                if let Some(p) = raw_plates
-                    .iter_mut()
-                    .find(|p| p.0 == sg && p.1 == loc_group)
-                {
-                    p.2.push(e.child);
-                } else {
-                    raw_plates.push((sg, loc_group, vec![e.child]));
-                }
-            } else {
-                chained_edges.push(ChainedEdge {
-                    child: e.child,
-                    scale_group,
-                    loc_group,
-                    chained_scale,
-                    chained_loc,
-                });
-            }
-        }
-
-        let root_plates = raw_plates
-            .into_iter()
-            .map(|(scale_group, loc_group, mut children)| {
-                children.sort_unstable();
-                let is_contig =
-                    !children.is_empty() && children.windows(2).all(|w| w[1] == w[0] + 1);
-                let plate_children = if is_contig {
-                    let start = children[0];
-                    let end = start + children.len();
-                    PlateChildren::Contiguous(start..end)
-                } else {
-                    PlateChildren::Indexed(children)
-                };
-                RootPlateGroup {
-                    scale_group,
-                    loc_group,
-                    children: plate_children,
-                }
-            })
-            .collect();
-
         let peel_already_applied = peel_already_applied && peel.is_some();
-        let child_alpha = vec![1.0_f64; dim];
         Self {
             inner,
             dim,
             peel,
             peel_already_applied,
             funnel_edges,
-            child_alpha,
-            all_alpha_one: true,
-            funnel_is_child,
-            uniq_scale,
-            uniq_loc,
-            root_plates,
-            chained_edges,
+            alpha,
+            funnel,
         }
     }
 
     /// True if all active funnel edges use full non-centering (`alpha_c == 1.0`).
     #[must_use]
-    pub const fn all_alpha_one(&self) -> bool {
-        self.all_alpha_one
+    pub fn all_alpha_one(&self) -> bool {
+        self.alpha.iter().all(|&a| a >= 1.0)
     }
 
-    /// Borrow the per-edge partial non-centering exponents `alpha` (ordered like `funnel_edges`).
+    /// Per-edge partial non-centering exponents `alpha` (ordered like `funnel_edges`).
     #[must_use]
     pub fn alpha(&self) -> Vec<f64> {
-        self.funnel_edges
-            .iter()
-            .map(|e| {
-                if e.child < self.child_alpha.len() {
-                    self.child_alpha[e.child]
-                } else {
-                    1.0
-                }
-            })
-            .collect()
+        self.alpha.clone()
     }
 
     /// Freeze per-edge partial non-centering exponents `alpha_c in [0, 1]` (ordered like
     /// `funnel_edges`). Call at most once at the end of Stage-1 warmup strictly before
     /// Stage-2 metric fitting and Stage-3 freeze.
     pub fn set_alpha(&mut self, new_alpha: &[f64]) {
-        let mut all_one = true;
-        for (i, e) in self.funnel_edges.iter().enumerate() {
-            if e.child < self.dim {
-                let raw = new_alpha.get(i).copied().unwrap_or(1.0);
-                let a = if raw.is_finite() {
-                    raw.clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                self.child_alpha[e.child] = a;
-                if a != 1.0 {
-                    all_one = false;
-                }
-            }
+        for (i, a) in self.alpha.iter_mut().enumerate() {
+            let raw = new_alpha.get(i).copied().unwrap_or(1.0);
+            *a = if raw.is_finite() {
+                raw.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
         }
-        self.all_alpha_one = all_one;
+        if self.funnel.is_some() {
+            let map = FunnelMap::compile(&self.funnel_edges, &self.alpha, self.dim);
+            self.funnel = Some(map.expect("these edges compiled with other exponents"));
+        }
     }
 
     /// Compute closed-form empirical Fisher contraction exponents `alpha_c in [0, 1]`
@@ -454,72 +286,22 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
         if self.funnel_edges.is_empty() || v_old.len() != self.dim {
             return v_old.to_vec();
         }
-        self.with_scratch(|sc| {
-            // Forward-evaluate `u` using `old_alpha` so parent values are exact.
-            sc.u.copy_from_slice(v_old);
-            for (g, expr) in self.uniq_scale.iter().enumerate() {
-                let phi = expr.eval_val(v_old, &mut sc.tape);
-                sc.uniq_scale_phi[g] = phi;
-            }
-            for (g, expr) in self.uniq_loc.iter().enumerate() {
-                sc.uniq_loc_mu[g] = expr.eval_val(v_old, &mut sc.tape);
-            }
-            let mut v_new = v_old.to_vec();
-            let mut edge_pos = vec![0_usize; self.dim];
-            for (i, e) in self.funnel_edges.iter().enumerate() {
-                if e.child < self.dim {
-                    edge_pos[e.child] = i;
-                }
-            }
-            for plate in &self.root_plates {
-                let phi = sc.uniq_scale_phi[plate.scale_group];
-                let mu = plate.loc_group.map_or(0.0, |g| sc.uniq_loc_mu[g]);
-                match &plate.children {
-                    PlateChildren::Contiguous(range) => {
-                        for c in range.clone() {
-                            let idx = edge_pos[c];
-                            let a_old = old_alpha.get(idx).copied().unwrap_or(1.0);
-                            let a_new = new_alpha.get(idx).copied().unwrap_or(1.0);
-                            sc.u[c] = mu + (a_old * phi).exp() * v_old[c];
-                            v_new[c] = ((a_old - a_new) * phi).exp() * v_old[c];
-                        }
-                    }
-                    PlateChildren::Indexed(idxs) => {
-                        for &c in idxs {
-                            let idx = edge_pos[c];
-                            let a_old = old_alpha.get(idx).copied().unwrap_or(1.0);
-                            let a_new = new_alpha.get(idx).copied().unwrap_or(1.0);
-                            sc.u[c] = mu + (a_old * phi).exp() * v_old[c];
-                            v_new[c] = ((a_old - a_new) * phi).exp() * v_old[c];
-                        }
-                    }
-                }
-            }
-            for edge in &self.chained_edges {
-                let c = edge.child;
-                let phi = match edge.scale_group {
-                    Some(g) => sc.uniq_scale_phi[g],
-                    None => edge
-                        .chained_scale
-                        .as_ref()
-                        .expect("chained scale")
-                        .eval_val(&sc.u, &mut sc.tape),
-                };
-                let mu = match edge.loc_group {
-                    Some(g) => sc.uniq_loc_mu[g],
-                    None => match &edge.chained_loc {
-                        Some(loc) => loc.eval_val(&sc.u, &mut sc.tape),
-                        None => 0.0,
-                    },
-                };
-                let idx = edge_pos[c];
-                let a_old = old_alpha.get(idx).copied().unwrap_or(1.0);
-                let a_new = new_alpha.get(idx).copied().unwrap_or(1.0);
-                sc.u[c] = mu + (a_old * phi).exp() * v_old[c];
-                v_new[c] = ((a_old - a_new) * phi).exp() * v_old[c];
-            }
-            v_new
-        })
+        let mut u = v_old.to_vec();
+        let mut v_new = v_old.to_vec();
+        let mut tape = TapeScratch::default();
+        for (i, e) in self.funnel_edges.iter().enumerate() {
+            let c = e.child;
+            let a_old = old_alpha.get(i).copied().unwrap_or(1.0);
+            let a_new = new_alpha.get(i).copied().unwrap_or(1.0);
+            let phi = e.log_scale_expr.eval_val(&u, &mut tape);
+            let mu = e
+                .loc_expr
+                .as_ref()
+                .map_or(0.0, |loc| loc.eval_val(&u, &mut tape));
+            u[c] = mu + (a_old * phi).exp() * v_old[c];
+            v_new[c] = ((a_old - a_new) * phi).exp() * v_old[c];
+        }
+        v_new
     }
 
     /// True if neither Pass 0 peeling nor Pass 1 funnel non-centering is active.
@@ -554,280 +336,25 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
 
     #[inline]
     fn with_scratch<R>(&self, f: impl FnOnce(&mut WhiteBoxScratch) -> R) -> R {
-        let dim = self.dim;
-        let n_edges = self.chained_edges.len();
-        let n_us = self.uniq_scale.len();
-        let n_ul = self.uniq_loc.len();
         WHITEBOX_TLS.with(|cell| {
             if let Ok(mut sc) = cell.try_borrow_mut() {
-                sc.ensure_len(dim, n_edges, n_us, n_ul);
+                sc.ensure_len(self.dim);
                 f(&mut sc)
             } else {
-                let mut sc = WhiteBoxScratch::new();
-                sc.ensure_len(dim, n_edges, n_us, n_ul);
+                let mut sc = WhiteBoxScratch::default();
+                sc.ensure_len(self.dim);
                 f(&mut sc)
             }
         })
     }
 
-    /// Execute compiled funnel forward pass `v -> sc.u`, caching `exp(alpha * phi)` and `mu` in `sc`.
-    #[inline]
-    fn eval_funnel_forward_cached(&self, v: &[f64], sc: &mut WhiteBoxScratch) -> f64 {
-        sc.u.copy_from_slice(v);
-        let all_one = self.all_alpha_one;
-        for (g, expr) in self.uniq_scale.iter().enumerate() {
-            let phi = expr.eval_val(v, &mut sc.tape);
-            sc.uniq_scale_phi[g] = phi;
-            if all_one {
-                sc.uniq_scale_exp[g] = phi.exp();
-            }
-        }
-        for (g, expr) in self.uniq_loc.iter().enumerate() {
-            sc.uniq_loc_mu[g] = expr.eval_val(v, &mut sc.tape);
-        }
-        let mut log_det = 0.0_f64;
-        // 1. Batched root-only plate groups (unit-stride vectorizable when contiguous & all_alpha_one).
-        for plate in &self.root_plates {
-            let phi = sc.uniq_scale_phi[plate.scale_group];
-            let mu = plate.loc_group.map_or(0.0, |g| sc.uniq_loc_mu[g]);
-            if all_one {
-                let exp_phi = sc.uniq_scale_exp[plate.scale_group];
-                match &plate.children {
-                    PlateChildren::Contiguous(range) => {
-                        simd::funnel_plate_forward(
-                            &v[range.clone()],
-                            mu,
-                            exp_phi,
-                            &mut sc.u[range.clone()],
-                        );
-                        #[allow(clippy::cast_precision_loss)]
-                        {
-                            log_det += (range.len() as f64) * phi;
-                        }
-                    }
-                    PlateChildren::Indexed(idxs) => {
-                        for &c in idxs {
-                            sc.u[c] = mu + exp_phi * v[c];
-                        }
-                        #[allow(clippy::cast_precision_loss)]
-                        {
-                            log_det += (idxs.len() as f64) * phi;
-                        }
-                    }
-                }
-            } else {
-                match &plate.children {
-                    PlateChildren::Contiguous(range) => {
-                        for c in range.clone() {
-                            let a_phi = self.child_alpha[c] * phi;
-                            let exp_a = a_phi.exp();
-                            sc.child_exp_phi[c] = exp_a;
-                            sc.u[c] = mu + exp_a * v[c];
-                            log_det += a_phi;
-                        }
-                    }
-                    PlateChildren::Indexed(idxs) => {
-                        for &c in idxs {
-                            let a_phi = self.child_alpha[c] * phi;
-                            let exp_a = a_phi.exp();
-                            sc.child_exp_phi[c] = exp_a;
-                            sc.u[c] = mu + exp_a * v[c];
-                            log_det += a_phi;
-                        }
-                    }
-                }
-            }
-        }
-        // 2. Chained (non-root) edges in topological order.
-        for (idx, edge) in self.chained_edges.iter().enumerate() {
-            let c = edge.child;
-            let (a_phi, exp_a) = if all_one {
-                match edge.scale_group {
-                    Some(g) => (sc.uniq_scale_phi[g], sc.uniq_scale_exp[g]),
-                    None => {
-                        let expr = edge.chained_scale.as_ref().expect("chained scale");
-                        let p = expr.eval_val(&sc.u, &mut sc.tape);
-                        let ep = p.exp();
-                        sc.edge_exp_phi[idx] = ep;
-                        (p, ep)
-                    }
-                }
-            } else {
-                let phi = match edge.scale_group {
-                    Some(g) => sc.uniq_scale_phi[g],
-                    None => edge
-                        .chained_scale
-                        .as_ref()
-                        .expect("chained scale")
-                        .eval_val(&sc.u, &mut sc.tape),
-                };
-                let ap = self.child_alpha[c] * phi;
-                let ep = ap.exp();
-                sc.edge_exp_phi[idx] = ep;
-                (ap, ep)
-            };
-            let mu = match edge.loc_group {
-                Some(g) => sc.uniq_loc_mu[g],
-                None => match &edge.chained_loc {
-                    Some(loc) => {
-                        let m = loc.eval_val(&sc.u, &mut sc.tape);
-                        sc.edge_mu[idx] = m;
-                        m
-                    }
-                    None => 0.0,
-                },
-            };
-            sc.u[c] = mu + exp_a * v[c];
-            log_det += a_phi;
-        }
-        log_det
-    }
-
-    /// Exact reverse-topological VJP pullback reusing forward-cached `exp(alpha * phi)` and `mu`
-    /// and batching shared root-only parent adjoints into a single tape reverse pass.
-    #[inline]
-    fn eval_funnel_vjp_cached(&self, sc: &mut WhiteBoxScratch, grad_v: &mut [f64]) {
-        let dim = self.dim;
-        let all_one = self.all_alpha_one;
-        let n_us = self.uniq_scale.len();
-        let n_ul = self.uniq_loc.len();
-        sc.adj_u.copy_from_slice(&sc.grad_u);
-        sc.uniq_scale_mult[..n_us].fill(0.0);
-        sc.uniq_loc_mult[..n_ul].fill(0.0);
-
-        // 1. Reverse pass over chained (non-root) edges first (they may depend on root children).
-        for (idx, edge) in self.chained_edges.iter().enumerate().rev() {
-            let c = edge.child;
-            let g_c = sc.adj_u[c];
-            let exp_a = if all_one {
-                match edge.scale_group {
-                    Some(g) => sc.uniq_scale_exp[g],
-                    None => sc.edge_exp_phi[idx],
-                }
-            } else {
-                sc.edge_exp_phi[idx]
-            };
-            grad_v[c] = g_c * exp_a;
-
-            let mu = match edge.loc_group {
-                Some(g) => {
-                    sc.uniq_loc_mult[g] += g_c;
-                    sc.uniq_loc_mu[g]
-                }
-                None => match &edge.chained_loc {
-                    Some(loc) => {
-                        loc.eval_val_and_accum_grad(&sc.u, g_c, &mut sc.adj_u, &mut sc.tape);
-                        sc.edge_mu[idx]
-                    }
-                    None => 0.0,
-                },
-            };
-
-            let alpha_c = if all_one { 1.0 } else { self.child_alpha[c] };
-            let mult_phi = alpha_c * (g_c * (sc.u[c] - mu) + 1.0);
-            if mult_phi != 0.0 {
-                match edge.scale_group {
-                    Some(g) => {
-                        sc.uniq_scale_mult[g] += mult_phi;
-                    }
-                    None => {
-                        let expr = edge.chained_scale.as_ref().expect("chained scale");
-                        expr.eval_val_and_accum_grad(&sc.u, mult_phi, &mut sc.adj_u, &mut sc.tape);
-                    }
-                }
-            }
-        }
-
-        // 2. Batched root-only plate groups (zero per-edge branching; unit-stride reductions when all_alpha_one).
-        for plate in &self.root_plates {
-            let mu = plate.loc_group.map_or(0.0, |g| sc.uniq_loc_mu[g]);
-            if all_one {
-                let exp_phi = sc.uniq_scale_exp[plate.scale_group];
-                let sum_gc: f64;
-                let sum_gc_u: f64;
-                let count: usize;
-                match &plate.children {
-                    PlateChildren::Contiguous(range) => {
-                        count = range.len();
-                        let (sg, sgu) = simd::funnel_plate_vjp(
-                            &sc.adj_u[range.clone()],
-                            &sc.u[range.clone()],
-                            mu,
-                            exp_phi,
-                            &mut grad_v[range.clone()],
-                        );
-                        sum_gc = sg;
-                        sum_gc_u = sgu;
-                    }
-                    PlateChildren::Indexed(idxs) => {
-                        count = idxs.len();
-                        let mut sg = 0.0_f64;
-                        let mut sgu = 0.0_f64;
-                        for &c in idxs {
-                            let gc = sc.adj_u[c];
-                            grad_v[c] = gc * exp_phi;
-                            sg += gc;
-                            sgu += gc * (sc.u[c] - mu);
-                        }
-                        sum_gc = sg;
-                        sum_gc_u = sgu;
-                    }
-                }
-                if let Some(lg) = plate.loc_group {
-                    sc.uniq_loc_mult[lg] += sum_gc;
-                }
-                #[allow(clippy::cast_precision_loss)]
-                {
-                    sc.uniq_scale_mult[plate.scale_group] += sum_gc_u + (count as f64);
-                }
-            } else {
-                let mut sum_gc = 0.0_f64;
-                let mut sum_mult = 0.0_f64;
-                match &plate.children {
-                    PlateChildren::Contiguous(range) => {
-                        for c in range.clone() {
-                            let gc = sc.adj_u[c];
-                            let exp_a = sc.child_exp_phi[c];
-                            grad_v[c] = gc * exp_a;
-                            sum_gc += gc;
-                            sum_mult += self.child_alpha[c] * (gc * (sc.u[c] - mu) + 1.0);
-                        }
-                    }
-                    PlateChildren::Indexed(idxs) => {
-                        for &c in idxs {
-                            let gc = sc.adj_u[c];
-                            let exp_a = sc.child_exp_phi[c];
-                            grad_v[c] = gc * exp_a;
-                            sum_gc += gc;
-                            sum_mult += self.child_alpha[c] * (gc * (sc.u[c] - mu) + 1.0);
-                        }
-                    }
-                }
-                if let Some(lg) = plate.loc_group {
-                    sc.uniq_loc_mult[lg] += sum_gc;
-                }
-                sc.uniq_scale_mult[plate.scale_group] += sum_mult;
-            }
-        }
-
-        // 3. Backpropagate batched multipliers for each unique root-only expression ONCE.
-        for (g, expr) in self.uniq_loc.iter().enumerate() {
-            let mult = sc.uniq_loc_mult[g];
-            if mult != 0.0 {
-                expr.eval_val_and_accum_grad(&sc.u, mult, &mut sc.adj_u, &mut sc.tape);
-            }
-        }
-        for (g, expr) in self.uniq_scale.iter().enumerate() {
-            let mult = sc.uniq_scale_mult[g];
-            if mult != 0.0 {
-                expr.eval_val_and_accum_grad(&sc.u, mult, &mut sc.adj_u, &mut sc.tape);
-            }
-        }
-
-        for j in 0..dim {
-            if !self.funnel_is_child[j] {
-                grad_v[j] = sc.adj_u[j];
-            }
+    /// Write `u(v)` to `sc.u`; returns the log-Jacobian of the funnel.
+    fn funnel_forward(&self, v: &[f64], sc: &mut WhiteBoxScratch) -> f64 {
+        if let Some(funnel) = &self.funnel {
+            funnel.forward(v, &mut sc.u, &mut sc.funnel)
+        } else {
+            sc.u.copy_from_slice(v);
+            0.0
         }
     }
 
@@ -860,11 +387,7 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
             return v.to_vec();
         }
         self.with_scratch(|sc| {
-            if self.funnel_edges.is_empty() {
-                sc.u.copy_from_slice(v);
-            } else {
-                let _ = self.eval_funnel_forward_cached(v, sc);
-            }
+            let _ = self.funnel_forward(v, sc);
             if let Some(peel) = &self.peel {
                 Self::apply_peel_forward(peel, &sc.u, &mut sc.u_diff, &mut sc.z);
                 sc.z.clone()
@@ -908,12 +431,7 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
             };
         }
         self.with_scratch(|sc| {
-            let mut log_det = 0.0_f64;
-            if self.funnel_edges.is_empty() {
-                sc.u.copy_from_slice(v);
-            } else {
-                log_det += self.eval_funnel_forward_cached(v, sc);
-            }
+            let mut log_det = self.funnel_forward(v, sc);
             if !log_det.is_finite() || !simd::all_finite(&sc.u) {
                 return f64::NEG_INFINITY;
             }
@@ -953,12 +471,7 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
             return f64::NEG_INFINITY;
         }
         self.with_scratch(|sc| {
-            let mut log_det = 0.0_f64;
-            if self.funnel_edges.is_empty() {
-                sc.u.copy_from_slice(v);
-            } else {
-                log_det += self.eval_funnel_forward_cached(v, sc);
-            }
+            let mut log_det = self.funnel_forward(v, sc);
             if !log_det.is_finite() || !simd::all_finite(&sc.u) {
                 grad.fill(0.0);
                 return f64::NEG_INFINITY;
@@ -990,10 +503,10 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
                 grad.fill(0.0);
                 return f64::NEG_INFINITY;
             }
-            if self.funnel_edges.is_empty() {
-                grad.copy_from_slice(&sc.grad_u);
+            if let Some(funnel) = &self.funnel {
+                funnel.pull_back(&sc.grad_u, grad, &mut sc.funnel);
             } else {
-                self.eval_funnel_vjp_cached(sc, grad);
+                grad.copy_from_slice(&sc.grad_u);
             }
             if simd::all_finite(grad) {
                 total

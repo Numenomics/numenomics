@@ -930,13 +930,24 @@ impl ProgramBuilder {
         acc
     }
 
-    /// Append another tape; returns the node of each of its nodes.
+    /// Append another tape whose slots are inputs or handles; returns the node of each of its
+    /// nodes.
     pub(crate) fn import(&mut self, tape: &LocalTape) -> Result<Vec<u32>, String> {
+        self.import_with(tape, |b, s| Ok(b.resolve(s)))
+    }
+
+    /// Append another tape, slot `s` of which is the node `slot(self, s)`; returns the node of
+    /// each of its nodes.
+    pub(crate) fn import_with(
+        &mut self,
+        tape: &LocalTape,
+        slot: impl Fn(&mut Self, usize) -> Result<u32, String>,
+    ) -> Result<Vec<u32>, String> {
         let mut map: Vec<u32> = Vec::with_capacity(tape.nodes.len());
         for n in &tape.nodes {
             let id = match *n {
                 TNode::Const(x) => self.constant(x),
-                TNode::Slot(s) => self.resolve(s),
+                TNode::Slot(s) => slot(self, s)?,
                 TNode::Hole => return Err("unbound hole".into()),
                 TNode::Un(op, a) => self.un(op, map[a as usize]),
                 TNode::Bin(op, a, b) => self.bin(op, map[a as usize], map[b as usize]),
