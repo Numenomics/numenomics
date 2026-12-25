@@ -49,9 +49,9 @@ pub use numenomics_engine::stan::{StanDomainAdapter, StanDomainEvaluator};
 use numenomics_engine::stan::{gq_seed_from_root, model_construction_seed_from_root};
 use numenomics_engine::{
     BridgeStanConfig, BridgeStanOracle, CascadeConfig, CascadeMdn, CascadeMdnConfig,
-    CascadeOutcome, CascadeRoute, ConstantAttestation, MamsConfig, NonThreadedPolicy, NutsConfig,
-    run_cascade_local, run_cascade_parallel, run_importance_defensive, run_mams_local,
-    run_mams_parallel, run_nuts_local_with_config, run_nuts_parallel,
+    CascadeOutcome, CascadeRoute, ConstantAttestation, MamsConfig, NutsConfig, run_cascade_local,
+    run_cascade_parallel, run_importance_defensive, run_mams_local, run_mams_parallel,
+    run_nuts_local_with_config, run_nuts_parallel,
 };
 use numenomics_gpu::cascade_vulkan::{
     DefensiveProposal, DefensiveProposalChart, VulkanCascadeConfig, VulkanCascadeEngine,
@@ -1588,7 +1588,10 @@ pub unsafe extern "C" fn numenomics_run_cascade(
 /// Run `Numenomics Cascade` directly on a compiled `BridgeStan` shared library in pure Rust
 /// with zero Python/foreign callback overhead.
 ///
-/// Uses `NonThreadedPolicy::ProcessGlobalLock` for non-`STAN_THREADS` libraries (dispatched
+/// Uses `NonThreadedPolicy::WorkerProcessPool` (with SHM SPSC fast path) for multi-chain
+/// non-`STAN_THREADS` runs when `numenomics-stan-worker` is available, falling back cleanly
+/// to `NonThreadedPolicy::ProcessGlobalLock` for single-chain runs or when the worker binary
+/// is absent.
 /// via `run_cascade_local`) and concurrent per-worker evaluators via `run_cascade_parallel`
 /// when the library was compiled with `STAN_THREADS=true`.
 ///
@@ -1669,12 +1672,14 @@ pub unsafe extern "C" fn numenomics_run_cascade_stan(
 
         let request_evidence = (mode_flags & NUMENOMICS_CASCADE_REQUEST_EVIDENCE) != 0;
         let exact_constants = (mode_flags & NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS) != 0;
+        let non_threaded_policy =
+            BridgeStanOracle::recommended_non_threaded_policy(n_chains, Vec::new());
         let mut bs_cfg = BridgeStanConfig::new(lib_path)
             .with_model_construction_seed(model_construction_seed_from_root(seed))
             .with_gq_seed(gq_seed_from_root(seed, 0))
             .with_propto(!(request_evidence || exact_constants))
             .with_jacobian(true)
-            .with_non_threaded_policy(NonThreadedPolicy::ProcessGlobalLock);
+            .with_non_threaded_policy(non_threaded_policy);
         if let Some(dj) = data_json {
             bs_cfg = bs_cfg.with_data_json(dj);
         }

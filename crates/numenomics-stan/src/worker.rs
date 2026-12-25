@@ -5,6 +5,8 @@
 //! `std::env::current_exe()`.
 
 use std::fmt;
+#[cfg(unix)]
+use std::io::Read;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -15,6 +17,11 @@ use thiserror::Error;
 
 use crate::abi::{BridgeStanAbiVersion, BridgeStanBuildFlags, BridgeStanError};
 use crate::sha256::{sha256_file_hex, sha256_hex};
+#[cfg(unix)]
+use crate::shm::{
+    DEFAULT_SPIN_ITERS, SHM_MAX_F64_CAP, SHM_WAKE_BYTE, ShmLayout, ShmResponseOutcome, ShmSlotDims,
+    SlotWake, shm_enabled_by_env, shm_op, unix::UnixShmRegion,
+};
 
 /// Current IPC protocol version between parent and `numenomics-stan-worker`.
 ///
@@ -48,6 +55,10 @@ pub mod wire_op {
     pub const REQ_UNCONSTRAIN: u8 = 7;
     /// Request: graceful shutdown.
     pub const REQ_SHUTDOWN: u8 = 8;
+    /// Request: attach Unix `MAP_SHARED` SPSC shared-memory slot.
+    pub const REQ_ATTACH_SHM: u8 = 9;
+    /// Request: batched unconstrained -> constrained transform (with optional fused `log_density`).
+    pub const REQ_CONSTRAIN_BATCH: u8 = 10;
 
     /// Response: scalar `log_density`.
     pub const RESP_LOG_DENSITY: u8 = 1;
@@ -69,6 +80,10 @@ pub mod wire_op {
     pub const RESP_DOMAIN_ERROR: u8 = 9;
     /// Response: fatal worker/protocol error.
     pub const RESP_ERROR: u8 = 10;
+    /// Response: SHM attachment acknowledgement.
+    pub const RESP_ATTACH_SHM: u8 = 11;
+    /// Response: batched constrained vectors (with optional fused `log_density` outcomes).
+    pub const RESP_CONSTRAIN_BATCH: u8 = 12;
 
     /// Outcome tag: finite valid evaluation.
     pub const OUTCOME_FINITE: u8 = 0;
@@ -574,6 +589,28 @@ pub fn verify_handshake(
 /// Decoded `(log_density, gradient, hessian)` payload returned by [`WorkerClient::log_density_hessian`].
 pub type HessianEvalPayload = (f64, Vec<f64>, Vec<f64>);
 
+/// Seed mode for `generated quantities` in batched `constrain` calls (`REQ_CONSTRAIN_BATCH`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchGqSeeds<'a> {
+    /// No generated quantities RNG (`include_gq == false`).
+    None,
+    /// One explicit deterministic `bs_rng` seed per draw (bit-exact with unbatched per-draw `constrain`).
+    PerDraw(&'a [u32]),
+    /// Single `bs_rng` constructed once with `seed` and reused across every draw in the batch.
+    Stream(u32),
+}
+
+/// Output of [`WorkerClient::constrain_batch`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstrainBatchOutput {
+    /// Number of constrained parameters per draw.
+    pub out_dim: usize,
+    /// Packed `[n_draws * out_dim]` constrained parameter draws.
+    pub constrained_flat: Vec<f64>,
+    /// Optional fused `log_density` outcomes (`Some` iff `include_lp == true`).
+    pub log_densities: Option<Vec<WireEvalOutcome<f64>>>,
+}
+
 /// Encode a slice of `f64` as exact IEEE-754 `u64` bit patterns for bit-for-bit lossless IPC.
 #[must_use]
 pub fn encode_f64_bits(xs: &[f64]) -> Vec<u64> {
@@ -725,13 +762,47 @@ pub struct WorkerClient {
     stdout: BufReader<ChildStdout>,
     tx_buf: Vec<u8>,
     rx_buf: Vec<u8>,
+    #[cfg(unix)]
+    shm: Option<UnixShmRegion>,
+}
+
+#[cfg(unix)]
+struct ParentPipeWake<'a> {
+    stdin: &'a mut BufWriter<ChildStdin>,
+    stdout: &'a mut BufReader<ChildStdout>,
+}
+
+#[cfg(unix)]
+impl SlotWake for ParentPipeWake<'_> {
+    fn wake_peer(&mut self) -> Result<(), WorkerError> {
+        self.stdin.write_all(&[SHM_WAKE_BYTE])?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+
+    fn wait_for_wake(&mut self) -> Result<bool, WorkerError> {
+        let mut byte = [0_u8; 1];
+        loop {
+            match self.stdout.read(&mut byte) {
+                Ok(0) => return Ok(false),
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(WorkerError::Io(e)),
+            }
+        }
+    }
 }
 
 impl fmt::Debug for WorkerClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(unix)]
+        let shm_active = self.shm.is_some();
+        #[cfg(not(unix))]
+        let shm_active = false;
         f.debug_struct("WorkerClient")
             .field("worker_binary", &self.worker_binary)
             .field("pid", &self.child.id())
+            .field("shm_active", &shm_active)
             .field(
                 "model_construction_seed",
                 &self.handshake.model_construction_seed,
@@ -809,7 +880,7 @@ impl WorkerClient {
             }
         };
 
-        Ok(Self {
+        let mut client = Self {
             worker_binary,
             handshake,
             ack,
@@ -818,7 +889,104 @@ impl WorkerClient {
             stdout,
             tx_buf: Vec::with_capacity(256),
             rx_buf: Vec::with_capacity(256),
-        })
+            #[cfg(unix)]
+            shm: None,
+        };
+        #[cfg(unix)]
+        client.try_attach_shm();
+        Ok(client)
+    }
+
+    #[cfg(unix)]
+    fn try_attach_shm(&mut self) {
+        if !shm_enabled_by_env() {
+            return;
+        }
+        if self.ack.unc_dim > SHM_MAX_F64_CAP {
+            return;
+        }
+        let input_cap = self.ack.unc_dim.clamp(64, SHM_MAX_F64_CAP);
+        let output_cap = self
+            .ack
+            .unc_dim
+            .max(self.ack.constrained_dim)
+            .saturating_mul(2)
+            .clamp(64, SHM_MAX_F64_CAP);
+        let Some(layout) = ShmLayout::compute(input_cap, output_cap) else {
+            return;
+        };
+        let dims = ShmSlotDims {
+            unc_dim: self.ack.unc_dim,
+            constrained_dim: self.ack.constrained_dim,
+        };
+        let Ok((region, mut unlink_guard)) = UnixShmRegion::create_parent(layout, dims) else {
+            return;
+        };
+        let Some(path_str) = unlink_guard.path().and_then(Path::to_str) else {
+            return;
+        };
+        let (Ok(total_u32), Ok(in_u32), Ok(out_u32)) = (
+            u32::try_from(layout.total_bytes),
+            u32::try_from(layout.input_cap),
+            u32::try_from(layout.output_cap),
+        ) else {
+            return;
+        };
+
+        begin_binary_frame(&mut self.tx_buf, wire_op::REQ_ATTACH_SHM);
+        if push_str(&mut self.tx_buf, path_str).is_err() {
+            return;
+        }
+        self.tx_buf.extend_from_slice(&total_u32.to_le_bytes());
+        self.tx_buf.extend_from_slice(&in_u32.to_le_bytes());
+        self.tx_buf.extend_from_slice(&out_u32.to_le_bytes());
+
+        let attached = (|| -> Result<bool, WorkerError> {
+            finish_and_write_binary_frame(&mut self.stdin, &mut self.tx_buf)?;
+            if !read_binary_frame(&mut self.stdout, &mut self.rx_buf)? {
+                return Err(WorkerError::UnexpectedEof);
+            }
+            let mut cur = BinaryCursor::new(&self.rx_buf);
+            let op = cur.read_u8()?;
+            if op != wire_op::RESP_ATTACH_SHM {
+                return Ok(false);
+            }
+            Ok(cur.read_u8()? == 1)
+        })();
+
+        // Always unlink immediately after child attachment (or failure) so zero temp files linger.
+        unlink_guard.unlink_now();
+        if matches!(attached, Ok(true)) {
+            self.shm = Some(region);
+        }
+    }
+
+    /// Return `true` if the Unix `MAP_SHARED` SPSC fast path is active for this worker.
+    #[must_use]
+    pub const fn shm_active(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.shm.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Return `true` if SHM is active and the worker is currently parked on its wake pipe.
+    #[must_use]
+    pub fn shm_worker_sleeping(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.shm
+                .as_ref()
+                .is_some_and(|r| r.view().is_worker_sleeping())
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     /// Return the OS process ID of the active child worker.
@@ -848,16 +1016,98 @@ impl WorkerClient {
     }
 
     fn send_binary_and_recv(&mut self) -> Result<u8, WorkerError> {
+        #[cfg(unix)]
+        let pipe_handoff_seq = if let Some(region) = &self.shm {
+            let view = region.view();
+            let mut wake = ParentPipeWake {
+                stdin: &mut self.stdin,
+                stdout: &mut self.stdout,
+            };
+            Some(view.parent_submit(shm_op::PIPE_FRAME, 0, 0, &[], &mut wake)?)
+        } else {
+            None
+        };
+
         finish_and_write_binary_frame(&mut self.stdin, &mut self.tx_buf)?;
-        if !read_binary_frame(&mut self.stdout, &mut self.rx_buf)? {
+        let got_frame = match read_binary_frame(&mut self.stdout, &mut self.rx_buf) {
+            Ok(v) => v,
+            Err(e) => {
+                #[cfg(unix)]
+                if let Some(region) = self.shm.take() {
+                    region.view().mark_closed();
+                }
+                return Err(e);
+            }
+        };
+        if !got_frame {
+            #[cfg(unix)]
+            if let Some(region) = self.shm.take() {
+                region.view().mark_closed();
+            }
             return Err(WorkerError::UnexpectedEof);
         }
+
         let mut cursor = BinaryCursor::new(&self.rx_buf);
         let op = cursor.read_u8()?;
+
+        #[cfg(unix)]
+        if let Some(seq) = pipe_handoff_seq {
+            if op == wire_op::RESP_SHUTDOWN_ACK {
+                if let Some(region) = self.shm.take() {
+                    region.view().mark_closed();
+                }
+            } else if let Some(region) = &self.shm
+                && let Err(e) = region.view().parent_finish_pipe_handoff(seq)
+            {
+                self.shm = None;
+                return Err(e);
+            }
+        }
+
         match op {
             wire_op::RESP_DOMAIN_ERROR => Err(WorkerError::DomainError(cursor.read_string()?)),
             wire_op::RESP_ERROR => Err(WorkerError::RemoteError(cursor.read_string()?)),
             other => Ok(other),
+        }
+    }
+
+    #[cfg(unix)]
+    fn shm_call(
+        &mut self,
+        op: u32,
+        flags: u32,
+        seed: u32,
+        input: &[f64],
+        out_buf: Option<&mut [f64]>,
+    ) -> Result<ShmResponseOutcome, WorkerError> {
+        let view = self
+            .shm
+            .as_ref()
+            .ok_or_else(|| WorkerError::RemoteError("SHM not attached".to_owned()))?
+            .view();
+        let mut wake = ParentPipeWake {
+            stdin: &mut self.stdin,
+            stdout: &mut self.stdout,
+        };
+        let seq = match view.parent_submit(op, flags, seed, input, &mut wake) {
+            Ok(s) => s,
+            Err(e) => {
+                if !matches!(e, WorkerError::DomainError(_)) {
+                    view.mark_closed();
+                    self.shm = None;
+                }
+                return Err(e);
+            }
+        };
+        match view.parent_wait_and_consume(seq, out_buf, DEFAULT_SPIN_ITERS, &mut wake) {
+            Ok(outcome) => Ok(outcome),
+            Err(e) => {
+                if !matches!(e, WorkerError::DomainError(_)) {
+                    view.mark_closed();
+                    self.shm = None;
+                }
+                Err(e)
+            }
         }
     }
 
@@ -866,6 +1116,27 @@ impl WorkerClient {
     /// # Errors
     /// Returns [`WorkerError`] on IPC or evaluation error.
     pub fn log_density(&mut self, theta: &[f64]) -> Result<WireEvalOutcome<f64>, WorkerError> {
+        #[cfg(unix)]
+        if self
+            .shm
+            .as_ref()
+            .is_some_and(|r| theta.len() <= r.view().input_cap())
+        {
+            return match self.shm_call(shm_op::LOG_DENSITY, 0, 0, theta, None)? {
+                ShmResponseOutcome::Finite { lp, .. } => Ok(WireEvalOutcome::Finite(lp)),
+                ShmResponseOutcome::OutsideSupport => Ok(WireEvalOutcome::OutsideSupport),
+                ShmResponseOutcome::NonFinite { detail } => {
+                    Ok(WireEvalOutcome::NonFiniteOutput { detail })
+                }
+                ShmResponseOutcome::DomainError { message } => {
+                    Err(WorkerError::DomainError(message))
+                }
+                ShmResponseOutcome::FatalError { message } => {
+                    Err(WorkerError::RemoteError(message))
+                }
+            };
+        }
+
         begin_binary_frame(&mut self.tx_buf, wire_op::REQ_LOG_DENSITY);
         push_f64_slice(&mut self.tx_buf, theta)?;
         let op = self.send_binary_and_recv()?;
@@ -878,11 +1149,63 @@ impl WorkerClient {
         decode_scalar_outcome(&mut cur)
     }
 
-    /// Evaluate `log_density` and gradient in the isolated worker process.
+    /// Evaluate `log_density` and gradient in the isolated worker process, writing the gradient
+    /// directly into `grad_out` with zero heap allocation on the SHM fast path.
     ///
     /// # Errors
     /// Returns [`WorkerError`] on IPC or evaluation error.
-    pub fn log_density_grad(
+    pub fn log_density_grad_into(
+        &mut self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<WireEvalOutcome<f64>, WorkerError> {
+        #[cfg(unix)]
+        if self.shm.as_ref().is_some_and(|r| {
+            theta.len() <= r.view().input_cap() && grad_out.len() <= r.view().output_cap()
+        }) {
+            return match self.shm_call(shm_op::LOG_DENSITY_GRAD, 0, 0, theta, Some(grad_out))? {
+                ShmResponseOutcome::Finite { lp, output_len } => {
+                    if output_len != grad_out.len() {
+                        return Err(WorkerError::RemoteError(format!(
+                            "SHM grad len mismatch: expected {}, got {output_len}",
+                            grad_out.len()
+                        )));
+                    }
+                    Ok(WireEvalOutcome::Finite(lp))
+                }
+                ShmResponseOutcome::OutsideSupport => Ok(WireEvalOutcome::OutsideSupport),
+                ShmResponseOutcome::NonFinite { detail } => {
+                    Ok(WireEvalOutcome::NonFiniteOutput { detail })
+                }
+                ShmResponseOutcome::DomainError { message } => {
+                    Err(WorkerError::DomainError(message))
+                }
+                ShmResponseOutcome::FatalError { message } => {
+                    Err(WorkerError::RemoteError(message))
+                }
+            };
+        }
+
+        match self.log_density_grad_pipe(theta)? {
+            WireEvalOutcome::Finite((lp, grad)) => {
+                if grad.len() != grad_out.len() {
+                    return Err(WorkerError::RemoteError(format!(
+                        "pipe grad len mismatch: expected {}, got {}",
+                        grad_out.len(),
+                        grad.len()
+                    )));
+                }
+                grad_out.copy_from_slice(&grad);
+                Ok(WireEvalOutcome::Finite(lp))
+            }
+            WireEvalOutcome::OutsideSupport => Ok(WireEvalOutcome::OutsideSupport),
+            WireEvalOutcome::NonFiniteOutput { detail } => {
+                Ok(WireEvalOutcome::NonFiniteOutput { detail })
+            }
+        }
+    }
+
+    fn log_density_grad_pipe(
         &mut self,
         theta: &[f64],
     ) -> Result<WireEvalOutcome<(f64, Vec<f64>)>, WorkerError> {
@@ -896,6 +1219,31 @@ impl WorkerClient {
         }
         let mut cur = BinaryCursor::new(&self.rx_buf[1..]);
         decode_vec_outcome(&mut cur)
+    }
+
+    /// Evaluate `log_density` and gradient in the isolated worker process.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError`] on IPC or evaluation error.
+    pub fn log_density_grad(
+        &mut self,
+        theta: &[f64],
+    ) -> Result<WireEvalOutcome<(f64, Vec<f64>)>, WorkerError> {
+        #[cfg(unix)]
+        if self.shm.as_ref().is_some_and(|r| {
+            theta.len() <= r.view().input_cap() && self.ack.unc_dim <= r.view().output_cap()
+        }) {
+            let mut grad = vec![0.0_f64; self.ack.unc_dim];
+            return match self.log_density_grad_into(theta, &mut grad)? {
+                WireEvalOutcome::Finite(lp) => Ok(WireEvalOutcome::Finite((lp, grad))),
+                WireEvalOutcome::OutsideSupport => Ok(WireEvalOutcome::OutsideSupport),
+                WireEvalOutcome::NonFiniteOutput { detail } => {
+                    Ok(WireEvalOutcome::NonFiniteOutput { detail })
+                }
+            };
+        }
+
+        self.log_density_grad_pipe(theta)
     }
 
     /// Evaluate `log_density`, gradient, and Hessian in the isolated worker process.
@@ -984,11 +1332,67 @@ impl WorkerClient {
         Ok(outs)
     }
 
-    /// Evaluate `bs_param_constrain` in the isolated worker process.
+    /// Evaluate `bs_param_constrain` directly into `out`, using the SHM fast path when it fits.
     ///
     /// # Errors
-    /// Returns [`WorkerError`] on IPC or evaluation error.
-    pub fn constrain(
+    /// Returns [`WorkerError`] on IPC, dimension mismatch, or evaluation error.
+    pub fn constrain_into(
+        &mut self,
+        theta_unc: &[f64],
+        include_tp: bool,
+        include_gq: bool,
+        gq_seed: Option<u32>,
+        out: &mut [f64],
+    ) -> Result<(), WorkerError> {
+        #[cfg(unix)]
+        if self.shm.as_ref().is_some_and(|r| {
+            theta_unc.len() <= r.view().input_cap() && out.len() <= r.view().output_cap()
+        }) {
+            let flags = u32::from(include_tp)
+                | (u32::from(include_gq) << 1)
+                | (u32::from(gq_seed.is_some()) << 2);
+            return match self.shm_call(
+                shm_op::CONSTRAIN,
+                flags,
+                gq_seed.unwrap_or(0),
+                theta_unc,
+                Some(out),
+            )? {
+                ShmResponseOutcome::Finite { output_len, .. } => {
+                    if output_len != out.len() {
+                        return Err(WorkerError::RemoteError(format!(
+                            "SHM constrain len mismatch: expected {}, got {output_len}",
+                            out.len()
+                        )));
+                    }
+                    Ok(())
+                }
+                ShmResponseOutcome::DomainError { message } => {
+                    Err(WorkerError::DomainError(message))
+                }
+                ShmResponseOutcome::FatalError { message }
+                | ShmResponseOutcome::NonFinite { detail: message } => {
+                    Err(WorkerError::RemoteError(message))
+                }
+                ShmResponseOutcome::OutsideSupport => Err(WorkerError::RemoteError(
+                    "unexpected OutsideSupport for Constrain".to_owned(),
+                )),
+            };
+        }
+
+        let vals = self.constrain_pipe(theta_unc, include_tp, include_gq, gq_seed)?;
+        if vals.len() != out.len() {
+            return Err(WorkerError::RemoteError(format!(
+                "constrain len mismatch: expected {}, got {}",
+                out.len(),
+                vals.len()
+            )));
+        }
+        out.copy_from_slice(&vals);
+        Ok(())
+    }
+
+    fn constrain_pipe(
         &mut self,
         theta_unc: &[f64],
         include_tp: bool,
@@ -1012,6 +1416,137 @@ impl WorkerClient {
         cur.read_f64_vec()
     }
 
+    /// Evaluate `bs_param_constrain` in the isolated worker process.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError`] on IPC or evaluation error.
+    pub fn constrain(
+        &mut self,
+        theta_unc: &[f64],
+        include_tp: bool,
+        include_gq: bool,
+        gq_seed: Option<u32>,
+    ) -> Result<Vec<f64>, WorkerError> {
+        #[cfg(unix)]
+        if !include_tp
+            && !include_gq
+            && self.shm.as_ref().is_some_and(|r| {
+                theta_unc.len() <= r.view().input_cap()
+                    && self.ack.constrained_dim <= r.view().output_cap()
+            })
+        {
+            let mut out = vec![0.0_f64; self.ack.constrained_dim];
+            self.constrain_into(theta_unc, false, false, None, &mut out)?;
+            return Ok(out);
+        }
+
+        self.constrain_pipe(theta_unc, include_tp, include_gq, gq_seed)
+    }
+
+    /// Evaluate a batch of `n_draws` packed unconstrained draws in a single `REQ_CONSTRAIN_BATCH`
+    /// IPC round-trip, optionally fusing `log_density` evaluation and deterministic `gq_seed`s.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError`] on IPC, argument mismatch, or evaluation error.
+    #[allow(clippy::similar_names)]
+    pub fn constrain_batch(
+        &mut self,
+        theta_unc_flat: &[f64],
+        n_draws: usize,
+        include_tp: bool,
+        include_gq: bool,
+        include_lp: bool,
+        gq_seeds: BatchGqSeeds<'_>,
+    ) -> Result<ConstrainBatchOutput, WorkerError> {
+        let n_u32 = u32::try_from(n_draws)
+            .map_err(|_| WorkerError::RemoteError("n_draws exceeds u32::MAX".to_owned()))?;
+        let has_per_draw_seeds = match (include_gq, gq_seeds) {
+            (false, BatchGqSeeds::None) | (true, BatchGqSeeds::Stream(_)) => false,
+            (false, _) => {
+                return Err(WorkerError::RemoteError(
+                    "gq_seeds provided while include_gq == false".to_owned(),
+                ));
+            }
+            (true, BatchGqSeeds::None) => {
+                return Err(WorkerError::RemoteError(
+                    "include_gq == true requires gq_seeds".to_owned(),
+                ));
+            }
+            (true, BatchGqSeeds::PerDraw(seeds)) => {
+                if seeds.len() != n_draws {
+                    return Err(WorkerError::RemoteError(format!(
+                        "gq_seeds len {} != n_draws {n_draws}",
+                        seeds.len()
+                    )));
+                }
+                true
+            }
+        };
+
+        let flags = u8::from(include_tp)
+            | (u8::from(include_gq) << 1)
+            | (u8::from(include_lp) << 2)
+            | (u8::from(has_per_draw_seeds) << 3);
+        begin_binary_frame(&mut self.tx_buf, wire_op::REQ_CONSTRAIN_BATCH);
+        self.tx_buf.push(flags);
+        self.tx_buf.extend_from_slice(&n_u32.to_le_bytes());
+        push_f64_slice(&mut self.tx_buf, theta_unc_flat)?;
+        match gq_seeds {
+            BatchGqSeeds::None => {}
+            BatchGqSeeds::PerDraw(seeds) => {
+                self.tx_buf.reserve(seeds.len().saturating_mul(4));
+                for &s in seeds {
+                    self.tx_buf.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            BatchGqSeeds::Stream(seed) => {
+                self.tx_buf.extend_from_slice(&seed.to_le_bytes());
+            }
+        }
+
+        let op = self.send_binary_and_recv()?;
+        if op != wire_op::RESP_CONSTRAIN_BATCH {
+            return Err(WorkerError::RemoteError(format!(
+                "unexpected binary opcode {op} for ConstrainBatch"
+            )));
+        }
+        let mut cur = BinaryCursor::new(&self.rx_buf[1..]);
+        let out_dim = usize::try_from(cur.read_u32()?)
+            .map_err(|_| WorkerError::RemoteError("constrain_batch out_dim overflow".to_owned()))?;
+        let resp_draws = usize::try_from(cur.read_u32()?).map_err(|_| {
+            WorkerError::RemoteError("constrain_batch resp_draws overflow".to_owned())
+        })?;
+        if resp_draws != n_draws {
+            return Err(WorkerError::RemoteError(format!(
+                "constrain_batch resp_draws {resp_draws} != expected {n_draws}"
+            )));
+        }
+        let constrained_flat = cur.read_f64_vec()?;
+        let expected_flat = n_draws
+            .checked_mul(out_dim)
+            .ok_or_else(|| WorkerError::RemoteError("n_draws * out_dim overflow".to_owned()))?;
+        if constrained_flat.len() != expected_flat {
+            return Err(WorkerError::RemoteError(format!(
+                "constrain_batch constrained_flat len {} != expected {expected_flat}",
+                constrained_flat.len()
+            )));
+        }
+        let log_densities = if include_lp {
+            let mut lps = Vec::with_capacity(n_draws);
+            for _ in 0..n_draws {
+                lps.push(decode_scalar_outcome(&mut cur)?);
+            }
+            Some(lps)
+        } else {
+            None
+        };
+        Ok(ConstrainBatchOutput {
+            out_dim,
+            constrained_flat,
+            log_densities,
+        })
+    }
+
     /// Evaluate `bs_param_unconstrain` in the isolated worker process.
     ///
     /// # Errors
@@ -1030,6 +1565,16 @@ impl WorkerClient {
     }
 
     fn terminate_child(&mut self) {
+        #[cfg(unix)]
+        if self.shm.is_some() {
+            let _ = self.shm_call(shm_op::SHUTDOWN, 0, 0, &[], None);
+            if let Some(region) = self.shm.take() {
+                region.view().mark_closed();
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            return;
+        }
         begin_binary_frame(&mut self.tx_buf, wire_op::REQ_SHUTDOWN);
         let _ = self.send_binary_and_recv();
         let _ = self.child.kill();

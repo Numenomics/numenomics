@@ -15,6 +15,7 @@
 pub mod abi;
 pub mod oracle;
 pub mod sha256;
+pub mod shm;
 pub mod worker;
 
 pub use abi::{
@@ -27,6 +28,7 @@ pub use oracle::{
     model_construction_seed_from_root,
 };
 pub use worker::{
-    StanPoolConfig, WORKER_BIN_ENV_VAR, WORKER_PROTOCOL_VERSION, WorkerClient, WorkerError,
-    WorkerHandshakeRequest, WorkerHandshakeResponse, discover_worker_binary, verify_handshake,
+    BatchGqSeeds, ConstrainBatchOutput, StanPoolConfig, WORKER_BIN_ENV_VAR,
+    WORKER_PROTOCOL_VERSION, WorkerClient, WorkerError, WorkerHandshakeRequest,
+    WorkerHandshakeResponse, discover_worker_binary, verify_handshake,
 };

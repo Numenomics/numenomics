@@ -6,6 +6,11 @@ use std::path::Path;
 
 use numenomics_stan::abi::{BridgeStanError, BridgeStanLibrary, BridgeStanModel};
 use numenomics_stan::sha256::sha256_file_hex;
+#[cfg(unix)]
+use numenomics_stan::shm::{
+    DEFAULT_SPIN_ITERS, SHM_WAKE_BYTE, ShmLayout, ShmPublishPayload, ShmSlotDims, SlotWake, shm_op,
+    shm_status, unix::UnixShmRegion,
+};
 use numenomics_stan::worker::{
     BinaryCursor, WORKER_PROTOCOL_VERSION, WorkerError, WorkerHandshakeRequest,
     WorkerHandshakeResponse, WorkerRequest, WorkerResponse, begin_binary_frame,
@@ -25,6 +30,8 @@ struct WorkerScratch {
     grad: Vec<f64>,
     hess: Vec<f64>,
     out: Vec<f64>,
+    lps: Vec<f64>,
+    seeds: Vec<u32>,
 }
 
 impl WorkerScratch {
@@ -35,6 +42,8 @@ impl WorkerScratch {
             grad: vec![0.0_f64; dim],
             hess: Vec::new(),
             out: Vec::with_capacity(dim),
+            lps: Vec::new(),
+            seeds: Vec::new(),
         }
     }
 }
@@ -163,13 +172,20 @@ fn claim_protocol_stdout() -> io::Result<std::fs::File> {
     Ok(unsafe { std::fs::File::from_raw_fd(proto_fd) })
 }
 
-#[allow(clippy::too_many_lines)]
+enum DispatchAction {
+    Continue,
+    Exit,
+    #[cfg(unix)]
+    AttachShm(UnixShmRegion),
+}
+
+#[allow(clippy::too_many_lines, clippy::similar_names)]
 fn dispatch_binary_request(
     active: &ActiveModel,
     scratch: &mut WorkerScratch,
     payload: &[u8],
     tx_buf: &mut Vec<u8>,
-) -> Result<bool, WorkerError> {
+) -> Result<DispatchAction, WorkerError> {
     let dim = active.model.unc_dim();
     let mut cur = BinaryCursor::new(payload);
     let op = cur.read_u8()?;
@@ -177,7 +193,40 @@ fn dispatch_binary_request(
     match op {
         wire_op::REQ_SHUTDOWN => {
             begin_binary_frame(tx_buf, wire_op::RESP_SHUTDOWN_ACK);
-            return Ok(true);
+            return Ok(DispatchAction::Exit);
+        }
+        wire_op::REQ_ATTACH_SHM => {
+            let path_str = cur.read_string()?;
+            let total_bytes = usize::try_from(cur.read_u32()?)
+                .map_err(|_| WorkerError::RemoteError("SHM total_bytes overflow".to_owned()))?;
+            let input_cap = usize::try_from(cur.read_u32()?)
+                .map_err(|_| WorkerError::RemoteError("SHM input_cap overflow".to_owned()))?;
+            let output_cap = usize::try_from(cur.read_u32()?)
+                .map_err(|_| WorkerError::RemoteError("SHM output_cap overflow".to_owned()))?;
+            #[cfg(unix)]
+            {
+                let dims = ShmSlotDims {
+                    unc_dim: active.model.unc_dim(),
+                    constrained_dim: active.model.constrained_dim(),
+                };
+                if let Some(layout) = ShmLayout::compute(input_cap, output_cap)
+                    && layout.total_bytes == total_bytes
+                    && let Ok(region) =
+                        UnixShmRegion::attach_worker(Path::new(&path_str), layout, dims)
+                {
+                    begin_binary_frame(tx_buf, wire_op::RESP_ATTACH_SHM);
+                    tx_buf.push(1);
+                    return Ok(DispatchAction::AttachShm(region));
+                }
+                begin_binary_frame(tx_buf, wire_op::RESP_ATTACH_SHM);
+                tx_buf.push(0);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (path_str, total_bytes, input_cap, output_cap);
+                begin_binary_frame(tx_buf, wire_op::RESP_ATTACH_SHM);
+                tx_buf.push(0);
+            }
         }
         wire_op::REQ_LOG_DENSITY => {
             cur.read_f64_into(&mut scratch.theta)?;
@@ -307,7 +356,7 @@ fn dispatch_binary_request(
                     scratch.theta.len()
                 );
                 encode_protocol_error(tx_buf, &msg)?;
-                return Ok(false);
+                return Ok(DispatchAction::Continue);
             }
             begin_binary_frame(tx_buf, wire_op::RESP_LOG_DENSITY_BATCH);
             tx_buf.extend_from_slice(&n_states_u32.to_le_bytes());
@@ -321,7 +370,7 @@ fn dispatch_binary_request(
                     Ok(lp) => encode_scalar_lp_outcome(tx_buf, lp)?,
                     Err(e) => {
                         encode_eval_error(tx_buf, e)?;
-                        return Ok(false);
+                        return Ok(DispatchAction::Continue);
                     }
                 }
             }
@@ -334,24 +383,18 @@ fn dispatch_binary_request(
             let gq_seed = ((flags & 4) != 0).then_some(gq_seed_raw);
             cur.read_f64_into(&mut scratch.theta)?;
 
-            let out_len = match active.model.param_num(include_tp, include_gq) {
-                Ok(n) => n,
-                Err(e) => {
-                    encode_eval_error(tx_buf, e)?;
-                    return Ok(false);
-                }
-            };
+            let out_len = active.model.param_num_cached(include_tp, include_gq);
             scratch.out.resize(out_len, 0.0);
             let mut rng = if include_gq {
                 let Some(seed) = gq_seed else {
                     encode_protocol_error(tx_buf, "include_gq == true requires gq_seed")?;
-                    return Ok(false);
+                    return Ok(DispatchAction::Continue);
                 };
                 match active.model.new_rng(seed) {
                     Ok(r) => Some(r),
                     Err(e) => {
                         encode_eval_error(tx_buf, e)?;
-                        return Ok(false);
+                        return Ok(DispatchAction::Continue);
                     }
                 }
             } else {
@@ -369,6 +412,115 @@ fn dispatch_binary_request(
                     push_f64_slice(tx_buf, &scratch.out)?;
                 }
                 Err(e) => encode_eval_error(tx_buf, e)?,
+            }
+        }
+        wire_op::REQ_CONSTRAIN_BATCH => {
+            let flags = cur.read_u8()?;
+            let n_draws_u32 = cur.read_u32()?;
+            let n_draws = usize::try_from(n_draws_u32).map_err(|_| {
+                WorkerError::RemoteError("constrain_batch n_draws overflow".to_owned())
+            })?;
+            let include_tp = (flags & 1) != 0;
+            let include_gq = (flags & 2) != 0;
+            let include_lp = (flags & 4) != 0;
+            let has_per_draw_seeds = (flags & 8) != 0;
+
+            cur.read_f64_into(&mut scratch.theta)?;
+            let expected_in = n_draws.checked_mul(dim).ok_or_else(|| {
+                WorkerError::RemoteError("constrain_batch n_draws * dim overflow".to_owned())
+            })?;
+            if scratch.theta.len() != expected_in {
+                let msg = format!(
+                    "constrain_batch theta_unc_flat len {} != n_draws ({n_draws}) * dim ({dim})",
+                    scratch.theta.len()
+                );
+                encode_protocol_error(tx_buf, &msg)?;
+                return Ok(DispatchAction::Continue);
+            }
+
+            scratch.seeds.clear();
+            let mut stream_rng = None;
+            if include_gq {
+                if has_per_draw_seeds {
+                    scratch.seeds.reserve(n_draws);
+                    for _ in 0..n_draws {
+                        scratch.seeds.push(cur.read_u32()?);
+                    }
+                } else {
+                    let seed = cur.read_u32()?;
+                    match active.model.new_rng(seed) {
+                        Ok(r) => stream_rng = Some(r),
+                        Err(e) => {
+                            encode_eval_error(tx_buf, e)?;
+                            return Ok(DispatchAction::Continue);
+                        }
+                    }
+                }
+            }
+
+            let out_dim = active.model.param_num_cached(include_tp, include_gq);
+            let out_dim_u32 = u32::try_from(out_dim).map_err(|_| {
+                WorkerError::RemoteError("constrain_batch out_dim exceeds u32::MAX".to_owned())
+            })?;
+            let total_out = n_draws.checked_mul(out_dim).ok_or_else(|| {
+                WorkerError::RemoteError("constrain_batch n_draws * out_dim overflow".to_owned())
+            })?;
+            scratch.out.resize(total_out, 0.0);
+            if include_lp {
+                scratch.lps.clear();
+                scratch.lps.reserve(n_draws);
+            }
+
+            for i in 0..n_draws {
+                let in_slice = &scratch.theta[i * dim..(i + 1) * dim];
+                let out_slice = &mut scratch.out[i * out_dim..(i + 1) * out_dim];
+
+                let constrain_res = if include_gq && has_per_draw_seeds {
+                    match active.model.new_rng(scratch.seeds[i]) {
+                        Ok(mut draw_rng) => active.model.param_constrain(
+                            in_slice,
+                            include_tp,
+                            true,
+                            Some(&mut draw_rng),
+                            out_slice,
+                        ),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    active.model.param_constrain(
+                        in_slice,
+                        include_tp,
+                        include_gq,
+                        stream_rng.as_mut(),
+                        out_slice,
+                    )
+                };
+                if let Err(e) = constrain_res {
+                    encode_eval_error(tx_buf, e)?;
+                    return Ok(DispatchAction::Continue);
+                }
+                if include_lp {
+                    match active
+                        .model
+                        .log_density(in_slice, active.propto, active.jacobian)
+                    {
+                        Ok(lp) => scratch.lps.push(lp),
+                        Err(e) => {
+                            encode_eval_error(tx_buf, e)?;
+                            return Ok(DispatchAction::Continue);
+                        }
+                    }
+                }
+            }
+
+            begin_binary_frame(tx_buf, wire_op::RESP_CONSTRAIN_BATCH);
+            tx_buf.extend_from_slice(&out_dim_u32.to_le_bytes());
+            tx_buf.extend_from_slice(&n_draws_u32.to_le_bytes());
+            push_f64_slice(tx_buf, &scratch.out)?;
+            if include_lp {
+                for &lp in &scratch.lps {
+                    encode_scalar_lp_outcome(tx_buf, lp)?;
+                }
             }
         }
         wire_op::REQ_UNCONSTRAIN => {
@@ -390,9 +542,340 @@ fn dispatch_binary_request(
         }
     }
 
-    Ok(false)
+    Ok(DispatchAction::Continue)
 }
 
+#[cfg(unix)]
+struct WorkerPipeWake<'a, R: BufRead, W: Write> {
+    reader: &'a mut R,
+    writer: &'a mut BufWriter<W>,
+}
+
+#[cfg(unix)]
+impl<R: BufRead, W: Write> SlotWake for WorkerPipeWake<'_, R, W> {
+    fn wake_peer(&mut self) -> Result<(), WorkerError> {
+        self.writer.write_all(&[SHM_WAKE_BYTE])?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn wait_for_wake(&mut self) -> Result<bool, WorkerError> {
+        let mut byte = [0_u8; 1];
+        loop {
+            match self.reader.read(&mut byte) {
+                Ok(0) => return Ok(false),
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(WorkerError::Io(e)),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn run_shm_loop<R: BufRead, W: Write>(
+    region: &UnixShmRegion,
+    active: &ActiveModel,
+    scratch: &mut WorkerScratch,
+    reader: &mut R,
+    writer: &mut BufWriter<W>,
+    rx_buf: &mut Vec<u8>,
+    tx_buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut view = region.view();
+    let dim = active.model.unc_dim();
+
+    loop {
+        let req = {
+            let mut wake = WorkerPipeWake { reader, writer };
+            match view.worker_acquire_request(DEFAULT_SPIN_ITERS, &mut wake) {
+                Ok(Some(r)) => r,
+                Err(WorkerError::Io(e)) => return Err(e),
+                Ok(None) | Err(_) => break,
+            }
+        };
+
+        match req.op {
+            shm_op::SHUTDOWN => {
+                let mut wake = WorkerPipeWake { reader, writer };
+                let _ = view.worker_publish_response(
+                    req.seq,
+                    ShmPublishPayload {
+                        status: shm_status::FINITE,
+                        lp: 0.0,
+                        output_len: 0,
+                        err_msg: None,
+                    },
+                    true,
+                    &mut wake,
+                );
+                break;
+            }
+            shm_op::LOG_DENSITY => {
+                let (status, lp, err_msg) = if req.input_len == dim {
+                    // SAFETY: Worker holds exclusive ownership in `PROCESSING`, and
+                    // `req.input_len <= view.input_cap()` was validated by `worker_acquire_request`.
+                    let (inp, _) = unsafe { view.worker_payload_slices(req.input_len, 0) };
+                    match active
+                        .model
+                        .log_density(inp, active.propto, active.jacobian)
+                    {
+                        Ok(lp) if lp.is_finite() => (shm_status::FINITE, lp, None),
+                        Ok(lp) if lp == f64::NEG_INFINITY => {
+                            (shm_status::OUTSIDE_SUPPORT, lp, None)
+                        }
+                        Ok(lp) => (
+                            shm_status::NON_FINITE,
+                            lp,
+                            Some(format!("log_density returned non-finite value {lp}")),
+                        ),
+                        Err(BridgeStanError::EvaluationFailed(m)) => {
+                            (shm_status::DOMAIN_ERROR, 0.0, Some(m))
+                        }
+                        Err(e) => (shm_status::FATAL_ERROR, 0.0, Some(e.to_string())),
+                    }
+                } else {
+                    (
+                        shm_status::FATAL_ERROR,
+                        0.0,
+                        Some(format!("theta_unc len {} != unc_dim {dim}", req.input_len)),
+                    )
+                };
+                let mut wake = WorkerPipeWake { reader, writer };
+                if let Err(WorkerError::Io(e)) = view.worker_publish_response(
+                    req.seq,
+                    ShmPublishPayload {
+                        status,
+                        lp,
+                        output_len: 0,
+                        err_msg: err_msg.as_deref(),
+                    },
+                    true,
+                    &mut wake,
+                ) {
+                    return Err(e);
+                }
+            }
+            shm_op::LOG_DENSITY_GRAD => {
+                let (status, lp, output_len, err_msg) =
+                    if req.input_len != dim || dim > view.output_cap() {
+                        (
+                            shm_status::FATAL_ERROR,
+                            0.0,
+                            0,
+                            Some(format!(
+                                "SHM log_density_grad dim mismatch: input={} unc_dim={dim} cap={}",
+                                req.input_len,
+                                view.output_cap()
+                            )),
+                        )
+                    } else {
+                        // SAFETY: Worker holds exclusive ownership in `PROCESSING`,
+                        // `req.input_len == dim <= input_cap`, and `dim <= output_cap`.
+                        let (inp, out) = unsafe { view.worker_payload_slices(dim, dim) };
+                        match active.model.log_density_gradient(
+                            inp,
+                            active.propto,
+                            active.jacobian,
+                            out,
+                        ) {
+                            Ok(lp) if lp.is_finite() => {
+                                if all_finite(out) {
+                                    (shm_status::FINITE, lp, dim, None)
+                                } else {
+                                    (
+                                        shm_status::NON_FINITE,
+                                        lp,
+                                        0,
+                                        Some("gradient contains non-finite values".to_owned()),
+                                    )
+                                }
+                            }
+                            Ok(lp) if lp == f64::NEG_INFINITY => {
+                                (shm_status::OUTSIDE_SUPPORT, lp, 0, None)
+                            }
+                            Ok(lp) => (
+                                shm_status::NON_FINITE,
+                                lp,
+                                0,
+                                Some(format!("log_density returned non-finite value {lp}")),
+                            ),
+                            Err(BridgeStanError::EvaluationFailed(m)) => {
+                                (shm_status::DOMAIN_ERROR, 0.0, 0, Some(m))
+                            }
+                            Err(e) => (shm_status::FATAL_ERROR, 0.0, 0, Some(e.to_string())),
+                        }
+                    };
+                let mut wake = WorkerPipeWake { reader, writer };
+                if let Err(WorkerError::Io(e)) = view.worker_publish_response(
+                    req.seq,
+                    ShmPublishPayload {
+                        status,
+                        lp,
+                        output_len,
+                        err_msg: err_msg.as_deref(),
+                    },
+                    true,
+                    &mut wake,
+                ) {
+                    return Err(e);
+                }
+            }
+            shm_op::CONSTRAIN => {
+                let include_tp = (req.flags & 1) != 0;
+                let include_gq = (req.flags & 2) != 0;
+                let gq_seed = ((req.flags & 4) != 0).then_some(req.seed);
+                let out_dim = active.model.param_num_cached(include_tp, include_gq);
+
+                let (status, output_len, err_msg) = if req.input_len != dim
+                    || out_dim > view.output_cap()
+                {
+                    (
+                        shm_status::FATAL_ERROR,
+                        0,
+                        Some(format!(
+                            "SHM constrain dim mismatch: in={} unc={dim} out={out_dim} cap={}",
+                            req.input_len,
+                            view.output_cap()
+                        )),
+                    )
+                } else if include_gq && gq_seed.is_none() {
+                    (
+                        shm_status::FATAL_ERROR,
+                        0,
+                        Some("include_gq == true requires gq_seed".to_owned()),
+                    )
+                } else {
+                    let rng_res = if let Some(seed) = gq_seed.filter(|_| include_gq) {
+                        active.model.new_rng(seed).map(Some)
+                    } else {
+                        Ok(None)
+                    };
+                    match rng_res {
+                        Err(BridgeStanError::EvaluationFailed(m)) => {
+                            (shm_status::DOMAIN_ERROR, 0, Some(m))
+                        }
+                        Err(e) => (shm_status::FATAL_ERROR, 0, Some(e.to_string())),
+                        Ok(mut rng) => {
+                            // SAFETY: Worker holds exclusive ownership in `PROCESSING`,
+                            // `req.input_len == dim <= input_cap`, and `out_dim <= output_cap`.
+                            let (inp, out) = unsafe { view.worker_payload_slices(dim, out_dim) };
+                            match active.model.param_constrain(
+                                inp,
+                                include_tp,
+                                include_gq,
+                                rng.as_mut(),
+                                out,
+                            ) {
+                                Ok(()) => (shm_status::FINITE, out_dim, None),
+                                Err(BridgeStanError::EvaluationFailed(m)) => {
+                                    (shm_status::DOMAIN_ERROR, 0, Some(m))
+                                }
+                                Err(e) => (shm_status::FATAL_ERROR, 0, Some(e.to_string())),
+                            }
+                        }
+                    }
+                };
+                let mut wake = WorkerPipeWake { reader, writer };
+                if let Err(WorkerError::Io(e)) = view.worker_publish_response(
+                    req.seq,
+                    ShmPublishPayload {
+                        status,
+                        lp: 0.0,
+                        output_len,
+                        err_msg: err_msg.as_deref(),
+                    },
+                    true,
+                    &mut wake,
+                ) {
+                    return Err(e);
+                }
+            }
+            shm_op::PIPE_FRAME => {
+                match read_binary_frame(reader, rx_buf) {
+                    Ok(true) => {}
+                    Ok(false) | Err(WorkerError::UnexpectedEof) => {
+                        view.mark_closed();
+                        break;
+                    }
+                    Err(WorkerError::Io(e)) => {
+                        view.mark_closed();
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        let _ = encode_protocol_error(tx_buf, &e.to_string());
+                        view.mark_closed();
+                        let _ = finish_and_write_binary_frame(writer, tx_buf);
+                        break;
+                    }
+                }
+
+                let action = match dispatch_binary_request(active, scratch, rx_buf, tx_buf) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = encode_protocol_error(tx_buf, &e.to_string());
+                        DispatchAction::Continue
+                    }
+                };
+
+                let should_exit = matches!(action, DispatchAction::Exit);
+                if should_exit {
+                    view.mark_closed();
+                } else {
+                    // Publish RESP_READY BEFORE flushing stdout so parent observes RESP_READY
+                    // immediately upon finishing `read_binary_frame`.
+                    let mut wake = WorkerPipeWake { reader, writer };
+                    let _ = view.worker_publish_response(
+                        req.seq,
+                        ShmPublishPayload {
+                            status: shm_status::FINITE,
+                            lp: 0.0,
+                            output_len: 0,
+                            err_msg: None,
+                        },
+                        false,
+                        &mut wake,
+                    );
+                }
+
+                match finish_and_write_binary_frame(writer, tx_buf) {
+                    Ok(()) => {}
+                    Err(WorkerError::Io(e)) => return Err(e),
+                    Err(e) => {
+                        let msg: String = e.to_string().chars().take(1024).collect();
+                        if encode_protocol_error(tx_buf, &msg).is_err()
+                            || finish_and_write_binary_frame(writer, tx_buf).is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                if should_exit {
+                    break;
+                }
+            }
+            other => {
+                let mut wake = WorkerPipeWake { reader, writer };
+                let _ = view.worker_publish_response(
+                    req.seq,
+                    ShmPublishPayload {
+                        status: shm_status::FATAL_ERROR,
+                        lp: 0.0,
+                        output_len: 0,
+                        err_msg: Some(&format!("unknown SHM op {other}")),
+                    },
+                    true,
+                    &mut wake,
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 fn main() -> io::Result<()> {
     #[cfg(unix)]
     let proto_out = claim_protocol_stdout()?;
@@ -455,7 +938,7 @@ fn main() -> io::Result<()> {
         }
     };
 
-    // 2. Compact binary framed hot-path evaluation loop.
+    // 2. Compact binary framed hot-path evaluation loop (upgrades to SHM on REQ_ATTACH_SHM).
     let mut scratch = WorkerScratch::new(active.model.unc_dim());
     let mut rx_buf = Vec::with_capacity(256);
     let mut tx_buf = Vec::with_capacity(256);
@@ -472,12 +955,11 @@ fn main() -> io::Result<()> {
             }
         }
 
-        let should_exit = match dispatch_binary_request(&active, &mut scratch, &rx_buf, &mut tx_buf)
-        {
-            Ok(exit) => exit,
+        let action = match dispatch_binary_request(&active, &mut scratch, &rx_buf, &mut tx_buf) {
+            Ok(a) => a,
             Err(e) => {
                 let _ = encode_protocol_error(&mut tx_buf, &e.to_string());
-                false
+                DispatchAction::Continue
             }
         };
 
@@ -485,10 +967,6 @@ fn main() -> io::Result<()> {
             Ok(()) => {}
             Err(WorkerError::Io(e)) => return Err(e),
             Err(e) => {
-                // Non-I/O framing failure (e.g. response payload exceeded
-                // MAX_BINARY_FRAME_BYTES). Send a bounded protocol error frame so
-                // the parent does not hang waiting for a reply, or close the pipe
-                // if emitting the error frame itself fails.
                 let msg: String = e.to_string().chars().take(1024).collect();
                 if encode_protocol_error(&mut tx_buf, &msg).is_err()
                     || finish_and_write_binary_frame(&mut writer, &mut tx_buf).is_err()
@@ -497,8 +975,23 @@ fn main() -> io::Result<()> {
                 }
             }
         }
-        if should_exit {
-            break;
+
+        match action {
+            DispatchAction::Continue => {}
+            DispatchAction::Exit => break,
+            #[cfg(unix)]
+            DispatchAction::AttachShm(region) => {
+                run_shm_loop(
+                    &region,
+                    &active,
+                    &mut scratch,
+                    &mut reader,
+                    &mut writer,
+                    &mut rx_buf,
+                    &mut tx_buf,
+                )?;
+                break;
+            }
         }
     }
 
