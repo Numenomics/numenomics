@@ -463,6 +463,8 @@ pub(crate) struct PairedMetricAdapter {
     has_last: bool,
     pos_hist: Vec<Vec<f64>>,
     grad_hist: Vec<Vec<f64>>,
+    lp_hist: Vec<f64>,
+    lp_hist_synced: bool,
     hist_len: usize,
     hist_cursor: usize,
 }
@@ -477,6 +479,8 @@ impl PairedMetricAdapter {
             has_last: false,
             pos_hist: Vec::new(),
             grad_hist: Vec::new(),
+            lp_hist: Vec::new(),
+            lp_hist_synced: true,
             hist_len: 0,
             hist_cursor: 0,
         }
@@ -488,6 +492,7 @@ impl PairedMetricAdapter {
         self.n_distinct = 0;
         self.has_last = false;
         // Retain allocated history row buffers across expanding warmup windows.
+        self.lp_hist_synced = true;
         self.hist_len = 0;
         self.hist_cursor = 0;
     }
@@ -498,6 +503,14 @@ impl PairedMetricAdapter {
 
     pub(crate) fn grad_hist(&self) -> &[Vec<f64>] {
         &self.grad_hist[..self.hist_len]
+    }
+
+    pub(crate) fn lp_hist(&self) -> &[f64] {
+        if self.lp_hist_synced && self.lp_hist.len() >= self.hist_len {
+            &self.lp_hist[..self.hist_len]
+        } else {
+            &[]
+        }
     }
 
     /// Replace all samples by their images under `map`, a signed permutation of the coordinates.
@@ -523,8 +536,21 @@ impl PairedMetricAdapter {
     }
 
     /// Accumulate a paired `(z, grad)` sample strictly on non-divergent steps with all-finite
-    /// position and gradient vectors.
+    /// position and gradient vectors (marks `lp_hist` unsynced until the next [`Self::reset`]).
     pub(crate) fn push(&mut self, z: &[f64], grad: &[f64], divergent: bool) {
+        self.push_inner(z, grad, None, divergent);
+    }
+
+    /// Accumulate a paired `(z, grad, lp)` sample strictly on non-divergent steps with all-finite
+    /// position, gradient, and log-density values.
+    pub(crate) fn push_with_lp(&mut self, z: &[f64], grad: &[f64], lp: f64, divergent: bool) {
+        if !lp.is_finite() {
+            return;
+        }
+        self.push_inner(z, grad, Some(lp), divergent);
+    }
+
+    fn push_inner(&mut self, z: &[f64], grad: &[f64], lp: Option<f64>, divergent: bool) {
         if divergent || !all_finite(z) || !all_finite(grad) {
             return;
         }
@@ -551,11 +577,31 @@ impl PairedMetricAdapter {
                 self.pos_hist.push(z.to_vec());
                 self.grad_hist.push(grad.to_vec());
             }
+            if let Some(lp_val) = lp {
+                if self.lp_hist_synced {
+                    if self.hist_len < self.lp_hist.len() {
+                        self.lp_hist[self.hist_len] = lp_val;
+                    } else {
+                        self.lp_hist.push(lp_val);
+                    }
+                }
+            } else {
+                self.lp_hist_synced = false;
+            }
             self.hist_len += 1;
         } else {
             let idx = self.hist_cursor % LOW_RANK_MAX_HISTORY;
             self.pos_hist[idx].copy_from_slice(z);
             self.grad_hist[idx].copy_from_slice(grad);
+            if let Some(lp_val) = lp {
+                if self.lp_hist_synced && idx < self.lp_hist.len() {
+                    self.lp_hist[idx] = lp_val;
+                } else {
+                    self.lp_hist_synced = false;
+                }
+            } else {
+                self.lp_hist_synced = false;
+            }
             self.hist_cursor = self.hist_cursor.wrapping_add(1);
         }
     }
@@ -6740,7 +6786,7 @@ where
                 )?;
 
                 if step >= slow_start && step < slow_end {
-                    adapter.push(&theta, &grad, divergent);
+                    adapter.push_with_lp(&theta, &grad, lp, divergent);
                 }
                 if divergent && step >= late_warmup_start {
                     late_warmup_divergences += 1;
@@ -6868,7 +6914,7 @@ where
                 )?;
 
                 if step >= slow_start && step < slow_end {
-                    adapter.push(&theta, &grad, divergent);
+                    adapter.push_with_lp(&theta, &grad, lp, divergent);
                 }
                 if divergent && step >= late_warmup_start {
                     late_warmup_divergences += 1;
@@ -7687,10 +7733,12 @@ impl PooledChainState {
         self.reset_adapter_after_reparam();
     }
 
-    /// Reset dual averaging with a fresh `target_accept` and initial step size `new_eps`.
+    /// Reset dual averaging with a fresh `target_accept` and initial step size `new_eps`,
+    /// centering `mu = ln(eps)` smoothly so the next step does not suffer a 10x spike.
     pub fn reset_dual_averaging_for_target_accept(&mut self, new_eps: f64, target_accept: f64) {
         let clamped = new_eps.clamp(1e-7, 10.0);
         self.da = DualAveraging::new(clamped, target_accept);
+        self.da.soft_recenter(clamped);
         self.eps = clamped;
     }
 
@@ -7698,6 +7746,13 @@ impl PooledChainState {
     #[must_use]
     pub fn adapter_histories(&self) -> (&[Vec<f64>], &[Vec<f64>]) {
         (self.adapter.pos_hist(), self.adapter.grad_hist())
+    }
+
+    /// Borrow this chain's buffered log-density history corresponding 1-to-1 with
+    /// [`Self::adapter_histories`].
+    #[must_use]
+    pub fn adapter_lp_hist(&self) -> &[f64] {
+        self.adapter.lp_hist()
     }
 
     /// Clear this chain's metric adapter and window diagnostics after a warmup-only coordinate
@@ -7859,6 +7914,49 @@ pub fn init_pooled_chain<E: GradEvaluator>(
             message: "NUTS requires dim >= 1".to_owned(),
         });
     }
+    let identity_metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
+    init_pooled_chain_with_metric(
+        eval,
+        dim,
+        chain_id,
+        seed,
+        config,
+        init_candidates,
+        &identity_metric,
+    )
+}
+
+/// Initialize a single chain state for synchronized multi-chain pooled warmup using an
+/// explicit `initial_metric` during Hoffman–Gelman Algorithm 4 step-size search.
+///
+/// Evaluating `find_reasonable_step_size` directly under `initial_metric` prevents step-size
+/// collapse on steep/anisotropic targets where the identity metric mismatches coordinate scales.
+///
+/// # Errors
+/// Returns [`OracleError`] on invalid `config`, `dim == 0`, metric dimension mismatch, fatal
+/// evaluator error, or if no finite initial point can be found.
+pub fn init_pooled_chain_with_metric<E: GradEvaluator>(
+    eval: &mut E,
+    dim: usize,
+    chain_id: u32,
+    seed: u64,
+    config: &NutsConfig,
+    init_candidates: &[&[f64]],
+    initial_metric: &LowRankDiagMetric,
+) -> Result<PooledChainState, OracleError> {
+    if dim == 0 {
+        return Err(OracleError::DomainError {
+            message: "NUTS requires dim >= 1".to_owned(),
+        });
+    }
+    if initial_metric.dim() != dim {
+        return Err(OracleError::DomainError {
+            message: format!(
+                "initial_metric dim ({}) does not match target dim ({dim})",
+                initial_metric.dim()
+            ),
+        });
+    }
     validate_nuts_config(config)?;
 
     let mut init_rng = Substream::new(seed, PhaseDomain::Pilot, chain_id, 0);
@@ -7882,7 +7980,6 @@ pub fn init_pooled_chain<E: GradEvaluator>(
         None => initialize_chain(eval, dim, &mut init_rng)?,
     };
 
-    let identity_metric = LowRankDiagMetric::diagonal(&vec![1.0; dim]);
     let mut ws = NutsWorkspace::new(dim, config.max_tree_depth);
     let initial_eps = match config.initial_step_size {
         Some(eps) => eps.clamp(1e-7, 10.0),
@@ -7891,7 +7988,7 @@ pub fn init_pooled_chain<E: GradEvaluator>(
             &theta,
             lp,
             &grad,
-            &identity_metric,
+            initial_metric,
             config.integrator,
             &mut init_rng,
             &mut ws,
@@ -8072,7 +8169,9 @@ pub fn run_pooled_warmup_window_stats_until<
         }
 
         if step >= slow_start && step < slow_end {
-            state.adapter.push(&state.theta, &state.grad, divergent);
+            state
+                .adapter
+                .push_with_lp(&state.theta, &state.grad, state.lp, divergent);
         }
         if step >= late_warmup_start {
             eligible_transitions += 1;

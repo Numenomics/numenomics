@@ -25,7 +25,7 @@ use numenomics_algo::nuts::{
     LowRankDiagMetric, MAX_DENSE_SPD_DIM, MetricAdaptation, NutsConfig, PooledChainState,
     PooledWarmupStats, SymplecticIntegrator, adjust_step_size_after_metric_update,
     apply_chain_rescue, clamp_pooled_step_sizes_after_refresh, fit_fisher_diagonal_from_history,
-    healthy_geometric_mean_eps, init_pooled_chain, metric_scale_ratio,
+    healthy_geometric_mean_eps, init_pooled_chain_with_metric, metric_scale_ratio,
     pooled_fisher_diag_with_incumbent, run_pooled_production_until,
     run_pooled_warmup_window_stats_until,
 };
@@ -353,9 +353,9 @@ pub(crate) fn collect_pooled_histories(
 }
 
 /// Clamp relative scout initial scales around their geometric mean so `s_j / geo_mean(s)`
-/// stays inside `[1e-2, 1e2]` (strictly scale-equivariant under uniform coordinate rescaling).
+/// stays inside `[1e-4, 1e4]` (strictly scale-equivariant under uniform coordinate rescaling).
 #[allow(clippy::cast_precision_loss)]
-fn clamp_relative_scales(scales: &[f64]) -> Vec<f64> {
+pub(super) fn clamp_relative_scales(scales: &[f64]) -> Vec<f64> {
     let d = scales.len();
     if d == 0 {
         return Vec::new();
@@ -375,8 +375,8 @@ fn clamp_relative_scales(scales: &[f64]) -> Vec<f64> {
     if !geo_mean.is_finite() || geo_mean <= 0.0 {
         return vec![1.0; d];
     }
-    let lo = geo_mean * 1e-2;
-    let hi = geo_mean * 1e2;
+    let lo = geo_mean * 1e-4;
+    let hi = geo_mean * 1e4;
     scales
         .iter()
         .map(|&s| {
@@ -1516,10 +1516,13 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
     diag.kernel = Some(V06Kernel::AdaptiveWalnuts);
 
-    // If the scout saw more than one basin, weigh them before committing the chains to any. The
-    // scout's own scores compare single points and cannot settle which basin holds the mass, so
-    // those that it would drop take part as well.
-    let scouted: Vec<&DiscoveredBasin> = basins.iter().chain(pruned_basins).collect();
+    // If the scout saw more than one converged basin, weigh them before committing the chains to
+    // any. Unconverged pruned tail stalls are excluded so strictly unimodal heavy-tailed targets
+    // do not launch a multi-basin explorer tournament.
+    let scouted: Vec<&DiscoveredBasin> = basins
+        .iter()
+        .chain(pruned_basins.iter().filter(|b| b.converged))
+        .collect();
     let ln_copies = symmetry.map_or(0.0, CoordinateSymmetry::ln_order);
     let starts = if uncapped
         && scouted.len() >= 2
@@ -1564,10 +1567,11 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         None
     };
 
-    // Determine warmup transition budget per chain (slightly longer after multi-basin exploration
-    // so dense metric + all chains equilibrate cleanly inside the global basin).
+    // Determine warmup transition budget per chain. When `explore_basins` already produced
+    // equilibrated starts and a fitted metric (`starts.is_some()`), keep the standard warmup
+    // length rather than inflating to 768 transitions per chain.
     let n_warmup: usize = if uncapped {
-        if diag.n_basin_explorers > 0 {
+        if diag.n_basin_explorers > 0 && starts.is_none() {
             768
         } else {
             UNCAPPED_WARMUP_STEPS
@@ -1636,36 +1640,30 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         m
     } else if let Some(b0) = basins.first() {
         let clamped = clamp_relative_scales(&b0.diag_scale);
-        let diag_var: Vec<f64> = clamped.iter().map(|&s| s * s).collect();
-        LowRankDiagMetric::diagonal(&diag_var)
+        LowRankDiagMetric::from_diag_scales(&clamped)
     } else {
         LowRankDiagMetric::diagonal(&vec![1.0; d])
     };
 
     let init_results: Vec<Result<PooledChainState, String>> = {
         let t_ref = &*target;
+        let m_ref = &metric;
         let init_one = |k: usize| -> Result<PooledChainState, String> {
             let guard = BudgetedTarget::new(t_ref, budget, warm_stop, u64::MAX, warm_deadline);
             let mut eval = V06TargetEval::new(&guard, None, &[]);
             let cand: &[f64] = &init_starts[k];
             let fallback_zero = vec![0.0; d];
             let cands: [&[f64]; 2] = [cand, &fallback_zero];
-            let mut st = init_pooled_chain(
+            init_pooled_chain_with_metric(
                 &mut eval,
                 d,
                 k as u32,
                 mix(cfg.seed, 100, k as u64),
                 &base_cfg,
                 &cands,
+                m_ref,
             )
-            .map_err(|e| e.to_string())?;
-            // Unconditionally rescale initial `eps` to match the initial metric scale
-            // (including scales outside `[0.1, 10.0]` — Neon P1-2).
-            let scale = metric_scale_ratio(0.0, metric.log_det_inv_mass(), d);
-            if scale.is_finite() && scale > 0.0 {
-                st.soft_recenter_step_size((st.eps * scale).clamp(1e-7, 5.0));
-            }
-            Ok(st)
+            .map_err(|e| e.to_string())
         };
         if parallel {
             par_map(c, init_one)
@@ -2064,7 +2062,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 step_cursor,
                 probe_end,
                 stage2_start,
-                stage2_end,
+                probe_end,
                 stage2_start,
                 warm_seed,
                 &cfg2,
@@ -2084,31 +2082,190 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             {
                 symmetry_connected |= sym.has_copy_crossing(&states);
             }
-            let mut cand_metric = fit_v06_metric(
-                &states,
-                &metric,
-                cfg.allow_dense_metric,
-                cfg.max_dense_dim,
-                false,
-                None,
-                None,
-                plate_blocks,
-            );
-            if symmetry_connected
-                && cond_gaussian.is_none()
-                && funnels.is_empty()
-                && let Some(sym) = symmetry
-            {
-                cand_metric = symmetrize_metric(cand_metric, sym, cfg.allow_dense_metric);
-            }
-            let metric_stable = u32::from(
-                (!symmetry_connected || stage1_metric_symmetrized)
-                    && metric_is_stable(&metric, &cand_metric),
-            );
-            let eps_aligned = u32::from(eps_is_aligned(&states));
+            // At `d in 22..=100`, Stage 1 fits a Dense metric (`6*d <= 640`), whereas the short
+            // probe window (~128 pooled draws) has `< 6*d` samples and cannot fit Dense. Test
+            // out-of-sample stability directly in `metric`-whitened coordinates (`u = S^{-1} x`,
+            // `h = S^T g`), where a converged Dense metric satisfies `Cov(u) = Cov(h) = I_d`
+            // along every axis, adjacent pair, and Rademacher direction without needing `6*d`
+            // draws to re-invert a `d x d` covariance matrix.
+            let probe_samples: usize = states.iter().map(|s| s.adapter_histories().0.len()).sum();
+            let probe_below_dense_thresh = metric.has_dense() && probe_samples < (6 * d).max(64);
+            let geom_stable = if probe_below_dense_thresh {
+                let (probe_pos, probe_grad) = collect_pooled_histories(&states, 1024);
+                let n_p = probe_pos.len();
+                if n_p < 16 {
+                    false
+                } else {
+                    let mut u_list: Vec<Vec<f64>> = Vec::with_capacity(n_p);
+                    let mut h_list: Vec<Vec<f64>> = Vec::with_capacity(n_p);
+                    for (x, g) in probe_pos.iter().zip(&probe_grad) {
+                        let mut u = vec![0.0_f64; d];
+                        let mut h = vec![0.0_f64; d];
+                        metric.apply_sqrt_mass_transpose(x, &mut u);
+                        metric.apply_whiten_force(g, &mut h);
+                        u_list.push(u);
+                        h_list.push(h);
+                    }
+                    let ones = vec![1.0_f64; d];
+                    let w_diag = fit_fisher_diagonal_from_history(&u_list, &h_list, &ones);
+                    let log_det_w: f64 = w_diag
+                        .iter()
+                        .map(|&v| {
+                            if v > 0.0 && v.is_finite() {
+                                v.ln()
+                            } else {
+                                f64::NAN
+                            }
+                        })
+                        .sum();
+                    let scale = metric_scale_ratio(0.0, log_det_w, d);
+                    let diag_ok = scale.is_finite()
+                        && (0.80..=1.25).contains(&scale)
+                        && w_diag
+                            .iter()
+                            .all(|&v| v.is_finite() && v > 0.0 && v.ln().abs() <= 0.40);
+                    if !diag_ok {
+                        false
+                    } else if d < 2 {
+                        true
+                    } else {
+                        let n_f = n_p as f64;
+                        let shrink_w = n_f / (n_f + 5.0);
+                        let check_whitened_dir = |v: &[f64]| -> bool {
+                            let mut sum_u = 0.0_f64;
+                            let mut sum_h = 0.0_f64;
+                            for (u, h) in u_list.iter().zip(&h_list) {
+                                let pu: f64 = v.iter().zip(u).map(|(a, b)| a * b).sum();
+                                let ph: f64 = v.iter().zip(h).map(|(a, b)| a * b).sum();
+                                sum_u += pu;
+                                sum_h += ph;
+                            }
+                            let mean_u = sum_u / n_f;
+                            let mean_h = sum_h / n_f;
+                            let mut var_u = 0.0_f64;
+                            let mut var_h = 0.0_f64;
+                            for (u, h) in u_list.iter().zip(&h_list) {
+                                let du = v.iter().zip(u).map(|(a, b)| a * b).sum::<f64>() - mean_u;
+                                let dh = v.iter().zip(h).map(|(a, b)| a * b).sum::<f64>() - mean_h;
+                                var_u += du * du;
+                                var_h += dh * dh;
+                            }
+                            var_u /= (n_p - 1) as f64;
+                            var_h /= (n_p - 1) as f64;
+                            if !var_u.is_finite()
+                                || !var_h.is_finite()
+                                || var_u <= 1e-30
+                                || var_h <= 1e-30
+                            {
+                                return false;
+                            }
+                            let log_ratio = 0.5 * (var_u.ln() - var_h.ln()) * shrink_w;
+                            log_ratio.is_finite() && log_ratio.abs() <= 0.40
+                        };
+                        let inv_sqrt2 = core::f64::consts::FRAC_1_SQRT_2;
+                        let mut v = vec![0.0_f64; d];
+                        let mut dirs_ok = true;
+                        let step = (d / 16).max(1);
+                        'pairs: for i in (0..d - 1).step_by(step) {
+                            for sign in [1.0_f64, -1.0_f64] {
+                                v[i] = inv_sqrt2;
+                                v[i + 1] = sign * inv_sqrt2;
+                                let ok = check_whitened_dir(&v);
+                                v[i] = 0.0;
+                                v[i + 1] = 0.0;
+                                if !ok {
+                                    dirs_ok = false;
+                                    break 'pairs;
+                                }
+                            }
+                        }
+                        if dirs_ok {
+                            let inv_sqrt_d = (d as f64).sqrt().recip();
+                            for pat in 0..4_u64 {
+                                for (i, vi) in v.iter_mut().enumerate() {
+                                    let bit = ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                        ^ pat.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                                        >> 63;
+                                    *vi = if bit == 0 { inv_sqrt_d } else { -inv_sqrt_d };
+                                }
+                                if !check_whitened_dir(&v) {
+                                    dirs_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        dirs_ok
+                    }
+                }
+            } else {
+                let mut cand_metric = fit_v06_metric(
+                    &states,
+                    &metric,
+                    cfg.allow_dense_metric,
+                    cfg.max_dense_dim,
+                    false,
+                    None,
+                    None,
+                    plate_blocks,
+                );
+                if symmetry_connected
+                    && cond_gaussian.is_none()
+                    && funnels.is_empty()
+                    && let Some(sym) = symmetry
+                {
+                    cand_metric = symmetrize_metric(cand_metric, sym, cfg.allow_dense_metric);
+                }
+                metric_is_stable(&metric, &cand_metric)
+            };
+            let metric_stable =
+                u32::from((!symmetry_connected || stage1_metric_symmetrized) && geom_stable);
+            // At a short probe checkpoint (`m = 32`), dual averaging's instantaneous `st.eps`
+            // oscillates around `st.final_step_size()` (`f_eps`) even when `f_eps` has converged
+            // tightly across chains. Accept when either strict `eps_is_aligned` passes or all
+            // chains' `f_eps` agree (`<= 1.8x`), each chain's `st.eps` is within `e^1` of `f_eps`,
+            // and the pooled geometric mean `geo(st.eps) / geo(f_eps)` shows no drift (`<= 0.35`).
+            let probe_eps_ok = eps_is_aligned(&states) || {
+                let mut min_f = f64::INFINITY;
+                let mut max_f = 0.0_f64;
+                let mut log_ratio_sum = 0.0_f64;
+                let mut ok = !states.is_empty();
+                for st in &states {
+                    let f_eps = st.final_step_size();
+                    if !f_eps.is_finite() || f_eps <= 0.0 || !st.eps.is_finite() || st.eps <= 0.0 {
+                        ok = false;
+                        break;
+                    }
+                    let lr = (st.eps / f_eps).ln();
+                    if lr.abs() > 1.0 {
+                        ok = false;
+                        break;
+                    }
+                    log_ratio_sum += lr;
+                    min_f = min_f.min(f_eps);
+                    max_f = max_f.max(f_eps);
+                }
+                ok && min_f.is_finite()
+                    && min_f > 0.0
+                    && (max_f / min_f) <= 1.8
+                    && (log_ratio_sum / (states.len() as f64)).abs() <= 0.35
+            };
+            let eps_aligned = u32::from(probe_eps_ok);
             let no_energy_spikes = u32::from(check_energy_tail_ok(&states, d));
             let no_funnel_accepted = u32::from(funnels.is_empty() && cond_gaussian.is_none());
             let rhat_clean = u32::from(window_lp_rhat_clean(&states));
+            trace::event(cfg.trace.as_ref(), "stage2_probe", || {
+                serde_json::json!({
+                    "step_cursor": step_cursor,
+                    "probe_samples": probe_samples,
+                    "metric_stable": metric_stable,
+                    "eps_aligned": eps_aligned,
+                    "no_energy_spikes": no_energy_spikes,
+                    "no_funnel_accepted": no_funnel_accepted,
+                    "rhat_clean": rhat_clean,
+                    "s2a_divs": s2a_divs,
+                    "s2a_elig": s2a_elig,
+                })
+            });
             if s2a_elig >= 32
                 && v06_early_warmup_exit(
                     metric_stable,
@@ -2698,8 +2855,15 @@ mod tests {
             .map(|(k, q)| {
                 let guard = BudgetedTarget::new(&target, &init_budget, u64::MAX, u64::MAX, None);
                 let mut eval = V06TargetEval::new(&guard, None, &[]);
-                init_pooled_chain(&mut eval, 2, k as u32, 42 + k as u64, &cfg, &[q.as_slice()])
-                    .expect("init ok")
+                numenomics_algo::nuts::init_pooled_chain(
+                    &mut eval,
+                    2,
+                    k as u32,
+                    42 + k as u64,
+                    &cfg,
+                    &[q.as_slice()],
+                )
+                .expect("init ok")
             })
             .collect();
         let before: Vec<(Vec<f64>, f64, Vec<f64>)> = states
