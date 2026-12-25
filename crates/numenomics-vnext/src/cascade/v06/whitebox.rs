@@ -16,10 +16,433 @@ use core::cell::RefCell;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::simd;
 use numenomics_ir::{
-    AffinePeel, FunnelMap, FunnelMapScratch, ModelGraph, StructuralFunnelEdge, TapeScratch,
+    AffinePeel, CompiledScalarExpr, FunnelMap, FunnelMapScratch, ModelGraph, StructuralFunnelEdge,
+    TapeScratch,
 };
 
 use crate::target::Target;
+
+/// Approximate Gaussian likelihood `N(center; theta, 1 / information)` for one hierarchical child.
+///
+/// Any finite `information >= 0.0` and finite `center` define an exact, globally invertible
+/// smooth partial-centering diffeomorphism with known log-Jacobian. `information == 0.0`
+/// reduces identically to standard non-centering (`u[c] = mu + exp(phi) * v[c]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChildEvidence {
+    /// Precision `I >= 0` contributed by the likelihood; `0.0` leaves the child non-centered.
+    pub information: f64,
+    /// Approximate likelihood center `h`.
+    pub center: f64,
+}
+
+impl ChildEvidence {
+    /// Returns `true` iff `information` is finite and non-negative and `center` is finite.
+    #[must_use]
+    #[inline]
+    pub fn is_valid(self) -> bool {
+        self.information.is_finite() && self.information >= 0.0 && self.center.is_finite()
+    }
+
+    /// Returns `true` iff this child has positive finite likelihood information.
+    #[must_use]
+    #[inline]
+    pub fn is_active(self) -> bool {
+        self.is_valid() && self.information > 0.0
+    }
+}
+
+/// Compute `(mid, log_scale, q, 1 - q)` for smooth partial centering without overflow or
+/// cancellation across arbitrary prior log-scales `phi` and positive `ev.information`.
+///
+/// Formally proved in `pudding/lean/src/Cascade/Transforms/GroupWhitening.lean`:
+/// - `x = 2 * phi + ln(I)`
+/// - `q = sigmoid(x)`, `omq = sigmoid(-x) = 1 - q`
+/// - `mid = (1 - q) * mu + q * h`
+/// - `ls = phi - 0.5 * softplus(x)`
+///   `= -0.5 * (ln(I) + ln(1 + exp(-x)))` for `x >= 0` (avoids `phi - phi` cancellation)
+///   `= phi - 0.5 * ln(1 + exp(x))` for `x < 0`
+#[inline]
+pub(crate) fn evidence_params(phi: f64, mu: f64, ev: ChildEvidence) -> (f64, f64, f64, f64) {
+    if !(ev.information > 0.0) {
+        return (mu, phi, 0.0, 1.0);
+    }
+    let ln_info = ev.information.ln();
+    let x = 2.0 * phi + ln_info;
+    let (q, omq, ls) = if x >= 0.0 {
+        let ex = (-x).exp();
+        let inv = 1.0 / (1.0 + ex);
+        (inv, ex * inv, -0.5 * (ln_info + ex.ln_1p()))
+    } else {
+        let ex = x.exp();
+        let inv = 1.0 / (1.0 + ex);
+        (ex * inv, inv, phi - 0.5 * ex.ln_1p())
+    };
+    let mid = omq * mu + q * ev.center;
+    (mid, ls, q, omq)
+}
+
+/// Children belonging to a root-only plate group sharing identical `(scale_group, loc_group)`.
+enum PlateChildren {
+    Contiguous(core::ops::Range<usize>),
+    Indexed(Vec<usize>),
+}
+
+/// Batched root-only plate group sharing one `(scale_group, loc_group)` pair.
+struct RootPlateGroup {
+    scale_group: usize,
+    loc_group: Option<usize>,
+    children: PlateChildren,
+}
+
+/// Non-root (chained) funnel edge depending on an earlier funnel child.
+struct ChainedEdge {
+    child: usize,
+    scale_group: Option<usize>,
+    loc_group: Option<usize>,
+    chained_scale: Option<CompiledScalarExpr>,
+    chained_loc: Option<CompiledScalarExpr>,
+}
+
+/// Lazily allocated scratch buffers for the smooth partial-centering (`ChildEvidence`) path.
+#[derive(Default)]
+struct EvidenceScratch {
+    adj_u: Vec<f64>,
+    uniq_scale_phi: Vec<f64>,
+    uniq_loc_mu: Vec<f64>,
+    uniq_scale_mult: Vec<f64>,
+    uniq_loc_mult: Vec<f64>,
+    edge_mu: Vec<f64>,
+    child_exp_phi: Vec<f64>,
+    child_mid: Vec<f64>,
+    child_q: Vec<f64>,
+    child_omq: Vec<f64>,
+    tape: TapeScratch,
+}
+
+impl EvidenceScratch {
+    #[inline]
+    fn ensure_len(&mut self, dim: usize, n_edges: usize, n_uniq_scale: usize, n_uniq_loc: usize) {
+        if self.adj_u.len() != dim {
+            self.adj_u.resize(dim, 0.0);
+            self.child_exp_phi.resize(dim, 1.0);
+            self.child_mid.resize(dim, 0.0);
+            self.child_q.resize(dim, 0.0);
+            self.child_omq.resize(dim, 1.0);
+        }
+        if self.edge_mu.len() < n_edges {
+            self.edge_mu.resize(n_edges, 0.0);
+        }
+        if self.uniq_scale_phi.len() < n_uniq_scale {
+            self.uniq_scale_phi.resize(n_uniq_scale, 0.0);
+            self.uniq_scale_mult.resize(n_uniq_scale, 0.0);
+        }
+        if self.uniq_loc_mu.len() < n_uniq_loc {
+            self.uniq_loc_mu.resize(n_uniq_loc, 0.0);
+            self.uniq_loc_mult.resize(n_uniq_loc, 0.0);
+        }
+    }
+}
+
+/// Plate-deduplicated forward/VJP evaluator for active smooth partial centering (`ChildEvidence`).
+struct EvidenceFunnelPlan {
+    funnel_is_child: Vec<bool>,
+    uniq_scale: Vec<CompiledScalarExpr>,
+    uniq_loc: Vec<CompiledScalarExpr>,
+    root_plates: Vec<RootPlateGroup>,
+    chained_edges: Vec<ChainedEdge>,
+}
+
+impl EvidenceFunnelPlan {
+    fn compile(funnel_edges: &[StructuralFunnelEdge], dim: usize) -> Self {
+        let mut funnel_is_child = vec![false; dim];
+        for e in funnel_edges {
+            if e.child < dim {
+                funnel_is_child[e.child] = true;
+            }
+        }
+        let mut uniq_scale: Vec<CompiledScalarExpr> = Vec::new();
+        let mut uniq_loc: Vec<CompiledScalarExpr> = Vec::new();
+        let mut raw_plates: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+        let mut chained_edges: Vec<ChainedEdge> = Vec::new();
+
+        let is_root_only = |expr: &CompiledScalarExpr| -> bool {
+            expr.deps.iter().all(|&s| s < dim && !funnel_is_child[s])
+        };
+
+        for e in funnel_edges {
+            let (scale_group, chained_scale) = if is_root_only(&e.log_scale_expr) {
+                let g = uniq_scale
+                    .iter()
+                    .position(|u| u == &e.log_scale_expr)
+                    .unwrap_or_else(|| {
+                        uniq_scale.push(e.log_scale_expr.clone());
+                        uniq_scale.len() - 1
+                    });
+                (Some(g), None)
+            } else {
+                (None, Some(e.log_scale_expr.clone()))
+            };
+
+            let (loc_group, chained_loc) = match &e.loc_expr {
+                Some(loc) if is_root_only(loc) => {
+                    let g = uniq_loc.iter().position(|u| u == loc).unwrap_or_else(|| {
+                        uniq_loc.push(loc.clone());
+                        uniq_loc.len() - 1
+                    });
+                    (Some(g), None)
+                }
+                Some(loc) => (None, Some(loc.clone())),
+                None => (None, None),
+            };
+
+            if let (Some(sg), None) = (scale_group, &chained_loc) {
+                if let Some(p) = raw_plates
+                    .iter_mut()
+                    .find(|p| p.0 == sg && p.1 == loc_group)
+                {
+                    p.2.push(e.child);
+                } else {
+                    raw_plates.push((sg, loc_group, vec![e.child]));
+                }
+            } else {
+                chained_edges.push(ChainedEdge {
+                    child: e.child,
+                    scale_group,
+                    loc_group,
+                    chained_scale,
+                    chained_loc,
+                });
+            }
+        }
+
+        let root_plates = raw_plates
+            .into_iter()
+            .map(|(scale_group, loc_group, mut children)| {
+                children.sort_unstable();
+                let is_contig =
+                    !children.is_empty() && children.windows(2).all(|w| w[1] == w[0] + 1);
+                let plate_children = if is_contig {
+                    let start = children[0];
+                    let end = start + children.len();
+                    PlateChildren::Contiguous(start..end)
+                } else {
+                    PlateChildren::Indexed(children)
+                };
+                RootPlateGroup {
+                    scale_group,
+                    loc_group,
+                    children: plate_children,
+                }
+            })
+            .collect();
+
+        Self {
+            funnel_is_child,
+            uniq_scale,
+            uniq_loc,
+            root_plates,
+            chained_edges,
+        }
+    }
+
+    #[inline]
+    fn forward(
+        &self,
+        v: &[f64],
+        child_evidence: &[ChildEvidence],
+        u: &mut [f64],
+        sc: &mut EvidenceScratch,
+    ) -> f64 {
+        sc.ensure_len(
+            v.len(),
+            self.chained_edges.len(),
+            self.uniq_scale.len(),
+            self.uniq_loc.len(),
+        );
+        u.copy_from_slice(v);
+        for (g, expr) in self.uniq_scale.iter().enumerate() {
+            sc.uniq_scale_phi[g] = expr.eval_val(v, &mut sc.tape);
+        }
+        for (g, expr) in self.uniq_loc.iter().enumerate() {
+            sc.uniq_loc_mu[g] = expr.eval_val(v, &mut sc.tape);
+        }
+        let mut log_det = 0.0_f64;
+        for plate in &self.root_plates {
+            let phi = sc.uniq_scale_phi[plate.scale_group];
+            let mu = plate.loc_group.map_or(0.0, |g| sc.uniq_loc_mu[g]);
+            let mut eval_child = |c: usize| {
+                let ev = child_evidence[c];
+                let (mid, ls, q, omq) = evidence_params(phi, mu, ev);
+                let s = ls.exp();
+                sc.child_exp_phi[c] = s;
+                sc.child_mid[c] = mid;
+                sc.child_q[c] = q;
+                sc.child_omq[c] = omq;
+                u[c] = mid + s * v[c];
+                log_det += ls;
+            };
+            match &plate.children {
+                PlateChildren::Contiguous(range) => {
+                    for c in range.clone() {
+                        eval_child(c);
+                    }
+                }
+                PlateChildren::Indexed(idxs) => {
+                    for &c in idxs {
+                        eval_child(c);
+                    }
+                }
+            }
+        }
+        for (idx, edge) in self.chained_edges.iter().enumerate() {
+            let c = edge.child;
+            let mu = match edge.loc_group {
+                Some(g) => sc.uniq_loc_mu[g],
+                None => match &edge.chained_loc {
+                    Some(loc) => {
+                        let m = loc.eval_val(u, &mut sc.tape);
+                        sc.edge_mu[idx] = m;
+                        m
+                    }
+                    None => 0.0,
+                },
+            };
+            let phi = match edge.scale_group {
+                Some(g) => sc.uniq_scale_phi[g],
+                None => edge
+                    .chained_scale
+                    .as_ref()
+                    .expect("chained scale")
+                    .eval_val(u, &mut sc.tape),
+            };
+            let ev = child_evidence[c];
+            let (mid, ls, q, omq) = evidence_params(phi, mu, ev);
+            let s = ls.exp();
+            sc.child_exp_phi[c] = s;
+            sc.child_mid[c] = mid;
+            sc.child_q[c] = q;
+            sc.child_omq[c] = omq;
+            u[c] = mid + s * v[c];
+            log_det += ls;
+        }
+        log_det
+    }
+
+    #[inline]
+    fn pull_back(
+        &self,
+        child_evidence: &[ChildEvidence],
+        u: &[f64],
+        grad_u: &[f64],
+        grad_v: &mut [f64],
+        sc: &mut EvidenceScratch,
+    ) {
+        let dim = u.len();
+        let n_us = self.uniq_scale.len();
+        let n_ul = self.uniq_loc.len();
+        sc.adj_u.copy_from_slice(grad_u);
+        sc.uniq_scale_mult[..n_us].fill(0.0);
+        sc.uniq_loc_mult[..n_ul].fill(0.0);
+
+        for (idx, edge) in self.chained_edges.iter().enumerate().rev() {
+            let c = edge.child;
+            let g_c = sc.adj_u[c];
+            grad_v[c] = g_c * sc.child_exp_phi[c];
+            let ev = child_evidence[c];
+            let omq = sc.child_omq[c];
+            let mult_mu = if ev.information > 0.0 { g_c * omq } else { g_c };
+            let mu = match edge.loc_group {
+                Some(g) => {
+                    sc.uniq_loc_mult[g] += mult_mu;
+                    sc.uniq_loc_mu[g]
+                }
+                None => match &edge.chained_loc {
+                    Some(loc) => {
+                        if mult_mu != 0.0 {
+                            loc.eval_val_and_accum_grad(u, mult_mu, &mut sc.adj_u, &mut sc.tape);
+                        }
+                        sc.edge_mu[idx]
+                    }
+                    None => 0.0,
+                },
+            };
+            let mult_phi = if ev.information > 0.0 {
+                let q = sc.child_q[c];
+                let mid = sc.child_mid[c];
+                omq * (g_c * (2.0 * q * (ev.center - mu) + (u[c] - mid)) + 1.0)
+            } else {
+                g_c * (u[c] - mu) + 1.0
+            };
+            if mult_phi != 0.0 {
+                match edge.scale_group {
+                    Some(g) => {
+                        sc.uniq_scale_mult[g] += mult_phi;
+                    }
+                    None => {
+                        let expr = edge.chained_scale.as_ref().expect("chained scale");
+                        expr.eval_val_and_accum_grad(u, mult_phi, &mut sc.adj_u, &mut sc.tape);
+                    }
+                }
+            }
+        }
+
+        for plate in &self.root_plates {
+            let mu = plate.loc_group.map_or(0.0, |g| sc.uniq_loc_mu[g]);
+            let mut sum_mult_mu = 0.0_f64;
+            let mut sum_mult_phi = 0.0_f64;
+            let mut accum_child = |c: usize| {
+                let gc = sc.adj_u[c];
+                grad_v[c] = gc * sc.child_exp_phi[c];
+                let ev = child_evidence[c];
+                if ev.information > 0.0 {
+                    let q = sc.child_q[c];
+                    let omq = sc.child_omq[c];
+                    let mid = sc.child_mid[c];
+                    sum_mult_mu += gc * omq;
+                    sum_mult_phi += omq * (gc * (2.0 * q * (ev.center - mu) + (u[c] - mid)) + 1.0);
+                } else {
+                    sum_mult_mu += gc;
+                    sum_mult_phi += gc * (u[c] - mu) + 1.0;
+                }
+            };
+            match &plate.children {
+                PlateChildren::Contiguous(range) => {
+                    for c in range.clone() {
+                        accum_child(c);
+                    }
+                }
+                PlateChildren::Indexed(idxs) => {
+                    for &c in idxs {
+                        accum_child(c);
+                    }
+                }
+            }
+            if let Some(lg) = plate.loc_group {
+                sc.uniq_loc_mult[lg] += sum_mult_mu;
+            }
+            sc.uniq_scale_mult[plate.scale_group] += sum_mult_phi;
+        }
+
+        for (g, expr) in self.uniq_loc.iter().enumerate() {
+            let mult = sc.uniq_loc_mult[g];
+            if mult != 0.0 {
+                expr.eval_val_and_accum_grad(u, mult, &mut sc.adj_u, &mut sc.tape);
+            }
+        }
+        for (g, expr) in self.uniq_scale.iter().enumerate() {
+            let mult = sc.uniq_scale_mult[g];
+            if mult != 0.0 {
+                expr.eval_val_and_accum_grad(u, mult, &mut sc.adj_u, &mut sc.tape);
+            }
+        }
+
+        for j in 0..dim {
+            if !self.funnel_is_child[j] {
+                grad_v[j] = sc.adj_u[j];
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct WhiteBoxScratch {
@@ -31,6 +454,7 @@ struct WhiteBoxScratch {
     hvp_z: Vec<f64>,
     u_diff: Vec<f64>,
     funnel: FunnelMapScratch,
+    evidence: EvidenceScratch,
 }
 
 impl WhiteBoxScratch {
@@ -70,6 +494,12 @@ pub struct StructuralPulledTarget<'a, T: Target + ?Sized> {
     alpha: Vec<f64>,
     /// `funnel_edges` with these exponents; `None` iff there are no edges.
     funnel: Option<FunnelMap>,
+    /// Per-edge frozen approximate likelihood evidence `(I_c, h_c)`, indexed by child coordinate.
+    /// Defaults to `ChildEvidence::default()` (`information = 0.0`, purely non-centered).
+    child_evidence: Vec<ChildEvidence>,
+    /// Active smooth partial-centering evaluator; `None` when every child has `information == 0.0`,
+    /// preserving the batched [`FunnelMap`] fast path with zero overhead.
+    evidence_plan: Option<EvidenceFunnelPlan>,
 }
 
 impl<T: Target + ?Sized> core::fmt::Debug for StructuralPulledTarget<'_, T> {
@@ -146,6 +576,7 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
             (Vec::new(), Vec::new())
         };
         let peel_already_applied = peel_already_applied && peel.is_some();
+        let child_evidence = vec![ChildEvidence::default(); dim];
         Self {
             inner,
             dim,
@@ -154,7 +585,138 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
             funnel_edges,
             alpha,
             funnel,
+            child_evidence,
+            evidence_plan: None,
         }
+    }
+
+    /// Child coordinates in topological edge order.
+    pub fn children(&self) -> impl Iterator<Item = usize> + '_ {
+        self.funnel_edges.iter().map(|e| e.child)
+    }
+
+    /// True if all active funnel edges have zero group-whitening evidence (`information == 0.0`).
+    #[must_use]
+    pub const fn all_evidence_zero(&self) -> bool {
+        self.evidence_plan.is_none()
+    }
+
+    /// Number of funnel edges with active (`information > 0.0`) group-whitening evidence.
+    #[must_use]
+    pub fn n_whitened_children(&self) -> usize {
+        self.funnel_edges
+            .iter()
+            .filter(|e| {
+                e.child < self.child_evidence.len() && self.child_evidence[e.child].is_active()
+            })
+            .count()
+    }
+
+    /// Borrow the per-edge [`ChildEvidence`] ordered like `funnel_edges`.
+    #[must_use]
+    pub fn evidence(&self) -> Vec<ChildEvidence> {
+        self.funnel_edges
+            .iter()
+            .map(|e| {
+                self.child_evidence
+                    .get(e.child)
+                    .copied()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// Freeze per-edge approximate likelihood [`ChildEvidence`] (ordered like `funnel_edges`).
+    ///
+    /// Returns `false` and leaves the target untouched if `new_evidence.len() != n_funnel_edges()`
+    /// or any entry has negative/non-finite `information` or non-finite `center`.
+    pub fn set_evidence(&mut self, new_evidence: &[ChildEvidence]) -> bool {
+        if new_evidence.len() != self.funnel_edges.len()
+            || !new_evidence.iter().all(|e| e.is_valid())
+        {
+            return false;
+        }
+        let mut all_zero = true;
+        for (e, &ev) in self.funnel_edges.iter().zip(new_evidence) {
+            if e.child < self.dim {
+                let norm = if ev.information > 0.0 {
+                    all_zero = false;
+                    ev
+                } else {
+                    ChildEvidence::default()
+                };
+                self.child_evidence[e.child] = norm;
+            }
+        }
+        if all_zero {
+            self.evidence_plan = None;
+        } else {
+            if self.evidence_plan.is_none() {
+                self.evidence_plan =
+                    Some(EvidenceFunnelPlan::compile(&self.funnel_edges, self.dim));
+            }
+            if !self.all_alpha_one() {
+                self.alpha.fill(1.0);
+                if self.funnel.is_some() {
+                    let map = FunnelMap::compile(&self.funnel_edges, &self.alpha, self.dim);
+                    self.funnel = Some(map.expect("these edges compiled with other exponents"));
+                }
+            }
+        }
+        true
+    }
+
+    /// Map current working coordinates `v` forward to peeled coordinates `u`.
+    #[must_use]
+    pub fn funnel_forward_to_u(&self, v: &[f64]) -> Vec<f64> {
+        if self.funnel_edges.is_empty() || v.len() != self.dim {
+            return v.to_vec();
+        }
+        self.with_scratch(|sc| {
+            let _ = self.funnel_forward(v, sc);
+            sc.u.clone()
+        })
+    }
+
+    /// Exact inverse map `u -> v` for a candidate per-edge `evidence` slice (ordered like
+    /// `funnel_edges`).
+    #[must_use]
+    pub fn funnel_inverse_from_u(&self, u: &[f64], evidence: &[ChildEvidence]) -> Vec<f64> {
+        if self.funnel_edges.is_empty() || u.len() != self.dim {
+            return u.to_vec();
+        }
+        let mut v = u.to_vec();
+        let mut tape = TapeScratch::default();
+        for (i, e) in self.funnel_edges.iter().enumerate() {
+            if e.child >= self.dim {
+                continue;
+            }
+            let phi = e.log_scale_expr.eval_val(u, &mut tape);
+            let mu = e
+                .loc_expr
+                .as_ref()
+                .map_or(0.0, |loc| loc.eval_val(u, &mut tape));
+            let ev = evidence.get(i).copied().unwrap_or_default();
+            let (mid, ls, _, _) = evidence_params(phi, mu, ev);
+            v[e.child] = (u[e.child] - mid) * (-ls).exp();
+        }
+        v
+    }
+
+    /// Evaluate the prior `(loc, log_scale)` of every funnel edge at peeled coordinates `u`.
+    #[must_use]
+    pub fn priors_at_u(&self, u: &[f64], tape: &mut TapeScratch) -> Vec<(f64, f64)> {
+        self.funnel_edges
+            .iter()
+            .map(|e| {
+                let loc = e
+                    .loc_expr
+                    .as_ref()
+                    .map_or(0.0, |expr| expr.eval_val(u, tape));
+                let phi = e.log_scale_expr.eval_val(u, tape);
+                (loc, phi)
+            })
+            .collect()
     }
 
     /// True if all active funnel edges use full non-centering (`alpha_c == 1.0`).
@@ -181,6 +743,8 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
                 1.0
             };
         }
+        self.child_evidence.fill(ChildEvidence::default());
+        self.evidence_plan = None;
         if self.funnel.is_some() {
             let map = FunnelMap::compile(&self.funnel_edges, &self.alpha, self.dim);
             self.funnel = Some(map.expect("these edges compiled with other exponents"));
@@ -350,7 +914,9 @@ impl<'a, T: Target + ?Sized> StructuralPulledTarget<'a, T> {
 
     /// Write `u(v)` to `sc.u`; returns the log-Jacobian of the funnel.
     fn funnel_forward(&self, v: &[f64], sc: &mut WhiteBoxScratch) -> f64 {
-        if let Some(funnel) = &self.funnel {
+        if let Some(plan) = &self.evidence_plan {
+            plan.forward(v, &self.child_evidence, &mut sc.u, &mut sc.evidence)
+        } else if let Some(funnel) = &self.funnel {
             funnel.forward(v, &mut sc.u, &mut sc.funnel)
         } else {
             sc.u.copy_from_slice(v);
@@ -503,7 +1069,15 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
                 grad.fill(0.0);
                 return f64::NEG_INFINITY;
             }
-            if let Some(funnel) = &self.funnel {
+            if let Some(plan) = &self.evidence_plan {
+                plan.pull_back(
+                    &self.child_evidence,
+                    &sc.u,
+                    &sc.grad_u,
+                    grad,
+                    &mut sc.evidence,
+                );
+            } else if let Some(funnel) = &self.funnel {
                 funnel.pull_back(&sc.grad_u, grad, &mut sc.funnel);
             } else {
                 grad.copy_from_slice(&sc.grad_u);
@@ -791,6 +1365,195 @@ mod tests {
             assert_eq!(pulled.log_density(&v), f64::NEG_INFINITY);
             assert_eq!(pulled.log_density_grad(&v, &mut grad), f64::NEG_INFINITY);
             assert_eq!(grad, [0.0, 0.0]);
+        }
+    }
+
+    struct LinearTarget {
+        weights: Vec<f64>,
+    }
+
+    impl Target for LinearTarget {
+        fn dim(&self) -> usize {
+            self.weights.len()
+        }
+
+        fn log_density(&self, u: &[f64]) -> f64 {
+            u.iter().zip(&self.weights).map(|(x, w)| x * w).sum()
+        }
+
+        fn log_density_grad(&self, u: &[f64], grad: &mut [f64]) -> f64 {
+            grad.copy_from_slice(&self.weights);
+            self.log_density(u)
+        }
+    }
+
+    #[test]
+    fn child_evidence_roundtrip_vjp_and_extreme_scales() {
+        // 4D nested hierarchy: root u0 (log_tau1), root u1 (mu), root-plate child u2 | (u1, u0),
+        // chained child u3 | (u2, 0.5 * u2 + u0).
+        let mut g = FactorGraph::new();
+        let blk = g.add_block("u", VarType::Continuous, &[4], false).unwrap();
+        let u0 = g.var(blk, 0);
+        let u1 = g.var(blk, 1);
+        let u2 = g.var(blk, 2);
+        let u3 = g.var(blk, 3);
+        g.add_factor("p0", FactorKind::StdNormal, core::slice::from_ref(&u0))
+            .unwrap();
+        g.add_factor("p1", FactorKind::StdNormal, core::slice::from_ref(&u1))
+            .unwrap();
+        g.add_factor(
+            "p2",
+            FactorKind::Normal,
+            &[u2.clone(), u1, u0.clone().exp()],
+        )
+        .unwrap();
+        g.add_factor(
+            "p3",
+            FactorKind::Normal,
+            &[u3, u2.clone(), (Expr::c(0.5) * u2 + u0).exp()],
+        )
+        .unwrap();
+        let mg = ModelGraph::from_factor_graph("nested_evidence", g);
+        assert_eq!(mg.funnel_edges.len(), 2);
+
+        let target = LinearTarget {
+            weights: vec![0.7, -0.4, 1.1, -0.8],
+        };
+        let mut pulled = StructuralPulledTarget::from_model_graph(&target, &mg, false, true);
+        assert!(pulled.all_evidence_zero());
+
+        // Invalid evidence must be rejected without mutating state.
+        for bad in [
+            ChildEvidence {
+                information: -1.0,
+                center: 0.0,
+            },
+            ChildEvidence {
+                information: f64::NAN,
+                center: 0.0,
+            },
+            ChildEvidence {
+                information: f64::INFINITY,
+                center: 0.0,
+            },
+            ChildEvidence {
+                information: 1.0,
+                center: f64::NAN,
+            },
+        ] {
+            assert!(!pulled.set_evidence(&[bad, ChildEvidence::default()]));
+            assert!(pulled.all_evidence_zero());
+        }
+        assert!(!pulled.set_evidence(&[ChildEvidence::default()]));
+
+        // Check non-centered (I=0), moderate (I=4), and centered-limit (I=1e12) regimes.
+        let v = [-0.6, 0.9, -1.3, 0.8];
+        let cases = [
+            [ChildEvidence::default(), ChildEvidence::default()],
+            [
+                ChildEvidence {
+                    information: 4.0,
+                    center: -0.5,
+                },
+                ChildEvidence {
+                    information: 12.0,
+                    center: 1.2,
+                },
+            ],
+            [
+                ChildEvidence {
+                    information: 1e12,
+                    center: 2.3,
+                },
+                ChildEvidence {
+                    information: 0.0,
+                    center: 0.0,
+                },
+            ],
+        ];
+        let eps = 1e-6_f64;
+        for ev in cases {
+            assert!(pulled.set_evidence(&ev));
+            assert_eq!(pulled.evidence(), ev);
+
+            // Exact forward/inverse roundtrip u(v) -> v.
+            let u = pulled.funnel_forward_to_u(&v);
+            let v_back = pulled.funnel_inverse_from_u(&u, &ev);
+            let rt_tol = if ev[0].information > 1e8 { 1e-9 } else { 1e-12 };
+            for (got, want) in v_back.iter().zip(&v) {
+                assert!(
+                    (got - want).abs() < rt_tol * (1.0 + want.abs()),
+                    "{got} vs {want}"
+                );
+            }
+
+            // Centered limit check for I = 1e12: u[2] sits near center 2.3 with scale ~1e-6.
+            if ev[0].information > 1e10 {
+                let expected_u2 = ev[0].center + ev[0].information.sqrt().recip() * v[2];
+                assert!((u[2] - expected_u2).abs() < 1e-10);
+            }
+
+            // VJP gradient parity vs central finite differences.
+            let mut grad = [0.0; 4];
+            let lp = pulled.log_density_grad(&v, &mut grad);
+            assert!(lp.is_finite());
+            for j in 0..4 {
+                let mut vp = v;
+                let mut vm = v;
+                vp[j] += eps;
+                vm[j] -= eps;
+                let fd = (pulled.log_density(&vp) - pulled.log_density(&vm)) / (2.0 * eps);
+                let tol = 1e-6 * (1.0 + fd.abs());
+                assert!(
+                    (grad[j] - fd).abs() < tol,
+                    "ev={ev:?} j={j}: analytic={} fd={fd}",
+                    grad[j]
+                );
+            }
+        }
+
+        // Extreme log-scales phi = ±50 and ±800: must remain finite without overflow or cancellation.
+        let extreme_ev = [
+            ChildEvidence {
+                information: 4.0,
+                center: -1.0,
+            },
+            ChildEvidence::default(),
+        ];
+        assert!(pulled.set_evidence(&extreme_ev));
+        for phi in [50.0_f64, -50.0, 800.0, -800.0] {
+            let (mid, ls, q, omq) = evidence_params(phi, 3.0, extreme_ev[0]);
+            assert!(mid.is_finite() && ls.is_finite() && q.is_finite() && omq.is_finite());
+            if phi > 0.0 {
+                assert!((mid - (-1.0)).abs() < 1e-12);
+                assert!((ls - (-0.5 * 4.0_f64.ln())).abs() < 1e-12);
+                assert!((q - 1.0).abs() < 1e-12);
+            } else {
+                assert!((mid - 3.0).abs() < 1e-12);
+                assert!((ls - phi).abs() < 1e-12);
+                assert!(q.abs() < 1e-12);
+            }
+        }
+        // Single-edge extreme target evaluation (phi = ±50): exact finite density & gradient.
+        let mut g1 = FactorGraph::new();
+        let b1 = g1.add_block("u", VarType::Continuous, &[2], false).unwrap();
+        let x0 = g1.var(b1, 0);
+        let x1 = g1.var(b1, 1);
+        g1.add_factor("p0", FactorKind::StdNormal, core::slice::from_ref(&x0))
+            .unwrap();
+        g1.add_factor("p1", FactorKind::Normal, &[x1, Expr::c(3.0), x0.exp()])
+            .unwrap();
+        let mg1 = ModelGraph::from_factor_graph("extreme_1edge", g1);
+        let lin1 = LinearTarget {
+            weights: vec![0.0, 1.0],
+        };
+        let mut p1 = StructuralPulledTarget::from_model_graph(&lin1, &mg1, false, true);
+        assert!(p1.set_evidence(&[extreme_ev[0]]));
+        for phi in [50.0_f64, -50.0, 800.0, -800.0] {
+            let mut g_out = [0.0; 2];
+            let lp = p1.log_density_grad(&[phi, 1.0], &mut g_out);
+            assert!(lp.is_finite(), "phi={phi} lp={lp}");
+            assert!(g_out.iter().all(|x| x.is_finite()), "phi={phi} g={g_out:?}");
         }
     }
 }

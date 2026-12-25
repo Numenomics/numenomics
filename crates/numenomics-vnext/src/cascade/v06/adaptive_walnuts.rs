@@ -2058,6 +2058,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
         // Optional Stage-1 white-box partial non-centering (exclusive `&mut T` barrier).
         if let Some(recenter) = stage1_recenter
+            && symmetry.is_none()
             && recenter(
                 target,
                 &mut states,

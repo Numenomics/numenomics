@@ -40,6 +40,7 @@ mod compiled_target;
 pub mod cond_gaussian;
 mod coordinate_symmetry;
 pub mod gp_collapse;
+pub(crate) mod group_whitening;
 pub mod integral_estimate;
 pub mod schur;
 pub mod scout;
@@ -174,6 +175,9 @@ pub struct V06RunConfig {
     pub enable_whitebox_peel: bool,
     /// Enable Layer-2 Pass 1 structural hierarchical non-centering when `ModelGraph` supplies edges.
     pub enable_whitebox_funnel: bool,
+    /// Enable zero-gradient Stage-1 group-effect whitening (smooth partial centering) on
+    /// white-box funnel edges, gated by per-child and aggregate held-out validation.
+    pub enable_group_whitening: bool,
     /// Enable Layer-2 Pass 2 certified conditional-Gaussian Schur collapse over metered HVPs.
     pub enable_whitebox_schur: bool,
     /// Maximum CPR HVP colors admitted for metered BridgeStan Schur collapse (`1` = diagonal only).
@@ -213,6 +217,7 @@ impl Default for V06RunConfig {
             force_kernel: None,
             enable_whitebox_peel: true,
             enable_whitebox_funnel: true,
+            enable_group_whitening: true,
             enable_whitebox_schur: true,
             max_schur_hvp_colors: 1,
             enable_compiled_density: true,
@@ -259,6 +264,9 @@ pub struct V06Diagnostics {
     pub whitebox_affine_peeled: bool,
     /// Number of Pass 1 structural non-centering funnel edges active.
     pub whitebox_funnel_edges: usize,
+    /// Number of funnel children whitened by Stage-1 smooth partial centering (`0` if inactive).
+    #[serde(default)]
+    pub whitebox_group_whitened: usize,
     /// Number of coordinates eliminated by Pass 2 certified Schur collapse.
     pub whitebox_schur_eliminated: usize,
     /// Number of CPR HVP colors used by active Schur collapse (`0` if inactive).
@@ -3419,11 +3427,12 @@ fn run_on_target<T: Target + Sync>(
                 pulled.n_funnel_edges(),
                 mg.has_log_sum_exp
             ));
-            // Automatic Stage-1 partial recentering is disabled pending a held-out deployment gate:
-            // sqrt(var_v / var_g) spuriously re-centered collinear/heavy-tailed coordinates on
-            // Horseshoe and BNN targets. `StructuralPulledTarget::set_alpha` / `remap_alpha` /
-            // `fit_partial_centering_alpha` remain intact for explicit callers and tests.
-            let recenter: Option<Stage1RecenterFn<StructuralPulledTarget<'_, T>>> = None;
+            let recenter: Option<Stage1RecenterFn<StructuralPulledTarget<'_, T>>> =
+                if cfg.enable_group_whitening && pulled.n_funnel_edges() > 0 {
+                    Some(group_whitening::whiten_groups)
+                } else {
+                    None
+                };
             let (v_chains, log_weights, abstain_reason, mut diag) = run_v06_core_mut(
                 &mut pulled,
                 cfg,
@@ -3434,6 +3443,14 @@ fn run_on_target<T: Target + Sync>(
                 recenter,
                 diag,
             );
+            diag.whitebox_group_whitened = pulled.n_whitened_children();
+            if diag.whitebox_group_whitened > 0 {
+                diag.notes.push(format!(
+                    "Layer-2 white-box group whitening active: {}/{} children partially centered",
+                    diag.whitebox_group_whitened,
+                    pulled.n_funnel_edges()
+                ));
+            }
             let ie_rem = if cfg.max_evals == 0 {
                 4_096
             } else {
