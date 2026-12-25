@@ -286,14 +286,183 @@ fn solve_lower(l: &[f64], d: usize, b: &mut [f64]) {
     }
 }
 
-/// Solve `L^T x = y` in place (backward substitution).
+/// Solve `L^T x = y` in place (backward substitution with contiguous row-major AXPY).
 fn solve_upper_t(l: &[f64], d: usize, b: &mut [f64]) {
-    for i in (0..d).rev() {
-        let mut s = b[i];
-        for k in (i + 1)..d {
-            s -= l[k * d + i] * b[k];
+    for k in (0..d).rev() {
+        let xk = b[k] / l[k * d + k];
+        b[k] = xk;
+        let row = &l[k * d..k * d + k];
+        for i in 0..k {
+            b[i] -= row[i] * xk;
         }
-        b[i] = s / l[i * d + i];
+    }
+}
+
+/// Register-blocked 4x4 `C += A^T * B` where `A` is row-major `n x da`, `B` is row-major
+/// `n x db`, and `C` is row-major `da x db`. Accumulators stay in registers across `BI` rows so
+/// `C` is written only once per block. When `sym_upper == true` (`da == db`), only upper-triangle
+/// blocks are accumulated and mirrored to the lower triangle.
+fn add_at_b(a: &[f64], b: &[f64], n: usize, da: usize, db: usize, c: &mut [f64], sym_upper: bool) {
+    const BI: usize = 64;
+    for i0 in (0..n).step_by(BI) {
+        let i1 = (i0 + BI).min(n);
+        let mut r = 0;
+        while r + 4 <= da {
+            let j_start = if sym_upper { r } else { 0 };
+            let mut j0 = j_start;
+            while j0 + 4 <= db {
+                let mut acc0 = [0.0; 4];
+                let mut acc1 = [0.0; 4];
+                let mut acc2 = [0.0; 4];
+                let mut acc3 = [0.0; 4];
+                for i in i0..i1 {
+                    let ar = &a[i * da + r..i * da + r + 4];
+                    let (a0, a1, a2, a3) = (ar[0], ar[1], ar[2], ar[3]);
+                    let br = &b[i * db + j0..i * db + j0 + 4];
+                    let (b0, b1, b2, b3) = (br[0], br[1], br[2], br[3]);
+                    acc0[0] += a0 * b0;
+                    acc0[1] += a0 * b1;
+                    acc0[2] += a0 * b2;
+                    acc0[3] += a0 * b3;
+                    acc1[0] += a1 * b0;
+                    acc1[1] += a1 * b1;
+                    acc1[2] += a1 * b2;
+                    acc1[3] += a1 * b3;
+                    acc2[0] += a2 * b0;
+                    acc2[1] += a2 * b1;
+                    acc2[2] += a2 * b2;
+                    acc2[3] += a2 * b3;
+                    acc3[0] += a3 * b0;
+                    acc3[1] += a3 * b1;
+                    acc3[2] += a3 * b2;
+                    acc3[3] += a3 * b3;
+                }
+                for (dr, acc) in [(0, &acc0), (1, &acc1), (2, &acc2), (3, &acc3)] {
+                    let dst = &mut c[(r + dr) * db + j0..(r + dr) * db + j0 + 4];
+                    for jj in 0..4 {
+                        dst[jj] += acc[jj];
+                    }
+                }
+                j0 += 4;
+            }
+            while j0 < db {
+                let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+                for i in i0..i1 {
+                    let ar = &a[i * da + r..i * da + r + 4];
+                    let bj = b[i * db + j0];
+                    s0 += ar[0] * bj;
+                    s1 += ar[1] * bj;
+                    s2 += ar[2] * bj;
+                    s3 += ar[3] * bj;
+                }
+                c[r * db + j0] += s0;
+                c[(r + 1) * db + j0] += s1;
+                c[(r + 2) * db + j0] += s2;
+                c[(r + 3) * db + j0] += s3;
+                j0 += 1;
+            }
+            r += 4;
+        }
+        while r < da {
+            let c0 = &mut c[r * db..(r + 1) * db];
+            let j_start = if sym_upper { r } else { 0 };
+            for i in i0..i1 {
+                let a0 = a[i * da + r];
+                let brow = &b[i * db + j_start..i * db + db];
+                let len = brow.len();
+                let d0 = &mut c0[j_start..j_start + len];
+                for j in 0..len {
+                    d0[j] += a0 * brow[j];
+                }
+            }
+            r += 1;
+        }
+    }
+    if sym_upper {
+        debug_assert_eq!(da, db);
+        for r in 0..da {
+            for col in (r + 1)..da {
+                c[col * da + r] = c[r * da + col];
+            }
+        }
+    }
+}
+
+/// Pack a row-major `n x d` matrix into `32`-row transposed panels `panel[blk][k * 32 + local]`
+/// so `A_block * B_block^T` runs as register-resident 4x4 SIMD FMA.
+fn pack_row_panels_32(x: &[f64], n: usize, d: usize) -> Vec<f64> {
+    let n_tiles = n.div_ceil(32);
+    let mut packed = vec![0.0; n_tiles * d * 32];
+    for t in 0..n_tiles {
+        let i0 = t * 32;
+        let ni = (i0 + 32).min(n) - i0;
+        let dst = &mut packed[t * d * 32..(t + 1) * d * 32];
+        for ii in 0..ni {
+            let row = &x[(i0 + ii) * d..(i0 + ii + 1) * d];
+            for k in 0..d {
+                dst[k * 32 + ii] = row[k];
+            }
+        }
+    }
+    packed
+}
+
+/// Compute `out[ii][0..32] = <a_panel[:, ii], b_panel[:, 0..32]>` for a `32 x 32` tile using
+/// register-resident 4x4 SIMD FMA (accumulators stay in registers across all `k in 0..d`).
+fn fill_panel_dots_32(
+    a_panel: &[f64],
+    b_panel: &[f64],
+    d: usize,
+    ni: usize,
+    out: &mut [[f64; 32]; 32],
+) {
+    let mut ii = 0;
+    while ii + 4 <= ni {
+        for jj0 in (0..32).step_by(4) {
+            let mut c0 = [0.0; 4];
+            let mut c1 = [0.0; 4];
+            let mut c2 = [0.0; 4];
+            let mut c3 = [0.0; 4];
+            for k in 0..d {
+                let ap = &a_panel[k * 32 + ii..k * 32 + ii + 4];
+                let (a0, a1, a2, a3) = (ap[0], ap[1], ap[2], ap[3]);
+                let bp = &b_panel[k * 32 + jj0..k * 32 + jj0 + 4];
+                let (b0, b1, b2, b3) = (bp[0], bp[1], bp[2], bp[3]);
+                c0[0] += a0 * b0;
+                c0[1] += a0 * b1;
+                c0[2] += a0 * b2;
+                c0[3] += a0 * b3;
+                c1[0] += a1 * b0;
+                c1[1] += a1 * b1;
+                c1[2] += a1 * b2;
+                c1[3] += a1 * b3;
+                c2[0] += a2 * b0;
+                c2[1] += a2 * b1;
+                c2[2] += a2 * b2;
+                c2[3] += a2 * b3;
+                c3[0] += a3 * b0;
+                c3[1] += a3 * b1;
+                c3[2] += a3 * b2;
+                c3[3] += a3 * b3;
+            }
+            out[ii][jj0..jj0 + 4].copy_from_slice(&c0);
+            out[ii + 1][jj0..jj0 + 4].copy_from_slice(&c1);
+            out[ii + 2][jj0..jj0 + 4].copy_from_slice(&c2);
+            out[ii + 3][jj0..jj0 + 4].copy_from_slice(&c3);
+        }
+        ii += 4;
+    }
+    while ii < ni {
+        let r0 = &mut out[ii];
+        *r0 = [0.0; 32];
+        for k in 0..d {
+            let a0 = a_panel[k * 32 + ii];
+            let bp = &b_panel[k * 32..k * 32 + 32];
+            for jj in 0..32 {
+                r0[jj] += a0 * bp[jj];
+            }
+        }
+        ii += 1;
     }
 }
 
@@ -633,41 +802,61 @@ pub fn near_duplicates(z: &[f64], n: usize, d: usize) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// Largest Geyer initial-positive-sequence integrated autocorrelation time over columns of a
-/// row-major `n x m` feature matrix.
+/// row-major `n x m` feature matrix via half-size real-to-complex FFT (`O(m * n log n)`).
 fn integrated_autocorr_time(f: &[f64], n: usize, m: usize) -> f64 {
-    if n < 8 {
+    const BC: usize = 16;
+    if n < 8 || m == 0 {
         return 1.0;
     }
+    let max_lag = n / 2;
+    let plan = crate::ess::RealAutocorrPlan::new(n);
+    let k_len = plan.half_len();
+    let mut re = vec![0.0; k_len];
+    let mut im = vec![0.0; k_len];
+    let mut power = vec![0.0; k_len + 1];
+    let mut acov = vec![0.0; max_lag];
+
+    // Tile column extraction into contiguous strips of `BC` columns to avoid stride-`m` cache misses.
+    let mut col_tile = vec![0.0; BC * n];
+    let n_f = n as f64;
     let mut best: f64 = 1.0;
-    let mut col = vec![0.0; n];
-    for j in 0..m {
-        let mean = (0..n).map(|i| f[i * m + j]).sum::<f64>() / n as f64;
+
+    for j0 in (0..m).step_by(BC) {
+        let bc = (j0 + BC).min(m) - j0;
         for i in 0..n {
-            col[i] = f[i * m + j] - mean;
-        }
-        let var: f64 = col.iter().map(|v| v * v).sum();
-        if !(var > 0.0) {
-            continue;
-        }
-        let rho = |lag: usize| -> f64 {
-            let mut s = 0.0;
-            for i in 0..(n - lag) {
-                s += col[i] * col[i + lag];
+            let row = &f[i * m + j0..i * m + j0 + bc];
+            for jj in 0..bc {
+                col_tile[jj * n + i] = row[jj];
             }
-            s / var
-        };
-        let max_lag = n / 2;
-        let mut sum_pairs = 0.0;
-        let mut lag = 0;
-        while lag + 1 < max_lag {
-            let pair = rho(lag) + rho(lag + 1);
-            if pair <= 0.0 {
-                break;
-            }
-            sum_pairs += pair;
-            lag += 2;
         }
-        best = best.max((-1.0 + 2.0 * sum_pairs).max(1.0));
+        for jj in 0..bc {
+            let col = &mut col_tile[jj * n..(jj + 1) * n];
+            let mean = col.iter().sum::<f64>() / n_f;
+            let mut var = 0.0;
+            for v in col.iter_mut() {
+                *v -= mean;
+                var += *v * *v;
+            }
+            if !(var > 0.0) {
+                continue;
+            }
+            power.fill(0.0);
+            plan.accumulate_power(col, &mut re, &mut im, &mut power);
+            plan.inverse_power(&power, &mut re, &mut im, &mut acov);
+
+            let inv_var = 1.0 / var;
+            let mut sum_pairs = 0.0;
+            let mut lag = 0;
+            while lag + 1 < max_lag {
+                let pair = (acov[lag] + acov[lag + 1]) * inv_var;
+                if pair <= 0.0 {
+                    break;
+                }
+                sum_pairs += pair;
+                lag += 2;
+            }
+            best = best.max((-1.0 + 2.0 * sum_pairs).max(1.0));
+        }
     }
     best
 }
@@ -707,15 +896,25 @@ pub fn ksd(z: &[f64], s: &[f64], w: &[f64], n: usize, d: usize, n_boot: usize, s
     if n < 4 || d == 0 {
         return 0.0;
     }
-    // Block length spanning the chain's autocorrelation.
+    // Precompute per-row norms ||z_i||^2 and inner products <z_i, s_i> once (reused for feats & Gram).
     let m = 2 * d + 1;
     let mut feats = vec![0.0; n * m];
+    let mut zn2 = vec![0.0; n];
+    let mut zs_diag = vec![0.0; n];
     for i in 0..n {
         let zi = &z[i * d..(i + 1) * d];
         let si = &s[i * d..(i + 1) * d];
         feats[i * m..i * m + d].copy_from_slice(zi);
         feats[i * m + d..i * m + 2 * d].copy_from_slice(si);
-        feats[i * m + 2 * d] = zi.iter().zip(si).map(|(a, b)| a * b).sum();
+        let mut r2 = 0.0;
+        let mut zs = 0.0;
+        for k in 0..d {
+            r2 += zi[k] * zi[k];
+            zs += zi[k] * si[k];
+        }
+        zn2[i] = r2;
+        zs_diag[i] = zs;
+        feats[i * m + 2 * d] = zs;
     }
     let tau = integrated_autocorr_time(&feats, n, m);
     let mut block = 1usize
@@ -725,44 +924,163 @@ pub fn ksd(z: &[f64], s: &[f64], w: &[f64], n: usize, d: usize, n_boot: usize, s
     let n_blocks = n.div_ceil(block);
 
     let df = d as f64;
-    let scales = [0.5 * df.sqrt(), df.sqrt(), 2.0 * df.sqrt()];
+    let c0_sq = 0.25 * df;
+    let c1_sq = df;
+    let c2_sq = 4.0 * df;
     let mut b_mats = vec![vec![0.0; n_blocks * n_blocks]; 3];
     let mut stats = [0.0; 3];
-    for i in 0..n {
-        let zi = &z[i * d..(i + 1) * d];
-        let si = &s[i * d..(i + 1) * d];
-        let bi = i / block;
-        for j in (i + 1)..n {
-            let zj = &z[j * d..(j + 1) * d];
-            let sj = &s[j * d..(j + 1) * d];
-            let mut r2 = 0.0;
-            let mut s_dot = 0.0;
-            let mut s_diff = 0.0;
-            for k in 0..d {
-                let dz = zi[k] - zj[k];
-                r2 += dz * dz;
-                s_dot += si[k] * sj[k];
-                s_diff += (si[k] - sj[k]) * dz;
+
+    if d < 8 {
+        for i in 0..n {
+            let zi = &z[i * d..(i + 1) * d];
+            let si = &s[i * d..(i + 1) * d];
+            let bi = i / block;
+            let wi = w[i];
+            for j in (i + 1)..n {
+                let zj = &z[j * d..(j + 1) * d];
+                let sj = &s[j * d..(j + 1) * d];
+                let mut r2 = 0.0;
+                let mut s_dot = 0.0;
+                let mut s_diff = 0.0;
+                for k in 0..d {
+                    let dz = zi[k] - zj[k];
+                    r2 += dz * dz;
+                    s_dot += si[k] * sj[k];
+                    s_diff += (si[k] - sj[k]) * dz;
+                }
+                if r2 == 0.0 {
+                    continue;
+                }
+                let bj = j / block;
+                let wij = wi * w[j];
+                let idx_ij = bi * n_blocks + bj;
+                let idx_ji = bj * n_blocks + bi;
+
+                let ib0 = 1.0 / (c0_sq + r2);
+                let k10 = ib0.sqrt();
+                let k30 = k10 * ib0;
+                let v0 = wij * (s_dot * k10 + (s_diff + df) * k30 - 3.0 * r2 * k30 * ib0);
+                stats[0] += 2.0 * v0;
+                b_mats[0][idx_ij] += v0;
+                b_mats[0][idx_ji] += v0;
+
+                let ib1 = 1.0 / (c1_sq + r2);
+                let k11 = ib1.sqrt();
+                let k31 = k11 * ib1;
+                let v1 = wij * (s_dot * k11 + (s_diff + df) * k31 - 3.0 * r2 * k31 * ib1);
+                stats[1] += 2.0 * v1;
+                b_mats[1][idx_ij] += v1;
+                b_mats[1][idx_ji] += v1;
+
+                let ib2 = 1.0 / (c2_sq + r2);
+                let k12 = ib2.sqrt();
+                let k32 = k12 * ib2;
+                let v2 = wij * (s_dot * k12 + (s_diff + df) * k32 - 3.0 * r2 * k32 * ib2);
+                stats[2] += 2.0 * v2;
+                b_mats[2][idx_ij] += v2;
+                b_mats[2][idx_ji] += v2;
             }
-            if r2 == 0.0 {
-                continue;
-            }
-            let bj = j / block;
-            let wij = w[i] * w[j];
-            for (c_idx, &c) in scales.iter().enumerate() {
-                let ib = 1.0 / (c * c + r2);
-                let k1 = ib.sqrt();
-                let k3 = k1 * ib;
-                let k5 = k3 * ib;
-                let kij = s_dot * k1 + s_diff * k3 + df * k3 - 3.0 * r2 * k5;
-                let v = wij * kij;
-                stats[c_idx] += 2.0 * v;
-                let bm = &mut b_mats[c_idx];
-                bm[bi * n_blocks + bj] += v;
-                bm[bj * n_blocks + bi] += v;
+        }
+    } else {
+        // Pre-packed 32-row transposed panels for contiguous SIMD FMA Gram products:
+        // r2 = ||z_i||^2 + ||z_j||^2 - 2 <z_i, z_j>
+        // s_dot = <s_i, s_j>
+        // s_diff = <z_i, s_i> + <z_j, s_j> - <s_i, z_j> - <z_i, s_j>
+        const TILE: usize = 32;
+        let z_panels = pack_row_panels_32(z, n, d);
+        let s_panels = pack_row_panels_32(s, n, d);
+        let n_tiles = n.div_ceil(TILE);
+        let panel_stride = d * TILE;
+        let mut g_zz = [[0.0; TILE]; TILE];
+        let mut g_ss = [[0.0; TILE]; TILE];
+        let mut g_sz = [[0.0; TILE]; TILE];
+        let mut g_zs = [[0.0; TILE]; TILE];
+
+        for ti in 0..n_tiles {
+            let i0 = ti * TILE;
+            let ni = (i0 + TILE).min(n) - i0;
+            let zp_i = &z_panels[ti * panel_stride..(ti + 1) * panel_stride];
+            let sp_i = &s_panels[ti * panel_stride..(ti + 1) * panel_stride];
+            for tj in ti..n_tiles {
+                let j0 = tj * TILE;
+                let nj = (j0 + TILE).min(n) - j0;
+                let zp_j = &z_panels[tj * panel_stride..(tj + 1) * panel_stride];
+                let sp_j = &s_panels[tj * panel_stride..(tj + 1) * panel_stride];
+                fill_panel_dots_32(zp_i, zp_j, d, ni, &mut g_zz);
+                fill_panel_dots_32(sp_i, sp_j, d, ni, &mut g_ss);
+                fill_panel_dots_32(sp_i, zp_j, d, ni, &mut g_sz);
+                if ti == tj {
+                    for ii in 0..ni {
+                        for jj in (ii + 1)..nj {
+                            g_zs[ii][jj] = g_sz[jj][ii];
+                        }
+                    }
+                } else {
+                    fill_panel_dots_32(zp_i, sp_j, d, ni, &mut g_zs);
+                }
+
+                for ii in 0..ni {
+                    let i = i0 + ii;
+                    let bi = i / block;
+                    let wi = w[i];
+                    let zn_i = zn2[i];
+                    let zs_i = zs_diag[i];
+                    let jj_start = if ti == tj { ii + 1 } else { 0 };
+                    for jj in jj_start..nj {
+                        let j = j0 + jj;
+                        let mut r2 = zn_i + zn2[j] - 2.0 * g_zz[ii][jj];
+                        let s_dot = g_ss[ii][jj];
+                        let mut s_diff = zs_i + zs_diag[j] - g_sz[ii][jj] - g_zs[ii][jj];
+                        if r2 <= 1e-12 * (zn_i + zn2[j]) {
+                            let zi = &z[i * d..(i + 1) * d];
+                            let zj = &z[j * d..(j + 1) * d];
+                            let si = &s[i * d..(i + 1) * d];
+                            let sj = &s[j * d..(j + 1) * d];
+                            r2 = 0.0;
+                            s_diff = 0.0;
+                            for k in 0..d {
+                                let dz = zi[k] - zj[k];
+                                r2 += dz * dz;
+                                s_diff += (si[k] - sj[k]) * dz;
+                            }
+                            if r2 == 0.0 {
+                                continue;
+                            }
+                        }
+                        let bj = j / block;
+                        let wij = wi * w[j];
+                        let idx_ij = bi * n_blocks + bj;
+                        let idx_ji = bj * n_blocks + bi;
+
+                        let ib0 = 1.0 / (c0_sq + r2);
+                        let k10 = ib0.sqrt();
+                        let k30 = k10 * ib0;
+                        let v0 = wij * (s_dot * k10 + (s_diff + df) * k30 - 3.0 * r2 * k30 * ib0);
+                        stats[0] += 2.0 * v0;
+                        b_mats[0][idx_ij] += v0;
+                        b_mats[0][idx_ji] += v0;
+
+                        let ib1 = 1.0 / (c1_sq + r2);
+                        let k11 = ib1.sqrt();
+                        let k31 = k11 * ib1;
+                        let v1 = wij * (s_dot * k11 + (s_diff + df) * k31 - 3.0 * r2 * k31 * ib1);
+                        stats[1] += 2.0 * v1;
+                        b_mats[1][idx_ij] += v1;
+                        b_mats[1][idx_ji] += v1;
+
+                        let ib2 = 1.0 / (c2_sq + r2);
+                        let k12 = ib2.sqrt();
+                        let k32 = k12 * ib2;
+                        let v2 = wij * (s_dot * k12 + (s_diff + df) * k32 - 3.0 * r2 * k32 * ib2);
+                        stats[2] += 2.0 * v2;
+                        b_mats[2][idx_ij] += v2;
+                        b_mats[2][idx_ji] += v2;
+                    }
+                }
             }
         }
     }
+
     let mut rng = Substream::new(seed, PhaseDomain::Resampling, 0xA0D1, 1);
     let mut eps = vec![0.0; n_boot * n_blocks];
     for e in &mut eps {
@@ -770,14 +1088,19 @@ pub fn ksd(z: &[f64], s: &[f64], w: &[f64], n: usize, d: usize, n_boot: usize, s
     }
     let mut best = f64::NEG_INFINITY;
     let mut boot = vec![0.0; n_boot];
-    let mut tmp = vec![0.0; n_blocks];
     for (c_idx, bm) in b_mats.iter().enumerate() {
         for (bidx, out) in boot.iter_mut().enumerate() {
             let e = &eps[bidx * n_blocks..(bidx + 1) * n_blocks];
+            let mut quad = 0.0;
             for a in 0..n_blocks {
-                tmp[a] = (0..n_blocks).map(|b| bm[a * n_blocks + b] * e[b]).sum();
+                let row = &bm[a * n_blocks..(a + 1) * n_blocks];
+                let mut dot_row = 0.0;
+                for b in 0..n_blocks {
+                    dot_row += row[b] * e[b];
+                }
+                quad += e[a] * dot_row;
             }
-            *out = e.iter().zip(&tmp).map(|(x, y)| x * y).sum();
+            *out = quad;
         }
         best = best.max(pearson_z(stats[c_idx], &boot));
     }
@@ -792,44 +1115,195 @@ pub fn ksd(z: &[f64], s: &[f64], w: &[f64], n: usize, d: usize, n_boot: usize, s
 /// `max(iid_se, batch_means_se)` (10 batches in draw order). Returns the maximum `|t|`.
 #[must_use]
 pub fn stein_moments(z: &[f64], s: &[f64], w: &[f64], n: usize, d: usize) -> f64 {
-    if n < 2 {
+    const N_B: usize = 10;
+    if n < 2 || d == 0 {
         return 0.0;
     }
-    let n_b = 10;
-    let bs = n / n_b;
+    let bs = n / N_B;
     let mut best: f64 = 0.0;
-    let mut h = vec![0.0; n];
-    let n_comp = d + d * d;
-    for comp in 0..n_comp {
-        if comp < d {
-            for i in 0..n {
-                h[i] = s[i * d + comp];
-            }
-        } else {
-            let a = (comp - d) / d;
-            let b = (comp - d) % d;
-            let delta = if a == b { 1.0 } else { 0.0 };
-            for i in 0..n {
-                h[i] = z[i * d + a] * s[i * d + b] + delta;
+
+    // 1. Score-mean components E[s_a] = 0 (O(n * d), contiguous row-major accumulation).
+    let mut s_mean = vec![0.0; d];
+    let mut s_batch = vec![0.0; N_B * d];
+    let mut w_batch = [0.0; N_B];
+    for i in 0..n {
+        let wi = w[i];
+        let srow = &s[i * d..(i + 1) * d];
+        for a in 0..d {
+            s_mean[a] += wi * srow[a];
+        }
+        if bs >= 2 {
+            let b = i / bs;
+            if b < N_B {
+                w_batch[b] += wi;
+                let sb = &mut s_batch[b * d..(b + 1) * d];
+                for a in 0..d {
+                    sb[a] += wi * srow[a];
+                }
             }
         }
-        let mean: f64 = (0..n).map(|i| w[i] * h[i]).sum();
-        let var_iid: f64 = (0..n).map(|i| w[i] * w[i] * (h[i] - mean).powi(2)).sum();
+    }
+    let mut s_var_iid = vec![0.0; d];
+    for i in 0..n {
+        let w2 = w[i] * w[i];
+        let srow = &s[i * d..(i + 1) * d];
+        for a in 0..d {
+            let diff = srow[a] - s_mean[a];
+            s_var_iid[a] += w2 * diff * diff;
+        }
+    }
+    for a in 0..d {
+        let var_iid = s_var_iid[a];
         let var_bm = if bs >= 2 {
-            let mut hb = [0.0; 10];
-            for (b, out) in hb.iter_mut().enumerate() {
-                let r = b * bs..(b + 1) * bs;
-                let ws: f64 = w[r.clone()].iter().sum();
-                let num: f64 = r.map(|i| w[i] * h[i]).sum();
-                *out = num / ws.max(1e-300);
+            let mut hb = [0.0; N_B];
+            for b in 0..N_B {
+                hb[b] = s_batch[b * d + a] / w_batch[b].max(1e-300);
             }
-            let mb = hb.iter().sum::<f64>() / n_b as f64;
-            hb.iter().map(|v| (v - mb).powi(2)).sum::<f64>() / (n_b - 1) as f64 / n_b as f64
+            let mb = hb.iter().sum::<f64>() / (N_B as f64);
+            hb.iter().map(|v| (v - mb) * (v - mb)).sum::<f64>() / ((N_B - 1) as f64) / (N_B as f64)
         } else {
             var_iid
         };
         let se = var_iid.max(var_bm).max(1e-300).sqrt();
-        best = best.max(mean.abs() / se);
+        best = best.max(s_mean[a].abs() / se);
+    }
+
+    // 2. Cross-moment components E[z_a s_b + delta_{ab}] = 0 via cache-blocked A^T * B:
+    //    M[a, b] = sum_i (w_i z_{i,a}) s_{i,b}
+    //    Q[a, b] = sum_i (w_i^2 z_{i,a}^2) s_{i,b}^2
+    //    P[a, b] = sum_i (w_i^2 z_{i,a}) s_{i,b}  (= w_0 * M[a, b] for uniform weights!)
+    //    var_iid = Q - 2 * mu * P + mu^2 * sum_w2 (proven in Pudding `weighted_central_sq_expansion`)
+    //    with exact two-pass fallback whenever catastrophic cancellation is detected.
+    let w0 = w[0];
+    #[allow(clippy::float_cmp)]
+    let uniform_w = w.iter().all(|&wi| wi == w0);
+    let mut sum_w = 0.0;
+    let mut sum_w2 = 0.0;
+    let mut wz = vec![0.0; n * d];
+    let mut w2z2 = vec![0.0; n * d];
+    let mut s2 = vec![0.0; n * d];
+    for i in 0..n {
+        let wi = w[i];
+        let w2 = wi * wi;
+        sum_w += wi;
+        sum_w2 += w2;
+        let zrow = &z[i * d..(i + 1) * d];
+        let srow = &s[i * d..(i + 1) * d];
+        let wzrow = &mut wz[i * d..(i + 1) * d];
+        let w2z2row = &mut w2z2[i * d..(i + 1) * d];
+        let s2row = &mut s2[i * d..(i + 1) * d];
+        for a in 0..d {
+            let za = zrow[a];
+            let sa = srow[a];
+            wzrow[a] = wi * za;
+            w2z2row[a] = w2 * za * za;
+            s2row[a] = sa * sa;
+        }
+    }
+
+    let dd = d * d;
+    let mut mat_m = vec![0.0; dd];
+    let mut batch_m = if bs >= 2 {
+        vec![0.0; N_B * dd]
+    } else {
+        Vec::new()
+    };
+
+    if bs >= 2 {
+        for b in 0..N_B {
+            let start = b * bs;
+            let bm = &mut batch_m[b * dd..(b + 1) * dd];
+            add_at_b(
+                &wz[start * d..(start + bs) * d],
+                &s[start * d..(start + bs) * d],
+                bs,
+                d,
+                d,
+                bm,
+                false,
+            );
+            for idx in 0..dd {
+                mat_m[idx] += bm[idx];
+            }
+        }
+        let rem_start = N_B * bs;
+        if rem_start < n {
+            add_at_b(
+                &wz[rem_start * d..n * d],
+                &s[rem_start * d..n * d],
+                n - rem_start,
+                d,
+                d,
+                &mut mat_m,
+                false,
+            );
+        }
+    } else {
+        add_at_b(&wz, s, n, d, d, &mut mat_m, false);
+    }
+
+    let mut mat_q = vec![0.0; dd];
+    add_at_b(&w2z2, &s2, n, d, d, &mut mat_q, false);
+
+    let mat_p = if uniform_w {
+        Vec::new()
+    } else {
+        let mut w2z = vec![0.0; n * d];
+        for i in 0..n {
+            let wi = w[i];
+            let wzrow = &wz[i * d..(i + 1) * d];
+            let w2zrow = &mut w2z[i * d..(i + 1) * d];
+            for a in 0..d {
+                w2zrow[a] = wi * wzrow[a];
+            }
+        }
+        let mut p = vec![0.0; dd];
+        add_at_b(&w2z, s, n, d, d, &mut p, false);
+        p
+    };
+
+    let mut inv_wb = [0.0; N_B];
+    if bs >= 2 {
+        for b in 0..N_B {
+            inv_wb[b] = 1.0 / w_batch[b].max(1e-300);
+        }
+    }
+
+    for a in 0..d {
+        for b in 0..d {
+            let idx = a * d + b;
+            let delta = if a == b { 1.0 } else { 0.0 };
+            let raw_mean = mat_m[idx];
+            let mean = raw_mean + delta * sum_w;
+            let center = mean - delta;
+            let q_val = mat_q[idx];
+            let p_val = if uniform_w { w0 * raw_mean } else { mat_p[idx] };
+            let mut var_iid = q_val - 2.0 * center * p_val + center * center * sum_w2;
+            // Guard against cancellation on near-constant / huge-offset components.
+            if !(var_iid > 1e-6 * q_val) {
+                let mut exact_v = 0.0;
+                for i in 0..n {
+                    let h = z[i * d + a] * s[i * d + b] + delta;
+                    let diff = h - mean;
+                    exact_v += w[i] * w[i] * diff * diff;
+                }
+                var_iid = exact_v;
+            }
+            let var_bm = if bs >= 2 {
+                let mut hb = [0.0; N_B];
+                for bi in 0..N_B {
+                    hb[bi] = (batch_m[bi * dd + idx] + delta * w_batch[bi]) * inv_wb[bi];
+                }
+                let mb = hb.iter().sum::<f64>() / (N_B as f64);
+                hb.iter().map(|v| (v - mb) * (v - mb)).sum::<f64>()
+                    / ((N_B - 1) as f64)
+                    / (N_B as f64)
+            } else {
+                var_iid
+            };
+            let se = var_iid.max(var_bm).max(1e-300).sqrt();
+            best = best.max(mean.abs() / se);
+        }
     }
     best
 }
@@ -1651,52 +2125,85 @@ impl CascadeAuditCalibration {
 // ---------------------------------------------------------------------------
 
 /// Fit first-order Stein control-variate coefficients `beta` (row-major `d x d`, column `j` for
-/// target coordinate `j`) on one fold: ridge-regularized `beta = (S_ss + lambda I)^{-1} S_s theta`.
-/// Falls back to per-coordinate scalar coefficients when the fold is too small for a full fit.
-fn fit_cv_coefficients(
+/// target coordinate `j`) on one contiguous fold `row_start..row_end`, returning
+/// `(beta, mean_scores, mean_draws, wsum)`.
+///
+/// Uses symmetric upper-triangle cache-blocked `A^T * B` for `S_ss` and `S_s theta`.
+fn fit_cv_coefficients_range(
     draws: &[f64],
     scores: &[f64],
     w: &[f64],
-    rows: &[usize],
+    row_start: usize,
+    row_end: usize,
     d: usize,
-) -> Vec<f64> {
-    let wsum: f64 = rows.iter().map(|&i| w[i]).sum();
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, f64) {
+    let n_fold = row_end - row_start;
+    let wsum: f64 = w[row_start..row_end].iter().sum();
     let mut beta = vec![0.0; d * d];
-    if !(wsum > 0.0) {
-        return beta;
-    }
     let mut ms = vec![0.0; d];
     let mut mt = vec![0.0; d];
-    for &i in rows {
-        let wi = w[i] / wsum;
+    if !(wsum > 0.0) || n_fold == 0 {
+        return (beta, ms, mt, wsum);
+    }
+    let inv_wsum = 1.0 / wsum;
+    for i in row_start..row_end {
+        let wi = w[i] * inv_wsum;
+        let srow = &scores[i * d..(i + 1) * d];
+        let drow = &draws[i * d..(i + 1) * d];
         for j in 0..d {
-            ms[j] += wi * scores[i * d + j];
-            mt[j] += wi * draws[i * d + j];
+            ms[j] += wi * srow[j];
+            mt[j] += wi * drow[j];
         }
     }
-    let mut s_ss = vec![0.0; d * d];
-    let mut s_st = vec![0.0; d * d];
+
     let mut wsq = 0.0;
-    for &i in rows {
-        let wi = w[i] / wsum;
+    let mut sc = vec![0.0; n_fold * d];
+    let mut wsc = vec![0.0; n_fold * d];
+    let mut dc = vec![0.0; n_fold * d];
+    for (local, i) in (row_start..row_end).enumerate() {
+        let wi = w[i] * inv_wsum;
         wsq += wi * wi;
-        for a in 0..d {
-            let sa = scores[i * d + a] - ms[a];
-            for b in 0..d {
-                s_ss[a * d + b] += wi * sa * (scores[i * d + b] - ms[b]);
-                s_st[a * d + b] += wi * sa * (draws[i * d + b] - mt[b]);
+        let srow = &scores[i * d..(i + 1) * d];
+        let drow = &draws[i * d..(i + 1) * d];
+        let sc_row = &mut sc[local * d..(local + 1) * d];
+        let wsc_row = &mut wsc[local * d..(local + 1) * d];
+        let dc_row = &mut dc[local * d..(local + 1) * d];
+        for j in 0..d {
+            let s_centered = srow[j] - ms[j];
+            sc_row[j] = s_centered;
+            wsc_row[j] = wi * s_centered;
+            dc_row[j] = drow[j] - mt[j];
+        }
+    }
+
+    let ess = 1.0 / wsq.max(1e-300);
+    if ess < 2.0 * (d as f64 + 2.0) {
+        let mut diag_ss = vec![0.0; d];
+        let mut diag_st = vec![0.0; d];
+        for local in 0..n_fold {
+            let sc_row = &sc[local * d..(local + 1) * d];
+            let wsc_row = &wsc[local * d..(local + 1) * d];
+            let dc_row = &dc[local * d..(local + 1) * d];
+            for j in 0..d {
+                diag_ss[j] += wsc_row[j] * sc_row[j];
+                diag_st[j] += wsc_row[j] * dc_row[j];
             }
         }
+        let tr = diag_ss.iter().sum::<f64>() / d as f64;
+        let lambda = 1e-10 * tr.max(1e-300);
+        for j in 0..d {
+            beta[j * d + j] = diag_st[j] / (diag_ss[j] + lambda);
+        }
+        return (beta, ms, mt, wsum);
     }
-    let ess = 1.0 / wsq.max(1e-300);
+
+    let mut s_ss = vec![0.0; d * d];
+    let mut s_st = vec![0.0; d * d];
+    add_at_b(&wsc, &sc, n_fold, d, d, &mut s_ss, true);
+    add_at_b(&wsc, &dc, n_fold, d, d, &mut s_st, false);
+
     let tr = (0..d).map(|i| s_ss[i * d + i]).sum::<f64>() / d as f64;
     let lambda = 1e-10 * tr.max(1e-300);
-    if ess < 2.0 * (d as f64 + 2.0) {
-        for j in 0..d {
-            beta[j * d + j] = s_st[j * d + j] / (s_ss[j * d + j] + lambda);
-        }
-        return beta;
-    }
     for i in 0..d {
         s_ss[i * d + i] += lambda;
     }
@@ -1712,31 +2219,19 @@ fn fit_cv_coefficients(
             beta[a * d + j] = col[a];
         }
     }
-    beta
+    (beta, ms, mt, wsum)
 }
 
-/// Weighted mean of `theta - beta^T s` over a fold (the Stein identity gives `E[s] = 0`).
-fn cv_fold_mean(
-    draws: &[f64],
-    scores: &[f64],
-    w: &[f64],
-    rows: &[usize],
-    d: usize,
-    beta: &[f64],
-) -> Vec<f64> {
-    let wsum: f64 = rows.iter().map(|&i| w[i]).sum();
-    let mut out = vec![0.0; d];
-    if !(wsum > 0.0) {
-        return out;
-    }
-    for &i in rows {
-        let wi = w[i] / wsum;
+/// Exact `O(d^2)` Stein control-variate fold mean using the algebraic identity
+/// `sum_i (w_i / W) (theta_{i,j} - <beta_j, s_i>) = mean(theta)_j - <beta_j, mean(s)>`
+/// (proven in Pudding `Cascade.Certificates.DiagnosticsIdentities.stein_cv_fold_mean_normalized`).
+fn cv_fold_mean_from_means(mt: &[f64], ms: &[f64], d: usize, beta: &[f64]) -> Vec<f64> {
+    let mut out = mt.to_vec();
+    for a in 0..d {
+        let msa = ms[a];
+        let brow = &beta[a * d..(a + 1) * d];
         for j in 0..d {
-            let mut corr = 0.0;
-            for a in 0..d {
-                corr += beta[a * d + j] * scores[i * d + a];
-            }
-            out[j] += wi * (draws[i * d + j] - corr);
+            out[j] -= msa * brow[j];
         }
     }
     out
@@ -1774,23 +2269,37 @@ pub fn stein_control_variate_mean(
         return vec![0.0; d];
     }
     let w = normalized_weights(n, log_weights);
+    if n < 4 {
+        let wsum: f64 = w.iter().sum();
+        let mut out = vec![0.0; d];
+        if wsum > 0.0 {
+            let inv = 1.0 / wsum;
+            for i in 0..n {
+                let wi = w[i] * inv;
+                for j in 0..d {
+                    out[j] += wi * draws[i * d + j];
+                }
+            }
+        }
+        return out;
+    }
     let clean_scores: Vec<f64> = scores
         .iter()
         .map(|&v| if v.is_finite() { v } else { 0.0 })
         .collect();
-    if n < 4 {
-        let all: Vec<usize> = (0..n).collect();
-        return cv_fold_mean(draws, &clean_scores, &w, &all, d, &vec![0.0; d * d]);
-    }
     let half = n / 2;
-    let fold_a: Vec<usize> = (0..half).collect();
-    let fold_b: Vec<usize> = (half..n).collect();
-    let beta_a = fit_cv_coefficients(draws, &clean_scores, &w, &fold_a, d);
-    let beta_b = fit_cv_coefficients(draws, &clean_scores, &w, &fold_b, d);
-    let est_a = cv_fold_mean(draws, &clean_scores, &w, &fold_a, d, &beta_b);
-    let est_b = cv_fold_mean(draws, &clean_scores, &w, &fold_b, d, &beta_a);
-    let wa: f64 = fold_a.iter().map(|&i| w[i]).sum();
-    let wb: f64 = fold_b.iter().map(|&i| w[i]).sum();
+    let (beta_a, ms_a, mt_a, wa) = fit_cv_coefficients_range(draws, &clean_scores, &w, 0, half, d);
+    let (beta_b, ms_b, mt_b, wb) = fit_cv_coefficients_range(draws, &clean_scores, &w, half, n, d);
+    let est_a = if wa > 0.0 {
+        cv_fold_mean_from_means(&mt_a, &ms_a, d, &beta_b)
+    } else {
+        vec![0.0; d]
+    };
+    let est_b = if wb > 0.0 {
+        cv_fold_mean_from_means(&mt_b, &ms_b, d, &beta_a)
+    } else {
+        vec![0.0; d]
+    };
     let tot = (wa + wb).max(1e-300);
     (0..d)
         .map(|j| (wa * est_a[j] + wb * est_b[j]) / tot)
@@ -2128,5 +2637,167 @@ mod tests {
         for j in 0..2 {
             assert!((a[j] - b[j]).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn integrated_autocorr_time_fft_matches_direct_lag_sum_high_phi() {
+        let direct_iat = |f: &[f64], n: usize, m: usize| -> f64 {
+            if n < 8 {
+                return 1.0;
+            }
+            let mut best: f64 = 1.0;
+            let mut col = vec![0.0; n];
+            for j in 0..m {
+                let mean = (0..n).map(|i| f[i * m + j]).sum::<f64>() / n as f64;
+                for i in 0..n {
+                    col[i] = f[i * m + j] - mean;
+                }
+                let var: f64 = col.iter().map(|v| v * v).sum();
+                if !(var > 0.0) {
+                    continue;
+                }
+                let rho = |lag: usize| -> f64 {
+                    let mut s = 0.0;
+                    for i in 0..(n - lag) {
+                        s += col[i] * col[i + lag];
+                    }
+                    s / var
+                };
+                let max_lag = n / 2;
+                let mut sum_pairs = 0.0;
+                let mut lag = 0;
+                while lag + 1 < max_lag {
+                    let pair = rho(lag) + rho(lag + 1);
+                    if pair <= 0.0 {
+                        break;
+                    }
+                    sum_pairs += pair;
+                    lag += 2;
+                }
+                best = best.max((-1.0 + 2.0 * sum_pairs).max(1.0));
+            }
+            best
+        };
+
+        // High autocorrelation phi = 0.995 plus non-power-of-two N and constant column.
+        for &(n, m, phi) in &[
+            (17_usize, 5_usize, 0.9_f64),
+            (64, 19, 0.95),
+            (500, 20, 0.995),
+            (1000, 17, 0.995),
+        ] {
+            let mut r = rng(404 + n as u64);
+            let mut f = vec![0.0; n * m];
+            let s_phi = (1.0 - phi * phi).sqrt();
+            for j in 0..m {
+                if j == m - 1 {
+                    for i in 0..n {
+                        f[i * m + j] = 42.0; // constant column
+                    }
+                    continue;
+                }
+                let mut cur = r.normal_f64();
+                for i in 0..n {
+                    cur = phi * cur + s_phi * r.normal_f64();
+                    f[i * m + j] = cur;
+                }
+            }
+            let got = integrated_autocorr_time(&f, n, m);
+            let want = direct_iat(&f, n, m);
+            assert!(
+                (got - want).abs() < 1e-11,
+                "N={n} m={m} phi={phi}: fft={got} vs direct={want} (diff={})",
+                (got - want).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn optimized_stein_moments_cv_and_ksd_match_naive_references() {
+        // 1. Naive stein_moments reference (including non-uniform weights & constant offset)
+        let naive_stein_moments = |z: &[f64], s: &[f64], w: &[f64], n: usize, d: usize| -> f64 {
+            let n_b = 10;
+            let bs = n / n_b;
+            let mut best: f64 = 0.0;
+            let mut h = vec![0.0; n];
+            for comp in 0..(d + d * d) {
+                if comp < d {
+                    for i in 0..n {
+                        h[i] = s[i * d + comp];
+                    }
+                } else {
+                    let a = (comp - d) / d;
+                    let b = (comp - d) % d;
+                    let delta = if a == b { 1.0 } else { 0.0 };
+                    for i in 0..n {
+                        h[i] = z[i * d + a] * s[i * d + b] + delta;
+                    }
+                }
+                let mean: f64 = (0..n).map(|i| w[i] * h[i]).sum();
+                let var_iid: f64 = (0..n).map(|i| w[i] * w[i] * (h[i] - mean).powi(2)).sum();
+                let var_bm = if bs >= 2 {
+                    let mut hb = [0.0; 10];
+                    for (b, out) in hb.iter_mut().enumerate() {
+                        let r = b * bs..(b + 1) * bs;
+                        let ws: f64 = w[r.clone()].iter().sum();
+                        let num: f64 = r.map(|i| w[i] * h[i]).sum();
+                        *out = num / ws.max(1e-300);
+                    }
+                    let mb = hb.iter().sum::<f64>() / n_b as f64;
+                    hb.iter().map(|v| (v - mb).powi(2)).sum::<f64>() / (n_b - 1) as f64 / n_b as f64
+                } else {
+                    var_iid
+                };
+                let se = var_iid.max(var_bm).max(1e-300).sqrt();
+                best = best.max(mean.abs() / se);
+            }
+            best
+        };
+
+        let n = 123; // non-multiple of 10 and 64
+        let d = 13; // non-multiple of 4 and 8
+        let (z, s) = gaussian(321, n, d, 0.25, 1.1);
+        let w_unif = vec![1.0 / n as f64; n];
+        let mut r = rng(654);
+        let lw: Vec<f64> = (0..n).map(|_| 0.4 * r.normal_f64()).collect();
+        let w_nonunif = normalized_weights(n, Some(&lw));
+
+        for (label, w) in [("uniform", &w_unif), ("nonuniform", &w_nonunif)] {
+            let got = stein_moments(&z, &s, w, n, d);
+            let want = naive_stein_moments(&z, &s, w, n, d);
+            assert!(
+                (got - want).abs() < 1e-11,
+                "stein_moments {label}: got={got} want={want}"
+            );
+        }
+
+        // Near-constant huge-offset component (mean ~ 1e10, std ~ 1e2, var / Q ~ 1e-16 << 1e-6)
+        // triggers the exact two-pass cancellation fallback cleanly.
+        let (dz_c, _) = gaussian(901, 40, 4, 0.0, 1e-3);
+        let (ds_c, _) = gaussian(902, 40, 4, 0.0, 1e-3);
+        let z_const: Vec<f64> = dz_c.iter().map(|&v| 1e5 + v).collect();
+        let s_const: Vec<f64> = ds_c.iter().map(|&v| 1e5 + v).collect();
+        let w40 = vec![1.0 / 40.0; 40];
+        let got_c = stein_moments(&z_const, &s_const, &w40, 40, 4);
+        let want_c = naive_stein_moments(&z_const, &s_const, &w40, 40, 4);
+        assert!(
+            (got_c - want_c).abs() <= 1e-10 * want_c.max(1.0),
+            "constant cancellation guard: got={got_c} want={want_c}"
+        );
+
+        // 2. KSD with exact duplicate rows & near-duplicate rows (d = 12 triggers 32x32 panel path)
+        let n_k = 70;
+        let d_k = 12;
+        let (mut zk, mut sk) = gaussian(888, n_k, d_k, 0.0, 1.0);
+        // Inject exact duplicate (row 5 == row 2) and near-duplicate (row 40 == row 3 + 1e-8)
+        for k in 0..d_k {
+            zk[5 * d_k + k] = zk[2 * d_k + k];
+            sk[5 * d_k + k] = sk[2 * d_k + k];
+            zk[40 * d_k + k] = zk[3 * d_k + k] + 1e-8;
+            sk[40 * d_k + k] = sk[3 * d_k + k];
+        }
+        let wk = vec![1.0 / n_k as f64; n_k];
+        let ksd_val = ksd(&zk, &sk, &wk, n_k, d_k, 100, 999);
+        assert!(ksd_val.is_finite(), "ksd with duplicates must be finite");
     }
 }

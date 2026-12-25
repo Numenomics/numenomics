@@ -1609,57 +1609,96 @@ pub fn compute_psis_loo(
         vec![-(n_draws as f64).ln(); n_draws]
     };
 
+    // Process observations in contiguous strips of `strip` columns for cache-friendly reads from
+    // row-major `log_lik[s * n_obs + i]` and deterministic parallel/serial collect order.
+    let strip: usize = 16;
+    let n_strips = n_obs.div_ceil(strip);
+    let eval_strip = |strip_idx: usize| -> Option<Vec<(f64, f64, f64)>> {
+        let i0 = strip_idx * strip;
+        let i1 = (i0 + strip).min(n_obs);
+        let width = i1 - i0;
+
+        // Transpose this contiguous observation strip into `[width][n_draws]` in one sequential pass.
+        let mut strip_ll = vec![0.0; width * n_draws];
+        for s in 0..n_draws {
+            let row = &log_lik[s * n_obs + i0..s * n_obs + i1];
+            for local in 0..width {
+                strip_ll[local * n_draws + s] = row[local];
+            }
+        }
+
+        let mut col_terms = vec![0.0; n_draws];
+        let mut loo_lw = vec![0.0; n_draws];
+        let mut out = Vec::with_capacity(width);
+
+        for local in 0..width {
+            let obs_ll = &strip_ll[local * n_draws..(local + 1) * n_draws];
+            let mut any_finite = false;
+            for s in 0..n_draws {
+                let ll_si = obs_ll[s];
+                let lsw = log_sw[s];
+                let lppd_t = lsw + ll_si;
+                col_terms[s] = lppd_t;
+                if lppd_t.is_finite() {
+                    any_finite = true;
+                }
+                loo_lw[s] = if lsw.is_finite() {
+                    lsw - ll_si
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+            if !any_finite {
+                return None;
+            }
+            let lppd_i = log_sum_exp(&col_terms);
+
+            let hz = compute_hz_psis(&loo_lw, policy);
+            let k_i = match hz.tail_index {
+                TailIndexOutcome::Finite(k) | TailIndexOutcome::TiedWeightsSentinel(k) => k,
+                TailIndexOutcome::TiedWeightsUndefined => f64::INFINITY,
+            };
+
+            let mut any_elpd = false;
+            for s in 0..n_draws {
+                let w_s = hz.smoothed_log_weights[s];
+                let term = if w_s.is_finite() {
+                    w_s + obs_ll[s]
+                } else {
+                    f64::NEG_INFINITY
+                };
+                col_terms[s] = term;
+                if term.is_finite() {
+                    any_elpd = true;
+                }
+            }
+            if !any_elpd {
+                return None;
+            }
+            let elpd_i = log_sum_exp(&col_terms);
+            out.push((lppd_i, k_i, elpd_i));
+        }
+        Some(out)
+    };
+
+    #[cfg(feature = "parallel")]
+    let strip_results: Vec<Option<Vec<(f64, f64, f64)>>> =
+        (0..n_strips).into_par_iter().map(eval_strip).collect();
+    #[cfg(not(feature = "parallel"))]
+    let strip_results: Vec<Option<Vec<(f64, f64, f64)>>> = (0..n_strips).map(eval_strip).collect();
+
     let mut pointwise_elpd = Vec::with_capacity(n_obs);
     let mut pointwise_lppd = Vec::with_capacity(n_obs);
     let mut pointwise_k = Vec::with_capacity(n_obs);
-    let mut col_terms = vec![0.0; n_draws];
-    let mut loo_lw = vec![0.0; n_draws];
-
-    for i in 0..n_obs {
-        let mut any_finite = false;
-        for s in 0..n_draws {
-            let ll_si = log_lik[s * n_obs + i];
-            let lppd_t = log_sw[s] + ll_si;
-            col_terms[s] = lppd_t;
-            if lppd_t.is_finite() {
-                any_finite = true;
-            }
-            loo_lw[s] = if log_sw[s].is_finite() {
-                log_sw[s] - ll_si
-            } else {
-                f64::NEG_INFINITY
-            };
-        }
-        if !any_finite {
+    for chunk_opt in strip_results {
+        let Some(chunk) = chunk_opt else {
             return Ok(zero_mass());
-        }
-        pointwise_lppd.push(log_sum_exp(&col_terms));
-
-        let hz = compute_hz_psis(&loo_lw, policy);
-        let k_i = match hz.tail_index {
-            TailIndexOutcome::Finite(k) | TailIndexOutcome::TiedWeightsSentinel(k) => k,
-            TailIndexOutcome::TiedWeightsUndefined => f64::INFINITY,
         };
-        pointwise_k.push(k_i);
-
-        let mut any_elpd = false;
-        for s in 0..n_draws {
-            let ll_si = log_lik[s * n_obs + i];
-            let w_s = hz.smoothed_log_weights[s];
-            let term = if w_s.is_finite() {
-                w_s + ll_si
-            } else {
-                f64::NEG_INFINITY
-            };
-            col_terms[s] = term;
-            if term.is_finite() {
-                any_elpd = true;
-            }
+        for (lppd_i, k_i, elpd_i) in chunk {
+            pointwise_lppd.push(lppd_i);
+            pointwise_k.push(k_i);
+            pointwise_elpd.push(elpd_i);
         }
-        if !any_elpd {
-            return Ok(zero_mass());
-        }
-        pointwise_elpd.push(log_sum_exp(&col_terms));
     }
 
     let elpd_loo: f64 = pointwise_elpd.iter().sum();
@@ -5016,4 +5055,103 @@ pub fn solve_hodge_model_comparison(
         is_single_edge_identifiable,
         result,
     })
+}
+
+#[cfg(test)]
+mod psis_loo_parity_tests {
+    use super::*;
+
+    #[allow(clippy::cast_precision_loss)]
+    fn serial_psis_loo_ref(
+        log_lik: &[f64],
+        n_draws: usize,
+        n_obs: usize,
+        sample_weights: Option<&[f64]>,
+        policy: TiedWeightsPolicy,
+    ) -> (f64, Vec<f64>, Vec<f64>) {
+        let log_sw: Vec<f64> = if let Some(sw) = sample_weights {
+            let log_sum = sw.iter().sum::<f64>().ln();
+            sw.iter()
+                .map(|&w| {
+                    if w > 0.0 {
+                        w.ln() - log_sum
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                })
+                .collect()
+        } else {
+            vec![-(n_draws as f64).ln(); n_draws]
+        };
+        let mut pw_elpd = Vec::with_capacity(n_obs);
+        let mut pw_k = Vec::with_capacity(n_obs);
+        let mut col_terms = vec![0.0; n_draws];
+        let mut loo_lw = vec![0.0; n_draws];
+        for i in 0..n_obs {
+            for s in 0..n_draws {
+                let ll_si = log_lik[s * n_obs + i];
+                col_terms[s] = log_sw[s] + ll_si;
+                loo_lw[s] = if log_sw[s].is_finite() {
+                    log_sw[s] - ll_si
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+            let hz = compute_hz_psis(&loo_lw, policy);
+            let k_i = match hz.tail_index {
+                TailIndexOutcome::Finite(k) | TailIndexOutcome::TiedWeightsSentinel(k) => k,
+                TailIndexOutcome::TiedWeightsUndefined => f64::INFINITY,
+            };
+            pw_k.push(k_i);
+            for s in 0..n_draws {
+                let w_s = hz.smoothed_log_weights[s];
+                col_terms[s] = if w_s.is_finite() {
+                    w_s + log_lik[s * n_obs + i]
+                } else {
+                    f64::NEG_INFINITY
+                };
+            }
+            pw_elpd.push(log_sum_exp(&col_terms));
+        }
+        let elpd = pw_elpd.iter().sum();
+        (elpd, pw_elpd, pw_k)
+    }
+
+    #[test]
+    fn compute_psis_loo_strip_parallel_matches_serial_bit_for_bit() {
+        let mut rng = Substream::new(4242, PhaseDomain::Production, 8, 0);
+        for &n_obs in &[1_usize, 15, 16, 17, 50] {
+            let n_draws = 200;
+            let mut ll = vec![0.0; n_draws * n_obs];
+            rng.fill_normal_f64(&mut ll);
+            for v in &mut ll {
+                *v = -1.2 + 0.3 * *v;
+            }
+            let sw: Vec<f64> = (0..n_draws)
+                .map(|i| {
+                    if i % 25 == 0 {
+                        0.0
+                    } else {
+                        0.5 + rng.uniform_f64()
+                    }
+                })
+                .collect();
+
+            for weights in [None, Some(sw.as_slice())] {
+                let res =
+                    compute_psis_loo(&ll, n_draws, n_obs, weights, TiedWeightsPolicy::Undefined)
+                        .unwrap();
+                assert_eq!(res.status, PsisLooStatus::Ok);
+                let (want_elpd, want_pw, want_k) =
+                    serial_psis_loo_ref(&ll, n_draws, n_obs, weights, TiedWeightsPolicy::Undefined);
+                assert_eq!(res.elpd_loo.unwrap().to_bits(), want_elpd.to_bits());
+                for (g, w) in res.pointwise_elpd.iter().zip(want_pw.iter()) {
+                    assert_eq!(g.to_bits(), w.to_bits());
+                }
+                for (g, w) in res.pointwise_k.iter().zip(want_k.iter()) {
+                    assert_eq!(g.to_bits(), w.to_bits());
+                }
+            }
+        }
+    }
 }

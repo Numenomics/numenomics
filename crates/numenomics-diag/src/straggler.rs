@@ -38,7 +38,9 @@ pub struct StragglerTelemetry {
     pub balance_ratio: f64,
 }
 
-/// Compute Paper 11 post-warmup prefix-survival telemetry.
+/// Compute Paper 11 post-warmup prefix-survival telemetry in `O(T + U)` time via histogram +
+/// reverse suffix sum (proven bit-exact to `O(T * U)` filtering in Pudding
+/// `Cascade.Certificates.DiagnosticsIdentities.straggler_suffix_sum_card`).
 ///
 /// Each entry in `completed_steps_per_unit` is the number of committed post-warmup steps
 /// completed by that unit; values exceeding `planned_steps_per_unit` are clamped to
@@ -61,30 +63,32 @@ pub fn compute_straggler_telemetry(
     let n_units = completed_steps_per_unit.len();
     let n_units_f = n_units as f64;
 
-    let clamped: Vec<usize> = completed_steps_per_unit
-        .iter()
-        .map(|&s| s.min(planned_steps_per_unit))
-        .collect();
-
-    let mut prefix_survival = Vec::with_capacity(planned_steps_per_unit);
-    let mut sum_survival = 0.0;
-    for t in 1..=planned_steps_per_unit {
-        let alive = clamped.iter().filter(|&&c| c >= t).count();
-        let frac = (alive as f64) / n_units_f;
-        prefix_survival.push(frac);
-        sum_survival += frac;
+    // Single O(U) pass: clamp, build exact histogram, and accumulate min/max/sum.
+    let mut hist = vec![0_usize; planned_steps_per_unit + 1];
+    let mut min_completed_steps = usize::MAX;
+    let mut max_completed_steps = 0_usize;
+    let mut sum_completed: usize = 0;
+    for &s in completed_steps_per_unit {
+        let c = s.min(planned_steps_per_unit);
+        hist[c] += 1;
+        min_completed_steps = min_completed_steps.min(c);
+        max_completed_steps = max_completed_steps.max(c);
+        sum_completed += c;
     }
 
-    let mean_prefix_survival = sum_survival / (planned_steps_per_unit as f64);
-    let full_completed = clamped
-        .iter()
-        .filter(|&&c| c == planned_steps_per_unit)
-        .count();
-    let full_completion_rate = (full_completed as f64) / n_units_f;
+    // Reverse O(T) suffix sum: alive(t) = alive(t + 1) + hist[t].
+    let mut prefix_survival = vec![0.0; planned_steps_per_unit];
+    let mut alive: usize = 0;
+    for t in (1..=planned_steps_per_unit).rev() {
+        alive += hist[t];
+        prefix_survival[t - 1] = (alive as f64) / n_units_f;
+    }
 
-    let min_completed_steps = clamped.iter().copied().min().unwrap_or(0);
-    let max_completed_steps = clamped.iter().copied().max().unwrap_or(0);
-    let mean_completed = (clamped.iter().sum::<usize>() as f64) / n_units_f;
+    // Accumulate in ascending t = 1..=T order for bit-exact parity with forward summation.
+    let sum_survival: f64 = prefix_survival.iter().sum();
+    let mean_prefix_survival = sum_survival / (planned_steps_per_unit as f64);
+    let full_completion_rate = (hist[planned_steps_per_unit] as f64) / n_units_f;
+    let mean_completed = (sum_completed as f64) / n_units_f;
     let balance_ratio = if max_completed_steps == 0 {
         1.0
     } else {
@@ -101,4 +105,83 @@ pub fn compute_straggler_telemetry(
         max_completed_steps,
         balance_ratio,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_core::rng::{PhaseDomain, Substream};
+
+    #[allow(clippy::cast_precision_loss)]
+    fn ref_straggler(completed: &[usize], planned: usize) -> StragglerTelemetry {
+        let u = completed.len();
+        let uf = u as f64;
+        let clamped: Vec<usize> = completed.iter().map(|&s| s.min(planned)).collect();
+        let mut prefix_survival = Vec::with_capacity(planned);
+        let mut sum_survival = 0.0;
+        for t in 1..=planned {
+            let alive = clamped.iter().filter(|&&c| c >= t).count();
+            let frac = (alive as f64) / uf;
+            prefix_survival.push(frac);
+            sum_survival += frac;
+        }
+        let mean_prefix_survival = sum_survival / (planned as f64);
+        let full_completed = clamped.iter().filter(|&&c| c == planned).count();
+        let full_completion_rate = (full_completed as f64) / uf;
+        let min_completed_steps = clamped.iter().copied().min().unwrap_or(0);
+        let max_completed_steps = clamped.iter().copied().max().unwrap_or(0);
+        let mean_completed = (clamped.iter().sum::<usize>() as f64) / uf;
+        let balance_ratio = if max_completed_steps == 0 {
+            1.0
+        } else {
+            mean_completed / (max_completed_steps as f64)
+        };
+        StragglerTelemetry {
+            planned_steps_per_unit: planned,
+            n_units: u,
+            prefix_survival,
+            mean_prefix_survival,
+            full_completion_rate,
+            min_completed_steps,
+            max_completed_steps,
+            balance_ratio,
+        }
+    }
+
+    #[test]
+    fn histogram_suffix_sum_is_bit_exact_with_reference() {
+        let mut rng = Substream::new(1111, PhaseDomain::Production, 3, 0);
+        let cases: Vec<(Vec<usize>, usize)> = vec![
+            (vec![0, 0, 0, 0], 10),
+            (vec![10, 10, 10], 10),
+            (vec![0, 1, 5, 10, 15, 999], 10),
+            (vec![3], 1),
+            (
+                (0..512).map(|_| (rng.next_u32() as usize) % 600).collect(),
+                500,
+            ),
+        ];
+
+        for (completed, planned) in cases {
+            let got = compute_straggler_telemetry(&completed, planned).unwrap();
+            let want = ref_straggler(&completed, planned);
+            assert_eq!(got.planned_steps_per_unit, want.planned_steps_per_unit);
+            assert_eq!(got.n_units, want.n_units);
+            assert_eq!(got.min_completed_steps, want.min_completed_steps);
+            assert_eq!(got.max_completed_steps, want.max_completed_steps);
+            assert_eq!(
+                got.mean_prefix_survival.to_bits(),
+                want.mean_prefix_survival.to_bits()
+            );
+            assert_eq!(
+                got.full_completion_rate.to_bits(),
+                want.full_completion_rate.to_bits()
+            );
+            assert_eq!(got.balance_ratio.to_bits(), want.balance_ratio.to_bits());
+            assert_eq!(got.prefix_survival.len(), want.prefix_survival.len());
+            for (g, w) in got.prefix_survival.iter().zip(want.prefix_survival.iter()) {
+                assert_eq!(g.to_bits(), w.to_bits());
+            }
+        }
+    }
 }
