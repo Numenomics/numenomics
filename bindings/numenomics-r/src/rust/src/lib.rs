@@ -12,6 +12,7 @@
 use std::ffi::c_int;
 #[cfg(feature = "r-runtime")]
 use std::ffi::c_void;
+use std::path::Path;
 
 use extendr_api::prelude::*;
 use numenomics_core::golden::{
@@ -23,9 +24,11 @@ use numenomics_core::oracle::{
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::{InferenceResult, ResultPayload};
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_engine::cascade::{V06RunConfig, V06RunOutput, run_cascade_v06};
+use numenomics_engine::cascade::{V06RunConfig, V06RunOutput, run_cascade_v06_with_model};
+use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::stan::{gq_seed_from_root, model_construction_seed_from_root};
-use numenomics_engine::vnext::target::{SyncOracleTarget, Target};
+use numenomics_engine::stan_lift::{StanSource, lift_stan_model};
+use numenomics_engine::vnext::target::{SyncHvpOracleTarget, SyncOracleTarget, Target};
 use numenomics_engine::{
     BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy, NutsConfig, run_nuts_local_with_config,
     run_nuts_parallel,
@@ -277,6 +280,7 @@ fn build_cascade_config(
 
 fn execute_cascade<T: Target + Sync>(
     target: &T,
+    model: Option<&ModelGraph>,
     cfg: &V06RunConfig,
     n_threads: i32,
 ) -> extendr_api::Result<V06RunOutput> {
@@ -287,10 +291,10 @@ fn execute_cascade<T: Target + Sync>(
                 .num_threads(threads)
                 .build()
                 .map_err(|e| Error::Other(format!("failed to create Rayon thread pool: {e}")))?;
-            return Ok(pool.install(|| run_cascade_v06(target, cfg)));
+            return Ok(pool.install(|| run_cascade_v06_with_model(target, model, cfg)));
         }
     }
-    Ok(run_cascade_v06(target, cfg))
+    Ok(run_cascade_v06_with_model(target, model, cfg))
 }
 
 fn cascade_log_weights_col_major(
@@ -354,7 +358,7 @@ fn run_cascade_on_target<T: Target + Sync>(
     n_threads: i32,
     include_lp: bool,
 ) -> extendr_api::Result<List> {
-    let out = execute_cascade(target, cfg, n_threads)?;
+    let out = execute_cascade(target, None, cfg, n_threads)?;
     let mut param_names = base_param_names.to_vec();
     if include_lp {
         param_names.push("lp__".to_owned());
@@ -392,6 +396,7 @@ fn run_cascade_on_target<T: Target + Sync>(
 }
 
 #[extendr]
+#[allow(clippy::too_many_arguments)]
 fn r_sample_golden_cascade(
     target: &str,
     dim: i32,
@@ -462,7 +467,15 @@ fn r_sample_golden_cascade(
     }
 }
 
+fn nullable(value: Nullable<&str>) -> Option<&str> {
+    match value {
+        NotNull(v) => Some(v),
+        Null => None,
+    }
+}
+
 #[extendr]
+#[allow(clippy::too_many_arguments)]
 fn r_sample_stan_cascade(
     lib_path: &str,
     data_json: Nullable<&str>,
@@ -478,6 +491,8 @@ fn r_sample_stan_cascade(
     include_gq: bool,
     include_lp: bool,
     non_threaded_policy: &str,
+    stan_file: Nullable<&str>,
+    mir_cache_dir: &str,
 ) -> extendr_api::Result<List> {
     let mut cascade_cfg = build_cascade_config(
         n_chains,
@@ -503,14 +518,32 @@ fn r_sample_stan_cascade(
         .with_model_construction_seed(model_construction_seed_from_root(cascade_cfg.seed))
         .with_gq_seed(gq_seed_from_root(cascade_cfg.seed, 0))
         .with_non_threaded_policy(policy);
-    if let NotNull(data) = data_json {
+    let data_json = nullable(data_json);
+    if let Some(data) = data_json {
         bs_cfg = bs_cfg.with_data_json(data);
     }
 
     let oracle = BridgeStanOracle::open(bs_cfg).map_err(|e| Error::Other(e.to_string()))?;
+    // Nobody vouches that `stan_file` is the source of `lib_path`, so an unchecked lift is not used.
+    cascade_cfg.require_certified_lift = true;
+    let stan_file = nullable(stan_file).filter(|s| !s.trim().is_empty());
+    let cache_dir = (!mir_cache_dir.trim().is_empty()).then(|| Path::new(mir_cache_dir));
+    let lifted = stan_file.map(|file| {
+        lift_stan_model(
+            StanSource::Stan {
+                file: Path::new(file),
+                stanc: None,
+                cache_dir,
+            },
+            data_json,
+        )
+    });
     let desc = oracle.descriptor();
     let thread_safe = desc.affinity == ExecutionAffinity::ConcurrentWorkers;
-    cascade_cfg.parallel_chains = parallel_chains && thread_safe;
+    let compiled_lockfree = lifted
+        .as_ref()
+        .is_some_and(|l| l.as_ref().is_ok_and(|lift| lift.compiles));
+    cascade_cfg.parallel_chains = parallel_chains && (thread_safe || compiled_lockfree);
 
     let mut param_names = oracle.param_names_for(include_tp, include_gq).to_vec();
     let n_constrained = param_names.len();
@@ -519,8 +552,17 @@ fn r_sample_stan_cascade(
     }
     let model_name = desc.name;
 
-    let target = SyncOracleTarget::new(oracle);
-    let out = execute_cascade(&target, &cascade_cfg, n_threads)?;
+    let target = SyncHvpOracleTarget::new(oracle);
+    let model = lifted
+        .as_ref()
+        .and_then(|l| l.as_ref().ok())
+        .map(|l| &l.model);
+    let mut out = execute_cascade(&target, model, &cascade_cfg, n_threads)?;
+    if let Some(Err(reason)) = &lifted {
+        out.diagnostics
+            .notes
+            .push(format!("Stan program not lifted, black-box run: {reason}"));
+    }
 
     if out.abstained || out.n_chains() == 0 || out.draws_per_chain() == 0 {
         return cascade_result_to_r_list(Vec::new(), 0, 0, param_names, &model_name, &out);

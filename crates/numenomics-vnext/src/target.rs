@@ -641,6 +641,12 @@ where
             inner: SyncOracleTarget::new(oracle),
         }
     }
+
+    /// Borrow the underlying [`SyncOracle`].
+    #[must_use]
+    pub const fn oracle(&self) -> &O {
+        self.inner.oracle()
+    }
 }
 
 impl<O> Target for SyncHvpOracleTarget<O>

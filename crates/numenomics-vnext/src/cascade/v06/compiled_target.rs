@@ -1740,6 +1740,42 @@ mod tests {
         assert!(out_bad.diagnostics.compiled_density_active);
     }
 
+    /// Without a certified density, only the caller's word links the graph to the target. A caller
+    /// that cannot give it gets the black-box run, draw for draw.
+    #[test]
+    fn unchecked_graph_is_not_used_if_certification_is_required() {
+        let mg = ModelGraph::from_factor_graph("test", model());
+        let lp = |x: &[f64]| -0.5 * x.iter().map(|x| x * x).sum::<f64>();
+        let target = FnTarget::new(4, lp, |x: &[f64], grad: &mut [f64]| {
+            for (g, x) in grad.iter_mut().zip(x) {
+                *g = -x;
+            }
+            lp(x)
+        });
+        let trusting = V06RunConfig {
+            n_chains: 2,
+            draws_per_chain: 100,
+            seed: 5,
+            parallel_chains: false,
+            enable_compiled_density: false,
+            ..V06RunConfig::default()
+        };
+        let strict = V06RunConfig {
+            require_certified_lift: true,
+            ..trusting.clone()
+        };
+        let used = run_cascade_v06_with_model(&target, Some(&mg), &trusting);
+        assert!(
+            used.diagnostics.whitebox_active,
+            "the graph must matter here"
+        );
+        let refused = run_cascade_v06_with_model(&target, Some(&mg), &strict);
+        assert!(has_note(&refused, "Lifted model not used"));
+        assert!(!refused.diagnostics.whitebox_active);
+        let black_box = run_cascade_v06_with_model(&target, None, &trusting);
+        assert_eq!(refused.chains, black_box.chains);
+    }
+
     #[test]
     #[ignore = "release microbenchmark for peeled vs unpeeled salted models"]
     fn bench_peeled_vs_unpeeled_salted_256d_and_612d() {

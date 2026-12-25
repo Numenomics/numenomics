@@ -9,6 +9,7 @@
 //!
 //! Depends strictly downward on Layers 0–2 (`core`, `diag`, `algo`, `gpu`, `stan`).
 
+pub mod stan_lift;
 pub mod vnext_accel;
 
 pub use numenomics_algo as algo;
