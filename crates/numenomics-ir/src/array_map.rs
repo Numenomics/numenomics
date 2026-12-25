@@ -12,6 +12,7 @@ use numenomics_core::{simd, vmath};
 
 use crate::ode::Rk45;
 use crate::program::{Program, ProgramScratch};
+use crate::sparse_rows::SparseRows;
 
 /// Minimum matrix dimension from which `ArrayMap::Cholesky` uses blocked `faer` LLT + VJP.
 #[cfg(feature = "faer")]
@@ -191,6 +192,8 @@ pub(crate) enum ArrayMap {
     /// Row-wise `log_sum_exp`: `rows` contiguous rows of length `cols`, producing `rows`
     /// outputs `lse[i] = m_i + ln(sum_j exp(x[i, j] - m_i))`.
     LogSumExpRows { rows: usize, cols: usize },
+    /// `c_i + sum_j k_ij x[a_ij]` for many rows of a few terms.
+    SparseRows(Box<SparseRows>),
     /// States at the output times, by time, of an initial value problem.
     Rk45(Box<Rk45>),
 }
@@ -209,6 +212,7 @@ impl ArrayMap {
             Self::ConstMatMul { m, c } => m.cols * *c,
             Self::Recurrence { n } => *n + 2,
             Self::LogSumExpRows { rows, cols } => *rows * *cols,
+            Self::SparseRows(rows) => rows.n_in(),
             Self::Rk45(ode) => ode.n_in(),
         }
     }
@@ -224,6 +228,7 @@ impl ArrayMap {
             Self::MatMul { r, c, .. } => *r * *c,
             Self::ConstMatMul { m, c } => m.rows * *c,
             Self::LogSumExpRows { rows, .. } => *rows,
+            Self::SparseRows(rows) => rows.n_out(),
             Self::Rk45(ode) => ode.n_out(),
         }
     }
@@ -350,6 +355,10 @@ impl ArrayMap {
                 log_sum_exp_rows_forward(*rows, *cols, x, out, work);
                 true
             }
+            Self::SparseRows(rows) => {
+                rows.forward(x, out);
+                true
+            }
             Self::Rk45(ode) => ode.solve(x, out, work),
         };
         if !ok {
@@ -464,6 +473,7 @@ impl ArrayMap {
             Self::LogSumExpRows { rows, cols } => {
                 log_sum_exp_rows_vjp(*rows, *cols, work, g_out, g_in);
             }
+            Self::SparseRows(rows) => rows.vjp(g_out, g_in),
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
         }
     }
@@ -1186,6 +1196,15 @@ mod tests {
             active,
         };
         let x = ConstMatrix::new(6, 3, normals(18, 3));
+        let sparse = SparseRows::new(
+            5,
+            normals(10, 10),
+            vec![
+                (vec![0; 10], vec![1.0; 10]),
+                ((0_u32..10).map(|i| i % 5).collect(), normals(10, 11)),
+                ((0_u32..10).map(|i| (i * 2) % 5).collect(), vec![1.0; 10]),
+            ],
+        );
         for (map, x) in [
             (product, l),
             (ArrayMap::Cholesky { n }, spd.clone()),
@@ -1195,6 +1214,7 @@ mod tests {
             (ArrayMap::ConstMatMul { m: x.clone(), c: 1 }, normals(3, 5)),
             (ArrayMap::ConstMatMul { m: x, c: 4 }, normals(12, 8)),
             (ArrayMap::Recurrence { n: 9 }, normals(11, 7)),
+            (ArrayMap::SparseRows(Box::new(sparse)), normals(5, 12)),
         ] {
             check_vjp(&map, &x, &normals(map.n_out(), 6), 1e-7);
         }

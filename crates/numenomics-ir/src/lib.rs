@@ -45,6 +45,7 @@ pub mod planner;
 mod program;
 pub mod scalar;
 pub mod schema;
+mod sparse_rows;
 pub mod special;
 pub mod stan_mir;
 pub mod wiener;
