@@ -182,7 +182,7 @@ jobs:
       - name: Install R dependencies
         shell: bash
         run: |
-          Rscript -e 'install.packages(c("posterior", "jsonlite"))'
+          Rscript -e 'repo <- Sys.getenv("RSPM"); if (!nzchar(repo)) repo <- "https://cloud.r-project.org"; install.packages(c("posterior", "jsonlite"), repos = repo)'
       - name: Build R binary package
         shell: bash
         env:
