@@ -1,6 +1,7 @@
 //! Layer 2a (`numenomics-algo`): Native Rust probabilistic inference algorithms for Numenomics.
 //!
-//! SIMD + Rayon multi-core parallel by default (`parallel = ["dep:rayon", "faer/rayon"]`),
+//! SIMD (`faer`, sequential `Par::Seq`) + Rayon multi-core parallel by default
+//! (`parallel = ["dep:rayon"]`),
 //! with an optional single-threaded `wasm32-unknown-unknown` build via `default-features = false`
 //! (zero OS threads, filesystem, sockets, `libloading`, GPU runtimes, BLAS/LAPACK, or `std::time`).
 //! Every entry point accepts a bound [`numenomics_core::plan::PreparedRun`] or

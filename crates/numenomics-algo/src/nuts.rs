@@ -6,7 +6,14 @@
 
 use std::sync::Arc;
 
-use faer::{Mat, Side};
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::evd::{
+    ComputeEigenvectors, SelfAdjointEvdParams, self_adjoint_evd, self_adjoint_evd_scratch,
+};
+use faer::linalg::matmul::triangular::{self as tri_matmul, BlockStructure};
+use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
+use faer::{Auto, Mat, MatMut, MatRef, Par, Side, Spec};
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::{
     DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError, SyncOracle,
@@ -872,27 +879,21 @@ impl DenseSpdFactor {
                 l_trans[j * dim + i] = v;
             }
         }
-        // Invert lower-triangular L -> L^{-1}, then transpose to upper-triangular R = L^{-T}.
-        let mut l_inv = vec![0.0_f64; dim * dim];
-        for i in 0..dim {
-            let inv_d = l_clean[i * dim + i].recip();
-            l_inv[i * dim + i] = inv_d;
-            for j in 0..i {
-                let mut sum = 0.0_f64;
-                for k in j..i {
-                    sum += l_clean[i * dim + k] * l_inv[k * dim + j];
-                }
-                l_inv[i * dim + j] = -sum * inv_d;
-            }
-        }
-        if !all_finite(&l_inv) {
-            return None;
-        }
+        // Invert lower-triangular L -> L^{-1} via faer blocked triangular solve (Par::Seq).
+        // `l_trans` is row-major L^T, i.e., column-major L with unit-stride columns.
+        // Solving L * X = I into column-major `chol_mass` writes X[(i, j)] = (L^{-1})_{ij}
+        // at `chol_mass[j * dim + i] = (L^{-T})_{ji}`, yielding row-major R = L^{-T} in place.
         let mut chol_mass = vec![0.0_f64; dim * dim];
         for i in 0..dim {
-            for j in 0..=i {
-                chol_mass[j * dim + i] = l_inv[i * dim + j];
-            }
+            chol_mass[i * dim + i] = 1.0;
+        }
+        solve_lower_triangular_in_place(
+            MatRef::from_column_major_slice(&l_trans, dim, dim),
+            MatMut::from_column_major_slice_mut(&mut chol_mass, dim, dim),
+            Par::Seq,
+        );
+        if !all_finite(&chol_mass) {
+            return None;
         }
         Some(Self {
             dim,
@@ -1227,19 +1228,7 @@ impl PlateSharedBlockMetric {
             }
         }
         let df = DenseSpdFactor::from_lower_cholesky(m, chol_inv_mass)?;
-        let mut inv_mass_block = vec![0.0_f64; m * m];
-        for i in 0..m {
-            let row_i = i * m;
-            for j in 0..=i {
-                let row_j = j * m;
-                let aij = simd::dot(
-                    &df.chol_inv_mass[row_i..=row_i + j],
-                    &df.chol_inv_mass[row_j..=row_j + j],
-                );
-                inv_mass_block[row_i + j] = aij;
-                inv_mass_block[row_j + i] = aij;
-            }
-        }
+        let inv_mass_block = lower_tri_gram_from_col_major(&df.chol_inv_mass_t, m);
         Some(Self {
             block_indices,
             block_dim: m,
@@ -1482,22 +1471,9 @@ impl LowRankDiagMetric {
                 lt_scaled[row + j] = df.chol_inv_mass_t[row + j] * s[j];
             }
         }
-        let mut m_inv = vec![0.0_f64; d * d];
-        for i in 0..d {
-            let row_i = i * d;
-            let si = s[i];
-            for j in 0..=i {
-                let row_j = j * d;
-                // (L L^T)_{ij} = sum_{k=0..=j} L_{ik} L_{jk}
-                let aij = simd::dot(
-                    &df.chol_inv_mass[row_i..=row_i + j],
-                    &df.chol_inv_mass[row_j..=row_j + j],
-                );
-                let val = si * aij * s[j];
-                m_inv[row_i + j] = val;
-                m_inv[row_j + i] = val;
-            }
-        }
+        // `lt_scaled` is row-major L^T D^{1/2}, so viewed column-major it is D^{1/2} L
+        // (lower triangular with unit-stride columns). Its Gram matrix is D^{1/2} L L^T D^{1/2}.
+        let m_inv = lower_tri_gram_from_col_major(&lt_scaled, d);
         self.dense = Some(Box::new(DenseMetricCache {
             factor: df,
             inv_mass_full: m_inv,
@@ -1651,38 +1627,18 @@ impl LowRankDiagMetric {
             c_g[(i, i)] += ridge;
         }
 
-        let Ok(evd_q) = c_q.self_adjoint_eigen(Side::Lower) else {
+        let Some(m_inv_raw) = spd_fisher_geom_mean(&c_q, &c_g) else {
             return base;
         };
-        let s_q = evd_q.S().column_vector();
-        let w_q: Vec<f64> = (0..m).map(|k| s_q[k].max(1e-8).sqrt()).collect();
-        let cq_half = reconstruct_sym_from_evd(evd_q.U(), &w_q);
-
-        let t_mat = sym_sandwich_faer(&cq_half, &c_g);
-        if !all_finite_mat(&t_mat) {
-            return base;
-        }
-        let Ok(evd_t) = t_mat.self_adjoint_eigen(Side::Lower) else {
-            return base;
-        };
-        let s_t = evd_t.S().column_vector();
-        let w_t: Vec<f64> = (0..m).map(|k| s_t[k].max(1e-8).sqrt().recip()).collect();
-        let t_inv_half = reconstruct_sym_from_evd(evd_t.U(), &w_t);
-
-        let m_inv_raw = sym_sandwich_faer(&cq_half, &t_inv_half);
-        if !all_finite_mat(&m_inv_raw) {
-            return base;
-        }
-        let Ok(evd_m) = m_inv_raw.self_adjoint_eigen(Side::Lower) else {
+        let Some((s_m, u_m)) = sym_evd_seq(&m_inv_raw) else {
             return base;
         };
 
         let w = n_eff / (n_eff + 2.0 * (m as f64));
-        let s_m = evd_m.S().column_vector();
         let mut max_dev = 0.0_f64;
         let mut lam_shrunk = Vec::with_capacity(m);
-        for k in 0..m {
-            let raw_lam = s_m[k].max(1e-8);
+        for &raw_s in &s_m {
+            let raw_lam = raw_s.max(1e-8);
             let lam = (w * raw_lam.ln())
                 .exp()
                 .clamp(LOW_RANK_EIG_MIN, LOW_RANK_EIG_MAX);
@@ -1695,7 +1651,7 @@ impl LowRankDiagMetric {
         if max_dev < 0.05 {
             return base;
         }
-        let b_mat = reconstruct_sym_from_evd(evd_m.U(), &lam_shrunk);
+        let b_mat = reconstruct_sym_from_evd(u_m.as_ref(), &lam_shrunk);
         if !all_finite_mat(&b_mat) {
             return base;
         }
@@ -3346,41 +3302,19 @@ impl LowRankDiagMetric {
             c_g[(i, i)] += ridge;
         }
 
-        // C_q_reg^{1/2}
-        let Ok(evd_q) = c_q.self_adjoint_eigen(Side::Lower) else {
+        // M^{-1} = C_q_reg # C_g_reg^{-1} via Cholesky congruence (EVD fallback if near-singular).
+        let Some(m_inv_raw) = spd_fisher_geom_mean(&c_q, &c_g) else {
             return Self::fit_block_diag_low_rank_from_history(positions, grads, inv_mass_diag);
         };
-        let s_q = evd_q.S().column_vector();
-        let w_q: Vec<f64> = (0..dim).map(|k| s_q[k].max(1e-8).sqrt()).collect();
-        let cq_half = reconstruct_sym_from_evd(evd_q.U(), &w_q);
-
-        // T = C_q_reg^{1/2} C_g_reg C_q_reg^{1/2}, then T^{-1/2}
-        let t_mat = sym_sandwich_faer(&cq_half, &c_g);
-        if !all_finite_mat(&t_mat) {
-            return Self::fit_block_diag_low_rank_from_history(positions, grads, inv_mass_diag);
-        }
-        let Ok(evd_t) = t_mat.self_adjoint_eigen(Side::Lower) else {
-            return Self::fit_block_diag_low_rank_from_history(positions, grads, inv_mass_diag);
-        };
-        let s_t = evd_t.S().column_vector();
-        let w_t: Vec<f64> = (0..dim).map(|k| s_t[k].max(1e-8).sqrt().recip()).collect();
-        let t_inv_half = reconstruct_sym_from_evd(evd_t.U(), &w_t);
-
-        // M^{-1} = C_q_reg^{1/2} T^{-1/2} C_q_reg^{1/2}
-        let m_inv_raw = sym_sandwich_faer(&cq_half, &t_inv_half);
-        if !all_finite_mat(&m_inv_raw) {
-            return Self::fit_block_diag_low_rank_from_history(positions, grads, inv_mass_diag);
-        }
-        let Ok(evd_m) = m_inv_raw.self_adjoint_eigen(Side::Lower) else {
+        let Some((s_m, u_m)) = sym_evd_seq(&m_inv_raw) else {
             return Self::fit_block_diag_low_rank_from_history(positions, grads, inv_mass_diag);
         };
 
         let w = n_f / (n_f + 2.0 * (dim as f64));
-        let s_m = evd_m.S().column_vector();
         let mut max_dev = 0.0_f64;
         let mut lam_shrunk = Vec::with_capacity(dim);
-        for k in 0..dim {
-            let raw_lam = s_m[k].max(1e-8);
+        for &raw_s in &s_m {
+            let raw_lam = raw_s.max(1e-8);
             let lam = (w * raw_lam.ln())
                 .exp()
                 .clamp(LOW_RANK_EIG_MIN, LOW_RANK_EIG_MAX);
@@ -3394,7 +3328,7 @@ impl LowRankDiagMetric {
             return base;
         }
 
-        let a_mat = reconstruct_sym_from_evd(evd_m.U(), &lam_shrunk);
+        let a_mat = reconstruct_sym_from_evd(u_m.as_ref(), &lam_shrunk);
         if !all_finite_mat(&a_mat) {
             return Self::fit_block_diag_low_rank_from_history(positions, grads, inv_mass_diag);
         }
@@ -3787,6 +3721,81 @@ fn all_finite_mat(m: &Mat<f64>) -> bool {
     true
 }
 
+/// Compute symmetric `L L^T` into a row-major `d x d` vector given column-major lower-triangular `L`
+/// (equivalently row-major `L^T`), using `faer`'s blocked triangular SYRK (`Par::Seq`).
+fn lower_tri_gram_from_col_major(l_col_major: &[f64], d: usize) -> Vec<f64> {
+    let mut out = vec![0.0_f64; d * d];
+    let l_view = MatRef::from_column_major_slice(l_col_major, d, d);
+    tri_matmul::matmul(
+        MatMut::from_column_major_slice_mut(&mut out, d, d),
+        BlockStructure::TriangularLower,
+        faer::Accum::Replace,
+        l_view,
+        BlockStructure::TriangularLower,
+        l_view.transpose(),
+        BlockStructure::TriangularUpper,
+        1.0,
+        Par::Seq,
+    );
+    // Mirror the computed lower triangle into the upper triangle (symmetric -> row == col major).
+    for j in 0..d {
+        for i in (j + 1)..d {
+            out[i * d + j] = out[j * d + i];
+        }
+    }
+    out
+}
+
+/// Sequential (`Par::Seq`) self-adjoint eigendecomposition with D&C threshold lowered to 32.
+fn sym_evd_seq(mat: &Mat<f64>) -> Option<(Vec<f64>, Mat<f64>)> {
+    let n = mat.nrows();
+    if n == 0 {
+        return Some((Vec::new(), Mat::zeros(0, 0)));
+    }
+    let mut params = <SelfAdjointEvdParams as Auto<f64>>::auto();
+    params.recursion_threshold = 32;
+    let spec: Spec<SelfAdjointEvdParams, f64> = params.into();
+    let mut s = Diag::<f64>::zeros(n);
+    let mut u = Mat::<f64>::zeros(n, n);
+    let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
+        n,
+        ComputeEigenvectors::Yes,
+        Par::Seq,
+        spec,
+    ));
+    self_adjoint_evd(
+        mat.as_ref(),
+        s.as_mut(),
+        Some(u.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        spec,
+    )
+    .ok()?;
+    let s_col = s.column_vector();
+    let mut vals = Vec::with_capacity(n);
+    for k in 0..n {
+        let v = s_col[k];
+        if !v.is_finite() {
+            return None;
+        }
+        vals.push(v);
+    }
+    if !all_finite_mat(&u) {
+        return None;
+    }
+    Some((vals, u))
+}
+
+fn mirror_lower_mat_in_place(m: &mut Mat<f64>) {
+    let d = m.nrows();
+    for j in 0..d {
+        for i in (j + 1)..d {
+            m[(j, i)] = m[(i, j)];
+        }
+    }
+}
+
 fn reconstruct_sym_from_evd(u_mat: faer::MatRef<'_, f64>, weights: &[f64]) -> Mat<f64> {
     let d = weights.len();
     let mut u_scaled = Mat::zeros(d, d);
@@ -3796,15 +3805,18 @@ fn reconstruct_sym_from_evd(u_mat: faer::MatRef<'_, f64>, weights: &[f64]) -> Ma
         }
     }
     let mut out = Mat::zeros(d, d);
-    faer::linalg::matmul::matmul(
+    tri_matmul::matmul(
         out.as_mut(),
+        BlockStructure::TriangularLower,
         faer::Accum::Replace,
         u_scaled.as_ref(),
+        BlockStructure::Rectangular,
         u_mat.transpose(),
+        BlockStructure::Rectangular,
         1.0,
-        faer::Par::Seq,
+        Par::Seq,
     );
-    symmetrize_mat_in_place(&mut out);
+    mirror_lower_mat_in_place(&mut out);
     out
 }
 
@@ -3818,18 +3830,133 @@ fn sym_sandwich_faer(a: &Mat<f64>, b: &Mat<f64>) -> Mat<f64> {
         a.as_ref(),
         b.as_ref(),
         1.0,
-        faer::Par::Seq,
+        Par::Seq,
     );
-    faer::linalg::matmul::matmul(
+    tri_matmul::matmul(
         out.as_mut(),
+        BlockStructure::TriangularLower,
         faer::Accum::Replace,
         tmp.as_ref(),
+        BlockStructure::Rectangular,
         a.as_ref(),
+        BlockStructure::Rectangular,
         1.0,
-        faer::Par::Seq,
+        Par::Seq,
     );
-    symmetrize_mat_in_place(&mut out);
+    mirror_lower_mat_in_place(&mut out);
     out
+}
+
+/// Compute the SPD matrix geometric mean `M = C_q # C_g^{-1}` solving `M C_g M = C_q`.
+///
+/// Uses the Cholesky congruence identity (`Cascade.Transforms.FisherCongruence`):
+/// factoring `C_q = L_q L_q^T`, forming `S = L_q^T C_g L_q = U diag(s) U^T`, setting
+/// `B = L_q U diag(s^{-1/4})`, and returning `M = B B^T = L_q S^{-1/2} L_q^T`.
+/// Falls back to the symmetric-square-root EVD formula if `C_q` is near-singular or
+/// Cholesky fails.
+fn spd_fisher_geom_mean(c_q: &Mat<f64>, c_g: &Mat<f64>) -> Option<Mat<f64>> {
+    let d = c_q.nrows();
+    if d == 0 {
+        return Some(Mat::zeros(0, 0));
+    }
+    if let Ok(llt_q) = c_q.llt(Side::Lower) {
+        let l_q = llt_q.L();
+        let mut min_diag = f64::INFINITY;
+        let mut max_diag = 0.0_f64;
+        for i in 0..d {
+            let v = l_q[(i, i)];
+            if !v.is_finite() || v <= 0.0 {
+                min_diag = 0.0;
+                break;
+            }
+            min_diag = min_diag.min(v);
+            max_diag = max_diag.max(v);
+        }
+        // Use Cholesky congruence when L_q is well-conditioned (cond(C_q) <= ~1e12);
+        // otherwise fall through to the spectral-clamping EVD fallback below.
+        if min_diag > 0.0 && max_diag.is_finite() && min_diag > 1e-6 * max_diag {
+            // T1 = C_g * L_q (lower-triangular RHS), then S = L_q^T * T1 (symmetric lower).
+            let mut t1 = Mat::<f64>::zeros(d, d);
+            tri_matmul::matmul(
+                t1.as_mut(),
+                BlockStructure::Rectangular,
+                faer::Accum::Replace,
+                c_g.as_ref(),
+                BlockStructure::Rectangular,
+                l_q,
+                BlockStructure::TriangularLower,
+                1.0,
+                Par::Seq,
+            );
+            let mut s_mat = Mat::<f64>::zeros(d, d);
+            tri_matmul::matmul(
+                s_mat.as_mut(),
+                BlockStructure::TriangularLower,
+                faer::Accum::Replace,
+                l_q.transpose(),
+                BlockStructure::TriangularUpper,
+                t1.as_ref(),
+                BlockStructure::Rectangular,
+                1.0,
+                Par::Seq,
+            );
+            mirror_lower_mat_in_place(&mut s_mat);
+            if all_finite_mat(&s_mat)
+                && let Some((s_vals, u_s)) = sym_evd_seq(&s_mat)
+            {
+                // W = U_s * diag(s^{-1/4}), B = L_q * W, M = B * B^T.
+                let mut w_mat = Mat::<f64>::zeros(d, d);
+                for (k, &sk) in s_vals.iter().enumerate() {
+                    let scale = sk.max(1e-8).sqrt().sqrt().recip();
+                    for i in 0..d {
+                        w_mat[(i, k)] = u_s[(i, k)] * scale;
+                    }
+                }
+                let mut b_mat = Mat::<f64>::zeros(d, d);
+                tri_matmul::matmul(
+                    b_mat.as_mut(),
+                    BlockStructure::Rectangular,
+                    faer::Accum::Replace,
+                    l_q,
+                    BlockStructure::TriangularLower,
+                    w_mat.as_ref(),
+                    BlockStructure::Rectangular,
+                    1.0,
+                    Par::Seq,
+                );
+                let mut m_mat = Mat::<f64>::zeros(d, d);
+                tri_matmul::matmul(
+                    m_mat.as_mut(),
+                    BlockStructure::TriangularLower,
+                    faer::Accum::Replace,
+                    b_mat.as_ref(),
+                    BlockStructure::Rectangular,
+                    b_mat.transpose(),
+                    BlockStructure::Rectangular,
+                    1.0,
+                    Par::Seq,
+                );
+                mirror_lower_mat_in_place(&mut m_mat);
+                if all_finite_mat(&m_mat) {
+                    return Some(m_mat);
+                }
+            }
+        }
+    }
+
+    // Safe EVD fallback for near-singular / ill-conditioned C_q.
+    let (s_q, u_q) = sym_evd_seq(c_q)?;
+    let w_q: Vec<f64> = s_q.iter().map(|&v| v.max(1e-8).sqrt()).collect();
+    let cq_half = reconstruct_sym_from_evd(u_q.as_ref(), &w_q);
+    let t_mat = sym_sandwich_faer(&cq_half, c_g);
+    if !all_finite_mat(&t_mat) {
+        return None;
+    }
+    let (s_t, u_t) = sym_evd_seq(&t_mat)?;
+    let w_t: Vec<f64> = s_t.iter().map(|&v| v.max(1e-8).sqrt().recip()).collect();
+    let t_inv_half = reconstruct_sym_from_evd(u_t.as_ref(), &w_t);
+    let m_inv_raw = sym_sandwich_faer(&cq_half, &t_inv_half);
+    all_finite_mat(&m_inv_raw).then_some(m_inv_raw)
 }
 
 /// Shared low-rank Fisher subspace extraction on pre-whitened `(w_flat, g_flat)` rows.
@@ -4025,104 +4152,86 @@ fn fit_low_rank_from_whitened(
                 c_sub[(i, i)] += ridge;
                 g_sub[(i, i)] += ridge;
             }
-            if let Ok(evd_q) = c_sub.self_adjoint_eigen(Side::Lower) {
-                let s_q = evd_q.S().column_vector();
-                let w_q: Vec<f64> = (0..k_cand).map(|k| s_q[k].max(1e-8).sqrt()).collect();
-                let cq_half = reconstruct_sym_from_evd(evd_q.U(), &w_q);
-                let t_mat = sym_sandwich_faer(&cq_half, &g_sub);
-                if all_finite_mat(&t_mat)
-                    && let Ok(evd_t) = t_mat.self_adjoint_eigen(Side::Lower)
-                {
-                    let s_t = evd_t.S().column_vector();
-                    let w_t: Vec<f64> = (0..k_cand)
-                        .map(|k| s_t[k].max(1e-8).sqrt().recip())
-                        .collect();
-                    let t_inv_half = reconstruct_sym_from_evd(evd_t.U(), &w_t);
-                    let a_mat = sym_sandwich_faer(&cq_half, &t_inv_half);
-                    if all_finite_mat(&a_mat)
-                        && let Ok(evd_a) = a_mat.self_adjoint_eigen(Side::Lower)
-                    {
-                        let s_a = evd_a.S().column_vector();
-                        let v_a = evd_a.U();
-                        let w_shrink = n_f / (n_f + (2.0 * (k_cand as f64)).max(10.0));
-                        let high_rank_thresh = if v06_balanced && n >= 256 { 24 } else { 6 };
-                        let mut kept_basis: Vec<Vec<f64>> = Vec::with_capacity(k_cand);
-                        let mut kept_delta: Vec<f64> = Vec::with_capacity(k_cand);
-                        let mut order: Vec<usize> = (0..k_cand).collect();
-                        order.sort_by(|&a, &b| {
-                            let da = s_a[a].max(1e-12).ln().abs();
-                            let db = s_a[b].max(1e-12).ln().abs();
-                            db.total_cmp(&da)
-                        });
-                        for idx in order {
-                            let raw_lam = s_a[idx];
-                            if !raw_lam.is_finite() || raw_lam <= 0.0 {
-                                continue;
-                            }
-                            let high_rank = kept_basis.len() >= high_rank_thresh;
-                            let base_coh = if v06_balanced && !high_rank {
-                                1.35_f64
-                            } else if high_rank {
-                                2.0_f64
-                            } else {
-                                1.5_f64
-                            };
-                            let mp_factor = if v06_balanced { 0.65 } else { 0.85 };
-                            let coh = base_coh.max(mp_factor * mp_edge);
-                            // Directional Fisher coherence check: accept an eigenvector only if
-                            // position variance and inverse gradient variance agree in direction.
-                            let mut r_c = 0.0_f64;
-                            let mut g_quad = 0.0_f64;
-                            for i in 0..k_cand {
-                                let vi = v_a[(i, idx)];
-                                let mut ci = 0.0_f64;
-                                let mut gi = 0.0_f64;
-                                for j in 0..k_cand {
-                                    let vj = v_a[(j, idx)];
-                                    ci += c_sub[(i, j)] * vj;
-                                    gi += g_sub[(i, j)] * vj;
-                                }
-                                r_c += vi * ci;
-                                g_quad += vi * gi;
-                            }
-                            let r_g = g_quad.max(1e-12).recip();
-                            let coherent = r_c.is_finite()
-                                && r_g.is_finite()
-                                && ((r_c > coh && r_g > coh)
-                                    || (r_c < coh.recip() && r_g < coh.recip()));
-                            // Shrink incoherent directions toward 1.0 (filtered out by deadband).
-                            let lam = if coherent {
-                                (w_shrink * raw_lam.ln()).exp()
-                            } else {
-                                1.0
-                            };
-                            let dead_hi = if high_rank {
-                                2.5_f64.max(mp_edge)
-                            } else {
-                                1.65_f64.max(0.75 * mp_edge)
-                            };
-                            let dead_lo = dead_hi.recip();
-                            if !lam.is_finite() || (dead_lo..=dead_hi).contains(&lam) {
-                                continue;
-                            }
-                            let mut u_rot = vec![0.0_f64; dim];
-                            for m in 0..k_cand {
-                                axpy_slice(&mut u_rot, v_a[(m, idx)], &candidates[m]);
-                            }
-                            let norm = norm_sq_slice(&u_rot).sqrt();
-                            if norm.is_finite() && norm > 1e-6 {
-                                let inv_norm = norm.recip();
-                                for ui in &mut u_rot {
-                                    *ui *= inv_norm;
-                                }
-                                let clamped = lam.clamp(LOW_RANK_EIG_MIN, LOW_RANK_EIG_MAX);
-                                kept_basis.push(u_rot);
-                                kept_delta.push(clamped - 1.0);
-                            }
+            if let Some(a_mat) = spd_fisher_geom_mean(&c_sub, &g_sub)
+                && let Some((s_a, u_a)) = sym_evd_seq(&a_mat)
+            {
+                let v_a = u_a.as_ref();
+                let w_shrink = n_f / (n_f + (2.0 * (k_cand as f64)).max(10.0));
+                let high_rank_thresh = if v06_balanced && n >= 256 { 24 } else { 6 };
+                let mut kept_basis: Vec<Vec<f64>> = Vec::with_capacity(k_cand);
+                let mut kept_delta: Vec<f64> = Vec::with_capacity(k_cand);
+                let mut order: Vec<usize> = (0..k_cand).collect();
+                order.sort_by(|&a, &b| {
+                    let da = s_a[a].max(1e-12).ln().abs();
+                    let db = s_a[b].max(1e-12).ln().abs();
+                    db.total_cmp(&da)
+                });
+                for idx in order {
+                    let raw_lam = s_a[idx];
+                    if !raw_lam.is_finite() || raw_lam <= 0.0 {
+                        continue;
+                    }
+                    let high_rank = kept_basis.len() >= high_rank_thresh;
+                    let base_coh = if v06_balanced && !high_rank {
+                        1.35_f64
+                    } else if high_rank {
+                        2.0_f64
+                    } else {
+                        1.5_f64
+                    };
+                    let mp_factor = if v06_balanced { 0.65 } else { 0.85 };
+                    let coh = base_coh.max(mp_factor * mp_edge);
+                    // Directional Fisher coherence check: accept an eigenvector only if
+                    // position variance and inverse gradient variance agree in direction.
+                    let mut r_c = 0.0_f64;
+                    let mut g_quad = 0.0_f64;
+                    for i in 0..k_cand {
+                        let vi = v_a[(i, idx)];
+                        let mut ci = 0.0_f64;
+                        let mut gi = 0.0_f64;
+                        for j in 0..k_cand {
+                            let vj = v_a[(j, idx)];
+                            ci += c_sub[(i, j)] * vj;
+                            gi += g_sub[(i, j)] * vj;
                         }
-                        return (kept_basis, kept_delta);
+                        r_c += vi * ci;
+                        g_quad += vi * gi;
+                    }
+                    let r_g = g_quad.max(1e-12).recip();
+                    let coherent = r_c.is_finite()
+                        && r_g.is_finite()
+                        && ((r_c > coh && r_g > coh) || (r_c < coh.recip() && r_g < coh.recip()));
+                    // Shrink incoherent directions toward 1.0 (filtered out by deadband).
+                    let lam = if coherent {
+                        (w_shrink * raw_lam.ln()).exp()
+                    } else {
+                        1.0
+                    };
+                    let dead_hi = if high_rank {
+                        2.5_f64.max(mp_edge)
+                    } else {
+                        1.65_f64.max(0.75 * mp_edge)
+                    };
+                    let dead_lo = dead_hi.recip();
+                    if !lam.is_finite() || (dead_lo..=dead_hi).contains(&lam) {
+                        continue;
+                    }
+                    let mut u_rot = vec![0.0_f64; dim];
+                    for m in 0..k_cand {
+                        axpy_slice(&mut u_rot, v_a[(m, idx)], &candidates[m]);
+                    }
+                    let norm = norm_sq_slice(&u_rot).sqrt();
+                    if norm.is_finite() && norm > 1e-6 {
+                        let inv_norm = norm.recip();
+                        for ui in &mut u_rot {
+                            *ui *= inv_norm;
+                        }
+                        let clamped = lam.clamp(LOW_RANK_EIG_MIN, LOW_RANK_EIG_MAX);
+                        kept_basis.push(u_rot);
+                        kept_delta.push(clamped - 1.0);
                     }
                 }
+                return (kept_basis, kept_delta);
             }
         }
         return (Vec::new(), Vec::new());
@@ -4558,18 +4667,78 @@ pub fn metric_scale_ratio(old_log_det: f64, new_log_det: f64, dim: usize) -> f64
     mean_half_diff.exp()
 }
 
-/// Symmetric Jacobi eigendecomposition for tiny `r x r` (`r <= 10`) matrices.
+/// Symmetric eigendecomposition for small-to-medium `r x r` (`r <= 50`) matrices.
+///
+/// Dispatches to `numenomics_core::dense::symmetric_eigen` (Householder+QL) for `r < 32`,
+/// `faer::linalg::evd::self_adjoint_evd` (`Par::Seq`) for `r >= 32`, and falls back to
+/// classical Jacobi on non-finite inputs or solver failure.
 ///
 /// Returns `(eigenvalues, eigenvectors_col_major)` sorted in descending eigenvalue order.
 #[allow(clippy::many_single_char_names, clippy::similar_names)]
-fn symmetric_jacobi_eigen(mut a: Vec<f64>, r: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
+fn symmetric_jacobi_eigen(a: Vec<f64>, r: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
     if r == 0 {
         return (Vec::new(), Vec::new());
     }
     if r == 1 {
         return (vec![a[0]], vec![vec![1.0]]);
     }
+    if all_finite(&a) {
+        if r < 32 {
+            let mut m = vec![0.0_f64; r * r];
+            for i in 0..r {
+                m[i * r + i] = a[i * r + i];
+                for j in 0..i {
+                    let s = f64::midpoint(a[i * r + j], a[j * r + i]);
+                    m[i * r + j] = s;
+                    m[j * r + i] = s;
+                }
+            }
+            let mut w = vec![0.0_f64; r];
+            let mut v = vec![0.0_f64; r * r];
+            let mut work = vec![0.0_f64; 2 * r];
+            if numenomics_core::dense::symmetric_eigen(&mut m, &mut w, &mut v, &mut work)
+                && all_finite(&w)
+                && all_finite(&v)
+            {
+                let mut evals = Vec::with_capacity(r);
+                let mut evecs = Vec::with_capacity(r);
+                // `symmetric_eigen` returns eigenvalues in ascending order; reverse for descending.
+                for col in (0..r).rev() {
+                    evals.push(w[col]);
+                    evecs.push(v[col * r..(col + 1) * r].to_vec());
+                }
+                return (evals, evecs);
+            }
+        } else {
+            let mat = Mat::from_fn(r, r, |i, j| {
+                if i >= j {
+                    f64::midpoint(a[i * r + j], a[j * r + i])
+                } else {
+                    0.0
+                }
+            });
+            if let Some((vals, u)) = sym_evd_seq(&mat) {
+                let mut order: Vec<usize> = (0..r).collect();
+                order.sort_by(|&i, &j| vals[j].total_cmp(&vals[i]));
+                let mut evals = Vec::with_capacity(r);
+                let mut evecs = Vec::with_capacity(r);
+                for col in order {
+                    evals.push(vals[col]);
+                    let mut vec_col = Vec::with_capacity(r);
+                    for row in 0..r {
+                        vec_col.push(u[(row, col)]);
+                    }
+                    evecs.push(vec_col);
+                }
+                return (evals, evecs);
+            }
+        }
+    }
+    symmetric_jacobi_eigen_fallback(a, r)
+}
 
+#[allow(clippy::many_single_char_names, clippy::similar_names)]
+fn symmetric_jacobi_eigen_fallback(mut a: Vec<f64>, r: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
     let mut v = vec![0.0_f64; r * r];
     for i in 0..r {
         v[i * r + i] = 1.0;
@@ -12259,5 +12428,368 @@ mod tests {
                 eval.evals
             );
         }
+    }
+
+    #[test]
+    fn faer_global_parallelism_is_seq() {
+        assert_eq!(
+            faer::get_global_parallelism(),
+            Par::Seq,
+            "faer/rayon must never be unified into workspace features"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn spd_fisher_geom_mean_riccati_and_bad_conditions() {
+        // Verify M * C_g * M == C_q across d = 1, 2, 64, 65, 100.
+        for &d in &[1_usize, 2, 64, 65, 100] {
+            let mut rng = Substream::new(
+                0xF15E_0001,
+                PhaseDomain::Pilot,
+                u32::try_from(d).unwrap_or(0),
+                0,
+            );
+            let mut a = Mat::<f64>::zeros(d, d);
+            let mut b = Mat::<f64>::zeros(d, d);
+            for i in 0..d {
+                for j in 0..d {
+                    a[(i, j)] = rng.normal_f64() / (d as f64).sqrt();
+                    b[(i, j)] = rng.normal_f64() / (d as f64).sqrt();
+                }
+            }
+            let mut c_q = Mat::<f64>::zeros(d, d);
+            let mut c_g = Mat::<f64>::zeros(d, d);
+            faer::linalg::matmul::matmul(
+                c_q.as_mut(),
+                faer::Accum::Replace,
+                a.transpose(),
+                a.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            faer::linalg::matmul::matmul(
+                c_g.as_mut(),
+                faer::Accum::Replace,
+                b.transpose(),
+                b.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            for i in 0..d {
+                c_q[(i, i)] += 0.5;
+                c_g[(i, i)] += 0.5;
+            }
+            let m = spd_fisher_geom_mean(&c_q, &c_g).expect("geom mean");
+            // M must be symmetric, SPD, and satisfy M * C_g * M == C_q.
+            assert!(m.llt(Side::Lower).is_ok(), "d={d}: M must be SPD");
+            let mut tmp = Mat::<f64>::zeros(d, d);
+            let mut prod = Mat::<f64>::zeros(d, d);
+            faer::linalg::matmul::matmul(
+                tmp.as_mut(),
+                faer::Accum::Replace,
+                m.as_ref(),
+                c_g.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            faer::linalg::matmul::matmul(
+                prod.as_mut(),
+                faer::Accum::Replace,
+                tmp.as_ref(),
+                m.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            let mut scale = 1.0_f64;
+            let mut max_err = 0.0_f64;
+            for i in 0..d {
+                for j in 0..d {
+                    assert_eq!(m[(i, j)].to_bits(), m[(j, i)].to_bits());
+                    scale = scale.max(c_q[(i, j)].abs());
+                    max_err = max_err.max((prod[(i, j)] - c_q[(i, j)]).abs());
+                }
+            }
+            assert!(
+                max_err / scale < 1e-10,
+                "d={d}: Riccati residual {:.3e} >= 1e-10",
+                max_err / scale
+            );
+        }
+
+        // Ill-conditioned C_q and C_g (cond = 1e10, 1e12, 1e14 — exercises both Cholesky & EVD fallback).
+        for exp in [10.0_f64, 12.0, 14.0] {
+            let d = 8_usize;
+            let mut c_q = Mat::<f64>::zeros(d, d);
+            let mut c_g = Mat::<f64>::zeros(d, d);
+            for i in 0..d {
+                let frac = (i as f64) / ((d - 1) as f64);
+                c_q[(i, i)] = 10.0_f64.powf(exp * (frac - 0.5));
+                c_g[(i, i)] = 10.0_f64.powf(exp * (0.5 - frac));
+            }
+            let m = spd_fisher_geom_mean(&c_q, &c_g).expect("ill-conditioned geom mean");
+            assert!(all_finite_mat(&m), "cond=1e{exp}: non-finite M");
+            assert!(m.llt(Side::Lower).is_ok(), "cond=1e{exp}: M must be SPD");
+            if exp <= 10.0 {
+                // Exact geometric mean of diag(a_i) and diag(b_i^{-1}) is diag(sqrt(a_i / b_i)).
+                for i in 0..d {
+                    let want = (c_q[(i, i)] / c_g[(i, i)]).sqrt();
+                    let rel = (m[(i, i)] - want).abs() / want.max(1.0);
+                    assert!(
+                        rel < 1e-7,
+                        "cond=1e{exp} diag[{i}]: got {} want {want}",
+                        m[(i, i)]
+                    );
+                }
+            }
+        }
+
+        // Near-singular / rank-deficient C_q (zero eigenvalue -> LLT fails -> EVD fallback).
+        let mut c_q_sing = Mat::<f64>::zeros(4, 4);
+        c_q_sing[(0, 0)] = 2.0;
+        c_q_sing[(1, 1)] = 1.0;
+        // rows 2, 3 are zero -> singular
+        let c_g_id = Mat::<f64>::identity(4, 4);
+        let m_sing =
+            spd_fisher_geom_mean(&c_q_sing, &c_g_id).expect("EVD fallback on singular C_q");
+        assert!(all_finite_mat(&m_sing));
+        assert!(m_sing.llt(Side::Lower).is_ok());
+
+        // Extreme scales (1e-100, 1e100) do not panic and never return non-finite matrices.
+        for scale in [1e-100_f64, 1e100_f64] {
+            let mut cq = Mat::<f64>::zeros(3, 3);
+            let mut cg = Mat::<f64>::zeros(3, 3);
+            for i in 0..3 {
+                cq[(i, i)] = scale;
+                cg[(i, i)] = scale;
+            }
+            if let Some(m) = spd_fisher_geom_mean(&cq, &cg) {
+                assert!(all_finite_mat(&m));
+            }
+        }
+
+        // NaN / Inf inputs return None cleanly.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cq = Mat::<f64>::identity(3, 3);
+            let cg = Mat::<f64>::identity(3, 3);
+            cq[(1, 1)] = bad;
+            assert!(spd_fisher_geom_mean(&cq, &cg).is_none());
+            assert!(spd_fisher_geom_mean(&cg, &cq).is_none());
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn fit_dense_and_plate_fisher_bad_conditions() {
+        // 1. Rank-deficient / tiny-sample histories (n < d) for d = 65 and d = 100.
+        for &d in &[65_usize, 100] {
+            let diag = vec![1.0_f64; d];
+            for n in [0_usize, 1, 5, d / 2, d - 1] {
+                let pos: Vec<Vec<f64>> = (0..n)
+                    .map(|t| (0..d).map(|j| ((t + j) as f64) * 0.01).collect())
+                    .collect();
+                let grad: Vec<Vec<f64>> =
+                    pos.iter().map(|q| q.iter().map(|v| -v).collect()).collect();
+                let m = LowRankDiagMetric::fit_dense_fisher_from_history(&pos, &grad, &diag);
+                let p = vec![1.0_f64; d];
+                let mut out = vec![0.0_f64; d];
+                m.apply_inv_mass(&p, &mut out);
+                assert!(all_finite(&out), "d={d} n={n}: non-finite apply_inv_mass");
+                assert!(m.kinetic_energy(&p).is_finite() && m.kinetic_energy(&p) > 0.0);
+            }
+        }
+
+        // 2. Extreme-scale (1e-100, 1e100) and NaN/Inf history rows degrade safely.
+        let d = 8_usize;
+        let diag = vec![1.0_f64; d];
+        for bad_val in [
+            1e-100_f64,
+            1e100_f64,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let pos = vec![vec![bad_val; d]; 40];
+            let grad = vec![vec![-bad_val; d]; 40];
+            let m = LowRankDiagMetric::fit_dense_fisher_from_history(&pos, &grad, &diag);
+            let p = vec![1.0_f64; d];
+            assert!(m.kinetic_energy(&p).is_finite() && m.kinetic_energy(&p) > 0.0);
+
+            let blocks = vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]];
+            let mp = LowRankDiagMetric::fit_plate_shared_fisher_from_history(
+                &pos, &grad, &diag, &blocks,
+            );
+            assert!(mp.kinetic_energy(&p).is_finite() && mp.kinetic_energy(&p) > 0.0);
+        }
+
+        // 3. DenseSpdFactor::from_lower_cholesky & install_dense accuracy at d = 2, 64, 65, 100.
+        for &d in &[2_usize, 64, 65, 100] {
+            let mut rng = Substream::new(
+                0xD35E_0001,
+                PhaseDomain::Pilot,
+                u32::try_from(d).unwrap_or(0),
+                0,
+            );
+            let mut l = vec![0.0_f64; d * d];
+            for i in 0..d {
+                l[i * d + i] = 1.5 + 0.1 * ((i % 5) as f64);
+                for j in 0..i {
+                    l[i * d + j] = 0.05 * rng.normal_f64();
+                }
+            }
+            let df = DenseSpdFactor::from_lower_cholesky(d, &l).expect("valid L");
+            // Verify L * L^{-1} = I, where R = chol_mass = L^{-T} => (L^{-1})_{kj} = R_{jk}.
+            for i in 0..d {
+                for j in 0..d {
+                    let mut acc = 0.0;
+                    for k in 0..d {
+                        acc += df.chol_inv_mass[i * d + k] * df.chol_mass[j * d + k];
+                    }
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (acc - want).abs() < 1e-11,
+                        "d={d} (L * L^-1)[({i},{j})] = {acc} want {want}"
+                    );
+                }
+            }
+            // Verify install_dense matches D^{1/2} L L^T D^{1/2}.
+            let scales: Vec<f64> = (0..d).map(|i| 0.5 + 0.03 * (i as f64)).collect();
+            let diag_m: Vec<f64> = scales.iter().map(|s| s * s).collect();
+            let metric = LowRankDiagMetric::from_dense_cholesky(&diag_m, &l);
+            let p: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+            let mut got = vec![0.0_f64; d];
+            metric.apply_inv_mass(&p, &mut got);
+            // Reference: D^{1/2} L (L^T (D^{1/2} p))
+            let sp: Vec<f64> = (0..d).map(|i| scales[i] * p[i]).collect();
+            let mut lt_sp = vec![0.0_f64; d];
+            for j in 0..d {
+                for i in 0..=j {
+                    lt_sp[i] += l[j * d + i] * sp[j];
+                }
+            }
+            for i in 0..d {
+                let mut acc = 0.0;
+                for j in 0..=i {
+                    acc += l[i * d + j] * lt_sp[j];
+                }
+                let want = scales[i] * acc;
+                assert!(
+                    (got[i] - want).abs() < 1e-11 * want.abs().max(1.0),
+                    "d={d} install_dense[{i}]: got {} want {want}",
+                    got[i]
+                );
+            }
+        }
+
+        // Singular / NaN / Inf Cholesky rejected cleanly.
+        assert!(DenseSpdFactor::from_lower_cholesky(2, &[1.0, 0.0, 0.0, 0.0]).is_none());
+        assert!(DenseSpdFactor::from_lower_cholesky(2, &[f64::NAN, 0.0, 0.0, 1.0]).is_none());
+        assert!(DenseSpdFactor::from_lower_cholesky(2, &[1.0, 0.0, f64::INFINITY, 1.0]).is_none());
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn symmetric_jacobi_eigen_edge_cases_and_repeated_eigenvalues() {
+        // Empty and 1x1.
+        let (w0, v0) = symmetric_jacobi_eigen(Vec::new(), 0);
+        assert_eq!((w0.len(), v0.len()), (0, 0));
+        let (w1, v1) = symmetric_jacobi_eigen(vec![-4.5], 1);
+        assert_eq!(w1, vec![-4.5]);
+        assert_eq!(v1, vec![vec![1.0]]);
+
+        // Random + repeated eigenvalues across r = 2, 8, 16, 31, 32, 48 (crossing r=32 boundary).
+        for &r in &[2_usize, 8, 16, 31, 32, 48] {
+            let mut rng = Substream::new(
+                0xE16E_0001,
+                PhaseDomain::Pilot,
+                u32::try_from(r).unwrap_or(0),
+                0,
+            );
+            // Build deterministic orthonormal Q via MGS.
+            let mut q = vec![0.0_f64; r * r];
+            for col in 0..r {
+                let mut u: Vec<f64> = (0..r).map(|_| rng.normal_f64()).collect();
+                for _ in 0..2 {
+                    for prev in 0..col {
+                        let mut proj = 0.0;
+                        for i in 0..r {
+                            proj += q[i * r + prev] * u[i];
+                        }
+                        for i in 0..r {
+                            u[i] -= proj * q[i * r + prev];
+                        }
+                    }
+                }
+                let nrm = norm_sq_slice(&u).sqrt();
+                for i in 0..r {
+                    q[i * r + col] = u[i] / nrm;
+                }
+            }
+            // Repeated eigenvalues including 0 and negative values.
+            let mut eigs: Vec<f64> = (0..r)
+                .map(|i| match i % 4 {
+                    0 | 1 => 5.0,
+                    2 => 0.0,
+                    _ => -2.5,
+                })
+                .collect();
+            let mut a = vec![0.0_f64; r * r];
+            for i in 0..r {
+                for j in 0..r {
+                    let mut acc = 0.0;
+                    for k in 0..r {
+                        acc += q[i * r + k] * eigs[k] * q[j * r + k];
+                    }
+                    a[i * r + j] = acc;
+                }
+            }
+
+            let (vals, vecs) = symmetric_jacobi_eigen(a.clone(), r);
+            assert_eq!(vals.len(), r);
+            assert_eq!(vecs.len(), r);
+            // Must be sorted descending.
+            for k in 1..r {
+                assert!(vals[k - 1] >= vals[k], "r={r}: not descending at {k}");
+            }
+            eigs.sort_by(|x, y| y.total_cmp(x));
+            for (k, (&got, &want)) in vals.iter().zip(&eigs).enumerate() {
+                assert!(
+                    (got - want).abs() < 1e-11,
+                    "r={r} repeated eig[{k}]: got={got} want={want}"
+                );
+            }
+            // Verify reconstruction V diag(vals) V^T == A and V^T V == I.
+            for i in 0..r {
+                for j in 0..r {
+                    let mut recon = 0.0;
+                    for k in 0..r {
+                        recon += vecs[k][i] * vals[k] * vecs[k][j];
+                    }
+                    assert!(
+                        (recon - a[i * r + j]).abs() < 1e-11,
+                        "r={r} recon({i},{j}): {recon} vs {}",
+                        a[i * r + j]
+                    );
+                    let ip = dot_slice(&vecs[i], &vecs[j]);
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    assert!((ip - want).abs() < 1e-11, "r={r} orth({i},{j})={ip}");
+                }
+            }
+        }
+
+        // Extreme scales (1e-100, 1e100) and NaN/Inf inputs do not panic.
+        for scale in [1e-100_f64, 1e100_f64] {
+            let mut a = vec![0.0_f64; 16];
+            for i in 0..4 {
+                a[i * 4 + i] = scale * ((i + 1) as f64);
+            }
+            let (vals, _) = symmetric_jacobi_eigen(a, 4);
+            assert_eq!(vals.len(), 4);
+            assert!((vals[0] - 4.0 * scale).abs() <= 1e-11 * scale);
+        }
+        let (wn, vn) = symmetric_jacobi_eigen(vec![1.0, f64::NAN, f64::NAN, 2.0], 2);
+        assert_eq!((wn.len(), vn.len()), (2, 2));
+        let (wi, vi) = symmetric_jacobi_eigen(vec![1.0, f64::INFINITY, f64::INFINITY, 2.0], 2);
+        assert_eq!((wi.len(), vi.len()), (2, 2));
     }
 }

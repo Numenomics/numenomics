@@ -393,3 +393,48 @@ fn coalescence_local_vs_parallel_bit_identical() {
         "Coalescence SE",
     );
 }
+
+#[test]
+fn nuts_d65_fisher_local_vs_parallel_bit_identical() {
+    // Dimension 65 crosses faer's former Rayon thread-spawning cliff; verify strict bitwise parity.
+    let target = StandardNormal::new(65);
+    let device = ExecutionDevice::cpu();
+    let plan = InferencePlan::nuts(2, 40, 20, 0x6565_CAFE_BABE_0065);
+    let config = NutsConfig {
+        metric_adaptation: numenomics_algo::nuts::MetricAdaptation::BlockDiagLowRankFisher,
+        ..NutsConfig::default()
+    };
+
+    let res_local =
+        run_nuts_local_with_config(plan.prepare(&target, &device).unwrap(), &config).unwrap();
+    let res_par =
+        run_nuts_parallel(plan.prepare_parallel(&target, &device).unwrap(), &config).unwrap();
+
+    let (
+        ResultPayload::ChainDraws {
+            data: d_loc,
+            diagnostics: diag_loc,
+        },
+        ResultPayload::ChainDraws {
+            data: d_par,
+            diagnostics: diag_par,
+        },
+    ) = (res_local.payload(), res_par.payload())
+    else {
+        panic!("expected ChainDraws payloads");
+    };
+
+    assert_slices_bit_identical(
+        d_loc.draws_unconstrained(),
+        d_par.draws_unconstrained(),
+        "NUTS d=65 draws",
+    );
+    assert_slices_bit_identical(
+        &diag_loc.split_rank_rhat,
+        &diag_par.split_rank_rhat,
+        "NUTS d=65 rhat",
+    );
+    assert_slices_bit_identical(&diag_loc.ess_bulk, &diag_par.ess_bulk, "NUTS d=65 ess_bulk");
+    assert_slices_bit_identical(&diag_loc.ess_tail, &diag_par.ess_tail, "NUTS d=65 ess_tail");
+    assert_eq!(diag_loc.n_divergent, diag_par.n_divergent);
+}
