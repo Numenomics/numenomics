@@ -59,11 +59,7 @@ use crate::sampling::{self, StreamTag};
 use crate::target::{EvalCounter, Target};
 
 /// Default uncapped warmup transitions per chain (fast 4-chain pooled convergence).
-/// Default uncapped warmup transitions per chain for cold starts (`0..s3`).
 const UNCAPPED_WARMUP_STEPS: usize = 640;
-/// Uncapped warmup transitions per chain when basin exploration already equilibrated chains in
-/// a single surviving basin and supplied warm positions, metric, and adapted step size.
-const EXPLORED_UNIMODAL_WARMUP_STEPS: usize = 512;
 /// Re-equilibration steps after installing a black-box funnel transform mid-warmup.
 const FUNNEL_REEQUIL_STEPS: usize = 120;
 
@@ -1594,6 +1590,44 @@ fn map_chains_into_funnels<T: Target + Sync>(
     true
 }
 
+/// Uncapped warmup transition budget per chain: allocate `768` only when basin exploration
+/// left >= 2 surviving basins (or could not decide); otherwise keep `UNCAPPED_WARMUP_STEPS`
+/// (`640`) so Stage 1/2/3 stay `160/240/160` even when Stage 0 is skipped after a unimodal
+/// basin screen.
+const fn uncapped_warmup_steps(multi_basin_warmup: bool) -> usize {
+    if multi_basin_warmup {
+        768
+    } else {
+        UNCAPPED_WARMUP_STEPS
+    }
+}
+
+/// Combined divergence count gated by `v06_early_warmup_exit`: a target that diverged in
+/// late Stage 1 (already settled for 80 transitions/chain) or in the Stage-2 probe window
+/// is not verified smooth and must complete Stage 2 + Stage 3 rather than exiting early with
+/// WALNUTS disabled.
+const fn early_exit_divergence_count(stage1_late_divs: u64, stage2_probe_divs: u64) -> u32 {
+    let total = stage1_late_divs.saturating_add(stage2_probe_divs);
+    if total > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        total as u32
+    }
+}
+
+/// Combined late-warmup divergence count gated by `v06_walnuts_smooth_disable`: 1–2 stray
+/// post-midpoint Stage-2 divergences stay below `v06_divergences_escalate` (avoiding heavy
+/// `delta_h = base_dh, cap = 5` escalation), but still forbid disabling the light `cap = 3`
+/// WALNUTS safety net when Stage 3 happens to see zero divergences.
+const fn smooth_disable_divergence_count(stage2_post_divs: u64, stage3_late_divs: u64) -> u32 {
+    let total = stage2_post_divs.saturating_add(stage3_late_divs);
+    if total > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        total as u32
+    }
+}
+
 /// Whether exact post-midpoint divergences across `stats` are frequent enough to call the
 /// target rough (`v06_divergences_escalate`). A single stray one is not.
 fn divergences_escalate_exact(divergences: u64, eligible_transitions: u64) -> bool {
@@ -1773,17 +1807,11 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     // Determine warmup transition budget per chain: allocate extra multimodal warmup (768) only
     // when basin exploration left >= 2 surviving basins (or could not decide). When exploration
     // confirmed a single surviving basin and supplied warm typical-set starts, fitted metric, and
-    // adapted step size, use the 512-step schedule, skip Stage-0 burn-in, and restore smooth
-    // early-warmup exit eligibility.
+    // adapted step size, skip Stage-0 burn-in and keep smooth early-warmup exit eligibility while
+    // retaining full Stage 1/2/3 lengths (160/240/160) so rough/funnel targets do not under-warm.
     let explored_unimodal = starts.is_some() && !multi_basin_warmup;
     let n_warmup: usize = if uncapped {
-        if multi_basin_warmup {
-            768
-        } else if explored_unimodal {
-            EXPLORED_UNIMODAL_WARMUP_STEPS
-        } else {
-            UNCAPPED_WARMUP_STEPS
-        }
+        uncapped_warmup_steps(multi_basin_warmup)
     } else {
         let warm_left = warm_stop.saturating_sub(budget.used());
         let est_per_chain = (warm_left / (c as u64 * 12)).clamp(80, UNCAPPED_WARMUP_STEPS as u64);
@@ -1917,6 +1945,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let mut n_rescues = 0_usize;
     let mut symmetry_connected = false;
     let mut stage1_metric_symmetrized = false;
+    let mut stage1_late_divs = 0_u64;
 
     // ------------------------------------------------------------------------
     // Stage 0: Fast equilibration (`0..s0`, max_tree_depth = 5) -> Diagonal Fisher metric.
@@ -2197,6 +2226,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let old_plate = metric.has_plate();
         let old_rank = metric.rank();
         let s1_divs: u64 = states.iter().map(|s| s.late_warmup_divergences).sum();
+        stage1_late_divs = s1_divs;
         let mut new_metric = fit_v06_metric(
             &states,
             &metric,
@@ -2254,6 +2284,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let stage2_len = s2.saturating_sub(s1);
     let stage2_end = step_cursor + stage2_len;
     let mut stage2_rough = false;
+    let mut stage2_post_divs = 0_u64;
     let mut early_exit_taken = false;
     let mut high_d_stiff_funnel = false;
     let mut stage2_probe_clean = false;
@@ -2270,7 +2301,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             && !multi_basin_warmup
             && funnels.is_empty()
             && cond_gaussian.is_none()
-            && step_cursor >= if explored_unimodal { 192 } else { 200 }
+            && step_cursor >= 200
             && stage2_len >= 64
             && d <= 128;
 
@@ -2280,12 +2311,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
         let mut s2_ws: Vec<WindowChainStat> = Vec::new();
         if can_check_early_exit {
-            let probe_len = if explored_unimodal {
-                32
-            } else {
-                256_usize.saturating_sub(step_cursor).max(32)
-            }
-            .min(stage2_len);
+            let probe_len = 256_usize
+                .saturating_sub(step_cursor)
+                .max(32)
+                .min(stage2_len);
             let probe_end = step_cursor + probe_len;
             let ws2a = run_window_across_chains(
                 &*target,
@@ -2310,6 +2339,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
             let s2a_elig: u64 = ws2a.iter().map(|w| w.stats.eligible_transitions).sum();
             let s2a_divs: u64 = ws2a.iter().map(|w| w.stats.divergences).sum();
+            let early_exit_divs = early_exit_divergence_count(stage1_late_divs, s2a_divs);
             if let Some(sym) = symmetry
                 && cond_gaussian.is_none()
                 && funnels.is_empty()
@@ -2497,6 +2527,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     "no_energy_spikes": no_energy_spikes,
                     "no_funnel_accepted": no_funnel_accepted,
                     "rhat_clean": rhat_clean,
+                    "s1_divs": stage1_late_divs,
                     "s2a_divs": s2a_divs,
                     "s2a_elig": s2a_elig,
                 })
@@ -2508,7 +2539,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     no_energy_spikes,
                     no_funnel_accepted,
                     rhat_clean,
-                    s2a_divs.min(u32::MAX as u64) as u32,
+                    early_exit_divs,
                 ) == 1
             {
                 early_exit_taken = true;
@@ -2640,6 +2671,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             let s2_divs_exact: u64 = eff_s2.iter().map(|w| w.stats.divergences).sum();
             let s2_elig_exact: u64 = eff_s2.iter().map(|w| w.stats.eligible_transitions).sum();
             let stage2_divs_total: u64 = states.iter().map(|s| s.late_warmup_divergences).sum();
+            stage2_post_divs = s2_divs_exact;
             stage2_rough = divergences_escalate_exact(s2_divs_exact, s2_elig_exact);
             high_d_stiff_funnel = d > 100 && (avg_s2_cost > 120.0 || stage2_divs_total >= 6);
             if d <= 64 && stage2_rough {
@@ -2829,7 +2861,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         && v06_walnuts_smooth_disable(
             u32::from(stage2_rough),
             u32::from(stage3_rough),
-            late_divs.min(u32::MAX as u64) as u32,
+            smooth_disable_divergence_count(stage2_post_divs, late_divs),
             u32::from(uneven_depth),
             max_energy_tail_ok,
         ) == 1;
@@ -3211,6 +3243,60 @@ mod tests {
         assert!(divergences_escalate(3, &stats));
         assert!(divergences_escalate(1, &[(25, 300); 4]));
         assert!(divergences_escalate(u64::MAX, &stats));
+    }
+
+    #[test]
+    fn stage1_or_stage2_divergences_guard_early_exit_and_smooth_disable() {
+        // A late Stage-1 divergence must block smooth early-warmup exit even if the short
+        // Stage-2 probe window happens to see zero divergences.
+        assert_eq!(
+            v06_early_warmup_exit(1, 1, 1, 1, 1, early_exit_divergence_count(0, 0)),
+            1
+        );
+        assert_eq!(
+            v06_early_warmup_exit(1, 1, 1, 1, 1, early_exit_divergence_count(1, 0)),
+            0
+        );
+        assert_eq!(
+            v06_early_warmup_exit(1, 1, 1, 1, 1, early_exit_divergence_count(0, 1)),
+            0
+        );
+        assert_eq!(early_exit_divergence_count(u64::MAX, 5), u32::MAX);
+
+        // 1-2 post-midpoint Stage-2 divergences stay below the heavy escalation threshold (`3`),
+        // yet must still prevent `smooth_disable` so the light `cap = 3` WALNUTS safety net stays
+        // active even if Stage 3 happens to see zero divergences.
+        assert_eq!(
+            v06_walnuts_smooth_disable(0, 0, smooth_disable_divergence_count(0, 0), 0, 1),
+            1
+        );
+        assert_eq!(
+            v06_walnuts_smooth_disable(0, 0, smooth_disable_divergence_count(2, 0), 0, 1),
+            0
+        );
+        assert_eq!(
+            v06_walnuts_smooth_disable(0, 0, smooth_disable_divergence_count(0, 1), 0, 1),
+            0
+        );
+        assert_eq!(smooth_disable_divergence_count(u64::MAX, 3), u32::MAX);
+
+        // Unimodal basin-screened runs retain full 640-step Stage 1/2/3 lengths (160/240/160).
+        let n_uni = uncapped_warmup_steps(false) as u32;
+        assert_eq!(n_uni, 640);
+        assert_eq!(v06_warmup_stage_end(n_uni, 0), 80);
+        assert_eq!(
+            v06_warmup_stage_end(n_uni, 1) - v06_warmup_stage_end(n_uni, 0),
+            160
+        );
+        assert_eq!(
+            v06_warmup_stage_end(n_uni, 2) - v06_warmup_stage_end(n_uni, 1),
+            240
+        );
+        assert_eq!(
+            v06_warmup_stage_end(n_uni, 3) - v06_warmup_stage_end(n_uni, 2),
+            160
+        );
+        assert_eq!(uncapped_warmup_steps(true), 768);
     }
 
     #[test]
