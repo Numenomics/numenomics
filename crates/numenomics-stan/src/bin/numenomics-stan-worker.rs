@@ -8,8 +8,8 @@ use numenomics_stan::abi::{BridgeStanError, BridgeStanLibrary, BridgeStanModel};
 use numenomics_stan::sha256::sha256_file_hex;
 #[cfg(unix)]
 use numenomics_stan::shm::{
-    DEFAULT_SPIN_ITERS, SHM_WAKE_BYTE, ShmLayout, ShmPublishPayload, SlotWake, shm_op, shm_status,
-    unix::UnixShmRegion,
+    DEFAULT_SPIN_ITERS, SHM_WAKE_BYTE, ShmLayout, ShmPublishPayload, ShmSlotDims, SlotWake, shm_op,
+    shm_status, unix::UnixShmRegion,
 };
 use numenomics_stan::worker::{
     BinaryCursor, WORKER_PROTOCOL_VERSION, WorkerError, WorkerHandshakeRequest,
@@ -205,9 +205,14 @@ fn dispatch_binary_request(
                 .map_err(|_| WorkerError::RemoteError("SHM output_cap overflow".to_owned()))?;
             #[cfg(unix)]
             {
+                let dims = ShmSlotDims {
+                    unc_dim: active.model.unc_dim(),
+                    constrained_dim: active.model.constrained_dim(),
+                };
                 if let Some(layout) = ShmLayout::compute(input_cap, output_cap)
                     && layout.total_bytes == total_bytes
-                    && let Ok(region) = UnixShmRegion::attach_worker(Path::new(&path_str), layout)
+                    && let Ok(region) =
+                        UnixShmRegion::attach_worker(Path::new(&path_str), layout, dims)
                 {
                     begin_binary_frame(tx_buf, wire_op::RESP_ATTACH_SHM);
                     tx_buf.push(1);

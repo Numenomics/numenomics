@@ -13,7 +13,7 @@ use numenomics_core::oracle::{
 use numenomics_stan::oracle::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
 use numenomics_stan::shm::SHM_MAX_F64_CAP;
 #[cfg(unix)]
-use numenomics_stan::shm::{ShmLayout, unix::UnixShmRegion};
+use numenomics_stan::shm::{ShmLayout, ShmSlotDims, unix::UnixShmRegion};
 use numenomics_stan::worker::{BatchGqSeeds, StanPoolConfig};
 
 const WORKER_BIN: &str = env!("CARGO_BIN_EXE_numenomics-stan-worker");
@@ -393,7 +393,11 @@ fn shm_idle_worker_parks_on_wake_pipe_and_wakes_cleanly() {
     {
         use std::os::unix::fs::PermissionsExt;
         let layout = ShmLayout::compute(64, 64).expect("layout");
-        let (region, mut guard) = UnixShmRegion::create_parent(layout).expect("create shm");
+        let dims = ShmSlotDims {
+            unc_dim: 4,
+            constrained_dim: 4,
+        };
+        let (region, mut guard) = UnixShmRegion::create_parent(layout, dims).expect("create shm");
         let path = guard.path().expect("linked path").to_path_buf();
         let mode = std::fs::metadata(&path)
             .expect("stat shm file")
@@ -409,7 +413,7 @@ fn shm_idle_worker_parks_on_wake_pipe_and_wakes_cleanly() {
         // Mapping remains live and valid after unlink.
         assert_eq!(region.view().input_cap(), 64);
 
-        let (_region2, guard2) = UnixShmRegion::create_parent(layout).expect("create shm 2");
+        let (_region2, guard2) = UnixShmRegion::create_parent(layout, dims).expect("create shm 2");
         let path2 = guard2.path().expect("linked path 2").to_path_buf();
         assert!(path2.exists());
         drop(guard2);
@@ -792,4 +796,124 @@ fn recommended_non_threaded_policy_falls_back_cleanly_for_single_chain_or_missin
         .log_density_grad(&[0.1, 0.2, 0.3, 0.4], &mut g)
         .expect("fallback eval");
     assert!(matches!(out, EvalOutcome::Finite(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_shm_attach_rejects_symlink_wrong_size_and_permissive_mode() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let layout = ShmLayout::compute(64, 64).expect("layout");
+    let dims = ShmSlotDims {
+        unc_dim: 4,
+        constrained_dim: 4,
+    };
+    let (_region, guard) = UnixShmRegion::create_parent(layout, dims).expect("create shm");
+    let real_path = guard.path().expect("real path").to_path_buf();
+
+    // 1. Symlink pointing to valid SHM file must be rejected.
+    let link_path =
+        std::env::temp_dir().join(format!("nmx_shm_symlink_test_{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&link_path);
+    symlink(&real_path, &link_path).expect("create symlink");
+    let sym_res = UnixShmRegion::attach_worker(&link_path, layout, dims);
+    let _ = std::fs::remove_file(&link_path);
+    assert!(sym_res.is_err(), "attach_worker must reject symlinks");
+
+    // 2. Wrong file size must be rejected before mmap (`512+512` layout is > 4096 bytes).
+    let bad_size_layout = ShmLayout::compute(512, 512).expect("larger layout");
+    assert_ne!(bad_size_layout.total_bytes, layout.total_bytes);
+    let size_res = UnixShmRegion::attach_worker(&real_path, bad_size_layout, dims);
+    assert!(
+        size_res.is_err(),
+        "attach_worker must reject mismatched size"
+    );
+
+    // 3. Overly permissive mode (0644 instead of 0600) must be rejected before mmap.
+    std::fs::set_permissions(&real_path, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod 0644");
+    let perm_res = UnixShmRegion::attach_worker(&real_path, layout, dims);
+    assert!(
+        perm_res.is_err(),
+        "attach_worker must reject non-0600 permissions"
+    );
+
+    // Restore 0600 and confirm valid attachment works.
+    std::fs::set_permissions(&real_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600");
+    let ok = UnixShmRegion::attach_worker(&real_path, layout, dims).expect("valid attach");
+    assert_eq!(ok.view().dims(), dims);
+    drop(ok);
+
+    // 4. Mismatched model dims on a fresh slot must fail and mark the slot CLOSED.
+    let (region2, guard2) = UnixShmRegion::create_parent(layout, dims).expect("create shm 2");
+    let path2 = guard2.path().expect("path 2").to_path_buf();
+    let wrong_dims = ShmSlotDims {
+        unc_dim: 99,
+        constrained_dim: 4,
+    };
+    assert!(
+        UnixShmRegion::attach_worker(&path2, layout, wrong_dims).is_err(),
+        "attach_worker must reject mismatched model dims"
+    );
+    assert_eq!(
+        region2.view().state(),
+        numenomics_stan::shm::slot_state::CLOSED
+    );
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "invoked in isolated child process by shm_kill_switch_env_var_forces_pipe_protocol"]
+fn shm_kill_switch_child_helper() {
+    let libs = shm_mock_libs();
+    let inproc = BridgeStanOracle::open(
+        BridgeStanConfig::new(&libs.dim4_nonthreaded)
+            .with_model_construction_seed(42)
+            .with_non_threaded_policy(NonThreadedPolicy::ProcessGlobalLock),
+    )
+    .expect("open inproc");
+    let pool = pool_oracle(&libs.dim4_nonthreaded, 42);
+
+    let mut ev_in = inproc.spawn_worker_evaluator().expect("inproc ev");
+    let mut ev_wk = pool.spawn_worker_evaluator().expect("worker ev");
+    assert_eq!(
+        ev_wk.worker_shm_active(),
+        Some(false),
+        "NUMENOMICS_STAN_SHM=0 must disable SHM and force binary pipes"
+    );
+
+    let theta = [0.25, -0.5, 1.0, -1.25];
+    let mut g_in = [0.0_f64; 4];
+    let mut g_wk = [0.0_f64; 4];
+    let lp_in = ev_in.log_density_grad(&theta, &mut g_in).expect("inproc");
+    let lp_wk = ev_wk.log_density_grad(&theta, &mut g_wk).expect("worker");
+    assert_eq!(lp_in, lp_wk);
+    for i in 0..4 {
+        assert_eq!(g_in[i].to_bits(), g_wk[i].to_bits());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shm_kill_switch_env_var_forces_pipe_protocol() {
+    // Run in an isolated child test process so setting NUMENOMICS_STAN_SHM=0 never races
+    // sibling tests running in parallel.
+    let exe = std::env::current_exe().expect("test binary path");
+    let output = Command::new(exe)
+        .args([
+            "--exact",
+            "shm_kill_switch_child_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("NUMENOMICS_STAN_SHM", "0")
+        .output()
+        .expect("spawn kill-switch child test");
+    assert!(
+        output.status.success(),
+        "NUMENOMICS_STAN_SHM=0 child test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

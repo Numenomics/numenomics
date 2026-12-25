@@ -5,7 +5,9 @@
 //! `std::env::current_exe()`.
 
 use std::fmt;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -17,8 +19,8 @@ use crate::abi::{BridgeStanAbiVersion, BridgeStanBuildFlags, BridgeStanError};
 use crate::sha256::{sha256_file_hex, sha256_hex};
 #[cfg(unix)]
 use crate::shm::{
-    DEFAULT_SPIN_ITERS, SHM_MAX_F64_CAP, SHM_WAKE_BYTE, ShmLayout, ShmResponseOutcome, SlotWake,
-    shm_op, unix::UnixShmRegion,
+    DEFAULT_SPIN_ITERS, SHM_MAX_F64_CAP, SHM_WAKE_BYTE, ShmLayout, ShmResponseOutcome, ShmSlotDims,
+    SlotWake, shm_enabled_by_env, shm_op, unix::UnixShmRegion,
 };
 
 /// Current IPC protocol version between parent and `numenomics-stan-worker`.
@@ -897,7 +899,7 @@ impl WorkerClient {
 
     #[cfg(unix)]
     fn try_attach_shm(&mut self) {
-        if std::env::var("NUMENOMICS_STAN_DISABLE_SHM").as_deref() == Ok("1") {
+        if !shm_enabled_by_env() {
             return;
         }
         if self.ack.unc_dim > SHM_MAX_F64_CAP {
@@ -913,7 +915,11 @@ impl WorkerClient {
         let Some(layout) = ShmLayout::compute(input_cap, output_cap) else {
             return;
         };
-        let Ok((region, mut unlink_guard)) = UnixShmRegion::create_parent(layout) else {
+        let dims = ShmSlotDims {
+            unc_dim: self.ack.unc_dim,
+            constrained_dim: self.ack.constrained_dim,
+        };
+        let Ok((region, mut unlink_guard)) = UnixShmRegion::create_parent(layout, dims) else {
             return;
         };
         let Some(path_str) = unlink_guard.path().and_then(Path::to_str) else {
@@ -1086,7 +1092,8 @@ impl WorkerClient {
         let seq = match view.parent_submit(op, flags, seed, input, &mut wake) {
             Ok(s) => s,
             Err(e) => {
-                if matches!(e, WorkerError::UnexpectedEof) {
+                if !matches!(e, WorkerError::DomainError(_)) {
+                    view.mark_closed();
                     self.shm = None;
                 }
                 return Err(e);
@@ -1095,7 +1102,8 @@ impl WorkerClient {
         match view.parent_wait_and_consume(seq, out_buf, DEFAULT_SPIN_ITERS, &mut wake) {
             Ok(outcome) => Ok(outcome),
             Err(e) => {
-                if matches!(e, WorkerError::UnexpectedEof) {
+                if !matches!(e, WorkerError::DomainError(_)) {
+                    view.mark_closed();
                     self.shm = None;
                 }
                 Err(e)

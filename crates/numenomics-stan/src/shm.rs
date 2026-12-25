@@ -1,7 +1,8 @@
 //! SPSC shared-memory request/response slot protocol for sub-microsecond cross-process
 //! `BridgeStan` evaluation.
 //!
-//! Implements the 5-state machine formalized in Lean (`pudding/lean/src/Cascade/Certificates/ShmSlotProtocol.lean`):
+//! Implements the 5-state machine and memory layout formalized in Lean
+//! (`pudding/lean/src/Cascade/Certificates/ShmSlotProtocol.lean`):
 //! `{IDLE, REQ_READY, PROCESSING, RESP_READY, CLOSED}` with monotonically increasing
 //! `(req_seq, resp_seq)` epochs and `SeqCst`/`Acquire`/`Release` synchronization.
 //!
@@ -9,12 +10,19 @@
 //!   the worker reads request and writes response buffers ONLY in `REQ_READY`/`PROCESSING`,
 //!   the parent reads response buffers ONLY in `RESP_READY`, and neither side touches
 //!   payload buffers in `CLOSED`.
-//! - **Adaptive spin + pipe park**: spins briefly (`DEFAULT_SPIN_ITERS`) for sub-microsecond
-//!   hot-path latency with zero syscalls, then parks on a 1-byte wake pipe using Dekker
-//!   `SeqCst` handshaking so idle workers burn 0% CPU and worker `SIGKILL`/EOF wakes the
-//!   parent immediately without hanging.
+//! - **Defensive validation**: both sides verify header `magic`, `version`, capacities,
+//!   `unc_dim`, `constrained_dim`, valid state transitions, and strict epoch equality; any
+//!   unexpected or corrupted state transitions the slot to `CLOSED` and returns a fatal error
+//!   rather than hanging or causing UB.
+//! - **SIGBUS-free backing allocation**: on Unix, backing files are created with
+//!   `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`), eagerly zero-filled before `mmap` so backing
+//!   pages are physically committed (preventing `SIGBUS` on `/dev/shm` exhaustion), validated
+//!   via `fstat` (regular file, owner UID, exact `0600` mode, exact byte size), and unlinked
+//!   immediately after worker attachment.
+//! - **Kill switch**: set `NUMENOMICS_STAN_SHM=0` (or `false`/`no`/`off`) to disable SHM
+//!   and route all calls over the binary pipe protocol.
 //! - **Miri-verifiable core**: [`ShmSlotView`] is decoupled from POSIX `mmap` via [`SlotWake`],
-//!   allowing full 2-thread in-process verification under `cargo +nightly miri test`.
+//!   allowing full 2-thread in-process verification under both Stacked Borrows and Tree Borrows.
 
 use std::cell::UnsafeCell;
 use std::fmt;
@@ -29,9 +37,18 @@ pub const SHM_MAGIC: u64 = 0x4E4D_5853_484D_3031;
 /// Current binary layout version of [`ShmSlotHeader`].
 pub const SHM_VERSION: u32 = 1;
 
+/// Environment variable controlling the Unix SHM fast path (`0`/`false`/`no`/`off` disables SHM).
+pub const SHM_ENABLE_ENV_VAR: &str = "NUMENOMICS_STAN_SHM";
+
+/// Legacy opt-out environment variable (`1`/`true` disables SHM).
+pub const SHM_LEGACY_DISABLE_ENV_VAR: &str = "NUMENOMICS_STAN_DISABLE_SHM";
+
 /// Maximum per-buffer `f64` capacity supported by the SHM fast path.
 /// Requests exceeding this capacity fall back seamlessly to binary pipe framing.
 pub const SHM_MAX_F64_CAP: usize = 4096;
+
+/// Upper bound on total mapping size in bytes (matches Lean `ShmSlotProtocol.maxTotalBytes`).
+pub const SHM_MAX_TOTAL_BYTES: usize = 66_560;
 
 /// Fixed error-message buffer size in bytes inside the SHM slot.
 pub const SHM_ERR_BUF_LEN: usize = 512;
@@ -42,6 +59,44 @@ pub const SHM_WAKE_BYTE: u8 = 0x57;
 
 /// Default adaptive spin count before parking on the wake channel.
 pub const DEFAULT_SPIN_ITERS: u32 = 4096;
+
+/// Parse kill-switch environment variable values to determine whether SHM is enabled.
+///
+/// SHM is enabled by default unless `NUMENOMICS_STAN_SHM` is set to a falsy value
+/// (`0`, `false`, `no`, `off`, case-insensitive) or legacy `NUMENOMICS_STAN_DISABLE_SHM`
+/// is set to a truthy value (`1`, `true`, `yes`, `on`, case-insensitive).
+#[must_use]
+pub fn parse_shm_env_enabled(shm_val: Option<&str>, legacy_disable: Option<&str>) -> bool {
+    if let Some(raw) = shm_val {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("0")
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("no")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
+            return false;
+        }
+    }
+    if let Some(raw) = legacy_disable {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("1")
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+            || trimmed.eq_ignore_ascii_case("on")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Return `true` if the Unix SHM fast path is enabled by the current process environment.
+#[must_use]
+pub fn shm_enabled_by_env() -> bool {
+    let shm_val = std::env::var(SHM_ENABLE_ENV_VAR).ok();
+    let legacy = std::env::var(SHM_LEGACY_DISABLE_ENV_VAR).ok();
+    parse_shm_env_enabled(shm_val.as_deref(), legacy.as_deref())
+}
 
 /// Atomic 5-state machine states matching `Cascade.Certificates.ShmSlotProtocol.SlotState`.
 pub mod slot_state {
@@ -85,9 +140,18 @@ pub mod shm_status {
     pub const FATAL_ERROR: u32 = 4;
 }
 
+/// Model dimensions bound immutably into [`ShmSlotHeader`] and verified on both sides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShmSlotDims {
+    /// Unconstrained parameter dimension (`bs_param_unc_num`).
+    pub unc_dim: usize,
+    /// Constrained parameter dimension (`bs_param_num(false, false)`).
+    pub constrained_dim: usize,
+}
+
 /// 128-byte (2 cache-line) SPSC shared-memory header.
 ///
-/// Cache line 0 holds immutable geometry and the atomic state machine.
+/// Cache line 0 holds immutable geometry/model dimensions and the atomic state machine.
 /// Cache line 1 holds request/response metadata protected by `SeqCst`/`Acquire`/`Release`
 /// handoffs on [`Self::state`].
 #[repr(C, align(64))]
@@ -100,6 +164,10 @@ pub struct ShmSlotHeader {
     pub input_cap: u32,
     /// Capacity of the `f64` output slice (elements).
     pub output_cap: u32,
+    /// Bound unconstrained parameter dimension (`bs_param_unc_num`).
+    pub unc_dim: u32,
+    /// Bound constrained parameter dimension (`bs_param_num(false, false)`).
+    pub constrained_dim: u32,
     /// Current state from [`slot_state`].
     pub state: AtomicU32,
     /// `1` while the worker is parked waiting on the wake channel, `0` otherwise.
@@ -111,7 +179,7 @@ pub struct ShmSlotHeader {
     /// Response sequence epoch written by worker (`resp_seq == req_seq`) before `RESP_READY`.
     pub resp_seq: AtomicU64,
     /// Padding to complete cache line 0 (64 bytes).
-    _pad0: [u8; 16],
+    _pad0: [u8; 8],
 
     /// Operation code from [`shm_op`] (parent writes in `IDLE`, worker reads in `PROCESSING`).
     pub op: UnsafeCell<u32>,
@@ -138,6 +206,10 @@ pub struct ShmSlotHeader {
 const _: () = {
     assert!(std::mem::size_of::<ShmSlotHeader>() == 128);
     assert!(std::mem::align_of::<ShmSlotHeader>() == 64);
+    assert!(std::mem::offset_of!(ShmSlotHeader, req_seq) == 40);
+    assert!(std::mem::offset_of!(ShmSlotHeader, resp_seq) == 48);
+    assert!(std::mem::offset_of!(ShmSlotHeader, op) == 64);
+    assert!(std::mem::offset_of!(ShmSlotHeader, resp_lp_bits) == 96);
     assert!(SHM_ERR_BUF_LEN.is_multiple_of(64));
 };
 
@@ -148,6 +220,8 @@ impl fmt::Debug for ShmSlotHeader {
             .field("version", &self.version)
             .field("input_cap", &self.input_cap)
             .field("output_cap", &self.output_cap)
+            .field("unc_dim", &self.unc_dim)
+            .field("constrained_dim", &self.constrained_dim)
             .field("state", &self.state.load(Ordering::Relaxed))
             .field("req_seq", &self.req_seq.load(Ordering::Relaxed))
             .field("resp_seq", &self.resp_seq.load(Ordering::Relaxed))
@@ -175,14 +249,16 @@ pub struct ShmLayout {
     pub in_offset: usize,
     /// Byte offset of the `f64` output slice (`output_cap * 8` bytes).
     pub out_offset: usize,
-    /// Total mapping size in bytes (multiple of 64, at least 4096).
+    /// Total mapping size in bytes (multiple of 64, in `[4096, SHM_MAX_TOTAL_BYTES]`).
     pub total_bytes: usize,
 }
 
 impl ShmLayout {
     /// Compute a verified 64-byte-aligned slot layout for `(input_cap, output_cap)`.
     ///
-    /// Returns `None` if capacities exceed [`SHM_MAX_F64_CAP`] or overflow `usize`.
+    /// Returns `None` if capacities are zero, exceed [`SHM_MAX_F64_CAP`], or overflow `usize`.
+    /// Disjointness, alignment, and bounds are formally proved in Lean
+    /// (`Cascade.Certificates.ShmSlotProtocol.layout_regions_disjoint_and_in_bounds`).
     #[must_use]
     pub const fn compute(input_cap: usize, output_cap: usize) -> Option<Self> {
         if input_cap == 0
@@ -193,7 +269,9 @@ impl ShmLayout {
             return None;
         }
         let err_offset = std::mem::size_of::<ShmSlotHeader>();
-        let in_offset = err_offset + SHM_ERR_BUF_LEN;
+        let Some(in_offset) = err_offset.checked_add(SHM_ERR_BUF_LEN) else {
+            return None;
+        };
         let Some(in_bytes) = input_cap.checked_mul(std::mem::size_of::<f64>()) else {
             return None;
         };
@@ -217,6 +295,9 @@ impl ShmLayout {
         } else {
             aligned_end
         };
+        if total_bytes > SHM_MAX_TOTAL_BYTES {
+            return None;
+        }
         Some(Self {
             input_cap,
             output_cap,
@@ -255,12 +336,14 @@ pub trait SlotWake {
 pub struct ShmSlotView {
     base: NonNull<u8>,
     layout: ShmLayout,
+    dims: ShmSlotDims,
 }
 
 impl fmt::Debug for ShmSlotView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShmSlotView")
             .field("layout", &self.layout)
+            .field("dims", &self.dims)
             .finish_non_exhaustive()
     }
 }
@@ -332,8 +415,7 @@ impl ShmSlotView {
     /// Initialize a freshly allocated, zeroed, 64-byte-aligned region as an `IDLE` SHM slot.
     ///
     /// # Panics
-    /// Panics if `layout.input_cap` or `layout.output_cap` exceeds `u32::MAX` (impossible for
-    /// layouts created by [`ShmLayout::compute`]).
+    /// Panics if `layout` capacities or `dims` exceed `u32::MAX`.
     ///
     /// # Safety
     /// - `base` must be 64-byte aligned and point to a valid writable allocation of at least
@@ -342,11 +424,14 @@ impl ShmSlotView {
     ///   publishing the mapping to the peer).
     #[must_use]
     #[allow(clippy::cast_ptr_alignment)]
-    pub unsafe fn init(base: NonNull<u8>, layout: ShmLayout) -> Self {
+    pub unsafe fn init(base: NonNull<u8>, layout: ShmLayout, dims: ShmSlotDims) -> Self {
         debug_assert_eq!((base.as_ptr() as usize) % 64, 0);
         let hdr_ptr = base.as_ptr().cast::<ShmSlotHeader>();
         let input_cap = u32::try_from(layout.input_cap).expect("input_cap fits in u32");
         let output_cap = u32::try_from(layout.output_cap).expect("output_cap fits in u32");
+        let unc_dim = u32::try_from(dims.unc_dim).expect("unc_dim fits in u32");
+        let constrained_dim =
+            u32::try_from(dims.constrained_dim).expect("constrained_dim fits in u32");
         // SAFETY: `base` is 64-byte aligned, exclusively owned, and at least `size_of::<ShmSlotHeader>()` bytes.
         unsafe {
             hdr_ptr.write(ShmSlotHeader {
@@ -354,12 +439,14 @@ impl ShmSlotView {
                 version: SHM_VERSION,
                 input_cap,
                 output_cap,
+                unc_dim,
+                constrained_dim,
                 state: AtomicU32::new(slot_state::IDLE),
                 worker_sleeping: AtomicU32::new(0),
                 parent_sleeping: AtomicU32::new(0),
                 req_seq: AtomicU64::new(0),
                 resp_seq: AtomicU64::new(0),
-                _pad0: [0; 16],
+                _pad0: [0; 8],
                 op: UnsafeCell::new(0),
                 req_flags: UnsafeCell::new(0),
                 req_seed: UnsafeCell::new(0),
@@ -372,11 +459,11 @@ impl ShmSlotView {
                 _pad2: [0; 24],
             });
         }
-        Self { base, layout }
+        Self { base, layout, dims }
     }
 
     /// Attach to an already-initialized SHM slot region and verify its header magic, version,
-    /// and dimensions.
+    /// capacities, model dimensions, and initial `IDLE` state.
     ///
     /// # Safety
     /// - `base` must be 64-byte aligned and point to a valid shared memory mapping of at least
@@ -385,42 +472,81 @@ impl ShmSlotView {
     ///   the `REQ_ATTACH_SHM` control message).
     ///
     /// # Errors
-    /// Returns [`WorkerError::RemoteError`] if magic, version, or capacities do not match.
-    pub unsafe fn attach(base: NonNull<u8>, layout: ShmLayout) -> Result<Self, WorkerError> {
+    /// Returns [`WorkerError::RemoteError`] if magic, version, capacities, model dimensions,
+    /// or initial state do not match.
+    pub unsafe fn attach(
+        base: NonNull<u8>,
+        layout: ShmLayout,
+        dims: ShmSlotDims,
+    ) -> Result<Self, WorkerError> {
         if !(base.as_ptr() as usize).is_multiple_of(64) {
             return Err(WorkerError::RemoteError(
                 "SHM mapping base is not 64-byte aligned".to_owned(),
             ));
         }
-        let view = Self { base, layout };
-        let hdr = view.header();
+        let view = Self { base, layout, dims };
+        view.validate_header()?;
+        let st = view.header().state.load(Ordering::Acquire);
+        if st != slot_state::IDLE {
+            return Err(WorkerError::RemoteError(format!(
+                "SHM initial state mismatch on attach: expected IDLE (0), got {st}"
+            )));
+        }
+        Ok(view)
+    }
+
+    /// Defensively validate immutable header fields (`magic`, `version`, capacities, `unc_dim`,
+    /// `constrained_dim`). On any corruption, marks the slot `CLOSED` and returns a fatal error.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::RemoteError`] on any header integrity violation.
+    pub fn validate_header(&self) -> Result<(), WorkerError> {
+        let hdr = self.header();
         if hdr.magic != SHM_MAGIC {
+            self.mark_closed();
             return Err(WorkerError::RemoteError(format!(
                 "SHM magic mismatch: expected {SHM_MAGIC:#x}, got {:#x}",
                 hdr.magic
             )));
         }
         if hdr.version != SHM_VERSION {
+            self.mark_closed();
             return Err(WorkerError::RemoteError(format!(
                 "SHM version mismatch: expected {SHM_VERSION}, got {}",
                 hdr.version
             )));
         }
-        if hdr.input_cap as usize != layout.input_cap
-            || hdr.output_cap as usize != layout.output_cap
+        if hdr.input_cap as usize != self.layout.input_cap
+            || hdr.output_cap as usize != self.layout.output_cap
         {
+            self.mark_closed();
             return Err(WorkerError::RemoteError(format!(
                 "SHM capacity mismatch: expected ({}, {}), got ({}, {})",
-                layout.input_cap, layout.output_cap, hdr.input_cap, hdr.output_cap
+                self.layout.input_cap, self.layout.output_cap, hdr.input_cap, hdr.output_cap
             )));
         }
-        Ok(view)
+        if hdr.unc_dim as usize != self.dims.unc_dim
+            || hdr.constrained_dim as usize != self.dims.constrained_dim
+        {
+            self.mark_closed();
+            return Err(WorkerError::RemoteError(format!(
+                "SHM model dims mismatch: expected ({}, {}), got ({}, {})",
+                self.dims.unc_dim, self.dims.constrained_dim, hdr.unc_dim, hdr.constrained_dim
+            )));
+        }
+        Ok(())
     }
 
     /// Return the layout of this slot.
     #[must_use]
     pub const fn layout(&self) -> ShmLayout {
         self.layout
+    }
+
+    /// Return the bound model dimensions of this slot.
+    #[must_use]
+    pub const fn dims(&self) -> ShmSlotDims {
+        self.dims
     }
 
     /// Maximum `f64` input count.
@@ -466,7 +592,7 @@ impl ShmSlotView {
         unsafe { self.base.as_ptr().add(self.layout.err_offset) }
     }
 
-    /// Transition the slot to the absorbing `CLOSED` state and wake the peer if parked.
+    /// Transition the slot to the absorbing `CLOSED` state.
     pub fn mark_closed(&self) {
         self.header()
             .state
@@ -495,8 +621,8 @@ impl ShmSlotView {
     /// Returns the monotonically increasing sequence epoch `seq` of the submitted request.
     ///
     /// # Errors
-    /// Returns [`WorkerError`] if the slot is not `IDLE`, `input.len() > input_cap`, or
-    /// waking the peer fails.
+    /// Returns [`WorkerError`] if the header is corrupted, the slot is not `IDLE`,
+    /// `input.len() > input_cap`, sequence overflows, or waking the peer fails.
     pub fn parent_submit<W: SlotWake>(
         &self,
         op: u32,
@@ -505,6 +631,7 @@ impl ShmSlotView {
         input: &[f64],
         wake: &mut W,
     ) -> Result<u64, WorkerError> {
+        self.validate_header()?;
         if input.len() > self.layout.input_cap {
             return Err(WorkerError::RemoteError(format!(
                 "SHM input len {} exceeds cap {}",
@@ -515,12 +642,27 @@ impl ShmSlotView {
         let hdr = self.header();
         let cur = hdr.state.load(Ordering::Acquire);
         if cur != slot_state::IDLE {
-            return Err(if cur == slot_state::CLOSED {
-                WorkerError::UnexpectedEof
-            } else {
-                WorkerError::RemoteError(format!("SHM parent_submit expected IDLE, found {cur}"))
-            });
+            if cur == slot_state::CLOSED {
+                return Err(WorkerError::UnexpectedEof);
+            }
+            self.mark_closed();
+            return Err(WorkerError::RemoteError(format!(
+                "SHM parent_submit expected IDLE, found corrupted/unexpected state {cur}"
+            )));
         }
+
+        let cur_req = hdr.req_seq.load(Ordering::Acquire);
+        let cur_resp = hdr.resp_seq.load(Ordering::Acquire);
+        if cur_req != cur_resp {
+            self.mark_closed();
+            return Err(WorkerError::RemoteError(format!(
+                "SHM IDLE epoch invariant violated: req_seq={cur_req} != resp_seq={cur_resp}"
+            )));
+        }
+        let next_seq = cur_req.checked_add(1).ok_or_else(|| {
+            self.mark_closed();
+            WorkerError::RemoteError("SHM req_seq overflow".to_owned())
+        })?;
 
         let input_len_u32 = u32::try_from(input.len())
             .map_err(|_| WorkerError::RemoteError("SHM input len exceeds u32::MAX".to_owned()))?;
@@ -538,7 +680,6 @@ impl ShmSlotView {
             }
         }
 
-        let next_seq = hdr.req_seq.load(Ordering::Relaxed).wrapping_add(1);
         hdr.req_seq.store(next_seq, Ordering::Relaxed);
         // SeqCst store publishes all request writes and pairs with worker's SeqCst sleep check.
         hdr.state.store(slot_state::REQ_READY, Ordering::SeqCst);
@@ -563,7 +704,9 @@ impl ShmSlotView {
     ///
     /// # Errors
     /// Returns [`WorkerError::UnexpectedEof`] immediately if the slot closes or the wake pipe
-    /// hits EOF (e.g. worker `SIGKILL` mid-request).
+    /// hits EOF (e.g. worker `SIGKILL` mid-request), or [`WorkerError::RemoteError`] if any
+    /// header field, state value, or sequence epoch is corrupted.
+    #[allow(clippy::too_many_lines)]
     pub fn parent_wait_and_consume<W: SlotWake>(
         &self,
         expected_seq: u64,
@@ -575,26 +718,38 @@ impl ShmSlotView {
 
         'wait: loop {
             for _ in 0..spin_iters {
-                let st = hdr.state.load(Ordering::Acquire);
-                if st == slot_state::RESP_READY {
-                    break 'wait;
+                match hdr.state.load(Ordering::Acquire) {
+                    slot_state::RESP_READY => break 'wait,
+                    slot_state::REQ_READY | slot_state::PROCESSING => std::hint::spin_loop(),
+                    slot_state::CLOSED => return Err(WorkerError::UnexpectedEof),
+                    unexpected => {
+                        self.mark_closed();
+                        return Err(WorkerError::RemoteError(format!(
+                            "SHM corrupted/unexpected state {unexpected} while waiting for response"
+                        )));
+                    }
                 }
-                if st == slot_state::CLOSED {
-                    return Err(WorkerError::UnexpectedEof);
-                }
-                std::hint::spin_loop();
             }
 
             // Dekker SeqCst sleep announcement before blocking on wake channel.
             hdr.parent_sleeping.store(1, Ordering::SeqCst);
-            let st = hdr.state.load(Ordering::SeqCst);
-            if st == slot_state::RESP_READY {
-                hdr.parent_sleeping.store(0, Ordering::Release);
-                break 'wait;
-            }
-            if st == slot_state::CLOSED {
-                hdr.parent_sleeping.store(0, Ordering::Release);
-                return Err(WorkerError::UnexpectedEof);
+            match hdr.state.load(Ordering::SeqCst) {
+                slot_state::RESP_READY => {
+                    hdr.parent_sleeping.store(0, Ordering::Release);
+                    break 'wait;
+                }
+                slot_state::REQ_READY | slot_state::PROCESSING => {}
+                slot_state::CLOSED => {
+                    hdr.parent_sleeping.store(0, Ordering::Release);
+                    return Err(WorkerError::UnexpectedEof);
+                }
+                unexpected => {
+                    hdr.parent_sleeping.store(0, Ordering::Release);
+                    self.mark_closed();
+                    return Err(WorkerError::RemoteError(format!(
+                        "SHM corrupted/unexpected state {unexpected} before sleep"
+                    )));
+                }
             }
 
             let peer_awake = wake.wait_for_wake()?;
@@ -605,7 +760,8 @@ impl ShmSlotView {
             }
         }
 
-        // Verify epoch monotonicity / no stale response (Lean `no_stale_response`).
+        // Defensively validate header integrity and epoch equality (Lean `no_stale_response`).
+        self.validate_header()?;
         let resp_seq = hdr.resp_seq.load(Ordering::Acquire);
         if resp_seq != expected_seq {
             self.mark_closed();
@@ -684,12 +840,13 @@ impl ShmSlotView {
     }
 
     /// Complete a `PIPE_FRAME` handoff on the parent side after the binary response frame
-    /// has already been received on `stdout`, verifying `RESP_READY` and `resp_seq` before
-    /// resetting `RESP_READY -> IDLE`.
+    /// has already been received on `stdout`, verifying header, `RESP_READY`, and `resp_seq`
+    /// before resetting `RESP_READY -> IDLE`.
     ///
     /// # Errors
-    /// Returns [`WorkerError`] if the slot is closed or epoch mismatches.
+    /// Returns [`WorkerError`] if the slot is closed, corrupted, or epoch mismatches.
     pub fn parent_finish_pipe_handoff(&self, expected_seq: u64) -> Result<(), WorkerError> {
+        self.validate_header()?;
         let hdr = self.header();
         let st = hdr.state.load(Ordering::Acquire);
         if st == slot_state::CLOSED {
@@ -717,12 +874,13 @@ impl ShmSlotView {
     // -------------------------------------------------------------------------
 
     /// Wait for the parent to publish `REQ_READY` (spinning up to `spin_iters` before parking
-    /// on `wake`), claim `REQ_READY -> PROCESSING`, and return the request metadata.
+    /// on `wake`), claim `REQ_READY -> PROCESSING`, validate header/epoch/bounds, and return
+    /// the request metadata.
     ///
     /// Returns `Ok(None)` when the slot transitions to `CLOSED` or the wake pipe hits EOF.
     ///
     /// # Errors
-    /// Returns [`WorkerError`] on I/O or protocol violation.
+    /// Returns [`WorkerError`] on I/O error or any header/state/epoch corruption.
     pub fn worker_acquire_request<W: SlotWake>(
         &self,
         spin_iters: u32,
@@ -732,26 +890,46 @@ impl ShmSlotView {
 
         'wait: loop {
             for _ in 0..spin_iters {
-                let st = hdr.state.load(Ordering::Acquire);
-                if st == slot_state::REQ_READY {
-                    break 'wait;
+                match hdr.state.load(Ordering::Acquire) {
+                    slot_state::REQ_READY => break 'wait,
+                    slot_state::IDLE | slot_state::RESP_READY => std::hint::spin_loop(),
+                    slot_state::CLOSED => return Ok(None),
+                    unexpected => {
+                        self.mark_closed();
+                        if hdr.parent_sleeping.load(Ordering::SeqCst) != 0
+                            && hdr
+                                .parent_sleeping
+                                .compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
+                            let _ = wake.wake_peer();
+                        }
+                        return Err(WorkerError::RemoteError(format!(
+                            "SHM worker observed corrupted/unexpected state {unexpected}"
+                        )));
+                    }
                 }
-                if st == slot_state::CLOSED {
-                    return Ok(None);
-                }
-                std::hint::spin_loop();
             }
 
             // Dekker SeqCst sleep announcement before blocking on wake channel.
             hdr.worker_sleeping.store(1, Ordering::SeqCst);
-            let st = hdr.state.load(Ordering::SeqCst);
-            if st == slot_state::REQ_READY {
-                hdr.worker_sleeping.store(0, Ordering::Release);
-                break 'wait;
-            }
-            if st == slot_state::CLOSED {
-                hdr.worker_sleeping.store(0, Ordering::Release);
-                return Ok(None);
+            match hdr.state.load(Ordering::SeqCst) {
+                slot_state::REQ_READY => {
+                    hdr.worker_sleeping.store(0, Ordering::Release);
+                    break 'wait;
+                }
+                slot_state::IDLE | slot_state::RESP_READY => {}
+                slot_state::CLOSED => {
+                    hdr.worker_sleeping.store(0, Ordering::Release);
+                    return Ok(None);
+                }
+                unexpected => {
+                    hdr.worker_sleeping.store(0, Ordering::Release);
+                    self.mark_closed();
+                    return Err(WorkerError::RemoteError(format!(
+                        "SHM worker observed corrupted/unexpected state {unexpected} before sleep"
+                    )));
+                }
             }
 
             let peer_awake = wake.wait_for_wake()?;
@@ -763,20 +941,31 @@ impl ShmSlotView {
         }
 
         // Claim REQ_READY -> PROCESSING (Acquire pairs with parent's SeqCst publish).
-        if hdr
-            .state
-            .compare_exchange(
-                slot_state::REQ_READY,
-                slot_state::PROCESSING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return Ok(None);
+        if let Err(actual) = hdr.state.compare_exchange(
+            slot_state::REQ_READY,
+            slot_state::PROCESSING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            if actual == slot_state::CLOSED {
+                return Ok(None);
+            }
+            self.mark_closed();
+            return Err(WorkerError::RemoteError(format!(
+                "SHM worker CAS REQ_READY -> PROCESSING observed unexpected state {actual}"
+            )));
         }
 
+        self.validate_header()?;
         let seq = hdr.req_seq.load(Ordering::Acquire);
+        let prev_resp = hdr.resp_seq.load(Ordering::Acquire);
+        if prev_resp.checked_add(1) != Some(seq) {
+            self.mark_closed();
+            return Err(WorkerError::RemoteError(format!(
+                "SHM worker epoch invariant violated: req_seq={seq} != resp_seq+1 (resp_seq={prev_resp})"
+            )));
+        }
+
         // SAFETY: Worker exclusively owns payload metadata in `PROCESSING` (Lean `workerAcquire`).
         let (op, flags, seed, input_len) = unsafe {
             (
@@ -833,7 +1022,7 @@ impl ShmSlotView {
     /// flush a binary response frame on `stdout`), no separate wake byte is sent.
     ///
     /// # Errors
-    /// Returns [`WorkerError`] if waking the parent fails.
+    /// Returns [`WorkerError`] if waking the parent fails or `output_len` overflows.
     pub fn worker_publish_response<W: SlotWake>(
         &self,
         seq: u64,
@@ -907,26 +1096,84 @@ impl ShmSlotView {
 
 #[cfg(unix)]
 pub mod unix {
-    //! POSIX `MAP_SHARED` file-backed `mmap` owner for [`ShmSlotView`].
+    //! Hardened POSIX `MAP_SHARED` file-backed `mmap` owner for [`ShmSlotView`].
     //!
-    //! Creates a `0600` private temporary file (`O_CREAT | O_EXCL`), maps it in both parent
-    //! and worker, and unlinks the path immediately after attachment so zero leftover files
-    //! remain on disk even if either process receives `SIGKILL`.
+    //! Security & reliability invariants:
+    //! - Creates a `0600` private temporary file with `O_CREAT | O_EXCL | O_NOFOLLOW`
+    //!   (and `O_CLOEXEC` set by `std::fs::OpenOptions`).
+    //! - Eagerly zero-fills every byte via `write_all` before `mmap` so backing pages are
+    //!   physically committed and `SIGBUS` on `/dev/shm` or `/tmp` exhaustion cannot occur.
+    //! - Verifies `fstat` regular-file type, effective UID ownership, exact `0600` permissions,
+    //!   and exact `total_bytes` size on BOTH parent and worker before calling `mmap`.
+    //! - Unlinks the path immediately after child attachment (and on any early error via
+    //!   [`UnlinkOnDrop`]) so zero leftover files remain on disk even after `SIGKILL`.
 
     use std::ffi::{c_int, c_void};
     use std::fs::{File, OpenOptions};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
     use std::path::{Path, PathBuf};
     use std::ptr::{self, NonNull};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{ShmLayout, ShmSlotView};
+    use super::{ShmLayout, ShmSlotDims, ShmSlotView};
     use crate::worker::WorkerError;
 
     const PROT_READ: c_int = 0x1;
     const PROT_WRITE: c_int = 0x2;
     const MAP_SHARED: c_int = 0x1;
+
+    // Platform-specific POSIX `O_NOFOLLOW` values (verified per OS/arch; 0 fallback still
+    // guarded by explicit `symlink_metadata` + `fstat` regular-file checks).
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: c_int = 0x10000;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    const O_NOFOLLOW: c_int = 0x20000;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(not(any(
+        all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")),
+        all(
+            target_os = "linux",
+            not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    const O_NOFOLLOW: c_int = 0;
 
     #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
     type OffT = i32;
@@ -943,6 +1190,12 @@ pub mod unix {
             offset: OffT,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn geteuid() -> u32;
+    }
+
+    fn current_euid() -> u32 {
+        // SAFETY: POSIX `geteuid()` takes no arguments, never fails, and returns `uid_t` (`u32`).
+        unsafe { geteuid() }
     }
 
     static SHM_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -958,6 +1211,7 @@ pub mod unix {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("UnixShmRegion")
                 .field("layout", &self.view.layout())
+                .field("dims", &self.view.dims())
                 .field("len", &self.len)
                 .finish_non_exhaustive()
         }
@@ -1024,6 +1278,55 @@ pub mod unix {
         std::env::temp_dir()
     }
 
+    /// Verify via `fstat` on the already-open descriptor that the SHM backing file is a
+    /// regular file owned by the current effective UID with exact `0600` permissions and
+    /// exact `expected_bytes` length.
+    fn verify_shm_file_metadata(file: &File, expected_bytes: usize) -> Result<(), WorkerError> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(WorkerError::RemoteError(
+                "SHM backing path is not a regular file".to_owned(),
+            ));
+        }
+        let expected_u64 = u64::try_from(expected_bytes)
+            .map_err(|_| WorkerError::RemoteError("SHM expected_bytes overflow".to_owned()))?;
+        if meta.size() != expected_u64 {
+            return Err(WorkerError::RemoteError(format!(
+                "SHM file size mismatch: expected {expected_u64}, got {}",
+                meta.size()
+            )));
+        }
+        let perms = meta.mode() & 0o777;
+        if perms != 0o600 {
+            return Err(WorkerError::RemoteError(format!(
+                "SHM file permissions mismatch: expected 0600, got {perms:04o}"
+            )));
+        }
+        let euid = current_euid();
+        if meta.uid() != euid {
+            return Err(WorkerError::RemoteError(format!(
+                "SHM file owner UID mismatch: expected {euid}, got {}",
+                meta.uid()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Eagerly zero-fill all `total_bytes` of `file` via `write_all` + `flush` so the OS
+    /// physically commits every backing page before `mmap` (eliminating `SIGBUS` on tmpfs
+    /// or filesystem exhaustion).
+    fn preallocate_zero_filled(file: &mut File, total_bytes: usize) -> Result<(), WorkerError> {
+        const ZERO_PAGE: [u8; 4096] = [0_u8; 4096];
+        let mut remaining = total_bytes;
+        while remaining > 0 {
+            let chunk = remaining.min(ZERO_PAGE.len());
+            file.write_all(&ZERO_PAGE[..chunk])?;
+            remaining -= chunk;
+        }
+        file.flush()?;
+        Ok(())
+    }
+
     fn create_private_shm_file(total_bytes: usize) -> Result<(File, UnlinkOnDrop), WorkerError> {
         let dir = choose_shm_dir();
         let pid = std::process::id();
@@ -1035,13 +1338,13 @@ pub mod unix {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
+                .custom_flags(O_NOFOLLOW)
                 .open(&path)
             {
-                Ok(file) => {
+                Ok(mut file) => {
                     let guard = UnlinkOnDrop::new(path);
-                    file.set_len(u64::try_from(total_bytes).map_err(|_| {
-                        WorkerError::RemoteError("SHM total_bytes overflow".to_owned())
-                    })?)?;
+                    preallocate_zero_filled(&mut file, total_bytes)?;
+                    verify_shm_file_metadata(&file, total_bytes)?;
                     return Ok((file, guard));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1055,9 +1358,9 @@ pub mod unix {
 
     fn mmap_shared(file: &File, len: usize) -> Result<NonNull<c_void>, WorkerError> {
         let map_failed = std::ptr::without_provenance_mut::<c_void>(usize::MAX);
-        // SAFETY: `file` is a valid open read/write descriptor sized to at least `len` bytes.
-        // Passing `ptr::null_mut()` lets the kernel choose a page-aligned (hence 64-byte-aligned)
-        // address for a `MAP_SHARED` mapping.
+        // SAFETY: `file` is a valid, pre-allocated, `fstat`-verified regular file descriptor of
+        // exact length `len`. Passing `ptr::null_mut()` lets the kernel choose a page-aligned
+        // (hence 64-byte-aligned) address for a `MAP_SHARED` mapping.
         let raw = unsafe {
             mmap(
                 ptr::null_mut(),
@@ -1077,14 +1380,19 @@ pub mod unix {
     }
 
     impl UnixShmRegion {
-        /// Create and initialize a new parent-side SHM region backed by a `0600` temp file.
+        /// Create and initialize a new parent-side SHM region backed by a pre-allocated,
+        /// zero-filled `0600` temp file.
         ///
         /// Caller should pass `guard.path()` to the child worker in `REQ_ATTACH_SHM`, and
         /// immediately call `guard.unlink_now()` once the child acknowledges attachment.
         ///
         /// # Errors
-        /// Returns [`WorkerError`] if temp-file creation or `mmap` fails.
-        pub fn create_parent(layout: ShmLayout) -> Result<(Self, UnlinkOnDrop), WorkerError> {
+        /// Returns [`WorkerError`] if temp-file creation, zero-fill pre-allocation, `fstat`
+        /// verification, or `mmap` fails.
+        pub fn create_parent(
+            layout: ShmLayout,
+            dims: ShmSlotDims,
+        ) -> Result<(Self, UnlinkOnDrop), WorkerError> {
             let (file, guard) = create_private_shm_file(layout.total_bytes)?;
             let ptr = mmap_shared(&file, layout.total_bytes)?;
             drop(file);
@@ -1092,7 +1400,7 @@ pub mod unix {
             // SAFETY: `mmap` returns page-aligned (>= 4096, hence 64-byte aligned) zeroed
             // memory of length `layout.total_bytes` that is exclusively owned until the path
             // is sent to the worker.
-            let view = unsafe { ShmSlotView::init(base, layout) };
+            let view = unsafe { ShmSlotView::init(base, layout, dims) };
             Ok((
                 Self {
                     view,
@@ -1103,27 +1411,35 @@ pub mod unix {
             ))
         }
 
-        /// Open and map an existing SHM region on the child worker side, verifying file size
-        /// and header integrity.
+        /// Open and map an existing SHM region on the child worker side, rejecting symlinks,
+        /// non-regular files, wrong UID/permissions/size, and invalid header metadata.
         ///
         /// # Errors
-        /// Returns [`WorkerError`] if opening, size validation, `mmap`, or header verification fails.
-        pub fn attach_worker(path: &Path, layout: ShmLayout) -> Result<Self, WorkerError> {
-            let file = OpenOptions::new().read(true).write(true).open(path)?;
-            let meta = file.metadata()?;
-            if meta.len() < layout.total_bytes as u64 {
-                return Err(WorkerError::RemoteError(format!(
-                    "SHM file size {} < expected {}",
-                    meta.len(),
-                    layout.total_bytes
-                )));
+        /// Returns [`WorkerError`] if opening, `fstat` verification, `mmap`, or header
+        /// verification fails.
+        pub fn attach_worker(
+            path: &Path,
+            layout: ShmLayout,
+            dims: ShmSlotDims,
+        ) -> Result<Self, WorkerError> {
+            let sym_meta = std::fs::symlink_metadata(path)?;
+            if sym_meta.file_type().is_symlink() {
+                return Err(WorkerError::RemoteError(
+                    "refusing to attach SHM through symlink".to_owned(),
+                ));
             }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(O_NOFOLLOW)
+                .open(path)?;
+            verify_shm_file_metadata(&file, layout.total_bytes)?;
             let ptr = mmap_shared(&file, layout.total_bytes)?;
             drop(file);
             let base = ptr.cast::<u8>();
-            // SAFETY: `mmap` returned a page-aligned mapping of at least `layout.total_bytes`
+            // SAFETY: `mmap` returned a page-aligned mapping of exact length `layout.total_bytes`
             // initialized by the parent before sending `REQ_ATTACH_SHM`.
-            let view = match unsafe { ShmSlotView::attach(base, layout) } {
+            let view = match unsafe { ShmSlotView::attach(base, layout, dims) } {
                 Ok(v) => v,
                 Err(e) => {
                     // SAFETY: `ptr` was just returned by `mmap_shared` and is not stored anywhere.
@@ -1149,7 +1465,7 @@ pub mod unix {
 }
 
 // =============================================================================
-// Miri-verifiable 2-thread SPSC unit tests (run via `cargo +nightly miri test`)
+// Miri-verifiable 2-thread SPSC unit tests (Stacked Borrows & Tree Borrows)
 // =============================================================================
 
 #[cfg(test)]
@@ -1166,6 +1482,7 @@ mod tests {
         ptr: NonNull<u8>,
         alloc_layout: Layout,
         slot_layout: ShmLayout,
+        dims: ShmSlotDims,
     }
 
     // SAFETY: `HeapShmBacking` owns a raw heap allocation whose accesses are synchronized
@@ -1175,7 +1492,7 @@ mod tests {
     unsafe impl Sync for HeapShmBacking {}
 
     impl HeapShmBacking {
-        fn new(input_cap: usize, output_cap: usize) -> Arc<Self> {
+        fn new(input_cap: usize, output_cap: usize, dims: ShmSlotDims) -> Arc<Self> {
             let slot_layout = ShmLayout::compute(input_cap, output_cap).expect("valid layout");
             let alloc_layout =
                 Layout::from_size_align(slot_layout.total_bytes, 64).expect("valid alloc layout");
@@ -1184,18 +1501,25 @@ mod tests {
             let ptr = NonNull::new(raw).expect("allocation failed");
             // SAFETY: `ptr` is freshly allocated, 64-byte aligned, exclusively owned, and
             // valid for `slot_layout.total_bytes`.
-            let _ = unsafe { ShmSlotView::init(ptr, slot_layout) };
+            let _ = unsafe { ShmSlotView::init(ptr, slot_layout, dims) };
             Arc::new(Self {
                 ptr,
                 alloc_layout,
                 slot_layout,
+                dims,
             })
         }
 
         fn view(&self) -> ShmSlotView {
             // SAFETY: `self.ptr` was initialized by `ShmSlotView::init` and lives for the
             // lifetime of `Arc<Self>`.
-            unsafe { ShmSlotView::attach(self.ptr, self.slot_layout) }.expect("attach valid")
+            unsafe { ShmSlotView::attach(self.ptr, self.slot_layout, self.dims) }
+                .expect("attach valid")
+        }
+
+        #[allow(clippy::cast_ptr_alignment)]
+        fn header_raw(&self) -> *mut ShmSlotHeader {
+            self.ptr.as_ptr().cast::<ShmSlotHeader>()
         }
     }
 
@@ -1272,13 +1596,60 @@ mod tests {
     }
 
     #[test]
+    fn miri_layout_bounds_and_kill_switch_env() {
+        // Invalid zero or oversized capacities return None (triggering clean pipe fallback).
+        assert_eq!(ShmLayout::compute(0, 64), None);
+        assert_eq!(ShmLayout::compute(64, 0), None);
+        assert_eq!(ShmLayout::compute(SHM_MAX_F64_CAP + 1, 64), None);
+        assert_eq!(ShmLayout::compute(64, SHM_MAX_F64_CAP + 1), None);
+
+        // Valid boundaries satisfy alignment, disjointness, and total_bytes upper bound.
+        for (in_cap, out_cap) in [
+            (1, 1),
+            (1, SHM_MAX_F64_CAP),
+            (SHM_MAX_F64_CAP, 1),
+            (SHM_MAX_F64_CAP, SHM_MAX_F64_CAP),
+        ] {
+            let l = ShmLayout::compute(in_cap, out_cap).expect("valid layout");
+            assert_eq!(l.err_offset, 128);
+            assert_eq!(l.in_offset, 640);
+            assert_eq!(l.err_offset % 64, 0);
+            assert_eq!(l.in_offset % 64, 0);
+            assert_eq!(l.out_offset % 64, 0);
+            assert_eq!(l.total_bytes % 64, 0);
+            assert!(l.in_offset + l.input_cap * 8 <= l.out_offset);
+            assert!(l.out_offset + l.output_cap * 8 <= l.total_bytes);
+            assert!(l.total_bytes >= 4096 && l.total_bytes <= SHM_MAX_TOTAL_BYTES);
+        }
+
+        // Kill switch `NUMENOMICS_STAN_SHM=0` (and truthy/falsy variants).
+        assert!(parse_shm_env_enabled(None, None));
+        assert!(parse_shm_env_enabled(Some("1"), None));
+        assert!(parse_shm_env_enabled(Some("true"), None));
+        assert!(!parse_shm_env_enabled(Some("0"), None));
+        assert!(!parse_shm_env_enabled(Some(" 0 "), None));
+        assert!(!parse_shm_env_enabled(Some("false"), None));
+        assert!(!parse_shm_env_enabled(Some("FALSE"), None));
+        assert!(!parse_shm_env_enabled(Some("no"), None));
+        assert!(!parse_shm_env_enabled(Some("off"), None));
+        assert!(!parse_shm_env_enabled(None, Some("1")));
+        assert!(!parse_shm_env_enabled(None, Some("true")));
+        assert!(parse_shm_env_enabled(None, Some("0")));
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn miri_spsc_roundtrip_spin_and_park() {
-        let backing = HeapShmBacking::new(8, 8);
+        let dims = ShmSlotDims {
+            unc_dim: 4,
+            constrained_dim: 4,
+        };
+        let backing = HeapShmBacking::new(8, 8, dims);
         let p2w = WakeChannel::new();
         let w2p = WakeChannel::new();
 
         let worker_backing = Arc::clone(&backing);
+        let mut worker_view = worker_backing.view();
         let mut worker_wake = PairWake {
             tx: Arc::clone(&w2p),
             rx: Arc::clone(&p2w),
@@ -1286,9 +1657,9 @@ mod tests {
         let worker_tx_close = Arc::clone(&w2p);
 
         let worker_handle = thread::spawn(move || {
-            let mut view = worker_backing.view();
+            let _keep_backing_alive = worker_backing;
             // Low spin budget (2) exercises both spin and park/wake paths under Miri!
-            while let Some(req) = view
+            while let Some(req) = worker_view
                 .worker_acquire_request(2, &mut worker_wake)
                 .expect("acquire")
             {
@@ -1296,8 +1667,9 @@ mod tests {
                     shm_op::LOG_DENSITY_GRAD => {
                         let (lp, status, msg) = {
                             // SAFETY: Worker holds exclusive ownership in `PROCESSING`.
-                            let (inp, out) =
-                                unsafe { view.worker_payload_slices(req.input_len, req.input_len) };
+                            let (inp, out) = unsafe {
+                                worker_view.worker_payload_slices(req.input_len, req.input_len)
+                            };
                             if inp[0].is_nan() {
                                 (0.0, shm_status::NON_FINITE, Some("input was NaN"))
                             } else if inp[0] < -1000.0 {
@@ -1318,32 +1690,34 @@ mod tests {
                         } else {
                             0
                         };
-                        view.worker_publish_response(
-                            req.seq,
-                            ShmPublishPayload {
-                                status,
-                                lp,
-                                output_len,
-                                err_msg: msg,
-                            },
-                            true,
-                            &mut worker_wake,
-                        )
-                        .expect("publish");
+                        worker_view
+                            .worker_publish_response(
+                                req.seq,
+                                ShmPublishPayload {
+                                    status,
+                                    lp,
+                                    output_len,
+                                    err_msg: msg,
+                                },
+                                true,
+                                &mut worker_wake,
+                            )
+                            .expect("publish");
                     }
                     shm_op::SHUTDOWN => {
-                        view.worker_publish_response(
-                            req.seq,
-                            ShmPublishPayload {
-                                status: shm_status::FINITE,
-                                lp: 0.0,
-                                output_len: 0,
-                                err_msg: None,
-                            },
-                            true,
-                            &mut worker_wake,
-                        )
-                        .expect("publish shutdown");
+                        worker_view
+                            .worker_publish_response(
+                                req.seq,
+                                ShmPublishPayload {
+                                    status: shm_status::FINITE,
+                                    lp: 0.0,
+                                    output_len: 0,
+                                    err_msg: None,
+                                },
+                                true,
+                                &mut worker_wake,
+                            )
+                            .expect("publish shutdown");
                         break;
                     }
                     _ => unreachable!("unexpected op"),
@@ -1359,7 +1733,6 @@ mod tests {
         };
         let mut grad = [0.0_f64; 4];
 
-        // 16 normal evaluations (alternating fast and slightly delayed to hit both spin and park)
         for iter in 0..16_u32 {
             let x = [f64::from(iter) * 0.25, -1.5, 2.0, f64::from(iter) * -0.1];
             let seq = view
@@ -1448,11 +1821,16 @@ mod tests {
 
     #[test]
     fn miri_spsc_worker_crash_eof_terminates_cleanly() {
-        let backing = HeapShmBacking::new(4, 4);
+        let dims = ShmSlotDims {
+            unc_dim: 2,
+            constrained_dim: 2,
+        };
+        let backing = HeapShmBacking::new(4, 4, dims);
         let p2w = WakeChannel::new();
         let w2p = WakeChannel::new();
 
         let worker_backing = Arc::clone(&backing);
+        let worker_view = worker_backing.view();
         let mut worker_wake = PairWake {
             tx: Arc::clone(&w2p),
             rx: Arc::clone(&p2w),
@@ -1460,8 +1838,8 @@ mod tests {
         let worker_tx_close = Arc::clone(&w2p);
 
         let worker_handle = thread::spawn(move || {
-            let view = worker_backing.view();
-            let req = view
+            let _keep_backing_alive = worker_backing;
+            let req = worker_view
                 .worker_acquire_request(2, &mut worker_wake)
                 .expect("acquire");
             assert!(req.is_some());
@@ -1483,5 +1861,233 @@ mod tests {
 
         p2w.close();
         worker_handle.join().expect("worker join");
+    }
+
+    #[test]
+    fn miri_corrupted_header_magic_version_dims_and_initial_state_rejected() {
+        let dims = ShmSlotDims {
+            unc_dim: 4,
+            constrained_dim: 6,
+        };
+        // 1. Dimension mismatch on attach.
+        let backing = HeapShmBacking::new(8, 8, dims);
+        let wrong_dims = ShmSlotDims {
+            unc_dim: 5,
+            constrained_dim: 6,
+        };
+        // SAFETY: `backing.ptr` is initialized and valid for `slot_layout.total_bytes`.
+        let err = unsafe { ShmSlotView::attach(backing.ptr, backing.slot_layout, wrong_dims) };
+        assert!(matches!(err, Err(WorkerError::RemoteError(_))));
+
+        // 2. Bad magic on attach.
+        let b_magic = HeapShmBacking::new(8, 8, dims);
+        // SAFETY: Single-threaded exclusive access during test setup before attach.
+        unsafe { (*b_magic.header_raw()).magic = 0xDEAD_BEEF };
+        // SAFETY: `b_magic.ptr` is valid for `slot_layout.total_bytes`.
+        let err = unsafe { ShmSlotView::attach(b_magic.ptr, b_magic.slot_layout, dims) };
+        assert!(matches!(err, Err(WorkerError::RemoteError(_))));
+
+        // 3. Bad protocol version on attach.
+        let b_ver = HeapShmBacking::new(8, 8, dims);
+        // SAFETY: Single-threaded exclusive access during test setup before attach.
+        unsafe { (*b_ver.header_raw()).version = SHM_VERSION + 1 };
+        // SAFETY: `b_ver.ptr` is valid for `slot_layout.total_bytes`.
+        let err = unsafe { ShmSlotView::attach(b_ver.ptr, b_ver.slot_layout, dims) };
+        assert!(matches!(err, Err(WorkerError::RemoteError(_))));
+
+        // 4. Non-IDLE initial state rejected on attach.
+        let b_state = HeapShmBacking::new(8, 8, dims);
+        // SAFETY: Single-threaded atomic write before attach.
+        unsafe {
+            (*b_state.header_raw())
+                .state
+                .store(slot_state::REQ_READY, Ordering::SeqCst);
+        };
+        // SAFETY: `b_state.ptr` is valid for `slot_layout.total_bytes`.
+        let err = unsafe { ShmSlotView::attach(b_state.ptr, b_state.slot_layout, dims) };
+        assert!(matches!(err, Err(WorkerError::RemoteError(_))));
+    }
+
+    #[test]
+    fn miri_corrupted_state_and_seq_mismatch_rejected_without_hanging() {
+        let dims = ShmSlotDims {
+            unc_dim: 2,
+            constrained_dim: 2,
+        };
+        let p2w = WakeChannel::new();
+        let w2p = WakeChannel::new();
+        let mut wake = PairWake {
+            tx: Arc::clone(&p2w),
+            rx: Arc::clone(&w2p),
+        };
+
+        // 1. Corrupted raw state (99) while parent waits -> immediate RemoteError + CLOSED.
+        let b1 = HeapShmBacking::new(4, 4, dims);
+        let v1 = b1.view();
+        let seq = v1
+            .parent_submit(shm_op::LOG_DENSITY, 0, 0, &[1.0, 2.0], &mut wake)
+            .expect("submit");
+        v1.header().state.store(99, Ordering::SeqCst);
+        let res = v1.parent_wait_and_consume(seq, None, 4, &mut wake);
+        assert!(matches!(res, Err(WorkerError::RemoteError(_))));
+        assert_eq!(v1.state(), slot_state::CLOSED);
+
+        // 2. Stale / mismatched `resp_seq` in RESP_READY -> immediate RemoteError + CLOSED.
+        let b2 = HeapShmBacking::new(4, 4, dims);
+        let v2 = b2.view();
+        let seq2 = v2
+            .parent_submit(shm_op::LOG_DENSITY, 0, 0, &[1.0, 2.0], &mut wake)
+            .expect("submit 2");
+        // Corrupt resp_seq to stale epoch 0 while marking RESP_READY.
+        v2.header().resp_seq.store(0, Ordering::Relaxed);
+        v2.header()
+            .state
+            .store(slot_state::RESP_READY, Ordering::SeqCst);
+        let res2 = v2.parent_wait_and_consume(seq2, None, 4, &mut wake);
+        assert!(matches!(res2, Err(WorkerError::RemoteError(_))));
+        assert_eq!(v2.state(), slot_state::CLOSED);
+
+        // 3. Worker observing corrupted state (7) -> immediate RemoteError + CLOSED.
+        let b3 = HeapShmBacking::new(4, 4, dims);
+        let v3 = b3.view();
+        v3.header().state.store(7, Ordering::SeqCst);
+        let res3 = v3.worker_acquire_request(4, &mut wake);
+        assert!(matches!(res3, Err(WorkerError::RemoteError(_))));
+        assert_eq!(v3.state(), slot_state::CLOSED);
+
+        // 4. Worker observing non-monotonic req_seq (skipping epoch) -> RemoteError + CLOSED.
+        let b4 = HeapShmBacking::new(4, 4, dims);
+        let v4 = b4.view();
+        v4.header().req_seq.store(5, Ordering::Relaxed);
+        v4.header()
+            .state
+            .store(slot_state::REQ_READY, Ordering::SeqCst);
+        let res4 = v4.worker_acquire_request(4, &mut wake);
+        assert!(matches!(res4, Err(WorkerError::RemoteError(_))));
+        assert_eq!(v4.state(), slot_state::CLOSED);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn miri_concurrent_multi_request_stress_alternating_spin_and_forced_park() {
+        let dims = ShmSlotDims {
+            unc_dim: 6,
+            constrained_dim: 6,
+        };
+        let backing = HeapShmBacking::new(8, 8, dims);
+        let p2w = WakeChannel::new();
+        let w2p = WakeChannel::new();
+
+        let worker_backing = Arc::clone(&backing);
+        let mut worker_view = worker_backing.view();
+        let mut worker_wake = PairWake {
+            tx: Arc::clone(&w2p),
+            rx: Arc::clone(&p2w),
+        };
+        let worker_tx_close = Arc::clone(&w2p);
+
+        let worker = thread::spawn(move || {
+            let _keep_backing_alive = worker_backing;
+            let mut count = 0_u32;
+            loop {
+                // Alternate 0-spin (guaranteed park/wake) and 8-spin (spin path).
+                let spin = if count.is_multiple_of(2) { 0 } else { 8 };
+                let Some(req) = worker_view
+                    .worker_acquire_request(spin, &mut worker_wake)
+                    .expect("acquire")
+                else {
+                    break;
+                };
+                if req.op == shm_op::SHUTDOWN {
+                    worker_view
+                        .worker_publish_response(
+                            req.seq,
+                            ShmPublishPayload {
+                                status: shm_status::FINITE,
+                                lp: 0.0,
+                                output_len: 0,
+                                err_msg: None,
+                            },
+                            true,
+                            &mut worker_wake,
+                        )
+                        .expect("publish shutdown");
+                    break;
+                }
+                let lp = {
+                    // SAFETY: Exclusive worker ownership in `PROCESSING`.
+                    let (inp, out) =
+                        unsafe { worker_view.worker_payload_slices(req.input_len, req.input_len) };
+                    let mut acc = 0.0_f64;
+                    for (i, &x) in inp.iter().enumerate() {
+                        acc += x * x;
+                        out[i] = 2.0 * x;
+                    }
+                    -0.5 * acc
+                };
+                worker_view
+                    .worker_publish_response(
+                        req.seq,
+                        ShmPublishPayload {
+                            status: shm_status::FINITE,
+                            lp,
+                            output_len: req.input_len,
+                            err_msg: None,
+                        },
+                        true,
+                        &mut worker_wake,
+                    )
+                    .expect("publish");
+                count += 1;
+            }
+            worker_tx_close.close();
+        });
+
+        let view = backing.view();
+        let mut parent_wake = PairWake {
+            tx: Arc::clone(&p2w),
+            rx: Arc::clone(&w2p),
+        };
+        let mut out = [0.0_f64; 6];
+        for step in 0..48_u32 {
+            let len = usize::try_from((step % 6) + 1).expect("len");
+            let mut inp = [0.0_f64; 6];
+            for (i, slot) in inp.iter_mut().enumerate().take(len) {
+                *slot = f64::from(step) * 0.125 - f64::from(u32::try_from(i).expect("i"));
+            }
+            let seq = view
+                .parent_submit(
+                    shm_op::LOG_DENSITY_GRAD,
+                    0,
+                    0,
+                    &inp[..len],
+                    &mut parent_wake,
+                )
+                .expect("submit");
+            let spin = if step.is_multiple_of(3) { 0 } else { 8 };
+            let res = view
+                .parent_wait_and_consume(seq, Some(&mut out[..len]), spin, &mut parent_wake)
+                .expect("consume");
+            let expected_lp: f64 = -0.5 * inp[..len].iter().map(|v| v * v).sum::<f64>();
+            match res {
+                ShmResponseOutcome::Finite { lp, output_len } => {
+                    assert_eq!(output_len, len);
+                    assert_eq!(lp.to_bits(), expected_lp.to_bits());
+                    for i in 0..len {
+                        assert_eq!(out[i].to_bits(), (2.0 * inp[i]).to_bits());
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let seq = view
+            .parent_submit(shm_op::SHUTDOWN, 0, 0, &[], &mut parent_wake)
+            .expect("shutdown");
+        let _ = view
+            .parent_wait_and_consume(seq, None, 4, &mut parent_wake)
+            .expect("shutdown consume");
+        view.mark_closed();
+        p2w.close();
+        worker.join().expect("join");
     }
 }
