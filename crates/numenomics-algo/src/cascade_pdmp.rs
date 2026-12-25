@@ -1489,6 +1489,25 @@ fn sigmoid(z: f64) -> f64 {
 /// control-variate subsampling around a reference point `x_ref` with a globally valid affine
 /// thinning bound and zero neighbor rescheduling.
 const LOGISTIC_CDF_BUCKETS: usize = 256;
+/// Global 2nd-order Taylor remainder constant for logistic sigmoid: `1 / (12 * sqrt(3))`,
+/// rounded up by 1 ULP so `|sigma(eta) - sigma(eta0) - sigma'(eta0)(eta - eta0)| <= C2 * (eta - eta0)^2`
+/// holds strictly everywhere on `R`.
+const LOGISTIC_TAYLOR2_C2: f64 = 0.048_112_522_432_468_82;
+
+/// Packed dense-sparse pair bound coefficients for a dense column `di` and sparse column `si`.
+#[derive(Clone, Copy, Debug, Default)]
+struct DenseSparsePairStats {
+    /// Exact Hessian entry `H_{j, k}^* = sum_{i in R_j cap R_k} a_{ij} a_{ik} w_i^*`.
+    hess: f64,
+    /// `q_s1 = sum_{i in R_j cap R_k} |a_{ij}| * |a_{ik}|`.
+    q_s1: f64,
+    /// `q_dd1 = q_s1 * max_{i in R_j cap R_k} row_dense_l2[i]`.
+    q_dd1: f64,
+    /// `q_ss2 = q_s1 * max_{i in R_j cap R_k} row_sparse_l1_a[i]`.
+    q_ss2: f64,
+    /// `q_ss2 * s_k` for fused linear-slope accumulation.
+    q_ss2_sk: f64,
+}
 
 #[derive(Clone, Debug)]
 pub struct SparseLogisticSubsampleOracle {
@@ -1506,7 +1525,7 @@ pub struct SparseLogisticSubsampleOracle {
     /// Precomputed reciprocals `1.0 / r_i^{(2)}` (0.0 when `r_i^{(2)} == 0.0`).
     inv_row_vel_l2: Vec<f64>,
     /// Cumulative velocity-scaled Lipschitz importance weights `0.25 * |a_ij| * r_i^{(2)} / L_j^{(2)}`
-    /// per column for `O(log n_j)` draws.
+    /// per column for `O(log n_j)` draws (fallback 1st-order CV path).
     col_cdf: Vec<Vec<f64>>,
     /// 256-bucket index tables into `col_cdf[j]` for columns with `len > 64` (bit-identical `partition_point`).
     col_cdf_buckets: Vec<Vec<u32>>,
@@ -1521,8 +1540,12 @@ pub struct SparseLogisticSubsampleOracle {
     exact_upper_neg: Vec<f64>,
     /// Control-variate reference point `x*`.
     x_ref: Vec<f64>,
-    /// Reference probabilities `p_i^* = sigmoid(a_i^T x*)`.
+    /// Reference linear predictors `eta_i^* = a_i^T x*`.
+    eta_ref: Vec<f64>,
+    /// Reference probabilities `p_i^* = sigmoid(eta_i^*)`.
     p_ref: Vec<f64>,
+    /// Reference logistic curvatures `w_i^* = p_i^* * (1 - p_i^*)`.
+    w_ref: Vec<f64>,
     /// Reference likelihood gradient `g_j^* = sum_{i in R_j} a_ij * (p_i^* - y_i)`.
     grad_ref: Vec<f64>,
     /// Uniform control-variate directional caps `max_i (4 * L_j^{(2)} / r_i^{(2)} * dir_excess_i)`.
@@ -1533,8 +1556,59 @@ pub struct SparseLogisticSubsampleOracle {
     vel_scales: Vec<f64>,
     /// Precomputed active inverse velocity scales (`1 / vel_scales[k]` if preconditioned, else `1.0`).
     inv_vel_scales: Vec<f64>,
+    /// Dense-only inverse velocity scales (`inv_vel_scales[k]` if dense, `0.0` if sparse) for `RefDistTracker`.
+    inv_dense_vel_scales: Vec<f64>,
     subsample_threshold: usize,
     preconditioned: bool,
+
+    // --- 2nd-order Taylor Hessian control variate state ---
+    use_hessian_cv: bool,
+    dense_cols: Vec<usize>,
+    sparse_cols: Vec<usize>,
+    col_to_dense_idx: Vec<usize>,
+    col_to_sparse_idx: Vec<usize>,
+    row_dense_l2: Vec<f64>,
+    row_sparse_l1_a: Vec<f64>,
+    row_sparse_count: Vec<u16>,
+    /// Diagonal Hessian entries `H_{jj}^* = sum_{i in R_j} a_{ij}^2 w_i^*`.
+    hess_diag: Vec<f64>,
+    /// Precomputed off-diagonal Hessian slope `sum_{k != j} |H_{jk}^*| * s_k`.
+    hess_off_slope: Vec<f64>,
+    /// Dense-dense Hessian block `|D| x |D|` (row-major).
+    hess_dd: Vec<f64>,
+    /// Sparse-dense Hessian block `|S| x |D|` (row-major, transpose of dense-sparse block).
+    hess_sd: Vec<f64>,
+    /// Sparse-sparse off-diagonal Hessian rows `hess_ss_off[si]` (empty when `row_sparse_count <= 1`).
+    hess_ss_off: Vec<Vec<(usize, f64)>>,
+    /// Pure-dense 2nd-order remainder CDFs & bucket accelerators per dense column `di`.
+    dense_rem_cdf: Vec<Vec<f64>>,
+    dense_rem_buckets: Vec<Vec<u32>>,
+    /// Per dense column `di`, `(row_idx, W_D * sign(a_{ij}) / r_{i,D}^{(2)2})` for rows with `r_{i,D}^{(2)} > 0`.
+    dense_rem_rows: Vec<Vec<(u32, f64)>>,
+    dense_rem_w: Vec<f64>,
+    dense_rem_slope_ratio: Vec<f64>,
+    dense_rem_inv_r2_max: Vec<f64>,
+    /// Dense-sparse pair statistics `[di * n_sparse + si]`.
+    ds_pair_stats: Vec<DenseSparsePairStats>,
+    /// Precomputed dense-sparse slope constants per dense column `di`.
+    ds_slope_dd1_u: Vec<f64>,
+    ds_slope_quad_const: Vec<f64>,
+    ds_slope_lin_const: Vec<f64>,
+    /// CSR offsets into `ds_pair_rows` / `ds_pair_cdf` indexed by `pair_idx = di * n_sparse + si`.
+    ds_pair_offsets: Vec<usize>,
+    /// `(row_idx, sign(a_{ij}) / |a_{ik}|)` for rows in `R_j cap R_k`.
+    ds_pair_rows: Vec<(u32, f64)>,
+    /// Within-bucket CDF of `|a_{ij}| * |a_{ik}| / q_s1` for `R_j cap R_k`.
+    ds_pair_cdf: Vec<f64>,
+    /// Sparse column 2nd-order 1-row remainder CDFs & scales (`W_j * sign(a_{ij}) / rho_i^2`).
+    sparse_rem_cdf: Vec<Vec<f64>>,
+    sparse_rem_scales: Vec<Vec<f64>>,
+    sparse_rem_w: Vec<f64>,
+    sp_alpha_self: Vec<f64>,
+    sp_alpha_dense: Vec<f64>,
+    sp_alpha_other_s: Vec<f64>,
+    sp_beta: Vec<f64>,
+    sp_gamma_lin: Vec<f64>,
 }
 
 impl SparseLogisticSubsampleOracle {
@@ -1640,7 +1714,9 @@ impl SparseLogisticSubsampleOracle {
             exact_upper_pos,
             exact_upper_neg,
             x_ref: vec![0.0; dim],
+            eta_ref: vec![0.0; n_obs],
             p_ref: vec![0.5; n_obs],
+            w_ref: vec![0.25; n_obs],
             grad_ref: vec![0.0; dim],
             cv_cap_pos: vec![0.0; dim],
             cv_cap_neg: vec![0.0; dim],
@@ -1648,8 +1724,43 @@ impl SparseLogisticSubsampleOracle {
             kappas: vec![kappa; dim],
             vel_scales: vec![1.0; dim],
             inv_vel_scales: vec![1.0; dim],
+            inv_dense_vel_scales: vec![0.0; dim],
             subsample_threshold: 64,
             preconditioned: true,
+            use_hessian_cv: false,
+            dense_cols: Vec::new(),
+            sparse_cols: Vec::new(),
+            col_to_dense_idx: vec![usize::MAX; dim],
+            col_to_sparse_idx: vec![usize::MAX; dim],
+            row_dense_l2: Vec::new(),
+            row_sparse_l1_a: Vec::new(),
+            row_sparse_count: Vec::new(),
+            hess_diag: vec![0.0; dim],
+            hess_off_slope: vec![0.0; dim],
+            hess_dd: Vec::new(),
+            hess_sd: Vec::new(),
+            hess_ss_off: Vec::new(),
+            dense_rem_cdf: Vec::new(),
+            dense_rem_buckets: Vec::new(),
+            dense_rem_rows: Vec::new(),
+            dense_rem_w: Vec::new(),
+            dense_rem_slope_ratio: Vec::new(),
+            dense_rem_inv_r2_max: Vec::new(),
+            ds_pair_stats: Vec::new(),
+            ds_slope_dd1_u: Vec::new(),
+            ds_slope_quad_const: Vec::new(),
+            ds_slope_lin_const: Vec::new(),
+            ds_pair_offsets: Vec::new(),
+            ds_pair_rows: Vec::new(),
+            ds_pair_cdf: Vec::new(),
+            sparse_rem_cdf: Vec::new(),
+            sparse_rem_scales: Vec::new(),
+            sparse_rem_w: Vec::new(),
+            sp_alpha_self: Vec::new(),
+            sp_alpha_dense: Vec::new(),
+            sp_alpha_other_s: Vec::new(),
+            sp_beta: Vec::new(),
+            sp_gamma_lin: Vec::new(),
         };
         oracle.recompute_reference();
         oracle
@@ -1662,36 +1773,75 @@ impl SparseLogisticSubsampleOracle {
         &self.row_entries[start..end]
     }
 
+    fn build_cdf_buckets(cdf: &[f64]) -> Vec<u32> {
+        let mut buckets = Vec::new();
+        if cdf.len() > 64 {
+            buckets.reserve(LOGISTIC_CDF_BUCKETS + 1);
+            let inv_b = 1.0 / (LOGISTIC_CDF_BUCKETS as f64);
+            let mut pos = 0_usize;
+            for b in 0..LOGISTIC_CDF_BUCKETS {
+                let thresh = (b as f64) * inv_b;
+                while pos < cdf.len() && cdf[pos] < thresh {
+                    pos += 1;
+                }
+                buckets.push(pos as u32);
+            }
+            buckets.push(cdf.len() as u32);
+        }
+        buckets
+    }
+
+    #[inline]
+    fn sample_cdf_index(cdf: &[f64], buckets: &[u32], u: f64) -> usize {
+        let raw_pick = if buckets.len() == LOGISTIC_CDF_BUCKETS + 1 {
+            let b = ((u * (LOGISTIC_CDF_BUCKETS as f64)) as usize).min(LOGISTIC_CDF_BUCKETS - 1);
+            let lo = buckets[b] as usize;
+            let hi = (buckets[b + 1] as usize).min(cdf.len());
+            lo + cdf[lo..hi].partition_point(|&c| c < u)
+        } else {
+            cdf.partition_point(|&c| c < u)
+        };
+        raw_pick.min(cdf.len() - 1)
+    }
+
     /// Recompute control-variate reference probabilities, gradients, Fisher preconditioner,
-    /// velocity-scaled Lipschitz importance tables, and tight directional caps.
+    /// velocity-scaled Lipschitz importance tables, 2nd-order Hessian CV tables, and caps.
     fn recompute_reference(&mut self) {
         let n_obs = self.labels.len();
+        self.eta_ref.resize(n_obs, 0.0);
         self.p_ref.resize(n_obs, 0.5);
+        self.w_ref.resize(n_obs, 0.25);
         for i in 0..n_obs {
             let mut eta = 0.0;
             for &(col, val) in self.row_slice(i) {
                 eta += val * self.x_ref[col];
             }
-            self.p_ref[i] = sigmoid(eta);
+            let p = sigmoid(eta);
+            self.eta_ref[i] = eta;
+            self.p_ref[i] = p;
+            self.w_ref[i] = p * (1.0 - p);
         }
 
+        self.hess_diag.resize(self.dim, 0.0);
         for j in 0..self.dim {
             let mut g_ref = 0.0;
-            let mut fisher = self.inv_prior_var;
+            let mut h_jj = 0.0;
             for &(i, a_ij) in &self.col_rows[j] {
-                let pi = self.p_ref[i];
-                g_ref += a_ij * (pi - self.labels[i]);
-                fisher += a_ij * a_ij * pi * (1.0 - pi);
+                g_ref += a_ij * (self.p_ref[i] - self.labels[i]);
+                h_jj += a_ij * a_ij * self.w_ref[i];
             }
             self.grad_ref[j] = g_ref;
+            self.hess_diag[j] = h_jj;
+            let fisher = self.inv_prior_var + h_jj;
             self.vel_scales[j] = 1.0 / fisher.max(self.inv_prior_var).sqrt();
         }
 
         self.rebuild_velocity_bounds();
     }
 
-    /// Rebuild velocity-scaled row norms, Lipschitz importance CDFs, slope ratios, and caps
-    /// whenever `vel_scales`, `p_ref`, or `preconditioned` changes.
+    /// Rebuild velocity-scaled row norms, Lipschitz importance CDFs, 2nd-order Hessian CV tables,
+    /// slope ratios, and caps whenever `vel_scales`, `p_ref`, `subsample_threshold`, or
+    /// `preconditioned` changes.
     fn rebuild_velocity_bounds(&mut self) {
         let n_obs = self.labels.len();
         self.inv_vel_scales.resize(self.dim, 1.0);
@@ -1706,10 +1856,13 @@ impl SparseLogisticSubsampleOracle {
         self.row_vel_l2.resize(n_obs, 0.0);
         self.inv_row_vel_l2.resize(n_obs, 0.0);
         let mut row_vel_l1 = vec![0.0_f64; n_obs];
+        let mut max_row_nnz = 0_usize;
         for i in 0..n_obs {
+            let slice = self.row_slice(i);
+            max_row_nnz = max_row_nnz.max(slice.len());
             let mut sq = 0.0_f64;
             let mut l1 = 0.0_f64;
-            for &(col, val) in self.row_slice(i) {
+            for &(col, val) in slice {
                 let s_c = if self.preconditioned {
                     self.vel_scales[col]
                 } else {
@@ -1725,6 +1878,57 @@ impl SparseLogisticSubsampleOracle {
             row_vel_l1[i] = l1;
         }
 
+        // Partition columns into dense (> subsample_threshold) vs sparse (<= subsample_threshold).
+        self.dense_cols.clear();
+        self.sparse_cols.clear();
+        self.col_to_dense_idx.fill(usize::MAX);
+        self.col_to_sparse_idx.fill(usize::MAX);
+        for j in 0..self.dim {
+            if self.col_rows[j].len() > self.subsample_threshold {
+                self.col_to_dense_idx[j] = self.dense_cols.len();
+                self.dense_cols.push(j);
+            } else {
+                self.col_to_sparse_idx[j] = self.sparse_cols.len();
+                self.sparse_cols.push(j);
+            }
+        }
+
+        let n_dense = self.dense_cols.len();
+        let n_sparse = self.sparse_cols.len();
+        let mut ds_pair_nnz = 0_usize;
+        for i in 0..n_obs {
+            let mut nd = 0_usize;
+            let mut ns = 0_usize;
+            for &(col, _) in self.row_slice(i) {
+                if self.col_to_dense_idx[col] == usize::MAX {
+                    ns += 1;
+                } else {
+                    nd += 1;
+                }
+            }
+            ds_pair_nnz = ds_pair_nnz.saturating_add(nd.saturating_mul(ns));
+        }
+        let hess_dense_mem = n_dense
+            .saturating_mul(n_dense)
+            .saturating_add(n_dense.saturating_mul(n_sparse));
+
+        self.use_hessian_cv = n_obs > 0
+            && max_row_nnz <= 256
+            && ds_pair_nnz <= 4_000_000
+            && hess_dense_mem <= 4_000_000;
+
+        self.inv_dense_vel_scales.resize(self.dim, 0.0);
+        self.inv_dense_vel_scales.fill(0.0);
+        for &col in &self.dense_cols {
+            self.inv_dense_vel_scales[col] = self.inv_vel_scales[col];
+        }
+
+        if self.use_hessian_cv {
+            self.build_hessian_cv_tables();
+        }
+
+        // Keep 1st-order fallback tables (and uniform directional caps for non-lazy `event_bound`)
+        // up to date. When `use_hessian_cv` is active, skip building unused 1st-order CDFs.
         for j in 0..self.dim {
             let rows_j = &self.col_rows[j];
             let mut lip2 = 0.0_f64;
@@ -1739,50 +1943,469 @@ impl SparseLogisticSubsampleOracle {
             self.col_vel_lip[j] = lip2;
             self.col_slope_ratio[j] = max_ratio;
 
-            let cdf = &mut self.col_cdf[j];
-            cdf.clear();
-            cdf.reserve(rows_j.len());
             let mut cap_pos = 0.0_f64;
             let mut cap_neg = 0.0_f64;
             if lip2 > 0.0 {
-                let inv_lip2 = 1.0 / lip2;
                 let four_lip = 4.0 * lip2;
+                if self.use_hessian_cv {
+                    self.col_cdf[j].clear();
+                    self.col_cdf_buckets[j].clear();
+                    for &(i, a_ij) in rows_j {
+                        let pi = self.p_ref[i];
+                        let scale_i = four_lip * self.inv_row_vel_l2[i];
+                        if a_ij > 0.0 {
+                            cap_pos = cap_pos.max(scale_i * (1.0 - pi));
+                            cap_neg = cap_neg.max(scale_i * pi);
+                        } else {
+                            cap_pos = cap_pos.max(scale_i * pi);
+                            cap_neg = cap_neg.max(scale_i * (1.0 - pi));
+                        }
+                    }
+                } else {
+                    let cdf = &mut self.col_cdf[j];
+                    cdf.clear();
+                    cdf.reserve(rows_j.len());
+                    let inv_lip2 = 1.0 / lip2;
+                    let mut acc = 0.0_f64;
+                    for &(i, a_ij) in rows_j {
+                        let r2 = self.row_vel_l2[i];
+                        acc += (0.25 * a_ij.abs() * r2) * inv_lip2;
+                        cdf.push(acc);
+                        let pi = self.p_ref[i];
+                        let scale_i = four_lip * self.inv_row_vel_l2[i];
+                        if a_ij > 0.0 {
+                            cap_pos = cap_pos.max(scale_i * (1.0 - pi));
+                            cap_neg = cap_neg.max(scale_i * pi);
+                        } else {
+                            cap_pos = cap_pos.max(scale_i * pi);
+                            cap_neg = cap_neg.max(scale_i * (1.0 - pi));
+                        }
+                    }
+                    if let Some(last) = cdf.last_mut() {
+                        *last = 1.0;
+                    }
+                    self.col_cdf_buckets[j] = Self::build_cdf_buckets(cdf);
+                }
+            } else {
+                self.col_cdf[j].clear();
+                self.col_cdf_buckets[j].clear();
+            }
+            self.cv_cap_pos[j] = cap_pos;
+            self.cv_cap_neg[j] = cap_neg;
+        }
+    }
+
+    /// Build exact 2nd-order Taylor Hessian control variate tables:
+    /// `H^*` blocks (`DD`, `DS`/`SD`, sparse `SS`), dense-only remainder CDFs,
+    /// dense-sparse cross-remainder bucket CDFs, and 1-row sparse remainder CDFs.
+    fn build_hessian_cv_tables(&mut self) {
+        let n_obs = self.labels.len();
+        let n_dense = self.dense_cols.len();
+        let n_sparse = self.sparse_cols.len();
+        let precond = self.preconditioned;
+
+        // 1. Per-row dense/sparse norms and counts.
+        self.row_dense_l2.resize(n_obs, 0.0);
+        self.row_sparse_l1_a.resize(n_obs, 0.0);
+        self.row_sparse_count.resize(n_obs, 0);
+        let mut row_dense_l1 = vec![0.0_f64; n_obs];
+
+        for i in 0..n_obs {
+            let mut d_sq = 0.0_f64;
+            let mut d_l1 = 0.0_f64;
+            let mut s_l1_a = 0.0_f64;
+            let mut s_cnt = 0_u16;
+            for &(col, val) in self.row_slice(i) {
+                let s_c = if precond { self.vel_scales[col] } else { 1.0 };
+                let abs_a = val.abs();
+                if self.col_to_dense_idx[col] == usize::MAX {
+                    s_l1_a += abs_a;
+                    s_cnt = s_cnt.saturating_add(1);
+                } else {
+                    let vs = abs_a * s_c;
+                    d_sq += vs * vs;
+                    d_l1 += vs;
+                }
+            }
+            self.row_dense_l2[i] = d_sq.sqrt();
+            row_dense_l1[i] = d_l1;
+            self.row_sparse_l1_a[i] = s_l1_a;
+            self.row_sparse_count[i] = s_cnt;
+        }
+
+        // 2. Exact Hessian H^* blocks and dense-sparse pair statistics.
+        self.hess_dd.clear();
+        self.hess_dd.resize(n_dense * n_dense, 0.0);
+        self.hess_sd.clear();
+        self.hess_sd.resize(n_sparse * n_dense, 0.0);
+        self.hess_ss_off.clear();
+        self.hess_ss_off.resize_with(n_sparse, Vec::new);
+
+        let n_pairs = n_dense * n_sparse;
+        self.ds_pair_stats.clear();
+        self.ds_pair_stats
+            .resize(n_pairs, DenseSparsePairStats::default());
+        let mut ds_pair_counts = vec![0_usize; n_pairs];
+        let mut ds_max_rd2 = vec![0.0_f64; n_pairs];
+        let mut ds_max_s_l1a = vec![0.0_f64; n_pairs];
+
+        let mut row_d_buf: Vec<(usize, f64)> = Vec::with_capacity(32);
+        let mut row_s_buf: Vec<(usize, usize, f64)> = Vec::with_capacity(8);
+        for i in 0..n_obs {
+            let wi = self.w_ref[i];
+            let rd2 = self.row_dense_l2[i];
+            let s_l1a = self.row_sparse_l1_a[i];
+            row_d_buf.clear();
+            row_s_buf.clear();
+            for &(col, val) in self.row_slice(i) {
+                let di = self.col_to_dense_idx[col];
+                if di == usize::MAX {
+                    row_s_buf.push((self.col_to_sparse_idx[col], col, val));
+                } else {
+                    row_d_buf.push((di, val));
+                }
+            }
+            // DD block (symmetric).
+            for a in 0..row_d_buf.len() {
+                let (di, ai) = row_d_buf[a];
+                let w_ai = wi * ai;
+                self.hess_dd[di * n_dense + di] += w_ai * ai;
+                for &(dj, aj) in &row_d_buf[(a + 1)..] {
+                    let h = w_ai * aj;
+                    self.hess_dd[di * n_dense + dj] += h;
+                    self.hess_dd[dj * n_dense + di] += h;
+                }
+            }
+            // DS / SD blocks and pair stats.
+            for &(di, ai) in &row_d_buf {
+                let w_ai = wi * ai;
+                let abs_ai = ai.abs();
+                let base = di * n_sparse;
+                for &(si, _scol, ak) in &row_s_buf {
+                    let h = w_ai * ak;
+                    let idx = base + si;
+                    self.ds_pair_stats[idx].hess += h;
+                    self.hess_sd[si * n_dense + di] += h;
+                    self.ds_pair_stats[idx].q_s1 += abs_ai * ak.abs();
+                    ds_pair_counts[idx] += 1;
+                    if rd2 > ds_max_rd2[idx] {
+                        ds_max_rd2[idx] = rd2;
+                    }
+                    if s_l1a > ds_max_s_l1a[idx] {
+                        ds_max_s_l1a[idx] = s_l1a;
+                    }
+                }
+            }
+            // SS off-diagonal (only when row has >= 2 sparse entries).
+            if row_s_buf.len() >= 2 {
+                for a in 0..row_s_buf.len() {
+                    let (si, col_a, aa) = row_s_buf[a];
+                    let w_aa = wi * aa;
+                    for &(sj, col_b, ab) in &row_s_buf[(a + 1)..] {
+                        let h = w_aa * ab;
+                        self.hess_ss_off[si].push((col_b, h));
+                        self.hess_ss_off[sj].push((col_a, h));
+                    }
+                }
+            }
+        }
+
+        // Canonicalize/merge sparse-sparse off-diagonals if any exist.
+        for adj in &mut self.hess_ss_off {
+            if adj.len() > 1 {
+                adj.sort_unstable_by_key(|&(col, _)| col);
+                let mut write = 0_usize;
+                let mut read = 0_usize;
+                while read < adj.len() {
+                    let col = adj[read].0;
+                    let mut sum = adj[read].1;
+                    read += 1;
+                    while read < adj.len() && adj[read].0 == col {
+                        sum += adj[read].1;
+                        read += 1;
+                    }
+                    adj[write] = (col, sum);
+                    write += 1;
+                }
+                adj.truncate(write);
+            }
+        }
+
+        // Finalize dense-sparse pair stats & slope constants.
+        let sqrt_nd = (n_dense as f64).sqrt();
+        self.ds_slope_dd1_u.clear();
+        self.ds_slope_dd1_u.resize(n_dense, 0.0);
+        self.ds_slope_quad_const.clear();
+        self.ds_slope_quad_const.resize(n_dense, 0.0);
+        self.ds_slope_lin_const.clear();
+        self.ds_slope_lin_const.resize(n_dense, 0.0);
+
+        for di in 0..n_dense {
+            let base = di * n_sparse;
+            let mut slope_dd1_u = 0.0_f64;
+            let mut slope_quad_c = 0.0_f64;
+            let mut slope_lin_c = 0.0_f64;
+            for si in 0..n_sparse {
+                let idx = base + si;
+                let st = &mut self.ds_pair_stats[idx];
+                let q_s1 = st.q_s1;
+                if q_s1 > 0.0 {
+                    let k_col = self.sparse_cols[si];
+                    let s_k = if precond { self.vel_scales[k_col] } else { 1.0 };
+                    let q_dd1 = q_s1 * ds_max_rd2[idx];
+                    let q_ss2 = q_s1 * ds_max_s_l1a[idx];
+                    st.q_dd1 = q_dd1;
+                    st.q_ss2 = q_ss2;
+                    st.q_ss2_sk = q_ss2 * s_k;
+                    slope_dd1_u += q_dd1 * s_k;
+                    // Using `u_D(t0 + s) <= u_D(t0) + sqrt(|D|) * s`:
+                    slope_quad_c += 2.0 * LOGISTIC_TAYLOR2_C2 * q_dd1 * sqrt_nd * s_k
+                        + LOGISTIC_TAYLOR2_C2 * q_ss2 * s_k * s_k;
+                    slope_lin_c += 0.25 * q_s1 * s_k;
+                }
+            }
+            self.ds_slope_dd1_u[di] = slope_dd1_u;
+            self.ds_slope_quad_const[di] = slope_quad_c;
+            self.ds_slope_lin_const[di] = slope_lin_c;
+        }
+
+        // Build CSR dense-sparse pair row buckets & CDFs (single pass over rows).
+        self.ds_pair_offsets.clear();
+        self.ds_pair_offsets.reserve(n_pairs + 1);
+        let mut total_ds = 0_usize;
+        self.ds_pair_offsets.push(0);
+        for &cnt in &ds_pair_counts {
+            total_ds += cnt;
+            self.ds_pair_offsets.push(total_ds);
+        }
+        self.ds_pair_rows.clear();
+        self.ds_pair_rows.resize(total_ds, (0, 0.0));
+        self.ds_pair_cdf.clear();
+        self.ds_pair_cdf.resize(total_ds, 0.0);
+        if total_ds > 0 {
+            let mut cursor = self.ds_pair_offsets[..n_pairs].to_vec();
+            for i in 0..n_obs {
+                row_d_buf.clear();
+                row_s_buf.clear();
+                for &(col, val) in self.row_slice(i) {
+                    let di = self.col_to_dense_idx[col];
+                    if di == usize::MAX {
+                        row_s_buf.push((self.col_to_sparse_idx[col], col, val));
+                    } else {
+                        row_d_buf.push((di, val));
+                    }
+                }
+                for &(di, ai) in &row_d_buf {
+                    let sign_ai = if ai >= 0.0 { 1.0 } else { -1.0 };
+                    let abs_ai = ai.abs();
+                    let base = di * n_sparse;
+                    for &(si, _scol, ak) in &row_s_buf {
+                        let idx = base + si;
+                        let pos = cursor[idx];
+                        cursor[idx] = pos + 1;
+                        let abs_ak = ak.abs();
+                        self.ds_pair_rows[pos] = (i as u32, sign_ai / abs_ak);
+                        self.ds_pair_cdf[pos] = abs_ai * abs_ak;
+                    }
+                }
+            }
+            for idx in 0..n_pairs {
+                let start = self.ds_pair_offsets[idx];
+                let end = self.ds_pair_offsets[idx + 1];
+                if start < end {
+                    let inv_w = 1.0 / self.ds_pair_stats[idx].q_s1;
+                    let mut acc = 0.0_f64;
+                    for slot in &mut self.ds_pair_cdf[start..end] {
+                        acc += (*slot) * inv_w;
+                        *slot = acc;
+                    }
+                    self.ds_pair_cdf[end - 1] = 1.0;
+                }
+            }
+        }
+
+        // 3. Off-diagonal Hessian slopes `sum_{k != j} |H_{jk}^*| * s_k`.
+        self.hess_off_slope.resize(self.dim, 0.0);
+        for di in 0..n_dense {
+            let j = self.dense_cols[di];
+            let mut slope = 0.0_f64;
+            let dd_base = di * n_dense;
+            for dj in 0..n_dense {
+                if dj != di {
+                    let k = self.dense_cols[dj];
+                    let s_k = if precond { self.vel_scales[k] } else { 1.0 };
+                    slope += self.hess_dd[dd_base + dj].abs() * s_k;
+                }
+            }
+            let ds_base = di * n_sparse;
+            for si in 0..n_sparse {
+                let k = self.sparse_cols[si];
+                let s_k = if precond { self.vel_scales[k] } else { 1.0 };
+                slope += self.ds_pair_stats[ds_base + si].hess.abs() * s_k;
+            }
+            self.hess_off_slope[j] = slope;
+        }
+        for si in 0..n_sparse {
+            let j = self.sparse_cols[si];
+            let mut slope = 0.0_f64;
+            let sd_base = si * n_dense;
+            for di in 0..n_dense {
+                let k = self.dense_cols[di];
+                let s_k = if precond { self.vel_scales[k] } else { 1.0 };
+                slope += self.hess_sd[sd_base + di].abs() * s_k;
+            }
+            for &(k, h_jk) in &self.hess_ss_off[si] {
+                let s_k = if precond { self.vel_scales[k] } else { 1.0 };
+                slope += h_jk.abs() * s_k;
+            }
+            self.hess_off_slope[j] = slope;
+        }
+
+        // 4. Pure-dense 2nd-order remainder CDFs per dense column `di`.
+        self.dense_rem_cdf.clear();
+        self.dense_rem_cdf.resize_with(n_dense, Vec::new);
+        self.dense_rem_buckets.clear();
+        self.dense_rem_buckets.resize_with(n_dense, Vec::new);
+        self.dense_rem_rows.clear();
+        self.dense_rem_rows.resize_with(n_dense, Vec::new);
+        self.dense_rem_w.clear();
+        self.dense_rem_w.resize(n_dense, 0.0);
+        self.dense_rem_slope_ratio.clear();
+        self.dense_rem_slope_ratio.resize(n_dense, 1.0);
+        self.dense_rem_inv_r2_max.clear();
+        self.dense_rem_inv_r2_max.resize(n_dense, 0.0);
+
+        for di in 0..n_dense {
+            let j = self.dense_cols[di];
+            let rows_j = &self.col_rows[j];
+            let mut w_tot = 0.0_f64;
+            let mut max_sr = 0.0_f64;
+            let mut max_inv_r2 = 0.0_f64;
+            for &(i, a_ij) in rows_j {
+                let rd2 = self.row_dense_l2[i];
+                if rd2 > 0.0 {
+                    w_tot += a_ij.abs() * rd2 * rd2;
+                    let inv_r2 = 1.0 / rd2;
+                    max_sr = max_sr.max(row_dense_l1[i] * inv_r2);
+                    max_inv_r2 = max_inv_r2.max(inv_r2);
+                }
+            }
+            self.dense_rem_w[di] = w_tot;
+            self.dense_rem_slope_ratio[di] = max_sr;
+            self.dense_rem_inv_r2_max[di] = max_inv_r2;
+            if w_tot > 0.0 {
+                let inv_w = 1.0 / w_tot;
+                let cdf = &mut self.dense_rem_cdf[di];
+                let d_rows = &mut self.dense_rem_rows[di];
+                cdf.reserve(rows_j.len());
+                d_rows.reserve(rows_j.len());
                 let mut acc = 0.0_f64;
                 for &(i, a_ij) in rows_j {
-                    let r2 = self.row_vel_l2[i];
-                    acc += (0.25 * a_ij.abs() * r2) * inv_lip2;
-                    cdf.push(acc);
-                    let pi = self.p_ref[i];
-                    let scale_i = four_lip * self.inv_row_vel_l2[i];
-                    if a_ij > 0.0 {
-                        cap_pos = cap_pos.max(scale_i * (1.0 - pi));
-                        cap_neg = cap_neg.max(scale_i * pi);
-                    } else {
-                        cap_pos = cap_pos.max(scale_i * pi);
-                        cap_neg = cap_neg.max(scale_i * (1.0 - pi));
+                    let rd2 = self.row_dense_l2[i];
+                    if rd2 > 0.0 {
+                        let rd2_sq = rd2 * rd2;
+                        acc += (a_ij.abs() * rd2_sq) * inv_w;
+                        cdf.push(acc);
+                        let sign_a = if a_ij >= 0.0 { 1.0 } else { -1.0 };
+                        d_rows.push((i as u32, (w_tot / rd2_sq) * sign_a));
                     }
                 }
                 if let Some(last) = cdf.last_mut() {
                     *last = 1.0;
                 }
+                self.dense_rem_buckets[di] = Self::build_cdf_buckets(cdf);
             }
-            let buckets = &mut self.col_cdf_buckets[j];
-            buckets.clear();
-            if cdf.len() > 64 {
-                buckets.reserve(LOGISTIC_CDF_BUCKETS + 1);
-                let inv_b = 1.0 / (LOGISTIC_CDF_BUCKETS as f64);
-                let mut pos = 0_usize;
-                for b in 0..LOGISTIC_CDF_BUCKETS {
-                    let thresh = (b as f64) * inv_b;
-                    while pos < cdf.len() && cdf[pos] < thresh {
-                        pos += 1;
+        }
+
+        // 5. Sparse column 2nd-order 1-row remainder CDFs & bound ratios.
+        self.sparse_rem_cdf.clear();
+        self.sparse_rem_cdf.resize_with(n_sparse, Vec::new);
+        self.sparse_rem_scales.clear();
+        self.sparse_rem_scales.resize_with(n_sparse, Vec::new);
+        self.sparse_rem_w.clear();
+        self.sparse_rem_w.resize(n_sparse, 0.0);
+        self.sp_alpha_self.clear();
+        self.sp_alpha_self.resize(n_sparse, 0.0);
+        self.sp_alpha_dense.clear();
+        self.sp_alpha_dense.resize(n_sparse, 0.0);
+        self.sp_alpha_other_s.clear();
+        self.sp_alpha_other_s.resize(n_sparse, 0.0);
+        self.sp_beta.clear();
+        self.sp_beta.resize(n_sparse, 0.0);
+        self.sp_gamma_lin.clear();
+        self.sp_gamma_lin.resize(n_sparse, 0.0);
+
+        let alpha_d_scale = (n_dense.max(1) as f64).sqrt();
+        for si in 0..n_sparse {
+            let j = self.sparse_cols[si];
+            let rows_j = &self.col_rows[j];
+            if rows_j.is_empty() {
+                continue;
+            }
+            let s_j = if precond { self.vel_scales[j] } else { 1.0 };
+            let mut rhos = Vec::with_capacity(rows_j.len());
+            let mut w_tot = 0.0_f64;
+            let mut a_self = 0.0_f64;
+            let mut a_dense = 0.0_f64;
+            let mut a_other_s = 0.0_f64;
+            let mut beta = 0.0_f64;
+            let mut gamma_lin = 0.0_f64;
+
+            for &(i, a_ij) in rows_j {
+                let abs_a = a_ij.abs();
+                let rd2 = self.row_dense_l2[i];
+                let rd1 = row_dense_l1[i];
+                let (other_s_l2, other_s_l1) = if self.row_sparse_count[i] <= 1 {
+                    (0.0, 0.0)
+                } else {
+                    let mut sq = 0.0_f64;
+                    let mut l1 = 0.0_f64;
+                    for &(col, val) in self.row_slice(i) {
+                        if col != j && self.col_to_dense_idx[col] == usize::MAX {
+                            let s_c = if precond { self.vel_scales[col] } else { 1.0 };
+                            let vs = (val * s_c).abs();
+                            sq += vs * vs;
+                            l1 += vs;
+                        }
                     }
-                    buckets.push(pos as u32);
-                }
-                buckets.push(cdf.len() as u32);
+                    (sq.sqrt(), l1)
+                };
+                let rho = abs_a * s_j + alpha_d_scale * rd2 + other_s_l2;
+                let inv_rho = 1.0 / rho;
+                rhos.push(rho);
+                w_tot += abs_a * rho * rho;
+                a_self = a_self.max(abs_a * inv_rho);
+                a_dense = a_dense.max(rd2 * inv_rho);
+                a_other_s = a_other_s.max(other_s_l2 * inv_rho);
+                beta = beta.max((abs_a * s_j + rd1 + other_s_l1) * inv_rho);
+                gamma_lin = gamma_lin.max(inv_rho);
             }
-            self.cv_cap_pos[j] = cap_pos;
-            self.cv_cap_neg[j] = cap_neg;
+
+            self.sparse_rem_w[si] = w_tot;
+            self.sp_alpha_self[si] = a_self;
+            self.sp_alpha_dense[si] = a_dense;
+            self.sp_alpha_other_s[si] = a_other_s;
+            self.sp_beta[si] = beta;
+            self.sp_gamma_lin[si] = gamma_lin;
+
+            if w_tot > 0.0 {
+                let inv_w = 1.0 / w_tot;
+                let cdf = &mut self.sparse_rem_cdf[si];
+                let scales = &mut self.sparse_rem_scales[si];
+                cdf.reserve(rows_j.len());
+                scales.reserve(rows_j.len());
+                let mut acc = 0.0_f64;
+                for (&(_i, a_ij), &rho) in rows_j.iter().zip(rhos.iter()) {
+                    let rho_sq = rho * rho;
+                    acc += (a_ij.abs() * rho_sq) * inv_w;
+                    cdf.push(acc);
+                    let sign_a = if a_ij >= 0.0 { 1.0 } else { -1.0 };
+                    scales.push((w_tot / rho_sq) * sign_a);
+                }
+                if let Some(last) = cdf.last_mut() {
+                    *last = 1.0;
+                }
+            }
         }
     }
 
@@ -2026,11 +2649,12 @@ impl SparseLogisticSubsampleOracle {
         self
     }
 
-    /// Set the column row-count threshold above which control-variate subsampling is used
+    /// Set the column row-count threshold above which dense-column subsampling is used
     /// (default: `64`).
     #[must_use]
-    pub const fn with_subsample_threshold(mut self, threshold: usize) -> Self {
+    pub fn with_subsample_threshold(mut self, threshold: usize) -> Self {
         self.subsample_threshold = threshold;
+        self.rebuild_velocity_bounds();
         self
     }
 
@@ -2071,6 +2695,381 @@ impl SparseLogisticSubsampleOracle {
         }
         dot
     }
+
+    fn eval_hessian_cv_dense(
+        &self,
+        coord: usize,
+        di: usize,
+        state: &LazyCoordState<'_>,
+        rng: &mut Substream,
+    ) -> f64 {
+        let n_dense = self.dense_cols.len();
+        let n_sparse = self.sparse_cols.len();
+        let x_j = state.pos(coord);
+        let prior_grad = x_j * self.inv_prior_var;
+
+        // 1. Exact dense-dense Hessian dot + exact dense u_D norm.
+        let mut h_val = 0.0_f64;
+        let mut u_d_sq = 0.0_f64;
+        let dd_row = &self.hess_dd[di * n_dense..(di + 1) * n_dense];
+        for (dj, &col) in self.dense_cols.iter().enumerate() {
+            let dx = state.pos(col) - self.x_ref[col];
+            h_val += dd_row[dj] * dx;
+            let u = dx * self.inv_vel_scales[col];
+            u_d_sq += u * u;
+        }
+        let u_d_norm = u_d_sq.sqrt();
+
+        // 2. Pure-dense 1-row remainder draw `R_D`.
+        let mut rem_d = 0.0_f64;
+        if self.dense_rem_w[di] > 0.0 {
+            let cdf = &self.dense_rem_cdf[di];
+            let buckets = &self.dense_rem_buckets[di];
+            let pick = Self::sample_cdf_index(cdf, buckets, rng.uniform_f64());
+            let (row_u32, scale_d) = self.dense_rem_rows[di][pick];
+            let row_idx = row_u32 as usize;
+            let mut d_eta_d = 0.0_f64;
+            for &(col, val) in self.row_slice(row_idx) {
+                if self.col_to_dense_idx[col] != usize::MAX {
+                    d_eta_d += val * (state.pos(col) - self.x_ref[col]);
+                }
+            }
+            let eta_d = self.eta_ref[row_idx] + d_eta_d;
+            let r_d = sigmoid(eta_d) - self.p_ref[row_idx] - self.w_ref[row_idx] * d_eta_d;
+            rem_d = scale_d * r_d;
+        }
+
+        // 3. Exact dense-sparse Hessian dot + 1-row sparse-cross remainder draw `R_S`.
+        let mut rem_s = 0.0_f64;
+        if n_sparse > 0 {
+            let pair_base = di * n_sparse;
+            let pair_slice = &self.ds_pair_stats[pair_base..pair_base + n_sparse];
+            let c2_2u = 2.0 * LOGISTIC_TAYLOR2_C2 * u_d_norm;
+            let mut c0 = 0.0_f64;
+            let mut l0 = 0.0_f64;
+            for (si, &k_col) in self.sparse_cols.iter().enumerate() {
+                let dx = state.pos(k_col) - self.x_ref[k_col];
+                if dx != 0.0 {
+                    let st = &pair_slice[si];
+                    h_val += st.hess * dx;
+                    let dx_abs = dx.abs();
+                    c0 += c2_2u * st.q_dd1 * dx_abs + LOGISTIC_TAYLOR2_C2 * st.q_ss2 * dx * dx;
+                    l0 += 0.25 * st.q_s1 * dx_abs;
+                }
+            }
+
+            let use_quad = c0 <= l0;
+            let w_total = if use_quad { c0 } else { l0 };
+            if w_total > 0.0 {
+                let target = rng.uniform_f64() * w_total;
+                let mut acc = 0.0_f64;
+                let mut picked_si = None;
+                let mut picked_w = 0.0_f64;
+                for (si, &k_col) in self.sparse_cols.iter().enumerate() {
+                    let dx = state.pos(k_col) - self.x_ref[k_col];
+                    if dx != 0.0 {
+                        let st = &pair_slice[si];
+                        let dx_abs = dx.abs();
+                        let w = if use_quad {
+                            c2_2u * st.q_dd1 * dx_abs + LOGISTIC_TAYLOR2_C2 * st.q_ss2 * dx * dx
+                        } else {
+                            0.25 * st.q_s1 * dx_abs
+                        };
+                        if w > 0.0 {
+                            picked_si = Some(si);
+                            picked_w = w;
+                            acc += w;
+                            if acc >= target {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(si) = picked_si {
+                    let pair_idx = pair_base + si;
+                    let start = self.ds_pair_offsets[pair_idx];
+                    let end = self.ds_pair_offsets[pair_idx + 1];
+                    let cdf = &self.ds_pair_cdf[start..end];
+                    let u_row = rng.uniform_f64();
+                    let rel_pick = cdf.partition_point(|&c| c < u_row).min(cdf.len() - 1);
+                    let (row_u32, sign_aij_over_aik) = self.ds_pair_rows[start + rel_pick];
+                    let row_idx = row_u32 as usize;
+
+                    let mut d_eta_d = 0.0_f64;
+                    let mut d_eta_s = 0.0_f64;
+                    for &(col, val) in self.row_slice(row_idx) {
+                        let dx = state.pos(col) - self.x_ref[col];
+                        if self.col_to_dense_idx[col] == usize::MAX {
+                            d_eta_s += val * dx;
+                        } else {
+                            d_eta_d += val * dx;
+                        }
+                    }
+                    let eta_d = self.eta_ref[row_idx] + d_eta_d;
+                    let r_s =
+                        sigmoid(eta_d + d_eta_s) - sigmoid(eta_d) - self.w_ref[row_idx] * d_eta_s;
+
+                    let psi = if self.row_sparse_count[row_idx] <= 1 {
+                        1.0
+                    } else {
+                        let k_picked = self.sparse_cols[si];
+                        let rd2 = self.row_dense_l2[row_idx];
+                        let c_i = self.row_sparse_l1_a[row_idx];
+                        let mut num_k = 0.0_f64;
+                        let mut den = 0.0_f64;
+                        for &(col, val) in self.row_slice(row_idx) {
+                            if self.col_to_dense_idx[col] == usize::MAX {
+                                let dx_m = (state.pos(col) - self.x_ref[col]).abs();
+                                let term = if use_quad {
+                                    val.abs()
+                                        * (c2_2u * rd2 * dx_m
+                                            + LOGISTIC_TAYLOR2_C2 * c_i * dx_m * dx_m)
+                                } else {
+                                    val.abs() * 0.25 * dx_m
+                                };
+                                den += term;
+                                if col == k_picked {
+                                    num_k = term;
+                                }
+                            }
+                        }
+                        if den > 0.0 { num_k / den } else { 0.0 }
+                    };
+
+                    let q_s1 = pair_slice[si].q_s1;
+                    rem_s = (w_total / picked_w) * q_s1 * sign_aij_over_aik * psi * r_s;
+                }
+            }
+        }
+
+        prior_grad + self.grad_ref[coord] + h_val + rem_d + rem_s
+    }
+
+    fn eval_hessian_cv_sparse(
+        &self,
+        coord: usize,
+        si: usize,
+        state: &LazyCoordState<'_>,
+        rng: &mut Substream,
+    ) -> f64 {
+        let n_dense = self.dense_cols.len();
+        let x_j = state.pos(coord);
+        let prior_grad = x_j * self.inv_prior_var;
+
+        // 1. Exact Hessian dot: self + dense cols + co-occurring sparse cols.
+        let mut h_val = self.hess_diag[coord] * (x_j - self.x_ref[coord]);
+        if n_dense > 0 {
+            let sd_row = &self.hess_sd[si * n_dense..(si + 1) * n_dense];
+            for (di, &col) in self.dense_cols.iter().enumerate() {
+                h_val += sd_row[di] * (state.pos(col) - self.x_ref[col]);
+            }
+        }
+        for &(k_col, h_jk) in &self.hess_ss_off[si] {
+            h_val += h_jk * (state.pos(k_col) - self.x_ref[k_col]);
+        }
+
+        // 2. 1-row importance-weighted 2nd-order Taylor remainder draw.
+        let cdf = &self.sparse_rem_cdf[si];
+        let u = rng.uniform_f64();
+        let pick = cdf.partition_point(|&c| c < u).min(cdf.len() - 1);
+        let (row_idx, _a_ij) = self.col_rows[coord][pick];
+        let eta = self.row_dot_lazy(row_idx, state);
+        let d_eta = eta - self.eta_ref[row_idx];
+        let r_i = sigmoid(eta) - self.p_ref[row_idx] - self.w_ref[row_idx] * d_eta;
+
+        prior_grad + self.grad_ref[coord] + h_val + self.sparse_rem_scales[si][pick] * r_i
+    }
+
+    fn bound_hessian_cv_dense(
+        &self,
+        coord: usize,
+        di: usize,
+        state: &LazyCoordState<'_>,
+    ) -> (LinearRateBound, f64) {
+        let n_dense = self.dense_cols.len();
+        let n_sparse = self.sparse_cols.len();
+        let vj = state.vel(coord);
+        let xj = state.pos(coord);
+        let abs_v = vj.abs();
+        let sign_v = if vj > 0.0 { 1.0 } else { -1.0 };
+
+        // Exact dense-dense Hessian dot + exact dense u_D norm.
+        let mut h_val = 0.0_f64;
+        let mut u_d_sq = 0.0_f64;
+        let dd_row = &self.hess_dd[di * n_dense..(di + 1) * n_dense];
+        for (dj, &col) in self.dense_cols.iter().enumerate() {
+            let dx = state.pos(col) - self.x_ref[col];
+            h_val += dd_row[dj] * dx;
+            let u = dx * self.inv_vel_scales[col];
+            u_d_sq += u * u;
+        }
+        let u_d_norm = u_d_sq.sqrt();
+
+        // Fused dense-sparse Hessian dot + sparse-cross remainder accumulators.
+        let mut sum_dd1_dx = 0.0_f64;
+        let mut sum_ss2_dx2 = 0.0_f64;
+        let mut sum_ss2_sk_dx = 0.0_f64;
+        let mut sum_s1_dx = 0.0_f64;
+        if n_sparse > 0 {
+            let pair_base = di * n_sparse;
+            let pair_slice = &self.ds_pair_stats[pair_base..pair_base + n_sparse];
+            for (si, &k_col) in self.sparse_cols.iter().enumerate() {
+                let dx = state.pos(k_col) - self.x_ref[k_col];
+                if dx != 0.0 {
+                    let st = &pair_slice[si];
+                    h_val += st.hess * dx;
+                    let dx_abs = dx.abs();
+                    sum_dd1_dx += st.q_dd1 * dx_abs;
+                    sum_ss2_dx2 += st.q_ss2 * dx * dx;
+                    sum_ss2_sk_dx += st.q_ss2_sk * dx_abs;
+                    sum_s1_dx += st.q_s1 * dx_abs;
+                }
+            }
+        }
+
+        let base_drift = sign_v * (xj * self.inv_prior_var + self.grad_ref[coord] + h_val);
+        let b_prior_hess = vj * vj * (self.inv_prior_var + self.hess_diag[coord])
+            + abs_v * self.hess_off_slope[coord];
+
+        // Pure-dense remainder `R_D`: choose quadratic vs linear bound.
+        let w_d = self.dense_rem_w[di];
+        let b_d = self.dense_rem_slope_ratio[di];
+        let rd_a_quad = LOGISTIC_TAYLOR2_C2 * w_d * u_d_norm * u_d_norm;
+        let rd_a_lin = 0.25 * w_d * self.dense_rem_inv_r2_max[di] * u_d_norm;
+        let use_rd_quad = w_d > 0.0 && rd_a_quad <= rd_a_lin;
+
+        // Sparse-cross remainder `R_S`: choose quadratic vs linear bound.
+        let sqrt_nd = (n_dense as f64).sqrt();
+        let rs_c0 =
+            2.0 * LOGISTIC_TAYLOR2_C2 * u_d_norm * sum_dd1_dx + LOGISTIC_TAYLOR2_C2 * sum_ss2_dx2;
+        let rs_l0 = 0.25 * sum_s1_dx;
+        let use_rs_quad = n_sparse > 0 && rs_c0 <= rs_l0;
+
+        let mut a_rem = 0.0_f64;
+        let mut b_rem_lin = 0.0_f64;
+        let mut c_rem_quad = 0.0_f64;
+
+        if use_rd_quad {
+            a_rem += rd_a_quad;
+            b_rem_lin += 2.0 * LOGISTIC_TAYLOR2_C2 * w_d * u_d_norm * b_d;
+            c_rem_quad += LOGISTIC_TAYLOR2_C2 * w_d * b_d * b_d;
+        } else if w_d > 0.0 {
+            a_rem += rd_a_lin;
+            b_rem_lin += 0.25 * w_d * self.dense_rem_inv_r2_max[di] * b_d;
+        }
+
+        if use_rs_quad {
+            a_rem += rs_c0;
+            b_rem_lin += 2.0 * LOGISTIC_TAYLOR2_C2 * u_d_norm * self.ds_slope_dd1_u[di]
+                + 2.0 * LOGISTIC_TAYLOR2_C2 * sqrt_nd * sum_dd1_dx
+                + 2.0 * LOGISTIC_TAYLOR2_C2 * sum_ss2_sk_dx;
+            c_rem_quad += self.ds_slope_quad_const[di];
+        } else if n_sparse > 0 {
+            a_rem += rs_l0;
+            b_rem_lin += self.ds_slope_lin_const[di];
+        }
+
+        // Tiny safety factor absorbs IEEE-754 rounding between `t_0` and `t_now`.
+        let safety = 1.0 + 1e-10;
+        let a_rem = a_rem * safety + 1e-13;
+        let b_rem_lin = b_rem_lin * safety;
+        let c_rem_quad = c_rem_quad * safety;
+
+        let (b_total, horizon) = if c_rem_quad > 0.0 {
+            let b_base = b_prior_hess + abs_v * b_rem_lin;
+            let c_scaled = abs_v * c_rem_quad;
+            let h = (b_base.max(0.5) / c_scaled).clamp(0.05, 4.0);
+            (b_base + c_scaled * h, h)
+        } else {
+            (b_prior_hess + abs_v * b_rem_lin, f64::INFINITY)
+        };
+
+        (
+            LinearRateBound::new(abs_v * (base_drift + a_rem), b_total),
+            horizon,
+        )
+    }
+
+    fn bound_hessian_cv_sparse(
+        &self,
+        coord: usize,
+        si: usize,
+        state: &LazyCoordState<'_>,
+    ) -> (LinearRateBound, f64) {
+        let n_dense = self.dense_cols.len();
+        let vj = state.vel(coord);
+        let xj = state.pos(coord);
+        let abs_v = vj.abs();
+        let sign_v = if vj > 0.0 { 1.0 } else { -1.0 };
+
+        let dx_j = xj - self.x_ref[coord];
+        let mut h_val = self.hess_diag[coord] * dx_j;
+        let mut u_d_sq = 0.0_f64;
+        if n_dense > 0 {
+            let sd_row = &self.hess_sd[si * n_dense..(si + 1) * n_dense];
+            for (di, &col) in self.dense_cols.iter().enumerate() {
+                let dx = state.pos(col) - self.x_ref[col];
+                h_val += sd_row[di] * dx;
+                let u = dx * self.inv_vel_scales[col];
+                u_d_sq += u * u;
+            }
+        }
+        let u_d_norm = u_d_sq.sqrt();
+
+        let mut u_other_s_sq = 0.0_f64;
+        let need_other_s = self.sp_alpha_other_s[si] > 0.0;
+        for &(k_col, h_jk) in &self.hess_ss_off[si] {
+            let dx = state.pos(k_col) - self.x_ref[k_col];
+            h_val += h_jk * dx;
+            if need_other_s {
+                let u = dx * self.inv_vel_scales[k_col];
+                u_other_s_sq += u * u;
+            }
+        }
+        let u_other_s_norm = u_other_s_sq.sqrt();
+
+        let base_drift = sign_v * (xj * self.inv_prior_var + self.grad_ref[coord] + h_val);
+        let b_prior_hess = vj * vj * (self.inv_prior_var + self.hess_diag[coord])
+            + abs_v * self.hess_off_slope[coord];
+
+        let w_j = self.sparse_rem_w[si];
+        let a_j = self.sp_alpha_self[si] * dx_j.abs()
+            + self.sp_alpha_dense[si] * u_d_norm
+            + self.sp_alpha_other_s[si] * u_other_s_norm;
+        let b_j = self.sp_beta[si];
+
+        let rem_a_quad = LOGISTIC_TAYLOR2_C2 * w_j * a_j * a_j;
+        let rem_a_lin = 0.25 * w_j * self.sp_gamma_lin[si] * a_j;
+        let safety = 1.0 + 1e-10;
+
+        if w_j > 0.0 && rem_a_quad <= rem_a_lin {
+            let a_rem = rem_a_quad * safety + 1e-13;
+            let b_rem_lin = (2.0 * LOGISTIC_TAYLOR2_C2 * w_j * a_j * b_j) * safety;
+            let c_rem_quad = (LOGISTIC_TAYLOR2_C2 * w_j * b_j * b_j) * safety;
+            let b_base = b_prior_hess + abs_v * b_rem_lin;
+            let c_scaled = abs_v * c_rem_quad;
+            let (b_total, horizon) = if c_scaled > 0.0 {
+                let h = (b_base.max(0.5) / c_scaled).clamp(0.05, 4.0);
+                (b_base + c_scaled * h, h)
+            } else {
+                (b_base, f64::INFINITY)
+            };
+            (
+                LinearRateBound::new(abs_v * (base_drift + a_rem), b_total),
+                horizon,
+            )
+        } else {
+            let a_rem = rem_a_lin * safety + 1e-13;
+            let b_rem_lin = (0.25 * w_j * self.sp_gamma_lin[si] * b_j) * safety;
+            (
+                LinearRateBound::new(
+                    abs_v * (base_drift + a_rem),
+                    b_prior_hess + abs_v * b_rem_lin,
+                ),
+                f64::INFINITY,
+            )
+        }
+    }
 }
 
 impl LocalFactorOracle for SparseLogisticSubsampleOracle {
@@ -2104,13 +3103,22 @@ impl LocalFactorOracle for SparseLogisticSubsampleOracle {
         state: &LazyCoordState<'_>,
         rng: &mut Substream,
     ) -> f64 {
-        let x_j = state.pos(coord);
-        let prior_grad = x_j * self.inv_prior_var;
         let rows_j = &self.col_rows[coord];
         if rows_j.is_empty() {
-            return prior_grad;
+            return state.pos(coord) * self.inv_prior_var;
         }
 
+        if self.use_hessian_cv {
+            let di = self.col_to_dense_idx[coord];
+            if di != usize::MAX {
+                return self.eval_hessian_cv_dense(coord, di, state, rng);
+            }
+            let si = self.col_to_sparse_idx[coord];
+            return self.eval_hessian_cv_sparse(coord, si, state, rng);
+        }
+
+        let x_j = state.pos(coord);
+        let prior_grad = x_j * self.inv_prior_var;
         if rows_j.len() <= self.subsample_threshold {
             // Exact sparse column gradient using O(1) lazy positions.
             let mut grad = prior_grad;
@@ -2121,20 +3129,10 @@ impl LocalFactorOracle for SparseLogisticSubsampleOracle {
             return grad;
         }
 
-        // Exact unbiased velocity-scaled Lipschitz-importance-weighted control-variate estimator:
-        // q_i = 0.25 * |a_ij| * r_i^{(2)} / L_j^{(2)} => a_ij / q_i = 4 * L_j^{(2)} * sign(a_ij) / r_i^{(2)}.
+        // Fallback 1st-order velocity-scaled Lipschitz-importance-weighted CV estimator.
         let cdf = &self.col_cdf[coord];
-        let u = rng.uniform_f64();
         let buckets = &self.col_cdf_buckets[coord];
-        let raw_pick = if buckets.len() == LOGISTIC_CDF_BUCKETS + 1 {
-            let b = ((u * (LOGISTIC_CDF_BUCKETS as f64)) as usize).min(LOGISTIC_CDF_BUCKETS - 1);
-            let lo = buckets[b] as usize;
-            let hi = (buckets[b + 1] as usize).min(cdf.len());
-            lo + cdf[lo..hi].partition_point(|&c| c < u)
-        } else {
-            cdf.partition_point(|&c| c < u)
-        };
-        let pick = raw_pick.min(rows_j.len() - 1);
+        let pick = Self::sample_cdf_index(cdf, buckets, rng.uniform_f64());
         let (row_idx, a_ij) = rows_j[pick];
         let eta = self.row_dot_lazy(row_idx, state);
         let p_cur = sigmoid(eta);
@@ -2174,7 +3172,15 @@ impl LocalFactorOracle for SparseLogisticSubsampleOracle {
 
     #[inline]
     fn scaled_ref_metric(&self) -> Option<(&[f64], &[f64])> {
-        Some((&self.x_ref, &self.inv_vel_scales))
+        if self.use_hessian_cv {
+            if self.dense_cols.len() > 64 {
+                Some((&self.x_ref, &self.inv_dense_vel_scales))
+            } else {
+                None
+            }
+        } else {
+            Some((&self.x_ref, &self.inv_vel_scales))
+        }
     }
 
     #[inline]
@@ -2184,6 +3190,24 @@ impl LocalFactorOracle for SparseLogisticSubsampleOracle {
         state: &LazyCoordState<'_>,
     ) -> (LinearRateBound, f64) {
         let n_j = self.col_rows[coord].len();
+        if n_j == 0 {
+            let vj = state.vel(coord);
+            let xj = state.pos(coord);
+            return (
+                LinearRateBound::new(vj * xj * self.inv_prior_var, vj * vj * self.inv_prior_var),
+                f64::INFINITY,
+            );
+        }
+
+        if self.use_hessian_cv {
+            let di = self.col_to_dense_idx[coord];
+            if di != usize::MAX {
+                return self.bound_hessian_cv_dense(coord, di, state);
+            }
+            let si = self.col_to_sparse_idx[coord];
+            return self.bound_hessian_cv_sparse(coord, si, state);
+        }
+
         if n_j <= self.subsample_threshold {
             return (self.event_bound(coord, state.x, state.v), f64::INFINITY);
         }
@@ -2248,6 +3272,118 @@ impl LocalFactorOracle for SparseLogisticSubsampleOracle {
 
     fn default_init(&self) -> Option<Vec<f64>> {
         Some(self.x_ref.clone())
+    }
+}
+
+#[cfg(test)]
+mod sparse_logistic_hessian_cv_tests {
+    use super::*;
+
+    #[test]
+    fn hessian_cv_eval_partial_deriv_lazy_is_exact_unbiased_and_dominated() {
+        let d = 10_usize;
+        let n_dense = 3_usize;
+        let n_sparse = d - n_dense;
+        let n_obs = 120_usize;
+        let mut rng = Substream::new(2026_1699, PhaseDomain::Pilot, 0, 0);
+        let mut rows = Vec::with_capacity(n_obs);
+        let mut labels = Vec::with_capacity(n_obs);
+        for i in 0..n_obs {
+            let mut row = Vec::new();
+            for c in 0..n_dense {
+                row.push((c, rng.normal_f64() * 0.7));
+            }
+            let s1 = n_dense + (i % n_sparse);
+            row.push((s1, if i % 3 == 0 { -1.2 } else { 1.0 }));
+            // Multi-sparse-per-row entries on half the rows to exercise `psi` splitting.
+            if i % 2 == 0 {
+                let s2 = n_dense + ((i * 5 + 1) % n_sparse);
+                if s2 != s1 {
+                    row.push((s2, 0.8));
+                }
+            }
+            rows.push(row);
+            labels.push(if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 });
+        }
+
+        let mut x_ref = vec![0.0_f64; d];
+        x_ref[0] = 0.6;
+        x_ref[1] = -0.5;
+        x_ref[n_dense] = 0.9;
+        x_ref[n_dense + 1] = -0.4;
+
+        let oracle = SparseLogisticSubsampleOracle::new(d, &rows, &labels, 2.0, 0.02)
+            .with_subsample_threshold(40)
+            .with_reference_point(x_ref);
+        assert!(oracle.use_hessian_cv);
+
+        // Test both near x_ref (quadratic regime) and far from x_ref (linear regime).
+        let test_states: [(&str, Vec<f64>); 2] = [
+            (
+                "near_xref",
+                vec![0.75, -0.35, 0.2, 1.1, -0.25, 0.0, 0.15, -0.1, 0.0, 0.3],
+            ),
+            (
+                "far_xref",
+                vec![6.0, -5.5, 4.0, -7.0, 5.0, -4.5, 3.0, -3.5, 2.5, -2.0],
+            ),
+        ];
+        let n_draws = if cfg!(debug_assertions) {
+            2_000_usize
+        } else {
+            8_000_usize
+        };
+        let last_t = vec![0.0_f64; d];
+
+        for (label, x) in &test_states {
+            let v_pos: Vec<f64> = (0..d).map(|j| oracle.velocity_scale(j)).collect();
+            let v_neg: Vec<f64> = v_pos.iter().map(|&v| -v).collect();
+            let state_pos = LazyCoordState {
+                x,
+                v: &v_pos,
+                last_t: &last_t,
+                t_now: 0.0,
+                scaled_ref_dist_sq: None,
+            };
+            let state_neg = LazyCoordState {
+                x,
+                v: &v_neg,
+                last_t: &last_t,
+                t_now: 0.0,
+                scaled_ref_dist_sq: None,
+            };
+
+            for coord in [0_usize, 1, 2, n_dense, n_dense + 1, n_dense + 3] {
+                let exact = oracle.partial_deriv(coord, x);
+                let bound_pos = oracle.event_bound_lazy(coord, &state_pos).eval(0.0);
+                let bound_neg = oracle.event_bound_lazy(coord, &state_neg).eval(0.0);
+                let mut sum = 0.0_f64;
+                let mut sum_sq = 0.0_f64;
+                for _ in 0..n_draws {
+                    let est = oracle.eval_partial_deriv_lazy(coord, &state_pos, &mut rng);
+                    let rate_pos = (v_pos[coord] * est).max(0.0);
+                    let rate_neg = (v_neg[coord] * est).max(0.0);
+                    assert!(
+                        rate_pos <= bound_pos * (1.0 + 1e-10) + 1e-12,
+                        "{label} coord={coord}: +rate {rate_pos} exceeded bound {bound_pos}"
+                    );
+                    assert!(
+                        rate_neg <= bound_neg * (1.0 + 1e-10) + 1e-12,
+                        "{label} coord={coord}: -rate {rate_neg} exceeded bound {bound_neg}"
+                    );
+                    sum += est;
+                    sum_sq += est * est;
+                }
+                let mean = sum / (n_draws as f64);
+                let var = (sum_sq / (n_draws as f64) - mean * mean).max(0.0);
+                let se = (var / (n_draws as f64)).sqrt();
+                let tol = (4.5 * se).max(1e-9);
+                assert!(
+                    (mean - exact).abs() <= tol,
+                    "{label} coord={coord}: unbiasedness failed: mean={mean:.6} vs exact={exact:.6} (se={se:.6})"
+                );
+            }
+        }
     }
 }
 
