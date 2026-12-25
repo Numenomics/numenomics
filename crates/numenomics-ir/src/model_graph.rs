@@ -2431,9 +2431,9 @@ fn certify_schur_block(
                                 // are not needed; avoid redundant `map_unc_to_core` clones.
                             } else {
                                 let w_in_core =
-                                    sq.weight_unc_expr.as_ref().and_then(&map_unc_to_core);
+                                    sq.weight_unc_expr.as_ref().and_then(map_unc_to_core);
                                 let ce_in_core =
-                                    jt.cnode_unc_expr.as_ref().and_then(&map_unc_to_core);
+                                    jt.cnode_unc_expr.as_ref().and_then(map_unc_to_core);
                                 if let (Some(we), Some(ce_s)) = (w_in_core, ce_in_core) {
                                     if sq.weight_strictly_neg && jt.cnode_strict_sign {
                                         solo_diag_spd[k] = true;
@@ -2462,7 +2462,7 @@ fn certify_schur_block(
                         }
                         if locals.len() == 1 {
                             let (k, cnode) = form.terms[0];
-                            let w_in_core = sq.weight_unc_expr.as_ref().and_then(&map_unc_to_core);
+                            let w_in_core = sq.weight_unc_expr.as_ref().and_then(map_unc_to_core);
                             if let (Some(we), Some(ce)) =
                                 (w_in_core, unc_expr_in_core(&tape, cnode))
                             {
