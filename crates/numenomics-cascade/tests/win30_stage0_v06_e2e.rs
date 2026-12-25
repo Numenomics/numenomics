@@ -492,9 +492,275 @@ fn stage0_v06_e2e_parity_radon_slope() {
     );
 }
 
+/// Independently compute the exact Gaussian marginal log-density, conditional mean, and
+/// conditional covariance of `graph` for a linear-Gaussian model directly from
+/// `graph.eval_log_density_grad` (zero reliance on `planner` or `gaussian.rs`).
+fn exact_gaussian_marginal_from_full(
+    graph: &FactorGraph,
+    kept_idx: &[usize],
+    elim_idx: &[usize],
+    theta: &[f64],
+) -> (f64, Vec<f64>, Vec<f64>) {
+    let d_full = graph.dim();
+    let d_elim = elim_idx.len();
+    let mut x0 = vec![0.0; d_full];
+    for (&ki, &val) in kept_idx.iter().zip(theta) {
+        x0[ki] = val;
+    }
+    let mut g0 = vec![0.0; d_full];
+    let lp0 = graph.eval_log_density_grad(&x0, &mut g0).unwrap();
+    let mut b = vec![0.0; d_elim];
+    for (i, &ei) in elim_idx.iter().enumerate() {
+        b[i] = g0[ei];
+    }
+    let mut p_mat = vec![0.0; d_elim * d_elim];
+    let mut g1 = vec![0.0; d_full];
+    for (j, &ej) in elim_idx.iter().enumerate() {
+        let mut x1 = x0.clone();
+        x1[ej] = 1.0;
+        let _ = graph.eval_log_density_grad(&x1, &mut g1).unwrap();
+        for (i, &ei) in elim_idx.iter().enumerate() {
+            p_mat[i * d_elim + j] = g0[ei] - g1[ei];
+        }
+    }
+    let mut l = p_mat;
+    numenomics_ir::linalg::cholesky_f64(&mut l, d_elim).unwrap();
+    let mut y = b;
+    numenomics_ir::linalg::solve_lower(&l, d_elim, &mut y);
+    let quad: f64 = y.iter().map(|v| v * v).sum();
+    let log_det = numenomics_ir::linalg::chol_log_det(&l, d_elim);
+    let lp_marg = lp0 + 0.5 * quad + 0.5 * (d_elim as f64) * (2.0 * std::f64::consts::PI).ln()
+        - 0.5 * log_det;
+    let mut mean = y;
+    numenomics_ir::linalg::solve_upper_t(&l, d_elim, &mut mean);
+    let cov = numenomics_ir::linalg::chol_inverse(&l, d_elim);
+    (lp_marg, mean, cov)
+}
+
 #[test]
 fn stage0_v06_e2e_parity_pilots() {
-    assert_stage0_model_parity("pilots", &build_pilots(3, 3, 2, 105), "multigroup_hoisted");
+    let graph = build_pilots(3, 3, 2, 105);
+    let kept_idx = [1usize, 2, 3]; // sigma_a, sigma_b, sigma_y (log scale)
+    let elim_idx = [0usize, 4, 5, 6, 7, 8, 9]; // mu, a[1..3], b[1..3] (coord 9 = b[3])
+    let d_full = graph.dim();
+    let d_elim = elim_idx.len();
+
+    // 1. Deterministic independent analytic parity for marginal log-density, conditional mean,
+    //    and conditional covariance at 3 distinct hyperparameter vectors (zero reliance on
+    //    `gaussian.rs` for the reference), plus direct `sample_conditional` moment check for
+    //    all 7 eliminated coordinates (including coord 9 = `b[3]`).
+    let pcfg = PlannerConfig {
+        apply_wall_charts: false,
+        hoist_sufficient_statistics: false,
+        contract_discrete: false,
+        integrate_cutpoints: false,
+        eliminate_gaussian: true,
+        ..PlannerConfig::default()
+    };
+    let plan = compile(&graph, &pcfg).unwrap();
+    let red = plan.reduced();
+    let spec = red
+        .factors()
+        .iter()
+        .find_map(|f| match &f.kind {
+            FactorKind::GaussianMarginal(s) => Some(&**s),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        numenomics_ir::planner::gaussian::fast_path_kind(spec),
+        Some("multigroup_hoisted")
+    );
+
+    let probe_thetas = [[-0.5, -0.3, -0.8], [-1.5, -2.0, -1.1], [0.2, 0.5, -0.4]];
+    for theta in probe_thetas {
+        let (lp_ref, mean_ref, cov_ref) =
+            exact_gaussian_marginal_from_full(&graph, &kept_idx, &elim_idx, &theta);
+        let mut grad_fast = vec![0.0; 3];
+        let lp_fast = red.eval_log_density_grad(&theta, &mut grad_fast).unwrap();
+        assert!(
+            (lp_ref - lp_fast).abs() < 1e-11 * (1.0 + lp_ref.abs()),
+            "pilots marginal log-density mismatch at {theta:?}: {lp_fast} vs {lp_ref}"
+        );
+        let (slots, _) = red.constrain_generic::<f64>(&theta, &[]).unwrap();
+        let (mean_g, l_g) =
+            numenomics_ir::planner::gaussian::conditional(spec, &BenchSlotSlice(&slots)).unwrap();
+        let cov_g = numenomics_ir::linalg::chol_inverse(&l_g, d_elim);
+        for k in 0..d_elim {
+            assert!(
+                (mean_ref[k] - mean_g[k]).abs() < 1e-11,
+                "pilots conditional mean[{k}] mismatch at {theta:?}: {} vs {}",
+                mean_g[k],
+                mean_ref[k]
+            );
+            for j in 0..d_elim {
+                assert!(
+                    (cov_ref[k * d_elim + j] - cov_g[k * d_elim + j]).abs() < 1e-11,
+                    "pilots conditional cov[{k},{j}] mismatch at {theta:?}"
+                );
+            }
+        }
+    }
+
+    // Check `sample_conditional` empirical moments against exact conditional moments at theta[0]
+    // (explicit regression check for coord 9 = `b[3]`, which is `elim_idx[6]`).
+    {
+        let theta = probe_thetas[0];
+        let (_lp_ref, mean_ref, cov_ref) =
+            exact_gaussian_marginal_from_full(&graph, &kept_idx, &elim_idx, &theta);
+        let (slots, _) = red.constrain_generic::<f64>(&theta, &[]).unwrap();
+        let n_mc = 6_000usize;
+        let mut rng = Substream::new(2026, PhaseDomain::Production, 0, 0);
+        let mut sum = vec![0.0; d_elim];
+        let mut sum2 = vec![0.0; d_elim];
+        for _ in 0..n_mc {
+            let w = numenomics_ir::planner::gaussian::sample_conditional(
+                spec,
+                &BenchSlotSlice(&slots),
+                &mut rng,
+            )
+            .unwrap();
+            for k in 0..d_elim {
+                sum[k] += w[k];
+                sum2[k] += w[k] * w[k];
+            }
+        }
+        let n_f = n_mc as f64;
+        for k in 0..d_elim {
+            let emp_m = sum[k] / n_f;
+            let emp_sd = (sum2[k] / n_f - emp_m * emp_m).max(0.0).sqrt();
+            let exact_sd = cov_ref[k * d_elim + k].sqrt();
+            let mean_tol = 4.5 * exact_sd / n_f.sqrt();
+            assert!(
+                (emp_m - mean_ref[k]).abs() < mean_tol,
+                "pilots sample_conditional mean[{k}] mismatch: {emp_m} vs {}",
+                mean_ref[k]
+            );
+            let sd_ratio = (emp_sd / exact_sd).max(exact_sd / emp_sd);
+            assert!(
+                sd_ratio < 1.06,
+                "pilots sample_conditional sd[{k}] mismatch: {emp_sd} vs {exact_sd} (ratio {sd_ratio:.4})"
+            );
+        }
+    }
+
+    // 2. Exact deterministic 3D quadrature ground truth for ALL 10 marginal posterior means & sds
+    //    (using `exact_gaussian_marginal_from_full` verified above; avoids flaky comparison
+    //    against low-ESS uncollapsed 4x80 hierarchical baseline on `sigma_b`'s funnel).
+    let (n0, a0, b0) = (22usize, -5.0_f64, 2.0_f64);
+    let (n1, a1, b1) = (22usize, -5.0_f64, 2.0_f64);
+    let (n2, a2, b2) = (16usize, -3.0_f64, 1.0_f64);
+    let mut quad_pts = Vec::with_capacity(n0 * n1 * n2);
+    let mut max_lp = f64::NEG_INFINITY;
+    for i0 in 0..n0 {
+        let t0 = a0 + (b0 - a0) * (i0 as f64 + 0.5) / (n0 as f64);
+        for i1 in 0..n1 {
+            let t1 = a1 + (b1 - a1) * (i1 as f64 + 0.5) / (n1 as f64);
+            for i2 in 0..n2 {
+                let t2 = a2 + (b2 - a2) * (i2 as f64 + 0.5) / (n2 as f64);
+                let th = [t0, t1, t2];
+                let lp = red.eval_log_density(&th).unwrap();
+                if lp > max_lp {
+                    max_lp = lp;
+                }
+                let (slots, _) = red.constrain_generic::<f64>(&th, &[]).unwrap();
+                let (mean, l) =
+                    numenomics_ir::planner::gaussian::conditional(spec, &BenchSlotSlice(&slots))
+                        .unwrap();
+                let cov = numenomics_ir::linalg::chol_inverse(&l, d_elim);
+                let diag_var: Vec<f64> = (0..d_elim).map(|k| cov[k * d_elim + k]).collect();
+                quad_pts.push((th, lp, mean, diag_var));
+            }
+        }
+    }
+    let mut z_sum = 0.0;
+    let mut exact_m = vec![0.0; d_full];
+    let mut exact_m2 = vec![0.0; d_full];
+    for (th, lp, mean, diag_var) in &quad_pts {
+        let w = (lp - max_lp).exp();
+        z_sum += w;
+        for (i, &ki) in kept_idx.iter().enumerate() {
+            exact_m[ki] += w * th[i];
+            exact_m2[ki] += w * th[i] * th[i];
+        }
+        for (i, &ei) in elim_idx.iter().enumerate() {
+            exact_m[ei] += w * mean[i];
+            exact_m2[ei] += w * (mean[i] * mean[i] + diag_var[i]);
+        }
+    }
+    let mut exact_sd = vec![0.0; d_full];
+    for k in 0..d_full {
+        exact_m[k] /= z_sum;
+        exact_sd[k] = (exact_m2[k] / z_sum - exact_m[k] * exact_m[k])
+            .max(0.0)
+            .sqrt();
+    }
+
+    // 3. End-to-end Stage-0 v06 parity against exact 3D quadrature ground truth (stricter & non-flaky).
+    let mg = ModelGraph::from_factor_graph("test", graph.clone());
+    let target = FactorGraphTarget {
+        graph: graph.clone(),
+    };
+    let cfg_stage0 = V06RunConfig {
+        n_chains: 4,
+        draws_per_chain: 120,
+        seed: 42,
+        parallel_chains: true,
+        ..V06RunConfig::default()
+    };
+    let out_stage0 = run_cascade_v06_with_model(&target, Some(&mg), &cfg_stage0);
+    assert!(
+        !out_stage0.abstained,
+        "pilots: Stage-0 abstained: {:?}",
+        out_stage0.abstain_reason
+    );
+    assert!(out_stage0.diagnostics.compiled_density_active);
+    assert!(has_stage0_note(&out_stage0.diagnostics.notes));
+    assert!(
+        out_stage0
+            .diagnostics
+            .notes
+            .iter()
+            .any(|s| s.contains("multigroup_hoisted"))
+    );
+    assert_eq!(out_stage0.diagnostics.n_divergent, 0);
+    assert_eq!(out_stage0.chains[0][0].len(), d_full);
+
+    let (_min_ess, max_rhat) = min_bulk_ess_and_max_rhat(&out_stage0.chains);
+    assert!(
+        max_rhat < 1.05,
+        "pilots: Stage-0 max R-hat = {max_rhat:.4} >= 1.05"
+    );
+
+    let (m0, s0) = posterior_mean_sd(&out_stage0.chains);
+    for k in 0..d_full {
+        let mean_z = (m0[k] - exact_m[k]).abs() / exact_sd[k].max(1e-3);
+        assert!(
+            mean_z < 0.35,
+            "pilots coord {k}: mean mismatch {} vs exact {} (sd {:.4}, z={mean_z:.3})",
+            m0[k],
+            exact_m[k],
+            exact_sd[k]
+        );
+        let sd_ratio = (s0[k] / exact_sd[k]).max(exact_sd[k] / s0[k].max(1e-6));
+        assert!(
+            sd_ratio < 1.25,
+            "pilots coord {k}: sd mismatch {} vs exact {} (ratio {sd_ratio:.3})",
+            s0[k],
+            exact_sd[k]
+        );
+    }
+
+    // Confirm `enable_whitebox_schur = false` cleanly disables Stage-0 collapse on pilots.
+    let cfg_base = V06RunConfig {
+        n_chains: 2,
+        draws_per_chain: 40,
+        enable_whitebox_schur: false,
+        ..cfg_stage0
+    };
+    let out_base = run_cascade_v06_with_model(&target, Some(&mg), &cfg_base);
+    assert!(!out_base.abstained, "pilots: baseline abstained");
+    assert!(!has_stage0_note(&out_base.diagnostics.notes));
 }
 
 #[test]
