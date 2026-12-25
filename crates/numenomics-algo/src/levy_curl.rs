@@ -18,12 +18,13 @@ use numenomics_core::oracle::{
 use numenomics_core::plan::{ExecutionDevice, InferencePlan, PreparedParallelRun, PreparedRun};
 use numenomics_core::result::{InferenceResult, ResultPayload, WeightedParticlesArchive};
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd::gemv_row_major;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::math::{can_report_evidence, diag_gaussian_log_density, log_sum_exp, make_provenance};
+use crate::math::{can_report_evidence, diag_gaussian_log_norm, log_sum_exp, make_provenance};
 
 /// Configuration for Paper 04 Lévy-Curl Transport pilot fitting and execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -210,40 +211,157 @@ fn sample_positive_stable_subordinator(alpha: f64, rng: &mut Substream) -> f64 {
     }
 }
 
+/// Structural dispatch class for the frozen skew-symmetric curl matrix `J`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CompiledCurl {
+    /// Identically zero curl matrix (`J = 0`).
+    Zero,
+    /// Exact checkerboard skew-symmetric gauge:
+    /// `J_{i,k} = (-1)^(i+k) * c` for `k > i`, `-(-1)^(i+k) * c` for `k < i`, `0` on diagonal.
+    Checkerboard(f64),
+    /// General skew-symmetric matrix dispatched via SIMD `gemv_row_major`.
+    Dense,
+}
+
+impl CompiledCurl {
+    /// Detect `Zero`, `Checkerboard(c)`, or `Dense` in a single `O(d^2)` scan after `validate()`.
+    #[allow(clippy::float_cmp)]
+    fn detect(curl_matrix: &[f64], dim: usize) -> Self {
+        if dim == 0 || curl_matrix.iter().all(|&v| v == 0.0) {
+            return Self::Zero;
+        }
+        if dim == 1 {
+            return Self::Dense;
+        }
+        // Entry (0, 1) has (-1)^(0+1) * c = -c, so candidate amplitude is c = -J[0, 1].
+        let c = -curl_matrix[1];
+        if !c.is_finite() || c == 0.0 {
+            return Self::Dense;
+        }
+        for i in 0..dim {
+            if curl_matrix[i * dim + i] != 0.0 {
+                return Self::Dense;
+            }
+            let row_i = i * dim;
+            for k in (i + 1)..dim {
+                let expected = if (i + k) & 1 == 0 { c } else { -c };
+                if curl_matrix[row_i + k] != expected || curl_matrix[k * dim + i] != -expected {
+                    return Self::Dense;
+                }
+            }
+        }
+        Self::Checkerboard(c)
+    }
+
+    /// Compute curl-augmented drift `(0.5 * h^2 * I + h * J) * grad` into `drift_out`.
+    #[inline]
+    fn compute_drift(self, grad: &[f64], curl_matrix: &[f64], h: f64, drift_out: &mut [f64]) {
+        let d = grad.len();
+        let half_h2 = 0.5 * h * h;
+        match self {
+            Self::Zero => {
+                for (out, &g) in drift_out.iter_mut().zip(grad.iter()) {
+                    *out = half_h2 * g;
+                }
+            }
+            Self::Checkerboard(c) => {
+                // Exact O(d) alternating prefix-suffix identity (formally verified in Lean 4):
+                // (J g)_i = (-1)^i * c * ((sum_k (-1)^k g_k) - 2 * (sum_{k < i} (-1)^k g_k) - (-1)^i g_i).
+                // Process pairs (g_{2k}, g_{2k+1}) with rem_alt = total_alt - 2 * prefix_{2k}
+                // to halve the loop-carried FADD dependency chain and eliminate sign flips.
+                let mut total_alt = 0.0_f64;
+                let (grad_pairs, grad_rem) = grad.as_chunks::<2>();
+                for &[g0, g1] in grad_pairs {
+                    total_alt += g0 - g1;
+                }
+                if let Some(&last) = grad_rem.first() {
+                    total_alt += last;
+                }
+
+                let hc = h * c;
+                let mut rem_alt = total_alt;
+                let (out_pairs, out_rem) = drift_out.as_chunks_mut::<2>();
+                for (op, &[g0, g1]) in out_pairs.iter_mut().zip(grad_pairs.iter()) {
+                    op[0] = half_h2.mul_add(g0, hc * (rem_alt - g0));
+                    op[1] = half_h2.mul_add(g1, hc * (2.0 * g0 - g1 - rem_alt));
+                    rem_alt = (g1 - g0).mul_add(2.0, rem_alt);
+                }
+                if let (Some(o_last), Some(&g_last)) = (out_rem.first_mut(), grad_rem.first()) {
+                    *o_last = half_h2.mul_add(g_last, hc * (rem_alt - g_last));
+                }
+            }
+            Self::Dense => {
+                gemv_row_major(curl_matrix, d, d, grad, drift_out);
+                for (out, &g) in drift_out.iter_mut().zip(grad.iter()) {
+                    *out = half_h2.mul_add(g, h * (*out));
+                }
+            }
+        }
+    }
+}
+
+/// Internal precompiled representation of a validated [`FittedTransportPlan`].
+struct CompiledPlan<'a> {
+    fitted: &'a FittedTransportPlan,
+    curl: CompiledCurl,
+    inv_var: Vec<f64>,
+    log_norm_0: f64,
+}
+
+impl<'a> CompiledPlan<'a> {
+    fn compile(fitted: &'a FittedTransportPlan) -> Self {
+        let curl = CompiledCurl::detect(&fitted.curl_matrix, fitted.dim);
+        let inv_var: Vec<f64> = fitted.base_scale.iter().map(|&s| 1.0 / (s * s)).collect();
+        let log_norm_0 = diag_gaussian_log_norm(&fitted.base_scale);
+        Self {
+            fitted,
+            curl,
+            inv_var,
+            log_norm_0,
+        }
+    }
+}
+
+/// Evaluate base Gaussian log-density using precomputed `inv_var` and `log_norm_0`
+/// (zero `ln()` or division per step).
+#[inline]
+fn base_gaussian_log_density(x: &[f64], compiled: &CompiledPlan<'_>) -> f64 {
+    let base_mean = &compiled.fitted.base_mean;
+    let inv_var = &compiled.inv_var;
+    let mut quad = 0.0_f64;
+    for ((&xi, &mi), &iv) in x.iter().zip(base_mean.iter()).zip(inv_var.iter()) {
+        let dx = xi - mi;
+        quad += dx * dx * iv;
+    }
+    compiled.log_norm_0 - 0.5 * quad
+}
+
 /// Combine cached target `(lp_target, grad_target)` with fresh base Gaussian `(lp0, g0)`
 /// at annealing temperature `beta`, writing annealed gradient into `grad_out` and returning
-/// `(lp_beta, lp0)`.
+/// `(lp_beta, lp0)`. Performs zero `ln()` or divisions using precomputed `inv_var` and `log_norm_0`.
+#[inline]
 fn combine_annealed(
     x: &[f64],
     beta: f64,
-    base_mean: &[f64],
-    base_scale: &[f64],
+    compiled: &CompiledPlan<'_>,
     lp_target: f64,
     grad_target: &[f64],
     grad_out: &mut [f64],
 ) -> (f64, f64) {
-    let lp0 = diag_gaussian_log_density(x, base_mean, base_scale);
-    let lp_beta = (1.0 - beta) * lp0 + beta * lp_target;
+    let base_mean = &compiled.fitted.base_mean;
+    let inv_var = &compiled.inv_var;
     let one_minus_beta = 1.0 - beta;
+    let mut quad = 0.0_f64;
     for i in 0..x.len() {
-        let g0 = -(x[i] - base_mean[i]) / (base_scale[i] * base_scale[i]);
-        grad_out[i] = one_minus_beta * g0 + beta * grad_target[i];
+        let dx = x[i] - base_mean[i];
+        let iv = inv_var[i];
+        quad += dx * dx * iv;
+        let g0 = -dx * iv;
+        grad_out[i] = one_minus_beta.mul_add(g0, beta * grad_target[i]);
     }
+    let lp0 = compiled.log_norm_0 - 0.5 * quad;
+    let lp_beta = one_minus_beta.mul_add(lp0, beta * lp_target);
     (lp_beta, lp0)
-}
-
-/// Compute curl-augmented drift `(0.5 * h^2 * I + h * J) * grad` into `drift_out`.
-fn compute_curl_drift(grad: &[f64], curl_matrix: &[f64], h: f64, drift_out: &mut [f64]) {
-    let d = grad.len();
-    let half_h2 = 0.5 * h * h;
-    for i in 0..d {
-        let mut jg = 0.0;
-        let row = i * d;
-        for k in 0..d {
-            jg += curl_matrix[row + k] * grad[k];
-        }
-        drift_out[i] = half_h2 * grad[i] + h * jg;
-    }
 }
 
 /// Fit and freeze a [`FittedTransportPlan`] strictly in `PhaseDomain::Pilot` using `eval`.
@@ -418,10 +536,11 @@ fn run_levy_curl_pair<E: GradEvaluator>(
     dim: usize,
     seed: u64,
     pair_idx: usize,
-    fitted: &FittedTransportPlan,
+    compiled: &CompiledPlan<'_>,
     scratch: &mut LevyPairScratch,
     pair_particles: &mut [f64],
 ) -> Result<LevyPairStats, OracleError> {
+    let fitted = compiled.fitted;
     let n_steps = fitted.step_sizes.len();
     let mut prod_rng = Substream::new(seed, PhaseDomain::Production, 0, pair_idx as u64);
     let mut pair_rng = Substream::new(seed, PhaseDomain::Resampling, 0, pair_idx as u64);
@@ -476,11 +595,17 @@ fn run_levy_curl_pair<E: GradEvaluator>(
                 cached_lp_tgt[side]
             };
 
+            // Skip transition after final beta_T = 1 weight accumulation.
+            if t == n_steps {
+                let lp0_curr = base_gaussian_log_density(x_curr, compiled);
+                lw_pair[side] += d_beta * (lp_tgt_curr - lp0_curr);
+                continue;
+            }
+
             let (lp_curr, lp0_curr) = combine_annealed(
                 x_curr,
                 beta_curr,
-                &fitted.base_mean,
-                &fitted.base_scale,
+                compiled,
                 lp_tgt_curr,
                 &scratch.grad_tgt_curr[side],
                 &mut scratch.grad_cur,
@@ -489,14 +614,9 @@ fn run_levy_curl_pair<E: GradEvaluator>(
             // Exact Metropolis-adjusted AIS (Neal 2001) incremental log-weight.
             lw_pair[side] += d_beta * (lp_tgt_curr - lp0_curr);
 
-            // Skip transition after final beta_T = 1 weight accumulation.
-            if t == n_steps {
-                continue;
-            }
-
             // Subordinated Lévy-Curl proposal conditioned on S:
             // x' = x + (0.5*h^2 I + h J) grad log pi_beta(x) + h * (sign * z_step).
-            compute_curl_drift(
+            compiled.curl.compute_drift(
                 &scratch.grad_cur,
                 &fitted.curl_matrix,
                 h,
@@ -526,14 +646,13 @@ fn run_levy_curl_pair<E: GradEvaluator>(
             let (lp_prop, _) = combine_annealed(
                 &scratch.x_prop,
                 beta_curr,
-                &fitted.base_mean,
-                &fitted.base_scale,
+                compiled,
                 lp_tgt_prop,
                 &scratch.grad_tgt_prop,
                 &mut scratch.grad_prop,
             );
 
-            compute_curl_drift(
+            compiled.curl.compute_drift(
                 &scratch.grad_prop,
                 &fitted.curl_matrix,
                 h,
@@ -677,6 +796,7 @@ where
         });
     }
     fitted.validate(dim)?;
+    let compiled = CompiledPlan::compile(fitted);
 
     let mut eval = oracle.acquire_evaluator()?;
     let n_pairs = n_particles / 2;
@@ -691,7 +811,7 @@ where
             dim,
             plan.seed,
             pair_idx,
-            fitted,
+            &compiled,
             &mut scratch,
             pair_slot,
         )?);
@@ -732,6 +852,7 @@ where
         });
     }
     fitted.validate(dim)?;
+    let compiled = CompiledPlan::compile(fitted);
 
     let n_pairs = n_particles / 2;
     let seed = plan.seed;
@@ -745,7 +866,7 @@ where
                 || (oracle.spawn_worker_evaluator(), LevyPairScratch::new(0)),
                 |(eval_res, scratch), pair_idx| {
                     let eval = eval_res.as_mut().map_err(|e| e.clone())?;
-                    run_levy_curl_pair(eval, 0, seed, pair_idx, fitted, scratch, &mut [])
+                    run_levy_curl_pair(eval, 0, seed, pair_idx, &compiled, scratch, &mut [])
                 },
             )
             .collect::<Result<Vec<_>, OracleError>>()?
@@ -757,7 +878,7 @@ where
                 || (oracle.spawn_worker_evaluator(), LevyPairScratch::new(dim)),
                 |(eval_res, scratch), (pair_idx, pair_slot)| {
                     let eval = eval_res.as_mut().map_err(|e| e.clone())?;
-                    run_levy_curl_pair(eval, dim, seed, pair_idx, fitted, scratch, pair_slot)
+                    run_levy_curl_pair(eval, dim, seed, pair_idx, &compiled, scratch, pair_slot)
                 },
             )
             .collect::<Result<Vec<_>, OracleError>>()?
@@ -775,7 +896,7 @@ where
                 dim,
                 seed,
                 pair_idx,
-                fitted,
+                &compiled,
                 &mut scratch,
                 pair_slot,
             )?);
@@ -818,4 +939,98 @@ where
 {
     let fitted = fit_levy_curl_plan_parallel(&run, config)?;
     run_levy_curl_with_plan_parallel(run, &fitted)
+}
+
+#[cfg(test)]
+mod win34_unit_tests {
+    use super::*;
+
+    fn naive_curl_drift(grad: &[f64], curl_matrix: &[f64], h: f64, drift_out: &mut [f64]) {
+        let d = grad.len();
+        let half_h2 = 0.5 * h * h;
+        for i in 0..d {
+            let mut jg = 0.0;
+            let row = i * d;
+            for k in 0..d {
+                jg += curl_matrix[row + k] * grad[k];
+            }
+            drift_out[i] = half_h2 * grad[i] + h * jg;
+        }
+    }
+
+    fn make_checkerboard(d: usize, c: f64) -> Vec<f64> {
+        let mut mat = vec![0.0; d * d];
+        for i in 0..d {
+            for k in (i + 1)..d {
+                let val = if (i + k) % 2 == 0 { c } else { -c };
+                mat[i * d + k] = val;
+                mat[k * d + i] = -val;
+            }
+        }
+        mat
+    }
+
+    fn make_dense_skew(d: usize) -> Vec<f64> {
+        let mut mat = vec![0.0; d * d];
+        for i in 0..d {
+            for k in (i + 1)..d {
+                #[allow(clippy::cast_precision_loss)]
+                let val = ((i as f64 + 1.0) * 0.37 - (k as f64 + 1.0) * 0.19).sin() * 0.25;
+                mat[i * d + k] = val;
+                mat[k * d + i] = -val;
+            }
+        }
+        mat
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn compiled_curl_parity_zero_checkerboard_and_dense() {
+        for &d in &[1_usize, 2, 3, 17, 64] {
+            let grad: Vec<f64> = (0..d).map(|i| ((i as f64) * 0.73 - 0.4).cos()).collect();
+            let mut out_fast = vec![0.0; d];
+            let mut out_ref = vec![0.0; d];
+            let h = 0.31_f64;
+
+            // 1. Zero curl matrix
+            let zero_mat = vec![0.0; d * d];
+            let c_zero = CompiledCurl::detect(&zero_mat, d);
+            assert_eq!(c_zero, CompiledCurl::Zero);
+            c_zero.compute_drift(&grad, &zero_mat, h, &mut out_fast);
+            naive_curl_drift(&grad, &zero_mat, h, &mut out_ref);
+            for i in 0..d {
+                assert!((out_fast[i] - out_ref[i]).abs() < 1e-14);
+            }
+
+            // 2. Checkerboard with positive, negative, and zero c
+            for &c in &[0.0_f64, 0.17, -0.43] {
+                let cb_mat = make_checkerboard(d, c);
+                let detected = CompiledCurl::detect(&cb_mat, d);
+                if d <= 1 || c == 0.0 {
+                    assert_eq!(detected, CompiledCurl::Zero);
+                } else {
+                    assert_eq!(detected, CompiledCurl::Checkerboard(c));
+                }
+                detected.compute_drift(&grad, &cb_mat, h, &mut out_fast);
+                naive_curl_drift(&grad, &cb_mat, h, &mut out_ref);
+                for i in 0..d {
+                    let err = (out_fast[i] - out_ref[i]).abs();
+                    assert!(err < 1e-14, "d={d} c={c} i={i} err={err}");
+                }
+            }
+
+            // 3. General non-checkerboard skew-symmetric matrix
+            if d >= 3 {
+                let dense_mat = make_dense_skew(d);
+                let detected = CompiledCurl::detect(&dense_mat, d);
+                assert_eq!(detected, CompiledCurl::Dense);
+                detected.compute_drift(&grad, &dense_mat, h, &mut out_fast);
+                naive_curl_drift(&grad, &dense_mat, h, &mut out_ref);
+                for i in 0..d {
+                    let err = (out_fast[i] - out_ref[i]).abs();
+                    assert!(err < 1e-14, "dense d={d} i={i} err={err}");
+                }
+            }
+        }
+    }
 }
