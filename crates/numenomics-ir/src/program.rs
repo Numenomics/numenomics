@@ -269,6 +269,11 @@ impl PartialEq for Program {
 }
 
 impl Program {
+    /// Number of input slots expected by this program.
+    pub(crate) const fn n_slots(&self) -> usize {
+        self.n_slots
+    }
+
     /// Scalar operations per evaluation.
     pub(crate) fn operations(&self) -> usize {
         self.batches.iter().map(|b| b.n).sum()

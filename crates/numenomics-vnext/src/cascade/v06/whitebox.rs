@@ -754,4 +754,43 @@ mod tests {
         let a_lik = pulled.fit_partial_centering_alpha(&lik_pos, &lik_grd, &[1.0]);
         assert_eq!(a_lik, vec![0.0]);
     }
+
+    #[test]
+    fn non_finite_and_overflow_inputs_return_neg_infinity_with_zero_grad() {
+        let target = SaltedFunnelTarget {
+            a: [[1.0, 0.0], [0.0, 1.0]],
+            b: [0.0, 0.0],
+            log_abs_det_a: 0.0,
+        };
+        let mut g = FactorGraph::new();
+        let blk = g.add_block("u", VarType::Continuous, &[2], false).unwrap();
+        let u0 = g.var(blk, 0);
+        let u1 = g.var(blk, 1);
+        g.add_factor(
+            "prior_u0",
+            FactorKind::StdNormal,
+            core::slice::from_ref(&u0),
+        )
+        .unwrap();
+        g.add_factor(
+            "prior_u1",
+            FactorKind::Normal,
+            &[u1, Expr::c(0.0), u0.exp()],
+        )
+        .unwrap();
+        let mg = ModelGraph::from_factor_graph("overflow", g);
+        let pulled = StructuralPulledTarget::from_model_graph(&target, &mg, false, true);
+
+        for v in [
+            [1000.0, 1.0],
+            [1000.0, 0.0],
+            [f64::NAN, 0.5],
+            [0.5, f64::INFINITY],
+        ] {
+            let mut grad = [99.0; 2];
+            assert_eq!(pulled.log_density(&v), f64::NEG_INFINITY);
+            assert_eq!(pulled.log_density_grad(&v, &mut grad), f64::NEG_INFINITY);
+            assert_eq!(grad, [0.0, 0.0]);
+        }
+    }
 }

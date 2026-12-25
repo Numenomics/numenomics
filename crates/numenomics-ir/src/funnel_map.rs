@@ -131,9 +131,10 @@ impl FunnelMap {
     /// # Panics
     /// Panics if `grad_u` or `grad_v` do not have the compiled length.
     pub fn pull_back(&self, grad_u: &[f64], grad_v: &mut [f64], scratch: &mut FunnelMapScratch) {
+        let dim = self.program.n_slots();
+        assert_eq!((grad_u.len(), grad_v.len()), (dim, dim));
         let sc = &mut scratch.0;
         self.program.clear_adjoints(sc);
-        let dim = grad_u.len();
         // A child's own slot is its `v`; its gradient enters at the position of `u`.
         sc.adj[..dim].copy_from_slice(grad_u);
         sc.ta.clear();
