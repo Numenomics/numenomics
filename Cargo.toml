@@ -1,8 +1,10 @@
 # Numenomics Cargo Workspace Manifest
 #
 # Portability:
-# - Native Rust core with SIMD (`faer`) + Rayon multi-core parallelism by default
-#   (`numenomics-algo` enables `parallel = ["dep:rayon", "faer/rayon"]` by default).
+# - Native Rust core with SIMD (`faer`, strictly sequential `Par::Seq`) + Rayon
+#   multi-core chain/particle parallelism by default (`numenomics-algo` enables
+#   `parallel = ["dep:rayon"]` by default; `faer/rayon` is intentionally omitted to
+#   avoid small-matrix Rayon thread-pool cliffs and preserve serial/parallel bit-identity).
 # - Layer 0 (`numenomics-core`), Layer 1 (`numenomics-diag`), and Layer 2a
 #   (`numenomics-algo` with `default-features = false`) optionally compile cleanly for
 #   `wasm32-unknown-unknown` with `std` (zero OS threads, filesystem, sockets, `libloading`,

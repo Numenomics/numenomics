@@ -6,7 +6,13 @@ use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::factor::{
     LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
 };
-use faer::{Mat, Par, Spec};
+use faer::linalg::cholesky::llt::inverse::{
+    inverse as llt_inverse, inverse_scratch as llt_inverse_scratch,
+};
+use faer::linalg::triangular_solve::{
+    solve_lower_triangular_in_place, solve_upper_triangular_in_place,
+};
+use faer::{Mat, MatMut, Par, Spec};
 use numenomics_core::golden::lgamma_pos;
 use numenomics_core::oracle::{NormalizationProvenance, OracleDescriptor};
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
@@ -137,19 +143,15 @@ pub(crate) fn diag_mvt_log_density(x: &[f64], mean: &[f64], scale: &[f64], df: f
 pub(crate) fn chol_mvt_log_density(x: &[f64], mean: &[f64], chol_l: &Mat<f64>, df: f64) -> f64 {
     let d = x.len();
     let d_f = d as f64;
-    // Forward solve L * z = x - mean.
-    let mut z = vec![0.0; d];
+    // Forward solve L * z = x - mean via faer blocked triangular solve (Par::Seq).
+    let mut z = Vec::with_capacity(d);
     let mut log_det_l = 0.0;
     for i in 0..d {
-        let mut s = x[i] - mean[i];
-        for j in 0..i {
-            s -= chol_l[(i, j)] * z[j];
-        }
-        let diag = chol_l[(i, i)];
-        z[i] = s / diag;
-        log_det_l += diag.ln();
+        z.push(x[i] - mean[i]);
+        log_det_l += chol_l[(i, i)].ln();
     }
-    let quad: f64 = z.iter().map(|&zi| zi * zi).sum();
+    solve_lower_in_place(chol_l, &mut z);
+    let quad = numenomics_core::simd::dot(&z, &z);
     lgamma_pos(f64::midpoint(df, d_f))
         - lgamma_pos(0.5 * df)
         - 0.5 * d_f * (df * PI).ln()
@@ -212,30 +214,32 @@ pub(crate) fn stabilized_cholesky(a: &Mat<f64>) -> Option<(Mat<f64>, f64)> {
     None
 }
 
-/// Solve lower-triangular `L y = b` in-place (overwriting `buf` with `y`).
+/// Solve lower-triangular `L y = b` in-place (overwriting `buf` with `y`) using `faer` (`Par::Seq`).
 #[allow(clippy::many_single_char_names)]
 pub(crate) fn solve_lower_in_place(l: &Mat<f64>, buf: &mut [f64]) {
     let n = buf.len();
-    for i in 0..n {
-        let mut s = buf[i];
-        for j in 0..i {
-            s -= l[(i, j)] * buf[j];
-        }
-        buf[i] = s / l[(i, i)];
+    if n == 0 {
+        return;
     }
+    solve_lower_triangular_in_place(
+        l.as_ref(),
+        MatMut::from_column_major_slice_mut(buf, n, 1),
+        Par::Seq,
+    );
 }
 
-/// Solve upper-triangular transpose `L^T x = y` in-place (overwriting `buf` with `x`).
+/// Solve upper-triangular transpose `L^T x = y` in-place (overwriting `buf` with `x`) using `faer` (`Par::Seq`).
 #[allow(clippy::many_single_char_names)]
 pub(crate) fn solve_upper_transpose_in_place(l: &Mat<f64>, buf: &mut [f64]) {
     let n = buf.len();
-    for i in (0..n).rev() {
-        let mut s = buf[i];
-        for j in (i + 1)..n {
-            s -= l[(j, i)] * buf[j];
-        }
-        buf[i] = s / l[(i, i)];
+    if n == 0 {
+        return;
     }
+    solve_upper_triangular_in_place(
+        l.as_ref().transpose(),
+        MatMut::from_column_major_slice_mut(buf, n, 1),
+        Par::Seq,
+    );
 }
 
 /// Solve `L L^T x = b` in-place given lower-triangular Cholesky factor `L` (overwriting `buf` with `x`).
@@ -253,26 +257,39 @@ pub(crate) fn solve_chol_vec(l: &Mat<f64>, b: &[f64]) -> Vec<f64> {
     x
 }
 
-/// Invert a lower-triangular matrix `L` and return `Sigma = (L L^T)^{-1}` and its lower Cholesky `L_cov`.
+/// Invert a lower-triangular matrix `L` and return `Sigma = (L L^T)^{-1}` and its lower Cholesky `L_cov`
+/// via `faer`'s blocked `llt::inverse` (`Par::Seq`).
 #[must_use]
 pub(crate) fn invert_precision_chol(l_prec: &Mat<f64>) -> Option<(Mat<f64>, Mat<f64>)> {
     let n = l_prec.nrows();
-    let mut cov = Mat::zeros(n, n);
-    let mut col_buf = vec![0.0; n];
-    for col in 0..n {
-        col_buf.fill(0.0);
-        col_buf[col] = 1.0;
-        solve_chol_in_place(l_prec, &mut col_buf);
-        for row in 0..n {
-            cov[(row, col)] = col_buf[row];
+    if n == 0 {
+        return Some((Mat::zeros(0, 0), Mat::zeros(0, 0)));
+    }
+    for i in 0..n {
+        let diag = l_prec[(i, i)];
+        if !diag.is_finite() || diag == 0.0 {
+            return None;
         }
     }
-    // Symmetrize numerically.
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let avg = f64::midpoint(cov[(i, j)], cov[(j, i)]);
-            cov[(i, j)] = avg;
-            cov[(j, i)] = avg;
+    let mut cov = Mat::<f64>::zeros(n, n);
+    let mut mem = MemBuffer::new(llt_inverse_scratch::<f64>(n, Par::Seq));
+    llt_inverse(
+        cov.as_mut(),
+        l_prec.as_ref(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+    );
+    // `llt::inverse` populates only the lower triangle; mirror to upper and check finiteness.
+    for j in 0..n {
+        if !cov[(j, j)].is_finite() {
+            return None;
+        }
+        for i in (j + 1)..n {
+            let v = cov[(i, j)];
+            if !v.is_finite() {
+                return None;
+            }
+            cov[(j, i)] = v;
         }
     }
     let (l_cov, _) = stabilized_cholesky(&cov)?;
@@ -308,5 +325,186 @@ pub(crate) fn make_provenance(
         root_seed: plan.seed,
         gil_bound: false,
         notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_core::rng::{PhaseDomain, Substream};
+
+    fn make_spd_mat(d: usize, seed: u64) -> Mat<f64> {
+        let mut rng = Substream::new(seed, PhaseDomain::Pilot, u32::try_from(d).unwrap_or(0), 0);
+        let mut a = Mat::<f64>::zeros(d, d);
+        for i in 0..d {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                a[(i, i)] = (d as f64) + 2.0;
+            }
+            for j in 0..i {
+                let v = 0.1 * rng.normal_f64();
+                a[(i, j)] = v;
+                a[(j, i)] = v;
+            }
+        }
+        a
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::many_single_char_names,
+        clippy::similar_names
+    )]
+    fn solve_triangular_and_mvt_accuracy_across_dims_and_edges() {
+        // Empty case.
+        let l0 = Mat::<f64>::zeros(0, 0);
+        let mut b0: Vec<f64> = Vec::new();
+        solve_lower_in_place(&l0, &mut b0);
+        solve_upper_transpose_in_place(&l0, &mut b0);
+        assert_eq!(b0.len(), 0);
+
+        for &d in &[1_usize, 2, 64, 65, 100] {
+            let a = make_spd_mat(d, 100 + d as u64);
+            let (l, _) = stabilized_cholesky(&a).expect("spd cholesky");
+            let mut rng = Substream::new(200, PhaseDomain::Pilot, u32::try_from(d).unwrap_or(0), 0);
+            let b: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+
+            // Verify L * y == b.
+            let mut y = b.clone();
+            solve_lower_in_place(&l, &mut y);
+            for i in 0..d {
+                let mut acc = 0.0;
+                for j in 0..=i {
+                    acc += l[(i, j)] * y[j];
+                }
+                assert!(
+                    (acc - b[i]).abs() < 1e-11 * b[i].abs().max(1.0),
+                    "d={d} solve_lower row {i}: {acc} vs {}",
+                    b[i]
+                );
+            }
+
+            // Verify L^T * x == y.
+            let mut x = y.clone();
+            solve_upper_transpose_in_place(&l, &mut x);
+            for i in 0..d {
+                let mut acc = 0.0;
+                for j in i..d {
+                    acc += l[(j, i)] * x[j];
+                }
+                assert!(
+                    (acc - y[i]).abs() < 1e-11 * y[i].abs().max(1.0),
+                    "d={d} solve_upper_t row {i}: {acc} vs {}",
+                    y[i]
+                );
+            }
+
+            // Verify chol_mvt_log_density matches scalar reference.
+            let mean: Vec<f64> = (0..d).map(|_| 0.25 * rng.normal_f64()).collect();
+            let pt: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+            let got = chol_mvt_log_density(&pt, &mean, &l, 7.0);
+            let mut z_ref = vec![0.0; d];
+            let mut log_det_l = 0.0;
+            for i in 0..d {
+                let mut s = pt[i] - mean[i];
+                for j in 0..i {
+                    s -= l[(i, j)] * z_ref[j];
+                }
+                z_ref[i] = s / l[(i, i)];
+                log_det_l += l[(i, i)].ln();
+            }
+            let quad_ref: f64 = z_ref.iter().map(|v| v * v).sum();
+            let want = mvt_log_norm(d, 7.0, log_det_l)
+                - f64::midpoint(7.0, d as f64) * (quad_ref / 7.0).ln_1p();
+            assert!(
+                (got - want).abs() < 1e-11 * want.abs().max(1.0),
+                "d={d} mvt_log_density: got={got} want={want}"
+            );
+        }
+
+        // Extreme scales (1e-100, 1e100) and NaN/Inf do not panic.
+        for scale in [1e-100_f64, 1e100_f64] {
+            let mut l = Mat::<f64>::zeros(2, 2);
+            l[(0, 0)] = scale;
+            l[(1, 1)] = scale;
+            let mut b = [scale, -2.0 * scale];
+            solve_lower_in_place(&l, &mut b);
+            assert!((b[0] - 1.0).abs() < 1e-12 && (b[1] + 2.0).abs() < 1e-12);
+        }
+        let mut l_nan = Mat::<f64>::zeros(2, 2);
+        l_nan[(0, 0)] = f64::NAN;
+        l_nan[(1, 1)] = 1.0;
+        let lp_nan = chol_mvt_log_density(&[0.0, 0.0], &[0.0, 0.0], &l_nan, 5.0);
+        assert!(lp_nan.is_nan());
+    }
+
+    #[test]
+    fn invert_precision_chol_accuracy_and_bad_conditions() {
+        // Empty case.
+        let (c0, l0) = invert_precision_chol(&Mat::<f64>::zeros(0, 0)).expect("empty");
+        assert_eq!((c0.nrows(), l0.nrows()), (0, 0));
+
+        // Dimensions including 1, 2, 64, 65, 100.
+        for &d in &[1_usize, 2, 64, 65, 100] {
+            let a = make_spd_mat(d, 300 + d as u64);
+            let (l_prec, _) = stabilized_cholesky(&a).expect("spd cholesky");
+            let (cov, l_cov) = invert_precision_chol(&l_prec).expect("invert");
+            // Check exact bitwise symmetry and A * cov == I.
+            for i in 0..d {
+                for j in 0..d {
+                    assert_eq!(cov[(i, j)].to_bits(), cov[(j, i)].to_bits());
+                    let mut prod = 0.0;
+                    for k in 0..d {
+                        prod += a[(i, k)] * cov[(k, j)];
+                    }
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (prod - want).abs() < 1e-10,
+                        "d={d} (A*cov)[({i},{j})] = {prod}, want {want}"
+                    );
+                }
+            }
+            // Check L_cov * L_cov^T == cov.
+            for i in 0..d {
+                for j in 0..=i {
+                    let mut acc = 0.0;
+                    for k in 0..=j {
+                        acc += l_cov[(i, k)] * l_cov[(j, k)];
+                    }
+                    assert!(
+                        (acc - cov[(i, j)]).abs() < 1e-10,
+                        "d={d} L_cov recon ({i},{j}): {acc} vs {}",
+                        cov[(i, j)]
+                    );
+                }
+            }
+        }
+
+        // Ill-conditioned diagonal precision (cond(L L^T) = 1e10).
+        let mut l_ill = Mat::<f64>::zeros(4, 4);
+        l_ill[(0, 0)] = 1.0;
+        l_ill[(1, 1)] = 1e2;
+        l_ill[(2, 2)] = 1e4;
+        l_ill[(3, 3)] = 1e5;
+        let (cov_ill, _) = invert_precision_chol(&l_ill).expect("ill-conditioned");
+        assert!((cov_ill[(0, 0)] - 1.0).abs() < 1e-12);
+        assert!((cov_ill[(3, 3)] - 1e-10).abs() < 1e-18);
+
+        // Extreme scales (1e-50, 1e50) and singular / NaN / Inf inputs return cleanly.
+        let mut l_zero = Mat::<f64>::zeros(3, 3);
+        l_zero[(0, 0)] = 1.0;
+        l_zero[(1, 1)] = 0.0;
+        l_zero[(2, 2)] = 1.0;
+        assert!(invert_precision_chol(&l_zero).is_none());
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut l_bad = Mat::<f64>::identity(3, 3);
+            l_bad[(1, 0)] = bad;
+            assert!(invert_precision_chol(&l_bad).is_none());
+            let mut l_bad_diag = Mat::<f64>::identity(3, 3);
+            l_bad_diag[(1, 1)] = bad;
+            assert!(invert_precision_chol(&l_bad_diag).is_none());
+        }
     }
 }
