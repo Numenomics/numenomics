@@ -34,6 +34,7 @@
 mod array_map;
 pub mod compiled_density;
 pub mod error;
+mod funnel_map;
 pub mod graph;
 pub mod interval;
 pub mod linalg;
@@ -50,6 +51,7 @@ pub mod wiener;
 
 pub use compiled_density::{CompiledDensity, CompiledDensityStats, DensityScratch};
 pub use error::{IrError, IrResult};
+pub use funnel_map::{FunnelMap, FunnelMapScratch};
 pub use graph::{FactorGraph, FactorKind, Plate};
 pub use interval::{Interval, RayTaylor1, TaylorJet2};
 pub use model_graph::{
