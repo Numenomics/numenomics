@@ -277,17 +277,99 @@ impl ArrayMap {
         }
     }
 
-    pub(crate) fn forward(&self, x: &[f64], out: &mut [f64], work: &mut [f64]) {
-        let ok = match self {
-            Self::Cholesky { n } => cholesky_dispatch(*n, x, out, work),
+    /// Operand lengths `(n_a, n_b)` for two-operand array maps that can read and accumulate
+    /// their two inputs through independent [`Index`](crate::program::Index) slices.
+    pub(crate) const fn pair_lens(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::MatMul { r, k, c, .. } => Some((*r * *k, *k * *c)),
+            Self::SolveLower { n } => Some((packed(*n, 0), *n)),
+            Self::Recurrence { n } => Some((2, *n)),
+            _ => None,
+        }
+    }
+
+    /// Which of the two operands of a [`Self::pair_lens`] map receive VJP updates.
+    pub(crate) const fn pair_active(&self) -> [bool; 2] {
+        match self {
+            Self::MatMul { active, .. } => *active,
+            _ => [true, true],
+        }
+    }
+
+    pub(crate) fn forward_pair(&self, a: &[f64], b: &[f64], out: &mut [f64], work: &mut [f64]) {
+        let _ = work;
+        match self {
+            Self::MatMul { r, k, c, .. } => matmul_forward(*r, *k, *c, a, b, out),
             Self::SolveLower { n } => {
-                let (l, b) = x.split_at(packed(*n, 0));
                 for i in 0..*n {
                     let (z, rest) = out.split_at_mut(i);
-                    rest[0] = (b[i] - simd::dot(&l[packed(i, 0)..][..i], z)) / l[packed(i, i)];
+                    rest[0] = (b[i] - simd::dot(&a[packed(i, 0)..][..i], z)) / a[packed(i, i)];
                 }
-                true
             }
+            Self::Recurrence { .. } => {
+                let mut last = a[0];
+                let coef = a[1];
+                for (o, &ai) in out.iter_mut().zip(b) {
+                    last = ai + coef * last;
+                    *o = last;
+                }
+            }
+            _ => unreachable!("forward_pair called on single-operand ArrayMap"),
+        }
+    }
+
+    /// Two-operand VJP corresponding to [`Self::forward_pair`]: adds the vector-Jacobian
+    /// product with `g_out` into `g_a` and `g_b`. `g_out` may be overwritten.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn vjp_pair(
+        &self,
+        a: &[f64],
+        b: &[f64],
+        out: &[f64],
+        work: &mut [f64],
+        g_out: &mut [f64],
+        g_a: &mut [f64],
+        g_b: &mut [f64],
+    ) {
+        match self {
+            Self::MatMul { r, k, c, active } => {
+                matmul_vjp(*r, *k, *c, *active, a, b, work, g_out, g_a, g_b);
+            }
+            Self::SolveLower { n } => {
+                let _ = b;
+                for i in (0..*n).rev() {
+                    let row = packed(i, 0)..packed(i, i);
+                    let g = g_out[i] / a[row.end];
+                    g_b[i] += g;
+                    simd::axpy(&mut g_out[..i], -g, &a[row.clone()]);
+                    simd::axpy(&mut g_a[row.start..=row.end], -g, &out[..=i]);
+                }
+            }
+            Self::Recurrence { n } => {
+                let _ = b;
+                // `g` is the full adjoint of `x_t`, `later` its part from the later values.
+                let (mut later, mut g_coef) = (0.0, 0.0);
+                for t in (0..*n).rev() {
+                    let g = g_out[t] + later;
+                    g_b[t] += g;
+                    g_coef += g * if t == 0 { a[0] } else { out[t - 1] };
+                    later = a[1] * g;
+                }
+                g_a[0] += later;
+                g_a[1] += g_coef;
+            }
+            _ => unreachable!("vjp_pair called on single-operand ArrayMap"),
+        }
+    }
+
+    pub(crate) fn forward(&self, x: &[f64], out: &mut [f64], work: &mut [f64]) {
+        if let Some((na, _)) = self.pair_lens() {
+            let (a, b) = x.split_at(na);
+            self.forward_pair(a, b, out, work);
+            return;
+        }
+        let ok = match self {
+            Self::Cholesky { n } => cholesky_dispatch(*n, x, out, work),
             Self::SolveLowerMulti { n, rhs } => {
                 solve_lower_multi_forward(*n, *rhs, x, out, work);
                 true
@@ -340,21 +422,8 @@ impl ArrayMap {
                 }
                 true
             }
-            Self::MatMul { r, k, c, .. } => {
-                let (a, b) = x.split_at(r * k);
-                matmul_forward(*r, *k, *c, a, b, out);
-                true
-            }
             Self::ConstMatMul { m, c } => {
                 matmul_forward(m.rows, m.cols, *c, &m.x, x, out);
-                true
-            }
-            Self::Recurrence { .. } => {
-                let mut last = x[0];
-                for (o, a) in out.iter_mut().zip(&x[2..]) {
-                    last = a + x[1] * last;
-                    *o = last;
-                }
                 true
             }
             Self::LogSumExpRows { rows, cols } => {
@@ -370,6 +439,9 @@ impl ArrayMap {
                 true
             }
             Self::Rk45(ode) => ode.solve(x, out, work),
+            Self::SolveLower { .. } | Self::MatMul { .. } | Self::Recurrence { .. } => {
+                unreachable!("handled by pair_lens above")
+            }
         };
         if !ok {
             out.fill(f64::NAN);
@@ -386,19 +458,14 @@ impl ArrayMap {
         g_out: &mut [f64],
         g_in: &mut [f64],
     ) {
+        if let Some((na, _)) = self.pair_lens() {
+            let (a, b) = x.split_at(na);
+            let (g_a, g_b) = g_in.split_at_mut(na);
+            self.vjp_pair(a, b, out, work, g_out, g_a, g_b);
+            return;
+        }
         match self {
             Self::Cholesky { n } => cholesky_vjp_dispatch(*n, out, work, g_out, g_in),
-            Self::SolveLower { n } => {
-                let l = &x[..packed(*n, 0)];
-                let (g_l, g_b) = g_in.split_at_mut(l.len());
-                for i in (0..*n).rev() {
-                    let row = packed(i, 0)..packed(i, i);
-                    let g = g_out[i] / l[row.end];
-                    g_b[i] += g;
-                    simd::axpy(&mut g_out[..i], -g, &l[row.clone()]);
-                    simd::axpy(&mut g_l[row.start..=row.end], -g, &out[..=i]);
-                }
-            }
             Self::SolveLowerMulti { n, rhs } => {
                 solve_lower_multi_vjp(*n, *rhs, x, out, work, g_out, g_in);
             }
@@ -461,31 +528,16 @@ impl ArrayMap {
                     }
                 }
             }
-            Self::MatMul { r, k, c, active } => {
-                let (r, k, c) = (*r, *k, *c);
-                let (a, b) = x.split_at(r * k);
-                let (g_a, g_b) = g_in.split_at_mut(r * k);
-                matmul_vjp(r, k, c, *active, a, b, work, g_out, g_a, g_b);
-            }
             Self::ConstMatMul { m, c } => const_matmul_vjp(m, *c, g_out, g_in),
-            Self::Recurrence { n } => {
-                // `g` is the full adjoint of `x_t`, `later` its part from the later values.
-                let (mut later, mut g_b) = (0.0, 0.0);
-                for t in (0..*n).rev() {
-                    let g = g_out[t] + later;
-                    g_in[t + 2] += g;
-                    g_b += g * if t == 0 { x[0] } else { out[t - 1] };
-                    later = x[1] * g;
-                }
-                g_in[0] += later;
-                g_in[1] += g_b;
-            }
             Self::LogSumExpRows { rows, cols } => {
                 log_sum_exp_rows_vjp(*rows, *cols, work, g_out, g_in);
             }
             Self::SparseRows(rows) => rows.vjp(g_out, g_in),
             Self::Hmm(chains) => chains.vjp(x, work, g_out, g_in),
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
+            Self::SolveLower { .. } | Self::MatMul { .. } | Self::Recurrence { .. } => {
+                unreachable!("handled by pair_lens above")
+            }
         }
     }
 }
