@@ -42,7 +42,7 @@ use numenomics_engine::cascade::v05::{
 use numenomics_engine::cascade::{Trace, TraceSink, V06RunConfig, run_cascade_v06_with_model};
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
 use numenomics_engine::ir::ModelGraph;
-use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle, NonThreadedPolicy};
+use numenomics_engine::stan::{BridgeStanConfig, BridgeStanOracle};
 use numenomics_engine::vnext::target::{SyncHvpOracleTarget, Target};
 #[cfg(unix)]
 use numenomics_vnext::{HardwareProfile, ModelInput, UserContract, infer as infer_vnext};
@@ -1594,7 +1594,21 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // Use seed for both construction and gq base deterministically.
     bs_cfg = bs_cfg.with_model_construction_seed(seed as u32);
     bs_cfg = bs_cfg.with_gq_seed(seed as u32);
-    bs_cfg = bs_cfg.with_non_threaded_policy(NonThreadedPolicy::ProcessGlobalLock);
+    // Prefer WorkerProcessPool (with SHM SPSC fast path) when running multiple chains and
+    // `numenomics-stan-worker` is available; fall back cleanly to ProcessGlobalLock otherwise.
+    let effective_parallel_chains = if matches!(args.threads, Some(1)) {
+        1
+    } else {
+        n_chains
+    };
+    let search_dirs: Vec<PathBuf> = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        .into_iter()
+        .collect();
+    let policy =
+        BridgeStanOracle::recommended_non_threaded_policy(effective_parallel_chains, search_dirs);
+    bs_cfg = bs_cfg.with_non_threaded_policy(policy);
 
     let oracle = BridgeStanOracle::open(bs_cfg).map_err(|e| io::Error::other(e.to_string()))?;
     let desc = oracle.descriptor();

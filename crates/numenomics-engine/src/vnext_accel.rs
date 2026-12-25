@@ -10,18 +10,22 @@
 //!   [`numenomics_vnext::target::SyncOracleTarget`].
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use numenomics_core::oracle::{DensityEvaluator, LocalOracle, SyncOracle};
+use numenomics_core::oracle::{LocalOracle, OracleError, SyncOracle};
 use numenomics_gpu::vnext_soa::{
     CheesHmcSoaConfig, ForcePrecisionMode, SoaParticleBuffer, SoaTarget,
     run_persistent_chees_hmc_soa,
 };
 use numenomics_ir::stan_mir::{LiftLevel, lift_stan_mir};
-use numenomics_stan::{BridgeStanConfig, BridgeStanError, BridgeStanOracle, StanDomainAdapter};
+use numenomics_stan::{
+    BatchGqSeeds, BridgeStanConfig, BridgeStanError, BridgeStanEvaluator, BridgeStanOracle,
+    StanDomainAdapter,
+};
 use numenomics_vnext::target::SyncOracleTarget;
 use numenomics_vnext::{ModelInput, SoaBackend, SoaCheesOutput, Target, VNextError};
+use rayon::prelude::*;
 
 /// Bridges any `&dyn numenomics_vnext::Target` into [`SoaTarget`].
 struct TargetSoaAdapter<'a> {
@@ -176,6 +180,7 @@ impl SoaBackend for EngineSoaBackend {
 pub struct StanVNextSession {
     oracle: Arc<StanDomainAdapter<BridgeStanOracle>>,
     raw_oracle: Arc<BridgeStanOracle>,
+    constrain_worker: Mutex<Option<BridgeStanEvaluator>>,
     unc_dim: usize,
     constrained_dim: usize,
     param_names: Vec<String>,
@@ -203,18 +208,13 @@ impl StanVNextSession {
         if let Some(data) = data_json {
             cfg = cfg.with_data_json(data);
         }
-        let raw_oracle = Arc::new(BridgeStanOracle::open(cfg)?);
-        let unc_dim = raw_oracle.descriptor().dim;
-        let constrained_dim = raw_oracle.constrained_dim();
-        let param_names = raw_oracle.descriptor().param_names.clone();
+        // Open the BridgeStan oracle exactly once (avoiding 3x .so hashing & probe-worker spawns).
+        let base_oracle = BridgeStanOracle::open(cfg)?;
+        let unc_dim = base_oracle.descriptor().dim;
+        let constrained_dim = base_oracle.constrained_dim();
+        let param_names = base_oracle.descriptor().param_names.clone();
 
-        let mut cfg2 = BridgeStanConfig::new(library_path.as_ref())
-            .with_model_construction_seed(seed)
-            .with_gq_seed(seed.wrapping_add(1));
-        if let Some(data) = data_json {
-            cfg2 = cfg2.with_data_json(data);
-        }
-        let oracle = Arc::new(StanDomainAdapter::new(BridgeStanOracle::open(cfg2)?));
+        let oracle = Arc::new(StanDomainAdapter::new(base_oracle.clone()));
 
         let mut mir_level = None;
         let mut model_input = None;
@@ -233,19 +233,16 @@ impl StanVNextSession {
         let model_input = if let Some(mi) = model_input {
             mi
         } else {
-            let mut cfg3 = BridgeStanConfig::new(library_path.as_ref())
-                .with_model_construction_seed(seed)
-                .with_gq_seed(seed.wrapping_add(1));
-            if let Some(data) = data_json {
-                cfg3 = cfg3.with_data_json(data);
-            }
-            let o3 = BridgeStanOracle::open(cfg3)?;
-            ModelInput::Opaque(Arc::new(SyncOracleTarget::new(StanDomainAdapter::new(o3))))
+            ModelInput::Opaque(Arc::new(SyncOracleTarget::new(StanDomainAdapter::new(
+                base_oracle.clone(),
+            ))))
         };
+        let raw_oracle = Arc::new(base_oracle);
 
         Ok(Self {
             oracle,
             raw_oracle,
+            constrain_worker: Mutex::new(None),
             unc_dim,
             constrained_dim,
             param_names,
@@ -293,16 +290,124 @@ impl StanVNextSession {
     /// Transform unconstrained draws `[n_draws][unc_dim]` to constrained Stan parameters
     /// `[n_draws][constrained_dim]` via `BridgeStan::constrain(include_tp=false, include_gq=false)`.
     ///
+    /// - When backed by a `STAN_THREADS=true` library: constrains in parallel across Rayon
+    ///   threads using the lock-free `BridgeStanModel::param_constrain` fast path.
+    /// - When backed by `WorkerProcessPool`: packs draws into a single `REQ_CONSTRAIN_BATCH`
+    ///   IPC round-trip (eliminating per-draw pipe overhead).
+    ///
     /// # Errors
     /// Returns [`VNextError::Oracle`] if `BridgeStan` evaluation fails.
     pub fn constrain_draws(&self, draws_unc: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, VNextError> {
-        let mut ev = self.raw_oracle.spawn_worker_evaluator()?;
-        let mut out = Vec::with_capacity(draws_unc.len());
+        let n_draws = draws_unc.len();
+        if n_draws == 0 {
+            return Ok(Vec::new());
+        }
+
+        let unc_dim = self.unc_dim;
+        let cdim = self.constrained_dim;
+
+        if let Some(model) = self.raw_oracle.in_process_model() {
+            if self.raw_oracle.build_flags().stan_threads && n_draws >= 128 {
+                let n_threads = rayon::current_num_threads().max(1);
+                let chunk_size = n_draws.div_ceil(n_threads).clamp(64, 512);
+                let chunks: Result<Vec<Vec<Vec<f64>>>, OracleError> = draws_unc
+                    .par_chunks(chunk_size)
+                    .map(|chunk| {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for draw in chunk {
+                            if draw.len() != unc_dim {
+                                return Err(OracleError::DimensionMismatch {
+                                    expected: unc_dim,
+                                    actual: draw.len(),
+                                });
+                            }
+                            let mut constrained = vec![0.0_f64; cdim];
+                            model
+                                .param_constrain(draw, false, false, None, &mut constrained)
+                                .map_err(map_bs_error)?;
+                            local.push(constrained);
+                        }
+                        Ok(local)
+                    })
+                    .collect();
+                let chunks = chunks?;
+                let mut out = Vec::with_capacity(n_draws);
+                for mut chunk in chunks {
+                    out.append(&mut chunk);
+                }
+                return Ok(out);
+            }
+
+            let mut out = Vec::with_capacity(n_draws);
+            for draw in draws_unc {
+                if draw.len() != unc_dim {
+                    return Err(OracleError::DimensionMismatch {
+                        expected: unc_dim,
+                        actual: draw.len(),
+                    }
+                    .into());
+                }
+                let mut constrained = vec![0.0_f64; cdim];
+                model
+                    .param_constrain(draw, false, false, None, &mut constrained)
+                    .map_err(map_bs_error)?;
+                out.push(constrained);
+            }
+            return Ok(out);
+        }
+
+        // WorkerProcessPool path: pack unconstrained draws and dispatch via REQ_CONSTRAIN_BATCH
+        // reusing a warm cached worker evaluator when available.
+        let mut flat_in = Vec::with_capacity(n_draws.saturating_mul(unc_dim));
         for draw in draws_unc {
-            let mut constrained = vec![0.0_f64; self.constrained_dim];
-            ev.constrain(draw, false, false, None, &mut constrained)?;
-            out.push(constrained);
+            if draw.len() != unc_dim {
+                return Err(OracleError::DimensionMismatch {
+                    expected: unc_dim,
+                    actual: draw.len(),
+                }
+                .into());
+            }
+            flat_in.extend_from_slice(draw);
+        }
+        let mut flat_out = vec![0.0_f64; n_draws.saturating_mul(cdim)];
+        let mut ev = match self
+            .constrain_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            Some(existing) => existing,
+            None => self.raw_oracle.spawn_worker_evaluator()?,
+        };
+        ev.constrain_batch(
+            &flat_in,
+            n_draws,
+            false,
+            false,
+            false,
+            BatchGqSeeds::None,
+            &mut flat_out,
+            None,
+        )?;
+        // Return healthy worker to cache so subsequent calls pay zero fork/exec overhead.
+        *self
+            .constrain_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ev);
+        let mut out = Vec::with_capacity(n_draws);
+        for chunk in flat_out.chunks_exact(cdim) {
+            out.push(chunk.to_vec());
         }
         Ok(out)
+    }
+}
+
+fn map_bs_error(err: BridgeStanError) -> OracleError {
+    match err {
+        BridgeStanError::EvaluationFailed(message) => OracleError::DomainError { message },
+        BridgeStanError::InvalidDimension(message) => OracleError::BackendFailure { message },
+        other => OracleError::BackendFailure {
+            message: other.to_string(),
+        },
     }
 }

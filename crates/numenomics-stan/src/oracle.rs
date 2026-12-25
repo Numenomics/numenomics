@@ -11,8 +11,8 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use numenomics_core::oracle::{
     BatchLogDensityEvaluator, CapabilitySet, CoordinateSpace, DensityEvaluator, DensityOracle,
@@ -29,7 +29,7 @@ use crate::abi::{
 };
 use crate::sha256::sha256_file_hex;
 use crate::worker::{
-    StanPoolConfig, WORKER_PROTOCOL_VERSION, WorkerClient, WorkerHandshakeRequest,
+    BatchGqSeeds, StanPoolConfig, WORKER_PROTOCOL_VERSION, WorkerClient, WorkerHandshakeRequest,
     compute_data_json_sha256, compute_param_names_hash, discover_worker_binary,
 };
 
@@ -180,6 +180,7 @@ impl BridgeStanConfig {
 }
 
 /// Active execution backend selected for a [`BridgeStanOracle`].
+#[derive(Clone)]
 enum OracleBackend {
     /// In-process `BridgeStanModel` (`STAN_THREADS=true`, OR opt-in `ProcessGlobalLock`).
     InProcess { model: Arc<BridgeStanModel> },
@@ -187,6 +188,8 @@ enum OracleBackend {
     WorkerPool {
         worker_binary: PathBuf,
         handshake: WorkerHandshakeRequest,
+        /// Already-verified, SHM-attached probe worker kept warm for the first evaluator.
+        idle_probe: Arc<Mutex<Option<WorkerClient>>>,
     },
 }
 
@@ -220,6 +223,7 @@ impl ConstrainedParamNames {
 }
 
 /// `BridgeStan` 2.9+ Oracle implementing [`LocalOracle`], [`DensityOracle`], and [`SyncOracle`].
+#[derive(Clone)]
 pub struct BridgeStanOracle {
     backend: OracleBackend,
     descriptor: OracleDescriptor,
@@ -229,9 +233,9 @@ pub struct BridgeStanOracle {
     jacobian: bool,
     model_construction_seed: u32,
     base_gq_seed: u32,
-    next_worker_id: AtomicU32,
+    next_worker_id: Arc<AtomicU32>,
     constrained_dim: usize,
-    constrained_names: ConstrainedParamNames,
+    constrained_names: Arc<ConstrainedParamNames>,
     attestation: Option<ConstantAttestation>,
 }
 
@@ -319,8 +323,9 @@ impl BridgeStanOracle {
                         jacobian: config.jacobian,
                     };
 
-                    // Verify handshake eagerly at open time so broken workers fail fast.
-                    let _probe_worker =
+                    // Verify handshake eagerly at open time so broken workers fail fast,
+                    // and keep the verified worker warm for the first evaluator.
+                    let probe_worker =
                         WorkerClient::spawn(worker_binary.clone(), handshake.clone())
                             .map_err(|e| BridgeStanError::Worker(e.to_string()))?;
 
@@ -328,6 +333,7 @@ impl BridgeStanOracle {
                         OracleBackend::WorkerPool {
                             worker_binary,
                             handshake,
+                            idle_probe: Arc::new(Mutex::new(Some(probe_worker))),
                         },
                         ExecutionAffinity::ConcurrentWorkers,
                     )
@@ -373,11 +379,48 @@ impl BridgeStanOracle {
             jacobian: config.jacobian,
             model_construction_seed: config.model_construction_seed,
             base_gq_seed: config.gq_seed,
-            next_worker_id: AtomicU32::new(0),
+            next_worker_id: Arc::new(AtomicU32::new(0)),
             constrained_dim,
-            constrained_names,
+            constrained_names: Arc::new(constrained_names),
             attestation: config.normalization_attestation,
         })
+    }
+
+    /// Choose the best available [`NonThreadedPolicy`] for a multi-chain run.
+    ///
+    /// - When `n_chains <= 1`: returns [`NonThreadedPolicy::ProcessGlobalLock`] (zero lock
+    ///   contention and zero IPC overhead).
+    /// - When `n_chains > 1` and `numenomics-stan-worker` is discoverable via `NUMENOMICS_STAN_WORKER`,
+    ///   `search_dirs`, or `PATH`: returns [`NonThreadedPolicy::WorkerProcessPool`] (unlocking
+    ///   full multi-core parallelism over the SHM SPSC fast path).
+    /// - Otherwise: falls back gracefully to [`NonThreadedPolicy::ProcessGlobalLock`].
+    #[must_use]
+    pub fn recommended_non_threaded_policy(
+        n_chains: usize,
+        search_dirs: Vec<PathBuf>,
+    ) -> NonThreadedPolicy {
+        if n_chains <= 1 {
+            return NonThreadedPolicy::ProcessGlobalLock;
+        }
+        let pool_cfg = StanPoolConfig {
+            worker_binary: None,
+            search_dirs,
+        };
+        if discover_worker_binary(&pool_cfg).is_ok() {
+            NonThreadedPolicy::WorkerProcessPool(pool_cfg)
+        } else {
+            NonThreadedPolicy::ProcessGlobalLock
+        }
+    }
+
+    /// Return the in-process [`BridgeStanModel`] handle when backed in-process (`STAN_THREADS=true`
+    /// or `ProcessGlobalLock`), or `None` when backed by `WorkerProcessPool`.
+    #[must_use]
+    pub const fn in_process_model(&self) -> Option<&Arc<BridgeStanModel>> {
+        match &self.backend {
+            OracleBackend::InProcess { model } => Some(model),
+            OracleBackend::WorkerPool { .. } => None,
+        }
     }
 
     /// Convenience helper opening a library with default configuration.
@@ -457,9 +500,17 @@ impl BridgeStanOracle {
             OracleBackend::WorkerPool {
                 worker_binary,
                 handshake,
+                idle_probe,
             } => {
-                let client = WorkerClient::spawn(worker_binary.clone(), handshake.clone())
-                    .map_err(OracleError::from)?;
+                let cached = idle_probe
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let client = match cached {
+                    Some(c) => c,
+                    None => WorkerClient::spawn(worker_binary.clone(), handshake.clone())
+                        .map_err(OracleError::from)?,
+                };
                 EvaluatorBackend::Worker(Box::new(client))
             }
         };
@@ -540,6 +591,162 @@ impl BridgeStanEvaluator {
         match &self.inner {
             EvaluatorBackend::InProcess { .. } => None,
             EvaluatorBackend::Worker(client) => Some(client.pid()),
+        }
+    }
+
+    /// Return `Some(true)` if this evaluator is using the Unix SHM fast path,
+    /// `Some(false)` if using worker binary pipes, or `None` if in-process.
+    #[must_use]
+    pub fn worker_shm_active(&self) -> Option<bool> {
+        match &self.inner {
+            EvaluatorBackend::InProcess { .. } => None,
+            EvaluatorBackend::Worker(client) => Some(client.shm_active()),
+        }
+    }
+
+    /// Return `Some(true)` if the backing worker is currently parked on its SHM wake pipe.
+    #[must_use]
+    pub fn worker_shm_sleeping(&self) -> Option<bool> {
+        match &self.inner {
+            EvaluatorBackend::InProcess { .. } => None,
+            EvaluatorBackend::Worker(client) => Some(client.shm_worker_sleeping()),
+        }
+    }
+
+    /// Batched `bs_param_constrain` over `n_draws` packed unconstrained draws (`[n_draws * dim]`),
+    /// optionally fusing `log_density` evaluation and deterministic `gq_seed`s in a single
+    /// `REQ_CONSTRAIN_BATCH` worker round-trip.
+    ///
+    /// # Errors
+    /// Returns [`OracleError`] on dimension mismatch, invalid `gq_seeds`, or evaluation failure.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
+    pub fn constrain_batch(
+        &mut self,
+        theta_unc_flat: &[f64],
+        n_draws: usize,
+        include_tp: bool,
+        include_gq: bool,
+        include_lp: bool,
+        gq_seeds: BatchGqSeeds<'_>,
+        out_flat: &mut [f64],
+        mut lps_out: Option<&mut [EvalOutcome<f64>]>,
+    ) -> Result<(), OracleError> {
+        let expected_in =
+            n_draws
+                .checked_mul(self.dim)
+                .ok_or_else(|| OracleError::BackendFailure {
+                    message: "n_draws * dim overflow".to_owned(),
+                })?;
+        check_len(theta_unc_flat.len(), expected_in)?;
+        if include_lp {
+            let lps = lps_out
+                .as_deref()
+                .ok_or_else(|| OracleError::BackendFailure {
+                    message: "include_lp == true requires lps_out slice".to_owned(),
+                })?;
+            check_len(lps.len(), n_draws)?;
+        }
+
+        match &mut self.inner {
+            EvaluatorBackend::InProcess {
+                model,
+                propto,
+                jacobian,
+                ..
+            } => {
+                let out_dim = model.param_num_cached(include_tp, include_gq);
+                let expected_out =
+                    n_draws
+                        .checked_mul(out_dim)
+                        .ok_or_else(|| OracleError::BackendFailure {
+                            message: "n_draws * out_dim overflow".to_owned(),
+                        })?;
+                check_len(out_flat.len(), expected_out)?;
+
+                let mut stream_rng = match (include_gq, gq_seeds) {
+                    (false, BatchGqSeeds::None) => None,
+                    (true, BatchGqSeeds::Stream(seed)) => {
+                        Some(model.new_rng(seed).map_err(map_bs_error)?)
+                    }
+                    (true, BatchGqSeeds::PerDraw(seeds)) => {
+                        check_len(seeds.len(), n_draws)?;
+                        None
+                    }
+                    (false, _) => {
+                        return Err(OracleError::BackendFailure {
+                            message: "gq_seeds provided while include_gq == false".to_owned(),
+                        });
+                    }
+                    (true, BatchGqSeeds::None) => {
+                        return Err(OracleError::BackendFailure {
+                            message: "include_gq == true requires gq_seeds".to_owned(),
+                        });
+                    }
+                };
+
+                for i in 0..n_draws {
+                    let in_slice = &theta_unc_flat[i * self.dim..(i + 1) * self.dim];
+                    let out_slice = &mut out_flat[i * out_dim..(i + 1) * out_dim];
+                    if let BatchGqSeeds::PerDraw(seeds) = gq_seeds {
+                        let mut one_shot = model.new_rng(seeds[i]).map_err(map_bs_error)?;
+                        model
+                            .param_constrain(
+                                in_slice,
+                                include_tp,
+                                true,
+                                Some(&mut one_shot),
+                                out_slice,
+                            )
+                            .map_err(map_bs_error)?;
+                    } else {
+                        model
+                            .param_constrain(
+                                in_slice,
+                                include_tp,
+                                include_gq,
+                                stream_rng.as_mut(),
+                                out_slice,
+                            )
+                            .map_err(map_bs_error)?;
+                    }
+                    if include_lp {
+                        let lp = model
+                            .log_density(in_slice, *propto, *jacobian)
+                            .map_err(map_bs_error)?;
+                        if let Some(lps) = lps_out.as_deref_mut() {
+                            lps[i] = classify_lp_oracle(lp)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            EvaluatorBackend::Worker(client) => {
+                let resp = client
+                    .constrain_batch(
+                        theta_unc_flat,
+                        n_draws,
+                        include_tp,
+                        include_gq,
+                        include_lp,
+                        gq_seeds,
+                    )
+                    .map_err(OracleError::from)?;
+                check_len(out_flat.len(), resp.constrained_flat.len())?;
+                out_flat.copy_from_slice(&resp.constrained_flat);
+                if let Some(wire_lps) = resp.log_densities
+                    && let Some(lps) = lps_out
+                {
+                    check_len(lps.len(), wire_lps.len())?;
+                    for (dst, src) in lps.iter_mut().zip(wire_lps) {
+                        *dst = src.into_oracle_result()?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -668,17 +875,9 @@ impl DensityEvaluator for BridgeStanEvaluator {
                 } else {
                     None
                 };
-                let vals = client
-                    .constrain(theta_unc, include_tp, include_gq, gq_seed)
-                    .map_err(OracleError::from)?;
-                if vals.len() != out.len() {
-                    return Err(OracleError::DimensionMismatch {
-                        expected: out.len(),
-                        actual: vals.len(),
-                    });
-                }
-                out.copy_from_slice(&vals);
-                Ok(())
+                client
+                    .constrain_into(theta_unc, include_tp, include_gq, gq_seed, out)
+                    .map_err(OracleError::from)
             }
         }
     }
@@ -710,20 +909,10 @@ impl GradEvaluator for BridgeStanEvaluator {
                 }
                 Ok(outcome)
             }
-            EvaluatorBackend::Worker(client) => {
-                let outcome = client
-                    .log_density_grad(theta)
-                    .map_err(OracleError::from)?
-                    .into_oracle_result()?;
-                match outcome {
-                    EvalOutcome::Finite((lp, grad)) => {
-                        check_len(grad.len(), self.dim)?;
-                        grad_out.copy_from_slice(&grad);
-                        Ok(EvalOutcome::Finite(lp))
-                    }
-                    EvalOutcome::OutsideSupport => Ok(EvalOutcome::OutsideSupport),
-                }
-            }
+            EvaluatorBackend::Worker(client) => client
+                .log_density_grad_into(theta, grad_out)
+                .map_err(OracleError::from)?
+                .into_oracle_result(),
         }
     }
 }

@@ -605,6 +605,9 @@ pub struct BridgeStanModel {
     model_name: String,
     unc_dim: usize,
     constrained_dim: usize,
+    /// Cached `bs_param_num(include_tp, include_gq)` indexed by
+    /// `usize::from(include_tp) | (usize::from(include_gq) << 1)`.
+    param_nums: [usize; 4],
     param_unc_names: Vec<String>,
 }
 
@@ -698,11 +701,21 @@ impl BridgeStanModel {
                 BridgeStanError::InvalidDimension(format!("negative bs_param_unc_num: {unc_raw}"))
             })?;
 
-            // SAFETY: `raw_ptr` is a valid `bs_model*`.
-            let con_raw = unsafe { (lib.symbols.bs_param_num)(raw_ptr, false, false) };
-            let constrained_dim = usize::try_from(con_raw).map_err(|_| {
-                BridgeStanError::InvalidDimension(format!("negative bs_param_num: {con_raw}"))
-            })?;
+            let mut param_nums = [0_usize; 4];
+            for include_tp in [false, true] {
+                for include_gq in [false, true] {
+                    let idx = usize::from(include_tp) | (usize::from(include_gq) << 1);
+                    // SAFETY: `raw_ptr` is a valid `bs_model*`.
+                    let raw_n =
+                        unsafe { (lib.symbols.bs_param_num)(raw_ptr, include_tp, include_gq) };
+                    param_nums[idx] = usize::try_from(raw_n).map_err(|_| {
+                        BridgeStanError::InvalidDimension(format!(
+                            "negative bs_param_num({include_tp}, {include_gq}): {raw_n}"
+                        ))
+                    })?;
+                }
+            }
+            let constrained_dim = param_nums[0];
 
             // SAFETY: `raw_ptr` is a valid `bs_model*`.
             let names_ptr = unsafe { (lib.symbols.bs_param_unc_names)(raw_ptr) };
@@ -722,6 +735,7 @@ impl BridgeStanModel {
                 model_name,
                 unc_dim,
                 constrained_dim,
+                param_nums,
                 param_unc_names,
             })
         })();
@@ -777,17 +791,20 @@ impl BridgeStanModel {
         self.constrained_dim
     }
 
+    /// Number of constrained parameters for the given `(include_tp, include_gq)` selection
+    /// (cached at construction time with zero FFI or lock overhead).
+    #[must_use]
+    pub const fn param_num_cached(&self, include_tp: bool, include_gq: bool) -> usize {
+        let idx = (include_tp as usize) | ((include_gq as usize) << 1);
+        self.param_nums[idx]
+    }
+
     /// Number of constrained parameters for the given `(include_tp, include_gq)` selection.
     ///
     /// # Errors
-    /// Returns [`BridgeStanError::InvalidDimension`] if `BridgeStan` returns a negative count.
+    /// Infallible once constructed (values are validated and cached at [`Self::new`]).
     pub fn param_num(&self, include_tp: bool, include_gq: bool) -> Result<usize, BridgeStanError> {
-        let _guard = self.needs_global_lock().then(lock_global_stan_ad);
-        // SAFETY: `self.ptr` is a valid `bs_model*`.
-        let n =
-            unsafe { (self.lib.symbols.bs_param_num)(self.ptr.as_ptr(), include_tp, include_gq) };
-        usize::try_from(n)
-            .map_err(|_| BridgeStanError::InvalidDimension(format!("negative bs_param_num: {n}")))
+        Ok(self.param_num_cached(include_tp, include_gq))
     }
 
     /// Unconstrained parameter names.
