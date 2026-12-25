@@ -582,12 +582,12 @@ fn naive_table_linear_moments(table: &PredictionTable, a: &[f64]) -> (f64, Optio
         if i == 0 {
             let nu = f64::from(table.grid.tail_nu_left);
             let dist = table.grid.tail_lambda_left / (nu - 1.0);
-            let v = (nu > 2.0).then(|| dist * dist * nu / (nu - 2.0));
+            let v = (nu > 2.0).then_some(dist * dist * nu / (nu - 2.0));
             (table.grid.grid_edges[0] - dist, v)
         } else if i == table.grid.grid_edges.len() {
             let nu = f64::from(table.grid.tail_nu_right);
             let dist = table.grid.tail_lambda_right / (nu - 1.0);
-            let v = (nu > 2.0).then(|| dist * dist * nu / (nu - 2.0));
+            let v = (nu > 2.0).then_some(dist * dist * nu / (nu - 2.0));
             (
                 table.grid.grid_edges[table.grid.grid_edges.len() - 1] + dist,
                 v,
