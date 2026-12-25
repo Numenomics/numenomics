@@ -4909,18 +4909,8 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             ((Expr::c(2.0) * e.clone()).softplus() - e - Expr::c(core::f64::consts::LN_2)).exp()
         })),
         "log1m_exp" => Ok(arg(0)?.map(&|e| Expr::c(0.0).log_diff_exp(e))),
-        "fmin" => zip(
-            arg(0)?,
-            arg(1)?,
-            &|a, b| Expr::c(0.5) * (a.clone() + b.clone() - (a - b).apply(UnOp::Abs)),
-            false,
-        ),
-        "fmax" => zip(
-            arg(0)?,
-            arg(1)?,
-            &|a, b| Expr::c(0.5) * (a.clone() + b.clone() + (a - b).apply(UnOp::Abs)),
-            false,
-        ),
+        "fmin" => zip(arg(0)?, arg(1)?, &|a, b| a.fmin(b), false),
+        "fmax" => zip(arg(0)?, arg(1)?, &|a, b| a.fmax(b), false),
         "hypot" => {
             let (a, b) = (arg(0)?, arg(1)?);
             if a.consts().is_ok() && b.consts().is_ok() {

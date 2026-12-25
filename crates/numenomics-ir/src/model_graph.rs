@@ -91,6 +91,8 @@ impl CompiledScalarExpr {
                     BinOp::Div => vals[a as usize] / vals[b as usize],
                     BinOp::LogAddExp => f64::log_add_exp(&vals[a as usize], &vals[b as usize]),
                     BinOp::LogDiffExp => f64::log_diff_exp(&vals[a as usize], &vals[b as usize]),
+                    BinOp::Max => f64::fmax(&vals[a as usize], &vals[b as usize]),
+                    BinOp::Min => f64::fmin(&vals[a as usize], &vals[b as usize]),
                 },
             };
         }
@@ -788,6 +790,8 @@ fn make_bin(op: BinOp, a: Expr, b: Expr) -> Expr {
         BinOp::Div => a / b,
         BinOp::LogAddExp => a.log_add_exp(b),
         BinOp::LogDiffExp => a.log_diff_exp(b),
+        BinOp::Max => a.fmax(b),
+        BinOp::Min => a.fmin(b),
     }
 }
 
@@ -864,6 +868,8 @@ fn simplify_bin_reduced(op: BinOp, sa: Arc<Expr>, sb: Arc<Expr>) -> Arc<Expr> {
                     BinOp::Sub => x - y,
                     BinOp::Mul => x * y,
                     BinOp::Div => x / y,
+                    BinOp::Max => f64::fmax(x, y),
+                    BinOp::Min => f64::fmin(x, y),
                     BinOp::LogAddExp | BinOp::LogDiffExp => unreachable!(),
                 };
                 return Arc::new(Expr::Const(if v == 0.0 { 0.0 } else { v }));

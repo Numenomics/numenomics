@@ -71,6 +71,9 @@ impl Program {
                         let (na, nb) = map.pair_lens().expect("Map2 has pair_lens");
                         read(a, na) + read(b, nb)
                     }
+                    Op::CondBranchBatch { cols, n_lanes, .. } => {
+                        cols.iter().map(|c| read(c, *n_lanes)).sum()
+                    }
                 }
         };
         self.batches.iter().map(batch).sum()
