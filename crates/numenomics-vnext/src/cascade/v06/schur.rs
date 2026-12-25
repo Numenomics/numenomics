@@ -18,7 +18,8 @@ use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
 use numenomics_core::simd;
 use numenomics_ir::{
-    CompiledScalarExpr, ExprBatch, ExprBatchScratch, TapeScratch, WoodburyLinearBlock,
+    CompiledScalarExpr, ExprBatch, ExprBatchScratch, SymbolicSparsePrec, TapeScratch,
+    WoodburyLinearBlock,
 };
 use numenomics_kernels::v06_checkers::{
     v06_cpr_color_conflict, v06_ir_pass_admit_structural, v06_output_contract_allows_rqmc,
@@ -41,6 +42,14 @@ const MAX_SECANT_REL_ROUND_ERR: f64 = 1e-7;
 
 /// Maximum eliminated coefficient dimension `P` accepted by [`WoodburyLinearSpec`].
 pub const MAX_WOODBURY_P_DIM: usize = 256;
+
+/// Maximum hub dimension for block-arrowhead symbolic sparse precision factorization.
+pub const MAX_ARROWHEAD_HUB_DIM: usize = 64;
+
+/// Maximum number of coupling rank-1 factors touching a single leaf coordinate; coordinates
+/// appearing in more factors (e.g. dense regression coefficients across N observations) stay
+/// in the hub block so their factors merge into `O(m^2)` `hub_base_entries`.
+const MAX_LEAF_RANK1_FACTORS: usize = 4;
 
 /// Number of bit-plane `±1` probe vectors for dimension `b`: `ceil(log2(b)).min(8)`.
 const fn bit_plane_probe_count(b: usize) -> usize {
@@ -383,6 +392,12 @@ impl SchurCollapseSpec {
 enum PrecisionFactor {
     Diagonal(Vec<f64>),
     Dense(Vec<f64>),
+    Arrowhead {
+        leaf_scale: Vec<f64>,
+        inv_tilde_d: Vec<f64>,
+        s_chol: Vec<f64>,
+        vals: Vec<f64>,
+    },
 }
 
 /// Conditional Gaussian solution `(w*, H_WW)` at a fixed core state `u`.
@@ -414,6 +429,871 @@ struct SymDiagPrec {
     members: Vec<Vec<usize>>,
 }
 
+/// Reference to either an inlined constant or a dynamic entry in `ExprBatch`.
+#[derive(Clone, Copy)]
+enum ScalarRef {
+    Const(f64),
+    Expr(usize),
+}
+
+impl ScalarRef {
+    #[inline]
+    fn get(self, vals: &[f64]) -> f64 {
+        match self {
+            Self::Const(v) => v,
+            Self::Expr(idx) => vals[idx],
+        }
+    }
+
+    #[inline]
+    fn add_seed(self, seeds: &mut [f64], delta: f64) {
+        if let Self::Expr(idx) = self {
+            seeds[idx] += delta;
+        }
+    }
+}
+
+/// One rank-1 coupling factor `p * (c * w_leaf + sum_h v_h * w_hub_h)^2` touching a leaf.
+#[derive(Clone)]
+struct LeafCouplingFactor {
+    p: ScalarRef,
+    c: ScalarRef,
+    hub_terms: Vec<(usize, ScalarRef)>,
+}
+
+/// Block-arrowhead symbolic sparse precision `H = H_base + sum_f p_f c_f c_f^T` obtained by
+/// partitioning local coordinates `0..b` into an independent set of diagonal leaves `D`
+/// (size `n`) and a compact hub block `A` (size `m <= MAX_ARROWHEAD_HUB_DIM`).
+///
+/// Constants are inlined as [`ScalarRef::Const`] (kept out of `ExprBatch`), pure-hub
+/// constant-coefficient rank-1 terms are merged into `hub_base_entries` (`O(m^2)` regardless
+/// of observation count `N`), and leaf elimination uses Lagrange's identity with sparse
+/// touched-hub loops for zero heap allocations and zero catastrophic cancellation.
+struct SymSparsePrec {
+    exprs: ExprBatch,
+    n_exprs: usize,
+    leaves: Vec<usize>,
+    hubs: Vec<usize>,
+    /// Merged hub-hub entries `(ha, hb, weight, scalar_ref)` with `ha <= hb` contributing
+    /// `weight * scalar_ref.get(vals)` to `A[ha, hb]`.
+    hub_base_entries: Vec<(usize, usize, f64, ScalarRef)>,
+    /// Remaining pure-hub rank-1 factors with dynamic coefficients.
+    hub_rank1: Vec<(ScalarRef, Vec<(usize, ScalarRef)>)>,
+    leaf_solo_base: Vec<Vec<ScalarRef>>,
+    leaf_solo_rank1: Vec<Vec<(ScalarRef, ScalarRef)>>,
+    leaf_coupling: Vec<Vec<LeafCouplingFactor>>,
+    /// Deduplicated sorted hub indices touched by any coupling factor of leaf `l`.
+    leaf_touched_hubs: Vec<Vec<usize>>,
+    /// True iff the hub Schur complement `S` is guaranteed strictly diagonal (zero off-diagonal
+    /// hub-hub entries and every leaf touches at most 1 hub), enabling an `O(m)` zero-Cholesky
+    /// fast path (e.g. `few_group` and `measerr199` 192D `alpha + x_true`).
+    is_s_diagonal: bool,
+}
+
+impl SymSparsePrec {
+    fn build(b: usize, core_dim: usize, sp: SymbolicSparsePrec) -> Option<Self> {
+        if b == 0 || (sp.base_entries.is_empty() && sp.rank1_factors.is_empty()) {
+            return None;
+        }
+        let mut distinct: Vec<CompiledScalarExpr> = Vec::new();
+        let mut intern = |expr: CompiledScalarExpr| -> ScalarRef {
+            if expr.deps.is_empty() {
+                let mut ts = TapeScratch::default();
+                let val = expr.eval_val(&[], &mut ts);
+                if val.is_finite() {
+                    return ScalarRef::Const(val);
+                }
+            }
+            if let Some(pos) = distinct.iter().position(|e| *e == expr) {
+                ScalarRef::Expr(pos)
+            } else {
+                distinct.push(expr);
+                ScalarRef::Expr(distinct.len() - 1)
+            }
+        };
+
+        let mut adj = vec![Vec::<usize>::new(); b];
+        let mut must_be_hub = vec![false; b];
+        let mut raw_base: Vec<(usize, usize, ScalarRef)> =
+            Vec::with_capacity(sp.base_entries.len());
+        for (r, c, expr) in sp.base_entries {
+            if r >= b || c >= b {
+                return None;
+            }
+            let (i, j) = if r <= c { (r, c) } else { (c, r) };
+            let sref = intern(expr);
+            if i != j {
+                adj[i].push(j);
+                adj[j].push(i);
+                must_be_hub[i] = true;
+                must_be_hub[j] = true;
+            }
+            raw_base.push((i, j, sref));
+        }
+
+        let mut raw_rank1: Vec<(ScalarRef, Vec<(usize, ScalarRef)>)> =
+            Vec::with_capacity(sp.rank1_factors.len());
+        let mut coupling_factor_count = vec![0usize; b];
+        for f in sp.rank1_factors {
+            let p_ref = intern(f.weight);
+            let mut terms = Vec::with_capacity(f.terms.len());
+            for (k, c_expr) in f.terms {
+                if k >= b {
+                    return None;
+                }
+                terms.push((k, intern(c_expr)));
+            }
+            if terms.len() >= 2 {
+                for &(k, _) in &terms {
+                    coupling_factor_count[k] += 1;
+                }
+            }
+            for a in 0..terms.len() {
+                for b_idx in (a + 1)..terms.len() {
+                    let i = terms[a].0;
+                    let j = terms[b_idx].0;
+                    if i != j {
+                        adj[i].push(j);
+                        adj[j].push(i);
+                    }
+                }
+            }
+            raw_rank1.push((p_ref, terms));
+        }
+
+        for i in 0..b {
+            if coupling_factor_count[i] > MAX_LEAF_RANK1_FACTORS {
+                must_be_hub[i] = true;
+            }
+        }
+
+        for nbrs in &mut adj {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+        }
+        // Greedy ascending-degree maximal independent set over `!must_be_hub` forms `leaves`.
+        let mut order: Vec<usize> = (0..b).collect();
+        order.sort_by_key(|&v| (adj[v].len(), v));
+        let mut is_leaf = vec![false; b];
+        let mut blocked = must_be_hub;
+        for v in order {
+            if blocked[v] {
+                continue;
+            }
+            is_leaf[v] = true;
+            blocked[v] = true;
+            for &nbr in &adj[v] {
+                blocked[nbr] = true;
+            }
+        }
+        let mut leaves = Vec::new();
+        let mut hubs = Vec::new();
+        let mut local_to_leaf = vec![usize::MAX; b];
+        let mut local_to_hub = vec![usize::MAX; b];
+        for i in 0..b {
+            if is_leaf[i] {
+                local_to_leaf[i] = leaves.len();
+                leaves.push(i);
+            } else {
+                local_to_hub[i] = hubs.len();
+                hubs.push(i);
+            }
+        }
+        if hubs.len() > MAX_ARROWHEAD_HUB_DIM {
+            return None;
+        }
+        let n = leaves.len();
+        // Merge hub-hub terms sharing `(ha, hb, expr_idx)` (or constant `None`) into a single
+        // weighted entry so large-N regression blocks (`pdb_blr`) collapse to `O(m^2)` entries.
+        let mut merged_hub: std::collections::BTreeMap<(usize, usize, Option<usize>), f64> =
+            std::collections::BTreeMap::new();
+        let mut add_hub_term = |ha: usize, hb: usize, w: f64, sref: ScalarRef| {
+            let (r, c) = (ha.min(hb), ha.max(hb));
+            match sref {
+                ScalarRef::Const(v) => {
+                    *merged_hub.entry((r, c, None)).or_default() += w * v;
+                }
+                ScalarRef::Expr(e) => {
+                    *merged_hub.entry((r, c, Some(e))).or_default() += w;
+                }
+            }
+        };
+
+        let mut leaf_solo_base = vec![Vec::new(); n];
+        for (i, j, sref) in raw_base {
+            match (is_leaf[i], is_leaf[j]) {
+                (true, true) => {
+                    if i != j {
+                        return None;
+                    }
+                    leaf_solo_base[local_to_leaf[i]].push(sref);
+                }
+                (false, false) => {
+                    add_hub_term(local_to_hub[i], local_to_hub[j], 1.0, sref);
+                }
+                _ => return None,
+            }
+        }
+
+        let mut hub_rank1 = Vec::new();
+        let mut leaf_solo_rank1 = vec![Vec::new(); n];
+        let mut leaf_coupling = vec![Vec::new(); n];
+        for (p_ref, terms) in raw_rank1 {
+            let mut leaf_term: Option<(usize, ScalarRef)> = None;
+            let mut hub_terms = Vec::new();
+            for (k, c_ref) in terms {
+                if is_leaf[k] {
+                    if leaf_term.is_some() {
+                        return None;
+                    }
+                    leaf_term = Some((local_to_leaf[k], c_ref));
+                } else {
+                    hub_terms.push((local_to_hub[k], c_ref));
+                }
+            }
+            match (leaf_term, hub_terms.is_empty()) {
+                (None, false) => {
+                    if hub_terms
+                        .iter()
+                        .all(|&(_, c)| matches!(c, ScalarRef::Const(_)))
+                    {
+                        for (a, &(ha, ca_ref)) in hub_terms.iter().enumerate() {
+                            let ScalarRef::Const(ca) = ca_ref else {
+                                unreachable!()
+                            };
+                            for &(hb, cb_ref) in &hub_terms[a..] {
+                                let ScalarRef::Const(cb) = cb_ref else {
+                                    unreachable!()
+                                };
+                                add_hub_term(ha, hb, ca * cb, p_ref);
+                            }
+                        }
+                    } else {
+                        hub_rank1.push((p_ref, hub_terms));
+                    }
+                }
+                (Some((l, c_ref)), true) => leaf_solo_rank1[l].push((p_ref, c_ref)),
+                (Some((l, c_ref)), false) => leaf_coupling[l].push(LeafCouplingFactor {
+                    p: p_ref,
+                    c: c_ref,
+                    hub_terms,
+                }),
+                (None, true) => {}
+            }
+        }
+
+        let hub_base_entries: Vec<(usize, usize, f64, ScalarRef)> = merged_hub
+            .into_iter()
+            .filter_map(|((ha, hb, e_opt), w)| {
+                if w == 0.0 {
+                    return None;
+                }
+                let sref = match e_opt {
+                    None => ScalarRef::Const(1.0),
+                    Some(e) => ScalarRef::Expr(e),
+                };
+                Some((ha, hb, w, sref))
+            })
+            .collect();
+
+        let mut leaf_touched_hubs = Vec::with_capacity(n);
+        for factors in &leaf_coupling {
+            let mut touched: Vec<usize> = factors
+                .iter()
+                .flat_map(|f| f.hub_terms.iter().map(|&(h, _)| h))
+                .collect();
+            touched.sort_unstable();
+            touched.dedup();
+            leaf_touched_hubs.push(touched);
+        }
+
+        let is_s_diagonal = hub_base_entries.iter().all(|&(ha, hb, _, _)| ha == hb)
+            && hub_rank1.iter().all(|(_, terms)| terms.len() <= 1)
+            && leaf_touched_hubs.iter().all(|t| t.len() <= 1);
+
+        let n_exprs = distinct.len();
+        let exprs = ExprBatch::compile(&distinct, core_dim).ok()?;
+        Some(Self {
+            exprs,
+            n_exprs,
+            leaves,
+            hubs,
+            hub_base_entries,
+            hub_rank1,
+            leaf_solo_base,
+            leaf_solo_rank1,
+            leaf_coupling,
+            leaf_touched_hubs,
+            is_s_diagonal,
+        })
+    }
+
+    fn matvec(&self, vals: &[f64], v: &[f64], out: &mut [f64]) {
+        out.fill(0.0);
+        for &(ha, hb, w, sref) in &self.hub_base_entries {
+            let ia = self.hubs[ha];
+            let ib = self.hubs[hb];
+            let a_val = w * sref.get(vals);
+            if ha == hb {
+                out[ia] += a_val * v[ia];
+            } else {
+                out[ia] += a_val * v[ib];
+                out[ib] += a_val * v[ia];
+            }
+        }
+        for (p_ref, terms) in &self.hub_rank1 {
+            let p = p_ref.get(vals);
+            let mut dot = 0.0_f64;
+            for &(h, c_ref) in terms {
+                dot += c_ref.get(vals) * v[self.hubs[h]];
+            }
+            let pd = p * dot;
+            for &(h, c_ref) in terms {
+                out[self.hubs[h]] += pd * c_ref.get(vals);
+            }
+        }
+        for (l, &li) in self.leaves.iter().enumerate() {
+            let mut d_solo = 0.0_f64;
+            for &sref in &self.leaf_solo_base[l] {
+                d_solo += sref.get(vals);
+            }
+            for &(p_ref, c_ref) in &self.leaf_solo_rank1[l] {
+                let c = c_ref.get(vals);
+                d_solo += p_ref.get(vals) * c * c;
+            }
+            out[li] += d_solo * v[li];
+            for f in &self.leaf_coupling[l] {
+                let c = f.c.get(vals);
+                let mut dot = c * v[li];
+                for &(h, v_ref) in &f.hub_terms {
+                    dot += v_ref.get(vals) * v[self.hubs[h]];
+                }
+                let pd = f.p.get(vals) * dot;
+                out[li] += pd * c;
+                for &(h, v_ref) in &f.hub_terms {
+                    out[self.hubs[h]] += pd * v_ref.get(vals);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn leaf_solo_prec(&self, l: usize, vals: &[f64]) -> Option<f64> {
+        let mut d_solo = 0.0_f64;
+        for &sref in &self.leaf_solo_base[l] {
+            let v = sref.get(vals);
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            d_solo += v;
+        }
+        for &(p_ref, c_ref) in &self.leaf_solo_rank1[l] {
+            let p = p_ref.get(vals);
+            let c = c_ref.get(vals);
+            if !p.is_finite() || p < 0.0 || !c.is_finite() {
+                return None;
+            }
+            d_solo += p * (c * c);
+        }
+        d_solo.is_finite().then_some(d_solo)
+    }
+
+    /// Factor `H = H_base + sum_f p_f c_f c_f^T` using cancellation-free Lagrange Schur
+    /// complement into `(leaf_scale, inv_tilde_d, s_chol)`, returning `(log_det_h, h_max)`.
+    fn factor(
+        &self,
+        vals: &[f64],
+        leaf_scale: &mut [f64],
+        inv_tilde_d: &mut [f64],
+        s_chol: &mut [f64],
+        diff_vec: &mut [f64],
+    ) -> Option<(f64, f64)> {
+        let n = self.leaves.len();
+        let m = self.hubs.len();
+        let mut h_max = 0.0_f64;
+        for &v in &vals[..self.n_exprs] {
+            if !v.is_finite() {
+                return None;
+            }
+            h_max = h_max.max(v.abs());
+        }
+
+        if m > 0 {
+            s_chol[..m * m].fill(0.0);
+            for &(ha, hb, w, sref) in &self.hub_base_entries {
+                let v = w * sref.get(vals);
+                h_max = h_max.max(v.abs());
+                s_chol[ha * m + hb] += v;
+                if ha != hb {
+                    s_chol[hb * m + ha] += v;
+                }
+            }
+            for (p_ref, terms) in &self.hub_rank1 {
+                let p = p_ref.get(vals);
+                if p < 0.0 {
+                    return None;
+                }
+                for &(ha, ca_ref) in terms {
+                    let pca = p * ca_ref.get(vals);
+                    for &(hb, cb_ref) in terms {
+                        s_chol[ha * m + hb] += pca * cb_ref.get(vals);
+                    }
+                }
+            }
+        }
+
+        let mut log_det_h = 0.0_f64;
+        for l in 0..n {
+            let d_solo = self.leaf_solo_prec(l, vals)?;
+            let factors = &self.leaf_coupling[l];
+            let mut m_scale = d_solo;
+            for f in factors {
+                let p = f.p.get(vals);
+                let c = f.c.get(vals);
+                if p < 0.0 {
+                    return None;
+                }
+                let pc2 = p * (c * c);
+                if !pc2.is_finite() {
+                    return None;
+                }
+                m_scale = m_scale.max(pc2);
+            }
+            if !(m_scale > 0.0) || !m_scale.is_finite() {
+                return None;
+            }
+            let tilde_d = d_solo / m_scale;
+            let mut tilde_sum = tilde_d;
+            for f in factors {
+                let p = f.p.get(vals);
+                let c = f.c.get(vals);
+                tilde_sum += (p * (c * c)) / m_scale;
+            }
+            if !(tilde_sum > 0.0) || !tilde_sum.is_finite() {
+                return None;
+            }
+            let inv_td = tilde_sum.recip();
+            leaf_scale[l] = m_scale;
+            inv_tilde_d[l] = inv_td;
+            log_det_h += m_scale.ln() + tilde_sum.ln();
+            h_max = h_max.max(m_scale * tilde_sum);
+
+            if m > 0 {
+                if tilde_d > 0.0 {
+                    let w_solo = tilde_d * inv_td;
+                    for f in factors {
+                        let w = w_solo * f.p.get(vals);
+                        if !w.is_finite() {
+                            return None;
+                        }
+                        for &(ha, va_ref) in &f.hub_terms {
+                            let wva = w * va_ref.get(vals);
+                            for &(hb, vb_ref) in &f.hub_terms {
+                                s_chol[ha * m + hb] += wva * vb_ref.get(vals);
+                            }
+                        }
+                    }
+                }
+                let touched = &self.leaf_touched_hubs[l];
+                for fi in 0..factors.len() {
+                    let f = &factors[fi];
+                    let pf = f.p.get(vals);
+                    let cf = f.c.get(vals);
+                    for g in &factors[fi + 1..] {
+                        let pg = g.p.get(vals);
+                        let cg = g.c.get(vals);
+                        let w_fg = (if pf >= pg {
+                            (pf / m_scale) * pg
+                        } else {
+                            (pg / m_scale) * pf
+                        }) * inv_td;
+                        if !w_fg.is_finite() {
+                            return None;
+                        }
+                        if w_fg == 0.0 {
+                            continue;
+                        }
+                        for &h in touched {
+                            diff_vec[h] = 0.0;
+                        }
+                        for &(h, v_ref) in &f.hub_terms {
+                            diff_vec[h] += cg * v_ref.get(vals);
+                        }
+                        for &(h, v_ref) in &g.hub_terms {
+                            diff_vec[h] -= cf * v_ref.get(vals);
+                        }
+                        for &ha in touched {
+                            let da = diff_vec[ha];
+                            if da == 0.0 {
+                                continue;
+                            }
+                            let wda = w_fg * da;
+                            for &hb in touched {
+                                let db = diff_vec[hb];
+                                if db != 0.0 {
+                                    s_chol[ha * m + hb] += wda * db;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if m > 0 {
+            if self.is_s_diagonal {
+                for h in 0..m {
+                    let s_hh = s_chol[h * m + h];
+                    if !(s_hh > 0.0) || !s_hh.is_finite() {
+                        return None;
+                    }
+                    s_chol[h * m + h] = s_hh.sqrt();
+                    log_det_h += s_hh.ln();
+                }
+            } else {
+                if !simd::all_finite(&s_chol[..m * m]) {
+                    return None;
+                }
+                linalg::cholesky(&mut s_chol[..m * m], m).ok()?;
+                log_det_h += linalg::chol_log_det(&s_chol[..m * m], m);
+            }
+        }
+        if !log_det_h.is_finite() {
+            return None;
+        }
+        Some((log_det_h, h_max))
+    }
+
+    /// Solve `H w* = g_w0` using pre-factored `(leaf_scale, inv_tilde_d, s_chol)`.
+    #[allow(clippy::too_many_arguments)]
+    fn solve(
+        &self,
+        vals: &[f64],
+        leaf_scale: &[f64],
+        inv_tilde_d: &[f64],
+        s_chol: &[f64],
+        g_w0: &[f64],
+        w_hub: &mut [f64],
+        w_star: &mut [f64],
+    ) -> bool {
+        let n = self.leaves.len();
+        let m = self.hubs.len();
+        for (h, &hi) in self.hubs.iter().enumerate() {
+            w_hub[h] = g_w0[hi];
+        }
+        for l in 0..n {
+            let m_scale = leaf_scale[l];
+            let g_inv_td = g_w0[self.leaves[l]] * inv_tilde_d[l];
+            for f in &self.leaf_coupling[l] {
+                let coef = (f.p.get(vals) / m_scale) * f.c.get(vals) * g_inv_td;
+                for &(h, v_ref) in &f.hub_terms {
+                    w_hub[h] -= coef * v_ref.get(vals);
+                }
+            }
+        }
+        if m > 0 {
+            if !simd::all_finite(&w_hub[..m]) {
+                return false;
+            }
+            if self.is_s_diagonal {
+                for h in 0..m {
+                    let l_hh = s_chol[h * m + h];
+                    w_hub[h] /= l_hh * l_hh;
+                }
+            } else {
+                linalg::chol_solve_in_place(&s_chol[..m * m], m, &mut w_hub[..m]);
+            }
+        }
+        for (h, &hi) in self.hubs.iter().enumerate() {
+            let val = w_hub[h];
+            if !val.is_finite() {
+                return false;
+            }
+            w_star[hi] = val;
+        }
+        for l in 0..n {
+            let li = self.leaves[l];
+            let m_scale = leaf_scale[l];
+            let mut num_scaled = g_w0[li] / m_scale;
+            for f in &self.leaf_coupling[l] {
+                let mut vh_dot = 0.0_f64;
+                for &(h, v_ref) in &f.hub_terms {
+                    vh_dot += v_ref.get(vals) * w_hub[h];
+                }
+                num_scaled -= (f.p.get(vals) / m_scale) * f.c.get(vals) * vh_dot;
+            }
+            let val = num_scaled * inv_tilde_d[l];
+            if !val.is_finite() {
+                return false;
+            }
+            w_star[li] = val;
+        }
+        true
+    }
+
+    /// Compute exact cancellation-free VJP seeds `d(-0.5 log det H) / d(vals[e])` using
+    /// caller-owned scratch buffers and sparse touched-hub loops (zero heap allocations).
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_log_det_seeds(
+        &self,
+        vals: &[f64],
+        leaf_scale: &[f64],
+        inv_tilde_d: &[f64],
+        s_chol: &[f64],
+        seeds: &mut [f64],
+        s_inv_buf: &mut [f64],
+        b_over_d: &mut [f64],
+        s_inv_b: &mut [f64],
+        q_over_d: &mut [f64],
+    ) -> bool {
+        let n = self.leaves.len();
+        let m = self.hubs.len();
+        seeds[..self.n_exprs].fill(0.0);
+        if m == 1 {
+            let l0 = s_chol[0];
+            s_inv_buf[0] = (l0 * l0).recip();
+        } else if m > 1 && self.is_s_diagonal {
+            s_inv_buf[..m * m].fill(0.0);
+            for h in 0..m {
+                let l_hh = s_chol[h * m + h];
+                s_inv_buf[h * m + h] = (l_hh * l_hh).recip();
+            }
+        } else if m > 1 {
+            let inv = linalg::chol_inverse(&s_chol[..m * m], m);
+            s_inv_buf[..m * m].copy_from_slice(&inv);
+        }
+        let s_inv = &s_inv_buf[..m * m];
+        if !simd::all_finite(s_inv) {
+            return false;
+        }
+        for &(ha, hb, w, sref) in &self.hub_base_entries {
+            let mult = if ha == hb { -0.5 * w } else { -w };
+            sref.add_seed(seeds, mult * s_inv[ha * m + hb]);
+        }
+        for (p_ref, terms) in &self.hub_rank1 {
+            let p = p_ref.get(vals);
+            let mut quad = 0.0_f64;
+            for &(ha, ca_ref) in terms {
+                let mut sinv_u = 0.0_f64;
+                for &(hb, cb_ref) in terms {
+                    sinv_u += s_inv[ha * m + hb] * cb_ref.get(vals);
+                }
+                quad += ca_ref.get(vals) * sinv_u;
+                ca_ref.add_seed(seeds, -p * sinv_u);
+            }
+            p_ref.add_seed(seeds, -0.5 * quad);
+        }
+
+        for l in 0..n {
+            let Some(d_solo) = self.leaf_solo_prec(l, vals) else {
+                return false;
+            };
+            let m_scale = leaf_scale[l];
+            let inv_td = inv_tilde_d[l];
+            let inv_d = inv_td / m_scale;
+            let tilde_d = d_solo / m_scale;
+            let factors = &self.leaf_coupling[l];
+            let touched = &self.leaf_touched_hubs[l];
+
+            for &h in touched {
+                b_over_d[h] = 0.0;
+            }
+            for f in factors {
+                let coef = (f.p.get(vals) / m_scale) * inv_td * f.c.get(vals);
+                for &(h, v_ref) in &f.hub_terms {
+                    b_over_d[h] += coef * v_ref.get(vals);
+                }
+            }
+            let mut b_quad = 0.0_f64;
+            for &h in touched {
+                let mut acc = 0.0_f64;
+                for &h2 in touched {
+                    acc += s_inv[h * m + h2] * b_over_d[h2];
+                }
+                s_inv_b[h] = acc;
+                b_quad += b_over_d[h] * acc;
+            }
+
+            let seed_d_solo = -0.5 * (inv_d + b_quad);
+            for &sref in &self.leaf_solo_base[l] {
+                sref.add_seed(seeds, seed_d_solo);
+            }
+            for &(p_ref, c_ref) in &self.leaf_solo_rank1[l] {
+                let p = p_ref.get(vals);
+                let c = c_ref.get(vals);
+                p_ref.add_seed(seeds, seed_d_solo * (c * c));
+                c_ref.add_seed(seeds, seed_d_solo * 2.0 * p * c);
+            }
+
+            for (ki, fk) in factors.iter().enumerate() {
+                let pk = fk.p.get(vals);
+                let ck = fk.c.get(vals);
+                for &h in touched {
+                    q_over_d[h] = 0.0;
+                }
+                let solo_w = tilde_d * inv_td;
+                if solo_w != 0.0 {
+                    for &(h, v_ref) in &fk.hub_terms {
+                        q_over_d[h] += solo_w * v_ref.get(vals);
+                    }
+                }
+                for (ji, fj) in factors.iter().enumerate() {
+                    if ji == ki {
+                        continue;
+                    }
+                    let pj = fj.p.get(vals);
+                    let cj = fj.c.get(vals);
+                    let w_j = (pj / m_scale) * inv_td * cj;
+                    if w_j == 0.0 {
+                        continue;
+                    }
+                    let w_vk = w_j * cj;
+                    let w_vj = w_j * ck;
+                    for &(h, v_ref) in &fk.hub_terms {
+                        q_over_d[h] += w_vk * v_ref.get(vals);
+                    }
+                    for &(h, v_ref) in &fj.hub_terms {
+                        q_over_d[h] -= w_vj * v_ref.get(vals);
+                    }
+                }
+                let mut q_quad = 0.0_f64;
+                let mut q_b = 0.0_f64;
+                let needs_v_seeds = fk
+                    .hub_terms
+                    .iter()
+                    .any(|&(_, vr)| matches!(vr, ScalarRef::Expr(_)));
+                for &h in touched {
+                    let qh = q_over_d[h];
+                    let mut sinv_qh = 0.0_f64;
+                    if qh != 0.0 || needs_v_seeds {
+                        for &h2 in touched {
+                            sinv_qh += s_inv[h * m + h2] * q_over_d[h2];
+                        }
+                        q_quad += qh * sinv_qh;
+                        q_b += qh * s_inv_b[h];
+                    }
+                    if needs_v_seeds {
+                        for &(fh, v_ref) in &fk.hub_terms {
+                            if fh == h {
+                                v_ref.add_seed(seeds, -pk * sinv_qh);
+                            }
+                        }
+                    }
+                }
+                fk.p.add_seed(seeds, -0.5 * (ck * ck * inv_d + q_quad));
+                fk.c.add_seed(seeds, -pk * ck * inv_d + pk * q_b);
+            }
+        }
+        simd::all_finite(&seeds[..self.n_exprs])
+    }
+
+    /// Apply exact conditional Gaussian square-root covariance `H^{-1/2} xi`:
+    /// `delta_hub = L_S^{-T} xi_hub`, `delta_leaf = D^{-1/2} xi_leaf - D^{-1} B^T delta_hub`.
+    fn apply_sqrt_cov(
+        &self,
+        vals: &[f64],
+        leaf_scale: &[f64],
+        inv_tilde_d: &[f64],
+        s_chol: &[f64],
+        xi: &[f64],
+    ) -> Vec<f64> {
+        let b = self.leaves.len() + self.hubs.len();
+        let m = self.hubs.len();
+        let mut delta = vec![0.0_f64; b];
+        let mut delta_hub = vec![0.0_f64; m];
+        for (h, &hi) in self.hubs.iter().enumerate() {
+            delta_hub[h] = xi[hi];
+        }
+        if m > 0 {
+            linalg::solve_upper_t(&s_chol[..m * m], m, &mut delta_hub);
+        }
+        for (h, &hi) in self.hubs.iter().enumerate() {
+            delta[hi] = delta_hub[h];
+        }
+        for (l, &li) in self.leaves.iter().enumerate() {
+            let m_scale = leaf_scale[l];
+            let inv_td = inv_tilde_d[l];
+            let mut bt_over_d_dh = 0.0_f64;
+            for f in &self.leaf_coupling[l] {
+                let mut vh_dot = 0.0_f64;
+                for &(h, v_ref) in &f.hub_terms {
+                    vh_dot += v_ref.get(vals) * delta_hub[h];
+                }
+                bt_over_d_dh += (f.p.get(vals) / m_scale) * inv_td * f.c.get(vals) * vh_dot;
+            }
+            delta[li] = xi[li] * (inv_td / m_scale).sqrt() - bt_over_d_dh;
+        }
+        delta
+    }
+
+    /// Assemble full `b x b` conditional covariance matrix `H^{-1}` using the block-arrowhead
+    /// inverse formula.
+    fn full_covariance(
+        &self,
+        vals: &[f64],
+        leaf_scale: &[f64],
+        inv_tilde_d: &[f64],
+        s_chol: &[f64],
+    ) -> Vec<f64> {
+        let n = self.leaves.len();
+        let m = self.hubs.len();
+        let b = n + m;
+        let mut cov = vec![0.0_f64; b * b];
+        let s_inv: Vec<f64> = if m == 0 {
+            Vec::new()
+        } else if m == 1 {
+            let l0 = s_chol[0];
+            vec![(l0 * l0).recip()]
+        } else {
+            linalg::chol_inverse(&s_chol[..m * m], m)
+        };
+        for ha in 0..m {
+            let ia = self.hubs[ha];
+            for hb in 0..m {
+                cov[ia * b + self.hubs[hb]] = s_inv[ha * m + hb];
+            }
+        }
+        let mut b_over_d = vec![0.0_f64; n * m];
+        let mut u_leaf = vec![0.0_f64; n * m];
+        for l in 0..n {
+            let m_scale = leaf_scale[l];
+            let inv_td = inv_tilde_d[l];
+            for f in &self.leaf_coupling[l] {
+                let coef = (f.p.get(vals) / m_scale) * inv_td * f.c.get(vals);
+                for &(h, v_ref) in &f.hub_terms {
+                    b_over_d[l * m + h] += coef * v_ref.get(vals);
+                }
+            }
+            let li = self.leaves[l];
+            for h in 0..m {
+                let mut acc = 0.0_f64;
+                for h2 in 0..m {
+                    acc += s_inv[h * m + h2] * b_over_d[l * m + h2];
+                }
+                u_leaf[l * m + h] = acc;
+                let hi = self.hubs[h];
+                cov[hi * b + li] = -acc;
+                cov[li * b + hi] = -acc;
+            }
+        }
+        for l1 in 0..n {
+            let i1 = self.leaves[l1];
+            let inv_d1 = inv_tilde_d[l1] / leaf_scale[l1];
+            for l2 in l1..n {
+                let i2 = self.leaves[l2];
+                let mut quad = 0.0_f64;
+                for h in 0..m {
+                    quad += b_over_d[l1 * m + h] * u_leaf[l2 * m + h];
+                }
+                let val = (if l1 == l2 { inv_d1 } else { 0.0 }) + quad;
+                cov[i1 * b + i2] = val;
+                cov[i2 * b + i1] = val;
+            }
+        }
+        cov
+    }
+}
+
 /// Thread-local zero-allocation scratch buffers for [`SchurCollapsedTarget`].
 struct SchurScratch {
     x0: Vec<f64>,
@@ -430,6 +1310,15 @@ struct SchurScratch {
     g_u: Vec<f64>,
     exprs: ExprBatchScratch,
     group_seed: Vec<f64>,
+    leaf_scale: Vec<f64>,
+    inv_tilde_d: Vec<f64>,
+    s_chol: Vec<f64>,
+    s_inv: Vec<f64>,
+    w_hub: Vec<f64>,
+    diff_vec: Vec<f64>,
+    b_over_d: Vec<f64>,
+    s_inv_b: Vec<f64>,
+    q_over_d: Vec<f64>,
 }
 
 impl SchurScratch {
@@ -449,11 +1338,28 @@ impl SchurScratch {
             g_u: Vec::new(),
             exprs: ExprBatchScratch::default(),
             group_seed: Vec::new(),
+            leaf_scale: Vec::new(),
+            inv_tilde_d: Vec::new(),
+            s_chol: Vec::new(),
+            s_inv: Vec::new(),
+            w_hub: Vec::new(),
+            diff_vec: Vec::new(),
+            b_over_d: Vec::new(),
+            s_inv_b: Vec::new(),
+            q_over_d: Vec::new(),
         }
     }
 
     #[inline]
-    fn ensure_dims(&mut self, d: usize, b: usize, c: usize, n_groups: usize, need_dense: bool) {
+    fn ensure_dims(
+        &mut self,
+        d: usize,
+        b: usize,
+        c: usize,
+        n_groups: usize,
+        hub_dim: usize,
+        need_dense: bool,
+    ) {
         if self.x0.len() < d {
             self.x0.resize(d, 0.0);
             self.g0.resize(d, 0.0);
@@ -466,6 +1372,8 @@ impl SchurScratch {
             self.g_w0.resize(b, 0.0);
             self.w_star.resize(b, 0.0);
             self.diag.resize(b, 0.0);
+            self.leaf_scale.resize(b, 0.0);
+            self.inv_tilde_d.resize(b, 0.0);
         }
         if self.g_u.len() < c {
             self.g_u.resize(c, 0.0);
@@ -473,6 +1381,19 @@ impl SchurScratch {
         if self.group_h.len() < n_groups {
             self.group_h.resize(n_groups, 0.0);
             self.group_seed.resize(n_groups, 0.0);
+        }
+        if hub_dim > 0 {
+            if self.w_hub.len() < hub_dim {
+                self.w_hub.resize(hub_dim, 0.0);
+                self.diff_vec.resize(hub_dim, 0.0);
+                self.b_over_d.resize(hub_dim, 0.0);
+                self.s_inv_b.resize(hub_dim, 0.0);
+                self.q_over_d.resize(hub_dim, 0.0);
+            }
+            if self.s_chol.len() < hub_dim * hub_dim {
+                self.s_chol.resize(hub_dim * hub_dim, 0.0);
+                self.s_inv.resize(hub_dim * hub_dim, 0.0);
+            }
         }
         if need_dense && self.h_mat.len() < b * b {
             self.h_mat.resize(b * b, 0.0);
@@ -486,12 +1407,14 @@ thread_local! {
 
 /// Marginalized [`Target`] obtained by analytically integrating out a certified
 /// conditionally Gaussian block `w` over metered Hessian-vector products or exact unit-step
-/// gradient secants (optionally accelerated with setup-verified symbolic diagonal precisions).
+/// gradient secants (optionally accelerated with setup-verified symbolic diagonal or
+/// block-arrowhead sparse precisions).
 pub struct SchurCollapsedTarget<'a, T: Target + ?Sized> {
     inner: &'a T,
     spec: SchurCollapseSpec,
     hessian_mode: SchurHessianMode,
     symbolic_diag_prec: Option<SymDiagPrec>,
+    symbolic_sparse_prec: Option<SymSparsePrec>,
     stationarity_failures: AtomicU64,
     recovery_failures: AtomicU64,
 }
@@ -505,6 +1428,7 @@ impl<T: Target + ?Sized> core::fmt::Debug for SchurCollapsedTarget<'_, T> {
             .field("is_diagonal", &self.spec.is_diagonal)
             .field("hessian_mode", &self.hessian_mode)
             .field("symbolic_diag_prec", &self.symbolic_diag_prec.is_some())
+            .field("symbolic_sparse_prec", &self.symbolic_sparse_prec.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -518,6 +1442,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             spec,
             hessian_mode: SchurHessianMode::MeteredHvp,
             symbolic_diag_prec: None,
+            symbolic_sparse_prec: None,
             stationarity_failures: AtomicU64::new(0),
             recovery_failures: AtomicU64::new(0),
         }
@@ -532,6 +1457,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             spec,
             hessian_mode: SchurHessianMode::ExactSecant,
             symbolic_diag_prec: None,
+            symbolic_sparse_prec: None,
             stationarity_failures: AtomicU64::new(0),
             recovery_failures: AtomicU64::new(0),
         }
@@ -573,10 +1499,17 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         self.symbolic_diag_prec.is_some()
     }
 
+    /// True if verified symbolic block-arrowhead sparse precisions are active (2 metered grads
+    /// per core step, 1 metered grad per conditional draw lift, zero FD-HVP loops).
+    #[must_use]
+    pub const fn has_symbolic_sparse_prec(&self) -> bool {
+        self.symbolic_sparse_prec.is_some()
+    }
+
     /// Metered evaluation cost of one [`Self::lift_draw`] call in gradient-equivalent units.
     #[must_use]
     pub const fn lift_draw_eval_cost(&self) -> u64 {
-        if self.symbolic_diag_prec.is_some() {
+        if self.symbolic_diag_prec.is_some() || self.symbolic_sparse_prec.is_some() {
             1
         } else {
             match self.hessian_mode {
@@ -708,6 +1641,93 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         (true, evals)
     }
 
+    /// Verify candidate L2 symbolic sparse upper-triangular precision entries
+    /// `(i, j, H_{ij}(u_core))` against the real target's exact unit-step gradient secants at
+    /// two spread core probe points along both the all-ones vector and deterministic
+    /// bit-plane/Rademacher directions. Activates the block-arrowhead analytical `log det H_WW`
+    /// and exact reverse-mode gradient fast path (strictly 2 target grads/step, 1 grad/lift)
+    /// only if factorization succeeds and every directional probe matches within `1e-7`.
+    pub fn try_enable_symbolic_sparse_prec(&mut self, sp: SymbolicSparsePrec) -> (bool, u64) {
+        let b = self.spec.elim_dim();
+        let c = self.spec.core_dim();
+        if self.spec.is_diagonal {
+            return (false, 0);
+        }
+        let Some(sym) = SymSparsePrec::build(b, c, sp) else {
+            return (false, 0);
+        };
+        let u_probe_1: Vec<f64> = (0..c)
+            .map(|j| 0.17 * (((j % 5) as f64) - 2.0) + 0.05)
+            .collect();
+        let u_probe_2: Vec<f64> = (0..c)
+            .map(|j| -0.73 * (((j % 7) as f64) - 3.0) - 0.31)
+            .collect();
+        let probes = [u_probe_1, u_probe_2];
+        let mut probe_dirs = vec![vec![1.0_f64; b]];
+        probe_dirs.extend(non_constant_probe_dirs(b));
+
+        let d = self.spec.total_dim;
+        let m = sym.hubs.len();
+        let mut x0 = vec![0.0_f64; d];
+        let mut x1 = vec![0.0_f64; d];
+        let mut g0 = vec![0.0_f64; d];
+        let mut g1 = vec![0.0_f64; d];
+        let mut g_w0 = vec![0.0_f64; b];
+        let mut vals = vec![0.0_f64; sym.n_exprs];
+        let mut leaf_scale = vec![0.0_f64; sym.leaves.len()];
+        let mut inv_tilde_d = vec![0.0_f64; sym.leaves.len()];
+        let mut s_chol = vec![0.0_f64; m * m];
+        let mut diff_vec = vec![0.0_f64; m];
+        let mut expected_action = vec![0.0_f64; b];
+        let mut expr_sc = ExprBatchScratch::default();
+        let mut evals = 0u64;
+
+        for u_probe in &probes {
+            sym.exprs.eval(u_probe, &mut vals, &mut expr_sc);
+            let Some((_log_det_h, h_max)) = sym.factor(
+                &vals,
+                &mut leaf_scale,
+                &mut inv_tilde_d,
+                &mut s_chol,
+                &mut diff_vec,
+            ) else {
+                return (false, evals);
+            };
+            self.assemble(u_probe, None, &mut x0);
+            let lp0 = self.inner.log_density_grad(&x0, &mut g0);
+            evals += 1;
+            if !lp0.is_finite() {
+                return (false, evals);
+            }
+            for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                g_w0[i] = g0[idx];
+            }
+            let scale_hint = h_max * 1e-9;
+            for dir in &probe_dirs {
+                sym.matvec(&vals, dir, &mut expected_action);
+                x1.copy_from_slice(&x0);
+                for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                    x1[idx] += dir[i];
+                }
+                let lp1 = self.inner.log_density_grad(&x1, &mut g1);
+                evals += 1;
+                if !lp1.is_finite()
+                    || !check_probe_grad_diff(
+                        &g_w0,
+                        &g1,
+                        &self.spec.elim_coords,
+                        &expected_action,
+                        scale_hint,
+                    )
+                {
+                    return (false, evals);
+                }
+            }
+        }
+        self.symbolic_sparse_prec = Some(sym);
+        (true, evals)
+    }
+
     #[inline]
     fn with_scratch<R>(&self, f: impl FnOnce(&mut SchurScratch) -> R) -> R {
         let d = self.spec.total_dim;
@@ -716,15 +1736,20 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let n_groups = self
             .symbolic_diag_prec
             .as_ref()
-            .map_or(0, |p| p.members.len());
-        let need_dense = !self.spec.is_diagonal;
+            .map_or(0, |p| p.members.len())
+            .max(self.symbolic_sparse_prec.as_ref().map_or(0, |p| p.n_exprs));
+        let hub_dim = self
+            .symbolic_sparse_prec
+            .as_ref()
+            .map_or(0, |p| p.hubs.len());
+        let need_dense = !self.spec.is_diagonal && self.symbolic_sparse_prec.is_none();
         SCHUR_TLS.with(|cell| {
             if let Ok(mut sc) = cell.try_borrow_mut() {
-                sc.ensure_dims(d, b, c, n_groups, need_dense);
+                sc.ensure_dims(d, b, c, n_groups, hub_dim, need_dense);
                 f(&mut sc)
             } else {
                 let mut sc = SchurScratch::new();
-                sc.ensure_dims(d, b, c, n_groups, need_dense);
+                sc.ensure_dims(d, b, c, n_groups, hub_dim, need_dense);
                 f(&mut sc)
             }
         })
@@ -984,6 +2009,51 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 factor: PrecisionFactor::Diagonal(diag),
                 log_det_h,
             })
+        } else if let Some(prec) = &self.symbolic_sparse_prec {
+            let m = prec.hubs.len();
+            let mut vals = vec![0.0_f64; prec.n_exprs];
+            prec.exprs
+                .eval(u, &mut vals, &mut ExprBatchScratch::default());
+            let mut leaf_scale = vec![0.0_f64; prec.leaves.len()];
+            let mut inv_tilde_d = vec![0.0_f64; prec.leaves.len()];
+            let mut s_chol = vec![0.0_f64; m * m];
+            let mut diff_vec = vec![0.0_f64; m];
+            let Some((log_det_h, h_max)) = prec.factor(
+                &vals,
+                &mut leaf_scale,
+                &mut inv_tilde_d,
+                &mut s_chol,
+                &mut diff_vec,
+            ) else {
+                self.record_recovery_failure();
+                return None;
+            };
+            let mut w_hub = vec![0.0_f64; m];
+            let mut w_star = vec![0.0_f64; b];
+            if !prec.solve(
+                &vals,
+                &leaf_scale,
+                &inv_tilde_d,
+                &s_chol,
+                &g_w0,
+                &mut w_hub,
+                &mut w_star,
+            ) {
+                self.record_recovery_failure();
+                return None;
+            }
+            Some(ConditionalSolution {
+                w_star,
+                g_w0_inf,
+                h_max,
+                factor: PrecisionFactor::Arrowhead {
+                    leaf_scale,
+                    inv_tilde_d,
+                    s_chol,
+                    vals,
+                },
+                log_det_h,
+            })
         } else {
             let mut h_mat = vec![0.0; b * b];
             let row_delta = match self.hessian_mode {
@@ -1179,6 +2249,164 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         })
     }
 
+    /// Zero-allocation fast path for block-arrowhead symbolic sparse precision evaluation
+    /// (log-density and optional exact reverse-mode gradient in strictly 2 target grads).
+    fn eval_symbolic_sparse_fast(&self, u: &[f64], grad_out: Option<&mut [f64]>) -> f64 {
+        let d = self.spec.total_dim;
+        let b = self.spec.elim_dim();
+        let c = self.spec.core_dim();
+        if u.len() != c || !simd::all_finite(u) {
+            if let Some(g) = grad_out {
+                g.fill(0.0);
+            }
+            return f64::NEG_INFINITY;
+        }
+        let Some(prec) = &self.symbolic_sparse_prec else {
+            if let Some(g) = grad_out {
+                g.fill(0.0);
+            }
+            return f64::NEG_INFINITY;
+        };
+
+        self.with_scratch(|sc| {
+            let x0 = &mut sc.x0[..d];
+            self.assemble(u, None, x0);
+            let g0 = &mut sc.g0[..d];
+            let lp0 = self.inner.log_density_grad(x0, g0);
+            if !lp0.is_finite() {
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            let mut g_w0_inf = 0.0_f64;
+            for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                let gv = g0[idx];
+                if !gv.is_finite() {
+                    self.record_recovery_failure();
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                sc.g_w0[i] = gv;
+                g_w0_inf = g_w0_inf.max(gv.abs());
+            }
+
+            let vals = &mut sc.group_h[..prec.n_exprs];
+            prec.exprs.eval(u, vals, &mut sc.exprs);
+            let n = prec.leaves.len();
+            let m = prec.hubs.len();
+            let Some((log_det_h, h_max)) = prec.factor(
+                vals,
+                &mut sc.leaf_scale[..n],
+                &mut sc.inv_tilde_d[..n],
+                &mut sc.s_chol[..m * m],
+                &mut sc.diff_vec[..m],
+            ) else {
+                self.record_recovery_failure();
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            };
+            if !prec.solve(
+                vals,
+                &sc.leaf_scale[..n],
+                &sc.inv_tilde_d[..n],
+                &sc.s_chol[..m * m],
+                &sc.g_w0[..b],
+                &mut sc.w_hub[..m],
+                &mut sc.w_star[..b],
+            ) {
+                self.record_recovery_failure();
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            let x_star = &mut sc.x_star[..d];
+            self.assemble(u, Some(&sc.w_star[..b]), x_star);
+            let g_star = &mut sc.g_star[..d];
+            let lp_star = self.inner.log_density_grad(x_star, g_star);
+            if !lp_star.is_finite() {
+                self.record_recovery_failure();
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            let mut g_w_star_inf = 0.0_f64;
+            for &idx in &self.spec.elim_coords {
+                let gv = g_star[idx];
+                if !gv.is_finite() {
+                    self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                g_w_star_inf = g_w_star_inf.max(gv.abs());
+            }
+            if !stationarity_ok(g_w_star_inf, g_w0_inf, h_max, inf_norm(u), inf_norm(x_star)) {
+                self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            let lp_u = lp_star + (b as f64) * HALF_LN_2PI - 0.5 * log_det_h;
+            if !lp_u.is_finite() {
+                self.record_recovery_failure();
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            if let Some(grad) = grad_out {
+                let g_u = &mut sc.g_u[..c];
+                for (j, &idx) in self.spec.core_coords.iter().enumerate() {
+                    let gv = g_star[idx];
+                    if !gv.is_finite() {
+                        self.record_recovery_failure();
+                        grad.fill(0.0);
+                        return f64::NEG_INFINITY;
+                    }
+                    g_u[j] = gv;
+                }
+                let seeds = &mut sc.group_seed[..prec.n_exprs];
+                if !prec.accumulate_log_det_seeds(
+                    vals,
+                    &sc.leaf_scale[..n],
+                    &sc.inv_tilde_d[..n],
+                    &sc.s_chol[..m * m],
+                    seeds,
+                    &mut sc.s_inv[..m * m],
+                    &mut sc.b_over_d[..m],
+                    &mut sc.s_inv_b[..m],
+                    &mut sc.q_over_d[..m],
+                ) {
+                    self.record_recovery_failure();
+                    grad.fill(0.0);
+                    return f64::NEG_INFINITY;
+                }
+                prec.exprs.accumulate_vjp(seeds, g_u, &mut sc.exprs);
+                if !simd::all_finite(g_u) {
+                    self.record_recovery_failure();
+                    grad.fill(0.0);
+                    return f64::NEG_INFINITY;
+                }
+                grad.copy_from_slice(g_u);
+            }
+            lp_u
+        })
+    }
+
     /// Core stabilized marginal evaluation returning `(lp_u, g_u_star, sol)`.
     fn eval_marginal_core(&self, u: &[f64]) -> Option<(f64, Vec<f64>, ConditionalSolution)> {
         let sol = self.solve_conditional(u)?;
@@ -1255,6 +2483,17 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 m
             }
             PrecisionFactor::Dense(l) => linalg::chol_inverse(&l, b),
+            PrecisionFactor::Arrowhead {
+                leaf_scale,
+                inv_tilde_d,
+                s_chol,
+                vals,
+            } => self.symbolic_sparse_prec.as_ref()?.full_covariance(
+                &vals,
+                &leaf_scale,
+                &inv_tilde_d,
+                &s_chol,
+            ),
         };
         if !mean_full.iter().all(|v| v.is_finite()) || !cov_w.iter().all(|v| v.is_finite()) {
             self.record_recovery_failure();
@@ -1269,7 +2508,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let sol = self.solve_conditional(u)?;
         let b = self.spec.elim_dim();
         let xi: Vec<f64> = (0..b).map(|_| rng.normal_f64()).collect();
-        let delta = Self::apply_sqrt_cov(&sol.factor, b, &xi);
+        let delta = self.apply_sqrt_cov(&sol.factor, b, &xi);
         let w: Vec<f64> = sol
             .w_star
             .iter()
@@ -1304,7 +2543,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let sol = self.solve_conditional(u)?;
         let b = self.spec.elim_dim();
         let xi: Vec<f64> = (0..b).map(|_| rng.normal_f64()).collect();
-        let delta = Self::apply_sqrt_cov(&sol.factor, b, &xi);
+        let delta = self.apply_sqrt_cov(&sol.factor, b, &xi);
         let w_plus: Vec<f64> = sol
             .w_star
             .iter()
@@ -1327,7 +2566,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         Some((x_plus, x_minus))
     }
 
-    fn apply_sqrt_cov(factor: &PrecisionFactor, b: usize, xi: &[f64]) -> Vec<f64> {
+    fn apply_sqrt_cov(&self, factor: &PrecisionFactor, b: usize, xi: &[f64]) -> Vec<f64> {
         match factor {
             PrecisionFactor::Diagonal(diag) => xi
                 .iter()
@@ -1339,6 +2578,15 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 linalg::solve_upper_t(l, b, &mut delta);
                 delta
             }
+            PrecisionFactor::Arrowhead {
+                leaf_scale,
+                inv_tilde_d,
+                s_chol,
+                vals,
+            } => self.symbolic_sparse_prec.as_ref().map_or_else(
+                || vec![f64::NAN; b],
+                |prec| prec.apply_sqrt_cov(vals, leaf_scale, inv_tilde_d, s_chol, xi),
+            ),
         }
     }
 }
@@ -1352,6 +2600,9 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
         if self.symbolic_diag_prec.is_some() {
             return self.eval_symbolic_diag_fast(u, None);
         }
+        if self.symbolic_sparse_prec.is_some() {
+            return self.eval_symbolic_sparse_fast(u, None);
+        }
         self.eval_marginal_core(u)
             .map_or(f64::NEG_INFINITY, |(lp_u, _, _)| lp_u)
     }
@@ -1364,6 +2615,9 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
         }
         if self.symbolic_diag_prec.is_some() {
             return self.eval_symbolic_diag_fast(u, Some(grad));
+        }
+        if self.symbolic_sparse_prec.is_some() {
+            return self.eval_symbolic_sparse_fast(u, Some(grad));
         }
         let Some((lp_u, mut g_u, sol)) = self.eval_marginal_core(u) else {
             grad.fill(0.0);
@@ -1508,6 +2762,12 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
                         }
                         g_u[j] -= 0.5 * tr;
                     }
+                }
+                PrecisionFactor::Arrowhead { .. } => {
+                    // Handled by `eval_symbolic_sparse_fast` above.
+                    self.record_recovery_failure();
+                    grad.fill(0.0);
+                    return f64::NEG_INFINITY;
                 }
             }
         }
@@ -3389,5 +4649,242 @@ mod tests {
         assert!(!stationarity_ok(1e-2, 0.0, 10.0, 1.0, 1.0));
         assert!(stationarity_ok(1e-2, 0.0, 1e13, 30.0, 30.0));
         assert!(!stationarity_ok(f64::NAN, 0.0, 1e13, 30.0, 30.0));
+    }
+
+    #[test]
+    fn symbolic_sparse_arrowhead_matches_analytic_log_density_grad_moments_and_extreme_neck() {
+        use numenomics_ir::graph::{Expr, FactorGraph, FactorKind};
+        use numenomics_ir::schema::VarType;
+        use numenomics_ir::{ModelGraph, SymbolicQuadFactor};
+
+        // 6D `few_group`-style arrowhead: u[0]=mu, u[1]=log_tau, u[2..6]=theta[0..4].
+        struct FewGroupTarget {
+            y_bar: [f64; 4],
+            n_j: [f64; 4],
+            sigma_y: f64,
+            sigma_mu: f64,
+            sigma_tau: f64,
+        }
+        impl FewGroupTarget {
+            fn exact_marginal(&self, log_tau: f64) -> (f64, f64) {
+                // Integrating out theta[j] gives y_bar[j] | mu, tau ~ N(mu, tau^2 + s_j^2),
+                // then integrating out mu ~ N(0, sigma_mu^2) gives exact closed-form marginal.
+                let tau = log_tau.exp();
+                let tau2 = (2.0 * log_tau).exp();
+                let p_mu = 1.0 / (self.sigma_mu * self.sigma_mu);
+                let mut s = p_mu;
+                let mut ds = 0.0_f64;
+                let mut b = 0.0_f64;
+                let mut db = 0.0_f64;
+                let mut q0 = 0.0_f64;
+                let mut dq0 = 0.0_f64;
+                let mut sum_log_v = 0.0_f64;
+                let mut d_sum_log_v = 0.0_f64;
+                for j in 0..4 {
+                    let obs_var = (self.sigma_y * self.sigma_y) / self.n_j[j];
+                    let v = tau2 + obs_var;
+                    let w = 1.0 / v;
+                    let dw = -2.0 * tau2 * w * w;
+                    s += w;
+                    ds += dw;
+                    b += w * self.y_bar[j];
+                    db += dw * self.y_bar[j];
+                    q0 += w * self.y_bar[j] * self.y_bar[j];
+                    dq0 += dw * self.y_bar[j] * self.y_bar[j];
+                    sum_log_v += v.ln();
+                    d_sum_log_v += 2.0 * tau2 * w;
+                }
+                let mu_hat = b / s;
+                let d_mu_hat = (db * s - b * ds) / (s * s);
+                let quad = q0 - b * mu_hat;
+                let d_quad = dq0 - (db * mu_hat + b * d_mu_hat);
+                // Prior on log_tau: HalfNormal(0, sigma_tau) + log_tau Jacobian, plus
+                // constant observation normalizing terms omitted in `Target` below.
+                let lp_prior = -0.5 * (tau / self.sigma_tau).powi(2) + log_tau;
+                let dlp_prior = -(tau / self.sigma_tau).powi(2) + 1.0;
+                // From joint potential:
+                //   -0.5 * p_mu * mu^2 - 0.5 * sum (th_j - mu)^2 / tau^2 - 4 log_tau
+                //   - 0.5 * sum p_j (th_j - y_j)^2 + lp_prior
+                // Integrating out 5D [mu, theta] adds (5/2) ln(2pi) - 0.5 ln det H,
+                // where det H = (prod (tau^-2 + p_j)) * s = tau^-8 * (prod p_j * v_j) * s.
+                let sum_log_p: f64 = self
+                    .n_j
+                    .iter()
+                    .map(|&nj| (nj / (self.sigma_y * self.sigma_y)).ln())
+                    .sum();
+                let lp = lp_prior + 2.5 * (2.0 * core::f64::consts::PI).ln()
+                    - 0.5 * (sum_log_p + sum_log_v + s.ln())
+                    - 0.5 * quad;
+                let dlp = dlp_prior - 0.5 * (d_sum_log_v + ds / s) - 0.5 * d_quad;
+                (lp, dlp)
+            }
+        }
+        impl Target for FewGroupTarget {
+            fn dim(&self) -> usize {
+                6
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut g = [0.0; 6];
+                self.log_density_grad(x, &mut g)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let mu = x[0];
+                let log_tau = x[1];
+                let tau = log_tau.exp();
+                let inv_tau2 = (-2.0 * log_tau).exp();
+                let p_mu = 1.0 / (self.sigma_mu * self.sigma_mu);
+                let inv_sy2 = 1.0 / (self.sigma_y * self.sigma_y);
+                let mut lp = -0.5 * p_mu * mu * mu - 0.5 * (tau / self.sigma_tau).powi(2) + log_tau
+                    - 4.0 * log_tau;
+                let mut g_mu = -p_mu * mu;
+                let mut g_lt = -(tau / self.sigma_tau).powi(2) + 1.0 - 4.0;
+                for j in 0..4 {
+                    let th = x[2 + j];
+                    let d = th - mu;
+                    let r = th - self.y_bar[j];
+                    let pj = self.n_j[j] * inv_sy2;
+                    lp += -0.5 * d * d * inv_tau2 - 0.5 * pj * r * r;
+                    g_mu += d * inv_tau2;
+                    g_lt += d * d * inv_tau2;
+                    grad[2 + j] = -d * inv_tau2 - pj * r;
+                }
+                grad[0] = g_mu;
+                grad[1] = g_lt;
+                lp
+            }
+        }
+
+        let target = FewGroupTarget {
+            y_bar: [1.4, -0.6, 0.9, 2.3],
+            n_j: [4.0, 7.0, 5.0, 3.0],
+            sigma_y: 0.8,
+            sigma_mu: 5.0,
+            sigma_tau: 2.0,
+        };
+        let mut g = FactorGraph::new();
+        let u = g.add_block("u", VarType::Continuous, &[6], false).unwrap();
+        let mu = g.var(u, 0);
+        let log_tau = g.var(u, 1);
+        let inv_tau2 = (Expr::c(-2.0) * log_tau.clone()).exp();
+        let inv_sy2 = 1.0 / (target.sigma_y * target.sigma_y);
+        let mut expr = Expr::c(-0.5 / (target.sigma_mu * target.sigma_mu)) * mu.clone().square()
+            + Expr::c(-0.5 / (target.sigma_tau * target.sigma_tau))
+                * (Expr::c(2.0) * log_tau.clone()).exp()
+            - Expr::c(3.0) * log_tau;
+        for j in 0..4 {
+            let th = g.var(u, 2 + j);
+            expr = expr
+                + Expr::c(-0.5) * (th.clone() - mu.clone()).square() * inv_tau2.clone()
+                + Expr::c(-0.5 * target.n_j[j] * inv_sy2)
+                    * (th - Expr::c(target.y_bar[j])).square();
+        }
+        g.add_factor("all", FactorKind::Expression, &[expr])
+            .unwrap();
+        let mg = ModelGraph::from_factor_graph("manual", g);
+        let arrow = mg
+            .schur_blocks
+            .iter()
+            .find(|b| b.elim_coords == vec![0, 2, 3, 4, 5])
+            .expect("expected 5D arrowhead block");
+        let sp = arrow
+            .sparse_prec_exprs
+            .clone()
+            .expect("expected SymbolicSparsePrec");
+
+        let counter = EvalCounter::new();
+        let counted = Counted::new(&target, &counter);
+        let spec = SchurCollapseSpec::new(
+            6,
+            arrow.elim_coords.clone(),
+            arrow.core_coords.clone(),
+            arrow.support_pairs.clone(),
+            arrow.cpr_colors.clone(),
+            arrow.n_colors,
+            arrow.prec_parent_core_indices.clone(),
+            1,
+            0,
+        )
+        .expect("valid arrowhead spec");
+        let mut schur = SchurCollapsedTarget::new_exact_secant(&counted, spec);
+
+        // Wrong symbolic precision must be rejected.
+        let mut wrong_sp = sp.clone();
+        wrong_sp.rank1_factors.push(SymbolicQuadFactor {
+            weight: CompiledScalarExpr::from_expr(&Expr::c(3.0)),
+            terms: vec![(0, CompiledScalarExpr::from_expr(&Expr::c(1.0)))],
+        });
+        let (ok_wrong, _) = schur.try_enable_symbolic_sparse_prec(wrong_sp);
+        assert!(!ok_wrong);
+        assert!(!schur.has_symbolic_sparse_prec());
+
+        // Exact symbolic precision verifies in `symbolic_diag_probe_cost(5)` evals.
+        let (ok, probe_evals) = schur.try_enable_symbolic_sparse_prec(sp);
+        assert!(ok);
+        assert_eq!(
+            probe_evals,
+            SchurCollapsedTarget::<Counted<'_, FewGroupTarget>>::symbolic_diag_probe_cost(5)
+        );
+        assert!(schur.has_symbolic_sparse_prec());
+        assert_eq!(schur.lift_draw_eval_cost(), 1);
+
+        // Exact marginal value & gradient parity at moderate AND extreme funnel neck (`log_tau = -18`).
+        for &lt in &[-0.7, 0.4, -18.0] {
+            let before = counter.total();
+            let mut grad = [0.0; 1];
+            let lp = schur.log_density_grad(&[lt], &mut grad);
+            assert_eq!(counter.total() - before, 2);
+            let (lp_exact, grad_exact) = target.exact_marginal(lt);
+            let tol = if lt < -10.0 { 1e-8 } else { 1e-11 };
+            assert!(
+                (lp - lp_exact).abs() < tol,
+                "lt={lt}: lp={lp} exact={lp_exact} diff={}",
+                (lp - lp_exact).abs()
+            );
+            assert!(
+                (grad[0] - grad_exact).abs() < tol,
+                "lt={lt}: grad={} exact={grad_exact} diff={}",
+                grad[0],
+                (grad[0] - grad_exact).abs()
+            );
+        }
+        assert_eq!(schur.recovery_failures(), 0);
+        assert_eq!(schur.stationarity_failures(), 0);
+
+        // Conditional lift costs strictly 1 grad and moments match exact H^{-1}.
+        let before_lift = counter.total();
+        let mut rng = crate::sampling::stream(
+            7,
+            PhaseDomain::Production,
+            0,
+            crate::sampling::StreamTag::BackSample,
+            0,
+        );
+        let draw = schur.lift_draw(&[-0.3], &mut rng).expect("lift ok");
+        assert_eq!(draw.len(), 6);
+        assert_eq!(counter.total() - before_lift, 1);
+
+        let (mean_full, cov_w) = schur.conditional_full_moments(&[-0.3]).expect("moments ok");
+        assert!(mean_full.iter().all(|v| v.is_finite()));
+        assert_eq!(cov_w.len(), 25);
+        // Verify H * cov_w == I_5 at log_tau = -0.3.
+        let inv_t2 = (0.6_f64).exp();
+        let mut h_dense = [0.0_f64; 25];
+        h_dense[0] = 1.0 / (target.sigma_mu * target.sigma_mu) + 4.0 * inv_t2;
+        for j in 0..4 {
+            let idx = 1 + j;
+            h_dense[idx] = -inv_t2;
+            h_dense[idx * 5] = -inv_t2;
+            h_dense[idx * 5 + idx] = inv_t2 + target.n_j[j] * inv_sy2;
+        }
+        for r in 0..5 {
+            for c in 0..5 {
+                let prod: f64 = (0..5).map(|k| h_dense[r * 5 + k] * cov_w[k * 5 + c]).sum();
+                let expected = if r == c { 1.0 } else { 0.0 };
+                assert!(
+                    (prod - expected).abs() < 1e-11,
+                    "H*cov_w[{r},{c}] = {prod} != {expected}"
+                );
+            }
+        }
     }
 }
