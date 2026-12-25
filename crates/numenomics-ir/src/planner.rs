@@ -711,8 +711,12 @@ fn discrete_pass(
         }
         x
     }
-    for f in g.factors() {
+    let mut tables_of_slot: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (fi, f) in g.factors().iter().enumerate() {
         if let FactorKind::FiniteDiscreteTable(t) = &f.kind {
+            for &v in &t.vars {
+                tables_of_slot[v].push(fi);
+            }
             for w in t.vars.windows(2) {
                 let (a, b) = (find(&mut parent, w[0]), find(&mut parent, w[1]));
                 if a != b {
@@ -727,8 +731,10 @@ fn discrete_pass(
         comps.entry(r).or_default().push(s);
     }
     let names: Vec<String> = slot_names(g);
+    let mut factor_stamp = vec![0usize; g.factors().len()];
+    let mut slot_to_local: Vec<Option<usize>> = vec![None; n];
     let mut accepted: Vec<(Vec<usize>, Vec<usize>, discrete::DiscreteMarginalSpec)> = Vec::new();
-    for comp in comps.into_values() {
+    for (comp_idx, comp) in comps.into_values().enumerate() {
         let label = comp
             .iter()
             .map(|&s| names[s].clone())
@@ -742,16 +748,20 @@ fn discrete_pass(
             ));
             continue;
         }
-        let tables: Vec<usize> = g
-            .factors()
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| matches!(&f.kind, FactorKind::FiniteDiscreteTable(t) if t.vars.iter().any(|v| comp.contains(v))))
-            .map(|(i, _)| i)
-            .collect();
-        let local = |s: usize| comp.iter().position(|&c| c == s).unwrap_or(0);
-        let mut cards = Vec::new();
-        let mut los = Vec::new();
+        let stamp = comp_idx + 1;
+        let mut tables: Vec<usize> = Vec::new();
+        for (k, &s) in comp.iter().enumerate() {
+            slot_to_local[s] = Some(k);
+            for &fi in &tables_of_slot[s] {
+                if factor_stamp[fi] != stamp {
+                    factor_stamp[fi] = stamp;
+                    tables.push(fi);
+                }
+            }
+        }
+        tables.sort_unstable();
+        let mut cards = Vec::with_capacity(comp.len());
+        let mut los = Vec::with_capacity(comp.len());
         for &s in &comp {
             let b = &g.blocks()[g.block_of_slot(s).0];
             match b.ty {
@@ -766,15 +776,22 @@ fn discrete_pass(
                 _ => {}
             }
         }
-        let mut specs_tables = Vec::new();
-        let mut scopes = Vec::new();
+        let mut specs_tables = Vec::with_capacity(tables.len());
+        let mut scopes = Vec::with_capacity(tables.len());
         for &ti in &tables {
             let mut t = g.factors()[ti].clone();
             if let FactorKind::FiniteDiscreteTable(ts) = &mut t.kind {
-                ts.vars = ts.vars.iter().map(|&v| local(v)).collect();
+                ts.vars = ts
+                    .vars
+                    .iter()
+                    .map(|&v| slot_to_local[v].unwrap_or(0))
+                    .collect();
                 scopes.push(ts.vars.clone());
             }
             specs_tables.push(t);
+        }
+        for &s in &comp {
+            slot_to_local[s] = None;
         }
         let order = discrete::min_fill_order(comp.len(), &scopes);
         let states = discrete::max_clique_states(&cards, &scopes, &order);
@@ -806,8 +823,13 @@ fn discrete_pass(
     if accepted.is_empty() {
         return Ok(None);
     }
-    let dropped: Vec<usize> = accepted.iter().flat_map(|a| a.0.iter().copied()).collect();
-    let mut sk = skeleton(g, &|s| dropped.contains(&s))?;
+    let mut is_dropped = vec![false; n];
+    for a in &accepted {
+        for &s in &a.0 {
+            is_dropped[s] = true;
+        }
+    }
+    let mut sk = skeleton(g, &|s| is_dropped[s])?;
     let mut consumed = vec![false; g.factors().len()];
     for a in &accepted {
         for &t in &a.1 {
@@ -1015,11 +1037,12 @@ fn gaussian_pass(
     cfg: &PlannerConfig,
     decisions: &mut Vec<PlanDecision>,
 ) -> IrResult<Option<(FactorGraph, PassRecord)>> {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     let n = g.dim();
+    let n_slots = g.n_slots();
+    let m_factors = g.factors().len();
     let names = g.coord_names();
-    let mut probe = g.clone();
-    let plates = probe.detect_plates().to_vec();
+    let plates = g.compute_plates();
     let mut inst_of: Vec<Option<usize>> = vec![None; n];
     let mut inst_id = 0;
     for p in &plates {
@@ -1032,7 +1055,7 @@ fn gaussian_pass(
     }
     // Identity-transformed continuous coordinates and their slots.
     let mut slot_of = vec![usize::MAX; n];
-    let mut coord_of_slot: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut coord_of_slot: Vec<Option<usize>> = vec![None; n_slots];
     let mut cand = vec![false; n];
     for b in g.blocks() {
         if matches!(b.ty, VarType::Continuous) {
@@ -1040,31 +1063,28 @@ fn gaussian_pass(
                 let c = b.unc_offset + i;
                 cand[c] = true;
                 slot_of[c] = b.con_offset + i;
-                coord_of_slot.insert(b.con_offset + i, c);
+                coord_of_slot[b.con_offset + i] = Some(c);
             }
         }
     }
-    let instances_touched = |c: usize, extra: &[usize]| -> BTreeSet<usize> {
-        let mut s = BTreeSet::new();
-        for &f in g.factors_of_coord(c) {
-            for &d in &g.factors()[f].scope {
-                if let Some(i) = inst_of[d] {
-                    s.insert(i);
-                }
-            }
-        }
-        for &d in extra {
-            if let Some(i) = inst_of[d] {
-                s.insert(i);
-            }
-        }
-        s
-    };
+    let mut inst_stamp = vec![0usize; inst_id];
+    let mut inst_stamp_ctr = 0usize;
     // Plate preservation: never eliminate a global coordinate adjacent to >= 2 instances.
     let mut refused: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for c in 0..n {
         if cand[c] && inst_of[c].is_none() {
-            let k = instances_touched(c, &[]).len();
+            inst_stamp_ctr += 1;
+            let mut k = 0usize;
+            for &f in g.factors_of_coord(c) {
+                for &d in &g.factors()[f].scope {
+                    if let Some(ii) = inst_of[d]
+                        && inst_stamp[ii] != inst_stamp_ctr
+                    {
+                        inst_stamp[ii] = inst_stamp_ctr;
+                        k += 1;
+                    }
+                }
+            }
             if k >= 2 {
                 cand[c] = false;
                 let blk = g.blocks()[g.block_of_coord(c).0].name.clone();
@@ -1081,22 +1101,35 @@ fn gaussian_pass(
             &format!("{count} global coordinate(s) kept: eliminating them would couple {k} conditionally independent plate instances (fill-in destroys plate factorization)"),
         ));
     }
-    // Iterative pruning to the maximal log-quadratic candidate set.
+    // Worklist-driven fixpoint pruning to the maximal log-quadratic candidate set.
     let mut dropped_reason: BTreeMap<String, String> = BTreeMap::new();
-    loop {
-        let mut changed = false;
-        for f in g.factors() {
-            let wc: Vec<usize> = f.scope.iter().copied().filter(|&c| cand[c]).collect();
+    let mut worklist: Vec<usize> = (0..m_factors).collect();
+    let mut next_worklist: Vec<usize> = Vec::new();
+    let mut in_next = vec![false; m_factors];
+    let mut coord_to_local: Vec<Option<usize>> = vec![None; n];
+    let mut wc: Vec<usize> = Vec::new();
+    let mut bad: Vec<usize> = Vec::new();
+    while !worklist.is_empty() {
+        for &fi in &worklist {
+            let f = &g.factors()[fi];
+            wc.clear();
+            wc.extend(f.scope.iter().copied().filter(|&c| cand[c]));
             if wc.is_empty() {
                 continue;
             }
-            let mut drop_c = |c: usize, why: String, cand: &mut Vec<bool>| {
+            let mut drop_c = |c: usize, why: String, cand: &mut [bool]| {
                 cand[c] = false;
                 let blk = g.blocks()[g.block_of_coord(c).0].name.clone();
                 dropped_reason.entry(blk).or_insert(why);
+                for &nf in g.factors_of_coord(c) {
+                    if !in_next[nf] {
+                        in_next[nf] = true;
+                        next_worklist.push(nf);
+                    }
+                }
             };
             if !gaussian::quadratic_capable(&f.kind) {
-                for c in wc {
+                for &c in &wc {
                     drop_c(
                         c,
                         format!(
@@ -1107,22 +1140,33 @@ fn gaussian_pass(
                         &mut cand,
                     );
                 }
-                changed = true;
                 continue;
             }
-            let idx_of = |set: &[usize]| {
-                let set = set.to_vec();
-                let cos = coord_of_slot.clone();
-                move |s: usize| cos.get(&s).and_then(|c| set.iter().position(|x| x == c))
-            };
-            if gaussian::member_form(&mut f.clone(), &idx_of(&wc)).is_some() {
+            for (local_idx, &c) in wc.iter().enumerate() {
+                coord_to_local[c] = Some(local_idx);
+            }
+            let joint_ok = gaussian::member_form(&mut f.clone(), &|s| {
+                coord_of_slot[s].and_then(|c| coord_to_local[c])
+            })
+            .is_some();
+            for &c in &wc {
+                coord_to_local[c] = None;
+            }
+            if joint_ok {
                 continue;
             }
-            let bad: Vec<usize> = wc
-                .iter()
-                .copied()
-                .filter(|&c| gaussian::member_form(&mut f.clone(), &idx_of(&[c])).is_none())
-                .collect();
+            bad.clear();
+            for &c in &wc {
+                coord_to_local[c] = Some(0);
+                let ok_single = gaussian::member_form(&mut f.clone(), &|s| {
+                    coord_of_slot[s].and_then(|cc| coord_to_local[cc])
+                })
+                .is_some();
+                coord_to_local[c] = None;
+                if !ok_single {
+                    bad.push(c);
+                }
+            }
             if bad.is_empty() {
                 let c = *wc
                     .iter()
@@ -1137,15 +1181,17 @@ fn gaussian_pass(
                     &mut cand,
                 );
             } else {
-                for c in bad {
+                for &c in &bad {
                     drop_c(c, format!("enters `{}` non-affinely", f.label), &mut cand);
                 }
             }
-            changed = true;
         }
-        if !changed {
-            break;
+        for &nf in &next_worklist {
+            in_next[nf] = false;
         }
+        next_worklist.sort_unstable();
+        core::mem::swap(&mut worklist, &mut next_worklist);
+        next_worklist.clear();
     }
     for (blk, why) in &dropped_reason {
         decisions.push(PlanDecision::info("not_log_quadratic", blk, why));
@@ -1160,7 +1206,8 @@ fn gaussian_pass(
         x
     }
     for f in g.factors() {
-        let wc: Vec<usize> = f.scope.iter().copied().filter(|&c| cand[c]).collect();
+        wc.clear();
+        wc.extend(f.scope.iter().copied().filter(|&c| cand[c]));
         for w in wc.windows(2) {
             let (a, b) = (find(&mut parent, w[0]), find(&mut parent, w[1]));
             if a != b {
@@ -1183,26 +1230,22 @@ fn gaussian_pass(
         .map(|r| r.0)
         .ok();
     let zeros_disc = vec![0i64; g.n_discrete()];
+    let mut factor_stamp = vec![0usize; m_factors];
+    let mut slot_to_local: Vec<Option<usize>> = vec![None; n_slots];
     let mut accepted: Vec<(Vec<usize>, Vec<usize>, gaussian::GaussianMarginalSpec)> = Vec::new();
     let mut summary: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for comp in comps.into_values() {
-        let members: Vec<usize> = g
-            .factors()
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.scope.iter().any(|c| comp.contains(c)))
-            .map(|(i, _)| i)
-            .collect();
-        let mut fill: BTreeSet<usize> = BTreeSet::new();
-        for &m in &members {
-            fill.extend(
-                g.factors()[m]
-                    .scope
-                    .iter()
-                    .copied()
-                    .filter(|c| !comp.contains(c)),
-            );
+    for (comp_idx, comp) in comps.into_values().enumerate() {
+        let f_stamp = comp_idx + 1;
+        let mut members: Vec<usize> = Vec::new();
+        for &c in &comp {
+            for &fi in g.factors_of_coord(c) {
+                if factor_stamp[fi] != f_stamp {
+                    factor_stamp[fi] = f_stamp;
+                    members.push(fi);
+                }
+            }
         }
+        members.sort_unstable();
         let label = if comp.len() <= 4 {
             comp.iter()
                 .map(|&c| names[c].clone())
@@ -1216,15 +1259,31 @@ fn gaussian_pass(
                 comp.len()
             )
         };
-        let fill_v: Vec<usize> = fill.iter().copied().collect();
-        let own: BTreeSet<usize> = comp.iter().filter_map(|&c| inst_of[c]).collect();
-        let mut fill_insts: BTreeSet<usize> = fill_v.iter().filter_map(|&c| inst_of[c]).collect();
-        fill_insts.extend(own.iter().copied());
-        if fill_insts.len() >= 2 {
+        inst_stamp_ctr += 1;
+        let mut fill_inst_count = 0usize;
+        for &c in &comp {
+            if let Some(ii) = inst_of[c]
+                && inst_stamp[ii] != inst_stamp_ctr
+            {
+                inst_stamp[ii] = inst_stamp_ctr;
+                fill_inst_count += 1;
+            }
+        }
+        for &m in &members {
+            for &c in &g.factors()[m].scope {
+                if let Some(ii) = inst_of[c]
+                    && inst_stamp[ii] != inst_stamp_ctr
+                {
+                    inst_stamp[ii] = inst_stamp_ctr;
+                    fill_inst_count += 1;
+                }
+            }
+        }
+        if fill_inst_count >= 2 {
             decisions.push(PlanDecision::new(
                 DecisionKind::Refused,
                 &label,
-                &format!("fill-in would couple {} plate instances", fill_insts.len()),
+                &format!("fill-in would couple {fill_inst_count} plate instances"),
             ));
             continue;
         }
@@ -1240,15 +1299,16 @@ fn gaussian_pass(
             ));
             continue;
         }
-        let comp_slots: Vec<usize> = comp.iter().map(|&c| slot_of[c]).collect();
-        let w_index = |s: usize| comp_slots.iter().position(|&x| x == s);
-        let mut spec_members = Vec::new();
-        let mut forms = Vec::new();
+        for (local_idx, &c) in comp.iter().enumerate() {
+            slot_to_local[slot_of[c]] = Some(local_idx);
+        }
+        let mut spec_members = Vec::with_capacity(members.len());
+        let mut forms = Vec::with_capacity(members.len());
         let mut hoisted = false;
         let mut ok = true;
         for &m in &members {
             let mut node = g.factors()[m].clone();
-            match gaussian::member_form(&mut node, &w_index) {
+            match gaussian::member_form(&mut node, &|s| slot_to_local[s]) {
                 Some(form) => {
                     if let FactorKind::LinearGaussian(lg) = &node.kind {
                         hoisted |= lg.hoisted.is_some();
@@ -1258,6 +1318,9 @@ fn gaussian_pass(
                 }
                 None => ok = false,
             }
+        }
+        for &c in &comp {
+            slot_to_local[slot_of[c]] = None;
         }
         if !ok {
             continue;
@@ -1303,11 +1366,13 @@ fn gaussian_pass(
     if accepted.is_empty() {
         return Ok(None);
     }
-    let dropped: BTreeSet<usize> = accepted
-        .iter()
-        .flat_map(|a| a.0.iter().map(|&c| slot_of[c]))
-        .collect();
-    let mut sk = skeleton(g, &|s| dropped.contains(&s))?;
+    let mut is_dropped = vec![false; n_slots];
+    for a in &accepted {
+        for &c in &a.0 {
+            is_dropped[slot_of[c]] = true;
+        }
+    }
+    let mut sk = skeleton(g, &|s| is_dropped[s])?;
     let mut consumed = vec![false; g.factors().len()];
     for a in &accepted {
         for &m in &a.1 {

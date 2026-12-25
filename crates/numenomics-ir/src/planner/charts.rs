@@ -446,7 +446,7 @@ pub fn apply_partial_non_center_chart(
             "partial non-centering chart requires at least one rule".into(),
         ));
     }
-    let mut child_slots = Vec::with_capacity(spec.rules.len());
+    let mut child_rule_of_slot: Vec<Option<usize>> = vec![None; g.n_slots()];
     for (i, r) in spec.rules.iter().enumerate() {
         if r.child_slot >= g.n_slots() || r.scale_parent_slot >= g.n_slots() {
             return Err(IrError::InvalidGraph(
@@ -469,7 +469,7 @@ pub fn apply_partial_non_center_chart(
                 "partial non-centering rule parameters must be finite".into(),
             ));
         }
-        if child_slots.contains(&r.child_slot) {
+        if child_rule_of_slot[r.child_slot].is_some() {
             return Err(IrError::InvalidGraph(format!(
                 "duplicate child_slot {} at rule {i}",
                 r.child_slot
@@ -483,12 +483,12 @@ pub fn apply_partial_non_center_chart(
                 "partial non-centering chart requires Continuous child slots".into(),
             ));
         }
-        child_slots.push(r.child_slot);
+        child_rule_of_slot[r.child_slot] = Some(i);
     }
     for r in &spec.rules {
-        if child_slots.contains(&r.scale_parent_slot)
+        if child_rule_of_slot[r.scale_parent_slot].is_some()
             || r.loc_parent_slot
-                .is_some_and(|lp| child_slots.contains(&lp))
+                .is_some_and(|lp| child_rule_of_slot[lp].is_some())
         {
             return Err(IrError::PlannerRefused(
                 "partial non-centering parent slot cannot also be a child slot in the same pass"
@@ -500,16 +500,19 @@ pub fn apply_partial_non_center_chart(
     // Group child slots by their original source block so crossed plate families and
     // replicated/global metadata are preserved (never merged into one component).
     let mut source_blocks: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut block_to_group: Vec<Option<usize>> = vec![None; g.blocks().len()];
     for (rule_idx, r) in spec.rules.iter().enumerate() {
         let bid = g.block_of_slot(r.child_slot).0;
-        if let Some((_, list)) = source_blocks.iter_mut().find(|(b, _)| *b == bid) {
-            list.push(rule_idx);
+        if let Some(gi) = block_to_group[bid] {
+            source_blocks[gi].1.push(rule_idx);
         } else {
+            let gi = source_blocks.len();
+            block_to_group[bid] = Some(gi);
             source_blocks.push((bid, vec![rule_idx]));
         }
     }
 
-    let mut sk = skeleton(g, &|s| child_slots.contains(&s))?;
+    let mut sk = skeleton(g, &|s| child_rule_of_slot[s].is_some())?;
     let mut u_slot_for_rule = vec![0usize; spec.rules.len()];
     let multi_source = source_blocks.len() > 1;
     for (bid, rule_indices) in &source_blocks {
@@ -553,7 +556,7 @@ pub fn apply_partial_non_center_chart(
     }
 
     let f_sub = |s: usize| -> Expr {
-        if let Some(k) = child_slots.iter().position(|&c| c == s) {
+        if let Some(k) = child_rule_of_slot[s] {
             subst[k].clone()
         } else {
             Expr::Slot(slot_map[s].unwrap_or(usize::MAX))

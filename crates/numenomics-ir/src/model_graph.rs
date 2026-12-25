@@ -2,7 +2,9 @@
 //! extraction, certified Schur elimination blocks (Astra §2.1), and zero-allocation
 //! reverse-mode evaluation of scalar expressions.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 
 use numenomics_kernels::v06_checkers::{
     v06_cpr_color_conflict, v06_ir_pass_admit_structural, v06_schur_block_dims_valid,
@@ -564,6 +566,36 @@ fn slot_to_unc_expr(graph: &FactorGraph, s: usize) -> Option<Expr> {
     }
 }
 
+/// Multiply-rotate hasher for small in-memory keys (pointers, node IDs, coord indices).
+#[derive(Clone, Copy, Debug, Default)]
+struct FastHasher(u64);
+
+type FastHash = BuildHasherDefault<FastHasher>;
+
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(u64::from(x));
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+}
+
 /// Convert a factor argument tape node directly to an [`Expr`] in unconstrained coordinates
 /// `u`, checking the root opcode in `O(1)` and memoizing over tape node ids so shared DAG
 /// nodes are never expanded exponentially.
@@ -584,8 +616,7 @@ fn tape_root_to_unc_expr(graph: &FactorGraph, tape: &LocalTape, root: u32) -> Op
         ExitUn(u32, UnOp, u32),
         ExitBin(u32, BinOp, u32, u32),
     }
-    let mut memo: std::collections::HashMap<u32, Option<std::sync::Arc<Expr>>> =
-        std::collections::HashMap::new();
+    let mut memo: HashMap<u32, Option<Arc<Expr>>, FastHash> = HashMap::default();
     let mut stack = vec![Frame::Enter(root)];
     while let Some(frame) = stack.pop() {
         match frame {
@@ -595,10 +626,10 @@ fn tape_root_to_unc_expr(graph: &FactorGraph, tape: &LocalTape, root: u32) -> Op
                 }
                 match nodes[id as usize] {
                     TNode::Const(x) => {
-                        memo.insert(id, Some(std::sync::Arc::new(Expr::Const(x))));
+                        memo.insert(id, Some(Arc::new(Expr::Const(x))));
                     }
                     TNode::Slot(s) => {
-                        memo.insert(id, slot_to_unc_expr(graph, s).map(std::sync::Arc::new));
+                        memo.insert(id, slot_to_unc_expr(graph, s).map(Arc::new));
                     }
                     TNode::Hole => {
                         memo.insert(id, None);
@@ -619,7 +650,7 @@ fn tape_root_to_unc_expr(graph: &FactorGraph, tape: &LocalTape, root: u32) -> Op
                     memo.insert(id, None);
                     continue;
                 };
-                memo.insert(id, Some(std::sync::Arc::new(Expr::clone(ea).apply(op))));
+                memo.insert(id, Some(Arc::new(Expr::clone(ea).apply(op))));
             }
             Frame::ExitBin(id, op, a, b) => {
                 let (Some(Some(ea)), Some(Some(eb))) = (memo.get(&a), memo.get(&b)) else {
@@ -628,18 +659,14 @@ fn tape_root_to_unc_expr(graph: &FactorGraph, tape: &LocalTape, root: u32) -> Op
                 };
                 memo.insert(
                     id,
-                    Some(std::sync::Arc::new(make_bin(
-                        op,
-                        Expr::clone(ea),
-                        Expr::clone(eb),
-                    ))),
+                    Some(Arc::new(make_bin(op, Expr::clone(ea), Expr::clone(eb)))),
                 );
             }
         }
     }
     memo.remove(&root)
         .flatten()
-        .map(|arc| std::sync::Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
+        .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
 }
 
 #[allow(clippy::float_cmp)]
@@ -655,70 +682,108 @@ fn make_bin(op: BinOp, a: Expr, b: Expr) -> Expr {
 }
 
 #[allow(clippy::float_cmp)]
-fn simplify_expr(e: &Expr) -> Expr {
-    match e {
-        Expr::Const(x) => {
-            if *x == 0.0 {
-                Expr::Const(0.0)
+fn simplify_un_reduced(op: UnOp, sa: Arc<Expr>) -> Arc<Expr> {
+    match (op, sa.as_ref()) {
+        (UnOp::Neg, Expr::Un(UnOp::Neg, inner))
+        | (UnOp::Ln, Expr::Un(UnOp::Exp, inner))
+        | (UnOp::Exp, Expr::Un(UnOp::Ln, inner))
+        | (UnOp::Recip, Expr::Un(UnOp::Recip, inner)) => Arc::clone(inner),
+        (UnOp::Neg, Expr::Const(x)) => Arc::new(Expr::Const(if *x == 0.0 { 0.0 } else { -*x })),
+        (UnOp::Abs, Expr::Const(x)) => Arc::new(Expr::Const(x.abs())),
+        (UnOp::Abs, inner) if prove_strictly_positive(inner) => sa,
+        (UnOp::Abs, inner) if prove_strictly_negative(inner) => simplify_un_reduced(UnOp::Neg, sa),
+        (UnOp::Square, Expr::Const(x)) => Arc::new(Expr::Const(x * x)),
+        (UnOp::Recip, Expr::Const(x)) => Arc::new(Expr::Const(1.0 / x)),
+        (UnOp::Ln, Expr::Const(x)) if *x > 0.0 => Arc::new(Expr::Const(x.ln())),
+        _ => Arc::new(Expr::Un(op, sa)),
+    }
+}
+
+#[allow(clippy::float_cmp)]
+fn simplify_bin_reduced(op: BinOp, sa: Arc<Expr>, sb: Arc<Expr>) -> Arc<Expr> {
+    match (op, sa.as_ref(), sb.as_ref()) {
+        (BinOp::Add, Expr::Const(0.0), _) | (BinOp::Mul, Expr::Const(1.0), _) => sb,
+        (BinOp::Add | BinOp::Sub, _, Expr::Const(0.0))
+        | (BinOp::Mul | BinOp::Div, _, Expr::Const(1.0)) => sa,
+        (BinOp::Sub, Expr::Const(0.0), _) | (BinOp::Mul, Expr::Const(-1.0), _) => {
+            simplify_un_reduced(UnOp::Neg, sb)
+        }
+        (BinOp::Mul | BinOp::Div, Expr::Const(0.0), _) | (BinOp::Mul, _, Expr::Const(0.0)) => {
+            Arc::new(Expr::Const(0.0))
+        }
+        (BinOp::Mul | BinOp::Div, _, Expr::Const(-1.0)) => simplify_un_reduced(UnOp::Neg, sa),
+        (BinOp::Mul, Expr::Const(c1), Expr::Bin(BinOp::Mul, c2, rest)) => {
+            if let Expr::Const(v2) = **c2 {
+                simplify_bin_reduced(BinOp::Mul, Arc::new(Expr::Const(c1 * v2)), Arc::clone(rest))
             } else {
-                Expr::Const(*x)
+                Arc::new(Expr::Bin(op, sa, sb))
             }
         }
-        Expr::Slot(_) | Expr::Hole => e.clone(),
-        Expr::Un(op, a) => {
-            let sa = simplify_expr(a);
-            match (op, &sa) {
-                (UnOp::Neg, Expr::Un(UnOp::Neg, inner))
-                | (UnOp::Ln, Expr::Un(UnOp::Exp, inner))
-                | (UnOp::Exp, Expr::Un(UnOp::Ln, inner))
-                | (UnOp::Recip, Expr::Un(UnOp::Recip, inner)) => (**inner).clone(),
-                (UnOp::Neg, Expr::Const(x)) => Expr::Const(if *x == 0.0 { 0.0 } else { -*x }),
-                (UnOp::Abs, Expr::Const(x)) => Expr::Const(x.abs()),
-                (UnOp::Abs, inner) if prove_strictly_positive(inner) => inner.clone(),
-                (UnOp::Abs, inner) if prove_strictly_negative(inner) => {
-                    simplify_expr(&-inner.clone())
-                }
-                (UnOp::Square, Expr::Const(x)) => Expr::Const(x * x),
-                (UnOp::Recip, Expr::Const(x)) => Expr::Const(1.0 / x),
-                (UnOp::Ln, Expr::Const(x)) if *x > 0.0 => Expr::Const(x.ln()),
-                _ => sa.apply(*op),
+        (BinOp::Mul, Expr::Const(c1), Expr::Bin(BinOp::Div, num, den)) => {
+            if let Expr::Const(v) = **num {
+                simplify_bin_reduced(BinOp::Div, Arc::new(Expr::Const(c1 * v)), Arc::clone(den))
+            } else {
+                Arc::new(Expr::Bin(op, sa, sb))
             }
+        }
+        (BinOp::Mul, Expr::Const(c1), Expr::Un(UnOp::Neg, inner)) => {
+            simplify_bin_reduced(BinOp::Mul, Arc::new(Expr::Const(-c1)), Arc::clone(inner))
+        }
+        (BinOp::Mul, Expr::Un(UnOp::Neg, inner), Expr::Const(c2)) => {
+            simplify_bin_reduced(BinOp::Mul, Arc::new(Expr::Const(-c2)), Arc::clone(inner))
+        }
+        _ => {
+            if !matches!(op, BinOp::LogAddExp | BinOp::LogDiffExp)
+                && let (Expr::Const(x), Expr::Const(y)) = (sa.as_ref(), sb.as_ref())
+            {
+                let v = match op {
+                    BinOp::Add => x + y,
+                    BinOp::Sub => x - y,
+                    BinOp::Mul => x * y,
+                    BinOp::Div => x / y,
+                    BinOp::LogAddExp | BinOp::LogDiffExp => unreachable!(),
+                };
+                return Arc::new(Expr::Const(if v == 0.0 { 0.0 } else { v }));
+            }
+            Arc::new(Expr::Bin(op, sa, sb))
+        }
+    }
+}
+
+#[allow(clippy::float_cmp)]
+fn simplify_expr_dag(e: &Expr, memo: &mut HashMap<*const Expr, Arc<Expr>, FastHash>) -> Arc<Expr> {
+    let key = std::ptr::from_ref(e);
+    if let Some(cached) = memo.get(&key) {
+        return Arc::clone(cached);
+    }
+    let res = match e {
+        Expr::Const(x) => Arc::new(Expr::Const(if *x == 0.0 { 0.0 } else { *x })),
+        Expr::Slot(_) | Expr::Hole => Arc::new(e.clone()),
+        Expr::Un(op, a) => {
+            let sa = simplify_expr_dag(a, memo);
+            simplify_un_reduced(*op, sa)
         }
         Expr::Bin(op, a, b) => {
-            let sa = simplify_expr(a);
-            let sb = simplify_expr(b);
-            match (op, &sa, &sb) {
-                (BinOp::Add, Expr::Const(0.0), _) | (BinOp::Mul, Expr::Const(1.0), _) => sb,
-                (BinOp::Add | BinOp::Sub, _, Expr::Const(0.0))
-                | (BinOp::Mul | BinOp::Div, _, Expr::Const(1.0)) => sa,
-                (BinOp::Sub, Expr::Const(0.0), _) | (BinOp::Mul, Expr::Const(-1.0), _) => {
-                    simplify_expr(&-sb)
-                }
-                (BinOp::Mul | BinOp::Div, Expr::Const(0.0), _)
-                | (BinOp::Mul, _, Expr::Const(0.0)) => Expr::Const(0.0),
-                (BinOp::Mul | BinOp::Div, _, Expr::Const(-1.0)) => simplify_expr(&-sa),
-                (BinOp::Mul, Expr::Const(c1), Expr::Bin(BinOp::Mul, c2, rest)) => {
-                    if let Expr::Const(v2) = **c2 {
-                        simplify_expr(&(Expr::Const(c1 * v2) * (**rest).clone()))
-                    } else {
-                        make_bin(*op, sa, sb)
-                    }
-                }
-                (BinOp::Mul, Expr::Const(c1), Expr::Bin(BinOp::Div, num, den)) => {
-                    if let Expr::Const(v) = **num {
-                        simplify_expr(&(Expr::Const(c1 * v) / (**den).clone()))
-                    } else {
-                        make_bin(*op, sa, sb)
-                    }
-                }
-                (BinOp::Mul, Expr::Const(c1), Expr::Un(UnOp::Neg, inner)) => {
-                    simplify_expr(&(Expr::Const(-c1) * (**inner).clone()))
-                }
-                (BinOp::Mul, Expr::Un(UnOp::Neg, inner), Expr::Const(c2)) => {
-                    simplify_expr(&(Expr::Const(-c2) * (**inner).clone()))
-                }
-                _ => make_bin(*op, sa, sb),
-            }
+            let sa = simplify_expr_dag(a, memo);
+            let sb = simplify_expr_dag(b, memo);
+            simplify_bin_reduced(*op, sa, sb)
+        }
+    };
+    memo.insert(key, Arc::clone(&res));
+    res
+}
+
+#[allow(clippy::float_cmp)]
+fn simplify_expr(e: &Expr) -> Expr {
+    match e {
+        Expr::Const(x) => Expr::Const(if *x == 0.0 { 0.0 } else { *x }),
+        Expr::Slot(_) | Expr::Hole => e.clone(),
+        _ => {
+            // Root `e` stays borrowed for the entire call, so every subexpression pointer
+            // in `memo` remains live (no ABA possible).
+            let mut memo: HashMap<*const Expr, Arc<Expr>, FastHash> = HashMap::default();
+            let arc = simplify_expr_dag(e, &mut memo);
+            Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())
         }
     }
 }
@@ -764,39 +829,95 @@ fn simplify_ln(e: &Expr) -> Expr {
     }
 }
 
-fn prove_strictly_positive(e: &Expr) -> bool {
-    match e {
-        Expr::Const(x) => x.is_finite() && *x > 0.0,
-        Expr::Un(UnOp::Exp | UnOp::Softplus | UnOp::Sigmoid, _) => true,
-        Expr::Un(UnOp::Recip | UnOp::Sqrt, a) => prove_strictly_positive(a),
-        Expr::Un(UnOp::Neg, a) => prove_strictly_negative(a),
-        Expr::Un(UnOp::Square | UnOp::PowI(2), a) => {
-            prove_strictly_positive(a) || prove_strictly_negative(a)
+/// Compute provable strict sign of `e`: `1` (strictly positive), `-1` (strictly negative),
+/// or `0` (unknown), memoizing over shared `Arc<Expr>` DAGs once depth exceeds a small limit.
+fn prove_sign(e: &Expr) -> i8 {
+    fn shallow(e: &Expr, depth: u8) -> Option<i8> {
+        if depth == 0 {
+            return None;
         }
-        Expr::Bin(BinOp::Mul | BinOp::Div, a, b) => {
-            (prove_strictly_positive(a) && prove_strictly_positive(b))
-                || (prove_strictly_negative(a) && prove_strictly_negative(b))
-        }
-        Expr::Bin(BinOp::Add, a, b) => {
-            (prove_strictly_positive(a)
-                && (prove_strictly_positive(b) || b.as_const() == Some(0.0)))
-                || (prove_strictly_positive(b) && a.as_const() == Some(0.0))
-        }
-        _ => false,
+        let d = depth - 1;
+        Some(match e {
+            Expr::Const(x) => {
+                if !x.is_finite() {
+                    0
+                } else if *x > 0.0 {
+                    1
+                } else if *x < 0.0 {
+                    -1
+                } else {
+                    0
+                }
+            }
+            Expr::Un(UnOp::Exp | UnOp::Softplus | UnOp::Sigmoid, _) => 1,
+            Expr::Un(UnOp::Neg, a) => -shallow(a, d)?,
+            Expr::Un(UnOp::Recip, a) => shallow(a, d)?,
+            Expr::Un(UnOp::Sqrt, a) => i8::from(shallow(a, d)? == 1),
+            Expr::Un(UnOp::Square | UnOp::PowI(2), a) => i8::from(shallow(a, d)? != 0),
+            Expr::Bin(BinOp::Mul | BinOp::Div, a, b) => shallow(a, d)? * shallow(b, d)?,
+            Expr::Bin(BinOp::Add, a, b) => {
+                let sa = shallow(a, d)?;
+                let sb = shallow(b, d)?;
+                i8::from(
+                    (sa == 1 && (sb == 1 || b.as_const() == Some(0.0)))
+                        || (sb == 1 && a.as_const() == Some(0.0)),
+                )
+            }
+            _ => 0,
+        })
     }
+
+    if let Some(s) = shallow(e, 10) {
+        return s;
+    }
+
+    fn dag(e: &Expr, memo: &mut HashMap<*const Expr, i8, FastHash>) -> i8 {
+        let key = std::ptr::from_ref(e);
+        if let Some(&s) = memo.get(&key) {
+            return s;
+        }
+        let s = match e {
+            Expr::Const(x) => {
+                if !x.is_finite() {
+                    0
+                } else if *x > 0.0 {
+                    1
+                } else if *x < 0.0 {
+                    -1
+                } else {
+                    0
+                }
+            }
+            Expr::Un(UnOp::Exp | UnOp::Softplus | UnOp::Sigmoid, _) => 1,
+            Expr::Un(UnOp::Neg, a) => -dag(a, memo),
+            Expr::Un(UnOp::Recip, a) => dag(a, memo),
+            Expr::Un(UnOp::Sqrt, a) => i8::from(dag(a, memo) == 1),
+            Expr::Un(UnOp::Square | UnOp::PowI(2), a) => i8::from(dag(a, memo) != 0),
+            Expr::Bin(BinOp::Mul | BinOp::Div, a, b) => dag(a, memo) * dag(b, memo),
+            Expr::Bin(BinOp::Add, a, b) => {
+                let sa = dag(a, memo);
+                let sb = dag(b, memo);
+                i8::from(
+                    (sa == 1 && (sb == 1 || b.as_const() == Some(0.0)))
+                        || (sb == 1 && a.as_const() == Some(0.0)),
+                )
+            }
+            _ => 0,
+        };
+        memo.insert(key, s);
+        s
+    }
+
+    let mut memo: HashMap<*const Expr, i8, FastHash> = HashMap::default();
+    dag(e, &mut memo)
+}
+
+fn prove_strictly_positive(e: &Expr) -> bool {
+    prove_sign(e) == 1
 }
 
 fn prove_strictly_negative(e: &Expr) -> bool {
-    match e {
-        Expr::Const(x) => x.is_finite() && *x < 0.0,
-        Expr::Un(UnOp::Neg, a) => prove_strictly_positive(a),
-        Expr::Un(UnOp::Recip, a) => prove_strictly_negative(a),
-        Expr::Bin(BinOp::Mul | BinOp::Div, a, b) => {
-            (prove_strictly_positive(a) && prove_strictly_negative(b))
-                || (prove_strictly_negative(a) && prove_strictly_positive(b))
-        }
-        _ => false,
-    }
+    prove_sign(e) == -1
 }
 
 fn expr_slots(e: &Expr) -> Vec<usize> {
@@ -926,13 +1047,25 @@ fn looks_like_data_likelihood_residual(rest: &Expr) -> bool {
     })
 }
 
-/// Probe finiteness and non-degeneracy of a candidate log-scale expression at two distinct points.
-fn probe_phi_finite(phi: &CompiledScalarExpr, dim: usize) -> bool {
-    let mut scratch = TapeScratch::default();
-    let u1: Vec<f64> = (0..dim).map(|i| 0.13 + 0.017 * ((i % 7) as f64)).collect();
-    let u2: Vec<f64> = (0..dim).map(|i| -0.21 + 0.023 * ((i % 5) as f64)).collect();
-    let v1 = phi.eval_val(&u1, &mut scratch);
-    let v2 = phi.eval_val(&u2, &mut scratch);
+/// Fast flat pre-filter over a factor's tape nodes: returns `false` if the tape cannot
+/// contain a squared factor (`Square`, `PowI(2)`, or `Mul(a, b)` with identical operands).
+fn tape_may_contain_square(tape: &LocalTape) -> bool {
+    tape.nodes.iter().any(|n| match *n {
+        TNode::Un(UnOp::Square | UnOp::PowI(2), _) => true,
+        TNode::Bin(BinOp::Mul, a, b) => a == b || tape.nodes[a as usize] == tape.nodes[b as usize],
+        _ => false,
+    })
+}
+
+/// Probe finiteness and non-degeneracy of a candidate log-scale expression at two precomputed points.
+fn probe_phi_finite_with(
+    phi: &CompiledScalarExpr,
+    u1: &[f64],
+    u2: &[f64],
+    scratch: &mut TapeScratch,
+) -> bool {
+    let v1 = phi.eval_val(u1, scratch);
+    let v2 = phi.eval_val(u2, scratch);
     v1.is_finite() && v2.is_finite()
 }
 
@@ -946,8 +1079,13 @@ struct CandidateSqTerm {
     inner: Expr,
 }
 
+#[allow(clippy::too_many_lines)]
 fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
     let dim = graph.dim();
+    let probe_u1: Vec<f64> = (0..dim).map(|i| 0.13 + 0.017 * ((i % 7) as f64)).collect();
+    let probe_u2: Vec<f64> = (0..dim).map(|i| -0.21 + 0.023 * ((i % 5) as f64)).collect();
+    let mut probe_scratch = TapeScratch::default();
+
     let mut edges_by_child: BTreeMap<usize, StructuralFunnelEdge> = BTreeMap::new();
     let mut sq_terms: Vec<CandidateSqTerm> = Vec::new();
 
@@ -977,7 +1115,8 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
                     continue;
                 }
                 let log_scale_expr = CompiledScalarExpr::from_expr(&phi_s);
-                if !probe_phi_finite(&log_scale_expr, dim) {
+                if !probe_phi_finite_with(&log_scale_expr, &probe_u1, &probe_u2, &mut probe_scratch)
+                {
                     continue;
                 }
                 let loc_expr =
@@ -998,6 +1137,9 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
                 );
             }
             FactorKind::Expression if f.args.len() == 1 => {
+                if !tape_may_contain_square(&f.tape) {
+                    continue;
+                }
                 let Some(e_u) = tape_root_to_unc_expr(graph, &f.tape, f.args[0]) else {
                     continue;
                 };
@@ -1055,43 +1197,161 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
     }
     let mut sq_slot_counts: BTreeMap<usize, usize> = BTreeMap::new();
     let mut single_slot_scale_children: BTreeSet<usize> = BTreeSet::new();
-    // Precompute tape + linear slots once per `CandidateSqTerm` to avoid rebuilding tapes
-    // inside nested candidate loops.
+    // Precompute tape + joint affine decomposition once per `CandidateSqTerm` to avoid
+    // rebuilding tapes or repeating per-slot `tape.affine` sweeps on wide linear predictors.
+    struct JointSqInfo {
+        /// `(slot, simplified_coeff, coeff_is_nonzero_sign)`
+        terms: Vec<(usize, Expr, bool)>,
+        /// Nonzero constant offset forces `looks_like_data_likelihood_residual(&rest)` to be
+        /// `true` whenever at least one other nonzero-coefficient slot remains in `rest`.
+        offset_nonzero_const: bool,
+        nonzero_term_count: usize,
+    }
     struct PreparedSqTerm {
         tape: LocalTape,
         root: u32,
         slots: Vec<usize>,
         linear_slots: BTreeSet<usize>,
+        joint: Option<JointSqInfo>,
     }
+    let mut slot_to_pos: Vec<Option<usize>> = vec![None; dim];
     let mut prepared: Vec<PreparedSqTerm> = Vec::with_capacity(sq_terms.len());
     for st in &sq_terms {
         let slots = expr_slots(&st.inner);
         let w_slots = expr_slots(&st.neg_two_w);
         let mut tape = LocalTape::new();
         let root = tape.push_expr(&st.inner);
+
+        // Single-pass joint affine attempt over all `slots` in `st.inner` (Affine Restriction Lemma).
+        for (pos, &s) in slots.iter().enumerate() {
+            if s < dim {
+                slot_to_pos[s] = Some(pos);
+            }
+        }
+        let mut joint_tape = tape.clone();
+        let joint_form = if slots.is_empty() {
+            None
+        } else {
+            joint_tape.affine(root, &|s| slot_to_pos.get(s).copied().flatten())
+        };
+        for &s in &slots {
+            if s < dim {
+                slot_to_pos[s] = None;
+            }
+        }
+
+        let joint = joint_form.map(|jf| {
+            let offset_expr = match joint_tape.nodes[jf.offset as usize] {
+                TNode::Const(x) => Expr::Const(x),
+                _ => simplify_expr(&joint_tape.to_expr(jf.offset)),
+            };
+            let offset_val = match offset_expr {
+                Expr::Const(x) => x,
+                _ => offset_expr.eval_f64(&|_| 0.0),
+            };
+            let offset_nonzero_const = (matches!(offset_expr, Expr::Const(_))
+                || expr_slots(&offset_expr).is_empty())
+                && offset_val.is_finite()
+                && offset_val.abs() > 0.0;
+            // Fast path: when offset is a nonzero constant and >= 2 terms have nonzero constant
+            // coefficients, every candidate's residual is guaranteed to look like a data
+            // likelihood residual, so we can skip building Exprs for the remaining terms.
+            if offset_nonzero_const && jf.terms.len() >= 2 {
+                let mut nz = 0usize;
+                for &(_, cnode) in &jf.terms {
+                    let is_nz = match joint_tape.nodes[cnode as usize] {
+                        TNode::Const(v) => v != 0.0,
+                        _ => simplify_expr(&joint_tape.to_expr(cnode)).as_const() != Some(0.0),
+                    };
+                    if is_nz {
+                        nz += 1;
+                        if nz >= 2 {
+                            return JointSqInfo {
+                                terms: Vec::new(),
+                                offset_nonzero_const: true,
+                                nonzero_term_count: nz,
+                            };
+                        }
+                    }
+                }
+            }
+            let mut terms = Vec::with_capacity(jf.terms.len());
+            let mut nonzero_term_count = 0usize;
+            for &(pos, cnode) in &jf.terms {
+                let s = slots[pos];
+                let (ce, is_nz, ok_sign) = if let TNode::Const(v) = joint_tape.nodes[cnode as usize]
+                {
+                    let nz = v != 0.0;
+                    (Expr::Const(v), nz, v.is_finite() && nz)
+                } else {
+                    let ce = simplify_expr(&joint_tape.to_expr(cnode));
+                    let nz = ce.as_const() != Some(0.0);
+                    let ok = nz && (prove_strictly_positive(&ce) || prove_strictly_negative(&ce));
+                    (ce, nz, ok)
+                };
+                if is_nz {
+                    nonzero_term_count += 1;
+                }
+                terms.push((s, ce, ok_sign));
+            }
+            JointSqInfo {
+                terms,
+                offset_nonzero_const,
+                nonzero_term_count,
+            }
+        });
+
         // A single-slot squared term with constant weight and ZERO offset (e.g. `-0.5 * (mu / 2)^2`)
         // marks `mu` as having a constant-scale prior (avoiding data likelihoods like `(theta_j - y_bar_j)^2`).
         if slots.len() == 1 && w_slots.is_empty() {
             let c = slots[0];
-            let mut t = tape.clone();
-            if let Some(form) = t.affine(root, &|s| (s == c).then_some(0))
-                && form.terms.len() == 1
-                && expr_slots(&simplify_expr(&t.to_expr(form.terms[0].1))).is_empty()
-                && simplify_expr(&t.to_expr(form.offset)).as_const() == Some(0.0)
-            {
-                const_prior_slots.insert(c);
+            if let Some(j) = &joint {
+                if j.terms.len() == 1
+                    && expr_slots(&j.terms[0].1).is_empty()
+                    && !j.offset_nonzero_const
+                    && simplify_expr(&st.inner).eval_f64(&|_| 0.0) == 0.0
+                {
+                    let mut t = tape.clone();
+                    if let Some(form) = t.affine(root, &|s| (s == c).then_some(0))
+                        && form.terms.len() == 1
+                        && expr_slots(&simplify_expr(&t.to_expr(form.terms[0].1))).is_empty()
+                        && simplify_expr(&t.to_expr(form.offset)).as_const() == Some(0.0)
+                    {
+                        const_prior_slots.insert(c);
+                    }
+                }
+            } else {
+                let mut t = tape.clone();
+                if let Some(form) = t.affine(root, &|s| (s == c).then_some(0))
+                    && form.terms.len() == 1
+                    && expr_slots(&simplify_expr(&t.to_expr(form.terms[0].1))).is_empty()
+                    && simplify_expr(&t.to_expr(form.offset)).as_const() == Some(0.0)
+                {
+                    const_prior_slots.insert(c);
+                }
             }
         }
         let mut linear_slots = BTreeSet::new();
         // A term with exactly 1 linear slot and a parameter-dependent scale (e.g. `gh / sg`)
         // identifies a genuine marginal child even if a downstream Cholesky term references it.
-        if !looks_like_data_likelihood_residual(&st.inner) {
-            for &s in &slots {
-                let mut t = tape.clone();
-                if t.affine(root, &|x| (x == s).then_some(0))
-                    .is_some_and(|f| f.terms.len() == 1)
-                {
+        let inner_is_data_lik = if let Some(j) = &joint {
+            !slots.is_empty() && j.offset_nonzero_const
+        } else {
+            looks_like_data_likelihood_residual(&st.inner)
+        };
+        if !inner_is_data_lik {
+            if let Some(j) = &joint {
+                for &(s, _, _) in &j.terms {
                     linear_slots.insert(s);
+                }
+            } else {
+                for &s in &slots {
+                    let mut t = tape.clone();
+                    if t.affine(root, &|x| (x == s).then_some(0))
+                        .is_some_and(|f| f.terms.len() == 1)
+                    {
+                        linear_slots.insert(s);
+                    }
                 }
             }
             if linear_slots.len() == 1 && (!w_slots.is_empty() || slots.len() >= 2) {
@@ -1109,6 +1369,7 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
             root,
             slots,
             linear_slots,
+            joint,
         });
     }
 
@@ -1128,54 +1389,136 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
                     && (const_prior_slots.contains(&s)
                         || sq_slot_counts.get(&s).copied().unwrap_or(0) > 1)
             };
+
             let mut valid_candidates: Vec<(usize, Expr, Expr)> = Vec::new();
-            for &c in slots {
-                if edges_by_child.contains_key(&c) || is_location_parent(c) {
+            if let Some(j) = &prep.joint {
+                // Joint-affine fast path (Affine Restriction Lemma):
+                // If offset is a nonzero constant and >= 2 nonzero terms exist, every candidate's
+                // residual still has both the nonzero constant and another parameter slot, so
+                // `looks_like_data_likelihood_residual(&rest)` is guaranteed true for all slots.
+                if j.offset_nonzero_const && j.nonzero_term_count >= 2 {
                     continue;
                 }
-                let mut tape = prep.tape.clone();
-                let root = prep.root;
-                let wi = |s: usize| (s == c).then_some(0);
-                let Some(form) = tape.affine(root, &wi) else {
-                    continue;
-                };
-                if form.terms.len() != 1 {
-                    continue;
-                }
-                let coeff = simplify_expr(&tape.to_expr(form.terms[0].1));
-                let rest = simplify_expr(&tape.to_expr(form.offset));
-                if coeff.as_const() == Some(0.0) {
-                    continue;
-                }
-                if !(prove_strictly_positive(&coeff) || prove_strictly_negative(&coeff)) {
-                    continue;
-                }
-                if looks_like_data_likelihood_residual(&rest) {
-                    continue;
-                }
-                let rest_slots = expr_slots(&rest);
-                if allow_claimed_refs {
-                    // In Pass 2b, check that this candidate's residual is not solely
-                    // another unclaimed non-parent linear candidate.
-                    let other_unclaimed = rest_slots.iter().any(|&s| {
-                        !edges_by_child.contains_key(&s)
-                            && !is_location_parent(s)
-                            && prep.linear_slots.contains(&s)
-                    });
-                    if other_unclaimed {
-                        continue;
-                    }
-                } else {
-                    // Reject terms coupling two distinct unclaimed non-parent candidates
-                    // in Pass 2a so marginal priors claim the root child first.
-                    let has_other_candidate = rest_slots
-                        .iter()
-                        .any(|&s| !is_location_parent(s) && prep.linear_slots.contains(&s));
-                    if has_other_candidate {
-                        continue;
+                // Pre-count non-parent / unclaimed linear slots for O(1) multi-candidate skip.
+                let mut non_parent_linear_count = 0usize;
+                let mut unclaimed_non_parent_linear_count = 0usize;
+                for &(s, ref ce, _) in &j.terms {
+                    if ce.as_const() != Some(0.0)
+                        && prep.linear_slots.contains(&s)
+                        && !is_location_parent(s)
+                    {
+                        non_parent_linear_count += 1;
+                        if !edges_by_child.contains_key(&s) {
+                            unclaimed_non_parent_linear_count += 1;
+                        }
                     }
                 }
-                valid_candidates.push((c, coeff, rest));
+                if (!allow_claimed_refs && non_parent_linear_count >= 2)
+                    || (allow_claimed_refs && unclaimed_non_parent_linear_count >= 2)
+                {
+                    continue;
+                }
+                let mut surviving_c: Option<usize> = None;
+                let mut multiple = false;
+                for &(c, ref ce, ok_sign) in &j.terms {
+                    if !ok_sign || edges_by_child.contains_key(&c) || is_location_parent(c) {
+                        continue;
+                    }
+                    let c_in_lin = ce.as_const() != Some(0.0) && prep.linear_slots.contains(&c);
+                    let other_bad = if allow_claimed_refs {
+                        unclaimed_non_parent_linear_count > usize::from(c_in_lin)
+                    } else {
+                        non_parent_linear_count > usize::from(c_in_lin)
+                    };
+                    if other_bad {
+                        continue;
+                    }
+                    if surviving_c.is_some() {
+                        multiple = true;
+                        break;
+                    }
+                    surviving_c = Some(c);
+                }
+                if multiple {
+                    continue;
+                }
+                if let Some(c) = surviving_c {
+                    let mut tape = prep.tape.clone();
+                    if let Some(form) = tape.affine(prep.root, &|s| (s == c).then_some(0))
+                        && form.terms.len() == 1
+                    {
+                        let coeff = simplify_expr(&tape.to_expr(form.terms[0].1));
+                        let rest = simplify_expr(&tape.to_expr(form.offset));
+                        if coeff.as_const() != Some(0.0)
+                            && (prove_strictly_positive(&coeff) || prove_strictly_negative(&coeff))
+                            && !looks_like_data_likelihood_residual(&rest)
+                        {
+                            let rest_slots = expr_slots(&rest);
+                            let other_conflict = if allow_claimed_refs {
+                                rest_slots.iter().any(|&s| {
+                                    !edges_by_child.contains_key(&s)
+                                        && !is_location_parent(s)
+                                        && prep.linear_slots.contains(&s)
+                                })
+                            } else {
+                                rest_slots.iter().any(|&s| {
+                                    !is_location_parent(s) && prep.linear_slots.contains(&s)
+                                })
+                            };
+                            if !other_conflict {
+                                valid_candidates.push((c, coeff, rest));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &c in slots {
+                    if edges_by_child.contains_key(&c) || is_location_parent(c) {
+                        continue;
+                    }
+                    let mut tape = prep.tape.clone();
+                    let root = prep.root;
+                    let wi = |s: usize| (s == c).then_some(0);
+                    let Some(form) = tape.affine(root, &wi) else {
+                        continue;
+                    };
+                    if form.terms.len() != 1 {
+                        continue;
+                    }
+                    let coeff = simplify_expr(&tape.to_expr(form.terms[0].1));
+                    let rest = simplify_expr(&tape.to_expr(form.offset));
+                    if coeff.as_const() == Some(0.0) {
+                        continue;
+                    }
+                    if !(prove_strictly_positive(&coeff) || prove_strictly_negative(&coeff)) {
+                        continue;
+                    }
+                    if looks_like_data_likelihood_residual(&rest) {
+                        continue;
+                    }
+                    let rest_slots = expr_slots(&rest);
+                    if allow_claimed_refs {
+                        let other_unclaimed = rest_slots.iter().any(|&s| {
+                            !edges_by_child.contains_key(&s)
+                                && !is_location_parent(s)
+                                && prep.linear_slots.contains(&s)
+                        });
+                        if other_unclaimed {
+                            continue;
+                        }
+                    } else {
+                        let has_other_candidate = rest_slots
+                            .iter()
+                            .any(|&s| !is_location_parent(s) && prep.linear_slots.contains(&s));
+                        if has_other_candidate {
+                            continue;
+                        }
+                    }
+                    valid_candidates.push((c, coeff, rest));
+                    if valid_candidates.len() > 1 {
+                        break;
+                    }
+                }
             }
             if valid_candidates.len() != 1 {
                 continue;
@@ -1194,7 +1537,7 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
                 continue;
             }
             let log_scale_expr = CompiledScalarExpr::from_expr(&phi_expr);
-            if !probe_phi_finite(&log_scale_expr, dim) {
+            if !probe_phi_finite_with(&log_scale_expr, &probe_u1, &probe_u2, &mut probe_scratch) {
                 continue;
             }
             let (loc_expr, mu_deps) = if rest.as_const() == Some(0.0) {
@@ -1270,11 +1613,289 @@ fn kahn_topological_sort(
 // Certified Schur block extraction (Astra §2.1 + Anneal v06_checkers)
 // =======================================================================================
 
+struct JointContTerm {
+    unc_coord: usize,
+    cnode_slots: Vec<usize>,
+    cnode_unc_expr: Option<Expr>,
+    cnode_strict_sign: bool,
+}
+
+struct CachedSqTerm {
+    weight_slots: Vec<usize>,
+    weight_strictly_neg: bool,
+    weight_unc_expr: Option<Expr>,
+    payload_tape: LocalTape,
+    payload_root: u32,
+    /// Present when `payload` is jointly affine in all continuous slots it touches
+    /// (Affine Restriction Lemma: restricting to any `W ⊆ Continuous` needs no re-parse).
+    joint_cont_affine: Option<Vec<JointContTerm>>,
+}
+
+struct CachedNonSqTerm {
+    tape: LocalTape,
+    root: u32,
+    /// `true` if jointly affine in all continuous slots it touches.
+    joint_cont_affine: bool,
+}
+
+enum ParsedExprFactor {
+    TooComplex,
+    Parsed {
+        sq_terms: Vec<CachedSqTerm>,
+        non_sq_terms: Vec<CachedNonSqTerm>,
+        /// Continuous unconstrained coordinates appearing in any squared term's weight.
+        weight_cont_coords: HashSet<usize, FastHash>,
+        /// Inverted index: continuous unconstrained coordinate -> indices into `sq_terms`.
+        sq_by_coord: HashMap<usize, Vec<usize>, FastHash>,
+        /// Inverted index: continuous unconstrained coordinate -> indices into `non_sq_terms`.
+        non_sq_by_coord: HashMap<usize, Vec<usize>, FastHash>,
+    },
+}
+
+/// Lazy per-factor cache shared across all `certify_schur_block` calls within one
+/// `extract_certified_schur_blocks` invocation.
+struct SchurFactorCache {
+    /// For each constrained slot `s`, `Some(unc_coord)` if `s` belongs to a `Continuous` block.
+    cont_slot_to_unc: Vec<Option<usize>>,
+    /// Lazily parsed `FactorKind::Expression` factors indexed by factor id.
+    expr_factors: Vec<Option<ParsedExprFactor>>,
+    /// Reusable stamp buffer for gathering touching factors of a candidate block.
+    factor_stamp: Vec<usize>,
+    factor_stamp_ctr: usize,
+    /// Reusable stamp buffer for deduplicating expression terms across multi-coord blocks.
+    term_stamp: Vec<usize>,
+    term_stamp_ctr: usize,
+}
+
+impl SchurFactorCache {
+    fn new(graph: &FactorGraph) -> Self {
+        let mut cont_slot_to_unc = vec![None; graph.n_slots()];
+        for b in graph.blocks() {
+            if matches!(b.ty, VarType::Continuous) {
+                for local in 0..b.con_dim {
+                    cont_slot_to_unc[b.con_offset + local] = Some(b.unc_offset + local);
+                }
+            }
+        }
+        Self {
+            cont_slot_to_unc,
+            expr_factors: (0..graph.factors().len()).map(|_| None).collect(),
+            factor_stamp: vec![0; graph.factors().len()],
+            factor_stamp_ctr: 0,
+            term_stamp: Vec::new(),
+            term_stamp_ctr: 0,
+        }
+    }
+
+    fn parse_expr_factor(
+        cont_slot_to_unc: &[Option<usize>],
+        graph: &FactorGraph,
+        fi: usize,
+    ) -> ParsedExprFactor {
+        let f = &graph.factors()[fi];
+        let expr = f.tape.to_expr(f.args[0]);
+        let mut terms = Vec::new();
+        if !collect_additive(&expr, Expr::c(1.0), &mut terms) {
+            return ParsedExprFactor::TooComplex;
+        }
+        let mut sq_terms = Vec::new();
+        let mut non_sq_terms = Vec::new();
+        let mut weight_cont_coords: HashSet<usize, FastHash> = HashSet::default();
+        let mut sq_by_coord: HashMap<usize, Vec<usize>, FastHash> = HashMap::default();
+        let mut non_sq_by_coord: HashMap<usize, Vec<usize>, FastHash> = HashMap::default();
+        let mut local_slot_idx: Vec<Option<usize>> = Vec::new();
+
+        for t in terms {
+            if t.is_sq {
+                let weight_slots = expr_slots(&t.weight);
+                for &s in &weight_slots {
+                    if let Some(c) = cont_slot_to_unc[s] {
+                        weight_cont_coords.insert(c);
+                    }
+                }
+                let inner_slots = expr_slots(&t.payload);
+                let mut inner_cont_coords: Vec<usize> = inner_slots
+                    .iter()
+                    .filter_map(|&s| cont_slot_to_unc[s])
+                    .collect();
+                inner_cont_coords.sort_unstable();
+                inner_cont_coords.dedup();
+                if inner_cont_coords.is_empty() {
+                    continue;
+                }
+                let weight_s = simplify_expr(&t.weight);
+                let weight_strictly_neg = prove_strictly_negative(&weight_s);
+                let weight_unc_expr = {
+                    let mut wt = LocalTape::new();
+                    let wr = wt.push_expr(&weight_s);
+                    tape_root_to_unc_expr(graph, &wt, wr)
+                };
+                let mut payload_tape = LocalTape::new();
+                let payload_root = payload_tape.push_expr(&t.payload);
+
+                // Joint-affine fast path over all continuous slots touched by `t.payload`.
+                if local_slot_idx.len() < graph.n_slots() {
+                    local_slot_idx.resize(graph.n_slots(), None);
+                }
+                let mut cont_slots: Vec<(usize, usize)> = Vec::new();
+                for &s in &inner_slots {
+                    if let Some(c) = cont_slot_to_unc[s] {
+                        let idx = cont_slots.len();
+                        local_slot_idx[s] = Some(idx);
+                        cont_slots.push((s, c));
+                    }
+                }
+                let mut joint_tape = payload_tape.clone();
+                let jf = joint_tape.affine(payload_root, &|s| local_slot_idx[s]);
+                for &(s, _) in &cont_slots {
+                    local_slot_idx[s] = None;
+                }
+                let joint_cont_affine = jf.map(|form| {
+                    form.terms
+                        .into_iter()
+                        .map(|(idx, cnode)| {
+                            let unc_coord = cont_slots[idx].1;
+                            if let TNode::Const(v) = joint_tape.nodes[cnode as usize] {
+                                return JointContTerm {
+                                    unc_coord,
+                                    cnode_slots: Vec::new(),
+                                    cnode_unc_expr: Some(Expr::Const(v)),
+                                    cnode_strict_sign: v.is_finite() && v != 0.0,
+                                };
+                            }
+                            let cnode_slots = joint_tape.slots_of(cnode);
+                            let cnode_unc_expr = tape_root_to_unc_expr(graph, &joint_tape, cnode)
+                                .map(|e| simplify_expr(&e));
+                            let cnode_strict_sign = cnode_unc_expr.as_ref().is_some_and(|ce| {
+                                prove_strictly_positive(ce) || prove_strictly_negative(ce)
+                            });
+                            JointContTerm {
+                                unc_coord,
+                                cnode_slots,
+                                cnode_unc_expr,
+                                cnode_strict_sign,
+                            }
+                        })
+                        .collect()
+                });
+
+                let tidx = sq_terms.len();
+                for c in inner_cont_coords {
+                    sq_by_coord.entry(c).or_default().push(tidx);
+                }
+                sq_terms.push(CachedSqTerm {
+                    weight_slots,
+                    weight_strictly_neg,
+                    weight_unc_expr,
+                    payload_tape,
+                    payload_root,
+                    joint_cont_affine,
+                });
+            } else {
+                let combined = t.weight * t.payload;
+                let c_slots = expr_slots(&combined);
+                let mut c_cont_coords: Vec<usize> = c_slots
+                    .iter()
+                    .filter_map(|&s| cont_slot_to_unc[s])
+                    .collect();
+                c_cont_coords.sort_unstable();
+                c_cont_coords.dedup();
+                if c_cont_coords.is_empty() {
+                    continue;
+                }
+                let mut tape = LocalTape::new();
+                let root = tape.push_expr(&combined);
+                if local_slot_idx.len() < graph.n_slots() {
+                    local_slot_idx.resize(graph.n_slots(), None);
+                }
+                let mut cont_slots = Vec::new();
+                for &s in &c_slots {
+                    if cont_slot_to_unc[s].is_some() {
+                        let idx = cont_slots.len();
+                        local_slot_idx[s] = Some(idx);
+                        cont_slots.push(s);
+                    }
+                }
+                let mut jt = tape.clone();
+                let joint_cont_affine = jt.affine(root, &|s| local_slot_idx[s]).is_some();
+                for &s in &cont_slots {
+                    local_slot_idx[s] = None;
+                }
+                let tidx = non_sq_terms.len();
+                for c in c_cont_coords {
+                    non_sq_by_coord.entry(c).or_default().push(tidx);
+                }
+                non_sq_terms.push(CachedNonSqTerm {
+                    tape,
+                    root,
+                    joint_cont_affine,
+                });
+            }
+        }
+
+        ParsedExprFactor::Parsed {
+            sq_terms,
+            non_sq_terms,
+            weight_cont_coords,
+            sq_by_coord,
+            non_sq_by_coord,
+        }
+    }
+}
+
+/// Verify in `O(V + E)` that `cpr_colors` has no distance-1 or distance-2 color conflict
+/// on a symmetric irreflexive adjacency list `adj`, invoking `v06_cpr_color_conflict` on any
+/// closed-neighborhood collision (Lean `IrGraphPlannerIdentities.cpr_dist2_iff_closed_nbhd_nodup`).
+#[must_use]
+pub fn verify_cpr_coloring(adj: &[Vec<usize>], cpr_colors: &[usize]) -> bool {
+    let n = adj.len();
+    if cpr_colors.len() != n {
+        return false;
+    }
+    let max_color = cpr_colors.iter().copied().max().map_or(0, |m| m + 1);
+    let mut seen_stamp = vec![0usize; max_color];
+    let mut seen_vertex = vec![0usize; max_color];
+    for (r, nbrs) in adj.iter().enumerate() {
+        let stamp = r + 1;
+        let cr = cpr_colors[r];
+        seen_stamp[cr] = stamp;
+        seen_vertex[cr] = r;
+        for &u in nbrs {
+            if u == r {
+                continue;
+            }
+            let cu = cpr_colors[u];
+            if seen_stamp[cu] == stamp {
+                let other = seen_vertex[cu];
+                if other != u {
+                    let (a, b) = if other < u { (other, u) } else { (u, other) };
+                    let (Ok(au), Ok(bu), Ok(ca), Ok(cb)) = (
+                        u32::try_from(a),
+                        u32::try_from(b),
+                        u32::try_from(cpr_colors[a]),
+                        u32::try_from(cpr_colors[b]),
+                    ) else {
+                        return false;
+                    };
+                    if v06_cpr_color_conflict(1, au, bu, ca, cb) != 0 {
+                        return false;
+                    }
+                }
+            } else {
+                seen_stamp[cu] = stamp;
+                seen_vertex[cu] = u;
+            }
+        }
+    }
+    true
+}
+
 fn extract_certified_schur_blocks(graph: &FactorGraph) -> Vec<CertifiedSchurBlock> {
     let dim = graph.dim();
     if dim == 0 {
         return Vec::new();
     }
+    let mut cache = SchurFactorCache::new(graph);
     // Candidate blocks:
     // 1. Named continuous unconstrained blocks (e.g. `theta[1..8]` in multi-block Stan models).
     // 2. For single-vector packed models (e.g. salted `vector[D] z` peeled to `u`), discover
@@ -1290,14 +1911,16 @@ fn extract_certified_schur_blocks(graph: &FactorGraph) -> Vec<CertifiedSchurBloc
         .collect();
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
-    let mut used_coords = BTreeSet::new();
+    let mut used_coords = vec![false; dim];
     let mut out = Vec::new();
     for (_sz, _rep, elim_coords) in candidates {
-        if elim_coords.len() >= dim || elim_coords.iter().any(|c| used_coords.contains(c)) {
+        if elim_coords.len() >= dim || elim_coords.iter().any(|&c| used_coords[c]) {
             continue;
         }
-        if let Some(block) = certify_schur_block(graph, &elim_coords) {
-            used_coords.extend(block.elim_coords.iter().copied());
+        if let Some(block) = certify_schur_block(graph, &elim_coords, &mut cache, true) {
+            for &c in &block.elim_coords {
+                used_coords[c] = true;
+            }
             out.push(block);
         }
     }
@@ -1305,31 +1928,31 @@ fn extract_certified_schur_blocks(graph: &FactorGraph) -> Vec<CertifiedSchurBloc
     // Coordinate-level discovery strictly for single-block packed vector models (`vector[D] z`
     // peeled to `u`), never partially slicing a named multi-block model.
     if out.is_empty() && graph.blocks().len() == 1 && (3..=512).contains(&dim) {
-        // Test each continuous coordinate c individually to see if all factors touching c are
-        // structurally quadratic in {c} with c-free precision and zero opaque touching.
+        // Test each continuous coordinate c individually ONCE and cache the certified result
+        // (`compute_diag_prec = false` since discovery only inspects eligibility and parent sets).
         let mut quad_singles: Vec<usize> = Vec::new();
+        let mut single_blocks: Vec<(usize, CertifiedSchurBlock)> = Vec::new();
         for c in 0..dim {
-            if certify_schur_block(graph, &[c]).is_some() {
+            if let Some(single) = certify_schur_block(graph, &[c], &mut cache, false) {
                 quad_singles.push(c);
+                single_blocks.push((c, single));
             }
         }
         if quad_singles.len() >= 2 && quad_singles.len() < dim {
             // Try the full quadratic set first; if some coords interact nonlinearly with each
             // other (e.g. `bx * x_true`), try subsets grouped by identical precision-parent sets
             // (which cleanly separates `x_true[1..180]` from `bx` and `alpha`!).
-            if let Some(block) = certify_schur_block(graph, &quad_singles) {
+            if let Some(block) = certify_schur_block(graph, &quad_singles, &mut cache, true) {
                 out.push(block);
             } else {
                 let mut by_prec_parents: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
-                for &c in &quad_singles {
-                    if let Some(single) = certify_schur_block(graph, &[c]) {
-                        let parent_coords: Vec<usize> = single
-                            .prec_parent_core_indices
-                            .iter()
-                            .map(|&ci| single.core_coords[ci])
-                            .collect();
-                        by_prec_parents.entry(parent_coords).or_default().push(c);
-                    }
+                for (c, single) in single_blocks {
+                    let parent_coords: Vec<usize> = single
+                        .prec_parent_core_indices
+                        .iter()
+                        .map(|&ci| single.core_coords[ci])
+                        .collect();
+                    by_prec_parents.entry(parent_coords).or_default().push(c);
                 }
                 let mut groups: Vec<Vec<usize>> = by_prec_parents
                     .into_values()
@@ -1337,11 +1960,13 @@ fn extract_certified_schur_blocks(graph: &FactorGraph) -> Vec<CertifiedSchurBloc
                     .collect();
                 groups.sort_by_key(|g| core::cmp::Reverse(g.len()));
                 for group in groups {
-                    if group.iter().any(|c| used_coords.contains(c)) {
+                    if group.iter().any(|&c| used_coords[c]) {
                         continue;
                     }
-                    if let Some(block) = certify_schur_block(graph, &group) {
-                        used_coords.extend(block.elim_coords.iter().copied());
+                    if let Some(block) = certify_schur_block(graph, &group, &mut cache, true) {
+                        for &c in &block.elim_coords {
+                            used_coords[c] = true;
+                        }
                         out.push(block);
                     }
                 }
@@ -1385,7 +2010,13 @@ impl DiagonalPrecision {
     }
 }
 
-fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<CertifiedSchurBlock> {
+#[allow(clippy::too_many_lines)]
+fn certify_schur_block(
+    graph: &FactorGraph,
+    elim_coords: &[usize],
+    cache: &mut SchurFactorCache,
+    compute_diag_prec: bool,
+) -> Option<CertifiedSchurBlock> {
     let dim = graph.dim();
     let elim_dim = elim_coords.len();
     if elim_dim == 0 || elim_dim > dim {
@@ -1403,77 +2034,125 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
         return None;
     }
 
-    let mut coord_to_local = BTreeMap::new();
+    let mut coord_to_local: Vec<Option<usize>> = vec![None; dim];
     for (local, &c) in elim_coords.iter().enumerate() {
-        coord_to_local.insert(c, local);
+        coord_to_local[c] = Some(local);
     }
-    let elim_set: BTreeSet<usize> = elim_coords.iter().copied().collect();
-    let core_coords: Vec<usize> = (0..dim).filter(|c| !elim_set.contains(c)).collect();
-    let core_pos: BTreeMap<usize, usize> = core_coords
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| (c, i))
-        .collect();
-
-    let is_w = |s: usize| {
-        let b = &graph.blocks()[graph.block_of_slot(s).0];
-        let local = s - b.con_offset;
-        matches!(b.ty, VarType::Continuous) && coord_to_local.contains_key(&(b.unc_offset + local))
-    };
-    let w_index = |s: usize| -> Option<usize> {
-        let b = &graph.blocks()[graph.block_of_slot(s).0];
-        if !matches!(b.ty, VarType::Continuous) {
-            return None;
+    let mut core_coords = Vec::with_capacity(core_dim);
+    let mut core_pos: Vec<Option<usize>> = vec![None; dim];
+    for c in 0..dim {
+        if coord_to_local[c].is_none() {
+            core_pos[c] = Some(core_coords.len());
+            core_coords.push(c);
         }
-        let local = s - b.con_offset;
-        coord_to_local.get(&(b.unc_offset + local)).copied()
-    };
+    }
+
+    let SchurFactorCache {
+        cont_slot_to_unc,
+        expr_factors,
+        factor_stamp,
+        factor_stamp_ctr,
+        term_stamp,
+        term_stamp_ctr,
+    } = cache;
+    let w_index =
+        |s: usize| -> Option<usize> { cont_slot_to_unc[s].and_then(|c| coord_to_local[c]) };
+    let is_w = |s: usize| w_index(s).is_some();
+
+    // Gather touching factors in ascending index order via `graph.factors_of_coord`.
+    *factor_stamp_ctr += 1;
+    let f_stamp = *factor_stamp_ctr;
+    let mut touching_factors: Vec<usize> = Vec::new();
+    for &c in elim_coords {
+        for &fi in graph.factors_of_coord(c) {
+            if factor_stamp[fi] != f_stamp {
+                factor_stamp[fi] = f_stamp;
+                touching_factors.push(fi);
+            }
+        }
+    }
+    touching_factors.sort_unstable();
 
     // Check Astra §2.1: zero OpaqueLeaf factors may touch any coordinate in `elim_coords`.
-    let has_opaque_touching = graph.factors().iter().any(|f| {
-        matches!(f.kind, FactorKind::OpaqueLeaf(_)) && f.scope.iter().any(|c| elim_set.contains(c))
-    });
+    let has_opaque_touching = touching_factors
+        .iter()
+        .any(|&fi| matches!(graph.factors()[fi].kind, FactorKind::OpaqueLeaf(_)));
 
     let mut has_structural_cert = true;
     let mut precision_spd_ok = true;
     let mut non_diag_terms_psd = true;
     let mut has_positive_quad_diag = vec![false; elim_dim];
     let mut solo_diag_spd = vec![false; elim_dim];
-    let mut diag_prec_acc = Some(DiagonalPrecision::new(elim_dim));
-    let mut support_set: BTreeSet<(usize, usize)> = (0..elim_dim).map(|i| (i, i)).collect();
+    let mut diag_prec_acc = compute_diag_prec.then(|| DiagonalPrecision::new(elim_dim));
+
+    // Dense bitmatrix for `elim_dim <= 512`, flat off-diagonal list otherwise.
+    let use_bitmat = elim_dim <= 512;
+    let words = elim_dim.div_ceil(64);
+    let mut support_bits: Vec<u64> = if use_bitmat {
+        let mut bits = vec![0u64; elim_dim * words];
+        for i in 0..elim_dim {
+            bits[i * words + (i >> 6)] |= 1u64 << (i & 63);
+        }
+        bits
+    } else {
+        Vec::new()
+    };
+    let mut clique_mask: Vec<u64> = if use_bitmat {
+        vec![0u64; words]
+    } else {
+        Vec::new()
+    };
+    let mut support_offdiag: Vec<(usize, usize)> = Vec::new();
     let mut prec_parent_core: BTreeSet<usize> = BTreeSet::new();
 
-    let unc_expr_in_core = |tape: &LocalTape, node: u32| -> Option<Expr> {
-        let u_expr = tape_root_to_unc_expr(graph, tape, node)?;
+    let map_unc_to_core = |u_expr: &Expr| -> Option<Expr> {
         let mut slots = Vec::new();
         u_expr.collect_slots(&mut slots);
-        if !slots.iter().all(|unc| core_pos.contains_key(unc)) {
+        if !slots.iter().all(|&unc| core_pos[unc].is_some()) {
             return None;
         }
-        Some(u_expr.map_slots(&|unc| core_pos[&unc]))
+        Some(u_expr.map_slots(&|unc| core_pos[unc].expect("checked")))
+    };
+    let unc_expr_in_core = |tape: &LocalTape, node: u32| -> Option<Expr> {
+        let u_expr = tape_root_to_unc_expr(graph, tape, node)?;
+        map_unc_to_core(&u_expr)
     };
 
     let mut add_clique = |local_idxs: &[usize]| {
-        for (a, &i) in local_idxs.iter().enumerate() {
-            for &j in &local_idxs[a + 1..] {
-                support_set.insert((i.min(j), i.max(j)));
+        if local_idxs.len() <= 1 {
+            return;
+        }
+        if use_bitmat {
+            clique_mask.fill(0);
+            for &j in local_idxs {
+                clique_mask[j >> 6] |= 1u64 << (j & 63);
+            }
+            for &i in local_idxs {
+                let row = &mut support_bits[i * words..(i + 1) * words];
+                for (r, &m) in row.iter_mut().zip(clique_mask.iter()) {
+                    *r |= m;
+                }
+            }
+        } else {
+            for (a, &i) in local_idxs.iter().enumerate() {
+                for &j in &local_idxs[a + 1..] {
+                    support_offdiag.push((i.min(j), i.max(j)));
+                }
             }
         }
     };
     let mut record_prec_parents = |slots: &[usize]| {
         for &s in slots {
             for c in graph.scope_of_slots(&[s]) {
-                if let Some(&ci) = core_pos.get(&c) {
+                if let Some(ci) = core_pos[c] {
                     prec_parent_core.insert(ci);
                 }
             }
         }
     };
 
-    for f in graph.factors() {
-        if !f.scope.iter().any(|c| elim_set.contains(c)) {
-            continue;
-        }
+    for &fi in &touching_factors {
+        let f = &graph.factors()[fi];
         match &f.kind {
             FactorKind::StdNormal if f.args.len() == 1 => {
                 let mut tape = f.tape.clone();
@@ -1656,49 +2335,139 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                 add_clique(&locals);
             }
             FactorKind::Expression if f.args.len() == 1 => {
-                let expr = f.tape.to_expr(f.args[0]);
-                let mut terms = Vec::new();
-                if !collect_additive(&expr, Expr::c(1.0), &mut terms) {
+                if expr_factors[fi].is_none() {
+                    expr_factors[fi] = Some(SchurFactorCache::parse_expr_factor(
+                        cont_slot_to_unc,
+                        graph,
+                        fi,
+                    ));
+                }
+                let parsed = expr_factors[fi].as_ref().expect("cached");
+                let ParsedExprFactor::Parsed {
+                    sq_terms,
+                    non_sq_terms,
+                    weight_cont_coords,
+                    sq_by_coord,
+                    non_sq_by_coord,
+                } = parsed
+                else {
+                    has_structural_cert = false;
+                    break;
+                };
+
+                if elim_coords.iter().any(|c| weight_cont_coords.contains(c)) {
                     has_structural_cert = false;
                     break;
                 }
-                for t in terms {
-                    if t.is_sq {
-                        let w_slots = expr_slots(&t.weight);
-                        if w_slots.iter().any(|&s| is_w(s)) {
-                            has_structural_cert = false;
-                            break;
+
+                // Gather indices of squared and non-squared terms touching `elim_coords`.
+                let mut active_sq: Vec<usize> = Vec::new();
+                let mut active_non_sq: Vec<usize> = Vec::new();
+                if elim_dim == 1 {
+                    let c = elim_coords[0];
+                    if let Some(list) = sq_by_coord.get(&c) {
+                        active_sq.extend_from_slice(list);
+                    }
+                    if let Some(list) = non_sq_by_coord.get(&c) {
+                        active_non_sq.extend_from_slice(list);
+                    }
+                } else {
+                    let max_t = sq_terms.len().max(non_sq_terms.len());
+                    if term_stamp.len() < max_t {
+                        term_stamp.resize(max_t, 0);
+                    }
+                    *term_stamp_ctr += 1;
+                    let ts = *term_stamp_ctr;
+                    for &c in elim_coords {
+                        if let Some(list) = sq_by_coord.get(&c) {
+                            for &ti in list {
+                                if term_stamp[ti] != ts {
+                                    term_stamp[ti] = ts;
+                                    active_sq.push(ti);
+                                }
+                            }
                         }
-                        let inner_slots = expr_slots(&t.payload);
-                        if !inner_slots.iter().any(|&s| is_w(s)) {
-                            continue;
+                    }
+                    active_sq.sort_unstable();
+
+                    *term_stamp_ctr += 1;
+                    let ts2 = *term_stamp_ctr;
+                    for &c in elim_coords {
+                        if let Some(list) = non_sq_by_coord.get(&c) {
+                            for &ti in list {
+                                if term_stamp[ti] != ts2 {
+                                    term_stamp[ti] = ts2;
+                                    active_non_sq.push(ti);
+                                }
+                            }
                         }
-                        let mut tape = LocalTape::new();
-                        let root = tape.push_expr(&t.payload);
-                        let Some(form) = tape.affine(root, &w_index) else {
+                    }
+                    active_non_sq.sort_unstable();
+                }
+
+                for &ti in &active_sq {
+                    let sq = &sq_terms[ti];
+                    if !sq.weight_strictly_neg {
+                        precision_spd_ok = false;
+                    }
+                    if let Some(joint_terms) = &sq.joint_cont_affine {
+                        let mut locals: Vec<usize> = Vec::new();
+                        let mut solo_jt: Option<&JointContTerm> = None;
+                        for jt in joint_terms {
+                            if let Some(k) = coord_to_local[jt.unc_coord] {
+                                locals.push(k);
+                                solo_jt = Some(jt);
+                                record_prec_parents(&jt.cnode_slots);
+                            }
+                        }
+                        for &k in &locals {
+                            has_positive_quad_diag[k] = true;
+                        }
+                        if locals.len() == 1 {
+                            let k = locals[0];
+                            let jt = solo_jt.expect("len == 1");
+                            if diag_prec_acc.is_none() && solo_diag_spd[k] {
+                                // Already certified solo SPD and diagonal precision expressions
+                                // are not needed; avoid redundant `map_unc_to_core` clones.
+                            } else {
+                                let w_in_core =
+                                    sq.weight_unc_expr.as_ref().and_then(map_unc_to_core);
+                                let ce_in_core =
+                                    jt.cnode_unc_expr.as_ref().and_then(map_unc_to_core);
+                                if let (Some(we), Some(ce_s)) = (w_in_core, ce_in_core) {
+                                    if sq.weight_strictly_neg && jt.cnode_strict_sign {
+                                        solo_diag_spd[k] = true;
+                                    }
+                                    if let Some(acc) = diag_prec_acc.as_mut() {
+                                        acc.add(k, &(Expr::c(-2.0) * we * ce_s.square()));
+                                    }
+                                } else {
+                                    diag_prec_acc = None;
+                                }
+                            }
+                        } else {
+                            diag_prec_acc = None;
+                        }
+                        add_clique(&locals);
+                        record_prec_parents(&sq.weight_slots);
+                    } else {
+                        let mut tape = sq.payload_tape.clone();
+                        let Some(form) = tape.affine(sq.payload_root, &w_index) else {
                             has_structural_cert = false;
                             break;
                         };
-                        let w_s = simplify_expr(&t.weight);
-                        if !prove_strictly_negative(&w_s) {
-                            precision_spd_ok = false;
-                        }
                         let locals: Vec<usize> = form.terms.iter().map(|&(k, _)| k).collect();
                         for &k in &locals {
                             has_positive_quad_diag[k] = true;
                         }
                         if locals.len() == 1 {
                             let (k, cnode) = form.terms[0];
-                            let w_in_core = {
-                                let mut wt = LocalTape::new();
-                                let wr = wt.push_expr(&w_s);
-                                unc_expr_in_core(&wt, wr)
-                            };
+                            let w_in_core = sq.weight_unc_expr.as_ref().and_then(map_unc_to_core);
                             if let (Some(we), Some(ce)) =
                                 (w_in_core, unc_expr_in_core(&tape, cnode))
                             {
                                 let ce_s = simplify_expr(&ce);
-                                if prove_strictly_negative(&w_s)
+                                if sq.weight_strictly_neg
                                     && (prove_strictly_positive(&ce_s)
                                         || prove_strictly_negative(&ce_s))
                                 {
@@ -1714,22 +2483,24 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
                             diag_prec_acc = None;
                         }
                         add_clique(&locals);
-                        record_prec_parents(&w_slots);
+                        record_prec_parents(&sq.weight_slots);
                         for &(_, cnode) in &form.terms {
                             record_prec_parents(&tape.slots_of(cnode));
                         }
-                    } else {
-                        let combined = t.weight * t.payload;
-                        let c_slots = expr_slots(&combined);
-                        if !c_slots.iter().any(|&s| is_w(s)) {
-                            continue;
-                        }
-                        let mut tape = LocalTape::new();
-                        let root = tape.push_expr(&combined);
-                        if tape.affine(root, &w_index).is_none() {
-                            has_structural_cert = false;
-                            break;
-                        }
+                    }
+                }
+                if !has_structural_cert {
+                    break;
+                }
+                for &ti in &active_non_sq {
+                    let nsq = &non_sq_terms[ti];
+                    if nsq.joint_cont_affine {
+                        continue;
+                    }
+                    let mut tape = nsq.tape.clone();
+                    if tape.affine(nsq.root, &w_index).is_none() {
+                        has_structural_cert = false;
+                        break;
                     }
                 }
                 if !has_structural_cert {
@@ -1743,8 +2514,38 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
         }
     }
 
-    let support_pairs: Vec<(usize, usize)> = support_set.into_iter().collect();
-    let is_diagonal = support_pairs.iter().all(|&(a, b)| a == b);
+    let support_pairs: Vec<(usize, usize)> = if use_bitmat {
+        let mut pairs = Vec::with_capacity(elim_dim);
+        for i in 0..elim_dim {
+            let row = &support_bits[i * words..(i + 1) * words];
+            let start_w = i >> 6;
+            for (w_off, &word_raw) in row[start_w..].iter().enumerate() {
+                let w = start_w + w_off;
+                let mut bits = word_raw;
+                if w == start_w {
+                    bits &= !0u64 << (i & 63);
+                }
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    let j = (w << 6) + tz;
+                    if j < elim_dim {
+                        pairs.push((i, j));
+                    }
+                    bits &= bits - 1;
+                }
+            }
+        }
+        pairs
+    } else {
+        support_offdiag.reserve(elim_dim);
+        for i in 0..elim_dim {
+            support_offdiag.push((i, i));
+        }
+        support_offdiag.sort_unstable();
+        support_offdiag.dedup();
+        support_offdiag
+    };
+    let is_diagonal = support_pairs.len() == elim_dim;
 
     // Separate structural eligibility from established SPD: for diagonal blocks positive
     // quadratic diagonals suffice; for non-diagonal blocks require provably PD diagonal
@@ -1775,25 +2576,9 @@ fn certify_schur_block(graph: &FactorGraph, elim_coords: &[usize]) -> Option<Cer
     }
     let (cpr_colors, n_colors) = greedy_distance2_coloring(&adj);
 
-    // Verify every pair against the Anneal-verified CPR conflict checker primitive.
-    for a in 0..elim_dim {
-        for b in (a + 1)..elim_dim {
-            let direct = adj[a].binary_search(&b).is_ok();
-            let shared_row = direct
-                || adj[a]
-                    .iter()
-                    .any(|&r| r != b && adj[b].binary_search(&r).is_ok());
-            let conflict = v06_cpr_color_conflict(
-                u32::from(shared_row),
-                u32::try_from(a).ok()?,
-                u32::try_from(b).ok()?,
-                u32::try_from(cpr_colors[a]).ok()?,
-                u32::try_from(cpr_colors[b]).ok()?,
-            );
-            if conflict != 0 {
-                return None;
-            }
-        }
+    // O(V + E) closed-neighborhood CPR verification (invoking `v06_cpr_color_conflict` on any collision).
+    if !verify_cpr_coloring(&adj, &cpr_colors) {
+        return None;
     }
 
     let diag_prec_exprs = if is_diagonal {
@@ -1832,20 +2617,39 @@ fn greedy_distance2_coloring(adj: &[Vec<usize>]) -> (Vec<usize>, usize) {
     let mut forbidden = vec![usize::MAX; n + 1];
     let mut n_colors = 0;
     for v in 0..n {
+        let mut used_forbidden = 0usize;
         for &w in &adj[v] {
-            if colors[w] != usize::MAX {
-                forbidden[colors[w]] = v;
+            let cw = colors[w];
+            if cw != usize::MAX && forbidden[cw] != v {
+                forbidden[cw] = v;
+                used_forbidden += 1;
             }
-            for &x in &adj[w] {
-                if x != v && colors[x] != usize::MAX {
-                    forbidden[colors[x]] = v;
+        }
+        if used_forbidden < n_colors {
+            'outer: for &w in &adj[v] {
+                for &x in &adj[w] {
+                    if x != v {
+                        let cx = colors[x];
+                        if cx != usize::MAX && forbidden[cx] != v {
+                            forbidden[cx] = v;
+                            used_forbidden += 1;
+                            if used_forbidden == n_colors {
+                                break 'outer;
+                            }
+                        }
+                    }
                 }
             }
         }
-        let c = forbidden
-            .iter()
-            .position(|&m| m != v)
-            .unwrap_or(forbidden.len());
+        let c = if used_forbidden == n_colors {
+            n_colors
+        } else {
+            let mut c = 0;
+            while c < forbidden.len() && forbidden[c] == v {
+                c += 1;
+            }
+            c
+        };
         colors[v] = c;
         n_colors = n_colors.max(c + 1);
     }
