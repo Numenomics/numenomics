@@ -135,6 +135,8 @@ A chain that starts far out climbs for a while before it settles. Those draws be
 
 If the bounds do not settle the matter within the search, the basin stays, and chains are assigned by the estimates. A basin, or a part of one, that no chain entered cannot be weighed. The notes of a run give an estimated bound on the probability that one more start would have found a new one.
 
+Under a time limit, the search may use up the warmup window but no more. The kernel then gets at least two fifths of the time that is left, taken from sampling, to find its step size and metric (`v06::warmup_split`, verified with Anneal as `numenomics_kernels::warmup_split`). A search that is cut short drops no basin without the evidence above. Its last complete round stands. If that round left a basin without a mass, the chains take turns in all that remain, and if no round was completed, they start in the basins of the scout. The notes of the run say which of these happened and how many basins were left undecided. Runs with an evaluation cap skip the search. If a chain has no step size of its own when the budget ends, the run abstains.
+
 ### Tracing a run
 
 `numenomics-worker --trace DIR` (or `NUMENOMICS_V06_TRACE=DIR`) writes the warmup draws, gradients and routing decisions of a run to `DIR`. It does not change the run.

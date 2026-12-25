@@ -51,6 +51,7 @@ pub use crate::cascade::v06::coordinate_symmetry::{CoordinateSymmetry, SignedPer
 use crate::cascade::v06::scout::DiscoveredBasin;
 use crate::cascade::v06::subspace_funnel::SubspaceFunnel;
 use crate::cascade::v06::trace;
+use crate::cascade::v06::warmup_split::{RunLeft, WarmupWindow};
 use crate::cascade::v06::{V06Diagnostics, V06Kernel, V06RunConfig};
 use crate::linalg;
 use crate::par::{par_for_each_mut, par_map};
@@ -1708,19 +1709,24 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         .chain(pruned_basins.iter().filter(|b| b.converged))
         .collect();
     let ln_copies = symmetry.map_or(0.0, CoordinateSymmetry::ln_order);
-    let starts = if uncapped
-        && scouted.len() >= 2
-        && d <= MAX_EXPLORED_DIM
-        && !warm_deadline.is_some_and(|dl| dl.passed())
-    {
+    let window = WarmupWindow {
+        stop: warm_stop,
+        deadline: warm_deadline,
+    };
+    let left = RunLeft {
+        budget,
+        clock,
+        deadline,
+    };
+    let searches = uncapped && scouted.len() >= 2 && d <= MAX_EXPLORED_DIM && !window.over(budget);
+    let starts = if searches {
         let (starts, report) = explore_basins(
             &*target,
             cfg.seed,
             &scouted,
             c,
             budget,
-            warm_stop,
-            warm_deadline,
+            window.for_search(left),
             parallel,
             symmetry,
         );
@@ -1741,7 +1747,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 })).collect::<Vec<_>>(),
                 "evals": budget.used().saturating_sub(kernel_warm_evals_start),
                 "seconds": clock.elapsed() - kernel_warm_start,
-                "decided": starts.is_some(),
+                "decided": starts.is_some() && !report.cut_short,
+                "cut_short": report.cut_short,
             })
         });
         diag.n_basin_explorers = report.n_explorers;
@@ -1750,6 +1757,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     } else {
         None
     };
+    let WarmupWindow {
+        stop: warm_stop,
+        deadline: warm_deadline,
+    } = window.for_kernel(left, searches);
 
     // Determine warmup transition budget per chain. When `explore_basins` already produced
     // equilibrated starts and a fitted metric (`starts.is_some()`), keep the standard warmup
@@ -1849,10 +1860,13 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             )
             .map_err(|e| e.to_string())?;
             if guard.exhausted() {
+                if deadline.is_some_and(|dl| dl.passed()) || budget.used() >= budget.cap() {
+                    return Err("the budget ended before it had a step size".to_owned());
+                }
                 // `find_reasonable_step_size` inside `init_pooled_chain_with_metric` was aborted
-                // by warmup deadline / budget exhaustion and fell back to the `1e-5` floor.
-                // Replace the poisoned floor with a metric-preconditioned default step size
-                // (`0.25 * d^{-1/4}`).
+                // by warmup deadline / budget exhaustion while overall run budget remains, falling
+                // back to the `1e-5` floor. Replace the poisoned floor with a metric-preconditioned
+                // default step size (`0.25 * d^{-1/4}`).
                 let fallback_eps = (0.25 / (d.max(1) as f64).powf(0.25)).clamp(1e-4, 1.0);
                 st.soft_recenter_step_size(fallback_eps);
             }
@@ -3089,6 +3103,38 @@ mod tests {
             assert_eq!(&st.theta, orig_t);
             assert_eq!(st.lp, *orig_lp);
             assert_eq!(&st.grad, orig_g);
+        }
+    }
+
+    /// Refused evaluations look like divergences, but say nothing about the step size.
+    #[test]
+    fn a_refresh_without_evaluations_keeps_the_step_size() {
+        let target = IsoGauss2;
+        let cfg = NutsConfig::default();
+        let mut eval = V06TargetEval::new(&target, None, &[]);
+        let state =
+            numenomics_algo::nuts::init_pooled_chain(&mut eval, 2, 0, 42, &cfg, &[&[0.5, -0.5]])
+                .expect("init ok");
+        let before = state.eps;
+        let mut states = [state];
+        for left in 0..2 {
+            refresh_steps_across_chains(
+                &target,
+                None,
+                &[],
+                &mut states,
+                &LowRankDiagMetric::diagonal(&[1.0, 1.0]),
+                1.0,
+                true,
+                7,
+                1,
+                &cfg,
+                &EvalBudget::new(left),
+                left,
+                None,
+                false,
+            );
+            assert!((states[0].eps / before - 1.0).abs() < 1e-12);
         }
     }
 

@@ -84,7 +84,7 @@ PY
 
 if [ "$mode" = "all" ] || [ "$mode" = "units" ]; then
   units=(
-    "$proofs_dir"/{stage,cascade,walnuts,philox,pfn,v06_schedule,v06_checkers,v06_density_gate,v08_envelope,basin_evidence,coordinate_symmetry,child_funnels,heavy_tail}
+    "$proofs_dir"/{stage,cascade,walnuts,philox,pfn,v06_schedule,v06_checkers,v06_density_gate,v08_envelope,basin_evidence,coordinate_symmetry,child_funnels,heavy_tail,warmup_split}
     "$proofs_dir"/soa_index/{padded_stride,total_len,flat_index}
     "$proofs_dir"/slot_pool/{n_words,acquire_slot_index,claim_mask,release_word,release_bit,release_mask}
   )
@@ -193,6 +193,7 @@ if [ "$mode" = "all" ] || [ "$mode" = "mutants" ]; then
     m22_basin_evidence_margin_rust m23_symmetry_choice_rust
     m24_radial_doubling_lower_rust m25_imh_admit_strict_rust
     m26_child_funnels_admit_rust m27_imh_before_symmetry_gate_rust
+    m27_kernel_warmup_share_rust
   )
 
   declare -A mutant_name=()

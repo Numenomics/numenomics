@@ -44,6 +44,7 @@ pub mod schur;
 pub mod scout;
 pub mod subspace_funnel;
 pub mod trace;
+mod warmup_split;
 pub mod whitebox;
 
 use core::sync::atomic::{AtomicU64, Ordering};
