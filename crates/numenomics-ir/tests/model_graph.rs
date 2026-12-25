@@ -899,3 +899,83 @@ fn adversarial_non_diagonal_schur_without_solo_diag_spd_is_rejected() {
         mg.schur_blocks
     );
 }
+
+#[test]
+fn few_group_extracts_both_arrowhead_and_one_color_subblock_without_shadowing() {
+    // Packed 6D single-block model mirroring `few_group`:
+    // u[0]=mu, u[1]=log_tau, u[2..6]=theta[1..4].
+    let mut g = FactorGraph::new();
+    let u = g.add_block("u", VarType::Continuous, &[6], false).unwrap();
+    let mu = g.var(u, 0);
+    let log_tau = g.var(u, 1);
+    let inv_tau2 = (Expr::c(-2.0) * log_tau.clone()).exp();
+    g.add_factor(
+        "mu_prior",
+        FactorKind::Normal,
+        &[mu.clone(), Expr::c(0.0), Expr::c(5.0)],
+    )
+    .unwrap();
+    g.add_factor(
+        "lt_prior",
+        FactorKind::Normal,
+        &[log_tau.clone().exp(), Expr::c(0.0), Expr::c(2.0)],
+    )
+    .unwrap();
+    let y_bar = [1.2, -0.5, 0.8, 2.1];
+    let n_j = [4.0, 6.0, 5.0, 3.0];
+    let mut expr = log_tau.clone() - Expr::c(4.0) * log_tau;
+    for j in 0..4 {
+        let th = g.var(u, 2 + j);
+        expr = expr
+            + Expr::c(-0.5) * (th.clone() - mu.clone()).square() * inv_tau2.clone()
+            + Expr::c(-0.5 * n_j[j]) * (th - Expr::c(y_bar[j])).square();
+    }
+    g.add_factor("hier_lik", FactorKind::Expression, &[expr])
+        .unwrap();
+
+    let mg = ModelGraph::from_factor_graph("manual", g.clone());
+    let arrow = mg
+        .schur_blocks
+        .iter()
+        .find(|b| b.elim_coords == vec![0, 2, 3, 4, 5])
+        .expect("expected 5D arrowhead block [mu, theta[1..4]]");
+    assert!(!arrow.is_diagonal);
+    assert_eq!(arrow.core_coords, vec![1]);
+    assert!(arrow.sparse_prec_exprs.is_some());
+    assert_eq!(arrow.prec_parent_core_indices, vec![0]);
+
+    let sub = mg
+        .schur_blocks
+        .iter()
+        .find(|b| b.elim_coords == vec![2, 3, 4, 5])
+        .expect("1-color diagonal sub-block theta[1..4] must NOT be shadowed by arrowhead");
+    assert!(sub.is_diagonal);
+    assert_eq!(sub.n_colors, 1);
+    assert_eq!(sub.core_coords, vec![0, 1]);
+    assert!(sub.diag_prec_exprs.is_some());
+
+    // Adversarial: coupling a non-quadratic term on `mu` (`exp(mu)` in prior) MUST exclude
+    // `mu` from all Schur blocks while still retaining the 1-color `theta[1..4]` block.
+    g.add_factor(
+        "nonquad_mu",
+        FactorKind::Expression,
+        &[Expr::c(-0.1) * mu.exp()],
+    )
+    .unwrap();
+    let mg_nonquad = ModelGraph::from_factor_graph("manual", g);
+    assert!(
+        mg_nonquad
+            .schur_blocks
+            .iter()
+            .all(|b| !b.elim_coords.contains(&0)),
+        "non-quadratic hub mu must NOT be admitted into any Schur block: {:?}",
+        mg_nonquad.schur_blocks
+    );
+    assert!(
+        mg_nonquad
+            .schur_blocks
+            .iter()
+            .any(|b| b.elim_coords == vec![2, 3, 4, 5] && b.is_diagonal && b.n_colors == 1),
+        "1-color theta sub-block must remain certified when hub mu is non-quadratic"
+    );
+}

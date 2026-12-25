@@ -219,7 +219,7 @@ impl Default for V06RunConfig {
             enable_whitebox_funnel: true,
             enable_group_whitening: true,
             enable_whitebox_schur: true,
-            max_schur_hvp_colors: 1,
+            max_schur_hvp_colors: 4,
             enable_compiled_density: true,
             require_certified_lift: false,
             enable_symmetry: true,
@@ -408,6 +408,11 @@ impl V06RunOutput {
 /// Select the highest-value certified Schur block within `max_colors` (must leave at least
 /// 1 core coordinate, eliminate at least 4 coordinates, and eliminate at least half the model
 /// dimension so the 2-grad-per-step Schur marginal strictly beats 1-grad non-centering).
+///
+/// When `max_colors == 1`, strictly restricts to 1-color diagonal blocks. When `max_colors >= 2`,
+/// admits both symbolic block-arrowhead/sparse blocks (which evaluate `H_WW(u)` in 0 HVPs) and
+/// non-symbolic blocks with `n_colors <= max_colors`, preferring zero-HVP symbolic blocks first
+/// and then maximizing eliminated coordinates.
 fn select_schur_block(mg: &ModelGraph, max_colors: usize) -> Option<&CertifiedSchurBlock> {
     if max_colors == 0 {
         return None;
@@ -415,14 +420,33 @@ fn select_schur_block(mg: &ModelGraph, max_colors: usize) -> Option<&CertifiedSc
     mg.schur_blocks
         .iter()
         .filter(|b| {
+            let b_dim = b.elim_coords.len();
+            let dense_upper = b_dim.saturating_mul(b_dim + 1) / 2;
+            let has_symbolic = b.diag_prec_exprs.is_some()
+                || (b.sparse_prec_exprs.is_some() && b.support_pairs.len() < dense_upper);
+            let color_ok = if max_colors == 1 {
+                b.n_colors == 1
+            } else if has_symbolic {
+                true
+            } else {
+                b.n_colors <= max_colors
+            };
             b.n_colors >= 1
-                && b.n_colors <= max_colors
-                && b.elim_coords.len() >= 4
-                && b.elim_coords.len() * 2 >= mg.dim
+                && color_ok
+                && b_dim >= 4
+                && b_dim * 2 >= mg.dim
                 && !b.core_coords.is_empty()
                 && b.prec_parent_core_indices.len() <= 4
         })
-        .max_by_key(|b| b.elim_coords.len())
+        .max_by_key(|b| {
+            let has_symbolic = b.diag_prec_exprs.is_some() || b.sparse_prec_exprs.is_some();
+            (
+                usize::from(has_symbolic),
+                b.elim_coords.len(),
+                usize::from(b.is_diagonal),
+                usize::MAX - b.n_colors,
+            )
+        })
 }
 
 /// Select the highest-value certified Woodbury low-rank regression block (`N < P <= 256`).
@@ -2780,12 +2804,14 @@ fn run_on_target<T: Target + Sync>(
                 let mut schur = SchurCollapsedTarget::new_exact_secant(&counted_peeled, spec);
                 // Check budget affordability BEFORE spending all metered setup probe evaluations
                 // so tiny caps (`max_evals = 1..7`) are never exceeded during Schur setup.
-                let probe_cost: u64 = if block.diag_prec_exprs.is_some() {
+                let has_sym_exprs =
+                    block.diag_prec_exprs.is_some() || block.sparse_prec_exprs.is_some();
+                let probe_cost: u64 = if has_sym_exprs {
                     SchurCollapsedTarget::<T>::symbolic_diag_probe_cost(block.elim_coords.len())
                 } else {
                     0
                 };
-                let min_lift_cost: u64 = if block.diag_prec_exprs.is_some() {
+                let min_lift_cost: u64 = if has_sym_exprs {
                     1
                 } else {
                     1 + (block.n_colors as u64)
@@ -2800,12 +2826,21 @@ fn run_on_target<T: Target + Sync>(
                             .saturating_add(2);
                 let mut sym_active = false;
                 let mut sym_probe_failed = false;
-                if can_afford_setup && let Some(exprs) = block.diag_prec_exprs.clone() {
-                    let pre_probe_faults = inner_counter.n_faults();
-                    let (verified, _probe_evals) = schur.try_enable_symbolic_diag_prec(exprs);
-                    let probe_faulted = inner_counter.n_faults() > pre_probe_faults;
-                    sym_active = verified && !probe_faulted;
-                    sym_probe_failed = !sym_active;
+                if can_afford_setup {
+                    if let Some(exprs) = block.diag_prec_exprs.clone() {
+                        let pre_probe_faults = inner_counter.n_faults();
+                        let (verified, _probe_evals) = schur.try_enable_symbolic_diag_prec(exprs);
+                        let probe_faulted = inner_counter.n_faults() > pre_probe_faults;
+                        sym_active = verified && !probe_faulted;
+                        sym_probe_failed = !sym_active;
+                    } else if let Some(entries) = block.sparse_prec_exprs.clone() {
+                        let pre_probe_faults = inner_counter.n_faults();
+                        let (verified, _probe_evals) =
+                            schur.try_enable_symbolic_sparse_prec(entries);
+                        let probe_faulted = inner_counter.n_faults() > pre_probe_faults;
+                        sym_active = verified && !probe_faulted;
+                        sym_probe_failed = !sym_active;
+                    }
                 }
                 if !can_afford_setup {
                     diag.notes.push(
@@ -2814,22 +2849,28 @@ fn run_on_target<T: Target + Sync>(
                     );
                 } else if sym_probe_failed {
                     diag.notes.push(
-                        "Layer-2 Schur skipped: symbolic diagonal precision probe failed; refusing unreliable secant route"
+                        "Layer-2 Schur skipped: symbolic precision probe failed; refusing unreliable secant route"
                             .to_owned(),
                     );
                 }
-                // Only commit to Schur when setup was affordable, symbolic diagonal precision
-                // verified (2 grads/step), OR no symbolic probe failed and there are 0 precision
-                // parents (constant H_WW).
+                // Commit to Schur when setup was affordable and either:
+                // 1. Exact symbolic (diagonal or block-arrowhead sparse) precision verified (2 grads/step), OR
+                // 2. No symbolic probe failed and either precision is constant (`prec_parents == 0`) or
+                //    a low-color block (`n_colors <= max_schur_hvp_colors`) eliminates enough coordinates
+                //    to justify exact-secant HVP recovery.
                 let probe_evals_used = inner_counter.total();
-                if can_afford_setup
-                    && (sym_active
-                        || (!sym_probe_failed && block.prec_parent_core_indices.is_empty()))
-                {
+                let allow_nonsym_hvp = !sym_probe_failed
+                    && (block.prec_parent_core_indices.is_empty()
+                        || (block.n_colors <= cfg.max_schur_hvp_colors
+                            && block.prec_parent_core_indices.len() <= 1
+                            && block.elim_coords.len() >= 2 * block.n_colors));
+                if can_afford_setup && (sym_active || allow_nonsym_hvp) {
                     let evals_per_core: u64 = if sym_active {
                         2
                     } else {
-                        2 + (block.n_colors as u64)
+                        let colors = block.n_colors as u64;
+                        let parents = block.prec_parent_core_indices.len() as u64;
+                        2 + colors + 2 * parents * (1 + colors)
                     };
                     let lift_cost = schur.lift_draw_eval_cost();
                     let lift_reserve = (cfg.n_chains.max(1) as u64)
@@ -2857,11 +2898,12 @@ fn run_on_target<T: Target + Sync>(
                         schur_diag.whitebox_schur_eliminated = block.elim_coords.len();
                         schur_diag.whitebox_schur_hvp_colors = block.n_colors;
                         schur_diag.notes.push(format!(
-                            "Layer-2 Schur collapse active: elim={} core={} colors={} sym_diag={} peeled={}",
+                            "Layer-2 Schur collapse active: elim={} core={} colors={} sym_diag={} sym_sparse={} peeled={}",
                             block.elim_coords.len(),
                             block.core_coords.len(),
                             block.n_colors,
-                            sym_active,
+                            schur.has_symbolic_diag_prec(),
+                            schur.has_symbolic_sparse_prec(),
                             peeled_for_schur.has_affine_peel()
                         ));
 
@@ -5536,5 +5578,194 @@ mod tests {
         // Non-finite or empty basin must return false.
         assert!(!mode_fixed_at_origin(&mk(vec![f64::NAN], vec![1.0])));
         assert!(!mode_fixed_at_origin(&mk(vec![], vec![])));
+    }
+
+    #[test]
+    fn multicolor_arrowhead_select_e2e_parity_and_budget_cap() {
+        // Packed 6D `few_group`-style hierarchical Normal:
+        // u[0]=mu, u[1]=log_tau, u[2..6]=theta[0..4].
+        struct FewGroupE2e {
+            y_bar: [f64; 4],
+            n_j: [f64; 4],
+            sigma_y: f64,
+            sigma_mu: f64,
+            sigma_tau: f64,
+        }
+        impl Target for FewGroupE2e {
+            fn dim(&self) -> usize {
+                6
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut g = [0.0; 6];
+                self.log_density_grad(x, &mut g)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let mu = x[0];
+                let log_tau = x[1];
+                let tau = log_tau.exp();
+                let inv_tau2 = (-2.0 * log_tau).exp();
+                let p_mu = 1.0 / (self.sigma_mu * self.sigma_mu);
+                let inv_sy2 = 1.0 / (self.sigma_y * self.sigma_y);
+                let mut lp =
+                    -0.5 * p_mu * mu * mu - 0.5 * (tau / self.sigma_tau).powi(2) - 3.0 * log_tau;
+                let mut g_mu = -p_mu * mu;
+                let mut g_lt = -(tau / self.sigma_tau).powi(2) - 3.0;
+                for j in 0..4 {
+                    let th = x[2 + j];
+                    let d = th - mu;
+                    let r = th - self.y_bar[j];
+                    let pj = self.n_j[j] * inv_sy2;
+                    lp += -0.5 * d * d * inv_tau2 - 0.5 * pj * r * r;
+                    g_mu += d * inv_tau2;
+                    g_lt += d * d * inv_tau2;
+                    grad[2 + j] = -d * inv_tau2 - pj * r;
+                }
+                grad[0] = g_mu;
+                grad[1] = g_lt;
+                lp
+            }
+        }
+
+        let target = FewGroupE2e {
+            y_bar: [1.4, -0.6, 0.9, 2.3],
+            n_j: [4.0, 7.0, 5.0, 3.0],
+            sigma_y: 0.8,
+            sigma_mu: 5.0,
+            sigma_tau: 2.0,
+        };
+        let mut g = FactorGraph::new();
+        let u = g.add_block("u", VarType::Continuous, &[6], false).unwrap();
+        let mu = g.var(u, 0);
+        let log_tau = g.var(u, 1);
+        let inv_tau2 = (Expr::c(-2.0) * log_tau.clone()).exp();
+        let inv_sy2 = 1.0 / (target.sigma_y * target.sigma_y);
+        let mut expr = Expr::c(-0.5 / (target.sigma_mu * target.sigma_mu)) * mu.clone().square()
+            + Expr::c(-0.5 / (target.sigma_tau * target.sigma_tau))
+                * (Expr::c(2.0) * log_tau.clone()).exp()
+            - Expr::c(3.0) * log_tau;
+        for j in 0..4 {
+            let th = g.var(u, 2 + j);
+            expr = expr
+                + Expr::c(-0.5) * (th.clone() - mu.clone()).square() * inv_tau2.clone()
+                + Expr::c(-0.5 * target.n_j[j] * inv_sy2)
+                    * (th - Expr::c(target.y_bar[j])).square();
+        }
+        g.add_factor("all", FactorKind::Expression, &[expr])
+            .unwrap();
+        let mg = ModelGraph::from_factor_graph("manual", g);
+
+        // 1. Sub-block monotonicity: `max_schur_hvp_colors = 1` selects 1-color `theta[0..4]`
+        //    (never `None`), while `>= 2` selects the 5D arrowhead `[mu, theta[0..4]]`.
+        let blk1 = select_schur_block(&mg, 1).expect("1-color sub-block must not be shadowed");
+        assert_eq!(blk1.elim_coords, vec![2, 3, 4, 5]);
+        assert!(blk1.is_diagonal);
+        assert_eq!(blk1.n_colors, 1);
+        let blk4 = select_schur_block(&mg, 4).expect("multi-color arrowhead must be admitted");
+        assert_eq!(blk4.elim_coords, vec![0, 2, 3, 4, 5]);
+        assert_eq!(blk4.core_coords, vec![1]);
+        assert!(blk4.sparse_prec_exprs.is_some());
+
+        // 2. E2E parity: collapsed 5D arrowhead vs uncollapsed ground truth.
+        let cfg_col = V06RunConfig {
+            n_chains: 4,
+            draws_per_chain: 400,
+            seed: 17,
+            parallel_chains: false,
+            enable_compiled_density: false,
+            ..V06RunConfig::default()
+        };
+        let out_col = run_cascade_v06_with_model(&target, Some(&mg), &cfg_col);
+        assert!(
+            !out_col.abstained,
+            "collapsed abstained: {:?}",
+            out_col.abstain_reason
+        );
+        assert_eq!(out_col.diagnostics.whitebox_schur_eliminated, 5);
+        assert!(
+            out_col
+                .diagnostics
+                .notes
+                .iter()
+                .any(|n| n.contains("sym_sparse=true")),
+            "expected sym_sparse=true note, got: {:?}",
+            out_col.diagnostics.notes
+        );
+
+        let cfg_ref = V06RunConfig {
+            enable_whitebox_schur: false,
+            ..cfg_col.clone()
+        };
+        let out_ref = run_cascade_v06_with_model(&target, Some(&mg), &cfg_ref);
+        assert!(!out_ref.abstained);
+        assert_eq!(out_ref.diagnostics.whitebox_schur_eliminated, 0);
+        assert!(
+            out_col.diagnostics.total_evals < out_ref.diagnostics.total_evals,
+            "collapsed evals ({}) should be lower than uncollapsed ({})",
+            out_col.diagnostics.total_evals,
+            out_ref.diagnostics.total_evals
+        );
+
+        // Verify accurate posterior means, SDs, and R-hat < 1.05 across all 6 coordinates.
+        let col_flat = out_col.flat_draws();
+        let ref_flat = out_ref.flat_draws();
+        let n_tot = (cfg_col.n_chains * cfg_col.draws_per_chain) as f64;
+        for coord in 0..6 {
+            let per_chain: Vec<Vec<f64>> = out_col
+                .chains
+                .iter()
+                .map(|ch| ch.iter().map(|draw| draw[coord]).collect())
+                .collect();
+            let refs: Vec<&[f64]> = per_chain.iter().map(Vec::as_slice).collect();
+            let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
+            assert!(
+                rhat < 1.05,
+                "coord {coord}: collapsed R-hat {rhat:.3} >= 1.05"
+            );
+            let mean_c: f64 = (0..col_flat.len() / 6)
+                .map(|k| col_flat[k * 6 + coord])
+                .sum::<f64>()
+                / n_tot;
+            let mean_r: f64 = (0..ref_flat.len() / 6)
+                .map(|k| ref_flat[k * 6 + coord])
+                .sum::<f64>()
+                / n_tot;
+            let sd_c = ((0..col_flat.len() / 6)
+                .map(|k| (col_flat[k * 6 + coord] - mean_c).powi(2))
+                .sum::<f64>()
+                / n_tot)
+                .sqrt();
+            let sd_r = ((0..ref_flat.len() / 6)
+                .map(|k| (ref_flat[k * 6 + coord] - mean_r).powi(2))
+                .sum::<f64>()
+                / n_tot)
+                .sqrt();
+            assert!(
+                (mean_c - mean_r).abs() < 0.25 * sd_r.max(0.1),
+                "coord {coord}: mean parity failed (col={mean_c:.3} vs ref={mean_r:.3}, sd_r={sd_r:.3})"
+            );
+            assert!(
+                (sd_c - sd_r).abs() < 0.25 * sd_r.max(0.1),
+                "coord {coord}: sd parity failed (col={sd_c:.3} vs ref={sd_r:.3})"
+            );
+        }
+
+        // 3. Strict budget caps (tiny cap and moderate cap) must never be exceeded.
+        for cap in [7_u64, 250_u64] {
+            let cfg_cap = V06RunConfig {
+                max_evals: cap as usize,
+                n_chains: 2,
+                draws_per_chain: 50,
+                seed: 23,
+                parallel_chains: false,
+                enable_compiled_density: false,
+                ..V06RunConfig::default()
+            };
+            let out_cap = run_cascade_v06_with_model(&target, Some(&mg), &cfg_cap);
+            assert!(
+                out_cap.diagnostics.total_evals <= cap,
+                "cap={cap}: total_evals={} exceeded budget",
+                out_cap.diagnostics.total_evals
+            );
+        }
     }
 }

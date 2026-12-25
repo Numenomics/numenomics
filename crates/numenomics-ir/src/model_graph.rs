@@ -289,6 +289,28 @@ pub fn apply_funnel_vjp_with_mask(
     }
 }
 
+/// One symbolic positive-semidefinite rank-1 quadratic factor contributing
+/// `weight(u_core) * (sum_k coeff_k(u_core) * w_k)^2` to the conditional precision `H_WW(u_core)`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SymbolicQuadFactor {
+    /// Strictly positive scalar weight expression `p(u_core)` indexed over `0..core_coords.len()`.
+    pub weight: CompiledScalarExpr,
+    /// Linear terms `(local_w_idx, coeff(u_core))` with `local_w_idx in 0..elim_coords.len()`.
+    pub terms: Vec<(usize, CompiledScalarExpr)>,
+}
+
+/// Exact symbolic sparse precision `H_WW(u_core) = H_base(u) + sum_f p_f(u) c_f(u) c_f(u)^T`
+/// for a non-diagonal certified Schur block. Keeping rank-1 factors unmerged enables
+/// cancellation-free Lagrange Schur complement elimination across extreme funnel scales.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SymbolicSparsePrec {
+    /// Upper-triangular base entries `(i, j, H_{ij}(u))` (`i <= j`) not decomposed into
+    /// rank-1 factors (e.g. hoisted `LinearGaussian` `X^T X / sigma^2` terms).
+    pub base_entries: Vec<(usize, usize, CompiledScalarExpr)>,
+    /// Positive-semidefinite rank-1 quadratic factors `weight(u) * (sum_k coeff_k(u) w_k)^2`.
+    pub rank1_factors: Vec<SymbolicQuadFactor>,
+}
+
 /// Astra §2.1 certified Schur elimination block over unconstrained coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CertifiedSchurBlock {
@@ -311,6 +333,12 @@ pub struct CertifiedSchurBlock {
     /// computes `log det H_WW` and its exact reverse-mode gradient in `O(b)` without FD-HVPs).
     #[serde(default)]
     pub diag_prec_exprs: Option<Vec<CompiledScalarExpr>>,
+    /// Optional exact symbolic sparse precision for non-diagonal blocks (populated for
+    /// L2-certified sparse/arrowhead/small-dense blocks so Schur collapse computes `H_WW(u)`,
+    /// `log det H_WW(u)`, and its exact reverse-mode gradient in strictly 2 target evaluations
+    /// per core step with zero HVP/FD loops and zero catastrophic cancellation).
+    #[serde(default)]
+    pub sparse_prec_exprs: Option<SymbolicSparsePrec>,
     /// `true` iff this block's coordinates and symbolic expressions are bound to the
     /// post-affine-peel frame `u` rather than raw target coordinates `z`.
     #[serde(default)]
@@ -1972,6 +2000,52 @@ pub fn verify_cpr_coloring(adj: &[Vec<usize>], cpr_colors: &[usize]) -> bool {
     true
 }
 
+/// Maximum number of distinct upper-triangular base entries stored in [`SparsePrecision`].
+const MAX_SYMBOLIC_SPARSE_ENTRIES: usize = 4096;
+
+/// Maximum number of rank-1 quadratic factors stored in [`SymbolicSparsePrec`].
+const MAX_SYMBOLIC_RANK1_FACTORS: usize = 4096;
+
+/// Maximum `LinearGaussian` width `p` for symbolic upper-triangular precision assembly
+/// (larger `N < P` blocks are handled by `WoodburyLinearBlock`).
+const MAX_SYMBOLIC_LINEAR_GAUSSIAN_P: usize = 32;
+
+fn push_unique_schur_block(out: &mut Vec<CertifiedSchurBlock>, block: CertifiedSchurBlock) {
+    if !out.iter().any(|b| b.elim_coords == block.elim_coords) {
+        out.push(block);
+    }
+}
+
+/// Extract a maximal independent set of coordinates from a non-diagonal certified block
+/// using ascending-degree greedy selection, yielding the largest 1-color diagonal sub-block
+/// (e.g. all leaves `theta[1..J]` of a star/arrowhead `[mu, theta[1..J]]`).
+fn independent_subblock_coords(block: &CertifiedSchurBlock) -> Vec<usize> {
+    let b = block.elim_coords.len();
+    let mut adj = vec![Vec::<usize>::new(); b];
+    for &(i, j) in &block.support_pairs {
+        if i != j {
+            adj[i].push(j);
+            adj[j].push(i);
+        }
+    }
+    let mut order: Vec<usize> = (0..b).collect();
+    order.sort_by_key(|&v| (adj[v].len(), v));
+    let mut blocked = vec![false; b];
+    let mut chosen = Vec::new();
+    for v in order {
+        if blocked[v] {
+            continue;
+        }
+        chosen.push(block.elim_coords[v]);
+        blocked[v] = true;
+        for &nbr in &adj[v] {
+            blocked[nbr] = true;
+        }
+    }
+    chosen.sort_unstable();
+    chosen
+}
+
 fn extract_certified_schur_blocks(graph: &FactorGraph) -> Vec<CertifiedSchurBlock> {
     let dim = graph.dim();
     if dim == 0 {
@@ -1979,10 +2053,12 @@ fn extract_certified_schur_blocks(graph: &FactorGraph) -> Vec<CertifiedSchurBloc
     }
     let mut cache = SchurFactorCache::new(graph);
     // Candidate blocks:
-    // 1. Named continuous unconstrained blocks (e.g. `theta[1..8]` in multi-block Stan models).
+    // 1. Named continuous unconstrained blocks (e.g. `theta[1..8]` in multi-block Stan models),
+    //    plus merged arrowhead extensions incorporating jointly Gaussian scalar hyper-means
+    //    (e.g. `mu + theta[1..8]`) while retaining the 1-color diagonal sub-block candidate.
     // 2. For single-vector packed models (e.g. salted `vector[D] z` peeled to `u`), discover
-    //    structurally quadratic coordinate subsets directly by testing each continuous coord
-    //    individually and grouping mutually diagonal conditionally-Gaussian coordinates!
+    //    both full multi-color Gaussian blocks AND 1-color diagonal sub-block candidates so
+    //    `select_schur_block` never loses a feasible 1-color sub-block to a wider block.
     let mut candidates: Vec<(usize, bool, Vec<usize>)> = graph
         .blocks()
         .iter()
@@ -2003,7 +2079,7 @@ fn extract_certified_schur_blocks(graph: &FactorGraph) -> Vec<CertifiedSchurBloc
             for &c in &block.elim_coords {
                 used_coords[c] = true;
             }
-            out.push(block);
+            push_unique_schur_block(&mut out, block);
         }
     }
 
@@ -2013,43 +2089,92 @@ fn extract_certified_schur_blocks(graph: &FactorGraph) -> Vec<CertifiedSchurBloc
         // Test each continuous coordinate c individually ONCE and cache the certified result
         // (`compute_diag_prec = false` since discovery only inspects eligibility and parent sets).
         let mut quad_singles: Vec<usize> = Vec::new();
-        let mut single_blocks: Vec<(usize, CertifiedSchurBlock)> = Vec::new();
+        let mut single_prec_parents: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for c in 0..dim {
             if let Some(single) = certify_schur_block(graph, &[c], &mut cache, false) {
+                let parent_coords: Vec<usize> = single
+                    .prec_parent_core_indices
+                    .iter()
+                    .map(|&ci| single.core_coords[ci])
+                    .collect();
+                single_prec_parents.insert(c, parent_coords);
                 quad_singles.push(c);
-                single_blocks.push((c, single));
             }
         }
         if quad_singles.len() >= 2 && quad_singles.len() < dim {
-            // Try the full quadratic set first; if some coords interact nonlinearly with each
-            // other (e.g. `bx * x_true`), try subsets grouped by identical precision-parent sets
-            // (which cleanly separates `x_true[1..180]` from `bx` and `alpha`!).
+            // Try the full quadratic set first. If it certifies as a non-diagonal (multi-color)
+            // block, ALSO extract its maximal independent 1-color diagonal sub-block and
+            // precision-parent sub-groups so a wider block never shadows a 1-color sub-block.
+            let mut full_is_diagonal = false;
+            let mut full_certified = false;
             if let Some(block) = certify_schur_block(graph, &quad_singles, &mut cache, true) {
-                out.push(block);
-            } else {
+                full_certified = true;
+                full_is_diagonal = block.is_diagonal;
+                if !block.is_diagonal {
+                    let indep = independent_subblock_coords(&block);
+                    if indep.len() >= 2
+                        && indep.len() < block.elim_coords.len()
+                        && let Some(sub) = certify_schur_block(graph, &indep, &mut cache, true)
+                    {
+                        push_unique_schur_block(&mut out, sub);
+                    }
+                }
+                push_unique_schur_block(&mut out, block);
+            }
+
+            if !full_is_diagonal {
                 let mut by_prec_parents: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
-                for (c, single) in single_blocks {
-                    let parent_coords: Vec<usize> = single
-                        .prec_parent_core_indices
-                        .iter()
-                        .map(|&ci| single.core_coords[ci])
-                        .collect();
-                    by_prec_parents.entry(parent_coords).or_default().push(c);
+                for &c in &quad_singles {
+                    if let Some(parents) = single_prec_parents.get(&c) {
+                        by_prec_parents.entry(parents.clone()).or_default().push(c);
+                    }
                 }
                 let mut groups: Vec<Vec<usize>> = by_prec_parents
                     .into_values()
                     .filter(|g| g.len() >= 2 && g.len() < dim)
                     .collect();
                 groups.sort_by_key(|g| core::cmp::Reverse(g.len()));
+                let mut group_blocks: Vec<CertifiedSchurBlock> = Vec::new();
+                let mut group_used = vec![false; dim];
                 for group in groups {
-                    if group.iter().any(|&c| used_coords[c]) {
+                    if group.iter().any(|&c| group_used[c]) {
                         continue;
                     }
                     if let Some(block) = certify_schur_block(graph, &group, &mut cache, true) {
                         for &c in &block.elim_coords {
-                            used_coords[c] = true;
+                            group_used[c] = true;
                         }
-                        out.push(block);
+                        group_blocks.push(block.clone());
+                        push_unique_schur_block(&mut out, block);
+                    }
+                }
+
+                // When the full quadratic set failed because of a bilinear spoiler (e.g. `bx`
+                // multiplying `x_true` in `measerr199`), combine all compatible multi-coord
+                // precision-parent groups disjoint from the primary group's precision parents
+                // (e.g. `alpha[1..12] + x_true[1..180]`, yielding a diagonal-hub block arrowhead
+                // that shrinks `measerr199`'s core from 19D -> 7D while retaining the 1-color
+                // `x_true` sub-block candidate).
+                if !full_certified && group_blocks.len() >= 2 {
+                    let primary = &group_blocks[0];
+                    let primary_parents: BTreeSet<usize> = primary
+                        .prec_parent_core_indices
+                        .iter()
+                        .map(|&ci| primary.core_coords[ci])
+                        .collect();
+                    let mut combined_groups: Vec<usize> = group_blocks
+                        .iter()
+                        .flat_map(|b| b.elim_coords.iter().copied())
+                        .filter(|c| !primary_parents.contains(c))
+                        .collect();
+                    combined_groups.sort_unstable();
+                    combined_groups.dedup();
+                    if combined_groups.len() > primary.elim_coords.len()
+                        && combined_groups.len() < dim
+                        && let Some(merged) =
+                            certify_schur_block(graph, &combined_groups, &mut cache, true)
+                    {
+                        push_unique_schur_block(&mut out, merged);
                     }
                 }
             }
@@ -2058,37 +2183,125 @@ fn extract_certified_schur_blocks(graph: &FactorGraph) -> Vec<CertifiedSchurBloc
     out
 }
 
-/// Diagonal precision of a candidate block, summed over factors. Observations of one plate
-/// contribute equal terms, which are counted instead of appended.
-struct DiagonalPrecision {
+/// Symbolic precision accumulator collecting both base upper-triangular entries (e.g.
+/// hoisted `LinearGaussian` `X^T X / sigma^2`) and unmerged rank-1 quadratic factors
+/// `weight(u) * (sum_k coeff_k(u) w_k)^2`.
+struct SparsePrecision {
     tape: LocalTape,
-    /// Number of occurrences of each term, per eliminated coordinate.
-    counts: Vec<BTreeMap<u32, f64>>,
+    /// Per upper-triangular entry `(i, j)` (`i <= j`), map from tape node id to scalar weight.
+    /// Used for diagonal blocks and for non-rank-1 base entries (`LinearGaussian`).
+    diag_entries: BTreeMap<(usize, usize), BTreeMap<u32, f64>>,
+    base_entries: BTreeMap<(usize, usize), BTreeMap<u32, f64>>,
+    rank1_factors: Vec<SymbolicQuadFactor>,
 }
 
-impl DiagonalPrecision {
-    fn new(elim_dim: usize) -> Self {
+impl SparsePrecision {
+    fn new() -> Self {
         Self {
             tape: LocalTape::new(),
-            counts: vec![BTreeMap::new(); elim_dim],
+            diag_entries: BTreeMap::new(),
+            base_entries: BTreeMap::new(),
+            rank1_factors: Vec::new(),
         }
     }
 
-    fn add(&mut self, k: usize, term: &Expr) {
+    fn add_base_weighted(&mut self, i: usize, j: usize, weight: f64, term: &Expr) -> bool {
+        if !weight.is_finite() {
+            return false;
+        }
+        if weight == 0.0 {
+            return true;
+        }
+        let key = (i.min(j), i.max(j));
+        if !self.base_entries.contains_key(&key)
+            && self.base_entries.len() >= MAX_SYMBOLIC_SPARSE_ENTRIES
+        {
+            return false;
+        }
         let id = self.tape.push_expr(&simplify_expr(term));
-        *self.counts[k].entry(id).or_default() += 1.0;
+        *self
+            .base_entries
+            .entry(key)
+            .or_default()
+            .entry(id)
+            .or_default() += weight;
+        if i == j {
+            *self
+                .diag_entries
+                .entry(key)
+                .or_default()
+                .entry(id)
+                .or_default() += weight;
+        }
+        true
     }
 
-    fn finish(self) -> Vec<CompiledScalarExpr> {
-        let sum = |counts: &BTreeMap<u32, f64>| {
-            counts.iter().fold(Expr::c(0.0), |acc, (&id, &n)| {
-                acc + Expr::c(n) * self.tape.to_expr(id)
-            })
-        };
-        self.counts
+    /// Accumulate a positive-semidefinite rank-1 quadratic factor
+    /// `scale * (sum_a c_a w_{k_a})^2`.
+    fn add_rank1(&mut self, coeffs: &[(usize, Expr)], scale: &Expr) -> bool {
+        if coeffs.is_empty() {
+            return true;
+        }
+        if coeffs.len() == 1 {
+            let (k, ref c) = coeffs[0];
+            let term = simplify_expr(&(scale.clone() * c.clone().square()));
+            let id = self.tape.push_expr(&term);
+            *self
+                .diag_entries
+                .entry((k, k))
+                .or_default()
+                .entry(id)
+                .or_default() += 1.0;
+        }
+        if self.rank1_factors.len() >= MAX_SYMBOLIC_RANK1_FACTORS {
+            return false;
+        }
+        let weight = CompiledScalarExpr::from_expr(&simplify_expr(scale));
+        let terms = coeffs
             .iter()
-            .map(|t| CompiledScalarExpr::from_expr(&simplify_expr(&sum(t))))
+            .map(|(k, c)| (*k, CompiledScalarExpr::from_expr(&simplify_expr(c))))
+            .collect();
+        self.rank1_factors
+            .push(SymbolicQuadFactor { weight, terms });
+        true
+    }
+
+    fn build_entry(tape: &LocalTape, counts: &BTreeMap<u32, f64>) -> CompiledScalarExpr {
+        let sum = counts.iter().fold(Expr::c(0.0), |acc, (&id, &n)| {
+            if n == 0.0 {
+                acc
+            } else {
+                acc + Expr::c(n) * tape.to_expr(id)
+            }
+        });
+        CompiledScalarExpr::from_expr(&simplify_expr(&sum))
+    }
+
+    fn finish_diag(self, elim_dim: usize) -> Vec<CompiledScalarExpr> {
+        let empty = BTreeMap::new();
+        (0..elim_dim)
+            .map(|k| {
+                let counts = self.diag_entries.get(&(k, k)).unwrap_or(&empty);
+                Self::build_entry(&self.tape, counts)
+            })
             .collect()
+    }
+
+    fn finish_sparse(self) -> SymbolicSparsePrec {
+        let base_entries = self
+            .base_entries
+            .iter()
+            .filter_map(|(&(i, j), counts)| {
+                if counts.values().all(|&n| n == 0.0) {
+                    return None;
+                }
+                Some((i, j, Self::build_entry(&self.tape, counts)))
+            })
+            .collect();
+        SymbolicSparsePrec {
+            base_entries,
+            rank1_factors: self.rank1_factors,
+        }
     }
 }
 
@@ -2165,7 +2378,8 @@ fn certify_schur_block(
     let mut non_diag_terms_psd = true;
     let mut has_positive_quad_diag = vec![false; elim_dim];
     let mut solo_diag_spd = vec![false; elim_dim];
-    let mut diag_prec_acc = compute_diag_prec.then(|| DiagonalPrecision::new(elim_dim));
+    let mut spd_edges: Vec<Vec<usize>> = vec![Vec::new(); elim_dim];
+    let mut prec_acc = compute_diag_prec.then(SparsePrecision::new);
 
     // Dense bitmatrix for `elim_dim <= 512`, flat off-diagonal list otherwise.
     let use_bitmat = elim_dim <= 512;
@@ -2246,21 +2460,38 @@ fn certify_schur_block(
                 for &k in &locals {
                     has_positive_quad_diag[k] = true;
                 }
-                if locals.len() == 1 {
-                    let (k, cnode) = form.terms[0];
+                let mut coeffs = Vec::with_capacity(form.terms.len());
+                let mut all_coeffs_ok = true;
+                for &(k, cnode) in &form.terms {
                     if let Some(ce) = unc_expr_in_core(&tape, cnode) {
-                        let ce_s = simplify_expr(&ce);
-                        if prove_strictly_positive(&ce_s) || prove_strictly_negative(&ce_s) {
+                        coeffs.push((k, simplify_expr(&ce)));
+                    } else {
+                        all_coeffs_ok = false;
+                    }
+                }
+                if all_coeffs_ok {
+                    if coeffs.len() == 1 {
+                        let (k, ref ce_s) = coeffs[0];
+                        if prove_strictly_positive(ce_s) || prove_strictly_negative(ce_s) {
                             solo_diag_spd[k] = true;
                         }
-                        if let Some(acc) = diag_prec_acc.as_mut() {
-                            acc.add(k, &ce_s.square());
+                    } else if coeffs.len() == 2 {
+                        let (k0, ref c0) = coeffs[0];
+                        let (k1, ref c1) = coeffs[1];
+                        if (prove_strictly_positive(c0) || prove_strictly_negative(c0))
+                            && (prove_strictly_positive(c1) || prove_strictly_negative(c1))
+                        {
+                            spd_edges[k0].push(k1);
+                            spd_edges[k1].push(k0);
                         }
-                    } else {
-                        diag_prec_acc = None;
+                    }
+                    if let Some(acc) = prec_acc.as_mut()
+                        && !acc.add_rank1(&coeffs, &Expr::c(1.0))
+                    {
+                        prec_acc = None;
                     }
                 } else {
-                    diag_prec_acc = None;
+                    prec_acc = None;
                 }
                 add_clique(&locals);
                 for &(_, cnode) in &form.terms {
@@ -2292,8 +2523,10 @@ fn certify_schur_block(
                 for &k in &locals {
                     has_positive_quad_diag[k] = true;
                 }
-                if locals.len() == 1 {
-                    let k = locals[0];
+                let sig = unc_expr_in_core(&f.tape, f.args[2]).map(|s| simplify_expr(&s));
+                let mut coeffs = Vec::with_capacity(locals.len());
+                let mut all_coeffs_ok = sig.is_some();
+                for &k in &locals {
                     let cx = fx
                         .terms
                         .iter()
@@ -2304,28 +2537,44 @@ fn certify_schur_block(
                         .iter()
                         .find(|&&(j, _)| j == k)
                         .map(|&(_, n)| unc_expr_in_core(&tape, n));
-                    let sig = unc_expr_in_core(&f.tape, f.args[2]);
                     let coeff_opt = match (cx, cm) {
                         (Some(Some(a)), Some(Some(b))) => Some(simplify_expr(&(a - b))),
-                        (Some(Some(a)), None) => Some(a),
+                        (Some(Some(a)), None) => Some(simplify_expr(&a)),
                         (None, Some(Some(b))) => Some(simplify_expr(&-b)),
                         _ => None,
                     };
-                    if let (Some(ce), Some(se)) = (coeff_opt, sig) {
-                        let se_s = simplify_expr(&se);
-                        if (prove_strictly_positive(&ce) || prove_strictly_negative(&ce))
-                            && prove_strictly_positive(&se_s)
-                        {
+                    if let Some(ce) = coeff_opt {
+                        coeffs.push((k, ce));
+                    } else {
+                        all_coeffs_ok = false;
+                    }
+                }
+                if all_coeffs_ok && let Some(se_s) = sig {
+                    let sig_pos = prove_strictly_positive(&se_s);
+                    if coeffs.len() == 1 {
+                        let (k, ref ce) = coeffs[0];
+                        if sig_pos && (prove_strictly_positive(ce) || prove_strictly_negative(ce)) {
                             solo_diag_spd[k] = true;
                         }
-                        if let Some(acc) = diag_prec_acc.as_mut() {
-                            acc.add(k, &(ce / se_s).square());
+                    } else if coeffs.len() == 2 {
+                        let (k0, ref c0) = coeffs[0];
+                        let (k1, ref c1) = coeffs[1];
+                        if sig_pos
+                            && (prove_strictly_positive(c0) || prove_strictly_negative(c0))
+                            && (prove_strictly_positive(c1) || prove_strictly_negative(c1))
+                        {
+                            spd_edges[k0].push(k1);
+                            spd_edges[k1].push(k0);
                         }
-                    } else {
-                        diag_prec_acc = None;
+                    }
+                    if let Some(acc) = prec_acc.as_mut() {
+                        let inv_sig2 = simplify_expr(&(Expr::c(1.0) / se_s.square()));
+                        if !acc.add_rank1(&coeffs, &inv_sig2) {
+                            prec_acc = None;
+                        }
                     }
                 } else {
-                    diag_prec_acc = None;
+                    prec_acc = None;
                 }
                 add_clique(&locals);
                 for &(_, cnode) in fx.terms.iter().chain(fm.terms.iter()) {
@@ -2334,7 +2583,6 @@ fn certify_schur_block(
                 record_prec_parents(&f.tape.slots_of(f.args[2]));
             }
             FactorKind::LinearGaussian(lg) => {
-                diag_prec_acc = None;
                 let noise_start = lg.p
                     + match lg.offset {
                         crate::graph::OffsetKind::None => 0,
@@ -2352,6 +2600,19 @@ fn certify_schur_block(
                     break;
                 }
                 let mut locals = Vec::new();
+                let mut sym_lg_cols: Option<Vec<Option<(usize, f64)>>> = if prec_acc.is_some()
+                    && lg.p <= MAX_SYMBOLIC_LINEAR_GAUSSIAN_P
+                    && matches!(lg.noise, crate::graph::NoiseKind::SharedSigma)
+                    && matches!(
+                        lg.offset,
+                        crate::graph::OffsetKind::None | crate::graph::OffsetKind::Scalar
+                    )
+                    && lg.design.len() == lg.n * lg.p
+                {
+                    Some(Vec::with_capacity(noise_start))
+                } else {
+                    None
+                };
                 for &xa in &f.args[..noise_start] {
                     let mut tape = f.tape.clone();
                     let Some(form) = tape.affine(xa, &w_index) else {
@@ -2361,10 +2622,65 @@ fn certify_schur_block(
                     for &(_, cnode) in &form.terms {
                         record_prec_parents(&tape.slots_of(cnode));
                     }
+                    if let Some(cols) = sym_lg_cols.as_mut() {
+                        match form.terms.as_slice() {
+                            [] => cols.push(None),
+                            &[(k, cnode)] => {
+                                if let Some(val) = unc_expr_in_core(&tape, cnode)
+                                    .and_then(|e| simplify_expr(&e).as_const())
+                                {
+                                    cols.push(Some((k, val)));
+                                } else {
+                                    sym_lg_cols = None;
+                                }
+                            }
+                            _ => sym_lg_cols = None,
+                        }
+                    }
                     locals.extend(form.terms.iter().map(|&(k, _)| k));
                 }
                 if !has_structural_cert {
                     break;
+                }
+                if let (Some(acc), Some(cols), Some(sig)) = (
+                    prec_acc.as_mut(),
+                    sym_lg_cols,
+                    unc_expr_in_core(&f.tape, f.args[noise_start]).map(|s| simplify_expr(&s)),
+                ) {
+                    let inv_sig2 = simplify_expr(&(Expr::c(1.0) / sig.square()));
+                    let mut active_cols: Vec<(usize, f64, Option<usize>)> = Vec::new();
+                    for (ci, entry) in cols.iter().enumerate() {
+                        if let Some((k, scale)) = *entry {
+                            let design_col = if ci < lg.p { Some(ci) } else { None };
+                            active_cols.push((k, scale, design_col));
+                        }
+                    }
+                    let mut ok = true;
+                    for a in 0..active_cols.len() {
+                        let (ka, sa, ca) = active_cols[a];
+                        for b in a..active_cols.len() {
+                            let (kb, sb, cb) = active_cols[b];
+                            let mut dot = 0.0_f64;
+                            for r in 0..lg.n {
+                                let xa = ca.map_or(1.0, |c| lg.design[r * lg.p + c]);
+                                let xb = cb.map_or(1.0, |c| lg.design[r * lg.p + c]);
+                                dot += xa * xb;
+                            }
+                            let weight = dot * sa * sb;
+                            if !acc.add_base_weighted(ka, kb, weight, &inv_sig2) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if !ok {
+                        prec_acc = None;
+                    }
+                } else {
+                    prec_acc = None;
                 }
                 locals.sort_unstable();
                 locals.dedup();
@@ -2374,7 +2690,7 @@ fn certify_schur_block(
                 add_clique(&locals);
             }
             FactorKind::MultiNormalPrec(mvn) => {
-                diag_prec_acc = None;
+                prec_acc = None;
                 let d = mvn.d;
                 for &pa in &f.args[2 * d..] {
                     if f.tape.depends_on(pa, &is_w) {
@@ -2494,41 +2810,63 @@ fn certify_schur_block(
                     }
                     if let Some(joint_terms) = &sq.joint_cont_affine {
                         let mut locals: Vec<usize> = Vec::new();
-                        let mut solo_jt: Option<&JointContTerm> = None;
+                        let mut active_jts: Vec<(usize, &JointContTerm)> = Vec::new();
                         for jt in joint_terms {
                             if let Some(k) = coord_to_local[jt.unc_coord] {
                                 locals.push(k);
-                                solo_jt = Some(jt);
+                                active_jts.push((k, jt));
                                 record_prec_parents(&jt.cnode_slots);
                             }
                         }
                         for &k in &locals {
                             has_positive_quad_diag[k] = true;
                         }
-                        if locals.len() == 1 {
-                            let k = locals[0];
-                            let jt = solo_jt.expect("len == 1");
-                            if diag_prec_acc.is_none() && solo_diag_spd[k] {
-                                // Already certified solo SPD and diagonal precision expressions
-                                // are not needed; avoid redundant `map_unc_to_core` clones.
-                            } else {
-                                let w_in_core =
-                                    sq.weight_unc_expr.as_ref().and_then(map_unc_to_core);
-                                let ce_in_core =
-                                    jt.cnode_unc_expr.as_ref().and_then(map_unc_to_core);
-                                if let (Some(we), Some(ce_s)) = (w_in_core, ce_in_core) {
+                        if active_jts.len() == 1
+                            && prec_acc.is_none()
+                            && solo_diag_spd[active_jts[0].0]
+                        {
+                            // Already certified solo SPD and symbolic precision expressions
+                            // are not needed; avoid redundant `map_unc_to_core` clones.
+                        } else {
+                            let w_in_core = sq.weight_unc_expr.as_ref().and_then(map_unc_to_core);
+                            let mut coeffs: Vec<(usize, Expr)> =
+                                Vec::with_capacity(active_jts.len());
+                            let mut all_coeffs_ok = w_in_core.is_some();
+                            for &(k, jt) in &active_jts {
+                                if let Some(ce) =
+                                    jt.cnode_unc_expr.as_ref().and_then(map_unc_to_core)
+                                {
+                                    coeffs.push((k, ce));
+                                } else {
+                                    all_coeffs_ok = false;
+                                }
+                            }
+                            if all_coeffs_ok && let Some(we) = w_in_core {
+                                if active_jts.len() == 1 {
+                                    let (k, jt) = active_jts[0];
                                     if sq.weight_strictly_neg && jt.cnode_strict_sign {
                                         solo_diag_spd[k] = true;
                                     }
-                                    if let Some(acc) = diag_prec_acc.as_mut() {
-                                        acc.add(k, &(Expr::c(-2.0) * we * ce_s.square()));
+                                } else if active_jts.len() == 2 {
+                                    let (k0, jt0) = active_jts[0];
+                                    let (k1, jt1) = active_jts[1];
+                                    if sq.weight_strictly_neg
+                                        && jt0.cnode_strict_sign
+                                        && jt1.cnode_strict_sign
+                                    {
+                                        spd_edges[k0].push(k1);
+                                        spd_edges[k1].push(k0);
                                     }
-                                } else {
-                                    diag_prec_acc = None;
                                 }
+                                if let Some(acc) = prec_acc.as_mut() {
+                                    let neg_two_we = simplify_expr(&(Expr::c(-2.0) * we));
+                                    if !acc.add_rank1(&coeffs, &neg_two_we) {
+                                        prec_acc = None;
+                                    }
+                                }
+                            } else {
+                                prec_acc = None;
                             }
-                        } else {
-                            diag_prec_acc = None;
                         }
                         add_clique(&locals);
                         record_prec_parents(&sq.weight_slots);
@@ -2542,27 +2880,44 @@ fn certify_schur_block(
                         for &k in &locals {
                             has_positive_quad_diag[k] = true;
                         }
-                        if locals.len() == 1 {
-                            let (k, cnode) = form.terms[0];
-                            let w_in_core = sq.weight_unc_expr.as_ref().and_then(map_unc_to_core);
-                            if let (Some(we), Some(ce)) =
-                                (w_in_core, unc_expr_in_core(&tape, cnode))
-                            {
-                                let ce_s = simplify_expr(&ce);
+                        let w_in_core = sq.weight_unc_expr.as_ref().and_then(map_unc_to_core);
+                        let mut coeffs = Vec::with_capacity(form.terms.len());
+                        let mut all_coeffs_ok = w_in_core.is_some();
+                        for &(k, cnode) in &form.terms {
+                            if let Some(ce) = unc_expr_in_core(&tape, cnode) {
+                                coeffs.push((k, simplify_expr(&ce)));
+                            } else {
+                                all_coeffs_ok = false;
+                            }
+                        }
+                        if all_coeffs_ok && let Some(we) = w_in_core {
+                            if coeffs.len() == 1 {
+                                let (k, ref ce_s) = coeffs[0];
                                 if sq.weight_strictly_neg
-                                    && (prove_strictly_positive(&ce_s)
-                                        || prove_strictly_negative(&ce_s))
+                                    && (prove_strictly_positive(ce_s)
+                                        || prove_strictly_negative(ce_s))
                                 {
                                     solo_diag_spd[k] = true;
                                 }
-                                if let Some(acc) = diag_prec_acc.as_mut() {
-                                    acc.add(k, &(Expr::c(-2.0) * we * ce_s.square()));
+                            } else if coeffs.len() == 2 {
+                                let (k0, ref c0) = coeffs[0];
+                                let (k1, ref c1) = coeffs[1];
+                                if sq.weight_strictly_neg
+                                    && (prove_strictly_positive(c0) || prove_strictly_negative(c0))
+                                    && (prove_strictly_positive(c1) || prove_strictly_negative(c1))
+                                {
+                                    spd_edges[k0].push(k1);
+                                    spd_edges[k1].push(k0);
                                 }
-                            } else {
-                                diag_prec_acc = None;
+                            }
+                            if let Some(acc) = prec_acc.as_mut() {
+                                let neg_two_we = simplify_expr(&(Expr::c(-2.0) * we));
+                                if !acc.add_rank1(&coeffs, &neg_two_we) {
+                                    prec_acc = None;
+                                }
                             }
                         } else {
-                            diag_prec_acc = None;
+                            prec_acc = None;
                         }
                         add_clique(&locals);
                         record_prec_parents(&sq.weight_slots);
@@ -2630,14 +2985,30 @@ fn certify_schur_block(
     let is_diagonal = support_pairs.len() == elim_dim;
 
     // Separate structural eligibility from established SPD: for diagonal blocks positive
-    // quadratic diagonals suffice; for non-diagonal blocks require provably PD diagonal
-    // dominance (every coordinate has a strictly positive solo quadratic term and every
-    // off-diagonal coupling term is provably PSD).
+    // quadratic diagonals suffice; for non-diagonal blocks require every off-diagonal term
+    // to be provably PSD and every coordinate to be grounded by a strictly positive solo
+    // diagonal term (directly or via a chain of strictly-positive 2-variable factors).
+    let mut grounded_spd = solo_diag_spd.clone();
+    if !is_diagonal && non_diag_terms_psd {
+        let mut queue: VecDeque<usize> = grounded_spd
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &ok)| ok.then_some(i))
+            .collect();
+        while let Some(v) = queue.pop_front() {
+            for &nbr in &spd_edges[v] {
+                if !grounded_spd[nbr] {
+                    grounded_spd[nbr] = true;
+                    queue.push_back(nbr);
+                }
+            }
+        }
+    }
     let precision_spd_certified = precision_spd_ok
         && if is_diagonal {
             has_positive_quad_diag.iter().all(|&ok| ok)
         } else {
-            non_diag_terms_psd && solo_diag_spd.iter().all(|&ok| ok)
+            non_diag_terms_psd && grounded_spd.iter().all(|&ok| ok)
         };
 
     if v06_ir_pass_admit_structural(
@@ -2663,18 +3034,53 @@ fn certify_schur_block(
         return None;
     }
 
-    let diag_prec_exprs = if is_diagonal {
-        diag_prec_acc.map(DiagonalPrecision::finish)
-    } else {
-        None
+    let (diag_prec_exprs, sparse_prec_exprs) = match prec_acc {
+        Some(acc) if is_diagonal => (Some(acc.finish_diag(elim_dim)), None),
+        Some(acc) => {
+            let sp = acc.finish_sparse();
+            let mut touched = vec![false; elim_dim];
+            for &(r, c, _) in &sp.base_entries {
+                if r == c {
+                    touched[r] = true;
+                }
+            }
+            for f in &sp.rank1_factors {
+                for &(k, _) in &f.terms {
+                    touched[k] = true;
+                }
+            }
+            if touched.iter().all(|&ok| ok) {
+                (None, Some(sp))
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
     };
 
-    // Always union core variable dependencies directly from `diag_prec_exprs` so precision
-    // parents can never be silently omitted.
+    // Always union core variable dependencies directly from symbolic precision expressions
+    // so precision parents can never be silently omitted.
     if let Some(exprs) = &diag_prec_exprs {
         for expr in exprs {
             for &ci in &expr.deps {
                 prec_parent_core.insert(ci);
+            }
+        }
+    }
+    if let Some(sp) = &sparse_prec_exprs {
+        for (_, _, expr) in &sp.base_entries {
+            for &ci in &expr.deps {
+                prec_parent_core.insert(ci);
+            }
+        }
+        for f in &sp.rank1_factors {
+            for &ci in &f.weight.deps {
+                prec_parent_core.insert(ci);
+            }
+            for (_, expr) in &f.terms {
+                for &ci in &expr.deps {
+                    prec_parent_core.insert(ci);
+                }
             }
         }
     }
@@ -2688,6 +3094,7 @@ fn certify_schur_block(
         prec_parent_core_indices: prec_parent_core.into_iter().collect(),
         is_diagonal,
         diag_prec_exprs,
+        sparse_prec_exprs,
         requires_affine_peel: false,
         precision_spd_certified,
     })
