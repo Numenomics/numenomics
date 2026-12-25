@@ -528,16 +528,18 @@ fn lbfgs_ascend<T: Target + ?Sized>(
     // where `sy <= 0` and `||g||` can be tiny). Expands when Armijo accepts at `step = 1.0`.
     let mut fallback_step = 1.0_f64;
 
-    for _iter in 0..cfg.max_iters {
+    let initial_g_norm = dot(&g, &g).sqrt();
+    for iter in 0..cfg.max_iters {
         if evals + 2 > cfg.max_evals_per_start {
             break;
         }
         let g_norm = dot(&g, &g).sqrt();
-        // Stop cleanly both at stationary points and before diving into zero-volume funnel spikes.
-        if !g_norm.is_finite()
-            || g_norm < 1e-4 * (d as f64).sqrt()
-            || g_norm > 1e4 * (d as f64).sqrt()
-        {
+        // Stop cleanly at stationary points, or when gradient norm grows sharply into a
+        // zero-volume funnel spike (scale-equivariant relative growth guard; never aborts at
+        // iter < 3 so steep anisotropic targets can descend cleanly toward the mode).
+        let funnel_spike =
+            iter >= 3 && g_norm > 1e4 * (d as f64).sqrt() && g_norm > 10.0 * initial_g_norm;
+        if !g_norm.is_finite() || g_norm < 1e-4 * (d as f64).sqrt() || funnel_spike {
             break;
         }
 
@@ -655,7 +657,9 @@ fn lbfgs_ascend<T: Target + ?Sized>(
                 g.copy_from_slice(&g_try);
                 lp = lp_try;
                 let try_g_norm = dot(&g_try, &g_try).sqrt();
-                if try_g_norm <= 1e4 * (d as f64).sqrt() && lp > best_lp {
+                let try_funnel_spike =
+                    try_g_norm > 1e4 * (d as f64).sqrt() && try_g_norm > 10.0 * initial_g_norm;
+                if !try_funnel_spike && lp > best_lp {
                     best_lp = lp;
                     best_x.copy_from_slice(&x);
                     best_g.copy_from_slice(&g);

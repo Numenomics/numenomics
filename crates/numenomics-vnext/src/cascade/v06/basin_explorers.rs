@@ -21,13 +21,13 @@
 use numenomics_algo::nuts::{
     LowRankDiagMetric, MetricAdaptation, NutsConfig, PooledChainState,
     adjust_step_size_after_metric_update, chain_local_fisher_scales,
-    fit_fisher_diagonal_from_history, init_pooled_chain, metric_scale_ratio,
+    fit_fisher_diagonal_from_history, init_pooled_chain_with_metric, metric_scale_ratio,
     rescue_plan_for_barrier, run_pooled_warmup_window_until,
 };
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::PhaseDomain;
 
-use super::adaptive_walnuts::{V06TargetEval, fit_structured_metric, mix};
+use super::adaptive_walnuts::{V06TargetEval, clamp_relative_scales, fit_structured_metric, mix};
 use super::basin_evidence::{
     Chain, LogMass, align_chains, assign_chains, centre, draws_to_weigh, group_chains, keeps_basin,
     log_mass, needs_draws, negligible, settled_from,
@@ -234,13 +234,21 @@ impl<T: Target + Sync> Tournament<'_, T> {
     /// Start explorer `idx`: tempered steps if asked, then a first round with the draws that
     /// follow the approach. `None` if the chain does not move.
     #[allow(clippy::cast_possible_truncation)]
-    fn start(&self, idx: usize, position: Vec<f64>, tempered: bool) -> Option<Explorer> {
+    fn start(
+        &self,
+        idx: usize,
+        position: Vec<f64>,
+        tempered: bool,
+        init_metric: &LowRankDiagMetric,
+        broad_probe: bool,
+    ) -> Option<Explorer> {
         const TEMPERED_STEPS: usize = 28;
         const MIN_MOVES: usize = 4;
         let d = self.target.dim();
         let lane = idx as u64;
         let guard = self.guard();
         let unit = LowRankDiagMetric::diagonal(&vec![1.0; d]);
+        let tempered_metric = if broad_probe { &unit } else { init_metric };
         let zero = vec![0.0; d];
 
         let mut position = position;
@@ -251,18 +259,19 @@ impl<T: Target + Sync> Tournament<'_, T> {
             };
             let mut eval = V06TargetEval::new(&warm, None, &[]);
             let seed = mix(self.seed, 555, lane);
-            if let Ok(mut st) = init_pooled_chain(
+            if let Ok(mut st) = init_pooled_chain_with_metric(
                 &mut eval,
                 d,
                 idx as u32,
                 seed,
                 &self.nuts,
                 &[&position, &zero],
+                tempered_metric,
             ) {
                 let _ = run_pooled_warmup_window_until(
                     &mut st,
                     &mut eval,
-                    &unit,
+                    tempered_metric,
                     0,
                     TEMPERED_STEPS,
                     TEMPERED_STEPS,
@@ -280,19 +289,20 @@ impl<T: Target + Sync> Tournament<'_, T> {
         }
 
         let mut eval = V06TargetEval::new(&guard, None, &[]);
-        let state = init_pooled_chain(
+        let state = init_pooled_chain_with_metric(
             &mut eval,
             d,
             idx as u32,
             mix(self.seed, 556, lane),
             &self.nuts,
             &[&position, &zero],
+            init_metric,
         )
         .ok()?;
         let mut explorer = Explorer {
             state,
-            inv_mass: vec![1.0; d],
-            log_det_inv_mass: 0.0,
+            inv_mass: init_metric.inv_mass_diag().to_vec(),
+            log_det_inv_mass: init_metric.log_det_inv_mass(),
             draws: Vec::new(),
             grads: Vec::new(),
             levels: Vec::new(),
@@ -302,7 +312,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
         let _ = run_pooled_warmup_window_until(
             &mut explorer.state,
             &mut eval,
-            &unit,
+            init_metric,
             0,
             APPROACH_STEPS,
             10,
@@ -313,13 +323,16 @@ impl<T: Target + Sync> Tournament<'_, T> {
             |_, _| {},
             || guard.exhausted(),
         );
-        let scales = chain_local_fisher_scales(&explorer.state, d).unwrap_or_else(|| vec![1.0; d]);
-        let diag: Vec<f64> = scales.iter().map(|s| s * s).collect();
+        let scales = chain_local_fisher_scales(&explorer.state, d);
+        let next_metric = match scales {
+            Some(s) => LowRankDiagMetric::from_diag_scales(&s),
+            None => init_metric.clone(),
+        };
         self.explore(
             &mut explorer,
             lane,
             0,
-            LowRankDiagMetric::diagonal(&diag),
+            next_metric,
             0,
             FIRST_ROUND_STEPS - APPROACH_STEPS,
         );
@@ -380,9 +393,14 @@ impl<T: Target + Sync> Tournament<'_, T> {
                 || guard.exhausted(),
             );
             let (draws, grads) = state.adapter_histories();
+            let lp_hist = state.adapter_lp_hist();
             // Symmetries keep them, so they are good for as long as the draws are.
-            let levels = draws.iter().map(|x| guard.log_density(x));
-            explorer.levels.extend(levels);
+            if lp_hist.len() == draws.len() {
+                explorer.levels.extend_from_slice(lp_hist);
+            } else {
+                let levels = draws.iter().map(|x| guard.log_density(x));
+                explorer.levels.extend(levels);
+            }
             explorer.draws.extend_from_slice(draws);
             explorer.grads.extend_from_slice(grads);
             if guard.exhausted() {
@@ -535,6 +553,13 @@ pub(super) fn explore_basins<T: Target + Sync>(
     };
     let before = budget.used();
     let n_explorers = N_DISPERSED + scouted.len().min(MAX_SCOUTED);
+    let base_scales = scouted
+        .first()
+        .map(|b| clamp_relative_scales(&b.diag_scale));
+    let base_metric = base_scales.as_deref().map_or_else(
+        || LowRankDiagMetric::diagonal(&vec![1.0; d]),
+        LowRankDiagMetric::from_diag_scales,
+    );
     let started = run.map(n_explorers, |idx| {
         let mut rng = sampling::stream(
             seed,
@@ -543,21 +568,35 @@ pub(super) fn explore_basins<T: Target + Sync>(
             StreamTag::Island,
             0,
         );
-        let position = if idx < N_DISPERSED {
+        // Keep 2 broad origin/wide probes (one tempered, one untempered) so genuinely
+        // far-away modes remain discoverable even when scouted[0] has narrow scales.
+        let broad_probe = idx == 0 || idx == N_TEMPERED;
+        if idx < N_DISPERSED {
             let spread = match (idx < N_TEMPERED, idx % 2) {
                 (true, _) if idx < N_TEMPERED / 2 => 1.0,
                 (true, _) => 1.6,
                 (false, 0) => 0.65,
                 (false, _) => 1.40,
             };
-            (0..d).map(|_| spread * rng.normal_f64()).collect()
+            let position = if broad_probe {
+                (0..d).map(|_| spread * rng.normal_f64()).collect()
+            } else if let (Some(b0), Some(scales)) = (scouted.first(), base_scales.as_deref()) {
+                (0..d)
+                    .map(|j| b0.mode[j] + spread * scales[j] * rng.normal_f64())
+                    .collect()
+            } else {
+                (0..d).map(|_| spread * rng.normal_f64()).collect()
+            };
+            run.start(idx, position, idx < N_TEMPERED, &base_metric, broad_probe)
         } else {
             let b = scouted[idx - N_DISPERSED];
-            (0..d)
-                .map(|j| b.mode[j] + 0.5 * b.diag_scale[j] * rng.normal_f64())
-                .collect()
-        };
-        run.start(idx, position, idx < N_TEMPERED)
+            let clamped = clamp_relative_scales(&b.diag_scale);
+            let local_metric = LowRankDiagMetric::from_diag_scales(&clamped);
+            let position = (0..d)
+                .map(|j| b.mode[j] + 0.5 * clamped[j] * rng.normal_f64())
+                .collect();
+            run.start(idx, position, false, &local_metric, false)
+        }
     });
     let mut report = BasinReport {
         n_explorers,
@@ -747,8 +786,16 @@ pub(super) fn rescue_plan(
     let draws = |i: usize| states[i].adapter_histories().0;
     let levels: Vec<Vec<f64>> = (states.iter())
         .enumerate()
-        .map(|(i, _)| match plan[i] {
-            None => draws(i).iter().map(|x| log_density(x)).collect(),
+        .map(|(i, st)| match plan[i] {
+            None => {
+                let lp_hist = st.adapter_lp_hist();
+                let d_hist = draws(i);
+                if lp_hist.len() == d_hist.len() {
+                    lp_hist.to_vec()
+                } else {
+                    d_hist.iter().map(|x| log_density(x)).collect()
+                }
+            }
             Some(_) => Vec::new(),
         })
         .collect();
@@ -976,7 +1023,8 @@ mod tests {
                 let mut eval = V06TargetEval::new(target, None, &[]);
                 let lane = u32::try_from(i).expect("few chains");
                 let mut state =
-                    init_pooled_chain(&mut eval, target.d, lane, 9, &nuts, &[x]).expect("start");
+                    init_pooled_chain_with_metric(&mut eval, target.d, lane, 9, &nuts, &[x], &unit)
+                        .expect("start");
                 run_pooled_warmup_window_until(
                     &mut state,
                     &mut eval,
