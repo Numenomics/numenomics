@@ -1,11 +1,16 @@
 //! `numenomics-core` oracle adapters over a [`FactorGraph`] (typically the reduced marginal
 //! graph of a [`crate::planner::CompiledModelPlan`]).
 //!
-//! The graph is pure, allocation-only Rust with exact forward-mode derivatives, so the
-//! oracle advertises `ConcurrentWorkers` affinity and `ExactAd` gradients. Outcome mapping:
-//! `-inf` is [`EvalOutcome::OutsideSupport`]; `NaN` / `+inf` is
-//! [`OracleError::NonFiniteOutput`]; IR evaluation errors are
-//! [`OracleError::DomainError`].
+//! Purely continuous graphs supported by [`CompiledDensity`] are compiled once on construction
+//! so every [`GraphEvaluator`] runs batched SIMD reverse-mode / QR-reduced evaluations with its
+//! own zero-allocation [`DensityScratch`]. Graphs with discrete coordinates, uncovered factor
+//! kinds, or non-finite / out-of-support evaluations fall back identically to
+//! [`FactorGraph::eval_log_density_mixed`] / [`FactorGraph::eval_log_density_grad_mixed`].
+//!
+//! The graph is pure, allocation-free-on-hot-path Rust with exact derivatives, so the oracle
+//! advertises `ConcurrentWorkers` affinity and `ExactAd` gradients. Outcome mapping: `-inf` is
+//! [`EvalOutcome::OutsideSupport`]; `NaN` / `+inf` is [`OracleError::NonFiniteOutput`]; IR
+//! evaluation errors are [`OracleError::DomainError`].
 
 use std::sync::Arc;
 
@@ -16,13 +21,22 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::rng::Substream;
 
+use crate::compiled_density::{CompiledDensity, DensityScratch};
 use crate::error::IrError;
 use crate::graph::FactorGraph;
+
+fn compile_continuous(graph: &FactorGraph) -> Option<Arc<CompiledDensity>> {
+    if graph.n_discrete() > 0 {
+        return None;
+    }
+    CompiledDensity::compile(graph).ok().map(Arc::new)
+}
 
 /// Density oracle over an owned, shareable factor graph.
 #[derive(Clone, Debug)]
 pub struct GraphOracle {
     graph: Arc<FactorGraph>,
+    compiled: Option<Arc<CompiledDensity>>,
     name: String,
     disc: Vec<i64>,
 }
@@ -40,8 +54,10 @@ impl GraphOracle {
                 }
             }
         }
+        let compiled = compile_continuous(&graph);
         Self {
             graph,
+            compiled,
             name: name.into(),
             disc,
         }
@@ -68,9 +84,17 @@ impl GraphOracle {
         &self.graph
     }
 
+    /// Whether continuous evaluations use the compiled [`CompiledDensity`] fast path.
+    #[must_use]
+    pub fn is_compiled(&self) -> bool {
+        self.compiled.is_some()
+    }
+
     fn evaluator(&self) -> GraphEvaluator {
         GraphEvaluator {
             graph: Arc::clone(&self.graph),
+            compiled: self.compiled.as_ref().map(Arc::clone),
+            scratch: DensityScratch::default(),
             disc: self.disc.clone(),
         }
     }
@@ -118,6 +142,8 @@ impl SyncOracle for GraphOracle {
 #[derive(Clone, Debug)]
 pub struct GraphEvaluator {
     graph: Arc<FactorGraph>,
+    compiled: Option<Arc<CompiledDensity>>,
+    scratch: DensityScratch,
     disc: Vec<i64>,
 }
 
@@ -164,6 +190,12 @@ impl DensityEvaluator for GraphEvaluator {
 
     fn log_density(&mut self, theta: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
         self.check(theta)?;
+        if let Some(compiled) = &self.compiled {
+            let lp = compiled.log_density(theta, &mut self.scratch);
+            if lp.is_finite() {
+                return Ok(EvalOutcome::Finite(lp));
+            }
+        }
         classify(
             self.graph
                 .eval_log_density_mixed(theta, &self.disc)
@@ -207,6 +239,12 @@ impl GradEvaluator for GraphEvaluator {
                 expected: theta.len(),
                 actual: grad_out.len(),
             });
+        }
+        if let Some(compiled) = &self.compiled {
+            let lp = compiled.log_density_grad(theta, grad_out, &mut self.scratch);
+            if lp.is_finite() {
+                return Ok(EvalOutcome::Finite(lp));
+            }
         }
         let lp = self
             .graph
