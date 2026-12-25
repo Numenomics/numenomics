@@ -22,6 +22,8 @@ use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
 use crate::graph::{BinOp, Expr, LocalTape, TNode, UnOp};
 use crate::model_graph::CompiledScalarExpr;
 
+mod hmm;
+
 /// Shortest stretch of contiguous or repeated operands that is run as its own batch.
 const MIN_STRETCH: usize = 16;
 /// Groups of fewer equal operations are not worth a batch.
@@ -976,7 +978,11 @@ impl ProgramBuilder {
         let mut id_map: Vec<u32> = (0..node_id(n)).collect();
         let mut cur_roots = roots.to_vec();
         let mut builder = self;
-        for pass in [Self::fuse_recurrences_pass, Self::fuse_log_sum_exp_pass] {
+        for pass in [
+            Self::fuse_recurrences_pass,
+            Self::fuse_hmm_pass,
+            Self::fuse_log_sum_exp_pass,
+        ] {
             let replaced = pass(&mut builder, &cur_roots);
             if !replaced.is_empty() {
                 let (next_builder, new_id) = builder.substituted(&cur_roots, &replaced);
@@ -1658,7 +1664,14 @@ mod tests {
 
     /// Values of `roots` at `x`, and the gradient of their sum by the reverse pass.
     fn run(b: &ProgramBuilder, roots: &[u32], x: &[f64]) -> (Program, Vec<f64>, Vec<f64>) {
-        let (program, position) = b.clone().finish(roots);
+        run_program(b.clone().finish(roots), roots, x)
+    }
+
+    pub(super) fn run_program(
+        (program, position): (Program, Vec<u32>),
+        roots: &[u32],
+        x: &[f64],
+    ) -> (Program, Vec<f64>, Vec<f64>) {
         let mut sc = ProgramScratch::default();
         program.forward(&mut sc, |slots| slots.copy_from_slice(x));
         let at: Vec<usize> = roots
@@ -1675,7 +1688,7 @@ mod tests {
         (program, values, gradient)
     }
 
-    fn assert_close(got: &[f64], want: &[f64], what: &str) {
+    pub(super) fn assert_close(got: &[f64], want: &[f64], what: &str) {
         assert_eq!(got.len(), want.len(), "{what}");
         let top = want.iter().fold(1.0_f64, |m, w| m.max(w.abs()));
         for (i, (g, w)) in got.iter().zip(want).enumerate() {
