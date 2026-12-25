@@ -31,11 +31,20 @@
 //!   log-precision `ln(-f_j^T H f_j)` and of the conditional mean
 //!   `y_j + g_j / lambda_j`, then held-out commuting and pulled-back fiber gradient checks.
 
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::lu::partial_pivoting::factor::{lu_in_place, lu_in_place_scratch};
+use faer::linalg::lu::partial_pivoting::solve::{
+    solve_in_place as lu_solve_in_place, solve_in_place_scratch as lu_solve_in_place_scratch,
+};
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, Mat, MatMut, MatRef, Par, Spec};
+
 use crate::cascade::cgtt::{
     CgttChild, CgttTarget, MultiDriverCgtt, SCORE_CLAMP, logaddexp, sigmoid,
 };
 use crate::error::VNextError;
 use crate::linalg;
+use crate::par::par_map;
 use crate::target::Target;
 
 /// Discovery settings.
@@ -338,31 +347,124 @@ fn eig_sorted(a: &[f64], d: usize) -> (Vec<f64>, Vec<f64>) {
     (idx.iter().map(|&i| vals[i]).collect(), v)
 }
 
-/// `M = V^T H V` (row-major).
-fn congruence(h: &[f64], v: &[f64], d: usize) -> Vec<f64> {
-    let mut hv = vec![0.0; d * d];
-    for i in 0..d {
-        for k in 0..d {
-            let hik = h[i * d + k];
-            if hik != 0.0 {
-                for j in 0..d {
-                    hv[i * d + j] += hik * v[k * d + j];
-                }
+/// `M = V^T H V` (row-major) writing into preallocated scratch buffers via `faer` `Par::Seq`.
+fn congruence_into(h: &[f64], v: &[f64], d: usize, hv: &mut [f64], m: &mut [f64]) {
+    if d == 0 {
+        return;
+    }
+    let h_ref = MatRef::from_row_major_slice(h, d, d);
+    let v_ref = MatRef::from_row_major_slice(v, d, d);
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(hv, d, d),
+        Accum::Replace,
+        h_ref,
+        v_ref,
+        1.0,
+        Par::Seq,
+    );
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(m, d, d),
+        Accum::Replace,
+        v_ref.transpose(),
+        MatRef::from_row_major_slice(hv, d, d),
+        1.0,
+        Par::Seq,
+    );
+}
+
+/// Off-diagonal Frobenius energy on the fiber index subset `fib` across transformed family `ms`.
+fn fiber_off_cost(ms: &[Vec<f64>], fib: &[usize], d: usize) -> f64 {
+    let mut c = 0.0;
+    for m in ms {
+        for (a, &i) in fib.iter().enumerate() {
+            for &j in &fib[a + 1..] {
+                let v = m[i * d + j];
+                c += v * v;
             }
         }
     }
-    let mut m = vec![0.0; d * d];
-    for i in 0..d {
-        for k in 0..d {
-            let vki = v[k * d + i];
-            if vki != 0.0 {
-                for j in 0..d {
-                    m[i * d + j] += vki * hv[k * d + j];
+    c
+}
+
+/// Apply Givens rotation `(c, s)` to columns `(i, j)` of `v` and symmetrically to rows/cols
+/// `(i, j)` of every `m` in `ms`, preserving `m = v^T h v` identically.
+fn apply_givens_pair(
+    v: &mut [f64],
+    ms: &mut [Vec<f64>],
+    d: usize,
+    i: usize,
+    j: usize,
+    c: f64,
+    s: f64,
+) {
+    for row in v.chunks_exact_mut(d) {
+        let (a, b) = (row[i], row[j]);
+        row[i] = c * a + s * b;
+        row[j] = -s * a + c * b;
+    }
+    let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+    let (c_r, s_r) = if i < j { (c, s) } else { (c, -s) };
+    for m in ms.iter_mut() {
+        let (head, tail) = m.split_at_mut(hi * d);
+        let row_lo = &mut head[lo * d..(lo + 1) * d];
+        let row_hi = &mut tail[..d];
+        for (a, b) in row_lo.iter_mut().zip(row_hi.iter_mut()) {
+            let (av, bv) = (*a, *b);
+            *a = c_r * av + s_r * bv;
+            *b = -s_r * av + c_r * bv;
+        }
+        for row in m.chunks_exact_mut(d) {
+            let (a, b) = (row[i], row[j]);
+            row[i] = c * a + s * b;
+            row[j] = -s * a + c * b;
+        }
+    }
+}
+
+/// Cardoso–Souloumiac Jacobi joint-diagonalization sweeps on index subset `fib`.
+fn jacobi_fiber_sweeps<F: Fn() -> bool>(
+    v: &mut [f64],
+    ms: &mut [Vec<f64>],
+    fib: &[usize],
+    d: usize,
+    sweeps: usize,
+    tol: f64,
+    min_angle: f64,
+    cancel: &F,
+) -> f64 {
+    let mut cost = fiber_off_cost(ms, fib, d);
+    for _ in 0..sweeps {
+        if cost <= tol || cancel() {
+            break;
+        }
+        let mut max_angle = 0.0_f64;
+        for (ai, &i) in fib.iter().enumerate() {
+            for &j in &fib[ai + 1..] {
+                let (mut g11, mut g22, mut g12) = (0.0, 0.0, 0.0);
+                for m in ms.iter() {
+                    let a = m[i * d + i] - m[j * d + j];
+                    let b = 2.0 * m[i * d + j];
+                    g11 += a * a;
+                    g22 += b * b;
+                    g12 += a * b;
+                }
+                let angle = 0.25 * (2.0 * g12).atan2(g11 - g22);
+                let abs_a = angle.abs();
+                if abs_a >= min_angle {
+                    if abs_a > max_angle {
+                        max_angle = abs_a;
+                    }
+                    let (s, c) = angle.sin_cos();
+                    apply_givens_pair(v, ms, d, i, j, c, s);
                 }
             }
         }
+        cost = fiber_off_cost(ms, fib, d);
+        if max_angle < min_angle {
+            break;
+        }
     }
-    m
+    cost
 }
 
 /// Joint off-diagonal fit of the transverse blocks over the orthogonal frame `V`.
@@ -376,28 +478,32 @@ impl FrameProblem<'_> {
         (0..self.d).filter(|i| !hubs.contains(i)).collect()
     }
 
+    fn family_congruence(&self, v: &[f64]) -> Vec<Vec<f64>> {
+        let d = self.d;
+        let mut hv = vec![0.0; d * d];
+        self.family
+            .iter()
+            .map(|h| {
+                let mut m = vec![0.0; d * d];
+                congruence_into(h, v, d, &mut hv, &mut m);
+                m
+            })
+            .collect()
+    }
+
     fn cost(&self, v: &[f64], hubs: &[usize]) -> f64 {
         let fib = self.fiber(hubs);
-        let d = self.d;
-        let mut c = 0.0;
-        for h in self.family {
-            let m = congruence(h, v, d);
-            for (a, &i) in fib.iter().enumerate() {
-                for &j in &fib[a + 1..] {
-                    c += m[i * d + j] * m[i * d + j];
-                }
-            }
-        }
-        c
+        let ms = self.family_congruence(v);
+        fiber_off_cost(&ms, &fib, self.d)
     }
 
     /// Hub–fiber coupling energy `sum_k ||W_a^T H_k F||_F^2`.
     fn coupling(&self, v: &[f64], hubs: &[usize]) -> f64 {
         let fib = self.fiber(hubs);
         let d = self.d;
+        let ms = self.family_congruence(v);
         let mut c = 0.0;
-        for h in self.family {
-            let m = congruence(h, v, d);
+        for m in &ms {
             for &a in hubs {
                 for &j in &fib {
                     c += m[a * d + j] * m[a * d + j];
@@ -407,7 +513,12 @@ impl FrameProblem<'_> {
         c
     }
 
-    /// Levenberg–Marquardt on `V exp(Omega)` (Cayley retraction); returns `(V, cost)`.
+    /// Joint off-diagonal minimization on `V exp(Omega)`:
+    /// * For `r = 0`, runs `O(K d^3)` Cardoso–Souloumiac Jacobi joint diagonalization.
+    /// * For `r >= 1`, warmstarts the fiber block with 2 Jacobi sweeps and runs exact
+    ///   `(r*m) x (r*m)` Schur-complement Levenberg–Marquardt (`DiscoverAndPoeIdentities.schur_diagonal_block_system_iff`),
+    ///   with automatic fallback to full-Jacobian LM if Schur conditioning stalls on a full refinement.
+    #[allow(clippy::too_many_lines)]
     fn refine<F: Fn() -> bool>(
         &self,
         v0: &[f64],
@@ -418,7 +529,235 @@ impl FrameProblem<'_> {
     ) -> (Vec<f64>, f64) {
         let d = self.d;
         let fib = self.fiber(hubs);
-        // Parameter index of each rotation plane (a < b), hub-hub planes excluded.
+        let r = hubs.len();
+        let m = fib.len();
+        let mut v = v0.to_vec();
+        if m <= 1 {
+            return (v, 0.0);
+        }
+        let mut ms = self.family_congruence(&v);
+
+        // r = 0: pure Cardoso-Souloumiac Jacobi joint diagonalization in O(K d^3).
+        if r == 0 {
+            let max_sweeps = iters.max(20);
+            jacobi_fiber_sweeps(&mut v, &mut ms, &fib, d, max_sweeps, tol, 1e-13, cancel);
+            orthonormalize_columns(&mut v, d);
+            let ms_exact = self.family_congruence(&v);
+            let cost = fiber_off_cost(&ms_exact, &fib, d);
+            return (v, cost);
+        }
+
+        // r >= 1: warmstart fiber block with 2 Jacobi sweeps so M_FF is nearly diagonal.
+        let mut cost = jacobi_fiber_sweeps(&mut v, &mut ms, &fib, d, 2, tol, 1e-12, cancel);
+        if cost <= tol || cancel() {
+            orthonormalize_columns(&mut v, d);
+            let ms_exact = self.family_congruence(&v);
+            let c_exact = fiber_off_cost(&ms_exact, &fib, d);
+            return (v, c_exact);
+        }
+
+        let nu = r * m;
+        let nf = m * (m - 1) / 2;
+        let mut lambda = 1e-3;
+        let mut h11 = vec![0.0; nu * nu];
+        let mut r1 = vec![0.0; nu];
+        let mut d22 = vec![0.0; nf];
+        let mut r2 = vec![0.0; nf];
+        // For each fiber pair `pair = (ai, aj)`: `c_ai[pair * r + hi] = H12[(hi*m + ai), pair]`
+        // and `c_aj[pair * r + hi] = H12[(hi*m + aj), pair]`.
+        let mut c_ai = vec![0.0; nf * r];
+        let mut c_aj = vec![0.0; nf * r];
+        let mut schur_mat = vec![0.0; nu * nu];
+        let mut schur_rhs = vec![0.0; nu];
+        let mut omega = vec![0.0; d * d];
+        let mut hv_buf = vec![0.0; d * d];
+        let mut msn: Vec<Vec<f64>> = (0..self.family.len()).map(|_| vec![0.0; d * d]).collect();
+
+        let mut iters_done = 0usize;
+        let mut schur_ill_conditioned = false;
+        for iter in 0..iters {
+            if cost <= tol || cancel() {
+                break;
+            }
+            iters_done = iter + 1;
+            h11.fill(0.0);
+            r1.fill(0.0);
+            d22.fill(0.0);
+            r2.fill(0.0);
+            c_ai.fill(0.0);
+            c_aj.fill(0.0);
+
+            let mut pair = 0usize;
+            for (ai, &i) in fib.iter().enumerate() {
+                for (aj_off, &j) in fib[ai + 1..].iter().enumerate() {
+                    let aj = ai + 1 + aj_off;
+                    let base = pair * r;
+                    for mat in &ms {
+                        let res = mat[i * d + j];
+                        let diff = mat[i * d + i] - mat[j * d + j];
+                        d22[pair] += diff * diff;
+                        r2[pair] += diff * res;
+                        for (hi, &h) in hubs.iter().enumerate() {
+                            let m_ih = mat[i * d + h];
+                            let m_jh = mat[j * d + h];
+                            let idx_aj = hi * m + aj;
+                            let idx_ai = hi * m + ai;
+                            r1[idx_aj] += m_ih * res;
+                            r1[idx_ai] += m_jh * res;
+                            c_aj[base + hi] += m_ih * diff;
+                            c_ai[base + hi] += m_jh * diff;
+                            for (hi2, &h2) in hubs.iter().enumerate() {
+                                let m_ih2 = mat[i * d + h2];
+                                let m_jh2 = mat[j * d + h2];
+                                let idx2_aj = hi2 * m + aj;
+                                let idx2_ai = hi2 * m + ai;
+                                h11[idx_aj * nu + idx2_aj] += m_ih * m_ih2;
+                                h11[idx_ai * nu + idx2_ai] += m_jh * m_jh2;
+                                h11[idx_aj * nu + idx2_ai] += m_ih * m_jh2;
+                                h11[idx_ai * nu + idx2_aj] += m_jh * m_ih2;
+                            }
+                        }
+                    }
+                    pair += 1;
+                }
+            }
+
+            let mut improved = false;
+            let mut chol_ever_ok = false;
+            while lambda < 1e12 {
+                if cancel() {
+                    break;
+                }
+                schur_mat.copy_from_slice(&h11);
+                for p in 0..nu {
+                    schur_mat[p * nu + p] += lambda * (h11[p * nu + p] + 1e-14);
+                    schur_rhs[p] = -r1[p];
+                }
+
+                // Analytically eliminate diagonal fiber-fiber block D_22 in O(r^2 m^2).
+                let mut pair_idx = 0usize;
+                for ai in 0..m {
+                    for aj in (ai + 1)..m {
+                        let d_raw = d22[pair_idx];
+                        if d_raw > 0.0 {
+                            let d_lam = d_raw + lambda * (d_raw + 1e-14);
+                            let inv_d = 1.0 / d_lam;
+                            let rhs_scale = r2[pair_idx] * inv_d;
+                            let base = pair_idx * r;
+                            for hi in 0..r {
+                                let vaj = c_aj[base + hi];
+                                let vai = c_ai[base + hi];
+                                let idx_aj = hi * m + aj;
+                                let idx_ai = hi * m + ai;
+                                schur_rhs[idx_aj] += rhs_scale * vaj;
+                                schur_rhs[idx_ai] += rhs_scale * vai;
+                                for hi2 in 0..r {
+                                    let vaj2 = c_aj[base + hi2];
+                                    let vai2 = c_ai[base + hi2];
+                                    let idx2_aj = hi2 * m + aj;
+                                    let idx2_ai = hi2 * m + ai;
+                                    schur_mat[idx_aj * nu + idx2_aj] -= inv_d * vaj * vaj2;
+                                    schur_mat[idx_ai * nu + idx2_ai] -= inv_d * vai * vai2;
+                                    schur_mat[idx_aj * nu + idx2_ai] -= inv_d * vaj * vai2;
+                                    schur_mat[idx_ai * nu + idx2_aj] -= inv_d * vai * vaj2;
+                                }
+                            }
+                        }
+                        pair_idx += 1;
+                    }
+                }
+
+                if linalg::cholesky(&mut schur_mat, nu).is_err() {
+                    lambda *= 4.0;
+                    continue;
+                }
+                let u = linalg::chol_solve(&schur_mat, nu, &schur_rhs);
+                if u.iter().any(|x| !x.is_finite()) {
+                    lambda *= 4.0;
+                    continue;
+                }
+                chol_ever_ok = true;
+
+                // Exact back-substitution for fiber-fiber angles w_ij.
+                omega.fill(0.0);
+                for (hi, &h) in hubs.iter().enumerate() {
+                    for (fi, &f) in fib.iter().enumerate() {
+                        let val = u[hi * m + fi];
+                        omega[h * d + f] = val;
+                        omega[f * d + h] = -val;
+                    }
+                }
+                let mut pair_idx = 0usize;
+                for (ai, &i) in fib.iter().enumerate() {
+                    for (aj_off, &j) in fib[ai + 1..].iter().enumerate() {
+                        let aj = ai + 1 + aj_off;
+                        let d_raw = d22[pair_idx];
+                        if d_raw > 0.0 {
+                            let d_lam = d_raw + lambda * (d_raw + 1e-14);
+                            let base = pair_idx * r;
+                            let mut h21_u = 0.0;
+                            for hi in 0..r {
+                                h21_u += c_aj[base + hi] * u[hi * m + aj]
+                                    + c_ai[base + hi] * u[hi * m + ai];
+                            }
+                            let w_ij = (-r2[pair_idx] - h21_u) / d_lam;
+                            omega[i * d + j] = w_ij;
+                            omega[j * d + i] = -w_ij;
+                        }
+                        pair_idx += 1;
+                    }
+                }
+
+                let vn = retract(&v, &omega, d);
+                for (h_mat, m_dst) in self.family.iter().zip(&mut msn) {
+                    congruence_into(h_mat, &vn, d, &mut hv_buf, m_dst);
+                }
+                let cn = fiber_off_cost(&msn, &fib, d);
+                if cn < cost {
+                    v = vn;
+                    core::mem::swap(&mut ms, &mut msn);
+                    cost = cn;
+                    lambda = (lambda / 5.0).max(1e-15);
+                    improved = true;
+                    break;
+                }
+                lambda *= 4.0;
+            }
+            if !improved {
+                if !chol_ever_ok {
+                    schur_ill_conditioned = true;
+                }
+                break;
+            }
+            if cost > tol {
+                cost = jacobi_fiber_sweeps(&mut v, &mut ms, &fib, d, 1, tol, 1e-11, cancel);
+            }
+        }
+
+        // Automatic fallback to full-Jacobian LM only if Schur conditioning failed (never on
+        // well-conditioned local minima of non-exact candidate hub splittings).
+        if schur_ill_conditioned && cost > tol && iters > 10 && !cancel() {
+            let rem = iters.saturating_sub(iters_done).max(10);
+            return self.refine_full_lm(&v, hubs, rem, tol, cancel);
+        }
+
+        orthonormalize_columns(&mut v, d);
+        let ms_exact = self.family_congruence(&v);
+        let c_exact = fiber_off_cost(&ms_exact, &fib, d);
+        (v, c_exact)
+    }
+
+    /// Full-Jacobian Levenberg–Marquardt fallback on `V exp(Omega)`.
+    fn refine_full_lm<F: Fn() -> bool>(
+        &self,
+        v0: &[f64],
+        hubs: &[usize],
+        iters: usize,
+        tol: f64,
+        cancel: &F,
+    ) -> (Vec<f64>, f64) {
+        let d = self.d;
+        let fib = self.fiber(hubs);
         let mut pidx = vec![usize::MAX; d * d];
         let mut np = 0;
         for a in 0..d {
@@ -430,19 +769,8 @@ impl FrameProblem<'_> {
             }
         }
         let mut v = v0.to_vec();
-        let mut ms: Vec<Vec<f64>> = self.family.iter().map(|h| congruence(h, &v, d)).collect();
-        let resid_cost = |ms: &[Vec<f64>]| -> f64 {
-            let mut c = 0.0;
-            for m in ms {
-                for (a, &i) in fib.iter().enumerate() {
-                    for &j in &fib[a + 1..] {
-                        c += m[i * d + j] * m[i * d + j];
-                    }
-                }
-            }
-            c
-        };
-        let mut cost = resid_cost(&ms);
+        let mut ms = self.family_congruence(&v);
+        let mut cost = fiber_off_cost(&ms, &fib, d);
         let mut lambda = 1e-3;
         let mut jtj = vec![0.0; np * np];
         let mut jtr = vec![0.0; np];
@@ -458,7 +786,6 @@ impl FrameProblem<'_> {
                     for &j in &fib[ai + 1..] {
                         let r = m[i * d + j];
                         row.clear();
-                        // dM_ij / dOmega_ab = [j=b] M_ia - [j=a] M_ib - [i=a] M_bj + [i=b] M_aj.
                         let mut push = |a: usize, b: usize| {
                             let p = pidx[a * d + b];
                             if p == usize::MAX {
@@ -524,9 +851,8 @@ impl FrameProblem<'_> {
                     }
                 }
                 let vn = retract(&v, &omega, d);
-                let msn: Vec<Vec<f64>> =
-                    self.family.iter().map(|h| congruence(h, &vn, d)).collect();
-                let cn = resid_cost(&msn);
+                let msn = self.family_congruence(&vn);
+                let cn = fiber_off_cost(&msn, &fib, d);
                 if cn < cost {
                     v = vn;
                     ms = msn;
@@ -545,57 +871,54 @@ impl FrameProblem<'_> {
     }
 }
 
-/// `V (I - Omega/2)^{-1} (I + Omega/2)` followed by modified Gram–Schmidt.
+/// `V (I - Omega/2)^{-1} (I + Omega/2)` via `faer` `Par::Seq` partial-pivoting LU + GEMM,
+/// followed by modified Gram–Schmidt.
 fn retract(v: &[f64], omega: &[f64], d: usize) -> Vec<f64> {
-    // Solve (I - Omega/2) C = (I + Omega/2) by Gaussian elimination with partial pivoting.
-    let mut a = vec![0.0; d * d];
-    let mut b = vec![0.0; d * d];
-    for i in 0..d {
-        for j in 0..d {
-            let e = if i == j { 1.0 } else { 0.0 };
-            a[i * d + j] = e - 0.5 * omega[i * d + j];
-            b[i * d + j] = e + 0.5 * omega[i * d + j];
-        }
+    if d == 0 {
+        return Vec::new();
     }
-    for k in 0..d {
-        let p = (k..d)
-            .max_by(|&x, &y| a[x * d + k].abs().total_cmp(&a[y * d + k].abs()))
-            .unwrap_or(k);
-        if p != k {
-            for j in 0..d {
-                a.swap(k * d + j, p * d + j);
-                b.swap(k * d + j, p * d + j);
-            }
-        }
-        let piv = a[k * d + k];
-        for i in 0..d {
-            if i == k {
-                continue;
-            }
-            let f = a[i * d + k] / piv;
-            if f != 0.0 {
-                for j in 0..d {
-                    a[i * d + j] -= f * a[k * d + j];
-                    b[i * d + j] -= f * b[k * d + j];
-                }
-            }
-        }
-    }
-    for i in 0..d {
-        let piv = a[i * d + i];
-        for j in 0..d {
-            b[i * d + j] /= piv;
-        }
-    }
+    let mut a = Mat::<f64>::from_fn(d, d, |i, j| {
+        let e = if i == j { 1.0 } else { 0.0 };
+        e - 0.5 * omega[i * d + j]
+    });
+    let mut b = Mat::<f64>::from_fn(d, d, |i, j| {
+        let e = if i == j { 1.0 } else { 0.0 };
+        e + 0.5 * omega[i * d + j]
+    });
+    let mut perm_fwd = vec![0usize; d];
+    let mut perm_inv = vec![0usize; d];
+    let mut factor_mem = MemBuffer::new(lu_in_place_scratch::<usize, f64>(
+        d,
+        d,
+        Par::Seq,
+        Spec::default(),
+    ));
+    let (_, perm) = lu_in_place(
+        a.as_mut(),
+        &mut perm_fwd,
+        &mut perm_inv,
+        Par::Seq,
+        MemStack::new(&mut factor_mem),
+        Spec::default(),
+    );
+    let mut solve_mem = MemBuffer::new(lu_solve_in_place_scratch::<usize, f64>(d, d, Par::Seq));
+    lu_solve_in_place(
+        a.as_ref(),
+        a.as_ref(),
+        perm,
+        b.as_mut(),
+        Par::Seq,
+        MemStack::new(&mut solve_mem),
+    );
     let mut out = vec![0.0; d * d];
-    for i in 0..d {
-        for k in 0..d {
-            let vik = v[i * d + k];
-            for j in 0..d {
-                out[i * d + j] += vik * b[k * d + j];
-            }
-        }
-    }
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut out, d, d),
+        Accum::Replace,
+        MatRef::from_row_major_slice(v, d, d),
+        b.as_ref(),
+        1.0,
+        Par::Seq,
+    );
     orthonormalize_columns(&mut out, d);
     out
 }
@@ -643,19 +966,17 @@ fn grow_hubs<F: Fn() -> bool>(
             break;
         }
         let (hubs, v, _) = path.last().cloned().expect("non-empty path");
-        let mut screened: Vec<(f64, usize, Vec<f64>)> = Vec::with_capacity(d);
-        for c in 0..d {
-            if hubs.contains(&c) {
-                continue;
-            }
-            if cancel() {
-                break;
-            }
+        let candidates: Vec<usize> = (0..d).filter(|c| !hubs.contains(c)).collect();
+        if candidates.is_empty() || cancel() {
+            break;
+        }
+        let mut screened: Vec<(f64, usize, Vec<f64>)> = par_map(candidates.len(), |idx| {
+            let c = candidates[idx];
             let mut h = hubs.clone();
             h.push(c);
-            let (vc, cc) = problem.refine(&v, &h, cfg.lm_screen_iters, tol, cancel);
-            screened.push((cc, c, vc));
-        }
+            let (vc, cc) = problem.refine(&v, &h, cfg.lm_screen_iters, tol, &|| false);
+            (cc, c, vc)
+        });
         if screened.is_empty() || cancel() {
             break;
         }
@@ -720,12 +1041,14 @@ fn swap_refine<F: Fn() -> bool>(
             break;
         }
         let fib = problem.fiber(&hubs);
+        let ms = problem.family_congruence(&v);
         let mut trials: Vec<(f64, Vec<usize>)> = Vec::new();
         for (hi, _) in hubs.iter().enumerate() {
             for &f in &fib {
                 let mut h = hubs.clone();
                 h[hi] = f;
-                trials.push((problem.cost(&v, &h), h));
+                let h_fib = problem.fiber(&h);
+                trials.push((fiber_off_cost(&ms, &h_fib, problem.d), h));
             }
         }
         trials.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1644,5 +1967,76 @@ mod tests {
             minus[j] -= 1e-5;
             assert!((grad[j] - (value(&plus) - value(&minus)) / 2e-5).abs() < 1e-8);
         }
+    }
+
+    #[test]
+    fn frame_problem_refine_r0_jacobi_and_r1_degenerate_fiber_eigenvalues() {
+        // Build a random orthogonal rotation Q (d = 8).
+        let d = 8;
+        let mut q = vec![0.0; d * d];
+        for j in 0..d {
+            let mut v = probe(12345, j as u64, d);
+            for _ in 0..2 {
+                for k in 0..j {
+                    let c: f64 = (0..d).map(|i| q[i * d + k] * v[i]).sum();
+                    for i in 0..d {
+                        v[i] -= c * q[i * d + k];
+                    }
+                }
+            }
+            let n = norm(&v);
+            for i in 0..d {
+                q[i * d + j] = v[i] / n;
+            }
+        }
+        let mut eye = vec![0.0; d * d];
+        for i in 0..d {
+            eye[i * d + i] = 1.0;
+        }
+
+        // Case 1: r = 0 (commuting family diagonalized by Q) -> Cardoso-Souloumiac Jacobi.
+        let fam_r0: Vec<Vec<f64>> = (0..5)
+            .map(|k| {
+                let mut diag = vec![0.0; d * d];
+                for i in 0..d {
+                    diag[i * d + i] = 1.0 + (((i + 1) * (k + 2)) % 11) as f64 * 0.3;
+                }
+                let mut hv = vec![0.0; d * d];
+                let mut m = vec![0.0; d * d];
+                congruence_into(&diag, &q, d, &mut hv, &mut m);
+                m
+            })
+            .collect();
+        let prob_r0 = FrameProblem { family: &fam_r0, d };
+        let (v0, c0) = prob_r0.refine(&eye, &[], 40, 1e-22, &|| false);
+        assert!(v0.iter().all(|x| x.is_finite()));
+        assert!(c0 < 1e-20, "r=0 Jacobi residual too large: {c0:.3e}");
+
+        // Case 2: r = 1 with DEGENERATE fiber eigenvalues (a_ff == 0 across all k) and
+        // non-zero hub-fiber coupling -> Schur complement must handle D_22 == 0 cleanly!
+        let fam_r1: Vec<Vec<f64>> = (0..6)
+            .map(|k| {
+                let mut h_loc = vec![0.0; d * d];
+                let fib_eig = 0.5 + 0.4 * (k as f64);
+                h_loc[0] = 2.0 + 0.3 * (k as f64);
+                for i in 1..d {
+                    h_loc[i * d + i] = fib_eig;
+                    let cpl = 0.25 * ((i as f64) * 0.7 + (k as f64) * 0.3).sin();
+                    h_loc[i] = cpl;
+                    h_loc[i * d] = cpl;
+                }
+                let mut hv = vec![0.0; d * d];
+                let mut m = vec![0.0; d * d];
+                congruence_into(&h_loc, &q, d, &mut hv, &mut m);
+                m
+            })
+            .collect();
+        let prob_r1 = FrameProblem { family: &fam_r1, d };
+        let (v1, c1) = prob_r1.refine(&eye, &[0], 60, 1e-20, &|| false);
+        assert!(v1.iter().all(|x| x.is_finite()));
+        assert!(
+            c1 < 1e-18,
+            "r=1 degenerate-fiber Schur residual too large: {c1:.3e}"
+        );
     }
 }

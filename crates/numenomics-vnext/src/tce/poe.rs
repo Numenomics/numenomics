@@ -28,7 +28,10 @@
 //! IRLS step is a linear least-squares solve followed by projection of `P_k` onto the PSD
 //! cone, and `n_k` is chosen by a one-dimensional search.
 
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, MatMut, MatRef, Par};
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd;
 use thiserror::Error;
 
 use crate::error::VNextError;
@@ -289,16 +292,6 @@ pub fn poe_bridge_is(
     })
 }
 
-fn vech_index(d: usize) -> Vec<(usize, usize)> {
-    let mut v = Vec::with_capacity(d * (d + 1) / 2);
-    for a in 0..d {
-        for b in a..d {
-            v.push((a, b));
-        }
-    }
-    v
-}
-
 fn project_psd(p: &mut [f64], d: usize) {
     let (vals, vecs) = linalg::sym_eig(p, d);
     let top = vals.iter().copied().fold(0.0f64, f64::max);
@@ -307,86 +300,189 @@ fn project_psd(p: &mut [f64], d: usize) {
     p.copy_from_slice(&r);
 }
 
-/// Weighted least-squares score fit for fixed IRLS weights `rho_s`; returns `(P, b = P mu)`.
-fn score_ls(xs: &[Vec<f64>], gs: &[Vec<f64>], rho: &[f64]) -> (Vec<f64>, Vec<f64>, f64) {
+/// Exact algebraic weighted least-squares score fit for fixed IRLS weights `rho_s`; returns
+/// `(P, b = P mu)`.
+///
+/// Eliminating the optimal intercept `b*(P) = P x_bar + g_bar` reduces the symmetric-`P`
+/// weighted least-squares objective `sum_s ||r_s (P x_s - b) + g_s||^2` identically to the
+/// `d x d` Lyapunov equation `A P + P A = -(B + B^T)` with `A = sum_s r_s^2 dx_s dx_s^T`
+/// and `B = sum_s r_s dx_s dg_s^T` (`DiscoverAndPoeIdentities.scoreLoss_lyapunov_iff_global_min`),
+/// solved via one `d x d` symmetric eigendecomposition in `O(N d^2 + d^3)` time.
+fn score_ls(xs: &[Vec<f64>], gs: &[Vec<f64>], rho: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let n = xs.len();
     let d = xs[0].len();
-    let vi = vech_index(d);
-    let np = vi.len() + d;
-    let mut xtx = vec![0.0; np * np];
-    let mut xty = vec![0.0; np];
-    let mut row = vec![0.0; np];
+    let mut w_sum = 0.0_f64;
+    let mut x_bar = vec![0.0_f64; d];
+    let mut g_bar = vec![0.0_f64; d];
     for ((x, g), &r) in xs.iter().zip(gs).zip(rho) {
+        let r2 = r * r;
+        w_sum += r2;
+        simd::axpy(&mut x_bar, r2, x);
+        simd::axpy(&mut g_bar, r, g);
+    }
+    if !(w_sum > 0.0) || !w_sum.is_finite() {
+        return (vec![0.0; d * d], vec![0.0; d]);
+    }
+    let inv_w = 1.0 / w_sum;
+    for v in &mut x_bar {
+        *v *= inv_w;
+    }
+    for v in &mut g_bar {
+        *v *= inv_w;
+    }
+
+    // Build weighted centered matrices X_w (n x d) with rows r_s (x_s - x_bar)
+    // and G_w (n x d) with rows (g_s - r_s g_bar).
+    let mut xw = vec![0.0_f64; n * d];
+    let mut gw = vec![0.0_f64; n * d];
+    for (s, ((x, g), &r)) in xs.iter().zip(gs).zip(rho).enumerate() {
+        let xrow = &mut xw[s * d..(s + 1) * d];
+        let grow = &mut gw[s * d..(s + 1) * d];
         for i in 0..d {
-            row.fill(0.0);
-            for (c, &(a, b)) in vi.iter().enumerate() {
-                if i == a {
-                    row[c] += r * x[b];
-                }
-                if i == b && a != b {
-                    row[c] += r * x[a];
-                }
-            }
-            row[vi.len() + i] = -r;
-            let y = -g[i];
-            for u in 0..np {
-                if row[u] == 0.0 {
-                    continue;
-                }
-                xty[u] += row[u] * y;
-                for v in 0..np {
-                    xtx[u * np + v] += row[u] * row[v];
-                }
-            }
+            xrow[i] = r * (x[i] - x_bar[i]);
+            grow[i] = g[i] - r * g_bar[i];
         }
     }
-    let sol = linalg::spd_solve_or_pinv(&xtx, np, &xty);
-    let mut p = vec![0.0; d * d];
-    for (c, &(a, b)) in vi.iter().enumerate() {
-        p[a * d + b] = sol[c];
-        p[b * d + a] = sol[c];
-    }
-    let b = sol[vi.len()..].to_vec();
-    // Residual sum of squares.
-    let mut rss = 0.0;
-    for ((x, g), &r) in xs.iter().zip(gs).zip(rho) {
-        let px = linalg::matvec(&p, d, d, x);
-        for i in 0..d {
-            let e = g[i] + r * (px[i] - b[i]);
-            rss += e * e;
+
+    let xw_ref = MatRef::from_row_major_slice(&xw, n, d);
+    let gw_ref = MatRef::from_row_major_slice(&gw, n, d);
+
+    // A = X_w^T X_w, B = X_w^T G_w (both d x d, row-major).
+    let mut a = vec![0.0_f64; d * d];
+    let mut b_mat = vec![0.0_f64; d * d];
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut a, d, d),
+        Accum::Replace,
+        xw_ref.transpose(),
+        xw_ref,
+        1.0,
+        Par::Seq,
+    );
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut b_mat, d, d),
+        Accum::Replace,
+        xw_ref.transpose(),
+        gw_ref,
+        1.0,
+        Par::Seq,
+    );
+
+    // Symmetrize C = B + B^T.
+    let mut c = vec![0.0_f64; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            c[i * d + j] = b_mat[i * d + j] + b_mat[j * d + i];
         }
     }
-    (p, b, rss)
+
+    // Solve A P + P A = -C in the eigenbasis of A = U diag(lam) U^T.
+    let (lam, u) = linalg::sym_eig(&a, d);
+    let u_ref = MatRef::from_row_major_slice(&u, d, d);
+    let c_ref = MatRef::from_row_major_slice(&c, d, d);
+    let mut cu = vec![0.0_f64; d * d];
+    let mut c_tilde = vec![0.0_f64; d * d];
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut cu, d, d),
+        Accum::Replace,
+        c_ref,
+        u_ref,
+        1.0,
+        Par::Seq,
+    );
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut c_tilde, d, d),
+        Accum::Replace,
+        u_ref.transpose(),
+        MatRef::from_row_major_slice(&cu, d, d),
+        1.0,
+        Par::Seq,
+    );
+
+    let max_lam = lam.iter().copied().fold(0.0_f64, f64::max);
+    let tol = (d as f64) * f64::EPSILON * (2.0 * max_lam).max(0.0);
+    let mut p_tilde = vec![0.0_f64; d * d];
+    for i in 0..d {
+        let li = lam[i].max(0.0);
+        for j in i..d {
+            let denom = li + lam[j].max(0.0);
+            let val = if denom > tol {
+                -0.5 * (c_tilde[i * d + j] + c_tilde[j * d + i]) / denom
+            } else {
+                0.0
+            };
+            p_tilde[i * d + j] = val;
+            p_tilde[j * d + i] = val;
+        }
+    }
+
+    // Back-transform P = U P_tilde U^T.
+    let mut up = vec![0.0_f64; d * d];
+    let mut p = vec![0.0_f64; d * d];
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut up, d, d),
+        Accum::Replace,
+        u_ref,
+        MatRef::from_row_major_slice(&p_tilde, d, d),
+        1.0,
+        Par::Seq,
+    );
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut p, d, d),
+        Accum::Replace,
+        MatRef::from_row_major_slice(&up, d, d),
+        u_ref.transpose(),
+        1.0,
+        Par::Seq,
+    );
+    for i in 0..d {
+        for j in (i + 1)..d {
+            let s = 0.5 * (p[i * d + j] + p[j * d + i]);
+            p[i * d + j] = s;
+            p[j * d + i] = s;
+        }
+    }
+
+    // Recover exact optimal intercept b = P x_bar + g_bar.
+    let mut b = linalg::matvec(&p, d, d, &x_bar);
+    for i in 0..d {
+        b[i] += g_bar[i];
+    }
+    (p, b)
 }
 
 /// Fit one t expert to score samples `(x_s, grad ln f(x_s))` for fixed dof `n`.
 fn fit_expert_fixed_dof(xs: &[Vec<f64>], gs: &[Vec<f64>], n: f64) -> Option<(TExpert, f64)> {
     let d = xs[0].len();
     let mut rho = vec![1.0; xs.len()];
+    let mut new_rho = vec![0.0; xs.len()];
+    let mut dx = vec![0.0; d];
+    let mut pd = vec![0.0; d];
     let mut best: Option<(TExpert, f64)> = None;
     for _ in 0..50 {
-        let (mut p, b, _) = score_ls(xs, gs, &rho);
+        let (mut p, b) = score_ls(xs, gs, &rho);
         project_psd(&mut p, d);
         let mut l = p.clone();
         linalg::cholesky(&mut l, d).ok()?;
         let mu = linalg::chol_solve(&l, d, &b);
-        let e = TExpert { mu, p, n };
-        let new_rho: Vec<f64> = xs.iter().map(|x| (n + d as f64) / (n * e.a(x))).collect();
-        // Residual of the projected model.
         let mut rss = 0.0;
-        for ((x, g), &r) in xs.iter().zip(gs).zip(&new_rho) {
-            let dx: Vec<f64> = x.iter().zip(&e.mu).map(|(a, b)| a - b).collect();
-            let pd = linalg::matvec(&e.p, d, d, &dx);
+        let mut change = 0.0_f64;
+        for (s, (x, g)) in xs.iter().zip(gs).enumerate() {
             for i in 0..d {
-                let r_i = g[i] + r * pd[i];
+                dx[i] = x[i] - mu[i];
+            }
+            simd::gemv_row_major(&p, d, d, &dx, &mut pd);
+            let q = simd::dot(&dx, &pd);
+            let a_val = 1.0 + q / n;
+            let r_new = (n + d as f64) / (n * a_val);
+            new_rho[s] = r_new;
+            change = change.max(((rho[s] - r_new) / rho[s]).abs());
+            for i in 0..d {
+                let r_i = g[i] + r_new * pd[i];
                 rss += r_i * r_i;
             }
         }
-        let change: f64 = rho
-            .iter()
-            .zip(&new_rho)
-            .map(|(a, b)| ((a - b) / a).abs())
-            .fold(0.0, f64::max);
-        rho = new_rho;
+        core::mem::swap(&mut rho, &mut new_rho);
+        let e = TExpert { mu, p, n };
         if best.as_ref().is_none_or(|(_, r)| rss < *r) {
             best = Some((e, rss));
         }
@@ -407,10 +503,12 @@ pub fn fit_t_expert(xs: &[Vec<f64>], gs: &[Vec<f64>]) -> Result<TExpert, VNextEr
             "PoE fit needs paired samples and scores".into(),
         ));
     }
-    // Log-spaced dof search from Cauchy-like tails to the Gaussian limit.
+    // Log-spaced dof search from Cauchy-like tails to the Gaussian limit, parallelized
+    // deterministically across the 25 grid points.
     let grid: Vec<f64> = (0..=24).map(|i| 2f64.powf(f64::from(i) / 2.0)).collect();
-    grid.iter()
-        .filter_map(|&n| fit_expert_fixed_dof(xs, gs, n))
+    let fits = par_map(grid.len(), |idx| fit_expert_fixed_dof(xs, gs, grid[idx]));
+    fits.into_iter()
+        .flatten()
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(e, _)| e)
         .ok_or_else(|| VNextError::Numerical("PoE expert fit failed".into()))
@@ -458,4 +556,145 @@ pub fn fitting_locations(q: &dyn Proposal, n: usize, seed: u64) -> Vec<Vec<f64>>
 /// Feynman / Dirichlet log-normalizer `ln Gamma(sum nu_k) - sum ln Gamma(nu_k)`.
 pub fn feynman_log_norm(nus: &[f64]) -> f64 {
     lgamma(nus.iter().sum()) - nus.iter().map(|&n| lgamma(n)).sum::<f64>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_score_ls(xs: &[Vec<f64>], gs: &[Vec<f64>], rho: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let d = xs[0].len();
+        let mut vi = Vec::with_capacity(d * (d + 1) / 2);
+        for a in 0..d {
+            for b in a..d {
+                vi.push((a, b));
+            }
+        }
+        let np = vi.len() + d;
+        let mut xtx = vec![0.0; np * np];
+        let mut xty = vec![0.0; np];
+        let mut row = vec![0.0; np];
+        for ((x, g), &r) in xs.iter().zip(gs).zip(rho) {
+            for i in 0..d {
+                row.fill(0.0);
+                for (c, &(a, b)) in vi.iter().enumerate() {
+                    if i == a {
+                        row[c] += r * x[b];
+                    }
+                    if i == b && a != b {
+                        row[c] += r * x[a];
+                    }
+                }
+                row[vi.len() + i] = -r;
+                let y = -g[i];
+                for u in 0..np {
+                    if row[u] == 0.0 {
+                        continue;
+                    }
+                    xty[u] += row[u] * y;
+                    for v in 0..np {
+                        xtx[u * np + v] += row[u] * row[v];
+                    }
+                }
+            }
+        }
+        let sol = linalg::spd_solve_or_pinv(&xtx, np, &xty);
+        let mut p = vec![0.0; d * d];
+        for (c, &(a, b)) in vi.iter().enumerate() {
+            p[a * d + b] = sol[c];
+            p[b * d + a] = sol[c];
+        }
+        (p, sol[vi.len()..].to_vec())
+    }
+
+    #[test]
+    fn score_ls_matches_dense_reference_exactly() {
+        for &d in &[1_usize, 2, 8, 12] {
+            let n = (2 * d * d).max(20);
+            let mut rng = Substream::new(1337 + d as u64, PhaseDomain::Pilot, d as u32, 0);
+            let xs: Vec<Vec<f64>> = (0..n)
+                .map(|_| (0..d).map(|_| rng.normal_f64() + 0.5).collect())
+                .collect();
+            let gs: Vec<Vec<f64>> = (0..n)
+                .map(|_| (0..d).map(|_| rng.normal_f64() - 0.3).collect())
+                .collect();
+            let rho: Vec<f64> = (0..n).map(|_| 0.2 + rng.uniform_f64() * 2.5).collect();
+
+            let (p_fast, b_fast) = score_ls(&xs, &gs, &rho);
+            let (p_ref, b_ref) = reference_score_ls(&xs, &gs, &rho);
+
+            let diff_p = p_fast
+                .iter()
+                .zip(&p_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            let diff_b = b_fast
+                .iter()
+                .zip(&b_ref)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                diff_p < 1e-12,
+                "d={d}: Lyapunov P differs from O(d^6) reference by {diff_p:.3e}"
+            );
+            assert!(
+                diff_b < 1e-12,
+                "d={d}: Lyapunov b differs from O(d^6) reference by {diff_b:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn score_ls_handles_zero_extreme_weights_and_collinear_data() {
+        // Zero weights
+        let xs = vec![vec![1.0, 2.0], vec![3.0, 4.0]];
+        let gs = vec![vec![-1.0, 0.5], vec![0.2, -0.7]];
+        let (p0, b0) = score_ls(&xs, &gs, &[0.0, 0.0]);
+        assert!(p0.iter().all(|&v| v == 0.0));
+        assert!(b0.iter().all(|&v| v == 0.0));
+
+        // Extreme weight ratios
+        let (pe, be) = score_ls(
+            &[
+                vec![1.0, 0.0],
+                vec![0.0, 1.0],
+                vec![1.0, 1.0],
+                vec![-1.0, 2.0],
+            ],
+            &[
+                vec![-1.0, 0.0],
+                vec![0.0, -2.0],
+                vec![-1.0, -2.0],
+                vec![1.0, -4.0],
+            ],
+            &[1e-6, 1.0, 1e6, 1.0],
+        );
+        assert!(pe.iter().all(|v| v.is_finite()));
+        assert!(be.iter().all(|v| v.is_finite()));
+
+        // Rank-deficient / collinear data (lambda_i + lambda_j == 0 in null-null subspace)
+        let mut rng = Substream::new(2025, PhaseDomain::Pilot, 0, 0);
+        let xs_col: Vec<Vec<f64>> = (0..24)
+            .map(|_| {
+                let a = rng.normal_f64();
+                let b = rng.normal_f64();
+                vec![a, b, a + b, 2.0 * a - b]
+            })
+            .collect();
+        let gs_col: Vec<Vec<f64>> = xs_col
+            .iter()
+            .map(|x| vec![-x[0], -2.0 * x[1], -(x[0] + x[1]), -(2.0 * x[0] - x[1])])
+            .collect();
+        let rho_col = vec![1.0; xs_col.len()];
+        let (pc, bc) = score_ls(&xs_col, &gs_col, &rho_col);
+        assert!(pc.iter().all(|v| v.is_finite()));
+        assert!(bc.iter().all(|v| v.is_finite()));
+        // Check first-order residuals are tiny on the observed subspace.
+        for (x, g) in xs_col.iter().zip(&gs_col) {
+            let px = linalg::matvec(&pc, 4, 4, x);
+            for i in 0..4 {
+                assert!((g[i] + px[i] - bc[i]).abs() < 1e-10);
+            }
+        }
+    }
 }
