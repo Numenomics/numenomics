@@ -199,6 +199,9 @@ enum Op {
     /// Unrelated operations in order; a step may read the results of earlier ones.
     Steps(Vec<Step>),
     Map(Arc<ArrayMap>, Index),
+    /// Two-operand [`ArrayMap`] whose inputs keep independent [`Index`] slices, so each
+    /// contiguous operand stays zero-copy [`Index::Run`] on both forward and reverse passes.
+    Map2(Arc<ArrayMap>, Index, Index),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -243,6 +246,7 @@ pub(crate) struct ProgramScratch {
     pub(crate) aux: Vec<f64>,
     pub(crate) ta: Vec<f64>,
     pub(crate) tb: Vec<f64>,
+    tc: Vec<f64>,
     /// Identifier of the [`Program`] whose constants are currently loaded in `vals`.
     bound_program_id: u64,
 }
@@ -327,7 +331,7 @@ impl Program {
                             vmath::softplus(a, out, &mut aux[batch.aux..batch.aux + n]);
                         }
                         UnOp::Sigmoid => {
-                            vmath::softplus(a, &mut aux[batch.aux..batch.aux + n], out);
+                            vmath::sigmoid(a, out, &mut aux[batch.aux..batch.aux + n]);
                         }
                         UnOp::Neg => vmath::zip_with(|x, _| -x, x, none, out),
                         UnOp::Square => vmath::zip_with(|x, _| x * x, x, none, out),
@@ -375,6 +379,12 @@ impl Program {
                     let x = args.slice(done, map.n_in(), ta);
                     map.forward(x, out, &mut aux[batch.aux..batch.aux + map.n_work()]);
                 }
+                Op::Map2(map, a, b) => {
+                    let (na, nb) = map.pair_lens().expect("Map2 requires a pair ArrayMap");
+                    let xa = a.slice(done, na, ta);
+                    let xb = b.slice(done, nb, tb);
+                    map.forward_pair(xa, xb, out, &mut aux[batch.aux..batch.aux + map.n_work()]);
+                }
             }
         }
     }
@@ -397,6 +407,7 @@ impl Program {
             aux,
             ta,
             tb,
+            tc,
             ..
         } = scratch;
         // Constants need no adjoint.
@@ -413,10 +424,85 @@ impl Program {
             let one = Operand::Same(1.0);
             match &batch.op {
                 Op::Un(UnOp::Exp, a) => a.scatter_add(done, g, Operand::Slice(out)),
-                Op::Un(UnOp::Softplus, a) => {
+                Op::Un(UnOp::Softplus | UnOp::Sigmoid, a) => {
                     a.scatter_add(done, g, Operand::Slice(&aux[batch.aux..batch.aux + n]));
                 }
                 Op::Un(UnOp::Neg, a) => a.scatter_add(done, g, Operand::Same(-1.0)),
+                Op::Un(UnOp::Square, a) => match a {
+                    Index::Run(s) => {
+                        vmath::add_square_grad(&mut done[*s..*s + n], g, &vals[*s..*s + n]);
+                    }
+                    Index::Same(i) => {
+                        done[*i] += vmath::sum_product(g, Operand::Same(vals[*i] + vals[*i]));
+                    }
+                    Index::List(ids) => {
+                        for (&i, &gi) in ids.iter().zip(&*g) {
+                            let i = i as usize;
+                            done[i] += gi * (vals[i] + vals[i]);
+                        }
+                    }
+                },
+                Op::Un(UnOp::Ln, a) => match a {
+                    Index::Run(s) => {
+                        vmath::add_ln_grad(&mut done[*s..*s + n], g, &vals[*s..*s + n]);
+                    }
+                    Index::Same(i) => {
+                        let x = vals[*i];
+                        let mut sum = 0.0;
+                        for &gi in &*g {
+                            if gi != 0.0 {
+                                sum += gi / x;
+                            }
+                        }
+                        done[*i] += sum;
+                    }
+                    Index::List(ids) => {
+                        for (&i, &gi) in ids.iter().zip(&*g) {
+                            if gi != 0.0 {
+                                let i = i as usize;
+                                done[i] += gi / vals[i];
+                            }
+                        }
+                    }
+                },
+                Op::Un(UnOp::Recip, a) => match a {
+                    Index::Run(s) => vmath::add_recip_grad(&mut done[*s..*s + n], g, out),
+                    Index::Same(i) => {
+                        let mut sum = 0.0;
+                        for (&gi, &vi) in g.iter().zip(out) {
+                            if gi != 0.0 {
+                                sum -= gi * vi * vi;
+                            }
+                        }
+                        done[*i] += sum;
+                    }
+                    Index::List(ids) => {
+                        for ((&i, &gi), &vi) in ids.iter().zip(&*g).zip(out) {
+                            if gi != 0.0 {
+                                done[i as usize] -= gi * vi * vi;
+                            }
+                        }
+                    }
+                },
+                Op::Un(UnOp::Sqrt, a) => match a {
+                    Index::Run(s) => vmath::add_sqrt_grad(&mut done[*s..*s + n], g, out),
+                    Index::Same(i) => {
+                        let mut sum = 0.0;
+                        for (&gi, &vi) in g.iter().zip(out) {
+                            if gi != 0.0 && vi != 0.0 {
+                                sum += (0.5 * gi) / vi;
+                            }
+                        }
+                        done[*i] += sum;
+                    }
+                    Index::List(ids) => {
+                        for ((&i, &gi), &vi) in ids.iter().zip(&*g).zip(out) {
+                            if gi != 0.0 && vi != 0.0 {
+                                done[i as usize] += (0.5 * gi) / vi;
+                            }
+                        }
+                    }
+                },
                 Op::Un(op, a) => {
                     let x = a.slice(vals, n, ta);
                     tb.clear();
@@ -464,13 +550,34 @@ impl Program {
                 }
                 Op::Bin(BinOp::Div, a, b) => {
                     // d(x / y) = dx / y - (x / y) dy / y.
+                    let act_a = active(a);
+                    let act_b = active(b);
+                    if let Index::Same(bi) = b {
+                        let inv_y = 1.0 / vals[*bi];
+                        if inv_y.is_finite() {
+                            if act_a {
+                                a.scatter_add(done, g, Operand::Same(inv_y));
+                            }
+                            if act_b {
+                                done[*bi] -= vmath::sum_product(g, Operand::Slice(out)) * inv_y;
+                            }
+                            continue;
+                        }
+                    }
                     let y = b.read(vals, n, ta);
+                    if act_a
+                        && !act_b
+                        && let (Index::Run(s), Operand::Slice(ys)) = (a, y)
+                    {
+                        vmath::add_ln_grad(&mut done[*s..*s + n], g, ys);
+                        continue;
+                    }
                     tb.resize(n, 0.0);
                     vmath::zip_with(|g, y| g / y, Operand::Slice(g), y, tb);
-                    if active(a) {
+                    if act_a {
                         a.scatter_add(done, tb, one);
                     }
-                    if active(b) {
+                    if act_b {
                         for t in tb.iter_mut() {
                             *t = -*t;
                         }
@@ -532,6 +639,96 @@ impl Program {
                         tb.resize(n_in, 0.0);
                         map.vjp(x, out, work, g, tb);
                         args.scatter_add(done, tb, one);
+                    }
+                }
+                Op::Map2(map, a, b) => {
+                    if g.iter().all(|&g| g == 0.0) {
+                        continue;
+                    }
+                    let (na, nb) = map.pair_lens().expect("Map2 requires a pair ArrayMap");
+                    let [map_act_a, map_act_b] = map.pair_active();
+                    let xa = a.slice(vals, na, ta);
+                    let xb = b.slice(vals, nb, tb);
+                    let work = &mut aux[batch.aux..batch.aux + map.n_work()];
+                    match (a, b) {
+                        (Index::Run(sa), Index::Run(sb)) if *sa + na <= *sb => {
+                            let (left, right) = done.split_at_mut(*sb);
+                            map.vjp_pair(
+                                xa,
+                                xb,
+                                out,
+                                work,
+                                g,
+                                &mut left[*sa..*sa + na],
+                                &mut right[..nb],
+                            );
+                        }
+                        (Index::Run(sa), Index::Run(sb)) if *sb + nb <= *sa => {
+                            let (left, right) = done.split_at_mut(*sa);
+                            map.vjp_pair(
+                                xa,
+                                xb,
+                                out,
+                                work,
+                                g,
+                                &mut right[..na],
+                                &mut left[*sb..*sb + nb],
+                            );
+                        }
+                        (Index::Run(sa), _) => {
+                            if map_act_b {
+                                tc.clear();
+                                tc.resize(nb, 0.0);
+                                map.vjp_pair(xa, xb, out, work, g, &mut done[*sa..*sa + na], tc);
+                                if active(b) {
+                                    b.scatter_add(done, tc, one);
+                                }
+                            } else {
+                                map.vjp_pair(
+                                    xa,
+                                    xb,
+                                    out,
+                                    work,
+                                    g,
+                                    &mut done[*sa..*sa + na],
+                                    &mut [],
+                                );
+                            }
+                        }
+                        (_, Index::Run(sb)) => {
+                            if map_act_a {
+                                tc.clear();
+                                tc.resize(na, 0.0);
+                                map.vjp_pair(xa, xb, out, work, g, tc, &mut done[*sb..*sb + nb]);
+                                if active(a) {
+                                    a.scatter_add(done, tc, one);
+                                }
+                            } else {
+                                map.vjp_pair(
+                                    xa,
+                                    xb,
+                                    out,
+                                    work,
+                                    g,
+                                    &mut [],
+                                    &mut done[*sb..*sb + nb],
+                                );
+                            }
+                        }
+                        _ => {
+                            let ga_len = if map_act_a { na } else { 0 };
+                            let gb_len = if map_act_b { nb } else { 0 };
+                            tc.clear();
+                            tc.resize(ga_len + gb_len, 0.0);
+                            let (ga, gb) = tc.split_at_mut(ga_len);
+                            map.vjp_pair(xa, xb, out, work, g, ga, gb);
+                            if map_act_a && active(a) {
+                                a.scatter_add(done, ga, one);
+                            }
+                            if map_act_b && active(b) {
+                                b.scatter_add(done, gb, one);
+                            }
+                        }
                     }
                 }
             }
@@ -1488,7 +1685,12 @@ impl ProgramBuilder {
                         }
                     }
                     let args: Vec<u32> = args.iter().map(|&a| position[a as usize]).collect();
-                    let op = Op::Map(Arc::clone(map), Index::new(&args));
+                    let op = if let Some((na, _)) = map.pair_lens() {
+                        let (a, b) = args.split_at(na);
+                        Op::Map2(Arc::clone(map), Index::new(a), Index::new(b))
+                    } else {
+                        Op::Map(Arc::clone(map), Index::new(&args))
+                    };
                     program.push(op, map.n_out(), map.n_work());
                 }
                 GroupKind::Scalar(op) if ids.len() < MIN_BATCH => {
@@ -1697,7 +1899,12 @@ mod tests {
     }
 
     fn recurrences(p: &Program) -> usize {
-        let fused = |b: &&Batch| matches!(&b.op, Op::Map(m, _) if matches!(**m, ArrayMap::Recurrence { .. }));
+        let fused = |b: &&Batch| {
+            matches!(
+                &b.op,
+                Op::Map(m, _) | Op::Map2(m, _, _) if matches!(**m, ArrayMap::Recurrence { .. })
+            )
+        };
         p.batches.iter().filter(fused).count()
     }
 
@@ -1973,5 +2180,188 @@ mod tests {
         }
         assert_close(&values, &want_val, "fused lse values");
         assert_close(&gradient, &want_grad, "fused lse grad");
+    }
+
+    #[test]
+    fn map2_keeps_independent_runs_and_accumulates_aliased_operands() {
+        // 1) Disjoint contiguous MatMul(A, B) with A = slots 0..6 (3x2), B = slots 10..18 (2x4)
+        //    (gap at slots 6..10 ensures concatenated args would NOT be a Run!).
+        let (r, k, c) = (3, 2, 4);
+        let n_slots = 18;
+        let x: Vec<f64> = (0..n_slots)
+            .map(|i| 0.3 + (i as f64 * 0.41).sin())
+            .collect();
+        let mut b = ProgramBuilder::new(n_slots, Vec::new());
+        let mut args: Vec<u32> = (0..r * k).map(|s| b.slot(s)).collect();
+        args.extend((10..10 + k * c).map(|s| b.slot(s)));
+        let map = ArrayMap::MatMul {
+            r,
+            k,
+            c,
+            active: [true, true],
+        };
+        let outs = b.call(map.clone(), args);
+        let (program, values, gradient) = run(&b, &outs, &x);
+        assert!(
+            program
+                .batches
+                .iter()
+                .any(|bt| matches!(bt.op, Op::Map2(_, Index::Run(0), Index::Run(10)))),
+            "expected Op::Map2 with two zero-copy Index::Run operands: {:?}",
+            program.batches
+        );
+        // Compare against single-Index ArrayMap::forward/vjp.
+        let mut ref_in = Vec::with_capacity(map.n_in());
+        ref_in.extend_from_slice(&x[0..r * k]);
+        ref_in.extend_from_slice(&x[10..10 + k * c]);
+        let (mut ref_out, mut work) = (vec![0.0; map.n_out()], vec![0.0; map.n_work()]);
+        map.forward(&ref_in, &mut ref_out, &mut work);
+        let mut ref_g = vec![0.0; map.n_in()];
+        map.vjp(
+            &ref_in,
+            &ref_out,
+            &mut work,
+            &mut vec![1.0; map.n_out()],
+            &mut ref_g,
+        );
+        assert_close(&values, &ref_out, "map2 disjoint forward");
+        assert_close(
+            &gradient[0..r * k],
+            &ref_g[0..r * k],
+            "map2 disjoint grad A",
+        );
+        assert_close(
+            &gradient[10..10 + k * c],
+            &ref_g[r * k..],
+            "map2 disjoint grad B",
+        );
+
+        // 2) Aliased MatMul(A, A) and partially overlapping MatMul(slots 0..9, slots 3..12)
+        //    must accumulate BOTH adjoints cleanly without overwriting.
+        let n_sq = 12;
+        let x2: Vec<f64> = (0..n_sq).map(|i| 0.5 + (i as f64 * 0.73).cos()).collect();
+        for (sa, sb) in [(0_usize, 0_usize), (0, 3), (3, 0)] {
+            let mut b2 = ProgramBuilder::new(n_sq, Vec::new());
+            let mut a2: Vec<u32> = (sa..sa + 9).map(|s| b2.slot(s)).collect();
+            a2.extend((sb..sb + 9).map(|s| b2.slot(s)));
+            let sq_map = ArrayMap::MatMul {
+                r: 3,
+                k: 3,
+                c: 3,
+                active: [true, true],
+            };
+            let outs2 = b2.call(sq_map.clone(), a2);
+            let (_, vals2, grad2) = run(&b2, &outs2, &x2);
+            let mut rin = Vec::new();
+            rin.extend_from_slice(&x2[sa..sa + 9]);
+            rin.extend_from_slice(&x2[sb..sb + 9]);
+            let (mut rout, mut w) = (vec![0.0; 9], vec![0.0; sq_map.n_work()]);
+            sq_map.forward(&rin, &mut rout, &mut w);
+            let mut rg = vec![0.0; 18];
+            sq_map.vjp(&rin, &rout, &mut w, &mut [1.0; 9], &mut rg);
+            let mut want_g = vec![0.0; n_sq];
+            for i in 0..9 {
+                want_g[sa + i] += rg[i];
+                want_g[sb + i] += rg[9 + i];
+            }
+            assert_close(&vals2, &rout, "map2 overlap forward");
+            assert_close(&grad2, &want_g, "map2 overlap grad");
+        }
+
+        // 3) SolveLower(L, b) with disjoint contiguous L and b emits Op::Map2 with two Runs.
+        let n = 4;
+        let nl = n * (n + 1) / 2;
+        let n_sl = nl + 2 + n;
+        let mut x3: Vec<f64> = (0..n_sl).map(|i| 0.2 * (i as f64 * 0.5).sin()).collect();
+        for i in 0..n {
+            x3[i * (i + 1) / 2 + i] = 2.5 + 0.1 * i as f64;
+        }
+        let mut b3 = ProgramBuilder::new(n_sl, Vec::new());
+        let mut a3: Vec<u32> = (0..nl).map(|s| b3.slot(s)).collect();
+        a3.extend((nl + 2..nl + 2 + n).map(|s| b3.slot(s)));
+        let solve = ArrayMap::SolveLower { n };
+        let outs3 = b3.call(solve.clone(), a3);
+        let (p3, v3, g3) = run(&b3, &outs3, &x3);
+        assert!(
+            p3.batches
+                .iter()
+                .any(|bt| matches!(bt.op, Op::Map2(_, Index::Run(0), Index::Run(_)))),
+            "expected Op::Map2 for SolveLower"
+        );
+        let mut rin3 = x3[0..nl].to_vec();
+        rin3.extend_from_slice(&x3[nl + 2..nl + 2 + n]);
+        let (mut rout3, mut rg3) = (vec![0.0; n], vec![0.0; nl + n]);
+        solve.forward(&rin3, &mut rout3, &mut []);
+        solve.vjp(&rin3, &rout3, &mut [], &mut vec![1.0; n], &mut rg3);
+        assert_close(&v3, &rout3, "solve map2 forward");
+        assert_close(&g3[0..nl], &rg3[0..nl], "solve map2 grad L");
+        assert_close(&g3[nl + 2..nl + 2 + n], &rg3[nl..], "solve map2 grad b");
+    }
+
+    #[test]
+    fn specialized_unary_reverse_adjoints_match_finite_diff_across_index_kinds() {
+        let n = 20;
+        let x: Vec<f64> = (0..n).map(|i| 0.35 + 0.17 * i as f64).collect();
+        let mut b = ProgramBuilder::new(n, Vec::new());
+        let mut roots = Vec::new();
+        // Contiguous Run + aliased List + Same inputs across all 5 specialized ops.
+        for s in 0..n {
+            let v = Expr::Slot(s);
+            let aliased = Expr::Slot((s * 3) % n);
+            let same = Expr::Slot(0);
+            roots.push(
+                b.expr(&(v.clone().square() + aliased.clone().square()))
+                    .unwrap(),
+            );
+            roots.push(b.expr(&(v.clone().ln() + aliased.clone().ln())).unwrap());
+            roots.push(
+                b.expr(&(v.clone().recip() + aliased.clone().recip()))
+                    .unwrap(),
+            );
+            roots.push(
+                b.expr(&(v.clone().sqrt() + aliased.clone().sqrt()))
+                    .unwrap(),
+            );
+            roots.push(
+                b.expr(&(v.sigmoid() + aliased.sigmoid() + (same * Expr::c(0.5)).sigmoid()))
+                    .unwrap(),
+            );
+        }
+        let (_, _, grad) = run(&b, &roots, &x);
+        // Exact symbolic gradient parity (1e-11).
+        let slots: Vec<u32> = (0..n).map(|s| b.slot(s)).collect();
+        let mut total = b.constant(0.0);
+        for &r in &roots {
+            total = b.bin(BinOp::Add, total, r);
+        }
+        let zero = b.constant(0.0);
+        let symbolic: Vec<u32> = b
+            .gradient(total, &slots)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.unwrap_or(zero))
+            .collect();
+        let (_, want_sym, _) = run(&b, &symbolic, &x);
+        assert_close(&grad, &want_sym, "specialized unary reverse vs symbolic");
+
+        // 4th-order Richardson central finite differences.
+        let h = 1e-4;
+        let eval_sum = |pt: &[f64]| -> f64 { run(&b, &roots, pt).1.iter().sum() };
+        let fd: Vec<f64> = (0..n)
+            .map(|i| {
+                let at = |d: f64| {
+                    let mut pt = x.clone();
+                    pt[i] += d;
+                    eval_sum(&pt)
+                };
+                (8.0 * (at(h) - at(-h)) - (at(2.0 * h) - at(-2.0 * h))) / (12.0 * h)
+            })
+            .collect();
+        for (i, (&g, &f)) in grad.iter().zip(&fd).enumerate() {
+            assert!(
+                (g - f).abs() <= 1e-8 * f.abs().max(1.0),
+                "specialized unary reverse vs finite diff[{i}]: {g} vs {f}"
+            );
+        }
     }
 }

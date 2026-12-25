@@ -67,6 +67,10 @@ impl Program {
                                 _ => 0.0,
                             }
                     }
+                    Op::Map2(map, a, b) => {
+                        let (na, nb) = map.pair_lens().expect("Map2 has pair_lens");
+                        read(a, na) + read(b, nb)
+                    }
                 }
         };
         self.batches.iter().map(batch).sum()
