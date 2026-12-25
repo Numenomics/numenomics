@@ -171,11 +171,11 @@ fn send_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> Result<(), Wi
     let mut hdr = [0u8; 5];
     hdr[0] = tag;
     hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    if payload.len() <= 65536 {
-        let mut msg = Vec::with_capacity(5 + payload.len());
-        msg.extend_from_slice(&hdr);
-        msg.extend_from_slice(payload);
-        send_all(stream, &msg)
+    if payload.len() <= 4091 {
+        let mut stack_buf = [0u8; 4096];
+        stack_buf[..5].copy_from_slice(&hdr);
+        stack_buf[5..5 + payload.len()].copy_from_slice(payload);
+        send_all(stream, &stack_buf[..5 + payload.len()])
     } else {
         send_all(stream, &hdr)?;
         send_all(stream, payload)
@@ -185,23 +185,22 @@ fn send_frame(stream: &mut UnixStream, tag: u8, payload: &[u8]) -> Result<(), Wi
 #[cfg(unix)]
 fn tag_limit(tag: u8) -> usize {
     match tag {
-        TAG_RESP_APPROX_BIN | TAG_RESP_APPROX_V2_BIN => MAX_FRAME_BYTES,
-        TAG_VAL_GRAD_BATCH => 2 * MAX_CONTROL_FRAME_BYTES,
+        TAG_RESP_APPROX_BIN
+        | TAG_RESP_APPROX_V2_BIN
+        | TAG_OP_DENSITY_BATCH
+        | TAG_OP_GRAD_BATCH
+        | TAG_VAL_DENSITY_BATCH
+        | TAG_VAL_GRAD_BATCH => MAX_FRAME_BYTES,
         _ => MAX_CONTROL_FRAME_BYTES,
     }
 }
 
 #[cfg(unix)]
 fn recv_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), WireError> {
-    let mut first = [0u8; 1];
-    recv_exact(stream, &mut first)?;
-    let tag = first[0];
-    let mut len_bytes = [0u8; 4];
-    recv_exact(stream, &mut len_bytes).map_err(|e| match e {
-        WireError::PeerClosed => WireError::Truncated("eof in frame length".to_string()),
-        other => other,
-    })?;
-    let length = u32::from_le_bytes(len_bytes) as usize;
+    let mut hdr = [0u8; 5];
+    recv_exact(stream, &mut hdr)?;
+    let tag = hdr[0];
+    let length = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
     let limit = tag_limit(tag);
     if length > limit {
         return Err(WireError::FrameTooLarge(format!(
@@ -219,26 +218,236 @@ fn recv_frame(stream: &mut UnixStream) -> Result<(u8, Vec<u8>), WireError> {
 }
 
 #[cfg(unix)]
+fn extend_bytes_from_f64_slice(dst: &mut Vec<u8>, xs: &[f64]) {
+    #[cfg(target_endian = "little")]
+    {
+        let byte_len = std::mem::size_of_val(xs);
+        // SAFETY: `f64` has no padding bytes, `xs` is valid for `xs.len()` elements,
+        // and target endianness is little-endian (matching the wire format).
+        let raw = unsafe { std::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), byte_len) };
+        dst.extend_from_slice(raw);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        dst.reserve(xs.len() * 8);
+        for &x in xs {
+            dst.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn copy_f64_slice_from_bytes(bytes: &[u8], out: &mut [f64]) {
+    debug_assert_eq!(bytes.len(), out.len() * 8);
+    #[cfg(target_endian = "little")]
+    {
+        if !out.is_empty() {
+            // SAFETY: `bytes` and `out` are non-overlapping (`bytes` is an immutable borrow and
+            // `out` is a mutable borrow), `bytes.len() == out.len() * 8`, and target endianness
+            // is little-endian. `copy_nonoverlapping` handles unaligned byte slices safely.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out.as_mut_ptr().cast::<u8>(),
+                    std::mem::size_of_val(out),
+                );
+            }
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (dst, chunk) in out.iter_mut().zip(bytes.chunks_exact(8)) {
+            *dst = f64::from_le_bytes(chunk.try_into().unwrap());
+        }
+    }
+}
+
+#[cfg(unix)]
 fn bytes_from_f64_slice(xs: &[f64]) -> Vec<u8> {
     let mut out = Vec::with_capacity(xs.len() * 8);
-    for &x in xs {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
+    extend_bytes_from_f64_slice(&mut out, xs);
     out
 }
 
 #[cfg(unix)]
+#[allow(dead_code)]
 fn f64_slice_from_bytes(bytes: &[u8]) -> Vec<f64> {
-    bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-        .collect()
+    let n = bytes.len() / 8;
+    let mut out = vec![0.0; n];
+    copy_f64_slice_from_bytes(&bytes[..n * 8], &mut out);
+    out
 }
+
+#[cfg(unix)]
+const BROKER_READ_BUF_CAP: usize = 64 * 1024;
+
+/// Reusable buffered framing connection over `UnixStream`.
+///
+/// Reads header + payload in a single `read()` syscall for frames up to 64 KiB and reuses
+/// `send_buf`/`recv_buf` across calls so steady-state oracle roundtrips allocate zero heap bytes.
+#[cfg(unix)]
+struct BrokerConn {
+    stream: UnixStream,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_end: usize,
+    send_buf: Vec<u8>,
+    recv_buf: Vec<u8>,
+}
+
+#[cfg(unix)]
+impl BrokerConn {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            read_buf: vec![0u8; BROKER_READ_BUF_CAP],
+            read_pos: 0,
+            read_end: 0,
+            send_buf: Vec::with_capacity(4096),
+            recv_buf: Vec::with_capacity(4096),
+        }
+    }
+
+    fn read_exact_buffered(&mut self, mut dst: &mut [u8]) -> Result<(), WireError> {
+        let total = dst.len();
+        let mut got = 0;
+        while !dst.is_empty() {
+            let avail = self.read_end - self.read_pos;
+            if avail > 0 {
+                let take = avail.min(dst.len());
+                dst[..take].copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
+                self.read_pos += take;
+                dst = &mut dst[take..];
+                got += take;
+                continue;
+            }
+            // Buffer empty: bypass copy for large reads directly into destination.
+            if dst.len() >= self.read_buf.len() {
+                match self.stream.read(dst) {
+                    Ok(0) => {
+                        return if got == 0 {
+                            Err(WireError::PeerClosed)
+                        } else {
+                            Err(WireError::Truncated(format!(
+                                "peer closed after {got} of {total} bytes"
+                            )))
+                        };
+                    }
+                    Ok(n) => {
+                        dst = &mut dst[n..];
+                        got += n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(WireError::Io(e)),
+                }
+            } else {
+                match self.stream.read(&mut self.read_buf) {
+                    Ok(0) => {
+                        return if got == 0 {
+                            Err(WireError::PeerClosed)
+                        } else {
+                            Err(WireError::Truncated(format!(
+                                "peer closed after {got} of {total} bytes"
+                            )))
+                        };
+                    }
+                    Ok(n) => {
+                        self.read_pos = 0;
+                        self.read_end = n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(WireError::Io(e)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn recv_frame_into_scratch(&mut self) -> Result<u8, WireError> {
+        let mut hdr = [0u8; 5];
+        self.read_exact_buffered(&mut hdr)?;
+        let tag = hdr[0];
+        let length = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let limit = tag_limit(tag);
+        if length > limit {
+            return Err(WireError::FrameTooLarge(format!(
+                "tag {tag} announces {length} bytes over {limit}"
+            )));
+        }
+        self.recv_buf.resize(length, 0);
+        if length > 0 {
+            let mut payload = std::mem::take(&mut self.recv_buf);
+            let res = self.read_exact_buffered(&mut payload).map_err(|e| match e {
+                WireError::PeerClosed => WireError::Truncated("eof in frame payload".to_string()),
+                other => other,
+            });
+            self.recv_buf = payload;
+            res?;
+        }
+        Ok(tag)
+    }
+
+    fn send_frame_bytes(&mut self, tag: u8, payload: &[u8]) -> Result<(), WireError> {
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err(WireError::FrameTooLarge(format!("{}", payload.len())));
+        }
+        let mut hdr = [0u8; 5];
+        hdr[0] = tag;
+        hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        if payload.len() <= 65536 {
+            self.send_buf.clear();
+            self.send_buf.reserve(5 + payload.len());
+            self.send_buf.extend_from_slice(&hdr);
+            self.send_buf.extend_from_slice(payload);
+            send_all(&mut self.stream, &self.send_buf)
+        } else {
+            send_all(&mut self.stream, &hdr)?;
+            send_all(&mut self.stream, payload)
+        }
+    }
+
+    fn send_f64_frame(&mut self, tag: u8, xs: &[f64]) -> Result<(), WireError> {
+        let byte_len = xs.len().checked_mul(8).ok_or_else(|| {
+            WireError::FrameTooLarge("f64 slice byte length overflow".to_string())
+        })?;
+        if byte_len > MAX_FRAME_BYTES {
+            return Err(WireError::FrameTooLarge(format!("{byte_len}")));
+        }
+        self.send_buf.clear();
+        self.send_buf.reserve(5 + byte_len);
+        self.send_buf.push(tag);
+        self.send_buf
+            .extend_from_slice(&(byte_len as u32).to_le_bytes());
+        extend_bytes_from_f64_slice(&mut self.send_buf, xs);
+        send_all(&mut self.stream, &self.send_buf)
+    }
+
+    fn exchange_f64_raw(
+        &mut self,
+        op: u8,
+        expected: u8,
+        xs: &[f64],
+        expected_f64s: usize,
+    ) -> Result<&[u8], (u8, &'static str)> {
+        self.send_f64_frame(op, xs).expect("send query");
+        let tag = self.recv_frame_into_scratch().expect("read reply");
+        if tag != expected || self.recv_buf.len() != expected_f64s * 8 {
+            let reason = if tag == TAG_ERR_BUDGET {
+                "oracle budget exhausted"
+            } else {
+                "invalid oracle response"
+            };
+            return Err((tag, reason));
+        }
+        Ok(&self.recv_buf)
+    }
+}
+
 #[cfg(unix)]
 struct BrokerOracle {
     scalar_gradients: bool,
     dim: usize,
-    socket: Mutex<UnixStream>,
+    conn: Mutex<BrokerConn>,
 }
 
 #[cfg(unix)]
@@ -247,7 +456,7 @@ impl BrokerOracle {
         Self {
             scalar_gradients,
             dim,
-            socket: Mutex::new(socket),
+            conn: Mutex::new(BrokerConn::new(socket)),
         }
     }
 
@@ -261,43 +470,106 @@ impl BrokerOracle {
         } else {
             (TAG_OP_GRAD, TAG_VAL_GRAD)
         };
-        let values = self.exchange(op, expected, x, 1 + grad.len());
-        if values.len() != 1 + grad.len() {
-            self.fail("invalid oracle response");
+        let mut conn = self.conn.lock().expect("broker socket lock");
+        match conn.exchange_f64_raw(op, expected, x, 1 + grad.len()) {
+            Ok(payload) => {
+                let lp = f64::from_le_bytes(payload[..8].try_into().unwrap());
+                if !grad.is_empty() {
+                    copy_f64_slice_from_bytes(&payload[8..], grad);
+                }
+                lp
+            }
+            Err((_tag, reason)) => {
+                let _ = conn.send_frame_bytes(TAG_RESP_ERR, reason.as_bytes());
+                process::exit(1);
+            }
         }
-        if !grad.is_empty() {
-            grad.copy_from_slice(&values[1..]);
-        }
-        values[0]
     }
 
-    fn exchange(&self, op: u8, expected: u8, x: &[f64], size: usize) -> Vec<f64> {
-        let mut socket = self.socket.lock().expect("broker socket lock");
-        send_frame(&mut socket, op, &bytes_from_f64_slice(x)).expect("send query");
-        let (tag, payload) = recv_frame(&mut socket).expect("read reply");
-        if tag != expected || payload.len() != 8 * size {
-            let reason = if tag == TAG_ERR_BUDGET {
-                "oracle budget exhausted"
-            } else {
-                "invalid oracle response"
-            };
-            let _ = send_frame(&mut socket, TAG_RESP_ERR, reason.as_bytes());
-            process::exit(1);
+    /// Evaluate a flat row-major `[n_rows, dim]` batch of gradients in a single `TAG_OP_GRAD_BATCH`
+    /// roundtrip (falling back to scalar `query` only when `scalar_gradients` is enabled).
+    fn eval_grad_batch(
+        &self,
+        xs_flat: &[f64],
+        n_rows: usize,
+        out_lps: &mut [f64],
+        out_grads: &mut [f64],
+    ) {
+        debug_assert_eq!(xs_flat.len(), n_rows * self.dim);
+        debug_assert_eq!(out_lps.len(), n_rows);
+        debug_assert_eq!(out_grads.len(), n_rows * self.dim);
+        if n_rows == 0 {
+            return;
         }
-        f64_slice_from_bytes(&payload)
+        if self.scalar_gradients || !xs_flat.iter().all(|v| v.is_finite()) {
+            for i in 0..n_rows {
+                let x = &xs_flat[i * self.dim..(i + 1) * self.dim];
+                let g = &mut out_grads[i * self.dim..(i + 1) * self.dim];
+                out_lps[i] = self.query(x, g);
+            }
+            return;
+        }
+        let mut conn = self.conn.lock().expect("broker socket lock");
+        match conn.exchange_f64_raw(
+            TAG_OP_GRAD_BATCH,
+            TAG_VAL_GRAD_BATCH,
+            xs_flat,
+            n_rows * (1 + self.dim),
+        ) {
+            Ok(payload) => {
+                let lp_bytes = n_rows * 8;
+                copy_f64_slice_from_bytes(&payload[..lp_bytes], out_lps);
+                copy_f64_slice_from_bytes(&payload[lp_bytes..], out_grads);
+            }
+            Err((_tag, reason)) => {
+                let _ = conn.send_frame_bytes(TAG_RESP_ERR, reason.as_bytes());
+                process::exit(1);
+            }
+        }
     }
 
+    /// Evaluate a flat row-major `[n_rows, dim]` batch of log-densities in a single
+    /// `TAG_OP_DENSITY_BATCH` roundtrip.
+    fn eval_density_batch(&self, xs_flat: &[f64], n_rows: usize, out_lps: &mut [f64]) {
+        debug_assert_eq!(xs_flat.len(), n_rows * self.dim);
+        debug_assert_eq!(out_lps.len(), n_rows);
+        if n_rows == 0 {
+            return;
+        }
+        if self.scalar_gradients
+            || env::var_os("CASCADE_SCALAR").is_some()
+            || !xs_flat.iter().all(|v| v.is_finite())
+        {
+            for i in 0..n_rows {
+                let x = &xs_flat[i * self.dim..(i + 1) * self.dim];
+                out_lps[i] = self.query(x, &mut []);
+            }
+            return;
+        }
+        let mut conn = self.conn.lock().expect("broker socket lock");
+        match conn.exchange_f64_raw(TAG_OP_DENSITY_BATCH, TAG_VAL_DENSITY_BATCH, xs_flat, n_rows) {
+            Ok(payload) => {
+                copy_f64_slice_from_bytes(payload, out_lps);
+            }
+            Err((_tag, reason)) => {
+                let _ = conn.send_frame_bytes(TAG_RESP_ERR, reason.as_bytes());
+                process::exit(1);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     fn fail(&self, reason: &str) -> ! {
-        if let Ok(mut socket) = self.socket.lock() {
-            let _ = send_frame(&mut socket, TAG_RESP_ERR, reason.as_bytes());
+        if let Ok(mut conn) = self.conn.lock() {
+            let _ = conn.send_frame_bytes(TAG_RESP_ERR, reason.as_bytes());
         }
         process::exit(1);
     }
 
     fn send_result_frame(&self, tag: u8, payload: &[u8]) -> Result<(), WireError> {
-        let mut socket = self.socket.lock().expect("broker socket lock");
-        send_frame(&mut socket, tag, payload)?;
-        let _ = recv_frame(&mut socket);
+        let mut conn = self.conn.lock().expect("broker socket lock");
+        conn.send_frame_bytes(tag, payload)?;
+        let _ = conn.recv_frame_into_scratch();
         Ok(())
     }
 }
@@ -325,7 +597,10 @@ impl cascade_next::Density for BrokerOracle {
     }
 
     fn gradients(&self, rows: &[Vec<f64>]) -> Vec<(f64, Vec<f64>)> {
-        if rows.is_empty() || self.scalar_gradients {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        if self.scalar_gradients {
             return rows
                 .iter()
                 .map(|x| {
@@ -336,32 +611,196 @@ impl cascade_next::Density for BrokerOracle {
                 .collect();
         }
         let n = rows.len();
-        let flat: Vec<f64> = rows.iter().flat_map(|r| r.iter().copied()).collect();
-        let reply = self.exchange(
-            TAG_OP_GRAD_BATCH,
-            TAG_VAL_GRAD_BATCH,
-            &flat,
-            n * (1 + self.dim),
-        );
-        let (values, gradients) = reply.split_at(n);
-        values
-            .iter()
-            .copied()
-            .zip(gradients.chunks_exact(self.dim).map(<[f64]>::to_vec))
+        let mut flat = Vec::with_capacity(n * self.dim);
+        for r in rows {
+            flat.extend_from_slice(r);
+        }
+        let mut lps = vec![0.0; n];
+        let mut grads = vec![0.0; n * self.dim];
+        self.eval_grad_batch(&flat, n, &mut lps, &mut grads);
+        lps.into_iter()
+            .zip(grads.chunks_exact(self.dim).map(<[f64]>::to_vec))
             .collect()
     }
 
     fn log_densities(&self, rows: &[Vec<f64>]) -> Vec<f64> {
-        if rows.is_empty() || self.scalar_gradients || env::var_os("CASCADE_SCALAR").is_some() {
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        if self.scalar_gradients || env::var_os("CASCADE_SCALAR").is_some() {
             return rows.iter().map(|x| self.query(x, &mut [])).collect();
         }
-        let flat: Vec<f64> = rows.iter().flat_map(|r| r.iter().copied()).collect();
-        self.exchange(
-            TAG_OP_DENSITY_BATCH,
-            TAG_VAL_DENSITY_BATCH,
-            &flat,
-            rows.len(),
-        )
+        let n = rows.len();
+        let mut flat = Vec::with_capacity(n * self.dim);
+        for r in rows {
+            flat.extend_from_slice(r);
+        }
+        let mut lps = vec![0.0; n];
+        self.eval_density_batch(&flat, n, &mut lps);
+        lps
+    }
+}
+
+#[cfg(all(test, unix))]
+mod broker_framing_tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn f64_wire_roundtrip_preserves_special_bit_patterns() {
+        let vals = [
+            0.0_f64,
+            -0.0_f64,
+            1.25,
+            -42.5,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::from_bits(0x7ff8_0000_0000_0123),
+        ];
+        let bytes = bytes_from_f64_slice(&vals);
+        assert_eq!(bytes.len(), vals.len() * 8);
+        let decoded = f64_slice_from_bytes(&bytes);
+        for (a, b) in vals.iter().zip(&decoded) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        // Unaligned copy_f64_slice_from_bytes
+        let mut padded = vec![0x55u8];
+        padded.extend_from_slice(&bytes);
+        let mut out = vec![0.0; vals.len()];
+        copy_f64_slice_from_bytes(&padded[1..], &mut out);
+        for (a, b) in vals.iter().zip(&out) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn broker_conn_handles_truncation_oversize_short_reads_and_budget_err() {
+        // 1. Clean EOF -> PeerClosed
+        {
+            let (a, b) = UnixStream::pair().unwrap();
+            drop(b);
+            let mut conn = BrokerConn::new(a);
+            assert!(matches!(
+                conn.recv_frame_into_scratch(),
+                Err(WireError::PeerClosed)
+            ));
+        }
+
+        // 2. Truncated header (3 bytes) -> Truncated
+        {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            b.write_all(&[TAG_VAL_GRAD, 0x08, 0x00]).unwrap();
+            drop(b);
+            let mut conn = BrokerConn::new(a);
+            assert!(matches!(
+                conn.recv_frame_into_scratch(),
+                Err(WireError::Truncated(_))
+            ));
+        }
+
+        // 3. Truncated payload -> Truncated
+        {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            let mut hdr = [0u8; 5];
+            hdr[0] = TAG_VAL_GRAD;
+            hdr[1..5].copy_from_slice(&(24u32).to_le_bytes());
+            b.write_all(&hdr).unwrap();
+            b.write_all(&[0u8; 7]).unwrap();
+            drop(b);
+            let mut conn = BrokerConn::new(a);
+            assert!(matches!(
+                conn.recv_frame_into_scratch(),
+                Err(WireError::Truncated(_))
+            ));
+        }
+
+        // 4. Oversized frame length -> FrameTooLarge
+        {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            let mut hdr = [0u8; 5];
+            hdr[0] = TAG_VAL_GRAD;
+            hdr[1..5].copy_from_slice(&((MAX_CONTROL_FRAME_BYTES as u32) + 1).to_le_bytes());
+            b.write_all(&hdr).unwrap();
+            drop(b);
+            let mut conn = BrokerConn::new(a);
+            assert!(matches!(
+                conn.recv_frame_into_scratch(),
+                Err(WireError::FrameTooLarge(_))
+            ));
+        }
+
+        // 5. Partial 1-byte short reads + TAG_ERR_BUDGET error classification
+        {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            let peer = thread::spawn(move || {
+                let (tag, payload) = recv_frame(&mut b).unwrap();
+                assert_eq!(tag, TAG_OP_GRAD);
+                assert_eq!(payload.len(), 16);
+                let mut frame = Vec::new();
+                frame.push(TAG_ERR_BUDGET);
+                frame.extend_from_slice(&(6u32).to_le_bytes());
+                frame.extend_from_slice(b"budget");
+                for &byte in &frame {
+                    b.write_all(&[byte]).unwrap();
+                    thread::yield_now();
+                }
+            });
+            let mut conn = BrokerConn::new(a);
+            let err = conn
+                .exchange_f64_raw(TAG_OP_GRAD, TAG_VAL_GRAD, &[1.0, 2.0], 3)
+                .unwrap_err();
+            assert_eq!(err.0, TAG_ERR_BUDGET);
+            assert!(err.1.contains("budget"));
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn broker_oracle_eval_grad_batch_and_empty_batch() {
+        let (worker_sock, mut mock_sock) = UnixStream::pair().unwrap();
+        let oracle = BrokerOracle::new(2, false, worker_sock);
+
+        // Empty batch must return immediately without touching socket
+        oracle.eval_grad_batch(&[], 0, &mut [], &mut []);
+        oracle.eval_density_batch(&[], 0, &mut []);
+
+        let peer = thread::spawn(move || {
+            let (tag, payload) = recv_frame(&mut mock_sock).unwrap();
+            assert_eq!(tag, TAG_OP_GRAD_BATCH);
+            let xs = f64_slice_from_bytes(&payload);
+            assert_eq!(xs.len(), 6); // 3 rows x dim=2
+            let mut reply = Vec::with_capacity(9);
+            for r in 0..3 {
+                let x0 = xs[r * 2];
+                let x1 = xs[r * 2 + 1];
+                reply.push(-0.5 * (x0 * x0 + x1 * x1));
+            }
+            for &x in &xs {
+                reply.push(-x);
+            }
+            send_frame(
+                &mut mock_sock,
+                TAG_VAL_GRAD_BATCH,
+                &bytes_from_f64_slice(&reply),
+            )
+            .unwrap();
+        });
+
+        let xs = [1.0, -2.0, 0.5, 3.0, -1.5, 0.0];
+        let mut lps = [0.0; 3];
+        let mut grads = [0.0; 6];
+        oracle.eval_grad_batch(&xs, 3, &mut lps, &mut grads);
+        peer.join().unwrap();
+
+        assert!((lps[0] - (-2.5)).abs() < 1e-12);
+        assert!((lps[1] - (-4.625)).abs() < 1e-12);
+        assert!((lps[2] - (-1.125)).abs() < 1e-12);
+        for (x, g) in xs.iter().zip(&grads) {
+            assert!((g + x).abs() < 1e-12);
+        }
     }
 }
 #[cfg(unix)]

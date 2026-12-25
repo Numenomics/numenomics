@@ -24,6 +24,91 @@ use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 #[derive(Serialize)]
+struct NutsMetadataJson {
+    provenance: RunProvenance,
+    n_draws: usize,
+    n_chains: usize,
+    n_params: usize,
+    param_names: Vec<String>,
+    means: Vec<f64>,
+    diagnostics: ChainDiagnostics,
+}
+
+/// Typed binary result for NUTS inference in WebAssembly.
+///
+/// Exports raw column-major `[n_draws, n_chains, n_params]` draws directly as an owned JS
+/// `Float64Array` (copied out of WASM linear memory, 100% safe across linear-memory growth)
+/// while serializing only compact summary metadata to JSON.
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct NutsTypedResult {
+    metadata_json: String,
+    n_draws: usize,
+    n_chains: usize,
+    n_params: usize,
+    draws_unconstrained: Vec<f64>,
+}
+
+#[wasm_bindgen]
+impl NutsTypedResult {
+    /// Compact JSON metadata (`provenance`, dimensions, `param_names`, `means`, `diagnostics`).
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn metadata_json(&self) -> String {
+        self.metadata_json.clone()
+    }
+
+    /// Number of post-warmup draws per chain.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn n_draws(&self) -> usize {
+        self.n_draws
+    }
+
+    /// Number of chains.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn n_chains(&self) -> usize {
+        self.n_chains
+    }
+
+    /// Number of parameters.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn n_params(&self) -> usize {
+        self.n_params
+    }
+
+    /// Owned JS `Float64Array` containing column-major `[n_draws, n_chains, n_params]`
+    /// unconstrained draws (memory-safe even across WASM linear-memory growth).
+    #[must_use]
+    pub fn draws_unconstrained(&self) -> Vec<f64> {
+        self.draws_unconstrained.clone()
+    }
+
+    /// Move the unconstrained draws out as an owned JS `Float64Array` without an extra
+    /// Rust-side clone (leaves the internal draw buffer empty).
+    #[must_use]
+    pub fn take_draws_unconstrained(&mut self) -> Vec<f64> {
+        std::mem::take(&mut self.draws_unconstrained)
+    }
+}
+
+impl NutsTypedResult {
+    /// Borrow the raw column-major `[n_draws, n_chains, n_params]` draw slice natively.
+    #[must_use]
+    pub fn draws_unconstrained_slice(&self) -> &[f64] {
+        &self.draws_unconstrained
+    }
+
+    /// Borrow the compact JSON metadata string natively.
+    #[must_use]
+    pub fn metadata_json_str(&self) -> &str {
+        &self.metadata_json
+    }
+}
+
+#[derive(Serialize)]
 struct NutsJsonResponse {
     provenance: RunProvenance,
     n_draws: usize,
@@ -59,6 +144,56 @@ struct CoalescenceJsonResponse {
 }
 
 #[allow(clippy::cast_precision_loss)]
+fn compute_nuts_means(buf: &[f64], n_draws: usize, n_chains: usize, n_params: usize) -> Vec<f64> {
+    let stride = n_draws * n_chains;
+    let total_per_param = stride as f64;
+    let mut means = Vec::with_capacity(n_params);
+    for p in 0..n_params {
+        if stride == 0 {
+            means.push(0.0);
+        } else {
+            let start = p * stride;
+            let slice = &buf[start..start + stride];
+            means.push(slice.iter().sum::<f64>() / total_per_param);
+        }
+    }
+    means
+}
+
+/// Build a binary-backed [`NutsTypedResult`] from an [`InferenceResult`] without JSON-encoding
+/// the raw `draws_unconstrained` buffer.
+///
+/// # Errors
+/// Returns an error string if `res` is not a `ChainDraws` payload or metadata serialization fails.
+pub fn build_nuts_typed_result(res: &InferenceResult) -> Result<NutsTypedResult, String> {
+    let ResultPayload::ChainDraws { data, diagnostics } = res.payload() else {
+        return Err("unexpected payload variant for NUTS".to_owned());
+    };
+    let n_draws = data.n_draws();
+    let n_chains = data.n_chains();
+    let n_params = data.n_params();
+    let buf = data.draws_unconstrained();
+    let means = compute_nuts_means(buf, n_draws, n_chains, n_params);
+
+    let meta = NutsMetadataJson {
+        provenance: res.provenance().clone(),
+        n_draws,
+        n_chains,
+        n_params,
+        param_names: data.param_names().to_vec(),
+        means,
+        diagnostics: diagnostics.clone(),
+    };
+    let metadata_json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+    Ok(NutsTypedResult {
+        metadata_json,
+        n_draws,
+        n_chains,
+        n_params,
+        draws_unconstrained: buf.to_vec(),
+    })
+}
+
 fn serialize_nuts_result(res: &InferenceResult) -> Result<String, String> {
     let ResultPayload::ChainDraws { data, diagnostics } = res.payload() else {
         return Err("unexpected payload variant for NUTS".to_owned());
@@ -67,14 +202,7 @@ fn serialize_nuts_result(res: &InferenceResult) -> Result<String, String> {
     let n_chains = data.n_chains();
     let n_params = data.n_params();
     let buf = data.draws_unconstrained();
-    let total_per_param = (n_draws * n_chains) as f64;
-
-    let mut means = Vec::with_capacity(n_params);
-    for p in 0..n_params {
-        let start = p * n_draws * n_chains;
-        let slice = &buf[start..start + n_draws * n_chains];
-        means.push(slice.iter().sum::<f64>() / total_per_param);
-    }
+    let means = compute_nuts_means(buf, n_draws, n_chains, n_params);
 
     let payload = NutsJsonResponse {
         provenance: res.provenance().clone(),
@@ -156,7 +284,10 @@ fn serialize_coalescence_result(res: &InferenceResult) -> Result<String, String>
     serde_json::to_string(&payload).map_err(|e| e.to_string())
 }
 
-fn run_nuts_for_oracle<'o, O>(oracle: &'o O, plan: &InferencePlan) -> Result<String, String>
+fn execute_nuts_for_oracle<'o, O>(
+    oracle: &'o O,
+    plan: &InferencePlan,
+) -> Result<InferenceResult, String>
 where
     O: DensityOracle,
     O::Evaluator<'o>: GradEvaluator,
@@ -164,8 +295,51 @@ where
     let prepared = plan
         .prepare(oracle, &ExecutionDevice::wasm())
         .map_err(|e| e.to_string())?;
-    let res = run_nuts_local(prepared).map_err(|e: OracleError| e.to_string())?;
-    serialize_nuts_result(&res)
+    run_nuts_local(prepared).map_err(|e: OracleError| e.to_string())
+}
+
+fn execute_nuts_golden(
+    target_name: &str,
+    dim: usize,
+    n_chains: usize,
+    n_warmup: usize,
+    n_draws: usize,
+    seed: u64,
+) -> Result<InferenceResult, String> {
+    if dim == 0 {
+        return Err("dim must be >= 1".to_owned());
+    }
+    let plan = InferencePlan::nuts(n_chains, n_warmup, n_draws, seed);
+    match target_name {
+        "standard_normal" => {
+            let target = StandardNormal::new(dim);
+            execute_nuts_for_oracle(&target, &plan)
+        }
+        "correlated_gaussian" => {
+            if dim != 2 {
+                return Err("correlated_gaussian demo requires dim == 2".to_owned());
+            }
+            let target =
+                CorrelatedGaussian::bivariate([0.0, 0.0], 0.7).map_err(|e| e.to_string())?;
+            execute_nuts_for_oracle(&target, &plan)
+        }
+        "student_t" => {
+            let target = StudentT::new(dim, 6.0).map_err(|e| e.to_string())?;
+            execute_nuts_for_oracle(&target, &plan)
+        }
+        "rosenbrock" => {
+            if dim != 2 {
+                return Err("rosenbrock demo requires dim == 2".to_owned());
+            }
+            let target = Rosenbrock2D::default();
+            execute_nuts_for_oracle(&target, &plan)
+        }
+        "neals_funnel" => {
+            let target = NealsFunnel::new(dim).map_err(|e| e.to_string())?;
+            execute_nuts_for_oracle(&target, &plan)
+        }
+        other => Err(format!("unknown target '{other}'")),
+    }
 }
 
 /// Pure-Rust core for [`validate_and_run_nuts`], testable natively without a JS runtime.
@@ -181,40 +355,28 @@ pub fn validate_and_run_nuts_json(
     n_draws: usize,
     seed: u64,
 ) -> Result<String, String> {
-    if dim == 0 {
-        return Err("dim must be >= 1".to_owned());
-    }
-    let plan = InferencePlan::nuts(n_chains, n_warmup, n_draws, seed);
-    match target_name {
-        "standard_normal" => {
-            let target = StandardNormal::new(dim);
-            run_nuts_for_oracle(&target, &plan)
-        }
-        "correlated_gaussian" => {
-            if dim != 2 {
-                return Err("correlated_gaussian demo requires dim == 2".to_owned());
-            }
-            let target =
-                CorrelatedGaussian::bivariate([0.0, 0.0], 0.7).map_err(|e| e.to_string())?;
-            run_nuts_for_oracle(&target, &plan)
-        }
-        "student_t" => {
-            let target = StudentT::new(dim, 6.0).map_err(|e| e.to_string())?;
-            run_nuts_for_oracle(&target, &plan)
-        }
-        "rosenbrock" => {
-            if dim != 2 {
-                return Err("rosenbrock demo requires dim == 2".to_owned());
-            }
-            let target = Rosenbrock2D::default();
-            run_nuts_for_oracle(&target, &plan)
-        }
-        "neals_funnel" => {
-            let target = NealsFunnel::new(dim).map_err(|e| e.to_string())?;
-            run_nuts_for_oracle(&target, &plan)
-        }
-        other => Err(format!("unknown target '{other}'")),
-    }
+    let res = execute_nuts_golden(target_name, dim, n_chains, n_warmup, n_draws, seed)?;
+    serialize_nuts_result(&res)
+}
+
+/// Pure-Rust core for [`run_nuts_golden_typed`], testable natively without a JS runtime.
+///
+/// Returns a [`NutsTypedResult`] carrying raw binary `f64` draws and compact JSON metadata,
+/// avoiding multi-MB JSON serialization of draw arrays.
+///
+/// # Errors
+/// Returns a human-readable error string on unknown target, invalid dimension,
+/// `PlanValidationError`, or `OracleError`.
+pub fn validate_and_run_nuts_typed(
+    target_name: &str,
+    dim: usize,
+    n_chains: usize,
+    n_warmup: usize,
+    n_draws: usize,
+    seed: u64,
+) -> Result<NutsTypedResult, String> {
+    let res = execute_nuts_golden(target_name, dim, n_chains, n_warmup, n_draws, seed)?;
+    build_nuts_typed_result(&res)
 }
 
 /// Pure-Rust core for [`run_importance_demo`], testable natively without a JS runtime.
@@ -368,6 +530,25 @@ pub fn validate_and_run_nuts(
     seed: u64,
 ) -> Result<String, JsValue> {
     validate_and_run_nuts_json(target_name, dim, n_chains, n_warmup, n_draws, seed)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Validate a NUTS plan through `numenomics-core::InferencePlan::prepare` on `ExecutionDevice::wasm()`
+/// and run Multinomial NUTS, returning a [`NutsTypedResult`] with binary `Float64Array` draws
+/// and compact metadata JSON.
+///
+/// # Errors
+/// Returns a `JsValue` error string if plan validation or execution fails.
+#[wasm_bindgen]
+pub fn run_nuts_golden_typed(
+    target_name: &str,
+    dim: usize,
+    n_chains: usize,
+    n_warmup: usize,
+    n_draws: usize,
+    seed: u64,
+) -> Result<NutsTypedResult, JsValue> {
+    validate_and_run_nuts_typed(target_name, dim, n_chains, n_warmup, n_draws, seed)
         .map_err(|e| JsValue::from_str(&e))
 }
 
@@ -531,5 +712,132 @@ mod tests {
         .unwrap();
         let err = serialize_weighted_result(&res).unwrap_err();
         assert!(err.contains("zero mass"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn wasm_nuts_typed_parity_with_json_single_and_multichain() {
+        for (dim, n_chains, n_warmup, n_draws, seed) in [
+            (1, 1, 10, 1, 101),
+            (3, 4, 30, 50, 4242),
+            (2, 2, 20, 40, 777),
+        ] {
+            let json_str = validate_and_run_nuts_json(
+                "standard_normal",
+                dim,
+                n_chains,
+                n_warmup,
+                n_draws,
+                seed,
+            )
+            .unwrap();
+            let mut typed = validate_and_run_nuts_typed(
+                "standard_normal",
+                dim,
+                n_chains,
+                n_warmup,
+                n_draws,
+                seed,
+            )
+            .unwrap();
+
+            assert_eq!(typed.n_draws(), n_draws);
+            assert_eq!(typed.n_chains(), n_chains);
+            assert_eq!(typed.n_params(), dim);
+            assert_eq!(
+                typed.draws_unconstrained_slice().len(),
+                n_draws * n_chains * dim
+            );
+
+            let json_v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+            let meta_v: serde_json::Value =
+                serde_json::from_str(typed.metadata_json_str()).unwrap();
+            assert_eq!(meta_v["provenance"], json_v["provenance"]);
+            assert_eq!(meta_v["n_draws"], json_v["n_draws"]);
+            assert_eq!(meta_v["n_chains"], json_v["n_chains"]);
+            assert_eq!(meta_v["n_params"], json_v["n_params"]);
+            assert_eq!(meta_v["param_names"], json_v["param_names"]);
+            assert_eq!(meta_v["means"], json_v["means"]);
+            assert_eq!(meta_v["diagnostics"], json_v["diagnostics"]);
+            assert!(meta_v.get("draws_unconstrained").is_none());
+
+            let json_draws: Vec<f64> = json_v["draws_unconstrained"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_f64().unwrap())
+                .collect();
+            assert_eq!(json_draws.len(), typed.draws_unconstrained_slice().len());
+            for (a, b) in json_draws.iter().zip(typed.draws_unconstrained_slice()) {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "bit mismatch between JSON and typed draws"
+                );
+            }
+
+            let cloned = typed.draws_unconstrained();
+            assert_eq!(cloned, json_draws);
+            let moved = typed.take_draws_unconstrained();
+            assert_eq!(moved, json_draws);
+            assert_eq!(typed.draws_unconstrained_slice().len(), 0);
+        }
+    }
+
+    #[test]
+    fn wasm_nuts_typed_handles_empty_draws_and_errors() {
+        use numenomics_core::cert::GuaranteeLevel;
+        use numenomics_core::result::ChainDrawsArchive;
+        use numenomics_core::rng::RNG_SPEC_ID;
+        use std::sync::Arc;
+
+        // Error paths
+        assert!(validate_and_run_nuts_typed("standard_normal", 0, 1, 5, 5, 1).is_err());
+        assert!(validate_and_run_nuts_typed("no_such_target", 2, 1, 5, 5, 1).is_err());
+
+        // Synthetic empty draws (0 draws, 1 chain, 2 params)
+        let prov = RunProvenance {
+            method_name: "NUTS".to_owned(),
+            oracle_name: "Empty".to_owned(),
+            device_profile: DeviceProfile::Wasm,
+            execution_precision: ExecutionPrecision::Fp64,
+            rng_spec: RNG_SPEC_ID.to_owned(),
+            root_seed: 1,
+            gil_bound: false,
+            notes: vec![],
+        };
+        let archive = ChainDrawsArchive::new(
+            0,
+            1,
+            2,
+            vec!["x[0]".to_owned(), "x[1]".to_owned()],
+            Arc::from([]),
+            None,
+        )
+        .unwrap();
+        let diag = ChainDiagnostics {
+            split_rank_rhat: vec![],
+            rhat_status: vec![],
+            ess_bulk: vec![],
+            ess_tail: vec![],
+            mcse: vec![],
+            e_bfmi: vec![],
+            n_divergent: 0,
+        };
+        let res = InferenceResult::new(
+            prov,
+            GuaranteeLevel::Empirical,
+            ResultPayload::ChainDraws {
+                data: archive,
+                diagnostics: diag,
+            },
+        )
+        .unwrap();
+        let typed = build_nuts_typed_result(&res).unwrap();
+        let json = serialize_nuts_result(&res).unwrap();
+        assert_eq!(typed.n_draws(), 0);
+        assert_eq!(typed.draws_unconstrained_slice().len(), 0);
+        let meta_v: serde_json::Value = serde_json::from_str(typed.metadata_json_str()).unwrap();
+        let json_v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(meta_v["means"], json_v["means"]);
     }
 }

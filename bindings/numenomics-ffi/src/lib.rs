@@ -903,21 +903,24 @@ pub struct NumenomicsResult {
 /// Callback signature used by [`NumenomicsBufferView`] to release its owned `Arc<[f64]>` clone.
 pub type BufferViewReleaseFn = unsafe extern "C" fn(owner: *mut c_void);
 
-/// Read-only zero-copy 3D column-major `[n_draws, n_chains, n_params]` draw view.
+/// Read-only zero-copy 3D strided `[n_draws, n_chains, n_params]` draw view.
 ///
 /// Backed by a dedicated per-view `Arc<[f64]>` clone so the view safely outlives
 /// [`numenomics_result_free`] and frees the underlying buffer exactly once when the
 /// last view is released via [`numenomics_buffer_view_release`].
 ///
-/// Consumers MUST treat `ptr` as strictly **read-only**.
+/// Consumers MUST honour `strides` when indexing element `(draw, chain, param)` at
+/// `ptr[draw * strides[0] + chain * strides[1] + param * strides[2]]` and MUST treat
+/// `ptr` as strictly **read-only**.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct NumenomicsBufferView {
-    /// Read-only pointer to contiguous `f64` elements.
+    /// Read-only pointer to `f64` elements.
     pub ptr: *const f64,
     /// Dimensions `[n_draws, n_chains, n_params]`.
     pub shape: [usize; 3],
-    /// Element strides `[1, n_draws, n_draws * n_chains]` (column-major).
+    /// Element strides `[s0, s1, s2]`: `[1, n_draws, n_draws * n_chains]` for column-major
+    /// `ChainDraws`, or `[n_params, n_params, 1]` for row-major `WeightedParticles`.
     pub strides: [usize; 3],
     /// Opaque owned `Arc<[f64]>` handle released by `release`.
     pub owner: *mut c_void,
@@ -972,6 +975,7 @@ pub unsafe extern "C" fn numenomics_result_draws_strong_count(
             let arc = data.draws_unconstrained_arc();
             Arc::strong_count(&arc).saturating_sub(1)
         }
+        ResultPayload::WeightedParticles { data, .. } => Arc::strong_count(&data.particles),
         _ => 0,
     }
 }
@@ -2869,8 +2873,13 @@ pub unsafe extern "C" fn numenomics_result_free(result: *mut NumenomicsResult) {
     }
 }
 
-/// Export a read-only zero-copy [`NumenomicsBufferView`] of a `ChainDraws` result's
-/// column-major `[n_draws, n_chains, n_params]` unconstrained draws buffer.
+/// Export a read-only zero-copy [`NumenomicsBufferView`] of a `ChainDraws` or
+/// `WeightedParticles` result's `[n_draws, n_chains, n_params]` draws buffer.
+///
+/// - For `ChainDraws`, `shape = [n_draws, n_chains, n_params]` with column-major
+///   `strides = [1, n_draws, n_draws * n_chains]`.
+/// - For `WeightedParticles`, `shape = [n_particles, 1, n_params]` with row-major
+///   `strides = [n_params, n_params, 1]` directly over the underlying `Arc<[f64]>` (O(1), zero-copy).
 ///
 /// Each call clones the backing `Arc<[f64]>` so the view safely outlives [`numenomics_result_free`].
 ///
@@ -2911,16 +2920,11 @@ pub unsafe extern "C" fn numenomics_result_draws_view(
             ResultPayload::WeightedParticles { data, .. } => {
                 let n_particles = data.n_particles;
                 let n_params = data.n_params;
-                // Transpose row-major [n_particles, n_params] to column-major [n_particles, 1, n_params].
-                let mut col_major = vec![0.0_f64; n_particles * n_params];
-                for i in 0..n_particles {
-                    for p in 0..n_params {
-                        col_major[i + p * n_particles] = data.particles[i * n_params + p];
-                    }
-                }
+                // O(1) zero-copy strided view over row-major [n_particles, n_params] particles:
+                // element (i, 0, p) lies at offset `i * n_params + 0 * n_params + p * 1`.
                 let shape = [n_particles, 1, n_params];
-                let strides = [1, n_particles, n_particles];
-                let view = buffer_view_from_arc(Arc::from(col_major), shape, strides);
+                let strides = [n_params, n_params, 1];
+                let view = buffer_view_from_arc(Arc::clone(&data.particles), shape, strides);
                 // SAFETY: `out_view` is non-null and writable.
                 unsafe {
                     *out_view = view;

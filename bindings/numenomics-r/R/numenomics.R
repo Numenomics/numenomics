@@ -103,19 +103,21 @@
   if (length(names) == 0L) {
     return(character(0))
   }
-  vapply(names, function(nm) {
-    if (grepl("\\[", nm, perl = TRUE)) {
-      return(nm)
+  out <- as.character(names)
+  no_bracket <- !grepl("[", out, fixed = TRUE)
+  if (any(no_bracket)) {
+    nb_idx <- which(no_bracket)
+    nb_vals <- out[nb_idx]
+    matched <- grepl("^[^.]+\\.[0-9]+(?:\\.[0-9]+)*$", nb_vals, perl = TRUE)
+    if (any(matched)) {
+      x <- nb_vals[matched]
+      dot_pos <- regexpr(".", x, fixed = TRUE)
+      base <- substr(x, 1L, dot_pos - 1L)
+      idx <- chartr(".", ",", substr(x, dot_pos + 1L, nchar(x)))
+      out[nb_idx[matched]] <- paste0(base, "[", idx, "]")
     }
-    m <- regexec("^([^.]+)\\.([0-9]+(?:\\.[0-9]+)*)$", nm, perl = TRUE)
-    parts <- regmatches(nm, m)[[1L]]
-    if (length(parts) == 3L) {
-      idx <- gsub("\\.", ",", parts[3L], fixed = FALSE)
-      paste0(parts[2L], "[", idx, "]")
-    } else {
-      nm
-    }
-  }, character(1), USE.NAMES = FALSE)
+  }
+  out
 }
 
 #' Sample a Built-in Golden Target with Numenomics NUTS

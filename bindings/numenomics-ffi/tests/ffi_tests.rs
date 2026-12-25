@@ -3248,3 +3248,173 @@ fn prism_ffi_dense_sets_log_prob_and_json_roundtrip() {
         numenomics_error_free(set_err);
     }
 }
+
+#[test]
+fn weighted_particles_strided_zero_copy_edge_cases() {
+    use numenomics_ffi::buffer_view_from_arc;
+    use std::sync::Arc;
+
+    // 1. Empty buffer edge case (n_particles = 0)
+    let empty_arc: Arc<[f64]> = Arc::from([]);
+    let mut empty_view = buffer_view_from_arc(Arc::clone(&empty_arc), [0, 1, 3], [3, 3, 1]);
+    assert_eq!(empty_view.shape, [0, 1, 3]);
+    assert_eq!(empty_view.strides, [3, 3, 1]);
+    assert_eq!(Arc::strong_count(&empty_arc), 2);
+    // SAFETY: `empty_view` was created by `buffer_view_from_arc`.
+    unsafe {
+        numenomics_buffer_view_release(&raw mut empty_view);
+        // Double release must be a safe no-op.
+        numenomics_buffer_view_release(&raw mut empty_view);
+    }
+    assert_eq!(Arc::strong_count(&empty_arc), 1);
+
+    // 2. Single-parameter (`n_params = 1`) strided view check
+    let mut ctx1 = ForeignGaussianCtx::new([0.0, 0.0]);
+    let mut vt1 = make_valid_vtable(&mut ctx1, NUMENOMICS_AFFINITY_CALLER_THREAD_ONLY);
+    vt1.dim = 1;
+    let mut oracle1: *mut NumenomicsOracle = ptr::null_mut();
+    let mut err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid 1D oracle registration pointers.
+    let reg_rc =
+        unsafe { numenomics_oracle_register(&raw const vt1, &raw mut oracle1, &raw mut err) };
+    assert_eq!(reg_rc, NUMENOMICS_OK);
+    let mut res1: *mut NumenomicsResult = ptr::null_mut();
+    // SAFETY: Valid 1D importance sampling call.
+    let run_rc = unsafe { numenomics_run_importance(oracle1, 10, 7, &raw mut res1, &raw mut err) };
+    assert_eq!(run_rc, NUMENOMICS_OK);
+    let mut v1d = NumenomicsBufferView {
+        ptr: ptr::null(),
+        shape: [0; 3],
+        strides: [0; 3],
+        owner: ptr::null_mut(),
+        release: None,
+    };
+    // SAFETY: Valid result and view pointer.
+    let view_rc = unsafe { numenomics_result_draws_view(res1, &raw mut v1d, &raw mut err) };
+    assert_eq!(view_rc, NUMENOMICS_OK);
+    assert_eq!(v1d.shape, [10, 1, 1]);
+    assert_eq!(v1d.strides, [1, 1, 1]);
+    // SAFETY: Cleanup handles.
+    unsafe {
+        numenomics_buffer_view_release(&raw mut v1d);
+        numenomics_result_free(res1);
+        assert_eq!(numenomics_oracle_free(oracle1, &raw mut err), NUMENOMICS_OK);
+    }
+}
+
+#[test]
+fn weighted_particles_strided_zero_copy_view_and_refcount_safety() {
+    use numenomics_ffi::numenomics_result_weights_view;
+
+    let mut ctx = ForeignGaussianCtx::new([1.25, -0.75]);
+    let vtable = make_valid_vtable(&mut ctx, NUMENOMICS_AFFINITY_CALLER_THREAD_ONLY);
+    let mut oracle: *mut NumenomicsOracle = ptr::null_mut();
+    let mut err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid registration pointers.
+    let reg_status =
+        unsafe { numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut err) };
+    assert_eq!(reg_status, NUMENOMICS_OK);
+
+    for n_particles in [1usize, 300usize] {
+        let mut is_res: *mut NumenomicsResult = ptr::null_mut();
+        // SAFETY: Valid importance call.
+        let status = unsafe {
+            numenomics_run_importance(oracle, n_particles, 123, &raw mut is_res, &raw mut err)
+        };
+        assert_eq!(status, NUMENOMICS_OK);
+        // SAFETY: `is_res` is a valid WeightedParticles handle.
+        assert_eq!(unsafe { numenomics_result_draws_strong_count(is_res) }, 1);
+
+        let zero_view = || NumenomicsBufferView {
+            ptr: ptr::null(),
+            shape: [0; 3],
+            strides: [0; 3],
+            owner: ptr::null_mut(),
+            release: None,
+        };
+        let (mut v1, mut v2, mut wv) = (zero_view(), zero_view(), zero_view());
+
+        // SAFETY: Export first zero-copy strided view.
+        let rc1 = unsafe { numenomics_result_draws_view(is_res, &raw mut v1, &raw mut err) };
+        assert_eq!(rc1, NUMENOMICS_OK);
+        // SAFETY: `is_res` is valid.
+        assert_eq!(unsafe { numenomics_result_draws_strong_count(is_res) }, 2);
+
+        // SAFETY: Export second view sharing the exact same backing pointer.
+        let rc2 = unsafe { numenomics_result_draws_view(is_res, &raw mut v2, &raw mut err) };
+        assert_eq!(rc2, NUMENOMICS_OK);
+        // SAFETY: `is_res` is valid.
+        assert_eq!(unsafe { numenomics_result_draws_strong_count(is_res) }, 3);
+        assert_eq!(
+            v1.ptr, v2.ptr,
+            "WeightedParticles draws_view must be zero-copy"
+        );
+        assert_eq!(v1.shape, [n_particles, 1, 2]);
+        assert_eq!(v1.strides, [2, 2, 1]);
+        assert_eq!(v2.strides, [2, 2, 1]);
+
+        // SAFETY: Export weights view.
+        let rcw = unsafe { numenomics_result_weights_view(is_res, &raw mut wv, &raw mut err) };
+        assert_eq!(rcw, NUMENOMICS_OK);
+        assert_eq!(wv.shape, [n_particles, 1, 1]);
+
+        // Snapshot strided values before freeing result handle.
+        let mut expected = Vec::with_capacity(n_particles * 2);
+        for i in 0..n_particles {
+            for p in 0..2 {
+                let off = i * v1.strides[0] + p * v1.strides[2];
+                // SAFETY: `off < n_particles * 2` is within the live view buffer.
+                let val = unsafe { *v1.ptr.add(off) };
+                assert!(val.is_finite());
+                expected.push(val);
+            }
+        }
+
+        // SAFETY: Free result handle while both views remain live via independent Arc clones.
+        unsafe { numenomics_result_free(is_res) };
+
+        let mut max_lw = f64::NEG_INFINITY;
+        for i in 0..n_particles {
+            // SAFETY: `i < n_particles` within live weights view.
+            let lw = unsafe { *wv.ptr.add(i * wv.strides[0]) };
+            if lw > max_lw {
+                max_lw = lw;
+            }
+        }
+        let (mut sum_w, mut means) = (0.0, [0.0; 2]);
+        for i in 0..n_particles {
+            // SAFETY: `i < n_particles` within live weights view.
+            let lw = unsafe { *wv.ptr.add(i * wv.strides[0]) };
+            let w = (lw - max_lw).exp();
+            sum_w += w;
+            for p in 0..2 {
+                let off = i * v2.strides[0] + p * v2.strides[2];
+                // SAFETY: `v1` and `v2` are both still live.
+                let (val1, val2) = unsafe { (*v1.ptr.add(off), *v2.ptr.add(off)) };
+                assert_eq!(val1.to_bits(), expected[i * 2 + p].to_bits());
+                assert_eq!(val2.to_bits(), expected[i * 2 + p].to_bits());
+                means[p] += w * val2;
+            }
+        }
+        if n_particles == 300 {
+            assert!((means[0] / sum_w - 1.25).abs() < 0.6);
+            assert!((means[1] / sum_w - (-0.75)).abs() < 0.6);
+        }
+
+        // SAFETY: Release v1, verify v2 still reads cleanly, then release v2 and wv.
+        unsafe {
+            numenomics_buffer_view_release(&raw mut v1);
+            let last_off = (n_particles - 1) * v2.strides[0] + v2.strides[2];
+            assert_eq!(
+                (*v2.ptr.add(last_off)).to_bits(),
+                expected[(n_particles - 1) * 2 + 1].to_bits()
+            );
+            numenomics_buffer_view_release(&raw mut v2);
+            numenomics_buffer_view_release(&raw mut wv);
+        }
+    }
+
+    // SAFETY: Free oracle handle.
+    let free_rc = unsafe { numenomics_oracle_free(oracle, &raw mut err) };
+    assert_eq!(free_rc, NUMENOMICS_OK);
+}
