@@ -1,5 +1,7 @@
 //! [`FunnelMap`] against the edge-by-edge reference in `model_graph.rs`.
 
+#![allow(clippy::cast_precision_loss)]
+
 use numenomics_ir::graph::Expr;
 use numenomics_ir::{
     CompiledScalarExpr, FunnelMap, FunnelMapScratch, StructuralFunnelEdge, TapeScratch,
