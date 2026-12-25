@@ -25,11 +25,47 @@
 //! slice, and constructs a smooth, bounded, exact conditional Gaussian transport `T(t, z)` with
 //! closed-form inverse, log-determinant, and VJP pullback.
 
+use std::cell::RefCell;
 use std::f64::consts::LN_2;
 
+use faer::{Accum, MatMut, MatRef, Par};
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::simd;
 
 use crate::linalg;
+
+const COND_GAUSS_STACK_CAP: usize = 64;
+/// Threshold `|s|` above which [`CondGaussianTransport`] uses the log-domain `log_add_exp`
+/// branch instead of the direct `exp(s)` fast path (always above `COND_GAUSS_MAX_EXPONENT ≈ 18.02`).
+const COND_GAUSS_LOG_DOMAIN_THRESHOLD: f64 = 20.0;
+
+thread_local! {
+    static COND_GAUSS_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn with_cond_gauss_scratch<R>(n: usize, f: impl FnOnce(&mut [f64]) -> R) -> R {
+    if n <= COND_GAUSS_STACK_CAP {
+        let mut buf = [0.0_f64; COND_GAUSS_STACK_CAP];
+        f(&mut buf[..n])
+    } else {
+        let mut buf = COND_GAUSS_SCRATCH.with(|cell| {
+            let mut b = cell.borrow_mut();
+            std::mem::take(&mut *b)
+        });
+        if buf.len() < n {
+            buf.resize(n, 0.0);
+        }
+        let out = f(&mut buf[..n]);
+        COND_GAUSS_SCRATCH.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if buf.capacity() >= slot.capacity() {
+                *slot = buf;
+            }
+        });
+        out
+    }
+}
 
 /// Maximum magnitude of `|2 k t_tilde|` in the bounded log-domain extension (`2^26` ratio).
 pub const COND_GAUSS_MAX_EXPONENT: f64 = 26.0 * LN_2;
@@ -153,6 +189,12 @@ pub struct CondGaussianTransport {
     q: Vec<f64>,
     /// `V = L_0^{-T} Q` (`m x m`, row-major) so `V^T P(0) V = I` and `V^T B V = diag(lambdas)`.
     v_mat: Vec<f64>,
+    /// Precomputed fused basis `W = U V` (`d x m`, row-major) for SIMD `forward_into`.
+    w_mat: Vec<f64>,
+    /// Precomputed fused transpose `W^T = V^T U^T` (`m x d`, row-major) for SIMD `pullback_grad_into`.
+    w_mat_t: Vec<f64>,
+    /// Precomputed inverse basis `W_inv = Q^T L_0^T U^T` (`m x d`, row-major) for SIMD `inverse_into`.
+    w_inv_mat: Vec<f64>,
     /// Clamped generalized eigenvalues `lambda_j in [0, 1]`.
     lambdas: Vec<f64>,
     /// Precomputed `ln(1 - lambda_j)` (`NEG_INFINITY` when `lambda_j == 1`).
@@ -847,6 +889,43 @@ impl CondGaussianTransport {
         let h_tilde_2 = mat_t_mul(&v_mat, m, m, &h2);
         let h_tilde_3 = mat_t_mul(&v_mat, m, m, &h3);
 
+        // Precompute fused forward/pullback/inverse bases via faer `Par::Seq` GEMM
+        // (`FusedBasisPullback.lean`: `W = U V`, `W^T = V^T U^T`, `W_inv = Q^T L_0^T U^T`).
+        let mut w_mat = vec![0.0_f64; d * m];
+        faer::linalg::matmul::matmul(
+            MatMut::from_row_major_slice_mut(&mut w_mat, d, m),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&comp, d, m),
+            MatRef::from_row_major_slice(&v_mat, m, m),
+            1.0,
+            Par::Seq,
+        );
+        let mut w_mat_t = vec![0.0_f64; m * d];
+        for i in 0..d {
+            let src = &w_mat[i * m..(i + 1) * m];
+            for j in 0..m {
+                w_mat_t[j * d + i] = src[j];
+            }
+        }
+        let mut qt_l0t = vec![0.0_f64; m * m];
+        faer::linalg::matmul::matmul(
+            MatMut::from_row_major_slice_mut(&mut qt_l0t, m, m),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&q, m, m).transpose(),
+            MatRef::from_row_major_slice(&l0, m, m).transpose(),
+            1.0,
+            Par::Seq,
+        );
+        let mut w_inv_mat = vec![0.0_f64; m * d];
+        faer::linalg::matmul::matmul(
+            MatMut::from_row_major_slice_mut(&mut w_inv_mat, m, d),
+            Accum::Replace,
+            MatRef::from_row_major_slice(&qt_l0t, m, m),
+            MatRef::from_row_major_slice(&comp, d, m).transpose(),
+            1.0,
+            Par::Seq,
+        );
+
         let bound_t = COND_GAUSS_MAX_EXPONENT / (2.0 * k_rate);
         if !bound_t.is_finite() || bound_t <= 0.0 {
             reject(&mut diag, "non-finite smooth bound B_t");
@@ -862,6 +941,9 @@ impl CondGaussianTransport {
             l0,
             q,
             v_mat,
+            w_mat,
+            w_mat_t,
+            w_inv_mat,
             lambdas,
             log_one_minus_lambda,
             log_lambda,
@@ -1059,13 +1141,17 @@ impl CondGaussianTransport {
         (self.bound_t * th, 1.0 - th * th)
     }
 
-    /// Stable evaluation of `p_j(t)`, `log p_j(t)`, `m_j(t)`, and exact derivatives w.r.t. `t`.
+    /// Log-domain evaluation of `p_j(t)`, `log p_j(t)`, `m_j(t)`, and exact derivatives w.r.t. `t`.
+    /// Safe for arbitrary `|s|` (including `|s| > 20`).
     #[inline]
-    fn slice_scalar(&self, j: usize, t: f64) -> SliceScalar {
-        let (tt, dtt) = self.smooth_t(t);
-        let s = -2.0 * self.rate_k * tt;
-        let ds_dt = -2.0 * self.rate_k * dtt;
-
+    fn slice_scalar_log_domain(
+        &self,
+        j: usize,
+        tt: f64,
+        dtt: f64,
+        s: f64,
+        ds_dt: f64,
+    ) -> SliceScalar {
         let u_j = self.h_tilde_0[j] + tt * self.h_tilde_1[j];
         let v_j = self.h_tilde_2[j] + tt * self.h_tilde_3[j];
         let du_dt = self.h_tilde_1[j] * dtt;
@@ -1101,20 +1187,77 @@ impl CondGaussianTransport {
         }
     }
 
-    /// Compute `(t, w)` where `t = a^T (x - x0)` and `w = V^{-1} U^T (x - x0) = Q^T L_0^T U^T (x - x0)`.
+    /// Stable evaluation of `p_j`, `log p_j`, `m_j`, and exact derivatives at arbitrary
+    /// `(tt, dtt, s, ds_dt)`. Uses direct algebra for `|s| <= 20` and falls back to the
+    /// overflow-free log-domain `log_add_exp` branch for `|s| > 20`.
+    #[inline]
+    fn slice_scalar_with_s(&self, j: usize, tt: f64, dtt: f64, s: f64, ds_dt: f64) -> SliceScalar {
+        if s.abs() > COND_GAUSS_LOG_DOMAIN_THRESHOLD {
+            return self.slice_scalar_log_domain(j, tt, dtt, s, ds_dt);
+        }
+        let exp_s = s.exp();
+        let u_j = self.h_tilde_0[j] + tt * self.h_tilde_1[j];
+        let v_j = self.h_tilde_2[j] + tt * self.h_tilde_3[j];
+        let du_dt = self.h_tilde_1[j] * dtt;
+        let dv_dt = self.h_tilde_3[j] * dtt;
+        let lam = self.lambdas[j];
+        let (log_p, inv_p, inv_sqrt_p, sqrt_p, exp_s_over_p, w, one_minus_w) = if lam <= 0.0 {
+            (0.0, 1.0, 1.0, 1.0, exp_s, 0.0, 1.0)
+        } else if lam >= 1.0 {
+            let inv_p = 1.0 / exp_s;
+            let inv_sqrt_p = inv_p.sqrt();
+            (s, inv_p, inv_sqrt_p, exp_s.sqrt(), 1.0, 1.0, 0.0)
+        } else {
+            let one_minus_lam = 1.0 - lam;
+            let p = one_minus_lam + lam * exp_s;
+            let inv_p = 1.0 / p;
+            let exp_s_over_p = exp_s * inv_p;
+            (
+                p.ln(),
+                inv_p,
+                inv_p.sqrt(),
+                p.sqrt(),
+                exp_s_over_p,
+                lam * exp_s_over_p,
+                one_minus_lam * inv_p,
+            )
+        };
+        let dlog_p_dt = w * ds_dt;
+        let m = (u_j + v_j * exp_s) * inv_p;
+        let dm_dt =
+            (du_dt - u_j * dlog_p_dt) * inv_p + (dv_dt + v_j * one_minus_w * ds_dt) * exp_s_over_p;
+        SliceScalar {
+            log_p,
+            dlog_p_dt,
+            m,
+            dm_dt,
+            inv_sqrt_p,
+            sqrt_p,
+        }
+    }
+
+    /// Stable evaluation of `p_j(t)`, `log p_j(t)`, `m_j(t)`, and exact derivatives w.r.t. `t`.
+    #[inline]
+    fn slice_scalar(&self, j: usize, t: f64) -> SliceScalar {
+        let (tt, dtt) = self.smooth_t(t);
+        let s = -2.0 * self.rate_k * tt;
+        let ds_dt = -2.0 * self.rate_k * dtt;
+        self.slice_scalar_with_s(j, tt, dtt, s, ds_dt)
+    }
+
+    /// Compute `(t, w)` where `t = a^T (x - x0)` and `w = W_inv (x - x0) = Q^T L_0^T U^T (x - x0)`.
     fn to_driver_and_w(&self, x: &[f64]) -> (f64, Vec<f64>) {
         let d = self.dim;
         let m = d - 1;
-        let mut dx = vec![0.0_f64; d];
-        for i in 0..d {
-            dx[i] = x[i] - self.x0[i];
-        }
-        let t = dot(&self.driver, &dx);
-        let y_perp = comp_transpose_mul(&self.complement, d, m, &dx);
-        // L_0^T y_perp
-        let l0t_y = linalg::mul_lower_t(&self.l0, m, &y_perp);
-        // Q^T (L_0^T y_perp)
-        let w = mat_t_mul(&self.q, m, m, &l0t_y);
+        let mut w = vec![0.0_f64; m];
+        let t = with_cond_gauss_scratch(d, |dx| {
+            for i in 0..d {
+                dx[i] = x[i] - self.x0[i];
+            }
+            let t = dot(&self.driver, dx);
+            simd::gemv_row_major(&self.w_inv_mat, m, d, dx, &mut w);
+            t
+        });
         (t, w)
     }
 
@@ -1126,39 +1269,60 @@ impl CondGaussianTransport {
         (x, ld)
     }
 
-    /// Forward map `x = T(u)` into `x`; returns `ln|det DT(u)|`.
+    /// Forward map `x = T(u)` into `x`; returns `ln|det DT(u)|`. Zero heap allocations per call.
     pub fn forward_into(&self, u: &[f64], x: &mut [f64]) -> f64 {
         let d = self.dim;
         let m = d - 1;
         let t = u[0];
-        let mut w_buf = [0.0_f64; 64];
-        let mut w_vec;
-        let w: &mut [f64] = if m <= 64 {
-            &mut w_buf[..m]
-        } else {
-            w_vec = vec![0.0_f64; m];
-            &mut w_vec
-        };
-        let mut sum_log_p = 0.0_f64;
-        for (j, wj) in w.iter_mut().enumerate() {
-            let s = self.slice_scalar(j, t);
-            *wj = s.m + s.inv_sqrt_p * u[1 + j];
-            sum_log_p += s.log_p;
-        }
-        // y_perp = V w, x = x0 + t * driver + U * y_perp.
-        for i in 0..d {
-            x[i] = self.x0[i] + t * self.driver[i];
-        }
-        for k in 0..m {
-            let mut yk = 0.0_f64;
-            let v_row = &self.v_mat[k * m..(k + 1) * m];
-            for j in 0..m {
-                yk += v_row[j] * w[j];
+        let (tt, dtt) = self.smooth_t(t);
+        let s = -2.0 * self.rate_k * tt;
+        let ds_dt = -2.0 * self.rate_k * dtt;
+
+        let sum_log_p = with_cond_gauss_scratch(m, |w| {
+            let mut sum_log_p = 0.0_f64;
+            if s.abs() <= COND_GAUSS_LOG_DOMAIN_THRESHOLD {
+                let exp_s = s.exp();
+                let inv_exp_s = 1.0 / exp_s;
+                let inv_sqrt_exp_s = inv_exp_s.sqrt();
+                let mut prod_p = 1.0_f64;
+                for j in 0..m {
+                    let u_j = self.h_tilde_0[j] + tt * self.h_tilde_1[j];
+                    let v_j = self.h_tilde_2[j] + tt * self.h_tilde_3[j];
+                    let lam = self.lambdas[j];
+                    let (m_j, inv_sqrt_p) = if lam <= 0.0 {
+                        (u_j + v_j * exp_s, 1.0)
+                    } else if lam >= 1.0 {
+                        sum_log_p += s;
+                        (u_j * inv_exp_s + v_j, inv_sqrt_exp_s)
+                    } else {
+                        let p = (1.0 - lam) + lam * exp_s;
+                        let inv_p = 1.0 / p;
+                        prod_p *= p;
+                        if !(1e-100..=1e100).contains(&prod_p) {
+                            sum_log_p += prod_p.ln();
+                            prod_p = 1.0;
+                        }
+                        ((u_j + v_j * exp_s) * inv_p, inv_p.sqrt())
+                    };
+                    w[j] = m_j + inv_sqrt_p * u[1 + j];
+                }
+                if prod_p != 1.0 {
+                    sum_log_p += prod_p.ln();
+                }
+            } else {
+                for (j, wj) in w.iter_mut().enumerate() {
+                    let sl = self.slice_scalar_log_domain(j, tt, dtt, s, ds_dt);
+                    *wj = sl.m + sl.inv_sqrt_p * u[1 + j];
+                    sum_log_p += sl.log_p;
+                }
             }
+            // x = x0 + t * driver + W w  (FusedBasisPullback.lean: W = U V).
+            simd::gemv_row_major(&self.w_mat, d, m, w, x);
             for i in 0..d {
-                x[i] += self.complement[i * m + k] * yk;
+                x[i] += self.x0[i] + t * self.driver[i];
             }
-        }
+            sum_log_p
+        });
         self.log_abs_det_v - 0.5 * sum_log_p
     }
 
@@ -1170,14 +1334,47 @@ impl CondGaussianTransport {
         u
     }
 
-    /// Exact inverse `u = T^{-1}(x)` into `u`.
+    /// Exact inverse `u = T^{-1}(x)` into `u`. Zero heap allocations per call.
     pub fn inverse_into(&self, x: &[f64], u: &mut [f64]) {
-        let (t, w) = self.to_driver_and_w(x);
-        u[0] = t;
-        for (j, &wj) in w.iter().enumerate() {
-            let s = self.slice_scalar(j, t);
-            u[1 + j] = s.sqrt_p * (wj - s.m);
-        }
+        let d = self.dim;
+        let m = d - 1;
+        with_cond_gauss_scratch(d + m, |scratch| {
+            let (dx, w) = scratch.split_at_mut(d);
+            for i in 0..d {
+                dx[i] = x[i] - self.x0[i];
+            }
+            let t = dot(&self.driver, dx);
+            simd::gemv_row_major(&self.w_inv_mat, m, d, dx, w);
+            u[0] = t;
+            let (tt, dtt) = self.smooth_t(t);
+            let s = -2.0 * self.rate_k * tt;
+            let ds_dt = -2.0 * self.rate_k * dtt;
+            if s.abs() <= COND_GAUSS_LOG_DOMAIN_THRESHOLD {
+                let exp_s = s.exp();
+                let inv_exp_s = 1.0 / exp_s;
+                let sqrt_exp_s = exp_s.sqrt();
+                for j in 0..m {
+                    let u_j = self.h_tilde_0[j] + tt * self.h_tilde_1[j];
+                    let v_j = self.h_tilde_2[j] + tt * self.h_tilde_3[j];
+                    let lam = self.lambdas[j];
+                    let (m_j, sqrt_p) = if lam <= 0.0 {
+                        (u_j + v_j * exp_s, 1.0)
+                    } else if lam >= 1.0 {
+                        (u_j * inv_exp_s + v_j, sqrt_exp_s)
+                    } else {
+                        let p = (1.0 - lam) + lam * exp_s;
+                        let inv_p = 1.0 / p;
+                        ((u_j + v_j * exp_s) * inv_p, p.sqrt())
+                    };
+                    u[1 + j] = sqrt_p * (w[j] - m_j);
+                }
+            } else {
+                for (j, &wj) in w.iter().enumerate() {
+                    let sl = self.slice_scalar_log_domain(j, tt, dtt, s, ds_dt);
+                    u[1 + j] = sl.sqrt_p * (wj - sl.m);
+                }
+            }
+        });
     }
 
     /// Gradient of `lp(T(u)) + ln|det DT(u)|` w.r.t. `u`, given `grad_x` at `x = T(u)`.
@@ -1189,42 +1386,68 @@ impl CondGaussianTransport {
     }
 
     /// Exact VJP pullback of `lp(T(u)) + ln|det DT(u)|` w.r.t. `u` into `grad_u`.
+    /// Zero heap allocations per call.
     pub fn pullback_grad_into(&self, u: &[f64], grad_x: &[f64], grad_u: &mut [f64]) {
         let d = self.dim;
         let m = d - 1;
         let t = u[0];
         let g_t = dot(&self.driver, grad_x);
-        // g_perp = U^T grad_x, then g_w = V^T g_perp.
-        let mut g_perp_buf = [0.0_f64; 64];
-        let mut g_perp_vec;
-        let g_perp: &mut [f64] = if m <= 64 {
-            g_perp_buf[..m].fill(0.0);
-            &mut g_perp_buf[..m]
-        } else {
-            g_perp_vec = vec![0.0_f64; m];
-            &mut g_perp_vec
-        };
-        for i in 0..d {
-            let gi = grad_x[i];
-            let row = &self.complement[i * m..(i + 1) * m];
-            for k in 0..m {
-                g_perp[k] += row[k] * gi;
-            }
-        }
+        let (tt, dtt) = self.smooth_t(t);
+        let s = -2.0 * self.rate_k * tt;
+        let ds_dt = -2.0 * self.rate_k * dtt;
 
-        let mut acc_dt = g_t;
-        for j in 0..m {
-            let mut g_wj = 0.0_f64;
-            for k in 0..m {
-                g_wj += self.v_mat[k * m + j] * g_perp[k];
+        with_cond_gauss_scratch(m, |g_w| {
+            // g_w = W^T grad_x = V^T (U^T grad_x)  (FusedBasisPullback.lean).
+            simd::gemv_row_major(&self.w_mat_t, m, d, grad_x, g_w);
+            let mut acc_dt = g_t;
+            if s.abs() <= COND_GAUSS_LOG_DOMAIN_THRESHOLD {
+                let exp_s = s.exp();
+                let inv_exp_s = 1.0 / exp_s;
+                let inv_sqrt_exp_s = inv_exp_s.sqrt();
+                for j in 0..m {
+                    let g_wj = g_w[j];
+                    let u_j = self.h_tilde_0[j] + tt * self.h_tilde_1[j];
+                    let v_j = self.h_tilde_2[j] + tt * self.h_tilde_3[j];
+                    let du_dt = self.h_tilde_1[j] * dtt;
+                    let dv_dt = self.h_tilde_3[j] * dtt;
+                    let lam = self.lambdas[j];
+                    let (inv_sqrt_p, dlog_p_dt, dm_dt) = if lam <= 0.0 {
+                        (1.0, 0.0, du_dt + (dv_dt + v_j * ds_dt) * exp_s)
+                    } else if lam >= 1.0 {
+                        (
+                            inv_sqrt_exp_s,
+                            ds_dt,
+                            (du_dt - u_j * ds_dt) * inv_exp_s + dv_dt,
+                        )
+                    } else {
+                        let one_minus_lam = 1.0 - lam;
+                        let p = one_minus_lam + lam * exp_s;
+                        let inv_p = 1.0 / p;
+                        let exp_s_over_p = exp_s * inv_p;
+                        let w = lam * exp_s_over_p;
+                        let one_minus_w = one_minus_lam * inv_p;
+                        let dlog_p_dt = w * ds_dt;
+                        let dm_dt = (du_dt - u_j * dlog_p_dt) * inv_p
+                            + (dv_dt + v_j * one_minus_w * ds_dt) * exp_s_over_p;
+                        (inv_p.sqrt(), dlog_p_dt, dm_dt)
+                    };
+                    let zj = u[1 + j];
+                    grad_u[1 + j] = g_wj * inv_sqrt_p;
+                    let dy_dt = dm_dt - 0.5 * dlog_p_dt * inv_sqrt_p * zj;
+                    acc_dt += g_wj * dy_dt - 0.5 * dlog_p_dt;
+                }
+            } else {
+                for j in 0..m {
+                    let g_wj = g_w[j];
+                    let sl = self.slice_scalar_log_domain(j, tt, dtt, s, ds_dt);
+                    let zj = u[1 + j];
+                    grad_u[1 + j] = g_wj * sl.inv_sqrt_p;
+                    let dy_dt = sl.dm_dt - 0.5 * sl.dlog_p_dt * sl.inv_sqrt_p * zj;
+                    acc_dt += g_wj * dy_dt - 0.5 * sl.dlog_p_dt;
+                }
             }
-            let s = self.slice_scalar(j, t);
-            let zj = u[1 + j];
-            grad_u[1 + j] = g_wj * s.inv_sqrt_p;
-            let dy_dt = s.dm_dt - 0.5 * s.dlog_p_dt * s.inv_sqrt_p * zj;
-            acc_dt += g_wj * dy_dt - 0.5 * s.dlog_p_dt;
-        }
-        grad_u[0] = acc_dt;
+            grad_u[0] = acc_dt;
+        });
     }
 }
 
@@ -2084,5 +2307,106 @@ mod tests {
             opt.is_none(),
             "low-contrast BLR-like model should not deploy: {diag:?}"
         );
+    }
+
+    #[test]
+    fn extreme_exponent_saturation_matches_log_domain_and_finite_diff() {
+        let (y, sigma) = eight_schools_data();
+        let d = 10;
+        let mut rng = Substream::new(606, PhaseDomain::Pilot, 0, 0);
+        let target = AffineTarget {
+            d,
+            q: random_orth(&mut rng, d),
+            scale: vec![1.0; d],
+            shift: normals(&mut rng, d),
+            base: |x: &[f64]| eight_schools_lp(x, &y, &sigma),
+        };
+        let warmup: Vec<Vec<f64>> = mouth_warmup_schools(&mut rng, 8, 80, 0.5, 3.0)
+            .into_iter()
+            .map(|x| target.push(&x))
+            .collect();
+        let (opt, diag) =
+            CondGaussianTransport::discover_and_fit(&warmup, &mut |z| Some(target.eval(z)));
+        let transport = opt.unwrap_or_else(|| panic!("failed fit: {diag:?}"));
+
+        // 1. Direct parity check of `slice_scalar_with_s` vs `slice_scalar_log_domain` across
+        // both fast-path (`|s| <= 20`) and extreme saturated exponents (`|s| = 25, 30, 100`).
+        for &s in &[
+            -100.0, -30.0, -25.0, -18.0, -5.0, 0.0, 5.0, 18.0, 25.0, 30.0, 100.0,
+        ] {
+            let tt = -s / (2.0 * transport.rate_k());
+            let dtt = 0.25;
+            let ds_dt = -2.0 * transport.rate_k() * dtt;
+            for j in 0..(d - 1) {
+                let got = transport.slice_scalar_with_s(j, tt, dtt, s, ds_dt);
+                let want = transport.slice_scalar_log_domain(j, tt, dtt, s, ds_dt);
+                for (name, a, b) in [
+                    ("log_p", got.log_p, want.log_p),
+                    ("dlog_p_dt", got.dlog_p_dt, want.dlog_p_dt),
+                    ("m", got.m, want.m),
+                    ("dm_dt", got.dm_dt, want.dm_dt),
+                    ("inv_sqrt_p", got.inv_sqrt_p, want.inv_sqrt_p),
+                    ("sqrt_p", got.sqrt_p, want.sqrt_p),
+                ] {
+                    assert!(a.is_finite(), "s={s} j={j} {name} not finite: {a}");
+                    let tol = 1e-12 * (1.0 + b.abs());
+                    assert!(
+                        (a - b).abs() <= tol,
+                        "s={s} j={j} {name}: got={a} vs ref={b} (diff={:.3e})",
+                        (a - b).abs()
+                    );
+                }
+            }
+        }
+
+        // 2. End-to-end forward/inverse/pullback finiteness and FD parity at saturated `t`.
+        let bt = transport.bound_t();
+        for &mult in &[-100.0, -30.0, -25.0, -1.5, 1.5, 25.0, 30.0, 100.0] {
+            let mut u = normals(&mut rng, d);
+            u[0] = mult * bt;
+            let mut x = vec![0.0; d];
+            let ld = transport.forward_into(&u, &mut x);
+            assert!(ld.is_finite() && x.iter().all(|v| v.is_finite()));
+            let mut u_rt = vec![0.0; d];
+            transport.inverse_into(&x, &mut u_rt);
+            assert!(u_rt.iter().all(|v| v.is_finite()));
+            for j in 0..d {
+                assert!(
+                    (u_rt[j] - u[j]).abs() < 1e-6 * (1.0 + u[j].abs()),
+                    "mult={mult} roundtrip j={j}: {} vs {}",
+                    u_rt[j],
+                    u[j]
+                );
+            }
+            // Pull back a smooth bounded log-density `lp(x) = -0.5 * ln(1 + ||x||^2)` so values
+            // stay O(1) even when `||x|| ~ 10^6`, keeping central FD free of catastrophic
+            // cancellation at `|t| = 100 * bound_t`.
+            let r2 = dot(&x, &x);
+            let inv = 1.0 / (1.0 + r2);
+            let gx: Vec<f64> = x.iter().map(|&v| -v * inv).collect();
+            let mut gu = vec![0.0; d];
+            transport.pullback_grad_into(&u, &gx, &mut gu);
+            assert!(gu.iter().all(|v| v.is_finite()));
+            let eval_f = |pt: &[f64]| {
+                let (xp, ldp) = transport.forward(pt);
+                -0.5 * (1.0 + dot(&xp, &xp)).ln() + ldp
+            };
+            for j in [0, 1, d - 1] {
+                let h = 1e-5 * (1.0 + u[j].abs());
+                let fd_step = |step: f64| {
+                    let mut up = u.clone();
+                    let mut um = u.clone();
+                    up[j] += step;
+                    um[j] -= step;
+                    (eval_f(&up) - eval_f(&um)) / (2.0 * step)
+                };
+                let num = (4.0 * fd_step(0.5 * h) - fd_step(h)) / 3.0;
+                assert!(
+                    (gu[j] - num).abs() < 1e-7 * (1.0 + num.abs()),
+                    "mult={mult} FD j={j}: got={} vs num={num}",
+                    gu[j]
+                );
+            }
+        }
     }
 }
