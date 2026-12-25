@@ -50,6 +50,25 @@ fn rank_split_rhat_is_scale_invariant_down_to_1e_neg200() {
         r_orig.value,
         r_scaled.value
     );
+
+    // Verify scale invariance holds across many seeds (no 1-ULP midpoint tie-break drift).
+    for seed in 0..20_u64 {
+        let c_seed = gen_iid_normal_chains(4, 250, seed);
+        let c_refs: Vec<&[f64]> = c_seed.iter().map(Vec::as_slice).collect();
+        let ro = rank_split_rhat(&c_refs);
+        let s_seed: Vec<Vec<f64>> = c_seed
+            .iter()
+            .map(|ch| ch.iter().map(|&x| x * 1e-200).collect())
+            .collect();
+        let s_refs: Vec<&[f64]> = s_seed.iter().map(Vec::as_slice).collect();
+        let rs = rank_split_rhat(&s_refs);
+        assert!(
+            (rs.value - ro.value).abs() < 1e-12,
+            "seed={seed}: 1e-200 rescaling changed Rhat: orig={} vs scaled={}",
+            ro.value,
+            rs.value
+        );
+    }
 }
 
 #[test]

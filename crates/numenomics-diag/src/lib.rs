@@ -97,15 +97,17 @@ pub(crate) fn rank_normalize(flat: &[f64]) -> Vec<f64> {
     scores
 }
 
-/// Compute median of a non-empty slice without mutating the input.
-pub(crate) fn median(values: &[f64]) -> f64 {
+/// Return the two middle order statistics `(lo, hi)` of a non-empty slice without mutating the
+/// input (`lo == hi` when `values.len()` is odd; `median = (lo + hi) / 2` when even).
+pub(crate) fn median_pair(values: &[f64]) -> (f64, f64) {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let n = sorted.len();
     if n % 2 == 1 {
-        sorted[n / 2]
+        let m = sorted[n / 2];
+        (m, m)
     } else {
-        f64::midpoint(sorted[n / 2 - 1], sorted[n / 2])
+        (sorted[n / 2 - 1], sorted[n / 2])
     }
 }
 
