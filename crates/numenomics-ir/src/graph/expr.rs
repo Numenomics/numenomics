@@ -689,7 +689,26 @@ impl LocalTape {
     }
 
     fn push(&mut self, n: TNode) -> u32 {
+        const CSE_HASH_THRESHOLD: usize = 16;
         let key = n.key();
+        if self.cse_cache.is_empty() && self.nodes.len() < CSE_HASH_THRESHOLD {
+            for (i, existing) in self.nodes.iter().enumerate() {
+                if existing.key() == key {
+                    return u32::try_from(i).unwrap_or(u32::MAX);
+                }
+            }
+            let id = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+            self.nodes.push(n);
+            return id;
+        }
+        if self.cse_cache.is_empty() && !self.nodes.is_empty() {
+            self.cse_cache.reserve(self.nodes.len() + 8);
+            for (i, existing) in self.nodes.iter().enumerate() {
+                self.cse_cache
+                    .entry(existing.key())
+                    .or_insert(u32::try_from(i).unwrap_or(u32::MAX));
+            }
+        }
         if let Some(&id) = self.cse_cache.get(&key) {
             return id;
         }
@@ -704,13 +723,33 @@ impl LocalTape {
         self.push(TNode::Const(x))
     }
 
-    /// Compile an expression tree/DAG iteratively, memoizing shared `Un`/`Bin` nodes.
+    /// Compile an expression tree/DAG, avoiding heap scratch on small unshared trees
+    /// while memoizing shared `Un`/`Bin` nodes iteratively on deep or shared DAGs.
     pub fn push_expr(&mut self, e: &Expr) -> u32 {
-        match e {
-            Expr::Const(x) => return self.push(TNode::Const(*x)),
-            Expr::Slot(s) => return self.push(TNode::Slot(*s)),
-            Expr::Hole => return self.push(TNode::Hole),
-            _ => {}
+        fn push_small(tape: &mut LocalTape, e: &Expr, depth: u8) -> Option<u32> {
+            match e {
+                Expr::Const(x) => Some(tape.push(TNode::Const(*x))),
+                Expr::Slot(s) => Some(tape.push(TNode::Slot(*s))),
+                Expr::Hole => Some(tape.push(TNode::Hole)),
+                Expr::Un(op, a) => {
+                    if depth == 0 || Arc::strong_count(a) > 1 {
+                        return None;
+                    }
+                    let aid = push_small(tape, a, depth - 1)?;
+                    Some(tape.push(TNode::Un(*op, aid)))
+                }
+                Expr::Bin(op, a, b) => {
+                    if depth == 0 || Arc::strong_count(a) > 1 || Arc::strong_count(b) > 1 {
+                        return None;
+                    }
+                    let aid = push_small(tape, a, depth - 1)?;
+                    let bid = push_small(tape, b, depth - 1)?;
+                    Some(tape.push(TNode::Bin(*op, aid, bid)))
+                }
+            }
+        }
+        if let Some(id) = push_small(self, e, 32) {
+            return id;
         }
         enum Frame<'a> {
             Enter(&'a Expr),
@@ -863,11 +902,13 @@ impl LocalTape {
                 *n = map(s).map_or(TNode::Const(0.0), TNode::Slot);
             }
         }
-        self.cse_cache.clear();
-        for (i, n) in self.nodes.iter().enumerate() {
-            self.cse_cache
-                .entry(n.key())
-                .or_insert(u32::try_from(i).unwrap_or(u32::MAX));
+        if !self.cse_cache.is_empty() {
+            self.cse_cache.clear();
+            for (i, n) in self.nodes.iter().enumerate() {
+                self.cse_cache
+                    .entry(n.key())
+                    .or_insert(u32::try_from(i).unwrap_or(u32::MAX));
+            }
         }
     }
 
@@ -884,19 +925,29 @@ impl LocalTape {
     /// Distinct slots reachable from `root`.
     #[must_use]
     pub fn slots_of(&self, root: u32) -> Vec<usize> {
-        let mut need = vec![false; root as usize + 1];
-        need[root as usize] = true;
+        match self.nodes[root as usize] {
+            TNode::Const(_) | TNode::Hole => return Vec::new(),
+            TNode::Slot(s) => return vec![s],
+            _ => {}
+        }
         let mut out = Vec::new();
-        for i in (0..=root as usize).rev() {
-            if !need[i] {
-                continue;
-            }
-            match self.nodes[i] {
+        let mut seen: HashSet<u32, NodeHash> = HashSet::default();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            match self.nodes[id as usize] {
                 TNode::Slot(s) => out.push(s),
-                TNode::Un(_, a) => need[a as usize] = true,
+                TNode::Un(_, a) => {
+                    if seen.insert(a) {
+                        stack.push(a);
+                    }
+                }
                 TNode::Bin(_, a, b) => {
-                    need[a as usize] = true;
-                    need[b as usize] = true;
+                    if seen.insert(b) {
+                        stack.push(b);
+                    }
+                    if seen.insert(a) {
+                        stack.push(a);
+                    }
                 }
                 TNode::Const(_) | TNode::Hole => {}
             }
@@ -910,6 +961,12 @@ impl LocalTape {
     /// than once are shared, so the result has as many nodes as the reachable sub-program.
     #[must_use]
     pub fn to_expr(&self, root: u32) -> Expr {
+        match self.nodes[root as usize] {
+            TNode::Const(x) => return Expr::Const(x),
+            TNode::Slot(s) => return Expr::Slot(s),
+            TNode::Hole => return Expr::Hole,
+            _ => {}
+        }
         fn child(
             nodes: &[TNode],
             id: u32,
@@ -942,6 +999,7 @@ impl LocalTape {
     #[must_use]
     pub fn rebuild(&self, f: &dyn Fn(usize) -> Expr) -> (Self, Vec<u32>) {
         let mut out = Self::new();
+        out.nodes.reserve(self.nodes.len());
         let mut map = Vec::with_capacity(self.nodes.len());
         for n in &self.nodes {
             let id = match *n {
@@ -959,6 +1017,16 @@ impl LocalTape {
     /// `true` if node `root` (transitively) reads any slot with `is_w(slot)`.
     #[must_use]
     pub fn depends_on(&self, root: u32, is_w: &dyn Fn(usize) -> bool) -> bool {
+        match self.nodes[root as usize] {
+            TNode::Const(_) | TNode::Hole => return false,
+            TNode::Slot(s) => return is_w(s),
+            TNode::Un(_, a) => match self.nodes[a as usize] {
+                TNode::Const(_) | TNode::Hole => return false,
+                TNode::Slot(s) => return is_w(s),
+                TNode::Un(..) | TNode::Bin(..) => {}
+            },
+            TNode::Bin(..) => {}
+        }
         let mut dep = vec![false; root as usize + 1];
         for (i, n) in self.nodes.iter().enumerate().take(root as usize + 1) {
             dep[i] = match *n {
@@ -976,121 +1044,350 @@ impl LocalTape {
     ///
     /// Returns `None` if `root` is not affine in those slots. New coefficient nodes are
     /// appended to the tape and are guaranteed `W`-free.
+    #[allow(clippy::float_cmp, clippy::too_many_lines)]
     pub fn affine(
         &mut self,
         root: u32,
         w_index: &dyn Fn(usize) -> Option<usize>,
     ) -> Option<AffineForm> {
-        let n0 = root as usize + 1;
-        let mut reps: Vec<Option<Option<AffineForm>>> = vec![None; n0];
-        let is_w = |s: usize| w_index(s).is_some();
-        for i in 0..n0 {
-            let node = self.nodes[i];
-            let id = u32::try_from(i).unwrap_or(u32::MAX);
-            let rep: Option<AffineForm> = match node {
-                TNode::Const(_) | TNode::Hole => Some(AffineForm {
-                    offset: id,
-                    terms: vec![],
-                }),
-                TNode::Slot(s) => match w_index(s) {
+        // O(1) zero-allocation fast paths for leaf nodes.
+        match self.nodes[root as usize] {
+            TNode::Const(_) | TNode::Hole => {
+                return Some(AffineForm {
+                    offset: root,
+                    terms: Vec::new(),
+                });
+            }
+            TNode::Slot(s) => {
+                return Some(match w_index(s) {
                     Some(k) => {
                         let zero = self.push_const(0.0);
                         let one = self.push_const(1.0);
-                        Some(AffineForm {
+                        AffineForm {
                             offset: zero,
                             terms: vec![(k, one)],
-                        })
+                        }
                     }
-                    None => Some(AffineForm {
-                        offset: id,
-                        terms: vec![],
-                    }),
-                },
-                TNode::Un(op, a) => {
-                    let ra = reps[a as usize].clone().flatten();
-                    match (op, ra) {
-                        (UnOp::Neg, Some(r)) => Some(self.scale_form(&r, None, true)),
-                        (_, _) if !self.depends_on(a, &is_w) => Some(AffineForm {
-                            offset: id,
-                            terms: vec![],
-                        }),
-                        _ => None,
-                    }
-                }
-                TNode::Bin(op, a, b) => {
-                    let ra = reps[a as usize].clone().flatten();
-                    let rb = reps[b as usize].clone().flatten();
-                    match (ra, rb) {
-                        (Some(ra), Some(rb)) => self.combine(op, id, a, b, &ra, &rb),
-                        _ => None,
-                    }
-                }
-            };
-            reps[i] = Some(rep);
-        }
-        reps[root as usize].clone().flatten()
-    }
-
-    fn scale_form(&mut self, r: &AffineForm, by: Option<u32>, negate: bool) -> AffineForm {
-        let f = |this: &mut Self, x: u32| -> u32 {
-            let y = match by {
-                Some(s) => this.push_bin(BinOp::Mul, s, x),
-                None => x,
-            };
-            if negate {
-                this.push_un(UnOp::Neg, y)
-            } else {
-                y
+                    None => AffineForm {
+                        offset: root,
+                        terms: Vec::new(),
+                    },
+                });
             }
-        };
-        let offset = f(self, r.offset);
-        let terms = r.terms.iter().map(|&(k, c)| (k, f(self, c))).collect();
-        AffineForm { offset, terms }
-    }
+            _ => {}
+        }
 
-    fn combine(
-        &mut self,
-        op: BinOp,
-        id: u32,
-        a: u32,
-        b: u32,
-        ra: &AffineForm,
-        rb: &AffineForm,
-    ) -> Option<AffineForm> {
-        let a_free = ra.terms.is_empty();
-        let b_free = rb.terms.is_empty();
-        if a_free && b_free {
+        const HASH_THRESHOLD: usize = 16;
+
+        #[derive(Clone)]
+        enum AccTerms {
+            Small(Vec<(usize, u32)>),
+            Large(HashMap<usize, u32, NodeHash>),
+        }
+
+        impl AccTerms {
+            fn len(&self) -> usize {
+                match self {
+                    Self::Small(v) => v.len(),
+                    Self::Large(m) => m.len(),
+                }
+            }
+
+            fn promote_if_needed(&mut self, incoming: usize) {
+                if let Self::Small(v) = self
+                    && v.len() + incoming >= HASH_THRESHOLD
+                {
+                    let mut map: HashMap<usize, u32, NodeHash> =
+                        HashMap::with_capacity_and_hasher(v.len() + incoming, NodeHash::default());
+                    for (k, c) in v.drain(..) {
+                        map.insert(k, c);
+                    }
+                    *self = Self::Large(map);
+                }
+            }
+
+            fn into_vec(self) -> Vec<(usize, u32)> {
+                match self {
+                    Self::Small(v) => v,
+                    Self::Large(m) => {
+                        let mut v: Vec<(usize, u32)> = m.into_iter().collect();
+                        v.sort_unstable_by_key(|&(k, _)| k);
+                        v
+                    }
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        struct AffineAcc {
+            offset: u32,
+            terms: AccTerms,
+        }
+
+        // Exact algebraic identity push helpers (exact in f64, Dual, Taylor, and Interval).
+        fn push_neg_exact(tape: &mut LocalTape, x: u32) -> u32 {
+            match tape.nodes[x as usize] {
+                TNode::Const(v) => tape.push_const(if v == 0.0 { 0.0 } else { -v }),
+                TNode::Un(UnOp::Neg, inner) => inner,
+                _ => tape.push_un(UnOp::Neg, x),
+            }
+        }
+        fn push_mul_exact(tape: &mut LocalTape, a: u32, b: u32) -> u32 {
+            match (tape.nodes[a as usize], tape.nodes[b as usize]) {
+                (TNode::Const(1.0), _) => b,
+                (_, TNode::Const(1.0)) => a,
+                (TNode::Const(-1.0), _) => push_neg_exact(tape, b),
+                (_, TNode::Const(-1.0)) => push_neg_exact(tape, a),
+                (TNode::Const(0.0), _) => a,
+                (_, TNode::Const(0.0)) => b,
+                _ => tape.push_bin(BinOp::Mul, a, b),
+            }
+        }
+        fn push_addsub_exact(tape: &mut LocalTape, op: BinOp, a: u32, b: u32) -> u32 {
+            match (op, tape.nodes[a as usize], tape.nodes[b as usize]) {
+                (BinOp::Add, TNode::Const(0.0), _) => b,
+                (BinOp::Add | BinOp::Sub, _, TNode::Const(0.0)) => a,
+                (BinOp::Sub, TNode::Const(0.0), _) => push_neg_exact(tape, b),
+                _ => tape.push_bin(op, a, b),
+            }
+        }
+
+        let n0 = root as usize + 1;
+        // Pass 1 (backward): reachability and consumer counts for move-on-last-use.
+        let mut need = vec![false; n0];
+        let mut uses = vec![0u32; n0];
+        need[root as usize] = true;
+        uses[root as usize] = 1;
+        for i in (0..n0).rev() {
+            if !need[i] {
+                continue;
+            }
+            match self.nodes[i] {
+                TNode::Un(_, a) => {
+                    let ai = a as usize;
+                    need[ai] = true;
+                    uses[ai] += 1;
+                }
+                TNode::Bin(_, a, b) => {
+                    let ai = a as usize;
+                    let bi = b as usize;
+                    need[ai] = true;
+                    need[bi] = true;
+                    uses[ai] += 1;
+                    uses[bi] += 1;
+                }
+                TNode::Const(_) | TNode::Slot(_) | TNode::Hole => {}
+            }
+        }
+
+        // Pass 2 (forward): O(n0) W-dependency propagation without nested `depends_on`.
+        let mut dep = vec![false; n0];
+        let mut slot_k = vec![usize::MAX; n0];
+        for i in 0..n0 {
+            if !need[i] {
+                continue;
+            }
+            dep[i] = match self.nodes[i] {
+                TNode::Const(_) | TNode::Hole => false,
+                TNode::Slot(s) => {
+                    if let Some(k) = w_index(s) {
+                        slot_k[i] = k;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                TNode::Un(_, a) => dep[a as usize],
+                TNode::Bin(_, a, b) => dep[a as usize] || dep[b as usize],
+            };
+        }
+
+        if !dep[root as usize] {
             return Some(AffineForm {
-                offset: id,
-                terms: vec![],
+                offset: root,
+                terms: Vec::new(),
             });
         }
-        match op {
-            BinOp::Add | BinOp::Sub => {
-                let offset = self.push_bin(op, ra.offset, rb.offset);
-                let mut terms: Vec<(usize, u32)> = ra.terms.clone();
-                for &(k, c) in &rb.terms {
+
+        let scale_acc = |this: &mut Self, acc: &mut AffineAcc, by: Option<u32>, negate: bool| {
+            let mut apply = |x: u32| -> u32 {
+                let y = match by {
+                    Some(s) => push_mul_exact(this, s, x),
+                    None => x,
+                };
+                if negate { push_neg_exact(this, y) } else { y }
+            };
+            acc.offset = apply(acc.offset);
+            match &mut acc.terms {
+                AccTerms::Small(v) => {
+                    for (_, c) in v.iter_mut() {
+                        *c = apply(*c);
+                    }
+                }
+                AccTerms::Large(m) => {
+                    for c in m.values_mut() {
+                        *c = apply(*c);
+                    }
+                }
+            }
+        };
+
+        let merge_acc =
+            |this: &mut Self, op: BinOp, mut ra: AffineAcc, mut rb: AffineAcc| -> AffineAcc {
+                let offset = push_addsub_exact(this, op, ra.offset, rb.offset);
+                // Small-to-large merge for commutative `Add` once terms are hashed.
+                if op == BinOp::Add
+                    && ra.terms.len() < rb.terms.len()
+                    && ra.terms.len() + rb.terms.len() >= HASH_THRESHOLD
+                {
+                    core::mem::swap(&mut ra, &mut rb);
+                }
+                ra.offset = offset;
+                ra.terms.promote_if_needed(rb.terms.len());
+                let mut insert_pair = |terms: &mut AccTerms, k: usize, c: u32| {
                     let c = if op == BinOp::Sub {
-                        self.push_un(UnOp::Neg, c)
+                        push_neg_exact(this, c)
                     } else {
                         c
                     };
-                    if let Some(t) = terms.iter_mut().find(|t| t.0 == k) {
-                        t.1 = self.push_bin(BinOp::Add, t.1, c);
-                    } else {
-                        terms.push((k, c));
+                    match terms {
+                        AccTerms::Small(v) => {
+                            if let Some(t) = v.iter_mut().find(|t| t.0 == k) {
+                                t.1 = push_addsub_exact(this, BinOp::Add, t.1, c);
+                            } else {
+                                v.push((k, c));
+                            }
+                        }
+                        AccTerms::Large(m) => {
+                            if let Some(prev) = m.get_mut(&k) {
+                                *prev = push_addsub_exact(this, BinOp::Add, *prev, c);
+                            } else {
+                                m.insert(k, c);
+                            }
+                        }
+                    }
+                };
+                match rb.terms {
+                    AccTerms::Small(v) => {
+                        for (k, c) in v {
+                            insert_pair(&mut ra.terms, k, c);
+                        }
+                    }
+                    AccTerms::Large(m) => {
+                        for (k, c) in m {
+                            insert_pair(&mut ra.terms, k, c);
+                        }
                     }
                 }
-                Some(AffineForm { offset, terms })
+                ra
+            };
+
+        let mut reps: Vec<Option<AffineAcc>> = vec![None; n0];
+        let take_or_clone =
+            |reps: &mut [Option<AffineAcc>], uses: &mut [u32], idx: usize| -> Option<AffineAcc> {
+                uses[idx] = uses[idx].saturating_sub(1);
+                if uses[idx] == 0 {
+                    reps[idx].take()
+                } else {
+                    reps[idx].clone()
+                }
+            };
+
+        for i in 0..n0 {
+            if !need[i] || !dep[i] {
+                continue;
             }
-            BinOp::Mul if a_free => Some(self.scale_form(rb, Some(a), false)),
-            BinOp::Mul if b_free => Some(self.scale_form(ra, Some(b), false)),
-            BinOp::Div if b_free => {
-                let inv = self.push_un(UnOp::Recip, b);
-                Some(self.scale_form(ra, Some(inv), false))
-            }
-            _ => None,
+            let node = self.nodes[i];
+            let acc = match node {
+                TNode::Const(_) | TNode::Hole => continue,
+                TNode::Slot(_) => {
+                    let zero = self.push_const(0.0);
+                    let one = self.push_const(1.0);
+                    AffineAcc {
+                        offset: zero,
+                        terms: AccTerms::Small(vec![(slot_k[i], one)]),
+                    }
+                }
+                TNode::Un(op, a) => {
+                    if op != UnOp::Neg {
+                        return None;
+                    }
+                    let mut ra = take_or_clone(&mut reps, &mut uses, a as usize)?;
+                    scale_acc(self, &mut ra, None, true);
+                    ra
+                }
+                TNode::Bin(op, a, b) => {
+                    let da = dep[a as usize];
+                    let db = dep[b as usize];
+                    match (da, db) {
+                        (true, false) => {
+                            let mut ra = take_or_clone(&mut reps, &mut uses, a as usize)?;
+                            match op {
+                                BinOp::Add | BinOp::Sub => {
+                                    ra.offset = push_addsub_exact(self, op, ra.offset, b);
+                                    ra
+                                }
+                                BinOp::Mul => {
+                                    scale_acc(self, &mut ra, Some(b), false);
+                                    ra
+                                }
+                                BinOp::Div => {
+                                    let inv = self.push_un(UnOp::Recip, b);
+                                    scale_acc(self, &mut ra, Some(inv), false);
+                                    ra
+                                }
+                                BinOp::LogAddExp | BinOp::LogDiffExp => return None,
+                            }
+                        }
+                        (false, true) => {
+                            let mut rb = take_or_clone(&mut reps, &mut uses, b as usize)?;
+                            match op {
+                                BinOp::Add => {
+                                    rb.offset = push_addsub_exact(self, BinOp::Add, a, rb.offset);
+                                    rb
+                                }
+                                BinOp::Sub => {
+                                    rb.offset = push_addsub_exact(self, BinOp::Sub, a, rb.offset);
+                                    match &mut rb.terms {
+                                        AccTerms::Small(v) => {
+                                            for (_, c) in v.iter_mut() {
+                                                *c = push_neg_exact(self, *c);
+                                            }
+                                        }
+                                        AccTerms::Large(m) => {
+                                            for c in m.values_mut() {
+                                                *c = push_neg_exact(self, *c);
+                                            }
+                                        }
+                                    }
+                                    rb
+                                }
+                                BinOp::Mul => {
+                                    scale_acc(self, &mut rb, Some(a), false);
+                                    rb
+                                }
+                                BinOp::Div | BinOp::LogAddExp | BinOp::LogDiffExp => return None,
+                            }
+                        }
+                        (true, true) => {
+                            if !matches!(op, BinOp::Add | BinOp::Sub) {
+                                return None;
+                            }
+                            let ra = take_or_clone(&mut reps, &mut uses, a as usize)?;
+                            let rb = take_or_clone(&mut reps, &mut uses, b as usize)?;
+                            merge_acc(self, op, ra, rb)
+                        }
+                        (false, false) => continue,
+                    }
+                }
+            };
+            reps[i] = Some(acc);
         }
+
+        reps[root as usize].take().map(|acc| AffineForm {
+            offset: acc.offset,
+            terms: acc.terms.into_vec(),
+        })
     }
 }
 
