@@ -9,6 +9,8 @@
 //!
 //! [`CompiledDensity`]: crate::CompiledDensity
 
+mod predictors;
+
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -152,19 +154,14 @@ fn split(columns: &[Vec<u32>], order: &[usize]) -> Vec<Segment> {
     let mut out = Vec::new();
     let (mut pending, mut i) = (0, 0);
     while i < n {
-        // Longest stretch from `i` that is a run or a repeat in every column.
-        let mut end = n;
-        for c in &columns {
-            let step = c.get(i + 1).map_or(0, |b| b.wrapping_sub(c[i]));
-            let len = if step <= 1 {
-                1 + c[i..]
-                    .windows(2)
-                    .take_while(|w| w[1].wrapping_sub(w[0]) == step)
-                    .count()
-            } else {
-                1
-            };
-            end = end.min(i + len);
+        // Longest stretch from `i` that is a run or a repeat in every column. All columns advance
+        // together, so that a long run next to an irregular column is not walked again and again.
+        let step = |c: &Vec<u32>, i: usize| c[i + 1].wrapping_sub(c[i]);
+        let mut end = i + 1;
+        if end < n && columns.iter().all(|c| step(c, i) <= 1) {
+            while end < n && columns.iter().all(|c| step(c, end - 1) == step(c, i)) {
+                end += 1;
+            }
         }
         if end - i >= MIN_STRETCH {
             if pending < i {
@@ -992,7 +989,7 @@ impl ProgramBuilder {
                 builder = next_builder;
             }
         }
-        let (program, position) = builder.lay_out(&cur_roots);
+        let (program, position) = builder.lay_out_fused(&cur_roots);
         let old_position = |&id: &u32| position.get(id as usize).copied().unwrap_or(u32::MAX);
         (program, id_map.iter().map(old_position).collect())
     }
