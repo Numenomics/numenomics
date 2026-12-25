@@ -8,7 +8,7 @@
 use numenomics_core::result::RhatStatus;
 use serde::{Deserialize, Serialize};
 
-use crate::{is_exact_constant, median, rank_normalize};
+use crate::DiagWorkspace;
 
 /// Result of computing uncapped rank-normalized split-`Rhat`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -26,12 +26,12 @@ pub struct RhatResult {
 /// Classic split-`Rhat` on flat row-major equal-length split chains
 /// (`m` chains of length `n`, stored contiguously as `flat[c * n..(c + 1) * n]`).
 #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
-fn split_rhat_raw(flat: &[f64], m: usize, n: usize) -> f64 {
+pub(crate) fn split_rhat_raw(flat: &[f64], m: usize, n: usize, chain_means: &mut Vec<f64>) -> f64 {
     debug_assert_eq!(flat.len(), m * n);
     let m_f = m as f64;
     let n_f = n as f64;
 
-    let mut chain_means = Vec::with_capacity(m);
+    chain_means.clear();
     let mut sum_vars = 0.0;
 
     for ch in flat.chunks_exact(n) {
@@ -66,100 +66,8 @@ fn split_rhat_raw(flat: &[f64], m: usize, n: usize) -> f64 {
 /// Each element of `chains` is one chain of draws for a single parameter. All chains
 /// must have equal length `>= 4` and at least `1` chain must be provided.
 #[must_use]
-#[allow(clippy::float_cmp)]
 pub fn rank_split_rhat(chains: &[&[f64]]) -> RhatResult {
-    if chains.is_empty() || chains[0].len() < 4 || chains.iter().any(|c| c.len() != chains[0].len())
-    {
-        return RhatResult {
-            value: f64::NAN,
-            rhat_bulk: f64::NAN,
-            rhat_folded: f64::NAN,
-            status: RhatStatus::InsufficientDraws,
-        };
-    }
-
-    // Check for any NaN/Inf.
-    if chains.iter().any(|c| c.iter().any(|x| !x.is_finite())) {
-        return RhatResult {
-            value: f64::NAN,
-            rhat_bulk: f64::NAN,
-            rhat_folded: f64::NAN,
-            status: RhatStatus::InsufficientDraws,
-        };
-    }
-
-    // Exact constancy check (NO epsilon threshold: 1e-200 rescaling stays finite!).
-    let all_chains_constant = chains.iter().all(|c| is_exact_constant(c));
-    if all_chains_constant {
-        let first_val = chains[0][0];
-        let all_identical = chains.iter().all(|c| c[0] == first_val);
-        if all_identical {
-            return RhatResult {
-                value: f64::NAN,
-                rhat_bulk: f64::NAN,
-                rhat_folded: f64::NAN,
-                status: RhatStatus::UndefinedIdenticalConstants,
-            };
-        }
-        return RhatResult {
-            value: f64::INFINITY,
-            rhat_bulk: f64::INFINITY,
-            rhat_folded: f64::INFINITY,
-            status: RhatStatus::DivergentConstantChains,
-        };
-    }
-
-    let n = chains[0].len();
-    let half = n / 2;
-    let second_start = n - half;
-    let m = chains.len() * 2;
-
-    // Flatten split draws directly for global rank normalization (dropping middle draw if odd).
-    let mut flat = Vec::with_capacity(m * half);
-    for ch in chains {
-        flat.extend_from_slice(&ch[..half]);
-        flat.extend_from_slice(&ch[second_start..]);
-    }
-
-    // 1. Bulk rank-normalized split-Rhat (flat layout, zero Vec<Vec<f64>> copies)
-    let z_bulk = rank_normalize(&flat);
-    let rhat_bulk = split_rhat_raw(&z_bulk, m, half);
-
-    // 2. Folded rank-normalized split-Rhat on |x - median(x)|.
-    // Scale both terms by 0.5 before subtracting so extreme finite inputs (f64::MAX / -f64::MAX)
-    // never overflow to INFINITY; rank order is strictly preserved under positive scaling.
-    let med = median(&flat);
-    let half_med = med * 0.5;
-    for x in &mut flat {
-        *x = (*x * 0.5 - half_med).abs();
-    }
-    let z_folded = rank_normalize(&flat);
-    let rhat_folded = split_rhat_raw(&z_folded, m, half);
-
-    let value = if rhat_bulk.is_infinite() || rhat_folded.is_infinite() {
-        f64::INFINITY
-    } else if rhat_bulk.is_nan() && rhat_folded.is_nan() {
-        f64::NAN
-    } else if rhat_folded.is_nan() {
-        rhat_bulk
-    } else if rhat_bulk.is_nan() {
-        rhat_folded
-    } else {
-        rhat_bulk.max(rhat_folded)
-    };
-
-    let status = if value.is_infinite() {
-        RhatStatus::DivergentConstantChains
-    } else if value.is_nan() {
-        RhatStatus::UndefinedIdenticalConstants
-    } else {
-        RhatStatus::Finite
-    };
-
-    RhatResult {
-        value,
-        rhat_bulk,
-        rhat_folded,
-        status,
-    }
+    let n_draws = chains.first().map_or(0, |c| c.len());
+    let mut ws = DiagWorkspace::new(chains.len(), n_draws);
+    ws.rank_split_rhat(chains)
 }

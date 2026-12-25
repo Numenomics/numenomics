@@ -50,13 +50,12 @@ use numenomics_algo::nuts::{
     run_pooled_warmup_window,
 };
 use numenomics_core::rng::PhaseDomain;
+use numenomics_diag::DiagWorkspace;
 use serde::{Deserialize, Serialize};
 
 use crate::error::VNextError;
 use crate::laws::{StationaryKernel, target_rhat};
-use crate::num::{
-    bulk_ess, logsumexp, nested_rhat, normalize_log_weights, split_rhat, van_der_corput,
-};
+use crate::num::{logsumexp, nested_rhat_indexed, normalize_log_weights, van_der_corput};
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target, TargetEvaluator};
@@ -499,46 +498,111 @@ impl StationaryOutput {
 }
 
 /// Compute diagnostics of `chains[c][n][j]` with superchain map.
+///
+/// Parallelizes across coordinate tiles via [`crate::par::par_map`] (deterministic serial/parallel
+/// reduction order), reuses thread-local [`DiagWorkspace`] instances with fused
+/// `rank_split_rhat_and_bulk_ess`, and avoids tail-ESS FFTs and nested trace clones.
 pub fn convergence(chains: &[Vec<Vec<f64>>], superchain_of: &[usize], n_req: usize) -> Convergence {
     let d = chains.first().and_then(|c| c.first()).map_or(0, Vec::len);
     let k = superchain_of.iter().copied().max().map_or(1, |m| m + 1);
+    let rhat_target = target_rhat((n_req / k.max(1)).max(1));
+    if d == 0 {
+        return Convergence {
+            nested_rhat: 1.0,
+            split_rhat: 1.0,
+            ess_bulk: 0.0,
+            rhat_target,
+            within_rhat: 1.0,
+            within_ess: 0.0,
+        };
+    }
+
+    let n_chains = chains.len();
+    let n_draws_hint = chains.first().map_or(0, Vec::len);
+    let mut sc_groups: Vec<Vec<usize>> = vec![Vec::new(); k];
+    for (c, &sc) in superchain_of.iter().enumerate().take(n_chains) {
+        sc_groups[sc].push(c);
+    }
+    let m_min = sc_groups.iter().map(Vec::len).min().unwrap_or(0);
+    for g in &mut sc_groups {
+        g.truncate(m_min);
+    }
+
+    let chunk_size = (d / 32).clamp(1, 16);
+    let n_chunks = d.div_ceil(chunk_size);
+    let chunk_stats = par_map(n_chunks, |chunk_idx| {
+        let j0 = chunk_idx * chunk_size;
+        let j1 = (j0 + chunk_size).min(d);
+        let width = j1 - j0;
+
+        // Extract `width` adjacent coordinates per chain in one cache-friendly pass.
+        let mut per_chain_buf: Vec<Vec<f64>> =
+            chains.iter().map(|c| vec![0.0; width * c.len()]).collect();
+        for (c, ch) in chains.iter().enumerate() {
+            let len_c = ch.len();
+            let dst = &mut per_chain_buf[c];
+            for (t, step) in ch.iter().enumerate() {
+                let row = &step[j0..j1];
+                for local in 0..width {
+                    dst[local * len_c + t] = row[local];
+                }
+            }
+        }
+
+        let mut ws_single = DiagWorkspace::new(1, n_draws_hint);
+        let mut ws_all = DiagWorkspace::new(n_chains, n_draws_hint);
+        let mut refs: Vec<&[f64]> = Vec::with_capacity(n_chains);
+
+        let mut nr: f64 = 1.0;
+        let mut sr: f64 = 1.0;
+        let mut ess = f64::INFINITY;
+        let mut wr: f64 = 1.0;
+        let mut wess = f64::INFINITY;
+
+        for local in 0..width {
+            refs.clear();
+            for (c, ch) in chains.iter().enumerate() {
+                let len_c = ch.len();
+                refs.push(&per_chain_buf[c][local * len_c..(local + 1) * len_c]);
+            }
+
+            let mut ess_sum = 0.0;
+            for &tr in &refs {
+                let (r_one, e_one) = ws_single.rank_split_rhat_and_bulk_ess(&[tr]);
+                wr = wr.max(r_one.value);
+                if e_one.is_finite() {
+                    ess_sum += e_one;
+                }
+            }
+            wess = wess.min(ess_sum);
+
+            nr = nr.max(nested_rhat_indexed(&refs, &sc_groups));
+            let (r_all, e_all) = ws_all.rank_split_rhat_and_bulk_ess(&refs);
+            sr = sr.max(r_all.value);
+            ess = ess.min(e_all);
+        }
+
+        (nr, sr, ess, wr, wess)
+    });
+
     let mut nr: f64 = 1.0;
     let mut sr: f64 = 1.0;
     let mut ess = f64::INFINITY;
     let mut wr: f64 = 1.0;
     let mut wess = f64::INFINITY;
-    for j in 0..d {
-        let traces: Vec<Vec<f64>> = chains
-            .iter()
-            .map(|c| c.iter().map(|x| x[j]).collect())
-            .collect();
-        let mut ess_sum = 0.0;
-        for t in &traces {
-            let one = core::slice::from_ref(t);
-            wr = wr.max(split_rhat(one));
-            let e = bulk_ess(one);
-            if e.is_finite() {
-                ess_sum += e;
-            }
-        }
-        wess = wess.min(ess_sum);
-        let mut nested: Vec<Vec<Vec<f64>>> = vec![Vec::new(); k];
-        for (c, t) in traces.iter().enumerate() {
-            nested[superchain_of[c]].push(t.clone());
-        }
-        let m = nested.iter().map(Vec::len).min().unwrap_or(0);
-        for s in &mut nested {
-            s.truncate(m);
-        }
-        nr = nr.max(nested_rhat(&nested));
-        sr = sr.max(split_rhat(&traces));
-        ess = ess.min(bulk_ess(&traces));
+    for (c_nr, c_sr, c_ess, c_wr, c_wess) in chunk_stats {
+        nr = nr.max(c_nr);
+        sr = sr.max(c_sr);
+        ess = ess.min(c_ess);
+        wr = wr.max(c_wr);
+        wess = wess.min(c_wess);
     }
+
     Convergence {
         nested_rhat: nr,
         split_rhat: sr,
         ess_bulk: if ess.is_finite() { ess } else { 0.0 },
-        rhat_target: target_rhat((n_req / k.max(1)).max(1)),
+        rhat_target,
         within_rhat: wr,
         within_ess: if wess.is_finite() { wess } else { 0.0 },
     }
@@ -2492,5 +2556,94 @@ mod tests {
             assert!(!metastable.update(&rare_jump, 100, batch * 50));
         }
         assert!(metastable.update(&rare_jump, 100, 250));
+    }
+
+    #[test]
+    fn convergence_matches_serial_reference_bit_for_bit() {
+        use super::{Convergence, convergence, target_rhat};
+        use crate::num::{bulk_ess, nested_rhat, split_rhat};
+        use numenomics_core::rng::Substream;
+
+        let serial_ref = |chains: &[Vec<Vec<f64>>], superchain_of: &[usize], n_req: usize| {
+            let d = chains.first().and_then(|c| c.first()).map_or(0, Vec::len);
+            let k = superchain_of.iter().copied().max().map_or(1, |m| m + 1);
+            let mut nr: f64 = 1.0;
+            let mut sr: f64 = 1.0;
+            let mut ess = f64::INFINITY;
+            let mut wr: f64 = 1.0;
+            let mut wess = f64::INFINITY;
+            for j in 0..d {
+                let traces: Vec<Vec<f64>> = chains
+                    .iter()
+                    .map(|c| c.iter().map(|x| x[j]).collect())
+                    .collect();
+                let mut ess_sum = 0.0;
+                for t in &traces {
+                    let one = core::slice::from_ref(t);
+                    wr = wr.max(split_rhat(one));
+                    let e = bulk_ess(one);
+                    if e.is_finite() {
+                        ess_sum += e;
+                    }
+                }
+                wess = wess.min(ess_sum);
+                let mut nested: Vec<Vec<Vec<f64>>> = vec![Vec::new(); k];
+                for (c, t) in traces.iter().enumerate() {
+                    nested[superchain_of[c]].push(t.clone());
+                }
+                let m = nested.iter().map(Vec::len).min().unwrap_or(0);
+                for s in &mut nested {
+                    s.truncate(m);
+                }
+                nr = nr.max(nested_rhat(&nested));
+                sr = sr.max(split_rhat(&traces));
+                ess = ess.min(bulk_ess(&traces));
+            }
+            Convergence {
+                nested_rhat: nr,
+                split_rhat: sr,
+                ess_bulk: if ess.is_finite() { ess } else { 0.0 },
+                rhat_target: target_rhat((n_req / k.max(1)).max(1)),
+                within_rhat: wr,
+                within_ess: if wess.is_finite() { wess } else { 0.0 },
+            }
+        };
+
+        let mut rng = Substream::new(9876, PhaseDomain::Production, 5, 0);
+        // Test multiple dimensions, single & multi-superchain, uneven superchains, and constant coord.
+        for &(c_count, n_draws, d, sc_mod) in &[
+            (6_usize, 80_usize, 1_usize, 2_usize),
+            (6, 75, 19, 1),
+            (7, 64, 65, 3), // uneven superchain counts -> tests truncation
+        ] {
+            let mut chains: Vec<Vec<Vec<f64>>> = (0..c_count)
+                .map(|_| {
+                    (0..n_draws)
+                        .map(|_| {
+                            let mut row = vec![0.0; d];
+                            rng.fill_normal_f64(&mut row);
+                            row
+                        })
+                        .collect()
+                })
+                .collect();
+            // Inject a constant coordinate when d > 1
+            if d > 1 {
+                for ch in &mut chains {
+                    for row in ch {
+                        row[d - 1] = 7.0;
+                    }
+                }
+            }
+            let sc: Vec<usize> = (0..c_count).map(|c| c % sc_mod).collect();
+            let got = convergence(&chains, &sc, 200);
+            let want = serial_ref(&chains, &sc, 200);
+            assert_eq!(got.nested_rhat.to_bits(), want.nested_rhat.to_bits());
+            assert_eq!(got.split_rhat.to_bits(), want.split_rhat.to_bits());
+            assert_eq!(got.ess_bulk.to_bits(), want.ess_bulk.to_bits());
+            assert_eq!(got.within_rhat.to_bits(), want.within_rhat.to_bits());
+            assert_eq!(got.within_ess.to_bits(), want.within_ess.to_bits());
+            assert_eq!(got.rhat_target.to_bits(), want.rhat_target.to_bits());
+        }
     }
 }

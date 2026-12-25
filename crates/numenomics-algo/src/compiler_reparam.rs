@@ -42,8 +42,7 @@ use numenomics_core::result::{
     ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload,
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
-use numenomics_diag::ess::bulk_tail_ess;
-use numenomics_diag::rhat::rank_split_rhat;
+use numenomics_diag::DiagWorkspace;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -2557,18 +2556,44 @@ fn assemble_reparam_result(
 
     let total = n_draws * n_chains * n_params;
     let mut col_major = vec![0.0; total];
-    for p in 0..n_params {
-        let param_base = p * n_draws * n_chains;
-        for (c, ch) in chains.iter().enumerate() {
-            let dst_slice =
-                &mut col_major[param_base + c * n_draws..param_base + (c + 1) * n_draws];
-            for (d, dst_slot) in dst_slice.iter_mut().enumerate() {
-                *dst_slot = ch.draws[d * n_params + p];
+    if total > 0 {
+        const TILE: usize = 64;
+        let stride_p = n_draws * n_chains;
+        let pack_band = |(band_idx, band_out): (usize, &mut [f64])| {
+            let p0 = band_idx * TILE;
+            let p_len = band_out.len() / stride_p;
+            let mut tile = vec![0.0; TILE * TILE];
+            for (c, ch) in chains.iter().enumerate() {
+                let c_off = c * n_draws;
+                for d0 in (0..n_draws).step_by(TILE) {
+                    let d_len = (d0 + TILE).min(n_draws) - d0;
+                    for dd in 0..d_len {
+                        let src = &ch.draws[(d0 + dd) * n_params + p0..];
+                        for dp in 0..p_len {
+                            tile[dp * TILE + dd] = src[dp];
+                        }
+                    }
+                    for dp in 0..p_len {
+                        let dst_start = dp * stride_p + c_off + d0;
+                        band_out[dst_start..dst_start + d_len]
+                            .copy_from_slice(&tile[dp * TILE..dp * TILE + d_len]);
+                    }
+                }
             }
-        }
+        };
+        #[cfg(feature = "parallel")]
+        col_major
+            .par_chunks_mut(TILE * stride_p)
+            .enumerate()
+            .for_each(pack_band);
+        #[cfg(not(feature = "parallel"))]
+        col_major
+            .chunks_mut(TILE * stride_p)
+            .enumerate()
+            .for_each(pack_band);
     }
 
-    let compute_param_diag = |p: usize| {
+    let compute_param_diag = |ws: &mut DiagWorkspace, p: usize| {
         let param_base = p * n_draws * n_chains;
         let chain_slices: Vec<&[f64]> = (0..n_chains)
             .map(|c| {
@@ -2577,8 +2602,9 @@ fn assemble_reparam_result(
             })
             .collect();
 
-        let rhat = rank_split_rhat(&chain_slices);
-        let ess = bulk_tail_ess(&chain_slices);
+        let fused = ws.rank_split_rhat_and_ess(&chain_slices);
+        let rhat = fused.rhat;
+        let ess = fused.ess;
 
         let param_all = &col_major[param_base..param_base + n_draws * n_chains];
         let total_n = param_all.len() as f64;
@@ -2610,10 +2636,18 @@ fn assemble_reparam_result(
     #[cfg(feature = "parallel")]
     let param_diags: Vec<_> = (0..n_params)
         .into_par_iter()
-        .map(compute_param_diag)
+        .map_init(
+            || DiagWorkspace::new(n_chains, n_draws),
+            |ws, p| compute_param_diag(ws, p),
+        )
         .collect();
     #[cfg(not(feature = "parallel"))]
-    let param_diags: Vec<_> = (0..n_params).map(compute_param_diag).collect();
+    let param_diags: Vec<_> = {
+        let mut ws = DiagWorkspace::new(n_chains, n_draws);
+        (0..n_params)
+            .map(|p| compute_param_diag(&mut ws, p))
+            .collect()
+    };
 
     let mut split_rank_rhat = Vec::with_capacity(n_params);
     let mut rhat_status = Vec::with_capacity(n_params);

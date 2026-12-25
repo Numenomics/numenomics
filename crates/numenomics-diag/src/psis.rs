@@ -19,7 +19,7 @@
 use numenomics_core::result::{ImportanceDiagnostics, TailIndexOutcome, TailIndexQuality};
 use serde::{Deserialize, Serialize};
 
-use crate::is_exact_constant;
+use crate::{f64_to_sortable_u64, is_exact_constant};
 
 /// Bernoulli numbers `B_{2r} / (2r)!` for `r = 1..=7` (DLMF 25.11.43).
 const BERN_OVER_FACT: [f64; 7] = [
@@ -649,24 +649,31 @@ pub fn compute_hz_psis(log_weights: &[f64], policy: TiedWeightsPolicy) -> HzPsis
 pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -> HzPsisResult {
     let policy = config.policy;
     let s = log_weights.len();
-    // Reject NaN or +infinity, while permitting legitimate zero-weight particles (-infinity).
-    if s < 5
-        || log_weights
-            .iter()
-            .any(|&w| w.is_nan() || w == f64::INFINITY)
-    {
+    // Single pass: validate finiteness (allow -inf, reject NaN / +inf), find max_lw, and
+    // check exact constancy.
+    if s < 5 {
         let (norm_lw, ess_is) = normalize_log_weights_and_ess(log_weights);
         return empty_fail_result(norm_lw, ess_is, 0);
     }
-
-    let max_lw = log_weights
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    let (norm_lw, ess_is) = normalize_log_weights_and_ess(log_weights);
+    let first_lw = log_weights[0];
+    let mut max_lw = f64::NEG_INFINITY;
+    let mut all_const = true;
+    for &w in log_weights {
+        if w.is_nan() || w == f64::INFINITY {
+            let (norm_lw, ess_is) = normalize_log_weights_and_ess(log_weights);
+            return empty_fail_result(norm_lw, ess_is, 0);
+        }
+        if w > max_lw {
+            max_lw = w;
+        }
+        #[allow(clippy::float_cmp)]
+        if w != first_lw {
+            all_const = false;
+        }
+    }
     if !max_lw.is_finite() {
         // All weights are -inf (zero mass).
-        return empty_fail_result(norm_lw, ess_is, 0);
+        return empty_fail_result(vec![f64::NEG_INFINITY; s], 0.0, 0);
     }
 
     // Standard tail length M = min(floor(0.2 * S), floor(3 * sqrt(S))) (Paper 14 Algorithm 1 Step 1).
@@ -675,49 +682,84 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
     let s_f = s as f64;
     let m = ((0.2 * s_f).floor() as usize).min((3.0 * s_f.sqrt()).floor() as usize);
     if m < 5 || m >= s {
+        let (norm_lw, ess_is) = normalize_log_weights_and_ess(log_weights);
         return empty_fail_result(norm_lw, ess_is, 0);
     }
 
-    // Exact tied-weights detection.
-    if is_exact_constant(log_weights) {
-        return tied_result(policy, norm_lw, ess_is, 0);
+    // Exact tied-weights detection (all weights finite and equal).
+    if all_const || is_exact_constant(log_weights) {
+        let norm_lw = vec![-s_f.ln(); s];
+        return tied_result(policy, norm_lw, s_f, 0);
     }
 
-    // Convert to overflow-free scaled linear weights w_i = exp(lw_i - max_lw) in [0, 1].
-    // Legitimate zero-weight particles (lw_i == -inf) map cleanly to w_i == 0.0.
-    let w_scaled: Vec<f64> = log_weights
-        .iter()
-        .map(|&lw| {
-            if lw.is_finite() {
-                (lw - max_lw).exp()
-            } else {
-                0.0
-            }
-        })
-        .collect();
+    // Single O(S) exp() pass: compute overflow-free scaled linear weights w_i = exp(lw_i - max_lw)
+    // in [0, 1] together with sum_exp and sum_w2 for Kish ESS (replaces 3 redundant exp() passes).
+    let mut w_scaled = Vec::with_capacity(s);
+    let mut sum_exp = 0.0_f64;
+    let mut sum_w2 = 0.0_f64;
+    for &lw in log_weights {
+        let w = if lw.is_finite() {
+            (lw - max_lw).exp()
+        } else {
+            0.0
+        };
+        w_scaled.push(w);
+        sum_exp += w;
+        sum_w2 += w * w;
+    }
+    let ess_is = if sum_exp > 0.0 && sum_w2 > 0.0 && sum_exp.is_finite() && sum_w2.is_finite() {
+        (sum_exp * sum_exp) / sum_w2
+    } else {
+        0.0
+    };
+
+    let build_raw_norm_lw = || -> Vec<f64> {
+        if sum_exp <= 0.0 || !sum_exp.is_finite() {
+            return vec![f64::NEG_INFINITY; s];
+        }
+        let log_sum_exp_shifted = sum_exp.ln();
+        log_weights
+            .iter()
+            .map(|&lw| {
+                if lw.is_finite() {
+                    (lw - max_lw) - log_sum_exp_shifted
+                } else {
+                    f64::NEG_INFINITY
+                }
+            })
+            .collect()
+    };
 
     // Partition at `threshold_idx` in O(S) and sort only the top `m` indices in O(M log M).
-    // Tie-breaking by original index `(w_scaled[i], i)` matches stable mergesort bit-for-bit.
-    let mut order: Vec<usize> = (0..s).collect();
+    // Sorting direct `(sortable_u64, orig_idx)` tuples avoids indirect slice loads while matching
+    // stable `(w_scaled[i].total_cmp, i)` ordering bit-for-bit.
+    let mut order: Vec<(u64, usize)> = w_scaled
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| (f64_to_sortable_u64(w), i))
+        .collect();
     let threshold_idx = s - m - 1;
-    let cmp_stable =
-        |&a: &usize, &b: &usize| w_scaled[a].total_cmp(&w_scaled[b]).then_with(|| a.cmp(&b));
-    order.select_nth_unstable_by(threshold_idx, cmp_stable);
-    let u = w_scaled[order[threshold_idx]];
-    let tail_indices = &mut order[s - m..];
-    tail_indices.sort_unstable_by(cmp_stable);
-    let tail: Vec<f64> = tail_indices.iter().map(|&idx| w_scaled[idx]).collect();
-    let exceedances: Vec<f64> = tail.iter().map(|&w| w - u).collect();
+    order.select_nth_unstable(threshold_idx);
+    let u = w_scaled[order[threshold_idx].1];
+    let tail_pairs = &mut order[s - m..];
+    tail_pairs.sort_unstable();
+    let mut tail = Vec::with_capacity(m);
+    let mut exceedances = Vec::with_capacity(m);
+    for &(_, idx) in tail_pairs.iter() {
+        let w = w_scaled[idx];
+        tail.push(w);
+        exceedances.push(w - u);
+    }
 
     // If all tail exceedances are zero (tied upper tail).
     if exceedances[m - 1] <= 0.0 {
-        return tied_result(policy, norm_lw, ess_is, m);
+        return tied_result(policy, build_raw_norm_lw(), ess_is, m);
     }
 
     // Paper 14 Algorithm 2: single Zhang–Stephens fit yielding both WIP-shrunk (`k_std`)
     // and unshrunk (`k_raw`) shapes with shared scale `sigma_std == sig_raw`.
     let Some(gpd) = fit_gpd_zhang_stephens(&exceedances) else {
-        return empty_fail_result(norm_lw, ess_is, m);
+        return empty_fail_result(build_raw_norm_lw(), ess_is, m);
     };
     let k_std = gpd.k_wip;
     let sigma_std = gpd.sigma;
@@ -769,16 +811,8 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
 
     // Paper 14 Algorithm 1 tail smoothing in max-shifted log space (never adding `max_lw` back
     // before normalization, preserving exact shift invariance even for shifts like `-2^52`).
-    let mut smoothed_shifted: Vec<f64> = log_weights
-        .iter()
-        .map(|&lw| {
-            if lw.is_finite() {
-                lw - max_lw
-            } else {
-                f64::NEG_INFINITY
-            }
-        })
-        .collect();
+    // Update the `m` tail entries in `w_scaled` directly so normalizing `smoothed_log_weights`
+    // needs ZERO additional O(S) `exp()` passes!
     let w_max = tail[m - 1];
     let c_reg = if config.c_reg.is_finite() && config.c_reg > 0.0 {
         config.c_reg
@@ -791,38 +825,43 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
         0.96
     };
 
+    let mut tail_log_w = Vec::with_capacity(m);
     let delta_used = if k_std <= 0.0 || k_std >= 1.0 {
         // Step 4: boundary fallback (k <= 0 or k >= 1) uses capped midpoint quantiles.
-        for (rank_0, &orig_idx) in tail_indices.iter().enumerate() {
+        for (rank_0, &(_, orig_idx)) in tail_pairs.iter().enumerate() {
             let one_minus_p = (((m - 1 - rank_0) as f64) + 0.5) / m_f;
             let q_gpd = gpd_quantile_from_tail_prob(one_minus_p, k_std, sigma_std);
             let w_new = (u + q_gpd).min(w_max);
-            smoothed_shifted[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
-                w_new.ln()
+            if w_new > 0.0 && w_new.is_finite() {
+                w_scaled[orig_idx] = w_new;
+                tail_log_w.push(w_new.ln());
             } else {
-                f64::NEG_INFINITY
-            };
+                w_scaled[orig_idx] = 0.0;
+                tail_log_w.push(f64::NEG_INFINITY);
+            }
         }
         0.5
     } else {
         match config.mode {
             HzPsisMode::StandardMidpoint => {
-                for (rank_0, &orig_idx) in tail_indices.iter().enumerate() {
+                for (rank_0, &(_, orig_idx)) in tail_pairs.iter().enumerate() {
                     let one_minus_p = (((m - 1 - rank_0) as f64) + 0.5) / m_f;
                     let q_gpd = gpd_quantile_from_tail_prob(one_minus_p, k_std, sigma_std);
                     let w_new = (u + q_gpd).min(w_max);
-                    smoothed_shifted[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
-                        w_new.ln()
+                    if w_new > 0.0 && w_new.is_finite() {
+                        w_scaled[orig_idx] = w_new;
+                        tail_log_w.push(w_new.ln());
                     } else {
-                        f64::NEG_INFINITY
-                    };
+                        w_scaled[orig_idx] = 0.0;
+                        tail_log_w.push(f64::NEG_INFINITY);
+                    }
                 }
                 0.5
             }
             HzPsisMode::SeReg => {
                 let (delta_reg, k_eval) =
                     hz_psis_offset(k_std, m, c_reg, k_eval_cap, config.exact_offset);
-                for (rank_0, &orig_idx) in tail_indices.iter().enumerate() {
+                for (rank_0, &(_, orig_idx)) in tail_pairs.iter().enumerate() {
                     // p_j = (j - delta_reg) / M => 1 - p_j = (M - j + delta_reg) / M
                     let one_minus_p = (((m - 1 - rank_0) as f64) + delta_reg) / m_f;
                     let q_gpd = gpd_quantile_from_tail_prob(one_minus_p, k_eval, sigma_std);
@@ -830,11 +869,13 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
                     if config.truncate_max {
                         w_new = w_new.min(w_max);
                     }
-                    smoothed_shifted[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
-                        w_new.ln()
+                    if w_new > 0.0 && w_new.is_finite() {
+                        w_scaled[orig_idx] = w_new;
+                        tail_log_w.push(w_new.ln());
                     } else {
-                        f64::NEG_INFINITY
-                    };
+                        w_scaled[orig_idx] = 0.0;
+                        tail_log_w.push(f64::NEG_INFINITY);
+                    }
                 }
                 delta_reg
             }
@@ -851,18 +892,20 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
                     hurwitz_zero_offset_fast(k_eval)
                 }
                 .unwrap_or(0.5);
-                for (rank_0, &orig_idx) in tail_indices.iter().enumerate() {
+                for (rank_0, &(_, orig_idx)) in tail_pairs.iter().enumerate() {
                     let one_minus_p = (((m - 1 - rank_0) as f64) + delta_star) / m_f;
                     let q_gpd = gpd_quantile_from_tail_prob(one_minus_p, k_eval, sigma_std);
                     let mut w_new = u + q_gpd;
                     if config.truncate_max {
                         w_new = w_new.min(w_max);
                     }
-                    smoothed_shifted[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
-                        w_new.ln()
+                    if w_new > 0.0 && w_new.is_finite() {
+                        w_scaled[orig_idx] = w_new;
+                        tail_log_w.push(w_new.ln());
                     } else {
-                        f64::NEG_INFINITY
-                    };
+                        w_scaled[orig_idx] = 0.0;
+                        tail_log_w.push(f64::NEG_INFINITY);
+                    }
                 }
                 delta_star
             }
@@ -885,22 +928,62 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
                 } else {
                     1.0
                 };
-                for (rank_0, &orig_idx) in tail_indices.iter().enumerate() {
+                for (rank_0, &(_, orig_idx)) in tail_pairs.iter().enumerate() {
                     let mut w_new = u + q_mid[rank_0] * scale_factor;
                     if config.truncate_max {
                         w_new = w_new.min(w_max);
                     }
-                    smoothed_shifted[orig_idx] = if w_new > 0.0 && w_new.is_finite() {
-                        w_new.ln()
+                    if w_new > 0.0 && w_new.is_finite() {
+                        w_scaled[orig_idx] = w_new;
+                        tail_log_w.push(w_new.ln());
                     } else {
-                        f64::NEG_INFINITY
-                    };
+                        w_scaled[orig_idx] = 0.0;
+                        tail_log_w.push(f64::NEG_INFINITY);
+                    }
                 }
                 0.5
             }
         }
     };
-    let (smoothed_log_weights, _) = normalize_log_weights_and_ess(&smoothed_shifted);
+
+    let sum_smoothed: f64 = w_scaled.iter().sum();
+    let smoothed_log_weights = if sum_smoothed > 0.0 && sum_smoothed.is_finite() {
+        let log_sum_smoothed = sum_smoothed.ln();
+        let mut out: Vec<f64> = log_weights
+            .iter()
+            .map(|&lw| {
+                if lw.is_finite() {
+                    (lw - max_lw) - log_sum_smoothed
+                } else {
+                    f64::NEG_INFINITY
+                }
+            })
+            .collect();
+        for (&(_, orig_idx), &tl) in tail_pairs.iter().zip(tail_log_w.iter()) {
+            out[orig_idx] = if tl.is_finite() {
+                tl - log_sum_smoothed
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        out
+    } else {
+        // Fallback for extreme overflow in un-truncated tail weights.
+        let mut smoothed_shifted: Vec<f64> = log_weights
+            .iter()
+            .map(|&lw| {
+                if lw.is_finite() {
+                    lw - max_lw
+                } else {
+                    f64::NEG_INFINITY
+                }
+            })
+            .collect();
+        for (&(_, orig_idx), &tl) in tail_pairs.iter().zip(tail_log_w.iter()) {
+            smoothed_shifted[orig_idx] = tl;
+        }
+        normalize_log_weights_and_ess(&smoothed_shifted).0
+    };
 
     let quality = classify_tail_index(k_std);
 
@@ -918,5 +1001,105 @@ pub fn compute_hz_psis_with_config(log_weights: &[f64], config: &HzPsisConfig) -
         tail_len: m,
         delta_used,
         smoothed_log_weights,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_core::rng::{PhaseDomain, Substream};
+
+    #[test]
+    fn single_pass_psis_extreme_shifts_neg_inf_and_tied_weights() {
+        let mut rng = Substream::new(2026, PhaseDomain::Production, 14, 0);
+        let s = 400;
+        // Half-integer log-weights are exact under addition of -2^52 (ULP = 0.5 in (-2^52, -2^51]).
+        let base_lw: Vec<f64> = (0..s)
+            .map(|i| {
+                if i % 5 == 0 {
+                    f64::NEG_INFINITY
+                } else {
+                    (-0.7 * rng.uniform_f64().ln() * 2.0).round() * 0.5
+                }
+            })
+            .collect();
+
+        // Extreme shift -2^52 (exact power-of-two shift) across all 4 smoothing modes.
+        let shift = -f64::from_bits(0x4330_0000_0000_0000); // -2^52 exact
+        let shifted_lw: Vec<f64> = base_lw
+            .iter()
+            .map(|&w| if w.is_finite() { w + shift } else { w })
+            .collect();
+
+        let modes = [
+            HzPsisMode::SeReg,
+            HzPsisMode::PureOffset { k_cap: 0.92 },
+            HzPsisMode::Analytic,
+            HzPsisMode::StandardMidpoint,
+        ];
+        for mode in modes {
+            let cfg = HzPsisConfig {
+                mode,
+                ..HzPsisConfig::default()
+            };
+            let r_base = compute_hz_psis_with_config(&base_lw, &cfg);
+            let r_shift = compute_hz_psis_with_config(&shifted_lw, &cfg);
+            assert_eq!(r_base.tail_len, r_shift.tail_len);
+            assert!(
+                (r_base.k_hat.unwrap() - r_shift.k_hat.unwrap()).abs() < 1e-12,
+                "mode={mode:?}: k_hat drift under -2^52 shift"
+            );
+            assert!(
+                (r_base.ess_is - r_shift.ess_is).abs() < 1e-10,
+                "mode={mode:?}: ess_is drift under -2^52 shift"
+            );
+            // Normalized smoothed weights must sum to 1.0 and preserve -inf positions.
+            let mut sum_w = 0.0;
+            for (i, (&a, &b)) in r_base
+                .smoothed_log_weights
+                .iter()
+                .zip(r_shift.smoothed_log_weights.iter())
+                .enumerate()
+            {
+                if base_lw[i].is_infinite() {
+                    assert_eq!(a, f64::NEG_INFINITY);
+                    assert_eq!(b, f64::NEG_INFINITY);
+                } else {
+                    assert!(
+                        (a - b).abs() < 1e-11,
+                        "mode={mode:?} idx={i}: shift diff a={a} b={b}"
+                    );
+                    sum_w += a.exp();
+                }
+            }
+            assert!(
+                (sum_w - 1.0).abs() < 1e-11,
+                "mode={mode:?}: smoothed weights sum = {sum_w}"
+            );
+        }
+
+        // All -inf weights -> Fail with 0 ESS and all -inf smoothed weights
+        let all_neg_inf = vec![f64::NEG_INFINITY; 100];
+        let r_inf = compute_hz_psis(&all_neg_inf, TiedWeightsPolicy::Undefined);
+        assert_eq!(r_inf.quality, TailIndexQuality::Fail);
+        assert_eq!(r_inf.ess_is, 0.0);
+        assert!(
+            r_inf
+                .smoothed_log_weights
+                .iter()
+                .all(|&x| x == f64::NEG_INFINITY)
+        );
+
+        // Tied weights at extreme shift (-2^52): both policies work cleanly
+        let tied = vec![shift; 200];
+        let r_tied_u = compute_hz_psis(&tied, TiedWeightsPolicy::Undefined);
+        assert_eq!(r_tied_u.tail_index, TailIndexOutcome::TiedWeightsUndefined);
+        assert!((r_tied_u.ess_is - 200.0).abs() < 1e-12);
+        let r_tied_s = compute_hz_psis(&tied, TiedWeightsPolicy::Sentinel(0.25));
+        assert_eq!(
+            r_tied_s.tail_index,
+            TailIndexOutcome::TiedWeightsSentinel(0.25)
+        );
+        assert_eq!(r_tied_s.quality, TailIndexQuality::Good);
     }
 }

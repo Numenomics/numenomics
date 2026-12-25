@@ -327,13 +327,50 @@ pub fn nested_rhat(chains: &[Vec<Vec<f64>>]) -> f64 {
     (1.0 + b / w).sqrt()
 }
 
-/// Classical Gelman–Rubin potential scale reduction over equal-length chains.
-pub fn classical_rhat(chains: &[Vec<f64>]) -> f64 {
+/// Zero-allocation nested R-hat over borrowed chain slices `traces[c]` grouped into
+/// superchains `groups[k] = [chain indices]` (truncated to equal subchain count per group).
+/// Produces bit-identical results to [`nested_rhat`] without cloning traces.
+pub(crate) fn nested_rhat_indexed(traces: &[&[f64]], groups: &[Vec<usize>]) -> f64 {
+    let k = groups.len();
+    if k < 2 {
+        let flat: Vec<&[f64]> = groups
+            .iter()
+            .flat_map(|g| g.iter().map(|&c| traces[c]))
+            .collect();
+        return classical_rhat_slices(&flat);
+    }
+    let m = groups[0].len();
+    let mut super_means = Vec::with_capacity(k);
+    let mut w_tilde = Vec::with_capacity(k);
+    let mut chain_means = Vec::with_capacity(m);
+    for sc in groups {
+        chain_means.clear();
+        let mut within_sum = 0.0;
+        for &c in sc {
+            let tr = traces[c];
+            chain_means.push(mean(tr));
+            within_sum += variance(tr);
+        }
+        let sm = mean(&chain_means);
+        super_means.push(sm);
+        let between_sub = if m > 1 { variance(&chain_means) } else { 0.0 };
+        let within = within_sum / m.max(1) as f64;
+        w_tilde.push(between_sub + within);
+    }
+    let b = variance(&super_means);
+    let w = mean(&w_tilde);
+    if !(w > 0.0) {
+        return if b > 0.0 { f64::INFINITY } else { 1.0 };
+    }
+    (1.0 + b / w).sqrt()
+}
+
+fn classical_rhat_slices(chains: &[&[f64]]) -> f64 {
     let m = chains.len();
     if m < 2 {
         return 1.0;
     }
-    let n = chains.iter().map(Vec::len).min().unwrap_or(0);
+    let n = chains.iter().map(|c| c.len()).min().unwrap_or(0);
     if n < 2 {
         return f64::INFINITY;
     }
@@ -347,16 +384,22 @@ pub fn classical_rhat(chains: &[Vec<f64>]) -> f64 {
     (var_plus / w).sqrt()
 }
 
+/// Classical Gelman–Rubin potential scale reduction over equal-length chains.
+pub fn classical_rhat(chains: &[Vec<f64>]) -> f64 {
+    let refs: Vec<&[f64]> = chains.iter().map(Vec::as_slice).collect();
+    classical_rhat_slices(&refs)
+}
+
 /// Rank-normalized split R-hat of `chains[c][n]` via `numenomics-diag`.
 pub fn split_rhat(chains: &[Vec<f64>]) -> f64 {
     let refs: Vec<&[f64]> = chains.iter().map(Vec::as_slice).collect();
     numenomics_diag::rhat::rank_split_rhat(&refs).value
 }
 
-/// Bulk ESS of `chains[c][n]` via `numenomics-diag`.
+/// Bulk ESS of `chains[c][n]` via `numenomics-diag` (bulk-only fast path, skipping tail FFTs).
 pub fn bulk_ess(chains: &[Vec<f64>]) -> f64 {
     let refs: Vec<&[f64]> = chains.iter().map(Vec::as_slice).collect();
-    numenomics_diag::ess::bulk_tail_ess(&refs).ess_bulk
+    numenomics_diag::ess::bulk_ess_only(&refs)
 }
 
 /// Halton radical inverse in base 2 (van der Corput) of `i + 1` — deterministic jitter.
