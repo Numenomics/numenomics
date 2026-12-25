@@ -412,36 +412,52 @@ fn row_max_nan_propagating(row: &[f64]) -> f64 {
     m
 }
 
-/// Row-wise `lse[i] = m_i + ln(sum_j exp(x[i, j] - m_i))` with batched AVX2+FMA `vmath::exp`
-/// and `vmath::ln`. Caches normalized softmax weights `exp(x[i, j] - m_i) / sum_i` in `work`
-/// so the reverse pass needs zero exponentials (and still uses ~44% less aux memory than
-/// `cols - 1` sequential `LogAddExp` passes).
-fn log_sum_exp_rows_forward(
-    rows: usize,
+/// Direct row-wise 2-pass `LogSumExp` for tiny matrices with zero large stack buffer zero-fill.
+#[inline]
+fn log_sum_exp_rows_direct(cols: usize, x: &[f64], out: &mut [f64], work: &mut [f64]) {
+    for ((row, o), w_row) in x
+        .chunks_exact(cols)
+        .zip(out.iter_mut())
+        .zip(work.chunks_exact_mut(cols))
+    {
+        let m = row_max_nan_propagating(row);
+        if m.is_finite() {
+            let mut sum = 0.0_f64;
+            for (w, &v) in w_row.iter_mut().zip(row) {
+                let e = (v - m).exp();
+                *w = e;
+                sum += e;
+            }
+            let inv = 1.0 / sum;
+            for w in w_row.iter_mut() {
+                *w *= inv;
+            }
+            *o = m + sum.ln();
+        } else if m == f64::NEG_INFINITY {
+            w_row.fill(0.0);
+            *o = f64::NEG_INFINITY;
+        } else {
+            w_row.fill(f64::NAN);
+            *o = m;
+        }
+    }
+}
+
+/// Batched AVX2+FMA `vmath::exp` and `vmath::ln` path sized to `BUF` elements (`HALF = BUF / 2`
+/// max rows per chunk). Writing `vmath::ln` directly into `out_chunk` eliminates the `ln_sums`
+/// buffer and keeps stack zero-init minimal.
+#[inline(never)]
+fn log_sum_exp_rows_batched<const BUF: usize, const HALF: usize>(
     cols: usize,
     x: &[f64],
     out: &mut [f64],
     work: &mut [f64],
 ) {
-    if rows == 0 {
-        return;
-    }
-    if cols == 0 {
-        out.fill(f64::NEG_INFINITY);
-        return;
-    }
-    if cols == 1 {
-        out.copy_from_slice(x);
-        return;
-    }
-    const BUF: usize = 1024;
     let mut shifted = [0.0_f64; BUF];
     if cols <= BUF {
-        let rows_per_batch = (BUF / cols).max(1);
-        // `cols >= 2` implies `rows_per_batch <= BUF / 2`.
-        let mut maxes = [0.0_f64; BUF / 2];
-        let mut sums = [0.0_f64; BUF / 2];
-        let mut ln_sums = [0.0_f64; BUF / 2];
+        let rows_per_batch = (BUF / cols).max(1).min(HALF);
+        let mut maxes = [0.0_f64; HALF];
+        let mut sums = [0.0_f64; HALF];
         for ((row_chunk, out_chunk), work_chunk) in x
             .chunks(rows_per_batch * cols)
             .zip(out.chunks_mut(rows_per_batch))
@@ -475,9 +491,9 @@ fn log_sum_exp_rows_forward(
                         *p *= inv;
                     }
                 }
-                vmath::ln(&sums[..nr], &mut ln_sums[..nr]);
+                vmath::ln(&sums[..nr], out_chunk);
                 for r in 0..nr {
-                    out_chunk[r] = maxes[r] + ln_sums[r];
+                    out_chunk[r] += maxes[r];
                 }
             } else {
                 for r in 0..nr {
@@ -536,6 +552,130 @@ fn log_sum_exp_rows_forward(
             }
             *o = m + sum.ln();
         }
+    }
+}
+
+/// Single-chunk AVX2+FMA fast path for small matrices (`rows * cols <= 64`, e.g. `hmm42` 12×3).
+/// Uses only 1 KB of stack scratch (20× less than the 20 KB general path), writes `vmath::ln`
+/// directly into `out`, and specializes `cols == 3` to eliminate inner variable-trip loops.
+#[inline(never)]
+fn log_sum_exp_rows_small64(
+    rows: usize,
+    cols: usize,
+    x: &[f64],
+    out: &mut [f64],
+    work: &mut [f64],
+) {
+    let mut shifted = [0.0_f64; 64];
+    let mut maxes = [0.0_f64; 32];
+    let mut sums = [0.0_f64; 32];
+    let total = rows * cols;
+    let mut all_finite = true;
+    if cols == 3 {
+        for r in 0..rows {
+            let base = r * 3;
+            let (a, b, c) = (x[base], x[base + 1], x[base + 2]);
+            let mut m = a;
+            if b.is_nan() || b > m {
+                m = b;
+            }
+            if c.is_nan() || c > m {
+                m = c;
+            }
+            maxes[r] = m;
+            all_finite &= m.is_finite();
+        }
+        if all_finite {
+            for r in 0..rows {
+                let base = r * 3;
+                let m = maxes[r];
+                shifted[base] = x[base] - m;
+                shifted[base + 1] = x[base + 1] - m;
+                shifted[base + 2] = x[base + 2] - m;
+            }
+            vmath::exp(&shifted[..total], &mut work[..total]);
+            for r in 0..rows {
+                let base = r * 3;
+                let sum = work[base] + work[base + 1] + work[base + 2];
+                sums[r] = sum;
+                let inv = 1.0 / sum;
+                work[base] *= inv;
+                work[base + 1] *= inv;
+                work[base + 2] *= inv;
+            }
+            vmath::ln(&sums[..rows], out);
+            for r in 0..rows {
+                out[r] += maxes[r];
+            }
+            return;
+        }
+    } else {
+        for r in 0..rows {
+            let row = &x[r * cols..(r + 1) * cols];
+            let m = row_max_nan_propagating(row);
+            maxes[r] = m;
+            all_finite &= m.is_finite();
+        }
+        if all_finite {
+            for r in 0..rows {
+                let m = maxes[r];
+                let row = &x[r * cols..(r + 1) * cols];
+                let dst = &mut shifted[r * cols..(r + 1) * cols];
+                for (d, &v) in dst.iter_mut().zip(row) {
+                    *d = v - m;
+                }
+            }
+            vmath::exp(&shifted[..total], &mut work[..total]);
+            for r in 0..rows {
+                let w_row = &mut work[r * cols..(r + 1) * cols];
+                let sum: f64 = w_row.iter().sum();
+                sums[r] = sum;
+                let inv = 1.0 / sum;
+                for p in w_row {
+                    *p *= inv;
+                }
+            }
+            vmath::ln(&sums[..rows], out);
+            for r in 0..rows {
+                out[r] += maxes[r];
+            }
+            return;
+        }
+    }
+    log_sum_exp_rows_direct(cols, x, out, work);
+}
+
+/// Row-wise `lse[i] = m_i + ln(sum_j exp(x[i, j] - m_i))` with batched AVX2+FMA `vmath::exp`
+/// and `vmath::ln`. Caches normalized softmax weights `exp(x[i, j] - m_i) / sum_i` in `work`
+/// so the reverse pass needs zero exponentials (and still uses ~44% less aux memory than
+/// `cols - 1` sequential `LogAddExp` passes).
+fn log_sum_exp_rows_forward(
+    rows: usize,
+    cols: usize,
+    x: &[f64],
+    out: &mut [f64],
+    work: &mut [f64],
+) {
+    if rows == 0 {
+        return;
+    }
+    if cols == 0 {
+        out.fill(f64::NEG_INFINITY);
+        return;
+    }
+    if cols == 1 {
+        out.copy_from_slice(x);
+        return;
+    }
+    let total = rows * cols;
+    if total <= 12 {
+        log_sum_exp_rows_direct(cols, x, out, work);
+    } else if total <= 64 {
+        log_sum_exp_rows_small64(rows, cols, x, out, work);
+    } else if total <= 256 {
+        log_sum_exp_rows_batched::<256, 128>(cols, x, out, work);
+    } else {
+        log_sum_exp_rows_batched::<1024, 512>(cols, x, out, work);
     }
 }
 
