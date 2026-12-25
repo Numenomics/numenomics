@@ -34,6 +34,87 @@ test_that("Stan parameter dimension parsing and exclude filtering match brms exp
   expect_true("b[1]" %in% parsed$fnames[keep_elem])
 })
 
+test_that("vectorized name normalization and dim parsing match reference on all edge cases", {
+  norm <- numenomics:::.normalize_stan_var_names
+  parse_dims <- numenomics:::.parse_stan_par_dims
+
+  ref_norm <- function(names) {
+    if (length(names) == 0L) return(character(0))
+    vapply(names, function(nm) {
+      if (grepl("\\[", nm, perl = TRUE)) return(nm)
+      m <- regexec("^([^.]+)\\.([0-9]+(?:\\.[0-9]+)*)$", nm, perl = TRUE)
+      parts <- regmatches(nm, m)[[1L]]
+      if (length(parts) == 3L) {
+        paste0(parts[2L], "[", gsub("\\.", ",", parts[3L], fixed = FALSE), "]")
+      } else {
+        nm
+      }
+    }, character(1), USE.NAMES = FALSE)
+  }
+
+  ref_parse <- function(fnames) {
+    fnames <- ref_norm(as.character(fnames))
+    n <- length(fnames)
+    if (n == 0L) {
+      return(list(
+        fnames = character(0),
+        base_names = character(0),
+        model_pars = character(0),
+        par_dims = list()
+      ))
+    }
+    base_names <- character(n)
+    par_dims <- list()
+    model_pars <- character(0)
+    for (i in seq_len(n)) {
+      nm <- fnames[i]
+      m <- regexec("^([^\\[]+)\\[([0-9,]+)\\]$", nm, perl = TRUE)
+      parts <- regmatches(nm, m)[[1L]]
+      if (length(parts) == 3L) {
+        base <- parts[2L]
+        idx <- as.integer(strsplit(parts[3L], ",", fixed = TRUE)[[1L]])
+        base_names[i] <- base
+        if (!(base %in% model_pars)) {
+          model_pars <- c(model_pars, base)
+          par_dims[[base]] <- idx
+        } else {
+          cur <- par_dims[[base]]
+          if (length(cur) == length(idx)) {
+            par_dims[[base]] <- pmax(cur, idx)
+          }
+        }
+      } else {
+        base_names[i] <- nm
+        if (!(nm %in% model_pars)) {
+          model_pars <- c(model_pars, nm)
+          par_dims[[nm]] <- integer(0)
+        }
+      }
+    }
+    list(fnames = fnames, base_names = base_names, model_pars = model_pars, par_dims = par_dims)
+  }
+
+  cases <- list(
+    character(0),
+    c("lp__"),
+    c(k1 = "b.1", k2 = "sigma"),
+    c(
+      "sigma", "lp__", "b_Intercept",
+      "b.3", "b.1", "b.2", "b.3",
+      "a[2,3,1]", "a[1,4,2]", "a[2,1,5]",
+      "r_group[1,Intercept]", "r_group[2,Slope]",
+      "dotted.non.num.1", "already[1.2]",
+      "mixed_s", "mixed_s[2]",
+      "mixed_r[2]", "mixed_r[3,4]",
+      "mixed_i[4]", "mixed_i"
+    )
+  )
+  for (tc in cases) {
+    expect_identical(norm(tc), ref_norm(tc))
+    expect_identical(parse_dims(tc), ref_parse(tc))
+  }
+})
+
 test_that("numenomics_write_stan_json serializes brms-like standata lists", {
   sdata <- structure(
     list(

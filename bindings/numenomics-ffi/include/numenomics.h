@@ -666,6 +666,12 @@ void numenomics_prism_free(NumenomicsPrismModel *model);
 
 void numenomics_result_free(NumenomicsResult *result);
 
+/*
+ * Export a read-only zero-copy strided view over `ChainDraws` (column-major
+ * strides `[1, n_draws, n_draws * n_chains]`) or `WeightedParticles`
+ * (row-major strides `[n_params, n_params, 1]`). Consumers must index using
+ * `out_view->strides`.
+ */
 int numenomics_result_draws_view(
     const NumenomicsResult *result,
     NumenomicsBufferView *out_view,
