@@ -979,3 +979,274 @@ fn few_group_extracts_both_arrowhead_and_one_color_subblock_without_shadowing() 
         "1-color theta sub-block must remain certified when hub mu is non-quadratic"
     );
 }
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn woodbury_extracts_dot_self_expression_with_gaussian_and_non_gaussian_intercept() {
+    let (n, p) = (6_usize, 10_usize);
+    let build_model = |cauchy_alpha: bool, div_sigma_form: bool, flip_sign: bool| {
+        let mut g = FactorGraph::new();
+        let alpha_b = g
+            .add_block("alpha", VarType::Continuous, &[], false)
+            .unwrap();
+        let lsig_b = g
+            .add_block("log_sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        let ls_b = g
+            .add_block("log_s", VarType::Continuous, &[p], false)
+            .unwrap();
+        let beta_b = g
+            .add_block("beta", VarType::Continuous, &[p], false)
+            .unwrap();
+
+        let alpha = g.var(alpha_b, 0);
+        let lsig = g.var(lsig_b, 0);
+        if cauchy_alpha {
+            // Non-Gaussian Cauchy prior on alpha: must remain in core_coords.
+            let cauchy = -(Expr::c(1.0) + (alpha.clone() * Expr::c(0.5)).square()).ln();
+            g.add_factor("alpha_cauchy", FactorKind::Expression, &[cauchy])
+                .unwrap();
+        } else {
+            let norm_alpha = Expr::c(-0.5) * (alpha.clone() / Expr::c(2.0)).square();
+            g.add_factor("alpha_normal", FactorKind::Expression, &[norm_alpha])
+                .unwrap();
+        }
+        g.add_factor(
+            "lsig_prior",
+            FactorKind::StdNormal,
+            std::slice::from_ref(&lsig),
+        )
+        .unwrap();
+        for j in 0..p {
+            g.add_factor("ls_prior", FactorKind::StdNormal, &[g.var(ls_b, j)])
+                .unwrap();
+        }
+
+        // Hand-written diagonal Gaussian prior: -0.5 * dot_self(beta ./ exp(log_s)) - sum(log_s)
+        let mut prior_sq = Expr::c(0.0);
+        let mut sum_ls = Expr::c(0.0);
+        for j in 0..p {
+            let ls_j = g.var(ls_b, j);
+            prior_sq = prior_sq + (g.var(beta_b, j) / ls_j.clone().exp()).square();
+            sum_ls = sum_ls + ls_j;
+        }
+        let prior_expr = Expr::c(-0.5) * prior_sq - sum_ls;
+        g.add_factor("beta_prior", FactorKind::Expression, &[prior_expr])
+            .unwrap();
+
+        // Hand-written linear-Gaussian likelihood in dot_self form.
+        let mut lik_sq = Expr::c(0.0);
+        for i in 0..n {
+            let yi = 0.3 * (i as f64) - 0.5;
+            let mut lin = alpha.clone();
+            for j in 0..p {
+                let xij = (((i * 7 + j * 11) as f64) * 0.29).sin();
+                lin = lin + Expr::c(xij) * g.var(beta_b, j);
+            }
+            let resid = if flip_sign {
+                lin - Expr::c(yi)
+            } else {
+                Expr::c(yi) - lin
+            };
+            let term = if div_sigma_form {
+                (resid / lsig.clone().exp()).square()
+            } else {
+                resid.square()
+            };
+            lik_sq = lik_sq + term;
+        }
+        let lik_expr = if div_sigma_form {
+            Expr::c(-0.5) * lik_sq - Expr::c(n as f64) * lsig
+        } else {
+            Expr::c(-0.5) * lik_sq * (Expr::c(-2.0) * lsig.clone()).exp() - Expr::c(n as f64) * lsig
+        };
+        g.add_factor("lik", FactorKind::Expression, &[lik_expr])
+            .unwrap();
+        ModelGraph::from_factor_graph("manual", g)
+    };
+
+    // Case 1: Gaussian alpha -> eliminates alpha + 10 betas (p_dim = 11, core_dim = 11).
+    let mg_gauss = build_model(false, false, false);
+    assert_eq!(mg_gauss.woodbury_blocks.len(), 1);
+    let wb = &mg_gauss.woodbury_blocks[0];
+    assert_eq!((wb.n_obs, wb.p_dim), (n, p + 1));
+    assert_eq!(wb.core_coords.len(), 1 + p);
+    assert_eq!(wb.obs_var_exprs.len(), 1);
+    let mut sc = TapeScratch::default();
+    let u_core: Vec<f64> = (0..wb.core_coords.len())
+        .map(|k| -0.3 + 0.07 * (k as f64))
+        .collect();
+    let got_s2 = wb.obs_var_exprs[0].eval_val(&u_core, &mut sc);
+    assert!((got_s2 - (2.0 * u_core[0]).exp()).abs() < 1e-12);
+    assert!((wb.prior_var_exprs[0].eval_val(&u_core, &mut sc) - 4.0).abs() < 1e-12);
+    for j in 0..p {
+        let got_d = wb.prior_var_exprs[1 + j].eval_val(&u_core, &mut sc);
+        assert!((got_d - (2.0 * u_core[1 + j]).exp()).abs() < 1e-12);
+    }
+
+    // Case 2: Cauchy alpha -> alpha stays in core_coords, only 10 betas eliminated.
+    let mg_cauchy = build_model(true, false, false);
+    assert_eq!(mg_cauchy.woodbury_blocks.len(), 1);
+    assert_eq!(
+        (
+            mg_cauchy.woodbury_blocks[0].n_obs,
+            mg_cauchy.woodbury_blocks[0].p_dim
+        ),
+        (n, p)
+    );
+    assert!(mg_cauchy.woodbury_blocks[0].core_coords.contains(&0));
+
+    // Case 3: `/ exp(log_sigma)` and flipped `X * beta - y` residual form.
+    let mg_div = build_model(false, true, true);
+    assert_eq!(mg_div.woodbury_blocks.len(), 1);
+    assert_eq!(
+        (
+            mg_div.woodbury_blocks[0].n_obs,
+            mg_div.woodbury_blocks[0].p_dim
+        ),
+        (n, p + 1)
+    );
+}
+
+#[test]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::items_after_statements,
+    clippy::too_many_lines
+)]
+fn woodbury_rejects_non_gaussian_and_adversarial_expressions() {
+    let (n, p) = (4_usize, 8_usize);
+    enum Poison {
+        StudentT,
+        Cubic,
+        Sin,
+        QuarticSq,
+        CrossPrior,
+        PositiveSq,
+    }
+    for poison in [
+        Poison::StudentT,
+        Poison::Cubic,
+        Poison::Sin,
+        Poison::QuarticSq,
+        Poison::CrossPrior,
+        Poison::PositiveSq,
+    ] {
+        let mut g = FactorGraph::new();
+        let lsig_b = g
+            .add_block("log_sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        let beta_b = g
+            .add_block("beta", VarType::Continuous, &[p], false)
+            .unwrap();
+        let lsig = g.var(lsig_b, 0);
+        g.add_factor("lsig_p", FactorKind::StdNormal, std::slice::from_ref(&lsig))
+            .unwrap();
+
+        let mut prior_sq = Expr::c(0.0);
+        for j in 0..p {
+            prior_sq = prior_sq + g.var(beta_b, j).square();
+        }
+        let mut prior_expr = Expr::c(-0.5) * prior_sq;
+        match poison {
+            Poison::Cubic => {
+                for j in 0..p {
+                    let bj = g.var(beta_b, j);
+                    prior_expr = prior_expr + Expr::c(0.01) * bj.clone() * bj.clone() * bj;
+                }
+            }
+            Poison::Sin => {
+                for j in 0..p {
+                    let bj = g.var(beta_b, j);
+                    prior_expr = prior_expr + (bj.clone().exp() / (Expr::c(1.0) + bj.exp()));
+                }
+            }
+            Poison::QuarticSq => {
+                for j in 0..p {
+                    prior_expr = prior_expr + Expr::c(-0.5) * g.var(beta_b, j).square().square();
+                }
+            }
+            Poison::CrossPrior => {
+                for j in (0..p).step_by(2) {
+                    prior_expr = prior_expr
+                        + Expr::c(-0.5) * (g.var(beta_b, j) - g.var(beta_b, j + 1)).square();
+                }
+            }
+            Poison::PositiveSq => {
+                for j in 0..p {
+                    prior_expr = prior_expr + Expr::c(0.5) * g.var(beta_b, j).square();
+                }
+            }
+            Poison::StudentT => {}
+        }
+        g.add_factor("prior", FactorKind::Expression, &[prior_expr])
+            .unwrap();
+
+        let mut lik_sq = Expr::c(0.0);
+        for i in 0..n {
+            let mut lin = Expr::c(0.0);
+            for j in 0..p {
+                lin = lin + Expr::c((((i * 5 + j * 3) as f64) * 0.4).cos()) * g.var(beta_b, j);
+            }
+            lik_sq = lik_sq + (Expr::c(0.5 * (i as f64)) - lin).square();
+        }
+        let lik_expr = match poison {
+            Poison::StudentT => {
+                Expr::c(-2.5)
+                    * (Expr::c(1.0) + lik_sq * (Expr::c(-2.0) * lsig).exp() / Expr::c(4.0)).ln()
+            }
+            _ => Expr::c(-0.5) * lik_sq * (Expr::c(-2.0) * lsig).exp(),
+        };
+        g.add_factor("lik", FactorKind::Expression, &[lik_expr])
+            .unwrap();
+
+        let mg = ModelGraph::from_factor_graph("manual", g);
+        assert!(
+            mg.woodbury_blocks.is_empty(),
+            "non-Gaussian/poisoned model must NOT extract a WoodburyLinearBlock"
+        );
+    }
+
+    // Single-coordinate cubic perturbation on beta[0] MUST exclude beta[0] from elim_coords
+    // (keeping beta[0] in core_coords rather than falsely collapsing a non-Gaussian coord).
+    let mut g = FactorGraph::new();
+    let lsig_b = g
+        .add_block("log_sigma", VarType::Continuous, &[], false)
+        .unwrap();
+    let beta_b = g
+        .add_block("beta", VarType::Continuous, &[p], false)
+        .unwrap();
+    let lsig = g.var(lsig_b, 0);
+    g.add_factor("lsig_p", FactorKind::StdNormal, std::slice::from_ref(&lsig))
+        .unwrap();
+    let mut prior_sq = Expr::c(0.0);
+    for j in 0..p {
+        prior_sq = prior_sq + g.var(beta_b, j).square();
+    }
+    let b0 = g.var(beta_b, 0);
+    let prior_expr = Expr::c(-0.5) * prior_sq + Expr::c(0.01) * b0.clone() * b0.clone() * b0;
+    g.add_factor("prior", FactorKind::Expression, &[prior_expr])
+        .unwrap();
+    let mut lik_sq = Expr::c(0.0);
+    for i in 0..n {
+        let mut lin = Expr::c(0.0);
+        for j in 0..p {
+            lin = lin + Expr::c((((i * 5 + j * 3) as f64) * 0.4).cos()) * g.var(beta_b, j);
+        }
+        lik_sq = lik_sq + (Expr::c(0.5 * (i as f64)) - lin).square();
+    }
+    g.add_factor(
+        "lik",
+        FactorKind::Expression,
+        &[Expr::c(-0.5) * lik_sq * (Expr::c(-2.0) * lsig).exp()],
+    )
+    .unwrap();
+    let mg = ModelGraph::from_factor_graph("manual", g);
+    for wb in &mg.woodbury_blocks {
+        assert!(
+            !wb.elim_coords.contains(&1),
+            "non-Gaussian beta[0] (coord 1) MUST NEVER be eliminated: {:?}",
+            wb.elim_coords
+        );
+    }
+}
