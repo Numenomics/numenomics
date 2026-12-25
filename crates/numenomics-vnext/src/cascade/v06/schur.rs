@@ -13,7 +13,32 @@
 
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
+use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::cholesky::llt::inverse::{
+    inverse as llt_inverse, inverse_scratch as llt_inverse_scratch,
+};
+use faer::linalg::cholesky::llt::solve::{
+    solve_in_place_scratch as llt_solve_scratch, solve_in_place_with_conj as llt_solve_in_place,
+};
+use faer::linalg::matmul::triangular::{BlockStructure, matmul as tri_matmul};
+use faer::linalg::triangular_inverse::invert_lower_triangular;
+use faer::linalg::triangular_solve::{
+    solve_lower_triangular_in_place, solve_upper_triangular_in_place,
+};
+use faer::reborrow::ReborrowMut;
+use faer::sparse::linalg::SupernodalThreshold;
+use faer::sparse::linalg::cholesky::{
+    CholeskySymbolicParams, SymbolicCholesky, SymbolicCholeskyRaw, SymmetricOrdering,
+    factorize_symbolic_cholesky, simplicial,
+};
+use faer::sparse::linalg::triangular_solve as sparse_tri_solve;
+use faer::sparse::{Pair, SparseColMatRef, SymbolicSparseColMat};
+use faer::{Accum, Conj, MatMut, MatRef, Par, Side, Spec};
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::Substream;
 use numenomics_core::simd;
@@ -26,12 +51,17 @@ use numenomics_kernels::v06_checkers::{
 };
 
 use crate::cascade::v06::OutputContract;
+#[cfg(test)]
 use crate::linalg;
 use crate::num::HALF_LN_2PI;
 use crate::target::Target;
 
 /// Maximum elimination block dimension accepted by [`SchurCollapseSpec::new`].
 pub const MAX_SCHUR_BLOCK_DIM: u32 = 4096;
+
+/// Minimum elimination block dimension at which sparse AMD simplicial LLT + Takahashi selected
+/// inverse is considered (below this, dense `faer` LLT + inverse is sub-microsecond).
+const SPARSE_SCHUR_MIN_DIM: usize = 16;
 
 /// Maximum tolerable relative rounding error `eps * max(|g0|, |g1|) / H_{ii}` when recovering
 /// conditional precisions via exact unit-step gradient secants. This is a screening threshold
@@ -184,7 +214,30 @@ fn secant_diag_well_conditioned(g0: f64, g1: f64, diff: f64) -> bool {
     !(scale > 0.0 && f64::EPSILON * scale > MAX_SECANT_REL_ROUND_ERR * diff)
 }
 
-/// Verify that a recovered dense precision matrix `H` is well-conditioned relative to its
+/// Compute `||ΔH||_inf` for symmetric perturbation bounds `row_delta` over `support_pairs`,
+/// reusing `dh_row_sums[..b]` without heap allocation.
+#[inline]
+fn support_delta_inf_norm(
+    b: usize,
+    support_pairs: &[(usize, usize)],
+    row_delta: &[f64],
+    dh_row_sums: &mut [f64],
+) -> f64 {
+    let sums = &mut dh_row_sums[..b];
+    sums.fill(0.0);
+    for &(r, c) in support_pairs {
+        let d = if r == c {
+            row_delta[r]
+        } else {
+            row_delta[r].max(row_delta[c])
+        };
+        sums[r] += d;
+    }
+    sums.iter().copied().fold(0.0_f64, f64::max)
+}
+
+/// Verify that a recovered dense precision matrix `H` (with symmetric inverse `h_inv` in
+/// column-major or row-major layout of size `b * b`) is well-conditioned relative to its
 /// row-wise entrywise recovery uncertainty `row_delta`:
 /// `||H^{-1}||_2 * ||ΔH||_2 <= ||H^{-1}||_inf * ||ΔH||_inf <= MAX_SECANT_REL_ROUND_ERR`.
 /// Rejects blocks where small entry rounding errors dominate weak eigenvalues (and therefore
@@ -194,36 +247,340 @@ fn dense_cond_well_conditioned(
     b: usize,
     support_pairs: &[(usize, usize)],
     row_delta: &[f64],
+    dh_row_sums: &mut [f64],
 ) -> bool {
-    if h_inv.len() < b * b || row_delta.len() < b || h_inv.iter().any(|v| !v.is_finite()) {
+    if h_inv.len() < b * b
+        || row_delta.len() < b
+        || dh_row_sums.len() < b
+        || !simd::all_finite(&h_inv[..b * b])
+    {
         return false;
     }
+    // Symmetric matrix: column L1 sums equal row L1 sums, so contiguous col-major sum = ||H^{-1}||_inf.
     let mut h_inv_inf = 0.0_f64;
-    for r in 0..b {
-        let mut row_sum = 0.0_f64;
-        for c in 0..b {
-            row_sum += h_inv[r * b + c].abs();
+    for col in 0..b {
+        let base = col * b;
+        let mut col_sum = 0.0_f64;
+        for &v in &h_inv[base..base + b] {
+            col_sum += v.abs();
         }
-        h_inv_inf = h_inv_inf.max(row_sum);
+        h_inv_inf = h_inv_inf.max(col_sum);
     }
-    let mut dh_row_sums = vec![0.0_f64; b];
-    for &(r, c) in support_pairs {
-        let d = if r == c {
-            row_delta[r]
-        } else {
-            row_delta[r].max(row_delta[c])
-        };
-        dh_row_sums[r] += d;
-    }
-    let dh_inf = dh_row_sums.into_iter().fold(0.0_f64, f64::max);
+    let dh_inf = support_delta_inf_norm(b, support_pairs, row_delta, dh_row_sums);
     if !h_inv_inf.is_finite() || !dh_inf.is_finite() {
         return false;
     }
     h_inv_inf * dh_inf <= MAX_SECANT_REL_ROUND_ERR
 }
 
+/// Exact Takahashi selected inverse on the lower-triangular simplicial CSC sparsity pattern of `L`
+/// (`H_perm = L L^T`, `Z = H_perm^{-1}`, proved in `TakahashiSelectedInverse.lean`).
+///
+/// Computes `Z(row_idx[p], j)` for every nonzero `p` in `L` in reverse column order `j = b-1..0`,
+/// using symmetry `Z(k, i) = Z(i, k)` and Cholesky chordality with zero heap allocations.
+fn takahashi_selected_inverse(
+    b: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    l_vals: &[f64],
+    z_vals: &mut [f64],
+) -> bool {
+    let l_nnz = col_ptr[b];
+    if l_vals.len() < l_nnz || z_vals.len() < l_nnz {
+        return false;
+    }
+    for j in (0..b).rev() {
+        let start = col_ptr[j];
+        let end = col_ptr[j + 1];
+        if start >= end || row_idx[start] != j {
+            return false;
+        }
+        let l_jj = l_vals[start];
+        if !(l_jj > 0.0) || !l_jj.is_finite() {
+            return false;
+        }
+        let inv_l_jj = l_jj.recip();
+        let off_start = start + 1;
+        let m = end - off_start;
+        if m == 0 {
+            let z_jj = inv_l_jj * inv_l_jj;
+            if !z_jj.is_finite() || !(z_jj > 0.0) {
+                return false;
+            }
+            z_vals[start] = z_jj;
+            continue;
+        }
+        z_vals[off_start..end].fill(0.0);
+        for a in 0..m {
+            let pa = off_start + a;
+            let col_k = row_idx[pa];
+            let l_a = l_vals[pa];
+            let c_start = col_ptr[col_k];
+            let c_end = col_ptr[col_k + 1];
+            let mut sum_a = z_vals[c_start] * l_a;
+            let mut ptr = c_start + 1;
+            for pb in (pa + 1)..end {
+                let r_b = row_idx[pb];
+                while ptr < c_end && row_idx[ptr] < r_b {
+                    ptr += 1;
+                }
+                if ptr >= c_end || row_idx[ptr] != r_b {
+                    return false;
+                }
+                let z_kb = z_vals[ptr];
+                sum_a += z_kb * l_vals[pb];
+                z_vals[pb] += z_kb * l_a;
+                ptr += 1;
+            }
+            z_vals[pa] += sum_a;
+        }
+        let mut diag_dot = 0.0;
+        for p in off_start..end {
+            let z_pj = -inv_l_jj * z_vals[p];
+            if !z_pj.is_finite() {
+                return false;
+            }
+            z_vals[p] = z_pj;
+            diag_dot += l_vals[p] * z_pj;
+        }
+        let z_jj = inv_l_jj * (inv_l_jj - diag_dot);
+        if !z_jj.is_finite() || !(z_jj > 0.0) {
+            return false;
+        }
+        z_vals[start] = z_jj;
+    }
+    true
+}
+
+/// Sound conditioning check for sparse SPD precision matrices using the exact Takahashi selected
+/// inverse diagonal: for any SPD `H` and symmetric `ΔH`,
+/// `||H^{-1}||_2 * ||ΔH||_2 <= tr(H^{-1}) * ||ΔH||_inf <= MAX_SECANT_REL_ROUND_ERR`.
+fn sparse_cond_well_conditioned(
+    plan: &SparseSchurPlan,
+    z_vals: &[f64],
+    support_pairs: &[(usize, usize)],
+    row_delta: &[f64],
+    dh_row_sums: &mut [f64],
+) -> bool {
+    let b = plan.b;
+    let l_nnz = plan.l_nnz();
+    if z_vals.len() < l_nnz || row_delta.len() < b || dh_row_sums.len() < b {
+        return false;
+    }
+    let mut trace_inv = 0.0_f64;
+    for &l_diag in &plan.diag_l_slot {
+        let z_rr = z_vals[l_diag];
+        if !z_rr.is_finite() || !(z_rr > 0.0) {
+            return false;
+        }
+        trace_inv += z_rr;
+    }
+    let dh_inf = support_delta_inf_norm(b, support_pairs, row_delta, dh_row_sums);
+    if !trace_inv.is_finite() || !dh_inf.is_finite() {
+        return false;
+    }
+    trace_inv * dh_inf <= MAX_SECANT_REL_ROUND_ERR
+}
+
+/// Decoded CPR entry mapping an original `(row, col)` entry straight to its permuted
+/// upper-triangular CSC slot `a_slot`.
+#[derive(Clone, Copy, Debug)]
+struct SparseColorEntry {
+    row: usize,
+    col: usize,
+    a_slot: usize,
+}
+
+/// Cached AMD ordering, permuted upper-triangular CSC pattern, and simplicial symbolic Cholesky
+/// plan for sparse conditionally Gaussian precision blocks.
+#[derive(Debug)]
+struct SparseSchurPlan {
+    b: usize,
+    /// Forward AMD permutation (`old = perm_fwd[new]`).
+    perm_fwd: Vec<usize>,
+    /// Sorted permuted upper-triangular CSC symbolic structure of `P H P^T`.
+    a_perm_sym: SymbolicSparseColMat<usize>,
+    /// Cached simplicial symbolic Cholesky factorization of `P H P^T = L L^T`.
+    symbolic: SymbolicCholesky<usize>,
+    /// Per-color decoding entries scattering directly into `a_perm_vals`.
+    color_entries: Vec<Vec<SparseColorEntry>>,
+    /// Maps each entry `k` in `a_perm_vals` to its position in `L`/`Z`'s lower-triangular CSC.
+    a_to_l_pos: Vec<usize>,
+    /// Trace weight per entry `k` in `a_perm_vals` (`1.0` on diagonal, `2.0` off-diagonal).
+    a_trace_weight: Vec<f64>,
+    /// Maps original row `r` to diagonal `(r, r)` slot in `a_perm_vals`.
+    diag_a_slot: Vec<usize>,
+    /// Maps original row `r` to diagonal `(perm_inv[r], perm_inv[r])` slot in `L`/`Z`.
+    diag_l_slot: Vec<usize>,
+}
+
+impl SparseSchurPlan {
+    fn try_new(
+        b: usize,
+        sym_pairs: &[(usize, usize)],
+        color_support_pairs: &[Vec<(usize, usize)>],
+    ) -> Option<Self> {
+        if b < SPARSE_SCHUR_MIN_DIM {
+            return None;
+        }
+        let tri_cap = b.checked_mul(b + 1)? / 2;
+        let mut upper_orig = Vec::new();
+        for &(r, c) in sym_pairs {
+            if r <= c {
+                upper_orig.push(Pair::new(r, c));
+            }
+        }
+        if upper_orig.len().saturating_mul(2) > tri_cap {
+            return None;
+        }
+        let (sym_orig_upper, _) =
+            SymbolicSparseColMat::<usize>::try_new_from_indices(b, b, &upper_orig).ok()?;
+        let params = CholeskySymbolicParams {
+            supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SIMPLICIAL,
+            ..CholeskySymbolicParams::default()
+        };
+        let symbolic = factorize_symbolic_cholesky(
+            sym_orig_upper.as_ref(),
+            Side::Upper,
+            SymmetricOrdering::Amd,
+            params,
+        )
+        .ok()?;
+        let SymbolicCholeskyRaw::Simplicial(simplicial) = symbolic.raw() else {
+            return None;
+        };
+        let l_col_ptr = simplicial.col_ptr();
+        let l_row_idx = simplicial.row_idx();
+        let l_nnz = simplicial.len_val();
+
+        // Require genuinely sparse fill-in and low Takahashi work relative to dense BLAS-3 O(b^3).
+        let mut takahashi_work: u128 = 0;
+        for j in 0..b {
+            let len = (l_col_ptr[j + 1] - l_col_ptr[j]) as u128;
+            takahashi_work = takahashi_work.saturating_add(len * len);
+        }
+        let b128 = b as u128;
+        let dense_cube = b128 * b128 * b128;
+        if l_nnz.saturating_mul(2) > tri_cap || takahashi_work.saturating_mul(4) > dense_cube {
+            return None;
+        }
+
+        let (perm_fwd, perm_inv) = if let Some(p) = symbolic.perm() {
+            let (fwd, inv) = p.arrays();
+            (fwd.to_vec(), inv.to_vec())
+        } else {
+            ((0..b).collect(), (0..b).collect())
+        };
+
+        // Build sorted permuted upper-triangular CSC of `A_perm = P H P^T`.
+        let mut perm_upper: Vec<(usize, usize)> = Vec::with_capacity(upper_orig.len());
+        for pair in &upper_orig {
+            let pr = perm_inv[pair.row];
+            let pc = perm_inv[pair.col];
+            let (ur, uc) = if pr <= pc { (pr, pc) } else { (pc, pr) };
+            perm_upper.push((uc, ur));
+        }
+        perm_upper.sort_unstable();
+        perm_upper.dedup();
+
+        let a_nnz = perm_upper.len();
+        let mut a_col_ptr = vec![0usize; b + 1];
+        let mut a_row_idx = Vec::with_capacity(a_nnz);
+        for &(uc, ur) in &perm_upper {
+            a_col_ptr[uc + 1] += 1;
+            a_row_idx.push(ur);
+        }
+        for c in 0..b {
+            a_col_ptr[c + 1] += a_col_ptr[c];
+        }
+        let a_perm_sym = SymbolicSparseColMat::<usize>::new_checked(
+            b,
+            b,
+            a_col_ptr.clone(),
+            None,
+            a_row_idx.clone(),
+        );
+
+        let find_a_slot = |ur: usize, uc: usize| -> Option<usize> {
+            let start = a_col_ptr[uc];
+            let end = a_col_ptr[uc + 1];
+            let off = a_row_idx[start..end].binary_search(&ur).ok()?;
+            Some(start + off)
+        };
+
+        let mut color_entries = Vec::with_capacity(color_support_pairs.len());
+        for pairs in color_support_pairs {
+            let mut entries = Vec::with_capacity(pairs.len());
+            for &(row, col) in pairs {
+                let pr = perm_inv[row];
+                let pc = perm_inv[col];
+                let (ur, uc) = if pr <= pc { (pr, pc) } else { (pc, pr) };
+                let a_slot = find_a_slot(ur, uc)?;
+                entries.push(SparseColorEntry { row, col, a_slot });
+            }
+            color_entries.push(entries);
+        }
+
+        // Map every upper entry `(ur, uc)` of `A_perm` (`ur <= uc`) to `(uc, ur)` in lower CSC `L`.
+        let mut a_to_l_pos = Vec::with_capacity(a_nnz);
+        let mut a_trace_weight = Vec::with_capacity(a_nnz);
+        for uc in 0..b {
+            for &ur in &a_row_idx[a_col_ptr[uc]..a_col_ptr[uc + 1]] {
+                let l_start = l_col_ptr[ur];
+                let l_end = l_col_ptr[ur + 1];
+                let off = l_row_idx[l_start..l_end].binary_search(&uc).ok()?;
+                a_to_l_pos.push(l_start + off);
+                a_trace_weight.push(if ur == uc { 1.0 } else { 2.0 });
+            }
+        }
+
+        let mut diag_a_slot = Vec::with_capacity(b);
+        let mut diag_l_slot = Vec::with_capacity(b);
+        for &pr in &perm_inv {
+            diag_a_slot.push(find_a_slot(pr, pr)?);
+            let l_start = l_col_ptr[pr];
+            if l_start >= l_col_ptr[pr + 1] || l_row_idx[l_start] != pr {
+                return None;
+            }
+            diag_l_slot.push(l_start);
+        }
+
+        Some(Self {
+            b,
+            perm_fwd,
+            a_perm_sym,
+            symbolic,
+            color_entries,
+            a_to_l_pos,
+            a_trace_weight,
+            diag_a_slot,
+            diag_l_slot,
+        })
+    }
+
+    #[inline]
+    fn simplicial(&self) -> &simplicial::SymbolicSimplicialCholesky<usize> {
+        match self.symbolic.raw() {
+            SymbolicCholeskyRaw::Simplicial(s) => s,
+            SymbolicCholeskyRaw::Supernodal(_) => {
+                unreachable!("SparseSchurPlan enforces FORCE_SIMPLICIAL")
+            }
+        }
+    }
+
+    #[inline]
+    fn a_nnz(&self) -> usize {
+        self.a_to_l_pos.len()
+    }
+
+    #[inline]
+    fn l_nnz(&self) -> usize {
+        self.symbolic.len_val()
+    }
+}
+
 /// Verified specification for conditional-Gaussian Schur collapse.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct SchurCollapseSpec {
     /// Total dimension `d = core_coords.len() + elim_coords.len()`.
     pub total_dim: usize,
@@ -243,7 +600,29 @@ pub struct SchurCollapseSpec {
     pub is_diagonal: bool,
     /// Grouped column indices per color `0..n_colors`.
     color_groups: Vec<Vec<usize>>,
+    /// Support pairs `(row, col)` pre-grouped by `cpr_colors[col]` for `O(nnz)` CPR decoding.
+    color_support_pairs: Vec<Vec<(usize, usize)>>,
+    /// Strict upper-triangle support pairs `(r, c)` with `r < c` for fast symmetrization.
+    upper_support_pairs: Vec<(usize, usize)>,
+    /// Cached sparse AMD simplicial Cholesky + Takahashi plan when `support_pairs` is sparse.
+    sparse_plan: Option<Arc<SparseSchurPlan>>,
 }
+
+impl PartialEq for SchurCollapseSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.total_dim == other.total_dim
+            && self.elim_coords == other.elim_coords
+            && self.core_coords == other.core_coords
+            && self.support_pairs == other.support_pairs
+            && self.cpr_colors == other.cpr_colors
+            && self.n_colors == other.n_colors
+            && self.prec_parent_core_indices == other.prec_parent_core_indices
+            && self.is_diagonal == other.is_diagonal
+            && self.color_groups == other.color_groups
+    }
+}
+
+impl Eq for SchurCollapseSpec {}
 
 impl SchurCollapseSpec {
     /// Construct a certified [`SchurCollapseSpec`], returning `None` if any structural,
@@ -353,6 +732,21 @@ impl SchurCollapseSpec {
             color_groups[color].push(local_col);
         }
 
+        let mut color_support_pairs = vec![Vec::<(usize, usize)>::new(); n_colors];
+        let mut upper_support_pairs = Vec::new();
+        for &(row, col) in &sym_pairs {
+            color_support_pairs[cpr_colors[col]].push((row, col));
+            if row < col {
+                upper_support_pairs.push((row, col));
+            }
+        }
+
+        let sparse_plan = if is_diagonal {
+            None
+        } else {
+            SparseSchurPlan::try_new(b, &sym_pairs, &color_support_pairs).map(Arc::new)
+        };
+
         Some(Self {
             total_dim,
             elim_coords,
@@ -363,6 +757,9 @@ impl SchurCollapseSpec {
             prec_parent_core_indices: dedup_parents,
             is_diagonal,
             color_groups,
+            color_support_pairs,
+            upper_support_pairs,
+            sparse_plan,
         })
     }
 
@@ -377,21 +774,28 @@ impl SchurCollapseSpec {
     pub const fn core_dim(&self) -> usize {
         self.core_coords.len()
     }
+
+    /// True if this block uses the cached sparse AMD simplicial LLT + Takahashi selected-inverse
+    /// execution path (non-diagonal sparse block with low Cholesky fill-in).
+    #[must_use]
+    pub const fn uses_sparse_plan(&self) -> bool {
+        self.sparse_plan.is_some()
+    }
 }
 
 /// Factorization of the conditional precision `H_WW(u)`.
 enum PrecisionFactor {
     Diagonal(Vec<f64>),
+    /// Column-major lower-triangular Cholesky factor `L` (`b x b`).
     Dense(Vec<f64>),
+    /// Simplicial lower-triangular Cholesky values `L` in AMD-permuted order.
+    Sparse(Vec<f64>),
 }
 
 /// Conditional Gaussian solution `(w*, H_WW)` at a fixed core state `u`.
 struct ConditionalSolution {
     w_star: Vec<f64>,
-    g_w0_inf: f64,
-    h_max: f64,
     factor: PrecisionFactor,
-    log_det_h: f64,
 }
 
 /// Strategy used by [`SchurCollapsedTarget`] to recover `H_WW(u)` on structurally certified
@@ -422,11 +826,32 @@ struct SchurScratch {
     g1: Vec<f64>,
     x_star: Vec<f64>,
     g_star: Vec<f64>,
+    x_pert: Vec<f64>,
+    g_tmp: Vec<f64>,
     g_w0: Vec<f64>,
+    gw_tmp: Vec<f64>,
     w_star: Vec<f64>,
+    perm_rhs: Vec<f64>,
     diag: Vec<f64>,
+    diag_plus: Vec<f64>,
+    diag_minus: Vec<f64>,
+    row_max_g_scale: Vec<f64>,
+    row_delta: Vec<f64>,
+    dh_row_sums: Vec<f64>,
     group_h: Vec<f64>,
+    /// Column-major dense `b x b` buffers (`H`/`L`, `H^{-1}`, `H_+`, `H_-`).
     h_mat: Vec<f64>,
+    h_inv: Vec<f64>,
+    h_plus: Vec<f64>,
+    h_minus: Vec<f64>,
+    /// Sparse permuted CSC value buffers (`A_perm`, `A_+`, `A_-`, `L`, `Z`).
+    sparse_a: Vec<f64>,
+    sparse_a_plus: Vec<f64>,
+    sparse_a_minus: Vec<f64>,
+    sparse_l: Vec<f64>,
+    sparse_z: Vec<f64>,
+    faer_mem: MemBuffer,
+    faer_req: StackReq,
     g_u: Vec<f64>,
     exprs: ExprBatchScratch,
     group_seed: Vec<f64>,
@@ -441,11 +866,30 @@ impl SchurScratch {
             g1: Vec::new(),
             x_star: Vec::new(),
             g_star: Vec::new(),
+            x_pert: Vec::new(),
+            g_tmp: Vec::new(),
             g_w0: Vec::new(),
+            gw_tmp: Vec::new(),
             w_star: Vec::new(),
+            perm_rhs: Vec::new(),
             diag: Vec::new(),
+            diag_plus: Vec::new(),
+            diag_minus: Vec::new(),
+            row_max_g_scale: Vec::new(),
+            row_delta: Vec::new(),
+            dh_row_sums: Vec::new(),
             group_h: Vec::new(),
             h_mat: Vec::new(),
+            h_inv: Vec::new(),
+            h_plus: Vec::new(),
+            h_minus: Vec::new(),
+            sparse_a: Vec::new(),
+            sparse_a_plus: Vec::new(),
+            sparse_a_minus: Vec::new(),
+            sparse_l: Vec::new(),
+            sparse_z: Vec::new(),
+            faer_mem: MemBuffer::new(StackReq::EMPTY),
+            faer_req: StackReq::EMPTY,
             g_u: Vec::new(),
             exprs: ExprBatchScratch::default(),
             group_seed: Vec::new(),
@@ -453,7 +897,28 @@ impl SchurScratch {
     }
 
     #[inline]
-    fn ensure_dims(&mut self, d: usize, b: usize, c: usize, n_groups: usize, need_dense: bool) {
+    fn ensure_faer_req(&mut self, req: StackReq) {
+        if req.size_bytes() > self.faer_req.size_bytes()
+            || req.align_bytes() > self.faer_req.align_bytes()
+        {
+            let combined = StackReq::or(self.faer_req, req);
+            self.faer_mem = MemBuffer::new(combined);
+            self.faer_req = combined;
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_dims(
+        &mut self,
+        d: usize,
+        b: usize,
+        c: usize,
+        n_groups: usize,
+        need_dense: bool,
+        need_dense_pert: bool,
+        sparse_dims: Option<(usize, usize)>,
+    ) {
         if self.x0.len() < d {
             self.x0.resize(d, 0.0);
             self.g0.resize(d, 0.0);
@@ -461,11 +926,20 @@ impl SchurScratch {
             self.g1.resize(d, 0.0);
             self.x_star.resize(d, 0.0);
             self.g_star.resize(d, 0.0);
+            self.x_pert.resize(d, 0.0);
+            self.g_tmp.resize(d, 0.0);
         }
         if self.g_w0.len() < b {
             self.g_w0.resize(b, 0.0);
+            self.gw_tmp.resize(b, 0.0);
             self.w_star.resize(b, 0.0);
+            self.perm_rhs.resize(b, 0.0);
             self.diag.resize(b, 0.0);
+            self.diag_plus.resize(b, 0.0);
+            self.diag_minus.resize(b, 0.0);
+            self.row_max_g_scale.resize(b, 0.0);
+            self.row_delta.resize(b, 0.0);
+            self.dh_row_sums.resize(b, 0.0);
         }
         if self.g_u.len() < c {
             self.g_u.resize(c, 0.0);
@@ -474,8 +948,35 @@ impl SchurScratch {
             self.group_h.resize(n_groups, 0.0);
             self.group_seed.resize(n_groups, 0.0);
         }
-        if need_dense && self.h_mat.len() < b * b {
-            self.h_mat.resize(b * b, 0.0);
+        if need_dense {
+            let bb = b * b;
+            if self.h_mat.len() < bb {
+                self.h_mat.resize(bb, 0.0);
+                self.h_inv.resize(bb, 0.0);
+            }
+            if need_dense_pert && self.h_plus.len() < bb {
+                self.h_plus.resize(bb, 0.0);
+                self.h_minus.resize(bb, 0.0);
+            }
+            let req = StackReq::any_of(&[
+                cholesky_in_place_scratch::<f64>(b, Par::Seq, Spec::default()),
+                llt_solve_scratch::<f64>(b, 1, Par::Seq),
+                llt_inverse_scratch::<f64>(b, Par::Seq),
+            ]);
+            self.ensure_faer_req(req);
+        }
+        if let Some((a_nnz, l_nnz)) = sparse_dims {
+            if self.sparse_a.len() < a_nnz {
+                self.sparse_a.resize(a_nnz, 0.0);
+                self.sparse_a_plus.resize(a_nnz, 0.0);
+                self.sparse_a_minus.resize(a_nnz, 0.0);
+            }
+            if self.sparse_l.len() < l_nnz {
+                self.sparse_l.resize(l_nnz, 0.0);
+                self.sparse_z.resize(l_nnz, 0.0);
+            }
+            let req = simplicial::factorize_simplicial_numeric_llt_scratch::<usize, f64>(b);
+            self.ensure_faer_req(req);
         }
     }
 }
@@ -717,14 +1218,20 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             .symbolic_diag_prec
             .as_ref()
             .map_or(0, |p| p.members.len());
-        let need_dense = !self.spec.is_diagonal;
+        let sparse_dims = self
+            .spec
+            .sparse_plan
+            .as_ref()
+            .map(|p| (p.a_nnz(), p.l_nnz()));
+        let need_dense = !self.spec.is_diagonal && sparse_dims.is_none();
+        let need_dense_pert = need_dense && !self.spec.prec_parent_core_indices.is_empty();
         SCHUR_TLS.with(|cell| {
             if let Ok(mut sc) = cell.try_borrow_mut() {
-                sc.ensure_dims(d, b, c, n_groups, need_dense);
+                sc.ensure_dims(d, b, c, n_groups, need_dense, need_dense_pert, sparse_dims);
                 f(&mut sc)
             } else {
                 let mut sc = SchurScratch::new();
-                sc.ensure_dims(d, b, c, n_groups, need_dense);
+                sc.ensure_dims(d, b, c, n_groups, need_dense, need_dense_pert, sparse_dims);
                 f(&mut sc)
             }
         })
@@ -750,16 +1257,25 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
     }
 
     /// Recover diagonal entries of `H_WW(x)` via the exact unit-step gradient secant
-    /// `H_{ii} = g_W(u, 0)_i - g_W(u, 1)_i` (1 metered `log_density_grad` call).
-    fn recover_h_ww_diag_secant(&self, x0: &[f64], g_w0: &[f64], diag_out: &mut [f64]) -> bool {
+    /// `H_{ii} = g_W(u, 0)_i - g_W(u, 1)_i` (1 metered `log_density_grad` call),
+    /// reusing caller scratch buffers `x1` and `g1`.
+    fn recover_h_ww_diag_secant_into(
+        &self,
+        x0: &[f64],
+        g_w0: &[f64],
+        diag_out: &mut [f64],
+        x1: &mut [f64],
+        g1: &mut [f64],
+    ) -> bool {
         let d = self.spec.total_dim;
         let b = self.spec.elim_dim();
-        let mut x1 = x0.to_vec();
+        let x1 = &mut x1[..d];
+        let g1 = &mut g1[..d];
+        x1.copy_from_slice(&x0[..d]);
         for &local_col in &self.spec.color_groups[0] {
             x1[self.spec.elim_coords[local_col]] += 1.0;
         }
-        let mut g1 = vec![0.0; d];
-        let lp1 = self.inner.log_density_grad(&x1, &mut g1);
+        let lp1 = self.inner.log_density_grad(x1, g1);
         if !lp1.is_finite() {
             return false;
         }
@@ -775,51 +1291,65 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         true
     }
 
-    /// Recover `H_WW(x)` via `n_colors` exact unit-step gradient secant calls.
+    /// Recover diagonal entries of `H_WW(x)` via the exact unit-step gradient secant
+    /// `H_{ii} = g_W(u, 0)_i - g_W(u, 1)_i` (1 metered `log_density_grad` call).
+    fn recover_h_ww_diag_secant(&self, x0: &[f64], g_w0: &[f64], diag_out: &mut [f64]) -> bool {
+        let d = self.spec.total_dim;
+        let mut x1 = vec![0.0; d];
+        let mut g1 = vec![0.0; d];
+        self.recover_h_ww_diag_secant_into(x0, g_w0, diag_out, &mut x1, &mut g1)
+    }
+
+    /// Recover dense `H_WW(x)` (column-major `b x b`) via `n_colors` exact unit-step gradient
+    /// secant calls using pre-grouped `color_support_pairs` (`O(nnz)` decoding, zero allocation).
     ///
-    /// On success, returns per-row entrywise rounding uncertainty bounds
-    /// `f64::EPSILON * max(|g_W(u, 0)_r|, |g_W(u, v_c)_r|, |H_{rr}|)` for downstream dense
-    /// conditioning checks.
-    fn recover_h_ww_dense_secant(
+    /// Populates `row_delta_out[..b]` with per-row entrywise rounding uncertainty bounds
+    /// `f64::EPSILON * max(|g_W(u, 0)_r|, |g_W(u, v_c)_r|, |H_{rr}|)` for conditioning checks.
+    #[allow(clippy::too_many_arguments)]
+    fn recover_h_ww_dense_secant_into(
         &self,
         x0: &[f64],
         g_w0: &[f64],
         h_out: &mut [f64],
-    ) -> Option<Vec<f64>> {
+        row_delta_out: &mut [f64],
+        x1: &mut [f64],
+        g1: &mut [f64],
+        row_max_g_scale: &mut [f64],
+    ) -> bool {
         let d = self.spec.total_dim;
         let b = self.spec.elim_dim();
-        h_out.fill(0.0);
-        let mut row_max_g_scale: Vec<f64> = g_w0.iter().map(|v| v.abs()).collect();
-        let mut x1 = vec![0.0; d];
-        let mut g1 = vec![0.0; d];
+        let x1 = &mut x1[..d];
+        let g1 = &mut g1[..d];
+        h_out[..b * b].fill(0.0);
+        for r in 0..b {
+            row_max_g_scale[r] = g_w0[r].abs();
+        }
         for (color, cols) in self.spec.color_groups.iter().enumerate() {
-            x1.copy_from_slice(x0);
+            x1.copy_from_slice(&x0[..d]);
             for &local_col in cols {
                 x1[self.spec.elim_coords[local_col]] += 1.0;
             }
-            let lp1 = self.inner.log_density_grad(&x1, &mut g1);
+            let lp1 = self.inner.log_density_grad(x1, g1);
             if !lp1.is_finite() {
-                return None;
+                return false;
             }
-            for &(row, col) in &self.spec.support_pairs {
-                if self.spec.cpr_colors[col] == color {
-                    let g0_r = g_w0[row];
-                    let g1_r = g1[self.spec.elim_coords[row]];
-                    let val = g0_r - g1_r;
-                    if !g0_r.is_finite() || !g1_r.is_finite() || !val.is_finite() {
-                        return None;
-                    }
-                    if row == col && !secant_diag_well_conditioned(g0_r, g1_r, val) {
-                        return None;
-                    }
-                    row_max_g_scale[row] = row_max_g_scale[row].max(g1_r.abs());
-                    h_out[row * b + col] = val;
+            for &(row, col) in &self.spec.color_support_pairs[color] {
+                let g0_r = g_w0[row];
+                let g1_r = g1[self.spec.elim_coords[row]];
+                let val = g0_r - g1_r;
+                if !g0_r.is_finite() || !g1_r.is_finite() || !val.is_finite() {
+                    return false;
                 }
+                if row == col && !secant_diag_well_conditioned(g0_r, g1_r, val) {
+                    return false;
+                }
+                row_max_g_scale[row] = row_max_g_scale[row].max(g1_r.abs());
+                // Column-major storage: entry `(row, col)` at `col * b + row`.
+                h_out[col * b + row] = val;
             }
         }
         // Guard every row (including off-diagonal entries, which may legitimately be 0.0)
         // against rounding noise from extreme linear gradients `|g_W| >> H_{rr}`.
-        let mut row_delta = vec![0.0_f64; b];
         for r in 0..b {
             let h_diag = h_out[r * b + r];
             if !h_diag.is_finite()
@@ -827,30 +1357,38 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 || (row_max_g_scale[r] > 0.0
                     && f64::EPSILON * row_max_g_scale[r] > MAX_SECANT_REL_ROUND_ERR * h_diag)
             {
-                return None;
+                return false;
             }
-            row_delta[r] = f64::EPSILON * row_max_g_scale[r].max(h_diag.abs());
+            row_delta_out[r] = f64::EPSILON * row_max_g_scale[r].max(h_diag.abs());
         }
-        for &(row, col) in &self.spec.support_pairs {
-            if row < col {
-                let avg = 0.5 * (h_out[row * b + col] + h_out[col * b + row]);
-                h_out[row * b + col] = avg;
-                h_out[col * b + row] = avg;
-            }
+        for &(row, col) in &self.spec.upper_support_pairs {
+            let idx_rc = col * b + row;
+            let idx_cr = row * b + col;
+            let avg = 0.5 * (h_out[idx_rc] + h_out[idx_cr]);
+            h_out[idx_rc] = avg;
+            h_out[idx_cr] = avg;
         }
-        Some(row_delta)
+        true
     }
 
-    /// Recover diagonal entries of `H_WW(x)` via a single metered HVP (`is_diagonal` fast path).
-    fn recover_h_ww_diag(&self, x: &[f64], diag_out: &mut [f64]) -> bool {
+    /// Recover diagonal entries of `H_WW(x)` via a single metered HVP (`is_diagonal` fast path),
+    /// reusing caller scratch buffers `color_vec` and `hvp_out`.
+    fn recover_h_ww_diag_into(
+        &self,
+        x: &[f64],
+        diag_out: &mut [f64],
+        color_vec: &mut [f64],
+        hvp_out: &mut [f64],
+    ) -> bool {
         let d = self.spec.total_dim;
         let b = self.spec.elim_dim();
-        let mut color_vec = vec![0.0; d];
+        let color_vec = &mut color_vec[..d];
+        let hvp_out = &mut hvp_out[..d];
+        color_vec.fill(0.0);
         for &local_col in &self.spec.color_groups[0] {
             color_vec[self.spec.elim_coords[local_col]] = 1.0;
         }
-        let mut hvp_out = vec![0.0; d];
-        let Some(lp) = self.inner.log_density_hvp(x, &color_vec, &mut hvp_out) else {
+        let Some(lp) = self.inner.log_density_hvp(&x[..d], color_vec, hvp_out) else {
             return false;
         };
         if !lp.is_finite() {
@@ -866,45 +1404,311 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         true
     }
 
-    /// Recover `H_WW(x)` via `n_colors` metered HVPs with strict masked CPR decoding.
-    ///
-    /// Entries outside `spec.support_pairs` remain strictly `0.0`.
-    fn recover_h_ww_dense(&self, x: &[f64], h_out: &mut [f64]) -> bool {
+    /// Recover dense `H_WW(x)` (column-major `b x b`) via `n_colors` metered HVPs with strict
+    /// pre-grouped masked CPR decoding (`O(nnz)` total, zero allocation).
+    fn recover_h_ww_dense_into(
+        &self,
+        x: &[f64],
+        h_out: &mut [f64],
+        color_vec: &mut [f64],
+        hvp_out: &mut [f64],
+    ) -> bool {
         let d = self.spec.total_dim;
         let b = self.spec.elim_dim();
-        h_out.fill(0.0);
-        let mut color_vec = vec![0.0; d];
-        let mut hvp_out = vec![0.0; d];
+        let color_vec = &mut color_vec[..d];
+        let hvp_out = &mut hvp_out[..d];
+        h_out[..b * b].fill(0.0);
         for (color, cols) in self.spec.color_groups.iter().enumerate() {
             color_vec.fill(0.0);
             for &local_col in cols {
                 color_vec[self.spec.elim_coords[local_col]] = 1.0;
             }
-            let Some(lp) = self.inner.log_density_hvp(x, &color_vec, &mut hvp_out) else {
+            let Some(lp) = self.inner.log_density_hvp(&x[..d], color_vec, hvp_out) else {
                 return false;
             };
             if !lp.is_finite() {
                 return false;
             }
-            for &(row, col) in &self.spec.support_pairs {
-                if self.spec.cpr_colors[col] == color {
-                    let val = -hvp_out[self.spec.elim_coords[row]];
-                    if !val.is_finite() {
+            for &(row, col) in &self.spec.color_support_pairs[color] {
+                let val = -hvp_out[self.spec.elim_coords[row]];
+                if !val.is_finite() {
+                    return false;
+                }
+                h_out[col * b + row] = val;
+            }
+        }
+        for &(row, col) in &self.spec.upper_support_pairs {
+            let idx_rc = col * b + row;
+            let idx_cr = row * b + col;
+            let avg = 0.5 * (h_out[idx_rc] + h_out[idx_cr]);
+            h_out[idx_rc] = avg;
+            h_out[idx_cr] = avg;
+        }
+        true
+    }
+
+    /// Recover sparse permuted upper-triangular `H_perm = P H_WW(x) P^T` via `n_colors` exact
+    /// unit-step gradient secants directly into `a_perm_vals[..a_nnz]` (zero dense matrix).
+    #[allow(clippy::too_many_arguments)]
+    fn recover_h_ww_sparse_secant_into(
+        &self,
+        plan: &SparseSchurPlan,
+        x0: &[f64],
+        g_w0: &[f64],
+        a_perm_vals: &mut [f64],
+        row_delta_out: &mut [f64],
+        x1: &mut [f64],
+        g1: &mut [f64],
+        row_max_g_scale: &mut [f64],
+    ) -> bool {
+        let d = self.spec.total_dim;
+        let b = self.spec.elim_dim();
+        let a_nnz = plan.a_nnz();
+        let x1 = &mut x1[..d];
+        let g1 = &mut g1[..d];
+        a_perm_vals[..a_nnz].fill(0.0);
+        for r in 0..b {
+            row_max_g_scale[r] = g_w0[r].abs();
+        }
+        for (color, cols) in self.spec.color_groups.iter().enumerate() {
+            x1.copy_from_slice(&x0[..d]);
+            for &local_col in cols {
+                x1[self.spec.elim_coords[local_col]] += 1.0;
+            }
+            let lp1 = self.inner.log_density_grad(x1, g1);
+            if !lp1.is_finite() {
+                return false;
+            }
+            for &entry in &plan.color_entries[color] {
+                let row = entry.row;
+                let col = entry.col;
+                let g0_r = g_w0[row];
+                let g1_r = g1[self.spec.elim_coords[row]];
+                let val = g0_r - g1_r;
+                if !g0_r.is_finite() || !g1_r.is_finite() || !val.is_finite() {
+                    return false;
+                }
+                if row == col {
+                    if !secant_diag_well_conditioned(g0_r, g1_r, val) {
                         return false;
                     }
-                    h_out[row * b + col] = val;
+                    a_perm_vals[entry.a_slot] = val;
+                } else {
+                    // Both `(row, col)` and `(col, row)` accumulate `0.5 * val` -> exact average.
+                    a_perm_vals[entry.a_slot] += 0.5 * val;
+                }
+                row_max_g_scale[row] = row_max_g_scale[row].max(g1_r.abs());
+            }
+        }
+        for r in 0..b {
+            let h_diag = a_perm_vals[plan.diag_a_slot[r]];
+            if !h_diag.is_finite()
+                || !(h_diag > 0.0)
+                || (row_max_g_scale[r] > 0.0
+                    && f64::EPSILON * row_max_g_scale[r] > MAX_SECANT_REL_ROUND_ERR * h_diag)
+            {
+                return false;
+            }
+            row_delta_out[r] = f64::EPSILON * row_max_g_scale[r].max(h_diag.abs());
+        }
+        true
+    }
+
+    /// Recover sparse permuted upper-triangular `H_perm = P H_WW(x) P^T` via `n_colors` metered
+    /// HVPs directly into `a_perm_vals[..a_nnz]` (zero dense matrix).
+    fn recover_h_ww_sparse_hvp_into(
+        &self,
+        plan: &SparseSchurPlan,
+        x: &[f64],
+        a_perm_vals: &mut [f64],
+        color_vec: &mut [f64],
+        hvp_out: &mut [f64],
+    ) -> bool {
+        let d = self.spec.total_dim;
+        let a_nnz = plan.a_nnz();
+        let color_vec = &mut color_vec[..d];
+        let hvp_out = &mut hvp_out[..d];
+        a_perm_vals[..a_nnz].fill(0.0);
+        for (color, cols) in self.spec.color_groups.iter().enumerate() {
+            color_vec.fill(0.0);
+            for &local_col in cols {
+                color_vec[self.spec.elim_coords[local_col]] = 1.0;
+            }
+            let Some(lp) = self.inner.log_density_hvp(&x[..d], color_vec, hvp_out) else {
+                return false;
+            };
+            if !lp.is_finite() {
+                return false;
+            }
+            for &entry in &plan.color_entries[color] {
+                let val = -hvp_out[self.spec.elim_coords[entry.row]];
+                if !val.is_finite() {
+                    return false;
+                }
+                if entry.row == entry.col {
+                    a_perm_vals[entry.a_slot] = val;
+                } else {
+                    a_perm_vals[entry.a_slot] += 0.5 * val;
                 }
             }
         }
-        // Symmetrize decoded support entries to eliminate floating-point asymmetry.
-        for &(row, col) in &self.spec.support_pairs {
-            if row < col {
-                let avg = 0.5 * (h_out[row * b + col] + h_out[col * b + row]);
-                h_out[row * b + col] = avg;
-                h_out[col * b + row] = avg;
+        true
+    }
+
+    /// Factorize dense column-major `H` in-place via `faer` `Par::Seq` LLT, compute `H^{-1}` ONCE,
+    /// check conditioning, compute `log_det_h`, and solve `w* = H^{-1} g_w0`.
+    fn factor_solve_dense_in_scratch(&self, sc: &mut SchurScratch) -> Option<(f64, f64)> {
+        let b = self.spec.elim_dim();
+        let bb = b * b;
+        let h_max = inf_norm(&sc.h_mat[..bb]);
+        let mut l_mut = MatMut::from_column_major_slice_mut(&mut sc.h_mat[..bb], b, b);
+        if cholesky_in_place(
+            l_mut.rb_mut(),
+            LltRegularization::default(),
+            Par::Seq,
+            MemStack::new(&mut sc.faer_mem),
+            Spec::default(),
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut log_det_h = 0.0_f64;
+        for i in 0..b {
+            let l_ii = sc.h_mat[i * b + i];
+            if !(l_ii > 0.0) || !l_ii.is_finite() {
+                return None;
+            }
+            log_det_h += l_ii.ln();
+        }
+        log_det_h *= 2.0;
+        if !log_det_h.is_finite() {
+            return None;
+        }
+
+        let l_ref = MatRef::from_column_major_slice(&sc.h_mat[..bb], b, b);
+        llt_inverse(
+            MatMut::from_column_major_slice_mut(&mut sc.h_inv[..bb], b, b),
+            l_ref,
+            Par::Seq,
+            MemStack::new(&mut sc.faer_mem),
+        );
+        // Mirror lower triangle of symmetric `H^{-1}` to upper triangle.
+        for c in 0..b {
+            for r in (c + 1)..b {
+                sc.h_inv[r * b + c] = sc.h_inv[c * b + r];
             }
         }
-        true
+        if !dense_cond_well_conditioned(
+            &sc.h_inv[..bb],
+            b,
+            &self.spec.support_pairs,
+            &sc.row_delta[..b],
+            &mut sc.dh_row_sums[..b],
+        ) {
+            return None;
+        }
+
+        sc.w_star[..b].copy_from_slice(&sc.g_w0[..b]);
+        llt_solve_in_place(
+            l_ref,
+            Conj::No,
+            MatMut::from_column_major_slice_mut(&mut sc.w_star[..b], b, 1),
+            Par::Seq,
+            MemStack::new(&mut sc.faer_mem),
+        );
+        if !simd::all_finite(&sc.w_star[..b]) {
+            return None;
+        }
+        Some((h_max, log_det_h))
+    }
+
+    /// Factorize sparse permuted `A_perm` via cached simplicial LLT (`Par::Seq`), compute exact
+    /// Takahashi selected inverse `Z`, check conditioning, compute `log_det_h`, and solve `w*`.
+    fn factor_solve_sparse_in_scratch(
+        &self,
+        plan: &SparseSchurPlan,
+        sc: &mut SchurScratch,
+    ) -> Option<(f64, f64)> {
+        let b = plan.b;
+        let a_nnz = plan.a_nnz();
+        let l_nnz = plan.l_nnz();
+        let h_max = inf_norm(&sc.sparse_a[..a_nnz]);
+        let a_ref =
+            SparseColMatRef::<'_, usize, f64>::new(plan.a_perm_sym.as_ref(), &sc.sparse_a[..a_nnz]);
+        let sym_simp = plan.simplicial();
+        if simplicial::factorize_simplicial_numeric_llt::<usize, f64>(
+            &mut sc.sparse_l[..l_nnz],
+            a_ref,
+            LltRegularization::default(),
+            sym_simp,
+            MemStack::new(&mut sc.faer_mem),
+        )
+        .is_err()
+        {
+            return None;
+        }
+
+        let col_ptr = sym_simp.col_ptr();
+        let row_idx = sym_simp.row_idx();
+        let mut log_det_h = 0.0_f64;
+        for j in 0..b {
+            let l_jj = sc.sparse_l[col_ptr[j]];
+            if !(l_jj > 0.0) || !l_jj.is_finite() {
+                return None;
+            }
+            log_det_h += l_jj.ln();
+        }
+        log_det_h *= 2.0;
+        if !log_det_h.is_finite() {
+            return None;
+        }
+
+        if !takahashi_selected_inverse(
+            b,
+            col_ptr,
+            row_idx,
+            &sc.sparse_l[..l_nnz],
+            &mut sc.sparse_z[..l_nnz],
+        ) {
+            return None;
+        }
+        if !sparse_cond_well_conditioned(
+            plan,
+            &sc.sparse_z[..l_nnz],
+            &self.spec.support_pairs,
+            &sc.row_delta[..b],
+            &mut sc.dh_row_sums[..b],
+        ) {
+            return None;
+        }
+
+        // Solve `H w* = g_w0` via `P H P^T (P w*) = P g_w0` (`L L^T y = P g_w0`, `w* = P^T y`).
+        for (new_i, &old_i) in plan.perm_fwd.iter().enumerate() {
+            sc.perm_rhs[new_i] = sc.g_w0[old_i];
+        }
+        let l_mat =
+            SparseColMatRef::<'_, usize, f64>::new(sym_simp.factor(), &sc.sparse_l[..l_nnz]);
+        let mut y_mat = MatMut::from_column_major_slice_mut(&mut sc.perm_rhs[..b], b, 1);
+        sparse_tri_solve::solve_lower_triangular_in_place(
+            l_mat,
+            Conj::No,
+            y_mat.rb_mut(),
+            Par::Seq,
+        );
+        sparse_tri_solve::solve_lower_triangular_transpose_in_place(
+            l_mat,
+            Conj::No,
+            y_mat.rb_mut(),
+            Par::Seq,
+        );
+        for (new_i, &old_i) in plan.perm_fwd.iter().enumerate() {
+            sc.w_star[old_i] = sc.perm_rhs[new_i];
+        }
+        if !simd::all_finite(&sc.w_star[..b]) {
+            return None;
+        }
+        Some((h_max, log_det_h))
     }
 
     /// Evaluate conditional gradient at `(u, 0)`, recover and factorize `H_WW(u)`,
@@ -912,128 +1716,666 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
     fn solve_conditional(&self, u: &[f64]) -> Option<ConditionalSolution> {
         let d = self.spec.total_dim;
         let b = self.spec.elim_dim();
-        if u.len() != self.spec.core_dim() || u.iter().any(|v| !v.is_finite()) {
+        if u.len() != self.spec.core_dim() || !simd::all_finite(u) {
             return None;
         }
 
-        let mut x0 = vec![0.0; d];
-        self.assemble(u, None, &mut x0);
-
-        let mut g0 = vec![0.0; d];
-        let lp0 = self.inner.log_density_grad(&x0, &mut g0);
-        if !lp0.is_finite() {
-            return None;
-        }
-
-        let mut g_w0 = vec![0.0; b];
-        let mut g_w0_inf = 0.0_f64;
-        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
-            let gv = g0[idx];
-            if !gv.is_finite() {
-                self.record_recovery_failure();
+        self.with_scratch(|sc| {
+            self.assemble(u, None, &mut sc.x0[..d]);
+            let lp0 = self.inner.log_density_grad(&sc.x0[..d], &mut sc.g0[..d]);
+            if !lp0.is_finite() {
                 return None;
             }
-            g_w0[i] = gv;
-            g_w0_inf = g_w0_inf.max(gv.abs());
-        }
 
-        if self.spec.is_diagonal {
-            let mut diag = vec![0.0; b];
-            if let Some(prec) = &self.symbolic_diag_prec {
-                let mut group_h = vec![0.0; prec.members.len()];
-                prec.exprs
-                    .eval(u, &mut group_h, &mut ExprBatchScratch::default());
-                for (members, h) in prec.members.iter().zip(group_h) {
-                    for &i in members {
-                        diag[i] = h;
+            let mut g_w0_inf = 0.0_f64;
+            for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                let gv = sc.g0[idx];
+                if !gv.is_finite() {
+                    self.record_recovery_failure();
+                    return None;
+                }
+                sc.g_w0[i] = gv;
+                g_w0_inf = g_w0_inf.max(gv.abs());
+            }
+            let _ = g_w0_inf;
+
+            if self.spec.is_diagonal {
+                if let Some(prec) = &self.symbolic_diag_prec {
+                    let group_h = &mut sc.group_h[..prec.members.len()];
+                    prec.exprs.eval(u, group_h, &mut sc.exprs);
+                    for (members, &h) in prec.members.iter().zip(group_h.iter()) {
+                        for &i in members {
+                            sc.diag[i] = h;
+                        }
+                    }
+                } else {
+                    let ok = match self.hessian_mode {
+                        SchurHessianMode::ExactSecant => self.recover_h_ww_diag_secant_into(
+                            &sc.x0,
+                            &sc.g_w0,
+                            &mut sc.diag,
+                            &mut sc.x1,
+                            &mut sc.g1,
+                        ),
+                        SchurHessianMode::MeteredHvp => self.recover_h_ww_diag_into(
+                            &sc.x0,
+                            &mut sc.diag,
+                            &mut sc.x1,
+                            &mut sc.g1,
+                        ),
+                    };
+                    if !ok {
+                        self.record_recovery_failure();
+                        return None;
                     }
                 }
-            } else {
-                let ok = match self.hessian_mode {
-                    SchurHessianMode::ExactSecant => {
-                        self.recover_h_ww_diag_secant(&x0, &g_w0, &mut diag)
+                for i in 0..b {
+                    let h = sc.diag[i];
+                    if !(h > 0.0) || !h.is_finite() {
+                        self.record_recovery_failure();
+                        return None;
                     }
-                    SchurHessianMode::MeteredHvp => self.recover_h_ww_diag(&x0, &mut diag),
+                    sc.w_star[i] = sc.g_w0[i] / h;
+                    if !sc.w_star[i].is_finite() {
+                        self.record_recovery_failure();
+                        return None;
+                    }
+                }
+                Some(ConditionalSolution {
+                    w_star: sc.w_star[..b].to_vec(),
+                    factor: PrecisionFactor::Diagonal(sc.diag[..b].to_vec()),
+                })
+            } else if let Some(plan) = &self.spec.sparse_plan {
+                let ok = match self.hessian_mode {
+                    SchurHessianMode::ExactSecant => self.recover_h_ww_sparse_secant_into(
+                        plan,
+                        &sc.x0,
+                        &sc.g_w0,
+                        &mut sc.sparse_a,
+                        &mut sc.row_delta,
+                        &mut sc.x1,
+                        &mut sc.g1,
+                        &mut sc.row_max_g_scale,
+                    ),
+                    SchurHessianMode::MeteredHvp => {
+                        let ok = self.recover_h_ww_sparse_hvp_into(
+                            plan,
+                            &sc.x0,
+                            &mut sc.sparse_a,
+                            &mut sc.x1,
+                            &mut sc.g1,
+                        );
+                        if ok {
+                            for r in 0..b {
+                                sc.row_delta[r] =
+                                    f64::EPSILON * sc.sparse_a[plan.diag_a_slot[r]].abs();
+                            }
+                        }
+                        ok
+                    }
                 };
                 if !ok {
                     self.record_recovery_failure();
                     return None;
                 }
-            }
-            let mut w_star = vec![0.0; b];
-            let mut log_det_h = 0.0;
-            let mut h_max = 0.0_f64;
-            for i in 0..b {
-                let h = diag[i];
-                if !(h > 0.0) || !h.is_finite() {
+                if self.factor_solve_sparse_in_scratch(plan, sc).is_none() {
                     self.record_recovery_failure();
                     return None;
                 }
-                h_max = h_max.max(h);
-                w_star[i] = g_w0[i] / h;
-                if !w_star[i].is_finite() {
-                    self.record_recovery_failure();
-                    return None;
-                }
-                log_det_h += h.ln();
-            }
-            Some(ConditionalSolution {
-                w_star,
-                g_w0_inf,
-                h_max,
-                factor: PrecisionFactor::Diagonal(diag),
-                log_det_h,
-            })
-        } else {
-            let mut h_mat = vec![0.0; b * b];
-            let row_delta = match self.hessian_mode {
-                SchurHessianMode::ExactSecant => {
-                    let Some(delta) = self.recover_h_ww_dense_secant(&x0, &g_w0, &mut h_mat) else {
-                        self.record_recovery_failure();
-                        return None;
-                    };
-                    delta
-                }
-                SchurHessianMode::MeteredHvp => {
-                    if !self.recover_h_ww_dense(&x0, &mut h_mat) {
-                        self.record_recovery_failure();
-                        return None;
+                Some(ConditionalSolution {
+                    w_star: sc.w_star[..b].to_vec(),
+                    factor: PrecisionFactor::Sparse(sc.sparse_l[..plan.l_nnz()].to_vec()),
+                })
+            } else {
+                let ok = match self.hessian_mode {
+                    SchurHessianMode::ExactSecant => self.recover_h_ww_dense_secant_into(
+                        &sc.x0,
+                        &sc.g_w0,
+                        &mut sc.h_mat,
+                        &mut sc.row_delta,
+                        &mut sc.x1,
+                        &mut sc.g1,
+                        &mut sc.row_max_g_scale,
+                    ),
+                    SchurHessianMode::MeteredHvp => {
+                        let ok = self.recover_h_ww_dense_into(
+                            &sc.x0,
+                            &mut sc.h_mat,
+                            &mut sc.x1,
+                            &mut sc.g1,
+                        );
+                        if ok {
+                            for r in 0..b {
+                                sc.row_delta[r] = f64::EPSILON * sc.h_mat[r * b + r].abs();
+                            }
+                        }
+                        ok
                     }
-                    (0..b)
-                        .map(|r| f64::EPSILON * h_mat[r * b + r].abs())
-                        .collect()
+                };
+                if !ok {
+                    self.record_recovery_failure();
+                    return None;
                 }
+                if self.factor_solve_dense_in_scratch(sc).is_none() {
+                    self.record_recovery_failure();
+                    return None;
+                }
+                Some(ConditionalSolution {
+                    w_star: sc.w_star[..b].to_vec(),
+                    factor: PrecisionFactor::Dense(sc.h_mat[..b * b].to_vec()),
+                })
+            }
+        })
+    }
+
+    /// Zero-allocation TLS fast path for non-symbolic Schur evaluation (diagonal, sparse
+    /// simplicial LLT + Takahashi selected inverse, or dense `faer` `Par::Seq` LLT + single
+    /// cached `H^{-1}`).
+    #[allow(clippy::too_many_lines)]
+    fn eval_non_symbolic_fast(&self, u: &[f64], grad_out: Option<&mut [f64]>) -> f64 {
+        let d = self.spec.total_dim;
+        let b = self.spec.elim_dim();
+        let c = self.spec.core_dim();
+        if u.len() != c || !simd::all_finite(u) {
+            if let Some(g) = grad_out {
+                g.fill(0.0);
+            }
+            return f64::NEG_INFINITY;
+        }
+
+        self.with_scratch(|sc| {
+            self.assemble(u, None, &mut sc.x0[..d]);
+            let lp0 = self.inner.log_density_grad(&sc.x0[..d], &mut sc.g0[..d]);
+            if !lp0.is_finite() {
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            let mut g_w0_inf = 0.0_f64;
+            for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                let gv = sc.g0[idx];
+                if !gv.is_finite() {
+                    self.record_recovery_failure();
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                sc.g_w0[i] = gv;
+                g_w0_inf = g_w0_inf.max(gv.abs());
+            }
+
+            let (h_max, log_det_h) = if self.spec.is_diagonal {
+                let ok = match self.hessian_mode {
+                    SchurHessianMode::ExactSecant => self.recover_h_ww_diag_secant_into(
+                        &sc.x0,
+                        &sc.g_w0,
+                        &mut sc.diag,
+                        &mut sc.x1,
+                        &mut sc.g1,
+                    ),
+                    SchurHessianMode::MeteredHvp => {
+                        self.recover_h_ww_diag_into(&sc.x0, &mut sc.diag, &mut sc.x1, &mut sc.g1)
+                    }
+                };
+                if !ok {
+                    self.record_recovery_failure();
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                let mut log_det = 0.0_f64;
+                let mut max_h = 0.0_f64;
+                for i in 0..b {
+                    let h = sc.diag[i];
+                    if !(h > 0.0) || !h.is_finite() {
+                        self.record_recovery_failure();
+                        if let Some(g) = grad_out {
+                            g.fill(0.0);
+                        }
+                        return f64::NEG_INFINITY;
+                    }
+                    max_h = max_h.max(h);
+                    let wi = sc.g_w0[i] / h;
+                    if !wi.is_finite() {
+                        self.record_recovery_failure();
+                        if let Some(g) = grad_out {
+                            g.fill(0.0);
+                        }
+                        return f64::NEG_INFINITY;
+                    }
+                    sc.w_star[i] = wi;
+                    log_det += h.ln();
+                }
+                (max_h, log_det)
+            } else if let Some(plan) = &self.spec.sparse_plan {
+                let ok = match self.hessian_mode {
+                    SchurHessianMode::ExactSecant => self.recover_h_ww_sparse_secant_into(
+                        plan,
+                        &sc.x0,
+                        &sc.g_w0,
+                        &mut sc.sparse_a,
+                        &mut sc.row_delta,
+                        &mut sc.x1,
+                        &mut sc.g1,
+                        &mut sc.row_max_g_scale,
+                    ),
+                    SchurHessianMode::MeteredHvp => {
+                        let ok = self.recover_h_ww_sparse_hvp_into(
+                            plan,
+                            &sc.x0,
+                            &mut sc.sparse_a,
+                            &mut sc.x1,
+                            &mut sc.g1,
+                        );
+                        if ok {
+                            for r in 0..b {
+                                sc.row_delta[r] =
+                                    f64::EPSILON * sc.sparse_a[plan.diag_a_slot[r]].abs();
+                            }
+                        }
+                        ok
+                    }
+                };
+                if !ok {
+                    self.record_recovery_failure();
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                let Some(pair) = self.factor_solve_sparse_in_scratch(plan, sc) else {
+                    self.record_recovery_failure();
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                };
+                pair
+            } else {
+                let ok = match self.hessian_mode {
+                    SchurHessianMode::ExactSecant => self.recover_h_ww_dense_secant_into(
+                        &sc.x0,
+                        &sc.g_w0,
+                        &mut sc.h_mat,
+                        &mut sc.row_delta,
+                        &mut sc.x1,
+                        &mut sc.g1,
+                        &mut sc.row_max_g_scale,
+                    ),
+                    SchurHessianMode::MeteredHvp => {
+                        let ok = self.recover_h_ww_dense_into(
+                            &sc.x0,
+                            &mut sc.h_mat,
+                            &mut sc.x1,
+                            &mut sc.g1,
+                        );
+                        if ok {
+                            for r in 0..b {
+                                sc.row_delta[r] = f64::EPSILON * sc.h_mat[r * b + r].abs();
+                            }
+                        }
+                        ok
+                    }
+                };
+                if !ok {
+                    self.record_recovery_failure();
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                let Some(pair) = self.factor_solve_dense_in_scratch(sc) else {
+                    self.record_recovery_failure();
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                };
+                pair
             };
-            let h_max = inf_norm(&h_mat);
-            if linalg::cholesky(&mut h_mat, b).is_err() {
+
+            self.assemble(u, Some(&sc.w_star[..b]), &mut sc.x_star[..d]);
+            let lp_star = self
+                .inner
+                .log_density_grad(&sc.x_star[..d], &mut sc.g_star[..d]);
+            if !lp_star.is_finite() {
                 self.record_recovery_failure();
-                return None;
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
             }
-            // Control inverse conditioning relative to recovery uncertainty so small entry
-            // rounding errors cannot dominate weak eigenvalues or conditional variances.
-            let h_inv = linalg::chol_inverse(&h_mat, b);
-            if !dense_cond_well_conditioned(&h_inv, b, &self.spec.support_pairs, &row_delta) {
-                self.record_recovery_failure();
-                return None;
+
+            // Stationarity guard at conditional mode `w*` (rejecting any NaN/Inf).
+            let mut g_w_star_inf = 0.0_f64;
+            for &idx in &self.spec.elim_coords {
+                let gv = sc.g_star[idx];
+                if !gv.is_finite() {
+                    self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                g_w_star_inf = g_w_star_inf.max(gv.abs());
             }
-            let log_det_h = linalg::chol_log_det(&h_mat, b);
-            if !log_det_h.is_finite() {
-                self.record_recovery_failure();
-                return None;
-            }
-            let w_star = linalg::chol_solve(&h_mat, b, &g_w0);
-            if w_star.iter().any(|v| !v.is_finite()) {
-                self.record_recovery_failure();
-                return None;
-            }
-            Some(ConditionalSolution {
-                w_star,
+            if !stationarity_ok(
+                g_w_star_inf,
                 g_w0_inf,
                 h_max,
-                factor: PrecisionFactor::Dense(h_mat),
-                log_det_h,
-            })
-        }
+                inf_norm(u),
+                inf_norm(&sc.x_star[..d]),
+            ) {
+                self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            let lp_u = lp_star + (b as f64) * HALF_LN_2PI - 0.5 * log_det_h;
+            if !lp_u.is_finite() {
+                self.record_recovery_failure();
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            if let Some(grad) = grad_out {
+                for (j, &idx) in self.spec.core_coords.iter().enumerate() {
+                    let gv = sc.g_star[idx];
+                    if !gv.is_finite() {
+                        self.record_recovery_failure();
+                        grad.fill(0.0);
+                        return f64::NEG_INFINITY;
+                    }
+                    sc.g_u[j] = gv;
+                }
+
+                if !self.spec.prec_parent_core_indices.is_empty() {
+                    self.assemble(u, None, &mut sc.x_pert[..d]);
+
+                    if self.spec.is_diagonal {
+                        for &j in &self.spec.prec_parent_core_indices {
+                            let uj = u[j];
+                            let eps = 1e-5 * (1.0 + uj.abs());
+                            let full_idx = self.spec.core_coords[j];
+
+                            sc.x_pert[full_idx] = uj + eps;
+                            let ok_p = match self.hessian_mode {
+                                SchurHessianMode::ExactSecant => {
+                                    let lp = self
+                                        .inner
+                                        .log_density_grad(&sc.x_pert[..d], &mut sc.g_tmp[..d]);
+                                    if !lp.is_finite() {
+                                        false
+                                    } else {
+                                        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                                            sc.gw_tmp[i] = sc.g_tmp[idx];
+                                        }
+                                        self.recover_h_ww_diag_secant_into(
+                                            &sc.x_pert,
+                                            &sc.gw_tmp,
+                                            &mut sc.diag_plus,
+                                            &mut sc.x1,
+                                            &mut sc.g1,
+                                        )
+                                    }
+                                }
+                                SchurHessianMode::MeteredHvp => self.recover_h_ww_diag_into(
+                                    &sc.x_pert,
+                                    &mut sc.diag_plus,
+                                    &mut sc.x1,
+                                    &mut sc.g1,
+                                ),
+                            };
+                            if !ok_p {
+                                self.record_recovery_failure();
+                                grad.fill(0.0);
+                                return f64::NEG_INFINITY;
+                            }
+
+                            sc.x_pert[full_idx] = uj - eps;
+                            let ok_m = match self.hessian_mode {
+                                SchurHessianMode::ExactSecant => {
+                                    let lp = self
+                                        .inner
+                                        .log_density_grad(&sc.x_pert[..d], &mut sc.g_tmp[..d]);
+                                    if !lp.is_finite() {
+                                        false
+                                    } else {
+                                        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                                            sc.gw_tmp[i] = sc.g_tmp[idx];
+                                        }
+                                        self.recover_h_ww_diag_secant_into(
+                                            &sc.x_pert,
+                                            &sc.gw_tmp,
+                                            &mut sc.diag_minus,
+                                            &mut sc.x1,
+                                            &mut sc.g1,
+                                        )
+                                    }
+                                }
+                                SchurHessianMode::MeteredHvp => self.recover_h_ww_diag_into(
+                                    &sc.x_pert,
+                                    &mut sc.diag_minus,
+                                    &mut sc.x1,
+                                    &mut sc.g1,
+                                ),
+                            };
+                            if !ok_m {
+                                self.record_recovery_failure();
+                                grad.fill(0.0);
+                                return f64::NEG_INFINITY;
+                            }
+                            sc.x_pert[full_idx] = uj;
+
+                            let mut tr = 0.0;
+                            for i in 0..b {
+                                tr +=
+                                    (sc.diag_plus[i] - sc.diag_minus[i]) / (2.0 * eps * sc.diag[i]);
+                            }
+                            sc.g_u[j] -= 0.5 * tr;
+                        }
+                    } else if let Some(plan) = &self.spec.sparse_plan {
+                        let a_nnz = plan.a_nnz();
+                        for &j in &self.spec.prec_parent_core_indices {
+                            let uj = u[j];
+                            let eps = 1e-5 * (1.0 + uj.abs());
+                            let full_idx = self.spec.core_coords[j];
+
+                            sc.x_pert[full_idx] = uj + eps;
+                            let ok_p = match self.hessian_mode {
+                                SchurHessianMode::ExactSecant => {
+                                    let lp = self
+                                        .inner
+                                        .log_density_grad(&sc.x_pert[..d], &mut sc.g_tmp[..d]);
+                                    if !lp.is_finite() {
+                                        false
+                                    } else {
+                                        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                                            sc.gw_tmp[i] = sc.g_tmp[idx];
+                                        }
+                                        self.recover_h_ww_sparse_secant_into(
+                                            plan,
+                                            &sc.x_pert,
+                                            &sc.gw_tmp,
+                                            &mut sc.sparse_a_plus,
+                                            &mut sc.row_delta,
+                                            &mut sc.x1,
+                                            &mut sc.g1,
+                                            &mut sc.row_max_g_scale,
+                                        )
+                                    }
+                                }
+                                SchurHessianMode::MeteredHvp => self.recover_h_ww_sparse_hvp_into(
+                                    plan,
+                                    &sc.x_pert,
+                                    &mut sc.sparse_a_plus,
+                                    &mut sc.x1,
+                                    &mut sc.g1,
+                                ),
+                            };
+                            if !ok_p {
+                                self.record_recovery_failure();
+                                grad.fill(0.0);
+                                return f64::NEG_INFINITY;
+                            }
+
+                            sc.x_pert[full_idx] = uj - eps;
+                            let ok_m = match self.hessian_mode {
+                                SchurHessianMode::ExactSecant => {
+                                    let lp = self
+                                        .inner
+                                        .log_density_grad(&sc.x_pert[..d], &mut sc.g_tmp[..d]);
+                                    if !lp.is_finite() {
+                                        false
+                                    } else {
+                                        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                                            sc.gw_tmp[i] = sc.g_tmp[idx];
+                                        }
+                                        self.recover_h_ww_sparse_secant_into(
+                                            plan,
+                                            &sc.x_pert,
+                                            &sc.gw_tmp,
+                                            &mut sc.sparse_a_minus,
+                                            &mut sc.row_delta,
+                                            &mut sc.x1,
+                                            &mut sc.g1,
+                                            &mut sc.row_max_g_scale,
+                                        )
+                                    }
+                                }
+                                SchurHessianMode::MeteredHvp => self.recover_h_ww_sparse_hvp_into(
+                                    plan,
+                                    &sc.x_pert,
+                                    &mut sc.sparse_a_minus,
+                                    &mut sc.x1,
+                                    &mut sc.g1,
+                                ),
+                            };
+                            if !ok_m {
+                                self.record_recovery_failure();
+                                grad.fill(0.0);
+                                return f64::NEG_INFINITY;
+                            }
+                            sc.x_pert[full_idx] = uj;
+
+                            // Exact support-restricted trace using Takahashi selected inverse `sc.sparse_z`.
+                            let mut tr = 0.0;
+                            let inv_2eps = 0.5 / eps;
+                            for k in 0..a_nnz {
+                                let z_val = sc.sparse_z[plan.a_to_l_pos[k]];
+                                let dh = (sc.sparse_a_plus[k] - sc.sparse_a_minus[k]) * inv_2eps;
+                                tr += plan.a_trace_weight[k] * z_val * dh;
+                            }
+                            sc.g_u[j] -= 0.5 * tr;
+                        }
+                    } else {
+                        // Reuse already-computed `sc.h_inv[..b*b]` (zero duplicate `chol_inverse`!).
+                        for &j in &self.spec.prec_parent_core_indices {
+                            let uj = u[j];
+                            let eps = 1e-5 * (1.0 + uj.abs());
+                            let full_idx = self.spec.core_coords[j];
+
+                            sc.x_pert[full_idx] = uj + eps;
+                            let ok_p = match self.hessian_mode {
+                                SchurHessianMode::ExactSecant => {
+                                    let lp = self
+                                        .inner
+                                        .log_density_grad(&sc.x_pert[..d], &mut sc.g_tmp[..d]);
+                                    if !lp.is_finite() {
+                                        false
+                                    } else {
+                                        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                                            sc.gw_tmp[i] = sc.g_tmp[idx];
+                                        }
+                                        self.recover_h_ww_dense_secant_into(
+                                            &sc.x_pert,
+                                            &sc.gw_tmp,
+                                            &mut sc.h_plus,
+                                            &mut sc.row_delta,
+                                            &mut sc.x1,
+                                            &mut sc.g1,
+                                            &mut sc.row_max_g_scale,
+                                        )
+                                    }
+                                }
+                                SchurHessianMode::MeteredHvp => self.recover_h_ww_dense_into(
+                                    &sc.x_pert,
+                                    &mut sc.h_plus,
+                                    &mut sc.x1,
+                                    &mut sc.g1,
+                                ),
+                            };
+                            if !ok_p {
+                                self.record_recovery_failure();
+                                grad.fill(0.0);
+                                return f64::NEG_INFINITY;
+                            }
+
+                            sc.x_pert[full_idx] = uj - eps;
+                            let ok_m = match self.hessian_mode {
+                                SchurHessianMode::ExactSecant => {
+                                    let lp = self
+                                        .inner
+                                        .log_density_grad(&sc.x_pert[..d], &mut sc.g_tmp[..d]);
+                                    if !lp.is_finite() {
+                                        false
+                                    } else {
+                                        for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
+                                            sc.gw_tmp[i] = sc.g_tmp[idx];
+                                        }
+                                        self.recover_h_ww_dense_secant_into(
+                                            &sc.x_pert,
+                                            &sc.gw_tmp,
+                                            &mut sc.h_minus,
+                                            &mut sc.row_delta,
+                                            &mut sc.x1,
+                                            &mut sc.g1,
+                                            &mut sc.row_max_g_scale,
+                                        )
+                                    }
+                                }
+                                SchurHessianMode::MeteredHvp => self.recover_h_ww_dense_into(
+                                    &sc.x_pert,
+                                    &mut sc.h_minus,
+                                    &mut sc.x1,
+                                    &mut sc.g1,
+                                ),
+                            };
+                            if !ok_m {
+                                self.record_recovery_failure();
+                                grad.fill(0.0);
+                                return f64::NEG_INFINITY;
+                            }
+                            sc.x_pert[full_idx] = uj;
+
+                            let mut tr = 0.0;
+                            let inv_2eps = 0.5 / eps;
+                            for &(r, col) in &self.spec.support_pairs {
+                                let idx = col * b + r;
+                                tr += sc.h_inv[idx] * (sc.h_plus[idx] - sc.h_minus[idx]) * inv_2eps;
+                            }
+                            sc.g_u[j] -= 0.5 * tr;
+                        }
+                    }
+                }
+
+                if !simd::all_finite(&sc.g_u[..c]) {
+                    self.record_recovery_failure();
+                    grad.fill(0.0);
+                    return f64::NEG_INFINITY;
+                }
+                grad.copy_from_slice(&sc.g_u[..c]);
+            }
+            lp_u
+        })
     }
 
     /// Zero-allocation fast path for diagonal symbolic precision evaluation (log-density and
@@ -1179,64 +2521,6 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         })
     }
 
-    /// Core stabilized marginal evaluation returning `(lp_u, g_u_star, sol)`.
-    fn eval_marginal_core(&self, u: &[f64]) -> Option<(f64, Vec<f64>, ConditionalSolution)> {
-        let sol = self.solve_conditional(u)?;
-        let d = self.spec.total_dim;
-        let b = self.spec.elim_dim();
-        let c = self.spec.core_dim();
-
-        let mut x_star = vec![0.0; d];
-        self.assemble(u, Some(&sol.w_star), &mut x_star);
-
-        let mut g_star = vec![0.0; d];
-        let lp_star = self.inner.log_density_grad(&x_star, &mut g_star);
-        if !lp_star.is_finite() {
-            self.record_recovery_failure();
-            return None;
-        }
-
-        // Stationarity guard at the conditional mode `w*` (explicitly rejecting NaN/Inf on
-        // every eliminated component so `f64::max` can never swallow a NaN).
-        let mut g_w_star_inf = 0.0_f64;
-        for &idx in &self.spec.elim_coords {
-            let gv = g_star[idx];
-            if !gv.is_finite() {
-                self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
-            g_w_star_inf = g_w_star_inf.max(gv.abs());
-        }
-        if !stationarity_ok(
-            g_w_star_inf,
-            sol.g_w0_inf,
-            sol.h_max,
-            inf_norm(u),
-            inf_norm(&x_star),
-        ) {
-            self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-
-        let mut g_u_star = vec![0.0; c];
-        for (j, &idx) in self.spec.core_coords.iter().enumerate() {
-            let gv = g_star[idx];
-            if !gv.is_finite() {
-                self.record_recovery_failure();
-                return None;
-            }
-            g_u_star[j] = gv;
-        }
-
-        let lp_u = lp_star + (b as f64) * HALF_LN_2PI - 0.5 * sol.log_det_h;
-        if !lp_u.is_finite() {
-            self.record_recovery_failure();
-            return None;
-        }
-
-        Some((lp_u, g_u_star, sol))
-    }
-
     /// Compute exact conditional full-coordinate mean `E[x | u]` and covariance matrix of `w`
     /// `(w_mean_full, cov_w)` for Rao-Blackwellized original-coordinate integral estimation.
     #[must_use]
@@ -1254,9 +2538,54 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
                 }
                 m
             }
-            PrecisionFactor::Dense(l) => linalg::chol_inverse(&l, b),
+            PrecisionFactor::Dense(l) => {
+                let mut inv = vec![0.0; b * b];
+                let mut mem = MemBuffer::new(llt_inverse_scratch::<f64>(b, Par::Seq));
+                llt_inverse(
+                    MatMut::from_column_major_slice_mut(&mut inv, b, b),
+                    MatRef::from_column_major_slice(&l, b, b),
+                    Par::Seq,
+                    MemStack::new(&mut mem),
+                );
+                for c in 0..b {
+                    for r in (c + 1)..b {
+                        inv[r * b + c] = inv[c * b + r];
+                    }
+                }
+                inv
+            }
+            PrecisionFactor::Sparse(l_vals) => {
+                let plan = self.spec.sparse_plan.as_ref()?;
+                let sym_simp = plan.simplicial();
+                let mut inv_perm = vec![0.0; b * b];
+                for i in 0..b {
+                    inv_perm[i * b + i] = 1.0;
+                }
+                let l_mat = SparseColMatRef::<'_, usize, f64>::new(sym_simp.factor(), &l_vals);
+                let mut rhs_mat = MatMut::from_column_major_slice_mut(&mut inv_perm, b, b);
+                sparse_tri_solve::solve_lower_triangular_in_place(
+                    l_mat,
+                    Conj::No,
+                    rhs_mat.rb_mut(),
+                    Par::Seq,
+                );
+                sparse_tri_solve::solve_lower_triangular_transpose_in_place(
+                    l_mat,
+                    Conj::No,
+                    rhs_mat.rb_mut(),
+                    Par::Seq,
+                );
+                let mut cov = vec![0.0; b * b];
+                for (new_c, &old_c) in plan.perm_fwd.iter().enumerate() {
+                    let base = new_c * b;
+                    for (new_r, &old_r) in plan.perm_fwd.iter().enumerate() {
+                        cov[old_r * b + old_c] = inv_perm[base + new_r];
+                    }
+                }
+                cov
+            }
         };
-        if !mean_full.iter().all(|v| v.is_finite()) || !cov_w.iter().all(|v| v.is_finite()) {
+        if !simd::all_finite(&mean_full) || !simd::all_finite(&cov_w) {
             self.record_recovery_failure();
             return None;
         }
@@ -1269,7 +2598,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let sol = self.solve_conditional(u)?;
         let b = self.spec.elim_dim();
         let xi: Vec<f64> = (0..b).map(|_| rng.normal_f64()).collect();
-        let delta = Self::apply_sqrt_cov(&sol.factor, b, &xi);
+        let delta = self.apply_sqrt_cov(&sol.factor, b, &xi)?;
         let w: Vec<f64> = sol
             .w_star
             .iter()
@@ -1278,7 +2607,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
             .collect();
         let mut x = vec![0.0; self.spec.total_dim];
         self.assemble(u, Some(&w), &mut x);
-        if !x.iter().all(|v| v.is_finite()) {
+        if !simd::all_finite(&x) {
             return None;
         }
         Some(x)
@@ -1304,7 +2633,7 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let sol = self.solve_conditional(u)?;
         let b = self.spec.elim_dim();
         let xi: Vec<f64> = (0..b).map(|_| rng.normal_f64()).collect();
-        let delta = Self::apply_sqrt_cov(&sol.factor, b, &xi);
+        let delta = self.apply_sqrt_cov(&sol.factor, b, &xi)?;
         let w_plus: Vec<f64> = sol
             .w_star
             .iter()
@@ -1321,23 +2650,46 @@ impl<'a, T: Target + ?Sized> SchurCollapsedTarget<'a, T> {
         let mut x_minus = vec![0.0; self.spec.total_dim];
         self.assemble(u, Some(&w_plus), &mut x_plus);
         self.assemble(u, Some(&w_minus), &mut x_minus);
-        if !x_plus.iter().all(|v| v.is_finite()) || !x_minus.iter().all(|v| v.is_finite()) {
+        if !simd::all_finite(&x_plus) || !simd::all_finite(&x_minus) {
             return None;
         }
         Some((x_plus, x_minus))
     }
 
-    fn apply_sqrt_cov(factor: &PrecisionFactor, b: usize, xi: &[f64]) -> Vec<f64> {
+    fn apply_sqrt_cov(&self, factor: &PrecisionFactor, b: usize, xi: &[f64]) -> Option<Vec<f64>> {
         match factor {
-            PrecisionFactor::Diagonal(diag) => xi
-                .iter()
-                .zip(diag.iter())
-                .map(|(&z, &h)| z / h.sqrt())
-                .collect(),
+            PrecisionFactor::Diagonal(diag) => Some(
+                xi.iter()
+                    .zip(diag.iter())
+                    .map(|(&z, &h)| z / h.sqrt())
+                    .collect(),
+            ),
             PrecisionFactor::Dense(l) => {
                 let mut delta = xi.to_vec();
-                linalg::solve_upper_t(l, b, &mut delta);
-                delta
+                let l_ref = MatRef::from_column_major_slice(l, b, b);
+                solve_upper_triangular_in_place(
+                    l_ref.transpose(),
+                    MatMut::from_column_major_slice_mut(&mut delta, b, 1),
+                    Par::Seq,
+                );
+                Some(delta)
+            }
+            PrecisionFactor::Sparse(l_vals) => {
+                let plan = self.spec.sparse_plan.as_ref()?;
+                let sym_simp = plan.simplicial();
+                let mut y: Vec<f64> = plan.perm_fwd.iter().map(|&old| xi[old]).collect();
+                let l_mat = SparseColMatRef::<'_, usize, f64>::new(sym_simp.factor(), l_vals);
+                sparse_tri_solve::solve_lower_triangular_transpose_in_place(
+                    l_mat,
+                    Conj::No,
+                    MatMut::from_column_major_slice_mut(&mut y, b, 1),
+                    Par::Seq,
+                );
+                let mut delta = vec![0.0; b];
+                for (new_i, &old_i) in plan.perm_fwd.iter().enumerate() {
+                    delta[old_i] = y[new_i];
+                }
+                Some(delta)
             }
         }
     }
@@ -1352,8 +2704,7 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
         if self.symbolic_diag_prec.is_some() {
             return self.eval_symbolic_diag_fast(u, None);
         }
-        self.eval_marginal_core(u)
-            .map_or(f64::NEG_INFINITY, |(lp_u, _, _)| lp_u)
+        self.eval_non_symbolic_fast(u, None)
     }
 
     fn log_density_grad(&self, u: &[f64], grad: &mut [f64]) -> f64 {
@@ -1365,160 +2716,7 @@ impl<T: Target + ?Sized> Target for SchurCollapsedTarget<'_, T> {
         if self.symbolic_diag_prec.is_some() {
             return self.eval_symbolic_diag_fast(u, Some(grad));
         }
-        let Some((lp_u, mut g_u, sol)) = self.eval_marginal_core(u) else {
-            grad.fill(0.0);
-            return f64::NEG_INFINITY;
-        };
-
-        if !self.spec.prec_parent_core_indices.is_empty() {
-            let d = self.spec.total_dim;
-            let b = self.spec.elim_dim();
-            let mut x_pert = vec![0.0; d];
-            self.assemble(u, None, &mut x_pert);
-
-            match &sol.factor {
-                PrecisionFactor::Diagonal(diag) => {
-                    let mut h_plus = vec![0.0; b];
-                    let mut h_minus = vec![0.0; b];
-                    let mut g_tmp = vec![0.0; d];
-                    let mut gw_tmp = vec![0.0; b];
-                    for &j in &self.spec.prec_parent_core_indices {
-                        let uj = u[j];
-                        let eps = 1e-5 * (1.0 + uj.abs());
-                        let full_idx = self.spec.core_coords[j];
-
-                        x_pert[full_idx] = uj + eps;
-                        let ok_p = match self.hessian_mode {
-                            SchurHessianMode::ExactSecant => {
-                                let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
-                                if !lp.is_finite() {
-                                    false
-                                } else {
-                                    for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
-                                        gw_tmp[i] = g_tmp[idx];
-                                    }
-                                    self.recover_h_ww_diag_secant(&x_pert, &gw_tmp, &mut h_plus)
-                                }
-                            }
-                            SchurHessianMode::MeteredHvp => {
-                                self.recover_h_ww_diag(&x_pert, &mut h_plus)
-                            }
-                        };
-                        if !ok_p {
-                            self.record_recovery_failure();
-                            grad.fill(0.0);
-                            return f64::NEG_INFINITY;
-                        }
-                        x_pert[full_idx] = uj - eps;
-                        let ok_m = match self.hessian_mode {
-                            SchurHessianMode::ExactSecant => {
-                                let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
-                                if !lp.is_finite() {
-                                    false
-                                } else {
-                                    for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
-                                        gw_tmp[i] = g_tmp[idx];
-                                    }
-                                    self.recover_h_ww_diag_secant(&x_pert, &gw_tmp, &mut h_minus)
-                                }
-                            }
-                            SchurHessianMode::MeteredHvp => {
-                                self.recover_h_ww_diag(&x_pert, &mut h_minus)
-                            }
-                        };
-                        if !ok_m {
-                            self.record_recovery_failure();
-                            grad.fill(0.0);
-                            return f64::NEG_INFINITY;
-                        }
-                        x_pert[full_idx] = uj;
-
-                        let mut tr = 0.0;
-                        for i in 0..b {
-                            tr += (h_plus[i] - h_minus[i]) / (2.0 * eps * diag[i]);
-                        }
-                        g_u[j] -= 0.5 * tr;
-                    }
-                }
-                PrecisionFactor::Dense(l) => {
-                    let h_inv = linalg::chol_inverse(l, b);
-                    let mut h_plus = vec![0.0; b * b];
-                    let mut h_minus = vec![0.0; b * b];
-                    let mut g_tmp = vec![0.0; d];
-                    let mut gw_tmp = vec![0.0; b];
-                    for &j in &self.spec.prec_parent_core_indices {
-                        let uj = u[j];
-                        let eps = 1e-5 * (1.0 + uj.abs());
-                        let full_idx = self.spec.core_coords[j];
-
-                        x_pert[full_idx] = uj + eps;
-                        let ok_p = match self.hessian_mode {
-                            SchurHessianMode::ExactSecant => {
-                                let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
-                                if !lp.is_finite() {
-                                    false
-                                } else {
-                                    for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
-                                        gw_tmp[i] = g_tmp[idx];
-                                    }
-                                    self.recover_h_ww_dense_secant(&x_pert, &gw_tmp, &mut h_plus)
-                                        .is_some()
-                                }
-                            }
-                            SchurHessianMode::MeteredHvp => {
-                                self.recover_h_ww_dense(&x_pert, &mut h_plus)
-                            }
-                        };
-                        if !ok_p {
-                            self.record_recovery_failure();
-                            grad.fill(0.0);
-                            return f64::NEG_INFINITY;
-                        }
-                        x_pert[full_idx] = uj - eps;
-                        let ok_m = match self.hessian_mode {
-                            SchurHessianMode::ExactSecant => {
-                                let lp = self.inner.log_density_grad(&x_pert, &mut g_tmp);
-                                if !lp.is_finite() {
-                                    false
-                                } else {
-                                    for (i, &idx) in self.spec.elim_coords.iter().enumerate() {
-                                        gw_tmp[i] = g_tmp[idx];
-                                    }
-                                    self.recover_h_ww_dense_secant(&x_pert, &gw_tmp, &mut h_minus)
-                                        .is_some()
-                                }
-                            }
-                            SchurHessianMode::MeteredHvp => {
-                                self.recover_h_ww_dense(&x_pert, &mut h_minus)
-                            }
-                        };
-                        if !ok_m {
-                            self.record_recovery_failure();
-                            grad.fill(0.0);
-                            return f64::NEG_INFINITY;
-                        }
-                        x_pert[full_idx] = uj;
-
-                        let mut tr = 0.0;
-                        let inv_2eps = 0.5 / eps;
-                        for &(r, col) in &self.spec.support_pairs {
-                            tr += h_inv[r * b + col]
-                                * (h_plus[r * b + col] - h_minus[r * b + col])
-                                * inv_2eps;
-                        }
-                        g_u[j] -= 0.5 * tr;
-                    }
-                }
-            }
-        }
-
-        if g_u.iter().any(|v| !v.is_finite()) {
-            self.record_recovery_failure();
-            grad.fill(0.0);
-            return f64::NEG_INFINITY;
-        }
-        grad.copy_from_slice(&g_u);
-        lp_u
+        self.eval_non_symbolic_fast(u, Some(grad))
     }
 
     fn normalization(&self) -> NormalizationProvenance {
@@ -1560,6 +2758,14 @@ pub struct WoodburyLinearSpec {
     /// Strictly positive diagonal observation variance expressions `sigma_i^2(u)`
     /// (`len == 1` for scalar shared variance or `len == n_obs` for heteroscedastic noise).
     pub obs_var_exprs: Vec<CompiledScalarExpr>,
+    /// Precomputed column-major `N x P` design matrix `X` for BLAS-3 GEMM/TRSM and SIMD dots.
+    design_x_col_major: Vec<f64>,
+    /// Precomputed row L1 norms `sum_j |X_{ij}|` (`len == n_obs`).
+    x_row_l1: Vec<f64>,
+    /// Precomputed `sum_i |X_{ij}| * x_row_l1[i]` (`len == p_dim`) for `O(P)` `h_max` under shared `sigma^2`.
+    x_abs_weighted_l1: Vec<f64>,
+    /// Fused batched program evaluating `prior_var_exprs` followed by `obs_var_exprs`.
+    var_batch: Option<ExprBatch>,
 }
 
 impl WoodburyLinearSpec {
@@ -1599,6 +2805,33 @@ impl WoodburyLinearSpec {
         if seen.iter().any(|&s| !s) {
             return None;
         }
+
+        let mut design_x_col_major = vec![0.0_f64; n_obs * p_dim];
+        let mut x_row_l1 = vec![0.0_f64; n_obs];
+        for i in 0..n_obs {
+            let row = &design_x[i * p_dim..(i + 1) * p_dim];
+            let mut l1 = 0.0_f64;
+            for (j, &xij) in row.iter().enumerate() {
+                design_x_col_major[j * n_obs + i] = xij;
+                l1 += xij.abs();
+            }
+            x_row_l1[i] = l1;
+        }
+        let mut x_abs_weighted_l1 = vec![0.0_f64; p_dim];
+        for j in 0..p_dim {
+            let col = &design_x_col_major[j * n_obs..(j + 1) * n_obs];
+            let mut acc = 0.0_f64;
+            for i in 0..n_obs {
+                acc += col[i].abs() * x_row_l1[i];
+            }
+            x_abs_weighted_l1[j] = acc;
+        }
+        let var_batch = ExprBatch::compile(
+            prior_var_exprs.iter().chain(obs_var_exprs.iter()),
+            core_coords.len(),
+        )
+        .ok();
+
         Some(Self {
             total_dim,
             elim_coords,
@@ -1608,6 +2841,10 @@ impl WoodburyLinearSpec {
             design_x,
             prior_var_exprs,
             obs_var_exprs,
+            design_x_col_major,
+            x_row_l1,
+            x_abs_weighted_l1,
+            var_batch,
         })
     }
 
@@ -1639,15 +2876,120 @@ impl WoodburyLinearSpec {
     }
 }
 
+/// Thread-local zero-allocation scratch buffers for [`WoodburyCollapsedTarget`].
+struct WoodburyScratch {
+    x0: Vec<f64>,
+    g0: Vec<f64>,
+    x_star: Vec<f64>,
+    g_star: Vec<f64>,
+    g_w0: Vec<f64>,
+    dg0: Vec<f64>,
+    w_star: Vec<f64>,
+    d_vec: Vec<f64>,
+    sigma2_vec: Vec<f64>,
+    row_scale: Vec<f64>,
+    rhs: Vec<f64>,
+    var_vals: Vec<f64>,
+    var_seeds: Vec<f64>,
+    /// Column-major `N x P` scaled design `X * diag(sqrt(d))`.
+    xd_col: Vec<f64>,
+    /// Column-major `N x N` matrix `M = Sigma + X D X^T` overwritten in-place by `L_M`.
+    m_col: Vec<f64>,
+    /// Column-major `N x N` lower-triangular inverse `L_M^{-1}`.
+    l_inv_col: Vec<f64>,
+    /// Column-major `N x P` matrix `L_M^{-1} X`.
+    z_col: Vec<f64>,
+    faer_mem: MemBuffer,
+    faer_req: StackReq,
+    expr_scratch: ExprBatchScratch,
+    tape_scratch: TapeScratch,
+}
+
+impl WoodburyScratch {
+    fn new() -> Self {
+        Self {
+            x0: Vec::new(),
+            g0: Vec::new(),
+            x_star: Vec::new(),
+            g_star: Vec::new(),
+            g_w0: Vec::new(),
+            dg0: Vec::new(),
+            w_star: Vec::new(),
+            d_vec: Vec::new(),
+            sigma2_vec: Vec::new(),
+            row_scale: Vec::new(),
+            rhs: Vec::new(),
+            var_vals: Vec::new(),
+            var_seeds: Vec::new(),
+            xd_col: Vec::new(),
+            m_col: Vec::new(),
+            l_inv_col: Vec::new(),
+            z_col: Vec::new(),
+            faer_mem: MemBuffer::new(StackReq::EMPTY),
+            faer_req: StackReq::EMPTY,
+            expr_scratch: ExprBatchScratch::default(),
+            tape_scratch: TapeScratch::default(),
+        }
+    }
+
+    #[inline]
+    fn ensure_dims(&mut self, d: usize, n: usize, p: usize, n_obs_exprs: usize) {
+        if self.x0.len() < d {
+            self.x0.resize(d, 0.0);
+            self.g0.resize(d, 0.0);
+            self.x_star.resize(d, 0.0);
+            self.g_star.resize(d, 0.0);
+        }
+        if self.g_w0.len() < p {
+            self.g_w0.resize(p, 0.0);
+            self.dg0.resize(p, 0.0);
+            self.w_star.resize(p, 0.0);
+            self.d_vec.resize(p, 0.0);
+        }
+        if self.sigma2_vec.len() < n {
+            self.sigma2_vec.resize(n, 0.0);
+            self.row_scale.resize(n, 0.0);
+            self.rhs.resize(n, 0.0);
+        }
+        let n_vars = p + n_obs_exprs;
+        if self.var_vals.len() < n_vars {
+            self.var_vals.resize(n_vars, 0.0);
+            self.var_seeds.resize(n_vars, 0.0);
+        }
+        let np = n * p;
+        if self.xd_col.len() < np {
+            self.xd_col.resize(np, 0.0);
+            self.z_col.resize(np, 0.0);
+        }
+        let nn = n * n;
+        if self.m_col.len() < nn {
+            self.m_col.resize(nn, 0.0);
+            self.l_inv_col.resize(nn, 0.0);
+        }
+        let req = StackReq::any_of(&[
+            cholesky_in_place_scratch::<f64>(n, Par::Seq, Spec::default()),
+            llt_solve_scratch::<f64>(n, 1, Par::Seq),
+        ]);
+        if req.size_bytes() > self.faer_req.size_bytes()
+            || req.align_bytes() > self.faer_req.align_bytes()
+        {
+            let combined = StackReq::or(self.faer_req, req);
+            self.faer_mem = MemBuffer::new(combined);
+            self.faer_req = combined;
+        }
+    }
+}
+
+thread_local! {
+    static WOODBURY_TLS: RefCell<WoodburyScratch> = RefCell::new(WoodburyScratch::new());
+}
+
 struct WoodburySolution {
     d_vec: Vec<f64>,
     sigma2_vec: Vec<f64>,
     w_star: Vec<f64>,
-    g_w0_inf: f64,
-    h_max: f64,
-    /// Cholesky factor `L_M` (`N x N`) of `M = Sigma + X D X^T`.
+    /// Column-major lower Cholesky factor `L_M` (`N x N`) of `M = Sigma + X D X^T`.
     chol_m: Vec<f64>,
-    log_det_p: f64,
 }
 
 /// Marginalized [`Target`] collapsing a `P`-dimensional conditionally Gaussian regression
@@ -1711,6 +3053,24 @@ impl<'a, T: Target + ?Sized> WoodburyCollapsedTarget<'a, T> {
         self.recovery_failures.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    fn with_scratch<R>(&self, f: impl FnOnce(&mut WoodburyScratch) -> R) -> R {
+        let d = self.spec.total_dim;
+        let n = self.spec.n_obs;
+        let p = self.spec.p_dim;
+        let n_obs_exprs = self.spec.obs_var_exprs.len();
+        WOODBURY_TLS.with(|cell| {
+            if let Ok(mut sc) = cell.try_borrow_mut() {
+                sc.ensure_dims(d, n, p, n_obs_exprs);
+                f(&mut sc)
+            } else {
+                let mut sc = WoodburyScratch::new();
+                sc.ensure_dims(d, n, p, n_obs_exprs);
+                f(&mut sc)
+            }
+        })
+    }
+
     fn assemble(&self, u: &[f64], w: Option<&[f64]>, out: &mut [f64]) {
         out.fill(0.0);
         for (&idx, &val) in self.spec.core_coords.iter().zip(u.iter()) {
@@ -1720,6 +3080,63 @@ impl<'a, T: Target + ?Sized> WoodburyCollapsedTarget<'a, T> {
             for (&idx, &val) in self.spec.elim_coords.iter().zip(wv.iter()) {
                 out[idx] = val;
             }
+        }
+    }
+
+    fn eval_variances_into(&self, u: &[f64], sc: &mut WoodburyScratch) -> bool {
+        let n = self.spec.n_obs;
+        let p = self.spec.p_dim;
+        let n_obs_exprs = self.spec.obs_var_exprs.len();
+        let n_vars = p + n_obs_exprs;
+        if let Some(batch) = &self.spec.var_batch {
+            batch.eval(u, &mut sc.var_vals[..n_vars], &mut sc.expr_scratch);
+            for j in 0..p {
+                let v = sc.var_vals[j];
+                if !v.is_finite() || !(v > 0.0) {
+                    return false;
+                }
+                sc.d_vec[j] = v;
+            }
+            if n_obs_exprs == 1 {
+                let s2 = sc.var_vals[p];
+                if !s2.is_finite() || !(s2 > 0.0) {
+                    return false;
+                }
+                sc.sigma2_vec[..n].fill(s2);
+            } else {
+                for i in 0..n {
+                    let s2 = sc.var_vals[p + i];
+                    if !s2.is_finite() || !(s2 > 0.0) {
+                        return false;
+                    }
+                    sc.sigma2_vec[i] = s2;
+                }
+            }
+            true
+        } else {
+            for (j, expr) in self.spec.prior_var_exprs.iter().enumerate() {
+                let v = expr.eval_val(u, &mut sc.tape_scratch);
+                if !v.is_finite() || !(v > 0.0) {
+                    return false;
+                }
+                sc.d_vec[j] = v;
+            }
+            if n_obs_exprs == 1 {
+                let s2 = self.spec.obs_var_exprs[0].eval_val(u, &mut sc.tape_scratch);
+                if !s2.is_finite() || !(s2 > 0.0) {
+                    return false;
+                }
+                sc.sigma2_vec[..n].fill(s2);
+            } else {
+                for (i, expr) in self.spec.obs_var_exprs.iter().enumerate() {
+                    let s2 = expr.eval_val(u, &mut sc.tape_scratch);
+                    if !s2.is_finite() || !(s2 > 0.0) {
+                        return false;
+                    }
+                    sc.sigma2_vec[i] = s2;
+                }
+            }
+            true
         }
     }
 
@@ -1762,10 +3179,7 @@ impl<'a, T: Target + ?Sized> WoodburyCollapsedTarget<'a, T> {
         let mut xv = vec![0.0; n];
         for i in 0..n {
             let row = &x[i * p..(i + 1) * p];
-            let mut s = 0.0;
-            for j in 0..p {
-                s += row[j] * v[j];
-            }
+            let s = simd::dot(row, v);
             xv[i] = s / sigma2_vec[i];
         }
         for j in 0..p {
@@ -1773,10 +3187,7 @@ impl<'a, T: Target + ?Sized> WoodburyCollapsedTarget<'a, T> {
         }
         for i in 0..n {
             let row = &x[i * p..(i + 1) * p];
-            let wi = xv[i];
-            for j in 0..p {
-                out[j] += row[j] * wi;
-            }
+            simd::axpy(out, xv[i], row);
         }
     }
 
@@ -1845,292 +3256,378 @@ impl<'a, T: Target + ?Sized> WoodburyCollapsedTarget<'a, T> {
         (true, evals)
     }
 
-    fn solve_woodbury(&self, u: &[f64], scratch: &mut TapeScratch) -> Option<WoodburySolution> {
+    /// Solve Woodbury conditional system in TLS scratch using `faer` `Par::Seq` BLAS-3 SYRK + LLT.
+    ///
+    /// On success, populates `sc.d_vec`, `sc.sigma2_vec`, `sc.m_col` (lower Cholesky `L_M`),
+    /// and `sc.w_star`, returning `(g_w0_inf, h_max, log_det_p)`.
+    fn solve_woodbury_in_scratch(
+        &self,
+        u: &[f64],
+        sc: &mut WoodburyScratch,
+    ) -> Option<(f64, f64, f64)> {
         let d = self.spec.total_dim;
         let n = self.spec.n_obs;
         let p = self.spec.p_dim;
         if u.len() != self.spec.core_dim() || !simd::all_finite(u) {
             return None;
         }
-        let (d_vec, sigma2_vec) = self.eval_variances(u, scratch)?;
+        if !self.eval_variances_into(u, sc) {
+            return None;
+        }
 
-        let mut x0 = vec![0.0; d];
-        self.assemble(u, None, &mut x0);
-        let mut g0 = vec![0.0; d];
-        let lp0 = self.inner.log_density_grad(&x0, &mut g0);
+        self.assemble(u, None, &mut sc.x0[..d]);
+        let lp0 = self.inner.log_density_grad(&sc.x0[..d], &mut sc.g0[..d]);
         if !lp0.is_finite() {
             return None;
         }
-        let mut g_w0 = vec![0.0; p];
         let mut g_w0_inf = 0.0_f64;
         for (j, &idx) in self.spec.elim_coords.iter().enumerate() {
-            let gv = g0[idx];
+            let gv = sc.g0[idx];
             if !gv.is_finite() {
                 self.recovery_failures.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-            g_w0[j] = gv;
+            sc.g_w0[j] = gv;
             g_w0_inf = g_w0_inf.max(gv.abs());
         }
 
-        // Form M = Sigma + X D X^T (symmetric N x N).
-        let x = &self.spec.design_x;
-        let mut m_mat = vec![0.0; n * n];
-        for i in 0..n {
-            m_mat[i * n + i] = sigma2_vec[i];
-        }
-        for i in 0..n {
-            let row_i = &x[i * p..(i + 1) * p];
-            for k in i..n {
-                let row_k = &x[k * p..(k + 1) * p];
-                let mut acc = 0.0;
-                for j in 0..p {
-                    acc += row_i[j] * d_vec[j] * row_k[j];
-                }
-                m_mat[i * n + k] += acc;
-                if k != i {
-                    m_mat[k * n + i] += acc;
-                }
+        // Form X_sqrtD = X * diag(sqrt(d)) (column-major N x P) and compute lower triangle of
+        // M = Sigma + X_sqrtD * X_sqrtD^T via BLAS-3 triangular matmul (`Par::Seq`).
+        let x_col = &self.spec.design_x_col_major;
+        for j in 0..p {
+            let s = sc.d_vec[j].sqrt();
+            let base = j * n;
+            let src = &x_col[base..base + n];
+            let dst = &mut sc.xd_col[base..base + n];
+            for i in 0..n {
+                dst[i] = src[i] * s;
             }
         }
-        if linalg::cholesky(&mut m_mat, n).is_err() {
-            self.recovery_failures.fetch_add(1, Ordering::Relaxed);
-            return None;
+        let nn = n * n;
+        let xd_ref = MatRef::from_column_major_slice(&sc.xd_col[..n * p], n, p);
+        {
+            let mut m_mut = MatMut::from_column_major_slice_mut(&mut sc.m_col[..nn], n, n);
+            tri_matmul(
+                m_mut.rb_mut(),
+                BlockStructure::TriangularLower,
+                Accum::Replace,
+                xd_ref,
+                BlockStructure::Rectangular,
+                xd_ref.transpose(),
+                BlockStructure::Rectangular,
+                1.0,
+                Par::Seq,
+            );
+            for i in 0..n {
+                m_mut[(i, i)] += sc.sigma2_vec[i];
+            }
+            if cholesky_in_place(
+                m_mut.rb_mut(),
+                LltRegularization::default(),
+                Par::Seq,
+                MemStack::new(&mut sc.faer_mem),
+                Spec::default(),
+            )
+            .is_err()
+            {
+                self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
         }
 
         // log|P| = log|M| - log|Sigma| - log|D| (matrix determinant lemma).
-        let log_det_m = linalg::chol_log_det(&m_mat, n);
-        let log_det_sigma: f64 = sigma2_vec.iter().map(|s2| s2.ln()).sum();
-        let log_det_d: f64 = d_vec.iter().map(|dj| dj.ln()).sum();
+        let mut log_det_m = 0.0_f64;
+        for i in 0..n {
+            let l_ii = sc.m_col[i * n + i];
+            if !(l_ii > 0.0) || !l_ii.is_finite() {
+                self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            log_det_m += l_ii.ln();
+        }
+        log_det_m *= 2.0;
+        let log_det_sigma: f64 = if self.spec.obs_var_exprs.len() == 1 {
+            (n as f64) * sc.sigma2_vec[0].ln()
+        } else {
+            sc.sigma2_vec[..n].iter().map(|s2| s2.ln()).sum()
+        };
+        let log_det_d: f64 = sc.d_vec[..p].iter().map(|dj| dj.ln()).sum();
         let log_det_p = log_det_m - log_det_sigma - log_det_d;
         if !log_det_p.is_finite() {
             self.recovery_failures.fetch_add(1, Ordering::Relaxed);
             return None;
         }
 
-        // w* = D g_0 - D X^T M^{-1} (X D g_0).
-        let mut dg0 = vec![0.0; p];
+        // w* = D g_0 - D X^T M^{-1} (X D g_0) using contiguous col-major SIMD axpy/dot + faer solve.
+        sc.rhs[..n].fill(0.0);
         for j in 0..p {
-            dg0[j] = d_vec[j] * g_w0[j];
+            let v = sc.d_vec[j] * sc.g_w0[j];
+            sc.dg0[j] = v;
+            let base = j * n;
+            simd::axpy(&mut sc.rhs[..n], v, &x_col[base..base + n]);
         }
-        let mut rhs = vec![0.0; n];
-        for i in 0..n {
-            let row = &x[i * p..(i + 1) * p];
-            let mut acc = 0.0;
-            for j in 0..p {
-                acc += row[j] * dg0[j];
-            }
-            rhs[i] = acc;
+        let l_m_ref = MatRef::from_column_major_slice(&sc.m_col[..nn], n, n);
+        llt_solve_in_place(
+            l_m_ref,
+            Conj::No,
+            MatMut::from_column_major_slice_mut(&mut sc.rhs[..n], n, 1),
+            Par::Seq,
+            MemStack::new(&mut sc.faer_mem),
+        );
+        for j in 0..p {
+            let base = j * n;
+            let xtr = simd::dot(&x_col[base..base + n], &sc.rhs[..n]);
+            sc.w_star[j] = sc.dg0[j] - sc.d_vec[j] * xtr;
         }
-        linalg::chol_solve_in_place(&m_mat, n, &mut rhs);
-
-        let mut w_star = dg0;
-        for i in 0..n {
-            let row = &x[i * p..(i + 1) * p];
-            let ri = rhs[i];
-            for j in 0..p {
-                w_star[j] -= d_vec[j] * row[j] * ri;
-            }
-        }
-        if !simd::all_finite(&w_star) {
+        if !simd::all_finite(&sc.w_star[..p]) {
             self.recovery_failures.fetch_add(1, Ordering::Relaxed);
             return None;
         }
 
-        let mut h_max = d_vec.iter().fold(0.0_f64, |m, &dj| m.max(dj.recip()));
-        let mut xtx_row_inf = vec![0.0_f64; p];
-        for i in 0..n {
-            let row = &x[i * p..(i + 1) * p];
-            let row_l1: f64 = row.iter().map(|v| v.abs()).sum();
-            let scale = row_l1 * sigma2_vec[i].recip();
+        // Precomputed row L1 norms: O(P) for shared sigma^2, O(NP) with contiguous col-major dots otherwise.
+        let mut h_max = 0.0_f64;
+        if self.spec.obs_var_exprs.len() == 1 {
+            let inv_s2 = sc.sigma2_vec[0].recip();
             for j in 0..p {
-                xtx_row_inf[j] += row[j].abs() * scale;
+                let bound = sc.d_vec[j].recip() + inv_s2 * self.spec.x_abs_weighted_l1[j];
+                h_max = h_max.max(bound);
+            }
+        } else {
+            for i in 0..n {
+                sc.row_scale[i] = self.spec.x_row_l1[i] * sc.sigma2_vec[i].recip();
+            }
+            for j in 0..p {
+                let col = &x_col[j * n..(j + 1) * n];
+                let mut xtx_j = 0.0_f64;
+                for i in 0..n {
+                    xtx_j += col[i].abs() * sc.row_scale[i];
+                }
+                h_max = h_max.max(sc.d_vec[j].recip() + xtx_j);
             }
         }
-        for j in 0..p {
-            h_max = h_max.max(d_vec[j].recip() + xtx_row_inf[j]);
-        }
 
-        Some(WoodburySolution {
-            d_vec,
-            sigma2_vec,
-            w_star,
-            g_w0_inf,
-            h_max,
-            chol_m: m_mat,
-            log_det_p,
+        Some((g_w0_inf, h_max, log_det_p))
+    }
+
+    fn solve_woodbury(&self, u: &[f64]) -> Option<WoodburySolution> {
+        let n = self.spec.n_obs;
+        let p = self.spec.p_dim;
+        self.with_scratch(|sc| {
+            self.solve_woodbury_in_scratch(u, sc)?;
+            Some(WoodburySolution {
+                d_vec: sc.d_vec[..p].to_vec(),
+                sigma2_vec: sc.sigma2_vec[..n].to_vec(),
+                w_star: sc.w_star[..p].to_vec(),
+                chol_m: sc.m_col[..n * n].to_vec(),
+            })
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn eval_marginal(&self, u: &[f64], grad_out: Option<&mut [f64]>) -> f64 {
         let d = self.spec.total_dim;
         let n = self.spec.n_obs;
         let p = self.spec.p_dim;
         let c = self.spec.core_dim();
-        let mut scratch = TapeScratch::default();
-        let Some(sol) = self.solve_woodbury(u, &mut scratch) else {
-            if let Some(g) = grad_out {
-                g.fill(0.0);
-            }
-            return f64::NEG_INFINITY;
-        };
-
-        let mut x_star = vec![0.0; d];
-        self.assemble(u, Some(&sol.w_star), &mut x_star);
-        let mut g_star = vec![0.0; d];
-        let lp_star = self.inner.log_density_grad(&x_star, &mut g_star);
-        if !lp_star.is_finite() {
-            self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+        if let Some(grad) = &grad_out
+            && grad.len() != c
+        {
             if let Some(g) = grad_out {
                 g.fill(0.0);
             }
             return f64::NEG_INFINITY;
         }
 
-        let mut g_w_star_inf = 0.0_f64;
-        for &idx in &self.spec.elim_coords {
-            let gv = g_star[idx];
-            if !gv.is_finite() {
+        self.with_scratch(|sc| {
+            let Some((g_w0_inf, h_max, log_det_p)) = self.solve_woodbury_in_scratch(u, sc) else {
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            };
+
+            self.assemble(u, Some(&sc.w_star[..p]), &mut sc.x_star[..d]);
+            let lp_star = self
+                .inner
+                .log_density_grad(&sc.x_star[..d], &mut sc.g_star[..d]);
+            if !lp_star.is_finite() {
+                self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            let mut g_w_star_inf = 0.0_f64;
+            for &idx in &self.spec.elim_coords {
+                let gv = sc.g_star[idx];
+                if !gv.is_finite() {
+                    self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
+                    if let Some(g) = grad_out {
+                        g.fill(0.0);
+                    }
+                    return f64::NEG_INFINITY;
+                }
+                g_w_star_inf = g_w_star_inf.max(gv.abs());
+            }
+            if !stationarity_ok(
+                g_w_star_inf,
+                g_w0_inf,
+                h_max,
+                inf_norm(u),
+                inf_norm(&sc.x_star[..d]),
+            ) {
                 self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
                 if let Some(g) = grad_out {
                     g.fill(0.0);
                 }
                 return f64::NEG_INFINITY;
             }
-            g_w_star_inf = g_w_star_inf.max(gv.abs());
-        }
-        if !stationarity_ok(
-            g_w_star_inf,
-            sol.g_w0_inf,
-            sol.h_max,
-            inf_norm(u),
-            inf_norm(&x_star),
-        ) {
-            self.stationarity_failures.fetch_add(1, Ordering::Relaxed);
-            if let Some(g) = grad_out {
-                g.fill(0.0);
-            }
-            return f64::NEG_INFINITY;
-        }
 
-        let lp_u = lp_star + (p as f64) * HALF_LN_2PI - 0.5 * sol.log_det_p;
-        if !lp_u.is_finite() {
-            self.recovery_failures.fetch_add(1, Ordering::Relaxed);
-            if let Some(g) = grad_out {
-                g.fill(0.0);
-            }
-            return f64::NEG_INFINITY;
-        }
-
-        if let Some(grad) = grad_out {
-            if grad.len() != c {
-                grad.fill(0.0);
+            let lp_u = lp_star + (p as f64) * HALF_LN_2PI - 0.5 * log_det_p;
+            if !lp_u.is_finite() {
+                self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                if let Some(g) = grad_out {
+                    g.fill(0.0);
+                }
                 return f64::NEG_INFINITY;
             }
-            for (j, &idx) in self.spec.core_coords.iter().enumerate() {
-                let gv = g_star[idx];
-                if !gv.is_finite() {
+
+            if let Some(grad) = grad_out {
+                for (j, &idx) in self.spec.core_coords.iter().enumerate() {
+                    let gv = sc.g_star[idx];
+                    if !gv.is_finite() {
+                        self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                        grad.fill(0.0);
+                        return f64::NEG_INFINITY;
+                    }
+                    grad[j] = gv;
+                }
+
+                // Single BLAS-3 TRSM: Z = L_M^{-1} X (column-major N x P) -> x_j^T M^{-1} x_j = ||z_j||^2.
+                let np = n * p;
+                let nn = n * n;
+                sc.z_col[..np].copy_from_slice(&self.spec.design_x_col_major[..np]);
+                let l_m_ref = MatRef::from_column_major_slice(&sc.m_col[..nn], n, n);
+                solve_lower_triangular_in_place(
+                    l_m_ref,
+                    MatMut::from_column_major_slice_mut(&mut sc.z_col[..np], n, p),
+                    Par::Seq,
+                );
+
+                // Invert lower triangular L_M -> diag(M^{-1})_i = ||(L_M^{-1})_{i..n, i}||_2^2
+                // (proved in `TakahashiSelectedInverse.lean`, avoiding full off-diagonal M^{-1}).
+                invert_lower_triangular(
+                    MatMut::from_column_major_slice_mut(&mut sc.l_inv_col[..nn], n, n),
+                    l_m_ref,
+                    Par::Seq,
+                );
+
+                let n_obs_exprs = self.spec.obs_var_exprs.len();
+                let n_vars = p + n_obs_exprs;
+                for j in 0..p {
+                    let col = &sc.z_col[j * n..(j + 1) * n];
+                    let quad = simd::dot(col, col);
+                    sc.var_seeds[j] = -0.5 * (quad - sc.d_vec[j].recip());
+                }
+                if n_obs_exprs == 1 {
+                    let inv_s2 = sc.sigma2_vec[0].recip();
+                    let mut mult_sum = 0.0_f64;
+                    for i in 0..n {
+                        let col_tail = &sc.l_inv_col[i * n + i..(i + 1) * n];
+                        let m_inv_ii = simd::dot(col_tail, col_tail);
+                        mult_sum += -0.5 * (m_inv_ii - inv_s2);
+                    }
+                    sc.var_seeds[p] = mult_sum;
+                } else {
+                    for i in 0..n {
+                        let col_tail = &sc.l_inv_col[i * n + i..(i + 1) * n];
+                        let m_inv_ii = simd::dot(col_tail, col_tail);
+                        sc.var_seeds[p + i] = -0.5 * (m_inv_ii - sc.sigma2_vec[i].recip());
+                    }
+                }
+
+                if let Some(batch) = &self.spec.var_batch {
+                    batch.accumulate_vjp(&sc.var_seeds[..n_vars], grad, &mut sc.expr_scratch);
+                } else {
+                    for j in 0..p {
+                        let _ = self.spec.prior_var_exprs[j].eval_val_and_accum_grad(
+                            u,
+                            sc.var_seeds[j],
+                            grad,
+                            &mut sc.tape_scratch,
+                        );
+                    }
+                    for (i, expr) in self.spec.obs_var_exprs.iter().enumerate() {
+                        let _ = expr.eval_val_and_accum_grad(
+                            u,
+                            sc.var_seeds[p + i],
+                            grad,
+                            &mut sc.tape_scratch,
+                        );
+                    }
+                }
+
+                if !simd::all_finite(grad) {
                     self.recovery_failures.fetch_add(1, Ordering::Relaxed);
                     grad.fill(0.0);
                     return f64::NEG_INFINITY;
                 }
-                grad[j] = gv;
             }
-
-            // Compute L_M^{-1} X (N x P) to get x_j^T M^{-1} x_j = ||z_j||^2.
-            let x = &self.spec.design_x;
-            let mut col_buf = vec![0.0; n];
-            for j in 0..p {
-                for i in 0..n {
-                    col_buf[i] = x[i * p + j];
-                }
-                linalg::solve_lower(&sol.chol_m, n, &mut col_buf);
-                let quad: f64 = col_buf.iter().map(|v| v * v).sum();
-                let d_log_det_dd = quad - sol.d_vec[j].recip();
-                let mult = -0.5 * d_log_det_dd;
-                let _ = self.spec.prior_var_exprs[j].eval_val_and_accum_grad(
-                    u,
-                    mult,
-                    grad,
-                    &mut scratch,
-                );
-            }
-
-            // Compute diag(M^{-1}) = sum_k (L_M^{-1})_{ki}^2 via M^{-1} = chol_inverse.
-            let m_inv = linalg::chol_inverse(&sol.chol_m, n);
-            if self.spec.obs_var_exprs.len() == 1 {
-                let mut mult_sum = 0.0;
-                for i in 0..n {
-                    mult_sum += -0.5 * (m_inv[i * n + i] - sol.sigma2_vec[i].recip());
-                }
-                let _ = self.spec.obs_var_exprs[0].eval_val_and_accum_grad(
-                    u,
-                    mult_sum,
-                    grad,
-                    &mut scratch,
-                );
-            } else {
-                for i in 0..n {
-                    let mult = -0.5 * (m_inv[i * n + i] - sol.sigma2_vec[i].recip());
-                    let _ = self.spec.obs_var_exprs[i].eval_val_and_accum_grad(
-                        u,
-                        mult,
-                        grad,
-                        &mut scratch,
-                    );
-                }
-            }
-
-            if !simd::all_finite(grad) {
-                self.recovery_failures.fetch_add(1, Ordering::Relaxed);
-                grad.fill(0.0);
-                return f64::NEG_INFINITY;
-            }
-        }
-        lp_u
+            lp_u
+        })
     }
 
     /// Compute exact conditional mean `E[x | u]` and covariance `Cov(w | u) = D - D X^T M^{-1} X D`.
     #[must_use]
     pub fn conditional_full_moments(&self, u: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
-        let mut scratch = TapeScratch::default();
-        let sol = self.solve_woodbury(u, &mut scratch)?;
+        let sol = self.solve_woodbury(u)?;
         let d = self.spec.total_dim;
         let n = self.spec.n_obs;
         let p = self.spec.p_dim;
         let mut mean_full = vec![0.0; d];
         self.assemble(u, Some(&sol.w_star), &mut mean_full);
 
-        // Compute ZD = L_M^{-1} X D (N x P), then Cov = D - (ZD)^T (ZD).
-        let x = &self.spec.design_x;
-        let mut zd = vec![0.0; n * p];
-        let mut col_buf = vec![0.0; n];
+        // Compute ZD = L_M^{-1} X D (col-major N x P) via BLAS-3 TRSM, then Cov = D - (ZD)^T (ZD).
+        let x_col = &self.spec.design_x_col_major;
+        let mut zd_col = vec![0.0_f64; n * p];
         for j in 0..p {
             let dj = sol.d_vec[j];
+            let base = j * n;
+            let src = &x_col[base..base + n];
+            let dst = &mut zd_col[base..base + n];
             for i in 0..n {
-                col_buf[i] = x[i * p + j] * dj;
-            }
-            linalg::solve_lower(&sol.chol_m, n, &mut col_buf);
-            for i in 0..n {
-                zd[i * p + j] = col_buf[i];
+                dst[i] = src[i] * dj;
             }
         }
-        let mut cov_w = vec![0.0; p * p];
-        for j in 0..p {
-            cov_w[j * p + j] = sol.d_vec[j];
-        }
-        for i in 0..n {
-            let row = &zd[i * p..(i + 1) * p];
+        let l_m_ref = MatRef::from_column_major_slice(&sol.chol_m, n, n);
+        solve_lower_triangular_in_place(
+            l_m_ref,
+            MatMut::from_column_major_slice_mut(&mut zd_col, n, p),
+            Par::Seq,
+        );
+        let mut cov_w = vec![0.0_f64; p * p];
+        let zd_ref = MatRef::from_column_major_slice(&zd_col, n, p);
+        {
+            let mut cov_mut = MatMut::from_column_major_slice_mut(&mut cov_w, p, p);
+            tri_matmul(
+                cov_mut.rb_mut(),
+                BlockStructure::TriangularLower,
+                Accum::Replace,
+                zd_ref.transpose(),
+                BlockStructure::Rectangular,
+                zd_ref,
+                BlockStructure::Rectangular,
+                -1.0,
+                Par::Seq,
+            );
             for j in 0..p {
-                let rj = row[j];
-                for k in j..p {
-                    cov_w[j * p + k] -= rj * row[k];
-                }
+                cov_mut[(j, j)] += sol.d_vec[j];
             }
         }
-        for j in 0..p {
-            for k in (j + 1)..p {
-                cov_w[k * p + j] = cov_w[j * p + k];
+        for c in 0..p {
+            for r in (c + 1)..p {
+                cov_w[r * p + c] = cov_w[c * p + r];
             }
         }
         if !simd::all_finite(&mean_full) || !simd::all_finite(&cov_w) {
@@ -2144,37 +3641,36 @@ impl<'a, T: Target + ?Sized> WoodburyCollapsedTarget<'a, T> {
     /// Matheron / Bhattacharya identity (zero `P x P` Cholesky factorization).
     #[must_use]
     pub fn lift_draw(&self, u: &[f64], rng: &mut Substream) -> Option<Vec<f64>> {
-        let mut scratch = TapeScratch::default();
-        let sol = self.solve_woodbury(u, &mut scratch)?;
+        let sol = self.solve_woodbury(u)?;
         let n = self.spec.n_obs;
         let p = self.spec.p_dim;
-        let x = &self.spec.design_x;
+        let x_col = &self.spec.design_x_col_major;
 
         let eps_w: Vec<f64> = (0..p)
             .map(|j| sol.d_vec[j].sqrt() * rng.normal_f64())
             .collect();
         let mut rhs: Vec<f64> = (0..n)
-            .map(|i| {
-                let row = &x[i * p..(i + 1) * p];
-                let mut acc = sol.sigma2_vec[i].sqrt() * rng.normal_f64();
-                for j in 0..p {
-                    acc += row[j] * eps_w[j];
-                }
-                acc
-            })
+            .map(|i| sol.sigma2_vec[i].sqrt() * rng.normal_f64())
             .collect();
-        linalg::chol_solve_in_place(&sol.chol_m, n, &mut rhs);
+        for j in 0..p {
+            let base = j * n;
+            simd::axpy(&mut rhs, eps_w[j], &x_col[base..base + n]);
+        }
+        let l_m_ref = MatRef::from_column_major_slice(&sol.chol_m, n, n);
+        let mut mem = MemBuffer::new(llt_solve_scratch::<f64>(n, 1, Par::Seq));
+        llt_solve_in_place(
+            l_m_ref,
+            Conj::No,
+            MatMut::from_column_major_slice_mut(&mut rhs, n, 1),
+            Par::Seq,
+            MemStack::new(&mut mem),
+        );
 
         let mut w = sol.w_star;
         for j in 0..p {
-            w[j] += eps_w[j];
-        }
-        for i in 0..n {
-            let row = &x[i * p..(i + 1) * p];
-            let ri = rhs[i];
-            for j in 0..p {
-                w[j] -= sol.d_vec[j] * row[j] * ri;
-            }
+            let base = j * n;
+            let xtr = simd::dot(&x_col[base..base + n], &rhs);
+            w[j] += eps_w[j] - sol.d_vec[j] * xtr;
         }
         let mut full = vec![0.0; self.spec.total_dim];
         self.assemble(u, Some(&w), &mut full);
