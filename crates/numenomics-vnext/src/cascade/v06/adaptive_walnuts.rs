@@ -59,7 +59,11 @@ use crate::sampling::{self, StreamTag};
 use crate::target::{EvalCounter, Target};
 
 /// Default uncapped warmup transitions per chain (fast 4-chain pooled convergence).
+/// Default uncapped warmup transitions per chain for cold starts (`0..s3`).
 const UNCAPPED_WARMUP_STEPS: usize = 640;
+/// Uncapped warmup transitions per chain when basin exploration already equilibrated chains in
+/// a single surviving basin and supplied warm positions, metric, and adapted step size.
+const EXPLORED_UNIMODAL_WARMUP_STEPS: usize = 512;
 /// Re-equilibration steps after installing a black-box funnel transform mid-warmup.
 const FUNNEL_REEQUIL_STEPS: usize = 120;
 
@@ -1708,6 +1712,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         .iter()
         .chain(pruned_basins.iter().filter(|b| b.converged))
         .collect();
+    let n_converged_unpruned = basins.iter().filter(|b| b.converged).count();
     let ln_copies = symmetry.map_or(0.0, CoordinateSymmetry::ln_order);
     let window = WarmupWindow {
         stop: warm_stop,
@@ -1719,11 +1724,12 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         deadline,
     };
     let searches = uncapped && scouted.len() >= 2 && d <= MAX_EXPLORED_DIM && !window.over(budget);
-    let starts = if searches {
+    let (starts, multi_basin_warmup) = if searches {
         let (starts, report) = explore_basins(
             &*target,
             cfg.seed,
             &scouted,
+            n_converged_unpruned,
             c,
             budget,
             window.for_search(left),
@@ -1737,6 +1743,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 "negligible": report.n_negligible,
                 "runner_up_gap": report.runner_up_gap,
                 "undiscovered": report.undiscovered,
+                "screened": report.screened,
                 "rounds": report.rounds.iter().map(|r| serde_json::json!({
                     "explore_evals": r.explore_evals,
                     "weigh_evals": r.weigh_evals,
@@ -1753,21 +1760,27 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         });
         diag.n_basin_explorers = report.n_explorers;
         diag.notes.push(report.to_string());
-        starts
+        let multi_basin = starts.is_none() || report.cut_short || report.n_surviving_basins() >= 2;
+        (starts, multi_basin)
     } else {
-        None
+        (None, false)
     };
     let WarmupWindow {
         stop: warm_stop,
         deadline: warm_deadline,
     } = window.for_kernel(left, searches);
 
-    // Determine warmup transition budget per chain. When `explore_basins` already produced
-    // equilibrated starts and a fitted metric (`starts.is_some()`), keep the standard warmup
-    // length rather than inflating to 768 transitions per chain.
+    // Determine warmup transition budget per chain: allocate extra multimodal warmup (768) only
+    // when basin exploration left >= 2 surviving basins (or could not decide). When exploration
+    // confirmed a single surviving basin and supplied warm typical-set starts, fitted metric, and
+    // adapted step size, use the 512-step schedule, skip Stage-0 burn-in, and restore smooth
+    // early-warmup exit eligibility.
+    let explored_unimodal = starts.is_some() && !multi_basin_warmup;
     let n_warmup: usize = if uncapped {
-        if diag.n_basin_explorers > 0 && starts.is_none() {
+        if multi_basin_warmup {
             768
+        } else if explored_unimodal {
+            EXPLORED_UNIMODAL_WARMUP_STEPS
         } else {
             UNCAPPED_WARMUP_STEPS
         }
@@ -1781,9 +1794,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let s2 = v06_warmup_stage_end(n_warmup as u32, 2) as usize;
     let s3 = v06_warmup_stage_end(n_warmup as u32, 3) as usize;
 
-    let (init_starts, explored_metric) = match starts {
-        Some(s) => (s.positions, Some(s.metric)),
-        None => (Vec::new(), None),
+    let (init_starts, explored_metric, explored_step_size) = match starts {
+        Some(s) => (s.positions, Some(s.metric), s.step_size),
+        None => (Vec::new(), None, None),
     };
     let init_starts: Vec<Vec<f64>> = if init_starts.len() == c {
         init_starts
@@ -1869,6 +1882,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 // default step size (`0.25 * d^{-1/4}`).
                 let fallback_eps = (0.25 / (d.max(1) as f64).powf(0.25)).clamp(1e-4, 1.0);
                 st.soft_recenter_step_size(fallback_eps);
+            } else if let Some(eps) = explored_step_size {
+                st.soft_recenter_step_size(eps.clamp(1e-7, 5.0));
             }
             Ok(st)
         };
@@ -1905,8 +1920,12 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
     // ------------------------------------------------------------------------
     // Stage 0: Fast equilibration (`0..s0`, max_tree_depth = 5) -> Diagonal Fisher metric.
+    // Skipped when basin exploration already confirmed a single surviving basin and supplied
+    // warm typical-set starts, fitted metric, and adapted step size.
     // ------------------------------------------------------------------------
-    if s0 > 0 && !warm_deadline.is_some_and(|dl| dl.passed()) {
+    if explored_unimodal && explored_step_size.is_some() {
+        step_cursor = s0;
+    } else if s0 > 0 && !warm_deadline.is_some_and(|dl| dl.passed()) {
         let mut cfg0 = base_cfg.clone();
         cfg0.max_tree_depth = 5;
         let slow0 = (s0 / 3).min(s0);
@@ -2248,10 +2267,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         };
 
         let can_check_early_exit = uncapped
-            && diag.n_basin_explorers == 0
+            && !multi_basin_warmup
             && funnels.is_empty()
             && cond_gaussian.is_none()
-            && step_cursor >= 200
+            && step_cursor >= if explored_unimodal { 192 } else { 200 }
             && stage2_len >= 64
             && d <= 128;
 
@@ -2261,10 +2280,12 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
         let mut s2_ws: Vec<WindowChainStat> = Vec::new();
         if can_check_early_exit {
-            let probe_len = 256_usize
-                .saturating_sub(step_cursor)
-                .max(32)
-                .min(stage2_len);
+            let probe_len = if explored_unimodal {
+                32
+            } else {
+                256_usize.saturating_sub(step_cursor).max(32)
+            }
+            .min(stage2_len);
             let probe_end = step_cursor + probe_len;
             let ws2a = run_window_across_chains(
                 &*target,
