@@ -58,6 +58,9 @@ impl<'a> ProposalContext<'a> {
     }
 }
 
+/// Batched candidate draws `[incumbent, fresh_0, ...]` paired with optional exact log-densities.
+pub type SampleAndLogProbBatch = (Vec<Vec<f64>>, Option<Vec<f64>>);
+
 /// Uniform interface for external, learned, or defensive proposals supporting BOTH
 /// global and per-block attachment.
 pub trait ExternalProposalAdapter {
@@ -82,6 +85,41 @@ pub trait ExternalProposalAdapter {
 
     /// Evaluate exact normalized `log q(theta | context)`, or `None` if unavailable.
     fn log_prob(&self, theta: &[f64], context: ProposalContext<'_>) -> Option<f64>;
+
+    /// Evaluate exact normalized `log q(theta | context)` for a batch of candidates sharing
+    /// the same `context`, or `None` if unavailable.
+    fn log_prob_batch(
+        &self,
+        thetas: &[Vec<f64>],
+        context: ProposalContext<'_>,
+    ) -> Option<Vec<f64>> {
+        let mut out = Vec::with_capacity(thetas.len());
+        for theta in thetas {
+            out.push(self.log_prob(theta, context)?);
+        }
+        Some(out)
+    }
+
+    /// Draw `n_fresh` independent samples from `q(theta | context)` and evaluate exact
+    /// normalized `log q(cand | context)` on `[incumbent, fresh_0, ..., fresh_{n_fresh-1}]`
+    /// in a single context-conditioned pass.
+    ///
+    /// # Errors
+    /// Returns [`SbiError`] if context dimensions are invalid or sampling fails.
+    fn sample_and_log_prob_with_incumbent(
+        &self,
+        incumbent: &[f64],
+        n_fresh: usize,
+        context: ProposalContext<'_>,
+        rng: &mut Substream,
+    ) -> Result<SampleAndLogProbBatch, SbiError> {
+        let fresh = self.sample(n_fresh, context, rng)?;
+        let mut candidates = Vec::with_capacity(1 + fresh.len());
+        candidates.push(incumbent.to_vec());
+        candidates.extend(fresh);
+        let log_probs = self.log_prob_batch(&candidates, context);
+        Ok((candidates, log_probs))
+    }
 
     /// Evaluate the training prior `log p_train(theta)` under which this proposal was trained,
     /// or `None` if prior-free or unspecified.
@@ -616,6 +654,25 @@ impl<A: ExternalProposalAdapter, D: ExternalProposalAdapter> ExternalProposalAda
         let term_p = (1.0 - self.lambda).ln() + lp_prim;
         let term_d = self.lambda.ln() + lp_def;
         Some(log_add_exp(term_p, term_d))
+    }
+
+    fn log_prob_batch(
+        &self,
+        thetas: &[Vec<f64>],
+        context: ProposalContext<'_>,
+    ) -> Option<Vec<f64>> {
+        let lp_defs = self.defensive.log_prob_batch(thetas, context)?;
+        if (self.lambda - 1.0).abs() <= f64::EPSILON {
+            return Some(lp_defs);
+        }
+        let lp_prims = self.primary.log_prob_batch(thetas, context)?;
+        let log_1m_lam = (1.0 - self.lambda).ln();
+        let log_lam = self.lambda.ln();
+        let mut out = Vec::with_capacity(thetas.len());
+        for (lp_p, lp_d) in lp_prims.into_iter().zip(lp_defs) {
+            out.push(log_add_exp(log_1m_lam + lp_p, log_lam + lp_d));
+        }
+        Some(out)
     }
 
     fn trained_prior_log_prob(&self, theta: &[f64]) -> Option<f64> {

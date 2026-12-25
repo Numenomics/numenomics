@@ -3,6 +3,8 @@ use super::{
     DYADIC_M, EllipticalMixture, M, PfnConfig, PhaseDomain, ResponseKind, ResponseScale, Result,
     Substream, check_values, checked_sum, dimension, finite, invalid, nn, positive, size, ticket,
 };
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -163,16 +165,31 @@ impl Grid {
         }
     }
 
-    fn moments(&self, s: ResponseScale, counts: &[u64]) -> Result<LinearMoments> {
-        let mean = counts
-            .iter()
-            .enumerate()
-            .map(|(i, &n)| self.cell(i).mean * (n as f64 / M))
-            .sum::<f64>();
-        let variance = counts.iter().enumerate().try_fold(0., |acc, (i, &n)| {
-            let cell = self.cell(i);
-            Some(acc + (n as f64 / M) * (cell.variance? + (cell.mean - mean).powi(2)))
-        });
+    pub(super) fn cell_moments(&self) -> Vec<LinearMoments> {
+        (0..self.cells()).map(|i| self.cell(i)).collect()
+    }
+
+    fn moments_from_cells(
+        cells: &[LinearMoments],
+        s: ResponseScale,
+        counts: &[u64],
+    ) -> Result<LinearMoments> {
+        let inv_m = 1.0 / M;
+        let mut mean = 0.0;
+        for (cell, &n) in cells.iter().zip(counts) {
+            mean += cell.mean * (n as f64 * inv_m);
+        }
+        let mut variance = Some(0.0);
+        for (cell, &n) in cells.iter().zip(counts) {
+            let Some(cell_var) = cell.variance else {
+                variance = None;
+                break;
+            };
+            if let Some(acc) = &mut variance {
+                let d = cell.mean - mean;
+                *acc += (n as f64 * inv_m) * (cell_var + d * d);
+            }
+        }
         Ok(LinearMoments {
             mean: s.restore(mean)?,
             variance: variance
@@ -255,12 +272,30 @@ impl JointPrediction {
             return Err(invalid("invalid PFN table counts or scale"));
         }
         check_values(&table.affine_shift)?;
-        let mut conditional = Vec::with_capacity(r * m);
-        for state in 0..r {
-            for j in 0..m {
-                conditional.push(table.grid.moments(table.scale(j), table.row(state, j))?);
+        let cells = table.grid.cell_moments();
+        #[cfg(feature = "parallel")]
+        let conditional: Vec<LinearMoments> = (0..(r * m))
+            .into_par_iter()
+            .map(|idx| {
+                let state = idx / m;
+                let j = idx % m;
+                Grid::moments_from_cells(&cells, table.scale(j), table.row(state, j))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let conditional: Vec<LinearMoments> = {
+            let mut out = Vec::with_capacity(r * m);
+            for state in 0..r {
+                for j in 0..m {
+                    out.push(Grid::moments_from_cells(
+                        &cells,
+                        table.scale(j),
+                        table.row(state, j),
+                    )?);
+                }
             }
-        }
+            out
+        };
         Ok(Self {
             table,
             conditional,

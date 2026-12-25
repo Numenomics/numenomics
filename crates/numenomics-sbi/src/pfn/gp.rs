@@ -7,7 +7,7 @@ use super::{
     process::Link,
     size,
 };
-use faer::{Mat, Side};
+use faer::Mat;
 use std::sync::Arc;
 
 /// A frozen affine feature coordinate, fitted without seeing any query.
@@ -194,7 +194,133 @@ pub(super) struct Gp {
     pub(super) evidence: f64,
 }
 
+/// Precomputed sorted standardized points and lower-triangular distance/polynomial
+/// tables shared across all `Kernel::Standardized` GPs during `auto_discover`.
+pub(super) struct StandardizedContext {
+    x: Vec<Vec<f64>>,
+    y: Vec<f64>,
+    weight: Vec<f64>,
+    dist2_tril: Vec<f64>,
+    poly_base_sq_tril: Vec<f64>,
+}
+
+impl StandardizedContext {
+    pub(super) fn new(c: &Context, columns: &[Column]) -> Result<Self> {
+        let n = c.outcomes.len();
+        size(n, n)?;
+        let mut rows = c
+            .features
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let point = standardized(columns, f);
+                check_values(&point)?;
+                let y = c.outcomes[i];
+                let weight = c.rel_precision.get(i).copied().unwrap_or(1.);
+                Ok((point, y, weight))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        rows.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        });
+        let x: Vec<Vec<f64>> = rows.iter().map(|r| r.0.clone()).collect();
+        let y: Vec<f64> = rows.iter().map(|r| r.1).collect();
+        let weight: Vec<f64> = rows.iter().map(|r| r.2).collect();
+        let d_eff = columns.len().max(1) as f64;
+        let inv_d = 1.0 / d_eff;
+        let tril_len = n * (n + 1) / 2;
+        let mut dist2_tril = vec![0.0; tril_len];
+        let mut poly_base_sq_tril = vec![0.0; tril_len];
+        for i in 0..n {
+            let row_off = i * (i + 1) / 2;
+            let xi = &x[i];
+            for j in 0..=i {
+                let xj = &x[j];
+                dist2_tril[row_off + j] = distance2(xi, xj);
+                let base = 1.0 + dot(xi, xj) * inv_d;
+                poly_base_sq_tril[row_off + j] = base * base;
+            }
+        }
+        Ok(Self {
+            x,
+            y,
+            weight,
+            dist2_tril,
+            poly_base_sq_tril,
+        })
+    }
+}
+
 impl Gp {
+    pub(super) fn fit_standardized_shared(
+        ctx: &StandardizedContext,
+        s: &VisibleSpec,
+        spec: GpKernelSpec,
+        columns: Vec<Column>,
+        polynomial: f64,
+    ) -> Result<Self> {
+        if !positive(spec.amplitude)
+            || !positive(spec.length_scale)
+            || spec.noise_sd < 0.
+            || !spec.noise_sd.is_finite()
+        {
+            return Err(invalid("invalid GP kernel parameters"));
+        }
+        let n = ctx.y.len();
+        let inv_ls2 = 1.0 / (spec.length_scale * spec.length_scale);
+        let amp2 = spec.amplitude * spec.amplitude;
+        let noise2 = spec.noise_sd * spec.noise_sd;
+        let k = Mat::from_fn(n, n, |i, j| {
+            if j > i {
+                return 0.0;
+            }
+            let idx = i * (i + 1) / 2 + j;
+            let r2 = ctx.dist2_tril[idx] * inv_ls2;
+            let corr = match spec.kind {
+                GpKernelKind::Rbf => (-0.5 * r2).exp(),
+                GpKernelKind::Matern32 => {
+                    let t = (3.0 * r2).sqrt();
+                    (1.0 + t) * (-t).exp()
+                }
+            };
+            let cov = amp2 * corr + polynomial * ctx.poly_base_sq_tril[idx];
+            if i == j {
+                cov + noise2 / ctx.weight[i]
+            } else {
+                cov
+            }
+        });
+        let lower = if n == 0 {
+            k
+        } else {
+            numerics::llt_lower_seq(k)?
+        };
+        let response = whiten(&lower, &ctx.y)?;
+        let energy = 0.5 * dot(&response, &response);
+        let volume = -(n as f64) * nn::HALF_LN_2PI - 0.5 * log_det(&lower);
+        let (a0, b0) = (s.nig_a0, s.nig_b0);
+        let a = a0 + 0.5 * n as f64;
+        let b = b0 + energy;
+        let evidence = volume + nn::ln_gamma(a) - nn::ln_gamma(a0) + a0 * b0.ln() - a * b.ln();
+        Ok(Self {
+            kernel: Kernel::Standardized {
+                spec,
+                columns,
+                polynomial,
+            },
+            x: ctx.x.clone(),
+            lower,
+            prior_mean: vec![],
+            response,
+            scatter: b / a,
+            df: Some(2. * a),
+            evidence: finite(evidence)?,
+        })
+    }
+
     pub(super) fn fit(c: &Context, s: &VisibleSpec, kernel: Kernel) -> Result<Self> {
         let n = c.outcomes.len();
         size(n, n)?;
@@ -231,6 +357,9 @@ impl Gp {
                 .then_with(|| a.2.total_cmp(&b.2))
         });
         let k = Mat::from_fn(n, n, |i, j| {
+            if j > i {
+                return 0.0;
+            }
             let noise = if i == j {
                 kernel.noise_sd().powi(2) / rows[i].2
             } else {
@@ -241,7 +370,7 @@ impl Gp {
         let lower = if n == 0 {
             k
         } else {
-            k.llt(Side::Lower).map_err(|_| numerical())?.L().to_owned()
+            numerics::llt_lower_seq(k)?
         };
         let y: Vec<_> = rows.iter().map(|row| row.1).collect();
         let response = whiten(&lower, &y)?;

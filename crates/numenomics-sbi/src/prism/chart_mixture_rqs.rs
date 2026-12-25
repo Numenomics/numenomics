@@ -24,10 +24,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
 use crate::nn::{
-    AdamState, HALF_LN_2PI, RQS_MAX_BINS, ResMlp, ResMlpBatchWorkspace, ResMlpGrads, ln_gamma,
-    log_pdf_standard_normal, log_pdf_standard_t, log_sum_exp, rqs_backward_1d, rqs_forward_1d,
-    rqs_inverse_1d, rqs_params_per_dim, sample_categorical, sample_chi2, sample_standard_t,
-    shuffle_indices,
+    AdamState, HALF_LN_2PI, Linear, RQS_MAX_BINS, ResMlp, ResMlpBatchWorkspace, ResMlpGrads,
+    ln_gamma, log_pdf_standard_normal, log_pdf_standard_t, log_sum_exp, rqs_backward_1d,
+    rqs_forward_1d, rqs_inverse_1d, rqs_params_per_dim, sample_categorical, sample_chi2,
+    sample_standard_t, shuffle_indices, silu,
 };
 
 /// Clamping range for log-diagonal Cholesky precision entries `a_{k,i}` (`L_k[i,i] = exp(a_{k,i})`).
@@ -493,6 +493,167 @@ impl HaarRqsStackWorkspace {
     }
 }
 
+/// 4x4 register-blocked batched linear forward for `HaarRqsStack` inference (`out = x * W^T + b`).
+#[allow(clippy::too_many_lines)]
+fn linear_forward_batch_blocked(layer: &Linear, x: &[f64], batch: usize, out: &mut [f64]) {
+    let in_d = layer.in_dim;
+    let out_d = layer.out_dim;
+    if batch == 0 || out_d == 0 {
+        return;
+    }
+    if in_d > 128 || out_d > 128 {
+        layer.forward_batch(x, batch, out);
+        return;
+    }
+    let mut b = 0;
+    while b + 4 <= batch {
+        let x0 = &x[b * in_d..(b + 1) * in_d];
+        let x1 = &x[(b + 1) * in_d..(b + 2) * in_d];
+        let x2 = &x[(b + 2) * in_d..(b + 3) * in_d];
+        let x3 = &x[(b + 3) * in_d..(b + 4) * in_d];
+        let mut o = 0;
+        while o + 4 <= out_d {
+            let w0 = &layer.w[o * in_d..(o + 1) * in_d];
+            let w1 = &layer.w[(o + 1) * in_d..(o + 2) * in_d];
+            let w2 = &layer.w[(o + 2) * in_d..(o + 3) * in_d];
+            let w3 = &layer.w[(o + 3) * in_d..(o + 4) * in_d];
+            let (b0, b1, b2, b3) = (layer.b[o], layer.b[o + 1], layer.b[o + 2], layer.b[o + 3]);
+            let (mut c00, mut c01, mut c02, mut c03) = (b0, b1, b2, b3);
+            let (mut c10, mut c11, mut c12, mut c13) = (b0, b1, b2, b3);
+            let (mut c20, mut c21, mut c22, mut c23) = (b0, b1, b2, b3);
+            let (mut c30, mut c31, mut c32, mut c33) = (b0, b1, b2, b3);
+            for i in 0..in_d {
+                let (v0, v1, v2, v3) = (x0[i], x1[i], x2[i], x3[i]);
+                let (r0, r1, r2, r3) = (w0[i], w1[i], w2[i], w3[i]);
+                c00 += r0 * v0;
+                c01 += r1 * v0;
+                c02 += r2 * v0;
+                c03 += r3 * v0;
+                c10 += r0 * v1;
+                c11 += r1 * v1;
+                c12 += r2 * v1;
+                c13 += r3 * v1;
+                c20 += r0 * v2;
+                c21 += r1 * v2;
+                c22 += r2 * v2;
+                c23 += r3 * v2;
+                c30 += r0 * v3;
+                c31 += r1 * v3;
+                c32 += r2 * v3;
+                c33 += r3 * v3;
+            }
+            let r0 = &mut out[b * out_d + o..b * out_d + o + 4];
+            r0[0] = c00;
+            r0[1] = c01;
+            r0[2] = c02;
+            r0[3] = c03;
+            let r1 = &mut out[(b + 1) * out_d + o..(b + 1) * out_d + o + 4];
+            r1[0] = c10;
+            r1[1] = c11;
+            r1[2] = c12;
+            r1[3] = c13;
+            let r2 = &mut out[(b + 2) * out_d + o..(b + 2) * out_d + o + 4];
+            r2[0] = c20;
+            r2[1] = c21;
+            r2[2] = c22;
+            r2[3] = c23;
+            let r3 = &mut out[(b + 3) * out_d + o..(b + 3) * out_d + o + 4];
+            r3[0] = c30;
+            r3[1] = c31;
+            r3[2] = c32;
+            r3[3] = c33;
+            o += 4;
+        }
+        while o < out_d {
+            let row = &layer.w[o * in_d..(o + 1) * in_d];
+            let bias = layer.b[o];
+            let (mut a0, mut a1, mut a2, mut a3) = (bias, bias, bias, bias);
+            for i in 0..in_d {
+                let w = row[i];
+                a0 += w * x0[i];
+                a1 += w * x1[i];
+                a2 += w * x2[i];
+                a3 += w * x3[i];
+            }
+            out[b * out_d + o] = a0;
+            out[(b + 1) * out_d + o] = a1;
+            out[(b + 2) * out_d + o] = a2;
+            out[(b + 3) * out_d + o] = a3;
+            o += 1;
+        }
+        b += 4;
+    }
+    while b < batch {
+        layer.forward(
+            &x[b * in_d..(b + 1) * in_d],
+            &mut out[b * out_d..(b + 1) * out_d],
+        );
+        b += 1;
+    }
+}
+
+fn res_mlp_forward_batch_blocked(
+    net: &ResMlp,
+    x: &[f64],
+    batch: usize,
+    out: &mut [f64],
+    ws: &mut ResMlpBatchWorkspace,
+) {
+    if batch == 0 {
+        return;
+    }
+    let h = net.hidden_dim;
+    let n = batch * h;
+    ws.ensure_forward(batch, h);
+    let z0 = &mut ws.z0[..n];
+    let h0 = &mut ws.h0[..n];
+    let z1 = &mut ws.z1[..n];
+    let h1 = &mut ws.h1[..n];
+    linear_forward_batch_blocked(&net.l0, x, batch, z0);
+    for i in 0..n {
+        h0[i] = silu(z0[i]);
+    }
+    linear_forward_batch_blocked(&net.l1, h0, batch, z1);
+    for i in 0..n {
+        h1[i] = h0[i] + silu(z1[i]);
+    }
+    linear_forward_batch_blocked(&net.l2, h1, batch, out);
+}
+
+fn apply_rot_batch_fast(rot: &[f64], d: usize, x: &[f64], batch: usize, out: &mut [f64]) {
+    if batch == 0 {
+        return;
+    }
+    if rot.is_empty() {
+        out[..batch * d].copy_from_slice(&x[..batch * d]);
+        return;
+    }
+    if d > 32 {
+        apply_rot_batch(rot, d, x, batch, out);
+        return;
+    }
+    for b in 0..batch {
+        apply_rot_single(rot, d, &x[b * d..(b + 1) * d], &mut out[b * d..(b + 1) * d]);
+    }
+}
+
+fn apply_rot_t_batch_fast(rot: &[f64], d: usize, x: &[f64], batch: usize, out: &mut [f64]) {
+    if batch == 0 {
+        return;
+    }
+    if rot.is_empty() {
+        out[..batch * d].copy_from_slice(&x[..batch * d]);
+        return;
+    }
+    if d > 32 {
+        apply_rot_t_batch(rot, d, x, batch, out);
+        return;
+    }
+    for b in 0..batch {
+        apply_rot_t_single(rot, d, &x[b * d..(b + 1) * d], &mut out[b * d..(b + 1) * d]);
+    }
+}
+
 impl HaarRqsStack {
     pub(crate) fn new(
         dim: usize,
@@ -656,6 +817,284 @@ impl HaarRqsStack {
         }
         x_out.copy_from_slice(&cur);
         total_ld
+    }
+
+    /// Batched forward pass without backward caching (`x: [batch, d]`, `cond: [batch, cond_dim]`).
+    pub(crate) fn forward_batch(
+        &self,
+        x: &[f64],
+        cond: &[f64],
+        batch: usize,
+        z_out: &mut [f64],
+        log_det_out: &mut [f64],
+    ) {
+        let d = self.dim;
+        log_det_out[..batch].fill(0.0);
+        if batch == 0 {
+            return;
+        }
+        let per_dim = rqs_params_per_dim(self.n_bins);
+        let mut cur_x = x[..batch * d].to_vec();
+        let mut x_rot = vec![0.0; batch * d];
+        let mut next_x = vec![0.0; batch * d];
+        let mut cond_in = Vec::new();
+        let mut raw = Vec::new();
+        let mut mlp_ws = ResMlpBatchWorkspace::new();
+
+        for blk in &self.blocks {
+            apply_rot_batch_fast(&blk.rot, d, &cur_x, batch, &mut x_rot);
+
+            let np = blk.passive_dims.len();
+            let in_dim = np + self.cond_dim;
+            let out_dim = blk.active_dims.len() * per_dim;
+            cond_in.resize(batch * in_dim, 0.0);
+            raw.resize(batch * out_dim, 0.0);
+
+            for b in 0..batch {
+                let xr = &x_rot[b * d..(b + 1) * d];
+                let ci = &mut cond_in[b * in_dim..(b + 1) * in_dim];
+                for (k, &p) in blk.passive_dims.iter().enumerate() {
+                    ci[k] = xr[p];
+                }
+                ci[np..in_dim].copy_from_slice(&cond[b * self.cond_dim..(b + 1) * self.cond_dim]);
+            }
+
+            res_mlp_forward_batch_blocked(
+                &blk.cond_net,
+                &cond_in[..batch * in_dim],
+                batch,
+                &mut raw[..batch * out_dim],
+                &mut mlp_ws,
+            );
+
+            for b in 0..batch {
+                let xr = &x_rot[b * d..(b + 1) * d];
+                let nx = &mut next_x[b * d..(b + 1) * d];
+                let raw_row = &raw[b * out_dim..(b + 1) * out_dim];
+                for &p in &blk.passive_dims {
+                    nx[p] = xr[p];
+                }
+                let mut ld_b = 0.0;
+                for (k, &a) in blk.active_dims.iter().enumerate() {
+                    let slice = &raw_row[k * per_dim..(k + 1) * per_dim];
+                    let (y, ld) = rqs_forward_1d(xr[a], slice, self.n_bins, self.bound);
+                    nx[a] = y;
+                    ld_b += ld;
+                }
+                log_det_out[b] += ld_b;
+            }
+            core::mem::swap(&mut cur_x, &mut next_x);
+        }
+
+        z_out[..batch * d].copy_from_slice(&cur_x[..batch * d]);
+    }
+
+    /// Batched forward pass when all `batch` points share a single conditioning vector `cond_single`.
+    pub(crate) fn forward_batch_const_cond(
+        &self,
+        x: &[f64],
+        cond_single: &[f64],
+        batch: usize,
+        z_out: &mut [f64],
+        log_det_out: &mut [f64],
+    ) {
+        let d = self.dim;
+        log_det_out[..batch].fill(0.0);
+        if batch == 0 {
+            return;
+        }
+        let per_dim = rqs_params_per_dim(self.n_bins);
+        let mut cur_x = x[..batch * d].to_vec();
+        let mut x_rot = vec![0.0; batch * d];
+        let mut next_x = vec![0.0; batch * d];
+        let mut cond_in = Vec::new();
+        let mut raw = Vec::new();
+        let mut mlp_ws = ResMlpBatchWorkspace::new();
+
+        for blk in &self.blocks {
+            apply_rot_batch_fast(&blk.rot, d, &cur_x, batch, &mut x_rot);
+
+            let np = blk.passive_dims.len();
+            let in_dim = np + self.cond_dim;
+            let out_dim = blk.active_dims.len() * per_dim;
+            cond_in.resize(batch * in_dim, 0.0);
+            raw.resize(batch * out_dim, 0.0);
+
+            for b in 0..batch {
+                let xr = &x_rot[b * d..(b + 1) * d];
+                let ci = &mut cond_in[b * in_dim..(b + 1) * in_dim];
+                for (k, &p) in blk.passive_dims.iter().enumerate() {
+                    ci[k] = xr[p];
+                }
+                ci[np..in_dim].copy_from_slice(cond_single);
+            }
+
+            res_mlp_forward_batch_blocked(
+                &blk.cond_net,
+                &cond_in[..batch * in_dim],
+                batch,
+                &mut raw[..batch * out_dim],
+                &mut mlp_ws,
+            );
+
+            for b in 0..batch {
+                let xr = &x_rot[b * d..(b + 1) * d];
+                let nx = &mut next_x[b * d..(b + 1) * d];
+                let raw_row = &raw[b * out_dim..(b + 1) * out_dim];
+                for &p in &blk.passive_dims {
+                    nx[p] = xr[p];
+                }
+                let mut ld_b = 0.0;
+                for (k, &a) in blk.active_dims.iter().enumerate() {
+                    let slice = &raw_row[k * per_dim..(k + 1) * per_dim];
+                    let (y, ld) = rqs_forward_1d(xr[a], slice, self.n_bins, self.bound);
+                    nx[a] = y;
+                    ld_b += ld;
+                }
+                log_det_out[b] += ld_b;
+            }
+            core::mem::swap(&mut cur_x, &mut next_x);
+        }
+
+        z_out[..batch * d].copy_from_slice(&cur_x[..batch * d]);
+    }
+
+    /// Batched exact inverse `z -> (x, log |det dx/dz|)` (`z: [batch, d]`, `cond: [batch, cond_dim]`).
+    pub(crate) fn inverse_batch(
+        &self,
+        z: &[f64],
+        cond: &[f64],
+        batch: usize,
+        x_out: &mut [f64],
+        log_det_out: &mut [f64],
+    ) {
+        let d = self.dim;
+        log_det_out[..batch].fill(0.0);
+        if batch == 0 {
+            return;
+        }
+        let per_dim = rqs_params_per_dim(self.n_bins);
+        let mut cur = z[..batch * d].to_vec();
+        let mut x_rot = vec![0.0; batch * d];
+        let mut prev = vec![0.0; batch * d];
+        let mut cond_in = Vec::new();
+        let mut raw = Vec::new();
+        let mut mlp_ws = ResMlpBatchWorkspace::new();
+
+        for blk in self.blocks.iter().rev() {
+            let np = blk.passive_dims.len();
+            let in_dim = np + self.cond_dim;
+            let out_dim = blk.active_dims.len() * per_dim;
+            cond_in.resize(batch * in_dim, 0.0);
+            raw.resize(batch * out_dim, 0.0);
+
+            for b in 0..batch {
+                let cr = &cur[b * d..(b + 1) * d];
+                let ci = &mut cond_in[b * in_dim..(b + 1) * in_dim];
+                for (k, &p) in blk.passive_dims.iter().enumerate() {
+                    ci[k] = cr[p];
+                }
+                ci[np..in_dim].copy_from_slice(&cond[b * self.cond_dim..(b + 1) * self.cond_dim]);
+            }
+
+            res_mlp_forward_batch_blocked(
+                &blk.cond_net,
+                &cond_in[..batch * in_dim],
+                batch,
+                &mut raw[..batch * out_dim],
+                &mut mlp_ws,
+            );
+
+            for b in 0..batch {
+                let cr = &cur[b * d..(b + 1) * d];
+                let xr = &mut x_rot[b * d..(b + 1) * d];
+                let raw_row = &raw[b * out_dim..(b + 1) * out_dim];
+                for &p in &blk.passive_dims {
+                    xr[p] = cr[p];
+                }
+                let mut ld_b = 0.0;
+                for (k, &a) in blk.active_dims.iter().enumerate() {
+                    let slice = &raw_row[k * per_dim..(k + 1) * per_dim];
+                    let (x_val, ld_inv) = rqs_inverse_1d(cr[a], slice, self.n_bins, self.bound);
+                    xr[a] = x_val;
+                    ld_b += ld_inv;
+                }
+                log_det_out[b] += ld_b;
+            }
+            apply_rot_t_batch_fast(&blk.rot, d, &x_rot, batch, &mut prev);
+            core::mem::swap(&mut cur, &mut prev);
+        }
+
+        x_out[..batch * d].copy_from_slice(&cur[..batch * d]);
+    }
+
+    /// Batched exact inverse when all `batch` points share a single conditioning vector `cond_single`.
+    pub(crate) fn inverse_batch_const_cond(
+        &self,
+        z: &[f64],
+        cond_single: &[f64],
+        batch: usize,
+        x_out: &mut [f64],
+        log_det_out: &mut [f64],
+    ) {
+        let d = self.dim;
+        log_det_out[..batch].fill(0.0);
+        if batch == 0 {
+            return;
+        }
+        let per_dim = rqs_params_per_dim(self.n_bins);
+        let mut cur = z[..batch * d].to_vec();
+        let mut x_rot = vec![0.0; batch * d];
+        let mut prev = vec![0.0; batch * d];
+        let mut cond_in = Vec::new();
+        let mut raw = Vec::new();
+        let mut mlp_ws = ResMlpBatchWorkspace::new();
+
+        for blk in self.blocks.iter().rev() {
+            let np = blk.passive_dims.len();
+            let in_dim = np + self.cond_dim;
+            let out_dim = blk.active_dims.len() * per_dim;
+            cond_in.resize(batch * in_dim, 0.0);
+            raw.resize(batch * out_dim, 0.0);
+
+            for b in 0..batch {
+                let cr = &cur[b * d..(b + 1) * d];
+                let ci = &mut cond_in[b * in_dim..(b + 1) * in_dim];
+                for (k, &p) in blk.passive_dims.iter().enumerate() {
+                    ci[k] = cr[p];
+                }
+                ci[np..in_dim].copy_from_slice(cond_single);
+            }
+
+            res_mlp_forward_batch_blocked(
+                &blk.cond_net,
+                &cond_in[..batch * in_dim],
+                batch,
+                &mut raw[..batch * out_dim],
+                &mut mlp_ws,
+            );
+
+            for b in 0..batch {
+                let cr = &cur[b * d..(b + 1) * d];
+                let xr = &mut x_rot[b * d..(b + 1) * d];
+                let raw_row = &raw[b * out_dim..(b + 1) * out_dim];
+                for &p in &blk.passive_dims {
+                    xr[p] = cr[p];
+                }
+                let mut ld_b = 0.0;
+                for (k, &a) in blk.active_dims.iter().enumerate() {
+                    let slice = &raw_row[k * per_dim..(k + 1) * per_dim];
+                    let (x_val, ld_inv) = rqs_inverse_1d(cr[a], slice, self.n_bins, self.bound);
+                    xr[a] = x_val;
+                    ld_b += ld_inv;
+                }
+                log_det_out[b] += ld_b;
+            }
+            apply_rot_t_batch_fast(&blk.rot, d, &x_rot, batch, &mut prev);
+            core::mem::swap(&mut cur, &mut prev);
+        }
+
+        x_out[..batch * d].copy_from_slice(&cur[..batch * d]);
     }
 
     /// Batched forward pass caching activations for backward (`x: [B, d]`, `cond: [B, cond_dim]`).
@@ -1130,18 +1569,43 @@ impl PrismMdn {
     }
 
     fn mean_nll_subset(&self, all_s: &[f64], all_u: &[f64], indices: &[usize]) -> f64 {
-        if indices.is_empty() {
+        let n = indices.len();
+        if n == 0 {
             return f64::INFINITY;
         }
-        let mut raw = vec![0.0; chart_raw_dim(self.dim, self.n_components)];
-        let mut nll = 0.0;
-        for &idx in indices {
-            let s = &all_s[idx * self.summary_dim..(idx + 1) * self.summary_dim];
-            let u = &all_u[idx * self.dim..(idx + 1) * self.dim];
-            self.net.forward(s, &mut raw);
-            nll -= self.log_prob_from_raw(u, &raw);
+        let sd = self.summary_dim;
+        let d = self.dim;
+        let out_dim = chart_raw_dim(d, self.n_components);
+        let mut s_buf = vec![0.0; n * sd];
+        for (i, &idx) in indices.iter().enumerate() {
+            s_buf[i * sd..(i + 1) * sd].copy_from_slice(&all_s[idx * sd..(idx + 1) * sd]);
         }
-        nll / (indices.len() as f64)
+        let mut raw_buf = vec![0.0; n * out_dim];
+        let mut ws = ResMlpBatchWorkspace::new();
+        res_mlp_forward_batch_blocked(&self.net, &s_buf, n, &mut raw_buf, &mut ws);
+        let mut nll = 0.0;
+        for (i, &idx) in indices.iter().enumerate() {
+            let u = &all_u[idx * d..(idx + 1) * d];
+            let raw = &raw_buf[i * out_dim..(i + 1) * out_dim];
+            nll -= self.log_prob_from_raw(u, raw);
+        }
+        nll / (n as f64)
+    }
+
+    pub(crate) fn log_prob_u_pairs_batch(&self, us: &[f64], ss: &[f64], n: usize, out: &mut [f64]) {
+        if n == 0 {
+            return;
+        }
+        let out_dim = chart_raw_dim(self.dim, self.n_components);
+        let mut raw_buf = vec![0.0; n * out_dim];
+        let mut ws = ResMlpBatchWorkspace::new();
+        res_mlp_forward_batch_blocked(&self.net, ss, n, &mut raw_buf, &mut ws);
+        for i in 0..n {
+            out[i] = self.log_prob_from_raw(
+                &us[i * self.dim..(i + 1) * self.dim],
+                &raw_buf[i * out_dim..(i + 1) * out_dim],
+            );
+        }
     }
 
     /// Pre-evaluate raw MDN head parameters for a fixed summary `s`.
@@ -1428,16 +1892,92 @@ impl PrismHaarRqs {
     }
 
     fn mean_nll_subset(&self, all_s: &[f64], all_u: &[f64], indices: &[usize]) -> f64 {
-        if indices.is_empty() {
+        let n = indices.len();
+        if n == 0 {
             return f64::INFINITY;
         }
-        let mut nll = 0.0;
-        for &idx in indices {
-            let s = &all_s[idx * self.summary_dim..(idx + 1) * self.summary_dim];
-            let u = &all_u[idx * self.dim..(idx + 1) * self.dim];
-            nll -= self.log_prob_u(u, s);
+        let sd = self.summary_dim;
+        let d = self.dim;
+        let mut s_buf = vec![0.0; n * sd];
+        let mut u_buf = vec![0.0; n * d];
+        for (i, &idx) in indices.iter().enumerate() {
+            s_buf[i * sd..(i + 1) * sd].copy_from_slice(&all_s[idx * sd..(idx + 1) * sd]);
+            u_buf[i * d..(i + 1) * d].copy_from_slice(&all_u[idx * d..(idx + 1) * d]);
         }
-        nll / (indices.len() as f64)
+        let mut lps = vec![0.0; n];
+        self.log_prob_u_pairs_batch(&u_buf, &s_buf, n, &mut lps);
+        let nll: f64 = lps.iter().map(|&lp| -lp).sum();
+        nll / (n as f64)
+    }
+
+    /// Batched exact normalized `log q_u(u_i | s_i)` across `n` paired `(u_i, s_i)` rows.
+    pub(crate) fn log_prob_u_pairs_batch(&self, us: &[f64], ss: &[f64], n: usize, out: &mut [f64]) {
+        if n == 0 {
+            return;
+        }
+        let d = self.dim;
+        let mut zs = vec![0.0; n * d];
+        let mut lds = vec![0.0; n];
+        self.flow.forward_batch(us, ss, n, &mut zs, &mut lds);
+        for i in 0..n {
+            out[i] = self.base_log_prob(&zs[i * d..(i + 1) * d]) + lds[i];
+        }
+    }
+
+    /// Batched exact normalized `log q_u(u_i | summary)` for `n` points sharing a fixed `summary`.
+    pub fn log_prob_u_batch(&self, us: &[f64], summary: &[f64], n: usize, out: &mut [f64]) {
+        if n == 0 {
+            return;
+        }
+        let d = self.dim;
+        let mut zs = vec![0.0; n * d];
+        let mut lds = vec![0.0; n];
+        self.flow
+            .forward_batch_const_cond(us, summary, n, &mut zs, &mut lds);
+        for i in 0..n {
+            out[i] = self.base_log_prob(&zs[i * d..(i + 1) * d]) + lds[i];
+        }
+    }
+
+    /// Draw `n` base noise vectors `z` in deterministic RNG order (for batched inverse sampling).
+    pub(crate) fn sample_base_z(&self, rng: &mut Substream, out: &mut [f64]) {
+        match self.base_df {
+            Some(df) => sample_standard_t(df, rng, out),
+            None => {
+                for zi in out.iter_mut() {
+                    *zi = rng.normal_f64();
+                }
+            }
+        }
+    }
+
+    /// Batched inverse transform `z_i -> u_i` for `n` base draws sharing a fixed `summary`.
+    pub(crate) fn sample_u_batch_from_z(
+        &self,
+        zs: &[f64],
+        summary: &[f64],
+        n: usize,
+        u_out: &mut [f64],
+    ) {
+        if n == 0 {
+            return;
+        }
+        let mut lds = vec![0.0; n];
+        self.flow
+            .inverse_batch_const_cond(zs, summary, n, u_out, &mut lds);
+    }
+
+    /// Batched exact single-pass sampling `u_i ~ q_u(. | summary)` for `n` draws.
+    #[must_use]
+    pub fn sample_u_batch(&self, summary: &[f64], n: usize, rng: &mut Substream) -> Vec<f64> {
+        let d = self.dim;
+        let mut zs = vec![0.0; n * d];
+        for i in 0..n {
+            self.sample_base_z(rng, &mut zs[i * d..(i + 1) * d]);
+        }
+        let mut us = vec![0.0; n * d];
+        self.sample_u_batch_from_z(&zs, summary, n, &mut us);
+        us
     }
 
     /// Exact normalized `log q_u(u | summary)` in whitened `u`-space.
@@ -1946,33 +2486,49 @@ impl ChartMixtureRqs {
     }
 
     fn mean_nll_subset(&self, all_s: &[f64], all_u: &[f64], indices: &[usize]) -> f64 {
-        if indices.is_empty() {
+        let n = indices.len();
+        if n == 0 {
             return f64::INFINITY;
         }
-        let mut nll = 0.0;
-        for &idx in indices {
-            let s = &all_s[idx * self.summary_dim..(idx + 1) * self.summary_dim];
-            let u = &all_u[idx * self.dim..(idx + 1) * self.dim];
-            nll -= self.log_prob_u(u, s);
+        let sd = self.summary_dim;
+        let d = self.dim;
+        let mut s_buf = vec![0.0; n * sd];
+        let mut u_buf = vec![0.0; n * d];
+        for (i, &idx) in indices.iter().enumerate() {
+            s_buf[i * sd..(i + 1) * sd].copy_from_slice(&all_s[idx * sd..(idx + 1) * sd]);
+            u_buf[i * d..(i + 1) * d].copy_from_slice(&all_u[idx * d..(idx + 1) * d]);
         }
-        nll / (indices.len() as f64)
+        let mut lps = vec![0.0; n];
+        self.log_prob_u_pairs_batch(&u_buf, &s_buf, n, &mut lps);
+        let nll: f64 = lps.iter().map(|&lp| -lp).sum();
+        nll / (n as f64)
     }
 
     fn mean_chart_only_nll_subset(&self, all_s: &[f64], all_u: &[f64], indices: &[usize]) -> f64 {
-        if indices.is_empty() {
+        let n = indices.len();
+        if n == 0 {
             return f64::INFINITY;
         }
+        let sd = self.summary_dim;
         let d = self.dim;
         let k_n = self.n_charts;
         let tril = tril_count(d);
+        let raw_dim = chart_raw_dim(d, k_n);
         let base_c = -(d as f64) * HALF_LN_2PI;
+        let mut s_buf = vec![0.0; n * sd];
+        for (i, &idx) in indices.iter().enumerate() {
+            s_buf[i * sd..(i + 1) * sd].copy_from_slice(&all_s[idx * sd..(idx + 1) * sd]);
+        }
+        let mut raw_buf = vec![0.0; n * raw_dim];
+        let mut ws = ResMlpBatchWorkspace::new();
+        res_mlp_forward_batch_blocked(&self.chart_net, &s_buf, n, &mut raw_buf, &mut ws);
+
         let mut v = vec![0.0; d];
         let mut comp_lps = [f64::NEG_INFINITY; PRISM_MAX_CHARTS];
         let mut nll = 0.0;
-        for &idx in indices {
-            let s = &all_s[idx * self.summary_dim..(idx + 1) * self.summary_dim];
+        for (i, &idx) in indices.iter().enumerate() {
             let u = &all_u[idx * d..(idx + 1) * d];
-            let raw = self.eval_chart_raw(s);
+            let raw = &raw_buf[i * raw_dim..(i + 1) * raw_dim];
             let logits = &raw[0..k_n];
             let lse = log_sum_exp(logits);
             for k in 0..k_n {
@@ -1988,7 +2544,191 @@ impl ChartMixtureRqs {
             }
             nll -= log_sum_exp(&comp_lps[..k_n]);
         }
-        nll / (indices.len() as f64)
+        nll / (n as f64)
+    }
+
+    /// Batched exact normalized `log q_u(u_i | s_i)` across `n` paired `(u_i, s_i)` rows.
+    pub(crate) fn log_prob_u_pairs_batch(&self, us: &[f64], ss: &[f64], n: usize, out: &mut [f64]) {
+        if n == 0 {
+            return;
+        }
+        let d = self.dim;
+        let sd = self.summary_dim;
+        let k_n = self.n_charts;
+        let tril = tril_count(d);
+        let raw_dim = chart_raw_dim(d, k_n);
+        let cond_dim = sd + k_n;
+
+        let mut raw_buf = vec![0.0; n * raw_dim];
+        let mut ws = ResMlpBatchWorkspace::new();
+        res_mlp_forward_batch_blocked(&self.chart_net, ss, n, &mut raw_buf, &mut ws);
+
+        let nk = n * k_n;
+        let mut v_nk = vec![0.0; nk * d];
+        let mut cond_nk = vec![0.0; nk * cond_dim];
+        let mut ld_l_nk = vec![0.0; nk];
+
+        for i in 0..n {
+            let s = &ss[i * sd..(i + 1) * sd];
+            let u = &us[i * d..(i + 1) * d];
+            let raw = &raw_buf[i * raw_dim..(i + 1) * raw_dim];
+            for k in 0..k_n {
+                let ik = i * k_n + k;
+                let (_, mu_off, l_off) = chart_offsets(d, k_n, k);
+                ld_l_nk[ik] = chart_whiten(
+                    u,
+                    &raw[mu_off..mu_off + d],
+                    &raw[l_off..l_off + tril],
+                    &mut v_nk[ik * d..(ik + 1) * d],
+                );
+                let c_row = &mut cond_nk[ik * cond_dim..(ik + 1) * cond_dim];
+                c_row[..sd].copy_from_slice(s);
+                c_row[sd + k] = 1.0;
+            }
+        }
+
+        let mut z_nk = vec![0.0; nk * d];
+        let mut ld_psi_nk = vec![0.0; nk];
+        self.residual_flow
+            .forward_batch(&v_nk, &cond_nk, nk, &mut z_nk, &mut ld_psi_nk);
+
+        let mut comp_lps = [f64::NEG_INFINITY; PRISM_MAX_CHARTS];
+        for i in 0..n {
+            let raw = &raw_buf[i * raw_dim..(i + 1) * raw_dim];
+            let logits = &raw[0..k_n];
+            let lse_logits = log_sum_exp(logits);
+            for k in 0..k_n {
+                let ik = i * k_n + k;
+                let z = &z_nk[ik * d..(ik + 1) * d];
+                comp_lps[k] = (logits[k] - lse_logits)
+                    + log_pdf_standard_normal(z)
+                    + ld_psi_nk[ik]
+                    + ld_l_nk[ik];
+            }
+            out[i] = log_sum_exp(&comp_lps[..k_n]);
+        }
+    }
+
+    /// Batched exact normalized `log q_u(u_i | summary)` for `n` points sharing pre-evaluated `raw`.
+    pub(crate) fn log_prob_u_batch_from_raw(
+        &self,
+        us: &[f64],
+        summary: &[f64],
+        raw: &[f64],
+        n: usize,
+        out: &mut [f64],
+    ) {
+        if n == 0 {
+            return;
+        }
+        let d = self.dim;
+        let sd = self.summary_dim;
+        let k_n = self.n_charts;
+        let tril = tril_count(d);
+        let cond_dim = sd + k_n;
+        let logits = &raw[0..k_n];
+        let lse_logits = log_sum_exp(logits);
+
+        let nk = n * k_n;
+        let mut v_nk = vec![0.0; nk * d];
+        let mut cond_nk = vec![0.0; nk * cond_dim];
+        let mut ld_l_nk = vec![0.0; nk];
+
+        for i in 0..n {
+            let u = &us[i * d..(i + 1) * d];
+            for k in 0..k_n {
+                let ik = i * k_n + k;
+                let (_, mu_off, l_off) = chart_offsets(d, k_n, k);
+                ld_l_nk[ik] = chart_whiten(
+                    u,
+                    &raw[mu_off..mu_off + d],
+                    &raw[l_off..l_off + tril],
+                    &mut v_nk[ik * d..(ik + 1) * d],
+                );
+                let c_row = &mut cond_nk[ik * cond_dim..(ik + 1) * cond_dim];
+                c_row[..sd].copy_from_slice(summary);
+                c_row[sd + k] = 1.0;
+            }
+        }
+
+        let mut z_nk = vec![0.0; nk * d];
+        let mut ld_psi_nk = vec![0.0; nk];
+        self.residual_flow
+            .forward_batch(&v_nk, &cond_nk, nk, &mut z_nk, &mut ld_psi_nk);
+
+        let mut comp_lps = [f64::NEG_INFINITY; PRISM_MAX_CHARTS];
+        for i in 0..n {
+            for k in 0..k_n {
+                let ik = i * k_n + k;
+                let z = &z_nk[ik * d..(ik + 1) * d];
+                comp_lps[k] = (logits[k] - lse_logits)
+                    + log_pdf_standard_normal(z)
+                    + ld_psi_nk[ik]
+                    + ld_l_nk[ik];
+            }
+            out[i] = log_sum_exp(&comp_lps[..k_n]);
+        }
+    }
+
+    /// Batched exact normalized `log q_u(u_i | summary)` for `n` points sharing a fixed `summary`.
+    pub fn log_prob_u_batch(&self, us: &[f64], summary: &[f64], n: usize, out: &mut [f64]) {
+        if n == 0 {
+            return;
+        }
+        let raw = self.eval_chart_raw(summary);
+        self.log_prob_u_batch_from_raw(us, summary, &raw, n, out);
+    }
+
+    pub(crate) fn chart_probs_from_raw(&self, raw: &[f64]) -> ([f64; PRISM_MAX_CHARTS], usize) {
+        let k_n = self.n_charts;
+        let logits = &raw[0..k_n];
+        let lse = log_sum_exp(logits);
+        let mut probs = [0.0; PRISM_MAX_CHARTS];
+        for k in 0..k_n {
+            probs[k] = (logits[k] - lse).exp();
+        }
+        (probs, k_n)
+    }
+
+    /// Batched inverse transform `(k_i, z_i) -> u_i` using one `HaarRqsStack::inverse_batch` call.
+    pub(crate) fn sample_u_batch_from_kz(
+        &self,
+        ks: &[usize],
+        zs: &[f64],
+        summary: &[f64],
+        raw: &[f64],
+        u_out: &mut [f64],
+    ) {
+        let n = ks.len();
+        if n == 0 {
+            return;
+        }
+        let d = self.dim;
+        let sd = self.summary_dim;
+        let k_n = self.n_charts;
+        let tril = tril_count(d);
+        let cond_dim = sd + k_n;
+
+        let mut conds = vec![0.0; n * cond_dim];
+        for (i, &k) in ks.iter().enumerate() {
+            let row = &mut conds[i * cond_dim..(i + 1) * cond_dim];
+            row[..sd].copy_from_slice(summary);
+            row[sd + k] = 1.0;
+        }
+        let mut vs = vec![0.0; n * d];
+        let mut lds = vec![0.0; n];
+        self.residual_flow
+            .inverse_batch(zs, &conds, n, &mut vs, &mut lds);
+
+        for (i, &k) in ks.iter().enumerate() {
+            let (_, mu_off, l_off) = chart_offsets(d, k_n, k);
+            chart_unwhiten(
+                &vs[i * d..(i + 1) * d],
+                &raw[mu_off..mu_off + d],
+                &raw[l_off..l_off + tril],
+                &mut u_out[i * d..(i + 1) * d],
+            );
+        }
     }
 
     /// Pre-evaluate raw chart backbone parameters for a fixed summary `s`.
@@ -2586,5 +3326,114 @@ impl PrismLinearGaussian {
     pub fn sample_u(&self, summary: &[f64], rng: &mut Substream) -> Vec<f64> {
         let mean = self.predict_mean(summary);
         self.sample_u_with_mean(&mean, rng)
+    }
+}
+
+#[cfg(test)]
+mod fast_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn haar_rqs_stack_forward_and_inverse_batch_parity_and_roundtrip() {
+        let d = 4;
+        let cond_dim = 6;
+        let mut rng = Substream::new(2026, PhaseDomain::Pilot, 0, 0);
+        let mut stack = HaarRqsStack::new(d, cond_dim, 4, 8, 4.5, 24, &mut rng).unwrap();
+        // Perturb output layers so every block performs a nontrivial nonlinear spline transform
+        for blk in &mut stack.blocks {
+            for w in &mut blk.cond_net.l2.w {
+                *w = 0.15 * rng.normal_f64();
+            }
+            for b in &mut blk.cond_net.l2.b {
+                *b = 0.1 * rng.normal_f64();
+            }
+        }
+
+        for &n in &[0_usize, 1, 7, 64] {
+            let mut xs = Vec::with_capacity(n * d);
+            let mut conds = Vec::with_capacity(n * cond_dim);
+            for i in 0..n {
+                for j in 0..d {
+                    // Include extreme tail points outside the [-4.5, 4.5] spline knot box
+                    let val = if i == 0 && n > 1 && j == 0 {
+                        50.0
+                    } else if i == 0 && n > 1 && j == 1 {
+                        -50.0
+                    } else {
+                        2.0 * rng.normal_f64()
+                    };
+                    xs.push(val);
+                }
+                for _ in 0..cond_dim {
+                    conds.push(rng.normal_f64());
+                }
+            }
+
+            let mut z_batch = vec![0.0; n * d];
+            let mut ld_batch = vec![0.0; n];
+            stack.forward_batch(&xs, &conds, n, &mut z_batch, &mut ld_batch);
+
+            let mut x_rec = vec![0.0; n * d];
+            let mut ld_inv = vec![0.0; n];
+            stack.inverse_batch(&z_batch, &conds, n, &mut x_rec, &mut ld_inv);
+
+            for i in 0..n {
+                let x_i = &xs[i * d..(i + 1) * d];
+                let c_i = &conds[i * cond_dim..(i + 1) * cond_dim];
+                let mut z_s = vec![0.0; d];
+                let ld_s = stack.forward_single(x_i, c_i, &mut z_s);
+                let mut x_s = vec![0.0; d];
+                let ld_inv_s = stack.inverse_single(&z_s, c_i, &mut x_s);
+
+                for j in 0..d {
+                    assert!(
+                        (z_batch[i * d + j] - z_s[j]).abs() < 1e-12,
+                        "forward_batch mismatch n={n} i={i} j={j}"
+                    );
+                    assert!(
+                        (x_rec[i * d + j] - x_s[j]).abs() < 1e-12,
+                        "inverse_batch mismatch n={n} i={i} j={j}"
+                    );
+                    assert!(
+                        (x_rec[i * d + j] - x_i[j]).abs() < 1e-9,
+                        "roundtrip mismatch n={n} i={i} j={j}: {} vs {}",
+                        x_rec[i * d + j],
+                        x_i[j]
+                    );
+                }
+                assert!(
+                    (ld_batch[i] - ld_s).abs() < 1e-12,
+                    "log_det forward mismatch n={n} i={i}"
+                );
+                assert!(
+                    (ld_inv[i] - ld_inv_s).abs() < 1e-12,
+                    "log_det inverse mismatch n={n} i={i}"
+                );
+                assert!(
+                    (ld_batch[i] + ld_inv[i]).abs() < 1e-9,
+                    "log_det roundtrip mismatch n={n} i={i}: {}",
+                    ld_batch[i] + ld_inv[i]
+                );
+            }
+
+            // Also verify const-cond variants match
+            let c_single: Vec<f64> = (0..cond_dim).map(|_| rng.normal_f64()).collect();
+            let mut z_cc = vec![0.0; n * d];
+            let mut ld_cc = vec![0.0; n];
+            stack.forward_batch_const_cond(&xs, &c_single, n, &mut z_cc, &mut ld_cc);
+            let mut x_cc = vec![0.0; n * d];
+            let mut ld_cc_inv = vec![0.0; n];
+            stack.inverse_batch_const_cond(&z_cc, &c_single, n, &mut x_cc, &mut ld_cc_inv);
+            for i in 0..n {
+                let mut z_s = vec![0.0; d];
+                let ld_s = stack.forward_single(&xs[i * d..(i + 1) * d], &c_single, &mut z_s);
+                for j in 0..d {
+                    assert!((z_cc[i * d + j] - z_s[j]).abs() < 1e-12);
+                    assert!((x_cc[i * d + j] - xs[i * d + j]).abs() < 1e-9);
+                }
+                assert!((ld_cc[i] - ld_s).abs() < 1e-12);
+                assert!((ld_cc[i] + ld_cc_inv[i]).abs() < 1e-9);
+            }
+        }
     }
 }

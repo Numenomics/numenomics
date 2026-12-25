@@ -11,6 +11,8 @@ use super::{
 };
 use crate::SbiError;
 use nn::{AdamState, ResMlp, ResMlpBatchWorkspace, ResMlpGrads};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,24 +179,30 @@ impl<'a> Conditioned<'a> {
         let mut gate_tokens = Vec::with_capacity(states * GATE_WIDTH);
         let mut offsets = Vec::with_capacity(states);
         let mut gate = Vec::with_capacity(states);
+        let trained_gate = inference && model.trained(grid.binary());
         for design in &process.designs {
             for r in 0..design.states {
                 let (token, offset) = process.gate(design, r);
                 gate_tokens.extend(token);
                 offsets.push(offset);
-                if inference {
-                    let mut residual = [0.];
-                    if model.trained(grid.binary()) {
-                        model
-                            .networks(grid.binary())
-                            .0
-                            .forward(&token, &mut residual);
-                    }
-                    gate.push(offset + residual[0]);
-                }
             }
         }
         if inference {
+            if trained_gate {
+                let mut residuals = vec![0.0; states];
+                let mut ws = ResMlpBatchWorkspace::new();
+                model.networks(grid.binary()).0.forward_batch(
+                    &gate_tokens,
+                    states,
+                    &mut residuals,
+                    &mut ws,
+                );
+                for (&offset, &res) in offsets.iter().zip(&residuals) {
+                    gate.push(offset + res);
+                }
+            } else {
+                gate.extend_from_slice(&offsets);
+            }
             log_softmax(&mut gate)?;
         }
         Ok(Self {
@@ -259,6 +267,7 @@ impl<'a> Conditioned<'a> {
             .collect()
     }
 
+    #[allow(clippy::too_many_lines)]
     fn emissions(&self, queries: &[Query]) -> Result<Emissions> {
         bank::check_queries(queries, self.dim)?;
         let queries = self.process.queries(queries);
@@ -268,22 +277,31 @@ impl<'a> Conditioned<'a> {
         let needs_logits = self.gate.is_empty() || self.model.trained(self.grid.binary());
         let forecasts = self.process.forecasts(&queries, self.latent)?;
         let scales = self.query_scales(&forecasts, m)?;
-        let mut emission = Emissions {
-            tokens: if needs_logits {
-                vec![0.; size(n, HEAD_WIDTH)?]
+
+        let mut starts = Vec::with_capacity(self.process.designs.len());
+        let mut first = 0;
+        for design in &self.process.designs {
+            starts.push(first);
+            first += design.states;
+        }
+
+        let compute_design = |d_idx: usize| -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+            let design = &self.process.designs[d_idx];
+            let forecast = &forecasts[d_idx];
+            let start = starts[d_idx];
+            let rows = design.states * m;
+            let mut d_tokens = if needs_logits {
+                vec![0.; rows * HEAD_WIDTH]
             } else {
                 vec![]
-            },
-            logits: vec![0.; size(n, k)?],
-            scores: vec![0.; n],
-            scales,
-            forecasts,
-        };
-        let mut first = 0;
-        for (design, forecast) in self.process.designs.iter().zip(&emission.forecasts) {
-            for j in 0..m {
-                let scale = emission.scales[j];
-                let projection = self.process.project(
+            };
+            let mut d_logits = vec![0.; rows * k];
+            let mut d_scores = vec![0.; rows];
+            let df = forecast.student.or(forecast.part.df);
+            let tail_eval = numerics::TailEvaluator::new(df);
+            let inv_var_mult_sqrt = 1.0 / forecast.part.variance_multiplier().sqrt();
+            for (j, &scale) in scales.iter().enumerate().take(m) {
+                let projection = self.process.project_with_features(
                     design,
                     forecast,
                     &queries,
@@ -291,11 +309,11 @@ impl<'a> Conditioned<'a> {
                     self.scale,
                     scale,
                     self.latent,
+                    needs_logits,
                 )?;
-                let df = forecast.student.or(forecast.part.df);
                 // The signed shifts use posterior variances. Student CDFs use
                 // scatter, so undo the finite-variance multiplier on innovations.
-                let mut sd = projection.innovation_sd / forecast.part.variance_multiplier().sqrt();
+                let mut sd = projection.innovation_sd * inv_var_mult_sqrt;
                 if let Some(nu) = forecast.student.filter(|&nu| nu > 2.) {
                     sd = (sd * sd - 2. * projection.omitted / (nu * scale.scale.powi(2)))
                         .max(0.)
@@ -308,28 +326,66 @@ impl<'a> Conditioned<'a> {
                 };
                 for r in 0..design.states {
                     let gate =
-                        &self.gate_tokens[(first + r) * GATE_WIDTH..(first + r + 1) * GATE_WIDTH];
+                        &self.gate_tokens[(start + r) * GATE_WIDTH..(start + r + 1) * GATE_WIDTH];
                     let (token, loc) =
                         projection.node(gate.try_into().map_err(|_| numerical())?, r);
                     let location = loc + correction;
-                    let idx = (first + r) * m + j;
+                    let local_idx = r * m + j;
                     if needs_logits {
                         check_values(&token)?;
-                        emission.tokens[idx * HEAD_WIDTH..(idx + 1) * HEAD_WIDTH]
+                        d_tokens[local_idx * HEAD_WIDTH..(local_idx + 1) * HEAD_WIDTH]
                             .copy_from_slice(&token);
                     }
-                    let logits = &mut emission.logits[idx * k..(idx + 1) * k];
-                    baseline(&self.grid, location, sd, df, logits, needs_logits)?;
-                    emission.scores[idx] = if self.grid.binary() {
+                    let logits = &mut d_logits[local_idx * k..(local_idx + 1) * k];
+                    baseline_with_evaluator(
+                        &self.grid,
+                        location,
+                        sd,
+                        tail_eval,
+                        logits,
+                        needs_logits,
+                    )?;
+                    d_scores[local_idx] = if self.grid.binary() {
                         nn::sigmoid(location)
                     } else {
                         location
                     };
                 }
             }
-            first += design.states;
+            Ok((d_tokens, d_logits, d_scores))
+        };
+
+        #[cfg(feature = "parallel")]
+        let per_design: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..self.process.designs.len())
+            .into_par_iter()
+            .map(compute_design)
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let per_design: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..self.process.designs.len())
+            .map(compute_design)
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut tokens = if needs_logits {
+            Vec::with_capacity(size(n, HEAD_WIDTH)?)
+        } else {
+            vec![]
+        };
+        let mut logits = Vec::with_capacity(size(n, k)?);
+        let mut scores = Vec::with_capacity(n);
+        for (dt, dl, ds) in per_design {
+            if needs_logits {
+                tokens.extend_from_slice(&dt);
+            }
+            logits.extend_from_slice(&dl);
+            scores.extend_from_slice(&ds);
         }
-        Ok(emission)
+        Ok(Emissions {
+            forecasts,
+            tokens,
+            logits,
+            scores,
+            scales,
+        })
     }
 
     fn continuous(
@@ -395,47 +451,74 @@ impl<'a> Conditioned<'a> {
 
     /// # Errors
     /// Requires a nonempty, finite query block aligned with every candidate design.
+    #[allow(clippy::too_many_lines)]
     pub fn predict(&self, queries: &[Query]) -> Result<JointPrediction> {
         let cfg = &self.model.config;
         let mut data = self.emissions(queries)?;
         let (r, m, k) = (self.gate.len(), queries.len(), self.grid.cells());
         let gate = probabilities(&self.gate);
         let head = self.model.networks(self.grid.binary()).1;
-        let mut residual = vec![0.; head.out_dim];
         let mut shifts = vec![0.; r * m];
-        for ((input, logits), shift) in data
-            .tokens
-            .as_chunks::<HEAD_WIDTH>()
-            .0
-            .iter()
-            .zip(data.logits.chunks_exact_mut(k))
-            .zip(&mut shifts)
-        {
-            // The first moment of the learned cell tilt gives a query-local
-            // shift. Only trained heads produce tokens at inference.
-            head.forward(input, &mut residual);
-            let mean = |row: &[f64]| -> f64 {
-                row.iter()
-                    .enumerate()
-                    .map(|(i, l)| l.exp() * self.grid.cell(i).mean)
-                    .sum()
-            };
-            *shift = -mean(logits);
-            for (l, &delta) in logits.iter_mut().zip(&residual) {
-                *l += delta;
-            }
-            log_softmax(logits)?;
-            *shift += mean(logits);
-            for l in logits {
-                *l = l.exp();
+        if !data.tokens.is_empty() {
+            let n_rows = r * m;
+            let out_dim = head.out_dim;
+            let mut residuals = vec![0.; n_rows * out_dim];
+            let mut head_ws = ResMlpBatchWorkspace::new();
+            head.forward_batch(&data.tokens, n_rows, &mut residuals, &mut head_ws);
+            let cell_means: Vec<f64> = self
+                .grid
+                .cell_moments()
+                .into_iter()
+                .map(|c| c.mean)
+                .collect();
+            for ((residual, logits), shift) in residuals
+                .chunks_exact(out_dim)
+                .zip(data.logits.chunks_exact_mut(k))
+                .zip(&mut shifts)
+            {
+                // The first moment of the learned cell tilt gives a query-local
+                // shift. Only trained heads produce tokens at inference.
+                let mut base_mean = 0.0;
+                for (&l, &cm) in logits.iter().zip(&cell_means) {
+                    base_mean += l.exp() * cm;
+                }
+                *shift = -base_mean;
+                for (l, &delta) in logits.iter_mut().zip(residual) {
+                    *l += delta;
+                }
+                log_softmax(logits)?;
+                let mut tilted_mean = 0.0;
+                for (l, &cm) in logits.iter_mut().zip(&cell_means) {
+                    let p = l.exp();
+                    tilted_mean += p * cm;
+                    *l = p;
+                }
+                *shift += tilted_mean;
             }
         }
         let (gate_counts, counts) = match cfg.mode {
             PfnMode::Analytic | PfnMode::Learned => {
-                let mut counts = Vec::with_capacity(data.logits.len());
-                for row in data.logits.chunks_exact(k) {
-                    counts.extend(quantize(row)?);
-                }
+                #[cfg(feature = "parallel")]
+                let counts: Vec<u64> = {
+                    let rows: Vec<Vec<u64>> = data
+                        .logits
+                        .par_chunks_exact(k)
+                        .map(quantize)
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut flat = Vec::with_capacity(data.logits.len());
+                    for row in rows {
+                        flat.extend_from_slice(&row);
+                    }
+                    flat
+                };
+                #[cfg(not(feature = "parallel"))]
+                let counts: Vec<u64> = {
+                    let mut flat = Vec::with_capacity(data.logits.len());
+                    for row in data.logits.chunks_exact(k) {
+                        flat.extend(quantize(row)?);
+                    }
+                    flat
+                };
                 (quantize(&gate)?, counts)
             }
             PfnMode::Diagonal | PfnMode::Balanced => {
@@ -497,11 +580,30 @@ struct Emissions {
     scales: Vec<ResponseScale>,
 }
 
+#[cfg(test)]
 pub(super) fn baseline(
     grid: &Grid,
     location: f64,
     sd: f64,
     df: Option<f64>,
+    row: &mut [f64],
+    as_logits: bool,
+) -> Result<()> {
+    baseline_with_evaluator(
+        grid,
+        location,
+        sd,
+        numerics::TailEvaluator::new(df),
+        row,
+        as_logits,
+    )
+}
+
+fn baseline_with_evaluator(
+    grid: &Grid,
+    location: f64,
+    sd: f64,
+    tail_eval: numerics::TailEvaluator,
     row: &mut [f64],
     as_logits: bool,
 ) -> Result<()> {
@@ -516,15 +618,24 @@ pub(super) fn baseline(
         row.fill(0.);
         row[grid.grid_edges.partition_point(|&edge| edge <= location)] = 1.;
     } else {
+        let inv_sd = 1.0 / sd;
         let mut left = f64::NEG_INFINITY;
         let mut previous = 0.;
-        for (mass, right) in row.iter_mut().zip(
+        let mut iter = row.iter_mut().zip(
             grid.grid_edges
                 .iter()
-                .map(|x| (x - location) / sd)
+                .map(|x| (x - location) * inv_sd)
                 .chain([f64::INFINITY]),
-        ) {
-            let tail = numerics::tail(right, df);
+        );
+        for (mass, right) in &mut iter {
+            if left >= 0. && previous == 0. {
+                *mass = 0.;
+                for (rem, _) in iter {
+                    *rem = 0.;
+                }
+                break;
+            }
+            let tail = tail_eval.eval(right);
             let probability = if left >= 0. {
                 previous - tail
             } else if right <= 0. {
@@ -566,6 +677,8 @@ fn balanced(
     if scores.iter().all(|s| (*s - scores[0]).abs() == 0.) {
         return Ok(vec![counts.to_vec(); scores.len()]);
     }
+    let cell_means: Vec<f64> = grid.cell_moments().into_iter().map(|c| c.mean).collect();
+    let inv_m = 1.0 / M;
     let mut best = Vec::new();
     let mut error = f64::INFINITY;
     for step in 0..=8 {
@@ -574,8 +687,8 @@ fn balanced(
             .iter()
             .map(|row| {
                 row.iter()
-                    .enumerate()
-                    .map(|(i, &v)| grid.cell(i).mean * (v as f64 / M))
+                    .zip(&cell_means)
+                    .map(|(&v, &cm)| cm * (v as f64 * inv_m))
                     .sum()
             })
             .collect();

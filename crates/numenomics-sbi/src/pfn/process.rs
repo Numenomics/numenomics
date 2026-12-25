@@ -5,12 +5,14 @@ use super::{
     GpKernelSpec, PfnConfig, PfnMode, Query, ResponseKind, ResponseScale, Result, VisibleSpec,
     bank::{NoiseScale, Projection, dot, norm2, prior_factor},
     check_values, dimension, finite,
-    gp::{Geometry, Gp, Kernel},
+    gp::{Geometry, Gp, Kernel, StandardizedContext},
     invalid,
     model::log_softmax,
     nonlinear::{self, Node},
     numerics, positive, size,
 };
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use std::{borrow::Cow, sync::Arc};
 
 #[derive(Debug)]
@@ -248,11 +250,57 @@ impl Candidates {
             size(c.outcomes.len(), c.outcomes.len())?,
         )?;
         let weight = (prior / kernels.len() as f64).ln();
-        for kernel in kernels {
-            let gp = Gp::fit(c, s, kernel)?;
-            self.extra
-                .push((weight + gp.evidence, Source::Gp(Box::new(gp))));
-        }
+        #[cfg(feature = "parallel")]
+        let fitted: Vec<(f64, Source)> = kernels
+            .into_par_iter()
+            .map(|kernel| {
+                let gp = Gp::fit(c, s, kernel)?;
+                Ok((weight + gp.evidence, Source::Gp(Box::new(gp))))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let fitted: Vec<(f64, Source)> = kernels
+            .into_iter()
+            .map(|kernel| {
+                let gp = Gp::fit(c, s, kernel)?;
+                Ok((weight + gp.evidence, Source::Gp(Box::new(gp))))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.extra.extend(fitted);
+        Ok(())
+    }
+
+    fn standardized_gp_family(
+        &mut self,
+        c: &Context,
+        s: &VisibleSpec,
+        columns: &[super::gp::Column],
+        specs: Vec<(GpKernelSpec, f64)>,
+        prior: f64,
+    ) -> Result<()> {
+        size(
+            self.extra.len() + specs.len(),
+            size(c.outcomes.len(), c.outcomes.len())?,
+        )?;
+        let ctx = StandardizedContext::new(c, columns)?;
+        let weight = (prior / specs.len() as f64).ln();
+        #[cfg(feature = "parallel")]
+        let fitted: Vec<(f64, Source)> = specs
+            .into_par_iter()
+            .map(|(spec, polynomial)| {
+                let gp = Gp::fit_standardized_shared(&ctx, s, spec, columns.to_vec(), polynomial)?;
+                Ok((weight + gp.evidence, Source::Gp(Box::new(gp))))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let fitted: Vec<(f64, Source)> = specs
+            .into_iter()
+            .map(|(spec, polynomial)| {
+                let gp = Gp::fit_standardized_shared(&ctx, s, spec, columns.to_vec(), polynomial)?;
+                Ok((weight + gp.evidence, Source::Gp(Box::new(gp))))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.extra.extend(fitted);
         Ok(())
     }
 
@@ -279,7 +327,7 @@ impl Candidates {
             h.prior_precision_diag = vec![lambda; s.feature_dim];
             self.regressions.push((h, None, NoiseScale::default()));
         }
-        let mut kernels = vec![];
+        let mut specs = vec![];
         for kind in [GpKernelKind::Matern32, GpKernelKind::Rbf] {
             for multiplier in [0.25, 0.6, 1.5] {
                 for noise_sd in [0.01, 0.08, 0.3] {
@@ -290,16 +338,12 @@ impl Candidates {
                         noise_sd,
                     };
                     for polynomial in [0., 0.5] {
-                        kernels.push(Kernel::Standardized {
-                            spec,
-                            columns: geometry.columns.clone(),
-                            polynomial,
-                        });
+                        specs.push((spec, polynomial));
                     }
                 }
             }
         }
-        self.gp_family(c, s, kernels, 0.40 / total)?;
+        self.standardized_gp_family(c, s, &geometry.columns, specs, 0.40 / total)?;
         let scales = NoiseScale::bank(&geometry.columns);
         let prior_weight = 0.15 / (total * scales.len() as f64);
         for scale in scales {
@@ -416,20 +460,33 @@ impl Process {
                 stride * (states / stride / count + usize::from(i < states / stride % count))
             }
         };
-        let mut banks = vec![];
-        let mut designs = vec![];
-        let mut weights = vec![];
-        for (i, (h, nu, noise)) in candidates.regressions.into_iter().enumerate() {
-            spec.student_nu = nu;
-            let bank = BankPosterior::fit(
-                c,
-                &spec,
-                h,
-                per(i),
-                scale,
-                noise,
-                !candidates.groups.is_empty(),
-            )?;
+        let raw_groups = !candidates.groups.is_empty();
+        #[cfg(feature = "parallel")]
+        let fitted_banks: Vec<BankPosterior> = candidates
+            .regressions
+            .into_par_iter()
+            .enumerate()
+            .map(|(i, (h, nu, noise))| {
+                let mut local_spec = spec.clone();
+                local_spec.student_nu = nu;
+                BankPosterior::fit(c, &local_spec, h, per(i), scale, noise, raw_groups)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        #[cfg(not(feature = "parallel"))]
+        let fitted_banks: Vec<BankPosterior> = candidates
+            .regressions
+            .into_iter()
+            .enumerate()
+            .map(|(i, (h, nu, noise))| {
+                spec.student_nu = nu;
+                BankPosterior::fit(c, &spec, h, per(i), scale, noise, raw_groups)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut banks = Vec::with_capacity(fitted_banks.len());
+        let mut designs = Vec::with_capacity(fitted_banks.len() + candidates.extra.len());
+        let mut weights = Vec::with_capacity(fitted_banks.len() + candidates.extra.len());
+        for (i, bank) in fitted_banks.into_iter().enumerate() {
             weights.push(bank.candidate.prior_weight.ln() + bank.log_evidence);
             banks.push(bank);
             designs.push(Design {
@@ -439,10 +496,19 @@ impl Process {
                 rotation: vec![],
             });
         }
+        let mut frame_cache: Vec<(usize, Vec<Vec<f64>>)> = Vec::new();
         for (w, source) in candidates.extra {
             let states = per(designs.len());
             weights.push(w);
-            let rotation = numerics::frame(states / 2, states / 2)?;
+            let pairs = states / 2;
+            let rotation = if let Some((_, cached)) = frame_cache.iter().find(|(p, _)| *p == pairs)
+            {
+                cached.clone()
+            } else {
+                let rot = numerics::frame(pairs, pairs)?;
+                frame_cache.push((pairs, rot.clone()));
+                rot
+            };
             designs.push(Design {
                 source,
                 states,
@@ -521,48 +587,51 @@ impl Process {
             unseen.sort_unstable();
             unseen.dedup();
         }
-        self.designs
-            .iter()
-            .map(|design| {
-                let (w, pairs) = (design.log_weight, design.states / 2);
-                let mut student = None;
-                let (part, links) = match &design.source {
-                    Source::Regression(i) => {
-                        let bank = &self.banks[*i];
-                        if !latent {
-                            student = bank.student_nu;
-                        }
-                        let mut part = bank.component(queries, latent, w)?;
-                        if unseen.len() > 1 {
-                            // Replicate only the independent prior coordinate.
-                            // Repeated IDs share a factor, distinct IDs have
-                            // zero cross-covariance regardless of query order.
-                            let start = bank.mean.len() - 1;
-                            size(m, start + unseen.len())?;
-                            for (q, row) in queries.iter().zip(&mut part.factor) {
-                                let loading = row[start];
-                                row[start] = 0.;
-                                row.resize(start + unseen.len(), 0.);
-                                if let Ok(k) = unseen.binary_search(&q.group_id) {
-                                    row[start + k] = loading;
-                                }
+        let forecast_one = |design: &Design| -> Result<Forecast> {
+            let (w, pairs) = (design.log_weight, design.states / 2);
+            let mut student = None;
+            let (part, links) = match &design.source {
+                Source::Regression(i) => {
+                    let bank = &self.banks[*i];
+                    if !latent {
+                        student = bank.student_nu;
+                    }
+                    let mut part = bank.component(queries, latent, w)?;
+                    if unseen.len() > 1 {
+                        // Replicate only the independent prior coordinate.
+                        // Repeated IDs share a factor, distinct IDs have
+                        // zero cross-covariance regardless of query order.
+                        let start = bank.mean.len() - 1;
+                        size(m, start + unseen.len())?;
+                        for (q, row) in queries.iter().zip(&mut part.factor) {
+                            let loading = row[start];
+                            row[start] = 0.;
+                            row.resize(start + unseen.len(), 0.);
+                            if let Ok(k) = unseen.binary_search(&q.group_id) {
+                                row[start + k] = loading;
                             }
                         }
-                        (part, vec![])
                     }
-                    Source::Gp(gp) => gp.predict(queries, latent, w, pairs)?,
-                    Source::Constrained(node) => node.predict(queries, latent, w, pairs)?,
-                };
-                part.validate(queries.len())?;
-                Ok(Forecast {
-                    part,
-                    student,
-                    links,
-                })
+                    (part, vec![])
+                }
+                Source::Gp(gp) => gp.predict(queries, latent, w, pairs)?,
+                Source::Constrained(node) => node.predict(queries, latent, w, pairs)?,
+            };
+            part.validate(queries.len())?;
+            Ok(Forecast {
+                part,
+                student,
+                links,
             })
-            .collect()
+        };
+        #[cfg(feature = "parallel")]
+        let out = self.designs.par_iter().map(forecast_one).collect();
+        #[cfg(not(feature = "parallel"))]
+        let out = self.designs.iter().map(forecast_one).collect();
+        out
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn project(
         &self,
@@ -574,8 +643,30 @@ impl Process {
         scale: ResponseScale,
         latent: bool,
     ) -> Result<Projection> {
+        self.project_with_features(design, forecast, queries, j, ctx, scale, latent, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_with_features(
+        &self,
+        design: &Design,
+        forecast: &Forecast,
+        queries: &[Query],
+        j: usize,
+        ctx: ResponseScale,
+        scale: ResponseScale,
+        latent: bool,
+        needs_features: bool,
+    ) -> Result<Projection> {
         if let Source::Regression(i) = design.source {
-            return self.banks[i].project(queries, j, ctx, scale, latent);
+            return self.banks[i].project_with_features(
+                queries,
+                j,
+                ctx,
+                scale,
+                latent,
+                needs_features,
+            );
         }
         let part = &forecast.part;
         let link = &forecast.links[j];

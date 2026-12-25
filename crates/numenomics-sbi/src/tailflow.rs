@@ -20,6 +20,7 @@
 
 use core::f64::consts::PI;
 
+use faer::{Accum, MatMut, MatRef, Par};
 use numenomics_core::result::TailIndexQuality;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::psis::{HzPsisResult, TiedWeightsPolicy, compute_hz_psis};
@@ -31,10 +32,463 @@ use crate::SbiError;
 use crate::adapter::{ExternalProposalAdapter, ProposalContext, ProposalScope};
 use crate::cap::{DeepSetCache, DeepSetEncoder, DeepSetGrads};
 use crate::nn::{
-    AdamState, ResMlp, ResMlpBatchWorkspace, ResMlpGrads, log_pdf_standard_normal,
+    AdamState, Linear, ResMlp, ResMlpBatchWorkspace, ResMlpGrads, log_pdf_standard_normal,
     log_pdf_standard_t, log_sum_exp, sample_categorical, sample_standard_t, shuffle_indices,
-    sigmoid,
+    sigmoid, silu, silu_deriv,
 };
+
+/// 4x4 register-blocked `C = A * B^T` (`A: [m, k]`, `B: [n, k]`, `C: [m, n]`).
+/// Uses pure Rust for small/medium dimensions (`k <= 128 && n <= 128`) and `faer::Par::Seq` GEMM
+/// for larger matrices.
+#[allow(clippy::too_many_lines)]
+fn gemm_nt_seq(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, c: &mut [f64]) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        c[..m * n].fill(0.0);
+        return;
+    }
+    if k > 128 || n > 128 {
+        let a_mat = MatRef::from_row_major_slice(&a[..m * k], m, k);
+        let b_mat = MatRef::from_row_major_slice(&b[..n * k], n, k);
+        let c_mat = MatMut::from_row_major_slice_mut(&mut c[..m * n], m, n);
+        faer::linalg::matmul::matmul(
+            c_mat,
+            Accum::Replace,
+            a_mat,
+            b_mat.transpose(),
+            1.0,
+            Par::Seq,
+        );
+        return;
+    }
+    let mut i = 0;
+    while i + 4 <= m {
+        let a0 = &a[i * k..(i + 1) * k];
+        let a1 = &a[(i + 1) * k..(i + 2) * k];
+        let a2 = &a[(i + 2) * k..(i + 3) * k];
+        let a3 = &a[(i + 3) * k..(i + 4) * k];
+        let mut j = 0;
+        while j + 4 <= n {
+            let b0 = &b[j * k..(j + 1) * k];
+            let b1 = &b[(j + 1) * k..(j + 2) * k];
+            let b2 = &b[(j + 2) * k..(j + 3) * k];
+            let b3 = &b[(j + 3) * k..(j + 4) * k];
+            let (mut s00, mut s01, mut s02, mut s03) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s10, mut s11, mut s12, mut s13) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s20, mut s21, mut s22, mut s23) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s30, mut s31, mut s32, mut s33) = (0.0, 0.0, 0.0, 0.0);
+            for p in 0..k {
+                let (v0, v1, v2, v3) = (a0[p], a1[p], a2[p], a3[p]);
+                let (w0, w1, w2, w3) = (b0[p], b1[p], b2[p], b3[p]);
+                s00 += v0 * w0;
+                s01 += v0 * w1;
+                s02 += v0 * w2;
+                s03 += v0 * w3;
+                s10 += v1 * w0;
+                s11 += v1 * w1;
+                s12 += v1 * w2;
+                s13 += v1 * w3;
+                s20 += v2 * w0;
+                s21 += v2 * w1;
+                s22 += v2 * w2;
+                s23 += v2 * w3;
+                s30 += v3 * w0;
+                s31 += v3 * w1;
+                s32 += v3 * w2;
+                s33 += v3 * w3;
+            }
+            let r0 = &mut c[i * n + j..i * n + j + 4];
+            r0[0] = s00;
+            r0[1] = s01;
+            r0[2] = s02;
+            r0[3] = s03;
+            let r1 = &mut c[(i + 1) * n + j..(i + 1) * n + j + 4];
+            r1[0] = s10;
+            r1[1] = s11;
+            r1[2] = s12;
+            r1[3] = s13;
+            let r2 = &mut c[(i + 2) * n + j..(i + 2) * n + j + 4];
+            r2[0] = s20;
+            r2[1] = s21;
+            r2[2] = s22;
+            r2[3] = s23;
+            let r3 = &mut c[(i + 3) * n + j..(i + 3) * n + j + 4];
+            r3[0] = s30;
+            r3[1] = s31;
+            r3[2] = s32;
+            r3[3] = s33;
+            j += 4;
+        }
+        while j < n {
+            let bj = &b[j * k..(j + 1) * k];
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+            for p in 0..k {
+                let w = bj[p];
+                s0 += a0[p] * w;
+                s1 += a1[p] * w;
+                s2 += a2[p] * w;
+                s3 += a3[p] * w;
+            }
+            c[i * n + j] = s0;
+            c[(i + 1) * n + j] = s1;
+            c[(i + 2) * n + j] = s2;
+            c[(i + 3) * n + j] = s3;
+            j += 1;
+        }
+        i += 4;
+    }
+    while i < m {
+        let ai = &a[i * k..(i + 1) * k];
+        for j in 0..n {
+            let bj = &b[j * k..(j + 1) * k];
+            let mut s = 0.0;
+            for p in 0..k {
+                s += ai[p] * bj[p];
+            }
+            c[i * n + j] = s;
+        }
+        i += 1;
+    }
+}
+
+/// 4x4 register-blocked `C = A * B` (or `C += A * B` when `accum_add`) (`A: [m, k]`, `B: [k, n]`).
+#[allow(clippy::too_many_lines)]
+fn gemm_nn_seq(a: &[f64], b: &[f64], m: usize, k: usize, n: usize, c: &mut [f64], accum_add: bool) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    if !accum_add {
+        c[..m * n].fill(0.0);
+    }
+    if k == 0 {
+        return;
+    }
+    if k > 128 || n > 128 {
+        let a_mat = MatRef::from_row_major_slice(&a[..m * k], m, k);
+        let b_mat = MatRef::from_row_major_slice(&b[..k * n], k, n);
+        let c_mat = MatMut::from_row_major_slice_mut(&mut c[..m * n], m, n);
+        faer::linalg::matmul::matmul(
+            c_mat,
+            if accum_add {
+                Accum::Add
+            } else {
+                Accum::Replace
+            },
+            a_mat,
+            b_mat,
+            1.0,
+            Par::Seq,
+        );
+        return;
+    }
+    let mut i = 0;
+    while i + 4 <= m {
+        let a0 = &a[i * k..(i + 1) * k];
+        let a1 = &a[(i + 1) * k..(i + 2) * k];
+        let a2 = &a[(i + 2) * k..(i + 3) * k];
+        let a3 = &a[(i + 3) * k..(i + 4) * k];
+        let mut j = 0;
+        while j + 4 <= n {
+            let (mut s00, mut s01, mut s02, mut s03) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s10, mut s11, mut s12, mut s13) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s20, mut s21, mut s22, mut s23) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s30, mut s31, mut s32, mut s33) = (0.0, 0.0, 0.0, 0.0);
+            for p in 0..k {
+                let bp = &b[p * n + j..p * n + j + 4];
+                let (w0, w1, w2, w3) = (bp[0], bp[1], bp[2], bp[3]);
+                let (v0, v1, v2, v3) = (a0[p], a1[p], a2[p], a3[p]);
+                s00 += v0 * w0;
+                s01 += v0 * w1;
+                s02 += v0 * w2;
+                s03 += v0 * w3;
+                s10 += v1 * w0;
+                s11 += v1 * w1;
+                s12 += v1 * w2;
+                s13 += v1 * w3;
+                s20 += v2 * w0;
+                s21 += v2 * w1;
+                s22 += v2 * w2;
+                s23 += v2 * w3;
+                s30 += v3 * w0;
+                s31 += v3 * w1;
+                s32 += v3 * w2;
+                s33 += v3 * w3;
+            }
+            let r0 = &mut c[i * n + j..i * n + j + 4];
+            r0[0] += s00;
+            r0[1] += s01;
+            r0[2] += s02;
+            r0[3] += s03;
+            let r1 = &mut c[(i + 1) * n + j..(i + 1) * n + j + 4];
+            r1[0] += s10;
+            r1[1] += s11;
+            r1[2] += s12;
+            r1[3] += s13;
+            let r2 = &mut c[(i + 2) * n + j..(i + 2) * n + j + 4];
+            r2[0] += s20;
+            r2[1] += s21;
+            r2[2] += s22;
+            r2[3] += s23;
+            let r3 = &mut c[(i + 3) * n + j..(i + 3) * n + j + 4];
+            r3[0] += s30;
+            r3[1] += s31;
+            r3[2] += s32;
+            r3[3] += s33;
+            j += 4;
+        }
+        while j < n {
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+            for p in 0..k {
+                let w = b[p * n + j];
+                s0 += a0[p] * w;
+                s1 += a1[p] * w;
+                s2 += a2[p] * w;
+                s3 += a3[p] * w;
+            }
+            c[i * n + j] += s0;
+            c[(i + 1) * n + j] += s1;
+            c[(i + 2) * n + j] += s2;
+            c[(i + 3) * n + j] += s3;
+            j += 1;
+        }
+        i += 4;
+    }
+    while i < m {
+        let ai = &a[i * k..(i + 1) * k];
+        let ci = &mut c[i * n..(i + 1) * n];
+        for p in 0..k {
+            let aip = ai[p];
+            let bp = &b[p * n..(p + 1) * n];
+            for j in 0..n {
+                ci[j] += aip * bp[j];
+            }
+        }
+        i += 1;
+    }
+}
+
+/// 4x4 register-blocked `C += A^T * B` (or replace when `!accum_add`) (`A: [k, m]`, `B: [k, n]`, `C: [m, n]`).
+#[allow(clippy::too_many_lines)]
+fn gemm_tn_seq(a: &[f64], b: &[f64], k: usize, m: usize, n: usize, c: &mut [f64], accum_add: bool) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    if !accum_add {
+        c[..m * n].fill(0.0);
+    }
+    if k == 0 {
+        return;
+    }
+    if m > 128 || n > 128 {
+        let a_mat = MatRef::from_row_major_slice(&a[..k * m], k, m);
+        let b_mat = MatRef::from_row_major_slice(&b[..k * n], k, n);
+        let c_mat = MatMut::from_row_major_slice_mut(&mut c[..m * n], m, n);
+        faer::linalg::matmul::matmul(
+            c_mat,
+            if accum_add {
+                Accum::Add
+            } else {
+                Accum::Replace
+            },
+            a_mat.transpose(),
+            b_mat,
+            1.0,
+            Par::Seq,
+        );
+        return;
+    }
+    let mut i = 0;
+    while i + 4 <= m {
+        let mut j = 0;
+        while j + 4 <= n {
+            let (mut s00, mut s01, mut s02, mut s03) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s10, mut s11, mut s12, mut s13) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s20, mut s21, mut s22, mut s23) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s30, mut s31, mut s32, mut s33) = (0.0, 0.0, 0.0, 0.0);
+            for p in 0..k {
+                let ap = &a[p * m + i..p * m + i + 4];
+                let bp = &b[p * n + j..p * n + j + 4];
+                let (v0, v1, v2, v3) = (ap[0], ap[1], ap[2], ap[3]);
+                let (w0, w1, w2, w3) = (bp[0], bp[1], bp[2], bp[3]);
+                s00 += v0 * w0;
+                s01 += v0 * w1;
+                s02 += v0 * w2;
+                s03 += v0 * w3;
+                s10 += v1 * w0;
+                s11 += v1 * w1;
+                s12 += v1 * w2;
+                s13 += v1 * w3;
+                s20 += v2 * w0;
+                s21 += v2 * w1;
+                s22 += v2 * w2;
+                s23 += v2 * w3;
+                s30 += v3 * w0;
+                s31 += v3 * w1;
+                s32 += v3 * w2;
+                s33 += v3 * w3;
+            }
+            let r0 = &mut c[i * n + j..i * n + j + 4];
+            r0[0] += s00;
+            r0[1] += s01;
+            r0[2] += s02;
+            r0[3] += s03;
+            let r1 = &mut c[(i + 1) * n + j..(i + 1) * n + j + 4];
+            r1[0] += s10;
+            r1[1] += s11;
+            r1[2] += s12;
+            r1[3] += s13;
+            let r2 = &mut c[(i + 2) * n + j..(i + 2) * n + j + 4];
+            r2[0] += s20;
+            r2[1] += s21;
+            r2[2] += s22;
+            r2[3] += s23;
+            let r3 = &mut c[(i + 3) * n + j..(i + 3) * n + j + 4];
+            r3[0] += s30;
+            r3[1] += s31;
+            r3[2] += s32;
+            r3[3] += s33;
+            j += 4;
+        }
+        while j < n {
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+            for p in 0..k {
+                let w = b[p * n + j];
+                let ap = &a[p * m + i..p * m + i + 4];
+                s0 += ap[0] * w;
+                s1 += ap[1] * w;
+                s2 += ap[2] * w;
+                s3 += ap[3] * w;
+            }
+            c[i * n + j] += s0;
+            c[(i + 1) * n + j] += s1;
+            c[(i + 2) * n + j] += s2;
+            c[(i + 3) * n + j] += s3;
+            j += 1;
+        }
+        i += 4;
+    }
+    while i < m {
+        let mut j = 0;
+        while j + 4 <= n {
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+            for p in 0..k {
+                let v = a[p * m + i];
+                let bp = &b[p * n + j..p * n + j + 4];
+                s0 += v * bp[0];
+                s1 += v * bp[1];
+                s2 += v * bp[2];
+                s3 += v * bp[3];
+            }
+            let r = &mut c[i * n + j..i * n + j + 4];
+            r[0] += s0;
+            r[1] += s1;
+            r[2] += s2;
+            r[3] += s3;
+            j += 4;
+        }
+        while j < n {
+            let mut s = 0.0;
+            for p in 0..k {
+                s += a[p * m + i] * b[p * n + j];
+            }
+            c[i * n + j] += s;
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+fn linear_forward_batch_fast(layer: &Linear, x: &[f64], batch: usize, out: &mut [f64]) {
+    gemm_nt_seq(x, &layer.w, batch, layer.in_dim, layer.out_dim, out);
+    for row in out[..batch * layer.out_dim].chunks_exact_mut(layer.out_dim) {
+        for (y, &bi) in row.iter_mut().zip(layer.b.iter()) {
+            *y += bi;
+        }
+    }
+}
+
+fn linear_backward_batch_fast(
+    layer: &Linear,
+    x: &[f64],
+    dy: &[f64],
+    batch: usize,
+    gw: &mut [f64],
+    gb: &mut [f64],
+    dx: &mut [f64],
+) {
+    gemm_tn_seq(dy, x, batch, layer.out_dim, layer.in_dim, gw, true);
+    gemm_nn_seq(dy, &layer.w, batch, layer.out_dim, layer.in_dim, dx, false);
+    for dy_row in dy[..batch * layer.out_dim].chunks_exact(layer.out_dim) {
+        for (gbi, &dyo) in gb.iter_mut().zip(dy_row.iter()) {
+            *gbi += dyo;
+        }
+    }
+}
+
+fn res_mlp_forward_batch_fast(
+    net: &ResMlp,
+    x: &[f64],
+    batch: usize,
+    out: &mut [f64],
+    ws: &mut ResMlpBatchWorkspace,
+) {
+    if batch == 0 {
+        return;
+    }
+    let h = net.hidden_dim;
+    let n = batch * h;
+    ws.ensure_forward(batch, h);
+    let z0 = &mut ws.z0[..n];
+    let h0 = &mut ws.h0[..n];
+    let z1 = &mut ws.z1[..n];
+    let h1 = &mut ws.h1[..n];
+    linear_forward_batch_fast(&net.l0, x, batch, z0);
+    for i in 0..n {
+        h0[i] = silu(z0[i]);
+    }
+    linear_forward_batch_fast(&net.l1, h0, batch, z1);
+    for i in 0..n {
+        h1[i] = h0[i] + silu(z1[i]);
+    }
+    linear_forward_batch_fast(&net.l2, h1, batch, out);
+}
+
+fn res_mlp_backward_batch_fast(
+    net: &ResMlp,
+    x: &[f64],
+    dy: &[f64],
+    batch: usize,
+    ws: &mut ResMlpBatchWorkspace,
+    grads: &mut ResMlpGrads,
+    dx: &mut [f64],
+) {
+    if batch == 0 {
+        return;
+    }
+    let h = net.hidden_dim;
+    let n = batch * h;
+    ws.ensure_forward(batch, h);
+    ws.ensure_backward(batch, h);
+    let z0 = &ws.z0[..n];
+    let h0 = &ws.h0[..n];
+    let z1 = &ws.z1[..n];
+    let h1 = &ws.h1[..n];
+    let dh1 = &mut ws.dh1[..n];
+    let dz1 = &mut ws.dz1[..n];
+    let dh0 = &mut ws.dh0[..n];
+    let dz0 = &mut ws.dz0[..n];
+    linear_backward_batch_fast(&net.l2, h1, dy, batch, &mut grads.gw2, &mut grads.gb2, dh1);
+    for i in 0..n {
+        dz1[i] = dh1[i] * silu_deriv(z1[i]);
+    }
+    linear_backward_batch_fast(&net.l1, h0, dz1, batch, &mut grads.gw1, &mut grads.gb1, dh0);
+    for i in 0..n {
+        dz0[i] = (dh0[i] + dh1[i]) * silu_deriv(z0[i]);
+    }
+    linear_backward_batch_fast(&net.l0, x, dz0, batch, &mut grads.gw0, &mut grads.gb0, dx);
+}
 
 /// Base distribution for the conditional velocity flow.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -1218,6 +1672,7 @@ impl TailFlowSbi {
 
     /// Compute the per-example gradient of the combined flow-matching + contrastive ratio
     /// (+ optional pathwise score-matching) loss for a single `(y, theta, theta_neg)` triple.
+    #[cfg(test)]
     #[allow(clippy::too_many_lines)]
     fn single_pair_gradient(
         &self,
@@ -1435,7 +1890,8 @@ impl TailFlowSbi {
             row[d + 3..].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
         }
 
-        self.velocity_net.forward_batch_cached(
+        res_mlp_forward_batch_fast(
+            &self.velocity_net,
             &bufs.vel_in[..b_len * vel_in_dim],
             b_len,
             &mut bufs.v_pred[..b_len * d],
@@ -1445,7 +1901,8 @@ impl TailFlowSbi {
             let err = bufs.v_pred[k] - bufs.ut[k];
             bufs.dv[k] = 2.0 * err * inv_d * inv_b;
         }
-        self.velocity_net.backward_batch_accum(
+        res_mlp_backward_batch_fast(
+            &self.velocity_net,
             &bufs.vel_in[..b_len * vel_in_dim],
             &bufs.dv[..b_len * d],
             b_len,
@@ -1525,22 +1982,77 @@ impl TailFlowSbi {
             }
 
             let n_pairs = b_len * b_len;
-            bufs.ensure_ratio_pairs(n_pairs, rat_in_dim);
-            for i in 0..b_len {
-                let sum_i = &summaries[i * sd..(i + 1) * sd];
-                for j in 0..b_len {
-                    let off = (i * b_len + j) * rat_in_dim;
-                    bufs.rat_in[off..off + sd].copy_from_slice(sum_i);
-                    bufs.rat_in[off + sd..off + rat_in_dim]
-                        .copy_from_slice(&x1_batch[j * d..(j + 1) * d]);
+            let h = self.ratio_net.hidden_dim;
+            bufs.ensure_ratio_pairs(n_pairs, b_len, h, sd, d);
+
+            // Factorized bilinear-input layer `ratio_net.l0`:
+            // `W0 [s_i; x_j] + b0 = (W0_s s_i + b0) + W0_x x_j` in O(B) GEMMs instead of O(B^2).
+            // Proven in Lean (`CascadeVNext.SbiFastRuntime.tailflow_factorized_ratio_layer`).
+            for r in 0..h {
+                let row = &self.ratio_net.l0.w[r * rat_in_dim..(r + 1) * rat_in_dim];
+                bufs.rat_ws_w[r * sd..(r + 1) * sd].copy_from_slice(&row[..sd]);
+                bufs.rat_wx_w[r * d..(r + 1) * d].copy_from_slice(&row[sd..]);
+            }
+            gemm_nt_seq(
+                &summaries[..b_len * sd],
+                &bufs.rat_ws_w[..h * sd],
+                b_len,
+                sd,
+                h,
+                &mut bufs.rat_zs[..b_len * h],
+            );
+            for row in bufs.rat_zs[..b_len * h].chunks_exact_mut(h) {
+                for (z, &bi) in row.iter_mut().zip(self.ratio_net.l0.b.iter()) {
+                    *z += bi;
                 }
             }
-            self.ratio_net.forward_batch_cached(
-                &bufs.rat_in[..n_pairs * rat_in_dim],
-                n_pairs,
-                &mut bufs.logits[..n_pairs],
-                &mut bufs.rat_ws,
+            gemm_nt_seq(
+                &x1_batch[..b_len * d],
+                &bufs.rat_wx_w[..h * d],
+                b_len,
+                d,
+                h,
+                &mut bufs.rat_zx[..b_len * h],
             );
+
+            let n_act = n_pairs * h;
+            bufs.rat_ws.ensure_forward(n_pairs, h);
+            bufs.rat_ws.ensure_backward(n_pairs, h);
+            {
+                let z0 = &mut bufs.rat_ws.z0[..n_act];
+                let h0 = &mut bufs.rat_ws.h0[..n_act];
+                let z1 = &mut bufs.rat_ws.z1[..n_act];
+                let h1 = &mut bufs.rat_ws.h1[..n_act];
+                let s0 = &mut bufs.rat_s0[..n_act];
+                let s1 = &mut bufs.rat_s1[..n_act];
+                for i in 0..b_len {
+                    let zs_i = &bufs.rat_zs[i * h..(i + 1) * h];
+                    for j in 0..b_len {
+                        let zx_j = &bufs.rat_zx[j * h..(j + 1) * h];
+                        let off = (i * b_len + j) * h;
+                        for r in 0..h {
+                            let z = zs_i[r] + zx_j[r];
+                            let sig = sigmoid(z);
+                            z0[off + r] = z;
+                            s0[off + r] = sig;
+                            h0[off + r] = z * sig;
+                        }
+                    }
+                }
+                linear_forward_batch_fast(&self.ratio_net.l1, h0, n_pairs, z1);
+                for k in 0..n_act {
+                    let z = z1[k];
+                    let sig = sigmoid(z);
+                    s1[k] = sig;
+                    h1[k] = h0[k] + z * sig;
+                }
+                linear_forward_batch_fast(
+                    &self.ratio_net.l2,
+                    h1,
+                    n_pairs,
+                    &mut bufs.logits[..n_pairs],
+                );
+            }
 
             let inv_neg = 1.0 / ((b_len - 1) as f64);
             let scale = rw * inv_b;
@@ -1561,23 +2073,106 @@ impl TailFlowSbi {
                 }
             }
 
-            self.ratio_net.backward_batch_accum(
-                &bufs.rat_in[..n_pairs * rat_in_dim],
-                &bufs.d_logits[..n_pairs],
-                n_pairs,
-                &mut bufs.rat_ws,
-                &mut bufs.rat_grads,
-                &mut bufs.d_rat_in[..n_pairs * rat_in_dim],
-            );
-            for i in 0..b_len {
-                let dst = &mut bufs.d_summaries[i * sd..(i + 1) * sd];
-                for j in 0..b_len {
-                    let off = (i * b_len + j) * rat_in_dim;
-                    for k in 0..sd {
-                        dst[k] += bufs.d_rat_in[off + k];
+            // Backward through l2 -> l1 -> cached sigmoid SiLU derivatives -> factorized O(B) l0.
+            {
+                let z0 = &bufs.rat_ws.z0[..n_act];
+                let h0 = &bufs.rat_ws.h0[..n_act];
+                let z1 = &bufs.rat_ws.z1[..n_act];
+                let h1 = &bufs.rat_ws.h1[..n_act];
+                let s0 = &bufs.rat_s0[..n_act];
+                let s1 = &bufs.rat_s1[..n_act];
+                let dh1 = &mut bufs.rat_ws.dh1[..n_act];
+                let dz1 = &mut bufs.rat_ws.dz1[..n_act];
+                let dh0 = &mut bufs.rat_ws.dh0[..n_act];
+                let dz0 = &mut bufs.rat_ws.dz0[..n_act];
+
+                linear_backward_batch_fast(
+                    &self.ratio_net.l2,
+                    h1,
+                    &bufs.d_logits[..n_pairs],
+                    n_pairs,
+                    &mut bufs.rat_grads.gw2,
+                    &mut bufs.rat_grads.gb2,
+                    dh1,
+                );
+                for k in 0..n_act {
+                    let sig = s1[k];
+                    dz1[k] = dh1[k] * sig * (1.0 + z1[k] * (1.0 - sig));
+                }
+                linear_backward_batch_fast(
+                    &self.ratio_net.l1,
+                    h0,
+                    dz1,
+                    n_pairs,
+                    &mut bufs.rat_grads.gw1,
+                    &mut bufs.rat_grads.gb1,
+                    dh0,
+                );
+                for k in 0..n_act {
+                    let sig = s0[k];
+                    dz0[k] = (dh0[k] + dh1[k]) * sig * (1.0 + z0[k] * (1.0 - sig));
+                }
+
+                bufs.rat_row_sum[..b_len * h].fill(0.0);
+                bufs.rat_col_sum[..b_len * h].fill(0.0);
+                for i in 0..b_len {
+                    let rs = &mut bufs.rat_row_sum[i * h..(i + 1) * h];
+                    for j in 0..b_len {
+                        let off = (i * b_len + j) * h;
+                        let dz = &dz0[off..off + h];
+                        let cs = &mut bufs.rat_col_sum[j * h..(j + 1) * h];
+                        for r in 0..h {
+                            let v = dz[r];
+                            rs[r] += v;
+                            cs[r] += v;
+                        }
                     }
                 }
             }
+
+            for row in bufs.rat_row_sum[..b_len * h].chunks_exact(h) {
+                for (gb, &v) in bufs.rat_grads.gb0.iter_mut().zip(row.iter()) {
+                    *gb += v;
+                }
+            }
+            gemm_tn_seq(
+                &bufs.rat_row_sum[..b_len * h],
+                &summaries[..b_len * sd],
+                b_len,
+                h,
+                sd,
+                &mut bufs.rat_gw0_s[..h * sd],
+                false,
+            );
+            gemm_tn_seq(
+                &bufs.rat_col_sum[..b_len * h],
+                &x1_batch[..b_len * d],
+                b_len,
+                h,
+                d,
+                &mut bufs.rat_gw0_x[..h * d],
+                false,
+            );
+            for r in 0..h {
+                let grow = &mut bufs.rat_grads.gw0[r * rat_in_dim..(r + 1) * rat_in_dim];
+                let gws_r = &bufs.rat_gw0_s[r * sd..(r + 1) * sd];
+                for c in 0..sd {
+                    grow[c] += gws_r[c];
+                }
+                let gwx_r = &bufs.rat_gw0_x[r * d..(r + 1) * d];
+                for c in 0..d {
+                    grow[sd + c] += gwx_r[c];
+                }
+            }
+            gemm_nn_seq(
+                &bufs.rat_row_sum[..b_len * h],
+                &bufs.rat_ws_w[..h * sd],
+                b_len,
+                h,
+                sd,
+                &mut bufs.d_summaries[..b_len * sd],
+                true,
+            );
         }
     }
 
@@ -1599,8 +2194,7 @@ impl TailFlowSbi {
         let mut rat_ws = ResMlpBatchWorkspace::new();
 
         let mut summaries = vec![0.0; n * sd];
-        self.encoder
-            .forward_batch(y_stds, n, &mut summaries, &mut enc_ws);
+        res_mlp_forward_batch_fast(&self.encoder, y_stds, n, &mut summaries, &mut enc_ws);
 
         let mut x0 = vec![0.0; n * d];
         let mut vel_in = vec![0.0; n * vel_in_dim];
@@ -1622,8 +2216,7 @@ impl TailFlowSbi {
             row[d + 3..].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
         }
         let mut v_pred = vec![0.0; n * d];
-        self.velocity_net
-            .forward_batch(&vel_in, n, &mut v_pred, &mut vel_ws);
+        res_mlp_forward_batch_fast(&self.velocity_net, &vel_in, n, &mut v_pred, &mut vel_ws);
         let mut flow_loss = 0.0;
         for k in 0..(n * d) {
             let err = v_pred[k] - ut[k];
@@ -1647,8 +2240,7 @@ impl TailFlowSbi {
                     .copy_from_slice(&th_stds[neg * d..(neg + 1) * d]);
             }
             let mut logits = vec![0.0; 2 * n];
-            self.ratio_net
-                .forward_batch(&rat_in, 2 * n, &mut logits, &mut rat_ws);
+            res_mlp_forward_batch_fast(&self.ratio_net, &rat_in, 2 * n, &mut logits, &mut rat_ws);
             for i in 0..n {
                 let p_pos = sigmoid(logits[2 * i]);
                 let p_neg = sigmoid(logits[2 * i + 1]);
@@ -1773,7 +2365,8 @@ impl TailFlowSbi {
                     None
                 };
 
-                self.encoder.forward_batch_cached(
+                res_mlp_forward_batch_fast(
+                    &self.encoder,
                     &y_batch[..b_len * dy],
                     b_len,
                     &mut summaries[..b_len * sd],
@@ -1791,7 +2384,8 @@ impl TailFlowSbi {
                     &mut rng,
                 );
 
-                self.encoder.backward_batch_accum(
+                res_mlp_backward_batch_fast(
+                    &self.encoder,
                     &y_batch[..b_len * dy],
                     &bufs.d_summaries[..b_len * sd],
                     b_len,
@@ -2118,6 +2712,7 @@ impl TailFlowSbi {
     ///
     /// # Errors
     /// Returns [`SbiError`] if batches are empty or dimensions mismatch.
+    #[allow(clippy::too_many_lines)]
     pub fn fit_multifidelity(
         &mut self,
         ys_low_only: &[Vec<f64>],
@@ -2140,17 +2735,94 @@ impl TailFlowSbi {
                     .to_owned(),
             });
         }
+        let dy = self.config.data_dim;
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        for (ys, name) in [
+            (ys_low_only, "ys_low_only"),
+            (ys_coupled_high, "ys_coupled_high"),
+            (ys_coupled_low, "ys_coupled_low"),
+        ] {
+            for row in ys {
+                if row.len() != dy {
+                    return Err(SbiError::DimensionMismatch {
+                        expected: dy,
+                        actual: row.len(),
+                    });
+                }
+            }
+            let _ = name;
+        }
+        for thetas in [thetas_low_only, thetas_coupled] {
+            for row in thetas {
+                if row.len() != d {
+                    return Err(SbiError::DimensionMismatch {
+                        expected: d,
+                        actual: row.len(),
+                    });
+                }
+            }
+        }
+
         self.fit_standardizers(ys_coupled_high, thetas_coupled);
 
+        let pack_y = |ys: &[Vec<f64>]| -> Vec<f64> {
+            let mut out = Vec::with_capacity(ys.len() * dy);
+            for row in ys {
+                for j in 0..dy {
+                    out.push((row[j] - self.mu_y[j]) / self.sd_y[j]);
+                }
+            }
+            out
+        };
+        let pack_th = |ths: &[Vec<f64>]| -> Vec<f64> {
+            let mut out = Vec::with_capacity(ths.len() * d);
+            for row in ths {
+                for j in 0..d {
+                    out.push((row[j] - self.mu_th[j]) / self.sd_th[j]);
+                }
+            }
+            out
+        };
+        let y_l_stds = pack_y(ys_low_only);
+        let th_l_stds = pack_th(thetas_low_only);
+        let y_ch_stds = pack_y(ys_coupled_high);
+        let y_cl_stds = pack_y(ys_coupled_low);
+        let th_c_stds = pack_th(thetas_coupled);
+
         let mut rng = Substream::new(self.config.seed, PhaseDomain::Pilot, 3, 0);
-        let (initial_flow_loss, _) = self.eval_losses(ys_coupled_high, thetas_coupled, &mut rng);
+        let (initial_flow_loss, _) = self.eval_losses_std(&y_ch_stds, &th_c_stds, n_c, &mut rng);
 
         let n_params = self.total_params();
         let mut adam = AdamState::new(n_params);
+        if n_params == 0 {
+            let mut params = self.flatten_params();
+            adam.update(
+                &mut params,
+                &[],
+                mf_config.learning_rate,
+                mf_config.weight_decay,
+                5.0,
+            );
+            self.load_params(&params);
+        }
         let mut low_order: Vec<usize> = (0..n_l).collect();
         let mut cpl_order: Vec<usize> = (0..n_c).collect();
         let bs_l = mf_config.low_batch_size.clamp(1, n_l);
         let bs_c = mf_config.coupled_batch_size.clamp(1, n_c);
+        let max_bs = bs_l.max(bs_c);
+
+        let mut enc_grads = ResMlpGrads::zeros_like(&self.encoder);
+        let mut vel_grads = ResMlpGrads::zeros_like(&self.velocity_net);
+        let mut rat_grads = ResMlpGrads::zeros_like(&self.ratio_net);
+        let mut mf_ws = MfBatchScratch::new(max_bs, dy, d, sd);
+
+        let mut y_batch = vec![0.0; max_bs * dy];
+        let mut y_cl_batch = vec![0.0; bs_c * dy];
+        let mut th_batch = vec![0.0; max_bs * d];
+        let mut th_neg_batch = vec![0.0; max_bs * d];
+        let mut x0_batch = vec![0.0; max_bs * d];
+        let mut t_batch = vec![0.0; max_bs];
 
         for ep in 0..mf_config.epochs {
             shuffle_indices(&mut low_order, &mut rng);
@@ -2159,59 +2831,102 @@ impl TailFlowSbi {
             let lr = mf_config.learning_rate * (0.1 + 0.9 * 0.5 * (1.0 + (PI * prog).cos()));
 
             let n_steps = (n_l / bs_l).max(1);
+            let inv_l = 1.0 / (bs_l as f64);
+            let inv_c = 1.0 / (bs_c as f64);
             for step in 0..n_steps {
+                enc_grads.zero();
+                vel_grads.zero();
+                rat_grads.zero();
+
+                // 1. Batched low-only gradient: +mean(g_L)
                 let l_start = (step * bs_l) % n_l;
-                let mut grads_l = Vec::with_capacity(bs_l);
                 for k in 0..bs_l {
                     let idx = low_order[(l_start + k) % n_l];
                     let neg_idx = low_order[(l_start + k + 1) % n_l];
-                    let (g, _, _) = self.single_pair_gradient(
-                        &ys_low_only[idx],
-                        &thetas_low_only[idx],
-                        &thetas_low_only[neg_idx],
-                        None,
-                        &mut rng,
-                    );
-                    grads_l.push(g);
+                    y_batch[k * dy..(k + 1) * dy]
+                        .copy_from_slice(&y_l_stds[idx * dy..(idx + 1) * dy]);
+                    th_batch[k * d..(k + 1) * d]
+                        .copy_from_slice(&th_l_stds[idx * d..(idx + 1) * d]);
+                    th_neg_batch[k * d..(k + 1) * d]
+                        .copy_from_slice(&th_l_stds[neg_idx * d..(neg_idx + 1) * d]);
+                    self.sample_base(&mut rng, &mut x0_batch[k * d..(k + 1) * d]);
+                    t_batch[k] = rng.uniform_f64();
                 }
+                self.accumulate_mf_batch_grad(
+                    &y_batch[..bs_l * dy],
+                    &th_batch[..bs_l * d],
+                    &th_neg_batch[..bs_l * d],
+                    &x0_batch[..bs_l * d],
+                    &t_batch[..bs_l],
+                    bs_l,
+                    inv_l,
+                    &mut mf_ws,
+                    &mut enc_grads,
+                    &mut vel_grads,
+                    &mut rat_grads,
+                );
 
+                // 2. Coupled high/low control-variate gradient: +mean(g_H) - mean(g_L_coupled)
+                //    with exact common-random-number (x0, t) coupling!
                 let c_start = (step * bs_c) % n_c;
-                let mut grads_ch = Vec::with_capacity(bs_c);
-                let mut grads_cl = Vec::with_capacity(bs_c);
                 for k in 0..bs_c {
                     let idx = cpl_order[(c_start + k) % n_c];
                     let neg_idx = cpl_order[(c_start + k + 1) % n_c];
-                    // Share identical Substream state between high & low for exact common-random-number coupling!
-                    let mut rng_h = rng.clone();
-                    let mut rng_l = rng.clone();
-                    let (gh, _, _) = self.single_pair_gradient(
-                        &ys_coupled_high[idx],
-                        &thetas_coupled[idx],
-                        &thetas_coupled[neg_idx],
-                        None,
-                        &mut rng_h,
-                    );
-                    let (gl, _, _) = self.single_pair_gradient(
-                        &ys_coupled_low[idx],
-                        &thetas_coupled[idx],
-                        &thetas_coupled[neg_idx],
-                        None,
-                        &mut rng_l,
-                    );
-                    rng = rng_h;
-                    grads_ch.push(gh);
-                    grads_cl.push(gl);
+                    y_batch[k * dy..(k + 1) * dy]
+                        .copy_from_slice(&y_ch_stds[idx * dy..(idx + 1) * dy]);
+                    y_cl_batch[k * dy..(k + 1) * dy]
+                        .copy_from_slice(&y_cl_stds[idx * dy..(idx + 1) * dy]);
+                    th_batch[k * d..(k + 1) * d]
+                        .copy_from_slice(&th_c_stds[idx * d..(idx + 1) * d]);
+                    th_neg_batch[k * d..(k + 1) * d]
+                        .copy_from_slice(&th_c_stds[neg_idx * d..(neg_idx + 1) * d]);
+                    self.sample_base(&mut rng, &mut x0_batch[k * d..(k + 1) * d]);
+                    t_batch[k] = rng.uniform_f64();
                 }
+                self.accumulate_mf_batch_grad(
+                    &y_batch[..bs_c * dy],
+                    &th_batch[..bs_c * d],
+                    &th_neg_batch[..bs_c * d],
+                    &x0_batch[..bs_c * d],
+                    &t_batch[..bs_c],
+                    bs_c,
+                    inv_c,
+                    &mut mf_ws,
+                    &mut enc_grads,
+                    &mut vel_grads,
+                    &mut rat_grads,
+                );
+                self.accumulate_mf_batch_grad(
+                    &y_cl_batch[..bs_c * dy],
+                    &th_batch[..bs_c * d],
+                    &th_neg_batch[..bs_c * d],
+                    &x0_batch[..bs_c * d],
+                    &t_batch[..bs_c],
+                    bs_c,
+                    -inv_c,
+                    &mut mf_ws,
+                    &mut enc_grads,
+                    &mut vel_grads,
+                    &mut rat_grads,
+                );
 
-                let est = compute_coupled_gradient(&grads_l, &grads_ch, &grads_cl)?;
-                let mut params = self.flatten_params();
-                adam.update(&mut params, &est.gradient, lr, mf_config.weight_decay, 5.0);
-                self.load_params(&params);
+                // 3. Zero-allocation in-place AdamW update.
+                let grad_sq =
+                    enc_grads.grad_sq_norm() + vel_grads.grad_sq_norm() + rat_grads.grad_sq_norm();
+                if let Some(step_cfg) = adam.begin_step(grad_sq, lr, mf_config.weight_decay, 5.0) {
+                    let mut offset = 0;
+                    self.encoder
+                        .adam_step(&enc_grads, &mut adam, &mut offset, step_cfg);
+                    self.velocity_net
+                        .adam_step(&vel_grads, &mut adam, &mut offset, step_cfg);
+                    self.ratio_net
+                        .adam_step(&rat_grads, &mut adam, &mut offset, step_cfg);
+                }
             }
         }
 
         let (final_flow_loss, final_ratio_loss) =
-            self.eval_losses(ys_coupled_high, thetas_coupled, &mut rng);
+            self.eval_losses_std(&y_ch_stds, &th_c_stds, n_c, &mut rng);
         self.update_reference_summaries(ys_coupled_high);
 
         Ok(TailFlowTrainingSummary {
@@ -2222,17 +2937,228 @@ impl TailFlowSbi {
         })
     }
 
-    fn eval_losses(&self, ys: &[Vec<f64>], thetas: &[Vec<f64>], rng: &mut Substream) -> (f64, f64) {
-        let n = ys.len();
-        let mut fl = 0.0;
-        let mut rl = 0.0;
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn accumulate_mf_batch_grad(
+        &self,
+        y_batch: &[f64],
+        th_batch: &[f64],
+        th_neg_batch: &[f64],
+        x0_batch: &[f64],
+        t_batch: &[f64],
+        b_len: usize,
+        weight_scale: f64,
+        ws: &mut MfBatchScratch,
+        enc_grads: &mut ResMlpGrads,
+        vel_grads: &mut ResMlpGrads,
+        rat_grads: &mut ResMlpGrads,
+    ) {
+        let dy = self.config.data_dim;
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        let vel_in_dim = d + 3 + sd;
+        let rat_in_dim = sd + d;
+        let inv_d = 1.0 / (d as f64);
+
+        res_mlp_forward_batch_fast(
+            &self.encoder,
+            y_batch,
+            b_len,
+            &mut ws.summaries[..b_len * sd],
+            &mut ws.enc_ws,
+        );
+        ws.d_summaries[..b_len * sd].fill(0.0);
+
+        for i in 0..b_len {
+            let t = t_batch[i];
+            let (st, ct) = (PI * t).sin_cos();
+            let row = &mut ws.vel_in[i * vel_in_dim..(i + 1) * vel_in_dim];
+            for j in 0..d {
+                let x0j = x0_batch[i * d + j];
+                let x1j = th_batch[i * d + j];
+                row[j] = (1.0 - t) * x0j + t * x1j;
+                ws.ut[i * d + j] = x1j - x0j;
+            }
+            row[d] = st;
+            row[d + 1] = ct;
+            row[d + 2] = t;
+            row[d + 3..].copy_from_slice(&ws.summaries[i * sd..(i + 1) * sd]);
+        }
+
+        res_mlp_forward_batch_fast(
+            &self.velocity_net,
+            &ws.vel_in[..b_len * vel_in_dim],
+            b_len,
+            &mut ws.v_pred[..b_len * d],
+            &mut ws.vel_ws,
+        );
+        let dv_scale = 2.0 * inv_d * weight_scale;
+        for k in 0..(b_len * d) {
+            ws.dv[k] = (ws.v_pred[k] - ws.ut[k]) * dv_scale;
+        }
+        res_mlp_backward_batch_fast(
+            &self.velocity_net,
+            &ws.vel_in[..b_len * vel_in_dim],
+            &ws.dv[..b_len * d],
+            b_len,
+            &mut ws.vel_ws,
+            vel_grads,
+            &mut ws.d_vel_in[..b_len * vel_in_dim],
+        );
+        for i in 0..b_len {
+            let d_sum = &ws.d_vel_in[i * vel_in_dim + d + 3..(i + 1) * vel_in_dim];
+            let dst = &mut ws.d_summaries[i * sd..(i + 1) * sd];
+            for j in 0..sd {
+                dst[j] += d_sum[j];
+            }
+        }
+
+        let rw = self.config.ratio_loss_weight;
+        if rw > 0.0 {
+            let n2 = 2 * b_len;
+            for i in 0..b_len {
+                let sum_i = &ws.summaries[i * sd..(i + 1) * sd];
+                let off_p = 2 * i * rat_in_dim;
+                ws.rat_in[off_p..off_p + sd].copy_from_slice(sum_i);
+                ws.rat_in[off_p + sd..off_p + rat_in_dim]
+                    .copy_from_slice(&th_batch[i * d..(i + 1) * d]);
+                let off_n = (2 * i + 1) * rat_in_dim;
+                ws.rat_in[off_n..off_n + sd].copy_from_slice(sum_i);
+                ws.rat_in[off_n + sd..off_n + rat_in_dim]
+                    .copy_from_slice(&th_neg_batch[i * d..(i + 1) * d]);
+            }
+            res_mlp_forward_batch_fast(
+                &self.ratio_net,
+                &ws.rat_in[..n2 * rat_in_dim],
+                n2,
+                &mut ws.logits[..n2],
+                &mut ws.rat_ws,
+            );
+            let rw_scale = rw * weight_scale;
+            for i in 0..b_len {
+                let p_pos = sigmoid(ws.logits[2 * i]);
+                let p_neg = sigmoid(ws.logits[2 * i + 1]);
+                ws.d_logits[2 * i] = rw_scale * (p_pos - 1.0);
+                ws.d_logits[2 * i + 1] = rw_scale * p_neg;
+            }
+            res_mlp_backward_batch_fast(
+                &self.ratio_net,
+                &ws.rat_in[..n2 * rat_in_dim],
+                &ws.d_logits[..n2],
+                n2,
+                &mut ws.rat_ws,
+                rat_grads,
+                &mut ws.d_rat_in[..n2 * rat_in_dim],
+            );
+            for i in 0..b_len {
+                let dst = &mut ws.d_summaries[i * sd..(i + 1) * sd];
+                let off_p = 2 * i * rat_in_dim;
+                let off_n = (2 * i + 1) * rat_in_dim;
+                for j in 0..sd {
+                    dst[j] += ws.d_rat_in[off_p + j] + ws.d_rat_in[off_n + j];
+                }
+            }
+        }
+
+        res_mlp_backward_batch_fast(
+            &self.encoder,
+            y_batch,
+            &ws.d_summaries[..b_len * sd],
+            b_len,
+            &mut ws.enc_ws,
+            enc_grads,
+            &mut ws.d_y[..b_len * dy],
+        );
+    }
+
+    /// Forward-only batched evaluation matching `single_pair_gradient` scalar losses (no backward pass).
+    fn eval_losses_std(
+        &self,
+        y_stds: &[f64],
+        th_stds: &[f64],
+        n: usize,
+        rng: &mut Substream,
+    ) -> (f64, f64) {
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        let vel_in_dim = d + 3 + sd;
+        let rat_in_dim = sd + d;
+        let inv_d = 1.0 / (d as f64);
+
+        let mut enc_ws = ResMlpBatchWorkspace::new();
+        let mut vel_ws = ResMlpBatchWorkspace::new();
+        let mut rat_ws = ResMlpBatchWorkspace::new();
+
+        let mut summaries = vec![0.0; n * sd];
+        res_mlp_forward_batch_fast(&self.encoder, y_stds, n, &mut summaries, &mut enc_ws);
+
+        let mut x0 = vec![0.0; d];
+        let mut vel_in = vec![0.0; n * vel_in_dim];
+        let mut ut = vec![0.0; n * d];
         for i in 0..n {
-            let neg = (i + 1) % n;
-            let (_, f, r) = self.single_pair_gradient(&ys[i], &thetas[i], &thetas[neg], None, rng);
-            fl += f;
-            rl += r;
+            self.sample_base(rng, &mut x0);
+            let t = rng.uniform_f64();
+            let (st, ct) = (PI * t).sin_cos();
+            let row = &mut vel_in[i * vel_in_dim..(i + 1) * vel_in_dim];
+            for j in 0..d {
+                let x1j = th_stds[i * d + j];
+                row[j] = (1.0 - t) * x0[j] + t * x1j;
+                ut[i * d + j] = x1j - x0[j];
+            }
+            row[d] = st;
+            row[d + 1] = ct;
+            row[d + 2] = t;
+            row[d + 3..].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+        }
+        let mut v_pred = vec![0.0; n * d];
+        res_mlp_forward_batch_fast(&self.velocity_net, &vel_in, n, &mut v_pred, &mut vel_ws);
+        let mut fl = 0.0;
+        for k in 0..(n * d) {
+            let err = v_pred[k] - ut[k];
+            fl += err * err * inv_d;
+        }
+
+        let mut rl = 0.0;
+        if self.config.ratio_loss_weight > 0.0 && n > 0 {
+            let mut rat_in = vec![0.0; 2 * n * rat_in_dim];
+            for i in 0..n {
+                let neg = (i + 1) % n;
+                let off_p = 2 * i * rat_in_dim;
+                rat_in[off_p..off_p + sd].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+                rat_in[off_p + sd..off_p + rat_in_dim]
+                    .copy_from_slice(&th_stds[i * d..(i + 1) * d]);
+                let off_n = (2 * i + 1) * rat_in_dim;
+                rat_in[off_n..off_n + sd].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+                rat_in[off_n + sd..off_n + rat_in_dim]
+                    .copy_from_slice(&th_stds[neg * d..(neg + 1) * d]);
+            }
+            let mut logits = vec![0.0; 2 * n];
+            res_mlp_forward_batch_fast(&self.ratio_net, &rat_in, 2 * n, &mut logits, &mut rat_ws);
+            for i in 0..n {
+                let p_pos = sigmoid(logits[2 * i]);
+                let p_neg = sigmoid(logits[2 * i + 1]);
+                rl -= p_pos.max(1e-12).ln() + (1.0 - p_neg).max(1e-12).ln();
+            }
         }
         (fl / (n as f64), rl / (n as f64))
+    }
+
+    #[cfg(test)]
+    fn eval_losses(&self, ys: &[Vec<f64>], thetas: &[Vec<f64>], rng: &mut Substream) -> (f64, f64) {
+        let dy = self.config.data_dim;
+        let d = self.config.param_dim;
+        let mut y_stds = Vec::with_capacity(ys.len() * dy);
+        let mut th_stds = Vec::with_capacity(thetas.len() * d);
+        for row in ys {
+            for j in 0..dy {
+                y_stds.push((row[j] - self.mu_y[j]) / self.sd_y[j]);
+            }
+        }
+        for row in thetas {
+            for j in 0..d {
+                th_stds.push((row[j] - self.mu_th[j]) / self.sd_th[j]);
+            }
+        }
+        self.eval_losses_std(&y_stds, &th_stds, ys.len(), rng)
     }
 
     #[allow(clippy::type_complexity)]
@@ -2782,6 +3708,48 @@ impl TailFlowSbi {
     }
 }
 
+struct MfBatchScratch {
+    enc_ws: ResMlpBatchWorkspace,
+    vel_ws: ResMlpBatchWorkspace,
+    rat_ws: ResMlpBatchWorkspace,
+    summaries: Vec<f64>,
+    d_summaries: Vec<f64>,
+    vel_in: Vec<f64>,
+    ut: Vec<f64>,
+    v_pred: Vec<f64>,
+    dv: Vec<f64>,
+    d_vel_in: Vec<f64>,
+    rat_in: Vec<f64>,
+    logits: Vec<f64>,
+    d_logits: Vec<f64>,
+    d_rat_in: Vec<f64>,
+    d_y: Vec<f64>,
+}
+
+impl MfBatchScratch {
+    fn new(max_bs: usize, dy: usize, d: usize, sd: usize) -> Self {
+        let vel_in_dim = d + 3 + sd;
+        let rat_in_dim = sd + d;
+        Self {
+            enc_ws: ResMlpBatchWorkspace::new(),
+            vel_ws: ResMlpBatchWorkspace::new(),
+            rat_ws: ResMlpBatchWorkspace::new(),
+            summaries: vec![0.0; max_bs * sd],
+            d_summaries: vec![0.0; max_bs * sd],
+            vel_in: vec![0.0; max_bs * vel_in_dim],
+            ut: vec![0.0; max_bs * d],
+            v_pred: vec![0.0; max_bs * d],
+            dv: vec![0.0; max_bs * d],
+            d_vel_in: vec![0.0; max_bs * vel_in_dim],
+            rat_in: vec![0.0; 2 * max_bs * rat_in_dim],
+            logits: vec![0.0; 2 * max_bs],
+            d_logits: vec![0.0; 2 * max_bs],
+            d_rat_in: vec![0.0; 2 * max_bs * rat_in_dim],
+            d_y: vec![0.0; max_bs * dy],
+        }
+    }
+}
+
 struct TailFlowBatchBuffers {
     vel_grads: ResMlpGrads,
     rat_grads: ResMlpGrads,
@@ -2794,10 +3762,18 @@ struct TailFlowBatchBuffers {
     v_pred: Vec<f64>,
     dv: Vec<f64>,
     d_vel_in: Vec<f64>,
-    rat_in: Vec<f64>,
+    rat_ws_w: Vec<f64>,
+    rat_wx_w: Vec<f64>,
+    rat_zs: Vec<f64>,
+    rat_zx: Vec<f64>,
+    rat_s0: Vec<f64>,
+    rat_s1: Vec<f64>,
+    rat_row_sum: Vec<f64>,
+    rat_col_sum: Vec<f64>,
+    rat_gw0_s: Vec<f64>,
+    rat_gw0_x: Vec<f64>,
     logits: Vec<f64>,
     d_logits: Vec<f64>,
-    d_rat_in: Vec<f64>,
     d_summaries: Vec<f64>,
     ot_cost: Vec<f64>,
     ot_assign: Vec<usize>,
@@ -2806,8 +3782,8 @@ struct TailFlowBatchBuffers {
 impl TailFlowBatchBuffers {
     fn new(vel_net: &ResMlp, rat_net: &ResMlp, bs: usize, d: usize, sd: usize) -> Self {
         let vel_in_dim = d + 3 + sd;
-        let rat_in_dim = sd + d;
         let max_pairs = bs * bs;
+        let h = rat_net.hidden_dim;
         Self {
             vel_grads: ResMlpGrads::zeros_like(vel_net),
             rat_grads: ResMlpGrads::zeros_like(rat_net),
@@ -2820,10 +3796,18 @@ impl TailFlowBatchBuffers {
             v_pred: vec![0.0; bs * d],
             dv: vec![0.0; bs * d],
             d_vel_in: vec![0.0; bs * vel_in_dim],
-            rat_in: vec![0.0; max_pairs * rat_in_dim],
+            rat_ws_w: vec![0.0; h * sd],
+            rat_wx_w: vec![0.0; h * d],
+            rat_zs: vec![0.0; bs * h],
+            rat_zx: vec![0.0; bs * h],
+            rat_s0: vec![0.0; max_pairs * h],
+            rat_s1: vec![0.0; max_pairs * h],
+            rat_row_sum: vec![0.0; bs * h],
+            rat_col_sum: vec![0.0; bs * h],
+            rat_gw0_s: vec![0.0; h * sd],
+            rat_gw0_x: vec![0.0; h * d],
             logits: vec![0.0; max_pairs],
             d_logits: vec![0.0; max_pairs],
-            d_rat_in: vec![0.0; max_pairs * rat_in_dim],
             d_summaries: vec![0.0; bs * sd],
             ot_cost: vec![0.0; max_pairs],
             ot_assign: vec![0; bs],
@@ -2839,12 +3823,29 @@ impl TailFlowBatchBuffers {
         self.vel_grads.grad_sq_norm() + self.rat_grads.grad_sq_norm()
     }
 
-    fn ensure_ratio_pairs(&mut self, n_pairs: usize, rat_in_dim: usize) {
+    fn ensure_ratio_pairs(&mut self, n_pairs: usize, b_len: usize, h: usize, sd: usize, d: usize) {
         if self.logits.len() < n_pairs {
-            self.rat_in.resize(n_pairs * rat_in_dim, 0.0);
             self.logits.resize(n_pairs, 0.0);
             self.d_logits.resize(n_pairs, 0.0);
-            self.d_rat_in.resize(n_pairs * rat_in_dim, 0.0);
+        }
+        let n_act = n_pairs * h;
+        if self.rat_s0.len() < n_act {
+            self.rat_s0.resize(n_act, 0.0);
+            self.rat_s1.resize(n_act, 0.0);
+        }
+        if self.rat_zs.len() < b_len * h {
+            self.rat_zs.resize(b_len * h, 0.0);
+            self.rat_zx.resize(b_len * h, 0.0);
+            self.rat_row_sum.resize(b_len * h, 0.0);
+            self.rat_col_sum.resize(b_len * h, 0.0);
+        }
+        if self.rat_ws_w.len() < h * sd {
+            self.rat_ws_w.resize(h * sd, 0.0);
+            self.rat_gw0_s.resize(h * sd, 0.0);
+        }
+        if self.rat_wx_w.len() < h * d {
+            self.rat_wx_w.resize(h * d, 0.0);
+            self.rat_gw0_x.resize(h * d, 0.0);
         }
     }
 }
@@ -3117,4 +4118,313 @@ fn l2_dist(a: &[f64], b: &[f64]) -> f64 {
         .map(|(&x, &y)| (x - y) * (x - y))
         .sum::<f64>()
         .sqrt()
+}
+
+#[cfg(test)]
+mod fast_runtime_tests {
+    use super::*;
+
+    fn assert_slice_close(a: &[f64], b: &[f64], tol: f64, label: &str) {
+        assert_eq!(a.len(), b.len(), "{label}: len mismatch");
+        for (i, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+            let err = (x - y).abs();
+            assert!(
+                err <= tol,
+                "{label}[{i}]: {x} vs {y} (err={err:e} > tol={tol:e})"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn factorized_ratio_layer_matches_direct_concat_across_batch_sizes_and_rw() {
+        for &rw in &[0.0, 0.5] {
+            for &bs in &[1_usize, 2, 7, 32] {
+                let d = 3;
+                let sd = 8;
+                let dy = 4;
+                let cfg = TailFlowConfig {
+                    data_dim: dy,
+                    param_dim: d,
+                    summary_dim: sd,
+                    hidden_dim: 16,
+                    batch_size: bs,
+                    ratio_loss_weight: rw,
+                    score_loss_weight: 0.0,
+                    seed: 42 + bs as u64,
+                    ..TailFlowConfig::default()
+                };
+                let model = TailFlowSbi::new(cfg).unwrap();
+                let mut rng = Substream::new(100 + bs as u64, PhaseDomain::Pilot, 0, 0);
+                let summaries: Vec<f64> = (0..bs * sd).map(|_| rng.normal_f64()).collect();
+                let x1_batch: Vec<f64> = (0..bs * d).map(|_| rng.normal_f64()).collect();
+                let cond: Vec<f64> = (0..bs * dy).map(|_| rng.normal_f64()).collect();
+
+                let mut bufs_fast =
+                    TailFlowBatchBuffers::new(&model.velocity_net, &model.ratio_net, bs, d, sd);
+                let mut rng_fast = rng.clone();
+                model.train_flow_and_ratio_batch(
+                    &summaries,
+                    &x1_batch,
+                    &cond,
+                    dy,
+                    None,
+                    bs,
+                    &mut bufs_fast,
+                    &mut rng_fast,
+                );
+
+                // Direct unfactorized reference using explicit `[s_i; x_j]` concatenation.
+                let mut ref_rat_grads = ResMlpGrads::zeros_like(&model.ratio_net);
+                let mut ref_d_summaries = vec![0.0; bs * sd];
+                // Compute flow part identically to compare total d_summaries + ratio grads
+                let mut rng_ref = rng.clone();
+                let mut x0 = vec![0.0; bs * d];
+                for i in 0..bs {
+                    model.sample_base(&mut rng_ref, &mut x0[i * d..(i + 1) * d]);
+                }
+                let mut ot_cost = vec![0.0; bs * bs];
+                let mut ot_assign = vec![0_usize; bs];
+                conditional_minibatch_ot_pairing(
+                    &x0,
+                    &x1_batch,
+                    &cond,
+                    bs,
+                    d,
+                    dy,
+                    &mut ot_cost,
+                    &mut ot_assign,
+                );
+                let vel_in_dim = d + 3 + sd;
+                let mut vel_in = vec![0.0; bs * vel_in_dim];
+                let mut ut = vec![0.0; bs * d];
+                for i in 0..bs {
+                    let t = sigmoid(rng_ref.normal_f64()).clamp(1e-4, 1.0 - 1e-4);
+                    let x0_i = &x0[ot_assign[i] * d..(ot_assign[i] + 1) * d];
+                    let x1_i = &x1_batch[i * d..(i + 1) * d];
+                    let (st, ct) = (PI * t).sin_cos();
+                    let row = &mut vel_in[i * vel_in_dim..(i + 1) * vel_in_dim];
+                    for j in 0..d {
+                        row[j] = (1.0 - t) * x0_i[j] + t * x1_i[j];
+                        ut[i * d + j] = x1_i[j] - x0_i[j];
+                    }
+                    row[d] = st;
+                    row[d + 1] = ct;
+                    row[d + 2] = t;
+                    row[d + 3..].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+                }
+                let mut vel_ws = ResMlpBatchWorkspace::new();
+                let mut v_pred = vec![0.0; bs * d];
+                model
+                    .velocity_net
+                    .forward_batch_cached(&vel_in, bs, &mut v_pred, &mut vel_ws);
+                let inv_b = 1.0 / (bs as f64);
+                let inv_d = 1.0 / (d as f64);
+                let dv: Vec<f64> = v_pred
+                    .iter()
+                    .zip(&ut)
+                    .map(|(&vp, &u)| 2.0 * (vp - u) * inv_d * inv_b)
+                    .collect();
+                let mut ref_vel_grads = ResMlpGrads::zeros_like(&model.velocity_net);
+                let mut d_vel_in = vec![0.0; bs * vel_in_dim];
+                model.velocity_net.backward_batch_accum(
+                    &vel_in,
+                    &dv,
+                    bs,
+                    &mut vel_ws,
+                    &mut ref_vel_grads,
+                    &mut d_vel_in,
+                );
+                for i in 0..bs {
+                    for j in 0..sd {
+                        ref_d_summaries[i * sd + j] += d_vel_in[i * vel_in_dim + d + 3 + j];
+                    }
+                }
+
+                if rw > 0.0 && bs >= 2 {
+                    let rat_in_dim = sd + d;
+                    let n_pairs = bs * bs;
+                    let mut rat_in = vec![0.0; n_pairs * rat_in_dim];
+                    for i in 0..bs {
+                        for j in 0..bs {
+                            let off = (i * bs + j) * rat_in_dim;
+                            rat_in[off..off + sd].copy_from_slice(&summaries[i * sd..(i + 1) * sd]);
+                            rat_in[off + sd..off + rat_in_dim]
+                                .copy_from_slice(&x1_batch[j * d..(j + 1) * d]);
+                        }
+                    }
+                    let mut rat_ws = ResMlpBatchWorkspace::new();
+                    let mut logits = vec![0.0; n_pairs];
+                    model.ratio_net.forward_batch_cached(
+                        &rat_in,
+                        n_pairs,
+                        &mut logits,
+                        &mut rat_ws,
+                    );
+                    let inv_neg = 1.0 / ((bs - 1) as f64);
+                    let scale = rw * inv_b;
+                    let mut d_logits = vec![0.0; n_pairs];
+                    for i in 0..bs {
+                        let row = &logits[i * bs..(i + 1) * bs];
+                        let lse = log_sum_exp(row);
+                        for j in 0..bs {
+                            let p_soft = (row[j] - lse).exp();
+                            let p_sig = sigmoid(row[j]);
+                            d_logits[i * bs + j] = if j == i {
+                                scale * (0.7 * (p_soft - 1.0) + 0.3 * (p_sig - 1.0))
+                            } else {
+                                scale * (0.7 * p_soft + 0.3 * p_sig * inv_neg)
+                            };
+                        }
+                    }
+                    let mut d_rat_in = vec![0.0; n_pairs * rat_in_dim];
+                    model.ratio_net.backward_batch_accum(
+                        &rat_in,
+                        &d_logits,
+                        n_pairs,
+                        &mut rat_ws,
+                        &mut ref_rat_grads,
+                        &mut d_rat_in,
+                    );
+                    for i in 0..bs {
+                        for j in 0..bs {
+                            let off = (i * bs + j) * rat_in_dim;
+                            for k in 0..sd {
+                                ref_d_summaries[i * sd + k] += d_rat_in[off + k];
+                            }
+                        }
+                    }
+                }
+
+                let mut fast_flat = Vec::new();
+                bufs_fast.vel_grads.append_to(&mut fast_flat);
+                bufs_fast.rat_grads.append_to(&mut fast_flat);
+                let mut ref_flat = Vec::new();
+                ref_vel_grads.append_to(&mut ref_flat);
+                ref_rat_grads.append_to(&mut ref_flat);
+                assert_slice_close(&fast_flat, &ref_flat, 1e-12, "factorized_ratio_grads");
+                assert_slice_close(
+                    &bufs_fast.d_summaries[..bs * sd],
+                    &ref_d_summaries,
+                    1e-12,
+                    "factorized_d_summaries",
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multifidelity_batched_grad_and_forward_only_eval_losses_match_single_pair_reference() {
+        for &rw in &[0.0, 0.5] {
+            let dy = 4;
+            let d = 3;
+            let sd = 8;
+            let cfg = TailFlowConfig {
+                data_dim: dy,
+                param_dim: d,
+                summary_dim: sd,
+                hidden_dim: 16,
+                ratio_loss_weight: rw,
+                score_loss_weight: 0.0,
+                seed: 77,
+                ..TailFlowConfig::default()
+            };
+            let mut model = TailFlowSbi::new(cfg).unwrap();
+            let mut rng = Substream::new(99, PhaseDomain::Pilot, 0, 0);
+            let n = 7;
+            let ys: Vec<Vec<f64>> = (0..n)
+                .map(|_| (0..dy).map(|_| rng.normal_f64()).collect())
+                .collect();
+            let thetas: Vec<Vec<f64>> = (0..n)
+                .map(|_| (0..d).map(|_| rng.normal_f64()).collect())
+                .collect();
+            model.fit_standardizers(&ys, &thetas);
+
+            // 1. Verify forward-only `eval_losses` matches `single_pair_gradient` scalar losses
+            let mut rng_eval_fast = Substream::new(55, PhaseDomain::Pilot, 1, 0);
+            let mut rng_eval_ref = rng_eval_fast.clone();
+            let (fl_fast, rl_fast) = model.eval_losses(&ys, &thetas, &mut rng_eval_fast);
+            let mut fl_ref = 0.0;
+            let mut rl_ref = 0.0;
+            for i in 0..n {
+                let neg = (i + 1) % n;
+                let (_, f, r) = model.single_pair_gradient(
+                    &ys[i],
+                    &thetas[i],
+                    &thetas[neg],
+                    None,
+                    &mut rng_eval_ref,
+                );
+                fl_ref += f;
+                rl_ref += r;
+            }
+            fl_ref /= n as f64;
+            rl_ref /= n as f64;
+            assert!(
+                (fl_fast - fl_ref).abs() < 1e-12,
+                "eval_losses flow mismatch (rw={rw}): {fl_fast} vs {fl_ref}"
+            );
+            assert!(
+                (rl_fast - rl_ref).abs() < 1e-12,
+                "eval_losses ratio mismatch (rw={rw}): {rl_fast} vs {rl_ref}"
+            );
+
+            // 2. Verify batched `accumulate_mf_batch_grad` matches mean of `single_pair_gradient`
+            let mut rng_grad_fast = Substream::new(66, PhaseDomain::Pilot, 2, 0);
+            let mut rng_grad_ref = rng_grad_fast.clone();
+
+            let mut y_batch = Vec::with_capacity(n * dy);
+            let mut th_batch = Vec::with_capacity(n * d);
+            let mut th_neg_batch = Vec::with_capacity(n * d);
+            let mut x0_batch = vec![0.0; n * d];
+            let mut t_batch = vec![0.0; n];
+            for i in 0..n {
+                let neg = (i + 1) % n;
+                y_batch.extend_from_slice(&model.standardize_y(&ys[i]));
+                th_batch.extend_from_slice(&model.standardize_theta(&thetas[i]));
+                th_neg_batch.extend_from_slice(&model.standardize_theta(&thetas[neg]));
+                model.sample_base(&mut rng_grad_fast, &mut x0_batch[i * d..(i + 1) * d]);
+                t_batch[i] = rng_grad_fast.uniform_f64();
+            }
+
+            let mut enc_g = ResMlpGrads::zeros_like(&model.encoder);
+            let mut vel_g = ResMlpGrads::zeros_like(&model.velocity_net);
+            let mut rat_g = ResMlpGrads::zeros_like(&model.ratio_net);
+            let mut scratch = MfBatchScratch::new(n, dy, d, sd);
+            model.accumulate_mf_batch_grad(
+                &y_batch,
+                &th_batch,
+                &th_neg_batch,
+                &x0_batch,
+                &t_batch,
+                n,
+                1.0 / (n as f64),
+                &mut scratch,
+                &mut enc_g,
+                &mut vel_g,
+                &mut rat_g,
+            );
+            let mut batched_flat = Vec::with_capacity(model.total_params());
+            enc_g.append_to(&mut batched_flat);
+            vel_g.append_to(&mut batched_flat);
+            rat_g.append_to(&mut batched_flat);
+
+            let mut ref_mean = vec![0.0; model.total_params()];
+            for i in 0..n {
+                let neg = (i + 1) % n;
+                let (g, _, _) = model.single_pair_gradient(
+                    &ys[i],
+                    &thetas[i],
+                    &thetas[neg],
+                    None,
+                    &mut rng_grad_ref,
+                );
+                for (dst, &src) in ref_mean.iter_mut().zip(&g) {
+                    *dst += src / (n as f64);
+                }
+            }
+            assert_slice_close(&batched_flat, &ref_mean, 1e-12, "mf_batched_grad");
+        }
+    }
 }
