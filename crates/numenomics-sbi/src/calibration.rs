@@ -10,10 +10,17 @@
 
 use core::f64::consts::TAU;
 
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::cholesky::llt::solve::solve_in_place;
 use faer::linalg::matmul::matmul;
-use faer::linalg::solvers::Solve;
-use faer::{Accum, Mat, Par, Side};
+use faer::linalg::matmul::triangular::{BlockStructure, matmul as triangular_matmul};
+use faer::{Accum, Mat, MatRef, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::SbiError;
@@ -272,31 +279,160 @@ impl Lc2stTest {
         phi
     }
 
-    /// Fit L2-regularized logistic regression via vectorized `faer` Newton-IRLS + Cholesky.
-    /// When `pair_true_is_pos[i] == true`, `phi_true[i]` has label 1 and `phi_post[i]` has label 0;
-    /// when `false`, their labels are swapped (exact conditional null permutation).
-    fn fit_logistic_irls(&self, pair_true_is_pos: &[bool]) -> Result<Vec<f64>, SbiError> {
+    /// Build the shared iteration-0 IRLS Cholesky factor `L_0` of
+    /// `H_0 = (0.25 / (2n)) Phi^T Phi + diag(reg)` and the paired difference matrix
+    /// `Phi_diff = Phi[0..n] - Phi[n..2n]` ONCE for reuse across all permutations.
+    fn prepare_irls_iter0(&self) -> Result<(Mat<f64>, Mat<f64>), SbiError> {
+        let p = self.feature_dim();
+        let n = self.n_cal;
+        let inv_2n = 1.0 / ((2 * n) as f64);
+        let reg = self.config.l2_reg.max(1e-6);
+
+        let mut phi_diff = Mat::<f64>::zeros(n, p);
+        for c in 0..p {
+            let src = self.phi_all.col_as_slice(c);
+            let dst = phi_diff.col_as_slice_mut(c);
+            for i in 0..n {
+                dst[i] = src[i] - src[n + i];
+            }
+        }
+
+        let mut h0 = Mat::<f64>::zeros(p, p);
+        triangular_matmul(
+            h0.as_mut(),
+            BlockStructure::TriangularLower,
+            Accum::Replace,
+            self.phi_all.transpose(),
+            BlockStructure::Rectangular,
+            self.phi_all.as_ref(),
+            BlockStructure::Rectangular,
+            0.25 * inv_2n,
+            Par::Seq,
+        );
+        for j in 0..p {
+            let pen = if j == 0 { 1e-6 } else { reg };
+            h0[(j, j)] += pen;
+        }
+        let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+            p,
+            Par::Seq,
+            Spec::default(),
+        ));
+        if cholesky_in_place(
+            h0.as_mut(),
+            LltRegularization::default(),
+            Par::Seq,
+            MemStack::new(&mut mem),
+            Spec::default(),
+        )
+        .is_err()
+        {
+            // Rebuild lower triangle with extra diagonal jitter and retry.
+            triangular_matmul(
+                h0.as_mut(),
+                BlockStructure::TriangularLower,
+                Accum::Replace,
+                self.phi_all.transpose(),
+                BlockStructure::Rectangular,
+                self.phi_all.as_ref(),
+                BlockStructure::Rectangular,
+                0.25 * inv_2n,
+                Par::Seq,
+            );
+            for j in 0..p {
+                let pen = if j == 0 { 1e-6 } else { reg };
+                h0[(j, j)] += pen + 1e-3;
+            }
+            cholesky_in_place(
+                h0.as_mut(),
+                LltRegularization::default(),
+                Par::Seq,
+                MemStack::new(&mut mem),
+                Spec::default(),
+            )
+            .map_err(|_| SbiError::NumericalFailure {
+                detail: "LC2ST Newton-IRLS Hessian is not positive definite".to_owned(),
+            })?;
+        }
+        Ok((phi_diff, h0))
+    }
+
+    /// Fit L2-regularized logistic regression via vectorized `faer` (`Par::Seq`) Newton-IRLS
+    /// reusing prefactored iteration-0 Cholesky `l0` and per-worker `scratch`.
+    #[allow(clippy::too_many_lines)]
+    fn fit_logistic_irls_with_l0(
+        &self,
+        pair_true_is_pos: &[bool],
+        phi_diff: &Mat<f64>,
+        l0: &Mat<f64>,
+        scratch: &mut IrlsScratch,
+    ) -> Result<(), SbiError> {
         let p = self.feature_dim();
         let n = self.n_cal;
         let rows = 2 * n;
         let inv_2n = 1.0 / (rows as f64);
         let reg = self.config.l2_reg.max(1e-6);
 
-        let mut w = Mat::<f64>::zeros(p, 1);
-        let mut eta = Mat::<f64>::zeros(rows, 1);
-        let mut diff = Mat::<f64>::zeros(rows, 1);
-        let mut sqrt_wt = vec![0.0; rows];
-        let mut phi_w = Mat::<f64>::zeros(rows, p);
-        let mut grad = Mat::<f64>::zeros(p, 1);
-        let mut hess = Mat::<f64>::zeros(p, p);
+        scratch.w.fill(0.0);
+        if self.config.max_newton_iters == 0 {
+            return Ok(());
+        }
 
-        for _ in 0..self.config.max_newton_iters {
+        // Iteration 0: w = 0 => p_t = p_p = 0.5, Hessian H_0 is permutation-invariant and
+        // already factored into `l0`. Only grad_0 = (-0.5 / 2n) * Phi_diff^T * s changes.
+        let half_inv_2n = 0.5 * inv_2n;
+        for i in 0..n {
+            scratch.s0[(i, 0)] = if pair_true_is_pos[i] {
+                -half_inv_2n
+            } else {
+                half_inv_2n
+            };
+        }
+        matmul(
+            scratch.grad.as_mut(),
+            Accum::Replace,
+            phi_diff.transpose(),
+            scratch.s0.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        let mut grad_sq = 0.0;
+        for j in 0..p {
+            let gj = scratch.grad[(j, 0)];
+            grad_sq += gj * gj;
+        }
+        if grad_sq.sqrt() < 1e-7 {
+            return Ok(());
+        }
+        solve_in_place(
+            l0.as_ref(),
+            scratch.grad.as_mut(),
+            Par::Seq,
+            MemStack::new(&mut []),
+        );
+        let mut step_norm_sq = 0.0;
+        for j in 0..p {
+            let dj = scratch.grad[(j, 0)];
+            if !dj.is_finite() {
+                return Err(SbiError::NumericalFailure {
+                    detail: "non-finite LC2ST Newton step".to_owned(),
+                });
+            }
+            scratch.w[(j, 0)] = -dj;
+            step_norm_sq += dj * dj;
+        }
+        if step_norm_sq.sqrt() < 1e-7 {
+            return Ok(());
+        }
+
+        // Iterations 1..max_newton_iters with SYRK lower-triangular Hessian + explicit Par::Seq.
+        for _ in 1..self.config.max_newton_iters {
             // eta = Phi * w  ([2n, p] * [p, 1])
             matmul(
-                eta.as_mut(),
+                scratch.eta.as_mut(),
                 Accum::Replace,
                 self.phi_all.as_ref(),
-                w.as_ref(),
+                scratch.w.as_ref(),
                 1.0,
                 Par::Seq,
             );
@@ -307,37 +443,42 @@ impl Lc2stTest {
                 } else {
                     (0.0_f64, 1.0_f64)
                 };
-                let p_t = sigmoid(eta[(i, 0)]);
-                diff[(i, 0)] = (p_t - y_true) * inv_2n;
-                sqrt_wt[i] = ((p_t * (1.0 - p_t)).max(1e-8) * inv_2n).sqrt();
+                let p_t = sigmoid(scratch.eta[(i, 0)]);
+                scratch.diff[(i, 0)] = (p_t - y_true) * inv_2n;
+                scratch.sqrt_wt[i] = ((p_t * (1.0 - p_t)).max(1e-8) * inv_2n).sqrt();
 
-                let p_p = sigmoid(eta[(n + i, 0)]);
-                diff[(n + i, 0)] = (p_p - y_post) * inv_2n;
-                sqrt_wt[n + i] = ((p_p * (1.0 - p_p)).max(1e-8) * inv_2n).sqrt();
+                let p_p = sigmoid(scratch.eta[(n + i, 0)]);
+                scratch.diff[(n + i, 0)] = (p_p - y_post) * inv_2n;
+                scratch.sqrt_wt[n + i] = ((p_p * (1.0 - p_p)).max(1e-8) * inv_2n).sqrt();
             }
 
-            // Column-major weighted design matrix: Phi_w[r, c] = sqrt(wt_r) * Phi[r, c].
+            // Column-major weighted design matrix using contiguous column slices.
             for c in 0..p {
+                let src = self.phi_all.col_as_slice(c);
+                let dst = scratch.phi_w.col_as_slice_mut(c);
                 for r in 0..rows {
-                    phi_w[(r, c)] = sqrt_wt[r] * self.phi_all[(r, c)];
+                    dst[r] = scratch.sqrt_wt[r] * src[r];
                 }
             }
 
             // grad = Phi^T * diff  ([p, 2n] * [2n, 1])
             matmul(
-                grad.as_mut(),
+                scratch.grad.as_mut(),
                 Accum::Replace,
                 self.phi_all.transpose(),
-                diff.as_ref(),
+                scratch.diff.as_ref(),
                 1.0,
                 Par::Seq,
             );
-            // hess = Phi_w^T * Phi_w  ([p, 2n] * [2n, p])
-            matmul(
-                hess.as_mut(),
+            // Lower triangle of hess = Phi_w^T * Phi_w via SYRK (`Par::Seq`).
+            triangular_matmul(
+                scratch.hess.as_mut(),
+                BlockStructure::TriangularLower,
                 Accum::Replace,
-                phi_w.transpose(),
-                phi_w.as_ref(),
+                scratch.phi_w.transpose(),
+                BlockStructure::Rectangular,
+                scratch.phi_w.as_ref(),
+                BlockStructure::Rectangular,
                 1.0,
                 Par::Seq,
             );
@@ -346,56 +487,98 @@ impl Lc2stTest {
             let mut grad_sq = 0.0;
             for j in 0..p {
                 let pen = if j == 0 { 1e-6 } else { reg };
-                grad[(j, 0)] += pen * w[(j, 0)];
-                hess[(j, j)] += pen;
-                let gj = grad[(j, 0)];
+                scratch.grad[(j, 0)] += pen * scratch.w[(j, 0)];
+                scratch.hess[(j, j)] += pen;
+                let gj = scratch.grad[(j, 0)];
                 grad_sq += gj * gj;
             }
             if grad_sq.sqrt() < 1e-7 {
                 break;
             }
 
-            let step = if let Ok(chol) = hess.as_ref().llt(Side::Lower) {
-                chol.solve(grad.as_ref())
-            } else {
-                // Add extra diagonal jitter and retry.
+            if cholesky_in_place(
+                scratch.hess.as_mut(),
+                LltRegularization::default(),
+                Par::Seq,
+                MemStack::new(&mut scratch.chol_mem),
+                Spec::default(),
+            )
+            .is_err()
+            {
+                // Cold fallback: rebuild lower triangle with extra diagonal jitter and retry.
+                triangular_matmul(
+                    scratch.hess.as_mut(),
+                    BlockStructure::TriangularLower,
+                    Accum::Replace,
+                    scratch.phi_w.transpose(),
+                    BlockStructure::Rectangular,
+                    scratch.phi_w.as_ref(),
+                    BlockStructure::Rectangular,
+                    1.0,
+                    Par::Seq,
+                );
                 for j in 0..p {
-                    hess[(j, j)] += 1e-3;
+                    let pen = if j == 0 { 1e-6 } else { reg };
+                    scratch.hess[(j, j)] += pen + 1e-3;
                 }
-                let chol =
-                    hess.as_ref()
-                        .llt(Side::Lower)
-                        .map_err(|_| SbiError::NumericalFailure {
-                            detail: "LC2ST Newton-IRLS Hessian is not positive definite".to_owned(),
-                        })?;
-                chol.solve(grad.as_ref())
-            };
+                cholesky_in_place(
+                    scratch.hess.as_mut(),
+                    LltRegularization::default(),
+                    Par::Seq,
+                    MemStack::new(&mut scratch.chol_mem),
+                    Spec::default(),
+                )
+                .map_err(|_| SbiError::NumericalFailure {
+                    detail: "LC2ST Newton-IRLS Hessian is not positive definite".to_owned(),
+                })?;
+            }
+
+            solve_in_place(
+                scratch.hess.as_ref(),
+                scratch.grad.as_mut(),
+                Par::Seq,
+                MemStack::new(&mut []),
+            );
 
             let mut step_norm_sq = 0.0;
             for j in 0..p {
-                let dj = step[(j, 0)];
+                let dj = scratch.grad[(j, 0)];
                 if !dj.is_finite() {
                     return Err(SbiError::NumericalFailure {
                         detail: "non-finite LC2ST Newton step".to_owned(),
                     });
                 }
-                w[(j, 0)] -= dj;
+                scratch.w[(j, 0)] -= dj;
                 step_norm_sq += dj * dj;
             }
             if step_norm_sq.sqrt() < 1e-7 {
                 break;
             }
         }
-        Ok((0..p).map(|j| w[(j, 0)]).collect())
+        Ok(())
     }
 
-    fn eval_stat_with_weights(weights: &[f64], obs_mat: &Mat<f64>, eta_out: &mut Mat<f64>) -> f64 {
-        let w_col = Mat::from_fn(weights.len(), 1, |r, _| weights[r]);
+    /// Fit L2-regularized logistic regression via vectorized `faer` Newton-IRLS + Cholesky.
+    /// When `pair_true_is_pos[i] == true`, `phi_true[i]` has label 1 and `phi_post[i]` has label 0;
+    /// when `false`, their labels are swapped (exact conditional null permutation).
+    fn fit_logistic_irls(&self, pair_true_is_pos: &[bool]) -> Result<Vec<f64>, SbiError> {
+        let p = self.feature_dim();
+        let (phi_diff, l0) = self.prepare_irls_iter0()?;
+        let mut scratch = IrlsScratch::new(self.n_cal, p, 1);
+        self.fit_logistic_irls_with_l0(pair_true_is_pos, &phi_diff, &l0, &mut scratch)?;
+        Ok((0..p).map(|j| scratch.w[(j, 0)]).collect())
+    }
+
+    fn eval_stat_with_w_mat(
+        w_col: MatRef<'_, f64>,
+        obs_mat: &Mat<f64>,
+        eta_out: &mut Mat<f64>,
+    ) -> f64 {
         matmul(
             eta_out.as_mut(),
             Accum::Replace,
             obs_mat.as_ref(),
-            w_col.as_ref(),
+            w_col,
             1.0,
             Par::Seq,
         );
@@ -406,6 +589,11 @@ impl Lc2stTest {
             sum_sq += d * d;
         }
         sum_sq / (m as f64)
+    }
+
+    fn eval_stat_with_weights(weights: &[f64], obs_mat: &Mat<f64>, eta_out: &mut Mat<f64>) -> f64 {
+        let w_col = MatRef::from_column_major_slice(weights, weights.len(), 1);
+        Self::eval_stat_with_w_mat(w_col, obs_mat, eta_out)
     }
 
     /// Evaluate the dataset-local `LC2ST` discrepancy and exact permutation $p$-value strictly
@@ -452,23 +640,53 @@ impl Lc2stTest {
 
         let n = self.n_cal;
         let n_perm = self.config.n_permutations.max(1);
+        // Pre-generate all permutation sign vectors sequentially to preserve a bit-identical
+        // RNG stream between serial and parallel builds.
         let mut rng = Substream::new(self.config.seed, PhaseDomain::Resampling, 0, 1);
-        let mut null_stats = Vec::with_capacity(n_perm);
-        let mut signs = vec![true; n];
-        let mut n_ge = 0_usize;
-
+        let mut all_signs = Vec::with_capacity(n_perm);
         for _ in 0..n_perm {
-            for s in &mut signs {
-                *s = (rng.next_u32() & 1) == 0;
+            let mut signs = Vec::with_capacity(n);
+            for _ in 0..n {
+                signs.push((rng.next_u32() & 1) == 0);
             }
-            let w_null = self.fit_logistic_irls(&signs)?;
-            let t_null = Self::eval_stat_with_weights(&w_null, &obs_mat, &mut eta_obs);
-            if t_null >= stat_obs {
-                n_ge += 1;
-            }
-            null_stats.push(t_null);
+            all_signs.push(signs);
         }
 
+        // Precompute shared iteration-0 Hessian Cholesky factor L_0 ONCE across all permutations.
+        let (phi_diff, l0) = self.prepare_irls_iter0()?;
+
+        #[cfg(feature = "parallel")]
+        let mut null_stats: Vec<f64> = all_signs
+            .par_iter()
+            .map_init(
+                || IrlsScratch::new(n, p, m),
+                |scratch, signs| {
+                    self.fit_logistic_irls_with_l0(signs, &phi_diff, &l0, scratch)?;
+                    Ok(Self::eval_stat_with_w_mat(
+                        scratch.w.as_ref(),
+                        &obs_mat,
+                        &mut scratch.eta_obs,
+                    ))
+                },
+            )
+            .collect::<Result<Vec<f64>, SbiError>>()?;
+
+        #[cfg(not(feature = "parallel"))]
+        let mut null_stats: Vec<f64> = {
+            let mut scratch = IrlsScratch::new(n, p, m);
+            let mut stats = Vec::with_capacity(n_perm);
+            for signs in &all_signs {
+                self.fit_logistic_irls_with_l0(signs, &phi_diff, &l0, &mut scratch)?;
+                stats.push(Self::eval_stat_with_w_mat(
+                    scratch.w.as_ref(),
+                    &obs_mat,
+                    &mut scratch.eta_obs,
+                ));
+            }
+            stats
+        };
+
+        let n_ge = null_stats.iter().filter(|&&t| t >= stat_obs).count();
         let p_value = ((1 + n_ge) as f64) / ((1 + n_perm) as f64);
         let null_mean = null_stats.iter().sum::<f64>() / (n_perm as f64);
         null_stats.sort_by(f64::total_cmp);
@@ -483,6 +701,42 @@ impl Lc2stTest {
             null_q95,
             passed: p_value >= self.config.alpha,
         })
+    }
+}
+
+/// Reusable per-worker Newton-IRLS buffers for [`Lc2stTest`].
+struct IrlsScratch {
+    w: Mat<f64>,
+    s0: Mat<f64>,
+    eta: Mat<f64>,
+    diff: Mat<f64>,
+    sqrt_wt: Vec<f64>,
+    phi_w: Mat<f64>,
+    grad: Mat<f64>,
+    hess: Mat<f64>,
+    chol_mem: MemBuffer,
+    eta_obs: Mat<f64>,
+}
+
+impl IrlsScratch {
+    fn new(n: usize, p: usize, m: usize) -> Self {
+        let rows = 2 * n;
+        Self {
+            w: Mat::zeros(p, 1),
+            s0: Mat::zeros(n, 1),
+            eta: Mat::zeros(rows, 1),
+            diff: Mat::zeros(rows, 1),
+            sqrt_wt: vec![0.0; rows],
+            phi_w: Mat::zeros(rows, p),
+            grad: Mat::zeros(p, 1),
+            hess: Mat::zeros(p, p),
+            chol_mem: MemBuffer::new(cholesky_in_place_scratch::<f64>(
+                p,
+                Par::Seq,
+                Spec::default(),
+            )),
+            eta_obs: Mat::zeros(m, 1),
+        }
     }
 }
 
@@ -795,19 +1049,39 @@ impl SplitConformalCalibrator {
         }
         let mut cov = Mat::<f64>::from_fn(d, d, |r, c| cov_flat[r * d + c]);
         let diff = Mat::<f64>::from_fn(d, 1, |r, _| theta[r] - mean[r]);
-        let chol = if let Ok(c) = cov.as_ref().llt(Side::Lower) {
-            c
-        } else {
-            for j in 0..d {
-                cov[(j, j)] += 1e-6;
+        let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+            d,
+            Par::Seq,
+            Spec::default(),
+        ));
+        if cholesky_in_place(
+            cov.as_mut(),
+            LltRegularization::default(),
+            Par::Seq,
+            MemStack::new(&mut mem),
+            Spec::default(),
+        )
+        .is_err()
+        {
+            for r in 0..d {
+                for c in 0..=r {
+                    cov[(r, c)] = cov_flat[r * d + c];
+                }
+                cov[(r, r)] += 1e-6;
             }
-            cov.as_ref()
-                .llt(Side::Lower)
-                .map_err(|_| SbiError::NumericalFailure {
-                    detail: "covariance matrix is not positive definite".to_owned(),
-                })?
-        };
-        let sol = chol.solve(diff.as_ref());
+            cholesky_in_place(
+                cov.as_mut(),
+                LltRegularization::default(),
+                Par::Seq,
+                MemStack::new(&mut mem),
+                Spec::default(),
+            )
+            .map_err(|_| SbiError::NumericalFailure {
+                detail: "covariance matrix is not positive definite".to_owned(),
+            })?;
+        }
+        let mut sol = diff.clone();
+        solve_in_place(cov.as_ref(), sol.as_mut(), Par::Seq, MemStack::new(&mut []));
         let mut sq = 0.0;
         for j in 0..d {
             sq += diff[(j, 0)] * sol[(j, 0)];
@@ -877,6 +1151,160 @@ impl SplitConformalCalibrator {
             order_rank: self.order_rank,
             threshold: self.threshold,
             proper_log_score: self.proper_log_score,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fit_logistic_irls_reference(
+        test: &Lc2stTest,
+        pair_true_is_pos: &[bool],
+    ) -> Result<Vec<f64>, SbiError> {
+        let p = test.feature_dim();
+        let n = test.n_cal;
+        let rows = 2 * n;
+        let inv_2n = 1.0 / (rows as f64);
+        let reg = test.config.l2_reg.max(1e-6);
+
+        let mut w = Mat::<f64>::zeros(p, 1);
+        let mut eta = Mat::<f64>::zeros(rows, 1);
+        let mut diff = Mat::<f64>::zeros(rows, 1);
+        let mut sqrt_wt = vec![0.0; rows];
+        let mut phi_w = Mat::<f64>::zeros(rows, p);
+        let mut grad = Mat::<f64>::zeros(p, 1);
+        let mut hess = Mat::<f64>::zeros(p, p);
+        let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+            p,
+            Par::Seq,
+            Spec::default(),
+        ));
+
+        for _ in 0..test.config.max_newton_iters {
+            matmul(
+                eta.as_mut(),
+                Accum::Replace,
+                test.phi_all.as_ref(),
+                w.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            for i in 0..n {
+                let (y_t, y_p) = if pair_true_is_pos[i] {
+                    (1.0, 0.0)
+                } else {
+                    (0.0, 1.0)
+                };
+                let pt = sigmoid(eta[(i, 0)]);
+                diff[(i, 0)] = (pt - y_t) * inv_2n;
+                sqrt_wt[i] = ((pt * (1.0 - pt)).max(1e-8) * inv_2n).sqrt();
+                let pp = sigmoid(eta[(n + i, 0)]);
+                diff[(n + i, 0)] = (pp - y_p) * inv_2n;
+                sqrt_wt[n + i] = ((pp * (1.0 - pp)).max(1e-8) * inv_2n).sqrt();
+            }
+            for c in 0..p {
+                for r in 0..rows {
+                    phi_w[(r, c)] = sqrt_wt[r] * test.phi_all[(r, c)];
+                }
+            }
+            matmul(
+                grad.as_mut(),
+                Accum::Replace,
+                test.phi_all.transpose(),
+                diff.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            matmul(
+                hess.as_mut(),
+                Accum::Replace,
+                phi_w.transpose(),
+                phi_w.as_ref(),
+                1.0,
+                Par::Seq,
+            );
+            let mut gsq = 0.0;
+            for j in 0..p {
+                let pen = if j == 0 { 1e-6 } else { reg };
+                grad[(j, 0)] += pen * w[(j, 0)];
+                hess[(j, j)] += pen;
+                gsq += grad[(j, 0)] * grad[(j, 0)];
+            }
+            if gsq.sqrt() < 1e-7 {
+                break;
+            }
+            cholesky_in_place(
+                hess.as_mut(),
+                LltRegularization::default(),
+                Par::Seq,
+                MemStack::new(&mut mem),
+                Spec::default(),
+            )
+            .map_err(|_| SbiError::NumericalFailure {
+                detail: "ref hess not PD".to_owned(),
+            })?;
+            solve_in_place(
+                hess.as_ref(),
+                grad.as_mut(),
+                Par::Seq,
+                MemStack::new(&mut []),
+            );
+            let mut ssq = 0.0;
+            for j in 0..p {
+                let dj = grad[(j, 0)];
+                w[(j, 0)] -= dj;
+                ssq += dj * dj;
+            }
+            if ssq.sqrt() < 1e-7 {
+                break;
+            }
+        }
+        Ok((0..p).map(|j| w[(j, 0)]).collect())
+    }
+
+    #[test]
+    fn irls_iter0_reuse_matches_full_newton_reference() {
+        let mut rng = Substream::new(202_612, PhaseDomain::Pilot, 0, 0);
+        let n = 48;
+        let d_y = 3;
+        let d_theta = 3;
+        let ys: Vec<Vec<f64>> = (0..n)
+            .map(|_| (0..d_y).map(|_| rng.normal_f64()).collect())
+            .collect();
+        let th_true: Vec<Vec<f64>> = (0..n)
+            .map(|_| (0..d_theta).map(|_| rng.normal_f64()).collect())
+            .collect();
+        let th_post: Vec<Vec<f64>> = (0..n)
+            .map(|_| (0..d_theta).map(|_| rng.normal_f64() + 0.15).collect())
+            .collect();
+        let cfg = Lc2stConfig {
+            n_rff: 24,
+            n_permutations: 20,
+            seed: 4242,
+            ..Lc2stConfig::default()
+        };
+        let test = Lc2stTest::fit(&ys, &th_true, &th_post, cfg).unwrap();
+        let (phi_diff, l0) = test.prepare_irls_iter0().unwrap();
+        let p = test.feature_dim();
+        let mut scratch = IrlsScratch::new(n, p, 1);
+
+        let mut perm_rng = Substream::new(4242, PhaseDomain::Resampling, 0, 1);
+        for perm in 0..10 {
+            let signs: Vec<bool> = (0..n).map(|_| (perm_rng.next_u32() & 1) == 0).collect();
+            let w_ref = fit_logistic_irls_reference(&test, &signs).unwrap();
+            test.fit_logistic_irls_with_l0(&signs, &phi_diff, &l0, &mut scratch)
+                .unwrap();
+            for j in 0..p {
+                let err = (scratch.w[(j, 0)] - w_ref[j]).abs();
+                assert!(
+                    err < 1e-11,
+                    "IRLS weight mismatch perm={perm} j={j}: fast={} ref={} err={err:.3e}",
+                    scratch.w[(j, 0)],
+                    w_ref[j]
+                );
+            }
         }
     }
 }

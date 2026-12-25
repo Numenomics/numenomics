@@ -52,15 +52,15 @@ pub(crate) fn log_add_exp(a: f64, b: f64) -> f64 {
     hi + (lo - hi).exp().ln_1p()
 }
 
-/// Numerically stable logistic sigmoid `1 / (1 + exp(-x))`.
+/// Numerically stable branchless logistic sigmoid `1 / (1 + exp(-x))`.
+///
+/// Uses pure-Rust `libm::exp` (avoiding glibc IFUNC AVX/SSE transition stalls after
+/// `faer` AVX2 microkernels while guaranteeing cross-platform determinism).
+/// In IEEE-754 `f64`, `libm::exp(-x)` overflows cleanly to `+inf` for `x < -709.78`,
+/// yielding `1.0 / (1.0 + inf) == 0.0` with no `NaN`.
 #[inline]
 pub(crate) fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
+    1.0 / (1.0 + libm::exp(-x))
 }
 
 /// Numerically stable `softplus(x) = ln(1 + exp(x))`.
@@ -259,14 +259,17 @@ impl Linear {
         debug_assert_eq!(x.len(), batch_size * self.in_dim);
         debug_assert_eq!(out.len(), batch_size * self.out_dim);
         if self.in_dim > 0 {
-            let x_mat = MatRef::from_row_major_slice(x, batch_size, self.in_dim);
-            let w_mat = MatRef::from_row_major_slice(&self.w, self.out_dim, self.in_dim);
-            let out_mat = MatMut::from_row_major_slice_mut(out, batch_size, self.out_dim);
+            // Row-major `[rows, cols]` is zero-copy identical to column-major `[cols, rows]`.
+            // Compute `Out^T = W * X^T` with a column-major destination (`row_stride == 1`)
+            // so `faer`'s native SIMD microkernel runs directly with explicit `Par::Seq`.
+            let x_t = MatRef::from_column_major_slice(x, self.in_dim, batch_size);
+            let w_t = MatRef::from_column_major_slice(&self.w, self.in_dim, self.out_dim);
+            let out_t = MatMut::from_column_major_slice_mut(out, self.out_dim, batch_size);
             faer::linalg::matmul::matmul(
-                out_mat,
+                out_t,
                 Accum::Replace,
-                x_mat,
-                w_mat.transpose(),
+                w_t.transpose(),
+                x_t,
                 1.0,
                 Par::Seq,
             );
@@ -330,21 +333,16 @@ impl Linear {
         debug_assert_eq!(dx.len(), batch_size * self.in_dim);
 
         if self.in_dim > 0 {
-            let x_mat = MatRef::from_row_major_slice(x, batch_size, self.in_dim);
-            let dy_mat = MatRef::from_row_major_slice(dy, batch_size, self.out_dim);
-            let w_mat = MatRef::from_row_major_slice(&self.w, self.out_dim, self.in_dim);
-            let gw_mat = MatMut::from_row_major_slice_mut(gw, self.out_dim, self.in_dim);
-            let dx_mat = MatMut::from_row_major_slice_mut(dx, batch_size, self.in_dim);
+            let x_t = MatRef::from_column_major_slice(x, self.in_dim, batch_size);
+            let dy_t = MatRef::from_column_major_slice(dy, self.out_dim, batch_size);
+            let w_t = MatRef::from_column_major_slice(&self.w, self.in_dim, self.out_dim);
+            let gw_t = MatMut::from_column_major_slice_mut(gw, self.in_dim, self.out_dim);
+            let dx_t = MatMut::from_column_major_slice_mut(dx, self.in_dim, batch_size);
 
-            faer::linalg::matmul::matmul(
-                gw_mat,
-                Accum::Add,
-                dy_mat.transpose(),
-                x_mat,
-                1.0,
-                Par::Seq,
-            );
-            faer::linalg::matmul::matmul(dx_mat, Accum::Replace, dy_mat, w_mat, 1.0, Par::Seq);
+            // gw^T += X^T * dY
+            faer::linalg::matmul::matmul(gw_t, Accum::Add, x_t, dy_t.transpose(), 1.0, Par::Seq);
+            // dX^T = W^T * dY^T
+            faer::linalg::matmul::matmul(dx_t, Accum::Replace, w_t, dy_t, 1.0, Par::Seq);
         }
         for dy_row in dy.chunks_exact(self.out_dim) {
             for (gbi, &dyo) in gb.iter_mut().zip(dy_row.iter()) {
@@ -695,6 +693,336 @@ impl ResMlp {
             .adam_step(&grads.gw1, &grads.gb1, adam, offset, step);
         self.l2
             .adam_step(&grads.gw2, &grads.gb2, adam, offset, step);
+    }
+
+    /// Precompute weight products `W0x = W0[:, 0..d]`, `c[k] = (W0x * W2)[k, k]`, and
+    /// `Q[m, k] = W1[m, k] * (W0x * W2)[k, m]` for `O(H^2)` exact analytical Jacobian trace
+    /// evaluation independent of `d` and free of any weight-gradient terms.
+    pub(crate) fn prepare_trace_precomp(&self, d: usize) -> ResMlpTracePrecomp {
+        debug_assert_eq!(self.out_dim, d);
+        debug_assert!(self.l0.in_dim >= d);
+        let h = self.hidden_dim;
+        let in_dim = self.l0.in_dim;
+
+        let mut w0x_rm = vec![0.0; h * d];
+        for k in 0..h {
+            w0x_rm[k * d..(k + 1) * d].copy_from_slice(&self.l0.w[k * in_dim..k * in_dim + d]);
+        }
+
+        // Compute P = W0x * W2 ([h, h] row-major) via col-major P^T = W2^T * W0x^T.
+        let mut p_rm = vec![0.0; h * h];
+        if h > 0 && d > 0 {
+            let w0x_t = MatRef::from_column_major_slice(&w0x_rm, d, h);
+            let w2_t = MatRef::from_column_major_slice(&self.l2.w, h, d);
+            let p_t = MatMut::from_column_major_slice_mut(&mut p_rm, h, h);
+            faer::linalg::matmul::matmul(p_t, Accum::Replace, w2_t, w0x_t, 1.0, Par::Seq);
+        }
+
+        let mut c = vec![0.0; h];
+        let mut q_rm = vec![0.0; h * h];
+        for m in 0..h {
+            c[m] = p_rm[m * h + m];
+            let w1_row = &self.l1.w[m * h..(m + 1) * h];
+            let q_row = &mut q_rm[m * h..(m + 1) * h];
+            for k in 0..h {
+                q_row[k] = w1_row[k] * p_rm[k * h + m];
+            }
+        }
+
+        ResMlpTracePrecomp {
+            d,
+            h,
+            w0x_rm,
+            c,
+            q_rm,
+        }
+    }
+
+    /// Forward pass for a batch of inputs sharing a pre-folded conditioning bias `b0_eff` (`[H]`),
+    /// storing hidden pre-activations `z0, z1` in `ws` for analytical divergence computation.
+    pub(crate) fn forward_prefix_batch(
+        &self,
+        x: &[f64],
+        b0_eff: &[f64],
+        precomp: &ResMlpTracePrecomp,
+        batch_size: usize,
+        out: &mut [f64],
+        ws: &mut ResMlpDivWorkspace,
+    ) {
+        if batch_size == 0 {
+            return;
+        }
+        let d = precomp.d;
+        let h = precomp.h;
+        let n = batch_size * h;
+        ws.ensure(batch_size, h, d);
+        let z0 = &mut ws.z0[..n];
+        let h0 = &mut ws.h0[..n];
+        let z1 = &mut ws.z1[..n];
+        let h1 = &mut ws.h1[..n];
+        let s0p = &mut ws.s0p[..n];
+        let s1p = &mut ws.s1p[..n];
+
+        if batch_size == 1 {
+            // Tight scalar path avoids `faer` dispatch overhead for single-point calls.
+            for k in 0..h {
+                let row = &precomp.w0x_rm[k * d..(k + 1) * d];
+                let mut acc = b0_eff[k];
+                for j in 0..d {
+                    acc += row[j] * x[j];
+                }
+                z0[k] = acc;
+                let s = sigmoid(acc);
+                h0[k] = acc * s;
+                s0p[k] = s * (1.0 + acc * (1.0 - s));
+            }
+            for m in 0..h {
+                let row = &self.l1.w[m * h..(m + 1) * h];
+                let mut acc = self.l1.b[m];
+                for k in 0..h {
+                    acc += row[k] * h0[k];
+                }
+                z1[m] = acc;
+                let s = sigmoid(acc);
+                h1[m] = h0[m] + acc * s;
+                s1p[m] = s * (1.0 + acc * (1.0 - s));
+            }
+            self.l2.forward(h1, out);
+            return;
+        }
+
+        if d > 0 && h > 0 {
+            let x_t = MatRef::from_column_major_slice(x, d, batch_size);
+            let w0x_t = MatRef::from_column_major_slice(&precomp.w0x_rm, d, h);
+            let z0_t = MatMut::from_column_major_slice_mut(z0, h, batch_size);
+            faer::linalg::matmul::matmul(
+                z0_t,
+                Accum::Replace,
+                w0x_t.transpose(),
+                x_t,
+                1.0,
+                Par::Seq,
+            );
+            for row in z0.chunks_exact_mut(h) {
+                for (v, &b) in row.iter_mut().zip(b0_eff.iter()) {
+                    *v += b;
+                }
+            }
+        } else {
+            for row in z0.chunks_exact_mut(h) {
+                row.copy_from_slice(b0_eff);
+            }
+        }
+
+        for i in 0..n {
+            let z = z0[i];
+            let s = sigmoid(z);
+            h0[i] = z * s;
+            s0p[i] = s * (1.0 + z * (1.0 - s));
+        }
+        self.l1.forward_batch(h0, batch_size, z1);
+        for i in 0..n {
+            let z = z1[i];
+            let s = sigmoid(z);
+            h1[i] = h0[i] + z * s;
+            s1p[i] = s * (1.0 + z * (1.0 - s));
+        }
+        self.l2.forward_batch(h1, batch_size, out);
+    }
+
+    /// Compute the exact analytical Jacobian trace `tr(dv / dx)` for every particle in the batch
+    /// cached in `ws` via `tr(J) = c · s0' + (s1')^T Q s0'`, reusing `s0', s1'` already cached
+    /// during [`Self::forward_prefix_batch`] (zero extra `exp()` calls, zero allocations, `O(H^2)`
+    /// work per particle independent of `d`).
+    pub(crate) fn exact_trace_from_workspace(
+        precomp: &ResMlpTracePrecomp,
+        batch_size: usize,
+        div_out: &mut [f64],
+        ws: &mut ResMlpDivWorkspace,
+    ) {
+        if batch_size == 0 {
+            return;
+        }
+        let h = precomp.h;
+        let n = batch_size * h;
+        let s0p = &ws.s0p[..n];
+        let s1p = &ws.s1p[..n];
+
+        if batch_size == 1 {
+            let mut trace = 0.0;
+            for k in 0..h {
+                trace += precomp.c[k] * s0p[k];
+            }
+            for m in 0..h {
+                let q_row = &precomp.q_rm[m * h..(m + 1) * h];
+                let mut dot = 0.0;
+                for k in 0..h {
+                    dot += q_row[k] * s0p[k];
+                }
+                trace += s1p[m] * dot;
+            }
+            div_out[0] = trace;
+            return;
+        }
+
+        let u = &mut ws.q_s0p[..n];
+        if h > 0 {
+            // U^T = Q * (S0')^T  ([h, h] * [h, batch_size])
+            let s0p_t = MatRef::from_column_major_slice(s0p, h, batch_size);
+            let q_t = MatRef::from_column_major_slice(&precomp.q_rm, h, h);
+            let u_t = MatMut::from_column_major_slice_mut(u, h, batch_size);
+            faer::linalg::matmul::matmul(
+                u_t,
+                Accum::Replace,
+                q_t.transpose(),
+                s0p_t,
+                1.0,
+                Par::Seq,
+            );
+        }
+
+        for b in 0..batch_size {
+            let off = b * h;
+            let s0_b = &s0p[off..off + h];
+            let s1_b = &s1p[off..off + h];
+            let u_b = &u[off..off + h];
+            let mut trace = 0.0;
+            for k in 0..h {
+                trace += precomp.c[k] * s0_b[k] + s1_b[k] * u_b[k];
+            }
+            div_out[b] = trace;
+        }
+    }
+
+    /// Compute stochastic Hutchinson divergence `(1/K) sum_k eps_k^T J eps_k` for every particle
+    /// in the batch cached in `ws`, with zero `ResMlpGrads` and zero per-stage heap allocations.
+    pub(crate) fn hutchinson_trace_from_workspace(
+        &self,
+        precomp: &ResMlpTracePrecomp,
+        n_probes: usize,
+        batch_size: usize,
+        rngs: &mut [Substream],
+        div_out: &mut [f64],
+        ws: &mut ResMlpDivWorkspace,
+    ) {
+        if batch_size == 0 {
+            return;
+        }
+        let d = precomp.d;
+        let h = precomp.h;
+        let k_probes = n_probes.max(1);
+        let inv_k = 1.0 / (k_probes as f64);
+
+        let dh1 = &mut ws.dh1[..h];
+        let dz1 = &mut ws.dz1[..h];
+        let dh0 = &mut ws.dh0[..h];
+        let dz0 = &mut ws.dz0[..h];
+        let eps = &mut ws.eps[..d];
+
+        for b in 0..batch_size {
+            let off = b * h;
+            let s0_b = &ws.s0p[off..off + h];
+            let s1_b = &ws.s1p[off..off + h];
+            let rng = &mut rngs[b];
+            let mut acc = 0.0;
+
+            for _ in 0..k_probes {
+                for j in 0..d {
+                    eps[j] = if (rng.next_u32() & 1) == 0 { 1.0 } else { -1.0 };
+                }
+                // dh1 = W2^T * eps
+                dh1.fill(0.0);
+                for o in 0..d {
+                    let eo = eps[o];
+                    let row = &self.l2.w[o * h..(o + 1) * h];
+                    for m in 0..h {
+                        dh1[m] += row[m] * eo;
+                    }
+                }
+                for m in 0..h {
+                    dz1[m] = dh1[m] * s1_b[m];
+                }
+                // dh0 = W1^T * dz1
+                dh0.fill(0.0);
+                for m in 0..h {
+                    let dm = dz1[m];
+                    let row = &self.l1.w[m * h..(m + 1) * h];
+                    for k in 0..h {
+                        dh0[k] += row[k] * dm;
+                    }
+                }
+                for k in 0..h {
+                    dz0[k] = (dh0[k] + dh1[k]) * s0_b[k];
+                }
+                // acc += eps · (W0x^T * dz0) = dz0 · (W0x * eps)
+                for k in 0..h {
+                    let row = &precomp.w0x_rm[k * d..(k + 1) * d];
+                    let mut w0x_eps = 0.0;
+                    for j in 0..d {
+                        w0x_eps += row[j] * eps[j];
+                    }
+                    acc += dz0[k] * w0x_eps;
+                }
+            }
+            div_out[b] = acc * inv_k;
+        }
+    }
+}
+
+/// Precomputed weight products for `O(H^2)` exact analytical Jacobian trace evaluation of a
+/// 2-hidden-layer [`ResMlp`].
+#[derive(Clone, Debug)]
+pub(crate) struct ResMlpTracePrecomp {
+    pub(crate) d: usize,
+    pub(crate) h: usize,
+    pub(crate) w0x_rm: Vec<f64>,
+    pub(crate) c: Vec<f64>,
+    pub(crate) q_rm: Vec<f64>,
+}
+
+/// Reusable zero-allocation scratch workspace for batched velocity + divergence evaluation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResMlpDivWorkspace {
+    pub(crate) z0: Vec<f64>,
+    pub(crate) h0: Vec<f64>,
+    pub(crate) z1: Vec<f64>,
+    pub(crate) h1: Vec<f64>,
+    pub(crate) s0p: Vec<f64>,
+    pub(crate) s1p: Vec<f64>,
+    pub(crate) q_s0p: Vec<f64>,
+    pub(crate) dh1: Vec<f64>,
+    pub(crate) dz1: Vec<f64>,
+    pub(crate) dh0: Vec<f64>,
+    pub(crate) dz0: Vec<f64>,
+    pub(crate) eps: Vec<f64>,
+}
+
+impl ResMlpDivWorkspace {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn ensure(&mut self, batch_size: usize, h: usize, d: usize) {
+        let n = batch_size * h;
+        if self.z0.len() < n {
+            self.z0.resize(n, 0.0);
+            self.h0.resize(n, 0.0);
+            self.z1.resize(n, 0.0);
+            self.h1.resize(n, 0.0);
+            self.s0p.resize(n, 0.0);
+            self.s1p.resize(n, 0.0);
+            self.q_s0p.resize(n, 0.0);
+        }
+        if self.dh1.len() < h {
+            self.dh1.resize(h, 0.0);
+            self.dz1.resize(h, 0.0);
+            self.dh0.resize(h, 0.0);
+            self.dz0.resize(h, 0.0);
+        }
+        if self.eps.len() < d {
+            self.eps.resize(d, 0.0);
+        }
     }
 }
 
@@ -1126,4 +1454,239 @@ pub(crate) fn rqs_backward_1d(
     }
 
     dx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_core::rng::PhaseDomain;
+
+    fn linear_forward_row_major_ref(lin: &Linear, x: &[f64], batch_size: usize) -> Vec<f64> {
+        let mut out = vec![0.0; batch_size * lin.out_dim];
+        if batch_size == 0 || lin.out_dim == 0 {
+            return out;
+        }
+        if lin.in_dim > 0 {
+            let x_mat = MatRef::from_row_major_slice(x, batch_size, lin.in_dim);
+            let w_mat = MatRef::from_row_major_slice(&lin.w, lin.out_dim, lin.in_dim);
+            let out_mat = MatMut::from_row_major_slice_mut(&mut out, batch_size, lin.out_dim);
+            faer::linalg::matmul::matmul(
+                out_mat,
+                Accum::Replace,
+                x_mat,
+                w_mat.transpose(),
+                1.0,
+                Par::Seq,
+            );
+            for row in out.chunks_exact_mut(lin.out_dim) {
+                for (y, &bi) in row.iter_mut().zip(lin.b.iter()) {
+                    *y += bi;
+                }
+            }
+        } else {
+            for row in out.chunks_exact_mut(lin.out_dim) {
+                row.copy_from_slice(&lin.b);
+            }
+        }
+        out
+    }
+
+    fn linear_backward_row_major_ref(
+        lin: &Linear,
+        x: &[f64],
+        dy: &[f64],
+        batch_size: usize,
+        gw_init: &[f64],
+        gb_init: &[f64],
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let mut gw = gw_init.to_vec();
+        let mut gb = gb_init.to_vec();
+        let mut dx = vec![0.0; batch_size * lin.in_dim];
+        if batch_size == 0 || lin.out_dim == 0 {
+            return (gw, gb, dx);
+        }
+        if lin.in_dim > 0 {
+            let x_mat = MatRef::from_row_major_slice(x, batch_size, lin.in_dim);
+            let dy_mat = MatRef::from_row_major_slice(dy, batch_size, lin.out_dim);
+            let w_mat = MatRef::from_row_major_slice(&lin.w, lin.out_dim, lin.in_dim);
+            let gw_mat = MatMut::from_row_major_slice_mut(&mut gw, lin.out_dim, lin.in_dim);
+            let dx_mat = MatMut::from_row_major_slice_mut(&mut dx, batch_size, lin.in_dim);
+            faer::linalg::matmul::matmul(
+                gw_mat,
+                Accum::Add,
+                dy_mat.transpose(),
+                x_mat,
+                1.0,
+                Par::Seq,
+            );
+            faer::linalg::matmul::matmul(dx_mat, Accum::Replace, dy_mat, w_mat, 1.0, Par::Seq);
+        }
+        for dy_row in dy.chunks_exact(lin.out_dim) {
+            for (gbi, &dyo) in gb.iter_mut().zip(dy_row.iter()) {
+                *gbi += dyo;
+            }
+        }
+        (gw, gb, dx)
+    }
+
+    #[test]
+    fn linear_col_major_transpose_is_bit_exact_across_shapes() {
+        let mut rng = Substream::new(202_604, PhaseDomain::Pilot, 0, 0);
+        let shapes = [(1, 1), (7, 13), (19, 4), (64, 64), (32, 9), (0, 5), (5, 0)];
+        let batches = [0_usize, 1, 3, 32, 256];
+
+        for &(in_dim, out_dim) in &shapes {
+            let mut lin = Linear::new_xavier(in_dim, out_dim, 1.0, &mut rng);
+            for bi in &mut lin.b {
+                *bi = rng.normal_f64() * 0.25;
+            }
+            for &bs in &batches {
+                let x: Vec<f64> = (0..bs * in_dim).map(|_| rng.normal_f64()).collect();
+                let dy: Vec<f64> = (0..bs * out_dim).map(|_| rng.normal_f64()).collect();
+                let gw_init: Vec<f64> = (0..out_dim * in_dim).map(|_| rng.normal_f64()).collect();
+                let gb_init: Vec<f64> = (0..out_dim).map(|_| rng.normal_f64()).collect();
+
+                let ref_out = linear_forward_row_major_ref(&lin, &x, bs);
+                let mut got_out = vec![0.0; bs * out_dim];
+                lin.forward_batch(&x, bs, &mut got_out);
+                for (a, b) in ref_out.iter().zip(got_out.iter()) {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "forward_batch mismatch for shape=({in_dim},{out_dim}) bs={bs}"
+                    );
+                }
+
+                let (ref_gw, ref_gb, ref_dx) =
+                    linear_backward_row_major_ref(&lin, &x, &dy, bs, &gw_init, &gb_init);
+                let mut got_gw = gw_init.clone();
+                let mut got_gb = gb_init.clone();
+                let mut got_dx = vec![99.0; bs * in_dim];
+                lin.backward_batch(&x, &dy, bs, &mut got_gw, &mut got_gb, &mut got_dx);
+                for (a, b) in ref_gw.iter().zip(got_gw.iter()) {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "backward_batch gw mismatch for shape=({in_dim},{out_dim}) bs={bs}"
+                    );
+                }
+                for (a, b) in ref_gb.iter().zip(got_gb.iter()) {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "backward_batch gb mismatch for shape=({in_dim},{out_dim}) bs={bs}"
+                    );
+                }
+                for (a, b) in ref_dx.iter().zip(got_dx.iter()) {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "backward_batch dx mismatch for shape=({in_dim},{out_dim}) bs={bs}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn res_mlp_analytical_trace_matches_backprop_and_finite_diff() {
+        let mut rng = Substream::new(9001, PhaseDomain::Pilot, 0, 0);
+        let cond_dim = 5;
+        let h = 24;
+        for &d in &[1_usize, 8, 32] {
+            let mlp = ResMlp::new(d + cond_dim, h, d, 0.5, &mut rng);
+            let cond: Vec<f64> = (0..cond_dim).map(|_| rng.normal_f64()).collect();
+            let precomp = mlp.prepare_trace_precomp(d);
+            let mut b0_eff = mlp.l0.b.clone();
+            for k in 0..h {
+                for c in 0..cond_dim {
+                    b0_eff[k] += mlp.l0.w[k * (d + cond_dim) + d + c] * cond[c];
+                }
+            }
+
+            let mut ws = ResMlpDivWorkspace::new();
+            for &bs in &[0_usize, 1, 7, 32, 65] {
+                let mut xs: Vec<f64> = (0..bs * d).map(|_| rng.normal_f64() * 2.0).collect();
+                // Inject extreme inputs on the last row when bs >= 2.
+                if bs >= 2 {
+                    for j in 0..d {
+                        xs[(bs - 1) * d + j] = if j % 2 == 0 { 40.0 } else { -40.0 };
+                    }
+                }
+                let mut vel_got = vec![0.0; bs * d];
+                let mut div_got = vec![0.0; bs];
+                mlp.forward_prefix_batch(&xs, &b0_eff, &precomp, bs, &mut vel_got, &mut ws);
+                ResMlp::exact_trace_from_workspace(&precomp, bs, &mut div_got, &mut ws);
+
+                let mut dummy_grads = ResMlpGrads::zeros_like(&mlp);
+                let mut inp = vec![0.0; d + cond_dim];
+                let mut d_inp = vec![0.0; d + cond_dim];
+                let mut vel_ref = vec![0.0; d];
+                let mut e_j = vec![0.0; d];
+
+                for b in 0..bs {
+                    let x_b = &xs[b * d..(b + 1) * d];
+                    inp[..d].copy_from_slice(x_b);
+                    inp[d..].copy_from_slice(&cond);
+                    let cache = mlp.forward_cached(&inp, &mut vel_ref);
+                    for j in 0..d {
+                        assert!(
+                            (vel_got[b * d + j] - vel_ref[j]).abs() < 1e-12,
+                            "velocity mismatch d={d} bs={bs} b={b} j={j}"
+                        );
+                    }
+                    let mut trace_ref = 0.0;
+                    for j in 0..d {
+                        e_j[j] = 1.0;
+                        mlp.backward_accum(&inp, &e_j, &cache, &mut dummy_grads, &mut d_inp);
+                        trace_ref += d_inp[j];
+                        e_j[j] = 0.0;
+                    }
+                    let rel_err = (div_got[b] - trace_ref).abs() / trace_ref.abs().max(1.0);
+                    assert!(
+                        rel_err < 1e-12,
+                        "trace mismatch vs backprop d={d} bs={bs} b={b}: got={} ref={} rel={rel_err:.3e}",
+                        div_got[b],
+                        trace_ref
+                    );
+
+                    // Central finite-difference check on first row of each batch.
+                    if b == 0 {
+                        let eps = 1e-6;
+                        let mut trace_fd = 0.0;
+                        let mut vp = vec![0.0; d];
+                        let mut vm = vec![0.0; d];
+                        for j in 0..d {
+                            let orig = inp[j];
+                            inp[j] = orig + eps;
+                            mlp.forward(&inp, &mut vp);
+                            inp[j] = orig - eps;
+                            mlp.forward(&inp, &mut vm);
+                            inp[j] = orig;
+                            trace_fd += (vp[j] - vm[j]) / (2.0 * eps);
+                        }
+                        let fd_err = (div_got[b] - trace_fd).abs() / trace_fd.abs().max(1.0);
+                        assert!(
+                            fd_err < 1e-7,
+                            "trace mismatch vs finite diff d={d}: got={} fd={} rel={fd_err:.3e}",
+                            div_got[b],
+                            trace_fd
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sigmoid_handles_extreme_inputs_cleanly() {
+        assert!((sigmoid(0.0) - 0.5).abs() < 1e-15);
+        assert!((sigmoid(1000.0) - 1.0).abs() < 1e-15);
+        assert!(sigmoid(-1000.0).abs() < 1e-15);
+        assert!(sigmoid(f64::INFINITY).is_finite());
+        assert!((sigmoid(f64::INFINITY) - 1.0).abs() < 1e-15);
+        assert!(sigmoid(f64::NEG_INFINITY).is_finite());
+        assert!(sigmoid(f64::NEG_INFINITY).abs() < 1e-15);
+        assert!(sigmoid(f64::NAN).is_nan());
+    }
 }

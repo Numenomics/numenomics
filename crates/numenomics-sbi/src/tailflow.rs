@@ -31,9 +31,9 @@ use crate::SbiError;
 use crate::adapter::{ExternalProposalAdapter, ProposalContext, ProposalScope};
 use crate::cap::{DeepSetCache, DeepSetEncoder, DeepSetGrads};
 use crate::nn::{
-    AdamState, ResMlp, ResMlpBatchWorkspace, ResMlpGrads, log_pdf_standard_normal,
-    log_pdf_standard_t, log_sum_exp, sample_categorical, sample_standard_t, shuffle_indices,
-    sigmoid,
+    AdamState, ResMlp, ResMlpBatchWorkspace, ResMlpDivWorkspace, ResMlpGrads, ResMlpTracePrecomp,
+    log_pdf_standard_normal, log_pdf_standard_t, log_sum_exp, sample_categorical,
+    sample_standard_t, shuffle_indices, sigmoid,
 };
 
 /// Base distribution for the conditional velocity flow.
@@ -821,63 +821,70 @@ impl TailFlowSbi {
         self.velocity_net.forward_batch(vel_in, n, out, ws);
     }
 
-    /// Evaluate velocity `v(t, x | s)` AND its exact or Hutchinson divergence `div_x v`.
-    fn eval_velocity_and_div(
-        &self,
-        x: &[f64],
-        t: f64,
-        summary: &[f64],
-        rng: &mut Substream,
-    ) -> (Vec<f64>, f64) {
+    fn fold_summary_bias(&self, summary: &[f64]) -> Vec<f64> {
         let d = self.config.param_dim;
-        let mut inp = Vec::with_capacity(d + 3 + self.config.summary_dim);
-        Self::build_vel_input(x, t, summary, &mut inp);
-        let mut vel = vec![0.0; d];
-        let cache = self.velocity_net.forward_cached(&inp, &mut vel);
-        let mut dummy_grads = ResMlpGrads::zeros_like(&self.velocity_net);
-        let mut d_inp = vec![0.0; inp.len()];
+        let sd = self.config.summary_dim;
+        let h = self.velocity_net.hidden_dim;
+        let vel_dim = d + 3 + sd;
+        let mut b0_summary = self.velocity_net.l0.b.clone();
+        for k in 0..h {
+            let row = &self.velocity_net.l0.w[k * vel_dim + d + 3..k * vel_dim + d + 3 + sd];
+            let mut acc = 0.0;
+            for s in 0..sd {
+                acc += row[s] * summary[s];
+            }
+            b0_summary[k] += acc;
+        }
+        b0_summary
+    }
 
-        let div = match self.config.divergence {
-            DivergenceMethod::Exact => {
-                let mut trace = 0.0;
-                let mut e_j = vec![0.0; d];
-                for j in 0..d {
-                    e_j[j] = 1.0;
-                    self.velocity_net.backward_accum(
-                        &inp,
-                        &e_j,
-                        &cache,
-                        &mut dummy_grads,
-                        &mut d_inp,
-                    );
-                    trace += d_inp[j];
-                    e_j[j] = 0.0;
+    #[inline]
+    fn fill_stage_bias(&self, b0_summary: &[f64], t: f64, b0_stage: &mut [f64]) {
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        let h = self.velocity_net.hidden_dim;
+        let vel_dim = d + 3 + sd;
+        let (st, ct) = (PI * t).sin_cos();
+        for k in 0..h {
+            let base = k * vel_dim + d;
+            b0_stage[k] = b0_summary[k]
+                + self.velocity_net.l0.w[base] * st
+                + self.velocity_net.l0.w[base + 1] * ct
+                + self.velocity_net.l0.w[base + 2] * t;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_velocity_and_div_chunk(
+        &self,
+        xs: &[f64],
+        t: f64,
+        b0_summary: &[f64],
+        precomp: &ResMlpTracePrecomp,
+        n: usize,
+        rngs: Option<&mut [Substream]>,
+        vel_out: &mut [f64],
+        div_out: Option<&mut [f64]>,
+        b0_stage: &mut [f64],
+        ws: &mut ResMlpDivWorkspace,
+    ) {
+        self.fill_stage_bias(b0_summary, t, b0_stage);
+        self.velocity_net
+            .forward_prefix_batch(xs, b0_stage, precomp, n, vel_out, ws);
+        if let Some(div_buf) = div_out {
+            match self.config.divergence {
+                DivergenceMethod::Exact => {
+                    ResMlp::exact_trace_from_workspace(precomp, n, div_buf, ws);
                 }
-                trace
-            }
-            DivergenceMethod::Hutchinson { n_probes } => {
-                let k = n_probes.max(1);
-                let mut acc = 0.0;
-                let mut eps = vec![0.0; d];
-                for _ in 0..k {
-                    for j in 0..d {
-                        eps[j] = if (rng.next_u32() & 1) == 0 { 1.0 } else { -1.0 };
-                    }
-                    self.velocity_net.backward_accum(
-                        &inp,
-                        &eps,
-                        &cache,
-                        &mut dummy_grads,
-                        &mut d_inp,
-                    );
-                    for j in 0..d {
-                        acc += eps[j] * d_inp[j];
+                DivergenceMethod::Hutchinson { n_probes } => {
+                    if let Some(rng_slice) = rngs {
+                        self.velocity_net.hutchinson_trace_from_workspace(
+                            precomp, n_probes, n, rng_slice, div_buf, ws,
+                        );
                     }
                 }
-                acc / (k as f64)
             }
-        };
-        (vel, div)
+        }
     }
 
     /// Encode observation `y` into the shared summary embedding `s_phi(y)`.
@@ -938,6 +945,47 @@ impl TailFlowSbi {
         }
         let items_std = self.standardize_items(items);
         ds.encode(&items_std, hyperparams)
+    }
+
+    fn log_likelihood_ratio_batch_from_summary(
+        &self,
+        summary: &[f64],
+        thetas: &[Vec<f64>],
+    ) -> Result<Vec<f64>, SbiError> {
+        const CHUNK: usize = 64;
+        let d = self.config.param_dim;
+        let sd = self.config.summary_dim;
+        for th in thetas {
+            if th.len() != d {
+                return Err(SbiError::DimensionMismatch {
+                    expected: d,
+                    actual: th.len(),
+                });
+            }
+        }
+        if thetas.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_dim = sd + d;
+        let mut out_all = Vec::with_capacity(thetas.len());
+        let mut inp = vec![0.0; CHUNK.min(thetas.len()) * in_dim];
+        let mut chunk_out = vec![0.0; CHUNK.min(thetas.len())];
+        let mut ws = ResMlpBatchWorkspace::new();
+
+        for chunk in thetas.chunks(CHUNK) {
+            let bs = chunk.len();
+            for (i, th) in chunk.iter().enumerate() {
+                let row = &mut inp[i * in_dim..(i + 1) * in_dim];
+                row[..sd].copy_from_slice(summary);
+                for j in 0..d {
+                    row[sd + j] = (th[j] - self.mu_th[j]) / self.sd_th[j];
+                }
+            }
+            self.ratio_net
+                .forward_batch(&inp[..bs * in_dim], bs, &mut chunk_out[..bs], &mut ws);
+            out_all.extend_from_slice(&chunk_out[..bs]);
+        }
+        Ok(out_all)
     }
 
     fn log_likelihood_ratio_from_summary(
@@ -1130,6 +1178,241 @@ impl TailFlowSbi {
         self.log_prob_posterior(theta, context.data)
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn log_prob_chunk_from_precomp(
+        &self,
+        thetas: &[&[f64]],
+        precomp: &ResMlpTracePrecomp,
+        b0_summary: &[f64],
+        bufs: &mut BackwardOdeScratch,
+    ) -> Vec<f64> {
+        let n = thetas.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let d = self.config.param_dim;
+        let h = self.velocity_net.hidden_dim;
+        let steps = self.config.n_ode_steps;
+        let dt = if steps > 0 { 1.0 / (steps as f64) } else { 0.0 };
+
+        bufs.ensure(n, d, h);
+        let nd = n * d;
+        let x = &mut bufs.x[..nd];
+        for (i, th) in thetas.iter().enumerate() {
+            let row = &mut x[i * d..(i + 1) * d];
+            for j in 0..d {
+                row[j] = (th[j] - self.mu_th[j]) / self.sd_th[j];
+            }
+        }
+        let int_div = &mut bufs.int_div[..n];
+        int_div.fill(0.0);
+
+        let mut rngs = match self.config.divergence {
+            DivergenceMethod::Exact => None,
+            DivergenceMethod::Hutchinson { .. } => Some(vec![
+                Substream::new(
+                    self.config.seed,
+                    PhaseDomain::Production,
+                    99,
+                    0
+                );
+                n
+            ]),
+        };
+
+        let tmp = &mut bufs.tmp[..nd];
+        let k1 = &mut bufs.k1[..nd];
+        let k2 = &mut bufs.k2[..nd];
+        let k3 = &mut bufs.k3[..nd];
+        let k4 = &mut bufs.k4[..nd];
+        let div1 = &mut bufs.div1[..n];
+        let div2 = &mut bufs.div2[..n];
+        let div3 = &mut bufs.div3[..n];
+        let div4 = &mut bufs.div4[..n];
+        let b0_stage = &mut bufs.b0_stage[..h];
+        let ws = &mut bufs.ws;
+
+        for s in 0..steps {
+            let t = 1.0 - (s as f64) * dt;
+            match self.config.integrator {
+                OdeIntegrator::Midpoint => {
+                    // For Midpoint, stage 1 only needs velocity unless Hutchinson RNG advancement
+                    // is required to stay bit-identical with the original stage-1 probe consumption.
+                    let need_stage1_div =
+                        matches!(self.config.divergence, DivergenceMethod::Hutchinson { .. });
+                    self.eval_velocity_and_div_chunk(
+                        x,
+                        t,
+                        b0_summary,
+                        precomp,
+                        n,
+                        rngs.as_deref_mut(),
+                        k1,
+                        if need_stage1_div { Some(div1) } else { None },
+                        b0_stage,
+                        ws,
+                    );
+                    for j in 0..nd {
+                        tmp[j] = x[j] - 0.5 * dt * k1[j];
+                    }
+                    self.eval_velocity_and_div_chunk(
+                        tmp,
+                        t - 0.5 * dt,
+                        b0_summary,
+                        precomp,
+                        n,
+                        rngs.as_deref_mut(),
+                        k2,
+                        Some(div2),
+                        b0_stage,
+                        ws,
+                    );
+                    for j in 0..nd {
+                        x[j] -= dt * k2[j];
+                    }
+                    for i in 0..n {
+                        int_div[i] += dt * div2[i];
+                    }
+                }
+                OdeIntegrator::Rk4 => {
+                    self.eval_velocity_and_div_chunk(
+                        x,
+                        t,
+                        b0_summary,
+                        precomp,
+                        n,
+                        rngs.as_deref_mut(),
+                        k1,
+                        Some(div1),
+                        b0_stage,
+                        ws,
+                    );
+                    for j in 0..nd {
+                        tmp[j] = x[j] - 0.5 * dt * k1[j];
+                    }
+                    self.eval_velocity_and_div_chunk(
+                        tmp,
+                        t - 0.5 * dt,
+                        b0_summary,
+                        precomp,
+                        n,
+                        rngs.as_deref_mut(),
+                        k2,
+                        Some(div2),
+                        b0_stage,
+                        ws,
+                    );
+                    for j in 0..nd {
+                        tmp[j] = x[j] - 0.5 * dt * k2[j];
+                    }
+                    self.eval_velocity_and_div_chunk(
+                        tmp,
+                        t - 0.5 * dt,
+                        b0_summary,
+                        precomp,
+                        n,
+                        rngs.as_deref_mut(),
+                        k3,
+                        Some(div3),
+                        b0_stage,
+                        ws,
+                    );
+                    for j in 0..nd {
+                        tmp[j] = x[j] - dt * k3[j];
+                    }
+                    self.eval_velocity_and_div_chunk(
+                        tmp,
+                        t - dt,
+                        b0_summary,
+                        precomp,
+                        n,
+                        rngs.as_deref_mut(),
+                        k4,
+                        Some(div4),
+                        b0_stage,
+                        ws,
+                    );
+                    let dt6 = dt / 6.0;
+                    for j in 0..nd {
+                        x[j] -= dt6 * (k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j]);
+                    }
+                    for i in 0..n {
+                        int_div[i] += dt6 * (div1[i] + 2.0 * div2[i] + 2.0 * div3[i] + div4[i]);
+                    }
+                }
+            }
+        }
+
+        // log q(theta | y) = log p_0(x_0) - int_0^1 div v_t dt - sum_j ln sd_th[j]
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let x_i = &x[i * d..(i + 1) * d];
+            out.push(self.base_log_prob(x_i) - int_div[i] - self.log_det_sd_th);
+        }
+        out
+    }
+
+    fn log_prob_posterior_batch_from_summary(
+        &self,
+        thetas: &[Vec<f64>],
+        summary: &[f64],
+    ) -> Result<Vec<f64>, SbiError> {
+        let d = self.config.param_dim;
+        for th in thetas {
+            if th.len() != d {
+                return Err(SbiError::DimensionMismatch {
+                    expected: d,
+                    actual: th.len(),
+                });
+            }
+        }
+        if thetas.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let precomp = self.velocity_net.prepare_trace_precomp(d);
+        let b0_summary = self.fold_summary_bias(summary);
+
+        #[cfg(feature = "parallel")]
+        {
+            let n = thetas.len();
+            let chunk_size = if n >= 32 {
+                n.div_ceil(rayon::current_num_threads().max(1))
+                    .clamp(16, 64)
+            } else {
+                n
+            };
+            let out: Vec<f64> = thetas
+                .par_chunks(chunk_size)
+                .map_init(BackwardOdeScratch::new, |scratch, chunk| {
+                    let refs: Vec<&[f64]> = chunk.iter().map(Vec::as_slice).collect();
+                    self.log_prob_chunk_from_precomp(&refs, &precomp, &b0_summary, scratch)
+                })
+                .flatten()
+                .collect();
+            Ok(out)
+        }
+
+        #[cfg(not(feature = "parallel"))]
+        {
+            const CHUNK: usize = 64;
+            let mut scratch = BackwardOdeScratch::new();
+            let mut out = Vec::with_capacity(thetas.len());
+            let mut refs: Vec<&[f64]> = Vec::with_capacity(CHUNK);
+            for chunk in thetas.chunks(CHUNK) {
+                refs.clear();
+                refs.extend(chunk.iter().map(Vec::as_slice));
+                out.extend_from_slice(&self.log_prob_chunk_from_precomp(
+                    &refs,
+                    &precomp,
+                    &b0_summary,
+                    &mut scratch,
+                ));
+            }
+            Ok(out)
+        }
+    }
+
     fn log_prob_posterior_from_summary(
         &self,
         theta: &[f64],
@@ -1141,55 +1424,14 @@ impl TailFlowSbi {
                 actual: theta.len(),
             });
         }
-        let d = self.config.param_dim;
-        let steps = self.config.n_ode_steps;
-        let dt = 1.0 / (steps as f64);
-
-        let mut x = self.standardize_theta(theta);
-        let mut int_div = 0.0;
-        let mut tmp = vec![0.0; d];
-        let mut rng = Substream::new(self.config.seed, PhaseDomain::Production, 99, 0);
-
-        for s in 0..steps {
-            let t = 1.0 - (s as f64) * dt;
-            match self.config.integrator {
-                OdeIntegrator::Midpoint => {
-                    let (k1, _) = self.eval_velocity_and_div(&x, t, summary, &mut rng);
-                    for j in 0..d {
-                        tmp[j] = x[j] - 0.5 * dt * k1[j];
-                    }
-                    let (k2, div2) =
-                        self.eval_velocity_and_div(&tmp, t - 0.5 * dt, summary, &mut rng);
-                    for j in 0..d {
-                        x[j] -= dt * k2[j];
-                    }
-                    int_div += dt * div2;
-                }
-                OdeIntegrator::Rk4 => {
-                    let (k1, div1) = self.eval_velocity_and_div(&x, t, summary, &mut rng);
-                    for j in 0..d {
-                        tmp[j] = x[j] - 0.5 * dt * k1[j];
-                    }
-                    let (k2, div2) =
-                        self.eval_velocity_and_div(&tmp, t - 0.5 * dt, summary, &mut rng);
-                    for j in 0..d {
-                        tmp[j] = x[j] - 0.5 * dt * k2[j];
-                    }
-                    let (k3, div3) =
-                        self.eval_velocity_and_div(&tmp, t - 0.5 * dt, summary, &mut rng);
-                    for j in 0..d {
-                        tmp[j] = x[j] - dt * k3[j];
-                    }
-                    let (k4, div4) = self.eval_velocity_and_div(&tmp, t - dt, summary, &mut rng);
-                    for j in 0..d {
-                        x[j] -= (dt / 6.0) * (k1[j] + 2.0 * k2[j] + 2.0 * k3[j] + k4[j]);
-                    }
-                    int_div += (dt / 6.0) * (div1 + 2.0 * div2 + 2.0 * div3 + div4);
-                }
-            }
-        }
-        // log q(theta | y) = log p_0(x_0) - int_0^1 div v_t dt - sum_j ln sd_th[j]
-        Ok(self.base_log_prob(&x) - int_div - self.log_det_sd_th)
+        let precomp = self
+            .velocity_net
+            .prepare_trace_precomp(self.config.param_dim);
+        let b0_summary = self.fold_summary_bias(summary);
+        let mut scratch = BackwardOdeScratch::new();
+        let refs = [theta];
+        let out = self.log_prob_chunk_from_precomp(&refs, &precomp, &b0_summary, &mut scratch);
+        Ok(out[0])
     }
 
     /// Evaluate approximate `log q_psi(theta | y_obs)` by integrating the flow ODE backward from `t = 1`
@@ -1200,6 +1442,20 @@ impl TailFlowSbi {
     pub fn log_prob_posterior(&self, theta: &[f64], y_obs: &[f64]) -> Result<f64, SbiError> {
         let summary = self.encode_summary(y_obs)?;
         self.log_prob_posterior_from_summary(theta, &summary)
+    }
+
+    /// Evaluate approximate `log q_psi(theta_i | y_obs)` for a batch of particles `thetas` using
+    /// batched backward ODE integration and analytical `O(H^2)` `ResMLP` Jacobian trace.
+    ///
+    /// # Errors
+    /// Returns [`SbiError::DimensionMismatch`] on dimension mismatch.
+    pub fn log_prob_posterior_batch(
+        &self,
+        thetas: &[Vec<f64>],
+        y_obs: &[f64],
+    ) -> Result<Vec<f64>, SbiError> {
+        let summary = self.encode_summary(y_obs)?;
+        self.log_prob_posterior_batch_from_summary(thetas, &summary)
     }
 
     /// Evaluate approximate `log q_psi(theta | items, hyperparams)` for an exchangeable trial set.
@@ -2242,33 +2498,10 @@ impl TailFlowSbi {
         proposal_draws: &[Vec<f64>],
         new_prior_log_prob: &mut dyn FnMut(&[f64]) -> f64,
     ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), SbiError> {
-        #[cfg(feature = "parallel")]
-        let model_terms: Vec<Result<(f64, f64), SbiError>> = proposal_draws
-            .par_iter()
-            .map(|th| {
-                let lp_q = self.log_prob_posterior_from_summary(th, summary)?;
-                let lr = self.log_likelihood_ratio_from_summary(summary, th)?;
-                Ok((lp_q, lr))
-            })
-            .collect();
-        #[cfg(not(feature = "parallel"))]
-        let model_terms: Vec<Result<(f64, f64), SbiError>> = proposal_draws
-            .iter()
-            .map(|th| {
-                let lp_q = self.log_prob_posterior_from_summary(th, summary)?;
-                let lr = self.log_likelihood_ratio_from_summary(summary, th)?;
-                Ok((lp_q, lr))
-            })
-            .collect();
-
-        let n = proposal_draws.len();
-        let mut lp_q_vec = Vec::with_capacity(n);
-        let mut lr_vec = Vec::with_capacity(n);
-        let mut lp_new_vec = Vec::with_capacity(n);
-        for (th, res) in proposal_draws.iter().zip(model_terms) {
-            let (lp_q, lr) = res?;
-            lp_q_vec.push(lp_q);
-            lr_vec.push(lr);
+        let lp_q_vec = self.log_prob_posterior_batch_from_summary(proposal_draws, summary)?;
+        let lr_vec = self.log_likelihood_ratio_batch_from_summary(summary, proposal_draws)?;
+        let mut lp_new_vec = Vec::with_capacity(proposal_draws.len());
+        for th in proposal_draws {
             lp_new_vec.push(new_prior_log_prob(th));
         }
         Ok((lp_new_vec, lr_vec, lp_q_vec))
@@ -2511,28 +2744,11 @@ impl TailFlowSbi {
             });
         }
         let draws = self.sample_posterior_from_summary(n_probe_draws, summary, rng);
-        #[cfg(feature = "parallel")]
-        let model_terms: Vec<Result<(f64, f64), SbiError>> = draws
-            .par_iter()
-            .map(|th| {
-                let lp_q = self.log_prob_posterior_from_summary(th, summary)?;
-                let lr = self.log_likelihood_ratio_from_summary(summary, th)?;
-                Ok((lp_q, lr))
-            })
-            .collect();
-        #[cfg(not(feature = "parallel"))]
-        let model_terms: Vec<Result<(f64, f64), SbiError>> = draws
-            .iter()
-            .map(|th| {
-                let lp_q = self.log_prob_posterior_from_summary(th, summary)?;
-                let lr = self.log_likelihood_ratio_from_summary(summary, th)?;
-                Ok((lp_q, lr))
-            })
-            .collect();
+        let lp_q_vec = self.log_prob_posterior_batch_from_summary(&draws, summary)?;
+        let lr_vec = self.log_likelihood_ratio_batch_from_summary(summary, &draws)?;
 
         let mut diffs = Vec::with_capacity(n_probe_draws);
-        for (th, res) in draws.iter().zip(model_terms) {
-            let (lp_q, lr) = res?;
+        for ((th, lp_q), lr) in draws.iter().zip(lp_q_vec).zip(lr_vec) {
             let lp_prior = train_prior_log_prob(th);
             if lp_q.is_finite() && lr.is_finite() && lp_prior.is_finite() {
                 diffs.push(lp_q - (lp_prior + lr));
@@ -2660,14 +2876,12 @@ impl TailFlowSbi {
         let frac = keep_fraction.clamp(0.2, 1.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let n_prop = ((n_local_sims as f64) / frac).ceil() as usize;
-        let candidates = self.sample_posterior(n_prop, y_obs, rng)?;
+        let summary = self.encode_summary(y_obs)?;
+        let candidates = self.sample_posterior_from_summary(n_prop, &summary, rng);
 
         // Truncate to top-density draws around y_obs
-        let mut scored: Vec<(f64, Vec<f64>)> = Vec::with_capacity(n_prop);
-        for th in candidates {
-            let lp = self.log_prob_posterior(&th, y_obs)?;
-            scored.push((lp, th));
-        }
+        let lps = self.log_prob_posterior_batch_from_summary(&candidates, &summary)?;
+        let mut scored: Vec<(f64, Vec<f64>)> = lps.into_iter().zip(candidates).collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         scored.truncate(n_local_sims);
 
@@ -2779,6 +2993,65 @@ impl TailFlowSbi {
             final_flow_loss,
             final_ratio_loss,
         })
+    }
+}
+
+struct BackwardOdeScratch {
+    x: Vec<f64>,
+    tmp: Vec<f64>,
+    k1: Vec<f64>,
+    k2: Vec<f64>,
+    k3: Vec<f64>,
+    k4: Vec<f64>,
+    int_div: Vec<f64>,
+    div1: Vec<f64>,
+    div2: Vec<f64>,
+    div3: Vec<f64>,
+    div4: Vec<f64>,
+    b0_stage: Vec<f64>,
+    ws: ResMlpDivWorkspace,
+}
+
+impl BackwardOdeScratch {
+    fn new() -> Self {
+        Self {
+            x: Vec::new(),
+            tmp: Vec::new(),
+            k1: Vec::new(),
+            k2: Vec::new(),
+            k3: Vec::new(),
+            k4: Vec::new(),
+            int_div: Vec::new(),
+            div1: Vec::new(),
+            div2: Vec::new(),
+            div3: Vec::new(),
+            div4: Vec::new(),
+            b0_stage: Vec::new(),
+            ws: ResMlpDivWorkspace::new(),
+        }
+    }
+
+    fn ensure(&mut self, n: usize, d: usize, h: usize) {
+        let nd = n * d;
+        if self.x.len() < nd {
+            self.x.resize(nd, 0.0);
+            self.tmp.resize(nd, 0.0);
+            self.k1.resize(nd, 0.0);
+            self.k2.resize(nd, 0.0);
+            self.k3.resize(nd, 0.0);
+            self.k4.resize(nd, 0.0);
+        }
+        if self.int_div.len() < n {
+            self.int_div.resize(n, 0.0);
+            self.div1.resize(n, 0.0);
+            self.div2.resize(n, 0.0);
+            self.div3.resize(n, 0.0);
+            self.div4.resize(n, 0.0);
+        }
+        if self.b0_stage.len() < h {
+            self.b0_stage.resize(h, 0.0);
+        }
+        self.ws.ensure(n, h, d);
     }
 }
 
