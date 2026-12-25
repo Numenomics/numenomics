@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use numenomics_kernels::v06_checkers::{
     v06_cpr_color_conflict, v06_ir_pass_admit_structural, v06_schur_block_dims_valid,
@@ -17,10 +17,7 @@ use crate::graph::expr::apply_un;
 use crate::graph::{BinOp, Expr, FactorGraph, FactorKind, LocalTape, PrecisionKind, TNode, UnOp};
 use crate::scalar::Real;
 use crate::schema::{SupportConstraint, VarType};
-use crate::stan_mir::{
-    AffinePeel, LiftLevel, LiftOptions, lift_density, lift_density_peeled,
-    lift_stan_mir_with_options,
-};
+use crate::stan_mir::{AffinePeel, LiftLevel, LiftOptions, Prepared};
 
 /// Mean tape length beyond which a model is compiled from its source instead of its graph.
 const MAX_NODES_PER_FACTOR: usize = 64;
@@ -350,6 +347,51 @@ pub struct WoodburyLinearBlock {
     pub requires_affine_peel: bool,
 }
 
+/// Lazily compiled source density for [`ModelGraph::compile_density`], deferring unpeeled
+/// density lowering until actually requested while preserving `Clone`, `Debug`, `Send`, and `Sync`.
+#[derive(Clone)]
+struct LazySourceDensity(Arc<LazySourceDensityInner>);
+
+struct LazySourceDensityInner {
+    compiled: OnceLock<Result<CompiledDensity, String>>,
+    pending: Mutex<Option<Prepared>>,
+}
+
+impl LazySourceDensity {
+    fn deferred(prepared: Prepared) -> Self {
+        Self(Arc::new(LazySourceDensityInner {
+            compiled: OnceLock::new(),
+            pending: Mutex::new(Some(prepared)),
+        }))
+    }
+
+    fn get_or_compile(&self) -> Result<CompiledDensity, String> {
+        self.0
+            .compiled
+            .get_or_init(|| {
+                let prepared = self
+                    .0
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                match prepared {
+                    Some(p) => p.into_density(),
+                    None => Err("deferred source density state already consumed".into()),
+                }
+            })
+            .clone()
+    }
+}
+
+impl std::fmt::Debug for LazySourceDensity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazySourceDensity")
+            .field("compiled", &self.0.compiled.get())
+            .finish()
+    }
+}
+
 /// PPL-agnostic structural model graph consumed by Cascade v0.6 passes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelGraph {
@@ -379,10 +421,10 @@ pub struct ModelGraph {
     pub hoisted_linear_predictors: usize,
     /// Underlying typed factor graph.
     pub graph: FactorGraph,
-    /// Density compiled from the model source, or why that failed, where [`Self::graph`] is
-    /// not the complete density in the original coordinates.
+    /// Lazily compiled density from the model source, where [`Self::graph`] is not the
+    /// complete density in the original coordinates.
     #[serde(skip)]
-    source_density: Option<Result<CompiledDensity, String>>,
+    source_density: Option<LazySourceDensity>,
     /// Density compiled directly in post-affine-peel coordinates `u = A * z + b`, when
     /// [`Self::affine_peel`] is `Some`.
     #[serde(skip)]
@@ -394,12 +436,11 @@ impl ModelGraph {
     /// and Stan JSON data, enabling Pass 0 leading affine peeling.
     ///
     /// # Errors
-    /// Returns any parse, data, or lifting error from [`lift_stan_mir_with_options`].
+    /// Returns any parse, data, or lifting error from [`crate::stan_mir::lift_stan_mir_with_options`].
     pub fn from_stan_mir(mir: &str, info: Option<&str>, data_json: &str) -> IrResult<Self> {
-        let lifted = lift_stan_mir_with_options(
-            mir,
+        let prepared = Prepared::new(mir, data_json)?;
+        let lifted = prepared.lift_with_options(
             info,
-            data_json,
             LiftOptions {
                 peel_leading_affine: true,
             },
@@ -421,9 +462,6 @@ impl ModelGraph {
             }
         }
         mg.has_log_sum_exp = lifted.report.has_log_sum_exp;
-        if has_peel || !compiles_well(&mg.graph) {
-            mg.source_density = Some(lift_density(mir, data_json));
-        }
         if let Some(peel) = &mg.affine_peel {
             let graph_peeled = if compiles_well(&mg.graph) && !mg.graph.factors().is_empty() {
                 CompiledDensity::compile(&mg.graph)
@@ -432,8 +470,11 @@ impl ModelGraph {
             };
             mg.peeled_source_density = Some(match graph_peeled {
                 Ok(density) => Ok(density),
-                Err(_) => lift_density_peeled(mir, data_json, peel),
+                Err(_) => prepared.lift_density_peeled(peel),
             });
+        }
+        if has_peel || !compiles_well(&mg.graph) {
+            mg.source_density = Some(LazySourceDensity::deferred(prepared));
         }
         Ok(mg)
     }
@@ -478,7 +519,7 @@ impl ModelGraph {
     /// Returns the reason if some part of the model is not covered.
     pub fn compile_density(&self) -> Result<CompiledDensity, String> {
         match &self.source_density {
-            Some(density) => density.clone(),
+            Some(density) => density.get_or_compile(),
             None if self.graph.factors().is_empty() => Err("a model without factors".into()),
             None => CompiledDensity::compile(&self.graph),
         }

@@ -651,6 +651,37 @@ impl AffinePeel {
         })
     }
 
+    /// `true` iff this peel has the same `(dim, peeled_var, matrix_a, shift_b)` as a
+    /// freshly extracted leading affine map and carries a structurally valid finite inverse
+    /// and log-determinant. By matrix inverse uniqueness, matching `(A, b)` lets a
+    /// subsequent peel pass reuse `matrix_a_inv` and `log_abs_det_a` in `O(d^2)` without
+    /// repeating `O(d^3)` inversion.
+    #[must_use]
+    pub(crate) fn matches_linear_map(
+        &self,
+        matrix_a: &[f64],
+        shift_b: &[f64],
+        dim: usize,
+        var: &str,
+    ) -> bool {
+        self.dim == dim
+            && self.peeled_var == var
+            && self.matrix_a.len() == matrix_a.len()
+            && self.shift_b.len() == shift_b.len()
+            && self.matrix_a_inv.len() == dim * dim
+            && self.log_abs_det_a.is_finite()
+            && self
+                .matrix_a
+                .iter()
+                .zip(matrix_a)
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+            && self
+                .shift_b
+                .iter()
+                .zip(shift_b)
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
     /// The composition `self . first`, i.e. `z -> A2 (A1 z + b1) + b2`, with inverse
     /// `A1^{-1} A2^{-1}` and `ln|det A2| + ln|det A1|`. `None` if dimensions mismatch, any
     /// entry is non-finite, or the composed inverse does not verify numerically.
@@ -706,23 +737,45 @@ impl AffinePeel {
 }
 
 fn matmul_row_major(a: &[f64], b: &[f64], d: usize) -> Vec<f64> {
-    let mut out = vec![0.0; d * d];
-    for (row, a_row) in out.chunks_exact_mut(d).zip(a.chunks_exact(d)) {
-        for (x, b_row) in a_row.iter().zip(b.chunks_exact(d)) {
-            for (o, y) in row.iter_mut().zip(b_row) {
-                *o += x * y;
+    if d == 0 {
+        return Vec::new();
+    }
+    #[cfg(feature = "faer")]
+    {
+        use faer::linalg::matmul::matmul;
+        use faer::{Accum, MatMut, MatRef, Par};
+        let mut out = vec![0.0; d * d];
+        matmul(
+            MatMut::from_row_major_slice_mut(&mut out, d, d),
+            Accum::Replace,
+            MatRef::from_row_major_slice(a, d, d),
+            MatRef::from_row_major_slice(b, d, d),
+            1.0_f64,
+            Par::Seq,
+        );
+        out
+    }
+    #[cfg(not(feature = "faer"))]
+    {
+        let mut out = vec![0.0; d * d];
+        for (row, a_row) in out.chunks_exact_mut(d).zip(a.chunks_exact(d)) {
+            for (x, b_row) in a_row.iter().zip(b.chunks_exact(d)) {
+                for (o, y) in row.iter_mut().zip(b_row) {
+                    *o += x * y;
+                }
             }
         }
+        out
     }
-    out
 }
 
 /// Whether `a * inv` is the identity to `1e-8` in the maximum norm.
 fn is_inverse(a: &[f64], inv: &[f64], d: usize) -> bool {
-    matmul_row_major(a, inv, d)
-        .iter()
-        .enumerate()
-        .all(|(k, x)| (x - if k % (d + 1) == 0 { 1.0 } else { 0.0 }).abs() < 1e-8)
+    d > 0
+        && matmul_row_major(a, inv, d)
+            .iter()
+            .enumerate()
+            .all(|(k, x)| (x - if k % (d + 1) == 0 { 1.0 } else { 0.0 }).abs() < 1e-8)
 }
 
 /// Options controlling `stanc3` MIR lifting.
@@ -792,17 +845,22 @@ pub fn lift_stan_mir_with_options(
     data_json: &str,
     options: LiftOptions,
 ) -> IrResult<LiftedModel> {
+    Prepared::new(mir, data_json)?.into_lift_with_options(info, options)
+}
+
+fn lift_exec_with_options(
+    mut ex: Exec,
+    params: &[ParamDecl],
+    log_prob: &Sexp,
+    info: Option<&str>,
+    options: LiftOptions,
+) -> IrResult<LiftedModel> {
     let info = info.map(parse_info).transpose()?;
-    let Prepared {
-        mut ex,
-        params,
-        log_prob,
-    } = Prepared::new(mir, data_json)?;
     ex.peel_enabled = options.peel_leading_affine;
-    let typed = ex.bind_parameters(&params);
+    let typed = ex.bind_parameters(params);
     let mut l0_reason = typed.as_ref().err().map(ToString::to_string);
     if l0_reason.is_none()
-        && let Err(e) = ex.exec_log_prob(&log_prob)
+        && let Err(e) = ex.exec_log_prob(log_prob)
     {
         l0_reason = Some(e.to_string());
     }
@@ -836,7 +894,7 @@ pub fn lift_stan_mir_with_options(
         report.level = LiftLevel::L0;
         report.l0_reason = Some(reason);
         report.statements.clear();
-        let (mut g, bindings) = ex.l0_blocks(&params)?;
+        let (mut g, bindings) = ex.l0_blocks(params)?;
         let all: Vec<Expr> = (0..g.n_slots()).map(Expr::Slot).collect();
         g.add_factor(
             "log_prob",
@@ -870,15 +928,22 @@ pub fn lift_stan_mir_with_options(
 /// the name: `(name, constrained type, unconstrained type, transform)`.
 type ParamDecl = (String, Sexp, Sexp, Sexp);
 
-/// A parsed program after `prepare_data` has run.
-struct Prepared {
-    ex: Exec,
+/// A parsed program after `prepare_data` has run, reusable across structural lifting and
+/// density lowering without re-parsing MIR text or JSON data.
+#[derive(Clone, Debug)]
+pub(crate) struct Prepared {
+    data_scope: Scope,
+    user_fns: BTreeMap<String, UserFnEntry>,
+    data_only: BTreeSet<String>,
+    index_arrays: BTreeSet<String>,
+    has_log_sum_exp: bool,
+    budget: usize,
     params: Vec<ParamDecl>,
     log_prob: Sexp,
 }
 
 impl Prepared {
-    fn new(mir: &str, data_json: &str) -> IrResult<Self> {
+    pub(crate) fn new(mir: &str, data_json: &str) -> IrResult<Self> {
         let prog = Sexp::parse(mir)?.strip_meta();
         let data: Json = serde_json::from_str(data_json).map_err(|e| IrError::Parse {
             offset: e.column(),
@@ -941,11 +1006,92 @@ impl Prepared {
                     .unwrap_or(Sexp::Atom("Identity".into())),
             ));
         }
+        let data_scope = ex.scopes.into_iter().next().unwrap_or_default();
         Ok(Self {
-            ex,
+            data_scope,
+            user_fns: ex.user_fns,
+            data_only: ex.data_only,
+            index_arrays: ex.index_arrays,
+            has_log_sum_exp: ex.has_log_sum_exp,
+            budget: ex.budget,
             params,
             log_prob: log_prob.clone(),
         })
+    }
+
+    fn into_exec(self) -> (Exec, Vec<ParamDecl>, Sexp) {
+        let mut ex = Exec::new();
+        ex.scopes[0] = self.data_scope;
+        ex.user_fns = self.user_fns;
+        ex.data_only = self.data_only;
+        ex.index_arrays = self.index_arrays;
+        ex.has_log_sum_exp = self.has_log_sum_exp;
+        ex.budget = self.budget;
+        (ex, self.params, self.log_prob)
+    }
+
+    fn to_exec(&self) -> Exec {
+        let mut ex = Exec::new();
+        ex.scopes[0].clone_from(&self.data_scope);
+        ex.user_fns.clone_from(&self.user_fns);
+        ex.data_only.clone_from(&self.data_only);
+        ex.index_arrays.clone_from(&self.index_arrays);
+        ex.has_log_sum_exp = self.has_log_sum_exp;
+        ex.budget = self.budget;
+        ex
+    }
+
+    pub(crate) fn lift_with_options(
+        &self,
+        info: Option<&str>,
+        options: LiftOptions,
+    ) -> IrResult<LiftedModel> {
+        lift_exec_with_options(self.to_exec(), &self.params, &self.log_prob, info, options)
+    }
+
+    pub(crate) fn into_lift_with_options(
+        self,
+        info: Option<&str>,
+        options: LiftOptions,
+    ) -> IrResult<LiftedModel> {
+        let (ex, params, log_prob) = self.into_exec();
+        lift_exec_with_options(ex, &params, &log_prob, info, options)
+    }
+
+    pub(crate) fn into_density(self) -> Result<CompiledDensity, String> {
+        let lift = || -> IrResult<DensityBuilder> {
+            let (mut ex, params, log_prob) = self.into_exec();
+            ex.density_only = true;
+            ex.bind_parameters(&params)?;
+            ex.exec_log_prob(&log_prob)?;
+            ex.density
+                .take()
+                .ok_or_else(|| unsupported("a model without parameters"))
+        };
+        lift().map_err(|e| e.to_string())?.finish()
+    }
+
+    pub(crate) fn lift_density_peeled(
+        &self,
+        expected_peel: &AffinePeel,
+    ) -> Result<CompiledDensity, String> {
+        let lift = || -> IrResult<DensityBuilder> {
+            let mut ex = self.to_exec();
+            ex.density_only = true;
+            ex.peel_enabled = true;
+            ex.expected_peel = Some(expected_peel.clone());
+            ex.bind_parameters(&self.params)?;
+            ex.exec_log_prob(&self.log_prob)?;
+            if ex.affine_peel.as_ref() != Some(expected_peel) {
+                return Err(unsupported(
+                    "peeled density affine map did not match structural peel",
+                ));
+            }
+            ex.density
+                .take()
+                .ok_or_else(|| unsupported("a model without parameters"))
+        };
+        lift().map_err(|e| e.to_string())?.finish()
     }
 }
 
@@ -958,17 +1104,11 @@ impl Prepared {
 ///
 /// # Errors
 /// Returns what the compiled density does not cover. Nothing is approximated.
+#[allow(dead_code)]
 pub(crate) fn lift_density(mir: &str, data_json: &str) -> Result<CompiledDensity, String> {
-    let lift = || -> IrResult<DensityBuilder> {
-        let mut p = Prepared::new(mir, data_json)?;
-        p.ex.density_only = true;
-        p.ex.bind_parameters(&p.params)?;
-        p.ex.exec_log_prob(&p.log_prob)?;
-        p.ex.density
-            .take()
-            .ok_or_else(|| unsupported("a model without parameters"))
-    };
-    lift().map_err(|e| e.to_string())?.finish()
+    Prepared::new(mir, data_json)
+        .map_err(|e| e.to_string())?
+        .into_density()
 }
 
 /// Compile the log-density of a Stan model directly in peeled coordinates `u = A * z + b`,
@@ -978,27 +1118,15 @@ pub(crate) fn lift_density(mir: &str, data_json: &str) -> Result<CompiledDensity
 /// # Errors
 /// Returns why the model could not be compiled in peeled coordinates or why its leading
 /// affine map did not match `expected_peel`.
+#[allow(dead_code)]
 pub(crate) fn lift_density_peeled(
     mir: &str,
     data_json: &str,
     expected_peel: &AffinePeel,
 ) -> Result<CompiledDensity, String> {
-    let lift = || -> IrResult<DensityBuilder> {
-        let mut p = Prepared::new(mir, data_json)?;
-        p.ex.density_only = true;
-        p.ex.peel_enabled = true;
-        p.ex.bind_parameters(&p.params)?;
-        p.ex.exec_log_prob(&p.log_prob)?;
-        if p.ex.affine_peel.as_ref() != Some(expected_peel) {
-            return Err(unsupported(
-                "peeled density affine map did not match structural peel",
-            ));
-        }
-        p.ex.density
-            .take()
-            .ok_or_else(|| unsupported("a model without parameters"))
-    };
-    lift().map_err(|e| e.to_string())?.finish()
+    Prepared::new(mir, data_json)
+        .map_err(|e| e.to_string())?
+        .lift_density_peeled(expected_peel)
 }
 
 const WHITELIST: [&str; 25] = [
@@ -1198,12 +1326,82 @@ fn parse_functions_block(fns: &Sexp, out: &mut BTreeMap<String, UserFnEntry>) {
     }
 }
 
-/// Invert a row-major `d x d` matrix via Gaussian elimination with partial pivoting.
+/// Invert a row-major `d x d` matrix via blocked partial-pivoting LU (`faer`, `Par::Seq`)
+/// when the `faer` feature is enabled, or scalar Gauss-Jordan with partial pivoting otherwise.
 /// Returns `(matrix_a_inv, log_abs_det_a)` iff `||A * A_inv - I||_inf < 1e-8` and finite.
 fn invert_matrix_row_major(a: &[f64], d: usize) -> Option<(Vec<f64>, f64)> {
     if a.len() != d * d || d == 0 || a.iter().any(|x| !x.is_finite()) {
         return None;
     }
+    #[cfg(feature = "faer")]
+    {
+        invert_matrix_row_major_faer(a, d)
+    }
+    #[cfg(not(feature = "faer"))]
+    {
+        invert_matrix_row_major_scalar(a, d)
+    }
+}
+
+#[cfg(feature = "faer")]
+fn invert_matrix_row_major_faer(a: &[f64], d: usize) -> Option<(Vec<f64>, f64)> {
+    use faer::dyn_stack::{MemBuffer, MemStack};
+    use faer::linalg::lu::partial_pivoting::{factor, inverse};
+    use faer::{MatMut, MatRef, Par, Spec};
+
+    // Row-major `A` is column-major `A^T`. Factoring and inverting `A^T` directly in
+    // column-major storage yields `(A^T)^{-1} = (A^{-1})^T` in column-major order, which is
+    // row-major `A^{-1}` with zero input/output transposes and `|det(A^T)| = |det(A)|`.
+    let mut lu_buf = a.to_vec();
+    let mut perm_fwd = vec![0usize; d];
+    let mut perm_bwd = vec![0usize; d];
+
+    let factor_req = factor::lu_in_place_scratch::<usize, f64>(d, d, Par::Seq, Spec::default());
+    let inv_req = inverse::inverse_scratch::<usize, f64>(d, Par::Seq);
+    let mut scratch = MemBuffer::new(factor_req.or(inv_req));
+
+    let (_, row_perm) = factor::lu_in_place(
+        MatMut::from_column_major_slice_mut(&mut lu_buf, d, d),
+        &mut perm_fwd,
+        &mut perm_bwd,
+        Par::Seq,
+        MemStack::new(&mut scratch),
+        Spec::default(),
+    );
+
+    // `P * A^T = L * U` with `L` unit lower triangular and `|det P| = 1`, so
+    // `ln |det A| = ln |det A^T| = sum_i ln |U_ii|`.
+    let mut log_abs_det = 0.0_f64;
+    for i in 0..d {
+        let diag = lu_buf[i * d + i].abs();
+        if !diag.is_finite() || diag == 0.0 {
+            return None;
+        }
+        log_abs_det += diag.ln();
+    }
+    if !log_abs_det.is_finite() {
+        return None;
+    }
+
+    let mut inv = vec![0.0; d * d];
+    let lu_ref = MatRef::from_column_major_slice(&lu_buf, d, d);
+    inverse::inverse(
+        MatMut::from_column_major_slice_mut(&mut inv, d, d),
+        lu_ref,
+        lu_ref,
+        row_perm,
+        Par::Seq,
+        MemStack::new(&mut scratch),
+    );
+
+    if inv.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    is_inverse(a, &inv, d).then_some((inv, log_abs_det))
+}
+
+#[cfg(not(feature = "faer"))]
+fn invert_matrix_row_major_scalar(a: &[f64], d: usize) -> Option<(Vec<f64>, f64)> {
     let mut aug = vec![0.0; d * 2 * d];
     for i in 0..d {
         for j in 0..d {
@@ -1310,6 +1508,10 @@ struct Exec {
     in_target_expr: bool,
     peel_enabled: bool,
     affine_peel: Option<AffinePeel>,
+    /// Pre-verified peel from the structural pass; when present, `try_peel_affine` verifies
+    /// `(dim, peeled_var, matrix_a, shift_b)` in `O(d^2)` and reuses `matrix_a_inv` and
+    /// `log_abs_det_a` instead of re-inverting `A`.
+    expected_peel: Option<AffinePeel>,
     budget: usize,
     /// Set while a `for` loop is being unrolled in [`Mode::Model`].
     unrolling: Option<LoopCarried>,
@@ -1489,6 +1691,7 @@ impl Exec {
             in_target_expr: false,
             peel_enabled: false,
             affine_peel: None,
+            expected_peel: None,
             budget: DATA_OP_BUDGET,
             unrolling: None,
         }
@@ -2311,15 +2514,22 @@ impl Exec {
         let Some((matrix_a, shift_b)) = self.match_leading_affine(rhs, &source, d) else {
             return false;
         };
-        let Some(map) = AffinePeel::new(matrix_a, shift_b, d, target_name) else {
-            return false;
-        };
-        let map = match &self.affine_peel {
-            None => map,
-            Some(first) => match map.after(first) {
-                Some(composed) => composed,
-                None => return false,
-            },
+        let map = if self.affine_peel.is_none()
+            && let Some(expected) = &self.expected_peel
+            && expected.matches_linear_map(&matrix_a, &shift_b, d, target_name)
+        {
+            expected.clone()
+        } else {
+            let Some(m) = AffinePeel::new(matrix_a, shift_b, d, target_name) else {
+                return false;
+            };
+            match &self.affine_peel {
+                None => m,
+                Some(first) => match m.after(first) {
+                    Some(composed) => composed,
+                    None => return false,
+                },
+            }
         };
         self.affine_peel = Some(map);
         let u_tensor = Tensor {
