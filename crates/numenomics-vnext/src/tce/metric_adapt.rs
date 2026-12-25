@@ -30,7 +30,31 @@
 //!
 //! All operations are deterministic, allocation-light, and WASM-clean (`--no-default-features`).
 
-use numenomics_core::rng::Substream;
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::evd::{
+    ComputeEigenvectors, SelfAdjointEvdParams, self_adjoint_evd, self_adjoint_evd_scratch,
+};
+use faer::linalg::householder::{
+    apply_block_householder_sequence_on_the_left_in_place_scratch,
+    apply_block_householder_sequence_on_the_left_in_place_with_conj,
+};
+use faer::linalg::matmul::matmul;
+use faer::linalg::qr::no_pivoting::factor::{
+    qr_in_place, qr_in_place_scratch, recommended_block_size,
+};
+use faer::{Accum, Auto, Conj, Mat, Par, Spec};
+use numenomics_core::rng::{PhaseDomain, Substream};
+
+/// Dimension threshold for exact BLAS-3 Gram + symmetric EVD vs. randomized block
+/// subspace iteration in [`LowRankDiagMetric::from_draws_and_grads`].
+const EXACT_EVD_MAX_DIM: usize = 256;
+
+/// Divide-and-conquer recursion threshold for `faer::linalg::evd::self_adjoint_evd`.
+const FAER_DC_THRESHOLD: usize = 32;
+
+/// Deterministic seed for randomized block subspace iteration in `from_draws_and_grads`.
+const SUBSPACE_ITER_SEED: u64 = 0x4D45_5452_4943_5152;
 
 /// Compute weighted (or uniform) mean and variance per coordinate.
 ///
@@ -280,8 +304,21 @@ impl LowRankDiagMetric {
         m
     }
 
+    /// Construct from already-orthonormal whitened directions `basis` and positive
+    /// eigenvalues `eigvals` (produced by symmetric EVD or thin QR).
+    fn from_orthonormal_parts(diag: Vec<f64>, basis: Vec<Vec<f64>>, eigvals: Vec<f64>) -> Self {
+        let mut m = Self::diagonal(diag);
+        m.sqrt_eigvals = eigvals.iter().map(|&l| l.sqrt()).collect();
+        m.inv_sqrt_eigvals = m.sqrt_eigvals.iter().map(|&s| s.recip()).collect();
+        m.basis = basis;
+        m.eigvals = eigvals;
+        m
+    }
+
     /// Fit a low-rank + diagonal Fisher-draw geometric-mean metric from draws and gradients
-    /// using matrix-free deflated power iteration (`O(max_rank * n * d)`).
+    /// using BLAS-3 `faer` (`Par::Seq`) exact symmetric EVD (for `d <= 256` or large rank)
+    /// or deterministic Philox-seeded randomized block subspace iteration with thin QR
+    /// (for `d > 256` and small `max_rank`).
     ///
     /// `max_rank` bounds the number of low-rank directions (e.g. `0` yields pure diagonal
     /// Nutpie adaptation; `r > 0` captures the top `r` correlated ridge/funnel directions).
@@ -291,175 +328,149 @@ impl LowRankDiagMetric {
         weights: Option<&[f64]>,
         max_rank: usize,
     ) -> Self {
-        let diag = geometric_mean_diag_inv_mass(draws, grads, weights);
-        let d = diag.len();
+        let d = draws.first().map_or(0, |s| s.len());
         let n = draws.len();
-        if max_rank == 0 || d < 2 || n < 2 || grads.len() != n {
+        if n == 0 || d == 0 || grads.len() != n {
+            let diag = geometric_mean_diag_inv_mass(draws, grads, weights);
             return Self::diagonal(diag);
         }
 
-        let (mean_x, _) = weighted_mean_and_var(draws, weights);
-        let (mean_g, _) = weighted_mean_and_var(grads, weights);
+        let (mean_x, draw_var) = weighted_mean_and_var(draws, weights);
+        let (mean_g, grad_var) = weighted_mean_and_var(grads, weights);
+        let diag: Vec<f64> = draw_var
+            .into_iter()
+            .zip(grad_var)
+            .map(|(v, g)| safe_geom_mean_ratio(v, g))
+            .collect();
 
-        // Normalized sample weights with reliability denominator.
-        let mut w_norm = vec![0.0; n];
-        let denom = match weights {
+        if max_rank == 0 || d < 2 || n < 2 {
+            return Self::diagonal(diag);
+        }
+
+        // Normalized sample weights with reliability denominator -> row scale sqrt(w_i / denom).
+        let mut row_scale = vec![0.0_f64; n];
+        match weights {
             None => {
-                let inv_n = 1.0 / n as f64;
-                w_norm.fill(inv_n);
-                (n - 1) as f64 / n as f64
+                let s = (1.0 / (n - 1) as f64).sqrt();
+                row_scale.fill(s);
             }
             Some(wr) => {
-                let s: f64 = wr
+                let w_sum: f64 = wr
                     .iter()
                     .copied()
                     .filter(|x| x.is_finite() && *x > 0.0)
                     .sum();
-                if !(s > 0.0) {
+                if !(w_sum > 0.0) {
                     return Self::diagonal(diag);
                 }
+                let inv_w = 1.0 / w_sum;
                 let mut w_sq = 0.0;
-                for (i, &w) in wr.iter().enumerate() {
+                for &w in wr {
                     if w.is_finite() && w > 0.0 {
-                        let wi = w / s;
-                        w_norm[i] = wi;
+                        let wi = w * inv_w;
                         w_sq += wi * wi;
                     }
                 }
-                if 1.0 - w_sq > f64::EPSILON {
+                let denom = if 1.0 - w_sq > f64::EPSILON {
                     1.0 - w_sq
                 } else {
                     1.0
+                };
+                let inv_denom = inv_w / denom;
+                for (i, &w) in wr.iter().enumerate() {
+                    if w.is_finite() && w > 0.0 {
+                        row_scale[i] = (w * inv_denom).sqrt();
+                    }
                 }
             }
-        };
+        }
 
         let sqrt_d: Vec<f64> = diag.iter().map(|&v| v.sqrt()).collect();
         let inv_sqrt_d: Vec<f64> = sqrt_d.iter().map(|&s| s.recip()).collect();
 
-        // Whitened centered draws: x_w = D^{-1/2} (x - mean_x)
-        // Whitened centered grads: g_w = D^{1/2} (g - mean_g)
-        let x_w: Vec<Vec<f64>> = draws
-            .iter()
-            .map(|s| (0..d).map(|j| (s[j] - mean_x[j]) * inv_sqrt_d[j]).collect())
-            .collect();
-        let g_w: Vec<Vec<f64>> = grads
-            .iter()
-            .map(|s| (0..d).map(|j| (s[j] - mean_g[j]) * sqrt_d[j]).collect())
-            .collect();
-
-        let matvec_cov = |samples: &[Vec<f64>], v: &[f64], out: &mut [f64]| {
-            out.fill(0.0);
-            for (s, &wi) in samples.iter().zip(&w_norm) {
-                if wi == 0.0 {
+        // Contiguous column-major whitened centered matrices:
+        //   X_w[(i, j)] = sqrt(w_i / denom) * (x_ij - mean_x_j) * D_j^{-1/2}
+        //   G_w[(i, j)] = sqrt(w_i / denom) * (g_ij - mean_g_j) * D_j^{1/2}
+        // so Sigma_w = X_w^T X_w and G_cov = G_w^T G_w.
+        let mut x_w = Mat::<f64>::zeros(n, d);
+        let mut g_w = Mat::<f64>::zeros(n, d);
+        for j in 0..d {
+            let mx = mean_x[j];
+            let mg = mean_g[j];
+            let isd = inv_sqrt_d[j];
+            let sd = sqrt_d[j];
+            let mut x_col = x_w.col_mut(j);
+            let mut g_col = g_w.col_mut(j);
+            for i in 0..n {
+                let sc = row_scale[i];
+                if sc == 0.0 {
                     continue;
                 }
-                let dot: f64 = s.iter().zip(v).map(|(a, b)| a * b).sum();
-                let scale = (wi / denom) * dot;
-                for (oi, &si) in out.iter_mut().zip(s) {
-                    *oi += scale * si;
+                let xv = (draws[i][j] - mx) * isd * sc;
+                let gv = (grads[i][j] - mg) * sd * sc;
+                if !xv.is_finite() || !gv.is_finite() {
+                    return Self::diagonal(diag);
                 }
+                x_col[i] = xv;
+                g_col[i] = gv;
+            }
+        }
+
+        let rank_cap = max_rank.min(d).min(n - 1);
+        let tol = f64::EPSILON.sqrt();
+
+        // Compute top orthonormal basis U (d x r_keep) and draw eigenvalues v_m = u_m^T Sigma_w u_m.
+        let (u_mat, v_eigs) = if d <= EXACT_EVD_MAX_DIM || rank_cap >= d / 4 {
+            match exact_top_eigenspace(&x_w, rank_cap, tol) {
+                Some(pair) => pair,
+                None => return Self::diagonal(diag),
+            }
+        } else {
+            match randomized_top_eigenspace(&x_w, rank_cap, tol) {
+                Some(pair) => pair,
+                None => return Self::diagonal(diag),
             }
         };
 
-        let rank_cap = max_rank.min(d).min(n - 1);
-        let n_iter = d.clamp(16, 64);
-        let tol = f64::EPSILON.sqrt();
+        let r_keep = v_eigs.len();
+        if r_keep == 0 {
+            return Self::diagonal(diag);
+        }
 
-        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(rank_cap);
-        let mut eigvals: Vec<f64> = Vec::with_capacity(rank_cap);
-        let mut tmp = vec![0.0; d];
+        // Compute directional score variances g_m = ||G_w u_m||_2^2 via one BLAS-3 GEMM.
+        let mut g_u = Mat::<f64>::zeros(n, r_keep);
+        matmul(
+            g_u.as_mut(),
+            Accum::Replace,
+            g_w.as_ref(),
+            u_mat.as_ref(),
+            1.0,
+            Par::Seq,
+        );
 
-        for m in 0..rank_cap {
-            // Deterministic initial vector orthogonalized against prior basis directions.
-            let mut v = vec![0.0; d];
-            for j in 0..d {
-                v[j] = if (j + m) % 2 == 0 { 1.0 } else { -1.0 } / (d as f64).sqrt();
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(r_keep);
+        let mut eigvals: Vec<f64> = Vec::with_capacity(r_keep);
+        for m in 0..r_keep {
+            let vm = v_eigs[m];
+            let gu_col = g_u.col(m);
+            let mut gm = 0.0_f64;
+            for i in 0..n {
+                let v = gu_col[i];
+                gm += v * v;
             }
-            for prev in &basis {
-                let dot: f64 = v.iter().zip(prev).map(|(a, b)| a * b).sum();
-                for (vi, &pi) in v.iter_mut().zip(prev) {
-                    *vi -= dot * pi;
-                }
-            }
-            let v_norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if v_norm > tol {
-                for vi in &mut v {
-                    *vi /= v_norm;
-                }
-            } else {
-                // Fallback to coordinate vector not yet spanned.
-                v.fill(0.0);
-                v[m % d] = 1.0;
-                for prev in &basis {
-                    let dot: f64 = v.iter().zip(prev).map(|(a, b)| a * b).sum();
-                    for (vi, &pi) in v.iter_mut().zip(prev) {
-                        *vi -= dot * pi;
-                    }
-                }
-                let n2 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-                if !(n2 > tol) {
-                    break;
-                }
-                for vi in &mut v {
-                    *vi /= n2;
-                }
-            }
-
-            let mut prev_rayleigh = f64::NAN;
-            for _ in 0..n_iter {
-                matvec_cov(&x_w, &v, &mut tmp);
-                for prev in &basis {
-                    let dot: f64 = tmp.iter().zip(prev).map(|(a, b)| a * b).sum();
-                    for (ti, &pi) in tmp.iter_mut().zip(prev) {
-                        *ti -= dot * pi;
-                    }
-                }
-                let norm = tmp.iter().map(|x| x * x).sum::<f64>().sqrt();
-                if !(norm > tol) {
-                    break;
-                }
-                let rayleigh: f64 = tmp.iter().zip(&v).map(|(a, b)| a * b).sum();
-                for (vi, &ti) in v.iter_mut().zip(&tmp) {
-                    *vi = ti / norm;
-                }
-                if prev_rayleigh.is_finite()
-                    && (rayleigh - prev_rayleigh).abs() <= tol * rayleigh.abs().max(1.0)
-                {
-                    break;
-                }
-                prev_rayleigh = rayleigh;
-            }
-
-            // Re-orthogonalize against previous basis vectors for numerical exactness.
-            for prev in &basis {
-                let dot: f64 = v.iter().zip(prev).map(|(a, b)| a * b).sum();
-                for (vi, &pi) in v.iter_mut().zip(prev) {
-                    *vi -= dot * pi;
-                }
-            }
-            let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if !(norm > tol) {
-                break;
-            }
-            for vi in &mut v {
-                *vi /= norm;
-            }
-
-            // Directional draw variance v_m = u^T Sigma_w u and score variance g_m = u^T G_w u.
-            matvec_cov(&x_w, &v, &mut tmp);
-            let vm: f64 = v.iter().zip(&tmp).map(|(a, b)| a * b).sum();
-            matvec_cov(&g_w, &v, &mut tmp);
-            let gm: f64 = v.iter().zip(&tmp).map(|(a, b)| a * b).sum();
-
             let lam = safe_geom_mean_ratio(vm, gm);
             if lam.is_finite() && lam > 0.0 && (lam - 1.0).abs() > tol {
-                basis.push(v);
+                let u_col = u_mat.col(m);
+                let mut u_vec = Vec::with_capacity(d);
+                for i in 0..d {
+                    u_vec.push(u_col[i]);
+                }
+                basis.push(u_vec);
                 eigvals.push(lam);
             }
         }
 
-        Self::from_parts(diag, basis, &eigvals)
+        Self::from_orthonormal_parts(diag, basis, eigvals)
     }
 
     /// Dimension.
@@ -617,6 +628,243 @@ impl LowRankDiagMetric {
         }
         out
     }
+}
+
+/// Symmetric eigendecomposition of a `k x k` symmetric `Mat<f64>` using `faer` (`Par::Seq`).
+/// Returns `(eigenvalues, eigenvectors)` with eigenvector `m` in column `m`.
+fn sym_evd_seq(sym_mat: &Mat<f64>) -> Option<(Vec<f64>, Mat<f64>)> {
+    let k = sym_mat.nrows();
+    if k == 0 {
+        return Some((Vec::new(), Mat::zeros(0, 0)));
+    }
+    let mut lower = Mat::<f64>::zeros(k, k);
+    for j in 0..k {
+        for i in j..k {
+            let v = f64::midpoint(sym_mat[(i, j)], sym_mat[(j, i)]);
+            if !v.is_finite() {
+                return None;
+            }
+            lower[(i, j)] = v;
+        }
+    }
+    let mut params = <SelfAdjointEvdParams as Auto<f64>>::auto();
+    params.recursion_threshold = FAER_DC_THRESHOLD;
+    let spec: Spec<SelfAdjointEvdParams, f64> = params.into();
+    let mut s = Diag::<f64>::zeros(k);
+    let mut u = Mat::<f64>::zeros(k, k);
+    let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
+        k,
+        ComputeEigenvectors::Yes,
+        Par::Seq,
+        spec,
+    ));
+    self_adjoint_evd(
+        lower.as_ref(),
+        s.as_mut(),
+        Some(u.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        spec,
+    )
+    .ok()?;
+    let s_col = s.column_vector();
+    let mut vals = Vec::with_capacity(k);
+    for m in 0..k {
+        let v = s_col[m];
+        if !v.is_finite() {
+            return None;
+        }
+        vals.push(v);
+    }
+    for j in 0..k {
+        let col = u.col(j);
+        for i in 0..k {
+            if !col[i].is_finite() {
+                return None;
+            }
+        }
+    }
+    Some((vals, u))
+}
+
+/// Exact top-`rank_cap` eigenspace of `Sigma_w = X_w^T X_w` via `Par::Seq` GEMM + `self_adjoint_evd`.
+fn exact_top_eigenspace(x_w: &Mat<f64>, rank_cap: usize, tol: f64) -> Option<(Mat<f64>, Vec<f64>)> {
+    let d = x_w.ncols();
+    let mut sigma = Mat::<f64>::zeros(d, d);
+    matmul(
+        sigma.as_mut(),
+        Accum::Replace,
+        x_w.as_ref().transpose(),
+        x_w.as_ref(),
+        1.0,
+        Par::Seq,
+    );
+    let (vals, evecs) = sym_evd_seq(&sigma)?;
+    let mut order: Vec<usize> = (0..d).collect();
+    order.sort_by(|&a, &b| vals[b].total_cmp(&vals[a]).then_with(|| a.cmp(&b)));
+
+    let kept: Vec<usize> = order
+        .into_iter()
+        .filter(|&idx| vals[idx] > tol)
+        .take(rank_cap)
+        .collect();
+    let r = kept.len();
+    let mut u_out = Mat::<f64>::zeros(d, r);
+    let mut v_eigs = Vec::with_capacity(r);
+    for (col_idx, &src) in kept.iter().enumerate() {
+        let src_col = evecs.col(src);
+        let mut dst_col = u_out.col_mut(col_idx);
+        for i in 0..d {
+            dst_col[i] = src_col[i];
+        }
+        v_eigs.push(vals[src]);
+    }
+    Some((u_out, v_eigs))
+}
+
+/// Deterministic Philox-seeded randomized block subspace iteration (`Par::Seq` GEMM + thin QR)
+/// for the top-`rank_cap` eigenspace of `Sigma_w = X_w^T X_w` when `d > 256` and `rank_cap < d / 4`.
+fn randomized_top_eigenspace(
+    x_w: &Mat<f64>,
+    rank_cap: usize,
+    tol: f64,
+) -> Option<(Mat<f64>, Vec<f64>)> {
+    let n = x_w.nrows();
+    let d = x_w.ncols();
+    let ell = (rank_cap + 12).min(d);
+    if ell == 0 {
+        return Some((Mat::zeros(d, 0), Vec::new()));
+    }
+
+    let mut rng = Substream::new(
+        SUBSPACE_ITER_SEED,
+        PhaseDomain::Pilot,
+        u32::try_from(d).unwrap_or(u32::MAX),
+        rank_cap as u64,
+    );
+    let mut q = Mat::<f64>::zeros(d, ell);
+    for j in 0..ell {
+        let mut col = q.col_mut(j);
+        for i in 0..d {
+            col[i] = rng.normal_f64();
+        }
+    }
+
+    let block_size = recommended_block_size::<f64>(d, ell).max(1);
+    let mut q_coeff = Mat::<f64>::zeros(block_size, ell);
+    let qr_req = qr_in_place_scratch::<f64>(d, ell, block_size, Par::Seq, Spec::default());
+    let app_req =
+        apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(d, block_size, ell);
+    let mut mem = MemBuffer::new(qr_req.or(app_req));
+
+    let mut z = Mat::<f64>::zeros(n, ell);
+    let mut y = Mat::<f64>::zeros(d, ell);
+
+    // 4 subspace iterations of Y = (X_w^T X_w) Q with thin-QR orthonormalization.
+    let mut eff_rank = ell;
+    for _ in 0..4 {
+        matmul(
+            z.as_mut(),
+            Accum::Replace,
+            x_w.as_ref(),
+            q.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        matmul(
+            y.as_mut(),
+            Accum::Replace,
+            x_w.as_ref().transpose(),
+            z.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        let info = qr_in_place(
+            y.as_mut(),
+            q_coeff.as_mut(),
+            Par::Seq,
+            MemStack::new(&mut mem),
+            Spec::default(),
+        );
+        if info.rank == 0 {
+            return Some((Mat::zeros(d, 0), Vec::new()));
+        }
+        eff_rank = info.rank.min(ell);
+        q.fill(0.0);
+        for j in 0..ell {
+            q[(j, j)] = 1.0;
+        }
+        apply_block_householder_sequence_on_the_left_in_place_with_conj(
+            y.as_ref(),
+            q_coeff.as_ref(),
+            Conj::No,
+            q.as_mut(),
+            Par::Seq,
+            MemStack::new(&mut mem),
+        );
+        for j in 0..eff_rank {
+            let col = q.col(j);
+            for i in 0..d {
+                if !col[i].is_finite() {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let q_sub = q.as_ref().subcols(0, eff_rank);
+    let mut z_sub = Mat::<f64>::zeros(n, eff_rank);
+    matmul(
+        z_sub.as_mut(),
+        Accum::Replace,
+        x_w.as_ref(),
+        q_sub,
+        1.0,
+        Par::Seq,
+    );
+    let mut b_mat = Mat::<f64>::zeros(eff_rank, eff_rank);
+    matmul(
+        b_mat.as_mut(),
+        Accum::Replace,
+        z_sub.as_ref().transpose(),
+        z_sub.as_ref(),
+        1.0,
+        Par::Seq,
+    );
+
+    let (vals_b, evecs_b) = sym_evd_seq(&b_mat)?;
+    let mut order: Vec<usize> = (0..eff_rank).collect();
+    order.sort_by(|&a, &b| vals_b[b].total_cmp(&vals_b[a]).then_with(|| a.cmp(&b)));
+    let kept: Vec<usize> = order
+        .into_iter()
+        .filter(|&idx| vals_b[idx] > tol)
+        .take(rank_cap)
+        .collect();
+    let r = kept.len();
+    if r == 0 {
+        return Some((Mat::zeros(d, 0), Vec::new()));
+    }
+
+    let mut v_top = Mat::<f64>::zeros(eff_rank, r);
+    let mut v_eigs = Vec::with_capacity(r);
+    for (col_idx, &src) in kept.iter().enumerate() {
+        let src_col = evecs_b.col(src);
+        let mut dst_col = v_top.col_mut(col_idx);
+        for i in 0..eff_rank {
+            dst_col[i] = src_col[i];
+        }
+        v_eigs.push(vals_b[src]);
+    }
+    let mut u_out = Mat::<f64>::zeros(d, r);
+    matmul(
+        u_out.as_mut(),
+        Accum::Replace,
+        q_sub,
+        v_top.as_ref(),
+        1.0,
+        Par::Seq,
+    );
+    Some((u_out, v_eigs))
 }
 
 #[cfg(test)]
