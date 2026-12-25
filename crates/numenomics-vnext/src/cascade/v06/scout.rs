@@ -1382,11 +1382,20 @@ fn leading_right_singular_vector(rows: &[Vec<f64>], d: usize) -> Option<(Vec<f64
 /// (reusing the Cholesky factor saved by `laplace_log_mass` when available, else diagonal
 /// `diag_scale`).
 ///
-/// Probes 2 random orthogonal frames and their antipodes at scaled radii (`∝ sqrt(d)`),
-/// removes the radial component from each whitened score, projects out the span of already-
-/// discovered mode displacements (`m_j - m_0`), takes the leading right singular vector of
-/// the residual transverse scores, and launches `±` ascents from the centroid of discovered
-/// modes. Repeats briefly while transverse residual energy stays strong and budget permits.
+/// - When only one mode is known so far (`all_modes.len() < 2`), probes 2 random orthogonal
+///   frames and their antipodes around `anchor_mode` at scaled radii (`∝ sqrt(d)`), removes
+///   the radial component, takes the leading right singular vector of the transverse scores,
+///   and launches `±` ascents.
+/// - Once `>= 2` distinct modes are known, switches to an affine-invariant search centered at
+///   the **centroid** of known modes and scaled to the measured inter-mode whitened separation
+///   `d_inter` (which automatically adapts to heavy-tail Laplace curvature shrinkage and
+///   arbitrary affine salting):
+///   1. Checks the residual centroid gradient orthogonal to `known_basis` (1 eval; points
+///      directly at an orthogonal 3rd mode).
+///   2. Probes an orthonormal frame strictly inside `known_basis^\perp` at radius
+///      `0.85 * d_inter` with antipodes `±`, catching both direct basin hits (outward radial
+///      score reversal, density exceeding centroid, or strong antipodal asymmetry) and
+///      transverse-score SVD directions, launching ascents at `launch_rad = max(4.0, 0.85 * d_inter)`.
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn transverse_score_discovery<T: Target + ?Sized>(
     target: &T,
@@ -1444,15 +1453,85 @@ fn transverse_score_discovery<T: Target + ?Sized>(
     };
     let max_step = 4.0 * dot(anchor_scale, anchor_scale).sqrt();
 
-    for _round in 0..3 {
-        if evals_used + 8 * k_per_frame > max_evals_budget {
-            break;
+    let launch_from = |start_x: Vec<f64>,
+                       lp_start: f64,
+                       g_start: Vec<f64>,
+                       all_modes: &mut Vec<Vec<f64>>,
+                       found: &mut Vec<RawScoutEndpoint>,
+                       evals_used: &mut usize|
+     -> bool {
+        let ep = lbfgs_ascend(
+            target, start_x, lp_start, g_start, ascent_cfg, max_step, 0, None,
+        );
+        *evals_used += ep.evals;
+        if ep.valid && ep.converged {
+            let is_new = all_modes
+                .iter()
+                .all(|m| scaled_l2(m, anchor_scale, &ep.mode, &ep.diag_scale) >= 1.5);
+            if is_new {
+                all_modes.push(ep.mode.clone());
+                found.push(ep);
+                return true;
+            }
         }
-        // Orthonormal basis of whitened displacements from anchor to already-discovered modes.
+        false
+    };
+
+    let launch_ray_pair = |center: &[f64],
+                           unit_u: &[f64],
+                           launch_rad: f64,
+                           all_modes: &mut Vec<Vec<f64>>,
+                           found: &mut Vec<RawScoutEndpoint>,
+                           evals_used: &mut usize|
+     -> bool {
+        let dir_x = apply_l(unit_u);
+        let mut added = false;
+        for sign in [1.0_f64, -1.0_f64] {
+            if *evals_used + 8 > max_evals_budget {
+                break;
+            }
+            let start_x: Vec<f64> = center
+                .iter()
+                .zip(&dir_x)
+                .map(|(c, dxi)| c + sign * launch_rad * dxi)
+                .collect();
+            let mut g_start = vec![0.0_f64; d];
+            let lp_start = target.log_density_grad(&start_x, &mut g_start);
+            *evals_used += 1;
+            if !lp_start.is_finite() || !g_start.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            if launch_from(start_x, lp_start, g_start, all_modes, found, evals_used) {
+                added = true;
+            }
+        }
+        added
+    };
+
+    for _round in 0..3 {
+        // Centroid of currently discovered modes in x-space.
+        let mut centroid = vec![0.0_f64; d];
+        if all_modes.is_empty() {
+            centroid.copy_from_slice(anchor_mode);
+        } else {
+            let inv_m = (all_modes.len() as f64).recip();
+            for m in &all_modes {
+                for (c, &mj) in centroid.iter_mut().zip(m) {
+                    *c += mj * inv_m;
+                }
+            }
+        }
+
+        // Orthonormal basis of whitened displacements of already-discovered modes.
+        let basis_origin = if all_modes.len() >= 2 {
+            centroid.as_slice()
+        } else {
+            anchor_mode
+        };
         let disp: Vec<Vec<f64>> = all_modes
             .iter()
             .filter_map(|m| {
-                let dx: Vec<f64> = m.iter().zip(anchor_mode).map(|(a, b)| a - b).collect();
+                let dx: Vec<f64> = m.iter().zip(basis_origin).map(|(a, b)| a - b).collect();
                 let u = solve_l(&dx);
                 let n = dot(&u, &u).sqrt();
                 (n > 0.5 && n.is_finite()).then_some(u)
@@ -1460,10 +1539,228 @@ fn transverse_score_discovery<T: Target + ?Sized>(
             .collect();
         let known_basis = orthonormalize(disp);
 
+        if all_modes.len() >= 2 {
+            // Measure inter-mode separation in L-whitened coordinates so both probe and launch
+            // radii scale faithfully under heavy-tail Laplace shrinkage and affine salting.
+            let mut d_inter = 0.0_f64;
+            for i in 0..all_modes.len() {
+                for j in (i + 1)..all_modes.len() {
+                    let dx: Vec<f64> = all_modes[i]
+                        .iter()
+                        .zip(&all_modes[j])
+                        .map(|(a, b)| a - b)
+                        .collect();
+                    let u = solve_l(&dx);
+                    let n = dot(&u, &u).sqrt();
+                    if n.is_finite() && n > d_inter {
+                        d_inter = n;
+                    }
+                }
+            }
+            let d_inter = d_inter.clamp(4.0, 1e4);
+            let launch_rad = (0.85 * d_inter).max(4.0);
+            let comp_dim = d.saturating_sub(known_basis.len());
+            if comp_dim == 0 {
+                break;
+            }
+
+            // 1. Centroid residual gradient probe (1 eval): in the inter-mode valley, known
+            //    modes are symmetrically attenuated and their span lies in `known_basis`, so
+            //    any residual gradient orthogonal to `known_basis` points toward a missing mode.
+            let mut lp_c = f64::NEG_INFINITY;
+            if evals_used < max_evals_budget {
+                let lp = target.log_density_grad(&centroid, &mut g_buf);
+                evals_used += 1;
+                if lp.is_finite() && g_buf.iter().all(|v| v.is_finite()) {
+                    lp_c = lp;
+                    let s_c = apply_lt(&g_buf);
+                    let s_c_norm = dot(&s_c, &s_c).sqrt();
+                    let mut s_perp = s_c;
+                    for qb in &known_basis {
+                        let p = dot(&s_perp, qb);
+                        for (sj, &qbj) in s_perp.iter_mut().zip(qb) {
+                            *sj -= p * qbj;
+                        }
+                    }
+                    let s_perp_norm = dot(&s_perp, &s_perp).sqrt();
+                    if s_perp_norm.is_finite()
+                        && s_perp_norm > 0.02
+                        && (s_c_norm <= 1e-12 || s_perp_norm / s_c_norm > 0.10)
+                    {
+                        let unit_u: Vec<f64> = s_perp.iter().map(|&v| v / s_perp_norm).collect();
+                        if launch_ray_pair(
+                            &centroid,
+                            &unit_u,
+                            launch_rad,
+                            &mut all_modes,
+                            &mut found,
+                            &mut evals_used,
+                        ) {
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 2. Orthogonal-complement sphere probe around `centroid` at `0.85 * d_inter`.
+            //    Every probe vector `q` lies strictly in `known_basis^\perp`, staying on the
+            //    midplane equidistant from known modes where any undiscovered off-subspace mode
+            //    breaks antipodal symmetry, reverses the radial score, or produces a strong
+            //    transverse gradient.
+            let k_ortho = comp_dim.min(10);
+            if evals_used + 2 * k_ortho > max_evals_budget {
+                break;
+            }
+            let mut raw_ortho: Vec<Vec<f64>> = Vec::with_capacity(k_ortho + 2);
+            for _ in 0..(k_ortho + 2) {
+                let mut v: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+                for qb in &known_basis {
+                    let p = dot(&v, qb);
+                    for (vj, &qbj) in v.iter_mut().zip(qb) {
+                        *vj -= p * qbj;
+                    }
+                }
+                raw_ortho.push(v);
+            }
+            let mut frame = orthonormalize(raw_ortho);
+            frame.truncate(k_ortho);
+            if frame.is_empty() {
+                break;
+            }
+
+            let r_probe = (0.85 * d_inter).max(3.0);
+            let mut rows: Vec<Vec<f64>> = Vec::new();
+            let mut radial_sum = 0.0_f64;
+            let mut radial_cnt = 0_usize;
+            let mut best_direct: Option<(f64, Vec<f64>, Vec<f64>)> = None;
+
+            for q in &frame {
+                if evals_used + 2 > max_evals_budget {
+                    break;
+                }
+                let u_pos: Vec<f64> = q.iter().map(|&qi| r_probe * qi).collect();
+                let dx = apply_l(&u_pos);
+                let x_pos: Vec<f64> = centroid.iter().zip(&dx).map(|(c, dxi)| c + dxi).collect();
+                let x_neg: Vec<f64> = centroid.iter().zip(&dx).map(|(c, dxi)| c - dxi).collect();
+                let mut g_pos = vec![0.0_f64; d];
+                let mut g_neg = vec![0.0_f64; d];
+                let lp_pos = target.log_density_grad(&x_pos, &mut g_pos);
+                let lp_neg = target.log_density_grad(&x_neg, &mut g_neg);
+                evals_used += 2;
+
+                let pos_ok = lp_pos.is_finite() && g_pos.iter().all(|v| v.is_finite());
+                let neg_ok = lp_neg.is_finite() && g_neg.iter().all(|v| v.is_finite());
+
+                let uu = dot(&u_pos, &u_pos);
+                if uu <= 1e-18 || !uu.is_finite() {
+                    continue;
+                }
+                let uu_sqrt = uu.sqrt();
+
+                let mut process_side =
+                    |x: Vec<f64>, lp: f64, g: Vec<f64>, sign: f64, lp_opp: f64, opp_ok: bool| {
+                        let mut s = apply_lt(&g);
+                        let radial_dot = sign * dot(&s, &u_pos);
+                        let radial = radial_dot / uu;
+                        radial_sum += (radial * uu_sqrt).abs();
+                        radial_cnt += 1;
+
+                        let direct_hit = radial_dot > 0.0
+                            || (lp_c.is_finite() && lp > lp_c + 0.5)
+                            || (opp_ok && (lp - lp_opp) > 2.0);
+                        if direct_hit && best_direct.as_ref().is_none_or(|(blp, _, _)| lp > *blp) {
+                            best_direct = Some((lp, x, g));
+                        }
+
+                        for (sj, &uj) in s.iter_mut().zip(&u_pos) {
+                            *sj -= radial * (sign * uj);
+                        }
+                        for qb in &known_basis {
+                            let p = dot(&s, qb);
+                            for (sj, &qbj) in s.iter_mut().zip(qb) {
+                                *sj -= p * qbj;
+                            }
+                        }
+                        if s.iter().all(|v| v.is_finite()) {
+                            rows.push(s);
+                        }
+                    };
+
+                if pos_ok {
+                    process_side(x_pos, lp_pos, g_pos, 1.0, lp_neg, neg_ok);
+                }
+                if neg_ok {
+                    process_side(x_neg, lp_neg, g_neg, -1.0, lp_pos, pos_ok);
+                }
+            }
+
+            let mut added_this_round = false;
+            if let Some((lp_best, x_best, g_best)) = best_direct
+                && evals_used + 8 <= max_evals_budget
+            {
+                added_this_round = launch_from(
+                    x_best,
+                    lp_best,
+                    g_best,
+                    &mut all_modes,
+                    &mut found,
+                    &mut evals_used,
+                );
+            }
+            if added_this_round {
+                continue;
+            }
+
+            let Some((v1, sigma1)) = leading_right_singular_vector(&rows, d) else {
+                break;
+            };
+            let avg_radial = (radial_sum / radial_cnt.max(1) as f64).max(1e-12);
+            if sigma1 < 1e-2 || sigma1 / avg_radial < 0.02 {
+                break;
+            }
+            if !launch_ray_pair(
+                &centroid,
+                &v1,
+                launch_rad,
+                &mut all_modes,
+                &mut found,
+                &mut evals_used,
+            ) {
+                break;
+            }
+            continue;
+        }
+
+        // Unimodal-so-far (`all_modes.len() < 2`): anchor-centered 2-radius transverse score scan.
+        // At shell 1 (`rad1`), measure the mean whitened radial curvature `mean(-dot(s, u) / ||u||^2)`:
+        // for a Gaussian it is ~1.0 (`tail_boost = 1.0`), whereas for heavy-tailed targets (where
+        // Laplace curvature `L_lap` shrinks by `sqrt(nu / (nu + d))`) it is `< 1.0`, boosting
+        // shell 2 and the launch radius to the true bulk scale at zero extra evaluations.
+        if evals_used + 8 * k_per_frame > max_evals_budget {
+            break;
+        }
+
         let mut rows: Vec<Vec<f64>> = Vec::new();
         let mut radial_sum = 0.0_f64;
         let mut radial_cnt = 0_usize;
-        for &rad in &frame_radii {
+        let mut shell1_neg_curv_sum = 0.0_f64;
+        let mut shell1_neg_curv_cnt = 0_usize;
+        let mut best_uphill: Option<(f64, Vec<f64>, Vec<f64>)> = None;
+        let mut outer_rad = frame_radii[1];
+
+        for (shell_idx, &base_rad) in frame_radii.iter().enumerate() {
+            let rad = if shell_idx == 1 && shell1_neg_curv_cnt > 0 {
+                let mean_neg_curv = shell1_neg_curv_sum / (shell1_neg_curv_cnt as f64);
+                let tail_boost = if mean_neg_curv.is_finite() && mean_neg_curv > 1e-4 {
+                    mean_neg_curv.sqrt().recip().clamp(1.0, 2.5)
+                } else {
+                    1.0
+                };
+                outer_rad = base_rad * tail_boost;
+                outer_rad
+            } else {
+                base_rad
+            };
             let raw_vecs: Vec<Vec<f64>> = (0..k_per_frame)
                 .map(|_| (0..d).map(|_| rng.normal_f64()).collect())
                 .collect();
@@ -1486,9 +1783,18 @@ fn transverse_score_discovery<T: Target + ?Sized>(
                     if uu <= 1e-18 || !uu.is_finite() {
                         continue;
                     }
-                    let radial = dot(&s, &u) / uu;
+                    let radial_dot = dot(&s, &u);
+                    let radial = radial_dot / uu;
                     radial_sum += (radial * uu.sqrt()).abs();
                     radial_cnt += 1;
+                    if shell_idx == 0 && radial < 0.0 {
+                        shell1_neg_curv_sum += -radial;
+                        shell1_neg_curv_cnt += 1;
+                    }
+                    if radial_dot > 0.0 && best_uphill.as_ref().is_none_or(|(blp, _, _)| lp > *blp)
+                    {
+                        best_uphill = Some((lp, x, g_buf.clone()));
+                    }
                     for (sj, &uj) in s.iter_mut().zip(&u) {
                         *sj -= radial * uj;
                     }
@@ -1504,6 +1810,19 @@ fn transverse_score_discovery<T: Target + ?Sized>(
                 }
             }
         }
+        if let Some((lp_best, x_best, g_best)) = best_uphill
+            && evals_used + 8 <= max_evals_budget
+            && launch_from(
+                x_best,
+                lp_best,
+                g_best,
+                &mut all_modes,
+                &mut found,
+                &mut evals_used,
+            )
+        {
+            continue;
+        }
         let Some((v1, sigma1)) = leading_right_singular_vector(&rows, d) else {
             break;
         };
@@ -1511,48 +1830,19 @@ fn transverse_score_discovery<T: Target + ?Sized>(
         if sigma1 < 1e-2 || sigma1 / avg_radial < 0.02 {
             break;
         }
-        // Centroid of currently discovered modes in x-space.
-        let mut centroid = vec![0.0_f64; d];
-        let inv_m = (all_modes.len().max(1) as f64).recip();
-        for m in &all_modes {
-            for (c, &mj) in centroid.iter_mut().zip(m) {
-                *c += mj * inv_m;
-            }
-        }
-        let dir_x = apply_l(&v1);
-        let mut added_this_round = false;
-        let launch_rad = 4.0_f64;
-        for sign in [1.0_f64, -1.0_f64] {
-            if evals_used + 8 > max_evals_budget {
-                break;
-            }
-            let start_x: Vec<f64> = centroid
-                .iter()
-                .zip(&dir_x)
-                .map(|(c, dxi)| c + sign * launch_rad * dxi)
-                .collect();
-            let mut g_start = vec![0.0_f64; d];
-            let lp_start = target.log_density_grad(&start_x, &mut g_start);
-            evals_used += 1;
-            if !lp_start.is_finite() || !g_start.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            let ep = lbfgs_ascend(
-                target, start_x, lp_start, g_start, ascent_cfg, max_step, 0, None,
-            );
-            evals_used += ep.evals;
-            if ep.valid && ep.converged {
-                let is_new = all_modes
-                    .iter()
-                    .all(|m| scaled_l2(m, anchor_scale, &ep.mode, &ep.diag_scale) >= 1.5);
-                if is_new {
-                    all_modes.push(ep.mode.clone());
-                    found.push(ep);
-                    added_this_round = true;
-                }
-            }
-        }
-        if !added_this_round {
+        let launch_rad = if outer_rad > frame_radii[1] * 1.15 {
+            (0.75 * outer_rad).max(4.0)
+        } else {
+            4.0_f64
+        };
+        if !launch_ray_pair(
+            &centroid,
+            &v1,
+            launch_rad,
+            &mut all_modes,
+            &mut found,
+            &mut evals_used,
+        ) {
             break;
         }
     }
