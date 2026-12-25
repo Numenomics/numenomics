@@ -415,57 +415,215 @@ fn weighted_moments(points: &[Point], w: &[f64], members: &[usize]) -> (Vec<f64>
 /// prior), which keeps a chart of tied waste-free duplicates finite. A label only changes
 /// on a strict likelihood gain, so the classification likelihood increases strictly and
 /// the refinement terminates. Labels are compacted to `0..K` (empty charts dropped).
-fn basin_labels(points: &[Point], w: &[f64], centers: &[Vec<f64>]) -> Vec<usize> {
+#[doc(hidden)]
+pub fn basin_labels(points: &[Point], w: &[f64], centers: &[Vec<f64>]) -> Vec<usize> {
     let n = points.len();
     if centers.len() < 2 || n == 0 {
         return vec![0; n];
     }
     let k = centers.len();
-    let all: Vec<usize> = (0..n).collect();
-    let (_, pooled, _) = weighted_moments(points, w, &all);
-    let mut labels = nearest_center(points, centers);
+    let d = points[0].x.len();
+    if d == 0 {
+        return vec![0; n];
+    }
+
+    // Flatten points and centers once into contiguous row-major storage.
+    let mut flat_x = Vec::with_capacity(n * d);
+    for p in points {
+        flat_x.extend_from_slice(&p.x);
+    }
+
+    // Pooled weighted variance across all points.
+    let total_w: f64 = w.iter().sum();
+    let mut pooled_mean = vec![0.0; d];
+    if total_w > 0.0 {
+        let inv_total = 1.0 / total_w;
+        for i in 0..n {
+            let wi = w[i] * inv_total;
+            let xi = &flat_x[i * d..(i + 1) * d];
+            for j in 0..d {
+                pooled_mean[j] += wi * xi[j];
+            }
+        }
+    } else {
+        let inv_n = 1.0 / n as f64;
+        for i in 0..n {
+            let xi = &flat_x[i * d..(i + 1) * d];
+            for j in 0..d {
+                pooled_mean[j] += inv_n * xi[j];
+            }
+        }
+    }
+    let mut pooled = vec![0.0; d];
+    if total_w > 0.0 {
+        let inv_total = 1.0 / total_w;
+        for i in 0..n {
+            let wi = w[i] * inv_total;
+            let xi = &flat_x[i * d..(i + 1) * d];
+            for j in 0..d {
+                let diff = xi[j] - pooled_mean[j];
+                pooled[j] += wi * diff * diff;
+            }
+        }
+    } else {
+        let inv_n = 1.0 / n as f64;
+        for i in 0..n {
+            let xi = &flat_x[i * d..(i + 1) * d];
+            for j in 0..d {
+                let diff = xi[j] - pooled_mean[j];
+                pooled[j] += inv_n * diff * diff;
+            }
+        }
+    }
+
+    // Initial nearest-center assignment over contiguous `flat_x`.
+    let mut labels = vec![0usize; n];
+    for i in 0..n {
+        let xi = &flat_x[i * d..(i + 1) * d];
+        let mut best_c = 0usize;
+        let mut best_d2 = f64::INFINITY;
+        for (c, m) in centers.iter().enumerate() {
+            let mut d2 = 0.0;
+            for j in 0..d {
+                let diff = xi[j] - m[j];
+                d2 += diff * diff;
+            }
+            if d2.total_cmp(&best_d2) == core::cmp::Ordering::Less {
+                best_d2 = d2;
+                best_c = c;
+            }
+        }
+        labels[i] = best_c;
+    }
+
+    // Reusable per-cluster buffers; `log_const[c]` and `inv_var[c * d + j]` are hoisted
+    // outside the `(i, c, j)` assignment loop (Lean `basin_label_score_hoist`).
+    let mut mass = vec![0.0; k];
+    let mut sum_w2 = vec![0.0; k];
+    let mut active = vec![false; k];
+    let mut means = vec![0.0; k * d];
+    let mut vars = vec![0.0; k * d];
+    let mut log_const = vec![f64::NEG_INFINITY; k];
+    let mut inv_var = vec![0.0; k * d];
+
     // Every pass that changes a label strictly increases a likelihood over finitely many
     // labelings; `n` passes bound the loop against floating-point ties.
     for _ in 0..n {
-        let fits: Vec<Option<(f64, Vec<f64>, Vec<f64>)>> = (0..k)
-            .map(|c| {
-                let members: Vec<usize> = (0..n).filter(|&i| labels[i] == c).collect();
-                let mass: f64 = members.iter().map(|&i| w[i]).sum();
-                if !(mass > 0.0) {
-                    return None;
+        mass.fill(0.0);
+        sum_w2.fill(0.0);
+        means.fill(0.0);
+        vars.fill(0.0);
+
+        for i in 0..n {
+            let c = labels[i];
+            let wi = w[i];
+            mass[c] += wi;
+            sum_w2[c] += wi * wi;
+            let xi = &flat_x[i * d..(i + 1) * d];
+            let mc = &mut means[c * d..(c + 1) * d];
+            for j in 0..d {
+                mc[j] += wi * xi[j];
+            }
+        }
+
+        for c in 0..k {
+            let m_c = mass[c];
+            if m_c > 0.0 {
+                active[c] = true;
+                let inv_m = 1.0 / m_c;
+                let mc = &mut means[c * d..(c + 1) * d];
+                for v in mc.iter_mut() {
+                    *v *= inv_m;
                 }
-                let (mean, var, ess) = weighted_moments(points, w, &members);
-                let var: Vec<f64> = var
-                    .iter()
-                    .zip(&pooled)
-                    .map(|(v, p)| ((ess * v + p) / (ess + 1.0)).max(f64::MIN_POSITIVE))
-                    .collect();
-                Some((mass.ln(), mean, var))
-            })
-            .collect();
-        let ll = |i: usize, c: usize| {
-            fits[c]
-                .as_ref()
-                .map_or(f64::NEG_INFINITY, |(lm, mean, var)| {
-                    let q: f64 = points[i]
-                        .x
-                        .iter()
-                        .zip(mean)
-                        .zip(var)
-                        .map(|((x, m), v)| v.ln() + (x - m) * (x - m) / v)
-                        .sum();
-                    lm - 0.5 * q
-                })
-        };
+            } else {
+                active[c] = false;
+                log_const[c] = f64::NEG_INFINITY;
+            }
+        }
+
+        for i in 0..n {
+            let c = labels[i];
+            if !active[c] {
+                continue;
+            }
+            let wi = w[i];
+            let xi = &flat_x[i * d..(i + 1) * d];
+            let mc = &means[c * d..(c + 1) * d];
+            let vc = &mut vars[c * d..(c + 1) * d];
+            for j in 0..d {
+                let diff = xi[j] - mc[j];
+                vc[j] += wi * diff * diff;
+            }
+        }
+
+        for c in 0..k {
+            if !active[c] {
+                continue;
+            }
+            let m_c = mass[c];
+            let inv_m = 1.0 / m_c;
+            let sq = sum_w2[c] * inv_m * inv_m;
+            let ess = if sq > 0.0 { 1.0 / sq } else { 0.0 };
+            let denom = 1.0 / (ess + 1.0);
+            let vc = &vars[c * d..(c + 1) * d];
+            let ivc = &mut inv_var[c * d..(c + 1) * d];
+            let mut sum_log_v = 0.0;
+            for j in 0..d {
+                let v = ((ess * (vc[j] * inv_m) + pooled[j]) * denom).max(f64::MIN_POSITIVE);
+                sum_log_v += v.ln();
+                ivc[j] = 1.0 / v;
+            }
+            log_const[c] = m_c.ln() - 0.5 * sum_log_v;
+        }
+
+        // Evaluate `ll(i, c)` once per active cluster (no double evaluation of `labels[i]`).
         let mut changed = false;
         for i in 0..n {
-            let cur = ll(i, labels[i]);
-            let (best, lb) = (0..k)
-                .map(|c| (c, ll(i, c)))
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .unwrap_or((labels[i], cur));
-            if lb > cur {
-                labels[i] = best;
+            let xi = &flat_x[i * d..(i + 1) * d];
+            let cur_c = labels[i];
+            let mut cur_ll = f64::NEG_INFINITY;
+            let mut best_c = cur_c;
+            let mut best_ll = f64::NEG_INFINITY;
+            for c in 0..k {
+                let score = if active[c] {
+                    let mc = &means[c * d..(c + 1) * d];
+                    let ivc = &inv_var[c * d..(c + 1) * d];
+                    let mut q0 = 0.0;
+                    let mut q1 = 0.0;
+                    let mut q2 = 0.0;
+                    let mut q3 = 0.0;
+                    let mut j = 0usize;
+                    while j + 4 <= d {
+                        let d0 = xi[j] - mc[j];
+                        let d1 = xi[j + 1] - mc[j + 1];
+                        let d2 = xi[j + 2] - mc[j + 2];
+                        let d3 = xi[j + 3] - mc[j + 3];
+                        q0 += d0 * d0 * ivc[j];
+                        q1 += d1 * d1 * ivc[j + 1];
+                        q2 += d2 * d2 * ivc[j + 2];
+                        q3 += d3 * d3 * ivc[j + 3];
+                        j += 4;
+                    }
+                    let mut q = (q0 + q1) + (q2 + q3);
+                    while j < d {
+                        let dj = xi[j] - mc[j];
+                        q += dj * dj * ivc[j];
+                        j += 1;
+                    }
+                    log_const[c] - 0.5 * q
+                } else {
+                    f64::NEG_INFINITY
+                };
+                if c == cur_c {
+                    cur_ll = score;
+                }
+                if c == 0 || score.total_cmp(&best_ll) != core::cmp::Ordering::Less {
+                    best_ll = score;
+                    best_c = c;
+                }
+            }
+            if best_ll > cur_ll {
+                labels[i] = best_c;
                 changed = true;
             }
         }

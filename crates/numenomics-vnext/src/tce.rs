@@ -60,6 +60,9 @@ pub mod surrogate;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use faer::linalg::matmul::matmul;
+use faer::linalg::matmul::triangular::{BlockStructure, matmul as tri_matmul};
+use faer::{Accum, Mat, Par};
 use numenomics_algo::transform::{
     AffineOperator, FrozenTransform, Phase1Options, build_frozen_transform,
 };
@@ -75,6 +78,7 @@ use crate::laws::{
     optimal_tempering_step, optimal_warmup_length, select_width_and_kernel,
 };
 use crate::num::{logsumexp, mean, norm_quantile, normalize_log_weights, variance};
+use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::state_graph::{GlsSolution, MbarSolution, StateGraph, mbar};
 use crate::target::{Counted, EvalCounter, Target, TargetEvaluator, TransformedTarget};
@@ -868,7 +872,8 @@ fn cross_product_mean_var(u: &[f64], v: &[f64]) -> (f64, f64) {
 ///    coordinates (`S4`).
 /// 3. `M = 16` deterministic Philox multi-scale Random Fourier Features `cos(w^T z)` and
 ///    `sin(w^T z)` (`2 M` tests), separating arbitrary higher-order joint mode drops.
-pub(crate) fn moments_agree(
+#[doc(hidden)]
+pub fn moments_agree(
     a: &[Vec<f64>],
     n_a: f64,
     b: &[Vec<f64>],
@@ -876,27 +881,20 @@ pub(crate) fn moments_agree(
     alpha: f64,
     seed: u64,
 ) -> bool {
-    // Blocked-Gram path (S2): the four packed pair accumulators hold `2 d (d - 1)`
-    // doubles against `2 n d` standardized entries, so the blocked path is used iff
-    // its accumulator memory does not exceed the data it replaces (`d - 1 <= n`);
-    // otherwise the dense reference below runs unchanged. Both paths evaluate the
-    // same conjunction in the same order with the same per-pair summation order, so
-    // verdicts are bitwise identical; only memory traffic differs (each row is loaded
-    // once per pass instead of once per pair).
     let d = a.first().map_or(0, Vec::len);
     if d == 0 || a.is_empty() || b.is_empty() {
         return false;
     }
-    if d - 1 > a.len().max(b.len()) {
-        return moments_agree_dense(a, n_a, b, n_b, alpha, seed);
-    }
     moments_agree_blocked(a, n_a, b, n_b, alpha, seed)
 }
 
-/// Blocked-Gram `moments_agree`: all block statistics (coordinate moments, packed
-/// pair Gram sums in two passes, RFF dots) are accumulated in cache-blocked row
-/// passes over row-major standardized data with zero per-test allocation, then the
-/// Bonferroni tests run over the precomputed arrays.
+/// Unified BLAS-3 SYRK `moments_agree` (handles both `d > n` and `d <= n`):
+/// - Single/two-pass row-major coordinate 1st & 2nd moments with early exit.
+/// - Parallel chunked `faer` triangular SYRK (`Par::Seq`) for `Z Z^T` and `W W^T`
+///   (`W_{i,t} = Z_{i,t}^2`) together with fused BLAS-3 RFF projections `Z^T W_rff^T`.
+/// - Explicit `S34` cancellation guard: uses `(W W^T)_{ij} - n m_{ij}^2` only when
+///   `>= 1e-4 * (W W^T)_{ij}`, falling back to exact two-pass `sum_t (z_{ti} z_{tj} - m)^2`
+///   whenever cancellation could occur.
 fn moments_agree_blocked(
     a: &[Vec<f64>],
     n_a_in: f64,
@@ -916,64 +914,47 @@ fn moments_agree_blocked(
     };
     let (n_a, n_b) = (size(n_a_in, na), size(n_b_in, nb));
 
-    // Packed pair index for (i, j), i < j, in lexicographic order:
-    // `pair_base[i] + (j - i - 1)` with `pair_base[i] = i (2d - i - 1) / 2`.
-    let pair_idx = |i: usize, j: usize| i * (2 * d - i - 1) / 2 + (j - i - 1);
-    let pair_base: Vec<usize> = (0..d).map(|i| i * (2 * d - i - 1) / 2).collect();
-    let n_pairs = d * d.saturating_sub(1) / 2;
-
-    // Standardize into row-major buffers; collect raw coordinate 1st/2nd moment
-    // statistics (two-pass, ascending order — identical to the dense reference).
-    let mut za = vec![0.0_f64; na * d];
-    let mut zb = vec![0.0_f64; nb * d];
-    let (mut m1a, mut v1a, mut m2a, mut v2a) = (
-        vec![0.0_f64; d],
-        vec![0.0_f64; d],
-        vec![0.0_f64; d],
-        vec![0.0_f64; d],
-    );
-    let (mut m1b, mut v1b, mut m2b, mut v2b) = (
-        vec![0.0_f64; d],
-        vec![0.0_f64; d],
-        vec![0.0_f64; d],
-        vec![0.0_f64; d],
-    );
-    let coord_stats = |col: &[f64]| -> (f64, f64, f64, f64) {
-        let n = col.len();
-        let m1 = mean(col);
-        let v1 = variance(col);
-        let m2 = col.iter().map(|v| v * v).sum::<f64>() / n as f64;
-        let v2 = if n < 2 {
-            0.0
-        } else {
-            col.iter()
-                .map(|v| {
-                    let dd = v * v - m2;
-                    dd * dd
-                })
-                .sum::<f64>()
-                / (n - 1) as f64
-        };
+    // 1. Coordinate-wise 1st and 2nd moments in unit-stride row passes (zero column Vecs).
+    let coord_moments = |xs: &[Vec<f64>]| -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let n = xs.len();
+        let inv_n = 1.0 / n as f64;
+        let mut m1 = vec![0.0_f64; d];
+        let mut m2 = vec![0.0_f64; d];
+        for row in xs {
+            for j in 0..d {
+                let v = row[j];
+                m1[j] += v;
+                m2[j] += v * v;
+            }
+        }
+        for j in 0..d {
+            m1[j] *= inv_n;
+            m2[j] *= inv_n;
+        }
+        let mut v1 = vec![0.0_f64; d];
+        let mut v2 = vec![0.0_f64; d];
+        if n >= 2 {
+            let inv_nm1 = 1.0 / (n - 1) as f64;
+            for row in xs {
+                for j in 0..d {
+                    let v = row[j];
+                    let d1 = v - m1[j];
+                    let d2 = v * v - m2[j];
+                    v1[j] += d1 * d1;
+                    v2[j] += d2 * d2;
+                }
+            }
+            for j in 0..d {
+                v1[j] *= inv_nm1;
+                v2[j] *= inv_nm1;
+            }
+        }
         (m1, v1, m2, v2)
     };
-    for j in 0..d {
-        let col_a: Vec<f64> = a.iter().map(|x| x[j]).collect();
-        let (m, var_a) = (mean(&col_a), variance(&col_a));
-        let sd = var_a.sqrt();
-        let inv = if sd > 1e-12 { 1.0 / sd } else { 1.0 };
-        let (am1, av1, am2, av2) = coord_stats(&col_a);
-        (m1a[j], v1a[j], m2a[j], v2a[j]) = (am1, av1, am2, av2);
-        for (t, v) in col_a.iter().enumerate() {
-            za[t * d + j] = (v - m) * inv;
-        }
-        let col_b: Vec<f64> = b.iter().map(|x| x[j]).collect();
-        let (bm1, bv1, bm2, bv2) = coord_stats(&col_b);
-        (m1b[j], v1b[j], m2b[j], v2b[j]) = (bm1, bv1, bm2, bv2);
-        for (t, v) in col_b.iter().enumerate() {
-            zb[t * d + j] = (v - m) * inv;
-        }
-    }
+    let (m1a, v1a, m2a, v2a) = coord_moments(a);
+    let (m1b, v1b, m2b, v2b) = coord_moments(b);
 
+    let n_pairs = d.saturating_mul(d.saturating_sub(1)) / 2;
     let n_rff = 16usize;
     let n_tests = (2 * d + n_pairs + 2 * n_rff).max(1);
     let z = norm_quantile(1.0 - alpha / (2.0 * n_tests as f64));
@@ -982,64 +963,21 @@ fn moments_agree_blocked(
         (ma - mb).abs() <= z * (v / n_a + v / n_b).sqrt()
     };
 
-    // 1. Coordinate-wise 1st and 2nd moments.
     for j in 0..d {
         if !within(m1a[j], m1b[j], v1a[j], v1b[j]) || !within(m2a[j], m2b[j], v2a[j], v2b[j]) {
             return false;
         }
     }
 
-    // 2. Pairwise standardized cross-products: two blocked Gram passes. Per-pair
-    // accumulators are updated in ascending row order in both passes, exactly as
-    // `cross_product_mean_var` sums the dense columns.
-    let gram_pass = |zmat: &[f64], n: usize, means: Option<&[f64]>| -> Vec<f64> {
-        let mut acc = vec![0.0_f64; n_pairs];
-        let mut row_off = 0usize;
-        for _ in 0..n {
-            let row = &zmat[row_off..row_off + d];
-            row_off += d;
-            for i in 0..d {
-                let zi = row[i];
-                let mut idx = pair_base[i];
-                match means {
-                    None => {
-                        for j in (i + 1)..d {
-                            acc[idx] += zi * row[j];
-                            idx += 1;
-                        }
-                    }
-                    Some(ms) => {
-                        for j in (i + 1)..d {
-                            let dd = zi * row[j] - ms[idx];
-                            acc[idx] += dd * dd;
-                            idx += 1;
-                        }
-                    }
-                }
-            }
-        }
-        acc
-    };
-    let (sa, sb) = (gram_pass(&za, na, None), gram_pass(&zb, nb, None));
-    let means_of = |s: &[f64], n: usize| -> Vec<f64> { s.iter().map(|v| v / n as f64).collect() };
-    let (ma, mb) = (means_of(&sa, na), means_of(&sb, nb));
-    let (da, db) = (gram_pass(&za, na, Some(&ma)), gram_pass(&zb, nb, Some(&mb)));
-    let var_of = |acc: f64, n: usize| {
-        if n > 1 { acc / (n - 1) as f64 } else { 0.0 }
-    };
-    for i in 0..d {
-        for j in (i + 1)..d {
-            let idx = pair_idx(i, j);
-            // Same comparison form as the dense reference (`>` rejection).
-            let v = var_of(da[idx], na).max(var_of(db[idx], nb));
-            if (ma[idx] - mb[idx]).abs() > z * (v / n_a + v / n_b).sqrt() {
-                return false;
-            }
-        }
-    }
+    let inv_sd: Vec<f64> = v1a
+        .iter()
+        .map(|&v| {
+            let sd = v.sqrt();
+            if sd > 1e-12 { 1.0 / sd } else { 1.0 }
+        })
+        .collect();
 
-    // 3. Deterministic multi-scale RFF: all weights drawn first (same stream order),
-    // then every row's dots accumulated in one blocked pass per sample set.
+    // Draw deterministic RFF weights in the exact same Philox stream order as reference.
     let mut rng = sampling::stream(
         seed,
         PhaseDomain::Resampling,
@@ -1049,34 +987,414 @@ fn moments_agree_blocked(
     );
     let scales = [0.5_f64, 1.0, 2.0];
     let inv_sqrt_d = 1.0 / (d as f64).sqrt();
-    let mut wmat = vec![0.0_f64; n_rff * d];
+    let mut w_rff_t = Mat::<f64>::zeros(d, n_rff);
     for r in 0..n_rff {
         let scale = scales[r % scales.len()] * inv_sqrt_d;
         for j in 0..d {
-            wmat[r * d + j] = scale * rng.normal_f64();
+            w_rff_t[(j, r)] = scale * rng.normal_f64();
         }
     }
-    let dots = |zmat: &[f64], n: usize| -> Vec<f64> {
-        let mut out = vec![0.0_f64; n_rff * n];
-        for t in 0..n {
-            let row = &zmat[t * d..(t + 1) * d];
-            for r in 0..n_rff {
-                let w = &wmat[r * d..(r + 1) * d];
-                out[r * n + t] = (0..d).map(|j| w[j] * row[j]).sum::<f64>();
+
+    // Small-dimension fast path: avoid `faer::Mat` allocation overhead for tiny `d < 16` or tiny `n`.
+    if d < 16 || na < 8 || nb < 8 {
+        let mut za_cols = vec![vec![0.0_f64; na]; d];
+        let mut zb_cols = vec![vec![0.0_f64; nb]; d];
+        for (t, row) in a.iter().enumerate() {
+            for j in 0..d {
+                za_cols[j][t] = (row[j] - m1a[j]) * inv_sd[j];
             }
         }
-        out
+        for (t, row) in b.iter().enumerate() {
+            for j in 0..d {
+                zb_cols[j][t] = (row[j] - m1a[j]) * inv_sd[j];
+            }
+        }
+        for i in 0..d {
+            for j in (i + 1)..d {
+                let (ma, va) = cross_product_mean_var(&za_cols[i], &za_cols[j]);
+                let (mb, vb) = cross_product_mean_var(&zb_cols[i], &zb_cols[j]);
+                let v = va.max(vb);
+                if (ma - mb).abs() > z * (v / n_a + v / n_b).sqrt() {
+                    return false;
+                }
+            }
+        }
+        let feat_stats_small = |cols: &[Vec<f64>], n: usize, r: usize| -> (f64, f64, f64, f64) {
+            let mut dots = vec![0.0_f64; n];
+            for t in 0..n {
+                let mut s = 0.0;
+                for j in 0..d {
+                    s += w_rff_t[(j, r)] * cols[j][t];
+                }
+                dots[t] = s;
+            }
+            let stats = |sin: bool| {
+                let apply = |v: f64| if sin { v.sin() } else { v.cos() };
+                let m = dots.iter().map(|&v| apply(v)).sum::<f64>() / n as f64;
+                let v = if n < 2 {
+                    0.0
+                } else {
+                    dots.iter()
+                        .map(|&x| {
+                            let dd = apply(x) - m;
+                            dd * dd
+                        })
+                        .sum::<f64>()
+                        / (n - 1) as f64
+                };
+                (m, v)
+            };
+            let (mc, vc) = stats(false);
+            let (ms, vs) = stats(true);
+            (mc, vc, ms, vs)
+        };
+        for r in 0..n_rff {
+            let (mca, vca, msa, vsa) = feat_stats_small(&za_cols, na, r);
+            let (mcb, vcb, msb, vsb) = feat_stats_small(&zb_cols, nb, r);
+            if !within(mca, mcb, vca, vcb) || !within(msa, msb, vsa, vsb) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Exact two-pass fallback for pairs triggering the S34 cancellation guard.
+    let exact_pair_stats = |xs: &[Vec<f64>], i: usize, j: usize| -> (f64, f64) {
+        let n = xs.len();
+        let (mi, inv_i, mj, inv_j) = (m1a[i], inv_sd[i], m1a[j], inv_sd[j]);
+        let mut s1 = 0.0;
+        for row in xs {
+            s1 += ((row[i] - mi) * inv_i) * ((row[j] - mj) * inv_j);
+        }
+        let m = s1 / n as f64;
+        if n < 2 {
+            return (m, 0.0);
+        }
+        let mut sse = 0.0;
+        for row in xs {
+            let u = ((row[i] - mi) * inv_i) * ((row[j] - mj) * inv_j);
+            let dd = u - m;
+            sse += dd * dd;
+        }
+        (m, sse / (n - 1) as f64)
     };
-    let (dots_a, dots_b) = (dots(&za, na), dots(&zb, nb));
-    let feat_stats = |dots_r: &[f64], sin: bool| -> (f64, f64) {
-        let n = dots_r.len();
+
+    let na_f = na as f64;
+    let nb_f = nb as f64;
+    let inv_na = 1.0 / na_f;
+    let inv_nb = 1.0 / nb_f;
+    let inv_nam1 = 1.0 / (na - 1) as f64;
+    let inv_nbm1 = 1.0 / (nb - 1) as f64;
+    let inv_n_sum = 1.0 / n_a + 1.0 / n_b;
+    let z2_inv_n = z * z * inv_n_sum;
+
+    let pair_ok = |ga_ij: f64, ha_ij: f64, gb_ij: f64, hb_ij: f64, i: usize, j: usize| -> bool {
+        let mut ma = ga_ij * inv_na;
+        let raw_sse_a = ha_ij - na_f * ma * ma;
+        let va = if raw_sse_a >= 1e-4 * ha_ij && ha_ij.is_finite() && ma.is_finite() {
+            raw_sse_a * inv_nam1
+        } else {
+            let (me, ve) = exact_pair_stats(a, i, j);
+            ma = me;
+            ve
+        };
+
+        let mut mb = gb_ij * inv_nb;
+        let raw_sse_b = hb_ij - nb_f * mb * mb;
+        let vb = if raw_sse_b >= 1e-4 * hb_ij && hb_ij.is_finite() && mb.is_finite() {
+            raw_sse_b * inv_nbm1
+        } else {
+            let (me, ve) = exact_pair_stats(b, i, j);
+            mb = me;
+            ve
+        };
+
+        let v = va.max(vb);
+        let diff = ma - mb;
+        let diff2 = diff * diff;
+        let thresh2 = z2_inv_n * v;
+        if diff2.is_finite() && thresh2.is_finite() {
+            if diff2 <= thresh2 * (1.0 - 1e-12) {
+                return true;
+            }
+            if diff2 > thresh2 * (1.0 + 1e-12) {
+                return false;
+            }
+        }
+        diff.abs() <= z * (v / n_a + v / n_b).sqrt()
+    };
+
+    // 2. Choose parallelization axis by aspect ratio so neither `d > n` nor `n >= d` wastes
+    //    memory or reduction work:
+    //    - High-d / moderate-n (`d >= 128 && na.max(nb) <= 1024`): pack `Z` and `W` (`d x n`)
+    //      once, then parallelize across equal-area lower-triangular row strips of `d x d`
+    //      with zero `d x d` replication and zero reduction.
+    //    - Large-n (`na.max(nb) > 1024` or `d < 128`): parallelize across sample chunks with
+    //      cache-friendly 256-col panels and `Par::Seq` triangular SYRK.
+    let (rff_a, rff_b) = if d >= 128 && na.max(nb) <= 1024 {
+        let pack_zw = |xs: &[Vec<f64>]| -> (Mat<f64>, Mat<f64>) {
+            let n = xs.len();
+            let mut z_mat = Mat::<f64>::zeros(d, n);
+            let mut w_mat = Mat::<f64>::zeros(d, n);
+            for (t, row) in xs.iter().enumerate() {
+                if let (Some(zs), Some(ws)) = (
+                    z_mat.col_mut(t).try_as_col_major_mut(),
+                    w_mat.col_mut(t).try_as_col_major_mut(),
+                ) {
+                    let zd = zs.as_slice_mut();
+                    let wd = ws.as_slice_mut();
+                    for j in 0..d {
+                        let zv = (row[j] - m1a[j]) * inv_sd[j];
+                        zd[j] = zv;
+                        wd[j] = zv * zv;
+                    }
+                } else {
+                    for j in 0..d {
+                        let zv = (row[j] - m1a[j]) * inv_sd[j];
+                        z_mat[(j, t)] = zv;
+                        w_mat[(j, t)] = zv * zv;
+                    }
+                }
+            }
+            (z_mat, w_mat)
+        };
+        let (za, wa) = pack_zw(a);
+        let (zb, wb) = pack_zw(b);
+
+        // Equal-area row-strip boundaries `r_s = round(d * sqrt(s / P))`.
+        let n_strips = (d / 64).clamp(2, 16);
+        let mut bounds = Vec::with_capacity(n_strips + 1);
+        bounds.push(0usize);
+        for s in 1..n_strips {
+            let r = ((d as f64) * ((s as f64) / (n_strips as f64)).sqrt()).round() as usize;
+            let prev = *bounds.last().unwrap_or(&0);
+            bounds.push(r.clamp(prev, d));
+        }
+        bounds.push(d);
+
+        let strip_ok: Vec<bool> = par_map(n_strips, |s| {
+            let r0 = bounds[s];
+            let r1 = bounds[s + 1];
+            let h = r1 - r0;
+            if h == 0 {
+                return true;
+            }
+            let compute_strip = |m_mat: &Mat<f64>| -> Mat<f64> {
+                let mut out = Mat::<f64>::zeros(h, r1);
+                let top = m_mat.as_ref().subrows(r0, h);
+                if r0 > 0 {
+                    matmul(
+                        out.as_mut().subcols_mut(0, r0),
+                        Accum::Replace,
+                        top,
+                        m_mat.as_ref().subrows(0, r0).transpose(),
+                        1.0,
+                        Par::Seq,
+                    );
+                }
+                tri_matmul(
+                    out.as_mut().subcols_mut(r0, h),
+                    BlockStructure::TriangularLower,
+                    Accum::Replace,
+                    top,
+                    BlockStructure::Rectangular,
+                    top.transpose(),
+                    BlockStructure::Rectangular,
+                    1.0,
+                    Par::Seq,
+                );
+                out
+            };
+            let ga_s = compute_strip(&za);
+            let ha_s = compute_strip(&wa);
+            let gb_s = compute_strip(&zb);
+            let hb_s = compute_strip(&wb);
+            for local_i in 0..h {
+                let i = r0 + local_i;
+                for j in 0..i {
+                    if !pair_ok(
+                        ga_s[(local_i, j)],
+                        ha_s[(local_i, j)],
+                        gb_s[(local_i, j)],
+                        hb_s[(local_i, j)],
+                        i,
+                        j,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        if strip_ok.into_iter().any(|ok| !ok) {
+            return false;
+        }
+
+        let mut rff_a = Mat::<f64>::zeros(na, n_rff);
+        let mut rff_b = Mat::<f64>::zeros(nb, n_rff);
+        matmul(
+            rff_a.as_mut(),
+            Accum::Replace,
+            za.as_ref().transpose(),
+            w_rff_t.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        matmul(
+            rff_b.as_mut(),
+            Accum::Replace,
+            zb.as_ref().transpose(),
+            w_rff_t.as_ref(),
+            1.0,
+            Par::Seq,
+        );
+        (rff_a, rff_b)
+    } else {
+        let gram_and_rff = |xs: &[Vec<f64>]| -> (Mat<f64>, Mat<f64>, Mat<f64>) {
+            let n = xs.len();
+            let work = n.saturating_mul(d).saturating_mul(d);
+            let n_tasks = if work < 524_288 {
+                1
+            } else {
+                (n / 256).clamp(2, 12).min((work / 2_097_152).max(1))
+            };
+            const PANEL_COLS: usize = 256;
+
+            let partials: Vec<(Mat<f64>, Mat<f64>, Mat<f64>)> = par_map(n_tasks, |tid| {
+                let start = tid * n / n_tasks;
+                let end = (tid + 1) * n / n_tasks;
+                let task_len = end - start;
+                let mut g_acc = Mat::<f64>::zeros(d, d);
+                let mut h_acc = Mat::<f64>::zeros(d, d);
+                let mut rff_chunk = Mat::<f64>::zeros(task_len, n_rff);
+
+                let max_panel = task_len.min(PANEL_COLS);
+                let mut z_panel = Mat::<f64>::zeros(d, max_panel);
+                let mut w_panel = Mat::<f64>::zeros(d, max_panel);
+
+                let mut pos = start;
+                while pos < end {
+                    let panel_end = (pos + PANEL_COLS).min(end);
+                    let cols = panel_end - pos;
+                    for k in 0..cols {
+                        let row = &xs[pos + k];
+                        let z_col = z_panel.col_mut(k);
+                        let w_col = w_panel.col_mut(k);
+                        if let (Some(zs), Some(ws)) =
+                            (z_col.try_as_col_major_mut(), w_col.try_as_col_major_mut())
+                        {
+                            let zd = zs.as_slice_mut();
+                            let wd = ws.as_slice_mut();
+                            for j in 0..d {
+                                let zv = (row[j] - m1a[j]) * inv_sd[j];
+                                zd[j] = zv;
+                                wd[j] = zv * zv;
+                            }
+                        } else {
+                            for j in 0..d {
+                                let zv = (row[j] - m1a[j]) * inv_sd[j];
+                                z_panel[(j, k)] = zv;
+                                w_panel[(j, k)] = zv * zv;
+                            }
+                        }
+                    }
+                    let z_sub = z_panel.as_ref().subcols(0, cols);
+                    let w_sub = w_panel.as_ref().subcols(0, cols);
+                    tri_matmul(
+                        g_acc.as_mut(),
+                        BlockStructure::TriangularLower,
+                        Accum::Add,
+                        z_sub,
+                        BlockStructure::Rectangular,
+                        z_sub.transpose(),
+                        BlockStructure::Rectangular,
+                        1.0,
+                        Par::Seq,
+                    );
+                    tri_matmul(
+                        h_acc.as_mut(),
+                        BlockStructure::TriangularLower,
+                        Accum::Add,
+                        w_sub,
+                        BlockStructure::Rectangular,
+                        w_sub.transpose(),
+                        BlockStructure::Rectangular,
+                        1.0,
+                        Par::Seq,
+                    );
+                    let rff_dst = rff_chunk.as_mut().subrows_mut(pos - start, cols);
+                    matmul(
+                        rff_dst,
+                        Accum::Replace,
+                        z_sub.transpose(),
+                        w_rff_t.as_ref(),
+                        1.0,
+                        Par::Seq,
+                    );
+                    pos = panel_end;
+                }
+                (g_acc, h_acc, rff_chunk)
+            });
+
+            let mut iter = partials.into_iter();
+            let (mut g_tot, mut h_tot, first_rff) = iter.next().unwrap_or_else(|| {
+                (
+                    Mat::<f64>::zeros(d, d),
+                    Mat::<f64>::zeros(d, d),
+                    Mat::<f64>::zeros(0, n_rff),
+                )
+            });
+            let mut rff_all = Mat::<f64>::zeros(n, n_rff);
+            let mut row_off = first_rff.nrows();
+            for r in 0..n_rff {
+                for t in 0..row_off {
+                    rff_all[(t, r)] = first_rff[(t, r)];
+                }
+            }
+            for (gp, hp, rp) in iter {
+                for j in 0..d {
+                    for i in j..d {
+                        g_tot[(i, j)] += gp[(i, j)];
+                        h_tot[(i, j)] += hp[(i, j)];
+                    }
+                }
+                let rows = rp.nrows();
+                for r in 0..n_rff {
+                    for t in 0..rows {
+                        rff_all[(row_off + t, r)] = rp[(t, r)];
+                    }
+                }
+                row_off += rows;
+            }
+            (g_tot, h_tot, rff_all)
+        };
+
+        let (ga, ha, rff_a) = gram_and_rff(a);
+        let (gb, hb, rff_b) = gram_and_rff(b);
+
+        for j in 0..d {
+            let ga_col = ga.col(j);
+            let ha_col = ha.col(j);
+            let gb_col = gb.col(j);
+            let hb_col = hb.col(j);
+            for i in (j + 1)..d {
+                if !pair_ok(ga_col[i], ha_col[i], gb_col[i], hb_col[i], i, j) {
+                    return false;
+                }
+            }
+        }
+        (rff_a, rff_b)
+    };
+
+    // 3. Deterministic multi-scale RFF cos/sin checks on contiguous columns of `rff_a`/`rff_b`.
+    let feat_stats = |col: &[f64], sin: bool| -> (f64, f64) {
+        let n = col.len();
         let apply = |v: f64| if sin { v.sin() } else { v.cos() };
-        let m = dots_r.iter().map(|&v| apply(v)).sum::<f64>() / n as f64;
+        let m = col.iter().map(|&v| apply(v)).sum::<f64>() / n as f64;
         let v = if n < 2 {
             0.0
         } else {
-            dots_r
-                .iter()
+            col.iter()
                 .map(|&x| {
                     let dd = apply(x) - m;
                     dd * dd
@@ -1087,13 +1405,31 @@ fn moments_agree_blocked(
         (m, v)
     };
     for r in 0..n_rff {
-        let (mca, vca) = feat_stats(&dots_a[r * na..(r + 1) * na], false);
-        let (mcb, vcb) = feat_stats(&dots_b[r * nb..(r + 1) * nb], false);
+        let col_a = rff_a.col(r).try_as_col_major();
+        let col_b = rff_b.col(r).try_as_col_major();
+        let buf_a: Vec<f64>;
+        let buf_b: Vec<f64>;
+        let sa = match col_a {
+            Some(c) => c.as_slice(),
+            None => {
+                buf_a = (0..na).map(|t| rff_a[(t, r)]).collect();
+                &buf_a
+            }
+        };
+        let sb = match col_b {
+            Some(c) => c.as_slice(),
+            None => {
+                buf_b = (0..nb).map(|t| rff_b[(t, r)]).collect();
+                &buf_b
+            }
+        };
+        let (mca, vca) = feat_stats(sa, false);
+        let (mcb, vcb) = feat_stats(sb, false);
         if !within(mca, mcb, vca, vcb) {
             return false;
         }
-        let (msa, vsa) = feat_stats(&dots_a[r * na..(r + 1) * na], true);
-        let (msb, vsb) = feat_stats(&dots_b[r * nb..(r + 1) * nb], true);
+        let (msa, vsa) = feat_stats(sa, true);
+        let (msb, vsb) = feat_stats(sb, true);
         if !within(msa, msb, vsa, vsb) {
             return false;
         }
@@ -1102,8 +1438,8 @@ fn moments_agree_blocked(
     true
 }
 
-/// Dense reference implementation of [`moments_agree`] (retained for the
-/// memory-gated fallback and as the bitwise verdict reference in tests).
+/// Dense reference implementation of [`moments_agree`] (retained as the reference in tests).
+#[cfg(test)]
 fn moments_agree_dense(
     a: &[Vec<f64>],
     n_a: f64,
@@ -1771,21 +2107,16 @@ pub fn run_tce(target: &dyn Target, cfg: &TceConfig) -> Result<TceOutput, VNextE
             {
                 let nf = z_draws.len() as f64;
                 let (z_mean, _) = moments(&z_draws);
-                let mut cov = vec![0.0_f64; d * d];
-                for z in &z_draws {
-                    for i in 0..d {
-                        let di = z[i] - z_mean[i];
-                        for j in 0..=i {
-                            cov[i * d + j] += di * (z[j] - z_mean[j]);
-                        }
-                    }
-                }
+                let z_refs: Vec<&[f64]> = z_draws.iter().map(Vec::as_slice).collect();
+                let mut cov = crate::num::weighted_cov_syrk(
+                    &z_refs,
+                    None,
+                    &[z_mean.as_slice()],
+                    None,
+                    d,
+                    1.0 / (nf - 1.0),
+                );
                 for i in 0..d {
-                    for j in 0..=i {
-                        let v = cov[i * d + j] / (nf - 1.0);
-                        cov[i * d + j] = v;
-                        cov[j * d + i] = v;
-                    }
                     cov[i * d + i] = cov[i * d + i].max(1e-6) + 1e-6;
                 }
                 crate::linalg::cholesky(&mut cov, d)

@@ -42,6 +42,15 @@
 //! (capped at `chains`), so every supplied starting particle or basin seeds its own
 //! superchain rather than only the first `superchains` of them.
 
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::evd::{
+    ComputeEigenvectors, SelfAdjointEvdParams, self_adjoint_evd, self_adjoint_evd_scratch,
+};
+use faer::linalg::matmul::matmul;
+use faer::linalg::matmul::triangular::{BlockStructure, matmul as tri_matmul};
+use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
+use faer::{Accum, Auto, Mat, MatRef, Par, Spec};
 use numenomics_algo::mams::{MamsConfig, run_mams_chain};
 use numenomics_algo::nuts::{
     LowRankDiagMetric, MetricAdaptation, NutsChainOutput, NutsConfig, PooledChainState,
@@ -55,7 +64,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::VNextError;
 use crate::laws::{StationaryKernel, target_rhat};
 use crate::num::{
-    bulk_ess, logsumexp, nested_rhat, normalize_log_weights, split_rhat, van_der_corput,
+    DiagScratch, HALF_LN_2PI, logsumexp, nested_rhat_slices, normalize_log_weights,
+    rank_split_rhat_and_bulk_ess_slices, van_der_corput,
 };
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
@@ -135,23 +145,6 @@ pub fn global_q0_imh_step(
     }
 }
 
-fn basin_responsibilities(basins: &[(&GaussianProposal, f64)], x: &[f64]) -> Option<Vec<f64>> {
-    let lj: Vec<f64> = basins
-        .iter()
-        .map(|(g, w)| {
-            if *w > 0.0 && w.is_finite() {
-                w.ln() + g.log_prob(x)
-            } else {
-                f64::NEG_INFINITY
-            }
-        })
-        .collect();
-    if lj.iter().all(|v| !v.is_finite()) {
-        return None;
-    }
-    Some(normalize_log_weights(&lj))
-}
-
 /// `ln g(r)` for Barker's balancing function `g(r) = r / (1 + r)`, stably evaluated
 /// from `ln r` (no overflow in either tail). `g` satisfies `g(r) = r * g(1 / r)`
 /// (Lean `CascadeVNext.Phase3MciBarker`, L3).
@@ -165,6 +158,7 @@ fn barker_g_log(log_r: f64) -> f64 {
 
 /// `ln pi_hat(x)` of the basin-mixture surrogate `pi_hat = sum_k w_k N_k` (zero target
 /// evaluations; non-positive or non-finite weights contribute `-inf`).
+#[cfg(test)]
 fn log_basin_mixture(basins: &[(&GaussianProposal, f64)], x: &[f64]) -> f64 {
     let terms: Vec<f64> = basins
         .iter()
@@ -179,22 +173,48 @@ fn log_basin_mixture(basins: &[(&GaussianProposal, f64)], x: &[f64]) -> f64 {
     logsumexp(&terms)
 }
 
-/// Locally-balanced informed target-mode distribution for the affine teleport:
-/// `p(j | i, x) ∝ g(pi_hat(y_ij) |det L_j| / (pi_hat(x) |det L_i|))` over `j != i`,
-/// with `y_ij` the affine transport of `x` into basin `j` and `g(r) = r / (1 + r)`
-/// Barker's balancing function. Uses only Gaussian surrogate evaluations (zero target
-/// evals); the exact forward/reverse probabilities enter the MH ratio in
-/// [`affine_mode_teleport_step`], so the step is `pi`-invariant for this proposal
-/// whatever the surrogate quality. Falls back to the weight-proportional
-/// [`target_mode_dist`] when every informed score is degenerate.
+/// Locally-balanced informed target-mode distribution from precomputed log-mixture values
+/// `log_mix[m] = ln pi_hat(y_m)` for the shared transported candidate set `{y_m = c_m + L_m w}`.
+fn informed_dist_from_log_mix(
+    basins: &[(&GaussianProposal, f64)],
+    src: usize,
+    log_mix: &[f64],
+) -> Vec<f64> {
+    let k = basins.len();
+    let lx = log_mix[src];
+    let mut lw = vec![f64::NEG_INFINITY; k];
+    if lx.is_finite() {
+        let src_ld = basins[src].0.log_det_half();
+        for (j, (gj, _)) in basins.iter().enumerate() {
+            if j == src {
+                continue;
+            }
+            let ly = log_mix[j];
+            if !ly.is_finite() {
+                continue;
+            }
+            let log_r = ly - lx + gj.log_det_half() - src_ld;
+            lw[j] = barker_g_log(log_r);
+        }
+    }
+    if lw.iter().any(|v| v.is_finite()) {
+        normalize_log_weights(&lw)
+    } else {
+        target_mode_dist(basins, src)
+    }
+}
+
+/// Locally-balanced informed target-mode distribution for the affine teleport (test helper).
+#[cfg(test)]
 fn informed_target_mode_dist(
     basins: &[(&GaussianProposal, f64)],
     src: usize,
     x: &[f64],
 ) -> Vec<f64> {
     let k = basins.len();
+    let mut log_mix = vec![f64::NEG_INFINITY; k];
     let lx = log_basin_mixture(basins, x);
-    let mut lw = vec![f64::NEG_INFINITY; k];
+    log_mix[src] = lx;
     if lx.is_finite() {
         let whitened = basins[src].0.whiten(x);
         for (j, (gj, _)) in basins.iter().enumerate() {
@@ -205,19 +225,10 @@ fn informed_target_mode_dist(
             if y.iter().any(|v| !v.is_finite()) {
                 continue;
             }
-            let ly = log_basin_mixture(basins, &y);
-            if !ly.is_finite() {
-                continue;
-            }
-            let log_r = ly - lx + gj.log_det_half() - basins[src].0.log_det_half();
-            lw[j] = barker_g_log(log_r);
+            log_mix[j] = log_basin_mixture(basins, &y);
         }
     }
-    if lw.iter().any(|v| v.is_finite()) {
-        normalize_log_weights(&lw)
-    } else {
-        target_mode_dist(basins, src)
-    }
+    informed_dist_from_log_mix(basins, src, &log_mix)
 }
 
 fn target_mode_dist(basins: &[(&GaussianProposal, f64)], skip: usize) -> Vec<f64> {
@@ -251,11 +262,10 @@ fn target_mode_dist(basins: &[(&GaussianProposal, f64)], skip: usize) -> Vec<f64
 /// across discovered basin Gaussians `{(c_k, L_k, w_k)}` (`k >= 2`):
 ///
 /// 1. Draw source mode `i ~ q(. | x)` from the basin responsibilities at `x`.
-/// 2. Draw a distinct target mode `j != i` from the locally-balanced informed law
-///    [`informed_target_mode_dist`]: `p(j | i, x) ∝ g(pi_hat(y_ij) |det L_j| /
-///    (pi_hat(x) |det L_i|))` with Barker's `g(r) = r / (1 + r)` and the basin-mixture
-///    surrogate `pi_hat` — zero target evaluations. (Degenerate scores fall back to
-///    `p(j | i) ∝ w_j`.)
+/// 2. Draw a distinct target mode `j != i` from the locally-balanced informed law:
+///    `p(j | i, x) ∝ g(pi_hat(y_ij) |det L_j| / (pi_hat(x) |det L_i|))` with Barker's
+///    `g(r) = r / (1 + r)` and the basin-mixture surrogate `pi_hat` — zero target
+///    evaluations. (Degenerate scores fall back to `p(j | i) ∝ w_j`.)
 /// 3. Apply the affine involution `y = c_j + L_j L_i^{-1} (x - c_i)` with exact Jacobian
 ///    `|det L_j| / |det L_i|`.
 /// 4. Accept with exact MH probability
@@ -263,9 +273,11 @@ fn target_mode_dist(basins: &[(&GaussianProposal, f64)], skip: usize) -> Vec<f64
 ///    carrying the exact forward/reverse informed-choice log-ratio, so the choice law
 ///    being state-dependent costs no exactness (Lean L3 detailed balance).
 ///
-/// Because `T_{j -> i}(T_{i -> j}(x)) = x`, detailed balance holds for every `(i, j)` pair,
-/// leaving `pi` exactly invariant even when modes have vastly different scales. Costs one
-/// target gradient evaluation when `basins.len() >= 2`; returns `false` otherwise.
+/// Exploits the proved exact involution `L_j^{-1}(y_j - c_j) = w` (Lean
+/// `affine_teleport_candidates_invariant`) so the reverse candidate set `{c_m + L_m w}` is
+/// algebraically identical to the forward set and reused with zero reverse triangular
+/// solves, while forward whitening across all `K - 1` transported candidates runs via
+/// batched BLAS-3 TRSM (`Par::Seq`).
 pub fn affine_mode_teleport_step(
     target: &dyn Target,
     basins: &[(&GaussianProposal, f64)],
@@ -274,18 +286,132 @@ pub fn affine_mode_teleport_step(
     grad: &mut [f64],
     rng: &mut Substream,
 ) -> bool {
-    if basins.len() < 2
+    let k = basins.len();
+    let d = theta.len();
+    if k < 2
         || basins
             .iter()
-            .any(|(g, _)| g.dim() != theta.len() || !g.log_det_half().is_finite())
+            .any(|(g, _)| g.dim() != d || !g.log_det_half().is_finite())
     {
         return false;
     }
-    let Some(resp_x) = basin_responsibilities(basins, theta) else {
+
+    // 1. Basin responsibilities & log-mixture density at `x` in one pass (single scratch vec).
+    let d_const = (d as f64) * HALF_LN_2PI;
+    let mut lj_x = Vec::with_capacity(k);
+    let mut z_tmp = vec![0.0_f64; d];
+    for &(g, w) in basins {
+        if w > 0.0 && w.is_finite() {
+            for r in 0..d {
+                z_tmp[r] = theta[r] - g.mean[r];
+            }
+            crate::linalg::solve_lower(&g.chol, d, &mut z_tmp);
+            let q: f64 = z_tmp.iter().map(|&v| v * v).sum();
+            lj_x.push(w.ln() - 0.5 * q - g.log_det_half() - d_const);
+        } else {
+            lj_x.push(f64::NEG_INFINITY);
+        }
+    }
+    if lj_x.iter().all(|v| !v.is_finite()) {
         return false;
-    };
+    }
+    let resp_x = normalize_log_weights(&lj_x);
+    let lx = logsumexp(&lj_x);
     let i = sampling::categorical(rng, &resp_x);
-    let p_fwd = informed_target_mode_dist(basins, i, theta);
+
+    // 2. Build forward transported candidates `y_m = c_m + L_m w` for all `m != i`.
+    let w_coord = basins[i].0.whiten(theta);
+    let mut ys: Vec<Vec<f64>> = vec![Vec::new(); k];
+    let mut col_of_m: Vec<Option<usize>> = vec![None; k];
+    let mut m_of_col: Vec<usize> = Vec::with_capacity(k - 1);
+    if lx.is_finite() {
+        for (m, (gm, _)) in basins.iter().enumerate() {
+            if m == i {
+                continue;
+            }
+            let ym = gm.unwhiten(&w_coord);
+            if ym.len() == d && ym.iter().all(|v| v.is_finite()) {
+                col_of_m[m] = Some(m_of_col.len());
+                m_of_col.push(m);
+                ys[m] = ym;
+            }
+        }
+    }
+    let n_valid = m_of_col.len();
+
+    // Evaluate `log_joint[col * k + b] = ln(w_b) + ln N_b(y_{m(col)})` once for all basins `b`
+    // and all valid candidates via a single reusable row-major batched BLAS-3 TRSM buffer
+    // (`Par::Seq`, SIMD across candidates in `rhs_t.transpose_mut()`).
+    let mut log_joint = vec![f64::NEG_INFINITY; n_valid * k];
+    if n_valid > 0 {
+        if n_valid >= 2 && d >= 8 {
+            let mut y_t = vec![0.0_f64; d * n_valid];
+            for (col, &m) in m_of_col.iter().enumerate() {
+                let ym = &ys[m];
+                for r in 0..d {
+                    y_t[r * n_valid + col] = ym[r];
+                }
+            }
+            let mut rhs_t = Mat::<f64>::zeros(n_valid, d);
+            let mut q_acc = vec![0.0_f64; n_valid];
+            for (b, &(gb, wb)) in basins.iter().enumerate() {
+                if !(wb > 0.0 && wb.is_finite()) {
+                    continue;
+                }
+                let log_const = wb.ln() - gb.log_det_half() - d_const;
+                for r in 0..d {
+                    let mean_r = gb.mean[r];
+                    let src = &y_t[r * n_valid..(r + 1) * n_valid];
+                    if let Some(dst) = rhs_t.col_mut(r).try_as_col_major_mut() {
+                        let ds = dst.as_slice_mut();
+                        for col in 0..n_valid {
+                            ds[col] = src[col] - mean_r;
+                        }
+                    } else {
+                        for col in 0..n_valid {
+                            rhs_t[(col, r)] = src[col] - mean_r;
+                        }
+                    }
+                }
+                let l_view = MatRef::from_row_major_slice(&gb.chol, d, d);
+                solve_lower_triangular_in_place(l_view, rhs_t.as_mut().transpose_mut(), Par::Seq);
+                q_acc.fill(0.0);
+                for r in 0..d {
+                    if let Some(s) = rhs_t.col(r).try_as_col_major() {
+                        let ss = s.as_slice();
+                        for col in 0..n_valid {
+                            q_acc[col] += ss[col] * ss[col];
+                        }
+                    } else {
+                        for col in 0..n_valid {
+                            let v = rhs_t[(col, r)];
+                            q_acc[col] += v * v;
+                        }
+                    }
+                }
+                for (col, &q) in q_acc.iter().enumerate() {
+                    log_joint[col * k + b] = log_const - 0.5 * q;
+                }
+            }
+        } else {
+            for (col, &m) in m_of_col.iter().enumerate() {
+                let ym = &ys[m];
+                for (b, &(gb, wb)) in basins.iter().enumerate() {
+                    if wb > 0.0 && wb.is_finite() {
+                        log_joint[col * k + b] = wb.ln() + gb.log_prob(ym);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut log_mix = vec![f64::NEG_INFINITY; k];
+    log_mix[i] = lx;
+    for (col, &m) in m_of_col.iter().enumerate() {
+        log_mix[m] = logsumexp(&log_joint[col * k..(col + 1) * k]);
+    }
+
+    let p_fwd = informed_dist_from_log_mix(basins, i, &log_mix);
     let j = sampling::categorical(rng, &p_fwd);
     let u = rng.uniform_f64();
     if i == j
@@ -294,19 +420,25 @@ pub fn affine_mode_teleport_step(
     {
         return false;
     }
-    let y = basins[j].0.unwhiten(&basins[i].0.whiten(theta));
-    if y.len() != theta.len() || y.iter().any(|v| !v.is_finite()) {
+
+    let Some(col_j) = col_of_m[j] else {
         return false;
-    }
-    let mut g = vec![0.0; y.len()];
-    let lp_y = target.log_density_grad(&y, &mut g);
+    };
+    let y = &ys[j];
+    let mut g = vec![0.0; d];
+    let lp_y = target.log_density_grad(y, &mut g);
     if !lp_y.is_finite() || g.iter().any(|v| !v.is_finite()) {
         return false;
     }
-    let Some(resp_y) = basin_responsibilities(basins, &y) else {
+
+    // 3. Exact involution reuse: `resp_y` and `p_rev(i | j, y)` come directly from `log_joint`
+    //    and `log_mix` with zero reverse triangular solves.
+    let lj_y = &log_joint[col_j * k..(col_j + 1) * k];
+    if lj_y.iter().all(|v| !v.is_finite()) {
         return false;
-    };
-    let p_rev_i = informed_target_mode_dist(basins, j, &y)[i];
+    }
+    let resp_y = normalize_log_weights(lj_y);
+    let p_rev_i = informed_dist_from_log_mix(basins, j, &log_mix)[i];
     if !(resp_y[j] > 0.0 && resp_y[j].is_finite() && p_rev_i > 0.0 && p_rev_i.is_finite()) {
         return false;
     }
@@ -314,7 +446,7 @@ pub fn affine_mode_teleport_step(
     let log_a =
         (lp_y - *lp) + log_jac + (resp_y[j].ln() - resp_x[i].ln()) + (p_rev_i.ln() - p_fwd[j].ln());
     if u.ln() < log_a {
-        theta.copy_from_slice(&y);
+        theta.copy_from_slice(y);
         *lp = lp_y;
         grad.copy_from_slice(&g);
         true
@@ -500,39 +632,75 @@ impl StationaryOutput {
 
 /// Compute diagnostics of `chains[c][n][j]` with superchain map.
 pub fn convergence(chains: &[Vec<Vec<f64>>], superchain_of: &[usize], n_req: usize) -> Convergence {
+    let refs: Vec<&[Vec<f64>]> = chains.iter().map(Vec::as_slice).collect();
+    convergence_slices(&refs, superchain_of, n_req)
+}
+
+/// Zero-clone [`convergence`] over borrowed chain slices `chains[c]`.
+///
+/// Parallelizes across independent coordinates `j in 0..d` via `par_map`, fuses rank-split
+/// R-hat with bulk-only ESS per coordinate, computes `nested_rhat` on borrowed slices, and
+/// reduces `(max, min)` in deterministic ascending index order `0..d` so serial and
+/// parallel builds are bit-identical.
+fn convergence_slices(
+    chains: &[&[Vec<f64>]],
+    superchain_of: &[usize],
+    n_req: usize,
+) -> Convergence {
     let d = chains.first().and_then(|c| c.first()).map_or(0, Vec::len);
     let k = superchain_of.iter().copied().max().map_or(1, |m| m + 1);
-    let mut nr: f64 = 1.0;
-    let mut sr: f64 = 1.0;
-    let mut ess = f64::INFINITY;
-    let mut wr: f64 = 1.0;
-    let mut wess = f64::INFINITY;
-    for j in 0..d {
-        let traces: Vec<Vec<f64>> = chains
-            .iter()
-            .map(|c| c.iter().map(|x| x[j]).collect())
-            .collect();
-        let mut ess_sum = 0.0;
-        for t in &traces {
-            let one = core::slice::from_ref(t);
-            wr = wr.max(split_rhat(one));
-            let e = bulk_ess(one);
+    let n_chains = chains.len();
+    let total_len: usize = chains.iter().map(|c| c.len()).sum();
+
+    let per_coord: Vec<(f64, f64, f64, f64, f64)> = par_map(d, |j| {
+        let mut flat = Vec::with_capacity(total_len);
+        let mut ranges = Vec::with_capacity(n_chains);
+        for ch in chains {
+            let start = flat.len();
+            for x in *ch {
+                flat.push(x[j]);
+            }
+            ranges.push((start, flat.len()));
+        }
+        let traces: Vec<&[f64]> = ranges.iter().map(|&(s, e)| &flat[s..e]).collect();
+
+        let mut scratch = DiagScratch::default();
+        let mut wr_j = 1.0_f64;
+        let mut ess_sum = 0.0_f64;
+        for &t in &traces {
+            let one = core::slice::from_ref(&t);
+            let (r, e) = rank_split_rhat_and_bulk_ess_slices(one, &mut scratch);
+            wr_j = wr_j.max(r);
             if e.is_finite() {
                 ess_sum += e;
             }
         }
-        wess = wess.min(ess_sum);
-        let mut nested: Vec<Vec<Vec<f64>>> = vec![Vec::new(); k];
-        for (c, t) in traces.iter().enumerate() {
-            nested[superchain_of[c]].push(t.clone());
+
+        let mut nested: Vec<Vec<&[f64]>> = vec![Vec::new(); k];
+        for (c, &t) in traces.iter().enumerate() {
+            nested[superchain_of[c]].push(t);
         }
         let m = nested.iter().map(Vec::len).min().unwrap_or(0);
         for s in &mut nested {
             s.truncate(m);
         }
-        nr = nr.max(nested_rhat(&nested));
-        sr = sr.max(split_rhat(&traces));
-        ess = ess.min(bulk_ess(&traces));
+        let nested_refs: Vec<&[&[f64]]> = nested.iter().map(Vec::as_slice).collect();
+        let nr_j = nested_rhat_slices(&nested_refs);
+        let (sr_j, ess_j) = rank_split_rhat_and_bulk_ess_slices(&traces, &mut scratch);
+        (nr_j, sr_j, ess_j, wr_j, ess_sum)
+    });
+
+    let mut nr: f64 = 1.0;
+    let mut sr: f64 = 1.0;
+    let mut ess = f64::INFINITY;
+    let mut wr: f64 = 1.0;
+    let mut wess = f64::INFINITY;
+    for (nr_j, sr_j, ess_j, wr_j, ess_sum_j) in per_coord {
+        nr = nr.max(nr_j);
+        sr = sr.max(sr_j);
+        ess = ess.min(ess_j);
+        wr = wr.max(wr_j);
+        wess = wess.min(ess_sum_j);
     }
     Convergence {
         nested_rhat: nr,
@@ -1236,12 +1404,16 @@ fn run_chees(
             }
         }
         per_step = (counter.total() - before) as f64 / nb as f64;
-        let draws: Vec<Vec<Vec<f64>>> = chains.iter().map(|c| c.draws.clone()).collect();
-        let conv = convergence(&draws, sc, cfg.n_req);
+        let draw_refs: Vec<&[Vec<f64>]> = chains.iter().map(|c| c.draws.as_slice()).collect();
+        let conv = convergence_slices(&draw_refs, sc, cfg.n_req);
         if conv.met(cfg.n_req) {
             break;
         }
-        if monitor.update(&conv, cfg.n_req, draws.first().map_or(0, Vec::len)) {
+        if monitor.update(
+            &conv,
+            cfg.n_req,
+            chains.first().map_or(0, |c| c.draws.len()),
+        ) {
             trapped = true;
             break;
         }
@@ -1339,7 +1511,8 @@ fn soa_batch(
 
 /// Convert a vNext [`Metric`] into a [`LowRankDiagMetric`] without discarding dense
 /// off-diagonal covariance structure when available and well-conditioned.
-fn metric_to_low_rank_diag(m: &Metric, d: usize) -> Option<LowRankDiagMetric> {
+#[doc(hidden)]
+pub fn metric_to_low_rank_diag(m: &Metric, d: usize) -> Option<LowRankDiagMetric> {
     let diag_var = m.diag_variances();
     if diag_var.len() != d || d == 0 {
         return None;
@@ -1361,150 +1534,273 @@ fn metric_to_low_rank_diag(m: &Metric, d: usize) -> Option<LowRankDiagMetric> {
                     &[],
                 ));
             }
-            // For d > 12 (or 1D), preserve the top spectral directions of the
-            // diagonal-whitened correlation matrix R = D^{-1/2} (L L^T) D^{-1/2}
-            // via matrix-free deflated power iteration in O(r * n_iter * d^2) instead
-            // of O(d^3) dense L L^T + Jacobi sym_eig.
+            // Pre-scale `L̃ = D^{-1/2} L` once into column-major lower-triangular storage
+            // so `R = L̃ L̃^T` and block products `L̃^T Q` / `L̃ U` run via `faer` BLAS-3
+            // (`Par::Seq`).
             let inv_sd: Vec<f64> = diag_var.iter().map(|&v| v.sqrt().recip()).collect();
-            let matvec_r = |v: &[f64], out: &mut [f64]| {
-                // w = D^{-1/2} v; u = L^T w; y = L u; out = D^{-1/2} y
-                let mut u = vec![0.0_f64; d];
-                for i in 0..d {
-                    let wi = v[i] * inv_sd[i];
-                    let row = &l[(i * d)..=(i * d + i)];
-                    for (uk, &lik) in u[..=i].iter_mut().zip(row) {
-                        *uk += lik * wi;
+            let mut ltilde = Mat::<f64>::zeros(d, d);
+            for i in 0..d {
+                let inv_i = inv_sd[i];
+                let row = &l[(i * d)..=(i * d + i)];
+                for (j, &lij) in row.iter().enumerate() {
+                    ltilde[(i, j)] = inv_i * lij;
+                }
+            }
+
+            let evd_lower_seq = |sym_mat: MatRef<'_, f64>| -> Option<(Vec<f64>, Mat<f64>)> {
+                let n = sym_mat.nrows();
+                let mut params = <SelfAdjointEvdParams as Auto<f64>>::auto();
+                params.recursion_threshold = 32;
+                let spec: Spec<SelfAdjointEvdParams, f64> = params.into();
+                let mut s = Diag::<f64>::zeros(n);
+                let mut u = Mat::<f64>::zeros(n, n);
+                let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
+                    n,
+                    ComputeEigenvectors::Yes,
+                    Par::Seq,
+                    spec,
+                ));
+                self_adjoint_evd(
+                    sym_mat,
+                    s.as_mut(),
+                    Some(u.as_mut()),
+                    Par::Seq,
+                    MemStack::new(&mut mem),
+                    spec,
+                )
+                .ok()?;
+                let s_col = s.column_vector();
+                let mut vals = Vec::with_capacity(n);
+                for k in 0..n {
+                    let v = s_col[k];
+                    if !v.is_finite() {
+                        return None;
                     }
+                    vals.push(v);
                 }
-                for i in 0..d {
-                    let row = &l[(i * d)..=(i * d + i)];
-                    let dot: f64 = row.iter().zip(&u[..=i]).map(|(&lik, &uk)| lik * uk).sum();
-                    out[i] = dot * inv_sd[i];
-                }
+                Some((vals, u))
             };
-            let tol = f64::EPSILON.sqrt();
-            let n_iter = d.clamp(16, 48);
+
             let max_dirs = d.min(16);
-            let mut basis: Vec<Vec<f64>> = Vec::with_capacity(max_dirs);
-            let mut cand_eigs: Vec<f64> = Vec::with_capacity(max_dirs);
-            let mut tmp = vec![0.0_f64; d];
+            let mut final_basis: Vec<Vec<f64>> = Vec::new();
+            let mut eig_delta: Vec<f64> = Vec::new();
 
-            let project_orth = |vec: &mut [f64], basis: &[Vec<f64>]| {
-                for _ in 0..2 {
-                    for prev in basis {
-                        let dot: f64 = vec.iter().zip(prev).map(|(a, b)| a * b).sum();
-                        for (vi, &pi) in vec.iter_mut().zip(prev) {
-                            *vi -= dot * pi;
+            if d <= 80 {
+                // Exact BLAS-3 SYRK `R = L̃ L̃^T` + exact `self_adjoint_evd(Par::Seq)`.
+                let mut r_mat = Mat::<f64>::zeros(d, d);
+                tri_matmul(
+                    r_mat.as_mut(),
+                    BlockStructure::TriangularLower,
+                    Accum::Replace,
+                    ltilde.as_ref(),
+                    BlockStructure::TriangularLower,
+                    ltilde.as_ref().transpose(),
+                    BlockStructure::TriangularUpper,
+                    1.0,
+                    Par::Seq,
+                );
+                if let Some((vals, vecs)) = evd_lower_seq(r_mat.as_ref()) {
+                    let bot = max_dirs / 2;
+                    let top = max_dirs - bot;
+                    let sel_indices = (0..bot).chain((d - top)..d);
+                    for idx in sel_indices {
+                        let lam = vals[idx].clamp(0.05, 20.0);
+                        if (lam - 1.0).abs() <= 1e-6 {
+                            continue;
+                        }
+                        let col = vecs.col(idx);
+                        let v: Vec<f64> = (0..d).map(|r| col[r]).collect();
+                        if v.iter().all(|x| x.is_finite()) {
+                            final_basis.push(v);
+                            eig_delta.push(lam - 1.0);
                         }
                     }
                 }
-            };
-            let normalize_orth = |vec: &mut [f64], basis: &[Vec<f64>]| -> bool {
-                project_orth(vec, basis);
-                let norm = vec.iter().map(|x| x * x).sum::<f64>().sqrt();
-                if norm > tol && norm.is_finite() {
-                    for vi in vec.iter_mut() {
-                        *vi /= norm;
-                    }
-                    true
-                } else {
-                    false
-                }
-            };
+            } else {
+                // Deterministic BLAS-3 Block Lanczos (`b = 16`, `steps = 5`, Krylov dim <= 80)
+                // extracting both top-8 and bottom-8 Ritz pairs in a single Krylov sweep.
+                // Lean theorems `rayleigh_ritz_gram_eq`, `ritz_lifted_orthonormal`,
+                // `ritz_lifted_diagonalizes`, and `ritz_value_bounds` guarantee exact
+                // symmetry, PSD, orthonormality, and spectral enclosure.
+                const BLOCK: usize = 16;
+                const STEPS: usize = 5;
+                let max_m = (BLOCK * STEPS).min(d);
+                let tol = f64::EPSILON.sqrt();
 
-            // Helper: deflated power iteration on operator `apply(v, out)`
-            let mut extract_top = |n_want: usize,
-                                   apply: &dyn Fn(&[f64], &mut [f64]),
-                                   is_shifted_max: Option<f64>,
-                                   basis: &mut Vec<Vec<f64>>,
-                                   cand_eigs: &mut Vec<f64>| {
-                for _m in 0..n_want {
-                    if basis.len() >= max_dirs {
+                let mut q_mat = Mat::<f64>::zeros(d, max_m);
+                let mut u_mat = Mat::<f64>::zeros(d, max_m);
+
+                // Two-pass Modified Gram-Schmidt orthonormalization of candidate columns `cand`
+                // into `q_mat[:, col_off..]` returning the number of surviving orthonormal columns.
+                let orth_insert = |cand: &mut Mat<f64>,
+                                   q_mat: &mut Mat<f64>,
+                                   col_off: usize,
+                                   max_cols: usize|
+                 -> usize {
+                    let b = cand.ncols().min(max_cols.saturating_sub(col_off));
+                    if b == 0 {
+                        return 0;
+                    }
+                    // BLAS-3 CGS2 against all previous Krylov columns `Q[:, 0..col_off]`.
+                    if col_off > 0 {
+                        let q_prev = q_mat.as_ref().subcols(0, col_off);
+                        let mut h = Mat::<f64>::zeros(col_off, b);
+                        for _ in 0..2 {
+                            let c_sub = cand.as_ref().subcols(0, b);
+                            matmul(
+                                h.as_mut(),
+                                Accum::Replace,
+                                q_prev.transpose(),
+                                c_sub,
+                                1.0,
+                                Par::Seq,
+                            );
+                            matmul(
+                                cand.as_mut().subcols_mut(0, b),
+                                Accum::Add,
+                                q_prev,
+                                h.as_ref(),
+                                -1.0,
+                                Par::Seq,
+                            );
+                        }
+                    }
+                    // Within-block MGS2 with rank-deficiency drop.
+                    let mut kept = 0usize;
+                    for col in 0..b {
+                        let mut v: Vec<f64> = (0..d).map(|r| cand[(r, col)]).collect();
+                        for _ in 0..2 {
+                            for prev in 0..kept {
+                                let p_col = q_mat.col(col_off + prev);
+                                let mut dot = 0.0;
+                                for r in 0..d {
+                                    dot += v[r] * p_col[r];
+                                }
+                                for r in 0..d {
+                                    v[r] -= dot * p_col[r];
+                                }
+                            }
+                        }
+                        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+                        if norm > tol && norm.is_finite() {
+                            let inv = 1.0 / norm;
+                            for r in 0..d {
+                                q_mat[(r, col_off + kept)] = v[r] * inv;
+                            }
+                            kept += 1;
+                        }
+                    }
+                    kept
+                };
+
+                // Seed initial orthonormal block `Q_0` deterministically.
+                let mut init_block = Mat::<f64>::zeros(d, BLOCK);
+                let mut rng = Substream::new(0x5EED_C0DE, PhaseDomain::Production, 0, 0);
+                for col in 0..BLOCK {
+                    for r in 0..d {
+                        init_block[(r, col)] = rng.normal_f64();
+                    }
+                }
+                let mut block_start = 0usize;
+                let mut block_len = orth_insert(&mut init_block, &mut q_mat, 0, max_m);
+                let mut total_m = block_len;
+
+                for step in 0..STEPS {
+                    if block_len == 0 {
                         break;
                     }
-                    let mut v = Vec::new();
-                    for attempt in 0..8u64 {
-                        let mut rng = Substream::new(
-                            0x5EED_C0DE ^ (basis.len() as u64),
-                            PhaseDomain::Production,
-                            0,
-                            attempt,
+                    // U_s = L̃^T * Q_s (`d x block_len`)
+                    let q_cur = q_mat.as_ref().subcols(block_start, block_len);
+                    let u_cur = u_mat.as_mut().subcols_mut(block_start, block_len);
+                    tri_matmul(
+                        u_cur,
+                        BlockStructure::Rectangular,
+                        Accum::Replace,
+                        ltilde.as_ref().transpose(),
+                        BlockStructure::TriangularUpper,
+                        q_cur,
+                        BlockStructure::Rectangular,
+                        1.0,
+                        Par::Seq,
+                    );
+                    if step + 1 < STEPS && total_m < max_m {
+                        // W = L̃ * U_s = R * Q_s (`d x block_len`)
+                        let mut w_next = Mat::<f64>::zeros(d, block_len);
+                        tri_matmul(
+                            w_next.as_mut(),
+                            BlockStructure::Rectangular,
+                            Accum::Replace,
+                            ltilde.as_ref(),
+                            BlockStructure::TriangularLower,
+                            u_mat.as_ref().subcols(block_start, block_len),
+                            BlockStructure::Rectangular,
+                            1.0,
+                            Par::Seq,
                         );
-                        let mut cand = sampling::std_normal_vec(&mut rng, d);
-                        if normalize_orth(&mut cand, basis) {
-                            v = cand;
-                            break;
-                        }
-                    }
-                    if v.is_empty() {
-                        break;
-                    }
-                    let mut prev_ray = f64::NAN;
-                    for _ in 0..n_iter {
-                        apply(&v, &mut tmp);
-                        project_orth(&mut tmp, basis);
-                        let norm = tmp.iter().map(|x| x * x).sum::<f64>().sqrt();
-                        if !(norm > tol && norm.is_finite()) {
-                            break;
-                        }
-                        let ray: f64 = tmp.iter().zip(&v).map(|(a, b)| a * b).sum();
-                        for (vi, &ti) in v.iter_mut().zip(&tmp) {
-                            *vi = ti / norm;
-                        }
-                        if prev_ray.is_finite()
-                            && (ray - prev_ray).abs() <= tol * ray.abs().max(1.0)
-                        {
-                            break;
-                        }
-                        prev_ray = ray;
-                    }
-                    if !normalize_orth(&mut v, basis) {
-                        break;
-                    }
-                    matvec_r(&v, &mut tmp);
-                    let lam: f64 = tmp.iter().zip(&v).map(|(a, b)| a * b).sum();
-                    if let Some(lmax) = is_shifted_max
-                        && !(lam <= lmax + 1e-9)
-                    {
-                        break;
-                    }
-                    if lam.is_finite() && lam > 0.0 && v.iter().all(|x| x.is_finite()) {
-                        basis.push(v);
-                        cand_eigs.push(lam);
+                        let next_len = orth_insert(&mut w_next, &mut q_mat, total_m, max_m);
+                        block_start = total_m;
+                        block_len = next_len;
+                        total_m += next_len;
                     }
                 }
-            };
 
-            let half = (max_dirs / 2).max(1);
-            extract_top(half, &matvec_r, None, &mut basis, &mut cand_eigs);
-            // For a correlation matrix R (diagonal entries == 1, symmetric PSD),
-            // tr(R) = d is a valid spectral upper bound (>= lam_max(R)), ensuring
-            // `shift * I - R` is positive semidefinite without nonlinear clamping.
-            let shift = d as f64;
-            let matvec_shifted = |v: &[f64], out: &mut [f64]| {
-                matvec_r(v, out);
-                for (oi, &vi) in out.iter_mut().zip(v) {
-                    *oi = shift * vi - *oi;
+                if total_m > 0 {
+                    // Projected Gram `T = U^T U = Q^T R Q` (`total_m x total_m`, lower tri).
+                    let u_all = u_mat.as_ref().subcols(0, total_m);
+                    let mut t_mat = Mat::<f64>::zeros(total_m, total_m);
+                    tri_matmul(
+                        t_mat.as_mut(),
+                        BlockStructure::TriangularLower,
+                        Accum::Replace,
+                        u_all.transpose(),
+                        BlockStructure::Rectangular,
+                        u_all,
+                        BlockStructure::Rectangular,
+                        1.0,
+                        Par::Seq,
+                    );
+                    if let Some((vals, u_eigs)) = evd_lower_seq(t_mat.as_ref()) {
+                        let pick_n = total_m.min(max_dirs);
+                        let bot = pick_n / 2;
+                        let top = pick_n - bot;
+                        let mut sel_cols = Vec::with_capacity(pick_n);
+                        let mut sel_deltas = Vec::with_capacity(pick_n);
+                        for idx in (0..bot).chain((total_m - top)..total_m) {
+                            let lam = vals[idx].clamp(0.05, 20.0);
+                            if (lam - 1.0).abs() <= 1e-6 {
+                                continue;
+                            }
+                            sel_cols.push(idx);
+                            sel_deltas.push(lam - 1.0);
+                        }
+                        if !sel_cols.is_empty() {
+                            let r = sel_cols.len();
+                            let mut u_sel = Mat::<f64>::zeros(total_m, r);
+                            for (k, &idx) in sel_cols.iter().enumerate() {
+                                for row in 0..total_m {
+                                    u_sel[(row, k)] = u_eigs[(row, idx)];
+                                }
+                            }
+                            let mut v_lifted = Mat::<f64>::zeros(d, r);
+                            matmul(
+                                v_lifted.as_mut(),
+                                Accum::Replace,
+                                q_mat.as_ref().subcols(0, total_m),
+                                u_sel.as_ref(),
+                                1.0,
+                                Par::Seq,
+                            );
+                            for (k, &delta) in sel_deltas.iter().enumerate() {
+                                let col = v_lifted.col(k);
+                                let v: Vec<f64> = (0..d).map(|row| col[row]).collect();
+                                if v.iter().all(|x| x.is_finite()) {
+                                    final_basis.push(v);
+                                    eig_delta.push(delta);
+                                }
+                            }
+                        }
+                    }
                 }
-            };
-            let rem = max_dirs.saturating_sub(basis.len());
-            extract_top(
-                rem,
-                &matvec_shifted,
-                Some(shift),
-                &mut basis,
-                &mut cand_eigs,
-            );
-
-            let mut final_basis = Vec::new();
-            let mut eig_delta = Vec::new();
-            for (u, &val) in basis.into_iter().zip(&cand_eigs) {
-                let lam = val.clamp(0.05, 20.0);
-                if (lam - 1.0).abs() <= 1e-6 {
-                    continue;
-                }
-                final_basis.push(u);
-                eig_delta.push(lam - 1.0);
             }
             if final_basis.is_empty() {
                 Some(LowRankDiagMetric::diagonal(&diag_var))
