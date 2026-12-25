@@ -40,6 +40,33 @@ fn hsum256_pd(v: __m256d) -> f64 {
     _mm_cvtsd_f64(_mm_add_sd(sum2, shuf))
 }
 
+/// Clear the upper 128 bits of all `YMM` registers on `x86_64` CPUs with AVX when compiled
+/// without compile-time AVX (`-C target-feature=+avx` / `-C target-cpu=native`).
+///
+/// Upstream `private-gemm-x86` (`faer 0.24.4`) microkernels return with dirty upper `YMM`
+/// state (missing `vzeroupper`), causing severe AVX↔SSE transition stalls (~10×–47×) on
+/// subsequent scalar `libm` calls (`exp`, `ln`, `powf`, etc.) in portable `x86_64` builds.
+/// Calling `vzeroupper()` immediately after `faer` matmul or eigendecomposition boundaries
+/// eliminates the transition penalty with zero ULP impact.
+///
+/// No-op on non-`x86_64` targets, under Miri, when AVX is enabled at compile time, or on
+/// CPUs without AVX.
+#[inline]
+pub fn vzeroupper() {
+    #[cfg(all(target_arch = "x86_64", not(miri), not(target_feature = "avx")))]
+    {
+        #[target_feature(enable = "avx")]
+        fn do_vzeroupper() {
+            core::arch::x86_64::_mm256_zeroupper();
+        }
+        if std::is_x86_feature_detected!("avx") {
+            // SAFETY: Runtime check confirmed AVX support; `_mm256_zeroupper` only clears
+            // the upper 128 bits of caller-saved YMM registers and has no memory effects.
+            unsafe { do_vzeroupper() };
+        }
+    }
+}
+
 /// Returns `+0.0` for every finite `f64` and `NaN` for `±inf` or `NaN`.
 #[inline]
 #[allow(clippy::eq_op)]
@@ -1424,12 +1451,129 @@ pub fn upper_tri_matvec3(
     assert!(u.len() >= n * n);
     assert!(x0.len() >= n && x1.len() >= n && x2.len() >= n);
     assert!(y0.len() >= n && y1.len() >= n && y2.len() >= n);
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if n >= 8 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        unsafe {
+            upper_tri_matvec3_avx2(
+                u.as_ptr(),
+                n,
+                x0.as_ptr(),
+                x1.as_ptr(),
+                x2.as_ptr(),
+                y0.as_mut_ptr(),
+                y1.as_mut_ptr(),
+                y2.as_mut_ptr(),
+            );
+        }
+        return;
+    }
     for i in 0..n {
         let row = &u[i * n + i..i * n + n];
         let (a, b, c) = dot3(row, &x0[i..n], &x1[i..n], &x2[i..n]);
         y0[i] = a;
         y1[i] = b;
         y2[i] = c;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn upper_tri_matvec3_avx2(
+    u: *const f64,
+    n: usize,
+    x0: *const f64,
+    x1: *const f64,
+    x2: *const f64,
+    y0: *mut f64,
+    y1: *mut f64,
+    y2: *mut f64,
+) {
+    let mut i = 0_usize;
+    while i + 2 <= n {
+        // SAFETY: `i + 2 <= n`, all row accesses stay within `u[0..n*n]` and `x*[0..n]`.
+        unsafe {
+            let r0 = u.add(i * n);
+            let r1 = u.add((i + 1) * n);
+
+            let u00 = *r0.add(i);
+            let u01 = *r0.add(i + 1);
+            let u11 = *r1.add(i + 1);
+
+            let x0_0 = *x0.add(i);
+            let x0_1 = *x0.add(i + 1);
+            let x1_0 = *x1.add(i);
+            let x1_1 = *x1.add(i + 1);
+            let x2_0 = *x2.add(i);
+            let x2_1 = *x2.add(i + 1);
+
+            let mut s00 = u00 * x0_0 + u01 * x0_1;
+            let mut s01 = u00 * x1_0 + u01 * x1_1;
+            let mut s02 = u00 * x2_0 + u01 * x2_1;
+            let mut s10 = u11 * x0_1;
+            let mut s11 = u11 * x1_1;
+            let mut s12 = u11 * x2_1;
+
+            let mut a00 = _mm256_setzero_pd();
+            let mut a01 = _mm256_setzero_pd();
+            let mut a02 = _mm256_setzero_pd();
+            let mut a10 = _mm256_setzero_pd();
+            let mut a11 = _mm256_setzero_pd();
+            let mut a12 = _mm256_setzero_pd();
+
+            let mut j = i + 2;
+            while j + 4 <= n {
+                let ur0 = _mm256_loadu_pd(r0.add(j));
+                let ur1 = _mm256_loadu_pd(r1.add(j));
+                let vx0 = _mm256_loadu_pd(x0.add(j));
+                let vx1 = _mm256_loadu_pd(x1.add(j));
+                let vx2 = _mm256_loadu_pd(x2.add(j));
+                a00 = _mm256_fmadd_pd(ur0, vx0, a00);
+                a01 = _mm256_fmadd_pd(ur0, vx1, a01);
+                a02 = _mm256_fmadd_pd(ur0, vx2, a02);
+                a10 = _mm256_fmadd_pd(ur1, vx0, a10);
+                a11 = _mm256_fmadd_pd(ur1, vx1, a11);
+                a12 = _mm256_fmadd_pd(ur1, vx2, a12);
+                j += 4;
+            }
+            s00 += hsum256_pd(a00);
+            s01 += hsum256_pd(a01);
+            s02 += hsum256_pd(a02);
+            s10 += hsum256_pd(a10);
+            s11 += hsum256_pd(a11);
+            s12 += hsum256_pd(a12);
+            while j < n {
+                let ur0 = *r0.add(j);
+                let ur1 = *r1.add(j);
+                let vx0 = *x0.add(j);
+                let vx1 = *x1.add(j);
+                let vx2 = *x2.add(j);
+                s00 += ur0 * vx0;
+                s01 += ur0 * vx1;
+                s02 += ur0 * vx2;
+                s10 += ur1 * vx0;
+                s11 += ur1 * vx1;
+                s12 += ur1 * vx2;
+                j += 1;
+            }
+            *y0.add(i) = s00;
+            *y1.add(i) = s01;
+            *y2.add(i) = s02;
+            *y0.add(i + 1) = s10;
+            *y1.add(i + 1) = s11;
+            *y2.add(i + 1) = s12;
+        }
+        i += 2;
+    }
+    if i < n {
+        // SAFETY: `i < n` and `n - i == 1`, so only the diagonal entry contributes.
+        unsafe {
+            let d = *u.add(i * n + i);
+            *y0.add(i) = d * *x0.add(i);
+            *y1.add(i) = d * *x1.add(i);
+            *y2.add(i) = d * *x2.add(i);
+        }
     }
 }
 
@@ -1447,11 +1591,135 @@ pub fn upper_tri_matvec2(
     assert!(u.len() >= n * n);
     assert!(x0.len() >= n && x1.len() >= n);
     assert!(y0.len() >= n && y1.len() >= n);
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if n >= 8 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        unsafe {
+            upper_tri_matvec2_avx2(
+                u.as_ptr(),
+                n,
+                x0.as_ptr(),
+                x1.as_ptr(),
+                y0.as_mut_ptr(),
+                y1.as_mut_ptr(),
+            );
+        }
+        return;
+    }
     for i in 0..n {
         let row = &u[i * n + i..i * n + n];
         let (a, b) = dot2(row, &x0[i..n], &x1[i..n]);
         y0[i] = a;
         y1[i] = b;
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn upper_tri_matvec2_avx2(
+    u: *const f64,
+    n: usize,
+    x0: *const f64,
+    x1: *const f64,
+    y0: *mut f64,
+    y1: *mut f64,
+) {
+    let mut i = 0_usize;
+    while i + 2 <= n {
+        // SAFETY: `i + 2 <= n`, all row accesses stay within `u[0..n*n]` and `x*[0..n]`.
+        unsafe {
+            let r0 = u.add(i * n);
+            let r1 = u.add((i + 1) * n);
+
+            let u00 = *r0.add(i);
+            let u01 = *r0.add(i + 1);
+            let u11 = *r1.add(i + 1);
+
+            let x0_0 = *x0.add(i);
+            let x0_1 = *x0.add(i + 1);
+            let x1_0 = *x1.add(i);
+            let x1_1 = *x1.add(i + 1);
+
+            let mut s00 = u00 * x0_0 + u01 * x0_1;
+            let mut s01 = u00 * x1_0 + u01 * x1_1;
+            let mut s10 = u11 * x0_1;
+            let mut s11 = u11 * x1_1;
+
+            let mut a00 = _mm256_setzero_pd();
+            let mut a01 = _mm256_setzero_pd();
+            let mut a10 = _mm256_setzero_pd();
+            let mut a11 = _mm256_setzero_pd();
+
+            let mut j = i + 2;
+            if j + 8 <= n {
+                let mut b00 = _mm256_setzero_pd();
+                let mut b01 = _mm256_setzero_pd();
+                let mut b10 = _mm256_setzero_pd();
+                let mut b11 = _mm256_setzero_pd();
+                while j + 8 <= n {
+                    let ur0a = _mm256_loadu_pd(r0.add(j));
+                    let ur0b = _mm256_loadu_pd(r0.add(j + 4));
+                    let ur1a = _mm256_loadu_pd(r1.add(j));
+                    let ur1b = _mm256_loadu_pd(r1.add(j + 4));
+                    let vx0a = _mm256_loadu_pd(x0.add(j));
+                    let vx0b = _mm256_loadu_pd(x0.add(j + 4));
+                    let vx1a = _mm256_loadu_pd(x1.add(j));
+                    let vx1b = _mm256_loadu_pd(x1.add(j + 4));
+                    a00 = _mm256_fmadd_pd(ur0a, vx0a, a00);
+                    b00 = _mm256_fmadd_pd(ur0b, vx0b, b00);
+                    a01 = _mm256_fmadd_pd(ur0a, vx1a, a01);
+                    b01 = _mm256_fmadd_pd(ur0b, vx1b, b01);
+                    a10 = _mm256_fmadd_pd(ur1a, vx0a, a10);
+                    b10 = _mm256_fmadd_pd(ur1b, vx0b, b10);
+                    a11 = _mm256_fmadd_pd(ur1a, vx1a, a11);
+                    b11 = _mm256_fmadd_pd(ur1b, vx1b, b11);
+                    j += 8;
+                }
+                a00 = _mm256_add_pd(a00, b00);
+                a01 = _mm256_add_pd(a01, b01);
+                a10 = _mm256_add_pd(a10, b10);
+                a11 = _mm256_add_pd(a11, b11);
+            }
+            while j + 4 <= n {
+                let ur0 = _mm256_loadu_pd(r0.add(j));
+                let ur1 = _mm256_loadu_pd(r1.add(j));
+                let vx0 = _mm256_loadu_pd(x0.add(j));
+                let vx1 = _mm256_loadu_pd(x1.add(j));
+                a00 = _mm256_fmadd_pd(ur0, vx0, a00);
+                a01 = _mm256_fmadd_pd(ur0, vx1, a01);
+                a10 = _mm256_fmadd_pd(ur1, vx0, a10);
+                a11 = _mm256_fmadd_pd(ur1, vx1, a11);
+                j += 4;
+            }
+            s00 += hsum256_pd(a00);
+            s01 += hsum256_pd(a01);
+            s10 += hsum256_pd(a10);
+            s11 += hsum256_pd(a11);
+            while j < n {
+                let ur0 = *r0.add(j);
+                let ur1 = *r1.add(j);
+                let vx0 = *x0.add(j);
+                let vx1 = *x1.add(j);
+                s00 += ur0 * vx0;
+                s01 += ur0 * vx1;
+                s10 += ur1 * vx0;
+                s11 += ur1 * vx1;
+                j += 1;
+            }
+            *y0.add(i) = s00;
+            *y1.add(i) = s01;
+            *y0.add(i + 1) = s10;
+            *y1.add(i + 1) = s11;
+        }
+        i += 2;
+    }
+    if i < n {
+        // SAFETY: `i < n` and `n - i == 1`, so only the diagonal entry contributes.
+        unsafe {
+            let d = *u.add(i * n + i);
+            *y0.add(i) = d * *x0.add(i);
+            *y1.add(i) = d * *x1.add(i);
+        }
     }
 }
 
@@ -2284,7 +2552,23 @@ mod tests {
                 let expected: f64 = (0..=i).map(|j| l[i * n + j] * x[j]).sum();
                 assert!((yl[i] - expected).abs() < 1e-12);
             }
+
+            let mut y2a = vec![0.0; n];
+            let mut y2b = vec![0.0; n];
+            upper_tri_matvec2(&u, n, &x, &x, &mut y2a, &mut y2b);
+            let mut y3a = vec![0.0; n];
+            let mut y3b = vec![0.0; n];
+            let mut y3c = vec![0.0; n];
+            upper_tri_matvec3(&u, n, &x, &x, &x, &mut y3a, &mut y3b, &mut y3c);
+            for i in 0..n {
+                assert!((y2a[i] - yu[i]).abs() < 1e-12);
+                assert!((y2b[i] - yu[i]).abs() < 1e-12);
+                assert!((y3a[i] - yu[i]).abs() < 1e-12);
+                assert!((y3b[i] - yu[i]).abs() < 1e-12);
+                assert!((y3c[i] - yu[i]).abs() < 1e-12);
+            }
         }
+        vzeroupper();
     }
 
     #[test]
