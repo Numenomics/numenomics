@@ -65,10 +65,16 @@ jobs:
       - name: Check MSRV
         run: cargo check --locked --workspace --all-targets
 
-  build-test:
-    name: Build & test
+  # Split tests across 3 parallel jobs and compile test binaries at opt-level=2
+  # (keeping debug_assertions and overflow_checks intact) so numerical MCMC/faer
+  # test suites run ~6-7x faster without altering local `cargo test` defaults.
+  test-workspace:
+    name: Test (workspace & examples)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,17 +82,56 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: "test-opt2-workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Test workspace
-        run: cargo test --locked --workspace
-      - name: Test numenomics-algo (no default features)
-        run: cargo test --locked -p numenomics-algo --no-default-features
+      - name: Test workspace (excluding numenomics-algo & numenomics-vnext)
+        run: cargo test --locked --workspace --exclude numenomics-algo --exclude numenomics-vnext
       - name: Test numenomics-gpu (vulkan)
         run: cargo test --locked -p numenomics-gpu --features vulkan
       - name: Run example (nuts_custom_oracle)
         run: cargo run --locked -p numenomics-engine --example nuts_custom_oracle
       - name: Run example (algorithms_tour)
         run: cargo run --locked -p numenomics-engine --example algorithms_tour
+
+  test-vnext:
+    name: Test (numenomics-vnext)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "test-opt2-vnext"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test numenomics-vnext
+        run: cargo test --locked -p numenomics-vnext
+
+  test-algo:
+    name: Test (numenomics-algo)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "test-opt2-algo"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test numenomics-algo
+        run: cargo test --locked -p numenomics-algo
+      - name: Test numenomics-algo (no default features)
+        run: cargo test --locked -p numenomics-algo --no-default-features
 
   wasm:
     name: WASM
@@ -126,12 +171,33 @@ jobs:
             bindings/numenomics-py -> bindings/numenomics-py/target
             bindings/numenomics-r/src/rust -> bindings/numenomics-r/src/rust/target
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check Python binding (numenomics-py)
-        run: cargo check --manifest-path bindings/numenomics-py/Cargo.toml
-      - name: Install R development files for extendr
+      - name: Check Python binding (numenomics-py) while installing R dev files
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends r-base-dev
+          set -euo pipefail
+          apt_log=$(mktemp)
+          (
+            sudo apt-get update &&
+              sudo apt-get install -y --no-install-recommends r-base-dev
+          ) >"$apt_log" 2>&1 &
+          apt_pid=$!
+
+          py_status=0
+          cargo check --manifest-path bindings/numenomics-py/Cargo.toml || py_status=$?
+
+          apt_status=0
+          wait "$apt_pid" || apt_status=$?
+          if [ "$apt_status" -ne 0 ]; then
+            echo "::error::Failed to install r-base-dev (exit $apt_status)"
+            cat "$apt_log"
+          fi
+          rm -f "$apt_log"
+
+          if [ "$py_status" -ne 0 ]; then
+            exit "$py_status"
+          fi
+          if [ "$apt_status" -ne 0 ]; then
+            exit "$apt_status"
+          fi
       - name: Check R binding (numenomics-r)
         run: cargo check --manifest-path bindings/numenomics-r/src/rust/Cargo.toml
 
@@ -147,6 +213,10 @@ jobs:
         with:
           toolchain: nightly
           components: miri, rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "miri"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Set up Miri sysroot
         run: cargo miri setup
       - name: Miri (numenomics-kernels)
@@ -174,7 +244,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [lint, msrv, build-test, wasm, bindings, miri]
+    needs: [lint, msrv, test-workspace, test-vnext, test-algo, wasm, bindings, miri]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
