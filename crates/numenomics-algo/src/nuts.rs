@@ -7780,6 +7780,18 @@ impl PooledChainState {
         self.eps = clamped;
         self.da.soft_recenter(clamped);
     }
+
+    /// Smoothly rescale both `eps` and the dual-averaging state by `scale_ratio` with zero
+    /// oracle evaluations, preserving `h_bar` and `m` momentum.
+    ///
+    /// Leaves the state unchanged when `scale_ratio` is non-finite or non-positive.
+    pub fn shift_step_size_scale(&mut self, scale_ratio: f64) {
+        if !scale_ratio.is_finite() || scale_ratio <= 0.0 {
+            return;
+        }
+        self.eps = (self.eps * scale_ratio).clamp(1e-7, 10.0);
+        self.da.shift_scale(scale_ratio);
+    }
 }
 
 /// Validate [`NutsConfig`] invariants shared across single-chain and pooled-chain entry points.
@@ -8767,9 +8779,47 @@ pub fn adjust_step_size_after_metric_update<E: GradEvaluator>(
     barrier_idx: u64,
     config: &NutsConfig,
 ) -> Result<(), OracleError> {
-    if !structure_changed && (0.35..=3.0).contains(&scale_ratio) {
-        state.eps = (state.eps * scale_ratio).clamp(1e-7, 10.0);
-        state.da.shift_scale(scale_ratio);
+    adjust_step_size_after_metric_update_until(
+        state,
+        eval,
+        metric,
+        scale_ratio,
+        structure_changed,
+        seed,
+        barrier_idx,
+        config,
+        || false,
+    )
+}
+
+/// Budget-aware variant of [`adjust_step_size_after_metric_update`].
+///
+/// Checks `should_stop()` before and after `find_reasonable_step_size`. If `should_stop()` is
+/// already `true` beforehand, skips the search and applies smooth [`PooledChainState::shift_step_size_scale`].
+/// If `should_stop()` trips during the search (e.g. a budget/deadline guard refused an evaluation
+/// with `-inf`, biasing Algorithm 4 toward the `1e-5` floor), discards the aborted search result
+/// and applies [`PooledChainState::shift_step_size_scale`] to the unmutated pre-search `(eps, da)`
+/// state instead (`StepSizeRefreshGuard.lean`).
+///
+/// When `should_stop()` stays `false`, this is bit-identical to
+/// [`adjust_step_size_after_metric_update`].
+///
+/// # Errors
+/// Propagates any fatal [`OracleError`] from `eval`.
+#[allow(clippy::too_many_arguments)]
+pub fn adjust_step_size_after_metric_update_until<E: GradEvaluator, S: FnMut() -> bool>(
+    state: &mut PooledChainState,
+    eval: &mut E,
+    metric: &LowRankDiagMetric,
+    scale_ratio: f64,
+    structure_changed: bool,
+    seed: u64,
+    barrier_idx: u64,
+    config: &NutsConfig,
+    mut should_stop: S,
+) -> Result<(), OracleError> {
+    if (!structure_changed && (0.35..=3.0).contains(&scale_ratio)) || should_stop() {
+        state.shift_step_size_scale(scale_ratio);
     } else {
         let mut rng = Substream::new(
             seed ^ 0x4D45_5452_4943_0001_u64,
@@ -8787,8 +8837,12 @@ pub fn adjust_step_size_after_metric_update<E: GradEvaluator>(
             &mut rng,
             &mut state.ws,
         )?;
-        state.da.soft_recenter(refreshed_eps);
-        state.eps = refreshed_eps;
+        if should_stop() {
+            state.shift_step_size_scale(scale_ratio);
+        } else {
+            state.da.soft_recenter(refreshed_eps);
+            state.eps = refreshed_eps;
+        }
     }
     Ok(())
 }
