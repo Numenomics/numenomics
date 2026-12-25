@@ -39,6 +39,7 @@ pub mod child_funnels;
 mod compiled_target;
 pub mod cond_gaussian;
 mod coordinate_symmetry;
+pub mod gp_collapse;
 pub mod integral_estimate;
 pub mod schur;
 pub mod scout;
@@ -71,6 +72,7 @@ use crate::cascade::v06::adaptive_walnuts::{
 };
 use crate::cascade::v06::compiled_target::CompiledTarget;
 use crate::cascade::v06::coordinate_symmetry::CoordinateSymmetry;
+use crate::cascade::v06::gp_collapse::{GP_CERTIFY_PROBE_EVALS, GpCollapsedTarget};
 use crate::cascade::v06::integral_estimate::{
     IntegralEstimateSummary, output_contract_tag, run_integral_estimate,
     run_integral_estimate_mapped,
@@ -3192,6 +3194,200 @@ fn run_on_target<T: Target + Sync>(
             }
         }
 
+        // Pass 2c candidate: exact uncollapsed-GP marginal collapse (`z_gp ~ std_normal`,
+        // `f = alpha * (chol(R) * z_gp)`, `y | f ~ Normal(mu + f, sigma)`), certified against
+        // `inner` via 4 joint-identity & gradient probes before sampling.
+        if cfg.enable_whitebox_schur
+            && let Some(gp_spec) = mg.uncollapsed_gp.as_ref()
+        {
+            let gp_cert_valid = peeled_for_schur.has_affine_peel()
+                || !(gp_spec.requires_affine_peel
+                    || mg.requires_affine_peel
+                    || mg.affine_peel.is_some());
+            if !gp_cert_valid {
+                diag.notes.push(
+                    "Layer-2 Uncollapsed-GP certificate invalidated: requires_affine_peel but affine peel is disabled/unavailable"
+                        .to_owned(),
+                );
+            } else {
+                let counted_peeled = Counted::new(&peeled_for_schur, &inner_counter);
+                if let Some(mut gp_target) =
+                    GpCollapsedTarget::from_model_spec(&counted_peeled, d, gp_spec)
+                {
+                    let probe_cost = GP_CERTIFY_PROBE_EVALS;
+                    let lift_cost: u64 = 1;
+                    let lift_reserve = (cfg.n_chains.max(1) as u64)
+                        .saturating_mul(n as u64)
+                        .saturating_mul(lift_cost);
+                    let spent_before = inner_counter.total();
+                    let can_afford_setup = cfg.max_evals == 0
+                        || (cfg.max_evals as u64)
+                            >= spent_before
+                                .saturating_add(probe_cost)
+                                .saturating_add(lift_reserve)
+                                .saturating_add(2);
+                    if !can_afford_setup {
+                        diag.notes.push(
+                            "Layer-2 Uncollapsed-GP skipped before setup probes: insufficient evaluation budget"
+                                .to_owned(),
+                        );
+                    } else {
+                        let pre_probe_faults = inner_counter.n_faults();
+                        let (verified, _probe_evals) = gp_target.certify_against_inner();
+                        let probe_faulted = inner_counter.n_faults() > pre_probe_faults;
+                        if !verified || probe_faulted {
+                            diag.notes.push(
+                                "Layer-2 Uncollapsed-GP skipped: joint-identity certification probe failed; falling back"
+                                    .to_owned(),
+                            );
+                        } else {
+                            let probe_evals_used = inner_counter.total();
+                            let gp_cap = if cfg.max_evals == 0 {
+                                u64::MAX
+                            } else {
+                                let avail = (cfg.max_evals as u64)
+                                    .saturating_sub(probe_evals_used)
+                                    .saturating_sub(lift_reserve);
+                                let ie_reserve =
+                                    if cfg.output_contract == OutputContract::IntegralEstimate {
+                                        (avail / 5).min(4_096)
+                                    } else {
+                                        0
+                                    };
+                                avail.saturating_sub(ie_reserve)
+                            };
+                            if gp_cap >= 1 {
+                                let gp_budget = EvalBudget::new(gp_cap);
+                                let mut gp_diag = diag.clone();
+                                gp_diag.whitebox_active = true;
+                                gp_diag.whitebox_affine_peeled = peeled_for_schur.has_affine_peel();
+                                gp_diag.whitebox_schur_eliminated = gp_spec.n_obs;
+                                gp_diag.whitebox_schur_hvp_colors = 0;
+                                gp_diag.notes.push(format!(
+                                    "Layer-2 Uncollapsed-GP collapse active: n_obs={} core={} peeled={}",
+                                    gp_spec.n_obs,
+                                    gp_spec.core_coords.len(),
+                                    peeled_for_schur.has_affine_peel()
+                                ));
+
+                                let (core_chains, log_weights, abstain_reason, mut gp_diag) =
+                                    run_v06_core(&gp_target, cfg, &gp_budget, None, clock, gp_diag);
+                                let marginal_evals = gp_budget.used();
+                                if gp_target.recovery_failures() > 0 {
+                                    diag.notes.push(format!(
+                                        "Layer-2 Uncollapsed-GP aborted after {} recovery failure(s); falling back",
+                                        gp_target.recovery_failures()
+                                    ));
+                                } else {
+                                    let mut chains = Vec::new();
+                                    let mut effective_abstain_reason = abstain_reason;
+                                    let mut lift_evals_used = 0_u64;
+                                    if effective_abstain_reason.is_none() {
+                                        let max_lift_evals = if cfg.max_evals == 0 {
+                                            u64::MAX
+                                        } else {
+                                            (cfg.max_evals as u64)
+                                                .saturating_sub(probe_evals_used)
+                                                .saturating_sub(marginal_evals)
+                                        };
+                                        match lift_collapsed_chains(
+                                            "Uncollapsed-GP",
+                                            |u_core, rng| gp_target.lift_draw(u_core, rng),
+                                            &peeled_for_schur,
+                                            &core_chains,
+                                            cfg,
+                                            max_lift_evals,
+                                            lift_cost,
+                                        ) {
+                                            Ok(lifted) => {
+                                                lift_evals_used = lifted
+                                                    .iter()
+                                                    .map(|ch| ch.len() as u64)
+                                                    .sum::<u64>()
+                                                    .saturating_mul(lift_cost);
+                                                chains = lifted;
+                                            }
+                                            Err(msg) => {
+                                                gp_diag.notes.push(msg.clone());
+                                                effective_abstain_reason = Some(msg);
+                                            }
+                                        }
+                                    }
+                                    let abstained = effective_abstain_reason.is_some()
+                                        || chains.is_empty()
+                                        || chains.iter().any(|ch| ch.len() < 2);
+                                    let mut ie_evals_used = 0_u64;
+                                    let integral_estimate = if abstained {
+                                        None
+                                    } else {
+                                        let ie_rem = if cfg.max_evals == 0 {
+                                            4_096
+                                        } else {
+                                            (cfg.max_evals as u64)
+                                                .saturating_sub(probe_evals_used)
+                                                .saturating_sub(marginal_evals)
+                                                .saturating_sub(lift_evals_used)
+                                        };
+                                        let (ie, used) = maybe_run_gp_integral_estimate(
+                                            &gp_target,
+                                            &peeled_for_schur,
+                                            &core_chains,
+                                            cfg,
+                                            ie_rem,
+                                            &mut gp_diag,
+                                        );
+                                        ie_evals_used = used;
+                                        ie
+                                    };
+                                    if let Some(ref summary) = integral_estimate {
+                                        gp_diag.notes.push(format!(
+                                            "IntegralEstimate (Uncollapsed-GP orig-coord {}D) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
+                                            d,
+                                            summary.log_z_hat,
+                                            summary.log_z_mcse,
+                                            summary.is_absolute_evidence,
+                                            summary.kish_ess,
+                                            summary.psis_khat,
+                                            summary.defensive_alpha
+                                        ));
+                                    }
+                                    let true_total_evals = probe_evals_used
+                                        .saturating_add(marginal_evals)
+                                        .saturating_add(lift_evals_used)
+                                        .saturating_add(ie_evals_used);
+                                    gp_diag.warmup_evals = gp_diag
+                                        .warmup_evals
+                                        .saturating_add(probe_evals_used)
+                                        .min(true_total_evals);
+                                    gp_diag.total_evals = true_total_evals;
+                                    gp_diag.sampling_evals =
+                                        true_total_evals.saturating_sub(gp_diag.warmup_evals);
+                                    gp_diag.total_seconds = clock.elapsed();
+                                    gp_diag.sampling_seconds =
+                                        (gp_diag.total_seconds - gp_diag.warmup_seconds).max(0.0);
+                                    gp_diag.n_chains = chains.len();
+                                    gp_diag.draws_per_chain = chains.first().map_or(0, Vec::len);
+                                    return V06RunOutput {
+                                        chains,
+                                        log_weights: if abstained { None } else { log_weights },
+                                        integral_estimate,
+                                        abstained,
+                                        abstain_reason: effective_abstain_reason,
+                                        diagnostics: gp_diag,
+                                    };
+                                }
+                            } else {
+                                diag.notes.push(
+                                    "Layer-2 Uncollapsed-GP skipped: insufficient remaining budget after probe & lift reserve"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Charge any probe/aborted-Schur inner evals against the shared outer budget.
         let spent_in_schur = inner_counter.total();
         if spent_in_schur > 0 {
@@ -3505,6 +3701,92 @@ fn maybe_run_woodbury_integral_estimate<T: Target + Sync>(
         Err(err) => {
             diag.notes.push(format!("IntegralEstimate skipped: {err}"));
             None
+        }
+    }
+}
+
+/// Run `IntegralEstimate` under uncollapsed-GP collapse using exact Rao-Blackwellized conditional
+/// moments `E[z | u_core]` and `E[z_j^2 | u_core]` in full original `D`-dimensional coordinates.
+fn maybe_run_gp_integral_estimate<T: Target + Sync>(
+    gp: &GpCollapsedTarget<'_, T>,
+    peeled: &StructuralPulledTarget<'_, impl Target + ?Sized>,
+    core_chains: &[Vec<Vec<f64>>],
+    cfg: &V06RunConfig,
+    rem_budget: u64,
+    diag: &mut V06Diagnostics,
+) -> (Option<IntegralEstimateSummary>, u64) {
+    if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
+        return (None, 0);
+    }
+    let pilot: Vec<Vec<f64>> = core_chains.iter().flatten().cloned().collect();
+    if pilot.len() < 8 {
+        return (None, 0);
+    }
+    let ie_budget = if cfg.max_evals == 0 {
+        4_096
+    } else {
+        rem_budget.min(4_096)
+    };
+    if ie_budget < 32 {
+        diag.notes
+            .push("IntegralEstimate skipped: insufficient remaining budget".to_owned());
+        return (None, 0);
+    }
+    let spec = gp.spec();
+    let d = peeled.dim();
+    let n = spec.n_obs;
+    let counter = EvalCounter::new();
+    let counted = Counted::new(gp, &counter);
+    let res = run_integral_estimate_mapped(
+        &counted,
+        &pilot,
+        cfg.output_contract,
+        cfg.seed,
+        ie_budget,
+        d,
+        |u_core| {
+            let (mean_u, cov_z) = gp.conditional_full_moments(u_core).ok_or_else(|| {
+                VNextError::Numerical("uncollapsed-GP conditional moments failed".into())
+            })?;
+            if let Some(peel) = peeled.affine_peel() {
+                let mut mean_z = vec![0.0_f64; d];
+                let mut m2_z = vec![0.0_f64; d];
+                for r in 0..d {
+                    let row_off = r * d;
+                    let mut m = 0.0_f64;
+                    for col in 0..d {
+                        m += peel.matrix_a_inv[row_off + col] * (mean_u[col] - peel.shift_b[col]);
+                    }
+                    let mut var_r = 0.0_f64;
+                    for i in 0..n {
+                        let ai = peel.matrix_a_inv[row_off + spec.elim_coords[i]];
+                        if ai == 0.0 {
+                            continue;
+                        }
+                        for j in 0..n {
+                            let aj = peel.matrix_a_inv[row_off + spec.elim_coords[j]];
+                            var_r += ai * cov_z[i * n + j] * aj;
+                        }
+                    }
+                    mean_z[r] = m;
+                    m2_z[r] = m * m + var_r;
+                }
+                Ok((mean_z, m2_z))
+            } else {
+                let mut m2_u: Vec<f64> = mean_u.iter().map(|m| m * m).collect();
+                for i in 0..n {
+                    m2_u[spec.elim_coords[i]] += cov_z[i * n + i];
+                }
+                Ok((mean_u, m2_u))
+            }
+        },
+    );
+    let used = counter.total();
+    match res {
+        Ok(summary) => (Some(summary), used),
+        Err(err) => {
+            diag.notes.push(format!("IntegralEstimate skipped: {err}"));
+            (None, used)
         }
     }
 }
